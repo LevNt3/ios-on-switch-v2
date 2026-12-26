@@ -1,21 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include "../awdl.h"
 #include "../awdl_apple80211.h"
 #include "../awdl_radio.h"
-
+#include "awdl_test_common.h"
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-extern int test_failures;
-#define RCHECK(condition)                                                        \
-    do {                                                                         \
-        if (!(condition)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
-            ++test_failures;                                                     \
-        }                                                                        \
-    } while (0)
+#define RCHECK AWDL_CHECK
 
 static struct {
     int result, calls, accepted, starts, start_error;
@@ -202,10 +191,39 @@ static void switch_test_home_discovery(void)
 static void switch_test_legacy_channels(void)
 {
     const uint8_t frame[59] = {
-        [0] = 0xd0, [16] = 0x00, 0x25, 0x00, 0xff, 0x94, 0x73,
-        [24] = 0x7f, 0x00, 0x17, 0xf2, 0x08, 0x10, 0x03,
-        [40] = AWDL_TLV_CHANNEL_SEQUENCE, 16, 0, 4, AWDL_CHAN_ENC_LEGACY, 0, 3, 0xff, 0xff,
-        0x1d, 46, 0x1e, 46, 0x2b, 6, 0x1d, 1, 0x1e, 255,
+        [0] = 0xd0,
+        [16] = 0x00,
+        0x25,
+        0x00,
+        0xff,
+        0x94,
+        0x73,
+        [24] = 0x7f,
+        0x00,
+        0x17,
+        0xf2,
+        0x08,
+        0x10,
+        0x03,
+        [40] = AWDL_TLV_CHANNEL_SEQUENCE,
+        16,
+        0,
+        4,
+        AWDL_CHAN_ENC_LEGACY,
+        0,
+        3,
+        0xff,
+        0xff,
+        0x1d,
+        46,
+        0x1e,
+        46,
+        0x2b,
+        6,
+        0x1d,
+        1,
+        0x1e,
+        255,
     };
     struct awdl_af a;
     RCHECK(!awdl_af_parse(frame, sizeof frame, &a) && a.chanseq.count == 5);
@@ -270,7 +288,8 @@ static void switch_test_peer_window(uint64_t start, int rephase)
     switch_awdl_core_tx_done(core, 0, SWITCH_AWDL_TX_ACKED, 0, start + 205000);
     switch_awdl_core_tx_done(core, 1, SWITCH_AWDL_TX_ACKED, 0, start + 205000);
     RCHECK(!awdl_core_output(core, eth, sizeof eth, start + 205000));
-    RCHECK(switch_radio_test.accepted == 3 && switch_radio_test.data_deadline == start + 212992 + shift - 3 * AWDL_TU_US);
+    RCHECK(switch_radio_test.accepted == 3 &&
+           switch_radio_test.data_deadline == start + 212992 + shift - 3 * AWDL_TU_US);
     awdl_core_stop(core);
     free(core);
     free(peer);
@@ -649,7 +668,7 @@ static void switch_test_recovery(void)
     struct a80211_awdl_sync_enabled response;
     uint32_t response_size = 0;
     RCHECK(!a80211_awdl_request(&facade, 0, A80211_IOC_AWDL_SYNC_ENABLED, &val, &response, &response_size,
-                               sizeof response, 1000) &&
+                                sizeof response, 1000) &&
            !response.enabled);
     switch_awdl_core_radio_ready(core, 1);
     switch_a80211_awdl_refresh(&facade);

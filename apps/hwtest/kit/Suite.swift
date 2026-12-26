@@ -67,6 +67,9 @@ public final class Suite: ObservableObject {
                 populateRows(from: last)
             case .promptUnfinished(let interrupted):
                 populateRows(from: interrupted)
+                if AutorunTrigger.consume(in: AppFiles.working, runID: interrupted.run.id) {
+                    continueRun()
+                }
             }
         }
     }

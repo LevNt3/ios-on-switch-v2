@@ -12,6 +12,8 @@ constexpr IOReturn kIOReturnSuccess = 0;
 constexpr uint64_t PAGE_SIZE = 16384;
 #endif
 using IOLock = std::mutex;
+inline thread_local uint32_t switch_test_thread_locks_held = 0;
+inline std::atomic<uint32_t> switch_test_releases_while_locked{0};
 
 inline IOLock *IOLockAlloc()
 {
@@ -26,10 +28,12 @@ inline void IOLockFree(IOLock *lock)
 inline void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
 {
     lock->lock();
+    ++switch_test_thread_locks_held;
 }
 
 inline void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
 {
+    --switch_test_thread_locks_held;
     lock->unlock();
 }
 
@@ -48,6 +52,8 @@ public:
 
     void release()
     {
+        if (switch_test_thread_locks_held)
+            ++switch_test_releases_while_locked;
         --refs;
     }
 };

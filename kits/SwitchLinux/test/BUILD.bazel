@@ -23,6 +23,7 @@ host_library(
         "//kits/SwitchLinux:SwitchLinux.h",
         "//kits/SwitchLinux:SwitchLinuxLock.cpp",
         "//kits/SwitchLinux:SwitchLinuxLock.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
     defines = ["SWITCH_LINUX_HOST_MODEL=1"],
     deps = [":lock_kernel"],
@@ -47,6 +48,7 @@ host_shims(
     headers = [
         "IOKit/IOLib.h",
         "kern/clock.h",
+        "kern/kalloc.h",
         "kern/locks.h",
         "kern/sched_prim.h",
         "kern/thread_call.h",

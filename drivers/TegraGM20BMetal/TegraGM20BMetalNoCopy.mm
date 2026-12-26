@@ -16,6 +16,12 @@
 
 @class SwitchMetalNoCopyTexture;
 static void wroteThroughLayout(const void *memory);
+static void wroteRangeThroughLayout(const void *memory, uint64_t minOff, uint64_t maxOff);
+
+namespace {
+void elementSpan(const gm20b::fx::MipChain &layout, uint32_t slice, uint32_t level, const uint32_t e[4],
+                 uint64_t &minOff, uint64_t &maxOff);
+}
 
 namespace {
 
@@ -116,7 +122,9 @@ bool regionElements(const gm20b::fx::MipChain &c, const gm20b::FormatInfo *f, NS
     gm20b::fx::writeElements(_layout, static_cast<uint8_t *>(memory), uint32_t(slice), uint32_t(level), e[0], e[1],
                              e[2], e[3], static_cast<const uint8_t *>(bytes) + offset,
                              rowStride ? rowStride : size_t(e[2]) * _layout.bpp);
-    wroteThroughLayout(memory);
+    uint64_t minOff = 0, maxOff = 0;
+    elementSpan(_layout, uint32_t(slice), uint32_t(level), e, minOff, maxOff);
+    wroteRangeThroughLayout(memory, minOff, maxOff);
 }
 
 - (void)copyFromTextureMemory:(const void *)memory
@@ -207,13 +215,39 @@ bool copyCallerPages(SwitchMetalNoCopyTexture *t)
 }
 
 // The CPU wrote the texture's memory through Metal: the lines go to memory, and a copied texture's image is copied again
-void wrote(SwitchMetalNoCopyTexture *t, const char *by)
+void wroteRange(SwitchMetalNoCopyTexture *t, uint64_t minOff, uint64_t maxOff, const char *by)
 {
-    cacheLines(static_cast<const uint8_t *>(t->_bytes), t->_layout.bytes, false);
+    const uint64_t end = std::min(maxOff, t->_layout.bytes);
+    if (minOff < end)
+        cacheLines(static_cast<const uint8_t *>(t->_bytes) + minOff, size_t(end - minOff), false);
+    t->_raw.markCpuDirty();
+    if (t->_raw.import)
+        t->_raw.import->markCpuDirty();
     if (!copyCallerPages(t))
         SWITCH_REFUSE("gm20b", "texture.bytesnocopy.copy",
                       "a no-copy texture's copy into its image after %s: refused (the GPU reads the blocks before it)",
                       by);
+}
+
+void wrote(SwitchMetalNoCopyTexture *t, const char *by)
+{
+    wroteRange(t, 0, t->_layout.bytes, by);
+}
+
+void elementSpan(const gm20b::fx::MipChain &layout, uint32_t slice, uint32_t level, const uint32_t e[4],
+                 uint64_t &minOff, uint64_t &maxOff)
+{
+    const gm20b::fx::MipLevel &lv = layout.level[level];
+    const uint32_t blockRows = 8u << lv.yLog2;
+    const uint32_t firstRow = e[1] / blockRows;
+    const uint32_t lastRow = (e[1] + e[3] - 1) / blockRows;
+    const uint32_t firstCol = (e[0] * layout.bpp) / 64u;
+    const uint32_t lastCol = ((e[0] + e[2]) * layout.bpp - 1) / 64u;
+    const uint64_t blocksPerRow = lv.rowBytes / 64u;
+    const uint64_t blockBytes = 512ull << lv.yLog2;
+    const uint64_t base = uint64_t(slice) * layout.arrayStride + lv.offset;
+    minOff = base + (uint64_t(firstRow) * blocksPerRow + firstCol) * blockBytes;
+    maxOff = std::min(base + (uint64_t(lastRow) * blocksPerRow + lastCol + 1) * blockBytes, layout.bytes);
 }
 
 }  // namespace
@@ -222,6 +256,12 @@ static void wroteThroughLayout(const void *memory)
 {
     for (SwitchMetalNoCopyTexture *t : wrapped().over(memory))
         wrote(t, "a layout write");
+}
+
+static void wroteRangeThroughLayout(const void *memory, uint64_t minOff, uint64_t maxOff)
+{
+    for (SwitchMetalNoCopyTexture *t : wrapped().over(memory))
+        wroteRange(t, minOff, maxOff, "a layout write");
 }
 
 @implementation SwitchMetalNoCopyTexture
@@ -250,7 +290,9 @@ static void wroteThroughLayout(const void *memory)
         return;
     gm20b::fx::writeElements(_layout, static_cast<uint8_t *>(_bytes), uint32_t(slice), uint32_t(level), e[0], e[1],
                              e[2], e[3], static_cast<const uint8_t *>(bytes), row);
-    wrote(self, "replaceRegion");
+    uint64_t minOff = 0, maxOff = 0;
+    elementSpan(_layout, uint32_t(slice), uint32_t(level), e, minOff, maxOff);
+    wroteRange(self, minOff, maxOff, "replaceRegion");
 }
 
 - (void)getBytes:(void *)bytes
@@ -264,8 +306,14 @@ static void wroteThroughLayout(const void *memory)
     uint32_t e[4];
     if (slice >= _layout.layers || !regionElements(_layout, _format, level, r, e))
         return;
-    if (_gpuDirty.exchange(false, std::memory_order_acq_rel))
-        cacheLines(static_cast<const uint8_t *>(_bytes), _layout.bytes, true);
+    if (_gpuDirty.load(std::memory_order_acquire)) {
+        uint64_t minOff = 0, maxOff = 0;
+        elementSpan(_layout, uint32_t(slice), uint32_t(level), e, minOff, maxOff);
+        if (minOff < maxOff)
+            cacheLines(static_cast<const uint8_t *>(_bytes) + minOff, size_t(maxOff - minOff), true);
+        if (minOff == 0 && maxOff >= _layout.bytes)
+            _gpuDirty.store(false, std::memory_order_release);
+    }
     gm20b::fx::readElements(_layout, static_cast<const uint8_t *>(_bytes), uint32_t(slice), uint32_t(level), e[0], e[1],
                             e[2], e[3], static_cast<uint8_t *>(bytes), row);
 }
@@ -309,7 +357,7 @@ static void wroteThroughLayout(const void *memory)
     }
     SwitchMetalNoCopyTexture *t = [SwitchMetalNoCopyTexture new];
     t->_device = self;
-    t->_descriptor = [d copy];
+    gm20bInitTextureDesc(t, d);
     t->_kind = SwitchMetalTexturePool;
     t->_layout = layout;
     t->_format = f;

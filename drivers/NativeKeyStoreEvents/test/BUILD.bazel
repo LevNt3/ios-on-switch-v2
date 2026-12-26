@@ -17,3 +17,32 @@ host_test(
     # CommonCrypto's one-shot SHA-256 calls (CC_SHA256_Init/Update/Final) are deprecated in the SDK.
     copts = ["-Wno-deprecated-declarations"],
 )
+
+host_test(
+    name = "selectors_test",
+    srcs = [
+        "selectors_test.cpp",
+        "//drivers/NativeKeyStoreEvents:AKSKeyWrap.h",
+        "//drivers/NativeKeyStoreEvents:AKSSelectors.h",
+    ],
+)
+
+host_test(
+    name = "platform_identity_test",
+    srcs = [
+        "platform_identity_test.cpp",
+        "//drivers/NativeKeyStoreEvents:AKSKeyWrap.h",
+        "//drivers/NativeKeyStoreEvents:AKSPlatformIdentity.h",
+    ],
+    copts = ["-Wno-deprecated-declarations"],
+)
+
+host_test(
+    name = "aks_source_test",
+    srcs = ["aks_source_test.cpp"],
+    data = [
+        "//drivers/NativeKeyStoreEvents:AKSDeviceKey.cpp",
+        "//drivers/NativeKeyStoreEvents:NativeKeyStoreEvents.cpp",
+        "//drivers/NativeKeyStoreEvents:TegraSecurityEngine.cpp",
+    ],
+)

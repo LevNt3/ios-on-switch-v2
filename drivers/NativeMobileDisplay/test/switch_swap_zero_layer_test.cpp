@@ -24,6 +24,18 @@ struct FakeSwap {
         return mask;
     }
 
+    void setDisabled(uint32_t mask)
+    {
+        memcpy(bytes + SwapZeroLayerState::kSwapDisabledOffset, &mask, sizeof(mask));
+    }
+
+    uint32_t disabled() const
+    {
+        uint32_t mask = 0;
+        memcpy(&mask, bytes + SwapZeroLayerState::kSwapDisabledOffset, sizeof(mask));
+        return mask;
+    }
+
     void setSurfaceId(unsigned layer, uint32_t sid)
     {
         memcpy(bytes + SwapZeroLayerState::kSwapSurfaceIdsOffset + 4 * layer, &sid, sizeof(sid));
@@ -222,4 +234,42 @@ TEST(SwitchSwapZeroLayer, ConcurrentActivateBeforeDisablePreventsClearingActiveS
     cAfter = state.begin(disableSwap.bytes);
     EXPECT_EQ(cAfter.elided, 0u);
     state.finish(disableSwap.bytes, cAfter, true);
+}
+
+TEST(SwitchSwapZeroLayer, BlankAndNonBlankSwapsElideAndRestoreDisabledMaskTogether)
+{
+    SwapZeroLayerState state;
+    // Establish only layer 0 active (layers 1 and 2 known off).
+    FakeSwap setup;
+    setup.setEnabled(0x7u);
+    setup.setDisabled(0x6u);
+    setup.setSurfaceId(0, 10);
+    setup.setSurfaceId(1, 0);
+    setup.setSurfaceId(2, 0);
+    state.finish(setup.bytes, state.begin(setup.bytes), true);
+
+    // Non-blank swap: eliding layers 1 and 2 clears them from both updated (+0x14c) and disabled (+0x150).
+    const auto cSteady = state.begin(setup.bytes);
+    EXPECT_EQ(cSteady.elided, 0x6u);
+    EXPECT_EQ(setup.enabled(), 0x1u);
+    EXPECT_EQ(setup.disabled(), 0x0u);
+    state.finish(setup.bytes, cSteady, true);
+    EXPECT_EQ(setup.enabled(), 0x7u);
+    EXPECT_EQ(setup.disabled(), 0x6u);
+
+    // Display-off blank swap (set_all_layers_to_null: bit 31 + layers 0..2 set in both updated and disabled).
+    // Eliding layers 1 and 2 must keep updated == disabled (0x80000001) so validateSwap accepts the blank.
+    FakeSwap blank;
+    blank.setEnabled(0x80000007u);
+    blank.setDisabled(0x80000007u);
+    blank.setSurfaceId(0, 0);
+    blank.setSurfaceId(1, 0);
+    blank.setSurfaceId(2, 0);
+    const auto cBlank = state.begin(blank.bytes);
+    EXPECT_EQ(cBlank.elided, 0x6u);
+    EXPECT_EQ(blank.enabled(), 0x80000001u);
+    EXPECT_EQ(blank.disabled(), 0x80000001u);
+    state.finish(blank.bytes, cBlank, true);
+    EXPECT_EQ(blank.enabled(), 0x80000007u);
+    EXPECT_EQ(blank.disabled(), 0x80000007u);
 }

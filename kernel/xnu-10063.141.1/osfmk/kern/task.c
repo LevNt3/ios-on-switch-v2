@@ -2210,6 +2210,12 @@ task_deallocate_internal(
 #if CONFIG_COALITIONS
 	task_release_coalitions(task);
 #endif /* CONFIG_COALITIONS */
+#if CONFIG_THREAD_GROUPS
+	if (task->switch_thread_group != NULL) {
+		thread_group_release(task->switch_thread_group);
+		task->switch_thread_group = NULL;
+	}
+#endif /* CONFIG_THREAD_GROUPS */
 
 	bzero(task->coalition, sizeof(task->coalition));
 

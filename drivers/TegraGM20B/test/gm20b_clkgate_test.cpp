@@ -1,13 +1,13 @@
 // TegraGM20BClkgate.h against nvgpu's own gm20b_gating_reglist.c (kept verbatim in nvidia/): the registers and values
 // the driver writes are nvgpu's "prod" lists, in nvgpu's load order, and gpu_bringup.c and gpu_power.c apply them at bring-up and after SC7.
 // GR's reset in a recovery runs with gating off and gets the lists back after it, as nvgpu resets GR.
+#include "bazel/testing/source_text.h"
 #include "drivers/TegraGM20B/TegraGM20BClkgate.h"
 #include "drivers/TegraGM20B/TegraGM20BTherm.h"
 
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <fstream>
 #include <map>
 #include <regex>
 #include <sstream>
@@ -17,21 +17,16 @@
 
 namespace
 {
+using switch_ios::test::Between;
+using switch_ios::test::Body;
+using switch_ios::test::SourceText;
 
 using Entries = std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>;
-
-std::string Text(const char *path)
-{
-	std::ifstream file(path, std::ios::binary);
-	std::stringstream text;
-	text << file.rdbuf();
-	return text.str();
-}
 
 // Each `static const struct gating_desc gm20b_<name>[]` list's live (not commented out) entries.
 std::map<std::string, Entries> Reference()
 {
-	const std::string source = Text(REGLIST);
+	const std::string source = SourceText("../nvidia/gm20b_gating_reglist.c");
 	std::map<std::string, Entries> lists;
 	const std::regex list(
 		R"(static const struct gating_desc gm20b_(\w+)\[\] = \{([^}]*(?:\}[^;][^}]*)*)\};)");
@@ -108,7 +103,7 @@ TEST(Gm20bClkgate, ElcgAutoBehindNvgpusIdleFilter)
 
 TEST(Gm20bClkgate, GpuFollowsNvgpusOrderAroundTheGoldenContext)
 {
-	const std::string gpu = Text(GPU_BRINGUP_C) + Text(GPU_POWER_C);
+	const std::string gpu = SourceText("../gpu_bringup.c") + SourceText("../gpu_power.c");
 	const size_t load = gpu.find("\t\t\tret = m2(line, len);\n\t\tif (ret)\n\t\t\treturn ret;\n"
 				     "\t\ttgm_clkgate_load(tgm_gpu.device);\n");
 	const size_t golden = gpu.find("\t\tret = m3(line, len);\n", load);
@@ -122,20 +117,11 @@ TEST(Gm20bClkgate, GpuFollowsNvgpusOrderAroundTheGoldenContext)
 		std::string::npos);
 }
 
-// The C definition starting with `head`, through `close` at column 0 (a function's brace, a table's "};")
-std::string Body(const std::string &source, const std::string &head, const char *close = "\n}\n")
-{
-	const size_t at = source.find(head);
-	if (at == std::string::npos)
-		return "";
-	const size_t end = source.find(close, at);
-	return source.substr(at, end == std::string::npos ? std::string::npos : end - at);
-}
-
 TEST(Gm20bClkgate, GrResetRunsWithGatingOffAndGetsTheListsBack)
 {
+	const std::string clkgate = SourceText("../clkgate.c");
 	const std::string reset =
-		Body(Text(CLKGATE_C), "static int gated_reset(struct nvkm_engine *engine)");
+		Body(clkgate, "static int gated_reset(struct nvkm_engine *engine)");
 	const size_t off = reset.find("tgm_clkgate_disable(device);");
 	const size_t nouveau = reset.find("ret = gr_reset(engine);");
 	const size_t on = reset.find("tgm_clkgate_enable(device);");
@@ -146,7 +132,7 @@ TEST(Gm20bClkgate, GrResetRunsWithGatingOffAndGetsTheListsBack)
 	EXPECT_LT(nouveau, on);
 
 	const std::string guard =
-		Body(Text(CLKGATE_C), "void tgm_clkgate_guard_reset(struct nvkm_device *device)");
+		Body(clkgate, "void tgm_clkgate_guard_reset(struct nvkm_device *device)");
 	EXPECT_NE(guard.find("nvkm_device_engine(device, NVKM_ENGINE_GR, 0)"), std::string::npos);
 	EXPECT_NE(guard.find("gr_func.reset = gated_reset;"), std::string::npos);
 	EXPECT_NE(guard.find("gr->func == &gr_func"), std::string::npos) << "installed once";
@@ -154,7 +140,7 @@ TEST(Gm20bClkgate, GrResetRunsWithGatingOffAndGetsTheListsBack)
 
 TEST(Gm20bClkgate, TheGuardIsInPlaceBeforeAnyChannel)
 {
-	const std::string gpu = Text(GPU_BRINGUP_C);
+	const std::string gpu = SourceText("../gpu_bringup.c");
 	const size_t load = gpu.find("\t\ttgm_clkgate_load(tgm_gpu.device);\n\t\ttgm_clkgate_guard_"
 				     "reset(tgm_gpu.device);\n");
 	const size_t golden = gpu.find("\t\tret = m3(line, len);\n");
@@ -168,7 +154,8 @@ TEST(Gm20bClkgate, TheGuardIsInPlaceBeforeAnyChannel)
 TEST(Gm20bClkgate, NouveausGrEngineTableCopiesWhole)
 {
 	const std::string table =
-		Body(Text(GR_BASE_C), "static const struct nvkm_engine_func\nnvkm_gr = {", "\n};");
+		Between(SourceText("../nouveau/nvkm/engine/gr/base.c"),
+			"static const struct nvkm_engine_func\nnvkm_gr = {", "\n};");
 	ASSERT_FALSE(table.empty());
 	EXPECT_NE(table.find(".reset = nvkm_gr_reset,"), std::string::npos);
 	EXPECT_NE(table.find(".fifo.sclass = nvkm_gr_oclass_get,"), std::string::npos);
@@ -212,11 +199,11 @@ TEST(Gm20bTherm, NvgpusWriteOrderAndItsReadModifyWrites)
 
 TEST(Gm20bTherm, ArmedWheneverTheListsLoad)
 {
-	const std::string load =
-		Body(Text(CLKGATE_C), "void tgm_clkgate_load(struct nvkm_device *device)");
+	const std::string clkgate = SourceText("../clkgate.c");
+	const std::string load = Body(clkgate, "void tgm_clkgate_load(struct nvkm_device *device)");
 	EXPECT_NE(load.find("tgm_therm_arm(device);"), std::string::npos)
 		<< "M2, and every tgm_clkgate_enable: M3, the SC7 wake, a rail-up, GR's reset";
-	EXPECT_NE(Body(Text(CLKGATE_C), "void tgm_clkgate_enable(struct nvkm_device *device)")
+	EXPECT_NE(Body(clkgate, "void tgm_clkgate_enable(struct nvkm_device *device)")
 			  .find("tgm_clkgate_load(device);"),
 		  std::string::npos);
 }

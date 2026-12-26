@@ -38,7 +38,7 @@ bool queueScheduleUpdate()
     }
     gScheduleRequest = gConfiguration;
     gScheduleWaitEvent = false;
-    enqueueLocked(SWITCH_A3_INSTALL_SCHEDULE, &schedule, sizeof schedule, false);
+    enqueueJob(SWITCH_A3_INSTALL_SCHEDULE, &schedule, sizeof schedule, false);
     return true;
 }
 
@@ -50,9 +50,8 @@ bool scheduleGenerationCurrent(uint32_t generation)
 bool observeSchedule(const switch_a3_reply &reply)
 {
     if (!gScheduleUpdatePending || !gScheduleRequest || reply.applied_generation != gScheduleRequest ||
-        reply.state_revision != gStateRevision ||
-        reply.state != SWITCH_A3_RUNNING || reply.fault_status || reply.clock_epoch != gKnownEpoch ||
-        (reply.features & SWITCH_A3_FEATURE_REQUIRED) != SWITCH_A3_FEATURE_REQUIRED)
+        reply.state_revision != gStateRevision || reply.state != SWITCH_A3_RUNNING || reply.fault_status ||
+        reply.clock_epoch != gKnownEpoch || (reply.features & SWITCH_A3_FEATURE_REQUIRED) != SWITCH_A3_FEATURE_REQUIRED)
         return false;
     gApplied = gSchedule = gBound = reply.applied_generation;
     gFirmwareOwnerGeneration = gApplied;
@@ -100,8 +99,8 @@ void finishScheduleUpdate(const Job &job, const switch_a3_reply &reply, int erro
     gState.error = 0;
     if (!gScheduleUpdatePending && gStationPaused) {
         gPauseReady = true;
-        IOLockWakeup(gLock, &gStationPaused, false);
+        checkStationPauseDone();
     }
     updateCredits(reply.tx_credits);
 }
-}
+}  // namespace switch_a3_host

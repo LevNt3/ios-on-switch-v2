@@ -19,4 +19,5 @@ void init_timer_deferrable(struct timer_list *timer);
 int mod_timer(struct timer_list *timer, unsigned long expires);
 int del_timer(struct timer_list *timer);
 int del_timer_sync(struct timer_list *timer);
+void tdfll_timer_free(struct timer_list *timer);
 #endif

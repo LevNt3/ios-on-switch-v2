@@ -283,6 +283,7 @@ bool Device::newContext(uint32_t channel, uint32_t &seq)
     alphaHeld_ = kAlphaControlUnknown;
     sampleMaskHeld_ = kSampleMaskUnknown;
     clampRangeHeld_ = false;
+    dsDefaultOff_ = false;
     const uint32_t words = contextWords() + uint32_t(fx::twodInitWords());
     uint64_t va;
     uint32_t *start = reinterpret_cast<uint32_t *>(alloc(push_, words * 4, 256, va));

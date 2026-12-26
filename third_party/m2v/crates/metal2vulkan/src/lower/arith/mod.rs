@@ -202,6 +202,7 @@ pub enum ArithStrategy {
     F16 {
         op: AirBin,
         form: Form,
+        contract: Contraction,
     },
     /// `fneg` on floats of `form`: the sign bit flipped on the bits where `bits`
     /// ([`math::sign_on_bits`]: `float`), else the device's `OpFNegate`.
@@ -2125,7 +2126,11 @@ fn select_in(
                         // The device's own `half` arithmetic, measured to be Metal's in the forms
                         // that keep it apart, which the AIR's flags allow whatever they are.
                         cx.families.arith.f16_arith = true;
-                        let s = S::F16 { op: *op, form: f };
+                        let s = S::F16 {
+                            op: *op,
+                            form: f,
+                            contract,
+                        };
                         with_nan(cx, at, s, nan::binary_answer(*op, fmt), f)
                     } else {
                         let s = S::Float {
@@ -3813,10 +3818,10 @@ fn value(
             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
             ops::float_binary(fb, *op, *form, *contract, p, q)?
         }
-        S::F16 { op, form } => {
+        S::F16 { op, form, contract } => {
             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
             if cx.plan.families.arith.sm53_half {
-                ops::sm53_binary(fb, *op, form.lanes, p, q)?
+                ops::sm53_binary(fb, *op, form.lanes, *contract, p, q)?
             } else {
                 ops::f16_binary(fb, *op, form.lanes, p, q)?
             }
@@ -3873,7 +3878,14 @@ fn value(
         }
         S::FloatCompare { pred, form } => {
             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
-            ops::float_compare(fb, *pred, *form, p, q)?
+            if cx.plan.families.arith.sm53_half
+                && form.float_fmt() == Some(FloatFmt::Half)
+                && (1..=4).contains(&form.lanes)
+            {
+                ops::sm53_float_compare(fb, *pred, *form, p, q)?
+            } else {
+                ops::float_compare(fb, *pred, *form, p, q)?
+            }
         }
         S::Cast { kind, from, to } => {
             let p = a(cx, 0)?;
@@ -4001,9 +4013,22 @@ fn value(
             math::fast_tan(fb, *form, x, &lib, &divide)?
         }
         S::FloatFn { f, form, contract } => {
-            let test = nan::NanTest::for_modes(&cx.plan.families.arith.modes);
-            let lib = lib(cx);
-            math::float_fn(fb, *f, *form, *contract, test, xs, &lib)?
+            if cx.plan.families.arith.sm53_half
+                && form.float_fmt() == Some(FloatFmt::Half)
+                && (1..=4).contains(&form.lanes)
+            {
+                if let Some(v) = math::sm53_half_fn(fb, *f, form.lanes, xs)? {
+                    v
+                } else {
+                    let test = nan::NanTest::for_modes(&cx.plan.families.arith.modes);
+                    let lib = lib(cx);
+                    math::float_fn(fb, *f, *form, *contract, test, xs, &lib)?
+                }
+            } else {
+                let test = nan::NanTest::for_modes(&cx.plan.families.arith.modes);
+                let lib = lib(cx);
+                math::float_fn(fb, *f, *form, *contract, test, xs, &lib)?
+            }
         }
         S::Fma(f) => {
             let routine = match f.routine() {

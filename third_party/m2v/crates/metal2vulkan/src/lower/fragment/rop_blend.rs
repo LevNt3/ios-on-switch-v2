@@ -70,6 +70,8 @@ pub(crate) enum Channels {
     PackedFloat,
 }
 
+mod gm20b;
+
 /// The device's blend of one attachment, computed in the shader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RopBlend {
@@ -79,6 +81,8 @@ pub(crate) struct RopBlend {
     pub alpha: bool,
     /// The output has no alpha lane: the source's alpha is one.
     pub opaque_source: bool,
+    /// GM20B (`NativeShaderTarget::Sm53`) fixed-point 8-bit UNORM ROP blend.
+    pub gm20b_unorm8: bool,
 }
 
 fn factors(eq: &BlendEquation) -> [BlendFactor; 4] {
@@ -160,6 +164,7 @@ impl RopBlend {
             channels,
             alpha,
             opaque_source: false,
+            gm20b_unorm8: false,
         })
     }
 
@@ -167,6 +172,21 @@ impl RopBlend {
     pub(crate) fn with_opaque_source(self, opaque: bool) -> RopBlend {
         RopBlend {
             opaque_source: opaque,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_native_target(self, target: crate::device::NativeShaderTarget) -> RopBlend {
+        let gm20b_unorm8 = target == crate::device::NativeShaderTarget::Sm53
+            && matches!(
+                self.channels,
+                Channels::Unorm {
+                    steps: [255, 255, 255, 255],
+                    srgb: false,
+                }
+            );
+        RopBlend {
+            gm20b_unorm8,
             ..self
         }
     }
@@ -426,6 +446,9 @@ pub(crate) fn blend(
         Some(words) => Some(fb.convert(ConvOp::Bitcast, words, t)?),
         None => None,
     };
+    if b.gm20b_unorm8 {
+        return gm20b::blend_gm20b_unorm8(fb, b, (s, s1, d), c);
+    }
     let (s, s1, c, d) = match b.channels {
         Channels::Unorm { steps, srgb } => {
             let s = unit(fb, s)?;

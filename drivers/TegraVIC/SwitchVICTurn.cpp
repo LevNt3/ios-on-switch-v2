@@ -4,12 +4,13 @@
 #include "TegraVIC.h"
 #include "SwitchVICJobs.h"
 #include "SwitchVICMapping.h"
+#include "SwitchVICSlotPool.h"
 #include "SwitchNativeVICImage.h"
 #include "../NativeMobileDisplay/SwitchLandscapeRunABI.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 
 namespace {
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 uint32_t gForcedTraits;
 const void *gForcedBy;
 #endif
@@ -21,6 +22,8 @@ struct Turn {
     TegraVICJob job = {};
 };
 
+SwitchVICSlotPool<Turn, 8> gTurnPool;
+
 void releaseTurn(Turn *turn)
 {
     if (__atomic_sub_fetch(&turn->refs, 1, __ATOMIC_ACQ_REL))
@@ -31,7 +34,7 @@ void releaseTurn(Turn *turn)
         switch_gpu_backing_release(turn->source);
     if (turn->destination)
         switch_gpu_backing_release(turn->destination);
-    IODelete(turn, Turn, 1);
+    gTurnPool.release(turn);
 }
 
 void turnCompleted(void *context, int)
@@ -66,7 +69,7 @@ int switch_vic_turn_surface(const SwitchNativeSurfaceView &source, const TegraVI
     *why = "a turn without its picture, destination or write lease";
     if (!source.native || !destination || destination->baseOffset || !owned)
         return -22;
-    auto *turn = IONewZero(Turn, 1);
+    auto *turn = gTurnPool.acquire();
     if (!turn)
         return -12;
     turn->refs = 1;
@@ -135,7 +138,7 @@ int switch_vic_turn_defer(const TegraVICSurface *source, const TegraVICSurface *
     return 1;
 }
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 extern "C" SwitchDisplayTraits switch_display_traits(void)
 {
     SwitchDisplayTraits traits = kSwitchDisplayTraits;

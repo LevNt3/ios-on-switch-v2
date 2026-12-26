@@ -5,43 +5,24 @@
  *   a64holes DIR/dyld_shared_cache_arm64e
  */
 #include "../a64x/a64x.h"
-#include <fcntl.h>
+#include "../macho/macho_util.h"
+#include "tool_util.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
-static uint32_t u32(const uint8_t *p, uint64_t o)
+static inline uint32_t u32(const uint8_t *p, uint64_t o)
 {
-    uint32_t v;
-    memcpy(&v, p + o, 4);
-    return v;
+    return a64x_rd32(p + o);
 }
 
-static uint64_t u64(const uint8_t *p, uint64_t o)
+static inline uint64_t u64(const uint8_t *p, uint64_t o)
 {
-    uint64_t v;
-    memcpy(&v, p + o, 8);
-    return v;
+    return a64x_rd64(p + o);
 }
 
-static const uint8_t *mapfile(const char *path, uint64_t *sz)
-{
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        perror(path);
-        exit(1);
-    }
-    struct stat st;
-    fstat(fd, &st);
-    void *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    *sz = st.st_size;
-    return p;
-}
+#define mapfile a64x_mapfile
 
 static bool is_auth_check_brk(uint32_t w)
 {
@@ -51,8 +32,8 @@ static bool is_auth_check_brk(uint32_t w)
 
 static bool needs_stub(enum a64x_class c)
 {
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_FP16 ||
-           c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
+    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_PAC_PACGA ||
+           c == A64X_FP16 || c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
 }
 
 /* code-word bitmaps per cache file, from the images' instruction sections */
@@ -124,10 +105,7 @@ int a64x_cmd_holes(int argc, char **argv)
     static uint64_t fsz[512];
     for (uint32_t f = 0; f <= sub_cnt; f++) {
         char path[4096];
-        if (f == 0)
-            snprintf(path, sizeof(path), "%s", mainpath);
-        else
-            snprintf(path, sizeof(path), "%s%.32s", mainpath, (const char *)(m + sub_off + 56 * (f - 1) + 24));
+        a64x_dsc_subcache_path(path, sizeof(path), mainpath, m, sub_off, f);
         fb[f] = mapfile(path, &fsz[f]);
         codebits[f] = calloc(fsz[f] / 32 + 1, 1);
         uint32_t moff = u32(fb[f], 0x10), mcnt = u32(fb[f], 0x14);
@@ -138,13 +116,7 @@ int a64x_cmd_holes(int argc, char **argv)
     }
     mark_code(m, fb);
     for (uint32_t f = 0; f <= sub_cnt; f++) {
-        char path[4096];
-        if (f == 0)
-            snprintf(path, sizeof(path), "%s", mainpath);
-        else
-            snprintf(path, sizeof(path), "%s%.32s", mainpath, (const char *)(m + sub_off + 56 * (f - 1) + 24));
-        uint64_t sz;
-        const uint8_t *b = mapfile(path, &sz);
+        const uint8_t *b = fb[f];
         uint32_t moff = u32(b, 0x10), mcnt = u32(b, 0x14);
         for (uint32_t i = 0; i < mcnt; i++) {
             const uint8_t *e = b + moff + 32 * i;

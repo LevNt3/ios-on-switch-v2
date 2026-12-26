@@ -20,6 +20,7 @@ TEST(GM20BTwinRule, TheMeasuredDrawsTakeTheTwin)
     for (uint32_t quads : {1u, 4u, 16u})
         EXPECT_TRUE(gm20b::twinTaken(measured(3, 6 * quads, 64 * 64))) << quads;
     EXPECT_TRUE(gm20b::twinTaken(measured(3, 6, 1280 * 720)));
+    EXPECT_TRUE(gm20b::twinTaken(measured(3, 6, 1920 * 1080)));
     EXPECT_TRUE(gm20b::twinTaken(measured(4, 4, 320 * 180)));
     EXPECT_TRUE(gm20b::twinTaken(measured(3, 3, 64 * 64)));
 }
@@ -28,18 +29,19 @@ TEST(GM20BTwinRule, PastTheMeasuredTrianglesAndAreasTheStorageFormStays)
 {
     EXPECT_FALSE(gm20b::twinTaken(measured(3, 3 * 33, 64 * 64)));
     EXPECT_FALSE(gm20b::twinTaken(measured(3, 6, 63 * 64)));
-    EXPECT_FALSE(gm20b::twinTaken(measured(3, 6, 1280 * 721)));
+    EXPECT_FALSE(gm20b::twinTaken(measured(3, 6, 1920 * 1081)));
     EXPECT_FALSE(gm20b::twinTaken(measured(3, 0, 64 * 64)));
 }
 
-// The bound over triangle count and render area: one quad at any admitted area; up to 32 triangles only over a pass of at
-// most 4 x 64x64. Boot 22's ui.glass_sidebar meshes (8-10 triangles over 1280x720) keep the storage form.
+// The bound over triangle count and render area: one quad at any admitted area (up to 1920x1080); up to 32 triangles
+// over a pass of at most 512x512 (covering rounded-rect glass cards). Boot 22's ui.glass_sidebar meshes (8-10 triangles
+// over 1280x720) keep the storage form.
 TEST(GM20BTwinRule, MoreThanOneQuadTakesTheTwinOnlyOverASmallPass)
 {
-    constexpr uint64_t kAreas[] = {64 * 64, 128 * 128, 256 * 256, 1280 * 720};
+    constexpr uint64_t kAreas[] = {64 * 64, 128 * 128, 256 * 256, 512 * 512, 1280 * 720, 1920 * 1080};
     for (uint32_t n : {1u, 2u, 3u, 8u, 10u, 16u, 32u, 33u})
         for (uint64_t area : kAreas) {
-            const bool expected = n <= 2 || (n <= 32 && area <= 4 * 64 * 64);
+            const bool expected = n <= 2 || (n <= 32 && area <= 512 * 512);
             EXPECT_EQ(gm20b::twinTaken(measured(3, 3 * n, area)), expected) << n << " triangles over " << area;
         }
     for (uint32_t n : {8u, 9u, 10u})
@@ -86,6 +88,24 @@ TEST(GM20BTwinRule, RefusedShapesKeepTheStorageForm)
     EXPECT_FALSE(gm20b::twinTaken(a));
     EXPECT_FALSE(gm20b::twinTaken(measured(1, 2, 64 * 64))) << "lines";
     EXPECT_FALSE(gm20b::twinTaken(measured(0, 1, 64 * 64))) << "a point";
+}
+
+TEST(GM20BTwinRule, IndexedQuadStripAndDisjointMultiQuadsTakeTheTwinAtFullScreen)
+{
+    gm20b::TwinAsk stripQuad = measured(4, 4, 1280 * 720);
+    stripQuad.shape.indexed = true;
+    EXPECT_TRUE(gm20b::twinTaken(stripQuad));
+
+    gm20b::TwinAsk multi = measured(3, 6 * 8, 1280 * 720);
+    EXPECT_FALSE(gm20b::twinTaken(multi));
+    multi.disjointQuads = true;
+    EXPECT_TRUE(gm20b::twinTaken(multi));
+
+    gm20b::TwinAsk restartMulti = measured(4, 9, 1280 * 720);
+    restartMulti.shape.indexed = true;
+    EXPECT_FALSE(gm20b::twinTaken(restartMulti));
+    restartMulti.disjointQuads = true;
+    EXPECT_TRUE(gm20b::twinTaken(restartMulti));
 }
 
 }  // namespace

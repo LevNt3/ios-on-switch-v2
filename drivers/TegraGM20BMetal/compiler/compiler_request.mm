@@ -17,6 +17,7 @@ namespace switch_compiler {
 namespace {
 
 constexpr size_t kSystemLibraries = 256;
+constexpr size_t kSystemFacts = 4096;
 constexpr char kKernelPrefix[] = "kernel | ";
 
 bool airOf(const gm20b::CompileRequest &r, const std::vector<std::map<std::string, gm20b::AirHash>> &air,
@@ -100,12 +101,25 @@ bool kernelKey(Prepared &p, const std::vector<std::map<std::string, gm20b::AirHa
     const std::string own = kKernelPrefix + state + shape;
     if (r.key.compare(0, own.size(), own))
         return why = "a kernel request whose key is not its function's: " + keyDifference(r.key, own), false;
-    const std::string region = " | region=1";
-    const bool regionKey =
-        r.key.size() > region.size() && !r.key.compare(r.key.size() - region.size(), region.size(), region);
-    if (k.regionMode != regionKey)
+    const auto endsWith = [&](const std::string &suffix) {
+        return r.key.size() > suffix.size() && !r.key.compare(r.key.size() - suffix.size(), suffix.size(), suffix);
+    };
+    const uint8_t regionKey = endsWith(" | region=2")   ? gm20b::kComputeRegionMasked
+                              : endsWith(" | region=1") ? gm20b::kComputeRegionSplit
+                                                        : gm20b::kComputeRegionNone;
+    if (k.regionMode != regionKey) {
+        const char *modeName = k.regionMode == gm20b::kComputeRegionMasked  ? "masked"
+                               : k.regionMode == gm20b::kComputeRegionSplit ? "regions"
+                                                                            : "one grid";
         return why = std::string("a kernel request whose key names another dispatch mode than its dispatch's (") +
-                     (k.regionMode ? "regions" : "one grid") + "): its key " + key_difference::excerpt(r.key, 0),
+                     modeName + "): its key " + key_difference::excerpt(r.key, 0),
+               false;
+    }
+    uint32_t imageblock[2];
+    if (!gm20b::parseComputeImageblock(r.key, imageblock) || memcmp(imageblock, k.imageblock, sizeof imageblock))
+        return why = "a kernel request whose key names another imageblock size than its dispatch's (" +
+                     std::to_string(k.imageblock[0]) + " by " + std::to_string(k.imageblock[1]) + "): its key " +
+                     key_difference::excerpt(r.key, 0),
                false;
     p.packKey = r.key.substr(sizeof kKernelPrefix - 1);
     p.key = gm20b::kernelCacheKey(stack, p.packKey);
@@ -208,15 +222,36 @@ bool SystemLibraries::air(const std::string &path, std::map<std::string, gm20b::
     if (!gm20b::metallibAirHashes(real, out))
         return why = "not a metallib: " + path, false;
     std::lock_guard<std::mutex> l(lock_);
-    if (read_.size() < kSystemLibraries)
+    if (read_.size() < kSystemLibraries) {
         read_[path] = out;
+        resolved_[path] = std::move(real);
+    }
     return true;
 }
 
 std::string SystemLibraries::facts(const std::string &path, const std::string &function)
 {
-    std::string real, why;
-    return resolve(root_, path, real, why) ? gm20b::metallibListedFacts(real, function) : std::string();
+    const auto key = std::make_pair(path, function);
+    std::string real;
+    {
+        std::lock_guard<std::mutex> l(lock_);
+        const auto found = facts_.find(key);
+        if (found != facts_.end())
+            return found->second;
+        const auto res = resolved_.find(path);
+        if (res != resolved_.end())
+            real = res->second;
+    }
+    std::string why;
+    if (real.empty() && !resolve(root_, path, real, why))
+        return std::string();
+    std::string out = gm20b::metallibListedFacts(real, function);
+    std::lock_guard<std::mutex> l(lock_);
+    if (resolved_.size() < kSystemLibraries)
+        resolved_.emplace(path, std::move(real));
+    if (facts_.size() < kSystemFacts)
+        facts_.emplace(key, out);
+    return out;
 }
 
 std::string restacked(const std::string &bytes, uint64_t stack)

@@ -47,23 +47,13 @@ enum LayersPastDepthCases {
     static func drawn(_ gpu: GPU, _ f: Format, _ state: MTLRenderPipelineState, _ run: Run) async throws -> String {
         let colour = try LayersPastCases.array(gpu, .rgba8Unorm, layers: 4)
         let zeta = try LayersPastCases.array(gpu, f.format, layers: 2)
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = run.depthCompare
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = run.stencilCompare
-        d.frontFaceStencil = face
-        d.backFaceStencil = face
-        guard let tests = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no state") }
+        let tests = try gpu.stencilState(compare: run.stencilCompare, depthCompare: run.depthCompare)
         try await gpu.run { commands in
             let fill = MTLRenderPassDescriptor()
             attach(fill, f, zeta, load: .clear, depth: run.filledDepth, stencil: run.filledStencil)
             fill.renderTargetArrayLength = 2
             commands.makeRenderCommandEncoder(descriptor: fill)!.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(colour, clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
             attach(pass, f, zeta, load: run.load, depth: run.clearDepth, stencil: run.clearStencil)
             pass.renderTargetArrayLength = 4
             let e = commands.makeRenderCommandEncoder(descriptor: pass)!
@@ -111,9 +101,7 @@ enum LayersPastDepthCases {
         let colour = try gpu.texture(.rgba8Unorm, 1280, 720, usage: [.renderTarget])
         let depth = try gpu.texture(.depth32Float, 1280, 720, usage: [.renderTarget])
         let state = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm, depth: .depth32Float)
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .less
-        guard let less = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        let less = try gpu.depthStencil(.less)
         var least = Double.infinity
         for _ in 0 ..< runs {
             try await gpu.run { commands in
@@ -122,10 +110,7 @@ enum LayersPastDepthCases {
                 commands.makeRenderCommandEncoder(descriptor: fill)!.endEncoding()
             }
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = colour
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
+                let pass = GPU.pass(colour)
                 attach(pass, .d32f, depth, load: load, depth: 0.25, stencil: 0)
                 let e = commands.makeRenderCommandEncoder(descriptor: pass)!
                 e.setRenderPipelineState(state)

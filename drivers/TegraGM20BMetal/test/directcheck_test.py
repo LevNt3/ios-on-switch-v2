@@ -34,6 +34,30 @@ def sample(corpora: list[Path]) -> list[str]:
     return extended[:EXTENDED] + plain[:PLAIN]
 
 
+def _merged_root(target: Path, roots: list[Path]) -> Path:
+    if len(roots) == 1:
+        return roots[0].resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    overlay_names: dict[str, list[Path]] = {}
+    for overlay in roots[1:]:
+        if overlay.is_dir():
+            for entry in sorted(overlay.iterdir()):
+                overlay_names.setdefault(entry.name, []).append(entry)
+    base = roots[0]
+    if base.is_dir():
+        for entry in sorted(base.iterdir()):
+            if entry.name not in overlay_names:
+                (target / entry.name).symlink_to(entry.resolve())
+            elif entry.is_dir():
+                _merged_root(target / entry.name, [entry, *overlay_names.pop(entry.name)])
+    for name, entries in overlay_names.items():
+        if len(entries) == 1:
+            (target / name).symlink_to(entries[0].resolve())
+        else:
+            _merged_root(target / name, entries)
+    return target
+
+
 class Directcheck(unittest.TestCase):
     def test_records_are_the_packs(self) -> None:
         work = Path(tempfile.mkdtemp(dir=os.environ.get('TEST_TMPDIR')))
@@ -46,7 +70,8 @@ class Directcheck(unittest.TestCase):
         self.assertTrue(
             any(EXTENDED_COLOUR.search(line) for line in lines), 'the corpora name no extended-range colour'
         )
-        env = dict(os.environ, PROBE_LIB_ROOT=str(Path(INPUTS['lib_root']).resolve()))
+        roots = [Path(INPUTS['lib_root']), *(Path(p) for p in INPUTS.get('overlay_roots', ()) if Path(p).is_dir())]
+        env = dict(os.environ, PROBE_LIB_ROOT=str(_merged_root(work / 'lib_root', roots)))
         runs = []
         for shard in range(SHARDS):
             corpus = work / f'corpus{shard}.log'

@@ -98,6 +98,7 @@ bool Kernel::open(std::string &err)
     }
     volatileWrites_ = (info_.flags & TegraGM20BInfoVolatileWrites) != 0;
     sameUses_ = (info_.flags & TegraGM20BInfoSameUses) != 0;
+    packCpuWire_ = (info_.flags & TegraGM20BInfoPackCpuWire) != 0;
     const uint64_t start = (info_.va_start + kVaGranule - 1) & ~(kVaGranule - 1);
     uint64_t end = info_.va_end & ~(kVaGranule - 1);
     if (supportsPackImage() && end > TGM_PACK_WINDOW_VA)
@@ -116,6 +117,22 @@ int Kernel::packImageMap(const TegraGM20BAbiPackCpuRange *cpuRanges, uint32_t cp
     if (cpuRangeCount > TegraGM20BMaxPackCpuRanges || (cpuRangeCount && !cpuRanges))
         return kIOReturnBadArgument;
     TegraGM20BAbiPackImageMap in = {};
+    in.cpu_range_count = cpuRangeCount;
+    for (uint32_t i = 0; i < cpuRangeCount; ++i)
+        in.cpu_ranges[i] = cpuRanges[i];
+    return call(TegraGM20BMethodPackImageMap, &in, sizeof in, &reply, sizeof reply);
+}
+
+int Kernel::packImageWireCpu(const TegraGM20BAbiPackCpuRange *cpuRanges, uint32_t cpuRangeCount,
+                             TegraGM20BAbiPackImageMapReply &reply)
+{
+    reply = {};
+    if (!supportsPackImage() || !supportsPackCpuWire())
+        return kIOReturnUnsupported;
+    if (!cpuRangeCount || cpuRangeCount > TegraGM20BMaxPackCpuRanges || !cpuRanges)
+        return kIOReturnBadArgument;
+    TegraGM20BAbiPackImageMap in = {};
+    in.flags = TegraGM20BPackMapWireCpuOnly;
     in.cpu_range_count = cpuRangeCount;
     for (uint32_t i = 0; i < cpuRangeCount; ++i)
         in.cpu_ranges[i] = cpuRanges[i];

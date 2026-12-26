@@ -72,16 +72,20 @@ def layout(
         by_pac[pac].append(i)
     hints = {int(k): v for k, v in table.get('hints', {}).get('layout', {}).items()}
     guard = interface.get('guard')
-    named, found = {}, {}
+    named, found, errors = {}, {}, []
     for key, method in interface['methods'].items():
-        hit = [i for i in by_pac.get(kernelcache.discriminator(pac_root(method)), []) if i not in hints]
-        if len(hit) == 1:
+        if key in hints.values():
+            continue
+        # A discriminator is 16 bits, so another slot's root name can share it
+        hit = by_pac.get(kernelcache.discriminator(pac_root(method)), [])
+        if len(hit) > 1:
+            errors.append(f'{key}: slots {hit} all carry the PAC of {pac_root(method)}; a hint must place it')
+        elif hit and hit[0] not in hints:
             named[hit[0]] = key
             found[key] = f'slot {hit[0]} by PAC of {pac_root(method)}'
     for slot, key in hints.items():
         named[slot] = key
         found[key] = f'slot {slot} by hint'
-    errors = []
     for i, target, _ in slots:
         own = parent.get(i) != target
         key = named.get(i)
@@ -199,6 +203,8 @@ def functions(body: Body, find: Callable[[dict], int], table: dict) -> tuple[dic
             addresses[key], found[key] = 'unported', 'not located in this kind yet'
         elif 'at' in hint:
             at, want = int(hint['at'], 16), [int(w, 16) for w in hint['body'].split()]
+            if BTI_C in want:
+                raise SystemExit(f'{key}: its hint body holds a BTI landing pad ({BTI_C:08x}), which is never compared')
             got = body(at, len(want))
             if got != want:
                 words = 'no function starts there' if got is None else ' '.join(f'{w:08x}' for w in got)

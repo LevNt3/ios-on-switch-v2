@@ -141,7 +141,7 @@ class NativeSeedTests(unittest.TestCase):
 
     def test_missing_duplicate_and_mislabeled_regions_fail_coverage(self):
         original = self.region_rows()
-        for change in ('missing', 'duplicate', 'shape', 'mode', 'mask', 'key', 'input'):
+        for change in ('missing', 'duplicate', 'shape', 'mode', 'mode_int', 'mask', 'key', 'input'):
             with self.subTest(change=change):
                 rows = copy.deepcopy(original)
                 if change == 'missing':
@@ -152,6 +152,8 @@ class NativeSeedTests(unittest.TestCase):
                     rows[1]['local'][0] = 4
                 elif change == 'mode':
                     rows[1]['regionMode'] = False
+                elif change == 'mode_int':
+                    rows[1]['regionMode'] = 1
                 elif change == 'mask':
                     rows[1]['region'] = 15
                 elif change == 'key':
@@ -240,6 +242,36 @@ class NativeSeedTests(unittest.TestCase):
         self.assertEqual(struct.unpack('<6I', records[8:32]), (1, 8, 1, 1, 1, 0))
         self.assertEqual(records[32:64], int(self.stack, 16).to_bytes(32, 'little'))
         self.assertEqual(outputs[0][f'rec-{self.stack}/packs/000'][:23], b'validated native record')
+
+    def test_empty_bucket_skips_native_seed_and_marks_empty_manifest(self):
+        lines = self.root / 'empty.log'
+        lines.write_text('C ok=1 form=f opt=0 | k k0 |\n# derived\n')
+        out = self.root / 'empty_out'
+        work = self.root / 'work_empty'
+        work.mkdir()
+        args = argparse.Namespace(
+            raw=self.root / 'missing_raw',
+            root=None,
+            overlay_root=[],
+            store=self.root / 'missing_store.json',
+            qc=self.root / 'missing_qc.metallib',
+            lines=lines,
+            embedded=[],
+            out=out,
+        )
+        native_seed.bucket(args, work)
+        self.assertTrue(native_seed._is_empty_bucket(out))
+        (out / 'manifest.json').write_text(json.dumps({'schema': 1, 'empty': True, 'records': [{'status': 'made'}]}))
+        with self.assertRaises(ValueError):
+            native_seed._is_empty_bucket(out)
+
+    def test_store_view_supports_overlay_only_and_empty_roots(self):
+        store = self.root / 'overlay_store'
+        data_lib = self.root / 'lib.metallib'
+        data_lib.write_bytes(b'metal')
+        native_seed.store_view(store, None, {'a' * 64: str(data_lib)}, [])
+        self.assertTrue((store / 'root').is_dir())
+        self.assertEqual((store / 'data' / ('a' * 64 + '.metallib')).resolve(), data_lib.resolve())
 
 
 if __name__ == '__main__':

@@ -19,6 +19,7 @@
 #include "plain_rows.h"
 #include "rotated_pass.h"
 #include "twod_fill.h"
+#include <cmath>
 
 // What stands for a texture's memory in its blit encoder's order (gm20b::BlitEncoder::access): its surface, its buffer, or the
 // texture a view views
@@ -370,6 +371,169 @@ static bool copyPlanePair(gm20b::CommandBuffer *rc, gm20b::BlitEncoder *be, cons
     return true;
 }
 
+// Decode a packed FillRecord texel back to PassDesc clear floats for formats where GM20B CLEAR_SURFACE reproduces
+// the packed bytes exactly (no rounding ambiguity between fillTexel and clearValue).
+static bool fillClearColor(uint32_t format, const uint8_t texel[16], uint8_t bytes, float clear[4])
+{
+    clear[0] = clear[1] = clear[2] = 0.0f;
+    clear[3] = 1.0f;
+    const auto srgbLinear = [](uint8_t k) {
+        const double e = k / 255.0;
+        return float(e <= 0.04045 ? e / 12.92 : std::pow((e + 0.055) / 1.055, 2.4));
+    };
+    const auto halfChannels = [&](uint32_t n) {
+        if (bytes != 2 * n)
+            return false;
+        for (uint32_t i = 0; i < n; i++) {
+            _Float16 h;
+            memcpy(&h, texel + 2 * i, 2);
+            const float v = float(h);
+            if (!std::isfinite(v))
+                return false;
+            clear[i] = v;
+        }
+        return true;
+    };
+    const auto floatChannels = [&](uint32_t n) {
+        if (bytes != 4 * n)
+            return false;
+        for (uint32_t i = 0; i < n; i++) {
+            float v;
+            memcpy(&v, texel + 4 * i, 4);
+            if (!std::isfinite(v))
+                return false;
+            clear[i] = v;
+        }
+        return true;
+    };
+    const auto unorm16Channels = [&](uint32_t n) {
+        if (bytes != 2 * n)
+            return false;
+        for (uint32_t i = 0; i < n; i++) {
+            uint16_t k;
+            memcpy(&k, texel + 2 * i, 2);
+            clear[i] = float(k) / 65535.0f;
+        }
+        return true;
+    };
+    switch (format) {
+    case 10:  // R8Unorm
+        if (bytes != 1)
+            return false;
+        clear[0] = texel[0] / 255.0f;
+        return true;
+    case 30:  // RG8Unorm
+        if (bytes != 2)
+            return false;
+        clear[0] = texel[0] / 255.0f;
+        clear[1] = texel[1] / 255.0f;
+        return true;
+    case 70:  // RGBA8Unorm
+        if (bytes != 4)
+            return false;
+        for (int i = 0; i < 4; i++)
+            clear[i] = texel[i] / 255.0f;
+        return true;
+    case 80:  // BGRA8Unorm
+        if (bytes != 4)
+            return false;
+        clear[0] = texel[2] / 255.0f;
+        clear[1] = texel[1] / 255.0f;
+        clear[2] = texel[0] / 255.0f;
+        clear[3] = texel[3] / 255.0f;
+        return true;
+    case 71:  // RGBA8Unorm_sRGB
+        if (bytes != 4)
+            return false;
+        clear[0] = srgbLinear(texel[0]);
+        clear[1] = srgbLinear(texel[1]);
+        clear[2] = srgbLinear(texel[2]);
+        clear[3] = texel[3] / 255.0f;
+        return true;
+    case 81:  // BGRA8Unorm_sRGB
+        if (bytes != 4)
+            return false;
+        clear[0] = srgbLinear(texel[2]);
+        clear[1] = srgbLinear(texel[1]);
+        clear[2] = srgbLinear(texel[0]);
+        clear[3] = texel[3] / 255.0f;
+        return true;
+    case 90:  // RGB10A2Unorm
+    case 94:  // BGR10A2Unorm
+        if (bytes != 4)
+            return false;
+        {
+            uint32_t w;
+            memcpy(&w, texel, 4);
+            const float c0 = float(w & 1023u) / 1023.0f, c1 = float((w >> 10) & 1023u) / 1023.0f,
+                        c2 = float((w >> 20) & 1023u) / 1023.0f;
+            clear[0] = format == 94 ? c2 : c0;
+            clear[1] = c1;
+            clear[2] = format == 94 ? c0 : c2;
+            clear[3] = float((w >> 30) & 3u) / 3.0f;
+        }
+        return true;
+    case 20:  // R16Unorm
+        return unorm16Channels(1);
+    case 60:  // RG16Unorm
+        return unorm16Channels(2);
+    case 110:  // RGBA16Unorm
+        return unorm16Channels(4);
+    case 25:  // R16Float
+        return halfChannels(1);
+    case 65:  // RG16Float
+        return halfChannels(2);
+    case 115:  // RGBA16Float
+        return halfChannels(4);
+    case 55:  // R32Float
+        return floatChannels(1);
+    case 105:  // RG32Float
+        return floatChannels(2);
+    case 125:  // RGBA32Float
+        return floatChannels(4);
+    default:
+        return false;
+    }
+}
+
+// Whole-level fill of a compressed renderable target via a clear-only 3D pass so CLEAR_SURFACE keeps ZBC compression
+// instead of forcing the copy engine to decompress and write every byte.
+static bool clearCompressedFill(gm20b::CommandBuffer *rc, gm20b::BlitEncoder *&be, const gm20b::Texture &image,
+                                const gm20b::FillRecord &f)
+{
+    if (!image.comptags || !image.blockLinear || !image.renderable || image.shadowTarget || image.memoryless ||
+        image.zeta || image.zetaPages || image.type == gm20b::fx::kTexThreeD ||
+        image.type == gm20b::fx::kTexOneDBuffer || image.rotation || f.words || f.bytes != image.bpp || f.x0 || f.y0 ||
+        f.x1 != image.width || f.y1 != image.height || f.z0 || f.z1 != 1 ||
+        (image.import && image.import->kernelTiled()))
+        return false;
+    const gm20b::FormatInfo *fi = gm20b::formatInfo(image.format);
+    if (!fi || !fi->rt || fi->bpp != image.bpp)
+        return false;
+    float clear[4];
+    if (!fillClearColor(image.format, f.texel, f.bytes, clear))
+        return false;
+    gm20b::Texture target = image;
+    target.va += uint64_t(f.layer) * target.layerBytes;
+    target.layers = 1;
+    target.type = gm20b::fx::kTexTwoD;
+    target.tic = 0;
+    be->end();
+    gm20b::PassDesc p;
+    p.count = 1;
+    p.width = target.width;
+    p.height = target.height;
+    p.color[0].texture = &target;
+    p.color[0].load = gm20b::ColorAttachment::Clear;
+    p.color[0].store = true;
+    memcpy(p.color[0].clear, clear, sizeof clear);
+    gm20b::RenderEncoder *re = rc->render(p);
+    if (re)
+        re->end();
+    be = rc->blit();
+    return re != nullptr;
+}
+
 // A fill's units into each image of `image` (fill_record.h): a turned plane's region turned as Metal stores it, a
 // multisampled one's every sample, a 3D level's planes; the 2D engine's solid rectangle where rule clear.twod holds for the
 // format and memory (twod_fill.h), else the copy engine's constants
@@ -412,7 +576,8 @@ static void fillImage(gm20b::BlitEncoder *be, gm20b::Texture image, const gm20b:
 }
 
 bool encodeBlit(SwitchMetalCommandBuffer *cb, const Cmd &c, gm20b::CommandBuffer *rc, gm20b::BlitEncoder *&be,
-                std::set<SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh, const char **why)
+                std::set<__unsafe_unretained SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh,
+                const char **why)
 {
     switch (c.op) {
     case OpCopyTexture: {
@@ -573,16 +738,19 @@ bool encodeBlit(SwitchMetalCommandBuffer *cb, const Cmd &c, gm20b::CommandBuffer
     case OpFillTexture: {
         SwitchMetalTexture *t = (__bridge SwitchMetalTexture *)c.obj;
         useTexture(rc, t, true);
-        be->access(nullptr, memoryOf(t));
         if (!fresh.empty())
             fresh.erase(t);
         standInFresh.erase(t);
         uint64_t words[gm20b::kFillRecordWords];
         for (uint32_t k = 0; k < gm20b::kFillRecordWords; k++)
             words[k] = extra(cb, c.x + gm20b::kFillCallWords + k);
+        const gm20b::FillRecord fill = gm20b::unpackFill(words);
         gm20b::Texture image;
         blitImage(t, uint32_t(c.c), image);
-        fillImage(be, image, gm20b::unpackFill(words));
+        if (!clearCompressedFill(rc, be, image, fill)) {
+            be->access(nullptr, memoryOf(t));
+            fillImage(be, image, fill);
+        }
         copyToCallerPages(be, rc, t);
         break;
     }

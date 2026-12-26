@@ -108,6 +108,25 @@ extension X1TwodProbes {
         }.joined(separator: ",")
     }
 
+    static func runScale(
+        _ gpu: GPU, src: MTLTexture, format: MTLPixelFormat, from: Int, to: Int, point: Bool
+    ) async throws -> (written: MTLTexture, batch: ArmBatch, du: UInt64) {
+        let written = try gpu.texture(format, to, to, usage: [.renderTarget, .shaderRead])
+        let du = (UInt64(from) << 32) / UInt64(to)
+        let batch = try await gpu.run(forms: "") { commands in
+            let blit = commands.makeBlitCommandEncoder()!
+            try GM20BProbe.engine(
+                commands,
+                [
+                    "kind": "scale", "read": src, "written": written, "du": du, "dv": du, "sx": du / 2,
+                    "sy": du / 2, "bilinear": point ? 0 : 1, "corner": 1,
+                ]
+            )
+            blit.endEncoding()
+        }
+        return (written, batch, du)
+    }
+
     /// gpu.x1.twod_scale (copy.twod, METALMAP d4/d18): scaled copies by the 2D engine, point and bilinear, corner origin
     /// at half a step (the mip chain's sampling, fx::kGm20bSampling), at 1:1, 2:1, 3:7 (up) and 3:2 (down), against
     /// the CPU's filter of the source's known codes under each reading (Filter) and rounding. A cell grades against
@@ -134,19 +153,9 @@ extension X1TwodProbes {
                 let srcVal = sourceValues(codes, format, linearSrgb: false)
                 let srcLin = srgb ? sourceValues(codes, format, linearSrgb: true) : []
                 for point in [true, false] {
-                    let written = try gpu.texture(format.pixelFormat, to, to, usage: [.renderTarget, .shaderRead])
-                    let du = (UInt64(from) << 32) / UInt64(to)
-                    let batch = try await gpu.run(forms: "") { commands in
-                        let blit = commands.makeBlitCommandEncoder()!
-                        try GM20BProbe.engine(
-                            commands,
-                            [
-                                "kind": "scale", "read": src, "written": written, "du": du, "dv": du, "sx": du / 2,
-                                "sy": du / 2, "bilinear": point ? 0 : 1, "corner": 1,
-                            ]
-                        )
-                        blit.endEncoding()
-                    }
+                    let (written, batch, du) = try await runScale(
+                        gpu, src: src, format: format.pixelFormat, from: from, to: to, point: point
+                    )
                     ops += batch.taken["ops"] ?? 0
                     let name = "\(format.name)_\(ratio)_\(point ? "point" : "linear")"
                     guard batch.path == "gm20b" else {

@@ -11,6 +11,11 @@ extern "C" {
 // Returns 0; every failure panics with a one-line reason.
 int switch_buttons_start(void);
 
+// System sleep (drivers/SwitchSuspend): quiesce the shared PMIC IRQ before tegra_i2c_suspend(), then drain latched
+// interrupt state and re-enable it after tegra_i2c_resume().
+void switch_buttons_suspend(void);
+void switch_buttons_resume(void);
+
 #ifdef __cplusplus
 }
 #endif

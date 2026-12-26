@@ -12,14 +12,14 @@ struct NativeMemorylessCpuTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false
+        let gpu = try FacadeRun.device()
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .rgba8Unorm,
+            16,
+            16,
+            usage: .renderTarget,
+            storage: .memoryless
         )
-        descriptor.storageMode = .memoryless
-        descriptor.usage = .renderTarget
         guard let texture = gpu.device.makeTexture(descriptor: descriptor) else { throw TestFailure("no texture") }
         let region = MTLRegionMake2D(0, 0, 16, 16)
         let written = [UInt8](repeating: 0x5a, count: 16 * 16 * 4)

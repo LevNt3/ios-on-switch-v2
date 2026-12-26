@@ -104,16 +104,10 @@ final class ShapeArms {
         let target = try gpu.texture(format, width, 1)
         let state = try gpu.render(fragment: fragment, format: format)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(texture, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         return try await gpu.read(target, bytesPerPixel: format == .rgba32Float ? 16 : format == .rgba16Float ? 8 : 4)
@@ -127,17 +121,11 @@ final class ShapeArms {
             throw TestFailure("no sampler")
         }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(texture, index: 0)
             encoder.setFragmentSamplerState(sampler, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         let bytes = try await gpu.read(target, bytesPerPixel: 4)

@@ -407,11 +407,13 @@ TEST_F(DeviceFetch, TheBarrierFormDrawsEveryShapeAsOneFetchMacroCall)
 
 // A long draw's words are a short one's: the CPU writes one call whatever the primitive count. The channel's first draw
 // also writes what its context leaves unknown (SET_RT_LAYER, SET_ANTI_ALIAS_ALPHA_CONTROL, SET_SAMPLE_MASK_X0_Y0..X1_Y1:
-// Device::newContext), so the draws compared come after one.
+// Device::newContext) and binds the state, whose segment the channel still holds at the later command buffers'
+// draws (HeldSegment), so the draws compared come after one.
 TEST_F(DeviceFetch, AFetchDrawsWordsDoNotGrowWithItsPrimitives)
 {
     gm20b::Pipeline *pl = pipeline(false);
     ASSERT_NE(pl, nullptr);
+    ASSERT_TRUE(pl->segment) << "the state's words stay inline, so every command buffer binds them again";
     size_t sizes[3] = {};
     std::multiset<uint32_t> methods[3];
     uint32_t k = 0;
@@ -433,11 +435,15 @@ TEST_F(DeviceFetch, AFetchDrawsWordsDoNotGrowWithItsPrimitives)
                         std::inserter(firstOnly, firstOnly.end()));
     std::set_difference(methods[1].begin(), methods[1].end(), methods[0].begin(), methods[0].end(),
                         std::inserter(secondOnly, secondOnly.end()));
-    EXPECT_EQ(firstOnly, (std::multiset<uint32_t>{NVB197_SET_RT_LAYER, NVB197_SET_ANTI_ALIAS_ALPHA_CONTROL,
-                                                  NVB197_SET_SAMPLE_MASK_X0_Y0, NVB197_SET_SAMPLE_MASK_X1_Y0,
-                                                  NVB197_SET_SAMPLE_MASK_X0_Y1, NVB197_SET_SAMPLE_MASK_X1_Y1,
-                                                  NVB197_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI,
-                                                  NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI}));
+    constexpr uint32_t kVertex = NVB197_SET_PIPELINE_SHADER_TYPE_VERTEX, kPixel = NVB197_SET_PIPELINE_SHADER_TYPE_PIXEL;
+    EXPECT_EQ(firstOnly, (std::multiset<uint32_t>{
+                             NVB197_SET_RT_LAYER, NVB197_SET_ANTI_ALIAS_ALPHA_CONTROL, NVB197_SET_SAMPLE_MASK_X0_Y0,
+                             NVB197_SET_SAMPLE_MASK_X1_Y0, NVB197_SET_SAMPLE_MASK_X0_Y1, NVB197_SET_SAMPLE_MASK_X1_Y1,
+                             NVB197_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, NVB197_INVALIDATE_SAMPLER_CACHE_NO_WFI,
+                             NVB197_SET_ITERATED_BLEND_OPTIMIZATION, NVB197_SET_HYBRID_ANTI_ALIAS_CONTROL,
+                             NVB197_SET_PIXEL_SHADER_INTERLOCK_CONTROL, NVB197_SET_CT_WRITE(0),
+                             NVB197_SET_PIPELINE_PROGRAM(kVertex), NVB197_SET_PIPELINE_REGISTER_COUNT(kVertex),
+                             NVB197_SET_PIPELINE_PROGRAM(kPixel), NVB197_SET_PIPELINE_REGISTER_COUNT(kPixel)}));
     EXPECT_EQ(secondOnly, (std::multiset<uint32_t>{NVB197_NO_OPERATION, NVB197_NO_OPERATION}));
     EXPECT_EQ(sizes[1], sizes[2]);
 }

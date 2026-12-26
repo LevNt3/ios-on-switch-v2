@@ -34,11 +34,11 @@ struct RasterOrderScene: GPUScene {
                 destinationLevel: 0, destinationOrigin: MTLOrigin()
             )
             blit.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .dontCare
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                load: .dontCare,
+                store: .dontCare
+            ))!
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentTexture(words, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: Self.quads)

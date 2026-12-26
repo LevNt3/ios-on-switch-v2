@@ -15,6 +15,8 @@ load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_test")
 
+package(default_visibility = ["//translate/arm64e:__subpackages__"])
+
 lint_files()
 
 host_library(
@@ -28,6 +30,7 @@ host_library(
         "//translate/arm64e:a64x/a64x_vlive.h",
     ],
     hdrs = ["//translate/arm64e:a64x/a64x.h"],
+    alwayslink = False,
 )
 
 host_library(
@@ -43,6 +46,7 @@ host_library(
         "//translate/arm64e:macho/pt_entries.c",
         "//translate/arm64e:macho/pt_verify.c",
         "//translate/arm64e:macho/sha256.c",
+        "//translate/arm64e:macho/splice.c",
         "//translate/arm64e:macho/stub_split.c",
     ],
     hdrs = [
@@ -50,12 +54,18 @@ host_library(
         "//translate/arm64e:macho/dsc.h",
         "//translate/arm64e:macho/fips.h",
         "//translate/arm64e:macho/macho.h",
+        "//translate/arm64e:macho/macho_util.h",
         "//translate/arm64e:macho/pretranslate.h",
         "//translate/arm64e:macho/pt_edits.h",
         "//translate/arm64e:macho/sha256.h",
+        "//translate/arm64e:macho/splice.h",
         "//translate/arm64e:macho/stub_split.h",
     ],
-    deps = [":a64x"],
+    deps = [
+        ":a64x",
+        "//translate/arm64e/opt:a64opt_host",
+    ],
+    alwayslink = False,
 )
 
 host_test(
@@ -68,6 +78,7 @@ host_test(
 host_test(
     name = "semantics_test",
     srcs = [
+        "arm64_state_jit.h",
         "fp_semantics.c",
         "lse_semantics.c",
         "semantics_test.cpp",
@@ -107,13 +118,19 @@ cc_binary(
 host_test(
     name = "run_translated_test",
     srcs = ["run_translated_test.cpp"],
-    data = [":translated_target"],
+    data = [
+        ":translated_target",
+        "//translate/arm64e:arm64e_macho",
+    ],
     deps = [":macho"],
 )
 
 host_test(
     name = "vlive_test",
-    srcs = ["vlive.c"],
+    srcs = [
+        "arm64_state_jit.h",
+        "vlive.c",
+    ],
     args = ["/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e"],
     copts = ["-fno-sanitize=function"],
     gtest_main = False,
@@ -135,10 +152,40 @@ host_test(
     srcs = [
         "kernel_kind_test.c",
         "kernel_kind_test.cpp",
-        "//translate/arm64e:xnu/bsd/sys/a64x_xnu.h",
+        "//kernel/switch:include/switch/a64x.h",
     ],
     deps = [
         ":macho",
         "//bazel/testing:c_check",
+    ],
+)
+
+host_test(
+    name = "a64plan2_test",
+    srcs = [
+        "a64plan2_harness.c",
+        "a64plan2_harness.h",
+        "a64plan2_test.cpp",
+    ],
+    additional_compiler_inputs = [
+        "//translate/arm64e:tools/a64plan2.c",
+        "//translate/arm64e:tools/tool_util.h",
+    ],
+    deps = [
+        ":macho",
+        "//translate/arm64e/opt:a64opt_host",
+    ],
+)
+
+host_test(
+    name = "a64kext_test",
+    srcs = [
+        "a64kext_test.cpp",
+        "//translate/arm64e:tools/a64kext.c",
+    ],
+    deps = [
+        ":a64x",
+        ":macho",
+        "//translate/arm64e/opt:a64opt_host",
     ],
 )

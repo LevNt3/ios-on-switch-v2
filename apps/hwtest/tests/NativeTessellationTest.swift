@@ -82,24 +82,13 @@ struct NativeTessellationTest: NativeObjectTest {
         let device = gpu.device
         var work = NativeWork()
         let library = try await device.makeLibrary(source: Self.source, options: nil)
-        guard let post = library.makeFunction(name: "quad_post"),
-              let factorsKernel = library.makeFunction(name: "quad_factors"),
+        guard let factorsKernel = library.makeFunction(name: "quad_factors"),
               let argumentsKernel = library.makeFunction(name: "patch_arguments")
         else { throw TestFailure("missing tessellation functions") }
-        let vertices = MTLVertexDescriptor()
-        vertices.attributes[0].format = .float4
-        vertices.attributes[0].bufferIndex = 0
-        vertices.layouts[0].stride = MemoryLayout<SIMD4<Float>>.stride
-        vertices.layouts[0].stepFunction = .perPatchControlPoint
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = post
-        descriptor.fragmentFunction = library.makeFunction(name: "patch_green")
-        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        descriptor.vertexDescriptor = vertices
-        descriptor.tessellationPartitionMode = .integer
-        descriptor.tessellationFactorStepFunction = .perPatch
-        descriptor.maxTessellationFactor = NativeAnswers.tessellationFactor
-        descriptor.supportIndirectCommandBuffers = true
+        let descriptor = gpu.quadPatchPipelineDescriptor(
+            library: library, vertex: "quad_post", fragment: "patch_green",
+            maxFactor: NativeAnswers.tessellationFactor, step: .perPatch, indirect: true
+        )
         let pipeline = try await device.makeRenderPipelineState(descriptor: descriptor)
         let factorState = try await device.makeComputePipelineState(function: factorsKernel)
         let argumentState = try await device.makeComputePipelineState(function: argumentsKernel)
@@ -146,12 +135,7 @@ struct NativeTessellationTest: NativeObjectTest {
                     threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1)
                 )
                 compute.endEncoding()
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setVertexBuffer(points, offset: 0, index: 0)
                 encoder.setVertexBuffer(seen, offset: 0, index: 1)

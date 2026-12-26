@@ -58,9 +58,7 @@ struct ComputeInvalidTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
         guard let function = library.makeFunction(name: "invalid_marks") else { throw TestFailure("no kernel") }
         let state = try await gpu.device.makeComputePipelineState(function: function)
@@ -74,7 +72,11 @@ struct ComputeInvalidTest: HWTest {
             encoder.setBuffer(out, offset: 0, index: 0)
             encoder.setBytes(&capacity, length: 4, index: 1)
             encoder.dispatchThreadgroups(
-                MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+                MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(
+                    width: 64,
+                    height: 1,
+                    depth: 1
+                )
             )
         }
         let statelessPath = GM20BFacade.path(of: stateless)
@@ -111,11 +113,9 @@ struct ComputeInvalidTest: HWTest {
         )
         checks.append(("short arguments: path \(Self.short.path)", shortPath == Self.short.path))
 
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(
-            FailedCounts.judged(before: before, after: counted, expecting: ["compute": 1], own: gpu.paths, &metrics)
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics, checks: checks,
+            checkRaw: false, pathsKey: nil, expecting: ["compute": 1]
         )
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

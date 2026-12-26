@@ -17,19 +17,19 @@ struct switch_gpu_cpu_lease {
 
 extern "C" int switch_gpu_backing_snapshot_read(switch_gpu_backing *backing,
 						switch_gpu_backing_token *producer,
-						switch_gpu_cpu_lease **lease)
+						switch_gpu_snapshot_lease *lease)
 {
 	if (backing->error)
 		return backing->error;
 	*producer = backing->producer;
-	*lease = new switch_gpu_cpu_lease{backing};
+	*lease = {new switch_gpu_cpu_lease{backing}, backing, 0};
 	++backing->users;
 	return 0;
 }
 
 extern "C" int switch_gpu_backing_snapshot_read_promises(switch_gpu_backing *backing,
 							 switch_gpu_backing_token *producer,
-							 switch_gpu_cpu_lease **lease,
+							 switch_gpu_snapshot_lease *lease,
 							 switch_gpu_backing_token *tokens,
 							 uint32_t capacity)
 {
@@ -53,7 +53,7 @@ extern "C" void switch_gpu_path_taken(enum switch_gpu_path path, uint32_t count)
 }
 #endif
 
-extern "C" int switch_gpu_backing_cpu_release_owned(switch_gpu_cpu_lease **lease, int wrote);
+extern "C" int switch_gpu_backing_snapshot_release(switch_gpu_snapshot_lease *lease);
 
 namespace
 {
@@ -61,14 +61,13 @@ SwitchGpuScanoutSnapshot *observedSnapshot = nullptr;
 uint32_t activeDuringRelease = 1;
 }  // namespace
 
-extern "C" int switch_gpu_backing_cpu_release_owned(switch_gpu_cpu_lease **lease, int wrote)
+extern "C" int switch_gpu_backing_snapshot_release(switch_gpu_snapshot_lease *lease)
 {
 	if (observedSnapshot)
 		activeDuringRelease = __atomic_load_n(&observedSnapshot->active, __ATOMIC_ACQUIRE);
-	EXPECT_EQ(wrote, 0);
-	--(*lease)->backing->users;
-	delete *lease;
-	*lease = nullptr;
+	--lease->lease->backing->users;
+	delete lease->lease;
+	*lease = {};
 	return 0;
 }
 

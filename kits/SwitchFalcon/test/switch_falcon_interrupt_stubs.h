@@ -3,6 +3,7 @@
 // and thread_call primitives. The including stubs provide IOLog and IOLock; logging, blocking locks, enableInterrupt,
 // or allocations throw while interrupts are off.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -31,10 +32,12 @@ struct thread_call {
     thread_call_param_t param;
     bool armed;
     bool pending;
+    uint32_t cancelWaits;
 };
 
 using thread_call_t = thread_call *;
 constexpr int THREAD_CALL_PRIORITY_KERNEL = 0;
+constexpr int THREAD_CALL_OPTIONS_ONCE = 1;
 
 inline std::vector<thread_call_t> &switch_test_calls()
 {
@@ -45,7 +48,7 @@ inline std::vector<thread_call_t> &switch_test_calls()
 inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fire, thread_call_param_t param, int, int)
 {
     switch_test_interrupts_off_forbids("thread_call_allocate_with_options");
-    auto *call = new thread_call{fire, param, false, false};
+    auto *call = new thread_call{fire, param, false, false, 0};
     switch_test_calls().push_back(call);
     return call;
 }
@@ -53,6 +56,8 @@ inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fire, 
 inline void thread_call_free(thread_call_t call)
 {
     switch_test_interrupts_off_forbids("thread_call_free");
+    auto &calls = switch_test_calls();
+    calls.erase(std::remove(calls.begin(), calls.end(), call), calls.end());
     delete call;
 }
 
@@ -68,6 +73,24 @@ inline bool thread_call_enter_delayed(thread_call_t call, uint64_t)
     call->armed = true;
     return true;
 }
+
+inline bool thread_call_cancel(thread_call_t call)
+{
+    const bool was = call->pending || call->armed;
+    call->pending = false;
+    call->armed = false;
+    return was;
+}
+
+inline bool thread_call_cancel_wait(thread_call_t call)
+{
+    switch_test_interrupts_off_forbids("thread_call_cancel_wait");
+    call->cancelWaits++;
+    return thread_call_cancel(call);
+}
+
+inline void delay_for_interval(uint32_t, uint32_t)
+{}
 
 inline bool switch_test_drain_calls()
 {
@@ -122,8 +145,7 @@ public:
         return kIOReturnSuccess;
     }
 
-    // An asserted line reaches the handler only while enabled; returns true when a deferred call was scheduled.
-    bool fire()
+    bool firePrimary()
     {
         if (!enabled || !handler)
             return false;
@@ -135,7 +157,13 @@ public:
             throw;
         }
         switch_test_interrupts_off = false;
-        return switch_test_drain_calls();
+        return true;
+    }
+
+    // An asserted line reaches the handler only while enabled; returns true when a deferred call was scheduled.
+    bool fire()
+    {
+        return firePrimary() && switch_test_drain_calls();
     }
 
     OSObject *target = nullptr;

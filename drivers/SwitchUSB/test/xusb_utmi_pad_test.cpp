@@ -199,7 +199,8 @@ TEST_F(XusbUtmiPad, PlluLockIsReadOnceAfterItsLockTime)
 {
     xusbModel().pllsLock = false;
     EXPECT_FALSE(xpad::startPlls(reinterpret_cast<volatile uint8_t *>(kCar)));
-    EXPECT_EQ(xusbModel().reads[kCar + 0x0c0], 2u);  // the running check, then the lock
+    // Running check, cfg RMW, enable RMW, then one lock check after the lock delay: never polled.
+    EXPECT_EQ(xusbModel().reads[kCar + 0x0c0], 4u);
     EXPECT_EQ(xusbModel().log.back(), xusbDelay(20));
 }
 

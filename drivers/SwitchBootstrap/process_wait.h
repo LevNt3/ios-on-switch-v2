@@ -61,20 +61,22 @@ static inline int switch_bootstrap_wait_child(pid_t child, unsigned timeout, int
             }
         } else {
             bool exited = false;
-            while (!error && !exited) {
+            bool expired = false;
+            while (!error && !exited && !expired) {
                 const int count = kevent(queue, NULL, 0, events, 3, NULL);
                 if (count < 0 && errno != EINTR) {
                     *stage = "event-wait";
                     error = errno;
                 }
-                for (int index = 0; index < count && !error && !exited; ++index) {
+                // A caller that was not scheduled for a while gets the timer and the exit in one batch, timer first.
+                // The child finished, so the exit wins: killing it then would report a load that succeeded as failed.
+                for (int index = 0; index < count && !error; ++index) {
                     const struct kevent *event = &events[index];
                     if (event->flags & EV_ERROR) {
                         *stage = "event";
                         error = event->data ? (int)event->data : EIO;
                     } else if (event->filter == EVFILT_TIMER) {
-                        *stage = "timeout";
-                        error = ETIMEDOUT;
+                        expired = true;
                     } else if (event->filter == EVFILT_PROC) {
                         exited = true;
                     } else if (event->filter == EVFILT_READ && switch_bootstrap_drain_stderr(stderr_pipe, output)) {
@@ -90,6 +92,10 @@ static inline int switch_bootstrap_wait_child(pid_t child, unsigned timeout, int
                         }
                     }
                 }
+            }
+            if (!error && expired && !exited) {
+                *stage = "timeout";
+                error = ETIMEDOUT;
             }
         }
         close(queue);

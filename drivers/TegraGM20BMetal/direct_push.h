@@ -54,9 +54,11 @@ inline uint32_t controlPushMask(const NmbDirectState &state)
 // layer count, the encoder's viewport count and each dynamic pulled layout's stride
 inline uint32_t drawnPushMask(const NmbDirectDraw &d)
 {
+    const uint32_t mapWords = d.amplificationInstanced ? 2u : 1u;
     uint32_t mask = pushFieldMask(d.amplificationIdWord, 1) | pushFieldMask(d.amplificationCountWord, 1) |
-                    pushFieldMask(d.amplificationLayerWord, 1) | pushFieldMask(d.amplificationViewportWord, 1) |
-                    pushFieldMask(d.arrayLengthWord, 1) | pushFieldMask(d.viewportCountWord, 1);
+                    pushFieldMask(d.amplificationLayerWord, mapWords) |
+                    pushFieldMask(d.amplificationViewportWord, mapWords) | pushFieldMask(d.arrayLengthWord, 1) |
+                    pushFieldMask(d.viewportCountWord, 1);
     for (const auto &pulled : d.pulledStrides)
         mask |= pushFieldMask(pulled[1], 1);
     return mask;

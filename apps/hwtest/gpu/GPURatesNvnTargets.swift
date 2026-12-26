@@ -12,19 +12,10 @@ extension GPURates {
         let target = try gpu.texture(.bgra8Unorm, s.width, s.height)
         let before = SIMD4<Float>(1, 1, 0, 1), drawn = SIMD4<Float>(0, 1, 1, 1)
         let fill = { (c: MTLCommandBuffer) in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 1, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            c.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(c, target, clear: MTLClearColor(red: 1, green: 1, blue: 0, alpha: 1))
         }
         let redraw = { (c: MTLCommandBuffer) in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .dontCare
-            let e = c.makeRenderCommandEncoder(descriptor: pass)!
+            let e = c.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load, store: .dontCare))!
             e.setRenderPipelineState(solid)
             var k = drawn
             e.setFragmentBytes(&k, length: 16, index: 0)
@@ -66,12 +57,11 @@ extension GPURates {
                 let into = try gpu.texture(format, s.width, s.height)
                 let before = facts(ms)
                 let t = try await fastest(arm) { c in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = ms
-                    pass.colorAttachments[0].resolveTexture = into
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].storeAction = .multisampleResolve
-                    let e = c.makeRenderCommandEncoder(descriptor: pass)!
+                    let e = c.makeRenderCommandEncoder(descriptor: GPU.pass(
+                        ms,
+                        store: .multisampleResolve,
+                        resolve: into
+                    ))!
                     e.setRenderPipelineState(solid)
                     for i in 0 ..< self.s.layers {
                         var k = SIMD4<Float>(Float(i) / Float(self.s.layers), 0.5, 0.25, 1)

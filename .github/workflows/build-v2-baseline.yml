@@ -23,6 +23,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
+      # The prebuilt release assets only fit the tree they were built from.
+      - name: Switch to the release base
+        run: |
+          base="$(cat tools/v2_release_base.txt)"
+          git fetch --depth=1 origin "$base"
+          git checkout --detach "$base"
+
       - name: Select latest Xcode and reclaim disk space on macos-15
         run: |
           ls -ld /Applications/Xcode*.app

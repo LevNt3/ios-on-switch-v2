@@ -1,42 +1,4 @@
-# drivers/SwitchPower on the host:
-#   switch_governor_test             SwitchGovernor.h, the CPU's on-demand clock governor: load traces in, operating
-#                                    points out, with SwitchPerfGovernor.cpp's tunables as shipped; L4T's T210B01 CVB
-#                                    table cut at Horizon's 1785 MHz, re-derived independently
-#   switch_thermal_sensors_j181_test SwitchSensorModels.h's J181AP table: the 24B119 plist's services, nearest
-#                                    measurements
-#   switch_thermal_sensors_test      SwitchSensors.h, thermalmonitord's sensors: the J120AP plist's table, nearest
-#                                    measurements, unit conversions, SOC_THERM fuse calibration against L4T's, CLTM
-#   switch_thermal_tcal_test         the PMU tcal answer against thermalmonitord's correction and J181's skin model
-#   switch_sensors_hid_source_test   the HID descriptor and IOHIDFamily vtable slots the sensors are published through
-#   switch_irq_sources_test          SwitchIrqSources.h: the power stats' interrupt sources, each INTID's SPIs in the
-#                                    window, the busiest first, and their line
-#   switch_emc_governor_test         SwitchEMCGovernor.h: the EMC rates used, ACTMON's watermarks and the governor's moves
-#   switch_soctherm_window_test      SwitchSocThermWindow.h: SOC_THERM's one-degree LVL0 window and the groups' registers
-#   switch_soctherm_throttle_test    SwitchSocThermThrottle.h: L4T's T210B01 hardware throttle on a model of SOC_THERM,
-#                                    its state line, and the GPU clock count's thermal sample
-#   switch_thermal_shutdown_test     software shutdown below the hardware trip, its RTC record, the reset cause decoding
-#   switch_monotonic_base_test       SwitchMonotonicBase.h: kern.monotonicclock never reads below the previous boot's
-#   switch_thermal_dfll_test         SwitchThermalDfll.h against a stand-in SwitchThermal: a DFLL failure fails that
-#                                    raise and the next raise runs the same path; only -ENODEV ends the DFLL mode; no
-#                                    sleep in SwitchThermal.cpp where governor signals or ALERT wait
-#   switch_pllx_start_test           SwitchPllxStart.h: PLLX started again in the TRM's order (5.1.5: IDDQ, dividers,
-#                                    lock detection, enable, lock)
-#   switch_tegra_rtc_test            SwitchTegraRTC.h: the RTC's latched seconds and milliseconds, its one reader and
-#                                    that reader's two callers
-#   switch_emc_hold_test             SwitchEMCHold.h played out over frame bursts and CPU work: the EMC loop's wake-ups,
-#                                    the hold's end within a tick of the frames', the hint's or the CPUs' work
-#   switch_perf_hint_source_test     the touch filter's GPU and EMC hints as their sources stand: no lock, no
-#                                    read-modify-write, no sequentially consistent access; both kernels' task policy
-#                                    hands every role change to switch_perf_role
-#   switch_cpu_load_test             SwitchCpuLoad.h: a CPU's busy time from its context-switch callout, exact read
-#                                    alone, off by one interval per racing switch at most (also under TSAN)
-#   switch_perf_governor_callouts_test SwitchPerfGovernor.cpp itself over stand-ins for XNU: the locks, read-modify-
-#                                    writes and fences of a context switch, a tick and a touch interrupt, none of which
-#                                    may lock; a touch and the thermal limits still reach the clock at once; every
-#                                    context on its own thread at once (also under TSAN: ..._callouts_tsan_test); the
-#                                    boot window's fallback wakes the owner in a release build (..._release_test)
-# The headers are C: each is compiled as C11 with -Wconversion -Wsign-conversion in a harness (its static inline
-# functions as exported ones) and driven by a GoogleTest test.
+# drivers/SwitchPower on the host.
 #
 #   bazel test //drivers/SwitchPower/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -44,10 +6,19 @@ load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
+SP = "//drivers/SwitchPower:"
+
 C_FLAGS = [
     "-O1",
     "-Wconversion",
     "-Wsign-conversion",
+]
+
+DISPLAY_MEMORY_HDRS = [
+    SP + "SwitchDisplayMemory.h",
+    SP + "SwitchDisplayMemoryMath.h",
+    SP + "SwitchDisplayMemoryRegisters.h",
+    SP + "SwitchDisplayMemoryState.h",
 ]
 
 host_library(
@@ -55,7 +26,7 @@ host_library(
     srcs = ["switch_governor_harness.c"],
     hdrs = [
         "switch_governor_harness.h",
-        "//drivers/SwitchPower:SwitchGovernor.h",
+        SP + "SwitchGovernor.h",
     ],
     copts = C_FLAGS,
 )
@@ -64,11 +35,9 @@ host_test(
     name = "switch_governor_test",
     srcs = [
         "switch_governor_test.cpp",
-        # kBootFallbackSeconds, checked at compile time.
-        "//drivers/SwitchPower:SwitchPerfGovernor.h",
+        SP + "SwitchPerfGovernor.h",
     ],
-    # The tunables, read as the kernel is built with them (a retune is tested as shipped).
-    data = ["//drivers/SwitchPower:SwitchPerfGovernor.cpp"],
+    data = [SP + "SwitchPerfGovernor.cpp"],
     deps = [":switch_governor_harness"],
 )
 
@@ -77,202 +46,242 @@ host_library(
     srcs = ["switch_thermal_sensors_harness.c"],
     hdrs = [
         "switch_thermal_sensors_harness.h",
-        "//drivers/SwitchPower:SwitchGovernor.h",
-        "//drivers/SwitchPower:SwitchSensorModels.h",
-        "//drivers/SwitchPower:SwitchSensors.h",
+        SP + "SwitchGovernor.h",
+        SP + "SwitchSensorModels.h",
+        SP + "SwitchSensors.h",
     ],
     copts = C_FLAGS,
 )
 
-host_test(
-    name = "switch_thermal_sensors_test",
-    srcs = ["switch_thermal_sensors_test.cpp"],
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"],
     deps = [":switch_thermal_sensors_harness"],
-)
+) for name in [
+    "switch_thermal_sensors_test",
+    "switch_thermal_sensors_j181_test",
+    "switch_thermal_tcal_test",
+]]
+
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + srcs,
+    data = data,
+    defines = defines,
+) for name, srcs, data, defines in [
+    (
+        "switch_sensors_hid_source_test",
+        [],
+        [
+            "//drivers/SwitchBrightness:SwitchALS.cpp",
+            "//drivers/SwitchTouch:SwitchHIDDevice.cpp",
+        ],
+        [],
+    ),
+    (
+        "switch_emc_governor_test",
+        [SP + "SwitchEMCGovernor.h"],
+        [],
+        [],
+    ),
+    (
+        "switch_soctherm_window_test",
+        [
+            SP + "SwitchSocThermWindow.h",
+            SP + "SwitchThermalLimits.h",
+        ],
+        [],
+        [],
+    ),
+    (
+        "switch_soctherm_throttle_test",
+        [
+            SP + "SwitchSocThermThrottle.h",
+            SP + "SwitchSocThermWindow.h",
+            SP + "SwitchThermalLimits.h",
+            "//kits/SwitchMMIO:SwitchMMIO.h",
+        ],
+        [
+            SP + "SwitchSensors.cpp",
+            SP + "SwitchSocTherm.cpp",
+            "//drivers/TegraGM20B:gpu_stats_clock.c",
+        ],
+        ["SWITCH_MMIO_HOST_MODEL=1"],
+    ),
+    (
+        "switch_thermal_shutdown_test",
+        [
+            "//diagnostics/switch:SwitchResetCause.h",
+            SP + "SwitchSocThermWindow.h",
+            SP + "SwitchThermalLimits.h",
+            SP + "SwitchThermalRecord.h",
+        ],
+        [],
+        [],
+    ),
+    (
+        "switch_monotonic_base_test",
+        [SP + "SwitchMonotonicBase.h"],
+        [],
+        [],
+    ),
+    (
+        "switch_irq_sources_test",
+        [SP + "SwitchIrqSources.h"],
+        [],
+        [],
+    ),
+    (
+        "switch_display_bandwidth_test",
+        [SP + "SwitchDisplayBandwidth.h"],
+        [],
+        [],
+    ),
+    ("switch_display_memory_test", DISPLAY_MEMORY_HDRS, [], []),
+    (
+        "switch_display_memory_adapter_test",
+        DISPLAY_MEMORY_HDRS + [
+            "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
+            SP + "SwitchDisplayBandwidth.h",
+            SP + "SwitchDisplayMemoryEMC.h",
+            SP + "SwitchGpuMcLa.h",
+            SP + "SwitchEMCGovernor.h",
+            SP + "SwitchEMCClock.h",
+            SP + "SwitchEMCFixed.h",
+            SP + "SwitchEMCMove.h",
+        ],
+        [],
+        [
+            "DEVELOPMENT=1",
+            "SWITCH_STATS_POWER=1",
+        ],
+    ),
+    (
+        "switch_gpu_mc_la_test",
+        [
+            SP + "SwitchDisplayMemory.h",
+            SP + "SwitchDisplayMemoryMath.h",
+            SP + "SwitchGpuMcLa.h",
+        ],
+        [
+            SP + "SwitchEMC.cpp",
+            SP + "SwitchEMCClock.h",
+            SP + "SwitchEMCFixed.h",
+        ],
+        [
+            'SWITCH_EMC_CPP=\\"$(rootpath //drivers/SwitchPower:SwitchEMC.cpp)\\"',
+            'SWITCH_EMC_CLOCK_H=\\"$(rootpath //drivers/SwitchPower:SwitchEMCClock.h)\\"',
+            'SWITCH_EMC_FIXED_H=\\"$(rootpath //drivers/SwitchPower:SwitchEMCFixed.h)\\"',
+        ],
+    ),
+    (
+        "switch_thermal_dfll_test",
+        [
+            SP + "SwitchThermalDfll.h",
+            SP + "SwitchThermalDfllLandingMath.h",
+            "//drivers/TegraDFLL:TegraDFLL.h",
+        ],
+        [
+            SP + "SwitchThermal.cpp",
+            SP + "SwitchThermalDfllLanding.h",
+        ],
+        [],
+    ),
+    (
+        "switch_thermal_fan_test",
+        [SP + "SwitchThermalCurve.h"],
+        [
+            SP + "SwitchSensors.cpp",
+            SP + "SwitchThermal.cpp",
+        ],
+        [],
+    ),
+    (
+        "switch_pllx_start_test",
+        [SP + "SwitchPllxStart.h"],
+        [],
+        [],
+    ),
+    (
+        "switch_tegra_rtc_test",
+        [
+            SP + "SwitchTegraRTC.h",
+            "//kits/SwitchMMIO:SwitchMMIO.h",
+        ],
+        ["//kernel:lint_sources"],
+        ["SWITCH_MMIO_HOST_MODEL=1"],
+    ),
+    (
+        "switch_rtc_wake_test",
+        [SP + "SwitchRtcWake.h"],
+        [],
+        [],
+    ),
+    (
+        "switch_emc_hold_test",
+        [SP + "SwitchEMCHold.h"],
+        [],
+        [],
+    ),
+    (
+        "switch_wait_windows_test",
+        [
+            SP + "SwitchWaitWindows.h",
+            "//kernel/switch:include/switch/wait_windows.h",
+        ],
+        [],
+        [],
+    ),
+    (
+        "switch_perf_hint_source_test",
+        [],
+        [
+            SP + "SwitchEMC.cpp",
+            SP + "SwitchEMCHints.h",
+            "//drivers/TegraGM20B:gpu_clock.c",
+            "//kernel/xnu-10063.141.1/osfmk:kern/task_policy.c",
+            "//kernel/xnu-12377.121.6/osfmk:kern/task_policy.c",
+        ],
+        [],
+    ),
+    (
+        "switch_power_budget_test",
+        [SP + "SwitchPowerBudget.h"],
+        [SP + "SwitchThermal.cpp"],
+        [],
+    ),
+    (
+        "switch_pmic_sleep_test",
+        [SP + "SwitchPmicSleep.h"],
+        [],
+        [],
+    ),
+    (
+        "switch_power_audit_source_test",
+        [],
+        [SP + f for f in [
+            "SwitchCltmBridge.cpp",
+            "SwitchEMC.cpp",
+            "SwitchEMCHints.h",
+            "SwitchPMIC.cpp",
+            "SwitchPowerMark.cpp",
+            "SwitchSensors.cpp",
+            "SwitchSocTherm.cpp",
+            "SwitchThermal.cpp",
+            "SwitchThermalDfllLanding.h",
+            "SwitchVirtualTemps.cpp",
+        ]] + ["//kits/SwitchLock:SwitchAsyncFlight.h"],
+        [],
+    ),
+]]
 
 host_test(
-    name = "switch_thermal_sensors_j181_test",
-    srcs = ["switch_thermal_sensors_j181_test.cpp"],
-    deps = [":switch_thermal_sensors_harness"],
-)
-
-host_test(
-    name = "switch_thermal_tcal_test",
-    srcs = ["switch_thermal_tcal_test.cpp"],
-    deps = [":switch_thermal_sensors_harness"],
-)
-
-host_test(
-    name = "switch_sensors_hid_source_test",
-    srcs = ["switch_sensors_hid_source_test.cpp"],
-    data = [
-        "//drivers/SwitchBrightness:SwitchALS.cpp",
-        "//drivers/SwitchTouch:SwitchHIDDevice.cpp",
-    ],
-)
-
-host_test(
-    name = "switch_emc_governor_test",
+    name = "switch_cpu_load_test",
     srcs = [
-        "switch_emc_governor_test.cpp",
-        "//drivers/SwitchPower:SwitchEMCGovernor.h",
+        "switch_cpu_load_test.cpp",
+        SP + "SwitchCpuLoad.h",
     ],
-)
-
-host_test(
-    name = "switch_soctherm_window_test",
-    srcs = [
-        "switch_soctherm_window_test.cpp",
-        "//drivers/SwitchPower:SwitchSocThermWindow.h",
-        "//drivers/SwitchPower:SwitchThermalLimits.h",
-    ],
-)
-
-host_test(
-    name = "switch_soctherm_throttle_test",
-    srcs = [
-        "switch_soctherm_throttle_test.cpp",
-        "//drivers/SwitchPower:SwitchSocThermThrottle.h",
-        "//drivers/SwitchPower:SwitchSocThermWindow.h",
-        "//drivers/SwitchPower:SwitchThermalLimits.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-    ],
-    data = [
-        "//drivers/SwitchPower:SwitchSensors.cpp",
-        "//drivers/SwitchPower:SwitchSocTherm.cpp",
-        "//drivers/TegraGM20B:gpu_stats_clock.c",
-    ],
-    defines = ["SWITCH_MMIO_HOST_MODEL=1"],
-)
-
-host_test(
-    name = "switch_thermal_shutdown_test",
-    srcs = [
-        "switch_thermal_shutdown_test.cpp",
-        "//diagnostics/switch:SwitchResetCause.h",
-        "//drivers/SwitchPower:SwitchSocThermWindow.h",
-        "//drivers/SwitchPower:SwitchThermalLimits.h",
-        "//drivers/SwitchPower:SwitchThermalRecord.h",
-    ],
-)
-
-host_test(
-    name = "switch_monotonic_base_test",
-    srcs = [
-        "switch_monotonic_base_test.cpp",
-        "//drivers/SwitchPower:SwitchMonotonicBase.h",
-    ],
-)
-
-host_test(
-    name = "switch_irq_sources_test",
-    srcs = [
-        "switch_irq_sources_test.cpp",
-        "//drivers/SwitchPower:SwitchIrqSources.h",
-    ],
-)
-
-host_test(
-    name = "switch_display_bandwidth_test",
-    srcs = [
-        "switch_display_bandwidth_test.cpp",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-    ],
-)
-
-host_test(
-    name = "switch_display_memory_test",
-    srcs = [
-        "switch_display_memory_test.cpp",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/SwitchPower:SwitchDisplayMemoryMath.h",
-        "//drivers/SwitchPower:SwitchDisplayMemoryRegisters.h",
-        "//drivers/SwitchPower:SwitchDisplayMemoryState.h",
-    ],
-)
-
-host_test(
-    name = "switch_display_memory_adapter_test",
-    srcs = [
-        "switch_display_memory_adapter_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/SwitchPower:SwitchDisplayMemoryMath.h",
-        "//drivers/SwitchPower:SwitchDisplayMemoryRegisters.h",
-        "//drivers/SwitchPower:SwitchDisplayMemoryState.h",
-        "//drivers/SwitchPower:SwitchDisplayMemoryEMC.h",
-        "//drivers/SwitchPower:SwitchGpuMcLa.h",
-        "//drivers/SwitchPower:SwitchEMCGovernor.h",
-        "//drivers/SwitchPower:SwitchEMCClock.h",
-        "//drivers/SwitchPower:SwitchEMCFixed.h",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_POWER=1",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_mc_la_test",
-    srcs = [
-        "switch_gpu_mc_la_test.cpp",
-        "//drivers/SwitchPower:SwitchGpuMcLa.h",
-    ],
-    data = [
-        "//drivers/SwitchPower:SwitchEMC.cpp",
-        "//drivers/SwitchPower:SwitchEMCClock.h",
-        "//drivers/SwitchPower:SwitchEMCFixed.h",
-    ],
-    defines = [
-        'SWITCH_EMC_CPP=\\"$(rootpath //drivers/SwitchPower:SwitchEMC.cpp)\\"',
-        'SWITCH_EMC_CLOCK_H=\\"$(rootpath //drivers/SwitchPower:SwitchEMCClock.h)\\"',
-        'SWITCH_EMC_FIXED_H=\\"$(rootpath //drivers/SwitchPower:SwitchEMCFixed.h)\\"',
-    ],
-)
-
-host_test(
-    name = "switch_thermal_dfll_test",
-    srcs = [
-        "switch_thermal_dfll_test.cpp",
-        "//drivers/SwitchPower:SwitchThermalDfll.h",
-        "//drivers/TegraDFLL:TegraDFLL.h",
-    ],
-    data = [
-        "//drivers/SwitchPower:SwitchThermal.cpp",
-        "//drivers/SwitchPower:SwitchThermalDfllLanding.h",
-    ],
-)
-
-host_test(
-    name = "switch_thermal_fan_test",
-    srcs = [
-        "switch_thermal_fan_test.cpp",
-        "//drivers/SwitchPower:SwitchThermalCurve.h",
-    ],
-    data = [
-        "//drivers/SwitchPower:SwitchSensors.cpp",
-        "//drivers/SwitchPower:SwitchThermal.cpp",
-    ],
-)
-
-host_test(
-    name = "switch_pllx_start_test",
-    srcs = [
-        "switch_pllx_start_test.cpp",
-        "//drivers/SwitchPower:SwitchPllxStart.h",
-    ],
-)
-
-host_test(
-    name = "switch_tegra_rtc_test",
-    srcs = [
-        "switch_tegra_rtc_test.cpp",
-        "//drivers/SwitchPower:SwitchTegraRTC.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-    ],
-    data = ["//kernel:lint_sources"],
-    defines = ["SWITCH_MMIO_HOST_MODEL=1"],
+    tsan = True,
 )
 
 host_shims(
@@ -290,138 +299,90 @@ host_shims(
 PERF_GOVERNOR_SRCS = [
     "//drivers/NativeSwitchBlock:SwitchCryptex.h",
     "//drivers/SwitchBattery:SwitchBattery.h",
-    "//drivers/SwitchPower:SwitchCpuLoad.h",
-    "//drivers/SwitchPower:SwitchEMC.h",
-    "//drivers/SwitchPower:SwitchGovernor.h",
-    "//drivers/SwitchPower:SwitchPerfGovernor.cpp",
-    "//drivers/SwitchPower:SwitchPerfGovernor.h",
-    "//drivers/SwitchPower:SwitchPerfGovernorLimits.cpp",
-    "//drivers/SwitchPower:SwitchPerfGovernorLine.cpp",
-    "//drivers/SwitchPower:SwitchPerfGovernorLine.h",
-    "//drivers/SwitchPower:SwitchPerfGovernorState.h",
-    "//drivers/SwitchPower:SwitchPower.h",
+    SP + "SwitchCpuLoad.h",
+    SP + "SwitchEMC.h",
+    SP + "SwitchGovernor.h",
+    SP + "SwitchPerfGovernor.cpp",
+    SP + "SwitchPerfGovernor.h",
+    SP + "SwitchPerfGovernorLimits.cpp",
+    SP + "SwitchPerfGovernorLine.cpp",
+    SP + "SwitchPerfGovernorLine.h",
+    SP + "SwitchPerfGovernorState.h",
+    SP + "SwitchPower.h",
+    SP + "SwitchWaitWindows.h",
     "//drivers/TegraDFLL:TegraDFLL.h",
+    "//kernel/switch:include/switch/wait_windows.h",
     "//drivers/TegraGM20B:TegraGM20BGpu.h",
+    "//kits/SwitchTime:SwitchTime.h",
 ]
 
-# Its read-modify-writes and fences counted (switch_perf_governor_counting.h).
-host_library(
-    name = "perf_governor",
-    srcs = PERF_GOVERNOR_SRCS,
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_POWER=1",
-    ],
-    force_includes = ["switch_perf_governor_counting.h"],
-    deps = [":perf_kernel"],
-)
+PERF_CALLOUTS_SRCS = [
+    "switch_perf_governor_callouts_test.cpp",
+    SP + "SwitchPerfGovernor.h",
+    SP + "SwitchPower.h",
+]
 
-host_test(
-    name = "switch_perf_governor_callouts_test",
-    srcs = [
-        "switch_perf_governor_callouts_test.cpp",
-        "//drivers/SwitchPower:SwitchPerfGovernor.h",
-        "//drivers/SwitchPower:SwitchPower.h",
-    ],
+PERF_VARIANTS = [
+    (
+        "perf_governor",
+        "switch_perf_governor_callouts_test",
+        [],
+        [],
+        [
+            "DEVELOPMENT=1",
+            "SWITCH_STATS_POWER=1",
+        ],
+        [],
+        True,
+    ),
+    (
+        "perf_governor_release",
+        "switch_perf_governor_release_test",
+        [
+            "-UDEVELOPMENT",
+            "-DDEVELOPMENT=0",
+            "-UDEBUG",
+            "-DDEBUG=0",
+            "-DSWITCH_STATS_POWER=0",
+        ],
+        [],
+        [],
+        ["--gtest_filter=SwitchPerfBootWindow.*"],
+        True,
+    ),
+    (
+        "perf_governor_tsan",
+        "switch_perf_governor_callouts_tsan_test",
+        ["-fsanitize=thread"],
+        ["-fsanitize=thread"],
+        [
+            "DEVELOPMENT=1",
+            "SWITCH_STATS_POWER=1",
+        ],
+        [],
+        False,
+    ),
+]
+
+[host_library(
+    name = lib,
+    srcs = PERF_GOVERNOR_SRCS,
+    copts = lib_copts,
+    defines = defines,
+    force_includes = ["switch_perf_governor_counting.h"],
+    sanitize = sanitize,
+    deps = [":perf_kernel"],
+) for lib, _, lib_copts, _, defines, _, sanitize in PERF_VARIANTS]
+
+[host_test(
+    name = test,
+    srcs = PERF_CALLOUTS_SRCS,
+    args = args,
+    copts = test_flags,
+    linkopts = test_flags,
+    sanitize = sanitize,
     deps = [
-        ":perf_governor",
+        ":" + lib,
         ":perf_kernel",
     ],
-)
-
-# As a release kernel compiles it: no periodic line wakes the owner.
-host_library(
-    name = "perf_governor_release",
-    srcs = PERF_GOVERNOR_SRCS,
-    copts = [
-        "-UDEVELOPMENT",
-        "-DDEVELOPMENT=0",
-        "-UDEBUG",
-        "-DDEBUG=0",
-        "-DSWITCH_STATS_POWER=0",
-    ],
-    force_includes = ["switch_perf_governor_counting.h"],
-    deps = [":perf_kernel"],
-)
-
-host_test(
-    name = "switch_perf_governor_release_test",
-    srcs = [
-        "switch_perf_governor_callouts_test.cpp",
-        "//drivers/SwitchPower:SwitchPerfGovernor.h",
-        "//drivers/SwitchPower:SwitchPower.h",
-    ],
-    args = ["--gtest_filter=SwitchPerfBootWindow.*"],
-    deps = [
-        ":perf_governor_release",
-        ":perf_kernel",
-    ],
-)
-
-host_library(
-    name = "perf_governor_tsan",
-    srcs = PERF_GOVERNOR_SRCS,
-    copts = ["-fsanitize=thread"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_POWER=1",
-    ],
-    force_includes = ["switch_perf_governor_counting.h"],
-    sanitize = False,
-    deps = [":perf_kernel"],
-)
-
-host_test(
-    name = "switch_perf_governor_callouts_tsan_test",
-    srcs = [
-        "switch_perf_governor_callouts_test.cpp",
-        "//drivers/SwitchPower:SwitchPerfGovernor.h",
-        "//drivers/SwitchPower:SwitchPower.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [
-        ":perf_governor_tsan",
-        ":perf_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_cpu_load_test",
-    srcs = [
-        "switch_cpu_load_test.cpp",
-        "//drivers/SwitchPower:SwitchCpuLoad.h",
-    ],
-)
-
-host_test(
-    name = "switch_cpu_load_tsan_test",
-    srcs = [
-        "switch_cpu_load_test.cpp",
-        "//drivers/SwitchPower:SwitchCpuLoad.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "switch_emc_hold_test",
-    srcs = [
-        "switch_emc_hold_test.cpp",
-        "//drivers/SwitchPower:SwitchEMCHold.h",
-    ],
-)
-
-host_test(
-    name = "switch_perf_hint_source_test",
-    srcs = ["switch_perf_hint_source_test.cpp"],
-    data = [
-        "//drivers/SwitchPower:SwitchEMC.cpp",
-        "//drivers/SwitchPower:SwitchEMCHints.h",
-        "//drivers/TegraGM20B:gpu_clock.c",
-        "//kernel/xnu-10063.141.1/osfmk:kern/task_policy.c",
-        "//kernel/xnu-12377.121.6/osfmk:kern/task_policy.c",
-    ],
-)
+) for lib, test, _, test_flags, _, args, sanitize in PERF_VARIANTS]

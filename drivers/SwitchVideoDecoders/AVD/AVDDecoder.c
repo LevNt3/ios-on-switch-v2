@@ -320,6 +320,7 @@ static void discard(void *ctx, void *item)  // no_output_of_prior_pics: answered
     if (out->image)
         CVPixelBufferRelease(out->image);
     out->image = NULL;
+    out->dropped = true;
     emit(ctx, out);
 }
 
@@ -866,6 +867,7 @@ static OSStatus invalidate(CMBaseObjectRef ref)
     avd_emitter_settle(d->emitter, true);  // every frame decoded so far goes out, in decode order
     avd_decoder_enter(d);
     d->session = NULL;
+    d->tileSession = NULL;
     avd_emitter_close(d->emitter);
     avd_decoder_leave(d);
     return noErr;
@@ -875,6 +877,7 @@ static void finalize(CMBaseObjectRef ref)
 {
     Decoder *d = storage(ref);
     d->session = NULL;
+    d->tileSession = NULL;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (d->frames) {
         os_log(gAVDLog,
@@ -999,6 +1002,7 @@ static const VTPluginDecoderClass kDecoderClass = {
     .finishDelayedFrames = finishDelayedFrames,
     .startTileSession = avd_start_tile_session,
     .decodeTile = avd_decode_tile,
+    .finishDelayedTiles = avd_finish_delayed_tiles,
 };
 
 static const VTPluginDecoderVTable kVTable = {NULL, &kBaseClass, &kDecoderClass};

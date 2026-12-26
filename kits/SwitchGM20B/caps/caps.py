@@ -157,7 +157,7 @@ def check_citation(row: Row, root: str | None) -> None:
                 raise CapsError(f'{row.where()}: {path} has no line {line}')
 
 
-def check_row(row: Row, headers: Headers, root: str | None, hwtests: set[str]) -> None:
+def check_row(row: Row, headers: Headers, root: str | None, hwtests: set[str] | None) -> None:
     grade = row.cols['grade']
     if grade not in GRADES:
         raise CapsError(f'{row.where()}: grade {grade!r} is not one of {", ".join(GRADES)}')
@@ -166,10 +166,23 @@ def check_row(row: Row, headers: Headers, root: str | None, hwtests: set[str]) -
     if test.startswith('planned:'):
         if not re.fullmatch(r'planned:[a-z0-9_.]+', test):
             raise CapsError(f'{row.where()}: planned HW Test id {test!r}')
-    elif test not in hwtests:
+    elif not test.strip():
+        raise CapsError(f'{row.where()}: no HW Test id')
+    elif hwtests is not None and test not in hwtests:
         raise CapsError(f'{row.where()}: HW Test {test!r} is not in apps/hwtest (planned:<id> if it is to come)')
     if 'mechanism' in row.cols:
         check_mechanism(row, headers)
+
+
+def check_hwtests(tables_dir: str, hwtests: set[str]) -> None:
+    for table in ('formats', 'limits', 'features'):
+        for row in read_tsv(os.path.join(tables_dir, table + '.tsv'), table):
+            test = row.cols['hwtest']
+            if test.startswith('planned:'):
+                if not re.fullmatch(r'planned:[a-z0-9_.]+', test):
+                    raise CapsError(f'{row.where()}: planned HW Test id {test!r}')
+            elif test not in hwtests:
+                raise CapsError(f'{row.where()}: HW Test {test!r} is not in apps/hwtest (planned:<id> if it is to come)')
 
 
 def hw_test_ids(sources: list[str]) -> set[str]:
@@ -180,7 +193,7 @@ def hw_test_ids(sources: list[str]) -> set[str]:
     return ids
 
 
-def load(tables_dir: str, root: str | None, headers: Headers, hwtests: set[str]) -> Caps:
+def load(tables_dir: str, root: str | None, headers: Headers, hwtests: set[str] | None) -> Caps:
     caps = Caps()
     for table in ('formats', 'limits', 'features'):
         rows = read_tsv(os.path.join(tables_dir, table + '.tsv'), table)

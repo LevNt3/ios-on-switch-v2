@@ -259,7 +259,7 @@ TEST(SwitchGpuParkedPolicy, CapPressureDemandAndDestinations)
 	EXPECT_EQ(switch_gpu_park_reclaim_pick(4096, 0, true, 0, false),
 		  SwitchGpuParkReclaimPick::Head);
 	EXPECT_EQ(switch_gpu_park_reclaim_pick(8ULL << 20, 4ULL << 20, false, 4096, true),
-		  SwitchGpuParkReclaimPick::OldestCached);
+		  SwitchGpuParkReclaimPick::None);
 	EXPECT_EQ(switch_gpu_park_reclaim_pick(8ULL << 20, 4ULL << 20, false, 4096, false),
 		  SwitchGpuParkReclaimPick::None);
 	EXPECT_EQ(switch_gpu_park_reclaim_pick(8ULL << 20, 0, false, 4096, true),

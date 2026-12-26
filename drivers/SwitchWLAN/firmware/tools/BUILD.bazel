@@ -21,6 +21,7 @@ py_library(
     name = "a3_cpu_harness",
     srcs = ["a3_cpu_harness.py"],
     visibility = ["//drivers/SwitchWLAN/firmware/a3:__pkg__"],
+    deps = [":arm_tools"],
 )
 
 py_library(

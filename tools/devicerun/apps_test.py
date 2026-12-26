@@ -2,9 +2,9 @@
 
 import unittest
 
-from tools.devicerun import devicerun
 from tools.devicerun.apps import APPS
 from tools.devicerun.rules import FAIL, NO_DATA, PASS
+from tools.devicerun.test_support import make_record, run_rows
 
 FIRST_BOOT = 'Reboot detected, performing first boot work.'
 REMOVED = 'Marking container at /Applications/ for removal'
@@ -27,20 +27,20 @@ FAILED = (
 
 
 def record(process: str, message: str, second: int = 0, boot: str = '88A60631', level: str = 'Default') -> dict:
-    return {
-        'timestamp': f'2026-11-09 03:48:{second:02d}.000000-0800',
-        'bootUUID': boot,
-        'processImagePath': f'/usr/libexec/{process}',
-        'subsystem': 'com.apple.launchservices',
-        'category': 'default',
-        'messageType': level,
-        'eventMessage': message,
-    }
+    return make_record(
+        message,
+        process=f'/usr/libexec/{process}',
+        second=second,
+        boot=boot,
+        subsystem='com.apple.launchservices',
+        category='default',
+        level=level,
+        date='2026-11-09 03:48',
+    )
 
 
 def results(*records: dict) -> dict:
-    found, _ = devicerun.run_checks(list(records), APPS)
-    return {r.check.name: r for r in found}
+    return run_rows(APPS, *records)
 
 
 class OverlayApps(unittest.TestCase):

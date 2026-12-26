@@ -21,9 +21,11 @@ copy_file(
     src = "//drivers/SwitchInstallPolicy:" + name + ".mm",
     out = name + ".cpp",
 ) for name in [
+    "AdHocSign",
     "BundleDiscovery",
     "CapabilityPolicy",
     "EntitlementDER",
+    "MachOSignature",
 ]]
 
 [copy_file(
@@ -31,9 +33,11 @@ copy_file(
     src = "//drivers/SwitchInstallPolicy:" + name + ".h",
     out = name + ".h",
 ) for name in [
+    "AdHocSign",
     "BundleDiscovery",
     "CapabilityPolicy",
     "EntitlementDER",
+    "MachOSignature",
 ]]
 
 copy_file(
@@ -47,6 +51,7 @@ copy_file(
     src = name + ".mm",
     out = "host/" + name + ".cpp",
 ) for name in [
+    "AdHocSignTests",
     "CapabilityTests",
     "DiscoveryTests",
 ]]
@@ -54,13 +59,17 @@ copy_file(
 [host_test(
     name = "policy" + version + suffix + "_test",
     srcs = [
+        ":AdHocSign_header",
+        ":AdHocSign_source",
         ":BundleDiscovery_header",
         ":BundleDiscovery_source",
-        ":CapabilityTests",
         ":CapabilityPolicy_header",
         ":CapabilityPolicy_source",
+        ":CapabilityTests",
         ":EntitlementDER_header",
         ":EntitlementDER_source",
+        ":MachOSignature_header",
+        ":MachOSignature_source",
         ":policy_fixture",
         ":policy_header",
         ":policy_source",
@@ -101,6 +110,28 @@ host_test(
         ":BundleDiscovery_header",
         ":BundleDiscovery_source",
         ":DiscoveryTests",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "Foundation",
+    ],
+)
+
+host_test(
+    name = "ad_hoc_sign_test",
+    srcs = [
+        ":AdHocSignTests",
+        ":AdHocSign_header",
+        ":AdHocSign_source",
+        ":MachOSignature_header",
+        ":MachOSignature_source",
     ],
     copts = [
         "-x",

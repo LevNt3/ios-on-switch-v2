@@ -1,8 +1,8 @@
 """Normalise one driver's nvdec log of a frame into the draws and clears eq compares.
 
 Every submission's events are one frame (a command buffer the driver submits in segments is several submissions,
-NVK's one), the BEGINs of one split draw are one draw (fold_split: the fetch macro's BEGIN a primitive, which the
-hardware assembles as one draw), and each draw's fields drop what two drivers compile or lay out their own way:
+NVK's one), the BEGINs of one split draw are one draw (fold_split: the fetch macro's BEGIN a primitive over that
+primitive's own vertices), and each draw's fields drop what two drivers compile or lay out their own way:
 
   draw, vb*, ib, tsc*/tic*, rt*/zt   the draw's parameters, vertex bytes, header-0 samplers and targets, the targets
                                      named in order of first appearance in draws' target lines
@@ -29,10 +29,10 @@ DRAW_HEAD = re.compile(r'(DRAW(?:-INDEXED)?) first=(\d+) count=(\d+) begin=([0-9
 # BEGIN's SPLIT_MODE (clb197.h NVB197_BEGIN_SPLIT_MODE, 30:29): OPEN_BEGIN_OPEN_END and OPEN_BEGIN_NORMAL_END
 # continue the BEGIN before them
 SPLIT_SHIFT, SPLIT_MASK, OPEN_BEGIN = 29, 3, (2, 3)
-# What each BEGIN of a split draw reads of its own: the vertex bytes up to its last vertex (the last BEGIN's, or an
-# indexed one's reaching furthest, are the whole draw's) and its indices
+# What each BEGIN of a split draw reads of its own: the vertex bytes up to its last vertex (the BEGIN's reaching
+# furthest are the whole draw's) and its indices (none for the BEGIN that ends the split)
 OWN_LINES = ('vb', 'ib ')
-IB = re.compile(r'ib size=(\d+) first=(\d+) count=(\d+) idx=([0-9a-f,]+) restart=(\w+) end=(\w+)$')
+IB = re.compile(r'ib size=(\d+) first=(\d+) count=(\d+) idx=([0-9a-f,]*) restart=(\w+) end=(\w+)$')
 
 
 @dataclass
@@ -123,29 +123,55 @@ def continues(head: re.Match[str]) -> bool:
     return (int(head[4], 16) >> SPLIT_SHIFT & SPLIT_MASK) in OPEN_BEGIN
 
 
+def continued(first: int, count: int, start: int, more: int) -> int | None:
+    """Give the count of [first, first + count) joined by [start, start + more).
+
+    None where the second range neither follows the first nor starts inside it.
+    """
+    if not first <= start <= first + count:
+        return None
+    return max(first + count, start + more) - first
+
+
+def joined_indices(a: re.Match[str], b: re.Match[str]) -> str | None:
+    """Give the ib line of index ranges `a` and `b` joined, or None where `b` does not continue `a`'s indices."""
+    if (a[1], a[5], a[6]) != (b[1], b[5], b[6]):
+        return None
+    first, start = int(a[2]), int(b[2])
+    count = continued(first, int(a[3]), start, int(b[3]))
+    have, more = (m[4].split(',') if m[4] else [] for m in (a, b))
+    if count is None or have[start - first :][: len(more)] != more[: len(have) - (start - first)]:
+        return None
+    idx = ','.join(have + more[len(have) - (start - first) :])
+    return f'ib size={a[1]} first={first} count={count} idx={idx} restart={a[5]} end={a[6]}'
+
+
 def joined(prev: dict, ev: dict) -> dict | None:
     """Give split draw `prev` with its next BEGIN `ev` joined to it.
 
-    None where `ev` does not continue its vertices or indices: the comparison then fails on it.
+    `ev` continues `prev` where its vertices or indices follow `prev`'s or start inside them: the fetch macro's BEGIN
+    of a strip's primitive repeats those it shares with the one before. None where `ev` does not continue `prev`: the
+    comparison then fails on it.
     """
     pm, em = DRAW_HEAD.match(prev['head']), DRAW_HEAD.match(ev['head'])
     begin = f'{int(pm[4], 16) & ~(SPLIT_MASK << SPLIT_SHIFT):08x}'
     lines = prev['lines']
     if pm[1] == 'DRAW':
-        first, end, start = int(pm[2]), int(pm[2]) + int(pm[3]), int(em[2])
-        if start != end:
+        first = int(pm[2])
+        count = continued(first, int(pm[3]), int(em[2]), int(em[3]))
+        if count is None:
             return None
-        count = start + int(em[3]) - first
-        own = {x.split()[0]: x for x in ev['lines'] if x.startswith('vb')}
+        further = ev if int(em[2]) + int(em[3]) >= first + int(pm[3]) else prev
+        own = {x.split()[0]: x for x in further['lines'] if x.startswith('vb')}
     else:
         a, b = (next((m for m in map(IB.match, e['lines']) if m), None) for e in (prev, ev))
-        if not a or not b or (a[1], a[5], a[6]) != (b[1], b[5], b[6]) or int(b[2]) != int(a[2]) + int(a[3]):
+        ib = joined_indices(a, b) if a and b else None
+        if ib is None:
             return None
         first, count = int(pm[2]), max(int(pm[3]), int(em[3]))
         further = ev if int(em[3]) >= int(pm[3]) else prev
         own = {x.split()[0]: x for x in further['lines'] if x.startswith('vb')}
-        indices = int(a[3]) + int(b[3])
-        own['ib'] = f'ib size={a[1]} first={a[2]} count={indices} idx={a[4]},{b[4]} restart={a[5]} end={a[6]}'
+        own['ib'] = ib
     return {
         'head': f'{pm[1]} first={first} count={count} begin={begin} barriers={pm[5]}',
         'lines': [own.get(x.split()[0], x) if x.startswith(OWN_LINES) else x for x in lines],

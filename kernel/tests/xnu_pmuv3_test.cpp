@@ -2,23 +2,16 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
+
+#include "kernel/tests/test_text.h"
 
 #include <switch/pmuv3.h>
 
 namespace {
 
-std::string readFile(const char *path)
-{
-    std::ifstream in(path);
-    EXPECT_TRUE(in.is_open()) << "failed to open " << path;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
+using switch_ios::test::ReadRunfile;
 
 std::string extractPmuv3Branch(const std::string &src, const std::string &marker)
 {
@@ -172,55 +165,56 @@ TEST(SwitchPmuv3, Tegra210SpiMappingAndSnapshotDefaults)
 
 TEST(SwitchPmuv3, BothXnuConfigsAndDriversWirePmuv3WithoutAppleSysregs)
 {
-    const std::string pmuv3Header = readFile(PMUV3_HEADER_PATH);
+    const std::string pmuv3Header = ReadRunfile(PMUV3_HEADER_PATH);
     expectNoApplePmuSysregs(pmuv3Header, "pmuv3.h");
 
-    const std::string master10063 = readFile(MASTER_10063_PATH);
+    const std::string master10063 = ReadRunfile(MASTER_10063_PATH);
     EXPECT_NE(master10063.find("config_cpu_counters"), std::string::npos);
     EXPECT_NE(master10063.find("config_pervasive_cpi"), std::string::npos);
 
-    const std::string master12377 = readFile(MASTER_12377_PATH);
+    const std::string master12377 = ReadRunfile(MASTER_12377_PATH);
     EXPECT_NE(master12377.find("config_cpu_counters"), std::string::npos);
     EXPECT_NE(master12377.find("config_pervasive_cpi"), std::string::npos);
 
-    const std::string bcm10063 = readFile(BCM2837_10063_PATH);
+    const std::string bcm10063 = ReadRunfile(BCM2837_10063_PATH);
     EXPECT_NE(bcm10063.find("#define SWITCH_ARMV8_PMUV3"), std::string::npos);
     EXPECT_NE(bcm10063.find("#define CPMU_AIC_PMI"), std::string::npos);
 
-    const std::string bcm12377 = readFile(BCM2837_12377_PATH);
+    const std::string bcm12377 = ReadRunfile(BCM2837_12377_PATH);
     EXPECT_NE(bcm12377.find("#define SWITCH_ARMV8_PMUV3"), std::string::npos);
     EXPECT_NE(bcm12377.find("#define CPMU_AIC_PMI"), std::string::npos);
     EXPECT_NE(bcm12377.find("#define CPMU_PMC_COUNT 7"), std::string::npos);
 
-    const std::string board10063 = readFile(BOARD_10063_PATH);
+    const std::string board10063 = ReadRunfile(BOARD_10063_PATH);
     EXPECT_NE(board10063.find("#define CORE_NCTRS                     7"), std::string::npos);
 
-    const std::string board12377 = readFile(BOARD_12377_PATH);
+    const std::string board12377 = ReadRunfile(BOARD_12377_PATH);
     EXPECT_NE(board12377.find("#define CORE_NCTRS                     7"), std::string::npos);
 
-    expectNoApplePmuSysregs(extractPmuv3Branch(readFile(MONOTONIC_H_10063_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
+    expectNoApplePmuSysregs(extractPmuv3Branch(ReadRunfile(MONOTONIC_H_10063_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
                             "10063/monotonic.h");
-    expectNoApplePmuSysregs(extractPmuv3Branch(readFile(MONOTONIC_ARM64_10063_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
-                            "10063/monotonic_arm64.c");
-    expectNoApplePmuSysregs(extractPmuv3Branch(readFile(KERN_MONOTONIC_10063_PATH),
+    expectNoApplePmuSysregs(
+        extractPmuv3Branch(ReadRunfile(MONOTONIC_ARM64_10063_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
+        "10063/monotonic_arm64.c");
+    expectNoApplePmuSysregs(extractPmuv3Branch(ReadRunfile(KERN_MONOTONIC_10063_PATH),
                                                "#if defined(__arm64__) && defined(SWITCH_ARMV8_PMUV3)"),
                             "10063/kern_monotonic.c");
-    expectNoApplePmuSysregs(extractPmuv3Branch(readFile(KPC_10063_PATH), "#elif defined(SWITCH_ARMV8_PMUV3)"),
+    expectNoApplePmuSysregs(extractPmuv3Branch(ReadRunfile(KPC_10063_PATH), "#elif defined(SWITCH_ARMV8_PMUV3)"),
                             "10063/kpc.c");
-    expectNoApplePmuSysregs(extractPmuv3Branch(readFile(CPC_ARM64_H_12377_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
+    expectNoApplePmuSysregs(extractPmuv3Branch(ReadRunfile(CPC_ARM64_H_12377_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
                             "12377/cpc_arm64.h");
-    expectNoApplePmuSysregs(extractPmuv3Branch(readFile(CPC_ARM64_C_12377_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
+    expectNoApplePmuSysregs(extractPmuv3Branch(ReadRunfile(CPC_ARM64_C_12377_PATH), "#if defined(SWITCH_ARMV8_PMUV3)"),
                             "12377/cpc_arm64.c");
-    expectNoApplePmuSysregs(extractPmuv3Branch(readFile(KPC_12377_PATH),
+    expectNoApplePmuSysregs(extractPmuv3Branch(ReadRunfile(KPC_12377_PATH),
                                                "#if defined(SWITCH_ARMV8_PMUV3)\n\nuint32_t\nkpc_rawpmu_config_count"),
                             "12377/kpc.c");
 
-    const std::string armGic = readFile(ARM_GIC_PATH);
+    const std::string armGic = ReadRunfile(ARM_GIC_PATH);
     EXPECT_NE(armGic.find("{32 + 145, 1}"), std::string::npos);
     EXPECT_NE(armGic.find("{32 + 146, 2}"), std::string::npos);
     EXPECT_NE(armGic.find("{32 + 147, 3}"), std::string::npos);
 
-    const std::string armCpu = readFile(ARM_CPU_PATH);
+    const std::string armCpu = ReadRunfile(ARM_CPU_PATH);
     EXPECT_NE(armCpu.find("registerPmuInterrupt"), std::string::npos);
     EXPECT_NE(armCpu.find("pmiHandler"), std::string::npos);
     EXPECT_NE(armCpu.find("32U + 144U"), std::string::npos);

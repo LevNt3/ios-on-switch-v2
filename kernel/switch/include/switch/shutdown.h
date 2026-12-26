@@ -14,6 +14,13 @@ __BEGIN_DECLS
 
 void switch_shutdown_begin(int howto);
 void switch_shutdown_step(const char *what, const void *pc, uint64_t elapsed);
+#if DEVELOPMENT || DEBUG
+void switch_shutdown_enter(const char *what, unsigned mark);
+void switch_shutdown_proc_stuck(const char *stage, const char *comm, int pid);
+#else
+#define switch_shutdown_enter(what, mark)            ((void)sizeof(sizeof(what) + (mark)))
+#define switch_shutdown_proc_stuck(stage, comm, pid) ((void)sizeof(sizeof(stage) + sizeof(comm) + (pid)))
+#endif
 
 __END_DECLS
 

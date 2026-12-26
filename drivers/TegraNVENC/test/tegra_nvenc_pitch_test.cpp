@@ -259,4 +259,106 @@ TEST(NVENCPitchWiring, KernelConvertsPitchInputsViaHardwareVICDMAAndNeverWritesP
     EXPECT_THAT(client, HasSubstr("tegra_nvenc_source_bl2_patch("));
     EXPECT_THAT(Body(client, "int AppleAVE2UserClient::preparePitch("), HasSubstr("tegra_nvenc_wedged()"));
 }
+
+TEST(NVENCCheckOverflow, Rejects32BitOverflowInH264AndH265ControlsAndSliceStats)
+{
+    H264EncConfig h264 = {};
+    h264.width = 1280;
+    h264.height = 720;
+    h264.profile_idc = H264_PROFILE_HIGH;
+    h264.cabac = true;
+    h264.transform8x8 = true;
+    h264.fps_num = 30;
+    h264.fps_den = 1;
+    h264.input_layout = TEGRA_NVENC_LAYOUT_BL2;
+    ASSERT_EQ(h264enc_configure(&h264), 0);
+    H264EncLayout h264Layout = {};
+    h264enc_layout(&h264, &h264Layout);
+    const H264EncPicture h264Idr = {.type = H264ENC_IDR, .qp = 26};
+    TegraNVENCSubmit validH264 = {};
+    h264enc_fill_submit(&h264, &h264Layout, &h264Idr, &kHandles, &validH264);
+    uint64_t availH264[TEGRA_NVENC_MAX_ENTRIES];
+    computeAvail(validH264, h264Layout, 0, availH264);
+    ASSERT_EQ(tegra_nvenc_check(&validH264, availH264), nullptr);
+
+    for (const uint32_t badOffset : {0xfffffffcu, 0xffffffc0u, 0xffffff00u, 0xffffffffu}) {
+        nvenc_h264_drv_pic_setup_s p;
+
+        TegraNVENCSubmit bad = validH264;
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.slice_control_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH264), "control offset") << badOffset;
+
+        bad = validH264;
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.me_control_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH264), "control offset") << badOffset;
+
+        bad = validH264;
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.md_control_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH264), "control offset") << badOffset;
+
+        bad = validH264;
+        for (uint32_t i = 0; i < bad.entry_count; i++) {
+            if (bad.entries[i].method == NVC5B7_SET_CONTROL_PARAMS)
+                bad.entries[i].value |= 1u << 11;
+        }
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.slice_stat_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH264), "slice statistics") << badOffset;
+    }
+
+    HEVCEncConfig h265 = {};
+    h265.width = 1280;
+    h265.height = 720;
+    h265.fps_num = 30;
+    h265.fps_den = 1;
+    ASSERT_EQ(hevcnvenc_configure(&h265), 0);
+    H264EncLayout h265Layout = {};
+    hevcnvenc_layout(&h265, TEGRA_NVENC_LAYOUT_BL2, &h265Layout);
+    const HEVCEncPicture h265Idr = {.idr = true, .qp = 26};
+    TegraNVENCSubmit validH265 = {};
+    hevcnvenc_fill_submit(&h265, TEGRA_NVENC_LAYOUT_BL2, TEGRA_NVENC_CHROMA_METHOD, &h265Layout, &h265Idr, &kHandles,
+                          &validH265);
+    uint64_t availH265[TEGRA_NVENC_MAX_ENTRIES];
+    computeAvail(validH265, h265Layout, 0, availH265);
+    ASSERT_EQ(tegra_nvenc_check(&validH265, availH265), nullptr);
+
+    for (const uint32_t badOffset : {0xffffffc0u, 0xffffff80u, 0xffffff00u, 0xffffffffu}) {
+        nvenc_h265_drv_pic_setup_s p;
+
+        TegraNVENCSubmit bad = validH265;
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.slice_control_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH265), "control offset") << badOffset;
+
+        bad = validH265;
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.me_control_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH265), "control offset") << badOffset;
+
+        bad = validH265;
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.md_control_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH265), "control offset") << badOffset;
+
+        bad = validH265;
+        for (uint32_t i = 0; i < bad.entry_count; i++) {
+            if (bad.entries[i].method == NVC5B7_SET_CONTROL_PARAMS)
+                bad.entries[i].value |= 1u << 11;
+        }
+        memcpy(&p, bad.setup, sizeof(p));
+        p.pic_control.slice_stat_offset = badOffset;
+        memcpy(bad.setup, &p, sizeof(p));
+        EXPECT_STREQ(tegra_nvenc_check(&bad, availH265), "slice statistics") << badOffset;
+    }
+}
 }  // namespace

@@ -29,15 +29,8 @@ enum StencilByteCopies {
         let size = MTLSize(width: n, height: n, depth: 1)
         var result = Result()
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.depthAttachment.texture = both
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 0.5
-            pass.depthAttachment.storeAction = .store
-            pass.stencilAttachment.texture = both
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: both, clearDepth: 0.5, stencil: both))!
+                .endEncoding()
         }
         result.paths.append(
             try await gpu.run(tolerateError: true) { commands in

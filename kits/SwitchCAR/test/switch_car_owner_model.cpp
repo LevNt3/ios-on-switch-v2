@@ -4,7 +4,10 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <regex>
 
 namespace switch_car_owner_model {
 namespace {
@@ -104,6 +107,32 @@ unsigned droppedDpdRequests()
 {
     return gDropped;
 }
+
+std::vector<std::string> findWriters(const std::vector<std::string> &roots, const std::vector<std::string> &needles,
+                                     const char *callPattern, const char *targetPattern, const char *excludeSuffix)
+{
+    const std::regex call(callPattern), target(targetPattern);
+    std::vector<std::string> sites;
+    for (const std::string &tree : roots) {
+        for (const auto &entry : std::filesystem::recursive_directory_iterator(tree)) {
+            const std::string name = entry.path().generic_string();
+            const std::string ext = entry.path().extension().string();
+            if ((ext != ".c" && ext != ".cpp" && ext != ".h") || name.find("/test/") != std::string::npos ||
+                (excludeSuffix && name.ends_with(excludeSuffix)))
+                continue;
+            std::ifstream file(entry.path(), std::ios::binary);
+            std::string line;
+            for (unsigned number = 1; std::getline(file, line); ++number) {
+                bool named = false;
+                for (const std::string &n : needles)
+                    named = named || line.find(n) != std::string::npos;
+                if (named && std::regex_search(line, call) && std::regex_search(line, target))
+                    sites.push_back(name + ":" + std::to_string(number) + ": " + line);
+            }
+        }
+    }
+    return sites;
+}
 }  // namespace switch_car_owner_model
 
 using namespace switch_car_owner_model;
@@ -182,26 +211,6 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
     } else if (address == kPmc + kDpd2Req) {
         dpdRequest(kPmc + kDpd2Status, value);
     }
-}
-
-uint16_t switch_mmio_model_read16(uintptr_t address)
-{
-    return static_cast<uint16_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write16(uintptr_t address, uint16_t value)
-{
-    switch_mmio_model_write32(address, value);
-}
-
-uint8_t switch_mmio_model_read8(uintptr_t address)
-{
-    return static_cast<uint8_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write8(uintptr_t address, uint8_t value)
-{
-    switch_mmio_model_write32(address, value);
 }
 
 void IOLog(const char *, ...)

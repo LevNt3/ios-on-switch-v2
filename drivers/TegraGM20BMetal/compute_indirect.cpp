@@ -28,16 +28,10 @@ void ComputeEncoder::inlineFrom(uint64_t dst, uint64_t src, uint32_t bytes)
     *p_.at++ = Push::hdr(5, SUBC_COMPUTE, NVB1C0_LAUNCH_DMA, 1 + (bytes + 3) / 4);
     *p_.at++ =
         NVDEF(NVB1C0, LAUNCH_DMA, DST_MEMORY_LAYOUT, PITCH) | NVDEF(NVB1C0, LAUNCH_DMA, COMPLETION_TYPE, FLUSH_ONLY);
-    cb_.segment(start_, p_.at);
-    cb_.segments_.back().flags |= TegraGM20BPushIncomplete;
-    cb_.segments_.append({src, (bytes + 3) / 4, TegraGM20BPushNoPrefetch}, false);
+    cb_->segment(start_, p_.at);
+    cb_->segments_.back().flags |= TegraGM20BPushIncomplete;
+    cb_->segments_.append({src, (bytes + 3) / 4, TegraGM20BPushNoPrefetch}, false);
     start_ = p_.at;
-}
-
-void ComputeEncoder::setStageInRegionIndirect(const Buffer *region, uint64_t offset)
-{
-    stageInRegion_ = region;
-    stageInRegionOffset_ = offset;
 }
 
 // The work before has written and its stores reached L2, and the channel fetches what follows only then: words the GPU
@@ -55,9 +49,9 @@ void ComputeEncoder::stageInFromMemory(const PackKernel &r, uint64_t rootVa, boo
         return;
     const uint64_t src = stageInRegion_->va + stageInRegionOffset_,
                    dst = rootVa + kRootPush + 4 * (r.stageInRegionWord - 1u);
-    cb_.use(*stageInRegion_, false);
+    cb_->use(*stageInRegion_, false);
     if (stageInRegion_->hostVisible && !stageInRegion_->wc && stageInRegion_->cpu)
-        cb_.clean(stageInRegion_->cpu + stageInRegionOffset_, 24);
+        cb_->clean(stageInRegion_->cpu + stageInRegionOffset_, 24);
     if (!fetched) {
         room(8);
         fetchAfterWrites(p_);
@@ -92,14 +86,14 @@ bool ComputeEncoder::dispatchIndirect(const Buffer *arguments, uint64_t offset, 
         return false;
     if (!prepareDescriptors(why))
         return false;
-    cb_.bufferWrites_.anything();
+    cb_->scratch_->bufferWrites.anything();
     AccessRange extras[2];
     uint32_t extraCount = 0;
     extras[extraCount++] = {arguments->va + offset, arguments->va + offset + kArgumentBytes};
     if (stageInRegion_)
         extras[extraCount++] = {stageInRegion_->va + stageInRegionOffset_,
                                 stageInRegion_->va + stageInRegionOffset_ + 24};
-    const bool looping = cb_.loops_.open();
+    const bool looping = cb_->loops_.open();
     if (serial_ && dispatched_ && (looping || dispatchHasHazard(extras, extraCount)))
         barrier();
     dispatched_ = true;
@@ -114,17 +108,17 @@ bool ComputeEncoder::dispatchIndirect(const Buffer *arguments, uint64_t offset, 
     if (rootBytes > kRootPush)
         stageInWords(r, stageIn_, root + kRootPush / 4);
     uint64_t rootVa = 0, qmdVa = 0;
-    memcpy(dev_.alloc(dev_.upload_, rootBytes, 256, rootVa), root, rootBytes);
+    memcpy(dev_->alloc(dev_->upload_, rootBytes, 256, rootVa), root, rootBytes);
     rootVa_ = 0;
     uint32_t qmd[kQmdWords];
-    if (!qmdWords(*state_, none, rootVa, setVa_, qmd, why, rootBytes))
+    if (!qmdWords(*state_, none, rootVa, setVa_, qmd, why, rootBytes, descriptorData_, descriptorBytes_))
         return false;
-    memcpy(dev_.alloc(dev_.upload_, sizeof qmd, 256, qmdVa), qmd, sizeof qmd);
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.uploadBytes += rootBytes + sizeof qmd);
-    cb_.use(*arguments, false);
+    memcpy(dev_->alloc(dev_->upload_, sizeof qmd, 256, qmdVa), qmd, sizeof qmd);
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.uploadBytes += rootBytes + sizeof qmd);
+    cb_->use(*arguments, false);
     emitKindSwitch();
     if (arguments->hostVisible && !arguments->wc && arguments->cpu)
-        cb_.clean(arguments->cpu + offset, kArgumentBytes);
+        cb_->clean(arguments->cpu + offset, kArgumentBytes);
     room(8 + (looping ? SWITCH_GM20B_INLINE_WORDS_WORDS(kQmdWords) : 0));
     if (looping)
         kit(p_, switch_gm20b_compute_inline_words, qmdVa, qmd, kQmdWords);
@@ -136,13 +130,13 @@ bool ComputeEncoder::dispatchIndirect(const Buffer *arguments, uint64_t offset, 
     inlineFrom(qmdVa + 4 * kQmdRasterHeightDepth, at + 4, 2);
     inlineFrom(qmdVa + 4 * kQmdRasterHeightDepth + 2, at + 8, 2);
     room(8 + Predication::kGuardWords + Predication::kReleaseWords);
-    cb_.predication_.guard(p_);
+    cb_->predication_.guard(p_);
     p_.m(NVB1C0_SEND_PCAS_A, uint32_t(qmdVa >> 8), SUBC_COMPUTE);
     p_.m(NVB1C0_SEND_SIGNALING_PCAS_B,
          NVDEF(NVB1C0, SEND_SIGNALING_PCAS_B, INVALIDATE, TRUE) | NVDEF(NVB1C0, SEND_SIGNALING_PCAS_B, SCHEDULE, TRUE),
          SUBC_COMPUTE);
-    cb_.predication_.release(p_);
-    SWITCH_METAL_DIAGNOSTIC(dev_.stats.dispatches++);
+    cb_->predication_.release(p_);
+    SWITCH_METAL_DIAGNOSTIC(dev_->stats.dispatches++);
     return true;
 }
 

@@ -64,69 +64,65 @@ struct FetchShapeTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        let start = GM20BFacade.counters(of: gpu.device)
-        let calls = shapes.map { $0.icb ? 1 : $0.draws.count }.reduce(0, +)
-        let triangles = shapes.filter { !$0.icb }.flatMap(\.draws).map(\.counted).reduce(0, +)
-        for target in FetchTarget.all {
-            let before = GM20BFacade.counters(of: gpu.device)
-            var wrong = 0
-            var first = "-"
-            do {
-                for (index, shape) in shapes.enumerated() {
-                    let texture = try gpu.texture(target.format, shape.side, shape.side, usage: [.renderTarget])
-                    let state = try gpu.render(vertex: shape.vertex, fragment: shape.fragment, format: target.format) {
-                        $0.supportIndirectCommandBuffers = shape.icb
+        try await FacadeRun.judged(checkRaw: false, pathsKey: "path") { gpu, metrics, checks in
+            let calls = shapes.map { $0.icb ? 1 : $0.draws.count }.reduce(0, +)
+            let triangles = shapes.filter { !$0.icb }.flatMap(\.draws).map(\.counted).reduce(0, +)
+            for target in FetchTarget.all {
+                let before = GM20BFacade.counters(of: gpu.device)
+                var wrong = 0
+                var first = "-"
+                do {
+                    for (index, shape) in shapes.enumerated() {
+                        let texture = try gpu.texture(target.format, shape.side, shape.side, usage: [.renderTarget])
+                        let state = try gpu.render(
+                            vertex: shape.vertex,
+                            fragment: shape.fragment,
+                            format: target.format
+                        ) {
+                            $0.supportIndirectCommandBuffers = shape.icb
+                        }
+                        let path = try await gpu.run(tolerateError: true) {
+                            try Self.encode(shape, state, into: texture, gpu, $0)
+                        }.path
+                        checks.append((
+                            "\(target.name) scene \(index): its command buffer on the driver",
+                            path == "gm20b"
+                        ))
+                        let got = target.codes(try await gpu.read(texture, bytesPerPixel: 2))
+                        let off = zip(got, target.expected(shape.codes)).enumerated()
+                            .filter { $0.element.0 != $0.element.1 }
+                        wrong += off.count
+                        if let o = off.first, first == "-" {
+                            let (x, y) = (o.offset % shape.side, o.offset / shape.side)
+                            first = "\(index):\(x),\(y):\(Self.shown(o.element.0))_want_\(Self.shown(o.element.1))"
+                        }
                     }
-                    let path = try await gpu.run(tolerateError: true) {
-                        try Self.encode(shape, state, into: texture, gpu, $0)
-                    }.path
-                    checks.append(("\(target.name) scene \(index): its command buffer on the driver", path == "gm20b"))
-                    let got = target.codes(try await gpu.read(texture, bytesPerPixel: 2))
-                    let off = zip(got, target.expected(shape.codes)).enumerated()
-                        .filter { $0.element.0 != $0.element.1 }
-                    wrong += off.count
-                    if let o = off.first, first == "-" {
-                        let (x, y) = (o.offset % shape.side, o.offset / shape.side)
-                        first = "\(index):\(x),\(y):\(Self.shown(o.element.0))_want_\(Self.shown(o.element.1))"
-                    }
+                } catch {
+                    checks.append(("\(target.name): \(GPU.describe(error))", false))
+                    continue
                 }
-            } catch {
-                checks.append(("\(target.name): \(GPU.describe(error))", false))
-                continue
+                let after = GM20BFacade.counters(of: gpu.device)
+                var moved: [String: Int] = [:]
+                for key in FetchRoute.keys {
+                    moved[key] = (after[key] ?? 0) - (before[key] ?? 0)
+                    metrics.set("\(key.dropFirst("fetch_".count))_\(target.name)", moved[key] ?? 0)
+                }
+                metrics.set("wrong_\(target.name)", wrong)
+                metrics.set("first_\(target.name)", first)
+                checks.append(("\(target.name): every pixel at the scene's codes", wrong == 0))
+                checks += target.route.checks(calls: calls, triangles: triangles, moved: moved)
             }
-            let after = GM20BFacade.counters(of: gpu.device)
-            var moved: [String: Int] = [:]
-            for key in FetchRoute.keys {
-                moved[key] = (after[key] ?? 0) - (before[key] ?? 0)
-                metrics.set("\(key.dropFirst("fetch_".count))_\(target.name)", moved[key] ?? 0)
-            }
-            metrics.set("wrong_\(target.name)", wrong)
-            metrics.set("first_\(target.name)", first)
-            checks.append(("\(target.name): every pixel at the scene's codes", wrong == 0))
-            checks += target.route.checks(calls: calls, triangles: triangles, moved: moved)
         }
-        let end = GM20BFacade.counters(of: gpu.device)
-        metrics.set("path", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        metrics.merge(PathTally.counterMetrics(before: start, after: end))
-        checks.append(FailedCounts.judged(before: start, after: end, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func encode(
         _ shape: FetchShape, _ state: MTLRenderPipelineState, into target: MTLTexture, _ gpu: GPU,
         _ commands: MTLCommandBuffer
     ) throws {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        ))!
         encoder.setRenderPipelineState(state)
         encoder.setCullMode(shape.cull)
         if shape.icb {

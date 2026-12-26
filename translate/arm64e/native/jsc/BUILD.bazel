@@ -1,0 +1,38 @@
+# Cortex-A57 native 24B119 JavaScriptCore JIT emission and LinkBuffer splice.
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_JSC = "/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore"
+
+a64x_dsc_splice(
+    name = "jsc_jit_24b119",
+    srcs = ["jsc_jit_24b119.S"],
+    entries = [
+        _JSC + " - 19adaa9a0 b940900a _switch_jsc_put_integral",
+        _JSC + " - 19addf464 b94001a8 _switch_jsc_link_loop1",
+        _JSC + " - 19addf710 b9400168 _switch_jsc_link_loop2",
+    ],
+    imports = [
+        "_dsc_jsc_link_loop1_done " + _JSC + " - 19addf4d0 f94002a8 0",
+        "_dsc_jsc_link_loop1_fail " + _JSC + " - 19addf7f0 d00107a1 0",
+        "_dsc_jsc_link_loop2_done " + _JSC + " - 19addf77c 4b1802c8 0",
+        "_dsc_jsc_link_loop2_fail " + _JSC + " - 19addf80c d00107a1 0",
+    ],
+    inplace = [
+        # _jitCagePtr (0x19cd84a64): LLInt::jitCagePtrThunk only runs pacib x0, x1 + retab.
+        _JSC + " _jitCagePtr 0 0 d503237f d65f03c0",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "jsc_jit_test",
+    srcs = ["jsc_jit_test.cpp"],
+    data = [
+        ":jsc_jit_24b119",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/copyio.c",
+    ],
+)

@@ -16,6 +16,7 @@ path both hold: the SystemOS cryptex is grafted over the OS volume.
 """
 
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -103,6 +104,45 @@ def _container(head: bytes) -> str:
     return 'binary'
 
 
+def _inspect_file(
+    path: Path, relative: str
+) -> tuple[str, tuple[bytes, dict] | None, list[tuple[dict, bytes | None]], list[dict], int]:
+    """Read/scan one file without mutating shared Crawl state, returning deterministic per-file findings."""
+    embedded_found: list[tuple[dict, bytes | None]] = []
+    unreadable: list[dict] = []
+    msl_count = 0
+    with path.open('rb') as f:
+        head = f.read(8)
+        data = path.read_bytes() if head[:4] == FAT_MAGIC else None
+        if head[:4] != MAGIC and (data is None or thin(data) is None):
+            try:
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            except ValueError:
+                return relative, None, embedded_found, unreadable, 0
+            with mm:
+                container = _container(head)
+                for at, library in _embedded(mm):
+                    where = f'{relative}@{at:#x}'
+                    if functions(library) is None:
+                        unreadable.append({'where': where, 'why': 'function list does not parse'})
+                        continue
+                    entry = _library_entry(library, where) | {'container': container}
+                    embedded_found.append((entry, library if container == 'binary' else None))
+                at = mm.find(MSL)
+                while at >= 0:
+                    msl_count += 1
+                    at = mm.find(MSL, at + len(MSL))
+            return relative, None, embedded_found, unreadable, msl_count
+    data = data or path.read_bytes()
+    found = functions(data)
+    if found is None:
+        unreadable.append({'where': relative, 'why': 'function list does not parse'})
+        return relative, None, embedded_found, unreadable, 0
+    if not found:
+        return relative, None, embedded_found, unreadable, 0
+    return relative, (data, _library_entry(data, relative)), embedded_found, unreadable, 0
+
+
 class Crawl:
     """What the images hold, gathered into the output tree and the inventory."""
 
@@ -114,59 +154,54 @@ class Crawl:
         self.unreadable: list[dict] = []
         self.sources: Counter[str] = Counter()
 
+    def _apply(
+        self,
+        relative: str,
+        library_file: tuple[bytes, dict] | None,
+        embedded_found: list[tuple[dict, bytes | None]],
+        unreadable: list[dict],
+        msl_count: int,
+    ) -> None:
+        self.unreadable.extend(unreadable)
+        if msl_count:
+            self.sources[relative] += msl_count
+        if library_file is not None:
+            data, entry = library_file
+            target = self.out / 'root' / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            self.files[relative] = entry
+        for entry, library in embedded_found:
+            self.embedded.setdefault(entry['sha256'], entry)
+            if library is not None:
+                (self.out / 'data').mkdir(parents=True, exist_ok=True)
+                (self.out / 'data' / (entry['sha256'] + '.metallib')).write_bytes(library)
+
     def file(self, path: Path, relative: str) -> None:
         """Take a library file, or scan any other file for embedded libraries."""
-        with path.open('rb') as f:
-            head = f.read(8)
-            data = path.read_bytes() if head[:4] == FAT_MAGIC else None
-            if head[:4] != MAGIC and (data is None or thin(data) is None):
-                self.scan(f, relative, head)
-                return
-        data = data or path.read_bytes()
-        found = functions(data)
-        if found is None:
-            self.unreadable.append({'where': relative, 'why': 'function list does not parse'})
-            return
-        if not found:
-            return
-        target = self.out / 'root' / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        self.files[relative] = _library_entry(data, relative)
-
-    def scan(self, f: object, relative: str, head: bytes) -> None:
-        """Take the libraries embedded in a file, and count its Metal source strings."""
-        try:
-            data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        except ValueError:
-            return
-        with data:
-            container = _container(head)
-            for at, library in _embedded(data):
-                where = f'{relative}@{at:#x}'
-                if functions(library) is None:
-                    self.unreadable.append({'where': where, 'why': 'function list does not parse'})
-                    continue
-                entry = _library_entry(library, where) | {'container': container}
-                self.embedded.setdefault(entry['sha256'], entry)
-                if container == 'binary':
-                    (self.out / 'data').mkdir(parents=True, exist_ok=True)
-                    (self.out / 'data' / (entry['sha256'] + '.metallib')).write_bytes(library)
-            at = data.find(MSL)
-            while at >= 0:
-                self.sources[relative] += 1
-                at = data.find(MSL, at + len(MSL))
+        self._apply(*_inspect_file(path, relative))
 
     def volume(self, root: Path) -> None:
         """Take every regular file of the volume mounted at `root`, not crossing into other volumes."""
         device = root.stat().st_dev
+        candidates: list[tuple[Path, str]] = []
         for directory, dirs, names in os.walk(root):
-            dirs[:] = [d for d in dirs if (Path(directory) / d).lstat().st_dev == device and not d.endswith(SKIP)]
-            for name in names:
+            dirs[:] = sorted(
+                d for d in dirs if (Path(directory) / d).lstat().st_dev == device and not d.endswith(SKIP)
+            )
+            for name in sorted(names):
                 path = Path(directory) / name
                 if name.endswith(SKIP) or not path.is_file() or path.is_symlink() or path.stat().st_size < HEADER:
                     continue
-                self.file(path, str(path.relative_to(root)))
+                candidates.append((path, str(path.relative_to(root))))
+        workers = min(os.cpu_count() or 1, 8)
+        if workers <= 1 or len(candidates) <= 1:
+            for path, relative in candidates:
+                self._apply(*_inspect_file(path, relative))
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for result in pool.map(lambda item: _inspect_file(item[0], item[1]), candidates):
+                self._apply(*result)
 
     def inventory(self) -> dict:
         """Return what was found, for inventory.json."""

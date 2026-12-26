@@ -8,8 +8,8 @@
 
 namespace {
 constexpr uint32_t kAsid = TEGRA_SMMU_ASID_AFI;
-constexpr uint32_t kTablePages = 3;
-constexpr uint64_t kMaximumPool = 2ULL << 20;
+constexpr uint32_t kTablePages = 4;
+constexpr uint64_t kMaximumPool = 6ULL << 20;
 
 // The MC retains this directory across driver failures and sleep; the endpoint must never reach its table pages.
 switch_dma_buffer gTables;
@@ -71,9 +71,24 @@ bool switch_wlan_dma_map(uint64_t address, size_t bytes, char *why, size_t size)
         }
     }
     if (!gPoolBytes) {
-        if (!gDomain.identity(address, bytes, true)) {
-            snprintf(why, size, "PCIe DMA pool exceeds its isolation tables");
-            return false;
+        uint64_t at = address;
+        const uint64_t end = address + bytes;
+        while (at < end) {
+            if ((at & (TegraSMMUDomain::kSpan - 1)) == 0 && end - at >= TegraSMMUDomain::kSpan) {
+                if (!gDomain.section(at, at, true)) {
+                    snprintf(why, size, "PCIe DMA pool exceeds its isolation tables");
+                    return false;
+                }
+                at += TegraSMMUDomain::kSpan;
+            } else {
+                const uint64_t nextSpan = (at + TegraSMMUDomain::kSpan) & ~(TegraSMMUDomain::kSpan - 1);
+                const uint64_t chunkEnd = nextSpan < end ? nextSpan : end;
+                if (!gDomain.identity(at, chunkEnd - at, true)) {
+                    snprintf(why, size, "PCIe DMA pool exceeds its isolation tables");
+                    return false;
+                }
+                at = chunkEnd;
+            }
         }
         publishTables();
         gPoolAddress = address;

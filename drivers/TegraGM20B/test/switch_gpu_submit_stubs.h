@@ -7,6 +7,9 @@
 #include "drivers/TegraGM20B/SwitchGpuBackingInternal.h"
 #include "drivers/TegraGM20B/SwitchGpuTimelineInternal.h"
 
+#define SWITCH_BACKING_STUB_SURFACE_PREPARE_ENODEV 1
+#include "drivers/TegraGM20B/test/switch_gpu_backing_stubs.h"
+
 struct switch_gpu_event_waits {
 	std::atomic<int> result{0};
 };
@@ -15,74 +18,6 @@ struct switch_gpu_event_waits {
 inline void (*writerWait)(uint32_t queue, uint32_t value);
 
 extern "C" {
-struct tgm_coh;
-
-tgm_coh *tgm_coh_find_pa(uint64_t)
-{
-	return nullptr;
-}
-
-void tgm_views_sweep(tgm_coh *)
-{
-}
-
-void tgm_views_deferred_lock(uint32_t, uint32_t)
-{
-}
-
-void tgm_coherency_put(tgm_coh *)
-{
-}
-
-int tegra_gm20b_surface_tiled(uint64_t)
-{
-	return 0;
-}
-
-int switch_gpu_surface_prepare(uint32_t, void *, uint32_t, switch_gpu_backing **backing,
-			       switch_gpu_cpu_lease **owned, void **descriptor)
-{
-	*backing = nullptr;
-	*owned = nullptr;
-	*descriptor = nullptr;
-	return -19;
-}
-
-void switch_gpu_surface_finish(void *)
-{
-}
-
-uint32_t switch_gpu_surface_users(void *)
-{
-	return 0;
-}
-
-void switch_gpu_surface_descriptor_hold(void *, int)
-{
-}
-
-int switch_gpu_backing_prepare_retirement(void)
-{
-	return 0;
-}
-
-void switch_gpu_backing_schedule_retirement(void)
-{
-}
-
-uint64_t switch_gpu_backing_time_ns(void)
-{
-	return 100;
-}
-
-void switch_gpu_backing_arm_expiry(uint64_t)
-{
-}
-
-void switch_gpu_backing_cache(const uint64_t *, uint32_t, uint64_t, uint64_t, int)
-{
-}
-
 void switch_gpu_event_waits_retain(switch_gpu_event_waits *)
 {
 }

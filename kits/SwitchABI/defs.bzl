@@ -111,7 +111,7 @@ switch_abi_bindings = rule(
           "subclass, a validation of its vtable against the class's table (kits/SwitchABI/subclass.py).",
     attrs = {
         "out": attr.output(mandatory = True),
-        "classes": attr.label_list(mandatory = True, providers = [SwitchAbiInfo]),
+        "classes": attr.label_list(mandatory = True, providers = [SwitchAbiInfo], cfg = kernel_transition),
         "objects": attr.label_list(mandatory = True, providers = [CcInfo], cfg = kernel_transition),
         "subclass": attr.string(doc = "a driver class subclassing the one original class: its vtable is checked"),
         "own": attr.string_list(doc = "the subclass's methods that override slots (besides its structors)"),

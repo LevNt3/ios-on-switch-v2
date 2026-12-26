@@ -250,6 +250,24 @@ TEST(DirectEncode, HeapSetQmd)
     EXPECT_FALSE(gm20b::computeQmd(set2, 0x100, 0x8000, a));
 }
 
+TEST(DirectEncode, ComputeUboQmd)
+{
+    constexpr uint32_t kCbufValidWord = SWITCH_NVB1C0_QMD_WORD(NVB1C0_QMDV01_07_CONSTANT_BUFFER_VALID(0));
+    constexpr uint32_t kCbufSizeShift = SWITCH_NVB1C0_QMD_SHIFT(NVB1C0_QMDV01_07_CONSTANT_BUFFER_SIZE(0));
+    gm20b::NvkStage s = stageOf("gprs=16,bar=0,local=64:1:1,smem=0,slm=0,crs=0,data=0,cb0=1:0");
+    s.cbufTypes[1] = gm20b::uboCbufType(32);
+    s.cbufSets[1] = 0;
+    s.cbufCount = 2;
+    uint32_t q[64] = {};
+    ASSERT_TRUE(gm20b::computeQmd(s, 0x100, 0, q));
+    EXPECT_EQ(q[kCbufValidWord] & 0x3u, 0x3u);
+    EXPECT_EQ((q[30 + 2] >> kCbufSizeShift) & 0x1ffffu, 256u);
+
+    EXPECT_FALSE(gm20b::computeQmd(s, 32, 0, q)) << "descriptor past setBytes";
+    s.cbufSets[1] = 1;
+    EXPECT_FALSE(gm20b::computeQmd(s, 0x100, 0, q)) << "UBO outside set 0";
+}
+
 TEST(DirectEncode, VkFormatSrgbMatchesSrgbFormatsAlone)
 {
     for (uint32_t srgb : {15u, 22u, 43u, 50u, 132u, 134u, 136u, 138u, 146u, 148u, 150u, 152u, 158u, 172u, 184u})

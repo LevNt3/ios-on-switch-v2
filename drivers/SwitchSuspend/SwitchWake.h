@@ -29,6 +29,10 @@ void switch_power_journal(const char *format, ...) __attribute__((format(printf,
 // (wait true: thread context, may block on the SD for tens of milliseconds; system sleep, before the SD suspends).
 // Failures log one line.
 void switch_power_journal_flush(bool wait);
+void switch_power_journal_suspend(void);
+void switch_power_journal_resume(void);
+// Flushes once synchronously, cancels pending async journal/stackshot thread calls, and blocks any further VFS writes.
+void switch_power_journal_shutdown(void);
 
 // A journal line a release kernel keeps too, as one os_log line (an error, or what a sleep or wake came to).
 #define switch_power_event switch_power_journal
@@ -38,6 +42,9 @@ void switch_power_journal_flush(bool wait);
 int switch_power_journal_unused(const char *format, ...) __attribute__((format(printf, 1, 2)));
 #define switch_power_journal(...)        ((void)sizeof(switch_power_journal_unused(__VA_ARGS__)))
 #define switch_power_journal_flush(wait) ((void)sizeof(wait))
+#define switch_power_journal_suspend()   ((void)0)
+#define switch_power_journal_resume()    ((void)0)
+#define switch_power_journal_shutdown()  ((void)0)
 #define switch_power_event(format, ...)  os_log(OS_LOG_DEFAULT, "SwitchPower: " format, ##__VA_ARGS__)
 #endif
 
@@ -66,6 +73,10 @@ unsigned switch_wake_bt_controllers(uint16_t *handles, unsigned max);
 // SwitchSuspend, after a wake by the Bluetooth host wake: the next controller to connect within
 // SWITCH_BT_RECONNECT_MS presses the console's Home (SwitchWakeSources.h). Any context.
 void switch_wake_bt_slept(void);
+// SwitchBluetooth, when an incoming paired gamepad ACL link completes: if the panel is off within the
+// post-Bluetooth-wake reconnect window, click console Home immediately rather than waiting for L2CAP HID
+// reports (which a seated Joy-Con's rail re-attach can preempt before the first BT report arrives).
+void switch_wake_bt_gamepad_connect(uint16_t handle);
 
 // The wake guarantee fired (SwitchBacklight, which lights the panel): a stackshot of every task (kernel and user frames,
 // wait info) is written to /private/var/Switch/wake-<UTC>.kcdata and, for `idevicecrashreport`, to mobile's

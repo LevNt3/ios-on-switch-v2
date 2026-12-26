@@ -3,6 +3,7 @@
 // (statics) run as the kernel builds them; shim/linux.c supplies the Linux side, this file kits/SwitchLinux's.
 #include "drivers/TegraDFLL/linux/drivers/clk/tegra/clk-dfll.c"
 
+#include <tdfll_platform.h>
 #include "drivers/TegraDFLL/test/tegra_dfll_landing_model.h"
 
 /* libc's, which the shim's kernel.h (abs, min, max as macros) keeps out of this unit's includes */
@@ -21,6 +22,12 @@ static uint32_t regs[0x300 / 4];
 static uint64_t now_ns;
 static unsigned long irqs_off;
 static unsigned int blocking;
+static unsigned int lock_depth;
+static unsigned int sleep_under_lock;
+static unsigned int monitor_delay_polls;
+static unsigned int monitor_delay_left;
+static bool i2c_pending;
+static unsigned int i2c_stalled_out;
 static unsigned int timer_fires;
 static int lock_slot;
 static unsigned long floor_hz, per_step_hz;
@@ -41,8 +48,10 @@ static unsigned int ncalls;
 static struct device cpu_dev = {.init_name = "cpu0"};
 static struct device dfll_dev = {.init_name = "70110000.clock"};
 static const struct thermal_tv floor_table[] = {{.temp = 20, .millivolts = 700}};
+static struct cvb_table fake_cvb;
 static struct tegra_dfll_soc_data soc = {
 	.dev = &cpu_dev,
+	.cvb = &fake_cvb,
 	.alignment = {.step_uv = 5000},
 	.min_millivolts = 620,
 	.tune_high_min_millivolts = TUNE_HIGH_MIN_MV,
@@ -115,11 +124,23 @@ uint32_t switch_mmio_model_read32(uintptr_t address)
 
 	if (off >= sizeof(regs))
 		__builtin_trap();
-	if (off == DFLL_MONITOR_DATA && regs[DFLL_MONITOR_CTRL / 4] == DFLL_FREQ)
-		return DFLL_MONITOR_DATA_NEW_MASK |
-		       (uint32_t)(settle().dvco / (REF_CLOCK_RATE / REF_CLK_CYC_PER_DVCO_SAMPLE));
-	if (off == DFLL_I2C_STS)
-		return settle().out << DFLL_I2C_STS_I2C_LAST_SHIFT;
+	if (off == DFLL_MONITOR_DATA && regs[DFLL_MONITOR_CTRL / 4] == DFLL_FREQ) {
+		const uint32_t sample =
+			(uint32_t)(settle().dvco / (REF_CLOCK_RATE / REF_CLK_CYC_PER_DVCO_SAMPLE));
+
+		if (monitor_delay_left) {
+			monitor_delay_left--;
+			return sample;
+		}
+		monitor_delay_left = monitor_delay_polls;
+		return DFLL_MONITOR_DATA_NEW_MASK | sample;
+	}
+	if (off == DFLL_I2C_STS) {
+		const unsigned int last = i2c_pending ? i2c_stalled_out : settle().out;
+
+		return (last << DFLL_I2C_STS_I2C_LAST_SHIFT) |
+		       (i2c_pending ? DFLL_I2C_STS_I2C_REQ_PENDING : 0u);
+	}
 	return regs[off / 4];
 }
 
@@ -171,10 +192,13 @@ void *switch_linux_mutex_of(void **slot)
 void switch_linux_mutex_lock(void *mutex)
 {
 	blocking += irqs_off ? 1 : 0;
+	lock_depth++;
 }
 
 void switch_linux_mutex_unlock(void *mutex)
 {
+	if (lock_depth)
+		lock_depth--;
 }
 
 uint64_t switch_linux_nanotime(void)
@@ -190,6 +214,7 @@ void switch_linux_udelay(uint64_t us)
 void switch_linux_usleep_range(uint64_t min_us, uint64_t max_us)
 {
 	blocking += irqs_off ? 1 : 0;
+	sleep_under_lock += lock_depth ? 1 : 0;
 	now_ns += min_us * 1000;
 }
 
@@ -224,6 +249,12 @@ void *switch_linux_call_alloc(void (*fn)(void *arg), void *arg)
 void *switch_linux_call_alloc_deferrable(void (*fn)(void *arg), void *arg)
 {
 	return switch_linux_call_alloc(fn, arg);
+}
+
+void switch_linux_call_free(void *call)
+{
+	if (call)
+		((struct call *)call)->armed = false;
 }
 
 bool switch_linux_call_cancel(void *call)
@@ -398,7 +429,69 @@ unsigned int tegra_dfll_landing_irqs_off_blocking(void)
 	return blocking;
 }
 
+unsigned int tegra_dfll_landing_sleep_under_lock(void)
+{
+	return sleep_under_lock;
+}
+
 unsigned int tegra_dfll_landing_timer_fires(void)
 {
 	return timer_fires;
+}
+
+void tegra_dfll_landing_set_monitor_delay(unsigned int polls)
+{
+	monitor_delay_polls = polls;
+	monitor_delay_left = polls;
+}
+
+void tegra_dfll_landing_set_i2c_pending(bool pending)
+{
+	if (pending && !i2c_pending)
+		i2c_stalled_out = settle().out;
+	i2c_pending = pending;
+}
+
+unsigned int tegra_dfll_landing_tune_range(void)
+{
+	return (unsigned int)model.tune_range;
+}
+
+static unsigned long fake_i2c_rate;
+
+static unsigned long fake_i2c_recalc(struct clk_hw *hw, unsigned long parent_rate)
+{
+	return fake_i2c_rate;
+}
+
+static void fake_dvco_reset_set(bool assert)
+{
+}
+
+static const struct clk_ops fake_i2c_ops = {.recalc_rate = fake_i2c_recalc};
+static const struct clk_init_data fake_i2c_init = {.name = "fake_i2c5", .ops = &fake_i2c_ops};
+static struct clk_hw fake_i2c_hw = {.init = &fake_i2c_init};
+static struct reset_control fake_dvco_rst = {.name = "dvco", .set = fake_dvco_reset_set};
+static struct regulator fake_vdd_reg = {.n_voltages = MAX_DFLL_VOLTAGES};
+
+unsigned int tegra_dfll_landing_resume_i2c_divisor(unsigned long i2c_hz)
+{
+	struct platform_device pdev = {
+		.name = "70110000.clock",
+		.dev = dfll_dev,
+	};
+
+	fake_i2c_rate = i2c_hz;
+	if (!fake_i2c_hw.clk)
+		(void)clk_register(NULL, &fake_i2c_hw);
+	model.i2c_clk = fake_i2c_hw.clk;
+	model.i2c_fs_rate = 400000;
+	model.i2c_clk_rate = 10000000; /* stale pre-SC7 rate */
+	model.dvco_rst = &fake_dvco_rst;
+	model.vdd_reg = &fake_vdd_reg;
+	model.resume_mode = DFLL_DISABLED;
+	model.mode = DFLL_DISABLED;
+	platform_set_drvdata(&pdev, &model);
+	tegra_dfll_resume(&pdev, false);
+	return regs[(0x100 + DFLL_I2C_CLK_DIVISOR) / 4];
 }

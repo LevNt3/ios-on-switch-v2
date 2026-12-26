@@ -23,21 +23,6 @@ struct NativeDepthStencilTest: NativeObjectTest {
         return face
     }
 
-    static func state(
-        _ device: MTLDevice, depth: MTLCompareFunction, write: Bool, front: MTLStencilDescriptor? = nil,
-        back: MTLStencilDescriptor? = nil
-    ) throws -> MTLDepthStencilState {
-        let descriptor = MTLDepthStencilDescriptor()
-        descriptor.depthCompareFunction = depth
-        descriptor.isDepthWriteEnabled = write
-        descriptor.frontFaceStencil = front
-        descriptor.backFaceStencil = back
-        guard let state = device.makeDepthStencilState(descriptor: descriptor) else {
-            throw TestFailure("makeDepthStencilState returned nil")
-        }
-        return state
-    }
-
     func exercise(_ gpu: GPU, _ metrics: inout Metrics) async throws -> NativeWork {
         let size = 64
         let color = try gpu.texture(.rgba8Unorm, size, size)
@@ -46,27 +31,19 @@ struct NativeDepthStencilTest: NativeObjectTest {
             fragment: "solid_fragment", format: .rgba8Unorm, depth: .depth32Float_stencil8,
             stencil: .depth32Float_stencil8
         )
-        let faces = try Self.state(
-            gpu.device, depth: .less, write: true, front: Self.face(.always, pass: .replace, write: 0x3c),
-            back: Self.face(.always, pass: .incrementClamp)
-        )
+        let faces = try gpu.depthStencil(.less, write: true) {
+            $0.frontFaceStencil = Self.face(.always, pass: .replace, write: 0x3c)
+            $0.backFaceStencil = Self.face(.always, pass: .incrementClamp)
+        }
         let masked = Self.face(.equal, pass: .keep, read: 0x0c)
-        let equal = try Self.state(gpu.device, depth: .always, write: false, front: masked, back: masked)
-        let greater = try Self.state(gpu.device, depth: .greater, write: false)
+        let equal = try gpu.depthStencil(.always, write: false) {
+            $0.frontFaceStencil = masked
+            $0.backFaceStencil = masked
+        }
+        let greater = try gpu.depthStencil(.greater, write: false)
         var work = NativeWork(objects: [faces, equal, greater])
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .store
-            pass.stencilAttachment.texture = depth
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.clearStencil = 0
-            pass.stencilAttachment.storeAction = .store
+            let pass = GPU.pass(color, clear: GPU.black, depth: depth, clearDepth: 1, stencil: depth, clearStencil: 0)
             let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
             encoder.setRenderPipelineState(pipeline)
             encoder.setDepthStencilState(faces)
@@ -135,10 +112,8 @@ struct NativeFenceTest: NativeObjectTest {
         let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
         encoder.waitForFence(fence, before: .fragment)
         encoder.setRenderPipelineState(pipeline)
-        var corners = GPU.fullScreen
-        encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
         encoder.setFragmentBuffer(colour, offset: 0, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        GPU.drawQuad(encoder)
         encoder.endEncoding()
     }
 

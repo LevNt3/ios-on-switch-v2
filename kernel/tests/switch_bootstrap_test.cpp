@@ -7,69 +7,13 @@
 #include <fcntl.h>
 #include <string>
 #include <vector>
+#include "../switch/include/switch/bootstrap_cache.h"
 #include "../switch/include/switch/bootstrap_rules.h"
 
 namespace {
-struct vnode;
-struct Mount { std::vector<vnode *> nodes; };
-struct vnode {
-    Mount *mount;
-    uint64_t id, parent;
-    uint32_t uid = 0, gid = 0, mode = 0755;
-    uint64_t links = 1;
-    bool directory = true, acl = false, supported = true;
-    int references = 0;
-    const char *unsupported = "";
-    const char *path = "";
-    bool symlink = false;
-    const char *target = "";
-    int read_error = 0;
-};
-using vnode_t = vnode *;
-using ino64_t = uint64_t;
-using user_addr_t = uintptr_t;
-constexpr vnode_t NULLVP = nullptr;
-constexpr unsigned MAXPATHLEN = 1024;
-struct vnode_attr {
-    uint32_t va_uid, va_gid, va_mode;
-    uint64_t va_nlink, va_fileid, va_parentid;
-    void *va_acl;
-    bool supported;
-    const char *unsupported;
-};
-#define VATTR_INIT(value) (*(value) = {})
-#define VATTR_WANTED(...) ((void)0)
-#define VATTR_IS_SUPPORTED(value, field) ((value)->supported && std::strcmp((value)->unsupported, #field))
-int vfs_context_kernel() { return 0; }
-int vnode_getattr(vnode_t vp, vnode_attr *va, int)
-{
-    *va = {vp->uid, vp->gid, vp->mode, vp->links, vp->id, vp->parent,
-           vp->acl ? vp : nullptr, vp->supported, vp->unsupported};
-    return 0;
-}
-bool vnode_isdir(vnode_t vp) { return vp->directory; }
-bool vnode_isreg(vnode_t vp) { return !vp->directory && !vp->symlink; }
-bool vnode_islnk(vnode_t vp) { return vp->symlink; }
-bool vnode_isnamedstream(vnode_t) { return false; }
-Mount *vnode_mount(vnode_t vp) { return vp->mount; }
-int vnode_get(vnode_t vp) { ++vp->references; return 0; }
-void vnode_put(vnode_t vp) { --vp->references; }
-void kauth_acl_free(void *) {}
-int VFS_VGET(Mount *mount, ino64_t id, vnode_t *out, int)
-{
-    for (auto *node : mount->nodes) {
-        if (node->id == id) { *out = node; return vnode_get(node); }
-    }
-    return ENOENT;
-}
-vnode_t switch_bootstrap_root;
-Mount *switch_bootstrap_data;
-uint64_t switch_bootstrap_root_id, switch_bootstrap_data_id;
+#include "switch_bootstrap_test_vfs.h"
 #include "bootstrap_membership.h"
 
-constexpr unsigned CS_VALID = 1, CS_SIGNED = 0x20000000, CS_ENTITLEMENTS_VALIDATED = 0x4000;
-constexpr unsigned CS_PLATFORM_BINARY = 0x4000000;
-struct cs_blob { unsigned csb_reconstituted; const char *identity; };
 struct proc {
     unsigned int p_lflag;
     int pid;
@@ -79,63 +23,77 @@ struct proc {
     unsigned flags = CS_VALID | CS_SIGNED | CS_ENTITLEMENTS_VALIDATED;
     cs_blob *blob = nullptr;
 };
+
 using proc_t = proc *;
-void proc_lock(proc_t) {}
-void proc_unlock(proc_t) {}
-int proc_getpid(proc_t p) { return p->pid; }
+
+void proc_lock(proc_t)
+{}
+
+void proc_unlock(proc_t)
+{}
+
+int proc_getpid(proc_t p)
+{
+    return p->pid;
+}
+
 int switch_bootstrap_ready;
 #define os_atomic_store(value, state, order) (*(value) = (state))
-bool csproc_get_platform_binary(proc_t p) { return p && p->platform; }
-bool switch_bootstrap_named(vnode_t vp, const char *path) { return vp && !std::strcmp(vp->path, path); }
+
+bool csproc_get_platform_binary(proc_t p)
+{
+    return p && p->platform;
+}
+
 #include "bootstrap_process.h"
 
-#define SWITCH_BOOTSTRAP_ROOT "/private/var/Switch/bootstrap/TEST/root"
-#define SWITCH_BOOTSTRAP_HELPER "/usr/libexec/switch-bootstrap"
-#ifndef FREAD
-constexpr int FREAD = 1, FWRITE = 2;
-#endif
-constexpr int ZV_NAMEI = 0, UIO_SYSSPACE = 0, UIO_READ = 0;
-char *zalloc(int) { return static_cast<char *>(std::malloc(MAXPATHLEN)); }
-void zfree(int, void *value) { std::free(value); }
-int vn_getpath(vnode_t vp, char *path, int *length)
-{
-    const size_t size = std::strlen(vp->path) + 1;
-    if (size > static_cast<size_t>(*length)) return ENAMETOOLONG;
-    std::memcpy(path, vp->path, size);
-    *length = static_cast<int>(size);
-    return 0;
-}
-struct uio { char *buffer = nullptr; size_t remaining = 0; };
-using uio_t = uio *;
-#define UIO_STACKBUF(name, count) uio name[1]
-uio_t uio_createwithbuffer(int, int, int, int, void *buffer, size_t) { return static_cast<uio_t>(buffer); }
-int uio_addiov(uio_t io, uint64_t target, size_t size)
-{
-    io->buffer = reinterpret_cast<char *>(target);
-    io->remaining = size;
-    return 0;
-}
-size_t uio_resid(uio_t io) { return io->remaining; }
-int VNOP_READLINK(vnode_t vp, uio_t io, int)
-{
-    if (!vp->symlink) return EINVAL;
-    if (vp->read_error) return vp->read_error;
-    const size_t count = std::min(io->remaining, std::strlen(vp->target));
-    std::memcpy(io->buffer, vp->target, count);
-    io->remaining -= count;
-    return 0;
-}
 proc current{SWITCH_P_LTWEAKS, 42, nullptr};
-proc_t current_proc() { return &current; }
+
+proc_t current_proc()
+{
+    return &current;
+}
+
+bool switch_bootstrap_alias(vnode_t vp);
+
+uint8_t switch_bootstrap_cached_state(vnode_t vp, bool)
+{
+    if (!switch_bootstrap_on_data(vp))
+        return 0u;
+    const bool isdir = vnode_isdir(vp);
+    const bool alias = !isdir && vnode_islnk(vp) && switch_bootstrap_alias(vp);
+    const bool member = !alias && switch_bootstrap_member(vp, isdir);
+    return static_cast<uint8_t>(SWITCH_BS_CACHE_MEMBER_KNOWN | SWITCH_BS_CACHE_ALIAS_KNOWN |
+                                (member ? SWITCH_BS_CACHE_MEMBER : 0u) | (alias ? SWITCH_BS_CACHE_ALIAS : 0u));
+}
+
 #include "bootstrap_access.h"
-unsigned proc_getcsflags(proc_t p) { return p->flags; }
-proc_t proc_task(proc_t p) { return p; }
+
+unsigned proc_getcsflags(proc_t p)
+{
+    return p->flags;
+}
+
+proc_t proc_task(proc_t p)
+{
+    return p;
+}
+
 bool IOTaskHasEntitlement(proc_t p, const char *name)
 {
     return p->persona && !std::strcmp(name, "com.apple.private.persona-mgmt");
 }
-cs_blob *csproc_get_blob(proc_t p) { return p->blob; }
-const char *csblob_get_identity(cs_blob *blob) { return blob->identity; }
+
+cs_blob *csproc_get_blob(proc_t p)
+{
+    return p->blob;
+}
+
+const char *csblob_get_identity(cs_blob *blob)
+{
+    return blob->identity;
+}
+
 #include "bootstrap_persona_caller.h"
 
 class BootstrapTree : public testing::Test {
@@ -144,6 +102,7 @@ protected:
     vnode data{&mount, 1, 1}, ancestor{&mount, 2, 1}, root{&mount, 3, 2};
     vnode directory{&mount, 4, 3}, image{&mount, 5, 4};
     vnode alias{&mount, 6, 1};
+
     void SetUp() override
     {
         image.directory = false;
@@ -161,9 +120,11 @@ protected:
         data.path = "/private/var";
         root.path = SWITCH_BOOTSTRAP_ROOT;
     }
+
     void TearDown() override
     {
-        for (auto *node : mount.nodes) EXPECT_EQ(node->references, 0);
+        for (auto *node : mount.nodes)
+            EXPECT_EQ(node->references, 0);
     }
 };
 
@@ -221,7 +182,6 @@ TEST_F(BootstrapTree, MissingTrustMetadataCannotDefaultToRootOwnership)
         ancestor.unsupported = "";
     }
 }
-
 
 TEST_F(BootstrapTree, OwnedSymlinksAreReadableWithoutAcquiringCodeAdmission)
 {
@@ -296,7 +256,6 @@ TEST_F(BootstrapTree, LookupGrantsOnlyManagedReadTraversalAndRejectsLexicalEscap
     EXPECT_FALSE(switch_bootstrap_preflight(&data, "/var/jb/usr/lib/library.dylib", 0));
 }
 
-
 TEST_F(BootstrapTree, RootPersonaRequiresAdmittedSileoIdentityAndCurrentTrustMetadata)
 {
     cs_blob blob{SWITCH_BOOTSTRAP_SIGNATURE, SWITCH_BOOTSTRAP_SILEO_IDENTITY};
@@ -339,7 +298,6 @@ TEST_F(BootstrapTree, RootPersonaRequiresAdmittedSileoIdentityAndCurrentTrustMet
     EXPECT_FALSE(switch_bootstrap_persona_caller(nullptr));
 }
 
-
 TEST_F(BootstrapTree, OrdinaryImportedAppCannotRequestBootstrapRootPersona)
 {
     cs_blob blob{2, SWITCH_BOOTSTRAP_SILEO_IDENTITY};
@@ -357,20 +315,20 @@ TEST_F(BootstrapTree, OrdinaryImportedAppCannotRequestBootstrapRootPersona)
 
 TEST(BootstrapPolicy, PackageToolsAreSeparateFromAppBundles)
 {
-    for (const auto *path : {SWITCH_BOOTSTRAP_ROOT "/usr/bin/dpkg", "/private/var/jb/usr/libexec/apt/methods/https",
-                             "/var/jb/bin/sh", "/var/jb/usr/lib/ex/exrecover", "/var/jb/usr/libext/helper",
-                             "/var/jb/Library/dpkg/info/package.postinst"})
+    for (const auto *path :
+         {SWITCH_BOOTSTRAP_ROOT "/usr/bin/dpkg", "/private/var/jb/usr/libexec/apt/methods/https", "/var/jb/bin/sh",
+          "/var/jb/usr/lib/ex/exrecover", "/var/jb/usr/libext/helper", "/var/jb/Library/dpkg/info/package.postinst"})
         EXPECT_TRUE(switch_bootstrap_tool_path(path, SWITCH_BOOTSTRAP_ROOT)) << path;
-    for (const auto *path : {SWITCH_BOOTSTRAP_ROOT "/Applications/Sileo.app/Sileo",
-                             "/var/jb/usr/lib/App.app/App", "/var/jb/Library/../Applications/App.app/App",
-                             "/var/jb-other/usr/bin/dpkg", "/usr/bin/dpkg"})
+    for (const auto *path :
+         {SWITCH_BOOTSTRAP_ROOT "/Applications/Sileo.app/Sileo", "/var/jb/usr/lib/App.app/App",
+          "/var/jb/Library/../Applications/App.app/App", "/var/jb-other/usr/bin/dpkg", "/usr/bin/dpkg"})
         EXPECT_FALSE(switch_bootstrap_tool_path(path, SWITCH_BOOTSTRAP_ROOT)) << path;
 }
 
 TEST(BootstrapPolicy, FollowsInjectorExclusionsAndPreservesExactLibraryEntries)
 {
-    for (const auto *path : {"/sbin/launchd", "/usr/libexec/xpcproxy", "/usr/libexec/logd",
-                             "/usr/sbin/notifyd", "/usr/libexec/switch-appregd",
+    for (const auto *path : {"/sbin/launchd", "/usr/libexec/xpcproxy", "/usr/libexec/logd", "/usr/libexec/logd_helper",
+                             "/usr/libexec/diagnosticd", "/usr/sbin/notifyd", "/usr/libexec/switch-appregd",
                              "/System/X/WebKit/run", "/private/X/GSSCRED"})
         EXPECT_FALSE(switch_bootstrap_injectable(path)) << path;
     EXPECT_TRUE(switch_bootstrap_injectable("/System/Library/CoreServices/SpringBoard.app/SpringBoard"));

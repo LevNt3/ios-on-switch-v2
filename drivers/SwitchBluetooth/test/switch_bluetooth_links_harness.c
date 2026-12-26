@@ -101,7 +101,37 @@ int bt_accept_as_central(uint8_t *params, uint32_t length, uint32_t *cod)
     return switch_bt_accept_as_central(&requests, params, length, cod);
 }
 
+int bt_take_accepted_gamepad(const uint8_t *addr)
+{
+    return switch_bt_take_accepted_gamepad(&requests, addr);
+}
+
 int bt_cod_is_gamepad(uint32_t cod)
 {
     return switch_bt_cod_is_gamepad(cod);
+}
+
+static struct switch_bt_rail_keys rail_keys;
+
+void bt_rail_keys_reset(void)
+{
+    const struct switch_bt_rail_keys empty = {0};
+    rail_keys = empty;
+}
+
+void bt_rail_key_set_display(const uint8_t *display_addr, const uint8_t *key)
+{
+    uint8_t hci_addr[6];
+    switch_bt_addr_from_display(hci_addr, display_addr);
+    switch_bt_rail_key_set(&rail_keys, hci_addr, key);
+}
+
+void bt_rail_key_clear(const uint8_t *hci_addr)
+{
+    switch_bt_rail_key_clear(&rail_keys, hci_addr);
+}
+
+int bt_rail_key_patch(uint8_t *params, uint32_t length)
+{
+    return switch_bt_rail_key_patch(&rail_keys, params, length);
 }

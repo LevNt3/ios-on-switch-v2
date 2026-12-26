@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "rx.h"
 #include "diagnostic.h"
+#include "test_support.h"
 
 struct switch_a3_packet {
     uint32_t private_words[2];
@@ -22,24 +23,23 @@ struct switch_limit_packet {
     struct switch_a3_packet packet;
     uint8_t reserved[72];
 };
-static struct switch_limit_packet switch_packets[5];
-static uint8_t switch_frames[5][128];
+
+#define SWITCH_RX_LIMIT_CAP   16u
+#define SWITCH_RX_LIMIT_SLOTS (SWITCH_RX_LIMIT_CAP + 2u)
+
+static struct switch_limit_packet switch_packets[SWITCH_RX_LIMIT_SLOTS];
+static uint8_t switch_frames[SWITCH_RX_LIMIT_SLOTS][128];
 static uint32_t switch_wlc[512], switch_band[8], switch_osh, switch_wl;
 static const uint8_t switch_address[6] = {2, 3, 4, 5, 6, 7};
-static struct switch_a3_fetch *switch_requests[5];
-static uint64_t switch_heap[5][32];
-static uint32_t switch_allocated, switch_queued, switch_retired, switch_freed, switch_original_freed[5], switch_fault;
+static struct switch_a3_fetch *switch_requests[SWITCH_RX_LIMIT_SLOTS];
+static uint64_t switch_heap[SWITCH_RX_LIMIT_SLOTS][32];
+static uint32_t switch_allocated, switch_queued, switch_retired, switch_freed,
+    switch_original_freed[SWITCH_RX_LIMIT_SLOTS], switch_fault;
 static uint32_t switch_clock_reads, switch_timestamp_reads, switch_beacons, switch_scheduler_wakes;
 volatile uint32_t switch_rx_limit_test_results[3], switch_rx_limit_test_done;
 static struct switch_a3_packet switch_linear_packet;
 static uint8_t switch_linear_bytes[128];
 static uint32_t switch_linear_enabled, switch_exports;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {
@@ -80,7 +80,7 @@ void switch_a3_tsf_receive(void *wlc, const void *status, uint32_t *high, uint32
 
 void *switch_a3_malloc_zero(uint32_t length)
 {
-    if (switch_allocated >= 5 || length > sizeof *switch_heap) {
+    if (switch_allocated >= SWITCH_RX_LIMIT_SLOTS || length > sizeof *switch_heap) {
         switch_fault = 2;
         return NULL;
     }
@@ -111,7 +111,7 @@ void switch_a3_packet_free(void *osh, struct switch_a3_packet *packet, int send)
 {
     if (osh != &switch_osh || send)
         switch_fault = 5;
-    for (uint32_t index = 0; index < 5; ++index)
+    for (uint32_t index = 0; index < SWITCH_RX_LIMIT_SLOTS; ++index)
         if (packet == &switch_packets[index].packet) {
             ++switch_original_freed[index];
             return;
@@ -121,7 +121,7 @@ void switch_a3_packet_free(void *osh, struct switch_a3_packet *packet, int send)
 
 int switch_a3_packet_fetch(struct switch_a3_fetch *request)
 {
-    if (switch_queued >= 5 || request->next || request->host_offset || request->headroom != 88) {
+    if (switch_queued >= SWITCH_RX_LIMIT_SLOTS || request->next || request->host_offset || request->headroom != 88) {
         switch_fault = 7;
         return -1;
     }
@@ -154,7 +154,9 @@ static uint32_t switch_test_limit(void)
     switch_wlc[2] = (uint32_t)&switch_wl;
     switch_wlc[8] = (uint32_t)switch_band;
     switch_wlc[0x5f0 / 4] = 32;
-    for (uint32_t index = 0; index < 5; ++index) {
+    const uint32_t over = SWITCH_RX_LIMIT_CAP;
+    const uint32_t extra = SWITCH_RX_LIMIT_CAP + 1u;
+    for (uint32_t index = 0; index < SWITCH_RX_LIMIT_SLOTS; ++index) {
         struct switch_a3_packet *packet = &switch_packets[index].packet;
         packet->data = switch_frames[index];
         packet->length = 70;
@@ -166,70 +168,72 @@ static uint32_t switch_test_limit(void)
             switch_frames[index][54 + byte] = bssid[byte];
         }
     }
-    switch_frames[4][38] = 0x80;
-    SWITCH_REQUIRE(!switch_a3_rx_consume(switch_wlc, &switch_packets[4].packet) && !switch_clock_reads &&
+    switch_frames[extra][38] = 0x80;
+    SWITCH_REQUIRE(!switch_a3_rx_consume(switch_wlc, &switch_packets[extra].packet) && !switch_clock_reads &&
                    !switch_timestamp_reads && !switch_beacons && !switch_scheduler_wakes);
     SWITCH_REQUIRE(!switch_a3_rx_configure(switch_wlc, switch_address, 1, 7, 8, 9));
-    SWITCH_REQUIRE(!switch_a3_rx_consume(switch_wlc, &switch_packets[4].packet));
+    SWITCH_REQUIRE(!switch_a3_rx_consume(switch_wlc, &switch_packets[extra].packet));
 #if defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
     SWITCH_REQUIRE(switch_clock_reads == 1 && switch_timestamp_reads == 1 && switch_beacons == 1 &&
                    switch_scheduler_wakes == 1);
 #else
     SWITCH_REQUIRE(!switch_clock_reads && !switch_timestamp_reads && !switch_beacons && !switch_scheduler_wakes);
 #endif
-    switch_frames[4][38] = 0xd0;
-    for (uint32_t index = 0; index < 4; ++index)
+    switch_frames[extra][38] = 0xd0;
+    for (uint32_t index = 0; index <= over; ++index)
         SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc, &switch_packets[index].packet) == 1);
-    switch_frames[4][54] ^= 1;
+    switch_frames[extra][54] ^= 1;
     static const uint8_t vendor[7] = {0x7f, 0, 0x17, 0xf2, 8, 0x10, 0};
-    volatile uint8_t *body = &switch_frames[4][62];
+    volatile uint8_t *body = &switch_frames[extra][62];
     for (unsigned i = 0; i < sizeof vendor; ++i)
         body[i] = vendor[i];
-    SWITCH_REQUIRE(!switch_a3_rx_consume(switch_wlc, &switch_packets[4].packet) && !switch_original_freed[4]);
+    SWITCH_REQUIRE(!switch_a3_rx_consume(switch_wlc, &switch_packets[extra].packet) && !switch_original_freed[extra]);
 #if defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
-    SWITCH_REQUIRE(switch_queued == 3 && switch_allocated == 3 && switch_a3_rx_pending() == 3 &&
-                   switch_original_freed[3] == 1);
+    SWITCH_REQUIRE(switch_queued == SWITCH_RX_LIMIT_CAP && switch_allocated == SWITCH_RX_LIMIT_CAP &&
+                   switch_a3_rx_pending() == SWITCH_RX_LIMIT_CAP && switch_original_freed[over] == 1);
 #else
-    SWITCH_REQUIRE(switch_queued == 4 && switch_allocated == 4 && switch_a3_rx_pending() == 4 &&
-                   !switch_original_freed[3]);
+    SWITCH_REQUIRE(switch_queued == SWITCH_RX_LIMIT_CAP + 1u && switch_allocated == SWITCH_RX_LIMIT_CAP + 1u &&
+                   switch_a3_rx_pending() == SWITCH_RX_LIMIT_CAP + 1u && !switch_original_freed[over]);
 #endif
     SWITCH_REQUIRE(!switch_a3_rx_configure(switch_wlc, NULL, 0, 0, 0, 0));
     SWITCH_REQUIRE(!switch_a3_rx_configure(switch_wlc, switch_address, 1, 7, 8, 10));
 #if defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
-    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc, &switch_packets[3].packet) == 1);
-    SWITCH_REQUIRE(switch_queued == 3 && switch_a3_rx_pending() == 3 && switch_original_freed[3] == 2);
+    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc, &switch_packets[over].packet) == 1);
+    SWITCH_REQUIRE(switch_queued == SWITCH_RX_LIMIT_CAP && switch_a3_rx_pending() == SWITCH_RX_LIMIT_CAP &&
+                   switch_original_freed[over] == 2);
 #endif
     switch_complete(0);
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
     SWITCH_REQUIRE(!switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_FETCH_FAILED]);
 #endif
 #if defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
-    SWITCH_REQUIRE(switch_a3_rx_pending() == 2);
-    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc, &switch_packets[3].packet) == 1);
-    SWITCH_REQUIRE(switch_queued == 4 && switch_a3_rx_pending() == 3);
+    SWITCH_REQUIRE(switch_a3_rx_pending() == SWITCH_RX_LIMIT_CAP - 1u);
+    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc, &switch_packets[over].packet) == 1);
+    SWITCH_REQUIRE(switch_queued == SWITCH_RX_LIMIT_CAP + 1u && switch_a3_rx_pending() == SWITCH_RX_LIMIT_CAP);
 #endif
     for (uint32_t index = 1; index < switch_queued; ++index)
         switch_complete(index);
-    SWITCH_REQUIRE(!switch_fault && !switch_a3_rx_pending() && switch_freed == 4 && switch_original_freed[0] == 1 &&
-                   switch_original_freed[1] == 1 && switch_original_freed[2] == 1);
+    SWITCH_REQUIRE(!switch_fault && !switch_a3_rx_pending() && switch_freed == SWITCH_RX_LIMIT_CAP + 1u);
+    for (uint32_t index = 0; index < over; ++index)
+        SWITCH_REQUIRE(switch_original_freed[index] == 1);
     switch_rx_limit_test_results[2] = switch_freed;
-    switch_frames[4][54] ^= 1;
-    switch_frames[4][68] = 3;
-    switch_packets[4].packet.flags = 0;
+    switch_frames[extra][54] ^= 1;
+    switch_frames[extra][68] = 3;
+    switch_packets[extra].packet.flags = 0;
     switch_linear_enabled = 1;
-    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc, &switch_packets[4].packet) == 1 &&
-                   switch_exports == 1 && !switch_fault);
+    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc, &switch_packets[extra].packet) == 1 && switch_exports == 1 &&
+                   !switch_fault);
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
-    SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_HOOK] == 9 &&
-                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_MATCH] == 7 &&
-                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_HEADER] == 9 &&
-                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_PHY] == 9 &&
-                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_ACTION] == 8 &&
-                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_BSSID] == 7 &&
-                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_DEST] == 7 &&
+    SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_HOOK] == SWITCH_RX_LIMIT_CAP + 6u &&
+                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_MATCH] == SWITCH_RX_LIMIT_CAP + 4u &&
+                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_HEADER] == SWITCH_RX_LIMIT_CAP + 6u &&
+                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_PHY] == SWITCH_RX_LIMIT_CAP + 6u &&
+                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_ACTION] == SWITCH_RX_LIMIT_CAP + 5u &&
+                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_BSSID] == SWITCH_RX_LIMIT_CAP + 4u &&
+                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_DEST] == SWITCH_RX_LIMIT_CAP + 4u &&
                    switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_PSF] == 1 &&
                    switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_MIF] == 1 &&
-                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_SPLIT] == 6 &&
+                   switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_SPLIT] == SWITCH_RX_LIMIT_CAP + 3u &&
                    switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_DROP] == 2 &&
                    switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_FETCH_FAILED] == 1 &&
                    switch_a3_diagnostic.counters[SWITCH_A3_DIAG_RX_EXPORT] == 1);

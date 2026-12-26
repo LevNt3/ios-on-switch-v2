@@ -75,10 +75,7 @@ struct KernelYcbcrSampling {
             let format = MTLPixelFormat(rawValue: Self.codes)
         else { throw TestFailure("no '420v' surface") }
         Self.fill(buffer)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.shaderRead]
+        let descriptor = MTLTextureDescriptor.texture2D(format, w, h, usage: [.shaderRead])
         guard let ycbcr = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("makeTexture(540 over '420v') returned nil")
         }

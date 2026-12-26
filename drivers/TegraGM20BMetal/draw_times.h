@@ -105,12 +105,14 @@ enum class TimedKind : uint8_t {
     Prologue,
     Draw,
     Indirect,
-    Tail
+    Tail,
+    Blit,
+    Compute
 };
 
 inline char timedKindLetter(TimedKind k)
 {
-    return "sbpdit"[size_t(k)];
+    return "sbpditkc"[size_t(k)];
 }
 
 struct TimedLabel {

@@ -16,10 +16,7 @@ struct TurnedBoundTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let state = try gpu.render(fragment: "texel_read", format: .rgba32Float)
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
@@ -27,16 +24,14 @@ struct TurnedBoundTest: HWTest {
             let quarter = turn != 2
             let (w, h) = (24, 16)
             let (pw, ph) = quarter ? (h, w) : (w, h)
-            let properties: [IOSurfacePropertyKey: Any] = [
-                .width: pw, .height: ph, .bytesPerElement: 4, .bytesPerRow: pw * 4, .allocSize: pw * 4 * ph,
-                .pixelFormat: 0x4247_5241,
-            ]
-            guard let surface = IOSurface(properties: properties) else { throw TestFailure("no surface") }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
+            let surface = try GPU.makeBGRA8Surface(width: pw, height: ph)
+            let descriptor = MTLTextureDescriptor.texture2D(
+                .bgra8Unorm,
+                w,
+                h,
+                usage: [.renderTarget, .shaderRead],
+                storage: .shared
             )
-            descriptor.usage = [.renderTarget, .shaderRead]
-            descriptor.storageMode = .shared
             guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else {
                 return .skip("no rotation SPI on this descriptor")
             }
@@ -48,20 +43,17 @@ struct TurnedBoundTest: HWTest {
             }
             let target = try gpu.texture(.rgba32Float, 4, 4)
             let timing = try await gpu.run(tolerateError: true) { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 encoder.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentTexture(turned, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder)
                 encoder.endEncoding()
             }
             metrics.set("path_r\(turn)", timing.path)
-            checks.append(("rotation \(turn): the draw that reads it completes on the driver", timing.path == "gm20b"))
+            checks.append((
+                "rotation \(turn): the draw that reads it completes on the driver",
+                timing.path == "gm20b"
+            ))
         }
         return .judged(checks, metrics, proof: gpu.proof)
     }

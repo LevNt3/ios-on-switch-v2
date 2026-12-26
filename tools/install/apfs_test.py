@@ -71,6 +71,34 @@ class ApfsTest(unittest.TestCase):
         self.assertTrue(apfs.checksum_ok(block))
         self.assertFalse(apfs.checksum_ok(block[:100] + b'\1' + block[101:]))
 
+    def test_fletcher64_c_and_python_match_reference(self):
+        self.assertIsNotNone(apfs._FLETCHER64_C)
+
+        def reference(block: bytes) -> int:
+            words = struct.unpack_from(f'<{(len(block) - 8) // 4}I', block, 8)
+            sum1 = sum2 = 0
+            for w in words:
+                sum1 = (sum1 + w) % 0xFFFFFFFF
+                sum2 = (sum2 + sum1) % 0xFFFFFFFF
+            c1 = 0xFFFFFFFF - ((sum1 + sum2) % 0xFFFFFFFF)
+            c2 = 0xFFFFFFFF - ((sum1 + c1) % 0xFFFFFFFF)
+            return (c2 << 32) | c1
+
+        cases = [
+            ('zero_4k', bytes(4096)),
+            ('ones_4k', b'\xff' * 4096),
+            ('ones_8k', b'\xff' * 8192),
+            ('ones_16k', b'\xff' * 16384),
+            ('pattern_4k', bytes((i * 131 + 17) & 0xFF for i in range(4096))),
+            ('pattern_16k', bytes((i * 251 + 73) & 0xFF for i in range(16384))),
+            ('min_12b', b'\x00' * 8 + b'\x01\x02\x03\x04'),
+        ]
+        for label, block in cases:
+            with self.subTest(case=label):
+                want = reference(block)
+                self.assertEqual(apfs.fletcher64(block), want)
+                self.assertEqual(apfs._fletcher64_python(block), want)
+
     def test_rewrites_the_two_volume_uuids_only(self):
         system, data, preboot = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
         want_data = uuid.UUID('D1B1D053-D0A6-496C-8625-A947A3DA863E')
@@ -112,6 +140,41 @@ class ApfsTest(unittest.TestCase):
                     self.assertTrue(apfs.checksum_ok(blk))
                     self.assertEqual(struct.unpack_from('<QQ', blk, apfs.VOL_ROCOMPAT_OFFSET), expected)
                 self.assertEqual(c.set_volume_features({data: (want_ro, want_incompat)}), [])
+            finally:
+                os.close(fd)
+
+    def test_skips_reclaimed_older_checkpoint_omap(self):
+        vol = uuid.uuid4()
+        want = uuid.UUID('ADB8FD34-DA7E-4538-9AAF-4F05EBB09057')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'c.img')
+            container(path, [(vol, 1)], checkpoints=2)
+            fd = os.open(path, os.O_RDWR)
+            try:
+                c = apfs.Container(fd)
+                # Repoint the older checkpoint (block 1, xid 4) at an overwritten non-omap block (block 50).
+                old_nx = bytearray(c.read(1))
+                struct.pack_into('<Q', old_nx, 160, 50)
+                c.write(1, apfs.with_checksum(bytes(old_nx)))
+                c.write(50, b'\xaa' * BS)
+                patched = c.set_volume_uuids({vol: want})
+                self.assertEqual(patched, [(20, vol, want)])
+                self.assertEqual([u for u, _, _ in c.volumes()], [want])
+            finally:
+                os.close(fd)
+
+    def test_rejects_corrupt_newest_checkpoint_omap(self):
+        vol = uuid.uuid4()
+        want = uuid.UUID('ADB8FD34-DA7E-4538-9AAF-4F05EBB09057')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'c.img')
+            container(path, [(vol, 1)], checkpoints=2)
+            fd = os.open(path, os.O_RDWR)
+            try:
+                c = apfs.Container(fd)
+                c.write(10, b'\xbb' * BS)
+                with self.assertRaises(apfs.ApfsError):
+                    c.set_volume_uuids({vol: want})
             finally:
                 os.close(fd)
 

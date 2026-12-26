@@ -245,9 +245,7 @@ public final class GPURates {
             let e = self.pass(target, nil, c)
             e.setRenderPipelineState(pipeline)
             e.setFragmentTexture(image, index: 0)
-            var corners = GPU.fullScreen
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(e)
             e.endEncoding()
         }
         let samples = Double(s.width * s.height * 8)
@@ -371,10 +369,8 @@ public final class GPURates {
         let tTable = try await fastest("table_" + mode) { c in
             let e = self.pass(target, nil, c)
             e.setRenderPipelineState(table)
-            var corners = GPU.fullScreen
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             e.setFragmentBuffer(b.table, offset: 0, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(e)
             e.endEncoding()
         }
         metrics.set("table_us_" + mode, tTable * 1000, digits: 1)

@@ -61,6 +61,12 @@ void switch_als_set_active(bool active);
 // configured again at its first sample, which needs LDO6 and frame ends).
 void switch_als_suspend(void);
 void switch_als_resume(void);
+void switch_backlight_suspend(void);
+void switch_backlight_resume(void);
+
+// Orderly shutdown: cancels pending backlight/wake-guard timers and synchronizes with any in-flight powerOff.
+// Returns true if the panel is already off (caller does not need to blank it again). Thread context.
+bool switch_backlight_shutdown(void);
 
 #ifdef __cplusplus
 }

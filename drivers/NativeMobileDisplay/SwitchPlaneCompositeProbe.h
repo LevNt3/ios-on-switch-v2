@@ -10,19 +10,11 @@ extern "C" int switch_display_composite_probe(uint32_t arm, uint32_t *composited
     if (!loop || !composited)
         return -19;
 
-    struct Call {
-        NativeLegacyDisplay *display;
-        uint32_t arm, composited;
-    } call = {display, arm, 0};
-
-    loop->runAction(
-        [](OSObject *, void *argument, void *, void *, void *) -> IOReturn {
-            auto *c = static_cast<Call *>(argument);
-            c->composited = c->display->planeCompositeProbe(c->arm != 0);
-            return kIOReturnSuccess;
-        },
-        display, &call);
-    *composited = call.composited;
+    uint32_t result = 0;
+    switch_run_on_workloop(loop, display, [&] {
+        result = display->planeCompositeProbe(arm != 0);
+    });
+    *composited = result;
     return 0;
 }
 #endif

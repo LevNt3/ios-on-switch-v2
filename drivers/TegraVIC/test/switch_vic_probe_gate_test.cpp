@@ -23,20 +23,27 @@ const std::string &client()
 
 TEST(VICProbeGate, ReleaseKernelsRefuseSelectorSix)
 {
-    const CodeText release(Configured(client(), "TEGRA_VIC_STATS", false));
+    const CodeText release(Configured(client(), "TEGRA_VIC_PROBES", false));
     EXPECT_EQ(release.count("kernelTest("), 0u);
     EXPECT_TRUE(release.has("case 6: // kernel tests (Apple's: release kernels refuse) return kIOReturnNotPermitted;"));
 }
 
 TEST(VICProbeGate, EveryExperimentAsksForTheProbesEntitlementFirst)
 {
-    const std::string debug = Configured(client(), "TEGRA_VIC_STATS", true);
+    const std::string debug = Configured(client(), "TEGRA_VIC_PROBES", true);
     EXPECT_TRUE(
         CodeText(debug).has("case 6: // kernel tests (Apple's: release kernels refuse) return kernelTest(conn, a);"));
     EXPECT_TRUE(Block(debug, "static IOReturn kernelTest(const Conn *conn, const IOExternalMethodArguments *a)")
                     .startsWith("if (!switch_task_entitled(conn->task, SWITCH_GPU_PROBES_ENTITLEMENT)) return "
                                 "kIOReturnNotPrivileged;"));
     EXPECT_EQ(CodeText(debug).count("kernelTest("), 2u);
+}
+
+TEST(VICProbeGate, PeriodicStatsRequireExplicitSwitchStatsIoFlag)
+{
+    const std::string header = SourceText("../TegraVIC.h");
+    EXPECT_NE(header.find("defined(SWITCH_STATS_IO) && SWITCH_STATS_IO\n#define TEGRA_VIC_STATS 1"), std::string::npos);
+    EXPECT_NE(header.find("#define TEGRA_VIC_PROBES 1"), std::string::npos);
 }
 
 TEST(VICProbeGate, OnlyABooleanTrueGrantsAnEntitlement)

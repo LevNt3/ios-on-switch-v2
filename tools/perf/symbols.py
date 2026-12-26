@@ -5,7 +5,10 @@ Shared-cache addresses are unslid, so one table per IPSW build under
 dsc.tsv holds the images' ranges and loads at once; dsc-functions.tsv.gz holds every code symbol (7.3 M for 24B119,
 11.5 s and 2.5 GB to read whole), so the first lookup it is needed for writes a sorted index beside it
 (dsc-functions.idx), which every later lookup maps and bisects.
-Our own kernel and bundle offsets symbolize from unstripped build outputs (or .tsv tables extracted from them).
+Our own bundle offsets symbolize from unstripped build outputs (or .tsv tables extracted from them). A kernel table
+names one kernel's addresses alone, so it is kept by that kernel's UUID (symbols/kernels/<UUID>.tsv), and a capture,
+a boot's log lines or a crash report uses the table of the kernel that made them or none: an address of a kernel with
+no table prints raw rather than as some other build's function.
 """
 
 from __future__ import annotations
@@ -20,14 +23,21 @@ import struct
 import subprocess
 import zlib
 from array import array
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 SYMBOLS_ROOT = Path.home() / 'Library/Application Support/switch-ios/symbols'
+KERNELS = SYMBOLS_ROOT / 'kernels'
 MAX_SYMBOL_SPAN = 1 << 20
 MH_MAGIC_64 = 0xFEEDFACF
+MH_FILESET = 0xC
 LC_SEGMENT_64 = 0x19
+LC_UUID = 0x1B
+LC_FILESET_ENTRY = 0x80000035
+KERNEL_ENTRY = 'com.apple.kernel'
+UUID_NAME = re.compile(r'^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$')
 DSC_MAGIC = b'dyld_v1'
 NM_LINE = re.compile(r'^(?P<addr>[0-9a-fA-F]+)\s+[A-Za-z]\s+(?P<name>\S.*)$')
 HEX_TOKEN = re.compile(r'^(?:0x)?[0-9a-fA-F]+$')
@@ -269,6 +279,48 @@ def macho_text_base(path: Path) -> int:
     return 0
 
 
+def _load_commands(data: bytes, at: int) -> Iterator[tuple[int, int]]:
+    """Yield (command, offset) for each load command of the 64-bit Mach-O header at `at`."""
+    if len(data) < at + 32:
+        return
+    magic, _, _, _, ncmds, _, _, _ = struct.unpack_from('<IIIIIIII', data, at)
+    if magic != MH_MAGIC_64:
+        return
+    off = at + 32
+    for _ in range(ncmds):
+        if off + 8 > len(data):
+            return
+        cmd, size = struct.unpack_from('<II', data, off)
+        yield cmd, off
+        if size < 8:
+            return
+        off += size
+
+
+def macho_uuid(path: Path) -> str:
+    """Return a kernel Mach-O's LC_UUID, as XNU logs it; for a fileset kernelcache, its com.apple.kernel entry's."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return ''
+    header = 0
+    if len(data) >= 16 and struct.unpack_from('<I', data, 12)[0] == MH_FILESET:
+        for cmd, off in _load_commands(data, 0):
+            if cmd == LC_FILESET_ENTRY:
+                _, _, _, fileoff, name_at = struct.unpack_from('<IIQQI', data, off)
+                name = data[off + name_at : data.find(b'\0', off + name_at)].decode('ascii', 'replace')
+                if name == KERNEL_ENTRY:
+                    header = fileoff
+                    break
+        else:
+            return ''
+    for cmd, off in _load_commands(data, header):
+        if cmd == LC_UUID:
+            raw = data[off + 8 : off + 24].hex().upper()
+            return f'{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}'
+    return ''
+
+
 def load_macho(path: Path, *, relative: bool) -> Table:
     """Read defined symbols from an unstripped Mach-O via `nm -n`."""
     if not shutil.which('nm') or not path.is_file():
@@ -349,7 +401,10 @@ class Symbols:
     """Symbol tables for a session: shared cache, kernel and our own binaries, with offset fallback."""
 
     dsc: Table = field(default_factory=Table)
-    kernel: Table = field(default_factory=Table)
+    kernels: dict[str, Table] = field(default_factory=dict)  # by kernel UUID, loaded as asked
+    kernel_dir: Path | None = None  # where <UUID>.tsv kernel tables are
+    kernel_uuid: str = ''  # the kernel whose addresses are being named ('': unknown, so none are)
+    unkeyed_kernel: str = ''  # a kernel table no UUID names, never used
     binaries: dict[str, Table] = field(default_factory=dict)
     dsc_cache: str | None = None
     dsc_functions: Path | None = None  # dsc-functions.tsv.gz, indexed at its first use
@@ -360,7 +415,7 @@ class Symbols:
     def active(self) -> bool:
         return (
             not self.dsc.empty
-            or not self.kernel.empty
+            or bool(self.kernels)
             or bool(self.binaries)
             or bool(self.dsc_cache)
             or bool(self.dsc_functions)
@@ -398,8 +453,47 @@ class Symbols:
         names = self.dsc.region_names(region_mb)
         return f'{"/".join(names)} (dsc {region_mb:x})' if names else f'dsc {region_mb:x}'
 
-    def kernel_addr(self, addr: int) -> str:
-        return self.kernel.lookup(addr) or f'k 0x{addr:x}'
+    def kernel_table(self, uuid: str) -> Table:
+        """Return the table of the kernel with this UUID, empty when there is none."""
+        uuid = uuid.upper()
+        if not uuid:
+            return Table()
+        if uuid not in self.kernels:
+            path = self.kernel_dir / f'{uuid}.tsv' if self.kernel_dir else None
+            if path is not None and path.is_file():
+                with path.open(errors='replace') as f:
+                    self.kernels[uuid] = parse_tsv(f)
+            else:
+                self.kernels[uuid] = Table()
+        return self.kernels[uuid]
+
+    @property
+    def kernel(self) -> Table:
+        return self.kernel_table(self.kernel_uuid)
+
+    @contextmanager
+    def kernel_of(self, uuid: str) -> Iterator[str]:
+        """Name kernel addresses with this kernel's table inside the block; yield a line saying which table it is."""
+        before, self.kernel_uuid = self.kernel_uuid, uuid.upper()
+        try:
+            yield self.kernel_note()
+        finally:
+            self.kernel_uuid = before
+
+    def kernel_note(self) -> str:
+        uuid = self.kernel_uuid
+        if not uuid:
+            return 'kernel symbols: none (no kernel UUID known): kernel addresses print raw'
+        if not self.kernel.empty:
+            return f'kernel symbols: the table of kernel {uuid}'
+        return (
+            f'kernel symbols: none for kernel {uuid}: kernel addresses print raw (bazel run //tools/perf -- symbols '
+            "--kernel <that build's kernel Mach-O>)"
+        )
+
+    def kernel_addr(self, addr: int, uuid: str | None = None) -> str:
+        table = self.kernel if uuid is None else self.kernel_table(uuid)
+        return table.lookup(addr) or f'k 0x{addr:x}'
 
     def image_addr(self, name: str, offset: int, uuid: str = '') -> str:
         base = _base_name(name)
@@ -431,16 +525,26 @@ def _load_dir(root: Path, syms: Symbols) -> None:
             with path.open(errors='replace') as f:
                 syms.dsc = _merge_tables(syms.dsc, parse_tsv(f))
         elif path.name == 'kernel.tsv':
-            with path.open(errors='replace') as f:
-                syms.kernel = _merge_tables(syms.kernel, parse_tsv(f))
+            syms.unkeyed_kernel = str(path)
         elif path.suffix == '.tsv':
             with path.open(errors='replace') as f:
                 syms.binaries[path.stem] = parse_tsv(f)
         elif is_macho64(path):
             if path.stem.startswith('kernel'):
-                syms.kernel = _merge_tables(syms.kernel, load_macho(path, relative=False))
+                _add_kernel(syms, path)
             else:
                 syms.binaries[path.name] = load_macho(path, relative=True)
+
+
+def _add_kernel(syms: Symbols, path: Path) -> None:
+    """Add a kernel Mach-O's table, or a .tsv named by its kernel's UUID; any other table is kept unkeyed."""
+    if is_macho64(path) and (uuid := macho_uuid(path)):
+        syms.kernels[uuid] = load_macho(path, relative=False)
+    elif path.is_file() and UUID_NAME.match(path.stem.upper()):
+        with path.open(errors='replace') as f:
+            syms.kernels[path.stem.upper()] = parse_tsv(f)
+    elif path.is_file():
+        syms.unkeyed_kernel = str(path)
 
 
 def _load_dsc_arg(dsc: Path, syms: Symbols) -> None:
@@ -461,21 +565,20 @@ def load(
     kernel: str | None = None,
     symbols_dir: str | None = None,
     build: str = '',
+    kernels: Path = KERNELS,
 ) -> Symbols:
-    """Load symbol tables from explicit paths or ~/Library/Application Support/switch-ios/symbols/<build>/."""
-    syms = Symbols()
+    """Load symbol tables from explicit paths or ~/Library/Application Support/switch-ios/symbols/<build>/.
+
+    Kernel tables come from symbols/kernels/<UUID>.tsv as a kernel's addresses need them, and from `kernel`.
+    """
+    syms = Symbols(kernel_dir=kernels)
     auto = Path(symbols_dir) if symbols_dir else (SYMBOLS_ROOT / build if build else None)
     if auto is not None:
         _load_dir(auto, syms)
     if dsc:
         _load_dsc_arg(Path(dsc), syms)
     if kernel:
-        kp = Path(kernel)
-        if is_macho64(kp):
-            syms.kernel = _merge_tables(syms.kernel, load_macho(kp, relative=False))
-        elif kp.is_file():
-            with kp.open(errors='replace') as f:
-                syms.kernel = _merge_tables(syms.kernel, parse_tsv(f))
+        _add_kernel(syms, Path(kernel))
     return syms
 
 
@@ -488,12 +591,28 @@ def write_tsv(out: Path, table: Table) -> int:
     return len(rows)
 
 
-def ipsw_symbol(line: str) -> str | None:
-    """Return `ipsw dyld symaddr`'s line (address, section, name, image, tab-separated) as an S row of code only."""
+# `ipsw dyld symaddr` prints a cache's exports space-aligned with no image column; a local symbol's line is
+# tab-separated and names its image. An export's image is the cache image whose range holds its address. Over the whole
+# cache it prints no export rows of some images (libsystem_platform on 24B119), only the rows of images that re-export
+# them, `0x…: (_platform_memmove re-exported from libsystem_platform.dylib)  _memmove`, which carry the address.
+IPSW_EXPORT = re.compile(r'^0x([0-9a-f]+):\s+\(([^)]*)\)\s+(\S+)\s*$')
+
+
+def ipsw_symbol(line: str, images: list[ImageRange] | None = None) -> str | None:
+    """Return a code symbol from `ipsw dyld symaddr`'s output as an S row, from either line form."""
     parts = line.rstrip('\n').split('\t')
-    if len(parts) < 4 or '__TEXT.__text' not in parts[1] or not parts[0].startswith('0x'):
+    if len(parts) >= 4:
+        if '__TEXT.__text' not in parts[1] or not parts[0].startswith('0x'):
+            return None
+        return f'S\t{parts[0][2:].rstrip(":")}\t{_base_name(parts[3])}\t{parts[2]}\n'
+    export = IPSW_EXPORT.match(line)
+    if not export or not images or not ('__TEXT.__text' in export.group(2) or 're-exported from' in export.group(2)):
         return None
-    return f'S\t{parts[0][2:].rstrip(":")}\t{_base_name(parts[3])}\t{parts[2]}\n'
+    addr = int(export.group(1), 16)
+    i = bisect.bisect_right(images, addr, key=lambda im: im.start) - 1
+    if i < 0 or addr >= images[i].end:
+        return None
+    return f'S\t{addr:x}\t{images[i].name}\t{export.group(3)}\n'
 
 
 def extract_dsc(dsc_path: Path, out_tsv: Path) -> int:
@@ -502,15 +621,36 @@ def extract_dsc(dsc_path: Path, out_tsv: Path) -> int:
     if not imgs:
         raise SystemExit(f'could not read shared cache images from {dsc_path} (is `ipsw` installed?)')
     rows = write_tsv(out_tsv, build_table((), imgs))
+    ranges = sorted(imgs, key=lambda im: im.start)
+    seen: set[str] = set()  # export rows: a re-exported function comes once per image re-exporting it
     with (
         subprocess.Popen(['ipsw', 'dyld', 'symaddr', str(dsc_path)], stdout=subprocess.PIPE, text=True) as proc,
         gzip.open(out_tsv.with_name(FUNCTIONS), 'wt') as out,
     ):
         for line in proc.stdout or ():
-            if row := ipsw_symbol(line):
-                out.write(row)
-                rows += 1
+            if not (row := ipsw_symbol(line, ranges)):
+                continue
+            if '\t' not in line:
+                if row in seen:
+                    continue
+                seen.add(row)
+            out.write(row)
+            rows += 1
     return rows
+
+
+def extract_kernel(macho_path: Path, out_dir: Path = KERNELS) -> tuple[str, Path, int]:
+    """Extract a kernel Mach-O's symbols into out_dir/<its UUID>.tsv; return the UUID, the table and its rows."""
+    if not macho_path.is_file():
+        raise SystemExit(
+            f'{macho_path} not found: a remote build keeps it remote unless built with '
+            '--remote_download_outputs=toplevel'
+        )
+    uuid = macho_uuid(macho_path)
+    if not uuid:
+        raise SystemExit(f'{macho_path} has no LC_UUID (not a kernel Mach-O or kernelcache)')
+    out = out_dir / f'{uuid}.tsv'
+    return uuid, out, extract_macho(macho_path, out, relative=False)
 
 
 def extract_macho(macho_path: Path, out_tsv: Path, *, relative: bool) -> int:

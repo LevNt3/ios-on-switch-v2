@@ -83,17 +83,6 @@ uint16_t awdl_chan_freq(struct awdl_chan c)
     return (uint16_t)(5000 + 5 * p);
 }
 
-// ---- reading -----------------------------------------------------------------------------------------------------
-static uint16_t rd16(const uint8_t *p)
-{
-    return (uint16_t)(p[0] | ((unsigned)p[1] << 8));
-}
-
-static uint32_t rd32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 // Channel sequence as carried in TLV 18 and at the end of TLV 4. Returns bytes consumed or -1.
 static int parse_chanseq(const uint8_t *p, size_t n, struct awdl_chanseq *s)
 {
@@ -104,7 +93,7 @@ static int parse_chanseq(const uint8_t *p, size_t n, struct awdl_chanseq *s)
     s->encoding = p[1];
     s->duplicate_count = p[2];
     s->step_count = p[3];
-    s->fill_channel = rd16(p + 4);
+    s->fill_channel = switch_le16(p + 4);
     const unsigned width = s->encoding == AWDL_CHAN_ENC_SIMPLE ? 1 : 2;
     if (s->encoding != AWDL_CHAN_ENC_SIMPLE && s->encoding != AWDL_CHAN_ENC_LEGACY &&
         s->encoding != AWDL_CHAN_ENC_OPCLASS)
@@ -139,23 +128,23 @@ static int parse_sync(const uint8_t *v, size_t n, struct awdl_sync_params *s)
         return -1;
     memset(s, 0, sizeof *s);
     s->tx_channel = v[0];
-    s->tx_counter = rd16(v + 1);
+    s->tx_counter = switch_le16(v + 1);
     s->master_channel = v[3];
     s->guard_time = v[4];
-    s->aw_period = rd16(v + 5);
-    s->af_period = rd16(v + 7);
-    s->flags = rd16(v + 9);
-    s->aw_ext_length = rd16(v + 11);
-    s->aw_cmn_length = rd16(v + 13);
-    s->aw_remaining = rd16(v + 15);
+    s->aw_period = switch_le16(v + 5);
+    s->af_period = switch_le16(v + 7);
+    s->flags = switch_le16(v + 9);
+    s->aw_ext_length = switch_le16(v + 11);
+    s->aw_cmn_length = switch_le16(v + 13);
+    s->aw_remaining = switch_le16(v + 15);
     s->min_ext = v[17];
     s->max_ext_mcast = v[18];
     s->max_ext_ucast = v[19];
     s->max_ext_af = v[20];
     memcpy(s->master, v + 21, 6);
     s->presence_mode = v[27];
-    s->aw_seq = rd16(v + 29);
-    s->ap_beacon_delta = (int16_t)rd16(v + 31);
+    s->aw_seq = switch_le16(v + 29);
+    s->ap_beacon_delta = (int16_t)switch_le16(v + 31);
     if (n > 33 && parse_chanseq(v + 33, n - 33, &s->seq) > 0)
         s->has_seq = 1;
     return 0;
@@ -166,7 +155,7 @@ static void parse_dps(const uint8_t *v, size_t n, struct awdl_data_path_state *d
     memset(d, 0, sizeof *d);
     if (n < 2)
         return;
-    d->flags = rd16(v);
+    d->flags = switch_le16(v);
     size_t at = 2;
 #define NEED(k)           \
     do {                  \
@@ -180,13 +169,13 @@ static void parse_dps(const uint8_t *v, size_t n, struct awdl_data_path_state *d
     }
     if (d->flags & AWDL_DPS_SOCIAL_CHANNEL_MAP) {
         NEED(2);
-        d->social_channel_map = rd16(v + at);
+        d->social_channel_map = switch_le16(v + at);
         at += 2;
     }
     if (d->flags & AWDL_DPS_INFRA_INFO) {
         NEED(8);
         memcpy(d->infra_bssid, v + at, 6);
-        d->infra_channel = rd16(v + at + 6);
+        d->infra_channel = switch_le16(v + at + 6);
         at += 8;
     }
     if (d->flags & AWDL_DPS_INFRA_ADDRESS) {
@@ -237,12 +226,12 @@ int awdl_af_parse(const uint8_t *f, size_t len, struct awdl_af *a)
     memcpy(a->src, f + 10, 6);
     a->version = b[5];
     a->subtype = b[6];
-    a->phy_tx_time = rd32(b + 8);
-    a->target_tx_time = rd32(b + 12);
+    a->phy_tx_time = switch_le32(b + 8);
+    a->target_tx_time = switch_le32(b + 12);
     size_t at = 24 + 16;
     while (at + 3 <= len) {
         const uint8_t type = f[at];
-        const size_t l = rd16(f + at + 1);
+        const size_t l = switch_le16(f + at + 1);
         if (at + 3 + l > len)
             return -4;  // truncated TLV: the whole frame is suspect
         const uint8_t *v = f + at + 3;
@@ -257,11 +246,11 @@ int awdl_af_parse(const uint8_t *f, size_t len, struct awdl_af *a)
                 break;
             }
             a->election.flags = v[0];
-            a->election.id = rd16(v + 1);
+            a->election.id = switch_le16(v + 1);
             a->election.distance = v[3];
             memcpy(a->election.master, v + 5, 6);
-            a->election.master_metric = rd32(v + 11);
-            a->election.self_metric = rd32(v + 15);
+            a->election.master_metric = switch_le32(v + 11);
+            a->election.self_metric = switch_le32(v + 15);
             break;
         case AWDL_TLV_ELECTION_PARAMS_V2:
             if (l < 40) {
@@ -270,13 +259,13 @@ int awdl_af_parse(const uint8_t *f, size_t len, struct awdl_af *a)
             }
             memcpy(a->election2.root, v, 6);
             memcpy(a->election2.parent, v + 6, 6);
-            a->election2.root_counter = rd32(v + 12);
-            a->election2.hops = rd32(v + 16);
-            a->election2.root_metric = rd32(v + 20);
-            a->election2.self_metric = rd32(v + 24);
-            a->election2.id = rd32(v + 28);
-            a->election2.flags = rd32(v + 32);
-            a->election2.self_counter = rd32(v + 36);
+            a->election2.root_counter = switch_le32(v + 12);
+            a->election2.hops = switch_le32(v + 16);
+            a->election2.root_metric = switch_le32(v + 20);
+            a->election2.self_metric = switch_le32(v + 24);
+            a->election2.id = switch_le32(v + 28);
+            a->election2.flags = switch_le32(v + 32);
+            a->election2.self_counter = switch_le32(v + 36);
             break;
         case AWDL_TLV_CHANNEL_SEQUENCE:
             ok = parse_chanseq(v, l, &a->chanseq) > 0;
@@ -289,7 +278,7 @@ int awdl_af_parse(const uint8_t *f, size_t len, struct awdl_af *a)
                 ok = 0;
                 break;
             }
-            a->service_update_indicator = rd16(v + 3);
+            a->service_update_indicator = switch_le16(v + 3);
             break;
         case AWDL_TLV_VERSION:
             if (l < 2) {
@@ -307,7 +296,7 @@ int awdl_af_parse(const uint8_t *f, size_t len, struct awdl_af *a)
                 ok = 0;
                 break;
             }
-            a->ht_caps = rd16(v + 2);
+            a->ht_caps = switch_le16(v + 2);
             a->ht_ampdu = l >= 5 ? v[4] : 0;
             a->ht_mcs[0] = l >= 6 ? v[5] : 0;
             a->ht_mcs[1] = l >= 9 ? v[6] : 0;  // a second stream's byte only when the TLV has room for it
@@ -320,19 +309,6 @@ int awdl_af_parse(const uint8_t *f, size_t len, struct awdl_af *a)
         at += 3 + l;
     }
     return 0;
-}
-
-// ---- writing -----------------------------------------------------------------------------------------------------
-void awdl_put16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
-}
-
-void awdl_put32(uint8_t *p, uint32_t v)
-{
-    for (unsigned i = 0; i < 4; ++i)
-        p[i] = (uint8_t)(v >> (8 * i));
 }
 
 // A TLV writer over a fixed buffer: begin() reserves the 3-byte header, end() fills in the length.
@@ -429,7 +405,7 @@ static int msdu_at(const uint8_t *p, size_t n, const uint8_t *dst, const uint8_t
 {
     // Broadcom's AWDL firmware wraps non-A-MSDU MSDUs in an 8-byte RFC 1042 LLC/SNAP header with the inner MSDU length.
     if (n >= 24 && !memcmp(p, kRfc1042, sizeof kRfc1042)) {
-        const size_t inner = ((size_t)p[6] << 8) | p[7];
+        const size_t inner = switch_be16(p + 6);
         if (inner < 16 || inner > n - 8)
             return 0;
         p += 8;
@@ -439,11 +415,11 @@ static int msdu_at(const uint8_t *p, size_t n, const uint8_t *dst, const uint8_t
         return 0;
     m->dst = dst;
     m->src = src;
-    m->ethertype = (uint16_t)(((unsigned)p[14] << 8) | p[15]);
+    m->ethertype = switch_be16(p + 14);
     m->payload = p + 16;
     m->len = n - 16;
     if (seq)
-        *seq = rd16(p + 10);
+        *seq = switch_le16(p + 10);
     return 1;
 }
 
@@ -472,7 +448,7 @@ size_t awdl_data_msdus(const uint8_t *f, size_t len, struct awdl_msdu *out, size
     // A-MSDU (Apple aggregates AWDL data): subframes of DA, SA, be16 length and the MSDU, each padded to 4 bytes.
     size_t n = 0;
     while (at + 14 <= len && n < max) {
-        const size_t l = ((size_t)f[at + 12] << 8) | f[at + 13];
+        const size_t l = switch_be16(f + at + 12);
         if (at + 14 + l > len)
             return 0;
         if (!msdu_at(f + at + 14, l, f + at, f + at + 6, &out[n], n ? NULL : seq))
@@ -498,8 +474,7 @@ size_t awdl_msdu_ether(const struct awdl_msdu *m, uint8_t *out, size_t size)
         return 0;
     memcpy(out, m->dst, 6);
     memcpy(out + 6, m->src, 6);
-    out[12] = (uint8_t)(m->ethertype >> 8);
-    out[13] = (uint8_t)m->ethertype;
+    switch_put_be16(out + 12, m->ethertype);
     memcpy(out + 14, m->payload, m->len);
     return 14 + m->len;
 }

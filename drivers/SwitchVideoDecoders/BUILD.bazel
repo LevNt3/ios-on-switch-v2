@@ -95,6 +95,8 @@ ios_binary(
         "AVD/MPEG4NVDEC.c",
         "AVD/MPEG4Syntax.c",
         "AVD/MPEGFrames.c",
+        "//kits/SwitchMediaClient:SwitchMediaClient.c",
+        "//kits/SwitchMediaClient:SwitchMediaListener.c",
         "//kits/SwitchRefusal:SwitchRefusal.c",
     ],
     out = "build/switch-video/AVD.videodecoder",
@@ -105,6 +107,8 @@ ios_binary(
         allow_empty = True,
     ) + [
         "//drivers/TegraNVDEC:headers",
+        "//kits/SwitchMediaClient:SwitchMediaClient.h",
+        "//kits/SwitchMediaClient:SwitchMediaListener.h",
         "//kits/SwitchRefusal:SwitchRefusal.h",
         "//kits/SwitchServiceWait:SwitchServiceWait.h",
     ],

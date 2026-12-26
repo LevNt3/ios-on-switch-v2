@@ -1,0 +1,38 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+exports_files([
+    "assets.go",
+    "remote.go",
+    "store.go",
+])
+
+go_library(
+    name = "assets",
+    srcs = [
+        "aea.go",
+        "apfs.go",
+        "assets.go",
+        "dyld.go",
+        "dyld_symbols.go",
+        "http_range.go",
+        "kernel.go",
+        "lzfse_padding.go",
+        "remote.go",
+        "store.go",
+        "store_images.go",
+    ],
+    importpath = "github.com/londek/ipadecrypt/internal/sap/assets",
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+    deps = [
+        "//drivers/SwitchFairPlay/modern/internal/sap/machimage",
+        "@com_github_blacktop_go_macho//:go-macho",
+        "@com_github_blacktop_go_macho//pkg/fixupchains",
+        "@com_github_blacktop_go_macho//types",
+        "@com_github_deploymenttheory_go_macos_pkg//pkg/lzbitmap",
+        "@com_github_go_compressions_lzfse//:lzfse",
+        "@com_github_majd_go_apfs//:go-apfs",
+        "@com_github_majd_go_apfs//pkg/disk",
+        "@com_github_majd_go_apfs//pkg/disk/dmg",
+        "@com_github_majd_go_apfs//types",
+    ],
+)

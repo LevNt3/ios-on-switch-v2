@@ -454,10 +454,16 @@ build_cbuf_map(nir_shader *nir, struct lower_descriptors_ctx *ctx)
       if (ctx->cbuf_map->cbuf_count >= max_cbuf_bindings)
          break;
 
-      /* We can't support indirect cbufs in compute yet */
+      /* Compute records carry inline set-0 UBO cbuf codes only (cbufType[8]:
+       * set 0, 16-byte aligned, offset < 512). Far or non-set-0 UBOs stay on
+       * descriptor loads so switch_nvk_cbuf_code never yields CbufUnbindable.
+       */
       if ((nir->info.stage == MESA_SHADER_COMPUTE ||
            nir->info.stage == MESA_SHADER_KERNEL) &&
-          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC)
+          cbufs[i].key.type == NVK_CBUF_TYPE_UBO_DESC &&
+          (cbufs[i].key.desc_set != 0 ||
+           (cbufs[i].key.desc_offset % 16) != 0 ||
+           cbufs[i].key.desc_offset >= 512))
          continue;
 
       /* ios-on-switch-lmao: prior to Turing, an indirect cbuf is bound by

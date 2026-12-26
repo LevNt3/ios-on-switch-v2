@@ -837,6 +837,7 @@ impl Device {
             static_threadgroup_memory_length: u32::try_from(static_bytes).unwrap_or(u32::MAX),
             support_indirect_command_buffers: icb,
             metal_max_total_threads_per_threadgroup: metal,
+            edge_maskable: c.kernel.edge_maskable,
         }
     }
 }

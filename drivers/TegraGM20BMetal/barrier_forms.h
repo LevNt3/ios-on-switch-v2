@@ -118,7 +118,8 @@ template <typename Emit, typename... Args> void barrier(Push &p, Emit emit, Args
 // form, nothing flushed or waited for (the job before ended with its fence's RELEASE_WFI). Answers the
 // INVALIDATE_SHADER_CACHES_NO_WFI data word commit gives the INSTRUCTION bit where the heap grew. When `samplerSlot` or
 // `headerSlot` is non-null, a 1-word NOP placeholder is reserved for commit() to patch only if the pool was written.
-inline uint32_t *entryOpening(Push &p, EntryForm f, uint32_t **samplerSlot = nullptr, uint32_t **headerSlot = nullptr)
+inline uint32_t *entryOpening(Push &p, EntryForm f, uint32_t **samplerSlot = nullptr, uint32_t **headerSlot = nullptr,
+                              uint32_t **texDataSlot = nullptr)
 {
     if (f != EntryForm::None) {
         if (samplerSlot) {
@@ -136,78 +137,117 @@ inline uint32_t *entryOpening(Push &p, EntryForm f, uint32_t **samplerSlot = nul
     }
     constexpr uint32_t data = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE),
                        constant = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE);
-    p.inc(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, {f == EntryForm::Planner ? data | constant : 0u});
+    const bool eagerData = f == EntryForm::Planner && !texDataSlot;
+    p.inc(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, {eagerData ? data | constant : 0u});
     uint32_t *word = p.at - 1;
-    if (f == EntryForm::Planner)
-        barrier_forms_detail::barrier(p, switch_gm20b_invalidate_texture_data);
+    if (f == EntryForm::Planner) {
+        if (texDataSlot) {
+            *texDataSlot = p.at;
+            *p.at++ = Push::hdr(4, SUBC_3D, NVB197_NO_OPERATION, 0);
+        } else {
+            barrier_forms_detail::barrier(p, switch_gm20b_invalidate_texture_data);
+        }
+    }
     return word;
 }
 
 // A pass's opening (today switch_gm20b_pass_drain without the tiled flush, which the pass before ends with).
 // When `alreadyIdle` is true (previous 3D pass body ended with implicit-WFI INVALIDATE_SHADER_CACHES), skip a second WFI
-// and emit only the NO_WFI consumer invalidates.
+// and emit only the NO_WFI consumer invalidates. When `flushShader` is true (a prior 3D pass deferred its SM data flush),
+// emit one implicit-WFI INVALIDATE_SHADER_CACHES(FLUSH_DATA | DATA) plus NO_WFI consumer invalidates instead of a separate
+// WAIT_FOR_IDLE.
 inline Opened passOpening(Push &p, PassForm pass, SwitchForm switchForm, EntryForm entry, BarrierEngine before,
-                          bool invalidateConstants = false, bool alreadyIdle = false)
+                          bool invalidateConstants = false, bool alreadyIdle = false, bool flushShader = false)
 {
+    constexpr uint32_t kFlushData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE),
+                       kData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, DATA, TRUE),
+                       kDataNoWfi = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE),
+                       kConstNoWfi = NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE);
     if (before == BarrierEngine::None && relaxed(entry))
         return Opened::First;
     if (before == BarrierEngine::ThreeD && (pass == PassForm::PixelOrdered || pass == PassForm::None)) {
-        if (pass == PassForm::PixelOrdered)
-            barrier_forms_detail::barrier(p, switch_gm20b_pixel_shader_barrier);
+        if (pass == PassForm::PixelOrdered) {
+            p.m(NVB197_PIXEL_SHADER_BARRIER, 0);
+            p.m(SWITCH_NVB197_INVALIDATE_TEXTURE_DATA_CACHE_PIXEL_ORDERED, 0);
+        }
         return Opened::Pass;
     }
     if ((before == BarrierEngine::Copy || before == BarrierEngine::Compute) && relaxed(switchForm)) {
         if (switchForm != SwitchForm::None) {
-            barrier_forms_detail::barrier(p, switch_gm20b_invalidate_shader_caches_no_wfi,
-                                          uint32_t(SWITCH_GM20B_SHADER_DATA | SWITCH_GM20B_SHADER_CONSTANTS));
-            barrier_forms_detail::barrier(p, switch_gm20b_invalidate_texture_data);
+            p.m(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, kDataNoWfi | kConstNoWfi);
+            p.m(NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
         }
         return Opened::Switch;
     }
-    if (before == BarrierEngine::ThreeD && alreadyIdle) {
-        barrier_forms_detail::barrier(
-            p, switch_gm20b_invalidate_shader_caches_no_wfi,
-            uint32_t(SWITCH_GM20B_SHADER_DATA | (invalidateConstants ? SWITCH_GM20B_SHADER_CONSTANTS : 0u)));
-        barrier_forms_detail::barrier(p, switch_gm20b_invalidate_texture_data);
+    if (before == BarrierEngine::ThreeD && (alreadyIdle || flushShader)) {
+        if (flushShader)
+            p.m(NVB197_INVALIDATE_SHADER_CACHES, kFlushData | kData);
+        p.m(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, kDataNoWfi | (invalidateConstants ? kConstNoWfi : 0u));
+        p.m(NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
         return Opened::Today;
     }
-    barrier_forms_detail::barrier(p, switch_gm20b_pass_drain, invalidateConstants || before != BarrierEngine::ThreeD);
+    const bool invConst = invalidateConstants || before != BarrierEngine::ThreeD;
+    p.m(NVB197_WAIT_FOR_IDLE, 0);
+    p.m(NVB197_INVALIDATE_SHADER_CACHES_NO_WFI, kDataNoWfi | (invConst ? kConstNoWfi : 0u));
+    p.m(NVB197_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
     return Opened::Today;
 }
 
 // A blit encoder's opening: what the render work before wrote is complete before the copy engine reads it (NVK: a WFI on
 // the 3D subchannel; the switch to the copy subchannel then waits for the 3D engine anyway)
-inline Opened blitOpening(Push &p, SwitchForm switchForm, EntryForm entry, BarrierEngine before)
+inline Opened blitOpening(Push &p, SwitchForm switchForm, EntryForm entry, BarrierEngine before,
+                          bool flushShader = false)
 {
     if (before == BarrierEngine::None && relaxed(entry))
         return Opened::First;
+    if (flushShader) {
+        barrier_forms_detail::barrier(p, switch_gm20b_invalidate_shader_caches,
+                                      uint32_t(SWITCH_GM20B_SHADER_FLUSH_DATA | SWITCH_GM20B_SHADER_DATA));
+        return before != BarrierEngine::None && before != BarrierEngine::Copy && relaxed(switchForm) ? Opened::Switch
+                                                                                                     : Opened::Today;
+    }
     if (before != BarrierEngine::None && before != BarrierEngine::Copy && relaxed(switchForm))
         return Opened::Switch;
     p.m(NVB197_WAIT_FOR_IDLE, 0);
     return Opened::Today;
 }
 
-// A compute encoder's opening: the scheduler's and the compute class's header and sampler caches always; the flush and
-// the data invalidates by the form (today's is compute_opening.h's). When `alreadyIdle` is true (previous compute
-// encoder ended with implicit-WFI computeRelease), skip a second WFI and emit NO_WFI consumer invalidates.
+// A compute encoder's opening: the scheduler's cache always, and header/sampler caches when dirty; the flush and
+// data invalidates by the form. When `alreadyIdle` is true (previous compute encoder ended with implicit-WFI
+// computeRelease), skip a second WFI and emit NO_WFI consumer invalidates.
 inline Opened computeEncoderOpening(Push &p, SwitchForm switchForm, EntryForm entry, BarrierEngine before,
-                                    bool alreadyIdle = false)
+                                    bool alreadyIdle = false, bool invalidateSamplers = true,
+                                    bool invalidateHeaders = true, bool flushShader = false)
 {
+    constexpr uint32_t flushData = NVDEF(NVB1C0, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE),
+                       data = NVDEF(NVB1C0, INVALIDATE_SHADER_CACHES, DATA, TRUE),
+                       constant = NVDEF(NVB1C0, INVALIDATE_SHADER_CACHES, CONSTANT, TRUE);
     constexpr uint32_t dataNoWfi = NVDEF(NVB1C0, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE),
                        constantNoWfi = NVDEF(NVB1C0, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE);
+    const auto emitHeaders = [&] {
+        p.m(NVB1C0_INVALIDATE_SKED_CACHES, 0, SUBC_COMPUTE);
+        if (invalidateSamplers)
+            p.m(NVB1C0_INVALIDATE_SAMPLER_CACHE_NO_WFI, 0, SUBC_COMPUTE);
+        if (invalidateHeaders)
+            p.m(NVB1C0_INVALIDATE_TEXTURE_HEADER_CACHE_NO_WFI, 0, SUBC_COMPUTE);
+    };
     const bool first = before == BarrierEngine::None && relaxed(entry);
-    const bool switched =
-        (before != BarrierEngine::None && before != BarrierEngine::Compute && relaxed(switchForm)) ||
-        (before == BarrierEngine::Compute && alreadyIdle);
+    const bool switched = (before != BarrierEngine::None && before != BarrierEngine::Compute && relaxed(switchForm)) ||
+                          (before == BarrierEngine::Compute && alreadyIdle);
     if (!first && !switched) {
-        computeOpening(p);
+        p.m(NVB1C0_INVALIDATE_SHADER_CACHES, flushData | data | constant, SUBC_COMPUTE);
+        p.m(NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0, SUBC_COMPUTE);
+        emitHeaders();
         return Opened::Today;
     }
-    if (switched && switchForm != SwitchForm::None) {
+    if (switched && flushShader) {
+        p.m(NVB1C0_INVALIDATE_SHADER_CACHES, flushData | data | constant, SUBC_COMPUTE);
+        p.m(NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0, SUBC_COMPUTE);
+    } else if (switched && switchForm != SwitchForm::None) {
         p.m(NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI, dataNoWfi | constantNoWfi, SUBC_COMPUTE);
         p.m(NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0, SUBC_COMPUTE);
     }
-    computeOpeningHeaders(p);
+    emitHeaders();
     return first ? Opened::First : Opened::Switch;
 }
 

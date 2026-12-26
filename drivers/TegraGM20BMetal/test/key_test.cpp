@@ -135,6 +135,19 @@ TEST(GM20BKey, EveryResolveStateRendersIntoItsTargetsFormat)
                 << fragment << " for " << format;
         }
     EXPECT_EQ(checked.size(), 32u);
+    for (uint32_t format : {71u, 81u}) {
+        const char *name = gm20b::resolveSrgbRopState(format, 4);
+        ASSERT_NE(name, nullptr) << format;
+        const std::string fragment = std::string(name).substr(sizeof "raw.resolve." - 1);
+        const std::string key = "samples=1 topo=0 ds=0/0 c0=" + std::to_string(format) +
+                                ":15:0:1:0:0:1:0:0  | v resolve_vert  | f " + fragment;
+        EXPECT_EQ(gm20b::packKeyHash(key), hash(name)) << format;
+        const size_t at = lines.find(" | v resolve_vert | f " + fragment + "\"");
+        ASSERT_NE(at, std::string::npos) << fragment;
+        const size_t quote = lines.rfind('"', at);
+        ASSERT_NE(quote, std::string::npos) << fragment;
+        EXPECT_EQ(lines.substr(quote + 1, at - quote - 1), std::to_string(format)) << fragment;
+    }
 }
 
 TEST(GM20BKey, FrameworkResolveSpecializationsHaveDistinctKeys)

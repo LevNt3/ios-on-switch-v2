@@ -125,8 +125,24 @@ pub fn require_vulkan(cx: &mut SelectCx<'_>) {
 /// `Device`; plain under `GLSL450`, where an interlocked body's resources are `Coherent` instead
 /// ([`declare`]).
 pub fn coherence(plan: &Plan) -> Coherence {
-    match plan.families.memory_model.model {
-        BarrierModel::Vulkan if interlocked(&plan.families) => Coherence::Device,
+    coherence_for(plan, true)
+}
+
+pub fn coherence_for(plan: &Plan, writable: bool) -> Coherence {
+    coherence_from(
+        plan.families.memory_model.model,
+        interlocked(&plan.families),
+        writable,
+    )
+}
+
+pub(crate) fn coherence_from(
+    model: BarrierModel,
+    is_interlocked: bool,
+    writable: bool,
+) -> Coherence {
+    match model {
+        BarrierModel::Vulkan if is_interlocked && writable => Coherence::Device,
         BarrierModel::Vulkan => Coherence::NonPrivate,
         BarrierModel::Glsl450 => Coherence::Plain,
     }
@@ -224,7 +240,7 @@ pub fn declare(
     _modes: &mut Vec<ExecMode>,
 ) -> BResult<Declared> {
     if interlocked(&plan.families) && plan.families.memory_model.model == BarrierModel::Glsl450 {
-        mb.coherent_resources();
+        mb.coherent_written_resources();
     }
     Ok(Declared::default())
 }

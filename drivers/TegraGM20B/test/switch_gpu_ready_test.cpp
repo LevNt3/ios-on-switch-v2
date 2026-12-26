@@ -15,8 +15,6 @@ extern "C" void switch_gpu_path_taken(enum switch_gpu_path, uint32_t)
 }
 #endif
 
-thread_call_t switch_event_call;
-
 namespace
 {
 struct Context {
@@ -44,9 +42,12 @@ void completed(void *context, int result)
 void drain()
 {
 	unsigned iterations = 0;
-	while (switch_event_call && switch_event_call->pending.exchange(false)) {
+	for (;;) {
+		auto *call = switch_event_call.load(std::memory_order_acquire);
+		if (!call || !call->pending.exchange(false))
+			break;
 		ASSERT_LT(++iterations, 1000u);
-		switch_event_call->fn(switch_event_call->arg, nullptr);
+		call->fn(call->arg, nullptr);
 	}
 }
 
@@ -172,8 +173,10 @@ TEST(Ready, RepeatedReleasesCannotStarveOlderBlockedWatch)
 		ASSERT_EQ(switch_gpu_ready_observe(query, completed, &value, &value.watch), 0);
 	for (unsigned pass = 0; pass < 3; ++pass) {
 		switch_gpu_admission_changed();
-		ASSERT_TRUE(switch_event_call->pending.exchange(false));
-		switch_event_call->fn(switch_event_call->arg, nullptr);
+		auto *call = switch_event_call.load(std::memory_order_acquire);
+		ASSERT_NE(call, nullptr);
+		ASSERT_TRUE(call->pending.exchange(false));
+		call->fn(call->arg, nullptr);
 	}
 	EXPECT_EQ(values.back().notices, 1);
 	for (auto &value : values)

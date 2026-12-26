@@ -49,11 +49,13 @@ public enum TurnedOverlapTiles {
     static func pass(_ gpu: GPU, _ s: IOSurfaceRef, format: UInt, _ w: Int, _ h: Int, rotation: Int, clearOnly: Bool)
         async throws -> String?
     {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: format)!, width: w, height: h, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: format)!,
+            w,
+            h,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else {
             throw TestFailure("MTLTextureDescriptor answers no setRotation:")
         }

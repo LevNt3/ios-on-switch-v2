@@ -118,6 +118,10 @@ void aStateOfNoStorageFormAsksNoTwin()
     gm20b::Pipeline *pl = made(compiler, "plain", device, state, why);
     ASSERT_NE(pl, nullptr) << why;
     ASSERT_EQ(pl->storageBits, 0);
+    ASSERT_TRUE(compiler.wait(5));
+    __unsafe_unretained SwitchMetalPipeline *pipeline = (SwitchMetalPipeline *)state;
+    for (const auto &[key, variant] : pipeline->_variants)
+        ASSERT_TRUE(ready(*variant)) << key;
     ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(2) * NSEC_PER_SEC));
     for (const gm20b::CompileRequest &r : compiler.captured())
         EXPECT_NE(r.form, gm20b::RequestForm::Barrier);

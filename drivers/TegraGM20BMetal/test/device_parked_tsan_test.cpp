@@ -117,14 +117,16 @@ TEST(DeviceParkedTsan, ConcurrentParkUnparkReclaimAllocPurgeRestoreHeldAndSubmit
                     dev.destroyTexture(tiled);
 
                 uint32_t arena = 0;
-                if (dev.createArena(512 << 10, false, arena)) {
+                if (dev.createArena(512 << 10, (r & 1) != 0, arena)) {
                     gm20b::Buffer placed;
                     if (dev.arenaBuffer(arena, 4096, placed)) {
-                        memset(placed.cpu, 0x5A, 4096);
+                        if (placed.cpu)
+                            memset(placed.cpu, 0x5A, 4096);
                         dev.setArenaVolatile(arena, true);
                         dev.purgeArena(arena, committed);
                         EXPECT_TRUE(dev.restoreArena(arena));
-                        memset(placed.cpu, 0xA5, 4096);
+                        if (placed.cpu)
+                            memset(placed.cpu, 0xA5, 4096);
                         dev.arenaRelease(placed);
                     }
                     dev.destroyArena(arena);

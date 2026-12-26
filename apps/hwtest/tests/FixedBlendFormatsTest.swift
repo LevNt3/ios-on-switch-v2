@@ -38,9 +38,7 @@ struct FixedBlendFormatsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         for arm in Self.arms {

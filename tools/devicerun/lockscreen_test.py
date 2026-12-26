@@ -2,9 +2,9 @@
 
 import unittest
 
-from tools.devicerun import devicerun
 from tools.devicerun.lockscreen import LOCKSCREEN
 from tools.devicerun.rules import FAIL, INFO, NO_DATA, PASS
+from tools.devicerun.test_support import make_record, run_rows
 
 REFUSAL = 'com.brunostjohn.switch.refusal'
 RAW = 'com.brunostjohn.switch.TegraGM20BMetal'
@@ -41,20 +41,19 @@ ORIENTATION = (
 
 
 def record(process: str, message: str, subsystem: str = '', second: int = 0) -> dict:
-    return {
-        'timestamp': f'2026-11-08 19:21:{second:02d}.000000-0800',
-        'bootUUID': '31AB01C1',
-        'processImagePath': '/usr/libexec/' + process,
-        'subsystem': subsystem,
-        'category': '',
-        'messageType': 'Error',
-        'eventMessage': message,
-    }
+    return make_record(
+        message,
+        process='/usr/libexec/' + process,
+        second=second,
+        boot='31AB01C1',
+        subsystem=subsystem,
+        level='Error',
+        date='2026-11-08 19:21',
+    )
 
 
 def results(*records: dict) -> dict:
-    found, _ = devicerun.run_checks(list(records), LOCKSCREEN)
-    return {r.check.name: r for r in found}
+    return run_rows(LOCKSCREEN, *records)
 
 
 class Lockscreen(unittest.TestCase):

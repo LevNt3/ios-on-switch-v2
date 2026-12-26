@@ -195,12 +195,12 @@ public struct NativeSharedTexturePeerTest: NativeObjectTest {
     public static func resolved(_ gpu: GPU, _ t: MTLTexture, paths: inout [String]) async throws -> MTLTexture {
         let one = try gpu.texture(t.pixelFormat, t.width, t.height)
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = t
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            pass.colorAttachments[0].resolveTexture = one
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                t,
+                load: .load,
+                store: .multisampleResolve,
+                resolve: one
+            ))!.endEncoding()
         }
         paths.append(timing.path)
         return one

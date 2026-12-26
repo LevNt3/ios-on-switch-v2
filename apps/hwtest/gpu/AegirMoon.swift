@@ -37,14 +37,13 @@ public enum AegirMoon {
     }
 
     static func texture(_ gpu: GPU, _ surface: IOSurfaceRef, _ format: MTLPixelFormat) throws -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format,
-            width: side,
-            height: side,
-            mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            format,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: d, iosurface: surface, plane: 0) else {
             throw TestFailure("no \(format.rawValue) texture over the surface")
         }
@@ -121,11 +120,7 @@ public enum AegirMoon {
             first.setRenderPipelineState(scene)
             first.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             first.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = bloom
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let second = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let second = commands.makeRenderCommandEncoder(descriptor: GPU.pass(bloom, load: .dontCare))!
             second.setRenderPipelineState(threshold)
             second.setFragmentTexture(drawable, index: 0)
             second.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)

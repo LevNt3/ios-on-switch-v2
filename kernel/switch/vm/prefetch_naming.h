@@ -172,6 +172,17 @@ static inline uint32_t switch_prefetch_log_ranges(const struct switch_record_ent
     return n;
 }
 
+static inline uint64_t switch_prefetch_logged_bytes(const struct switch_record_entry *log, uint32_t entries)
+{
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < entries; ++i) {
+        if (log[i].when != 0u && log[i].length != 0u && log[i].index < SWITCH_PREFETCH_VOLUME_COUNT) {
+            bytes += log[i].length;
+        }
+    }
+    return bytes;
+}
+
 #ifdef __cplusplus
 }
 #endif

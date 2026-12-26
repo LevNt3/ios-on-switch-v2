@@ -150,4 +150,98 @@ inline void commitOnRaw(id<MTLCommandBuffer> cb, EngineRun &out, bool kinds = fa
     runEngines(first, out, kinds);
 }
 
+inline id<MTLTexture> makeBlitTexture(id<MTLDevice> device, MTLPixelFormat format = MTLPixelFormatRGBA8Unorm,
+                                      NSUInteger width = 32, NSUInteger height = 32, bool mipmapped = true,
+                                      bool array = false,
+                                      MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+                                                              MTLTextureUsagePixelFormatView)
+{
+    auto *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                 width:width
+                                                                height:height
+                                                             mipmapped:mipmapped];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = usage;
+    if (array) {
+        d.textureType = MTLTextureType2DArray;
+        d.arrayLength = 2;
+    }
+    return [device newTextureWithDescriptor:d];
+}
+
+inline void blitUploadRect(id<MTLBlitCommandEncoder> e, id<MTLBuffer> b, id<MTLTexture> t, NSUInteger w, NSUInteger h,
+                           NSUInteger bpp = 4, NSUInteger level = 0, NSUInteger slice = 0, NSUInteger offset = 0)
+{
+    [e copyFromBuffer:b
+               sourceOffset:offset
+          sourceBytesPerRow:w * bpp
+        sourceBytesPerImage:w * h * bpp
+                 sourceSize:MTLSizeMake(w, h, 1)
+                  toTexture:t
+           destinationSlice:slice
+           destinationLevel:level
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+}
+
+inline void blitReadRect(id<MTLBlitCommandEncoder> e, id<MTLTexture> t, id<MTLBuffer> b, NSUInteger w, NSUInteger h,
+                         NSUInteger bpp = 4, NSUInteger level = 0, NSUInteger slice = 0, NSUInteger offset = 0,
+                         MTLBlitOption options = MTLBlitOptionNone)
+{
+    [e copyFromTexture:t
+                     sourceSlice:slice
+                     sourceLevel:level
+                    sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(w, h, 1)
+                        toBuffer:b
+               destinationOffset:offset
+          destinationBytesPerRow:w * bpp
+        destinationBytesPerImage:w * h * bpp
+                         options:options];
+}
+
+inline void executeBlit(id<MTLCommandBuffer> cb, uint32_t mipSteps = 0, bool empty = false)
+{
+    EngineRun run;
+    ASSERT_NO_FATAL_FAILURE(commitOnRaw(cb, run));
+    if (empty)
+        EXPECT_EQ(run.copies, 0u);
+    else
+        EXPECT_GT(run.copies, 0u);
+    EXPECT_EQ(run.twod, mipSteps);
+}
+
+template <class Fn> inline void forEachDecodedMethod(size_t firstJob, size_t endJob, Fn &&fn)
+{
+    for (size_t j = firstJob; j < endJob; ++j) {
+        const auto &words = kernel_model::model.jobs[j].words;
+        std::vector<switch_gm20b_method> methods(words.size());
+        const long count = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
+        ASSERT_GE(count, 0);
+        for (long k = 0; k < count; ++k)
+            fn(methods[k]);
+    }
+}
+
+inline bool blitCopyTextureRecorded(id<MTLDevice> device, id<MTLTexture> a, MTLOrigin from, MTLSize size,
+                                    id<MTLTexture> b, MTLOrigin to)
+{
+    id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    const size_t recorded = ((SwitchMetalCommandBuffer *)cb)->_plan.size();
+    [e copyFromTexture:a
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:from
+               sourceSize:size
+                toTexture:b
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:to];
+    const bool taken = ((SwitchMetalCommandBuffer *)cb)->_plan.size() != recorded;
+    [e endEncoding];
+    EngineRun run;
+    commitOnRaw(cb, run);
+    return taken;
+}
+
 }  // namespace harness

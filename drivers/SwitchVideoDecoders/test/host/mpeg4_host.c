@@ -31,60 +31,20 @@ static const uint8_t kInter[64] = {
 };
 
 typedef struct {
-    uint8_t *va[64];
-    uint64_t size[64];
+    FakeEngine engine;
     int submits, refused, outputs;
     TegraNVDECSubmit last, first;
     uint64_t firstAvail[TEGRA_NVDEC_MAX_ENTRIES];
     bool haveFirst;
     uint32_t outHandle, outWidth, outHeight;
     void *outToken;
-    FakeEngine engine;
 } Fake;
-
-static int fakeAlloc(void *ctx, uint64_t size, uint32_t *handle, void **va)
-{
-    Fake *f = ctx;
-    for (uint32_t h = 1; h < 64; h++) {
-        if (f->va[h])
-            continue;
-        if (!(f->va[h] = calloc(1, size)))
-            return -1;
-        f->size[h] = size;
-        fake_engine_allocated(&f->engine, h);
-        *handle = h;
-        *va = f->va[h];
-        return 0;
-    }
-    return -1;
-}
-
-static void fakeFree(void *ctx, uint32_t handle)
-{
-    Fake *f = ctx;
-    free(f->va[handle]);
-    f->va[handle] = NULL;
-}
-
-static const char *check(const Fake *f, const TegraNVDECSubmit *s, uint64_t *avail)
-{
-    memset(avail, 0, sizeof(uint64_t) * TEGRA_NVDEC_MAX_ENTRIES);
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const TegraNVDECEntry *e = &s->entries[i];
-        if (e->kind != TEGRA_NVDEC_ENTRY_RELOC)
-            continue;
-        if (e->value >= 64 || !f->va[e->value] || e->offset > f->size[e->value])
-            return "relocation outside a buffer";
-        avail[i] = f->size[e->value] - e->offset;
-    }
-    return tegra_nvdec_check(s, avail);
-}
 
 static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
 {
     Fake *f = ctx;
     uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES];
-    const char *why = check(f, s, avail);
+    const char *why = fake_engine_check(&f->engine, s, avail);
     if (why) {
         fprintf(stderr, "kernel check refuses MPEG-4 job %d: %s\n", f->submits, why);
         f->refused++;
@@ -101,12 +61,6 @@ static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
     return 0;
 }
 
-static int fakeWait(void *ctx, const TegraNVDECWait *wait)
-{
-    fake_engine_wait(&((Fake *)ctx)->engine, wait->fence);
-    return 0;
-}
-
 static void *fakeDecoded(void *ctx, const H264Picture *picture)
 {
     Fake *f = ctx;
@@ -118,30 +72,13 @@ static void *fakeDecoded(void *ctx, const H264Picture *picture)
     return NULL;
 }
 
-static uint32_t reloc(const TegraNVDECSubmit *s, uint16_t method, uint32_t *offset)
-{
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        if (s->entries[i].method == method && s->entries[i].kind == TEGRA_NVDEC_ENTRY_RELOC) {
-            if (offset)
-                *offset = s->entries[i].offset;
-            return s->entries[i].value;
-        }
-    }
-    return 0;
-}
-
-static uint32_t slot(const TegraNVDECSubmit *s, int i)
-{
-    return reloc(s, (uint16_t)(NVC5B0_SET_PICTURE_LUMA_OFFSET0 + 4 * i), NULL);
-}
-
 static MPEG4Decoder *create(Fake *f)
 {
     const H264Backend backend = {.ctx = f,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
+                                 .alloc = fake_engine_alloc_cb,
+                                 .free = fake_engine_free_cb,
                                  .submit = fakeSubmit,
-                                 .wait = fakeWait,
+                                 .wait = fake_engine_wait_cb,
                                  .decoded = fakeDecoded,
                                  .inputs = FAKE_ENGINE_DEPTH + 1};
     return mpeg4_decoder_create(&backend);
@@ -195,15 +132,16 @@ static int runClip(const Clip *c, Fake *f, MPEG4VOL *vol, uint32_t *lastRef)
         if (type == 2)
             ok = ok && p->trd[0] == refTime[1] - refTime[0] && p->trb[0] == t->time - refTime[0];
         uint32_t offset = 0;
-        const uint32_t input = reloc(s, NVC5B0_SET_IN_BUF_BASE_OFFSET, &offset);
+        const uint32_t input = fake_submit_reloc(s, NVC5B0_SET_IN_BUF_BASE_OFFSET, &offset);
         static const uint8_t kEnd[16] = {0, 0, 1, 0xb1, 0, 0, 0, 0, 0, 0, 1, 0xb1, 0, 0, 0, 0};
-        ok = ok && !memcmp(f->va[input] + offset, sample + vop, size - vop) &&
-             !memcmp(f->va[input] + offset + size - vop, kEnd, 16);
-        const uint32_t current = slot(s, 0);
+        ok = ok && !memcmp(f->engine.va[input] + offset, sample + vop, size - vop) &&
+             !memcmp(f->engine.va[input] + offset + size - vop, kEnd, 16);
+        const uint32_t current = fake_submit_slot(s, 0);
         ok = ok &&
-             (type == 0   ? slot(s, 1) == current && slot(s, 2) == current
-              : type == 1 ? slot(s, 1) == refs[1] && slot(s, 2) == current && current != refs[1]
-                          : slot(s, 1) == refs[0] && slot(s, 2) == refs[1] && current != refs[0] && current != refs[1]);
+             (type == 0   ? fake_submit_slot(s, 1) == current && fake_submit_slot(s, 2) == current
+              : type == 1 ? fake_submit_slot(s, 1) == refs[1] && fake_submit_slot(s, 2) == current && current != refs[1]
+                          : fake_submit_slot(s, 1) == refs[0] && fake_submit_slot(s, 2) == refs[1] &&
+                                current != refs[0] && current != refs[1]);
         ok = ok && f->outHandle == current && f->outWidth == c->width && f->outHeight == c->height &&
              f->outToken == (void *)(uintptr_t)(i + 1);
         if (!ok) {
@@ -263,7 +201,7 @@ static bool packed(Fake *f, const MPEG4VOL *vol)
     }
     const int submits = f->submits;
     const int ret = mpeg4_decoder_decode(d, kMPEG4ClipA + v[4], v[6] - v[4], NULL);
-    const bool both = ret == 1 && f->submits == submits + 2 && f->outHandle == slot(&f->last, 0) &&
+    const bool both = ret == 1 && f->submits == submits + 2 && f->outHandle == fake_submit_slot(&f->last, 0) &&
                       ((const nvdec_mpeg4_pic_s *)f->last.setup)->ptype == 2;
     const bool next = mpeg4_decoder_decode(d, kMPEG4ClipA + v[6], v[7] - v[6], NULL) == 1 && f->submits == submits + 3;
     mpeg4_decoder_destroy(d);
@@ -410,7 +348,7 @@ static bool unsupportedLayers(const MPEG4VOL *good)
     Fake f = {0};
     MPEG4Decoder *d = create(&f);
     const bool refused = mpeg4_decoder_configure(d, &gmc) == -1 && mpeg4_decoder_configure(d, &rect) == -1 &&
-                         mpeg4_decoder_configure(d, &wide) == -1 && !f.va[1];
+                         mpeg4_decoder_configure(d, &wide) == -1 && !f.engine.va[1];
     mpeg4_decoder_destroy(d);
     return clipC && refused && mpeg4_vol_unsupported(&gmc) && mpeg4_vol_unsupported(&rect);
 }
@@ -439,7 +377,8 @@ int main(int argc, char **argv)
     uint8_t nvop[16];
     const size_t nvopSize = notCoded(nvop, 18018);
     const int submits = f.submits;
-    const uint32_t future = slot(&f.last, 2);  // the last VOP is a B-VOP: its future reference is the newest
+    const uint32_t future =
+        fake_submit_slot(&f.last, 2);  // the last VOP is a B-VOP: its future reference is the newest
     skipped = skipped && mpeg4_decoder_decode(d, nvop, nvopSize, (void *)7) == 1 && f.submits == submits &&
               f.outHandle == future && f.outToken == (void *)7;
     const bool truncated = mpeg4_decoder_decode(d, kMPEG4ClipA + kMPEG4ClipAVOPs[1], 5, NULL) == -1;

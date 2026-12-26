@@ -2,32 +2,18 @@
 // wifip2pd's service records in the soft backend's frames. The D2D records are the ones a Mac received from
 // us unchanged (its wifip2pd log), with names and identifiers replaced by others of the same length. Their on-air form
 // is checked against the real iOS 26 MIF in switch_apple_frames.h and decoded with Wireshark's AWDL name dictionary.
-#include "../awdl.h"
 #include "../awdl_apple80211.h"
+#include "awdl_test_common.h"
 #include "switch_apple_frames.h"
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 #if defined(SWITCH_IPSW_KIND_24B119)
-extern int test_failures;
-#define SCHECK(x)                                                        \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            test_failures++;                                             \
-        }                                                                \
-    } while (0)
+#define SCHECK AWDL_CHECK
 
 static struct awdl_core *s_core;
 static struct a80211_awdl s_facade;
 
-static int s_tx(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay_until, int no_ack)
-{
-    (void)ctx, (void)frame, (void)len, (void)freq, (void)stay_until, (void)no_ack;
-    return 0;
-}
+#define s_tx awdl_test_noop_tx
 
 static int s_logs;
 
@@ -602,11 +588,44 @@ static void test_worst_case_frame(void)
     SCHECK(s_build(AWDL_SUBTYPE_PSF, frame) != 0);
 }
 
+static void test_pack_airdrop_priority(void)
+{
+    s_reset();
+    offer_txt("_filler1._tcp.local", 400, 0);
+    offer_txt("_filler2._tcp.local", 400, 0);
+    offer_txt("_asquic._udp.local", 20, 0);
+    SCHECK(offer_hex(kPtr, 0) == 0 && offer_hex(kSrv, 0) == 0 && offer_hex(kTxt, 0) == 0);
+    uint8_t packed[600];
+    const size_t n = switch_awdl_core_pack_fullmac(s_core, NULL, 0, NULL, NULL, NULL, packed, sizeof packed, NULL);
+    SCHECK(n > 0 && n <= sizeof packed);
+    const uint8_t *recs[8];
+    size_t rec_len[8];
+    unsigned count = 0;
+    for (size_t at = 0; at + 3 <= n && count < 8;) {
+        const size_t len = 3u + (size_t)(packed[at + 1] | (packed[at + 2] << 8));
+        SCHECK(at + len <= n);
+        recs[count] = packed + at;
+        rec_len[count++] = len;
+        at += len;
+    }
+    uint8_t air_ptr[64], air_srv[128], air_txt[64];
+    const size_t ptr_n = unhex(kAirPtr, air_ptr);
+    const size_t srv_n = unhex(kAirSrv, air_srv);
+    const size_t txt_n = unhex(kAirTxt, air_txt);
+    SCHECK(count == 5);
+    SCHECK(rec_len[0] == ptr_n && !memcmp(recs[0], air_ptr, ptr_n));
+    SCHECK(rec_len[1] == srv_n && !memcmp(recs[1], air_srv, srv_n));
+    SCHECK(rec_len[2] == txt_n && !memcmp(recs[2], air_txt, txt_n));
+    SCHECK(rec_len[3] >= 13 && !memcmp(recs[3] + 5, "\x07_asquic", 8));
+    SCHECK(rec_len[4] >= 400);
+}
+
 void test_services_main(void)
 {
     test_dictionary();
     test_refusals();
     test_worst_case_frame();
+    test_pack_airdrop_priority();
     test_daemon_records();
     test_against_ios26();
     test_record_lifecycle();

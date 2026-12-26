@@ -98,10 +98,7 @@ struct P3YcbcrStoreSubsampledTest: HWTest {
                   let format = MTLPixelFormat(rawValue: t.format)
             else { throw TestFailure("no \(t.format) surface") }
             IOSurfaceSetValue(surface, "IOSurfaceYCbCrMatrix" as CFString, t.matrix as CFString)
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: w, height: h, mipmapped: false
-            )
-            descriptor.usage = [.renderTarget, .shaderRead]
+            let descriptor = MTLTextureDescriptor.texture2D(format, w, h, usage: [.renderTarget, .shaderRead])
             guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
                 throw TestFailure("no \(t.format) texture")
             }
@@ -117,12 +114,11 @@ struct P3YcbcrStoreSubsampledTest: HWTest {
             for drawn in [true, false] {
                 tally.paths.append(
                     try await gpu.run(tolerateError: true) { commands in
-                        let pass = MTLRenderPassDescriptor()
-                        pass.colorAttachments[0].texture = texture
-                        pass.colorAttachments[0].loadAction = drawn ? .dontCare : .clear
-                        pass.colorAttachments[0].clearColor = clear
-                        pass.colorAttachments[0].storeAction = .store
-                        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                            texture,
+                            load: drawn ? .dontCare : .clear,
+                            clear: clear
+                        ))!
                         if drawn {
                             encoder.setRenderPipelineState(state)
                             var corners = GPU.fullScreen
@@ -168,29 +164,24 @@ struct P3YcbcrStoreSubsampledTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
-        var tally = Tally()
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            try await Self.exercise(gpu, library, &tally)
-        } catch {
-            checks.append(("\(GPU.describe(error))", false))
+        try await FacadeRun.judged(checkRaw: false, pathsKey: nil) { gpu, metrics, checks in
+            let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
+            var tally = Tally()
+            do {
+                try await Self.exercise(gpu, library, &tally)
+            } catch {
+                checks.append(("\(GPU.describe(error))", false))
+            }
+            metrics.set("p3_store_codes", tally.codes)
+            metrics.set("p3_store_off", tally.off)
+            metrics.set("p3_store_max_off", tally.maxOff)
+            metrics.set("p3_store_first_off", tally.first)
+            metrics.set("paths", tally.paths.isEmpty ? "-" : Set(tally.paths).sorted().joined(separator: ","))
+            checks.append(("every code Metal's", tally.codes > 0 && tally.off == 0))
+            checks.append((
+                "every pass on the driver",
+                !tally.paths.isEmpty && tally.paths.allSatisfy { $0 == "gm20b" }
+            ))
         }
-        metrics.set("p3_store_codes", tally.codes)
-        metrics.set("p3_store_off", tally.off)
-        metrics.set("p3_store_max_off", tally.maxOff)
-        metrics.set("p3_store_first_off", tally.first)
-        metrics.set("paths", tally.paths.isEmpty ? "-" : Set(tally.paths).sorted().joined(separator: ","))
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every code Metal's", tally.codes > 0 && tally.off == 0))
-        checks.append(("every pass on the driver", !tally.paths.isEmpty && tally.paths.allSatisfy { $0 == "gm20b" }))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

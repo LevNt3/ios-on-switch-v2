@@ -168,6 +168,11 @@
       "mangled": "__ZN21IOUSBDeviceController21handleUSBCableConnectEv",
       "doc": "Calls goOnBus(true)."
     },
+    "handleUSBCableDisconnect": {
+      "decl": "virtual IOReturn handleUSBCableDisconnect()",
+      "mangled": "__ZN21IOUSBDeviceController24handleUSBCableDisconnectEv",
+      "doc": "Resets EP0, deactivates endpoints and calls goOnBus(false)."
+    },
     "handleControlRequestStateChange": {
       "decl": "virtual void handleControlRequestStateChange(int oldState, int newState)",
       "mangled": "__ZN21IOUSBDeviceController31handleControlRequestStateChangeEii",

@@ -134,7 +134,7 @@ SwitchMetalTexture *target(id<MTLDevice> device, MTLPixelFormat format, IOSurfac
 void aPlanarStoreBeforeAYcbcrStoreLeavesItsStandInAlone()
 {
     id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "",
-                                          {{"raw.two_plane.two_plane_load", MTLPixelFormatRGBA16Float},
+                                          {{"raw.two_plane.two_plane_load", MTLPixelFormatRGBA8Unorm},
                                            {"raw.two_plane.two_plane_store", MTLPixelFormatR8Unorm},
                                            {"raw.ycbcr.ycbcr_packed_plane_frag", MTLPixelFormatRGB10A2Unorm},
                                            {"raw.ycbcr_store.ycbcr_store_plane_packed_frag", MTLPixelFormatR32Uint}}));

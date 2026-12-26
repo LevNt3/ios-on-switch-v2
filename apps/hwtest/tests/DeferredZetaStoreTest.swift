@@ -14,9 +14,7 @@ struct DeferredZetaStoreTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = 32
         let colour = try gpu.texture(.rgba8Unorm, n, n)
         let depth = try gpu.texture(.depth32Float, n, n, usage: [.renderTarget])
@@ -25,7 +23,8 @@ struct DeferredZetaStoreTest: HWTest {
             let d = MTLDepthStencilDescriptor()
             d.depthCompareFunction = compare
             d.isDepthWriteEnabled = write
-            guard let s = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+            guard let s = gpu.device.makeDepthStencilState(descriptor: d)
+            else { throw TestFailure("no depth state") }
             return s
         }
         let write = try depthState(.always, write: true), less = try depthState(.less, write: false)
@@ -39,15 +38,7 @@ struct DeferredZetaStoreTest: HWTest {
         var paths: [String] = []
         paths.append(
             try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = colour
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                p.colorAttachments[0].storeAction = .store
-                p.depthAttachment.texture = depth
-                p.depthAttachment.loadAction = .clear
-                p.depthAttachment.clearDepth = 1
-                p.depthAttachment.storeAction = .unknown
+                let p = GPU.pass(colour, clear: GPU.black, depth: depth, depthStore: .unknown, clearDepth: 1)
                 let e = commands.makeRenderCommandEncoder(descriptor: p)!
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(write)
@@ -58,14 +49,13 @@ struct DeferredZetaStoreTest: HWTest {
         )
         paths.append(
             try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = colour
-                p.colorAttachments[0].loadAction = .load
-                p.colorAttachments[0].storeAction = .store
-                p.depthAttachment.texture = depth
-                p.depthAttachment.loadAction = .load
-                p.depthAttachment.storeAction = .dontCare
-                let e = commands.makeRenderCommandEncoder(descriptor: p)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    colour,
+                    load: .load,
+                    depth: depth,
+                    depthLoad: .load,
+                    depthStore: .dontCare
+                ))!
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(less)
                 quad(e, x0: -1, x1: 1, z: 0.75, [1, 0, 0, 1])
@@ -87,6 +77,9 @@ struct DeferredZetaStoreTest: HWTest {
         var failures: [String] = []
         if paths.contains(where: { $0 != "gm20b" }) { failures.append("a pass went off the driver") }
         if wrong != 0 { failures.append("\(wrong) pixels wrong: the decided store lost the depth") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

@@ -53,9 +53,24 @@ class SplitTest(unittest.TestCase):
         app = ' lib=/Applications/SwitchHWTest.app/default.metallib '
         line = f'R ok=1 label=- samples=2 topo=0 ds=252/0 | v quad_vertex{app} | f solid_fragment{app} | \n'
         buckets = self.split(WARM + line + ''.join(state(i) for i in range(64)))
-        self.assertEqual(len(buckets), 17)
+        self.assertEqual(len(buckets), 18)
         self.assertEqual(buckets[16], WARM + line)
+        self.assertEqual(buckets[17], WARM)
         self.assertEqual(sum(text.count(line) for text in buckets[:16]), 0)
+
+    def test_embedded_state_reaches_the_embedded_bucket_alone(self):
+        sha = 'a' * 64
+        emb = f'D ok=1 key=amx_k lib=data:{sha} tg=64,1,1 tgmem= tex= smp=\n'
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'corpus.log'
+            path.write_text(WARM + emb + ''.join(state(i) for i in range(16)))
+            dirs = make_pack.split_buckets(
+                path, Path(scratch) / 'work', 16, embedded_shas=frozenset([sha]), with_embedded=True
+            )
+            buckets = [(d / 'corpus.log').read_text() for d in dirs]
+        self.assertEqual(len(buckets), 19)
+        self.assertEqual(buckets[18], WARM + emb)
+        self.assertEqual(sum(text.count(emb) for text in buckets[:18]), 0)
 
 
 RB = ' lib=/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib'

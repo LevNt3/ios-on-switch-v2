@@ -109,6 +109,8 @@ struct switch_gpu_giveups {
 	uint64_t used[SWITCH_GPU_GIVEUP_USED_WORDS];
 	/* when the call is due; 0: not armed (written under the call's simple lock) */
 	uint64_t armed_ns;
+	/* sleep_fences drain (under giveup_table_lock): give up unkept promises blocking GPU readers */
+	uint8_t drain_gpu;
 };
 
 /* Where the promised job is (switch_gpu_giveup_ops.job_ahead) */
@@ -455,11 +457,12 @@ static inline int switch_gpu_giveup_held_expire(struct switch_gpu_giveups *g,
 		e->due_ns = 0;
 		return 0;
 	}
-	if (h->armed && (int64_t)(now - h->due_ns) < 0) {
+	if (!g->drain_gpu && h->armed && (int64_t)(now - h->due_ns) < 0) {
 		e->due_ns = h->due_ns;
 		return 0;
 	}
-	h->given_up = 1;
+	if (!g->drain_gpu || (h->armed && (int64_t)(now - h->due_ns) >= 0))
+		h->given_up = 1;
 	return 1;
 }
 
@@ -594,12 +597,16 @@ static inline void switch_gpu_giveup_run(struct switch_gpu_giveups *g,
 		}
 		if (!e->kept)
 			ops->recall(e);
-		if (!switch_gpu_giveup_waited(g, ops, e)) {
+		const uint32_t gpu_readers = switch_gpu_giveup_prune(g, ops, e);
+		if (!gpu_readers && !e->waiters && !e->overflow) {
 			switch_gpu_giveup_free(g, e);
 			continue;
 		}
 		switch_gpu_giveup_due(e, now);
-		if (!e->due_ns || !switch_gpu_giveup_judge(ops, e, now))
+		const int drain = g->drain_gpu && !e->kept && (gpu_readers || e->overflow);
+		if (!drain && (!e->due_ns || !switch_gpu_giveup_judge(ops, e, now)))
+			continue;
+		if (drain && !ops->expire(e, now))
 			continue;
 		if (!e->kept || !ops->killed(&e->job))
 			switch_gpu_promise_give_up(ops->fence, e->offset, e->value, e->owner,

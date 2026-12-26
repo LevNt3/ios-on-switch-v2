@@ -53,6 +53,22 @@ inline XrCopySide xrDescriptorSide(uint32_t width, uint32_t height, uint32_t sli
     return s;
 }
 
+inline void xrPadLayout(uint32_t width, uint32_t height, uint32_t slices, uint64_t &wordBytes, uint64_t &alphaBytes)
+{
+    if (!width || !height || !slices) {
+        wordBytes = alphaBytes = 0;
+        return;
+    }
+    const XrCopySide w = xrDescriptorSide(width, height, slices, true, false);
+    const XrCopySide a = xrDescriptorSide(width, height, slices, false, false);
+    const uint64_t wEnd = std::max(uint64_t(slices) * w.sliceBytes,
+                                   uint64_t(slices - 1) * w.sliceBytes + uint64_t(height - 1) * w.pitch + w.rowBytes);
+    const uint64_t aEnd = std::max(uint64_t(slices) * a.sliceBytes,
+                                   uint64_t(slices - 1) * a.sliceBytes + uint64_t(height - 1) * a.pitch + a.rowBytes);
+    wordBytes = (wEnd + 15) & ~uint64_t(15);
+    alphaBytes = (aEnd + 15) & ~uint64_t(15);
+}
+
 // Byte `at` of a side: a surface's byte `at`, or a descriptor's texel (x, y) of slice z; `run` bytes on to where that
 // stops being so (a texel row's end, the surface's bound; unmapped: to where bytes may be mapped again, ~0 never)
 struct XrPlace {
@@ -125,9 +141,7 @@ inline bool xrContinues(const XrBlock &b, const XrPiece &p, const XrCopySide &fr
     const auto next = [&](const XrPlace &was, const XrPlace &is, const XrCopySide &side) {
         if (was.mapped != is.mapped)
             return false;
-        if (!is.mapped)
-            return true;
-        if (side.surface)
+        if (!is.mapped || side.surface)
             return is.at == was.at + uint64_t(b.rows) * side.pitch;
         return is.x == was.x && is.z == was.z && is.y == was.y + b.rows;
     };

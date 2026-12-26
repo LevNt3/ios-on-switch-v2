@@ -2,6 +2,7 @@
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSObject.h>
 #include "SwitchGpuAdmission.h"
+#include "SwitchGpuClientWatch.h"
 #include "SwitchGpuPathStats.h"
 #include "SwitchGpuReady.h"
 #include "SwitchGpuResourceClient.h"
@@ -40,14 +41,7 @@ void SwitchGpuResourceClient::drop(Watch *watch)
 
 bool SwitchGpuResourceClient::unlink(Watch *watch)
 {
-	auto **at = &watches_;
-	while (*at && *at != watch)
-		at = &(*at)->next;
-	if (!*at)
-		return false;
-	*at = watch->next;
-	--count_;
-	return true;
+	return switchGpuWatchUnlink(watches_, count_, watch);
 }
 
 int SwitchGpuResourceClient::query(void *context)
@@ -75,23 +69,9 @@ void SwitchGpuResourceClient::completed(void *context, int result)
 {
 	auto *watch = static_cast<Watch *>(context);
 	auto *owner = watch->owner;
-	switch_gpu_ready_watch *native = nullptr;
-	IOLockLock(owner->lock_);
-	watch->finished = true;
-	const bool removed = !watch->registering && owner->unlink(watch);
-	if (!watch->registering) {
-		native = watch->watch;
-		watch->watch = nullptr;
-	}
-	IOLockUnlock(owner->lock_);
-	switch_gpu_ready_cancel(&native);
-	if (removed)
-		drop(watch);
-	const auto callback = watch->callback;
-	void *argument = watch->context;
-	const auto cookie = watch->cookie;
-	drop(watch);
-	callback(argument, cookie, result);
+	switchGpuWatchComplete<Watch, switch_gpu_ready_watch>(
+		owner->lock_, owner->watches_, owner->count_, watch, watch->cookie, result,
+		switch_gpu_ready_cancel, drop);
 }
 
 int SwitchGpuResourceClient::observe(const SwitchGpuResourceUse *uses, uint32_t count,
@@ -134,45 +114,19 @@ int SwitchGpuResourceClient::observe(const SwitchGpuResourceUse *uses, uint32_t 
 	}
 	switch_gpu_ready_watch *native = nullptr;
 	result = switch_gpu_ready_observe(query, completed, watch, &native);
-	IOLockLock(lock_);
-	watch->registering = false;
-	const bool remove = result || watch->finished || watch->cancelled;
-	const bool removed = remove && unlink(watch);
-	if (!remove) {
-		watch->watch = native;
-		native = nullptr;
-	}
-	IOLockUnlock(lock_);
-	switch_gpu_ready_cancel(&native);
-	if (removed)
-		drop(watch);
-	if (result)
-		drop(watch);
-	drop(watch);
+	switchGpuWatchFinishRegister(lock_, watches_, count_, watch, native, result,
+				     switch_gpu_ready_cancel, drop);
 	return result;
 }
 
 int SwitchGpuResourceClient::cancel(uint64_t cookie)
 {
-	IOLockLock(lock_);
-	auto *watch = watches_;
-	while (watch && watch->cookie != cookie)
-		watch = watch->next;
-	switch_gpu_ready_watch *native = nullptr;
-	if (watch) {
-		unlink(watch);
-		watch->cancelled = true;
-		if (!watch->registering) {
-			native = watch->watch;
-			watch->watch = nullptr;
-		}
-	}
-	IOLockUnlock(lock_);
-	if (!watch)
-		return 0;
-	switch_gpu_ready_cancel(&native);
-	drop(watch);
-	return 0;
+	return switchGpuWatchCancel<Watch, switch_gpu_ready_watch>(
+		lock_, watches_, count_,
+		[cookie](const Watch *w) {
+			return w->cookie == cookie;
+		},
+		switch_gpu_ready_cancel, drop);
 }
 
 void SwitchGpuResourceClient::stop()

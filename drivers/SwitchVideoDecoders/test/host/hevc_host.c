@@ -107,77 +107,19 @@ static void testSyntax(void)
           "default scaling lists");
 }
 
-enum {
-    MAX_BUFFERS = 64
-};
-
 typedef struct {
-    uint8_t *va[MAX_BUFFERS + 1];
-    uint64_t bytes[MAX_BUFFERS + 1];
+    FakeEngine engine;
     int out[64], outCount, discarded, jobs;
-    unsigned recycled;
+    uint32_t handles[64];
+    int handleCount;
     uint32_t pitch;  // the last picture handed out: bytes a row, as present and the CPU copy read it
     TegraNVDECSubmit last;
-    FakeEngine engine;
 } Fake;
-
-static int fakeAlloc(void *ctx, uint64_t size, uint32_t *handle, void **va)
-{
-    Fake *f = ctx;
-    for (uint32_t h = 1; h <= MAX_BUFFERS; h++) {
-        if (f->va[h])
-            continue;
-        f->va[h] = calloc(1, size);
-        f->bytes[h] = size;
-        fake_engine_allocated(&f->engine, h);
-        *handle = h;
-        *va = f->va[h];
-        return f->va[h] ? 0 : -1;
-    }
-    return -1;
-}
-
-static int switch_fake_recycle(void *ctx, uint32_t handle, uint64_t bytes, void **address)
-{
-    Fake *f = ctx;
-    if (!handle || handle >= MAX_BUFFERS + 1 || !f->va[handle] || bytes != f->bytes[handle])
-        return -1;
-    void *next = calloc(1, bytes);
-    if (!next)
-        return -1;
-    free(f->va[handle]);
-    f->va[handle] = next;
-    *address = next;
-    ++f->recycled;
-    return 0;
-}
-
-static void fakeFree(void *ctx, uint32_t handle)
-{
-    Fake *f = ctx;
-    free(f->va[handle]);
-    f->va[handle] = NULL;
-    f->bytes[handle] = 0;
-}
-
-static const char *fakeCheck(Fake *f, const TegraNVDECSubmit *s)
-{
-    uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES] = {0};
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const TegraNVDECEntry *e = &s->entries[i];
-        if (e->kind != TEGRA_NVDEC_ENTRY_RELOC)
-            continue;
-        if (e->value > MAX_BUFFERS || !f->va[e->value] || e->offset > f->bytes[e->value])
-            return "bad relocation";
-        avail[i] = f->bytes[e->value] - e->offset;
-    }
-    return tegra_nvdec_check(s, avail);
-}
 
 static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
 {
     Fake *f = ctx;
-    const char *why = fakeCheck(f, s);
+    const char *why = fake_engine_check(&f->engine, s, NULL);
     CHECK(!why, "job %d refused by the kernel checker: %s", f->jobs, why ? why : "");
     f->last = *s;
     f->jobs++;
@@ -185,17 +127,13 @@ static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
     return why ? -1 : 0;
 }
 
-static int fakeWait(void *ctx, const TegraNVDECWait *w)
-{
-    fake_engine_wait(&((Fake *)ctx)->engine, w->fence);
-    return 0;
-}
-
 static void *fakeDecoded(void *ctx, const H264Picture *p)
 {
     Fake *f = ctx;
-    CHECK(p->luma == f->va[p->handle], "recycled picture retains old CPU address");
+    CHECK(p->luma == f->engine.va[p->handle], "recycled picture retains old CPU address");
     f->pitch = p->pitch;
+    if (f->handleCount < 64)
+        f->handles[f->handleCount++] = p->handle;
     return (void *)(intptr_t)((intptr_t)p->token + 1);
 }
 
@@ -210,6 +148,20 @@ static void fakeDiscard(void *ctx, void *item)
 {
     (void)item;
     ((Fake *)ctx)->discarded++;
+}
+
+static H264Backend hevcBackend(Fake *f, bool recycle)
+{
+    return (H264Backend){.ctx = f,
+                         .alloc = fake_engine_alloc_cb,
+                         .free = fake_engine_free_cb,
+                         .submit = fakeSubmit,
+                         .wait = fake_engine_wait_cb,
+                         .decoded = fakeDecoded,
+                         .emit = fakeEmit,
+                         .discard = fakeDiscard,
+                         .recycle = recycle ? fake_engine_recycle_cb : NULL,
+                         .inputs = FAKE_ENGINE_DEPTH + 1};
 }
 
 // An Annex-B clip's access units as 4-byte length-prefixed samples.
@@ -247,16 +199,7 @@ static HEVCDecoder *decodeClip(Fake *f, const uint8_t *data, size_t size, int *a
     static uint8_t buffer[64 * 1024];
     uint8_t *sample[64];
     size_t sizes[64];
-    const H264Backend backend = {.ctx = f,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
-                                 .submit = fakeSubmit,
-                                 .wait = fakeWait,
-                                 .decoded = fakeDecoded,
-                                 .emit = fakeEmit,
-                                 .discard = fakeDiscard,
-                                 .recycle = switch_fake_recycle,
-                                 .inputs = FAKE_ENGINE_DEPTH + 1};
+    const H264Backend backend = hevcBackend(f, true);
     HEVCDecoder *d = hevc_decoder_create(&backend);
     hevc_decoder_allow_10bit(d, tenBit);
     *aus = samples(data, size, buffer, sample, sizes, 64);
@@ -265,7 +208,7 @@ static HEVCDecoder *decodeClip(Fake *f, const uint8_t *data, size_t size, int *a
         CHECK(ret == 1, "access unit %d: hevc_decoder_decode %d", i, ret);
     }
     hevc_decoder_flush(d);
-    CHECK(f->recycled != 0, "output allocations never recycled");
+    CHECK(f->engine.recycled != 0, "output allocations never recycled");
     return d;
 }
 
@@ -298,16 +241,7 @@ static void testDecode(void)
         if (clip->depth == 10) {
             Fake g;
             memset(&g, 0, sizeof(g));
-            const H264Backend backend = {.ctx = &g,
-                                         .alloc = fakeAlloc,
-                                         .free = fakeFree,
-                                         .submit = fakeSubmit,
-                                         .wait = fakeWait,
-                                         .decoded = fakeDecoded,
-                                         .emit = fakeEmit,
-                                         .discard = fakeDiscard,
-                                         .recycle = switch_fake_recycle,
-                                         .inputs = FAKE_ENGINE_DEPTH + 1};
+            const H264Backend backend = hevcBackend(&g, true);
             HEVCDecoder *e = hevc_decoder_create(&backend);
             static uint8_t buffer[64 * 1024];
             uint8_t *sample[64];
@@ -322,7 +256,7 @@ static void testDecode(void)
                clip->name, clip->width, clip->height, clip->depth, aus, f.outCount);
         if (c == 0) {  // the kernel checker refuses each kind of bad HEVC submit
             const TegraNVDECSubmit good = f.last;
-            CHECK(!fakeCheck(&f, &good), "the last submit");
+            CHECK(!fake_engine_check(&f.engine, &good, NULL), "the last submit");
             static const char *const kBad[] = {"encryption", "histogram", "ecdma",  "v3",     "16-bit output",
                                                "pitch",      "rows",      "motion", "filter", "stream",
                                                "slot",       "timer",     "size",   "surface"};
@@ -373,9 +307,9 @@ static void testDecode(void)
                 default:  // slot 3's chroma 256 bytes before its surface's end
                     for (uint32_t k = 0; k < s.entry_count; k++)
                         if (s.entries[k].method == NVC5B0_SET_PICTURE_CHROMA_OFFSET0 + 12)
-                            s.entries[k].offset = (uint32_t)(f.bytes[s.entries[k].value] - 256);
+                            s.entries[k].offset = (uint32_t)(f.engine.size[s.entries[k].value] - 256);
                 }
-                CHECK(fakeCheck(&f, &s), "the checker took a bad HEVC submit (%s)", kBad[i]);
+                CHECK(fake_engine_check(&f.engine, &s, NULL), "the checker took a bad HEVC submit (%s)", kBad[i]);
             }
             printf("checker: %zu kinds of bad HEVC submit refused\n", kinds);
         }
@@ -386,7 +320,7 @@ static void testDecode(void)
             CHECK(q->disp_output_mode == 1 && q->framestride[0] == columns && f.pitch == 2 * columns,
                   "clip %c: mode %u, framestride %u, picture pitch %u", clip->name, q->disp_output_mode,
                   q->framestride[0], f.pitch);
-            CHECK(!fakeCheck(&f, &good), "clip %c: the last submit", clip->name);
+            CHECK(!fake_engine_check(&f.engine, &good, NULL), "clip %c: the last submit", clip->name);
             TegraNVDECSubmit narrow = good, bytes = good, small = good, eight = good, deblock = good;
             nvdec_hevc_pic_s *p = (nvdec_hevc_pic_s *)narrow.setup;
             p->framestride[0] = p->framestride[1] = columns / 2;
@@ -394,22 +328,25 @@ static void testDecode(void)
             p->framestride[0] = p->framestride[1] = 2 * columns;
             for (uint32_t k = 0; k < small.entry_count; k++)  // the current slot's chroma plane sized for 8 bits
                 if (small.entries[k].method == NVC5B0_SET_PICTURE_CHROMA_OFFSET0 + 4 * q->curr_pic_idx)
-                    small.entries[k].offset = (uint32_t)(f.bytes[small.entries[k].value] - columns * rows / 2);
+                    small.entries[k].offset = (uint32_t)(f.engine.size[small.entries[k].value] - columns * rows / 2);
             TegraNVDECSubmit converted = good;
             ((nvdec_hevc_pic_s *)eight.setup)->disp_output_mode = 2;
             ((nvdec_hevc_pic_s *)converted.setup)->disp_output_mode = 3;
             ((nvdec_hevc_pic_s *)deblock.setup)->HevcSaoBufferOffset = 480 * rows / 256;
-            CHECK(fakeCheck(&f, &narrow) && fakeCheck(&f, &bytes) && fakeCheck(&f, &small) && fakeCheck(&f, &deblock),
+            CHECK(fake_engine_check(&f.engine, &narrow, NULL) && fake_engine_check(&f.engine, &bytes, NULL) &&
+                      fake_engine_check(&f.engine, &small, NULL) && fake_engine_check(&f.engine, &deblock, NULL),
                   "clip %c: the checker took a Main 10 submit the engine would write past", clip->name);
-            CHECK(!fakeCheck(&f, &eight), "clip %c: mode 2 into 16-bit-sized pictures refused", clip->name);
-            CHECK(!fakeCheck(&f, &converted), "clip %c: mode 3 into 16-bit-sized pictures refused", clip->name);
+            CHECK(!fake_engine_check(&f.engine, &eight, NULL), "clip %c: mode 2 into 16-bit-sized pictures refused",
+                  clip->name);
+            CHECK(!fake_engine_check(&f.engine, &converted, NULL), "clip %c: mode 3 into 16-bit-sized pictures refused",
+                  clip->name);
             printf("checker: Main 10 at %u samples a row (%u bytes); byte strides, 8-bit-sized planes and filter rows "
                    "refused\n",
                    columns, 2 * columns);
         }
         hevc_decoder_destroy(d);
-        for (int h = 1; h <= MAX_BUFFERS; h++)
-            CHECK(!f.va[h], "clip %c: buffer %d not freed", clip->name, h);
+        for (int h = 1; h < FAKE_ENGINE_HANDLES; h++)
+            CHECK(!f.engine.va[h], "clip %c: buffer %d not freed", clip->name, h);
     }
 }
 
@@ -426,16 +363,7 @@ static void testDecodeOrder(void)
     const HEVCClip *clip = &kHEVCClips[0];
     Fake f;
     memset(&f, 0, sizeof(f));
-    const H264Backend backend = {.ctx = &f,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
-                                 .submit = fakeSubmit,
-                                 .wait = fakeWait,
-                                 .decoded = fakeDecoded,
-                                 .emit = fakeEmit,
-                                 .discard = fakeDiscard,
-                                 .recycle = switch_fake_recycle,
-                                 .inputs = FAKE_ENGINE_DEPTH + 1};
+    const H264Backend backend = hevcBackend(&f, true);
     HEVCDecoder *d = hevc_decoder_create(&backend);
     static uint8_t buffer[64 * 1024];
     uint8_t *sample[64];
@@ -539,6 +467,71 @@ static void testDisplayModeChoice(void)
           "a 16-bit client, or an 8-bit stream, has no display buffer");
 }
 
+static void testTileRing(void)
+{
+    const HEVCClip *clip = &kHEVCClips[0];
+    static uint8_t buffer[64 * 1024];
+    uint8_t *sample[64];
+    size_t sizes[64];
+    const int aus = samples(clip->data, clip->size, buffer, sample, sizes, 64);
+    CHECK(aus > 0, "tile ring: no access units");
+    Fake f;
+    memset(&f, 0, sizeof(f));
+    const H264Backend backend = hevcBackend(&f, false);
+    HEVCDecoder *d = hevc_decoder_create(&backend);
+    static Span nal[1024];
+    const int n = nalUnits(clip->data, clip->size, nal, 1024);
+    for (int i = 0; i < n; i++) {
+        const int type = (nal[i].data[0] >> 1) & 0x3f;
+        if (type == HEVC_NAL_SPS || type == HEVC_NAL_PPS)
+            CHECK(!hevc_decoder_parameter_set(d, nal[i].data, nal[i].size), "tile ring: param set");
+    }
+    hevc_decoder_set_tile_ring(d, 4);
+    CHECK(!hevc_decoder_configure(d), "tile ring: configure failed");
+    const unsigned allocsAfterConfigure = f.engine.allocs;
+    for (int i = 0; i < 12; i++) {
+        const int ret = hevc_decoder_decode(d, sample[0], sizes[0], 4, (void *)(intptr_t)i, false);
+        CHECK(ret == 1, "tile ring: tile %d decode %d", i, ret);
+    }
+    CHECK(f.engine.allocs == allocsAfterConfigure, "tile ring: unexpected post-configure allocs (%u vs %u)",
+          f.engine.allocs, allocsAfterConfigure);
+    CHECK(f.handleCount == 12 && f.outCount == 12, "tile ring: %d handles, %d outputs", f.handleCount, f.outCount);
+    for (int a = 0; a < 4; a++)
+        for (int b = a + 1; b < 4; b++)
+            CHECK(f.handles[a] != f.handles[b], "tile ring: slots %d and %d reused handle %u", a, b, f.handles[a]);
+    for (int i = 4; i < 12; i++)
+        CHECK(f.handles[i] == f.handles[i % 4], "tile ring: tile %d handle %u != slot %d handle %u", i, f.handles[i],
+              i % 4, f.handles[i % 4]);
+    CHECK(!f.engine.waits && !f.engine.busyWrites, "tile ring: %u waits, %u busy writes", f.engine.waits,
+          f.engine.busyWrites);
+    hevc_decoder_destroy(d);
+
+    // Tight memory caps the extra tile ring slots gracefully without failing the session.
+    Fake tight;
+    memset(&tight, 0, sizeof(tight));
+    const H264Backend tightBackend = hevcBackend(&tight, false);
+    HEVCDecoder *td = hevc_decoder_create(&tightBackend);
+    for (int i = 0; i < n; i++) {
+        const int type = (nal[i].data[0] >> 1) & 0x3f;
+        if (type == HEVC_NAL_SPS || type == HEVC_NAL_PPS)
+            CHECK(!hevc_decoder_parameter_set(td, nal[i].data, nal[i].size), "tight tile ring: param set");
+    }
+    // aux (1) + input ring (FAKE_ENGINE_DEPTH + 1) + SPS max_dec_pic_buffering + 1 extra slot; reject further extras
+    const unsigned required = hevc_decoder_sps(td)->max_dec_pic_buffering;
+    const unsigned capped = required + 1;
+    tight.engine.allocLimit = 1 + (FAKE_ENGINE_DEPTH + 1) + capped;
+    hevc_decoder_set_tile_ring(td, required + 3);
+    CHECK(!hevc_decoder_configure(td), "tight tile ring: configure must succeed with capped ring");
+    for (unsigned i = 0; i < capped + 2; i++)
+        CHECK(hevc_decoder_decode(td, sample[0], sizes[0], 4, (void *)(intptr_t)i, false) == 1,
+              "tight tile ring: tile %u", i);
+    CHECK(tight.handleCount == (int)(capped + 2) && tight.handles[0] != tight.handles[1] &&
+              tight.handles[capped] == tight.handles[0] && tight.handles[capped + 1] == tight.handles[1],
+          "tight tile ring: expected rotation over %u slots", capped);
+    hevc_decoder_destroy(td);
+    printf("tile ring: 4 pre-allocated DPB slots rotated across 12 tiles with 0 post-configure allocs\n");
+}
+
 int main(int argc, char **argv)
 {
     (void)argc, (void)argv;
@@ -547,6 +540,7 @@ int main(int argc, char **argv)
     testDecode();
     testDecodeOrder();
     testDisplayProbeCompare();
+    testTileRing();
     if (gFailures) {
         printf("FAIL hevc: %d failures\n", gFailures);
         return 1;

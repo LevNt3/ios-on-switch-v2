@@ -73,10 +73,7 @@ struct CAGenericStateScene: GPUScene {
         }
         for (label, cubes, into, padded) in runs {
             let draw = { (commands: MTLCommandBuffer) in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = into
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
+                let pass = GPU.pass(into)
                 pass.colorAttachments[1].texture = scratch
                 pass.colorAttachments[1].loadAction = .clear
                 pass.colorAttachments[1].storeAction = .dontCare

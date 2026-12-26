@@ -18,7 +18,7 @@ public:
 	{
 		if (__atomic_load_n(&blocked_, __ATOMIC_RELAXED))
 			return false;
-		__atomic_store_n(&slotActive_[slot], 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&slotActive_[slot], 1u, __ATOMIC_RELAXED);
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		if (!__atomic_load_n(&blocked_, __ATOMIC_ACQUIRE))
 			return true;
@@ -41,7 +41,7 @@ public:
 	{
 		__atomic_store_n(&slotActive_[slot], 0u, __ATOMIC_RELEASE);
 		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		if (!__atomic_load_n(&blocked_, __ATOMIC_RELAXED) || fast())
+		if (!__atomic_load_n(&blocked_, __ATOMIC_ACQUIRE) || fast())
 			return;
 		IOLockLock(lock);
 		wake(lock);
@@ -52,8 +52,9 @@ public:
 	{
 		if (__atomic_load_n(&blocked_, __ATOMIC_RELAXED))
 			return false;
-		__atomic_add_fetch(&fast_, 1u, __ATOMIC_SEQ_CST);
-		if (!__atomic_load_n(&blocked_, __ATOMIC_SEQ_CST))
+		__atomic_add_fetch(&fast_, 1u, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&blocked_, __ATOMIC_ACQUIRE))
 			return true;
 		__atomic_sub_fetch(&fast_, 1u, __ATOMIC_RELEASE);
 		return false;
@@ -73,8 +74,10 @@ public:
 
 	void leaveFast(IOLock *lock)
 	{
-		if (__atomic_sub_fetch(&fast_, 1u, __ATOMIC_SEQ_CST) ||
-		    !__atomic_load_n(&blocked_, __ATOMIC_SEQ_CST) || anySlotActive())
+		if (__atomic_sub_fetch(&fast_, 1u, __ATOMIC_RELEASE))
+			return;
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (!__atomic_load_n(&blocked_, __ATOMIC_ACQUIRE) || anySlotActive())
 			return;
 		IOLockLock(lock);
 		wake(lock);

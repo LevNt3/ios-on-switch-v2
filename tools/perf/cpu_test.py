@@ -36,7 +36,8 @@ def _kernel_syms() -> symbols.Symbols:
             symbols.Symbol(0xFFFFFFF007222220, '_thread_block_reason'),
         ]
     )
-    return symbols.Symbols(kernel=table)
+    uuid = '03434E9E-CA00-3964-B111-6FEB13199762'
+    return symbols.Symbols(kernels={uuid: table}, kernel_uuid=uuid)
 
 
 class CoreWaitsTest(unittest.TestCase):

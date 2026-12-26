@@ -188,7 +188,7 @@ TEST(GM20BZetaColour, WhichZetasItWrites)
     FakeTexture compressed = d32s8, multisampled = d32s8;
     compressed.comptags = true;
     multisampled.samples = 4;
-    EXPECT_FALSE(gm20b::zetaColourWrites(compressed));
+    EXPECT_TRUE(gm20b::zetaColourWrites(compressed));
     EXPECT_FALSE(gm20b::zetaColourWrites(multisampled));
     for (const uint32_t depthOnly : {250u, 252u})
         EXPECT_FALSE(gm20b::zetaColourWrites(zeta(depthOnly, 8, 8))) << depthOnly;

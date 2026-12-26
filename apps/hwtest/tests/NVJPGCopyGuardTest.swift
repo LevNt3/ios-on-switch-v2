@@ -57,23 +57,20 @@ struct NVJPGCopyGuardTest: HWTest {
     /// A BGRA surface decided uncompressed block-linear first, then cleared on the GPU
     static func cleared(_ gpu: GPU) async throws -> (IOSurface, MTLTexture) {
         let (surface, sampler) = try await NVJPGTileProbeTest.blockLinear(gpu)
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: size, height: size, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            size,
+            size,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: d, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0
             )
         else { throw TestFailure("no texture over the surface") }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.6, green: 0.4, blue: 0.2, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, texture, clear: MTLClearColor(red: 0.6, green: 0.4, blue: 0.2, alpha: 1))
         }
         withExtendedLifetime(sampler) { _ = $0 }
         return (surface, texture)

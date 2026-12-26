@@ -143,6 +143,9 @@ void addDispatch(Builder &b, const KernelRequest &k)
     b.value(uint8_t(k.regionMode));
     b.bytes(k.threads, sizeof k.threads);
     b.bytes(k.memory, sizeof k.memory);
+    // only where one is set: a kernel of no imageblock keeps the store name it had
+    if (k.imageblock[0] || k.imageblock[1])
+        b.bytes(k.imageblock, sizeof k.imageblock);
     b.value(uint32_t(k.textures.size()));
     b.bytes(k.textures.data(), k.textures.size() * sizeof(NmbDirectBoundTexture));
     b.value(uint32_t(k.samplers.size()));

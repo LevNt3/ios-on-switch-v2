@@ -18,8 +18,8 @@ def assumption(name: str) -> int:
 
 
 class ChipFactsTest(unittest.TestCase):
-    def test_the_pack_holds_texs_f16_as_gpu_raw_texs_f16_proved(self):
-        self.assertEqual(packfile.chip_facts(), assumption('AssumeTexsF16'))
+    def test_the_pack_holds_proven_chip_facts(self):
+        self.assertEqual(packfile.chip_facts(), assumption('AssumeTexsF16') | assumption('AssumeRopRounding'))
 
 
 if __name__ == '__main__':

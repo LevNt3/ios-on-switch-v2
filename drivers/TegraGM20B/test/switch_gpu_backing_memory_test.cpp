@@ -472,3 +472,36 @@ TEST_F(BackingMemory, UncompressedSmmuMemoryFixesExtentAndPreventsAliasedGrowth)
 	switch_gpu_backing_release(prefix);
 	switch_gpu_backing_release(b);
 }
+
+TEST_F(BackingMemory, Hint64AlignmentDetectorCountsContiguous64KiBRuns)
+{
+	std::vector<uint64_t> aligned(32);
+	const uint64_t base = (next_page + 0x10000ULL) & ~0xFFFFULL;
+	next_page = base + 64 * 4096ULL;
+	for (uint32_t i = 0; i < 32; ++i)
+		aligned[i] = base + (uint64_t)i * 4096ULL;
+
+	EXPECT_EQ(switch_gpu_backing_hint64_blocks(aligned.data(), 32), 2u);
+	EXPECT_EQ(switch_gpu_backing_hint64_blocks(aligned.data(), 15), 0u);
+	auto *b = switch_gpu_backing_register(aligned.data(), 32, 0, nullptr, nullptr);
+	ASSERT_NE(b, nullptr);
+	EXPECT_TRUE(switch_gpu_backing_is_hint64_aligned(b));
+	switch_gpu_backing_release(b);
+
+	std::vector<uint64_t> misaligned(16);
+	for (uint32_t i = 0; i < 16; ++i)
+		misaligned[i] = base + 4096ULL + (uint64_t)i * 4096ULL;
+	EXPECT_EQ(switch_gpu_backing_hint64_blocks(misaligned.data(), 16), 0u);
+
+	std::vector<uint64_t> split(32);
+	const uint64_t splitBase = (next_page + 0x10000ULL) & ~0xFFFFULL;
+	next_page = splitBase + 64 * 4096ULL;
+	for (uint32_t i = 0; i < 32; ++i)
+		split[i] = splitBase + (uint64_t)i * 4096ULL;
+	std::swap(split[20], split[21]);
+	EXPECT_EQ(switch_gpu_backing_hint64_blocks(split.data(), 32), 1u);
+	auto *bSplit = switch_gpu_backing_register(split.data(), 32, 0, nullptr, nullptr);
+	ASSERT_NE(bSplit, nullptr);
+	EXPECT_FALSE(switch_gpu_backing_is_hint64_aligned(bSplit));
+	switch_gpu_backing_release(bSplit);
+}

@@ -475,6 +475,113 @@ inline std::vector<Occurrence> Occurrences(const std::string &source, std::strin
     return found;
 }
 
+inline std::string StripComments(std::string_view src, bool stripLiterals = false)
+{
+    std::string out(src);
+
+    enum {
+        kCode,
+        kLine,
+        kBlock,
+        kStr,
+        kChr
+    } st = kCode;
+
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char c = out[i];
+        const char next = i + 1 < out.size() ? out[i + 1] : '\0';
+        switch (st) {
+        case kCode:
+            if (c == '/' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kLine;
+            } else if (c == '/' && next == '*') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kBlock;
+            } else if (c == '"') {
+                if (stripLiterals)
+                    out[i] = ' ';
+                st = kStr;
+            } else if (c == '\'') {
+                if (stripLiterals)
+                    out[i] = ' ';
+                st = kChr;
+            }
+            break;
+        case kLine:
+            if (c == '\n')
+                st = kCode;
+            else
+                out[i] = ' ';
+            break;
+        case kBlock:
+            if (c == '*' && next == '/') {
+                out[i] = out[i + 1] = ' ';
+                ++i;
+                st = kCode;
+            } else if (c != '\n') {
+                out[i] = ' ';
+            }
+            break;
+        case kStr:
+        case kChr:
+            if (c == '\\') {
+                if (stripLiterals) {
+                    out[i] = ' ';
+                    if (i + 1 < out.size() && out[i + 1] != '\n')
+                        out[i + 1] = ' ';
+                }
+                ++i;
+            } else if (c == (st == kStr ? '"' : '\'') || c == '\n') {
+                if (stripLiterals && c != '\n')
+                    out[i] = ' ';
+                st = kCode;
+            } else if (stripLiterals) {
+                out[i] = ' ';
+            }
+            break;
+        }
+    }
+    return out;
+}
+
+inline std::string RawBlock(std::string_view src, std::string_view head, bool stripLiterals = false)
+{
+    const std::string clean = StripComments(src, stripLiterals);
+    const size_t pos = clean.find(head);
+    if (pos == std::string::npos)
+        return {};
+    const size_t open = clean.find('{', pos + head.size());
+    if (open == std::string::npos)
+        return {};
+    size_t depth = 0;
+    for (size_t i = open; i < clean.size(); ++i) {
+        if (clean[i] == '{')
+            ++depth;
+        else if (clean[i] == '}' && --depth == 0)
+            return clean.substr(open + 1, i - open - 1);
+    }
+    return {};
+}
+
+inline size_t CountKeyword(std::string_view text, std::string_view kw)
+{
+    size_t count = 0;
+    for (size_t pos = text.find(kw); !kw.empty() && pos != std::string_view::npos;
+         pos = text.find(kw, pos + kw.size())) {
+        const bool leftOk =
+            pos == 0 || (!std::isalnum(static_cast<unsigned char>(text[pos - 1])) && text[pos - 1] != '_');
+        const size_t end = pos + kw.size();
+        const bool rightOk =
+            end >= text.size() || (!std::isalnum(static_cast<unsigned char>(text[end])) && text[end] != '_');
+        if (leftOk && rightOk)
+            ++count;
+    }
+    return count;
+}
+
 }  // namespace switch_ios::test
 
 #endif  // SWITCH_BAZEL_TESTING_SOURCE_TEXT_H

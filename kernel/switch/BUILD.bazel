@@ -12,13 +12,40 @@ exports_files(
     visibility = ["//kernel/tests:__pkg__"],
 )
 
+# Shared ABI headers verified or consumed directly by offline translation tools and host tests.
+exports_files(
+    ["include/switch/a64x.h"],
+    visibility = [
+        "//kernel:__subpackages__",
+        "//translate/arm64e/test:__pkg__",
+    ],
+)
+
+exports_files(
+    ["include/switch/bolt_arena.h"],
+    visibility = [
+        "//drivers/SwitchAOT:__pkg__",
+        "//kernel:__subpackages__",
+        "//translate/arm64e/opt:__pkg__",
+    ],
+)
+
 # The sources and hook headers kernel/tests reads or compiles on the host.
-exports_files(glob([
-    "include/switch/*.h",
-    "*/*.c",
-    "*/*.cpp",
-    "*/*.h",
-]))
+exports_files(
+    glob(
+        [
+            "include/switch/*.h",
+            "*/*.c",
+            "*/*.cpp",
+            "*/*.h",
+            "*/*.S",
+        ],
+        exclude = [
+            "include/switch/a64x.h",
+            "include/switch/bolt_arena.h",
+        ],
+    ),
+)
 
 filegroup(
     name = "srcs",
@@ -27,6 +54,7 @@ filegroup(
             "*/*.c",
             "*/*.cpp",
             "*/*.s",
+            "*/*.S",
         ],
         allow_empty = True,
         exclude = ["include/**"],

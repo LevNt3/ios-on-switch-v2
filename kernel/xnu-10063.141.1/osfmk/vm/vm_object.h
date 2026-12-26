@@ -370,7 +370,9 @@ struct vm_object {
 #endif /* VM_OBJECT_ACCESS_TRACKING */
 
 	uint8_t                 scan_collisions;
-	uint8_t                 __object4_unused_bits[1];
+	uint8_t                 vo_contig_phase:2,
+	                        vo_contig_eligible:1,
+	                        __object4_unused_bits:5;
 	vm_tag_t                wire_tag;
 
 #if CONFIG_PHANTOM_CACHE

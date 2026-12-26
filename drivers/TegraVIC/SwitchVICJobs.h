@@ -8,10 +8,13 @@ constexpr uint32_t kSwitchVICConfigStride = 4096;
 constexpr uint32_t kSwitchVICConfigBytes = SwitchVICQueue::kSlots * kSwitchVICConfigStride;
 
 bool switch_vic_jobs_start(const TegraVICBuffer &configs, uint32_t syncpt, uint32_t completed);
+void switch_vic_jobs_stop();
 // New jobs wait until switch_vic_jobs_resume. drain: once the queued ones are done; else only if none is queued and no
 // cancellation is under way.
 bool switch_vic_jobs_park(bool drain);
+void switch_vic_jobs_unsuspend();
 void switch_vic_jobs_resume(bool ready, uint32_t completed);
+void switch_vic_jobs_drain_completions();
 
 // A stalled job's cancellation (TegraVICCancel.cpp). Stalled: the first failed fence of a stall, on host1x's work loop;
 // new jobs wait from then until the cancellation has renumbered the queue.

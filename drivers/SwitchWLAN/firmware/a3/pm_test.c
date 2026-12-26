@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "channel.h"
 #include "diagnostic.h"
-#include <stddef.h>
+#include "test_support.h"
 
 static uint32_t switch_wlc[512], switch_cfg[256], switch_pub[64], switch_scb[128], switch_private[160];
 static uint32_t switch_pm[40], switch_scan[8], switch_queue[8], switch_info[8], switch_stats[64], switch_table[8];
@@ -17,14 +17,9 @@ volatile uint32_t switch_pm_test_results[35], switch_pm_test_done, switch_pm_tes
 extern int switch_pm_test_prepare(void *context);
 extern void switch_pm_test_status(void *wlc, void *cfg, void *packet, void *status);
 
-#define SWITCH_REQUIRE(condition) do { if (!(condition)) return __LINE__; } while (0)
+#define switch_zero switch_test_zero
 
-static void switch_zero(void *memory, size_t bytes)
-{
-    uint8_t *out = memory;
-    for (size_t index = 0; index < bytes; ++index)
-        out[index] = 0;
-}
+SWITCH_A3_DEFINE_SINGLE_HEAP(128)
 
 static void switch_pointer(void *memory, size_t offset, const void *value)
 {
@@ -55,9 +50,18 @@ void *switch_pm_test_copy(void *destination, const void *source, size_t bytes)
     return destination;
 }
 
-uint32_t switch_pm_test_zero(void) { return 0; }
-uint32_t switch_pm_test_one(void) { return 1; }
-void switch_pm_test_noop(void) {}
+uint32_t switch_pm_test_zero(void)
+{
+    return 0;
+}
+
+uint32_t switch_pm_test_one(void)
+{
+    return 1;
+}
+
+void switch_pm_test_noop(void)
+{}
 
 void *switch_pm_test_scb(void *wlc, void *cfg, const uint8_t *address)
 {
@@ -204,7 +208,8 @@ static int switch_reset(uint32_t variant)
     switch_zero(switch_table, sizeof switch_table);
     switch_zero(&switch_a3_diagnostic, sizeof switch_a3_diagnostic);
     switch_variant = variant;
-    switch_allocations = switch_enqueues = switch_frees = switch_timers = switch_pm2 = switch_suspend = switch_fault = 0;
+    switch_allocations = switch_enqueues = switch_frees = switch_timers = switch_pm2 = switch_suspend = switch_fault =
+        0;
     switch_now = 1000;
     switch_pointer(switch_wlc, 0, switch_pub);
     switch_pointer(switch_wlc, 4, switch_wlc);
@@ -239,12 +244,18 @@ static int switch_reset(uint32_t variant)
     switch_pointer(switch_private, 0x1f8, switch_private);
     switch_byte(switch_private, 0x240, 3);
     switch_binding = (struct switch_a3_channel_binding){
-        .wlc = switch_wlc, .bsscfg = switch_cfg,
-        .completion = 0x10001, .entered = 0x10021,
+        .wlc = switch_wlc,
+        .bsscfg = switch_cfg,
+        .completion = 0x10001,
+        .entered = 0x10021,
         .completion_context = (void *)(uintptr_t)(variant + 1),
         .entered_context = (void *)(uintptr_t)(variant + 1),
-        .expiry_tsf = 5000, .session = 7, .clock_epoch = 8, .generation = 9,
-        .home_chanspec = 0x1006, .target_chanspec = 0xd02c,
+        .expiry_tsf = 5000,
+        .session = 7,
+        .clock_epoch = 8,
+        .generation = 9,
+        .home_chanspec = 0x1006,
+        .target_chanspec = 0xd02c,
     };
     if (switch_a3_channel_claim(&switch_binding))
         return __LINE__;
@@ -297,8 +308,8 @@ static uint32_t switch_case(uint32_t variant)
     if (variant == 4 || variant == 5 || variant == 6 || variant == 31) {
         SWITCH_REQUIRE(!switch_a3_channel_may_leave(switch_wlc, 0xd02c));
         SWITCH_REQUIRE(switch_a3_diagnostic.pm_failed == 1);
-        SWITCH_REQUIRE(switch_a3_diagnostic.pm_reason == (variant == 5 ?
-                           SWITCH_A3_PM_SUBMIT_REFUSED : SWITCH_A3_PM_NO_PACKET));
+        SWITCH_REQUIRE(switch_a3_diagnostic.pm_reason ==
+                       (variant == 5 ? SWITCH_A3_PM_SUBMIT_REFUSED : SWITCH_A3_PM_NO_PACKET));
         SWITCH_REQUIRE(switch_a3_diagnostic.pm_status == SWITCH_A3_PM_STATUS_UNAVAILABLE);
         SWITCH_REQUIRE(!switch_a3_channel_pm_capture(switch_wlc, switch_packet, switch_scb));
         if (variant != 31)
@@ -336,15 +347,20 @@ static uint32_t switch_case(uint32_t variant)
     if (variant == 11) {
         switch_complete(0xc2, switch_packet);
         SWITCH_REQUIRE(!switch_a3_diagnostic.pm_acks);
-        SWITCH_REQUIRE(switch_a3_diagnostic.pm_reason == SWITCH_A3_PM_PENDING && switch_a3_diagnostic.pm_status == 0xc2);
+        SWITCH_REQUIRE(switch_a3_diagnostic.pm_reason == SWITCH_A3_PM_PENDING &&
+                       switch_a3_diagnostic.pm_status == 0xc2);
     }
     if (variant == 12) {
         switch_complete(0x82, switch_scb);
         SWITCH_REQUIRE(!switch_a3_diagnostic.pm_acks);
     }
     if (variant != 3)
-        switch_complete(variant == 7 ? 2 : variant == 8 ? 0x80 : variant == 9 ? 0 : variant == 10 ? 0x14 : 0x82,
-                         switch_packet);
+        switch_complete(variant == 7    ? 2
+                        : variant == 8  ? 0x80
+                        : variant == 9  ? 0
+                        : variant == 10 ? 0x14
+                                        : 0x82,
+                        switch_packet);
     if (variant >= 7 && variant <= 10) {
         SWITCH_REQUIRE(!switch_a3_channel_may_leave(switch_wlc, 0xd02c));
         SWITCH_REQUIRE(!switch_a3_diagnostic.pm_acks && switch_a3_diagnostic.pm_failed == 1);
@@ -425,6 +441,30 @@ static uint32_t switch_original_case(uint32_t asleep)
     return 0;
 }
 
+static uint32_t switch_pm_fast_path_case(void)
+{
+    SWITCH_REQUIRE(!switch_reset(0));
+    switch_byte(switch_pm, 8, 1);
+    switch_byte(switch_pm, 11, 1);
+    switch_short(switch_scan, 4, 0x800);
+    const int waiting = switch_pm_test_prepare(switch_private);
+    switch_short(switch_scan, 4, *(uint16_t *)((uint8_t *)switch_scan + 4) & ~0x800u);
+    SWITCH_REQUIRE(!waiting && !switch_fault && !switch_allocations && !switch_enqueues);
+    SWITCH_REQUIRE(!switch_a3_diagnostic.pm_requests && switch_a3_diagnostic.pm_acks == 1);
+    SWITCH_REQUIRE(switch_a3_channel_may_leave(switch_wlc, 0xd02c));
+
+    SWITCH_REQUIRE(!switch_reset(0));
+    switch_byte(switch_pm, 8, 1);
+    switch_byte(switch_pm, 11, 1);
+    switch_byte(switch_pm, 108, 2);
+    switch_short(switch_scan, 4, 0x800);
+    const int waiting_retry = switch_pm_test_prepare(switch_private);
+    switch_short(switch_scan, 4, *(uint16_t *)((uint8_t *)switch_scan + 4) & ~0x800u);
+    SWITCH_REQUIRE(waiting_retry >= 0 && !switch_fault && switch_allocations == 1 && switch_enqueues == 1);
+    SWITCH_REQUIRE(switch_a3_diagnostic.pm_requests == 1 && !switch_a3_diagnostic.pm_acks);
+    return 0;
+}
+
 void switch_pm_test_run(void)
 {
     if (switch_pm_test_original) {
@@ -433,6 +473,8 @@ void switch_pm_test_run(void)
     } else {
         for (uint32_t variant = 0; variant < 35; ++variant)
             switch_pm_test_results[variant] = switch_case(variant);
+        if (!switch_pm_test_results[34])
+            switch_pm_test_results[34] = switch_pm_fast_path_case();
     }
     switch_pm_test_done = 0x53574133;
 }

@@ -80,6 +80,7 @@ typedef struct NmbDirectWrite {
     uint32_t format;  // a fragment texture's: the MTLPixelFormat of the texture the probe bound at its slot, 0 for none
     uint32_t
         compare;  // 1: a sampler slot the state samples by comparison (m2v's compare-enabled VkSampler for this use)
+    uint32_t rawUnorm;  // 1: an sRGB texture read through its linear UNORM raw view (m2v RawTexture / sampler.raw)
 } NmbDirectWrite;
 
 // A sampler's state as vk_sampler_state_init makes it of the VkSamplerCreateInfo metal2vulkan creates (Vulkan values;
@@ -151,8 +152,10 @@ typedef struct NmbDirectDraw {
     // amplification), the push words + 1 of m2v's AmplificationId and AmplificationCount (0: none)
     uint32_t amplificationMax, amplificationIdWord, amplificationCountWord;
     // and of its AmplificationLayerOffset and AmplificationViewportOffset (it is compiled for a layered pass whose
-    // mappings offset the viewport), which each amplification writes
+    // mappings offset the viewport), which each amplification writes; amplificationInstanced is 1 when the shader
+    // derives amplification_id from InstanceIndex and reads uvec2 offset arrays in a single instanced draw
     uint32_t amplificationLayerWord, amplificationViewportWord;
+    uint32_t amplificationInstanced;
     // push words + 1 of m2v's RenderTargetArrayLength (a vertex function that chooses its slice: compiled for a layered
     // pass; 0xFF where the translation has no layered form of the state, compiled for one layer) and ViewportCount (one
     // that chooses its viewport), which each draw writes
@@ -270,6 +273,7 @@ typedef struct NmbDirectDispatch {
     const NmbDirectBoundSampler *samplers;
     uint32_t samplerCount;
     uint32_t regionMode;
+    uint32_t imageblock[2];  // the encoder's setImageblockWidth:height:, 0 by 0: never set
 } NmbDirectDispatch;
 
 typedef struct NmbDirectKernelWrite {
@@ -277,6 +281,7 @@ typedef struct NmbDirectKernelWrite {
     uint32_t viewFormat;  // a texture's view: its VkFormat, its VkComponentSwizzles with the texture's own composed in
     uint32_t components[4];  //   (identity where the function swizzles itself), 0: no view
     uint32_t plane;          // 1: the view of a two-plane RGB10A8_2P_XR10 texture's alpha plane (R8_UINT) at its slot
+    uint32_t level;          // a view of one level of the texture alone: that level + 1; 0: of every level
     uint64_t sampler;  // a sampler made for the write (VkSampler on the kernel's device, live during the call), 0: none
     NmbDirectSamplerState samplerState;  // that sampler's state
     bool hasSampler;                     // the write takes a sampler (its state; offline, with no VkSampler)

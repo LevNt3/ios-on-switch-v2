@@ -34,9 +34,9 @@ NmbOfflineLibrary *libraryHandle(id<MTLLibrary> library);
 bool kernelMade(MTLComputePipelineDescriptor *descriptor, std::string &why);
 
 // The answers the runtime's compute prepare gives `descriptor`'s state (of GM20BOfflineDevice's functions): its
-// maxTotalThreadsPerThreadgroup, threadExecutionWidth and staticThreadgroupMemoryLength (pack.h PackComputeFacts).
+// maxTotalThreadsPerThreadgroup, threadExecutionWidth, staticThreadgroupMemoryLength and flags (pack.h PackComputeFacts).
 // False with `why`.
-bool kernelFacts(MTLComputePipelineDescriptor *descriptor, uint32_t facts[3], std::string &why);
+bool kernelFacts(MTLComputePipelineDescriptor *descriptor, uint32_t facts[4], std::string &why);
 
 // `d`'s descriptor as the bridge's offline exports take it, `linked` holding the handles it points into; false: a function
 // of another device, or what the frontend does not represent

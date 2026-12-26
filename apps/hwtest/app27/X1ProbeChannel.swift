@@ -139,6 +139,16 @@ struct ProbeLedger {
         }.count
     }
 
+    func cellSummary(_ arm: String) -> String {
+        cells.compactMap { cell in
+            tallies[cell]?[arm].map { "\(cell):\($0.trials):\($0.mismatchedTrials)" }
+        }.joined(separator: ",")
+    }
+
+    func totalMismatched(_ arm: String) -> Int {
+        cells.compactMap { tallies[$0]?[arm]?.mismatchedTrials }.reduce(0, +)
+    }
+
     /// The fields for relaxed arms `relaxed` against the unguarded arm `none`, prefixed by each arm's name; the verdict
     /// is the first relaxed arm's (the planner's form).
     func finding(relaxed: [String], none: String?, control: String, takenKey: String, rule: String) -> ProbeFinding {

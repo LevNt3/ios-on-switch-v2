@@ -19,12 +19,12 @@ enum ClientErrors {
     }
 
     static func pass(_ t: MTLTexture, resolve: MTLTexture? = nil) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = t
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        pass.colorAttachments[0].resolveTexture = resolve
-        pass.colorAttachments[0].storeAction = resolve == nil ? .store : .multisampleResolve
+        let pass = GPU.pass(
+            t,
+            store: resolve == nil ? .store : .multisampleResolve,
+            clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
+            resolve: resolve
+        )
         return pass
     }
 

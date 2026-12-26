@@ -20,26 +20,11 @@ _Static_assert(sizeof(nvdec_mpeg2_pic_s) <= TEGRA_NVDEC_MAX_SETUP, "MPEG-2 setup
 extern "C" {
 #endif
 
-static inline bool tegra_nvdec_zero(const void *bytes, size_t size)
-{
-    const uint8_t *p = (const uint8_t *)bytes;
-    for (size_t i = 0; i < size; i++) {
-        if (p[i])
-            return false;
-    }
-    return true;
-}
-
 static inline const char *tegra_nvdec_check_mpeg4(const TegraNVDECSubmit *s, const uint64_t *avail)
 {
     enum {
-        LUMA = NVC5B0_SET_PICTURE_LUMA_OFFSET0,
-        CHROMA = NVC5B0_SET_PICTURE_CHROMA_OFFSET0,
-        SLOTS = 3
-    };
-
-    enum {
-        BITS,
+        SLOTS = 3,
+        BITS = 0,
         STATUS,
         COLOC,
         HISTORY,
@@ -47,65 +32,18 @@ static inline const char *tegra_nvdec_check_mpeg4(const TegraNVDECSubmit *s, con
         BUFFERS
     };
 
+    static const uint16_t methods[BUFFERS] = {
+        NVC5B0_SET_IN_BUF_BASE_OFFSET, NVC5B0_SET_NVDEC_STATUS_OFFSET,    NVC5B0_SET_COLOC_DATA_OFFSET,
+        NVC5B0_SET_HISTORY_OFFSET,     NVC5B0_SET_PIC_SCRATCH_BUF_OFFSET,
+    };
     if (s->setup_bytes != sizeof(nvdec_mpeg4_pic_s))
         return "setup size";
     uint64_t buf[BUFFERS] = {0};
     uint64_t luma[SLOTS] = {0};
     uint64_t chroma[SLOTS] = {0};
-    uint32_t seen = 0;
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const TegraNVDECEntry *e = &s->entries[i];
-        const uint16_t m = e->method;
-        if (e->kind == TEGRA_NVDEC_ENTRY_VALUE) {
-            const char *why = tegra_nvdec_check_value(s, i, &seen);
-            if (why)
-                return why;
-            continue;
-        }
-        if (e->kind != TEGRA_NVDEC_ENTRY_RELOC)
-            return "entry kind";
-        if (e->offset & 0xff)
-            return "relocation alignment";
-        uint64_t *slot = NULL;  // NOLINT(modernize-use-nullptr): C too (avd_host.c)
-        switch (m) {
-        case NVC5B0_SET_IN_BUF_BASE_OFFSET:
-            slot = &buf[BITS];
-            break;
-        case NVC5B0_SET_NVDEC_STATUS_OFFSET:
-            slot = &buf[STATUS];
-            break;
-        case NVC5B0_SET_COLOC_DATA_OFFSET:
-            slot = &buf[COLOC];
-            break;
-        case NVC5B0_SET_HISTORY_OFFSET:
-            slot = &buf[HISTORY];
-            break;
-        case NVC5B0_SET_PIC_SCRATCH_BUF_OFFSET:
-            slot = &buf[SCRATCH];
-            break;
-        default:
-            if (m >= LUMA && m < LUMA + 4 * SLOTS && !(m & 3)) {
-                slot = &luma[(m - LUMA) / 4];
-            } else if (m >= CHROMA && m < CHROMA + 4 * SLOTS && !(m & 3)) {
-                slot = &chroma[(m - CHROMA) / 4];
-            } else {
-                return "relocated method";
-            }
-        }
-        if (*slot)
-            return "repeated relocation";
-        *slot = avail[i] ? avail[i] : 1;  // a relocation exactly at a buffer's end still counts as present
-    }
-    if ((seen & 0x13) != 0x13)
-        return "missing application id, control params or execute";
-    for (uint32_t i = 0; i < BUFFERS; i++) {  // NOLINT(modernize-loop-convert): C too
-        if (!buf[i])
-            return "missing relocation";
-    }
-    for (uint32_t i = 0; i < SLOTS; i++) {
-        if (!luma[i] || !chroma[i])
-            return "missing relocation";
-    }
+    const char *why = tegra_nvdec_check_entries(s, avail, methods, BUFFERS, BUFFERS, buf, luma, chroma, SLOTS);
+    if (why)
+        return why;
 
     const nvdec_mpeg4_pic_s *p = (const nvdec_mpeg4_pic_s *)s->setup;
     if (!tegra_nvdec_zero(&p->encryption_params, sizeof(p->encryption_params)))
@@ -156,71 +94,26 @@ static inline const char *tegra_nvdec_check_mpeg4(const TegraNVDECSubmit *s, con
 static inline const char *tegra_nvdec_check_mpeg2(const TegraNVDECSubmit *s, const uint64_t *avail)
 {
     enum {
-        LUMA = NVC5B0_SET_PICTURE_LUMA_OFFSET0,
-        CHROMA = NVC5B0_SET_PICTURE_CHROMA_OFFSET0,
-        SLOTS = 3
-    };
-
-    enum {
-        BITS,
+        SLOTS = 3,
+        BITS = 0,
         SLICES,
         STATUS,
         BUFFERS
     };
 
+    static const uint16_t methods[BUFFERS] = {
+        NVC5B0_SET_IN_BUF_BASE_OFFSET,
+        NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET,
+        NVC5B0_SET_NVDEC_STATUS_OFFSET,
+    };
     if (s->setup_bytes != sizeof(nvdec_mpeg2_pic_s))
         return "setup size";
     uint64_t buf[BUFFERS] = {0};
     uint64_t luma[SLOTS] = {0};
     uint64_t chroma[SLOTS] = {0};
-    uint32_t seen = 0;
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const TegraNVDECEntry *e = &s->entries[i];
-        const uint16_t m = e->method;
-        if (e->kind == TEGRA_NVDEC_ENTRY_VALUE) {
-            const char *why = tegra_nvdec_check_value(s, i, &seen);
-            if (why)
-                return why;
-            continue;
-        }
-        if (e->kind != TEGRA_NVDEC_ENTRY_RELOC)
-            return "entry kind";
-        if (e->offset & 0xff)
-            return "relocation alignment";
-        uint64_t *slot = NULL;  // NOLINT(modernize-use-nullptr): C too (avd_host.c)
-        switch (m) {
-        case NVC5B0_SET_IN_BUF_BASE_OFFSET:
-            slot = &buf[BITS];
-            break;
-        case NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET:
-            slot = &buf[SLICES];
-            break;
-        case NVC5B0_SET_NVDEC_STATUS_OFFSET:
-            slot = &buf[STATUS];
-            break;
-        default:
-            if (m >= LUMA && m < LUMA + 4 * SLOTS && !(m & 3)) {
-                slot = &luma[(m - LUMA) / 4];
-            } else if (m >= CHROMA && m < CHROMA + 4 * SLOTS && !(m & 3)) {
-                slot = &chroma[(m - CHROMA) / 4];
-            } else {
-                return "relocated method";
-            }
-        }
-        if (*slot)
-            return "repeated relocation";
-        *slot = avail[i] ? avail[i] : 1;  // a relocation exactly at a buffer's end still counts as present
-    }
-    if ((seen & 0x13) != 0x13)
-        return "missing application id, control params or execute";
-    for (uint32_t i = 0; i < BUFFERS; i++) {  // NOLINT(modernize-loop-convert): C too
-        if (!buf[i])
-            return "missing relocation";
-    }
-    for (uint32_t i = 0; i < SLOTS; i++) {
-        if (!luma[i] || !chroma[i])
-            return "missing relocation";
-    }
+    const char *why = tegra_nvdec_check_entries(s, avail, methods, BUFFERS, BUFFERS, buf, luma, chroma, SLOTS);
+    if (why)
+        return why;
 
     const nvdec_mpeg2_pic_s *p = (const nvdec_mpeg2_pic_s *)s->setup;
     if (!tegra_nvdec_zero(&p->encryption_params, sizeof(p->encryption_params)) ||

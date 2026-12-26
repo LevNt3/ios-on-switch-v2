@@ -96,11 +96,7 @@ struct NativeInterpolantsTest: NativeObjectTest {
         let target = try gpu.texture(.rgba32Float, Self.size, Self.size)
         work.objects += [pipeline, target]
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             e.setRenderPipelineState(pipeline)
             e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             e.endEncoding()

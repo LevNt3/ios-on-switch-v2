@@ -41,15 +41,15 @@ struct PlanarConstexprTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let surface = try Self.surface()
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: Self.rgb8_444_2P, width: Self.width, height: Self.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            Self.rgb8_444_2P,
+            Self.width,
+            Self.height,
+            usage: .shaderRead,
+            storage: .shared
         )
-        descriptor.usage = .shaderRead
-        descriptor.storageMode = .shared
         guard
             let image = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0
@@ -64,16 +64,10 @@ struct PlanarConstexprTest: HWTest {
         }
         let path = try await gpu.run { commands in
             for (state, target) in zip(states, targets) {
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 encoder.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentTexture(image, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder)
                 encoder.endEncoding()
             }
         }.path

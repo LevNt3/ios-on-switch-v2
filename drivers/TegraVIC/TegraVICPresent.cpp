@@ -7,6 +7,7 @@
 #include "SwitchVICPicturePlan.h"
 #include "SwitchVICMapping.h"
 #include "SwitchVICJobs.h"
+#include "SwitchVICSlotPool.h"
 #include "SwitchVICSurfaceAccess.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 
@@ -26,6 +27,8 @@ struct Present {
     TegraVICJob job = {};
 };
 
+SwitchVICSlotPool<Present, 16> gPresentPool;
+
 void release(Present *work)
 {
     if (__atomic_sub_fetch(&work->references, 1, __ATOMIC_ACQ_REL))
@@ -37,7 +40,7 @@ void release(Present *work)
         switch_gpu_backing_release(work->destination);
     switch_vic_surface_release_access(&work->access);
     tegra_vic_surface_release(&work->surface);
-    IODelete(work, Present, 1);
+    gPresentPool.release(work);
 }
 
 void completed(void *context, int status)
@@ -178,7 +181,7 @@ static int present(const TegraVICPicture *picture, task_t task, switch_gpu_cpu_l
         *why = "VIC is not published";
         return -19;
     }
-    auto *work = IONewZero(Present, 1);
+    auto *work = gPresentPool.acquire();
     if (!work)
         return -12;
     work->references = 1;

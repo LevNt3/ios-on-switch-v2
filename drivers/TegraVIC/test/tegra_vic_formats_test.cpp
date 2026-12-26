@@ -108,6 +108,8 @@ TEST(VicFormats, EveryRowDescribesItsMemory)
         uint32_t fourcc;
         int vic, planes, kind, bpe0, bpe1, subX, subY, packed;
     } rows[] = {
+        {TEGRA_VIC_FOURCC('A', 'R', 'G', 'B'), TEGRA_VIC_T_B8G8R8A8, 1, TEGRA_VIC_KIND_RGB, 4, 0, 0, 0, 0},
+        {TEGRA_VIC_FOURCC('A', 'B', 'G', 'R'), TEGRA_VIC_T_R8G8B8A8, 1, TEGRA_VIC_KIND_RGB, 4, 0, 0, 0, 0},
         {TEGRA_VIC_FOURCC('L', '0', '0', '8'), TEGRA_VIC_T_L8, 1, TEGRA_VIC_KIND_RGB, 1, 0, 0, 0, 0},
         {TEGRA_VIC_FOURCC('L', '5', '6', '5'), TEGRA_VIC_T_R5G6B5, 1, TEGRA_VIC_KIND_RGB, 2, 0, 0, 0, 0},
         {TEGRA_VIC_FOURCC('l', '1', '0', 'r'), TEGRA_VIC_T_A2R10G10B10, 1, TEGRA_VIC_KIND_RGB, 4, 0, 0, 0, 0},

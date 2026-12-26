@@ -3,18 +3,18 @@
 #
 #   bazel build //:boot          -> bazel-bin/boot/ios/   (the CMake flow's out/boot/ios)
 #
-# Boot-args (COMMAND_LINE) live in tools/package/boot_args.py; the ADT edits, USB_HOST and DISPLAY_GAMUT in
+# Boot-args (COMMAND_LINE) live in boot/defs.bzl; the ADT edits, USB_HOST and DISPLAY_GAMUT in
 # tools/package/adt_edit.py; the steps and what each reads in boot/defs.bzl.
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "bool_setting")
+load("@bazel_skylib//rules:run_binary.bzl", "run_binary")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//kernel/rules:inputs.bzl", "tool_output")
 load(":defs.bzl", "define_boot_packages")
 load(":hwtest_package_test.bzl", "hwtest_package_tests")
-load(":overlay.bzl", "BOOTSTRAP_DEVELOPMENT_PACKAGES", "BOOTSTRAP_PACKAGES", "OVERLAY_BINARIES")
+load(":overlay.bzl", "BOOTSTRAP_DEVELOPMENT_PACKAGES", "BOOTSTRAP_PACKAGES", "FAIRPLAY_ANDROID_BINARIES", "FAIRPLAY_CACHE", "OVERLAY_BINARIES")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -93,16 +93,14 @@ filegroup(
 
 # The board ADT, generated, with its random seed pinned: the CMake flow's 64 bytes (passes/native-root-memory-v1/
 # full-ram.adt), then 192 more for xnu-12377's 256 (boot/loader/seed.h).
-tool_output(
+run_binary(
     name = "adt",
     outs = ["full-ram.adt"],
     args = [
         "41d4ed8aee6621528a6a355e703603425eef27f7a8df3c8f3cf4460c943df40e4c8b6d7631620a39969418a79e0cb0817cd0d525a13134285ee356ac8871a940bf7c5ca763a3b3b59a6396a4a5a1a65eb6be4e7192b809aa9472e695a17d5e6492afe92ba9f0d4c9d9831c3c7e4de329dc1d45cc8860982c20d89f67a6bc9863f4d1e123b269c92f815d8dc4c3cd4465fd94347865f56697cabaace0f626ee9eff9073be0c618df269f828ab451859f0812764250cb8cfcf352750e55b3b673a72be976026a8d60fb7182acd76062b23e21bd37f0bbe69e432da1b811cb23fc49a56466fb359c24c2d1cc5bcd9c0fc9c93d1f8f00bac4d25095a25181dde4696",
-        "{out}",
+        "$(location full-ram.adt)",
     ],
-    binary = "//tools/package:adt",
-    message = "Generating the native OLED ADT",
-    xcode = False,
+    tool = "//tools/package:adt",
 )
 
 # hekate passes every key to U-Boot's environment too. bootwait=0: no wait on hekate's logo when launched from Nyx.
@@ -178,12 +176,15 @@ define_boot_packages(
         ":loader/seed.h",
         ":loader/stage.h",
         ":loader/stamps.h",
-        ":storage/sd_reference.h",
+        "//kits/SwitchCRC:SwitchCRC.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
+        "//kits/SwitchFont:SwitchFont5x7.h",
+        "//kits/SwitchSDRef:sd_reference.h",
     ],
     loader_include_markers = [
         ":loader/stage.h",
         ":handoff/record.h",
-        ":storage/sd_reference.h",
+        "//kits/SwitchSDRef:sd_reference.h",
     ],
     # The cacheable-copy root-boot loader, in link order.
     loader_srcs = [
@@ -196,7 +197,7 @@ define_boot_packages(
         ":loader/emc.c",
         ":loader/seed.c",
         ":loader/boot_args.c",
-        ":storage/sd_reference.c",
+        "//kits/SwitchSDRef:sd_reference.c",
     ],
     # The sources that include the window's layout.h or runs.h: only these recompile when the kernel changes.
     loader_window_srcs = [
@@ -207,7 +208,11 @@ define_boot_packages(
     ],
     lz4 = select({
         "//install:from_release": "@switch_release//:lz4",
-        "//conditions:default": "//tools:lz4",
+        "//conditions:default": None,
+    }),
+    lz4_shard = select({
+        "//install:from_release": None,
+        "//conditions:default": "//tools/package:lz4_shard",
     }),
     # The overlay's Mach-Os (the trust module hashes those the manifest trusts) and its other files, each by the
     # source tree/overlay/manifest.json names it by.
@@ -216,7 +221,13 @@ define_boot_packages(
         "//conditions:default": OVERLAY_BINARIES,
     }) | {
         "//drivers/SwitchInstallPolicy:installd": "build/switch-apps/installd",
-    } | select({
+    } | FAIRPLAY_ANDROID_BINARIES | select({
+        "//ipsw:24B119": {
+            "//drivers/SwitchAOT:switch-aotd": "build/switch-aot/switch-aotd",
+            "//drivers/TegraGM20BMetal/compute_offload:libSwitchAMX": "build/switch-gpu/libSwitchAMX.dylib",
+        },
+        "//conditions:default": {},
+    }) | select({
         ":local_debug": {
             "//drivers/TegraGM20BMetal:fetchform": "build/switch-gpu/fetchform",
         },
@@ -236,7 +247,7 @@ define_boot_packages(
     }),
     overlay_data = {
         "//boot/logo:apple-logo~ipad.png": "build/progressui/apple-logo~ipad.png",
-    } | select({
+    } | FAIRPLAY_CACHE | select({
         "//install:from_release": {
             "@switch_release//:bootstrap/packages/" + package + ".deb": source
             for package, source in BOOTSTRAP_PACKAGES.items()
@@ -276,10 +287,6 @@ define_boot_packages(
     }),
     static_trust = "//ipsw:static_trust",
     system_trust = "//ipsw:system_cryptex_trust",
-    xcode_env = select({
-        "//install:from_release": None,
-        "//conditions:default": "@xcode//:xcode.env",
-    }),
     xcode_identity = select({
         "//install:from_release": None,
         "//conditions:default": "@xcode//:identity",
@@ -287,7 +294,7 @@ define_boot_packages(
 )
 
 # The loader and the window constants it was compiled for (constants.json: layout.h's and runs.h's), which the release
-# ships (//install:release_inputs) though they were made from the IPSW's kernelcache: release/ipsw_free.bzl DECLASSIFIED.
+# ships (//release:image_inputs) though they were made from the IPSW's kernelcache: release/ipsw_free.bzl DECLASSIFIED.
 filegroup(
     name = "loader",
     srcs = [":package"],

@@ -11,6 +11,8 @@
 	</array>
 	<key>UserName</key>
 	<string>mobile</string>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
 	<key>MachServices</key>
 	<dict>
 		<key>com.brunostjohn.switch.bootstrap-apps</key>

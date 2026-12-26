@@ -126,5 +126,122 @@ static inline Texel astcTexel(Words4 b, int blockW, int blockH, int x, int y, in
                    channelOf(e.e0.a, e.e1.a, ccs == 3 ? w1 : w0, e.mode, true, form));
 }
 
+#ifdef __METAL_VERSION__
+#define GM20B_DECODE_THREAD thread
+#else
+#define GM20B_DECODE_THREAD
+#endif
+
+struct AstcBlock {
+    bool uniform;
+    Texel solid;
+    int gridW, gridH, partitions, seed, planes, ccs, ds, dt;
+    bool small;
+    Endpoints ep[4];
+    uint8_t weights[64];
+};
+
+static inline AstcBlock astcPrepareBlock(Words4 b, int blockW, int blockH, int form)
+{
+    AstcBlock out = {};
+    const AstcMode m = astcMode(b, blockW, blockH);
+    if (m.voidExtent) {
+        out.uniform = true;
+        out.solid = astcVoidExtent(b, form);
+        return out;
+    }
+    const Quant wq = weightQuant(m.weightRange);
+    const int planes = m.dual ? 2 : 1, weights = m.gridW * m.gridH * planes, weightBits = iseBits(wq, weights);
+    if (m.error || reservedQuant(wq) || weights > 64 || weightBits < 24 || weightBits > 96) {
+        out.uniform = true;
+        out.solid = astcError(form);
+        return out;
+    }
+    const bool shared = (m.cem & 3) == 0;
+    const int extraCem = m.partitions > 1 && !shared ? 3 * m.partitions - 4 : 0;
+    const int pairs = m.partitions == 1 ? (m.cem >> 2) + 1
+                      : shared
+                          ? ((m.cem >> 4) + 1) * m.partitions
+                          : (m.cem & 3) * m.partitions + popcount32(uint32_t(m.cem >> 2) & ((1u << m.partitions) - 1u));
+    const int available = maxInt(128 - m.configBits - weightBits, 0);
+    const Quant eq = endpointQuant(2 * pairs, available);
+    if (pairs > 9 || reservedQuant(eq)) {
+        out.uniform = true;
+        out.solid = astcError(form);
+        return out;
+    }
+    const Words4 ends = lowBits(b, m.primaryBits + iseBits(eq, 2 * pairs));
+    const int allCem =
+        m.partitions > 1 && !shared ? int(field(b, 128 - weightBits - extraCem, extraCem)) << 4 | (m.cem >> 2) : 0;
+    for (int part = 0; part < m.partitions; part++) {
+        int cem = m.cem, base = 0;
+        if (m.partitions > 1) {
+            if (shared) {
+                cem >>= 2;
+                base = 2 * ((cem >> 2) + 1) * part;
+            } else {
+                base = 2 * ((m.cem & 3) * part + popcount32(uint32_t(m.cem >> 2) & ((1u << part) - 1u)));
+                cem = 4 * ((m.cem & 3) - 1 + ((allCem >> part) & 1)) + ((allCem >> (m.partitions + 2 * part)) & 3);
+            }
+        }
+        const int count = 2 * ((cem >> 2) + 1);
+        int v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < 8; i++)
+            if (i < count)
+                v[i] = unquantizeEndpoint(iseValue(ends, m.primaryBits, base + i, eq), eq);
+        const Values8 values = {v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]};
+        out.ep[part] = endpointsOfMode(cem, values);
+    }
+    if (m.partitions == 1 && form != kAstcHalf && out.ep[0].mode != kModeLdr) {
+        out.uniform = true;
+        out.solid = astcError(form);
+        return out;
+    }
+    const Words4 reversed = reversedLow(b, weightBits);
+    for (int i = 0; i < weights; i++)
+        out.weights[i] = uint8_t(unquantizeWeight(iseValue(reversed, 0, i, wq), wq));
+    out.gridW = m.gridW;
+    out.gridH = m.gridH;
+    out.partitions = m.partitions;
+    out.seed = m.seed;
+    out.planes = planes;
+    out.ccs = m.dual ? int(field(b, 126 - weightBits - extraCem, 2)) : -1;
+    out.ds = (1024 + blockW / 2) / (blockW - 1);
+    out.dt = (1024 + blockH / 2) / (blockH - 1);
+    out.small = blockW * blockH < 31;
+    return out;
+}
+
+static inline int astcBlockWeight(GM20B_DECODE_THREAD const AstcBlock &blk, int x, int y, int plane)
+{
+    const int gs = (blk.ds * x * (blk.gridW - 1) + 32) >> 6, gt = (blk.dt * y * (blk.gridH - 1) + 32) >> 6;
+    const int js = gs >> 4, jt = gt >> 4, fs = gs & 15, ft = gt & 15;
+    const int v0 = js + jt * blk.gridW;
+    const int p00 = blk.weights[v0 * blk.planes + plane];
+    const int p01 = fs ? blk.weights[(v0 + 1) * blk.planes + plane] : p00;
+    const int p10 = ft ? blk.weights[(v0 + blk.gridW) * blk.planes + plane] : p00;
+    const int p11 = fs && ft ? blk.weights[(v0 + blk.gridW + 1) * blk.planes + plane] : (fs ? p01 : p10);
+    const int w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11, w00 = 16 - fs - ft + w11;
+    return (p00 * w00 + p01 * w01 + p10 * w10 + p11 * w11 + 8) >> 4;
+}
+
+static inline Texel astcBlockTexel(GM20B_DECODE_THREAD const AstcBlock &blk, int x, int y, int form)
+{
+    if (blk.uniform)
+        return blk.solid;
+    const int part = blk.partitions == 1 ? 0 : astcPartition(blk.seed, x, y, blk.partitions, blk.small);
+    const Endpoints e = blk.ep[part];
+    if (form != kAstcHalf && e.mode != kModeLdr)
+        return astcError(form);
+    const int w0 = astcBlockWeight(blk, x, y, 0);
+    const int w1 = blk.planes > 1 ? astcBlockWeight(blk, x, y, 1) : w0;
+    return texelOf(channelOf(e.e0.r, e.e1.r, blk.ccs == 0 ? w1 : w0, e.mode, false, form),
+                   channelOf(e.e0.g, e.e1.g, blk.ccs == 1 ? w1 : w0, e.mode, false, form),
+                   channelOf(e.e0.b, e.e1.b, blk.ccs == 2 ? w1 : w0, e.mode, false, form),
+                   channelOf(e.e0.a, e.e1.a, blk.ccs == 3 ? w1 : w0, e.mode, true, form));
+}
+
+#undef GM20B_DECODE_THREAD
+
 }  // namespace decode
 }  // namespace gm20b

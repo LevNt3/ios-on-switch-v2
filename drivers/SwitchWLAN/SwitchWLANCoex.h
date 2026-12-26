@@ -164,6 +164,7 @@ static inline int swlan_sta_describe(const struct swlan_sta *was, const struct s
 // the first frame the access point sends after 2 s of silence waits for the next beacon (at most ~100 ms).
 enum {
     SWLAN_PM_OFF = 0,
+    SWLAN_PM_MAX = 1,
     SWLAN_PM_FAST = 2
 };
 
@@ -187,6 +188,11 @@ static inline void swlan_pm2_sleep_ret_ext(uint8_t out[SWLAN_PM2_SLEEP_RET_EXT_S
 static inline unsigned swlan_coex_pm(bool bt_power, bool sleep_return_set)
 {
     return bt_power && sleep_return_set ? SWLAN_PM_FAST : SWLAN_PM_OFF;
+}
+
+static inline unsigned swlan_station_pm(bool bt_power, bool host_ps_enabled, bool sleep_return_set)
+{
+    return (bt_power || host_ps_enabled) && sleep_return_set ? SWLAN_PM_FAST : SWLAN_PM_OFF;
 }
 
 // ---- The firmware's own coexistence state ----------------------------------------------------------------------
@@ -220,18 +226,19 @@ static inline int swlan_btc_status_describe(const struct swlan_btc_status *s, ch
                     s->bt_pwr, s->bt_rssi, s->wl_rssi);
 }
 
-// With a Bluetooth link up, the NVRAM's dynamic coexistence (btcdyn, hybrid mode 5) turns the receiver down
-// (btc_dynctl_status desense 22 at Wi-Fi RSSI -52 or less, 24 above): the access point's rate to us fell from 130-144
-// Mb/s to 14-65 (40 Mbps with no link, 13-14 with one Joy-Con, 5-10 with two and the AirPods) and the controller
-// flushed A2DP packets it could not get on air within their 60 ms. So while any link is up the dynamic control and its
-// desense are off (btc_dynctl flags 0) and the radios take turns (btc_mode 1, full TDM: Bluetooth's slots its own,
-// nothing received through Bluetooth's transmissions, so nothing to desense against; what Apple's BCM4355C0 iPads and
-// the Nexus 6's BCM4356 ship). With no link the firmware runs its own coexistence as the NVRAM configures it (dynamic
-// control on, mode 5, no desense), the state HOS runs: mode 5 with the dynamic control off has no such baseline.
+// On 2.4 GHz (shared antenna 0), a Bluetooth link under NVRAM btcdyn hybrid mode 5 triggers desense 22/24 and
+// collapses throughput (130-144 -> 14-65 Mb/s), so 2.4 GHz with active BT links switches btcdyn off and runs full TDM
+// (btc_mode 1). 5 GHz has a dedicated RF front-end; forcing full TDM there time-slices Wi-Fi unnecessarily and starves
+// PM-null ACKs under active BT links, so 5 GHz and unassociated states keep the firmware's idle hybrid mode.
 enum {
     SWLAN_BTC_FULL_TDM = 1,
     SWLAN_BTC_HYBRID = 5
 };
+
+static inline bool swlan_coex_is_2g(uint32_t freq_mhz)
+{
+    return freq_mhz >= 2412u && freq_mhz <= 2484u;
+}
 
 // dctl_prof_t (50 bytes, version 1) with the dynamic control off: flags 0 (no dynamic control, desense or mode
 // switching); the rest as the NVRAM made it. False for any other layout (the profile is left alone).
@@ -243,23 +250,21 @@ static inline bool swlan_btc_profile_static(uint8_t *b, size_t n)
     return true;
 }
 
-// The profile for the links Bluetooth has, from the one the firmware held at bring-up (the NVRAM's): static with any
-// link, the NVRAM's as it is with none. False (out untouched) unless that is a version 1 profile.
-static inline bool swlan_btc_profile_for(const uint8_t *nvram, size_t n, unsigned links, uint8_t out[50])
+static inline bool swlan_btc_profile_for(const uint8_t *nvram, size_t n, unsigned links, uint32_t freq_mhz,
+                                         uint8_t out[50])
 {
     if (n < 50 || nvram[0] != 1)
         return false;
     for (unsigned i = 0; i < 50; ++i)
         out[i] = nvram[i];
-    if (links)
+    if (links && swlan_coex_is_2g(freq_mhz))
         out[1] = 0;
     return true;
 }
 
-// The mode for the links Bluetooth has: full TDM with any, else the firmware's idle mode.
-static inline unsigned swlan_coex_mode(unsigned links, unsigned idle_mode)
+static inline unsigned swlan_coex_mode(unsigned links, uint32_t freq_mhz, unsigned idle_mode)
 {
-    return links ? SWLAN_BTC_FULL_TDM : idle_mode;
+    return links && swlan_coex_is_2g(freq_mhz) ? SWLAN_BTC_FULL_TDM : idle_mode;
 }
 
 // "btcdyn v1 flags 0x3, desense levels 99/0/22/24, default mode 5, desense rows 5,-120,0,-52,-72"; 0 when the

@@ -21,4 +21,17 @@ public enum Stats {
     public static func megabytesPerSecond(bytes: Int, seconds: Double) -> Double {
         seconds > 0 ? Double(bytes) / seconds / 1_000_000 : 0
     }
+
+    public static func onePercentLowFPS(intervalsMs: [Double]) -> Double {
+        guard !intervalsMs.isEmpty else { return 0 }
+        let sorted = intervalsMs.sorted()
+        let tail = max(1, Int((Double(sorted.count) * 0.01).rounded(.up)))
+        let slowMean = mean(Array(sorted.suffix(tail)))
+        return slowMean > 0 ? 1000 / slowMean : 0
+    }
+
+    public static func intervalsMs(from times: [Double]) -> [Double] {
+        let sorted = times.filter { $0 > 0 }.sorted()
+        return zip(sorted.dropFirst(), sorted).map { ($0 - $1) * 1000 }
+    }
 }

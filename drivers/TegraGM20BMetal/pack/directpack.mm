@@ -27,7 +27,7 @@
 // its compute_key.h key and the reason, then for a made kernel its PackKernel (direct_compute.h; program 0), its code,
 // shader data and constant buffer types, its sampler headers, which its sampler entries number from 0 (slot 0x80 | n), its
 // argument table's words (u32 count and words), and its state's answers as the runtime's compute prepare gives them
-// (runtime/pack.h PackComputeFacts: three u32).
+// (runtime/pack.h PackComputeFacts: four u32).
 // And per state the corpus names, once: "DRFL", u32 0 for a render state (under its key less any variant name) or 1 for a
 // compute state (under a kernel key of it), the key, and its reflection (runtime/reflection_blob.h: u32 length, bytes).
 // And per corpus line that makes a render state: "DFKY", u32 24, its fast key (TegraGM20BMetalPipelineKey.h fastKey), the
@@ -40,7 +40,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include "../direct_stage_cache.h"
 #include "../emit.h"
+#include "../own_states.h"
 #include "../record_parts.h"
 #include "../xr_pass.h"
 #include "../zeta.h"
@@ -48,6 +50,7 @@
 #include "direct_kernels.h"
 #include "direct_states.h"
 #include "fetch_free_make.h"
+#include "reflection_memo.h"
 #include "../TegraGM20BMetalOffline.h"
 
 namespace {
@@ -128,6 +131,12 @@ void record(Writer &w, const std::string &key, gm20b::CompileOutcome outcome, co
         w.u32(v.assume);
         program(v.program);
         w.u32(gm20b::variantSetReads(rec, v.program));
+        w.u32(v.split);
+        if (v.split) {
+            w.bytes(&v.splitRecord, sizeof v.splitRecord);
+            program(v.splitPrograms[0]);
+            program(v.splitPrograms[1]);
+        }
     }
     w.text(iterated);
     w.list(rec.spill);
@@ -254,8 +263,8 @@ void makeFetchFree(gm20b::Direct &direct, Writer &w, const probe::State &s, cons
 // has its twin only for a debug build's probe: gpu.cpp Device::pipeline), its fetch-free form, and one per test class
 // its draws can ask for (named " | tests=<class>" after its key, as the runtime names them). A line naming a sampled
 // two-plane or a written variant (" | xrs=", " | wtex=") makes that variant's records alone, its name last.
-void makeState(gm20b::Direct &direct, Writer &w, id<MTLLibrary> qc, const std::string &line,
-               gm20b::ProbeTextures textures, const probe::State &s, Counts &n)
+gm20b::CompileOutcome makeState(gm20b::Direct &direct, Writer &w, id<MTLLibrary> qc, const std::string &line,
+                                gm20b::ProbeTextures textures, const probe::State &s, Counts &n)
 {
     const auto make = [&](const std::string &key, gm20b::PackForm form, const gm20b::ProbeTextures &t,
                           gm20b::RuntimeRecord &rec) {
@@ -299,10 +308,11 @@ void makeState(gm20b::Direct &direct, Writer &w, id<MTLLibrary> qc, const std::s
                                                  : n.failed)++;
     n.sampled += s.xrSlots && outcome == gm20b::CompileOutcome::Made;
     n.written += !s.written.empty() && outcome == gm20b::CompileOutcome::Made;
+    return outcome;
 }
 
 void kernel(Writer &w, const std::string &key, gm20b::CompileOutcome outcome, const std::string &why,
-            const gm20b::ComputeRecord &rec, const uint32_t facts[3])
+            const gm20b::ComputeRecord &rec, const uint32_t facts[4])
 {
     if (!head(w, "DKRN", key, outcome, why))
         return;
@@ -312,7 +322,7 @@ void kernel(Writer &w, const std::string &key, gm20b::CompileOutcome outcome, co
     w.bytes(rec.cbufType, rec.cbufs);
     w.list(rec.samplers);
     w.list(rec.spill);
-    w.bytes(facts, 3 * sizeof *facts);
+    w.bytes(facts, 4 * sizeof *facts);
 }
 
 }  // namespace
@@ -324,9 +334,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "usage: directpack <default.metallib> <corpus.log> <records.bin>\n");
             return 2;
         }
-        id<MTLDevice> libraries = (id<MTLDevice>)[GM20BOfflineDevice new];
+        GM20BOfflineDevice *offlineDevice = [GM20BOfflineDevice new];
+        id<MTLDevice> libraries = (id<MTLDevice>)offlineDevice;
         NSError *error = nil;
-        id<MTLLibrary> qc = [libraries newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
+        id<MTLLibrary> qc = [offlineDevice newSealedLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
         NSString *text = [NSString stringWithContentsOfFile:@(argv[2]) encoding:NSUTF8StringEncoding error:nil];
         Writer w = {fopen(argv[3], "wb")};
         if (!qc || !text || !w.f) {
@@ -335,7 +346,7 @@ int main(int argc, char **argv)
         }
         id<MTLLibrary> own = nil, standIn = nil;
         if (const char *path = getenv("PROBE_OWN_LIB"); path && *path) {
-            own = [libraries newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+            own = [offlineDevice newSealedLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
             dispatch_data_t data = dispatch_data_create(kTwoPlaneStandInLibrary, sizeof kTwoPlaneStandInLibrary,
                                                         nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             standIn = own ? [libraries newLibraryWithData:data error:&error] : nil;
@@ -345,26 +356,31 @@ int main(int argc, char **argv)
             }
         }
         // every register emit writes, over no baseline: directlink.py sets them over the context
+        gm20b::DirectStageCache stageCache;
         gm20b::PackRules rules;
         rules.varying = gm20b::emittableMethods();
         gm20b::Direct direct(std::move(rules), false, offline::translator());
+        stageCache.attach(direct);
         direct.makeVariants(true);
         direct.keepBoundDraws(true);
         Counts counts;
         std::set<std::string> reflected;
+        probe::RenderReflectionMemo reflectionMemo;
         probe::eachState(
             libraries, qc, own, standIn, probe::corpusLines(text, own != nil),
             [&](const std::string &line, bool ours, probe::State &s) {
                 gm20b::ProbeTextures textures = probe::probeTextures(line, ours);
                 textures.cubic = s.cubic;
-                makeState(direct, w, qc, line, textures, s, counts);
+                const gm20b::CompileOutcome outcome = makeState(direct, w, qc, line, textures, s, counts);
                 const std::string state = s.key.substr(0, gm20b::variantNameAt(s.key));
                 const uint64_t keys[3] = {s.fast, gm20b::packKeyHash(state), s.tier};
                 fwrite("DFKY", 1, 4, w.f);
                 w.bytes(keys, sizeof keys);
                 if (reflected.insert(state).second) {
                     std::string blob, why;
-                    const bool made = offline::renderReflection(s.d, blob, why);
+                    const bool made = outcome == gm20b::CompileOutcome::Made
+                                          ? reflectionMemo.reflect(s, line, ours, blob, why, offline::renderReflection)
+                                          : offline::renderReflection(s.d, blob, why);
                     reflection(w, false, state, made, blob, why, counts);
                 }
             },
@@ -375,19 +391,34 @@ int main(int argc, char **argv)
         uint32_t kernels[3] = {}, kernelsDropped = 0;
         probe::eachKernel(
             libraries, text,
-            [](const probe::Kernel &k, std::string &why) {
-                return offline::kernelMade(k.descriptor, why);
+            [](probe::Kernel &k, std::string &why) {
+                if (!offline::kernelMade(k.descriptor, why))
+                    return false;
+                if (k.shape.regionMode == gm20b::kComputeRegionSplit) {
+                    uint32_t facts[4] = {};
+                    std::string factsWhy;
+                    if (offline::kernelFacts(k.descriptor, facts, factsWhy) &&
+                        (facts[3] & gm20b::kComputeFactsMaskGrid) != 0) {
+                        k.shape.regionMode = gm20b::kComputeRegionMasked;
+                        k.shape.edge[0] = k.shape.edge[1] = k.shape.edge[2] = 0;
+                    }
+                }
+                return true;
             },
             [&](const probe::Kernel &k) {
-                std::unique_ptr<gm20b::KernelDispatch> ask;
-                probe::dispatchOf(k.shape, k.shape.threads, k.textures, ask);
                 gm20b::ComputeRecord rec;
                 std::string why;
-                uint32_t facts[3] = {};
-                const gm20b::CompileOutcome outcome =
-                    !offline::kernelFacts(k.descriptor, facts, why)
-                        ? gm20b::CompileOutcome::Refused
-                        : direct.kernel(k.descriptor, ask->dispatch(), k.key, rec, why);
+                uint32_t facts[4] = {};
+                gm20b::CompileOutcome outcome = gm20b::CompileOutcome::Refused;
+                if (offline::kernelFacts(k.descriptor, facts, why)) {
+                    if (k.shape.factsOnly) {
+                        outcome = gm20b::CompileOutcome::Made;
+                    } else {
+                        std::unique_ptr<gm20b::KernelDispatch> ask;
+                        probe::dispatchOf(k.shape, k.shape.threads, k.textures, ask);
+                        outcome = direct.kernel(k.descriptor, ask->dispatch(), k.key, rec, why);
+                    }
+                }
                 kernel(w, k.key, outcome, why, rec, facts);
                 kernels[uint32_t(outcome)]++;
                 if (reflected.insert(k.key.substr(0, k.key.find(" | tg="))).second) {
@@ -400,6 +431,38 @@ int main(int argc, char **argv)
                 head(w, "DKRN", line, gm20b::CompileOutcome::Refused, why);
                 kernelsDropped++;
             });
+        if (own) {
+            for (const gm20b::OwnKernel &ok : gm20b::kOwnKernels) {
+                id<MTLFunction> f = [own newFunctionWithName:@(ok.function)];
+                if (!f) {
+                    head(w, "DKRN", ok.key, gm20b::CompileOutcome::Refused,
+                         std::string("no own kernel function ") + ok.function);
+                    kernelsDropped++;
+                    continue;
+                }
+                MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+                desc.computeFunction = f;
+                gm20b::KernelDispatch ask(ok.threads, {}, 0);
+                for (uint32_t slot = 0; slot < ok.textures; ++slot) {
+                    MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+                    td.pixelFormat = MTLPixelFormat(ok.formats[slot]);
+                    td.textureType = MTLTextureType2D;
+                    td.usage = ok.writable[slot] ? MTLTextureUsageShaderWrite : MTLTextureUsageShaderRead;
+                    td.mipmapLevelCount = 1;
+                    td.arrayLength = 1;
+                    td.sampleCount = 1;
+                    ask.texture(slot, td);
+                }
+                gm20b::ComputeRecord rec;
+                std::string why;
+                uint32_t facts[4] = {};
+                const gm20b::CompileOutcome outcome = !offline::kernelFacts(desc, facts, why)
+                                                          ? gm20b::CompileOutcome::Refused
+                                                          : direct.kernel(desc, ask.dispatch(), ok.key, rec, why);
+                kernel(w, ok.key, outcome, why, rec, facts);
+                kernels[uint32_t(outcome)]++;
+            }
+        }
         fclose(w.f);
         fprintf(stderr,
                 "directpack: %u states made (%u split, %u test variants, %u sampled two-plane variants, %u "

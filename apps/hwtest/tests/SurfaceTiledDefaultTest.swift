@@ -22,9 +22,7 @@ struct SurfaceTiledDefaultTest: HWTest {
     static let clearSeen: [UInt8] = [153, 102, 51, 255]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let connection = GPUConnection() else { return .skip("no TegraGM20B connection") }
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
@@ -32,12 +30,7 @@ struct SurfaceTiledDefaultTest: HWTest {
             let label = "\(width)x\(height)"
             let (surface, texture) = try Self.target(gpu, width, height, rowBytes)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, texture, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
             }
             let (kr, layout) = connection.surfaceLayout(surface)
             let answer = kr == KERN_SUCCESS ? String(layout) : GPUConnection.hex(kr)
@@ -55,18 +48,14 @@ struct SurfaceTiledDefaultTest: HWTest {
     }
 
     static func target(_ gpu: GPU, _ width: Int, _ height: Int, _ rowBytes: Int) throws -> (IOSurface, MTLTexture) {
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: width, .height: height, .bytesPerElement: 4, .bytesPerRow: rowBytes,
-            .allocSize: rowBytes * height, .pixelFormat: kCVPixelFormatType_32BGRA,
-        ]
-        guard let surface = IOSurface(properties: properties) else {
-            throw TestFailure("IOSurface \(width)x\(height) not made")
-        }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        let surface = try GPU.makeBGRA8Surface(width: width, height: height, rowBytes: rowBytes)
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            width,
+            height,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0

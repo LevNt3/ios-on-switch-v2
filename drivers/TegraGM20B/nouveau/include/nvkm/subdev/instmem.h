@@ -24,7 +24,29 @@ struct nvkm_instmem {
 	struct nvkm_ramht  *ramht;
 	struct nvkm_memory *ramro;
 	struct nvkm_memory *ramfc;
+
+	struct {
+		u64 thread;
+		u32 depth;
+		u8 flushed;
+		u8 pending;
+		void *deferred_frees;
+	} switch_batch[8];
 };
+
+struct nvkm_instobj_batch {
+	unsigned pending;
+	void *deferred_frees;
+};
+
+void nvkm_instobj_batch_begin(struct nvkm_device *);
+struct nvkm_instobj_batch nvkm_instobj_batch_end(struct nvkm_device *);
+void nvkm_instobj_batch_sync(struct nvkm_device *);
+void nvkm_instobj_batch_flush(struct nvkm_device *, struct nvkm_instobj_batch);
+void nvkm_instobj_batch_release(struct nvkm_instobj_batch);
+unsigned nvkm_instobj_batch_pause(struct nvkm_device *);
+void nvkm_instobj_batch_resume(struct nvkm_device *, unsigned depth);
+void nvkm_instobj_batch_mark_dirty(struct nvkm_device *);
 
 u32 nvkm_instmem_rd32(struct nvkm_instmem *, u32 addr);
 void nvkm_instmem_wr32(struct nvkm_instmem *, u32 addr, u32 data);

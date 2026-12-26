@@ -546,4 +546,127 @@ TEST_F(SharedStore, AFullLogDropsItsOldestRequests)
     EXPECT_NE(seen.front(), "0");
 }
 
+TEST_F(SharedStore, TwoPhaseReplayDeduplicatesSupersededPlainRequestsAndPrioritizesPrimary)
+{
+    const std::string path = (root / "requests").string();
+    {
+        switch_compiler::RequestLog log;
+        ASSERT_TRUE(log.open(path));
+        log.add(digest(0x70, 1), "plain-A");
+        log.add(digest(0x70, 2), "full-A");
+        log.add(digest(0x70, 3), "kernel-B");
+        log.add(digest(0x70, 4), "invalid-C");
+        ASSERT_TRUE(log.persist());
+    }
+    switch_compiler::RequestLog log;
+    ASSERT_TRUE(log.open(path));
+    std::vector<std::string> ran;
+    log.replay(
+        [&](const std::string &request, gm20b::Digest &name, bool &full, gm20b::Digest &primaryName) {
+            if (request == "invalid-C")
+                return false;
+            if (request == "plain-A") {
+                name = digest(0x80, 1);
+                full = false;
+                return true;
+            }
+            if (request == "full-A") {
+                name = digest(0x80, 2);
+                primaryName = digest(0x80, 1);
+                full = true;
+                return true;
+            }
+            name = digest(0x80, 3);
+            full = false;
+            return true;
+        },
+        [&](const std::string &request, gm20b::Digest &name) {
+            ran.push_back(request);
+            name = request == "full-A" ? digest(0x80, 2) : digest(0x80, 3);
+            return true;
+        });
+    EXPECT_EQ(ran, (std::vector<std::string>{"kernel-B", "full-A"}));
+
+    switch_compiler::RequestLog reopened;
+    ASSERT_TRUE(reopened.open(path));
+    std::vector<std::string> persisted;
+    reopened.replay([&](const std::string &request, gm20b::Digest &name) {
+        persisted.push_back(request);
+        name = digest(0x81, uint32_t(persisted.size()));
+        return true;
+    });
+    EXPECT_EQ(persisted, (std::vector<std::string>{"kernel-B", "full-A"}));
+}
+
+TEST_F(SharedStore, DeferredLogBuffersAddsUntilOpenAndKeepsThemAcrossReplay)
+{
+    const std::string path = (root / "requests").string();
+    {
+        switch_compiler::RequestLog seed;
+        ASSERT_TRUE(seed.open(path));
+        seed.add(digest(0x71, 1), "old-0");
+        seed.add(digest(0x71, 2), "old-1");
+        ASSERT_TRUE(seed.persist());
+    }
+    switch_compiler::RequestLog log;
+    log.defer();
+    EXPECT_FALSE(log.dirty());
+    EXPECT_TRUE(log.persist());
+    log.add(digest(0x72, 1), "live-A");
+    log.add(digest(0x72, 1), "live-A-duplicate");
+    log.add(digest(0x72, 2), "live-B");
+    log.add(digest(0x72, 3), std::string(switch_compiler::RequestLog::kRequestBytes + 1, 'z'));
+    ASSERT_TRUE(log.open(path));
+    EXPECT_TRUE(log.dirty());
+    std::vector<std::string> seen;
+    log.replay([&](const std::string &request, gm20b::Digest &name) {
+        seen.push_back(request);
+        name = digest(0x73, uint32_t(seen.size()));
+        return request != "old-1";
+    });
+    EXPECT_EQ(seen, (std::vector<std::string>{"old-0", "old-1"}));
+    ASSERT_TRUE(log.persist());
+
+    switch_compiler::RequestLog reopened;
+    ASSERT_TRUE(reopened.open(path));
+    std::vector<std::string> persisted;
+    reopened.replay([&](const std::string &request, gm20b::Digest &name) {
+        persisted.push_back(request);
+        name = digest(0x74, uint32_t(persisted.size()));
+        return true;
+    });
+    EXPECT_EQ(persisted, (std::vector<std::string>{"old-0", "live-A", "live-B"}));
+}
+
+TEST_F(SharedStore, BufferedScanHandlesRecordsAcrossBufferBoundariesAndLargeEntries)
+{
+    const std::string path = (root / "requests").string();
+    std::vector<std::string> expected;
+    // Choose lengths so an 8-byte record head straddles the 256 KiB scan buffer and a later record exceeds it.
+    expected.push_back(std::string((256u << 10) - 64 - 8 - 4, 'a'));
+    expected.push_back(std::string(300u << 10, 'b'));
+    expected.push_back("tail-small-0");
+    expected.push_back(std::string(120u << 10, 'c'));
+    expected.push_back("tail-small-1");
+    {
+        switch_compiler::RequestLog log;
+        ASSERT_TRUE(log.open(path));
+        for (size_t i = 0; i < expected.size(); ++i)
+            log.add(digest(0x75, uint32_t(i)), expected[i]);
+        ASSERT_TRUE(log.persist());
+    }
+    const char torn[] = {0x40, 0, 0, 0, 'W', 'R', 'E', 'Q', 't', 'o', 'r', 'n'};
+    std::ofstream(path, std::ios::app | std::ios::binary).write(torn, sizeof torn);
+
+    switch_compiler::RequestLog reopened;
+    ASSERT_TRUE(reopened.open(path));
+    std::vector<std::string> got;
+    reopened.replay([&](const std::string &request, gm20b::Digest &name) {
+        got.push_back(request);
+        name = digest(0x76, uint32_t(got.size()));
+        return true;
+    });
+    EXPECT_EQ(got, expected);
+}
+
 }  // namespace

@@ -253,10 +253,18 @@ TEST(SubmitGate, CloseDrainsLockFreeSubmissions)
 // (BOs and bindings are published); what a job in flight reads in place still is.
 TEST(SubmitGate, ASubmitJobRunsWhileAnImportWires)
 {
-	for (const uint32_t method :
-	     {TegraGM20BMethodBoAlloc, TegraGM20BMethodBoImport, TegraGM20BMethodBoFree,
-	      TegraGM20BMethodVmBind, TegraGM20BMethodSurfaceWrites, TegraGM20BMethodGetInfo,
-	      TegraGM20BMethodGetStatus})
+	const uint32_t ungated[] = {TegraGM20BMethodBoAlloc,
+				    TegraGM20BMethodBoImport,
+				    TegraGM20BMethodBoFree,
+				    TegraGM20BMethodVmBind,
+				    TegraGM20BMethodSurfaceWrites,
+				    TegraGM20BMethodGetInfo,
+				    TegraGM20BMethodGetStatus,
+				    TegraGM20BMethodCpuAcquire,
+				    TegraGM20BMethodCpuRelease,
+				    TegraGM20BMethodResourceSetCreate,
+				    TegraGM20BMethodResourceSetRelease};
+	for (const uint32_t method : ungated)
 		EXPECT_FALSE(switch_gpu_method_closes_gate(method)) << method;
 	for (const uint32_t method : {TegraGM20BMethodChannelCreate, TegraGM20BMethodChannelDestroy,
 				      TegraGM20BMethodPriority, TegraGM20BMethodNativeSurfaceView})

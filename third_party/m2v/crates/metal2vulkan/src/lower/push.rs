@@ -124,6 +124,10 @@ pub const fn shape(f: PushField) -> FieldShape {
         | PushField::AmplificationLayerOffset
         | PushField::AmplificationViewportOffset
         | PushField::AmplificationCount => FieldShape::U32,
+        // Compact 2-entry offset tables for single-instanced-draw amplification.
+        PushField::AmplificationLayerOffsets | PushField::AmplificationViewportOffsets => {
+            FieldShape::UVec2
+        }
         // A synthesized tessellation control stage's words: the scale is a `float`'s bits.
         PushField::TessellationFactorOffset
         | PushField::TessellationFactorInstanceStride

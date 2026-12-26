@@ -47,6 +47,14 @@ void clearUnderflowCounts()
         dc[reg] = 0;
 }
 
+void clearWindowUnderflow(unsigned w)
+{
+    if (w < kUnderflowWindows) {
+        dc[kUnderflowCount[w]] = 0;
+        underflowCounts[w] = 0u;
+    }
+}
+
 // checkRotation's and planeFrameEnd's WIN_x_UF_INT, seen and cleared at this frame end.
 void noteLatchedUnderflow(uint32_t latched)
 {

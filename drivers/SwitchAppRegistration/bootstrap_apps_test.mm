@@ -36,6 +36,7 @@ static int switch_test_stat(int fd, struct stat *metadata, filesec_t security)
 static NSMutableDictionary<NSString *, NSString *> *switch_test_installed;
 static NSArray<NSDictionary *> *switch_test_registered_bundles;
 static unsigned switch_test_calls;
+static unsigned switch_test_list_calls;
 static int switch_test_result;
 static BOOL switch_test_placeholder;
 static uid_t switch_test_effective_uid;
@@ -225,6 +226,7 @@ BOOL switch_app_registration_load(NSError **)
 
 NSDictionary<NSString *, NSString *> *switch_registered_app_paths(void)
 {
+    ++switch_test_list_calls;
     return [switch_test_installed copy];
 }
 
@@ -359,6 +361,10 @@ static void switch_test_xpc(void)
     switch_test_requirement_error = 0;
     assert(switch_registration_request(@[ @"-l" ]) == EX_TEMPFAIL);
     assert(switch_test_cancellations == 2);
+    switch_test_response = XPC_ERROR_CONNECTION_INTERRUPTED;
+    assert(switch_registration_request(@[ @"-l" ]) == EX_TEMPFAIL);
+    switch_test_response = XPC_ERROR_CONNECTION_INVALID;
+    assert(switch_registration_request(@[ @"-l" ]) == EX_UNAVAILABLE);
     switch_test_response = xpc_dictionary_create(NULL, NULL, 0);
     switch_test_effective_uid = 0;
     assert(switch_registration_request(@[ @"-l" ]) == EX_NOPERM);
@@ -434,6 +440,7 @@ int main()
         assert(mkdtemp(temporary));
         switch_test_root = temporary;
         switch_apps_root = @(temporary);
+        switch_apps_state_path = [switch_apps_root stringByAppendingPathComponent:@"bootstrap-apps.state.plist"];
         switch_test_installed = [NSMutableDictionary new];
         NSString *app = [switch_apps_root stringByAppendingPathComponent:@"Applications/Sileo.app"];
         NSString *other = [switch_apps_root stringByAppendingPathComponent:@"Applications/PreferenceApp.app"];
@@ -442,10 +449,19 @@ int main()
         NSString *output = nil;
         assert(!switch_registration_apps(@[ @"-a" ], &output));
         assert(switch_test_installed.count == 2 && switch_test_calls == 2);
+        const unsigned listCallsBeforeSingle = switch_test_list_calls;
         assert(!switch_registration_apps(@[ @"-p", @"/var/jb/Applications/Sileo.app" ], &output));
-        assert(switch_test_calls == 3);
+        assert(switch_test_calls == 3 && switch_test_list_calls == listCallsBeforeSingle);
         assert(!switch_registration_apps(@[ @"--register-sileo" ], &output));
+        assert(switch_test_calls == 4 && switch_test_list_calls == listCallsBeforeSingle);
+        // --register-sileo also skips full-database enumeration when Sileo is not yet registered.
+        [switch_test_installed removeObjectForKey:app];
+        assert(!switch_registration_apps(@[ @"--register-sileo" ], &output));
+        assert(switch_test_calls == 5 && switch_test_list_calls == listCallsBeforeSingle);
+        assert([switch_test_installed[app] isEqual:@"org.coolstar.SileoStore"]);
+        // Unchanged already-registered bootstrap apps skip lsd.modifydb during --finish-migration.
         assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 5);
         assert([switch_test_installed[app] isEqual:@"org.coolstar.SileoStore"]);
         assert([switch_test_installed[other] isEqual:@"example.preferences"]);
         switch_test_installed[@"/Applications/Unrelated.app"] = @"example.unrelated";
@@ -453,9 +469,40 @@ int main()
         [switch_test_installed removeObjectForKey:other];
         assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
         assert([switch_test_installed isEqualToDictionary:complete]);
+        assert(switch_test_calls == 6);  // repaired only the missing app, not unchanged Sileo
+        // Modifying Sileo's executable invalidates its saved fingerprint and forces re-registration.
+        NSString *sileoExec = [app stringByAppendingPathComponent:@"App"];
+        assert([@"updated" writeToFile:sileoExec atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        assert(!chmod(sileoExec.fileSystemRepresentation, 0755));
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 7);
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 7);
+        // Adding or removing a PlugIns/*.appex invalidates the saved fingerprint too.
+        NSString *tempPlugin = [app stringByAppendingPathComponent:@"PlugIns/Temp.appex"];
+        switch_test_bundle(tempPlugin, @"org.coolstar.SileoStore.Temp");
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 8);
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 8);
+        assert([NSFileManager.defaultManager removeItemAtPath:[app stringByAppendingPathComponent:@"PlugIns"]
+                                                        error:nil]);
+        assert(!switch_registration_apps(@[ @"--finish-migration" ], &output));
+        assert(switch_test_calls == 9);
+        // Explicit uicache -a still forces refresh even when unchanged.
+        assert(!switch_registration_apps(@[ @"-a" ], &output));
+        assert(switch_test_calls == 11);
         switch_test_placeholder = YES;
         assert(switch_registration_apps(@[ @"--finish-migration" ], &output) == EX_TEMPFAIL);
+        assert(switch_test_calls == 13);  // placeholder record was not skipped
         switch_test_placeholder = NO;
+        // Changing an app's CFBundleIdentifier in place via -p lazily loads old registrations to unregister the old ID.
+        switch_test_bundle(other, @"example.preferences.renamed");
+        assert(!switch_registration_apps(@[ @"-p", other ], &output));
+        assert([switch_test_installed[other] isEqual:@"example.preferences.renamed"]);
+        switch_test_bundle(other, @"example.preferences");
+        assert(!switch_registration_apps(@[ @"-p", other ], &output));
+        assert([switch_test_installed[other] isEqual:@"example.preferences"]);
         switch_test_result = EX_TEMPFAIL;
         assert(switch_registration_apps(@[ @"--register-sileo" ], &output) == EX_TEMPFAIL);
         switch_test_result = 0;

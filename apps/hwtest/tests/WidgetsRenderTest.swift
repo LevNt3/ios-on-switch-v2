@@ -50,12 +50,10 @@ struct WidgetsRenderTest: HWTest {
         let before = Self.footprint()
         let target = try gpu.texture(.bgra8Unorm, Self.side, Self.side)
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            ))!
             encoder.setRenderPipelineState(pipeline)
             GPU.draw(
                 encoder, corners: GPU.quad(x0: -0.5, y0: -0.5, x1: 0.5, y1: 0.5, z: 0), color: SIMD4(1, 0.5, 0, 1)

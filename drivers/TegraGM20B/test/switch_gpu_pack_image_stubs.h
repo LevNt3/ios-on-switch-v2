@@ -14,8 +14,9 @@
 #include <thread>
 #include <vector>
 
-#define IONew(type, count) static_cast<type *>(calloc((count), sizeof(type)))
-#define IODelete(pointer, type, count) free(pointer)
+#define GM20B_STUB_ALLOC 1
+#define GM20B_STUB_IOLOCK 1
+#include "gm20b_test_stubs.h"
 
 using IOReturn = int;
 using IOOptionBits = uint32_t;
@@ -125,31 +126,6 @@ struct switch_pack_task {
 
 extern task_t kernel_task;
 
-struct IOLock {
-	std::mutex mutex;
-	std::condition_variable cv;
-};
-
-inline IOLock *IOLockAlloc()
-{
-	return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-	delete lock;
-}
-
-inline void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.lock();
-}
-
-inline void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.unlock();
-}
-
 int switch_pack_test_sleep(IOLock *lock, void *event, int interruptible);
 int switch_pack_test_sleep_deadline(IOLock *lock, void *event, uint64_t deadline,
 				    int interruptible);
@@ -164,13 +140,21 @@ inline int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, int
 	return switch_pack_test_sleep_deadline(lock, event, deadline, interruptible);
 }
 
+#define NSEC_PER_USEC 1000ull
+#define NSEC_PER_MSEC 1000000ull
 #define NSEC_PER_SEC 1000000000ull
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
+
+inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *result)
+{
+	*result = ns;
+}
+
 [[noreturn]] void panic(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 inline void IOLockWakeup(IOLock *lock, void *, bool)
 {
-	lock->cv.notify_all();
+	lock->changed.notify_all();
 }
 
 inline void bzero(void *p, size_t n)

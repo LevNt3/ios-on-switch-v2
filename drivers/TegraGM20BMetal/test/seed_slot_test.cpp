@@ -9,10 +9,15 @@
 #include "../../../kits/SwitchSeedPack/SwitchSeedPackWriter.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -129,6 +134,77 @@ TEST_F(SeedSlots, AProgramTheSeedHoldsNoneOfIsCopied)
     std::string why;
     dev.addRecord(r, false, why);
     EXPECT_EQ(dev.heapInPlaceBytes(), inPlaceBefore) << why;
+}
+
+TEST_F(SeedSlots, SlotLookupRunsOffDeviceLockAndRunSlotsFromWaitsForInFlightLookup)
+{
+    gm20b::RuntimeRecord r;
+    r.keyString = "off-lock slot lookup";
+    r.programs[0] = program("vs", 0x5000, 0x55);
+    r.programs[1] = program("fs", 0x100, 0x66);
+    gm20b::PackProgram info;
+    const std::vector<uint8_t> slot = gm20b::programSlot(r.programs[0], info);
+    ASSERT_GE(slot.size(), gm20b::kProgramSlotPage);
+    install(slot);
+
+    std::mutex gateMu;
+    std::condition_variable gateCv;
+    bool inLookup = false;
+    bool releaseLookup = false;
+    bool lockFreeInLookup = false;
+
+    gm20b::RecordCache *c = &cache;
+    dev.runSlotsFrom([&](const uint8_t *s, uint32_t size, const uint8_t *&mapping, uint64_t &bytes) {
+        lockFreeInLookup = dev.lockFree();
+        {
+            std::lock_guard<std::mutex> g(gateMu);
+            inLookup = true;
+        }
+        gateCv.notify_all();
+        {
+            std::unique_lock<std::mutex> g(gateMu);
+            gateCv.wait(g, [&] {
+                return releaseLookup;
+            });
+        }
+        return c->findSeedSlot(s, size, mapping, bytes);
+    });
+
+    std::string why;
+    gm20b::Pipeline *added = nullptr;
+    std::thread adder([&] {
+        added = dev.addRecord(r, false, why);
+    });
+
+    {
+        std::unique_lock<std::mutex> g(gateMu);
+        ASSERT_TRUE(gateCv.wait_for(g, std::chrono::seconds(5), [&] {
+            return inLookup;
+        }));
+    }
+    EXPECT_TRUE(lockFreeInLookup);
+    EXPECT_TRUE(dev.lockFree());
+    gm20b::Buffer probe;
+    ASSERT_TRUE(dev.createBuffer(4096, probe));
+    dev.destroyBuffer(probe);
+
+    std::atomic<bool> cleared{false};
+    std::thread clearer([&] {
+        dev.runSlotsFrom(nullptr);
+        cleared.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(cleared.load(std::memory_order_acquire));
+
+    {
+        std::lock_guard<std::mutex> g(gateMu);
+        releaseLookup = true;
+    }
+    gateCv.notify_all();
+    clearer.join();
+    adder.join();
+    EXPECT_TRUE(cleared.load(std::memory_order_acquire));
+    EXPECT_NE(added, nullptr) << why;
 }
 
 }  // namespace

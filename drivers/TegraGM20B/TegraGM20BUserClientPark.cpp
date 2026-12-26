@@ -53,6 +53,20 @@ IOOptionBits parkMapOptions(const ParkSnap &snap)
 {
 	return boMapOptions(snap.coherent, snap.system, snap.fullView, snap.readOnly, snap.bytes);
 }
+
+template <typename Bo> ParkSnap makeParkSnap(const Bo *bo, uint64_t va, bool readOnly, bool guard)
+{
+	return {bo->buffer.memory,
+		va,
+		bo->bytes,
+		bo->token,
+		bo->bufferKernelMap,
+		bo->backing_pages == bo->npages,
+		(bo->flags & TegraGM20BBoCoherent) != 0u,
+		bo->system,
+		readOnly,
+		guard};
+}
 }  // namespace
 
 bool AGXDeviceUserClient::boGpuBusyLocked(const Bo *bo) const
@@ -94,6 +108,8 @@ bool AGXDeviceUserClient::parkWaitStableLocked(uint64_t handle)
 
 IOReturn AGXDeviceUserClient::vmBindParkedRefusal(const TegraGM20BAbiVmBind *in, uint32_t count)
 {
+	if (!parkedCount_)
+		return kIOReturnSuccess;
 	for (uint32_t i = 0; i < count; ++i) {
 		const TegraGM20BAbiBindOp &op = in->ops[i];
 		if (op.op == TegraGM20BBindMap || op.op == TegraGM20BBindMapVolatile) {
@@ -134,6 +150,7 @@ IOReturn AGXDeviceUserClient::boFreeMethod(const TegraGM20BAbiBoFree *in)
 {
 	uint64_t dropVa = 0, dropBytes = 0;
 	bool dropGuard = false;
+	switch_gpu_backing *setBacking = nullptr;
 	IOLockLock(lock_);
 	if (submitGate_.closed() || !parkWaitStableLocked(in->handle)) {
 		IOLockUnlock(lock_);
@@ -151,12 +168,21 @@ IOReturn AGXDeviceUserClient::boFreeMethod(const TegraGM20BAbiBoFree *in)
 		dropBytes = bo->bytes;
 		dropGuard = bo->parkedGuard;
 	}
+	if (bo->backing && switch_gpu_backing_set(bo->backing)) {
+		setBacking = bo->backing;
+		switch_gpu_backing_retain(setBacking);
+	}
 	const IOReturn ret = boFree(in);
 	if (ret != kIOReturnSuccess) {
 		if (Bo *still = findBo(in->handle))
 			still->freeing = false;
 	}
 	IOLockUnlock(lock_);
+	if (setBacking) {
+		if (!ret)
+			switch_gpu_backing_member_freed(setBacking);
+		switch_gpu_backing_release(setBacking);
+	}
 	if (!ret && dropVa)
 		switch_iokit_drop_parked_range(task_, dropVa, dropBytes, dropGuard);
 	return ret;
@@ -171,17 +197,27 @@ IOReturn AGXDeviceUserClient::boPark(const TegraGM20BAbiBoPark *in)
 	if (!parkedPoolEnsure())
 		return kIOReturnNoMemory;
 
-	Mapping *detachedMap = nullptr;
+	IOMemoryMap *oldMap = nullptr;
+	bool oldOverwrite = false;
 	IOMemoryDescriptor *oldView = nullptr;
 	ParkSnap snap = {};
 	snap.guard = (in->flags & TegraGM20BParkGuard) != 0u;
 
 	IOLockLock(lock_);
-	if (submitGate_.closed() || !submitGate_.beginMutation(lock_)) {
+	if (submitGate_.closed()) {
 		IOLockUnlock(lock_);
 		return kIOReturnNotOpen;
 	}
 	Bo *bo = findBo(in->handle);
+	const bool needGate =
+		bo && (bo->bindings != 0u || switch_gpu_backing_set(bo->backing) != nullptr);
+	if (needGate) {
+		if (!submitGate_.beginMutation(lock_)) {
+			IOLockUnlock(lock_);
+			return kIOReturnNotOpen;
+		}
+		bo = findBo(in->handle);
+	}
 	IOReturn ret = kIOReturnSuccess;
 	if (!bo) {
 		ret = kIOReturnBadArgument;
@@ -189,12 +225,12 @@ IOReturn AGXDeviceUserClient::boPark(const TegraGM20BAbiBoPark *in)
 		   action != SwitchGpuParkAction::Ok) {
 		ret = actionToReturn(action);
 	} else {
-		Mapping **foundLink = nullptr;
+		Mapping *found = nullptr;
 		uint32_t mapCount = 0;
-		for (Mapping **p = &maps_; *p; p = &(*p)->next) {
-			if ((*p)->token == bo->token) {
-				if (!foundLink)
-					foundLink = p;
+		for (Mapping *m = maps_; m; m = m->next) {
+			if (!m->parked && m->token == bo->token) {
+				if (!found)
+					found = m;
 				++mapCount;
 			}
 		}
@@ -214,7 +250,7 @@ IOReturn AGXDeviceUserClient::boPark(const TegraGM20BAbiBoPark *in)
 			false,
 			bo->freeing,
 			mapCount,
-			foundLink != nullptr && (*foundLink)->bytes == bo->bytes,
+			found != nullptr && found->bytes == bo->bytes,
 			bo->mappingRefs != 0u,
 			leaseActive,
 			boGpuBusyLocked(bo),
@@ -226,91 +262,100 @@ IOReturn AGXDeviceUserClient::boPark(const TegraGM20BAbiBoPark *in)
 			ret = backingParkable(bo->backing);
 		if (!ret) {
 			bo->parkState = SwitchGpuParkState::Parking;
+			++parkedCount_;
 			bo->parkOwner = switch_gpu_current_thread();
 			bo->parkedBacking = bo->backing;
-			bo->backing = nullptr;
+			__atomic_store_n(&bo->backing, nullptr, __ATOMIC_RELEASE);
 			bumpBoGen();
-			detachedMap = *foundLink;
-			*foundLink = detachedMap->next;
-			detachedMap->next = nullptr;
+			oldMap = found->map;
+			oldOverwrite = found->overwrite;
+			found->map = nullptr;
+			found->parked = true;
+			found->overwrite = true;
 			oldView = bo->view;
 			bo->view = nullptr;
-			snap = {bo->buffer.memory,
-				detachedMap->address,
-				bo->bytes,
-				bo->token,
-				bo->bufferKernelMap,
-				bo->backing_pages == bo->npages,
-				(bo->flags & TegraGM20BBoCoherent) != 0u,
-				bo->system,
-				detachedMap->readOnly,
-				snap.guard};
+			snap = makeParkSnap(bo, found->address, found->readOnly, snap.guard);
 		}
 	}
-	submitGate_.endMutation(lock_);
+	if (needGate)
+		submitGate_.endMutation(lock_);
 	IOLockUnlock(lock_);
 	if (ret != kIOReturnSuccess)
 		return ret;
 
 	bool staleDropped = false;
-	const kern_return_t kr = switch_iokit_park_replace(task_, detachedMap->map, snap.bufferMem,
-							   oldView, snap.hasKernelMap, snap.va,
-							   snap.bytes, snap.guard, &staleDropped);
+	const kern_return_t kr =
+		switch_iokit_park_replace(task_, oldMap, snap.bufferMem, oldView, snap.hasKernelMap,
+					  snap.va, snap.bytes, snap.guard, &staleDropped);
 	if (kr != KERN_SUCCESS) {
 		IOLockLock(lock_);
-		const bool open = !submitGate_.closed() && submitGate_.beginMutation(lock_);
-		if (Bo *still = findBo(in->handle)) {
-			still->backing = still->parkedBacking;
+		const bool open = !submitGate_.closed();
+		Bo *still = open ? findBo(in->handle) : nullptr;
+		const bool undoGate = still && still->bindings != 0u;
+		bool gated = false;
+		if (undoGate) {
+			gated = submitGate_.beginMutation(lock_);
+			still = gated ? findBo(in->handle) : nullptr;
+		}
+		if (still) {
+			__atomic_store_n(&still->backing, still->parkedBacking, __ATOMIC_RELEASE);
 			still->parkedBacking = nullptr;
 			still->view = oldView;
 			still->parkState = SwitchGpuParkState::Live;
+			if (parkedCount_)
+				--parkedCount_;
 			parkSettledLocked(still);
 			oldView = nullptr;
 			bumpBoGen();
 		}
-		if (open && !staleDropped) {
-			detachedMap->next = maps_;
-			maps_ = detachedMap;
-			detachedMap = nullptr;
+		if (open && (!undoGate || gated) && !staleDropped) {
+			for (Mapping *m = maps_; m; m = m->next) {
+				if (m->parked && m->token == snap.token && m->address == snap.va) {
+					m->map = oldMap;
+					m->parked = false;
+					m->overwrite = oldOverwrite;
+					oldMap = nullptr;
+					break;
+				}
+			}
+		} else {
+			dropParkedMappingLocked(snap.token);
 		}
-		if (open)
+		if (gated)
 			submitGate_.endMutation(lock_);
 		IOLockUnlock(lock_);
 		if (oldView)
 			oldView->release();
-		if (detachedMap) {
-			if (!staleDropped) {
-				if (detachedMap->overwrite) {
-					switch_iokit_unmap_overwrite(task_, detachedMap->map,
-								     detachedMap->address,
-								     detachedMap->bytes);
-				} else {
-					detachedMap->map->unmap();
-					detachedMap->map->release();
-				}
+		if (oldMap && !staleDropped) {
+			if (oldOverwrite) {
+				switch_iokit_unmap_overwrite(task_, oldMap, snap.va, snap.bytes);
+			} else {
+				oldMap->unmap();
+				oldMap->release();
 			}
-			IODelete(detachedMap, Mapping, 1);
 		}
-		if (!open)
+		if (!open || (undoGate && !gated))
 			return kIOReturnNotOpen;
 		return kr == KERN_INVALID_ADDRESS      ? kIOReturnNotFound
 		       : kr == KERN_PROTECTION_FAILURE ? kIOReturnNotPermitted
 						       : kIOReturnBusy;
 	}
 
-	IODelete(detachedMap, Mapping, 1);
 	oldView->release();
 
 	bool wakeReaper = false;
 	IOLockLock(lock_);
 	if (submitGate_.closed()) {
 		if (Bo *still = findBo(in->handle)) {
-			still->backing = still->parkedBacking;
+			__atomic_store_n(&still->backing, still->parkedBacking, __ATOMIC_RELEASE);
 			still->parkedBacking = nullptr;
 			still->parkState = SwitchGpuParkState::Live;
+			if (parkedCount_)
+				--parkedCount_;
 			parkSettledLocked(still);
 			bumpBoGen();
 		}
+		dropParkedMappingLocked(snap.token);
 		IOLockUnlock(lock_);
 		switch_iokit_drop_parked_range(task_, snap.va, snap.bytes, snap.guard);
 		return kIOReturnNotOpen;
@@ -341,6 +386,7 @@ IOReturn AGXDeviceUserClient::boUnpark(const TegraGM20BAbiBoUnpark *in,
 	*out = {};
 
 	ParkSnap snap = {};
+	bool hasParkedMapping = false;
 	IOLockLock(lock_);
 	if (submitGate_.closed()) {
 		IOLockUnlock(lock_);
@@ -378,57 +424,106 @@ IOReturn AGXDeviceUserClient::boUnpark(const TegraGM20BAbiBoUnpark *in,
 	bo->parkState = SwitchGpuParkState::Unparking;
 	bo->parkOwner = switch_gpu_current_thread();
 	parkUnlinkLocked(bo, false);
-	snap = {bo->buffer.memory,
-		bo->parkedVa,
-		bo->bytes,
-		bo->token,
-		bo->bufferKernelMap,
-		bo->backing_pages == bo->npages,
-		(bo->flags & TegraGM20BBoCoherent) != 0u,
-		bo->system,
-		bo->parkedReadOnly,
-		bo->parkedGuard};
+	for (const Mapping *m = maps_; m; m = m->next) {
+		if (m->parked && m->token == bo->token && m->address == bo->parkedVa &&
+		    m->bytes == bo->bytes) {
+			hasParkedMapping = true;
+			break;
+		}
+	}
+	snap = makeParkSnap(bo, bo->parkedVa, bo->parkedReadOnly, bo->parkedGuard);
 	snap.bufferMem->retain();
 	IOLockUnlock(lock_);
 
-	Mapping *mapping = IONew(Mapping, 1);
+	Mapping *fallbackMapping = hasParkedMapping ? nullptr : IONew(Mapping, 1);
 	IOMemoryDescriptor *view = makeBoView(snap);
 	IOMemoryMap *newMap = nullptr;
-	const IOReturn mapRet =
-		(mapping && view)
-			? switch_iokit_unpark_range(view, task_, snap.va, snap.bytes,
-						    parkMapOptions(snap), snap.guard, &newMap)
-			: kIOReturnNoMemory;
+	IOReturn mapRet = kIOReturnNoMemory;
+	if (view && (hasParkedMapping || fallbackMapping)) {
+		if (hasParkedMapping) {
+			const IOOptionBits mapOpts =
+				(parkMapOptions(snap) &
+				 (kIOMapCacheMask | kIOMapReadOnly | kIOMapPrefault)) |
+				kIOMapOverwrite | kIOMapUnique;
+			newMap = view->createMappingInTask(task_, snap.va, mapOpts, 0, snap.bytes);
+			if (!newMap) {
+				mapRet = kIOReturnNoMemory;
+			} else if (newMap->getAddress() != snap.va ||
+				   newMap->getSize() != snap.bytes) {
+				switch_iokit_unmap_overwrite(task_, newMap, newMap->getAddress(),
+							     newMap->getSize());
+				newMap = nullptr;
+				mapRet = kIOReturnVMError;
+			} else {
+				mapRet = kIOReturnSuccess;
+			}
+		} else {
+			mapRet = switch_iokit_unpark_range(view, task_, snap.va, snap.bytes,
+							   parkMapOptions(snap), snap.guard,
+							   &newMap);
+		}
+	}
 	snap.bufferMem->release();
 
-	IOLockLock(lock_);
-	if (mapRet == kIOReturnSuccess && !submitGate_.closed() &&
-	    submitGate_.beginMutation(lock_)) {
-		if (Bo *still = findBo(in->handle)) {
-			still->view = view;
-			still->backing = still->parkedBacking;
-			still->parkedBacking = nullptr;
-			still->parkState = SwitchGpuParkState::Live;
-			bumpBoGen();
-			still->parkedVa = 0;
-			still->parkedGuard = false;
-			still->parkedReadOnly = false;
-			*mapping = {maps_,      newMap, snap.token,   snap.va,
-				    snap.bytes, true,   snap.readOnly};
-			maps_ = mapping;
-			view = nullptr;
-			mapping = nullptr;
-			newMap = nullptr;
-			parkSettledLocked(still);
-		}
-		submitGate_.endMutation(lock_);
-		IOLockUnlock(lock_);
+	const auto cleanupUnparkTemp = [&]() {
 		if (newMap)
 			switch_iokit_unmap_overwrite(task_, newMap, snap.va, snap.bytes);
 		if (view)
 			view->release();
-		if (mapping)
-			IODelete(mapping, Mapping, 1);
+		if (fallbackMapping)
+			IODelete(fallbackMapping, Mapping, 1);
+	};
+
+	IOLockLock(lock_);
+	if (mapRet == kIOReturnSuccess && !submitGate_.closed()) {
+		Bo *still = findBo(in->handle);
+		const bool needGate = still && still->bindings != 0u;
+		bool gated = false;
+		if (needGate) {
+			gated = submitGate_.beginMutation(lock_);
+			still = gated ? findBo(in->handle) : nullptr;
+		}
+		if (still && (!needGate || gated)) {
+			still->view = view;
+			__atomic_store_n(&still->backing, still->parkedBacking, __ATOMIC_RELEASE);
+			still->parkedBacking = nullptr;
+			still->parkState = SwitchGpuParkState::Live;
+			if (parkedCount_)
+				--parkedCount_;
+			bumpBoGen();
+			still->parkedVa = 0;
+			still->parkedGuard = false;
+			still->parkedReadOnly = false;
+			bool updated = false;
+			for (Mapping *m = maps_; m; m = m->next) {
+				if (m->parked && m->token == snap.token && m->address == snap.va) {
+					m->map = newMap;
+					m->parked = false;
+					m->overwrite = true;
+					m->readOnly = snap.readOnly;
+					updated = true;
+					break;
+				}
+			}
+			if (!updated && fallbackMapping) {
+				*fallbackMapping = {maps_,      newMap, snap.token,    snap.va,
+						    snap.bytes, true,   snap.readOnly, false};
+				maps_ = fallbackMapping;
+				fallbackMapping = nullptr;
+				updated = true;
+			}
+			view = nullptr;
+			if (updated)
+				newMap = nullptr;
+			parkSettledLocked(still);
+		}
+		if (gated)
+			submitGate_.endMutation(lock_);
+		const bool closed = submitGate_.closed();
+		IOLockUnlock(lock_);
+		cleanupUnparkTemp();
+		if (closed || (needGate && !gated))
+			return kIOReturnNotOpen;
 #if TGM_STATS
 		parkedStatUnpark(false);
 #endif
@@ -446,11 +541,6 @@ IOReturn AGXDeviceUserClient::boUnpark(const TegraGM20BAbiBoUnpark *in,
 	IOLockUnlock(lock_);
 	if (wakeReaper)
 		kickSpareWork();
-	if (newMap)
-		switch_iokit_unmap_overwrite(task_, newMap, snap.va, snap.bytes);
-	if (view)
-		view->release();
-	if (mapping)
-		IODelete(mapping, Mapping, 1);
+	cleanupUnparkTemp();
 	return closed ? kIOReturnNotOpen : mapRet;
 }

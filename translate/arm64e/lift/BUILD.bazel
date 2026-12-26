@@ -1,0 +1,83 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+load(":defs.bzl", "a64x_llvm_lift_bundle")
+load(":lifted_24b119.bzl", "LIFTED_24B119_UNITS")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+COPTS = [
+    "-O2",
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+]
+
+cc_library(
+    name = "lift_spec",
+    srcs = ["lift_spec.c"],
+    hdrs = ["lift_spec.h"],
+    copts = COPTS,
+)
+
+cc_binary(
+    name = "a64lift",
+    srcs = [
+        "a64lift_main.c",
+        "lift_dec_fp.c",
+        "lift_dec_int.c",
+        "lift_dec_int_cond.c",
+        "lift_dec_mem.c",
+        "lift_dec_simd.c",
+        "lift_dec_simd_fp.c",
+        "lift_dec_simd_fp_misc.c",
+        "lift_dec_simd_int.c",
+        "lift_ir.c",
+        "lift_ir.h",
+        "lift_ir_flags.c",
+        "lift_ir_mod.c",
+    ],
+    copts = COPTS,
+    deps = [
+        ":lift_spec",
+        "//translate/arm64e:a64x",
+    ],
+)
+
+a64x_llvm_lift_bundle(
+    name = "lifted_24B119",
+    unit_groups = LIFTED_24B119_UNITS,
+)
+
+filegroup(
+    name = "specs_24b119",
+    srcs = glob(["specs_24b119/*.lift"]),
+)
+
+host_test(
+    name = "lift_verify_test",
+    srcs = [
+        "lift_jit.h",
+        "lift_verify_cg_test.cpp",
+        "lift_verify_common.h",
+        "lift_verify_test.cpp",
+    ],
+    copts = [
+        "-O2",
+        "-fno-sanitize=function",
+    ],
+    data = [
+        ":lifted_24B119",
+        ":specs_24b119",
+    ],
+    deps = [
+        ":lift_spec",
+        "//translate/arm64e/opt:a64opt_host",
+        "//translate/arm64e/test:a64x",
+        "//translate/arm64e/test:macho",
+    ],
+)

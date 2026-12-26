@@ -1,0 +1,14 @@
+name switch_lift_rb_apply_color_matrix_tile
+dylib /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox
+symbol __ZZN2RB20dispatch_apply_tilesIZNS_18Typed_vImageBufferIDv4_DF16_E18apply_pixel_valuesIZNS_9CGContext18apply_color_matrixERKNS_11ColorMatrixEbE3$_1EEvRKT_EUlmmmmE_EEvmmSC_ENUlPvmE_8__invokeESE_m
+va 0x1b3bd62f0
+abi void ptr:x0 i64:x1
+fp16 widen
+words
+a941200d 9ac8082b 9b08856c f9400408 cb0c1d09 f102013f 5280100e 9a8e3129
+d379e16a cb0b1dad f10201bf 9a8e31ad 8b0b1dab eb0b015f 540003a2 d379e18c
+f940000d f94001ae f94001cf f9400dd0 9b0a7e10 8b1001f1 8b0c0e2f eb0c011f
+54000200 d2800010 aa0903f1 f94005a0 fc7079e0 6d400801 fd401003 0f001023
+0f101043 6d410801 0f201023 0f301043 fc3079e3 91000610 f1000631 54fffe81
+9100054a eb0b015f 54fffd01 d65f03c0
+end

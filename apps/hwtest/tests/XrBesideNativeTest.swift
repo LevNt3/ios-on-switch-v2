@@ -18,9 +18,7 @@ struct XrBesideNativeTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let alone = try await scene(gpu, beside: false)
         let beside = try await scene(gpu, beside: true)
         let wordsOff = Self.texelsApart(alone.words, beside.words, bytes: 4)
@@ -51,11 +49,7 @@ struct XrBesideNativeTest: HWTest {
         let targets = Targets(xr: xr, neighbour: beside ? r8 : nil, state: draw)
         try await gpu.run { commands in
             Self.pass(commands, targets, .clear, left, across: -1 ... 0)
-            let b = MTLRenderPassDescriptor()
-            b.colorAttachments[0].texture = sampled
-            b.colorAttachments[0].loadAction = .dontCare
-            b.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: b)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(sampled, load: .dontCare))!
             var corners = GPU.fullScreen
             e.setRenderPipelineState(read)
             e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
@@ -80,11 +74,7 @@ struct XrBesideNativeTest: HWTest {
         across: ClosedRange<Float>
     ) {
         let (xr, neighbour, state) = (t.xr, t.neighbour, t.state)
-        let p = MTLRenderPassDescriptor()
-        p.colorAttachments[0].texture = xr
-        p.colorAttachments[0].loadAction = load
-        p.colorAttachments[0].clearColor = XrSrgb.clears[1]
-        p.colorAttachments[0].storeAction = .store
+        let p = GPU.pass(xr, load: load, clear: XrSrgb.clears[1])
         if let neighbour {
             p.colorAttachments[1].texture = neighbour
             p.colorAttachments[1].loadAction = load

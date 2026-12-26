@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "beacon.h"
-#include <stddef.h>
+#include "test_support.h"
 
 static union {
     uint64_t alignment;
@@ -18,17 +18,10 @@ volatile uint32_t switch_beacon_test_results[2], switch_beacon_test_done;
         ++switch_beacon_test_results[1];                     \
     } while (0)
 
-static void switch_zero(void *memory, size_t length)
-{
-    for (size_t index = 0; index < length; ++index)
-        ((uint8_t *)memory)[index] = 0;
-}
+#define switch_zero    switch_test_zero
+#define switch_write16 switch_a3_wr16
 
-static void switch_write16(void *memory, uint16_t value)
-{
-    ((uint8_t *)memory)[0] = (uint8_t)value;
-    ((uint8_t *)memory)[1] = (uint8_t)(value >> 8);
-}
+SWITCH_A3_DEFINE_SINGLE_HEAP(128)
 
 static void switch_timestamp(uint64_t timestamp)
 {
@@ -187,7 +180,10 @@ void switch_beacon_test_run(void)
 #endif
     SWITCH_CHECK(switch_bound(0x100b, 1000000, &bound) == 0 && bound == 1101800);
     SWITCH_CHECK(switch_bound(0x100b, 1101799, &bound) == 0 && bound == 1101800);
-    SWITCH_CHECK(switch_bound(0x100b, 1101800, &bound) == -16);
+    SWITCH_CHECK(switch_bound(0x100b, 1101800, &bound) == 0 && bound == 1204200);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000 + 3 * 102400, &bound) == 0 && bound == 1409000);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000 + 11 * 102400, &bound) == 0 && bound == 1101800 + 11 * 102400);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000 + 12 * 102400, &bound) == -16);
     SWITCH_CHECK(switch_bound(0x100b, 999999, &bound) == -16);
     SWITCH_CHECK(switch_bound(0x1006, 1000000, &bound) == -25);
     switch_cfg.bytes[216] ^= 1;
@@ -214,7 +210,23 @@ void switch_beacon_test_run(void)
     switch_frame[38] = 0;
     switch_frame[40] = 1;
     switch_observe(1000000);
-    SWITCH_CHECK(switch_bound(0x100b, 1000000, &bound) == -16);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000, &bound) == -11);
+    SWITCH_CHECK(switch_bound(0x100b, 1016383, &bound) == -11);
+    SWITCH_CHECK(switch_bound(0x100b, 1016384, &bound) == 0 && bound == 1101800);
+    switch_setup();
+    switch_info.bytes[0x60] = 1;
+    switch_frame[38] = 0;
+    switch_frame[39] = 1;
+    switch_observe(1000000);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000 + 3 * 102400, &bound) == 0);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000 + 4 * 102400, &bound) == -16);
+    switch_setup();
+    switch_info.bytes[0x60] = 5;
+    switch_frame[38] = 1;
+    switch_frame[39] = 5;
+    switch_observe(1000000);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000 + 15 * 102400, &bound) == 0);
+    SWITCH_CHECK(switch_bound(0x100b, 1000000 + 16 * 102400, &bound) == -16);
     switch_setup();
     switch_frame[38] = 0;
     switch_observe(1000000);

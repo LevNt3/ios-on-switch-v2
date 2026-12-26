@@ -26,6 +26,10 @@ struct switch_gpu_backing_token;
 // (switch_gpu_backing_scanout), so a sole GM20B producer's own completion may stand for the present: the GPU driver
 // queues no job and its interrupt pass completes the offer once the producer's writes are in DRAM.
 #define TEGRA_SCANOUT_COPY_PRODUCER_WATCH 4u
+// flags, with FENCE_ONLY: the source is compressed C32_2CRA (0xdb) and display CDE needs horizontal (CDE-H,
+// unrotated row scan) or vertical (CDE-V, SCAN_COLUMN) compbits converted from GM20B CBC before scanout.
+#define TEGRA_SCANOUT_COPY_CDE_H 8u
+#define TEGRA_SCANOUT_COPY_CDE_V 16u
 // Tiled IOSurfaces (the GPU renders them block-linear, the display scans them as such): laid out by the GPU driver's one
 // rule (drivers/TegraGM20B/TegraGM20BLayout.h, NIL's, its block height lowered to fit the allocation:
 // TegraGM20BLayoutFit.h) in the surface's own pages, under the generic 16Bx2 PTE kind; rows of width x bytes per pixel
@@ -105,6 +109,27 @@ void tgm_present_filter_callout(void (*fn)(void *ctx, int status), void *ctx);
 #define TEGRA_SCANOUT_SOURCE_LOST (-5)
 // REFUSED: the write was never accepted (its submission refused, its writer promise given up); its client was told.
 #define TEGRA_SCANOUT_SOURCE_REFUSED (-8)
+// CDE_RETRY: a promised frame turned out to have >1 ZBC clear color once submitted; re-queue so GPU CE decompresses it.
+#define TEGRA_SCANOUT_CDE_RETRY (-11)
+
+struct switch_gpu_cde_info {
+    uint8_t compressed;
+    uint8_t multi_zbc;
+    uint8_t contiguous;
+    uint8_t valid_mode;
+    uint8_t promised;
+    uint32_t kind;
+    uint32_t zbc_color;
+    uint32_t compbits_pages;
+    uint64_t compbits_pa;
+    uint64_t valid_content;
+    uint64_t content;
+};
+
+// Provided by the GPU driver (weak in NativeLegacyDisplay): queries CDE eligibility and compbit buffer for the
+// surface starting at `pa` (with mode = TEGRA_SCANOUT_COPY_CDE_H or _V), lazily allocating its compbit pages.
+int tegra_gm20b_surface_cde_info(uint64_t pa, uint32_t width, uint32_t height, uint32_t mode,
+                                 struct switch_gpu_cde_info *out);
 // Provided by the GPU driver (weak in NativeLegacyDisplay): whether the display's accepted offer is still the GPU driver's, its
 // completion not yet delivered. The driver owns an accepted offer's deadline: 1 s after the offer it names the channel and
 // seqno the copy waits for, kills a client's hung channel (the offer then completes with the kill's TEGRA_SCANOUT_SOURCE_*

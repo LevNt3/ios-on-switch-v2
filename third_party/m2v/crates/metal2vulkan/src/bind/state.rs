@@ -799,6 +799,11 @@ pub struct VertexAmplification {
     /// counts the samples of every amplification (AMP Metal probe 1). Not set by default.
     #[cfg_attr(feature = "serde", serde(default))]
     pub one_at_a_time: bool,
+    /// Opt-in single-instanced-draw amplification lowering (`AmplificationDraws::instanced`) when
+    /// up to 2 amplifications are drawn without framebuffer fetch or fixed-function per-instance
+    /// vertex buffers.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub instanced: bool,
 }
 
 impl VertexAmplification {
@@ -809,6 +814,7 @@ impl VertexAmplification {
             count,
             view_mappings,
             one_at_a_time: false,
+            instanced: false,
         }
     }
 

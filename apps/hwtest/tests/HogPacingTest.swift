@@ -96,38 +96,21 @@ struct HogArm {
 @MainActor
 final class HogScene: NSObject {
     private let animate: (Int) -> Void
-    private let probe: FrameProbe
-    private var link: CADisplayLink?
-    private var frame = 0
+    private var driver: ProbedLinkDriver!
     private var ticks: [(timestamp: Double, lateMs: Double)] = []
 
     init(_ stage: UIView) {
-        let screen = UIScreen.main.bounds
-        animate = PacingTests.text.build(stage, screen)
-        probe = FrameProbe(frame: CGRect(x: screen.width - 58, y: 10, width: 48, height: 48))
-        stage.layer.addSublayer(probe.layer)
+        animate = PacingTests.text.build(stage, UIScreen.main.bounds)
         super.init()
+        driver = ProbedLinkDriver(stage: stage) { [weak self] link, frame in
+            guard let self else { return }
+            self.ticks.append((link.timestamp, (CACurrentMediaTime() - link.targetTimestamp) * 1000))
+            self.animate(frame)
+        }
     }
 
-    func start() {
-        probe.start()
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        link.add(to: .main, forMode: .common)
-        self.link = link
-    }
-
-    func stop() async {
-        link?.invalidate()
-        link = nil
-        await probe.stop()
-    }
-
-    @objc private func tick(_ link: CADisplayLink) {
-        frame += 1
-        ticks.append((link.timestamp, (CACurrentMediaTime() - link.targetTimestamp) * 1000))
-        animate(frame)
-    }
+    func start() { driver.start() }
+    func stop() async { await driver.stop() }
 
     /// `arm`'s spinners from now for `warmUp + seconds`, the window the last `seconds` of that.
     func measure(_ arm: HogPacingTest.Arm, warmUp: Double, seconds: Double) async -> HogArm {
@@ -135,7 +118,7 @@ final class HogScene: NSObject {
         let from = started + warmUp, to = from + seconds
         let spinners = await Spinners.run(arm.threads, arm.qos, until: to, otherwise: from + seconds)
         let window = ticks.filter { $0.timestamp >= from && $0.timestamp <= to }
-        let shown = probe.presented(from: from, to: to)
+        let shown = driver.probe.presented(from: from, to: to)
         let result = HogArm(
             arm: arm, link: Pacing(times: window.map(\.timestamp), period: 1.0 / 60),
             present: Pacing(times: shown.sorted(), period: 1.0 / 60),

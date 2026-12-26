@@ -30,7 +30,10 @@ kernel_headers()
 kernel_driver(
     name = "NativeKeyStoreEvents",
     srcs = ["NativeKeyStoreEvents.cpp"],
-    hdr_deps = [],
+    hdr_deps = [
+        "kits/SwitchLock",
+        "kits/SwitchTime",
+    ],
     late = ["NativeKeyStoreEvents.cpp"],
 )
 
@@ -46,5 +49,6 @@ kernel_driver(
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchMMIO",
+        "kits/SwitchLock",
     ],
 )

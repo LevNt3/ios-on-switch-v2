@@ -102,7 +102,7 @@ bool nmb_offline_compute_pipeline_compiles(const NmbOfflineComputePipelineDescri
     return false;
 }
 
-bool nmb_offline_compute_pipeline_facts(const NmbOfflineComputePipelineDescriptor *, uint32_t[3])
+bool nmb_offline_compute_pipeline_facts(const NmbOfflineComputePipelineDescriptor *, uint32_t[4])
 {
     return false;
 }

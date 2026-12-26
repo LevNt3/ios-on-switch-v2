@@ -111,6 +111,15 @@ static inline void switch_dcache_invalidate_lines(const volatile void *va, size_
         SWITCH_DCACHE_RUN("ivac", at, end);
 }
 
+static inline void switch_dcache_invalidate_aligned_lines(const volatile void *base, size_t offset, size_t length)
+{
+    if (!length)
+        return;
+    const size_t aligned_start = offset & ~(size_t)(SWITCH_DCACHE_LINE - 1);
+    const size_t aligned_end = (offset + length + SWITCH_DCACHE_LINE - 1) & ~(size_t)(SWITCH_DCACHE_LINE - 1);
+    switch_dcache_invalidate_lines((const volatile uint8_t *)base + aligned_start, aligned_end - aligned_start);
+}
+
 static inline void switch_dcache_lines(switch_dcache_op op, const volatile void *va, size_t length)
 {
     switch (op) {

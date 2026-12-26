@@ -17,6 +17,7 @@ IOReturn switch_gpu_compiler_call(const void *owner, task_t task, uint32_t metho
 IOReturn switch_gpu_compiler_store(IOOptionBits *options, IOMemoryDescriptor **memory);
 // The connection closed: its queued requests go; the compiler's own close completes every request Unavailable
 void switch_gpu_compiler_close(const void *owner);
+extern "C" void switch_gpu_compiler_shutdown(void);
 
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 #define SWITCH_GPU_COMPILER_LINE 1

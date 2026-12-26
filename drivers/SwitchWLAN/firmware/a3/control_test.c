@@ -3,6 +3,7 @@
 #include "rx.h"
 #include "timer.h"
 #include "wire.h"
+#include "test_support.h"
 
 static uint64_t switch_now;
 static int32_t switch_clock_status, switch_ack_status, switch_timer_status;
@@ -12,22 +13,8 @@ static struct switch_a3_deadline_snapshot switch_deadline;
 static struct switch_a3_reply switch_reply;
 static uint64_t switch_input[32], switch_output[12];
 static int32_t switch_transport;
-uint32_t switch_control_test_results[14];
-volatile uint32_t switch_control_test_done;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
-static void switch_copy(void *output, const void *input, uint32_t length)
-{
-    uint8_t *out = output;
-    const uint8_t *in = input;
-    for (uint32_t index = 0; index < length; ++index)
-        out[index] = in[index];
-}
+SWITCH_A3_CONTROL_RESULTS(14);
+#define switch_copy switch_test_copy
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {

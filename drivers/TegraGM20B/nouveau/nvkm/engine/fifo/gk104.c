@@ -29,6 +29,7 @@
 #include "runq.h"
 
 #include <core/gpuobj.h>
+#include <subdev/instmem.h>
 #include <subdev/mc.h>
 #include <subdev/mmu.h>
 #include <subdev/top.h>
@@ -65,6 +66,9 @@ gk104_chan_bind_inst(struct nvkm_chan *chan)
 {
 	struct nvkm_device *device = chan->cgrp->runl->fifo->engine.subdev.device;
 
+	if (chan->inst && chan->inst->memory)
+		chan->inst->memory->switch_wo = false;
+	nvkm_instobj_batch_sync(device);
 	nvkm_wr32(device, 0x800000 + (chan->id * 8), 0x80000000 | chan->inst->addr >> 12);
 }
 
@@ -441,6 +445,8 @@ gk104_runl_commit(struct nvkm_runl *runl, struct nvkm_memory *memory, u32 start,
 		WARN_ON(1);
 		return;
 	}
+
+	nvkm_instobj_batch_sync(device);
 
 	spin_lock_irq(&fifo->lock);
 	nvkm_wr32(device, 0x002270, (target << 28) | (addr >> 12));

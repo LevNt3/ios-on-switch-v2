@@ -26,10 +26,7 @@ struct StateSegmentsPathTest: HWTest {
     static let added: [UInt8] = [20, 30, 40, 0]
 
     func run(_: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         guard before["state_segment_binds"] != nil else {
             return .skip(GM20BFacade.missing("state_segment_binds", on: gpu.device))
@@ -52,12 +49,11 @@ struct StateSegmentsPathTest: HWTest {
             committed.append(
                 try gpu.commit { commands in
                     for pass in 0 ..< 2 {
-                        let descriptor = MTLRenderPassDescriptor()
-                        descriptor.colorAttachments[0].texture = target
-                        descriptor.colorAttachments[0].loadAction = pass == 0 ? .clear : .load
-                        descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                        descriptor.colorAttachments[0].storeAction = .store
-                        let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                            target,
+                            load: pass == 0 ? .clear : .load,
+                            clear: GPU.black
+                        ))!
                         Self.quad(encoder, a, Self.opaque(frame), x: 0)
                         Self.quad(encoder, b, Self.added, x: 0)
                         Self.quad(encoder, a, Self.opaque(frame), x: Self.width / 2)
@@ -125,11 +121,7 @@ struct StateSegmentsPathTest: HWTest {
                 buffers.append(
                     try gpu.commit { commands in
                         if arm == 0 { _ = GM20BFacade.inlineStates(in: commands) }
-                        let descriptor = MTLRenderPassDescriptor()
-                        descriptor.colorAttachments[0].texture = drawn
-                        descriptor.colorAttachments[0].loadAction = .clear
-                        descriptor.colorAttachments[0].storeAction = .store
-                        let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(drawn))!
                         for i in 0 ..< Self.switches {
                             Self.quad(encoder, i % 2 == 0 ? a : b, i % 2 == 0 ? Self.opaque(i % 16) : Self.added, x: 0)
                         }

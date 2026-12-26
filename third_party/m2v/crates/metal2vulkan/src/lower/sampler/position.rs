@@ -358,6 +358,12 @@ pub(super) fn plan(
     (shape, integer): (ImageShape, bool),
 ) -> Result<Option<Snap>, Error> {
     let metal_sampler = cx.profile.device_samples();
+    let metal_own = cx
+        .profile
+        .fields()
+        .enabled
+        .properties
+        .contains(&crate::device::requirements::VkProperty::MetalSampler);
     // A constexpr sampler's state, and whether its coordinate is in texels (not a cube's).
     let state = match stat {
         Some((SamplerRef::Constexpr(words), c)) => Some((
@@ -413,7 +419,7 @@ pub(super) fn plan(
             if state.as_ref().is_some_and(|(s, pixel)| {
                 *pixel
                     && plane > 0
-                    && metal_sampler
+                    && metal_own
                     && !integer
                     && s.min_filter == Filter::Linear
                     && s.mag_filter == Filter::Linear
@@ -441,7 +447,7 @@ pub(super) fn plan(
         // filters say, its pixel sampler's texel centre.
         SampleOp::Sample { .. }
             if plane > 0
-                && metal_sampler
+                && metal_own
                 && !integer
                 && !matches!(stat, Some((SamplerRef::Constexpr(_), _))) =>
         {

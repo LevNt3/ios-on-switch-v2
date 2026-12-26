@@ -9,6 +9,8 @@
 #include "native_plane.h"
 #include "surface_refusal.h"
 #include "texture_shape.h"
+#include "xr_pools.h"
+#include "vic_convert.h"
 #include "ycbcr.h"
 #include "zeta.h"
 #include <mach/vm_page_size.h>
@@ -67,13 +69,6 @@ bool blockSurface(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane)
            IOSurfaceGetWidth(s) && !(d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
 }
 
-// Whether a texture of this descriptor is made to be rendered into or stored to, as the kernel's layout decision takes it
-// (TegraGM20BLayout.h): a surface whose first texture says Unknown is left pitch, as the CPU may produce it
-bool producesTexture(MTLTextureDescriptor *d)
-{
-    return d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite);
-}
-
 // RGB10A8_2P_XR10 or its sRGB twin over a surface of one plane, or over the last plane of several: BGR10_XR's words
 // (TegraGM20BMetalXrPlanes.h xrWordsFormat). An M4 Max's passes and kernel stores write them with bits 30 and 31 clear (m2v-textures4
 // probes/more.mm ff), which BGR10_XR's write sets, so the driver takes one sampled alone
@@ -103,7 +98,7 @@ bool makeXrWords(SwitchMetalTexture *t, IOSurfaceRef s)
         t->_cpuRows = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s)) + offset;
         t->_cpuPitch = pitch;
     }
-    if (!keepExtendedRange(d, t->_raw, false) || !t->_raw.standIn) {
+    if (!keepExtendedRange(d, t->_raw, true) || !t->_raw.standIn) {
         gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
         gRM->raw->destroyTexture(t->_raw);
         return false;
@@ -136,9 +131,10 @@ bool makeSurfaceTexelBuffer(SwitchMetalTexture *t, IOSurfaceRef s, uint64_t offs
 // A YCbCr texture's plan (ycbcr.h): Metal reads it converted by the surface's range and matrix, that through the sRGB curve,
 // or its codes, which the driver draws into an image of its own with the pack's conversion state (pack/ycbcr.metal, exact
 // against Metal's reads: test/ycbcroracle.mm) before the work that samples it. Null when taken, else the rule that refused it.
-const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrPlan &out)
+static const char *ycbcrPlanFacts(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrFacts &f,
+                                  gm20b::YcbcrPlan &out)
 {
-    gm20b::YcbcrFacts f;
+    f = {};
     f.pixelFormat = uint32_t(d.pixelFormat);
     f.fourcc = IOSurfaceGetPixelFormat(s);
     const size_t count = IOSurfaceGetPlaneCount(s);
@@ -188,6 +184,12 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
     return why;
 }
 
+const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrPlan &out)
+{
+    gm20b::YcbcrFacts f;
+    return ycbcrPlanFacts(d, s, plane, f, out);
+}
+
 @interface SwitchMetalDevice (SurfaceTextures)
 @end
 
@@ -195,108 +197,187 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)plane
 {
-    return swizzled([self gm20bSurfaceTexture:d iosurface:s plane:plane], d.swizzle);
+    SwitchMetalTexDesc desc;
+    gm20bReadTexDesc(d, desc);
+    id<MTLTexture> tex = [self gm20bSurfaceTexture:d desc:desc iosurface:s plane:plane];
+    return identitySwizzle(desc.swizzle) ? tex : swizzled(tex, desc.swizzle);
 }
 
 - (id<MTLTexture>)gm20bSurfaceTexture:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)plane
 {
+    SwitchMetalTexDesc desc;
+    gm20bReadTexDesc(d, desc);
+    return [self gm20bSurfaceTexture:d desc:desc iosurface:s plane:plane];
+}
+
+- (id<MTLTexture>)gm20bSurfaceTexture:(MTLTextureDescriptor *)d
+                                 desc:(const SwitchMetalTexDesc &)desc
+                            iosurface:(IOSurfaceRef)s
+                                plane:(NSUInteger)plane
+{
     SWITCH_API(ApiObject);
     if (!s)
         return nil;
-    if (gm20b::ycbcrMetalRefuses(uint32_t(d.pixelFormat), uint32_t(d.width), uint32_t(d.height), d.usage)) {
+    const gm20b::shapes::TextureShape &shape = desc.shape;
+    if (gm20b::ycbcrMetalRefuses(shape.format, uint32_t(shape.width), uint32_t(shape.height), shape.usage)) {
         SWITCH_REFUSE_DETAIL(
-            "gm20b", "ycbcr.odd", d.pixelFormat,
+            "gm20b", "ycbcr.odd", shape.format,
             "no %lux%lu texture of format %lu and usage 0x%lx: nil, as Metal answers for a subsampled "
             "YCbCr texture of an odd size it may write (MTLDevice.h newTextureWithDescriptor:iosurface:"
             "plane:, nullable)",
-            (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)d.usage);
+            (unsigned long)shape.width, (unsigned long)shape.height, (unsigned long)shape.format,
+            (unsigned long)shape.usage);
         return nil;
     }
 #if SWITCH_FRAME_TIMELINE
     gSurfaceTextures.fetch_add(1, std::memory_order_relaxed);
 #endif
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    const uint32_t sid = IOSurfaceGetID(s);
+    void *const base = IOSurfaceGetBaseAddress(s);  // valid while the surface lives (the import retains it)
+    const size_t allocSize = IOSurfaceGetAllocSize(s);
+    const size_t planeCount = IOSurfaceGetPlaneCount(s);
+    const bool writes =
+        shape.usage == MTLTextureUsageUnknown || (shape.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+    const bool produces = (shape.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
+
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = self;
-    t->_descriptor = [d copy];
+    t->_props = desc;
+    t->_descriptor = gm20bInternTexDescriptor(desc, d, true);
     t->_kind = SwitchMetalTextureSurface;
     t->_surface = (IOSurfaceRef)CFRetain(s);
-    t->_surfaceWrites = holdSurfaceWrites(s);
+    t->_surfaceId = sid;
+    t->_surfaceWrites = holdSurfaceWritesId(sid);
     t->_plane = plane;
     gm20b::surfaceRefusal = nullptr;
+
+    // Fast path for plain non-rotated 2D single-plane IOSurfaces (the common display/layer texture wrap).
+    const bool isGm20b = gm20b::shapes::gm20bShape(shape);
+    if (__builtin_expect(isGm20b && !shape.rotation && plane == 0 && planeCount == 0 &&
+                             !gm20b::twoPlaneXr(shape.format) && !gm20b::isYcbcrFormat(shape.format) &&
+                             !gm20b::packedPlaneChannels(shape.format) &&
+                             !gm20b::blockCompressed(gm20b::formatInfo(shape.format)) && IOSurfaceGetWidth(s) != 0,
+                         1)) {
+        const size_t pitch = IOSurfaceGetBytesPerRow(s);
+        t->_gm20bOk = gRM->raw->createSurfaceTexture(sid, base, allocSize, s, 0, uint32_t(shape.width),
+                                                     uint32_t(shape.height), uint32_t(pitch), shape.format, t->_raw,
+                                                     produces);
+        keepCpuRows(t, static_cast<uint8_t *>(base), pitch);
+        if (t->_gm20bOk && !keepExtendedRange(desc, t->_raw, true)) {
+            gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
+            gRM->raw->destroyTexture(t->_raw);
+            t->_gm20bOk = false;
+        }
+        if (!t->_gm20bOk)
+            return unmadeSurfaceTexture(d, s, plane);
+        if (t->_raw.converted() || t->_raw.standIn || t->_raw.sampled || gm20b::xrPlanesPooled(t->_raw))
+            surfaceConverted(t->_surfaceWrites, true);
+        if (writes)
+            declareGpuWrites(t);
+        return (id<MTLTexture>)t;
+    }
+
+    gm20b::YcbcrFacts ycbcrFacts;
     gm20b::YcbcrPlan ycbcr;
     gm20b::Rotation turned;
     uint64_t offset;
     size_t pitch;
     planeAt(s, plane, offset, pitch);
-    void *base = IOSurfaceGetBaseAddress(s);  // valid while the surface lives (the import retains it)
     if (rotatedShape(d, s, plane, turned)) {
         t->_gm20bOk = createRotated(t, d, s, plane, turned);
     } else if (planar444(d, s, plane)) {  // RGB8_444_2P over a 4:4:4 two-plane surface: an RGBA8 image of its codes
         const uintptr_t at = uintptr_t(base);
         t->_gm20bOk = gRM->raw->createPlanarTexture(
-            IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, uintptr_t(IOSurfaceGetBaseAddressOfPlane(s, 0)) - at,
+            sid, base, allocSize, s, uintptr_t(IOSurfaceGetBaseAddressOfPlane(s, 0)) - at,
             uint32_t(IOSurfaceGetBytesPerRowOfPlane(s, 0)), uintptr_t(IOSurfaceGetBaseAddressOfPlane(s, 1)) - at,
-            uint32_t(IOSurfaceGetBytesPerRowOfPlane(s, 1)), uint32_t(d.width), uint32_t(d.height), t->_raw);
+            uint32_t(IOSurfaceGetBytesPerRowOfPlane(s, 1)), uint32_t(shape.width), uint32_t(shape.height), t->_raw);
         if (!t->_gm20bOk)
             gm20b::surfaceRefusal = gm20b::surfaceRefusal ?: "the import of its planes, or no memory for its image";
-        if (t->_gm20bOk && (d.usage & MTLTextureUsageRenderTarget) &&
-            !gRM->raw->createPlanarTarget(IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, t->_raw))
+        if (t->_gm20bOk && (shape.usage & MTLTextureUsageRenderTarget) &&
+            !gRM->raw->createPlanarTarget(sid, base, allocSize, s, t->_raw))
             SWITCH_REFUSE_DETAIL("gm20b", "planar.target", 0,
                                  "no stand-in held for a %lux%lu RGB8_444_2P render target: its passes take one of "
                                  "their command buffer's",
-                                 (unsigned long)d.width, (unsigned long)d.height);
+                                 (unsigned long)shape.width, (unsigned long)shape.height);
     } else if (xrPlanesShape(d, s, plane)) {
-        t->_gm20bOk = makeXrPlanes(t, s, uint32_t(d.width), uint32_t(d.height));
+        t->_gm20bOk = makeXrPlanes(t, s, uint32_t(shape.width), uint32_t(shape.height));
     } else if (xrWordPlaneShape(d, s, plane)) {
-        t->_gm20bOk = makeXrWordPlane(t, s, uint32_t(d.width), uint32_t(d.height));
+        t->_gm20bOk = makeXrWordPlane(t, s, uint32_t(shape.width), uint32_t(shape.height));
     } else if (xrWordsShape(d, s, plane)) {
         t->_gm20bOk = makeXrWords(t, s);
-    } else if ((gm20b::isYcbcrFormat(uint32_t(d.pixelFormat)) || gm20b::packedPlaneChannels(uint32_t(d.pixelFormat))) &&
-               !ycbcrPlan(d, s, plane, ycbcr)) {
-        // a YCbCr texture or a packed 10-bit plane: an image the pack's conversion state draws
-        t->_gm20bOk = gRM->raw->createYcbcrTexture(IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, ycbcr,
-                                                   uint32_t(d.width), uint32_t(d.height), t->_raw);
-        if (t->_gm20bOk && ycbcr.target)
-            makeYcbcrTarget(t->_raw, uint32_t(d.pixelFormat), ycbcr.store);
+    } else if ((gm20b::isYcbcrFormat(shape.format) || gm20b::packedPlaneChannels(shape.format)) &&
+               !ycbcrPlanFacts(d, s, plane, ycbcrFacts, ycbcr)) {
+        bool vicBacked = false;
+        if (!writes && gm20b::vicYcbcrEligible(ycbcrFacts, ycbcr) && gm20bVicAvailable()) {
+            const uint32_t w = uint32_t(shape.width), h = uint32_t(shape.height);
+            const size_t dstPitch = ((size_t(w) * 4) + 255) & ~size_t(255);
+            IOSurfaceRef dstSurface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+                (id)kIOSurfaceWidth : @(w),
+                (id)kIOSurfaceHeight : @(h),
+                (id)kIOSurfaceBytesPerElement : @4,
+                (id)kIOSurfaceBytesPerRow : @(dstPitch),
+                (id)kIOSurfaceAllocSize : @(dstPitch * h),
+                (id)kIOSurfacePixelFormat : @(uint32_t('RGBA')),
+            });
+            if (dstSurface) {
+                if (gRM->raw->createVicYcbcrTexture(IOSurfaceGetID(dstSurface), IOSurfaceGetBaseAddress(dstSurface),
+                                                    IOSurfaceGetAllocSize(dstSurface), dstSurface, uint32_t(dstPitch),
+                                                    ycbcr, w, h, t->_raw)) {
+                    t->_vicDstSurface = dstSurface;
+                    t->_vicSrcId = sid;
+                    t->_vicDstId = IOSurfaceGetID(dstSurface);
+                    t->_vicEligible = true;
+                    t->_gm20bOk = true;
+                    vicBacked = true;
+                } else {
+                    CFRelease(dstSurface);
+                }
+            }
+        }
+        if (!vicBacked) {
+            // a YCbCr texture or a packed 10-bit plane: an image the pack's conversion state draws
+            t->_gm20bOk = gRM->raw->createYcbcrTexture(sid, base, allocSize, s, ycbcr, uint32_t(shape.width),
+                                                       uint32_t(shape.height), t->_raw);
+            if (t->_gm20bOk && ycbcr.target)
+                makeYcbcrTarget(t->_raw, shape.format, ycbcr.store);
+        }
     } else if (gm20b::SurfaceImage image;
-               (!gm20bShape(d) || !IOSurfaceGetWidth(s)) && laidOutSurface(d, s, plane, image)) {
+               (!isGm20b || !IOSurfaceGetWidth(s)) && laidOutSurface(d, s, plane, image)) {
         // a shared texture in the device's layout of its descriptor (TegraGM20BMetalSharedTextures.mm): a surface of no rows
-        t->_gm20bOk =
-            gRM->raw->createSurfaceImage(IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, image, uint32_t(d.width),
-                                         uint32_t(d.height), uint32_t(d.pixelFormat), t->_raw);
-    } else if (d.textureType == MTLTextureTypeTextureBuffer) {
+        t->_gm20bOk = gRM->raw->createSurfaceImage(sid, base, allocSize, s, image, uint32_t(shape.width),
+                                                   uint32_t(shape.height), shape.format, t->_raw);
+    } else if (shape.type == uint32_t(MTLTextureTypeTextureBuffer)) {
         t->_gm20bOk = !texelBufferRowsRefusal(d, s) && makeSurfaceTexelBuffer(t, s, offset, pitch);
     } else if (blockSurface(d, s, plane)) {
         // its blocks in place under a pitch header (surface_textures.cpp createSurfaceTexture), rows off 32 bytes
         // through a block-linear pool image the copy engine fills from them, refreshed as the surface's seed moves
-        t->_gm20bOk = gRM->raw->createSurfaceTexture(IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, offset,
-                                                     uint32_t(d.width), uint32_t(d.height), uint32_t(pitch),
-                                                     uint32_t(d.pixelFormat), t->_raw, false);
+        t->_gm20bOk = gRM->raw->createSurfaceTexture(sid, base, allocSize, s, offset, uint32_t(shape.width),
+                                                     uint32_t(shape.height), uint32_t(pitch), shape.format, t->_raw,
+                                                     false);
     } else if (plainRowsShape(d, s, plane)) {
-        t->_gm20bOk = makePlainRows(t, s, plane, uint32_t(d.width), uint32_t(d.height));
-    } else if (gm20bShape(d) && !gm20b::twoPlaneXr(uint32_t(d.pixelFormat)) && !plane &&
-               IOSurfaceGetPlaneCount(s) <= 1) {
+        t->_gm20bOk = makePlainRows(t, s, plane, uint32_t(shape.width), uint32_t(shape.height));
+    } else if (isGm20b && !gm20b::twoPlaneXr(shape.format) && !plane && planeCount <= 1) {
         // a surface without planes, or one described by a single plane (CoreVideo's chunky surfaces): its plane's bytes
-        const size_t gpuPitch = IOSurfaceGetPlaneCount(s) == 1 ? gpuRows(pitch, d) : pitch;
-        t->_gm20bOk = gRM->raw->createSurfaceTexture(
-            IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, offset & ~15ull, uint32_t(d.width),
-            uint32_t(d.height), uint32_t(gpuPitch), uint32_t(d.pixelFormat), t->_raw, producesTexture(d));
+        const size_t gpuPitch = planeCount == 1 ? gpuRows(pitch, d) : pitch;
+        t->_gm20bOk = gRM->raw->createSurfaceTexture(sid, base, allocSize, s, offset & ~15ull, uint32_t(shape.width),
+                                                     uint32_t(shape.height), uint32_t(gpuPitch), shape.format, t->_raw,
+                                                     produces);
         keepCpuRows(t, static_cast<uint8_t *>(base) + offset, pitch);
-        if (t->_gm20bOk && !keepExtendedRange(d, t->_raw, false)) {
+        if (t->_gm20bOk && !keepExtendedRange(desc, t->_raw, true)) {
             gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
             gRM->raw->destroyTexture(t->_raw);
             t->_gm20bOk = false;
         }
-    } else if (gm20bShape(d) && !gm20b::twoPlaneXr(uint32_t(d.pixelFormat)) && plane < IOSurfaceGetPlaneCount(s)) {
+    } else if (isGm20b && !gm20b::twoPlaneXr(shape.format) && plane < planeCount) {
         // a plane as a texture of its own (a video player's R8 luma and RG8 chroma): the plane's bytes, pitch, as CoreVideo
         // lays its planes out for every other reader (never a block-linear layout the kernel would decide for the surface)
-        t->_gm20bOk = gRM->raw->createSurfaceTexture(
-            IOSurfaceGetID(s), base, IOSurfaceGetAllocSize(s), s, offset & ~15ull, uint32_t(d.width),
-            uint32_t(d.height), uint32_t(gpuRows(pitch, d)), uint32_t(d.pixelFormat), t->_raw, false);
+        t->_gm20bOk = gRM->raw->createSurfaceTexture(sid, base, allocSize, s, offset & ~15ull, uint32_t(shape.width),
+                                                     uint32_t(shape.height), uint32_t(gpuRows(pitch, d)), shape.format,
+                                                     t->_raw, false);
         keepCpuRows(t, static_cast<uint8_t *>(base) + offset, pitch);
         if (t->_gm20bOk && gm20b::nativePictureFormat(IOSurfaceGetPixelFormat(s)))
             t->_raw.nativePlane = uint32_t(plane);
-        if (t->_gm20bOk && !keepExtendedRange(d, t->_raw, false)) {
+        if (t->_gm20bOk && !keepExtendedRange(desc, t->_raw, true)) {
             gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
             gRM->raw->destroyTexture(t->_raw);
             t->_gm20bOk = false;
@@ -304,9 +385,9 @@ const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane,
     }
     if (!t->_gm20bOk)
         return unmadeSurfaceTexture(d, s, plane);
-    if (t->_raw.converted())
+    if (t->_raw.converted() || t->_raw.standIn || t->_raw.sampled || gm20b::xrPlanesPooled(t->_raw))
         surfaceConverted(t->_surfaceWrites, true);
-    if (writesTexture(d))
+    if (writes)
         declareGpuWrites(t);
 #if SWITCH_FRAME_TIMELINE
     if (t->_raw.planar || t->_raw.ycbcr)

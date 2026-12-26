@@ -55,6 +55,16 @@ constexpr uint32_t tiledCacheTileSize(uint32_t totalBpp)
     return 32u | (32u << 16);
 }
 
+constexpr uint32_t tiledCacheTilePixels(uint32_t size)
+{
+    return (size & 0xffffu) * (size >> 16);
+}
+
+constexpr bool tiledCacheSizeCompatible(uint32_t currentSize, uint32_t totalBpp)
+{
+    return uint64_t(tiledCacheTilePixels(currentSize)) * totalBpp <= 65536u;
+}
+
 inline void tiledCacheSetSize(Push &p, const TegraGM20BAbiInfo &info, uint32_t size, uint32_t &shadow)
 {
     if (!tiledCache(info) || shadow == size)

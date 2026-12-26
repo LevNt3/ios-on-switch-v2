@@ -9,8 +9,8 @@ Guard rails (every command):
   * the target is the one partition target.py selects (any size the kernel takes), Linux-data or APFS typed, not the
     FAT, not emuMMC; no other APFS or iOS entry on the card (the kernel takes the only one);
   * the hybrid MBR may list the target only as the whole partition (hekate lists l4t), never part of it.
-Writes on the FAT go only to switchroot/ios/*, bootloader/ini/ios.ini and bootloader/res/icon_ios_hue.bmp (by name), and
-remove a copy of this boot
+Writes on the FAT go only to switchroot/ios/*, bootloader/ini/ios.ini, bootloader/res/icon_ios_hue.bmp and the empty
+NEVER_INDEX file at its root (by name), and remove a copy of this boot
 entry under the project's former names (renamed.py) and the icon's former name (FORMER_ICONS); on the iPad volumes only
 to the paths the caller names.
 """
@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools.common import files, hashing, seed_manifest
-from tools.install import disks, gpt, host, renamed, target as targets
+from tools.install import disks, events, gpt, host, renamed, target as targets
 
 LINUX_MBR = 0x83
 BOOT_ENTRY = 'switchroot/ios'
@@ -38,6 +38,11 @@ INI = 'bootloader/ini/ios.ini'
 ICON = 'bootloader/res/icon_ios_hue.bmp'
 # The menu icon before Nyx tinted it (an untinted tile): hekate never reads it once the ini names ICON.
 FORMER_ICONS = ('bootloader/res/icon_ios.bmp',)
+# Spotlight's own mark on a volume it must leave alone. Without it iPadOS's index agent has UserFS search the whole
+# FAT for changes at every mount, because FAT cannot tell it when the volume last changed: 17 to 38 s of small card
+# reads in each boot's first minutes, over Nintendo's files. Files still lists and opens everything; macOS honours the
+# same file.
+NEVER_INDEX = '.metadata_never_index'
 # The user's own files in the entry's folder, which no package ships: the loader reads bootargs.txt at boot.
 BOOT_ARGS = 'bootargs.txt'
 USER_FILES = (BOOT_ARGS,)
@@ -265,30 +270,88 @@ def volumes(card: Card) -> dict[str, dict]:
     return {v['APFSVolumeUUID'].upper(): v for v in container.get('Volumes', [])}
 
 
+# Hidden from the Finder and Spotlight, which also keeps macOS's fseventsd from adding its own log to the volume, and
+# reading a file leaves its access time alone.
+MOUNT_OPTIONS = 'nobrowse,noatime'
+
+
+def _mount_options(owners: bool) -> str:
+    return f'{MOUNT_OPTIONS},{"owners" if owners else "noowners"}'
+
+
+@contextlib.contextmanager
+def _private(identifier: str, log: host.Log, mode: list[str], owners: bool) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(prefix='switch-', ignore_cleanup_errors=True) as directory:
+        disks.mount_at(identifier, directory, [*mode, '-mountOptions', _mount_options(owners)], log)
+        try:
+            yield Path(directory)
+        finally:
+            host.run('sync')
+            disks.unmount(identifier, log)
+
+
+# identifier: the file-event histories (events.kept) that were valid when this run first mounted the volume.
+_histories: dict[str, list[Path]] = {}
+
+
 @contextlib.contextmanager
 def mounted(identifier: str, log: host.Log, read_only: bool = False, owners: bool = False) -> Iterator[Path]:
-    """Mount a volume at a private mount point (nobrowse), or reuse where it already is; unmount what we mounted."""
+    """Mount a volume at a private mount point (MOUNT_OPTIONS); unmount what we mounted.
+
+    The FAT is used where macOS already has it. An iPad volume macOS mounted by itself is taken back first
+    (_take_back). A writable mount ends with the device's file-event histories as valid as this run found them
+    (events.py). An owners mount without root cannot read or stamp them, they are root's, so a mount without owners
+    does it before and after.
+    """
     current = host.mount_point(identifier)
     if current:
         info = host.disk_info(identifier) or {}
         if not read_only and not info.get('WritableVolume'):
             raise host.HostError(f'{identifier} is mounted read-only at {current}')
-        if owners == bool(info.get('GlobalPermissionsEnabled')):
+        if info.get('FilesystemType') == 'apfs':
+            _take_back(identifier, Path(current), info, log)
+        elif owners == bool(info.get('GlobalPermissionsEnabled')):
             yield Path(current)
             return
-        disks.unmount(identifier, log)
-    with tempfile.TemporaryDirectory(prefix='switch-', ignore_cleanup_errors=True) as directory:
-        mode = ['readOnly'] if read_only else []
-        disks.mount_at(
-            identifier, directory, [*mode, '-mountOptions', 'nobrowse,owners' if owners else 'nobrowse,noowners'], log
-        )
-        try:
-            if owners and os.geteuid() == 0:
-                host.run('diskutil', 'enableOwnership', directory, log=log)
-            yield Path(directory)
-        finally:
-            host.run('sync')
+        else:
             disks.unmount(identifier, log)
+    blind = owners and os.geteuid() != 0
+    if blind and not read_only and identifier not in _histories:
+        with _private(identifier, log, ['readOnly'], False) as directory:
+            _histories[identifier] = events.kept(directory)
+    with _private(identifier, log, ['readOnly'] if read_only else [], owners) as directory:
+        if not blind:
+            _histories.setdefault(identifier, events.kept(directory))
+        if owners and os.geteuid() == 0:
+            host.run('diskutil', 'enableOwnership', directory, log=log)
+        try:
+            yield directory
+        finally:
+            if not read_only and not blind:
+                events.stamp(directory, _histories[identifier])
+    if blind and not read_only and _histories[identifier]:
+        with _private(identifier, log, [], False) as directory:
+            events.stamp(directory, _histories[identifier])
+
+
+def _take_back(identifier: str, where: Path, info: dict, log: host.Log) -> None:
+    """Unmount an iPad volume macOS mounted by itself without its fseventsd writing a log there.
+
+    The marker that silences it goes on before the unmount and comes off through a mount of ours, which is a write to
+    the volume, so the histories that were valid are stamped again.
+    """
+    if info.get('WritableVolume'):
+        _histories.setdefault(identifier, events.kept(where))
+    added = events.silence(where) if info.get('WritableVolume') else []
+    log(
+        f'{identifier}: macOS had mounted it at {where}; taken back, its file-event log '
+        + ('silenced' if added else 'NOT silenced (read-only, or .fseventsd would not take the marker)')
+    )
+    disks.unmount(identifier, log)
+    if added:
+        with _private(identifier, log, [], False) as directory:
+            events.restore(directory, added)
+            events.stamp(directory, _histories.get(identifier, []))
 
 
 def boot_entry_files(package: str | Path) -> dict[str, Path]:
@@ -326,20 +389,33 @@ def sync_boot_entry(
         double = (fat_root / relative.rstrip('/')).with_name('._' + Path(relative.rstrip('/')).name)
         if double.exists() and not dry_run:
             double.unlink()
+    marked = mark_never_indexed(fat_root, dry_run)
     if not dry_run:
         host.run('sync')
     log(
-        'boot entry{}: {} {}, {} stale {}, {} unchanged'.format(
+        'boot entry{}: {} {}, {} stale {}, {} unchanged{}'.format(
             ' (dry run)' if dry_run else '',
             len(changed),
             'to update' if dry_run else 'updated',
             len(removed),
             'to remove' if dry_run else 'removed',
             len(wanted) - len(changed),
+            f'; {NEVER_INDEX} {"to add" if dry_run else "added"}' if marked else '',
         ),
         changed + ['-' + r for r in removed],
     )
     return changed, removed
+
+
+def mark_never_indexed(fat_root: str | Path, dry_run: bool = False) -> bool:
+    """Put NEVER_INDEX at the FAT's root unless something of that name is there; return whether it was missing."""
+    marker = Path(fat_root) / NEVER_INDEX
+    if marker.exists():
+        return False
+    if not dry_run:
+        files.write_bytes(marker, b'')
+        marker.with_name('._' + NEVER_INDEX).unlink(missing_ok=True)  # the AppleDouble file macOS may add beside it
+    return True
 
 
 def _copy_changed(fat_root: Path, wanted: dict[str, Path], dry_run: bool) -> list[str]:
@@ -471,3 +547,12 @@ def sync_overlay(data_root: Path, package: str | Path, log: host.Log, dry_run: b
     action = 'unchanged' if unchanged else 'updated'
     log(f'overlay: {action} ({sum(p.is_file() for p in source.rglob("*"))} files)')
     return True
+
+
+def eject(card: Card, target: object, log: host.Log) -> None:
+    """Unmount the iPad APFS container (if any) on `target` and eject `card`."""
+    container = host.container_on(target.identifier)
+    if container:
+        host.run('diskutil', 'unmountDisk', container['ContainerReference'], log=log, check=False)
+    host.run('diskutil', 'eject', card.disk, log=log)
+    log('ejected', card.disk)

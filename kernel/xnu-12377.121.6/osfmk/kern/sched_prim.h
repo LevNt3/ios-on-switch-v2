@@ -443,6 +443,8 @@ extern void processor_set_pending_AST_URGENT(processor_set_t pset, processor_t p
 extern void processor_clear_pending_AST_URGENT(processor_set_t pset, processor_t processor,
     sched_pending_AST_URGENT_clear_reason_t reason);
 
+extern uint64_t switch_sched_steal_grace_ticks;
+
 #if defined(CONFIG_SCHED_TIMESHARE_CORE)
 
 extern boolean_t        thread_update_add_thread(thread_t thread);

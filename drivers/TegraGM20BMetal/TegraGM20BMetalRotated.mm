@@ -151,9 +151,11 @@ gm20b::RotatedRefusal rotatedPassRefusal(const SwitchMetalPass &pass)
     if (!any)
         return gm20b::RotatedRefusal::None;
     p.depthStencil.texture = gm20bOf(pass.zeta[0].texture ?: pass.zeta[1].texture);
-    p.depthStencil.loaded = pass.zeta[0].load == MTLLoadActionLoad || pass.zeta[1].load == MTLLoadActionLoad;
+    p.depthStencil.loaded = (pass.zeta[0].texture && pass.zeta[0].load == MTLLoadActionLoad) ||
+                            (pass.zeta[1].texture && pass.zeta[1].load == MTLLoadActionLoad);
     p.depthStencil.stored = (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
                             (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
+    p.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
     return gm20b::turnablePass(p);
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // See direct.h. What the probe's capture reads of NVK's commands (record.cpp) is read here from what made them: m2v's plan
 // of each probe draw and NVK's rules for the layout and the descriptors (direct_encode.h).
+#include "gm20b_util.h"
 #include "direct.h"
 #include "direct_heap.h"
 #include "direct_nvk.h"
@@ -45,12 +46,9 @@ std::string hex(uint64_t v)
     return b;
 }
 
-uint64_t fnv(const void *p, size_t n, uint64_t h = 0xcbf29ce484222325ull)
+uint64_t fnv(const void *p, size_t n, uint64_t h = kFnvOffset)
 {
-    const uint8_t *b = static_cast<const uint8_t *>(p);
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
+    return fnv1a(p, n, h);
 }
 
 // A compiled stage as the capture names a program (nvdec's: the FNV-1a of its image, then its data)
@@ -313,6 +311,7 @@ bool layout(const NmbDirectDraw &d, std::vector<LayoutEntry> &out, std::string &
                 e.tex = w.viewType == kViewType3D ? Tex::Texture3D : Tex::Slot;
                 e.texSlot = uint8_t(w.slot);
                 e.texArrayView = w.viewType == kViewType2DArray;
+                e.texRawUnorm = w.rawUnorm != 0;
                 if ((w.type == StorageImage || w.type == StorageTexelBuffer) && w.stage == 2) {
                     if (!w.format) {
                         why = "a storage texture at fragment slot " + std::to_string(w.slot) + " of no format";
@@ -430,13 +429,44 @@ bool emitted(const std::string &key, const Stages &stages, const std::vector<uin
     return true;
 }
 
+// The fragment program's split as a record holds it (NVK made none where it saves nothing)
+void splitInto(const void *split, bool &hasSplit, PackSplit &splitRecord, CapturedProgram (&splitPrograms)[2])
+{
+    if (!split)
+        return;
+    NvkSplitParts parts;
+    switch_compile_split_parts(split, &parts);
+    const NvkSplitLayout &l = parts.layout;
+    if (parts.fs.cbufCount > kSplitProgramCbufs || l.prologueCbufs > kQmdCbufs || l.uboCount > sizeof l.uboCbuf)
+        return;
+    PackSplit &r = splitRecord;
+    r.thresholdPixels = parts.thresholdPixels;
+    r.frontierBytes = uint16_t(l.frontierBytes);
+    r.frontierCbuf = l.frontierCbuf;
+    r.uboCount = l.uboCount;
+    r.shaderDataCbuf = l.shaderDataCbuf;
+    r.prologueCbufs = l.prologueCbufs;
+    memcpy(r.uboCbuf, l.uboCbuf, l.uboCount);
+    r.batchVersion = l.batchVersion;
+    r.batchThreads = l.batchThreads;
+    if (!splitQmd(parts.prologue, r.qmd))
+        return;
+    r.cost = parts.cost;
+    if (!usableSplitMetadata(r))
+        return;
+    splitPrograms[0] = programOf(parts.fs);
+    splitPrograms[1] = programOf(parts.prologue);
+    hasSplit = true;
+}
+
 // Each stage's program variant (pack.h PackVariant): residual 0, compiled with the root push words that hold uniform
 // bind residuals (residual.h) as the constant 0, so a uniform read is a constant-buffer operand at an immediate offset.
 // A stage's variant is kept only where its code differs, nothing else a record says of it does, and its own uniform ranges
 // hold the residual it assumes zero. The proven chip facts are every program's (kTexsF16Proven), the generic's too: a
 // variant assuming them alone, or one beside its twin without them, would be a program no draw selects.
 void programVariants(const NmbDirectState &state, const StageCompile &compile, const NakLayoutData &layout,
-                     OutputTargets targets, const XrPlaneBindings &xrPlanes, const Stages &generic, RuntimeRecord &out)
+                     OutputTargets targets, const XrPlaneBindings &xrPlanes, const Stages &generic, bool splits,
+                     RuntimeRecord &out)
 {
     uint32_t residual[2] = {}, zeroPush = 0;
     const PackPipeline &p = out.pipeline;
@@ -455,7 +485,7 @@ void programVariants(const NmbDirectState &state, const StageCompile &compile, c
         return;
     Stages stages(compile, layout, xrPlanes);
     std::string why;
-    if (stages.compile(state, targets, false, why, zeroPush, kTexsF16Proven) != CompileOutcome::Made)
+    if (stages.compile(state, targets, splits && residual[1], why, zeroPush, kTexsF16Proven) != CompileOutcome::Made)
         return;
     for (uint32_t k = 0; k < 2; k++) {
         const EmitProgram a = generic.emit(int(k)), b = stages.emit(int(k));
@@ -464,8 +494,11 @@ void programVariants(const NmbDirectState &state, const StageCompile &compile, c
             program.farUbos != out.programs[k].farUbos || a.earlyFragmentTests != b.earlyFragmentTests ||
             a.interlockControl != b.interlockControl || a.usesSampleShading != b.usesSampleShading || !residual[k])
             continue;
+        RuntimeRecord::Variant v{residual[k], program};
+        if (k == 1 && splits)
+            splitInto(stages.split(1), v.split, v.splitRecord, v.splitPrograms);
         out.pipeline.variantCount[k] = 1;
-        out.variants.push_back({residual[k], program});
+        out.variants.push_back(std::move(v));
     }
 }
 
@@ -479,6 +512,7 @@ bool drawnWords(const NmbDirectState &state, RecordParts &parts, std::string &wh
             other.viewportCountWord != d.viewportCountWord ||
             other.amplificationLayerWord != d.amplificationLayerWord ||
             other.amplificationViewportWord != d.amplificationViewportWord ||
+            other.amplificationInstanced != d.amplificationInstanced ||
             memcmp(other.pulledStrides, d.pulledStrides, sizeof d.pulledStrides)) {
             why = "probe draws that place a drawn push word apart";
             return false;
@@ -490,6 +524,7 @@ bool drawnWords(const NmbDirectState &state, RecordParts &parts, std::string &wh
     parts.amplificationMax = uint8_t(d.amplificationMax > 1 ? d.amplificationMax : 0);
     parts.amplificationIdWord = uint8_t(d.amplificationIdWord);
     parts.amplificationCountWord = uint8_t(d.amplificationCountWord);
+    parts.amplificationInstanced = d.amplificationInstanced != 0;
     parts.arrayLengthWord = uint8_t(d.arrayLengthWord);
     parts.viewportCountWord = uint8_t(d.viewportCountWord);
     static_assert(sizeof d.pulledStrides / sizeof d.pulledStrides[0] == kPulledStrides, "NmbDirectDraw's strides");
@@ -552,36 +587,6 @@ void turnedVariant(const NmbDirectState &state, const StageCompile &compile, con
     out.pipeline.variantCount[1]++;
 }
 
-// The fragment program's split as a record holds it (NVK made none where it saves nothing)
-void splitInto(const void *split, RuntimeRecord &out)
-{
-    if (!split)
-        return;
-    NvkSplitParts parts;
-    switch_compile_split_parts(split, &parts);
-    const NvkSplitLayout &l = parts.layout;
-    if (parts.fs.cbufCount > kSplitProgramCbufs || l.prologueCbufs > kQmdCbufs || l.uboCount > sizeof l.uboCbuf)
-        return;
-    PackSplit &r = out.splitRecord;
-    r.thresholdPixels = parts.thresholdPixels;
-    r.frontierBytes = uint16_t(l.frontierBytes);
-    r.frontierCbuf = l.frontierCbuf;
-    r.uboCount = l.uboCount;
-    r.shaderDataCbuf = l.shaderDataCbuf;
-    r.prologueCbufs = l.prologueCbufs;
-    memcpy(r.uboCbuf, l.uboCbuf, l.uboCount);
-    r.batchVersion = l.batchVersion;
-    r.batchThreads = l.batchThreads;
-    if (!splitQmd(parts.prologue, r.qmd))
-        return;
-    r.cost = parts.cost;
-    if (!usableSplitMetadata(r))
-        return;
-    out.splitPrograms[0] = programOf(parts.fs);
-    out.splitPrograms[1] = programOf(parts.prologue);
-    out.split = true;
-}
-
 }  // namespace
 
 StageCompile StageCompile::linked(bool ranked)
@@ -637,8 +642,7 @@ CompileOutcome directRecord(const NmbDirectState &state, const StageCompile &com
         return CompileOutcome::Refused;
     }
     // a split prologue binds its own constant buffers, set 1 not among them
-    const bool splits = split && !storage.storageMask && !heap.arrays && !draw.spillWords[0] && !draw.spillWords[1] &&
-                        splitsFragment(state);
+    const bool splits = split && !heap.arrays && !draw.spillWords[0] && !draw.spillWords[1] && splitsFragment(state);
     Stages stages(compile, nakLayout, xrPlanes);
     if (const CompileOutcome compiled = stages.compile(state, outputTargets(key), splits, why, 0, kTexsF16Proven);
         compiled != CompileOutcome::Made)
@@ -736,9 +740,9 @@ CompileOutcome directRecord(const NmbDirectState &state, const StageCompile &com
     out.pipeline.xrSlots = xrSlots;
     out.splitTried = split && splitsFragment(state);
     if (splits)
-        splitInto(stages.split(1), out);
+        splitInto(stages.split(1), out.split, out.splitRecord, out.splitPrograms);
     if (variants && state.stageCount == 2)
-        programVariants(state, compile, nakLayout, outputTargets(key), xrPlanes, stages, out);
+        programVariants(state, compile, nakLayout, outputTargets(key), xrPlanes, stages, splits, out);
     turnedVariant(state, compile, nakLayout, outputTargets(key), xrPlanes, stages, out);
     return CompileOutcome::Made;
 }

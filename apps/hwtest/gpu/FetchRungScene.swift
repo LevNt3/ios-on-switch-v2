@@ -29,25 +29,12 @@ public enum FetchRungScene {
         _ line: PipelineLine, library: MTLLibrary, gpu: GPU, draws: Int, runs: Int
     ) async throws -> (Double, String) {
         let pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
-        var targets: [MTLTexture] = []
-        for color in line.colors.sorted(by: { $0.index < $1.index }) {
-            guard let format = MTLPixelFormat(rawValue: color.format) else {
-                throw TestFailure("attachment format \(color.format)")
-            }
-            targets.append(try gpu.texture(format, width, height))
-        }
+        let targets = try BlendTwinScene.targets(line, gpu, width, height)
         let source = try CAStateSweep.patternTexture(gpu, premultiplied: true)
         let sampler = try CAStateSweep.linearSampler(gpu.device)
         let cover = CAState.rectangle(x0: -1, y0: -1, x1: 1, y1: 1, color: SIMD4(0.45, 0.1, 0.3, 0.5))
         let draw = { (commands: MTLCommandBuffer) in
-            let pass = MTLRenderPassDescriptor()
-            for (index, target) in targets.enumerated() {
-                pass.colorAttachments[index].texture = target
-                pass.colorAttachments[index].loadAction = .clear
-                pass.colorAttachments[index].clearColor = CAStateSweep.premultipliedClear
-                pass.colorAttachments[index].storeAction = .store
-            }
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: BlendTwinScene.pass(targets))!
             encoder.setRenderPipelineState(pipeline)
             CAStateSweep.bind(encoder, source: source, sampler: sampler)
             var vertices = cover
@@ -88,13 +75,7 @@ public enum FetchRungScene {
         _ line: PipelineLine, layers: Int, frames: Int, library: MTLLibrary, gpu: GPU
     ) async throws -> (bytes: [UInt8], rung2: [Int], paths: String) {
         let pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
-        var targets: [MTLTexture] = []
-        for color in line.colors.sorted(by: { $0.index < $1.index }) {
-            guard let format = MTLPixelFormat(rawValue: color.format) else {
-                throw TestFailure("attachment format \(color.format)")
-            }
-            targets.append(try gpu.texture(format, CAStateSweep.width, CAStateSweep.height))
-        }
+        let targets = try BlendTwinScene.targets(line, gpu, CAStateSweep.width, CAStateSweep.height)
         let source = try CAStateSweep.patternTexture(gpu, premultiplied: true)
         let sampler = try CAStateSweep.linearSampler(gpu.device)
         let layer = CAState.rectangle(x0: -1, y0: -1, x1: 1, y1: 1, color: SIMD4(0.45, 0.1, 0.3, 0.5))
@@ -103,13 +84,7 @@ public enum FetchRungScene {
         for frame in 0 ..< frames {
             let before = GM20BFacade.counters(of: gpu.device)["fetch_rung2"] ?? 0
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                for (index, target) in targets.enumerated() {
-                    pass.colorAttachments[index].texture = target
-                    pass.colorAttachments[index].loadAction = frame == 0 ? .clear : .load
-                    pass.colorAttachments[index].clearColor = CAStateSweep.premultipliedClear
-                    pass.colorAttachments[index].storeAction = .store
-                }
+                let pass = BlendTwinScene.pass(targets, load: frame == 0 ? .clear : .load)
                 let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
                 encoder.setRenderPipelineState(pipeline)
                 CAStateSweep.bind(encoder, source: source, sampler: sampler)

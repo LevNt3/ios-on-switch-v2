@@ -21,19 +21,12 @@ constexpr uint32_t kTessParameters = 0x0320, kPatch = 0x0dcc, kShaderControl = 0
 constexpr uint32_t kProgramControl = 0x2084, kProgramEvaluation = 0x20c4, kRegistersControl = 0x208c;
 constexpr uint32_t kRegistersEvaluation = 0x20cc, kBindingControl = 0x2090, kBindingEvaluation = 0x20d0;
 
-// (method, value) of every method a pushed word stream writes (push.h's encodings), in order
 std::vector<std::pair<uint32_t, uint32_t>> written(const std::vector<uint32_t> &words)
 {
     std::vector<std::pair<uint32_t, uint32_t>> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, method = (h & 0x1fff) << 2;
-        if (op == 4) {
-            out.emplace_back(method, count);
-            continue;
-        }
-        for (uint32_t k = 0; k < count && i < words.size(); k++)
-            out.emplace_back(op == 1 ? method + 4 * k : op == 5 && k ? method + 4 : method, words[i++]);
-    }
+    kernel_model::forEachPushMethod(words.data(), words.size(), [&](uint32_t, uint32_t m, uint32_t v) {
+        out.emplace_back(m, v);
+    });
     return out;
 }
 

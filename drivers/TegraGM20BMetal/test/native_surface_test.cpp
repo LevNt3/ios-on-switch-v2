@@ -137,6 +137,7 @@ struct Device {
         return currentGeneration;
     }
 
+    template <bool Writable> const Texture *nativeAccess(const Texture &, NativeSurface *&, int &);
     const Texture *nativeRead(const Texture &, NativeSurface *&, int &);
     const Texture *nativeWrite(const Texture &, NativeSurface *&, int &);
     void reapNativeSurfaces(std::vector<Bo> &, bool = false);

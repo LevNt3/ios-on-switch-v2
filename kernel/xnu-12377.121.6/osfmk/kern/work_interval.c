@@ -30,6 +30,7 @@
 #include <sys/work_interval.h>
 
 #include <kern/work_interval.h>
+#include <switch/ui_critical_tg.h>
 
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
@@ -1224,7 +1225,19 @@ kern_work_interval_create(thread_t thread,
 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
 		    work_interval->wi_creator_pid);
 
-		tg = thread_group_create_and_retain(THREAD_GROUP_FLAGS_DEFAULT);
+		uint32_t default_tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
+		if (switch_ui_critical_wi_type(create_flags, WORK_INTERVAL_TYPE_MASK,
+		    WORK_INTERVAL_TYPE_CA_RENDER_SERVER, WORK_INTERVAL_TYPE_FRAME_COMPOSITOR)) {
+			default_tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
+		} else {
+			struct thread_group *home_group = thread_group_get_home_group(thread);
+			if (home_group != NULL) {
+				default_tg_flags = thread_group_get_flags(home_group) &
+				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS);
+			}
+		}
+
+		tg = thread_group_create_and_retain(default_tg_flags);
 
 		thread_group_set_name(tg, name);
 
@@ -1447,7 +1460,15 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
 		 */
 #if CONFIG_THREAD_GROUPS
 		if (!wc_avail) {
-			tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
+			if (switch_ui_critical_wi_type(work_interval->wi_create_flags, WORK_INTERVAL_TYPE_MASK,
+			    WORK_INTERVAL_TYPE_CA_RENDER_SERVER, WORK_INTERVAL_TYPE_FRAME_COMPOSITOR)) {
+				tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
+			} else {
+				struct thread_group *home_group = thread_group_get_home_group(current_thread());
+				tg_flags = home_group != NULL ? (thread_group_get_flags(home_group) &
+				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS))
+				    : THREAD_GROUP_FLAGS_DEFAULT;
+			}
 		} else {
 			struct thread_group *home_group =
 			    thread_group_get_home_group(current_thread());

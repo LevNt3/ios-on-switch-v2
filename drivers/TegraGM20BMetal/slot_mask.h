@@ -54,12 +54,12 @@ template <typename Mask> struct SlotMaskWords;
 template <> struct SlotMaskWords<uint32_t> {
     static constexpr size_t kWords = 1;
 
-    static uint32_t &word(uint32_t &mask, size_t)
+    static constexpr uint32_t &word(uint32_t &mask, size_t)
     {
         return mask;
     }
 
-    static uint32_t word(const uint32_t &mask, size_t)
+    static constexpr uint32_t word(const uint32_t &mask, size_t)
     {
         return mask;
     }
@@ -68,12 +68,12 @@ template <> struct SlotMaskWords<uint32_t> {
 template <size_t Words> struct SlotMaskWords<WideSlotMask<Words>> {
     static constexpr size_t kWords = Words;
 
-    static uint32_t &word(WideSlotMask<Words> &mask, size_t w)
+    static constexpr uint32_t &word(WideSlotMask<Words> &mask, size_t w)
     {
         return mask.words[w];
     }
 
-    static uint32_t word(const WideSlotMask<Words> &mask, size_t w)
+    static constexpr uint32_t word(const WideSlotMask<Words> &mask, size_t w)
     {
         return mask.words[w];
     }
@@ -92,6 +92,11 @@ template <typename Mask> inline void addSlot(Mask &mask, uint32_t slot)
     SlotMaskWords<Mask>::word(mask, slot / 32) |= 1u << slot % 32;
 }
 
+template <typename Mask> inline void clearSlot(Mask &mask, uint32_t slot)
+{
+    SlotMaskWords<Mask>::word(mask, slot / 32) &= ~(1u << slot % 32);
+}
+
 template <typename Mask> inline Mask oneSlot(uint32_t slot)
 {
     Mask mask{};
@@ -99,7 +104,7 @@ template <typename Mask> inline Mask oneSlot(uint32_t slot)
     return mask;
 }
 
-template <typename Mask> inline Mask everySlot()
+template <typename Mask> constexpr Mask everySlot()
 {
     Mask mask{};
     for (size_t w = 0; w < SlotMaskWords<Mask>::kWords; ++w)
@@ -108,7 +113,7 @@ template <typename Mask> inline Mask everySlot()
 }
 
 // Slots 0 to `count` - 1
-template <typename Mask> inline Mask firstSlots(size_t count)
+template <typename Mask> constexpr Mask firstSlots(size_t count)
 {
     Mask mask{};
     for (size_t w = 0; w < SlotMaskWords<Mask>::kWords; ++w) {

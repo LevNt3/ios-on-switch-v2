@@ -5,6 +5,7 @@
 // C (thermalmonitord 0x10000f688). The service keeps the last value of each in "VirtualTemperatures" for the board's
 // own thermal decisions; a value of another kind is refused with one line per process.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -12,15 +13,34 @@
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "SwitchPower.h"
 
+namespace {
+constexpr const char *kAllowedKeys[] = {
+    "TSBH", "TS0A", "TSFD", "SS0F", "SS0C", "TK0F", "TK0C", "TK1C", "TK2C",
+};
+constexpr unsigned kAllowedCount = sizeof(kAllowedKeys) / sizeof(kAllowedKeys[0]);
+
+int keyIndex(const OSSymbol *key)
+{
+    for (unsigned i = 0; i < kAllowedCount; ++i) {
+        if (key->isEqualTo(kAllowedKeys[i]))
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+}  // namespace
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
 class AppleVTempDispatcher : public IOService {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(AppleVTempDispatcher);
     IOLock *lock = nullptr;
-    OSDictionary *temperatures = nullptr;
+    uint32_t values[kAllowedCount] = {};
+    uint32_t validMask = 0;
+    uint64_t publishSeq = 0;
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
     IOReturn setProperties(OSObject *properties) override;
 };
@@ -29,20 +49,32 @@ OSDefineMetaClassAndStructors(AppleVTempDispatcher, IOService);
 
 bool AppleVTempDispatcher::start(IOService *provider)
 {
-    lock = IOLockAlloc();
-    temperatures = OSDictionary::withCapacity(4);
-    if (!lock || !temperatures || !IOService::start(provider))
+    if (!IOService::start(provider))
         return false;
-    setProperty("VirtualTemperatures", temperatures);
+    lock = IOLockAlloc();
+    OSDictionary *initial = lock ? OSDictionary::withCapacity(kAllowedCount) : nullptr;
+    if (!lock || !initial) {
+        OSSafeReleaseNULL(initial);
+        IOService::stop(provider);
+        return false;
+    }
+    setProperty("VirtualTemperatures", initial);
+    initial->release();
     registerService();
     return true;
 }
 
+void AppleVTempDispatcher::stop(IOService *provider)
+{
+    IOService::stop(provider);
+}
+
 void AppleVTempDispatcher::free()
 {
-    if (lock)
+    if (lock) {
         IOLockFree(lock);
-    OSSafeReleaseNULL(temperatures);
+        lock = nullptr;
+    }
     IOService::free();
 }
 
@@ -56,10 +88,17 @@ IOReturn AppleVTempDispatcher::setProperties(OSObject *properties)
     OSCollectionIterator *keys = OSCollectionIterator::withCollection(dict);
     if (!keys)
         return kIOReturnNoMemory;
+    uint32_t pendingMask = 0;
+    uint32_t pendingValues[kAllowedCount] = {};
     IOReturn result = kIOReturnSuccess;
-    IOLockLock(lock);
-    OSDictionary *next = OSDictionary::withDictionary(temperatures, temperatures->getCount() + dict->getCount());
     while (const OSSymbol *key = OSDynamicCast(OSSymbol, keys->getNextObject())) {
+        const int idx = keyIndex(key);
+        if (idx < 0) {
+            switch_refusal("AppleVTempDispatcher", "unknown sensor", "%s is not an allowed virtual temperature key",
+                           key->getCStringNoCopy());
+            result = kIOReturnBadArgument;
+            continue;
+        }
         const OSNumber *value = OSDynamicCast(OSNumber, dict->getObject(key));
         if (!value) {
             switch_refusal("AppleVTempDispatcher", "not a number", "%s is not a fixed-point temperature",
@@ -67,17 +106,43 @@ IOReturn AppleVTempDispatcher::setProperties(OSObject *properties)
             result = kIOReturnBadArgument;
             continue;
         }
-        if (next)
-            next->setObject(key, value);
+        pendingMask |= 1u << static_cast<unsigned>(idx);
+        pendingValues[idx] = value->unsigned32BitValue();
     }
-    if (next) {
-        OSSafeReleaseNULL(temperatures);
-        temperatures = next;
-        setProperty("VirtualTemperatures", temperatures);
-    }
-    IOLockUnlock(lock);
     keys->release();
-    return next ? result : kIOReturnNoMemory;
+    if (!pendingMask)
+        return result;
+
+    uint32_t snapMask = 0;
+    uint32_t snapValues[kAllowedCount] = {};
+    uint64_t seq = 0;
+    IOLockLock(lock);
+    for (unsigned i = 0; i < kAllowedCount; ++i) {
+        if (pendingMask & (1u << i)) {
+            values[i] = pendingValues[i];
+            validMask |= 1u << i;
+        }
+        snapValues[i] = values[i];
+    }
+    snapMask = validMask;
+    seq = __atomic_add_fetch(&publishSeq, 1u, __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
+
+    OSDictionary *next = OSDictionary::withCapacity(kAllowedCount);
+    if (!next)
+        return kIOReturnNoMemory;
+    for (unsigned i = 0; i < kAllowedCount; ++i) {
+        if (!(snapMask & (1u << i)))
+            continue;
+        if (OSNumber *n = OSNumber::withNumber(snapValues[i], 32)) {
+            next->setObject(kAllowedKeys[i], n);
+            n->release();
+        }
+    }
+    if (seq == __atomic_load_n(&publishSeq, __ATOMIC_ACQUIRE))
+        setProperty("VirtualTemperatures", next);
+    next->release();
+    return result;
 }
 
 extern "C" int switch_virtual_temps_start(void)

@@ -41,5 +41,6 @@ kernel_driver(
         "drivers/TegraSPI",
         "kits/SwitchRefusal",
         "kits/SwitchSysctl",
+        "kits/SwitchTime",
     ],
 )

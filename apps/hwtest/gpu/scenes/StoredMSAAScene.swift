@@ -105,13 +105,12 @@ struct StoredMSAAScene: GPUScene {
         let again = try gpu.texture(.rgba8Unorm, size, size)
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm, samples: samples)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .storeAndMultisampleResolve
-            pass.colorAttachments[0].resolveTexture = resolved
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                color,
+                store: .storeAndMultisampleResolve,
+                clear: MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1),
+                resolve: resolved
+            ))!
             e.setRenderPipelineState(pipeline)
             Self.draw(e, GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: 0.75), Self.blue)
             Self.draw(e, Self.clip(Self.triangle, z: 0.5), Self.red)
@@ -137,12 +136,12 @@ struct StoredMSAAScene: GPUScene {
             Self.each(copiedCover, samples, channels: 4) { $0 ? Self.red[$1] : Self.blue[$1] }, tolerance: 0.5 / 255
         )
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            pass.colorAttachments[0].resolveTexture = again
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                color,
+                load: .load,
+                store: .multisampleResolve,
+                resolve: again
+            ))!.endEncoding()
         }
         let mean = Raster(width: size, height: size, channels: 4) { x, y, c in
             guard let s = cover[y * size + x] else { return .nan }
@@ -173,34 +172,23 @@ struct StoredMSAAScene: GPUScene {
         let drawn = try gpu.render(
             fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: .depth32Float
         )
-        let descriptor = MTLDepthStencilDescriptor()
-        descriptor.depthCompareFunction = .lessEqual
-        descriptor.isDepthWriteEnabled = true
-        guard let lessEqual = gpu.device.makeDepthStencilState(descriptor: descriptor) else {
-            throw TestFailure("makeDepthStencilState returned nil")
-        }
+        let lessEqual = try gpu.depthStencil(.lessEqual, write: true)
         let triangle = Self.clip(Self.triangle, z: 0.5)
         let filters: [MTLMultisampleDepthResolveFilter] = [.min, .max, .sample0]
         let resolved = try filters.map { _ in try gpu.texture(.depth32Float, size, size, usage: [.renderTarget]) }
         try await gpu.run { commands in
-            let first = MTLRenderPassDescriptor()
-            first.depthAttachment.texture = depth
-            first.depthAttachment.loadAction = .clear
-            first.depthAttachment.clearDepth = 1
-            first.depthAttachment.storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: first)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: depth, clearDepth: 1))!
             e.setRenderPipelineState(depthOnly)
             e.setDepthStencilState(lessEqual)
             Self.draw(e, triangle, Self.red)
             e.endEncoding()
-            let second = MTLRenderPassDescriptor()
-            second.colorAttachments[0].texture = color
-            second.colorAttachments[0].loadAction = .clear
-            second.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1)
-            second.colorAttachments[0].storeAction = .store
-            second.depthAttachment.texture = depth
-            second.depthAttachment.loadAction = .load
-            second.depthAttachment.storeAction = .storeAndMultisampleResolve
+            let second = GPU.pass(
+                color,
+                clear: MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1),
+                depth: depth,
+                depthLoad: .load,
+                depthStore: .storeAndMultisampleResolve
+            )
             second.depthAttachment.resolveTexture = resolved[0]
             second.depthAttachment.depthResolveFilter = filters[0]
             let f = commands.makeRenderCommandEncoder(descriptor: second)!
@@ -210,10 +198,7 @@ struct StoredMSAAScene: GPUScene {
             Self.draw(f, GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: 0.75), Self.blue)
             f.endEncoding()
             for k in 1 ..< filters.count {
-                let again = MTLRenderPassDescriptor()
-                again.depthAttachment.texture = depth
-                again.depthAttachment.loadAction = .load
-                again.depthAttachment.storeAction = .storeAndMultisampleResolve
+                let again = GPU.pass(depth: depth, depthLoad: .load, depthStore: .storeAndMultisampleResolve)
                 again.depthAttachment.resolveTexture = resolved[k]
                 again.depthAttachment.depthResolveFilter = filters[k]
                 commands.makeRenderCommandEncoder(descriptor: again)!.endEncoding()
@@ -259,21 +244,9 @@ struct StoredMSAAScene: GPUScene {
             )
             let resolved = try gpu.texture(format, size, size, usage: [.renderTarget, .shaderRead])
             let drawn = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: format)
-            let descriptor = MTLDepthStencilDescriptor()
-            descriptor.depthCompareFunction = .lessEqual
-            descriptor.isDepthWriteEnabled = true
-            guard let lessEqual = gpu.device.makeDepthStencilState(descriptor: descriptor) else {
-                throw TestFailure("makeDepthStencilState returned nil")
-            }
+            let lessEqual = try gpu.depthStencil(.lessEqual, write: true)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = color
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = 1
-                pass.depthAttachment.storeAction = .multisampleResolve
+                let pass = GPU.pass(color, depth: depth, depthStore: .multisampleResolve, clearDepth: 1)
                 pass.depthAttachment.resolveTexture = resolved
                 pass.depthAttachment.depthResolveFilter = .min
                 let e = commands.makeRenderCommandEncoder(descriptor: pass)!
@@ -408,11 +381,7 @@ struct StoredMSAAScene: GPUScene {
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm, samples: samples)
         let triangle = Self.clip(Self.triangle, z: 0.5)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(color, clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1))
             pass.setSamplePositions(own.map { MTLSamplePosition(x: Float($0.x), y: Float($0.y)) })
             let e = commands.makeRenderCommandEncoder(descriptor: pass)!
             e.setRenderPipelineState(pipeline)
@@ -439,11 +408,7 @@ struct StoredMSAAScene: GPUScene {
         let out = try gpu.texture(format.metal, size * samples, size)
         let pipeline = try gpu.render(fragment: unpackFragment(format), format: format.metal)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = out
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(out, load: .dontCare))!
             e.setRenderPipelineState(pipeline)
             var corners = GPU.fullScreen
             e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
@@ -469,17 +434,10 @@ struct StoredMSAAScene: GPUScene {
     private static func prefill(_ gpu: GPU, _ textures: [MTLTexture]) async throws {
         try await gpu.run { commands in
             for texture in textures {
-                let pass = MTLRenderPassDescriptor()
-                if texture.pixelFormat != .stencil8 {
-                    pass.depthAttachment.texture = texture
-                    pass.depthAttachment.loadAction = .clear
-                    pass.depthAttachment.clearDepth = 0.25
-                    pass.depthAttachment.storeAction = .store
-                }
-                pass.stencilAttachment.texture = texture
-                pass.stencilAttachment.loadAction = .clear
-                pass.stencilAttachment.clearStencil = 0xFF
-                pass.stencilAttachment.storeAction = .store
+                let pass = GPU.pass(
+                    depth: texture.pixelFormat == .stencil8 ? nil : texture, clearDepth: 0.25,
+                    stencil: texture, clearStencil: 0xFF
+                )
                 commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
             }
         }
@@ -487,32 +445,15 @@ struct StoredMSAAScene: GPUScene {
 
     /// A pass of `zeta` alone, each of its aspects loaded as `load` (a clear to depth 1 and stencil 0)
     private static func zetaPass(_ zeta: MTLTexture, load: MTLLoadAction) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        if zeta.pixelFormat != .stencil8 {
-            pass.depthAttachment.texture = zeta
-            pass.depthAttachment.loadAction = load
-            pass.depthAttachment.clearDepth = 1
-        }
-        pass.stencilAttachment.texture = zeta
-        pass.stencilAttachment.loadAction = load
-        pass.stencilAttachment.clearStencil = 0
-        return pass
+        GPU.pass(
+            depth: zeta.pixelFormat == .stencil8 ? nil : zeta, depthLoad: load, clearDepth: 1,
+            stencil: zeta, stencilLoad: load, clearStencil: 0
+        )
     }
 
     /// Stencil Replace on both faces under depth compare `depth` (writing depth unless Always)
     private static func stencilWrites(_ gpu: GPU, depth: MTLCompareFunction) throws -> MTLDepthStencilState {
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = .always
-        face.depthStencilPassOperation = .replace
-        let descriptor = MTLDepthStencilDescriptor()
-        descriptor.depthCompareFunction = depth
-        descriptor.isDepthWriteEnabled = depth != .always
-        descriptor.frontFaceStencil = face
-        descriptor.backFaceStencil = face
-        guard let state = gpu.device.makeDepthStencilState(descriptor: descriptor) else {
-            throw TestFailure("makeDepthStencilState returned nil")
-        }
-        return state
+        try gpu.stencilState(compare: .always, pass: .replace, depthCompare: depth, depthWrite: depth != .always)
     }
 
     private static func stencils(_ gpu: GPU, _ texture: MTLTexture) async throws -> Raster {

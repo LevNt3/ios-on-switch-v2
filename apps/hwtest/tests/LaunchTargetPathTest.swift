@@ -30,11 +30,7 @@ struct LaunchTargetPathTest: GPUPathTest {
             let target = try gpu.texture(.rgba16Float, Self.width, Self.height)
             slowestUs = max(slowestUs, Int((DispatchTime.now().uptimeNanoseconds - start) / 1000))
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, target)
             }
         }
         let imports = (GM20BFacade.memory(of: gpu.device)["imports_made"] ?? 0) - (before["imports_made"] ?? 0)

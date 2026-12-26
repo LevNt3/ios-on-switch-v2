@@ -339,7 +339,7 @@ struct vm_page {
 #if HAS_MTE
 		uint8_t                 vmp_ts_wanted:1;    /* This tag storage page is wanted for reclaim (O&P) */
 #else
-		uint8_t                 __vmp_reserved2:1;
+		uint8_t                 vmp_switch_hot:1;   /* in the resident set, switch/resident.h (P) */
 #endif
 		uint8_t                 vmp_switch_prefetched:1; /* page brought in by boot prefetch (O&P) */
 	};
@@ -1670,6 +1670,7 @@ __enum_decl(vm_grab_options_t, uint32_t, {
 	VM_PAGE_GRAB_VM_PRIV            = 0x00000004,
 	VM_PAGE_GRAB_PRIME              = 0x00000008,
 	VM_PAGE_GRAB_ZERO_FILL          = 0x00000010,
+	VM_PAGE_GRAB_DMA_READ           = 0x00000020,
 
 	/* architecture/platform-specific flags */
 #if CONFIG_SECLUDED_MEMORY
@@ -1702,7 +1703,15 @@ extern void             vm_page_reactivate_all_throttled(void);
 
 extern void vm_pressure_response(void);
 
-#define AVAILABLE_NON_COMPRESSED_MEMORY         (vm_page_active_count + vm_page_inactive_count + vm_page_free_count + vm_page_speculative_count)
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+extern unsigned int     switch_vm_contig64_reserve_pages(void);
+extern unsigned int     switch_vm_contig64_reclaim(unsigned int target_free);
+#define SWITCH_VM_CONTIG64_RESERVE_PAGES()      switch_vm_contig64_reserve_pages()
+#else
+#define SWITCH_VM_CONTIG64_RESERVE_PAGES()      (0u)
+#endif
+
+#define AVAILABLE_NON_COMPRESSED_MEMORY         (vm_page_active_count + vm_page_inactive_count + vm_page_free_count + SWITCH_VM_CONTIG64_RESERVE_PAGES() + vm_page_speculative_count)
 #define AVAILABLE_MEMORY                        (AVAILABLE_NON_COMPRESSED_MEMORY + VM_PAGE_COMPRESSOR_COUNT)
 
 #if CONFIG_JETSAM
@@ -1711,6 +1720,7 @@ extern void vm_pressure_response(void);
 	memorystatus_update_available_page_count( \
 	        vm_page_pageable_external_count + \
 	        vm_page_free_count +              \
+	        SWITCH_VM_CONTIG64_RESERVE_PAGES() + \
 	        VM_PAGE_SECLUDED_COUNT_OVER_TARGET() + \
 	        (VM_DYNAMIC_PAGING_ENABLED() ? 0 : (uint32_t)counter_load(&vm_page_purgeable_count)) \
 	        )

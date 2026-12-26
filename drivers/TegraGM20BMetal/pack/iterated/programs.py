@@ -58,10 +58,9 @@ def clamp_to_alpha(asm: Asm, flags: str, k_quarter: int) -> None:
     """Set rgb = min(rgb, a) for codes 32, 33, 37, 38, 40 (IR:3692-3729); 1.25 a with x; nothing with u."""
     if 'u' in flags:
         return
-    asm.mmadd('PBR', 'DST_A', '1-SRC_A', 'SRC_A', '1-DST_A')
-    asm.mmadd('PBR', 'SRC_A', 'DST_A', 'PBR', 'ONE')
-    asm.min('PBR', 'PBR', 'ONE')
+    asm.mmadd('PBR', 'DST_A', '1-SRC_A', 'SRC_A', 'ONE')
     if 'x' in flags:
+        asm.min('PBR', 'PBR', 'ONE')
         asm.madd('PBR', 'PBR', 'K', 'PBR', k=k_quarter)
     asm.min('T0', 'T0', 'PBR')
 
@@ -107,11 +106,10 @@ def separable(name: str, flags: str = '') -> Program:  # noqa: C901, PLR0915  bu
             (asm.min if name == 'drk' else asm.max)('T0', 'T0', 'PBR')
         elif name == 'dif':  # IR:3567-3576, |x| as max - min so no predication is needed
             asm.mul('T1', 'DST', 'SRC_A')
-            asm.mul('PBR', 'SRC', 'DST_A')
-            asm.max('T0', 'T1', 'PBR')
-            asm.mul('PBR', 'SRC', 'DST_A')
-            asm.min('T1', 'T1', 'PBR')
-            asm.sub('T0', 'T0', 'T1')
+            asm.mul('T2', 'SRC', 'DST_A')
+            asm.max('T0', 'T1', 'T2')
+            asm.min('PBR', 'T1', 'T2')
+            asm.sub('T0', 'T0', 'PBR')
         elif name == 'ovl':  # IR:3452-3473: Dc >= Da/2 picks 2(SaDc - ScDc + ScDa) - SaDa
             asm.add('PBR', 'DST', 'DST')
             asm.sub('PBR.CC', 'PBR', 'DST_A')
@@ -138,9 +136,10 @@ def separable(name: str, flags: str = '') -> Program:  # noqa: C901, PLR0915  bu
             asm.mmsub('PBR', 'T2', 'ONE', 'SRC_A', 'DST_A', cc='GE')
             asm.max('T0', 'T1', 'PBR', cc='GE')
         elif name == 'sbt':  # IR:3578-3586
-            asm.mul('T0', 'SRC', 'DST_A')
-            asm.mul('PBR', 'SRC_A', 'DST')
-            asm.sub('T0', 'T0', 'PBR')
+            asm.mmsub('PBR', 'DST', '1-SRC_A', 'DST', 'SRC_A')
+            asm.add('T0', 'PBR', 'SRC')
+            clamp_to_alpha(asm, flags, 1)
+            return
         elif name == 'div':  # IR:3588-3597
             asm.mul('T1', 'SRC', 'DST_A')
             asm.mul('PBR', 'SRC_A', 'DST')
@@ -166,12 +165,15 @@ def separable(name: str, flags: str = '') -> Program:  # noqa: C901, PLR0915  bu
             asm.sub('PBR.CC', 'SRC', 'K')
             asm.mov('T0', 'ZERO', cc='LT')
         elif name == 'lbn':  # IR:3599-3608
-            asm.sub('PBR', 'SRC_A', 'SRC')
-            asm.mmsub('T0', 'SRC_A', 'DST', 'PBR', 'DST_A')
+            asm.add('PBR', 'SRC', 'DST')
+            asm.mmsub('T0', 'PBR', 'ONE', 'SRC_A', 'DST_A')
+            return
         elif name == 'llt':  # IR:3610-3620
-            asm.add('PBR', 'SRC', 'SRC')
-            asm.sub('PBR', 'SRC_A', 'PBR')
-            asm.mmsub('T0', 'SRC_A', 'DST', 'PBR', 'DST_A')
+            asm.sub('PBR', 'SRC', 'SRC_A')
+            asm.madd('PBR', 'PBR', 'DST_A', 'SRC')
+            asm.add('T0', 'PBR', 'DST')
+            clamp_to_alpha(asm, flags, 1)
+            return
         elif name == 'slt':  # IR:3528-3543
             asm.add('T1', 'SRC', 'SRC')
             asm.mul('T2', 'DST', 'DST')
@@ -253,7 +255,6 @@ def sover_by_luma(lighten: bool) -> Program:
         asm.mul('T2', 'T1', 'SRC_A')
         asm.sub('PBR', 'ONE', 'T2')
         asm.mmadd('T0', 'PBR', 'DST', 'T1', 'SRC')
-        asm.sub('PBR', 'ONE', 'T2')
-        ucode_alpha(asm, 'PBR', 'DST_A', 'T2', 'ONE')
+        ucode_alpha(asm, 'T2', '1-DST_A', 'DST_A', 'ONE')
 
     return program('lso' if lighten else 'dso', build, {0: W709}, UCODE)

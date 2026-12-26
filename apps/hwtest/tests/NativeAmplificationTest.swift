@@ -71,12 +71,7 @@ struct NativeAmplificationTest: NativeObjectTest {
         for (count, indirect) in [(2, false), (1, false), (2, true), (1, true)] {
             let target = try gpu.texture(.rgba8Unorm, Self.size, Self.size)
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setVertexAmplificationCount(count, viewMappings: nil)
                 if indirect {

@@ -43,7 +43,7 @@ import table
 from ucode import half_value
 
 from tools.benchloop.blend_models import store
-from tools.gpu.maxwell import isa, nakstat, rop
+from tools.gpu.maxwell import floats, isa, nakstat, rop
 from tools.gpu.maxwell.interp import Inputs, UnsupportedError
 from tools.gpu.maxwell.quad import LANES, run_quad
 
@@ -58,12 +58,8 @@ GENERIC = 0x80
 RGBA16_FLOAT = 115  # MTLPixelFormatRGBA16Float
 
 
-def f32(x: float) -> int:
-    return struct.unpack('<I', struct.pack('<f', x))[0]
-
-
-def value(word: int) -> float:
-    return struct.unpack('<f', struct.pack('<I', word))[0]
+f32 = floats.f32_bits
+value = floats.f32_value
 
 
 def half_pair(rng: random.Random) -> int:
@@ -171,9 +167,20 @@ def target_outputs(image: bytes, colour: int) -> tuple[int, int]:
     return first, (omap >> (4 * colour) & 15).bit_count()
 
 
-def factor(code: int, channel: int, s: list[int], d: list[int]) -> int:
-    """Give an OGL blend coefficient as the chip's blender reads it: a code of the 8-bit source or destination."""
+DUAL_SOURCE_FACTORS = frozenset({0xC900, 0xC901, 0xC902, 0xC903})
+
+
+def factor(code: int, channel: int, s: list[int], d: list[int], s1: list[int] | None = None) -> int:
+    """Give an OGL blend coefficient as the chip's blender reads it: a code of the 8-bit source, source1 or destination."""
     sa, da = s[3], d[3]
+    if code in DUAL_SOURCE_FACTORS:
+        assert s1 is not None
+        return {
+            0xC900: s1[channel],
+            0xC901: 255 - s1[channel],
+            0xC902: s1[3],
+            0xC903: 255 - s1[3],
+        }[code]
     return {
         0x4000: 0,
         0x4001: 255,
@@ -189,9 +196,16 @@ def factor(code: int, channel: int, s: list[int], d: list[int]) -> int:
     }[code]
 
 
-def fixed_blend(blob: dict[int, int], colour: int, source: list[float], dest: list[int]) -> list[int]:
+def fixed_blend(
+    blob: dict[int, int],
+    colour: int,
+    source: list[float],
+    dest: list[int],
+    source1: list[float] | None = None,
+) -> list[int]:
     """Give the chip's 8-bit blender's codes (blend_models.chip) with the form's per-target state, all four channels."""
     s = [store(x) for x in source]
+    s1 = [store(x) for x in source1] if source1 is not None else None
     base = PER_TARGET + 0x20 * colour
     out = []
     for c in range(4):
@@ -199,15 +213,23 @@ def fixed_blend(blob: dict[int, int], colour: int, source: list[float], dest: li
         if op in (OP_MIN, OP_MAX):
             out.append((min if op == OP_MIN else max)(s[c], dest[c]))
             continue
-        first, second = s[c] * factor(fs, c, s, dest), dest[c] * factor(fd, c, s, dest)
+        first, second = s[c] * factor(fs, c, s, dest, s1), dest[c] * factor(fd, c, s, dest, s1)
         t = first - second if op == OP_SUBTRACT else second - first if op == OP_REVERSE else first + second
         out.append(min(255, max(0, math.floor(t / 255 + 0.5))))
     return out
 
 
-def float_factor(code: int, channel: int, s: list[float], d: list[float]) -> float:
-    """Give an OGL blend coefficient as the float blender reads it from the unclamped source and the destination."""
+def float_factor(code: int, channel: int, s: list[float], d: list[float], s1: list[float] | None = None) -> float:
+    """Give an OGL blend coefficient as the float blender reads it from the unclamped source, source1 and destination."""
     sa, da = s[3], d[3]
+    if code in DUAL_SOURCE_FACTORS:
+        assert s1 is not None
+        return {
+            0xC900: s1[channel],
+            0xC901: rounded(1.0 - s1[channel]),
+            0xC902: s1[3],
+            0xC903: rounded(1.0 - s1[3]),
+        }[code]
     return {
         0x4000: 0.0,
         0x4001: 1.0,
@@ -228,9 +250,16 @@ def rounded(x: float) -> float:
     return value(f32(x)) if math.isfinite(x) and abs(x) < 3.4e38 else x
 
 
-def fixed_blend_float(blob: dict[int, int], colour: int, source: list[float], dest: list[float]) -> list[float]:
+def fixed_blend_float(
+    blob: dict[int, int],
+    colour: int,
+    source: list[float],
+    dest: list[float],
+    source1: list[float] | None = None,
+) -> list[float]:
     """Give the halves the ROP stores of the form's per-target blend into an RGBA16Float target, all four channels."""
     s = [rounded(x) for x in source]
+    s1 = [rounded(x) for x in source1] if source1 is not None else None
     base = PER_TARGET + 0x20 * colour
     out = []
     for c in range(4):
@@ -238,8 +267,8 @@ def fixed_blend_float(blob: dict[int, int], colour: int, source: list[float], de
         if op in (OP_MIN, OP_MAX):
             t = (min if op == OP_MIN else max)(s[c], dest[c])
         else:
-            first = rounded(s[c] * float_factor(fs, c, s, dest))
-            second = rounded(dest[c] * float_factor(fd, c, s, dest))
+            first = rounded(s[c] * float_factor(fs, c, s, dest, s1))
+            second = rounded(dest[c] * float_factor(fd, c, s, dest, s1))
             t = rounded(first - second if op == OP_SUBTRACT else second - first if op == OP_REVERSE else first + second)
         out.append(half_value(rop.store_code(f32(t), rop.HALF)))
     return out
@@ -331,21 +360,28 @@ def unsupported(stored: dict, free: dict) -> str:
     return ''
 
 
-def channel_differences(free: dict, program: object, source: list[float], dest: list[int], stored: list[int]) -> list:
+def channel_differences(
+    free: dict,
+    program: object,
+    source: list[float],
+    dest: list[int],
+    stored: list[int],
+    source1: list[float] | None = None,
+) -> list:
     """Give a lane's channel differences in codes: the form's blend of its source against the storage form's store."""
     colour = free['free_colour']
     if target_format(free, colour) == RGBA16_FLOAT:
         want = [emu.r16(value(w)) for w in stored]
         if free['free_rung'] == 2:
             blob = dict(zip(free['blob'][0::2], free['blob'][1::2], strict=True))
-            got = fixed_blend_float(blob, colour, source, [emu.r16(x / 255) for x in dest])
+            got = fixed_blend_float(blob, colour, source, [emu.r16(x / 255) for x in dest], source1)
         else:
             got = iterated_blend_float(program, source, dest)
         return [half_codes(x, y) for x, y in zip(got, want, strict=True)]
     want = [store(value(w)) for w in stored]
     if free['free_rung'] == 2:
         blob = dict(zip(free['blob'][0::2], free['blob'][1::2], strict=True))
-        got = fixed_blend(blob, colour, source, dest)
+        got = fixed_blend(blob, colour, source, dest, source1)
     else:
         got = iterated_blend(program, source, dest)
     return [abs(x - y) for x, y in zip(got, want, strict=True)]
@@ -383,7 +419,8 @@ def check(stored: dict, free: dict, n: int, seed: int) -> tuple[str, Counter]:
             if len(stores) != 1:
                 return f'different: quad {i} lane {lane}: {len(stores)} stores', differences
             source = [value(w) for w in regs[first : first + 4]]
-            differences.update(channel_differences(free, program, source, dest, stores[0][2][:4]))
+            source1 = [value(w) for w in regs[first + 4 : first + 8]] if len(regs) >= first + 8 else None
+            differences.update(channel_differences(free, program, source, dest, stores[0][2][:4], source1))
     return verdict_of(differences), differences
 
 

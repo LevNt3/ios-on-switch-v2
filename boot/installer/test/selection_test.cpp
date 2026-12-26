@@ -217,6 +217,12 @@ TEST(BootFiles, GoIntoTheBootEntryAndLeaveTheUsersFilesAlone)
     EXPECT_EQ(fat.files["switchroot/ios/bl31.bin"], boot_bytes("bl31.bin", 3000));
     EXPECT_EQ(fat.files["switchroot/ios/bl33.bin"], boot_bytes("bl33.bin", (9 * switch_test::kMiB) + 5));
     EXPECT_EQ(fat.files["switchroot/ios/bootargs.txt"], (std::vector<uint8_t>{'-', 'v'}));
+    ASSERT_TRUE(fat.files.count(SWITCH_NEVER_INDEX));
+    EXPECT_TRUE(fat.files[SWITCH_NEVER_INDEX].empty());
+
+    fat.files[SWITCH_NEVER_INDEX] = {'k', 'e', 'e', 'p'};
+    ASSERT_EQ(switch_boot_install(&m.image, &boot_io, buffer.data()), 0);
+    EXPECT_EQ(fat.files[SWITCH_NEVER_INDEX], (std::vector<uint8_t>{'k', 'e', 'e', 'p'}));
 }
 
 TEST(BootFiles, AChunkThatFailsItsHashIsNeverWritten)

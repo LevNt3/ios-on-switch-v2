@@ -11,14 +11,13 @@ using IOByteCount = uint64_t;
 using addr64_t = uint64_t;
 constexpr int kIOReturnSuccess = 0;
 constexpr IOOptionBits kIOMemoryMapperNone = 0, kIOMapAnywhere = 1, kIOMapOverwrite = 2,
-		       kIOMapUnique = 4, kIOMapPrefault = 8;
+		       kIOMapUnique = 4, kIOMapPrefault = 8, kIOMapReadOnly = 0x1000,
+		       kIOMapCacheShift = 8;
 #define PAGE_SIZE 16384
-#define OSSafeReleaseNULL(x)            \
-	do {                            \
-		if (x)                  \
-			(x)->release(); \
-		(x) = nullptr;          \
-	} while (0)
+#define PAGE_MASK (PAGE_SIZE - 1)
+#define GM20B_STUB_OSSAFERELEASE 1
+#define GM20B_STUB_IOLOG_NOOP 1
+#include "gm20b_test_stubs.h"
 
 class OSObject
 {
@@ -158,10 +157,6 @@ inline void lck_mtx_unlock(lck_mtx_t *lock) __attribute__((no_thread_safety_anal
 	lock->unlock();
 }
 
-inline void IOLog(const char *, ...)
-{
-}
-
 namespace OriginalIOSurface
 {
 constexpr unsigned long baseOffset = 0x168, clientMemory = 0x150, parent = 0x358,
@@ -221,3 +216,31 @@ public:
 		memory->release();
 	}
 };
+
+extern "C" {
+inline void switch_vm_tiled_mark_pages(const uint64_t *, uint32_t, int)
+{
+}
+
+inline void switch_vm_disconnect_pages(const uint64_t *, uint32_t)
+{
+}
+
+inline void switch_vm_protect_ro(void *, uint64_t, uint64_t)
+{
+}
+
+inline int switch_vm_mapping_bounds(void *, uint64_t, uint64_t *, uint64_t *, uint32_t *, int *)
+{
+	return -1;
+}
+
+inline int switch_vm_task_active(void *)
+{
+	return 1;
+}
+
+inline void switch_vm_task_hold(void *, int)
+{
+}
+}

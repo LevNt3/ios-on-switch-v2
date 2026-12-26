@@ -1,3 +1,7 @@
 linux-firmware 33af2bf0c14509fca10a2fd53fecd6282484a6f0 (2026-10-30), gitlab.com/kernel-firmware/linux-firmware
 Files: nvidia/gm20b/{acr,gr,pmu}/*; gr/sw_method_init.bin is nvidia/gm200/gr/sw_method_init.bin (WHENCE symlink).
 Licence: LICENCE.nvidia (WHENCE: Redistributable).
+
+NVIDIA L4T R32.7.6 (nvidia-l4t-firmware, tegra21x):
+Files: nvidia/gm20b/gpu2cde.bin (SHA256 fb8d5b8ca92c85316e1b64f244714e0b14412cda3925b4c229d94fa6b8798ce).
+Licence: LICENCE.nvidia-l4t.

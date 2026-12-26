@@ -28,7 +28,12 @@ typedef struct lck_grp lck_grp_t;
 typedef struct lck_mtx lck_mtx_t;
 typedef struct lck_rw lck_rw_t;
 typedef int lck_sleep_action_t;
+typedef uint32_t zalloc_flags_t;
 
+#define Z_WAITOK                         0x0000u
+#define Z_NOWAIT                         0x0001u
+#define Z_ZERO                           0x0004u
+#define Z_NOWAIT_ZERO                    (Z_NOWAIT | Z_ZERO)
 #define NSEC_PER_USEC                    1000u
 #define NSEC_PER_MSEC                    1000000u
 #define THREAD_UNINT                     0
@@ -53,12 +58,16 @@ extern uint64_t switch_linux_stub_now;
 // what each mach_absolute_time call moves the clock on by (0: a stopped clock)
 extern uint64_t switch_linux_stub_tick;
 extern wait_result_t switch_linux_stub_wait_result;
+extern boolean_t switch_linux_stub_fail_lck_mtx;
 
 void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define os_log(log, fmt, ...)       switch_linux_record("os_log " fmt, __VA_ARGS__)
 #define os_log_error(log, fmt, ...) switch_linux_record("os_log_error " fmt, __VA_ARGS__)
 void *IOMalloc(vm_size_t size);
 void *IOMallocZero(vm_size_t size);
 void IOFree(void *address, vm_size_t size);
+void *kalloc_data(vm_size_t size, zalloc_flags_t flags);
+void kfree_data(void *ptr, vm_size_t size);
 uint64_t mach_absolute_time(void);
 void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns);
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs);

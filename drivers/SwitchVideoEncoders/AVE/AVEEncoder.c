@@ -202,12 +202,36 @@ void ave_tile_record_stats(void *context, OSStatus status, size_t bytes, uint64_
     pthread_mutex_unlock(&e->lock);
 }
 
+static void ave_frame_record_stats(void *context, OSStatus status, bool key, size_t bytes, uint64_t copyTicks,
+                                   uint64_t encodeTicks)
+{
+    Encoder *e = context;
+    pthread_mutex_lock(&e->lock);
+    if (status) {
+        e->errors++;
+    } else {
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+        e->copyTicks += copyTicks;
+        e->encodeTicks += encodeTicks;
+#else
+        (void)copyTicks;
+        (void)encodeTicks;
+#endif
+        rc_update(&e->rc, (double)bytes, key);
+        if (key)
+            e->keyFrames++;
+        e->frames++;
+        e->bytes += bytes;
+    }
+    pthread_mutex_unlock(&e->lock);
+}
+
 bool ave_wait_job(Encoder *e, uint32_t fence, uint32_t auxHandle, const uint8_t *auxVA, uint32_t bitsHandle,
                   uint32_t bitsLimit, AVEJobStatus *out)
 {
     memset(out, 0, sizeof(*out));
     if (e->emitter) {
-        if (!ave_emitter_await(e->emitter, fence, out)) {
+        if (!ave_emitter_await(e->emitter, fence, auxHandle, auxVA, bitsHandle, bitsLimit, out)) {
             out->result = -5;
             return false;
         }
@@ -311,6 +335,31 @@ static void setupTileSlots(Encoder *e)
         e->tileSlotCount = count;
 }
 
+static void setupFrameSlots(Encoder *e)
+{
+    e->frameSlotCount = 0;
+    if (!e->session || !e->emitter)
+        return;
+    uint32_t want = e->info.jobs_in_flight ? e->info.jobs_in_flight : AVE_TILE_SLOTS;
+    if (want > AVE_TILE_SLOTS)
+        want = AVE_TILE_SLOTS;
+    e->frameSlots[0] =
+        (AVETileSlot){e->handles.input, e->handles.bitstream, e->handles.aux, e->inputVA, e->bitstreamVA, e->auxVA};
+    uint32_t count = 1;
+    const H264EncLayout *l = &e->layout;
+    for (uint32_t i = 1; i < want; i++) {
+        AVETileSlot slot = {0};
+        if (allocBuffer(e, l->input.bytes, &slot.inputHandle, &slot.inputVA) ||
+            allocBuffer(e, l->bitstream_bytes, &slot.bitstreamHandle, &slot.bitstreamVA) ||
+            allocBuffer(e, l->aux_bytes, &slot.auxHandle, &slot.auxVA))
+            break;
+        e->frameSlots[count++] = slot;
+    }
+    if (ave_emitter_configure_frames(e->emitter, e->session, e->format, e->frameSlots, count, l->bitstream_bytes,
+                                     ave_frame_record_stats, e))
+        e->frameSlotCount = count;
+}
+
 // The kernel buffers, the format description of this stream's parameter sets, and the rate control.
 static OSStatus startStream(Encoder *e, CFTypeRef primaries, CFTypeRef transfer, CFTypeRef matrix)
 {
@@ -391,7 +440,10 @@ static OSStatus startStream(Encoder *e, CFTypeRef primaries, CFTypeRef transfer,
     if (status)
         return status;
 
-    setupTileSlots(e);
+    if (e->tileSession)
+        setupTileSlots(e);
+    else if (!c->reorder)
+        setupFrameSlots(e);
     const double fps = e->expectedFrameRate > 0 ? e->expectedFrameRate : 30;
     const bool cbr = e->constantBitRate > 0;
     rc_init(&e->rc, cbr ? e->constantBitRate : e->averageBitRate, cbr, e->quality, fps, c->width, c->height);
@@ -412,21 +464,29 @@ static OSStatus startStream(Encoder *e, CFTypeRef primaries, CFTypeRef transfer,
     return noErr;
 }
 
-bool ave_wants_key(const Encoder *e, CMTime pts, CFDictionaryRef options, uint32_t since)
+static bool optionForceKey(CFDictionaryRef options)
 {
-    if (!e->haveRef || e->keyPending || !e->allowTemporal || !e->info.p_frames)
+    if (!options)
+        return false;
+    CFTypeRef force = CFDictionaryGetValue(options, kVTEncodeFrameOptionKey_ForceKeyFrame);
+    return force && CFGetTypeID(force) == CFBooleanGetTypeID() && CFBooleanGetValue(force);
+}
+
+static bool wantsKey(const Encoder *e, CMTime pts, bool forceKey, uint32_t since)
+{
+    if (!e->haveRef || e->keyPending || !e->allowTemporal || !e->info.p_frames || forceKey)
         return true;
-    if (options) {
-        CFTypeRef force = CFDictionaryGetValue(options, kVTEncodeFrameOptionKey_ForceKeyFrame);
-        if (force && CFGetTypeID(force) == CFBooleanGetTypeID() && CFBooleanGetValue(force))
-            return true;
-    }
     if (e->maxKeyInterval > 0 && since + 1 >= (uint32_t)e->maxKeyInterval)
         return true;
     if (e->maxKeyDuration > 0 && CMTIME_IS_NUMERIC(pts) && CMTIME_IS_NUMERIC(e->lastKeyTime) &&
         CMTimeGetSeconds(CMTimeSubtract(pts, e->lastKeyTime)) >= e->maxKeyDuration)
         return true;
     return false;
+}
+
+bool ave_wants_key(const Encoder *e, CMTime pts, CFDictionaryRef options, uint32_t since)
+{
+    return wantsKey(e, pts, optionForceKey(options), since);
 }
 
 static OSStatus buildSample(const Encoder *e, size_t size, const H264EncPicture *picture, bool allowTemporal,
@@ -460,8 +520,8 @@ static OSStatus buildSample(const Encoder *e, size_t size, const H264EncPicture 
 }
 
 // Called with e->lock held and e->encoding true; drops e->lock across NVENC submit/wait and VideoToolbox emit.
-static OSStatus encodePicture(Encoder *e, VTVideoEncoderFrame frame, CVPixelBufferRef image, CMTime pts,
-                              CMTime duration, CFDictionaryRef options, AVEPlan *plan)
+static OSStatus encodePictureSync(Encoder *e, VTVideoEncoderFrame frame, CVPixelBufferRef image, CMTime pts,
+                                  CMTime duration, bool forceKey, AVEPlan *plan)
 {
     if (CVPixelBufferGetWidth(image) != (size_t)e->size.width ||
         CVPixelBufferGetHeight(image) != (size_t)e->size.height || CVPixelBufferGetPlaneCount(image) != 2)
@@ -473,7 +533,7 @@ static OSStatus encodePicture(Encoder *e, VTVideoEncoderFrame frame, CVPixelBuff
     e->probeSource = image;
 #endif
     for (int attempt = 0; attempt < 2; attempt++) {
-        const bool key = plan ? plan->picture.type == H264ENC_IDR : ave_wants_key(e, pts, options, e->sinceKey);
+        const bool key = plan ? plan->picture.type == H264ENC_IDR : wantsKey(e, pts, forceKey, e->sinceKey);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
         const uint64_t began = mach_absolute_time();
 #endif
@@ -626,10 +686,279 @@ static OSStatus encodePicture(Encoder *e, VTVideoEncoderFrame frame, CVPixelBuff
     return kVTVideoEncoderMalfunctionErr;
 }
 
+static AVEFrameState snapshotFrameState(const Encoder *e)
+{
+    return (AVEFrameState){
+        .reconHandle = e->handles.recon,
+        .refHandle = e->handles.ref,
+        .frameNum = e->frameNum,
+        .idrPicId = e->idrPicId,
+        .pocCount = e->pocCount,
+        .sinceKey = e->sinceKey,
+        .lastKeyTime = e->lastKeyTime,
+        .haveRef = e->haveRef,
+        .keyPending = e->keyPending,
+    };
+}
+
+static void restoreFrameState(Encoder *e, const AVEFrameState *s)
+{
+    e->handles.recon = s->reconHandle;
+    e->handles.ref = s->refHandle;
+    e->frameNum = s->frameNum;
+    e->idrPicId = s->idrPicId;
+    e->pocCount = s->pocCount;
+    e->sinceKey = s->sinceKey;
+    e->lastKeyTime = s->lastKeyTime;
+    e->haveRef = s->haveRef;
+    e->keyPending = s->keyPending;
+}
+
+static void emitDroppedLocked(Encoder *e, VTVideoEncoderFrame frame, OSStatus status)
+{
+    VTVideoEncoderSession session = e->session;
+    pthread_mutex_unlock(&e->lock);
+    if (session)
+        VTEncoderSessionEmitEncodedFrame(session, frame, status, kVTEncodeInfo_FrameDropped, NULL);
+    pthread_mutex_lock(&e->lock);
+}
+
+// Called with e->lock held and e->encoding true; drains in-flight frames off the completion queue, rolls back to the
+// first failed/refused frame, and replays the affected tail synchronously before returning with e->lock held.
+static void recoverFramePipeline(Encoder *e)
+{
+    AVEEmitter *emitter = e->emitter;
+    if (!emitter)
+        return;
+    pthread_mutex_unlock(&e->lock);
+    AVEFrameWork *items = NULL;
+    const uint32_t count = ave_emitter_take_recovery_frames(emitter, &items);
+    pthread_mutex_lock(&e->lock);
+    if (!count) {
+        free(items);
+        return;
+    }
+    restoreFrameState(e, &items[0].preState);
+    for (uint32_t i = 0; i < count; i++) {
+        AVEFrameWork *w = &items[i];
+        if (w->slotIndex < 0) {
+            if (w->hadSubmitError)
+                e->keyPending = true;
+            emitDroppedLocked(e, w->frame, w->immediateError);
+        } else {
+            const AVEJobStatus *s = &w->jobStatus;
+            const uint32_t produced = (s->total_bit_count + 7) / 8;
+            const bool nvencRefused =
+                !s->result && (s->ucode_error_status || !produced || produced > e->layout.bitstream_bytes);
+            if (s->result) {
+                e->errors++;
+                e->keyPending = true;
+                emitDroppedLocked(e, w->frame, kVTVideoEncoderMalfunctionErr);
+            } else if (nvencRefused) {
+                os_log_error(gLog, "AVE: NVENC %{public}s picture failed: error_status %u ucode %#x, %u bits%{public}s",
+                             w->key ? "IDR" : "P", s->error_status, s->ucode_error_status, s->total_bit_count,
+                             w->key ? "" : "; coded again as an IDR");
+                e->errors++;
+                e->keyPending = true;
+                if (w->key) {
+                    emitDroppedLocked(e, w->frame, kVTVideoEncoderMalfunctionErr);
+                } else {
+                    const OSStatus st = encodePictureSync(e, w->frame, w->source, w->pts, w->duration, true, NULL);
+                    if (st)
+                        emitDroppedLocked(e, w->frame, st);
+                }
+            } else if (i == 0) {
+                e->errors++;
+                e->keyPending = true;
+                emitDroppedLocked(e, w->frame, kVTVideoEncoderMalfunctionErr);
+            } else {
+                const OSStatus st = encodePictureSync(e, w->frame, w->source, w->pts, w->duration, w->forceKey, NULL);
+                if (st)
+                    emitDroppedLocked(e, w->frame, st);
+            }
+        }
+        if (w->source)
+            CVPixelBufferRelease(w->source);
+    }
+    free(items);
+}
+
+void ave_flush_frames(Encoder *e)
+{
+    AVEEmitter *emitter = e->emitter;
+    if (!emitter || !e->frameSlotCount)
+        return;
+    for (;;) {
+        pthread_mutex_unlock(&e->lock);
+        const bool needsRecovery = ave_emitter_flush_frames(emitter);
+        pthread_mutex_lock(&e->lock);
+        if (!needsRecovery)
+            return;
+        recoverFramePipeline(e);
+    }
+}
+
+// Called with e->lock held and e->encoding true; drops e->lock across slot wait, input copy/submit, and emitter push.
+static OSStatus encodePictureAsync(Encoder *e, VTVideoEncoderFrame frame, CVPixelBufferRef image, CMTime pts,
+                                   CMTime duration, CFDictionaryRef options, VTEncodeInfoFlags *info)
+{
+    AVEEmitter *emitter = e->emitter;
+    if (CVPixelBufferGetWidth(image) != (size_t)e->size.width ||
+        CVPixelBufferGetHeight(image) != (size_t)e->size.height || CVPixelBufferGetPlaneCount(image) != 2) {
+        const AVEFrameWork errWork = {
+            .frame = frame, .slotIndex = -1, .immediateError = kVTPixelTransferNotSupportedErr};
+        pthread_mutex_unlock(&e->lock);
+        ave_emitter_push_frame(emitter, &errWork);
+        pthread_mutex_lock(&e->lock);
+        return noErr;
+    }
+    const bool hevc = e->codec == kCMVideoCodecType_HEVC;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    CVPixelBufferRetain(image);
+    CVPixelBufferRelease(e->probeSource);
+    e->probeSource = image;
+#endif
+    const bool forceKey = optionForceKey(options);
+    int slotIndex = -1;
+    for (;;) {
+        pthread_mutex_unlock(&e->lock);
+        slotIndex = ave_emitter_acquire_frame_slot(emitter);
+        pthread_mutex_lock(&e->lock);
+        if (slotIndex == AVE_SLOT_RECOVERY) {
+            recoverFramePipeline(e);
+            continue;
+        }
+        break;
+    }
+    if (slotIndex < 0)
+        return noErr;
+
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    const uint64_t began = mach_absolute_time();
+    uint64_t copied = began;
+#else
+    const uint64_t began = 0, copied = 0;
+#endif
+    const AVEFrameState preState = snapshotFrameState(e);
+    const bool key = wantsKey(e, pts, forceKey, e->sinceKey);
+    const uint32_t frameNum = key ? 0 : e->frameNum;
+    const uint32_t pocCount = key ? 0 : e->pocCount;
+    const H264EncPicture picture = {
+        .type = key ? H264ENC_IDR : H264ENC_P,
+        .qp = (uint8_t)rc_qp(&e->rc, key),
+        .frame_num = frameNum,
+        .idr_pic_id = e->idrPicId,
+        .poc_lsb = (2 * pocCount) & 0xffff,
+        .picture_index = e->pictureIndex++,
+    };
+    const AVETileSlot *slot = &e->frameSlots[slotIndex];
+    H264EncHandles handles = e->handles;
+    handles.input = slot->inputHandle;
+    handles.bitstream = slot->bitstreamHandle;
+    handles.aux = slot->auxHandle;
+    const bool depended = e->info.p_frames && e->allowTemporal;
+    TegraNVENCSubmit *submit = nvenc_submit_buffer(e->client);
+    if (!submit) {
+        e->errors++;
+        const AVEFrameWork errWork = {.frame = frame, .slotIndex = -1, .immediateError = kVTAllocationFailedErr};
+        pthread_mutex_unlock(&e->lock);
+        ave_emitter_release_frame_slot(emitter, slotIndex);
+        ave_emitter_push_frame(emitter, &errWork);
+        pthread_mutex_lock(&e->lock);
+        return noErr;
+    }
+    if (hevc) {
+        const HEVCEncPicture coded = {
+            .idr = key, .poc = pocCount, .qp = picture.qp, .picture_index = picture.picture_index};
+        hevcnvenc_fill_submit(&e->hevc, e->config.input_layout, e->info.chroma_mode, &e->layout, &coded, &handles,
+                              submit);
+    } else {
+        h264enc_fill_submit(&e->config, &e->layout, &picture, &handles, submit);
+    }
+    const AVERegion whole = {0, 0, e->config.width, e->config.height};
+
+    pthread_mutex_unlock(&e->lock);
+    bool inputRefused = false;
+    const bool putOk = ave_input_put_buffer(e, image, &whole, slot->inputHandle, slot->inputVA, submit, &inputRefused);
+    int submitted = -1;
+    uint32_t fence = 0, route = TEGRA_NVENC_INPUT_CPU;
+    if (putOk) {
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+        copied = mach_absolute_time();
+#endif
+        memset(slot->auxVA, 0, sizeof(nvenc_pic_stat_s));
+        submit->clean[submit->clean_count++] = (TegraNVENCRange){slot->auxHandle, 0, sizeof(nvenc_pic_stat_s), 0};
+        CVPixelBufferRetain(image);
+        submitted = ave_input_submit_raw(e->client, submit, &fence, &route);
+        if (submitted)
+            CVPixelBufferRelease(image);
+    }
+
+    pthread_mutex_lock(&e->lock);
+    if (inputRefused)
+        e->inputRefused++;
+    if (putOk)
+        ave_input_record_route(e, submit, submitted, route);
+    if (!putOk || submitted) {
+        e->errors++;
+        if (putOk && submitted)
+            e->keyPending = true;
+        const AVEFrameWork errWork = {
+            .frame = frame,
+            .slotIndex = -1,
+            .immediateError = kVTVideoEncoderMalfunctionErr,
+            .hadSubmitError = putOk && submitted,
+        };
+        pthread_mutex_unlock(&e->lock);
+        ave_emitter_release_frame_slot(emitter, slotIndex);
+        ave_emitter_push_frame(emitter, &errWork);
+        pthread_mutex_lock(&e->lock);
+        return noErr;
+    }
+
+    const uint32_t recon = e->handles.recon;
+    e->handles.recon = e->handles.ref;
+    e->handles.ref = recon;
+    e->frameNum = (frameNum + 1) & 0xffff;
+    e->pocCount = pocCount + 1;
+    e->haveRef = true;
+    e->keyPending = false;
+    if (key) {
+        e->idrPicId = (e->idrPicId + 1) & 0xffff;
+        e->sinceKey = 0;
+        e->lastKeyTime = pts;
+    } else {
+        e->sinceKey++;
+    }
+    pthread_mutex_unlock(&e->lock);
+
+    if (info)
+        *info = kVTEncodeInfo_Asynchronous;
+    const AVEFrameWork work = {
+        .frame = frame,
+        .source = image,
+        .pts = pts,
+        .duration = duration,
+        .began = began,
+        .copied = copied,
+        .fence = fence,
+        .slotIndex = slotIndex,
+        .immediateError = noErr,
+        .key = key,
+        .reference = true,
+        .depended = depended,
+        .forceKey = forceKey,
+        .preState = preState,
+    };
+    ave_emitter_push_frame(emitter, &work);
+    pthread_mutex_lock(&e->lock);
+    return noErr;
+}
+
 OSStatus ave_encode_planned(Encoder *e, AVEPlan *plan)
 {
     plan->refused = false;
-    return encodePicture(e, plan->frame, plan->image, plan->pts, plan->duration, NULL, plan);
+    return encodePictureSync(e, plan->frame, plan->image, plan->pts, plan->duration, false, plan);
 }
 
 OSStatus ave_open_engine(Encoder *e)
@@ -654,7 +983,7 @@ OSStatus ave_open_engine(Encoder *e)
         return kVTCouldNotFindVideoEncoderErr;
     }
     if (e->info.features & TEGRA_NVENC_FEATURE_COMPLETION) {
-        AVEEmitter *emitter = ave_emitter_create();
+        AVEEmitter *emitter = ave_emitter_create(e->client);
         if (emitter && nvenc_listen(e->client, ave_emitter_queue(emitter), ave_emitter_completed, emitter))
             e->emitter = emitter;
         else
@@ -697,9 +1026,19 @@ static OSStatus encodeFrame(VTVideoEncoderRef ref, VTVideoEncoderFrame frame, CV
     }
     if (!status && e->reorder.on && info)
         *info = kVTEncodeInfo_Asynchronous;
-    if (!status)
+    const bool asyncFrames = !e->reorder.on && e->emitter && e->frameSlotCount > 0;
+    if (status && asyncFrames) {
+        AVEEmitter *emitter = e->emitter;
+        const AVEFrameWork errWork = {.frame = frame, .slotIndex = -1, .immediateError = status};
+        pthread_mutex_unlock(&e->lock);
+        ave_emitter_push_frame(emitter, &errWork);
+        pthread_mutex_lock(&e->lock);
+        status = noErr;
+    } else if (!status) {
         status = e->reorder.on ? ave_reorder_frame(e, frame, image, pts, duration, options)
-                               : encodePicture(e, frame, image, pts, duration, options, NULL);
+                 : asyncFrames ? encodePictureAsync(e, frame, image, pts, duration, options, info)
+                               : encodePictureSync(e, frame, image, pts, duration, optionForceKey(options), NULL);
+    }
     VTVideoEncoderSession session = e->session;
     ave_end_encode(e);
     pthread_mutex_unlock(&e->lock);
@@ -717,6 +1056,8 @@ static OSStatus completeFrames(VTVideoEncoderRef ref, CMTime until)
     ave_begin_encode(e);
     if (e->reorder.on)
         ave_reorder_flush(e);
+    else
+        ave_flush_frames(e);
     ave_end_encode(e);
     pthread_mutex_unlock(&e->lock);
     return noErr;

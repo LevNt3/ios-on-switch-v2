@@ -22,67 +22,16 @@ constexpr uint32_t kW = 64, kH = 48;
 constexpr MTLPixelFormat kYcbcr422 = MTLPixelFormat(502);
 const uint32_t kThreads[3] = {8, 8, 1};
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
-// What the jobs pushed, in order: a pass's colour target 0, a kernel's launch, a copy engine launch's destination
-struct Event {
-    enum Kind {
-        Target,
-        Launch,
-        Copy
-    } kind;
-
-    uint64_t address;
-};
+using Event = kernel_model::TargetCopyEvent;
 
 std::vector<Event> events(size_t first)
 {
-    // NVB197_SET_COLOR_TARGET_A/B/FORMAT(0), NVB1C0_SEND_PCAS_A, NVB0B5_OFFSET_OUT_UPPER/LOWER and LAUNCH_DMA
-    constexpr uint32_t kTargetA = 0x0800, kTargetB = 0x0804, kTargetFormat = 0x0810, kSendPcasA = 0x02b4,
-                       kOutUpper = 0x0408, kOutLower = 0x040c, kLaunchDma = 0x0300;
-    std::vector<Event> out;
-    uint64_t target = 0, to = 0;
-    const auto method = [&](uint32_t subc, uint32_t m, uint32_t v) {
-        if (subc == gm20b::SUBC_3D && m == kTargetA)
-            target = (target & 0xffffffffull) | uint64_t(v) << 32;
-        else if (subc == gm20b::SUBC_3D && m == kTargetB)
-            target = (target & ~0xffffffffull) | v;
-        else if (subc == gm20b::SUBC_3D && m == kTargetFormat && v)
-            out.push_back({Event::Target, target});
-        else if (subc == gm20b::SUBC_COMPUTE && m == kSendPcasA)
-            out.push_back({Event::Launch, 0});
-        else if (subc == gm20b::SUBC_COPY && m == kOutUpper)
-            to = (to & 0xffffffffull) | uint64_t(v) << 32;
-        else if (subc == gm20b::SUBC_COPY && m == kOutLower)
-            to = (to & ~0xffffffffull) | v;
-        else if (subc == gm20b::SUBC_COPY && m == kLaunchDma)
-            out.push_back({Event::Copy, to});
-    };
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           m = (h & 0xfff) << 2;
-            if (op == 4) {
-                method(subc, m, count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i)
-                method(subc, op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m, w[i]);
-        }
-    }
-    return out;
+    return kernel_model::targetCopyEvents(first, true);
 }
 
 size_t indexOf(const std::vector<Event> &e, Event::Kind kind, uint64_t address)
 {
-    for (size_t i = 0; i < e.size(); ++i)
-        if (e[i].kind == kind && e[i].address == address)
-            return i;
-    return SIZE_MAX;
+    return kernel_model::indexOfEvent(e, kind, address);
 }
 
 size_t countOf(const std::vector<Event> &e, Event::Kind kind, uint64_t address)

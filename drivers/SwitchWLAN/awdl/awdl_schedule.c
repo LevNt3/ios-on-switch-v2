@@ -105,14 +105,15 @@ static int searching(const struct awdl_core *c)
     if (c->switch_home_trial_channel)
         return 0;
 #endif
-    return c->switch_channels_limited && c->switch_legal_channels && !c->seq_fixed && !c->switch_timed_peer;
+    return !c->cfg.offload_af && c->switch_channels_limited && c->switch_legal_channels && !c->seq_fixed &&
+           !c->switch_timed_peer;
 }
 
 static int search_moves(const struct awdl_core *c)
 {
     const uint16_t mask = c->switch_legal_channels;
-    return searching(c) && ((mask & (mask - 1u)) ||
-                            (c->infra_mhz && mask != social_bit(awdl_chan_of_freq(c->infra_mhz).number)));
+    return searching(c) &&
+           ((mask & (mask - 1u)) || (c->infra_mhz && mask != social_bit(awdl_chan_of_freq(c->infra_mhz).number)));
 }
 
 static void search_away(struct awdl_core *c, const uint8_t channels[3], unsigned count)
@@ -286,9 +287,8 @@ static void build(struct awdl_core *c)
         for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i) {
             const uint8_t channel = awdl_chan_primary(c->cfg.seq[i]);
             const uint16_t bit = social_bit(channel);
-            c->cfg.seq[i] = (bit & c->switch_legal_channels)
-                               ? (struct awdl_chan){channel, awdl_opclass_20mhz(channel)}
-                               : (struct awdl_chan){0, 0};
+            c->cfg.seq[i] = (bit & c->switch_legal_channels) ? (struct awdl_chan){channel, awdl_opclass_20mhz(channel)}
+                                                             : (struct awdl_chan){0, 0};
         }
         // macOS drops a peer's whole frame when slot 0 of its sequence is empty; other empty slots are accepted.
         if (!c->cfg.seq[0].number && c->switch_legal_channels) {
@@ -331,6 +331,17 @@ void awdl_core_set_sequence(struct awdl_core *c, const struct awdl_chan seq[AWDL
     awdl_soft_install(c, now);
 }
 
+static void rebuild_if_changed(struct awdl_core *c, const struct awdl_chan previous[AWDL_SEQ_SLOTS], uint64_t now,
+                               const char *reason)
+{
+    build(c);
+    if (c->running && memcmp(previous, c->cfg.seq, sizeof c->cfg.seq)) {
+        awdl_soft_install(c, now);
+        if (reason)
+            awdl_sched_log(c, "%s", reason);
+    }
+}
+
 void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t now)
 {
     mask &= 7u;
@@ -346,24 +357,18 @@ void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t 
         (uint8_t)(c->switch_discovery_until && now < c->switch_discovery_until && any_active_peer(c, now));
     c->switch_data_active = (uint8_t)any_active_data_peer(c, now);
     reset_search(c, now);
-    build(c);
-    if (c->running && memcmp(was, c->cfg.seq, sizeof was))
-        awdl_soft_install(c, now);
+    rebuild_if_changed(c, was, now, NULL);
 }
 
 void switch_awdl_core_set_traffic(struct awdl_core *c, int active, uint64_t now)
 {
     const uint8_t want = active != 0;
-    if (!c || awdl_native(c) || c->switch_traffic_active == want)
+    if (!c || awdl_native(c) || c->cfg.offload_af || c->switch_traffic_active == want)
         return;
     struct awdl_chan was[AWDL_SEQ_SLOTS];
     memcpy(was, c->cfg.seq, sizeof was);
     c->switch_traffic_active = want;
-    build(c);
-    if (c->running && memcmp(was, c->cfg.seq, sizeof was)) {
-        awdl_soft_install(c, now ? now : c->last_observation);
-        awdl_sched_log(c, want ? "traffic active" : "traffic idle");
-    }
+    rebuild_if_changed(c, was, now ? now : c->last_observation, want ? "traffic active" : "traffic idle");
 }
 
 // One line per schedule: why, and how many slots leave the access point's channel.
@@ -391,7 +396,8 @@ void awdl_sched_start(struct awdl_core *c)
     memset(c->switch_data_until, 0, sizeof c->switch_data_until);
     c->switch_discovery_active = 0;
 #if defined(SWITCH_IPSW_KIND_24B119)
-    c->switch_discovery_until = c->switch_service_bytes ? c->last_observation + SWITCH_AWDL_DISCOVERY_HOLD_US : 0;
+    c->switch_discovery_until =
+        (!c->cfg.offload_af && c->switch_service_bytes) ? c->last_observation + SWITCH_AWDL_DISCOVERY_HOLD_US : 0;
 #else
     c->switch_discovery_until = 0;
 #endif
@@ -401,7 +407,7 @@ void awdl_sched_start(struct awdl_core *c)
 
 void switch_awdl_sched_discovery(struct awdl_core *c, uint64_t now)
 {
-    if (!c || !c->running || awdl_native(c))
+    if (!c || !c->running || awdl_native(c) || c->cfg.offload_af)
         return;
     if (!now)
         now = c->last_observation;
@@ -411,16 +417,13 @@ void switch_awdl_sched_discovery(struct awdl_core *c, uint64_t now)
     struct awdl_chan was[AWDL_SEQ_SLOTS];
     memcpy(was, c->cfg.seq, sizeof was);
     c->switch_discovery_active = 1;
-    build(c);
-    if (memcmp(was, c->cfg.seq, sizeof was)) {
-        awdl_soft_install(c, now);
-        awdl_sched_log(c, "discovery active");
-    }
+    rebuild_if_changed(c, was, now, "discovery active");
 }
 
 void switch_awdl_sched_data_activity(struct awdl_core *c, const struct awdl_peer *p, uint64_t now, int immediate)
 {
-    if (!c || !c->running || awdl_native(c) || !p || p < c->peers || p >= c->peers + AWDL_MAX_PEERS)
+    if (!c || !c->running || awdl_native(c) || c->cfg.offload_af || !p || p < c->peers ||
+        p >= c->peers + AWDL_MAX_PEERS)
         return;
     if (!now)
         now = c->last_observation;
@@ -449,16 +452,12 @@ void switch_awdl_sched_data_activity(struct awdl_core *c, const struct awdl_peer
     struct awdl_chan was[AWDL_SEQ_SLOTS];
     memcpy(was, c->cfg.seq, sizeof was);
     c->switch_data_active = want;
-    build(c);
-    if (memcmp(was, c->cfg.seq, sizeof was)) {
-        awdl_soft_install(c, now);
-        awdl_sched_log(c, want ? "data active" : "data idle");
-    }
+    rebuild_if_changed(c, was, now, want ? "data active" : "data idle");
 }
 
 void switch_awdl_sched_peer_timing(struct awdl_core *c, const struct awdl_peer *p, uint64_t now)
 {
-    if (!c->running || awdl_native(c))
+    if (!c->running || awdl_native(c) || c->cfg.offload_af)
         return;
     const int timed =
         c->switch_channels_limited && (usable_timing(c, p, now) || (c->switch_timed_peer && any_timed_peer(c, now)));
@@ -478,18 +477,16 @@ void switch_awdl_sched_peer_timing(struct awdl_core *c, const struct awdl_peer *
     c->switch_data_active = want_data;
     struct awdl_chan previous[AWDL_SEQ_SLOTS];
     memcpy(previous, c->cfg.seq, sizeof previous);
-    build(c);
-    if (memcmp(previous, c->cfg.seq, sizeof previous)) {
-        awdl_soft_install(c, now);
-        if (data_changed)
-            awdl_sched_log(c, want_data ? "data active" : "data idle");
-        else if (discovery_changed)
-            awdl_sched_log(c, want_discovery ? "discovery active" : "discovery idle");
-    }
+    const char *reason = data_changed        ? (want_data ? "data active" : "data idle")
+                         : discovery_changed ? (want_discovery ? "discovery active" : "discovery idle")
+                                             : NULL;
+    rebuild_if_changed(c, previous, now, reason);
 }
 
 void awdl_sched_deadline(struct awdl_core *c, uint64_t now)
 {
+    if (c->cfg.offload_af)
+        return;
     struct awdl_chan previous[AWDL_SEQ_SLOTS];
     memcpy(previous, c->cfg.seq, sizeof previous);
     int changed = 0;
@@ -522,18 +519,14 @@ void awdl_sched_deadline(struct awdl_core *c, uint64_t now)
         c->switch_search_pass = (uint8_t)((c->switch_search_pass + passes) % 48u);
         changed = 1;
     }
-    if (changed) {
-        build(c);
-        if (memcmp(previous, c->cfg.seq, sizeof previous)) {
-            awdl_soft_install(c, now);
-            if (reason)
-                awdl_sched_log(c, "%s", reason);
-        }
-    }
+    if (changed)
+        rebuild_if_changed(c, previous, now, reason);
 }
 
 uint64_t awdl_sched_next(const struct awdl_core *c)
 {
+    if (c->cfg.offload_af)
+        return UINT64_MAX;
     uint64_t next = search_moves(c) ? c->switch_next_search : UINT64_MAX;
     if (c->switch_data_active) {
         uint64_t data_end = 0;

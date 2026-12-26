@@ -14,11 +14,7 @@ enum X1RawProbes {
     static let setViewportCoordinateSwizzle0: UInt32 = 0x0a18
 
     static func pass(_ target: MTLTexture, load: MTLLoadAction) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = load
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, load: load, clear: GPU.black)
         return pass
     }
 

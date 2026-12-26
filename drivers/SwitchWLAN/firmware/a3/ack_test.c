@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ack.h"
-
-#include <stddef.h>
+#include "test_support.h"
 
 union switch_test_memory {
     uint64_t alignment;
@@ -28,26 +27,8 @@ static struct {
 uint32_t switch_ack_test_results[45];
 volatile uint32_t switch_ack_test_done;
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
-static void switch_zero(void *output, size_t bytes)
-{
-    uint8_t *out = output;
-    for (size_t index = 0; index < bytes; ++index)
-        out[index] = 0;
-}
-
-static int switch_equal(const uint8_t *left, const uint8_t *right)
-{
-    for (size_t index = 0; index < 6; ++index)
-        if (left[index] != right[index])
-            return 0;
-    return 1;
-}
+#define switch_zero        switch_test_zero
+#define switch_equal(l, r) switch_test_equal((l), (r), 6u)
 
 static void switch_initialize_wlc(unsigned index)
 {

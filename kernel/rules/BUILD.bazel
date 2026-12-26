@@ -21,6 +21,7 @@ exports_files([
 py_binary(
     name = "xnu_compile_record",
     srcs = ["xnu_compile_record.py"],
+    deps = ["//tools/kernel:starlark_flags"],
 )
 
 py_test(
@@ -30,6 +31,8 @@ py_test(
         "xnu_compile_record.py",
         "xnu_compile_record_test.py",
     ],
+    data = ["xnu_kernel.bzl"],
+    deps = ["//tools/kernel:starlark_flags"],
 )
 
 # Where build paths appear to be in the outputs (__FILE__ strings, debug info). The default is machine independent;
@@ -37,16 +40,19 @@ py_test(
 string_flag(
     name = "path_root",
     build_setting_default = "/switch-ios",
+    scope = "target",
 )
 
 # XNU's version string date (newvers.pl reads KERNEL_BUILD_DATE): fixed, so a rebuild is bit-identical.
 string_flag(
     name = "build_date",
     build_setting_default = "Thu  1 Jan 1970 00:00:00 UTC",
+    scope = "target",
 )
 
 # XNU's version string builder (newvers.pl runs whoami; the build puts a whoami printing this first on PATH).
 string_flag(
     name = "builder",
     build_setting_default = "switch-ios",
+    scope = "target",
 )

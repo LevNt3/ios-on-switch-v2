@@ -141,11 +141,7 @@ struct NativeWideStrideTest: NativeObjectTest {
     }
 
     static func pass(_ target: MTLTexture) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, clear: MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1))
         return pass
     }
 

@@ -9,6 +9,7 @@
 #include "OriginalHidDeviceABI.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOCatalogue.h>
+#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
@@ -70,12 +71,6 @@ const uint8_t kButtonsDescriptor[] = {
     0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x01,  // Consumer: Consumer Control, Collection (Application), Report ID 1
     0x09, 0x40, 0x09, 0x65,                          // Menu, Snapshot
     0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03, 0xc0,
-};
-
-struct ButtonsEdgeArgs {
-    uint64_t timestamp;
-    bool isLeft;
-    bool down;
 };
 }  // namespace
 
@@ -179,16 +174,18 @@ public:
         const size_t length = report->getLength();
         if (!length || length > sizeof(bytes) - 1)
             return kIOReturnBadArgument;
-        size_t at = 0;
-        if (report->readBytes(0, bytes, 1) != 1)
+        if (report->readBytes(0, bytes + 1, length) != length)
             return kIOReturnError;
-        if (id && bytes[0] != id)
-            bytes[at++] = id;
-        if (report->readBytes(0, bytes + at, length) != length)
-            return kIOReturnError;
+        const uint8_t *payload = bytes + 1;
+        size_t payloadLength = length;
+        if (id && payload[0] != id) {
+            bytes[0] = id;
+            payload = bytes;
+            payloadLength = length + 1;
+        }
         if (!__atomic_load_n(&active, __ATOMIC_ACQUIRE) || !output)
             return kIOReturnOffline;
-        return output(outputContext, generation, bytes, at + length);
+        return output(outputContext, generation, payload, payloadLength);
     }
 
     void detachOutput()
@@ -289,11 +286,59 @@ __asm__(".text\n"
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage (its kalloc type view)
 class SwitchJoyConButtons : public IOHIDDevice {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
-    OSDeclareDefaultStructors(SwitchJoyConButtons) IOWorkLoop *loop = nullptr;
+    OSDeclareDefaultStructors(SwitchJoyConButtons)
+
+        static constexpr unsigned kEdgeRing = 8;
+
+    struct PendingEdge {
+        uint64_t timestamp;
+        bool down;
+    };
+
+    struct SideQueue {
+        PendingEdge slots[kEdgeRing];
+        uint32_t head;
+        uint32_t tail;
+    };
+
+    IOWorkLoop *loop = nullptr;
+    IOInterruptEventSource *kick = nullptr;
     IOBufferMemoryDescriptor *report = nullptr;
     uint64_t lastReportTime = 0;
     uint8_t held[2] = {};  // 0 R (Menu), 1 L (Snapshot)
     uint8_t posted = 0;
+    SideQueue pending[2] = {};
+    bool kickRemoved = false;
+
+    static void kickFired(OSObject *owner, IOInterruptEventSource *, int)
+    {
+        if (auto *self = OSDynamicCast(SwitchJoyConButtons, owner))
+            self->drainPending();
+    }
+
+    void drainPending()
+    {
+        for (unsigned side = 0; side < 2; ++side) {
+            SideQueue &q = pending[side];
+            uint32_t tail = q.tail;
+            const uint32_t head = __atomic_load_n(&q.head, __ATOMIC_ACQUIRE);
+            while (tail != head) {
+                const PendingEdge e = q.slots[tail & (kEdgeRing - 1)];
+                ++tail;
+                __atomic_store_n(&q.tail, tail, __ATOMIC_RELEASE);
+                applyLocked(side == 1, e.down, e.timestamp);
+            }
+        }
+    }
+
+    void teardownKick()
+    {
+        if (!loop || !kick || kickRemoved)
+            return;
+        kickRemoved = true;
+        kick->disable();
+        loop->removeEventSource(kick);
+    }
 
     void applyLocked(bool isLeft, bool down, uint64_t timestamp)
     {
@@ -371,8 +416,10 @@ public:
     bool start(IOService *provider) override
     {
         report = IOBufferMemoryDescriptor::withCapacity(2, kIODirectionNone);
-        if (!loop || !report)
+        kick = IOInterruptEventSource::interruptEventSource(this, &SwitchJoyConButtons::kickFired);
+        if (!loop || !report || !kick || loop->addEventSource(kick) != kIOReturnSuccess)
             return false;
+        kick->enable();
         setProperty("VendorID", static_cast<unsigned long long>(kNintendo), 32);
         setProperty("ProductID", static_cast<unsigned long long>(kButtonsProduct), 32);
         setProperty("Manufacturer", "Nintendo");
@@ -382,11 +429,14 @@ public:
 
     void stop(IOService *provider) override
     {
+        teardownKick();
         IOHIDDevice::stop(provider);
     }
 
     void free() override
     {
+        teardownKick();
+        OSSafeReleaseNULL(kick);
         OSSafeReleaseNULL(report);
         OSSafeReleaseNULL(loop);
         IOHIDDevice::free();
@@ -394,18 +444,22 @@ public:
 
     void update(bool isLeft, bool down, uint64_t timestamp)
     {
+        if (!loop || isInactive())
+            return;
         if (loop->inGate()) {
+            drainPending();
             applyLocked(isLeft, down, timestamp);
             return;
         }
-        ButtonsEdgeArgs args = {timestamp, isLeft, down};
-        loop->runAction(
-            [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
-                const auto *a = static_cast<const ButtonsEdgeArgs *>(arg);
-                static_cast<SwitchJoyConButtons *>(owner)->applyLocked(a->isLeft, a->down, a->timestamp);
-                return kIOReturnSuccess;
-            },
-            this, &args);
+        SideQueue &q = pending[isLeft ? 1 : 0];
+        const uint32_t head = __atomic_load_n(&q.head, __ATOMIC_RELAXED);
+        const uint32_t tail = __atomic_load_n(&q.tail, __ATOMIC_ACQUIRE);
+        if (head - tail < kEdgeRing) {
+            q.slots[head & (kEdgeRing - 1)] = {timestamp, down};
+            __atomic_store_n(&q.head, head + 1, __ATOMIC_RELEASE);
+        }
+        if (kick)
+            kick->interruptOccurred(nullptr, nullptr, 0);
     }
 };
 
@@ -594,8 +648,18 @@ void switch_joycon_hid_buttons_init(IOWorkLoop *loop)
         panic("SwitchJoyCon: system-buttons HID device: attach failed");
     if (!buttons->start(resources))
         panic("SwitchJoyCon: system-buttons HID device: IOHIDDevice::start failed");
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    gButtons = buttons;  // kept for the boot
+    __atomic_store_n(&gButtons, buttons, __ATOMIC_RELEASE);  // kept until teardown
+}
+
+void switch_joycon_hid_buttons_destroy()
+{
+    SwitchJoyConButtons *buttons =
+        __atomic_exchange_n(&gButtons, static_cast<SwitchJoyConButtons *>(nullptr), __ATOMIC_ACQ_REL);
+    if (!buttons)
+        return;
+    buttons->terminate();
+    // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): drops switch_joycon_hid_buttons_init's reference
+    buttons->release();
 }
 
 void switch_joycon_hid_buttons_edge(bool left, bool down, uint64_t timestamp)
@@ -631,6 +695,12 @@ IOReturn switch_joycon_hid_input(const IOService *device, const uint8_t *report,
     if (!joycon)
         return kIOReturnBadArgument;
     return joycon->deliver(report, length, timestamp);
+}
+
+void switch_joycon_hid_detach(const IOService *device)
+{
+    if (auto *joycon = OSDynamicCast(SwitchJoyConDevice, device))
+        joycon->detachOutput();
 }
 
 void switch_joycon_hid_destroy(const IOService *device)

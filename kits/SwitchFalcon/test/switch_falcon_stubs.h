@@ -13,6 +13,7 @@ extern "C" {
 #define NSEC_PER_USEC 1000u
 uint64_t mach_absolute_time(void);
 void clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
+void delay_for_interval(uint32_t interval, uint32_t scale_factor);
 uintptr_t ml_io_map(uintptr_t phys_addr, uintptr_t size);
 
 #ifdef __cplusplus

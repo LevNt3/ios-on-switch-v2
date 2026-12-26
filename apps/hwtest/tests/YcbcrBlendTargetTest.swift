@@ -55,10 +55,7 @@ struct YcbcrBlendTargetTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         for target in Self.targets {
@@ -84,20 +81,10 @@ struct YcbcrBlendTargetTest: HWTest {
     /// The codes past the case's bound and the codes one off, over both planes.
     func exercise(_ gpu: GPU, _ target: YcbcrTargetTest.Target, _ c: Case) async throws -> (Int, Int) {
         let (w, h) = (YcbcrTargetTest.width, YcbcrTargetTest.height)
-        var made: CVPixelBuffer?
-        let attributes =
-            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
-        guard CVPixelBufferCreate(nil, w, h, target.fourcc, attributes, &made) == kCVReturnSuccess, let buffer = made,
-              let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
-              let format = MTLPixelFormat(rawValue: target.format)
-        else { throw TestFailure("no surface") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-            throw TestFailure("no texture")
-        }
+        guard let (buffer, texture) = YcbcrTargetTest.surfaceTexture(
+            gpu, fourcc: target.fourcc, format: target.format, width: w, height: h
+        ), let format = MTLPixelFormat(rawValue: target.format)
+        else { throw TestFailure("no surface or texture") }
         let state = try gpu.render(fragment: "texel_values", format: format) { d in
             let a = d.colorAttachments[0]!
             a.isBlendingEnabled = c.blending
@@ -113,12 +100,7 @@ struct YcbcrBlendTargetTest: HWTest {
         YcbcrTargetTest.scribble(buffer, seed: 3)
         var width = UInt32(w)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, clear: clear))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

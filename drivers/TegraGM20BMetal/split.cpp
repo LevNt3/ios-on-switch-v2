@@ -21,6 +21,7 @@ namespace {
 enum : uint32_t {
     WAIT_FOR_IDLE = NVB1C0_WAIT_FOR_IDLE,
     INVALIDATE_SHADER_CACHES = NVB1C0_INVALIDATE_SHADER_CACHES,
+    INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI = NVB1C0_INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI,
     INVALIDATE_SKED_CACHES = NVB1C0_INVALIDATE_SKED_CACHES,
     SEND_PCAS_A = NVB1C0_SEND_PCAS_A,
     SEND_SIGNALING_PCAS_B = NVB1C0_SEND_SIGNALING_PCAS_B,
@@ -80,6 +81,7 @@ void Device::offerSplit(Pipeline &pl, SplitSource &&source)
         return;
     pl.ownedSplitSource = std::make_unique<SplitSource>(std::move(source));
     __atomic_store_n(&pl.splitSource, pl.ownedSplitSource.get(), __ATOMIC_RELEASE);
+    anySplitPipeline_.store(true, std::memory_order_relaxed);
 }
 
 bool Device::placeSplitPrograms(const SplitSource &source, PlacedProgram &fs, uint32_t &prologue,
@@ -169,45 +171,83 @@ Pipeline *RenderEncoder::splitTwin(Pipeline *pl, WrittenRegion::Analysis &analys
     if (!source)
         return pl;
     const auto whole = [&]([[maybe_unused]] SplitWhole why) {
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-        cb_->counts_.splitWhole[size_t(why)]++;
-#endif
+        SWITCH_METAL_DIAGNOSTIC(cb_->counts_.splitWhole[size_t(why)]++);
         return pl;
     };
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (cb_->forceWholePrograms_)
         return whole(SplitWhole::Forced);
 #endif
-    // priced by its pixel limit, as the pass's plan admitted its state (TegraGM20BMetalSplitPlan.h): no vertex is read
-    const PixelBox box = analysis.geometry().limit;
+    PixelBox box;
+    if (!analysis.bounds(box))
+        box = analysis.geometry().limit;
     bool forced = false;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     forced = cb_->splitForced_;
 #endif
-    if (box.empty() || (!forced && !splitPlan_.accepts(pl, source->rec, uint64_t(box.x1 - box.x0) * (box.y1 - box.y0))))
+    if (box.empty() ||
+        (!forced && !cb_->scratch_->splitPlan.accepts(pl, source->rec, uint64_t(box.x1 - box.x0) * (box.y1 - box.y0))))
         return whole(SplitWhole::Box);
     for (uint8_t k = 0; k < source->rec.uboCount; k++) {
         const int entry = pixelUboEntry(*pl, source->rec.uboCbuf[k]);
         if (entry < 0)
             return whole(SplitWhole::Unbound);
         const PackEntry &e = pl->entries[uint32_t(entry)];
-        const Bound &b = bufs_[e.stage][e.slot];
+        const Bound &b = bufs_[e.stage - 1][e.slot];
         if (!b.va)
             return whole(SplitWhole::Unbound);
         // the prologue's constant buffer of it (launchSplit): its first kMaxCbufBytes at most
-        if (b.buffer &&
-            cb_->bufferWrites_.meets(b.va, std::min<uint64_t>(b.size ? b.size : kMaxCbufBytes, kMaxCbufBytes)))
+        const uint64_t checkBytes = std::min<uint64_t>(b.size ? b.size : kMaxCbufBytes, kMaxCbufBytes);
+        if (b.buffer && (cb_->scratch_->bufferWrites.meets(b.va, checkBytes) ||
+                         cb_->scratch_->textureWrites.meets(b.va, checkBytes)))
             return whole(SplitWhole::Written);
+        if (pl->storageBits) {
+            for (uint32_t c = 0; c < pass_.count && c < 8; c++) {
+                const Texture *t = pass_.color[c].texture;
+                if (!t || !(pl->storageBits >> c & 1))
+                    continue;
+                const auto range = t->storageRange();
+                const uint64_t tVa = range.va ? range.va : t->va;
+                const uint64_t tBytes = range.bytes ? range.bytes : 1;
+                if (tVa && b.va < tVa + tBytes && tVa < b.va + checkBytes)
+                    return whole(SplitWhole::Written);
+            }
+        }
     }
     SplitState *s = __atomic_load_n(&pl->split, __ATOMIC_ACQUIRE);
     if (!s)
         s = dev_->makeSplit(*pl);
     if (!s)
         return whole(SplitWhole::Unmade);
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    cb_->counts_.splitTwins++;
-#endif
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.splitTwins++);
     return &s->pipeline;
+}
+
+void RenderEncoder::beginSplitPlan()
+{
+    cb_->scratch_->splitPlan.clear();
+}
+
+void RenderEncoder::addSplitCandidates(Pipeline *pipeline, uint32_t draws, uint64_t pixels, const void *owner)
+{
+    if (pipeline)
+        if (const auto *source = __atomic_load_n(&pipeline->splitSource, __ATOMIC_ACQUIRE))
+            cb_->scratch_->splitPlan.add(pipeline, source->rec, draws, pixels, owner);
+}
+
+void RenderEncoder::finishSplitPlan()
+{
+    cb_->scratch_->splitPlan.finish();
+}
+
+size_t RenderEncoder::splitPlanScannedTo() const
+{
+    return cb_->scratch_->splitPlanScannedTo;
+}
+
+void RenderEncoder::setSplitPlanScannedTo(size_t to)
+{
+    cb_->scratch_->splitPlanScannedTo = to;
 }
 
 void RenderEncoder::launchSplit(Push &p, const Pipeline &twin, const uint32_t *set)
@@ -232,7 +272,7 @@ void RenderEncoder::launchSplit(Push &p, const Pipeline &twin, const uint32_t *s
     std::copy(std::begin(l.cbuf), std::end(l.cbuf), inputs.buffers.begin());
     std::copy(std::begin(l.cbufBytes), std::end(l.cbufBytes), inputs.bytes.begin());
     // splitTwin already excludes GPU-written inputs; push words and bindings are CPU-cached snapshots.
-    uint64_t frontier = cb_->splitReuse_.find(inputs);
+    uint64_t frontier = cb_->scratch_->splitReuse.find(inputs);
     if (!frontier) {
         d.alloc(d.upload_, cbufBindBytes(s.rec.frontierBytes), kCbufUnit, frontier);
         if (s.rec.batchVersion == 1) {
@@ -252,7 +292,7 @@ void RenderEncoder::launchSplit(Push &p, const Pipeline &twin, const uint32_t *s
         }
         cb_->useAddress(d.upload_.bo.va, d.upload_.bo.bytes, true);
         cb_->splits_.push_back(l);
-        cb_->splitReuse_.remember(inputs, frontier);
+        cb_->scratch_->splitReuse.remember(inputs, frontier);
         SWITCH_METAL_DIAGNOSTIC(d.stats.uploadBytes += s.rec.frontierBytes);
     }
     p.inc(CB_SELECTOR_A, {cbufBindBytes(s.rec.frontierBytes), uint32_t(frontier >> 32), uint32_t(frontier)});
@@ -287,12 +327,12 @@ void RenderEncoder::captureSplit(const Pipeline &pl, WrittenRegion::Analysis &an
     // a draw whose vertices pass the cap is replayed over its box with the template's quad
     const uint64_t vertexBytes = uint64_t(first + count) * rec.vertexStride;
     if (rec.vertexSlot != 0xff && vertexBytes <= kSplitCaptureVertexBytes)
-        r.vertices = copy(bufs_[1][rec.vertexSlot], vertexBytes);
+        r.vertices = copy(bufs_[0][rec.vertexSlot], vertexBytes);
     for (uint32_t k = 0; k < pl.entries.size() && r.blocks.size() < kSplitCaptureBlocks; k++) {
         const PackEntry &e = pl.entries[k];
         if (e.kind != EntryUbo)
             continue;
-        const Bound &b = bufs_[e.stage][e.slot];
+        const Bound &b = bufs_[e.stage - 1][e.slot];
         if (b.cpu && b.size)
             r.blocks.push_back({e.stage, e.slot, uint32_t(b.va & 255), copy(b, kSplitCaptureBlockBytes)});
     }
@@ -307,17 +347,18 @@ void CommandBuffer::launchPrologues()
         return;
     SWITCH_METAL_ENCODE_SPAN(Prologues);
     Device &d = *dev_;
-    splitBatches_.clear(splits_.size());
+    SplitBatchPlanner &splitBatches = scratch_->splitBatches;
+    splitBatches.clear(splits_.size());
     uint32_t scalars = 0;
     for (uint32_t i = 0; i < splits_.size(); ++i) {
         const SplitState &split = *splits_[i].split;
         if (split.rec.batchVersion == 1)
-            splitBatches_.append({split.prologue, split.prologueData, split.prologueDataBytes, split.rec.batchThreads},
-                                 i);
+            splitBatches.append({split.prologue, split.prologueData, split.prologueDataBytes, split.rec.batchThreads},
+                                i);
         else
             ++scalars;
     }
-    const uint32_t launches = scalars + uint32_t(splitBatches_.runs().size());
+    const uint32_t launches = scalars + uint32_t(splitBatches.runs().size());
     const uint32_t words = 16 + 4 * launches;
     uint64_t va = 0;
     uint32_t *start = reinterpret_cast<uint32_t *>(d.alloc(d.push_, words * 4, 4, va));
@@ -325,9 +366,10 @@ void CommandBuffer::launchPrologues()
     if (relaxed(entryFormFor(barrierForms().entry))) {
         p.m(NVB1C0_INVALIDATE_SHADER_CACHES_NO_WFI, kNoWfiData | kNoWfiConstant, SUBC_COMPUTE);
     } else {
-        p.m(WAIT_FOR_IDLE, 0);
         p.m(INVALIDATE_SHADER_CACHES, kInvalidateData | kFlushData | kInvalidateConstant, SUBC_COMPUTE);
     }
+    // Prologue loads use LDG.E.CI (non-coherent RO/texture data cache) from recycled upload/UBO memory.
+    p.m(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0, SUBC_COMPUTE);
     p.m(INVALIDATE_SKED_CACHES, 0, SUBC_COMPUTE);
     auto launch = [&](const SplitState &split, const uint64_t *cbuf, const uint32_t *bytes, uint32_t groups) {
         uint64_t qmdVa = 0;
@@ -347,13 +389,13 @@ void CommandBuffer::launchPrologues()
     for (const SplitLaunch &l : splits_)
         if (!l.split->rec.batchVersion)
             launch(*l.split, l.cbuf, l.cbufBytes, 1);
-    for (const auto &run : splitBatches_.runs()) {
+    for (const auto &run : splitBatches.runs()) {
         const SplitState &split = *splits_[run.first].split;
         uint64_t tableVa = 0;
         const uint32_t tableBytes = run.count * sizeof(SplitBatchRecord);
         uint8_t *table = d.alloc(d.upload_, tableBytes, 256, tableVa);
         uint32_t row = 0;
-        for (uint32_t i = run.first; i != SplitBatchPlanner::kEnd; i = splitBatches_.next(i))
+        for (uint32_t i = run.first; i != SplitBatchPlanner::kEnd; i = splitBatches.next(i))
             memcpy(table + sizeof(SplitBatchRecord) * row++, &splitRecords_[splits_[i].batchRecord],
                    sizeof(SplitBatchRecord));
         uint64_t cbuf[8] = {};

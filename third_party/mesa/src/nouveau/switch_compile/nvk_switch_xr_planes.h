@@ -27,11 +27,11 @@
 /* Each sample, fetch and gather of a set-0 binding in `bindings` (bit b % 64 of
  * word b / 64: binding b, SWITCH_XR_PLANE_WORDS words) reads both planes and
  * returns what Metal's read of the format returns: each colour lane (c - 384) / 510 of its code c and alpha the byte
- * over 255, the hardware's filter of the codes put on Metal's grid of 16 steps
- * a code (a nearest read's own code), each rounded to the nearest half (no
- * value on the grid is a tie). Plane 0 is read in f32 whatever the
- * instruction's type, as a half cannot hold c / 1023. A gather of alpha reads
- * plane 1 alone. Size and level queries read plane 0.
+ * over 255, each rounded to the nearest half. 2D bilinear samples reconstruct
+ * separable 1/256-snapped filtering from gathered taps in f32 so GM20B's 8-bit
+ * product weight quantization does not shift 10-bit saddle quads. Plane 0 is
+ * read in f32 whatever the instruction's type, as a half cannot hold c / 1023.
+ * A gather of alpha reads plane 1 alone. Size and level queries read plane 0.
  */
 bool switch_nvk_xr_planes(nir_shader *nir, const uint64_t *bindings);
 

@@ -15,10 +15,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <vector>
 
 #include "geometry.h"
+#include "region_disjoint.h"
 
 namespace gm20b {
 
@@ -31,18 +33,24 @@ public:
 
     void clear()
     {
-        pending_.clear();
+        if (!dirty_)
+            return;
+        if (!pending_.empty())
+            pending_.clear();
         overflowLimit_ = {};
         boxCount_ = 0;
-        if (uint64_t rows = dirtyTileRows_) {
-            for (; rows; rows &= rows - 1)
-                tiles_[uint32_t(__builtin_ctzll(rows))] = 0;
+        if (__builtin_expect(dirtyTileRows_ != 0, 0)) {
+            if (grid_) {
+                for (uint64_t rows = dirtyTileRows_; rows; rows &= rows - 1)
+                    grid_->tiles[uint32_t(__builtin_ctzll(rows))] = 0;
+            }
             dirtyTileRows_ = 0;
         }
         tileOnly_ = false;
         outOfGrid_ = false;
         outOfGridBox_ = {};
         lastNonOverlappingQuad_ = false;
+        dirty_ = false;
     }
 
     // the list, its capacity for another region (the render encoder's next pass: no allocation a steady frame)
@@ -55,17 +63,60 @@ public:
     void adopt(std::vector<Analysis> &&storage)
     {
         pending_ = std::move(storage);
+        dirty_ = true;
         clear();
     }
 
     void setLastNonOverlappingQuad(bool value)
     {
+        if (value)
+            dirty_ = true;
         lastNonOverlappingQuad_ = value;
     }
 
     bool lastNonOverlappingQuad() const
     {
         return lastNonOverlappingQuad_;
+    }
+
+    void clearRopLayers()
+    {
+        if (!ropLayers_)
+            return;
+        for (RopTargetLayers &t : ropLayers_->targets) {
+            t.count = 0;
+            t.overflow = 0;
+        }
+    }
+
+    uint8_t ropLayersAt(uint32_t colour, const PixelBox &box) const
+    {
+        if (!ropLayers_ || colour >= ropLayers_->targets.size())
+            return 0;
+        const RopTargetLayers &t = ropLayers_->targets[colour];
+        uint8_t best = t.overflow;
+        if (box.empty())
+            return best;
+        for (uint8_t i = 0; i < t.count; i++)
+            if (t.entries[i].box.overlaps(box))
+                best = std::max(best, t.entries[i].layer);
+        return best;
+    }
+
+    void addRopLayer(uint32_t colour, const PixelBox &box)
+    {
+        if (colour >= 8 || box.empty())
+            return;
+        if (!ropLayers_)
+            ropLayers_ = std::make_unique<RopLayers>();
+        RopTargetLayers &t = ropLayers_->targets[colour];
+        const uint8_t cur = ropLayersAt(colour, box);
+        const uint8_t next = cur < 255 ? uint8_t(cur + 1) : uint8_t(255);
+        if (t.count < kMaxRopBoxes) {
+            t.entries[t.count++] = {box, next};
+        } else {
+            t.overflow = std::max(t.overflow, next);
+        }
     }
 
     void add(const DrawGeometry &g)
@@ -79,6 +130,7 @@ public:
         const PixelBox &limit = analysis.geometry().limit;
         if (limit.empty())
             return;
+        dirty_ = true;
         if (analysis.evaluated() || !analysis.geometry().bounded) {
             recordBox(analysis.cachedBox());
             return;
@@ -125,8 +177,10 @@ public:
             return false;
         if (tileOnly_)
             return true;
+        if (!grid_)
+            return false;
         for (uint32_t i = boxCount_; i-- > 0;)
-            if (boxes_[i].overlaps(box))
+            if (grid_->boxes[i].overlaps(box))
                 return true;
         return false;
     }
@@ -158,98 +212,25 @@ public:
             return false;
         if (tileOnly_)
             return boxesShareTile(outOfGridBox_, box);
+        if (!grid_)
+            return false;
         for (uint32_t i = boxCount_; i-- > 0;)
-            if ((boxes_[i].x1 > kGridMax || boxes_[i].y1 > kGridMax) && boxesShareTile(boxes_[i], box))
+            if ((grid_->boxes[i].x1 > kGridMax || grid_->boxes[i].y1 > kGridMax) &&
+                boxesShareTile(grid_->boxes[i], box))
                 return true;
         return false;
     }
 
-    // Whether a 2-triangle draw (4-vertex strip or 6-vertex list sharing an exact edge) has strictly disjoint triangle
-    // interiors on opposite sides of the shared diagonal under fp32 and subpixel snap slack, inside the X/Y guard band.
+    static bool nonOverlappingQuads(Analysis &analysis, bool list)
+    {
+        return nonOverlappingTriangles(analysis, list);
+    }
+
     static bool nonOverlappingQuad(Analysis &analysis, bool list)
     {
         const DrawGeometry &g = analysis.geometry();
         const uint32_t expected = list ? 6u : 4u;
-        if (!g.bounded || g.count != expected)
-            return false;
-        PixelBox box;
-        if (!analysis.bounds(box))
-            return false;
-        const GeometrySnapshot &snap = analysis.snapshot();
-        const uint32_t base = analysis.begin();
-        if (base + expected > snap.points.size())
-            return false;
-        for (uint32_t i = 0; i < expected; ++i)
-            if (snap.points[base + i].restart)
-                return false;
-
-        WindowPoint u, v, a, b;
-        if (!list) {
-            u = snap.points[base + 1].at;
-            v = snap.points[base + 2].at;
-            a = snap.points[base + 0].at;
-            b = snap.points[base + 3].at;
-        } else {
-            const size_t cmpBytes = size_t(g.positions.components) * sizeof(float);
-            const auto sameVertex = [&](uint32_t i, uint32_t j) {
-                return memcmp(snap.points[base + i].bits, snap.points[base + j].bits, cmpBytes) == 0;
-            };
-            bool used1[3] = {};
-            uint32_t shared[2] = {};
-            uint32_t sharedCount = 0;
-            uint32_t aIdx = 3;
-            for (uint32_t i = 0; i < 3; ++i) {
-                bool matched = false;
-                for (uint32_t j = 0; j < 3; ++j) {
-                    if (!used1[j] && sameVertex(i, 3 + j)) {
-                        used1[j] = true;
-                        matched = true;
-                        if (sharedCount < 2)
-                            shared[sharedCount] = i;
-                        ++sharedCount;
-                        break;
-                    }
-                }
-                if (!matched)
-                    aIdx = i;
-            }
-            if (sharedCount != 2 || aIdx >= 3)
-                return false;
-            uint32_t bIdx = 6;
-            for (uint32_t j = 0; j < 3; ++j)
-                if (!used1[j])
-                    bIdx = 3 + j;
-            if (bIdx >= 6)
-                return false;
-            u = snap.points[base + shared[0]].at;
-            v = snap.points[base + shared[1]].at;
-            a = snap.points[base + aIdx].at;
-            b = snap.points[base + bIdx].at;
-        }
-        const double cx = g.viewport.originX + 0.5 * g.viewport.width;
-        const double cy = g.viewport.originY + 0.5 * g.viewport.height;
-        const double gx = std::min(128.0 * std::fabs(g.viewport.width), 16384.0);
-        const double gy = std::min(128.0 * std::fabs(g.viewport.height), 16384.0);
-        const auto inGuardBand = [&](const WindowPoint &p) {
-            return p.unclipped && std::fabs(p.x - cx) + p.slack < gx && std::fabs(p.y - cy) + p.slack < gy &&
-                   std::fabs(p.x) + p.slack < 16384.0 && std::fabs(p.y) + p.slack < 16384.0;
-        };
-        if (!inGuardBand(u) || !inGuardBand(v) || !inGuardBand(a) || !inGuardBand(b))
-            return false;
-
-        const auto signedArea = [](const WindowPoint &p0, const WindowPoint &p1, const WindowPoint &p2, double &bound) {
-            const double dx = p1.x - p0.x, dy = p1.y - p0.y;
-            const double ex = p2.x - p0.x, ey = p2.y - p0.y;
-            const double s = std::max({p0.slack, p1.slack, p2.slack});
-            bound = 2.0 * s * (std::fabs(dx) + std::fabs(dy) + std::fabs(ex) + std::fabs(ey)) + 8.0 * s * s;
-            return dx * ey - dy * ex;
-        };
-        double errA = 0, errB = 0;
-        const double cA = signedArea(u, v, a, errA);
-        const double cB = signedArea(u, v, b, errB);
-        if (!std::isfinite(cA) || !std::isfinite(cB) || !std::isfinite(errA) || !std::isfinite(errB))
-            return false;
-        return (cA > errA && cB < -errB) || (cA < -errA && cB > errB);
+        return g.count == expected && nonOverlappingQuads(analysis, list);
     }
 
     static bool bounds(const DrawGeometry &g, PixelBox &out)
@@ -284,6 +265,8 @@ private:
     {
         if (box.empty())
             return;
+        if (!grid_)
+            grid_ = std::make_unique<Grid>();
         if (box.x0 < kGridMax && box.y0 < kGridMax) {
             const uint32_t tx0 = box.x0 >> kTileShift;
             const uint32_t tx1 = std::min(box.x1 - 1, kGridMax - 1) >> kTileShift;
@@ -292,7 +275,7 @@ private:
             const uint64_t mask = rowMask(tx0, tx1);
             dirtyTileRows_ |= rowMask(ty0, ty1);
             for (uint32_t ty = ty0; ty <= ty1; ++ty)
-                tiles_[ty] |= mask;
+                grid_->tiles[ty] |= mask;
         }
         if (box.x1 > kGridMax || box.y1 > kGridMax) {
             if (!outOfGrid_) {
@@ -307,7 +290,7 @@ private:
         }
         if (!tileOnly_) {
             if (boxCount_ < kMaxDraws)
-                boxes_[boxCount_++] = box;
+                grid_->boxes[boxCount_++] = box;
             else
                 tileOnly_ = true;
         }
@@ -315,7 +298,7 @@ private:
 
     bool tilesOverlap(const PixelBox &box) const
     {
-        if (box.x0 >= kGridMax || box.y0 >= kGridMax)
+        if (!grid_ || box.x0 >= kGridMax || box.y0 >= kGridMax)
             return false;
         const uint32_t tx0 = box.x0 >> kTileShift;
         const uint32_t tx1 = std::min(box.x1 - 1, kGridMax - 1) >> kTileShift;
@@ -323,7 +306,7 @@ private:
         const uint32_t ty1 = std::min(box.y1 - 1, kGridMax - 1) >> kTileShift;
         const uint64_t mask = rowMask(tx0, tx1);
         for (uint32_t ty = ty0; ty <= ty1; ++ty)
-            if (tiles_[ty] & mask)
+            if (grid_->tiles[ty] & mask)
                 return true;
         return false;
     }
@@ -343,16 +326,39 @@ private:
         pending_.clear();
     }
 
+    static constexpr uint32_t kMaxRopBoxes = 32;
+
+    struct RopLayerEntry {
+        PixelBox box;
+        uint8_t layer = 0;
+    };
+
+    struct RopTargetLayers {
+        std::array<RopLayerEntry, kMaxRopBoxes> entries = {};
+        uint8_t count = 0;
+        uint8_t overflow = 0;
+    };
+
+    struct Grid {
+        std::array<PixelBox, kMaxDraws> boxes = {};
+        std::array<uint64_t, kTileGrid> tiles = {};
+    };
+
+    struct RopLayers {
+        std::array<RopTargetLayers, 8> targets = {};
+    };
+
     std::vector<Analysis> pending_;
     PixelBox overflowLimit_ = {};
-    std::array<PixelBox, kMaxDraws> boxes_ = {};
-    std::array<uint64_t, kTileGrid> tiles_ = {};
+    std::unique_ptr<Grid> grid_;
     uint64_t dirtyTileRows_ = 0;
     PixelBox outOfGridBox_ = {};
     uint32_t boxCount_ = 0;
     bool tileOnly_ = false;
     bool outOfGrid_ = false;
     bool lastNonOverlappingQuad_ = false;
+    bool dirty_ = false;
+    std::unique_ptr<RopLayers> ropLayers_;
 };
 
 }  // namespace gm20b

@@ -60,29 +60,39 @@
 // and is never heard from again; Wi-Fi gets by on the module's internal oscillator. switch_pmic_start() sets both,
 // before the board thread brings up Wi-Fi and Bluetooth.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/rtc/IORTCController.h>
+#include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <kern/clock.h>
 #include <os/log.h>
 #include <pexpert/pexpert.h>
 #include "../../diagnostics/switch/SwitchPanicSave.h"
 #include "../../diagnostics/switch/SwitchPowerTrail.h"
+#include "../../kernel/switch/include/switch/heartbeat.h"
+#include "../../kernel/switch/include/switch/idle.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchBrightness/TegraPanel.h"
 #include "../TegraBPMP/TegraBPMP.h"
 #include "../TegraI2C/TegraI2C.h"
 #include "SwitchClocks.h"
 #include "SwitchEMC.h"
+#include "SwitchEMCGovernor.h"
 #include "SwitchMAX77620.h"
 #include "SwitchMonotonicClock.h"
+#include "SwitchPmicSleep.h"
 #include "SwitchPower.h"
+#include "SwitchRtcWake.h"
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-extern "C" boolean_t preemption_enabled(void);
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-extern "C" unsigned panic_active(void);
+extern "C" void switch_shutdown_paging_off(void);
+extern "C" bool switch_shutdown_devices(bool restart);
+extern "C" bool native_legacy_display_set_scanout(bool on);
 
 namespace {
 using namespace max77620;
@@ -90,12 +100,21 @@ using namespace max77620;
 enum : uint8_t {
     IRQTOP = 0x05,
     ONOFFIRQ = 0x0b,
+    ONOFFIRQM = 0x12,
+    ONOFFSTAT = 0x15,
+    LDO0_CFG = 0x23,
+    LDO1_CFG = 0x25,
     ONOFFCNFG1 = 0x41,
     ONOFFCNFG2 = 0x42
 };
 
-constexpr uint8_t kSoftReset = 1u << 7;                                                      // ONOFFCNFG1 SFT_RST
-constexpr uint8_t kWakeOnSoftReset = 1u << 7, kWakeAlarm1 = 1u << 2, kWakeAlarm2 = 1u << 1;  // ONOFFCNFG2
+constexpr uint8_t kTopOnOff = 1u << 1, kEn0Pressed = 1u << 2;
+
+constexpr uint8_t kSoftReset = 1u << 7, kSleepEnable = 1u << 2;  // ONOFFCNFG1 SFT_RST, SLPEN
+constexpr uint8_t kWakeOnSoftReset = 1u << 7, kWakeAlarm1 = 1u << 2, kWakeAlarm2 = 1u << 1,
+                  kWakeEn0 = 1u << 0;  // ONOFFCNFG2
+constexpr uint8_t kLdoPowerModeMask = 3u << 6;
+constexpr uint8_t kMax77801 = 0x18, kMax77801Config1 = 0x02, kMax77801Cfg1Fpwm = 1u << 0;
 
 // The module's 32 kHz clock (top of file; hekate bdk/power/max77620.h, Linux pinctrl-max77620.c).
 enum : uint8_t {
@@ -118,7 +137,9 @@ constexpr uint32_t kPowerDownUS = 2000000;  // the PMIC cuts power within millis
 // PMC_CNTRL (APBDEV_PMC_CNTRL, PMC at 0x7000E400) MAIN_RST: the SoC's warm reset (hekate, L4T tegra_pmc_restart).
 constexpr vm_offset_t kPmcPA = 0x7000E000;
 constexpr uint32_t kPmcCntrl = 0x400, kPmcMainReset = 1u << 4;
+constexpr uint32_t kCarSclkBurstPolicy = 0x028, kCarSuperSclkDivider = 0x030, kCarSclkPor = 0x10000000u;
 volatile uint8_t *gPmc;  // mapped at start: nothing is mapped on the restart path
+volatile uint8_t *gCar;
 
 // The Wi-Fi/Bluetooth module's 32 kHz clock on, as L4T has it (top of file); read-modify-write, other bits kept.
 // One line to the log (not the console) when it was off, which is every boot after a PMIC power-off.
@@ -189,11 +210,13 @@ int64_t rtcRead(char *why, size_t size)
 {
     uint8_t control = 0;
     uint8_t t[kTimeRegs] = {};
+    max77620::rtcLock();
     int err = rtcUpdate(kRtcReadUpdate);
     if (!err)
         err = readByte(kRtc, RTC_CONTROL, &control);
     if (!err)
         err = tegra_i2c_read(kBus, kRtc, RTC_SEC, t, sizeof(t));
+    max77620::rtcUnlock();
     if (err) {
         snprintf(why, size, "I2C5 error %d", err);
         return -1;
@@ -239,6 +262,7 @@ int rtcWrite(int64_t secs)
         static_cast<uint8_t>(month),       static_cast<uint8_t>(year - 2000),
         static_cast<uint8_t>(day),
     };
+    max77620::rtcLock();
     rtcQuiet(true);
     uint8_t control = 0;
     int err = readByte(kRtc, RTC_CONTROL, &control);
@@ -253,6 +277,7 @@ int rtcWrite(int64_t secs)
         err = writeByte(kRtc, static_cast<uint8_t>(RTC_SEC + i), t[i]);
     if (!err)
         err = rtcUpdate(kRtcWriteUpdate);
+    max77620::rtcUnlock();
     return err;
 }
 
@@ -260,6 +285,7 @@ int rtcWrite(int64_t secs)
 // must not change the RTC), all but the weekday compared; or, for secs < 0, every compare off.
 int alarmWrite(int64_t secs)
 {
+    max77620::rtcLock();
     rtcQuiet(true);
     uint8_t control = 0;
     int err = readByte(kRtc, RTC_CONTROL, &control);
@@ -291,6 +317,7 @@ int alarmWrite(int64_t secs)
         err = writeByte(kRtc, static_cast<uint8_t>(RTC_ALARM1 + i), t[i]);
     if (!err)
         err = rtcUpdate(kRtcWriteUpdate);
+    max77620::rtcUnlock();
     return err;
 }
 
@@ -311,7 +338,9 @@ int finalWrite(uint8_t reg, uint8_t value)
 int pmicSoftReset(bool restart)
 {
     uint8_t value = 0;
-    if (!restart) {  // max77620_pm_power_off: clear the latched power-key and top-level interrupts
+    if (!restart) {  // max77620_pm_power_off: mask PMIC interrupts and clear latched power-key / top-level status
+        (void)finalWrite(IRQTOPM, 0xff);
+        (void)finalWrite(ONOFFIRQM, 0xff);
         (void)finalRead(ONOFFIRQ, &value);
         (void)finalRead(IRQTOP, &value);
     }
@@ -326,7 +355,7 @@ int pmicSoftReset(bool restart)
     if (!err)
         err = finalRead(ONOFFCNFG1, &value);
     if (!err)
-        err = finalWrite(ONOFFCNFG1, value | kSoftReset);
+        err = finalWrite(ONOFFCNFG1, static_cast<uint8_t>((value & ~static_cast<unsigned>(kSleepEnable)) | kSoftReset));
     return err;
 }
 
@@ -348,22 +377,28 @@ int haltRestart(unsigned int type)
     if ((type != kPEHaltCPU && type != kPERestartCPU) || panic_active())
         return -1;
     const bool restart = type == kPERestartCPU;
+    switch_heartbeat_hold(SWITCH_HEARTBEAT_HOLD_POWER);
+    switch_idle_set_c7_paused(true);
     switch_power_trail("PE_halt_restart(%u)", type);
     // Storage needs nothing more: reboot_kernel() synced and unmounted every file system and waited out the dirty
     // buffers before halt_all_cpus(), and NativeSwitchBlock completes a write only once the card has it.
     bool dark = false;
     // XNU's path is thread context; the steps below sleep (the panel's commands ride DC frame ends). Each durable mark
     // is in the RTC before its step, the last one before the soft reset takes I2C5 for good.
-    if (preemption_enabled()) {
+    if (switch_can_sleep_context()) {
         switch_power_trail_mark(SWITCH_MARK_HALT_PLATFORM);
         switch_power_trail_mark_flush();
-        switch_thermal_cpu_quiesce();  // the DFLL, if the CPU runs on it, must not share I2C5 with what follows
+        switch_shutdown_paging_off();
+        dark = switch_shutdown_devices(restart);
+        switch_thermal_cpu_quiesce();  // fallback if SwitchThermal was not already shut down above
         switch_power_trail_mark(SWITCH_MARK_HALT_CPU);
         switch_power_trail_mark_flush();
-        dark = tegra_panel_power_off() == 0;
         switch_power_trail("panel %s", dark ? "dark" : "not running");
         switch_power_trail_mark(SWITCH_MARK_HALT_PMIC);
         switch_power_trail_mark_flush();
+#if DEVELOPMENT || DEBUG
+        switch_pmic_mark_suspend();
+#endif
     }
     const int err = pmicSoftReset(restart);
     switch_power_trail("MAX77620 soft reset written: %d", err);
@@ -372,12 +407,20 @@ int haltRestart(unsigned int type)
     switch_power_trail_mark_now(SWITCH_MARK_HALT_NOT_OFF);
     if (restart) {
         psciSystemReset();
+        if (gCar) {
+            switch_mmio_write32(gCar, kCarSclkBurstPolicy, kCarSclkPor);
+            switch_mmio_write32(gCar, kCarSuperSclkDivider, 0);
+            (void)switch_mmio_read32(gCar, kCarSclkBurstPolicy);
+            IODelay(2);
+        }
         if (gPmc)
             switch_mmio_rmw32(gPmc, kPmcCntrl, 0, kPmcMainReset);
         IODelay(kPowerDownUS);
     }
-    if (dark)
+    if (dark) {
+        (void)native_legacy_display_set_scanout(true);
         (void)tegra_panel_power_on(-1);
+    }
     if (restart) {
         panic("SwitchPMIC: restart failed: MAX77620 soft reset %s (%d), PSCI SYSTEM_RESET and PMC main reset returned",
               err ? "write failed" : "did not take", err);
@@ -393,6 +436,7 @@ class SwitchRTC : public IORTC {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(SwitchRTC) IOSimpleLock *clockLock = nullptr;
     IOLock *writeLock = nullptr;
+    OSObject *pmSettingHandle = nullptr;
     uint64_t baseNS = 0, baseStamp = 0;  // wall time in ns since 1970 at mach_absolute_time() == baseStamp
     uint64_t rtcNS = 0, rtcStamp = 0;    // the last RTC reading (ns since 1970) and its mach_absolute_time()
     bool writeBack = false;
@@ -400,6 +444,7 @@ class SwitchRTC : public IORTC {
 
 public:
     bool initAt(int64_t secs, uint64_t stamp, bool write);
+    void stop(IOService *provider) override;
     void free() override;
     long getGMTTimeOfDay() override;
     void setGMTTimeOfDay(long secs) override;
@@ -413,12 +458,32 @@ public:
     // from the RTC again (mach time stood still while the SoC was off) and the alarm is turned off.
     void registerWakeSettings();
     void suspend();
-    int resume();
+    unsigned int resume(bool socAlarmFired);
     static IOReturn wakeSetting(OSObject *target, const OSSymbol *type, OSObject *value, uintptr_t refcon);
-    int64_t wakeAt = 0;  // wall time (s) of the next scheduled wake, 0 = none
+    switch_rtc_wake_table wakeTable = {};
+    uint32_t socWakeMs = 0;
     bool alarmArmed = false;
-    volatile bool alarmFired = false;  // RTCINT ALARM1 seen (here or by SwitchButtons' PMIC interrupt)
+    bool alarmFired = false;  // atomic: RTCINT ALARM1 seen (here or by SwitchButtons' PMIC interrupt)
 };
+
+namespace {
+SwitchRTC *volatile gRTC;
+uint8_t gSavedOnOffCnfg1, gSavedOnOffCnfg2, gSavedLdo0, gSavedLdo1, gSavedMax77801Cfg1;
+bool gSavedLdo0Valid, gSavedLdo1Valid, gSavedMax77801Valid;
+uint8_t gSavedSdCfg[sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs)];
+bool gSavedSdCfgValid[sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs)];
+bool gSavedSd2PoweredOff;
+uint8_t gSavedMax77812M3Cfg;
+bool gSavedMax77812M3Valid;
+bool gPmicSuspended;
+
+volatile uint8_t *mapCachedMmio(volatile uint8_t **cache, uint64_t pa, size_t size)
+{
+    if (!*cache)
+        *cache = switch_mmio_map(pa, size);
+    return *cache;
+}
+}  // namespace
 
 OSDefineMetaClassAndStructors(SwitchRTC, IORTC)
 
@@ -438,12 +503,27 @@ OSDefineMetaClassAndStructors(SwitchRTC, IORTC)
     return true;
 }
 
+void SwitchRTC::stop(IOService *provider)
+{
+    SwitchRTC *expected = this;
+    (void)__atomic_compare_exchange_n(&gRTC, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    OSSafeReleaseNULL(pmSettingHandle);
+    IORTC::stop(provider);
+}
+
 void SwitchRTC::free()
 {
-    if (clockLock)
+    SwitchRTC *expected = this;
+    (void)__atomic_compare_exchange_n(&gRTC, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    OSSafeReleaseNULL(pmSettingHandle);
+    if (clockLock) {
         IOSimpleLockFree(clockLock);
-    if (writeLock)
+        clockLock = nullptr;
+    }
+    if (writeLock) {
         IOLockFree(writeLock);
+        writeLock = nullptr;
+    }
     IORTC::free();
 }
 
@@ -461,8 +541,7 @@ void SwitchRTC::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)
     const uint64_t ns = baseNS;
     const uint64_t stamp = baseStamp;
     IOSimpleLockUnlockEnableInterrupt(clockLock, state);
-    uint64_t elapsed = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time() - stamp, &elapsed);
+    const uint64_t elapsed = switch_ns_since(stamp);
     *secs = static_cast<clock_sec_t>((ns + elapsed) / NSEC_PER_SEC);
     *nsecs = static_cast<clock_nsec_t>((ns + elapsed) % NSEC_PER_SEC);
 }
@@ -518,20 +597,53 @@ IOReturn SwitchRTC::setMonotonicClockOffset(int64_t usecs)
 void SwitchRTC::setAlarmEnable(IOOptionBits message)
 {}
 
-// IOPMrootDomain forwards powerd's scheduled wake (IOPMSchedulePowerEvent) as "wake" (seconds from now, 0 = none) or
-// "WakeByCalendarDate" (IOPMCalendarStruct, UTC) to the controllers registered for it (IOPMrootDomain.cpp setPMSetting).
 void SwitchRTC::registerWakeSettings()
 {
+    if (pmSettingHandle)
+        return;
     IOPMrootDomain *root = IOService::getPMRootDomain();
-    const OSSymbol *settings[] = {OSSymbol::withCString(kIOPMSettingAutoWakeSecondsKey),
-                                  OSSymbol::withCString(kIOPMSettingAutoWakeCalendarKey), nullptr};
-    OSObject *handle = nullptr;
-    if (!root || !settings[0] || !settings[1] ||
-        root->registerPMSettingController(settings, &SwitchRTC::wakeSetting, this, 0, &handle) != kIOReturnSuccess) {
+    static const char *const kKeys[] = {
+        kIOPMSettingAutoWakeSecondsKey,         kIOPMSettingAutoWakeCalendarKey,
+        kIOPMSettingMaintenanceWakeCalendarKey, kIOPMSettingSleepServiceWakeCalendarKey,
+        kIOPMSettingDebugWakeRelativeKey,       kIOPMSettingAutoPowerSecondsKey,
+        kIOPMSettingAutoPowerCalendarKey,       kIOPMSettingDebugPowerRelativeKey,
+        kIOPMSettingLowLatencyAudioModeKey,
+    };
+    constexpr size_t kCount = sizeof(kKeys) / sizeof(kKeys[0]);
+    const OSSymbol *settings[kCount + 1] = {};
+    bool ok = root != nullptr;
+    for (size_t i = 0; i < kCount; ++i) {
+        settings[i] = OSSymbol::withCString(kKeys[i]);
+        if (!settings[i])
+            ok = false;
+    }
+    if (!ok || root->registerPMSettingController(settings, &SwitchRTC::wakeSetting, this, 0, &pmSettingHandle) !=
+                   kIOReturnSuccess) {
         IOLog("SwitchRTC: cannot register for scheduled wakes; the console only wakes on the power key\n");
     }
-    OSSafeReleaseNULL(settings[0]);
-    OSSafeReleaseNULL(settings[1]);
+    for (size_t i = 0; i < kCount; ++i)
+        OSSafeReleaseNULL(settings[i]);
+}
+
+static uint64_t calendarToMs(const IOPMCalendarStruct *date)
+{
+    if (!date || date->year < 2000)
+        return 0;
+    const int64_t secs = daysFromCivil(date->year, date->month, date->day) * 86400 +
+                         static_cast<int64_t>(date->hour) * 3600 + static_cast<int64_t>(date->minute) * 60 +
+                         date->second;
+    return secs > 0 ? static_cast<uint64_t>(secs) * 1000u : 0;
+}
+
+static uint8_t calendarWakeKind(const IOPMCalendarStruct *date, uint8_t defaultKind)
+{
+    if (!date)
+        return defaultKind;
+    if (date->selector == kPMCalendarTypeMaintenance)
+        return SWITCH_RTC_WAKE_MAINTENANCE;
+    if (date->selector == kPMCalendarTypeSleepService)
+        return SWITCH_RTC_WAKE_SLEEP_SERVICE;
+    return defaultKind;
 }
 
 IOReturn SwitchRTC::wakeSetting(OSObject *target, const OSSymbol *type, OSObject *value, uintptr_t)
@@ -539,50 +651,106 @@ IOReturn SwitchRTC::wakeSetting(OSObject *target, const OSSymbol *type, OSObject
     auto *self = OSDynamicCast(SwitchRTC, target);
     if (!self || !type)
         return kIOReturnBadArgument;
+    if (type->isEqualTo(kIOPMSettingLowLatencyAudioModeKey)) {
+        bool active = false;
+        if (const OSDictionary *dict = OSDynamicCast(OSDictionary, value)) {
+            if (const OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("LowLatencyAudioNotifyState")))
+                active = n->unsigned32BitValue() != 0;
+        } else if (const OSNumber *n = OSDynamicCast(OSNumber, value)) {
+            active = n->unsigned32BitValue() != 0;
+        }
+        switch_perf_set_low_latency_audio(active);
+        return kIOReturnSuccess;
+    }
     clock_sec_t now = 0;
     clock_nsec_t nsecs = 0;
     self->getUTCTimeOfDay(&now, &nsecs);
-    if (type->isEqualTo(kIOPMSettingAutoWakeSecondsKey)) {
-        const OSNumber *seconds = OSDynamicCast(OSNumber, value);
-        self->wakeAt =
-            seconds && seconds->unsigned32BitValue() ? static_cast<int64_t>(now) + seconds->unsigned32BitValue() : 0;
-    } else if (type->isEqualTo(kIOPMSettingAutoWakeCalendarKey)) {
+    const uint64_t nowMs = static_cast<uint64_t>(now) * 1000u + static_cast<uint64_t>(nsecs) / 1000000u;
+
+    const auto readCalendar = [&] -> const IOPMCalendarStruct * {
         const OSData *data = OSDynamicCast(OSData, value);
-        const IOPMCalendarStruct *date = data && data->getLength() >= sizeof(IOPMCalendarStruct)
-                                             ? static_cast<const IOPMCalendarStruct *>(data->getBytesNoCopy())
-                                             : nullptr;
-        self->wakeAt = date && date->year >= 2000 ? daysFromCivil(date->year, date->month, date->day) * 86400 +
-                                                        static_cast<int64_t>(date->hour) * 3600 +
-                                                        static_cast<int64_t>(date->minute) * 60 + date->second
-                                                  : 0;
+        return data && data->getLength() >= sizeof(IOPMCalendarStruct)
+                   ? static_cast<const IOPMCalendarStruct *>(data->getBytesNoCopy())
+                   : nullptr;
+    };
+    const auto readSeconds = [&] -> uint32_t {
+        const OSNumber *n = OSDynamicCast(OSNumber, value);
+        return n ? n->unsigned32BitValue() : 0;
+    };
+
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(self->clockLock);
+    if (type->isEqualTo(kIOPMSettingAutoWakeSecondsKey)) {
+        const uint32_t s = readSeconds();
+        switch_rtc_wake_set_slot(&self->wakeTable, SWITCH_RTC_SLOT_AUTO_SEC,
+                                 s ? nowMs + static_cast<uint64_t>(s) * 1000u : 0, SWITCH_RTC_WAKE_ALARM);
+    } else if (type->isEqualTo(kIOPMSettingAutoWakeCalendarKey)) {
+        const IOPMCalendarStruct *d = readCalendar();
+        switch_rtc_wake_set_slot(&self->wakeTable, SWITCH_RTC_SLOT_AUTO_CAL, calendarToMs(d),
+                                 calendarWakeKind(d, SWITCH_RTC_WAKE_ALARM));
+    } else if (type->isEqualTo(kIOPMSettingMaintenanceWakeCalendarKey)) {
+        const IOPMCalendarStruct *d = readCalendar();
+        switch_rtc_wake_set_slot(&self->wakeTable, SWITCH_RTC_SLOT_MAINT_CAL, calendarToMs(d),
+                                 SWITCH_RTC_WAKE_MAINTENANCE);
+    } else if (type->isEqualTo(kIOPMSettingSleepServiceWakeCalendarKey)) {
+        const IOPMCalendarStruct *d = readCalendar();
+        switch_rtc_wake_set_slot(&self->wakeTable, SWITCH_RTC_SLOT_SLEEP_SVC_CAL, calendarToMs(d),
+                                 SWITCH_RTC_WAKE_SLEEP_SERVICE);
+    } else if (type->isEqualTo(kIOPMSettingDebugWakeRelativeKey)) {
+        switch_rtc_wake_set_relative(&self->wakeTable, false, readSeconds());
+    } else if (type->isEqualTo(kIOPMSettingAutoPowerSecondsKey)) {
+        const uint32_t s = readSeconds();
+        switch_rtc_wake_set_slot(&self->wakeTable, SWITCH_RTC_SLOT_POWER_SEC,
+                                 s ? nowMs + static_cast<uint64_t>(s) * 1000u : 0, SWITCH_RTC_WAKE_ALARM);
+    } else if (type->isEqualTo(kIOPMSettingAutoPowerCalendarKey)) {
+        const IOPMCalendarStruct *d = readCalendar();
+        switch_rtc_wake_set_slot(&self->wakeTable, SWITCH_RTC_SLOT_POWER_CAL, calendarToMs(d),
+                                 calendarWakeKind(d, SWITCH_RTC_WAKE_ALARM));
+    } else if (type->isEqualTo(kIOPMSettingDebugPowerRelativeKey)) {
+        switch_rtc_wake_set_relative(&self->wakeTable, true, readSeconds());
     }
+    IOSimpleLockUnlockEnableInterrupt(self->clockLock, state);
     return kIOReturnSuccess;
 }
 
 // Sleep action, thread context, I2C still up. The RTC may run at an offset from the wall clock (read-only mode keeps
-// Horizon's RTC as it is), so the alarm is set in RTC time: RTC now + (wake - wall now).
+// Horizon's RTC as it is), so the alarm is set in RTC time: RTC now + delta.
 void SwitchRTC::suspend()
 {
-    alarmFired = false;
+    __atomic_store_n(&alarmFired, false, __ATOMIC_RELEASE);
     alarmArmed = false;
+    socWakeMs = 0;
     clock_sec_t now = 0;
     clock_nsec_t nsecs = 0;
     getUTCTimeOfDay(&now, &nsecs);
-    if (wakeAt <= static_cast<int64_t>(now) + 1)
+    const uint64_t nowMs = static_cast<uint64_t>(now) * 1000u + static_cast<uint64_t>(nsecs) / 1000000u;
+
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(clockLock);
+    const switch_rtc_wake_plan plan = switch_rtc_wake_pick(&wakeTable, nowMs);
+    IOSimpleLockUnlockEnableInterrupt(clockLock, state);
+
+    if (plan.use_soc_rtc) {
+        socWakeMs = plan.soc_delay_ms;
+        return;
+    }
+    if (!plan.use_pmic_alarm)
         return;
     char why[96] = "";
     uint8_t stale = 0;
     uint8_t top = 0;
     const int64_t rtcNow = rtcRead(why, sizeof(why));
-    int err = rtcNow < 0 ? TEGRA_I2C_EIO : alarmWrite(rtcNow + (wakeAt - static_cast<int64_t>(now)));
-    if (!err)
+    int err = rtcNow < 0 ? TEGRA_I2C_EIO : alarmWrite(rtcNow + static_cast<int64_t>(plan.pmic_delay_secs));
+    if (!err) {
+        max77620::rtcLock();
         err = readByte(kRtc, RTC_INT, &stale);
-    if (!err)
-        err = writeByte(kRtc, RTC_INT_MASK, static_cast<uint8_t>(kRtcIntMaskAll & ~static_cast<unsigned>(kRtcAlarm1)));
-    if (!err)
-        err = readByte(kPmic, IRQTOPM, &top);
-    if (!err)
-        err = writeByte(kPmic, IRQTOPM, static_cast<uint8_t>(top & ~static_cast<unsigned>(kTopRtc)));
+        if (!err)
+            err = writeByte(kRtc, RTC_INT_MASK,
+                            static_cast<uint8_t>(kRtcIntMaskAll & ~static_cast<unsigned>(kRtcAlarm1)));
+        if (!err)
+            err = readByte(kPmic, IRQTOPM, &top);
+        if (!err)
+            err = writeByte(kPmic, IRQTOPM, static_cast<uint8_t>(top & ~static_cast<unsigned>(kTopRtc)));
+        max77620::rtcUnlock();
+    }
     if (err) {
         IOLog("SwitchRTC: wake alarm not set (%s %d); the console sleeps until the power key\n", why, err);
         return;
@@ -590,8 +758,7 @@ void SwitchRTC::suspend()
     alarmArmed = true;
 }
 
-// Wake action, right after the I2C buses are back. Returns 1 when ALARM1 is what fired.
-int SwitchRTC::resume()
+unsigned int SwitchRTC::resume(bool socAlarmFired)
 {
     char why[96] = "";
     const int64_t secs = rtcRead(why, sizeof(why));
@@ -599,8 +766,7 @@ int SwitchRTC::resume()
         // Mach time stood still in SC7 for both the wall clock and the RTC's extrapolation, so their difference (the
         // offset settimeofday() gave the wall clock) is unchanged and carries over to the new reading.
         const uint64_t now = mach_absolute_time();
-        uint64_t elapsed = 0;
-        absolutetime_to_nanoseconds(now - rtcStamp, &elapsed);
+        const uint64_t elapsed = switch_abs_to_ns(now - rtcStamp);
         clock_sec_t wall = 0;
         clock_nsec_t nsecs = 0;
         getUTCTimeOfDay(&wall, &nsecs);
@@ -612,46 +778,57 @@ int SwitchRTC::resume()
     } else {
         IOLog("SwitchRTC: RTC unreadable after sleep (%s); the clock misses the time asleep\n", why);
     }
-    if (!alarmArmed)
-        return 0;
-    alarmArmed = false;
-    uint8_t pending = 0;
-    uint8_t top = 0;
-    int err = readByte(kRtc, RTC_INT, &pending);
-    if (!err && (pending & kRtcAlarm1))
-        alarmFired = true;
-    if (!err)
-        err = writeByte(kRtc, RTC_INT_MASK, kRtcIntMaskAll);
-    if (!err)
-        err = readByte(kPmic, IRQTOPM, &top);
-    if (!err)
-        err = writeByte(kPmic, IRQTOPM, static_cast<uint8_t>(top | kTopRtc));
-    if (!err)
-        err = alarmWrite(-1);
-    if (err)
-        IOLog("SwitchRTC: wake alarm not cleared (I2C5 %d)\n", err);
-    if (alarmFired)
-        wakeAt = 0;  // powerd schedules the next one
-    return alarmFired ? 1 : 0;
+    const bool hadSoc = socWakeMs != 0;
+    socWakeMs = 0;
+    if (alarmArmed) {
+        alarmArmed = false;
+        uint8_t pending = 0;
+        uint8_t top = 0;
+        max77620::rtcLock();
+        int err = readByte(kRtc, RTC_INT, &pending);
+        if (!err && (pending & kRtcAlarm1))
+            __atomic_store_n(&alarmFired, true, __ATOMIC_RELEASE);
+        if (!err)
+            err = writeByte(kRtc, RTC_INT_MASK, kRtcIntMaskAll);
+        if (!err)
+            err = readByte(kPmic, IRQTOPM, &top);
+        if (!err)
+            err = writeByte(kPmic, IRQTOPM, static_cast<uint8_t>(top | kTopRtc));
+        max77620::rtcUnlock();
+        if (!err)
+            err = alarmWrite(-1);
+        if (err)
+            IOLog("SwitchRTC: wake alarm not cleared (I2C5 %d)\n", err);
+    }
+    const bool fired = __atomic_exchange_n(&alarmFired, false, __ATOMIC_ACQ_REL) || (hadSoc && socAlarmFired);
+    clock_sec_t wall = 0;
+    clock_nsec_t nsecs = 0;
+    getUTCTimeOfDay(&wall, &nsecs);
+    const uint64_t nowMs = static_cast<uint64_t>(wall) * 1000u + static_cast<uint64_t>(nsecs) / 1000000u;
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(clockLock);
+    const unsigned int kind = switch_rtc_wake_consume(&wakeTable, nowMs, fired);
+    IOSimpleLockUnlockEnableInterrupt(clockLock, state);
+    return kind;
 }
 
 namespace {
 void reportClocks(const char *when)
 {
     using namespace switchclk;
-    volatile uint8_t *car = switch_mmio_map(kCarPA, 0x1000);
+    volatile uint8_t *car = mapCachedMmio(&gCar, kCarPA, 0x1000);
     if (!car) {
         IOLog("SwitchClocks %s: CAR not mapped\n", when);
         return;
     }
     const Cpu cpu = readCpu(car);
     const Emc emc = readEmc(car);
+    const unsigned ref = refKHz(car);
     char cpuRate[16];
     char pllRate[16];
     char emcRate[16];
     char rail[48];
     formatMHz(cpuRate, sizeof(cpuRate), cpu.kHz);
-    formatMHz(pllRate, sizeof(pllRate), pllKHz(cpu.pllx, refKHz(car), 8, false));
+    formatMHz(pllRate, sizeof(pllRate), pllKHz(cpu.pllx, ref, 8, false));
     formatMHz(emcRate, sizeof(emcRate), emc.kHz);
     uint8_t address = 0;
     uint8_t vout = 0;
@@ -663,12 +840,12 @@ void reportClocks(const char *when)
     }
     IOLog("SwitchClocks %s: CPU %s from %s (CCLK %#x; PLLX %s = %u.%u x %u / %u / %u), %s; EMC %s from %s"
           " (CLK_SOURCE_EMC %#x)\n",
-          when, cpuRate, cpuSourceName(cpu.source), cpu.policy, pllRate, refKHz(car) / 1000, refKHz(car) % 1000 / 100,
+          when, cpuRate, cpuSourceName(cpu.source), cpu.policy, pllRate, ref / 1000, ref % 1000 / 100,
           (cpu.pllx >> 8) & 0xff, cpu.pllx & 0xff, qlinDivider(cpu.pllx), rail, emcRate, emcSourceName(emc.source),
           emc.clockSource);
 }
 
-SwitchRTC *publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
+void publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
 {
     char why[96] = "";
     const int64_t secs = rtcRead(why, sizeof(why));
@@ -677,18 +854,20 @@ SwitchRTC *publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
     *readStamp = stamp;
     if (secs < 0) {
         IOLog("SwitchRTC: MAX77620 RTC not used (%s); the clock starts at 1970\n", why);
-        return nullptr;
+        return;
     }
     IOService *resources = IOService::getResourceService();
     SwitchRTC *rtc = OSTypeAlloc(SwitchRTC);
     if (!resources || !rtc || !rtc->initAt(secs, stamp, mode >= 2) || !rtc->attach(resources)) {
         IOLog("SwitchRTC: could not create the RTC service; the clock starts at 1970\n");
         OSSafeReleaseNULL(rtc);
-        return nullptr;
+        return;
     }
     rtc->setName("SwitchRTC");
     rtc->registerService();
     IOService::publishResource("IORTC", rtc);
+    __atomic_store_n(&gRTC, rtc, __ATOMIC_RELEASE);
+    rtc->release();
     int year = 0;
     int month = 0;
     int day = 0;
@@ -696,40 +875,247 @@ SwitchRTC *publishRTC(unsigned mode, int64_t *readSecs, uint64_t *readStamp)
     const int rest = static_cast<int>(secs % 86400);
     IOLog("SwitchRTC: %04d-%02d-%02d %02d:%02d:%02d UTC from the MAX77620 RTC%s\n", year, month, day, rest / 3600,
           rest / 60 % 60, rest % 60, mode >= 2 ? " (settimeofday writes it back)" : "");
-    return rtc;
+}
+}  // namespace
+
+// L4T max77620_i2c_suspend: enable SLPEN so CORE_PWR_REQ powers FPS1 (VDD_CORE) off during SC7 while FPS0 keeps
+// VDD_DDR alive, and clear WK_EN0 | WK_ALARM2 (power key and RTC wake the SoC through nIRQ -> PMC wake 51).
+extern "C" void switch_pmic_suspend(void)
+{
+    if (!gPmc)
+        return;
+    uint8_t cnfg1 = 0;
+    uint8_t cnfg2 = 0;
+    int err = readByte(kPmic, ONOFFCNFG1, &cnfg1);
+    if (!err)
+        err = readByte(kPmic, ONOFFCNFG2, &cnfg2);
+    if (err) {
+        IOLog("SwitchPMIC: suspend read failed (I2C5 %d)\n", err);
+        return;
+    }
+    gSavedOnOffCnfg1 = cnfg1;
+    gSavedOnOffCnfg2 = cnfg2;
+    const uint8_t next1 = static_cast<uint8_t>(cnfg1 | kSleepEnable);
+    const uint8_t next2 = static_cast<uint8_t>(cnfg2 & ~(static_cast<unsigned>(kWakeEn0) | kWakeAlarm2));
+    if (next1 != cnfg1)
+        err = writeByte(kPmic, ONOFFCNFG1, next1);
+    if (!err && next2 != cnfg2)
+        err = writeByte(kPmic, ONOFFCNFG2, next2);
+    if (err) {
+        IOLog("SwitchPMIC: suspend write failed (I2C5 %d)\n", err);
+        return;
+    }
+    // LDO0 (avdd_dsi_csi, 1.2 V) and LDO1 (avdd_pll_uerefe / vdd-pex / avddio_usb, 1.05 V) have FPS_SRC_NONE
+    // in the OLED DT so FPS1 does not turn them off in SC7; SD2 (1.325 V pre-regulator) only feeds LDO0/1/7/8
+    // and powers off after they are off. MAX77801 drops FPWM to PFM (regulator-state-mem).
+    gSavedLdo0Valid = false;
+    gSavedLdo1Valid = false;
+    gSavedMax77801Valid = false;
+    for (bool &valid : gSavedSdCfgValid)
+        valid = false;
+    gSavedSd2PoweredOff = false;
+    gSavedMax77812M3Valid = false;
+    bool ldo0Off = false;
+    uint8_t ldo0 = 0;
+    if (readByte(kPmic, LDO0_CFG, &ldo0) == 0) {
+        gSavedLdo0 = ldo0;
+        gSavedLdo0Valid = true;
+        uint8_t off = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(ldo0, kLdoPowerModeMask, &off)) {
+            if (const int ldoErr = writeByte(kPmic, LDO0_CFG, off))
+                IOLog("SwitchPMIC: suspend LDO0 disable failed (I2C5 %d)\n", ldoErr);
+            else
+                ldo0Off = true;
+        } else {
+            ldo0Off = true;
+        }
+    }
+    bool ldo1Off = false;
+    uint8_t ldo1 = 0;
+    if (readByte(kPmic, LDO1_CFG, &ldo1) == 0) {
+        gSavedLdo1 = ldo1;
+        gSavedLdo1Valid = true;
+        uint8_t off = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(ldo1, kLdoPowerModeMask, &off)) {
+            if (const int ldoErr = writeByte(kPmic, LDO1_CFG, off))
+                IOLog("SwitchPMIC: suspend LDO1 disable failed (I2C5 %d)\n", ldoErr);
+            else
+                ldo1Off = true;
+        } else {
+            ldo1Off = true;
+        }
+    }
+    uint8_t cfg1 = 0;
+    if (readByte(kMax77801, kMax77801Config1, &cfg1) == 0) {
+        gSavedMax77801Cfg1 = cfg1;
+        gSavedMax77801Valid = true;
+        uint8_t pfm = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(cfg1, kMax77801Cfg1Fpwm, &pfm)) {
+            if (const int cfgErr = writeByte(kMax77801, kMax77801Config1, pfm))
+                IOLog("SwitchPMIC: suspend MAX77801 PFM switch failed (I2C5 %d)\n", cfgErr);
+        }
+    }
+    uint8_t ldo7Cfg = 0;
+    uint8_t ldo8Cfg = 0;
+    uint8_t fpsSd2 = 0;
+    const bool canPowerOffSd2 = ldo0Off && ldo1Off &&
+                                readByte(kPmic, switch_pmic_sleep::kMax77620Ldo7Cfg, &ldo7Cfg) == 0 &&
+                                readByte(kPmic, switch_pmic_sleep::kMax77620Ldo8Cfg, &ldo8Cfg) == 0 &&
+                                readByte(kPmic, switch_pmic_sleep::kMax77620FpsSd2Reg, &fpsSd2) == 0 &&
+                                switch_pmic_sleep::sd2CanPowerOff(ldo0Off, ldo1Off, ldo7Cfg, ldo8Cfg, fpsSd2);
+    for (size_t i = 0; i < sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs); ++i) {
+        uint8_t sdCfg = 0;
+        const uint8_t reg = switch_pmic_sleep::kMax77620SleepSdCfgRegs[i];
+        if (readByte(kPmic, reg, &sdCfg) == 0) {
+            gSavedSdCfg[i] = sdCfg;
+            gSavedSdCfgValid[i] = true;
+            const uint8_t clearMask = switch_pmic_sleep::sdSleepClearMask(reg, canPowerOffSd2);
+            uint8_t next = 0;
+            if (switch_pmic_sleep::clearMaskIfSet(sdCfg, clearMask, &next)) {
+                if (const int sdErr = writeByte(kPmic, reg, next)) {
+                    IOLog("SwitchPMIC: suspend SD%zu sleep config failed (I2C5 %d)\n", i + 1, sdErr);
+                } else if (reg == switch_pmic_sleep::kMax77620Sd2Cfg && canPowerOffSd2 &&
+                           (sdCfg & switch_pmic_sleep::kMax77620SdPowerModeMask) != 0u) {
+                    gSavedSd2PoweredOff = true;
+                }
+            }
+        }
+    }
+    uint8_t m3Cfg = 0;
+    if (readByte(switch_pmic_sleep::kMax77812Phase211, switch_pmic_sleep::kMax77812M3Cfg, &m3Cfg) == 0) {
+        gSavedMax77812M3Cfg = m3Cfg;
+        gSavedMax77812M3Valid = true;
+        uint8_t skip = 0;
+        if (switch_pmic_sleep::clearMaskIfSet(m3Cfg, switch_pmic_sleep::kMax77812FpwmMask, &skip)) {
+            if (const int m3Err =
+                    writeByte(switch_pmic_sleep::kMax77812Phase211, switch_pmic_sleep::kMax77812M3Cfg, skip)) {
+                IOLog("SwitchPMIC: suspend MAX77812 M3 skip switch failed (I2C5 %d)\n", m3Err);
+            }
+        }
+    }
+#if DEVELOPMENT || DEBUG
+    switch_pmic_mark_suspend();
+#endif
+    gPmicSuspended = true;
 }
 
-SwitchRTC *gRTC;
-}  // namespace
+extern "C" void switch_pmic_resume(void)
+{
+    if (!gPmicSuspended)
+        return;
+    gPmicSuspended = false;
+    int err = writeByte(kPmic, ONOFFCNFG1, gSavedOnOffCnfg1);
+    if (!err)
+        err = writeByte(kPmic, ONOFFCNFG2, gSavedOnOffCnfg2);
+    if (err)
+        IOLog("SwitchPMIC: resume restore failed (I2C5 %d)\n", err);
+    const bool sd2Early = switch_pmic_sleep::sd2NeedsEarlyRestore(
+        gSavedSdCfgValid[switch_pmic_sleep::kMax77620SleepSd2Index],
+        gSavedSdCfg[switch_pmic_sleep::kMax77620SleepSd2Index], gSavedSd2PoweredOff);
+    gSavedSd2PoweredOff = false;
+    if (sd2Early) {
+        if (const int sdErr = writeByte(kPmic, switch_pmic_sleep::kMax77620Sd2Cfg,
+                                        gSavedSdCfg[switch_pmic_sleep::kMax77620SleepSd2Index])) {
+            IOLog("SwitchPMIC: resume SD2 restore failed (I2C5 %d)\n", sdErr);
+        } else {
+            IOSleep(1);
+        }
+        gSavedSdCfgValid[switch_pmic_sleep::kMax77620SleepSd2Index] = false;
+    }
+    bool ldoRestored = false;
+    if (gSavedLdo0Valid && (gSavedLdo0 & kLdoPowerModeMask) != 0) {
+        if (const int ldoErr = writeByte(kPmic, LDO0_CFG, gSavedLdo0))
+            IOLog("SwitchPMIC: resume LDO0 restore failed (I2C5 %d)\n", ldoErr);
+        else
+            ldoRestored = true;
+    }
+    if (gSavedLdo1Valid && (gSavedLdo1 & kLdoPowerModeMask) != 0) {
+        if (const int ldoErr = writeByte(kPmic, LDO1_CFG, gSavedLdo1))
+            IOLog("SwitchPMIC: resume LDO1 restore failed (I2C5 %d)\n", ldoErr);
+        else
+            ldoRestored = true;
+    }
+    if (switch_pmic_sleep::shouldRestoreMask(gSavedMax77801Valid, gSavedMax77801Cfg1, kMax77801Cfg1Fpwm)) {
+        if (const int cfgErr = writeByte(kMax77801, kMax77801Config1, gSavedMax77801Cfg1))
+            IOLog("SwitchPMIC: resume MAX77801 FPWM restore failed (I2C5 %d)\n", cfgErr);
+    }
+    for (size_t i = 0; i < sizeof(switch_pmic_sleep::kMax77620SleepSdCfgRegs); ++i) {
+        if (switch_pmic_sleep::shouldRestoreMask(gSavedSdCfgValid[i], gSavedSdCfg[i],
+                                                 switch_pmic_sleep::kMax77620SdFpwmMask)) {
+            if (const int sdErr = writeByte(kPmic, switch_pmic_sleep::kMax77620SleepSdCfgRegs[i], gSavedSdCfg[i]))
+                IOLog("SwitchPMIC: resume SD%zu FPWM restore failed (I2C5 %d)\n", i + 1, sdErr);
+        }
+        gSavedSdCfgValid[i] = false;
+    }
+    if (switch_pmic_sleep::shouldRestoreMask(gSavedMax77812M3Valid, gSavedMax77812M3Cfg,
+                                             switch_pmic_sleep::kMax77812FpwmMask)) {
+        if (const int m3Err = writeByte(switch_pmic_sleep::kMax77812Phase211, switch_pmic_sleep::kMax77812M3Cfg,
+                                        gSavedMax77812M3Cfg)) {
+            IOLog("SwitchPMIC: resume MAX77812 M3 FPWM restore failed (I2C5 %d)\n", m3Err);
+        }
+    }
+    gSavedLdo0Valid = false;
+    gSavedLdo1Valid = false;
+    gSavedMax77801Valid = false;
+    gSavedMax77812M3Valid = false;
+    if (ldoRestored)
+        IOSleep(1);
+#if DEVELOPMENT || DEBUG
+    switch_pmic_mark_resume();
+#endif
+}
 
 // System sleep hooks (SwitchSuspend), and the PMIC interrupt's RTC part (SwitchButtons owns the nIRQ): reading RTCINT
 // releases the line; an ALARM1 seen there is remembered for the wake reason.
 extern "C" void switch_rtc_sleep_enable(void)
 {
-    if (gRTC)
-        gRTC->registerWakeSettings();
+    if (SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE))
+        rtc->registerWakeSettings();
 }
 
 extern "C" void switch_rtc_suspend(void)
 {
-    if (gRTC)
-        gRTC->suspend();
+    if (SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE))
+        rtc->suspend();
+}
+
+extern "C" uint32_t switch_rtc_soc_wake_ms(void)
+{
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    return rtc ? rtc->socWakeMs : 0;
 }
 
 extern "C" IOReturn switch_rtc_utc_usec(uint64_t *usec)
 {
-    if (!gRTC)
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    if (!rtc)
         return kIOReturnNotReady;
     clock_sec_t secs = 0;
     clock_nsec_t nsecs = 0;
-    gRTC->getUTCTimeOfDay(&secs, &nsecs);
+    rtc->getUTCTimeOfDay(&secs, &nsecs);
     *usec = (uint64_t)secs * USEC_PER_SEC + nsecs / NSEC_PER_USEC;
     return kIOReturnSuccess;
 }
 
+extern "C" unsigned int switch_rtc_resume_kind(bool soc_alarm_fired)
+{
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    return rtc ? rtc->resume(soc_alarm_fired) : SWITCH_RTC_WAKE_NONE;
+}
+
 extern "C" int switch_rtc_resume(void)
 {
-    return gRTC ? gRTC->resume() : 0;
+    return switch_rtc_resume_kind(false) != SWITCH_RTC_WAKE_NONE ? 1 : 0;
+}
+
+extern "C" bool switch_pmic_power_key_pending(void)
+{
+    uint8_t top = 0;
+    uint8_t stat = 0;
+    // Non-destructive status reads only: ONOFFIRQ is clear-on-read and owned by SwitchButtons.
+    const int topErr = readByte(kPmic, IRQTOP, &top);
+    const int statErr = readByte(kPmic, ONOFFSTAT, &stat);
+    return (topErr == 0 && (top & kTopOnOff) != 0) || (statErr == 0 && (stat & kEn0Pressed) != 0);
 }
 
 #if DEVELOPMENT || DEBUG
@@ -737,26 +1123,104 @@ extern "C" int switch_rtc_resume(void)
 // max77620_i2c_suspend sets (ONOFFCNFG1 SLPEN bit 2 for the DT's FPS sleep; ONOFFCNFG2 WK_EN0 bit 0 cleared).
 extern "C" void switch_pmic_sleep_report(char *line, size_t size)
 {
-    static const uint8_t regs[] = {ONOFFCNFG1, ONOFFCNFG2, IRQTOPM, 0x0e, 0x12, 0x43, 0x44, 0x45, 0x4f};
+    static const uint8_t regs[] = {ONOFFCNFG1, ONOFFCNFG2, IRQTOPM, 0x0e,     0x12,    0x43,
+                                   0x44,       0x45,       0x4f,    LDO0_CFG, LDO1_CFG};
     uint8_t v[sizeof(regs)] = {};
     uint8_t rtcMask = 0;
+    uint8_t m77801 = 0;
     int err = 0;
     for (size_t i = 0; i < sizeof(regs) && !err; ++i)
         err = readByte(kPmic, regs[i], &v[i]);
     if (!err)
         err = readByte(kRtc, RTC_INT_MASK, &rtcMask);
+    const int m77801Err = readByte(kMax77801, kMax77801Config1, &m77801);
+    snprintf(
+        line, size,
+        "ONOFF %02x/%02x IRQM %02x/%02x/%02x/%02x FPS %02x/%02x/%02x SD0F %02x L0/1 %02x/%02x M801 %02x(%d) err %d",
+        v[0], v[1], v[2], v[3], v[4], rtcMask, v[5], v[6], v[7], v[8], v[9], v[10], m77801, m77801Err, err);
+}
+
+extern "C" void switch_pmic_rails_report(char *line, size_t size)
+{
+    static const uint8_t m812Regs[] = {0x06, 0x23, 0x24, 0x25, 0x26};
+    static const uint8_t pmicRegs[] = {0x16, 0x17, 0x18, 0x19, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x31, 0x33};
+    uint8_t m812Addr = 0;
+    uint8_t m812[sizeof(m812Regs)] = {};
+    int m812Err = TEGRA_I2C_EIO;
+    for (uint8_t addr : switchclk::kMax77812Addresses) {
+        if (readByte(addr, m812Regs[0], &m812[0]) == 0) {
+            m812Addr = addr;
+            m812Err = 0;
+            for (size_t i = 1; i < sizeof(m812Regs) && !m812Err; ++i)
+                m812Err = readByte(addr, m812Regs[i], &m812[i]);
+            break;
+        }
+    }
+    uint8_t p[sizeof(pmicRegs)] = {};
+    int pmicErr = 0;
+    for (size_t i = 0; i < sizeof(pmicRegs) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, pmicRegs[i], &p[i]);
     snprintf(line, size,
-             "ONOFFCNFG1 %#04x ONOFFCNFG2 %#04x IRQTOPM %#04x INTENLBT %#04x ONOFFIRQM %#04x FPS_CFG %#04x %#04x %#04x "
-             "FPS_SD0 %#04x RTCINTM %#04x (I2C5 %d)",
-             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], rtcMask, err);
+             "M812@%02x EN %02x V %02x/%02x/%02x/%02x SD %02x/%02x/%02x/%02x L2..8 %02x/%02x/%02x/%02x/%02x/%02x/%02x "
+             "(%d/%d)",
+             m812Addr, m812[0], m812[1], m812[2], m812[3], m812[4], p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+             p[8], p[9], p[10], m812Err, pmicErr);
+}
+
+extern "C" void switch_pmic_rail_cfg_report(char *line, size_t size)
+{
+    uint8_t m812Cfg[4] = {};
+    int m812Err = TEGRA_I2C_EIO;
+    for (uint8_t addr : switchclk::kMax77812Addresses) {
+        if (readByte(addr, switch_pmic_sleep::kMax77812CfgRegs[0], &m812Cfg[0]) == 0) {
+            m812Err = 0;
+            for (size_t i = 1; i < sizeof(m812Cfg) && !m812Err; ++i)
+                m812Err = readByte(addr, switch_pmic_sleep::kMax77812CfgRegs[i], &m812Cfg[i]);
+            break;
+        }
+    }
+    uint8_t sdCfg[4] = {};
+    uint8_t fpsSd[4] = {};
+    uint8_t fpsLdo[9] = {};
+    uint8_t fpsGpio[3] = {};
+    uint8_t gpioCfg[8] = {};
+    uint8_t ameGpio = 0;
+    uint8_t cnfg32k = 0;
+    int pmicErr = 0;
+    for (size_t i = 0; i < sizeof(sdCfg) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620SdCfgRegs[i], &sdCfg[i]);
+    for (size_t i = 0; i < sizeof(fpsSd) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620FpsSdRegs[i], &fpsSd[i]);
+    for (size_t i = 0; i < sizeof(fpsLdo) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620FpsLdoRegs[i], &fpsLdo[i]);
+    for (size_t i = 0; i < sizeof(fpsGpio) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620FpsGpioRegs[i], &fpsGpio[i]);
+    for (size_t i = 0; i < sizeof(gpioCfg) && !pmicErr; ++i)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620GpioCfgRegs[i], &gpioCfg[i]);
+    if (!pmicErr)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620AmeGpioReg, &ameGpio);
+    if (!pmicErr)
+        pmicErr = readByte(kPmic, switch_pmic_sleep::kMax77620Cnfg1_32kReg, &cnfg32k);
+    snprintf(line, size,
+             "M812CFG %02x/%02x/%02x/%02x SDCFG %02x/%02x/%02x/%02x FPS_SD %02x/%02x/%02x/%02x "
+             "FPS_L %02x/%02x/%02x/%02x/%02x/%02x/%02x/%02x/%02x FPS_G %02x/%02x/%02x "
+             "GPIO %02x/%02x/%02x/%02x/%02x/%02x/%02x/%02x AME %02x 32K %02x (%d/%d)",
+             m812Cfg[0], m812Cfg[1], m812Cfg[2], m812Cfg[3], sdCfg[0], sdCfg[1], sdCfg[2], sdCfg[3], fpsSd[0], fpsSd[1],
+             fpsSd[2], fpsSd[3], fpsLdo[0], fpsLdo[1], fpsLdo[2], fpsLdo[3], fpsLdo[4], fpsLdo[5], fpsLdo[6], fpsLdo[7],
+             fpsLdo[8], fpsGpio[0], fpsGpio[1], fpsGpio[2], gpioCfg[0], gpioCfg[1], gpioCfg[2], gpioCfg[3], gpioCfg[4],
+             gpioCfg[5], gpioCfg[6], gpioCfg[7], ameGpio, cnfg32k, m812Err, pmicErr);
 }
 #endif
 
 extern "C" void switch_rtc_interrupt(void)
 {
     uint8_t pending = 0;
-    if (!readByte(kRtc, RTC_INT, &pending) && (pending & kRtcAlarm1) && gRTC)
-        gRTC->alarmFired = true;
+    SwitchRTC *rtc = __atomic_load_n(&gRTC, __ATOMIC_ACQUIRE);
+    max77620::rtcLock();
+    const int err = readByte(kRtc, RTC_INT, &pending);
+    max77620::rtcUnlock();
+    if (!err && (pending & kRtcAlarm1) && rtc)
+        __atomic_store_n(&rtc->alarmFired, true, __ATOMIC_RELEASE);
 }
 
 extern "C" int switch_pmic_start(void)
@@ -769,7 +1233,6 @@ extern "C" int switch_pmic_start(void)
 
     // Read-only: Horizon keeps its clock in the same RTC, and writing ours would shift it.
     constexpr unsigned rtcMode = 1;
-    constexpr unsigned emcKHz = 1600000;  // hekate's top stock MTC table, L4T's T210B01 core-DVFS "emc" ceiling
     uint8_t control = 0;
     int64_t rtcSecs = -1;
     uint64_t rtcStamp = 0;
@@ -777,10 +1240,16 @@ extern "C" int switch_pmic_start(void)
     if (err) {
         IOLog("SwitchPMIC: MAX77620 not answering on I2C5 (%d): no RTC, no power-off\n", err);
     } else {
+        // Hekate programs MRT=3 (5 s); match OLED DT maxim,hard-power-off-time = <12> (Horizon OS's 12 s hold).
+        const uint8_t nextControl = switch_pmic_sleep::withHardPowerOff12s(control);
+        if (nextControl != control) {
+            if (const int mrtErr = writeByte(kPmic, ONOFFCNFG1, nextControl))
+                IOLog("SwitchPMIC: hard power-off timer not raised to 12 s (I2C5 %d)\n", mrtErr);
+        }
         if (const int clockErr = moduleClockOn()) {
             IOLog("SwitchPMIC: Wi-Fi/Bluetooth 32 kHz clock not set (%d): Bluetooth will not come up\n", clockErr);
         }
-        gRTC = publishRTC(rtcMode, &rtcSecs, &rtcStamp);
+        publishRTC(rtcMode, &rtcSecs, &rtcStamp);
         int recordMillic = 0;
         const enum switch_thermal_sensor recorded = switch_pmic_thermal_take(&recordMillic);
         switch_panic_save_thermal(recorded, recordMillic);
@@ -794,7 +1263,27 @@ extern "C" int switch_pmic_start(void)
 
     {
         char line[256];
-        const int emcErr = tegra_bpmp_emc_boot(emcKHz, line, sizeof(line));
+        unsigned targetKhz = SWITCH_EMC_STOCK_MAX_KHZ;
+        int emcErr = tegra_bpmp_emc_boot(0, line, sizeof(line));
+        if (!emcErr) {
+            uint32_t table[SWITCH_EMC_MAX_RATES * 2] = {};
+            const int rows = tegra_bpmp_emc_rates(table, sizeof(table) / sizeof(table[0]));
+            if (rows > 0) {
+                static volatile uint8_t *gChipProfile, *gEmcProfile;
+                volatile uint8_t *chipProfile = mapCachedMmio(&gChipProfile, 0x70000800, 0x100);
+                volatile uint8_t *emcProfile = mapCachedMmio(&gEmcProfile, 0x7001b000, 0x1000);
+                const uint32_t hidrev = chipProfile ? switch_mmio_read32(chipProfile, 4) : 0;
+                const uint32_t fbio = emcProfile ? switch_mmio_read32(emcProfile, 0x104) : 0;
+                uint8_t sd0 = 0;
+                const uint32_t coreMv =
+                    !err && !readByte(kPmic, 0x16, &sd0) ? 600u + static_cast<uint32_t>(sd0 & 0x7fu) * 25u / 2u : 0u;
+                targetKhz = switch_emc_unlock_ceiling(table, static_cast<unsigned>(rows), SWITCH_EMC_STOCK_MAX_KHZ,
+                                                      hidrev, fbio, coreMv, true);
+            }
+            emcErr = tegra_bpmp_emc_boot(targetKhz, line, sizeof(line));
+            if (emcErr && targetKhz > SWITCH_EMC_STOCK_MAX_KHZ)
+                emcErr = tegra_bpmp_emc_boot(SWITCH_EMC_STOCK_MAX_KHZ, line, sizeof(line));
+        }
         IOLog("SwitchEMC: %s\n", line);
         if (!emcErr) {
             reportClocks("after EMC");

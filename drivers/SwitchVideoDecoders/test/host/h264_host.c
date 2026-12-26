@@ -18,69 +18,19 @@
 #include "fake_engine.h"
 
 typedef struct {
-    uint8_t *va[64];
-    uint64_t size[64];
-    unsigned decoded, failures, recycled, notMbaff;
+    FakeEngine engine;
+    unsigned decoded, failures, notMbaff;
     bool clip, mbaff, haveFirst;
     TegraNVDECSubmit first;  // the first submit and its relocations' room, for the refusal cases
     uint64_t firstAvail[TEGRA_NVDEC_MAX_ENTRIES];
     unsigned order[64], outputs;
-    FakeEngine engine;
 } Fake;
-
-static int fakeAlloc(void *ctx, uint64_t size, uint32_t *handle, void **va)
-{
-    Fake *f = ctx;
-    for (uint32_t h = 1; h < 64; h++) {
-        if (f->va[h])
-            continue;
-        f->va[h] = calloc(1, size);
-        f->size[h] = size;
-        fake_engine_allocated(&f->engine, h);
-        *handle = h;
-        *va = f->va[h];
-        return f->va[h] ? 0 : -1;
-    }
-    return -1;
-}
-
-static int switch_fake_recycle(void *ctx, uint32_t handle, uint64_t bytes, void **address)
-{
-    Fake *f = ctx;
-    if (!handle || handle >= 64 || !f->va[handle] || bytes != f->size[handle])
-        return -1;
-    void *next = calloc(1, bytes);
-    if (!next)
-        return -1;
-    free(f->va[handle]);
-    f->va[handle] = next;
-    *address = next;
-    ++f->recycled;
-    return 0;
-}
-
-static void fakeFree(void *ctx, uint32_t handle)
-{
-    Fake *f = ctx;
-    free(f->va[handle]);
-    f->va[handle] = NULL;
-}
 
 static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
 {
     Fake *f = ctx;
-    uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES] = {0};
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const TegraNVDECEntry *e = &s->entries[i];
-        if (e->kind != TEGRA_NVDEC_ENTRY_RELOC)
-            continue;
-        if (e->value >= 64 || !f->va[e->value] || e->offset > f->size[e->value]) {
-            fprintf(stderr, "bad relocation %u\n", i);
-            return -1;
-        }
-        avail[i] = f->size[e->value] - e->offset;
-    }
-    const char *why = tegra_nvdec_check(s, avail);
+    uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES];
+    const char *why = fake_engine_check(&f->engine, s, avail);
     if (why) {
         fprintf(stderr, "kernel check refuses picture %u: %s\n", f->decoded, why);
         f->failures++;
@@ -98,12 +48,6 @@ static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
     return 0;
 }
 
-static int fakeWait(void *ctx, const TegraNVDECWait *w)
-{
-    fake_engine_wait(&((Fake *)ctx)->engine, w->fence);
-    return 0;
-}
-
 typedef struct {
     unsigned index;
     int32_t poc;
@@ -112,7 +56,7 @@ typedef struct {
 static void *fakeDecoded(void *ctx, const H264Picture *pic)
 {
     Fake *f = ctx;
-    if (pic->luma != f->va[pic->handle] || (f->mbaff && pic->fields != AVD_FIELDS_TOP_FIRST))
+    if (pic->luma != f->engine.va[pic->handle] || (f->mbaff && pic->fields != AVD_FIELDS_TOP_FIRST))
         ++f->failures;
     Item *it = malloc(sizeof(*it));
     it->index = (unsigned)(uintptr_t)pic->token;
@@ -137,14 +81,6 @@ static void fakeDiscard(void *ctx, void *item)
     (void)ctx, free(item);
 }
 
-static int entryOf(const TegraNVDECSubmit *s, uint16_t method)
-{
-    for (uint32_t i = 0; i < s->entry_count; i++)
-        if (s->entries[i].method == method)
-            return (int)i;
-    return -1;
-}
-
 // --clip: the refusals the kernel must make, each from the clip's first (accepted) submit.
 static int refusals(const Fake *f)
 {
@@ -154,10 +90,11 @@ static int refusals(const Fake *f)
         uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES];
         memcpy(avail, f->firstAvail, sizeof(avail));
         nvdec_h264_pic_s *p = (nvdec_h264_pic_s *)s.setup;
-        const int control = entryOf(&s, NVC5B0_SET_CONTROL_PARAMS), execute = entryOf(&s, NVC5B0_EXECUTE);
-        const int luma = entryOf(&s, NVC5B0_SET_PICTURE_LUMA_OFFSET0),
-                  status = entryOf(&s, NVC5B0_SET_NVDEC_STATUS_OFFSET);
-        const int input = entryOf(&s, NVC5B0_SET_IN_BUF_BASE_OFFSET);
+        const int control = fake_submit_entry(&s, NVC5B0_SET_CONTROL_PARAMS),
+                  execute = fake_submit_entry(&s, NVC5B0_EXECUTE);
+        const int luma = fake_submit_entry(&s, NVC5B0_SET_PICTURE_LUMA_OFFSET0),
+                  status = fake_submit_entry(&s, NVC5B0_SET_NVDEC_STATUS_OFFSET);
+        const int input = fake_submit_entry(&s, NVC5B0_SET_IN_BUF_BASE_OFFSET);
         const char *expected = NULL;
         switch (c) {
         case 0:
@@ -240,14 +177,14 @@ int main(int argc, char **argv)
         fclose(fp);
     }
     const H264Backend backend = {.ctx = &fake,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
+                                 .alloc = fake_engine_alloc_cb,
+                                 .free = fake_engine_free_cb,
                                  .submit = fakeSubmit,
-                                 .wait = fakeWait,
+                                 .wait = fake_engine_wait_cb,
                                  .decoded = fakeDecoded,
                                  .emit = fakeEmit,
                                  .discard = fakeDiscard,
-                                 .recycle = switch_fake_recycle,
+                                 .recycle = fake_engine_recycle_cb,
                                  .inputs = FAKE_ENGINE_DEPTH + 1};
     H264Decoder *d = h264_decoder_create(&backend);
 
@@ -325,7 +262,7 @@ int main(int argc, char **argv)
                 misordered++;
         const int refused = fake.mbaff ? (int)fake.notMbaff : fake.haveFirst ? refusals(&fake) : 1;
         const bool pass = !errors && !fake.failures && !misordered && !refused && index == (unsigned)frames &&
-                          fake.recycled == fake.decoded && !fake.engine.waits && !fake.engine.busyWrites;
+                          fake.engine.recycled == fake.decoded && !fake.engine.waits && !fake.engine.busyWrites;
         printf("%s h264 %s: %u access units, %u pictures, %d errors, %u refused by the checker, %d out of display "
                "order, %d %s, %u waits, %u CPU writes into a buffer a queued job uses\n",
                pass ? "PASS" : "FAIL", fake.mbaff ? "mbaff clip" : "clip", index, fake.decoded, errors, fake.failures,

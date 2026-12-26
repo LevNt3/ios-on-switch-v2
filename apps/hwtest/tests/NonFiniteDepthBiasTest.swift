@@ -80,15 +80,10 @@ struct NonFiniteDepthBiasTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.n
         let colour = try gpu.texture(.rgba8Unorm, n, n)
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .always
-        d.isDepthWriteEnabled = true
-        guard let always = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        let always = try gpu.depthStencil(.always, write: true)
         var states: [String: MTLRenderPipelineState] = [:]
         var patchState: MTLRenderPipelineState?
         let factors = try gpu.buffer([Float16](repeating: 4, count: 6))
@@ -96,19 +91,9 @@ struct NonFiniteDepthBiasTest: HWTest {
         func patchPipeline() async throws -> MTLRenderPipelineState {
             if let state = patchState { return state }
             let library = try await gpu.device.makeLibrary(source: Self.patchSource, options: nil)
-            let vertices = MTLVertexDescriptor()
-            vertices.attributes[0].format = .float4
-            vertices.attributes[0].bufferIndex = 0
-            vertices.layouts[0].stride = MemoryLayout<SIMD4<Float>>.stride
-            vertices.layouts[0].stepFunction = .perPatchControlPoint
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = library.makeFunction(name: "bias_patch")
-            descriptor.fragmentFunction = library.makeFunction(name: "bias_patch_red")
-            descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-            descriptor.depthAttachmentPixelFormat = .depth32Float
-            descriptor.vertexDescriptor = vertices
-            descriptor.tessellationPartitionMode = .integer
-            descriptor.maxTessellationFactor = 16
+            let descriptor = gpu.quadPatchPipelineDescriptor(
+                library: library, vertex: "bias_patch", fragment: "bias_patch_red", depth: .depth32Float
+            )
             let state = try await gpu.device.makeRenderPipelineState(descriptor: descriptor)
             patchState = state
             return state
@@ -134,19 +119,7 @@ struct NonFiniteDepthBiasTest: HWTest {
             let texel = sixteen ? 2 : 4
             let out = try gpu.buffer(n * n * texel)
             let path = try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = colour
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].storeAction = .store
-                p.depthAttachment.texture = depth
-                p.depthAttachment.loadAction = .clear
-                p.depthAttachment.clearDepth = 0.5
-                p.depthAttachment.storeAction = .store
-                if let stencil {
-                    p.stencilAttachment.texture = stencil
-                    p.stencilAttachment.loadAction = .clear
-                    p.stencilAttachment.storeAction = .store
-                }
+                let p = GPU.pass(colour, depth: depth, clearDepth: 0.5, stencil: stencil)
                 let e = commands.makeRenderCommandEncoder(descriptor: p)!
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(always)
@@ -168,21 +141,15 @@ struct NonFiniteDepthBiasTest: HWTest {
                         patchIndexBufferOffset: 0, instanceCount: 1, baseInstance: 0
                     )
                 } else {
-                    var corners: [SIMD4<Float>] = [
-                        [-1, -1, arm.z.0, 1], [1, -1, arm.z.1, 1], [-1, 1, arm.z.0, 1], [1, 1, arm.z.1, 1],
-                    ]
-                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    var red = SIMD4<Float>(1, 0, 0, 1)
-                    e.setFragmentBytes(&red, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.draw(
+                        e,
+                        corners: [[-1, -1, arm.z.0, 1], [1, -1, arm.z.1, 1], [-1, 1, arm.z.0, 1], [1, 1, arm.z.1, 1]],
+                        color: [1, 0, 0, 1]
+                    )
                 }
                 e.endEncoding()
                 let b = commands.makeBlitCommandEncoder()!
-                b.copy(
-                    from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: n, height: n, depth: 1), to: out, destinationOffset: 0,
-                    destinationBytesPerRow: n * texel, destinationBytesPerImage: n * n * texel
-                )
+                b.copyTexture(depth, to: out, bytesPerPixel: texel)
                 b.endEncoding()
             }.path
             paths.append(path)
@@ -215,6 +182,9 @@ struct NonFiniteDepthBiasTest: HWTest {
         metrics.set("zero_corner", String(format: "%.5f (Metal 1)", corner))
         metrics.set("paths", Set(paths).sorted().joined(separator: ","))
         if paths.contains(where: { $0 != "gm20b" }) { failures.append("a pass went off the driver") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

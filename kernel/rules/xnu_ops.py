@@ -11,6 +11,7 @@ makesyscalls.sh, make_symbol_aliasing.sh, make_posix_availability.sh, newvers.pl
 parts: availability.pl and its headers, libplatform's headers, libdispatch's os/ headers, as tools/kernel/sdkroot.py).
 """
 
+import concurrent.futures
 import json
 import os
 import re
@@ -116,8 +117,10 @@ def do_unifdef(spec: Spec, step: dict[str, object]) -> None:
     data = unifdef(spec, step)
     with tempfile.NamedTemporaryFile(delete=False) as tmp:
         tmp.write(data)
-    stripped = run([spec.data['tools']['decomment'], tmp.name, 'r'])
-    os.unlink(tmp.name)
+    try:
+        stripped = run([spec.data['tools']['decomment'], tmp.name, 'r'])
+    finally:
+        os.unlink(tmp.name)
     if stripped.returncode:
         fail('decomment failed on ' + step['src'])
     if not stripped.stdout:
@@ -456,17 +459,26 @@ def main() -> None:
     # The include directories' files (mig/iig): the parameter file Bazel writes, one exec path per line.
     if len(sys.argv) > 2 and sys.argv[2].startswith('@'):
         spec.data['inputs'] = [line for line in Path(sys.argv[2][1:]).read_text().splitlines() if line]
+    steps = spec.data['steps']
     used, complete = set(), True
-    for step in spec.data['steps']:
-        kind = step['kind']
-        if kind == 'mig':
-            complete = do_mig(spec, step, used) and complete
-        elif kind == 'iig':
-            complete = do_iig(spec, step, used) and complete
-            if step.get('wrapped'):
-                wrap_iig_impl(spec, step)
-        else:
-            KINDS[kind](spec, step)
+    if len(steps) > 1 and all(step['kind'] in ('unifdef', 'unifdef_to') for step in steps):
+        for parent in {Path(spec.path(step['out'])).parent for step in steps}:
+            parent.mkdir(parents=True, exist_ok=True)
+        workers = min(4, os.cpu_count() or 1, len(steps))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(lambda s: KINDS[s['kind']](spec, s), steps):
+                pass
+    else:
+        for step in steps:
+            kind = step['kind']
+            if kind == 'mig':
+                complete = do_mig(spec, step, used) and complete
+            elif kind == 'iig':
+                complete = do_iig(spec, step, used) and complete
+                if step.get('wrapped'):
+                    wrap_iig_impl(spec, step)
+            else:
+                KINDS[kind](spec, step)
     if spec.data.get('unused'):
         if complete:
             write_unused(spec, used)

@@ -24,7 +24,7 @@ bool Device::openDrawTimes()
     if (!k_.allocControl(uint64_t(kTimedMarks) * sizeof(TimedMark), drawTimeMarks_, ControlUse::Stamps))
         return false;
     memset(drawTimeMarks_.cpu, 0, drawTimeMarks_.bytes);
-    if (set_.add(k_, drawTimeMarks_, TegraGM20BSurfaceWrite))
+    if (set_.add(k_, drawTimeMarks_, TegraGM20BSurfaceWrite, true))
         return true;
     k_.free(drawTimeMarks_);
     drawTimeMarks_ = {};
@@ -39,8 +39,7 @@ void Device::beginDrawTimes(CommandBuffer &cb, Push &p)
     if (drawTimes_.asking()) {
         if (!drawTimeMarks_.va && !openDrawTimes()) {
             drawTimes_.cancel();
-            os_log_error(gm20b::log(),
-                         "SwitchMetal: fw refused: no memory the GPU may write for the capture's marks");
+            os_log_error(gm20b::log(), "SwitchMetal: fw refused: no memory the GPU may write for the capture's marks");
             return;
         }
         cb.drawTimes_ = drawTimes_.begin(cb.stamp);

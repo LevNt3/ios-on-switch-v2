@@ -3,8 +3,10 @@
 #include "follow.h"
 #include "handoff_queue.h"
 #include <pthread.h>
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <string>
 
 extern "C" void *objc_autoreleasePoolPush(void);
 extern "C" void objc_autoreleasePoolPop(void *pool);
@@ -28,9 +30,10 @@ public:
     OrderedExecutor &operator=(const OrderedExecutor &) = delete;
 
     // False: no thread could be made (pthread_create's error in `err`), and nothing may be enqueued
-    bool start(int &err)
+    bool start(int &err, const char *name = "com.brunostjohn.switch.gm20b.handlers")
     {
         auto state = std::make_shared<State>();
+        state->name = name ? name : "com.brunostjohn.switch.gm20b.handlers";
         auto *arg = new std::shared_ptr<State>(state);
         pthread_attr_t attr;
         followers().initAttr(&attr);
@@ -56,8 +59,15 @@ public:
 
     void enqueue(std::function<void()> fn)
     {
-        if (fn)
+        if (fn) {
+            state_->pending.fetch_add(1, std::memory_order_acq_rel);
             state_->queue.push(std::move(fn));
+        }
+    }
+
+    bool idle() const
+    {
+        return !state_ || state_->pending.load(std::memory_order_acquire) == 0;
     }
 
     void stop()
@@ -70,6 +80,8 @@ public:
 private:
     struct State {
         HandoffQueue<std::function<void()>> queue;
+        std::atomic<uint32_t> pending{0};
+        std::string name;
     };
 
     static void *run(void *arg)
@@ -77,7 +89,7 @@ private:
         std::unique_ptr<std::shared_ptr<State>> holder(static_cast<std::shared_ptr<State> *>(arg));
         std::shared_ptr<State> state = std::move(*holder);
         holder.reset();
-        pthread_setname_np("com.brunostjohn.switch.gm20b.handlers");
+        pthread_setname_np(state->name.c_str());
         if (!followers().isFixed())
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         followers().join();
@@ -93,6 +105,8 @@ private:
                 fn();
             fn = nullptr;
             objc_autoreleasePoolPop(pool);
+            if (!stopped)
+                state->pending.fetch_sub(1, std::memory_order_release);
             if (stopped)
                 return nullptr;
         }

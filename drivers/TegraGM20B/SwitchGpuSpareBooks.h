@@ -58,8 +58,8 @@ inline void switch_gpu_spare_books_init(switch_gpu_spare_books &b)
 	b = {};
 	b.clock = SWITCH_GPU_SPARE_SEEDED;
 	for (const switch_gpu_spare_warm &w : SWITCH_GPU_SPARE_WARM) {
-		const uint32_t s = switch_gpu_spare_slot(SWITCH_GPU_SPARE_CACHED,
-							 switch_gpu_spare_class_up(w.bytes));
+		const uint32_t s =
+			switch_gpu_spare_slot(w.kind, switch_gpu_spare_class_up(w.bytes));
 		b.floor[s] = w.ready;
 		b.reserved[s] = w.reserved;
 	}
@@ -83,14 +83,29 @@ inline bool switch_gpu_spare_books_short(const switch_gpu_spare_books &b, uint32
 				      switch_gpu_spare_books_target(b, s));
 }
 
+inline bool switch_gpu_spare_books_needs_reserved(const switch_gpu_spare_books &b, uint32_t s)
+{
+	return b.reserved[s] && uint32_t(b.ready[s]) + b.zeroing[s] + b.dirty[s] < b.floor[s];
+}
+
 // Ready spares of slot `v` that slot `s` may take the room of: none of its own, none of a slot asked as recently or
-// later, and never the compositor's reserved last one
+// later (except a reserved warm floor reclaiming from non-reserved slots), and never a reserved slot's warm floor.
 inline uint16_t switch_gpu_spare_books_evictable(const switch_gpu_spare_books &b, uint32_t s,
 						 uint32_t v)
 {
-	if (v == s || b.used[v] >= b.used[s])
+	if (v == s)
 		return 0;
-	return b.reserved[v] && b.ready[v] ? uint16_t(b.ready[v] - 1) : b.ready[v];
+	if (b.reserved[v]) {
+		const uint16_t keep = b.floor[v] ? b.floor[v] : 1;
+		if (b.used[v] >= b.used[s] || b.ready[v] <= keep)
+			return 0;
+		return uint16_t(b.ready[v] - keep);
+	}
+	if (switch_gpu_spare_books_needs_reserved(b, s))
+		return b.ready[v];
+	if (b.used[v] >= b.used[s])
+		return 0;
+	return b.ready[v];
 }
 
 // Bytes slot `s` may take the room of
@@ -161,9 +176,14 @@ inline uint32_t switch_gpu_spare_books_refill(const switch_gpu_spare_books &b, u
 	for (uint32_t c = 0; c < SWITCH_GPU_SPARE_CLASSES; c++) {
 		for (uint32_t k = 0; k < SWITCH_GPU_SPARE_KINDS; k++) {
 			const uint32_t s = switch_gpu_spare_slot(k, c);
-			if ((best == SWITCH_GPU_SPARE_NONE || b.used[s] > b.used[best]) &&
-			    switch_gpu_spare_books_short(b, s) &&
-			    switch_gpu_spare_books_fit(b, s, switch_gpu_spare_slot_bytes(s), cap))
+			if (!switch_gpu_spare_books_short(b, s) ||
+			    !switch_gpu_spare_books_fit(b, s, switch_gpu_spare_slot_bytes(s), cap))
+				continue;
+			const bool sRes = switch_gpu_spare_books_needs_reserved(b, s);
+			const bool bRes = best != SWITCH_GPU_SPARE_NONE &&
+					  switch_gpu_spare_books_needs_reserved(b, best);
+			if (best == SWITCH_GPU_SPARE_NONE || (sRes && !bRes) ||
+			    (sRes == bRes && b.used[s] > b.used[best]))
 				best = s;
 		}
 	}

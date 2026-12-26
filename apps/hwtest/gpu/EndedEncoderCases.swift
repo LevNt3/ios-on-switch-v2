@@ -53,11 +53,11 @@ public final class EndedEncoderBench {
     }
 
     func pass(_ commands: MTLCommandBuffer, load: Bool = false) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = load ? .load : .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(
+            target,
+            load: load ? .load : .clear,
+            clear: MTLClearColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1)
+        )
         return pass
     }
 

@@ -546,14 +546,19 @@ pub(crate) fn regions(rules: &LocalRules, dispatch: &Dispatch) -> Result<Planned
             if empty(threads) {
                 return Ok(planned(Vec::new(), threads, false));
             }
-            let mut edges = false;
+            let mut edges = rules.mask_grid;
             let pieces: [Vec<Piece>; 3] = std::array::from_fn(|i| {
-                let (full, rem) = (threads[i] / l[i], threads[i] % l[i]);
                 let mut p = Vec::new();
-                chunks(&mut p, 0, full, l[i], rules.max_count[i]);
-                if rem > 0 {
-                    edges = true;
-                    p.push((full, 1, rem));
+                if rules.mask_grid {
+                    let total_groups = threads[i].div_ceil(l[i]);
+                    chunks(&mut p, 0, total_groups, l[i], rules.max_count[i]);
+                } else {
+                    let (full, rem) = (threads[i] / l[i], threads[i] % l[i]);
+                    chunks(&mut p, 0, full, l[i], rules.max_count[i]);
+                    if rem > 0 {
+                        edges = true;
+                        p.push((full, 1, rem));
+                    }
                 }
                 p
             });

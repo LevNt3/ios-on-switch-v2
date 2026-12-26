@@ -41,7 +41,7 @@ struct Gpu {
     bool seesHeads = true;
     uint64_t enableVa = 0, ceIn = 0, ceOut = 0, ceSemaphore = 0, i2mOut = 0;
     uint32_t ceLength = 0, cePayload = 0, i2mLength = 0, i2mAt = 0, pcas = 0;
-    uint32_t ceLines = 0, cePitchOut = 0, ceConstA = 0, ceRemap = 0;
+    uint32_t ceLines = 0, cePitchIn = 0, cePitchOut = 0, ceConstA = 0, ceRemap = 0;
     uint64_t decoded = 0;  // GP entries decoded past their first word
 
     uint8_t *at(uint64_t va)
@@ -106,6 +106,9 @@ struct Gpu {
         case NVB0B5_LINE_COUNT:
             ceLines = v;
             break;
+        case NVB0B5_PITCH_IN:
+            cePitchIn = v;
+            break;
         case NVB0B5_PITCH_OUT:
             cePitchOut = v;
             break;
@@ -126,10 +129,12 @@ struct Gpu {
             break;
         case NVB0B5_LAUNCH_DMA: {
             if (bits(v, 1, 0) != NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NONE) {
+                const uint32_t lines = bits(v, 9, 9) ? ceLines : 1u;
                 if (bits(v, 10, 10) && bits(ceRemap, 2, 0) == NVB0B5_SET_REMAP_COMPONENTS_DST_X_CONST_A)
-                    constantFill(bits(v, 9, 9) ? ceLines : 1);  // REMAP_ENABLE, MULTI_LINE_ENABLE
+                    constantFill(lines);  // REMAP_ENABLE, MULTI_LINE_ENABLE
                 else
-                    memmove(at(ceOut), at(ceIn), ceLength);
+                    for (uint32_t l = 0; l < lines; ++l)
+                        memmove(at(ceOut + uint64_t(l) * cePitchOut), at(ceIn + uint64_t(l) * cePitchIn), ceLength);
             }
             if (bits(v, 4, 3) != NVB0B5_LAUNCH_DMA_SEMAPHORE_TYPE_NONE) {
                 uint32_t next = cePayload;

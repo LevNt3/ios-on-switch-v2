@@ -11,6 +11,11 @@ inline SwitchMetalPlanError makeExecutionPlan(const SwitchMetalCommandPlan &comm
     const auto error = commands.recordingError();
     if (error != SwitchMetalPlanError::None)
         return error;
+    if (commands.events().empty() && !commands.hasOutsideEncoder()) {
+        if (!commands.empty())
+            result.append(0, commands.size(), gm20b::ExecutionKind::native);
+        return SwitchMetalPlanError::None;
+    }
     for (size_t at = 0; at < commands.size();) {
         const auto op = commands.operation(at).op;
         if (SwitchMetalCommandPlan::isEncoderBegin(op)) {

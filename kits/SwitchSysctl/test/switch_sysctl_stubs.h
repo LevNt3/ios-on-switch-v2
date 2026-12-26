@@ -13,13 +13,45 @@
 #define CTLFLAG_OID2       0x00400000
 #define SYSCTL_OID_VERSION 1
 
-struct sysctl_req;
+struct sysctl_req {
+    uint64_t outValue;
+    size_t outSize;
+};
 struct sysctl_oid;
 #define SYSCTL_HANDLER_ARGS (struct sysctl_oid * oidp, void *arg1, int arg2, struct sysctl_req *req)
 
 struct sysctl_oid_list {
     struct sysctl_oid *slh_first;
 };
+
+extern struct sysctl_oid_list sysctl__kern_children;
+extern unsigned gSysctlRegistered;
+extern unsigned gSysctlUnregistered;
+
+static inline void sysctl_register_oid(struct sysctl_oid *oid)
+{
+    (void)oid;
+    ++gSysctlRegistered;
+}
+
+static inline void sysctl_unregister_oid(struct sysctl_oid *oid)
+{
+    (void)oid;
+    ++gSysctlUnregistered;
+}
+
+static inline int switch_test_sysctl_out(struct sysctl_req *req, const void *ptr, size_t len)
+{
+    req->outValue = 0;
+    if (len == sizeof(int))
+        req->outValue = (uint64_t)(unsigned int)(*(const int *)ptr);
+    else if (len == sizeof(int64_t))
+        req->outValue = (uint64_t)(*(const int64_t *)ptr);
+    req->outSize = len;
+    return 0;
+}
+
+#define SYSCTL_OUT(req, ptr, len) switch_test_sysctl_out((req), (ptr), (len))
 
 struct sysctl_oid {
     struct sysctl_oid_list *oid_parent;

@@ -97,12 +97,13 @@ public enum PlainRows {
         usage: MTLTextureUsage = [.shaderRead, .shaderWrite, .renderTarget]
     ) -> MTLTexture? {
         let frame = s.frame
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: s.format)!, width: frame.width, height: frame.height,
-            mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: s.format)!,
+            frame.width,
+            frame.height,
+            usage: usage,
+            storage: .shared
         )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
         if s.turn != 0 {
             guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else { return nil }
             descriptor.usage = [.renderTarget]

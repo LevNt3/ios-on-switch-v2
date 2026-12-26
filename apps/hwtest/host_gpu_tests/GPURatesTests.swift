@@ -7,16 +7,13 @@ import XCTest
 /// gpu.perf.rates' arms at small sizes on this Mac's GPU: each runs, is timed and gives a finite rate above 0, so a
 /// broken arm fails here and not on the Switch.
 final class GPURatesTests: XCTestCase {
+    private func makeGPU() throws -> GPU {
+        try HostFacts.makeGPU(shaders: ["HWTest.metal", "GPURates.metal"])
+    }
+
     func testEveryArmGivesARate() async throws {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "") + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "GPURates.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let library = try await device.makeLibrary(source: sources.joined(separator: "\n"), options: nil)
-        let result = try await GPURates.run(GPU(device: device, queue: queue, library: library), .host)
+        let gpu = try makeGPU()
+        let result = try await GPURates.run(gpu, .host)
         XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
         let rates = [
             "alu_gflops", "lane_mhz", "copy_gbps", "read_gbps_private", "read_gbps_private_pages", "read_gbps_shared",
@@ -26,7 +23,7 @@ final class GPURatesTests: XCTestCase {
             "jobs_us_cached",
         ]
         let line = result.metrics.ordered.map { "\($0)=\($1.logText)" }.joined(separator: " ")
-        print("GPURates \(HostFacts.fields(device)) \(line)")
+        print("GPURates \(HostFacts.fields(gpu.device)) \(line)")
         for key in rates {
             guard case .number(let value, _) = result.metrics[key] else {
                 XCTFail("\(key) missing")
@@ -38,15 +35,7 @@ final class GPURatesTests: XCTestCase {
 
     /// gpu.perf.knobs at small sizes: with no probes on this Mac, the default knob and no promotion, each arm timed
     func testTheKnobArmsRunWithoutTheProbes() async throws {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "") + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "GPURates.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let library = try await device.makeLibrary(source: sources.joined(separator: "\n"), options: nil)
-        let result = try await GPURates.knobs(GPU(device: device, queue: queue, library: library), .host)
+        let result = try await GPURates.knobs(makeGPU(), .host)
         XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
         XCTAssertEqual(result.notes.count, 2, "both probes are absent here")
         for key in [
@@ -64,15 +53,7 @@ final class GPURatesTests: XCTestCase {
     /// gpu.perf.first_touch on this Mac: no probes, so each arm's on form is its off form, and the pixel checks find
     /// nothing wrong
     func testTheFirstTouchArmsRunWithoutTheProbes() async throws {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "") + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "GPURates.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let library = try await device.makeLibrary(source: sources.joined(separator: "\n"), options: nil)
-        let result = try await GPURates.firstTouch(GPU(device: device, queue: queue, library: library), .host)
+        let result = try await GPURates.firstTouch(makeGPU(), .host)
         XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
         XCTAssertEqual(result.notes.count, 2, "both probes are absent here")
         guard case .integer(let wrong) = result.metrics["zcull_4x2_off_wrong"] else {
@@ -84,17 +65,7 @@ final class GPURatesTests: XCTestCase {
 
     /// gpu.perf.fill on this Mac: no probe and no band budget, so the SMMU cells at budget 0 alone, each timed
     func testTheFillCellsRunWithoutTheProbe() async throws {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "") + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "GPURates.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let library = try await device.makeLibrary(source: sources.joined(separator: "\n"), options: nil)
-        let result = try await GPURates.fill(
-            GPU(device: device, queue: queue, library: library), .host, productionBudget: nil
-        )
+        let result = try await GPURates.fill(makeGPU(), .host, productionBudget: nil)
         XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
         XCTAssertEqual(result.notes.count, 1, "the probe is absent here")
         for key in [
@@ -112,15 +83,7 @@ final class GPURatesTests: XCTestCase {
     /// gpu.perf.nvn on this Mac: no probes, so each arm's on form is its off form; the pixel checks must find nothing
     /// wrong, which proves their expected pictures
     func testTheNvnArmsNoteTheMissingProbe() async throws {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "") + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "GPURates.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let library = try await device.makeLibrary(source: sources.joined(separator: "\n"), options: nil)
-        let result = try await GPURates.nvn(GPU(device: device, queue: queue, library: library), .host)
+        let result = try await GPURates.nvn(makeGPU(), .host)
         XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
         XCTAssertEqual(result.notes.count, 1)
         for key in [

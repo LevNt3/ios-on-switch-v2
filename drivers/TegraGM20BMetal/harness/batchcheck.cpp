@@ -257,7 +257,7 @@ int main()
         kernel.entries = 1;
         kernel.readOnlyEntries = 1;
         kernel.setBytes = 16;
-        kernel.entry[0].kind = gm20b::KernelBuffer;
+        kernel.entry[0].kindLevel = gm20b::KernelBuffer;
         kernel.entry[0].window = 32;
         gm20b::ComputeState state;
         state.rec = &kernel;
@@ -330,11 +330,11 @@ int main()
         kernel.entries = 3;
         kernel.setBytes = 32;
         kernel.readOnlyEntries = 7;
-        kernel.entry[0].kind = gm20b::KernelBuffer;
+        kernel.entry[0].kindLevel = gm20b::KernelBuffer;
         kernel.entry[0].window = 32;
-        kernel.entry[1].kind = gm20b::KernelTexture;
+        kernel.entry[1].kindLevel = gm20b::KernelTexture;
         kernel.entry[1].offset = 16;
-        kernel.entry[2].kind = gm20b::KernelSampler;
+        kernel.entry[2].kindLevel = gm20b::KernelSampler;
         kernel.entry[2].offset = 16;
         kernel.pushMask = 1;
         kernel.pushWords[0] = 0x11;

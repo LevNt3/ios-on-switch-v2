@@ -37,6 +37,8 @@ void Device::freeTic(uint32_t tic)
     freeTic_.push_back(tic);
     views_.freed(tic);
     const auto freeViews = [&](auto &byHeader) {
+        if (byHeader.empty())
+            return;
         const auto views = byHeader.equal_range(tic);
         for (auto v = views.first; v != views.second; ++v) {
             memcpy(tic_.cpu + 32 * v->second.second, tic_.cpu, 32);
@@ -46,14 +48,15 @@ void Device::freeTic(uint32_t tic)
     };
     freeViews(viewTics_);
     freeViews(attachmentViewTics_);
-    // a part's header has view headers of its own (passViewTic): freed with it
-    std::vector<uint32_t> parts;
-    const auto made = partTics_.equal_range(tic);
-    for (auto v = made.first; v != made.second; ++v)
-        parts.push_back(v->second.second);
-    partTics_.erase(made.first, made.second);
-    for (const uint32_t part : parts)
-        freeTic(part);
+    if (!partTics_.empty()) {
+        std::vector<uint32_t> parts;
+        const auto made = partTics_.equal_range(tic);
+        for (auto v = made.first; v != made.second; ++v)
+            parts.push_back(v->second.second);
+        partTics_.erase(made.first, made.second);
+        for (const uint32_t part : parts)
+            freeTic(part);
+    }
     noteTicWrite();
 }
 

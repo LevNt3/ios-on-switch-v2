@@ -53,4 +53,118 @@ TEST(SwitchJoyConRxRing, AChannelThatLappedTheTakesIsAnOverrun)
     EXPECT_TRUE(switch_joycon_rx_ring_take(kWords, 500, 600 * 4, 1, 500).overrun);
 }
 
+struct FakeDmaChannel {
+    struct Step {
+        uint32_t gen;
+        uint32_t interrupts;
+        uint32_t moved;
+        bool endPending;
+    };
+
+    const Step *steps;
+    unsigned count;
+    mutable unsigned idx = 0;
+    mutable bool advanceOnInterrupts = false;
+    mutable unsigned irqReads = 0;
+    mutable unsigned movedReads = 0;
+
+    const Step &cur() const
+    {
+        return steps[idx < count ? idx : count - 1];
+    }
+
+    static uint32_t readGen(const void *ctx)
+    {
+        return static_cast<const FakeDmaChannel *>(ctx)->cur().gen;
+    }
+
+    static uint32_t readInterrupts(const void *ctx)
+    {
+        const auto *ch = static_cast<const FakeDmaChannel *>(ctx);
+        const uint32_t v = ch->cur().interrupts;
+        ++ch->irqReads;
+        if (ch->advanceOnInterrupts && ch->idx + 1 < ch->count)
+            ++ch->idx;
+        return v;
+    }
+
+    static uint32_t readMoved(const void *ctx, bool *endPending)
+    {
+        const auto *ch = static_cast<const FakeDmaChannel *>(ctx);
+        const Step &s = ch->cur();
+        if (endPending)
+            *endPending = s.endPending;
+        const uint32_t v = s.moved;
+        ++ch->movedReads;
+        if (!ch->advanceOnInterrupts && ch->idx + 1 < ch->count)
+            ++ch->idx;
+        return v;
+    }
+};
+
+TEST(SwitchJoyConRxRing, SnapshotRetriesCrossCpuWrapWithoutPhantomOverrun)
+{
+    // Race: CPU2 reads pre-wrap moved=4092*4 (irq0=0), then CPU0 takes wrap IRQ (irq1=1, moved=12*4).
+    // Naive take(4096, 4070, 4092*4, 1, 4070) falsely reports overrun=true; snapshot must retry and succeed.
+    EXPECT_TRUE(switch_joycon_rx_ring_take(kWords, 4070, 4092 * 4, 1, 4070).overrun);
+
+    const FakeDmaChannel::Step steps[] = {
+        {7, 0, 4092 * 4, false},  // attempt 0: pre-wrap moved, then CPU0 wraps before irq1
+        {7, 1, 12 * 4, false},    // attempt 1: stable post-wrap state
+    };
+    FakeDmaChannel ch = {steps, 2};
+    const switch_joycon_rx_snapshot snap =
+        switch_joycon_rx_ring_snapshot(kWords, 4070, 4070, 0, 7, &ch, &FakeDmaChannel::readGen,
+                                       &FakeDmaChannel::readInterrupts, &FakeDmaChannel::readMoved);
+    EXPECT_TRUE(snap.valid);
+    EXPECT_FALSE(snap.take.overrun);
+    EXPECT_EQ(snap.take.from, 4070u);
+    EXPECT_EQ(snap.take.count, 38u);  // 26 to end + 12 from start
+    EXPECT_EQ(snap.laps, 1u);
+}
+
+TEST(SwitchJoyConRxRing, SnapshotRetriesWrapBetweenWordTransferAndEoc)
+{
+    // Race: WORD_TRANSFER read pre-wrap (4094*4) right before hardware wrapped and latched STATUS_ISE_EOC=true.
+    // Re-read sees moved2=4*4 < 4094*4 and retries into the stable post-wrap state.
+    const FakeDmaChannel::Step steps[] = {
+        {3, 0, 4094 * 4, true},  // torn: pre-wrap moved with EOC already latched
+        {3, 0, 4 * 4, true},     // moved2 < moved -> triggers retry
+        {3, 0, 4 * 4, true},     // attempt 1: post-wrap moved + EOC pending
+        {3, 0, 4 * 4, true},     // moved2 == moved -> stable
+    };
+    FakeDmaChannel ch = {steps, 4};
+    const switch_joycon_rx_snapshot snap =
+        switch_joycon_rx_ring_snapshot(kWords, 4070, 4070, 0, 3, &ch, &FakeDmaChannel::readGen,
+                                       &FakeDmaChannel::readInterrupts, &FakeDmaChannel::readMoved);
+    EXPECT_TRUE(snap.valid);
+    EXPECT_FALSE(snap.take.overrun);
+    EXPECT_EQ(snap.take.count, 30u);  // 26 to end + 4 from start
+    EXPECT_EQ(snap.laps, 1u);
+}
+
+TEST(SwitchJoyConRxRing, SnapshotAbortsOnGenerationChangeAndStillDetectsTrueOverrun)
+{
+    const FakeDmaChannel::Step genMoved[] = {
+        {5, 0, 100 * 4, false},
+        {6, 0, 0, false},
+    };
+    FakeDmaChannel stopped = {genMoved, 2};
+    const switch_joycon_rx_snapshot invalid =
+        switch_joycon_rx_ring_snapshot(kWords, 50, 50, 0, 5, &stopped, &FakeDmaChannel::readGen,
+                                       &FakeDmaChannel::readInterrupts, &FakeDmaChannel::readMoved);
+    EXPECT_FALSE(invalid.valid);
+
+    // Genuine +1 ring overrun with stable generation and interrupts.
+    const FakeDmaChannel::Step lapped[] = {
+        {9, 1, 600 * 4, false},
+    };
+    FakeDmaChannel overrun = {lapped, 1};
+    const switch_joycon_rx_snapshot snap =
+        switch_joycon_rx_ring_snapshot(kWords, 500, 500, 0, 9, &overrun, &FakeDmaChannel::readGen,
+                                       &FakeDmaChannel::readInterrupts, &FakeDmaChannel::readMoved);
+    EXPECT_TRUE(snap.valid);
+    EXPECT_TRUE(snap.take.overrun);
+}
+
 }  // namespace

@@ -292,23 +292,25 @@ pub fn f16_binary(
     a: Value,
     b: Value,
 ) -> BResult<Value> {
-    f16_binary_inner(fb, op, lanes, a, b, false)
+    f16_binary_inner(fb, op, lanes, Contraction::Forbidden, a, b, false)
 }
 
 pub fn sm53_binary(
     fb: &mut FunctionBuilder<'_>,
     op: AirBin,
     lanes: u8,
+    contract: Contraction,
     a: Value,
     b: Value,
 ) -> BResult<Value> {
-    f16_binary_inner(fb, op, lanes, a, b, true)
+    f16_binary_inner(fb, op, lanes, contract, a, b, true)
 }
 
 fn f16_binary_inner(
     fb: &mut FunctionBuilder<'_>,
     op: AirBin,
     lanes: u8,
+    contract: Contraction,
     a: Value,
     b: Value,
     native_product: bool,
@@ -324,9 +326,9 @@ fn f16_binary_inner(
     let x = fb.convert(ConvOp::FConvert, a, h)?;
     let y = fb.convert(ConvOp::FConvert, b, h)?;
     let r = match op {
-        AirBin::FAdd => fb.binary_no_contraction(BinOp::FAdd, x, y)?,
-        AirBin::FSub => fb.binary_no_contraction(BinOp::FSub, x, y)?,
-        AirBin::FMul if native_product => fb.binary_no_contraction(BinOp::FMul, x, y)?,
+        AirBin::FAdd => fb.binary_with(BinOp::FAdd, x, y, contract)?,
+        AirBin::FSub => fb.binary_with(BinOp::FSub, x, y, contract)?,
+        AirBin::FMul if native_product => fb.binary_with(BinOp::FMul, x, y, contract)?,
         AirBin::FMul => {
             let e = fb.module().ty(Type::Float { width: 16 })?;
             let s = fb.module().constant(Constant::Scalar {
@@ -450,6 +452,29 @@ pub fn float_compare(
         P::Une => BinOp::FUnordNotEqual,
     };
     fb.binary(o, a, b)
+}
+
+/// Native SM53 `fcmp` on `half` operands held in `f32`: narrows to `f16` so adjacent `f16` ops
+/// cancel their convert pairs and NAK emits `HSETP2` directly.
+pub fn sm53_float_compare(
+    fb: &mut FunctionBuilder<'_>,
+    pred: FloatPredicate,
+    f: Form,
+    a: Value,
+    b: Value,
+) -> BResult<Value> {
+    use FloatPredicate as P;
+    if matches!(pred, P::False | P::True) {
+        return float_compare(fb, pred, f, a, b);
+    }
+    let e = fb.module().ty(Type::Float { width: 16 })?;
+    let h = match f.lanes {
+        1 => e,
+        len => fb.module().ty(Type::Vector { elem: e, len })?,
+    };
+    let x = fb.convert(ConvOp::FConvert, a, h)?;
+    let y = fb.convert(ConvOp::FConvert, b, h)?;
+    float_compare(fb, pred, f, x, y)
 }
 
 /// A numeric cast (LLVM `trunc` .. `sitofp`) of `x` from form `from` to form `to`.

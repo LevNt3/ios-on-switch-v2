@@ -23,12 +23,7 @@ struct JobVisibilityPathTest: GPUPathTest {
     func exercise(_ gpu: GPU, _: TestContext, _ metrics: inout Metrics) async throws -> [String] {
         let target = try gpu.texture(.rgba8Unorm, 64, 64)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, target, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
         }
         let want = Array([UInt8]([51, 102, 153, 255]).repeated(64 * 64))
         let shared = Self.wrong(try await gpu.read(target, bytesPerPixel: 4), want)
@@ -127,11 +122,7 @@ struct ControlReservePathTest: GPUPathTest {
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm)
         var want = [UInt8](repeating: 0, count: width * height * 4)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(pipeline)
             var payload = [Float](repeating: 0, count: Self.bytesPerDraw / 4)
             for y in 0 ..< height {
@@ -141,10 +132,8 @@ struct ControlReservePathTest: GPUPathTest {
                     payload[1] = Float(255 - value) / 255
                     payload[2] = Float(y) / 255
                     payload[3] = 1
-                    var corners = GPU.pixelQuad(x, y, x + 1, y + 1, width: width, height: height)
-                    encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                     encoder.setFragmentBytes(&payload, length: Self.bytesPerDraw, index: 0)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(encoder, corners: GPU.pixelQuad(x, y, x + 1, y + 1, width: width, height: height))
                     let at = (y * width + x) * 4
                     want[at ..< (at + 4)] = [value, 255 - value, UInt8(y), 255]
                 }
@@ -554,16 +543,9 @@ struct ResourceReadyPathTest: GPUPathTest {
     let counters: [String] = []
 
     func exercise(_ gpu: GPU, _: TestContext, _ metrics: inout Metrics) async throws -> [String] {
-        let width = 64, height = 64, rowBytes = 256
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: width, .height: height, .bytesPerElement: 4, .bytesPerRow: rowBytes,
-            .allocSize: rowBytes * height, .pixelFormat: 0x4247_5241,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface creation failed") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
+        let width = 64, height = 64
+        let surface = try GPU.makeBGRA8Surface(width: width, height: height)
+        let descriptor = MTLTextureDescriptor.texture2D(.bgra8Unorm, width, height, usage: [.renderTarget, .shaderRead])
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture over the IOSurface")
         }
@@ -571,12 +553,7 @@ struct ResourceReadyPathTest: GPUPathTest {
         let pathsBefore = GPUPaths.read(connection)
         guard surface.lock(options: [], seed: nil) == 0 else { throw TestFailure("IOSurfaceLock failed") }
         let render = try gpu.commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, texture, clear: MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1))
         }
         try await Task.sleep(nanoseconds: 100_000_000)
         let heldBack = render.status != .completed && render.status != .error
@@ -593,7 +570,7 @@ struct ResourceReadyPathTest: GPUPathTest {
         }
         var wrong = 0
         for y in 0 ..< height {
-            let row = UnsafeRawBufferPointer(start: surface.baseAddress + y * rowBytes, count: width * 4)
+            let row = UnsafeRawBufferPointer(start: surface.baseAddress + y * surface.bytesPerRow, count: width * 4)
             for x in 0 ..< width where Array(row[(x * 4) ..< (x * 4 + 4)]) != [0, 255, 0, 255] { wrong += 1 }
         }
         surface.unlock(options: .readOnly, seed: nil)

@@ -88,6 +88,7 @@
                              double(d.lodMaxClamp), (int)d.normalizedCoordinates);
         return nil;
     }
+    r->_plainSampler = !r->_raw.desc.border && !r->_raw.desc.cubic;
     return (id<MTLSamplerState>)r;
 }
 
@@ -153,10 +154,13 @@ static void makeRecord(SwitchMetalPipeline *p, MTLRenderPipelineDescriptor *d)
 
 // What the archives a render creation lists answer for the state of key hash `keyHash` (TegraGM20BMetalBinaryArchive.mm), Metal's
 // error where they miss it
-static gm20b::ArchiveAnswer renderArchiveAnswer(MTLRenderPipelineDescriptor *d, MTLPipelineOption o, uint64_t keyHash,
-                                                NSError **error)
+static gm20b::ArchiveAnswer renderArchiveAnswer(MTLRenderPipelineDescriptor *d, MTLPipelineOption o, NSError **error)
 {
-    const gm20b::ArchiveAnswer answer = gm20bArchiveAnswer(d.binaryArchives, o, keyHash);
+    if (!(o & MTLPipelineOptionFailOnBinaryArchiveMiss) || !d.binaryArchives.count)
+        return gm20b::ArchiveAnswer::NotAsked;
+    const std::string key = gm20bArchivePipelineKey(d);
+    const gm20b::ArchiveAnswer answer =
+        gm20bArchiveAnswer(d.binaryArchives, o, gm20b::Pack::fnv(key.data(), key.size()));
     if (answer == gm20b::ArchiveAnswer::Missed && error)
         *error = gm20bArchiveMissError((d.fragmentFunction ?: d.vertexFunction).name, "render");
     return answer;
@@ -173,33 +177,52 @@ bool gm20bRenderArchiveMissed(MTLRenderPipelineDescriptor *d, MTLPipelineOption 
 {
     if (!ownFunctions(d))
         return false;
-    const std::string key = metal_pipeline_key(d).UTF8String;
-    return renderArchiveAnswer(d, o, gm20b::Pack::fnv(key.data(), key.size()), error) == gm20b::ArchiveAnswer::Missed;
+    return renderArchiveAnswer(d, o, error) == gm20b::ArchiveAnswer::Missed;
 }
+
+std::atomic<bool> gGm20bAnyCaTransform{false};
 
 SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipelineDescriptor *d, MTLPipelineOption o,
                                         NSError **error)
 {
-    if (const char *why = gm20bUnsupportedRenderState(d))
+    static Class kFuncClass = [SwitchMetalFunction class];
+    SwitchMetalRenderPipelinePod pod;
+    const bool hasPod = gm20bReadRenderPipelinePod(d, 0, pod);
+    __unsafe_unretained id<MTLFunction> rawVf = hasPod ? pod.vertexFunction : d.vertexFunction;
+    __unsafe_unretained id<MTLFunction> rawFf = hasPod ? pod.fragmentFunction : d.fragmentFunction;
+    SwitchMetalFunction *vf = gm20bIsClass(rawVf, kFuncClass) ? (SwitchMetalFunction *)rawVf : nil;
+    SwitchMetalFunction *ff = gm20bIsClass(rawFf, kFuncClass) ? (SwitchMetalFunction *)rawFf : nil;
+    if (hasPod && vf && vf->_patchType)
+        gm20bReadRenderPipelinePod(d, vf->_patchType, pod);
+
+    const char *why = nullptr;
+    if (hasPod) {
+        const uint64_t patchType = vf ? vf->_patchType : (rawVf ? rawVf.patchType : 0);
+        why = gm20bUnsupportedRenderState(patchType, pod.maxTessellationFactor, pod.fields.amplification);
+    } else {
+        why = gm20bUnsupportedRenderState(d);
+    }
+    if (why)
         return gm20bRefuseUnsupported(why, error);
+
     SwitchMetalPipeline *p = [SwitchMetalPipeline new];
     p->_device = device;
-    p.label = d.label;
-    SWITCH_METAL_DIAGNOSTIC(p->_caCatchAll = gm20b::caCatchAll(d.label.UTF8String));
-    p->_alphaControl = gm20b::alphaControl(d.alphaToCoverageEnabled, d.alphaToOneEnabled);
-    SwitchMetalFunction *vf = [(id)d.vertexFunction isKindOfClass:[SwitchMetalFunction class]]
-                                  ? (SwitchMetalFunction *)d.vertexFunction
-                                  : nil;
-    SwitchMetalFunction *ff = [(id)d.fragmentFunction isKindOfClass:[SwitchMetalFunction class]]
-                                  ? (SwitchMetalFunction *)d.fragmentFunction
-                                  : nil;
+    __unsafe_unretained NSString *label = hasPod ? pod.label : d.label;
+    if (label)
+        p.label = label;
+    SWITCH_METAL_STAT(p->_caCatchAll = gm20b::caCatchAll(label.UTF8String));
+    p->_alphaControl = hasPod ? gm20b::alphaControl(pod.fields.alphaToCoverage != 0, pod.alphaToOne)
+                              : gm20b::alphaControl(d.alphaToCoverageEnabled, d.alphaToOneEnabled);
+    p->_backdropKind =
+        ff ? gm20b::classifyBackdropShader(libraryName(ff).c_str()) : gm20b::BackdropPassKind::None;
     // a state linking functions is packed under them too (its key names each), where they are framework libraries' as well
     SWITCH_METAL_CREATION_STAMP(keyBegan);
-    p->_completable = ownFunctions(d);
+    p->_completable = vf != nil && (!rawFf || ff != nil);
     p->_packable = p->_completable && !vf->_framework.empty() && (!ff || vf->_framework == ff->_framework) &&
                    metal_linked_packable(d);
     // A state the pack holds is found by its fast key; the text of its key is made only for a state the pack lacks
-    const uint64_t fast = p->_completable ? gm20bKeepKey(p, d, vf, ff) : 0;
+    const uint64_t fast =
+        p->_completable ? (hasPod ? gm20bKeepKeyPod(p, pod, vf, ff) : gm20bKeepKey(p, d, vf, ff)) : 0;
     const gm20b::PackRun held = p->_packable ? gRM->raw->pack().fastRun(fast) : gm20b::PackRun();
     uint64_t keyHash = held.records ? held.first->keyHash : 0;
     if (!keyHash) {
@@ -210,8 +233,9 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
     gm20b::CacheKey own;
     bool lookedUp = p->_packable;
     if (p->_packable) {
-        p->_caTransform =
-            vf->_framework == "QuartzCore" && [vf.name hasPrefix:@"fixed_vert_"] && [vf.name hasSuffix:@"_spc"];
+        p->_caTransform = vf->_framework == "QuartzCore" && gm20b::isCaTransformVertex(libraryName(vf));
+        if (p->_caTransform)
+            gGm20bAnyCaTransform.store(true, std::memory_order_relaxed);
     } else if (p->_completable && gm20b::renderCacheKey(d, gm20bStateKey(p), true, 0, own, gm20bFunctionSource)) {
         packKey = gm20b::Pack::fnv(own.key.data(), own.key.size());  // another library's: under its functions' AIR too
         lookedUp = true;
@@ -231,6 +255,15 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
             SWITCH_METAL_CREATION_SPAN(placeTicks);
             p->_raw = held.records ? gRM->raw->pipeline(held, keyHash, gm20b::PackForm::Default, p->_caTransform)
                                    : gRM->raw->pipeline(packKey, gm20b::PackForm::Default, p->_caTransform);
+            // the encoder draws the state by _caTransform, so a record placed by the linker's other reading is not its
+            if (p->_packable && p->_raw && p->_raw->caTransform != p->_caTransform) {
+                os_log_error(gm20bLog(),
+                             "SwitchMetal: pack state %016llx was placed with%{public}s Core Animation's transform and "
+                             "its functions say otherwise: placed again by them",
+                             (unsigned long long)keyHash, p->_raw->caTransform ? "" : "out");
+                p->_raw = gRM->raw->pipelineOfTransform(held.records ? held : gRM->raw->pack().run(packKey), keyHash,
+                                                        p->_caTransform);
+            }
         }
 #if SWITCH_METAL_DIAGNOSTICS
         markProbes(p->_raw, d.label);
@@ -254,7 +287,7 @@ SwitchMetalPipeline *gm20bPipelineShell(SwitchMetalDevice *device, MTLRenderPipe
     // GPUs; any other state is answered by the archives the creation lists alone, as Metal answers it
     const bool deviceArchive = p->_packable && p->_raw;
     const gm20b::ArchiveAnswer answer =
-        p->_completable && !deviceArchive ? renderArchiveAnswer(d, o, keyHash, error) : gm20b::ArchiveAnswer::NotAsked;
+        p->_completable && !deviceArchive ? renderArchiveAnswer(d, o, error) : gm20b::ArchiveAnswer::NotAsked;
     if (answer == gm20b::ArchiveAnswer::Missed)
         return nil;
     return p;

@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <objc/message.h>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -110,6 +111,147 @@ TEST(GM20BFacadeCompressedMove, ASingleChannelWordTargetTakesItsTexelSizesKind)
         td.storageMode = MTLStorageModePrivate;
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         EXPECT_EQ(privateCompressedKind(td), gm20b::kCompKindC32) << format;
+    }
+}
+
+TEST(GM20BFacadeCompressedMove, PixelFormatViewAndUnknownWritableTargetsCompress)
+{
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    }
+    ASSERT_TRUE(opened().device != nil);
+    auto makeDesc = [](MTLPixelFormat format, MTLTextureUsage usage) {
+        MTLTextureDescriptor *td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:200 height:120 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = usage;
+        return td;
+    };
+    EXPECT_EQ(privateCompressedKind(
+                  makeDesc(MTLPixelFormatBGRA8Unorm, MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)),
+              gm20b::kCompKindC32);
+    EXPECT_EQ(privateCompressedKind(makeDesc(MTLPixelFormatRGBA16Float, MTLTextureUsageRenderTarget |
+                                                                            MTLTextureUsageShaderRead |
+                                                                            MTLTextureUsagePixelFormatView)),
+              gm20b::kCompKindC64);
+    EXPECT_EQ(privateCompressedKind(
+                  makeDesc(MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView)),
+              gm20b::kCompKindC32);
+    EXPECT_EQ(privateCompressedKind(makeDesc(MTLPixelFormatBGRA8Unorm, MTLTextureUsageUnknown)), gm20b::kCompKindC32);
+    EXPECT_EQ(privateCompressedKind(
+                  makeDesc(MTLPixelFormatDepth32Float, MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)),
+              gm20b::kCompKindZF32);
+    EXPECT_EQ(privateCompressedKind(makeDesc(MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderRead)), 0u);
+    EXPECT_EQ(privateCompressedKind(
+                  makeDesc(MTLPixelFormatBGRA8Unorm, MTLTextureUsageRenderTarget | MTLTextureUsageShaderAtomic)),
+              0u);
+}
+
+TEST(GM20BFacadeCompressedMove, AutomaticPrivateHeapCompressesWritableTargetsAndRespectsBudget)
+{
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    }
+    ASSERT_TRUE(opened().device != nil);
+    @autoreleasepool {
+        id<MTLDevice> dev = opened().device;
+        constexpr uint64_t kHeapSize = 1u << 20;
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypeAutomatic;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.size = kHeapSize;
+        id<MTLHeap> priv = [dev newHeapWithDescriptor:hd];
+        ASSERT_NE(priv, nil);
+        ASSERT_EQ(harness::compressionSettled(dev), 1);
+
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:256
+                                                                                    height:256
+                                                                                 mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        const MTLSizeAndAlign need = [dev heapTextureSizeAndAlignWithDescriptor:d];
+        ASSERT_GT(need.size, 0u);
+
+        id<MTLTexture> t0 = [priv newTextureWithDescriptor:d];
+        id<MTLTexture> t1 = [priv newTextureWithDescriptor:d];
+        ASSERT_NE(t0, nil);
+        ASSERT_NE(t1, nil);
+        EXPECT_TRUE([facts(dev, t0) containsString:@"comptags=1"]) << facts(dev, t0).UTF8String;
+        EXPECT_TRUE([facts(dev, t1) containsString:@"comptags=1"]) << facts(dev, t1).UTF8String;
+        EXPECT_EQ(priv.usedSize, 2 * need.size);
+        EXPECT_LE([priv maxAvailableSizeWithAlignment:4096], kHeapSize - 2 * need.size);
+
+        id<MTLBuffer> buf = [priv newBufferWithLength:kHeapSize - 2 * need.size options:MTLResourceStorageModePrivate];
+        ASSERT_NE(buf, nil);
+        EXPECT_EQ(priv.usedSize, kHeapSize);
+        EXPECT_EQ([priv newTextureWithDescriptor:d], nil);
+        EXPECT_EQ([priv newBufferWithLength:4096 options:MTLResourceStorageModePrivate], nil);
+
+        [t0 makeAliasable];
+        EXPECT_EQ(priv.usedSize, kHeapSize - need.size);
+
+        MTLHeapDescriptor *pd = [MTLHeapDescriptor new];
+        pd.type = MTLHeapTypePlacement;
+        pd.storageMode = MTLStorageModePrivate;
+        pd.size = kHeapSize;
+        id<MTLHeap> placedHeap = [dev newHeapWithDescriptor:pd];
+        ASSERT_NE(placedHeap, nil);
+        id<MTLTexture> pt = [placedHeap newTextureWithDescriptor:d offset:0];
+        ASSERT_NE(pt, nil);
+        EXPECT_TRUE([facts(dev, pt) containsString:@"comptags=0"]) << facts(dev, pt).UTF8String;
+    }
+}
+
+// A heap's 4x target made while gpu.perf.nvn's cbr probe is on takes the probe's kind once memory of it is made, and
+// one of the same shape made before or after does not: the recipe a thread keeps of a shape is that of the probe's
+// state too
+TEST(GM20BFacadeCompressedMove, AHeapsTextureOfAShapeAskedBeforeFollowsTheCbrProbe)
+{
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    }
+    ASSERT_TRUE(opened().device != nil);
+    @autoreleasepool {
+        id<MTLDevice> dev = opened().device;
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypeAutomatic;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.size = 8u << 20;
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+        ASSERT_NE(heap, nil);
+        ASSERT_EQ(harness::compressionSettled(dev), 1);
+
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:64
+                                                                                    height:64
+                                                                                 mipmapped:NO];
+        d.textureType = MTLTextureType2DMultisample;
+        d.sampleCount = 4;
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget;
+        const auto probe = [&](bool on) {
+            (void)((NSString * (*)(id, SEL, id)) objc_msgSend)((id)dev, sel_registerName("switchMetalProbeMs4Cbr:"),
+                                                               @(on));
+        };
+        // the first of a kind asks for memory of it and is made plain; the next is made after that memory is
+        const auto made = [&]() -> std::string {
+            id<MTLTexture> asked = [heap newTextureWithDescriptor:d];
+            EXPECT_EQ(harness::compressionSettled(dev), 1);
+            id<MTLTexture> t = [heap newTextureWithDescriptor:d];
+            return asked && t ? std::string(facts(dev, t).UTF8String) : std::string("nil");
+        };
+        const std::string before = made();
+        probe(true);
+        const std::string during = made();
+        probe(false);
+        const std::string after = made();
+        EXPECT_NE(during.find("kind=0xe0 "), std::string::npos) << "C32_MS4_2CBR under the probe: " << during;
+        EXPECT_EQ(before.find("kind=0xe0 "), std::string::npos) << before;
+        EXPECT_EQ(after, before) << "the probe's kind outlived the probe";
     }
 }
 
@@ -260,6 +402,84 @@ TEST(GM20BFacadeCompressedMove, NothingAskedSettlesAtOnceOnTheCallersThread)
     });
     EXPECT_EQ(refused, nil);
     EXPECT_TRUE(ran) << "nothing was asked, yet the block did not run before the call returned";
+}
+
+TEST(GM20BFacadeCompressedMove, AutomaticPrivateHeapCompressedTextureMakeAliasableReusesSpanAndKeepsInFlightLease)
+{
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    }
+    ASSERT_TRUE(opened().device != nil);
+    id<MTLDevice> device = opened().device;
+    const bool prevUnknown = kernel_model::model.unknownUsesRefused;
+    kernel_model::model.unknownUsesRefused = true;
+
+    @autoreleasepool {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.storageMode = MTLStorageModePrivate;
+        hd.type = MTLHeapTypeAutomatic;
+        hd.size = 1u << 20;
+        id<MTLHeap> heap = [device newHeapWithDescriptor:hd];
+        ASSERT_NE(heap, nil);
+        ASSERT_EQ(harness::compressionSettled(device), 1);
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:256
+                                                                                     height:256
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        const MTLSizeAndAlign expected = [device heapTextureSizeAndAlignWithDescriptor:td];
+        ASSERT_GT(expected.size, 0u);
+
+        id<MTLTexture> t0 = [heap newTextureWithDescriptor:td];
+        ASSERT_NE(t0, nil);
+        ASSERT_TRUE(((SwitchMetalTexture *)t0)->_raw.comptags) << "automatic private heap allocates compressed texture";
+        ASSERT_FALSE(((SwitchMetalTexture *)t0)->_raw.arena);
+        EXPECT_EQ(heap.usedSize, expected.size);
+        const uint64_t va0 = ((SwitchMetalTexture *)t0)->_raw.va;
+
+        id<MTLTexture> view = [t0 newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+        ASSERT_NE(view, nil);
+        id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = view;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+
+        [t0 makeAliasable];
+        [t0 makeAliasable];
+        EXPECT_TRUE(t0.isAliasable);
+        EXPECT_EQ(heap.usedSize, 0u);
+        t0 = nil;
+
+        const uint64_t handlesBeforeReuse = kernel_model::model.nextHandle;
+        id<MTLTexture> t1 = [heap newTextureWithDescriptor:td];
+        ASSERT_NE(t1, nil);
+        EXPECT_TRUE(((SwitchMetalTexture *)t1)->_raw.comptags);
+        EXPECT_EQ(((SwitchMetalTexture *)t1)->_raw.va, va0) << "reuses aliased CompSpan";
+        EXPECT_EQ(heap.usedSize, expected.size);
+        EXPECT_EQ(kernel_model::model.nextHandle, handlesBeforeReuse) << "zero new BoAllocs on reuse";
+
+        std::vector<id<MTLTexture>> held{t1};
+        while (heap.usedSize + expected.size <= heap.size) {
+            id<MTLTexture> extra = [heap newTextureWithDescriptor:td];
+            ASSERT_NE(extra, nil);
+            held.push_back(extra);
+        }
+        EXPECT_EQ([heap newTextureWithDescriptor:td], nil);
+        [held.back() makeAliasable];
+        id<MTLTexture> fitsAgain = [heap newTextureWithDescriptor:td];
+        EXPECT_NE(fitsAgain, nil);
+
+        [cb commit];
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    }
+
+    kernel_model::model.unknownUsesRefused = prevUnknown;
 }
 
 }  // namespace

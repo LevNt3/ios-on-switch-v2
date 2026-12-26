@@ -12,8 +12,6 @@
 #include "drivers/TegraGM20B/SwitchGpuSharedEvent.h"
 #include "drivers/TegraGM20B/SwitchGpuSharedEventNative.h"
 
-thread_call_t switch_event_call;
-
 namespace
 {
 struct NativeEvent final : OSObject {
@@ -60,9 +58,12 @@ Key key(const switch_gpu_backing_token &t)
 
 void pump()
 {
-	for (unsigned i = 0; switch_event_call && switch_event_call->pending.exchange(false); ++i) {
+	for (unsigned i = 0;; ++i) {
+		auto *call = switch_event_call.load(std::memory_order_acquire);
+		if (!call || !call->pending.exchange(false))
+			break;
 		ASSERT_LT(i, 10000u);
-		switch_event_call->fn(switch_event_call->arg, nullptr);
+		call->fn(call->arg, nullptr);
 	}
 }
 

@@ -7,12 +7,13 @@ screen (boot 15: correlation 1.000, Celosia's petals down the left edge, over th
 the Floating level is what the user sees of the time.
 """
 
-import plistlib
 import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+
+from tools.common import files
 
 STORE = 'Library/Application Support/PRBPosterExtensionDataStore'
 CONTAINERS = 'mobile/Containers/Data/Application'
@@ -171,11 +172,7 @@ def snapshots(data: Path) -> list[Snapshot]:
     return [s for s in found if s.info and s.composite.is_file()]
 
 
-def read_plist(path: Path) -> dict:
-    try:
-        return plistlib.loads(path.read_bytes())
-    except (OSError, plistlib.InvalidFileException, ValueError):
-        return {}
+read_plist = files.read_plist
 
 
 def drawn(grid: list[float]) -> bool:

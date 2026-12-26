@@ -197,6 +197,15 @@ TEST(SwitchIdleGovernor, FramesStopAndTheGuardLiftsAfterTheWindow)
     EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 40 * kMs, now - kMs), SWITCH_IDLE_C7);
 }
 
+TEST(SwitchIdleGovernor, AFrameStampAheadOfNowStillBlocksC7)
+{
+    const uint64_t now = 10'000 * kMs;
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 20 * kMs, now), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 20 * kMs, now + 10), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 20 * kMs, now + 500 * kMs), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose(1000 * kMs, now, now + 40 * kMs, now + 10), SWITCH_IDLE_C7);
+}
+
 TEST(SwitchIdleGovernor, TheWakeTimerLeadsTheDeadlineByTheLead)
 {
     for (const uint64_t lead : {SWITCH_IDLE_C7_WAKE_LATENCY, SWITCH_IDLE_C7_LEAD_MAX}) {
@@ -241,6 +250,17 @@ TEST(SwitchIdleGovernor, ADeadlineBeyondTheTimerWakesAtItsReach)
 {
     EXPECT_EQ(switch_idle_timer_ticks(0, 120'000 * kMs, kTmrMax), kTmrMax);
     EXPECT_EQ(switch_idle_timer_ticks(500, 400, kTmrMax), 1u);
+}
+
+TEST(SwitchIdleGovernor, FrameCoreStaysInWfiWhileGpuIsActiveThenResumesC7)
+{
+    const uint64_t now = 10'000 * kMs;
+    const uint64_t far = now + 200 * kMs;
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 1u, 0), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 0u, now - kMs), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 0u, now + 10), SWITCH_IDLE_WFI);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, true, 0u, now - SWITCH_IDLE_GPU_HOLD), SWITCH_IDLE_C7);
+    EXPECT_EQ(switch_idle_choose_core(1000 * kMs, now, far, 0, false, 1u, now), SWITCH_IDLE_C7);
 }
 
 TEST(SwitchIdleHooks, BothTreesIdleAndResumeThroughTheHooks)

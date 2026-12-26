@@ -20,7 +20,7 @@ struct TexelRowsTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await TexelRows.observe(gpu)
             metrics.set("texel_rows_made", r.made)
             guard r.made else { return [("no BGRA8 texel buffer over the surface", false)] }
@@ -48,7 +48,7 @@ struct XrStandInRefillTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for (same, key) in [(true, "xr_refill_same_encoder_off"), (false, "xr_refill_next_encoder_off")] {
                 do {

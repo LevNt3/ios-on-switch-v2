@@ -103,6 +103,8 @@
 #include <vfs/vfs_io_compression_stats.h>
 #endif /* CONFIG_IO_COMPRESSION_STATS */
 
+#include <switch/block_express.h>
+
 #if CONFIG_IOSCHED
 #include <vm/vm_pageout_xnu.h>
 #include <vm/vm_object_xnu.h>
@@ -902,6 +904,7 @@ spec_ioctl(struct vnop_ioctl_args *ap)
 		retval = (*bdevsw[major(dev)].d_ioctl)(dev, ap->a_command, ap->a_data, ap->a_fflag, p);
 		if (!retval && ap->a_command == DKIOCSETBLOCKSIZE) {
 			vp->v_specsize = *(uint32_t *)ap->a_data;
+			switch_block_express_set_blocksize((uint32_t)dev, vp->v_specsize);
 		}
 		break;
 
@@ -2806,6 +2809,10 @@ spec_strategy(struct vnop_strategy_args *ap)
 
 	typedef int strategy_fcn_ret_t(struct buf *bp);
 
+	if (switch_block_express_strategy((uint32_t)bdev, bp)) {
+		return 0;
+	}
+
 	strategy_ret = (*(strategy_fcn_ret_t*)bdevsw[major(bdev)].d_strategy)(bp);
 
 #pragma clang diagnostic pop
@@ -2941,6 +2948,7 @@ spec_close_internal(struct vnode *vp, dev_t dev, int flags, vfs_context_t ctx)
 
 		if (vcount(vp) == 0) {
 			error = bdevsw[major(dev)].d_close(dev, flags, S_IFBLK, p);
+			switch_block_express_reset_blocksize((uint32_t)dev);
 		}
 
 		devsw_unlock(dev, S_IFBLK);

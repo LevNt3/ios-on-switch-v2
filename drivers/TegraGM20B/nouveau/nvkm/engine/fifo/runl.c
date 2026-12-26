@@ -30,6 +30,8 @@
 #include <subdev/timer.h>
 #include <subdev/top.h>
 
+void tgm_sched_runl_unlocked(struct nvkm_device *, struct nvkm_runl *);
+
 static void
 nvkm_runl_rc_runl(struct nvkm_runl *runl)
 {
@@ -78,7 +80,7 @@ nvkm_runl_work(struct work_struct *work)
 	mutex_lock(&runl->mutex);
 	nvkm_runl_rc(runl);
 	mutex_unlock(&runl->mutex);
-
+	tgm_sched_runl_unlocked(runl->fifo->engine.subdev.device, runl);
 }
 
 struct nvkm_chan *

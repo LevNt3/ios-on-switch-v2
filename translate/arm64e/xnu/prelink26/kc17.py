@@ -19,8 +19,8 @@ def symtab(d, image, all_defined=True):
             out.setdefault(addr, set()).add(d[stroff + strx:e].decode(errors="replace"))
     return out
 
-def load():
-    d = open(PATH, "rb").read()
+def load(path=None):
+    d = open(path or paths.KERNELCACHE_17, "rb").read()
     k = macho(d); parent = k["segments"]
     names = symtab(d, k)                         # kernel: addr -> names
     kernel_names = dict(names)
@@ -49,6 +49,17 @@ def load():
                         seq.append((t, sorted(names.get(t, ()))))
         gots[bid] = seq
     return d, kernel_names, names, kexts, gots
+
+
+def extract_index(path=None):
+    _, kn17, _, _, gots17 = load(path)
+    imports17 = {bid: sorted({n for _, ns in seq for n in ns}) for bid, seq in sorted(gots17.items())}
+    alias_sets = {}
+    for ns in kn17.values():
+        for n in ns:
+            alias_sets.setdefault(n, set()).update(ns)
+    alias17 = {n: sorted(v) for n, v in sorted(alias_sets.items())}
+    return {"imports17": imports17, "alias17": alias17}
 
 if __name__ == "__main__":
     d, kn, names, kexts, gots = load()

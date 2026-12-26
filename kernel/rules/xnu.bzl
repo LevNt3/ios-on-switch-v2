@@ -39,7 +39,7 @@ _SOURCE_HEADERS = ("h", "hpp", "defs", "iig", "inc", "def", "modulemap")
 
 # Steps batched into one action per output directory (one input, one output each: cheap, and a batch's unchanged
 # outputs keep their digests, so dependents do not rerun).
-_BATCHED = ("copy", "unifdef", "unifdef_to")
+_BATCHED = ("unifdef", "unifdef_to")
 
 def _split(key):
     root, _, rest = key.partition("/")
@@ -127,8 +127,6 @@ def _xnu_pass_impl(ctx):
         below_cache[incdir] = found
         return found
 
-    tools = {"config": ctx.executable.config.path, "decomment": ctx.executable.decomment.path}
-    tool_inputs = [ctx.executable.decomment, ctx.executable.config, ctx.file._xcode_identity]
     py = ctx.toolchains[PY_TOOLCHAIN].py3_runtime
     base_sources = {}
     for name in ("availability", "libplatform", "libdispatch"):
@@ -138,17 +136,42 @@ def _xnu_pass_impl(ctx):
 
     batches = {}
     singles = []
+    iig_seen = {}
     for step in table:
         kind = step["kind"]
         if kind == "symlink":
             ctx.actions.symlink(output = outputs[step["out"]], target_path = step["target"])
+        elif kind == "copy":
+            ctx.actions.symlink(output = outputs[step["out"]], target_file = lookup(step["src"]))
+        elif kind == "write":
+            ctx.actions.write(output = outputs[step["out"]], content = step["content"])
+        elif kind == "iig":
+            dedup_key = (
+                step["src"],
+                tuple(step["argv"]),
+                tuple(step["deps"]),
+                tuple(step["incdirs"]),
+                tuple(sorted(step.get("env", {}).items())),
+                step.get("wrapped", ""),
+                tuple([k.rpartition("/")[2] for k in step["outs"]]),
+            )
+            if dedup_key in iig_seen:
+                for src_k, dst_k in zip(iig_seen[dedup_key], step["outs"]):
+                    ctx.actions.symlink(output = outputs[dst_k], target_file = outputs[src_k])
+            else:
+                iig_seen[dedup_key] = step["outs"]
+                singles.append(step)
         elif kind in _BATCHED:
             batches.setdefault((kind, _dirname(step["out"])), []).append(step)
         else:
             singles.append(step)
 
-    actions = [(kind, steps) for (kind, _), steps in sorted(batches.items())] + [(s["kind"], [s]) for s in singles]
-    for index, (kind, steps) in enumerate(actions):
+    actions = [(batch_dir, kind, steps) for (kind, batch_dir), steps in sorted(batches.items())] + [
+        (s.get("out") or s["outs"][0], s["kind"], [s])
+        for s in singles
+    ]
+    seen_slugs = {}
+    for raw_key, kind, steps in actions:
         inputs, outs = [], []
         pruned = []
         for step in steps:
@@ -170,11 +193,26 @@ def _xnu_pass_impl(ctx):
                     inputs += getattr(ctx.files, name)
         own = {o.path: True for o in outs}
         pruned = [f for f in depset(pruned).to_list() if f.path not in own]
-        spec = ctx.actions.declare_file("steps/{}/{}-{}.json".format(ctx.label.name, index, kind))
-        data = {"base_sources": base_sources, "roots": roots, "steps": steps, "tools": tools}
+        needs_xcode = kind != "ignorelist"
+        step_tools = {}
+        step_tool_inputs = [ctx.file._xcode_identity] if needs_xcode else []
+        if kind == "unifdef":
+            step_tools["decomment"] = ctx.executable.decomment.path
+            step_tool_inputs.append(ctx.executable.decomment)
+        elif kind == "script" and any([s["tool"].endswith("/doconf") for s in steps]):
+            step_tools["config"] = ctx.executable.config.path
+            step_tool_inputs.append(ctx.executable.config)
+        step_roots = roots if needs_xcode else {k: v for k, v in roots.items() if k != "x"}
+        slug = raw_key.replace("/", "_").replace(".", "_")
+        slug_key = (kind, slug)
+        if slug_key in seen_slugs:
+            slug = "{}_{}".format(slug, ("00000000" + ("%x" % (hash(raw_key) & 0xffffffff)))[-8:])
+        seen_slugs[(kind, slug)] = True
+        spec = ctx.actions.declare_file("steps/{}/{}/{}.json".format(ctx.label.name, kind, slug))
+        data = {"base_sources": base_sources if kind == "base" else {}, "roots": step_roots, "steps": steps, "tools": step_tools}
         unused = None
         if kind in ("mig", "iig"):
-            unused = ctx.actions.declare_file("steps/{}/{}-{}.unused".format(ctx.label.name, index, kind))
+            unused = ctx.actions.declare_file("steps/{}/{}/{}.unused".format(ctx.label.name, kind, slug))
             data["unused"] = unused.path
         ctx.actions.write(spec, json.encode(data))
         args = ctx.actions.args()
@@ -190,12 +228,12 @@ def _xnu_pass_impl(ctx):
         ctx.actions.run(
             executable = py.interpreter,
             arguments = arguments,
-            inputs = depset([spec, ctx.file._ops] + inputs + pruned + tool_inputs, transitive = [py.files]),
+            inputs = depset([spec, ctx.file._ops] + inputs + pruned + step_tool_inputs, transitive = [py.files]),
             outputs = outs + ([unused] if unused else []),
             unused_inputs_list = unused,
             mnemonic = "Xnu" + kind.capitalize().replace("_", ""),
             progress_message = "XNU {} {}".format(kind, outs[0].short_path if len(outs) == 1 else _dirname(outs[0].short_path)),
-            execution_requirements = XCODE_EXECUTION,
+            execution_requirements = XCODE_EXECUTION if needs_xcode else {},
         )
 
     files = {}
@@ -422,30 +460,16 @@ xnu_tree = rule(
     },
 )
 
-# --- Files out of one directory -----------------------------------------------------------------------------------
-def _xnu_extract_impl(ctx):
-    tree = ctx.file.src
-    outs = [ctx.actions.declare_file(ctx.attr.out_dir + "/" + f) for f in ctx.attr.files]
-    ctx.actions.run_shell(
-        inputs = [tree],
-        outputs = outs,
-        arguments = [tree.path] + [o.path for o in outs] + ["--"] + ctx.attr.files,
-        command = """set -e
-src=$1; shift
-outs=""; while [ "$1" != "--" ]; do outs="$outs $1"; shift; done; shift
-for o in $outs; do /bin/cp "$src/$1" "$o"; shift; done
-""",
-        mnemonic = "XnuExtract",
-        progress_message = "Taking {} file(s) out of {}".format(len(outs), ctx.attr.src.label),
-    )
-    return [DefaultInfo(files = depset(outs))]
+def _xnu_symlink_file_impl(ctx):
+    out = ctx.actions.declare_file(ctx.attr.out)
+    ctx.actions.symlink(output = out, target_file = ctx.file.src)
+    return [DefaultInfo(files = depset([out]))]
 
-xnu_extract = rule(
-    implementation = _xnu_extract_impl,
-    doc = "Files of a tree artifact (a tool's output directory) as files of their own, below out_dir.",
+xnu_symlink_file = rule(
+    implementation = _xnu_symlink_file_impl,
+    doc = "Places one file at out below this package's output directory via a zero-spawn symlink.",
     attrs = {
-        "files": attr.string_list(mandatory = True),
-        "out_dir": attr.string(mandatory = True),
+        "out": attr.string(mandatory = True),
         "src": attr.label(mandatory = True, allow_single_file = True),
     },
 )

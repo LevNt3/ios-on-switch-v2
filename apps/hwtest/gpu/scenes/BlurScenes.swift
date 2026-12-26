@@ -74,11 +74,18 @@ struct CoreImageBlurScene: GPUScene {
         ] {
             let blurred = input.clampedToExtent().applyingGaussianBlur(sigma: radius).cropped(to: input.extent)
             var out = [UInt8](repeating: 0, count: size * size * 4)
-            let start = CFAbsoluteTimeGetCurrent()
+            let coldStart = CFAbsoluteTimeGetCurrent()
             context.render(
                 blurred, toBitmap: &out, rowBytes: size * 4, bounds: input.extent, format: .RGBA8, colorSpace: nil
             )
-            result.metrics.set("ms_radius\(Int(radius))", (CFAbsoluteTimeGetCurrent() - start) * 1000, digits: 2)
+            result.metrics.set(
+                "cold_ms_radius\(Int(radius))", (CFAbsoluteTimeGetCurrent() - coldStart) * 1000, digits: 2
+            )
+            let warmStart = CFAbsoluteTimeGetCurrent()
+            context.render(
+                blurred, toBitmap: &out, rowBytes: size * 4, bounds: input.extent, format: .RGBA8, colorSpace: nil
+            )
+            result.metrics.set("ms_radius\(Int(radius))", (CFAbsoluteTimeGetCurrent() - warmStart) * 1000, digits: 2)
             let want = TexelFormat.rgba8Unorm.quantized(Gaussian.blur(image, sigma: radius))
             result.compare(
                 "radius \(radius)", TexelFormat.rgba8Unorm.raster(out, width: size, height: size), want,

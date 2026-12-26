@@ -119,6 +119,7 @@ private:
             {
                 std::lock_guard<std::mutex> l(kernel_model::callLock);
                 job = model.jobs[at];
+                model.signalsCompleted(job);
             }
             size_t noPrefetch = 0;
             for (const TegraGM20BAbiPush &push : job.pushes) {

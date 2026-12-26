@@ -143,6 +143,15 @@ inline const char *resolveState(uint32_t format, uint32_t samples)
     }
 }
 
+inline const char *resolveSrgbRopState(uint32_t format, uint32_t samples)
+{
+    if (samples != 4)
+        return nullptr;
+    return format == 71   ? "raw.resolve.resolve_rgba8_srgb_4x_rop_frag"
+           : format == 81 ? "raw.resolve.resolve_bgra8_srgb_4x_rop_frag"
+                          : nullptr;
+}
+
 // The pack's depth resolve state into a depth/stencil target of MTLPixelFormat `format` under MTLMultisampleDepthResolveFilter
 // `filter` (pack/resolve.metal: sample 0, the minimum, the maximum), keyed as resolveState's; null for none
 inline const char *depthResolveState(uint32_t format, uint32_t filter)

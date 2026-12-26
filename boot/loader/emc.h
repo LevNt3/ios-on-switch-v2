@@ -38,4 +38,6 @@ struct loader_emc_report {
 };
 
 void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report *report);
+void loader_emc_raise_up_to(uint32_t floor_khz, uint32_t ceiling_khz, uint32_t frequency,
+                            struct loader_emc_report *report);
 #endif

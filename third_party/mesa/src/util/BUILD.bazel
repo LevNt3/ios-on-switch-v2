@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -31,6 +31,7 @@ filegroup(
 
 mesa_cc_library(
     name = "mesa_util",
+    headers = "//third_party/mesa:headers_util",
     c_args = mesa_args(
         "c",
         extra = [
@@ -172,6 +173,7 @@ mesa_cc_library(
 
 mesa_cc_library(
     name = "mesa_util_simd",
+    headers = "//third_party/mesa:headers_util",
     c_args = mesa_args(
         "c",
         extra = [
@@ -207,6 +209,7 @@ mesa_cc_library(
 
 mesa_cc_library(
     name = "xmlconfig",
+    headers = "//third_party/mesa:headers_util",
     c_args = mesa_args(
         "c",
         extra = [
@@ -246,45 +249,41 @@ mesa_cc_library(
     ],
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "driconf_static_h",
     srcs = [
         "00-mesa-defaults.conf",
         "00-nvk-defaults.conf",
     ],
-    outs = [
-        "driconf_static.h",
+    args = [
+        "{in:00-mesa-defaults.conf}",
+        "{in:00-nvk-defaults.conf}",
+        "{out:driconf_static.h}",
     ],
-    cmd = "$(execpath :driconf_static) $(execpath 00-mesa-defaults.conf) $(execpath 00-nvk-defaults.conf) $(execpath driconf_static.h)",
-    tools = [
-        ":driconf_static",
-    ],
+    outs = ["driconf_static.h"],
+    tool = ":driconf_static",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "format_srgb_c",
-    outs = [
-        "format_srgb.c",
-    ],
-    cmd = "$(execpath :format_srgb) > $(execpath format_srgb.c)",
-    tools = [
-        ":format_srgb",
-    ],
+    outs = ["format_srgb.c"],
+    stdout_out = "format_srgb.c",
+    tool = ":format_srgb",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "shader_stats_h",
     srcs = [
         "shader_stats.rnc",
         "shader_stats.xml",
     ],
-    outs = [
-        "shader_stats.h",
+    args = [
+        "{in:shader_stats.rnc}",
+        "{in:shader_stats.xml}",
     ],
-    cmd = "$(execpath :process_shader_stats) $(execpath shader_stats.rnc) $(execpath shader_stats.xml) > $(execpath shader_stats.h)",
-    tools = [
-        ":process_shader_stats",
-    ],
+    outs = ["shader_stats.h"],
+    stdout_out = "shader_stats.h",
+    tool = ":process_shader_stats",
 )
 
 py_binary(

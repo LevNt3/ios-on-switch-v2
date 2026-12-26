@@ -109,9 +109,7 @@ struct CompressedTargetsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard !GM20BFacade.compression(of: gpu.device).isEmpty else {
             return .skip(GM20BFacade.missing("switchMetalCompression", on: gpu.device))
         }
@@ -225,12 +223,7 @@ struct CompressedTargetsTest: HWTest {
             var ms = 0.0
             for _ in 0 ..< 16 {
                 ms += try await gpu.run { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].clearColor = colour
-                    pass.colorAttachments[0].storeAction = .dontCare
-                    commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                    GPU.clear(commands, target, clear: colour, store: .dontCare)
                 }.gpuMilliseconds
             }
             return ms

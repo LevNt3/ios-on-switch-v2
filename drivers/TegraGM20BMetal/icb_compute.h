@@ -246,7 +246,6 @@ inline void dispatch(uint32_t *slot, uint32_t index, const ComputeCommand &c, ui
 inline void computeExecuteHead(Push &p, bool written, bool rangeFromMemory, uint32_t first, uint32_t count)
 {
     if (written || rangeFromMemory) {
-        p.m(NVB1C0_WAIT_FOR_IDLE, 0, SUBC_COMPUTE);
         p.m(NVB1C0_INVALIDATE_SHADER_CACHES,
             NVDEF(NVB1C0, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE) |
                 NVDEF(NVB1C0, INVALIDATE_SHADER_CACHES, CONSTANT, TRUE),

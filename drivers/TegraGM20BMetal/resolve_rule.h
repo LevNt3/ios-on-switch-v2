@@ -69,10 +69,10 @@ constexpr TwodResolveFit twodResolveFit(uint16_t format, uint8_t samples)
     }
 }
 
-// The 2D engine reads the sample grid at 2:1 over the whole target, not a shadow target
+// The 2D engine reads the sample grid at 2:1 over any sub-region from the origin, not a shadow target
 constexpr bool twodResolveShape(const ResolveAsk &a)
 {
-    return twodResolveFit(a.format, a.samples) != TwodResolveFit::None && a.wholeTarget && !a.shadowTarget;
+    return twodResolveFit(a.format, a.samples) != TwodResolveFit::None && !a.shadowTarget;
 }
 
 // resolve.twod: taken for every resolve where the box is Metal's rule, and where it is within one code of it only where
@@ -101,6 +101,11 @@ enum ResolveRoute : uint8_t {
 constexpr ResolveRoute resolveRoute(const ResolveAsk &a)
 {
     return twodResolveAcceptable(a) ? ResolveByTwod : ResolveByPass;
+}
+
+constexpr bool srgbRopResolveAcceptable(const ResolveAsk &)
+{
+    return false;
 }
 
 constexpr uint32_t resolveSampleSlot(uint32_t samples)

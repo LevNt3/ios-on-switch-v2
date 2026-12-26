@@ -307,6 +307,19 @@ pub fn raise(c: SimdClass, ops: OpBits) -> SimdClass {
     }
 }
 
+/// Whether a kernel compiled under `emulated_simdgroups` can stay on native 32-lane hardware
+/// subgroups (`Tier::Direct`) with active-lane ballot masking instead of SMEM + workgroup
+/// barriers: on `Sm53` (GM20B), warps are always 32-wide in linear order even for partial
+/// threadgroups, unless lockstep emulation or compute derivatives forbid flattening.
+pub(crate) fn sm53_direct_partial(cx: &SelectCx<'_>) -> bool {
+    cx.inputs.emulated_simdgroups
+        && !cx.entry.lockstep.emulated
+        && !cx.families.barrier.compute_derivatives
+        && cx.stage == Stage::Kernel
+        && cx.profile.fields().native_target == crate::device::NativeShaderTarget::Sm53
+        && cx.families.simd.groups
+}
+
 /// Complete the simd family's plan: raise the function's simd class to the operation classes of
 /// the tier the class selects, and choose the entry's reconvergence mode.
 ///
@@ -348,7 +361,8 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         // reach is preferred to it, except in a kernel compiled for emulated simdgroups or one
         // whose lockstep order needs them, whose tier is `Emulated` whatever its class.
         let emulated = (cx.inputs.emulated_simdgroups || cx.entry.lockstep.emulated)
-            && cx.stage == Stage::Kernel;
+            && cx.stage == Stage::Kernel
+            && !sm53_direct_partial(cx);
         cx.simd = if emulated {
             direct
         } else {
@@ -620,7 +634,8 @@ pub fn partly_live(
     if !strategy.iter().flatten().any(reads_live_lanes) {
         return Ok(None);
     }
-    let u = if cx.stage == Stage::Kernel {
+    let sm53_partial = sm53_direct_partial(cx);
+    let u = if cx.stage == Stage::Kernel && !sm53_partial {
         Some(uniform::Uniformity::of(cx.entry, cx.body, m)?)
     } else {
         None

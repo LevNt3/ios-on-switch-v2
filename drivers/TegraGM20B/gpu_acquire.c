@@ -376,6 +376,13 @@ static void acquire_work(void *arg)
 	u32 chid = 0;
 
 	(void)arg;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off() ||
+	    !gate_try())
+		return;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off()) {
+		gate_leave();
+		return;
+	}
 	for (i = 0; i < ACQUIRE_WORDS; i++) {
 		for (bits = __atomic_exchange_n(&acq.pending[i], 0, __ATOMIC_ACQUIRE); bits;
 		     bits &= bits - 1) {
@@ -384,6 +391,7 @@ static void acquire_work(void *arg)
 			acquire_timed_out(chid, &r);
 		}
 	}
+	gate_leave();
 }
 
 static void acquire_recheck(void *arg)
@@ -394,6 +402,13 @@ static void acquire_recheck(void *arg)
 	u64 wait = 0;
 
 	(void)arg;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off() ||
+	    !gate_try())
+		return;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off()) {
+		gate_leave();
+		return;
+	}
 	mutex_lock(&tgm_live_lock);
 	list_for_each_entry(chan, &tgm_live_chans, live)
 	{
@@ -414,6 +429,7 @@ static void acquire_recheck(void *arg)
 		}
 	}
 	mutex_unlock(&tgm_live_lock);
+	gate_leave();
 	if (wait)
 		nvxnu_work_schedule_after(acq.recheck, wait);
 }
@@ -445,15 +461,27 @@ void tgm_acquire_recover_failed(const char *why)
 	int recovered = 1;
 	u32 rounds = 0;
 
-	if (tgm_gpu.stage < 3 || !tgm_iso.deadline)
+	if (tgm_gpu.stage < 3 || !tgm_iso.deadline ||
+	    __atomic_load_n(&tgm_gpu.railed, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_ACQUIRE) || nvxnu_irq_is_off())
 		return;
+	if (!gate_try())
+		return;
+	if (__atomic_load_n(&tgm_gpu.railed, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_ACQUIRE) || nvxnu_irq_is_off()) {
+		gate_leave();
+		return;
+	}
 	while (recovered && rounds++ < ACQUIRE_CHIDS) {
 		const u64 now = nvxnu_nanotime();
 		recovered = 0;
 		mutex_lock(&tgm_live_lock);
-		if (tgm_gpu.stage < 3 || !tgm_iso.deadline) {
+		if (tgm_gpu.stage < 3 || !tgm_iso.deadline ||
+		    __atomic_load_n(&tgm_gpu.railed, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&tgm_gpu.shutting_down, __ATOMIC_ACQUIRE) ||
+		    nvxnu_irq_is_off()) {
 			mutex_unlock(&tgm_live_lock);
-			return;
+			break;
 		}
 		list_for_each_entry(chan, &tgm_live_chans, live)
 		{
@@ -468,4 +496,5 @@ void tgm_acquire_recover_failed(const char *why)
 		}
 		mutex_unlock(&tgm_live_lock);
 	}
+	gate_leave();
 }

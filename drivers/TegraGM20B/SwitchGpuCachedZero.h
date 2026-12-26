@@ -12,3 +12,5 @@ int switch_gpu_cached_zero(const uint64_t *pages, uint32_t count, void *cpu,
 			   void *context);
 void switch_gpu_cached_mapping_drop(switch_gpu_cached_mapping **mapping);
 int switch_gpu_cached_copy(const uint64_t *srcPages, const uint64_t *dstPages, uint32_t count);
+int switch_gpu_cached_zero_phys(const uint64_t *pages, uint32_t count);
+extern "C" void switch_gpu_cached_zero_suspend(void);

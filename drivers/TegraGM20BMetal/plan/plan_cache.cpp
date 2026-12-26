@@ -12,7 +12,14 @@ const Plan &PlanCache::get(const Recording &r, const Caps &caps, const Answers &
     if (const auto found = entries_.find(key); found != entries_.end()) {
         ++hits_;
         lru_.splice(lru_.begin(), lru_, found->second);
-        return found->second->second;
+        Plan &p = found->second->second;
+        ++p.hitCount;
+        if (p.hitCount >= kTemplateCompileHits && !p.compiled.attempted) {
+            p.compiled = compileTemplate(p, r);
+            if (p.compiled.ready())
+                ++templateCompiles_;
+        }
+        return p;
     }
     ++plans_;
     Plan p;

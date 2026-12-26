@@ -6,6 +6,15 @@
 
 namespace gm20b::plan {
 
+struct BackdropPassSummary {
+    uint32_t target = kNone;
+    uint32_t sources[2] = {kNone, kNone};
+    uint8_t sourceCount = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
 bool fusible(const Recording &r, const Encoder &first, const Encoder &next);
+bool backdropPassCandidate(const Recording &r, const Encoder &e, BackdropPassSummary &out);
 
 }  // namespace gm20b::plan

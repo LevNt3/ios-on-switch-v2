@@ -16,17 +16,7 @@ constexpr uint32_t kRGBA8 = 70, kBGRA8 = 80, kRGBA16F = 115, kTriangle = 3;
 
 gm20b::RuntimeRecord plainRecord(uint64_t key)
 {
-    gm20b::RuntimeRecord r;
-    r.keyString = "samples=1 c0=70:15:0:1:0:0:1:0:0 ds=0/0 ";
-    for (gm20b::CapturedProgram &p : r.programs) {
-        p.image.assign(80 + 64, 0);
-        p.gprs = 8;
-    }
-    r.programs[0].id = "vs";
-    r.programs[1].id = "fs";
-    r.pipeline.keyHash = key;
-    r.blob = {0x1a00, 0x1111};
-    return r;
+    return harness::plainRecord(key, "samples=1 c0=70:15:0:1:0:0:1:0:0 ds=0/0 ");
 }
 
 // A runtime record whose buffers' Metal address words a draw could not write (one past the root push words, or on a word

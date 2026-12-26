@@ -49,7 +49,9 @@ host_test(
         "switch_uphy_test.cpp",
         "//kits/SwitchCAR:SwitchUPHY.cpp",
         "//kits/SwitchCAR:SwitchUPHY.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
     ],
+    deps = [":kernel"],
 )
 
 # SwitchEngineClock.h: the 637 mV rate per SoC process and PLLC2/PLLC3's bring-up against a model of their registers.
@@ -64,6 +66,7 @@ host_library(
         "//kits/SwitchCAR:SwitchPMC.h",
         "//kits/SwitchMMIO:SwitchMMIO.h",
         "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
     ],
     defines = [
         "DEVELOPMENT=1",

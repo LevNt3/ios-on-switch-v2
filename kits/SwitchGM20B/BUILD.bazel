@@ -9,7 +9,7 @@ load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//kernel/rules:kernel.bzl", "kernel_headers")
-load(":defs.bzl", "SWITCH_GM20B_CAPS_INPUTS", "SWITCH_GM20B_MESA_HEADERS", "caps_args")
+load(":defs.bzl", "SWITCH_GM20B_CAPS_CODEGEN_INPUTS", "SWITCH_GM20B_CAPS_INPUTS", "SWITCH_GM20B_MESA_HEADERS", "gm20b_caps_gen", "gm20b_methods_gen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -66,15 +66,32 @@ py_binary(
     deps = [":caps_lib"],
 )
 
-genrule(
+gm20b_caps_gen(
     name = "caps_gen",
-    srcs = SWITCH_GM20B_CAPS_INPUTS,
-    outs = [
-        "SwitchGM20BCaps.h",
-        "gm20b_caps.json",
+    class_headers = SWITCH_GM20B_MESA_HEADERS + [
+        "//third_party/mesa/src/nouveau/headers:nvidia/classes/" + c + ".h"
+        for c in [
+            "cl9097",
+            "cl9097tex",
+            "clb097",
+            "clb097tex",
+        ]
     ],
-    cmd = "$(execpath :gen_caps) " + caps_args() + " --out-h $(execpath SwitchGM20BCaps.h) --out-json $(execpath gm20b_caps.json)",
-    tools = [":gen_caps"],
+    classes_anchor = "//third_party/mesa/src/nouveau/headers:nvidia/classes/clb197.h",
+    hwtest_sources = ["//apps/hwtest:test_sources"],
+    nil_csv = "//third_party/mesa/src/nouveau/nil:nil_formats.csv",
+    nil_gen = "//third_party/mesa/src/nouveau/nil:nil_format_table_gen.py",
+    out_h = "SwitchGM20BCaps.h",
+    out_json = "gm20b_caps.json",
+    tables = [
+        "caps/features.tsv",
+        "caps/formats.tsv",
+        "caps/limits.tsv",
+        "caps/methods.tsv",
+    ],
+    tables_anchor = "caps/formats.tsv",
+    tegra = "SwitchGM20BTegra.h",
+    u_format = "//third_party/mesa/src/util/format:u_format.yaml",
 )
 
 # The capability table: #include "kits/SwitchGM20B/SwitchGM20BCaps.h" (a kernel driver adds -I$(GENDIR)).
@@ -101,7 +118,7 @@ py_binary(
 _VK_FORMATS_INPUTS = [
     "//third_party/mesa:include/vulkan/vulkan_core.h",
     "//third_party/mesa/src/vulkan/util:vk_format.c",
-] + SWITCH_GM20B_CAPS_INPUTS
+] + SWITCH_GM20B_CAPS_CODEGEN_INPUTS
 
 _VK_FORMATS_ARGS = [
     "--vk-format $(rootpath //third_party/mesa/src/vulkan/util:vk_format.c)",
@@ -147,18 +164,14 @@ py_binary(
     main = "caps/gen_methods.py",
 )
 
-genrule(
+gm20b_methods_gen(
     name = "methods_gen",
-    srcs = [
-        "caps/limits.tsv",
-        "SwitchGM20BTegra.h",
-        "//third_party/mesa/src/nouveau/headers:class_parser.py",
-    ] + SWITCH_GM20B_MESA_HEADERS,
-    outs = ["SwitchGM20BMethods.h"],
-    cmd = "$(execpath :gen_methods) --classes $$(dirname $(execpath //third_party/mesa/src/nouveau/headers:nvidia/classes/clb197.h)) " +
-          "--class-parser $(execpath //third_party/mesa/src/nouveau/headers:class_parser.py) " +
-          "--tegra $(execpath SwitchGM20BTegra.h) --limits $(execpath caps/limits.tsv) --out $@",
-    tools = [":gen_methods"],
+    class_headers = SWITCH_GM20B_MESA_HEADERS,
+    class_parser = "//third_party/mesa/src/nouveau/headers:class_parser.py",
+    classes_anchor = "//third_party/mesa/src/nouveau/headers:nvidia/classes/clb197.h",
+    limits = "caps/limits.tsv",
+    out = "SwitchGM20BMethods.h",
+    tegra = "SwitchGM20BTegra.h",
 )
 
 # #include "kits/SwitchGM20B/SwitchGM20BMethods.h"

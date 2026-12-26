@@ -14,6 +14,7 @@
 #include "SwitchVICBouncePool.h"
 #include "SwitchVICJobs.h"
 #include "SwitchVICMapping.h"
+#include "SwitchVICSlotPool.h"
 #include "SwitchVICSurfaceAccess.h"
 #include "SwitchVICTransform.h"
 #include "SwitchNativeVICImage.h"
@@ -33,6 +34,8 @@ struct EncodeInput {
     TegraVICJob jobs[3] = {};
 };
 
+SwitchVICSlotPool<EncodeInput, 8> gEncodeInputPool;
+
 void release(EncodeInput *work)
 {
     if (__atomic_sub_fetch(&work->refs, 1, __ATOMIC_ACQ_REL))
@@ -45,7 +48,7 @@ void release(EncodeInput *work)
     if (work->retainedMemory)
         work->retainedMemory->release();
     tegra_vic_surface_release(&work->surface);
-    IODelete(work, EncodeInput, 1);
+    gEncodeInputPool.release(work);
 }
 
 void copied(void *context, int status)
@@ -425,7 +428,7 @@ int switch_vic_encode_input(uint32_t surfaceID, task_t task, const SwitchVICEnco
         *why = "VIC is not up or has not proven block-linear output";
         return -19;
     }
-    auto *work = IONewZero(EncodeInput, 1);
+    auto *work = gEncodeInputPool.acquire();
     if (!work) {
         *why = "memory";
         return -12;
@@ -449,7 +452,7 @@ int switch_vic_encode_buffer(const SwitchVICEncodeBuffer *request, uint32_t *fen
         *why = "VIC is not up or has not proven block-linear output";
         return -19;
     }
-    auto *work = IONewZero(EncodeInput, 1);
+    auto *work = gEncodeInputPool.acquire();
     if (!work) {
         *why = "memory";
         return -12;

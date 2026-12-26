@@ -1,5 +1,6 @@
 # The userland overlay: manifest.json and the files it names (moved from out/native-a57/root-v1/tree/overlay by the layout move).
 load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@bazel_skylib//rules:run_binary.bzl", "run_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
 
 package(default_visibility = ["//visibility:public"])
@@ -11,6 +12,7 @@ exports_files([
     "supplemental/com.brunostjohn.switch.shadercompiler.jetsam.plist",
     "supplemental/com.brunostjohn.switch.bootstrap.jetsam.plist",
     "supplemental/com.brunostjohn.switch.appregd.jetsam.plist",
+    "supplemental/com.brunostjohn.switch.aotd.jetsam.plist",
 ])
 
 selects.config_setting_group(
@@ -21,40 +23,119 @@ selects.config_setting_group(
     ],
 )
 
+selects.config_setting_group(
+    name = "with_debug_24B119",
+    match_all = [
+        "//bazel:debug",
+        "//install:from_local",
+        "//ipsw:24B119",
+    ],
+)
+
+selects.config_setting_group(
+    name = "with_hwtest_24B119",
+    match_all = [
+        "//bazel:hwtest_on",
+        "//install:from_local",
+        "//ipsw:24B119",
+    ],
+)
+
+_JETSAM_FRAGMENTS = [
+    "supplemental/com.brunostjohn.switch.shadercompiler.jetsam.plist",
+    "supplemental/com.brunostjohn.switch.bootstrap.jetsam.plist",
+    "supplemental/com.brunostjohn.switch.appregd.jetsam.plist",
+    "supplemental/com.brunostjohn.switch.aotd.jetsam.plist",
+    "//drivers/SwitchFairPlay:com.brunostjohn.switch.sapd.jetsam.plist",
+]
+
+_TEXPEER_JETSAM = "//apps/hwtest:peer/com.brunostjohn.switch.texpeer.jetsam.plist"
+
 # The jetsam properties overlay iOS 27's launchd reads for our daemons in the Supplemental cryptex's LaunchDaemons, one
 # file (tools/package/jetsam_overlay.py): the shader compiler's limits, the bootstrap helper's and the app registration
 # daemon's (J181's Daemon Override Global gives an unlisted daemon 6 MB, under one LaunchServices registration: on
 # 25 Nov switch-appregd crossed it mid-registration, 5.6 MB internal, and left a corpse for ReportCrash), and the texture
 # peer's when HW Test is staged (on by default in debug, off in release unless --//bazel:hwtest=true).
-genrule(
+run_binary(
     name = "jetsam_properties",
-    srcs = [
-        "supplemental/com.brunostjohn.switch.shadercompiler.jetsam.plist",
-        "supplemental/com.brunostjohn.switch.bootstrap.jetsam.plist",
-        "supplemental/com.brunostjohn.switch.appregd.jetsam.plist",
-    ] + select({
-        ":with_hwtest": ["//apps/hwtest:peer/com.brunostjohn.switch.texpeer.jetsam.plist"],
+    srcs = _JETSAM_FRAGMENTS + select({
+        ":with_hwtest": [_TEXPEER_JETSAM],
         "//conditions:default": [],
     }),
     outs = ["supplemental/com.apple.jetsamproperties.cryptex.plist"],
-    cmd = "$(execpath //tools/package:jetsam_overlay) --out $@ $(SRCS)",
-    tools = ["//tools/package:jetsam_overlay"],
+    args = [
+        "--out",
+        "$(location supplemental/com.apple.jetsamproperties.cryptex.plist)",
+    ] + ["$(location " + fragment + ")" for fragment in _JETSAM_FRAGMENTS] + select({
+        ":with_hwtest": ["$(location " + _TEXPEER_JETSAM + ")"],
+        "//conditions:default": [],
+    }),
+    tool = "//tools/package:jetsam_overlay",
 )
 
-# The overlay files the manifest names by their path below the kernel tree (plists, tunings), from their drivers, and the
-# jetsam properties overlay.
+_AUDIO_TUNINGS_21H461 = [
+    "//drivers/SwitchAudio:tunings/j120_speaker_general.austrip",
+    "//drivers/SwitchAudio:tunings/j120_speaker_latenight_general.austrip",
+    "//drivers/SwitchAudio:tunings/j120_speaker_latenight_movie.austrip",
+    "//drivers/SwitchAudio:tunings/j120_speaker_measurement.austrip",
+    "//drivers/SwitchAudio:tunings/j120_speaker_movie.austrip",
+    "//drivers/SwitchAudio:tunings/j120_speaker_ringtone.austrip",
+]
+
+_AUDIO_TUNINGS_24B119 = [
+    "//drivers/SwitchAudio:tunings/AID2003/speaker_general.austrip",
+    "//drivers/SwitchAudio:tunings/AID2003/speaker_latenight_general.austrip",
+    "//drivers/SwitchAudio:tunings/AID2003/speaker_latenight_movie.austrip",
+    "//drivers/SwitchAudio:tunings/AID2003/speaker_measurement.austrip",
+    "//drivers/SwitchAudio:tunings/AID2003/speaker_movie.austrip",
+    "//drivers/SwitchAudio:tunings/AID2003/speaker_ringtone.austrip",
+]
+
+# The overlay files the manifest names by their path below the kernel tree (plists, tunings), filtered to the active
+# IPSW kind, build profile and HW Test toggle so edits for one iOS version do not invalidate the other's overlay.
 filegroup(
     name = "overlay_sources",
     srcs = [
+        "//drivers/NativeSwitchBlock:helper/fstab",
+        "//drivers/SwitchAudio:hal/Info.plist",
+    ] + select({
+        "//ipsw:21H461": _AUDIO_TUNINGS_21H461,
+        "//ipsw:24B119": [
+            ":jetsam_properties",
+            "//drivers/NativeSwitchBlock:helper/com.brunostjohn.switch.sdwake.plist",
+            "//drivers/SwitchAOT:overlay_files",
+            "//drivers/SwitchAppRegistration:overlay_files",
+            "//drivers/SwitchBootstrap:overlay_files",
+            "//drivers/SwitchCapture:overlay_files",
+            "//drivers/SwitchFairPlay:overlay_files",
+            "//drivers/SwitchJoyCon:overlay_files",
+            "//drivers/TegraGM20BMetal:overlay_files",
+        ] + _AUDIO_TUNINGS_24B119,
+        "//conditions:default": [],
+    }) + select({
+        ":with_debug_24B119": ["//drivers/NativeMobileDisplay:overlay_files"],
+        "//conditions:default": [],
+    }) + select({
+        ":with_hwtest_24B119": ["//apps/hwtest:overlay_files"],
+        "//conditions:default": [],
+    }),
+)
+
+# Unfiltered union of every kind's overlay files, for cross-version manifest tests.
+filegroup(
+    name = "all_overlay_sources",
+    srcs = [
         ":jetsam_properties",
+        "//apps/hwtest:overlay_files",
         "//drivers/NativeMobileDisplay:overlay_files",
         "//drivers/NativeSwitchBlock:overlay_files",
+        "//drivers/SwitchAOT:overlay_files",
         "//drivers/SwitchAppRegistration:overlay_files",
-        "//drivers/SwitchBootstrap:overlay_files",
         "//drivers/SwitchAudio:overlay_files",
+        "//drivers/SwitchBootstrap:overlay_files",
         "//drivers/SwitchCapture:overlay_files",
+        "//drivers/SwitchFairPlay:overlay_files",
         "//drivers/SwitchJoyCon:overlay_files",
         "//drivers/TegraGM20BMetal:overlay_files",
-        "//apps/hwtest:overlay_files",
     ],
 )

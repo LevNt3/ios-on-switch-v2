@@ -14,7 +14,10 @@ build_alu(nir_builder *b, SpvOp operation, nir_def **s,
    case SpvOpFNegate: op = nir_op_fneg; break;
    case SpvOpNot: case SpvOpLogicalNot: op = nir_op_inot; break;
    case SpvOpBitReverse: op = nir_op_bitfield_reverse; break;
-   case SpvOpBitCount: op = nir_op_bit_count; break;
+   case SpvOpBitCount: {
+      nir_def *v = nir_bit_count(b, a);
+      return bits == 32 ? v : nir_u2uN(b, v, bits);
+   }
    case SpvOpIsNan: return nir_fneu(b, a, a);
    case SpvOpIsInf:
       return nir_feq(b, nir_fabs(b, a), nir_imm_floatN_t(b, INFINITY, a->bit_size));
@@ -77,8 +80,10 @@ build_alu(nir_builder *b, SpvOp operation, nir_def **s,
       return exact && bits == 16 ? nir_f2f16_rtne(b, a) : nir_f2fN(b, a, bits);
    case SpvOpBitcast:
       return a->bit_size == bits ? a : nir_bitcast_vector(b, a, bits);
-   case SpvOpVectorExtractDynamic: return nir_vector_extract(b, a, c);
-   case SpvOpVectorInsertDynamic: return nir_vector_insert(b, a, c, d);
+   case SpvOpVectorExtractDynamic:
+      return nir_vector_extract(b, a, c->bit_size == 32 ? c : nir_u2u32(b, c));
+   case SpvOpVectorInsertDynamic:
+      return nir_vector_insert(b, a, c, d->bit_size == 32 ? d : nir_u2u32(b, d));
    case SpvOpUndef: return nir_undef(b, components, bits);
    case SpvOpAny: case SpvOpAll: {
       nir_def *v = nir_channel(b, a, 0);
@@ -91,7 +96,13 @@ build_alu(nir_builder *b, SpvOp operation, nir_def **s,
    }
    if (count != nir_op_infos[op].num_inputs || count > 4)
       return NULL;
-   return nir_build_alu(b, op, a, c, d, count > 3 ? s[3] : NULL);
+   nir_def *args[4] = { a, c, d, count > 3 ? s[3] : NULL };
+   for (unsigned i = 0; i < count; i++) {
+      if (nir_alu_type_get_type_size(nir_op_infos[op].input_types[i]) == 32 &&
+          args[i]->bit_size != 32)
+         args[i] = nir_u2u32(b, args[i]);
+   }
+   return nir_build_alu(b, op, args[0], args[1], args[2], args[3]);
 }
 
 static bool
@@ -150,11 +161,11 @@ alu_shape(SpvOp operation, nir_def **src, unsigned count,
          src[0]->num_components * src[0]->bit_size == components * bits;
    case SpvOpVectorExtractDynamic:
       return components == 1 && src[0]->bit_size == bits && src[0]->num_components > 1 &&
-         src[1]->num_components == 1 && src[1]->bit_size == 32;
+         src[1]->num_components == 1 && src[1]->bit_size != 1;
    case SpvOpVectorInsertDynamic:
       return src[0]->num_components == components && src[0]->bit_size == bits &&
          src[1]->num_components == 1 && src[1]->bit_size == bits &&
-         src[2]->num_components == 1 && src[2]->bit_size == 32;
+         src[2]->num_components == 1 && src[2]->bit_size != 1;
    case SpvOpAny: case SpvOpAll:
       return components == 1 && bits == 1 && src[0]->bit_size == 1;
    case SpvOpConvertFToU: case SpvOpConvertFToS: case SpvOpConvertSToF: case SpvOpConvertUToF:
@@ -164,7 +175,7 @@ alu_shape(SpvOp operation, nir_def **src, unsigned count,
          ((operation != SpvOpConvertFToU && operation != SpvOpConvertFToS) || src[0]->bit_size >= 16) &&
          ((operation != SpvOpConvertSToF && operation != SpvOpConvertUToF) || bits >= 16);
    case SpvOpBitCount:
-      return bits == 32 && src[0]->bit_size != 1 && src[0]->num_components == components;
+      return bits != 1 && src[0]->bit_size != 1 && src[0]->num_components == components;
    case SpvOpIsNan: case SpvOpIsInf:
       return bits == 1 && src[0]->bit_size >= 16 && src[0]->num_components == components;
    case SpvOpIEqual: case SpvOpINotEqual: case SpvOpULessThan: case SpvOpSLessThan:
@@ -195,16 +206,18 @@ alu_shape(SpvOp operation, nir_def **src, unsigned count,
    for (unsigned i = 0; i < count; i++) {
       unsigned width = components;
       unsigned size = bits;
+      bool any_int_size = false;
       if ((operation == SpvOpBitFieldInsert && i >= 2) ||
           ((operation == SpvOpBitFieldSExtract || operation == SpvOpBitFieldUExtract) && i >= 1)) {
          width = 1;
-         size = 32;
+         any_int_size = true;
       }
       if (operation == SpvOpVectorTimesScalar && i == 1)
          width = 1;
       if (src[i]->num_components != width) return false;
-      if (i == 1 && (operation == SpvOpShiftLeftLogical || operation == SpvOpShiftRightLogical ||
-                     operation == SpvOpShiftRightArithmetic)) {
+      if (any_int_size ||
+          (i == 1 && (operation == SpvOpShiftLeftLogical || operation == SpvOpShiftRightLogical ||
+                      operation == SpvOpShiftRightArithmetic))) {
          if (src[i]->bit_size == 1) return false;
       } else if (src[i]->bit_size != size) return false;
    }

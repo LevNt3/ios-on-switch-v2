@@ -16,6 +16,7 @@
 using IOReturn = int;
 using IOOptionBits = uint32_t;
 constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOOptionBits kIOMapWriteCombineCache = 0x400;
 constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1;
 constexpr uint32_t kMicrosecondScale = 1000, kMillisecondScale = 1000000;
 constexpr uint64_t NSEC_PER_USEC = 1000, NSEC_PER_MSEC = 1000000;
@@ -91,8 +92,12 @@ inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptSta
     lock->mutex.unlock();
 }
 
+inline uint32_t switch_test_wakeups;
+
 inline void IOLockWakeup(IOLock *, void *, bool)
-{}
+{
+    ++switch_test_wakeups;
+}
 
 inline int IOLockSleepDeadline(IOLock *, void *, uint64_t, int)
 {
@@ -134,7 +139,11 @@ inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
     *deadline = uint64_t(interval) * scale;
 }
 
-class OSObject {};
+class OSObject {
+public:
+    void release()
+    {}
+};
 
 class IOService : public OSObject {};
 
@@ -151,6 +160,9 @@ public:
     }
 
     void enable()
+    {}
+
+    void disable()
     {}
 };
 
@@ -176,6 +188,19 @@ public:
     IOReturn addEventSource(IOInterruptEventSource *)
     {
         return kIOReturnSuccess;
+    }
+
+    IOReturn removeEventSource(IOInterruptEventSource *)
+    {
+        return kIOReturnSuccess;
+    }
+
+    using Action = IOReturn (*)(OSObject *, void *, void *, void *, void *);
+
+    IOReturn runAction(Action action, OSObject *target, void *arg0 = nullptr, void *arg1 = nullptr,
+                       void *arg2 = nullptr, void *arg3 = nullptr)
+    {
+        return action(target, arg0, arg1, arg2, arg3);
     }
 };
 

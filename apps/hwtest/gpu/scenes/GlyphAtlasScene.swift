@@ -94,12 +94,10 @@ struct GlyphAtlasScene: GPUScene {
     func draw(
         _ commands: MTLCommandBuffer, _ pipeline: MTLRenderPipelineState, _ atlas: MTLTexture, into target: MTLTexture
     ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.5, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0.5, green: 0, blue: 0, alpha: 1)
+        ))!
         encoder.setRenderPipelineState(pipeline)
         var corners = GPU.fullScreen
         var uvs: [SIMD2<Float>] = [SIMD2(0, 1), SIMD2(1, 1), SIMD2(0, 0), SIMD2(1, 0)]

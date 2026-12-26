@@ -22,6 +22,17 @@ void startSourceReady()
         OSSafeReleaseNULL(sourceReadySource);
 }
 
+void waitSourceReadyIdle()
+{
+    while (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE)) {
+        assert_wait(&sourceReadyArmed, THREAD_UNINT);
+        if (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE))
+            thread_block(THREAD_CONTINUE_NULL);
+        else
+            clear_wait(current_thread(), THREAD_AWAKENED);
+    }
+}
+
 // Outside the gate, with copyStopping set.
 void stopSourceReady()
 {
@@ -32,14 +43,9 @@ void stopSourceReady()
             return kIOReturnSuccess;
         },
         this);
-    while (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE)) {
-        assert_wait(&sourceReadyArmed, THREAD_UNINT);
-        if (__atomic_load_n(&sourceReadyArmed, __ATOMIC_ACQUIRE))
-            thread_block(THREAD_CONTINUE_NULL);
-        else
-            clear_wait(current_thread(), THREAD_AWAKENED);
-    }
+    waitSourceReadyIdle();
     if (sourceReadySource) {
+        sourceReadySource->disable();
         loop->removeEventSource(sourceReadySource);
         OSSafeReleaseNULL(sourceReadySource);
     }
@@ -67,7 +73,8 @@ void watchSource()
 static int sourceReadyQuery(void *owner)
 {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
-    if (__atomic_load_n(&self->copyStopping, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&self->copyStopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&self->copySuspending, __ATOMIC_ACQUIRE))
         return kIOReturnAborted;
     if (self->sourceWait->waitPresent && tegra_gm20b_scanout_outstanding(nullptr))
         return 0;

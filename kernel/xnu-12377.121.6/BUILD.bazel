@@ -11,6 +11,14 @@ package(default_visibility = ["//visibility:public"])
 
 xnu_lint_files()
 
+filegroup(
+    name = "sdk_extra_headers",
+    srcs = [
+        "//diagnostics/switch:headers",
+        "//kernel/switch:headers",
+    ],
+)
+
 xnu_package(
     base = {
         "availability": "availability_versions_157_2",
@@ -22,7 +30,7 @@ xnu_package(
         "release": BUILD_RELEASE,
     },
     darwin = "25.5.0",
-    extra_headers = "//diagnostics/switch:headers",
+    extra_headers = ":sdk_extra_headers",
     firehose = "//kernel:fakeroot",
     ignorelist = "denylist",
     installhdrs = INSTALLHDRS,

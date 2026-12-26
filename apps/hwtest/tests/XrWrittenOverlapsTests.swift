@@ -20,7 +20,7 @@ struct XrWordsIntoAlphaTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await XrWrittenOverlaps.intoAlpha(gpu)
             metrics.set("xr_into_alpha_made", r.made)
             guard r.made else { return [("no 550 over the 'b3a8' 32x4", false)] }
@@ -49,7 +49,7 @@ struct XrIntoAlphaTieTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await XrWrittenOverlaps.intoAlpha(gpu)
             guard r.made else { return [("no 550 over the 'b3a8' 32x4", false)] }
             guard !r.status.hasPrefix("error:") else { return [("the clear: \(r.status)", false)] }
@@ -74,7 +74,7 @@ struct XrAlonePastLastPageTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await XrWrittenOverlaps.alonePastLastPage(gpu)
             metrics.set("xr_alone_window_made", r.made)
             guard r.made else { return [("no 550 over the plane past the page", false)] }

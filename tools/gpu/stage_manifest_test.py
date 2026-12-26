@@ -25,10 +25,10 @@ def stager():
     return module
 
 
-def build(root: Path, kext: str = '') -> Path:
+def build(root: Path, plugin: bytes = b'plugin') -> Path:
     """Write a small build's inputs below `root` and //gpu:bundle's manifest over them; return the manifest."""
     for name, data in {
-        'base/ngpu/addons/TegraGM20BMetal.bundle/TegraGM20BMetal': b'plugin',
+        'base/ngpu/addons/TegraGM20BMetal.bundle/TegraGM20BMetal': plugin,
         'base/ngpu/addons/TegraGM20BMetal.bundle/Info.plist': b'info',
         'seed/MANIFEST.json': b'{}',
         'raw/pack.bin': b'raw pipeline pack',
@@ -41,9 +41,6 @@ def build(root: Path, kext: str = '') -> Path:
     args = ['stage_manifest.py', '--self', 'bundle.stage', '--out', str(manifest)]
     for name in ('base', 'seed', 'raw', 'native'):
         args += ['--' + name, str(root / name), '--' + name + '-rlocation', name]
-    if kext:
-        (root / 'kext.txt').write_text(kext + '\n')
-        args += ['--kext-digest', str(root / 'kext.txt')]
     with mock.patch.object(sys, 'argv', args):
         stage_manifest.main()
     return manifest
@@ -80,7 +77,7 @@ class StageManifestTest(unittest.TestCase):
                 stage_manifest.main()
             lines = output.read_text().splitlines()
             self.assertEqual(lines[0], '# gpu stage 2 runfiles bundle.stage')
-            entries = [line.split('\t') for line in lines[1:]]
+            entries = [line.split('\t') for line in lines[2:]]
             files = {parts[1]: parts[2:] for parts in entries if parts[0] == 'file'}
             self.assertEqual(len(files), len(inputs))
             expected = {
@@ -126,23 +123,31 @@ class StageManifestTest(unittest.TestCase):
                 with mock.patch.object(sys, 'argv', ['stage_manifest.py', *args]):
                     stage_manifest.main()
             self.assertEqual((root / 'joined.stage').read_text(), (root / 'once.stage').read_text())
-            self.assertEqual(len((root / 'once.stage').read_text().splitlines()), 1 + 5 + 18)
+            self.assertEqual(len((root / 'once.stage').read_text().splitlines()), 2 + 5 + 18)
 
-    def test_the_kext_identity_follows_the_header(self):
+    def test_the_icon_pixel_epoch_follows_the_header(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'base/ngpu/addons/TegraGM20BMetal.bundle').mkdir(parents=True)
-            (root / 'base/ngpu/addons/TegraGM20BMetal.bundle/TegraGM20BMetal').write_bytes(b'plugin')
-            (root / 'seed.part').write_text('')
-            (root / 'kext.txt').write_text('f00d\n')
-            args = ['--self', 'bundle.stage', '--base', str(root / 'base'), '--base-rlocation', 'base']
-            args += ['--from-part', str(root / 'seed.part'), '--kext-digest', str(root / 'kext.txt')]
-            with mock.patch.object(sys, 'argv', ['stage_manifest.py', *args, '--out', str(root / 'out.stage')]):
-                stage_manifest.main()
-            lines = (root / 'out.stage').read_text().splitlines()
+            lines = build(Path(directory)).read_text().splitlines()
             self.assertEqual(lines[0], '# gpu stage 2 runfiles bundle.stage')
-            self.assertEqual(lines[1], '# kext f00d')
-            self.assertEqual(len(lines), 2 + 1 + 18)
+            self.assertEqual(lines[1], f'# icon pixels {stage_format.ICON_PIXELS}')
+            self.assertEqual(
+                stager().manifest_note(Path(directory) / 'bundle.stage', stage_format.ICON_PIXELS_NOTE),
+                str(stage_format.ICON_PIXELS),
+            )
+
+    def test_the_icon_cache_record_follows_the_epoch_and_not_the_files(self):
+        module = stager()
+        records = []
+        for epoch, plugin in ((1, b'plugin'), (1, b'a faster plugin'), (2, b'a faster plugin')):
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(stage_format, 'ICON_PIXELS', epoch):
+                root = Path(directory)
+                manifest = build(root, plugin)
+                data = root / 'data'
+                (data / 'mobile').mkdir(parents=True)
+                module.sync(data, module.from_manifest(manifest)[0], lambda _: None, manifest)
+                records.append((data / 'Switch/icon-cache-gpu').read_text())
+        self.assertEqual(records[0], records[1])
+        self.assertNotEqual(records[1][:12], records[2][:12])
 
     def test_a_packed_directory_without_a_seed_pack_index_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -176,7 +181,7 @@ class StageFormat2Test(unittest.TestCase):
     def test_the_tree_holds_each_file_at_its_path_with_the_same_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            manifest = build(root, kext='f00d' * 16)
+            manifest = build(root)
             tree = root / 'tree'
             roots = [f'{name}={root / name}' for name in ('base', 'seed', 'raw', 'native')]
             with mock.patch.object(
@@ -188,10 +193,11 @@ class StageFormat2Test(unittest.TestCase):
             runfiles = manifest.read_text().splitlines()
             ours = (tree / stage_format.TREE_MANIFEST).read_text().splitlines()
             self.assertEqual(ours[0], '# gpu stage 2 tree')
-            self.assertEqual(ours[1], '# kext ' + 'f00d' * 16)
+            self.assertEqual(ours[1], runfiles[1])
+            self.assertTrue(ours[1].startswith(stage_format.ICON_PIXELS_NOTE))
             self.assertEqual(len(ours), len(runfiles))
             for theirs, mine in zip(runfiles[1:], ours[1:], strict=True):
-                if theirs.startswith(stage_format.KEXT):
+                if theirs.startswith(stage_format.NOTE):
                     self.assertEqual(theirs, mine)
                     continue
                 kind, *fields = theirs.split('\t')
@@ -207,7 +213,7 @@ class StageFormat2Test(unittest.TestCase):
     def test_the_stager_stages_the_tree_and_the_runfiles_manifest_alike(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            manifest = build(root, kext='beef' * 16)
+            manifest = build(root)
             tree = root / 'tree'
             roots = [f'--root={name}={root / name}' for name in ('base', 'seed', 'raw', 'native')]
             with mock.patch.object(
@@ -223,7 +229,7 @@ class StageFormat2Test(unittest.TestCase):
                 data = root / f'data-{name}'
                 (data / 'mobile').mkdir(parents=True)
                 wanted, prefs = read()
-                module.sync(data, wanted, lambda _: None, module.manifest_kext(source))
+                module.sync(data, wanted, lambda _: None, source)
                 module._merge_preferences(data, prefs)
                 staged.append(
                     {

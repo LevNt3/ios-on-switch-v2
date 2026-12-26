@@ -47,17 +47,26 @@ constexpr ControlMapping controlMapping(ControlUse use)
     case ControlUse::ArgumentRoots:
     case ControlUse::HandleTables:
     case ControlUse::ZcullStorage:
-        return ControlMapping::Cached;
     case ControlUse::TextureHeaders:
     case ControlUse::SamplerHeaders:
+    case ControlUse::StateSegments:
+        return ControlMapping::Cached;
     case ControlUse::Stamps:
     case ControlUse::Ring:
     case ControlUse::Bytes:
     case ControlUse::TransferSlot:
-    case ControlUse::StateSegments:
         return ControlMapping::Volatile;
     }
     return ControlMapping::Volatile;
+}
+
+// Whether the CPU maps it. An IOKit mapping counts whole in the task's phys_footprint (iokit_mapped), touched or not, and
+// every process that opens the device holds the tickets: memory the GPU alone touches after the kernel's zero fill gets
+// no CPU mapping. The first channel's tickets rely on BoAlloc's zeroed pages alone; only a reopened channel's context
+// clears them again, with the copy engine (Device::newContext).
+constexpr bool controlCpuMapped(ControlUse use)
+{
+    return use != ControlUse::InterlockTickets && use != ControlUse::ZcullStorage;
 }
 
 }  // namespace gm20b

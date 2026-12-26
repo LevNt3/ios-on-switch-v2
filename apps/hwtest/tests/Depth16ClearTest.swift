@@ -19,9 +19,7 @@ struct Depth16ClearTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var clears: [Double] = [0.25, 0.5, 0.75, 1.0, 0, 0.0014801251239795529, 0.0029602502479591057]
         for c in stride(from: 1, to: 65535, by: 4093) {
             for frac in [0.0, 0.25, 0.5, 0.75] { clears.append((Double(c) + frac) / 65535) }
@@ -31,12 +29,9 @@ struct Depth16ClearTest: HWTest {
         var paths = Set<String>()
         for (i, clear) in clears.enumerated() {
             let timing = try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.depthAttachment.texture = depth
-                p.depthAttachment.loadAction = .clear
-                p.depthAttachment.clearDepth = clear
-                p.depthAttachment.storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: p)!.endEncoding()
+                commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: depth, clearDepth: clear))!
+                    .endEncoding()
+
                 let b = commands.makeBlitCommandEncoder()!
                 b.copy(
                     from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 1, y: 1, z: 0),
@@ -66,6 +61,9 @@ struct Depth16ClearTest: HWTest {
         var failures: [String] = []
         if paths != ["gm20b"] { failures.append("a clear went off the driver") }
         if up + down != 0 { failures.append("\(up + down) of \(clears.count) clears not Metal's code") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

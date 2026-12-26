@@ -1,0 +1,33 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+py_library(
+    name = "lib",
+    srcs = [
+        "cache.py",
+        "dsc.py",
+    ],
+    deps = [
+        "//tools/perf:lib",
+    ],
+)
+
+py_binary(
+    name = "dsc",
+    srcs = ["dsc.py"],
+    main = "dsc.py",
+    deps = [":lib"],
+)
+
+py_test(
+    name = "dsc_test",
+    size = "small",
+    srcs = ["dsc_test.py"],
+    deps = [":lib"],
+)

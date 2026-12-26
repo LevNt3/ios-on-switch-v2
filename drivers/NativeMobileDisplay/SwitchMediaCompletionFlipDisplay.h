@@ -7,6 +7,7 @@
 
 // Static, as window A's completion flip: the instance is at the 16 KiB a kalloc_type class may have.
 static inline SwitchPlaneCompletionFlip mediaFlip;
+static inline SwitchDeferredFlipLog deferredMediaFlipLog = {};
 static inline int mediaFlipUnverified = PlaneCommits::kNone;  // the latch entry the completion requested, unjudged
 static inline uint64_t mediaFlipRequestedSeq = 0;  // the set finishPlaneFence requested: planeOut writes nothing for it
 #if SWITCH_FRAME_TIMELINE
@@ -26,7 +27,7 @@ bool mediaFlipIdle() const
 
 static bool sameWindowLayout(const switch_display::Overlay &a, const switch_display::Overlay &b)
 {
-    return switch_display::sameGeometry(a, b) && !(a.on && b.image.convert);
+    return switch_display::sameGeometry(a, b) && !(a.on && (b.image.convert || a.image.cde.enabled()));
 }
 
 uint32_t windowAddress(const switch_display::Overlay &overlay, unsigned plane) const
@@ -43,11 +44,13 @@ const PlaneSet &newestRequestedSet() const
 // planeStage would write p at once, whatever latches before the completion: assigned is p as it would place it.
 bool mediaFlipMay(const PlaneSet &p, PlaneSet &assigned)
 {
+    const bool armedMerged = planeLatch.requested() && planeSetOf(planeLatch.armed).pendingSeq &&
+                             planeSetOf(planeLatch.armed).seq > planeSetOf(planeLatch.armed).pendingSeq;
     if (!planesOn || !planesAttached || planeRecovering || planeHeldSet || planeProbe.active() || copyPlaneJoined ||
-        hwSuspended || gPanicRestore.panicking || ring.held != kNoBuffer || !planeLatch.mayWrite() ||
-        !planeLatch.armedRequested || p.on() != planeBlending || !completionFlipIdle() || !mediaFlipIdle() ||
-        p.landscape || landscapeOn() || landscapeHoldsKicks() || windowProbeBusy() || host1xFlipBusy() ||
-        dcChannelProbed())
+        hwSuspended || gPanicRestore.panicking || ring.held != kNoBuffer || !planeLatch.mayWrite() || armedMerged ||
+        !planeMayReplace() || !planeLatch.armedRequested || p.on() != planeBlending || !completionFlipIdle() ||
+        !mediaFlipIdle() || p.landscape || landscapeOn() || landscapeHoldsKicks() || windowProbeBusy() ||
+        host1xFlipBusy() || dcChannelProbed())
         return false;
     const switch_display::WindowState windows[2] = {planeWindowState(switch_landscape::kB),
                                                     planeWindowState(switch_landscape::kC)};
@@ -60,8 +63,8 @@ bool mediaFlipMay(const PlaneSet &p, PlaneSet &assigned)
         assigned.window[1] = p.window[0];
     }
     const PlaneSet &now = newestRequestedSet();
-    return sameWindowLayout(assigned.window[0], now.window[0]) && sameWindowLayout(assigned.window[1], now.window[1]) &&
-           planeReserveBandwidth(assigned);
+    return assigned.uiDepth == now.uiDepth && sameWindowLayout(assigned.window[0], now.window[0]) &&
+           sameWindowLayout(assigned.window[1], now.window[1]) && planeReserveBandwidth(assigned);
 }
 
 // Under the gate, before the token fence (its callback may run on another CPU before the fence call returns).
@@ -140,10 +143,21 @@ int mediaFlipVerdict(int status)
         panic("SwitchDisplay: windows B and C's set was written by host1x, and its frame was then lost (%d, its "
               "producers' %d)",
               status, why);
-    IOLog("SwitchDisplay: windows B and C's set was written by host1x, whose completion then failed (%d, its %s "
-          "producers' %d): shown as done\n",
-          status, bridgeWhy ? "GPU" : "engine", why);
+    deferredMediaFlipLog.status = status;
+    deferredMediaFlipLog.why = why;
+    deferredMediaFlipLog.gpu = bridgeWhy != 0;
+    __atomic_store_n(&deferredMediaFlipLog.pending, 1u, __ATOMIC_RELEASE);
     return 0;
+}
+
+void flushMediaFlipVerdictLog()
+{
+    if (__builtin_expect(__atomic_load_n(&deferredMediaFlipLog.pending, __ATOMIC_ACQUIRE) != 0u, 0) &&
+        __atomic_exchange_n(&deferredMediaFlipLog.pending, 0u, __ATOMIC_ACQ_REL)) {
+        IOLog("SwitchDisplay: windows B and C's set was written by host1x, whose completion then failed (%d, its %s "
+              "producers' %d): shown as done\n",
+              deferredMediaFlipLog.status, deferredMediaFlipLog.gpu ? "GPU" : "engine", deferredMediaFlipLog.why);
+    }
 }
 
 bool mediaFlipWrittenByStream() const
@@ -201,6 +215,7 @@ void mediaFlipFromGate()
 // before the offer (a failed producer, a panic) and the set goes out through planeOut.
 void mediaFlipPass()
 {
+    flushMediaFlipVerdictLog();
     if (mediaFlipIdle() && planeLatch.armedRequested)
         return;
     mediaFlip.withdraw();
@@ -283,7 +298,7 @@ bool mediaFlipRefused(bool out, int scanned)
     for (unsigned window = 0; window != 2; ++window)
         planeWriteWindowRegisters(planeWindowOf(set, window), set.window[window],
                                   planeOnScreen(static_cast<int>(window)));
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
     dc[kDcStateControl] = kGeneralUpdate | switch_landscape::overlayUpdates(set.landscape);
     dc[kDcStateControl] = kGeneralActReq | switch_landscape::overlayRequests(set.landscape);
     planeRequestedAt = frameEnds;
@@ -316,13 +331,6 @@ static void noteMediaFlipTotal(unsigned which, uint32_t n)
     __atomic_fetch_add(&mediaFlipTotals[which], n, __ATOMIC_RELAXED);
 }
 
-static int mediaFlipTotalSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
-{
-    const int value = static_cast<int>(
-        __atomic_load_n(&mediaFlipTotals[static_cast<unsigned>(which) % kMediaFlipTotals], __ATOMIC_RELAXED));
-    return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
 static void mediaFlipTotalsRegister()
 {
     static const char *const names[kMediaFlipTotals] = {
@@ -330,18 +338,19 @@ static void mediaFlipTotalsRegister()
         "switch_media_flips_lead_us",         "switch_media_flips_armed",        "switch_media_flips_filter",
         "switch_media_flips_filter_declined", "switch_media_flips_done_at_swap", "switch_media_flips_fenced",
         "switch_media_flips_declined"};
-    for (unsigned i = 0; i < kMediaFlipTotals; ++i) {
-        switch_sysctl_oid(&mediaFlipTotalOids[i], &sysctl__kern_children, names[i],
-                          static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), mediaFlipTotalSysctl, "I",
-                          "windows B and C since boot: media plane sets their producers' completions wrote, ones "
-                          "withdrawn before their completion, ones that did not latch as written, microseconds the "
-                          "completions' writes came before the gate took them, sets armed for their completion, "
-                          "sets host1x's syncpoint filter wrote, producers whose job was done or whose waiter host1x "
-                          "refused at the arm, overlay sets whose producers were done at their swap, overlay sets that "
-                          "waited for VIC or NVDEC, of those the ones not armed");
-        mediaFlipTotalOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&mediaFlipTotalOids[i]);
-    }
+    switch_sysctl_register_u32_batch(
+        mediaFlipTotalOids, names, mediaFlipTotals,
+        "windows B and C since boot: media plane sets their producers' completions wrote, ones withdrawn before their "
+        "completion, ones that did not latch as written, microseconds the completions' writes came before the gate "
+        "took them, sets armed for their completion, sets host1x's syncpoint filter wrote, producers whose job was "
+        "done "
+        "or whose waiter host1x refused at the arm, overlay sets whose producers were done at their swap, overlay sets "
+        "that waited for VIC or NVDEC, of those the ones not armed");
+}
+
+static void mediaFlipTotalsUnregister()
+{
+    switch_sysctl_unregister_batch(mediaFlipTotalOids);
 }
 #else
 void noteMediaFlip(uint64_t, bool)
@@ -351,5 +360,8 @@ static void noteMediaFlipTotal(unsigned, uint32_t)
 {}
 
 static void mediaFlipTotalsRegister()
+{}
+
+static void mediaFlipTotalsUnregister()
 {}
 #endif

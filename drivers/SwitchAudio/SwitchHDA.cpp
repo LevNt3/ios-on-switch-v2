@@ -51,6 +51,22 @@ uint32_t ringSize(uint32_t capabilities)
         return 1;
     return 0;
 }
+
+constexpr bool validDma32(uint64_t pa, uint64_t size)
+{
+    return pa != 0 && size != 0 && pa <= (1ULL << 32) && size <= (1ULL << 32) - pa;
+}
+
+uint64_t physicalDma32(IOBufferMemoryDescriptor *buffer, uint64_t requiredBytes)
+{
+    if (!buffer)
+        return 0;
+    IOByteCount length = 0;
+    const uint64_t pa = buffer->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+    if (length < requiredBytes || !validDma32(pa, requiredBytes))
+        return 0;
+    return pa;
+}
 }  // namespace
 
 uint32_t SwitchHDA::read(uint32_t offset) const
@@ -116,6 +132,9 @@ void SwitchHDA::setClock(uint32_t rate)
 // the verb this touches no hardware, and a sink that went away in the meantime is re-programmed by its next discover().
 IOReturn SwitchHDA::setRate(uint32_t rate)
 {
+    if (!gate || !control)
+        return kIOReturnNotReady;
+    const BusyGuard guard(this);
     if (control->state & SwitchAudioOutputRunning)
         return kIOReturnBusy;
     bool offered = false;
@@ -125,8 +144,13 @@ IOReturn SwitchHDA::setRate(uint32_t rate)
         return kIOReturnUnsupported;
     if (rate == control->rate)
         return kIOReturnSuccess;
-    if (ready && !programFormat(switch_hda_stream_format(control->sample_bits, rate)))
-        return kIOReturnNotReady;
+    const uint32_t gen = stateGen;
+    if (ready) {
+        if (!programFormat(switch_hda_stream_format(control->sample_bits, rate)))
+            return kIOReturnNotReady;
+        if (!ready || !attached || stateGen != gen || (control->state & SwitchAudioOutputRunning))
+            return kIOReturnAborted;
+    }
     setClock(rate);
     return kIOReturnSuccess;
 }
@@ -137,7 +161,9 @@ bool SwitchHDA::prepareHardware()
     if (!registers || !switch_dma_alloc(&commands, 4096, kSwitchDMABelow4G, kIOMapWriteCombineCache) ||
         !switch_dma_alloc(&tables, 4 * 4096))
         return false;
-    const uint64_t outputPA = output->getPhysicalSegment(0, nullptr);
+    const uint64_t outputPA = physicalDma32(output, kRingBytes);
+    if (!outputPA || !validDma32(commands.pa, commands.size) || !validDma32(tables.pa, tables.size))
+        return false;
     if (!domain.init(tables.va, tables.pa, 4) || !domain.identity(commands.pa, commands.size, true) ||
         !domain.identity(outputPA, kRingBytes, false))
         return false;
@@ -177,7 +203,7 @@ bool SwitchHDA::waitCoreBit(uint32_t offset, uint32_t mask, uint32_t value, uint
         clock_interval_to_deadline(kSleepSliceUs, NSEC_PER_USEC, &next);
         if (next > deadline)
             next = deadline;
-        if (gate && (!workLoop || !workLoop->onThread()))
+        if (gate && (!workLoop || workLoop->inGate()))
             gate->commandSleep(&waitToken, next, THREAD_UNINT);
         else
             delay_for_interval(kSleepSliceUs, NSEC_PER_USEC);
@@ -196,7 +222,7 @@ bool SwitchHDA::sleepOnGateUs(uint32_t us, uint32_t gen)
     while (mach_absolute_time() < deadline) {
         if (!powered || stateGen != gen)
             return false;
-        if (gate && (!workLoop || !workLoop->onThread()))
+        if (gate && (!workLoop || workLoop->inGate()))
             gate->commandSleep(&waitToken, deadline, THREAD_UNINT);
         else
             delay_for_interval(us, NSEC_PER_USEC);
@@ -324,12 +350,17 @@ bool SwitchHDA::reset()
 
 bool SwitchHDA::verb(uint32_t node, uint32_t operation, uint32_t payload, uint32_t *value)
 {
-    if (!attached || pending)
+    if (!gate)
+        return false;
+    const uint32_t gen = stateGen;
+    while (attached && pending && stateGen == gen)
+        gate->commandSleep(&pending, THREAD_UNINT);
+    if (!attached || stateGen != gen)
         return false;
     pending = true;
     responseValid = false;
     corbWrite = (corbWrite + 1) & corbMask;
-    auto *corb = reinterpret_cast<volatile uint32_t *>(commands.va);
+    auto *const corb = reinterpret_cast<volatile uint32_t *>(commands.va);
     corb[corbWrite] = switch_hda_verb(codec, node, operation, payload);
     switch_dma_publish();
     field(CORBWP, 0xffff, corbWrite);
@@ -339,14 +370,18 @@ bool SwitchHDA::verb(uint32_t node, uint32_t operation, uint32_t payload, uint32
     if (pending) {
         pending = false;
         responseValid = false;
+        gate->commandWakeup(&pending, false);
         IOLog("SwitchAudio: HDA response interrupt lost, INTID %u INTSTS %#x RIRB %#x\n", kIntid, core(INTSTS),
               core(RIRBCTL));
         return false;
     }
-    if (!responseValid)
+    const bool ok = responseValid && attached && stateGen == gen;
+    const uint32_t answer = response;
+    gate->commandWakeup(&pending, false);
+    if (!ok)
         return false;
     if (value)
-        *value = response;
+        *value = answer;
     return true;
 }
 
@@ -365,7 +400,7 @@ void SwitchHDA::interrupt()
         }
         const uint32_t written = core(RIRBWP) & rirbMask;
         switch_dma_consume();
-        const auto *rirb = reinterpret_cast<volatile uint32_t *>(commands.va + kRirbOffset);
+        const auto *const rirb = reinterpret_cast<volatile uint32_t *>(commands.va + kRirbOffset);
         for (; rirbRead != written;) {
             rirbRead = (rirbRead + 1) & rirbMask;
             const uint32_t answer = rirb[rirbRead * 2], flags = rirb[rirbRead * 2 + 1];
@@ -405,13 +440,18 @@ void SwitchHDA::interrupt()
         IOLog("SwitchAudio: HDA display stream running: first period done, LPIB %u, SD %#x\n", position, core(stream));
     periodsRun += done;
 #endif
-    auto *samples = static_cast<uint8_t *>(output->getBytesNoCopy());
-    for (uint32_t n = 0; n < done; ++n) {
-        uint8_t *period = samples + lastPeriod * periodBytes;
-        bzero(period, periodBytes);
-        switch_dcache_clean(period, periodBytes);
-        lastPeriod = (lastPeriod + 1) & (kPeriods - 1);
-        control->out_frames += SWITCH_HDA_PERIOD_FRAMES;
+    if (done && output) {
+        auto *const samples = static_cast<uint8_t *>(output->getBytesNoCopy());
+        for (uint32_t n = 0; n < done; ++n) {
+            uint8_t *const period = samples + lastPeriod * periodBytes;
+            bzero(period, periodBytes);
+            switch_dcache_clean_lines(period, periodBytes);
+            lastPeriod = (lastPeriod + 1) & (kPeriods - 1);
+        }
+        switch_dcache_sync();
+        const uint64_t nextFrames = __atomic_load_n(&control->out_frames, __ATOMIC_ACQUIRE) +
+                                    static_cast<uint64_t>(done) * SWITCH_HDA_PERIOD_FRAMES;
+        __atomic_store_n(&control->out_frames, nextFrames, __ATOMIC_RELEASE);
     }
 }
 
@@ -440,12 +480,12 @@ bool SwitchHDA::stopCommands()
 {
     if (!powered)
         return true;
+    const uint32_t gen = stateGen;
     coreWrite(INTCTL, 0);
     field(CORBCTL, 0xff, 0);
     field(RIRBCTL, 0xff, 0);
     // Command engines have no stop interrupt; both RUN bits must read zero before CRST (Intel 3.3.7).
-    if (!switch_mmio_wait32(registers, kBar + CORBCTL, kRun, 0, 1000) ||
-        !switch_mmio_wait32(registers, kBar + RIRBCTL, kRun, 0, 1000)) {
+    if (!waitCoreBit(CORBCTL, kRun, 0, 1000, gen) || !waitCoreBit(RIRBCTL, kRun, 0, 1000, gen)) {
         IOLog("SwitchAudio: HDA command DMA did not stop\n");
         return false;
     }
@@ -456,8 +496,10 @@ void SwitchHDA::disconnect()
 {
     ++stateGen;
     attached = ready = false;
-    if (gate)
+    if (gate) {
         gate->commandWakeup(&waitToken, false);
+        gate->commandWakeup(&busy, false);
+    }
     stop();
     stopCommands();
     if (control)
@@ -465,15 +507,22 @@ void SwitchHDA::disconnect()
     responseValid = false;
     if (pending) {
         pending = false;
-        gate->commandWakeup(&pending, false);
+        if (gate)
+            gate->commandWakeup(&pending, false);
     }
 }
 
 bool SwitchHDA::prepare(IOBufferMemoryDescriptor *ring)
 {
-    output = ring;
+    if (!ring || !gate)
+        return false;
+    if (output != ring) {
+        ring->retain();
+        OSSafeReleaseNULL(output);
+        output = ring;
+    }
     if (!prepared && !prepareHardware()) {
-        release();
+        releaseHardware();
         IOLog("SwitchAudio: HDA initialization failed\n");
         return false;
     }
@@ -494,43 +543,36 @@ bool SwitchHDA::connect(uint32_t formats)
 
 IOReturn SwitchHDA::start()
 {
-    while (starting)
-        gate->commandSleep(&starting, THREAD_UNINT);
+    if (!gate || !control)
+        return kIOReturnNotReady;
+    const BusyGuard guard(this);
     if (!ready || !attached)
         return kIOReturnNotReady;
     if (control->state)
         return kIOReturnSuccess;
     if (!stop())
         return kIOReturnTimeout;
-    starting = true;
     const uint32_t gen = stateGen;
     const uint16_t format = switch_hda_stream_format(control->sample_bits, control->rate);
     const uint32_t frameBytes = control->sample_bits == 16 ? 4 : 8;
     const uint32_t bytes = SWITCH_AUDIO_RING_FRAMES * frameBytes;
     const uint32_t periodBytes = SWITCH_HDA_PERIOD_FRAMES * frameBytes;
+    const uint64_t outputPA = physicalDma32(output, bytes);
+    if (!outputPA || !validDma32(commands.pa, commands.size))
+        return kIOReturnNoMemory;
     if (!ringEmpty) {
         bzero(output->getBytesNoCopy(), bytes);
         switch_dcache_clean(output->getBytesNoCopy(), bytes);
     }
     coreWrite(stream, kStreamReset);
-    if (!waitCoreBit(stream, kStreamReset, kStreamReset, 1000, gen)) {
-        starting = false;
-        gate->commandWakeup(&starting, false);
+    if (!waitCoreBit(stream, kStreamReset, kStreamReset, 1000, gen))
         return stateGen != gen ? kIOReturnAborted : kIOReturnTimeout;
-    }
     coreWrite(stream, 0);
-    if (!waitCoreBit(stream, kStreamReset, 0, 1000, gen)) {
-        starting = false;
-        gate->commandWakeup(&starting, false);
+    if (!waitCoreBit(stream, kStreamReset, 0, 1000, gen))
         return stateGen != gen ? kIOReturnAborted : kIOReturnTimeout;
-    }
-    if (!ready || !attached || !powered || stateGen != gen) {
-        starting = false;
-        gate->commandWakeup(&starting, false);
+    if (!ready || !attached || !powered || stateGen != gen)
         return kIOReturnAborted;
-    }
-    auto *bdl = reinterpret_cast<volatile uint32_t *>(commands.va + kBdlOffset);
-    const uint64_t outputPA = output->getPhysicalSegment(0, nullptr);
+    auto *const bdl = reinterpret_cast<volatile uint32_t *>(commands.va + kBdlOffset);
     for (uint32_t i = 0; i < kPeriods; ++i) {
         bdl[i * 4] = static_cast<uint32_t>(outputPA + i * periodBytes);
         bdl[i * 4 + 1] = 0;
@@ -544,8 +586,8 @@ IOReturn SwitchHDA::start()
     coreWrite(stream + SD_BDPL, static_cast<uint32_t>(commands.pa + kBdlOffset));
     coreWrite(stream + SD_BDPU, 0);
     lastPeriod = 0;
-    control->out_frames = 0;
-    control->out_written = 0;
+    __atomic_store_n(&control->out_frames, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&control->out_written, 0, __ATOMIC_RELEASE);
     control->anchor_host = mach_absolute_time();
     control->state = SwitchAudioOutputRunning;
     coreWrite(INTCTL, core(INTCTL) | streamBit);
@@ -554,8 +596,6 @@ IOReturn SwitchHDA::start()
     periodsRun = 0;
 #endif
     coreWrite(stream, kStreamTag1 | stripe << kStreamStripeShift | kStreamInterrupts | kRun);
-    starting = false;
-    gate->commandWakeup(&starting, false);
     return kIOReturnSuccess;
 }
 
@@ -566,7 +606,7 @@ void SwitchHDA::sleep(bool entering)
         power(false);
 }
 
-void SwitchHDA::release()
+void SwitchHDA::releaseHardware()
 {
     disconnect();
     if (powered)
@@ -578,7 +618,14 @@ void SwitchHDA::release()
     switch_dma_free(&tables);
     prepared = false;
     registers = nullptr;
+    OSSafeReleaseNULL(output);
+}
+
+void SwitchHDA::release()
+{
+    releaseHardware();
     powerOffTimer = nullptr;
     workLoop = nullptr;
     gate = nullptr;
+    control = nullptr;
 }

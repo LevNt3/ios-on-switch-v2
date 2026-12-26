@@ -2,6 +2,7 @@
 // BoImport: a task's pages wired for the GPU.
 #include <kern/thread.h>
 #include <switch/stall.h>
+#include <switch/tiled_fault.h>
 #include "TegraGM20BUserClientInternal.h"
 #include "SwitchGpuSmmu.h"
 #include "TegraGM20BComp.h"
@@ -99,10 +100,8 @@ class CreationWiring
 public:
 	CreationWiring(uint32_t surfaceId, task_t task)
 	{
-		OSObject *surface = surfaceId ? tgm_surface_lookup(surfaceId, task) : nullptr;
-		memory_ = surface ? tegra_gm20b_prefault_take(surface) : nullptr;
-		if (surface)
-			surface->release();
+		surface_ = surfaceId ? tgm_surface_lookup(surfaceId, task) : nullptr;
+		memory_ = surface_ ? tegra_gm20b_prefault_take(surface_) : nullptr;
 	}
 
 	~CreationWiring()
@@ -111,6 +110,8 @@ public:
 			memory_->complete(kIODirectionInOut);
 			memory_->release();
 		}
+		if (surface_)
+			surface_->release();
 	}
 
 	CreationWiring(const CreationWiring &) = delete;
@@ -121,7 +122,13 @@ public:
 		return memory_ != nullptr;
 	}
 
+	OSObject *surface() const
+	{
+		return surface_;
+	}
+
 private:
+	OSObject *surface_ = nullptr;
 	IOMemoryDescriptor *memory_ = nullptr;
 };
 }  // namespace
@@ -174,12 +181,19 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 		// hands over image bytes it maps read-only); a read-only BO is mapped read-only in the GPU, so a GPU write to
 		// it is an MMU fault (a panic naming it), never a store into memory the task cannot write.
 		const IOOptionBits directions[2] = {kIODirectionInOut, kIODirectionOut};
+		uint64_t mapStart = 0, mapEnd = 0;
+		uint32_t mapCache = 0;
+		int mapWritable = 1;
+		const bool knownReadOnly =
+			switch_vm_mapping_bounds(task_, in->address, &mapStart, &mapEnd, &mapCache,
+						 &mapWritable) &&
+			!mapWritable && in->bytes <= mapEnd - in->address;
 #if TGM_STATS
 		// a wire still blocked after 50 ms names the VM wait it is in (25 Nov: 658 ms at 0% CPU)
 		switch_stall_watch *watch = switch_stall_watch_begin(
 			current_thread(), 50000000ULL, "tegra-gm20b: BoImport's wire");
 #endif
-		for (int i = 0; i < 2 && !bo->wired; i++) {
+		for (int i = knownReadOnly ? 1 : 0; i < 2 && !bo->wired; i++) {
 			bo->wired = IOMemoryDescriptor::withAddressRange(in->address, in->bytes,
 									 directions[i], task_);
 			wire[i] = bo->wired ? bo->wired->prepare() : kIOReturnNoMemory;
@@ -198,7 +212,9 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 		lap(1);
 	}
 	if (!ret && in->surface_id) {
-		bo->surface = switch_gpu_surface_hold(in->surface_id, task_, bo->pas, bo->npages);
+		bo->surface = switch_gpu_surface_hold_existing(creation.surface(), in->surface_id,
+							       bo->pas, bo->npages,
+							       static_cast<int>(creation.held()));
 		if (!bo->surface) {
 			ret = kIOReturnBadArgument;
 		} else {
@@ -223,12 +239,19 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 	}
 	// Registered for the coherency every process's IOSurfaceLock/Unlock of the surface drives (TegraGM20BCoherency.cpp):
 	// writable (the GPU may write it) unless the task maps the pages read-only.
+	// Only untile deferred pages up front for non-IOSurface imports; IOSurface re-imports adopt parked tiled state.
 	int covered = 0;
-	tgm_coherency_rows_at(bo->pas[0]);
+	if (!in->surface_id)
+		tgm_coherency_rows_at(bo->pas[0]);
 	const int gpuWrites =
 		static_cast<int>(!bo->readOnly && (in->flags & TegraGM20BImportGpuReads) == 0u);
 	bo->coh = tgm_coherency_add(bo->pas[0], in->surface_id, bo->pas, bo->npages,
 				    static_cast<int>(!bo->readOnly), gpuWrites, &covered);
+	// Paired with askLayout's SEQ_CST fence before disconnecting PTEs so a wire racing with tiling never leaves raw
+	// user PTEs exposed for block-linear pages.
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (!bo->wiring && bo->coh && tgm_coh_is_block_linear(bo->coh))
+		tgm_cpu_disconnect_pages(bo->pas, bo->npages);
 	bo->backing = switch_gpu_pin_memory(bo->pas, bo->npages, in->surface_id, bo->wired, true);
 	if (bo->surface)
 		bo->surface->retain();
@@ -257,7 +280,7 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 		releaseBo(bo);
 		return ioreturn(refused);
 	}
-	const bool wantCompMem = in->surface_id != 0 && (bo->npages % TGM_COMP_PAGES) == 0 &&
+	const bool wantCompMem = in->surface_id != 0 && bo->npages >= TGM_COMP_PAGES &&
 				 switch_gpu_smmu_ready() && switch_gpu_compression_on();
 	const bool wantBigMem = !wantCompMem && in->surface_id != 0 &&
 				bo->npages >= SWITCH_GPU_SMMU_GRANULE_PAGES &&
@@ -325,8 +348,12 @@ IOReturn AGXDeviceUserClient::boImport(const TegraGM20BAbiBoImport *in,
 	// clean of a fresh surface's pages, wired and unwritten since, already did that (TegraGM20BSurfacePrefault.cpp).
 	const bool cleans =
 		tegra_gm20b_import_cleans(covered, creation.held(), fresh != 0, gpuWrites != 0);
-	if (cleans)
-		tgm_cpu_clean_pages(bo->pas, bo->npages);
+	if (cleans) {
+		if (bo->readOnly)
+			tgm_cpu_clean_pages(bo->pas, bo->npages);
+		else
+			tgm_cpu_clean_inval_pages(bo->pas, bo->npages);
+	}
 	if (!covered)
 		tgm_coherency_cleaned(bo->coh);
 	lap(3);

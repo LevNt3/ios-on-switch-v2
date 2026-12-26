@@ -18,13 +18,9 @@ struct CAGlassSplitScene: GPUScene {
     let framework = true
     let name = "CA 27 Liquid Glass over content: one draw on its split twin against tiles on its whole program"
 
-    static let size = 256
+    static let size = CAGlassScene.size
     static let tiles = 8
-    static let line =
-        "R ok=1 label=com.apple.coreanimation.PBGRABsovXmw_TgbhA3Xhf_Isrc_Isrc samples=1 topo=0 ds=0/0"
-            + " c0=80:15:1:1:5:0:1:5:0 c1=115:0:0:1:0:0:1:0:0 c2=55:0:0:1:0:0:1:0:0"
-            + " a0=31:0:1:48:1:1 a1=29:16:1:48:1:1 a2=29:24:1:48:1:1 a3=27:32:1:48:1:1"
-            + " | v variable_blur_vert_lph  | f glass_background_all_lph  | "
+    static let line = CAGlassScene.passes[1].line
     static let xrLines = [
         ("b3a8", CAGlassSplitScene.xrLine("Pb3a8BsovXmw_TgsaA3Xhf_Isrc", format: 550)),
         ("xr", CAGlassSplitScene.xrLine("Pw30rBsovXmw_TgsaA3Xhf_Isrc", format: 554)),
@@ -163,11 +159,13 @@ struct CAGlassSplitScene: GPUScene {
             )
             == kCVReturnSuccess, let buffer, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
         else { throw TestFailure("no b3a8 pixel buffer") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 550)!, width: Self.size, height: Self.size, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 550)!,
+            Self.size,
+            Self.size,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no 550 texture over a b3a8 surface")
         }
@@ -223,11 +221,11 @@ struct CAGlassSplitScene: GPUScene {
                 .wholePrograms(in: commands) {
                 throw TestFailure("the raw whole-program control was unavailable before commit")
             }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = frame.target
-            pass.colorAttachments[0].loadAction = frame.content == nil ? .clear : .load
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(
+                frame.target,
+                load: frame.content == nil ? .clear : .load,
+                clear: MTLClearColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
+            )
             for (index, texture) in frame.scratch.enumerated() {
                 pass.colorAttachments[index + 1].texture = texture
                 pass.colorAttachments[index + 1].loadAction = .clear

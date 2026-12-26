@@ -28,33 +28,23 @@ struct Rg8SrgbTargetTest: HWTest {
     static let over = SIMD4<Float>(0.8, 0.1, 0.3, 0.37)
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        let parts: [(key: String, run: (GPU, [MTLTexture]) async throws -> Int)] = [
-            ("sweep", Self.swept), ("clears", Self.cleared), ("blend", Self.blended),
-        ]
-        for part in parts {
-            do {
-                let targets = try [MTLPixelFormat.rg8Unorm_srgb, .rgba8Unorm_srgb].map {
-                    try gpu.texture($0, Self.side, Self.side)
+        try await FacadeRun.judged { gpu, metrics, checks in
+            let parts: [(key: String, run: (GPU, [MTLTexture]) async throws -> Int)] = [
+                ("sweep", Self.swept), ("clears", Self.cleared), ("blend", Self.blended),
+            ]
+            for part in parts {
+                do {
+                    let targets = try [MTLPixelFormat.rg8Unorm_srgb, .rgba8Unorm_srgb].map {
+                        try gpu.texture($0, Self.side, Self.side)
+                    }
+                    let off = try await part.run(gpu, targets)
+                    metrics.set(part.key + "_off", off)
+                    checks.append(("\(part.key): every RG8 texel the RGBA8 one's first two bytes", off == 0))
+                } catch {
+                    checks.append(("\(part.key): \(GPU.describe(error))", false))
                 }
-                let off = try await part.run(gpu, targets)
-                metrics.set(part.key + "_off", off)
-                checks.append(("\(part.key): every RG8 texel the RGBA8 one's first two bytes", off == 0))
-            } catch {
-                checks.append(("\(part.key): \(GPU.describe(error))", false))
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func pass(
@@ -74,22 +64,15 @@ struct Rg8SrgbTargetTest: HWTest {
         let data = try gpu.buffer(values ?? [])
         var width = UInt32(side)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = load
-            pass.colorAttachments[0].clearColor = clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: load, clear: clear))!
             if let blend {
                 encoder.setRenderPipelineState(state)
                 GPU.draw(encoder, corners: GPU.fullScreen, color: blend)
             } else if values != nil {
                 encoder.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentBuffer(data, offset: 0, index: 0)
                 encoder.setFragmentBytes(&width, length: 4, index: 1)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder)
             }
             encoder.endEncoding()
         }

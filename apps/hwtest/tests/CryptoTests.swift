@@ -90,6 +90,7 @@ struct KeychainTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let account = "hwtest-\(UUID().uuidString)"
         let secret = Data((0 ..< 48).map { _ in UInt8.random(in: 0 ... 255) })
+        let updatedSecret = Data((0 ..< 48).map { _ in UInt8.random(in: 0 ... 255) })
         let base: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword, kSecAttrService: "com.brunostjohn.switch.hwtest",
             kSecAttrAccount: account,
@@ -106,13 +107,37 @@ struct KeychainTest: HWTest {
         query[kSecReturnData] = true
         var result: CFTypeRef?
         let copied = SecItemCopyMatching(query as CFDictionary, &result)
+        let updated = SecItemUpdate(base as CFDictionary, [kSecValueData: updatedSecret] as CFDictionary)
+        var updatedResult: CFTypeRef?
+        let copiedUpdated = SecItemCopyMatching(query as CFDictionary, &updatedResult)
         let deleted = SecItemDelete(base as CFDictionary)
+
+        let passcodeBase: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword, kSecAttrService: "com.brunostjohn.switch.hwtest",
+            kSecAttrAccount: "\(account)-akpu",
+        ]
+        var passcodeAdd = passcodeBase
+        passcodeAdd[kSecValueData] = secret
+        passcodeAdd[kSecAttrAccessible] = kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly
+        let akpuStatus = SecItemAdd(passcodeAdd as CFDictionary, nil)
+        if akpuStatus == errSecSuccess {
+            SecItemDelete(passcodeBase as CFDictionary)
+        }
+
         var metrics = Metrics()
         metrics.set("copy_status", Int(copied))
+        metrics.set("update_status", Int(updated))
+        metrics.set("update_copy_status", Int(copiedUpdated))
         metrics.set("delete_status", Int(deleted))
+        metrics.set("akpu_status", Int(akpuStatus))
         return .judged(
             [
                 ("reads back the secret", copied == errSecSuccess && (result as? Data) == secret),
+                (
+                    "updates and reads back the secret",
+                    updated == errSecSuccess && copiedUpdated == errSecSuccess && (updatedResult as? Data) ==
+                        updatedSecret
+                ),
                 ("deletes it", deleted == errSecSuccess),
             ],
             metrics

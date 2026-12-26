@@ -159,3 +159,21 @@ TEST(GM20BOverlapOrder, YcbcrPlanesThatMeetKeepTheLaterQuadAndOrOneQuadsBytes)
             EXPECT_EQ(stores(64 + 16 * k + b), want) << "chroma row " << k << " byte " << b;
         }
 }
+
+TEST(GM20BOverlapOrder, QuarterTurnedPlainRowsKeepUpperTileRowsOverLower)
+{
+    const auto every = [](uint32_t, uint32_t) {
+        return true;
+    };
+    for (const uint8_t turn : {uint8_t(1), uint8_t(3)}) {
+        gm20b::OverlapRows s = gm20b::overlapRowsOf(128, 40 * 16, 40, 16, 16, 1, 1);
+        s.tiles = frameOfTurned(turn, 40, 40);
+        for (uint32_t e = 8; e <= 343; e++) {
+            uint32_t row = 0, offset = 0;
+            ASSERT_TRUE(gm20b::overlapWinner(s, e * 16, every, row, offset)) << "turn " << int(turn) << " elem " << e;
+            const uint32_t want = turn == 1 ? std::min((e - 8) / 8, 39u) : (e < 32 ? 0u : (e - 24) / 8);
+            EXPECT_EQ(row, want) << "turn " << int(turn) << " elem " << e;
+            EXPECT_EQ(offset, e * 16 - row * 128) << "turn " << int(turn) << " elem " << e;
+        }
+    }
+}

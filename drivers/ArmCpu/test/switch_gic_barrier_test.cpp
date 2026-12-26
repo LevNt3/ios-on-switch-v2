@@ -197,7 +197,7 @@ TEST(SwitchGicBarriers, UnmaskHasNoBarrierAndAThreadMaskKeepsItsDsb)
     switchgic::maskFromThread([] {
         note("icenabler");
     });
-    EXPECT_EQ(gTrace, (Trace{"icenabler", "dsb sy"}));
+    EXPECT_EQ(gTrace, (Trace{"icenabler", "dsb oshst"}));
 }
 
 // disableInterrupt on another core against the vector's runs: once the disabler has seen interruptActive clear after

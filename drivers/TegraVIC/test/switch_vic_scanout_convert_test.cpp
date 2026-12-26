@@ -8,11 +8,8 @@
 #define IONewZero(type, count)         static_cast<type *>(std::calloc(count, sizeof(type)))
 #define IODelete(pointer, type, count) std::free(pointer)
 #include "../SwitchVICScanoutConvert.cpp"
-
-struct SwitchVICMapping {
-    switch_gpu_backing *backing;
-    uint64_t address;
-};
+#define SWITCH_VIC_TEST_CUSTOM_TRAITS 1
+#include "switch_vic_test_common.h"
 
 struct switch_gpu_cpu_lease {};
 
@@ -41,16 +38,6 @@ extern "C" const TegraVICTraits *tegra_vic_traits()
     return missingTraits ? nullptr : &kTegraVICTraits;
 }
 
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
-}
-
 extern "C" void switch_gpu_backing_retain(switch_gpu_backing *backing)
 {
     ++backing->refs;
@@ -66,7 +53,7 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing, switch_
 }
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *token,
-                                              switch_gpu_cpu_lease **lease)
+                                              switch_gpu_snapshot_lease *lease)
 {
     EXPECT_EQ(backing, &targetBacking);
     EXPECT_EQ(submissions, 1u);
@@ -74,7 +61,7 @@ extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switc
     if (exportError)
         return exportError;
     *token = {kFence, 2, SWITCH_GPU_ENGINE_VIC, 11};
-    *lease = &targetLease;
+    *lease = {&targetLease, backing, 0};
     return 0;
 }
 
@@ -86,7 +73,7 @@ SwitchVICMapping *switch_vic_mapping_acquire(switch_gpu_backing *backing, bool w
         return nullptr;
     ++mappings;
     ++backing->refs;
-    return new SwitchVICMapping{backing, writable ? 0x40000000u : 0x30000000u};
+    return new SwitchVICMapping{writable ? 0x40000000u : 0x30000000u, backing};
 }
 
 void switch_vic_mapping_release(SwitchVICMapping *mapping)
@@ -96,11 +83,6 @@ void switch_vic_mapping_release(SwitchVICMapping *mapping)
     --mappings;
     --mapping->backing->refs;
     delete mapping;
-}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *mapping)
-{
-    return mapping->address;
 }
 
 int switch_vic_submit_checked(const TegraVICJob *job, uint32_t count, const TegraVICAcquire *acquire,
@@ -144,7 +126,7 @@ protected:
         callbackContext = nullptr;
         uses.clear();
         guards.clear();
-        source.lease = &sourceLease;
+        source.lease.lease = &sourceLease;
         source.view.native = &sourceBacking;
         source.view.logical = &logicalBacking;
         source.view.guard = {&logicalBacking, &sourceGeneration, 1};
@@ -209,7 +191,7 @@ TEST_F(SwitchVICScanoutConvert, PublishesExactNativeDependenciesAndKeepsMapsUnti
     EXPECT_EQ(mappings, 2u);
     EXPECT_EQ(output.view.producer.value, kFence);
     EXPECT_EQ(output.view.producer.engine, uint32_t(SWITCH_GPU_ENGINE_VIC));
-    EXPECT_EQ(output.lease, &targetLease);
+    EXPECT_EQ(output.lease.lease, &targetLease);
     EXPECT_EQ(output.view.layout.planes[0].pitch, 512u);
     EXPECT_EQ(output.view.layout.planes[0].bytes, 32768u);
     EXPECT_EQ(output.allocation.allocation_generation, 4u);
@@ -233,7 +215,7 @@ TEST_F(SwitchVICScanoutConvert, RejectedSubmissionReleasesMapsAndNeverExports)
     EXPECT_EQ(submit(), -16);
     EXPECT_EQ(mappings, 0u);
     EXPECT_EQ(exports, 0u);
-    EXPECT_EQ(output.lease, nullptr);
+    EXPECT_FALSE(output.lease);
 }
 
 TEST_F(SwitchVICScanoutConvert, FailedSnapshotDoesNotReleaseMappingsOfAlreadyAcceptedConversion)
@@ -242,7 +224,7 @@ TEST_F(SwitchVICScanoutConvert, FailedSnapshotDoesNotReleaseMappingsOfAlreadyAcc
     EXPECT_EQ(submit(), -5);
     EXPECT_EQ(mappings, 2u);
     EXPECT_EQ(output.view.native, nullptr);
-    EXPECT_EQ(output.lease, nullptr);
+    EXPECT_FALSE(output.lease);
     finish();
     EXPECT_EQ(mappings, 0u);
 }
@@ -266,9 +248,9 @@ TEST_F(SwitchVICScanoutConvert, RejectsBoundsAndAliasingBeforeMapping)
 
 TEST_F(SwitchVICScanoutConvert, RequiresImmutableInputAndReadyTraits)
 {
-    source.lease = nullptr;
+    source.lease = {};
     EXPECT_EQ(submit(), -22);
-    source.lease = &sourceLease;
+    source.lease.lease = &sourceLease;
     ready = false;
     EXPECT_EQ(submit(), -19);
     ready = true;

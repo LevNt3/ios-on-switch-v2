@@ -34,6 +34,10 @@ fn plan(form: LocalSizeForm, multi_region: bool) -> DispatchPlan {
         keys: SpecKey::dispatch_keys(Stage::Kernel),
         folded_groups: false,
         wrapper_groups: false,
+        mask_grid: false,
+        mask_early_return: false,
+        masked_guards: BTreeSet::new(),
+        cooperative_slice: false,
     }
 }
 

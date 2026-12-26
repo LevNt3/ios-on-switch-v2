@@ -143,26 +143,3 @@ def copy_writable(source: str | Path, target: str | Path) -> None:
 def copy_tree(source: str | Path, target: str | Path) -> None:
     """Copy a tree's contents (files Bazel stages as symlinks become files; links inside it become copies)."""
     shutil.copytree(source, target, symlinks=False, dirs_exist_ok=True, copy_function=copy_writable)
-
-
-def resolve_links(root: str | Path) -> None:
-    """Replace every symbolic link below root by a copy of what it names.
-
-    Kernel.framework's Headers -> Versions/Current/Headers and Versions/Current -> A, as XNU's installhdrs makes them.
-    Tree artifacts stay self-contained: a cache that hands out a tree's links but not their targets (Bazel's build
-    without the bytes) would otherwise leave them dangling, and Bazel then re-runs the action on every build.
-    """
-    root = Path(root)
-    while True:
-        links = sorted((p for p in root.rglob('*') if p.is_symlink()), key=lambda p: len(p.parts))
-        if not links:
-            return
-        link = links[0]
-        target = link.resolve()
-        if not str(target).startswith(str(root.resolve()) + '/'):
-            sys.exit(f'{link} links outside the tree: {target}')
-        link.unlink()
-        if target.is_dir():
-            shutil.copytree(target, link, symlinks=True)
-        else:
-            shutil.copy2(target, link)

@@ -39,6 +39,7 @@ struct AVDEmitter {
     dispatch_queue_t queue;
     NVDECClient *client;
     VTVideoDecoderSession session;
+    VTTileDecoderSession tileSession;
     bool closed;
     Job jobs[kJobs];
     Output pool[kPool];
@@ -206,7 +207,9 @@ AVDEmitter *avd_emitter_create(NVDECClient *client)
     AVDEmitter *e = calloc(1, sizeof(*e));
     if (!e)
         return NULL;
-    e->queue = dispatch_queue_create("com.brunostjohn.switch.avd.completions", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    e->queue = dispatch_queue_create("com.brunostjohn.switch.avd.completions", attr);
     if (!e->queue) {
         free(e);
         return NULL;
@@ -280,9 +283,13 @@ static void drainLocked(AVDEmitter *e)
         e->latencyCount++;
 #endif
         const VTVideoDecoderSession session = e->closed ? NULL : e->session;
+        const VTTileDecoderSession tileSession = e->closed ? NULL : e->tileSession;
         const uint64_t sequence = out->sequence;
         pthread_mutex_unlock(&e->lock);
-        if (session)
+        if (tileSession)
+            VTDecoderSessionEmitDecodedTile(tileSession, (int64_t)(intptr_t)out->frame, out->status,
+                                            out->dropped ? kVTDecodeInfo_FrameDropped : 0, NULL);
+        else if (session)
             VTDecoderSessionEmitDecodedFrame(session, out->frame, out->status,
                                              out->image ? 0 : kVTDecodeInfo_FrameDropped, out->image);
         releaseOutput(e, out);
@@ -325,6 +332,13 @@ void avd_emitter_set_session(AVDEmitter *e, VTVideoDecoderSession session)
 {
     pthread_mutex_lock(&e->lock);
     e->session = session;
+    pthread_mutex_unlock(&e->lock);
+}
+
+void avd_emitter_set_tile_session(AVDEmitter *e, VTTileDecoderSession session)
+{
+    pthread_mutex_lock(&e->lock);
+    e->tileSession = session;
     pthread_mutex_unlock(&e->lock);
 }
 
@@ -519,6 +533,7 @@ void avd_emitter_close(AVDEmitter *e)
     pthread_mutex_lock(&e->lock);
     e->closed = true;
     e->session = NULL;
+    e->tileSession = NULL;
     while (e->draining && !pthread_equal(e->drainer, self)) {
         e->waiters++;
         pthread_cond_wait(&e->emitted, &e->lock);

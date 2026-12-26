@@ -25,10 +25,18 @@
 //   static void ended(uint32_t slot, int result);                 result: physical()'s, for the engine to join with
 //                                                                  its semantic outcome
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include "SwitchHost1xFence.h"
 #include "TegraHost1x.h"
 #include "../TegraGM20B/SwitchGpuBridge.h"
+
+#if !defined(KERNEL) && !defined(SWITCH_HOST1X_FENCE_REMOVE_DEFINED)
+extern "C" __attribute__((weak)) bool switch_host1x_fence_remove(switch_host1x_fence *)
+{
+    return true;
+}
+#endif
 
 // The other host1x engines' jobs a job's stream waits for by syncpoint, a slot per engine: each engine has one job
 // syncpoint, so its newest job stands for every older one (the syncpoint passes them first, and a cancellation fails
@@ -88,6 +96,7 @@ struct SwitchHost1xInputFence {
 
 struct SwitchHost1xStage {
     switch_host1x_fence fence;
+    switch_host1x_fence deferred;
     SwitchHost1xProducers producers;
     SwitchHost1xInputFence produced[SwitchHost1xProducers::kMax];
     uint32_t hardware, inputs, successor, final, boundUs;
@@ -99,7 +108,7 @@ struct SwitchHost1xStage {
 template <class Engine, uint32_t Slots> class SwitchHost1xStages {
 public:
     static constexpr int kCancelled = -5;
-    inline static SwitchHost1xStage stages[Slots] = {};
+    static SwitchHost1xStage stages[Slots];
 
     // Under the engine's lock, once the job's slot is published and its batch committed; `ahead` is the slot of the
     // job queued just before it, or Slots. A job with a bridge has its bound started by the bridge's completion, so a
@@ -114,11 +123,11 @@ public:
         stage.producers = producers;
         stage.bridgeSyncpt = bridgeSyncpt;
         stage.bridgeThreshold = bridgeThreshold;
-        const uint32_t own = (bridge ? 1 : 0) + producers.foreignCount(syncpt);
-        stage.hardware = 1 + own;
-        stage.inputs = own + 1;  // and start's own hold on them, given back once every input is armed
+        const uint32_t own = (bridge ? 1u : 0u) + producers.foreignCount(syncpt);
+        stage.hardware = 1u + own;
+        stage.inputs = own + 1u;  // and start's own hold on them, given back once every input is armed
         stage.successor = kNoSuccessor;
-        stage.final = semantic ? 2 : 1;
+        stage.final = semantic ? 2u : 1u;
         stage.boundUs = boundUs;
         stage.physical = 1;
         stage.ended = false;
@@ -144,8 +153,18 @@ public:
             stage.successor = kInputsReady;
             return switch_host1x_fence_add(&stage.fence, boundUs);
         }
-        if (const int error = switch_host1x_fence_add(&stage.fence, 0))
+        // Hold +1 on stage.hardware across start() so an instant syncpoint completion on another CPU cannot invoke
+        // Engine::physical() / Engine::ended() before every input fence is armed.
+        ++stage.hardware;
+        if (const int error = switch_host1x_fence_add(&stage.fence, 0)) {
+            if (behind) {
+                uint32_t expected = slot;
+                (void)__atomic_compare_exchange_n(&stages[ahead].successor, &expected, kNoSuccessor, false,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            }
             return error;
+        }
+        uint32_t armedInputs = 0;
         for (uint32_t i = 0; i < SwitchHost1xProducers::kMax; ++i) {
             if (!producers.foreign(i, syncpt))
                 continue;
@@ -153,10 +172,30 @@ public:
             input.slot = slot;
             switch_host1x_fence_init(&input.fence, producers.tokens[i].queue,
                                      static_cast<uint32_t>(producers.tokens[i].value), produced);
-            if (const int error = switch_host1x_fence_add(&input.fence, 0))
+            if (const int error = switch_host1x_fence_add(&input.fence, 0)) {
+                if (behind) {
+                    uint32_t expected = slot;
+                    (void)__atomic_compare_exchange_n(&stages[ahead].successor, &expected, kNoSuccessor, false,
+                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                }
+                (void)switch_host1x_fence_remove(&stage.fence);
+                for (uint32_t j = 0; j < i; ++j)
+                    if (armedInputs & (1u << j))
+                        (void)switch_host1x_fence_remove(&stage.produced[j].fence);
                 return error;
+            }
+            armedInputs |= 1u << i;
         }
         inputStep(stage);
+        if (!__atomic_sub_fetch(&stage.hardware, 1u, __ATOMIC_ACQ_REL)) {
+            // Every fence and upstream input already retired while start() held its +1 ref; defer Engine::physical() /
+            // Engine::ended() onto host1x's work loop so start() never invokes Engine::ended() under the engine's lock.
+            stage.singleHardware = true;
+            __atomic_store_n(&stage.hardware, 1u, __ATOMIC_RELEASE);
+            switch_host1x_fence_init(&stage.deferred, syncpt, tegra_host1x_syncpt_read(syncpt), settled);
+            if (switch_host1x_fence_add(&stage.deferred, 0))
+                hardwareStep(stage);
+        }
         return 0;
     }
 
@@ -262,17 +301,34 @@ private:
         hardwareStep(stage);
     }
 
+    static void settled(switch_host1x_fence *fence, int)
+    {
+        auto &stage = *reinterpret_cast<SwitchHost1xStage *>(reinterpret_cast<uint8_t *>(fence) -
+                                                             offsetof(SwitchHost1xStage, deferred));
+        hardwareStep(stage);
+    }
+
     // The last input starts the bound, and is the next job's input from the job ahead of it.
     static void inputStep(SwitchHost1xStage &stage)
     {
         if (__atomic_sub_fetch(&stage.inputs, 1u, __ATOMIC_ACQ_REL))
             return;
-        switch_host1x_fence_watch(&stage.fence, stage.boundUs);
-        const uint32_t next = __atomic_exchange_n(&stage.successor, kInputsReady, __ATOMIC_ACQ_REL);
-        if (next < Slots) {
-            inputStep(stages[next]);
-            hardwareStep(stages[next]);
+        uint32_t hardwarePending[Slots];
+        uint32_t hardwareCount = 0;
+        SwitchHost1xStage *cur = &stage;
+        for (;;) {
+            switch_host1x_fence_watch(&cur->fence, cur->boundUs);
+            const uint32_t next = __atomic_exchange_n(&cur->successor, kInputsReady, __ATOMIC_ACQ_REL);
+            if (next >= Slots)
+                break;
+            if (hardwareCount < Slots)
+                hardwarePending[hardwareCount++] = next;
+            cur = &stages[next];
+            if (__atomic_sub_fetch(&cur->inputs, 1u, __ATOMIC_ACQ_REL))
+                break;
         }
+        for (uint32_t i = hardwareCount; i-- > 0;)
+            hardwareStep(stages[hardwarePending[i]]);
     }
 
     static void foldProducerFailure(SwitchHost1xStage &stage)
@@ -305,3 +361,5 @@ private:
         Engine::ended(slotOf(stage), __atomic_load_n(&stage.physical, __ATOMIC_ACQUIRE));
     }
 };
+
+template <class Engine, uint32_t Slots> SwitchHost1xStage SwitchHost1xStages<Engine, Slots>::stages[Slots] = {};

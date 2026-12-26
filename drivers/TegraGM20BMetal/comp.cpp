@@ -108,6 +108,68 @@ void Device::compAsk(const CompWant &w)
     compStart();
 }
 
+void Device::compAskChunk(uint32_t kind, uint64_t bytes)
+{
+    if (!kind || !bytes)
+        return;
+    compAsk({compBytes(bytes), kind, true});
+}
+
+void Device::compWarmRenderServer()
+{
+    if (!(k_.info().flags & TegraGM20BInfoCompression))
+        return;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed) ||
+        k_.probeDirect.load(std::memory_order_relaxed))
+        return;
+#endif
+    const uint64_t chunkBytes = compChunkBytes();
+    for (const uint32_t kind : {uint32_t(kCompKindC32), uint32_t(kCompKindC64)}) {
+        {
+            std::lock_guard<gm20b::Mutex> l(lock_);
+            if (closing_ || stopping_ || compPool_.hasKind(kind))
+                continue;
+        }
+        Bo bo;
+        if (k_.allocCompressible(chunkBytes, bo) != KERN_SUCCESS)
+            continue;
+        if (k_.bindCompressed(bo, kind) != KERN_SUCCESS) {
+            k_.free(bo);
+            continue;
+        }
+        set_.add(k_, bo, TegraGM20BSurfaceWrite);
+        bool drop = false;
+        {
+            std::lock_guard<gm20b::Mutex> l(lock_);
+            if (closing_ || stopping_) {
+                drop = true;
+            } else {
+                compPool_.addChunk(bo, kind, commits(), compClock());
+                SWITCH_METAL_DIAGNOSTIC(stats.compMade++);
+                SWITCH_METAL_DIAGNOSTIC(stats.compHeld++);
+                SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes += bo.bytes);
+            }
+        }
+        if (drop)
+            k_.free(bo);
+    }
+}
+
+void Device::compPrearmHeap()
+{
+    if (!(k_.info().flags & TegraGM20BInfoCompression))
+        return;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    if (probePlainPrivate.load(std::memory_order_relaxed) || probePlainMemory.load(std::memory_order_relaxed) ||
+        k_.probeDirect.load(std::memory_order_relaxed))
+        return;
+#endif
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    if (!closing_ && !stopping_ && !compPool_.hasKind(kCompKindC32))
+        compAskChunk(kCompKindC32, compChunkBytes());
+}
+
 void Device::compStart()
 {
     if (!compThread_.joinable())
@@ -121,16 +183,20 @@ void Device::compStart()
             };
             for (;;) {
                 // what a process that commits nothing stopped using goes when it turns stale, not at its next commit
-                if (const uint64_t at = compDeadline())
+                const uint64_t at = compIdle_.sleeps(compDeadline());
+                if (at)
                     compWake_.wait_until(l, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(at)), asked);
                 else
                     compWake_.wait(l, asked);
+                compIdle_.woke();
                 if (stopping_)
                     return;
                 compRearm_ = false;
                 compMake(l);
                 zbcMake(l);
-                SWITCH_METAL_DIAGNOSTIC(compSettledRun(l));
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+                compSettledRun(l);
+#endif
                 if (stopping_)
                     return;
                 DeferredFrees deferred(*this);
@@ -143,6 +209,32 @@ void Device::compStart()
             }
         });
     compWake_.notify_one();
+}
+
+void Device::compRearmIdle(uint64_t dueNs)
+{
+    if (stopping_ || !dueNs)
+        return;
+    if (!compThread_.joinable()) {
+        compRearm_ = true;
+        compStart();
+        return;
+    }
+    if (!compIdle_.wakes(dueNs))
+        return;
+    compRearm_ = true;
+    compWake_.notify_one();
+}
+
+void Device::compLookNow()
+{
+    if (stopping_)
+        return;
+    compRearm_ = true;
+    if (!compThread_.joinable())
+        compStart();
+    else
+        compWake_.notify_one();
 }
 
 void Device::compPrearm(const Texture &m)
@@ -243,6 +335,12 @@ uint64_t Device::compEvictIdleReady(const CompWant &w, bool comptagExhausted, st
         }
     }
     comp_.ready.swap(kept);
+    const size_t before = evict.size();
+    freedBytes += compPool_.takeEmptyForShortage(w, comptagExhausted, freedBytes, evict);
+    for (size_t i = before; i < evict.size(); ++i) {
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeld--);
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes -= evict[i].bytes);
+    }
     return freedBytes;
 }
 
@@ -279,8 +377,8 @@ void Device::compMake(std::unique_lock<gm20b::Mutex> &l)
             break;
         }
         uint64_t evictedBytes = 0;
-        if (kr != KERN_SUCCESS && compShortage(kr) && !comp_.ready.empty()) {
-            if (comp_.fit(w.bytes, w.kind) != comp_.ready.end()) {
+        if (kr != KERN_SUCCESS && compShortage(kr) && (!comp_.ready.empty() || compPool_.liveChunkCount() != 0)) {
+            if (!w.chunk && comp_.fit(w.bytes, w.kind) != comp_.ready.end()) {
                 if (auto it = std::find(comp_.wanted.begin(), comp_.wanted.end(), w); it != comp_.wanted.end())
                     comp_.wanted.erase(it);
                 continue;
@@ -308,7 +406,16 @@ void Device::compMake(std::unique_lock<gm20b::Mutex> &l)
         if (auto it = std::find(comp_.wanted.begin(), comp_.wanted.end(), w); it != comp_.wanted.end())
             comp_.wanted.erase(it);
         if (kr == KERN_SUCCESS) {
-            compReadyPush(bo, w.kind);
+            if (w.chunk) {
+                compPool_.addChunk(bo, w.kind, commits(), compClock());
+                for (const auto &[texture, pw] : privateWants_)
+                    if (pw.kind == w.kind && compPool_.fits(w.kind, pw.bytes)) {
+                        privateMoveDue_.store(true, std::memory_order_relaxed);
+                        break;
+                    }
+            } else {
+                compReadyPush(bo, w.kind);
+            }
             if (evictedBytes)
                 compGaveBack();
             backingsChanged();
@@ -352,13 +459,13 @@ void Device::compStop()
     compWake_.notify_all();
     if (compThread_.joinable())
         compThread_.join();
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::unique_lock<gm20b::Mutex> l(lock_);
     compSettledRun(l);
 #endif
 }
 
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
 void Device::compWhenSettled(std::function<void()> settled)
 {
     {
@@ -422,6 +529,8 @@ uint64_t Device::compDeadline() const
             due(b->usedNs.load(std::memory_order_relaxed) + kCompIdleNs);
     for (const CompBo &r : comp_.ready)
         due(r.readyNs + kCompIdleNs);
+    if (const uint64_t poolDue = compPool_.nextIdleDeadline())
+        due(poolDue);
     return at ? std::max(at, compClock() + kCompRecheckNs) : 0;
 }
 
@@ -441,6 +550,14 @@ void Device::compTrim(uint64_t now, DeferredFrees &deferred)
             continue;
         }
         ++it;
+    }
+    std::vector<Bo> idleChunks;
+    compPool_.takeIdle(commits(), now, probeKinds, idleChunks);
+    for (const Bo &bo : idleChunks) {
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeld--);
+        SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes -= bo.bytes);
+        deferred.add({bo});
+        deferred.noteCompFreed();
     }
 }
 
@@ -465,15 +582,110 @@ void Device::clearZbc(const Texture &t, bool full, const uint32_t v[4])
 {
     if (!t.comptags)
         return;
-    bool held = zbcBootColor(t.format, v);
+    uint32_t l2_0 = 0;
+    bool held = zbcBootColorL2(t.format, v, l2_0);
     TegraGM20BAbiZbc e;
-    if (!held && full) {
-        if (zbcColorEntry(t.format, v, e))
-            held = zbcHeld(e);
-        else
+    if (!held) {
+        if (zbcColorEntry(t.format, v, e)) {
+            held = full ? zbcHeld(e) : zbc_.isHeld(e);
+            if (held)
+                l2_0 = e.l2[0];
+        } else if (full) {
             SWITCH_METAL_DIAGNOSTIC(stats.zbcInexact++);
+        }
+    }
+    if (t.import && t.import->bo.handle) {
+        uint32_t candidateL2 = l2_0;
+        const bool candidate = held || zbcClearColorL2(t.format, v, candidateL2);
+        t.import->noteZbcClear(full, candidate, candidateL2);
     }
     SWITCH_METAL_DIAGNOSTIC((full && held ? stats.zbcHits : stats.zbcMisses)++);
+}
+
+namespace {
+
+struct CommandBufferZbcState {
+    const void *cb = nullptr;
+    uint32_t count = 0;
+    bool overflow = false;
+    ZbcClearRecord records[TegraGM20BMaxJobZbc];
+};
+
+gm20b::UnfairMutex gCbZbcLock;
+std::vector<CommandBufferZbcState> gCbZbcStates;
+
+}  // namespace
+
+void noteCommandBufferZbcClear(const void *cb, const Import *imp, uint32_t format, bool full, const uint32_t ds[4])
+{
+    if (!cb || !imp || !imp->bo.handle)
+        return;
+    uint32_t l2_0 = 0;
+    const bool hasColor = zbcClearColorL2(format, ds, l2_0);
+    if (!full && !hasColor)
+        return;
+    std::lock_guard<gm20b::UnfairMutex> l(gCbZbcLock);
+    CommandBufferZbcState *st = nullptr;
+    for (CommandBufferZbcState &s : gCbZbcStates) {
+        if (s.cb == cb) {
+            st = &s;
+            break;
+        }
+    }
+    if (!st) {
+        gCbZbcStates.push_back(CommandBufferZbcState{cb, 0, false, {}});
+        st = &gCbZbcStates.back();
+    }
+    for (uint32_t i = 0; i < st->count; ++i) {
+        if (st->records[i].handle == imp->bo.handle) {
+            zbcNoteSurfaceClear(st->records[i], full, hasColor, l2_0);
+            return;
+        }
+    }
+    if (st->count >= TegraGM20BMaxJobZbc) {
+        st->overflow = true;
+        return;
+    }
+    ZbcClearRecord &rec = st->records[st->count++];
+    rec = {};
+    rec.handle = imp->bo.handle;
+    zbcNoteSurfaceClear(rec, full, hasColor, l2_0);
+}
+
+bool takeCommandBufferZbc(const void *cb, TegraGM20BAbiJobZbcEntry *out, uint32_t cap, uint32_t &count)
+{
+    count = 0;
+    if (!cb)
+        return true;
+    std::lock_guard<gm20b::UnfairMutex> l(gCbZbcLock);
+    for (size_t i = 0; i < gCbZbcStates.size(); ++i) {
+        if (gCbZbcStates[i].cb != cb)
+            continue;
+        const CommandBufferZbcState st = gCbZbcStates[i];
+        gCbZbcStates[i] = gCbZbcStates.back();
+        gCbZbcStates.pop_back();
+        if (st.overflow || st.count > cap)
+            return false;
+        for (uint32_t j = 0; j < st.count; ++j)
+            out[j] = {st.records[j].handle, st.records[j].color, st.records[j].state, st.records[j].flags, {0, 0}};
+        count = st.count;
+        return true;
+    }
+    return true;
+}
+
+void clearCommandBufferZbc(const void *cb)
+{
+    if (!cb)
+        return;
+    std::lock_guard<gm20b::UnfairMutex> l(gCbZbcLock);
+    for (size_t i = 0; i < gCbZbcStates.size(); ++i) {
+        if (gCbZbcStates[i].cb != cb)
+            continue;
+        gCbZbcStates[i] = gCbZbcStates.back();
+        gCbZbcStates.pop_back();
+        return;
+    }
 }
 
 void Device::clearZbcDepth(const Texture &t, bool full, float depth)

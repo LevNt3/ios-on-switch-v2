@@ -62,14 +62,15 @@ struct FakeGpu {
 	int mmu = 0;
 	int mem_type = 0;
 	int lock = 0;
+	int mem_lock = 0;
 } tgm_gpu;
 
-unsigned gSmmuMaps, gSmmuUnmaps, gCtorCalls, gDtorCalls, gLtcInvalidates;
+unsigned gSmmuMaps, gSmmuPaddedMaps, gSmmuUnmaps, gCtorCalls, gDtorCalls, gLtcInvalidates;
 unsigned gLtcInvalidatesBeforeFirstUnmap, gLtcInvalidatesBeforeLastUnmap, gDtorsBeforeInvalidate;
 uint64_t gNextIova = 0x10000000ULL;
 uint64_t gSmmuFreeBytes = SWITCH_GPU_SMMU_MAX_WINDOW_BYTES;
-uint64_t gLastReserveBytes;
-uint32_t gLastMappedPages, gLastUnmappedPages;
+uint64_t gLastReserveBytes, gLastCtorBytes;
+uint32_t gLastMappedPages, gLastPaddedRealPages, gLastUnmappedPages;
 int gCtorError;
 bool gSmmuFail;
 u8 gLastCtorPage;
@@ -114,7 +115,7 @@ u64 nvxnu_nanotime()
 	return 0;
 }
 
-void tgm_gpu_lock()
+void mutex_lock(int *)
 {
 }
 
@@ -127,6 +128,7 @@ int nvif_mem_ctor_type(int *, const char *, int, int, u8 page, u64 bytes, nvif_m
 {
 	++gCtorCalls;
 	gLastCtorPage = page;
+	gLastCtorBytes = bytes;
 	gLastCtorDma = args->dma;
 	if (gCtorError)
 		return gCtorError;
@@ -178,6 +180,17 @@ extern "C" uint64_t switch_gpu_smmu_map_reserved(const uint64_t *, uint32_t npag
 extern "C" uint64_t switch_gpu_smmu_map(const uint64_t *pas, uint32_t npages)
 {
 	return switch_gpu_smmu_map_reserved(pas, npages, 0);
+}
+
+extern "C" uint64_t switch_gpu_smmu_map_padded(const uint64_t *pas, uint32_t npages,
+					       uint32_t padded_npages)
+{
+	EXPECT_GT(padded_npages, npages);
+	EXPECT_EQ(padded_npages % SWITCH_GPU_SMMU_GRANULE_PAGES, 0u);
+	EXPECT_LT(padded_npages - npages, SWITCH_GPU_SMMU_GRANULE_PAGES);
+	++gSmmuPaddedMaps;
+	gLastPaddedRealPages = npages;
+	return switch_gpu_smmu_map_reserved(pas, padded_npages, 0);
 }
 
 extern "C" void switch_gpu_smmu_unmap(uint64_t, uint32_t npages)
@@ -242,6 +255,14 @@ extern "C" void switch_gpu_smmu_release_ram(const uint64_t *pages, uint32_t npag
 #define TGM_STATS 1
 u64 tgm_retire_invalidates, tgm_retire_objects, tgm_retire_invalidate_ns;
 
+void tgm_gate_enter(void)
+{
+}
+
+void gate_leave(void)
+{
+}
+
 #include "drivers/TegraGM20B/test/switch_gpu_mem_smmu_source.h"
 
 class GpuMemSmmuTest : public testing::Test
@@ -254,13 +275,14 @@ protected:
 		tgm_gpu = {};
 		tgm_gpu.device = &tgm_gpu.deviceStorage;
 		tgm_gpu.deviceStorage.ltc = &tgm_gpu.deviceStorage.ltcStorage;
-		gSmmuMaps = gSmmuUnmaps = gCtorCalls = gDtorCalls = gLtcInvalidates = 0;
+		gSmmuMaps = gSmmuPaddedMaps = gSmmuUnmaps = gCtorCalls = gDtorCalls =
+			gLtcInvalidates = 0;
 		gLtcInvalidatesBeforeFirstUnmap = gLtcInvalidatesBeforeLastUnmap =
 			gDtorsBeforeInvalidate = 0;
 		gNextIova = 0x10000000ULL;
 		gSmmuFreeBytes = SWITCH_GPU_SMMU_MAX_WINDOW_BYTES;
-		gLastReserveBytes = 0;
-		gLastMappedPages = gLastUnmappedPages = 0;
+		gLastReserveBytes = gLastCtorBytes = 0;
+		gLastMappedPages = gLastPaddedRealPages = gLastUnmappedPages = 0;
 		gCtorError = 0;
 		gSmmuFail = false;
 		gLastCtorPage = 0;
@@ -329,14 +351,15 @@ TEST_F(GpuMemSmmuTest, DirectExclusiveCompressesPhysicallyAlignedRunsWithoutSmmu
 	EXPECT_EQ(gSmmuUnmaps, 0u);
 }
 
-TEST_F(GpuMemSmmuTest, ExclusiveSmmuCompactsOnly64KMultipleScatteredAndCleansUp)
+TEST_F(GpuMemSmmuTest, ExclusiveSmmuCompactsScatteredAndSub64KStaysDirect)
 {
-	const auto panel = scattered(900);
-	tgm_mem *panelMem = nullptr;
-	ASSERT_EQ(tgm_mem_new_exclusive_smmu(&vm, panel.data(), 900, &panelMem), 0);
+	const auto tiny = scattered(15);
+	tgm_mem *tinyMem = nullptr;
+	ASSERT_EQ(tgm_mem_new_exclusive_smmu(&vm, tiny.data(), 15, &tinyMem), 0);
 	EXPECT_EQ(gSmmuMaps, 0u);
-	EXPECT_FALSE(tgm_mem_can_compress(panelMem));
-	tgm_mem_del(&panelMem);
+	EXPECT_FALSE(tgm_mem_can_compress(tinyMem));
+	EXPECT_FALSE(tgm_mem_is_smmu(tinyMem));
+	tgm_mem_del(&tinyMem);
 
 	const auto aligned = contiguousAligned(0xe4000000ULL, 32);
 	tgm_mem *directMem = nullptr;
@@ -350,6 +373,7 @@ TEST_F(GpuMemSmmuTest, ExclusiveSmmuCompactsOnly64KMultipleScatteredAndCleansUp)
 	tgm_mem *compMem = nullptr;
 	ASSERT_EQ(tgm_mem_new_exclusive_smmu(&vm, pages.data(), 32, &compMem), 0);
 	EXPECT_EQ(gSmmuMaps, 1u);
+	EXPECT_EQ(gSmmuPaddedMaps, 0u);
 	EXPECT_NE(compMem->smmu_iova, 0u);
 	EXPECT_TRUE(tgm_mem_can_compress(compMem));
 	EXPECT_TRUE(tgm_mem_is_smmu(compMem));
@@ -359,6 +383,72 @@ TEST_F(GpuMemSmmuTest, ExclusiveSmmuCompactsOnly64KMultipleScatteredAndCleansUp)
 	tgm_mem_del(&compMem);
 	EXPECT_EQ(gSmmuUnmaps, 1u);
 	EXPECT_EQ(gLtcInvalidatesBeforeLastUnmap, 1u);
+}
+
+TEST_F(GpuMemSmmuTest, ExclusiveSmmuTailPadsNon64KMultiplesAndPreservesExactBounds)
+{
+	gRamReady = true;
+	for (uint32_t npages : {17u, 90u, 135u, 900u}) {
+		const uint32_t padded = switch_gpu_smmu_padded_pages(npages);
+		ASSERT_GT(padded, npages);
+		for (bool contiguous : {false, true}) {
+			const auto pages = contiguous ? contiguousAligned(0x80000000ULL, npages)
+						      : scattered(npages);
+			tgm_mem *mem = nullptr;
+			ASSERT_EQ(tgm_mem_new_exclusive_smmu(&vm, pages.data(), npages, &mem), 0)
+				<< npages << " contiguous=" << contiguous;
+			EXPECT_TRUE(tgm_mem_is_smmu(mem)) << npages;
+			EXPECT_TRUE(tgm_mem_can_compress(mem)) << npages;
+			EXPECT_EQ(mem->page, 16u) << npages;
+			EXPECT_EQ(mem->npages, npages) << "exact surface page count preserved";
+			EXPECT_EQ(mem->bytes, uint64_t(npages) << 12)
+				<< "exact surface byte size preserved";
+			EXPECT_EQ(mem->smmu_npages, padded) << npages;
+			EXPECT_EQ(gLastPaddedRealPages, npages);
+			EXPECT_EQ(gLastMappedPages, padded);
+			EXPECT_EQ(gLastCtorBytes, uint64_t(padded) << 12);
+			EXPECT_TRUE(gHeld.empty()) << "window covers all pages, no RAM holds";
+			for (uint32_t i = 0; i < padded; ++i) {
+				EXPECT_EQ(mem->pages[i],
+					  switch_gpu_smmu_pa(mem->smmu_iova + (uint64_t(i) << 12)))
+					<< npages << " @" << i;
+			}
+			tgm_mem *later = nullptr;
+			tgm_mem_del_later(&mem, &later);
+			ASSERT_NE(later, nullptr);
+			tgm_mem_del_finish(later);
+			EXPECT_EQ(gLastUnmappedPages, padded) << npages;
+			EXPECT_TRUE(gHeld.empty());
+			EXPECT_EQ(gSmmuFreeBytes, SWITCH_GPU_SMMU_MAX_WINDOW_BYTES);
+		}
+	}
+
+	// SMMU full: falls back cleanly to uncompressed RAM-view memory of exact size.
+	gSmmuFail = true;
+	const auto panel = scattered(900);
+	tgm_mem *fallback = nullptr;
+	ASSERT_EQ(tgm_mem_new_exclusive_smmu(&vm, panel.data(), 900, &fallback), 0);
+	EXPECT_FALSE(tgm_mem_is_smmu(fallback));
+	EXPECT_FALSE(tgm_mem_can_compress(fallback));
+	EXPECT_EQ(fallback->page, 12u);
+	EXPECT_EQ(fallback->npages, 900u);
+	EXPECT_EQ(fallback->bytes, 900ULL << 12);
+	EXPECT_EQ(gLastCtorBytes, 900ULL << 12);
+	EXPECT_EQ(gHeld.size(), 900u);
+	tgm_mem_del(&fallback);
+	EXPECT_TRUE(gHeld.empty());
+
+	// Ctor failure after padded SMMU map unmaps all padded pages and leaks nothing.
+	gSmmuFail = false;
+	gCtorError = -ENOMEM;
+	const auto smallTail = scattered(17);
+	tgm_mem *failed = nullptr;
+	EXPECT_EQ(tgm_mem_new_exclusive_smmu(&vm, smallTail.data(), 17, &failed), -ENOMEM);
+	EXPECT_EQ(failed, nullptr);
+	EXPECT_EQ(gLastMappedPages, 32u);
+	EXPECT_EQ(gLastUnmappedPages, 32u);
+	EXPECT_TRUE(gHeld.empty());
+	EXPECT_EQ(gSmmuFreeBytes, SWITCH_GPU_SMMU_MAX_WINDOW_BYTES);
 }
 
 // A retirement batch's memories: every GMMU mapping goes, one L2 invalidate, then every IOVA goes back. Memory without

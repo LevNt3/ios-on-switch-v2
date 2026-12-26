@@ -32,6 +32,51 @@ class FixedBlend(unittest.TestCase):
         blob = per_target(1, 0x8006, 0x4000, 0x4001)
         self.assertEqual(rungcheck.fixed_blend(blob, 1, [1.0, 1.0, 1.0, 1.0], [3, 4, 5, 6]), [3, 4, 5, 6])
 
+    def test_dual_source_multiply_and_renderbox_copy(self):
+        # mpy: S*(1-Da) + D*(1-Sa+S) via DST_COLOR_FACTOR = OGL_SRC1COLOR (0xC900)
+        base = rungcheck.PER_TARGET
+        mpy = {
+            base + 4: 0x8006,
+            base + 8: 0x4305,
+            base + 0xC: 0xC900,
+            base + 0x10: 0x8006,
+            base + 0x14: 0x4001,
+            base + 0x18: 0x4303,
+        }
+        s = [0.4, 0.2, 0.1, 0.5]
+        s1 = [1.0 - s[3] + s[c] for c in range(3)] + [s[3]]
+        dest = [128, 64, 32, 255]
+        got = rungcheck.fixed_blend(mpy, 0, s, dest, s1)
+        d = [x / 255 for x in dest]
+        exact = [s[c] * d[c] + s[c] * (1 - d[3]) + d[c] * (1 - s[3]) for c in range(3)] + [s[3] + d[3] * (1 - s[3])]
+        for g, e in zip(got, exact, strict=True):
+            self.assertLessEqual(abs(g - rungcheck.store(e)), 1)
+
+        # RenderBox copy: c*S + (1-c)*D via OGL_INVSRC1COLOR (0xC901)
+        rb_copy = per_target(0, 0x8006, 0x4001, 0xC901)
+        c = 0.25
+        got_rb = rungcheck.fixed_blend(rb_copy, 0, [c * x for x in s], dest, [c, c, c, c])
+        want_rb = [rungcheck.store(c * s[k] + (1 - c) * d[k]) for k in range(4)]
+        for g, w in zip(got_rb, want_rb, strict=True):
+            self.assertLessEqual(abs(g - w), 1)
+
+    def test_dual_source_float_sbt_unbounded(self):
+        # sbt.u on RGBA16Float: S + D*(1 - 2*Sa) via OGL_SRC1COLOR (0xC900)
+        base = rungcheck.PER_TARGET
+        sbt = {
+            base + 4: 0x8006,
+            base + 8: 0x4001,
+            base + 0xC: 0xC900,
+            base + 0x10: 0x8006,
+            base + 0x14: 0x4001,
+            base + 0x18: 0x4303,
+        }
+        s = [0.5, 0.25, 0.0, 0.75]
+        s1 = [1.0 - 2.0 * s[3]] * 4
+        d = [0.5, 0.25, 0.125, 1.0]
+        got = rungcheck.fixed_blend_float(sbt, 0, s, d, s1)
+        self.assertEqual(got, [0.25, 0.125, -0.0625, 1.0])
+
 
 class IteratedBlend(unittest.TestCase):
     def test_multiply_matches_the_formula_within_a_code(self):

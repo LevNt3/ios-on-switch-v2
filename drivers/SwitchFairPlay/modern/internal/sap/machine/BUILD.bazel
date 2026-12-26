@@ -1,0 +1,24 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "machine",
+    srcs = [
+        "arm64.go",
+        "ioaes.go",
+        "kbsync.go",
+        "machine.go",
+        "macos27.go",
+        "modern_adi.go",
+        "shim_memory.go",
+        "shim_platform.go",
+        "shims.go",
+        "storeagent.go",
+    ],
+    importpath = "github.com/londek/ipadecrypt/internal/sap/machine",
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+    deps = [
+        "//drivers/SwitchFairPlay/modern/internal/sap/assets",
+        "//drivers/SwitchFairPlay/modern/internal/sap/machimage",
+        "//drivers/SwitchFairPlay/modern/internal/sap/unicorn",
+    ],
+)

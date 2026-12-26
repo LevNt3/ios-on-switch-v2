@@ -12,18 +12,20 @@ void tegra_gm20b_idle_tick(void)
 
 	if (!READ_ONCE(tgm_idle.on) || READ_ONCE(tgm_idle.low) || READ_ONCE(tgm_idle.dropping))
 		return;
+	const u64 drop_ns = tgm_display_is_on() ? IDLE_DROP_NS : (100ULL * 1000000ULL);
 	now = nvxnu_nanotime();
 	/* seqnos in flight with no kick for the drop time: a quiet job's end may have come with no interrupt to count it */
 	if (idle_in_flight()) {
-		if (now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) >= IDLE_DROP_NS &&
+		if (now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) >= drop_ns &&
 		    __atomic_compare_exchange_n(&tgm_idle.settling, &expected, 1, false,
 						__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
 			nvxnu_work_schedule(tgm_idle.settle_w);
 		return;
 	}
 	if (now < __atomic_load_n(&tgm_idle.service_until, __ATOMIC_SEQ_CST) ||
-	    now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) < IDLE_DROP_NS ||
-	    now - native_display_last_swap_ns() < IDLE_DROP_NS)
+	    now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) < drop_ns ||
+	    now - native_display_last_swap_ns() < drop_ns ||
+	    now - tgm_external_last_swap_ns() < drop_ns)
 		return;
 	if (__atomic_compare_exchange_n(&tgm_idle.dropping, &expected, 1, false, __ATOMIC_SEQ_CST,
 					__ATOMIC_SEQ_CST))

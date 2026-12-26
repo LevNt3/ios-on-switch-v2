@@ -257,4 +257,31 @@ TEST_F(TokenFence, TheReleaseOfACancelledDecodeFailsItsFlipOverTheEnginesRecords
     EXPECT_EQ(h.status, -5);
     DecodeResults::complete(&record, -5);
 }
+
+TEST_F(TokenFence, ProducerFailingBetweenPreCheckAndLockIsNotArmedAtStaleThreshold)
+{
+    static int calls = 0;
+    calls = 0;
+    gStatusOf = [](const switch_gpu_backing_token *) {
+        return ++calls == 1 ? 0 : SWITCH_GPU_BACKING_STALE;
+    };
+    Heard h;
+    EXPECT_EQ(switch_host1x_token_fence(&kConvert, 1, heard, &h), SWITCH_GPU_BACKING_STALE);
+    EXPECT_TRUE(gAdded.empty());
+    EXPECT_EQ(h.calls, 0);
+
+    // Same race on the second token after the first token's fence is already armed.
+    calls = 0;
+    gStatusOf = [](const switch_gpu_backing_token *token) {
+        if (token->engine == SWITCH_GPU_ENGINE_NVDEC)
+            return 0;
+        return ++calls == 1 ? 0 : -5;
+    };
+    const switch_gpu_backing_token both[] = {kDecode, kConvert};
+    ASSERT_EQ(switch_host1x_token_fence(both, 2, heard, &h), 0);
+    ASSERT_EQ(gAdded.size(), 1u) << "second token failed under gLock and was not armed";
+    deliver(0);
+    EXPECT_EQ(h.calls, 1);
+    EXPECT_EQ(h.status, -5);
+}
 }  // namespace

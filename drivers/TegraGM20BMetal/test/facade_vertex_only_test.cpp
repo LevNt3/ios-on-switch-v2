@@ -22,11 +22,6 @@ using namespace harness;
 
 constexpr MTLPixelFormat kColour = MTLPixelFormatRGBA16Float, kDepth = MTLPixelFormatDepth32Float_Stencil8;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 MTLRenderPipelineDescriptor *vertexOnly(id<MTLLibrary> library, bool rasterize)
 {
     MTLRenderPipelineDescriptor *d = descriptor(library, kColour);

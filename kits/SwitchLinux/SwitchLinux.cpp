@@ -4,6 +4,7 @@
 #include <os/log.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread_call.h>
@@ -26,8 +27,10 @@ namespace {
 constexpr uint64_t kMallocLimit = 1ULL << 30;
 constexpr uint64_t kNoDeadline = ~0ULL;
 
-// The size sits in front of the block, 16 bytes so the block keeps IOMalloc's alignment.
+// The size and backing heap sit in front of the block, 16 bytes so the block keeps IOMalloc's alignment.
 constexpr size_t kHeader = 16;
+constexpr uint64_t kHeapDefault = 0;
+constexpr uint64_t kHeapData = 1;
 
 lck_grp_t *gGroup;
 
@@ -37,6 +40,8 @@ lck_grp_t *group()
     if (have)
         return have;
     lck_grp_t *fresh = lck_grp_alloc_init("SwitchLinux", LCK_GRP_ATTR_NULL);
+    if (!fresh)
+        return __atomic_load_n(&gGroup, __ATOMIC_ACQUIRE);
     if (__atomic_compare_exchange_n(&gGroup, &have, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return fresh;
     lck_grp_free(fresh);
@@ -50,6 +55,8 @@ void *lazy(void **slot, void *(*alloc)(), void (*release)(void *))
     if (have)
         return have;
     void *fresh = alloc();
+    if (!fresh)
+        return __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (__atomic_compare_exchange_n(slot, &have, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return fresh;
     release(fresh);
@@ -62,9 +69,67 @@ event_t eventOf(const void *event)
     return reinterpret_cast<event_t>(const_cast<void *>(event));
 }
 
-thread_call_t callOf(void *call)
+struct SwitchLinuxCall {
+    thread_call_t tc;
+    void (*fn)(void *);
+    void *arg;
+    uint32_t lock;
+    uint32_t queued;
+    uint32_t waiters;
+    bool running;
+    uint64_t settled;
+};
+
+boolean_t callLock(SwitchLinuxCall *c)
 {
-    return static_cast<thread_call_t>(call);
+    const boolean_t was = ml_set_interrupts_enabled(FALSE);
+    while (__atomic_exchange_n(&c->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
+    }
+    return was;
+}
+
+void callUnlock(SwitchLinuxCall *c, boolean_t was)
+{
+    __atomic_store_n(&c->lock, 0u, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(was);
+}
+
+void callTrampoline(thread_call_param_t param0, thread_call_param_t)
+{
+    auto *c = static_cast<SwitchLinuxCall *>(param0);
+    boolean_t was = callLock(c);
+    if (c->queued > 0)
+        --c->queued;
+    c->running = true;
+    callUnlock(c, was);
+
+    c->fn(c->arg);
+
+    was = callLock(c);
+    c->running = false;
+    ++c->settled;
+    const bool wake = c->waiters > 0;
+    callUnlock(c, was);
+    if (wake)
+        thread_wakeup(eventOf(c));
+}
+
+void *callAlloc(void (*fn)(void *arg), void *arg, thread_call_priority_t priority)
+{
+    auto *c = static_cast<SwitchLinuxCall *>(IOMallocZero(sizeof(SwitchLinuxCall)));
+    if (!c)
+        return nullptr;
+    c->fn = fn;
+    c->arg = arg;
+    c->tc = thread_call_allocate_with_options(callTrampoline, c, priority, THREAD_CALL_OPTIONS_ONCE);
+    if (!c->tc) {
+        IOFree(c, sizeof(*c));
+        return nullptr;
+    }
+    return c;
 }
 }  // namespace
 
@@ -73,7 +138,7 @@ extern "C" void switch_linux_log_line(const char *line)
     if (ml_get_interrupts_enabled() && get_preemption_level() == 0) {
         IOLog("%s", line);
     } else {
-        os_log_error(OS_LOG_DEFAULT, "%s", line);
+        os_log(OS_LOG_DEFAULT, "%s", line);
     }
 }
 
@@ -92,16 +157,28 @@ extern "C" void switch_linux_log(const char *fmt, ...)
     va_end(ap);
 }
 
-extern "C" void *switch_linux_malloc(uint64_t size, int zero)
+extern "C" void *switch_linux_malloc_flags(uint64_t size, int zero, int nowait)
 {
     if (size > kMallocLimit)
         return nullptr;
     const vm_size_t bytes = static_cast<vm_size_t>(size) + kHeader;
-    auto *block = static_cast<uint64_t *>(zero ? IOMallocZero(bytes) : IOMalloc(bytes));
+    const bool nonblocking = nowait != 0 || !ml_get_interrupts_enabled() || get_preemption_level() != 0;
+    uint64_t *block = nullptr;
+    if (nonblocking) {
+        block = static_cast<uint64_t *>(kalloc_data(bytes, zero ? Z_NOWAIT_ZERO : Z_NOWAIT));
+    } else {
+        block = static_cast<uint64_t *>(zero ? IOMallocZero(bytes) : IOMalloc(bytes));
+    }
     if (!block)
         return nullptr;
     block[0] = size;
+    block[1] = nonblocking ? kHeapData : kHeapDefault;
     return reinterpret_cast<uint8_t *>(block) + kHeader;
+}
+
+extern "C" void *switch_linux_malloc(uint64_t size, int zero)
+{
+    return switch_linux_malloc_flags(size, zero, 0);
 }
 
 extern "C" uint64_t switch_linux_malloc_size(const void *block)
@@ -115,7 +192,13 @@ extern "C" void switch_linux_free(const void *block)
         return;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): kfree takes a const pointer
     auto *start = const_cast<uint8_t *>(static_cast<const uint8_t *>(block) - kHeader);
-    IOFree(start, static_cast<vm_size_t>(*reinterpret_cast<uint64_t *>(start)) + kHeader);
+    const auto *header = reinterpret_cast<const uint64_t *>(start);
+    const vm_size_t bytes = static_cast<vm_size_t>(header[0]) + kHeader;
+    if (header[1] == kHeapData) {
+        kfree_data(start, bytes);
+    } else {
+        IOFree(start, bytes);
+    }
 }
 
 extern "C" unsigned long switch_linux_irq_save(void)
@@ -160,7 +243,11 @@ constexpr uint64_t kSpinDelayUs = 20;
 extern "C" void switch_linux_udelay(uint64_t us)
 {
     if (us > kSpinDelayUs) {
-        delay_for_interval(static_cast<uint32_t>(us), NSEC_PER_USEC);
+        while (us > 0) {
+            const uint32_t step = us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(us);
+            delay_for_interval(step, NSEC_PER_USEC);
+            us -= step;
+        }
         return;
     }
     const uint64_t end = mach_absolute_time() + switch_abs_from_us(us);
@@ -173,8 +260,19 @@ extern "C" void switch_linux_udelay(uint64_t us)
 
 extern "C" void switch_linux_usleep_range(uint64_t min_us, uint64_t max_us)
 {
-    const uint64_t slack = max_us > min_us ? max_us - min_us : 0;
-    delay_for_interval_with_leeway(static_cast<uint32_t>(min_us), static_cast<uint32_t>(slack), NSEC_PER_USEC);
+    uint64_t slack = max_us > min_us ? max_us - min_us : 0;
+    if (min_us == 0) {
+        const uint32_t leeway = slack > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(slack);
+        delay_for_interval_with_leeway(0, leeway, NSEC_PER_USEC);
+        return;
+    }
+    while (min_us > 0) {
+        const uint32_t step = min_us > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(min_us);
+        const uint32_t leeway = slack > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(slack);
+        delay_for_interval_with_leeway(step, leeway, NSEC_PER_USEC);
+        min_us -= step;
+        slack -= leeway;
+    }
 }
 
 extern "C" void switch_linux_cond_resched(void)
@@ -208,13 +306,16 @@ extern "C" void switch_linux_wakeup_one(const void *event)
 
 extern "C" void *switch_linux_mutex_alloc(void)
 {
-    return lck_mtx_alloc_init(group(), LCK_ATTR_NULL);
+    lck_grp_t *grp = group();
+    return grp ? lck_mtx_alloc_init(grp, LCK_ATTR_NULL) : nullptr;
 }
 
 extern "C" void switch_linux_mutex_free(void *mutex)
 {
-    if (mutex)
-        lck_mtx_free(static_cast<lck_mtx_t *>(mutex), group());
+    if (mutex) {
+        if (lck_grp_t *grp = group())
+            lck_mtx_free(static_cast<lck_mtx_t *>(mutex), grp);
+    }
 }
 
 extern "C" void *switch_linux_mutex_of(void **slot)
@@ -249,13 +350,16 @@ extern "C" bool switch_linux_mutex_sleep(void *mutex, const void *event, uint64_
 
 extern "C" void *switch_linux_rwsem_alloc(void)
 {
-    return lck_rw_alloc_init(group(), LCK_ATTR_NULL);
+    lck_grp_t *grp = group();
+    return grp ? lck_rw_alloc_init(grp, LCK_ATTR_NULL) : nullptr;
 }
 
 extern "C" void switch_linux_rwsem_free(void *rwsem)
 {
-    if (rwsem)
-        lck_rw_free(static_cast<lck_rw_t *>(rwsem), group());
+    if (rwsem) {
+        if (lck_grp_t *grp = group())
+            lck_rw_free(static_cast<lck_rw_t *>(rwsem), grp);
+    }
 }
 
 extern "C" void *switch_linux_rwsem_of(void **slot)
@@ -285,71 +389,140 @@ extern "C" void switch_linux_up_write(void *rwsem)
 
 extern "C" void *switch_linux_call_alloc(void (*fn)(void *arg), void *arg)
 {
-    // Through void * on purpose: a direct cast trips -Wcast-function-type-mismatch. thread_call passes a second
-    // argument, which fn ignores (AAPCS64: it lands in x1).
-    void *const entry = reinterpret_cast<void *>(fn);
-    return thread_call_allocate_with_options(reinterpret_cast<thread_call_func_t>(entry), arg,
-                                             THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    return callAlloc(fn, arg, THREAD_CALL_PRIORITY_HIGH);
 }
 
 extern "C" void *switch_linux_call_alloc_deferrable(void (*fn)(void *arg), void *arg)
 {
-    void *const entry = reinterpret_cast<void *>(fn);
-    return thread_call_allocate_with_options(reinterpret_cast<thread_call_func_t>(entry), arg,
-                                             THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    return callAlloc(fn, arg, THREAD_CALL_PRIORITY_KERNEL);
 }
 
 extern "C" void *switch_linux_call_alloc_low(void (*fn)(void *arg), void *arg)
 {
-    void *const entry = reinterpret_cast<void *>(fn);
-    return thread_call_allocate_with_options(reinterpret_cast<thread_call_func_t>(entry), arg, THREAD_CALL_PRIORITY_LOW,
-                                             THREAD_CALL_OPTIONS_ONCE);
+    return callAlloc(fn, arg, THREAD_CALL_PRIORITY_LOW);
 }
 
 extern "C" void switch_linux_call_free(void *call)
 {
-    if (call)
-        thread_call_free(callOf(call));
+    auto *c = static_cast<SwitchLinuxCall *>(call);
+    if (!c)
+        return;
+    thread_call_free(c->tc);
+    IOFree(c, sizeof(*c));
 }
 
 extern "C" bool switch_linux_call_enter(void *call)
 {
-    return thread_call_enter(callOf(call)) != FALSE;
+    auto *c = static_cast<SwitchLinuxCall *>(call);
+    if (!c)
+        return false;
+    const boolean_t wasIrq = callLock(c);
+    const bool was = thread_call_enter(c->tc) != FALSE;
+    if (!was)
+        ++c->queued;
+    callUnlock(c, wasIrq);
+    return was;
 }
 
 extern "C" bool switch_linux_call_enter_after(void *call, uint64_t delay_ns)
 {
     if (!delay_ns)
         return switch_linux_call_enter(call);
-    return thread_call_enter_delayed(callOf(call), mach_absolute_time() + switch_abs_from_ns(delay_ns)) != FALSE;
+    auto *c = static_cast<SwitchLinuxCall *>(call);
+    if (!c)
+        return false;
+    const uint64_t deadline = mach_absolute_time() + switch_abs_from_ns(delay_ns);
+    const boolean_t wasIrq = callLock(c);
+    const bool was = thread_call_enter_delayed(c->tc, deadline) != FALSE;
+    if (!was)
+        ++c->queued;
+    callUnlock(c, wasIrq);
+    return was;
 }
 
 extern "C" bool switch_linux_call_enter_after_leeway(void *call, uint64_t delay_ns, uint64_t leeway_ns)
 {
     if (!delay_ns)
         return switch_linux_call_enter(call);
-    return thread_call_enter_delayed_with_leeway(
-               callOf(call), nullptr, mach_absolute_time() + switch_abs_from_ns(delay_ns),
-               switch_abs_from_ns(leeway_ns), THREAD_CALL_DELAY_LEEWAY | THREAD_CALL_DELAY_SYS_BACKGROUND) != FALSE;
+    auto *c = static_cast<SwitchLinuxCall *>(call);
+    if (!c)
+        return false;
+    const uint64_t deadline = mach_absolute_time() + switch_abs_from_ns(delay_ns);
+    const uint64_t leeway = switch_abs_from_ns(leeway_ns);
+    const boolean_t wasIrq = callLock(c);
+    const bool was =
+        thread_call_enter_delayed_with_leeway(c->tc, nullptr, deadline, leeway,
+                                              THREAD_CALL_DELAY_LEEWAY | THREAD_CALL_DELAY_SYS_BACKGROUND) != FALSE;
+    if (!was)
+        ++c->queued;
+    callUnlock(c, wasIrq);
+    return was;
 }
 
 extern "C" bool switch_linux_call_cancel(void *call)
 {
-    return thread_call_cancel(callOf(call)) != FALSE;
+    auto *c = static_cast<SwitchLinuxCall *>(call);
+    if (!c)
+        return false;
+    const boolean_t wasIrq = callLock(c);
+    const bool was = thread_call_cancel(c->tc) != FALSE;
+    bool wake = false;
+    if (was) {
+        if (c->queued > 0)
+            --c->queued;
+        ++c->settled;
+        wake = c->waiters > 0;
+    }
+    callUnlock(c, wasIrq);
+    if (wake)
+        thread_wakeup(eventOf(c));
+    return was;
 }
 
 // On a THREAD_CALL_OPTIONS_ONCE call XNU's cancel_wait waits for the run under way even when it cancelled a pending one
 // (a plain call's does not), so nothing of the call is running when it returns.
 extern "C" bool switch_linux_call_cancel_wait(void *call)
 {
-    return thread_call_cancel_wait(callOf(call)) != FALSE;
+    auto *c = static_cast<SwitchLinuxCall *>(call);
+    if (!c)
+        return false;
+    const bool was = thread_call_cancel_wait(c->tc) != FALSE;
+    if (was) {
+        const boolean_t wasIrq = callLock(c);
+        if (c->queued > 0)
+            --c->queued;
+        ++c->settled;
+        const bool wake = c->waiters > 0;
+        callUnlock(c, wasIrq);
+        if (wake)
+            thread_wakeup(eventOf(c));
+    }
+    return was;
 }
 
 extern "C" bool switch_linux_call_flush(void *call, void (*fn)(void *arg), void *arg)
 {
-    if (!switch_linux_call_cancel_wait(call))
+    (void)fn;
+    (void)arg;
+    auto *c = static_cast<SwitchLinuxCall *>(call);
+    if (!c)
         return false;
-    fn(arg);
+    boolean_t wasIrq = callLock(c);
+    const uint32_t pending = c->queued + (c->running ? 1u : 0u);
+    if (!pending) {
+        callUnlock(c, wasIrq);
+        return false;
+    }
+    const uint64_t target = c->settled + pending;
+    ++c->waiters;
+    while (c->settled < target) {
+        assert_wait(eventOf(c), THREAD_UNINT);
+        callUnlock(c, wasIrq);
+        (void)thread_block(THREAD_CONTINUE_NULL);
+        wasIrq = callLock(c);
+    }
+    --c->waiters;
+    callUnlock(c, wasIrq);
     return true;
 }
 

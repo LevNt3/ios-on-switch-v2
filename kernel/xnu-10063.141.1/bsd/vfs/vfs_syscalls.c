@@ -150,6 +150,7 @@
 #endif
 #include <switch/identity.h>
 #include <switch/fsctl_diag.h>
+#include <switch/fsync_policy.h>
 
 #if CONFIG_FSE
 #define GET_PATH(x) \
@@ -8501,7 +8502,7 @@ fsync_common(proc_t p, struct fsync_args *uap, int flags)
 
 	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
 
-	error = VNOP_FSYNC(vp, flags, ctx);
+	error = switch_vfs_fsync_coalesced(vp, flags, ctx);
 
 #if NAMEDRSRCFORK
 	/* Sync resource fork shadow file if necessary. */

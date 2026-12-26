@@ -78,6 +78,8 @@ public enum Registry {
         X1ViewportsTest(), X1ThreadsPerThreadgroupTest(), X1Mme2Test(),
         DecodePvrtcTest(), DecodeAstcNarrowTest(), DecodeAstcHdrTest(), DecodeNativeAstcPrecisionTest(),
         DecodeFreshTest(), DecodeReadbackTest(), DecodeViewsTest(), DecodeViewLifetimeTest(), DecodeUploadCostTest(),
+        ThreeDPipelineTest(), ThreeDShadowsLightingTest(), ThreeDInstancedMsaaTest(), ThreeDDeferredMrtTest(),
+        ThreeDPacingTest(),
     ]
 
     /// Routes the m2v removal moved onto the driver, each against Apple's GPU
@@ -87,7 +89,7 @@ public enum Registry {
             BorderTableFullTest(), XrSrgbTest.bgr, XrSrgbTest.bgra, XrBesideNativeTest(), Argb8SrgbFormsTest(),
             ComputeInvalidTest(),
             FillShapesTest(), WordMipmapsTest(), StencilByteCopiesTest(), KernelYcbcrOnePlaneTest(),
-            KernelConvertedWriteTest(),
+            KernelConvertedWriteTest(), LevelViewStoresTest(),
             DynamicStridesTest(), ReachShapesTest(), ResolveCodesTest(), ResolveOneSampleSwapTest(),
             SeparateStencilResolveTest(), P3YcbcrStoreTest(), Depth16ShaderTestsTest(), PlanesBlitsTest(),
             IcbComputeFormsTest(), StandInResolveTest(), StandInLayeredTest(), ResolveOtherCountTest(),
@@ -165,7 +167,7 @@ public enum Registry {
             MediaCompletionFlipGatedTest(), ScanReturnedTest(), BrightnessTest(),
             ColourPipelineTest(), PlanesTest(), SmallDrawableTest(), PresentAtTimeTest(), DisplayRefreshTest(),
             PlaneInUseTest(),
-            ScanoutRoutesTest(), PlainSurfacesTest(), DisplaySnapshotTest(), WakeTest(),
+            ScanoutRoutesTest(), PlainSurfacesTest(), DisplaySnapshotTest(), DisplayCdeTest(), WakeTest(), DeepSleepTest(),
             PlanesCroppedTest(), PlaneTagsTest(),
         ] + DisplayWindowProbeTest.all + [LandscapeVideoTest(), LandscapeDownscaleTest()]
         // Holds the swaps for a second or two each; the forced producer failure last.
@@ -179,16 +181,17 @@ public enum Registry {
 
     static let connectivityAndStorage: [any HWTest] = [
         NetworkPathTest(), ReachabilityTest(), BluetoothTest(), USBStorageTest(), SequentialStorageTest(),
-        RandomStorageTest(), StorageIOTest(), WiFiLinkTest(),
+        RandomStorageTest(), StorageIOTest(), StorageMixedUITest(), WiFiLinkTest(),
     ]
 
     static let cpuAndSystem: [any HWTest] = [
         CPUSingleTest(), CPUMultiTest(), A64XSelfTest(), CryptoKitTest(), CommonCryptoTest(), KeychainTest(),
         CPUAtomicsTest(),
-        LocalAuthenticationTest(), IdentityTest(), PowerStateTest(), ThermalTest(), SocThermThrottleTest(),
+        LocalAuthenticationTest(), IdentityTest(), PowerStateTest(), PowerSC7ReadyTest(), PowerLastBootCleanTest(),
+        ThermalTest(), SocThermThrottleTest(),
         MemoryTest(), UnionDirectoryTest(), OverlayAppsTest(), OverlayAppRecordsTest(), IconCacheTest(),
-        IconCacheResetTest(), CPUClockTest(), CPUDfllLandingTest(), CPUSustainedTest(), CPUSchedTest(),
-        CPUIPIPingPongTest(), HogPacingTest(),
+        IconCacheResetTest(), IconBurstTest(), CPUClockTest(), CPUDfllLandingTest(), CPUSustainedTest(), CPUSchedTest(),
+        CPUIPIPingPongTest(), HogPacingTest(), OSPulseTest(),
         DispatchSyncTest(), DispatchSyncWorkloopTest(), WorkloopSyncTest(), WidgetsRenderTest(), IconRenderTest(),
         DispatchSyncHandoffTest(),
         SnapshotPurgeableTest(), RecorderHangDumpTest(), SharedCacheNestedTest(),
@@ -198,7 +201,12 @@ public enum Registry {
 
     static let compositor: [any HWTest] =
         UISceneTests.all + [VideoAlphaTest()] + PacingTests.all
-            + [ScalePacingTest(), TitleScrollTest(), AnimTimingTest()]
+            + [
+                ScalePacingTest(), TitleScrollTest(), AnimTimingTest(), GPUCompositorBreakdownTest(),
+                CCWidgetsPacingTest(),
+            ]
+            + HitchTheoryTests.all
+            + [TouchScrollABTest()]
 
     public static let all: [any HWTest] =
         [CPUAsyncTimersTest(), RegDumpQuietTest()] + gpuScenes + metal + gm20bRoutes + GPUPathTests.all

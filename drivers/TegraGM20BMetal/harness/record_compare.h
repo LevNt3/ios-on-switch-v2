@@ -7,10 +7,37 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "../own_states.h"
 #include "../pack.h"
 #include "../record.h"
 
 namespace recordcompare {
+
+// The marks the pack's linker gives a record off its state's key (pack/packfile.py quartzcore_flags), which a record made
+// directly is given here as a variant's is given PipelineVariantRecord. PipelineQuartzCore where nothing follows the
+// key's functions (another framework's ends " | l <framework>", any other library's is keyed by AIR) and the state is
+// not one of the driver's own; PipelineCaTransform with it where the vertex function is named as Core Animation's
+// fixed transform. Written apart from the linker's, so the comparison holds the two readings of a key to each other.
+inline uint32_t linkerMarks(const std::string &key)
+{
+    const std::string state = key.substr(0, gm20b::variantNameAt(key));
+    const size_t vertexAt = state.find(" | v ");
+    if (vertexAt == std::string::npos || state.find(" | air ") != std::string::npos ||
+        state.find(" | l ") != std::string::npos)
+        return 0;
+    const size_t nameAt = vertexAt + 5, fragmentAt = state.find(" | ", nameAt);
+    if (fragmentAt != std::string::npos && state.find(" | ", fragmentAt + 3) == std::string::npos) {
+        std::string vertex = state.substr(nameAt, fragmentAt - nameAt);
+        vertex.erase(vertex.find_last_not_of(' ') + 1);
+        const std::string own = vertex + " | " + state.substr(fragmentAt + 3);
+        for (const char *known : gm20b::kOwnStates)
+            if (own == known)
+                return 0;
+    }
+    const std::string vertex = state.substr(nameAt, state.find(' ', nameAt) - nameAt);
+    const bool transform = gm20b::isCaTransformVertex(vertex);
+    return gm20b::PipelineQuartzCore | (transform ? gm20b::PipelineCaTransform : 0);
+}
 
 // The registers whose values differ between two blobs of (method, value) pairs: "[method pack/made ...]"
 inline std::string blobDifferences(const uint32_t *packed, uint32_t packedDwords, const std::vector<uint32_t> &made)

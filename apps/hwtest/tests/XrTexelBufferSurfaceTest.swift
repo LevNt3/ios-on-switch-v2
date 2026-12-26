@@ -24,42 +24,33 @@ struct XrTexelBufferSurfaceTest: HWTest {
     static let alphas: [(format: UInt, alpha: Float)] = [(554, 1), (550, 0)]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        var off = 0
-        do {
-            let surface = try Self.surface()
-            for arm in Self.alphas {
-                do {
-                    let texels = try await Self.read(gpu, surface, format: arm.format)
-                    if arm.format == 554 {
-                        metrics.set("r", Double(texels[0].x), digits: 6)
-                        metrics.set("g", Double(texels[0].y), digits: 6)
-                        metrics.set("b", Double(texels[0].z), digits: 6)
+        try await FacadeRun.judged(
+            fitLogLimit: 720, fitLogKeeping: ["r", "g", "b", "a554", "a550", "failed_cbs"]
+        ) { gpu, metrics, checks in
+            var off = 0
+            do {
+                let surface = try Self.surface()
+                for arm in Self.alphas {
+                    do {
+                        let texels = try await Self.read(gpu, surface, format: arm.format)
+                        if arm.format == 554 {
+                            metrics.set("r", Double(texels[0].x), digits: 6)
+                            metrics.set("g", Double(texels[0].y), digits: 6)
+                            metrics.set("b", Double(texels[0].z), digits: 6)
+                        }
+                        metrics.set("a\(arm.format)", Double(texels[0].w), digits: 6)
+                        let wrong = Self.off(texels, alpha: arm.alpha)
+                        off += wrong
+                        checks.append(("\(arm.format): every texel Apple's value", wrong == 0))
+                    } catch {
+                        checks.append(("\(arm.format): \(GPU.describe(error))", false))
                     }
-                    metrics.set("a\(arm.format)", Double(texels[0].w), digits: 6)
-                    let wrong = Self.off(texels, alpha: arm.alpha)
-                    off += wrong
-                    checks.append(("\(arm.format): every texel Apple's value", wrong == 0))
-                } catch {
-                    checks.append(("\(arm.format): \(GPU.describe(error))", false))
                 }
+            } catch {
+                checks.append(("surface: \(GPU.describe(error))", false))
             }
-        } catch {
-            checks.append(("surface: \(GPU.describe(error))", false))
+            metrics.set("off", off)
         }
-        metrics.set("off", off)
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["r", "g", "b", "a554", "a550", "failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func off(_ texels: [SIMD4<Float>], alpha: Float) -> Int {
@@ -71,11 +62,7 @@ struct XrTexelBufferSurfaceTest: HWTest {
     }
 
     static func surface() throws -> IOSurface {
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: width, .height: 1, .bytesPerElement: 4, .bytesPerRow: width * 4, .allocSize: width * 4,
-            .pixelFormat: 0x4247_5241,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface creation failed") }
+        let surface = try GPU.makeBGRA8Surface(width: width, height: 1)
         guard surface.lock(options: [], seed: nil) == 0 else { throw TestFailure("IOSurfaceLock failed") }
         surface.baseAddress.bindMemory(to: UInt32.self, capacity: width).update(repeating: word, count: width)
         surface.unlock(options: [], seed: nil)

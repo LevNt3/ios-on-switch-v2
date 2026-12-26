@@ -20,6 +20,11 @@
 #include <net/kpi_interface.h>
 #include "SwitchWLANApple80211.h"
 #include "SwitchWLANNet.h"
+#include "SwitchWLANUserClient.h"
+
+#ifndef SIOCGIFTCPKAOMAX
+#define SIOCGIFTCPKAOMAX _IOWR('i', 198, struct ifreq)
+#endif
 
 extern "C" OSReturn switch_kernel_classes(void (*initialize)());
 extern "C" void switch_wlan_family_static_init(void) __asm__("__GLOBAL__sub_I_SwitchWLANFamily.cpp");
@@ -149,7 +154,16 @@ public:
         ifnet_t ifp = getIfnet();
         IOLog("SwitchWLAN: %s%u attached by IONetworkStack (IO80211Interface on IOEthernetInterface)\n",
               ifnet_name(ifp), ifnet_unit(ifp));
+        if (ifp)
+            swlan::net::attached(ifp);
         return r;
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override
+    {
+        if (type == 0)
+            return swlan::net::en0_new_user_client(this, owningTask, securityID, type, handler);
+        return IOEthernetInterface::newUserClient(owningTask, securityID, type, handler);
     }
 
     // wifid's Apple80211 requests and the 802.11 media come as ioctls on the interface; the rest are the family's.
@@ -161,6 +175,10 @@ public:
             return swlan::net::apple80211(cmd == SIOCSA80211, arg1);
         case SIOCGIFMEDIA64:  // (the stack hands SIOCGIFXMEDIA over as this too)
             return swlan::net::media(arg1);
+        case SIOCSIFLLADDR:
+            return swlan::net::set_lladdr(arg1);
+        case SIOCGIFTCPKAOMAX:
+            return swlan::net::get_tcp_kao_max(arg1);
         default:
             return IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
         }
@@ -174,8 +192,10 @@ IONetworkInterface *IO80211Controller::createInterface()
     IO80211Interface *interface = OSTypeAlloc(IO80211Interface);
     if (interface && !interface->init(reinterpret_cast<IONetworkController *>(this)))
         OSSafeReleaseNULL(interface);
-    if (interface)
+    if (interface) {
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
+        interface->setProperty("NativeSandboxGrantProcess", "wifid,configd,wifip2pd");
+    }
     return reinterpret_cast<IONetworkInterface *>(interface);
 }
 
@@ -187,8 +207,10 @@ bool IO80211Controller::configureInterface(IONetworkInterface *interface)
     // The stack's output queue (512 frames, its AQM and flow control deciding what waits) and its start thread calling
     // outputStart, which takes what the radio has DMA buffers for. r8a: with frames past the radio's 32 buffers
     // dropped instead, 40% of en0's frames were lost at 40 Mb/s.
-    constexpr uint32_t kSendQueue = 512;
-    if (ethernet->configureOutputPullModel(0, 0, kSendQueue, 0) != kIOReturnSuccess) {
+    constexpr uint32_t kSendQueue = 1024;
+    // Non-zero target qdelay (ms) keeps FQ-CoDel delay-based AQM enabled when sndq_maxlen != default.
+    constexpr uint32_t kTargetQdelayMs = 10;
+    if (ethernet->configureOutputPullModel(0, 0, kSendQueue, 0, kTargetQdelayMs) != kIOReturnSuccess) {
         IOLog("SwitchWLAN: en0's output queue was refused\n");
         return false;
     }
@@ -230,13 +252,18 @@ const char *registerClasses()
 
 }  // namespace
 
-bool swlan::net::publish(IOService *provider, IOWorkLoop *loop, const uint8_t mac[6])
+bool swlan::net::publish(IOService *provider, IOWorkLoop *, const uint8_t mac[6])
 {
     if (const char *why = registerClasses()) {
         IOLog("SwitchWLAN: no en0: %s\n", why);
         return false;
     }
-    gLoop = loop;
+    IOWorkLoop *netLoop = ensure_net_loop();
+    if (!netLoop) {
+        IOLog("SwitchWLAN: no en0: net work loop failed to start\n");
+        return false;
+    }
+    gLoop = netLoop;
     // IONetworkInterface's init reads its controller's provider: "built-in" makes the interface IOBuiltin, and with
     // unit 0 IOPrimaryInterface, which configd's interface namer gives en0.
     if (OSData *builtIn = OSData::withBytes("", 1)) {
@@ -265,6 +292,8 @@ bool swlan::net::publish(IOService *provider, IOWorkLoop *loop, const uint8_t ma
     IONetworkInterface *interface = nullptr;
     if (!controller->attachInterface(&interface, true)) {
         IOLog("SwitchWLAN: no en0: attachInterface failed\n");
+        controller->stop(provider);
+        controller->detach(provider);
         controller->release();
         return false;
     }

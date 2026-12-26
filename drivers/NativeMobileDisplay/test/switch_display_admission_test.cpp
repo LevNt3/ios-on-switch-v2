@@ -2,10 +2,8 @@
 #include <gtest/gtest.h>
 #include <string>
 #include <vector>
-#include "../SwitchDisplayComposition.h"
-#include "../SwitchDisplayMemoryEnvelope.h"
-#include "../SwitchLandscapeWindows.h"
 #include "../../SwitchPower/SwitchDisplayBandwidth.h"
+#include "display_overlay_test_base.h"
 
 namespace {
 std::vector<uint64_t> reservations;
@@ -30,44 +28,12 @@ int switch_emc_display_memory_reserve(const switch_display_memory_head *request)
     return reserveError;
 }
 
-struct Display {
+struct Display : display_test::BandwidthDisplayBase {
+    bool queued = false;
+
     Display()
     {
-        switch_display_memory_head mode{};
-        mode.pixel_clock_hz = 78000000;
-        mode.active_width = 720;
-        mode.active_height = 1280;
-        mode.total_width = 1000;
-        mode.total_height = 1300;
-        EXPECT_TRUE(displayMemory.configure(mode, 720, 1280, false));
-    }
-
-    bool planeRecovering = false;
-    bool entryPlaneSet[4] = {};
-    using PlaneSet = switch_display::Composition;
-    PlaneSet active;
-
-    struct Latch {
-        bool pending = false;
-        int active = 0, armed = -1, superseded = -1;
-
-        bool requested() const
-        {
-            return pending;
-        }
-    } planeLatch;
-
-    bool planeHeldSet = false, gpuScanout = false, queued = false, overlaysIdle = true;
-
-    bool planeWindowIdle() const
-    {
-        return overlaysIdle;
-    }
-
-    void getDisplayDimensions(uint32_t *width, uint32_t *height)
-    {
-        *width = 720;
-        *height = 1280;
+        EXPECT_TRUE(displayMemory.configure(display_test::switchPanelMode(), 720, 1280, false));
     }
 
     const void *firstUntaken()
@@ -75,37 +41,12 @@ struct Display {
         return queued ? this : nullptr;
     }
 
-    const PlaneSet &planeSetOf(int)
-    {
-        return active;
-    }
-
-    using Window = switch_landscape::Window;
-
-    static Window planeWindowOf(const PlaneSet &set, unsigned index)
-    {
-        return switch_landscape::windowsOf(set.landscape).overlay[index];
-    }
-
-    bool landscapeOn() const
-    {
-        return active.landscape;
-    }
-
 #include "../SwitchDisplayBandwidthDisplay.h"
 };
 
 native_planes::Layer image(uint32_t width, uint32_t height)
 {
-    native_planes::Layer layer;
-    layer.kind = native_planes::kKindBgra;
-    layer.surface.width = width;
-    layer.surface.height = height;
-    layer.surface.stride[0] = width * 4;
-    layer.surface.allocation = layer.surface.descriptorBytes = uint64_t(width) * height * 4;
-    layer.src = {0, 0, int32_t(width), int32_t(height)};
-    layer.dst = {0, 0, 720, 1280};
-    return layer;
+    return display_test::makeBgraLayer(width, height);
 }
 
 class DisplayAdmission : public testing::Test {
@@ -285,6 +226,20 @@ TEST_F(DisplayAdmission, NoModeNoPlan)
     display.applyUiMemoryPlan();
     EXPECT_TRUE(heads.empty());
     EXPECT_TRUE(logs.empty()) << "a timing that cannot be read is logged where it is captured";
+}
+
+TEST_F(DisplayAdmission, UnavailableEmcDefersUiPlanUntilReady)
+{
+    memoryReady = 0;
+    display.applyUiMemoryPlan();
+    EXPECT_TRUE(heads.empty());
+    EXPECT_TRUE(logs.empty());
+    EXPECT_FALSE(display.displayMemory.holding());
+
+    memoryReady = 1;
+    display.applyUiMemoryPlan();
+    ASSERT_EQ(heads.size(), 1u);
+    EXPECT_TRUE(display.displayMemory.holding());
 }
 
 }  // namespace

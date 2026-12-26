@@ -77,7 +77,7 @@ bool makePlainRows(SwitchMetalTexture *t, IOSurfaceRef s, NSUInteger plane, uint
             return undo("no texture header for the view its rows are stored from");
         }
     }
-    if (!keepExtendedRange(t->_descriptor, x, false))
+    if (!keepExtendedRange(t->_descriptor, x, true))
         return undo("no memory or texture header for the stand-in it is sampled through");
     return true;
 }

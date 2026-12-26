@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ack.h"
+#include "util.h"
 
 #include <stddef.h>
 
@@ -140,25 +141,20 @@ int32_t switch_a3_ack_reconcile(void *wlc)
 
 int32_t switch_a3_ack_configure(void *wlc, const uint8_t address[6], int enabled)
 {
-    if (!wlc)
+    if (!wlc || (enabled && !switch_a3_mac_valid(address)))
         return -2;
-    if (enabled) {
-        if (!address || (address[0] & 1u))
-            return -2;
-        uint8_t nonzero = 0;
-        for (size_t index = 0; index < 6; ++index)
-            nonzero |= address[index];
-        if (!nonzero)
-            return -2;
-    }
     if (wlc != switch_a3_ack_state.wlc) {
         switch_a3_ack_detached();
         switch_a3_ack_state.wlc = wlc;
     }
     switch_a3_ack_state.enabled = 0;
     if (enabled) {
+#if defined(SWITCH_A3_ROM_LIBC) && SWITCH_A3_ROM_LIBC
+        switch_a3_memcpy(switch_a3_ack_state.address, address, 6);
+#else
         for (size_t index = 0; index < 6; ++index)
             switch_a3_ack_state.address[index] = address[index];
+#endif
         switch_a3_ack_state.enabled = 1;
     }
     return switch_a3_ack_reconcile(wlc);

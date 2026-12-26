@@ -96,7 +96,10 @@ host_test(
     name = "switch_joycon_rail_pairing_test",
     srcs = ["switch_joycon_rail_pairing_test.cpp"],
     data = [
+        "//drivers/SwitchJoyCon:SwitchJoyConHID.cpp",
         "//drivers/SwitchJoyCon:SwitchJoyConRail.cpp",
+        "//drivers/SwitchJoyCon:helper/com.brunostjohn.switch.joyconpaird.plist",
+        "//drivers/SwitchJoyCon:helper/joyconnfc.c",
         "//drivers/SwitchJoyCon:helper/joyconpaird.c",
     ],
 )

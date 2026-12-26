@@ -1,0 +1,13 @@
+name switch_lift_rb_color_convert_from_oklab
+dylib /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox
+symbol __ZN2RB4Fill5Color18convert_from_oklabEv
+va 0x1b3c15338
+abi void ptr:x0
+fp16 widen
+words
+7d400000 1ee00801 1ee00820 7d400401 1ee10822 1ee10841 7d400802 1ee20843
+1ee20862 52888288 1ee70103 1ee30803 529853c8 1ee70104 1fc40c23 52866c88
+1ee70104 1fc40c43 7d000003 5297a268 1ee70103 1ee30803 52882708 1ee70104
+1fc40c23 5296aec8 1ee70104 1fc40c43 7d000403 52938988 1ee70103 1ee30800
+52973428 1ee70103 1fc30020 5287daa8 1ee70101 1fc10040 7d000800 d65f03c0
+end

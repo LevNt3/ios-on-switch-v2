@@ -97,6 +97,21 @@ class KernelHarvestTest(unittest.TestCase):
         why = f'no library holds ci_srgb_to_linear_colormatrix {AIR} (textures of 115,588,589)'
         self.assertEqual(report.left, {('SwitchHWTest', why): 1})
 
+    def test_a_kernel_dispatched_with_an_imageblock_keeps_its_size_and_is_another_line(self):
+        sized = MADE.replace(' | smp=', ' | smp= | ib=32,32')
+        new, _ = self.run_harvest([record(sized), record(MADE)], corpus=[CORPUS])
+        self.assertEqual(
+            new,
+            [
+                'D ok=1 tg=32,32,1 edge=0,0,0 threads=0 ib=32,32 tex=0:80:2:1:1:02030405 os=24B119 | form=d opt=0'
+                f' max=0 tgm=0 label=- | k VTMTSComputeFunction1x1 lib={VT} #0:33:41524742 #3:29:ffffffff | ',
+                'D ok=1 tg=32,32,1 edge=0,0,0 threads=0 tex=0:80:2:1:1:02030405 os=24B119 | form=d opt=0 max=0 tgm=0'
+                f' label=- | k VTMTSComputeFunction1x1 lib={VT} #0:33:41524742 #3:29:ffffffff | ',
+            ],
+        )
+        again, _ = self.run_harvest([record(sized)], corpus=[CORPUS, *new])
+        self.assertEqual(again, [])
+
     def test_a_kernel_the_corpus_names_one_library_for_takes_it_and_its_line_is_held_once(self):
         older = MADE.replace(' us (IN):', ' us:')
         new, report = self.run_harvest([record(MADE, 'mediaanalysisd'), record(older, 'other')], corpus=[CORPUS])
@@ -130,7 +145,7 @@ class KernelHarvestTest(unittest.TestCase):
         linked = f'kernel | {AIR} |  | kl {OTHER_AIR}{SHAPE}'
         records = [record(region), *harvest_parts(f'lib={VT} function=k {linked}', 'fedcba9876543210')]
         records += [record('SwitchMetal: a kernel the pack lacks is refused at 32,8,1 threads: m2v refused | ci_x')]
-        records += [record(REFUSED.replace('tex=0:115:2:1:1', 'tex=0:115:2:3:1'), 'levels')]
+        records += [record(REFUSED.replace('tex=0:115:2:1:1', 'tex=0:115:7:1:1'), 'volume')]
         records += [record('SwitchHWTest[524] compute.kernel: a kernel the pack lacks (-, threads 32,8,1)', 'route')]
         _, report = self.run_harvest(records)
         self.assertEqual(
@@ -139,10 +154,19 @@ class KernelHarvestTest(unittest.TestCase):
                 ('SwitchHWTest', 'a region dispatch (its edges are not in its key)'): 1,
                 ('mediaanalysisd', 'a kernel that links functions'): 1,
                 ('SwitchHWTest', 'a kernel line the log cut'): 1,
-                ('levels', 'a texture of another type than a one-level 2D one (kernel_shapes.h parseTextures)'): 1,
+                ('volume', 'a texture of another type than a 2D or 2D array one (kernel_shapes.h parseTextures)'): 1,
                 ('route', 'a compute.kernel route line, which names no key'): 1,
             },
         )
+
+    def test_mipmapped_2d_and_2d_array_textures_are_harvested(self):
+        (self.libraries / f'{CI_LIB}.metallib').write_bytes(library({'ci_srgb_to_linear_colormatrix': AIR}))
+        mipped = REFUSED.replace('tex=0:115:2:1:1', 'tex=0:115:2:5:1')
+        array = REFUSED.replace('tex=0:115:2:1:1', 'tex=0:115:3:1:16')
+        new, report = self.run_harvest([record(mipped, 'backboardd'), record(array, 'Spotlight')])
+        self.assertEqual(len(new), 2, report.left)
+        self.assertIn('tex=0:115:2:5:1:02030405', new[0])
+        self.assertIn('tex=0:115:3:1:16:02030405', new[1])
 
     def test_a_boot_naming_no_build_is_skipped(self):
         new, report = self.run_harvest([record(REFUSED)], build=None)

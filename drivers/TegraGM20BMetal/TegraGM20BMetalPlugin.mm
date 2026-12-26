@@ -48,13 +48,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
+#include "StackKey.h"
 #include "TegraGM20BMetal.h"
 #include "device_open.h"
-
-// The build's stack key (build-tegra-gm20b-metal.py); 0 takes a pack of any build (never shipped so).
-#ifndef TEGRA_STACK_KEY
-#define TEGRA_STACK_KEY 0
-#endif
 
 @interface _MTLDevice : NSObject
 @end
@@ -298,7 +294,7 @@ bool gm20bNativeSeed(const char *pack, char *seed, size_t size)
         return false;
     snprintf(seed, size, "%.*s/native", int(slash - pack), pack);
     char index[1200];
-    snprintf(index, sizeof index, "%s/rec-%016llx/index", seed, (unsigned long long)TEGRA_STACK_KEY);
+    snprintf(index, sizeof index, "%s/rec-%016llx/index", seed, (unsigned long long)kTegraStackKey);
     return sandboxAllows("file-read-data", kSandboxFilterPath, index);
 }
 
@@ -308,7 +304,8 @@ bool gm20bNativeSeed(const char *pack, char *seed, size_t size)
 #define SWITCH_PLUGIN_FRAME 0
 #endif
 
-#if SWITCH_DEBUG && ((defined(SWITCH_STATS_GPU) && SWITCH_STATS_GPU) || (defined(SWITCH_PROF_GPU) && SWITCH_PROF_GPU))
+#include "stats.h"
+#if SWITCH_METAL_STATS || SWITCH_METAL_PROF
 #define SWITCH_PLUGIN_RATES 1
 #else
 #define SWITCH_PLUGIN_RATES 0
@@ -436,11 +433,11 @@ id openOnce(unsigned port, gm20b::OpenFailure &failure, NSString *__strong &why)
     const uint64_t openBegan = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #endif
     if (renderServer)
-        metal_prepare(pack, uint64_t(TEGRA_STACK_KEY));
+        metal_prepare(pack, kTegraStackKey);
 #if SWITCH_DEBUG
     const uint64_t searched = renderServer ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 #endif
-    id device = metal_device_open(pack, uint64_t(TEGRA_STACK_KEY), registryID, &why);
+    id device = metal_device_open(pack, kTegraStackKey, registryID, &why);
     if (!device) {
         failure = metal_open_failure();
         return nil;
@@ -448,7 +445,7 @@ id openOnce(unsigned port, gm20b::OpenFailure &failure, NSString *__strong &why)
 #if SWITCH_DEBUG
     const uint64_t opened = renderServer ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     os_log(logger(), "TegraGM20BMetal: raw GM20B path on in %{public}s (pack %{public}s, stack %016llx)", getprogname(),
-           pack, (unsigned long long)TEGRA_STACK_KEY);
+           pack, (unsigned long long)kTegraStackKey);
 #endif
     char nativeSeed[1100];
     metal_complete_states_lazy(&findRecordCacheDir,

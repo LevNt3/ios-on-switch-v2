@@ -54,10 +54,10 @@
 
 #include "pretranslated_updates.h"
 
-#define SWITCH_PT_TREE           "Switch/pretranslated"
-#define SWITCH_PT_INDEX          ".index"
-#define SWITCH_PT_TRUST_PROPERTY "switch-pretranslated-cdhashes"
-#define SWITCH_PT_MAX_SIGNATURE  (40u << 20)
+#define SWITCH_PT_TREE            "Switch/pretranslated"
+#define SWITCH_PT_INDEX           ".index"
+#define SWITCH_PT_TRUST_PROPERTY  "switch-pretranslated-cdhashes"
+#define SWITCH_PT_MAX_SIGNATURE   (40u << 20)
 #define SWITCH_PT_CACHE_SIZE      2048u
 #define SWITCH_PT_CACHE_SHARDS    16u
 #define SWITCH_PT_CACHE_VALID     0x01u
@@ -77,7 +77,14 @@ struct switch_pt_cache_slot {
 };
 
 static LCK_GRP_DECLARE(switch_pt_lck_grp, "switch-pretranslated");
-static lck_spin_t switch_pt_cache_locks[SWITCH_PT_CACHE_SHARDS];
+
+struct switch_pt_cache_lock {
+    lck_spin_t lock;
+} __attribute__((aligned(64)));
+
+_Static_assert(sizeof(struct switch_pt_cache_lock) == 64, "switch_pt_cache_lock must occupy one cache line");
+
+static struct switch_pt_cache_lock switch_pt_cache_locks[SWITCH_PT_CACHE_SHARDS];
 static struct switch_pt_cache_slot switch_pt_cache[SWITCH_PT_CACHE_SIZE];
 
 static inline uint32_t switch_pt_cache_index(vnode_t vp)
@@ -125,7 +132,7 @@ static bool switch_pt_cache_get(vnode_t vp, bool *in_tree, uint64_t *data_id, ui
 static void switch_pt_cache_put(vnode_t vp, bool in_tree, uint64_t data_id, uint64_t system_id, uint8_t extra_flags)
 {
     const uint32_t idx = switch_pt_cache_index(vp);
-    lck_spin_t *lock = &switch_pt_cache_locks[idx & (SWITCH_PT_CACHE_SHARDS - 1u)];
+    lck_spin_t *lock = &switch_pt_cache_locks[idx & (SWITCH_PT_CACHE_SHARDS - 1u)].lock;
     struct switch_pt_cache_slot *slot = &switch_pt_cache[idx];
     const uint32_t vid = vnode_vid(vp);
     lck_spin_lock(lock);
@@ -280,8 +287,7 @@ static int switch_pt_read_originals(vnode_t tree, vfs_context_t ctx)
     if (!error && parsed == SWITCH_PT_OK && switch_pt.originals.count) {
         const size_t scratch_bytes = switch_pt_originals_link_bytes(&switch_pt.tables.index);
         void *scratch = kalloc_data(scratch_bytes, Z_WAITOK);
-        switch_pt.original_files =
-            kalloc_data((size_t)switch_pt.originals.count * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
+        switch_pt.original_files = kalloc_data((size_t)switch_pt.originals.count * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
         if (!scratch || !switch_pt.original_files) {
             error = ENOMEM;
         } else {
@@ -427,7 +433,7 @@ void switch_pretranslated_capture(void)
         return;
     }
     for (uint32_t i = 0; i < SWITCH_PT_CACHE_SHARDS; ++i) {
-        lck_spin_init(&switch_pt_cache_locks[i], &switch_pt_lck_grp, LCK_ATTR_NULL);
+        lck_spin_init(&switch_pt_cache_locks[i].lock, &switch_pt_lck_grp, LCK_ATTR_NULL);
     }
     const fsid_t fsid = vfs_statfs(switch_pt.data)->f_fsid;
     printf("SwitchPretranslated: %u files from /private/var/" SWITCH_PT_TREE " (fsid %x:%x)\n",
@@ -446,8 +452,8 @@ static int switch_pt_copy(uint64_t data_id, vfs_context_t ctx, vnode_t *copy)
     uint64_t cached_data_id = 0;
     uint8_t flags = 0;
     if (vnode_mount(*copy) == switch_pt.data && vnode_isreg(*copy) && !vnode_isnamedstream(*copy) &&
-        switch_pt_cache_get(*copy, NULL, &cached_data_id, NULL, &flags) &&
-        (flags & SWITCH_PT_CACHE_COPY_OK) != 0u && cached_data_id == data_id) {
+        switch_pt_cache_get(*copy, NULL, &cached_data_id, NULL, &flags) && (flags & SWITCH_PT_CACHE_COPY_OK) != 0u &&
+        cached_data_id == data_id) {
         return 0;
     }
     VATTR_INIT(&va);
@@ -477,9 +483,9 @@ void switch_pretranslated_redirect(struct nameidata *ndp)
 {
     struct componentname *cnp = &ndp->ni_cnd;
     vnode_t vp = ndp->ni_vp;
-    if (!switch_pretranslated_on || vp == NULLVP || vp->v_type != VREG ||
-        vp->v_mount != switch_pt.system || cnp->cn_nameiop != LOOKUP || (cnp->cn_flags & CN_WANTSRSRCFORK) ||
-        vnode_isnamedstream(vp) || cnp->cn_namelen <= 0) {
+    if (!switch_pretranslated_on || vp == NULLVP || vp->v_type != VREG || vp->v_mount != switch_pt.system ||
+        cnp->cn_nameiop != LOOKUP || (cnp->cn_flags & CN_WANTSRSRCFORK) || vnode_isnamedstream(vp) ||
+        cnp->cn_namelen <= 0) {
         return;
     }
     const uint32_t length = (uint32_t)cnp->cn_namelen;
@@ -523,8 +529,7 @@ void switch_pretranslated_redirect(struct nameidata *ndp)
  * the caller's attributes, which may already hold the file id. */
 static uint64_t switch_pt_system_id_of(vnode_t vp, const struct vnode_attr *known, uint64_t *data_id)
 {
-    if (!switch_pretranslated_on || vp == NULLVP || vp->v_mount != switch_pt.data ||
-        vp->v_type != VREG) {
+    if (!switch_pretranslated_on || vp == NULLVP || vp->v_mount != switch_pt.data || vp->v_type != VREG) {
         return 0;
     }
     if (known != NULL && VATTR_IS_SUPPORTED(known, va_fileid)) {
@@ -543,7 +548,8 @@ static uint64_t switch_pt_system_id_of(vnode_t vp, const struct vnode_attr *know
     }
     uint32_t entry = SWITCH_PT_PROTECTED;
     const bool in_tree = switch_pt_map_get(&switch_pt.tables.data, id.va_fileid, &entry);
-    system_id = (in_tree && entry < SWITCH_PT_PROTECTED) ? switch_pt_file_at(&switch_pt.tables.index, entry).system_id : 0;
+    system_id =
+        (in_tree && entry < SWITCH_PT_PROTECTED) ? switch_pt_file_at(&switch_pt.tables.index, entry).system_id : 0;
     switch_pt_cache_put(vp, in_tree, id.va_fileid, system_id, 0);
     *data_id = id.va_fileid;
     return system_id;
@@ -675,8 +681,7 @@ static bool switch_pt_signed_as(vnode_t vp, const uint8_t *cdhash)
  */
 bool switch_pretranslated_authentic(vnode_t vp)
 {
-    if (!switch_pretranslated_on || vp == NULLVP || vp->v_mount != switch_pt.data ||
-        !vnode_isreg(vp)) {
+    if (!switch_pretranslated_on || vp == NULLVP || vp->v_mount != switch_pt.data || !vnode_isreg(vp)) {
         return false;
     }
     uint64_t cached_system_id = 0;
@@ -758,8 +763,7 @@ static int switch_pt_load_signature(vnode_t vp, off_t slice_offset, off_t signat
 vnode_t switch_pretranslated_translation(vnode_t vp, off_t slice_offset, off_t signature_offset,
                                          uint32_t signature_size)
 {
-    if (!switch_pretranslated_on || !switch_pt.originals.count || vp == NULLVP ||
-        vp->v_mount != switch_pt.data) {
+    if (!switch_pretranslated_on || !switch_pt.originals.count || vp == NULLVP || vp->v_mount != switch_pt.data) {
         return NULLVP;
     }
     const struct cs_blob *blob = ubc_cs_blob_get(vp, CPU_TYPE_ANY, CPU_SUBTYPE_ANY, slice_offset);
@@ -787,6 +791,21 @@ vnode_t switch_pretranslated_translation(vnode_t vp, off_t slice_offset, off_t s
         return NULLVP;
     }
     return copy;
+}
+
+int switch_pretranslated_data_vget(uint64_t data_id, vnode_t *vp_out)
+{
+    if (switch_pt.data == NULL || data_id == 0 || vp_out == NULL) {
+        return ENXIO;
+    }
+    *vp_out = NULLVP;
+    int error = VFS_VGET(switch_pt.data, (ino64_t)data_id, vp_out, vfs_context_kernel());
+    if (!error && (vnode_mount(*vp_out) != switch_pt.data || !vnode_isreg(*vp_out) || vnode_isnamedstream(*vp_out))) {
+        vnode_put(*vp_out);
+        *vp_out = NULLVP;
+        return EINVAL;
+    }
+    return error;
 }
 
 int switch_pretranslated_mmap_check(struct fileglob *fg, int flags, int prot, int maxprot)

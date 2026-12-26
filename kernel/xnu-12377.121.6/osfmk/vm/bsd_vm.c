@@ -61,6 +61,7 @@
 #include <sys/kdebug_triage.h>
 #include <switch/diag.h>
 #include <switch/prefetch_vm.h>
+#include <switch/resident.h>
 
 /* BSD VM COMPONENT INTERFACES */
 int
@@ -556,6 +557,16 @@ vnode_pager_get_decmpfs_chunk(
 	return vnode_pager_decmpfs_chunk(vnode_pager_lookup(mem_obj)->vnode_handle);
 }
 
+boolean_t
+vnode_pager_get_is_rdonly(
+	memory_object_t         mem_obj)
+{
+	if (mem_obj == MEMORY_OBJECT_NULL || mem_obj->mo_pager_ops != &vnode_pager_ops) {
+		return FALSE;
+	}
+	return vnode_pager_is_rdonly(vnode_pager_lookup(mem_obj)->vnode_handle);
+}
+
 #if FBDP_DEBUG_OBJECT_NO_PAGER
 kern_return_t
 vnode_pager_get_forced_unmount(
@@ -687,6 +698,12 @@ vnode_pager_data_request(
 
 	assert(offset >= base_offset &&
 	    offset < base_offset + size);
+
+#if SWITCH_RESIDENT_COUNTS
+	if (switch_vm_resident_thread()) {
+		switch_vm_resident_count_request((uint64_t)size >> PAGE_SHIFT);
+	}
+#endif
 
 #if (DEVELOPMENT || DEBUG) && ((defined(SWITCH_KPROF) && SWITCH_KPROF) || (defined(SWITCH_STATS_IO) && SWITCH_STATS_IO))
 	/*

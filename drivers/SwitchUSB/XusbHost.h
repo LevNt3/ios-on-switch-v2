@@ -18,6 +18,7 @@
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "XusbMailbox.h"
+#include <IOKit/IOLib.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -59,7 +60,7 @@ public:
 
     bool powered() const
     {
-        return isPowered;
+        return __atomic_load_n(&isPowered, __ATOMIC_ACQUIRE);
     }  // powerOn succeeded: the xHCI registers can be read
 
     // Before SC7, while the block is still powered: the FPCI and IPFS registers xhci-tegra.c saves, which powerOn puts
@@ -69,10 +70,11 @@ public:
 
     // SC7 takes VDD_CORE, and with it the partitions, the falcon and its firmware: no register access until powerOn and
     // loadFirmware have run again (loadFirmware finds ILOAD_BASE back at reset and reloads).
-    void lostPower()
-    {
-        isPowered = false;
-    }
+    void lostPower();
+    IOInterruptState lockMmio() const;
+    void unlockMmio(IOInterruptState state) const;
+    bool readOperationalStatus(uint32_t *cmd, uint32_t *sts) const;
+    bool readPortsc(unsigned port, uint32_t *value) const;
 
     // XusbSleepwalk.cpp: before SC7, with a device on `port` (USB2 pad 0's), the PMC's sleepwalk keeps its bus and
     // raises PMC wake event 39 when it signals resume; false (nothing armed) without a device. After SC7, before

@@ -467,4 +467,97 @@ TEST_F(DeviceArguments, AnArgumentKernelTakesTheDevicesTablesRootsAndSet1)
     EXPECT_TRUE(cb->commit(seqno));
 }
 
+TEST_F(DeviceArguments, SwitchingThroughANonHeapStateAndAcrossPassesRebindsHeapSlotAndRoot)
+{
+    gm20b::Pipeline *other = slotState();
+    ASSERT_NE(other, nullptr);
+    const auto countMethods = [&](size_t fromJob, uint32_t &heapRootLoads, uint32_t &heapSlotBinds) {
+        heapRootLoads = 0;
+        heapSlotBinds = 0;
+        const uint32_t heapBindMethod = NVB197_BIND_GROUP_CONSTANT_BUFFER(0) + 0x20 * 4;
+        const uint32_t heapBindWord = 1u | (uint32_t(pl->heapSlot[1]) << 4);
+        for (size_t j = fromJob; j < kernel_model::model.jobs.size(); ++j) {
+            const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
+            for (size_t i = 0; i + 1 < w.size(); ++i) {
+                const uint32_t h = w[i], op = h >> 29, subc = h >> 13 & 7, m = (h & 0xfff) << 2;
+                if (subc != gm20b::SUBC_3D)
+                    continue;
+                if (op == 4) {
+                    const uint32_t v = h >> 16 & 0x1fff;
+                    if (m == NVB197_LOAD_CONSTANT_BUFFER_OFFSET && v == 0x48)
+                        ++heapRootLoads;
+                    if (m == heapBindMethod && v == heapBindWord)
+                        ++heapSlotBinds;
+                } else if (op == 1 || op == 3 || op == 5) {
+                    const uint32_t n = h >> 16 & 0x1fff;
+                    if (op == 5 && i + 1 + n <= w.size() &&
+                        kernel_model::expandBindMacro(m, w.data() + i + 1, n, [&](uint32_t em, uint32_t ev) {
+                            if (em == NVB197_LOAD_CONSTANT_BUFFER_OFFSET && ev == 0x48)
+                                ++heapRootLoads;
+                            if (em == heapBindMethod && ev == heapBindWord)
+                                ++heapSlotBinds;
+                        })) {
+                        i += n;
+                        continue;
+                    }
+                    for (uint32_t k = 0; k < n && i + 1 + k < w.size(); ++k) {
+                        const uint32_t mk = op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m;
+                        if (mk == NVB197_LOAD_CONSTANT_BUFFER_OFFSET && w[i + 1 + k] == 0x48)
+                            ++heapRootLoads;
+                        if (mk == heapBindMethod && w[i + 1 + k] == heapBindWord)
+                            ++heapSlotBinds;
+                    }
+                    i += n;
+                }
+            }
+        }
+    };
+
+    const size_t beforeSinglePass = kernel_model::model.jobs.size();
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassDesc pass;
+        pass.color[0].texture = &target;
+        pass.count = 1;
+        gm20b::RenderEncoder *e = cb->render(pass);
+        ASSERT_NE(e, nullptr);
+        const char *why = nullptr;
+        e->setPipeline(pl);
+        ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &why)) << (why ? why : "");
+        e->setPipeline(other);
+        ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &why)) << (why ? why : "");
+        e->setPipeline(pl);
+        ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &why)) << (why ? why : "");
+        e->end();
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    }
+    uint32_t rootLoads = 0, slotBinds = 0;
+    countMethods(beforeSinglePass, rootLoads, slotBinds);
+    EXPECT_EQ(rootLoads, 1u);
+    EXPECT_EQ(slotBinds, 3u);
+
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassDesc pass;
+        pass.color[0].texture = &target;
+        pass.count = 1;
+        gm20b::RenderEncoder *e = cb->render(pass);
+        ASSERT_NE(e, nullptr);
+        const char *why = nullptr;
+        e->setPipeline(pl);
+        ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &why)) << (why ? why : "");
+        e->end();
+        cb->abandon();
+    }
+
+    const size_t beforeNextPass = kernel_model::model.jobs.size();
+    ASSERT_EQ(draw(false, pl), "");
+    countMethods(beforeNextPass, rootLoads, slotBinds);
+    EXPECT_EQ(rootLoads, 1u);
+    EXPECT_EQ(slotBinds, 1u);
+}
+
 }  // namespace

@@ -66,13 +66,17 @@ struct CAFetchRouteScene: GPUScene {
         let before = GM20BFacade.counters(of: gpu.device)
         let timing = try await gpu.run(tolerateError: true) { commands in
             func encoder(first: Bool, last: Bool) -> MTLRenderCommandEncoder {
-                let descriptor = MTLRenderPassDescriptor()
-                descriptor.colorAttachments[0].texture = target
-                descriptor.colorAttachments[0].loadAction = first ? .clear : .load
-                descriptor.colorAttachments[0].clearColor = MTLClearColor(
-                    red: Double(Self.clear[0]), green: Double(Self.clear[1]), blue: Double(Self.clear[2]), alpha: 1
+                let descriptor = GPU.pass(
+                    target,
+                    load: first ? .clear : .load,
+                    store: samples > 1 && last ? .multisampleResolve : .store,
+                    clear: MTLClearColor(
+                        red: Double(Self.clear[0]),
+                        green: Double(Self.clear[1]),
+                        blue: Double(Self.clear[2]),
+                        alpha: 1
+                    )
                 )
-                descriptor.colorAttachments[0].storeAction = samples > 1 && last ? .multisampleResolve : .store
                 if samples > 1 && last { descriptor.colorAttachments[0].resolveTexture = resolved }
                 if let depth {
                     descriptor.depthAttachment.texture = depth

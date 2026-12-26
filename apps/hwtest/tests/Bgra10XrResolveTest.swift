@@ -30,32 +30,22 @@ struct Bgra10XrResolveTest: HWTest {
     static let format = MTLPixelFormat.bgra10_xr
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for samples in [2, 4] {
-            let key = "x\(samples)"
-            do {
-                let judged = try await Self.resolved(gpu, samples: samples)
-                metrics.set(key + "_colour_off", judged.colourOff)
-                metrics.set(key + "_colour_max", judged.colourWorst)
-                metrics.set(key + "_alpha_off", judged.alphaOff)
-                metrics.set(key + "_alpha_max", judged.alphaWorst)
-                checks.append(("\(key): every colour code the codes' mean rounded half up", judged.colourOff == 0))
-                checks.append(("\(key): every alpha within one code of its ties-down mean", judged.alphaWorst <= 1))
-            } catch {
-                checks.append(("\(key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for samples in [2, 4] {
+                let key = "x\(samples)"
+                do {
+                    let judged = try await Self.resolved(gpu, samples: samples)
+                    metrics.set(key + "_colour_off", judged.colourOff)
+                    metrics.set(key + "_colour_max", judged.colourWorst)
+                    metrics.set(key + "_alpha_off", judged.alphaOff)
+                    metrics.set(key + "_alpha_max", judged.alphaWorst)
+                    checks.append(("\(key): every colour code the codes' mean rounded half up", judged.colourOff == 0))
+                    checks.append(("\(key): every alpha within one code of its ties-down mean", judged.alphaWorst <= 1))
+                } catch {
+                    checks.append(("\(key): \(GPU.describe(error))", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func codes(samples: Int) -> [[Int]] {

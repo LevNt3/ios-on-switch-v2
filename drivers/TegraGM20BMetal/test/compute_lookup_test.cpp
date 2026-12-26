@@ -53,6 +53,38 @@ TEST(GM20BComputeLookup, BindingOrderAndClearedSlotsHaveCanonicalKeys)
     EXPECT_FALSE(a.bindMemory(4, 0));
 }
 
+TEST(GM20BComputeLookup, AnImageblockSizeIsAnotherKernelAndIsNamedOnlyWhereOneIsSet)
+{
+    gm20b::ComputeSpecialization none, sized;
+    EXPECT_EQ(none.text().imageblock, "");
+    EXPECT_FALSE(sized.bindImageblock(0, 0));
+    EXPECT_TRUE(sized.bindImageblock(32, 32));
+    EXPECT_FALSE(sized.bindImageblock(32, 32));
+    EXPECT_FALSE(none == sized);
+    EXPECT_EQ(sized.text().imageblock, " | ib=32,32");
+    EXPECT_TRUE(sized.bindImageblock(16, 32));
+    EXPECT_EQ(sized.text().imageblock, " | ib=16,32");
+    EXPECT_TRUE(sized.bindImageblock(0, 0));
+    EXPECT_EQ(none, sized);
+
+    const gm20b::AirHash air = {};
+    const uint32_t threads[3] = {32, 32, 1}, size[2] = {32, 32}, unset[2] = {};
+    const std::string plain = gm20b::computeKey(air, "", 1024, false, threads, "", "", "", true);
+    EXPECT_EQ(gm20b::computeKey(air, "", 1024, false, threads, "", "", "", true, gm20b::computeImageblock(unset)),
+              plain);
+    const std::string key =
+        gm20b::computeKey(air, "", 1024, false, threads, "", "", "", true, gm20b::computeImageblock(size));
+    EXPECT_NE(key.find(" | smp= | ib=32,32 | region=1"), std::string::npos) << key;
+    uint32_t read[2] = {7, 7};
+    EXPECT_TRUE(gm20b::parseComputeImageblock(key, read));
+    EXPECT_EQ(read[0], 32u);
+    EXPECT_EQ(read[1], 32u);
+    EXPECT_TRUE(gm20b::parseComputeImageblock(plain, read));
+    EXPECT_EQ(read[0] | read[1], 0u);
+    for (const char *bad : {" | ib=", " | ib=32", " | ib=32,", " | ib=0,32", " | ib=32,32x"})
+        EXPECT_FALSE(gm20b::parseComputeImageblock(plain + bad, read)) << bad;
+}
+
 TEST(GM20BComputeLookup, TextPreservesPackAndJournalIdentity)
 {
     gm20b::ComputeSpecialization key;
@@ -431,7 +463,60 @@ TEST(GM20BComputeLookup, RegionSpecializationDoesNotAliasUniformKernelAndReusesW
     EXPECT_EQ(made, 2u);
     gm20b::AirHash hash{};
     EXPECT_NE(gm20b::computeKey(hash, "", 0, false, uniform.threads.data(), "", "", ""),
-              gm20b::computeKey(hash, "", 0, false, region.threads.data(), "", "", "", true));
+              gm20b::computeKey(hash, "", 0, false, region.threads.data(), "", "", "", gm20b::kComputeRegionSplit));
+}
+
+TEST(GM20BComputeLookup, MaskedEdgeDispatchRunsOneWholeThreadgroupRegionAndKeysDistinctly)
+{
+    const auto masked = gm20b::computeDispatch({307, 195, 1}, {32, 32, 1}, true, 1024, true);
+    ASSERT_EQ(masked.reason, gm20b::ComputeDispatch::Ready);
+    EXPECT_TRUE(masked.multi);
+    EXPECT_TRUE(masked.masked);
+    EXPECT_EQ(masked.count, 1u);
+    EXPECT_EQ(masked.grid, (std::array<uint32_t, 3>{307, 195, 1}));
+    EXPECT_EQ(masked.nominal, (std::array<uint32_t, 3>{32, 32, 1}));
+    EXPECT_EQ(masked.groups, (std::array<uint64_t, 3>{10, 7, 1}));
+    EXPECT_EQ(masked.regions[0].local, (std::array<uint32_t, 3>{32, 32, 1}));
+    EXPECT_EQ(masked.regions[0].groups, (std::array<uint32_t, 3>{10, 7, 1}));
+    EXPECT_EQ(masked.regions[0].base, (std::array<uint32_t, 3>{0, 0, 0}));
+
+    uint32_t words[8] = {};
+    ASSERT_TRUE(gm20b::computeRegionWords(masked.regions[0].base, masked.grid, masked.nominal, words));
+    EXPECT_EQ(words[0], 0u);
+    EXPECT_EQ(words[1], 0u);
+    EXPECT_EQ(words[2], 0u);
+    EXPECT_EQ(words[4], 307u);
+    EXPECT_EQ(words[5], 195u);
+    EXPECT_EQ(words[6], 1u);
+
+    const auto exact = gm20b::computeDispatch({64, 32, 1}, {32, 32, 1}, true, 1024, true);
+    EXPECT_EQ(exact.reason, gm20b::ComputeDispatch::Ready);
+    EXPECT_FALSE(exact.multi);
+    EXPECT_FALSE(exact.masked);
+    EXPECT_EQ(exact.count, 1u);
+
+    const auto byGroups = gm20b::computeDispatch({10, 7, 1}, {32, 32, 1}, false, 1024, true);
+    EXPECT_FALSE(byGroups.multi);
+    EXPECT_FALSE(byGroups.masked);
+
+    const gm20b::AirHash hash{};
+    const uint32_t threads[3] = {32, 32, 1};
+    const std::string plain = gm20b::computeKey(hash, "", 1024, false, threads, "", "", "", gm20b::kComputeRegionNone);
+    const std::string split = gm20b::computeKey(hash, "", 1024, false, threads, "", "", "", gm20b::kComputeRegionSplit);
+    const std::string mask = gm20b::computeKey(hash, "", 1024, false, threads, "", "", "", gm20b::kComputeRegionMasked);
+    EXPECT_EQ(plain.find(" | region="), std::string::npos);
+    EXPECT_NE(split.find(" | region=1"), std::string::npos);
+    EXPECT_NE(mask.find(" | region=2"), std::string::npos);
+    EXPECT_NE(split, mask);
+
+    gm20b::ComputeSpecialization a, b, c;
+    a.threads = b.threads = c.threads = {32, 32, 1};
+    a.regionMode = gm20b::kComputeRegionNone;
+    b.regionMode = gm20b::kComputeRegionSplit;
+    c.regionMode = gm20b::kComputeRegionMasked;
+    EXPECT_FALSE(a == b);
+    EXPECT_FALSE(a == c);
+    EXPECT_FALSE(b == c);
 }
 
 TEST(GM20BComputeLookup, RegionSetCannotAdmitPartialCompilationOrEraseRefusal)
@@ -466,12 +551,12 @@ TEST(GM20BComputeLookup, SurfaceAliasesUseEveryRegionResourceEvenWhenSpecializat
 {
     gm20b::PackKernel interior{}, edge{};
     interior.entries = 1;
-    interior.entry[0].kind = gm20b::KernelTexture;
+    interior.entry[0].kindLevel = gm20b::KernelTexture;
     interior.entry[0].slot = 7;
     edge.entries = 2;
-    edge.entry[0].kind = gm20b::KernelBuffer;
+    edge.entry[0].kindLevel = gm20b::KernelBuffer;
     edge.entry[0].slot = 2;
-    edge.entry[1].kind = gm20b::KernelTexture;
+    edge.entry[1].kindLevel = gm20b::KernelTexture;
     edge.entry[1].slot = 4;
     gm20b::ComputeResourceSlots used;
     used.add(interior);
@@ -665,4 +750,99 @@ TEST(GM20BComputeLookup, LateRunOwnerWakesWaitObserverForOwnedWait)
     waiter.join();
     EXPECT_TRUE(ownedWaitReturnedTrue.load(std::memory_order_acquire));
     EXPECT_EQ(job->value(), &value);
+}
+
+TEST(GM20BComputeLookup, RequestSingleReusesSetAndReplacesRetryableEntries)
+{
+    gm20b::ComputeKernelCache<int> cache;
+    gm20b::ComputeSpecialization base;
+    auto t = texture(1);
+    base.bindTexture(1, &t);
+    int a = 1, b = 2, c = 3;
+    unsigned launches = 0;
+
+    auto first = cache.requestSingle(base, {16, 16, 1}, gm20b::kComputeRegionNone,
+                                     [&](const gm20b::ComputeSpecialization &spec, auto job) {
+                                         ++launches;
+                                         EXPECT_EQ(spec.threads, (std::array<uint32_t, 3>{16, 16, 1}));
+                                         EXPECT_EQ(spec.regionMode, gm20b::kComputeRegionNone);
+                                         job->publish({&a, false});
+                                     });
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first->count, 1u);
+    EXPECT_EQ(first->jobs[0]->value(), &a);
+    EXPECT_EQ(launches, 1u);
+
+    auto hit = cache.requestSingle(base, {16, 16, 1}, gm20b::kComputeRegionNone,
+                                   [&](const gm20b::ComputeSpecialization &, auto) {
+                                       ++launches;
+                                   });
+    EXPECT_EQ(hit, first);
+    EXPECT_EQ(launches, 1u);
+
+    auto masked = cache.requestSingle(base, {16, 16, 1}, gm20b::kComputeRegionMasked,
+                                      [&](const gm20b::ComputeSpecialization &spec, auto job) {
+                                          ++launches;
+                                          EXPECT_EQ(spec.regionMode, gm20b::kComputeRegionMasked);
+                                          job->publish({&b, false});
+                                      });
+    EXPECT_NE(masked, first);
+    EXPECT_EQ(masked->jobs[0]->value(), &b);
+    EXPECT_EQ(launches, 2u);
+
+    auto failed = cache.requestSingle(base, {8, 8, 1}, gm20b::kComputeRegionNone,
+                                      [&](const gm20b::ComputeSpecialization &, auto job) {
+                                          ++launches;
+                                          job->publish({nullptr, true});
+                                      });
+    EXPECT_TRUE(failed->retryable());
+    EXPECT_EQ(launches, 3u);
+
+    auto retried = cache.requestSingle(base, {8, 8, 1}, gm20b::kComputeRegionNone,
+                                       [&](const gm20b::ComputeSpecialization &, auto job) {
+                                           ++launches;
+                                           job->publish({&c, false});
+                                       });
+    EXPECT_NE(retried, failed);
+    EXPECT_EQ(retried->jobs[0]->value(), &c);
+    EXPECT_EQ(launches, 4u);
+}
+
+TEST(GM20BComputeLookup, SmallBindingsSpillInsertEraseCopyMoveAndClear)
+{
+    gm20b::ComputeSpecialization spec;
+    for (uint32_t slot = 12; slot > 0; --slot) {
+        auto t = texture(slot);
+        EXPECT_TRUE(spec.bindTexture(slot, &t));
+    }
+    ASSERT_EQ(spec.textures.size(), 12u);
+    for (uint32_t i = 0; i < 12; ++i)
+        EXPECT_EQ(spec.textures[i].slot, i + 1);
+
+    for (uint32_t slot = 0; slot < 6; ++slot) {
+        gm20b::BoundSampler s{};
+        s.slot = slot;
+        EXPECT_TRUE(spec.bindSampler(slot, &s));
+    }
+    EXPECT_EQ(spec.samplers.size(), 6u);
+
+    for (uint32_t slot = 0; slot < 4; ++slot)
+        EXPECT_TRUE(spec.bindMemory(slot, (slot + 1) * 16));
+    EXPECT_EQ(spec.memory.size(), 4u);
+
+    gm20b::ComputeSpecialization copied = spec;
+    EXPECT_EQ(copied, spec);
+    EXPECT_EQ(copied.hash(), spec.hash());
+
+    EXPECT_TRUE(copied.bindTexture(6, nullptr));
+    EXPECT_EQ(copied.textures.size(), 11u);
+    EXPECT_FALSE(copied == spec);
+
+    gm20b::ComputeSpecialization moved = std::move(copied);
+    EXPECT_EQ(moved.textures.size(), 11u);
+    moved.clear();
+    EXPECT_TRUE(moved.textures.empty());
+    auto t0 = texture(0);
+    EXPECT_TRUE(moved.bindTexture(0, &t0));
+    EXPECT_EQ(moved.textures.size(), 1u);
 }

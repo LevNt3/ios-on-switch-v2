@@ -61,18 +61,12 @@ public enum PackedFetchRead {
                 destinationLevel: 0, destinationOrigin: MTLOrigin()
             )
             blit.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(target, load: .load)
             pass.colorAttachments[1].texture = bits
             pass.colorAttachments[1].loadAction = .dontCare
             pass.colorAttachments[1].storeAction = .store
             let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-            e.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(e, pipeline: state)
             e.endEncoding()
         }.path
         let read = try await gpu.read(bits, bytesPerPixel: 16)

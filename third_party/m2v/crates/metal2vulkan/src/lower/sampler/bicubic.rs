@@ -105,6 +105,7 @@ use crate::metal::bicubic::BicubicTexels;
 use crate::metal::sampler::SamplerWord;
 use crate::metal::{SamplerAddressMode, SamplerBorderColor};
 use crate::pipeline::sym::SamplerRef;
+use crate::spirv::builder::constructs::ArmEnd;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
 use crate::spirv::ids::{ConstId, TypeId, Value as SValue};
@@ -1320,6 +1321,232 @@ pub(super) fn word_field(
     fb.binary(BinOp::BitwiseAnd, f, m)
 }
 
+fn can_use_sm53_9tap(
+    cx: &EmitCx<'_>,
+    s: &Sampling,
+    image: CombinedImage,
+    b: &Bicubic,
+) -> bool {
+    cx.plan.families.arith.sm53_half
+        && image.plane == 2
+        && !b.linear_only()
+        && !b.raw
+        && matches!(
+            s.source,
+            super::Source::Combined(super::BindingKey {
+                sampler: SamplerRef::Constexpr(_),
+                ..
+            })
+        )
+        && b.address
+            .iter()
+            .all(|a| matches!(a, TapAddress::Edge | TapAddress::Repeat))
+        && b.offset
+            .as_deref()
+            .is_none_or(|o| o.iter().all(|&v| v == 0))
+}
+
+fn sm53_9tap_axis(
+    fb: &mut FunctionBuilder<'_>,
+    t: &Tys,
+    x_texel: SValue,
+    inv_n: SValue,
+) -> BResult<([SValue; 3], [SValue; 3])> {
+    let half = f32_value(fb, t, 0.5)?;
+    let one = f32_value(fb, t, 1.0)?;
+    let two = f32_value(fb, t, 2.0)?;
+    let two_five = f32_value(fb, t, 2.5)?;
+    let one_five = f32_value(fb, t, 1.5)?;
+    let neg_half = f32_value(fb, t, -0.5)?;
+
+    let shifted = fb.binary(BinOp::FSub, x_texel, half)?;
+    let base = fb.glsl(GlslOp::Floor, &[shifted])?;
+    let f = fb.binary(BinOp::FSub, shifted, base)?;
+    let f2 = fb.binary(BinOp::FMul, f, f)?;
+    let f3 = fb.binary(BinOp::FMul, f2, f)?;
+
+    // Catmull-Rom (a = -1/2):
+    // w0 = -0.5*f + f^2 - 0.5*f^3
+    // w1 =  1.0 - 2.5*f^2 + 1.5*f^3
+    // w2 =  0.5*f + 2.0*f^2 - 1.5*f^3
+    // w3 = -0.5*f^2 + 0.5*f^3
+    // Middle taps share positive signs (w1 > 0, w2 >= 0), so one hardware bilinear
+    // tap at (base + 0.5 + w2 / (w1 + w2)) / N with weight w1 + w2 replaces both.
+    let half_f = fb.binary(BinOp::FMul, half, f)?;
+    let half_f3 = fb.binary(BinOp::FMul, half, f3)?;
+    let neg_half_f = fb.binary(BinOp::FMul, neg_half, f)?;
+    let w0 = fb.binary(BinOp::FAdd, neg_half_f, f2)?;
+    let w0 = fb.binary(BinOp::FSub, w0, half_f3)?;
+
+    let t_25_f2 = fb.binary(BinOp::FMul, two_five, f2)?;
+    let t_15_f3 = fb.binary(BinOp::FMul, one_five, f3)?;
+    let w1 = fb.binary(BinOp::FSub, one, t_25_f2)?;
+    let w1 = fb.binary(BinOp::FAdd, w1, t_15_f3)?;
+
+    let t_2_f2 = fb.binary(BinOp::FMul, two, f2)?;
+    let w2 = fb.binary(BinOp::FAdd, half_f, t_2_f2)?;
+    let w2 = fb.binary(BinOp::FSub, w2, t_15_f3)?;
+
+    let neg_half_f2 = fb.binary(BinOp::FMul, neg_half, f2)?;
+    let w3 = fb.binary(BinOp::FAdd, neg_half_f2, half_f3)?;
+
+    let w12 = fb.binary(BinOp::FAdd, w1, w2)?;
+    let offset12 = fb.binary(BinOp::FDiv, w2, w12)?;
+
+    let p0 = fb.binary(BinOp::FSub, base, half)?;
+    let u0 = fb.binary(BinOp::FMul, p0, inv_n)?;
+    let p12 = fb.binary(BinOp::FAdd, base, half)?;
+    let p12 = fb.binary(BinOp::FAdd, p12, offset12)?;
+    let u12 = fb.binary(BinOp::FMul, p12, inv_n)?;
+    let p3 = fb.binary(BinOp::FAdd, base, two_five)?;
+    let u3 = fb.binary(BinOp::FMul, p3, inv_n)?;
+
+    Ok(([u0, u12, u3], [w0, w12, w3]))
+}
+
+fn emit_sm53_9tap(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    si: SValue,
+    image: CombinedImage,
+    b: &Bicubic,
+    spec: ConstId,
+    half: bool,
+) -> BResult<SValue> {
+    let t = Tys::new(fb)?;
+    let img = fb.image(si)?;
+    let zero_u = fb.u32_const(0)?;
+    let zero_u = value(fb, zero_u)?;
+    let size = fb.query(ImageQuery::SizeLod(zero_u), img)?;
+    let w_u = fb.composite_extract(size, &[0])?;
+    let h_u = fb.composite_extract(size, &[1])?;
+
+    let least = fb.glsl(GlslOp::UMin, &[w_u, h_u])?;
+    let four = scalar(fb, t.u32_, 4)?;
+    let four = value(fb, four)?;
+    let small = fb.binary(BinOp::ULessThan, least, four)?;
+    let is_linear = flag(fb, &t, spec, BicubicTexels::LINEAR)?;
+    let use_linear = fb.binary(BinOp::LogicalOr, small, is_linear)?;
+
+    let fw = fb.convert(ConvOp::ConvertUToF, w_u, t.f32_)?;
+    let fh = fb.convert(ConvOp::ConvertUToF, h_u, t.f32_)?;
+    let one_f = f32_value(fb, &t, 1.0)?;
+    let inv_w = fb.binary(BinOp::FDiv, one_f, fw)?;
+    let inv_h = fb.binary(BinOp::FDiv, one_f, fh)?;
+
+    let coord = cx.operand(fb, s.coord)?;
+    let cx_f = fb.composite_extract(coord, &[0])?;
+    let cy_f = fb.composite_extract(coord, &[1])?;
+    let (norm_x, norm_y, tex_x, tex_y) = if b.pixel {
+        let nx = fb.binary(BinOp::FMul, cx_f, inv_w)?;
+        let ny = fb.binary(BinOp::FMul, cy_f, inv_h)?;
+        (nx, ny, cx_f, cy_f)
+    } else {
+        let tx = fb.binary(BinOp::FMul, cx_f, fw)?;
+        let ty = fb.binary(BinOp::FMul, cy_f, fh)?;
+        (cx_f, cy_f, tx, ty)
+    };
+
+    let layer_f = match s.layer {
+        Some(l) if image.arrayed => {
+            let l_val = cx.operand(fb, l)?;
+            let layers = fb.composite_extract(size, &[2])?;
+            let one_u = fb.u32_const(1)?;
+            let one_u = value(fb, one_u)?;
+            let last = fb.binary(BinOp::ISub, layers, one_u)?;
+            let clamped = fb.glsl(GlslOp::UMin, &[l_val, last])?;
+            Some(fb.convert(ConvOp::ConvertUToF, clamped, t.f32_)?)
+        }
+        _ => None,
+    };
+
+    let super::Source::Combined(key) = s.source else {
+        return Err(cx.fail("9-tap bicubic requires a combined binding source"));
+    };
+    let Some(&(binding, _)) = cx.decl.families.sampler.combined.get(&key) else {
+        return Err(cx.fail(format!("combined binding {key:?} is not declared")));
+    };
+
+    let coord_ty = fb.module().ty(SType::Vector {
+        elem: t.f32_,
+        len: 2 + u8::from(layer_f.is_some()),
+    })?;
+    let zero_f = f32_value(fb, &t, 0.0)?;
+    let lod_ops = ImageOperands {
+        lod: Some(zero_f),
+        ..ImageOperands::default()
+    };
+
+    let sample_at = |fb: &mut FunctionBuilder<'_>, si_block: SValue, u: SValue, v: SValue| -> BResult<SValue> {
+        let c = match layer_f {
+            Some(l) => fb.composite_construct(coord_ty, &[u, v, l])?,
+            None => fb.composite_construct(coord_ty, &[u, v])?,
+        };
+        fb.sample(si_block, c, None, false, &lod_ops)
+    };
+
+    let mut ctx = ();
+    let merged = fb.if_(
+        &mut ctx,
+        use_linear,
+        Box::new(move |fb, _| {
+            let si_arm = binding.sampled_image(fb)?;
+            let lin = sample_at(fb, si_arm, norm_x, norm_y)?;
+            Ok(ArmEnd::FallThrough(vec![lin]))
+        }),
+        Some(Box::new(move |fb, _| {
+            let si_arm = binding.sampled_image(fb)?;
+            let (ux, wx) = sm53_9tap_axis(fb, &t, tex_x, inv_w)?;
+            let (uy, wy) = sm53_9tap_axis(fb, &t, tex_y, inv_h)?;
+            let mut sum: Option<SValue> = None;
+            for iy in 0..3 {
+                let mut row: Option<SValue> = None;
+                for ix in 0..3 {
+                    let texel = sample_at(fb, si_arm, ux[ix], uy[iy])?;
+                    let w = fb.composite_construct(t.vec4, &[wx[ix]; 4])?;
+                    let term = fb.binary(BinOp::FMul, texel, w)?;
+                    row = Some(match row {
+                        None => term,
+                        Some(acc) => fb.binary(BinOp::FAdd, acc, term)?,
+                    });
+                }
+                let row = row.expect("three taps per row");
+                let w = fb.composite_construct(t.vec4, &[wy[iy]; 4])?;
+                let term = fb.binary(BinOp::FMul, row, w)?;
+                sum = Some(match sum {
+                    None => term,
+                    Some(acc) => fb.binary(BinOp::FAdd, acc, term)?,
+                });
+            }
+            let sum = sum.expect("three rows");
+            let neg_one_f = f32_value(fb, &t, -1.0)?;
+            let zero_v = fb.composite_construct(t.vec4, &[zero_f; 4])?;
+            let one_v = fb.composite_construct(t.vec4, &[one_f; 4])?;
+            let neg_one_v = fb.composite_construct(t.vec4, &[neg_one_f; 4])?;
+            let clamped_u = fb.glsl(GlslOp::NClamp, &[sum, zero_v, one_v])?;
+            let clamped_s = fb.glsl(GlslOp::NClamp, &[sum, neg_one_v, one_v])?;
+            let is_unorm = flag(fb, &t, spec, BicubicTexels::UNORM)?;
+            let is_snorm = flag(fb, &t, spec, BicubicTexels::SNORM)?;
+            let res = fb.select(is_unorm, clamped_u, sum)?;
+            let res = fb.select(is_snorm, clamped_s, res)?;
+            let res = if half {
+                fb.unary(UnOp::QuantizeToF16, res)?
+            } else {
+                let is_half = flag(fb, &t, spec, BicubicTexels::HALF)?;
+                let q = fb.unary(UnOp::QuantizeToF16, res)?;
+                fb.select(is_half, q, res)?
+            };
+            Ok(ArmEnd::FallThrough(vec![res]))
+        })),
+    )?;
+    merged
+        .0
+        .into_iter()
+        .next()
+        .ok_or_else(|| cx.fail("9-tap bicubic merge produced no value"))
+}
+
 /// The `vec4` texel the bicubic sample `s` of sampled image `si` (image facts `image`) reads
 /// (module docs).
 pub(super) fn emit(
@@ -1337,6 +1564,9 @@ pub(super) fn emit(
         )));
     };
     let half = half_result(cx, s)?;
+    if can_use_sm53_9tap(cx, s, image, b) {
+        return emit_sm53_9tap(cx, fb, s, si, image, b, spec, half);
+    }
     let t = Tys::new(fb)?;
     let span = b.span();
     let taps = b.taps(span);
@@ -1674,6 +1904,34 @@ mod tests {
             let planned = plan(&colored, 0, ImageDim::D2, None).expect("planned");
             assert_eq!(planned.border, border);
             assert_eq!(planned.address, vec![TapAddress::Border; 2]);
+        }
+    }
+
+    #[test]
+    fn sm53_9tap_catmull_rom_weights_match_exact_4tap_separable_filter() {
+        for q in 0..256u32 {
+            let f = (q as f64) / 256.0;
+            let f2 = f * f;
+            let f3 = f2 * f;
+            let w0 = -0.5 * f + f2 - 0.5 * f3;
+            let w1 = 1.0 - 2.5 * f2 + 1.5 * f3;
+            let w2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;
+            let w3 = -0.5 * f2 + 0.5 * f3;
+            let w12 = w1 + w2;
+            assert!(w12 >= 1.0 - 1e-12, "q={q}: w12={w12}");
+            let t12 = w2 / w12;
+            assert!((0.0..=1.0).contains(&t12), "q={q}: t12={t12}");
+            let sum = w0 + w12 + w3;
+            assert!((sum - 1.0).abs() < 1e-12, "q={q}: sum={sum}");
+            // Verify bilinear reconstruction equals exact 4-tap Catmull-Rom for arbitrary texels.
+            let tex = [0.23_f64, 0.71, 0.14, 0.89];
+            let exact = w0 * tex[0] + w1 * tex[1] + w2 * tex[2] + w3 * tex[3];
+            let mid_bilinear = (1.0 - t12) * tex[1] + t12 * tex[2];
+            let nine_tap = w0 * tex[0] + w12 * mid_bilinear + w3 * tex[3];
+            assert!(
+                (exact - nine_tap).abs() < 1e-12,
+                "q={q}: exact={exact} nine_tap={nine_tap}"
+            );
         }
     }
 }

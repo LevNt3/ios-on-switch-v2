@@ -34,10 +34,8 @@ public:
 
 	bool enter(IOLock *lock)
 	{
-		_disable_preemption();
 		const tgm_gate_entry entry =
 			tgm_gate_try_enter(gate_, static_cast<unsigned int>(cpu_number()));
-		_enable_preemption();
 		if (entry == TGM_GATE_SHUT_WAKE)
 			wakeCloser(lock);
 		return entry == TGM_GATE_IN;
@@ -46,10 +44,7 @@ public:
 	// `lock` not held
 	void leave(IOLock *lock)
 	{
-		_disable_preemption();
-		const int wake = tgm_gate_leave(gate_, static_cast<unsigned int>(cpu_number()));
-		_enable_preemption();
-		if (wake)
+		if (tgm_gate_leave(gate_, static_cast<unsigned int>(cpu_number())))
 			wakeCloser(lock);
 	}
 

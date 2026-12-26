@@ -21,16 +21,20 @@ host_shims(
         "IOKit/IOFilterInterruptEventSource.h",
         "IOKit/IOInterruptEventSource.h",
         "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
         "IOKit/IOReturn.h",
         "IOKit/IOService.h",
         "IOKit/IOTimerEventSource.h",
         "IOKit/IOWorkLoop.h",
+        "kern/clock.h",
+        "kern/sched_prim.h",
         "libkern/c++/OSDictionary.h",
         "libkern/c++/OSNumber.h",
         "libkern/c++/OSSerialize.h",
         "os/log.h",
     ],
     stubs = "switch_motion_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 # The headers SwitchMotion.cpp includes.
@@ -47,6 +51,7 @@ host_library(
         "//drivers/SwitchTouch:SwitchHID.h",
         "//drivers/TegraGPIO:TegraGPIO.h",
         "//drivers/TegraSPI:TegraSPI.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 
@@ -60,6 +65,7 @@ host_test(
     additional_compiler_inputs = ["//drivers/SwitchMotion:SwitchMotion.cpp"],
     copts = [
         "-DDEVELOPMENT=1",
+        "-DSWITCH_STATS_IO=1",
         "-DSWITCH_IPSW_KIND_21H461=1",
         "-Wno-unused-parameter",
     ],
@@ -79,6 +85,7 @@ host_test(
     additional_compiler_inputs = ["//drivers/SwitchMotion:SwitchMotion.cpp"],
     copts = [
         "-DDEVELOPMENT=1",
+        "-DSWITCH_STATS_IO=1",
         "-DSWITCH_IPSW_KIND_24B119=1",
         "-Wno-unused-parameter",
     ],

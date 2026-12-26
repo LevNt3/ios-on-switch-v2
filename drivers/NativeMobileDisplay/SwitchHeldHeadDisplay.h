@@ -27,9 +27,14 @@ void endHeldHead(const switch_display::HeldHead::Ended &ended)
 {
     if (!ended.swap)
         return;
-    IOLog("SwitchDisplay: swap %u %s after %llu ms at the queue head\n", ended.swap,
-          ended.taken ? "taken" : "left untaken (the family let it go)",
-          static_cast<unsigned long long>(ticksNs(ended.ticks) / 1000000));
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+    const uint32_t count = heldHead.heldSinceBoot();
+    if (count <= 4 || (count & 0xffu) == 0u) {
+        IOLog("SwitchDisplay: swap %u %s after %llu ms at the queue head\n", ended.swap,
+              ended.taken ? "taken" : "left untaken (the family let it go)",
+              static_cast<unsigned long long>(ticksNs(ended.ticks) / 1000000));
+    }
+#endif
 }
 
 // kickOnce leaves `request` at the queue head because of `why` (a plane slot's wait gives its code).
@@ -42,13 +47,21 @@ void deferHead(const OriginalLegacySwapRequest *request, const char *why, int co
     endHeldHead(ended);
     if (!held)
         return;
-    const uint64_t accepted = submittedAt(request);
-    IOLog("SwitchDisplay: swap %u held at the queue head past a frame: %s (%d); landscape wanted %d switching %d, "
-          "console %d; accepted %llu ms ago; %u held since boot\n",
-          headSwap(request), why, code, landscapeState.wanted ? 1 : 0, landscapeState.switching ? 1 : 0,
-          consoleHeld() ? 1 : 0,
-          static_cast<unsigned long long>(accepted && now > accepted ? ticksNs(now - accepted) / 1000000 : 0),
-          heldHead.heldSinceBoot());
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+    const uint32_t count = heldHead.heldSinceBoot();
+    if (count <= 4 || (count & 0xffu) == 0u) {
+        const uint64_t accepted = submittedAt(request);
+        IOLog("SwitchDisplay: swap %u held at the queue head past a frame: %s (%d); landscape wanted %d switching %d, "
+              "console %d; accepted %llu ms ago; %u held since boot\n",
+              headSwap(request), why, code, landscapeState.wanted ? 1 : 0, landscapeState.switching ? 1 : 0,
+              consoleHeld() ? 1 : 0,
+              static_cast<unsigned long long>(accepted && now > accepted ? ticksNs(now - accepted) / 1000000 : 0),
+              count);
+    }
+#else
+    (void)why;
+    (void)code;
+#endif
 }
 
 void takeHeldHead(const OriginalLegacySwapRequest *request, uint64_t kickAt)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +16,22 @@ struct Texture {
 struct Entry {
     std::weak_ptr<Texture> texture;
 };
+
+std::list<Entry> entryOf(const std::shared_ptr<Texture> &texture)
+{
+    std::list<Entry> one;
+    one.push_back({texture});
+    return one;
+}
+
+// The textures of `entries`, in their order
+std::vector<std::shared_ptr<Texture>> texturesOf(const std::list<Entry> &entries)
+{
+    std::vector<std::shared_ptr<Texture>> out;
+    for (const Entry &e : entries)
+        out.push_back(e.texture.lock());
+    return out;
+}
 
 // The raw channel, which runs its submissions in order. A command is "fill:<texture>" or "write:<texture>".
 struct Gpu {
@@ -50,11 +67,11 @@ struct Runtime {
     std::shared_ptr<Texture> make(const std::string &name)
     {
         auto t = std::make_shared<Texture>(Texture{name});
-        fresh.add({t});
+        fresh.add(entryOf(t));
         return t;
     }
 
-    static std::vector<std::string> fills(std::vector<Entry> &entries)
+    static std::vector<std::string> fills(std::list<Entry> &entries)
     {
         std::vector<std::string> out;
         for (Entry &e : entries)
@@ -65,7 +82,7 @@ struct Runtime {
 
     std::vector<std::string> takeFills()
     {
-        std::vector<Entry> taken = fresh.take();
+        std::list<Entry> taken = fresh.take();
         return fills(taken);
     }
 
@@ -99,17 +116,22 @@ TEST(GM20BFreshQueue, ACpuTransferWritesItsTexturesFillFirst)
     Runtime rt;
     auto a = rt.make("a");
     auto b = rt.make("b");
-    ASSERT_TRUE(rt.fresh.extract([&](const Entry &e) {
-        return e.texture.lock() == a;
-    }));
+    ASSERT_EQ(rt.fresh.extract([&](const Entry &e) {
+                          return e.texture.lock() == a;
+                      })
+                  .size(),
+              1u);
     rt.gpu.submitRaw({"fill:a"});
     rt.gpu.submitRaw({"write:a"});
     rt.raw({"draw"});
     EXPECT_FALSE(rt.gpu.fillMayFollowWrite("a"));
     EXPECT_EQ(rt.gpu.raw.back().commands, (std::vector<std::string>{"fill:b", "draw"})) << "b stays fresh";
-    EXPECT_FALSE(rt.fresh.extract([&](const Entry &e) {
-        return e.texture.lock() == a;
-    })) << "extracted once";
+    EXPECT_TRUE(rt.fresh
+                    .extract([&](const Entry &e) {
+                        return e.texture.lock() == a;
+                    })
+                    .empty())
+        << "extracted once";
 }
 
 // Without the extract the next raw submission fills the texture over what the transfer wrote
@@ -127,14 +149,12 @@ TEST(GM20BFreshQueue, AFailedSubmissionGivesItsTexturesBack)
     gm20b::FreshQueue<Entry> q;
     auto a = std::make_shared<Texture>(Texture{"a"});
     auto b = std::make_shared<Texture>(Texture{"b"});
-    q.add({a});
+    q.add(entryOf(a));
     auto taken = q.take();
-    q.add({b});
+    q.add(entryOf(b));
     q.settle(std::move(taken), false);
     auto again = q.take();
-    ASSERT_EQ(again.size(), 2u);
-    EXPECT_EQ(again[0].texture.lock(), a);
-    EXPECT_EQ(again[1].texture.lock(), b);
+    EXPECT_EQ(texturesOf(again), (std::vector<std::shared_ptr<Texture>>{a, b}));
     q.settle(std::move(again), true);
     EXPECT_FALSE(q.any());
     EXPECT_TRUE(q.take().empty());
@@ -146,4 +166,66 @@ TEST(GM20BFreshQueue, ATextureReleasedBeforeAnySubmissionIsNeverFilled)
     rt.make("gone");
     rt.raw({"draw"});
     EXPECT_EQ(rt.gpu.raw[0].commands, (std::vector<std::string>{"draw"}));
+}
+
+// A submission extracts what it names and leaves the rest where it was: what waits for another submission is neither
+// taken nor put back
+TEST(GM20BFreshQueue, AnExtractionTakesWhatMatchesInOrderAndLeavesTheRest)
+{
+    gm20b::FreshQueue<Entry> q;
+    std::vector<std::shared_ptr<Texture>> made;
+    for (const char *name : {"a", "b", "c", "d"}) {
+        made.push_back(std::make_shared<Texture>(Texture{name}));
+        q.add(entryOf(made.back()));
+    }
+    auto taken = q.extract([&](const Entry &e) {
+        const auto t = e.texture.lock();
+        return t == made[3] || t == made[1];
+    });
+    EXPECT_EQ(texturesOf(taken), (std::vector<std::shared_ptr<Texture>>{made[1], made[3]}));
+    EXPECT_TRUE(q.any());
+    EXPECT_EQ(q.size(), 2u);
+    EXPECT_TRUE(q.extract([](const Entry &) {
+                     return false;
+                 })
+                    .empty());
+    auto rest = q.take();
+    EXPECT_EQ(texturesOf(rest), (std::vector<std::shared_ptr<Texture>>{made[0], made[2]}));
+    EXPECT_FALSE(q.any());
+}
+
+// An entry of the runtime's holds weak references, whose copy or move retains and releases its object, and an object
+// freed while it is queued extracts its own entry: an entry copied or moved under the queue's lock could free its
+// object there and lock the queue again. So the queue copies and moves none. This entry can be neither, and every
+// operation of the queue compiles and works on it.
+struct Pinned {
+    explicit Pinned(int n) : name(n)
+    {}
+    Pinned(const Pinned &) = delete;
+    Pinned &operator=(const Pinned &) = delete;
+
+    int name;
+};
+
+TEST(GM20BFreshQueue, TheQueueNeitherCopiesNorMovesAnEntry)
+{
+    gm20b::FreshQueue<Pinned> q;
+    for (int name = 1; name <= 4; name++) {
+        std::list<Pinned> one;
+        one.emplace_back(name);
+        q.add(std::move(one));
+    }
+    auto even = q.extract([](const Pinned &e) {
+        return e.name % 2 == 0;
+    });
+    ASSERT_EQ(even.size(), 2u);
+    EXPECT_EQ(even.front().name, 2);
+    EXPECT_EQ(even.back().name, 4);
+    q.settle(std::move(even), false);
+    auto all = q.take();
+    std::vector<int> names;
+    for (const Pinned &e : all)
+        names.push_back(e.name);
+    EXPECT_EQ(names, (std::vector<int>{2, 4, 1, 3})) << "what was given back goes ahead of what was added since";
+    EXPECT_FALSE(q.any());
 }

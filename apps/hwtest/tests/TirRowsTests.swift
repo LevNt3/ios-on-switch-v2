@@ -55,15 +55,12 @@ enum TirRows {
         let plain = try gpu.render(fragment: "exact_fragment", format: .bgra8Unorm)
         let less = try ZcProbes.depthState(gpu, .less, write: true)
         let path = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .dontCare
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                depth: depth,
+                depthStore: .dontCare,
+                clearDepth: 1
+            ))!
             e.setRenderPipelineState(mixed)
             e.setDepthStencilState(less)
             for (z, white) in [(Float(0.25), true), (Float(0.75), false)] {
@@ -73,11 +70,7 @@ enum TirRows {
                 )
             }
             e.endEncoding()
-            let next = MTLRenderPassDescriptor()
-            next.colorAttachments[0].texture = after
-            next.colorAttachments[0].loadAction = .clear
-            next.colorAttachments[0].storeAction = .store
-            let f = commands.makeRenderCommandEncoder(descriptor: next)!
+            let f = commands.makeRenderCommandEncoder(descriptor: GPU.pass(after))!
             f.setRenderPipelineState(plain)
             GPU.draw(f, corners: GPU.pixelQuad(0, 0, side, side, width: side, height: side), color: SIMD4(1, 1, 1, 1))
             f.endEncoding()
@@ -109,9 +102,7 @@ struct MixedEndRowsTest: HWTest {
     ] + [2, 4, 5, 6].map { TirRows.Row(name: "end_value_\($0)", word: row(5, raster: UInt32($0))) }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         guard try await TirRows.run(gpu, Self.rows, &metrics) != nil else {
             return .skip(GM20BFacade.missing("switchMetalProbeTir:", on: gpu.device))

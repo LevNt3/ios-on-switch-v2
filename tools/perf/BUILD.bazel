@@ -8,26 +8,43 @@ lint_files()
 py_library(
     name = "lib",
     srcs = [
+        "compositor.py",
         "cpu.py",
         "dumps.py",
         "gpu.py",
+        "hitches.py",
         "host1x.py",
         "ips.py",
         "kprof.py",
         "kprof_fmt.py",
         "ktrace.py",
+        "live.py",
         "pacing.py",
         "perf.py",
         "recfile.py",
+        "relbuf.py",
         "report.py",
+        "ringclocks.py",
+        "ringcpi.py",
+        "ringframes.py",
         "session.py",
+        "shutdown.py",
+        "signposts.py",
         "source.py",
+        "swapstage.py",
         "symbols.py",
+        "timeline.py",
+        "trace.py",
         "vm.py",
+        "wakes.py",
         "windows.py",
         "work.py",
     ],
+    visibility = ["//tools/dsc:__pkg__"],
     deps = [
+        "//tools/ctl:ctl_lib",
+        "//tools/devicerun:ca_passes_lib",
+        "//tools/devicerun:frame_weights_lib",
         "//tools/devicerun:lib",
         "//tools/frames:lib",
     ],
@@ -51,31 +68,71 @@ py_test(
     deps = [":lib"],
 )
 
-py_test(
-    name = "host1x_test",
-    size = "small",
-    srcs = ["host1x_test.py"],
-    deps = [":lib"],
-)
+[
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = [name + "_test.py"],
+        deps = [":lib"],
+    )
+    for name in [
+        "cpu",
+        "hitches",
+        "host1x",
+        "live",
+        "pacing",
+        "ringframes",
+        "trace",
+        "vm",
+    ]
+]
+
+[
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = extra + [name + "_test.py"],
+        main = name + "_test.py",
+        deps = [":lib"],
+    )
+    for name, extra in [
+        (
+            "compositor",
+            ["dumps_test.py"],
+        ),
+        (
+            "relbuf",
+            [
+                "compositor_test.py",
+                "dumps_test.py",
+            ],
+        ),
+        (
+            "ringcpi",
+            [
+                "compositor_test.py",
+                "dumps_test.py",
+            ],
+        ),
+        (
+            "swapstage",
+            [
+                "compositor_test.py",
+                "dumps_test.py",
+            ],
+        ),
+        (
+            "wakes",
+            ["dumps_test.py"],
+        ),
+    ]
+]
 
 py_test(
-    name = "cpu_test",
+    name = "signposts_test",
     size = "small",
-    srcs = ["cpu_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "pacing_test",
-    size = "small",
-    srcs = ["pacing_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "vm_test",
-    size = "small",
-    srcs = ["vm_test.py"],
+    srcs = ["signposts_test.py"],
+    data = ["testdata/stall-signposts.ndjson"],
     deps = [":lib"],
 )
 

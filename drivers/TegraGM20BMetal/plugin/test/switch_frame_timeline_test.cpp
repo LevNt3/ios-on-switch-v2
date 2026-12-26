@@ -101,3 +101,20 @@ TEST(SwitchFrameTimeline, ALongWaitUntilScheduledIsSlowOnItsOwn)
     EXPECT_STREQ(why, "frame,wait");
     switch_frame::blockedTicks() = 0;
 }
+
+TEST(SwitchFrameTimeline, DescribeCachesRepeatedAddresses)
+{
+    switch_frame::Site site;
+    site.pc[0] = reinterpret_cast<uintptr_t>(&commitAfter);
+    site.pc[1] = reinterpret_cast<uintptr_t>(&ms);
+    char first[256], second[256];
+    switch_frame::describe(site, first, sizeof(first));
+    switch_frame::describe(site, second, sizeof(second));
+    EXPECT_STREQ(first, second);
+    EXPECT_NE(std::strstr(first, "+0x"), nullptr);
+
+    switch_frame::Site empty;
+    char dash[16];
+    switch_frame::describe(empty, dash, sizeof(dash));
+    EXPECT_STREQ(dash, "-");
+}

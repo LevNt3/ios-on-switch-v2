@@ -22,6 +22,93 @@ uint32_t log2Floor(uint32_t v)
 }
 }  // namespace
 
+void SwitchXUDC::startSetHalt(uint32_t dci, bool halt)
+{
+    if (hw.startSetHalt(dci, halt, dciSettles[dci]) == SettleStatus::Pending) {
+        recomputeSettlingMask();
+        armSettleTimer();
+        return;
+    }
+    recomputeSettlingMask();
+    if (dci >= 2 && halt)
+        drainSoon();
+}
+
+void SwitchXUDC::startHaltAfterBabble(uint32_t dci)
+{
+    if (hw.startHaltAfterBabble(dci, dciSettles[dci]) == SettleStatus::Pending) {
+        recomputeSettlingMask();
+        armSettleTimer();
+    }
+}
+
+void SwitchXUDC::startResetSequence(uint32_t dci)
+{
+    if (hw.startResetSequence(dci, dciSettles[dci]) == SettleStatus::Pending) {
+        recomputeSettlingMask();
+        armSettleTimer();
+        return;
+    }
+    recomputeSettlingMask();
+    kick(dci);
+}
+
+void SwitchXUDC::stopIfNoActiveEndpoints()
+{
+    for (uint32_t d = 2; d < kMaxDci; ++d) {
+        if (endpoints[d].active)
+            return;
+    }
+    hw.stop();
+}
+
+void SwitchXUDC::startDisableEndpoint(uint32_t dci)
+{
+    if (hw.startDisableEndpoint(dci, dciSettles[dci]) == SettleStatus::Pending) {
+        recomputeSettlingMask();
+        armSettleTimer();
+        return;
+    }
+    recomputeSettlingMask();
+    stopIfNoActiveEndpoints();
+}
+
+void SwitchXUDC::runPendingOp(uint32_t dci)
+{
+    Endpoint &ep = endpoints[dci];
+    const PendingEpOp pending = ep.pendingOp;
+    ep.pendingOp = PendingEpOp::None;
+    switch (pending) {
+    case PendingEpOp::None:
+        break;
+    case PendingEpOp::Halt:
+        startSetHalt(dci, true);
+        break;
+    case PendingEpOp::UnhaltReset:
+        startResetSequence(dci);
+        break;
+    case PendingEpOp::Disable:
+        startDisableEndpoint(dci);
+        break;
+    case PendingEpOp::Enable: {
+        const SettleStatus st = hw.startEnableEndpoint(dci, ep.pendingType, ep.pendingPacket, ep.pendingPeriod,
+                                                       ep.pendingBurst, ep.pendingPauseMask, dciSettles[dci]);
+        if (st == SettleStatus::Pending) {
+            recomputeSettlingMask();
+            armSettleTimer();
+        } else if (st == SettleStatus::TimedOut) {
+            ep.active = false;
+            cancelUnqueued(dci, kIOReturnTimeout);
+        } else {
+            recomputeSettlingMask();
+            if (ep.active)
+                kick(dci);
+        }
+        break;
+    }
+    }
+}
+
 IOReturn SwitchXUDC::handleStallEndpoint(int address, bool stall)
 {
     const uint32_t dci = dciFor(address);
@@ -30,8 +117,11 @@ IOReturn SwitchXUDC::handleStallEndpoint(int address, bool stall)
     if (!dci) {
         if (stall)
             ep0Cancel(kIOReturnAborted);
-        const DciOp op(this, 1u);
-        hw.setHalt(0, stall);
+        if (dciSettles[0].active()) {
+            ep0PendingHalt = stall ? Ep0PendingHalt::Halt : Ep0PendingHalt::Unhalt;
+        } else {
+            startSetHalt(0, stall);
+        }
     } else if (endpoints[dci].isoch) {
         switch_refusal("usb-device", "isochronous-halt",
                        "halt of isochronous endpoint %#x refused: isochronous "
@@ -39,15 +129,15 @@ IOReturn SwitchXUDC::handleStallEndpoint(int address, bool stall)
                        static_cast<unsigned>(address));
         return kIOReturnUnsupported;
     } else if (stall) {
-        const DciOp op(this, 1u << dci);
-        hw.setHalt(dci, true);
-        drainSoon();
+        if (endpoints[dci].cancelling || dciSettles[dci].active())
+            endpoints[dci].pendingOp = PendingEpOp::Halt;
+        else
+            startSetHalt(dci, true);
     } else {
-        {
-            const DciOp op(this, 1u << dci);
-            hw.resetSequence(dci);
-        }
-        kick(dci);
+        if (endpoints[dci].cancelling || dciSettles[dci].active())
+            endpoints[dci].pendingOp = PendingEpOp::UnhaltReset;
+        else
+            startResetSequence(dci);
     }
     return kIOReturnSuccess;
 }
@@ -77,11 +167,10 @@ IOReturn SwitchXUDC::resetEndpointDataToggle(int address)
     const uint32_t dci = dciFor(address);
     if (!dci || dci >= kMaxDci || endpoints[dci].isoch)
         return kIOReturnSuccess;
-    {
-        const DciOp op(this, 1u << dci);
-        hw.resetSequence(dci);
-    }
-    kick(dci);
+    if (endpoints[dci].cancelling || dciSettles[dci].active())
+        endpoints[dci].pendingOp = PendingEpOp::UnhaltReset;
+    else
+        startResetSequence(dci);
     return kIOReturnSuccess;
 }
 
@@ -176,7 +265,7 @@ IOReturn SwitchXUDC::activateEndpoint(int address, int type, int maxPacketSize, 
     if (!packet)
         return kIOReturnBadArgument;
     Endpoint &ep = endpoints[dci];
-    if (ep.queue && ep.tds && (ep.count || ep.tds->busy()))
+    if (ep.queue && ep.tds && (ep.count || ep.tds->busy() || (ep.iso && ep.iso->busy()) || ep.cancelling))
         cancel(dci, kIOReturnAborted);  // activated without a deactivation
     if (!ep.queue)
         ep.queue = IONewZero(Request, kQueueDepth);
@@ -186,49 +275,48 @@ IOReturn SwitchXUDC::activateEndpoint(int address, int type, int maxPacketSize, 
         ep.iso = IONewZero(IsocTds, 1);
     if (!ep.queue || !ep.tds || (isoch && !ep.iso))
         return kIOReturnNoMemory;
-    ep.head = ep.count = 0;
-    ep.serialBusy = false;
-    ep.in = in;
-    ep.isoch = isoch;
-    ep.mps = packet;
-    if (isoch)
-        nanoseconds_to_absolutetime(isocIntervalNs(speed == kSpeedFull, period), &ep.isocInterval);
-    // Every other data endpoint that is not isochronous, interrupt endpoints too, is paused while an isochronous one
-    // is set up, so that the controller has the resources for it (T210 TRM 22.9.5.4, "Enabling ISO Endpoints"; both
-    // Linux tegra-xudc copies pause the bulk ones only).
-    uint32_t opMask = 1u << dci;
-    if (isoch) {
-        waitForSettling(UINT32_MAX);
-        for (uint32_t d = 2; d < kMaxDci; ++d) {
-            if (d != dci && endpoints[d].active && !endpoints[d].isoch)
-                opMask |= 1u << d;
-        }
-    }
-    bool ready = false;
-    bool reloaded = false;
-    {
-        const DciOp op(this, opMask);
-        uint32_t paused = 0;
-        for (uint32_t d = 2; isoch && d < kMaxDci; ++d) {
-            if (d != dci && endpoints[d].active && !endpoints[d].isoch) {
-                hw.setPause(d, true);
-                paused |= 1u << d;
-            }
-        }
-        ready = hw.initEndpoint(dci, kind, packet, period, burst);
-        reloaded = ready && hw.enableEndpoint(dci);
-        for (uint32_t d = 2; d < kMaxDci; ++d) {
-            if (paused & (1u << d))
-                hw.setPause(d, false);
-        }
-    }
-    if (!ready) {
+    if (!hw.ensureRing(dci)) {
         IOLog("SwitchUSB: endpoint %#x (DCI %u) not activated: no memory for its transfer ring\n", address, dci);
         return kIOReturnNoMemory;
     }
-    if (!reloaded)
-        return kIOReturnTimeout;  // Hardware::settled said which register
+    if (!ep.cancelling) {
+        ep.head = ep.count = 0;
+        ep.serialBusy = false;
+    }
+    ep.in = in;
+    ep.isoch = isoch;
+    ep.mps = packet;
+    ep.pendingOp = PendingEpOp::None;
+    if (isoch)
+        ep.isocInterval = switch_abs_from_ns(isocIntervalNs(speed == kSpeedFull, period));
+    // Every other data endpoint that is not isochronous, interrupt endpoints too, is paused while an isochronous one
+    // is set up, so that the controller has the resources for it (T210 TRM 22.9.5.4, "Enabling ISO Endpoints"; both
+    // Linux tegra-xudc copies pause the bulk ones only).
+    uint32_t pauseMask = 0;
+    if (isoch) {
+        for (uint32_t d = 2; d < kMaxDci; ++d) {
+            if (d != dci && endpoints[d].active && !endpoints[d].isoch)
+                pauseMask |= 1u << d;
+        }
+    }
+    if (ep.cancelling || dciSettles[dci].active()) {
+        ep.pendingType = kind;
+        ep.pendingPacket = packet;
+        ep.pendingPeriod = period;
+        ep.pendingBurst = burst;
+        ep.pendingPauseMask = pauseMask;
+        ep.pendingOp = PendingEpOp::Enable;
+        ep.active = true;
+        return kIOReturnSuccess;
+    }
+    const SettleStatus st = hw.startEnableEndpoint(dci, kind, packet, period, burst, pauseMask, dciSettles[dci]);
+    if (st == SettleStatus::TimedOut)
+        return kIOReturnTimeout;
     ep.active = true;
+    if (st == SettleStatus::Pending) {
+        recomputeSettlingMask();
+        armSettleTimer();
+    }
     return kIOReturnSuccess;
 }
 
@@ -237,17 +325,15 @@ IOReturn SwitchXUDC::deactivateEndpoint(int address)
     const uint32_t dci = dciFor(address);
     if (!dci || dci >= kMaxDci)
         return kIOReturnSuccess;
-    endpoints[dci].active = false;
+    Endpoint &ep = endpoints[dci];
+    ep.active = false;
+    ep.pendingOp = PendingEpOp::None;
     cancel(dci, kIOReturnAborted);
-    {
-        const DciOp op(this, 1u << dci);
-        hw.disableEndpoint(dci);
+    if (ep.cancelling || dciSettles[dci].active()) {
+        ep.pendingOp = PendingEpOp::Disable;
+        return kIOReturnSuccess;
     }
-    for (uint32_t d = 2; d < kMaxDci; ++d) {
-        if (endpoints[d].active)
-            return kIOReturnSuccess;
-    }
-    hw.stop();
+    startDisableEndpoint(dci);
     return kIOReturnSuccess;
 }
 

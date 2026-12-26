@@ -5,6 +5,10 @@
 .thumb_func
 switch_a3_scheduler_admit:
     bx lr
+.global switch_a3_scheduler_admit_current
+.thumb_func
+switch_a3_scheduler_admit_current:
+    bx lr
 .global switch_a3_control_retired
 .thumb_func
 switch_a3_control_retired:

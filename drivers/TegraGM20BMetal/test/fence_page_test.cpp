@@ -74,4 +74,23 @@ TEST_F(GM20BFencePage, PromisesKeptAndCancelledLeaveTheClockAnchors)
     EXPECT_EQ(model.fences.stray(), kernel_model::kFencePageBytes);
 }
 
+TEST_F(GM20BFencePage, SubmitJobCarriesChannelInAddressHeader)
+{
+    gm20b::KernelJob job;
+    job.channel = channel;
+    uint32_t seqno = 0;
+    ASSERT_TRUE(kernel.submitJob(job, seqno));
+    ASSERT_FALSE(model.jobs.empty());
+    EXPECT_EQ(model.jobs.back().channel, channel);
+
+    TegraGM20BAbiJob head = {};
+    head.channel = channel;
+    TegraGM20BAbiSubmitAddress address = {};
+    address.address = reinterpret_cast<uint64_t>(&head);
+    address.bytes = sizeof(head);
+    address.reserved = channel + 1u;
+    TegraGM20BAbiExecReply reply = {};
+    EXPECT_EQ(model.submitJob(address, reply), kIOReturnBadArgument);
+}
+
 }  // namespace

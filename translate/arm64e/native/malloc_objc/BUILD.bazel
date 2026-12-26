@@ -1,0 +1,222 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
+load(":malloc_inplace_24b119.bzl", "malloc_24b119_inplace")
+load(":objc_msgsend_24b119.bzl", "objc_msgsend_24b119_inplace")
+load(":swift_conformance_inplace_24b119.bzl", "swift_conformance_24b119_inplace")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBOBJC = "/usr/lib/libobjc.A.dylib"
+
+_LIBOBJC_MSGSEND0 = "/usr/lib/objc/libobjcMsgSend.dylib"
+
+_LIBMALLOC = "/usr/lib/system/libsystem_malloc.dylib"
+
+_LIBPLATFORM = "/usr/lib/system/libsystem_platform.dylib"
+
+_LIBDYLD = "/usr/lib/system/libdyld.dylib"
+
+_LIBSWIFT = "/usr/lib/swift/libswiftCore.dylib"
+
+a64x_dsc_splice(
+    name = "objc_msgsend",
+    inplace = objc_msgsend_24b119_inplace(),
+)
+
+a64x_dsc_splice(
+    name = "objc_runtime",
+    srcs = [
+        "objc_class_lookup.S",
+        "objc_protocols.S",
+        "objc_runtime.S",
+    ],
+    entries = [
+        _LIBOBJC + " - 1804068a0 d503237f _switch_objc_rootAllocWithZone",
+        _LIBOBJC + " _objc_alloc_init 0 b4000160 _switch_objc_alloc_init",
+        _LIBOBJC + " _objc_opt_new 0 d503237f _switch_objc_opt_new",
+        _LIBOBJC + " _objc_opt_class 0 b4000220 _switch_objc_opt_class",
+        _LIBOBJC + " _objc_retainAutoreleasedReturnValue 0 d503237f _switch_objc_retainAutoreleasedReturnValue",
+        _LIBOBJC + " _objc_claimAutoreleasedReturnValue 0 d503237f _switch_objc_claimAutoreleasedReturnValue",
+        _LIBOBJC + " _objc_autoreleaseReturnValue 0 d503237f _switch_objc_autoreleaseReturnValue",
+        _LIBOBJC + " - 180406a14 d503237f _switch_objc_retain_full",
+        _LIBOBJC + " - 180406aec b7f80300 _switch_objc_release_full",
+        _LIBOBJC + " _class_conformsToProtocol 0 d503237f _switch_class_conformsToProtocol",
+        _LIBOBJC + " - 18040b5b0 b40003a2 _switch_nsobject_conformsToProtocol",
+        _LIBOBJC + " - 180410da8 d503237f _switch_nsobject_class_conformsToProtocol",
+        _LIBOBJC + " _protocol_conformsToProtocol 0 d503237f _switch_protocol_conformsToProtocol",
+        _LIBOBJC + " - 18040e058 d503237f _switch_look_up_class",
+        _LIBOBJC + " _objc_lookUpClass 0 b4000040 _switch_look_up_class",
+        _LIBOBJC + " _objc_getClass 0 b4000040 _switch_look_up_class",
+        _LIBOBJC + " - 18040e354 d0355b08 _switch_getPreoptimizedClass",
+        _LIBOBJC + " - 18040e49c d503237f _switch_getClassFromNamedClassTable",
+        _LIBOBJC + " - 18040e528 b4000460 _switch_namedClassTableHash",
+    ],
+    imports = [
+        "_dsc_malloc_type_calloc " + _LIBMALLOC + " _malloc_type_calloc 0 aa0203e3 0",
+        "_dsc_objc_callBadAllocHandler " + _LIBOBJC + " - 180441574 b036c881 0",
+        "_dsc_objc_rootAllocWithZone_slow " + _LIBOBJC + " - 1804068a0 d503237f 4",
+        "_dsc_objc_alloc_init_slow " + _LIBOBJC + " _objc_alloc_init 0 b4000160 4",
+        "_dsc_objc_opt_new_slow " + _LIBOBJC + " _objc_opt_new 0 d503237f 4",
+        "_dsc_objc_opt_class_slow " + _LIBOBJC + " - 18040f870 d03a7b48 0",
+        "_dsc_objc_autoreleaseReturnValue_slow " + _LIBOBJC + " _objc_autoreleaseReturnValue 0 d503237f 4",
+        "_dsc_objc_retain_full_slow " + _LIBOBJC + " - 180406a14 d503237f 4",
+        "_dsc_objc_release_full_slow " + _LIBOBJC + " - 180406aec b7f80300 4",
+        "_dsc_objc_release_full_underflow " + _LIBOBJC + " - 180406b3c 52800021 0",
+        "_dsc_objc_release_full_dealloc " + _LIBOBJC + " - 180406b80 d50339bf 0",
+        "_dsc_moveTLSAutoreleaseToPool " + _LIBOBJC + " - 180407480 d503237f 0",
+        "_dsc_objc_retain " + _LIBOBJC + " _objc_retain 0 ea000000 0",
+        "_dsc_objc_autorelease " + _LIBOBJC + " _objc_autorelease 0 d503237f 0",
+        "_dsc_objc_msgSend " + _LIBOBJC_MSGSEND0 + " _objc_msgSend 0 f100001f 0",
+        "_dsc_sel_init " + _LIBOBJC + " - 1e01732b8 0 0",
+        "_dsc_sel_new " + _LIBOBJC + " - 1e0173248 0 0",
+        "_dsc_objc_tagged_classes " + _LIBOBJC + " - 1edd52fc8 0 0",
+        "_dsc_objc_tagged_ext_sentinel " + _LIBOBJC + " - 1edd526b8 0 0",
+        "_dsc_objc_tagged_ext_classes " + _LIBOBJC + " - 1edd527c8 0 0",
+        "_dsc_class_conformsToProtocol_slow " + _LIBOBJC + " _class_conformsToProtocol 0 d503237f 4",
+        "_dsc_nsobject_conformsToProtocol_slow " + _LIBOBJC + " - 18040b5b0 b40003a2 4",
+        "_dsc_nsobject_class_conformsToProtocol_slow " + _LIBOBJC + " - 180410da8 d503237f 4",
+        "_dsc_protocol_conformsToProtocol_slow " + _LIBOBJC + " _protocol_conformsToProtocol 0 d503237f 4",
+        "_dsc_look_up_class_slow " + _LIBOBJC + " - 18040e058 d503237f 4",
+        "_dsc_getPreoptimizedClass_slow " + _LIBOBJC + " - 18040e370 d503237f 0",
+        "_dsc_getClassFromNamedClassTable_slow " + _LIBOBJC + " - 18040e49c d503237f 4",
+        "_dsc_runtimeLock " + _LIBOBJC + " - 1edd53ac0 0 0",
+        "_dsc_disable_proto_fixup " + _LIBOBJC + " - 1eaf705a4 0 0",
+        "_dsc_disable_preopt_categories " + _LIBOBJC + " - 1eaf708fc 0 0",
+        "_dsc_disable_preopt " + _LIBOBJC + " - 1eaf708e0 0 0",
+        "_dsc_preopt_enabled " + _LIBOBJC + " - 1edd53ede 0 0",
+        "_dsc_preopt_header_rw " + _LIBOBJC + " - 1edd54488 0 0",
+        "_dsc_gdb_objc_realized_classes " + _LIBOBJC + " - 1edd54490 0 0",
+        "_dsc_dyld_apis " + _LIBDYLD + " - 1ed9e8030 0 0",
+        "_dsc_os_unfair_lock_unlock_slow " + _LIBPLATFORM + " - 18c81e0fc d503237f 0",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "malloc_fast",
+    srcs = [
+        "malloc_dispatch.S",
+        "nanov2_alloc.S",
+        "nanov2_free.S",
+    ],
+    entries = [
+        _LIBMALLOC + " _malloc_type_malloc 0 aa0103e2 _switch_malloc_type_malloc",
+        _LIBMALLOC + " _malloc_type_calloc 0 aa0203e3 _switch_malloc_type_calloc",
+        _LIBMALLOC + " _free 0 b40003e0 _switch_free",
+        _LIBMALLOC + " - 18055194c d503237f _switch_malloc_zone_malloc_inner",
+        _LIBMALLOC + " _malloc_zone_free 0 d503237f _switch_malloc_zone_free",
+        _LIBMALLOC + " - 18057bdc0 d503237f _switch_nanov2_allocate_from_block",
+        _LIBMALLOC + " - 180579878 d503237f _switch_nanov2_malloc",
+        _LIBMALLOC + " - 180579abc d503237f _switch_nanov2_malloc_type",
+        _LIBMALLOC + " - 18057a314 d503237f _switch_nanov2_calloc",
+        _LIBMALLOC + " - 18057a5dc d503237f _switch_nanov2_calloc_type",
+        _LIBMALLOC + " - 180579d08 d503237f _switch_nanov2_free_definite_size",
+        _LIBMALLOC + " - 18057a020 d503237f _switch_nanov2_free_inner",
+    ],
+    imports = [
+        "_dsc_malloc_type_malloc_slow " + _LIBMALLOC + " - 18056bc78 d503237f 0",
+        "_dsc_malloc_type_calloc_slow " + _LIBMALLOC + " - 18056a564 d503237f 0",
+        "_dsc_free_slow_helper " + _LIBMALLOC + " - 180551a38 d503237f 0",
+        "_dsc_zone_malloc_slow " + _LIBMALLOC + " - 18056b6ac d503237f 0",
+        "_dsc_zone_malloc_enomem " + _LIBMALLOC + " - 18058aaac d53bd068 0",
+        "_dsc_malloc_zone_free_slow " + _LIBMALLOC + " _malloc_zone_free 0 d503237f 4",
+        "_dsc_nanov2_malloc_slow " + _LIBMALLOC + " - 180579878 d503237f 4",
+        "_dsc_nanov2_malloc_type_slow " + _LIBMALLOC + " - 180579abc d503237f 4",
+        "_dsc_nanov2_calloc_slow " + _LIBMALLOC + " - 18057a314 d503237f 4",
+        "_dsc_nanov2_calloc_type_slow " + _LIBMALLOC + " - 18057a5dc d503237f 4",
+        "_dsc_nanov2_free_definite_size_slow " + _LIBMALLOC + " - 180579d08 d503237f 4",
+        "_dsc_nanov2_free_inner_slow " + _LIBMALLOC + " - 18057a020 d503237f 4",
+        "_dsc_nanov2_madvise_block " + _LIBMALLOC + " - 180579f38 d503237f 0",
+        "_dsc_nanov2_guard_corruption_detected " + _LIBMALLOC + " - 18057cab0 d503237f 0",
+        "_dsc_nanov2_single_cpu " + _LIBMALLOC + " - 1eaf84020 0 0",
+        "_dsc_default_zone_ptr " + _LIBMALLOC + " - 1eaf84028 0 0",
+        "_dsc_malloc_debug " + _LIBMALLOC + " - 1eaf86320 0 0",
+        "_dsc_malloc_logger " + _LIBMALLOC + " - 1eaf86348 0 0",
+        "_dsc_malloc_interpose " + _LIBMALLOC + " - 1eaf86350 0 0",
+        "_dsc_default_zone_override " + _LIBMALLOC + " - 1eaf86358 0 0",
+        "_dsc_malloc_tracing " + _LIBMALLOC + " - 1eaf86394 0 0",
+        "_dsc_malloc_free_hook " + _LIBMALLOC + " - 1eaf863a0 0 0",
+        "_dsc_nanov2_zof_disabled " + _LIBMALLOC + " - 1eaf863ac 0 0",
+        "_dsc_malloc_zones " + _LIBMALLOC + " - 1edd50ca0 0 0",
+        "_dsc_nanov2_madvise_policy " + _LIBMALLOC + " - 1edd50d68 0 0",
+        "_dsc_nanov2_band_sc " + _LIBMALLOC + " - 1edd50d70 0 0",
+        "_dsc_malloc_max_size " + _LIBMALLOC + " - 1edd50f70 0 0",
+        "_dsc_nanov2_slots_per_block " + _LIBMALLOC + " - 18058c2e0 00000400 0",
+    ],
+    inplace = malloc_24b119_inplace(),
+)
+
+a64x_dsc_splice(
+    name = "swift_conformance",
+    srcs = ["swift_conformance.S"],
+    entries = [
+        _LIBSWIFT + " - 181c8744c d503237f _switch_conformance_cache_find",
+        _LIBSWIFT + " - 181c82b00 d503237f _switch_conforms_super",
+        _LIBSWIFT + " _swift_conformsToProtocol 0 d503237f _switch_conforms_to_protocol",
+        _LIBSWIFT + " _swift_conformsToProtocol2 0 d503237f _switch_conforms_to_protocol2",
+        _LIBSWIFT + " _swift_conformsToProtocolCommon 0 d503237f _switch_conforms_to_protocol_common",
+    ],
+    imports = [
+        "_dsc_conformance_cache_find_slow " + _LIBSWIFT + " - 181c8744c d503237f 4",
+        "_dsc_conforms_super_slow " + _LIBSWIFT + " - 181c82b00 d503237f 4",
+        "_dsc_conforms_slow " + _LIBSWIFT + " _swift_conformsToProtocol 0 d503237f 4",
+        "_dsc_conforms2_slow " + _LIBSWIFT + " _swift_conformsToProtocol2 0 d503237f 4",
+        "_dsc_conforms_common_slow " + _LIBSWIFT + " _swift_conformsToProtocolCommon 0 d503237f 4",
+        "_dsc_swift_hash_seed " + _LIBSWIFT + " - 1edd6f8c0 0 0",
+        "_dsc_swift_hash_seed_init " + _LIBSWIFT + " - 1edd6f918 0 0",
+        "_dsc_swift_conforms_hook " + _LIBSWIFT + " - 1edd72d00 0 0",
+        "_dsc_swift_conforms2_hook " + _LIBSWIFT + " - 1edd753f0 0 0",
+        "_dsc_swift_conforms_common_hook " + _LIBSWIFT + " - 1edd76998 0 0",
+        "_dsc_swift_conformance_cache " + _LIBSWIFT + " - 1edd772d8 0 0",
+        "_dsc_swift_sections_to_scan " + _LIBSWIFT + " - 1edd77338 0 0",
+        "_dsc_swift_conformance_init " + _LIBSWIFT + " - 1edd77378 0 0",
+    ],
+    inplace = swift_conformance_24b119_inplace(),
+)
+
+a64x_dsc_splice_bundle(
+    name = "malloc_objc_24B119",
+    units = [
+        ":malloc_fast",
+        ":objc_msgsend",
+        ":objc_runtime",
+        ":swift_conformance",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "objc_splice_test",
+    srcs = ["objc_splice_test.cpp"],
+    data = [":malloc_objc_24B119"],
+)
+
+a64x_splice_host_test(
+    name = "objc_protocols_test",
+    srcs = [
+        "objc_protocols_test.cpp",
+        "objc_test_fixture.h",
+    ],
+    data = [":malloc_objc_24B119"],
+)
+
+a64x_splice_host_test(
+    name = "objc_class_lookup_test",
+    srcs = [
+        "objc_class_lookup_test.cpp",
+        "objc_test_fixture.h",
+    ],
+    data = [":malloc_objc_24B119"],
+)
+
+a64x_splice_host_test(
+    name = "malloc_splice_test",
+    srcs = ["malloc_splice_test.cpp"],
+    data = [":malloc_objc_24B119"],
+)
+
+a64x_splice_host_test(
+    name = "swift_conformance_test",
+    srcs = ["swift_conformance_test.cpp"],
+    data = [":malloc_objc_24B119"],
+)

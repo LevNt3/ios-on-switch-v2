@@ -848,6 +848,10 @@ fn from_image(
             };
             return srgb_raw_texel(cx, fb, form, x, SRGB_TEXEL);
         }
+        StorageImageClass::SrgbEncodeRotateArgb => {
+            let x = rotate_argb(fb, x, true)?;
+            return srgb_raw_texel(cx, fb, form, x, SRGB_TEXEL);
+        }
         StorageImageClass::RotateArgb => rotate_argb(fb, x, true)?,
         // A `YCbCrWrite` slot is only written (`StorageImageClass::YCbCrWrite`).
         StorageImageClass::HalfTowardZero
@@ -1600,6 +1604,17 @@ pub fn to_image(
                 ))
             }
         },
+        StorageImageClass::SrgbEncodeRotateArgb => match srgb {
+            Some(table) => {
+                let x = srgb_codes(fb, table, form, x, test)?;
+                rotate_argb(fb, x, false)?
+            }
+            None => {
+                return Err(crate::spirv::error::BuildError::Type(
+                    crate::spirv::error::TypeRule::FunctionSignature,
+                ))
+            }
+        },
         StorageImageClass::RotateArgb => {
             let x = argb_codes(fb, form, x)?;
             rotate_argb(fb, x, false)?
@@ -2037,6 +2052,7 @@ pub(crate) fn class_write_words(class: StorageImageClass) -> u32 {
         }
         StorageImageClass::YCbCrWrite => YCBCR_WRITE_WORDS,
         StorageImageClass::SrgbEncode => SRGB_WRITE_WORDS,
+        StorageImageClass::SrgbEncodeRotateArgb => SRGB_WRITE_WORDS + 16,
         StorageImageClass::OneBitAlpha => ONE_BIT_ALPHA_WORDS,
         // A `float` texel's rounding, then four lanes' bits.
         StorageImageClass::HalfBits => {
@@ -3636,9 +3652,29 @@ fn slice_texel(fb: &mut FunctionBuilder<'_>, form: TexelForm, v: SValue) -> BRes
 }
 
 /// Copy imageblock slice `s` to its texture: a counted loop over the block's cells, `k` the cell
-/// `(k mod bw, k / bw)` of a `bw · bh` block clipped to the imageblock, whose element at the
-/// field's offset is written at `coord + (x, y)`, discarded outside the texture.
+/// `(k mod row_w, k / row_w)` of a `bw · bh` block clipped to the imageblock (and to the texture
+/// when `s.guard` holds), whose element at the field's offset is written at `coord + (x, y)`.
+/// When `s.cooperative` is set, all workgroup threads stride cooperatively (`k = lane; k += size`).
 fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BResult<()> {
+    let emit_barrier =
+        |fb: &mut FunctionBuilder<'_>, cx: &EmitCx<'c>, texture: bool| -> BResult<()> {
+            let flags = crate::air::intrinsics::MemFlags {
+                threadgroup_imageblock: true,
+                texture,
+                ..crate::air::intrinsics::MemFlags::default()
+            };
+            let sem = crate::lower::sync::barrier::semantics(
+                flags,
+                MemoryOrder::AcquireRelease,
+                memory_model(cx.plan),
+            );
+            fb.control_barrier(Scope::Workgroup, Scope::Workgroup, sem)
+        };
+    if let Some(coop) = s.cooperative {
+        if coop.barrier_before {
+            emit_barrier(fb, cx, coop.barrier_texture)?;
+        }
+    }
     let Loaded {
         decl,
         img,
@@ -3647,128 +3683,168 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
         ..
     } = image(cx, fb, &s.image, s.level)?;
     // A write through the null heap element, at a level the texture lacks, or to a sparse texture
-    // is dropped.
+    // is dropped. Hoisted outside the cell loop so every iteration stays branch-free.
     let within = and_kept(fb, live, within)?;
     let kept = sparse_writes_kept(cx, fb, &s.image)?;
     let within = and_kept(fb, within, kept)?;
-    let origin = coordinate(cx, fb, &decl, &s.at)?;
-    let (w, h) = imageblock::extent(fb)?;
-    let (bw, bh) = match s.size {
-        Some(v) => {
-            let v = cx.operand(fb, v)?;
-            let x = fb.composite_extract(v, &[0])?;
-            let y = fb.composite_extract(v, &[1])?;
-            (umin(fb, x, w)?, umin(fb, y, h)?)
-        }
-        None => (w, h),
-    };
-    let n = fb.binary(BinOp::IMul, bw, bh)?;
-    let u = u32_ty(fb)?;
-    let zero = fb.u32_const(0)?;
-    let var = fb.local_var(u, Some(zero))?;
-    let counter = fb.var_ptr(var)?;
-    let dims = coord_len(&decl);
     let s = *s;
-    let mem = texel_memory(cx, fb, &s.image)?;
-    // A `float` slice through a heap handle rounds where the handle's class is a half-float
-    // format's: the class is read once, outside the loop.
-    let is_half = match (s.heap_half, s.image) {
-        (Some(class), ImageRef::Heap { handle, .. }) => {
-            Some((heap_half_format(cx, fb, handle)?, class))
-        }
-        _ => None,
-    };
-    // And whether its NaNs are quieted, a small float's class: read once too.
-    let is_small = match (s.heap_small_floats, s.image) {
-        (true, ImageRef::Heap { handle, .. }) => Some((
-            heap_small_float_format(cx, fb, handle)?,
-            StorageImageClass::SmallFloatQuietNan,
-        )),
-        _ => None,
-    };
-    // Whether a `half` element keeps its half, read once, outside the loop.
-    let kept = half_kept(cx, fb, s.half_nans, &s.image)?;
-    // Whether the handle names a member the unsigned integer twin holds, and the twin's image,
-    // read once, outside the loop.
-    let twin = match (s.heap_bits, s.image) {
-        (true, ImageRef::Heap { group, handle }) => Some(heap_twin(cx, fb, group, handle)?),
-        _ => None,
-    };
-    let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
-        let k = fb.load(counter, MemAccess::default())?;
-        let done = fb.binary(BinOp::UGreaterThanEqual, k, n)?;
-        let exit: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-            lc.break_(fb)?;
-            Ok(ArmEnd::Exits)
-        });
-        fb.if_(cx, done, exit, None)?;
-        let one = u32s(fb, 1, 1)?;
-        let next = fb.binary(BinOp::IAdd, k, one)?;
-        fb.store(counter, next, MemAccess::default())?;
-        let x = fb.binary(BinOp::UMod, k, bw)?;
-        let y = fb.binary(BinOp::UDiv, k, bw)?;
-        let cell = imageblock::cell_offset(cx, fb, x, y, s.cell_bytes)?;
-        let field = u32s(fb, 1, s.field)?;
-        let off = fb.binary(BinOp::IAdd, cell, field)?;
-        let v = imageblock::load(cx, fb, s.leaf, s.contained, off)?;
-        let held = slice_texel(fb, s.texel, v)?;
-        let form = TexelForm {
-            conv: s.texel.conv,
-            lanes: 4,
+    let emit_copy = move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'c>| -> BResult<()> {
+        let origin = coordinate(cx, fb, &decl, &s.at)?;
+        let (w, h) = imageblock::extent(fb)?;
+        let (bw, bh) = match s.size {
+            Some(v) => {
+                let v = cx.operand(fb, v)?;
+                let x = fb.composite_extract(v, &[0])?;
+                let y = fb.composite_extract(v, &[1])?;
+                (umin(fb, x, w)?, umin(fb, y, h)?)
+            }
+            None => (w, h),
         };
-        let test = NanTest::for_modes(&cx.plan.families.arith.modes);
-        let texel = to_image(fb, &decl, form, held, cx.decl.families.arith.srgb, test)?;
-        let twin = match twin {
-            Some((is_bits, img)) => Some(TwinWrite {
-                is_bits,
-                img,
-                bits: half_bits(fb, form, held)?,
-            }),
-            None => None,
-        };
-        let texel = match is_half {
-            Some(half) => heap_halves(fb, half, form, texel)?,
-            None => texel,
-        };
-        let texel = match is_small {
-            Some(small) => heap_halves(fb, small, form, texel)?,
-            None => texel,
-        };
-        let texel = half_nan_texel(fb, (s.half_nans, kept), form, texel)?;
-        let ty = vec(fb, u, dims)?;
-        let delta = if dims == 2 {
-            fb.composite_construct(ty, &[x, y])?
-        } else {
-            let z = u32s(fb, 1, 0)?;
-            fb.composite_construct(ty, &[x, y, z])?
-        };
-        let at = fb.binary(BinOp::IAdd, origin, delta)?;
-        if !s.guard {
-            // A level the texture lacks drops the slice, as the null heap element does.
-            let Some(within) = within else {
-                return store(fb, (img, at, texel), mem, (twin, None));
+        let run_loop = move |fb: &mut FunctionBuilder<'_>,
+                             cx: &mut EmitCx<'c>,
+                             row_w: SValue,
+                             row_h: SValue|
+              -> BResult<()> {
+            let n = fb.binary(BinOp::IMul, row_w, row_h)?;
+            let u = u32_ty(fb)?;
+            let (start, step) = match s.cooperative {
+                Some(_) => crate::lower::dispatch::workgroup_lane_and_size(cx, fb)?,
+                None => (u32s(fb, 1, 0)?, u32s(fb, 1, 1)?),
             };
-            let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-                store(fb, (img, at, texel), mem, (twin, None))?;
+            let var = fb.local_var(u, None)?;
+            let counter = fb.var_ptr(var)?;
+            fb.store(counter, start, MemAccess::default())?;
+            let dims = coord_len(&decl);
+            let mem = texel_memory(cx, fb, &s.image)?;
+            // A `float` slice through a heap handle rounds where the handle's class is a half-float
+            // format's: the class is read once, outside the loop.
+            let is_half = match (s.heap_half, s.image) {
+                (Some(class), ImageRef::Heap { handle, .. }) => {
+                    Some((heap_half_format(cx, fb, handle)?, class))
+                }
+                _ => None,
+            };
+            // And whether its NaNs are quieted, a small float's class: read once too.
+            let is_small = match (s.heap_small_floats, s.image) {
+                (true, ImageRef::Heap { handle, .. }) => Some((
+                    heap_small_float_format(cx, fb, handle)?,
+                    StorageImageClass::SmallFloatQuietNan,
+                )),
+                _ => None,
+            };
+            // Whether a `half` element keeps its half, read once, outside the loop.
+            let kept = half_kept(cx, fb, s.half_nans, &s.image)?;
+            // Whether the handle names a member the unsigned integer twin holds, and the twin's
+            // image, read once, outside the loop.
+            let twin = match (s.heap_bits, s.image) {
+                (true, ImageRef::Heap { group, handle }) => {
+                    Some(heap_twin(cx, fb, group, handle)?)
+                }
+                _ => None,
+            };
+            // A two-plane texture's plane image, loaded once, outside the loop.
+            let plane_img = plane_image(cx, fb, &s.image)?;
+            let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
+                let k = fb.load(counter, MemAccess::default())?;
+                let done = fb.binary(BinOp::UGreaterThanEqual, k, n)?;
+                let exit: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
+                    lc.break_(fb)?;
+                    Ok(ArmEnd::Exits)
+                });
+                fb.if_(cx, done, exit, None)?;
+                let next = fb.binary(BinOp::IAdd, k, step)?;
+                fb.store(counter, next, MemAccess::default())?;
+                let x = fb.binary(BinOp::UMod, k, row_w)?;
+                let y = fb.binary(BinOp::UDiv, k, row_w)?;
+                let cell = imageblock::cell_offset(cx, fb, x, y, s.cell_bytes)?;
+                let field = u32s(fb, 1, s.field)?;
+                let off = fb.binary(BinOp::IAdd, cell, field)?;
+                let v = imageblock::load(cx, fb, s.leaf, s.contained, off)?;
+                let held = slice_texel(fb, s.texel, v)?;
+                let form = TexelForm {
+                    conv: s.texel.conv,
+                    lanes: 4,
+                };
+                // An extended-range texel's raw code, encoded as Metal writes it.
+                let texel = match s.extended {
+                    Some(xr) => {
+                        let table = extended_table(cx, xr)?;
+                        crate::lower::arith::extended_range::encode(fb, xr, held, table)?
+                    }
+                    None => {
+                        let test = NanTest::for_modes(&cx.plan.families.arith.modes);
+                        to_image(fb, &decl, form, held, cx.decl.families.arith.srgb, test)?
+                    }
+                };
+                // A two-plane texture's alpha byte, stored into its plane image beside the color
+                // word.
+                let plane = match plane_img {
+                    Some(p) => Some((p, fb.vector_shuffle(texel, texel, &[1, 1, 1, 1])?)),
+                    None => None,
+                };
+                let twin = match twin {
+                    Some((is_bits, img)) => Some(TwinWrite {
+                        is_bits,
+                        img,
+                        bits: half_bits(fb, form, held)?,
+                    }),
+                    None => None,
+                };
+                let texel = match is_half {
+                    Some(half) => heap_halves(fb, half, form, texel)?,
+                    None => texel,
+                };
+                let texel = match is_small {
+                    Some(small) => heap_halves(fb, small, form, texel)?,
+                    None => texel,
+                };
+                let texel = half_nan_texel(fb, (s.half_nans, kept), form, texel)?;
+                let ty = vec(fb, u, dims)?;
+                let delta = if dims == 2 {
+                    fb.composite_construct(ty, &[x, y])?
+                } else {
+                    let z = u32s(fb, 1, 0)?;
+                    fb.composite_construct(ty, &[x, y, z])?
+                };
+                let at = fb.binary(BinOp::IAdd, origin, delta)?;
+                store(fb, (img, at, texel), mem, (twin, plane))
+            });
+            fb.loop_(cx, LoopSpec::default(), body)
+        };
+        if !s.guard {
+            return run_loop(fb, cx, bw, bh);
+        }
+        let size = fb.query(ImageQuery::Size, img)?;
+        let lt = fb.binary(BinOp::ULessThan, origin, size)?;
+        let origin_in = fb.unary(UnOp::All, lt)?;
+        let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+            let rem = fb.binary(BinOp::ISub, size, origin)?;
+            let rem_x = fb.composite_extract(rem, &[0])?;
+            let rem_y = fb.composite_extract(rem, &[1])?;
+            let bw_eff = umin(fb, bw, rem_x)?;
+            let bh_eff = umin(fb, bh, rem_y)?;
+            run_loop(fb, cx, bw_eff, bh_eff)?;
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        });
+        fb.if_(cx, origin_in, then, None)?;
+        Ok(())
+    };
+    match within {
+        Some(within) => {
+            let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+                emit_copy(fb, cx)?;
                 Ok(ArmEnd::FallThrough(Vec::new()))
             });
             fb.if_(cx, within, then, None)?;
-            return Ok(());
         }
-        let size = fb.query(ImageQuery::Size, img)?;
-        let lt = fb.binary(BinOp::ULessThan, at, size)?;
-        let mut inb = fb.unary(UnOp::All, lt)?;
-        if let Some(within) = within {
-            inb = fb.binary(BinOp::LogicalAnd, inb, within)?;
+        None => emit_copy(fb, cx)?,
+    }
+    if let Some(coop) = s.cooperative {
+        if coop.barrier_after {
+            emit_barrier(fb, cx, coop.barrier_texture)?;
         }
-        let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-            store(fb, (img, at, texel), mem, (twin, None))?;
-            Ok(ArmEnd::FallThrough(Vec::new()))
-        });
-        fb.if_(cx, inb, then, None)?;
-        Ok(())
-    });
-    fb.loop_(cx, LoopSpec::default(), body)
+    }
+    Ok(())
 }
 
 fn query(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) -> BResult<SValue> {

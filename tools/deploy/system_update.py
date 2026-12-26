@@ -207,14 +207,6 @@ def free_bytes(target: object) -> int:
     return int(container.get('CapacityFree', 0))
 
 
-def _eject(card: cards.Card, target: object, log: host.Log) -> None:
-    container = host.container_on(target.identifier)
-    if container:
-        host.run('diskutil', 'unmountDisk', container['ContainerReference'], log=log, check=False)
-    host.run('diskutil', 'eject', card.disk, log=log)
-    log('ejected', card.disk)
-
-
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     for name in ('boot_package', 'spec', 'ipsw', 'pretranslated_pins', 'image'):
@@ -241,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
                 cards.confirm(args, card.disk, f'Replace the System cryptex on {card.disk}.')
                 write(preboot_root, update, image, log)
         if args.yes and not args.no_eject:
-            _eject(card, target, log)
+            cards.eject(card, target, log)
         return 0
     except cards.RefusedError as error:
         log('REFUSED:', error)

@@ -25,25 +25,17 @@ struct PresentPromisePathTest: GPUPathTest {
     static let drawn: SIMD4<Float> = [0, 1, 0, 1]
 
     func exercise(_ gpu: GPU, _ context: TestContext, _ metrics: inout Metrics) async throws -> [String] {
-        let rowBytes = Self.size * 4
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: Self.size, .height: Self.size, .bytesPerElement: 4, .bytesPerRow: rowBytes,
-            .allocSize: rowBytes * Self.size, .pixelFormat: 0x4247_5241,
-        ]
         guard PathParts.ownRouteRaw(gpu, part: "the held command buffer", counters: counters, &metrics) else {
             return []
         }
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface creation failed") }
-        surface.lock(options: [], seed: nil)
-        for at in stride(from: 0, to: rowBytes * Self.size, by: 4) {
-            (surface.baseAddress + at).copyMemory(from: Self.before, byteCount: 4)
-        }
-        surface.unlock(options: [], seed: nil)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.size, height: Self.size, mipmapped: false
+        let surface = try GPU.makeBGRA8Surface(width: Self.size, height: Self.size, fill: Self.before)
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            Self.size,
+            Self.size,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let target = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0),
               let event = gpu.device.makeSharedEvent(), let commands = gpu.queue.makeCommandBuffer()
         else { throw TestFailure("no surface texture, shared event or command buffer") }
@@ -57,12 +49,10 @@ struct PresentPromisePathTest: GPUPathTest {
         }
         await Snapshots.settle()
         commands.encodeWaitForEvent(event, value: 1)
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
+        ))!
         encoder.setRenderPipelineState(pipeline)
         for _ in 0 ..< Self.draws { GPU.draw(encoder, corners: GPU.fullScreen, color: Self.drawn) }
         encoder.endEncoding()

@@ -2,9 +2,9 @@
 
 import unittest
 
-from tools.devicerun import devicerun
 from tools.devicerun.audio import AUDIO
 from tools.devicerun.rules import FAIL, INFO, NA, NO_DATA, PASS
+from tools.devicerun.test_support import make_record, run_rows
 
 SETTING = "[0xd49838040|speaker_general] setting DSP graph '*.austrip' at index 0"
 REFUSED = (
@@ -40,23 +40,22 @@ def port(kind: str, connected: int = 1) -> str:
 
 
 def record(message: str, second: int = 0, process: str = '/usr/sbin/audiomxd') -> dict:
-    return {
-        'timestamp': f'2026-11-09 03:39:{second:02d}.000000-0800',
-        'bootUUID': '5D1A0C3E',
-        'processImagePath': process,
-        'subsystem': 'com.apple.coreaudio',
-        'category': '',
-        'messageType': 'Error',
-        'eventMessage': message,
-    }
+    return make_record(
+        message,
+        process=process,
+        second=second,
+        boot='5D1A0C3E',
+        subsystem='com.apple.coreaudio',
+        level='Error',
+        date='2026-11-09 03:39',
+    )
 
 
 KERNEL = '/System/Library/Caches/com.apple.kernelcaches/kernel.development'
 
 
 def results(*records: dict) -> dict:
-    found, _ = devicerun.run_checks(list(records), AUDIO)
-    return {r.check.name: r for r in found}
+    return run_rows(AUDIO, *records)
 
 
 class Audio(unittest.TestCase):

@@ -136,17 +136,14 @@ public enum XrOverlapRows {
                     encoder.endEncoding()
                     return
                 }
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = arm == "clear" ? .clear : .dontCare
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.5, green: 0.25, blue: -0.25, alpha: 0.75)
-                pass.colorAttachments[0].storeAction = .store
+                let pass = GPU.pass(
+                    texture,
+                    load: arm == "clear" ? .clear : .dontCare,
+                    clear: MTLClearColor(red: 0.5, green: 0.25, blue: -0.25, alpha: 0.75)
+                )
                 let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
                 if arm == "pass" {
-                    var corners = GPU.fullScreen
-                    encoder.setRenderPipelineState(state)
-                    encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(encoder, pipeline: state)
                 }
                 encoder.endEncoding()
             }

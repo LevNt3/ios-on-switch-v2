@@ -1,0 +1,56 @@
+# Cortex-A57 native 24B119 libcorecrypto and libcompression CRC-32 splices.
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_CORECRYPTO = "/usr/lib/system/libcorecrypto.dylib"
+
+_COMPRESSION = "/usr/lib/libcompression.dylib"
+
+a64x_dsc_splice(
+    name = "corecrypto_24b119",
+    srcs = ["corecrypto_24b119.S"],
+    entries = [
+        # _ccrng_schedule_atomic_flag_read (sole LSE swp in libcorecrypto.dylib)
+        _CORECRYPTO + " - 1d3cee774 91004008 _switch_corecrypto_rng_flag_read",
+    ],
+    inplace = [
+        # _timingsafe_enable_if_supported (519 callers): avoid stack frame, PAC, double commpage load, and dsb sy;
+        # keep core-local speculation barrier (dsb nsh; isb) matching a64x A64X_SB and return 0 (no FEAT_DIT).
+        _CORECRYPTO + " - 1d3cee70c 0 d503237f,a9be4ff4,a9017bfd,910043fd d503379f,d5033fdf,52800000,d65f03c0",
+        # _cc_disable_dit_with_sb (528 callers): no-op without FEAT_DIT.
+        _CORECRYPTO + " - 1d3ceec3c 0 b9400000 d65f03c0",
+        # _timingsafe_restore_if_supported: no-op without FEAT_DIT.
+        _CORECRYPTO + " - 1d3ceec60 0 b2704fe8 d65f03c0",
+        # _cc_disable_dit (29 callers): no-op without FEAT_DIT.
+        _CORECRYPTO + " - 1d3d085a4 0 b2704fe8 d65f03c0",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "compression_crc32_24b119",
+    srcs = ["compression_crc32_24b119.S"],
+    entries = [
+        # _crc32 (11 callers in deflate / fill_window)
+        _COMPRESSION + " - 2c77c4e54 b4001461 _switch_compression_crc32",
+        # _xz_simple_crc32 (4 callers in lzma_xz_buffer_decode)
+        _COMPRESSION + " - 2c777f0c4 b4000281 _switch_compression_xz_crc32",
+    ],
+)
+
+a64x_dsc_splice_bundle(
+    name = "crypto_24b119",
+    units = [
+        ":compression_crc32_24b119",
+        ":corecrypto_24b119",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "crypto_splice_test",
+    srcs = ["crypto_splice_test.cpp"],
+    data = [":crypto_24b119"],
+)

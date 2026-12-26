@@ -90,6 +90,9 @@ struct RuntimeRecord {
     struct Variant {
         uint32_t assume = 0;
         CapturedProgram program;
+        bool split = false;
+        PackSplit splitRecord = {};
+        CapturedProgram splitPrograms[2] = {};
     };
 
     std::vector<Variant> variants;
@@ -170,8 +173,11 @@ uint32_t programFacts(const CapturedProgram &p);
 inline std::vector<const CapturedProgram *> slotPrograms(const RuntimeRecord &r)
 {
     std::vector<const CapturedProgram *> programs = {&r.programs[0], &r.programs[1]};
-    for (const RuntimeRecord::Variant &v : r.variants)
+    for (const RuntimeRecord::Variant &v : r.variants) {
         programs.push_back(&v.program);
+        if (v.split)
+            programs.push_back(&v.splitPrograms[0]);
+    }
     if (r.split)
         programs.push_back(&r.splitPrograms[0]);
     return programs;

@@ -97,13 +97,15 @@ struct FirstTiledSurfaceScene: GPUScene {
     }
 
     static func pass(_ target: MTLTexture, _ colour1: MTLTexture?) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(
-            red: Double(clear[0]), green: Double(clear[1]), blue: Double(clear[2]), alpha: Double(clear[3])
+        let pass = GPU.pass(
+            target,
+            clear: MTLClearColor(
+                red: Double(clear[0]),
+                green: Double(clear[1]),
+                blue: Double(clear[2]),
+                alpha: Double(clear[3])
+            )
         )
-        pass.colorAttachments[0].storeAction = .store
         if let colour1 {
             pass.colorAttachments[1].texture = colour1
             pass.colorAttachments[1].loadAction = .clear

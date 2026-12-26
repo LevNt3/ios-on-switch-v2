@@ -12,6 +12,7 @@ while it runs. Prints the "INFO: Elapsed / processes" lines of both builds and t
 """
 
 import argparse
+import concurrent.futures
 import hashlib
 import os
 import shutil
@@ -19,6 +20,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def outputs(bazel: str, base: str, workspace: str, targets: list[str], flags: list[str]) -> dict[str, str]:
@@ -48,7 +54,7 @@ def outputs(bazel: str, base: str, workspace: str, targets: list[str], flags: li
         path = Path(exec_root, line)
         items = [p for p in path.rglob('*') if p.is_file()] if path.is_dir() else [path]
         for p in items:
-            files[str(p.relative_to(exec_root))] = hashlib.sha256(p.read_bytes()).hexdigest()
+            files[str(p.relative_to(exec_root))] = _sha256_file(p)
     return files
 
 
@@ -63,6 +69,55 @@ def compare(a: dict[str, str], b: dict[str, str]) -> int:
     return int(bool(differ))
 
 
+def _shutdown_and_clean(bazel: str, base: Path, workspace: str) -> None:
+    if not base.exists():
+        return
+    subprocess.run(
+        [bazel, '--output_base=' + str(base), 'shutdown'],
+        cwd=workspace,
+        capture_output=True,
+        check=False,
+    )
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def _run_build(
+    n: int,
+    bazel: str,
+    scratch: Path,
+    workspace: str,
+    targets: list[str],
+    flags: list[str],
+    keep: bool,
+) -> tuple[dict[str, str], list[str], str | None]:
+    base = scratch / f'base{n}'
+    build = subprocess.run(
+        [
+            bazel,
+            '--output_base=' + str(base),
+            'build',
+            *flags,
+            '--execution_log_compact_file=' + str(scratch / f'exec{n}.zst'),
+            *targets,
+        ],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    lines = [
+        f'build {n}: {line}'
+        for line in build.stderr.splitlines()
+        if line.startswith('INFO: Elapsed') or ' processes' in line
+    ]
+    if build.returncode:
+        return {}, lines, build.stderr[-4000:]
+    result = outputs(bazel, str(base), workspace, targets, flags)
+    if not keep:
+        _shutdown_and_clean(bazel, base, workspace)
+    return result, lines, None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('targets', nargs='*', default=['//:kernel', '//:boot', '//:gpu'])
@@ -72,53 +127,54 @@ def main() -> None:
     workspace = os.environ.get('BUILD_WORKSPACE_DIRECTORY') or sys.exit('run with bazel run')
     bazel = os.environ.get('BAZEL', 'bazel')
     scratch = Path(tempfile.mkdtemp(prefix='switch-repro-'))
-    results = []
     flags = ['--config=reproducible-check', '--experimental_convenience_symlinks=ignore']
     if args.remote_only:
         flags += [
             '--config=agent',
             '--spawn_strategy=remote',
             '--strategy=AssetCatalogCompile=remote',
+            '--strategy=BootstrapSources=remote',
+            '--strategy=ImagePack=remote',
+            '--strategy=Pretranslate=remote',
+            '--strategy=TranslatedCryptex=remote',
             '--noremote_local_fallback',
         ]
+    failed = True
     try:
-        for n in (1, 2):
-            base = str(scratch / f'base{n}')
-            build = subprocess.run(
-                [
-                    bazel,
-                    '--output_base=' + base,
-                    'build',
-                    *flags,
-                    '--execution_log_compact_file=' + str(scratch / f'exec{n}.zst'),
-                    *args.targets,
-                ],
-                cwd=workspace,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            for line in build.stderr.splitlines():
-                if line.startswith('INFO: Elapsed') or ' processes' in line:
-                    print(f'build {n}: {line}')
-            if build.returncode:
-                sys.exit(build.stderr[-4000:])
-            results.append(outputs(bazel, base, workspace, args.targets, flags))
-            if not args.keep:
-                subprocess.run([bazel, '--output_base=' + base, 'shutdown'], cwd=workspace, check=True)
-                shutil.rmtree(base)
-        sys.exit(compare(*results))
+        if args.remote_only:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [
+                    pool.submit(_run_build, n, bazel, scratch, workspace, args.targets, flags, args.keep)
+                    for n in (1, 2)
+                ]
+                runs = [future.result() for future in futures]
+        else:
+            runs = []
+            for n in (1, 2):
+                run = _run_build(n, bazel, scratch, workspace, args.targets, flags, args.keep)
+                runs.append(run)
+                for line in run[1]:
+                    print(line)
+                if run[2] is not None:
+                    sys.exit(run[2])
+        if args.remote_only:
+            for _, lines, _ in runs:
+                for line in lines:
+                    print(line)
+            for _, _, error in runs:
+                if error is not None:
+                    sys.exit(error)
+        code = compare(runs[0][0], runs[1][0])
+        failed = bool(code)
+        sys.exit(code)
     finally:
         if not args.keep:
             for n in (1, 2):
-                if (scratch / f'base{n}').exists():
-                    subprocess.run(
-                        [bazel, '--output_base=' + str(scratch / f'base{n}'), 'shutdown'],
-                        cwd=workspace,
-                        capture_output=True,
-                        check=False,
-                    )
-            shutil.rmtree(scratch, ignore_errors=True)
+                _shutdown_and_clean(bazel, scratch / f'base{n}', workspace)
+            if failed:
+                print(f'exec logs kept in {scratch}', file=sys.stderr)
+            else:
+                shutil.rmtree(scratch, ignore_errors=True)
 
 
 if __name__ == '__main__':

@@ -8,7 +8,22 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from tools.perf import cpu, dumps, gpu, host1x, ips, ktrace, pacing, recfile, session, symbols, vm, work
+from tools.perf import (
+    cpu,
+    dumps,
+    gpu,
+    host1x,
+    ips,
+    ktrace,
+    pacing,
+    recfile,
+    relbuf,
+    session,
+    signposts,
+    symbols,
+    vm,
+    work,
+)
 from tools.perf.session import Session, dossier, families, lost, pacing_row, slows_in
 from tools.perf.windows import BOOTSTRAPPED, Window
 
@@ -369,21 +384,33 @@ def dump_section(s: Session, pulled: Pulled) -> list[str]:
         *recfile.recorder_lines(s.recs),
     ]
     out += [f'  {r.time:%H:%M:%S} {r.msg[:200]}' for r in lines[-8:]]
+    passes = signposts.passes_by_swap(s.recs)
     for ring, shot in mine:
         try:
-            out += dumps.summary(ring, shot, pulled.kcdata, pulled.images, pulled.syms)
+            out += dumps.summary(ring, shot, pulled.kcdata, pulled.images, pulled.syms, passes=passes)
         except (ValueError, OSError) as exc:
             out.append(f'{os.path.basename(ring)}: unreadable dump ({exc})')
     return out
 
 
 def render(s: Session, pulled: Pulled) -> str:
+    with pulled.syms.kernel_of(s.kernel) as note:
+        return _render(s, pulled, note)
+
+
+def _render(s: Session, pulled: Pulled, kernel_note: str) -> str:
     out = head(s, pulled)
+    out.append(kernel_note)
     out += pacing_section(s)
+    out += signposts.section(
+        s.recs, [*s.windows['press'], *s.windows['mark'], *s.windows['launch'], *s.windows['test']]
+    )
     out += slow_section(s, pulled.syms)
     out += cpu_section(s, pulled.syms)
     out += ['', '## GPU', *gpu.lines(gpu.read(s.recs))]
     out += ['', '## host1x channels', *host1x.lines(host1x.read(s.recs))]
+    if relbuf_log := relbuf.log_lines(s.recs):
+        out += ['', '## Release-buffer info', *relbuf_log]
     out += work_section(s)
     out += vm_section(s, pulled.syms)
     out += hang_section(s, pulled)

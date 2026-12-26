@@ -12,6 +12,7 @@
 #include "../compiler/compiler_libraries.h"
 #include "../compiler/compiler_record.h"
 #include "../compiler/compiler_stages.h"
+#include "TegraGM20BCompilerABI.h"
 #include "../TegraGM20BMetalDirect.h"
 #include "../TegraGM20BMetalOffline.h"
 #include "../pack.h"
@@ -240,4 +241,31 @@ TEST_F(CompilerConcurrency, WorkersAskingOneLibraryAtOnceReadItOnce)
         EXPECT_EQ(datas[w], datas[0]) << "worker " << w << " read the data library again";
         EXPECT_EQ(handles[w], handles[0]) << "worker " << w << " holds another translator library";
     }
+}
+
+TEST_F(CompilerConcurrency, LibraryCacheCoalescesEndedTimersAcrossSequentialCompiles)
+{
+    const auto cache = std::make_shared<switch_compiler::LibraryCache>(root(), 60 * int64_t(NSEC_PER_MSEC));
+    gm20b::RequestLibrary data;
+    data.path = kLibrary;
+    data.bytes = fileBytes(library());
+    std::string why;
+    id<MTLLibrary> first = nil;
+    for (int i = 0; i < 20; ++i) {
+        cache->began();
+        id<MTLLibrary> lib = cache->library(data, why);
+        ASSERT_TRUE(lib != nil) << why;
+        if (i == 0)
+            first = lib;
+        else
+            EXPECT_EQ(lib, first);
+        cache->ended();
+    }
+    EXPECT_EQ(cache->timersScheduled(), 1u) << "sequential ended() calls must coalesce into one armed timer";
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    cache->began();
+    id<MTLLibrary> reloaded = cache->library(data, why);
+    cache->ended();
+    ASSERT_TRUE(reloaded != nil) << why;
+    EXPECT_NE(reloaded, first) << "coalesced timer must still release data libraries once idle";
 }

@@ -29,6 +29,65 @@ bool sameTexels(const ResourceFacts &a, const ResourceFacts &b)
            (fa->flags & SWITCH_GM20B_FORMAT_COPY);
 }
 
+// copy.ce_compressed is proven for one-sample 32-bit and 64-bit colour kinds only; C128 falls through to copy.twod.
+bool ceCompressedSupported(const ResourceFacts &f)
+{
+    if (!f.has(ResourceFacts::Compressed))
+        return true;
+    if (f.kind != ResourceFacts::Texture || f.samples != 1)
+        return false;
+    const switch_gm20b_format *fmt = Caps::format(f.format);
+    return fmt && (fmt->bytes == 4 || fmt->bytes == 8) && !(fmt->flags & SWITCH_GM20B_FORMAT_ZETA);
+}
+
+// Single-word packed UNORM formats accepted by switch_gm20b_2d_fill (twod_fill.h); float colour formats hang GR.
+bool twodClearSupported(uint16_t format)
+{
+    switch (format) {
+    case 10:  // R8Unorm
+    case 20:  // R16Unorm
+    case 30:  // RG8Unorm
+    case 40:  // B5G6R5Unorm
+    case 60:  // RG16Unorm
+    case 70:  // RGBA8Unorm
+    case 71:  // RGBA8Unorm_sRGB
+    case 80:  // BGRA8Unorm
+    case 81:  // BGRA8Unorm_sRGB
+    case 90:  // RGB10A2Unorm
+    case 94:  // BGR10A2Unorm
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Matches resolve_rule.h (twodResolveFit) and attachment_target.h (codesResolvedByTwod): 4x sRGB drifts 2 codes off
+// on GM20B, and CPU-visible targets take only exact 2D resolves.
+bool twodResolveSupported(const ResourceFacts &multisample, const ResourceFacts &into)
+{
+    if ((multisample.samples != 2 && multisample.samples != 4) || into.samples > 1 ||
+        into.has(ResourceFacts::RotatedPlane))
+        return false;
+    switch (into.format) {
+    case 22:   // R16Snorm
+    case 62:   // RG16Snorm
+    case 112:  // RGBA16Snorm
+        return true;
+    case 115:  // RGBA16Float: 2x exact, 4x within one code
+        return multisample.samples == 2 || !into.has(ResourceFacts::HostVisible);
+    case 70:  // RGBA8Unorm
+    case 80:  // BGRA8Unorm
+    case 90:  // RGB10A2Unorm
+    case 92:  // RG11B10Float
+        return !into.has(ResourceFacts::HostVisible);
+    case 71:  // RGBA8Unorm_sRGB
+    case 81:  // BGRA8Unorm_sRGB
+        return multisample.samples == 2 && !into.has(ResourceFacts::HostVisible);
+    default:
+        return false;
+    }
+}
+
 }  // namespace
 
 bool mipFilteredByTwoD(uint16_t format)
@@ -52,9 +111,11 @@ Choice copyEngine(const ResourceFacts &source, const ResourceFacts &destination,
     const bool compressed = source.has(ResourceFacts::Compressed) || destination.has(ResourceFacts::Compressed);
     if (!compressed)
         return pick(caps, Rule::CopyEngine, Engine::Copy);
+    const bool ce = ceCompressedSupported(source) && ceCompressedSupported(destination);
     const bool twod = source.kind == ResourceFacts::Texture && destination.kind == ResourceFacts::Texture &&
-                      source.format == destination.format && Caps::formatHas(source.format, SWITCH_GM20B_FORMAT_TWOD);
-    return first(pick(caps, Rule::CopyEngineCompressed, Engine::Copy),
+                      source.format == destination.format && source.samples == 1 && destination.samples == 1 &&
+                      Caps::formatHas(source.format, SWITCH_GM20B_FORMAT_TWOD);
+    return first(ce ? pick(caps, Rule::CopyEngineCompressed, Engine::Copy) : Choice{},
                  twod ? pick(caps, Rule::CopyTwoD, Engine::TwoD) : Choice{});
 }
 
@@ -68,14 +129,15 @@ Choice fillEngine(const ResourceFacts &buffer, const Caps &caps)
 Choice clearEngine(const ResourceFacts &target, const Caps &caps)
 {
     const bool twod = target.layout == Layout::Pitch && target.samples == 1 && !target.has(ResourceFacts::Compressed) &&
-                      Caps::formatHas(target.format, SWITCH_GM20B_FORMAT_TWOD);
+                      twodClearSupported(target.format);
     return first(twod ? pick(caps, Rule::ClearTwoD, Engine::TwoD) : Choice{},
                  pick(caps, Rule::ClearThreeD, Engine::ThreeD));
 }
 
 Choice resolveEngine(const ResourceFacts &multisample, const ResourceFacts &into, const Caps &caps)
 {
-    const bool twod = multisample.format == into.format && Caps::formatHas(into.format, SWITCH_GM20B_FORMAT_TWOD) &&
+    const bool twod = multisample.format == into.format && twodResolveSupported(multisample, into) &&
+                      Caps::formatHas(into.format, SWITCH_GM20B_FORMAT_TWOD) &&
                       !Caps::formatHas(into.format, SWITCH_GM20B_FORMAT_ZETA);
     const bool draw = caps.own.available(OwnState::Resolve, into.format);
     return first(twod ? pick(caps, Rule::ResolveTwoD, Engine::TwoD) : Choice{},

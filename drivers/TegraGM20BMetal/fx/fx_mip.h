@@ -100,6 +100,10 @@ constexpr uint32_t kTexOneD = 0, kTexTwoD = 1, kTexThreeD = 2, kTexCube = 3, kTe
 void mipChainTic(const MipChain &c, uint64_t va, uint32_t tic0, bool srgb, uint32_t baseLevel, uint32_t levelCount,
                  uint32_t out[8], uint32_t textureType = kTexTwoD);
 
+// mipChainTic's header of level `level` alone as a 2D view with word 0 `tic0` and no sRGB conversion, from `whole`,
+// its header of every level of the same chain as a 2D image: the fields the two differ in, set
+void mipChainLevelView(const MipChain &c, const uint32_t whole[8], uint32_t tic0, uint32_t level, uint32_t out[8]);
+
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
 // SECTOR_PROMOTION of the headers mipChainTic writes from now on (TegraGM20BMetalProbe.mm, gpu.perf.knobs); NIL's
 // NO_PROMOTION otherwise

@@ -18,7 +18,7 @@ struct XrPlanesRowsOff32Test: HWTest {
     var timeout: TimeInterval { 45 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await XrPlanesRows.observe(gpu)
             metrics.set("made", r.made)
             guard r.made else { return [("no texture over the planes", false)] }
@@ -49,7 +49,7 @@ struct XrWrittenOnePlaneTest: HWTest {
     static let words: [XrWrittenOnePlane.Arm: UInt32] = [.clear551: 0x2f7a_486e]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for arm in XrWrittenOnePlane.Arm.allCases {
                 let r = try await XrWrittenOnePlane.observe(gpu, arm), key = arm.rawValue

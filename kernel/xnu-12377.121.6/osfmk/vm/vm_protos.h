@@ -201,6 +201,8 @@ extern int64_t vnode_getswappin_avail(struct vnode *);
 
 extern uint32_t vnode_pager_decmpfs_chunk(
 	struct vnode *);
+extern boolean_t vnode_pager_is_rdonly(
+	struct vnode *);
 extern boolean_t vnode_pager_virtualdev(
 	struct vnode *);
 /* osfmk/kern/switch_kprof.c: a wait (or count) for the current process, kprof waits line. kind: 0 page-in, 1 read
@@ -245,6 +247,8 @@ extern kern_return_t vnode_pager_get_object_devvp(
 #endif
 
 extern uint32_t vnode_pager_get_decmpfs_chunk(
+	memory_object_t);
+extern boolean_t vnode_pager_get_is_rdonly(
 	memory_object_t);
 /*
  * Functions defined in ubc_subr.c used by the vm code

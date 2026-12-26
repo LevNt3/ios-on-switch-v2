@@ -80,10 +80,8 @@ pub fn kernel_texture(pf: PixelFormat, planes: u32) -> KernelTexture {
         PixelFormat::YCBCR104441PSRGB if !codes => (PixelFormat::YCBCR104442PSRGB, false),
         PixelFormat::YCBCR104441P | PixelFormat::YCBCR104441PSRGB => (PixelFormat::RGB104442P, false),
         // GM20B samples BGRA4Unorm via A4R4G4B4 (restored in NativeMetalDirectComputeWrites.rs), which m2v
-        // does not hold. m2v holds ARGB8Unorm_sRGB read-only: its codes through ARGB8Unorm's rotated view, decoded
-        // in the shader.
+        // does not hold.
         PixelFormat::BGRA4Unorm => (PixelFormat::ABGR4Unorm, false),
-        PixelFormat::ARGB8UnormSRGB => (PixelFormat::ARGB8UnormSRGB, false),
         _ if codes => (codes_format(pf).unwrap_or(pf), true),
         _ => (pf, true),
     };
@@ -255,7 +253,7 @@ mod tests {
         let f85 = kernel_texture(PixelFormat::ARGB8UnormSRGB, 0);
         assert_eq!(
             (f85.format, f85.map, f85.stores),
-            (PixelFormat::ARGB8UnormSRGB, 0, false)
+            (PixelFormat::ARGB8UnormSRGB, 0, true)
         );
     }
 }

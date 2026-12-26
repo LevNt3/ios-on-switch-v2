@@ -29,10 +29,7 @@ struct RecoverKillOneTest: HWTest {
     static let illegalMethod = 0x02dc, illegalValue = 0x800
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         try Self.settle(gpu)
         let start = GM20BFacade.counters(of: gpu.device)
         guard start["reopen_us"] != nil else { return .skip(GM20BFacade.missing("reopen_us", on: gpu.device)) }
@@ -46,20 +43,9 @@ struct RecoverKillOneTest: HWTest {
         } catch {
             return .fail("a bench raw device did not open: \(error)")
         }
-        let compositor = await context.onStage { stage -> RecoverCompositorProbe in
-            let probe = RecoverCompositorProbe(device: gpu.device, bench: probeBench)
-            probe.probe.frame = CGRect(x: stage.bounds.width - 58, y: 10, width: 48, height: 48)
-            probe.probe.contentsScale = UIScreen.main.scale
-            stage.layer.addSublayer(probe.probe)
-            return probe
-        }
-        bystander.start()
-        copier.start()
-        await MainActor.run { compositor.start() }
-        try await Task.sleep(nanoseconds: 500_000_000)
-        bystander.measure()
-        copier.measure()
-        await MainActor.run { compositor.measure() }
+        let compositor = try await RecoverCompositorProbe.stageAndWarmUp(
+            context, device: gpu.device, bench: probeBench, bystanders: [bystander, copier]
+        )
 
         let ring = try gpu.buffer((2 * Self.around + 1) * Self.slice)
         let scratch = try gpu.texture(.bgra8Unorm, 16, 16, usage: [.shaderRead])
@@ -73,10 +59,7 @@ struct RecoverKillOneTest: HWTest {
 
         let bystanderStopped = bystander.stop(seconds: 5)
         let copierStopped = copier.stop(seconds: 5)
-        await MainActor.run { compositor.stop() }
-        let presented = await MainActor.run { compositor.presented }
-        let (fillErrors, firstFillError) = await MainActor.run { (compositor.fillErrors, compositor.firstFillError) }
-        await context.clearStage()
+        let probeReport = await RecoverCompositorProbe.stopAndClear(compositor, context)
         let end = GM20BFacade.counters(of: gpu.device)
 
         let bytes = UnsafeRawBufferPointer(start: ring.contents(), count: ring.length)
@@ -90,9 +73,6 @@ struct RecoverKillOneTest: HWTest {
         let beforeKept = kept(0 ..< Self.around)
         let afterKept = kept((Self.around + 1) ..< (2 * Self.around + 1))
         let delta = { (key: String) in (end[key] ?? 0) - (start[key] ?? 0) }
-        let shown = Pacing(times: presented.sorted(), period: 1.0 / 60)
-        let presentGapMs = shown.intervals.max() ?? 0
-        let bystanderGapMs = Double(bystander.longestNs) / 1e6
         let recoverMs = ends.millisecondsBetween(poisoned, after.last)
         let killMs = ends.millisecondsBetween(before.last ?? poisoned, poisoned)
         let paths = Set((before + after).map(GM20BFacade.path(of:)))
@@ -101,15 +81,9 @@ struct RecoverKillOneTest: HWTest {
         metrics.set("killed", poisoned.status == .error)
         metrics.set("before_ok", "\(beforeOK)/\(Self.around)")
         metrics.set("after_ok", "\(afterOK)/\(Self.around)")
-        metrics.set("bystander_errors", bystander.errors)
-        metrics.set("bystander_kills", bystander.kills)
-        metrics.set("bystander_gap_ms", bystanderGapMs, digits: 1)
-        metrics.set("ce_bystander_errors", copier.errors)
-        metrics.set("ce_bystander_kills", copier.kills)
-        metrics.set("ce_bystander_runs", copier.runs)
-        metrics.set("ce_bystander_gap_ms", Double(copier.longestNs) / 1e6, digits: 1)
-        metrics.set("present_gap_ms", presentGapMs, digits: 1)
-        metrics.set("gap_bound_ms", Self.gapBoundMs, digits: 0)
+        bystander.recordMetrics(&metrics, prefix: "bystander_")
+        copier.recordMetrics(&metrics, prefix: "ce_bystander_")
+        probeReport.recordMetrics(&metrics, gapBoundMs: Self.gapBoundMs, includeFirstError: true)
         metrics.set("reopens", delta("reopens"))
         var own = PathTally()
         for buffer in before + [poisoned] + after { own.add(GM20BFacade.path(of: buffer)) }
@@ -122,12 +96,6 @@ struct RecoverKillOneTest: HWTest {
         metrics.set("before_bytes", beforeKept)
         metrics.set("after_bytes", afterKept)
         metrics.set("paths", String(paths.sorted().joined(separator: ",").prefix(80)))
-        metrics.set("bystander_runs", bystander.runs)
-        metrics.set("present_frames", shown.frames)
-        metrics.set("probe_fill_errors", fillErrors)
-        if !firstFillError.isEmpty { metrics.set("probe_fill_first", String(firstFillError.prefix(80))) }
-        if !bystander.firstError.isEmpty { metrics.set("bystander_first", String(bystander.firstError.prefix(80))) }
-        if !copier.firstError.isEmpty { metrics.set("ce_bystander_first", String(copier.firstError.prefix(80))) }
         if let refusal { return .fail("the illegal method was refused: \(refusal)", metrics) }
         if poisoned.status == .completed && delta("reopens") == 0 {
             return .fail("the illegal method did not kill the channel: b197 0x02dc completed, no reopen", metrics)
@@ -149,25 +117,11 @@ struct RecoverKillOneTest: HWTest {
                     afterOK == Self.around && afterKept == Self.around && paths == ["gm20b"]
                 ),
                 ("the kernel's kill made one reopen of this channel (\(delta("reopens")))", delta("reopens") == 1),
-                (
-                    bystander.failure.isEmpty ? "\(bystander.role.rawValue) ran with no error" : bystander.failure,
-                    bystanderStopped && bystander.runs > 0 && bystander.errors == 0
-                ),
-                (
-                    copier.failure.isEmpty ? "\(copier.role.rawValue) ran with no error" : copier.failure,
-                    copierStopped && copier.runs > 0 && copier.errors == 0
-                ),
-                ("\(bystander.role.rawValue) never waited past the bound", bystanderGapMs <= Self.gapBoundMs),
-                (
-                    "the compositor kept presenting within the bound",
-                    shown.frames > 0 && presentGapMs <= Self.gapBoundMs
-                ),
-                (
-                    fillErrors == 0
-                        ? "the compositor probe's bench channel filled every frame"
-                        : "the compositor probe's bench channel: \(firstFillError)",
-                    fillErrors == 0
-                ),
+                bystander.errorCheck(stopped: bystanderStopped),
+                copier.errorCheck(stopped: copierStopped),
+                ("\(bystander.role.rawValue) never waited past the bound", bystander.gapMs <= Self.gapBoundMs),
+                probeReport.presentCheck(gapBoundMs: Self.gapBoundMs),
+                probeReport.fillCheck,
             ], metrics
         )
     }

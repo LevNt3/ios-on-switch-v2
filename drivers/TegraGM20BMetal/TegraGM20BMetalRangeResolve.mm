@@ -33,19 +33,23 @@ enum class ResolveEnd : uint8_t {
 // pass's prologue barrier orders its reads after the pass's writes
 static ResolveEnd resolveByState(gm20b::Device &d, gm20b::CommandBuffer &rc, gm20b::Pipeline *state,
                                  const gm20b::Texture &from, const gm20b::Texture &into, uint32_t width,
-                                 uint32_t height, std::deque<gm20b::Texture> &targets, const char **why)
+                                 uint32_t height, std::deque<gm20b::Texture> &targets, const char **why,
+                                 bool keepSrgb = false)
 {
     gm20b::Texture samples = from;
-    if (const uint32_t twin = gm20b::resolveTargetFormat(from.format); twin != from.format) {
-        const gm20b::FormatInfo *f = gm20b::formatInfo(twin);
-        if (!f || !(samples.tic = d.viewTic(from, f->tic0))) {
-            *why = "no texture header for an sRGB resolve's samples as their codes";
-            return ResolveEnd::NoMemory;
+    if (!keepSrgb) {
+        if (const uint32_t twin = gm20b::resolveTargetFormat(from.format); twin != from.format) {
+            const gm20b::FormatInfo *f = gm20b::formatInfo(twin);
+            if (!f || !(samples.tic = d.viewTic(from, f->tic0))) {
+                *why = "no texture header for an sRGB resolve's samples as their codes";
+                return ResolveEnd::NoMemory;
+            }
+            samples.format = twin;
         }
-        samples.format = twin;
     }
     targets.push_back(into);
-    targets.back().format = gm20b::resolveTargetFormat(into.format);
+    if (!keepSrgb)
+        targets.back().format = gm20b::resolveTargetFormat(into.format);
     gm20b::PassDesc p;
     p.color[0].texture = &targets.back();
     p.color[0].load = gm20b::ColorAttachment::DontCare;
@@ -109,15 +113,23 @@ static ResolveEnd standInResolve(gm20b::Device &d, gm20b::CommandBuffer &rc, Swi
         return ResolveEnd::Done;
     }
     const char *own = gm20b::formatResolveState(t.format);
-    if (!own && gm20b::resolveRoute(resolveAsk(owner, *s, from, width, height)) != gm20b::ResolveByPass &&
-        rc.resolveTwod(from, *s, false, false))
+    const gm20b::ResolveAsk ask = resolveAsk(owner, *s, from, width, height);
+    if (!own && width && height && gm20b::resolveRoute(ask) != gm20b::ResolveByPass &&
+        rc.resolveTwod(from, *s, false, false, width, height))
         return ResolveEnd::Done;
-    gm20b::Pipeline *state = own ? d.ownPipeline(own) : d.resolvePipeline(s->format, from.samples);
+    bool keepSrgb = false;
+    gm20b::Pipeline *state = own ? d.ownPipeline(own) : nullptr;
+    if (!state && !own && from.format == s->format && gm20b::srgbRopResolveAcceptable(ask)) {
+        state = d.resolveSrgbRopPipeline(s->format, from.samples);
+        keepSrgb = state != nullptr;
+    }
+    if (!state)
+        state = d.resolvePipeline(s->format, from.samples);
     if (!state) {
         *why = "a stand-in attachment's resolve the recording took with no resolve state";
         return ResolveEnd::Internal;
     }
-    return resolveByState(d, rc, state, from, *s, width, height, targets, why);
+    return resolveByState(d, rc, state, from, *s, width, height, targets, why, keepSrgb);
 }
 
 // Multisampled attachments' resolves (MTLStoreActionMultisampleResolve): after their pass, by the 2D engine (rule
@@ -238,8 +250,8 @@ bool SwitchMetalRangeEncode::resolvePasses()
                 return ended(ResolveEnd::Internal, target->format, r.attachment);
             }
             done = true;
-        } else if (!turned && source.format == target->format && route != gm20b::ResolveByPass) {
-            done = rc->resolveTwod(source, *target, route == gm20b::ResolveByComplement, r.keepSamples);
+        } else if (!turned && width && height && source.format == target->format && route != gm20b::ResolveByPass) {
+            done = rc->resolveTwod(source, *target, route == gm20b::ResolveByComplement, r.keepSamples, width, height);
         }
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
         if (!done && !turned && rc->probeForms().resolveTwoD) {
@@ -253,11 +265,22 @@ bool SwitchMetalRangeEncode::resolvePasses()
         }
 #endif
         if (!done) {
-            gm20b::Pipeline *state = d.resolvePipeline(source.format, source.samples);
+            bool keepSrgb = false;
+            gm20b::Pipeline *state = nullptr;
+            bool exactProbe = false;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+            exactProbe = d.probeResolveDraw.load(std::memory_order_relaxed);
+#endif
+            if (!exactProbe && source.format == target->format && gm20b::srgbRopResolveAcceptable(ask)) {
+                state = d.resolveSrgbRopPipeline(source.format, source.samples);
+                keepSrgb = state != nullptr;
+            }
+            if (!state)
+                state = d.resolvePipeline(source.format, source.samples);
             if (!state)
                 *why_ = "a resolve the recording took of a format with no resolve state";
             const ResolveEnd end =
-                state ? resolveByState(d, *rc, state, source, *target, width, height, resolveTargets_, why_)
+                state ? resolveByState(d, *rc, state, source, *target, width, height, resolveTargets_, why_, keepSrgb)
                       : ResolveEnd::Internal;
             if (end != ResolveEnd::Done)
                 return ended(end, target->format, r.attachment);

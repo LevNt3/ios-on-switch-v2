@@ -107,11 +107,7 @@ struct KernelShadowScene: GPUScene {
         _ gpu: GPU, _ format: MTLPixelFormat, _ surface: IOSurface, plane: Int, _ width: Int, _ height: Int,
         _ usage: MTLTextureUsage
     ) throws -> MTLTexture {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: width, height: height, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
+        let descriptor = MTLTextureDescriptor.texture2D(format, width, height, usage: usage, storage: .shared)
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: plane

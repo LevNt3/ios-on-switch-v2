@@ -4,6 +4,72 @@
 
 namespace gm20b {
 
+constexpr uint32_t kMipSpdMaxLevels = 5;
+
+inline const char *mipSpdKernel(uint32_t format)
+{
+    switch (format) {
+    case 10:
+        return "raw.mip.mip_spd_r8_comp";
+    case 12:
+        return "raw.mip.mip_spd_r8snorm_comp";
+    case 20:
+        return "raw.mip.mip_spd_r16_comp";
+    case 22:
+        return "raw.mip.mip_spd_r16snorm_comp";
+    case 25:
+        return "raw.mip.mip_spd_r16f_comp";
+    case 30:
+        return "raw.mip.mip_spd_rg8_comp";
+    case 32:
+        return "raw.mip.mip_spd_rg8snorm_comp";
+    case 55:
+        return "raw.mip.mip_spd_r32f_comp";
+    case 60:
+        return "raw.mip.mip_spd_rg16_comp";
+    case 62:
+        return "raw.mip.mip_spd_rg16snorm_comp";
+    case 65:
+        return "raw.mip.mip_spd_rg16f_comp";
+    case 70:
+        return "raw.mip.mip_spd_rgba8_comp";
+    case 71:
+        return "raw.mip.mip_spd_rgba8_srgb_comp";
+    case 72:
+        return "raw.mip.mip_spd_rgba8snorm_comp";
+    case 80:
+        return "raw.mip.mip_spd_bgra8_comp";
+    case 81:
+        return "raw.mip.mip_spd_bgra8_srgb_comp";
+    case 105:
+        return "raw.mip.mip_spd_rg32f_comp";
+    case 110:
+        return "raw.mip.mip_spd_rgba16_comp";
+    case 112:
+        return "raw.mip.mip_spd_rgba16snorm_comp";
+    case 115:
+        return "raw.mip.mip_spd_rgba16f_comp";
+    case 125:
+        return "raw.mip.mip_spd_rgba32f_comp";
+    default:
+        return nullptr;
+    }
+}
+
+// Counts up to kMipSpdMaxLevels consecutive exact 2:1 halving steps starting at `first`.
+template <class MipChainLike> inline uint32_t mipSpdBatchCount(const MipChainLike &c, uint32_t first, uint32_t last)
+{
+    uint32_t count = 0;
+    while (count < kMipSpdMaxLevels && first + count < last) {
+        const auto &a = c.level[first + count];
+        const auto &b = c.level[first + count + 1];
+        if (a.width != 2 * b.width || a.height != 2 * b.height)
+            break;
+        count++;
+    }
+    return count;
+}
+
 // The pack's state that draws a chain level of MTLPixelFormat `format` from the level above (pack/mip.metal), keyed
 // "raw.mip.<fragment function>": the generateMipmapsForTexture: steps the 2D engine is not proven within one code of Metal's
 // at (fx_mip_route.h; fx::twodChainFormat 0, or a step whose weights are not quarters), each texel Metal's taps; null for a

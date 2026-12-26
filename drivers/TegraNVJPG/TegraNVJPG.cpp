@@ -167,6 +167,7 @@ uint32_t gSyncpt, gNext, gPicture;
 uint32_t gPowerOns;     // by the idle gate, since boot
 uint64_t gPoweredAtUs;  // the last of them
 bool gUp, gWedged, gAttached;
+void (*gIdleReclaim)(void);
 TegraNVJPGBuffer gSetup, gStatus;
 const TegraNVJPGTraits kTraits = {
     .clipped = false,
@@ -180,7 +181,7 @@ const TegraNVJPGTraits kTraits = {
 const char *falconState()
 {
     static char text[160];
-    if (gUp && !gGate.powered())
+    if (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && !gGate.powered())
         return "falcon powered off (idle)";
     return switch_falcon_state(gJpg, text, sizeof(text));
 }
@@ -294,18 +295,12 @@ constexpr unsigned kNvdecPartition = 25;
 
 bool powerUp(bool *wasOn)
 {
-    switch_car_write(CLK_SOURCE_NVJPG, switch_engine_clock_source(SWITCH_ENGINE_BUS_C2, &gClockKHz));
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn)) {
-        snprintf(gLine, sizeof(gLine),
-                 "J1 FAIL partition %u did not come up (PWRGATE_STATUS %#x REMOVE_CLAMPING_CMD %#x CLAMP_STATUS %#x "
-                 "CLK_OUT_ENB_Y %#x RST_DEVICES_Y %#x)",
-                 kPartition, switch_pmc_read(PWRGATE_STATUS), switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_Y),
-                 switch_car_read(RST_DEVICES_Y));
+    if (!switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_NVJPG,
+                                      switch_engine_clock_source(SWITCH_ENGINE_BUS_C2, &gClockKHz), gJpg, kProd,
+                                      sizeof(kProd) / sizeof(kProd[0]), "J1", CLK_OUT_ENB_Y, RST_DEVICES_Y, "Y", gLine,
+                                      sizeof(gLine), false))
         return false;
-    }
-    switch_engine_prod(gJpg, kProd, sizeof(kProd) / sizeof(kProd[0]));
+    tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVJPG);
     return true;
 }
 
@@ -358,13 +353,9 @@ void engineOff()
     switch_car_reset_assert(kClock);
     IODelay(2);
     switch_car_clock_disable(kClock);
-}
-
-// Back to bypass, reset and clock off after a failed bring-up: nothing will use the engine this boot.
-void park()
-{
-    smmuDetach();
-    engineOff();
+    if (tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVJPG) && !switch_pmc_partition_is_on(kNvdecPartition) &&
+        switch_pmc_partition_is_on(kPartition))
+        (void)switch_pmc_partition_off(kPartition);
 }
 
 void engineSuspend();
@@ -419,53 +410,97 @@ void bringUp(void *, wait_result_t)
     gMapLock = IOLockAlloc();
     gFlightLock = IOLockAlloc();
     IOLock *power = tegra_nvdec_power_lock();
+    bool haveSyncpt = false;
+    bool submittedProof = false;
+    bool haveErrors = false;
+    bool haveGate = false;
+    uint32_t id = 0;
+    const auto giveUp = [&](bool touched) {
+        if (haveGate)
+            gGate.stop();
+        if (haveErrors)
+            gErrors.stop();
+        if (touched) {
+            smmuDetach();
+            if (power) {
+                IOLockLock(power);
+                engineOff();
+                IOLockUnlock(power);
+            } else {
+                engineOff();
+            }
+        } else if (gAttached) {
+            smmuDetach();
+        }
+        if (haveSyncpt && !submittedProof)
+            tegra_host1x_syncpt_free(id);
+        giveBack();
+        if (gFlightLock) {
+            IOLockFree(gFlightLock);
+            gFlightLock = nullptr;
+        }
+        if (gMapLock) {
+            IOLockFree(gMapLock);
+            gMapLock = nullptr;
+        }
+        if (gJobLock) {
+            IOLockFree(gJobLock);
+            gJobLock = nullptr;
+        }
+    };
     if (!gJpg || !gMc || !gJobLock || !gMapLock || !gFlightLock || !power) {
         IOLog("TegraNVJPG: J0 FAIL no mapping\n");
+        giveUp(false);
         return;
     }
     gLine[0] = 0;
     const uint64_t began = switch_now_us();
     if (!allocate()) {
         IOLog("TegraNVJPG: %s\n", gLine);
-        giveBack();
+        giveUp(false);
         return;
     }
     IOLog("TegraNVJPG: J0 ok firmware %u bytes at %#llx, arena %llu KiB at %#llx, %u page tables, in %llu us\n",
           gImage.size, gFirmware.pa, kArenaBytes >> 10, gArena.pa, kTables, switch_now_us() - began);
     bool wasOn = false;
-    // NVDEC's gate may power NVDEC off or on meanwhile, switching the clock powerUp's MBIST workaround borrows.
-    IOLockLock(power);
-    const bool up = smmuSetUp() && smmuAttach() && powerUp(&wasOn) && bootFalcon();
-    IOLockUnlock(power);
+    bool up = smmuSetUp() && smmuAttach();
+    bool touched = false;
+    if (up) {
+        // Hold tegra_nvdec_power_lock only across partition/clock sequencing shared with NVDEC, never across bootFalcon.
+        IOLockLock(power);
+        up = powerUp(&wasOn);
+        IOLockUnlock(power);
+        touched = true;
+    }
+    if (up)
+        up = bootFalcon();
     if (!up) {
         IOLog("TegraNVJPG: %s\n", gLine[0] ? gLine : "J1 FAIL");
-        park();
-        giveBack();
+        giveUp(touched);
         return;
     }
     IOLog("TegraNVJPG: J1 ok ASID %u (directory %#llx), partition %u %s, %u kHz, falcon started (OS code %#x+%#x data "
           "%#x+%#x, %u apps)\n",
           kAsid, gTables.pa, kPartition, wasOn ? "already on" : "powered here", gClockKHz, gImage.code,
           gImage.code_size, gImage.data, gImage.data_size, gImage.apps);
-    uint32_t id = 0;
     if (tegra_host1x_syncpt_alloc(&id)) {
         IOLog("TegraNVJPG: J2 FAIL no syncpoint left\n");
-        park();
-        giveBack();
+        giveUp(true);
         return;
     }
+    haveSyncpt = true;
     const uint32_t from = tegra_host1x_syncpt_read(id);
     const char *stage = nullptr;
     const uint64_t start = switch_now_us();
     const int ret = answer(id, from, &stage);
     if (ret) {
+        submittedProof = stage && strcmp(stage, "submit") != 0;
         char host[200];
         tegra_host1x_describe_channel(TEGRA_HOST1X_CHANNEL_NVJPG, host, sizeof(host));
         IOLog("TegraNVJPG: J2 FAIL %s %s syncpoint %u (%u->%u, %d); %s; %s\n", stage,
               ret == TEGRA_HOST1X_ELOST ? "incremented, but no interrupt came for" : "did not increment", id, from,
               tegra_host1x_syncpt_read(id), ret, falconState(), host);
-        park();
-        giveBack();
+        giveUp(true);
         return;
     }
     IOLog("TegraNVJPG: J2 ok host interface and falcon incremented syncpoint %u %u->%u by interrupt in %llu us; %s\n",
@@ -474,19 +509,19 @@ void bringUp(void *, wait_result_t)
     gNext = tegra_host1x_syncpt_read(id);
     if (!gErrors.start("TegraNVJPG", kErrorIntid, gJpg, falconFailed)) {
         IOLog("TegraNVJPG: J2 FAIL no falcon error interrupt (INTID %u)\n", kErrorIntid);
-        park();
-        giveBack();
+        giveUp(true);
         return;
     }
+    haveErrors = true;
     gErrors.on();
-    if (!gGate.start({"TegraNVJPG", nullptr, gateOn, gateOff}, power)) {
+    if (!gGate.start({"TegraNVJPG", nullptr, gateOn, gateOff})) {
         IOLog("TegraNVJPG: J2 FAIL no idle timer\n");
-        park();
-        giveBack();
+        giveUp(true);
         return;
     }
-    gUp = true;
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    haveGate = true;
+    __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_NVJPG, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     tegra_nvjpg_publish();  // a FAIL line is its own; the engine stays up, unused
 }
@@ -496,12 +531,17 @@ using namespace tegra_nvjpg_engine;
 
 extern "C" bool tegra_nvjpg_ready(void)
 {
-    return gUp;
+    return __atomic_load_n(&gUp, __ATOMIC_ACQUIRE);
 }
 
 extern "C" const TegraNVJPGTraits *tegra_nvjpg_traits(void)
 {
     return &kTraits;
+}
+
+extern "C" void tegra_nvjpg_set_idle_reclaim(void (*reclaim)(void))
+{
+    __atomic_store_n(&gIdleReclaim, reclaim, __ATOMIC_RELEASE);
 }
 
 extern "C" uint64_t tegra_nvjpg_pages_map(uint32_t window, const uint64_t *pages, uint32_t count, uint32_t sinkCount,
@@ -535,7 +575,7 @@ extern "C" uint64_t tegra_nvjpg_pages_map(uint32_t window, const uint64_t *pages
                 left -= chunk;
             }
         }
-        switch_smmu_publish(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
+        switch_smmu_publish_fresh(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
     }
     IOLockUnlock(gMapLock);
     return address;
@@ -547,7 +587,7 @@ extern "C" void tegra_nvjpg_pages_unmap(uint32_t window, uint64_t address, uint3
     const bool held = gSpaces[window].release(address, guardedBytes(mapped));
     if (held) {
         gDomain.unmap(address, mapped);
-        switch_smmu_publish(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
+        switch_smmu_publish_granules(gDomain, kAsid, SWITCH_DCACHE_CLEAN);
     }
     IOLockUnlock(gMapLock);
     if (!held)
@@ -568,7 +608,14 @@ int gateOn(void *)
     bool wasOn = false;
     bool answered = false;
     gLine[0] = 0;
-    if ((gAttached || smmuAttach()) && powerUp(&wasOn) && bootFalcon()) {
+    IOLock *power = tegra_nvdec_power_lock();
+    bool powered = gAttached || smmuAttach();
+    if (powered) {
+        IOLockLock(power);
+        powered = powerUp(&wasOn);
+        IOLockUnlock(power);
+    }
+    if (powered && bootFalcon()) {
         const uint32_t from = tegra_host1x_syncpt_read(gSyncpt);
         const char *stage = nullptr;
         const int ret = answer(gSyncpt, from, &stage);
@@ -583,7 +630,9 @@ int gateOn(void *)
     if (answered) {
         gErrors.on();
     } else {
+        IOLockLock(power);
         engineOff();
+        IOLockUnlock(power);
         IOLog("TegraNVJPG: power-on FAIL %s; this decode goes to the CPU, the next one powers NVJPG on again\n",
               gLine[0] ? gLine : "J1");
     }
@@ -595,22 +644,37 @@ int gateOn(void *)
 
 int gateOff(void *, bool)
 {
+    IOLock *power = tegra_nvdec_power_lock();
+    IOLockLock(power);
     gErrors.off();
-    const bool off =
-        switch_pmc_partition_is_on(kNvdecPartition) ? switch_engine_quiesce(kPower) : switch_engine_power_down(kPower);
+    bool off = switch_engine_quiesce(kPower);
+    if (off) {
+        const bool lastOwner = tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVJPG);
+        if (lastOwner && !switch_pmc_partition_is_on(kNvdecPartition))
+            off = switch_pmc_partition_off(kPartition);
+    }
+    IOLockUnlock(power);
+    if (off) {
+        if (auto reclaim = __atomic_load_n(&gIdleReclaim, __ATOMIC_ACQUIRE))
+            reclaim();
+    }
     return off ? SWITCH_ENGINE_GATE_OFF : -5;
 }
 
-// Sleep (SC7), through TegraHost1x's sleep clients. Suspend waits for the job lock (no job is on the engine; the gate
-// waits for none), powers the engine off and drops the swgroup to bypass before host1x saves its syncpoints; new jobs
-// wait for resume. Resume runs after host1x (and NVDEC, an earlier client) is back and programs the SMMU domain again
-// (SC7 resets the MC); the next decode powers NVJPG on.
+// Sleep (SC7), through TegraHost1x's sleep clients. Suspend blocks new flights and waits for any active flight without
+// holding gJobLock across the wait, then drains and suspends the gate before detaching SMMU.
 void engineSuspend()
 {
     IOLockLock(gJobLock);
-    gGate.suspend();
-    smmuDetach();
+    gJobSuspending = true;
+    while (gJobOwned) {
+        ++gJobWaiters;
+        IOLockSleep(gJobLock, &gJobOwned, THREAD_UNINT);
+        --gJobWaiters;
+    }
     IOLockUnlock(gJobLock);
+    gGate.drainAndSuspend();
+    smmuDetach();
 }
 
 void engineResume()
@@ -622,6 +686,11 @@ void engineResume()
         IOLog("TegraNVJPG: resume FAIL %s; the next decode tries again\n", gLine);
     }
     gGate.resume();
+    IOLockLock(gJobLock);
+    gJobSuspending = false;
+    if (gJobWaiters)
+        IOLockWakeup(gJobLock, &gJobOwned, false);
+    IOLockUnlock(gJobLock);
 }
 }  // namespace tegra_nvjpg_engine
 
@@ -629,13 +698,5 @@ void engineResume()
 extern "C" int tegra_nvjpg_probe(void)
 {
     static volatile int started;
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraNVJPG: could not start the bring-up thread\n");
-        return -1;
-    }
-    thread_deallocate(thread);
-    return 0;
+    return switch_engine_probe_start(&started, bringUp, "TegraNVJPG");
 }

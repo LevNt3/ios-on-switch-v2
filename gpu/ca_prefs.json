@@ -1,0 +1,5 @@
+{
+  "CAEnableDeepFramebuffer": false,
+  "CAEnableFramebufferCompression": false,
+  "CAEnableIOSurfaceCompression": false
+}

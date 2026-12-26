@@ -513,61 +513,7 @@ TEST(GM20BDevicePackWindow, ConcurrentTier0AndTier1CreationUnderTSan)
     drawState(dev, got[0][2]);
 }
 
-class IoctlGate {
-public:
-    explicit IoctlGate(uint32_t method) : method_(method)
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        active_ = this;
-        kernel_model::arriving.store(&arrive, std::memory_order_release);
-    }
-
-    ~IoctlGate()
-    {
-        release();
-        kernel_model::arriving.store(nullptr, std::memory_order_release);
-        std::lock_guard<std::mutex> l(mu_);
-        if (active_ == this)
-            active_ = nullptr;
-    }
-
-    bool waitHeld()
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
-            return held_;
-        });
-    }
-
-    void release()
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        released_ = true;
-        cv_.notify_all();
-    }
-
-private:
-    static int arrive(uint32_t method, const void *)
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        IoctlGate *g = active_;
-        if (!g || method != g->method_ || g->matched_)
-            return KERN_SUCCESS;
-        g->matched_ = true;
-        g->held_ = true;
-        g->cv_.notify_all();
-        g->cv_.wait(l, [&] {
-            return g->released_;
-        });
-        return KERN_SUCCESS;
-    }
-
-    uint32_t method_ = 0;
-    bool matched_ = false, held_ = false, released_ = false;
-    std::condition_variable cv_;
-    static inline std::mutex mu_;
-    static inline IoctlGate *active_ = nullptr;
-};
+using kernel_model::IoctlGate;
 
 TEST(GM20BDevicePackWindow, PlaceInPlaceDropsDeviceLockDuringColdGrainImportAndDeduplicates)
 {
@@ -658,6 +604,92 @@ TEST(GM20BDevicePackWindow, HeapGrowAndSlmNeedDropDeviceLockDuringIoctls)
     allocGate.release();
     worker.join();
     ASSERT_NE(pl, nullptr);
+}
+
+TEST(GM20BDevicePackWindow, AsyncRenderServerMapsPackWindowBeforeWiringCpuRanges)
+{
+    const BuiltPack pack = writeTwoTierPack("pack-window-async-split-wire");
+    configureReadyPackImage();
+
+    gm20b::Device server;
+    IoctlGate wireGate(TegraGM20BMethodPackImageMap, [](const void *input) {
+        return input && static_cast<const TegraGM20BAbiPackImageMap *>(input)->flags == TegraGM20BPackMapWireCpuOnly;
+    });
+    std::string err;
+    ASSERT_TRUE(server.open(pack.path.c_str(), kPackStack, err, gm20b::Device::Role::RenderServer, true)) << err;
+    ASSERT_TRUE(wireGate.waitHeld());
+
+    EXPECT_EQ(server.packWindowVa(), TGM_PACK_WINDOW_VA);
+    EXPECT_EQ(server.packWindowBytes(), kTier0HeapBytes);
+    gm20b::Pipeline *a = server.pipeline(kTier0StateA);
+    ASSERT_NE(a, nullptr);
+    drawState(server, a);
+    {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        ASSERT_EQ(kernel_model::model.packImageCalls.size(), 1u);
+        EXPECT_EQ(kernel_model::model.packImageCalls[0].flags, 0u);
+        EXPECT_EQ(kernel_model::model.packImageCalls[0].kr, KERN_SUCCESS);
+        EXPECT_TRUE(kernel_model::model.packImageCalls[0].cpuRanges.empty());
+        EXPECT_FALSE(kernel_model::model.packCpuWired);
+    }
+
+    wireGate.release();
+    server.waitOpenWork();
+
+    std::lock_guard<std::mutex> l(kernel_model::callLock);
+    ASSERT_EQ(kernel_model::model.packImageCalls.size(), 2u);
+    EXPECT_EQ(kernel_model::model.packImageCalls[1].flags, uint32_t(TegraGM20BPackMapWireCpuOnly));
+    EXPECT_EQ(kernel_model::model.packImageCalls[1].kr, KERN_SUCCESS);
+    EXPECT_FALSE(kernel_model::model.packImageCalls[1].cpuRanges.empty());
+    EXPECT_TRUE(kernel_model::model.packCpuWired);
+}
+
+TEST(GM20BDevicePackWindow, AsyncRenderServerFallsBackToInlineCpuWireWithoutKernelSupport)
+{
+    const BuiltPack pack = writeTwoTierPack("pack-window-async-legacy-wire");
+    configureReadyPackImage();
+    kernel_model::model.packImage.cpuWireSplit = false;
+
+    gm20b::Device server;
+    std::string err;
+    ASSERT_TRUE(server.open(pack.path.c_str(), kPackStack, err, gm20b::Device::Role::RenderServer, true)) << err;
+    server.waitOpenWork();
+
+    std::lock_guard<std::mutex> l(kernel_model::callLock);
+    ASSERT_EQ(kernel_model::model.packImageCalls.size(), 1u);
+    EXPECT_EQ(kernel_model::model.packImageCalls[0].flags, 0u);
+    EXPECT_EQ(kernel_model::model.packImageCalls[0].kr, KERN_SUCCESS);
+    EXPECT_FALSE(kernel_model::model.packImageCalls[0].cpuRanges.empty());
+    EXPECT_TRUE(kernel_model::model.packCpuWired);
+}
+
+TEST(GM20BDevicePackWindow, KernelPackImageWireCpuEnforcesOrderingAndUniqueness)
+{
+    configureReadyPackImage();
+    const uint64_t page = uint64_t(getpagesize());
+    const TegraGM20BAbiPackCpuRange range = {page * 16, page};
+    TegraGM20BAbiPackImageMapReply reply = {};
+
+    gm20b::Kernel k;
+    std::string err;
+    ASSERT_TRUE(k.open(err)) << err;
+    EXPECT_TRUE(k.supportsPackCpuWire());
+    EXPECT_EQ(k.packImageWireCpu(&range, 0, reply), kIOReturnBadArgument);
+    EXPECT_EQ(k.packImageWireCpu(&range, 1, reply), kIOReturnNotReady);
+    EXPECT_EQ(k.packImageMap(nullptr, 0, reply), KERN_SUCCESS);
+    EXPECT_EQ(reply.cpu_wired_bytes, 0u);
+    EXPECT_FALSE(kernel_model::model.packCpuWired);
+    EXPECT_EQ(k.packImageWireCpu(&range, 1, reply), KERN_SUCCESS);
+    EXPECT_EQ(reply.cpu_wired_bytes, page);
+    EXPECT_TRUE(kernel_model::model.packCpuWired);
+    EXPECT_EQ(k.packImageWireCpu(&range, 1, reply), kIOReturnExclusiveAccess);
+
+    configureReadyPackImage();
+    kernel_model::model.packImage.cpuWireSplit = false;
+    gm20b::Kernel legacy;
+    ASSERT_TRUE(legacy.open(err)) << err;
+    EXPECT_FALSE(legacy.supportsPackCpuWire());
+    EXPECT_EQ(legacy.packImageWireCpu(&range, 1, reply), kIOReturnUnsupported);
 }
 
 }  // namespace

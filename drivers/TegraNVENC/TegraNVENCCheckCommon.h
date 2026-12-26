@@ -116,7 +116,7 @@ static inline uint32_t tegra_nvenc_chroma_rows(uint32_t height, uint32_t blockRo
 static inline const char *tegra_nvenc_check_surface(const nvenc_h264_surface_cfg_s *c, uint32_t width, uint32_t height,
                                                     uint64_t lumaAvail, uint64_t chromaAvail, bool reference)
 {
-    if (c->frame_width_minus1 + 1u != width || c->frame_height_minus1 + 1u != height)
+    if ((uint64_t)c->frame_width_minus1 + 1u != width || (uint64_t)c->frame_height_minus1 + 1u != height)
         return "surface dimensions";
     if (c->sfc_trans_mode || c->reserved2 || c->memory_mode || c->nv21_enable || c->input_bl_mode || c->reserved)
         return "surface mode";

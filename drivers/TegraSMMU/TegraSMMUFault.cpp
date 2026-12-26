@@ -25,5 +25,6 @@ extern "C" uint32_t tegra_smmu_fault_ptb(void)
         return expected;
     }
     gFaultDirectory = directory;
+    switch_smmu_note_fault_ptb(ptb);
     return ptb;
 }

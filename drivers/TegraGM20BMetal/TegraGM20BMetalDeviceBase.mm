@@ -324,8 +324,10 @@ void gm20bUseResidencySet(SwitchMetalCommandBuffer *cb, id set)
     SWITCH_METAL_DIAGNOSTIC(gRM->raw->stats.residencySetUses++);
     if (!cb->_residencySets)
         cb->_residencySets = [NSMutableArray array];
-    if (![cb->_residencySets containsObject:set])
+    if (![cb->_residencySets containsObject:set]) {
         [cb->_residencySets addObject:set];
+        cb->_hasResidencySets.store(true, std::memory_order_release);
+    }
 }
 
 void gm20bSnapshotResidencySets(SwitchMetalCommandBuffer *cb)

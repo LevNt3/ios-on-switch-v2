@@ -13,6 +13,7 @@
 #include "../pack/fetch_free_make.h"
 #include "../TegraGM20BMetalDirect.h"
 #include "../TegraGM20BMetalOffline.h"
+#include "../direct_stage_cache.h"
 #include "../pack_scan.h"
 #include "TwoPlaneStandIn.h"
 #include "record_compare.h"
@@ -162,7 +163,9 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
+        gm20b::DirectStageCache cache;
         gm20b::Direct direct(gm20b::PackRules::of(pack), false, pipeline_capture::translator());
+        cache.attach(direct);
         direct.makeVariants(true);
         FILE *met = getenv("DIRECTCHECK_MET") ? fopen(getenv("DIRECTCHECK_MET"), "a") : nullptr;
         uint32_t states = 0, same = 0, barriers = 0, refused = 0, bad = 0, splits = 0;
@@ -191,6 +194,7 @@ int main(int argc, char **argv)
                 rec.pipeline.keyHash = keyHash;
                 rec.pipeline.flags |= gm20b::PipelineVariantRecord;
             }
+            rec.pipeline.flags |= recordcompare::linkerMarks(key);
             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
             if (outcome == gm20b::CompileOutcome::Made && !direct.storageRefusal().empty())
                 printf("BARRIER FORM (%s): %s\n", direct.storageRefusal().c_str(), key.substr(0, 160).c_str());

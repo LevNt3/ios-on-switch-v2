@@ -4,8 +4,9 @@ load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive", "http_file"
 
 _BUILD = """\
 package(default_visibility = ["//visibility:public"])
-exports_files(glob(["**"]))
-filegroup(name = "source_tree", srcs = glob(["**"]))
+_ALL = glob(["**"])
+exports_files(_ALL)
+filegroup(name = "source_tree", srcs = _ALL)
 """
 
 def _dependencies_impl(ctx):
@@ -24,5 +25,6 @@ def _dependencies_impl(ctx):
             urls = [artifact["url"]],
             sha256 = artifact["sha256"],
         )
+    return ctx.extension_metadata(reproducible = True)
 
 bootstrap_dependencies = module_extension(implementation = _dependencies_impl)

@@ -287,7 +287,7 @@ fn converted(fb: &mut FunctionBuilder<'_>, wide: Form, x: Value) -> BResult<Valu
         len => fb.module().ty(Type::Vector { elem: e, len })?,
     };
     let w = ty(fb, wide)?;
-    let held = if fb.module().native_half() {
+    let held = if fb.module().native_half() || fb.module().native_half_conversions() {
         x
     } else {
         let minus_zero = fsplat(fb, wide, BARRIER)?;

@@ -10,14 +10,15 @@ import simd
 /// render thread's pace (a pass every 400 us, its draws binding vertices, transform and uniforms by setBytes under a
 /// scissor of their own), each committed, waited for scheduled as the render server does before its swap, then for its
 /// completion on an otherwise idle GPU. Per shape (one pass of 6 draws; 15 passes of 90 draws over 4 targets; the same
-/// with a shared event signalled between passes 8 and 9; the same with its last pass into a drawable it presents): the
+/// with a shared event signalled between passes 8 and 9; the same with an unreached shared event wait between passes 8
+/// and 9 satisfied right after commit; the same with its last pass into a drawable it presents): the
 /// commit call's time, waitUntilScheduled's, and the time from the commit to the GPU starting its submission (its start
 /// stamp on the CPU's clock), and how many of its encoders the submit worker encoded before the commit. A shape without
-/// an event must have all but the encoders recorded since the worker was last handed the buffer (24 tape commands, 3 of
-/// these passes) and the two held for the look-ahead encoded ahead; its median from commit to GPU start must stay under
-/// what the remainder, the kernel's SubmitJob and a thread hop take (the encode was 2.2-4.6 ms of a scale frame before,
-/// boot 21); the event's shape, its event signalled after 8 passes, must have those 8 encoded ahead and none past them
-/// (the encode ahead stops at an event; core/EncodeAheadBound.swift). Each pass draws into BGRA8 beside a memoryless
+/// an unreached wait (including an inlined shared event signal, gm20bEventsCrossAhead) must have all but the encoders
+/// recorded since the worker was last handed the buffer and the two held for the look-ahead encoded ahead; its median
+/// from commit to GPU start must stay under what the remainder, the kernel's SubmitJob and a thread hop take (the encode
+/// was 2.2-4.6 ms of a scale frame before, boot 21); the unreached wait shape, waiting after 8 passes, must have those 8
+/// encoded ahead and none past them (core/EncodeAheadBound.swift). Each pass draws into BGRA8 beside a memoryless
 /// colour 1 in the format the state's line gives it (RGBA16Float on iOS 27). A pack without the state sends its first
 /// command buffers to m2v while the runtime makes its record: those warm it before any shape runs. The
 /// scale_buffer_geometry arm is the scale frame with each pass's first draw over buffer geometry (Core Animation's
@@ -39,26 +40,31 @@ struct CommitLatencyPathTest: HWTest {
     /// The median from commit to the GPU's start a shape may take: the last encoders' encode (about a fifth of a
     /// 90-draw buffer's 0.9-1.4 ms loop), the job's SubmitJob (0.45-0.83 ms on boot 21's scale frames, being cut by
     /// x1-scale) and the worker's wake
-    static let gpuStartMostUs: [String: Double] = ["one_pass": 1200, "scale": 1600, "scale_present": 1600]
-    static let shapes: [(name: String, passes: Int, draws: Int, event: Bool, present: Bool, geometry: Bool)] = [
-        ("one_pass", 1, 6, false, false, false), ("scale", 15, 90, false, false, false),
-        ("scale_event", 15, 90, true, false, false), ("scale_present", 15, 90, false, true, false),
-        ("scale_buffer_geometry", 15, 90, false, false, true),
+    static let gpuStartMostUs: [String: Double] = [
+        "one_pass": 1200, "scale": 1600, "scale_event": 1600, "scale_present": 1600,
+    ]
+    struct Shape {
+        let name: String, passes: Int, draws: Int
+        let signal: Bool, wait: Bool, present: Bool, geometry: Bool
+    }
+
+    static let shapes: [Shape] = [
+        Shape(name: "one_pass", passes: 1, draws: 6, signal: false, wait: false, present: false, geometry: false),
+        Shape(name: "scale", passes: 15, draws: 90, signal: false, wait: false, present: false, geometry: false),
+        Shape(name: "scale_event", passes: 15, draws: 90, signal: true, wait: false, present: false, geometry: false),
+        Shape(name: "scale_wait", passes: 15, draws: 90, signal: false, wait: true, present: false, geometry: false),
+        Shape(name: "scale_present", passes: 15, draws: 90, signal: false, wait: false, present: true, geometry: false),
+        Shape(
+            name: "scale_buffer_geometry", passes: 15, draws: 90, signal: false, wait: false, present: false,
+            geometry: true
+        ),
     ]
     /// The buffer-geometry arm's commit may take this much over the scale arm's (medians)
     static let geometryCommitSlack = 1.1
 
     func run(_: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
-        let library: MTLLibrary
-        do {
-            library = try gpu.device.makeLibrary(URL: CAState.library)
-        } catch {
-            return .skip("no QuartzCore library here (\(GPU.describe(error)))")
-        }
+        let gpu = try FacadeRun.device()
+        let library = try FacadeRun.caLibrary(on: gpu)
         guard let line = CACorpus.state("PBGRAXm_A2Xhf") else { return .fail("CACorpus has no PBGRAXm_A2Xhf") }
         let pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
         let targets = try (0 ..< Self.targets).map { _ in try gpu.texture(.bgra8Unorm, Self.width, Self.height) }
@@ -66,7 +72,9 @@ struct CommitLatencyPathTest: HWTest {
         let scratch = try gpu.texture(
             CACorpus.colorFormat(line, 1), Self.width, Self.height, usage: [.renderTarget], storage: .memoryless
         )
-        guard let event = gpu.device.makeSharedEvent() else { return .fail("makeSharedEvent returned nil") }
+        guard let event = gpu.device.makeSharedEvent(), let waitEvent = gpu.device.makeSharedEvent() else {
+            return .fail("makeSharedEvent returned nil")
+        }
         let layer = CAMetalLayer()
         layer.device = gpu.device
         layer.pixelFormat = .bgra8Unorm
@@ -87,7 +95,7 @@ struct CommitLatencyPathTest: HWTest {
         }
         metrics.set("warm", warm)
         var failures: [String] = []
-        var signalled: UInt64 = 0
+        var signalled: UInt64 = 0, waited: UInt64 = 0
         let geometry = try Self.bufferGeometry(gpu)
         var commitMedians: [String: Double] = [:]
         for shape in Self.shapes {
@@ -109,9 +117,15 @@ struct CommitLatencyPathTest: HWTest {
                         draws: shape.draws / shape.passes + (pass < shape.draws % shape.passes ? 1 : 0),
                         geometry: shape.geometry ? geometry : nil
                     )
-                    if shape.event && pass == Self.eventAfterPasses - 1 {
-                        signalled += 1
-                        commands.encodeSignalEvent(event, value: signalled)
+                    if pass == Self.eventAfterPasses - 1 {
+                        if shape.signal {
+                            signalled += 1
+                            commands.encodeSignalEvent(event, value: signalled)
+                        }
+                        if shape.wait {
+                            waited += 1
+                            commands.encodeWaitForEvent(waitEvent, value: waited)
+                        }
                     }
                     usleep(Self.paceMicroseconds)
                 }
@@ -119,6 +133,7 @@ struct CommitLatencyPathTest: HWTest {
                 let committing = CACurrentMediaTime()
                 commands.commit()
                 let returned = CACurrentMediaTime()
+                if shape.wait { waitEvent.signaledValue = waited }
                 commands.waitUntilScheduled()
                 let scheduled = CACurrentMediaTime()
                 commands.waitUntilCompleted()
@@ -165,7 +180,7 @@ struct CommitLatencyPathTest: HWTest {
             if measuredCount == 0 { continue }
             if let failure = EncodeAheadBound.failure(
                 shape.name, pipelined: pipelined / n, encoders: encoders / n, passes: shape.passes,
-                eventAfter: shape.event ? Self.eventAfterPasses : nil
+                eventAfter: shape.wait ? Self.eventAfterPasses : nil
             ) {
                 failures.append("\(failure) (veto \(String(vetoes, radix: 16)))")
             }
@@ -215,10 +230,7 @@ struct CommitLatencyPathTest: HWTest {
         pass: Int, round: Int, clear: Bool, draws: Int,
         geometry: (vertices: MTLBuffer, transform: MTLBuffer, indices: MTLBuffer)? = nil
     ) {
-        let descriptor = MTLRenderPassDescriptor()
-        descriptor.colorAttachments[0].texture = target
-        descriptor.colorAttachments[0].loadAction = clear ? .clear : .load
-        descriptor.colorAttachments[0].storeAction = .store
+        let descriptor = GPU.pass(target, load: clear ? .clear : .load)
         descriptor.colorAttachments[1].texture = scratch
         descriptor.colorAttachments[1].loadAction = .clear
         descriptor.colorAttachments[1].storeAction = .dontCare

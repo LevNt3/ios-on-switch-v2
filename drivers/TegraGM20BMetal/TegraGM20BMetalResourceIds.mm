@@ -60,8 +60,10 @@ void gm20bHeapForgetSampler(SwitchMetalSampler *s)
         if (_levelsOwner && !_ownForm)
             _levelsOwner->_viewIdNamed.store(true, std::memory_order_release);
         const gm20b::HeapTextureFacts facts = heapFacts(self);
-        if (!gRM->raw->nameTexture(_raw, facts, gm20b::heapTextureFlags(facts)))
+        if (!gRM->raw->nameTexture(_raw, facts, gm20b::heapTextureFlags(facts))) {
+            _idNamed.store(false, std::memory_order_release);
             heapRefused("texture");
+        }
     }
     return resourceId(word);
 }
@@ -79,8 +81,10 @@ void gm20bHeapForgetSampler(SwitchMetalSampler *s)
                                            d.tAddressMode,  d.rAddressMode,    d.borderColor, d.normalizedCoordinates,
                                            d.maxAnisotropy, d.compareFunction, d.lodAverage,  d.lodMinClamp,
                                            d.lodMaxClamp};
-        if (!gRM->raw->nameSampler(_raw, gm20b::samplerWord(facts), _normalized))
+        if (!gRM->raw->nameSampler(_raw, gm20b::samplerWord(facts), _normalized)) {
+            _idNamed.store(false, std::memory_order_release);
             heapRefused("sampler");
+        }
     }
     return resourceId(word);
 }

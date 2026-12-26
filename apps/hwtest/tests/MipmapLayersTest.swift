@@ -16,9 +16,7 @@ struct MipmapLayersTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         let cases: [(String, MTLPixelFormat, MTLTextureType, Int)] = [
@@ -39,15 +37,13 @@ struct MipmapLayersTest: HWTest {
             if type == .typeCube { metrics.set("\(label)_tic", TextureViewsTest.header(gpu.device, texture)) }
             let fill = try await gpu.run { commands in
                 for layer in 0 ..< layers {
-                    let p = MTLRenderPassDescriptor()
-                    p.colorAttachments[0].texture = texture
-                    p.colorAttachments[0].slice = layer
-                    p.colorAttachments[0].loadAction = .clear
-                    p.colorAttachments[0].clearColor = MTLClearColor(
-                        red: Double(layer + 1) / 8, green: 0.25, blue: 1 - Double(layer) / 8, alpha: 1
+                    GPU.clear(
+                        commands,
+                        texture,
+                        clear: MTLClearColor(red: Double(layer + 1) / 8, green: 0.25, blue: 1 - Double(layer) / 8,
+                                             alpha: 1),
+                        slice: layer
                     )
-                    p.colorAttachments[0].storeAction = .store
-                    commands.makeRenderCommandEncoder(descriptor: p)!.endEncoding()
                 }
             }.path
             let generated = try await gpu.run { commands in

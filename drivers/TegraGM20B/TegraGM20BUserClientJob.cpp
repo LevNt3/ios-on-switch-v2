@@ -38,28 +38,159 @@ IOReturn AGXDeviceUserClient::resourceSetCreate(const TegraGM20BAbiResourceSetCr
 	SwitchGpuRefusalNote why;
 	auto *uses = IONew(TegraGM20BAbiSurfaceUse, in->count);
 	auto *members = IONew(switch_gpu_set_member, in->count);
-	IOReturn result = !uses || !members ? switch_gpu_refuse(why, SwitchGpuRefusal::SetMemory,
-								kIOReturnNoMemory, in->count)
-					    : kIOReturnSuccess;
+	auto **useBackings = IONew(switch_gpu_backing *, in->count);
+	IOReturn result = !uses || !members || !useBackings
+				  ? switch_gpu_refuse(why, SwitchGpuRefusal::SetMemory,
+						      kIOReturnNoMemory, in->count)
+				  : kIOReturnSuccess;
 	if (!result && copyin(in->uses_address, uses, in->count * sizeof(*uses)))
 		result = switch_gpu_refuse(why, SwitchGpuRefusal::SetCopyIn, kIOReturnBadArgument,
 					   in->uses_address, in->count);
-	uint32_t refused = in->count;
+	uint32_t refusedAt = in->count;
+	uint32_t count = 0;
+	uint32_t retainedCount = 0;
+	uint32_t index = in->set ? in->set - 1 : 0;
+	switch_gpu_resource_set *made = nullptr;
+	switch_gpu_resource_set *target = nullptr;
+	bool reservedSlot = false;
 	if (!result) {
+		constexpr uint32_t kAccess = TegraGM20BSurfaceRead | TegraGM20BSurfaceWrite;
+		static_assert(uint32_t(TegraGM20BSurfaceRead) == SWITCH_GPU_BACKING_READ &&
+				      uint32_t(TegraGM20BSurfaceWrite) == SWITCH_GPU_BACKING_WRITE,
+			      "use access");
+		bzero(useBackings, in->count * sizeof(*useBackings));
 		IOLockLock(lock_);
-		if (submitGate_.closed() || !submitGate_.beginMutation(lock_)) {
+		if (submitGate_.closed()) {
 			result = switch_gpu_refuse(why, SwitchGpuRefusal::SetClosing,
 						   kIOReturnNotOpen);
-		} else {
-			result = attachSet(in, uses, members, out, refused, why);
-			submitGate_.endMutation(lock_);
+		}
+		for (uint32_t i = 0; !result && i < in->count; ++i) {
+			const uint32_t access = uses[i].access;
+			uint32_t reason = switch_gpu_set_record_refusal(&uses[i]);
+			const Bo *bo = nullptr;
+			if (!reason && !(bo = access & TegraGM20BSurfaceGpuAddress
+						      ? findAddress(uses[i].handle)
+						      : findBo(uses[i].handle)))
+				reason = TegraGM20BSetRefusedGone;
+			if (reason) {
+				uses[i].reserved = reason;
+				refusedAt = i;
+				result = switch_gpu_refuse(why, SwitchGpuRefusal::SetMember,
+							   kIOReturnBadArgument, i, uses[i].handle,
+							   reason);
+				break;
+			}
+			if (!bo->backing || bo->surface || bo->nativeView || bo->representation ||
+			    bo->readOnly) {
+				uses[i].access = 0;
+			} else {
+				switch_gpu_backing_retain(bo->backing);
+				useBackings[i] = bo->backing;
+				members[count++] = {bo->backing, access & kAccess, 0};
+				++retainedCount;
+			}
+		}
+		if (!result) {
+			if (in->set) {
+				target = sets_[index];
+				if (!target)
+					result = switch_gpu_refuse(why, SwitchGpuRefusal::SetSlot,
+								   kIOReturnBadArgument, in->set);
+				else
+					switch_gpu_set_retain(target);
+			} else {
+				while (index < TegraGM20BMaxResourceSets &&
+				       (sets_[index] || setSlotReserved_[index]))
+					++index;
+				if (index == TegraGM20BMaxResourceSets) {
+					result = switch_gpu_refuse(why, SwitchGpuRefusal::SetFull,
+								   kIOReturnNoResources,
+								   TegraGM20BMaxResourceSets);
+				} else {
+					const int created = switch_gpu_set_create(
+						fence_va_ + TegraGM20BSetGenerationWord + index,
+						&made);
+					if (created) {
+						result = switch_gpu_refuse(
+							why, SwitchGpuRefusal::SetMake,
+							ioreturn(created),
+							switch_gpu_refusal_errno(created));
+					} else {
+						setSlotReserved_[index] = true;
+						reservedSlot = true;
+						target = made;
+					}
+				}
+			}
 		}
 		IOLockUnlock(lock_);
 	}
-	if ((!result || refused < in->count) &&
+	uint32_t generation = 0;
+	if (!result) {
+		for (;;) {
+			switch_gpu_backing *refused = nullptr;
+			const int attached = switch_gpu_set_attach(target, members, count,
+								   &generation, &refused);
+			if (!attached)
+				break;
+			if (!refused) {
+				result = switch_gpu_refuse(
+					why, SwitchGpuRefusal::SetAttach, ioreturn(attached),
+					switch_gpu_refusal_errno(attached), count);
+				break;
+			}
+			uint32_t kept = 0;
+			for (uint32_t m = 0; m < count; ++m)
+				if (members[m].backing != refused)
+					members[kept++] = members[m];
+			if (kept == count) {
+				result = switch_gpu_refuse(
+					why, SwitchGpuRefusal::SetAttach, ioreturn(attached),
+					switch_gpu_refusal_errno(attached), count);
+				break;
+			}
+			count = kept;
+			for (uint32_t i = 0; i < in->count; ++i)
+				if (uses[i].access && useBackings[i] == refused)
+					uses[i].access = 0;
+		}
+	}
+	if (reservedSlot || (!result && target)) {
+		IOLockLock(lock_);
+		if (reservedSlot) {
+			setSlotReserved_[index] = false;
+			if (!result && !submitGate_.closed()) {
+				__atomic_store_n(&sets_[index], made, __ATOMIC_RELEASE);
+				made = nullptr;
+			} else if (!result) {
+				result = switch_gpu_refuse(why, SwitchGpuRefusal::SetClosing,
+							   kIOReturnNotOpen);
+			}
+		} else if (!result && submitGate_.closed()) {
+			result = switch_gpu_refuse(why, SwitchGpuRefusal::SetClosing,
+						   kIOReturnNotOpen);
+		}
+		if (!result)
+			bumpBoGen();
+		IOLockUnlock(lock_);
+	}
+	if (made)
+		switch_gpu_set_destroy(made);
+	else if (target && in->set)
+		switch_gpu_set_put(target);
+	if (retainedCount) {
+		for (uint32_t i = 0; i < in->count; ++i)
+			if (useBackings[i])
+				switch_gpu_backing_release(useBackings[i]);
+	}
+	if (!result)
+		*out = {index + 1, generation, kFenceToken,
+			(TegraGM20BSetGenerationWord + index) * 4};
+	if ((!result || refusedAt < in->count) &&
 	    copyout(uses, in->uses_address, in->count * sizeof(*uses)))
 		result = switch_gpu_refuse(why, SwitchGpuRefusal::SetCopyOut, kIOReturnBadArgument,
 					   in->uses_address);
+	IODelete(useBackings, switch_gpu_backing *, in->count);
 	IODelete(uses, TegraGM20BAbiSurfaceUse, in->count);
 	IODelete(members, switch_gpu_set_member, in->count);
 	if (result != kIOReturnSuccess)
@@ -67,103 +198,34 @@ IOReturn AGXDeviceUserClient::resourceSetCreate(const TegraGM20BAbiResourceSetCr
 	return result;
 }
 
-// lock_ held, every submission excluded. A member the kernel refuses comes back with access 0 in `uses`. A record
-// it cannot take at all refuses the call: `refusedAt` is its index, its reserved word the TegraGM20BSetRefused reason.
-IOReturn AGXDeviceUserClient::attachSet(const TegraGM20BAbiResourceSetCreate *in,
-					TegraGM20BAbiSurfaceUse *uses,
-					switch_gpu_set_member *members,
-					TegraGM20BAbiResourceSetCreateReply *out,
-					uint32_t &refusedAt, SwitchGpuRefusalNote &why)
-{
-	constexpr uint32_t kAccess = TegraGM20BSurfaceRead | TegraGM20BSurfaceWrite;
-	static_assert(uint32_t(TegraGM20BSurfaceRead) == SWITCH_GPU_BACKING_READ &&
-			      uint32_t(TegraGM20BSurfaceWrite) == SWITCH_GPU_BACKING_WRITE,
-		      "use access");
-	uint32_t count = 0;
-	for (uint32_t i = 0; i < in->count; ++i) {
-		const uint32_t access = uses[i].access;
-		uint32_t reason = switch_gpu_set_record_refusal(&uses[i]);
-		const Bo *bo = nullptr;
-		if (!reason &&
-		    !(bo = access & TegraGM20BSurfaceGpuAddress ? findAddress(uses[i].handle)
-								: findBo(uses[i].handle)))
-			reason = TegraGM20BSetRefusedGone;
-		if (reason) {
-			uses[i].reserved = reason;
-			refusedAt = i;
-			return switch_gpu_refuse(why, SwitchGpuRefusal::SetMember,
-						 kIOReturnBadArgument, i, uses[i].handle, reason);
-		}
-		if (!bo->backing || bo->surface || bo->nativeView || bo->representation ||
-		    bo->readOnly)
-			uses[i].access = 0;
-		else
-			members[count++] = {bo->backing, access & kAccess, 0};
-	}
-	uint32_t index = in->set ? in->set - 1 : 0;
-	if (in->set && !sets_[index])
-		return switch_gpu_refuse(why, SwitchGpuRefusal::SetSlot, kIOReturnBadArgument,
-					 in->set);
-	while (!in->set && index < TegraGM20BMaxResourceSets && sets_[index])
-		++index;
-	if (index == TegraGM20BMaxResourceSets)
-		return switch_gpu_refuse(why, SwitchGpuRefusal::SetFull, kIOReturnNoResources,
-					 TegraGM20BMaxResourceSets);
-	switch_gpu_resource_set *made = nullptr;
-	if (!sets_[index]) {
-		const int created = switch_gpu_set_create(
-			fence_va_ + TegraGM20BSetGenerationWord + index, &made);
-		if (created)
-			return switch_gpu_refuse(why, SwitchGpuRefusal::SetMake, ioreturn(created),
-						 switch_gpu_refusal_errno(created));
-	}
-	uint32_t generation = 0;
-	for (;;) {
-		switch_gpu_backing *refused = nullptr;
-		const int attached = switch_gpu_set_attach(made ? made : sets_[index], members,
-							   count, &generation, &refused);
-		if (!attached)
-			break;
-		if (!refused) {
-			switch_gpu_set_destroy(made);
-			return switch_gpu_refuse(why, SwitchGpuRefusal::SetAttach,
-						 ioreturn(attached),
-						 switch_gpu_refusal_errno(attached), count);
-		}
-		uint32_t kept = 0;
-		for (uint32_t m = 0; m < count; ++m)
-			if (members[m].backing != refused)
-				members[kept++] = members[m];
-		if (kept == count) {
-			switch_gpu_set_destroy(made);
-			return switch_gpu_refuse(why, SwitchGpuRefusal::SetAttach,
-						 ioreturn(attached),
-						 switch_gpu_refusal_errno(attached), count);
-		}
-		count = kept;
-		for (uint32_t i = 0; i < in->count; ++i) {
-			const Bo *bo = uses[i].access & TegraGM20BSurfaceGpuAddress
-					       ? findAddress(uses[i].handle)
-					       : findBo(uses[i].handle);
-			if (uses[i].access && bo && bo->backing == refused)
-				uses[i].access = 0;
-		}
-	}
-	if (made)
-		sets_[index] = made;
-	bumpBoGen();
-	*out = {index + 1, generation, kFenceToken, (TegraGM20BSetGenerationWord + index) * 4};
-	return kIOReturnSuccess;
-}
-
-// lock_ held, every submission excluded
 IOReturn AGXDeviceUserClient::resourceSetRelease(const TegraGM20BAbiResourceSetRelease *in)
 {
-	if (in->reserved || !in->set || in->set > TegraGM20BMaxResourceSets || !sets_[in->set - 1])
+	if (in->reserved || !in->set || in->set > TegraGM20BMaxResourceSets)
 		return kIOReturnBadArgument;
-	switch_gpu_set_destroy(sets_[in->set - 1]);
-	sets_[in->set - 1] = nullptr;
+	IOLockLock(lock_);
+	if (submitGate_.closed()) {
+		IOLockUnlock(lock_);
+		return kIOReturnNotOpen;
+	}
+	switch_gpu_resource_set *old = sets_[in->set - 1];
+	if (!old) {
+		IOLockUnlock(lock_);
+		return kIOReturnBadArgument;
+	}
+	__atomic_store_n(&sets_[in->set - 1], nullptr, __ATOMIC_RELEASE);
+	switch_gpu_set_detach_mirror(old);
 	bumpBoGen();
+	IOLockUnlock(lock_);
+	switch_gpu_set_retire(old);
+	if (passSubmitters(false)) {
+		switch_gpu_set_put(old);
+		return kIOReturnSuccess;
+	}
+	IOLockLock(lock_);
+	*switch_gpu_set_retired_link(old) = nullptr;
+	keepLeft({nullptr, nullptr, nullptr, old});
+	IOLockUnlock(lock_);
+	thread_call_enter(releaseCall_);
 	return kIOReturnSuccess;
 }
 
@@ -171,7 +233,7 @@ void AGXDeviceUserClient::destroySets()
 {
 	for (auto &set : sets_) {
 		switch_gpu_set_destroy(set);
-		set = nullptr;
+		__atomic_store_n(&set, nullptr, __ATOMIC_RELEASE);
 	}
 	bumpBoGen();
 }

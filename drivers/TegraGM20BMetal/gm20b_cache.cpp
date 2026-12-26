@@ -2,6 +2,7 @@
 // See gm20b_cache.h.
 #include "gm20b_cache.h"
 #include "cache_io.h"
+#include "gm20b_util.h"
 #include "../../kits/SwitchSeedPack/SwitchSeedPack.h"
 
 #include <dirent.h>
@@ -135,22 +136,13 @@ void removeStale(const std::string &parent, const std::string &ours)
 
 }  // namespace
 
-static uint64_t fnvStep(uint64_t h, const void *p, size_t n)
-{
-    const uint8_t *b = static_cast<const uint8_t *>(p);
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
-}
-
 uint64_t CacheKey::name() const
 {
     const uint64_t stackHash = Pack::fnv(&stack, sizeof stack);
-    uint64_t h = 0xcbf29ce484222325ull;
-    h = fnvStep(h, &stackHash, sizeof stackHash);
-    h = fnvStep(h, vertexAir, sizeof vertexAir);
-    h = fnvStep(h, fragmentAir, sizeof fragmentAir);
-    return fnvStep(h, key.data(), key.size());
+    uint64_t h = fnv1aVal(stackHash);
+    h = fnv1a(vertexAir, sizeof vertexAir, h);
+    h = fnv1a(fragmentAir, sizeof fragmentAir, h);
+    return fnv1a(key.data(), key.size(), h);
 }
 
 void writeEntryHead(Writer &w, const CacheKey &k, uint32_t kind)
@@ -209,6 +201,12 @@ void writeRecord(Writer &w, const RuntimeRecord *record)
     for (const RuntimeRecord::Variant &v : record->variants) {
         w.value(v.assume);
         writeProgram(w, v.program);
+        w.value(uint8_t(v.split ? kSplit : 0));
+        if (v.split) {
+            w.value(v.splitRecord);
+            writeProgram(w, v.splitPrograms[0]);
+            writeProgram(w, v.splitPrograms[1]);
+        }
     }
     w.list(record->spill);
     w.list(record->far);
@@ -245,6 +243,12 @@ bool readRecord(Reader &r, RuntimeRecord &rec, bool twinned)
         RuntimeRecord::Variant &v = rec.variants.emplace_back();
         v.assume = r.value<uint32_t>();
         v.program = readProgram(r);
+        v.split = (r.value<uint8_t>() & kSplit) != 0;
+        if (v.split) {
+            v.splitRecord = r.value<PackSplit>();
+            v.splitPrograms[0] = readProgram(r);
+            v.splitPrograms[1] = readProgram(r);
+        }
     }
     if (rec.variants.size() != variants || variants != 0u + rec.pipeline.variantCount[0] + rec.pipeline.variantCount[1])
         return false;

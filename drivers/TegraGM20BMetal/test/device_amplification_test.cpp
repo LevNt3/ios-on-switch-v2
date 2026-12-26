@@ -49,13 +49,19 @@ protected:
     gm20b::Texture target;
     gm20b::Buffer vertices;
     gm20b::Pipeline *amplified = nullptr, *counted = nullptr, *plain = nullptr, *strided = nullptr, *twinned = nullptr,
-                    *offsetting = nullptr;
+                    *offsetting = nullptr, *instanced = nullptr;
 
     void SetUp() override
     {
         gm20b::RuntimeRecord viewports = record(0xa307, 2, false, false);
         viewports.pipeline.amplificationViewportWord = 6;
         viewports.pipeline.pushMask |= 1u << 5;
+        gm20b::RuntimeRecord inst = record(0xa308, 2, true, false);
+        inst.pipeline.flags |= gm20b::PipelineAmplificationInstanced;
+        inst.pipeline.amplificationIdWord = 0;
+        inst.pipeline.amplificationLayerWord = 7;
+        inst.pipeline.amplificationViewportWord = 9;
+        inst.pipeline.pushMask = (1u << 3) | (3u << 6) | (3u << 8);
         gm20b::RuntimeRecord withTwin = record(0xa305, 0, false, true);
         gm20b::RuntimeRecord twin = record(0xa306, 0, false, false);
         twin.pipeline.pulledStride[0][0] = 1;
@@ -67,7 +73,8 @@ protected:
                                                            record(0xa303, 0, false, false),
                                                            record(0xa304, 0, false, true),
                                                            viewports,
-                                                           withTwin};
+                                                           withTwin,
+                                                           inst};
         if (GetParam()) {
             kernel_model::model = {};
             std::string err;
@@ -79,7 +86,7 @@ protected:
         }
         ASSERT_TRUE(dev.createTexture(64, 64, kRGBA8, target));
         ASSERT_TRUE(dev.createBuffer(4096, vertices));
-        gm20b::Pipeline **made[] = {&amplified, &counted, &plain, &strided, &offsetting, &twinned};
+        gm20b::Pipeline **made[] = {&amplified, &counted, &plain, &strided, &offsetting, &twinned, &instanced};
         for (size_t k = 0; k < records.size(); k++) {
             std::string why;
             *made[k] = GetParam() ? dev.pipeline(records[k].pipeline.keyHash) : dev.addRecord(records[k], false, why);
@@ -146,20 +153,12 @@ TEST_P(DeviceAmplification, EachAmplificationIsADrawOfItsOwn)
     EXPECT_EQ(one.draws, 1u);
 }
 
-// (method, value) of every method a pushed word stream writes (push.h's encodings: 1 incrementing, 3 non-incrementing,
-// 4 immediate, 5 the first word to the method and the rest to the next)
 std::vector<std::pair<uint32_t, uint32_t>> methods(const std::vector<uint32_t> &words)
 {
     std::vector<std::pair<uint32_t, uint32_t>> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, method = (h & 0x1fff) << 2;
-        if (op == 4) {
-            out.emplace_back(method, count);
-            continue;
-        }
-        for (uint32_t k = 0; k < count && i < words.size(); k++)
-            out.emplace_back(op == 1 ? method + 4 * k : op == 5 && k ? method + 4 : method, words[i++]);
-    }
+    kernel_model::forEachPushMethod(words.data(), words.size(), [&](uint32_t, uint32_t m, uint32_t v) {
+        out.emplace_back(m, v);
+    });
     return out;
 }
 
@@ -344,6 +343,108 @@ TEST_P(DeviceAmplification, AStream0BindStridePastTheFieldDrawsTheStrideTwin)
     EXPECT_EQ(drawWith(twinned, 1, {}, 16).why, "");
     EXPECT_EQ(drawWith(twinned, 1, {}, 0x1000).why, "");
     EXPECT_EQ(drawWith(twinned, 1, {}, 0x10000).draws, 1u);
+}
+
+TEST_P(DeviceAmplification, InstancedAmplificationDrawsOnceWithMultipliedInstances)
+{
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    gm20b::PassDesc pass;
+    pass.color[0].texture = &target;
+    pass.count = 1;
+    gm20b::RenderEncoder *e = cb->render(pass);
+    ASSERT_NE(e, nullptr);
+    e->setPipeline(instanced);
+    e->setBuffer(1, 1, &vertices, 0);
+    uint32_t vp[gm20b::RenderEncoder::kAmplificationMaps] = {2, 5};
+    uint32_t ly[gm20b::RenderEncoder::kAmplificationMaps] = {1, 3};
+    e->setAmplification(2, vp, ly);
+    const char *why = nullptr;
+    const size_t jobs = kernel_model::model.jobs.size();
+    ASSERT_TRUE(e->draw(kTriangle, 0, 6, 3, 4, &why)) << why;
+    e->end();
+    EXPECT_EQ(cb->draws, 1u);
+    uint32_t seqno = 0;
+    ASSERT_TRUE(cb->commit(seqno));
+    std::vector<uint32_t> words;
+    for (size_t j = jobs; j < kernel_model::model.jobs.size(); j++)
+        words.insert(words.end(), kernel_model::model.jobs[j].words.begin(), kernel_model::model.jobs[j].words.end());
+    const uint32_t amplifyCall = NVB197_CALL_MME_MACRO(SWITCH_GM20B_MACRO_AMPLIFY);
+    const uint32_t drawParamsCall = NVB197_CALL_MME_MACRO(SWITCH_GM20B_MACRO_DRAW_PARAMS);
+    std::vector<uint32_t> drawCalls, drawData;
+    std::map<uint32_t, uint32_t> rootWords;
+    uint32_t offset = 0;
+    for (const auto &[m, v] : methods(words)) {
+        EXPECT_NE(m, amplifyCall) << "instanced amplification must not call the amplify macro";
+        if (m == drawParamsCall) {
+            drawCalls.push_back(v);
+        } else if (m == drawParamsCall + 4) {
+            drawData.push_back(v);
+        } else if (m == NVB197_LOAD_CONSTANT_BUFFER_OFFSET) {
+            offset = v;
+        } else if (m >= NVB197_LOAD_CONSTANT_BUFFER(0) && m < NVB197_LOAD_CONSTANT_BUFFER(16)) {
+            rootWords[offset] = v;
+            offset += 4;
+        }
+    }
+    EXPECT_EQ(drawCalls, std::vector<uint32_t>{6});  // 3 instances * 2 amplifications
+    EXPECT_EQ(drawData, (std::vector<uint32_t>{0, 6, 4}));
+    EXPECT_EQ(rootWords[0x700 + 4 * 3], 2u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 6], 1u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 7], 3u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 8], 2u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 9], 5u);
+}
+
+TEST_P(DeviceAmplification, InstancedAmplificationIndirectUsesMacroInstancedMode)
+{
+    gm20b::Buffer args;
+    ASSERT_TRUE(dev.createBuffer(64, args));
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    gm20b::PassDesc pass;
+    pass.color[0].texture = &target;
+    pass.count = 1;
+    gm20b::RenderEncoder *e = cb->render(pass);
+    ASSERT_NE(e, nullptr);
+    e->setPipeline(instanced);
+    e->setBuffer(1, 1, &vertices, 0);
+    uint32_t vp[gm20b::RenderEncoder::kAmplificationMaps] = {4, 7};
+    uint32_t ly[gm20b::RenderEncoder::kAmplificationMaps] = {0, 1};
+    e->setAmplification(2, vp, ly);
+    const char *why = nullptr;
+    const size_t jobs = kernel_model::model.jobs.size();
+    ASSERT_TRUE(e->drawIndirect(kTriangle, &args, 0, &why)) << why;
+    e->end();
+    EXPECT_EQ(cb->draws, 1u);
+    uint32_t seqno = 0;
+    ASSERT_TRUE(cb->commit(seqno));
+    std::vector<uint32_t> words;
+    for (size_t j = jobs; j < kernel_model::model.jobs.size(); j++)
+        words.insert(words.end(), kernel_model::model.jobs[j].words.begin(), kernel_model::model.jobs[j].words.end());
+    const uint32_t scratch = NVB197_SET_MME_SHADOW_SCRATCH(0);
+    std::map<uint32_t, uint32_t> scratchWords, rootWords;
+    uint32_t offset = 0;
+    for (const auto &[m, v] : methods(words)) {
+        if (m >= scratch + 4 * SWITCH_GM20B_SCRATCH_AMP_COUNT_WORD && m < scratch + 4 * SWITCH_GM20B_SCRATCH_AMP_END) {
+            scratchWords[(m - scratch) / 4] = v;
+        } else if (m == NVB197_LOAD_CONSTANT_BUFFER_OFFSET) {
+            offset = v;
+        } else if (m >= NVB197_LOAD_CONSTANT_BUFFER(0) && m < NVB197_LOAD_CONSTANT_BUFFER(16)) {
+            rootWords[offset] = v;
+            offset += 4;
+        }
+    }
+    EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_BARRIER], uint32_t(SWITCH_GM20B_AMP_MODE_INSTANCED));
+    EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_COUNT], 2u);
+    EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_ID_WORD], 0u);
+    EXPECT_EQ(scratchWords[SWITCH_GM20B_SCRATCH_AMP_COUNT_WORD], 0x700u + 4u * 3u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 3], 2u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 6], 0u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 7], 1u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 8], 4u);
+    EXPECT_EQ(rootWords[0x700 + 4 * 9], 7u);
+    dev.destroyBuffer(args);
 }
 
 INSTANTIATE_TEST_SUITE_P(RuntimeAndPackRecords, DeviceAmplification, testing::Bool());

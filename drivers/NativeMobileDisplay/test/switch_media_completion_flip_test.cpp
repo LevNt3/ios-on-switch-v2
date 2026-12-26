@@ -16,47 +16,16 @@
 namespace media_flip_test {
 namespace {
 
-constexpr uint32_t kStartB = Display::kWinbufBBase + native_planes::kStartAddr;
-constexpr uint32_t kStartUB = Display::kWinbufBBase + native_planes::kStartAddrU;
-
-class MediaFlip : public testing::Test {
+class MediaFlip : public MediaFlipFixture {
 protected:
-    Display d;
-    uint64_t seq = 0;
-
     void SetUp() override
     {
-        gLog.clear();
-        gFenceResult = 0;
-        gFences = 0;
+        resetMediaGlobals();
     }
 
-    void frame()
-    {
-        d.model.boundary();
-        d.frameEnd();
-    }
-
-    uint32_t address(int slot, unsigned plane = 0) const
-    {
-        const Display::PlaneSet p = video(slot);
-        return d.windowAddress(p.window[0], plane);
-    }
-
-    // A set out through the gate (a new layout is never armed), its swap retired.
     void shownByGate(const Display::PlaneSet &p)
     {
-        ASSERT_TRUE(d.offer(p, ++seq));
-        ASSERT_TRUE(d.mediaFlipIdle());
-        d.complete(0);
-        d.donePass();
-        frame();
-        ASSERT_EQ(d.shown.back(), seq);
-    }
-
-    bool armed(int slot)
-    {
-        return d.offer(video(slot), ++seq) && d.mediaFlip.state() == SwitchCompletionFlip::kArmed;
+        MediaFlipFixture::shownByGate(p, true);
     }
 };
 

@@ -23,33 +23,23 @@ struct RtalPastLayersTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            let (path, slices) = try await Self.drawn(gpu)
-            let completed = !path.hasPrefix("error:")
-            metrics.set("layers", slices.map(Self.contents).joined(separator: "/"))
-            for (slice, want) in zip(slices.indices, ["p", "r"]) {
-                metrics.set("slice\(slice)_off", Self.off(slices[slice], Self.texels[want]!))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            do {
+                let (path, slices) = try await Self.drawn(gpu)
+                let completed = !path.hasPrefix("error:")
+                metrics.set("layers", slices.map(Self.contents).joined(separator: "/"))
+                for (slice, want) in zip(slices.indices, ["p", "r"]) {
+                    metrics.set("slice\(slice)_off", Self.off(slices[slice], Self.texels[want]!))
+                }
+                metrics.set("completed", completed)
+                if !completed { metrics.set("error", String(path.dropFirst("error:".count).prefix(120))) }
+                checks.append(("the command buffer completed", completed))
+                checks.append(("slice 0 keeps its bytes", Self.contents(slices[0]) == "p"))
+                checks.append(("slice 1 holds layer 0's draw", Self.contents(slices[1]) == "r"))
+            } catch {
+                checks.append(("the pass: \(GPU.describe(error))", false))
             }
-            metrics.set("completed", completed)
-            if !completed { metrics.set("error", String(path.dropFirst("error:".count).prefix(120))) }
-            checks.append(("the command buffer completed", completed))
-            checks.append(("slice 0 keeps its bytes", Self.contents(slices[0]) == "p"))
-            checks.append(("slice 1 holds layer 0's draw", Self.contents(slices[1]) == "r"))
-        } catch {
-            checks.append(("the pass: \(GPU.describe(error))", false))
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func off(_ bytes: [UInt8], _ texel: [UInt8]) -> Int {
@@ -77,14 +67,12 @@ struct RtalPastLayersTest: HWTest {
             $0.inputPrimitiveTopology = .triangle
         }
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = array
-            pass.colorAttachments[0].slice = 1
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            pass.renderTargetArrayLength = 2
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                array,
+                clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1),
+                slice: 1,
+                arrayLength: 2
+            ))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             var colours: [SIMD4<Float>] = [SIMD4(1, 0, 0, 1), SIMD4(0, 1, 0, 1)]

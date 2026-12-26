@@ -41,6 +41,7 @@ class Card:
             stage.RAW + '/pack.bin': b'raw',
         }
         self.kext = ''
+        self.pixels = ''
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -57,9 +58,10 @@ class Card:
         lines.append(PREF_LINE)
         manifest = self.runfiles / SELF
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        kext = stage.MANIFEST_KEXT + self.kext + '\n' if self.kext else ''
+        notes = stage.MANIFEST_ICON_PIXELS + self.pixels + '\n' if self.pixels else ''
+        notes += stage.MANIFEST_KEXT + self.kext + '\n' if self.kext else ''
         manifest.write_text(
-            stage.MANIFEST_HEADER + 'runfiles ' + SELF + '\n' + kext + ''.join(line + '\n' for line in lines)
+            stage.MANIFEST_HEADER + 'runfiles ' + SELF + '\n' + notes + ''.join(line + '\n' for line in lines)
         )
         return manifest
 
@@ -68,7 +70,7 @@ class Card:
         manifest_lines = self.manifest().read_text().splitlines()
         lines = [stage.MANIFEST_HEADER + 'tree']
         for line in manifest_lines[1:]:
-            if line.startswith(stage.MANIFEST_KEXT):
+            if line.startswith(stage.MANIFEST_NOTE):
                 lines.append(line)
                 continue
             kind, *fields = line.split('\t')
@@ -86,7 +88,7 @@ class Card:
 
     def sync(self) -> str:
         manifest = self.manifest()
-        return stage.sync(self.data, self.wanted(manifest), lambda _: None, stage.manifest_kext(manifest))
+        return stage.sync(self.data, self.wanted(manifest), lambda _: None, manifest)
 
     def card(self) -> dict[str, bytes]:
         top = self.data / 'ngpu/addons'
@@ -101,6 +103,28 @@ class StageTest(Card, unittest.TestCase):
         self.assertEqual(self.card(), self.files)
         self.assertEqual((self.data / stage.BUNDLE / 'TegraGM20BMetal').stat().st_mode & 0o777, 0o755)
         self.assertFalse((self.data / stage.PENDING).exists())
+
+    def test_preallocates_changed_files_in_launch_order(self):
+        order: list[str] = []
+        real_preallocate = stage._preallocate
+
+        def record(target: Path, size: int, mode: int) -> None:
+            order.append(target.relative_to(self.data).as_posix())
+            real_preallocate(target, size, mode)
+
+        with mock.patch.object(stage, '_preallocate', side_effect=record):
+            self.sync()
+        self.assertEqual(
+            order,
+            [
+                stage.BUNDLE + '/Info.plist',
+                stage.BUNDLE + '/TegraGM20BMetal',
+                stage.RAW + '/pack.bin',
+                SEED + '/index',
+                SEED + '/packs/000',
+                SEED + '/packs/001',
+            ],
+        )
 
     def test_the_folders_from_before_the_rename_go_where_the_new_ones_are_staged(self):
         for old in stage.RENAMED_FROM:
@@ -118,7 +142,7 @@ class StageTest(Card, unittest.TestCase):
         for source in (self.runfiles / '_main/out').rglob('*'):
             if source.is_file():
                 source.unlink()
-        self.assertTrue(stage.sync(self.data, self.wanted(manifest), lambda _: None).startswith('unchanged'))
+        self.assertTrue(stage.sync(self.data, self.wanted(manifest), lambda _: None, manifest).startswith('unchanged'))
 
     def test_a_change_copies_that_file_and_a_dropped_file_goes(self):
         self.sync()
@@ -150,7 +174,7 @@ class StageTest(Card, unittest.TestCase):
         self.assertEqual(stage.digest(tree), stage.digest(manifest))
         self.assertEqual({p: source.read_bytes() for p, (source, *_) in tree.items()}, self.files)
         self.assertEqual(tree_prefs, manifest_prefs)
-        self.assertEqual(stage.manifest_kext(build), self.kext)
+        self.assertEqual(stage.manifest_note(build, stage.MANIFEST_KEXT), self.kext)
 
     def test_preferences_merge_without_clobbering_existing_keys(self):
         plist = self.data / 'mobile/Library/Preferences/com.apple.backboardd.plist'
@@ -185,7 +209,48 @@ class IconCacheRecordTest(Card, unittest.TestCase):
     def record(self) -> str:
         return (self.data / 'Switch/icon-cache-gpu').read_text()
 
-    def test_a_stage_names_the_lists_digest(self):
+    def test_a_build_that_draws_the_same_icons_keeps_the_name(self):
+        self.pixels = '1'
+        self.sync()
+        first = self.record()
+        self.files[stage.BUNDLE + '/TegraGM20BMetal'] = b'a faster plugin'
+        self.files[stage.RAW + '/pack.bin'] = b'another pack'
+        self.assertTrue(self.sync().startswith('2 copied'))
+        self.assertEqual(self.record(), first)
+
+    def test_a_raised_epoch_renames_the_record_and_copies_nothing(self):
+        self.pixels = '1'
+        self.sync()
+        first = self.record()
+        self.pixels = '2'
+        self.assertTrue(self.sync().startswith('unchanged'))
+        self.assertNotEqual(self.record()[:12], first[:12])  # the kernel keys its keep on the first 12 characters
+
+    def test_the_epoch_alone_names_the_record(self):
+        self.pixels = '1'
+        self.kext = 'a' * 64
+        self.sync()
+        first = self.record()
+        self.kext = 'b' * 64
+        self.sync()
+        self.assertEqual(self.record(), first)
+        self.assertRegex(first, r'^[0-9a-f]{64}\n$')
+
+    def test_a_stage_tree_names_its_epoch(self):
+        self.pixels = '7'
+        self.sync()
+        named = self.record()
+        (self.data / 'Switch/icon-cache-gpu').unlink()
+        build = self.stage_tree()
+        with (
+            mock.patch.object(stage, '_check_volume'),
+            mock.patch.object(stage.subprocess, 'run'),
+            mock.patch.object(stage.sys, 'argv', ['stage', str(self.data), '--build', str(build)]),
+        ):
+            stage.main()
+        self.assertEqual(self.record(), named)
+
+    def test_a_manifest_from_before_the_epoch_names_the_lists_digest(self):
         self.sync()
         with gzip.open(self.data / stage.STATE, 'rt') as handle:
             first = handle.readline().strip()
@@ -201,7 +266,7 @@ class IconCacheRecordTest(Card, unittest.TestCase):
         self.assertTrue(self.sync().startswith('unchanged'))
         self.assertTrue(record.is_file())
 
-    def test_a_new_build_is_named(self):
+    def test_a_new_build_from_before_the_epoch_is_named(self):
         self.sync()
         first = self.record()
         self.files[stage.BUNDLE + '/Info.plist'] = b'another plist'
@@ -228,14 +293,9 @@ class IconCacheRecordTest(Card, unittest.TestCase):
             mock.patch.object(stage.sys, 'argv', ['stage', str(self.data), '--build', str(build)]),
         ):
             stage.main()
-        expected = stage.icon_build(stage.digest(self.wanted(self.manifest())), self.kext) + '\n'
+        whole = stage.digest(self.wanted(self.manifest()))
+        expected = stage.hashlib.sha256(f'{whole}\n{self.kext}'.encode()).hexdigest() + '\n'
         self.assertEqual(self.record(), expected)
-
-    def test_a_manifest_without_a_kext_line_names_the_list_alone(self):
-        self.sync()
-        with gzip.open(self.data / stage.STATE, 'rt') as handle:
-            self.assertEqual(self.record(), handle.readline().strip()[2:] + '\n')
-        self.assertEqual(stage.manifest_kext(self.manifest()), '')
 
     def test_a_removed_build_is_named_as_none(self):
         self.sync()

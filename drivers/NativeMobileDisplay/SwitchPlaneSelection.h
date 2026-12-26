@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 static bool planeSame(const PlaneSet &a, const PlaneSet &b)
 {
-    if (a.landscape != b.landscape)
+    if (a.landscape != b.landscape || a.uiDepth != b.uiDepth)
         return false;
     for (unsigned window = 0; window != 2; ++window) {
         const auto &first = a.window[window];
@@ -12,7 +12,12 @@ static bool planeSame(const PlaneSet &a, const PlaneSet &b)
             continue;
         const auto &x = first.image;
         const auto &y = second.image;
-        if (first.slot != second.slot || first.depth != second.depth || x.colorDepth != y.colorDepth ||
+        const bool sameCde =
+            x.cde.enabled() == y.cde.enabled() &&
+            (!x.cde.enabled() || (x.cde.control == y.cde.control && x.cde.comptagBaseLo == y.cde.comptagBaseLo &&
+                                  x.cde.comptagBaseHi == y.cde.comptagBaseHi && x.cde.zbcColor == y.cde.zbcColor &&
+                                  x.cde.surfaceOffset == y.cde.surfaceOffset && x.cde.ctbEntry == y.cde.ctbEntry));
+        if (first.slot != second.slot || first.depth != second.depth || !sameCde || x.colorDepth != y.colorDepth ||
             x.position != y.position || x.size != y.size || x.prescaled != y.prescaled || x.dda != y.dda ||
             x.hInitial != y.hInitial || x.vInitial != y.vInitial || x.lineStride != y.lineStride ||
             x.hOffset != y.hOffset || x.vOffset != y.vOffset || x.surfaceKind != y.surfaceKind ||
@@ -56,7 +61,7 @@ void planeDecide(const OriginalLegacySwapRequest *request, PlaneDecision &d)
     native_planes::Layer layers[native_planes::kLayers];
     for (unsigned i = 0; i < native_planes::kLayers; ++i) {
         PlaneLayerRecord &r = planeLayers[i];
-        OSObject *e = effective[i] && effective[i]->metaCast("IOSurface") ? effective[i] : nullptr;
+        OSObject *e = effective[i] && switch_is_iosurface(effective[i]) ? effective[i] : nullptr;
         if (updated & (1u << i)) {
             r.surface = e;
             if (e) {
@@ -102,6 +107,7 @@ void planeDecide(const OriginalLegacySwapRequest *request, PlaneDecision &d)
     PlaneSet want = {};
     switch_display::Overlay wanted[2] = {};
     const int selected[2] = {roles.plane, roles.second};
+    const uint8_t depths[2] = {roles.planeDepth, roles.secondDepth};
 
     struct BuildingSlots {
         uint64_t &slots;
@@ -133,12 +139,16 @@ void planeDecide(const OriginalLegacySwapRequest *request, PlaneDecision &d)
         }
         overlay.on = true;
         overlay.slot = slot;
-        overlay.depth = index + 1;
+        overlay.depth = depths[index];
         planeBuildingSlots |= uint64_t(1) << unsigned(slot);
     }
-    if (const int wait = planeComposeWaits(wanted, selected, width, height)) {
-        planeWaits(d, "the overlays' composite waits", wait);
-        return;
+    const bool splitAroundUi =
+        wanted[0].on && wanted[1].on && wanted[0].depth < roles.uiDepth && wanted[1].depth > roles.uiDepth;
+    if (!splitAroundUi) {
+        if (const int wait = planeComposeWaits(wanted, selected, width, height)) {
+            planeWaits(d, "the overlays' composite waits", wait);
+            return;
+        }
     }
     const switch_display::WindowState windows[2] = {planeWindowState(switch_landscape::kB),
                                                     planeWindowState(switch_landscape::kC)};
@@ -162,6 +172,18 @@ void planeDecide(const OriginalLegacySwapRequest *request, PlaneDecision &d)
             }
         }
         want.window[assignment.window[index]] = overlay;
+    }
+    if (roles.uiDepth > 0u) {
+        unsigned aboveUi = 0;
+        for (unsigned window = 0; window != 2; ++window)
+            if (want.window[window].on && want.window[window].depth < roles.uiDepth)
+                ++aboveUi;
+        want.uiDepth = static_cast<uint8_t>(aboveUi);
+        if (aboveUi == 1u) {
+            for (unsigned window = 0; window != 2; ++window)
+                if (want.window[window].on && want.window[window].depth < roles.uiDepth)
+                    want.window[window].depth = 0u;
+        }
     }
     d.planeChange = !planeSame(want, planeTarget);
     d.set = want;

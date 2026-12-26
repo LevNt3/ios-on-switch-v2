@@ -18,11 +18,7 @@ public enum BytesAddress {
         let shared = try gpu.buffer(64)
         shared.contents().storeBytes(of: colour, as: SIMD4<Float>.self)
         let ran = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             e.setRenderPipelineState(pipeline)
             var corners = GPU.fullScreen, left = colour, right = other
             e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

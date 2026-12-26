@@ -74,6 +74,23 @@ impl std::ops::Deref for NativeComputePipeline {
     }
 }
 
+struct LocalVariants<'a> {
+    compile: &'a metal2vulkan::device::Device,
+    descriptor: &'a ComputePipelineDescriptor,
+    made: std::cell::RefCell<Vec<(VariantKey, Arc<NativeComputePipeline>)>>,
+}
+
+impl KernelVariants for LocalVariants<'_> {
+    fn pipeline(&self, key: &VariantKey, budget: &Budget) -> Result<Arc<NativeComputePipeline>, String> {
+        if let Some((_, found)) = self.made.borrow().iter().find(|(k, _)| k == key) {
+            return Ok(Arc::clone(found));
+        }
+        let built = Arc::new(compiled(self.compile, self.descriptor, key, budget)?);
+        self.made.borrow_mut().push((key.clone(), Arc::clone(&built)));
+        Ok(built)
+    }
+}
+
 struct Settled {
     pipeline: NativeComputePipeline,
     plan: BindingPlan,
@@ -83,17 +100,17 @@ struct Settled {
 
 fn settle(
     compile: &metal2vulkan::device::Device,
-    descriptor: &ComputePipelineDescriptor,
     (ask, state): (&NmbDirectDispatch, &BindState),
     dispatch: &Dispatch,
     budget: &Budget,
-    artifact: Option<&dyn KernelVariants>,
+    variants: &dyn KernelVariants,
 ) -> Result<Settled, String> {
-    let pipeline = |key: &VariantKey| match artifact {
-        Some(artifact) => artifact.pipeline(key, budget).map(|p| (*p).clone()),
-        None => compiled(compile, descriptor, key, budget),
-    };
-    let base = pipeline(&VariantKey::new())?;
+    let pipeline = |key: &VariantKey| variants.pipeline(key, budget).map(|p| (*p).clone());
+    let mut base_key = VariantKey::new();
+    if ask.region_mode == 2 {
+        base_key.mask_grid = true;
+    }
+    let base = pipeline(&base_key)?;
     let access = |slot: u32| match base
         .interface
         .slots
@@ -107,7 +124,7 @@ fn settle(
     let shape = state.shape();
     let plan = base.plan(compile, &shape).map_err(e("plan"))?;
     let wanted = plan.dispatch_variant(dispatch).map_err(e("dispatch variant"))?;
-    let (pipeline, plan) = if wanted == VariantKey::new() {
+    let (pipeline, plan) = if wanted == base_key {
         (base, plan)
     } else {
         let pipeline = pipeline(&wanted)?;
@@ -160,10 +177,10 @@ pub fn compute_offline<F: DescriptorFunction>(
 
 /// The answers the runtime's compute prepare gives a state of offline functions (nmb_compute_artifact_new's metal_info,
 /// on the compile profile's native device), into `facts`: maxTotalThreadsPerThreadgroup, threadExecutionWidth,
-/// staticThreadgroupMemoryLength
+/// staticThreadgroupMemoryLength, flags (bit 0: edge_maskable)
 ///
 /// # Safety
-/// The descriptor and its function handles are live for this call; `facts` holds three words.
+/// The descriptor and its function handles are live for this call; `facts` holds four words.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nmb_offline_compute_pipeline_facts(
     descriptor: *const NmbOfflineComputePipelineDescriptor,
@@ -181,11 +198,13 @@ pub unsafe extern "C" fn nmb_offline_compute_pipeline_facts(
             &crate::compile_budget(),
         )?;
         let info = &made.metal_info;
-        // SAFETY: the caller's three words.
-        unsafe { std::slice::from_raw_parts_mut(facts, 3) }.copy_from_slice(&[
+        let flags = u32::from(info.edge_maskable && descriptor.stage_input.is_none());
+        // SAFETY: the caller's four words.
+        unsafe { std::slice::from_raw_parts_mut(facts, 4) }.copy_from_slice(&[
             info.max_total_threads_per_threadgroup,
             info.thread_execution_width,
             info.static_threadgroup_memory_length,
+            flags,
         ]);
         Ok(true)
     })
@@ -201,7 +220,16 @@ pub fn direct(
     ctx: *mut c_void,
 ) -> Result<bool, String> {
     let budget = crate::compile_budget();
-    let call = if ask.region_mode != 0 {
+    let call = if ask.region_mode == 2 {
+        Dispatch::Threads {
+            threads: [
+                ask.threads[0].saturating_mul(GRID[0]).saturating_add(1),
+                ask.threads[1].saturating_mul(GRID[1]).saturating_add(1),
+                ask.threads[2].saturating_mul(GRID[2]),
+            ],
+            threads_per_group: ask.threads,
+        }
+    } else if ask.region_mode != 0 {
         Dispatch::ThreadgroupRange {
             groups: GRID,
             first: [0; 3],
@@ -215,29 +243,32 @@ pub fn direct(
         }
     };
     let stage_in = descriptor.stage_input.is_some();
-    let plain = settle(
+    let local = LocalVariants {
         compile,
         descriptor,
+        made: std::cell::RefCell::new(Vec::new()),
+    };
+    let variants: &dyn KernelVariants = artifact.unwrap_or(&local);
+    let plain = settle(
+        compile,
         (ask, &bind_state(Run::Bytes, ask, stage_in)?),
         &call,
         &budget,
-        artifact,
+        variants,
     )?;
     let moved = settle(
         compile,
-        descriptor,
         (ask, &bind_state(Run::Moved, ask, stage_in)?),
         &call,
         &budget,
-        artifact,
+        variants,
     )?;
     let bound = settle(
         compile,
-        descriptor,
         (ask, &bind_state(Run::Bound, ask, stage_in)?),
         &call,
         &budget,
-        artifact,
+        variants,
     )?;
     // InlineBytes have no buffer hazard entries; the moved and bound plans expose those accesses.
     let [buffer_reads, buffer_writes, texture_reads, texture_writes] =

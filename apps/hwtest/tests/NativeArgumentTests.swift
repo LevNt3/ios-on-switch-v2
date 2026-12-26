@@ -143,27 +143,14 @@ struct NativeArgumentEncoderTest: NativeObjectTest {
         let pipeline = try gpu.render(fragment: "argument_textures_fragment", format: .rgba8Unorm)
         let target = try gpu.texture(.rgba8Unorm, 8, 8)
         let drawn = try await gpu.run { commands in
-            for (texture, colour) in [
-                (first, MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)),
-                (second, MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)),
-            ] {
-                let clear = MTLRenderPassDescriptor()
-                clear.colorAttachments[0].texture = texture
-                clear.colorAttachments[0].loadAction = .clear
-                clear.colorAttachments[0].clearColor = colour
-                commands.makeRenderCommandEncoder(descriptor: clear)!.endEncoding()
-            }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            let render = commands.makeRenderCommandEncoder(descriptor: pass)!
+            GPU.clear(commands, first, clear: MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1))
+            GPU.clear(commands, second, clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1))
+            let render = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             render.setRenderPipelineState(pipeline)
             render.useResource(first, usage: .read, stages: .fragment)
             render.useResource(second, usage: .read, stages: .fragment)
-            var corners = GPU.fullScreen
-            render.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
             render.setFragmentBuffer(arguments, offset: 0, index: 0)
-            render.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(render)
             render.endEncoding()
         }
         let pixels = try await gpu.read(target, bytesPerPixel: 4)
@@ -184,16 +171,11 @@ struct NativeArgumentEncoderTest: NativeObjectTest {
         let pipeline = try gpu.render(fragment: "argument_colour_fragment", format: .rgba8Unorm)
         let target = try gpu.texture(.rgba8Unorm, 8, 8)
         let drawn = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            let render = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let render = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             render.setRenderPipelineState(pipeline)
             render.useResource(colour, usage: .read, stages: .fragment)
-            var corners = GPU.fullScreen
-            render.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
             render.setFragmentBuffer(arguments, offset: 0, index: 0)
-            render.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(render)
             render.endEncoding()
         }
         let pixel = Array(try await gpu.read(target, bytesPerPixel: 4).pixel(4, 4, width: 8))

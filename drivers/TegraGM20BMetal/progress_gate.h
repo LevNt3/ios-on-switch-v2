@@ -18,7 +18,7 @@ public:
     // The worker, before it judges a head
     uint64_t visit() const
     {
-        return epoch_.load(std::memory_order_seq_cst);
+        return epoch_.load(std::memory_order_acquire);
     }
 
     // The worker, deciding to park the head it judged at `seen`: false where a completion came since (judge it again)
@@ -32,7 +32,7 @@ public:
     void idle(bool anyParked)
     {
         if (!anyParked)
-            parked_.store(false, std::memory_order_seq_cst);
+            parked_.store(false, std::memory_order_release);
     }
 
     // A completion, after its progress: whether to wake the worker

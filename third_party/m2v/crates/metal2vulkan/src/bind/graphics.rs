@@ -778,10 +778,12 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
     // in the pipeline this variant is of: the route stays that pipeline's.
     let reads_layer_offset = p.interface.push.iter().any(|pl| {
         pl.stage == Stage::Fragment
-            && pl
-                .fields
-                .iter()
-                .any(|f| f.field == PushField::AmplificationLayerOffset)
+            && pl.fields.iter().any(|f| {
+                matches!(
+                    f.field,
+                    PushField::AmplificationLayerOffset | PushField::AmplificationLayerOffsets
+                )
+            })
     });
     // A capture variant's record slots name a vertex and an instance, not a view or an
     // amplification: an amplified draw would write each record once per amplification.
@@ -792,6 +794,27 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
     if captured_positions.is_some() && shape.vertex_amplification.count > 1 {
         return Err(not_implemented(Feature::TileReach));
     }
+    let compiled_draws = p.dependencies.iter().find_map(|d| match d.fact {
+        RuntimeFact::AmplificationDraws {
+            layered,
+            viewports,
+            instanced,
+        } => Some(if instanced {
+            AmplificationDraws::instanced(layered, viewports)
+        } else {
+            AmplificationDraws::new(layered, viewports)
+        }),
+        _ => None,
+    });
+    let shadow = shadow_template(p);
+    let has_fixed_instanced_vb = p
+        .vertex_input
+        .bindings
+        .iter()
+        .any(|vb| vb.input_rate == vk::VertexInputRate::INSTANCE);
+    let can_instanced = p.graphics.storage_attachments.is_empty()
+        && shadow.is_none()
+        && !has_fixed_instanced_vb;
     let route = route(
         &shape.vertex_amplification,
         p.graphics.max_vertex_amplification_count,
@@ -809,20 +832,21 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
         Route::Draws { .. } if mesh => return Err(not_implemented(Feature::MeshShading)),
         Route::Draws { offsets, layered } => {
             let viewports = offsets.iter().any(|&[_, viewport]| viewport != 0);
+            let instanced = (shape.vertex_amplification.instanced
+                || compiled_draws.is_some_and(|d| d.instanced))
+                && can_instanced
+                && offsets.len() <= 2;
             (
                 ViewSetup::default(),
-                Some(AmplificationDraws::new(layered, viewports)),
+                Some(if instanced {
+                    AmplificationDraws::instanced(layered, viewports)
+                } else {
+                    AmplificationDraws::new(layered, viewports)
+                }),
                 offsets,
             )
         }
     };
-    // The variant the pipeline was compiled under: its vertex function states it.
-    let compiled_draws = p.dependencies.iter().find_map(|d| match d.fact {
-        RuntimeFact::AmplificationDraws { layered, viewports } => {
-            Some(AmplificationDraws::new(layered, viewports))
-        }
-        _ => None,
-    });
     // The fragment imageblock is one plane per render pass instance. What Metal gives each layer of
     // a layered pass, or each view of an amplified draw, is not read yet: such a pass is not
     // implemented.
@@ -843,7 +867,6 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
     // The shader-side stencil's shadow holds a layered pass's layers, each fragment's texel at its
     // layer (`layered_storage` below), which an amplification drawn on its own tests alike; what
     // multiview views test of each view is not modelled.
-    let shadow = shadow_template(p);
     if shadow.is_some() && as_views {
         return Err(not_implemented(Feature::StencilExport));
     }
@@ -1297,6 +1320,8 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
                 | PushField::AmplificationLayerOffset
                 | PushField::AmplificationViewportOffset
                 | PushField::AmplificationCount
+                | PushField::AmplificationLayerOffsets
+                | PushField::AmplificationViewportOffsets
                     if matches!(field.loc, PushLoc::Push { .. }) => {}
                 PushField::VertexBufferStride(layout) if stage == Stage::Vertex => {
                     match pulled_stride(layout) {
@@ -1924,10 +1949,16 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
     variant.psb_slots = psb_variant(&p.dependencies, &buffers, profile);
     variant.storage_view_slots = storage_view_variant(&p.dependencies, &buffers, profile);
     variant.cross_class = cross_variant(&p.dependencies, &p.interface.slots, shape);
-    variant.srgb_textures = srgb_variant(&p.dependencies, shape, &variant.cross_class);
+    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
+    variant.srgb_textures = srgb_variant(
+        &p.dependencies,
+        shape,
+        &variant.cross_class,
+        !variant.cubic_samplers.is_empty(),
+        profile,
+    );
     variant.ycbcr_textures = ycbcr_variant(&p.dependencies, shape, profile);
     variant.address_maps = address_map_variant(&p.dependencies, shape);
-    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
     variant.anisotropic_samplers = anisotropic_variant(&p.dependencies, shape);
     // A layout the variant newly pulls is read through a `Whole` storage slot, which declares
     // `BufferRangeLimit`: the variant's pipeline would ask for its device address when the bound
@@ -2011,6 +2042,7 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
                 || compiled_shader_stencil != shader_stencil
                 || compiled_shader_tests_unorm16 != shader_tests_unorm16,
             amplifications,
+            instanced_amplification: amplification_draws.is_some_and(|d| d.instanced),
             indirect_first_instance_missing: !profile
                 .fields()
                 .enabled
@@ -3359,6 +3391,47 @@ fn instantiate_into(
         }
     };
     let command = mesh.as_ref().map_or(command, |m| m.command);
+    let command = if t.instanced_amplification {
+        let amp_count = u32::try_from(t.amplifications.len().max(1))
+            .map_err(|_| internal("an amplification count past 2^32"))?;
+        match command {
+            vk::DrawCommand::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => vk::DrawCommand::Draw {
+                vertex_count,
+                instance_count: instance_count
+                    .checked_mul(amp_count)
+                    .ok_or_else(|| not_implemented(Feature::VertexAmplification))?,
+                first_vertex,
+                first_instance,
+            },
+            vk::DrawCommand::DrawIndexed {
+                index_type,
+                index_buffer_offset,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => vk::DrawCommand::DrawIndexed {
+                index_type,
+                index_buffer_offset,
+                index_count,
+                instance_count: instance_count
+                    .checked_mul(amp_count)
+                    .ok_or_else(|| not_implemented(Feature::VertexAmplification))?,
+                first_index,
+                vertex_offset,
+                first_instance,
+            },
+            other => other,
+        }
+    } else {
+        command
+    };
     let room = BOUND_ROOM.take();
     let bound = bind_buffers_in(
         &t.buffers,
@@ -3522,6 +3595,20 @@ fn instantiate_into(
                 | PushField::AmplificationCount => FieldBytes::of(
                     &amplification_word(f.field, 0, &t.amplifications)?.to_le_bytes(),
                 ),
+                PushField::AmplificationLayerOffsets => {
+                    let words = [
+                        t.amplifications.first().map_or(0, |o| o[0]),
+                        t.amplifications.get(1).map_or(0, |o| o[0]),
+                    ];
+                    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+                }
+                PushField::AmplificationViewportOffsets => {
+                    let words = [
+                        t.amplifications.first().map_or(0, |o| o[1]),
+                        t.amplifications.get(1).map_or(0, |o| o[1]),
+                    ];
+                    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+                }
                 PushField::BaseVertexInstance => {
                     reads_base = true;
                     base.iter().flat_map(|b| b.to_le_bytes()).collect()
@@ -3681,15 +3768,21 @@ fn instantiate_into(
     // draw's GPU-written group counts must lie within the device's limits
     // (`VUID-VkDrawMeshTasksIndirectCommandEXT-TaskEXT-07326` and its siblings), which nothing
     // bounds yet.
-    let arguments_elsewhere =
-        (reads_base || t.multiview_instance_limit.is_some() || t.indirect_first_instance_missing)
-            && matches!(
-                draw,
-                DrawCall::Indirect { .. } | DrawCall::PatchesIndirect { .. }
-            )
-            || matches!(command, vk::DrawCommand::DrawMeshTasksIndirect { .. });
+    let arguments_elsewhere = (reads_base
+        || t.multiview_instance_limit.is_some()
+        || t.indirect_first_instance_missing
+        || t.instanced_amplification)
+        && matches!(
+            draw,
+            DrawCall::Indirect { .. } | DrawCall::PatchesIndirect { .. }
+        )
+        || matches!(command, vk::DrawCommand::DrawMeshTasksIndirect { .. });
     let index_unbounded = indirect_indices_unbounded(t.robust_index_fetch, draw);
-    let amplifications = amplification_writes(t)?;
+    let amplifications = if t.instanced_amplification {
+        Vec::new()
+    } else {
+        amplification_writes(t)?
+    };
     let (mesh_dispatch, specialization) = match mesh {
         Some(m) => (m.dispatch, Some(m.specialization)),
         None => (None, None),

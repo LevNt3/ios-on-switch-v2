@@ -41,7 +41,10 @@ protected:
         switch_test_released_ports.clear();
         switch_test_rights.clear();
         switch_test_on_release = nullptr;
+        switch_test_on_send = nullptr;
         switch_test_cache_ops.clear();
+        switch_test_defer_worker = false;
+        ASSERT_TRUE(switch_nvenc_completions_start());
         setH264Submit(0, kBitsLimit);
         completions = switch_nvenc_completions_create({switch_test_send, switch_test_refer});
         ASSERT_NE(completions, nullptr);
@@ -49,7 +52,10 @@ protected:
 
     void TearDown() override
     {
+        switch_test_defer_worker = false;
+        switch_test_run_worker();
         switch_nvenc_completions_release(completions);
+        switch_nvenc_completions_stop();
         EXPECT_EQ(statusBacking.references, 1);
         EXPECT_EQ(bitsBacking.references, 1);
         for (const auto &[port, rights] : switch_test_rights)
@@ -277,5 +283,44 @@ TEST_F(SwitchNVENCCompletionsTest, JobOutlivingConnectionSendsNothingAndFreesRec
     EXPECT_EQ(switch_test_rights[kPort], 0);
     completion.done(completion.context, 99, 0);
     EXPECT_TRUE(switch_test_sent.empty());
+}
+
+TEST_F(SwitchNVENCCompletionsTest, OffloadsInvalidationAndSendUnlockedOntoWorkerAndClosesCleanly)
+{
+    ASSERT_EQ(listen(kPort), kIOReturnSuccess);
+    const auto completion = arm();
+    ASSERT_NE(completion.done, nullptr);
+    writeStatus(2, 0, 128 * 8);
+
+    bool lockWasFreeInSend = false;
+    switch_test_on_send = [&] {
+        lockWasFreeInSend = !completions->lock->locked;
+    };
+
+    switch_test_defer_worker = true;
+    completion.done(completion.context, 55, 0);
+    EXPECT_TRUE(switch_test_cache_ops.empty()) << "Host1x loop must not run dc ivac";
+    EXPECT_TRUE(switch_test_sent.empty()) << "Host1x loop must not send Mach IPC";
+    EXPECT_EQ(statusBacking.references, 2);
+    EXPECT_EQ(bitsBacking.references, 2);
+
+    int cleaned = 0;
+    switch_nvenc_completions_enqueue_cleanup(
+        [](void *a, void *b) {
+            *static_cast<int *>(a) += static_cast<int>(reinterpret_cast<uintptr_t>(b));
+        },
+        &cleaned, reinterpret_cast<void *>(uintptr_t(7)));
+    EXPECT_EQ(cleaned, 0);
+
+    switch_test_run_worker();
+    EXPECT_EQ(cleaned, 7);
+    ASSERT_EQ(switch_test_sent.size(), 1u);
+    EXPECT_TRUE(lockWasFreeInSend) << "sendAsyncResult64 must run without holding completions->lock";
+    EXPECT_FALSE(switch_test_cache_ops.empty());
+    EXPECT_EQ(statusBacking.references, 1);
+    EXPECT_EQ(bitsBacking.references, 1);
+
+    switch_nvenc_completions_close(completions);
+    EXPECT_EQ(listen(kOtherPort), kIOReturnNotOpen);
 }
 }  // namespace

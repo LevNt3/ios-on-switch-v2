@@ -56,15 +56,18 @@ TEST(SwitchEmcGovernor, WatermarksAtEachRate)
     const switch_emc_wmarks low = switch_emc_watermarks(r.khz, r.n, 0, false);
     EXPECT_TRUE(low.up_on);
     EXPECT_FALSE(low.down_on);
+    EXPECT_EQ(low.sample_ms, SWITCH_EMC_SAMPLE_MS);
     EXPECT_EQ(low.up, 204000u * 4 * 60 / 100);
 
     const switch_emc_wmarks top = switch_emc_watermarks(r.khz, r.n, 2, false);
     EXPECT_FALSE(top.up_on);
     EXPECT_TRUE(top.down_on);
-    EXPECT_EQ(top.down, 1331200u * 4 * 40 / 100);
+    EXPECT_EQ(top.sample_ms, SWITCH_EMC_TOP_SAMPLE_MS);
+    EXPECT_EQ(top.down, static_cast<uint32_t>(uint64_t{1331200} * SWITCH_EMC_TOP_SAMPLE_MS * 40 / 100));
 
     const switch_emc_wmarks mid = switch_emc_watermarks(r.khz, r.n, 1, false);
     EXPECT_TRUE(mid.up_on && mid.down_on);
+    EXPECT_EQ(mid.sample_ms, SWITCH_EMC_SAMPLE_MS);
     EXPECT_EQ(mid.down, 204000u * 4 * 40 / 100);
     EXPECT_LT(mid.down, mid.up);
 }
@@ -74,9 +77,10 @@ TEST(SwitchEmcGovernor, AStepDownLeavesTheLowerRateFortyPercentBusyAtMost)
     const Rates r = Usable(1600000);
     for (unsigned cur = 1; cur < r.n; ++cur) {
         const switch_emc_wmarks w = switch_emc_watermarks(r.khz, r.n, cur, false);
-        EXPECT_LE(uint64_t{w.down} * 100, uint64_t{r.khz[cur - 1]} * SWITCH_EMC_SAMPLE_MS * 40) << cur;
+        EXPECT_LE(uint64_t{w.down} * 100, uint64_t{r.khz[cur - 1]} * w.sample_ms * 40) << cur;
         const switch_emc_wmarks below = switch_emc_watermarks(r.khz, r.n, cur - 1, false);
-        EXPECT_LT(w.down, below.up) << "a step down must not trip the lower rate's up watermark at once";
+        EXPECT_LT(uint64_t{w.down} * below.sample_ms, uint64_t{below.up} * w.sample_ms)
+            << "a step down must not trip the lower rate's up watermark at once";
     }
 }
 
@@ -113,7 +117,50 @@ TEST(SwitchEmcGovernor, FramesAndHintsHoldTheTop)
 TEST(SwitchEmcGovernor, TheDownWindowOutlastsARefreshPeriod)
 {
     EXPECT_GE(SWITCH_EMC_SAMPLE_MS * SWITCH_EMC_DOWN_SAMPLES * 1000, 16667u);
+    EXPECT_GE(SWITCH_EMC_TOP_SAMPLE_MS * SWITCH_EMC_DOWN_SAMPLES, 300u);
+    EXPECT_GE(SWITCH_EMC_FRAME_HOLD_MS, 300u);
     EXPECT_LE(SWITCH_EMC_DOWN_SAMPLES, 8u);  // ACTMON's DOWN_WMARK_NUM is three bits
+}
+
+TEST(SwitchEmcGovernor, MarikoUnlockRequiresChipDramVoltageAndThermalSafety)
+{
+    constexpr uint32_t kB01 = 0x2120u, kT210 = 0x2110u, kLpddr4 = 1u;
+    const uint32_t with2133[] = {204000, 1331200, 1600000, 1866000, 2133000, 2400000};
+    EXPECT_EQ(switch_emc_unlock_ceiling(with2133, 6, 1600000, kB01, kLpddr4, 725, true), 2133000u);
+    EXPECT_EQ(switch_emc_unlock_ceiling(kTable, 4, 1600000, kB01, kLpddr4, 725, true), 1866000u);
+    EXPECT_EQ(switch_emc_unlock_ceiling(with2133, 6, 1600000, kT210, kLpddr4, 1050, true), 1600000u);
+    EXPECT_EQ(switch_emc_unlock_ceiling(with2133, 6, 1600000, kB01, 2u, 1050, true), 1600000u);
+    EXPECT_EQ(switch_emc_unlock_ceiling(with2133, 6, 1600000, kB01, kLpddr4, 700, true), 1600000u);
+    EXPECT_EQ(switch_emc_unlock_ceiling(with2133, 6, 1600000, kB01, kLpddr4, 1050, false), 1600000u);
+
+    uint32_t rates[SWITCH_EMC_MAX_RATES] = {};
+    const unsigned n = switch_emc_rates(with2133, 6, 2133000 + 2133, rates);
+    ASSERT_EQ(n, 5u);
+    EXPECT_EQ(switch_emc_active_count(rates, n, true), 5u);
+    EXPECT_EQ(switch_emc_active_count(rates, n, false), 3u);
+    EXPECT_EQ(rates[switch_emc_active_count(rates, n, false) - 1], 1600000u);
+
+    EXPECT_FALSE(switch_emc_thermal_safe(true, SWITCH_EMC_THERMAL_CAP_MC));
+    EXPECT_FALSE(switch_emc_thermal_safe(false, SWITCH_EMC_THERMAL_CAP_MC - 1000));
+    EXPECT_TRUE(switch_emc_thermal_safe(false, SWITCH_EMC_THERMAL_CLEAR_MC));
+
+    EXPECT_FALSE(switch_emc_battery_boost_safe(true, false, 15, 3800));
+    EXPECT_FALSE(switch_emc_battery_boost_safe(true, false, 50, 3550));
+    EXPECT_FALSE(switch_emc_battery_boost_safe(false, false, 17, 3700));
+    EXPECT_FALSE(switch_emc_battery_boost_safe(false, false, 50, 3600));
+    EXPECT_TRUE(switch_emc_battery_boost_safe(false, false, 18, 3650));
+    EXPECT_TRUE(switch_emc_battery_boost_safe(false, true, 5, 3400));
+
+    EXPECT_TRUE(switch_emc_boost_allowed(true, true, true, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(false, true, true, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(true, false, true, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(true, true, false, false));
+    EXPECT_FALSE(switch_emc_boost_allowed(true, true, true, true));
+    EXPECT_EQ(rates[switch_emc_active_count(rates, n, switch_emc_boost_allowed(true, false, true, false)) - 1],
+              1600000u);
+    EXPECT_EQ(rates[switch_emc_active_count(rates, n, switch_emc_boost_allowed(true, true, false, false)) - 1],
+              1600000u);
+    EXPECT_EQ(rates[switch_emc_active_count(rates, n, switch_emc_boost_allowed(true, true, true, true)) - 1], 1600000u);
 }
 
 }  // namespace

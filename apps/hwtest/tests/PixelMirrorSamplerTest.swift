@@ -15,9 +15,7 @@ struct PixelMirrorSamplerTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var texels: [UInt8] = []
         for i in 0 ..< 16 { texels += [UInt8(16 * i), UInt8(255 - 16 * i), UInt8(7 * i), 255] }
         let source = try gpu.texture(.rgba8Unorm, 4, 4, usage: [.shaderRead])
@@ -32,17 +30,11 @@ struct PixelMirrorSamplerTest: HWTest {
         let state = try gpu.render(fragment: "pixel_mirror_fragment", format: .rgba8Unorm)
         let target = try gpu.texture(.rgba8Unorm, 12, 12)
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(source, index: 0)
             encoder.setFragmentSamplerState(sampler, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         let bytes = try await gpu.read(target, bytesPerPixel: 4)
@@ -56,10 +48,16 @@ struct PixelMirrorSamplerTest: HWTest {
         var metrics = Metrics()
         metrics.set("path", timing.path)
         metrics.set("texels_wrong", wrong)
-        metrics.set("first", bytes[4 * (4 + 12 * 4) ..< 4 * (4 + 12 * 4) + 4].map { String($0) }.joined(separator: "/"))
+        metrics.set(
+            "first",
+            bytes[4 * (4 + 12 * 4) ..< 4 * (4 + 12 * 4) + 4].map { String($0) }.joined(separator: "/")
+        )
         var failures: [String] = []
         if timing.path != "gm20b" { failures.append("the draw went \(timing.path)") }
         if wrong != 0 { failures.append("\(wrong) of 16 texels wrong") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

@@ -33,18 +33,10 @@ protected:
         if (kernel_model::model.jobs.empty())
             return m;
         const std::vector<uint32_t> &w = kernel_model::model.jobs.back().words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4) {
-                if (subc == gm20b::SUBC_COPY)
-                    m[method] = count;
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); k++, i++)
-                if (subc == gm20b::SUBC_COPY)
-                    m[method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0)] = w[i];
-        }
+        kernel_model::forEachPushMethod(w.data(), w.size(), [&](uint32_t subc, uint32_t method, uint32_t v) {
+            if (subc == gm20b::SUBC_COPY)
+                m[method] = v;
+        });
         return m;
     }
 
@@ -53,23 +45,12 @@ protected:
     {
         constexpr uint32_t kZtA = 0x0fe0;
         uint64_t va = 0;
-        const auto &jobs = kernel_model::model.jobs;
-        for (size_t j = first; j < jobs.size(); j++) {
-            const std::vector<uint32_t> &w = jobs[j].words;
-            for (size_t i = 0; i < w.size();) {
-                const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                               method = (h & 0xfff) << 2;
-                if (op == 4)
-                    continue;
-                for (uint32_t k = 0; k < count && i < w.size(); k++, i++) {
-                    const uint32_t m = method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0);
-                    if (subc == gm20b::SUBC_3D && m == kZtA)
-                        va = (va & 0xffffffffull) | uint64_t(w[i]) << 32;
-                    else if (subc == gm20b::SUBC_3D && m == kZtA + 4)
-                        va = (va & ~0xffffffffull) | w[i];
-                }
-            }
-        }
+        kernel_model::forEachJobMethod(first, [&](uint32_t subc, uint32_t m, uint32_t v) {
+            if (subc == gm20b::SUBC_3D && m == kZtA)
+                va = (va & 0xffffffffull) | uint64_t(v) << 32;
+            else if (subc == gm20b::SUBC_3D && m == kZtA + 4)
+                va = (va & ~0xffffffffull) | v;
+        });
         return va;
     }
 

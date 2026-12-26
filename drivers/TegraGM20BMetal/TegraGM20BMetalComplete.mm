@@ -29,6 +29,15 @@ std::string constantsLast(const std::string &key)
            key.substr(constants + 2, shape - constants - 2);
 }
 
+uint32_t asyncCreationQos(qos_class_t qos)
+{
+    if (qos == QOS_CLASS_UNSPECIFIED || qos > QOS_CLASS_USER_INITIATED)
+        return uint32_t(QOS_CLASS_USER_INITIATED);
+    if (qos < QOS_CLASS_UTILITY)
+        return uint32_t(QOS_CLASS_UTILITY);
+    return uint32_t(qos);
+}
+
 }  // namespace
 
 #if SWITCH_METAL_STATS
@@ -182,8 +191,8 @@ void Completion::askVariant(Ask asked, Ready ready)
 
 void Completion::create(Ask asked, Ready ready)
 {
-    asked.qos = uint32_t(qos_class_self());
-    asked.waited = false;
+    asked.qos = asyncCreationQos(qos_class_self());
+    asked.waited = true;
     request(std::move(asked), std::make_shared<Pending>(pending_, std::move(ready), true));
 }
 
@@ -215,10 +224,12 @@ void Completion::request(Ask asked, std::shared_ptr<Pending> pending)
         // the installed seed's, this process's or the disk's answer, kept in the process table
         RuntimeRecord known;
         std::string why;
-        if (const RecordCache::Found found = compiler_->lookup(k, known, why); found != RecordCache::Found::None) {
+        bool seeded = false;
+        if (const RecordCache::Found found = compiler_->lookup(k, known, why, &seeded);
+            found != RecordCache::Found::None) {
             SWITCH_METAL_DIAGNOSTIC(logInProcessCa(a, k, found));
             if (found == RecordCache::Found::Record)
-                place(a, k, std::make_shared<const RuntimeRecord>(std::move(known)), a.qos, pending);
+                place(a, k, std::make_shared<const RuntimeRecord>(std::move(known)), a.qos, pending, !seeded);
             else
                 pending->ready(nullptr, failureOf(k, pending->creation));
             return;
@@ -237,7 +248,7 @@ void Completion::request(Ask asked, std::shared_ptr<Pending> pending)
 }
 
 void Completion::place(const Ask &a, const CacheKey &key, std::shared_ptr<const RuntimeRecord> record, uint32_t qos,
-                       std::shared_ptr<Pending> pending)
+                       std::shared_ptr<Pending> pending, bool askFull)
 {
     const CacheKey keptKey = key;
     const Ask asked = a;
@@ -249,7 +260,7 @@ void Completion::place(const Ask &a, const CacheKey &key, std::shared_ptr<const 
         std::string why;
         bool full = false;
         Pipeline *made = device_.addRecord(*record, asked.caTransform, why, &full);
-        askForms(asked, keptKey, made, *record);
+        askForms(asked, keptKey, made, *record, askFull);
         if (!made && full)
             os_log_error(gm20bLog(), "SwitchMetal: %{public}s: the state that needs %016llx fails", why.c_str(),
                          (unsigned long long)keptKey.name());
@@ -270,8 +281,9 @@ Pipeline *Completion::makeNow(Ask a, std::string &failure)
     RuntimeRecord record;
     std::string why;
     Compiler::State state = Compiler::State::Refused;
+    bool seeded = false;
     SWITCH_METAL_DIAGNOSTIC(noteObtained({"table", 0, uint32_t(qos_class_self()), 0}));
-    const RecordCache::Found found = compiler_->lookup(k, record, why);
+    const RecordCache::Found found = compiler_->lookup(k, record, why, &seeded);
     switch (found) {
     case RecordCache::Found::Record:
         SWITCH_METAL_DIAGNOSTIC(logInProcessCa(a, k, found));
@@ -301,7 +313,7 @@ Pipeline *Completion::makeNow(Ask a, std::string &failure)
     }
     bool heapFull = false;
     Pipeline *made = device_.addRecord(record, a.caTransform, why, &heapFull);
-    askForms(a, k, made, record);
+    askForms(a, k, made, record, !seeded);
     if (!made)
         failure = why.empty() ? "the state's record could not be placed" : why;
     return made;

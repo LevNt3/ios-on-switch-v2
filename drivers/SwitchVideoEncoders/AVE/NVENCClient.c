@@ -2,25 +2,16 @@
 // See NVENCClient.h.
 #include "NVENCClient.h"
 #include <IOKit/IOKitLib.h>
-#include <mach/mach.h>
 #include <os/log.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdlib.h>
-#include <string.h>
 #include "AVEEmitter.h"
 #include "NVENCListener.h"
+#include "../../../kits/SwitchMediaClient/SwitchMediaClient.h"
 #include "../../../kits/SwitchServiceWait/SwitchServiceWait.h"
 
 extern os_log_t gLog;
-
-enum {
-    kBuffers = 64,
-};
-
-typedef struct {
-    uint32_t handle;
-    uint8_t *va;
-} Mapping;
 
 typedef struct {
     uint32_t magic;
@@ -30,50 +21,21 @@ typedef struct {
 
 _Static_assert(offsetof(SubmitPacket, submit) == 8, "tunnel header must be 8 bytes");
 _Static_assert(sizeof(SubmitPacket) == 8 + sizeof(TegraNVENCSubmit), "submit packet must have no padding");
+_Static_assert(sizeof(TegraNVENCSubmit) <= SWITCH_MEDIA_TUNNEL_MAX_IN, "NVENC submit fits tunnel buffer");
+_Static_assert(offsetof(TegraNVENCInfo, abi_version) == 0, "abi_version must lead TegraNVENCInfo");
 
 struct NVENCClient {
-    io_connect_t connection;
-    uint32_t selector;
+    SwitchMediaConnection conn;
     uint32_t features;
-    Mapping mappings[kBuffers];
+    SwitchMediaMap mappings;
     NVENCListener *listener;
     SubmitPacket submitPacket;
     SubmitPacket tilePackets[AVE_TILE_SLOTS];
 };
 
-static void remember(NVENCClient *c, uint32_t handle, void *va)
-{
-    Mapping *freeSlot = NULL;
-    for (unsigned i = 0; i < kBuffers; i++) {
-        if (c->mappings[i].handle == handle) {
-            c->mappings[i].va = va;
-            return;
-        }
-        if (!freeSlot && !c->mappings[i].handle)
-            freeSlot = &c->mappings[i];
-    }
-    if (freeSlot)
-        *freeSlot = (Mapping){handle, va};
-}
-
-static void forget(NVENCClient *c, uint32_t handle)
-{
-    for (unsigned i = 0; i < kBuffers; i++)
-        if (c->mappings[i].handle == handle)
-            c->mappings[i] = (Mapping){0, NULL};
-}
-
 void *nvenc_buffer_va(const NVENCClient *c, uint32_t handle)
 {
-    for (unsigned i = 0; handle && i < kBuffers; i++)
-        if (c->mappings[i].handle == handle)
-            return c->mappings[i].va;
-    return NULL;
-}
-
-static io_service_t service(void)
-{
-    return IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("TegraNVENC"));
+    return c ? switch_media_map_lookup(&c->mappings, handle) : NULL;
 }
 
 bool nvenc_service_wait(void)
@@ -84,59 +46,36 @@ bool nvenc_service_wait(void)
 kern_return_t nvenc_tunnel(io_connect_t connection, uint32_t selector, uint32_t method, const void *in, size_t inSize,
                            void *out, size_t outSize)
 {
-    uint8_t buffer[8 + sizeof(TegraNVENCSubmit)];
-    const uint32_t header[2] = {TEGRA_NVENC_TUNNEL_MAGIC, method};
-    if (inSize > sizeof(buffer) - 8)
-        return kIOReturnBadArgument;
-    memcpy(buffer, header, 8);
-    if (inSize)
-        memcpy(buffer + 8, in, inSize);
-    size_t size = outSize;
-    return IOConnectCallStructMethod(connection, selector, buffer, 8 + inSize, out, out ? &size : NULL);
+    return switch_media_tunnel(connection, selector, TEGRA_NVENC_TUNNEL_MAGIC, method, in, inSize, out, outSize);
 }
 
-static kern_return_t call(NVENCClient *c, uint32_t selector, uint32_t method, const void *in, size_t inSize, void *out,
+static kern_return_t call(const NVENCClient *c, uint32_t method, const void *in, size_t inSize, void *out,
                           size_t outSize)
 {
-    return nvenc_tunnel(c->connection, selector, method, in, inSize, out, outSize);
+    return nvenc_tunnel(c->conn.connection, c->conn.selector, method, in, inSize, out, outSize);
 }
 
 NVENCClient *nvenc_open(int *error)
 {
-    const io_service_t s = service();
-    NVENCClient *c = s ? calloc(1, sizeof(*c)) : NULL;
-    kern_return_t kr = s ? kIOReturnNoMemory : kIOReturnNotFound;
-    if (c)
-        kr = IOServiceOpen(s, mach_task_self(), TEGRA_NVENC_OPEN_TYPE, &c->connection);
-    if (s)
-        IOObjectRelease(s);
-    if (kr == KERN_SUCCESS) {
-        // Which selectors reach the client is the sandbox's choice, the same in every connection of a process.
-        static uint32_t admitted = UINT32_MAX;
-        kr = kIOReturnNotPermitted;
-        if (admitted != UINT32_MAX) {
-            c->selector = admitted;
-            kr = KERN_SUCCESS;
-        }
-        for (uint32_t s = 0; s < 64 && kr != KERN_SUCCESS; s++) {
-            if (call(c, s, TEGRA_NVENC_TUNNEL_PROBE, NULL, 0, NULL, 0) == KERN_SUCCESS) {
-                c->selector = admitted = s;
-                kr = KERN_SUCCESS;
-            }
-        }
-    }
-    TegraNVENCInfo info;
-    if (kr == KERN_SUCCESS) {
-        kr = call(c, c->selector, TegraNVENCMethodGetInfo, NULL, 0, &info, sizeof(info));
-        if (kr == KERN_SUCCESS && info.abi_version != TEGRA_NVENC_ABI_VERSION)
-            kr = kIOReturnUnsupported;
-    }
-    if (kr != KERN_SUCCESS) {
-        if (c && c->connection)
-            IOServiceClose(c->connection);
-        free(c);
+    static _Atomic uint32_t admitted = UINT32_MAX;
+    NVENCClient *c = calloc(1, sizeof(*c));
+    if (!c) {
         if (error)
-            *error = kr;
+            *error = kIOReturnNoMemory;
+        return NULL;
+    }
+    const SwitchMediaOpenConfig cfg = {
+        .serviceName = "TegraNVENC",
+        .openType = TEGRA_NVENC_OPEN_TYPE,
+        .tunnelMagic = TEGRA_NVENC_TUNNEL_MAGIC,
+        .probeMethod = TEGRA_NVENC_TUNNEL_PROBE,
+        .getInfoMethod = TegraNVENCMethodGetInfo,
+        .abiVersion = TEGRA_NVENC_ABI_VERSION,
+        .admittedSelector = &admitted,
+    };
+    TegraNVENCInfo info;
+    if (!switch_media_open(&cfg, &c->conn, &info, sizeof(info), error)) {
+        free(c);
         return NULL;
     }
     c->features = info.features;
@@ -151,7 +90,7 @@ NVENCClient *nvenc_open(int *error)
 
 bool nvenc_info(NVENCClient *c, TegraNVENCInfo *info)
 {
-    return call(c, c->selector, TegraNVENCMethodGetInfo, NULL, 0, info, sizeof(*info)) == KERN_SUCCESS;
+    return call(c, TegraNVENCMethodGetInfo, NULL, 0, info, sizeof(*info)) == KERN_SUCCESS;
 }
 
 void nvenc_close(NVENCClient *c)
@@ -160,7 +99,7 @@ void nvenc_close(NVENCClient *c)
         return;
     nvenc_listener_stop(c->listener);
     c->listener = NULL;
-    IOServiceClose(c->connection);  // the kernel waits for this connection's jobs and frees its buffers
+    switch_media_close(&c->conn);  // the kernel waits for this connection's jobs and frees its buffers
     free(c);
 }
 
@@ -176,25 +115,19 @@ int nvenc_alloc(void *ctx, uint64_t size, uint32_t *handle, void **va)
 {
     static int allocLogged;
     NVENCClient *c = ctx;
-    const TegraNVENCBufferAlloc in = {size};
-    TegraNVENCBufferReply reply;
-    const kern_return_t kr = call(c, c->selector, TegraNVENCMethodBufferAlloc, &in, sizeof(in), &reply, sizeof(reply));
+    const kern_return_t kr = switch_media_buffer_alloc(&c->conn, &c->mappings, TEGRA_NVENC_TUNNEL_MAGIC,
+                                                       TegraNVENCMethodBufferAlloc, size, handle, va);
     if (kr) {
         logOnce(&allocLogged, "NVENC buffer alloc failed", kr, size);
         return -1;
     }
-    *handle = reply.handle;
-    *va = (void *)(uintptr_t)reply.address;
-    remember(c, reply.handle, *va);
     return 0;
 }
 
 void nvenc_free(void *ctx, uint32_t handle)
 {
     NVENCClient *c = ctx;
-    const TegraNVENCBuffer b = {handle, 0};
-    call(c, c->selector, TegraNVENCMethodBufferFree, &b, sizeof(b), NULL, 0);  // the kernel unmaps it from this task
-    forget(c, handle);
+    switch_media_buffer_free(&c->conn, &c->mappings, TEGRA_NVENC_TUNNEL_MAGIC, TegraNVENCMethodBufferFree, handle);
 }
 
 TegraNVENCSubmit *nvenc_submit_buffer(NVENCClient *c)
@@ -222,13 +155,10 @@ int nvenc_submit(void *ctx, const TegraNVENCSubmit *submit, uint32_t *fence, uin
             }
         }
     }
-    kern_return_t kr;
-    if (packet) {
-        size_t size = sizeof(reply);
-        kr = IOConnectCallStructMethod(c->connection, c->selector, packet, sizeof(*packet), &reply, &size);
-    } else {
-        kr = call(c, c->selector, TegraNVENCMethodSubmit, submit, sizeof(*submit), &reply, sizeof(reply));
-    }
+    const kern_return_t kr =
+        packet ? switch_media_call_packet(c->conn.connection, c->conn.selector, packet, sizeof(*packet), &reply,
+                                          sizeof(reply))
+               : call(c, TegraNVENCMethodSubmit, submit, sizeof(*submit), &reply, sizeof(reply));
     if (kr)
         return kr;
     *fence = reply.fence;
@@ -245,14 +175,14 @@ int nvenc_submit(void *ctx, const TegraNVENCSubmit *submit, uint32_t *fence, uin
 int nvenc_wait(void *ctx, const TegraNVENCWait *wait)
 {
     NVENCClient *c = ctx;
-    return call(c, c->selector, TegraNVENCMethodWait, wait, sizeof(*wait), NULL, 0) ? -1 : 0;
+    return call(c, TegraNVENCMethodWait, wait, sizeof(*wait), NULL, 0) ? -1 : 0;
 }
 
 bool nvenc_listen(NVENCClient *c, dispatch_queue_t queue, NVENCDone done, void *context)
 {
     if (!c || c->listener || !(c->features & TEGRA_NVENC_FEATURE_COMPLETION))
         return false;
-    c->listener = nvenc_listener_start(c->connection, c->selector, queue, done, context);
+    c->listener = nvenc_listener_start(c->conn.connection, c->conn.selector, queue, done, context);
     return c->listener != NULL;
 }
 

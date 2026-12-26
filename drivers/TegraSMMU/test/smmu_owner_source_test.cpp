@@ -11,9 +11,11 @@
 
 #include "bazel/testing/source_text.h"
 
+using switch_ios::test::Body;
 using switch_ios::test::PackagePath;
 using switch_ios::test::SourceText;
 using testing::HasSubstr;
+using testing::Not;
 
 TEST(TegraSMMUSource, OneOwnerOfTheGlobalRegisters)
 {
@@ -64,4 +66,20 @@ TEST(TegraSMMUSource, TheMcErrorInterruptStartsAheadOfItsClients)
         ASSERT_NE(at, std::string::npos) << client;
         EXPECT_LT(mc, at) << client;
     }
+}
+
+TEST(TegraSMMUSource, McLockDisablesInterruptsAndNeverFormatsInsideLock)
+{
+    const std::string smmu = SourceText("../TegraSMMU.cpp");
+    EXPECT_THAT(smmu, HasSubstr("IOSimpleLockLockDisableInterrupt(gLock)"));
+    EXPECT_THAT(smmu, HasSubstr("IOSimpleLockUnlockEnableInterrupt(gLock"));
+    const std::string attachFn = Body(smmu, "int attach(");
+    const size_t lockAttach = attachFn.find("lockMc()");
+    const size_t unlockAttach = attachFn.find("unlockMc(");
+    ASSERT_NE(lockAttach, std::string::npos);
+    ASSERT_NE(unlockAttach, std::string::npos);
+    ASSERT_LT(lockAttach, unlockAttach);
+    EXPECT_THAT(attachFn.substr(lockAttach, unlockAttach - lockAttach), Not(HasSubstr("snprintf")));
+    const std::string readyFn = Body(smmu, "bool ready()");
+    EXPECT_THAT(readyFn, HasSubstr("gMapState"));
 }

@@ -11,9 +11,9 @@ UUID, so the volume is given the one the IPSW's pins name for the cryptex it rep
 (SWITCH_*_CRYPTEX_UUID, //kernel:ipsw_volumes_header); the seal does not cover the volume superblock.
 """
 
+import concurrent.futures
 import ctypes
 import os
-import shutil
 import tempfile
 import uuid
 from collections.abc import Iterator
@@ -87,21 +87,42 @@ def _copy_kept(plan: Plan, source: Path, target: Path, log: host.Log, what: str)
 def _place(plan: Plan, source: Path, target: Path, what: str) -> None:
     """Write each translated file once at its first path, link its other paths, with the original's times."""
     placed: dict[int, Path] = {}
+    unique_jobs: list[tuple[Path, os.stat_result, dict]] = []
+    hardlinks: list[tuple[int, Path]] = []
+    for path, info in plan.replaced:
+        at = target / path.relative_to(source)
+        if info.st_ino in placed:
+            hardlinks.append((info.st_ino, at))
+            continue
+        placed[info.st_ino] = at
+        unique_jobs.append((at, info, plan.replacements[info.st_ino]))
+
+    def write_one(at: Path, info: os.stat_result, entry: dict) -> int:
+        at.unlink(missing_ok=True)
+        copied, digest = hashing.copy_and_sha256(entry['source'], at)
+        if digest != entry['sha256_out']:
+            raise delta.DeltaError(f'{entry["path"]} does not hold the translated bytes after the write')
+        os.utime(at, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+        return copied
+
     total = sum(os.path.getsize(e['source']) for e in plan.replacements.values())
-    with progress.step(f'{what}: writing the translated files', 2 * total):
-        for path, info in plan.replaced:
-            at = target / path.relative_to(source)
+    with progress.step(f'{what}: writing the translated files', total):
+        if len(unique_jobs) <= 1:
+            for at, info, entry in unique_jobs:
+                progress.advance(write_one(at, info, entry))
+        else:
+            workers = min(len(unique_jobs), os.cpu_count() or 4)
+            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                futures = [pool.submit(write_one, at, info, entry) for at, info, entry in unique_jobs]
+                try:
+                    for done in concurrent.futures.as_completed(futures):
+                        progress.advance(done.result())
+                finally:
+                    for pending in futures:
+                        pending.cancel()
+        for ino, at in hardlinks:
             at.unlink(missing_ok=True)
-            if info.st_ino in placed:
-                os.link(placed[info.st_ino], at)
-                continue
-            e = plan.replacements[info.st_ino]
-            shutil.copyfile(e['source'], at)
-            progress.advance(os.path.getsize(at))
-            if hashing.sha256_file(at, progress.advance) != e['sha256_out']:
-                raise delta.DeltaError(f'{e["path"]} does not hold the translated bytes after the write')
-            os.utime(at, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
-            placed[info.st_ino] = at
+            os.link(placed[ino], at)
 
 
 def _fill(source: str, entries: list[dict], image: Path, log: host.Log, what: str) -> dict[int, owners.Owner]:
@@ -131,16 +152,11 @@ def _fill(source: str, entries: list[dict], image: Path, log: host.Log, what: st
             return room.with_room(image, lambda _root: plan.bytes, write, log, what)
 
 
-def _tree_bytes(image: Path) -> int:
-    fd = os.open(image, os.O_RDONLY)
-    try:
-        return apfs_tree.Volume(fd).tree_bytes()
-    finally:
-        os.close(fd)
-
-
-def _give_volume_uuid(fd: int, volume_uuid: uuid.UUID, log: host.Log, what: str) -> None:
-    container = apfs.Container(fd)
+def _give_volume_uuid(
+    fd: int, volume_uuid: uuid.UUID, log: host.Log, what: str, *, container: apfs.Container | None = None
+) -> None:
+    if container is None:
+        container = apfs.Container(fd)
     found = container.volumes()
     if len(found) != 1:
         raise host.HostError(f'{what}: expected one volume, found {found}')
@@ -191,16 +207,24 @@ def _rebuild(job: Job, image: Path, log: host.Log) -> int:
     by_inode = _fill(source, entries, image, log, what)
     fd = os.open(image, os.O_RDWR)
     try:
-        log(f'{what}: {owners.apply(fd, 0, None, by_inode)} inodes given their owners')
-        _give_volume_uuid(fd, job.volume_uuid, log, what)
+        volume = apfs_tree.Volume(fd)
+        log(f'{what}: {owners.apply(fd, 0, None, by_inode, volume=volume)} inodes given their owners')
+        tree = volume.tree_bytes()
+        _give_volume_uuid(fd, job.volume_uuid, log, what, container=volume.container)
     finally:
         os.close(fd)
-    tree = _tree_bytes(image)
     room.make_room(image, lambda _root: SEAL_TREE_COPIES * tree, log, what)
     # The sealer mounts the container itself: it takes the volume's node, attached and not mounted.
     with disks.attached(image, log, raw=True) as target, progress.step(f'{what}: sealing', 100, progress.PERCENT):
         host.watch(SEALER, '-p', '/dev/' + target.volumes[0], parse=progress.sealer, log=log)
-    _check_sealed(image, by_inode, job.volume_uuid, log, what)
-    return room.fit(
-        image, job.apfs_tool, lambda clone: _check_sealed(clone, by_inode, job.volume_uuid, log, what), log, what
-    )
+    checked = False
+
+    def check_clone(clone: Path) -> None:
+        nonlocal checked
+        _check_sealed(clone, by_inode, job.volume_uuid, log, what)
+        checked = True
+
+    fitted = room.fit(image, job.apfs_tool, check_clone, log, what)
+    if not checked:
+        _check_sealed(image, by_inode, job.volume_uuid, log, what)
+    return fitted

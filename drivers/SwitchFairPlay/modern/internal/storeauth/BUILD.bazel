@@ -1,0 +1,39 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "storeauth",
+    srcs = [
+        "anisette.go",
+        "grandslam.go",
+        "grandslam_srp.go",
+        "grandslam_verification.go",
+        "http_client.go",
+        "store_amd.go",
+        "store_provisioning.go",
+    ],
+    importpath = "github.com/londek/ipadecrypt/internal/storeauth",
+    importpath_aliases = ["drivers/SwitchFairPlay/modern/internal/storeauth"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//drivers/SwitchFairPlay/modern/internal/sap/assets",
+        "//drivers/SwitchFairPlay/modern/internal/sap/machine",
+        "//drivers/SwitchFairPlay/modern/internal/store/emulator",
+        "//drivers/SwitchFairPlay/modern/internal/store/profile",
+        "@net_howett_plist//:plist",
+        "@org_golang_x_crypto//pbkdf2",
+    ],
+)
+
+go_test(
+    name = "storeauth_test",
+    srcs = [
+        "grandslam_srp_test.go",
+        "grandslam_test.go",
+        "grandslam_verification_test.go",
+    ],
+    embed = [":storeauth"],
+    deps = [
+        "@net_howett_plist//:plist",
+        "@org_golang_x_crypto//pbkdf2",
+    ],
+)

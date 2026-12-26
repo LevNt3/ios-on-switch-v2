@@ -76,17 +76,11 @@ public enum X1BlendProbes {
                 destinationLevel: 0, destinationOrigin: MTLOrigin()
             )
             blit.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentBuffer(caseBuffer, offset: 0, index: 0)
             encoder.setFragmentBuffer(halfBuffer, offset: 0, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
 

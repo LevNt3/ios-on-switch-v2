@@ -20,11 +20,6 @@ using namespace harness;
 
 constexpr MTLPixelFormat kPacked = MTLPixelFormatBGRA8Unorm;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 struct Scene {
     id<MTLDevice> device;
     id<MTLRenderPipelineState> state;

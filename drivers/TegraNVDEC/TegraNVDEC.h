@@ -37,6 +37,7 @@ typedef bool (*TegraNVDECResolve)(void *context, uint32_t handle, TegraNVDECBloc
 extern "C" {
 // NVDEC's address space (N1): its tables, the firmware and setup slots identity-mapped, the swgroups translated. 0, or
 // -1 with one line in `line`. Detach puts the swgroups back in bypass (sleep, a failed bring-up); attach undoes it.
+bool tegra_nvdec_static_alloc(size_t bytes, switch_dma_buffer *out);
 int tegra_nvdec_memory_init(const switch_dma_buffer *firmware, const switch_dma_buffer *setup, char *line, size_t size);
 int tegra_nvdec_memory_attach(char *line, size_t size);
 void tegra_nvdec_memory_detach(void);

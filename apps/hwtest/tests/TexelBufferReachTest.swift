@@ -21,9 +21,7 @@ struct TexelBufferReachTest: HWTest {
     static let marks: [(offset: Int, byte: UInt8)] = [(0, 0x5a), ((1 << 27) - 1, 0xa5), (1 << 27, 0x3c)]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: Self.selector) else {
             return .skip(GM20BFacade.missing("switchMetalTexelBuffer:format:width:", on: gpu.device))
         }
@@ -67,11 +65,6 @@ struct TexelBufferReachTest: HWTest {
         } catch {
             checks.append(("the read: \(GPU.describe(error))", false))
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(gpu, before: before, metrics: metrics, checks: checks)
     }
 }

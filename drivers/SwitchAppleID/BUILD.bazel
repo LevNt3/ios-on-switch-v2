@@ -1,0 +1,89 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:package.bzl", "ios_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+ios_binary(
+    name = "SwitchActivation",
+    srcs = ["SwitchActivation.mm"],
+    out = "build/switch-appleid/libSwitchActivation.dylib",
+    hdrs = [
+        "SwitchActivation.h",
+        "SwitchImageRebind.h",
+        "//kits/SwitchObjC:SwitchObjCABI.h",
+        "//kits/SwitchObjC:SwitchObjCHook.h",
+    ],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I.",
+        "-fobjc-arc",
+        "-lc++",
+        "-dynamiclib",
+        "-Wl,-not_for_dyld_shared_cache",
+        "-install_name",
+        "/usr/lib/libSwitchActivation.dylib",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+        "-lMobileGestalt",
+    ],
+    sign_identifier = "com.brunostjohn.switch.activation",
+)
+
+ios_binary(
+    name = "SwitchAppleID",
+    srcs = [
+        "SwitchAnisette.mm",
+        "SwitchAppleID.mm",
+        "SwitchGrandSlam.mm",
+        "SwitchITunesCloud.mm",
+        "SwitchMescal.mm",
+        "SwitchPushToken.mm",
+        "//drivers/SwitchFairPlay:SAPClient.mm",
+    ],
+    out = "build/switch-appleid/libSwitchAppleID.dylib",
+    hdrs = [
+        "AbsintheBag.h",
+        "SwitchAnisette.h",
+        "SwitchAppleID.h",
+        "SwitchGrandSlam.h",
+        "SwitchITunesCloud.h",
+        "SwitchImageRebind.h",
+        "SwitchMescal.h",
+        "SwitchPushToken.h",
+        "//drivers/SwitchFairPlay:SAPClient.h",
+        "//kits/SwitchObjC:SwitchObjCABI.h",
+        "//kits/SwitchObjC:SwitchObjCHook.h",
+    ],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I.",
+        "-fobjc-arc",
+        "-lc++",
+        "-dynamiclib",
+        "-Wl,-not_for_dyld_shared_cache",
+        "-install_name",
+        "/usr/lib/libSwitchAppleID.dylib",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Security",
+    ],
+    sign_identifier = "com.brunostjohn.switch.appleid",
+)

@@ -6,8 +6,8 @@ public enum EncodeAheadBound {
     /// Left to the commit in a shape without an event: the encoders recorded since the worker was last handed the
     /// buffer (24 tape commands, 3 passes) and the two it holds for its look-ahead
     public static let commitShare = 5.0
-    /// The encode ahead stops at an event, so a shape with one encodes exactly the encoders before it. One frame of
-    /// sixteen whose worker had not run by the commit takes the mean half an encoder under.
+    /// The encode ahead stops at an unreached wait event, so a shape with one encodes the encoders before it. One
+    /// frame of sixteen whose worker had not run by the commit takes the mean half an encoder under.
     public static let eventShortfall = 1.0
 
     /// Why the shape's encode ahead is out of bounds, nil where it is in them; `eventAfter`: the encoders before its

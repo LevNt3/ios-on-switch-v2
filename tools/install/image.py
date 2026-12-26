@@ -74,8 +74,10 @@ def resolve_inputs(args: argparse.Namespace) -> None:
                 setattr(args, name, value)
     for name in INPUTS:
         setattr(args, name, paths.located(getattr(args, name, None)) or None)
-    if args.gpu_base and os.path.isfile(args.gpu_base):
-        args.gpu_base = os.path.dirname(args.gpu_base)
+    for name in ('gpu_base', 'delta_app_cryptex', 'delta_system_cryptex'):
+        value = getattr(args, name, None)
+        if value and os.path.isfile(value):
+            setattr(args, name, os.path.dirname(value))
 
 
 def plan_lines(args: argparse.Namespace, first: str | None, name: str) -> list[str]:
@@ -222,6 +224,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--scratch', help='where the container is composed and kept (sparse; about 15 GB used)')
     parser.add_argument('--log')
     parser.add_argument('--inputs', action='append', help='a JSON file of the inputs below (//install:image_inputs)')
+    parser.add_argument(
+        '--linearize',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='linearize hot-boot files on Data and Preboot in launch order and pre-decompress small zlib decmpfs',
+    )
+    parser.add_argument(
+        '--prefetch-trace',
+        action='append',
+        default=[],
+        help='SWCHPF03 .boot-prefetch or .user-prefetch trace for --linearize (repeatable)',
+    )
     for name in INPUTS:
         parser.add_argument('--' + name.replace('_', '-'))
     args = parser.parse_args(argv)

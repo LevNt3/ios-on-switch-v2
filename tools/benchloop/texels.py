@@ -161,3 +161,9 @@ def decode(texel: bytes, fmt: str) -> Colour:
 def split(data: bytes, fmt: str) -> list[bytes]:
     size = protocol.FORMATS[fmt][1]
     return [data[i : i + size] for i in range(0, len(data), size)]
+
+
+def stored(texel: bytes, fmt: str) -> tuple[int, ...]:
+    if fmt == 'rgba16float':
+        return struct.unpack('<4H', texel)
+    return codes(texel, fmt)

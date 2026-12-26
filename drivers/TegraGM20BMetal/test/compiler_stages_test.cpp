@@ -11,6 +11,7 @@
 #include "../compiler/compiler_facts.h"
 #include "../compiler/compiler_libraries.h"
 #include "../compiler/compiler_stages.h"
+#include "TegraGM20BCompilerABI.h"
 #include "../TegraGM20BMetalOffline.h"
 #include "../gm20b_cache.h"
 #include "../pack.h"
@@ -381,7 +382,8 @@ uint32_t slotTextureWindow(const Made &made, uint8_t slot)
     EXPECT_EQ(gm20b::decodeKernelEntry(made.entry, made.key, record, refusal), gm20b::RecordCache::Found::Record)
         << refusal;
     for (uint32_t i = 0; i < record.kernel.entries; ++i)
-        if (record.kernel.entry[i].kind == gm20b::KernelTexture && record.kernel.entry[i].slot == slot)
+        if (gm20b::kernelEntryKind(record.kernel.entry[i]) == gm20b::KernelTexture &&
+            record.kernel.entry[i].slot == slot)
             return record.kernel.entry[i].window;
     return 0;
 }
@@ -512,6 +514,8 @@ TEST_F(CompilerStages, AnAmplifiedFetchStateTakesTheStorageForm)
             EXPECT_EQ(record.pipeline.storageMask, 1u) << colours << " tests=" << tests;
             EXPECT_EQ(record.pipeline.storageTests, tests) << colours;
             EXPECT_EQ(record.pipeline.amplificationMax, 2u) << colours << " tests=" << tests;
+            EXPECT_EQ(record.pipeline.flags & gm20b::PipelineAmplificationInstanced, 0u)
+                << colours << " tests=" << tests;
             EXPECT_TRUE(gm20b::layeredRecord(uint8_t(record.pipeline.arrayLengthWord)))
                 << colours << " tests=" << tests;
         }
@@ -535,6 +539,128 @@ TEST_F(CompilerStages, AMultisampledAmplifiedFetchStateReadsItsInputAttachment)
         EXPECT_TRUE(record.pipeline.flags & gm20b::PipelineFetches) << head;
         EXPECT_EQ(record.pipeline.storageMask, 0u) << head;
         EXPECT_EQ(record.pipeline.amplificationMax, 2u) << head;
+        EXPECT_EQ(record.pipeline.flags & gm20b::PipelineAmplificationInstanced, 0u) << head;
         EXPECT_TRUE(gm20b::layeredRecord(uint8_t(record.pipeline.arrayLengthWord))) << head;
     }
+}
+
+TEST_F(CompilerStages, ANonFetchingAmplifiedStateCompilesInstanced)
+{
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+    const Made made = compiler.render(state("samples=1 topo=3 ds=0/0 amp=2", "c0=70:15:0:1:0:0:1:0:0"));
+    ASSERT_EQ(made.result, TegraGM20BCompileMade) << made.why;
+    gm20b::RuntimeRecord record;
+    std::string refusal;
+    ASSERT_EQ(gm20b::decodeEntry(made.entry, made.key, record, refusal), gm20b::RecordCache::Found::Record) << refusal;
+    EXPECT_NE(record.pipeline.flags & gm20b::PipelineAmplificationInstanced, 0u);
+    EXPECT_EQ(record.pipeline.amplificationMax, 2u);
+    EXPECT_EQ(record.pipeline.amplificationIdWord, 0u);
+}
+
+TEST_F(CompilerStages, Argb8SrgbSampleAndWriteCompileDirect)
+{
+    const std::string bytes = fileBytes(library());
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+
+    const Made writeMade = compiler.compile(
+        textureKernelRequest(bytes, "stages_srgb_write", 85, MTLTextureType2D, MTLTextureUsageShaderWrite));
+    ASSERT_EQ(writeMade.result, TegraGM20BCompileMade) << writeMade.why;
+    const gm20b::FormatInfo *f85 = gm20b::formatInfo(85);
+    ASSERT_NE(f85, nullptr);
+    const uint32_t writeWindow = slotTextureWindow(writeMade, 0);
+    EXPECT_EQ(writeWindow, 0x58d24908u);
+    EXPECT_EQ(gm20b::slotView(writeWindow, f85->tic0, f85->tic0, f85->bpp, false, f85->srgb), gm20b::SlotView::View);
+
+    for (uint64_t format : {71ull, 85ull}) {
+        const Made sampleMade = compiler.compile(
+            textureKernelRequest(bytes, "stages_srgb_sample", format, MTLTextureType2D, MTLTextureUsageShaderRead));
+        ASSERT_EQ(sampleMade.result, TegraGM20BCompileMade) << format << ": " << sampleMade.why;
+    }
+
+    const Made bgra8SrgbMade = compiler.compile(
+        textureKernelRequest(bytes, "stages_srgb_sample", 81, MTLTextureType2D, MTLTextureUsageShaderRead));
+    ASSERT_EQ(bgra8SrgbMade.result, TegraGM20BCompileMade) << bgra8SrgbMade.why;
+    const gm20b::FormatInfo *f81 = gm20b::formatInfo(81);
+    ASSERT_NE(f81, nullptr);
+    const uint32_t bgra8Window = slotTextureWindow(bgra8SrgbMade, 0);
+    EXPECT_EQ(gm20b::slotView(bgra8Window, f81->tic0, f81->tic0, f81->bpp, false, f81->srgb), gm20b::SlotView::Own);
+    gm20b::ComputeRecord bgra8Rec;
+    std::string refusal;
+    ASSERT_EQ(gm20b::decodeKernelEntry(bgra8SrgbMade.entry, bgra8SrgbMade.key, bgra8Rec, refusal),
+              gm20b::RecordCache::Found::Record)
+        << refusal;
+    EXPECT_LT(bgra8Rec.code.size(), 4096u);
+}
+
+TEST_F(CompilerStages, RenderRawSrgbVariantsEmitRawUnormEntries)
+{
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+    compiler_test::Requests requests(root(), {{kLibrary, library()}});
+    for (const char *fragment : {"stages_texel_read_fragment", "stages_ms_read_fragment"}) {
+        const std::string line = state("samples=1 topo=3 ds=0/0", "c0=125:15:0:1:0:0:1:0:0", kAttributes,
+                                       " | f " + std::string(fragment) + " lib=" + std::string(kLibrary));
+        gm20b::CompileRequest baseReq;
+        std::string why;
+        ASSERT_TRUE(requests.render(line, baseReq, why)) << fragment << ": " << why;
+        const Made baseMade = compiler.compile(baseReq);
+        ASSERT_EQ(baseMade.result, TegraGM20BCompileMade) << fragment << ": " << baseMade.why;
+        gm20b::RuntimeRecord baseRec;
+        ASSERT_EQ(gm20b::decodeEntry(baseMade.entry, baseMade.key, baseRec, why), gm20b::RecordCache::Found::Record)
+            << why;
+        const gm20b::SetEntries baseEntries = gm20b::entriesOf(baseRec);
+        bool foundBaseSlot0 = false;
+        for (uint32_t i = 0; i < baseEntries.size(); i++) {
+            const gm20b::PackEntry &e = baseEntries[i];
+            if (e.kind == gm20b::EntryTexture && e.stage == 2 && e.slot == 0) {
+                foundBaseSlot0 = true;
+                EXPECT_FALSE(gm20b::entryRawUnorm(e)) << fragment;
+            }
+        }
+        EXPECT_TRUE(foundBaseSlot0) << fragment;
+
+        for (uint32_t format : {11u, 85u}) {
+            gm20b::CompileRequest variantReq;
+            ASSERT_TRUE(requests.render(line + " | cubic t0:" + std::to_string(format), variantReq, why))
+                << fragment << " f" << format << ": " << why;
+            const Made made = compiler.compile(variantReq);
+            ASSERT_EQ(made.result, TegraGM20BCompileMade) << fragment << " f" << format << ": " << made.why;
+            gm20b::RuntimeRecord rec;
+            ASSERT_EQ(gm20b::decodeEntry(made.entry, made.key, rec, why), gm20b::RecordCache::Found::Record) << why;
+            const gm20b::SetEntries entries = gm20b::entriesOf(rec);
+            bool foundRaw = false;
+            for (uint32_t i = 0; i < entries.size(); i++) {
+                const gm20b::PackEntry &e = entries[i];
+                if (e.kind == gm20b::EntryTexture && e.stage == 2 && e.slot == 0 && gm20b::entryRawUnorm(e))
+                    foundRaw = true;
+            }
+            EXPECT_TRUE(foundRaw) << fragment << " f" << format;
+        }
+    }
+}
+
+TEST_F(CompilerStages, WideIntegerShiftKernelCompilesDirect)
+{
+    const std::string bytes = fileBytes(library());
+    std::map<std::string, gm20b::AirHash> hashes;
+    gm20b::metallibAirHashes(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), hashes);
+    nmb_keep_translations(0);
+    Compiler compiler(false);
+    gm20b::CompileRequest r;
+    r.kind = gm20b::RequestKind::Kernel;
+    gm20b::RequestLibrary l;
+    l.path = kLibrary;
+    l.bytes = bytes;
+    r.libraries.push_back(l);
+    gm20b::RequestStage s;
+    s.tag = "k";
+    s.function = s.name = "stages_wide_shift";
+    r.stages.push_back(s);
+    const uint32_t threads[3] = {32, 1, 1};
+    memcpy(r.kernel.threads, threads, sizeof r.kernel.threads);
+    r.key = "kernel | " + gm20b::computeKey(hashes["stages_wide_shift"], "", 0, false, threads, "", "", "");
+    const Made made = compiler.compile(r);
+    ASSERT_EQ(made.result, TegraGM20BCompileMade) << made.why;
 }

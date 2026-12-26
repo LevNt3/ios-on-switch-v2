@@ -23,6 +23,29 @@ def sha256_file(path: str | os.PathLike, advance: Callable[[int], None] | None =
     return digest.hexdigest()
 
 
+def copy_and_sha256(
+    source: str | os.PathLike,
+    target: str | os.PathLike,
+    advance: Callable[[int], None] | None = None,
+) -> tuple[int, str]:
+    """Copy `source` to `target` in CHUNK pieces while computing SHA-256; return `(bytes_copied, hex_digest)`."""
+    digest = hashlib.sha256()
+    buffer = bytearray(CHUNK)
+    view = memoryview(buffer)
+    copied = 0
+    with open(source, 'rb', buffering=0) as src, open(target, 'wb', buffering=0) as dst:
+        while count := src.readinto(buffer):
+            chunk = view[:count]
+            digest.update(chunk)
+            written = 0
+            while written < count:
+                written += dst.write(chunk[written:])
+            copied += count
+            if advance:
+                advance(count)
+    return copied, digest.hexdigest()
+
+
 def sha256_files(paths: Sequence[str | os.PathLike]) -> list[str]:
     """Return each file's sha256 in order, hashed on every core (hashlib lets go of the GIL while it hashes)."""
     if len(paths) < 2:

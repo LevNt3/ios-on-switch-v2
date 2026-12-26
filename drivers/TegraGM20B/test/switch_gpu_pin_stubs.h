@@ -1,38 +1,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <cstdint>
-#include <cstdlib>
-#define IONew(type, count) static_cast<type *>(calloc((count), sizeof(type)))
-#define IODelete(pointer, type, count) free(pointer)
+
+#define GM20B_STUB_ALLOC 1
+#define GM20B_STUB_IOMEMORY_SIMPLE 1
+#define GM20B_STUB_IOMEMORY_PREPARED 0
+#include "gm20b_test_stubs.h"
+
 constexpr int kIOReturnSuccess = 0;
-
-struct IOMemoryDescriptor {
-	unsigned refs = 1, prepared = 0;
-	bool refuse = false;
-
-	int prepare()
-	{
-		if (refuse)
-			return -1;
-		++prepared;
-		return 0;
-	}
-
-	void complete()
-	{
-		--prepared;
-	}
-
-	void retain()
-	{
-		++refs;
-	}
-
-	void release()
-	{
-		--refs;
-	}
-};
 
 struct IOMemoryMap {
 	unsigned identity;

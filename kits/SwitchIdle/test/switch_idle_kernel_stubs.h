@@ -61,6 +61,9 @@ extern unsigned idle_test_thread_call_enters;
 
 uint64_t mach_absolute_time(void);
 cpu_data_t *getCpuDatap(void);
+cpu_data_t *cpu_datap(int cpu);
+#define SIGPnop 0x00000000U
+int cpu_signal(cpu_data_t *target, unsigned int signal, void *p0, void *p1);
 void ClearIdlePop(int);
 void switch_secondary_vectors_leave(void);
 void idle_test_wfi(void);

@@ -10,6 +10,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "SwitchVICProbeCommon.h"
 #include "TegraVICConfig.h"
 
 #define SWITCH_VIC_ODD_PROBE_MAGIC 0x564f4444u  // 'VODD'
@@ -169,12 +170,7 @@ inline bool clean(const SwitchVICOddResult &r)
 
 inline void summarise(SwitchVICOddProbeReply *reply)
 {
-    reply->cleanCases = 0;
-    for (uint32_t i = 0; i < reply->count; i++) {
-        if (clean(reply->results[i]))
-            reply->cleanCases |= 1u << i;
-    }
-    reply->controlsClean = (reply->cleanCases & ((1u << kControls) - 1)) == (1u << kControls) - 1;
+    switch_vic_probe_summarise(reply, (1u << kControls) - 1u, clean);
 }
 
 }  // namespace switch_vic_odd_probe

@@ -65,7 +65,7 @@ Submitted submitted(size_t first)
 {
     Submitted s;
     uint32_t offsets[4] = {}, line = 0;
-    auto method = [&](uint32_t sub, uint32_t m, uint32_t value) {
+    kernel_model::forEachJobMethod(first, [&](uint32_t sub, uint32_t m, uint32_t value) {
         if (sub == kCopy && m >= kOffsetIn && m <= kOffsetOutLower)
             offsets[(m - kOffsetIn) / 4] = value;
         else if (sub == kCopy && m == kLineLength)
@@ -77,20 +77,7 @@ Submitted submitted(size_t first)
         } else if (sub == kCompute && m == kSendPcasA) {
             s.order += 'L';
         }
-    };
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, sub = (h >> 13) & 7,
-                           m = (h & 0xfff) << 2;
-            if (op == 4) {  // immediate data: the value in the header's count field
-                method(sub, m, count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i)
-                method(sub, op == 1 ? m + 4 * k : op == 5 ? m + (k ? 4 : 0) : m, w[i]);
-        }
-    }
+    });
     return s;
 }
 
@@ -98,27 +85,15 @@ class FacadeKernelWindow : public ::testing::Test {
 protected:
     static void SetUpTestSuite()
     {
-        const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+        const uint32_t maxThreads = defaultMaxThreads();
         gDevice =
             open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {noResidualRecord(maxThreads), textureRecord(maxThreads)},
                            {kernelFacts(0, maxThreads), kernelFacts(1, maxThreads)}));
         ASSERT_TRUE(gDevice != nil);
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-        d.computeFunction = [library newFunctionWithName:@(kernelName(0).c_str())];
-        gState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gState != nil) << (error.description.UTF8String ?: "");
-        d.computeFunction = [library newFunctionWithName:@(kernelName(1).c_str())];
-        gTextureState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gTextureState != nil) << (error.description.UTF8String ?: "");
+        id<MTLComputePipelineState> states[2] = {};
+        openKernelStates(gDevice, states, 2);
+        gState = states[0];
+        gTextureState = states[1];
     }
 
     // One command buffer of a dispatch per offset, each binding `buffer` at slot 0 there, in one encoder

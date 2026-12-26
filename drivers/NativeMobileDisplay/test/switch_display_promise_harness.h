@@ -9,7 +9,6 @@
 #include <cstring>
 #include <deque>
 #include <functional>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,6 +22,8 @@
 #include "../../TegraHost1x/SwitchHost1xFence.h"
 #include "../../TegraVIC/SwitchNativeScanout.h"
 #include "../SwitchCompletionFlip.h"
+#include "../SwitchSwapStage.h"
+#include "display_window_a_base.h"
 
 struct switch_gpu_backing {
     unsigned refs = 1, holds = 0;
@@ -40,14 +41,23 @@ constexpr bool logged(uint32_t nth)
 
 namespace display_promise_test {
 
-constexpr uint32_t kPromiseOffset = 2052, kPromiseOwner = 7;
+using display_test::panic;
+using display_test::switch_interrupt_describe;
+using IOInterruptEventSource = display_test::InterruptEventStub;
+using IOMemoryMap = display_test::MemoryMapStub;
+using IOTimerEventSource = display_test::TimerEventStub;
+using IOWorkLoop = display_test::WorkLoopStub;
+using DcModel = display_test::DcWindowAModel;
+using Words = display_test::DcWords<DcModel>;
+constexpr uint32_t kPromiseOffset = 2052, kPromiseOwner = 7, kIOTimeOptionsWithLeeway = 0x00000020u;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnAborted = -14;
+
+struct OSObject {};
 
 struct OriginalLegacySwapRequest {
     uint32_t swap = 0;
     uint64_t seq = 0;
 };
-
-constexpr IOReturn kIOReturnSuccess = 0, kIOReturnAborted = -14;
 
 inline uint64_t gNowNs = 1000000000ULL;
 inline std::vector<std::string> gLog;
@@ -60,24 +70,12 @@ inline struct PanicRestore {
     bool armed = false, panicking = false;
 } gPanicRestore;
 
-[[noreturn]] __attribute__((format(printf, 1, 2))) inline void panic(const char *format, ...)
-{
-    char text[512];
-    va_list ap;
-    va_start(ap, format);
-    vsnprintf(text, sizeof(text), format, ap);
-    va_end(ap);
-    throw std::runtime_error(text);
-}
-
 __attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
 {
-    char text[512];
     va_list ap;
     va_start(ap, format);
-    vsnprintf(text, sizeof(text), format, ap);
+    display_test::logAppend(gLog, format, ap);
     va_end(ap);
-    gLog.emplace_back(text);
 }
 
 inline uint64_t mach_absolute_time()
@@ -85,179 +83,15 @@ inline uint64_t mach_absolute_time()
     return gNowNs;
 }
 
-inline void switch_interrupt_describe(uint32_t, char *text, size_t size)
-{
-    snprintf(text, size, "GIC");
-}
-
-struct OSObject {};
-
-struct IOInterruptEventSource {
-    unsigned signals = 0;
-
-    void interruptOccurred(void *, void *, int)
-    {
-        ++signals;
-    }
-};
-
-struct IOTimerEventSource {
-    unsigned arms = 0, cancels = 0;
-
-    void setTimeoutMS(unsigned)
-    {
-        ++arms;
-    }
-
-    void cancelTimeout()
-    {
-        ++cancels;
-    }
-};
-
-struct IOWorkLoop {
-    template <class Action, class Owner> IOReturn runAction(Action action, Owner *owner, void *a0)
-    {
-        return action(owner, a0, nullptr, nullptr, nullptr);
-    }
-};
-
-struct IOMemoryMap {
-    uint64_t physical = 0;
-
-    uint64_t getPhysicalAddress() const
-    {
-        return physical;
-    }
-};
-
-struct DcModel {
-    static constexpr uint32_t kIntStatus = 0x037, kStateAccess = 0x040, kStateControl = 0x041, kHeader = 0x042,
-                              kWindowASelect = 1u << 4, kActReqs = 3u, kWinAUpdate = 1u << 9, kWinAActReq = 1u << 1;
-    std::map<uint32_t, uint32_t> general, assembly, armed, active;
-    uint32_t requested = 0;
-    std::vector<uint32_t> written;
-
-    static int aperture(uint32_t word)
-    {
-        if (word >= 0xb80 && word <= 0xb99)
-            return static_cast<int>(0x700 + (word - 0xb80));
-        if (word >= 0xbc0 && word <= 0xbf9)
-            return static_cast<int>(0x800 + (word - 0xbc0));
-        return -1;
-    }
-
-    static bool windowWord(uint32_t word)
-    {
-        return word >= 0x700 && word <= 0x839;
-    }
-
-    void write(uint32_t word, uint32_t value)
-    {
-        written.push_back(word);
-        if (word == kIntStatus) {
-            general[word] &= ~value;
-            return;
-        }
-        if (const int a = aperture(word); a >= 0) {
-            assembly[static_cast<uint32_t>(a)] = value;
-        } else if (windowWord(word)) {
-            assembly[word] = value;
-        } else if (word == kStateControl) {
-            if (value & kWinAUpdate)
-                armed = assembly;
-            requested |= value & kActReqs;
-        } else {
-            general[word] = value;
-        }
-    }
-
-    uint32_t read(uint32_t word)
-    {
-        if (word == kStateControl)
-            return requested;
-        if (const int a = aperture(word); a >= 0)
-            return assembly[static_cast<uint32_t>(a)];
-        if (windowWord(word))
-            return (general[kStateAccess] & 1u) ? active[word] : assembly[word];
-        return general[word];
-    }
-
-    void boundary()
-    {
-        if (requested & kWinAActReq)
-            active = armed;
-        requested = 0;
-    }
-};
-
-struct Words {
-    DcModel *dc = nullptr;
-
-    struct Ref {
-        DcModel *dc;
-        uint32_t word;
-
-        operator uint32_t() const
-        {
-            return dc->read(word);
-        }
-
-        Ref &operator=(uint32_t value)
-        {
-            dc->write(word, value);
-            return *this;
-        }
-
-        Ref &operator=(const Ref &other)
-        {
-            return *this = static_cast<uint32_t>(other);
-        }
-    };
-
-    Ref operator[](uint32_t word) const
-    {
-        return {dc, word};
-    }
-};
-
-struct Display : OSObject {
-    static constexpr int kNoBuffer = TegraScanoutRing::kNone, kSlot0 = TegraScanoutRing::kMaxBuffers;
+struct Display : OSObject, display_test::WindowADisplayBase<Display> {
     static constexpr unsigned kSlots = TegraScanoutRing::kMaxEntries - TegraScanoutRing::kMaxBuffers;
-    static constexpr const char *kBlockScanName = "row scan";
-    static constexpr uint32_t kDcIntStatus = 0x037, kDcIntMask = 0x038, kDcIntEnable = 0x039, kDcStateAccess = 0x040,
-                              kDcStateControl = 0x041, kDcWindowHeader = 0x042, kDcRegActControl = 0x043;
-    static constexpr uint32_t kWinOptions = 0x700, kWinLineStride = 0x70a, kWinbufStartAddr = 0x800,
-                              kWinbufHOffset = 0x806, kWinbufUnderflow = 0x80a, kWinbufSurfaceKind = 0x80b,
-                              kWinABase = 0xb80;
-    static constexpr uint32_t kReadMuxActive = 1, kWriteMuxActive = 4, kWindowASelect = 1u << 4,
-                              kWinAActHcntrSel = 1u << 2;
-    static constexpr uint32_t kGeneralActReq = 1, kWinAActReq = 2, kGeneralUpdate = 1u << 8, kWinAUpdate = 1u << 9;
-    static constexpr uint32_t kWinAUnderflowInt = 1u << 8, kFrameEndInt = 1u << 1, kBlockScan = 0;
-    static constexpr uint32_t kBlockSurfaceKind = 0x42, kBlockLineStride = 0x1800, kBlockHOffset = 0;
-    static constexpr unsigned kLatchFrames = 4, kDirectUnderflowFrames = 3, kUnderflowFrames = 30;
     static constexpr unsigned kFlipDeadlineMS = 100, kGpuCopyDeadlineMS = 10000;
-    static constexpr uint64_t kProbeSlot = 0x10000000, kSlotSpan = 0x1000000, kBootFramebuffer = 0xc0000000;
-    static constexpr uint32_t kDisplayAInterrupt = 105;
     static constexpr size_t swapId = offsetof(OriginalLegacySwapRequest, swap);
 
     struct Plane {
         uint64_t seq = 0;
         bool fenced = false;
     };
-
-    struct Mark {
-        uint64_t ready = 0;
-    };
-
-    struct Probe {
-        bool onIova = false;
-
-        bool active() const
-        {
-            return false;
-        }
-    } probe;
 
     struct DirectSlot {
         SwitchNativeScanout *read = nullptr;
@@ -271,51 +105,21 @@ struct Display : OSObject {
         }
     } planeLatch;
 
-    DcModel model;
-    Words dc{&model};
-    TegraScanoutRing ring;
     DirectSlot slots[kSlots]{};
     SwitchNativeScanout reads[kSlots]{};
-    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{};
-    std::array<bool, TegraScanoutRing::kMaxEntries> entryPlaneSet{};
     std::array<Plane, TegraScanoutRing::kMaxEntries> entryPlane{};
-    std::array<Mark, TegraScanoutRing::kMaxEntries> marks{};
     Plane planeNext{}, planeTarget{};
-    bool planeNextSet = false, rotated = true, rotationLatched = true, rotationAnnounced = true, doubleBuffer = true;
-    bool directAttached = true, directOn = true, stats = false, probeUnderflow = false, probeRequest = false;
-    bool hwSuspended = false, gpuDonePending = false, gpuScanout = false, transferred = false, latchRetire = true;
-    bool copying = false, scanoutStopped = false, settleArmed = false, planesOn = false;
-    int gpuStatus = 0, gpuDirect = kNoBuffer, probeSurface = 0;
-    uint32_t pitchActControl = 0, pitchOptions = 0x40000000, stDirect = 0, underflowCounts[3] = {};
-    unsigned underflowRun = 0, donePasses = 0, observed = 0, unshownRetired = 0;
-    uint64_t frameEnds = 10, feStamp = 0, rotationRequested = 0, flipRequested = 0, nextSwap = 40;
-    uint64_t stReplaced = 0, stUnderflows = 0, gpuDoneAt = 0, gpuSequence = 0, gpuLength = 0;
+    uint32_t stDirect = 0;
+    unsigned observed = 0, unshownRetired = 0;
+    uint64_t gpuLength = 0;
     const OriginalLegacySwapRequest *flipRequest = nullptr, *gpuRequest = nullptr;
     std::deque<OriginalLegacySwapRequest> swaps;
     std::vector<uint32_t> shownSwaps, unshownSwaps;
     std::vector<int> shownEntries;
-    IOInterruptEventSource gpuDoneStore;
-    IOInterruptEventSource *gpuDoneSource = &gpuDoneStore;
-    IOTimerEventSource flipTimerStore;
-    IOTimerEventSource *flipTimer = &flipTimerStore;
-    IOWorkLoop loop;
-    IOMemoryMap bootMap{kBootFramebuffer};
-    IOMemoryMap *bootMapping = &bootMap;
-    uint64_t scanAddresses[TegraScanoutRing::kMaxBuffers] = {kBootFramebuffer, kBootFramebuffer + 0x1000000,
-                                                             kBootFramebuffer + 0x2000000};
 
     Display()
     {
-        completionFlip = {};
-        completionFlipOwner = nullptr;
-        flipDeadlineArmed = offerAged = false;
-        flipDeadlineFrames = gpuOfferDeadline = 0;
-        completionPassFolds = kickWaiting = false;
-        completionUnverified = {kNoBuffer, 0};
-        ring.reset(3);
-        model.general[DcModel::kHeader] = kWindowASelect;
-        model.assembly[kWinbufStartAddr] = surfaceAddress(0);
-        model.armed = model.active = model.assembly;
+        resetCompletionState(*this);
         for (unsigned k = 0; k < kSlots; ++k)
             slots[k].read = &reads[k];
     }
@@ -328,32 +132,11 @@ struct Display : OSObject {
         hOffset = 0;
     }
 
-    bool sameLayout(int a, int b) const
-    {
-        uint32_t ka = 0, sa = 0, ha = 0, kb = 0, sb = 0, hb = 0;
-        layoutOf(a, ka, sa, ha);
-        layoutOf(b, kb, sb, hb);
-        return ka == kb && sa == sb && ha == hb;
-    }
-
 #include "../SwitchScanoutAddress.h"
 
-    int surfaceIndex(uint32_t address) const
+    void recordShownEntry(int entry)
     {
-        for (int i = 0; i < static_cast<int>(TegraScanoutRing::kMaxEntries); ++i)
-            if (surfaceAddress(i) == address)
-                return i;
-        return kNoBuffer;
-    }
-
-    int activeEntry()
-    {
-        return surfaceIndex(model.active[kWinbufStartAddr]);
-    }
-
-    uint32_t expectedStart() const
-    {
-        return surfaceAddress(ring.pending != kNoBuffer ? ring.pending : ring.front);
+        shownEntries.push_back(entry);
     }
 
     uint64_t seqOf(const OriginalLegacySwapRequest *request) const
@@ -374,7 +157,7 @@ struct Display : OSObject {
         return nullptr;
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *request, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *request, bool, uint64_t = 0)
     {
         if (request != pendingSwapRequest())
             throw std::runtime_error("out-of-order retirement");
@@ -428,14 +211,19 @@ struct Display : OSObject {
         return p.fenced;
     }
 
-    IOWorkLoop *getWorkLoop()
-    {
-        return &loop;
-    }
-
     uint64_t gpuDeadlineTicks() const
     {
         return static_cast<uint64_t>(kGpuCopyDeadlineMS) * 1000000ULL;
+    }
+
+    uint64_t flipDeadlineTicks() const
+    {
+        return static_cast<uint64_t>(kFlipDeadlineMS) * 1000000ULL;
+    }
+
+    uint64_t flipDeadlineLeewayTicks() const
+    {
+        return static_cast<uint64_t>(kFlipDeadlineLeewayMS) * 1000000ULL;
     }
 
     [[noreturn]] void gpuDeadlineCheck()
@@ -443,30 +231,7 @@ struct Display : OSObject {
         panic("SwitchDisplay: GPU present not completed in %u ms", kGpuCopyDeadlineMS);
     }
 
-    void checkPitchWindow()
-    {}
-
-    void chainPanicHook()
-    {}
-
-    void scanoutMemoryBarrier()
-    {}
-
     void planeStage(const Plane &, uint32_t &, uint32_t &)
-    {}
-
-    uint32_t windowActive(uint32_t word)
-    {
-        return model.active[word];
-    }
-
-    void stopConsoleTape()
-    {}
-
-    void releaseIdleDirectReads()
-    {}
-
-    void notePresent(uint64_t, uint64_t, const Mark &)
     {}
 
     void settleStopped()
@@ -475,142 +240,6 @@ struct Display : OSObject {
     static bool frameEndPending(uint32_t)
     {
         return false;
-    }
-
-    static bool flipInterruptsOff()
-    {
-        return true;
-    }
-
-    static void flipInterruptsOn(bool)
-    {}
-
-    static void notePass()
-    {}
-
-    static bool planeRecoveryWaits()
-    {
-        return false;
-    }
-
-    static bool mediaFlipIdle()
-    {
-        return true;
-    }
-
-    void writeMediaFlip(int)
-    {}
-
-    void takeMediaFlip()
-    {}
-
-    void mediaFlipFromGate()
-    {}
-
-    static void mediaFlipTotalsRegister()
-    {}
-
-    static int mediaFlipVerdict(int status)
-    {
-        return status;
-    }
-
-    static bool columnScanBusy()
-    {
-        return false;
-    }
-
-    static bool windowProbeBusy()
-    {
-        return false;
-    }
-
-    static bool host1xFlipBusy()
-    {
-        return false;
-    }
-
-    static bool dcChannelProbed()
-    {
-        return false;
-    }
-
-    bool landscapeOn() const
-    {
-        return false;
-    }
-
-    bool landscapeHoldsKicks() const
-    {
-        return false;
-    }
-
-    Words::Ref uiWord(uint32_t index)
-    {
-        return dc[index];
-    }
-
-    uint32_t uiActive(uint32_t index)
-    {
-        return windowActive(index);
-    }
-
-    uint32_t uiUpdate() const
-    {
-        return kWinAUpdate;
-    }
-
-    uint32_t uiRequest() const
-    {
-        return kWinAActReq;
-    }
-
-    uint32_t uiUnderflow() const
-    {
-        return kWinAUnderflowInt;
-    }
-
-    char uiName() const
-    {
-        return 'A';
-    }
-
-    void landscapeRunUnderflow(uint32_t)
-    {}
-
-    void noteLatchedUnderflow(uint32_t)
-    {}
-
-    void applyUiMemoryPlan()
-    {}
-
-    void flipLatched()
-    {
-        if (const int held = ring.flipHeld(); held != kNoBuffer)
-            writeFlip(held);
-    }
-
-    void checkFlip(bool atFrameEnd)
-    {
-        const auto [control, start] = latchState();
-        const int asked = ring.pending, replaced = ring.superseded;
-        switch (ring.latch(surfaceIndex(start), (control & (kGeneralActReq | kWinAActReq)) != 0u)) {
-        case TegraScanoutRing::kWaiting:
-            if (atFrameEnd && frameEnds - flipRequested >= kLatchFrames)
-                throw std::runtime_error("window A never latched the flip");
-            return;
-        case TegraScanoutRing::kInconsistent:
-            throw std::runtime_error("window A scans what the ring cannot explain");
-        case TegraScanoutRing::kTaken:
-            shownEntries.push_back(asked);
-            retireThrough(entrySeq[asked], feStamp);
-            break;
-        case TegraScanoutRing::kTakenReplaced:
-            shownEntries.push_back(replaced);
-            retireThrough(entrySeq[replaced], feStamp);
-            break;
-        }
-        flipLatched();
     }
 
     void finishGpuSwap(int status)
@@ -710,14 +339,6 @@ struct Display : OSObject {
             gGpuCallout(gGpuContext, 0);
     }
 
-    void donePass()
-    {
-        if (gpuDoneStore.signals == donePasses)
-            return;
-        donePasses = gpuDoneStore.signals;
-        gpuDoneFired<Display *>(this, &gpuDoneStore, 0);
-    }
-
     void boundaryAndTick()
     {
         model.boundary();
@@ -794,6 +415,11 @@ extern "C" inline int switch_host1x_filter_wait(uint32_t, uint32_t, void (*)(voi
                                                 switch_host1x_filter_handle *)
 {
     return -1;
+}
+
+extern "C" inline bool switch_host1x_filter_cancel(switch_host1x_filter_handle)
+{
+    return false;
 }
 
 extern "C" inline int switch_gpu_backing_token_filter_status(const switch_gpu_backing_token *)

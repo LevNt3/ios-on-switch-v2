@@ -71,6 +71,9 @@ uint32_t tgm_relayout_acquire(uint32_t *w, const struct tgm_relayout_wait *wait)
 // so lengths count texels
 uint32_t tgm_relayout_copy(uint32_t *w, const struct tgm_layout *l, uint64_t src, int src_tiled,
 			   uint64_t dst, int dst_tiled, uint32_t pitch);
+uint32_t tgm_copy_tiled(uint32_t *w, const struct tgm_layout *src_layout, uint64_t src,
+			const struct tgm_layout *dst_layout, uint64_t dst);
+uint32_t tgm_fill_tiled(uint32_t *w, const struct tgm_layout *l, uint64_t dst, uint32_t value);
 
 // Appends to waits[nwaits..] (TGM_RELAYOUT_MAX_WAITS in all) the acquires a kernel copy on channel `self` makes on the
 // running `writers`, writer i's fence at fence_va[i] in the copy's space (0: not in its fence view), by

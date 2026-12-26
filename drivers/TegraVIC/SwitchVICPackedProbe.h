@@ -13,6 +13,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "SwitchVICProbeCommon.h"
 #include "TegraVICConfig.h"
 
 #define SWITCH_VIC_PACKED_PROBE_MAGIC 0x56504b44u  // 'VPKD'
@@ -193,13 +194,7 @@ inline uint32_t expectedPixel(const Case &c, uint32_t x, uint32_t y)
 
 inline uint32_t distance(uint32_t a, uint32_t b)
 {
-    uint32_t most = 0;
-    for (uint32_t shift = 0; shift < 32; shift += 8) {
-        const int32_t d = int32_t((a >> shift) & 0xff) - int32_t((b >> shift) & 0xff);
-        const uint32_t m = uint32_t(d < 0 ? -d : d);
-        most = m > most ? m : most;
-    }
-    return most;
+    return switch_vic_probe_pixel_distance(a, b);
 }
 
 inline void fillSource(uint8_t *bytes, const Case &c)
@@ -330,12 +325,7 @@ inline bool clean(const SwitchVICPackedResult &r)
 
 inline void summarise(SwitchVICPackedProbeReply *reply)
 {
-    reply->cleanCases = 0;
-    for (uint32_t i = 0; i < reply->count; i++) {
-        if (clean(reply->results[i]))
-            reply->cleanCases |= 1u << i;
-    }
-    reply->controlsClean = reply->cleanCases & 1u;
+    switch_vic_probe_summarise(reply, 1u, clean);
 }
 
 }  // namespace switch_vic_packed_probe

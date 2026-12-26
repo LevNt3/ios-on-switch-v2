@@ -17,6 +17,8 @@
 #include "bazel/testing/source_text.h"
 
 using switch_ios::test::Between;
+using switch_ios::test::Block;
+using switch_ios::test::CodeText;
 using switch_ios::test::Count;
 using switch_ios::test::SourceText;
 using testing::HasSubstr;
@@ -68,7 +70,7 @@ TEST(SwitchWakeSource, BluetoothPeeksEveryPacket)
     EXPECT_THAT(acl, HasSubstr("switch_wake_bt_acl(acl, peek - 1);"));
     EXPECT_THAT(acl, Not(HasSubstr("dark")));
     EXPECT_THAT(bt, HasSubstr("switch_wake_bt_gone("));
-    EXPECT_EQ(Count(bt, "switch_wake_bt_reset();"), 2u);
+    EXPECT_EQ(Count(bt, "switch_wake_bt_reset();"), 3u);
     const std::string wake = SourceText("../SwitchWake.cpp");
     EXPECT_THAT(wake, Not(HasSubstr("switch_buttons_home_pulse")));
     EXPECT_THAT(wake, HasSubstr("uint8_t click = step.click;"));
@@ -82,4 +84,16 @@ TEST(SwitchWakeSource, BluetoothPeeksEveryPacket)
     const std::string gpio = SourceText("../../TegraGPIO/TegraGPIO.cpp");
     EXPECT_THAT(gpio, Not(HasSubstr("IOSleep")));
     EXPECT_THAT(gpio, HasSubstr("deliveryTimer->wakeAtTime("));
+}
+
+TEST(SwitchWakeSource, DeadlineFlagWaitsForTheMark)
+{
+    const std::string mark = switch_ios::test::StripComments(SourceText("../../SwitchPower/SwitchPowerMark.cpp"));
+    const CodeText flag = Block(mark, "extern \"C\" void switch_pmic_flag_now(uint8_t flag)");
+    EXPECT_EQ(flag.count("IOSleep("), 0u);
+    EXPECT_EQ(flag.count("IOLockTryLock("), 0u);
+    const CodeText locked = flag.between("IOLockLock(gLock)", "IOLockUnlock(gLock)");
+    EXPECT_TRUE(locked.before("gThermalHeld", "threadWrite(alarm2(DATE)"));
+    EXPECT_TRUE(locked.has("IOLog("));
+    EXPECT_TRUE(flag.after("IOLockUnlock(gLock)").has("rawWrite(alarm2(DATE)"));
 }

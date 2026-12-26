@@ -191,6 +191,10 @@ void tgm_chan_ramfc_due(struct tgm_chan *chan)
 {
 }
 
+void tgm_chan_ramfc_kick(struct tgm_chan *chan)
+{
+}
+
 void tgm_chan_stalled(struct tgm_chan *chan, const char *who, uint32_t seqno, uint64_t waited_ns)
 {
 }
@@ -279,6 +283,11 @@ u64 nvkm_timer_read(struct nvkm_timer *timer)
 	return test_ptimer ? test_ptimer : nvxnu_nanotime();
 }
 
+u64 tgm_clock_ptimer_now(void)
+{
+	return test_ptimer ? test_ptimer : nvxnu_nanotime();
+}
+
 int nvkm_clk_read(struct nvkm_clk *clk, enum nv_clk_src src)
 {
 	return 0;
@@ -295,5 +304,9 @@ void switch_gpu_timeline_visibility(struct switch_gpu_timeline *timeline,
 }
 
 void switch_emc_gpu_submit(void)
+{
+}
+
+void switch_idle_note_gpu_kick(void)
 {
 }

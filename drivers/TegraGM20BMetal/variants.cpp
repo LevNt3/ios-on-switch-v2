@@ -28,7 +28,7 @@ uint32_t variantSetReads(const VariantTable &t, uint32_t v, uint32_t f)
 void attachVariantSplit(Device &dev, const Pack &pack, Pipeline &made, const PackPipeline &pp, const PlacedProgram &vs,
                         uint32_t fsIndex, void (Device::*offer)(Pipeline &, SplitSource &&))
 {
-    if (const PackSplit *split = pixelStage(pp) ? pack.split(fsIndex) : nullptr; split && !made.storageBits) {
+    if (const PackSplit *split = pixelStage(pp) ? pack.split(fsIndex) : nullptr; split) {
         SplitSource source;
         source.rec = *split;
         source.packed = true;
@@ -73,7 +73,12 @@ std::unique_ptr<VariantTable> packTable(const Pack &pack, Pipeline &pl, const Pa
         t->variants[s] = variants[s];
         t->count[s] = uint8_t(count[s]);
     }
-    pl.turnedVariant = count[1] && (variants[1][0].assume & AssumeTurned);
+    pl.turnedVariant = false;
+    for (uint32_t i = 0; i < count[1]; i++)
+        if (variants[1][i].assume & AssumeTurned) {
+            pl.turnedVariant = true;
+            break;
+        }
     t->chosen.assign((count[0] + 1) * (count[1] + 1), &pl);
     return t;
 }
@@ -83,19 +88,16 @@ void publishVariants(Pipeline &pl, std::unique_ptr<VariantTable> t)
 {
     if (pl.ownedVariantTable)
         return;
+    for (const auto &vp : t->pipelines)
+        if (vp && (vp->splitSource || (vp->variantTable && vp->variantTable->hasSplit))) {
+            t->hasSplit = true;
+            break;
+        }
     pl.ownedVariantTable = std::move(t);
     __atomic_store_n(&pl.variantTable, pl.ownedVariantTable.get(), __ATOMIC_RELEASE);
 }
 
 }  // namespace
-
-void RenderEncoder::setPipeline(Pipeline *p)
-{
-    alphaWanted_ = 0;
-    if (pipeline_ == p)
-        return;
-    pipeline_ = p;
-}
 
 bool Device::placeRequiredVariants(const PackPipeline &pp, uint64_t &slm)
 {
@@ -224,8 +226,36 @@ void Device::offerCompletedVariants(Completed &c, const RuntimeRecord &r)
             stats.heapFull++;
             return true;
         }
-        t->chosen[combo] = &buildCombination(*t, c.pipeline, c.record, placed, variantSetReads(*t, v, f), c.blob.data(),
-                                             c.keyString.c_str(), spills, far, nullptr);
+        Pipeline &made = buildCombination(*t, c.pipeline, c.record, placed, variantSetReads(*t, v, f), c.blob.data(),
+                                          c.keyString.c_str(), spills, far, nullptr);
+        const auto attachSplit = [&](const PackSplit &splitRecord, const CapturedProgram(&splitPrograms)[2]) {
+            const CapturedProgram &prologue = splitPrograms[1];
+            if (prologue.image.size() <= 80 || splitPrograms[0].image.size() < sizeof CompletedProgram::header)
+                return;
+            SplitSource source;
+            source.rec = splitRecord;
+            source.fsSlot = programSlot(splitPrograms[0], source.fsInfo);
+            source.prologueSlot.assign(prologue.image.begin() + 80, prologue.image.end());
+            source.prologueSlot.resize((source.prologueSlot.size() + 0xFF) & ~size_t(0xFF));
+            source.prologueDataAt = uint32_t(source.prologueSlot.size());
+            source.prologueDataBytes = uint32_t(prologue.data.size());
+            source.prologueSlot.insert(source.prologueSlot.end(), prologue.data.begin(), prologue.data.end());
+            source.pp = &c.record;
+            source.blob = c.blob.data();
+            source.far = c.far.empty() ? nullptr : c.far.data();
+            source.keyString = c.keyString.c_str();
+            source.vs = placed[0];
+            source.caTransform = made.caTransform;
+            offerSplit(made, std::move(source));
+        };
+        if (f < t->count[1]) {
+            const RuntimeRecord::Variant &fv = r.variants[t->variants[1][f].program];
+            if (fv.split)
+                attachSplit(fv.splitRecord, fv.splitPrograms);
+        } else if (r.split) {
+            attachSplit(r.splitRecord, r.splitPrograms);
+        }
+        t->chosen[combo] = &made;
         return true;
     });
     publishVariants(c.pipeline, std::move(t));
@@ -278,6 +308,67 @@ bool Device::placePackWindowProgram(uint32_t index, PlacedProgram &out)
     return true;
 }
 
+// A tier-0 record in its slot with no lock taken, its stride twin first; nullptr: it takes the device lock to place
+Pipeline *Device::placeTier0LockFree(uint32_t recIndex, bool caTransform)
+{
+    if (Pipeline *placed = tier0Pipelines_.slots[recIndex].load(std::memory_order_acquire))
+        return placed;
+    const PackPipeline &pp = pack_.section<PackPipeline>(PackPipelines)[recIndex];
+    if (pp.strideTwin &&
+        (pp.strideTwin - 1 >= tier0Pipelines_.count || !placeTier0LockFree(pp.strideTwin - 1, caTransform)))
+        return nullptr;
+    std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, recIndex, caTransform);
+    return built ? publishTier0(recIndex, std::move(built)) : nullptr;
+}
+
+uint32_t Device::placeServerStates(const std::atomic<bool> &stop)
+{
+    ensurePackWindow();
+    // without the window a placement imports its programs' pages, which only a state that is drawn should pay
+    if (!packWindowBytes_)
+        return 0;
+    const PackPipeline *records = pack_.section<PackPipeline>(PackPipelines);
+    uint32_t placed = 0;
+    for (uint32_t i = 0; i < tier0Pipelines_.count && !stop.load(std::memory_order_relaxed); i++)
+        if ((records[i].flags & PipelineQuartzCore) && !tier0Pipelines_.slots[i].load(std::memory_order_acquire) &&
+            placeTier0LockFree(i, (records[i].flags & PipelineCaTransform) != 0))
+            placed++;
+    return placed;
+}
+
+// nullptr: the record takes the device lock to place, and stays as it was
+Pipeline *Device::placeTier0Again(uint32_t recIndex, bool caTransform)
+{
+    std::atomic<Pipeline *> &slot = tier0Pipelines_.slots[recIndex];
+    Pipeline *placed = slot.load(std::memory_order_acquire);
+    if (!placed || placed->caTransform == caTransform)
+        return placed;
+    const PackPipeline &pp = pack_.section<PackPipeline>(PackPipelines)[recIndex];
+    if (pp.strideTwin && pp.strideTwin - 1 < tier0Pipelines_.count)
+        placeTier0Again(pp.strideTwin - 1, caTransform);
+    std::unique_ptr<Pipeline> built = tryBuildTier0LockFree(pp, recIndex, caTransform);
+    if (!built)
+        return nullptr;
+    Pipeline *again = built.get();
+    if (!slot.compare_exchange_strong(placed, again, std::memory_order_acq_rel, std::memory_order_acquire))
+        return placed;
+    built.release();
+    std::lock_guard<gm20b::UnfairMutex> l(pipelineLock_);
+    replacedTier0_.emplace_back(placed);
+    return again;
+}
+
+Pipeline *Device::pipelineOfTransform(const PackRun &run, uint64_t keyHash, bool caTransform)
+{
+    ensurePackWindow();
+    transformMismatches.fetch_add(1, std::memory_order_relaxed);
+    const PackPipeline *records = pack_.section<PackPipeline>(PackPipelines);
+    for (uint32_t i = 0; i < run.records; i++)
+        if (const uint32_t index = uint32_t(run.first + i - records); index < tier0Pipelines_.count)
+            placeTier0Again(index, caTransform);
+    return pipeline(run, keyHash, PackForm::Default, caTransform);
+}
+
 // lock_ held: pack program `index` placed in the heap; false: the heap is full
 bool Device::placePackProgram(uint32_t index, PlacedProgram &out)
 {
@@ -308,7 +399,7 @@ uint32_t RenderEncoder::bindingFacts(const Pipeline &pl, const VariantTable *var
         if (u.entry >= entries.size())
             continue;
         const PackEntry &e = entries[u.entry];
-        if (!(bufs_[e.stage][e.slot].va & (kUniformAlignment - 1)))
+        if (!(bufs_[e.stage - 1][e.slot].va & (kUniformAlignment - 1)))
             facts |= AssumeUniformAligned << k;
     }
     for (uint32_t i = 0, k = 0; i < entries.size() && k < kTextureFacts; i++) {

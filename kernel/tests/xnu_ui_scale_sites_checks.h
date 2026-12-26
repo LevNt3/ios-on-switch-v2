@@ -13,8 +13,8 @@
 #include "bazel/testing/source_text.h"
 
 extern "C" {
-#include "vm/switch_ui_scale.h"
-#include "vm/switch_ui_scale_sites.h"
+#include "switch/ui_scale.h"
+#include "switch/ui_scale_sites.h"
 }
 
 namespace switch_ui_scale_sites {
@@ -142,13 +142,25 @@ inline void ExpectEveryEditInItsSitesChunk(const switch_us_cache &cache, const s
         EXPECT_LE(site.page_vmaddr + SWITCH_US_PAGE_SIZE, mapping->address + mapping->size);
         EXPECT_EQ(site.chunk_offset % kChunk, 0u);
         EXPECT_LT(site.chunk_offset, SWITCH_US_PAGE_SIZE);
+        const uint64_t chunk_end = switch_us_site_chunk_end(&site);
+        EXPECT_EQ(chunk_end % kChunk, 0u);
+        EXPECT_GT(chunk_end, site.chunk_offset);
+        EXPECT_LE(chunk_end, SWITCH_US_PAGE_SIZE);
         ASSERT_GE(site.edits, 1u);
         ASSERT_LE(site.edits, sizeof(site.edit) / sizeof(site.edit[0]));
         const uint64_t chunk = site.page_fileoff + site.chunk_offset;
+        const uint64_t range_end = site.page_fileoff + chunk_end;
+        bool has_first_chunk_edit = false;
         for (unsigned i = 0; i < site.edits; i++) {
             const switch_us_edit &edit = site.edit[i];
             EXPECT_GE(edit.fileoff, chunk) << i;
-            EXPECT_LE(edit.fileoff + edit.length, chunk + kChunk) << i;
+            EXPECT_LE(edit.fileoff + edit.length, range_end) << i;
+            ASSERT_GT(edit.length, 0u) << i;
+            const uint64_t edit_chunk = (edit.fileoff - site.page_fileoff) / kChunk;
+            EXPECT_EQ((edit.fileoff + edit.length - 1 - site.page_fileoff) / kChunk, edit_chunk) << i;
+            if (edit_chunk == site.chunk_offset / kChunk) {
+                has_first_chunk_edit = true;
+            }
             EXPECT_LE(edit.length, sizeof(edit.stock)) << i;
             EXPECT_LE(edit.at + edit.size, edit.length) << i;
             if (edit.kind == SWITCH_US_FIXED) {
@@ -158,6 +170,7 @@ inline void ExpectEveryEditInItsSitesChunk(const switch_us_cache &cache, const s
             // probe's /chosen/display-scale of 1
             EXPECT_TRUE(!site.every_scale || edit.kind == SWITCH_US_FIXED || edit.kind == SWITCH_US_MG_SCALE) << i;
         }
+        EXPECT_TRUE(has_first_chunk_edit);
     }
 }
 
@@ -205,6 +218,62 @@ inline void ExpectNoTwoSitesOfAMappingShareAPage(const switch_us_cache &cache, c
             const switch_us_site &a = cache.sites[i], &b = cache.sites[j];
             if (i != j && MappingOf(mappings, a) == MappingOf(mappings, b)) {
                 EXPECT_NE(a.page_vmaddr, b.page_vmaddr) << NameOf(a) << " and " << NameOf(b);
+            }
+        }
+    }
+}
+
+inline bool DecodeBranchTarget(uint64_t address, uint32_t insn, uint64_t *target)
+{
+    if ((insn & 0x7c000000u) == 0x14000000u || (insn & 0xff000010u) == 0x54000000u ||
+        (insn & 0x7e000000u) == 0x34000000u || (insn & 0x7e000000u) == 0x36000000u) {
+        *target = BranchTarget(address, insn);
+        return true;
+    }
+    return false;
+}
+
+inline void ExpectCrossSiteDependenciesDeclared(const switch_us_cache &cache, const std::vector<TextMapping> &mappings)
+{
+    for (size_t i = 0; i < cache.count; i++) {
+        const switch_us_site &site = cache.sites[i];
+        const TextMapping *mapping = MappingOf(mappings, site);
+        ASSERT_NE(mapping, nullptr);
+        SCOPED_TRACE(NameOf(site));
+        EXPECT_EQ(site.requires_slots & (1u << site.slot), 0u) << "site cannot require itself";
+        for (uint32_t deps = site.requires_slots; deps != 0; deps &= deps - 1) {
+            const unsigned dep_slot = static_cast<unsigned>(__builtin_ctz(deps));
+            const switch_us_site *dep = switch_us_site_for_slot(&cache, dep_slot, mapping->address, mapping->size, 0);
+            ASSERT_NE(dep, nullptr) << "missing required slot " << dep_slot;
+            const uint32_t transitive = dep->requires_slots & ~(1u << site.slot);
+            EXPECT_EQ(site.requires_slots & transitive, transitive)
+                << "requires_slots must be transitively closed across slot " << dep_slot;
+        }
+        for (unsigned e = 0; e < site.edits; e++) {
+            const switch_us_edit &edit = site.edit[e];
+            if (edit.kind != SWITCH_US_FIXED) {
+                continue;
+            }
+            for (unsigned off = 0; off + 4 <= edit.size; off += 4) {
+                const uint64_t pc = AddressOf(site, edit, edit.at + off);
+                uint64_t target = 0;
+                if (!DecodeBranchTarget(pc, Word(edit.patched + off), &target)) {
+                    continue;
+                }
+                for (size_t j = 0; j < cache.count; j++) {
+                    if (i == j) {
+                        continue;
+                    }
+                    const switch_us_site &other = cache.sites[j];
+                    if (MappingOf(mappings, other) != mapping) {
+                        continue;
+                    }
+                    if (target >= other.page_vmaddr && target < other.page_vmaddr + SWITCH_US_PAGE_SIZE) {
+                        EXPECT_NE(site.requires_slots & (1u << other.slot), 0u)
+                            << "branch into " << NameOf(other) << " (slot " << other.slot
+                            << ") missing from requires_slots";
+                    }
+                }
             }
         }
     }

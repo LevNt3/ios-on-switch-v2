@@ -11,7 +11,7 @@ extern "C" OSReturn switch_kernel_classes(void (*initialize)());
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" {
-static bool keyeventsProbed;
+static uint32_t keyeventsProbed;
 #if DEVELOPMENT || DEBUG
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
@@ -42,9 +42,8 @@ uint32_t native_aks_lock_state(void)
 
 static void native_keyevents_probe()
 {
-    if (keyeventsProbed)
+    if (__atomic_exchange_n(&keyeventsProbed, 1u, __ATOMIC_ACQ_REL))
         return;
-    keyeventsProbed = true;
 #if DEVELOPMENT || DEBUG
     native_keyevents_stage = 1;
     native_keyevents_status = kIOReturnNotPermitted;
@@ -85,6 +84,7 @@ static void native_keyevents_probe()
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
 #endif
+    OSSafeReleaseNULL(service);
 }
 
 void native_keystore_probe(void)

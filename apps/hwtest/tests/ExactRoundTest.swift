@@ -38,42 +38,32 @@ struct ExactRoundTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            let wrong = try await Self.packs(gpu)
-            metrics.set("exact_round_values", ExactRoundModel.values.count)
-            metrics.set("exact_round_wrong", wrong)
-            checks.append(("every pack's word Metal's", wrong == 0))
-        } catch {
-            checks.append(("packs: \(GPU.describe(error))", false))
-        }
-        var xr = [0, 0, 0, 0]
-        for format in Self.formats {
+        try await FacadeRun.judged { gpu, metrics, checks in
             do {
-                let counts = try await Self.roundTrip(gpu, format)
-                xr = zip(xr, counts).map { $0 + $1 }
+                let wrong = try await Self.packs(gpu)
+                metrics.set("exact_round_values", ExactRoundModel.values.count)
+                metrics.set("exact_round_wrong", wrong)
+                checks.append(("every pack's word Metal's", wrong == 0))
             } catch {
-                checks.append(("\(format.name): \(GPU.describe(error))", false))
+                checks.append(("packs: \(GPU.describe(error))", false))
+            }
+            var xr = [0, 0, 0, 0]
+            for format in Self.formats {
+                do {
+                    let counts = try await Self.roundTrip(gpu, format)
+                    xr = zip(xr, counts).map { $0 + $1 }
+                } catch {
+                    checks.append(("\(format.name): \(GPU.describe(error))", false))
+                }
+            }
+            for (key, count) in zip(
+                ["xr_decode_wrong", "xr_decode_half_wrong", "xr_encode_wrong", "xr_encode_half_wrong"], xr
+            )
+            {
+                metrics.set(key, count)
+                checks.append(("\(key) 0", count == 0))
             }
         }
-        for (key, count) in zip(
-            ["xr_decode_wrong", "xr_decode_half_wrong", "xr_encode_wrong", "xr_encode_half_wrong"], xr
-        )
-        {
-            metrics.set(key, count)
-            checks.append(("\(key) 0", count == 0))
-        }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func dispatch(

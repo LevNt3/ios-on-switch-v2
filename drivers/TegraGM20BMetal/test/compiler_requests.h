@@ -101,11 +101,19 @@ public:
                 memory[uint32_t(strtoul(pair.c_str(), nullptr, 10))] =
                     uint32_t(strtoul(pair.c_str() + pair.find(':') + 1, nullptr, 10));
             gm20b::KernelDispatch dispatch(region.threads, memory, region.regionMode);
+            dispatch.imageblock(region.imageblock[0], region.imageblock[1]);
             for (const gm20b::BoundTexture &t : region.textures) {
                 MTLTextureDescriptor *d = [MTLTextureDescriptor new];
                 d.pixelFormat = MTLPixelFormat(t.pixelFormat);
                 d.textureType = MTLTextureType(t.textureType);
-                d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                d.mipmapLevelCount = t.levels;
+                d.arrayLength = t.arrayLength;
+                d.swizzle =
+                    MTLTextureSwizzleChannelsMake(MTLTextureSwizzle(t.swizzle[0]), MTLTextureSwizzle(t.swizzle[1]),
+                                                  MTLTextureSwizzle(t.swizzle[2]), MTLTextureSwizzle(t.swizzle[3]));
+                const bool swizzled = t.swizzle[0] != MTLTextureSwizzleRed || t.swizzle[1] != MTLTextureSwizzleGreen ||
+                                      t.swizzle[2] != MTLTextureSwizzleBlue || t.swizzle[3] != MTLTextureSwizzleAlpha;
+                d.usage = MTLTextureUsageShaderRead | (swizzled ? 0 : MTLTextureUsageShaderWrite);
                 dispatch.texture(t.slot, d, t.planes);
             }
             for (const gm20b::BoundSampler &b : region.samplers)
@@ -117,6 +125,7 @@ public:
             q.regionMode = region.regionMode;
             memcpy(q.threads, d.threads, sizeof q.threads);
             memcpy(q.memory, d.memory, sizeof q.memory);
+            memcpy(q.imageblock, d.imageblock, sizeof q.imageblock);
             q.textures.assign(d.textures, d.textures + d.textureCount);
             q.samplers.assign(d.samplers, d.samplers + d.samplerCount);
             k.key = "kernel | " + probe::key(region, air->second);

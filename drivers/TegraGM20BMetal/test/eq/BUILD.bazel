@@ -5,6 +5,7 @@
 #
 #   bazel test --config=ios27 //drivers/TegraGM20BMetal/test/eq:eq_test   builds the full pack
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -52,6 +53,7 @@ CAPTURE_CONLYOPTS = [
 
 CAPTURE_COPTS = [
     "-DSWITCH_METAL_HARNESS_MARKS",
+    "-DSWITCH_METAL_DIAGNOSTICS=1",
     "-DSWITCH_STATS_GPU=1",
     "-DSWITCH_PROF_GPU=1",
     "-DNVDEC_TWOD",
@@ -79,34 +81,49 @@ CAPTURE_DEPS = [
     "//kits/SwitchGM20BEmit:macros_h",
 ]
 
-cc_binary(
-    name = "frame",
+cc_library(
+    name = "capture_lib",
     testonly = True,
-    srcs = CAPTURE_SRCS + [
-        GM20B_METAL + ":harness/frame.h",
-        GM20B_METAL + ":harness/frame.cpp",
+    srcs = CAPTURE_SRCS,
+    hdrs = [
+        "//drivers/TegraGM20BMetal/test:kernel_model.h",
+        GM20B_METAL + ":pack/nvdec.h",
+        GM20B_METAL + ":pack/nvdec_comp.h",
+        GM20B_METAL + ":pack/probe_record.h",
     ],
     conlyopts = CAPTURE_CONLYOPTS,
     copts = CAPTURE_COPTS,
     cxxopts = ["-std=c++17"],
-    linkopts = CAPTURE_LINKOPTS,
     deps = CAPTURE_DEPS,
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "frame",
+    testonly = True,
+    srcs = [
+        GM20B_METAL + ":harness/frame.h",
+        GM20B_METAL + ":harness/frame.cpp",
+    ],
+    copts = CAPTURE_COPTS,
+    cxxopts = ["-std=c++17"],
+    linkopts = CAPTURE_LINKOPTS,
+    deps = [":capture_lib"] + CAPTURE_DEPS,
 )
 
 # computeeq's raw side: computeframe's raw mode (an NVK run's kernel record and program through raw's compute encoder)
 cc_binary(
     name = "computeframe",
     testonly = True,
-    srcs = CAPTURE_SRCS + [
+    srcs = [
         "computeframe_main.cpp",
         GM20B_METAL + ":harness/computeframe.h",
         GM20B_METAL + ":harness/computeframe.cpp",
     ],
-    conlyopts = CAPTURE_CONLYOPTS,
     copts = CAPTURE_COPTS,
     cxxopts = ["-std=c++17"],
     linkopts = CAPTURE_LINKOPTS,
-    deps = CAPTURE_DEPS,
+    deps = [":capture_lib"] + CAPTURE_DEPS,
 )
 
 py_library(

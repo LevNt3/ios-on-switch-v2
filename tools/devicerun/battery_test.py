@@ -2,9 +2,9 @@
 
 import unittest
 
-from tools.devicerun import devicerun
 from tools.devicerun.battery import BATTERY
 from tools.devicerun.rules import FAIL, PASS
+from tools.devicerun.test_support import make_record, run_rows
 
 UNMATCHED = 'No match for AppleSmartBatteryPack IOService'
 NOT_FOUND = 'Failed to find battery pack with ID 0'
@@ -12,15 +12,15 @@ SCORED = 'com.apple.healthd.sync.cloud.periodic:55C469:['
 
 
 def record(message: str, process: str, second: int = 0) -> dict:
-    return {
-        'timestamp': f'2026-11-23 00:14:{second:02d}.000000+0000',
-        'bootUUID': 'B2',
-        'processImagePath': process,
-        'subsystem': 'com.apple.duetactivityscheduler',
-        'category': '',
-        'messageType': 'Default',
-        'eventMessage': message,
-    }
+    return make_record(
+        message,
+        process=process,
+        second=second,
+        boot='B2',
+        subsystem='com.apple.duetactivityscheduler',
+        date='2026-11-23 00:14',
+        tz='+0000',
+    )
 
 
 DASD = '/usr/libexec/dasd'
@@ -28,8 +28,7 @@ POWERD = '/System/Library/CoreServices/powerd.bundle/powerd'
 
 
 def results(*records: dict) -> dict:
-    found, _ = devicerun.run_checks(list(records), BATTERY)
-    return {r.check.name: r for r in found}
+    return run_rows(BATTERY, *records)
 
 
 class Battery(unittest.TestCase):

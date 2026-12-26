@@ -53,8 +53,8 @@
 
 #ifdef IOALLOCDEBUG
 #include <libkern/OSDebug.h>
-#include <sys/sysctl.h>
 #endif
+#include <sys/sysctl.h>
 
 #include "libkern/OSAtomic.h"
 #include <libkern/c++/OSKext.h>

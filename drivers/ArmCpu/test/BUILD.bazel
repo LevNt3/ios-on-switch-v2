@@ -19,9 +19,33 @@ host_test(
 )
 
 host_test(
+    name = "armcpu_affinity_test",
+    srcs = [
+        "armcpu_affinity_test.cpp",
+        "//drivers/ArmCpu:ArmCpuAffinity.h",
+    ],
+)
+
+host_test(
     name = "armcpu_source_test",
     srcs = ["armcpu_source_test.cpp"],
-    data = ["//drivers/ArmCpu:ArmCpu.cpp"],
+    data = [
+        "//drivers/ArmCpu:ArmCpu.cpp",
+        "//drivers/ArmCpu:ArmCpuIdle.cpp",
+        "//drivers/ArmCpu:ArmCpuTune.cpp",
+        "//kernel/xnu-10063.141.1/osfmk:arm64/cpu.c",
+        "//kernel/xnu-10063.141.1/osfmk:kern/processor.c",
+        "//kernel/xnu-12377.121.6/osfmk:arm64/cpu.c",
+        "//kernel/xnu-12377.121.6/osfmk:kern/processor.c",
+    ],
+)
+
+host_test(
+    name = "armcpu_tune_test",
+    srcs = [
+        "armcpu_tune_test.cpp",
+        "//drivers/ArmCpu:ArmCpuTune.h",
+    ],
 )
 
 host_test(
@@ -31,16 +55,5 @@ host_test(
         "//drivers/ArmGIC:SwitchGicV2.h",
     ],
     defines = ["SWITCH_GIC_HOST_MODEL"],
-)
-
-host_test(
-    name = "switch_gic_barrier_tsan_test",
-    srcs = [
-        "switch_gic_barrier_test.cpp",
-        "//drivers/ArmGIC:SwitchGicV2.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    defines = ["SWITCH_GIC_HOST_MODEL"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
+    tsan = True,
 )

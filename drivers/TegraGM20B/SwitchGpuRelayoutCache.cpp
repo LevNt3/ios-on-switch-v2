@@ -38,6 +38,8 @@ void discard(tgm_vm *vm, SwitchGpuRelayoutCache *cache, SwitchGpuRelayoutMapping
 {
 	if (!entry->backing)
 		return;
+	switch_gpu_mapping_mark_l2_flushed(entry->tiledMapping);
+	switch_gpu_mapping_mark_l2_flushed(entry->pitchMapping);
 	switch_gpu_vm_unmap(vm, &entry->tiledMapping);
 	switch_gpu_vm_unmap(vm, &entry->pitchMapping);
 	if (entry->ownsMemory)

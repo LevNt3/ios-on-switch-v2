@@ -24,11 +24,6 @@ void pushOrphan(PoolOrphan *orphan)
 					    __ATOMIC_RELEASE, __ATOMIC_RELAXED))
 		;
 }
-}  // namespace tgm_uc
-
-namespace
-{
-
 // A view only we hold is mapped nowhere (an IOMemoryMap holds its descriptor), and nothing can map it any more. But
 // releasing it destroys its device pager's VM object, which first waits (uninterruptibly, vm_object_destroy ->
 // vm_object_paging_wait) for every UPL on that object to be committed, and the retain count does not show those: an import
@@ -41,9 +36,9 @@ namespace
 //    orphans inline, with the buffer's twin import still live: the compositor's thread waits for an import only it
 //    would free.
 // Here a run that meets such a view waits for its import to go, with the rest of the batch it took behind it; orphans
-// freed meanwhile get a run of their own (the call is not ONCE: XNU thread_call.c _pending_call_enqueue queues a running
-// non-ONCE call again, and the kernel group is TCG_PARALLEL, so another thread runs it). A view whose twin a long-lived
-// process keeps holds its batch's pages until that import is freed or the process exits.
+// freed meanwhile get a run of their own (the unified spare worker call is not ONCE, so XNU's parallel thread-call
+// group runs another invocation while one is blocked here). A view whose twin a long-lived process keeps holds its
+// batch's pages until that import is freed or the process exits.
 void releaseOrphans()
 {
 	for (PoolOrphan *orphan = __atomic_exchange_n(&gPoolOrphans, nullptr, __ATOMIC_ACQUIRE),
@@ -65,32 +60,10 @@ void releaseOrphans()
 	}
 }
 
-thread_call_t gOrphanCall;
-
-void orphanCallMain(thread_call_param_t, thread_call_param_t)
-{
-	releaseOrphans();
-}
-}  // namespace
-
-namespace tgm_uc
-{
-
-// releaseOrphans, on the thread call. Never blocks: callable with the connection's lock held.
+// releaseOrphans, on the unified spare thread call. Never blocks: callable with the connection's lock held.
 void scheduleOrphanRelease()
 {
-	if (!__atomic_load_n(&gOrphanCall, __ATOMIC_ACQUIRE)) {
-		// not ONCE: entered while a run is blocked on one view, it runs again (concurrently) for the others
-		thread_call_t fresh = thread_call_allocate_with_options(
-			orphanCallMain, nullptr, THREAD_CALL_PRIORITY_KERNEL, 0);
-		thread_call_t expected = nullptr;
-		if (fresh && !__atomic_compare_exchange_n(&gOrphanCall, &expected, fresh, false,
-							  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-			thread_call_free(fresh);
-	}
-	thread_call_t call = __atomic_load_n(&gOrphanCall, __ATOMIC_ACQUIRE);
-	if (call)
-		thread_call_enter(call);
+	kickSpareWork();
 }
 
 // A freed pool BO's range (no task maps it) to be zeroed and given back clean: by the GPU's copy engine (gpu_scrub.c "pool
@@ -114,7 +87,7 @@ bool poolZeroLater(void *va, uint64_t pa, uint64_t bytes)
 	p->poolDirty = z;
 	p->poolZeroing += bytes;
 	IOLockUnlock(p->lock);
-	thread_call_enter(p->recycleCall);
+	thread_call_enter(p->call);
 	return true;
 }
 }  // namespace tgm_uc

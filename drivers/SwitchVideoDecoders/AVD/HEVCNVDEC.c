@@ -95,6 +95,12 @@ void hevc_decoder_display_mode(HEVCDecoder *d, uint32_t mode)
     d->display_mode = (uint8_t)mode;
 }
 
+void hevc_decoder_set_tile_ring(HEVCDecoder *d, uint32_t slots)
+{
+    d->tile_slots = (uint8_t)(slots > SLOTS ? SLOTS : slots);
+    d->tile_next = 0;
+}
+
 // The 8-bit picture at framestride bytes a row: luma, then chroma at half the 16-bit luma's size. The kernel bounds a
 // display buffer as 16-bit planes (its unit is undocumented), so the buffer is the 16-bit luma's size.
 static int displaySurface(HEVCDecoder *d, Entry *e)
@@ -152,6 +158,7 @@ static int configure(HEVCDecoder *d, const HEVCSPS *sps)
             return -1;
     freeSurfaces(d);
     releaseBuffers(d);
+    d->tile_next = 0;
     d->width = sps->width, d->height = sps->height, d->pitch = pitch, d->rows = rows;
     d->sample_bytes = sampleBytes;
     d->luma_bytes = pitch * rows;
@@ -182,7 +189,8 @@ int hevc_decoder_configure(HEVCDecoder *d)
     if (ret)
         return ret;
     // Surfaces for the DPB the SPS declares (the current picture included), so NVDEC's memory is known to hold them.
-    for (unsigned i = 0; i < sps->max_dec_pic_buffering && i < SLOTS; i++) {
+    const unsigned required = sps->max_dec_pic_buffering < SLOTS ? sps->max_dec_pic_buffering : SLOTS;
+    for (unsigned i = 0; i < required; i++) {
         Entry *e = &d->dpb[i];
         void *va = NULL;
         if (e->handle)
@@ -192,6 +200,19 @@ int hevc_decoder_configure(HEVCDecoder *d)
             freeSurfaces(d);
             releaseBuffers(d);
             return -3;
+        }
+        e->va = va;
+    }
+    const unsigned extra = d->tile_slots < SLOTS ? d->tile_slots : SLOTS;
+    for (unsigned i = required; i < extra; i++) {
+        Entry *e = &d->dpb[i];
+        void *va = NULL;
+        if (e->handle)
+            continue;
+        if (d->b.alloc(d->b.ctx, d->surface_bytes, &e->handle, &va)) {
+            e->handle = 0;
+            d->tile_slots = (uint8_t)i;
+            break;
         }
         e->va = va;
     }
@@ -247,15 +268,6 @@ void hevc_decoder_flush(HEVCDecoder *d)
 {
     while (bump(d)) {
     }
-}
-
-static void entry(TegraNVDECSubmit *s, uint16_t method, uint16_t kind, uint32_t value, uint32_t offset)
-{
-    TegraNVDECEntry *e = &s->entries[s->entry_count++];
-    e->method = method;
-    e->kind = kind;
-    e->value = value;
-    e->offset = offset;
 }
 
 typedef struct {
@@ -379,6 +391,17 @@ static int decodePicture(HEVCDecoder *d, const Span *seg, int count, const HEVCS
         return configured;
 
     int cur = -1;
+    if (d->tile_slots > 1) {
+        const unsigned limit = d->tile_slots < SLOTS ? d->tile_slots : SLOTS;
+        for (unsigned k = 0; k < limit; k++) {
+            const int slot = (int)((d->tile_next + k) % limit);
+            if (!d->dpb[slot].used) {
+                cur = slot;
+                d->tile_next = (uint8_t)((slot + 1) % limit);
+                break;
+            }
+        }
+    }
     for (int i = 0; i < SLOTS && cur < 0; i++)
         if (!d->dpb[i].used)
             cur = i;
@@ -440,27 +463,31 @@ static int decodePicture(HEVCDecoder *d, const Span *seg, int count, const HEVCS
     submit->codec = TEGRA_NVDEC_CODEC_HEVC;
     submit->setup_bytes = sizeof(nvdec_hevc_pic_s);
     hevc_fill_setup(d, (nvdec_hevc_pic_s *)submit->setup, sps, pps, sh, cur, poc, &r, scratch, (uint32_t)length);
-    entry(submit, NVC5B0_SET_APPLICATION_ID, TEGRA_NVDEC_ENTRY_VALUE, NVC5B0_SET_APPLICATION_ID_ID_HEVC, 0);
-    entry(submit, NVC5B0_SET_CONTROL_PARAMS, TEGRA_NVDEC_ENTRY_VALUE,
-          NVC5B0_SET_CONTROL_PARAMS_CODEC_TYPE_HEVC | (1u << 4) /* GPTIMER_ON */ | (1u << 6) /* ERR_CONCEAL_ON */, 0);
-    entry(submit, NVC5B0_SET_PICTURE_INDEX, TEGRA_NVDEC_ENTRY_VALUE, d->picture_index++, 0);
-    entry(submit, NVC5B0_SET_IN_BUF_BASE_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle, kBitsOff);
-    entry(submit, NVC5B0_SET_NVDEC_STATUS_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle, kStatusOff);
-    entry(submit, NVC5B0_HEVC_SET_SCALING_LIST_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle, kScalingOff);
-    entry(submit, NVC5B0_HEVC_SET_TILE_SIZES_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle, kTilesOff);
-    entry(submit, NVC5B0_HEVC_SET_FILTER_BUFFER_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, d->aux, d->filter_off);
-    entry(submit, NVC5B0_SET_COLOC_DATA_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, d->aux, 0);
+    nvdec_submit_entry(submit, NVC5B0_SET_APPLICATION_ID, TEGRA_NVDEC_ENTRY_VALUE, NVC5B0_SET_APPLICATION_ID_ID_HEVC, 0);
+    nvdec_submit_entry(
+        submit, NVC5B0_SET_CONTROL_PARAMS, TEGRA_NVDEC_ENTRY_VALUE,
+        NVC5B0_SET_CONTROL_PARAMS_CODEC_TYPE_HEVC | (1u << 4) /* GPTIMER_ON */ | (1u << 6) /* ERR_CONCEAL_ON */, 0);
+    nvdec_submit_entry(submit, NVC5B0_SET_PICTURE_INDEX, TEGRA_NVDEC_ENTRY_VALUE, d->picture_index++, 0);
+    nvdec_submit_entry(submit, NVC5B0_SET_IN_BUF_BASE_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle, kBitsOff);
+    nvdec_submit_entry(submit, NVC5B0_SET_NVDEC_STATUS_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle, kStatusOff);
+    nvdec_submit_entry(submit, NVC5B0_HEVC_SET_SCALING_LIST_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle,
+                       kScalingOff);
+    nvdec_submit_entry(submit, NVC5B0_HEVC_SET_TILE_SIZES_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, input->handle, kTilesOff);
+    nvdec_submit_entry(submit, NVC5B0_HEVC_SET_FILTER_BUFFER_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, d->aux, d->filter_off);
+    nvdec_submit_entry(submit, NVC5B0_SET_COLOC_DATA_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, d->aux, 0);
     for (uint16_t i = 0; i < SLOTS; i++) {
         const Entry *pic = i == cur || (d->dpb[i].used && d->dpb[i].ref) ? &d->dpb[i] : &d->dpb[scratch];
-        entry(submit, (uint16_t)(NVC5B0_SET_PICTURE_LUMA_OFFSET0 + 4 * i), TEGRA_NVDEC_ENTRY_RELOC, pic->handle, 0);
-        entry(submit, (uint16_t)(NVC5B0_SET_PICTURE_CHROMA_OFFSET0 + 4 * i), TEGRA_NVDEC_ENTRY_RELOC, pic->handle,
-              d->luma_bytes);
+        nvdec_submit_entry(submit, (uint16_t)(NVC5B0_SET_PICTURE_LUMA_OFFSET0 + 4 * i), TEGRA_NVDEC_ENTRY_RELOC,
+                           pic->handle, 0);
+        nvdec_submit_entry(submit, (uint16_t)(NVC5B0_SET_PICTURE_CHROMA_OFFSET0 + 4 * i), TEGRA_NVDEC_ENTRY_RELOC,
+                           pic->handle, d->luma_bytes);
     }
     if (hevc_display_buffer(d)) {
-        entry(submit, NVC5B0_SET_DISPLAY_BUF_LUMA_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, e->display, 0);
-        entry(submit, NVC5B0_SET_DISPLAY_BUF_CHROMA_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, e->display, d->luma_bytes / 2);
+        nvdec_submit_entry(submit, NVC5B0_SET_DISPLAY_BUF_LUMA_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, e->display, 0);
+        nvdec_submit_entry(submit, NVC5B0_SET_DISPLAY_BUF_CHROMA_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, e->display,
+                           d->luma_bytes / 2);
     }
-    entry(submit, NVC5B0_EXECUTE, TEGRA_NVDEC_ENTRY_VALUE, 1u << 8 /* AWAKEN */, 0);
+    nvdec_submit_entry(submit, NVC5B0_EXECUTE, TEGRA_NVDEC_ENTRY_VALUE, 1u << 8 /* AWAKEN */, 0);
     submit->clean[0] = (TegraNVDECRange){input->handle, kTilesOff, (uint32_t)(kBitsOff - kTilesOff + length + 64), 0};
     submit->clean_count = 1;
     uint32_t fence = 0;

@@ -42,11 +42,7 @@ struct DepthProbeScene {
     func colour() throws -> MTLTexture { try gpu.texture(.rgba8Unorm, Self.side, Self.side, usage: [.renderTarget]) }
 
     static func pass(_ colour: MTLTexture) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = colour
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(colour, clear: GPU.black)
         return pass
     }
 

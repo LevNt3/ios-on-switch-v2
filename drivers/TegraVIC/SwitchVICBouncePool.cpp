@@ -23,14 +23,32 @@ void freeStorage(void *context)
     IODelete(storage, Storage, 1);
 }
 
-void discard(SwitchVICBounceBuffer &buffer)
+void releaseBuffer(const SwitchVICBounceBuffer &buffer)
 {
     switch_vic_mapping_release(buffer.mapping);
     if (buffer.backing)
         switch_gpu_backing_release(buffer.backing);
-    gBytes -= buffer.capacity;
-    buffer = {};
 }
+
+struct Evicted {
+    SwitchVICBounceBuffer buffers[8];
+    uint32_t count = 0;
+
+    void take(SwitchVICBounceBuffer &buffer)
+    {
+        if (!buffer.capacity && !buffer.mapping && !buffer.backing)
+            return;
+        gBytes -= buffer.capacity;
+        buffers[count++] = buffer;
+        buffer = {};
+    }
+
+    void release() const
+    {
+        for (uint32_t i = 0; i < count; ++i)
+            releaseBuffer(buffers[i]);
+    }
+};
 
 bool initialize()
 {
@@ -59,15 +77,8 @@ uint64_t targetCapacity(uint64_t length)
     return cap;
 }
 
-int allocate(SwitchVICBounceBuffer &buffer, const TegraVICSurfaceDesc &desc, uint64_t capacity)
+int allocateBuffer(SwitchVICBounceBuffer &buffer, const TegraVICSurfaceDesc &desc, uint64_t capacity)
 {
-    if (!desc.length)
-        return 0;
-    if (buffer.capacity >= desc.length) {
-        buffer.desc = desc;
-        return 0;
-    }
-    discard(buffer);
     auto *owner = IONewZero(Storage, 1);
     if (!owner)
         return -12;
@@ -86,7 +97,6 @@ int allocate(SwitchVICBounceBuffer &buffer, const TegraVICSurfaceDesc &desc, uin
         return -12;
     }
     buffer = {owner->pages.memory, backing, mapping, desc, owner->pages.size};
-    gBytes += buffer.capacity;
     return 0;
 }
 }
@@ -110,6 +120,8 @@ int switch_vic_bounce_acquire(const TegraVICSurfaceDesc *source, const TegraVICS
     }
     if (!initialize())
         return -12;
+    Evicted evicted;
+    uint64_t reserved[2] = {};
     IOLockLock(gLock);
     SwitchVICBounceSlot *slot = nullptr;
     for (;;) {
@@ -129,30 +141,72 @@ int switch_vic_bounce_acquire(const TegraVICSurfaceDesc *source, const TegraVICS
         if (slot) {
             for (unsigned i = 0; i < 2; ++i)
                 if (!requested[i].length && gBytes + bestGrowth > kBudget)
-                    discard(slot->buffers[i]);
+                    evicted.take(slot->buffers[i]);
             for (auto &candidate : gSlots) {
                 if (&candidate == slot || candidate.busy)
                     continue;
                 for (auto &buffer : candidate.buffers)
                     if (gBytes + bestGrowth > kBudget)
-                        discard(buffer);
+                        evicted.take(buffer);
             }
             if (gBytes + bestGrowth <= kBudget)
                 break;
             slot = nullptr;
         }
+        if (evicted.count) {
+            IOLockUnlock(gLock);
+            evicted.release();
+            evicted.count = 0;
+            IOLockLock(gLock);
+            continue;
+        }
         IOLockSleep(gLock, gSlots, THREAD_UNINT);
     }
     slot->busy = true;
-    int error = allocate(slot->buffers[0], requested[0], planned[0]);
-    if (!error)
-        error = allocate(slot->buffers[1], requested[1], planned[1]);
-    if (error) {
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!requested[i].length)
+            continue;
+        if (slot->buffers[i].capacity >= requested[i].length) {
+            slot->buffers[i].desc = requested[i];
+        } else {
+            evicted.take(slot->buffers[i]);
+            reserved[i] = planned[i];
+            gBytes += planned[i];
+        }
+    }
+    IOLockUnlock(gLock);
+
+    // Release evicted mappings/backings and allocate/map new DMA storage outside gLock.
+    evicted.release();
+    if (!reserved[0] && !reserved[1]) {
+        *out = slot;
+        return 0;
+    }
+    SwitchVICBounceBuffer built[2] = {};
+    int error = 0;
+    for (unsigned i = 0; i < 2 && !error; ++i) {
+        if (reserved[i])
+            error = allocateBuffer(built[i], requested[i], reserved[i]);
+    }
+    IOLockLock(gLock);
+    if (!error) {
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!reserved[i])
+                continue;
+            slot->buffers[i] = built[i];
+            gBytes = gBytes - reserved[i] + built[i].capacity;
+        }
+        *out = slot;
+    } else {
+        gBytes -= reserved[0] + reserved[1];
         slot->busy = false;
         IOLockWakeup(gLock, gSlots, false);
-    } else
-        *out = slot;
+    }
     IOLockUnlock(gLock);
+    if (error) {
+        for (unsigned i = 0; i < 2; ++i)
+            releaseBuffer(built[i]);
+    }
     return error;
 }
 

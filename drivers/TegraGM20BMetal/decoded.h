@@ -93,6 +93,21 @@ constexpr const char *decodeStateName(DecodeState s)
     return nullptr;
 }
 
+constexpr const char *decodeComputeName(DecodeState s)
+{
+    switch (s) {
+    case DecodeState::Pvrtc:
+        return "raw.decode.decode_pvrtc_comp";
+    case DecodeState::AstcUnorm8:
+        return "raw.decode.decode_astc_unorm8_comp";
+    case DecodeState::AstcUnorm16:
+        return "raw.decode.decode_astc_unorm16_comp";
+    case DecodeState::AstcHalf:
+        return "raw.decode.decode_astc_half_comp";
+    }
+    return nullptr;
+}
+
 // Whether a view of a texture of `source` as `view` reads the image the texture holds: the format itself, or PVRTC's
 // sRGB and linear forms of one block size and alpha, whose codes are the same. Any other view Metal makes of a decoded
 // format (ASTC's sRGB and linear forms, LDR and HDR of one footprint) decodes the same blocks into other values.
@@ -138,6 +153,11 @@ constexpr bool decodedOwnForm(uint32_t source, uint32_t view)
 // decode.metal's buffer 0: its DecodeStep
 struct DecodeStep {
     uint32_t x, y, blockW, blockH, blocksX, blocksY, rowBytes, form, first;
+};
+
+struct DecodeComputeStep {
+    DecodeStep step;
+    uint32_t width, height;
 };
 
 // A level's blocks along a side of `texels`: at least one

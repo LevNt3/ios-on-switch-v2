@@ -158,6 +158,7 @@
     "opaque277": "0xfffffff009d35f68",
     "opaque278": "0xfffffff009d35fb0",
     "opaque279": "0xfffffff009d35fbc",
+    "createIOBuffer": "0xfffffff009d36150",
     "opaque193": "0xfffffff009d362b8",
     "opaque194": "0xfffffff009d37f28",
     "opaque283": "0xfffffff009d38654",
@@ -231,8 +232,7 @@
     "switch_original_xhci_usb3_port": "0xfffffff009d6c508",
     "gMetaClass": "0xfffffff00aece6d0",
     "switch_original_xhci_typec_usb2_port": "unported",
-    "switch_original_xhci_typec_usb3_port": "unported",
-    "createIOBuffer": "0xfffffff009d36150"
+    "switch_original_xhci_typec_usb3_port": "unported"
   },
   "found": {
     "C2": "stores the vtable",
@@ -242,6 +242,7 @@
     "clientBufferOptions": "offset shown by b945b008 at 0xfffffff009c1d338",
     "close": "slot 89 by PAC of _ZN9IOService5closeEPS_j",
     "copyMapper": "slot 240 by PAC of _ZN22AppleUSBHostController10copyMapperEv",
+    "createIOBuffer": "slot 231 by hint",
     "createPort": "slot 295 by hint",
     "didTerminate": "slot 77 by PAC of _ZN9IOService12didTerminateEPS_jPb",
     "free": "slot 14 by PAC of _ZN8OSObject4freeEv",
@@ -277,8 +278,7 @@
     "switch_original_xhci_usb3_port": "allocates 0x428 bytes of AppleUSB30XHCIPort and calls its slot 240, as the USB 2.0 one; base createPort's USB 3 call (0xfffffff009d41b10)",
     "systemWillShutdown": "slot 79 by PAC of _ZN9IOService18systemWillShutdownEj",
     "terminate": "slot 94 by PAC of _ZN9IOService9terminateEj",
-    "vtable": "metaclass initialiser",
-    "createIOBuffer": "slot 231 by hint"
+    "vtable": "metaclass initialiser"
   },
   "hints": {
     "fields": {

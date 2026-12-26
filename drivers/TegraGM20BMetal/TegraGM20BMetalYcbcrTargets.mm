@@ -30,8 +30,9 @@ static gm20b::Pipeline *packState(const char *name)
 
 static gm20b::Pipeline *loadState(const gm20b::Texture &t)
 {
+    const uint32_t standInFormat = t.planarStandIn ? t.planarStandIn->format : gm20b::kYcbcrTargetStandIn;
     return t.ycbcrStore->plane ? gRM->raw->ycbcrLoadPipeline(t.ycbcrStore->plane)
-                               : packState(gm20b::ycbcrLoadState(t.ycbcr));
+                               : packState(gm20b::ycbcrLoadState(t.ycbcr, standInFormat));
 }
 
 // A one-plane 4:2:2 target whose pairs' rows overlap: its luma and chroma images are stored, then its pair bytes drawn from
@@ -87,15 +88,15 @@ void makeYcbcrTarget(gm20b::Texture &t, uint32_t pixelFormat, const gm20b::Ycbcr
 
 // A target without a stand-in is one made without render-target usage (Metal's validation stops the pass) or one whose
 // stand-in or store states the device could not make; a loaded one draws the pack's own load and tile-masked store states
-const char *ycbcrTargetPassRefusal(const gm20b::Texture &t, MTLRenderPassColorAttachmentDescriptor *a)
+const char *ycbcrTargetPassRefusal(const gm20b::Texture &t, MTLLoadAction loadAction, uint32_t pixelFormat)
 {
-    const char *why = !t.planarStandIn || !t.ycbcrStore   ? "a YCbCr texture with no stand-in as a render target"
-                      : a.loadAction != MTLLoadActionLoad ? nullptr
+    const char *why = !t.planarStandIn || !t.ycbcrStore ? "a YCbCr texture with no stand-in as a render target"
+                      : loadAction != MTLLoadActionLoad ? nullptr
                       : loadable(t) ? nullptr
                                     : "a YCbCr target loaded: the pack has no load or tile-masked store state for it";
     if (why)
-        SWITCH_REFUSE_DETAIL("gm20b", "pass.ycbcr", a.loadAction, "%ux%u format %u: %s: the command buffer fails",
-                             t.width, t.height, uint32_t(a.texture.pixelFormat), why);
+        SWITCH_REFUSE_DETAIL("gm20b", "pass.ycbcr", loadAction, "%ux%u format %u: %s: the command buffer fails",
+                             t.width, t.height, pixelFormat, why);
     return why;
 }
 
@@ -249,6 +250,13 @@ static bool remadeForStandIn(uint32_t format)
 
 uint32_t standInTargetFormat(MTLRenderPipelineDescriptor *d)
 {
+    uint32_t formats[8];
+    if (__builtin_expect(gm20bReadRenderPipelineColorFormats(d, formats), 1)) {
+        for (NSUInteger c = 0; c < 8; c++)
+            if (formats[c] && remadeForStandIn(formats[c]))
+                return formats[c];
+        return 0;
+    }
     for (NSUInteger c = 0; c < 8; c++)
         if (const uint32_t format = uint32_t(d.colorAttachments[c].pixelFormat); remadeForStandIn(format))
             return format;

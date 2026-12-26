@@ -83,7 +83,7 @@ static BOOL switch_set_ipa_handler(id<SwitchContainerRecord> record, NSError **e
            forContentType:identifier
         completionHandler:completion];
 #endif
-    if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)))
+    if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC)))
         return switch_container_failure(error, @"LaunchServices did not finish setting the IPA handler");
     if (!succeeded) {
         if (failure && error)
@@ -116,9 +116,8 @@ static BOOL switch_ipa_handler_matches(NSString *path, NSString *identifier)
     if (!bindingClass || ![bindingClass instancesRespondToSelector:@selector(initWithTypeIdentifier:error:)])
         return NO;
     NSError *error = nil;
-    id<SwitchClaimBinding> binding = [(id<SwitchClaimBinding>)[bindingClass alloc]
-        initWithTypeIdentifier:@"com.apple.itunes.ipa"
-                         error:&error];
+    id<SwitchClaimBinding> binding =
+        [(id<SwitchClaimBinding>)[bindingClass alloc] initWithTypeIdentifier:@"com.apple.itunes.ipa" error:&error];
     id<SwitchContainerRecord> bundle =
         [binding respondsToSelector:@selector(bundleRecord)] ? [binding bundleRecord] : nil;
     if (![bundle respondsToSelector:@selector(bundleIdentifier)] ||

@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -29,52 +29,37 @@ filegroup(
     ],
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "u_format_gen_h",
-    srcs = [
-        "u_format.yaml",
-        "u_format_pack.py",
-        "u_format_parse.py",
+    srcs = ["u_format.yaml"],
+    args = [
+        "{in:u_format.yaml}",
+        "--enums",
     ],
-    outs = [
-        "u_format_gen.h",
-    ],
-    cmd = "$(execpath :u_format_table) $(execpath u_format.yaml) --enums > $(execpath u_format_gen.h)",
-    tools = [
-        ":u_format_table",
-    ],
+    outs = ["u_format_gen.h"],
+    stdout_out = "u_format_gen.h",
+    tool = ":u_format_table",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "u_format_pack_h",
-    srcs = [
-        "u_format.yaml",
-        "u_format_pack.py",
-        "u_format_parse.py",
+    srcs = ["u_format.yaml"],
+    args = [
+        "{in:u_format.yaml}",
+        "--header",
     ],
-    outs = [
-        "u_format_pack.h",
-    ],
-    cmd = "$(execpath :u_format_table) $(execpath u_format.yaml) --header > $(execpath u_format_pack.h)",
-    tools = [
-        ":u_format_table",
-    ],
+    outs = ["u_format_pack.h"],
+    stdout_out = "u_format_pack.h",
+    tool = ":u_format_table",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "u_format_table_c",
-    srcs = [
-        "u_format.yaml",
-        "u_format_pack.py",
-        "u_format_parse.py",
-    ],
-    outs = [
-        "u_format_table.c",
-    ],
-    cmd = "$(execpath :u_format_table) $(execpath u_format.yaml) > $(execpath u_format_table.c)",
-    tools = [
-        ":u_format_table",
-    ],
+    srcs = ["u_format.yaml"],
+    args = ["{in:u_format.yaml}"],
+    outs = ["u_format_table.c"],
+    stdout_out = "u_format_table.c",
+    tool = ":u_format_table",
 )
 
 py_binary(

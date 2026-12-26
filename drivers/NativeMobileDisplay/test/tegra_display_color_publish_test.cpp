@@ -469,4 +469,43 @@ TEST_F(ColourPublish, NoHoldOutlivesTheDisplay)
     EXPECT_EQ(gHolds.load(), 0);
 }
 
+// SC7 restore applies the current generation directly and releases any pre-SC7 frame-end holds so idle never stays at 60 Hz.
+TEST_F(ColourPublish, RestoreReleasesPreSc7Holds)
+{
+    setters.set(inverted);
+    setters.set(warmer);
+    EXPECT_EQ(gHolds.load(), 2);
+    EXPECT_EQ(unit.holdsOut(), 2u);
+
+    DcModel coldDc;
+    unit.restore(coldDc);
+    EXPECT_EQ(gHolds.load(), 0);
+    EXPECT_EQ(unit.holdsOut(), 0u);
+    coldDc[kDcStateControl] = kGeneralUpdate | kGeneralActReq;
+    coldDc.boundary();
+    EXPECT_EQ(coldDc.differs(unit.newest().tables), "");
+}
+
+// Primary-IRQ frameEnd() uses a bounded claim loop instead of spinning unboundedly when the setter publishes concurrently.
+TEST_F(ColourPublish, BoundedClaimDefersCleanlyUnderContention)
+{
+    std::atomic<bool> stop{false};
+    std::thread churn([&] {
+        for (int i = 0; !stop && i < 2000; ++i) {
+            setters.set(i % 2 ? inverted : warmer);
+        }
+    });
+    for (int i = 0; i < 200; ++i) {
+        unit.frameEnd(dc);
+        dc.boundary();
+        unit.frameEndAction(dc, true);
+    }
+    stop = true;
+    churn.join();
+    settle();
+    EXPECT_EQ(dc.differs(unit.newest().tables), "");
+    EXPECT_EQ(unit.holdsOut(), 0u);
+    EXPECT_EQ(gHolds.load(), 0);
+}
+
 }  // namespace

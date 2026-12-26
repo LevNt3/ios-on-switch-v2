@@ -43,6 +43,7 @@
 #include <subdev/clk/gk20a.h> /* gk20a_clk.parent_rate: clk_measure()'s reference */
 #include <subdev/devinit.h>
 #include <subdev/fb.h>
+#include <subdev/instmem.h>
 #include <subdev/ltc.h>
 #include <subdev/mmu.h>
 #include <subdev/timer.h>
@@ -79,7 +80,6 @@
 #include "SwitchGpuWriterPromise.h"
 #include "SwitchGpuPromiseGiveUp.h"
 #include "SwitchGpuJobTiming.h"
-#include "SwitchGpuProfileSequence.h"
 #include "SwitchGpuTimeline.h"
 #include "SwitchGpuChannelPolicy.h"
 #include "SwitchGpuPresentTokens.h"
@@ -113,8 +113,12 @@ struct gpu_state {
 	struct nvif_device dev;
 	struct nvif_mmu mmu;
 	int mem_type;
-	struct mutex lock; /* serialises every nvif call (nouveau holds cli->mutex likewise) */
+	struct mutex lock;      /* power/lifecycle/ZBC/timestamp serialization */
+	struct mutex mem_lock;  /* nvif_mem_ctor/dtor (under SC7 gate) */
+	struct mutex vm_lock;   /* nvif_vmm_ctor/dtor (under SC7 gate) */
+	struct mutex chan_lock; /* nvif channel/object ctor/dtor (under SC7 gate) */
 	int railed; /* rail-gated (TegraGM20BRail.h): powered down, under tgm_gpu.lock; the gate shut */
+	int shutting_down;
 };
 extern struct gpu_state tgm_gpu;
 
@@ -157,6 +161,7 @@ extern struct mutex tgm_gate_lock;
 void tgm_gate_enter(void);
 int cpu_number(void);
 int tgm_clk_raise(char *line, unsigned int len);
+int tgm_clk_raised_khz(void);
 void tgm_clk_suspend(struct nvkm_device *device);
 int tgm_m2_device_init(struct nvkm_device *device, const char **at);
 extern u64 tgm_cpu_zeroes, tgm_cpu_zero_bytes;
@@ -179,6 +184,9 @@ struct tgm_vm {
 	u32 bind_target;
 	/* Cached PDB_ONE MEM_OP_C/D pair for per-VM GMMU TLB invalidation (0 when unset). */
 	u32 tlb_mem_op_c, tlb_mem_op_d;
+	/* Cached 0x100cb8 PDB address + target for CPU-side PDB_ONLY MMU TLB invalidation. */
+	u32 pd_inval_addr;
+	u32 raw_l2_writable;
 };
 
 struct switch_gpu_memory_view {
@@ -222,11 +230,6 @@ int tgm_vm_map_raw(struct tgm_vm *vm, uint64_t va, uint64_t range, struct tgm_me
 #define CHAN_GPFIFO_BYTES \
 	0x8000 /* 4096 entries, including a full 1024-entry job and its kernel packets */
 #define CHAN_STAMPS (CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES + 0x800)
-#define CHAN_PROF                              \
-	(CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES + \
-	 0x1000) /* one 16-byte stamp per push, TGM_PROF_MAX */
-_Static_assert(TGM_PROF_MAX * 16 <= 0x1000,
-	       "the push profile's stamps fit the channel's semaphore page above CHAN_PROF");
 #define CHAN_NSTAMPS \
 	64 /* by seqno; one record = two 16-byte semaphore releases (payload, 0, PTIMER ns) */
 #define TGM_STAT_LATER (1u << 0)
@@ -251,6 +254,8 @@ struct tgm_chan {
 	struct switch_gpu_timeline *timeline;
 	struct tgm_vm *vm;
 	struct tgm_tlb_chan tlb; /* the space's GPU-ordered maps this channel has invalidated for */
+	u32 bind_cap;
+	u8 bind_capped;
 	struct nvif_object user;
 	struct nvif_object obj[5];
 	struct nvif_event kill;
@@ -323,9 +328,11 @@ struct tgm_chan {
 	u32 wake_tag;
 	void (*fenced)(void *arg); /* tgm_chan_on_fence */
 	void *fenced_arg;
+#if TGM_JOB_STAMPS
+	u32 stat_done; /* the last seqno whose stamps were read (gpu_fenced.h stats_fences) */
+#endif
 #if TGM_STATS
-	u32 stat_done; /* stats: last seqno whose latency was counted, submit times by seqno */
-	u64 stat_sub_ns[CHAN_NSTAMPS];
+	u64 stat_sub_ns[CHAN_NSTAMPS]; /* stats: submit times by seqno */
 	u64 stat_sub_ptimer[CHAN_NSTAMPS];
 	u8 stat_kick[CHAN_NSTAMPS];    /* stats: what each high kick found (tgm_sched_kick) */
 	u8 stat_foreign[CHAN_NSTAMPS]; /* TGM_STAT_* per-seqno marks */
@@ -343,24 +350,6 @@ struct tgm_chan {
 	} stat_job[CHAN_NSTAMPS];
 	struct switch_gpu_job_run stat_run;
 	struct switch_gpu_job_window stat_jobs;
-#if TGM_PROF
-	/* push profile: the profiled submission in flight (0: none), its pushes' classes, and this window's GPU time by
-	 * class (PTIMER units) and the pushes counted, for its owner */
-	u32 prof_seqno, prof_first, prof_count,
-		prof_subs; /* prof_seqno: the job's last, prof_first its first */
-	u32 prof_stamped, prof_stamps,
-		prof_spans; /* this window's jobs kicked with stamps, their stamps, spans read */
-	u64 prof_span;      /* those spans (PTIMER units) */
-	u8 prof_cls[TGM_PROF_MAX], prof_ilk[TGM_PROF_MAX];
-	u16 prof_draws[TGM_PROF_MAX], prof_sdraws[TGM_PROF_MAX], prof_kpx[TGM_PROF_MAX],
-		prof_twin[TGM_PROF_MAX];
-	struct switch_gpu_prof_seq prof_run,
-		prof_slow; /* the profile being read, the window's slowest */
-	u64 prof_ns[TGM_PC_COUNT];
-	u32 prof_n[TGM_PC_COUNT];
-	u64 prof_dn[TGM_PC_COUNT],
-		prof_sdn[TGM_PC_COUNT]; /* draws, and draws shaded per sample, by class */
-#endif
 #endif
 	struct tgm_hang_log hang;
 	/* tgm_hang_recover: its GPFIFO and pushbuffer GET as last read, and when they last moved */
@@ -419,10 +408,22 @@ void tgm_engine_state(char *buf, unsigned int len);
 #define RAMFC_TIMESLICE_HIGH 0x100080c3
 void tgm_ramfc_write(u32 chid, u32 offset, u32 value);
 #if TGM_DEBUG_PROBES
+extern int tgm_sc7_waking;
+#define tgm_sc7_trail(...)                                              \
+	do {                                                            \
+		if (__atomic_load_n(&tgm_sc7_waking, __ATOMIC_ACQUIRE)) \
+			tgm_trail_impl(__VA_ARGS__);                    \
+	} while (0)
 u32 tgm_ramfc_read(u32 chid, u32 offset);
 /* gpu_rail_probe.c */
 void tgm_rail_wake_seen(u32 coeff);
 int tgm_probe_fence(u32 *chid, u64 *us);
+#else
+#define tgm_sc7_trail(...)                           \
+	do {                                         \
+		if (0)                               \
+			tgm_trail_impl(__VA_ARGS__); \
+	} while (0)
 #endif
 void tgm_acquire_arm(u32 chid);
 
@@ -466,9 +467,11 @@ extern struct iso_state tgm_iso;
 /* CONTRACT.md error codes: 1 MMU fault, 2 GR exception, 3 host error, 4 timeout (a hang, tgm_hang_recover) */
 #define HANG_REPORT "hang: "
 int tgm_chan_killed(struct nvif_event *event, void *repv, u32 repc);
+void tgm_chan_abort_offline(struct tgm_chan *chan);
 void tgm_chan_isolate(struct tgm_chan *chan, const char *report, u64 now);
 int tgm_errors_contained(const char *errors);
 void tgm_iso_deadline(void *arg);
+void tgm_iso_suspend(void);
 enum tgm_hang tgm_hang_recover(struct tgm_chan *late, const char *who, u32 seqno, u64 waited_ns);
 /* gpu_reload.c, tgm_live_lock held: tgm_hang_recover's TGM_HANG_RELOAD. 1 if an engine was reset under chan's context
  * load; a second stuck load with nothing completed since panics. */
@@ -537,11 +540,6 @@ void tgm_stats_waits(u64 ms);
 void tgm_stats_mem(u64 ms);
 void tgm_stats_l2_inval_window(void);
 
-/* Submit-to-fence latency (CPU clock), seen from the fence's nonstall interrupt (every channel's handler runs on each
- * one), and from the GPU's stamps (PTIMER): queue = the GPU started the submission - the kernel kicked it, exec = the
- * GPU finished it (L2 flush included) - started it. The present channel's stamps time its copy instead. */
-const char *tgm_prof_name(unsigned int c, char *buf, unsigned int len);
-
 void tgm_present_stats(u32 *presents, u64 *sum, u64 *max);
 void tgm_scrub_stats(char *buf, unsigned int len, u64 window_ms);
 
@@ -602,6 +600,7 @@ struct idle_state {
 };
 extern struct idle_state tgm_idle;
 int tgm_clock_ceiling_restore(void);
+int tgm_clock_policy_ceiling_khz(void);
 const char *tgm_idle_wake(void);
 u64 tgm_idle_raise(void);
 void tgm_idle_start(void);
@@ -611,7 +610,10 @@ extern u64 tgm_high_end_ns, tgm_high_end_pt;
 static void present_fenced(struct tgm_chan *chan);
 static void scrub_fenced(struct tgm_chan *chan);
 void tgm_chan_ramfc_due(struct tgm_chan *chan);
-/* gpu_chan_level.c, chan_new under tgm_gpu.lock: the new channel's timeslice (high when critical) and acquire timeout */
+void tgm_chan_ramfc_kick(struct tgm_chan *chan);
+void tgm_chan_ramfc_drain(void);
+void tgm_chan_ramfc_suspend(void);
+/* gpu_chan_level.c, chan_new: the new channel's timeslice (high when critical) and acquire timeout */
 int tgm_chan_ramfc_open(struct tgm_chan *chan, int critical);
 
 static int chan_push_wait(struct tgm_chan *chan, u32 push_nr);
@@ -651,6 +653,7 @@ extern struct fences_state tgm_fence_pages;
 /* gpu_anchor.c: the clock anchor of a power-up (after its timer init), and a fence page's copy of them all */
 void tgm_clock_anchor_publish(struct nvkm_device *device);
 void tgm_clock_anchors_fill(u32 page);
+u64 tgm_clock_ptimer_now(void);
 extern u64 tgm_fences_pas[];
 extern struct tgm_mem *tgm_fences_mem;
 int tgm_fences_map(struct tgm_vm *vm);
@@ -710,6 +713,9 @@ void tgm_promise_kept_first(uint32_t offset, uint32_t value);
 extern const struct switch_gpu_promise_fence tgm_promise_fence;
 int tgm_promise_giveup_open(void);
 void tgm_promise_pass(void);
+void tgm_promise_sleep_drain(void);
+void tgm_promise_quiesce(void);
+void tgm_promise_unquiesce(void);
 /* tgm_live_lock held: tgm_chan_check_progress for a waiter whose only hold on the channel is that lock */
 uint64_t tgm_chan_check_progress_locked(struct tgm_chan *chan, const char *who, uint32_t seqno);
 void tgm_present_promise_watch(struct switch_gpu_backing_token *kept);
@@ -812,6 +818,7 @@ void tgm_present_redo_work(void *unused);
 void tgm_present_redo_kick(void);
 /* gpu_present_deadline.c: the present's deadline work item */
 void tgm_present_deadline(void *arg);
+void tgm_present_suspend(void);
 #if TGM_DEBUG_PROBES
 /* gpu_copy_reset.c (TegraGM20BCopyResetABI.h): the armed present is taken by present_copy, looked at on the present
  * channel's nonstall interrupts, and its redo and completion are counted */
@@ -880,11 +887,24 @@ struct scrub_state {
 };
 extern struct scrub_state tgm_scrub;
 void tgm_scrub_open(void);
+void tgm_scrub_suspend(void);
 void tgm_scrub_stats(char *buf, unsigned int len, u64 window_ms);
 void tgm_rail_up_locked(const void *site);
 /* gpu_zcull.c: zcull's layout read from GR's registers, once GR is up (m2) */
 void tgm_zcull_init(struct nvkm_device *device);
 #pragma GCC visibility pop
+
+extern int tgm_rail_shutdown_begin(void);
+extern void switch_gpu_pack_shutdown(void);
+extern void switch_gpu_pack_sleep_begin(void);
+extern void switch_gpu_pack_sleep_end(void);
+extern void switch_gpu_compiler_shutdown(void);
+extern void switch_gpu_bridge_suspend(void);
+extern void switch_gpu_cached_zero_suspend(void);
+extern void switch_gpu_vm_compress_suspend(void);
+extern void switch_gpu_cde_suspend(void);
+extern void switch_gpu_backing_suspend(void);
+extern void switch_gpu_backing_resume(void);
 
 #include "SwitchGpuFenceWaiter.h"
 #include "SwitchGpuIdleCount.h"

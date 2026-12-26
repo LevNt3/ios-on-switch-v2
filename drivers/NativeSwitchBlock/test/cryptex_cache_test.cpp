@@ -115,9 +115,11 @@ TEST(CryptexCache, AColdMissReadsItsWholeWindowOnceAndNeighboursWaitForIt)
     EXPECT_EQ(c.waiting, 0u) << "a held block is not ready";
     EXPECT_TRUE(rig.copyOut(c, 0, kSwitchWindowBlocks - 1, 1));
     rig.cache.release(&c, true);
+#if SWITCH_CRYPTEX_CACHE_STATS
     EXPECT_EQ(rig.cache.stats().ready, 1u);
     EXPECT_EQ(rig.cache.stats().reads, 1u);
     EXPECT_EQ(rig.cache.stats().served, 4u);
+#endif
     EXPECT_EQ(rig.cache.check(), nullptr);
 }
 
@@ -232,8 +234,10 @@ TEST(CryptexCache, ReadAheadReadsExactlyItsBlocksAndRequestsFindThem)
     // Read ahead again: nothing left to read.
     EXPECT_EQ(rig.cache.readAhead(0, kStart, kEnd - kStart, 200, reads, &n), kSwitchWindowBlocks - kStart);
     EXPECT_EQ(n, 0u);
+#if SWITCH_CRYPTEX_CACHE_STATS
     EXPECT_EQ(rig.cache.stats().aheadBlocks, kEnd - kStart);
     EXPECT_EQ(rig.cache.stats().aheadServed, 2u);
+#endif
     EXPECT_EQ(rig.cache.check(), nullptr);
 }
 
@@ -245,7 +249,9 @@ TEST(CryptexCache, ALargeRequestIsTakenOnlyWhenItsBlocksAreAllHere)
     uint32_t n = 0;
     SwitchCacheRequest big{};
     EXPECT_FALSE(rig.cache.plan(&big, 0, 0, kTwoWindows, 300, SwitchCache::kCoveredOnly, reads, 32, &n));
+#if SWITCH_CRYPTEX_CACHE_STATS
     EXPECT_EQ(rig.cache.stats().refused, 1u);
+#endif
     for (uint64_t at = 0; at < kTwoWindows;)
         at += rig.cache.readAhead(0, at, kTwoWindows - at, 300, reads + (at ? 1 : 0), &n);
     ASSERT_TRUE(rig.cache.plan(&big, 0, 0, kTwoWindows, 300, SwitchCache::kCoveredOnly, reads + 2, 30, &n));
@@ -279,7 +285,9 @@ TEST(CryptexCache, AFailedReadFailsItsWaitersAndIsReadAgain)
     EXPECT_EQ(list(rig.finish(reads[0], true)).size(), 1u);
     EXPECT_TRUE(rig.copyOut(b, 0, 3, 1));
     rig.cache.release(&b, true);
+#if SWITCH_CRYPTEX_CACHE_STATS
     EXPECT_EQ(rig.cache.stats().failed, 1u);
+#endif
     EXPECT_EQ(rig.cache.check(), nullptr);
 }
 
@@ -298,7 +306,9 @@ TEST(CryptexCache, WindowsInUseAreNeverReusedOrRetired)
     EXPECT_EQ(rig.cache.retire(0), nullptr);
     rig.cache.release(&a, true);
     ASSERT_TRUE(rig.cache.plan(&b, 0, kSwitchWindowBlocks + 2, 1, 200, SwitchCache::kReadAround, reads, 32, &n));
+#if SWITCH_CRYPTEX_CACHE_STATS
     EXPECT_EQ(rig.cache.stats().evicted, 1u) << "unserved blocks of the first window were evicted";
+#endif
     EXPECT_EQ(list(rig.finish(reads[0], true)).size(), 1u);
     rig.cache.release(&b, true);
     SwitchWindow *w = rig.cache.retire(0);
@@ -335,7 +345,9 @@ TEST(CryptexCache, FullyServedWindowsAreReusedFirst)
     ASSERT_TRUE(rig.cache.plan(&c, 0, 500, 1, 1000, SwitchCache::kReadAround, reads, 32, &n));
     rig.finish(reads[0], true);
     rig.cache.release(&c, true);
+#if SWITCH_CRYPTEX_CACHE_STATS
     EXPECT_EQ(rig.cache.stats().evicted, 0u);
+#endif
     ASSERT_TRUE(rig.cache.plan(&b, 0, kSwitchWindowBlocks + 1, 1, 1000, SwitchCache::kReadAround, reads, 32, &n));
     EXPECT_EQ(n, 0u) << "window 1 was reused instead";
     rig.cache.release(&b, true);
@@ -504,9 +516,11 @@ TEST(CryptexCache, RandomTrafficAgainstAModel)
         for (auto &q : live)
             ASSERT_TRUE(q->done) << "a request never completed";
         ASSERT_EQ(rig.cache.check(), nullptr);
+#if SWITCH_CRYPTEX_CACHE_STATS
         const SwitchCacheStats &s = rig.cache.stats();
         ASSERT_LE(s.aheadServed, s.aheadBlocks);
         ASSERT_LE(s.aheadServed, s.served);
+#endif
     }
     printf("cryptex cache: %lu requests (%lu refused), %lu reads, %lu failed requests\n", requests, refused, readsDone,
            failedRequests);
@@ -568,6 +582,93 @@ TEST(CryptexCache, TryHitInlineAndLarge)
                   &copied),
               0);
     EXPECT_EQ(rig.cache.check(), nullptr);
+}
+
+TEST(CryptexCache, TryHitPinAndCompactSize)
+{
+    static_assert(sizeof(SwitchCachePin) < sizeof(SwitchCacheRequest), "SwitchCachePin omits SwitchWait[]");
+#if SWITCH_CRYPTEX_CACHE_STATS
+    static_assert(sizeof(SwitchCache) >= sizeof(SwitchCacheStats), "stats present when enabled");
+#else
+    static_assert(sizeof(SwitchCache) <= 64, "stats compiled out in release builds");
+#endif
+    Rig rig(8, 32, 64, 64);
+    SwitchCacheRead reads[kSwitchWindowReads];
+    uint32_t n = 0;
+    EXPECT_EQ(rig.cache.readAhead(0, 0, kSwitchWindowBlocks, rig.imageBlocks[0], reads, &n), kSwitchWindowBlocks);
+    for (uint32_t i = 0; i < n; ++i)
+        rig.finish(reads[i], true);
+    EXPECT_EQ(rig.cache.readAhead(0, kSwitchWindowBlocks, kSwitchWindowBlocks, rig.imageBlocks[0], reads, &n),
+              kSwitchWindowBlocks);
+    for (uint32_t i = 0; i < n; ++i)
+        rig.finish(reads[i], true);
+
+    SwitchCachePin pin = {};
+    bool copied = false;
+    const int pinned = rig.cache.tryHit(
+        &pin, 0, 2, 12, rig.imageBlocks[0], false,
+        [](const SwitchWindow *, uint64_t, uint64_t) {
+            return false;
+        },
+        &copied);
+    EXPECT_EQ(pinned, 2);
+    EXPECT_EQ(pin.windows, 2u);
+    rig.cache.release(&pin, true);
+    EXPECT_EQ(pin.windows, 0u);
+    EXPECT_EQ(rig.cache.check(), nullptr);
+}
+
+TEST(CryptexCache, EvictImageDropsOnlyThatImagesIdleWindows)
+{
+    Rig rig(6, 16, 64, 64);
+    SwitchCacheRead reads[kSwitchWindowReads];
+    uint32_t n = 0;
+    ASSERT_EQ(rig.cache.readAhead(0, 0, kSwitchWindowBlocks, 64, reads, &n), kSwitchWindowBlocks);
+    rig.finish(reads[0], true);
+    ASSERT_EQ(rig.cache.readAhead(0, kSwitchWindowBlocks, kSwitchWindowBlocks, 64, reads, &n), kSwitchWindowBlocks);
+    rig.finish(reads[0], true);
+    ASSERT_EQ(rig.cache.readAhead(1, 0, kSwitchWindowBlocks, 64, reads, &n), kSwitchWindowBlocks);
+    rig.finish(reads[0], true);
+
+    SwitchCachePin held = {};
+    bool copied = false;
+    ASSERT_EQ(rig.cache.tryHit(
+                  &held, 0, kSwitchWindowBlocks, 2, 64, false,
+                  [](const SwitchWindow *, uint64_t, uint64_t) {
+                      return false;
+                  },
+                  &copied),
+              2);
+    rig.cache.evictImage(0);
+    EXPECT_EQ(rig.cache.check(), nullptr);
+
+    SwitchCachePin probe = {};
+    EXPECT_EQ(rig.cache.tryHit(
+                  &probe, 0, 0, 1, 64, false,
+                  [](const SwitchWindow *, uint64_t, uint64_t) {
+                      return false;
+                  },
+                  &copied),
+              0);
+    EXPECT_EQ(rig.cache.tryHit(
+                  &probe, 1, 0, 1, 64, false,
+                  [](const SwitchWindow *, uint64_t, uint64_t) {
+                      return false;
+                  },
+                  &copied),
+              2);
+    rig.cache.release(&probe, true);
+
+    rig.cache.release(&held, true);
+    rig.cache.evictImage(0);
+    EXPECT_EQ(rig.cache.check(), nullptr);
+    EXPECT_EQ(rig.cache.tryHit(
+                  &probe, 0, kSwitchWindowBlocks, 1, 64, false,
+                  [](const SwitchWindow *, uint64_t, uint64_t) {
+                      return false;
+                  },
+                  &copied),
+              0);
 }
 
 }  // namespace

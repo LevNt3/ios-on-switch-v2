@@ -26,36 +26,23 @@ void switch_gpu_backing_drop_token(const switch_gpu_backing_token &token)
 		ops->release_token(&token);
 }
 
+void switch_gpu_backing_drop_held(const switch_gpu_backing_token &token, const void *handle)
+{
+	if (handle)
+		if (const auto *timeline = switch_gpu_backing_timeline_ops(token.engine);
+		    timeline && timeline->release_handle) {
+			timeline->release_handle(handle, 1u);
+			return;
+		}
+	switch_gpu_backing_drop_token(token);
+}
+
 void switch_gpu_backing_sort_uses(switch_gpu_backing_use *uses, uint32_t count)
 {
-	uint32_t sorted = 1;
-	while (sorted < count && uses[sorted - 1].backing->id <= uses[sorted].backing->id)
-		++sorted;
-	if (sorted >= count)
-		return;
-	const auto swap = [&](uint32_t a, uint32_t b) {
-		const auto value = uses[a];
-		uses[a] = uses[b];
-		uses[b] = value;
-	};
-	const auto sift = [&](uint32_t root, uint32_t end) {
-		while (root < end / 2) {
-			uint32_t child = root * 2 + 1;
-			if (child + 1 < end &&
-			    uses[child].backing->id < uses[child + 1].backing->id)
-				++child;
-			if (uses[root].backing->id >= uses[child].backing->id)
-				break;
-			swap(root, child);
-			root = child;
-		}
-	};
-	for (uint32_t root = count / 2; root; --root)
-		sift(root - 1, count);
-	for (uint32_t end = count; end > 1; --end) {
-		swap(0, end - 1);
-		sift(0, end - 1);
-	}
+	switch_gpu_ownership::heap_sort(
+		uses, count, [](const switch_gpu_backing_use &a, const switch_gpu_backing_use &b) {
+			return a.backing->id < b.backing->id;
+		});
 }
 
 namespace
@@ -93,7 +80,8 @@ void switch_gpu_backing_prune_locked(switch_gpu_backing *backing)
 		if (acquired) {
 			if (acquired == 1 && backing->host_acquire_epoch == backing->host_epoch)
 				backing->host_visible_epoch = backing->host_epoch;
-			switch_gpu_backing_drop_token(backing->host_acquire);
+			switch_gpu_backing_drop_held(backing->host_acquire,
+						     backing->host_acquire_handle);
 			backing->host_acquire = {};
 			backing->host_acquire_handle = nullptr;
 		}
@@ -120,7 +108,7 @@ void switch_gpu_backing_prune_locked(switch_gpu_backing *backing)
 			const bool current_writer = (access.access & SWITCH_GPU_BACKING_WRITE) &&
 						    access.content == backing->content;
 			if (!current_writer) {
-				switch_gpu_backing_drop_token(access.token);
+				switch_gpu_backing_drop_held(access.token, access.handle);
 				backing->accesses[i] = backing->accesses[--backing->access_count];
 			} else {
 				++i;
@@ -139,32 +127,47 @@ uint32_t merge(uint32_t a, uint32_t b)
 
 int prepare_access_slot_locked(switch_gpu_backing *backing,
 			       const switch_gpu_backing_token &completion, uint32_t access,
-			       uint32_t *out_slot)
+			       bool bits32, const switch_gpu_backing_timeline_refs *timeline,
+			       uint32_t *out_slot, bool *no_conflict)
 {
+	*no_conflict = false;
 	const uint32_t kind = access_kind(access);
 	if (!backing->host_acquire.engine) {
 		if (!backing->access_count) {
 			*out_slot = 0;
+			*no_conflict = true;
 			return 0;
 		}
+		const bool is_write = (access & SWITCH_GPU_BACKING_WRITE) != 0;
 		uint32_t match = backing->access_count;
 		bool pending = false;
 		bool can_drop_other = false;
 		bool invalid_order = false;
+		bool has_conflict = false;
 		for (uint32_t j = 0; j < backing->access_count; ++j) {
 			auto &entry = backing->accesses[j];
 			const bool same = switch_gpu_backing_same_timeline(entry.token, completion);
 			if (same) {
-				if (!switch_gpu_backing_later(completion, entry.token)) {
+				const bool later =
+					bits32 ? int32_t(uint32_t(completion.value -
+								  entry.token.value)) > 0
+					       : int64_t(completion.value - entry.token.value) > 0;
+				if (!later) {
 					invalid_order = true;
 					break;
 				}
 				if (entry.access == kind)
 					match = j;
 			}
-			const int st = switch_gpu_backing_access_status(entry);
+			const int st = (timeline && entry.handle &&
+					entry.token.engine == completion.engine)
+					       ? timeline->status(entry.handle, &entry.token)
+					       : switch_gpu_backing_access_status(entry);
 			if (st == 0) {
 				pending = true;
+				if (!same &&
+				    (is_write || (entry.access & SWITCH_GPU_BACKING_WRITE)))
+					has_conflict = true;
 			} else {
 				if (st < 0)
 					switch_gpu_backing_note_failure_locked(backing, entry, st);
@@ -177,6 +180,7 @@ int prepare_access_slot_locked(switch_gpu_backing *backing,
 		}
 		if (!invalid_order && (pending || !can_drop_other)) {
 			*out_slot = match;
+			*no_conflict = !has_conflict;
 			return 0;
 		}
 	}
@@ -196,8 +200,14 @@ int prepare_access_slot_locked(switch_gpu_backing *backing,
 int retain_completion(switch_gpu_backing_transaction *transaction, uint32_t refs,
 		      const void *replaced)
 {
-	if (!refs && replaced) {
+	if (!refs && (replaced || !transaction->count)) {
 		transaction->handle = replaced;
+		return 0;
+	}
+	if (replaced && transaction->timeline->retain_handle) {
+		transaction->timeline->retain_handle(replaced, refs);
+		transaction->handle = replaced;
+		transaction->refs = refs;
 		return 0;
 	}
 	const int result =
@@ -297,9 +307,11 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 		    (writers || (readers && (uses[i].access & SWITCH_GPU_BACKING_WRITE))))
 			result = -16;
 		uint32_t slot = backing->access_count;
+		bool no_conflict = false;
 		if (!result)
-			result = prepare_access_slot_locked(backing, *completion, uses[i].access,
-							    &slot);
+			result = prepare_access_slot_locked(
+				backing, *completion, uses[i].access, ops->value_bits == 32,
+				transaction->timeline, &slot, &no_conflict);
 		if (completion->engine == SWITCH_GPU_ENGINE_GM20B &&
 		    backing->host_visible_epoch != backing->host_epoch)
 			transaction->host_written = 1;
@@ -314,14 +326,16 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 			break;
 		if (slot < (1u << (32 - kUseSlotShift)))
 			uses[i].reserved = (uses[i].reserved & ((1u << kUseSlotShift) - 1u)) |
-					   kUseHasSlot | (slot << kUseSlotShift);
+					   kUseHasSlot | (no_conflict ? kUseNoConflict : 0u) |
+					   (slot << kUseSlotShift);
 		refs += fresh + host_acquire_wanted(*backing, *completion);
 		++transaction->prepared;
 		if (uses[i].access & SWITCH_GPU_BACKING_WRITE)
 			result = switch_gpu_backing_writer_prepare_locked(backing, *completion);
 		if (result)
 			break;
-		if (backing->dirty & SWITCH_GPU_BACKING_CPU_DIRTY) {
+		if (__atomic_load_n(&backing->dirty, __ATOMIC_RELAXED) &
+		    SWITCH_GPU_BACKING_CPU_DIRTY) {
 			transaction->host_written = 1;
 			const uint64_t size = uint64_t(backing->pages->count) << 12;
 			if (!(uses[i].reserved & kUseCleaned) && backing->clean_start < size) {
@@ -338,7 +352,9 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 			// A CPU writer still holding the backing (a submission proceeds beside it) may write more before the
 			// next job reads it: that job cleans again.
 			if (!backing->cpu_writers)
-				backing->dirty &= ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY);
+				__atomic_fetch_and(&backing->dirty,
+						   ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY),
+						   __ATOMIC_RELEASE);
 			backing->initial_clean = true;
 		}
 	}
@@ -348,10 +364,6 @@ int begin(switch_gpu_backing_use *uses, uint32_t count, switch_gpu_cpu_lease *co
 		result = retain_completion(transaction, refs, replaced);
 	if (result)
 		switch_gpu_backing_abort(transaction);
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-	else
-		transaction->uses_check = uses_digest(transaction->uses, transaction->count);
-#endif
 	return result;
 }
 }  // namespace

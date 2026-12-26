@@ -576,6 +576,13 @@ fn block_values(
             families.reads_indexed(&index, body, id, inst, |r| import(b.raw(), r));
         }
     }
+    for (b_hdr, lift) in &families.texture.lifted_slices {
+        if let Some((u_vid, _)) = lift.uniform_cond {
+            if let Some(v) = values.value(u_vid) {
+                import(b_hdr.raw(), v);
+            }
+        }
+    }
     // The sets that built the lists are gone; their peak is charged with the emitter.
     let scratch = tree_bytes(crossing_count, std::mem::size_of::<ValueId>())
         + tree_bytes(homed, std::mem::size_of::<(ValueId, u32)>())
@@ -917,23 +924,33 @@ impl<'a> Emitter<'a> {
 
     fn emit_inst(&mut self, fb: &mut FunctionBuilder<'_>, id: InstId, v: ValueId) -> BResult<()> {
         if self.cx.plan.families.fragment.guarded.contains(&id) {
-            return self.emit_guarded(fb, id, v);
+            let live = fragment::not_discarded(&mut self.cx, fb)?;
+            return self.emit_guarded(fb, id, v, live);
+        }
+        if self
+            .cx
+            .plan
+            .dispatch
+            .as_ref()
+            .is_some_and(|d| d.masked_guards.contains(&id))
+        {
+            let live = dispatch::in_grid(&mut self.cx, fb)?;
+            return self.emit_guarded(fb, id, v, live);
         }
         self.emit_strategy(fb, id, v)
     }
 
-    /// A side effect a predicated discard site reaches (`FragmentPlan::guarded`), emitted under `if
-    /// !discarded` (`fragment::not_discarded`): a discarded invocation's stores, atomics and image
-    /// writes do not land, as Metal's discarded thread's do not. Its result, an atomic's old value,
-    /// is merged with zero for a discarded invocation, whose atomic Metal does not perform. What
-    /// the arm bound is forgotten after it, as after a predicated segment.
+    /// A side effect or load guarded by `live` (predicated fragment discard or `mask_grid`
+    /// out-of-grid invocation), emitted under `if live`: inactive invocations skip the operation
+    /// and receive zero for any result. What the arm bound is forgotten after it, as after a
+    /// predicated segment.
     fn emit_guarded(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
         id: InstId,
         v: ValueId,
+        live: SValue,
     ) -> BResult<()> {
-        let live = fragment::not_discarded(&mut self.cx, fb)?;
         let mark = self.cx.mark();
         let mut ctx: (&mut Self, Option<TypeId>) = (&mut *self, None);
         let run: ArmFn<'_, (&mut Self, Option<TypeId>)> = Box::new(move |fb, (em, ty)| {

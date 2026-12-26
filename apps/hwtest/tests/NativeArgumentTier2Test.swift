@@ -30,9 +30,7 @@ struct NativeArgumentTier2Test: NativeObjectTest {
                 work.failures.append(wrong)
             }
         }
-        guard let sampler = device.makeSamplerState(descriptor: Self.samplerDescriptor()) else {
-            throw TestFailure("no sampler")
-        }
+        let sampler = try gpu.sampler { $0.supportArgumentBuffers = true }
         let first = try gpu.texture(.rgba8Unorm, 4, 4), second = try gpu.texture(.rgba8Unorm, 4, 4)
         let arguments = try gpu.buffer(24)
         let ids = [first.gpuResourceID._impl, second.gpuResourceID._impl, sampler.gpuResourceID._impl]
@@ -43,16 +41,8 @@ struct NativeArgumentTier2Test: NativeObjectTest {
         let target = try gpu.texture(.rgba8Unorm, 8, 8)
         work.objects += [sampler, first, second, pipeline, target]
         let timing = try await gpu.run { commands in
-            for (texture, colour) in [
-                (first, MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)),
-                (second, MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)),
-            ] {
-                let clear = MTLRenderPassDescriptor()
-                clear.colorAttachments[0].texture = texture
-                clear.colorAttachments[0].loadAction = .clear
-                clear.colorAttachments[0].clearColor = colour
-                commands.makeRenderCommandEncoder(descriptor: clear)!.endEncoding()
-            }
+            GPU.clear(commands, first, clear: MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1))
+            GPU.clear(commands, second, clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1))
             let render = commands.makeRenderCommandEncoder(descriptor: NativeArgumentEncoderTest.pass(target))!
             render.useResource(first, usage: .read, stages: .fragment)
             render.useResource(second, usage: .read, stages: .fragment)
@@ -67,11 +57,5 @@ struct NativeArgumentTier2Test: NativeObjectTest {
         metrics.set("wrong_pixels", wrong)
         if wrong != 0 { work.failures.append("\(wrong) pixels miss the texture their ID names") }
         return work
-    }
-
-    static func samplerDescriptor() -> MTLSamplerDescriptor {
-        let d = MTLSamplerDescriptor()
-        d.supportArgumentBuffers = true
-        return d
     }
 }

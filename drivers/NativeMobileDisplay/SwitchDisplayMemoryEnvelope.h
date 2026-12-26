@@ -8,6 +8,7 @@ class MemoryEnvelope {
     switch_display_memory_window layers[4] = {};
     bool configured = false, applied = false;
 
+public:
     static bool same(const switch_display_memory_head &a, const switch_display_memory_head &b)
     {
         if (a.head != b.head || a.bandwidth_envelope != b.bandwidth_envelope || a.pixel_clock_hz != b.pixel_clock_hz ||
@@ -23,6 +24,8 @@ class MemoryEnvelope {
         }
         return true;
     }
+
+private:
 
     switch_display_memory_head request(uint64_t peak) const
     {

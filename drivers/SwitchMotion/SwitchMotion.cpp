@@ -72,10 +72,13 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
-#if DEVELOPMENT || DEBUG || SWITCH_STATS_IO
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#if DEVELOPMENT || DEBUG
 #include <os/log.h>
 #endif
 #include <string.h>
@@ -85,8 +88,12 @@
 #include "../TegraSPI/TegraSPI.h"
 #include "SwitchMotion.h"
 #include "SwitchMotionFusion.h"
-#if SWITCH_STATS_IO
+#include "../../kits/SwitchTime/SwitchTime.h"
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#define SWITCH_MOTION_STATS 1
 #include "SwitchMotionStats.h"
+#else
+#define SWITCH_MOTION_STATS 0
 #endif
 
 extern "C" bool switch_display_is_on(void);  // ../SwitchBrightness/SwitchBacklight.cpp
@@ -94,7 +101,8 @@ extern "C" bool switch_display_is_on(void);  // ../SwitchBrightness/SwitchBackli
 namespace {
 constexpr unsigned kBus = 4, kChipSelect = 0;
 constexpr uint32_t kWatchdogMS = 1000;  // with as much leeway (switch_check_after_ms): no wakeup of its own
-constexpr unsigned kStuckLimit = 64;    // data-ready interrupts in a row with no new data: INT2 is stuck high
+constexpr uint32_t kStepDownHoldoffMS = 2000;
+constexpr unsigned kStuckLimit = 64;  // data-ready interrupts in a row with no new data: INT2 is stuck high
 
 // Device orientation (file comment). Off: the service is not published (the device orientation stays unknown).
 // LandscapeOnly: face up/down and the two landscapes only (the interface can turn 180 degrees, never to portrait).
@@ -460,9 +468,7 @@ SwitchMotionReport deviceReport(const FamilyInfo &info, Sensor sensor, const int
 
 uint64_t msToAbs(uint32_t ms)
 {
-    uint64_t abs = 0;
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(ms) * 1000000, &abs);
-    return abs;
+    return switch_abs_from_ms(ms);
 }
 
 constexpr uint64_t packConfig(uint32_t intervalUS, uint32_t batchUS)
@@ -481,6 +487,12 @@ constexpr uint32_t configBatch(uint64_t packed)
 }
 }  // namespace
 
+class SwitchMotion;
+
+namespace {
+SwitchMotion *gMotion;
+}  // namespace
+
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
 class SwitchMotion : public IOService {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
@@ -492,10 +504,50 @@ class SwitchMotion : public IOService {
         Sensor sensor;
     };
 
+    enum class AsyncMode : uint8_t {
+        Idle,
+        Seq,
+        Sample,
+        FifoDrain,
+    };
+
+    enum class SeqKind : uint8_t {
+        Write,
+        ReadModWrite,
+        WaitUS,
+        FifoCheckMclk,
+        FifoCheckIntf,
+        FifoCheckCfg5,
+        FifoEnable,
+    };
+
+    enum class SeqDone : uint8_t {
+        None,
+        ApplyProgram,
+        ApplyRoute,
+        ApplyOff,
+        SuspendOff,
+        ResumeApply,
+        ReenableIrq,
+    };
+
+    struct SeqStep {
+        SeqKind kind;
+        uint8_t reg;
+        uint8_t val;    // Write value or ReadModWrite setBits
+        uint8_t clear;  // ReadModWrite clearMask
+        uint32_t us;    // WaitUS duration
+    };
+
+    static constexpr unsigned kMaxSeqSteps = 32;
+
     IOWorkLoop *loop = nullptr;
     IOFilterInterruptEventSource *irq = nullptr;  // PX2, data-ready
     IOInterruptEventSource *kick = nullptr;       // no provider: a report interval changed (feature handler)
+    IOTimerEventSource *stepDownTimer = nullptr;
+    IOTimerEventSource *programTimer = nullptr;
     IOTimerEventSource *watchdog = nullptr;
+    IOLock *spiLock = nullptr;
     IOService *hid[2] = {}, *orientationHid = nullptr, *motionHid = nullptr;
     bool displayLit = true;  // the panel is on (switch_motion_display_power; atomics), so the detector runs
     Channel channels[3] = {};
@@ -505,8 +557,55 @@ class SwitchMotion : public IOService {
     uint64_t channelConfig[3] = {};
     uint64_t irqStamp = 0;  // primary IRQ timestamp captured in interruptFilter
 
+    // SPI staging buffers (spiZeroTx[1..] stays zeroed so 1-byte reads never zero a 256-byte stack array).
+    tegra_spi_request spiReq = {};
+    uint8_t spiZeroTx[TEGRA_SPI_MAX_TRANSFER] = {};
+    uint8_t spiWriteTx[2] = {};
+    uint8_t spiRxBuf[TEGRA_SPI_MAX_TRANSFER] = {};
+    uint8_t spiReg = 0;
+    bool spiWriteOp = false;
+    bool spiInFlight = false;
+    bool spiDone = false;
+    int spiStatus = 0;
+    bool inPump = false;
+    bool pumpAgain = false;
+
+    // Async state machine (owned by loop's gate).
+    AsyncMode asyncMode = AsyncMode::Idle;
+    SeqStep seq[kMaxSeqSteps] = {};
+    unsigned seqHead = 0, seqTail = 0;
+    bool seqRmwWritePhase = false;
+    SeqDone seqDone = SeqDone::None;
+    unsigned seqTargetWatermark = 1;
+    bool seqRouteAny = false;
+    bool pendingApply = false;
+    bool pendingAllowStepDown = false;
+    bool pendingGiveUpOff = false;
+    bool configDirty = false;  // atomic: featureReceived/displayPower -> kicked
+    bool suspending = false;
+    bool tornDown = false;
+    bool sourcesRemoved = false;
+    bool stopped = false;
+
+    // Sample / FIFO async state.
+    uint64_t sampleNow = 0;
+    uint8_t sampleStatus = 0;
+    unsigned sampleStep = 0;
+    uint64_t fifoNow = 0, fifoReadTime = 0, fifoNewest = 0;
+    unsigned fifoTotal = 0, fifoDone = 0, fifoChunk = 0, fifoTaken = 0;
+    uint8_t fifoFirstHeader = 0;
+    bool fifoReadingData = false;
+
+    // Pending apply log metadata (printed once async program/route settles watermark).
+    bool pendingLogProgram = false;
+    bool pendingLogRoute = false;
+    uint32_t pendingLogBatch = 0;
+    uint32_t pendingLogInterval[2] = {};
+    uint32_t pendingLogMotionUS = 0;
+
     // Work loop state.
-    bool converting = false, suspended = false, on[2] = {}, stream[2] = {};
+    bool converting = false, suspended = false, on[2] = {}, hwOn[2] = {}, stream[2] = {};
+    bool stepDownPending = false;
     bool broken = false;       // the part misbehaved on its first boots: logged once, motion off for this boot (giveUp)
     int busError = 0;          // the first failed SPI transfer's error (transferFailed); none is attempted after it
     bool firstLogged = false;  // the boot's first trusted accelerometer sample was logged (post)
@@ -522,7 +621,7 @@ class SwitchMotion : public IOService {
     unsigned watermark = 1;
     uint64_t periodAbs = 0;       // one sample period at the current rate, in absolute time
     uint64_t lastPosted[2] = {};  // the last sample time posted per service (they only go forward)
-#if SWITCH_STATS_IO
+#if SWITCH_MOTION_STATS
     uint32_t activeIntervalUS[3] = {}, activeBatchUS[2] = {};
     uint32_t drains = 0, records = 0, overflows = 0;
 #endif
@@ -543,7 +642,7 @@ class SwitchMotion : public IOService {
     unsigned motionEvery = 1, motionCount = 0;
     uint32_t periodUS = 0;
     uint64_t lastMotion = 0, lastGyro = 0;  // 0: the session's first
-#if SWITCH_STATS_IO
+#if SWITCH_MOTION_STATS
     SwitchMotionStats stats;  // the 10 s line's window (SwitchMotionStats.h)
     void statsInterrupt();
 
@@ -563,7 +662,7 @@ class SwitchMotion : public IOService {
 #endif
     void statsPosted(Sensor sensor)
     {
-#if SWITCH_STATS_IO
+#if SWITCH_MOTION_STATS
         ++stats.posted[sensor];
 #endif
 #if DEVELOPMENT || DEBUG
@@ -578,19 +677,40 @@ class SwitchMotion : public IOService {
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
     static void interruptOccurred(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void kicked(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void stepDownFired(OSObject *owner, IOTimerEventSource *sender);
+    static void programTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void watchdogFired(OSObject *owner, IOTimerEventSource *sender);
+    static void spiCompleted(void *ctx, int status);
     void readRegisters(uint8_t reg, uint8_t *buffer, size_t length);
     void writeRegister(uint8_t reg, uint8_t value);
+    void submitAsyncRead(uint8_t reg, size_t length);
+    void submitAsyncWrite(uint8_t reg, uint8_t value);
+    void pushSeq(SeqStep step);
+    void pushWrite(uint8_t reg, uint8_t val);
+    void pushReadModWrite(uint8_t reg, uint8_t clearMask, uint8_t setBits);
+    void pushWaitUS(uint32_t us);
+    void enqueueConfigurePart();
+    void enqueueProgram(bool accel, bool gyro, unsigned rateIndex, unsigned fifoWatermark);
+    void enqueueRoute(bool any, unsigned fifoWatermark);
+    void abortFifoAndFallback(const char *why);
+    void startSeq(SeqDone done);
+    void pumpAsync();
+    void stepAsync();
+    void advanceSeq();
+    void handleSeqSpiDone(int status);
+    void finishSeq();
+    void handleSampleSpiDone(int status);
+    void handleFifoSpiDone(int status);
+    void finishAsyncIdle();
     void transferFailed(const char *what, uint8_t reg, int err);
     void giveUp();
+    void teardown();
     bool identify();
     bool reset();
     void configurePart();
-    void program(bool accel, bool gyro, unsigned rateIndex, unsigned fifoWatermark = 1);
-    void route(bool any, unsigned fifoWatermark);
-    bool configureFifo(unsigned fifoWatermark);
+    void programSyncOff();
     void fifoFailed(const char *what);
-    void apply();
+    void apply(bool allowStepDown = false);
     void sample();
     void drainFifo(uint64_t now);
     void post(Sensor sensor, const int16_t raw[3], uint64_t now);
@@ -607,6 +727,7 @@ public:
     }
 #endif
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
     void suspend();
     void resume();
@@ -620,25 +741,116 @@ OSDefineMetaClassAndStructors(SwitchMotion, IOService)
     memset(buffer, 0, length);
     if (busError)
         return;
-    uint8_t tx[TEGRA_SPI_MAX_TRANSFER] = {};
-    uint8_t rx[TEGRA_SPI_MAX_TRANSFER];
-    tx[0] = static_cast<uint8_t>(0x80 | reg);
-    const int err = tegra_spi_transfer(kBus, kChipSelect, tx, rx, length + 1);
+    spiZeroTx[0] = static_cast<uint8_t>(0x80 | reg);
+    const int err = tegra_spi_transfer(kBus, kChipSelect, spiZeroTx, spiRxBuf, length + 1);
     if (err) {
         transferFailed("read", reg, err);
         return;
     }
-    memcpy(buffer, rx + 1, length);
+    memcpy(buffer, spiRxBuf + 1, length);
 }
 
 void SwitchMotion::writeRegister(uint8_t reg, uint8_t value)
 {
     if (busError)
         return;
-    const uint8_t tx[2] = {reg, value};
-    const int err = tegra_spi_transfer(kBus, kChipSelect, tx, nullptr, sizeof(tx));
+    spiWriteTx[0] = reg;
+    spiWriteTx[1] = value;
+    const int err = tegra_spi_transfer(kBus, kChipSelect, spiWriteTx, nullptr, sizeof(spiWriteTx));
     if (err)
         transferFailed("write", reg, err);
+}
+
+void SwitchMotion::spiCompleted(void *ctx, int status)
+{
+    auto *self = static_cast<SwitchMotion *>(ctx);
+    if (!self || !self->spiLock)
+        return;
+    IOLockLock(self->spiLock);
+    self->spiStatus = status;
+    self->spiDone = true;
+    self->spiInFlight = false;
+    IOLockWakeup(self->spiLock, &self->spiInFlight, false);
+    IOLockUnlock(self->spiLock);
+    if (!__atomic_load_n(&self->stopped, __ATOMIC_ACQUIRE) && self->kick)
+        self->kick->interruptOccurred(nullptr, nullptr, 0);
+}
+
+void SwitchMotion::submitAsyncRead(uint8_t reg, size_t length)
+{
+    spiReg = reg;
+    spiWriteOp = false;
+    if (busError) {
+        spiCompleted(this, busError);
+        return;
+    }
+    spiZeroTx[0] = static_cast<uint8_t>(0x80 | reg);
+    IOLockLock(spiLock);
+    spiInFlight = true;
+    spiDone = false;
+    spiStatus = 0;
+    IOLockUnlock(spiLock);
+
+    memset(&spiReq, 0, sizeof(spiReq));
+    spiReq.cs = kChipSelect;
+    spiReq.tx = spiZeroTx;
+    spiReq.rx = spiRxBuf;
+    spiReq.len = length + 1;
+    spiReq.complete = &SwitchMotion::spiCompleted;
+    spiReq.ctx = this;
+    const int err = tegra_spi_submit_async(kBus, &spiReq);
+    if (err != TEGRA_SPI_OK)
+        spiCompleted(this, err);
+}
+
+void SwitchMotion::submitAsyncWrite(uint8_t reg, uint8_t value)
+{
+    spiReg = reg;
+    spiWriteOp = true;
+    if (busError) {
+        spiCompleted(this, busError);
+        return;
+    }
+    spiWriteTx[0] = reg;
+    spiWriteTx[1] = value;
+    IOLockLock(spiLock);
+    spiInFlight = true;
+    spiDone = false;
+    spiStatus = 0;
+    IOLockUnlock(spiLock);
+
+    memset(&spiReq, 0, sizeof(spiReq));
+    spiReq.cs = kChipSelect;
+    spiReq.tx = spiWriteTx;
+    spiReq.rx = nullptr;
+    spiReq.len = sizeof(spiWriteTx);
+    spiReq.complete = &SwitchMotion::spiCompleted;
+    spiReq.ctx = this;
+    const int err = tegra_spi_submit_async(kBus, &spiReq);
+    if (err != TEGRA_SPI_OK)
+        spiCompleted(this, err);
+}
+
+void SwitchMotion::pushSeq(SeqStep step)
+{
+    if (seqTail >= kMaxSeqSteps)
+        panic("SwitchMotion: async SPI sequence overflow");
+    seq[seqTail++] = step;
+}
+
+void SwitchMotion::pushWrite(uint8_t reg, uint8_t val)
+{
+    pushSeq({SeqKind::Write, reg, val, 0, 0});
+}
+
+void SwitchMotion::pushReadModWrite(uint8_t reg, uint8_t clearMask, uint8_t setBits)
+{
+    pushSeq({SeqKind::ReadModWrite, reg, setBits, clearMask, 0});
+}
+
+void SwitchMotion::pushWaitUS(uint32_t us)
+{
+    pushSeq({SeqKind::WaitUS, 0, 0, 0, us});
 }
 
 // A transfer that fails is the bus or the part misbehaving, not a lost interrupt (TegraSPI panics for that itself):
@@ -788,113 +1000,457 @@ void SwitchMotion::configurePart()
         writeRegister(icm42607::IntSource0, 0);
         break;
     }
-    program(false, false, 0);
+    hwOn[Accel] = hwOn[Gyro] = false;
+    programSyncOff();
 }
 
-// Data rates, full scales and power for both sensors, and the data-ready source on INT2: the gyroscope's when it is
-// on, else the accelerometer's (ST); the shared one (ICM). Turning on writes the sensors first and the routing last;
-// turning off the reverse, so INT2 is low when nothing converts.
-void SwitchMotion::program(bool accel, bool gyro, unsigned rateIndex, unsigned fifoWatermark)
+void SwitchMotion::programSyncOff()
 {
-    const Rate &r = info->rates[rateIndex];
-    const bool any = accel || gyro;
+    const Rate &r = info->rates[0];
     switch (part->family) {
-    case Family::ST: {
-        uint8_t route = 0;
-        if (gyro) {
-            route = st::DrdyG;
-        } else if (accel) {
-            route = st::DrdyXl;
-        }
-        if (!route)
-            writeRegister(st::Int2Ctrl, 0);
-        writeRegister(st::Ctrl1Xl, accel ? static_cast<uint8_t>(static_cast<unsigned>(r.code) << 4 | st::Fs8g) : 0);
-        writeRegister(st::Ctrl2G, gyro ? static_cast<uint8_t>(static_cast<unsigned>(r.code) << 4 | st::Fs2000dps) : 0);
-        if (route)
-            writeRegister(st::Int2Ctrl, route);
+    case Family::ST:
+        writeRegister(st::Int2Ctrl, 0);
+        writeRegister(st::Ctrl1Xl, 0);
+        writeRegister(st::Ctrl2G, 0);
         break;
-    }
     case Family::ICM40607:
-        if (!any)
-            writeRegister(icm40607::IntSource3, 0);
+        writeRegister(icm40607::IntSource3, 0);
         writeRegister(icm40607::GyroConfig0, static_cast<uint8_t>(icm40607::Fs2000dps | r.code));
         writeRegister(icm40607::AccelConfig0, static_cast<uint8_t>(icm40607::Fs8g | r.code));
-        writeRegister(icm40607::PwrMgmt0,
-                      static_cast<uint8_t>(icm40607::TempDisable | (gyro ? icm40607::GyroLowNoise : 0) |
-                                           (accel ? icm40607::AccelLowNoise : 0)));
-        IODelay(200);  // no register writes for 200 us after a sensor leaves off (datasheet)
-        if (any)
-            writeRegister(icm40607::IntSource3, icm40607::DataReady);
+        writeRegister(icm40607::PwrMgmt0, icm40607::TempDisable);
         break;
     case Family::ICM42607:
-        if (!any || fifoOn || fifoWatermark > 1)
-            writeRegister(icm42607::IntSource3, 0);
+        writeRegister(icm42607::IntSource3, 0);
         writeRegister(icm42607::GyroConfig0, static_cast<uint8_t>(icm42607::Fs2000dps | r.code));
         writeRegister(icm42607::AccelConfig0, static_cast<uint8_t>(icm42607::Fs8g | r.code));
         writeRegister(icm42607::GyroConfig1, static_cast<uint8_t>(icm42607::GyroConfig1Upper | r.filter));
         writeRegister(icm42607::AccelConfig1, static_cast<uint8_t>(icm42607::AccelConfig1Upper | r.filter));
-        writeRegister(icm42607::PwrMgmt0, static_cast<uint8_t>((gyro ? icm42607::GyroLowNoise : 0) |
-                                                               (accel ? icm42607::AccelLowNoise : 0)));
-        IODelay(200);  // no register writes for 200 us after a sensor leaves off (DS-000451 PWR_MGMT0)
-        route(any, fifoWatermark);
+        writeRegister(icm42607::PwrMgmt0, 0);
+        fifoOn = false;
+        watermark = 1;
+        break;
+    }
+    hwOn[Accel] = hwOn[Gyro] = false;
+}
+
+void SwitchMotion::enqueueConfigurePart()
+{
+    switch (part->family) {
+    case Family::ST:
+        pushWrite(st::Ctrl3C, st::Bdu | st::IfInc);
+        pushWrite(st::Ctrl4C, st::DrdyMask);
+        pushWrite(st::Int1Ctrl, 0);
+        break;
+    case Family::ICM40607:
+        pushReadModWrite(icm40607::DriveConfig, 7u, icm40607::SpiSlewFastest);
+        pushReadModWrite(icm40607::IntfConfig0, icm40607::SifsMask, icm40607::I2CDisable | icm40607::BigEndian);
+        pushWrite(icm40607::IntConfig, icm40607::Int2LatchedPushPullHigh);
+        pushReadModWrite(icm40607::IntConfig1, icm40607::AsyncReset, 0);
+        pushWrite(icm40607::IntSource0, 0);
+        break;
+    case Family::ICM42607:
+        pushReadModWrite(icm42607::IntfConfig1, icm42607::I3cSdr | icm42607::I3cDdr | icm42607::ClkSelMask,
+                         icm42607::ClkSelPll);
+        pushWrite(icm42607::DriveConfig3, icm42607::SpiSlewFastest);
+        pushReadModWrite(icm42607::IntfConfig0, 0,
+                         icm42607::I2CDisable | icm42607::BigEndian | icm42607::FifoCountRecords |
+                             icm42607::FifoCountBigEndian);
+        pushWrite(icm42607::IntConfig, icm42607::Int2LatchedPushPullHigh);
+        pushWrite(icm42607::IntSource0, 0);
+        break;
+    }
+    hwOn[Accel] = hwOn[Gyro] = false;
+    enqueueProgram(false, false, 0, 1);
+}
+
+// Data rates, full scales and power for both sensors, and the data-ready source on INT2: the gyroscope's when it is
+// on, else the accelerometer's (ST); the shared one (ICM). The 200 us post-PWR_MGMT0 quiet window is armed via
+// programTimer only on actual Off -> On transitions, never on ODR changes or power-off.
+void SwitchMotion::enqueueProgram(bool accel, bool gyro, unsigned rateIndex, unsigned fifoWatermark)
+{
+    const Rate &r = info->rates[rateIndex];
+    const bool any = accel || gyro;
+    const bool needWakeDelay = (part->family != Family::ST) && ((!hwOn[Accel] && accel) || (!hwOn[Gyro] && gyro));
+    hwOn[Accel] = accel;
+    hwOn[Gyro] = gyro;
+    switch (part->family) {
+    case Family::ST: {
+        uint8_t routeBits = 0;
+        if (gyro) {
+            routeBits = st::DrdyG;
+        } else if (accel) {
+            routeBits = st::DrdyXl;
+        }
+        if (!routeBits)
+            pushWrite(st::Int2Ctrl, 0);
+        pushWrite(st::Ctrl1Xl, accel ? static_cast<uint8_t>(static_cast<unsigned>(r.code) << 4 | st::Fs8g) : 0);
+        pushWrite(st::Ctrl2G, gyro ? static_cast<uint8_t>(static_cast<unsigned>(r.code) << 4 | st::Fs2000dps) : 0);
+        if (routeBits)
+            pushWrite(st::Int2Ctrl, routeBits);
+        break;
+    }
+    case Family::ICM40607:
+        if (!any)
+            pushWrite(icm40607::IntSource3, 0);
+        pushWrite(icm40607::GyroConfig0, static_cast<uint8_t>(icm40607::Fs2000dps | r.code));
+        pushWrite(icm40607::AccelConfig0, static_cast<uint8_t>(icm40607::Fs8g | r.code));
+        pushWrite(icm40607::PwrMgmt0, static_cast<uint8_t>(icm40607::TempDisable | (gyro ? icm40607::GyroLowNoise : 0) |
+                                                           (accel ? icm40607::AccelLowNoise : 0)));
+        if (needWakeDelay)
+            pushWaitUS(200);
+        if (any)
+            pushWrite(icm40607::IntSource3, icm40607::DataReady);
+        break;
+    case Family::ICM42607:
+        if (!any || fifoOn || fifoWatermark > 1)
+            pushWrite(icm42607::IntSource3, 0);
+        pushWrite(icm42607::GyroConfig0, static_cast<uint8_t>(icm42607::Fs2000dps | r.code));
+        pushWrite(icm42607::AccelConfig0, static_cast<uint8_t>(icm42607::Fs8g | r.code));
+        pushWrite(icm42607::GyroConfig1, static_cast<uint8_t>(icm42607::GyroConfig1Upper | r.filter));
+        pushWrite(icm42607::AccelConfig1, static_cast<uint8_t>(icm42607::AccelConfig1Upper | r.filter));
+        pushWrite(icm42607::PwrMgmt0,
+                  static_cast<uint8_t>((gyro ? icm42607::GyroLowNoise : 0) | (accel ? icm42607::AccelLowNoise : 0)));
+        if (needWakeDelay)
+            pushWaitUS(200);
+        enqueueRoute(any, fifoWatermark);
         break;
     }
 }
 
-// Work loop, ICM-42607, INT2's sources off (program, apply): the FIFO for a watermark above 1 (configureFifo; a failed
-// check leaves data-ready), else bypassed if it was on, then INT2's source: FIFO_THS or data-ready, or none when
-// nothing converts.
-void SwitchMotion::route(bool any, unsigned fifoWatermark)
+void SwitchMotion::enqueueRoute(bool any, unsigned fifoWatermark)
 {
-    const bool fifo = any && fifoWatermark > 1 && !fifoOff && configureFifo(fifoWatermark);
-    if (!fifo && fifoOn)
-        writeRegister(icm42607::FifoConfig1, icm42607::FifoBypass);  // empty, out of the way
-    fifoOn = fifo;
-    watermark = fifo ? fifoWatermark : 1;
-    const uint8_t source =
-        fifo ? static_cast<uint8_t>(icm42607::FifoThsInt2) : static_cast<uint8_t>(icm42607::DrdyInt2);
+    seqRouteAny = any;
+    if (any && fifoWatermark > 1 && !fifoOff) {
+        seqTargetWatermark = fifoWatermark;
+        pushSeq({SeqKind::FifoCheckMclk, icm42607::MclkRdy, 0, 0, 0});
+        pushSeq({SeqKind::FifoCheckIntf, icm42607::IntfConfig0, 0, 0, 0});
+        pushWrite(icm42607::FifoConfig1, icm42607::FifoBypass);
+        pushWrite(icm42607::FifoConfig2, static_cast<uint8_t>(fifoWatermark & 0xff));
+        pushWrite(icm42607::FifoConfig3, static_cast<uint8_t>((fifoWatermark >> 8) & 0x0f));
+        pushWrite(icm42607::MaddrW, icm42607::FifoConfig5Mreg1);
+        pushWrite(icm42607::MW, icm42607::FifoConfig5);
+        pushWaitUS(10);
+        pushWrite(icm42607::MaddrR, icm42607::FifoConfig5Mreg1);
+        pushWaitUS(10);
+        pushSeq({SeqKind::FifoCheckCfg5, icm42607::MR, 0, 0, 0});
+        pushWaitUS(10);
+        pushSeq({SeqKind::FifoEnable, 0, 0, 0, 0});
+        return;
+    }
+    if (fifoOn)
+        pushWrite(icm42607::FifoConfig1, icm42607::FifoBypass);
+    fifoOn = false;
+    watermark = 1;
     if (any)
-        writeRegister(icm42607::IntSource3, source);
+        pushWrite(icm42607::IntSource3, icm42607::DrdyInt2);
 }
 
-// Work loop, ICM-42607, sensors on, INT2's sources off: the FIFO from empty with a new watermark (DS-000451 FIFO_WM:
-// change it while the FIFO is empty), accelerometer and gyroscope records in FIFO_CONFIG5 (MREG1, read back), counts
-// in records, stream mode. A part that does not behave as expected gets one line and data-ready for the boot.
-bool SwitchMotion::configureFifo(unsigned fifoWatermark)
+void SwitchMotion::abortFifoAndFallback(const char *why)
 {
-    uint8_t value = 0;
-    readRegisters(icm42607::MclkRdy, &value, 1);
-    char why[96];
-    if (!(value & icm42607::MclkReady)) {
-        snprintf(why, sizeof(why), "MCLK_RDY %#x with the sensors on: no MREG access", value);
-        fifoFailed(why);
-        return false;
+    fifoFailed(why);
+    seqHead = seqTail = 0;
+    seqRmwWritePhase = false;
+    if (fifoOn)
+        pushWrite(icm42607::FifoConfig1, icm42607::FifoBypass);
+    fifoOn = false;
+    watermark = 1;
+    if (seqRouteAny)
+        pushWrite(icm42607::IntSource3, icm42607::DrdyInt2);
+}
+
+void SwitchMotion::startSeq(SeqDone done)
+{
+    seqDone = done;
+    seqRmwWritePhase = false;
+    asyncMode = AsyncMode::Seq;
+    if (irq)
+        irq->disable();
+    pumpAsync();
+}
+
+void SwitchMotion::pumpAsync()
+{
+    if (inPump) {
+        pumpAgain = true;
+        return;
     }
-    readRegisters(icm42607::IntfConfig0, &value, 1);
-    if ((value & (icm42607::FifoCountRecords | icm42607::FifoCountBigEndian)) !=
-        (icm42607::FifoCountRecords | icm42607::FifoCountBigEndian)) {
-        snprintf(why, sizeof(why), "INTF_CONFIG0 %#x: not the record count format", value);
-        fifoFailed(why);
-        return false;
+    inPump = true;
+    do {
+        pumpAgain = false;
+        stepAsync();
+    } while (pumpAgain);
+    inPump = false;
+}
+
+void SwitchMotion::stepAsync()
+{
+    if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
+        return;
+
+    bool xferDone = false;
+    int xferStatus = 0;
+    if (spiLock) {
+        IOLockLock(spiLock);
+        if (spiDone) {
+            xferDone = true;
+            xferStatus = spiStatus;
+            spiDone = false;
+        }
+        IOLockUnlock(spiLock);
     }
-    writeRegister(icm42607::FifoConfig1, icm42607::FifoBypass);
-    writeRegister(icm42607::FifoConfig2, static_cast<uint8_t>(fifoWatermark & 0xff));
-    writeRegister(icm42607::FifoConfig3, static_cast<uint8_t>((fifoWatermark >> 8) & 0x0f));
-    writeRegister(icm42607::MaddrW, icm42607::FifoConfig5Mreg1);
-    writeRegister(icm42607::MW, icm42607::FifoConfig5);
-    IODelay(10);
-    writeRegister(icm42607::MaddrR, icm42607::FifoConfig5Mreg1);
-    IODelay(10);
-    readRegisters(icm42607::MR, &value, 1);
-    IODelay(10);
-    if (value != icm42607::FifoConfig5) {
-        snprintf(why, sizeof(why), "FIFO_CONFIG5 (MREG1) read back %#x after writing %#x", value,
-                 icm42607::FifoConfig5);
-        fifoFailed(why);
-        return false;
+
+    if (xferDone) {
+        switch (asyncMode) {
+        case AsyncMode::Seq:
+            handleSeqSpiDone(xferStatus);
+            return;
+        case AsyncMode::Sample:
+            handleSampleSpiDone(xferStatus);
+            return;
+        case AsyncMode::FifoDrain:
+            handleFifoSpiDone(xferStatus);
+            return;
+        case AsyncMode::Idle:
+            return;
+        }
     }
-    writeRegister(icm42607::FifoConfig1, 0);  // stream to FIFO, not bypassed
-    return true;
+
+    if (asyncMode == AsyncMode::Seq)
+        advanceSeq();
+}
+
+void SwitchMotion::advanceSeq()
+{
+    if (busError) {
+        seqHead = seqTail = 0;
+        finishSeq();
+        return;
+    }
+    while (seqHead < seqTail) {
+        const SeqStep &s = seq[seqHead];
+        switch (s.kind) {
+        case SeqKind::Write:
+            submitAsyncWrite(s.reg, s.val);
+            return;
+        case SeqKind::ReadModWrite:
+            seqRmwWritePhase = false;
+            submitAsyncRead(s.reg, 1);
+            return;
+        case SeqKind::WaitUS:
+            ++seqHead;
+            programTimer->setTimeoutUS(s.us);
+            return;
+        case SeqKind::FifoCheckMclk:
+        case SeqKind::FifoCheckIntf:
+        case SeqKind::FifoCheckCfg5:
+            submitAsyncRead(s.reg, 1);
+            return;
+        case SeqKind::FifoEnable:
+            ++seqHead;
+            fifoOn = true;
+            watermark = seqTargetWatermark;
+            pushWrite(icm42607::FifoConfig1, 0);
+            pushWrite(icm42607::IntSource3, icm42607::FifoThsInt2);
+            break;
+        }
+    }
+    finishSeq();
+}
+
+void SwitchMotion::handleSeqSpiDone(int status)
+{
+    if (status) {
+        transferFailed(spiWriteOp ? "write" : "read", spiReg, status);
+        seqHead = seqTail = 0;
+        seqRmwWritePhase = false;
+        finishSeq();
+        return;
+    }
+    if (seqHead >= seqTail) {
+        finishSeq();
+        return;
+    }
+    const SeqStep s = seq[seqHead];
+    switch (s.kind) {
+    case SeqKind::Write:
+        ++seqHead;
+        break;
+    case SeqKind::ReadModWrite:
+        if (!seqRmwWritePhase) {
+            seqRmwWritePhase = true;
+            const uint8_t value = spiRxBuf[1];
+            const uint8_t next = static_cast<uint8_t>((value & ~static_cast<unsigned>(s.clear)) | s.val);
+            submitAsyncWrite(s.reg, next);
+            return;
+        }
+        seqRmwWritePhase = false;
+        ++seqHead;
+        break;
+    case SeqKind::FifoCheckMclk: {
+        ++seqHead;
+        const uint8_t value = spiRxBuf[1];
+        if (!(value & icm42607::MclkReady)) {
+            char why[96];
+            snprintf(why, sizeof(why), "MCLK_RDY %#x with the sensors on: no MREG access", value);
+            abortFifoAndFallback(why);
+        }
+        break;
+    }
+    case SeqKind::FifoCheckIntf: {
+        ++seqHead;
+        const uint8_t value = spiRxBuf[1];
+        if ((value & (icm42607::FifoCountRecords | icm42607::FifoCountBigEndian)) !=
+            (icm42607::FifoCountRecords | icm42607::FifoCountBigEndian)) {
+            char why[96];
+            snprintf(why, sizeof(why), "INTF_CONFIG0 %#x: not the record count format", value);
+            abortFifoAndFallback(why);
+        }
+        break;
+    }
+    case SeqKind::FifoCheckCfg5: {
+        ++seqHead;
+        const uint8_t value = spiRxBuf[1];
+        if (value != icm42607::FifoConfig5) {
+            char why[96];
+            snprintf(why, sizeof(why), "FIFO_CONFIG5 (MREG1) read back %#x after writing %#x", value,
+                     icm42607::FifoConfig5);
+            // Honor the 10 us MREG quiet time before touching FifoConfig1 / IntSource3.
+            fifoFailed(why);
+            seqHead = seqTail = 0;
+            pushWaitUS(10);
+            if (fifoOn)
+                pushWrite(icm42607::FifoConfig1, icm42607::FifoBypass);
+            fifoOn = false;
+            watermark = 1;
+            if (seqRouteAny)
+                pushWrite(icm42607::IntSource3, icm42607::DrdyInt2);
+        }
+        break;
+    }
+    case SeqKind::WaitUS:
+    case SeqKind::FifoEnable:
+        break;
+    }
+    advanceSeq();
+}
+
+void SwitchMotion::finishSeq()
+{
+    const SeqDone done = seqDone;
+    seqDone = SeqDone::None;
+    seqHead = seqTail = 0;
+    seqRmwWritePhase = false;
+    asyncMode = AsyncMode::Idle;
+
+    if (busError) {
+        pendingLogProgram = pendingLogRoute = false;
+        if (done == SeqDone::SuspendOff) {
+            suspending = false;
+            IOLockLock(spiLock);
+            suspended = true;
+            IOLockWakeup(spiLock, &spiInFlight, false);
+            IOLockUnlock(spiLock);
+            return;
+        }
+        giveUp();
+        return;
+    }
+
+    switch (done) {
+    case SeqDone::ApplyProgram:
+        if (!converting) {
+            converting = true;
+            samples = empty = 0;
+            fusion.restart();  // after sleep or the panel off, the console may lie any way up
+            lastGyro = 0;
+            switch_hid_forget_latest(motionHid);
+            switch_check_after_ms(watchdog, kWatchdogMS);
+        }
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+        if (pendingLogProgram) {
+            pendingLogProgram = false;
+            os_log(
+                OS_LOG_DEFAULT,
+                "SwitchMotion: %u mHz, accel %d (%u us), gyro %d (%u us), motion %u us, batch %u us, FIFO watermark %u",
+                info->rates[rate].milliHz, on[Accel], pendingLogInterval[Accel], on[Gyro], pendingLogInterval[Gyro],
+                pendingLogMotionUS, pendingLogBatch, watermark);
+        }
+#else
+        pendingLogProgram = false;
+#endif
+        break;
+    case SeqDone::ApplyRoute:
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+        if (pendingLogRoute) {
+            pendingLogRoute = false;
+            os_log(OS_LOG_DEFAULT, "SwitchMotion: batch %u us, FIFO watermark %u", pendingLogBatch, watermark);
+        }
+#else
+        pendingLogRoute = false;
+#endif
+        break;
+    case SeqDone::ApplyOff:
+        break;
+    case SeqDone::SuspendOff:
+        suspending = false;
+        IOLockLock(spiLock);
+        suspended = true;
+        IOLockWakeup(spiLock, &spiInFlight, false);
+        IOLockUnlock(spiLock);
+        return;
+    case SeqDone::ResumeApply:
+        apply();
+        return;
+    case SeqDone::ReenableIrq:
+    case SeqDone::None:
+        break;
+    }
+    finishAsyncIdle();
+}
+
+void SwitchMotion::finishAsyncIdle()
+{
+    asyncMode = AsyncMode::Idle;
+    if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
+        return;
+    if (pendingGiveUpOff) {
+        pendingGiveUpOff = false;
+        if (!busError && !suspended && !suspending) {
+            seqHead = seqTail = 0;
+            enqueueProgram(false, false, 0, 1);
+            startSeq(SeqDone::ApplyOff);
+            return;
+        }
+    }
+    if (suspending) {
+        if (converting && !busError) {
+            converting = false;
+            on[Accel] = on[Gyro] = false;
+            watchdog->cancelTimeout();
+            irq->disable();
+            seqHead = seqTail = 0;
+            enqueueProgram(false, false, 0, 1);
+            startSeq(SeqDone::SuspendOff);
+            return;
+        }
+        on[Accel] = on[Gyro] = false;
+        converting = false;
+        suspending = false;
+        IOLockLock(spiLock);
+        suspended = true;
+        IOLockWakeup(spiLock, &spiInFlight, false);
+        IOLockUnlock(spiLock);
+        return;
+    }
+    if (pendingApply) {
+        const bool allow = pendingAllowStepDown;
+        pendingApply = false;
+        pendingAllowStepDown = false;
+        apply(allow);
+        return;
+    }
+    if (converting && !suspended && !broken)
+        irq->enable();
 }
 
 // Work loop: the FIFO path stops for this boot with one line; the next route() leaves the part on data-ready.
@@ -910,21 +1466,64 @@ void SwitchMotion::fifoFailed(const char *what)
 void SwitchMotion::giveUp()
 {
     broken = true;
-    if (converting) {
-        program(false, false, 0);
-        irq->disable();
-        watchdog->cancelTimeout();
-        converting = false;
-    }
+    stepDownTimer->cancelTimeout();
+    stepDownPending = false;
+    programTimer->cancelTimeout();
+    pendingApply = false;
+    pendingLogProgram = pendingLogRoute = false;
+    const bool wasConverting = converting;
+    converting = false;
     on[Accel] = on[Gyro] = false;
+    irq->disable();
+    watchdog->cancelTimeout();
+    bool transferActive = false;
+    if (spiLock) {
+        IOLockLock(spiLock);
+        transferActive = spiInFlight || spiDone;
+        IOLockUnlock(spiLock);
+    }
+    if (!transferActive) {
+        seqHead = seqTail = 0;
+        seqRmwWritePhase = false;
+        seqDone = SeqDone::None;
+        asyncMode = AsyncMode::Idle;
+    } else if (asyncMode == AsyncMode::Seq) {
+        seqHead = seqTail = 0;
+        seqDone = SeqDone::None;
+    }
+    if (suspended) {
+        pendingGiveUpOff = false;
+        return;
+    }
+    if (suspending) {
+        pendingGiveUpOff = false;
+        if (asyncMode == AsyncMode::Idle)
+            finishAsyncIdle();
+        return;
+    }
+    if (wasConverting && !busError) {
+        if (asyncMode == AsyncMode::Idle) {
+            seqHead = seqTail = 0;
+            enqueueProgram(false, false, 0, 1);
+            startSeq(SeqDone::ApplyOff);
+        } else {
+            pendingGiveUpOff = true;
+        }
+    }
 }
 
 // Work loop: the clients' intervals (and the orientation detector, while the panel is lit) to a rate, sensors, routing
-// and decimation.
-void SwitchMotion::apply()
+// and decimation. Step-ups and full-off take effect immediately; step-downs hold off for kStepDownHoldoffMS to absorb
+// transient CoreMotion cadence toggles without SPI4 reconfigs.
+void SwitchMotion::apply(bool allowStepDown)
 {
-    if (suspended || broken)
+    if (suspended || suspending || broken || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
         return;
+    if (asyncMode != AsyncMode::Idle) {
+        pendingApply = true;
+        pendingAllowStepDown |= allowStepDown;
+        return;
+    }
     uint32_t interval[2];
     uint32_t channelBatch[2];
     for (unsigned s = 0; s < 2; ++s) {
@@ -932,7 +1531,7 @@ void SwitchMotion::apply()
         interval[s] = configInterval(cfg);
         channelBatch[s] = configBatch(cfg);
         stream[s] = interval[s] != 0;
-#if SWITCH_STATS_IO
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
         activeIntervalUS[s] = interval[s];
         activeBatchUS[s] = channelBatch[s];
 #endif
@@ -947,7 +1546,7 @@ void SwitchMotion::apply()
         announced = false;
     }
     const uint32_t motionUS = configInterval(__atomic_load_n(&channelConfig[DeviceMotion], __ATOMIC_ACQUIRE));
-#if SWITCH_STATS_IO
+#if SWITCH_MOTION_STATS
     activeIntervalUS[DeviceMotion] = motionUS;
 #endif
     if ((motionUS != 0) != fusing) {
@@ -992,51 +1591,68 @@ void SwitchMotion::apply()
     }
 
     if (!want[Accel] && !want[Gyro]) {
+        if (stepDownPending) {
+            stepDownTimer->cancelTimeout();
+            stepDownPending = false;
+        }
         if (converting) {
-            program(false, false, 0);
             irq->disable();
             watchdog->cancelTimeout();
             converting = false;
-#if DEVELOPMENT || DEBUG
+            on[Accel] = on[Gyro] = false;
+            seqHead = seqTail = 0;
+            enqueueProgram(false, false, 0, 1);
+            startSeq(SeqDone::ApplyOff);
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
             os_log(OS_LOG_DEFAULT, "SwitchMotion: off");
 #endif
+        } else {
+            on[Accel] = on[Gyro] = false;
         }
-        on[Accel] = on[Gyro] = false;
         return;
     }
-    if (!converting || next != rate || want[Accel] != on[Accel] || want[Gyro] != on[Gyro]) {
-        const uint64_t now = mach_absolute_time();
-        for (unsigned s = 0; s < 2; ++s) {
-            if (want[s] && !on[s])
-                settle[s] = now + msToAbs(s == Accel ? info->accelSettleMS : info->gyroSettleMS);
+    const bool hardwareDiffers = !converting || next != rate || want[Accel] != on[Accel] || want[Gyro] != on[Gyro];
+    const bool fifoDiffers = converting && part->family == Family::ICM42607 && fifoWatermark != watermark;
+    const bool stepUp = !converting || next > rate || (want[Accel] && !on[Accel]) || (want[Gyro] && !on[Gyro]) ||
+                        (part->family == Family::ICM42607 && fifoWatermark < watermark);
+    bool startedSeq = false;
+    if (!allowStepDown && !stepUp && (hardwareDiffers || fifoDiffers)) {
+        if (!stepDownPending) {
+            stepDownPending = true;
+            stepDownTimer->setTimeoutMS(kStepDownHoldoffMS);
         }
-        program(want[Accel], want[Gyro], next, fifoWatermark);
-        on[Accel] = want[Accel];
-        on[Gyro] = want[Gyro];
-        rate = next;
-        nanoseconds_to_absolutetime(1000000000000ULL / info->rates[rate].milliHz, &periodAbs);
-        if (!converting) {
-            converting = true;
-            samples = empty = 0;
-            fusion.restart();  // after sleep or the panel off, the console may lie any way up
-            lastGyro = 0;
-            switch_hid_forget_latest(motionHid);
-            irq->enable();
-            switch_check_after_ms(watchdog, kWatchdogMS);
+    } else {
+        if (stepDownPending) {
+            stepDownTimer->cancelTimeout();
+            stepDownPending = false;
         }
-#if DEVELOPMENT || DEBUG
-        os_log(OS_LOG_DEFAULT,
-               "SwitchMotion: %u mHz, accel %d (%u us), gyro %d (%u us), motion %u us, batch %u us, FIFO watermark %u",
-               info->rates[rate].milliHz, on[Accel], interval[Accel], on[Gyro], interval[Gyro], motionUS, batch,
-               watermark);
-#endif
-    } else if (part->family == Family::ICM42607 && fifoWatermark != watermark) {
-        // Only the batch interval changed: the FIFO again from empty (route), the sensors untouched.
-        writeRegister(icm42607::IntSource3, 0);
-        route(true, fifoWatermark);
-#if DEVELOPMENT || DEBUG
-        os_log(OS_LOG_DEFAULT, "SwitchMotion: batch %u us, FIFO watermark %u", batch, watermark);
-#endif
+        if (hardwareDiffers) {
+            const uint64_t now = mach_absolute_time();
+            for (unsigned s = 0; s < 2; ++s) {
+                if (want[s] && !on[s])
+                    settle[s] = now + msToAbs(s == Accel ? info->accelSettleMS : info->gyroSettleMS);
+            }
+            on[Accel] = want[Accel];
+            on[Gyro] = want[Gyro];
+            rate = next;
+            periodAbs = switch_abs_from_ns(1000000000000ULL / info->rates[rate].milliHz);
+            pendingLogProgram = true;
+            pendingLogBatch = batch;
+            pendingLogInterval[Accel] = interval[Accel];
+            pendingLogInterval[Gyro] = interval[Gyro];
+            pendingLogMotionUS = motionUS;
+            seqHead = seqTail = 0;
+            enqueueProgram(want[Accel], want[Gyro], next, fifoWatermark);
+            startedSeq = true;
+        } else if (fifoDiffers) {
+            // Only the batch interval changed: the FIFO again from empty (route), the sensors untouched.
+            pendingLogRoute = true;
+            pendingLogBatch = batch;
+            seqHead = seqTail = 0;
+            pushWrite(icm42607::IntSource3, 0);
+            enqueueRoute(true, fifoWatermark);
+            startedSeq = true;
+        }
     }
     for (unsigned s = 0; s < 2; ++s) {
         const uint64_t perReport = static_cast<uint64_t>(info->rates[rate].milliHz) * interval[s] / 1000000000ULL;
@@ -1049,6 +1665,8 @@ void SwitchMotion::apply()
     motionEvery = perMotion > 1 ? static_cast<unsigned>(perMotion) : 1;
     motionCount = 0;
     periodUS = static_cast<uint32_t>(1000000000ULL / info->rates[rate].milliHz);
+    if (startedSeq)
+        startSeq(pendingLogProgram ? SeqDone::ApplyProgram : SeqDone::ApplyRoute);
 }
 
 // One trusted sample to its HID service (deviceReport has the frames). The boot's first accelerometer sample is logged
@@ -1096,11 +1714,9 @@ void SwitchMotion::fuse(Sensor sensor, const SwitchMotionReport &report, uint64_
         fusion.addAccel(sample);
         return;
     }
-    uint64_t gapNS = 0;
-    if (lastGyro && now > lastGyro)
-        absolutetime_to_nanoseconds(now - lastGyro, &gapNS);
+    const uint64_t gapUS = (lastGyro && now > lastGyro) ? switch_abs_to_us(now - lastGyro) : 0;
     lastGyro = now;
-    fusion.addGyro(sample, switchGyroGapMicros(gapNS / 1000, periodUS));
+    fusion.addGyro(sample, switchGyroGapMicros(gapUS, periodUS));
     if (++motionCount < motionEvery)
         return;
     motionCount = 0;
@@ -1220,7 +1836,7 @@ void SwitchMotion::announce(uint8_t which)
     announced = true;
 }
 
-// Work loop, PX2 masked until return: status and data, which releases the latched data-ready.
+// Work loop, PX2 masked while async SPI is in flight: status and data, which releases the latched data-ready.
 void SwitchMotion::sample()
 {
     uint64_t now = __atomic_load_n(&irqStamp, __ATOMIC_ACQUIRE);
@@ -1230,31 +1846,50 @@ void SwitchMotion::sample()
         drainFifo(now);
         return;
     }
+    sampleNow = now;
+    sampleStep = 0;
+    asyncMode = AsyncMode::Sample;
+    switch (part->family) {
+    case Family::ST:
+        submitAsyncRead(st::Status, st::kBurst);
+        break;
+    case Family::ICM40607:
+        submitAsyncRead(icm40607::AccelData, icm40607::kBurst);
+        break;
+    case Family::ICM42607:
+        // TDK inv_imu_get_data_from_registers: INT_STATUS_DRDY first (the read clears it and drops INT2), then data.
+        submitAsyncRead(icm42607::IntStatusDrdy, 1);
+        break;
+    }
+}
+
+void SwitchMotion::handleSampleSpiDone(int status)
+{
+    if (status) {
+        transferFailed("read", spiReg, status);
+        asyncMode = AsyncMode::Idle;
+        giveUp();
+        return;
+    }
     int16_t accel[3] = {};
     int16_t gyro[3] = {};
     bool fresh[2] = {};
     switch (part->family) {
-    case Family::ST: {
-        uint8_t b[st::kBurst];
-        readRegisters(st::Status, b, sizeof(b));
-        decodeST(b, accel, gyro, fresh);
+    case Family::ST:
+        decodeST(spiRxBuf + 1, accel, gyro, fresh);
         break;
-    }
-    case Family::ICM40607: {
-        uint8_t b[icm40607::kBurst];
-        readRegisters(icm40607::AccelData, b, sizeof(b));
-        decodeICM(b, (b[14] & icm40607::DataReady) != 0, accel, gyro, fresh);
+    case Family::ICM40607:
+        decodeICM(spiRxBuf + 1, (spiRxBuf[1 + 14] & icm40607::DataReady) != 0, accel, gyro, fresh);
         break;
-    }
-    case Family::ICM42607: {
-        // TDK inv_imu_get_data_from_registers: INT_STATUS_DRDY first (the read clears it and drops INT2), then data.
-        uint8_t status = 0;
-        uint8_t b[icm42607::kBurst];
-        readRegisters(icm42607::IntStatusDrdy, &status, 1);
-        readRegisters(icm42607::AccelData, b, sizeof(b));
-        decodeICM(b, (status & icm42607::DataReady) != 0, accel, gyro, fresh);
+    case Family::ICM42607:
+        if (sampleStep == 0) {
+            sampleStatus = spiRxBuf[1];
+            sampleStep = 1;
+            submitAsyncRead(icm42607::AccelData, icm42607::kBurst);
+            return;
+        }
+        decodeICM(spiRxBuf + 1, (sampleStatus & icm42607::DataReady) != 0, accel, gyro, fresh);
         break;
-    }
     }
     fresh[Accel] = fresh[Accel] && on[Accel];
     fresh[Gyro] = fresh[Gyro] && on[Gyro];
@@ -1265,116 +1900,166 @@ void SwitchMotion::sample()
             tegra_gpio_describe(TEGRA_GPIO_IMU_INT, state, sizeof(state));
             IOLog("SwitchMotion: off: %s data-ready (PX2) fired %u times in a row with no new data: %s\n", part->name,
                   empty, state);
+            asyncMode = AsyncMode::Idle;
             giveUp();
+            return;
         }
+        statsInterrupt();
+        finishAsyncIdle();
         return;
     }
     empty = 0;
     ++samples;
     // The accelerometer first: device motion fuses each gyroscope sample with its own record's acceleration.
     if (fresh[Accel])
-        post(Accel, accel, now);
+        post(Accel, accel, sampleNow);
     if (fresh[Gyro])
-        post(Gyro, gyro, now);
+        post(Gyro, gyro, sampleNow);
+    statsInterrupt();
+    finishAsyncIdle();
 }
 
-// Work loop, PX2 masked until return, FIFO batching: INT_STATUS through FIFO_COUNTL in one burst (the read clears
-// FIFO_THS, which drops INT2), then the records in whole-record FIFO_DATA bursts, each sample posted with its own time.
-// The interrupt came with the watermark's record; records past it arrived while this ran, the ones before it a sample
-// period apart. So the watermark's record gets `now` (this action's time, as the data-ready path stamps its sample),
-// the others whole periods from it, none later than the moment the count was read (and post() keeps them going
-// forward). A count past the FIFO or a record in a format never configured turns batching off for the boot (one line);
-// a full FIFO (the work loop came that late) is logged once and its oldest records are gone; INT2 firing with an empty
-// FIFO is counted like a data-ready without data (kStuckLimit in a row turns motion off).
+// Work loop, PX2 masked while async SPI is in flight, FIFO batching: INT_STATUS through FIFO_COUNTL in one burst
+// (the read clears FIFO_THS, which drops INT2), then the records in whole-record FIFO_DATA bursts, each sample posted
+// with its own time.
 void SwitchMotion::drainFifo(uint64_t now)
 {
-    uint8_t status[5];
-    readRegisters(icm42607::IntStatus, status, sizeof(status));
-    const uint64_t read = mach_absolute_time();
-    const unsigned n = static_cast<unsigned>(status[3]) << 8 | status[4];
-    char why[96];
-    if (n > icm42607::kFifoRecords) {
-        snprintf(why, sizeof(why), "FIFO count %u past its %u records (INT_STATUS %#x)", n, icm42607::kFifoRecords,
-                 status[0]);
-        fifoFailed(why);
-        writeRegister(icm42607::IntSource3, 0);
-        route(true, 1);
+    fifoNow = now;
+    fifoTotal = fifoDone = fifoChunk = fifoTaken = 0;
+    fifoFirstHeader = 0;
+    fifoReadingData = false;
+    asyncMode = AsyncMode::FifoDrain;
+    submitAsyncRead(icm42607::IntStatus, 5);
+}
+
+void SwitchMotion::handleFifoSpiDone(int status)
+{
+    if (status) {
+        transferFailed("read", spiReg, status);
+        asyncMode = AsyncMode::Idle;
+        giveUp();
         return;
     }
-    if (status[0] & icm42607::FifoFull) {
-#if SWITCH_STATS_IO
-        ++overflows;
-#endif
-        if (!overflowLogged) {
-            overflowLogged = true;
-            IOLog("SwitchMotion: %s FIFO full (%u records, watermark %u): drained late, its oldest records lost\n",
-                  part->name, n, watermark);
+    char why[96];
+    if (!fifoReadingData) {
+        const uint8_t *st = spiRxBuf + 1;
+        fifoReadTime = mach_absolute_time();
+        const unsigned n = static_cast<unsigned>(st[3]) << 8 | st[4];
+        if (n > icm42607::kFifoRecords) {
+            snprintf(why, sizeof(why), "FIFO count %u past its %u records (INT_STATUS %#x)", n, icm42607::kFifoRecords,
+                     st[0]);
+            fifoFailed(why);
+            seqHead = seqTail = 0;
+            pushWrite(icm42607::IntSource3, 0);
+            enqueueRoute(true, 1);
+            startSeq(SeqDone::ReenableIrq);
+            return;
         }
+        if (st[0] & icm42607::FifoFull) {
+#if SWITCH_MOTION_STATS
+            ++overflows;
+#endif
+            if (!overflowLogged) {
+                overflowLogged = true;
+                IOLog("SwitchMotion: %s FIFO full (%u records, watermark %u): drained late, its oldest records lost\n",
+                      part->name, n, watermark);
+            }
+        }
+        if (!n) {
+            statsEmpty();
+            if (++empty > kStuckLimit) {
+                char state[256];
+                tegra_gpio_describe(TEGRA_GPIO_IMU_INT, state, sizeof(state));
+                IOLog("SwitchMotion: off: %s FIFO threshold (PX2) fired %u times in a row with the FIFO empty: %s\n",
+                      part->name, empty, state);
+                asyncMode = AsyncMode::Idle;
+                giveUp();
+                return;
+            }
+            statsInterrupt();
+            finishAsyncIdle();
+            return;
+        }
+        fifoNewest =
+            n >= watermark ? fifoNow + static_cast<uint64_t>(n - watermark) * periodAbs : fifoReadTime - periodAbs / 2;
+        if (fifoNewest > fifoReadTime)
+            fifoNewest = fifoReadTime;
+        fifoTotal = n;
+        fifoDone = 0;
+        fifoTaken = 0;
+        fifoReadingData = true;
+        fifoChunk = n < icm42607::kFifoRecordsPerRead ? n : icm42607::kFifoRecordsPerRead;
+        submitAsyncRead(icm42607::FifoData, fifoChunk * icm42607::kFifoRecord);
+        return;
     }
-    if (!n) {
+
+    const uint8_t *b = spiRxBuf + 1;
+    bool sawEmptyMarker = false;
+    for (unsigned i = 0; i < fifoChunk; ++i) {
+        const uint8_t *record = b + i * icm42607::kFifoRecord;
+        int16_t accel[3];
+        int16_t gyro[3];
+        bool fresh[2];
+        if (!fifoTaken)
+            fifoFirstHeader = record[0];
+        if (!decodeFifoRecord(record, accel, gyro, fresh)) {
+            if (record[0] == icm42607::FifoHeaderMsg) {
+                sawEmptyMarker = true;
+                break;
+            }
+            snprintf(why, sizeof(why), "FIFO record header %#x, not a 16-byte record", record[0]);
+            fifoFailed(why);
+            seqHead = seqTail = 0;
+            pushWrite(icm42607::IntSource3, 0);
+            enqueueRoute(true, 1);
+            startSeq(SeqDone::ReenableIrq);
+            return;
+        }
+        const uint64_t at = fifoNewest - static_cast<uint64_t>(fifoTotal - 1 - (fifoDone + i)) * periodAbs;
+        ++fifoTaken;
+        if (fresh[Accel] && on[Accel])
+            post(Accel, accel, at);
+        if (fresh[Gyro] && on[Gyro])
+            post(Gyro, gyro, at);
+    }
+    fifoDone += fifoChunk;
+    if (!sawEmptyMarker && fifoDone < fifoTotal) {
+        fifoChunk =
+            fifoTotal - fifoDone < icm42607::kFifoRecordsPerRead ? fifoTotal - fifoDone : icm42607::kFifoRecordsPerRead;
+        submitAsyncRead(icm42607::FifoData, fifoChunk * icm42607::kFifoRecord);
+        return;
+    }
+    if (!fifoTaken) {
         statsEmpty();
         if (++empty > kStuckLimit) {
             char state[256];
             tegra_gpio_describe(TEGRA_GPIO_IMU_INT, state, sizeof(state));
             IOLog("SwitchMotion: off: %s FIFO threshold (PX2) fired %u times in a row with the FIFO empty: %s\n",
                   part->name, empty, state);
+            asyncMode = AsyncMode::Idle;
             giveUp();
+            return;
         }
+        statsInterrupt();
+        finishAsyncIdle();
         return;
-    }
-    uint64_t newest = n >= watermark ? now + static_cast<uint64_t>(n - watermark) * periodAbs : read - periodAbs / 2;
-    if (newest > read)
-        newest = read;
-    uint8_t b[icm42607::kFifoRecordsPerRead * icm42607::kFifoRecord];
-    unsigned taken = 0;
-    uint8_t firstHeader = 0;
-    for (unsigned done = 0; done < n;) {
-        const unsigned chunk = n - done < icm42607::kFifoRecordsPerRead ? n - done : icm42607::kFifoRecordsPerRead;
-        readRegisters(icm42607::FifoData, b, chunk * icm42607::kFifoRecord);
-        for (unsigned i = 0; i < chunk; ++i) {
-            const uint8_t *record = b + i * icm42607::kFifoRecord;
-            int16_t accel[3];
-            int16_t gyro[3];
-            bool fresh[2];
-            if (!taken)
-                firstHeader = record[0];
-            if (!decodeFifoRecord(record, accel, gyro, fresh)) {
-                if (record[0] == icm42607::FifoHeaderMsg) {
-                    done = n;  // the empty marker: the count was ahead of the data
-                    break;
-                }
-                snprintf(why, sizeof(why), "FIFO record header %#x, not a 16-byte record", record[0]);
-                fifoFailed(why);
-                writeRegister(icm42607::IntSource3, 0);
-                route(true, 1);
-                return;
-            }
-            const uint64_t at = newest - static_cast<uint64_t>(n - 1 - (done + i)) * periodAbs;
-            ++taken;
-            if (fresh[Accel] && on[Accel])
-                post(Accel, accel, at);
-            if (fresh[Gyro] && on[Gyro])
-                post(Gyro, gyro, at);
-        }
-        if (done < n)
-            done += chunk;
     }
     if (!fifoLogged) {
         fifoLogged = true;
         IOLog("SwitchMotion: %s FIFO batching on: watermark %u at %u mHz, first drain %u of %u records (header %#x)\n",
-              part->name, watermark, info->rates[rate].milliHz, taken, n, firstHeader);
+              part->name, watermark, info->rates[rate].milliHz, fifoTaken, fifoTotal, fifoFirstHeader);
     }
-    if (!taken)
-        return;
     empty = 0;
     ++samples;
-#if SWITCH_STATS_IO
+#if SWITCH_MOTION_STATS
     ++drains;
-    records += taken;
+    records += fifoTaken;
 #endif
+    statsInterrupt();
+    finishAsyncIdle();
 }
 
-// Primary IRQ context: stamp PX2 before work loop scheduling jitter; PX2 stays masked until interruptOccurred returns.
+// Primary IRQ context: stamp PX2 before work loop scheduling jitter; PX2 stays masked until async sample completes.
 bool SwitchMotion::interruptFilter(OSObject *owner, IOFilterInterruptEventSource *)
 {
     auto *self = static_cast<SwitchMotion *>(owner);
@@ -1385,15 +2070,15 @@ bool SwitchMotion::interruptFilter(OSObject *owner, IOFilterInterruptEventSource
 void SwitchMotion::interruptOccurred(OSObject *owner, IOInterruptEventSource *, int)
 {
     auto *self = OSDynamicCast(SwitchMotion, owner);
-    if (self && self->converting) {
-        self->sample();
-        self->statsInterrupt();
-        if (self->busError)
-            self->giveUp();
+    if (!self || !self->converting || self->asyncMode != AsyncMode::Idle ||
+        __atomic_load_n(&self->stopped, __ATOMIC_ACQUIRE)) {
+        return;
     }
+    self->irq->disable();
+    self->sample();
 }
 
-#if SWITCH_STATS_IO
+#if SWITCH_MOTION_STATS
 // The 10 s line, from the interrupt action that just ran: a window restarts after 2 s without one (converting stopped).
 void SwitchMotion::statsInterrupt()
 {
@@ -1423,11 +2108,39 @@ void SwitchMotion::statsInterrupt()
 
 void SwitchMotion::kicked(OSObject *owner, IOInterruptEventSource *, int)
 {
-    if (auto *self = OSDynamicCast(SwitchMotion, owner)) {
-        self->apply();
-        if (self->busError)
-            self->giveUp();
+    auto *self = OSDynamicCast(SwitchMotion, owner);
+    if (!self || __atomic_load_n(&self->stopped, __ATOMIC_ACQUIRE))
+        return;
+    if (__atomic_exchange_n(&self->configDirty, false, __ATOMIC_ACQ_REL))
+        self->pendingApply = true;
+    bool hasSpiDone = false;
+    if (self->spiLock) {
+        IOLockLock(self->spiLock);
+        hasSpiDone = self->spiDone;
+        IOLockUnlock(self->spiLock);
     }
+    if (hasSpiDone) {
+        self->pumpAsync();
+        return;
+    }
+    if (self->asyncMode == AsyncMode::Idle) {
+        self->pendingApply = false;
+        self->apply();
+    }
+}
+
+void SwitchMotion::stepDownFired(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(SwitchMotion, owner)) {
+        self->stepDownPending = false;
+        self->apply(true);
+    }
+}
+
+void SwitchMotion::programTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(SwitchMotion, owner))
+        self->pumpAsync();
 }
 
 // Armed only while converting. No sample in a whole period: either the latched line is high and its interrupt never
@@ -1435,7 +2148,7 @@ void SwitchMotion::kicked(OSObject *owner, IOInterruptEventSource *, int)
 void SwitchMotion::watchdogFired(OSObject *owner, IOTimerEventSource *sender)
 {
     auto *self = OSDynamicCast(SwitchMotion, owner);
-    if (!self || !self->converting)
+    if (!self || !self->converting || __atomic_load_n(&self->stopped, __ATOMIC_ACQUIRE))
         return;
     if (!self->samples) {
         tegra_gpio_check_delivery(TEGRA_GPIO_IMU_INT, "SwitchMotion");
@@ -1459,7 +2172,7 @@ void SwitchMotion::watchdogFired(OSObject *owner, IOTimerEventSource *sender)
 void SwitchMotion::featureReceived(void *context, const uint8_t *report, size_t length)
 {
     const auto *channel = static_cast<Channel *>(context);
-    if (length < 8)
+    if (!channel || !channel->owner || __atomic_load_n(&channel->owner->stopped, __ATOMIC_ACQUIRE) || length < 8)
         return;
     // Report Interval and Report Latency (BatchInterval) end the report (after the ID, if any): SwitchHIDDevice.cpp.
     const uint8_t *value = report + length - 8;
@@ -1468,6 +2181,7 @@ void SwitchMotion::featureReceived(void *context, const uint8_t *report, size_t 
     const uint32_t batch = static_cast<uint32_t>(value[4]) | static_cast<uint32_t>(value[5]) << 8 |
                            static_cast<uint32_t>(value[6]) << 16 | static_cast<uint32_t>(value[7]) << 24;
     __atomic_store_n(&channel->owner->channelConfig[channel->sensor], packConfig(interval, batch), __ATOMIC_RELEASE);
+    __atomic_store_n(&channel->owner->configDirty, true, __ATOMIC_RELEASE);
     channel->owner->kick->interruptOccurred(nullptr, nullptr, 0);
 }
 
@@ -1491,12 +2205,17 @@ bool SwitchMotion::start(IOService *provider)
         panic("SwitchMotion: no interrupt nub for the IMU data-ready line (PX2): %s", state);
     }
     loop = IOWorkLoop::workLoop();
+    spiLock = IOLockAlloc();
     irq = IOFilterInterruptEventSource::filterInterruptEventSource(this, &SwitchMotion::interruptOccurred,
                                                                    &SwitchMotion::interruptFilter, nub, 0);
     kick = IOInterruptEventSource::interruptEventSource(this, &SwitchMotion::kicked, nullptr, 0);
+    stepDownTimer = IOTimerEventSource::timerEventSource(this, &SwitchMotion::stepDownFired);
+    programTimer = IOTimerEventSource::timerEventSource(this, &SwitchMotion::programTimerFired);
     watchdog = IOTimerEventSource::timerEventSource(this, &SwitchMotion::watchdogFired);
-    if (!loop || !irq || !kick || !watchdog || loop->addEventSource(irq) != kIOReturnSuccess ||
-        loop->addEventSource(kick) != kIOReturnSuccess || loop->addEventSource(watchdog) != kIOReturnSuccess) {
+    if (!loop || !spiLock || !irq || !kick || !stepDownTimer || !programTimer || !watchdog ||
+        loop->addEventSource(irq) != kIOReturnSuccess || loop->addEventSource(kick) != kIOReturnSuccess ||
+        loop->addEventSource(stepDownTimer) != kIOReturnSuccess ||
+        loop->addEventSource(programTimer) != kIOReturnSuccess || loop->addEventSource(watchdog) != kIOReturnSuccess) {
         panic("SwitchMotion: work loop setup failed");
     }
     irq->disable();  // enabled while converting
@@ -1505,12 +2224,12 @@ bool SwitchMotion::start(IOService *provider)
     const Sensor sensors[] = {Accel, Gyro};
     for (const Sensor s : sensors) {
         channels[s] = {this, s};
-        hid[s] = switch_hid_create(s == Accel ? kSwitchHIDAccelerometer : kSwitchHIDGyro, loop);
-        switch_hid_set_feature_handler(hid[s], &SwitchMotion::featureReceived, &channels[s]);
+        hid[s] = switch_hid_create(s == Accel ? kSwitchHIDAccelerometer : kSwitchHIDGyro, loop,
+                                   &SwitchMotion::featureReceived, &channels[s]);
     }
     channels[DeviceMotion] = {this, DeviceMotion};
-    motionHid = switch_hid_create(kSwitchHIDDeviceMotion, loop);
-    switch_hid_set_feature_handler(motionHid, &SwitchMotion::featureReceived, &channels[DeviceMotion]);
+    motionHid =
+        switch_hid_create(kSwitchHIDDeviceMotion, loop, &SwitchMotion::featureReceived, &channels[DeviceMotion]);
     if (kOrientationPolicy != OrientationPolicy::Off) {
         orientationHid = switch_hid_create(kSwitchHIDOrientation, loop);
         timedOrientation = switch_hid_supports_timestamps(orientationHid);
@@ -1531,18 +2250,94 @@ bool SwitchMotion::start(IOService *provider)
     return true;
 }
 
-void SwitchMotion::free()
+void SwitchMotion::teardown()
 {
+    SwitchMotion *expected = this;
+    __atomic_compare_exchange_n(&gMotion, &expected, static_cast<SwitchMotion *>(nullptr), false, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
+    __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
+    // Clear HID feature handlers before tearing down channels[] so no in-flight callback can touch `this`.
+    for (IOService *&h : hid) {
+        if (h) {
+            switch_hid_set_feature_handler(h, nullptr, nullptr);
+            h = nullptr;
+        }
+    }
+    if (motionHid) {
+        switch_hid_set_feature_handler(motionHid, nullptr, nullptr);
+        motionHid = nullptr;
+    }
     if (loop) {
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchMotion *>(owner);
+                if (self->tornDown)
+                    return kIOReturnSuccess;
+                self->tornDown = true;
+                self->converting = false;
+                self->on[Accel] = self->on[Gyro] = false;
+                if (self->stepDownTimer) {
+                    self->stepDownTimer->cancelTimeout();
+                    self->stepDownTimer->disable();
+                }
+                if (self->programTimer) {
+                    self->programTimer->cancelTimeout();
+                    self->programTimer->disable();
+                }
+                if (self->watchdog) {
+                    self->watchdog->cancelTimeout();
+                    self->watchdog->disable();
+                }
+                if (self->irq)
+                    self->irq->disable();
+                if (self->kick)
+                    self->kick->disable();
+                return kIOReturnSuccess;
+            },
+            this);
+    }
+    if (spiLock) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        IOLockLock(spiLock);
+        while (spiInFlight) {
+            if (IOLockSleepDeadline(spiLock, &spiInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+                break;
+        }
+        IOLockUnlock(spiLock);
+    }
+    if (loop && !sourcesRemoved) {
+        sourcesRemoved = true;
         if (irq)
             loop->removeEventSource(irq);
         if (kick)
             loop->removeEventSource(kick);
+        if (stepDownTimer)
+            loop->removeEventSource(stepDownTimer);
+        if (programTimer)
+            loop->removeEventSource(programTimer);
         if (watchdog)
             loop->removeEventSource(watchdog);
     }
+}
+
+void SwitchMotion::stop(IOService *provider)
+{
+    teardown();
+    IOService::stop(provider);
+}
+
+void SwitchMotion::free()
+{
+    teardown();
+    if (spiLock) {
+        IOLockFree(spiLock);
+        spiLock = nullptr;
+    }
     OSSafeReleaseNULL(irq);
     OSSafeReleaseNULL(kick);
+    OSSafeReleaseNULL(stepDownTimer);
+    OSSafeReleaseNULL(programTimer);
     OSSafeReleaseNULL(watchdog);
     OSSafeReleaseNULL(loop);
     IOService::free();
@@ -1552,27 +2347,60 @@ void SwitchMotion::free()
 // intervals are kept, so resume converts again exactly as before.
 void SwitchMotion::suspend()
 {
+    if (!loop || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
+        return;
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<SwitchMotion *>(owner);
             if (self->suspended)
                 return kIOReturnSuccess;
-            if (self->converting) {
-                self->program(false, false, 0);
-                self->irq->disable();
-                self->watchdog->cancelTimeout();
-                self->converting = false;
+            self->stepDownTimer->cancelTimeout();
+            self->stepDownPending = false;
+            self->pendingApply = false;
+            self->watchdog->cancelTimeout();
+            self->irq->disable();
+            self->suspending = true;
+            if (self->asyncMode == AsyncMode::Idle) {
+                if (self->converting && !self->busError) {
+                    self->converting = false;
+                    self->on[Accel] = self->on[Gyro] = false;
+                    self->seqHead = self->seqTail = 0;
+                    self->enqueueProgram(false, false, 0, 1);
+                    self->startSeq(SeqDone::SuspendOff);
+                } else {
+                    self->converting = false;
+                    self->on[Accel] = self->on[Gyro] = false;
+                    self->suspending = false;
+                    if (self->spiLock) {
+                        IOLockLock(self->spiLock);
+                        self->suspended = true;
+                        IOLockUnlock(self->spiLock);
+                    } else {
+                        self->suspended = true;
+                    }
+                }
             }
-            self->on[Accel] = self->on[Gyro] = false;
-            self->suspended = true;
             return kIOReturnSuccess;
         },
         this);
+    if (spiLock) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        IOLockLock(spiLock);
+        while (!suspended || spiInFlight) {
+            if (IOLockSleepDeadline(spiLock, &spiInFlight, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+                break;
+        }
+        suspended = true;
+        IOLockUnlock(spiLock);
+    }
     tegra_spi_suspend(kBus);
 }
 
 void SwitchMotion::resume()
 {
+    if (!loop || __atomic_load_n(&stopped, __ATOMIC_ACQUIRE))
+        return;
     tegra_spi_resume(kBus);
     loop->runAction(
         [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -1580,10 +2408,11 @@ void SwitchMotion::resume()
             if (!self->suspended)
                 return kIOReturnSuccess;
             self->suspended = false;
-            self->configurePart();  // the part stays powered through SC7; this only restates the pin setup
-            self->apply();
-            if (self->busError)
-                self->giveUp();
+            if (self->broken || __atomic_load_n(&self->stopped, __ATOMIC_ACQUIRE))
+                return kIOReturnSuccess;
+            self->seqHead = self->seqTail = 0;
+            self->enqueueConfigurePart();  // the part stays powered through SC7; this only restates the pin setup
+            self->startSeq(SeqDone::ResumeApply);
             return kIOReturnSuccess;
         },
         this);
@@ -1592,17 +2421,16 @@ void SwitchMotion::resume()
 // SwitchBacklight's thread (switch_motion_display_power): store and kick, never wait.
 void SwitchMotion::displayPower(bool lit)
 {
+    if (__atomic_load_n(&stopped, __ATOMIC_ACQUIRE) || !kick)
+        return;
     __atomic_store_n(&displayLit, lit, __ATOMIC_RELEASE);
+    __atomic_store_n(&configDirty, true, __ATOMIC_RELEASE);
     kick->interruptOccurred(nullptr, nullptr, 0);
-}
-
-namespace {
-SwitchMotion *volatile gMotion;
 }
 
 extern "C" int switch_motion_start(void)
 {
-    if (gMotion)
+    if (__atomic_load_n(&gMotion, __ATOMIC_ACQUIRE))
         return 0;
     IOService *resources = IOService::getResourceService();
     SwitchMotion *candidate = OSTypeAlloc(SwitchMotion);

@@ -13,6 +13,14 @@ namespace gm20b {
 
 constexpr uint8_t kCubicVertex = 1, kCubicFragment = 2;
 
+// ARGB8Unorm_sRGB (85) cannot use GM20B's TMU sRGB decode (hardware decodes memory bytes 0..2,
+// which puts sRGB on Alpha and leaves Blue linear); R8Unorm_sRGB (11) must match compute's 12-bit
+// Metal sRGB decode table rather than GM20B's 10-bit TMU LUT.
+constexpr bool rawSrgbVariantFormat(uint32_t format)
+{
+    return format == 11u || format == 85u;
+}
+
 struct CubicBinds {
     struct Sampler {
         uint8_t slot, s, t, r, border;
@@ -31,7 +39,7 @@ struct CubicBinds {
 
     bool empty() const
     {
-        return samplers.empty();
+        return samplers.empty() && textures.empty();
     }
 
     // The record cache's and the state's name for the variant: " | cubic s<slot>:<s><t><r><border><n>...

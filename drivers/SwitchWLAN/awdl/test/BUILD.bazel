@@ -13,7 +13,10 @@ load("//bazel/testing:defs.bzl", "host_library", "host_test")
 
 lint_files()
 
-exports_files(["switch_apple_frames.h"], visibility = ["//drivers/SwitchWLAN/firmware/a3:__pkg__"])
+exports_files(
+    ["switch_apple_frames.h"],
+    visibility = ["//drivers/SwitchWLAN/firmware/a3:__pkg__"],
+)
 
 KINDS = [
     ("21H461", ""),
@@ -23,13 +26,13 @@ KINDS = [
 COPTS = [
     "-O1",
     "-DDEVELOPMENT=1",
+    "-DSWITCH_AWDL_TCP_TRACE=1",
     "-Wno-missing-field-initializers",
 ]
 
 [
     host_library(
         name = "awdl" + suffix,
-        visibility = ["//drivers/SwitchWLAN/test:__pkg__"],
         srcs = [
             "//drivers/SwitchWLAN:awdl/awdl_apple80211.c",
             "//drivers/SwitchWLAN:awdl/awdl_bcm.c",
@@ -44,6 +47,7 @@ COPTS = [
             "//drivers/SwitchWLAN:awdl/awdl_services.c",
             "//drivers/SwitchWLAN:awdl/awdl_tx.c",
             "//drivers/SwitchWLAN:awdl/awdl_wire.c",
+            "//kits/SwitchEndian:SwitchEndian.h",
         ],
         hdrs = [
             "//drivers/SwitchWLAN:awdl/awdl.h",
@@ -54,6 +58,7 @@ COPTS = [
         ],
         copts = COPTS,
         defines = ["SWITCH_IPSW_KIND_" + kind],
+        visibility = ["//drivers/SwitchWLAN/test:__pkg__"],
     )
     for kind, suffix in KINDS
 ]
@@ -63,6 +68,7 @@ COPTS = [
     host_library(
         name = "awdl_tests" + suffix,
         srcs = [
+            "awdl_test_common.h",
             "switch_apple_frames.h",
             "test_awdl.c",
             "test_election.c",

@@ -20,6 +20,12 @@ constexpr uint32_t twodFillFormat(uint32_t format)
         return 0xf3;  // Y8
     case 20:          // R16Unorm
         return 0xee;  // Y16
+    case 30:          // RG8Unorm
+        return 0xea;  // G8R8
+    case 40:          // B5G6R5Unorm
+        return 0xe8;  // R5G6B5
+    case 60:          // RG16Unorm
+        return 0xda;  // R16_G16
     case 70:          // RGBA8Unorm
     case 71:          // RGBA8Unorm_sRGB
         return 0xd5;  // A8B8G8R8
@@ -28,6 +34,8 @@ constexpr uint32_t twodFillFormat(uint32_t format)
         return 0xcf;  // A8R8G8B8
     case 90:          // RGB10A2Unorm
         return 0xd1;  // A2B10G10R10
+    case 94:          // BGR10A2Unorm
+        return 0xdf;  // A2R10G10B10
     default:
         return 0;
     }

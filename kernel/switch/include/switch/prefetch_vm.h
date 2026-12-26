@@ -82,11 +82,16 @@ extern void switch_cluster_register_cryptex_mount(unsigned int index, struct mou
 extern void switch_cluster_record_start(struct switch_record_entry *log, uint32_t capacity);
 extern uint32_t switch_cluster_record_stop(void);
 extern void switch_cluster_record_set_skip_thread(void *thread);
+/* on: only what a user-facing thread reads or first uses is recorded (switch_vm_resident_records). */
+extern void switch_cluster_record_set_user_only(bool on);
 extern void switch_cluster_record_file(struct vnode *vp, int64_t offset, uint64_t size, unsigned int kind);
 
 /* osfmk-side services exposed by prefetch_vm.c to bsd prefetch.c / prefetch_save.c. */
 extern bool switch_vm_prefetch_start_thread(void (*entry)(void *, int), void *arg);
 extern uint64_t switch_vm_prefetch_begin(uint64_t list_vm_pages, void *replay_thread);
+/* The same for a replay after Boot Complete, bounded by what is in flight only; false when shutdown has begun or the
+ * pressure level is not normal. */
+extern bool switch_vm_prefetch_begin_user(void *replay_thread);
 extern void switch_vm_prefetch_end_replay(void);
 extern void switch_vm_prefetch_forget_replay_thread(void);
 extern void switch_vm_prefetch_wait_inflight_drain(void);
@@ -95,10 +100,16 @@ extern bool switch_vm_prefetch_can_issue_now(void);
 extern bool switch_vm_prefetch_wait_can_issue(void);
 /* Blocks the replay thread until deadline_abs (mach time); false when replay stopped first. */
 extern bool switch_vm_prefetch_wait_until(uint64_t deadline_abs);
+/* Delays list save past Boot Complete and until post-unlock page-in/frame I/O goes idle (bounded by max_delay_s);
+ * returns false immediately if shutdown is requested. */
+extern bool switch_vm_prefetch_wait_save_delay(uint32_t min_delay_s, uint32_t max_delay_s);
+/* Blocks until `seconds` from now on one deadline; false as soon as shutdown is requested. */
+extern bool switch_vm_prefetch_wait_window(uint32_t seconds);
 extern uint32_t switch_vm_prefetch_wait_stop(void);
 extern uint32_t switch_vm_prefetch_stop(uint32_t reason);
 extern uint32_t switch_vm_prefetch_replay_stop_reason(void);
 extern uint32_t switch_vm_prefetch_boot_stop_reason(void);
+extern void switch_vm_prefetch_counts(uint64_t *replayed_pages, uint64_t *used_pages, uint64_t *reclaimed_pages);
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 struct switch_cluster_io_snapshot {

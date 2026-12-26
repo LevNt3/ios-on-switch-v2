@@ -75,57 +75,59 @@ struct IntegerTargetTest: HWTest {
         return out
     }
 
-    func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+    static func runFormats<T>(
+        _ cases: [T], format: (T) -> MTLPixelFormat, wrongPixels: (GPU, T) async throws -> Int
+    ) async throws -> Outcome {
+        let gpu = try FacadeRun.device()
         var failed: [String] = []
-        for c in Self.cases {
-            let pixelBytes = c.bits.reduce(0, +) / 8
+        for c in cases {
             do {
-                let target = try gpu.texture(c.format, Self.size, Self.size)
-                let state = try gpu.render(
-                    fragment: c.signed ? "integer_sint_fragment" : "integer_uint_fragment", format: c.format
-                )
-                var value = Self.drawn(c) + Array(repeating: 0, count: 4 - c.bits.count)
-                try await gpu.run { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].clearColor = Self.clear
-                    pass.colorAttachments[0].storeAction = .store
-                    let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-                    e.setRenderPipelineState(state)
-                    var corners = GPU.pixelQuad(0, 0, Self.size / 2, Self.size, width: Self.size, height: Self.size)
-                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    e.setFragmentBytes(&value, length: 16, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    e.endEncoding()
-                }
-                let pixels = try await gpu.read(target, bytesPerPixel: pixelBytes)
-                let clears = [Self.clear.red, Self.clear.green, Self.clear.blue, Self.clear.alpha].prefix(c.bits.count)
-                let wantCleared = zip(clears, c.bits).map { Self.cleared($0, bits: $1, signed: c.signed) }
-                let wantDrawn = Self.drawn(c)
-                var wrong = 0
-                for y in 0 ..< Self.size {
-                    for x in 0 ..< Self.size {
-                        let at = (y * Self.size + x) * pixelBytes
-                        let got = Self.words(pixels[at ..< (at + pixelBytes)], c)
-                        wrong += got == (x < Self.size / 2 ? wantDrawn : wantCleared) ? 0 : 1
-                    }
-                }
-                if wrong != 0 { failed.append("\(c.format.rawValue): \(wrong) pixels wrong") }
+                let wrong = try await wrongPixels(gpu, c)
+                if wrong != 0 { failed.append("\(format(c).rawValue): \(wrong) pixels wrong") }
             } catch {
-                failed.append("\(c.format.rawValue): \(GPU.describe(error))")
+                failed.append("\(format(c).rawValue): \(GPU.describe(error))")
             }
         }
         let raw = !gpu.paths.isEmpty && gpu.paths.paths.keys.allSatisfy { $0 == "gm20b" }
         if !raw { failed.append("command buffers off the driver: \(gpu.paths.text)") }
         var metrics = Metrics()
-        metrics.set("formats", Self.cases.count)
+        metrics.set("formats", cases.count)
         metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
         return failed.isEmpty
             ? .pass(metrics, proof: gpu.proof) : .fail(failed.joined(separator: "; "), metrics, proof: gpu.proof)
+    }
+
+    func run(_ context: TestContext) async throws -> Outcome {
+        try await Self.runFormats(Self.cases, format: \.format) { gpu, c in
+            let pixelBytes = c.bits.reduce(0, +) / 8
+            let target = try gpu.texture(c.format, Self.size, Self.size)
+            let state = try gpu.render(
+                fragment: c.signed ? "integer_sint_fragment" : "integer_uint_fragment", format: c.format
+            )
+            var value = Self.drawn(c) + Array(repeating: 0, count: 4 - c.bits.count)
+            try await gpu.run { commands in
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: Self.clear))!
+                e.setRenderPipelineState(state)
+                e.setFragmentBytes(&value, length: 16, index: 0)
+                GPU.drawQuad(
+                    e,
+                    corners: GPU.pixelQuad(0, 0, Self.size / 2, Self.size, width: Self.size, height: Self.size)
+                )
+                e.endEncoding()
+            }
+            let pixels = try await gpu.read(target, bytesPerPixel: pixelBytes)
+            let clears = [Self.clear.red, Self.clear.green, Self.clear.blue, Self.clear.alpha].prefix(c.bits.count)
+            let wantCleared = zip(clears, c.bits).map { Self.cleared($0, bits: $1, signed: c.signed) }
+            let wantDrawn = Self.drawn(c)
+            var wrong = 0
+            for y in 0 ..< Self.size {
+                for x in 0 ..< Self.size {
+                    let at = (y * Self.size + x) * pixelBytes
+                    let got = Self.words(pixels[at ..< (at + pixelBytes)], c)
+                    wrong += got == (x < Self.size / 2 ? wantDrawn : wantCleared) ? 0 : 1
+                }
+            }
+            return wrong
+        }
     }
 }

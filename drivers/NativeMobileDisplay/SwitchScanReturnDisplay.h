@@ -39,7 +39,7 @@ void scanReturnTaken(const OriginalLegacySwapRequest *request)
 int scanEntryOf(const void *page) const
 {
     for (unsigned k = 0; k < kSlots; ++k)
-        if (page && slots[k].memory == page)
+        if (page && __atomic_load_n(&slots[k].memory, __ATOMIC_ACQUIRE) == page)
             return kSlot0 + static_cast<int>(k);
     return kNoBuffer;
 }
@@ -118,26 +118,18 @@ void scanReturnFrameEnd()
     }
 }
 
-static int scanTotalSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
-{
-    const int value =
-        static_cast<int>(__atomic_load_n(&scanTotals[static_cast<unsigned>(which) % kScanTotals], __ATOMIC_RELAXED));
-    return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
 static void scanTotalsRegister()
 {
     static const char *const names[kScanTotals] = {"switch_scan_checks", "switch_scan_handed", "switch_scan_overlaps"};
-    for (unsigned i = 0; i < kScanTotals; ++i) {
-        if (scanTotalOids[i].oid_name)
-            continue;
-        switch_sysctl_oid(&scanTotalOids[i], &sysctl__kern_children, names[i],
-                          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, scanTotalSysctl, "I",
-                          "window A since boot: checks that it cannot scan a page Core Animation has back, pages "
-                          "handed back, checks that failed");
-        scanTotalOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&scanTotalOids[i]);
-    }
+    switch_sysctl_register_u32_batch(
+        scanTotalOids, names, scanTotals,
+        "window A since boot: checks that it cannot scan a page Core Animation has back, pages handed back, checks "
+        "that failed");
+}
+
+static void scanTotalsUnregister()
+{
+    switch_sysctl_unregister_batch(scanTotalOids);
 }
 #else
 void scanReturnKick(const OriginalLegacySwapRequest *, const void *)
@@ -156,5 +148,8 @@ void scanReturnFrameEnd()
 {}
 
 static void scanTotalsRegister()
+{}
+
+static void scanTotalsUnregister()
 {}
 #endif

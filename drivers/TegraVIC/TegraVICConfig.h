@@ -507,7 +507,7 @@ static const TegraVICTraits kTegraVICTraits = {
     .slotAlpha = 1,  // the same probe's alpha cases, under AlphaFillMode COMPOSITED (TegraVICCompose.h)
 };
 
-#define TEGRA_VIC_MAX_METHODS 12
+#define TEGRA_VIC_MAX_METHODS 32
 
 typedef struct {
     uint32_t method[TEGRA_VIC_MAX_METHODS], value[TEGRA_VIC_MAX_METHODS];

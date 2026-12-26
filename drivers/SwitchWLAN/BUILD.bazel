@@ -29,12 +29,16 @@ filegroup(
 # This package's headers (kernel_headers): what other drivers' hdr_deps name.
 kernel_headers(extra = [
     "//drivers/SwitchWLAN/firmware/a3:abi.h",
+    "//drivers/SwitchWLAN/firmware/a3:awdl_fullmac_wire.h",
     "//drivers/SwitchWLAN/firmware/a3:bootstrap",
     "//drivers/SwitchWLAN/firmware/a3:candidate",
+    "//drivers/SwitchWLAN/firmware/a3:candidate_release",
     "//drivers/SwitchWLAN/firmware/a3:beacon.h",
     "//drivers/SwitchWLAN/firmware/a3:diagnostic.h",
+    "//drivers/SwitchWLAN/firmware/a3:en0_offload_wire.h",
     "//drivers/SwitchWLAN/firmware/a3:fault.h",
     "//drivers/SwitchWLAN/firmware/a3:image.h",
+    "//drivers/SwitchWLAN/firmware/a3:sec_wire.h",
     "//drivers/SwitchWLAN/firmware/a3:wire.h",
 ])
 
@@ -45,7 +49,9 @@ kernel_driver(
     name = "SwitchWLAN",
     srcs = [
         "SwitchWLAN.cpp",
-        "SwitchWLANProbe.cpp",
+        "SwitchWLANStationFsm.cpp",
+        "SwitchWLANOffloads.cpp",
+        "SwitchWLANAwdlBridge.cpp",
         "TegraPCIe.cpp",
         "SwitchWLANChip.cpp",
         "SwitchWLANA3.cpp",
@@ -54,20 +60,15 @@ kernel_driver(
         "SwitchWLANA3Lifecycle.cpp",
         "SwitchWLANA3Schedule.cpp",
         "SwitchWLANA3Clock.cpp",
-        "SwitchWLANA3TxProbe.cpp",
-        "SwitchWLANChipProbe.cpp",
-        "SwitchWLANRom.cpp",
         "SwitchWLANMsgbuf.cpp",
         "SwitchWLANDma.cpp",
-        "SwitchWLANCrypto.cpp",
-        "SwitchWLANWpa.cpp",
+        "SwitchWLANUserClient.cpp",
         "SwitchWLANNet.cpp",
         "SwitchWLANFamily.cpp",
         "SwitchWLANApple80211.cpp",
         "family-controller-bindings.S",
         "family-interface-bindings.S",
         "SwitchWLANAwdl.cpp",
-        "SwitchWLANAwdlSoft.cpp",
         "awdl/awdl_wire.c",
         "awdl/awdl_core.c",
         "awdl/awdl_radio.c",
@@ -103,10 +104,15 @@ kernel_driver(
         "drivers/SwitchSuspend",
         "drivers/TegraSMMU",
         "drivers/TegraI2C",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
         "kits/SwitchMMIO",
+        "kits/SwitchMath",
         "kits/SwitchRing",
+        "kits/SwitchTime",
     ],
     late = ["SwitchWLANFamily.cpp"],
     # IOUserEthernet: the Ethernet interfaces user space creates (IOEthernetControllerCreate: bluetoothd's PAN, misd's
@@ -119,10 +125,19 @@ kernel_driver(
 
 kernel_driver(
     name = "SwitchWLANAwdlNeighbor",
-    srcs = ["SwitchWLANAwdlNeighbor.c"],
+    srcs = [
+        "SwitchWLANAwdlNeighbor.c",
+        "SwitchWLANAddrMonitor.c",
+    ],
+    c_copts = [
+        "-mgeneral-regs-only",
+        "-mstrict-align",
+    ],
     c_recipe = "bsd_c",
-    c_copts = ["-mgeneral-regs-only", "-mstrict-align"],
-    hdr_deps = [],
+    hdr_deps = [
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
+    ],
 )
 
 switch_abi_bindings(
@@ -155,6 +170,7 @@ switch_abi_bindings(
     objects = [":SwitchWLAN_cc"],
     own = [
         "attachToDataLinkLayer",
+        "newUserClient",
         "performCommand",
     ],
     subclass = "IO80211Interface",

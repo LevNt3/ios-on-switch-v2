@@ -32,19 +32,8 @@ struct PocketKeylineTest: HWTest {
 
     func run(_ context: TestContext) async throws -> Outcome {
         var metrics = Metrics()
-        let host = await context.onStage(fullScreen: true) { stage -> UIHostingController<PocketList> in
-            let host = UIHostingController(rootView: PocketList(hidden: false, style: .hard))
-            host.view.frame = Snapshots.aligned(UIScreen.main.bounds)
-            stage.addSubview(host.view)
-            return host
-        }
-        await Snapshots.settle()
-        await MainActor.run {
-            guard let scroll = PocketStripTest.first(UICollectionView.self, in: host.view) else { return }
-            scroll.contentOffset.y = 400 - scroll.adjustedContentInset.top
-        }
-        await Snapshots.settle()
-        guard let (layers, row, found) = await MainActor.run(body: { PocketKeylineProbe.describe(host.view) }) else {
+        let (host, described) = await PocketKeylineProbe.stageHardPocket(context)
+        guard let (layers, row, found) = described else {
             metrics.set("keyline", "none")
             return .fail("UIKit made no Keyline layer for the hard scroll edge effect", metrics)
         }
@@ -139,36 +128,16 @@ struct PocketKeylineTest: HWTest {
     static func variants(
         _ layers: PocketKeylineProbe.Layers, row: Int, alpha: CGFloat, view: UIView, _ metrics: inout Metrics
     ) async -> [String: [Int]] {
-        let (color, filters, frame, scale) = await MainActor.run {
-            (
-                layers.keyline.backgroundColor, layers.pocket?.filters, layers.keyline.frame,
-                view.window?.screen.scale ?? 1
-            )
-        }
+        let scale = await MainActor.run { view.window?.screen.scale ?? 1 }
+        let specs: [(String, @MainActor () -> Void)] = ["nokeyline", "nopocket", "nomatrix", "tint", "tall", "up"]
+            .map { name in (name, { change(name, layers, alpha: alpha, scale: scale) }) }
         var found: [String: [Int]] = [:]
-        for name in ["nokeyline", "nopocket", "nomatrix", "tint", "tall", "up"] {
-            await MainActor.run {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                change(name, layers, alpha: alpha, scale: scale)
-                CATransaction.commit()
-            }
-            await Snapshots.settle()
-            let picture = await MainActor.run { Snapshots.composited(view) }
+        await PocketKeylineProbe.forEachVariant(layers, view: view, variants: specs) { name, picture in
             if row < picture.height {
-                found[name] = rgb(picture, picture.width / 2, row)
-                metrics.set(name + "_rgb", text(found[name]!))
+                let colour = rgb(picture, picture.width / 2, row)
+                found[name] = colour
+                metrics.set(name + "_rgb", text(colour))
                 metrics.set(name + "_fresh", freshRows(picture, near: row).values.reduce(0, +))
-            }
-            await MainActor.run {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layers.keyline.isHidden = false
-                layers.keyline.backgroundColor = color
-                layers.keyline.frame = frame
-                layers.pocket?.filters = filters
-                layers.pocket?.isHidden = false
-                CATransaction.commit()
             }
         }
         await Snapshots.settle()

@@ -152,7 +152,8 @@ struct Panel {
             for (uint32_t px = 0; px < kPanelWidth; ++px) {
                 Pixel p;
                 if (at(step.a, kWincA, kDcWinA + native_planes::kByteSwap, px, py, p) ||
-                    at(step.b, kWincB, kDcWinB + native_planes::kByteSwap, px, py, p))
+                    at(step.b, kWincB, kDcWinB + native_planes::kByteSwap, px, py, p) ||
+                    at(step.c, kWincC, kDcWinC + native_planes::kByteSwap, px, py, p))
                     panel[size_t(py) * kPanelWidth + px] = p;
             }
         }

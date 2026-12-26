@@ -10,6 +10,7 @@
 #include <cstring>
 #include "../TegraGM20BMetalDirect.h"
 #include "../TegraGM20BMetalOffline.h"
+#include "../direct_stage_cache.h"
 #include "../pack.h"
 
 namespace {
@@ -59,7 +60,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "linkcheck: libraries unread\n");
             return 1;
         }
+        gm20b::DirectStageCache cache;
         gm20b::Direct direct(gm20b::PackRules::of(pack), false, offline::translator());
+        cache.attach(direct);
         gm20b::RuntimeRecord linked, inlined, unlinked;
         std::string whyLinked, whyInlined, whyUnlinked;
         const gm20b::CompileOutcome made =

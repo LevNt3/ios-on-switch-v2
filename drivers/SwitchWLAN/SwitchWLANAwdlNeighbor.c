@@ -14,9 +14,6 @@
 #include <netinet6/in6_var.h>
 #include <netinet6/nd6.h>
 #include <netinet6/scope6_var.h>
-#if DEVELOPMENT || DEBUG
-#include <sys/kpi_socket.h>
-#endif
 #include "SwitchWLANAwdlNeighbor.h"
 
 // The neighbour cache entry for the peer's link-local address, returned referenced and unlocked when it carries the
@@ -104,30 +101,3 @@ int switch_wlan_awdl_neighbor_update(ifnet_t ifp, const uint8_t address[6], int 
     rtfree(route);
     return switch_wlan_neighbor_gone(ifp, &peer, route_flags);
 }
-
-#if DEVELOPMENT || DEBUG
-const char *switch_wlan_awdl_ipv6_text(const uint8_t address[16], char text[SWITCH_WLAN_IPV6_TEXT_LEN])
-{
-    return inet_ntop(AF_INET6, address, text, SWITCH_WLAN_IPV6_TEXT_LEN);
-}
-
-void switch_wlan_awdl_echo_counters(ifnet_t ifp, const uint8_t peer_ip[16], struct switch_wlan_echo_counters *out)
-{
-    socket_t socket = NULL;
-    out->stats_error = sock_socket(PF_INET6, SOCK_DGRAM, IPPROTO_UDP, NULL, NULL, &socket);
-    out->neighbor_error = out->stats_error;
-    if (out->stats_error)
-        return;
-    struct in6_ifreq stats = {};
-    snprintf(stats.ifr_name, sizeof stats.ifr_name, "%s%u", ifnet_name(ifp), ifnet_unit(ifp));
-    out->stats_error = sock_ioctl(socket, SIOCGIFSTAT_ICMP6, &stats);
-    out->input_requests = stats.ifr_ifru.ifru_icmp6stat.ifs6_in_echo;
-    out->output_replies = stats.ifr_ifru.ifru_icmp6stat.ifs6_out_echoreply;
-    struct in6_nbrinfo_64 peer = {};
-    strlcpy(peer.ifname, stats.ifr_name, sizeof peer.ifname);
-    memcpy(&peer.addr, peer_ip, sizeof peer.addr);
-    out->neighbor_error = sock_ioctl(socket, SIOCGNBRINFO_IN6_64, &peer);
-    out->neighbor_state = peer.state;
-    sock_close(socket);
-}
-#endif

@@ -306,8 +306,10 @@ TEST_F(DeviceHeapUse, AResourceMadeOutsideTheArenaIsAUseUntilItGoes)
 {
     makeArena(true);
     gm20b::HeapMembers heap(arena, false);
+    alignas(4096) uint8_t backing[4096] = {};
     gm20b::Buffer outside;
-    ASSERT_TRUE(dev.createBuffer(4096, outside));
+    bool tiled = false;
+    ASSERT_TRUE(dev.createBufferNoCopy(backing, sizeof backing, outside, tiled));
     const uint64_t bo = kernel_model::model.resolve({outside.va, TegraGM20BSurfaceGpuAddress, 0});
     const size_t before = named(submit(heap), bo);
     heap.add({outside.va, outside.length, false});
@@ -315,6 +317,7 @@ TEST_F(DeviceHeapUse, AResourceMadeOutsideTheArenaIsAUseUntilItGoes)
     heap.remove(outside.va);
     EXPECT_EQ(named(submit(heap), bo), before);
     EXPECT_EQ(heap.outside(), 0u);
+    dev.destroyBuffer(outside);
 }
 
 TEST_F(DeviceHeapUse, ASharedHeapsArenaIsWriteCombinedAndNamedHostWritten)

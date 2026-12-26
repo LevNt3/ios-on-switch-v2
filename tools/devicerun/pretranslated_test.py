@@ -5,20 +5,13 @@ import unittest
 from tools.devicerun import devicerun, reports
 from tools.devicerun.pretranslated import PRETRANSLATED
 from tools.devicerun.rules import FAIL, INFO, NO_DATA, PASS
+from tools.devicerun.test_support import make_record
 
 KERNEL = '/System/Library/Kernels/kernel.development'
 
 
 def kernel(message: str, second: int = 0) -> dict:
-    return {
-        'timestamp': f'2026-11-26 10:00:{second:02d}.000000+0000',
-        'bootUUID': 'B',
-        'processImagePath': KERNEL,
-        'subsystem': '',
-        'category': '',
-        'messageType': 'Default',
-        'eventMessage': message,
-    }
+    return make_record(message, process=KERNEL, second=second, boot='B', date='2026-11-26 10:00', tz='+0000')
 
 
 CAPTURED = 'SwitchPretranslated: 1830 files from /private/var/Switch/pretranslated (fsid 1:2)'

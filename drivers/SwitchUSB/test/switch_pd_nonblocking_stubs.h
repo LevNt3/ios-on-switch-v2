@@ -10,40 +10,15 @@
 #include <string>
 #include <vector>
 
-using IOReturn = int;
-using UInt32 = uint32_t;
-using vm_size_t = size_t;
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnNoResources = 0x2be;
-constexpr UInt32 kIOMessageSystemWillPowerOff = 0xe0000250;
-constexpr UInt32 kIOMessageSystemWillRestart = 0xe0000310;
+#include "kits/SwitchTestStubs/SwitchTestMutexLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestOS.h"
+#include "kits/SwitchTestStubs/SwitchTestTime.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
 
-inline uint64_t gPdNow = 0;
-inline uint64_t gPdSleptMs = 0;
-inline uint64_t gPdDelayedUs = 0;
+inline uint64_t &gPdNow = gNow;
+inline uint64_t &gPdSleptMs = gSleptMS;
+inline uint64_t &gPdDelayedUs = gDelayedUS;
 inline std::vector<std::string> gPdLog;
-
-inline uint64_t mach_absolute_time()
-{
-    return gPdNow;
-}
-
-inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
-{
-    *ns = abs;
-}
-
-inline void IODelay(unsigned us)
-{
-    gPdNow += static_cast<uint64_t>(us) * 1000ULL;
-    gPdDelayedUs += us;
-}
-
-inline void IOSleep(unsigned ms)
-{
-    gPdNow += static_cast<uint64_t>(ms) * 1000000ULL;
-    gPdSleptMs += ms;
-}
 
 inline void pdStubLog(const char *format, va_list ap)
 {
@@ -80,71 +55,18 @@ struct PdStubPanic : std::runtime_error {
     throw PdStubPanic(line);
 }
 
-struct IOLock {
-    bool held = false;
-};
-
-inline IOLock *IOLockAlloc()
-{
-    return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-    delete lock;
-}
-
-inline void IOLockLock(IOLock *lock)
-{
-    lock->held = true;
-}
-
-inline void IOLockUnlock(IOLock *lock)
-{
-    lock->held = false;
-}
-
-#define OSDeclareDefaultStructors(cls) \
-public:                                \
-    cls() = default;
-#define OSDefineMetaClassAndStructors(cls, super)
-#define OSTypeAlloc(cls) (new cls)
-#define OSSafeReleaseNULL(obj) \
-    do {                       \
-        if (obj) {             \
-            (obj)->release();  \
-            (obj) = nullptr;   \
-        }                      \
-    } while (0)
-
-class OSObject {
-    int refs = 1;
-
-public:
-    virtual ~OSObject() = default;
-
-    virtual void free()
-    {}
-
-    void retain() const
-    {
-        ++const_cast<OSObject *>(this)->refs;
-    }
-
-    void release() const
-    {
-        auto *self = const_cast<OSObject *>(this);
-        if (--self->refs == 0) {
-            self->free();
-            delete self;
-        }
-    }
-};
-
 class IOWorkLoop;
 class IOService;
 
-class IONotifier : public OSObject {};
+class IONotifier : public OSObject {
+public:
+    bool removed = false;
+
+    void remove()
+    {
+        removed = true;
+    }
+};
 
 using IOServiceInterestHandler = IOReturn (*)(void *target, void *refCon, UInt32 messageType, IOService *provider,
                                               void *messageArgument, vm_size_t argSize);
@@ -181,6 +103,14 @@ public:
         return true;
     }
 
+    void detach(IOService *)
+    {
+        release();
+    }
+
+    virtual void stop(IOService *)
+    {}
+
     void registerService()
     {}
 
@@ -194,101 +124,6 @@ public:
     }
 };
 
-class IOEventSource : public OSObject {
-public:
-    OSObject *owner = nullptr;
-    bool enabled = true;
-
-    void enable()
-    {
-        enabled = true;
-    }
-
-    void disable()
-    {
-        enabled = false;
-    }
-};
-
-class IOWorkLoop : public OSObject {
-public:
-    using Action = IOReturn (*)(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
-
-    static IOWorkLoop *workLoop()
-    {
-        return new IOWorkLoop;
-    }
-
-    IOReturn addEventSource(IOEventSource *)
-    {
-        return kIOReturnSuccess;
-    }
-
-    IOReturn runAction(Action action, OSObject *target, void *a0 = nullptr, void *a1 = nullptr, void *a2 = nullptr,
-                       void *a3 = nullptr)
-    {
-        return action(target, a0, a1, a2, a3);
-    }
-};
-
-class IOInterruptEventSource : public IOEventSource {
-public:
-    using Action = void (*)(OSObject *owner, IOInterruptEventSource *sender, int count);
-    Action action = nullptr;
-    static inline std::vector<IOInterruptEventSource *> all;
-
-    static IOInterruptEventSource *interruptEventSource(OSObject *owner, Action action, IOService * = nullptr, int = 0)
-    {
-        auto *source = new IOInterruptEventSource;
-        source->owner = owner;
-        source->action = action;
-        all.push_back(source);
-        return source;
-    }
-
-    void fire()
-    {
-        if (enabled)
-            action(owner, this, 1);
-    }
-};
-
-class IOTimerEventSource : public IOEventSource {
-public:
-    using Action = void (*)(OSObject *owner, IOTimerEventSource *sender);
-    Action action = nullptr;
-    bool armed = false;
-    uint64_t deadline = 0;
-    static inline std::vector<IOTimerEventSource *> all;
-
-    static IOTimerEventSource *timerEventSource(OSObject *owner, Action action)
-    {
-        auto *source = new IOTimerEventSource;
-        source->owner = owner;
-        source->action = action;
-        all.push_back(source);
-        return source;
-    }
-
-    IOReturn setTimeoutMS(uint32_t timeout)
-    {
-        armed = true;
-        deadline = gPdNow + static_cast<uint64_t>(timeout) * 1000000ULL;
-        return kIOReturnSuccess;
-    }
-
-    void cancelTimeout()
-    {
-        armed = false;
-    }
-
-    void fire()
-    {
-        if (!armed)
-            throw PdStubPanic("timer fired while not armed");
-        armed = false;
-        action(owner, this);
-    }
-};
+#include "kits/SwitchTestStubs/SwitchTestIOKit.h"
 
 #endif

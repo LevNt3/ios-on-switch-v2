@@ -7,7 +7,7 @@
 // last tile back: every run of the shapes whose runs agree followed it (6 shapes), and the most runs of the rest (56%; the
 // next best order 53%). A turned target is stored by its FRAME's tiles (the texture as the rasteriser draws it): in a
 // frame tile by the frame's rows, with no miss in 1.46 M byte runs of 124 turned and unturned shapes; at a quarter turn the
-// 64-wide frame column further left lands later, then the tile further down, the best fixed order of a race (62-70% of an
+// 64-wide frame column further left lands later, then the tile further up, the best fixed order of a race (62-70% of an
 // M4 Max's bytes, 39-44% by the plane's tiles: m2v-textures12 probes/f3/RESULT.txt). pack/ycbcr_store_overlap.h draws
 // each byte by it (overlap_rows.h).
 #pragma once
@@ -79,7 +79,7 @@ inline uint32_t frameOrder(const TileMap &map, uint32_t fx, uint32_t fy)
 {
     if (map.ax != 0)
         return overlapOrder(fx, fy);
-    return (0x3ffu - fx / 64) << 22 | (fy / 32) << 10 | inTileOrder(fx, fy);
+    return (0x3ffu - fx / 64) << 22 | (0x3ffu - fy / 32) << 10 | inTileOrder(fx, fy);
 }
 
 // Where the store of frame texel (fx, fy) of a pass that draws nothing (a clear) lands: tiles race on an M4 Max, inside a

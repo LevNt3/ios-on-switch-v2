@@ -20,9 +20,7 @@ struct CompressionSettledTest: HWTest {
     static let width = 1216, height = 688
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: CompressionSettled.selector) else {
             return .skip(GM20BFacade.missing("switchMetalProbeCompressionSettled:", on: gpu.device))
         }

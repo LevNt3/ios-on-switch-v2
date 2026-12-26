@@ -538,3 +538,164 @@ fn an_unsigned_packed_float_blends_unclamped_without_alpha() {
     assert_ne!(assumed & Assumption::HalfRounding as u8, 0, "{assumed:#x}");
     assert_eq!(assumed & Assumption::UnormRounding as u8, 0, "{assumed:#x}");
 }
+
+fn gm20b_store8(v: f32) -> u32 {
+    if !(v > 0.0) {
+        return 0;
+    }
+    if v >= 1.0 {
+        return 255;
+    }
+    let u = (v * 4096.0).floor() as u32;
+    (u * 255 + 2047) >> 12
+}
+
+fn gm20b_factor(
+    f: BlendFactor,
+    s: [u32; 4],
+    s1: [u32; 4],
+    d: [u32; 4],
+    c: [u32; 4],
+    k: usize,
+    alpha: bool,
+) -> u32 {
+    use BlendFactor as F;
+    match f {
+        F::Zero | F::Unspecialized => 0,
+        F::One => 255,
+        F::SourceColor => s[k],
+        F::OneMinusSourceColor => 255 - s[k],
+        F::SourceAlpha => s[3],
+        F::OneMinusSourceAlpha => 255 - s[3],
+        F::DestinationColor => d[k],
+        F::OneMinusDestinationColor => 255 - d[k],
+        F::DestinationAlpha => d[3],
+        F::OneMinusDestinationAlpha => 255 - d[3],
+        F::SourceAlphaSaturated if alpha => 255,
+        F::SourceAlphaSaturated => s[3].min(255 - d[3]),
+        F::BlendColor => c[k],
+        F::OneMinusBlendColor => 255 - c[k],
+        F::BlendAlpha => c[3],
+        F::OneMinusBlendAlpha => 255 - c[3],
+        F::Source1Color => s1[k],
+        F::OneMinusSource1Color => 255 - s1[k],
+        F::Source1Alpha => s1[3],
+        F::OneMinusSource1Alpha => 255 - s1[3],
+    }
+}
+
+fn gm20b_reference(b: &RopBlend, w: &[u32; 16]) -> [u32; 4] {
+    let load = |base: usize| std::array::from_fn(|k| f32::from_bits(w[base + k]));
+    let s = load(0).map(gm20b_store8);
+    let s1 = load(4).map(gm20b_store8);
+    let mut d: [u32; 4] = load(8).map(|v| (v * 255.0).round() as u32);
+    if !b.alpha {
+        d[3] = 255;
+    }
+    let c = load(12).map(gm20b_store8);
+    std::array::from_fn(|k| {
+        let alpha = k == 3;
+        let (fs, fd, op) = if alpha {
+            (
+                b.eq.source_alpha,
+                b.eq.destination_alpha,
+                b.eq.alpha_operation,
+            )
+        } else {
+            (b.eq.source_rgb, b.eq.destination_rgb, b.eq.rgb_operation)
+        };
+        let code = match op {
+            BlendOperation::Min => s[k].min(d[k]),
+            BlendOperation::Max => s[k].max(d[k]),
+            BlendOperation::Add => {
+                let ts = s[k] * gm20b_factor(fs, s, s1, d, c, k, alpha);
+                let td = d[k] * gm20b_factor(fd, s, s1, d, c, k, alpha);
+                ((ts + td + 127) / 255).min(255)
+            }
+            BlendOperation::Subtract | BlendOperation::ReverseSubtract => {
+                let ts = s[k] * gm20b_factor(fs, s, s1, d, c, k, alpha);
+                let td = d[k] * gm20b_factor(fd, s, s1, d, c, k, alpha);
+                let (first, second) = if op == BlendOperation::ReverseSubtract {
+                    (td, ts)
+                } else {
+                    (ts, td)
+                };
+                if first > second {
+                    ((first - second + 127) / 255).min(255)
+                } else {
+                    0
+                }
+            }
+            BlendOperation::Unspecialized => 0,
+        };
+        quotient(code, 255).to_bits()
+    })
+}
+
+#[test]
+fn sm53_unorm8_blends_match_gm20b_fixed_point_rop() {
+    let mut rng = Rng(0x53_88_1234_5678);
+    let mut inputs = Vec::new();
+    for _ in 0..24 {
+        let mut w = [0u32; 16];
+        for lane in 0..16 {
+            w[lane] = if (8..12).contains(&lane) {
+                quotient(rng.next() % 256, 255).to_bits()
+            } else {
+                rng.word()
+            };
+        }
+        inputs.push(w);
+    }
+    for &(fs, fd) in &pairs(5, 0) {
+        for &op in &OPS {
+            let eq = BlendEquation {
+                source_rgb: fs,
+                destination_rgb: fd,
+                rgb_operation: op,
+                source_alpha: fd,
+                destination_alpha: fs,
+                alpha_operation: op,
+            };
+            let b = RopBlend::of(&eq, vk::Format::R8G8B8A8_UNORM)
+                .expect("RGBA8Unorm")
+                .with_native_target(crate::device::NativeShaderTarget::Sm53);
+            assert!(b.gm20b_unorm8);
+            for (w, got) in inputs.iter().zip(run(&b, &inputs)) {
+                assert_eq!(got, gm20b_reference(&b, w), "fs={fs:?} fd={fd:?} op={op:?}");
+            }
+        }
+    }
+
+    // NativeAmplificationFetchTest rop_rgba8: inexact half4(0.3h, 0.6h, 0.9h, 0.5h) blended twice
+    // with (One, OneMinusSourceAlpha) over (0, 128/255, 191/255, 1) yields [116, 255, 255, 255].
+    let eq = BlendEquation {
+        source_rgb: BlendFactor::One,
+        destination_rgb: BlendFactor::OneMinusSourceAlpha,
+        rgb_operation: BlendOperation::Add,
+        source_alpha: BlendFactor::One,
+        destination_alpha: BlendFactor::OneMinusSourceAlpha,
+        alpha_operation: BlendOperation::Add,
+    };
+    let b = RopBlend::of(&eq, vk::Format::R8G8B8A8_UNORM)
+        .expect("RGBA8Unorm")
+        .with_native_target(crate::device::NativeShaderTarget::Sm53);
+    let src = [0.30004883f32, 0.5996094, 0.89990234, 0.5].map(f32::to_bits);
+    let clear = [0u32, 128, 191, 255].map(|c| quotient(c, 255).to_bits());
+    let mut step1 = [0u32; 16];
+    step1[0..4].copy_from_slice(&src);
+    step1[8..12].copy_from_slice(&clear);
+    let out1 = run(&b, &[step1])[0];
+    assert_eq!(
+        out1,
+        [77u32, 217, 255, 255].map(|c| quotient(c, 255).to_bits())
+    );
+    let mut step2 = [0u32; 16];
+    step2[0..4].copy_from_slice(&src);
+    step2[8..12].copy_from_slice(&out1);
+    let out2 = run(&b, &[step2])[0];
+    assert_eq!(
+        out2,
+        [116u32, 255, 255, 255].map(|c| quotient(c, 255).to_bits())
+    );
+}

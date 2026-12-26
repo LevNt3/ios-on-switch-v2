@@ -15,41 +15,38 @@ _NATIVE_TOOLS = ["native-seed", "libmock_iokit.dylib"]
 def named(ctx, path):
     return "{}/{}{}".format(ctx.attr.ipsw[IpswInfo].kind, ctx.attr.name, path)
 
-def three(i):
-    return ("00" + str(i))[-3:]
-
 def bucket_resources(_os, _inputs):
     return {"cpu": 1, "memory": 1024}
 
 def native_records(ctx, tools, crawl, views, lines):
     """Make, stamp and check the native records; returns the stamped tree and the coverage check.
 
-    Bucket i reads views[i] of the libraries (its root, files and store; metal_seed's plan)."""
+    Unit i reads views[i] of the libraries (its minimal domain files and store; metal_seed's plan)."""
     native_tools = raw_tool_files(tools, _NATIVE_TOOLS)
     buckets = []
     for i, corpus in enumerate(lines):
         view = views[i]
-        inputs = depset(
-            native_tools + [view.store] + ctx.files.device_libraries + ctx.files.embedded,
-            transitive = [view.files],
-        )
-        out = ctx.actions.declare_directory(named(ctx, "_native/bucket-" + three(i)))
+        direct_inputs = native_tools + [view.store, corpus]
+        out = ctx.actions.declare_directory(named(ctx, "_native/" + view.name))
         args = ctx.actions.args()
         args.add("bucket")
         args.add("--raw", tools.raw_dir)
-        args.add("--root", view.root + "/root")
+        if view.root:
+            args.add("--root", view.root + "/root")
+        args.add_all(view.overlay_roots, before_each = "--overlay-root")
         args.add("--store", view.store)
         args.add("--qc", crawl.qc)
         args.add("--lines", corpus)
-        args.add_all(ctx.files.embedded, before_each = "--embedded")
+        if view.use_embedded:
+            args.add_all(ctx.files.embedded, before_each = "--embedded")
         args.add("--out", out.path)
         ctx.actions.run(
             executable = ctx.executable._native_seed,
             arguments = [args],
-            inputs = depset([corpus], transitive = [inputs]),
+            inputs = depset(direct_inputs, transitive = [view.files]),
             outputs = [out],
             mnemonic = "MetalNativeBucket",
-            progress_message = "Compiling native shader records {} of {}".format(i + 1, len(lines)),
+            progress_message = "Compiling native shader records {} ({}/{})".format(view.name, i + 1, len(lines)),
             execution_requirements = DARWIN,
             resource_set = bucket_resources,
         )

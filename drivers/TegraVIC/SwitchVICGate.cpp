@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwitchVICGate.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include <IOKit/IOLib.h>
 #include <string.h>
 #include "SwitchVICGateABI.h"

@@ -17,9 +17,7 @@ struct HeapAliasableUsedTest: HWTest {
     static let side = 64
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         let formats: [(String, MTLPixelFormat)] = [("bgr10_xr", .bgr10_xr), ("bgra8", .bgra8Unorm)]
@@ -27,11 +25,13 @@ struct HeapAliasableUsedTest: HWTest {
             let heapDescriptor = MTLHeapDescriptor()
             heapDescriptor.size = 4 << 20
             heapDescriptor.storageMode = .private
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: Self.side, height: Self.side, mipmapped: false
+            let descriptor = MTLTextureDescriptor.texture2D(
+                format,
+                Self.side,
+                Self.side,
+                usage: [.renderTarget, .shaderRead],
+                storage: .private
             )
-            descriptor.storageMode = .private
-            descriptor.usage = [.renderTarget, .shaderRead]
             guard let heap = gpu.device.makeHeap(descriptor: heapDescriptor) else { throw TestFailure("no heap") }
             let empty = heap.usedSize
             guard let texture = heap.makeTexture(descriptor: descriptor) else {

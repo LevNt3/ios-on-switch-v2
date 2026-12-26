@@ -53,6 +53,11 @@ inline bool memoryProfile(uint32_t hidrev, uint32_t fbio)
     return ((hidrev >> 8) & 0xff) == 0x21 && (major == 1 || major == 2) && (fbio & 3) == 1;
 }
 
+inline constexpr uint32_t dramKhzToEmcMhz(uint32_t dramKhz)
+{
+    return dramKhz / 2000u;
+}
+
 // T210B01's BPMP rate is the root DRAM clock; the LA equations use half of it.
 // Coefficients and the 2us software DVFS allowance follow NVIDIA L4T r32.7.4's T21x display/MC policy.
 inline bool memoryPlan(const switch_display_memory_head &head, uint32_t dramKhz, MemoryPlan &out,
@@ -65,7 +70,7 @@ inline bool memoryPlan(const switch_display_memory_head &head, uint32_t dramKhz,
         return false;
     const uint64_t blank =
         uint64_t(head.total_width) * head.total_height - uint64_t(head.active_width) * head.active_height;
-    const uint32_t mhz = dramKhz / 2000;
+    const uint32_t mhz = dramKhzToEmcMhz(dramKhz);
     if (!blank || mhz < 12 || mhz > 1600)
         return false;
     uint64_t bandwidth[3] = {}, total = 0;

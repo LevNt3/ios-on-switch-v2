@@ -16,18 +16,25 @@
 // Any failure to read a plausible chip ID panics: a wrong device key would make securityd drop every keychain item it cannot
 // unwrap ("can't be decrypted on this device, ever"), which is worse than not booting.
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IORegistryEntry.h>
+#include <kern/sched_prim.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/crypto/aes.h>
 #include <libkern/crypto/sha2.h>
 #include "AKSKeyWrap.h"
+#include "AKSPlatformIdentity.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchMMIO/SwitchMMIO.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" void proc_selfname(char *buf, int size);
-#if DEVELOPMENT || DEBUG
-extern "C" void native_aks_se_probe(void);
-#endif
 // libkern/crypto/crypto_internal.h's crypto_functions_t, set when the corecrypto kext registers (APFS depends on it, so before
 // userland). Only its presence is read here; that header's corecrypto includes do not compile as C++ (-Wextern-c-compat).
 extern "C" const void *g_crypto_funcs;
@@ -39,9 +46,30 @@ constexpr uint32_t kFuseClockBit = 1u << 7;  // CLK_H_FUSE (hekate bdk/soc/clock
 constexpr uint32_t kFuseBase = 0x800;        // 0x7000F800 within the mapped page
 constexpr uint32_t kFuseUid[] = {0x200, 0x204, 0x208, 0x20C, 0x210, 0x214, 0x218};
 
+enum : uint32_t {
+    kKeyUninit = 0,
+    kKeyStarting = 1,
+    kKeyReady = 2,
+};
+
 uint8_t gDeviceKey[32];
-volatile bool gDeviceKeyReady;
+uint32_t gDeviceKeyState = kKeyUninit;
+bool gDeviceKeyReady;
+IOLock *gDeviceKeyLock;
 volatile uint64_t gUnsupportedSeen[4];
+
+IOLock *deviceKeyLock()
+{
+    IOLock *lock = switch_lazy_lock(gDeviceKeyLock);
+    if (__builtin_expect(!lock, 0))
+        panic("AppleKeyStore: cannot allocate device key lock");
+    return lock;
+}
+
+bool deviceKeyReady()
+{
+    return __atomic_load_n(&gDeviceKeyReady, __ATOMIC_ACQUIRE);
+}
 
 void sha256Parts(const void *const *parts, const size_t *lengths, size_t count, uint8_t digest[32])
 {
@@ -93,25 +121,91 @@ bool keyKek(uint32_t keybag, uint32_t keyClass, Kek *kek)
     aks::wipe(key, sizeof key);
     return true;
 }
+
+void deriveDigest(const char *label, uint8_t out[32])
+{
+    const void *parts[1] = {label};
+    const size_t lengths[1] = {strlen(label)};
+    aks::hmacSha256(sha256Parts, gDeviceKey, 32, parts, lengths, 1, out);
+}
+
+void setRootIdentity(IORegistryEntry *entry, OSData *serialData, OSData *mlbData, OSString *serialString)
+{
+    if (!entry)
+        return;
+    if (serialData)
+        entry->setProperty("serial-number", serialData);
+    if (mlbData)
+        entry->setProperty("mlb-serial-number", mlbData);
+    if (serialString)
+        entry->setProperty(kIOPlatformSerialNumberKey, serialString);
+}
+
+void publishPlatformIdentity()
+{
+    uint8_t serialDigest[32];
+    uint8_t mlbDigest[32];
+    deriveDigest(aks::kPlatformSerialLabel, serialDigest);
+    deriveDigest(aks::kMlbSerialLabel, mlbDigest);
+
+    char serial[aks::kPlatformIdentityBytes];
+    char mlb[aks::kPlatformIdentityBytes];
+    aks::formatPlatformSerial(serialDigest, serial);
+    aks::formatMlbSerial(mlbDigest, mlb);
+    aks::wipe(serialDigest, sizeof serialDigest);
+    aks::wipe(mlbDigest, sizeof mlbDigest);
+
+    OSData *serialData = OSData::withBytes(serial, sizeof serial);
+    OSData *mlbData = OSData::withBytes(mlb, sizeof mlb);
+    OSString *serialString = OSString::withCString(serial);
+    IORegistryEntry *dtRoot = IORegistryEntry::fromPath("/", gIODTPlane);
+    const IOService *platform = IOService::getPlatform();
+    IORegistryEntry *provider = platform ? platform->getProvider() : nullptr;
+
+    setRootIdentity(dtRoot, serialData, mlbData, serialString);
+    if (provider && provider != dtRoot)
+        setRootIdentity(provider, serialData, mlbData, serialString);
+
+#if DEVELOPMENT || DEBUG
+    if (dtRoot || provider)
+        IOLog("AppleKeyStore: platform serial %s (MLB %s)\n", serial, mlb);
+    else
+        IOLog("AppleKeyStore: platform root unavailable for serial publication\n");
+#endif
+
+    OSSafeReleaseNULL(dtRoot);
+    OSSafeReleaseNULL(serialString);
+    OSSafeReleaseNULL(mlbData);
+    OSSafeReleaseNULL(serialData);
+}
 }  // namespace
 
 // A per-console value for identifiers that must stay the same across boots without revealing the device key (an HMAC of
 // `label` under it); false until AppleKeyStore has started.
 extern "C" bool native_aks_device_digest(const char *label, uint8_t out[32])
 {
-    if (!gDeviceKeyReady)
+    if (!deviceKeyReady())
         return false;
-    const void *parts[1] = {label};
-    const size_t lengths[1] = {strlen(label)};
-    aks::hmacSha256(sha256Parts, gDeviceKey, 32, parts, lengths, 1, out);
+    deriveDigest(label, out);
     return true;
 }
 
-// From AppleKeyStore::start, once, before the service is registered and any user client exists.
+// From AppleKeyStore::start and NativeAES; serialized so concurrent callers derive once and wait for completion.
 extern "C" void native_aks_device_key_start(void)
 {
-    if (gDeviceKeyReady)
+    if (__atomic_load_n(&gDeviceKeyState, __ATOMIC_ACQUIRE) == kKeyReady)
         return;
+    IOLock *const lock = deviceKeyLock();
+    IOLockLock(lock);
+    while (__atomic_load_n(&gDeviceKeyState, __ATOMIC_ACQUIRE) == kKeyStarting)
+        IOLockSleep(lock, &gDeviceKeyState, THREAD_UNINT);
+    if (__atomic_load_n(&gDeviceKeyState, __ATOMIC_ACQUIRE) == kKeyReady) {
+        IOLockUnlock(lock);
+        return;
+    }
+    __atomic_store_n(&gDeviceKeyState, kKeyStarting, __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
+
     IOMemoryMap *carMap = nullptr;
     IOMemoryMap *fuseMap = nullptr;
     const volatile uint8_t *car = mapRegisters(kCarPA, &carMap);
@@ -148,11 +242,12 @@ extern "C" void native_aks_device_key_start(void)
     aks::hmacSha256(sha256Parts, gDeviceKey, 32, idParts, idLengths, 1, id);
     IOLog("AppleKeyStore: device key from the fuse chip ID, key id %02x%02x%02x%02x\n", id[0], id[1], id[2], id[3]);
 #endif
-    gDeviceKeyReady = true;
-#if DEVELOPMENT || DEBUG
-    // Read-only: whether the Security Engine's per-console slot is usable from here (TegraSecurityEngine.cpp).
-    native_aks_se_probe();
-#endif
+    __atomic_store_n(&gDeviceKeyReady, true, __ATOMIC_RELEASE);
+    publishPlatformIdentity();
+    IOLockLock(lock);
+    __atomic_store_n(&gDeviceKeyState, kKeyReady, __ATOMIC_RELEASE);
+    IOLockWakeup(lock, &gDeviceKeyState, false);
+    IOLockUnlock(lock);
 }
 
 // aks_wrap_key (selector 10) after the dispatcher checked counts: `key` is the plaintext, `out` the caller's buffer.
@@ -160,19 +255,19 @@ extern "C" IOReturn native_aks_wrap(uint32_t keybag, uint32_t keyClass, const ui
                                     size_t capacity, size_t *written)
 {
     if (!aks::wrapLengthValid(length))
-        return (IOReturn)aks::kReturnBadArgument;
+        return static_cast<IOReturn>(aks::kReturnBadArgument);
     if (capacity < length + aks::kBlock)
-        return (IOReturn)aks::kReturnNoSpace;
-    if (!gDeviceKeyReady)
-        return (IOReturn)aks::kReturnNotReady;
+        return static_cast<IOReturn>(aks::kReturnNoSpace);
+    if (!deviceKeyReady())
+        return static_cast<IOReturn>(aks::kReturnNotReady);
     Kek kek;
     if (!keyKek(keybag, keyClass, &kek))
-        return (IOReturn)aks::kReturnNotReady;
+        return static_cast<IOReturn>(aks::kReturnNotReady);
     const aks::Primitives p{&kek, encryptBlock, decryptBlock};
     const bool ok = aks::wrap(p, key, length, out);
     aks::wipe(&kek, sizeof kek);
     if (!ok)
-        return (IOReturn)aks::kReturnBadArgument;
+        return static_cast<IOReturn>(aks::kReturnBadArgument);
     *written = length + aks::kBlock;
     return kIOReturnSuccess;
 }
@@ -182,14 +277,14 @@ extern "C" IOReturn native_aks_unwrap(uint32_t keybag, uint32_t keyClass, const 
                                       uint8_t *out, size_t capacity, size_t *written)
 {
     if (!aks::unwrappedLengthValid(length))
-        return (IOReturn)aks::kReturnBadArgument;
+        return static_cast<IOReturn>(aks::kReturnBadArgument);
     if (capacity < length - aks::kBlock)
-        return (IOReturn)aks::kReturnNoSpace;
-    if (!gDeviceKeyReady)
-        return (IOReturn)aks::kReturnNotReady;
+        return static_cast<IOReturn>(aks::kReturnNoSpace);
+    if (!deviceKeyReady())
+        return static_cast<IOReturn>(aks::kReturnNotReady);
     Kek kek;
     if (!keyKek(keybag, keyClass, &kek))
-        return (IOReturn)aks::kReturnNotReady;
+        return static_cast<IOReturn>(aks::kReturnNotReady);
     const aks::Primitives p{&kek, encryptBlock, decryptBlock};
     const bool ok = aks::unwrap(p, wrapped, length, out);
     aks::wipe(&kek, sizeof kek);
@@ -200,7 +295,7 @@ extern "C" IOReturn native_aks_unwrap(uint32_t keybag, uint32_t keyClass, const 
             IOLog("AppleKeyStore: a wrapped key does not unwrap under this device key (data from an older install?); "
                   "refused, as every such key is: reinstall to start fresh\n");
         }
-        return (IOReturn)aks::kReturnError;
+        return static_cast<IOReturn>(aks::kReturnError);
     }
     *written = length - aks::kBlock;
     return kIOReturnSuccess;
@@ -209,8 +304,8 @@ extern "C" IOReturn native_aks_unwrap(uint32_t keybag, uint32_t keyClass, const 
 // aks_get_bag_uuid (selector 23): a stable UUID per keybag under this device key (RFC 9562 version 8, custom).
 extern "C" IOReturn native_aks_bag_uuid(uint32_t keybag, uint8_t uuid[16])
 {
-    if (!gDeviceKeyReady)
-        return (IOReturn)aks::kReturnNotReady;
+    if (!deviceKeyReady())
+        return static_cast<IOReturn>(aks::kReturnNotReady);
     static const char label[] = "Switch AppleKeyStore bag uuid v2";
     const uint8_t id[4] = {static_cast<uint8_t>(keybag >> 24), static_cast<uint8_t>(keybag >> 16),
                            static_cast<uint8_t>(keybag >> 8), static_cast<uint8_t>(keybag)};
@@ -219,6 +314,7 @@ extern "C" IOReturn native_aks_bag_uuid(uint32_t keybag, uint8_t uuid[16])
     uint8_t mac[32];
     aks::hmacSha256(sha256Parts, gDeviceKey, 32, parts, lengths, 2, mac);
     memcpy(uuid, mac, 16);
+    aks::wipe(mac, sizeof mac);
     uuid[6] = static_cast<uint8_t>((uuid[6] & 0x0fu) | 0x80u);
     uuid[8] = static_cast<uint8_t>((uuid[8] & 0x3fu) | 0x80u);
     return kIOReturnSuccess;

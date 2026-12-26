@@ -43,6 +43,8 @@ extern unsigned int memstat_sustained_pressure_max_pri;
 
 boolean_t memorystatus_warn_process(const proc_t p, boolean_t is_active,
     boolean_t is_fatal, boolean_t exceeded);
+boolean_t memorystatus_warn_process_ref(const proc_t p, boolean_t is_active,
+    boolean_t is_fatal, boolean_t exceeded);
 int memorystatus_send_note(int event_code, void *data, uint32_t data_length);
 void memorystatus_send_low_swap_note(void);
 void consider_vm_pressure_events(void);

@@ -57,28 +57,14 @@ struct ForeignWaitIsolationTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let connection = GPUConnection()
         guard GPUPaths.foreignWaits(connection) != nil else {
-            return .skip(
-                KernelSysctl.isReleaseKernel()
-                    ? "release kernel: no compositor foreign-wait counters"
-                    : "no compositor foreign-wait counters (build with --//bazel:stats_gpu)"
-            )
+            return .skip(KernelSysctl.statsSkip("compositor foreign-wait counters", flag: "--//bazel:stats_gpu"))
         }
         let pipeline: MTLRenderPipelineState
         do {
-            pipeline = try gpu.render(
-                vertex: "bands_vertex", fragment: "bands_blend_fragment", format: .bgra8Unorm
-            ) { descriptor in
-                let target = descriptor.colorAttachments[0]!
-                target.isBlendingEnabled = true
-                target.sourceRGBBlendFactor = .sourceAlpha
-                target.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            }
+            pipeline = try SchedProbeRun.bandsPipeline(gpu)
         } catch {
             return .skip("no blend pipeline: \(GPU.describe(error))")
         }
@@ -92,17 +78,9 @@ struct ForeignWaitIsolationTest: HWTest {
             metal.drawableSize = CGSize(width: Self.width, height: Self.height)
             metal.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
             stage.layer.addSublayer(metal)
-
-            let spinLayer = CALayer()
-            spinLayer.frame = CGRect(x: 20, y: 200, width: 80, height: 80)
-            spinLayer.backgroundColor = UIColor.systemGreen.cgColor
-            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
-            spin.fromValue = 0
-            spin.toValue = 2 * Double.pi
-            spin.duration = 1
-            spin.repeatCount = .infinity
-            spinLayer.add(spin, forKey: "spin")
-            stage.layer.addSublayer(spinLayer)
+            let spinLayer = CALayer.spinner(
+                frame: CGRect(x: 20, y: 200, width: 80, height: 80), color: .systemGreen, on: stage
+            )
             return (metal, spinLayer)
         }
 
@@ -240,7 +218,10 @@ struct ForeignWaitIsolationTest: HWTest {
         }
 
         metrics.fitLog(within: 720, keeping: Self.judged)
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 
     static let judged: Set<String> = [
@@ -251,12 +232,8 @@ struct ForeignWaitIsolationTest: HWTest {
     static func encodeHeavy(
         _ commands: MTLCommandBuffer, pipeline: MTLRenderPipelineState, target: MTLTexture, frame: Int
     ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
         let level = Double(frame % 60) / 60.0
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: level, green: 0.35, blue: 1.0 - level, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, clear: MTLClearColor(red: level, green: 0.35, blue: 1.0 - level, alpha: 1))
         let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
         encoder.setRenderPipelineState(pipeline)
         for _ in 0 ..< Self.drawsPerFrame {

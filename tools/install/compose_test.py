@@ -232,5 +232,54 @@ class ContainerOfAnAttach(unittest.TestCase):
                 os.close(fd)
 
 
+class PartitionAlignment(unittest.TestCase):
+    def test_start_sector_is_aligned_to_32_mib_au(self) -> None:
+        au_bytes = 32 << 20
+        au_sectors = au_bytes // gpt.SECTOR
+        self.assertEqual(au_sectors, 65536)
+        self.assertEqual(compose.AU_ALIGN_BYTES, au_bytes)
+        self.assertEqual(compose.START_SECTOR, au_sectors)
+        self.assertEqual(compose.START_SECTOR % au_sectors, 0)
+        self.assertEqual(compose.START_SECTOR * gpt.SECTOR, au_bytes)
+        self.assertGreaterEqual(compose.START_SECTOR, 34)
+
+    def test_copy_os_places_apfs_partition_at_32_mib_boundary(self) -> None:
+        os_bytes = 64 * 1024
+        marker = b'NXSB-AU-ALIGN-CHECK'
+        spec = {'volumes': {'system': {'uuid': SYSTEM_UUID}}}
+        real_open = os.open
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'os.img'
+            image = Path(tmp) / 'scratch.img'
+            source.write_bytes(marker.ljust(os_bytes, b'\0'))
+
+            def fake_open(path: str | os.PathLike, flags: int, mode: int = 0o777) -> int:
+                return real_open(source if path == '/dev/rdisk99s1' else path, flags, mode)
+
+            fake_container = mock.Mock()
+            fake_container.volumes.return_value = [(uuid.UUID(SYSTEM_UUID), 1, 'System')]
+            with (
+                mock.patch.object(compose, '_attach_os', return_value=('/dev/disk99', '/dev/disk99s1', 'disk100')),
+                mock.patch.object(compose.host, 'disk_info', return_value={'TotalSize': os_bytes}),
+                mock.patch.object(compose.host, 'run'),
+                mock.patch.object(compose.apfs, 'Container', return_value=fake_container),
+                mock.patch.object(compose.os, 'open', side_effect=fake_open),
+            ):
+                copied = compose._copy_os('os.dmg', image, 256, spec, mock.Mock())
+            self.assertEqual(copied, os_bytes)
+            fd = os.open(image, os.O_RDONLY)
+            try:
+                table = gpt.read(fd, os.fstat(fd).st_size)
+                self.assertEqual(len(table.used), 1)
+                part = table.used[0]
+                self.assertEqual(part.first, 65536)
+                self.assertEqual(part.first % 65536, 0)
+                self.assertEqual(part.first * gpt.SECTOR, 32 << 20)
+                self.assertEqual(part.bytes, os_bytes)
+                self.assertEqual(os.pread(fd, len(marker), part.first * gpt.SECTOR), marker)
+            finally:
+                os.close(fd)
+
+
 if __name__ == '__main__':
     unittest.main()

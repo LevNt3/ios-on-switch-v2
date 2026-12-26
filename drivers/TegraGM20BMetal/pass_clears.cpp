@@ -26,6 +26,11 @@ void RenderEncoder::continuePass(uint8_t stores, uint8_t discards)
         clearsSealed_ = true;
     }
     for (uint32_t i = 0; i < 8; ++i) {
+        if (elidedMemorylessMask_ >> i & 1) {
+            pass_.color[i].store = false;
+            pass_.color[i].discard = true;
+            continue;
+        }
         pass_.color[i].store = stores & (1u << i);
         pass_.color[i].discard = discards & (1u << i);
     }
@@ -42,11 +47,46 @@ void RenderEncoder::continuePass(uint8_t stores, uint8_t discards)
     setDepthBias(0, 0, 0);
     const float blend[4] = {};
     setBlendColor(blend);
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.fusedPasses++);
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fusedPasses++);
+}
+
+bool RenderEncoder::continueClearPass(const PassDesc &next)
+{
+    if (called_ || drew_ || clearsSealed_)
+        return false;
+    for (uint32_t i = 0; i < pass_.count && i < 8; ++i) {
+        if (!pass_.color[i].texture || (elidedMemorylessMask_ >> i & 1))
+            continue;
+        if (next.color[i].load == ColorAttachment::Clear) {
+            pass_.color[i].load = ColorAttachment::Clear;
+            for (int c = 0; c < 4; ++c)
+                pass_.color[i].clear[c] = next.color[i].clear[c];
+        }
+        pass_.color[i].store = next.color[i].store;
+        pass_.color[i].discard = next.color[i].discard;
+    }
+    if (pass_.depthStencil.texture) {
+        if (next.depthStencil.clearDepth) {
+            pass_.depthStencil.clearDepth = true;
+            pass_.depthStencil.depth = next.depthStencil.depth;
+        }
+        if (next.depthStencil.clearStencil) {
+            pass_.depthStencil.clearStencil = true;
+            pass_.depthStencil.stencil = next.depthStencil.stencil;
+        }
+        pass_.depthStencil.stored = next.depthStencil.stored;
+        pass_.depthStencil.resolved = next.depthStencil.resolved;
+        pass_.depthStencil.loaded = !pass_.depthStencil.clearDepth && !pass_.depthStencil.clearStencil &&
+                                    (pass_.depthStencil.loaded || next.depthStencil.loaded);
+    }
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.fusedPasses++);
+    return true;
 }
 
 bool RenderEncoder::takeStorage(uint8_t storage, uint8_t arrayed)
 {
+    if ((storage | arrayed) & elidedMemorylessMask_)
+        return false;
     if ((storage & ~pass_.storageMask) && !dev_->storageCompressedOk())
         return false;
     for (uint32_t j = 0; j < 8; j++)
@@ -75,6 +115,8 @@ void RenderEncoder::clears(std::vector<Clear> &out, bool fused)
 
     bool clearStored = false;
     for (uint32_t j = 0; j < pass_.count && j < 8; j++) {
+        if (elidedMemorylessMask_ >> j & 1)
+            continue;
         const ColorAttachment &a = pass_.color[j];
         clearStored |= a.texture && a.load == ColorAttachment::Clear && a.store && !memoryless_[j];
     }
@@ -112,7 +154,7 @@ void RenderEncoder::clears(std::vector<Clear> &out, bool fused)
     static const float zero[4] = {};
     for (uint32_t j = 0; j < pass_.count && j < 8; j++) {
         const ColorAttachment &a = pass_.color[j];
-        if (!a.texture)
+        if (!a.texture || (elidedMemorylessMask_ >> j & 1))
             continue;
         const uint32_t w = areaW_, h = areaH_;  // NVK's clears cover the render area (nvk_CmdBeginRendering)
         if (a.load == ColorAttachment::Clear) {
@@ -131,9 +173,9 @@ void RenderEncoder::clears(std::vector<Clear> &out, bool fused)
             }
             Clear c{j, 0, 0, rw, rh, a.clear};
             c.own = rw != w || rh != h;
-            SWITCH_METAL_DIAGNOSTIC(dev_->stats.clears++);
+            SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clears++);
             if (!c.own && (covered_ >> j & 1)) {
-                SWITCH_METAL_DIAGNOSTIC(dev_->stats.clearsElided++);
+                SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clearsElided++);
                 continue;
             }
             if (clearSeenOnlyByDraws(a.store, samples_, fused, pass_.drawn) && drawnClear(j, a.clear, out))
@@ -183,8 +225,8 @@ bool RenderEncoder::drawnClear(uint32_t j, const float *value, std::vector<Clear
         return false;
     if (!b.empty())
         out.push_back({j, b.x0, b.y0, b.x1, b.y1, value});
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.clearsNarrowed++);
-    SWITCH_METAL_DIAGNOSTIC(dev_->stats.clearPixelsLeft +=
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clearsNarrowed++);
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.clearPixelsLeft +=
                             uint64_t(areaW_) * areaH_ - (b.empty() ? 0 : uint64_t(b.x1 - b.x0) * (b.y1 - b.y0)));
     return true;
 }

@@ -5,62 +5,19 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
 
-#include "bazel/testing/source_text.h"
+#include "kernel/tests/test_text.h"
 
 using switch_ios::test::Body;
+using switch_ios::test::ReadFile;
 using switch_ios::test::SourceText;
+using switch_ios::test::StripComments;
 using testing::HasSubstr;
 using testing::Not;
 
 namespace {
-
-std::string stripComments(const std::string &src)
-{
-    std::string out;
-    out.reserve(src.size());
-    for (size_t i = 0; i < src.size();) {
-        if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '/') {
-            i += 2;
-            while (i < src.size() && src[i] != '\n')
-                ++i;
-            continue;
-        }
-        if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) {
-                if (src[i] == '\n')
-                    out.push_back('\n');
-                ++i;
-            }
-            if (i + 1 < src.size())
-                i += 2;
-            continue;
-        }
-        if (src[i] == '"' || src[i] == '\'') {
-            const char quote = src[i];
-            out.push_back(src[i++]);
-            while (i < src.size()) {
-                if (src[i] == '\\' && i + 1 < src.size()) {
-                    out.push_back(src[i++]);
-                    out.push_back(src[i++]);
-                    continue;
-                }
-                const char c = src[i];
-                out.push_back(src[i++]);
-                if (c == quote)
-                    break;
-            }
-            continue;
-        }
-        out.push_back(src[i++]);
-    }
-    return out;
-}
 
 bool isTestPath(const std::filesystem::path &path)
 {
@@ -89,14 +46,6 @@ std::vector<std::filesystem::path> switchSources()
     return found;
 }
 
-std::string readFile(const std::filesystem::path &path)
-{
-    std::ifstream in(path);
-    std::stringstream buffer;
-    buffer << in.rdbuf();
-    return buffer.str();
-}
-
 }  // namespace
 
 TEST(XnuKallocNoFail, SwitchSourcesNeverPassZNoFail)
@@ -104,19 +53,21 @@ TEST(XnuKallocNoFail, SwitchSourcesNeverPassZNoFail)
     const std::vector<std::filesystem::path> files = switchSources();
     ASSERT_GT(files.size(), 100u);
     for (const auto &path : files) {
-        EXPECT_THAT(stripComments(readFile(path)), Not(HasSubstr("Z_NOFAIL"))) << path;
+        EXPECT_THAT(StripComments(ReadFile(path)), Not(HasSubstr("Z_NOFAIL"))) << path;
     }
 }
 
 TEST(XnuKallocNoFail, CustomXnuHooksNeverPassZNoFail)
 {
-    for (const char *tree : {"xnu-10063.141.1", "xnu-12377.121.6"}) {
-        const std::string kprof = SourceText(std::string("../") + tree + "/osfmk/kern/switch_kprof.c");
-        EXPECT_THAT(stripComments(kprof), Not(HasSubstr("Z_NOFAIL"))) << tree << " switch_kprof.c";
+    const std::string kprof = SourceText("../switch/diag/kprof.c");
+    EXPECT_THAT(StripComments(kprof), Not(HasSubstr("Z_NOFAIL"))) << "diag/kprof.c";
 
+    for (const char *tree : {"xnu-10063.141.1", "xnu-12377.121.6"}) {
         const std::string exec = SourceText(std::string("../") + tree + "/bsd/kern/kern_exec.c");
-        const std::string env = Body(exec, "\nswitch_bootstrap_environment(");
-        ASSERT_FALSE(env.empty()) << tree;
-        EXPECT_THAT(stripComments(env), Not(HasSubstr("Z_NOFAIL"))) << tree << " switch_bootstrap_environment";
+        for (const char *fn : {"\nswitch_bootstrap_environment(", "\nswitch_compat_environment("}) {
+            const std::string env = Body(exec, fn);
+            ASSERT_FALSE(env.empty()) << tree << " " << fn;
+            EXPECT_THAT(StripComments(env), Not(HasSubstr("Z_NOFAIL"))) << tree << " " << fn;
+        }
     }
 }

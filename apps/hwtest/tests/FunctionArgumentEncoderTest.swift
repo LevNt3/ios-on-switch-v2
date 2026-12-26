@@ -57,44 +57,57 @@ struct FunctionArgumentEncoderTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var wrong: [String] = []
+        try await FacadeRun.checked { gpu, metrics, wrong in
 
-        for (function, index, sized, places) in Self.measured {
-            guard let f = gpu.library.makeFunction(name: function) else { throw TestFailure("no \(function)") }
-            guard let encoder = Self.made(f.makeArgumentEncoder(bufferIndex: index)) else {
-                wrong.append("\(function):\(index)=nil")
-                continue
+            for (function, index, sized, places) in Self.measured {
+                guard let f = gpu.library.makeFunction(name: function) else { throw TestFailure("no \(function)") }
+                guard let encoder = Self.made(f.makeArgumentEncoder(bufferIndex: index)) else {
+                    wrong.append("\(function):\(index)=nil")
+                    continue
+                }
+                let (gotSized, gotPlaces) = try Self.answer(gpu, encoder, ids: Self.ids(places))
+                if gotSized != sized || gotPlaces != places {
+                    wrong.append("\(function):\(index)")
+                    metrics.set("\(function)_\(index)", "\(gotSized) \(gotPlaces)")
+                }
             }
-            let (gotSized, gotPlaces) = try Self.answer(gpu, encoder, ids: Self.ids(places))
-            if gotSized != sized || gotPlaces != places {
-                wrong.append("\(function):\(index)")
-                metrics.set("\(function)_\(index)", "\(gotSized) \(gotPlaces)")
+            do {
+                try await draw(gpu, &metrics, &wrong)
+            } catch {
+                metrics.set("draw", "threw: \(String(describing: error).prefix(200))")
+                wrong.append("draw")
             }
         }
-        do {
-            try await draw(gpu, &metrics, &wrong)
-        } catch {
-            metrics.set("draw", "threw: \(String(describing: error).prefix(200))")
-            wrong.append("draw")
-        }
-
-        let failed = FailedCounts.judged(
-            before: before, after: GM20BFacade.counters(of: gpu.device), own: gpu.paths, &metrics
-        )
-        if !failed.1 { wrong.append(failed.0) }
-        return wrong.isEmpty ? .pass(metrics) : .fail(wrong.joined(separator: ","), metrics)
     }
 
-    func texel(_ gpu: GPU, _ rgba: [UInt8]) throws -> MTLTexture {
+    static func texel(_ gpu: GPU, _ rgba: [UInt8]) throws -> MTLTexture {
         let texture = try gpu.texture(.rgba8Unorm, 2, 2, usage: [.shaderRead], storage: .shared)
         let pixels = Array([[UInt8]](repeating: rgba, count: 4).joined())
         texture.replace(region: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0, withBytes: pixels, bytesPerRow: 8)
         return texture
+    }
+
+    static func drawAndCheck(
+        _ gpu: GPU, fragment: String, arguments: MTLBuffer, used: [MTLResource], expected: [[UInt8]],
+        _ metrics: inout Metrics, _ wrong: inout [String],
+        beforeCover: (MTLRenderCommandEncoder) -> Void = { _ in }
+    ) async throws {
+        let pipeline = try gpu.render(fragment: fragment, format: .rgba8Unorm)
+        let target = try gpu.texture(.rgba8Unorm, expected.count, 1)
+        let timing = try await gpu.run { commands in
+            let render = commands.makeRenderCommandEncoder(descriptor: NativeArgumentEncoderTest.pass(target))!
+            render.useResources(used, usage: .read, stages: .fragment)
+            beforeCover(render)
+            NativeArgumentEncoderTest.cover(render, pipeline, arguments)
+        }
+        let pixels = try await gpu.read(target, bytesPerPixel: 4)
+        let got = (0 ..< expected.count).map { Array(pixels.pixel($0, 0, width: expected.count)) }
+        metrics.set("draw", "\(timing.path)/\(got == expected ? "exact" : "wrong")")
+        if got != expected {
+            metrics.set("pixels", got.map { $0.map(String.init).joined(separator: ",") }.joined(separator: " "))
+            wrong.append("draw")
+        }
+        if timing.path != "gm20b" { wrong.append("draw_path") }
     }
 
     /// Every member argenc_mixed_fragment reads, written through its own encoder and the nested one at id 8
@@ -107,8 +120,8 @@ struct FunctionArgumentEncoderTest: HWTest {
             wrong.append("draw_setup")
             return
         }
-        let red = try texel(gpu, [255, 0, 0, 255]), green = try texel(gpu, [0, 255, 0, 255])
-        let blue = try texel(gpu, [0, 0, 255, 255])
+        let red = try Self.texel(gpu, [255, 0, 0, 255]), green = try Self.texel(gpu, [0, 255, 0, 255])
+        let blue = try Self.texel(gpu, [0, 0, 255, 255])
         let colour = try gpu.buffer([SIMD4<Float>(102.0 / 255, 204.0 / 255, 0, 2)])
         let yellow = try gpu.buffer([SIMD4<Float>(1, 1, 0, 1)]), plain = try gpu.buffer([SIMD4<Float>(1, 0, 1, 1)])
         let arguments = try gpu.buffer(encoder.encodedLength), inner = try gpu.buffer(nested.encodedLength)
@@ -129,23 +142,9 @@ struct FunctionArgumentEncoderTest: HWTest {
         nested.setTexture(blue, index: 0)
         nested.setBuffer(yellow, offset: 0, index: 1)
 
-        let pipeline = try gpu.render(fragment: "argenc_mixed_fragment", format: .rgba8Unorm)
-        let target = try gpu.texture(.rgba8Unorm, 6, 1)
-        let timing = try await gpu.run { commands in
-            let render = commands.makeRenderCommandEncoder(descriptor: NativeArgumentEncoderTest.pass(target))!
-            render.useResources(
-                [red, green, blue, inner, colour, yellow] as [MTLResource], usage: .read, stages: .fragment
-            )
-            render.setFragmentBuffer(plain, offset: 0, index: 1)
-            NativeArgumentEncoderTest.cover(render, pipeline, arguments)
-        }
-        let pixels = try await gpu.read(target, bytesPerPixel: 4)
-        let got = (0 ..< 6).map { Array(pixels.pixel($0, 0, width: 6)) }
-        metrics.set("draw", "\(timing.path)/\(got == Self.drawn ? "exact" : "wrong")")
-        if got != Self.drawn {
-            metrics.set("pixels", got.map { $0.map(String.init).joined(separator: ",") }.joined(separator: " "))
-            wrong.append("draw")
-        }
-        if timing.path != "gm20b" { wrong.append("draw_path") }
+        try await Self.drawAndCheck(
+            gpu, fragment: "argenc_mixed_fragment", arguments: arguments,
+            used: [red, green, blue, inner, colour, yellow], expected: Self.drawn, &metrics, &wrong
+        ) { $0.setFragmentBuffer(plain, offset: 0, index: 1) }
     }
 }

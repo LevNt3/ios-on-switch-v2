@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <string.h>
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 #define BS               SWITCH_APFS_BLOCK
 #define NX_BLOCK_COUNT   40
@@ -77,36 +78,32 @@ _Static_assert(sizeof(struct work) <= SWITCH_APFS_WORK_BYTES, "SWITCH_APFS_WORK_
 
 static uint16_t le16(const uint8_t *p)
 {
-    return (uint16_t)((uint32_t)p[0] | (uint32_t)p[1] << 8);
+    return switch_le16(p);
 }
 
 static uint32_t le32(const uint8_t *p)
 {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+    return switch_le32(p);
 }
 
 static uint64_t le64(const uint8_t *p)
 {
-    return le32(p) | (uint64_t)le32(p + 4) << 32;
+    return switch_le64(p);
 }
 
 static void put16(uint8_t *p, uint16_t v)
 {
-    p[0] = (uint8_t)v;
-    p[1] = (uint8_t)(v >> 8);
+    switch_put_le16(p, v);
 }
 
 static void put32(uint8_t *p, uint32_t v)
 {
-    for (uint32_t i = 0; i < 4; i++) {
-        p[i] = (uint8_t)(v >> (8 * i));
-    }
+    switch_put_le32(p, v);
 }
 
 static void put64(uint8_t *p, uint64_t v)
 {
-    put32(p, (uint32_t)v);
-    put32(p + 4, (uint32_t)(v >> 32));
+    switch_put_le64(p, v);
 }
 
 static uint64_t max64(uint64_t a, uint64_t b)

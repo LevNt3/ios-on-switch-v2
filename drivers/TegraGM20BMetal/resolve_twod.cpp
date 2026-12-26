@@ -96,13 +96,13 @@ void BlitEncoder::resolveTwod(const Texture &ms, uint32_t sxLog2, uint32_t syLog
     const uint8_t rop = complement ? SWITCH_GM20B_2D_ROP_NOTSRCCOPY : 0;
     const switch_gm20b_2d_scale_op op = {0, 0, width, height, du, dv, du / 2, dv / 2, true, true, rop, false};
     if (complement) {
-        kit(p_, switch_gm20b_2d_invert, &grid, 0, 0, grid.width, grid.height);
+        kit(p_, switch_gm20b_2d_invert, &grid, 0, 0, width << sxLog2, height << syLog2);
         p_.m(NV902D_WAIT_FOR_IDLE, 0, SUBC_2D);
     }
     kit(p_, switch_gm20b_2d_scale, &grid, &out, &op);
     if (complement && keep) {
         p_.m(NV902D_WAIT_FOR_IDLE, 0, SUBC_2D);
-        kit(p_, switch_gm20b_2d_invert, &grid, 0, 0, grid.width, grid.height);
+        kit(p_, switch_gm20b_2d_invert, &grid, 0, 0, width << sxLog2, height << syLog2);
     }
 }
 
@@ -140,11 +140,13 @@ bool CommandBuffer::resolveTwod(const Texture &multisampled, const Texture &into
         grid.sxLog2 > 1 || grid.syLog2 > 1 || (!grid.sxLog2 && !grid.syLog2) ||
         (whole && (multisampled.width != into.width || multisampled.height != into.height)))
         return false;
+    const uint32_t w = whole ? into.width : std::min({width, multisampled.width, into.width}),
+                   h = whole ? into.height : std::min({height, multisampled.height, into.height});
+    if (!w || !h)
+        return false;
     BlitEncoder *b = blit();
     if (!b)
         return false;
-    const uint32_t w = whole ? into.width : std::min({width, multisampled.width, into.width}),
-                   h = whole ? into.height : std::min({height, multisampled.height, into.height});
     b->resolveTwod(multisampled, grid.sxLog2, grid.syLog2, into, w, h, fmt2d, exact, keepSamples);
     b->end();
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.resolveTwod++; dev_->stats.resolveExact += exact;

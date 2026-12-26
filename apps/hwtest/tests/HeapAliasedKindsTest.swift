@@ -22,8 +22,8 @@ struct HeapAliasedKindsTest: HWTest {
         let pattern = (0 ..< Self.byteCount).map { UInt8(truncatingIfNeeded: $0 * 13 + ($0 >> 8) * 37 + 1) }
         let staging = try gpu.buffer(pattern)
 
-        let crossWrong = try await runCrossCommandBuffer(gpu, staging: staging)
-        let sameWrong = try await runSameCommandBuffer(gpu, staging: staging)
+        let crossWrong = try await runCase(gpu, staging: staging, sameCB: false)
+        let sameWrong = try await runCase(gpu, staging: staging, sameCB: true)
 
         var metrics = Metrics()
         metrics.set("cross_cb_wrong_bytes", crossWrong)
@@ -46,11 +46,13 @@ struct HeapAliasedKindsTest: HWTest {
         guard let heap = gpu.device.makeHeap(descriptor: heapDescriptor) else {
             throw TestFailure("placement heap returned nil")
         }
-        let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: Self.side, height: Self.side, mipmapped: false
+        let textureDescriptor = MTLTextureDescriptor.texture2D(
+            .rgba8Unorm,
+            Self.side,
+            Self.side,
+            usage: [.shaderRead],
+            storage: .private
         )
-        textureDescriptor.storageMode = .private
-        textureDescriptor.usage = [.shaderRead]
         guard let texture = heap.makeTexture(descriptor: textureDescriptor, offset: 0),
               let buffer = heap.makeBuffer(length: Self.byteCount, options: .storageModePrivate, offset: 0)
         else {
@@ -59,74 +61,52 @@ struct HeapAliasedKindsTest: HWTest {
         return (heap, texture, buffer)
     }
 
-    private func runCrossCommandBuffer(_ gpu: GPU, staging: MTLBuffer) async throws -> Int {
+    private func runCase(_ gpu: GPU, staging: MTLBuffer, sameCB: Bool) async throws -> Int {
         let (heap, texture, aliased) = try makeAliasedPair(gpu)
         let readback = try gpu.buffer(Self.byteCount)
         memset(readback.contents(), 0, Self.byteCount)
+        var expected = [UInt8](repeating: 0, count: Self.byteCount)
 
-        try await gpu.run { commands in
-            let blit = commands.makeBlitCommandEncoder()!
+        func uploadTexture(_ blit: MTLBlitCommandEncoder) {
             blit.copy(
                 from: staging, sourceOffset: 0, sourceBytesPerRow: Self.side * 4,
                 sourceBytesPerImage: Self.byteCount,
                 sourceSize: MTLSize(width: Self.side, height: Self.side, depth: 1),
                 to: texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin()
             )
-            blit.endEncoding()
         }
-
-        var expected = [UInt8](repeating: 0, count: Self.byteCount)
-        try await gpu.run { commands in
-            let blit = commands.makeBlitCommandEncoder()!
+        func fillStripes(_ blit: MTLBlitCommandEncoder) {
+            let (base, a, b, mod) = sameCB ? (0x21, 5, 19, 211) : (0x11, 7, 29, 223)
             for off in stride(from: 0, to: Self.byteCount, by: Self.stripe) {
-                let value = UInt8(0x11 + ((off / Self.stripe) * 7 + (off / 256) * 29) % 223)
-                for i in off ..< (off + Self.stripe) {
-                    expected[i] = value
-                }
+                let value = UInt8(base + ((off / Self.stripe) * a + (off / 256) * b) % mod)
+                for i in off ..< (off + Self.stripe) { expected[i] = value }
                 blit.fill(buffer: aliased, range: off ..< (off + Self.stripe), value: value)
             }
-            blit.endEncoding()
         }
 
-        try await gpu.run { commands in
-            let blit = commands.makeBlitCommandEncoder()!
-            blit.copy(from: aliased, sourceOffset: 0, to: readback, destinationOffset: 0, size: Self.byteCount)
-            blit.endEncoding()
-        }
-
-        return withExtendedLifetime(heap) {
-            Self.wrongBytes(readback, expected: expected)
-        }
-    }
-
-    private func runSameCommandBuffer(_ gpu: GPU, staging: MTLBuffer) async throws -> Int {
-        let (heap, texture, aliased) = try makeAliasedPair(gpu)
-        let readback = try gpu.buffer(Self.byteCount)
-        memset(readback.contents(), 0, Self.byteCount)
-        guard let fence = gpu.device.makeFence() else { throw TestFailure("makeFence returned nil") }
-
-        var expected = [UInt8](repeating: 0, count: Self.byteCount)
-        try await gpu.run { commands in
-            let first = commands.makeBlitCommandEncoder()!
-            first.copy(
-                from: staging, sourceOffset: 0, sourceBytesPerRow: Self.side * 4,
-                sourceBytesPerImage: Self.byteCount,
-                sourceSize: MTLSize(width: Self.side, height: Self.side, depth: 1),
-                to: texture, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin()
-            )
-            first.updateFence(fence)
-            first.endEncoding()
-
-            let second = commands.makeBlitCommandEncoder()!
-            second.waitForFence(fence)
-            for off in stride(from: 0, to: Self.byteCount, by: Self.stripe) {
-                let value = UInt8(0x21 + ((off / Self.stripe) * 5 + (off / 256) * 19) % 211)
-                for i in off ..< (off + Self.stripe) {
-                    expected[i] = value
-                }
-                second.fill(buffer: aliased, range: off ..< (off + Self.stripe), value: value)
+        if sameCB {
+            guard let fence = gpu.device.makeFence() else { throw TestFailure("makeFence returned nil") }
+            try await gpu.run { commands in
+                let first = commands.makeBlitCommandEncoder()!
+                uploadTexture(first)
+                first.updateFence(fence)
+                first.endEncoding()
+                let second = commands.makeBlitCommandEncoder()!
+                second.waitForFence(fence)
+                fillStripes(second)
+                second.endEncoding()
             }
-            second.endEncoding()
+        } else {
+            try await gpu.run { commands in
+                let blit = commands.makeBlitCommandEncoder()!
+                uploadTexture(blit)
+                blit.endEncoding()
+            }
+            try await gpu.run { commands in
+                let blit = commands.makeBlitCommandEncoder()!
+                fillStripes(blit)
+                blit.endEncoding()
+            }
         }
 
         try await gpu.run { commands in
@@ -134,10 +114,7 @@ struct HeapAliasedKindsTest: HWTest {
             blit.copy(from: aliased, sourceOffset: 0, to: readback, destinationOffset: 0, size: Self.byteCount)
             blit.endEncoding()
         }
-
-        return withExtendedLifetime(heap) {
-            Self.wrongBytes(readback, expected: expected)
-        }
+        return withExtendedLifetime(heap) { Self.wrongBytes(readback, expected: expected) }
     }
 
     private static func wrongBytes(_ buffer: MTLBuffer, expected: [UInt8]) -> Int {

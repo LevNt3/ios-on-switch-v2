@@ -1,24 +1,13 @@
 #include "fips.h"
 
+#include "macho_util.h"
 #include "sha256.h"
 
 #include <string.h>
 
 #define LC_SEGMENT_64 0x19u
-
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint64_t rd64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
+#define rd32          a64x_rd32
+#define rd64          a64x_rd64
 
 static int named(const uint8_t *field, const char *name)
 {

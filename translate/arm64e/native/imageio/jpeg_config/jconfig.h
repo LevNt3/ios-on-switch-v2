@@ -1,0 +1,14 @@
+#ifndef SWITCH_IMAGEIO_JPEG_CONFIG_JCONFIG_H_
+#define SWITCH_IMAGEIO_JPEG_CONFIG_JCONFIG_H_
+
+#define JPEG_LIB_VERSION             62
+#define LIBJPEG_TURBO_VERSION        "3.1.3"
+#define LIBJPEG_TURBO_VERSION_NUMBER 3001003
+#define MEM_SRCDST_SUPPORTED         1
+#define WITH_SIMD                    1
+
+#ifndef BITS_IN_JSAMPLE
+#define BITS_IN_JSAMPLE 8
+#endif
+
+#endif

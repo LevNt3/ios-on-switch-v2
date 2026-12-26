@@ -36,6 +36,7 @@ int switch_pretranslated_mmap_check(struct fileglob *fg, int flags, int prot, in
  * NULLVP. */
 struct vnode *switch_pretranslated_translation(struct vnode *vp, int64_t slice_offset, int64_t signature_offset,
                                                uint32_t signature_size);
+int switch_pretranslated_data_vget(uint64_t data_id, struct vnode **vp_out);
 int switch_pretranslated_refuse(enum switch_pt_op op, struct vnode *v0, struct vnode *v1, struct vnode *v2,
                                 struct vnode *v3, uint32_t intent);
 void switch_pretranslated_identity(struct vnode *vp, struct vnode_attr *va);

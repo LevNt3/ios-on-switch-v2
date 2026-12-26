@@ -1,0 +1,181 @@
+# Zero-copy Maxwell GM20B compute offload runtime (libSwitchAMX.dylib) and precompiled Metal shaders.
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//kernel/rules:package.bzl", "ios_binary")
+load(":defs.bzl", "amx_metallib")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files([
+    "switch_amx_abi.h",
+    "switch_amx_kernels.metal",
+])
+
+amx_metallib(
+    name = "kernels_ios",
+    src = "switch_amx_kernels.metal",
+    metal_flags = [
+        "-target",
+        "air64-apple-ios17.0",
+        "-O2",
+    ],
+    out_header = "switch_amx_kernels_ios.h",
+    out_metallib = "switch_amx_kernels_ios.metallib",
+    sdk = "iphoneos",
+)
+
+amx_metallib(
+    name = "kernels_macos",
+    src = "switch_amx_kernels.metal",
+    metal_flags = [
+        "-std=macos-metal2.3",
+        "-O2",
+    ],
+    out_header = "switch_amx_kernels_macos.h",
+    out_metallib = "switch_amx_kernels_macos.metallib",
+    sdk = "macosx",
+)
+
+# Production arm64 iOS dylib (/usr/lib/Switch/libSwitchAMX.dylib) loaded lazily by DSC splices.
+ios_binary(
+    name = "libSwitchAMX",
+    srcs = [
+        "switch_amx_bnns_internal.cpp",
+        "switch_amx_dispatch.cpp",
+        "switch_amx_metal.mm",
+        "switch_amx_neon.cpp",
+    ],
+    out = "build/switch-amx/libSwitchAMX.dylib",
+    hdrs = [
+        "switch_amx_abi.h",
+        "switch_amx_metal.h",
+        "switch_amx_neon.h",
+        ":kernels_ios_header",
+    ],
+    copts = [
+        "-O3",
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fobjc-arc",
+        "-fvisibility=hidden",
+        "-I",
+        "{bin}",
+        "-I",
+        "{tree}",
+        "-lc++",
+        "-dynamiclib",
+        "-Wl,-not_for_dyld_shared_cache",
+        "-install_name",
+        "/usr/lib/Switch/libSwitchAMX.dylib",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Metal",
+    ],
+    sign_identifier = "com.brunostjohn.switch.amx",
+)
+
+objc_library(
+    name = "switch_amx_metal_host",
+    testonly = True,
+    srcs = [
+        "switch_amx_metal.h",
+        "switch_amx_metal.mm",
+        ":kernels_macos_header",
+    ],
+    hdrs = ["switch_amx_abi.h"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=c++17",
+        "-gline-tables-only",
+        "-DSWITCH_AMX_HOST_METALLIB=1",
+        "-Idrivers/TegraGM20BMetal/compute_offload",
+        "-I$(GENDIR)",
+    ],
+    sdk_frameworks = [
+        "Foundation",
+        "Metal",
+    ],
+    alwayslink = True,
+)
+
+host_library(
+    name = "switch_amx_host",
+    srcs = [
+        "switch_amx_bnns_internal.cpp",
+        "switch_amx_dispatch.cpp",
+        "switch_amx_metal.h",
+        "switch_amx_neon.cpp",
+        "switch_amx_neon.h",
+    ],
+    hdrs = ["switch_amx_abi.h"],
+    copts = ["-Idrivers/TegraGM20BMetal/compute_offload"],
+    cxx_std = "c++17",
+    sanitize = False,
+    deps = [":switch_amx_metal_host"],
+)
+
+host_test(
+    name = "amx_compute_test",
+    srcs = [
+        "amx_compute_test.cpp",
+        "switch_amx_neon.h",
+    ],
+    copts = ["-Idrivers/TegraGM20BMetal/compute_offload"],
+    cxx_std = "c++17",
+    linkopts = [
+        "-framework",
+        "Accelerate",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Metal",
+        "-lobjc",
+    ],
+    sanitize = False,
+    deps = [":switch_amx_host"],
+)
+
+# Real Maxwell GM20B (SM 5.3) shader lowering verification via m2v + NAK.
+host_test(
+    name = "maxwell_compile_test",
+    srcs = ["maxwell_compile_test.cpp"],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-Idrivers/TegraGM20BMetal/plugin",
+        "-Idrivers/TegraGM20B",
+        "-Idrivers/TegraGM20BMetal",
+        "-Ikits/SwitchRefusal",
+        "-Wno-deprecated-declarations",
+    ],
+    cxx_std = "c++17",
+    data = [":kernels_ios_metallib"],
+    env = {"SWITCH_AMX_IOS_METALLIB": "$(rootpath :kernels_ios_metallib)"},
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "IOKit",
+        "-framework",
+        "IOSurface",
+        "-framework",
+        "Metal",
+        "-lobjc",
+    ],
+    sanitize = False,
+    deps = [
+        "//drivers/TegraGM20BMetal:direct_runtime_host",
+        "//kits/SwitchRefusal:switch_refusal",
+    ],
+)

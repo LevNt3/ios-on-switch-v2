@@ -6,6 +6,25 @@
 #include "../TegraGM20B/SwitchGpuBacking.h"
 
 struct switch_gpu_bridge;
+struct switch_gpu_event_waits;
+
+struct SwitchHost1xSemanticNode {
+    switch_gpu_backing_token token;
+    switch_gpu_event_waits *batch;
+    uint32_t slot;
+};
+
+struct SwitchHost1xSemanticState {
+    static constexpr uint32_t kMaxSlots = 32;
+    IOLock *lock = nullptr;
+    SwitchHost1xSemanticNode nodes[kMaxSlots] = {};
+    uint32_t syncpoint = 0, pending = 0;
+    void (*retired)(uint32_t slot, switch_gpu_event_waits *batch) = nullptr;
+};
+
+// Kernel C++ does not coalesce template inline variables across translation units.
+extern SwitchHost1xSemanticState switch_vic_semantic_state;
+extern SwitchHost1xSemanticState switch_nvdec_semantic_state;
 
 struct SwitchHost1xResult {
     SwitchHost1xResult *next = nullptr;
@@ -453,6 +472,22 @@ public:
         drop(found);
         IOLockUnlock(State.lock);
         return result == 1 ? 0 : result;
+    }
+
+    static constexpr switch_gpu_backing_engine engineOps(uint32_t alignment = 64)
+    {
+        return {status, wait, retain, release, alignment};
+    }
+
+    template <class Queue> static int waitLegacyFence(IOLock *lock, const Queue &queue, uint32_t fence)
+    {
+        if (!lock)
+            return -19;
+        uint64_t sequence = 0;
+        IOLockLock(lock);
+        const bool valid = queue.legacySequence(fence, &sequence);
+        IOLockUnlock(lock);
+        return valid ? waitLegacy(sequence) : -22;
     }
 
     class Reservation {

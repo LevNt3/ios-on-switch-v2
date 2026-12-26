@@ -10,7 +10,7 @@ void switch_native_scanout_release(SwitchNativeScanout *scanout)
         if (scanout->promises[i].engine)
             switch_gpu_backing_token_release(&scanout->promises[i]);
     if (scanout->lease)
-        switch_gpu_backing_cpu_release_owned(&scanout->lease, 0);
+        switch_gpu_backing_snapshot_release(&scanout->lease);
     switch_native_surface_release(&scanout->view);
     *scanout = {};
 }
@@ -93,9 +93,9 @@ static int pitchSnapshot(OSObject *object, SwitchNativeScanout *scanout, Snapsho
         } else if (wait) {
             error = switch_gpu_backing_snapshot_read_wait(access.backing, &scanout->view.producer, &scanout->lease);
         } else {
-            const int promised = switch_gpu_backing_snapshot_read_promises(
-                access.backing, &scanout->view.producer, &scanout->lease, scanout->promises,
-                SWITCH_GPU_BACKING_PROMISES);
+            const int promised =
+                switch_gpu_backing_snapshot_read_promises(access.backing, &scanout->view.producer, &scanout->lease,
+                                                          scanout->promises, SWITCH_GPU_BACKING_PROMISES);
             if (promised < 0) {
                 error = promised;
             } else {

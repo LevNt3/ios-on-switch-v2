@@ -1,0 +1,38 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:package.bzl", "ios_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+ios_binary(
+    name = "SwitchLocation",
+    srcs = ["SwitchLocation.mm"],
+    out = "build/switch-location/libSwitchLocation.dylib",
+    hdrs = [
+        "SwitchLocation.h",
+        "//kits/SwitchObjC:SwitchObjCABI.h",
+        "//kits/SwitchObjC:SwitchObjCHook.h",
+    ],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I.",
+        "-fobjc-arc",
+        "-lc++",
+        "-dynamiclib",
+        "-Wl,-not_for_dyld_shared_cache",
+        "-install_name",
+        "/usr/lib/libSwitchLocation.dylib",
+        "-framework",
+        "Foundation",
+    ],
+    sign_identifier = "com.brunostjohn.switch.location",
+)

@@ -58,12 +58,10 @@ enum DynamicStrides {
         }
         let target = try gpu.texture(.rgba8Unorm, side, side)
         let path = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            ))!
             encoder.setRenderPipelineState(state)
             for (k, buffer) in buffers.enumerated() {
                 encoder.setVertexBuffer(buffer, offset: 0, attributeStride: strides[k], index: k + 1)

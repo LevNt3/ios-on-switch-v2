@@ -83,6 +83,7 @@
 
 #include <mach/mach_types.h>
 #include <mach/memory_object_types.h>
+#include <switch/readahead_policy.h>
 #include <mach/vm_map.h>
 #include <mach/upl.h>
 #include <mach/thread_info.h>
@@ -110,6 +111,8 @@
 #include <kern/sched_prim.h>
 #include <switch/prefetch_quiesce.h>
 #include <switch/prefetch_vm.h>
+#include <switch/resident.h>
+#include <switch/app_prefetch.h>
 
 #if 0
 #undef KERNEL_DEBUG
@@ -213,6 +216,8 @@ static void switch_cluster_record(vnode_t vp, int index, off_t offset, uint64_t 
 static struct switch_quiesce switch_record_gate;
 static int switch_record_drain_event;
 static thread_t switch_record_skip_thread;
+static uint32_t switch_record_user_only;
+static uint32_t switch_app_capturing;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 static uint64_t switch_prefetch_demand_bytes[SWITCH_PREFETCH_VOLUMES];
 static uint64_t switch_prefetch_replay_reqs;
@@ -359,7 +364,8 @@ uint32_t throttle_max_iosize = (128 * 1024);
 
 SYSCTL_INT(_debug, OID_AUTO, lowpri_throttle_max_iosize, CTLFLAG_RW | CTLFLAG_LOCKED, &throttle_max_iosize, 0, "");
 
-uint32_t split_pgin = 1;
+/* MicroSD ~580 us command overhead makes splitting >32 KiB page-ins slower and drops head pages. */
+uint32_t split_pgin = 0;
 uint32_t split_all_pgin = 1;
 uint32_t split_all_pgin_equal = 0;
 uint32_t split_pgin_headio = 0;
@@ -1653,6 +1659,17 @@ cluster_io(vnode_t vp, upl_t upl, vm_offset_t upl_offset, off_t f_offset, int no
 #endif
 		}
 	}
+	if (__improbable((flags & CL_READ) && !(flags & CL_PAGEOUT) &&
+	                 os_atomic_load(&switch_app_capturing, relaxed) != 0 &&
+	                 switch_app_prefetch_record_vnode != NULL)) {
+		const int app_vol = switch_cluster_volume_index(mp);
+		if (app_vol >= 0 && f_offset >= 0 && non_rounded_size > 0 &&
+		    os_atomic_load(&switch_record_skip_thread, relaxed) != current_thread() &&
+		    (switch_app_prefetch_is_replay_thread == NULL || !switch_app_prefetch_is_replay_thread(current_thread()))) {
+			switch_app_prefetch_record_vnode(vp, (uint32_t)vp->v_id, (uint8_t)app_vol,
+			    (uint64_t)f_offset, (uint64_t)non_rounded_size);
+		}
+	}
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
 	/* r14-launch: every card read of a cryptex image (demand, window), for the kprof image line. */
 	if ((flags & CL_READ) && switch_cluster_is_image(vp)) {
@@ -2712,7 +2729,13 @@ cluster_read_ahead(vnode_t vp, struct cl_extent *extent, off_t filesize, struct 
 	if (f_offset < filesize) {
 		daddr64_t read_size;
 
-		rap->cl_ralen = rap->cl_ralen ? min(max_prefetch / PAGE_SIZE, rap->cl_ralen << 1) : 1;
+		if (rap->cl_ralen) {
+			rap->cl_ralen = min(max_prefetch / PAGE_SIZE, rap->cl_ralen << 1);
+		} else {
+			rap->cl_ralen = switch_readahead_vfs_initial_pages(
+			    vp->v_mount != NULL && (vp->v_mount->mnt_flag & MNT_RDONLY) != 0,
+			    max_prefetch / PAGE_SIZE, (uint32_t)PAGE_SIZE, switch_readahead_rdonly_base_bytes());
+		}
 
 		read_size = (extent->e_addr + 1) - extent->b_addr;
 
@@ -3019,6 +3042,7 @@ cluster_pagein_ext(vnode_t vp, upl_t upl, upl_offset_t upl_offset, off_t f_offse
 	}
 
 	if ((io_size > SPLIT_PAGEIN_MAX_IOSIZE) && vnode_isonssd(vp) && split_pgin &&
+	    (switch_app_prefetch_is_replay_thread == NULL || !switch_app_prefetch_is_replay_thread(current_thread())) &&
 	    os_atomic_load(&switch_record_skip_thread, relaxed) != current_thread()) {
 		return cluster_handle_split_pagein(vp, upl, upl_offset, f_offset, io_size,
 		           rounded_size, local_flags, callback, callback_arg);
@@ -4858,6 +4882,12 @@ switch_cluster_record_set_skip_thread(void *thread)
 }
 
 void
+switch_cluster_record_set_user_only(bool on)
+{
+	os_atomic_store(&switch_record_user_only, on ? 1 : 0, relaxed);
+}
+
+void
 switch_cluster_record_start(struct switch_record_entry *log, uint32_t capacity)
 {
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &switch_record_second);
@@ -4879,6 +4909,9 @@ switch_cluster_record(vnode_t vp, int index, off_t offset, uint64_t size, unsign
 {
 	if (offset < 0 || size == 0 || size > UINT32_MAX || vp->v_type != VREG ||
 	    (vp->v_flag & (VISNAMEDSTREAM | VSYSTEM | VSWAP)) != 0) {
+		return;
+	}
+	if (os_atomic_load(&switch_record_user_only, relaxed) != 0 && !switch_vm_resident_records()) {
 		return;
 	}
 	struct switch_record_entry *log =
@@ -4910,8 +4943,25 @@ switch_cluster_record(vnode_t vp, int index, off_t offset, uint64_t size, unsign
  * the replay brought in is used without any read at all. The replay's own page-ins are not recorded.
  */
 void
+switch_cluster_set_app_capturing(bool on)
+{
+	os_atomic_store(&switch_app_capturing, on ? 1u : 0u, release);
+}
+
+void
 switch_cluster_record_file(struct vnode *vp, int64_t offset, uint64_t size, unsigned int kind)
 {
+	if (__improbable(vp != NULLVP && kind < SWITCH_RECORD_KINDS && offset >= 0 && size > 0 &&
+	                 os_atomic_load(&switch_app_capturing, relaxed) != 0 &&
+	                 switch_app_prefetch_record_vnode != NULL &&
+	                 os_atomic_load(&switch_record_skip_thread, relaxed) != current_thread() &&
+	                 (switch_app_prefetch_is_replay_thread == NULL ||
+	                  !switch_app_prefetch_is_replay_thread(current_thread())))) {
+		const int app_vol = switch_cluster_volume_index(vnode_mount(vp));
+		if (app_vol >= 0) {
+			switch_app_prefetch_record_vnode(vp, (uint32_t)vp->v_id, (uint8_t)app_vol, (uint64_t)offset, size);
+		}
+	}
 	if (vp == NULLVP || kind >= SWITCH_RECORD_KINDS || !switch_quiesce_is_armed(&switch_record_gate) ||
 	    os_atomic_load(&switch_record_skip_thread, relaxed) == current_thread()) {
 		return;

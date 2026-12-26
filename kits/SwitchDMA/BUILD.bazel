@@ -29,6 +29,7 @@ kernel_driver(
     srcs = [
         "SwitchDMABuffer.cpp",
         "SwitchDMAPages.cpp",
+        "SwitchSlab4M.cpp",
     ],
     hdr_deps = [],
 )

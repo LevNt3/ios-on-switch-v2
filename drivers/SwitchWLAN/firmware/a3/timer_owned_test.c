@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "timer.h"
+#include "test_support.h"
 
 static uint32_t switch_wlc[512];
 static uint8_t switch_queue[56], switch_other_queue[56];
@@ -14,14 +15,7 @@ static struct {
 static uint64_t switch_now;
 static uint32_t switch_allocations, switch_calls, switch_rearm;
 static int switch_clock_error;
-uint32_t switch_control_test_results[13];
-volatile uint32_t switch_control_test_done;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
+SWITCH_A3_CONTROL_RESULTS(13);
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {
@@ -112,8 +106,8 @@ static uint32_t switch_test(unsigned scenario)
         }
         if (scenario >= 11) {
             switch_clock_error = -35;
-            SWITCH_REQUIRE(switch_a3_timer_arm_owned(&switch_timers[0], switch_wlc, 150, 2, 3,
-                                                     switch_callback, &switch_timers[0]) == -35);
+            SWITCH_REQUIRE(switch_a3_timer_arm_owned(&switch_timers[0], switch_wlc, 150, 2, 3, switch_callback,
+                                                     &switch_timers[0]) == -35);
             SWITCH_REQUIRE(switch_timers[0].fault == SWITCH_A3_FAULT_CLOCK_UNSTABLE);
         }
         return 0;

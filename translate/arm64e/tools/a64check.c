@@ -12,6 +12,7 @@
  * usage: a64check [-a] FILE        (thin or fat; every arm64/arm64e slice)
  */
 #include "../a64x/a64x.h"
+#include "../macho/macho_util.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,8 @@
 #include <unistd.h>
 
 #define CPU_TYPE_ARM64_ 0x0100000Cu
+#define rd32            a64x_rd32
+#define rd64            a64x_rd64
 
 struct range {
     uint64_t lo, hi;
@@ -40,20 +43,6 @@ static bool is_code(void *ctx, uint64_t off)
         if (off >= ranges[i].lo && off < ranges[i].hi)
             return true;
     return false;
-}
-
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static uint64_t rd64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, 8);
-    return v;
 }
 
 static bool quiet;

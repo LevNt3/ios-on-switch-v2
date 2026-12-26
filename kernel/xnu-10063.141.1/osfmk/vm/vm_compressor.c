@@ -4631,7 +4631,8 @@ c_compressed_record_data(char *src, int c_size)
 
 
 static int
-c_compress_page(char *src, c_slot_mapping_t slot_ptr, c_segment_t *current_chead, char *scratch_buf)
+c_compress_page_common(char *src, const uint8_t *precompressed, int precompressed_size,
+    c_slot_mapping_t slot_ptr, c_segment_t *current_chead, char *scratch_buf)
 {
 	int             c_size = -1;
 	int             c_rounded_size = 0;
@@ -4672,7 +4673,19 @@ retry:
 	boolean_t incomp_copy = FALSE;
 	int max_csize_adj = (max_csize - 4);
 
-	if (vm_compressor_algorithm() != VM_COMPRESSOR_DEFAULT_CODEC) {
+	if (precompressed != NULL) {
+		if (precompressed_size == 0) {
+			c_size = 0;
+		} else if (precompressed_size > 0 && precompressed_size <= max_csize_adj) {
+#if defined(__arm64__)
+			cs->c_codec = CCWK;
+#endif
+			memcpy(&c_seg->c_store.c_buffer[cs->c_offset], precompressed, (size_t)precompressed_size);
+			c_size = precompressed_size;
+		} else {
+			c_size = -1;
+		}
+	} else if (vm_compressor_algorithm() != VM_COMPRESSOR_DEFAULT_CODEC) {
 #if defined(__arm64__)
 		uint16_t ccodec = CINVALID;
 		uint32_t inline_popcount;
@@ -5501,11 +5514,93 @@ vm_compressor_put(ppnum_t pn, int *slot, void  **current_chead, char *scratch_bu
 	src = pmap_map_compressor_page(pn);
 	assert(src != NULL);
 
-	retval = c_compress_page(src, (c_slot_mapping_t)slot, (c_segment_t *)current_chead, scratch_buf);
+	retval = c_compress_page_common(src, NULL, -1, (c_slot_mapping_t)slot, (c_segment_t *)current_chead, scratch_buf);
 	pmap_unmap_compressor_page(pn, src);
 
 	return retval;
 }
+
+#if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT
+extern int switch_gpu_vm_compress_batch(const uint64_t *src_pas, uint8_t *dst_bufs,
+    uint32_t *out_sizes, uint32_t count, uint32_t limit) __attribute__((weak));
+extern int switch_gpu_vm_compress_batch_pages(const uint64_t *src_pas, uint8_t *dst_bufs,
+    uint32_t *out_sizes, uint32_t count, uint32_t page_bytes, uint32_t limit) __attribute__((weak));
+
+int vm_compressor_put_batch(const ppnum_t *pns, int **slots, uint32_t count,
+    void **current_chead, char *scratch_buf, bool unmodified);
+
+int
+vm_compressor_put_batch(const ppnum_t *pns, int **slots, uint32_t count,
+    void **current_chead, char *scratch_buf, bool unmodified)
+{
+	const uint32_t max_batch = (1024u * 1024u) / (uint32_t)PAGE_SIZE;
+	const uint32_t limit = (uint32_t)PAGE_SIZE - 4u;
+	uint64_t pas[256];
+	uint32_t out_sizes[256];
+	uint32_t i = 0;
+	bool try_gpu = (count >= 32u &&
+	    (switch_gpu_vm_compress_batch_pages != NULL ||
+	    (PAGE_SIZE == 4096 && switch_gpu_vm_compress_batch != NULL)) &&
+#if CONFIG_TRACK_UNMODIFIED_ANON_PAGES
+	    !unmodified &&
+#endif
+	    get_preemption_level() == 0);
+
+	while (i < count) {
+		const uint32_t rem = count - i;
+		if (try_gpu && rem >= 32u) {
+			uint32_t chunk = rem > max_batch ? max_batch : rem;
+			if (chunk > 256u) {
+				chunk = 256u;
+			}
+			vm_size_t dst_bytes = (vm_size_t)chunk * PAGE_SIZE;
+			vm_offset_t dst_va = 0;
+			if (kmem_alloc(kernel_map, &dst_va, dst_bytes,
+			    KMA_DATA | KMA_NOPAGEWAIT, VM_KERN_MEMORY_COMPRESSOR) == KERN_SUCCESS) {
+				uint8_t *dst_bufs = (uint8_t *)dst_va;
+				for (uint32_t k = 0; k < chunk; k++) {
+					pas[k] = (uint64_t)ptoa(pns[i + k]);
+				}
+				int gerr;
+				if (switch_gpu_vm_compress_batch_pages != NULL) {
+					gerr = switch_gpu_vm_compress_batch_pages(
+					    pas, dst_bufs, out_sizes, chunk, (uint32_t)PAGE_SIZE, limit);
+				} else {
+					gerr = switch_gpu_vm_compress_batch(
+					    pas, dst_bufs, out_sizes, chunk, limit);
+				}
+				if (gerr == 0) {
+					int retval = 0;
+					for (uint32_t k = 0; k < chunk; k++) {
+						char *src = pmap_map_compressor_page(pns[i + k]);
+						assert(src != NULL);
+						int sz = out_sizes[k] <= limit ? (int)out_sizes[k] : -1;
+						retval = c_compress_page_common(src, dst_bufs + (size_t)k * PAGE_SIZE,
+						    sz, (c_slot_mapping_t)slots[i + k],
+						    (c_segment_t *)current_chead, scratch_buf);
+						pmap_unmap_compressor_page(pns[i + k], src);
+						if (retval != 0) {
+							kmem_free(kernel_map, dst_va, dst_bytes);
+							return retval;
+						}
+					}
+					kmem_free(kernel_map, dst_va, dst_bytes);
+					i += chunk;
+					continue;
+				}
+				kmem_free(kernel_map, dst_va, dst_bytes);
+			}
+			try_gpu = false;
+		}
+		int retval = vm_compressor_put(pns[i], slots[i], current_chead, scratch_buf, unmodified);
+		if (retval != 0) {
+			return retval;
+		}
+		i++;
+	}
+	return 0;
+}
+#endif
 
 void
 vm_compressor_transfer(

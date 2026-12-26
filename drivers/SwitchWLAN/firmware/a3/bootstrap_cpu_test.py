@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from drivers.SwitchWLAN.firmware.a3 import payload_header
-from drivers.SwitchWLAN.firmware.tools.a3_cpu_harness import switch_qemu
+from drivers.SwitchWLAN.firmware.tools.a3_cpu_harness import switch_qemu, switch_thumb_branch as switch_branch
 from drivers.SwitchWLAN.firmware.tools.arm_tools import switch_tool
 
 SWITCH_CONFIG = 0x110000
@@ -19,22 +19,6 @@ SWITCH_HEAP_MIN = 186256
 SWITCH_WLC = 0x120000
 SWITCH_PUB = 0x120100
 SWITCH_REGISTER_PREFIX = bytes.fromhex('2de9f0478a461146984691460468fff7dfff')
-
-
-def switch_branch(source: int, target: int, link: bool = False) -> bytes:
-    displacement = (target & ~1) - source - 4
-    if displacement & 1 or not -(1 << 24) <= displacement < 1 << 24:
-        raise ValueError('Thumb branch outside range')
-    value = displacement & 0x1FFFFFF
-    sign, first, second = value >> 24, (value >> 23) & 1, (value >> 22) & 1
-    return struct.pack(
-        '<HH',
-        0xF000 | (sign << 10) | ((value >> 12) & 0x3FF),
-        (0xD000 if link else 0x9000)
-        | ((1 ^ first ^ sign) << 13)
-        | ((1 ^ second ^ sign) << 11)
-        | ((value >> 1) & 0x7FF),
-    )
 
 
 class BootstrapCPU(unittest.TestCase):

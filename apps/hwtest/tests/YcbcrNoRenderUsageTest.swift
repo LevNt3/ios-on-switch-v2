@@ -32,31 +32,20 @@ struct YcbcrNoRenderUsageTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for c in Self.cases {
-            for u in Self.usages {
-                let key = "\(c.format)_\(u.key)"
-                do {
-                    let differ = try await Self.differ(gpu, c.format, c.fourcc, u.usage)
-                    metrics.set(key + "_differ", differ)
-                    checks.append(("\(key): both planes those of a RenderTarget texture's pass", differ == 0))
-                } catch {
-                    checks.append(("\(key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged(fitLogLimit: 720) { gpu, metrics, checks in
+            for c in Self.cases {
+                for u in Self.usages {
+                    let key = "\(c.format)_\(u.key)"
+                    do {
+                        let differ = try await Self.differ(gpu, c.format, c.fourcc, u.usage)
+                        metrics.set(key + "_differ", differ)
+                        checks.append(("\(key): both planes those of a RenderTarget texture's pass", differ == 0))
+                    } catch {
+                        checks.append(("\(key): \(GPU.describe(error))", false))
+                    }
                 }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["paths", "failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func planes(_ buffer: CVPixelBuffer) -> [UInt8] {
@@ -76,20 +65,12 @@ struct YcbcrNoRenderUsageTest: HWTest {
               let pixelFormat = MTLPixelFormat(rawValue: format)
         else { throw TestFailure("no \(format) surface") }
         YcbcrTargetTest.scribble(buffer, seed: 0)
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pixelFormat, width: side, height: side, mipmapped: false
-        )
-        d.usage = usage
+        let d = MTLTextureDescriptor.texture2D(pixelFormat, side, side, usage: usage)
         guard let texture = gpu.device.makeTexture(descriptor: d, iosurface: surface, plane: 0) else {
             throw TestFailure("no \(format) texture of usage \(usage.rawValue)")
         }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.5, green: 0.25, blue: 0.75, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, texture, clear: MTLClearColor(red: 0.5, green: 0.25, blue: 0.75, alpha: 1))
         }
         return planes(buffer)
     }

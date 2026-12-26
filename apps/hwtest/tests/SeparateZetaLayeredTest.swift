@@ -14,52 +14,19 @@ struct SeparateZetaLayeredTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = 16
-        func array(_ format: MTLPixelFormat) throws -> MTLTexture {
-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: n, height: n, mipmapped: false)
-            d.textureType = .type2DArray
-            d.arrayLength = 2
-            d.storageMode = .private
-            d.usage = [.renderTarget]
-            guard let t = gpu.device.makeTexture(descriptor: d) else {
-                throw TestFailure("no \(format.rawValue) array")
-            }
-            return t
-        }
-        let depth = try array(.depth32Float), stencil = try array(.stencil8)
+        let depth = try gpu.texture(.depth32Float, n, n, usage: [.renderTarget], arrayLength: 2)
+        let stencil = try gpu.texture(.stencil8, n, n, usage: [.renderTarget], arrayLength: 2)
         let depthBytes = try gpu.buffer(2 * n * n * 4), stencilBytes = try gpu.buffer(2 * n * n)
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let p = MTLRenderPassDescriptor()
-            p.renderTargetArrayLength = 2
+            let p = GPU.pass(depth: depth, clearDepth: 0.25, stencil: stencil, clearStencil: 0x33, arrayLength: 2)
             p.renderTargetWidth = n
             p.renderTargetHeight = n
-            p.depthAttachment.texture = depth
-            p.depthAttachment.loadAction = .clear
-            p.depthAttachment.clearDepth = 0.25
-            p.depthAttachment.storeAction = .store
-            p.stencilAttachment.texture = stencil
-            p.stencilAttachment.loadAction = .clear
-            p.stencilAttachment.clearStencil = 0x33
-            p.stencilAttachment.storeAction = .store
             commands.makeRenderCommandEncoder(descriptor: p)!.endEncoding()
             let b = commands.makeBlitCommandEncoder()!
-            for slice in 0 ..< 2 {
-                b.copy(
-                    from: depth, sourceSlice: slice, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: n, height: n, depth: 1), to: depthBytes,
-                    destinationOffset: slice * n * n * 4, destinationBytesPerRow: n * 4,
-                    destinationBytesPerImage: n * n * 4
-                )
-                b.copy(
-                    from: stencil, sourceSlice: slice, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: n, height: n, depth: 1), to: stencilBytes,
-                    destinationOffset: slice * n * n,
-                    destinationBytesPerRow: n, destinationBytesPerImage: n * n
-                )
-            }
+            b.copySlices(depth, to: depthBytes, bytesPerPixel: 4, slices: 2)
+            b.copySlices(stencil, to: stencilBytes, bytesPerPixel: 1, slices: 2)
             b.endEncoding()
         }
         let d = depthBytes.contents().bindMemory(to: Float.self, capacity: 2 * n * n)
@@ -75,6 +42,9 @@ struct SeparateZetaLayeredTest: HWTest {
         if timing.path != "gm20b" { failures.append("the pass went \(timing.path)") }
         if depthWrong != 0 { failures.append("\(depthWrong) depth texels not 0.25") }
         if stencilWrong != 0 { failures.append("\(stencilWrong) stencil texels not 0x33") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

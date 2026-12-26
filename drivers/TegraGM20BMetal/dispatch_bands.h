@@ -33,15 +33,17 @@ inline uint8_t pieceAxis(const std::array<uint32_t, 3> &groups)
 inline uint32_t pieceCount(uint64_t ns, uint64_t budgetNs, uint32_t axisGroups, uint32_t left,
                            uint32_t maxPieces = kMaxBands, bool unmeasured = false, uint64_t pieceOverheadNs = 0)
 {
-    if (!budgetNs || ns <= budgetNs)
+    if (!budgetNs || (!unmeasured && ns <= budgetNs))
         return 1;
+    uint64_t want = (ns + budgetNs - 1) / budgetNs;
     if (unmeasured)
-        maxPieces = std::min<uint32_t>(maxPieces, kMaxUnmeasuredBands);
-    const uint64_t want = (ns + budgetNs - 1) / budgetNs;
+        want = std::max<uint64_t>(want, kMaxBands);
     uint64_t cap = std::min<uint64_t>({maxPieces, axisGroups, left});
-    const uint64_t perPieceNs = std::max(pieceOverheadNs, std::min<uint64_t>(kBandWfiNs, budgetNs / 10));
-    if (perPieceNs) {
-        const uint64_t overheadCap = (ns / 8) / perPieceNs + 1;
+    if (pieceOverheadNs) {
+        if (unmeasured && pieceOverheadNs >= budgetNs)
+            return 1;
+        const uint64_t refNs = unmeasured ? std::max(ns, budgetNs * std::min(want, cap)) : ns;
+        const uint64_t overheadCap = (refNs / 8) / pieceOverheadNs + 1;
         cap = std::min(cap, overheadCap);
     }
     const uint64_t n = std::min(want, cap);

@@ -61,7 +61,8 @@ struct switch_gpu_backing {
 	switch_gpu_resource_set *set;
 	uint32_t set_access;
 	bool shared;
-	bool cpu_reached;  // a CPU lease or CpuComplete named it: sticky, and it is never a set member again
+	uint32_t
+		fast_lock;  // bit 0: private fast-held, bit 1: slow waiter, bits 2..31: slow claims
 	uint32_t scanout_holds;  // atomic: switch_gpu_backing_scanout
 	// writer promises on it (SwitchGpuWriterPromise.h), and the display leases taken behind them, which no admission
 	// waits for
@@ -81,6 +82,21 @@ struct switch_gpu_backing {
 	uint64_t refused_content;
 	// Monotonic latch under switch_gpu_backing_enter: once direct PA addresses this backing, SMMU IOVA is forbidden.
 	bool gpu_direct_pa;
+	// The last snapshot lease given back, which the next snapshot takes instead of allocating (SwitchGpuCpuLease.cpp);
+	// freed with the backing. Exchanged, never locked: leases are taken and given back on different threads (the
+	// display's gate and worker, VIC and NVDEC readers), outside the backing's lock.
+	switch_gpu_cpu_lease *spare_lease;
+	// The generation the last snapshot lease linked on this backing took (under its lock): each takes the next.
+	uint64_t lease_generation;
+	// Display CDE state (SwitchGpuCde.cpp): cde_zbc_packed is lock-free ((state << 32) | color),
+	// compbit allocation and valid generation are guarded by backing->lock.
+	uint64_t cde_zbc_packed;
+	uint8_t cde_valid_mode;
+	void *cde_compbits_va;
+	uint64_t cde_compbits_pa;
+	uint64_t cde_compbits_bytes;
+	uint32_t cde_compbits_pages;
+	uint64_t cde_valid_content;
 };
 
 // The backing's last write was refused after its current content was made: it does not hold the frame asked of it.
@@ -95,6 +111,10 @@ struct switch_gpu_cpu_lease {
 	uint64_t offset, bytes;
 	uint32_t access;
 	switch_gpu_backing_token producer;
+	// A snapshot lease's (snapshot_read), under the backing's lock: the backing's next lease_generation when linked.
+	uint64_t generation = 0;
+	bool snapshot = false;
+	const void *producer_handle = nullptr;
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
 	// a snapshot's (snapshot_read); initialized here so the leases' positional brace inits need not name it
 	switch_gpu_scanout_look look = {};
@@ -115,8 +135,13 @@ inline void switch_gpu_backing_assert_claimed(const switch_gpu_backing *)
 {
 }
 #endif
+constexpr uint32_t SWITCH_GPU_BACKING_FAST_HELD = 1u;
+constexpr uint32_t SWITCH_GPU_BACKING_FAST_WAITER = 2u;
+constexpr uint32_t SWITCH_GPU_BACKING_FAST_SLOW_STEP = 4u;
+
 void switch_gpu_backing_claim(switch_gpu_backing *backing);
 void switch_gpu_backing_unclaim(switch_gpu_backing *backing);
+void switch_gpu_backing_fast_unclaim(switch_gpu_backing *backing);
 // uses sorted by allocation id, each backing once (switch_gpu_backing_sort_uses)
 void switch_gpu_backing_claim_uses(const switch_gpu_backing_use *uses, uint32_t count);
 void switch_gpu_backing_unclaim_uses(const switch_gpu_backing_use *uses, uint32_t count);
@@ -140,6 +165,7 @@ void switch_gpu_backing_prune_locked(switch_gpu_backing *backing);
 void switch_gpu_backing_note_failure_locked(const switch_gpu_backing *backing,
 					    switch_gpu_backing_access &access, int status);
 void switch_gpu_backing_drop_token(const switch_gpu_backing_token &token);
+void switch_gpu_backing_drop_held(const switch_gpu_backing_token &token, const void *handle);
 extern "C" void switch_gpu_backing_cache(const uint64_t *pages, uint32_t count, uint64_t offset,
 					 uint64_t bytes, int operation);
 extern "C" int switch_gpu_backing_prepare_retirement(void);

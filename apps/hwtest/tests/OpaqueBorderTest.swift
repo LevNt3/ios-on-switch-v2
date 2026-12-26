@@ -27,9 +27,7 @@ struct OpaqueBorderTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let rgba = try gpu.texture(.rgba8Unorm, 4, 4, usage: [.shaderRead, .pixelFormatView])
         try await gpu.upload(Array([[UInt8]](repeating: Self.texel, count: 16).joined()), to: rgba, bytesPerRow: 16)
         let red = try gpu.texture(.r8Unorm, 4, 4, usage: [.shaderRead])
@@ -50,7 +48,12 @@ struct OpaqueBorderTest: HWTest {
             ),
             Arm(label: "a8", texture: alpha, inside: [0, 0, 0, t[3]], white: [0, 0, 0, 255], black: [0, 0, 0, 0]),
             Arm(
-                label: "abgr_view", texture: swizzled, inside: [t[3], t[2], t[1], t[0]], white: [255, 255, 255, 255],
+                label: "abgr_view", texture: swizzled, inside: [t[3], t[2], t[1], t[0]], white: [
+                    255,
+                    255,
+                    255,
+                    255,
+                ],
                 black: [255, 0, 0, 0]
             ),
         ]
@@ -70,17 +73,11 @@ struct OpaqueBorderTest: HWTest {
             paths.append(
                 try await gpu.run { commands in
                     for (arm, target) in zip(arms, targets) {
-                        let pass = MTLRenderPassDescriptor()
-                        pass.colorAttachments[0].texture = target
-                        pass.colorAttachments[0].loadAction = .clear
-                        pass.colorAttachments[0].storeAction = .store
-                        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                         encoder.setRenderPipelineState(state)
-                        var corners = GPU.fullScreen
-                        encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                         encoder.setFragmentTexture(arm.texture, index: 0)
                         encoder.setFragmentSamplerState(sampler, index: 0)
-                        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        GPU.drawQuad(encoder)
                         encoder.endEncoding()
                     }
                 }.path

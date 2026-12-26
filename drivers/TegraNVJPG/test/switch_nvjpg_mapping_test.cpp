@@ -69,8 +69,9 @@ SwitchNVJPGMapping *mapped(switch_gpu_backing &backing, uint32_t extent, uint64_
 // gFlightLock with the job lock held.
 void retireDuringTheRun(IOLock *lock)
 {
-    if (lock != gFlightLock || !gRetiring || !gJobLock->locked)
+    if (lock != gFlightLock || !gRetiring || !gJobOwned)
         return;
+    EXPECT_FALSE(gJobLock->locked);
     switch_gpu_backing *backing = gRetiring;
     gRetiring = nullptr;
     backing->destroy(backing->context);
@@ -117,18 +118,18 @@ TEST_F(NVJPGGate, RepeatedDecodesUseTheBackingsMappingWithoutLocksOrTableWrites)
     EXPECT_EQ(gDomain.translate(mapping->address + 4096), pages[1]);
     EXPECT_EQ(gDomain.translate(mapping->address + 8192), gSink.pa);
     EXPECT_EQ(gDomain.translate(mapping->address + uint64_t(mapping->mapped) * 4096), UINT64_MAX);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
     switch_test_lock_taken = +[](IOLock *) {
         ADD_FAILURE() << "retained mapping took a lock";
     };
     for (unsigned i = 0; i < 20; ++i)
         EXPECT_EQ(mapped(backing, 2, 2 * 4096 + 100 - i), mapping);
     switch_test_lock_taken = nullptr;
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
     const uint64_t address = mapping->address;
     backing.destroy(backing.context);
     EXPECT_EQ(gDomain.translate(address), UINT64_MAX);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 2u);
+    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
 }
 
 TEST_F(NVJPGGate, ShorterAliasesPutMcuPaddingInTheSinkInsteadOfAdjacentBackingPages)
@@ -227,14 +228,14 @@ TEST_F(NVJPGGate, AScanSlotMapsOnceAndGrowsOnlyWithItsOldBufferUnmappedFirst)
     ASSERT_EQ(switch_nvjpg_scan_fit(&scan, 10000), 0);
     ASSERT_NE(scan.address, 0u);
     EXPECT_EQ(scan.buffer.size, TegraSMMUSpace::kGranule);
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
     EXPECT_EQ(gDomain.translate(scan.address), scan.buffer.pages[0]);
     EXPECT_EQ(gDomain.translate(scan.address + scan.buffer.size), gSink.pa);
     EXPECT_EQ(gDomain.translate(scan.address + scan.buffer.size + 4096), UINT64_MAX);
     EXPECT_EQ(*gDomain.pte(scan.address, false) & TegraSMMUDomain::kWrite, 0u);
     for (uint64_t bytes : {1ULL, 10000ULL, 65536ULL})
         EXPECT_EQ(switch_nvjpg_scan_fit(&scan, bytes), 0);
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u) << "a scan that fits maps nothing";
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u) << "a scan that fits maps nothing";
 
     gWatchedAddress = scan.address;
     gFreedWhileMapped = 0;
@@ -243,7 +244,7 @@ TEST_F(NVJPGGate, AScanSlotMapsOnceAndGrowsOnlyWithItsOldBufferUnmappedFirst)
     EXPECT_EQ(gFreedWhileMapped, 0) << "the old buffer's pages went back while NVJPG could still read them";
     EXPECT_EQ(scan.buffer.size, 4 * TegraSMMUSpace::kGranule);
     EXPECT_EQ(gDomain.translate(scan.address + 3 * TegraSMMUSpace::kGranule), scan.buffer.pages[48]);
-    EXPECT_EQ(gSmmuRangeFlushes.size(), 3u) << "the old mapping's unmap, then the new one's map";
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u) << "the old mapping's unmap flushes; the fresh map does not";
     tegra_nvjpg_pages_unmap(TEGRA_NVJPG_WINDOW_IN, scan.address, scan.buffer.count + 1);
     switch_dma_pages_free(&scan.buffer);
 }
@@ -285,4 +286,28 @@ TEST(NVJPGScanPick, TheShortestFreeBufferThatHoldsTheScanElseTheLongest)
     EXPECT_EQ(switch_nvjpg_scan_pick(scans, 0x3, 100 << 10), 1u);
     EXPECT_EQ(switch_nvjpg_scan_pick(scans, 0x1, 100 << 10), 0u);
     EXPECT_EQ(switch_nvjpg_scan_pick(scans, 0x5, 1), 2u);
+}
+
+TEST_F(NVJPGGate, ScanEvictPickEnforcesBudgetByLRUAndReleasesWindowSpace)
+{
+    SwitchNVJPGScan scans[4] = {};
+    ASSERT_EQ(switch_nvjpg_scan_fit(&scans[0], 32ULL << 20), 0);
+    scans[0].lastUsed = 10;
+    ASSERT_EQ(switch_nvjpg_scan_fit(&scans[1], 32ULL << 20), 0);
+    scans[1].lastUsed = 20;
+    ASSERT_EQ(switch_nvjpg_scan_fit(&scans[2], 16ULL << 20), 0);
+    scans[2].lastUsed = 30;
+    ASSERT_EQ(switch_nvjpg_scan_fit(&scans[3], 16ULL << 20), 0);
+    scans[3].lastUsed = 5;  // oldest, but in-use (not in freeSlots)
+
+    const uint32_t freeSlots = (1u << 0) | (1u << 1) | (1u << 2);
+    EXPECT_EQ(switch_nvjpg_scan_evict_pick(scans, 4, freeSlots, kSwitchNVJPGScanBudget), 0u);
+    switch_nvjpg_scan_release(&scans[0]);
+    EXPECT_EQ(scans[0].address, 0u);
+    EXPECT_EQ(scans[0].buffer.size, 0u);
+    EXPECT_EQ(switch_nvjpg_scan_evict_pick(scans, 4, freeSlots, kSwitchNVJPGScanBudget), 4u);
+
+    for (auto &scan : scans)
+        switch_nvjpg_scan_release(&scan);
+    EXPECT_EQ(gSpaces[TEGRA_NVJPG_WINDOW_IN].bytesFree(), gSpaces[TEGRA_NVJPG_WINDOW_IN].bytesTotal());
 }

@@ -32,13 +32,14 @@ extension PrivateCompressionTest {
 
     func moveArms(_ gpu: GPU, _ facade: NSObject, _ metrics: inout Metrics, _ wrong: inout [String]) async throws {
         let movesBefore = GM20BFacade.counters(of: gpu.device)["private_compressed_moves"] ?? 0
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.moveArraySide, height: Self.moveArraySide, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            Self.moveArraySide,
+            Self.moveArraySide,
+            usage: [.renderTarget, .shaderRead],
+            storage: .private,
+            arrayLength: Self.moveLayers
         )
-        d.textureType = .type2DArray
-        d.arrayLength = Self.moveLayers
-        d.storageMode = .private
-        d.usage = [.renderTarget, .shaderRead]
         guard let array = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no 2D array made") }
         let samples = try gpu.texture(.bgra8Unorm, Self.moveSamplesSide, Self.moveSamplesSide, samples: 4)
         let arrayAt = comptags(facade, array), samplesAt = comptags(facade, samples)
@@ -112,18 +113,12 @@ extension PrivateCompressionTest {
 
     /// A clear to opaque black and the pattern over a left part whose right edge crosses pixels
     static func slanted(_ commands: MTLCommandBuffer, _ target: MTLTexture, _ state: MTLRenderPipelineState) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
         encoder.setRenderPipelineState(state)
-        var corners = [
+        let corners = [
             SIMD4<Float>(-1, -1, 0.5, 1), SIMD4(0.3, -1, 0.5, 1), SIMD4(-1, 1, 0.5, 1), SIMD4(-0.2, 1, 0.5, 1),
         ]
-        encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        GPU.drawQuad(encoder, corners: corners)
         encoder.endEncoding()
     }
 }

@@ -55,11 +55,13 @@ public enum YcbcrRowsPastPage {
     }
 
     static func texture(_ gpu: GPU, over surface: IOSurfaceRef) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 500)!, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 500)!,
+            width,
+            height,
+            usage: [.shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
         return gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0)
     }
 

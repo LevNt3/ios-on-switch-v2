@@ -18,16 +18,15 @@ struct SeparateDepth16StencilMultisampleTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = 16, samples = 4
         let colour = try gpu.texture(.rgba8Unorm, n, n, samples: samples)
         let resolved = try gpu.texture(.rgba8Unorm, n, n)
         let depth = try gpu.texture(.depth16Unorm, n, n, usage: [.renderTarget], samples: samples)
         let stencil = try gpu.texture(.stencil8, n, n, usage: [.renderTarget], samples: samples)
         let state = try gpu.render(
-            fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: .depth16Unorm, stencil: .stencil8
+            fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: .depth16Unorm,
+            stencil: .stencil8
         )
         func ds(
             _ compare: MTLCompareFunction, stencil test: MTLCompareFunction, replace: Bool
@@ -40,27 +39,25 @@ struct SeparateDepth16StencilMultisampleTest: HWTest {
             face.depthStencilPassOperation = replace ? .replace : .keep
             d.frontFaceStencil = face
             d.backFaceStencil = face
-            guard let s = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+            guard let s = gpu.device.makeDepthStencilState(descriptor: d)
+            else { throw TestFailure("no depth state") }
             return s
         }
         let mark = try ds(.always, stencil: .always, replace: true)
         let behind = try ds(.less, stencil: .always, replace: false)
         let marked = try ds(.always, stencil: .equal, replace: false)
         let path = try await gpu.run { commands in
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = colour
-            p.colorAttachments[0].resolveTexture = resolved
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            p.colorAttachments[0].storeAction = .multisampleResolve
-            p.depthAttachment.texture = depth
-            p.depthAttachment.loadAction = .clear
-            p.depthAttachment.clearDepth = 1
-            p.depthAttachment.storeAction = .dontCare
-            p.stencilAttachment.texture = stencil
-            p.stencilAttachment.loadAction = .clear
-            p.stencilAttachment.storeAction = .dontCare
-            let e = commands.makeRenderCommandEncoder(descriptor: p)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                store: .multisampleResolve,
+                clear: GPU.black,
+                resolve: resolved,
+                depth: depth,
+                depthStore: .dontCare,
+                clearDepth: 1,
+                stencil: stencil,
+                stencilStore: .dontCare
+            ))!
             e.setRenderPipelineState(state)
             e.setStencilReferenceValue(1)
             func quad(_ x1: Float, _ z: Float, _ rgba: SIMD4<Float>, _ s: MTLDepthStencilState) {
@@ -81,7 +78,8 @@ struct SeparateDepth16StencilMultisampleTest: HWTest {
             var count = 0
             for y in 0 ..< n {
                 for x in 0 ..< n {
-                    count += Array(pixels[4 * (y * n + x) ..< 4 * (y * n + x) + 4]) == (x < n / 2 ? left : right) ? 0 :
+                    count += Array(pixels[4 * (y * n + x) ..< 4 * (y * n + x) + 4]) == (x < n / 2 ? left : right) ?
+                        0 :
                         1
                 }
             }
@@ -89,20 +87,17 @@ struct SeparateDepth16StencilMultisampleTest: HWTest {
         }
         let transientWrong = try await wrong([0, 0, 255, 255], [0, 255, 0, 255])
         func kept(_ load: Bool, _ commands: MTLCommandBuffer) {
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = colour
-            p.colorAttachments[0].resolveTexture = resolved
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            p.colorAttachments[0].storeAction = .multisampleResolve
-            p.depthAttachment.texture = depth
-            p.depthAttachment.loadAction = load ? .load : .clear
-            p.depthAttachment.clearDepth = 1
-            p.depthAttachment.storeAction = .store
-            p.stencilAttachment.texture = stencil
-            p.stencilAttachment.loadAction = .clear
-            p.stencilAttachment.storeAction = .dontCare
-            let e = commands.makeRenderCommandEncoder(descriptor: p)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                store: .multisampleResolve,
+                clear: GPU.black,
+                resolve: resolved,
+                depth: depth,
+                depthLoad: load ? .load : .clear,
+                clearDepth: 1,
+                stencil: stencil,
+                stencilStore: .dontCare
+            ))!
             e.setRenderPipelineState(state)
             e.setDepthStencilState(load ? behind : mark)
             let (x1, z, rgba): (Float, Float, SIMD4<Float>) = load ? (1, 0.7, [0, 1, 0, 1]) : (0, 0.5, [0, 0, 0, 1])
@@ -129,6 +124,9 @@ struct SeparateDepth16StencilMultisampleTest: HWTest {
         }
         if transientWrong != 0 { failures.append("\(transientWrong) resolved pixels wrong") }
         if keptWrong != 0 { failures.append("\(keptWrong) pixels wrong after the kept depth") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

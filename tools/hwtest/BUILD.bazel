@@ -23,6 +23,7 @@ py_library(
     ],
     imports = ["../.."],
     deps = [
+        "//tools/common:files",
         "//tools/common:paths",
         "//tools/devicerun:renamed",
     ],

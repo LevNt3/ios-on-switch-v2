@@ -12,14 +12,21 @@
 
 void switch_usb_padctl_fake_port_up(volatile uint8_t *padctl)
 {
-    const SwitchPadctlLocked locked;
-    if (switch_usb_ss_up())
-        return;
-    switch_mmio_write32(padctl, XUSB_PADCTL_SS_PORT_MAP,
-                        xusb_ss_port_map(switch_mmio_read32(padctl, XUSB_PADCTL_SS_PORT_MAP)));
+    {
+        const SwitchPadctlLocked locked;
+        if (switch_usb_ss_up())
+            return;
+        switch_mmio_write32(padctl, XUSB_PADCTL_SS_PORT_MAP,
+                            xusb_ss_port_map(switch_mmio_read32(padctl, XUSB_PADCTL_SS_PORT_MAP)));
+    }
     for (const xusb_elpg_step &step : xusb_ss_up_steps) {
-        switch_mmio_write32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1,
-                            xusb_elpg_apply(switch_mmio_read32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1), step));
+        {
+            const SwitchPadctlLocked locked;
+            if (switch_usb_ss_up())
+                return;
+            switch_mmio_write32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1,
+                                xusb_elpg_apply(switch_mmio_read32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1), step));
+        }
         if (step.delay_us)
             IODelay(step.delay_us);
     }
@@ -27,15 +34,20 @@ void switch_usb_padctl_fake_port_up(volatile uint8_t *padctl)
 
 void switch_usb_padctl_fake_port_down(volatile uint8_t *padctl)
 {
-    const SwitchPadctlLocked locked;
-    if (switch_usb_ss_up())
-        return;
     for (const xusb_elpg_step &step : xusb_ss_down_steps) {
-        switch_mmio_write32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1,
-                            xusb_elpg_apply(switch_mmio_read32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1), step));
+        {
+            const SwitchPadctlLocked locked;
+            if (switch_usb_ss_up())
+                return;
+            switch_mmio_write32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1,
+                                xusb_elpg_apply(switch_mmio_read32(padctl, XUSB_PADCTL_ELPG_PROGRAM_1), step));
+        }
         if (step.delay_us)
             IODelay(step.delay_us);
     }
+    const SwitchPadctlLocked locked;
+    if (switch_usb_ss_up())
+        return;
     switch_mmio_write32(padctl, XUSB_PADCTL_SS_PORT_MAP,
                         switch_mmio_read32(padctl, XUSB_PADCTL_SS_PORT_MAP) |
                             XUSB_SS_PORT_MAP(XUSB_SS_PORT, XUSB_SS_PORT_MAP_DISABLED));

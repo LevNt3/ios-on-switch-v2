@@ -2,7 +2,7 @@
 /*
  * Switch shim: struct device and the device-managed allocators. Like Linux 4.9's <linux/device.h>, this also brings
  * in what the vendored files reach through it implicitly (timers, notifiers, pinctrl consumer calls, pm ops).
- * devm_* allocations are never released: the DFLL device is probed once per boot and never removed.
+ * devm_* allocations are tracked per device and released on probe failure via tdfll_devm_release_all().
  */
 #ifndef TDFLL_LINUX_DEVICE_H
 #define TDFLL_LINUX_DEVICE_H
@@ -14,6 +14,7 @@
 
 struct device_node;
 struct device;
+struct tdfll_devres;
 
 /* Linux 4.9 include/linux/pm.h: the members SET_RUNTIME_PM_OPS / SET_LATE_SYSTEM_SLEEP_PM_OPS fill */
 struct dev_pm_ops {
@@ -49,6 +50,7 @@ struct device {
 	int tdfll_rpm_usage;
 	bool tdfll_rpm_enabled;
 	bool tdfll_rpm_active;
+	struct tdfll_devres *tdfll_devres;
 };
 
 static inline const char *dev_name(const struct device *dev) { return dev->init_name ? dev->init_name : "?"; }
@@ -70,6 +72,7 @@ void kfree(const void *p);
 void *devm_kzalloc(struct device *dev, size_t size, gfp_t flags);
 void *devm_kmalloc(struct device *dev, size_t size, gfp_t flags);
 void devm_kfree(struct device *dev, void *p);
+void tdfll_devm_release_all(struct device *dev);
 
 /* pinctrl consumer API: only the PWM-to-PMIC path of clk-dfll.c uses it; this board drives the PMIC over I2C */
 struct pinctrl;

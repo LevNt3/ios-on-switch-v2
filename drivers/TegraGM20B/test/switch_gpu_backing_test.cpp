@@ -735,7 +735,7 @@ TEST_F(Backing, ImmutableExportPreservesPendingProducerWithoutCpuWait)
 	auto *allocation = backing();
 	const auto writer = token(71, 9);
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, writer), 0);
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	ASSERT_EQ(switch_gpu_backing_export_read(allocation, &producer, &lease), 0);
 	EXPECT_EQ(producer.value, writer.value);
@@ -757,7 +757,7 @@ TEST_F(Backing, ImmutableExportPreservesPendingProducerWithoutCpuWait)
 	EXPECT_EQ(needed, 1u);
 	EXPECT_EQ(dependency.queue, writer.queue);
 	switch_gpu_backing_commit(&transaction);
-	ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	EXPECT_EQ(timelines[key(&writer)].refs, 2);
 	EXPECT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(74)), 0);
 	switch_gpu_backing_release(allocation);
@@ -770,12 +770,12 @@ TEST_F(Backing, CompletedProducerRemainsIdentifiableAfterReaderPruning)
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, writer), 0);
 	timelines[key(&writer)].completed = writer.value;
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_READ, token(76)), 0);
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	ASSERT_EQ(switch_gpu_backing_export_read(allocation, &producer, &lease), 0);
 	EXPECT_EQ(producer.queue, writer.queue);
 	EXPECT_EQ(producer.value, writer.value);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(allocation);
 }
 
@@ -785,11 +785,11 @@ TEST_F(Backing, CpuWriteInvalidatesTheOldExportProducer)
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(77)), 0);
 	ASSERT_EQ(switch_gpu_backing_cpu_acquire(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
 	ASSERT_EQ(switch_gpu_backing_cpu_release(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	EXPECT_EQ(switch_gpu_backing_export_read(allocation, &producer, &lease),
 		  SWITCH_GPU_BACKING_STALE);
-	EXPECT_EQ(lease, nullptr);
+	EXPECT_FALSE(lease);
 	EXPECT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(78)), 0);
 	switch_gpu_backing_release(allocation);
 }
@@ -802,11 +802,11 @@ TEST_F(Backing, AnExportOfWhatAFailedProducerWroteIsRefused)
 	const auto writer = token(79);
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, writer), 0);
 	timelines[key(&writer)].error = -5;
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = token(5);
 	EXPECT_EQ(switch_gpu_backing_export_read(allocation, &producer, &lease),
 		  SWITCH_GPU_BACKING_WRITER_FAILED);
-	EXPECT_EQ(lease, nullptr);
+	EXPECT_FALSE(lease);
 	EXPECT_EQ(producer.engine, 0u);
 	switch_gpu_backing_info info = {};
 	switch_gpu_backing_describe(allocation, &info);
@@ -818,16 +818,16 @@ TEST_F(Backing, ImmutableExportCannotBeDiscountedToAuthorizeAConversionWrite)
 {
 	auto *allocation = backing();
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(80)), 0);
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	ASSERT_EQ(switch_gpu_backing_export_read(allocation, &producer, &lease), 0);
 	switch_gpu_backing_use use = {allocation, SWITCH_GPU_BACKING_WRITE, 0};
 	switch_gpu_backing_transaction transaction = {};
 	const auto conversion = token(81);
-	EXPECT_EQ(
-		switch_gpu_backing_begin_conversion(&use, 1, &lease, 1, &conversion, &transaction),
-		-22);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_begin_conversion(&use, 1, &lease.lease, 1, &conversion,
+						      &transaction),
+		  -22);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(allocation);
 }
 
@@ -924,7 +924,7 @@ TEST_F(Backing, PhysicalSnapshotCleansCpuContentAndExcludesWriters)
 {
 	auto *allocation = backing(2);
 	cache.clear();
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = token(99);
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0);
 	EXPECT_EQ(producer.engine, 0u);
@@ -932,11 +932,11 @@ TEST_F(Backing, PhysicalSnapshotCleansCpuContentAndExcludesWriters)
 	EXPECT_EQ(cache[0].invalidate, SWITCH_GPU_CACHE_CLEAN);
 	EXPECT_EQ(cache[0].bytes, 8192u);
 	EXPECT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(99)), -16);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	cache.clear();
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0);
 	EXPECT_TRUE(cache.empty());
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(allocation);
 }
 
@@ -946,14 +946,14 @@ TEST_F(Backing, PhysicalSnapshotRetainsPendingWriterWithoutCpuWait)
 	const auto writer = token(101, 22);
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, writer), 0);
 	cache.clear();
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0);
 	EXPECT_EQ(producer.value, writer.value);
 	EXPECT_EQ(producer.queue, writer.queue);
 	EXPECT_EQ(timelines[key(&writer)].completed, 0u);
 	EXPECT_TRUE(cache.empty());
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(allocation);
 }
 
@@ -961,14 +961,14 @@ TEST_F(Backing, PhysicalSnapshotRefusesCpuWritersAndFailedGpuWriters)
 {
 	auto *allocation = backing();
 	ASSERT_EQ(switch_gpu_backing_cpu_acquire(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	EXPECT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), -16);
-	EXPECT_EQ(lease, nullptr);
+	EXPECT_FALSE(lease);
 	ASSERT_EQ(switch_gpu_backing_cpu_release(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0);
 	EXPECT_EQ(producer.engine, 0u);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	const auto writer = token(102);
 	ASSERT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, writer), 0);
 	timelines[key(&writer)].error = -5;
@@ -976,7 +976,7 @@ TEST_F(Backing, PhysicalSnapshotRefusesCpuWritersAndFailedGpuWriters)
 	EXPECT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease),
 		  SWITCH_GPU_BACKING_WRITER_FAILED);
 	EXPECT_EQ(producer.engine, 0u);
-	EXPECT_EQ(lease, nullptr);
+	EXPECT_FALSE(lease);
 	switch_gpu_backing_release(allocation);
 }
 
@@ -984,7 +984,7 @@ TEST_F(Backing, PhysicalSnapshotWaitSleepsOnlyForCpuOwner)
 {
 	auto *allocation = backing();
 	ASSERT_EQ(switch_gpu_backing_cpu_acquire(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	auto acquire = std::async(std::launch::async, [&] {
 		return switch_gpu_backing_snapshot_read_wait(allocation, &producer, &lease);
@@ -994,7 +994,7 @@ TEST_F(Backing, PhysicalSnapshotWaitSleepsOnlyForCpuOwner)
 	ASSERT_EQ(acquire.get(), 0);
 	EXPECT_EQ(producer.engine, 0u);
 	EXPECT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(103)), -16);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(allocation);
 }
 
@@ -1312,12 +1312,12 @@ TEST_F(Backing, TheDisplaysProducerIsTheLastWriterAndFollowsEveryEarlierOne)
 	EXPECT_EQ(dependency.queue, first.queue);
 	EXPECT_EQ(dependency.value, first.value);
 	switch_gpu_backing_commit(&transaction);
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_backing_token producer = {};
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0);
 	EXPECT_EQ(producer.queue, last.queue);
 	EXPECT_EQ(producer.value, last.value);
-	ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(allocation);
 }
 
@@ -1363,4 +1363,143 @@ TEST_F(Backing, ParkableChecksExclusivityAndBusyState)
 	ASSERT_NE(surf, nullptr);
 	EXPECT_EQ(switch_gpu_backing_parkable(surf), -95);
 	switch_gpu_backing_release(surf);
+}
+
+// A display scanning one surface frame after frame snapshots its backing every frame: the snapshot takes the lease the
+// last one gave back, a refused snapshot keeps it, and the lease goes with the backing.
+TEST_F(Backing, ARepeatSnapshotTakesNoNewLeaseAndTheLeaseGoesWithItsBacking)
+{
+	struct Allocations {
+		~Allocations()
+		{
+			failAllocation() = false;
+		}
+	} allocations;
+
+	const long leasesBefore = ioLive<switch_gpu_cpu_lease>();
+	auto *allocation = backing();
+	switch_gpu_snapshot_lease lease = {};
+	switch_gpu_backing_token producer = {};
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
+	ASSERT_EQ(switch_gpu_backing_cpu_acquire(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
+	failAllocation() = true;
+	EXPECT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), -16);
+	failAllocation() = false;
+	ASSERT_EQ(switch_gpu_backing_cpu_release(allocation, 0, 4096, SWITCH_GPU_BACKING_WRITE), 0);
+	failAllocation() = true;
+	for (int frame = 0; frame < 3; ++frame) {
+		ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), 0)
+			<< "frame " << frame << " allocated its lease";
+		ASSERT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
+	}
+	failAllocation() = false;
+	switch_gpu_backing_release(allocation);
+	do {
+		retirement_scheduled = false;
+		switch_gpu_backing_retire();
+	} while (retirement_scheduled);
+	EXPECT_EQ(ioLive<switch_gpu_cpu_lease>(), leasesBefore) << "a lease outlived its backing";
+}
+
+// The display's own order: a warm slot snapshots its surface while it still holds the previous frame's lease, then
+// releases that one. Two leases are made once; after that they take turns.
+TEST_F(Backing, ASnapshotTakenWhileThePreviousFrameIsHeldMakesTwoLeasesOnly)
+{
+	struct Allocations {
+		~Allocations()
+		{
+			failAllocation() = false;
+		}
+	} allocations;
+
+	auto *allocation = backing();
+	switch_gpu_backing_token producer = {};
+	switch_gpu_snapshot_lease shown = {}, next = {};
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &shown), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &next), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&shown), 0);
+	shown = next;
+	failAllocation() = true;
+	for (int frame = 0; frame < 3; ++frame) {
+		ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &next), 0)
+			<< "frame " << frame << " allocated its lease";
+		ASSERT_EQ(switch_gpu_backing_snapshot_release(&shown), 0);
+		shown = next;
+	}
+	failAllocation() = false;
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&shown), 0);
+	switch_gpu_backing_release(allocation);
+}
+
+// A stale copy of a snapshot lease: its storage went back to the backing, and the next snapshot took it. Releasing the
+// copy finds another generation and releases nothing, and the real holder's release still works.
+TEST_F(Backing, AStaleSnapshotLeaseReleasesNothingWhenItsStorageServesAnotherHolder)
+{
+	auto *allocation = backing();
+	switch_gpu_backing_token producer = {};
+	switch_gpu_snapshot_lease first = {}, second = {};
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &first), 0);
+	const switch_gpu_snapshot_lease stale = first;
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&first), 0);
+	EXPECT_FALSE(first);
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &second), 0);
+	ASSERT_EQ(second.lease, stale.lease) << "the second snapshot did not reuse the storage";
+	switch_gpu_snapshot_lease copy = stale;
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&copy), -22);
+	EXPECT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(120)), -16)
+		<< "the stale release let a writer past the real holder's read";
+	switch_gpu_cpu_lease *raw = second.lease;
+	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&raw, 0), -22)
+		<< "a snapshot lease released without its generation";
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&second), 0);
+	EXPECT_EQ(publish(allocation, SWITCH_GPU_BACKING_WRITE, token(121)), 0);
+	switch_gpu_backing_release(allocation);
+}
+
+// Only snapshot storage is reused: a CPU lease's storage is freed at its release, as before, so a stale copy of one
+// can never name a live snapshot.
+TEST_F(Backing, ACpuLeasesStorageIsNeverGivenToTheNextSnapshot)
+{
+	struct Allocations {
+		~Allocations()
+		{
+			failAllocation() = false;
+		}
+	} allocations;
+
+	auto *allocation = backing();
+	switch_gpu_cpu_lease *owned = nullptr;
+	ASSERT_EQ(switch_gpu_backing_cpu_acquire_owned(
+			  allocation, 0, 4096,
+			  SWITCH_GPU_BACKING_READ | SWITCH_GPU_BACKING_CPU_NO_CACHE, &owned),
+		  0);
+	ASSERT_EQ(switch_gpu_backing_cpu_release_owned(&owned, 0), 0);
+	failAllocation() = true;
+	switch_gpu_backing_token producer = {};
+	switch_gpu_snapshot_lease lease = {};
+	EXPECT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &lease), -12);
+	failAllocation() = false;
+	switch_gpu_backing_release(allocation);
+}
+
+// A backing never issues one generation twice: not to two snapshots held at once, and not to storage freed and
+// allocated again at the same address (here a spare displaced by a second release and freed), which a stale copy of
+// the first holder's handle could otherwise match.
+TEST_F(Backing, NoTwoSnapshotLeasesOfABackingShareAGeneration)
+{
+	auto *allocation = backing();
+	switch_gpu_backing_token producer = {};
+	switch_gpu_snapshot_lease first = {}, second = {}, third = {};
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &first), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &second), 0);
+	EXPECT_NE(first.generation, second.generation) << "two snapshots held at once";
+	const uint64_t firstGeneration = first.generation, secondGeneration = second.generation;
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&first), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&second), 0);
+	ASSERT_EQ(switch_gpu_backing_snapshot_read(allocation, &producer, &third), 0);
+	EXPECT_NE(third.generation, firstGeneration);
+	EXPECT_NE(third.generation, secondGeneration);
+	ASSERT_EQ(switch_gpu_backing_snapshot_release(&third), 0);
+	switch_gpu_backing_release(allocation);
 }

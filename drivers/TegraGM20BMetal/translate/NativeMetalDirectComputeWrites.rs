@@ -99,19 +99,18 @@ impl NmbDirectKernelWrite {
             (self.sampler, self.sampler_state, self.has_sampler) = (sampler, state, true);
         }
     }
-}
 
-fn view_parts(view: &metal2vulkan::bind::ImageViewDesc) -> (u32, [u32; 4]) {
-    let components = if view.shader_swizzle {
-        view.components
-    } else {
-        TextureSwizzleChannels::DEFAULT.compose(view.components)
-    };
-    let c = avk::ComponentMapping::from(components);
-    (
-        avk::Format::from(view.format).as_raw() as u32,
-        [c.r, c.g, c.b, c.a].map(|s| s.as_raw() as u32),
-    )
+    fn take_view(&mut self, view: &metal2vulkan::bind::ImageViewDesc) {
+        let components = if view.shader_swizzle {
+            view.components
+        } else {
+            TextureSwizzleChannels::DEFAULT.compose(view.components)
+        };
+        let c = avk::ComponentMapping::from(components);
+        self.view_format = avk::Format::from(view.format).as_raw() as u32;
+        self.components = [c.r, c.g, c.b, c.a].map(|s| s.as_raw() as u32);
+        self.level = view.level.map_or(0, |level| level + 1);
+    }
 }
 
 /// Whether binding `(set, binding)` of `layout` is a two-plane texture's alpha plane
@@ -163,13 +162,14 @@ pub(crate) fn kernel_write(
         view_format: 0,
         components: [0; 4],
         plane: u32::from(alpha_plane(layout, w.set, w.binding)),
+        level: 0,
         sampler: 0,
         sampler_state: NmbDirectSamplerState::default(),
         has_sampler: false,
     };
     match &w.source {
         WriteSource::Texture { slot, view } => {
-            (out.view_format, out.components) = view_parts(view);
+            out.take_view(view);
             restore_view(ask, slot.index, &mut out);
         }
         WriteSource::TexelBuffer { slot, format, .. } => {
@@ -196,7 +196,7 @@ pub(crate) fn kernel_write(
         WriteSource::CombinedImageSampler { image, sampler } => {
             let format = match image {
                 ImageSource::Texture { slot, view } => {
-                    (out.view_format, out.components) = view_parts(view);
+                    out.take_view(view);
                     restore_view(ask, slot.index, &mut out);
                     Some(view.format)
                 }
@@ -232,10 +232,12 @@ mod tests {
                 view_type: 0,
                 format: 0,
                 compare: 0,
+                raw_unorm: 0,
             },
             view_format,
             components,
             plane: 0,
+            level: 0,
             sampler: 0,
             sampler_state: NmbDirectSamplerState::default(),
             has_sampler: false,
@@ -274,6 +276,7 @@ mod tests {
             samplers: std::ptr::null(),
             sampler_count: 0,
             region_mode: 0,
+            imageblock: [0; 2],
         };
         let mut bgra4 = kernel_write_stub(avk::Format::R4G4B4A4_UNORM_PACK16.as_raw() as u32, [6, 5, 4, 3]);
         restore_bgra4_view(&ask, 0, &mut bgra4);

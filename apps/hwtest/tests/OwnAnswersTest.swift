@@ -19,9 +19,7 @@ struct OwnAnswersTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         var metrics = Metrics()
         var wrong: [String] = []
@@ -80,7 +78,8 @@ struct OwnAnswersTest: HWTest {
         )
         metrics.set("core_image_rgb", pixel.prefix(3).map(String.init).joined(separator: ","))
         // inverted in Core Image's linear working space: 1 - linear(0.2, 0.4, 0.6), back to sRGB
-        if !zip(pixel.prefix(3), [251, 239, 215]).allSatisfy({ abs(Int($0) - $1) <= 2 }) { wrong.append("core_image") }
+        if !zip(pixel.prefix(3), [251, 239, 215])
+            .allSatisfy({ abs(Int($0) - $1) <= 2 }) { wrong.append("core_image") }
 
         let after = GM20BFacade.counters(of: gpu.device)
         let checks = FailedCounts.judgedFramework(before: before, after: after, own: gpu.paths, &metrics)

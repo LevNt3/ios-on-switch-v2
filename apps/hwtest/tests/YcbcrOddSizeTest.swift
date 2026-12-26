@@ -25,10 +25,7 @@ struct YcbcrOddSizeTest: HWTest {
     static let writable: [MTLTextureUsage] = [[.shaderRead, .renderTarget], [], [.shaderRead, .shaderWrite]]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         var made: [String] = [], unread: [String] = []
         var readable: [MTLTexture] = []
         for shape in Self.shapes {
@@ -38,10 +35,7 @@ struct YcbcrOddSizeTest: HWTest {
                 let format = MTLPixelFormat(rawValue: shape.format)
             else { throw TestFailure("no 16x8 surface for \(shape.format)") }
             for usage in Self.writable + [[.shaderRead]] {
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: format, width: shape.width, height: shape.height, mipmapped: false
-                )
-                descriptor.usage = usage
+                let descriptor = MTLTextureDescriptor.texture2D(format, shape.width, shape.height, usage: usage)
                 let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0)
                 let label = "\(shape.format)_\(shape.width)x\(shape.height)_u\(usage.rawValue)"
                 if usage == .shaderRead {
@@ -55,16 +49,10 @@ struct YcbcrOddSizeTest: HWTest {
         for texture in readable {
             let target = try gpu.texture(.rgba32Float, texture.width, texture.height)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 encoder.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentTexture(texture, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder)
                 encoder.endEncoding()
             }
         }

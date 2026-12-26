@@ -37,7 +37,12 @@ static_assert(sizeof(SwitchAdmaDescriptor) == 16, "ADMA2 64-bit addressing descr
 // for transfer complete, never for a descriptor.
 constexpr uint16_t kAdmaValid = 0x01, kAdmaEnd = 0x02, kAdmaTransfer = 0x20;
 constexpr uint32_t kAdmaMaxLength = 0xf000;
-constexpr uint64_t kAdmaLine = 64, kAdmaPage = 4096, kAdma4GiB = 1ULL << 32;
+#if defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+constexpr uint32_t kAdmaPageShift = 14u;
+#else
+constexpr uint32_t kAdmaPageShift = 12u;
+#endif
+constexpr uint64_t kAdmaLine = 64, kAdmaPage = 1ULL << kAdmaPageShift, kAdma4GiB = 1ULL << 32;
 
 // Why a request went through the bounce buffer instead (stats index; kAdmaOk is "ADMA2 is off").
 enum SwitchAdmaRefusal : uint8_t {
@@ -104,15 +109,17 @@ struct SwitchAdmaTable {
     }
 
     // Why [pa, pa + length) may not go straight to the card, or kAdmaOk; changes nothing.
-    template <typename PageOk> SwitchAdmaRefusal check(uint64_t pa, uint64_t length, PageOk pageOk) const
+    template <uint32_t PageShift = kAdmaPageShift, typename PageOk>
+    SwitchAdmaRefusal check(uint64_t pa, uint64_t length, PageOk pageOk) const
     {
+        constexpr uint64_t kPage = 1ULL << PageShift;
         if (!length)
             return kAdmaMissing;
         if ((pa | length) & (kAdmaLine - 1))
             return kAdmaAlign;
         if (pa >= limit || length > limit - pa)
             return kAdmaHigh;
-        for (uint64_t page = pa & ~(kAdmaPage - 1); page < pa + length; page += kAdmaPage) {
+        for (uint64_t page = pa & ~(kPage - 1); page < pa + length; page += kPage) {
             if (!pageOk(page))
                 return kAdmaMemory;
         }
@@ -165,9 +172,10 @@ struct SwitchAdmaTable {
     }
 
     // [pa, pa + length) as transfer descriptors, continuing the previous descriptor when the memory continues it.
-    template <typename PageOk> SwitchAdmaRefusal add(uint64_t pa, uint64_t length, PageOk pageOk)
+    template <uint32_t PageShift = kAdmaPageShift, typename PageOk>
+    SwitchAdmaRefusal add(uint64_t pa, uint64_t length, PageOk pageOk)
     {
-        if (const SwitchAdmaRefusal refusal = check(pa, length, pageOk))
+        if (const SwitchAdmaRefusal refusal = check<PageShift>(pa, length, pageOk))
             return refusal;
         return addCheckedInternal(pa, length, false);
     }
@@ -190,12 +198,44 @@ struct SwitchAdmaTable {
         return refusal;
     }
 
+    template <uint32_t PageShift, typename KindAt>
+    SwitchAdmaRefusal addClassifiedRuns(uint64_t pa, uint64_t end, KindAt kindAt, uint64_t *uncachedBits,
+                                        uint32_t uncachedWords)
+    {
+        constexpr uint64_t kPage = 1ULL << PageShift;
+        for (uint64_t cur = pa; cur < end;) {
+            const uint64_t curPage = cur & ~(kPage - 1);
+            const uint8_t runKind = kindAt(curPage);
+            uint64_t stop = curPage + kPage;
+            while (stop < end && kindAt(stop) == runKind)
+                stop += kPage;
+            if (stop > end)
+                stop = end;
+            const bool uncached = runKind == 2;
+            if (uncached)
+                sealed = count;
+            const uint32_t firstDesc = count;
+            const SwitchAdmaRefusal refusal = addCheckedInternal(cur, stop - cur, false);
+            if (uncached)
+                sealed = count;
+            if (refusal)
+                return refusal;
+            if (uncached) {
+                for (uint32_t d = firstDesc; d < count && (d >> 6) < uncachedWords; ++d)
+                    uncachedBits[d >> 6] |= 1ULL << (d & 63);
+            }
+            cur = stop;
+        }
+        return kAdmaOk;
+    }
+
     // Append [pa, pa + length) splitting on cacheable/uncached page boundaries so syncLines never re-queries pmap.
     // `pageKind(page)` returns 0=refused, 1=cacheable, 2=uncached.
-    template <typename PageKind>
+    template <uint32_t PageShift = kAdmaPageShift, typename PageKind>
     SwitchAdmaRefusal addClassified(uint64_t pa, uint64_t length, PageKind pageKind, uint64_t *uncachedBits,
                                     uint32_t uncachedWords, bool *hadUncached)
     {
+        constexpr uint64_t kPage = 1ULL << PageShift;
         if (!length)
             return kAdmaMissing;
         if ((pa | length) & (kAdmaLine - 1))
@@ -203,14 +243,14 @@ struct SwitchAdmaTable {
         if (pa >= limit || length > limit - pa)
             return kAdmaHigh;
         const uint64_t end = pa + length;
-        const uint64_t firstPage = pa & ~(kAdmaPage - 1);
-        const uint64_t numPages = ((end - 1) >> 12) - (firstPage >> 12) + 1;
+        const uint64_t firstPage = pa & ~(kPage - 1);
+        const uint64_t numPages = ((end - 1) >> PageShift) - (firstPage >> PageShift) + 1;
         constexpr uint32_t kKindCap = 260;
         uint8_t kinds[kKindCap];
         bool segUncached = false;
         const bool cachedKinds = numPages <= kKindCap;
         uint64_t idx = 0;
-        for (uint64_t page = firstPage; page < end; page += kAdmaPage, ++idx) {
+        for (uint64_t page = firstPage; page < end; page += kPage, ++idx) {
             const uint8_t kind = pageKind(page);
             if (!kind)
                 return kAdmaMemory;
@@ -223,68 +263,43 @@ struct SwitchAdmaTable {
             return addCheckedInternal(pa, length, false);
         *hadUncached = true;
         const auto kindAt = [&](uint64_t addr) -> uint8_t {
-            const uint64_t p = addr & ~(kAdmaPage - 1);
-            return cachedKinds ? kinds[(p - firstPage) >> 12] : pageKind(p);
+            const uint64_t p = addr & ~(kPage - 1);
+            return cachedKinds ? kinds[(p - firstPage) >> PageShift] : pageKind(p);
         };
-        for (uint64_t at = pa; at < end;) {
-            const uint64_t atPage = at & ~(kAdmaPage - 1);
-            const uint8_t runKind = kindAt(atPage);
-            uint64_t stop = atPage + kAdmaPage < end ? atPage + kAdmaPage : end;
-            while (stop < end && kindAt(stop) == runKind) {
-                const uint64_t next = stop + kAdmaPage;
-                stop = next < end ? next : end;
-            }
-            if (runKind == 2)
-                sealed = count;
-            const uint32_t firstDesc = count;
-            if (const SwitchAdmaRefusal refusal = addCheckedInternal(at, stop - at, false)) {
-                if (runKind == 2)
-                    sealed = count;
-                return refusal;
-            }
-            if (runKind == 2) {
-                sealed = count;
-                for (uint32_t d = firstDesc; d < count; ++d) {
-                    if ((d >> 6) < uncachedWords)
-                        uncachedBits[d >> 6] |= 1ULL << (d & 63);
-                }
-            }
-            at = stop;
-        }
-        return kAdmaOk;
+        return addClassifiedRuns<PageShift>(pa, end, kindAt, uncachedBits, uncachedWords);
     }
 
     // The first `length` bytes of `memory`, one physical segment at a time (getPhysicalSegment, CPU addresses).
-    template <typename Memory, typename PageOk>
-    SwitchAdmaRefusal addMemory(Memory *memory, uint64_t length, PageOk pageOk)
+    template <uint32_t PageShift = kAdmaPageShift, typename Memory, typename PageOk>
+    SwitchAdmaRefusal addMemory(Memory *memory, uint64_t length, PageOk pageOk, uint64_t baseOffset = 0)
     {
         for (uint64_t done = 0; done < length;) {
             IOByteCount segment = 0;
-            const uint64_t pa = memory->getPhysicalSegment(done, &segment, kIOMemoryMapperNone);
+            const uint64_t pa = memory->getPhysicalSegment(baseOffset + done, &segment, kIOMemoryMapperNone);
             if (!pa || !segment)
                 return kAdmaMissing;
             if (segment > length - done)
                 segment = length - done;
-            if (const SwitchAdmaRefusal refusal = add(pa, segment, pageOk))
+            if (const SwitchAdmaRefusal refusal = add<PageShift>(pa, segment, pageOk))
                 return refusal;
             done += segment;
         }
         return kAdmaOk;
     }
 
-    template <typename Memory, typename PageKind>
+    template <uint32_t PageShift = kAdmaPageShift, typename Memory, typename PageKind>
     SwitchAdmaRefusal addMemoryClassified(Memory *memory, uint64_t length, PageKind pageKind, uint64_t *uncachedBits,
-                                          uint32_t uncachedWords, bool *hadUncached)
+                                          uint32_t uncachedWords, bool *hadUncached, uint64_t baseOffset = 0)
     {
         for (uint64_t done = 0; done < length;) {
             IOByteCount segment = 0;
-            const uint64_t pa = memory->getPhysicalSegment(done, &segment, kIOMemoryMapperNone);
+            const uint64_t pa = memory->getPhysicalSegment(baseOffset + done, &segment, kIOMemoryMapperNone);
             if (!pa || !segment)
                 return kAdmaMissing;
             if (segment > length - done)
                 segment = length - done;
             if (const SwitchAdmaRefusal refusal =
-                    addClassified(pa, segment, pageKind, uncachedBits, uncachedWords, hadUncached))
+                    addClassified<PageShift>(pa, segment, pageKind, uncachedBits, uncachedWords, hadUncached))
                 return refusal;
             done += segment;
         }
@@ -433,44 +448,68 @@ inline bool switchAdmaTablesOverlap(const SwitchAdmaTable &a, const SwitchAdmaTa
     return false;
 }
 
-// r12-sdio: a read chain's table where each physical segment goes straight to the card when it may (check()) and only the
-// others go through the bounce buffer. Until r12-sdio one such segment sent the whole chain through the bounce buffer:
-// every byte copied, and the chain split into 256 KiB SDMA commands. A refused segment is placed in the bounce buffer at
-// its own offset in the chain (the chain is at most kBounceBytes), consecutive refused segments form one run there, and
-// the table points at that run where the segments would have been; the driver copies each recorded stage out to its
-// request after the command. A segment goes straight only when its offset in the chain is on a cache line too, so every
-// run starts and ends on one (the chain's start, the end of a straight segment, the start of the next one, or the chain's
-// end, a whole sector) and the whole table stays in whole lines. Writes do not use this: a write chain with a refused
-// segment still goes through the bounce buffer whole, the path every write took before r10-adma2.
+// Per-segment staging for read and write chains: segments that pass check() go straight to the card, and only refused
+// segments are packed sequentially into the bounce buffer (up to `bounceLimit`). A segment goes straight only when its
+// chain offset is cache-line aligned, so every closed run in the bounce buffer starts and ends on a 64-byte line.
+// For reads, the driver copies recorded stages out after invalidation; for writes, it copies them in before cleaning.
 template <typename Memory> struct SwitchAdmaStaging {
     struct Stage {
         Memory *memory;
         uint64_t offset;  // in the memory
-        uint32_t at;      // in the chain, so also in the bounce buffer
+        uint32_t at;      // in the bounce buffer
         uint32_t length;
     };
 
     static constexpr uint64_t kNoRun = ~0ULL;
     SwitchAdmaTable *table;
-    uint64_t bouncePA;  // physically contiguous, cacheable RAM below 4 GiB, as long as the longest chain
+    uint64_t bouncePA;     // physically contiguous, cacheable RAM below 4 GiB
+    uint64_t bounceLimit;  // bounce buffer size in bytes
     Stage *stages;
     uint32_t capacity, count;
-    uint64_t at, run, staged;  // the chain offset reached, where the open run began (or kNoRun), bytes staged
+    uint64_t at;         // chain byte offset
+    uint64_t run;        // open run chain start, or kNoRun
+    uint64_t runBounce;  // open run bounce offset
+    uint64_t staged;     // total staged bytes packed into bounce
     uint32_t refused[kAdmaRefusals];
 
-    void reset(SwitchAdmaTable *t, uint64_t bounce, Stage *s, uint32_t n)
+    void reset(SwitchAdmaTable *t, uint64_t bounce, Stage *s, uint32_t n, uint64_t bounceBytes = UINT32_MAX)
     {
         table = t;
         bouncePA = bounce;
+        bounceLimit = bounceBytes;
         stages = s;
         capacity = n;
         count = 0;
         at = 0;
         run = kNoRun;
+        runBounce = 0;
         staged = 0;
         for (uint32_t &r : refused)
             r = 0;
         table->reset();
+    }
+
+    SwitchAdmaRefusal stageSegment(Memory *memory, uint64_t done, uint64_t segment, SwitchAdmaRefusal why)
+    {
+        if (segment > bounceLimit || staged > bounceLimit - segment)
+            return kAdmaFull;
+        if (run == kNoRun) {
+            run = at;
+            runBounce = staged;
+        }
+        Stage *last = count ? &stages[count - 1] : nullptr;
+        if (last && last->memory == memory && last->offset + last->length == done &&
+            last->at + last->length == staged) {
+            last->length += static_cast<uint32_t>(segment);
+        } else {
+            if (count == capacity)
+                return kAdmaFull;
+            // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): staging is on only once its stages are allocated
+            stages[count++] = {memory, done, static_cast<uint32_t>(staged), static_cast<uint32_t>(segment)};
+        }
+        ++refused[why];
+        staged += segment;
+        return kAdmaOk;
     }
 
     // The open run's descriptor (it precedes whatever comes next).
@@ -478,23 +517,25 @@ template <typename Memory> struct SwitchAdmaStaging {
     {
         if (run == kNoRun)
             return kAdmaOk;
-        const SwitchAdmaRefusal refusal = table->addSealed(bouncePA + run, at - run);
+        const SwitchAdmaRefusal refusal = table->addSealed(bouncePA + runBounce, at - run);
         run = kNoRun;
         return refusal;
     }
 
     // The first `length` bytes of `memory` as the chain's next bytes. kAdmaOk, or kAdmaFull / kAdmaMissing when the chain
     // cannot be built this way at all (then it goes through the bounce buffer whole).
-    template <typename PageOk> SwitchAdmaRefusal addMemory(Memory *memory, uint64_t length, PageOk pageOk)
+    template <uint32_t PageShift = kAdmaPageShift, typename PageOk>
+    SwitchAdmaRefusal addMemory(Memory *memory, uint64_t length, PageOk pageOk, uint64_t baseOffset = 0)
     {
         for (uint64_t done = 0; done < length;) {
             IOByteCount segment = 0;
-            const uint64_t pa = memory->getPhysicalSegment(done, &segment, kIOMemoryMapperNone);
+            const uint64_t pa = memory->getPhysicalSegment(baseOffset + done, &segment, kIOMemoryMapperNone);
             if (!pa || !segment)
                 return kAdmaMissing;
             if (segment > length - done)
                 segment = length - done;
-            const SwitchAdmaRefusal why = (at & (kAdmaLine - 1)) ? kAdmaAlign : table->check(pa, segment, pageOk);
+            const SwitchAdmaRefusal why =
+                (at & (kAdmaLine - 1)) ? kAdmaAlign : table->template check<PageShift>(pa, segment, pageOk);
             if (why == kAdmaMissing)
                 return why;
             if (!why) {
@@ -502,21 +543,8 @@ template <typename Memory> struct SwitchAdmaStaging {
                     return refusal;
                 if (const SwitchAdmaRefusal refusal = table->addChecked(pa, segment))
                     return refusal;
-            } else {
-                if (run == kNoRun)
-                    run = at;
-                Stage *last = count ? &stages[count - 1] : nullptr;
-                if (last && last->memory == memory && last->offset + last->length == done &&
-                    last->at + last->length == at) {
-                    last->length += static_cast<uint32_t>(segment);
-                } else {
-                    if (count == capacity)
-                        return kAdmaFull;
-                    // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): staging is on only once its stages are allocated
-                    stages[count++] = {memory, done, static_cast<uint32_t>(at), static_cast<uint32_t>(segment)};
-                }
-                ++refused[why];
-                staged += segment;
+            } else if (const SwitchAdmaRefusal refusal = stageSegment(memory, baseOffset + done, segment, why)) {
+                return refusal;
             }
             at += segment;
             done += segment;
@@ -524,100 +552,65 @@ template <typename Memory> struct SwitchAdmaStaging {
         return kAdmaOk;
     }
 
-    template <typename PageKind>
-    SwitchAdmaRefusal addMemoryClassified(Memory *memory, uint64_t length, PageKind pageKind, uint64_t *uncachedBits,
-                                          uint32_t uncachedWords, bool *hadUncached)
+    struct UncachedOut {
+        uint64_t *bits;
+        uint32_t words;
+        bool *had;
+    };
+
+    template <uint32_t PageShift, typename PageKind>
+    SwitchAdmaRefusal addSegmentClassified(Memory *memory, uint64_t done, uint64_t pa, uint64_t segment,
+                                           PageKind pageKind, UncachedOut uncached)
     {
+        constexpr uint64_t kPage = 1ULL << PageShift;
+        if ((at | pa | segment) & (kAdmaLine - 1))
+            return stageSegment(memory, done, segment, kAdmaAlign);
+        if (pa >= table->limit || segment > table->limit - pa)
+            return stageSegment(memory, done, segment, kAdmaHigh);
+        const uint64_t end = pa + segment;
+        const uint64_t firstPage = pa & ~(kPage - 1);
+        const uint64_t numPages = ((end - 1) >> PageShift) - (firstPage >> PageShift) + 1;
+        constexpr uint32_t kKindCap = 260;
+        uint8_t kinds[kKindCap];
+        bool segUncached = false;
+        const bool cachedKinds = numPages <= kKindCap;
+        uint64_t idx = 0;
+        for (uint64_t page = firstPage; page < end; page += kPage, ++idx) {
+            const uint8_t kind = pageKind(page);
+            if (!kind)
+                return stageSegment(memory, done, segment, kAdmaMemory);
+            if (kind == 2)
+                segUncached = true;
+            if (cachedKinds)
+                kinds[idx] = kind;
+        }
+        if (const SwitchAdmaRefusal closed = closeRun())
+            return closed;
+        if (!segUncached)
+            return table->addChecked(pa, segment);
+        *uncached.had = true;
+        const auto kindAt = [&](uint64_t addr) -> uint8_t {
+            const uint64_t p = addr & ~(kPage - 1);
+            return cachedKinds ? kinds[(p - firstPage) >> PageShift] : pageKind(p);
+        };
+        return table->template addClassifiedRuns<PageShift>(pa, end, kindAt, uncached.bits, uncached.words);
+    }
+
+    template <uint32_t PageShift = kAdmaPageShift, typename PageKind>
+    SwitchAdmaRefusal addMemoryClassified(Memory *memory, uint64_t length, PageKind pageKind, uint64_t *uncachedBits,
+                                          uint32_t uncachedWords, bool *hadUncached, uint64_t baseOffset = 0)
+    {
+        const UncachedOut uncached = {uncachedBits, uncachedWords, hadUncached};
         for (uint64_t done = 0; done < length;) {
             IOByteCount segment = 0;
-            const uint64_t pa = memory->getPhysicalSegment(done, &segment, kIOMemoryMapperNone);
+            const uint64_t pa = memory->getPhysicalSegment(baseOffset + done, &segment, kIOMemoryMapperNone);
             if (!pa || !segment)
                 return kAdmaMissing;
             if (segment > length - done)
                 segment = length - done;
-            SwitchAdmaRefusal why = kAdmaOk;
-            if (at & (kAdmaLine - 1)) {
-                why = kAdmaAlign;
-            } else if ((pa | segment) & (kAdmaLine - 1)) {
-                why = kAdmaAlign;
-            } else if (pa >= table->limit || segment > table->limit - pa) {
-                why = kAdmaHigh;
-            } else {
-                const uint64_t end = pa + segment;
-                const uint64_t firstPage = pa & ~(kAdmaPage - 1);
-                const uint64_t numPages = ((end - 1) >> 12) - (firstPage >> 12) + 1;
-                constexpr uint32_t kKindCap = 260;
-                uint8_t kinds[kKindCap];
-                bool segUncached = false;
-                const bool cachedKinds = numPages <= kKindCap;
-                uint64_t idx = 0;
-                for (uint64_t page = firstPage; page < end; page += kAdmaPage, ++idx) {
-                    const uint8_t kind = pageKind(page);
-                    if (!kind) {
-                        why = kAdmaMemory;
-                        break;
-                    }
-                    if (kind == 2)
-                        segUncached = true;
-                    if (cachedKinds)
-                        kinds[idx] = kind;
-                }
-                if (!why) {
-                    if (const SwitchAdmaRefusal closed = closeRun())
-                        return closed;
-                    if (!segUncached) {
-                        if (const SwitchAdmaRefusal refusal = table->addChecked(pa, segment))
-                            return refusal;
-                    } else {
-                        *hadUncached = true;
-                        const auto kindAt = [&](uint64_t addr) -> uint8_t {
-                            const uint64_t p = addr & ~(kAdmaPage - 1);
-                            return cachedKinds ? kinds[(p - firstPage) >> 12] : pageKind(p);
-                        };
-                        for (uint64_t cur = pa; cur < end;) {
-                            const uint64_t curPage = cur & ~(kAdmaPage - 1);
-                            const uint8_t runKind = kindAt(curPage);
-                            uint64_t stop = curPage + kAdmaPage < end ? curPage + kAdmaPage : end;
-                            while (stop < end && kindAt(stop) == runKind) {
-                                const uint64_t next = stop + kAdmaPage;
-                                stop = next < end ? next : end;
-                            }
-                            if (runKind == 2)
-                                table->sealed = table->count;
-                            const uint32_t firstDesc = table->count;
-                            if (const SwitchAdmaRefusal refusal = table->addChecked(cur, stop - cur)) {
-                                if (runKind == 2)
-                                    table->sealed = table->count;
-                                return refusal;
-                            }
-                            if (runKind == 2) {
-                                table->sealed = table->count;
-                                for (uint32_t d = firstDesc; d < table->count; ++d) {
-                                    if ((d >> 6) < uncachedWords)
-                                        uncachedBits[d >> 6] |= 1ULL << (d & 63);
-                                }
-                            }
-                            cur = stop;
-                        }
-                    }
-                }
-            }
-            if (why) {
-                if (run == kNoRun)
-                    run = at;
-                Stage *last = count ? &stages[count - 1] : nullptr;
-                if (last && last->memory == memory && last->offset + last->length == done &&
-                    last->at + last->length == at) {
-                    last->length += static_cast<uint32_t>(segment);
-                } else {
-                    if (count == capacity)
-                        return kAdmaFull;
-                    // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): staging is on only once its stages are allocated
-                    stages[count++] = {memory, done, static_cast<uint32_t>(at), static_cast<uint32_t>(segment)};
-                }
-                ++refused[why];
-                staged += segment;
-            }
+            if (const SwitchAdmaRefusal refusal =
+                    addSegmentClassified<PageShift>(memory, baseOffset + done, pa, segment, pageKind, uncached))
+                return refusal;
             at += segment;
             done += segment;
         }

@@ -18,6 +18,8 @@ namespace {
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr const char *k10063 = "../xnu-10063.141.1/bsd/kern/kern_memorystatus.c";
 constexpr const char *k12377 = "../xnu-12377.121.6/bsd/kern/kern_memorystatus.c";
+constexpr const char *kNotify10063 = "../xnu-10063.141.1/bsd/kern/kern_memorystatus_notify.c";
+constexpr const char *kNotify12377 = "../xnu-12377.121.6/bsd/kern/kern_memorystatus_notify.c";
 }  // namespace
 
 TEST(XnuMemstatWarn, ADaemonThatStaysHighIsWarnedOnceNotPerTransaction)
@@ -54,6 +56,32 @@ TEST(XnuMemstatWarn, TheInactiveLimitAppliedRearmsIt)
     EXPECT_TRUE(switch_memstat_inactive_warn(13 * kMiB, 15 * kMiB, &warned));
 }
 
+TEST(XnuMemstatWarn, BelowLimitOrSoftLimitUsesProcLimitOnlyWithoutFrameworkPressureBlast)
+{
+    uint64_t warned = 0;
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(13 * kMiB, 15 * kMiB, true, &warned), SWITCH_MEMSTAT_WARN_PROC_LIMIT);
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(14 * kMiB, 15 * kMiB, true, &warned), SWITCH_MEMSTAT_WARN_PROC_LIMIT);
+
+    uint64_t soft_warned = 0;
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(13 * kMiB, 15 * kMiB, false, &soft_warned),
+              SWITCH_MEMSTAT_WARN_PROC_LIMIT);
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(16 * kMiB, 15 * kMiB, false, &soft_warned),
+              SWITCH_MEMSTAT_WARN_PROC_LIMIT);
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(16 * kMiB + 4096, 15 * kMiB, false, &soft_warned),
+              SWITCH_MEMSTAT_WARN_NONE);
+}
+
+TEST(XnuMemstatWarn, CrossingFatalInactiveLimitEscalatesImmediatelyOnceThenThrottles)
+{
+    uint64_t warned = 0;
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(14 * kMiB + 700 * 1024, 15 * kMiB, true, &warned),
+              SWITCH_MEMSTAT_WARN_PROC_LIMIT);
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(15 * kMiB, 15 * kMiB, true, &warned), SWITCH_MEMSTAT_WARN_PRESSURE);
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(15 * kMiB + 256 * 1024, 15 * kMiB, true, &warned),
+              SWITCH_MEMSTAT_WARN_NONE);
+    EXPECT_EQ(switch_memstat_inactive_warn_kind(16 * kMiB, 15 * kMiB, true, &warned), SWITCH_MEMSTAT_WARN_PRESSURE);
+}
+
 // Both trees warn through it at the clean transition, with the mark on the proc, and clear the mark where they apply the
 // inactive limit; 10063 warns only while the process ages (its equivalent of 12377's memstat_proc_is_active_locked)
 TEST(XnuMemstatWarnSource, BothTreesWarnThroughItAndClearItAtTheInactiveLimit)
@@ -61,8 +89,17 @@ TEST(XnuMemstatWarnSource, BothTreesWarnThroughItAndClearItAtTheInactiveLimit)
     for (const char *path : {k10063, k12377}) {
         const CodeText code(SourceText(path));
         EXPECT_TRUE(code.has("#include <switch/memstat_warn.h>")) << path;
-        EXPECT_TRUE(code.has("switch_memstat_inactive_warn(footprint, limit, &p->p_memstat_inactive_warned)")) << path;
+        EXPECT_TRUE(code.has("switch_memstat_inactive_warn_kind(footprint, limit, is_fatal, "
+                             "&p->p_memstat_inactive_warned)"))
+            << path;
+        EXPECT_TRUE(code.has("switch_memorystatus_warn_proc_limit_ref(p)")) << path;
         EXPECT_FALSE(code.has("footprint >= limit / 100 * MEMSTAT_INACTIVE_WARNING_LEVEL")) << path;
+    }
+    for (const char *path : {kNotify10063, kNotify12377}) {
+        const std::string body = Body(SourceText(path), "switch_memorystatus_warn_proc_limit_ref(const proc_t p)");
+        EXPECT_THAT(body, HasSubstr("NOTE_MEMORYSTATUS_PROC_LIMIT_WARN")) << path;
+        EXPECT_EQ(body.find("NOTE_MEMORYSTATUS_PRESSURE_CRITICAL"), std::string::npos) << path;
+        EXPECT_EQ(body.find("NOTE_MEMORYSTATUS_PRESSURE_WARN"), std::string::npos) << path;
     }
     EXPECT_TRUE(Body(SourceText(k12377), "memstat_update_memlimit_locked(proc_t p, bool use_active)")
                     .find("p->p_memstat_inactive_warned = 0;") != std::string::npos);
@@ -77,4 +114,17 @@ TEST(XnuMemstatWarnSource, BothTreesWarnThroughItAndClearItAtTheInactiveLimit)
     for (const char *path :
          {"../xnu-10063.141.1/bsd/sys/proc_internal.h", "../xnu-12377.121.6/bsd/sys/proc_internal.h"})
         EXPECT_THAT(SourceText(path), HasSubstr("p_memstat_inactive_warned;")) << path;
+    const std::string queueWarnBody =
+        Body(SourceText(k12377),
+             "_switch_memstat_queue_idle_warn_locked(proc_t p, struct switch_idle_demotion_warns *warns)");
+    EXPECT_THAT(queueWarnBody, HasSubstr("switch_memstat_inactive_warn_kind(footprint, limit, is_fatal, "
+                                         "&p->p_memstat_inactive_warned)"));
+    const std::string demoteBody =
+        Body(SourceText(k12377), "_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band, struct "
+                                 "switch_idle_demotion_warns *warns)");
+    EXPECT_THAT(demoteBody, HasSubstr("_switch_memstat_queue_idle_warn_locked(p, warns);"));
+    const std::string performBody =
+        Body(SourceText(k12377), "memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)\n{");
+    EXPECT_THAT(performBody, HasSubstr("memorystatus_warn_process_ref("));
+    EXPECT_THAT(performBody, HasSubstr("switch_memorystatus_warn_proc_limit_ref("));
 }

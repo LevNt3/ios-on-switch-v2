@@ -1,10 +1,12 @@
 import plistlib
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-from bootstrap.signing import sign_bundle
+from bootstrap.signing import check_signature, sign, sign_bundle, sign_file
+from tools.common import macho
 
 
 class SigningTests(unittest.TestCase):
@@ -54,6 +56,37 @@ class SigningTests(unittest.TestCase):
                     )
                     self.assertNotEqual(result.returncode, 0)
                     target.write_bytes(original)
+
+    def test_entitlements_for_a_member_that_is_not_an_image_fail(self):
+        member = tarfile.TarInfo('var/jb/usr/sbin/sshd')
+        with tempfile.TemporaryDirectory() as temporary, self.assertRaisesRegex(ValueError, 'var/jb/usr/sbin/sshd'):
+            sign(
+                {member.name: (member, b'#!/bin/sh\n')}, Path(temporary), {member.name: {'platform-application': True}}
+            )
+
+    def test_platform_application_requirement_rejects_missing_or_false_entitlement(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            binary = work / 'tool'
+            subprocess.run(
+                ['/usr/bin/xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64', '-x', 'c', '-', '-o', str(binary)],
+                input=b'int main(void) { return 0; }\n',
+                capture_output=True,
+                check=True,
+            )
+            entitlements = work / 'entitlements.plist'
+            for values in ({'com.apple.private.security.no-container': True}, {'platform-application': False}):
+                entitlements.write_bytes(plistlib.dumps(values))
+                sign_file(binary, entitlements=entitlements)
+                data = binary.read_bytes()
+                image = macho.macho(data)
+                check_signature(data, image)
+                with self.assertRaisesRegex(ValueError, 'platform-application'):
+                    check_signature(data, image, require_platform_application=True)
+            entitlements.write_bytes(plistlib.dumps({'platform-application': True}))
+            sign_file(binary, entitlements=entitlements)
+            data = binary.read_bytes()
+            check_signature(data, macho.macho(data), require_platform_application=True)
 
 
 if __name__ == '__main__':

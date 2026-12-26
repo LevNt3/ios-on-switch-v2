@@ -12,7 +12,7 @@ namespace {
 constexpr uint64_t kUs = 1;
 constexpr uint64_t kMs = 1000 * kUs;
 constexpr uint64_t kStep = 100 * kUs;
-constexpr uint64_t kFrameHold = 100 * kMs;  // SwitchEMC.cpp frame_ticks
+constexpr uint64_t kFrameHold = 400 * kMs;  // SWITCH_EMC_FRAME_HOLD_MS
 constexpr uint64_t kHintHold = 500 * kMs;   // SWITCH_EMC_HINT_HOLD_US
 constexpr uint64_t kBusyFloor = 700 * kUs;  // SWITCH_EMC_BUSY_FLOOR_US
 constexpr uint64_t kTick = 8 * kMs;         // the CPU governor's window
@@ -153,14 +153,17 @@ TEST(SwitchEMCHold, TheRetickEndsAHoldWhoseDeadlinesPassed)
 TEST(SwitchEMCHold, AnEndTheLoopFindsWasNotOneIsReportedAgain)
 {
     switch_emc_hold hold = {kFrameHold, kBusyFloor, 0, 0, 0, 0};
+    const uint64_t end1 = 1000 * kMs + kFrameHold;
     ASSERT_TRUE(switch_emc_hold_program(&hold, 1000 * kMs, 0, 1000 * kMs, true));
-    EXPECT_TRUE(switch_emc_hold_tick(&hold, 1104 * kMs, 0, 0, 1000 * kMs, true));
-    EXPECT_FALSE(switch_emc_hold_tick(&hold, 1112 * kMs, 0, 0, 1000 * kMs, true)) << "one wake per end";
-    EXPECT_TRUE(switch_emc_hold_program(&hold, 1105 * kMs, 0, 1101 * kMs, true));
-    EXPECT_FALSE(switch_emc_hold_tick(&hold, 1112 * kMs, 0, 0, 1101 * kMs, true));
-    EXPECT_TRUE(switch_emc_hold_tick(&hold, 1208 * kMs, 0, 0, 1101 * kMs, true));
-    EXPECT_FALSE(switch_emc_hold_program(&hold, 1209 * kMs, 0, 1101 * kMs, true));
-    EXPECT_FALSE(switch_emc_hold_tick(&hold, 1216 * kMs, 0, 0, 1101 * kMs, true));
+    EXPECT_TRUE(switch_emc_hold_tick(&hold, end1 + 4 * kMs, 0, 0, 1000 * kMs, true));
+    EXPECT_FALSE(switch_emc_hold_tick(&hold, end1 + 12 * kMs, 0, 0, 1000 * kMs, true)) << "one wake per end";
+    const uint64_t frame2 = end1 + 1 * kMs;
+    EXPECT_TRUE(switch_emc_hold_program(&hold, end1 + 5 * kMs, 0, frame2, true));
+    EXPECT_FALSE(switch_emc_hold_tick(&hold, end1 + 12 * kMs, 0, 0, frame2, true));
+    const uint64_t end2 = frame2 + kFrameHold;
+    EXPECT_TRUE(switch_emc_hold_tick(&hold, end2 + 7 * kMs, 0, 0, frame2, true));
+    EXPECT_FALSE(switch_emc_hold_program(&hold, end2 + 8 * kMs, 0, frame2, true));
+    EXPECT_FALSE(switch_emc_hold_tick(&hold, end2 + 15 * kMs, 0, 0, frame2, true));
 }
 
 // An app's launch as boot 2 measured it: CPUs busy, nothing drawn, no hint after the first half second. The first

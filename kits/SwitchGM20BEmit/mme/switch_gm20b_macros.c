@@ -265,15 +265,30 @@ static void build_amplify(struct mme_builder *b, bool indexed)
         {
             mme_if(b, ine, amplifications, mme_zero())
             {
-                mme_while(b, ine, amplifications, mme_zero())
+                struct mme_value mode = mme_state(b, AMP_SCRATCH(BARRIER));
+                mme_if(b, ieq, mode, mme_imm(SWITCH_GM20B_AMP_MODE_INSTANCED))
                 {
-                    struct mme_value a = mme_state(b, AMP_SCRATCH(COUNT));
-                    mme_sub_to(b, a, a, amplifications);
-                    amplification_words(b, a);
-                    mme_free_reg(b, a);
+                    mme_free_reg(b, mode);
+                    mme_if(b, ieq, amplifications, mme_imm(2))
+                    {
+                        mme_add_to(b, instances, instances, instances);
+                    }
                     nvk_mme_build_draw_loop(b, instances, first, count,
                                             indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START);
-                    mme_sub_to(b, amplifications, amplifications, mme_imm(1));
+                    mme_mov_to(b, amplifications, mme_zero());
+                }
+                mme_if(b, ine, amplifications, mme_zero())
+                {
+                    mme_while(b, ine, amplifications, mme_zero())
+                    {
+                        struct mme_value a = mme_state(b, AMP_SCRATCH(COUNT));
+                        mme_sub_to(b, a, a, amplifications);
+                        amplification_words(b, a);
+                        mme_free_reg(b, a);
+                        nvk_mme_build_draw_loop(b, instances, first, count,
+                                                indexed ? NVB197_SET_INDEX_BUFFER_F : NVB197_SET_VERTEX_ARRAY_START);
+                        mme_sub_to(b, amplifications, amplifications, mme_imm(1));
+                    }
                 }
                 word = mme_state(b, AMP_SCRATCH(LAYER));
                 mme_if(b, ieq, word, mme_imm(SWITCH_GM20B_AMP_LAYER_RT))
@@ -448,7 +463,7 @@ static const uint32_t vcm_clip[] = {0x3180d1e9, 0x1000cb99, 0x3100d1e9, 0x1000cb
 static const uint32_t vcm_scale[] = {
     0x3080a1a9, 0x3080af99, 0x0080af99, 0xb16891f1, 0x000009a6, 0x3100d1ee, 0x0000c986, 0x10009b86, 0x1000bb81,
 };
-static const uint32_t vcm_tail[] = {0x305811b1, 0x000d5f81, 0x305811b1, 0x128e6f81, 0x000091a9};
+static const uint32_t vcm_tail[] = {0x305811b1, 0x000d5f81, 0x128b7d81, 0x000091a9};
 
 #define VCM_GUARD       0x068e /* half 1.0e-4: QuartzCore's max(Da, e) */
 #define HALF_MINUS_HALF 0xb800
@@ -603,19 +618,23 @@ static void build_icb_draw(struct mme_builder *b, bool indexed)
     mme_and_to(b, instances, instances, inside);
     mme_free_reg(b, inside);
     /* an execute of a state that fetches a colour it writes through the texture unit (FETCH_ICB): a primitive at a time */
-    struct mme_value ordered = mme_state(b, FETCH_SCRATCH(ICB));
-    mme_if(b, ine, ordered, mme_zero())
+    struct mme_value mode = mme_state(b, FETCH_SCRATCH(ICB));
+    mme_if(b, ieq, mode, mme_imm(SWITCH_GM20B_FETCH_ICB_ORDERED))
     {
-        mme_free_reg(b, ordered);
+        mme_free_reg(b, mode);
         build_fetch_body(b, indexed, count, instances, true);
     }
     /* the fetch body's registers are free after it as it is built, but hold the arguments where it did not run */
     mme_realloc_reg(b, count);
     mme_realloc_reg(b, instances);
-    ordered = mme_state(b, FETCH_SCRATCH(ICB));
-    mme_if(b, ieq, ordered, mme_zero())
+    mode = mme_state(b, FETCH_SCRATCH(ICB));
+    mme_if(b, ine, mode, mme_imm(SWITCH_GM20B_FETCH_ICB_ORDERED))
     {
-        mme_free_reg(b, ordered);
+        mme_if(b, ieq, mode, mme_imm(SWITCH_GM20B_FETCH_ICB_AMP_INSTANCED))
+        {
+            mme_add_to(b, instances, instances, instances);
+        }
+        mme_free_reg(b, mode);
         build_indirect_body(b, indexed, count, instances);
     }
 }
@@ -992,6 +1011,125 @@ static void build_band_draw(struct mme_builder *b, bool unused)
     mme_free_reg(b, bands);
 }
 
+static void build_bind_set0(struct mme_builder *b, bool unused)
+{
+    (void)unused;
+    struct mme_value lo = mme_load(b);
+    struct mme_value hi = mme_load(b);
+    struct mme_value packed = mme_load(b);
+    struct mme_value bytes = mme_merge(b, mme_zero(), packed, 8, SWITCH_GM20B_BIND_BLOCKS_BITS, 0);
+
+    mme_mthd(b, NVB197_LOAD_CONSTANT_BUFFER_OFFSET);
+    mme_emit(b, mme_imm(0x38));
+    mme_mthd(b, NVB197_LOAD_CONSTANT_BUFFER(0));
+    mme_emit(b, lo);
+    mme_emit(b, hi);
+    mme_emit(b, bytes);
+    mme_emit(b, mme_zero());
+
+    struct mme_value slots =
+        mme_merge(b, mme_zero(), packed, 0, 4 * SWITCH_GM20B_BIND_SLOT_BITS, SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT);
+    mme_if(b, ine, slots, mme_zero())
+    {
+        static const uint16_t bind_mthd[4] = {
+            NVB197_BIND_GROUP_CONSTANT_BUFFER(0),
+            NVB197_BIND_GROUP_CONSTANT_BUFFER(4),
+            NVB197_BIND_GROUP_CONSTANT_BUFFER(1),
+            NVB197_BIND_GROUP_CONSTANT_BUFFER(2),
+        };
+        mme_mthd(b, NVB197_SET_CONSTANT_BUFFER_SELECTOR_A);
+        mme_emit(b, bytes);
+        mme_emit(b, hi);
+        mme_emit(b, lo);
+
+        struct mme_value s = mme_alloc_reg(b);
+        for (uint32_t k = 0; k < 4; k++) {
+            mme_merge_to(b, s, mme_zero(), packed, 4, SWITCH_GM20B_BIND_SLOT_BITS,
+                         SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT + k * SWITCH_GM20B_BIND_SLOT_BITS);
+            mme_if(b, ine, s, mme_zero())
+            {
+                mme_or_to(b, s, s, mme_imm(1));
+                mme_mthd(b, bind_mthd[k]);
+                mme_emit(b, s);
+            }
+        }
+        mme_free_reg(b, s);
+    }
+    mme_free_reg(b, slots);
+    mme_free_reg(b, bytes);
+    mme_free_reg(b, hi);
+    mme_free_reg(b, lo);
+
+    struct mme_value reselect = mme_merge(b, mme_zero(), packed, 0, 1, SWITCH_GM20B_BIND_SET0_RESELECT_BIT);
+    mme_free_reg(b, packed);
+    mme_if(b, ine, reselect, mme_zero())
+    {
+        select_scratch_cbuf(b, SWITCH_GM20B_SCRATCH_ROOT_HI, mme_imm(SWITCH_GM20B_ICB_ROOT_BYTES));
+    }
+    mme_free_reg(b, reselect);
+}
+
+static void build_bind_cbuf(struct mme_builder *b, bool unused)
+{
+    (void)unused;
+    struct mme_value lo = mme_load(b);
+    struct mme_value hi = mme_load(b);
+    struct mme_value packed = mme_load(b);
+    struct mme_value bytes = mme_merge(b, mme_zero(), packed, 8, SWITCH_GM20B_BIND_BLOCKS_BITS, 0);
+    struct mme_value bind_val =
+        mme_merge(b, mme_zero(), packed, 4, SWITCH_GM20B_BIND_SLOT_BITS, SWITCH_GM20B_BIND_CBUF_SLOT_SHIFT);
+
+    mme_if(b, ine, bytes, mme_zero())
+    {
+        mme_mthd(b, NVB197_SET_CONSTANT_BUFFER_SELECTOR_A);
+        mme_emit(b, bytes);
+        mme_emit(b, hi);
+        mme_emit(b, lo);
+        mme_or_to(b, bind_val, bind_val, mme_imm(1));
+    }
+    mme_free_reg(b, bytes);
+    mme_free_reg(b, hi);
+    mme_free_reg(b, lo);
+
+    struct mme_value group =
+        mme_merge(b, mme_zero(), packed, 0, SWITCH_GM20B_BIND_CBUF_GROUP_BITS, SWITCH_GM20B_BIND_CBUF_GROUP_SHIFT);
+    mme_if(b, ieq, group, mme_imm(0))
+    {
+        mme_mthd(b, NVB197_BIND_GROUP_CONSTANT_BUFFER(0));
+        mme_emit(b, bind_val);
+    }
+    mme_if(b, ieq, group, mme_imm(4))
+    {
+        mme_mthd(b, NVB197_BIND_GROUP_CONSTANT_BUFFER(4));
+        mme_emit(b, bind_val);
+    }
+    mme_if(b, ieq, group, mme_imm(1))
+    {
+        mme_mthd(b, NVB197_BIND_GROUP_CONSTANT_BUFFER(1));
+        mme_emit(b, bind_val);
+    }
+    mme_if(b, ieq, group, mme_imm(2))
+    {
+        mme_mthd(b, NVB197_BIND_GROUP_CONSTANT_BUFFER(2));
+        mme_emit(b, bind_val);
+    }
+    mme_if(b, ieq, group, mme_imm(3))
+    {
+        mme_mthd(b, NVB197_BIND_GROUP_CONSTANT_BUFFER(3));
+        mme_emit(b, bind_val);
+    }
+    mme_free_reg(b, group);
+    mme_free_reg(b, bind_val);
+
+    struct mme_value reselect = mme_merge(b, mme_zero(), packed, 0, 1, SWITCH_GM20B_BIND_CBUF_RESELECT_BIT);
+    mme_free_reg(b, packed);
+    mme_if(b, ine, reselect, mme_zero())
+    {
+        select_scratch_cbuf(b, SWITCH_GM20B_SCRATCH_ROOT_HI, mme_imm(SWITCH_GM20B_ICB_ROOT_BYTES));
+    }
+    mme_free_reg(b, reselect);
+}
+
 static void write_macro(FILE *out, const char *name, void (*build)(struct mme_builder *, bool), bool indexed,
                         const struct nv_device_info *dev)
 {
@@ -1049,6 +1187,8 @@ int main(int argc, char **argv)
     write_macro(out, "fetch_draw", build_fetch_draw, false, &dev);
     write_macro(out, "fetch_draw_indexed", build_fetch_draw, true, &dev);
     write_macro(out, "band_draw", build_band_draw, false, &dev);
+    write_macro(out, "bind_set0", build_bind_set0, false, &dev);
+    write_macro(out, "bind_cbuf", build_bind_cbuf, false, &dev);
     fprintf(out, "\n#endif\n");
     return fclose(out) ? 1 : 0;
 }

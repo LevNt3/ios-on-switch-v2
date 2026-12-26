@@ -15,12 +15,10 @@ struct MetalColorPassTest: HWTest {
         let target = try gpu.texture(.rgba8Unorm, size, size)
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm)
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
+            ))!
             encoder.setRenderPipelineState(pipeline)
             // Left half: pixel-aligned edges, no partial coverage.
             GPU.draw(encoder, corners: GPU.quad(x0: -1, y0: -1, x1: 0, y1: 1, z: 0.5), color: SIMD4(0.2, 0.4, 0.6, 1))
@@ -57,20 +55,6 @@ struct MetalDepthStencilTest: HWTest {
     let name = "Render pass: depth and stencil, exact readback"
     let subsystem = Subsystem.metal
 
-    func depthState(
-        _ device: MTLDevice, write: Bool, stencil: MTLCompareFunction, replace: Bool
-    ) -> MTLDepthStencilState {
-        let descriptor = MTLDepthStencilDescriptor()
-        descriptor.depthCompareFunction = .less
-        descriptor.isDepthWriteEnabled = write
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = stencil
-        face.depthStencilPassOperation = replace ? .replace : .keep
-        descriptor.frontFaceStencil = face
-        descriptor.backFaceStencil = face
-        return device.makeDepthStencilState(descriptor: descriptor)!
-    }
-
     func run(_ context: TestContext) async throws -> Outcome {
         let gpu = try GPU.make()
         let size = 64
@@ -80,22 +64,11 @@ struct MetalDepthStencilTest: HWTest {
             fragment: "solid_fragment", format: .rgba8Unorm, depth: .depth32Float_stencil8,
             stencil: .depth32Float_stencil8
         )
-        let writeStencil = depthState(gpu.device, write: true, stencil: .always, replace: true)
-        let depthOnly = depthState(gpu.device, write: true, stencil: .always, replace: false)
-        let stencilEqual = depthState(gpu.device, write: false, stencil: .equal, replace: false)
+        let writeStencil = try gpu.stencilState(compare: .always, pass: .replace, depthCompare: .less, depthWrite: true)
+        let depthOnly = try gpu.stencilState(compare: .always, pass: .keep, depthCompare: .less, depthWrite: true)
+        let stencilEqual = try gpu.stencilState(compare: .equal, pass: .keep, depthCompare: .less, depthWrite: false)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .store
-            pass.stencilAttachment.texture = depth
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.clearStencil = 0
-            pass.stencilAttachment.storeAction = .store
+            let pass = GPU.pass(color, clear: GPU.black, depth: depth, clearDepth: 1, stencil: depth, clearStencil: 0)
             let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
             encoder.setRenderPipelineState(pipeline)
             encoder.setStencilReferenceValue(1)
@@ -147,13 +120,12 @@ struct MetalMSAATest: HWTest {
         let resolved = try gpu.texture(.rgba8Unorm, size, size)
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm, samples: 4)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = samples
-            pass.colorAttachments[0].resolveTexture = resolved
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                samples,
+                store: .multisampleResolve,
+                clear: GPU.black,
+                resolve: resolved
+            ))!
             encoder.setRenderPipelineState(pipeline)
             var corners: [SIMD4<Float>] = [SIMD4(-1, -1, 0.5, 1), SIMD4(1, -1, 0.5, 1), SIMD4(-1, 1, 0.5, 1)]
             var white = SIMD4<Float>(1, 1, 1, 1)

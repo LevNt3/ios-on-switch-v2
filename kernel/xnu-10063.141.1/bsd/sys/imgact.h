@@ -135,8 +135,12 @@ struct image_params {
 	unsigned int    ip_simulator_binary;    /* simulator binary flags */
 	int             ip_switch_band;       /* SwitchBootBand class, set while the path still exists
 	                                         * (exec_activate_image; switch_boot_band.c) */
+	bool            ip_switch_ui_critical;
+	const char      *ip_switch_connectivity_tg;
 	bool            ip_switch_tweaks;
+	const char      *ip_switch_compat;
 	bool            ip_switch_package_exec;
+	uint64_t        ip_switch_app_key;
 };
 
 /*

@@ -28,6 +28,11 @@ public:
         return memory_ || reach_.memory;
     }
 
+    bool active() const
+    {
+        return !backs_.empty() || !held_.empty();
+    }
+
 private:
     struct Back {
         const Texture *into;

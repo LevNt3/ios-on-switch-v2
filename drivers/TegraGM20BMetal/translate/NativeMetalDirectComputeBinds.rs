@@ -4,7 +4,9 @@ use crate::address_maps;
 use crate::descriptors::{e, raw, sampler_descriptor};
 use crate::direct_compute_abi::{NmbDirectBoundTexture, NmbDirectDispatch};
 use crate::kernel_textures::{TWO_PLANES, kernel_texture};
-use metal2vulkan::bind::{BindState, BoundBuffer, BoundSampler, BoundTexture, StageInRegion, StageTable, TextureFacts};
+use metal2vulkan::bind::{
+    BindState, BoundBuffer, BoundSampler, BoundTexture, ImageblockSize, StageInRegion, StageTable, TextureFacts,
+};
 use metal2vulkan::metal::sampler::AddressModeMap;
 use metal2vulkan::metal::{
     PixelFormat, SamplerAddressMode, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
@@ -230,6 +232,7 @@ pub(crate) fn bind_state(run: Run, dispatch: &NmbDirectDispatch, stage_in: bool)
     }
     let mut state = BindState::default();
     state.stages.insert(Stage::Kernel, table);
+    state.imageblock_size = ImageblockSize::new(dispatch.imageblock[0], dispatch.imageblock[1]);
     if stage_in {
         state.stage_in_region = Some(StageInRegion::new([0; 3], [1; 3]));
     }
@@ -315,6 +318,7 @@ mod tests {
             samplers: std::ptr::null(),
             sampler_count: 0,
             region_mode: 0,
+            imageblock: [0; 2],
         };
         let write = TextureAccess::new(false, false, true);
         let state = dropped_stores(|_| Some(write), &ask, kernel_state(&textures)).unwrap();
@@ -354,6 +358,7 @@ mod tests {
             samplers: std::ptr::null(),
             sampler_count: 0,
             region_mode: 0,
+            imageblock: [0; 2],
         };
         let state = bind_state(Run::Bytes, &ask, false).unwrap();
         let buf_fmt = |slot| match &state.stages[&Stage::Kernel].textures[&slot] {
@@ -365,5 +370,25 @@ mod tests {
         assert_eq!(buf_fmt(2), PixelFormat::RGB10A2Unorm);
         assert_eq!(buf_fmt(3), PixelFormat::RGB10A2Unorm);
         assert_eq!(buf_fmt(4), PixelFormat::BGR10XR);
+    }
+
+    // A kernel's explicit imageblock is planned at the size its compute encoder set (setImageblockWidth:height:);
+    // an encoder that set none leaves the translator's 0 by 0, which a kernel with an imageblock is refused at
+    #[test]
+    fn the_encoders_imageblock_size_is_the_bind_states() {
+        let ask = |imageblock| NmbDirectDispatch {
+            threads: [16, 16, 1],
+            memory: [0; 31],
+            textures: std::ptr::null(),
+            texture_count: 0,
+            samplers: std::ptr::null(),
+            sampler_count: 0,
+            region_mode: 0,
+            imageblock,
+        };
+        let sized = bind_state(Run::Bytes, &ask([16, 32]), false).unwrap();
+        assert_eq!(sized.imageblock_size, ImageblockSize::new(16, 32));
+        let unset = bind_state(Run::Bytes, &ask([0, 0]), false).unwrap();
+        assert_eq!(unset.imageblock_size, ImageblockSize::default());
     }
 }

@@ -16,7 +16,16 @@ RANGED = ('cdg', 'cbn', 'sbt', 'div', 'llt')
 def programs() -> dict[str, Program]:
     out = [p.separable(name) for name in SEPARABLE]
     out += [p.separable(name, flags) for name in RANGED for flags in ('', 'x', 'u')]
-    out += [p.pld(), p.sds(), p.sover_by_luma(False), p.sover_by_luma(True), pl.dlc(), pl.dlc(unbounded=True)]
+    out += [
+        p.pld(),
+        p.pld(f16=True),
+        p.sds(),
+        p.adc_f16(),
+        p.sover_by_luma(False),
+        p.sover_by_luma(True),
+        pl.dlc(),
+        pl.dlc(unbounded=True),
+    ]
     out += [pl.hsl(name) for name in ('hue', 'sat', 'col', 'lum')]
     out.append(pl.cli())
     return {prog.name: prog for prog in out}
@@ -62,12 +71,24 @@ BEYOND_SATURATED_WITH_IMAGE = {
 }
 
 
-def program_name(mode: str, extended: bool, unbounded: bool) -> str | None:
+def program_name(mode: str, extended: bool, unbounded: bool, float_target: bool = False) -> str | None:
     """Give the program for blend function `mode` under the state's range flags, None where none is written."""
     if extended and unbounded:
         return None
-    name = mode + ('.x' if extended else '.u' if unbounded else '')
+    suffix = '.x' if extended else '.u' if unbounded else ''
+    if float_target:
+        if mode in ('adc', 'pld'):
+            name = f'{mode}.f16'
+        elif mode == 'dlc':
+            name = '' if extended else f'dlc{suffix}'
+        else:
+            name = f'{mode}{suffix}' if mode in RANGED else mode
+    else:
+        name = f'{mode}{suffix}'
     return name if name in PROGRAMS else None
+
+
+NOOP_ZERO_SOURCE_EXCLUDED = frozenset({'dlc', 'dlc.u', 'sds', 'adc.f16'})
 
 
 def record(prog: Program) -> dict:
@@ -80,6 +101,7 @@ def record(prog: Program) -> dict:
         'constants': dict(prog.consts),
         'alpha_source': OGL[source],
         'alpha_dest': OGL[dest],
+        'noop_zero_source': prog.name not in NOOP_ZERO_SOURCE_EXCLUDED and not prog.name.endswith('.x'),
     }
 
 

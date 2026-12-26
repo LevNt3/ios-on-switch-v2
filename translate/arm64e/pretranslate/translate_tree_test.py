@@ -7,6 +7,7 @@ SystemOS cryptex's run translates DriverKit's dyld cache beside the main one.
 import hashlib
 import importlib.util
 import json
+import math
 import struct
 import subprocess
 import sys
@@ -58,7 +59,31 @@ if sys.argv[1] == 'pretranslate':
                  cdhash_out=hashlib.sha1(out.read_bytes()).hexdigest())
     Path(report).write_text(json.dumps(dict(slices=[slice])))
 elif sys.argv[1] == 'plan':
-    Path(sys.argv[3]).write_bytes(b'plan of ' + hashlib.sha1(Path(sys.argv[4]).read_bytes()).hexdigest().encode())
+    args = sys.argv[2:]
+    out_plan, splices, bolt_profile, opt_kb = None, None, None, None
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        if args[i] == '-o':
+            out_plan = Path(args[i + 1])
+            i += 2
+        elif args[i] == '-p':
+            splices = Path(args[i + 1])
+            i += 2
+        elif args[i] == '-B':
+            bolt_profile = Path(args[i + 1])
+            i += 2
+        elif args[i] == '-O':
+            opt_kb = args[i + 1]
+            i += 2
+        else:
+            sys.exit(2)
+    cache_sha = hashlib.sha1(Path(args[i]).read_bytes()).hexdigest().encode()
+    extra = b'+' + hashlib.sha1(splices.read_bytes()).hexdigest().encode() if splices else b''
+    if bolt_profile:
+        extra += b'+bolt=' + hashlib.sha1(bolt_profile.read_bytes()).hexdigest().encode()
+    if opt_kb:
+        extra += b'+opt=' + opt_kb.encode()
+    out_plan.write_bytes(b'plan of ' + cache_sha + extra)
 elif sys.argv[1] == 'dsc-apply':
     pairs, plan, src, out = (Path(a) for a in sys.argv[3:7])
     out.write_bytes(b'translated ' + src.read_bytes() + plan.read_bytes() + pairs.read_bytes())
@@ -145,12 +170,25 @@ class CachesTest(unittest.TestCase):
         self.pairs = self.dir / 'os.cdhash-pairs'
         self.pairs.write_text('aa bb\n')
 
-    def run_driver(self, role: str) -> Path:
-        out = self.dir / role
+    def run_driver(
+        self,
+        role: str,
+        *,
+        out_name: str | None = None,
+        memo: Path | None = None,
+        extra: tuple[str, ...] = (),
+    ) -> Path:
+        out = self.dir / (out_name or role)
         command = [sys.executable, str(DRIVER), '--role', role, '--tool', str(self.tool), '--volume', str(self.volume)]
-        command += ['--out', str(out), '--cdhash-pairs', str(self.pairs)]
+        command += ['--out', str(out), '--cdhash-pairs', str(self.pairs), *extra]
+        if memo is not None:
+            command += ['--memo', str(memo)]
         subprocess.run(command, check=True, capture_output=True)
         return out
+
+    def plan_calls(self) -> list[str]:
+        path = Path(str(self.tool) + '.calls')
+        return [line for line in path.read_text().splitlines() if line.startswith('plan ')] if path.exists() else []
 
     def test_the_system_cryptex_translates_both_caches_each_with_its_plan(self):
         out = self.run_driver('system_cryptex')
@@ -173,6 +211,58 @@ class CachesTest(unittest.TestCase):
         out = self.run_driver('os')
         self.assertEqual(json.loads((out / 'os.manifest.json').read_text())['files'], [])
         self.assertFalse((out / 'a64x-cache-pretranslated.bin').exists())
+
+    def _assert_main_only_memo_bust(
+        self, prefix: str, memo_name: str, extra1: tuple[str, ...], flag: str, flag_prefix: str, bump
+    ):
+        memo = self.dir / memo_name
+        first = self.run_driver('system_cryptex', out_name=f'{prefix}-1', memo=memo, extra=extra1)
+        calls = self.plan_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn(flag, calls[0])
+        self.assertNotIn(flag_prefix, calls[1])
+
+        second = self.run_driver('system_cryptex', out_name=f'{prefix}-2', memo=memo, extra=extra1)
+        self.assertEqual(len(self.plan_calls()), 2)
+        self.assertEqual(tree(first), tree(second))
+
+        extra2 = bump()
+        third = self.run_driver('system_cryptex', out_name=f'{prefix}-3', memo=memo, extra=extra2)
+        self.assertEqual(len(self.plan_calls()), 3)
+        self.assertNotEqual(
+            (first / 'system_cryptex.a64xplan').read_bytes(),
+            (third / 'system_cryptex.a64xplan').read_bytes(),
+        )
+        self.assertEqual(
+            (first / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+            (third / 'system_cryptex.driverkit.a64xplan').read_bytes(),
+        )
+
+    def test_splices_apply_only_to_main_cache_and_bust_its_plan_memo(self):
+        splices = self.dir / 'bundle.a64xsplice'
+        splices.write_bytes(b'splices-v1')
+        extra = ('--splices', str(splices))
+        self._assert_main_only_memo_bust(
+            'spliced', 'memo', extra, f'-p {splices}', '-p', lambda: (splices.write_bytes(b'splices-v2'), extra)[1]
+        )
+
+    def test_opt_kb_applies_only_to_main_cache_and_busts_its_plan_memo(self):
+        self._assert_main_only_memo_bust(
+            'opt', 'memo-opt', ('--opt-kb', '8192'), '-O 8192', '-O', lambda: ('--opt-kb', '4096')
+        )
+
+    def test_bolt_profile_applies_only_to_main_cache_and_busts_its_plan_memo(self):
+        profile = self.dir / 'bolt.txt'
+        profile.write_text('B 0x180405240 100\n')
+        extra = ('--bolt-profile', str(profile), '--opt-kb', '8192')
+        self._assert_main_only_memo_bust(
+            'bolt',
+            'memo-bolt',
+            extra,
+            f'-B {profile}',
+            '-B',
+            lambda: (profile.write_text('B 0x180405240 200\n'), extra)[1],
+        )
 
 
 class WarmThenColdTest(unittest.TestCase):
@@ -380,6 +470,49 @@ class Locationd24B119EditTest(unittest.TestCase):
             cleared |= 1 << bit
         self.assertEqual(0x0000001314618BF2 & ~x21_patched, cleared)
         self.assertEqual(x21_patched, (1 << 4) | (1 << 8) | (1 << 21) | (1 << 28) | (1 << 32))
+
+
+class Tccd24B119EditTest(unittest.TestCase):
+    def test_24b119_tccd_edits_ceil_icon_filename_and_overlay_canvas_scale(self):
+        edits = translate_tree.load_edits(EDITS_24B119)
+        path = '/System/Library/PrivateFrameworks/TCC.framework/Support/tccd'
+        self.assertIn(path, edits)
+        entries = edits[path]
+        expected = [
+            ('0x4e6c0', 8, 0x1E780009, 0x1E680009),
+            ('0x4f858', 8, 0x1E780108, 0x1E680108),
+        ]
+        self.assertEqual(len(entries), len(expected))
+        for entry, (fileoff, at, stock_word, patched_word) in zip(entries, expected, strict=True):
+            self.assertEqual(entry['fileoff'], fileoff)
+            self.assertEqual(entry['at'], at)
+            stock_bytes = bytes.fromhex(entry['stock'])
+            patched_bytes = bytes.fromhex(entry['patched'])
+            self.assertEqual(len(patched_bytes), 4)
+            got_stock = struct.unpack_from('<I', stock_bytes, at)[0]
+            got_patched = struct.unpack_from('<I', patched_bytes, 0)[0]
+            self.assertEqual(got_stock, stock_word)
+            self.assertEqual(got_patched, patched_word)
+            # fcvtzs (rmode=3) -> fcvtps (rmode=1) changes only bits 20..16, keeping width and registers intact.
+            self.assertEqual(got_stock & 0xFFE0FFFF, got_patched & 0xFFE0FFFF)
+            self.assertEqual((got_stock >> 16) & 0x1F, 0x18)
+            self.assertEqual((got_patched >> 16) & 0x1F, 0x08)
+
+        # _createCGImageRefByOverlay:ontoImage: follows the conversion with mov w9, #0xf; orr w8, w9, w8, lsl #6.
+        overlay_stock = bytes.fromhex(entries[1]['stock'])
+        self.assertEqual(struct.unpack_from('<I', overlay_stock, 12)[0], 0x528001E9)
+        self.assertEqual(struct.unpack_from('<I', overlay_stock, 16)[0], 0x2A081928)
+
+        for scale, expected_int, expected_canvas in (
+            (1.0, 1, 79),
+            (1.25, 2, 143),
+            (1.6, 2, 143),
+            (2.0, 2, 143),
+            (3.0, 3, 207),
+        ):
+            ceiled = math.ceil(scale)
+            self.assertEqual(ceiled, expected_int)
+            self.assertEqual((ceiled << 6) | 15, expected_canvas)
 
 
 if __name__ == '__main__':

@@ -86,15 +86,13 @@ struct CAVariableBlurChainScene: GPUScene {
     static func extent(_ level: Int) -> (Int, Int) { (max(1, width >> level), max(1, height >> level)) }
 
     static func clear(_ commands: MTLCommandBuffer, _ texture: MTLTexture, level: Int, to colour: [Float]) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
-        pass.colorAttachments[0].level = level
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(
-            red: Double(colour[0]), green: Double(colour[1]), blue: Double(colour[2]), alpha: Double(colour[3])
+        GPU.clear(
+            commands,
+            texture,
+            clear: MTLClearColor(red: Double(colour[0]), green: Double(colour[1]), blue: Double(colour[2]),
+                                 alpha: Double(colour[3])),
+            level: level
         )
-        commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
     }
 
     static func downsample(
@@ -103,11 +101,7 @@ struct CAVariableBlurChainScene: GPUScene {
     ) {
         let (w, h) = extent(level)
         let (sw, sh) = extent(level - 1)
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
-        pass.colorAttachments[0].level = level
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(texture, load: .dontCare, level: level)
         pass.colorAttachments[1].texture = try? gpu.texture(
             colour1, w, h, usage: [.renderTarget], storage: .memoryless
         )

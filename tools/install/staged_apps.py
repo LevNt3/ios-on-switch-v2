@@ -7,7 +7,7 @@ import shutil
 from pathlib import Path
 from typing import NamedTuple
 
-from tools.common import seed_manifest
+from tools.common import files, seed_manifest
 from tools.install import card, host, owners as ownership
 
 SEEDS = 'Switch/overlay/usr/share/Switch/Applications'
@@ -58,11 +58,7 @@ def _matches(source: Path, target: Path) -> bool:
     return True
 
 
-def _remove(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.exists():
-        shutil.rmtree(path)
+_remove = files.remove
 
 
 def _installed(data: Path) -> dict:

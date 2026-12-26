@@ -41,10 +41,7 @@ struct YcbcrOnePlaneTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         for arm in Self.arms {
@@ -94,10 +91,7 @@ struct YcbcrOnePlaneTest: HWTest {
         IOSurfaceUnlock(one, [], nil)
         let make = { (s: IOSurfaceRef, format: UInt) -> MTLTexture? in
             guard let pixelFormat = MTLPixelFormat(rawValue: format) else { return nil }
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: pixelFormat, width: w, height: h, mipmapped: false
-            )
-            d.usage = .shaderRead
+            let d = MTLTextureDescriptor.texture2D(pixelFormat, w, h, usage: .shaderRead)
             return gpu.device.makeTexture(descriptor: d, iosurface: s, plane: 0)
         }
         guard let a = make(one, arm.format), let b = make(two, arm.format + 1) else { return nil }

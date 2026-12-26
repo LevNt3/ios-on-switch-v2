@@ -41,6 +41,60 @@ class KC(Fileset):
         self.plist = {e["CFBundleIdentifier"]: e for e in self.info["_PrelinkInfoDictionary"]}
         self.entry = {n: (vm, fo) for n, vm, fo in self.entries}
         self.base = self.segs[0]["va"]
+        self._fixup_targets = None
+
+    def fixup_targets(self):
+        """Return cached {site_va: target_va} for every chained pointer in the fileset."""
+        if self._fixup_targets is not None:
+            return self._fixup_targets
+        d = self.d
+        off, _ = self.fixups
+        _, starts_off, _, _, _, _, _ = struct.unpack_from("<7I", d, off)
+        so = off + starts_off
+        nseg = struct.unpack_from("<I", d, so)[0]
+        unpack_h = struct.Struct("<H").unpack_from
+        unpack_q = struct.Struct("<Q").unpack_from
+        base = self.base
+        va2off = self.va2off
+        out = {}
+        for i in range(nseg):
+            o = struct.unpack_from("<I", d, so + 4 + 4 * i)[0]
+            if not o:
+                continue
+            p = so + o
+            _, page_size, _, seg_off, _, page_count = struct.unpack_from("<IHHQIH", d, p)
+            starts_base = p + 22
+            seg_base = base + seg_off
+            for pg in range(page_count):
+                st = unpack_h(d, starts_base + 2 * pg)[0]
+                if st == 0xFFFF:
+                    continue
+                if st & 0x8000:
+                    k, firsts = st & 0x7FFF, []
+                    while True:
+                        v = unpack_h(d, starts_base + 2 * k)[0]
+                        firsts.append(v & 0x7FFF)
+                        if v & 0x8000:
+                            break
+                        k += 1
+                else:
+                    firsts = (st,)
+                page_va = seg_base + pg * page_size
+                for first in firsts:
+                    va = page_va + first
+                    at = va2off(va)
+                    assert at is not None, hex(va)
+                    while True:
+                        raw = unpack_q(d, at)[0]
+                        out[va] = base + (raw & 0x3FFFFFFF)
+                        nxt = (raw >> 51) & 0xFFF
+                        if not nxt:
+                            break
+                        step = nxt << 2
+                        at += step
+                        va += step
+        self._fixup_targets = out
+        return out
 
     def closure(self, roots, cuts=()):
         """roots' dependency closure: the kexts with code, the kernel interfaces and the codeless kexts (personalities

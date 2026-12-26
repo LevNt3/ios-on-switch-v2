@@ -18,7 +18,7 @@ namespace {
 TEST(RefreshProperties, TheHardwareStartPublishesThemForTheBuiltInPanel)
 {
     const CodeText start = Block(SourceText("../NativeLegacyDisplay.cpp"), "bool startHardware() override");
-    EXPECT_TRUE(start.before("primary = true;", "publishRefreshProperties();"));
+    EXPECT_TRUE(start.before("__atomic_store_n(&primary, true, __ATOMIC_RELEASE);", "publishRefreshProperties();"));
     EXPECT_TRUE(start.before("valid = native_legacy_gop_mapping_observed(", "publishRefreshProperties();"));
 }
 
@@ -27,9 +27,16 @@ TEST(RefreshProperties, TheFlagIsSetBeforeTheFamilyPublishesUnderItsGate)
     const std::string display = SourceText("../NativeLegacyDisplay.cpp");
     const CodeText publish = Block(display, "void publishRefreshProperties()");
     EXPECT_TRUE(publish.before("setInternalDisplay(true);", "loop->runAction(&publishRefreshGated, this)"));
+    EXPECT_TRUE(publish.has("setProperty(\"underrun\", 0ULL, 64);"));
+    EXPECT_TRUE(publish.has("setProperty(\"vblank_duration_us\", 16667ULL, 64);"));
+    EXPECT_TRUE(publish.has("setProperty(\"decomp_fail\", 0ULL, 64);"));
+    EXPECT_TRUE(publish.has("setProperty(\"downscale_fail\", 0ULL, 64);"));
     EXPECT_TRUE(publish.has("IOLog(\"SwitchDisplay: IOMobileFramebufferLegacy::setDisplayRefreshProperties failed"));
     EXPECT_TRUE(Block(display, "static IOReturn publishRefreshGated(")
                     .has("native_legacy_set_display_refresh_properties(owner)"));
+    const CodeText startDisplay = Block(display, "bool startDisplay(IOService *provider)");
+    EXPECT_TRUE(startDisplay.before("provider->setProperty(\"external\", data);",
+                                    "IOMobileFramebufferLegacy::start(provider)"));
 }
 
 TEST(RefreshProperties, BothKindsBindThePublisherAndTheFlag)

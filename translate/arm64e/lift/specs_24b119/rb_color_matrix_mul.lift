@@ -1,0 +1,12 @@
+name switch_lift_rb_color_matrix_mul
+dylib /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox
+symbol __ZN2RBmlERKNS_11ColorMatrixES2_
+va 0x1b3b469e4
+abi void sret:40 ptr:x0 ptr:x1
+fp16 widen
+words
+6d400400 6d400c22 0f129024 0f021004 6d411805 0f2210a4 0f3210c4 0f139022
+0f031002 0f2310a2 0f3310c2 6d411c23 0f139030 0f031010 0f2310b0 0f3310d0
+6d000904 0f179022 0f071002 0f2710a2 0f3710c2 6d010910 fd401022 fd401003
+0f121023 0f021003 0f2210a3 0f3210c3 fd001103 d65f03c0
+end

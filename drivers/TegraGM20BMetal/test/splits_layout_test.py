@@ -132,6 +132,59 @@ class SplitIdentityTest(unittest.TestCase):
             self.assertEqual(laid[2][split['prologue']]['id'], directlink.program_id(state['split']['programs'][1]))
         self.assertNotIn(ids[2], found)
 
+    def test_variant_splits_are_packed_and_disambiguated(self):
+        split_record = packfile.PACK_SPLIT.pack(40, 0, 0, 0, 16, 3, 1, 0, 2, bytes([2]) + bytes(7), 0, 0, *([0] * 73))
+        states = []
+        for idx, fill in enumerate((5, 6)):
+            states.append(
+                {
+                    'tier': 0,
+                    'programs': [program(1, [ROOT]), program(2 + idx, [ROOT, SET, ubo(48)])],
+                    'variants': [
+                        {
+                            'assume': 2,
+                            'memory': 0,
+                            'program': program(9, [ROOT, SET, ubo(48)]),
+                            'split': {
+                                'record': split_record,
+                                'programs': [
+                                    program(fill, [ROOT, SET, ubo(48), FRONTIER]),
+                                    program(fill + 10, [4, ubo(48)]),
+                                ],
+                            },
+                        }
+                    ],
+                }
+            )
+        directlink.split_identities(states)
+        var_ids = [directlink.program_id(s['variants'][0]['program']) for s in states]
+        self.assertEqual(len(set(var_ids)), 2)
+        programs = {directlink.program_id(p): p for s in states for p in s['programs']}
+        for s in states:
+            vp = s['variants'][0]['program']
+            programs[directlink.program_id(vp)] = vp
+        found = directlink.split_programs(states, programs)
+        for s, pid in zip(states, var_ids, strict=True):
+            s['probe'] = {
+                'records': [
+                    {
+                        'prog': {
+                            1: (directlink.program_id(s['programs'][0]),),
+                            5: (directlink.program_id(s['programs'][1]),),
+                        }
+                    }
+                ]
+            }
+            self.assertIn(pid, found)
+        laid, packed, tier0_programs, _ = directlink.lay_out_tiers(states, programs, found, [])
+        self.assertEqual(len(packed), 2)
+        for s, sp in zip(states, packed, strict=True):
+            self.assertLess(sp['whole'], tier0_programs)
+            self.assertEqual(laid[2][sp['fs']]['id'], directlink.program_id(s['variants'][0]['split']['programs'][0]))
+            self.assertEqual(
+                laid[2][sp['prologue']]['id'], directlink.program_id(s['variants'][0]['split']['programs'][1])
+            )
+
 
 class EquivalenceTest(unittest.TestCase):
     def test_each_split_variant_is_checked_against_its_own_prologue(self):

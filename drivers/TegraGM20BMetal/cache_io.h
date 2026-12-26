@@ -13,7 +13,7 @@
 namespace gm20b {
 
 constexpr char kEntryMagic[8] = {'S', 'W', 'R', 'A', 'W', 'R', 'E', 'C'};
-constexpr uint32_t kEntryFormat = 20;
+constexpr uint32_t kEntryFormat = 21;
 constexpr uint32_t kKindRecord = 1, kKindRefusal = 2, kKindKernel = 3, kKindKernelRefusal = 4;
 
 class Writer {

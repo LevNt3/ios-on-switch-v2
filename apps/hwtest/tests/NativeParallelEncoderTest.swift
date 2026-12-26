@@ -43,15 +43,7 @@ struct NativeParallelEncoderTest: NativeObjectTest {
         var work = NativeWork(objects: [less, always])
         var parallelObjects: [AnyObject] = []
         let drawn = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .dontCare
+            let pass = GPU.pass(color, clear: GPU.black, depth: depth, depthStore: .dontCare, clearDepth: 1)
             guard let parallel = commands.makeParallelRenderCommandEncoder(descriptor: pass) else {
                 throw TestFailure("makeParallelRenderCommandEncoder returned nil")
             }
@@ -92,11 +84,7 @@ struct NativeParallelEncoderTest: NativeObjectTest {
 
         let cleared = try gpu.texture(.rgba8Unorm, 16, 16)
         let empty = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = cleared
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 1, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(cleared, clear: MTLClearColor(red: 1, green: 0, blue: 1, alpha: 1))
             commands.makeParallelRenderCommandEncoder(descriptor: pass)?.endEncoding()
         }
         work.paths.append(empty.path)
@@ -118,11 +106,7 @@ struct NativeParallelEncoderTest: NativeObjectTest {
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm)
         let pastFar = GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: 1.5)
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(target, clear: GPU.black)
             guard let parallel = commands.makeParallelRenderCommandEncoder(descriptor: pass),
                   let a = parallel.makeRenderCommandEncoder(), let b = parallel.makeRenderCommandEncoder(),
                   let c = parallel.makeRenderCommandEncoder()

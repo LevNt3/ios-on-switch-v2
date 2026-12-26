@@ -478,6 +478,7 @@ struct processor {
 	bool                    is_recommended;
 	bool                    current_is_bound;       /* current thread is bound to this processor */
 	bool                    current_is_eagerpreempt;/* current thread is TH_SFLAG_EAGERPREEMPT */
+	bool                    current_is_switch_ui;
 	bool                    pending_nonurgent_preemption; /* RUNNING_TIMER_PREEMPT is armed */
 	struct thread          *active_thread;          /* thread running on processor */
 	struct thread          *idle_thread;            /* this processor's idle thread. */
@@ -506,6 +507,7 @@ struct processor {
 
 	uint64_t                quantum_end;            /* time when current quantum ends */
 	uint64_t                last_dispatch;          /* time of last dispatch */
+	uint64_t                switch_ui_warm_stamp;
 
 #if KPERF
 	uint64_t                kperf_last_sample_time; /* time of last kperf sample */

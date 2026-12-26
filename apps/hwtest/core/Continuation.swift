@@ -37,6 +37,7 @@ extension Report {
             }
         }
         report.interrupt(nil)
+        report.populateIdentity(identity)
         report.resume(bootUUID: boot, at: date, identity: identity)
         for id in report.remaining where !available.contains(id) {
             report.record(record(id, .skip("test is not available in this build")))

@@ -18,6 +18,7 @@ struct PlaneSlot {
     void *layout;
     uint64_t low, high;  // the surface bytes mapped (page-aligned) at iova
     uint32_t used;
+    uint16_t idleFrames;
     bool tiled;      // block-linear: window B scans it so
     bool forgotten;  // its allocation was freed while a set used the slot: dropped once none does
     SwitchNativeScanout *native = nullptr;

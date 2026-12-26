@@ -16,6 +16,7 @@ from tools.gpu.maxwell.interp import (
     float_cmp,
     fmod,
     from_f32,
+    half_imm10,
     half_op,
     halves,
     i20,
@@ -119,10 +120,10 @@ def alu(name: str, w: int, lane: Lane, inputs: Inputs) -> None:  # noqa: C901, P
         lane.w(d, bits(w, 20, 32))
     elif base == 'MOV':
         lane.w(d, operand_b(lane, w, name, inputs, i20))
-    elif base in ('FADD', 'FMUL', 'FFMA', 'FMNMX', 'FSETP', 'FMUL32I', 'FADD32I'):
+    elif base in ('FADD', 'FMUL', 'FFMA', 'FFMA32I', 'FMNMX', 'FSETP', 'FMUL32I', 'FADD32I'):
         fp32(base, name, w, lane, inputs, a, d)
     elif base in ('HADD2', 'HMUL2', 'HFMA2'):
-        if name.endswith(('_32I', '_cbuf', '_imm')):
+        if name.endswith(('_32I', '_cbuf', '_rc', '_cr')):
             raise UnsupportedError(name)
         lane.w(d, half_op(w, name, lane))
     elif base == 'F2F':
@@ -190,6 +191,8 @@ def alu(name: str, w: int, lane: Lane, inputs: Inputs) -> None:  # noqa: C901, P
         lane.w(d, (p >> 32) if high else p)
     elif name == 'HSETP2_reg':
         hsetp2(w, lane)
+    elif name in ('HSET2_reg', 'HSET2_imm'):
+        lane.w(d, hset2(name, w, lane))
     elif base in ('LOP3', 'IADD3', 'ISCADD'):
         lane.w(d, three_source(name, w, lane, inputs, a))
     elif name in ('XMAD_reg', 'XMAD_imm'):
@@ -252,7 +255,7 @@ def alu(name: str, w: int, lane: Lane, inputs: Inputs) -> None:  # noqa: C901, P
         lane.w(d, 0)
     elif base == 'PIXLD':
         lane.w(d, inputs.pixel(bits(w, 31, 3)))
-    elif base in ('SULD', 'SUST', 'LDG', 'ATOM', 'RED', 'MEMBAR'):
+    elif base in ('SULD', 'SUST', 'LDG', 'ATOM', 'RED', 'MEMBAR', 'CCTL'):
         memory(base, w, lane, inputs, d)
     else:
         raise UnsupportedError(name)
@@ -285,7 +288,7 @@ LDG_CG = 1
 
 
 def memory(base: str, w: int, lane: Lane, inputs: Inputs, d: int) -> None:
-    if base in {'MEMBAR', 'RED'}:
+    if base in {'MEMBAR', 'RED', 'CCTL'}:
         return
     if base == 'ATOM' or (base == 'LDG' and bits(w, 46, 2) == LDG_CG):
         lane.w(d, 0)
@@ -326,6 +329,29 @@ def shf(name: str, w: int, low: int, high: int, shift: int) -> int:
     else:
         shifted = (x << shift) & 0xFFFFFFFFFFFFFFFF if shift < 64 else 0
     return shifted >> 32 if dst_high else shifted & 0xFFFFFFFF
+
+
+def hset2(name: str, w: int, lane: Lane) -> int:
+    """Run HSET2's register and imm10 forms (envytools gm107.c & Eden half_floating_point_set.cpp)."""
+    is_imm = name == 'HSET2_imm'
+    a = halves(lane.r(bits(w, 8, 8)), bits(w, 47, 2))
+    b = half_imm10(w) if is_imm else halves(lane.r(bits(w, 20, 8)), bits(w, 28, 2))
+    cmp_op = bits(w, 49, 4) if is_imm else bits(w, 35, 4)
+    bf = bool(bits(w, 53, 1)) if is_imm else bool(bits(w, 49, 1))
+    ftz = bool(bits(w, 54, 1)) if is_imm else bool(bits(w, 50, 1))
+    accum = lane.p(bits(w, 39, 3), bits(w, 42, 1))
+    bop = bits(w, 45, 2)
+    true_val = 0x3C00 if bf else 0xFFFF
+    out = 0
+    for k in range(2):
+        x = fmod(a[k], bits(w, 44, 1), bits(w, 43, 1), 16)
+        y = b[k] if is_imm else fmod(b[k], bits(w, 30, 1), bits(w, 31, 1), 16)
+        if ftz:
+            x, y = flush(x, F16), flush(y, F16)
+        r = float_cmp(cmp_op, convert(x, F16, F32, 0, False), convert(y, F16, F32, 0, False))
+        if combine(bop, r, accum):
+            out |= true_val << (16 * k)
+    return out
 
 
 def hsetp2(w: int, lane: Lane) -> None:
@@ -456,6 +482,15 @@ def fp32(base: str, name: str, w: int, lane: Lane, inputs: Inputs, a: int, d: in
         r = arith('mul', [a, b], F32, bits(w, 39, 2), bool(bits(w, 44, 1)), bool(bits(w, 45, 1)))
         r ^= 0x80000000 if bits(w, 48, 1) and not is_nan(r, F32) else 0
         lane.w(d, saturate(r, F32) if bits(w, 50, 1) else r)
+    elif base == 'FFMA32I':
+        b = bits(w, 20, 32)
+        c = lane.r(d)
+        if bits(w, 56, 1):
+            a ^= 0x80000000
+        if bits(w, 57, 1):
+            c ^= 0x80000000
+        r = arith('fma', [a, b, c], F32, RN, bool(bits(w, 53, 1)), bool(bits(w, 54, 1)))
+        lane.w(d, saturate(r, F32) if bits(w, 55, 1) else r)
     elif base == 'FFMA':
         b, c = ffma_operands(name, w, lane, inputs)
         if bits(w, 48, 1):

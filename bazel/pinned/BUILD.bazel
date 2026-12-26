@@ -29,7 +29,7 @@
 #       WallpaperKit loads them (bazel run //tools/package:wallpaper_1x remakes them from the OS volume; metadata only,
 #       no artwork).
 
-load("@bazel_skylib//rules:build_test.bzl", "build_test")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 
 package(default_visibility = ["//visibility:public"])
@@ -39,10 +39,21 @@ lint_files(exclude = ["*/**/*"])
 
 exports_files(glob(
     ["**"],
-    exclude = ["BUILD.bazel"],
+    exclude = [
+        "BUILD.bazel",
+        "sha256_test.py",
+    ],
 ))
 
-build_test(
+py_test(
     name = "sha256",
-    targets = ["@pinned//:all"],
+    srcs = ["sha256_test.py"],
+    data = glob(
+        ["**"],
+        exclude = [
+            "BUILD.bazel",
+            "sha256_test.py",
+        ],
+    ),
+    main = "sha256_test.py",
 )

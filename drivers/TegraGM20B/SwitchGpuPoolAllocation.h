@@ -13,6 +13,7 @@ struct switch_gpu_pool_extent {
 
 struct switch_gpu_pool_extents {
 	struct switch_gpu_pool_extent entries[SWITCH_GPU_POOL_EXTENTS];
+	struct switch_gpu_pool_extent scratch[SWITCH_GPU_POOL_EXTENTS];
 	unsigned next;
 };
 
@@ -52,20 +53,29 @@ static inline void switch_gpu_pool_claim(struct switch_gpu_pool_extents *cache, 
 					 unsigned long count)
 {
 	const unsigned long end = start + count;
-	struct switch_gpu_pool_extent tails[SWITCH_GPU_POOL_EXTENTS];
 	unsigned ntails = 0;
 	for (unsigned i = 0; i < SWITCH_GPU_POOL_EXTENTS; ++i) {
 		struct switch_gpu_pool_extent *entry = &cache->entries[i];
 		const unsigned long oldEnd = entry->start + entry->count;
 		if (!entry->count || entry->start >= end || oldEnd <= start)
 			continue;
+		if (entry->start >= start) {
+			if (oldEnd > end) {
+				entry->start = end;
+				entry->count = oldEnd - end;
+			} else {
+				entry->count = 0;
+			}
+			continue;
+		}
 		if (oldEnd > end)
-			tails[ntails++] =
+			cache->scratch[ntails++] =
 				(struct switch_gpu_pool_extent){end, oldEnd - end, entry->clean};
-		entry->count = entry->start < start ? start - entry->start : 0;
+		entry->count = start - entry->start;
 	}
 	for (unsigned i = 0; i < ntails; ++i)
-		switch_gpu_pool_remember(cache, tails[i].start, tails[i].count, tails[i].clean);
+		switch_gpu_pool_remember(cache, cache->scratch[i].start, cache->scratch[i].count,
+					 cache->scratch[i].clean);
 }
 
 static inline long switch_gpu_pool_cached(const struct switch_gpu_pool_extents *cache,

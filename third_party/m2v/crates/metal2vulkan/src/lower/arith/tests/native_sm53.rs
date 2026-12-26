@@ -97,7 +97,7 @@ fn native_sm53_binary_operations_keep_rounding_and_signed_zero() {
         let pair: Vec<Case> = all.into_iter().map(|c| c[..2].to_vec()).collect();
         for op in [AirBin::FAdd, AirBin::FSub, AirBin::FMul] {
             let body = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
-                ops::sm53_binary(fb, op, lanes, xs[0], xs[1])
+                ops::sm53_binary(fb, op, lanes, Contraction::Forbidden, xs[0], xs[1])
             };
             let m = kernel(&[f, f], f, &body).unwrap();
             verify_native(&m).unwrap();
@@ -262,8 +262,8 @@ fn native_sm53_fma_rounds_once_while_multiply_add_rounds_twice() {
             )
         };
         let separate = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
-            let p = ops::sm53_binary(fb, AirBin::FMul, lanes, xs[0], xs[1])?;
-            ops::sm53_binary(fb, AirBin::FAdd, lanes, p, xs[2])
+            let p = ops::sm53_binary(fb, AirBin::FMul, lanes, Contraction::Forbidden, xs[0], xs[1])?;
+            ops::sm53_binary(fb, AirBin::FAdd, lanes, Contraction::Forbidden, p, xs[2])
         };
         let fused_module = kernel(&[f, f, f], f, &fused).unwrap();
         verify_native(&fused_module).unwrap();
@@ -338,23 +338,21 @@ fn native_sm53_fma_rounds_once_while_multiply_add_rounds_twice() {
 }
 
 #[test]
-fn native_sm53_rejects_half_division_and_contractible_operations() {
+fn native_sm53_rejects_half_division_and_weak_fma_while_allowing_contractible_arith() {
     let f = float(32);
-    for op in [BinOp::FDiv, BinOp::FAdd] {
-        let m = kernel(&[f, f], f, &|fb, xs| {
-            let half = fb.module().ty(Type::Float { width: 16 })?;
-            let x = fb.convert(ConvOp::FConvert, xs[0], half)?;
-            let y = fb.convert(ConvOp::FConvert, xs[1], half)?;
-            let v = fb.binary(op, x, y)?;
-            let wide = fb.module().ty(Type::Float { width: 32 })?;
-            fb.convert(ConvOp::FConvert, v, wide)
-        })
-        .unwrap();
-        assert!(matches!(
-            verify_native(&m),
-            Err(VerifyError::Rule(Violation::NativeHalfOperation(_)))
-        ));
-    }
+    let div = kernel(&[f, f], f, &|fb, xs| {
+        let half = fb.module().ty(Type::Float { width: 16 })?;
+        let x = fb.convert(ConvOp::FConvert, xs[0], half)?;
+        let y = fb.convert(ConvOp::FConvert, xs[1], half)?;
+        let v = fb.binary(BinOp::FDiv, x, y)?;
+        let wide = fb.module().ty(Type::Float { width: 32 })?;
+        fb.convert(ConvOp::FConvert, v, wide)
+    })
+    .unwrap();
+    assert!(matches!(
+        verify_native(&div),
+        Err(VerifyError::Rule(Violation::NativeHalfOperation(_)))
+    ));
     assert!(!profile()
         .fields()
         .enabled
@@ -375,6 +373,140 @@ fn native_sm53_rejects_half_division_and_contractible_operations() {
         verify_native(&weak_fma),
         Err(VerifyError::Rule(Violation::NativeHalfOperation(_)))
     ));
+
+    // Contractible f16 FAdd/FSub/FMul pass native SM53 verification so NAK can fuse HFMA2.
+    for op in [AirBin::FAdd, AirBin::FSub, AirBin::FMul] {
+        let h = vec(float(16), 2);
+        let m = kernel(&[h, h], h, &|fb, xs| {
+            ops::sm53_binary(fb, op, 2, Contraction::Allowed, xs[0], xs[1])
+        })
+        .unwrap();
+        verify_native(&m).unwrap();
+        assert!(m.blocks().iter().flat_map(|b| &b.insts).any(|n| matches!(
+            n.inst,
+            Inst::Binary {
+                op: BinOp::FAdd | BinOp::FSub | BinOp::FMul,
+                contract: Contraction::Allowed,
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn native_sm53_half_min_max_abs_saturate_and_compare_match_metal() {
+    use crate::air::ir::FloatPredicate;
+    use crate::lower::arith::math::FloatFn;
+
+    let edge = [
+        0u16, 0x8000, 1, 0x8001, 0x0400, 0x3800, 0x3c00, 0xbc00, 0x4000, 0x7bff, 0xfbff, 0x7c00,
+        0xfc00, 0x7e00,
+    ];
+    let mut pair_cases = Vec::new();
+    for &x in &edge {
+        for &y in &edge {
+            pair_cases.push(vec![vec![u64::from(x), u64::from(y)], vec![u64::from(y), u64::from(x)]]);
+        }
+    }
+    let h2 = vec(float(16), 2);
+    for op in [FloatFn::Min, FloatFn::Max] {
+        let body = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
+            Ok(math::sm53_half_fn(fb, op, 2, xs)?.unwrap())
+        };
+        let m = kernel(&[h2, h2], h2, &body).unwrap();
+        verify_native(&m).unwrap();
+        check(
+            "native SM53 half min/max",
+            &[h2, h2],
+            h2,
+            &body,
+            &pair_cases,
+            &|c| {
+                Some(
+                    c[0].iter()
+                        .zip(&c[1])
+                        .map(|(&xb, &yb)| {
+                            let (x, y) = (f16_to_f64(xb as u16), f16_to_f64(yb as u16));
+                            if x.is_nan() {
+                                yb
+                            } else if y.is_nan() {
+                                xb
+                            } else {
+                                let take_x = if op == FloatFn::Min { x < y } else { x > y };
+                                if take_x {
+                                    xb
+                                } else {
+                                    yb
+                                }
+                            }
+                        })
+                        .collect(),
+                )
+            },
+            false,
+        );
+    }
+
+    let sat_cases: Vec<Case> = edge
+        .iter()
+        .map(|&x| vec![vec![u64::from(x), u64::from(x ^ 0x8000)]])
+        .collect();
+    let sat_body = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
+        Ok(math::sm53_half_fn(fb, FloatFn::Saturate, 2, xs)?.unwrap())
+    };
+    let sat_m = kernel(&[h2], h2, &sat_body).unwrap();
+    verify_native(&sat_m).unwrap();
+    check(
+        "native SM53 half saturate",
+        &[h2],
+        h2,
+        &sat_body,
+        &sat_cases,
+        &|c| {
+            Some(
+                c[0].iter()
+                    .map(|&xb| {
+                        let x = f16_to_f64(xb as u16);
+                        if x.is_nan() || x <= 0.0 {
+                            0u64
+                        } else if x >= 1.0 {
+                            0x3c00
+                        } else {
+                            xb
+                        }
+                    })
+                    .collect(),
+            )
+        },
+        false,
+    );
+
+    let cmp_body = |fb: &mut FunctionBuilder<'_>, xs: &[Value]| {
+        let b = ops::sm53_float_compare(fb, FloatPredicate::Olt, h2, xs[0], xs[1])?;
+        let one = ops::splat(fb, vec(int(32), 2), 1)?;
+        let zero = ops::splat(fb, vec(int(32), 2), 0)?;
+        fb.select(b, one, zero)
+    };
+    let cmp_m = kernel(&[h2, h2], vec(int(32), 2), &cmp_body).unwrap();
+    verify_native(&cmp_m).unwrap();
+    check(
+        "native SM53 half compare",
+        &[h2, h2],
+        vec(int(32), 2),
+        &cmp_body,
+        &pair_cases,
+        &|c| {
+            Some(
+                c[0].iter()
+                    .zip(&c[1])
+                    .map(|(&xb, &yb)| {
+                        u64::from(f16_to_f64(xb as u16) < f16_to_f64(yb as u16))
+                    })
+                    .collect(),
+            )
+        },
+        false,
+    );
 }
 
 #[test]
@@ -441,17 +573,23 @@ fn native_sm53_conversion_serializes_explicit_nearest_even() {
         let words = crate::spirv::serialize::serialize(module).unwrap().words;
         let mut at = 5;
         let mut rounding = 0;
+        let mut fadd = 0;
         while at < words.len() {
             let count = (words[at] >> 16) as usize;
-            if words[at] & 0xffff == crate::spv::Op::Decorate as u32
+            let op = words[at] & 0xffff;
+            if op == crate::spv::Op::Decorate as u32
                 && words[at + 2] == crate::spv::Decoration::FPRoundingMode as u32
             {
                 assert_eq!(words[at + 3], crate::spv::FPRoundingMode::RTE as u32);
                 rounding += 1;
             }
+            if op == crate::spv::Op::FAdd as u32 {
+                fadd += 1;
+            }
             at += count;
         }
         assert_eq!(rounding, usize::from(native));
+        assert_eq!(fadd, usize::from(!native));
     }
 }
 

@@ -65,7 +65,7 @@ void nvxnu_wake()
 	++wakeCalls;
 }
 
-bool stats_on()
+bool stamps_on()
 {
 	return diagnostic;
 }

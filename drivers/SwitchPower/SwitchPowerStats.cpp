@@ -16,8 +16,7 @@
 #include "SwitchEMC.h"
 #include "SwitchIrqSources.h"
 
-// ArmCpu's per-core interrupt counts, each written only by its own core (ArmCpu.cpp).
-extern "C" volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8], armcpu_core_spi[8];
+extern "C" void armcpu_read_core_irq_counts(uint32_t cpu, uint32_t *timer, uint32_t *sgi, uint32_t *spi);
 
 namespace {
 constexpr uint32_t kCores = 4;
@@ -74,11 +73,10 @@ uint32_t gIrqSeen[3][kCores];
 
 size_t appendInterrupts(char *line, size_t size, size_t n)
 {
-    volatile uint32_t *const counts[3] = {armcpu_core_timer, armcpu_core_sgi, armcpu_core_spi};
     for (uint32_t cpu = 0; cpu < kCores && n < size; ++cpu) {
-        uint32_t now[3];
+        uint32_t now[3] = {};
+        armcpu_read_core_irq_counts(cpu, &now[0], &now[1], &now[2]);
         for (unsigned kind = 0; kind < 3; ++kind) {
-            now[kind] = __atomic_load_n(&counts[kind][cpu], __ATOMIC_RELAXED);
             const uint32_t seen = gIrqSeen[kind][cpu];
             gIrqSeen[kind][cpu] = now[kind];
             now[kind] -= seen;

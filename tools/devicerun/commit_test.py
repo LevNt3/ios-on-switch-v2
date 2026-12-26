@@ -4,6 +4,7 @@ import unittest
 
 from tools.devicerun import commit, devicerun
 from tools.devicerun.rules import INFO, NO_DATA
+from tools.devicerun.test_support import make_record
 
 LATE = (
     'SwitchCommit: {name}[393] thread 0x142f 47/47 FX UI: {ms} ms since its idle wait ended (the one before 50 ms '
@@ -30,15 +31,7 @@ TOUCH = (
 
 
 def record(message: str, second: int) -> dict:
-    return {
-        'timestamp': f'2026-11-23 09:00:{second:02d}.000000+0000',
-        'bootUUID': 'BOOTA000',
-        'processImagePath': '/System/Library/Kernels/kernel.development',
-        'subsystem': '',
-        'category': '',
-        'messageType': 'Default',
-        'eventMessage': message,
-    }
+    return make_record(message, second=second, boot='BOOTA000', date='2026-11-23 09:00', tz='+0000')
 
 
 def run(*messages: str) -> tuple[dict, dict]:

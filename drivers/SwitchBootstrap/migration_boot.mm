@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static constexpr unsigned switch_migration_command_budget_ms = 450000;
+static constexpr unsigned switch_migration_command_budget_ms = 600000;
 static constexpr unsigned switch_migration_max_attempts = 3;
 static const char switch_migration_native_sentinel[] = "/private/var/datamigrator/migrate";
 static const char switch_migration_native_marker[] = "/private/var/Switch/system-app-migration";
@@ -216,15 +216,18 @@ static int switch_migration_fail_closed(NSString *base, NSString *root, NSString
 static int switch_migration_record_failure(NSString *base, NSString *generation, const char *phase, int error,
                                            unsigned attempt, NSArray<NSString *> *loaded)
 {
-    switch_bootstrap_readiness(0);
+    // A LaunchServices timeout after runtime started must not tear down verified daemons (such as sshd).
+    const BOOL keepRuntime = error == ETIMEDOUT && !strcmp(phase, "register-apps");
+    if (!keepRuntime)
+        switch_bootstrap_readiness(0);
     const int saved = switch_migration_write(base, generation, SwitchMigrationFailed, phase, error, attempt);
-    if (loaded.count) {
+    if (!keepRuntime && loaded.count) {
         switch_bootstrap_set_budget(15000);
         switch_bootstrap_unload_daemons(loaded);
     }
     if (!saved) {
-        if (error == ETIMEDOUT && switch_migration_timeout_retryable_phase(@(phase)) &&
-            attempt < switch_migration_max_attempts) {
+        if (keepRuntime || (error == ETIMEDOUT && switch_migration_timeout_retryable_phase(@(phase)) &&
+                            attempt < switch_migration_max_attempts)) {
             (void)switch_migration_request(base, generation);
         } else {
             switch_migration_clear_native(base);
@@ -256,13 +259,16 @@ int switch_migration_boot(NSString *base, NSString *root, NSString *generation)
     }
     const BOOL unscheduled =
         previous == SwitchMigrationFailed && recordedError == ECANCELED && [lastPhase isEqualToString:@"unscheduled"];
+    const BOOL registrationTimedOut =
+        previous == SwitchMigrationFailed && recordedError == ETIMEDOUT && [lastPhase isEqualToString:@"register-apps"];
     const BOOL cancelled = previous == SwitchMigrationFailed && recordedError == ECANCELED;
     const BOOL timedOut = previous == SwitchMigrationFailed && recordedError == ETIMEDOUT;
     const BOOL working = previous == SwitchMigrationWorking;
     const BOOL retryablePhase =
         timedOut ? switch_migration_timeout_retryable_phase(lastPhase) : switch_migration_retryable_phase(lastPhase);
     const BOOL retrying =
-        unscheduled || ((working || cancelled || timedOut) && retryablePhase && attempt < switch_migration_max_attempts);
+        unscheduled || registrationTimedOut ||
+        ((working || cancelled || timedOut) && retryablePhase && attempt < switch_migration_max_attempts);
     if (!retrying && (working || previous == SwitchMigrationFailed))
         return switch_migration_fail_closed(base, root, generation, previous, lastPhase, attempt, recovery || !home);
     const BOOL install = previous == SwitchMigrationMissing;
@@ -270,7 +276,10 @@ int switch_migration_boot(NSString *base, NSString *root, NSString *generation)
     const BOOL resume = retrying && !retryFull;
     const BOOL fullPrepare = install || retryFull;
     const BOOL migrating = install || retrying;
-    const unsigned activeAttempt = (retrying && !unscheduled) ? attempt + 1 : 1;
+    const unsigned activeAttempt =
+        (retrying && !unscheduled)
+            ? (attempt < switch_migration_max_attempts ? attempt + 1 : switch_migration_max_attempts)
+            : 1;
     if (recovery && migrating)
         return switch_migration_recovery(base, root, fullPrepare);
     if (fullPrepare && home) {
@@ -290,7 +299,7 @@ int switch_migration_boot(NSString *base, NSString *root, NSString *generation)
     const BOOL resumeRuntime = resume && [lastPhase isEqualToString:@"runtime"];
     const BOOL resumeRegistration =
         resume && ([lastPhase isEqualToString:@"registration"] || [lastPhase isEqualToString:@"register-apps"]);
-    const BOOL registerApps = (migrating && !resumeRuntime) || !home || recovery;
+    const BOOL registerApps = migrating || !home || recovery;
     const char *resumePhase = resumeRegistration ? "registration" : (lastPhase ? lastPhase.UTF8String : "validation");
     const char *phase = fullPrepare ? "preparation" : resumePhase;
     if (fullPrepare)
@@ -312,28 +321,31 @@ int switch_migration_boot(NSString *base, NSString *root, NSString *generation)
             error = switch_migration_wait();
         if (!error && migrating)
             switch_migration_clear_native(base);
+    }
+    NSMutableArray *loaded = [NSMutableArray new];
+    BOOL ranRuntime = NO;
+    if (!error && !recovery && (!ready || migrating)) {
+        phase = "runtime";
+        if (migrating && !resumeRuntime && !resumeRegistration)
+            error = switch_migration_write(base, generation, SwitchMigrationWorking, phase, 0, activeAttempt);
+        // Each command enforces the budget: a job that runs out of it is skipped alone, and loaded jobs stay loaded.
         if (!error) {
-            phase = "register-apps";
-            if (migrating && !resumeRuntime && !resumeRegistration)
-                error =
-                    switch_migration_write(base, generation, SwitchMigrationWorking, "registration", 0, activeAttempt);
+            ranRuntime = YES;
+            error = switch_bootstrap_start_runtime(root, loaded);
         }
+        if (!error)
+            error = switch_bootstrap_readiness(1);
+    }
+    if (!error && registerApps) {
+        if (ranRuntime)
+            switch_bootstrap_set_budget(switch_migration_command_budget_ms);
+        phase = "register-apps";
+        if (migrating && !resumeRegistration)
+            error = switch_migration_write(base, generation, SwitchMigrationWorking, "registration", 0, activeAttempt);
         if (!error && !switch_bootstrap_remaining_ms())
             error = ETIMEDOUT;
         else if (!error)
             error = switch_bootstrap_register_apps(recovery != 0);
-    }
-    NSMutableArray *loaded = [NSMutableArray new];
-    if (!error && !recovery && (!ready || migrating)) {
-        phase = "runtime";
-        if (migrating && !resumeRuntime)
-            error = switch_migration_write(base, generation, SwitchMigrationWorking, phase, 0, activeAttempt);
-        if (!error)
-            error = switch_bootstrap_start_runtime(root, loaded);
-        if (!error && !switch_bootstrap_remaining_ms())
-            error = ETIMEDOUT;
-        if (!error)
-            error = switch_bootstrap_readiness(1);
     }
     if (!error) {
         const SwitchMigrationStatus result = recovery ? SwitchMigrationRepair : SwitchMigrationComplete;

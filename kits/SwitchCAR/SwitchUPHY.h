@@ -21,7 +21,7 @@ typedef void (*switch_uphy_listener)(void *context, bool ready);
 void switch_uphy_listen(switch_uphy_listener listener, void *context);
 // The PLL's owner, thread context. The listener runs on the caller's thread before this returns.
 void switch_uphy_announce(bool ready);
-// The last announcement. Lock-free, so a listener may read it under its own lane lock.
+// The last announcement. Safe to read from a listener or under its own lane lock.
 bool switch_uphy_ready(void);
 // SC7 is about to take the PLL: not ready, without a listener call. Suspend path.
 void switch_uphy_lost(void);

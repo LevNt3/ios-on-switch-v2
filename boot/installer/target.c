@@ -4,6 +4,7 @@
 #include "manifest.h"
 
 #include <string.h>
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 const uint8_t switch_gpt_apfs[16] = {0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11,
                                      0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac};
@@ -17,19 +18,17 @@ static const char *const fresh_names[] = {"l4t", "userdata", "UDA"};
 
 static uint32_t le32(const uint8_t *p)
 {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+    return switch_le32(p);
 }
 
 static uint64_t le64(const uint8_t *p)
 {
-    return le32(p) | (uint64_t)le32(p + 4) << 32;
+    return switch_le64(p);
 }
 
 static void put32(uint8_t *p, uint32_t v)
 {
-    for (int i = 0; i < 4; i++) {
-        p[i] = (uint8_t)(v >> (8 * i));
-    }
+    switch_put_le32(p, v);
 }
 
 static int all_zero(const uint8_t *p, uint32_t n)

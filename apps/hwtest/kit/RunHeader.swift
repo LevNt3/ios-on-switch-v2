@@ -79,7 +79,7 @@ struct RunHeader: View {
         let planned = max(progress.planned, 1)
         return VStack(alignment: .leading, spacing: 6) {
             ProgressView(value: Double(min(progress.finished, planned)), total: Double(planned))
-            Text("\(progress.finished) of \(progress.planned) · \(list.current?.test.name ?? "")")
+            Text("\(progress.finished) of \(progress.planned) · \(list.current?.name ?? "")")
                 .font(.headline).lineLimit(1)
             Text("\(progress.pass) pass · \(progress.fail) fail · \(progress.skip) skip so far")
                 .font(.footnote).foregroundStyle(.secondary)

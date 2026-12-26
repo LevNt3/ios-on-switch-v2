@@ -99,12 +99,12 @@ struct ResolveCostTest: HWTest {
         var runs = Runs()
         for _ in 0 ..< Self.runs {
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].resolveTexture = resolve
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = Self.clear
-                pass.colorAttachments[0].storeAction = resolve == nil ? .dontCare : .multisampleResolve
+                let pass = GPU.pass(
+                    target,
+                    store: resolve == nil ? .dontCare : .multisampleResolve,
+                    clear: Self.clear,
+                    resolve: resolve
+                )
                 commands.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
             }
             times.append(timing.gpuMilliseconds)

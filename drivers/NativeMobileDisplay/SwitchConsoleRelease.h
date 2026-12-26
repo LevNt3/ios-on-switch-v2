@@ -9,10 +9,7 @@ extern "C" void native_legacy_console_released(void)
     IOWorkLoop *loop = display ? display->getWorkLoop() : nullptr;
     if (!loop)
         return;
-    loop->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<NativeLegacyDisplay *>(owner)->consoleReleasedKick();
-            return kIOReturnSuccess;
-        },
-        display);
+    switch_run_on_workloop(loop, display, [display] {
+        display->consoleReleasedKick();
+    });
 }

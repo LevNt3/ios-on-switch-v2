@@ -9,6 +9,33 @@
 #define BOOT_KHZ 76800
 
 static struct tgm_napll_state tgm_napll;
+static int tgm_clk_last_raised_khz;
+
+int tgm_clk_raised_khz(void)
+{
+	return READ_ONCE(tgm_clk_last_raised_khz);
+}
+
+#if defined(SWITCH_RECORDER) && SWITCH_RECORDER
+#include "../../kernel/switch/include/switch/recorder_clock.h"
+
+/* XNU kernel/switch/recorder (--//kernel:recorder) */
+__attribute__((weak)) void switch_recorder_clock(unsigned int clock, uint64_t value)
+{
+	(void)clock;
+	(void)value;
+}
+#endif
+
+/* Every rate the GPC clock took, for the flight recorder. */
+static void clock_noted(u32 khz)
+{
+#if defined(SWITCH_RECORDER) && SWITCH_RECORDER
+	switch_recorder_clock(SWITCH_RECORDER_CLOCK_GPU, khz);
+#else
+	(void)khz;
+#endif
+}
 
 static uint32_t napll_rd32(void *arg, uint32_t reg)
 {
@@ -46,7 +73,7 @@ static int clk_prog_fixed_khz(struct nvkm_device *device, u32 khz)
 	return ret;
 }
 
-static int clk_prog_khz(struct nvkm_device *device, u32 khz)
+static int clk_prog_rate(struct nvkm_device *device, u32 khz)
 {
 	if (tgm_napll.active) {
 		struct tgm_napll_io io = napll_io(device);
@@ -64,6 +91,15 @@ static int clk_prog_khz(struct nvkm_device *device, u32 khz)
 		return tgm_napll_reprogram(&io, &tgm_napll, khz);
 	}
 	return clk_prog_fixed_khz(device, khz);
+}
+
+static int clk_prog_khz(struct nvkm_device *device, u32 khz)
+{
+	const int ret = clk_prog_rate(device, khz);
+
+	if (!ret)
+		clock_noted(khz);
+	return ret;
 }
 
 void tgm_clk_suspend(struct nvkm_device *device)
@@ -91,8 +127,11 @@ static int clk_state(struct nvkm_device *device, const char *what, int ret, u32 
 		   "BUS_INTR %08x\n",
 		   what, ret, cfg, coeff, dvfs1, coeff & 0xff, (coeff >> 8) & 0xff,
 		   (coeff >> 16) & 0x3f, vco, out, now, ring, bus);
-	return !ret && tgm_napll_cfg_running(cfg, dvfs1) && (vco & 1) && !(out & 0x3f3f) &&
-	       now == (int)khz && !badf(ring) && (ring & 1) && !(bus & 0x8);
+	if (ret || !tgm_napll_cfg_running(cfg, dvfs1) || !(vco & 1) || (out & 0x3f3f) ||
+	    now != (int)khz || badf(ring) || !(ring & 1) || (bus & 0x8))
+		return 0;
+	clock_noted(khz);
+	return 1;
 }
 
 int tgm_clk_raise(char *line, unsigned int len)
@@ -113,6 +152,7 @@ int tgm_clk_raise(char *line, unsigned int len)
 	int try_napll = 0;
 
 	tgm_napll.active = 0;
+	WRITE_ONCE(tgm_clk_last_raised_khz, 0);
 	na_khz = tgm_napll_select_rate_khz(GPU_NAPLL_TARGET_KHZ, ceil_uv, 0, tegra_gm20b_dvfs_khz,
 					   tegra_gm20b_dvfs_na_uv, speedo, &na_best);
 	fixed_khz = tgm_napll_select_rate_khz(GPU_FIXED_TARGET_KHZ, ceil_uv, FIXED_PLL_MARGIN_PCT,
@@ -124,14 +164,17 @@ int tgm_clk_raise(char *line, unsigned int len)
 	target_khz = try_napll ? na_khz : fixed_khz;
 
 	if (target_khz <= (u32)BOOT_KHZ) {
+		const int cur = nvkm_clk_read(device->clk, nv_clk_src_gpc);
+		WRITE_ONCE(tgm_clk_last_raised_khz, cur);
 		nvxnu_log("tegra-gm20b: no GPU rate above %u kHz fits %d uV ceiling (speedo %d): "
 			  "GPU stays at %d kHz\n",
-			  (u32)BOOT_KHZ, ceil_uv, speedo,
-			  nvkm_clk_read(device->clk, nv_clk_src_gpc));
+			  (u32)BOOT_KHZ, ceil_uv, speedo, cur);
 		return 0;
 	}
-	if (!try_napll && nvkm_clk_read(device->clk, nv_clk_src_gpc) == (int)target_khz)
+	if (!try_napll && nvkm_clk_read(device->clk, nv_clk_src_gpc) == (int)target_khz) {
+		WRITE_ONCE(tgm_clk_last_raised_khz, (int)target_khz);
 		return 0;
+	}
 
 	ret = tegra_gm20b_rail_get_uv(&uv);
 	nvxnu_step("tegra-gm20b: CLK step: chip %03x speedo %d ceil %d uV (NA %u/%u kHz, "
@@ -149,9 +192,11 @@ int tgm_clk_raise(char *line, unsigned int len)
 			   uv, ret);
 	}
 	if (ret || uv != ceil_uv) {
+		const int cur = nvkm_clk_read(device->clk, nv_clk_src_gpc);
+		WRITE_ONCE(tgm_clk_last_raised_khz, cur);
 		nvxnu_log("tegra-gm20b: %u kHz: VDD_GPU %d uV (ret %d), %d uV required; GPU stays "
 			  "at %d kHz\n",
-			  target_khz, uv, ret, ceil_uv, nvkm_clk_read(device->clk, nv_clk_src_gpc));
+			  target_khz, uv, ret, ceil_uv, cur);
 		return 0;
 	}
 
@@ -163,6 +208,7 @@ int tgm_clk_raise(char *line, unsigned int len)
 				      &tgm_napll);
 		if (clk_state(device, "raised NAPLL", ret, na_khz)) {
 			u32 coeff = nvkm_rd32(device, TGM_GPCPLL_COEFF_R);
+			WRITE_ONCE(tgm_clk_last_raised_khz, (int)na_khz);
 			nvxnu_log("tegra-gm20b: GPU clock %d kHz (NAPLL %s M %u N %u PL %u, "
 				  "coeff %u ext_cal %d), VDD_GPU %d uV\n",
 				  nvkm_clk_read(device->clk, nv_clk_src_gpc),
@@ -182,6 +228,7 @@ int tgm_clk_raise(char *line, unsigned int len)
 		ret = clk_prog_fixed_khz(device, fixed_khz);
 		if (clk_state(device, "raised fixed", ret, fixed_khz)) {
 			u32 coeff = nvkm_rd32(device, TGM_GPCPLL_COEFF_R);
+			WRITE_ONCE(tgm_clk_last_raised_khz, (int)fixed_khz);
 			nvxnu_log("tegra-gm20b: GPU clock %d kHz (GPCPLL M %u N %u PL %u), "
 				  "VDD_GPU %d uV\n",
 				  nvkm_clk_read(device->clk, nv_clk_src_gpc), coeff & 0xff,
@@ -192,6 +239,7 @@ int tgm_clk_raise(char *line, unsigned int len)
 
 	back = clk_prog_fixed_khz(device, (u32)BOOT_KHZ);
 	if (clk_state(device, "back to the boot rate", back, (u32)BOOT_KHZ)) {
+		WRITE_ONCE(tgm_clk_last_raised_khz, BOOT_KHZ);
 		nvxnu_log("tegra-gm20b: GPCPLL did not settle at %u kHz (ret %d); back at %u "
 			  "kHz\n",
 			  target_khz, ret, (u32)BOOT_KHZ);
@@ -230,7 +278,9 @@ int tgm_clk_raise(char *line, unsigned int len)
 
 extern uint64_t
 native_display_last_swap_ns(void); /* NativeLegacyDisplay.cpp: validateSwap's last call, 0: none */
+extern int tgm_display_is_on(void);
 struct idle_state tgm_idle;
+#include "SwitchGpuExternalSwap.h"
 
 #include "SwitchGpuIdleDeadline.h"
 
@@ -253,7 +303,9 @@ static int pl_switch(u32 pl)
 		/* NOLINTNEXTLINE(bugprone-signed-bitwise,readability-isolate-declaration) */
 		nvkm_mask(device, GPC2CLK_OUT_R, 0x3f00, 2 << 8);
 		nvkm_rd32(device, GPC2CLK_OUT_R);
+		preempt_enable();
 		udelay(2);
+		preempt_disable();
 		if (!(old & pl)) { /* an interim PL that shares a set bit with both ends */
 			u32 a = old | (1u << (unsigned int)(__builtin_ffs((int)pl) - 1));
 			u32 b = pl | (1u << (unsigned int)(__builtin_ffs((int)old) - 1));
@@ -261,7 +313,9 @@ static int pl_switch(u32 pl)
 				  (coeff & ~(0x3fu << 16)) | ((a < b ? a : b) << 16));
 		}
 		nvkm_wr32(device, GPCPLL_COEFF_R, (coeff & ~(0x3fu << 16)) | (pl << 16));
+		preempt_enable();
 		udelay(2);
+		preempt_disable();
 		/* nouveau's nvkm_mask computes in int and declares two locals. */
 		/* NOLINTNEXTLINE(bugprone-signed-bitwise,readability-isolate-declaration) */
 		nvkm_mask(device, GPC2CLK_OUT_R, 0x3f00, 0);
@@ -272,13 +326,14 @@ static int pl_switch(u32 pl)
 		preempt_enable();
 	}
 	back = nvkm_rd32(device, GPCPLL_COEFF_R);
-	return ((back >> 16) & 0x3f) == pl &&
-			       tgm_napll_cfg_running(nvkm_rd32(device, GPCPLL_CFG_R),
-						     nvkm_rd32(device, TGM_GPCPLL_DVFS1_R)) &&
-			       (nvkm_rd32(device, SEL_VCO_R) & 1) &&
-			       !(nvkm_rd32(device, GPC2CLK_OUT_R) & 0x3f3f)
-		       ? 0
-		       : -EIO;
+	if (((back >> 16) & 0x3f) != pl ||
+	    !tgm_napll_cfg_running(nvkm_rd32(device, GPCPLL_CFG_R),
+				   nvkm_rd32(device, TGM_GPCPLL_DVFS1_R)) ||
+	    !(nvkm_rd32(device, SEL_VCO_R) & 1) || (nvkm_rd32(device, GPC2CLK_OUT_R) & 0x3f3f))
+		return -EIO;
+	if (tgm_idle.vco_khz && pl)
+		clock_noted(tgm_idle.vco_khz / (2u * pl));
+	return 0;
 }
 
 #include "SwitchGpuClockControl.h"
@@ -290,7 +345,8 @@ u64 tgm_idle_raise(void)
 	u64 dt = 0;
 
 	nvxnu_mutex_lock(tgm_idle.clk);
-	if (READ_ONCE(tgm_idle.low)) {
+	if (READ_ONCE(tgm_idle.on) && READ_ONCE(tgm_idle.low) && !READ_ONCE(tgm_gpu.railed) &&
+	    !READ_ONCE(tgm_gpu.shutting_down) && !nvxnu_irq_is_off()) {
 		t0 = stats_on() ? nvxnu_nanotime() : 0;
 		if (pl_switch(tgm_idle.run_pl)) {
 			idle_fail("raise", tgm_idle.run_pl);
@@ -313,19 +369,22 @@ u64 tgm_idle_raise(void)
 static void idle_drop(void *arg)
 {
 	u64 now = 0;
+	const u64 drop_ns = tgm_display_is_on() ? IDLE_DROP_NS : (100ULL * 1000000ULL);
 
 	(void)arg;
 	nvxnu_mutex_lock(tgm_idle.clk);
 	now = nvxnu_nanotime();
-	if (READ_ONCE(tgm_idle.on) && !READ_ONCE(tgm_idle.low) && !idle_in_flight() &&
+	if (READ_ONCE(tgm_idle.on) && !READ_ONCE(tgm_idle.low) && !READ_ONCE(tgm_gpu.railed) &&
+	    !READ_ONCE(tgm_gpu.shutting_down) && !nvxnu_irq_is_off() && !idle_in_flight() &&
 	    now >= __atomic_load_n(&tgm_idle.service_until, __ATOMIC_SEQ_CST) &&
-	    now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) >= IDLE_DROP_NS &&
-	    now - native_display_last_swap_ns() >= IDLE_DROP_NS) {
+	    now - __atomic_load_n(&tgm_idle.last_busy, __ATOMIC_SEQ_CST) >= drop_ns &&
+	    now - native_display_last_swap_ns() >= drop_ns &&
+	    now - tgm_external_last_swap_ns() >= drop_ns) {
 		if ((nvkm_rd32(tgm_gpu.device, GPCPLL_COEFF_R) & 0xffff) != tgm_idle.vco_coeff ||
 		    pl_switch(tgm_idle.idle_pl)) {
 			idle_fail("drop", tgm_idle.idle_pl);
 		} else {
-			WRITE_ONCE(tgm_idle.low, 1);
+			__atomic_store_n(&tgm_idle.low, 1, __ATOMIC_RELEASE);
 			if (stats_on()) {
 				tgm_idle.drops++;
 				tgm_idle.low_since = nvxnu_nanotime();
@@ -478,6 +537,11 @@ void tgm_idle_start(void)
 		up = nvxnu_nanotime() - t0;
 		at_run = gpc_counted_khz();
 #endif
+	}
+	clock_policy_sync_locked();
+	if (tgm_idle.run_pl != pl && !READ_ONCE(tgm_idle.low)) {
+		if (pl_switch(tgm_idle.run_pl))
+			idle_fail("policy", tgm_idle.run_pl);
 	}
 	tgm_idle.log_start = nvxnu_nanotime();
 	__atomic_store_n(&tgm_idle.last_busy, tgm_idle.log_start, __ATOMIC_SEQ_CST);

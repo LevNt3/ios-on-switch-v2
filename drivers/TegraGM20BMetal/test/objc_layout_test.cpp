@@ -80,6 +80,38 @@ TEST(GM20BObjcLayout, WhatTheEncodingCannotLayOutIsRefused)
     EXPECT_FALSE(gm20b::objc::structFields("Q", fields, size));
     EXPECT_TRUE(gm20b::objc::structFields("{S=\"p\"^{Incomplete}\"c\"c}", fields, size));
     EXPECT_EQ(size, 16u);
+    EXPECT_TRUE(gm20b::objc::structFields("{S=\"p\"^v\"c\"c}", fields, size));
+    EXPECT_EQ(size, 16u);
+}
+
+TEST(GM20BObjcLayout, AnonymousUnionsAndBitfieldUnionsExposePlainMembers)
+{
+    const char *kTexturePrivate =
+        "{MTLTextureDescriptorPrivate=\"textureType\"Q\"pixelFormat\"Q\"width\"Q\"height\"Q\"depth\"Q"
+        "\"mipmapLevelCount\"Q\"sampleCount\"Q\"arrayLength\"Q\"zeroFill\"B\"rotation\"Q\"framebufferOnly\"B"
+        "\"isDrawable\"B\"swizzle\"I\"writeSwizzleEnabled\"B\"compressionMode\"Q\"\"(?=\"textureUsage\"Q\"usage\"Q)"
+        "\"resourceOptions\"Q\"sparseSurfaceDefaultValue\"Q\"allowGPUOptimizedContents\"B\"forceResourceIndex\"B"
+        "\"resourceIndex\"Q\"protectionOptions\"Q\"compressionFootprint\"Q\"compressionType\"q"
+        "\"colorSpaceConversionMatrix\"Q\"writeAccessPattern\"q\"placementSparsePageSize\"q\"resolvedUsage\"Q"
+        "\"cpuCacheMode\"Q\"storageMode\"Q}";
+    std::vector<gm20b::objc::Field> fields;
+    size_t size = 0;
+    ASSERT_TRUE(gm20b::objc::structFields(kTexturePrivate, fields, size));
+    EXPECT_EQ(size, 232u - 16u);
+    ASSERT_NE(gm20b::objc::field(fields, "usage", 'Q'), nullptr);
+    ASSERT_NE(gm20b::objc::field(fields, "storageMode", 'Q'), nullptr);
+    ASSERT_NE(gm20b::objc::field(fields, "swizzle", 'I'), nullptr);
+
+    const char *kBitfieldUnion =
+        "{P=\"a\"Q\"\"(?=\"miscHash\"[2I]\"\"{?=\"x\"b2\"y\"b1})\"pad\"^v\"label\"@\"NSString\"}";
+    EXPECT_FALSE(gm20b::objc::structFields(kBitfieldUnion, fields, size));
+    ASSERT_TRUE(gm20b::objc::structFieldsAllowBitfieldUnions(kBitfieldUnion, fields, size));
+    EXPECT_EQ(size, 32u);
+    ASSERT_NE(gm20b::objc::field(fields, "miscHash", '['), nullptr);
+    EXPECT_EQ(gm20b::objc::field(fields, "miscHash", '[')->offset, 8u);
+    ASSERT_NE(gm20b::objc::field(fields, "label", '@'), nullptr);
+    EXPECT_EQ(gm20b::objc::field(fields, "label", '@')->offset, 24u);
+    EXPECT_FALSE(gm20b::objc::structFieldsAllowBitfieldUnions("{P=\"\"(?=\"\"{?=\"x\"b2})}", fields, size));
 }
 
 }  // namespace

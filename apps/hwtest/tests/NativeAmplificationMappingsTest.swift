@@ -35,6 +35,44 @@ struct NativeAmplificationMappingsTest: NativeObjectTest {
     fragment float4 mapped_color(Out in [[stage_in]]) { return in.color; }
     """
 
+    static func mappedPipeline(
+        _ gpu: GPU, library: MTLLibrary, vertex: String = "mapped_quad", count: Int = 2
+    ) throws -> MTLRenderPipelineState {
+        try gpu.render(library: library, vertex: vertex, fragment: "mapped_color", format: .rgba8Unorm) {
+            $0.inputPrimitiveTopology = .triangle
+            $0.maxVertexAmplificationCount = count
+        }
+    }
+
+    static func drawMappedPair(
+        _ gpu: GPU, pipeline: MTLRenderPipelineState,
+        mappings: [MTLVertexAmplificationViewMapping],
+        work: inout NativeWork, recordTarget: Bool = false
+    ) async throws -> Int {
+        let t = try Layering.array(gpu, size, layers: 2)
+        if recordTarget { work.objects.append(t) }
+        let half = Double(size / 2)
+        let timing = try await gpu.run { commands in
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(t, clear: GPU.black, arrayLength: 2))!
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setViewports([
+                MTLViewport(originX: 0, originY: 0, width: half, height: Double(size), znear: 0, zfar: 1),
+                MTLViewport(originX: half, originY: 0, width: half, height: Double(size), znear: 0, zfar: 1),
+            ])
+            var mappings = mappings
+            encoder.setVertexAmplificationCount(2, viewMappings: &mappings)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+        }
+        work.paths.append(timing.path)
+        return try await Layering.wrong(gpu, t, paths: &work.paths) { layer, x, _ in
+            let left = x < size / 2
+            if layer == 0 && left { return [255, 0, 0, 255] }
+            if layer == 1 && !left { return [0, 255, 0, 255] }
+            return [0, 0, 0, 255]
+        }
+    }
+
     func exercise(_ gpu: GPU, _ metrics: inout Metrics) async throws -> NativeWork {
         let device = gpu.device
         var work = NativeWork()
@@ -57,45 +95,16 @@ struct NativeAmplificationMappingsTest: NativeObjectTest {
             return work
         }
         let library = try await device.makeLibrary(source: Self.source, options: nil)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "mapped_quad")
-        descriptor.fragmentFunction = library.makeFunction(name: "mapped_color")
-        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        descriptor.inputPrimitiveTopology = .triangle
-        descriptor.maxVertexAmplificationCount = 2
-        let pipeline = try await device.makeRenderPipelineState(descriptor: descriptor)
-        let t = try Layering.array(gpu, Self.size, layers: 2)
+        let pipeline = try Self.mappedPipeline(gpu, library: library)
         work.objects.append(pipeline)
-        work.objects.append(t)
-        let half = Double(Self.size / 2)
-        let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.renderTargetArrayLength = 2
-            pass.colorAttachments[0].texture = t
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-            encoder.setRenderPipelineState(pipeline)
-            encoder.setViewports([
-                MTLViewport(originX: 0, originY: 0, width: half, height: Double(Self.size), znear: 0, zfar: 1),
-                MTLViewport(originX: half, originY: 0, width: half, height: Double(Self.size), znear: 0, zfar: 1),
-            ])
-            var mappings = [
+        let wrong = try await Self.drawMappedPair(
+            gpu, pipeline: pipeline,
+            mappings: [
                 MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: 0, renderTargetArrayIndexOffset: 0),
                 MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: 1, renderTargetArrayIndexOffset: 1),
-            ]
-            encoder.setVertexAmplificationCount(2, viewMappings: &mappings)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            encoder.endEncoding()
-        }
-        work.paths.append(timing.path)
-        let wrong = try await Layering.wrong(gpu, t, paths: &work.paths) { layer, x, _ in
-            let left = x < Self.size / 2
-            if layer == 0 && left { return [255, 0, 0, 255] }
-            if layer == 1 && !left { return [0, 255, 0, 255] }
-            return [0, 0, 0, 255]
-        }
+            ],
+            work: &work, recordTarget: true
+        )
         metrics.set("wrong_texels", wrong)
         if wrong != 0 { work.failures.append("\(wrong) texels outside their amplification's layer and viewport") }
         if largest == NativeAnswers.amplifications {
@@ -108,23 +117,13 @@ struct NativeAmplificationMappingsTest: NativeObjectTest {
     func drawEach(
         _ gpu: GPU, _ library: MTLLibrary, count: Int, _ work: inout NativeWork, _ metrics: inout Metrics
     ) async throws {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "ided_quad")
-        descriptor.fragmentFunction = library.makeFunction(name: "mapped_color")
-        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        descriptor.inputPrimitiveTopology = .triangle
-        descriptor.maxVertexAmplificationCount = count
-        let pipeline = try await gpu.device.makeRenderPipelineState(descriptor: descriptor)
+        let pipeline = try Self.mappedPipeline(gpu, library: library, vertex: "ided_quad", count: count)
         let t = try Layering.array(gpu, Self.size, layers: count)
         work.objects += [pipeline, t]
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.renderTargetArrayLength = count
-            pass.colorAttachments[0].texture = t
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(
+                descriptor: GPU.pass(t, clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0), arrayLength: count)
+            )!
             encoder.setRenderPipelineState(pipeline)
             var mappings = (0 ..< count).map {
                 MTLVertexAmplificationViewMapping(viewportArrayIndexOffset: 0, renderTargetArrayIndexOffset: UInt32($0))

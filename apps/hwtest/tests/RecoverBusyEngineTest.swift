@@ -24,10 +24,7 @@ struct RecoverBusyEngineTest: HWTest {
     static let floats: [UInt32] = [1_045_220_557, 1_053_609_165, 1_058_642_330, 1_065_353_216]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let runner: BenchRunner
         let probeBench: BenchRunner
         let fills: [BenchExperiment]
@@ -38,16 +35,7 @@ struct RecoverBusyEngineTest: HWTest {
         } catch {
             return .fail("the bench did not open: \(error)")
         }
-        let compositor = await context.onStage { stage -> RecoverCompositorProbe in
-            let probe = RecoverCompositorProbe(device: gpu.device, bench: probeBench)
-            probe.probe.frame = CGRect(x: stage.bounds.width - 58, y: 10, width: 48, height: 48)
-            probe.probe.contentsScale = UIScreen.main.scale
-            stage.layer.addSublayer(probe.probe)
-            return probe
-        }
-        await MainActor.run { compositor.start() }
-        try await Task.sleep(nanoseconds: 500_000_000)
-        await MainActor.run { compositor.measure() }
+        let compositor = try await RecoverCompositorProbe.stageAndWarmUp(context, device: gpu.device, bench: probeBench)
 
         var statuses: [String] = []
         for _ in 0 ..< Self.rounds {
@@ -58,25 +46,17 @@ struct RecoverBusyEngineTest: HWTest {
             // the save that cannot complete comes when the compositor's next kick switches GR away
             try await Task.sleep(nanoseconds: 1_500_000_000)
         }
-        await MainActor.run { compositor.stop() }
-        let presented = await MainActor.run { compositor.presented }
-        let fillErrors = await MainActor.run { compositor.fillErrors }
-        await context.clearStage()
+        let probeReport = await RecoverCompositorProbe.stopAndClear(compositor, context)
 
-        let shown = Pacing(times: presented.sorted(), period: 1.0 / 60)
-        let gapMs = shown.intervals.max() ?? 0
         var metrics = Metrics()
         metrics.set("rounds", Self.rounds)
         metrics.set("bench", String(statuses.joined(separator: ",").prefix(200)))
-        metrics.set("present_gap_ms", gapMs, digits: 1)
-        metrics.set("gap_bound_ms", Self.gapBoundMs, digits: 0)
-        metrics.set("present_frames", shown.frames)
-        metrics.set("probe_fill_errors", fillErrors)
+        probeReport.recordMetrics(&metrics, gapBoundMs: Self.gapBoundMs)
         return .judged(
             [
                 ("every bench run returned", statuses.count == Self.rounds * fills.count),
-                ("the compositor kept presenting within the bound", shown.frames > 0 && gapMs <= Self.gapBoundMs),
-                ("the probe's own raw device filled every frame", fillErrors == 0),
+                probeReport.presentCheck(gapBoundMs: Self.gapBoundMs),
+                ("the probe's own raw device filled every frame", probeReport.fillErrors == 0),
             ], metrics
         )
     }

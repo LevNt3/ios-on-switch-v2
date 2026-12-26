@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include "switch_vic_bounce_pool_stubs.h"
 #include "../SwitchVICBouncePool.cpp"
@@ -18,6 +19,14 @@ struct SwitchVICMapping {
 namespace {
 int allocations = 0, destroyed = 0, maps = 0;
 bool failAllocation = false, failMap = false;
+std::function<void()> onAlloc;
+
+void discard(SwitchVICBounceBuffer &buffer)
+{
+    releaseBuffer(buffer);
+    gBytes -= buffer.capacity;
+    buffer = {};
+}
 
 TegraVICSurfaceDesc shape(uint32_t width, uint32_t height)
 {
@@ -37,6 +46,7 @@ protected:
     {
         allocations = destroyed = maps = 0;
         failAllocation = failMap = false;
+        onAlloc = nullptr;
     }
 
     void TearDown() override
@@ -60,6 +70,8 @@ extern "C" const TegraVICTraits *tegra_vic_traits()
 
 bool switch_dma_pages_alloc(switch_dma_pages *out, size_t bytes, IOOptionBits)
 {
+    if (onAlloc)
+        onAlloc();
     if (failAllocation)
         return false;
     ++allocations;
@@ -224,5 +236,42 @@ TEST_F(Pool, SmallGrowthRoundsToAvoidRepeatedReallocation)
     ASSERT_EQ(switch_vic_bounce_acquire(&b, nullptr, &slot), 0);
     EXPECT_EQ(slot->buffers[0].backing, backing);
     EXPECT_EQ(allocations, afterFirst);
+    switch_vic_bounce_release(slot);
+}
+
+TEST_F(Pool, ConcurrentAcquireProceedsWhileAnotherThreadAllocatesWithoutHoldingLock)
+{
+    auto d = shape(256, 64);
+    std::promise<void> allocEntered, allowFinish;
+    std::shared_future<void> resumeAlloc = allowFinish.get_future().share();
+    std::atomic<bool> pausedOnce{false};
+    onAlloc = [&] {
+        if (!pausedOnce.exchange(true)) {
+            allocEntered.set_value();
+            resumeAlloc.wait();
+        }
+    };
+
+    auto first = std::async(std::launch::async, [&] {
+        SwitchVICBounceSlot *slot = nullptr;
+        const int err = switch_vic_bounce_acquire(&d, nullptr, &slot);
+        return std::make_pair(err, slot);
+    });
+    allocEntered.get_future().wait();
+
+    // Must not block on gLock while `first` is paused inside switch_dma_pages_alloc.
+    auto second = std::async(std::launch::async, [&] {
+        SwitchVICBounceSlot *slot = nullptr;
+        const int err = switch_vic_bounce_acquire(&d, nullptr, &slot);
+        if (!err)
+            switch_vic_bounce_release(slot);
+        return err;
+    });
+    ASSERT_EQ(second.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(second.get(), 0);
+
+    allowFinish.set_value();
+    auto [err, slot] = first.get();
+    ASSERT_EQ(err, 0);
     switch_vic_bounce_release(slot);
 }

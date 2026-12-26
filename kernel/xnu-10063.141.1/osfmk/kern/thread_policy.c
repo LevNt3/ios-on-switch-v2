@@ -1868,7 +1868,8 @@ thread_policy_update_internal_spinlocked(thread_t thread, bool recompute_priorit
 	 *  and trigger SFI re-evaluation.
 	 */
 	if (prev.thep_qos != next.thep_qos ||
-	    prev.thep_darwinbg != next.thep_darwinbg) {
+	    prev.thep_darwinbg != next.thep_darwinbg ||
+	    prev.thep_promote_above_task != next.thep_promote_above_task) {
 		pend_token->tpt_update_thread_sfi = 1;
 	}
 
@@ -2375,6 +2376,8 @@ proc_get_effective_thread_policy(thread_t thread,
 		value = thread->effective_policy.thep_io_tier;
 		if (thread->iotier_override != THROTTLE_LEVEL_NONE) {
 			value = MIN(value, thread->iotier_override);
+		} else if (value < THROTTLE_LEVEL_TIER2 && switch_sfi_should_demote_io(thread)) {
+			value = THROTTLE_LEVEL_TIER2;
 		}
 		break;
 	case TASK_POLICY_PASSIVE_IO:
@@ -3090,8 +3093,14 @@ thread_recompute_user_promotion_locked(thread_t thread)
 	}
 
 	/* Update the user promotion base pri */
+	boolean_t was_promoted = (thread->user_promotion_basepri > MAXPRI_THROTTLE);
+	boolean_t is_promoted = (user_promotion_basepri > MAXPRI_THROTTLE);
 	thread->user_promotion_basepri = user_promotion_basepri;
 	pend_token.tpt_force_recompute_pri = 1;
+
+	if (was_promoted != is_promoted && switch_sfi_active_or_waiting(thread)) {
+		pend_token.tpt_update_thread_sfi = 1;
+	}
 
 	if (user_promotion_basepri <= MAXPRI_THROTTLE) {
 		qos_promotion = THREAD_QOS_UNSPECIFIED;

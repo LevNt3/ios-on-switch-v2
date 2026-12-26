@@ -29,17 +29,19 @@
 #import "installer_handler.h"
 #include "build_configuration.h"
 #import "bootstrap_registration.h"
+#import "steady_state.h"
 
 static NSString *const kJournalPath = @"/private/var/Switch/app-registration.plist";
 static NSString *const kAppliedPath =
     @"/private/var/mobile/Library/com.brunostjohn.switch.app-registration.applied.plist";
+static NSString *const kStatePath = @"/private/var/mobile/Library/com.brunostjohn.switch.app-registration.state.plist";
 static NSString *const kOverlayApplications = @"/private/var/Switch/overlay/Applications";
 static NSString *const kRegister = @"Register";
 static NSString *const kUnregister = @"Unregister";
 static NSString *const kIdentifier = @"BundleIdentifier";
 static NSString *const kToken = @"Token";
 static NSString *const kPath = @"Path";
-static const int64_t kSaveTimeout = 60 * NSEC_PER_SEC;
+static const int64_t kSaveTimeout = 180 * NSEC_PER_SEC;
 
 static os_log_t logger;
 
@@ -127,7 +129,7 @@ int switch_apply_package_registration(NSString *path, NSString *identifier, NSAr
         [observer cancel:uuid];
         os_log_error(logger, "SwitchAppRegistration: %{public}s %{public}@ (%{public}@): %{public}@",
                      remove ? "remove" : "register", identifier, path, error);
-        return EX_SOFTWARE;
+        return switch_app_registration_is_transient_error(error) ? EX_TEMPFAIL : EX_SOFTWARE;
     }
     const BOOL saved = [[observer savedBy:dispatch_time(DISPATCH_TIME_NOW, kSaveTimeout)] containsObject:identifier];
     if (saved)
@@ -215,8 +217,46 @@ static unsigned repairRegistrations(NSString *overlayApplications, NSString *app
     return failed;
 }
 
-static int applyJournal(void)
+static SwitchSteadyStatePaths defaultSteadyStatePaths(void)
 {
+    return {
+        .journalPath = kJournalPath,
+        .appliedPath = kAppliedPath,
+        .statePath = kStatePath,
+        .overlayApplications = kOverlayApplications,
+        .applications = @"/Applications",
+        .installerApp = @"/Applications/SwitchInstaller.app",
+        .internalDaemonRoot = @"/private/var/mobile/Containers/Data/InternalDaemon",
+        .migrationSentinel = @"/private/var/datamigrator/migrate",
+        .migrationMarker = @"/private/var/Switch/system-app-migration",
+        .migrationPrefs = @"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
+        .osBuild = nil,
+    };
+}
+
+static BOOL writeAppliedTokens(NSArray<NSString *> *tokens, NSError **error)
+{
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:tokens
+                                                              format:NSPropertyListXMLFormat_v1_0
+                                                             options:0
+                                                               error:error];
+    return data && [data writeToFile:kAppliedPath
+                             options:NSDataWritingAtomic | NSDataWritingFileProtectionNone
+                               error:error];
+}
+
+static int applyJournalOnce(BOOL *canRetry)
+{
+    *canRetry = NO;
+    const SwitchSteadyStatePaths statePaths = defaultSteadyStatePaths();
+    NSArray<NSString *> *prunedApplied = nil;
+    if (switch_steady_state_matches(&statePaths, &prunedApplied)) {
+        NSError *pruneError = nil;
+        if (!prunedApplied || writeAppliedTokens(prunedApplied, &pruneError))
+            return EXIT_SUCCESS;
+        os_log_error(logger, "SwitchAppRegistration: %{public}@ not written: %{public}@", kAppliedPath, pruneError);
+        return EXIT_FAILURE;
+    }
     NSDictionary *journal = [NSDictionary dictionaryWithContentsOfFile:kJournalPath] ?: @{};
     NSError *error = nil;
     if (!switch_app_registration_load(&error)) {
@@ -257,14 +297,7 @@ static int applyJournal(void)
     failed += requested - (unsigned)saved.count;
     [done unionSet:saved];
     if (![done isEqualToSet:applied]) {
-        NSData *data = [NSPropertyListSerialization
-            dataWithPropertyList:[done.allObjects sortedArrayUsingSelector:@selector(compare:)]
-                          format:NSPropertyListXMLFormat_v1_0
-                         options:0
-                           error:&error];
-        if (!data || ![data writeToFile:kAppliedPath
-                                options:NSDataWritingAtomic | NSDataWritingFileProtectionNone
-                                  error:&error]) {
+        if (!writeAppliedTokens([done.allObjects sortedArrayUsingSelector:@selector(compare:)], &error)) {
             os_log_error(logger, "SwitchAppRegistration: %{public}@ not written: %{public}@", kAppliedPath, error);
             return EXIT_FAILURE;
         }
@@ -274,7 +307,26 @@ static int applyJournal(void)
         ++failed;
         os_log_error(logger, "SwitchAppRegistration: document handler registration failed: %{public}@", error);
     }
-    return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+    if (!failed) {
+        NSError *stateError = nil;
+        if (!switch_steady_state_save(&statePaths, &stateError) && stateError)
+            os_log_error(logger, "SwitchAppRegistration: %{public}@ not written: %{public}@", kStatePath, stateError);
+        return EXIT_SUCCESS;
+    }
+    *canRetry = YES;
+    return EXIT_FAILURE;
+}
+
+static int applyJournal(void)
+{
+    static const unsigned kJournalAttempts = 3;
+    for (unsigned attempt = 1;; ++attempt) {
+        BOOL canRetry = NO;
+        const int status = applyJournalOnce(&canRetry);
+        if (status == EXIT_SUCCESS || !canRetry || attempt == kJournalAttempts)
+            return status;
+        sleep(attempt * 5);
+    }
 }
 
 int main(int argc, char **argv)

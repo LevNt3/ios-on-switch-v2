@@ -1,6 +1,7 @@
-// SwitchBluetoothLeFilter.h against the byte layouts bluetoothd 21H461 sends (re/bt_le_filter.md: bcm_vsc.c builders)
-// and AOSP's APCF commands: the capability probe, each filtering command taken into state, the three filters the
-// state programs, APCF off while nothing filters, and the duplicate bypass.
+// SwitchBluetoothLeFilter.h, built for each IPSW kind, against the byte layouts bluetoothd sends (re/bt_le_filter.md:
+// 21H461's bcm_vsc.c builders; a rule's last two bytes in the kind's order) and AOSP's APCF commands: the capability
+// probe, each filtering command taken into state, the three filters the state programs, APCF off while nothing
+// filters, the duplicate bypass, and what bluetoothd is answered once the controller has, refuses or never got them.
 #include <gtest/gtest.h>
 
 #include <cstring>
@@ -41,9 +42,25 @@ Bytes rule(uint8_t op, uint8_t type, int8_t rssi)
     Bytes p(54, 0);
     p[0] = op;
     p[1] = 0x02;
-    p[52] = type;
-    p[53] = static_cast<uint8_t>(rssi);
+    p[SWITCH_LE_RULE_TYPE] = type;
+    p[SWITCH_LE_RULE_RSSI] = static_cast<uint8_t>(rssi);
     return p;
+}
+
+// The controller switch_le_filter_apply sends to: every APCF command's parameters, and one sub-code it answers with
+// `status` (a controller status or a SWITCH_LE_SEND_* value).
+struct Controller {
+    std::vector<Bytes> sent;
+    int failSubcode = -1;
+    uint8_t status = 0;
+};
+
+uint8_t controllerSend(void *context, const switch_le_command *c)
+{
+    auto *controller = static_cast<Controller *>(context);
+    controller->sent.push_back(params(*c));
+    const bool fail = c->opcode == SWITCH_LE_OP_APCF && c->length != 0u && c->params[0] == controller->failSubcode;
+    return fail ? controller->status : 0;
 }
 
 TEST(SwitchBluetoothLeFilter, CapabilityProbe)
@@ -58,6 +75,23 @@ TEST(SwitchBluetoothLeFilter, CapabilityProbe)
     const uint8_t unknown[] = {0x01};
     EXPECT_FALSE(h_le_capabilities(unknown, sizeof(unknown)));
 }
+
+#if defined(SWITCH_IPSW_KIND_21H461)
+TEST(SwitchBluetoothLeFilter, RuleLayout21H461TypeThenRssi)
+{
+    switch_le_filter f = withApcf();
+    Bytes p(54, 0);
+    p[0] = 0x32;
+    p[1] = 0x02;
+    p[52] = 15;
+    p[53] = 0xba;
+    uint8_t sub = 0;
+    ASSERT_TRUE(take(f, SWITCH_LE_OP_META, p, &sub));
+    ASSERT_EQ(f.ruleCount, 1u);
+    EXPECT_EQ(f.rules[0].type, 15u);
+    EXPECT_EQ(f.rules[0].rssi, -70);
+}
+#endif
 
 TEST(SwitchBluetoothLeFilter, WithoutApcfNothingIsTaken)
 {
@@ -162,6 +196,73 @@ TEST(SwitchBluetoothLeFilter, DuplicateBypass)
     EXPECT_EQ(f.dupBypass, 0x400000u);
     EXPECT_TRUE(h_le_scan_enable(&f, scan, sizeof(scan)));
     EXPECT_EQ(scan[1], 0u);
+}
+
+TEST(SwitchBluetoothLeFilter, ApplySendsOnlyAChangedProgram)
+{
+    switch_le_filter f = withApcf();
+    Controller controller;
+    switch_le_failure failure{};
+    uint8_t sub = 0;
+    ASSERT_TRUE(take(f, SWITCH_LE_OP_META, rule(0x32, 15, -70), &sub));
+    EXPECT_EQ(h_le_apply(&f, controllerSend, &controller, &failure), 0u);
+    EXPECT_EQ(failure.status, 0u);
+    ASSERT_EQ(controller.sent.size(), 7u);  // disable, three selections deleted, the Apple entry, its selection, enable
+    EXPECT_EQ(controller.sent[5], (Bytes{0x01, 0x00, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00, 0xba, 0x00}));
+    EXPECT_EQ(controller.sent[6], (Bytes{0x00, 0x01}));
+
+    controller.sent.clear();
+    ASSERT_TRUE(take(f, SWITCH_LE_OP_META, rule(0x32, 7, -70), &sub));
+    EXPECT_EQ(h_le_apply(&f, controllerSend, &controller, &failure), 0u);
+    EXPECT_TRUE(controller.sent.empty()) << "a rule at the same floor changes no APCF command";
+
+    ASSERT_TRUE(take(f, SWITCH_LE_OP_META, rule(0x32, 5, -90), &sub));
+    EXPECT_EQ(h_le_apply(&f, controllerSend, &controller, &failure), 0u);
+    ASSERT_EQ(controller.sent.size(), 7u);
+    EXPECT_EQ(controller.sent[5], (Bytes{0x01, 0x00, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00, 0xa6, 0x00}));
+}
+
+TEST(SwitchBluetoothLeFilter, ARefusalIsAnsweredWithTheControllersStatus)
+{
+    switch_le_filter f = withApcf();
+    Controller controller;
+    controller.failSubcode = SWITCH_APCF_MANUFACTURER;
+    controller.status = 0x07;  // Memory Capacity Exceeded
+    switch_le_failure failure{};
+    uint8_t sub = 0;
+    ASSERT_TRUE(take(f, SWITCH_LE_OP_META, rule(0x32, 5, -90), &sub));
+    EXPECT_EQ(h_le_apply(&f, controllerSend, &controller, &failure), 0x07u);
+    EXPECT_EQ(failure.status, 0x07u);
+    EXPECT_EQ(params(failure.command), (Bytes{0x06, 0x00, 0x02, 0x4c, 0x00, 0xff, 0xff}));
+    EXPECT_EQ(controller.sent.back(), (Bytes{0x00, 0x00})) << "APCF left disabled: every advert passes";
+    EXPECT_FALSE(f.apcf);
+    EXPECT_FALSE(take(f, SWITCH_LE_OP_META, rule(0x32, 15, -70), &sub)) << "no APCF until the next bring-up";
+    EXPECT_FALSE(take(f, SWITCH_LE_OP_META, {0x05, 0x00, 0, 0, 0, 0, 0, 0, 0x02, 0x04, 0x00, 0, 0, 0}, &sub))
+        << "nor a UUID-only filter without the rules";
+}
+
+TEST(SwitchBluetoothLeFilter, ACommandTheControllerCouldNotBeGivenIsAHardwareFailure)
+{
+    for (const uint8_t code : {SWITCH_LE_SEND_NOT_SENT, SWITCH_LE_SEND_BUSY, SWITCH_LE_SEND_NO_ANSWER}) {
+        switch_le_filter f = withApcf();
+        Controller controller;
+        controller.failSubcode = SWITCH_APCF_MANUFACTURER;
+        controller.status = code;
+        switch_le_failure failure{};
+        uint8_t sub = 0;
+        ASSERT_TRUE(take(f, SWITCH_LE_OP_META, rule(0x32, 5, -90), &sub));
+        EXPECT_EQ(h_le_apply(&f, controllerSend, &controller, &failure), SWITCH_LE_HARDWARE_FAILURE) << +code;
+        EXPECT_EQ(failure.status, code);
+        EXPECT_EQ(params(failure.command), (Bytes{0x06, 0x00, 0x02, 0x4c, 0x00, 0xff, 0xff}));
+        EXPECT_EQ(controller.sent.back(), (Bytes{0x00, 0x00})) << "APCF left disabled: every advert passes";
+        EXPECT_FALSE(f.apcf);
+
+        const size_t sent = controller.sent.size();
+        EXPECT_FALSE(take(f, SWITCH_LE_OP_META, rule(0x32, 15, -70), &sub)) << "no APCF until the next bring-up";
+        uint8_t scan[2] = {0x01, 0x01};
+        EXPECT_FALSE(h_le_scan_enable(&f, scan, sizeof(scan)));
+        EXPECT_EQ(controller.sent.size(), sent) << "nothing is sent again";
+    }
 }
 
 }  // namespace

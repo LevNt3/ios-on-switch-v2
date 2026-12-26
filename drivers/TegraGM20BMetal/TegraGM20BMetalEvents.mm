@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
 #import "TegraGM20BMetalEventJobs.h"
+#import "SwitchSharedEvent.h"
 
 // An event the command buffer cannot wait for or signal: its first line says why, and which Metal rule or kernel answer
 // stops it
@@ -123,6 +124,50 @@ void heldTooLong(SwitchMetalCommandBuffer *cb, uint64_t value, uint64_t reached)
         cb->_segError = timeout;
         cb->_failedBy = PredEventTimeout;
     }
+}
+
+bool gm20bWaitReached(SwitchMetalCommandBuffer *cb, size_t at)
+{
+    const Cmd c = cb->_plan.legacy(at);
+    __unsafe_unretained id event = (__bridge id)c.obj;
+    return c.op == OpWaitEvent && gm20bIsClass(event, [SwitchSharedEvent class]) && [event signaledValue] >= c.c;
+}
+
+void gm20bFoldReachedWaits(SwitchMetalCommandBuffer *cb)
+{
+    // a predicated loop's record is read where the range after its range starts: those ranges stay as planned
+    if (cb->_plan.events().empty() || cb->_predicates.recorded())
+        return;
+    std::vector<SwitchMetalSegment> &segs = cb->_segs;
+    const auto raw = [&](size_t s) {
+        return s >= cb->_segNext && s < segs.size() && !segs[s].event && !segs[s].held && segs[s].from < segs[s].to;
+    };
+    bool folded = false;
+    for (size_t s = cb->_segNext; s < segs.size();) {
+        const SwitchMetalSegment wait = segs[s];
+        const bool armed = s == cb->_segNext && (cb->_eventArmed || cb->_sharedEventWatch || cb->_nativeWaitEvent);
+        if (!wait.event || armed || !gm20bWaitReached(cb, wait.from)) {
+            ++s;
+            continue;
+        }
+        const bool before = s > 0 && raw(s - 1) && segs[s - 1].to == wait.from;
+        const bool after = raw(s + 1) && segs[s + 1].from == wait.to;
+        folded |= before || after;
+        if (before && after) {
+            segs[s - 1].to = segs[s + 1].to;
+            segs.erase(segs.begin() + ptrdiff_t(s), segs.begin() + ptrdiff_t(s) + 2);
+        } else if (after) {
+            segs[s + 1].from = wait.from;
+            segs.erase(segs.begin() + ptrdiff_t(s));
+        } else if (before) {
+            segs[s - 1].to = wait.to;
+            segs.erase(segs.begin() + ptrdiff_t(s));
+        } else {
+            ++s;
+        }
+    }
+    if (folded)
+        inlineSignals(cb, cb->_segNext);
 }
 
 gm20b::EventReadiness eventReadiness(SwitchMetalCommandBuffer *cb, gm20b::EventDeadline::Time &nextWake)

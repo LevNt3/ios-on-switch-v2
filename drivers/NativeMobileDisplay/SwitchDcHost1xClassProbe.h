@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
 // HW Test gpu.x1.dc_host1x_class, debug kernels only: does host1x route a class 0x70 stream to DC A on this unit, and
 // does a WAIT_SYNCPT ahead of it hold the DC writes until the syncpoint is reached? If both, a producer's syncpoint
 // could latch a flip with no CPU at all. L4T dc/dc_common.c drives DC_CMD_STATE_CONTROL through a host1x channel of
@@ -23,7 +24,34 @@ static constexpr uint32_t kDcClassChannel = TEGRA_HOST1X_CHANNEL_DISPLAY, kDcCla
 static inline uint32_t dcClassSyncpts[SWITCH_HOST1X_PROBE_SYNCPTS] = {};  // gate, DC, channel; the fourth unused
 static inline bool dcClassBusy = false;
 static inline char dcClassLine[320] = "class70=not_run";
+static inline IOSimpleLock *dcClassLineLock = nullptr;
 static inline struct sysctl_oid dcClassOid = {};
+static inline bool dcClassRegistered = false;
+
+static IOSimpleLock *dcClassEnsureLock()
+{
+    return switch_lazy_simple_lock(dcClassLineLock);
+}
+
+static void dcClassSetLine(const char *text)
+{
+    if (IOSimpleLock *lock = dcClassEnsureLock()) {
+        IOSimpleLockLock(lock);
+        strlcpy(dcClassLine, text, sizeof(dcClassLine));
+        IOSimpleLockUnlock(lock);
+    }
+}
+
+static void dcClassCopyLine(char *dst, size_t size)
+{
+    if (IOSimpleLock *lock = dcClassEnsureLock()) {
+        IOSimpleLockLock(lock);
+        strlcpy(dst, dcClassLine, size);
+        IOSimpleLockUnlock(lock);
+    } else if (size) {
+        dst[0] = '\0';
+    }
+}
 
 static int dcClassSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -41,42 +69,47 @@ static int dcClassSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
         display->dcClassProbe();
         __atomic_store_n(&dcClassBusy, false, __ATOMIC_RELEASE);
     }
-    return SYSCTL_OUT(req, dcClassLine, strlen(dcClassLine) + 1);
+    char line[sizeof(dcClassLine)];
+    dcClassCopyLine(line, sizeof(line));
+    return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
 static void dcClassRegister()
 {
-    if (dcClassOid.oid_name)
+    if (dcClassRegistered)
         return;
+    (void)dcClassEnsureLock();
     switch_sysctl_oid(&dcClassOid, &sysctl__debug_children, "switch_display_dc_host1x_class",
                       static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED), dcClassSysctl,
                       "A", "write: run the host1x class 0x70 probe of DC A; read: its verdict");
     sysctl_register_oid(&dcClassOid);
+    dcClassRegistered = true;
+}
+
+static void dcClassCleanup()
+{
+    if (dcClassRegistered) {
+        sysctl_unregister_oid(&dcClassOid);
+        dcClassRegistered = false;
+    }
+    if (IOSimpleLock *lock = __atomic_exchange_n(&dcClassLineLock, nullptr, __ATOMIC_ACQ_REL))
+        IOSimpleLockFree(lock);
 }
 
 // DC A's scratch word on the work loop (read, or written); false while SC7 has the controller unclocked.
 bool dcClassScratch(uint32_t &value, bool write)
 {
-    struct Call {
-        NativeLegacyDisplay *display;
-        uint32_t *value;
-        bool write, clocked;
-    } call = {this, &value, write, false};
-
-    getWorkLoop()->runAction(
-        [](OSObject *, void *argument, void *, void *, void *) -> IOReturn {
-            auto *c = static_cast<Call *>(argument);
-            c->clocked = !c->display->hwSuspended;
-            if (!c->clocked)
-                return kIOReturnSuccess;
-            if (c->write)
-                c->display->dc[kDcScratchA] = *c->value;
-            else
-                *c->value = c->display->dc[kDcScratchA];
-            return kIOReturnSuccess;
-        },
-        this, &call);
-    return call.clocked;
+    bool clocked = false;
+    switch_run_on_workloop(getWorkLoop(), this, [&] {
+        clocked = !hwSuspended;
+        if (!clocked)
+            return;
+        if (write)
+            dc[kDcScratchA] = value;
+        else
+            value = dc[kDcScratchA];
+    });
+    return clocked;
 }
 
 bool dcClassScratchHolds(uint32_t before, uint32_t marker)
@@ -154,16 +187,20 @@ bool dcClassStreamOut()
 
 void dcClassProbe()
 {
+    char line[sizeof(dcClassLine)];
     if (!getWorkLoop() || tegra_host1x_start() != TEGRA_HOST1X_OK) {
-        snprintf(dcClassLine, sizeof(dcClassLine), "class70=not_run reason=host1x");
+        snprintf(line, sizeof(line), "class70=not_run reason=host1x");
+        dcClassSetLine(line);
         return;
     }
     if (dcClassStreamOut()) {
-        snprintf(dcClassLine, sizeof(dcClassLine), "class70=not_run reason=stream");
+        snprintf(line, sizeof(line), "class70=not_run reason=stream");
+        dcClassSetLine(line);
         return;
     }
     if (const int error = switch_host1x_probe_syncpts_claim(dcClassSyncpts)) {
-        snprintf(dcClassLine, sizeof(dcClassLine), "class70=not_run reason=syncpoints_%d", error);
+        snprintf(line, sizeof(line), "class70=not_run reason=syncpoints_%d", error);
+        dcClassSetLine(line);
         return;
     }
     dcClassRun();
@@ -172,9 +209,11 @@ void dcClassProbe()
 
 void dcClassRun()
 {
+    char line[sizeof(dcClassLine)];
     uint32_t before = 0;
     if (!dcClassScratch(before, false)) {
-        snprintf(dcClassLine, sizeof(dcClassLine), "class70=not_run reason=%s", hwSuspended ? "suspended" : "host1x");
+        snprintf(line, sizeof(line), "class70=not_run reason=%s", hwSuspended ? "suspended" : "host1x");
+        dcClassSetLine(line);
         return;
     }
     const uint32_t marker = ~before;
@@ -182,16 +221,18 @@ void dcClassRun()
 
     DcClassStream control;
     if (!dcClassSubmit(nullptr, 0, control)) {
-        snprintf(dcClassLine, sizeof(dcClassLine), "class70=not_run reason=submit_%d", control.error);
+        snprintf(line, sizeof(line), "class70=not_run reason=submit_%d", control.error);
+        dcClassSetLine(line);
         return;
     }
     const bool controlHeld =
         tegra_host1x_syncpt_wait(dcClassSyncpts[2], control.channelAt, kDcClassHeldUs) == TEGRA_HOST1X_ETIMEDOUT;
     dcClassRelease(control);
     if (!controlHeld || !control.ran) {
-        snprintf(dcClassLine, sizeof(dcClassLine), "class70=not_run reason=control held=%d gate=%d %s", controlHeld,
-                 control.error, control.channel);
-        IOLog("SwitchDisplay: host1x class 0x70 probe: %s\n", dcClassLine);
+        snprintf(line, sizeof(line), "class70=not_run reason=control held=%d gate=%d %s", controlHeld, control.error,
+                 control.channel);
+        dcClassSetLine(line);
+        IOLog("SwitchDisplay: host1x class 0x70 probe: %s\n", line);
         return;
     }
 
@@ -204,7 +245,8 @@ void dcClassRun()
     };
     DcClassStream probe;
     if (!dcClassSubmit(body, sizeof(body) / sizeof(body[0]), probe)) {
-        snprintf(dcClassLine, sizeof(dcClassLine), "class70=not_run reason=submit_%d", probe.error);
+        snprintf(line, sizeof(line), "class70=not_run reason=submit_%d", probe.error);
+        dcClassSetLine(line);
         return;
     }
     const bool earlySyncpt = tegra_host1x_syncpt_wait(dcClassSyncpts[1], dcAt, kDcClassHeldUs) == TEGRA_HOST1X_OK;
@@ -226,16 +268,20 @@ void dcClassRun()
                           : incremented && written   ? "routes"
                           : !incremented && !written ? "ignored"
                                                      : "partial";
-    snprintf(dcClassLine, sizeof(dcClassLine), "class70=%s held=%d dc_syncpt=%d scratch=%s scratch_cpu=%s gate=%d %s",
-             verdict, held, incremented,
+    snprintf(line, sizeof(line), "class70=%s held=%d dc_syncpt=%d scratch=%s scratch_cpu=%s gate=%d %s", verdict, held,
+             incremented,
              after == marker   ? "written"
              : after == before ? "unchanged"
                                : "other",
              scratchHolds ? "holds" : "not", probe.error, probe.channel);
-    IOLog("SwitchDisplay: host1x class 0x70 probe: %s\n", dcClassLine);
+    dcClassSetLine(line);
+    IOLog("SwitchDisplay: host1x class 0x70 probe: %s\n", line);
 }
 #else
 static void dcClassRegister()
+{}
+
+static void dcClassCleanup()
 {}
 
 static bool dcChannelProbed()

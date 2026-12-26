@@ -8,11 +8,8 @@
 #define IONewZero(type, count)         static_cast<type *>(std::calloc(count, sizeof(type)))
 #define IODelete(pointer, type, count) std::free(pointer)
 #include "../SwitchVICScanoutCompose.cpp"
-
-struct SwitchVICMapping {
-    switch_gpu_backing *backing;
-    uint64_t address;
-};
+#define SWITCH_VIC_TEST_CUSTOM_TRAITS 1
+#include "switch_vic_test_common.h"
 
 struct switch_gpu_cpu_lease {};
 
@@ -45,16 +42,6 @@ extern "C" const TegraVICTraits *tegra_vic_traits()
     return &traits;
 }
 
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
-}
-
 extern "C" void switch_gpu_backing_retain(switch_gpu_backing *backing)
 {
     ++backing->refs;
@@ -68,12 +55,12 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing, switch_
 }
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *token,
-                                              switch_gpu_cpu_lease **lease)
+                                              switch_gpu_snapshot_lease *lease)
 {
     EXPECT_EQ(backing, &targetBacking);
     ++exports;
     *token = {kFence, 2, SWITCH_GPU_ENGINE_VIC, 11};
-    *lease = &targetLease;
+    *lease = {&targetLease, backing, 0};
     return 0;
 }
 
@@ -83,7 +70,7 @@ SwitchVICMapping *switch_vic_mapping_acquire(switch_gpu_backing *backing, bool w
     ++mappings;
     ++backing->refs;
     const uint64_t address = writable ? 0x40000000u : backing == &videoBacking ? 0x30000000u : 0x38000000u;
-    return new SwitchVICMapping{backing, address};
+    return new SwitchVICMapping{address, backing};
 }
 
 void switch_vic_mapping_release(SwitchVICMapping *mapping)
@@ -93,11 +80,6 @@ void switch_vic_mapping_release(SwitchVICMapping *mapping)
     --mappings;
     --mapping->backing->refs;
     delete mapping;
-}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *mapping)
-{
-    return mapping->address;
 }
 
 int switch_vic_submit_checked(const TegraVICJob *job, uint32_t count, const TegraVICAcquire *acquire,
@@ -135,13 +117,13 @@ protected:
         callback = nullptr;
         uses.clear();
         guards.clear();
-        video.lease = &sourceLease;
+        video.lease.lease = &sourceLease;
         video.view.native = &videoBacking;
         video.view.logical = &logicalBacking;
         video.view.guard = {&logicalBacking, &sourceGeneration, 1};
         video.view.representation = {&logicalBacking, &representationGeneration, 9};
         video.allocation.page_count = 4096;
-        card.lease = &sourceLease;
+        card.lease.lease = &sourceLease;
         card.view.native = &cardBacking;
         card.allocation.page_count = 4096;
         auto &v = sources[0];
@@ -222,7 +204,7 @@ TEST_F(SwitchVICScanoutCompose, OneJobReadsEverySourceAndWritesTheDestination)
     EXPECT_TRUE(video);
     EXPECT_TRUE(card);
     EXPECT_EQ(output.view.producer.value, kFence);
-    EXPECT_EQ(output.lease, &targetLease);
+    EXPECT_EQ(output.lease.lease, &targetLease);
     EXPECT_EQ(output.view.layout.planes[0].layout, uint32_t(SWITCH_GPU_BACKING_BLOCK_LINEAR));
     EXPECT_EQ(output.view.layout.planes[0].block_height_log2, 4u);
     EXPECT_EQ(output.view.layout.planes[0].pitch, 2560u);
@@ -259,16 +241,31 @@ TEST_F(SwitchVICScanoutCompose, ARefusedSubmissionReleasesItsMappingsAndNeverExp
     EXPECT_EQ(submit(), -16);
     EXPECT_EQ(mappings, 0u);
     EXPECT_EQ(exports, 0u);
-    EXPECT_EQ(output.lease, nullptr);
+    EXPECT_FALSE(output.lease);
 }
 
 TEST_F(SwitchVICScanoutCompose, ASourceWithoutItsFrameIsRefused)
 {
-    card.lease = nullptr;
+    card.lease = {};
     EXPECT_EQ(submit(), -22);
-    card.lease = &sourceLease;
+    card.lease.lease = &sourceLease;
     sources[1].image.span[0] = uint64_t(4097) << 12;
     EXPECT_EQ(submit(), -22);
     EXPECT_EQ(submissions, 0u);
+}
+
+TEST_F(SwitchVICScanoutCompose, EightSourcesComposeInOneJob)
+{
+    SwitchVICComposeSource eight[kSwitchVICComposeSources] = {};
+    for (uint32_t i = 0; i < kSwitchVICComposeSources; ++i) {
+        eight[i] = (i & 1) ? sources[1] : sources[0];
+        eight[i].slot.dstX = (i & 3) * 160;
+        eight[i].slot.dstY = (i / 4) * 360;
+        eight[i].slot.dstW = 160;
+        eight[i].slot.dstH = 360;
+    }
+    ASSERT_EQ(switch_vic_scanout_compose(eight, kSwitchVICComposeSources, &targetBacking, layout, target, &output), 0);
+    EXPECT_EQ(submissions, 1u);
+    EXPECT_EQ(lastJob.count, 6u + 4u * 2u + 4u * 1u);
 }
 }  // namespace

@@ -13,13 +13,13 @@ namespace gm20b {
 
 constexpr uint32_t kKindFacts = 5, kKindFactsRefusal = 6;
 
-inline std::string encodeFactsEntry(const CacheKey &k, const uint32_t *facts, const std::string &refusal)
+inline std::string encodeFactsEntry(const CacheKey &k, const uint32_t (*facts)[4], const std::string &refusal)
 {
     Writer w;
     writeEntryHead(w, k, facts ? kKindFacts : kKindFactsRefusal);
     if (facts)
-        for (int i = 0; i < 3; i++)
-            w.value(facts[i]);
+        for (uint32_t word : *facts)
+            w.value(word);
     else
         w.text(refusal);
     return w.out;
@@ -43,6 +43,8 @@ inline RecordCache::Found decodeFactsEntry(std::string_view bytes, const CacheKe
     made.maxThreads = r.value<uint32_t>();
     made.executionWidth = r.value<uint32_t>();
     made.staticMemory = r.value<uint32_t>();
+    if (r.ok() && r.at() + sizeof(uint32_t) == bytes.size())
+        made.flags = r.value<uint32_t>();
     if (!r.ok() || r.at() != bytes.size())
         return RecordCache::Found::None;
     facts = made;

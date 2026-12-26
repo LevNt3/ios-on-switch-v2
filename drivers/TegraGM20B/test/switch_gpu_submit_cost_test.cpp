@@ -53,13 +53,16 @@ void host_release(const switch_gpu_backing_token *)
 	++hostReleases;
 }
 
-switch_gpu_backing *surface(uint32_t pages)
+uint32_t next_surface_id = 1;
+
+switch_gpu_backing *surface(uint32_t pages, bool shared = true)
 {
 	std::vector<uint64_t> list;
 	for (uint32_t i = 0; i < pages; ++i)
 		list.push_back(next_page += 4096);
 	next_page += 1u << 20;
-	return switch_gpu_backing_register(list.data(), pages, 0, nullptr, nullptr);
+	return switch_gpu_backing_register(list.data(), pages, shared ? next_surface_id++ : 0,
+					   nullptr, nullptr);
 }
 
 class SubmitCost : public testing::Test
@@ -257,13 +260,15 @@ TEST_F(SubmitCost, ReplacedRecordsKeepTheTimelineReferencesLevel)
 	EXPECT_EQ(held, 1u + 61u);
 }
 
-// A texture newly in the scene costs the first job that reads it the timelines' locks twice: the reference its new record
-// holds, and the app's finished first write dropped as the texture's host acquire. No job after takes either.
+// A texture newly in the scene inherits the compositor timeline's handle from replaced records and drops the app's
+// finished write via its held handle, costing zero global timeline locks on both its first frame and every frame after.
 TEST_F(SubmitCost, ANewTextureCostsOnlyItsFirstJobTheTimelineLocks)
 {
 	scene(60);
+	const uint32_t before = compositor.timeline->refs;
 	draw();
-	EXPECT_EQ(composite().global, 2u);
+	EXPECT_EQ(composite().global, 0u);
+	EXPECT_EQ(compositor.timeline->refs, before + 1u);
 	EXPECT_EQ(composite().global, 0u);
 }
 
@@ -309,6 +314,8 @@ TEST_F(SubmitCost, AFrameTakesOnlyPerBackingOwnershipLocks)
 	EXPECT_EQ(scale.jobOther, 0u);
 	EXPECT_EQ(scroll.display, 2u);
 	EXPECT_EQ(scale.display, 2u);
+	EXPECT_EQ(scroll.displayOther, 0u);
+	EXPECT_EQ(scale.displayOther, 0u);
 }
 
 // An app holding a CPU write lock on one texture leaves it CPU-dirty: cleaning runs under that backing's own lock with
@@ -322,14 +329,46 @@ TEST_F(SubmitCost, ACpuWriteLockedTextureCostsNoExtraOwnershipLocks)
 		  0);
 	const uint64_t owned = ownership_takes(), own = own_takes();
 	composite();
-	EXPECT_EQ(own_takes() - own, 61u);
-	EXPECT_EQ(ownership_takes() - owned, 61u);
+	EXPECT_EQ(own_takes() - own, 62u);
+	EXPECT_EQ(ownership_takes() - owned, 62u);
 	compositor.fence = frame;
 	EXPECT_EQ(switch_gpu_backing_cpu_release(textures[3], 0, kBytes, SWITCH_GPU_BACKING_WRITE),
 		  0);
 	const uint64_t after = ownership_takes();
 	composite();
 	EXPECT_EQ(ownership_takes() - after, 61u);
+}
+
+TEST_F(SubmitCost, PrivateBackingsBypassPerBackingIOLock)
+{
+	std::vector<switch_gpu_backing *> priv;
+	for (int i = 0; i < 8; ++i)
+		priv.push_back(surface(4, false));
+	std::vector<switch_gpu_backing_use> puses;
+	for (auto *b : priv)
+		puses.push_back({b, SWITCH_GPU_BACKING_WRITE, 0});
+	for (int warm = 0; warm < 2; ++warm) {
+		const auto completion = compositor.token(++frame);
+		switch_gpu_backing_transaction tx = {};
+		ASSERT_EQ(switch_gpu_backing_begin_held(puses.data(), uint32_t(puses.size()),
+							nullptr, 0, nullptr, 0, &completion, &tx),
+			  0);
+		switch_gpu_backing_publish(&tx);
+		switch_gpu_backing_finish(&tx);
+		compositor.fence = frame;
+	}
+	const uint64_t before = ioLockTakes().load();
+	const auto completion = compositor.token(++frame);
+	switch_gpu_backing_transaction tx = {};
+	ASSERT_EQ(switch_gpu_backing_begin_held(puses.data(), uint32_t(puses.size()), nullptr, 0,
+						nullptr, 0, &completion, &tx),
+		  0);
+	switch_gpu_backing_publish(&tx);
+	switch_gpu_backing_finish(&tx);
+	EXPECT_EQ(ioLockTakes().load() - before, 0u);
+	compositor.fence = frame;
+	for (auto *b : priv)
+		switch_gpu_backing_release(b);
 }
 
 TEST_F(SubmitCost, CompletedReadsReplaceInPlaceWithZeroTimelineLocks)
@@ -348,7 +387,7 @@ TEST_F(SubmitCost, AJobWithNoSharedUseTakesNoOwnershipLock)
 {
 	scene(6);
 	const switch_gpu_backing_token completion = compositor.token(++frame);
-	const uint64_t owned = ownership_takes();
+	const uint64_t all = ioLockTakes().load(), owned = ownership_takes();
 	switch_gpu_backing_transaction transaction = {};
 	ASSERT_EQ(switch_gpu_backing_begin_held(nullptr, 0, nullptr, 0, nullptr, 0, &completion,
 						&transaction),
@@ -360,6 +399,7 @@ TEST_F(SubmitCost, AJobWithNoSharedUseTakesNoOwnershipLock)
 	switch_gpu_backing_publish(&transaction);
 	switch_gpu_backing_finish(&transaction);
 	EXPECT_EQ(ownership_takes() - owned, 0u);
+	EXPECT_EQ(ioLockTakes().load() - all, 0u);
 	compositor.fence = frame;
 }
 

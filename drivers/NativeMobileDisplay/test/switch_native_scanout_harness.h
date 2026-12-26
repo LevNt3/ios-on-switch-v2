@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <vector>
+#include "display_dc_test_model.h"
 #define IONewZero(type, count) new (std::nothrow) type[count]()
 #define SWITCH_FRAME_TIMELINE  1
 
@@ -24,20 +25,7 @@ __attribute__((format(printf, 1, 2))) inline void IOLog(const char *, ...)
     ++ioLogLines;
 }
 
-class OSObject {
-public:
-    unsigned refs = 1;
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        --refs;
-    }
-};
+class OSObject : public display_test::RefCounted {};
 
 class IOMemoryMap : public OSObject {
 public:
@@ -61,11 +49,6 @@ public:
     mutable unsigned segmentCalls = 0;
     uint64_t pa = 0x90000000ULL, length = 0, segmentStep = 4096;
     int64_t hole = -1;
-
-    const void *metaCast(const char *) const
-    {
-        return this;
-    }
 
     uint64_t getLength() const
     {
@@ -107,13 +90,19 @@ public:
     }
 };
 
+inline bool switch_is_memory_descriptor(const IOMemoryDescriptor *memory)
+{
+    return memory != nullptr;
+}
+
 #define OSSafeReleaseNULL(object) \
     do {                          \
         if (object)               \
             (object)->release();  \
         (object) = nullptr;       \
     } while (0)
-inline unsigned unholds;
+inline unsigned holds, unholds;
+inline uint64_t lastHoldPa;
 inline void *nextSurfaceHoldPtr;
 inline int nextSurfaceHoldTiled;
 inline bool surfaceCompressedFlag;
@@ -127,9 +116,12 @@ extern "C" void tegra_gm20b_surface_unhold(void *)
     ++unholds;
 }
 
-extern "C" void *tegra_gm20b_surface_hold(uint64_t, int *held)
+extern "C" void *tegra_gm20b_surface_hold(uint64_t pa, int *held)
 {
+    lastHoldPa = pa;
     *held = nextSurfaceHoldTiled;
+    if (nextSurfaceHoldPtr)
+        ++holds;
     return nextSurfaceHoldPtr;
 }
 
@@ -138,6 +130,11 @@ extern "C" int tegra_gm20b_surface_compressed(uint64_t pa)
     if (onSurfaceCompressedCheck)
         onSurfaceCompressedCheck(pa);
     return surfaceCompressedFlag ? 1 : 0;
+}
+
+extern "C" int tegra_gm20b_surface_held_info(const void *, struct tgm_layout *, int *)
+{
+    return -1;
 }
 
 extern "C" struct switch_gpu_backing *switch_gpu_backing_find_pa(uint64_t pa)
@@ -186,7 +183,7 @@ inline void switch_dcache_clean_invalidate(const void *, uint64_t)
 
 inline void switch_dcache_hw_pages(switch_dcache_op op, const uint64_t *, size_t count)
 {
-    EXPECT_EQ(op, SWITCH_DCACHE_CLEAN_INVALIDATE);
+    EXPECT_EQ(op, SWITCH_DCACHE_CLEAN);
     ++hwPageCleanCalls;
     hwPageCleanPages += unsigned(count);
 }
@@ -252,7 +249,8 @@ struct Display {
     using PlaneSet = switch_display::Composition;
     PlaneSet planeNext;
     bool planeNextSet = false, stats = true, windowIdle = false;
-    uint32_t planeSlotUses = 0, stPlaneMaps = 0, stPlaneRemaps = 0, stPlaneNative = 0, flushes = 0;
+    uint32_t planeSlotUses = 0, stPlaneMaps = 0, stPlaneRemaps = 0, stPlaneNative = 0, flushes = 0, freshPublishes = 0,
+             granuleFlushes = 0;
     bool busy[kPlaneSlots] = {};
     Mapping probeDomain;
 
@@ -281,6 +279,18 @@ struct Display {
 
     void cleanDomain()
     {
+        ++flushes;
+    }
+
+    void cleanDomainFresh()
+    {
+        ++freshPublishes;
+        ++flushes;
+    }
+
+    void cleanDomainGranules()
+    {
+        ++granuleFlushes;
         ++flushes;
     }
 
@@ -333,6 +343,12 @@ struct Display {
         EXPECT_EQ(probeDomain.pages.size(), mappedPages);
         EXPECT_EQ(planeSpace.bytesTotal() - planeSpace.bytesFree(), taken);
     }
+
+    void lockDomain()
+    {}
+
+    void unlockDomain()
+    {}
 
 #include "../SwitchPlaneSlots.h"
 #include "../SwitchNativePlaneDisplay.h"
@@ -415,7 +431,8 @@ protected:
     void SetUp() override
     {
         leases = acquisitions = pitchAcquisitions = deliveries = 0;
-        unholds = 0;
+        holds = unholds = 0;
+        lastHoldPa = 0;
         mapCalls = hwPageCleanCalls = hwPageCleanPages = dcacheSyncCalls = 0;
         nextSurfaceHoldPtr = nullptr;
         nextSurfaceHoldTiled = 0;
@@ -442,7 +459,7 @@ protected:
         layer.src = {0, 0, 1280, 720};
         layer.dst = {0, 437, 720, 405};
         nextNative = {};
-        nextNative.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        nextNative.lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
         nextNative.view.native = reinterpret_cast<switch_gpu_backing *>(1);
         nextNative.view.producer = {73, 1, SWITCH_GPU_ENGINE_NVDEC, 163};
         auto &layout = nextNative.view.layout;

@@ -1,8 +1,10 @@
 import Darwin
 import Foundation
+import HWTestCore
 import HWTestGPU
 import HWTestKit
 import HWTestShared
+import UIKit
 
 /// The scanout read-back (tests/ScanoutReadback.swift's kernel method) held across presents: armed, it takes the next
 /// frame the display hands the GPU; once a query finds it done, the frame is read in place and the read-back is armed
@@ -21,6 +23,61 @@ final class ScanoutSession {
         let first: UnsafeRawPointer
         let second: UnsafeRawPointer
         let ticks: UInt64
+
+        func isTurned(uiPixels: (width: Int, height: Int)) -> Bool {
+            width == uiPixels.height && height == uiPixels.width
+        }
+
+        func firstImage(turned: Bool) -> LiveImage {
+            LiveImage(base: first, width: width, height: height, turned: turned)
+        }
+
+        func secondImage(turned: Bool) -> LiveImage {
+            LiveImage(base: second, width: width, height: height, turned: turned)
+        }
+
+        var secondData: Data { Data(bytes: second, count: width * height * 4) }
+
+        func savePNG(
+            _ bgra: Data, named name: String, in directory: URL, saved: inout [String], deduplicate: Bool = false
+        ) {
+            if deduplicate && saved.contains(name) { return }
+            guard let png = LiveImage.png(bgra, width: width, height: height) else { return }
+            try? png.place(at: directory.appendingPathComponent(name))
+            saved.append(name)
+        }
+    }
+
+    @MainActor
+    static func landscapeUIPixels() -> (width: Int, height: Int) {
+        let size = UIScreen.main.nativeBounds.size
+        let (w, h) = (Int(size.width), Int(size.height))
+        return (max(w, h), min(w, h))
+    }
+
+    func runLoop(
+        until deadline: Date, rearmFirst: Bool = false, onFrame: @escaping (Frame, Double) -> Void
+    ) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: self.pollLoop(until: deadline, rearmFirst: rearmFirst, onFrame: onFrame))
+            }
+        }
+    }
+
+    func pollLoop(until deadline: Date, rearmFirst: Bool = false, onFrame: (Frame, Double) -> Void) -> String? {
+        let start = Date()
+        if rearmFirst { _ = rearm() }
+        while Date() < deadline {
+            switch next(timeout: 0.5) {
+            case .none: continue
+            case .failed(let why): return why
+            case .frame(let frame):
+                onFrame(frame, Date().timeIntervalSince(start) * 1000)
+                guard rearm() else { return "rearm" }
+            }
+        }
+        return nil
     }
 
     enum Next {

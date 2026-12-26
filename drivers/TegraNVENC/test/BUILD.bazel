@@ -31,6 +31,7 @@ host_test(
         "//drivers/TegraNVENC:TegraNVENCDirect.cpp",
         "//drivers/TegraNVENC:TegraNVENCSource.cpp",
         "//drivers/TegraNVENC:TegraNVENCUserClient.cpp",
+        "//kits/SwitchEngineIO:SwitchEngineUserClient.h",
     ],
 )
 
@@ -42,8 +43,10 @@ host_shims(
         "IOKit/IOLocks.h",
         "IOKit/IOUserClient.h",
         "kern/task.h",
+        "kern/thread_call.h",
     ],
     stubs = "switch_nvenc_completions_stubs.h",
+    deps = ["//kits/SwitchEngineIO/test:completion_stubs"],
 )
 
 host_test(
@@ -61,6 +64,7 @@ host_test(
         "//drivers/TegraNVENC:nvidia/nvenc_drv.h",
         "//kits/SwitchDMA:SwitchDMAPages.h",
         "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchEngineIO:SwitchEngineCompletions.h",
     ],
     additional_compiler_inputs = ["//drivers/TegraNVENC:SwitchNVENCCompletions.cpp"],
     deps = [":completions_kernel"],
@@ -94,6 +98,8 @@ host_test(
     data = [
         "//drivers/TegraNVENC:TegraNVENC.cpp",
         "//drivers/TegraNVENC:TegraNVENCUserClient.cpp",
+        "//kits/SwitchEngineIO:SwitchEngineBufferTable.h",
+        "//kits/SwitchEngineIO:SwitchEngineUserClient.h",
     ],
 )
 

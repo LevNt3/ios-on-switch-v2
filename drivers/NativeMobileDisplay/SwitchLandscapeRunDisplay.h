@@ -10,7 +10,7 @@
 struct LandscapeRunState {
     SwitchDisplayLandscapeReply reply;
     uint32_t want, savedCrc;
-    bool holding, overlayLatched, charging, failNext;
+    bool holding, overlayLatched, charging, failNext, reevaluate;
     uint32_t portraitFrames;  // read in any context (landscapeReady)
     uint32_t copyFrames;      // read in any context (the kick's direct choice)
     SwitchVICTurnCounters vicAt;
@@ -79,11 +79,99 @@ int landscapeRunStart(uint32_t frames)
     s.holding = true;
     native_legacy_frame_end_hold();
     s.reply.state = SWITCH_DISPLAY_LANDSCAPE_SAMPLING;
+    s.reevaluate = (landscapeOn() && landscapeRunHoldsPortrait()) || (!landscapeOn() && !landscapeRunHoldsPortrait());
+    if (s.reevaluate)
+        landscapeRunReevaluate();
     IOLog("SwitchDisplay: landscape sample of %u frames after frame end %llu: landscape %d wanted %d switching %d, "
           "portrait hold %u\n",
           frames, frameEnds, landscapeOn() ? 1 : 0, landscapeState.wanted ? 1 : 0, landscapeState.switching ? 1 : 0,
           __atomic_load_n(&s.portraitFrames, __ATOMIC_RELAXED));
     return 0;
+}
+
+// Re-evaluates the currently displayed planeLayers[] when PORTRAIT toggles on a paused video (so enter/leave land
+// inside the active sample even when AVPlayer/Core Animation submits no fresh swap while paused).
+void landscapeRunReevaluate()
+{
+    LandscapeRunState &s = landscapeRun;
+    if (!s.reevaluate || !landscapeRunSampling())
+        return;
+    if (landscapeHoldsKicks() || planeRecovering || scanoutStopped || hwSuspended || planeFencePending || transferred ||
+        asyncPresentBusy())
+        return;
+    uint32_t width = 0, height = 0;
+    getDisplayDimensions(&width, &height);
+    bool present[native_planes::kLayers] = {};
+    native_planes::Layer layers[native_planes::kLayers];
+    for (unsigned i = 0; i < native_planes::kLayers; ++i) {
+        present[i] = planeLayers[i].surface != nullptr;
+        layers[i] = planeLayers[i].layer;
+    }
+    const native_planes::Roles roles = native_planes::rolesOf(present, layers, width, height);
+    if (roles.plane < 0 || roles.second >= 0 || !native_planes::isYuv(planeLayers[roles.plane].layer.kind)) {
+        s.reevaluate = false;
+        return;
+    }
+    PlaneDecision d = {};
+    if (planeLandscapeDecide(roles, width, height, d)) {
+        if (d.waitSlot)
+            return;
+        if (d.planeChange && d.set.landscape != landscapeOn()) {
+            s.reevaluate = false;
+            PlaneSet p = d.set;
+            p.seq = 0;
+            if (native_planes::planeRoute(planeFenced(p), false, false) == native_planes::PlaneRoute::kNow)
+                planeOut(p);
+            else if (planeFence(p))
+                transferred = true;
+            else
+                planeNotShown(p);
+            return;
+        }
+        s.reevaluate = false;
+        return;
+    }
+    if (!landscapeOn()) {
+        s.reevaluate = false;
+        return;
+    }
+    PlaneSet want = {};
+    switch_display::Overlay wanted[2] = {};
+    const auto &layer = planeLayers[roles.plane];
+    bool resolved = false;
+    const int slot =
+        planesOn ? planeNativeSlotFor(layer.surface, layer.layer, width, height, wanted[0].image, resolved) : -19;
+    if (planeRetry(slot))
+        return;
+    if (slot < 0) {
+        s.reevaluate = false;
+        return;
+    }
+    wanted[0].on = true;
+    wanted[0].slot = slot;
+    wanted[0].depth = 1;
+    const switch_display::WindowState windows[2] = {planeWindowState(switch_landscape::kB),
+                                                    planeWindowState(switch_landscape::kC)};
+    const auto assignment = switch_display::assign(wanted, windows);
+    if (assignment.convert & 1u) {
+        const int converted = planeConvertSlot(wanted[0].slot, layer.layer, width, height, wanted[0].image, nullptr);
+        if (planeRetry(converted))
+            return;
+        if (converted < 0) {
+            s.reevaluate = false;
+            return;
+        }
+        wanted[0].slot = converted;
+    }
+    want.window[assignment.window[0]] = wanted[0];
+    want.seq = 0;
+    s.reevaluate = false;
+    if (native_planes::planeRoute(planeFenced(want), false, false) == native_planes::PlaneRoute::kNow)
+        planeOut(want);
+    else if (planeFence(want))
+        transferred = true;
+    else
+        planeNotShown(want);
 }
 
 void landscapeRunFinish(int error)
@@ -101,8 +189,8 @@ void landscapeRunFinish(int error)
         s.reply.vicTurns[i] = vic.turns[i] - s.vicAt.turns[i];
         s.reply.vicEventTurns[i] = vic.eventTurns[i] - s.vicAt.eventTurns[i];
     }
-    absolutetime_to_nanoseconds(s.displayTicks, &s.reply.displayNs);
-    absolutetime_to_nanoseconds(vic.ticks - s.vicAt.ticks, &s.reply.vicNs);
+    s.reply.displayNs = switch_abs_to_ns(s.displayTicks);
+    s.reply.vicNs = switch_abs_to_ns(vic.ticks - s.vicAt.ticks);
     s.reply.error = error;
     s.reply.failures = landscapeState.failures;
     s.reply.state = SWITCH_DISPLAY_LANDSCAPE_DONE;
@@ -130,12 +218,17 @@ static bool landscapeRunHoldsCopy()
 void landscapeRunFrameEnd()
 {
     LandscapeRunState &s = landscapeRun;
-    if (const uint32_t portrait = __atomic_load_n(&s.portraitFrames, __ATOMIC_RELAXED))
+    if (const uint32_t portrait = __atomic_load_n(&s.portraitFrames, __ATOMIC_RELAXED)) {
         __atomic_store_n(&s.portraitFrames, portrait - 1, __ATOMIC_RELAXED);
+        if (portrait == 1 && !landscapeOn())
+            s.reevaluate = true;
+    }
     if (const uint32_t copy = __atomic_load_n(&s.copyFrames, __ATOMIC_RELAXED))
         __atomic_store_n(&s.copyFrames, copy - 1, __ATOMIC_RELAXED);
     if (!landscapeRunSampling())
         return;
+    if (s.reevaluate)
+        landscapeRunReevaluate();
     SwitchDisplayLandscapeReply &r = s.reply;
     const uint32_t at = r.frames;
     r.crc[at] = dc[kDcCrcLatched];

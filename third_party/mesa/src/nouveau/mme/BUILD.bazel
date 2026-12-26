@@ -27,6 +27,7 @@ filegroup(
 
 mesa_cc_library(
     name = "nouveau_mme",
+    headers = "//third_party/mesa:headers_nouveau",
     c_args = mesa_args(
         "c",
         extra = [

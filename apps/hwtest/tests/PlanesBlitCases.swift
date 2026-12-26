@@ -261,10 +261,12 @@ extension PlanesBlitCases {
                 made = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
             }
             guard let s = made else { throw TestFailure("no \(planes.key) surface") }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: MTLPixelFormat(rawValue: planes.format)!, width: w, height: h, mipmapped: false
+            let descriptor = MTLTextureDescriptor.texture2D(
+                MTLPixelFormat(rawValue: planes.format)!,
+                w,
+                h,
+                usage: [.shaderRead, .shaderWrite]
             )
-            descriptor.usage = [.shaderRead, .shaderWrite]
             guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: s, plane: 0) else {
                 throw TestFailure("no \(planes.format) texture over \(planes.key)")
             }

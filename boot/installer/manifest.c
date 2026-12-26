@@ -5,17 +5,18 @@
 #include <string.h>
 
 #include "apfs.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 #define BOOT_LIMIT (SWITCH_IMAGE_BODY_OFFSET - SWITCH_IMAGE_BOOT_OFFSET)
 
 static uint32_t le32(const uint8_t *p)
 {
-    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+    return switch_le32(p);
 }
 
 static uint64_t le64(const uint8_t *p)
 {
-    return le32(p) | (uint64_t)le32(p + 4) << 32;
+    return switch_le64(p);
 }
 
 static int all_zero(const uint8_t *p, uint32_t n)

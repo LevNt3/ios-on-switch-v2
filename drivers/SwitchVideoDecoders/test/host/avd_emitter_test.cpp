@@ -200,6 +200,68 @@ TEST_F(AVDEmitterTest, ConcurrentSubmitPushCompleteAndSettle)
     EXPECT_EQ(avd_emitter_errors(e), kFrames / 37);
 }
 
+TEST_F(AVDEmitterTest, TileSessionEmitsAsyncTilesInOrderWithDroppedAndErrorFlags)
+{
+    struct Record {
+        int64_t frameID;
+        OSStatus status;
+        VTDecodeInfoFlags flags;
+    };
+
+    std::vector<Record> emitted;
+    avd_emitter_set_session(e, nullptr);
+    avd_emitter_set_tile_session(e, reinterpret_cast<VTTileDecoderSession>(0x5678));
+    avd_emitter_harness_set_tile_emit_hook(
+        [](int64_t frameID, OSStatus status, VTDecodeInfoFlags flags, void *ctx) {
+            static_cast<std::vector<Record> *>(ctx)->push_back({frameID, status, flags});
+        },
+        &emitted);
+
+    const TegraNVDECSubmit submit = makeSubmit(1);
+    avd_emitter_submitted(e, 1, &submit, false);
+    Output *t0 = avd_emitter_output(e, reinterpret_cast<VTVideoDecoderFrame>(uintptr_t(10)), 1, 0);
+    ASSERT_NE(t0, nullptr);
+    avd_emitter_push(e, t0);
+
+    // Interleaved dropped/bad-data tile must wait behind in-flight tile 10 so order is preserved.
+    Output *t1 = avd_emitter_output(e, reinterpret_cast<VTVideoDecoderFrame>(uintptr_t(11)), 0, 0);
+    ASSERT_NE(t1, nullptr);
+    t1->status = kVTVideoDecoderBadDataErr;
+    t1->dropped = true;
+    avd_emitter_push(e, t1);
+
+    avd_emitter_submitted(e, 2, &submit, false);
+    Output *t2 = avd_emitter_output(e, reinterpret_cast<VTVideoDecoderFrame>(uintptr_t(12)), 2, 0);
+    ASSERT_NE(t2, nullptr);
+    avd_emitter_push(e, t2);
+
+    EXPECT_TRUE(emitted.empty());
+    avd_emitter_completed(e, 2, -5, 0, 0);
+    EXPECT_TRUE(emitted.empty()) << "out-of-order completion must wait for head tile";
+
+    avd_emitter_completed(e, 1, 0, 0, 1);
+    ASSERT_EQ(emitted.size(), 3u);
+    EXPECT_EQ(emitted[0].frameID, 10);
+    EXPECT_EQ(emitted[0].status, noErr);
+    EXPECT_EQ(emitted[0].flags, 0u);
+    EXPECT_EQ(emitted[1].frameID, 11);
+    EXPECT_EQ(emitted[1].status, kVTVideoDecoderBadDataErr);
+    EXPECT_EQ(emitted[1].flags, kVTDecodeInfo_FrameDropped);
+    EXPECT_EQ(emitted[2].frameID, 12);
+    EXPECT_EQ(emitted[2].status, kVTVideoDecoderMalfunctionErr);
+    EXPECT_EQ(emitted[2].flags, 0u);
+    EXPECT_EQ(avd_emitter_harness_stats().emittedCount, 0u);
+    EXPECT_EQ(avd_emitter_harness_stats().emittedTileCount, 3u);
+
+    avd_emitter_close(e);
+    avd_emitter_submitted(e, 3, &submit, false);
+    Output *t3 = avd_emitter_output(e, reinterpret_cast<VTVideoDecoderFrame>(uintptr_t(13)), 3, 0);
+    ASSERT_NE(t3, nullptr);
+    avd_emitter_push(e, t3);
+    avd_emitter_completed(e, 3, 0, 0, 1);
+    EXPECT_EQ(emitted.size(), 3u) << "closed tile emitter must suppress late completions";
+}
+
 TEST(AVDHotPathWiring, DecoderUsesSingleOwnerGateAndZeroCopySubmitPacket)
 {
     const std::string decoder = SourceText("../../AVD/AVDDecoder.c");
@@ -214,7 +276,24 @@ TEST(AVDHotPathWiring, DecoderUsesSingleOwnerGateAndZeroCopySubmitPacket)
     const std::string client = SourceText("../../AVD/NVDECClient.c");
     const std::string submit = Body(client, "int nvdec_submit(");
     EXPECT_THAT(submit, HasSubstr("&c->submitPacket.submit"));
-    EXPECT_THAT(submit, HasSubstr("IOConnectCallStructMethod("));
+    EXPECT_THAT(submit, HasSubstr("switch_media_call_packet("));
+    EXPECT_THAT(Body(client, "kern_return_t nvdec_tunnel("), HasSubstr("switch_media_tunnel("));
+    EXPECT_THAT(Body(client, "NVDECClient *nvdec_open("), HasSubstr("static _Atomic uint32_t admitted"));
+
+    const std::string mediaClient = SourceText("../../../../kits/SwitchMediaClient/SwitchMediaClient.c");
+    const std::string callPacket = Body(mediaClient, "kern_return_t switch_media_call_packet(");
+    EXPECT_THAT(callPacket, HasSubstr("IOConnectCallStructMethod("));
+    EXPECT_THAT(callPacket, HasSubstr("size != outSize"));
+
+    const std::string listener = SourceText("../../AVD/NVDECListener.c");
+    EXPECT_THAT(Body(listener, "NVDECListener *nvdec_listener_start("), HasSubstr("switch_media_listener_start("));
+
+    const std::string mediaListener = SourceText("../../../../kits/SwitchMediaClient/SwitchMediaListener.c");
+    const std::string start = Body(mediaListener, "SwitchMediaListener *switch_media_listener_start(");
+    const auto elseBranch = start.find("} else {");
+    ASSERT_NE(elseBranch, std::string::npos);
+    EXPECT_THAT(start.substr(elseBranch),
+                HasSubstr("mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1)"));
 }
 
 TEST(AVDDecoderGate, UncontendedFastPathTakesNoMutexAndContendedSerializesCleanly)

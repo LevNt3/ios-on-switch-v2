@@ -27,14 +27,13 @@ uint64_t nextTraceId()
     return nil;
 }
 
-// Tile shading and imageblocks (tile dispatches, tile bindings, imageblock sizes) are Apple4's (Metal feature set tables),
-// a family the device does not claim (device_answers.h supportsFamily:, harness/refused.txt); every other Metal
-// selector of the claimed families is a method of the encoder. One that reaches here is the caller's error past a NO:
-// answered zero, with an error line
+// Tile shading (tile dispatches, tile bindings, a pass's threadgroup memory) is Apple4's (Metal feature set tables), a
+// family the device does not claim (device_answers.h supportsFamily:, harness/refused.txt); every other Metal selector
+// of the claimed families is a method of the encoder, a compute encoder's imageblock size among them
+// (TegraGM20BMetalCompute.mm). One that reaches here is the caller's error past a NO: answered zero, with an error line
 static bool tileShading(const char *selector)
 {
-    for (const char *prefix :
-         {"dispatchThreadsPerTile", "setTile", "setImageblockWidth", "setThreadgroupMemoryLength:offset:"})
+    for (const char *prefix : {"dispatchThreadsPerTile", "setTile", "setThreadgroupMemoryLength:offset:"})
         if (!strncmp(selector, prefix, strlen(prefix)))
             return true;
     return false;

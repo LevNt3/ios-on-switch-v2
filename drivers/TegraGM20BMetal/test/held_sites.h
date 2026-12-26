@@ -283,6 +283,26 @@ inline std::string countsLine(const char *label, const std::map<std::string, Arm
     return out + "\n";
 }
 
+// The most blocks `owner` takes at any one site of `b` over the same site of `a` (matched by frames). An allocation a
+// command buffer's draws or its completion make is one site taking a block for every command buffer. A kept pool
+// growing a chunk and the idle release giving one back take a block at each of a dozen sites once, in whichever
+// window the machine's load puts them: a sum over the sites reads that as growth, one site's count does not.
+inline long mostGrowth(const Window &a, const Window &b, Owner owner)
+{
+    std::map<std::vector<uintptr_t>, long> before;
+    for (const Site &s : a.sites)
+        if (s.owner == owner)
+            before[s.frames] = s.blocks;
+    long most = 0;
+    for (const Site &s : b.sites) {
+        if (s.owner != owner)
+            continue;
+        const auto was = before.find(s.frames);
+        most = std::max(most, s.blocks - (was == before.end() ? 0 : was->second));
+    }
+    return most;
+}
+
 // The sites, matched by frames, whose blocks `owner` takes differ between windows `a` and `b` of `per` `unit`s each,
 // most different first: the counts, each window's owner of the site and the frame that decided it, the site's blocks
 // by thread in both, the blocks whose own frames decide another owner, and the site's frames (innermost first)

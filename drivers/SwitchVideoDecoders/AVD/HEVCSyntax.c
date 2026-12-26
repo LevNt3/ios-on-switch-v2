@@ -2,25 +2,13 @@
 // See HEVCSyntax.h. Clause numbers are ITU-T H.265 (V8).
 #include "HEVCSyntax.h"
 #include <string.h>
+#include "AVDBits.h"
 
-typedef struct {
-    const uint8_t *p;
-    size_t bits, pos;
-    bool bad;
-} Bits;
+typedef AVDBits Bits;
 
 static uint32_t u(Bits *b, unsigned n)
 {
-    uint32_t v = 0;
-    for (unsigned i = 0; i < n; i++) {
-        if (b->pos >= b->bits) {
-            b->bad = true;
-            return 0;
-        }
-        v = v << 1 | ((b->p[b->pos >> 3] >> (7 - (b->pos & 7))) & 1);
-        b->pos++;
-    }
-    return v;
+    return avd_u(b, n);
 }
 
 static uint32_t ue(Bits *b)

@@ -87,11 +87,7 @@ extension StorageFormsCases {
         func encode(
             _ c: Case, _ state: MTLRenderPipelineState, _ targets: Targets, zStep: Float, _ commands: MTLCommandBuffer
         ) {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = targets.colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = StorageFormsCases.clear
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(targets.colour, clear: StorageFormsCases.clear)
             if let depth = targets.depth {
                 pass.depthAttachment.texture = depth
                 pass.depthAttachment.loadAction = .clear
@@ -136,11 +132,7 @@ extension StorageFormsCases {
                 let unpacked = try gpu.texture(.rgba32Float, side * 4, side)
                 let unpack = try await screen("sf_unpack", [.rgba32Float])
                 try await gpu.run { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = unpacked
-                    pass.colorAttachments[0].loadAction = .dontCare
-                    pass.colorAttachments[0].storeAction = .store
-                    let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                    let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(unpacked, load: .dontCare))!
                     encoder.setRenderPipelineState(unpack)
                     encoder.setFragmentTexture(colour, index: 0)
                     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -170,10 +162,7 @@ extension StorageFormsCases {
             let copy = try gpu.texture(.rgba32Float, side, side)
             let state = try await screen(half ? "sf_load_half" : "sf_load_float", [.bgr5A1Unorm, .rgba32Float])
             let buffer = try waited { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = colour
-                pass.colorAttachments[0].loadAction = .load
-                pass.colorAttachments[0].storeAction = .store
+                let pass = GPU.pass(colour, load: .load)
                 pass.colorAttachments[1].texture = copy
                 pass.colorAttachments[1].loadAction = .clear
                 pass.colorAttachments[1].storeAction = .store

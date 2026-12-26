@@ -31,13 +31,9 @@ final class SidebarReader {
         self.phase = phase
         self.band = band
         self.directory = directory
-        let size = UIScreen.main.nativeBounds.size
-        let (w, h) = (Int(size.width), Int(size.height))
-        uiPixels = (max(w, h), min(w, h))
+        uiPixels = ScanoutSession.landscapeUIPixels()
     }
 
-    /// The frames seen black, at their present or at the end of their time on screen (a live kernel can see one
-    /// frame both ways), each once in the order seen.
     var black: [UInt64] {
         var seen = Set<UInt64>()
         return frames.flatMap { $0.sightings("black") }.filter { seen.insert($0).inserted }
@@ -46,40 +42,19 @@ final class SidebarReader {
     var partial: Int { Set(frames.flatMap { $0.sightings("partial") }).subtracting(black).count }
 
     func run(until deadline: Date) async {
-        await withCheckedContinuation { done in
-            DispatchQueue.global(qos: .userInitiated).async {
-                self.loop(until: deadline)
-                done.resume()
-            }
-        }
-    }
-
-    private func loop(until deadline: Date) {
-        let start = Date()
-        while Date() < deadline {
-            switch session.next(timeout: 0.5) {
-            case .none: continue
-            case .failed(let why):
-                failure = why
-                return
-            case .frame(let frame):
-                judge(frame, ms: Date().timeIntervalSince(start) * 1000)
-                guard session.rearm() else {
-                    failure = "rearm"
-                    return
-                }
-            }
+        failure = await session.runLoop(until: deadline) { frame, ms in
+            self.judge(frame, ms: ms)
         }
     }
 
     private func judge(_ frame: ScanoutSession.Frame, ms: Double) {
-        let turned = frame.width == uiPixels.height && frame.height == uiPixels.width
-        let image = LiveImage(base: frame.first, width: frame.width, height: frame.height, turned: turned)
+        let turned = frame.isTurned(uiPixels: uiPixels)
+        let image = frame.firstImage(turned: turned)
         let a = image.rect(uiX: band.x, uiY: band.y)
         let b = image.rect(uiX: band.mirroredX, uiY: band.y)
         var end: (LiveImage.Glass, LiveImage.Glass)?
         if frame.previous != nil {
-            let second = LiveImage(base: frame.second, width: frame.width, height: frame.height, turned: turned)
+            let second = frame.secondImage(turned: turned)
             end = (second.glass(a), second.glass(b))
         }
         let record = SidebarFrame(
@@ -95,7 +70,6 @@ final class SidebarReader {
         save(frame, record, image)
     }
 
-    /// The frame's offer sequence and the mach time it was read at, whole and its 40 low bits.
     private func log(_ sequence: UInt64, ticks: UInt64, at: String, _ a: SidebarFrame.Band, _ b: SidebarFrame.Band) {
         let low = ticks & ((1 << 40) - 1)
         Self.logger.notice(
@@ -107,8 +81,6 @@ final class SidebarReader {
         )
     }
 
-    /// The phase's first black or partly black frame, the frames read before and after it (their sequences show any
-    /// frames the read-back missed), as PNGs.
     private func save(_ frame: ScanoutSession.Frame, _ record: SidebarFrame, _ image: LiveImage) {
         if saveNext {
             write(image.copy(), frame, "\(frame.sequence)-after")
@@ -119,7 +91,7 @@ final class SidebarReader {
             if let kept { write(kept.image, frame, "\(kept.sequence)-before") }
             write(image.copy(), frame, "\(frame.sequence)-present")
             if let previous = frame.previous, record.endVerdict == "black" || record.endVerdict == "partial" {
-                write(Data(bytes: frame.second, count: frame.width * frame.height * 4), frame, "\(previous)-endscan")
+                write(frame.secondData, frame, "\(previous)-endscan")
             }
             savedWrong = true
             saveNext = true
@@ -130,16 +102,10 @@ final class SidebarReader {
     }
 
     private func write(_ bgra: Data, _ frame: ScanoutSession.Frame, _ stem: String) {
-        let name = "\(phase)-\(stem).png"
-        guard let png = LiveImage.png(bgra, width: frame.width, height: frame.height) else { return }
-        try? png.place(at: directory.appendingPathComponent(name))
-        saved.append(name)
+        frame.savePNG(bgra, named: "\(phase)-\(stem).png", in: directory, saved: &saved)
     }
 }
 
-/// What ui.glass_sidebar saw of one presented frame. `a` is the band where the sidebar sits when the buffer runs
-/// with the UI's x, `b` where it sits when it runs against it; the other one holds the detail's bright stripes. For
-/// ui.glass_settings both are the pane's middle.
 struct SidebarFrame: Codable {
     struct Band: Codable {
         let verdict: String
@@ -154,13 +120,11 @@ struct SidebarFrame: Codable {
     }
 
     let sequence: UInt64
-    /// mach_absolute_time when the read-back found the frame done.
     let ticks: UInt64
     let ms: Double
     let turned: Bool
     let a: Band
     let b: Band
-    /// Live: the offer sequence (low 32 bits) of the frame before, and its bands at the end of its time on screen.
     let previous: UInt32?
     let endA: Band?
     let endB: Band?
@@ -171,14 +135,12 @@ struct SidebarFrame: Codable {
 
     static let wrong: Set = ["black", "partial"]
 
-    /// The frame before's whole offer sequence, from its low 32 bits and this frame's high ones.
     var endSequence: UInt64? {
         guard let previous else { return nil }
         let (low, high) = (UInt64(previous), sequence & 0xffff_ffff_0000_0000)
         return low > sequence & 0xffff_ffff ? (high &- 0x1_0000_0000) | low : high | low
     }
 
-    /// The frames this read saw with `verdict`: this one at its present, the one before at the end of its time on screen.
     func sightings(_ verdict: String) -> [UInt64] {
         (self.verdict == verdict ? [sequence] : []) + (endVerdict == verdict ? endSequence.map { [$0] } ?? [] : [])
     }

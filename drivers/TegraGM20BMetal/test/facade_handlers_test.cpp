@@ -86,80 +86,25 @@ using Clock = std::chrono::steady_clock;
 
 void compositorEarlyScheduledFramesKeepOrder()
 {
-    const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm));
-    const std::string metallib = harness::writeMetallib();
-    metal_prepare(pack.c_str(), 0);
-    id<MTLDevice> device = harness::open(pack);
-    ASSERT_NE(device, nil);
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
-    ASSERT_NE(library, nil);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:harness::descriptor(library, MTLPixelFormatBGRA8Unorm)
-                                               error:&error];
-    ASSERT_NE(state, nil);
+    const scale_frames::Opened o = scale_frames::openFresh(true);
+    ASSERT_TRUE(o.device != nil && o.state != nil);
 
-    auto makeSurface = [&]() -> id<MTLTexture> {
-        IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
-            (id)kIOSurfaceWidth : @64,
-            (id)kIOSurfaceHeight : @64,
-            (id)kIOSurfaceBytesPerElement : @4,
-            (id)kIOSurfaceBytesPerRow : @256,
-            (id)kIOSurfaceAllocSize : @(64 * 256),
-            (id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
-        });
-        if (!surface)
-            return nil;
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:64
-                                                                                     height:64
-                                                                                  mipmapped:NO];
-        td.storageMode = MTLStorageModeShared;
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        id<MTLTexture> tex = [device newTextureWithDescriptor:td iosurface:surface plane:0];
-        CFRelease(surface);
-        return tex;
-    };
-
-    std::vector<id<MTLTexture>> surfaces = {makeSurface(), makeSurface(), makeSurface()};
+    std::vector<id<MTLTexture>> surfaces = {scale_frames::surfaceTarget(o.device),
+                                            scale_frames::surfaceTarget(o.device),
+                                            scale_frames::surfaceTarget(o.device)};
     for (id<MTLTexture> s : surfaces)
         ASSERT_NE(s, nil);
 
-    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
     const scale_frames::Shape small{1, 4, 1, 64, 64}, large{12, 48, 1, 64, 64};
-    id<MTLCommandBuffer> warm = scale_frames::record(queue, state, {surfaces[0]}, small, 0);
+    id<MTLCommandBuffer> warm = scale_frames::record(queue, o.state, {surfaces[0]}, small, 0);
     [warm commit];
     [warm waitUntilCompleted];
     ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted);
 
-    kernel_model::Model &m = kernel_model::model;
-    dispatch_semaphore_t inFirstJob = dispatch_semaphore_create(0);
-    dispatch_semaphore_t releaseFirstJob = dispatch_semaphore_create(0);
-    std::atomic<bool> held{false};
     const kernel_model::HooksCleared cleared;
-
-    struct ReleaseGuard {
-        dispatch_semaphore_t sem;
-        bool released = false;
-
-        ~ReleaseGuard()
-        {
-            if (!released)
-                dispatch_semaphore_signal(sem);
-        }
-    } guard{releaseFirstJob};
-
-    {
-        std::lock_guard<std::mutex> l(kernel_model::callLock);
-        m.jobAdded = [&m, &held, inFirstJob, releaseFirstJob] {
-            const auto &j = m.jobs.back();
-            __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-            if (!held.exchange(true, std::memory_order_acq_rel)) {
-                dispatch_semaphore_signal(inFirstJob);
-                dispatch_semaphore_wait(releaseFirstJob, DISPATCH_TIME_FOREVER);
-            }
-        };
-    }
+    scale_frames::FirstJobHold hold;
+    hold.install(kernel_model::model);
 
     std::mutex lock;
     std::vector<int> schedOrder, presentOrder, completeOrder;
@@ -173,12 +118,12 @@ void compositorEarlyScheduledFramesKeepOrder()
     for (int i = 0; i < kFrames; ++i) {
         id<MTLCommandBuffer> cb;
         if (i % 3 == 0)
-            cb =
-                scale_frames::record(queue, state, {surfaces[size_t(i / 3) % surfaces.size()]}, large, uint32_t(i + 1));
+            cb = scale_frames::record(queue, o.state, {surfaces[size_t(i / 3) % surfaces.size()]}, large,
+                                      uint32_t(i + 1));
         else if (i % 3 == 1)
             cb = [queue commandBuffer];
         else
-            cb = scale_frames::record(queue, state, {surfaces[size_t(i) % surfaces.size()]}, small, uint32_t(i + 1));
+            cb = scale_frames::record(queue, o.state, {surfaces[size_t(i) % surfaces.size()]}, small, uint32_t(i + 1));
         OrderedPresentDrawable *d = [OrderedPresentDrawable new];
         d.lock = lockPtr;
         d.order = &presentOrder;
@@ -196,18 +141,11 @@ void compositorEarlyScheduledFramesKeepOrder()
         [kept addObject:cb];
         [drawables addObject:d];
         if (i == 0) {
-            ASSERT_FALSE(
-                dispatch_semaphore_wait(inFirstJob, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))));
-            auto done = std::make_shared<std::promise<void>>();
-            std::future<void> waited = done->get_future();
-            std::thread waiter([cb, done] {
-                [cb waitUntilScheduled];
-                done->set_value();
-            });
-            const bool early = waited.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+            ASSERT_TRUE(hold.waitEntered());
+            std::thread waiter;
+            const bool early = scale_frames::waitScheduledWithin(cb, std::chrono::seconds(2), waiter);
             EXPECT_TRUE(early) << "compositor frame 0 blocked on submit worker";
-            guard.released = true;
-            dispatch_semaphore_signal(releaseFirstJob);
+            hold.release();
             waiter.join();
         }
     }
@@ -235,41 +173,14 @@ TEST(GM20BFacadeHandlers, CompositorEarlyScheduledFramesKeepOrder)
 
 void earlyScheduledWaitUntilScheduledReturnsBeforeGpuCompletion()
 {
-    const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm));
-    const std::string metallib = harness::writeMetallib();
-    metal_prepare(pack.c_str(), 0);
-    id<MTLDevice> device = harness::open(pack);
-    ASSERT_NE(device, nil);
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
-    ASSERT_NE(library, nil);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:harness::descriptor(library, MTLPixelFormatBGRA8Unorm)
-                                               error:&error];
-    ASSERT_NE(state, nil);
-
-    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
-        (id)kIOSurfaceWidth : @64,
-        (id)kIOSurfaceHeight : @64,
-        (id)kIOSurfaceBytesPerElement : @4,
-        (id)kIOSurfaceBytesPerRow : @256,
-        (id)kIOSurfaceAllocSize : @(64 * 256),
-        (id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
-    });
-    ASSERT_NE(surface, nullptr);
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:64
-                                                                                 height:64
-                                                                              mipmapped:NO];
-    td.storageMode = MTLStorageModeShared;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
-    CFRelease(surface);
+    const scale_frames::Opened o = scale_frames::openFresh(true);
+    ASSERT_TRUE(o.device != nil && o.state != nil);
+    id<MTLTexture> target = scale_frames::surfaceTarget(o.device);
     ASSERT_NE(target, nil);
 
-    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
     const scale_frames::Shape small{1, 4, 1, 64, 64}, large{12, 48, 1, 64, 64};
-    id<MTLCommandBuffer> warm = scale_frames::record(queue, state, {target}, small, 0);
+    id<MTLCommandBuffer> warm = scale_frames::record(queue, o.state, {target}, small, 0);
     [warm commit];
     [warm waitUntilCompleted];
     ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted);
@@ -321,7 +232,7 @@ void earlyScheduledWaitUntilScheduledReturnsBeforeGpuCompletion()
         };
     }
 
-    id<MTLCommandBuffer> cb = scale_frames::record(queue, state, {target}, large, 1);
+    id<MTLCommandBuffer> cb = scale_frames::record(queue, o.state, {target}, large, 1);
     std::atomic<bool> *const handlerDonePtr = &handlerDone;
     [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
         dispatch_semaphore_signal(handlerStarted);
@@ -363,19 +274,15 @@ TEST(GM20BFacadeHandlers, EarlyScheduledWaitUntilScheduledReturnsBeforeGpuComple
     switch_ios::test::ExpectPassesInFreshProcess(earlyScheduledWaitUntilScheduledReturnsBeforeGpuCompletion);
 }
 
-TEST(GM20BFacadeHandlers, ScheduledHandlersRunBeforeCompletedOnesInQueueOrder)
+void verifyHandlerOrder(int count, std::function<id<MTLCommandBuffer>(int)> makeCb, bool checkCompleted = false)
 {
-    ASSERT_TRUE(opened().device != nil && opened().state != nil);
-    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
-    const scale_frames::Shape shape{3, 18, 2};
-    const auto into = scale_frames::targets(opened().device, shape);
     std::mutex lock;
     std::vector<int> order;  // i + 1 where buffer i's scheduled handler ran, -(i + 1) its completed one
     std::mutex *const handlersLock = &lock;
     std::vector<int> *const handlersOrder = &order;
     NSMutableArray *kept = [NSMutableArray array];
-    for (int i = 0; i < 24; i++) {
-        id<MTLCommandBuffer> cb = scale_frames::record(queue, opened().state, into, shape, uint32_t(i));
+    for (int i = 0; i < count; i++) {
+        id<MTLCommandBuffer> cb = makeCb(i);
         [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
             std::lock_guard<std::mutex> l(*handlersLock);
             handlersOrder->push_back(i + 1);
@@ -390,9 +297,9 @@ TEST(GM20BFacadeHandlers, ScheduledHandlersRunBeforeCompletedOnesInQueueOrder)
     [kept.lastObject waitUntilCompleted];
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     std::lock_guard<std::mutex> l(lock);
-    ASSERT_EQ(order.size(), 48u);
+    ASSERT_EQ(order.size(), size_t(count * 2));
     int scheduled = 0, completed = 0;
-    std::vector<bool> seen(25, false);
+    std::vector<bool> seen(size_t(count + 1), false);
     for (int at : order) {
         if (at > 0) {
             EXPECT_EQ(at, ++scheduled);
@@ -402,6 +309,20 @@ TEST(GM20BFacadeHandlers, ScheduledHandlersRunBeforeCompletedOnesInQueueOrder)
             EXPECT_TRUE(seen[size_t(-at)]) << "buffer " << -at - 1 << " completed before it was scheduled";
         }
     }
+    if (checkCompleted)
+        for (id<MTLCommandBuffer> cb in kept)
+            EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+}
+
+TEST(GM20BFacadeHandlers, ScheduledHandlersRunBeforeCompletedOnesInQueueOrder)
+{
+    ASSERT_TRUE(opened().device != nil && opened().state != nil);
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    const scale_frames::Shape shape{3, 18, 2};
+    const auto into = scale_frames::targets(opened().device, shape);
+    verifyHandlerOrder(24, [&](int i) {
+        return scale_frames::record(queue, opened().state, into, shape, uint32_t(i));
+    });
 }
 
 TEST(GM20BFacadeHandlers, EmptyAndDrawnCommandBuffersKeepScheduledAndCompletedOrder)
@@ -410,66 +331,33 @@ TEST(GM20BFacadeHandlers, EmptyAndDrawnCommandBuffersKeepScheduledAndCompletedOr
     id<MTLCommandQueue> queue = [opened().device newCommandQueue];
     const scale_frames::Shape shape{2, 12, 2};
     const auto into = scale_frames::targets(opened().device, shape);
-    std::mutex lock;
-    std::vector<int> order;
-    std::mutex *const handlersLock = &lock;
-    std::vector<int> *const handlersOrder = &order;
-    NSMutableArray *kept = [NSMutableArray array];
-    constexpr int kCount = 24;
-    for (int i = 0; i < kCount; i++) {
-        id<MTLCommandBuffer> cb;
-        switch (i % 6) {
-        case 0:
-        case 3:
-            cb = scale_frames::record(queue, opened().state, into, shape, uint32_t(i));
-            break;
-        case 1:
-        case 2:
-            cb = [queue commandBuffer];
-            break;
-        case 4: {
-            cb = [queue commandBuffer];
-            [[cb blitCommandEncoder] endEncoding];
-            break;
-        }
-        default: {
-            cb = [queue commandBuffer];
-            MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-            d.colorAttachments[0].texture = into[0];
-            d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-            d.colorAttachments[0].storeAction = MTLStoreActionDontCare;
-            [[cb renderCommandEncoderWithDescriptor:d] endEncoding];
-            break;
-        }
-        }
-        [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
-            std::lock_guard<std::mutex> l(*handlersLock);
-            handlersOrder->push_back(i + 1);
-        }];
-        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-            std::lock_guard<std::mutex> l(*handlersLock);
-            handlersOrder->push_back(-(i + 1));
-        }];
-        [cb commit];
-        [kept addObject:cb];
-    }
-    [kept.lastObject waitUntilCompleted];
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    std::lock_guard<std::mutex> l(lock);
-    ASSERT_EQ(order.size(), size_t(kCount * 2));
-    int scheduled = 0, completed = 0;
-    std::vector<bool> seen(size_t(kCount + 1), false);
-    for (int at : order) {
-        if (at > 0) {
-            EXPECT_EQ(at, ++scheduled);
-            seen[size_t(at)] = true;
-        } else {
-            EXPECT_EQ(-at, ++completed);
-            EXPECT_TRUE(seen[size_t(-at)]) << "buffer " << -at - 1 << " completed before it was scheduled";
-        }
-    }
-    for (id<MTLCommandBuffer> cb in kept)
-        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    verifyHandlerOrder(
+        24,
+        [&](int i) -> id<MTLCommandBuffer> {
+            switch (i % 6) {
+            case 0:
+            case 3:
+                return scale_frames::record(queue, opened().state, into, shape, uint32_t(i));
+            case 1:
+            case 2:
+                return [queue commandBuffer];
+            case 4: {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                [[cb blitCommandEncoder] endEncoding];
+                return cb;
+            }
+            default: {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+                d.colorAttachments[0].texture = into[0];
+                d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                d.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+                [[cb renderCommandEncoderWithDescriptor:d] endEncoding];
+                return cb;
+            }
+            }
+        },
+        true);
 }
 
 TEST(GM20BFacadeHandlers, AWaitForCompletionAfterScheduledIsWokenByItsRange)
@@ -510,7 +398,11 @@ TEST(GM20BFacadeHandlers, AWaitForCompletionAfterScheduledIsWokenByItsRange)
     [kept.lastObject waitUntilCompleted];
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     printf("longest waitUntilCompleted after waitUntilScheduled: %.2f ms\n", longest);
+#if __has_feature(thread_sanitizer)
+    EXPECT_LT(longest, 1500.0);
+#else
     EXPECT_LT(longest, 250.0);
+#endif
 }
 
 // A client's draws alone in their passes over a whole target are measured (band_rates.h): each commit hands its
@@ -674,6 +566,44 @@ TEST(GM20BFacadeHandlers, ACommandBufferFreedAfterItsCompletionLetGoIsMadeAgainA
     [after waitUntilCompleted];
     after = nil;
     semaphore_destroy(mach_task_self(), letGo);
+}
+
+TEST(GM20BFacadeHandlers, CompletedHandlersRunOnPerQueueCompletionExecutorWithPriorityOwner)
+{
+    ASSERT_TRUE(opened().device != nil && opened().state != nil);
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    const scale_frames::Shape shape{1, 6, 1};
+    const auto into = scale_frames::targets(opened().device, shape);
+
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    std::string threadName;
+    uint32_t handlerPort = 0;
+    std::string *const namePtr = &threadName;
+    uint32_t *const portPtr = &handlerPort;
+
+    id<MTLCommandBuffer> cb = scale_frames::record(queue, opened().state, into, shape, 0);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+        char buf[64] = "";
+        pthread_getname_np(pthread_self(), buf, sizeof buf);
+        *namePtr = buf;
+        *portPtr = uint32_t(pthread_mach_thread_np(pthread_self()));
+        dispatch_semaphore_signal(entered);
+        dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
+    }];
+    [cb commit];
+    ASSERT_EQ(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))), 0);
+
+    SwitchMetalCommandBuffer *raw = (SwitchMetalCommandBuffer *)cb;
+    EXPECT_EQ(threadName, "com.brunostjohn.switch.gm20b.completed");
+    EXPECT_NE(handlerPort, 0u);
+    EXPECT_EQ(raw->_submitOwner.owner(), handlerPort)
+        << "waitUntilCompleted must donate priority to the queue's completion executor";
+
+    dispatch_semaphore_signal(release);
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(raw->_submitOwner.owner(), 0u);
 }
 
 }  // namespace

@@ -58,6 +58,16 @@ typedef struct {
 
 typedef struct H264Decoder H264Decoder;
 
+static inline void nvdec_submit_entry(TegraNVDECSubmit *s, uint16_t method, uint16_t kind, uint32_t value,
+                                      uint32_t offset)
+{
+    TegraNVDECEntry *e = &s->entries[s->entry_count++];
+    e->method = method;
+    e->kind = kind;
+    e->value = value;
+    e->offset = offset;
+}
+
 H264Decoder *h264_decoder_create(const H264Backend *backend);
 void h264_decoder_destroy(H264Decoder *decoder);
 

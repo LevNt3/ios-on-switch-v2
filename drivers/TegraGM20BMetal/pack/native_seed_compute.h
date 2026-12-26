@@ -57,6 +57,7 @@ inline NSMutableDictionary *computeRow(const std::string &line, uint64_t stack, 
         }
     }
     gm20b::KernelDispatch dispatch(shape.threads, memory, shape.regionMode);
+    dispatch.imageblock(shape.imageblock[0], shape.imageblock[1]);
     for (const auto &texture : shape.textures) {
         MTLTextureDescriptor *descriptor = [MTLTextureDescriptor new];
         descriptor.pixelFormat = MTLPixelFormat(texture.pixelFormat);
@@ -114,7 +115,7 @@ inline NSArray<NSMutableDictionary *> *computeRows(const std::string &line, uint
         auto row = computeRow(line, stack, direct, cache, output, &region);
         row[@"region"] = @(mask);
         row[@"local"] = @[ @(region.threads[0]), @(region.threads[1]), @(region.threads[2]) ];
-        row[@"regionMode"] = @(region.regionMode);
+        row[@"regionMode"] = region.regionMode != gm20b::kComputeRegionNone ? @YES : @NO;
         [rows addObject:row];
     });
     return rows;

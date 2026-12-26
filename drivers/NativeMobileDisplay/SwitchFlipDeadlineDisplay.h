@@ -26,13 +26,15 @@ void armFlipDeadline()
     armDeadlineTimer();
 }
 
+static constexpr uint32_t kFlipDeadlineLeewayMS = 25;
+
 void armDeadlineTimer()
 {
     if (flipDeadlineArmed || !flipTimer)
         return;
     flipDeadlineArmed = true;
     flipDeadlineFrames = frameEnds;
-    flipTimer->setTimeoutMS(kFlipDeadlineMS);
+    flipTimer->setTimeout(kIOTimeOptionsWithLeeway, flipDeadlineTicks(), flipDeadlineLeewayTicks());
 }
 
 // The last frame end of a burst, nothing out: nothing for the deadline to look at.
@@ -80,11 +82,10 @@ void checkFlipDeadline()
         return;
     }
     checkOfferAge();
-    const bool offerOut = offerAged && gpuScanout;
     if ((ring.pending == kNoBuffer && !probeRequest && !(planesOn && planeLatch.requested()) && !planeRecoveryWaits() &&
          !completionFlipOut()) ||
         hwSuspended || scanoutStopped || gPanicRestore.panicking) {
-        if (offerOut)
+        if (offerAged && gpuScanout && !hwSuspended && !scanoutStopped && !gPanicRestore.panicking)
             armDeadlineTimer();
         return;
     }

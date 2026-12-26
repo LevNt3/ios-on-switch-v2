@@ -15,52 +15,21 @@ struct DispatchSyncWorkloopTest: HWTest {
     static let (homes, iterations, asyncEvery, rounds) = (8, 1_500, 8, 4)
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let hierarchy = SyncHierarchy(silos: Self.homes)
         let homes = (0 ..< Self.homes).map {
             DispatchQueue(label: "com.brunostjohn.switch.hwtest.home\($0)", qos: .userInitiated)
         }
-        let start = Date()
-        var finished = 0
-        while finished < Self.rounds, Self.round(hierarchy, homes) {
-            finished += 1
-        }
-        if finished == Self.rounds { hierarchy.shared.sync {} }
-        let seconds = Date().timeIntervalSince(start)
-        let (syncs, asyncs, overlaps) = hierarchy.totals
-        let wantSyncs = Self.rounds * Self.homes * Self.iterations
-        let wantAsyncs = Self.rounds * Self.homes * (Self.iterations / Self.asyncEvery)
-
-        var metrics = Metrics()
-        metrics.set("rounds", Self.rounds)
-        metrics.set("homes", Self.homes)
-        metrics.set("syncs", syncs)
-        metrics.set("asyncs", asyncs)
-        metrics.set("overlaps", overlaps)
-        metrics.set("finished", finished)
-        metrics.set("us_per_sync", seconds * 1_000_000 / Double(max(syncs, 1)), digits: 1)
-        return .judged(
-            [
-                ("every round finished, each within 60 s", finished == Self.rounds),
-                ("every sync block ran exactly once (\(wantSyncs))", syncs == wantSyncs),
-                ("every async block ran exactly once (\(wantAsyncs))", asyncs == wantAsyncs),
-                ("no two blocks of the serial hierarchy ran at once (overlaps 0)", overlaps == 0),
-            ], metrics
-        )
+        return SyncHierarchy(silos: Self.homes).exercise(
+            rounds: Self.rounds, roundKey: "rounds", workers: Self.homes, workerKey: "homes",
+            iterations: Self.iterations, asyncEvery: Self.asyncEvery,
+            roundCheck: "every round finished, each within 60 s"
+        ) { Self.round($0, homes) }
     }
 
     /// One round: each home queue's block syncs onto its silo `iterations` times; whether every block finished.
     static func round(_ hierarchy: SyncHierarchy, _ homes: [DispatchQueue]) -> Bool {
         let group = DispatchGroup()
         for (index, home) in homes.enumerated() {
-            home.async(group: group) {
-                let silo = hierarchy.silos[index]
-                for step in 1 ... iterations {
-                    silo.sync { hierarchy.block(sync: true) }
-                    if step % asyncEvery == 0 {
-                        hierarchy.shared.async { hierarchy.block(sync: false, spinMicroseconds: 20) }
-                    }
-                }
-            }
+            home.async(group: group) { hierarchy.driveSilo(index, iterations: iterations, asyncEvery: asyncEvery) }
         }
         return group.wait(timeout: .now() + 60) == .success
     }

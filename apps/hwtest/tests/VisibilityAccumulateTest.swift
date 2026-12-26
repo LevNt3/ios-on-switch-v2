@@ -75,9 +75,7 @@ struct VisibilityAccumulateTest: HWTest {
 
     func run(_ context: TestContext) async throws -> Outcome {
         guard #available(iOS 26, *) else { return .skip("MTLVisibilityResultTypeAccumulate is iOS 26's") }
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let results = try gpu.buffer(48)
         let target = try gpu.texture(.bgra8Unorm, Self.size, Self.size)
         let state = try gpu.render(fragment: "solid_fragment", format: .bgra8Unorm)
@@ -90,10 +88,7 @@ struct VisibilityAccumulateTest: HWTest {
             for _ in 0 ..< arm.passes {
                 paths.append(
                     try await gpu.run { commands in
-                        let pass = MTLRenderPassDescriptor()
-                        pass.colorAttachments[0].texture = target
-                        pass.colorAttachments[0].loadAction = .clear
-                        pass.colorAttachments[0].storeAction = .store
+                        let pass = GPU.pass(target)
                         pass.visibilityResultBuffer = results
                         pass.visibilityResultType = .accumulate
                         let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!

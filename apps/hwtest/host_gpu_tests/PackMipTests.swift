@@ -10,14 +10,6 @@ import XCTest
 /// the runtime's mipPasses draws it (buffer 0: the two levels' sizes; an sRGB level read as its codes). A 32-bit float field may be two ulps off: the
 /// state blends in float, rounding twice where MipReference rounds once.
 final class PackMipTests: XCTestCase {
-    private func library(_ device: MTLDevice) throws -> MTLLibrary {
-        let root = ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? ""
-        let source = try String(
-            contentsOfFile: root + "drivers/TegraGM20BMetal/pack/mip.metal", encoding: .utf8
-        )
-        return try device.makeLibrary(source: source, options: MTLCompileOptions())
-    }
-
     private static func pattern(_ w: Int, _ h: Int, _ layout: MipLayout) -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: w * h * layout.bytes)
         for t in 0 ..< w * h {
@@ -43,9 +35,7 @@ final class PackMipTests: XCTestCase {
     }
 
     func testEveryStepIsMetalsStep() async throws {
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let gpu = GPU(device: device, queue: queue, library: try library(device))
+        let gpu = try HostFacts.makeGPU(paths: ["drivers/TegraGM20BMetal/pack/mip.metal"])
         for format in MipFormats.twod + MipFormats.candidates {
             let name = format.name.replacingOccurrences(of: "srgb", with: "_srgb")
             let state = try gpu.render(vertex: "mip_vert", fragment: "mip_\(name)_frag", format: format.pixel)
@@ -65,11 +55,7 @@ final class PackMipTests: XCTestCase {
                     )
                     let target = try gpu.texture(format.pixel, dw, dh, usage: [.renderTarget, .shaderRead])
                     try await gpu.run { commands in
-                        let pass = MTLRenderPassDescriptor()
-                        pass.colorAttachments[0].texture = target
-                        pass.colorAttachments[0].loadAction = .dontCare
-                        pass.colorAttachments[0].storeAction = .store
-                        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
                         encoder.setRenderPipelineState(state)
                         encoder.setFragmentTexture(above, index: 0)
                         var step: [UInt32] = [UInt32(sw), UInt32(sh), UInt32(dw), UInt32(dh)]

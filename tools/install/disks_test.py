@@ -27,15 +27,7 @@ class FakeHdiutil:
         return ''
 
 
-class Log:
-    def __init__(self) -> None:
-        self.lines: list[str] = []
-
-    def __call__(self, *parts: object) -> None:
-        self.lines.append(' '.join(map(str, parts)))
-
-    def quiet(self, *parts: object) -> None:
-        pass
+Log = host.MemoryLog
 
 
 class AttachedTest(unittest.TestCase):

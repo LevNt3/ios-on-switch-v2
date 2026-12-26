@@ -648,6 +648,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", absent_varyings: {}", "")
                 .replace(", viewport_compensation: None", "")
                 .replace(", folded_groups: false", "")
+                .replace(", mask_grid: false", "")
                 .replace(", extended_range: {}", "")
                 .replace(", two_plane_textures: {}", "")
                 .replace(", extended_range_colors: {}", "")

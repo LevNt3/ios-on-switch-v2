@@ -63,9 +63,7 @@ struct ZcZetaLayersTest: HWTest {
     static func value(_ layer: Int) -> Float { Float(layer + 1) / 8 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         let scene = { () async throws -> (comptags: Int, readback: Int, copy: Int) in
             let depth = try await CompressionSettled.remade(gpu.device) { try Self.array(gpu) }
@@ -86,13 +84,14 @@ struct ZcZetaLayersTest: HWTest {
     }
 
     static func array(_ gpu: GPU) throws -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float, width: ZcProbes.side, height: ZcProbes.side, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .depth32Float,
+            ZcProbes.side,
+            ZcProbes.side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .private,
+            arrayLength: layers
         )
-        d.textureType = .type2DArray
-        d.arrayLength = layers
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .private
         guard let t = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no Depth32Float 2D array") }
         return t
     }
@@ -144,9 +143,7 @@ struct ZcZetaShadowTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         let probed = try await ZcProbes.switched(gpu, "switchMetalProbeZetaShadow:", NSNumber(value: true)) {
             try await Self.scene(gpu)
@@ -164,15 +161,7 @@ struct ZcZetaShadowTest: HWTest {
         let pipeline = try gpu.render(fragment: "exact_fragment", format: .bgra8Unorm, depth: .depth32Float)
         let less = try ZcProbes.depthState(gpu, .less, write: true)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 0.5
-            pass.depthAttachment.storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(colour, depth: depth, clearDepth: 0.5))!
             e.setRenderPipelineState(pipeline)
             e.setDepthStencilState(less)
             GPU.draw(
@@ -210,9 +199,7 @@ struct ZcMixedTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         guard try await TirRows.run(gpu, Self.rows, &metrics) != nil else {
             return .skip(GM20BFacade.missing("switchMetalProbeTir:", on: gpu.device))
@@ -236,14 +223,13 @@ struct ZcStencilCriterionTest: HWTest {
     static let criterion: UInt32 = 2 | 1 << 8 | 0xFF << 16
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         let probed = try await ZcProbes.switched(
             gpu, "switchMetalProbeZcullCriterion:", NSNumber(value: Self.criterion)
         ) { try await Self.scene(gpu) }
-        guard let probed else { return .skip(GM20BFacade.missing("switchMetalProbeZcullCriterion:", on: gpu.device)) }
+        guard let probed
+        else { return .skip(GM20BFacade.missing("switchMetalProbeZcullCriterion:", on: gpu.device)) }
         let never = try await Self.scene(gpu)
         metrics.set("stencil_cull_wrong", probed.wrong)
         metrics.set("stencil_cull_gpu_ms", probed.ms, digits: 3)
@@ -268,20 +254,16 @@ struct ZcStencilCriterionTest: HWTest {
         d.backFaceStencil = stencil
         guard let state = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no stencil state") }
         let ms = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = zeta
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .dontCare
-            pass.stencilAttachment.texture = zeta
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.clearStencil = 0
-            pass.stencilAttachment.storeAction = .dontCare
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                clear: GPU.black,
+                depth: zeta,
+                depthStore: .dontCare,
+                clearDepth: 1,
+                stencil: zeta,
+                stencilStore: .dontCare,
+                clearStencil: 0
+            ))!
             e.setRenderPipelineState(pipeline)
             e.setDepthStencilState(state)
             e.setStencilReferenceValue(1)

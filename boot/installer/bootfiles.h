@@ -7,6 +7,7 @@
 // Where hekate's iOS entry (bootloader/ini/ios.ini, boot_prefixes) reads bl31.bin and bl33.bin.
 #define SWITCH_BOOT_ENTRY        "switchroot/ios"
 #define SWITCH_BOOT_TARGET_BYTES (SWITCH_IMAGE_PATH_BYTES + sizeof(SWITCH_BOOT_ENTRY))
+#define SWITCH_NEVER_INDEX       ".metadata_never_index"
 
 struct switch_boot_io {
     void *context;

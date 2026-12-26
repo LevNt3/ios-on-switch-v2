@@ -399,3 +399,183 @@ fn a_collective_in_a_loop_left_apart_is_divergent() {
         assert_eq!(u, [together], "a loop left per thread: {per_thread}");
     }
 }
+
+fn workgroup_uniform(
+    body: impl FnOnce(&mut FunctionBuilder<'_>, &Types) -> Vec<Value>,
+) -> Vec<bool> {
+    let (e, values) = kernel(body);
+    let body = e
+        .module
+        .func(e.func)
+        .and_then(|f| f.body.as_ref())
+        .expect("body");
+    let mut m = meter();
+    let u = Uniformity::of(&e, body, &mut m).expect("uniformity");
+    values
+        .into_iter()
+        .map(|v| u.is_uniform_value(&e, v))
+        .collect()
+}
+
+#[test]
+fn insertelement_chain_from_undef_tracks_lane_coverage_and_propagation() {
+    let u = workgroup_uniform(|fb, t| {
+        let v2 = fb.module().vector(t.i32, 2);
+        let v3 = fb.module().vector(t.i32, 3);
+        let undef2 = Value::Const(fb.module().constant(v2, Const::Undef));
+        let undef3 = Value::Const(fb.module().constant(v3, Const::Undef));
+        let zero = fb.module().const_int(t.i32, 0);
+        let one = fb.module().const_int(t.i32, 1);
+        let cst = load(fb, t.i32, fb.arg(CONSTANT));
+        let dev = load(fb, t.i32, fb.arg(DEVICE));
+        let late_div = fb.bin(crate::air::ir::BinOp::Add, fb.arg(GROUP), dev);
+
+        let partial = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: undef2,
+                elt: fb.arg(GROUP),
+                idx: zero,
+            },
+        );
+        let full_uniform = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: partial,
+                elt: cst,
+                idx: one,
+            },
+        );
+        // Lane 0 is a derived divergent value: `spine0` starts divergent from `undef`, so
+        // propagating `late_div`'s divergence along the `vec` spine must turn `full_div` divergent.
+        let spine0 = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: undef2,
+                elt: late_div,
+                idx: zero,
+            },
+        );
+        let full_div = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: spine0,
+                elt: cst,
+                idx: one,
+            },
+        );
+        let partial3_a = fb.push(
+            v3,
+            InstKind::InsertElement {
+                vec: undef3,
+                elt: fb.arg(GROUP),
+                idx: zero,
+            },
+        );
+        let partial3_b = fb.push(
+            v3,
+            InstKind::InsertElement {
+                vec: partial3_a,
+                elt: cst,
+                idx: one,
+            },
+        );
+        fb.ret(None);
+        vec![partial, full_uniform, full_div, partial3_b]
+    });
+    assert_eq!(u, [false, true, false, false]);
+}
+
+#[test]
+fn shufflevector_checks_only_referenced_operands() {
+    let u = workgroup_uniform(|fb, t| {
+        let v2 = fb.module().vector(t.i32, 2);
+        let undef2 = Value::Const(fb.module().constant(v2, Const::Undef));
+        let zero = fb.module().const_int(t.i32, 0);
+        let one = fb.module().const_int(t.i32, 1);
+        let cst = load(fb, t.i32, fb.arg(CONSTANT));
+
+        let u0 = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: undef2,
+                elt: fb.arg(GROUP),
+                idx: zero,
+            },
+        );
+        let uvec = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: u0,
+                elt: cst,
+                idx: one,
+            },
+        );
+        let d0 = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: undef2,
+                elt: fb.arg(TID),
+                idx: zero,
+            },
+        );
+        let dvec = fb.push(
+            v2,
+            InstKind::InsertElement {
+                vec: d0,
+                elt: cst,
+                idx: one,
+            },
+        );
+
+        let only_a_undef_b = fb.push(
+            v2,
+            InstKind::ShuffleVector {
+                a: uvec,
+                b: undef2,
+                mask: Box::new([Some(1), Some(0)]),
+            },
+        );
+        let reads_undef_b = fb.push(
+            v2,
+            InstKind::ShuffleVector {
+                a: uvec,
+                b: undef2,
+                mask: Box::new([Some(0), Some(2)]),
+            },
+        );
+        let poison_lane = fb.push(
+            v2,
+            InstKind::ShuffleVector {
+                a: uvec,
+                b: uvec,
+                mask: Box::new([Some(0), None]),
+            },
+        );
+        let only_a_div_b = fb.push(
+            v2,
+            InstKind::ShuffleVector {
+                a: uvec,
+                b: dvec,
+                mask: Box::new([Some(0), Some(1)]),
+            },
+        );
+        let reads_div_b = fb.push(
+            v2,
+            InstKind::ShuffleVector {
+                a: uvec,
+                b: dvec,
+                mask: Box::new([Some(0), Some(2)]),
+            },
+        );
+        fb.ret(None);
+        vec![
+            only_a_undef_b,
+            reads_undef_b,
+            poison_lane,
+            only_a_div_b,
+            reads_div_b,
+        ]
+    });
+    assert_eq!(u, [true, false, false, true, false]);
+}

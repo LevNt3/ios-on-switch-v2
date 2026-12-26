@@ -5,19 +5,32 @@
 // with the XUDC and the host: all read-modify-write SS_PORT_MAP and ELPG_PROGRAM_1, and the lane also USB3_PAD_MUX,
 // which PCIe writes too for its own lane 0 and the AUX clamps. Fixed ELPG delays only, as Linux; no timer.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPadctl.h"
 #include "../../kits/SwitchCAR/SwitchUPHY.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "XusbLanes.h"
 #include "XusbSuperSpeed.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr uint64_t kPadctlPA = 0x7009F000;
 
 volatile uint8_t *gPadctl;
-bool gUp;            // under the pad controller lock; read without it for switch_usb_ss_up
-bool gUnusedPortUp;  // under the pad controller lock
+// Lock order: gSsLock -> SwitchPadctlLocked. gSsLock serializes lane transitions across ELPG delays so
+// SwitchPadctlLocked is only held for the register writes themselves.
+IOLock *gSsLock;
+bool gUp;            // under gSsLock (and SwitchPadctlLocked on write); read atomically by switch_usb_ss_up
+bool gUnusedPortUp;  // under gSsLock
+
+IOLock *ssLock()
+{
+    IOLock *lock = switch_lazy_lock(gSsLock);
+    if (__builtin_expect(!lock, 0))
+        panic("SwitchUSB: no memory for SuperSpeed lane lock");
+    return lock;
+}
 
 uint32_t r(uint32_t offset)
 {
@@ -34,43 +47,49 @@ bool pllLocked()
     return (r(XUSB_PADCTL_UPHY_PLL_P0_CTL1) & XUSB_UPHY_PLL_LOCKDET) != 0u;
 }
 
-// Lock held.
 void runSteps(const xusb_elpg_step *steps)
 {
     for (uint32_t i = 0; i < XUSB_SS_STEPS; ++i) {
-        w(XUSB_PADCTL_ELPG_PROGRAM_1, xusb_elpg_apply(r(XUSB_PADCTL_ELPG_PROGRAM_1), steps[i]));
+        {
+            const SwitchPadctlLocked locked;
+            w(XUSB_PADCTL_ELPG_PROGRAM_1, xusb_elpg_apply(r(XUSB_PADCTL_ELPG_PROGRAM_1), steps[i]));
+        }
         if (steps[i].delay_us)
             IODelay(steps[i].delay_us);
     }
 }
 
-// Lock held, once the UPHY runs (L4T: right after tegra210_uphy_init starts it), again after SC7.
 void unusedPortUp()
 {
     if (gUnusedPortUp || !switch_uphy_ready() || !switch_car_soc_t210b01())
         return;
-    w(XUSB_PADCTL_SS_PORT_MAP, xusb_ss_unused_port_map(r(XUSB_PADCTL_SS_PORT_MAP)));
+    {
+        const SwitchPadctlLocked locked;
+        w(XUSB_PADCTL_SS_PORT_MAP, xusb_ss_unused_port_map(r(XUSB_PADCTL_SS_PORT_MAP)));
+    }
     runSteps(xusb_ss_unused_port_steps);
     gUnusedPortUp = true;
 }
 
-// Lock held, lane clamped. The lane's register-file data is a T210B01's (L4T tegra210_pex_uphy_enable writes
-// tegra210_xusb_lane_defaults only when t210b01_compatible).
 void laneUp()
 {
     const bool b01 = switch_car_soc_t210b01();
     const unsigned lane = xusb_ss_lane(b01);
-    if (b01) {
-        for (const auto &write : xusb_b01_usb3_lane_data)
-            w(XUSB_PADCTL_UPHY_MISC_CTL8(lane), xusb_uphy_cfg(write[0], write[1]));
+    {
+        const SwitchPadctlLocked locked;
+        if (b01) {
+            for (const auto &write : xusb_b01_usb3_lane_data)
+                w(XUSB_PADCTL_UPHY_MISC_CTL8(lane), xusb_uphy_cfg(write[0], write[1]));
+        }
+        w(XUSB_PADCTL_USB3_PAD_MUX, xusb_pad_mux_ss(r(XUSB_PADCTL_USB3_PAD_MUX), b01));
+        w(XUSB_PADCTL_SS_PORT_MAP, xusb_ss_port_map(r(XUSB_PADCTL_SS_PORT_MAP)));
+        w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 1), xusb_ectl1(r(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 1)), b01));
+        w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 2), xusb_ectl2(r(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 2))));
+        w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 3), XUSB_ECTL3);
+        w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 4), xusb_ectl4(r(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 4))));
+        w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 6), XUSB_ECTL6);
+        __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
     }
-    w(XUSB_PADCTL_USB3_PAD_MUX, xusb_pad_mux_ss(r(XUSB_PADCTL_USB3_PAD_MUX), b01));
-    w(XUSB_PADCTL_SS_PORT_MAP, xusb_ss_port_map(r(XUSB_PADCTL_SS_PORT_MAP)));
-    w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 1), xusb_ectl1(r(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 1)), b01));
-    w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 2), xusb_ectl2(r(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 2))));
-    w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 3), XUSB_ECTL3);
-    w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 4), xusb_ectl4(r(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 4))));
-    w(XUSB_PADCTL_USB3_ECTL(XUSB_SS_PORT, 6), XUSB_ECTL6);
     runSteps(xusb_ss_up_steps);
 }
 }  // namespace
@@ -88,18 +107,23 @@ bool switch_usb_ss_lane(bool up)
 {
     if (!gPadctl)
         return false;
-    switch_padctl_lock();
+    IOLock *guard = ssLock();
+    IOLockLock(guard);
     unusedPortUp();
-    if (up && !gUp && switch_uphy_ready() && pllLocked()) {
+    switch_padctl_lock();
+    const bool bringUp = up && !gUp && switch_uphy_ready() && pllLocked();
+    const bool bringDown = !up && gUp;
+    switch_padctl_unlock();
+    if (bringUp) {
         laneUp();
-        __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
-    } else if (!up && gUp) {
+    } else if (bringDown) {
         runSteps(xusb_ss_down_steps);
+        const SwitchPadctlLocked locked;
         w(XUSB_PADCTL_SS_PORT_MAP, xusb_ss_port_unmap(r(XUSB_PADCTL_SS_PORT_MAP)));
         __atomic_store_n(&gUp, false, __ATOMIC_RELEASE);
     }
-    const bool now = gUp;
-    switch_padctl_unlock();
+    const bool now = __atomic_load_n(&gUp, __ATOMIC_ACQUIRE);
+    IOLockUnlock(guard);
     return now;
 }
 
@@ -117,9 +141,14 @@ void switch_usb_ss_lost(void)
 {
     if (!gPadctl)
         return;
-    const SwitchPadctlLocked locked;
-    __atomic_store_n(&gUp, false, __ATOMIC_RELEASE);
-    gUnusedPortUp = false;
+    IOLock *guard = ssLock();
+    IOLockLock(guard);
+    {
+        const SwitchPadctlLocked locked;
+        __atomic_store_n(&gUp, false, __ATOMIC_RELEASE);
+        gUnusedPortUp = false;
+    }
+    IOLockUnlock(guard);
 }
 
 void switch_usb_ss_lfps(bool enable)

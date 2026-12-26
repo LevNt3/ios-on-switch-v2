@@ -66,35 +66,20 @@ std::string moves(size_t first, uint64_t surface)
     const auto at = [&](uint32_t upper) {
         return uint64_t(offsets[upper]) << 32 | offsets[upper + 1];
     };
-    const auto launch = [&](uint32_t value) {
-        if (!(value & 3))
-            return;
-        if (!(value >> 7 & 1) && at(0) == surface)
-            out += 'F';
-        else if (!(value >> 8 & 1) && at(2) == surface)
-            out += 'D';
-    };
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, sub = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4) {  // immediate data (the copy engine's launches among them): no payload
-                if (sub == kCopy && method == kLaunchDma)
-                    launch(count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i) {
-                const uint32_t m = op == 1 ? method + 4 * k : op == 5 ? method + (k ? 4 : 0) : method;
-                if (sub == kCopy && m == kLaunchDma)
-                    launch(w[i]);
-                else if (sub == kCopy && m >= kOffsetInUpper && m <= kOffsetOutUpper + 4)
-                    offsets[(m - kOffsetInUpper) / 4] = w[i];
-                else if (sub == kCompute && m == kSendPcasA)
-                    out += 'L';
-            }
+    kernel_model::forEachJobMethod(first, [&](uint32_t sub, uint32_t m, uint32_t value) {
+        if (sub == kCopy && m == kLaunchDma) {
+            if (!(value & 3))
+                return;
+            if (!(value >> 7 & 1) && at(0) == surface)
+                out += 'F';
+            else if (!(value >> 8 & 1) && at(2) == surface)
+                out += 'D';
+        } else if (sub == kCopy && m >= kOffsetInUpper && m <= kOffsetOutUpper + 4) {
+            offsets[(m - kOffsetInUpper) / 4] = value;
+        } else if (sub == kCompute && m == kSendPcasA) {
+            out += 'L';
         }
-    }
+    });
     return out;
 }
 
@@ -104,23 +89,13 @@ protected:
     {
         kernel_model::model.infoFlags |= TegraGM20BInfoSurfaceLayout;
         kernel_model::model.surfaceLayout = TegraGM20BLayoutTiled;
-        const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+        const uint32_t maxThreads = defaultMaxThreads();
         const gm20b::PackEntry sampled = {0, gm20b::EntryTexture, 2, 0, gm20b::SamplerSlot, 0, 0};
         gDevice = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {storeRecord(maxThreads)},
                                  {kernelFacts(0, maxThreads)}, true, "", {}, {sampled}));
         ASSERT_TRUE(gDevice != nil);
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        openKernelStates(gDevice, &gState, 1);
         NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-        d.computeFunction = [library newFunctionWithName:@(kernelName(0).c_str())];
-        gState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gState != nil) << (error.description.UTF8String ?: "");
         id<MTLLibrary> shaders =
             [gDevice newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:&error];
         ASSERT_TRUE(shaders != nil) << (error.description.UTF8String ?: "");

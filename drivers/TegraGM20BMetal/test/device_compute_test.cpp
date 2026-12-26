@@ -785,4 +785,104 @@ TEST_F(DeviceComputeViews, CubeAsArrayEntryBindsTwoDArrayHeaderAndCombinesWithSr
     dev.destroyTexture(cube);
 }
 
+TEST_F(DeviceComputeTables, ComputeUboCbufBinds256ByteAlignedVaAndSize)
+{
+    constexpr uint32_t kCbufSizeShift = SWITCH_NVB1C0_QMD_SHIFT(NVB1C0_QMDV01_07_CONSTANT_BUFFER_SIZE(0));
+    static gm20b::ComputeRecord uboRec = [] {
+        gm20b::ComputeRecord r;
+        r.code.assign(64, 0);
+        r.cbufs = 2;
+        r.cbufType[0] = gm20b::CbufRoot;
+        r.cbufType[1] = gm20b::uboCbufType(0);
+        r.kernel.regionWord = -1;
+        r.kernel.setBytes = 16;
+        r.kernel.entries = 1;
+        r.kernel.entry[0] = {0, gm20b::KernelBuffer, 0, 1u << 24};  // residual in root push word 0
+        r.kernel.readOnlyEntries = 1;
+        r.kernel.qmd[kQmdCbufValid] = 0x3u;
+        return r;
+    }();
+    const gm20b::ComputeState *k = gm20b::placeCompute(dev, uboRec);
+    ASSERT_NE(k, nullptr);
+
+    gm20b::Buffer buf;
+    ASSERT_TRUE(dev.createBuffer(1024, buf, true));
+    ASSERT_EQ(buf.va & 255u, 0u);
+
+    auto runQmd = [&](bool bind, uint64_t offset, bool indirect, uint32_t outQmd[64], uint32_t &residualWord) {
+        const size_t before = kernel_model::model.jobs.size();
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        cb->internalCompletion();
+        {
+            gm20b::ComputeEncoder e(*cb, dev);
+            e.setState(k);
+            if (bind)
+                e.setBuffer(0, &buf, offset);
+            const uint32_t groups[3] = {1, 1, 1}, threads[3] = {1, 1, 1};
+            const char *why = nullptr;
+            const bool ok =
+                indirect ? e.dispatchIndirect(&arguments, 0, {1, 1, 1}, &why) : e.dispatch(groups, threads, &why);
+            ASSERT_TRUE(ok) << (why ? why : "?");
+            e.end();
+        }
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+        uint64_t qmdVa = 0;
+        kernel_model::forEachJobMethod(before, [&](uint32_t subc, uint32_t m, uint32_t v) {
+            if (subc == gm20b::SUBC_COMPUTE && m == NVB1C0_SEND_PCAS_A)
+                qmdVa = uint64_t(v) << 8;
+        });
+        ASSERT_NE(qmdVa, 0u);
+        const uint8_t *host = kernel_model::model.host(qmdVa, 256);
+        ASSERT_NE(host, nullptr);
+        memcpy(outQmd, host, 256);
+        const uint64_t rootVa = (uint64_t(outQmd[30] & 0xffu) << 32) | outQmd[29];
+        const uint8_t *rootHost = kernel_model::model.host(rootVa, 0x800);
+        ASSERT_NE(rootHost, nullptr);
+        memcpy(&residualWord, rootHost + kRootPush, 4);
+    };
+
+    for (const bool indirect : {false, true}) {
+        SCOPED_TRACE(indirect);
+        uint32_t qmd[64] = {};
+        uint32_t residual = 0;
+        runQmd(true, 32, indirect, qmd, residual);
+        EXPECT_EQ(qmd[kQmdCbufValid] & 0x3u, 0x3u);
+        const uint64_t boundVa = (uint64_t(qmd[32] & 0xffu) << 32) | qmd[31];
+        const uint32_t boundSize = (qmd[32] >> kCbufSizeShift) & 0x1ffffu;
+        EXPECT_EQ(boundVa, buf.va);
+        EXPECT_EQ(boundSize, 1024u);
+        EXPECT_EQ(residual, 32u);
+    }
+
+    {
+        uint32_t qmd[64] = {};
+        uint32_t residual = 0;
+        runQmd(false, 0, false, qmd, residual);
+        EXPECT_EQ(qmd[kQmdCbufValid] & 0x3u, 0x1u) << "unbound UBO clears QMD VALID bit";
+    }
+
+    const gm20b::ComputeDispatch shape = gm20b::computeDispatch({1, 1, 1}, {1, 1, 1}, false);
+    std::vector<uint8_t> block(gm20b::ComputeEncoder::icbRegionBytes(*k->rec));
+    gm20b::ComputeEncoder::IcbBuffer buffers[31] = {};
+    buffers[0] = {buf.va + 48, 300};
+    const char *why = nullptr;
+    ASSERT_TRUE(gm20b::ComputeEncoder::icbRegion(dev, *k, shape.regions[0], shape.grid, shape.nominal, buffers,
+                                                 gm20b::StageIn{}, block.data(), 0x200000, &why))
+        << (why ? why : "?");
+    const uint32_t *icbQmd = reinterpret_cast<const uint32_t *>(block.data());
+    EXPECT_EQ(icbQmd[kQmdCbufValid] & 0x3u, 0x3u);
+    EXPECT_EQ((uint64_t(icbQmd[32] & 0xffu) << 32) | icbQmd[31], buf.va);
+    EXPECT_EQ((icbQmd[32] >> kCbufSizeShift) & 0x1ffffu, 512u);
+
+    std::vector<gm20b::icb::ComputeBind> binds;
+    std::vector<gm20b::icb::ComputeStride> strides;
+    std::vector<gm20b::icb::ComputeRoot> roots;
+    EXPECT_FALSE(gm20b::ComputeEncoder::icbBinds(*k, 0x200000, binds, strides, roots, &why));
+    EXPECT_NE(why, nullptr);
+
+    dev.destroyBuffer(buf);
+}
+
 }  // namespace

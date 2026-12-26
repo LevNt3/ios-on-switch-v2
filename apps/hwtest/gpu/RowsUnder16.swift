@@ -80,17 +80,13 @@ public enum RowsUnder16 {
     ) async throws -> String {
         let pipeline = try fragment.map { try gpu.render(fragment: $0, format: target.pixelFormat) }
         return try await gpu.run(tolerateError: true) { commands in
-            let descriptor = MTLRenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = target
-            descriptor.colorAttachments[0].loadAction = load ? .load : .clear
-            descriptor.colorAttachments[0].clearColor = clear
-            descriptor.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                load: load ? .load : .clear,
+                clear: clear
+            ))!
             if let pipeline {
-                var corners = GPU.fullScreen
-                encoder.setRenderPipelineState(pipeline)
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder, pipeline: pipeline)
             }
             encoder.endEncoding()
         }.facadePath

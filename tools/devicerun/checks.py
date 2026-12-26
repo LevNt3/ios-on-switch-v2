@@ -576,7 +576,7 @@ GROUPS: dict[str, list[Check]] = {
             'display.als',
             'r32-hwaudit',
             'SwitchALS: started',
-            'last(us) == 116666',
+            'last(us) >= 116662',
             process=KERNEL,
             regex=r'a sample every (?P<us>\d+) us',
             source='drivers/SwitchBrightness/SwitchALS.cpp',

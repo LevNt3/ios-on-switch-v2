@@ -48,6 +48,7 @@ enum : uint32_t {
     OSC_CTRL = 0x050,
     PLLC_BASE = 0x080,
     PLLM_BASE = 0x090,
+    PLLP_OUTB = 0x0a8,
     PLLX_BASE = 0x0e0,
     PLLX_MISC = 0x0e4,
     CLK_SOURCE_EMC = 0x19c,
@@ -57,7 +58,7 @@ enum : uint32_t {
 
 constexpr uint32_t kPllBypass = 1u << 31, kPllEnable = 1u << 30, kPllLock = 1u << 27, kPllxLockEnable = 1u << 18;
 constexpr uint32_t kPllDividers = (0x1fu << 20) | (0xffu << 8) | 0xffu;
-constexpr unsigned kSourcePllp = 4, kSourcePllx = 8, kSourceDfll = 15;
+constexpr unsigned kSourcePllp = 4, kSourcePllpOut4 = 5, kSourcePllx = 8, kSourceDfll = 15;
 constexpr unsigned kPllpKHz = 408000;
 
 constexpr unsigned kPmicBus = 5;
@@ -126,6 +127,9 @@ inline Cpu readCpu(volatile uint8_t *car)
         kHz = clkmKHz(car);
     } else if (cpu.source == kSourcePllp) {
         kHz = kPllpKHz;
+    } else if (cpu.source == kSourcePllpOut4) {
+        const uint32_t ratio = (switch_mmio_read32(car, PLLP_OUTB) >> 24) & 0xffu;
+        kHz = static_cast<uint64_t>(kPllpKHz) * 2u / (ratio + 2u);
     } else if (cpu.source == kSourcePllx) {
         kHz = pllKHz(cpu.pllx, refKHz(car), 8, false);
     }

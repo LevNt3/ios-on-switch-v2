@@ -29,8 +29,7 @@ struct GM20BReadbackRoutesTest: HWTest {
     static let row = side * 4
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else { return .skip("the default device is not the facade") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         func judge(_ route: String, _ got: [UInt8]?, judged: Bool = true, gobOnly: Bool = false, tolerance: Int = 0) {
@@ -168,10 +167,7 @@ struct GM20BReadbackRoutesTest: HWTest {
     )
         async throws
     {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, load: .dontCare)
         if others.count == 3 {
             for (index, texture) in others[0 ..< 2].enumerated() {
                 pass.colorAttachments[index + 1].texture = texture
@@ -189,9 +185,7 @@ struct GM20BReadbackRoutesTest: HWTest {
             let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentTexture(source, index: 0)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
     }
@@ -208,11 +202,13 @@ struct GM20BReadbackRoutesTest: HWTest {
 
     /// A target placed in a heap of `storage` (RenderBox's ResourceHeap places its textures so)
     static func heapTexture(_ gpu: GPU, _ storage: MTLStorageMode) throws -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: storage
         )
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = storage
         let h = MTLHeapDescriptor()
         h.storageMode = storage
         h.size = gpu.device.heapTextureSizeAndAlign(descriptor: d).size
@@ -227,11 +223,13 @@ struct GM20BReadbackRoutesTest: HWTest {
         let alignment = max(1, gpu.device.minimumLinearTextureAlignment(for: .bgra8Unorm))
         let pitch = (row + alignment - 1) / alignment * alignment
         let backing = try gpu.buffer(pitch * side)
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
         guard let texture = backing.makeTexture(descriptor: d, offset: 0, bytesPerRow: pitch) else {
             throw TestFailure("no texture over a \(pitch * side)-byte buffer")
         }
@@ -243,11 +241,13 @@ struct GM20BReadbackRoutesTest: HWTest {
             .width: side, .height: side, .bytesPerElement: 4, .pixelFormat: UInt32(0x4247_5241),
         ]
         guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface not made") }
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: d, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0

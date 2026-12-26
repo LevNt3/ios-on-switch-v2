@@ -113,3 +113,24 @@ TEST(GM20BXrCopy, RowsThatMapAlikeAreOneBlock)
                         });
     EXPECT_GT(blocks.size(), 8u) << "17 wide: each row past the first splits at a stored row's end";
 }
+
+TEST(GM20BXrCopy, PadLayoutCoversRowPaddingAndAlphaPastSlices)
+{
+    uint64_t w17 = 0, a17 = 0, w33 = 0, a33 = 0;
+    gm20b::xrPadLayout(17, 4, 1, w17, a17);
+    EXPECT_EQ(w17, 384u);
+    EXPECT_EQ(a17, 224u);
+    gm20b::xrPadLayout(33, 5, 1, w33, a33);
+    EXPECT_EQ(w33, 768u);
+    EXPECT_EQ(a33, 560u);
+    const gm20b::XrCopySide from = gm20b::xrSurfaceSide(16384, 128, false),
+                            to = gm20b::xrDescriptorSide(17, 4, 1, false, false);
+    std::vector<gm20b::XrBlock> blocks;
+    gm20b::xrCopyBlocks(from, 0, 0, to, 0, 0, 16, 4, [&](const gm20b::XrBlock &b) {
+        blocks.push_back(b);
+    });
+    ASSERT_EQ(blocks.size(), 3u);
+    EXPECT_FALSE(blocks[2].piece.to.mapped);
+    EXPECT_EQ(blocks[2].piece.to.at, 128u);
+    EXPECT_EQ(blocks[2].rows, 2u);
+}

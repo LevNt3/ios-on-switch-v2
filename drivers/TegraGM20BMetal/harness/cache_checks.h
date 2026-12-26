@@ -46,7 +46,12 @@ inline bool same(const gm20b::RuntimeRecord &a, const gm20b::RuntimeRecord &b)
     bool variants = a.variants.size() == b.variants.size();
     for (size_t i = 0; variants && i < a.variants.size(); i++)
         variants =
-            a.variants[i].assume == b.variants[i].assume && program(a.variants[i].program, b.variants[i].program);
+            a.variants[i].assume == b.variants[i].assume && program(a.variants[i].program, b.variants[i].program) &&
+            a.variants[i].split == b.variants[i].split &&
+            (!a.variants[i].split ||
+             (!memcmp(&a.variants[i].splitRecord, &b.variants[i].splitRecord, sizeof a.variants[i].splitRecord) &&
+              program(a.variants[i].splitPrograms[0], b.variants[i].splitPrograms[0]) &&
+              program(a.variants[i].splitPrograms[1], b.variants[i].splitPrograms[1])));
     const bool split = a.split == b.split && a.splitTried == b.splitTried &&
                        (!a.split || (!memcmp(&a.splitRecord, &b.splitRecord, sizeof a.splitRecord) &&
                                      program(a.splitPrograms[0], b.splitPrograms[0]) &&

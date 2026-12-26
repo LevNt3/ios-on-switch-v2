@@ -230,10 +230,7 @@ def predicted(bits: int, top: int) -> int:
     return texels.half_bits(v, 'rtz') if top == 0 else texels.unorm(rounded(v, top), top.bit_length(), 'gm20b')
 
 
-def stored(texel: bytes, fmt: str) -> tuple[int, ...]:
-    if fmt == 'rgba16float':
-        return struct.unpack('<4H', texel)
-    return texels.codes(texel, fmt)
+stored = texels.stored
 
 
 def analyse(experiments: list[dict], results: dict[str, dict]) -> dict:

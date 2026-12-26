@@ -15,6 +15,7 @@
 #include <switch/xnu.h>
 
 #include "commit.h"
+#include "own_cpu.h"
 #include "watch_slot.h"
 
 #include <kern/block_hint.h>
@@ -226,15 +227,6 @@ void switch_sched_watch_exiting(thread_t thread)
     enable_preemption();
 }
 
-static uint64_t own_cpu(void)
-{
-    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
-    const uint64_t cpu = recount_current_thread_time_mach();
-
-    ml_set_interrupts_enabled(enabled);
-    return cpu;
-}
-
 /* The current thread's event at `now`: its stretch closed, counted, and kept for a line when it was late. */
 static void watch_event(struct watch_slot *s, unsigned int kind, uint64_t now, uint64_t burst, uint64_t report,
                         int to_pid)
@@ -245,7 +237,7 @@ static void watch_event(struct watch_slot *s, unsigned int kind, uint64_t now, u
     struct switch_watch_summary sum = {0};
     bool late = false;
 
-    if (switch_watch_message(&s->t, now, own_cpu(), burst, ev, &sum) != SWITCH_WATCH_TIMED) {
+    if (switch_watch_message(&s->t, now, switch_own_cpu_mach(), burst, ev, &sum) != SWITCH_WATCH_TIMED) {
         return;
     }
     late = kind == SWITCH_WATCH_TOUCH ? report != 0 && now - report >= touch_late_abs : sum.length >= commit_late_abs;

@@ -66,6 +66,7 @@ struct gk20a_instobj_dma {
 
 	dma_addr_t handle;
 	struct nvkm_mm_node r;
+	struct gk20a_instobj_dma *deferred_next;
 };
 #define gk20a_instobj_dma(p) \
 	container_of(gk20a_instobj(p), struct gk20a_instobj_dma, base)
@@ -170,6 +171,268 @@ gk20a_instmem_vaddr_gc(struct gk20a_instmem *imem, const u64 size)
 	}
 }
 
+static bool
+gk20a_instobj_batch_need_flush(struct nvkm_instmem *imem)
+{
+	u64 tid = nvxnu_current_thread();
+	unsigned long flags;
+	bool need = true;
+	int i;
+
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			need = !imem->switch_batch[i].flushed;
+			imem->switch_batch[i].flushed = 1;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	return need;
+}
+
+static bool
+gk20a_instobj_batch_defer(struct nvkm_instmem *imem, u8 kind)
+{
+	u64 tid = nvxnu_current_thread();
+	unsigned long flags;
+	bool deferred = false;
+	int i;
+
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			imem->switch_batch[i].pending |= kind;
+			deferred = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	return deferred;
+}
+
+static bool
+gk20a_instobj_batch_defer_dma_free(struct nvkm_instmem *imem,
+				   struct gk20a_instobj_dma *node)
+{
+	u64 tid = nvxnu_current_thread();
+	unsigned long flags;
+	bool deferred = false;
+	int i;
+
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			node->deferred_next = imem->switch_batch[i].deferred_frees;
+			imem->switch_batch[i].deferred_frees = node;
+			deferred = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	return deferred;
+}
+
+void
+nvkm_instobj_batch_begin(struct nvkm_device *device)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	u64 tid;
+	unsigned long flags;
+	int i, empty = -1;
+
+	if (!imem)
+		return;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			imem->switch_batch[i].depth++;
+			spin_unlock_irqrestore(&imem->lock, flags);
+			return;
+		}
+		if (!imem->switch_batch[i].depth && empty < 0)
+			empty = i;
+	}
+	if (empty >= 0) {
+		imem->switch_batch[empty].thread = tid;
+		imem->switch_batch[empty].depth = 1;
+		imem->switch_batch[empty].flushed = 0;
+		imem->switch_batch[empty].pending = 0;
+		imem->switch_batch[empty].deferred_frees = NULL;
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+}
+
+struct nvkm_instobj_batch
+nvkm_instobj_batch_end(struct nvkm_device *device)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	struct nvkm_instobj_batch batch = {0, NULL};
+	u64 tid;
+	unsigned long flags;
+	int i;
+
+	if (!imem)
+		return batch;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			if (--imem->switch_batch[i].depth == 0) {
+				batch.pending = imem->switch_batch[i].pending;
+				batch.deferred_frees = imem->switch_batch[i].deferred_frees;
+				imem->switch_batch[i].thread = 0;
+				imem->switch_batch[i].flushed = 0;
+				imem->switch_batch[i].pending = 0;
+				imem->switch_batch[i].deferred_frees = NULL;
+			}
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	return batch;
+}
+
+void
+nvkm_instobj_batch_release(struct nvkm_instobj_batch batch)
+{
+	struct gk20a_instobj_dma *node = batch.deferred_frees;
+
+	while (node) {
+		struct gk20a_instobj_dma *next = node->deferred_next;
+		struct gk20a_instmem *imem = node->base.imem;
+		struct device *dev = imem->base.subdev.device->dev;
+
+		dma_free_attrs(dev, (u64)node->base.mn->length << PAGE_SHIFT,
+			       node->base.vaddr, node->handle, imem->attrs);
+		kfree(node);
+		node = next;
+	}
+}
+
+void
+nvkm_instobj_batch_flush(struct nvkm_device *device, struct nvkm_instobj_batch batch)
+{
+	if (device && device->ltc) {
+		if ((batch.pending & 2u) || batch.deferred_frees)
+			nvkm_ltc_invalidate(device->ltc);
+		else if (batch.pending & 1u)
+			nvkm_ltc_invalidate_only(device->ltc);
+	}
+	nvkm_instobj_batch_release(batch);
+}
+
+void
+nvkm_instobj_batch_sync(struct nvkm_device *device)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	struct nvkm_instobj_batch batch = {0, NULL};
+	u64 tid;
+	unsigned long flags;
+	int i;
+
+	if (!imem)
+		return;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			batch.pending = imem->switch_batch[i].pending;
+			imem->switch_batch[i].pending = 0;
+			imem->switch_batch[i].flushed = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	nvkm_instobj_batch_flush(device, batch);
+}
+
+unsigned
+nvkm_instobj_batch_pause(struct nvkm_device *device)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	struct nvkm_instobj_batch batch = {0, NULL};
+	u64 tid;
+	unsigned long flags;
+	unsigned depth = 0;
+	int i;
+
+	if (!imem)
+		return 0;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			depth = imem->switch_batch[i].depth;
+			batch.pending = imem->switch_batch[i].pending;
+			batch.deferred_frees = imem->switch_batch[i].deferred_frees;
+			imem->switch_batch[i].depth = 0;
+			imem->switch_batch[i].thread = 0;
+			imem->switch_batch[i].flushed = 0;
+			imem->switch_batch[i].pending = 0;
+			imem->switch_batch[i].deferred_frees = NULL;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+	nvkm_instobj_batch_flush(device, batch);
+	return depth;
+}
+
+void
+nvkm_instobj_batch_resume(struct nvkm_device *device, unsigned depth)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	u64 tid;
+	unsigned long flags;
+	int i, empty = -1;
+
+	if (!imem || !depth)
+		return;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			imem->switch_batch[i].depth += depth;
+			imem->switch_batch[i].flushed = 0;
+			spin_unlock_irqrestore(&imem->lock, flags);
+			return;
+		}
+		if (!imem->switch_batch[i].depth && empty < 0)
+			empty = i;
+	}
+	if (empty >= 0) {
+		imem->switch_batch[empty].thread = tid;
+		imem->switch_batch[empty].depth = depth;
+		imem->switch_batch[empty].flushed = 0;
+		imem->switch_batch[empty].pending = 0;
+		imem->switch_batch[empty].deferred_frees = NULL;
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+}
+
+void
+nvkm_instobj_batch_mark_dirty(struct nvkm_device *device)
+{
+	struct nvkm_instmem *imem = device ? device->imem : NULL;
+	u64 tid;
+	unsigned long flags;
+	int i;
+
+	if (!imem)
+		return;
+	tid = nvxnu_current_thread();
+	spin_lock_irqsave(&imem->lock, flags);
+	for (i = 0; i < (int)ARRAY_SIZE(imem->switch_batch); i++) {
+		if (imem->switch_batch[i].depth && imem->switch_batch[i].thread == tid) {
+			imem->switch_batch[i].flushed = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&imem->lock, flags);
+}
+
 static void __iomem *
 gk20a_instobj_acquire_dma(struct nvkm_memory *memory)
 {
@@ -177,7 +440,8 @@ gk20a_instobj_acquire_dma(struct nvkm_memory *memory)
 	struct gk20a_instmem *imem = node->imem;
 	struct nvkm_ltc *ltc = imem->base.subdev.device->ltc;
 
-	if (!memory->switch_page_table)
+	if (!memory->switch_page_table && !memory->switch_wo &&
+	    gk20a_instobj_batch_need_flush(&imem->base))
 		nvkm_ltc_flush(ltc);
 
 	return node->vaddr;
@@ -191,7 +455,8 @@ gk20a_instobj_acquire_iommu(struct nvkm_memory *memory)
 	struct nvkm_ltc *ltc = imem->base.subdev.device->ltc;
 	const u64 size = nvkm_memory_size(memory);
 
-	if (!memory->switch_page_table)
+	if (!memory->switch_page_table && !memory->switch_wo &&
+	    gk20a_instobj_batch_need_flush(&imem->base))
 		nvkm_ltc_flush(ltc);
 
 	mutex_lock(&imem->lock);
@@ -238,7 +503,14 @@ gk20a_instobj_release_dma(struct nvkm_memory *memory)
 	wmb();
 	/* Switch: a GPU-ordered user map's page-table writes are invalidated in the L2 by the next submission's prologue
 	 * (gpu_exec.c chan_exec), before its MMU TLB invalidate. */
-	if (!(memory->switch_page_table && nvxnu_gpu_ordered()))
+	if (memory->switch_page_table && nvxnu_gpu_ordered())
+		return;
+	if (gk20a_instobj_batch_defer(&imem->base,
+				      (memory->switch_page_table || memory->switch_wo) ? 1u : 2u))
+		return;
+	if (memory->switch_page_table || memory->switch_wo)
+		nvkm_ltc_invalidate_only(ltc);
+	else
 		nvkm_ltc_invalidate(ltc);
 }
 
@@ -263,7 +535,14 @@ out:
 	mutex_unlock(&imem->lock);
 
 	wmb();
-	if (!(memory->switch_page_table && nvxnu_gpu_ordered()))
+	if (memory->switch_page_table && nvxnu_gpu_ordered())
+		return;
+	if (gk20a_instobj_batch_defer(&imem->base,
+				      (memory->switch_page_table || memory->switch_wo) ? 1u : 2u))
+		return;
+	if (memory->switch_page_table || memory->switch_wo)
+		nvkm_ltc_invalidate_only(ltc);
+	else
 		nvkm_ltc_invalidate(ltc);
 }
 
@@ -302,10 +581,21 @@ gk20a_instobj_dtor_dma(struct nvkm_memory *memory)
 {
 	struct gk20a_instobj_dma *node = gk20a_instobj_dma(memory);
 	struct gk20a_instmem *imem = node->base.imem;
-	struct device *dev = imem->base.subdev.device->dev;
+	struct nvkm_device *device = imem->base.subdev.device;
+	struct device *dev = device->dev;
 
 	if (unlikely(!node->base.vaddr))
 		goto out;
+
+	/* Flush GPU-written L2 lines before returning pages to the DMA pool so a
+	 * later write-only allocation (such as a zero=false page table) cannot
+	 * inherit dirty cache lines from a dead instance block or GR context. */
+	if (!memory->switch_page_table && !memory->switch_wo &&
+	    device->ltc && !imem->base.suspend) {
+		if (gk20a_instobj_batch_defer_dma_free(&imem->base, node))
+			return NULL;
+		nvkm_ltc_invalidate(device->ltc);
+	}
 
 	dma_free_attrs(dev, (u64)node->base.mn->length << PAGE_SHIFT,
 		       node->base.vaddr, node->handle, imem->attrs);

@@ -70,6 +70,48 @@ typedef struct {
     uint8_t rsvd[0xda0 - 0xcb0];
 } TegraNVJPGDecodeRequest2024;
 
+// Encode requests: selector 3 (0x58), selector 4 (0x1000, custom quant tables at +0x5c/+0x9c), selector 6 (0xda0).
+// Output writes total compressed JPEG byte count to +0x10.
+typedef struct {
+    uint32_t src_id;        // 0x00 uncompressed pixel IOSurface
+    uint32_t src_size;      // 0x04 source IOSurface alloc size
+    uint32_t dst_id;        // 0x08 destination JPEG bitstream IOSurface
+    uint32_t dst_size;      // 0x0c destination buffer capacity in bytes
+    uint32_t encoded_size;  // 0x10 out: total compressed JPEG bytes written
+    uint32_t width;         // 0x14 image width
+    uint32_t height;        // 0x18 image height
+    uint32_t quality;       // 0x1c quality (0..100)
+    uint32_t flags;         // 0x20 encode flags
+    uint32_t x_offset;      // 0x24 source x offset
+    uint32_t y_offset;      // 0x28 source y offset
+    uint32_t subsampling;   // 0x2c TEGRA_NVJPG_SUB_*
+    uint64_t callback;      // 0x30 0: synchronous
+    uint64_t refcon;        // 0x38
+    uint64_t context;       // 0x40
+    uint32_t trace;         // 0x48
+    uint32_t out_width;     // 0x4c
+    uint32_t out_height;    // 0x50
+    uint32_t rsvd54;        // 0x54
+} TegraNVJPGEncodeRequest;
+
+typedef struct {
+    TegraNVJPGEncodeRequest base;  // 0x00..0x57
+    uint32_t rsvd58;               // 0x58
+    uint8_t quant_luma[64];        // 0x5c..0x9b custom luma DQT table (zig-zag)
+    uint8_t quant_chroma[64];      // 0x9c..0xdb custom chroma DQT table (zig-zag)
+    uint8_t rsvd[0x1000 - 0xdc];
+} TegraNVJPGEncodeRequestExt;
+
+typedef struct {
+    TegraNVJPGEncodeRequest base;  // 0x00..0x57
+    uint32_t rsvd58;               // 0x58
+    uint8_t quant_luma[64];        // 0x5c..0x9b custom luma DQT table (zig-zag)
+    uint8_t quant_chroma[64];      // 0x9c..0xdb custom chroma DQT table (zig-zag)
+    uint8_t rsvd_mid[0xc88 - 0xdc];
+    uint32_t stats[0x24 / 4];  // 0xc88 out: +0xc94 engine microseconds
+    uint8_t rsvd_end[0xda0 - 0xcac];
+} TegraNVJPGEncodeRequest2024;
+
 #ifdef __cplusplus
 static_assert(sizeof(TegraNVJPGDecodeRequest2024) == 0xda0 && offsetof(TegraNVJPGDecodeRequest2024, crop) == 0x5c &&
                   offsetof(TegraNVJPGDecodeRequest2024, header_bytes) == 0x7c &&
@@ -82,6 +124,19 @@ static_assert(sizeof(TegraNVJPGDecodeRequest) == 0x58 && offsetof(TegraNVJPGDeco
 static_assert(sizeof(TegraNVJPGDecodeRequestExt) == 0x1000 && offsetof(TegraNVJPGDecodeRequestExt, crop) == 0x5c &&
                   offsetof(TegraNVJPGDecodeRequestExt, header) == 0x84,
               "decode request (Ext)");
+static_assert(sizeof(TegraNVJPGEncodeRequest) == 0x58 && offsetof(TegraNVJPGEncodeRequest, encoded_size) == 0x10 &&
+                  offsetof(TegraNVJPGEncodeRequest, quality) == 0x1c &&
+                  offsetof(TegraNVJPGEncodeRequest, callback) == 0x30,
+              "encode request");
+static_assert(sizeof(TegraNVJPGEncodeRequestExt) == 0x1000 &&
+                  offsetof(TegraNVJPGEncodeRequestExt, quant_luma) == 0x5c &&
+                  offsetof(TegraNVJPGEncodeRequestExt, quant_chroma) == 0x9c,
+              "encode request (Ext)");
+static_assert(sizeof(TegraNVJPGEncodeRequest2024) == 0xda0 &&
+                  offsetof(TegraNVJPGEncodeRequest2024, quant_luma) == 0x5c &&
+                  offsetof(TegraNVJPGEncodeRequest2024, quant_chroma) == 0x9c &&
+                  offsetof(TegraNVJPGEncodeRequest2024, stats) == 0xc88,
+              "encode request (2024)");
 #else
 _Static_assert(sizeof(TegraNVJPGDecodeRequest2024) == 0xda0 && offsetof(TegraNVJPGDecodeRequest2024, crop) == 0x5c &&
                    offsetof(TegraNVJPGDecodeRequest2024, header_bytes) == 0x7c &&
@@ -94,6 +149,19 @@ _Static_assert(sizeof(TegraNVJPGDecodeRequest) == 0x58 && offsetof(TegraNVJPGDec
 _Static_assert(sizeof(TegraNVJPGDecodeRequestExt) == 0x1000 && offsetof(TegraNVJPGDecodeRequestExt, crop) == 0x5c &&
                    offsetof(TegraNVJPGDecodeRequestExt, header) == 0x84,
                "decode request (Ext)");
+_Static_assert(sizeof(TegraNVJPGEncodeRequest) == 0x58 && offsetof(TegraNVJPGEncodeRequest, encoded_size) == 0x10 &&
+                   offsetof(TegraNVJPGEncodeRequest, quality) == 0x1c &&
+                   offsetof(TegraNVJPGEncodeRequest, callback) == 0x30,
+               "encode request");
+_Static_assert(sizeof(TegraNVJPGEncodeRequestExt) == 0x1000 &&
+                   offsetof(TegraNVJPGEncodeRequestExt, quant_luma) == 0x5c &&
+                   offsetof(TegraNVJPGEncodeRequestExt, quant_chroma) == 0x9c,
+               "encode request (Ext)");
+_Static_assert(sizeof(TegraNVJPGEncodeRequest2024) == 0xda0 &&
+                   offsetof(TegraNVJPGEncodeRequest2024, quant_luma) == 0x5c &&
+                   offsetof(TegraNVJPGEncodeRequest2024, quant_chroma) == 0x9c &&
+                   offsetof(TegraNVJPGEncodeRequest2024, stats) == 0xc88,
+               "encode request (2024)");
 #endif
 
 #define TEGRA_NVJPG_REQ_HIGH_SPEED 0x1u  // Apple's fast IDCT: NVJPG has one IDCT
@@ -152,7 +220,8 @@ enum {
 enum {
     TEGRA_NVJPG_PLAN_OK = 0,
     TEGRA_NVJPG_PLAN_UNSUPPORTED = 1,
-    TEGRA_NVJPG_PLAN_BAD = 2
+    TEGRA_NVJPG_PLAN_BAD = 2,
+    TEGRA_NVJPG_PLAN_OVERRUN = 3
 };
 
 static inline uint32_t tegra_nvjpg_sub_of(const TegraNVJPGImage *img)

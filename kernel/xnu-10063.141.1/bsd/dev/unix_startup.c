@@ -114,7 +114,7 @@ bsd_get_bufferhdr_map_size(void)
 
 	/* clip the number of buf headers upto 16k */
 	if (max_nbuf_headers == 0) {
-		max_nbuf_headers = (int)atop_kernel(sane_size / 50); /* Get 2% of ram, but no more than we can map */
+		max_nbuf_headers = (int)atop_kernel(sane_size / 16);
 	}
 	if ((customnbuf == 0) && ((unsigned int)max_nbuf_headers > 16384)) {
 		max_nbuf_headers = 16384;
@@ -153,7 +153,7 @@ bsd_startupearly(void)
 
 	/* clip the number of hash elements  to 200000 */
 	if ((customnbuf == 0) && nbuf_hashelements == 0) {
-		nbuf_hashelements = (int)atop_kernel(sane_size / 50);
+		nbuf_hashelements = (int)atop_kernel(sane_size / 16);
 		if ((unsigned int)nbuf_hashelements > 200000) {
 			nbuf_hashelements = 200000;
 		}

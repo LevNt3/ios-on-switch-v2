@@ -12,6 +12,7 @@
 #pragma once
 #include <pthread.h>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -78,7 +79,8 @@ public:
 
     static constexpr unsigned kWorkers = 4, kForeground = 2, kBackgroundStarts = 1, kReplayStarts = 1;
 
-    explicit Pool(Hooks hooks, unsigned workers = kWorkers);
+    explicit Pool(Hooks hooks, unsigned workers = kWorkers,
+                  std::chrono::milliseconds idleDelay = std::chrono::milliseconds(0));
     ~Pool();
 
     // `waiter` waits for the record `name`: on its job if one is queued or running (`work` is dropped), else on a new job of
@@ -99,6 +101,7 @@ private:
             None,
             Replay,
             Background,
+            Split,
             Foreground
         };
 
@@ -116,12 +119,14 @@ private:
     };
 
     Hooks hooks_;
+    const std::chrono::milliseconds idleDelay_;
     mutable std::mutex lock_;
     std::condition_variable work_, idle_, idleWork_;
     std::map<Name, std::shared_ptr<Job>> jobs_;
     std::vector<std::thread> workers_;
     std::thread idleWorker_;
-    unsigned foregroundRunning_ = 0, backgroundStarting_ = 0, replayStarting_ = 0, finishing_ = 0;
+    unsigned foregroundRunning_ = 0, backgroundStarting_ = 0, replayStarting_ = 0, nonForegroundRunning_ = 0,
+             finishing_ = 0;
     uint64_t arrivals_ = 0, idleEpoch_ = 0, idleHandled_ = 0;
     bool stopping_ = false;
     Stats stats_;

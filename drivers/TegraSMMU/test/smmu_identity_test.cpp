@@ -27,8 +27,8 @@ struct ModelEnv {
             return nullptr;
         pages.emplace_back(new uint32_t[1024]());
         users.emplace_back(new uint16_t[1024]());
-        tables.emplace_back(
-            new TegraSMMUIdentityTable{pages.back().get(), nextPa, 0, users.back().get(), 0, 0, nullptr, 0, 0, 0, {}});
+        tables.emplace_back(new TegraSMMUIdentityTable{
+            pages.back().get(), nextPa, 0, users.back().get(), 0, 0, nullptr, 0, 0, 0, {}, 0, false});
         nextPa += 4096;
         events.emplace_back("table");
         return tables.back().get();
@@ -151,12 +151,15 @@ TEST_F(SmmuIdentity, APageAtItsHolderLimitTakesNoMore)
     EXPECT_EQ(core.holders(0x8ffff000ULL), 0u);
 }
 
-TEST_F(SmmuIdentity, ANewTableFlushesItsAsidWholeAndAPageChangeOnlyItsEntriesAndSection)
+TEST_F(SmmuIdentity, ANewTableFlushesOnlyItsDirectoryGroupAndAPageChangeOnlyItsEntriesAndSection)
 {
     ASSERT_TRUE(core.hold(0x91000000ULL, 0x3000));
     core.commit();
-    EXPECT_EQ(take(), (std::vector<std::string>{"table", "clean 4096", "clean 12", "sync", "flush asid 113"}))
-        << "the directory gained a table: clean it and the entries, then flush the ASID";
+    EXPECT_EQ(take(), (std::vector<std::string>{
+                          "table", "clean 64", "clean 12", "sync",
+                          "flush asid 113 table 0x88000000 groups 0x1000000000 section 0xffffffff", "read back"}))
+        << "the directory gained a table: clean only its 64-byte PDE group and entries, then targeted PDE PTC + ASID "
+           "TLB";
     ASSERT_TRUE(core.hold(0x91010000ULL, 0x1000));
     ASSERT_TRUE(core.release(0x91001000ULL, 0x1000));
     core.commit();
@@ -279,5 +282,117 @@ TEST_F(SmmuIdentity, OneCommitsReleasesAcrossTablesShareOneReadBack)
                                 return e.rfind("flush asid 113 table", 0) == 0;
                             }),
               3);
+}
+
+TEST_F(SmmuIdentity, FullFourMiBSpanPromotesToSectionAndDemotesOnPartialRelease)
+{
+    for (const uint64_t base : {0x90000000ULL, 0x100400000ULL}) {
+        const bool isHigh = (base >> 32) != 0;
+        const uint32_t asid = isHigh ? 112u : 113u;
+        const uint64_t dirPa = isHigh ? 0x88001000ULL : 0x88000000ULL;
+        const uint32_t pdeIdx = static_cast<uint32_t>((base >> 22) & 1023u);
+        const uint64_t dirGroupMask = 1ULL << (pdeIdx / 16u);
+        char dirFlush[160];
+        snprintf(dirFlush, sizeof(dirFlush), "flush asid %u table %#llx groups %#llx section 0xffffffff", asid,
+                 static_cast<unsigned long long>(dirPa), static_cast<unsigned long long>(dirGroupMask));
+        const std::string globalFlush = "flush asid " + std::to_string(asid);
+
+        take();
+        ASSERT_TRUE(core.hold(base, 4ULL << 20));
+        core.commit();
+        const auto promoteEvents = take();
+        EXPECT_EQ(std::count(promoteEvents.begin(), promoteEvents.end(), globalFlush), 0);
+        EXPECT_EQ(std::count(promoteEvents.begin(), promoteEvents.end(), std::string("clean 64")), 1);
+        EXPECT_EQ(std::count(promoteEvents.begin(), promoteEvents.end(), std::string(dirFlush)), 1);
+
+        const uint32_t *dir = isHigh ? high : low;
+        const uint32_t pde = dir[pdeIdx];
+        EXPECT_EQ(pde & TegraSMMUDomain::kNext, 0u) << "full 4 MiB span promoted to section";
+        EXPECT_EQ(pde, static_cast<uint32_t>(base >> 12) | TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
+                           TegraSMMUDomain::kNonSecure);
+        EXPECT_EQ(core.translate(base), base);
+        EXPECT_EQ(core.translate(base + 0x123456ULL), base + 0x123456ULL);
+        EXPECT_EQ(core.translate(base + (4ULL << 20) - 4), base + (4ULL << 20) - 4);
+
+        env.outOfMemory = true;
+        ASSERT_TRUE(core.release(base + 0x1000ULL, 0x1000ULL));
+        core.commit();
+        env.outOfMemory = false;
+        const auto demoteEvents = take();
+        EXPECT_EQ(std::count(demoteEvents.begin(), demoteEvents.end(), globalFlush), 0);
+        EXPECT_EQ(std::count(demoteEvents.begin(), demoteEvents.end(), std::string("clean 64")), 1);
+        EXPECT_EQ(std::count(demoteEvents.begin(), demoteEvents.end(), std::string(dirFlush)), 1);
+        EXPECT_EQ(std::count(demoteEvents.begin(), demoteEvents.end(), std::string("read back")), 1);
+
+        EXPECT_EQ(dir[pdeIdx] & TegraSMMUDomain::kNext, TegraSMMUDomain::kNext)
+            << "partial release demotes section back to L2 table without allocation";
+        EXPECT_EQ(core.translate(base + 0x1000ULL), UINT64_MAX);
+        EXPECT_EQ(core.translate(base), base);
+        EXPECT_EQ(core.translate(base + 0x2000ULL), base + 0x2000ULL);
+
+        ASSERT_TRUE(core.hold(base + 0x1000ULL, 0x1000ULL));
+        core.commit();
+        const auto repromoteEvents = take();
+        EXPECT_EQ(std::count(repromoteEvents.begin(), repromoteEvents.end(), globalFlush), 0);
+        EXPECT_EQ(std::count(repromoteEvents.begin(), repromoteEvents.end(), std::string("clean 64")), 1);
+        EXPECT_EQ(std::count(repromoteEvents.begin(), repromoteEvents.end(), std::string(dirFlush)), 1);
+        EXPECT_EQ(dir[pdeIdx] & TegraSMMUDomain::kNext, 0u) << "re-holding completes 4 MiB section again";
+        EXPECT_EQ(core.translate(base + 0x1000ULL), base + 0x1000ULL);
+    }
+}
+
+TEST_F(SmmuIdentity, ManyStaleGroupsStayTargetedUpTo16MiBAndCollapseAbove)
+{
+    ASSERT_TRUE(core.makeTables(1ULL << 32));
+    core.commit();
+    const auto reserveEvents = take();
+    EXPECT_EQ(std::count(reserveEvents.begin(), reserveEvents.end(), std::string("flush asid 113")), 0);
+    EXPECT_EQ(std::count(reserveEvents.begin(), reserveEvents.end(), std::string("clean 2048")), 1);
+
+    for (uint32_t t = 0; t < 32; ++t) {
+        const uint64_t base = 0x90000000ULL + static_cast<uint64_t>(t) * (4ULL << 20);
+        for (uint32_t g = 0; g < 8; ++g)
+            ASSERT_TRUE(core.hold(base + static_cast<uint64_t>(g) * (64ULL << 10), 0x1000));
+    }
+    core.commit();
+    take();
+    for (uint32_t t = 0; t < 32; ++t) {
+        const uint64_t base = 0x90000000ULL + static_cast<uint64_t>(t) * (4ULL << 20);
+        for (uint32_t g = 0; g < 8; ++g)
+            ASSERT_TRUE(core.release(base + static_cast<uint64_t>(g) * (64ULL << 10), 0x1000));
+    }
+    core.commit();
+    const auto targetedEvents = take();
+    EXPECT_EQ(std::count(targetedEvents.begin(), targetedEvents.end(), std::string("flush asid 113")), 0);
+    EXPECT_EQ(std::count(targetedEvents.begin(), targetedEvents.end(), std::string("read back")), 4);
+
+    for (uint32_t t = 0; t < 33; ++t) {
+        const uint64_t base = 0x90000000ULL + static_cast<uint64_t>(t) * (4ULL << 20);
+        for (uint32_t g = 0; g < 8; ++g)
+            ASSERT_TRUE(core.hold(base + static_cast<uint64_t>(g) * (64ULL << 10), 0x1000));
+    }
+    core.commit();
+    take();
+    for (uint32_t t = 0; t < 33; ++t) {
+        const uint64_t base = 0x90000000ULL + static_cast<uint64_t>(t) * (4ULL << 20);
+        for (uint32_t g = 0; g < 8; ++g)
+            ASSERT_TRUE(core.release(base + static_cast<uint64_t>(g) * (64ULL << 10), 0x1000));
+    }
+    core.commit();
+    const auto collapsedEvents = take();
+    EXPECT_EQ(std::count(collapsedEvents.begin(), collapsedEvents.end(), std::string("flush asid 113")), 1);
+    EXPECT_EQ(std::count(collapsedEvents.begin(), collapsedEvents.end(), std::string("read back")), 0)
+        << "must collapse to one ASID flush above the 256-group threshold";
+}
+
+TEST_F(SmmuIdentity, RejectsTablePhysicalAddressPast4GiBOrUnaligned)
+{
+    env.nextPa = 0x1'0000'0000ULL;
+    EXPECT_FALSE(core.hold(0x90000000ULL, 0x1000));
+    EXPECT_EQ(core.translate(0x90000000ULL), UINT64_MAX);
+
+    env.nextPa = 0x90000800ULL;
+    EXPECT_FALSE(core.hold(0x90000000ULL, 0x1000));
+    EXPECT_EQ(core.translate(0x90000000ULL), UINT64_MAX);
 }
 }  // namespace

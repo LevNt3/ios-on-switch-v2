@@ -42,7 +42,7 @@ public:
     State ask(const CacheKey &k, Done done, std::shared_ptr<const RuntimeRecord> *record = nullptr);
     // The state's record or refusal if it is made or on disk, on the caller's thread: what a state's creation takes at once (the
     // disk's entry is kept as the state's result). None: not made yet (being made, or never asked)
-    RecordCache::Found lookup(const CacheKey &k, RuntimeRecord &record, std::string &why);
+    RecordCache::Found lookup(const CacheKey &k, RuntimeRecord &record, std::string &why, bool *seeded = nullptr);
     // The state made now, on the caller's thread (sharing the bounded compile slots with queued work), as a queued ask would: Ready with
     // its record, Refused, or Failed (that ask alone: a later one makes it afresh). A make
     // another thread runs is waited for with the caller's class lent to it; one the queue has not started is made here.
@@ -78,6 +78,7 @@ private:
         std::vector<Done> waiters;  // the asks made while it was being made
         pthread_t maker = nullptr;  // the thread making it; none while it waits in the queue
         uint32_t waiting = 0;       // threads blocked in waitForMaker on this entry
+        bool seeded = false;
     };
 
     struct Job;

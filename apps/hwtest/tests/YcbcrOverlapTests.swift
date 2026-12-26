@@ -18,7 +18,7 @@ struct YcbcrOverlapRowsTest: HWTest {
     var timeout: TimeInterval { 45 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for shape in YcbcrOverlapRows.shapes {
                 let r = try await YcbcrOverlapRows.observe(gpu, shape)
@@ -57,7 +57,7 @@ struct YcbcrOverlapWordsTest: HWTest {
     var timeout: TimeInterval { 45 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for shape in YcbcrOverlapWords.shapes {
                 let r = try await YcbcrOverlapWords.observe(gpu, shape)

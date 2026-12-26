@@ -2,7 +2,7 @@
 /*
  * Switch TegraBPMP shim: the Linux primitives the vendored L4T mail.c / mail_t210.c / mailman.c use beyond
  * kits/SwitchLinux's. Completions and semaphores sleep on an event (switch_linux_wait_prepare under the spin lock, then
- * block), so a waiter is woken by complete()/up() from the doorbell work loop and never polls; jiffies are
+ * block), so a waiter is woken by complete()/up() from the doorbell interrupt handler and never polls; jiffies are
  * milliseconds.
  */
 #include <linux/kernel.h>

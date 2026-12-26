@@ -3,19 +3,137 @@
 #import "TegraGM20BMetalRangeEncode.h"
 #import "TegraGM20BMetalPassAttachments.h"
 #import "TegraGM20BMetalPassErrors.h"
+#import "TegraGM20BMetalPassFusion.h"
 #import "TegraGM20BMetalPassUses.h"
 #import "TegraGM20BMetalReach.h"
 #import "TegraGM20BMetalRotated.h"
 #import "TegraGM20BMetalSplitPlan.h"
 #import "TegraGM20BMetalTargetViews.h"
+#include "attachment_lifetime.h"
 #include "clear.h"
 #include "format_standin.h"
 #include "plain_rows.h"
 #include "planar_target.h"
+#include "shader_test_push.h"
 #include "xr_pools.h"
 
 #include <algorithm>
 #include <iterator>
+
+namespace {
+
+__attribute__((objc_externally_retained)) gm20b::PassMemorylessHints
+passMemorylessHints(SwitchMetalCommandBuffer *cb, size_t begin, size_t end, size_t limit, bool own,
+                    uint8_t candidateColors, bool candidateZeta)
+{
+    if (!candidateColors && !candidateZeta)
+        return {};
+    uint8_t touchedColors = 0;
+    bool touchedZeta = false;
+    bool conservativeAll = false;
+    const auto inspectPipeline = [&](const gm20b::Pipeline *pl) {
+        if (!pl)
+            return;
+        touchedColors |= uint8_t(pl->writeBits | pl->readBits | pl->fetchBits | pl->storageBits | pl->storageWriteBits);
+        if (pl->freeForm.rung != gm20b::FetchNone && pl->freeForm.colour < 8)
+            touchedColors |= uint8_t(1u << pl->freeForm.colour);
+        if (pl->fragmentDepth)
+            touchedZeta = true;
+        if (pl->rec &&
+            (pl->rec->storageTests || pl->rec->shaderTests.flags || gm20b::shadowStencil(pl->rec->shaderTests)))
+            touchedZeta = true;
+    };
+    const auto inspectState = [&](const gm20b::RasterState &state) {
+        if (conservativeAll)
+            return;
+        gm20b::Pipeline *native = nativeOf(state);
+        if (!native) {
+            if (state.pipeline)
+                conservativeAll = true;
+            return;
+        }
+        inspectPipeline(native);
+        inspectPipeline(native->barrierTwin);
+        inspectPipeline(native->blendTwin);
+        inspectPipeline(native->fetchFree);
+        inspectPipeline(native->strideTwin);
+        inspectPipeline(native->turnedTwin);
+        if (candidateZeta && !touchedZeta && (state.set & gm20b::RasterState::DepthStencil) && state.depthStencil) {
+            __unsafe_unretained SwitchMetalDepthStencil *depth = (__bridge SwitchMetalDepthStencil *)state.depthStencil;
+            const gm20b::DepthStencilDesc &d = depth->_raw.desc();
+            if (d.depthWrite || gm20b::testsHiddenZeta(d))
+                touchedZeta = true;
+        }
+    };
+    for (size_t cur = begin; cur < end && !conservativeAll;) {
+        const Op op = own ? cb->_plan.ownOperation(cur).op : cb->_plan.operation(cur).op;
+        if (op != OpRender)
+            return {};
+        const auto &curHeader = own ? cb->_plan.ownBegin(cur) : cb->_plan.begin(cur);
+        if (curHeader.end <= cur || curHeader.end > limit)
+            return {};
+        const SwitchMetalPass &curPass = own ? cb->_passes.own(curHeader.pass) : cb->_passes[curHeader.pass];
+        for (uint8_t m = candidateColors; m; m &= uint8_t(m - 1)) {
+            const uint32_t j = uint32_t(__builtin_ctz(m));
+            const SwitchMetalPass::Color &a = curPass.color[j];
+            if (a.texture && (a.load == MTLLoadActionLoad || a.store != MTLStoreActionDontCare || a.resolve != nil))
+                touchedColors |= uint8_t(1u << j);
+        }
+        if (candidateZeta && ((curPass.zeta[0].texture && (curPass.depthLoad == MTLLoadActionLoad ||
+                                                           curPass.zeta[0].store != MTLStoreActionDontCare)) ||
+                              (curPass.zeta[1].texture && (curPass.stencilLoad == MTLLoadActionLoad ||
+                                                           curPass.zeta[1].store != MTLStoreActionDontCare)) ||
+                              curPass.depthResolve != nil || curPass.stencilResolve != nil ||
+                              curPass.shaderTestsDepth || curPass.testsStencil || curPass.testsHiddenZeta))
+            touchedZeta = true;
+        if (!curHeader.hasZeroDraw && !curHeader.hasNonDraw) {
+            const void *lastPipe = nullptr, *lastNative = nullptr, *lastVar = nullptr, *lastDs = nullptr;
+            uint32_t lastDsSet = 0;
+            bool haveLast = false;
+            cb->_plan.forEachRasterGroup(
+                cur,
+                [&](const gm20b::RasterState &state, uint32_t) {
+                    const uint32_t dsSet = state.set & gm20b::RasterState::DepthStencil;
+                    if (haveLast && state.pipeline == lastPipe && state.nativePipeline == lastNative &&
+                        state.nativeVariant == lastVar && state.depthStencil == lastDs && dsSet == lastDsSet)
+                        return;
+                    lastPipe = state.pipeline;
+                    lastNative = state.nativePipeline;
+                    lastVar = state.nativeVariant;
+                    lastDs = state.depthStencil;
+                    lastDsSet = dsSet;
+                    haveLast = true;
+                    inspectState(state);
+                },
+                own);
+        } else {
+            for (size_t k = cur + 1; k < curHeader.end && !conservativeAll; ++k) {
+                const SwitchMetalPlanOperation &subOp = own ? cb->_plan.ownOperation(k) : cb->_plan.operation(k);
+                if (subOp.op == OpExecuteCommands) {
+                    conservativeAll = true;
+                    break;
+                }
+                if (!isPlanDraw(subOp.op))
+                    continue;
+                const SwitchMetalPlanDraw &draw = cb->_plan.drawAt(subOp.payload, own);
+                const gm20b::RenderStateRef &ref =
+                    own ? cb->_plan.renderStates.own(draw.state) : cb->_plan.renderStates[draw.state];
+                const gm20b::RasterState &raster =
+                    own ? cb->_plan.raster.own(ref.raster) : cb->_plan.raster[ref.raster];
+                inspectState(raster);
+            }
+        }
+        cur = curHeader.end;
+    }
+    if (conservativeAll)
+        return {};
+    gm20b::PassMemorylessHints out;
+    out.untouchedColorMask = uint8_t(candidateColors & ~touchedColors);
+    out.untouchedZeta = candidateZeta && !touchedZeta;
+    return out;
+}
+
+}  // namespace
 
 // A planar render target's stand-in passes (planar_target.h), the frontend's: the planes' codes into the stand-in before a
 // pass that loads it (its code image from the planes first, the copy engine's remaps), the stand-in into the planes after one
@@ -64,8 +182,15 @@ int SwitchMetalRangeEncode::standInPass(SwitchMetalTexture *t, uint32_t slot, bo
         return 2;
     }
     e->end();
-    if (store)
-        planesWritten_.push_back(t);
+    if (store) {
+        gm20b::BlitEncoder *copy = rc_->blit();
+        copy->copyPlanarStandIn(*standIn, x);
+        copy->end();
+        if (std::find(planarImagesCurrent_.begin(), planarImagesCurrent_.end(), t) == planarImagesCurrent_.end())
+            planarImagesCurrent_.push_back(t);
+        if (std::find(encoderPlanarCurrent_.begin(), encoderPlanarCurrent_.end(), t) == encoderPlanarCurrent_.end())
+            encoderPlanarCurrent_.push_back(t);
+    }
     return 0;
 }
 
@@ -82,38 +207,129 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     renderBegin_ = at;
     if (continuing_) {
         continuing_ = false;
-        uint8_t stores = 0, discards = 0;
-        const uint8_t mask = pass.colorMask ? pass.colorMask : 0xffu;
-        for (uint8_t m = mask; m; m &= uint8_t(m - 1)) {
-            const uint32_t i = uint32_t(__builtin_ctz(m));
-            if (pass.color[i].texture && pass.color[i].store == MTLStoreActionStore)
-                stores |= uint8_t(1u << i);
-            if (pass.color[i].texture && pass.color[i].store == MTLStoreActionDontCare)
-                discards |= uint8_t(1u << i);
-        }
-        re_->continuePass(stores, discards);
-        planSplitPrograms(cb, at, *re_, own);
-        planPassUses(cb, at, planned_, own);
+        noteRealEncoderTextureWrites(at, header.end);
+        continuePlannedRenderPass(*re_, pass, header);
+        const size_t scanLimit = whole_ ? to_ : std::min(to_, ended_);
+        planSplitPrograms(cb, at, *re_, own, scanLimit);
+        planPassUses(cb, at, re_->plannedUses(), own);
         return true;
     }
-    gm20b::PassDesc p;
+    if (__builtin_expect(tryBackdropRenderPass(at, own), 0))
+        return true;
+    noteRealEncoderTextureWrites(at, header.end);
+    gm20b::PassDesc &p = passDesc_;
+    for (uint32_t j = 0; j < p.count && j < 8; ++j)
+        p.color[j] = {};
+    p.count = 0;
+    p.depthStencil = {};
+    p.separate = {};
+    p.biasDepthBits = 0;
+    p.width = 0;
+    p.height = 0;
+    p.storageMask = 0;
+    p.arrayedStorageMask = 0;
+    p.positions.count = 0;
+    p.hiddenZeta = false;
+    p.layers = 1;
+    p.drawn = false;
+    p.metalDraws = false;
     p.mayFetch = false;
+    if (__builtin_expect(passHadWrittenPlanes_, 0)) {
+        for (auto &w : p.writtenPlanes)
+            w = {};
+        p.morePlanes = nullptr;
+        p.morePlaneCount = 0;
+        passHadWrittenPlanes_ = false;
+    }
+    p.noWrittenPlanes = true;
     bool shaderTestsDepth = false, testsStencil = false;
-    for (size_t sub = at; sub == at || (sub < to_ && gm20bContinuesPass(cb, sub));
+    size_t sub = at;
+    for (; sub == at || (sub < to_ && gm20bContinuesPass(cb, sub));
          sub = (own ? cb->_plan.ownBegin(sub).end : cb->_plan.begin(sub).end)) {
+        const auto &subHeader = sub == at ? header : (own ? cb->_plan.ownBegin(sub) : cb->_plan.begin(sub));
         const SwitchMetalPass &subPass =
-            sub == at ? pass : (own ? cb->_passes.own(cb->_plan.ownBegin(sub).pass) : cb->_passes[cb->_plan.begin(sub).pass]);
+            sub == at ? pass : (own ? cb->_passes.own(subHeader.pass) : cb->_passes[subHeader.pass]);
         if (sampledShadows_)
             refresh(sub);
         if (standIns_ && !standIns(sub))
             return false;
-        if (subPass.xrPlaneBinds && !imagePlanes(sub, p))
-            return false;
-        passStorageMasks(cb, sub, p, own);
+        if (subPass.xrPlaneBinds) {
+            passHadWrittenPlanes_ = true;
+            p.noWrittenPlanes = false;
+            if (!imagePlanes(sub, p))
+                return false;
+        }
+        if (subHeader.rasterCount)
+            passStorageMasks(cb, sub, p, own);
         p.hiddenZeta |= subPass.testsHiddenZeta;
         shaderTestsDepth |= subPass.shaderTestsDepth;
         testsStencil |= subPass.testsStencil;
     }
+    const size_t fuseLimit = whole_ ? to_ : std::min(to_, ended_);
+    size_t fusedEnd = sub;
+    {
+        bool checkedStartGrouped = false;
+        bool havePrevFusion = false;
+        gm20b::FusionPass prevFusion;
+        size_t prevBegin = at;
+        size_t next = sub;
+        while (next < fuseLimit && (own ? cb->_plan.ownOperation(next).op : cb->_plan.operation(next).op) == OpRender) {
+            const auto &prevHeader = own ? cb->_plan.ownBegin(prevBegin) : cb->_plan.begin(prevBegin);
+            const auto &nextHeader = own ? cb->_plan.ownBegin(next) : cb->_plan.begin(next);
+            if (nextHeader.end <= next || nextHeader.end > fuseLimit)
+                break;
+            const SwitchMetalPass &prevPass = own ? cb->_passes.own(prevHeader.pass) : cb->_passes[prevHeader.pass];
+            const SwitchMetalPass &nextPass = own ? cb->_passes.own(nextHeader.pass) : cb->_passes[nextHeader.pass];
+            if (prevPass.colorMask != nextPass.colorMask || prevPass.depth != nextPass.depth ||
+                ((prevPass.colorMask & 1u) && prevPass.color[0].texture != nextPass.color[0].texture))
+                break;
+            if (!checkedStartGrouped) {
+                checkedStartGrouped = true;
+                if (gm20bGroupedPass(cb, at, fuseLimit))
+                    break;
+            }
+            const size_t prevEnd = prevHeader.end - 1;
+            if (gm20bGroupedPass(cb, next, fuseLimit) || counters_->at(prevEnd) || counters_->at(next))
+                break;
+            // Do not coalesce a clear-only pass across the encode-ahead step boundary: keeping re_ closed at `until`
+            // lets gm20bPipelineSplit cut cleanly between encoders.
+            const bool coalesceClears = !(ahead_ && next >= gm20bAheadStepUntil()) &&
+                                        isClearOnlyPassHeader(prevHeader) && isClearOnlyPassHeader(nextHeader);
+            if (!canFusePassHeaders(prevPass, nextPass, coalesceClears) || !fusionTestedLaidOut(cb, at, next, own))
+                break;
+            if (!havePrevFusion) {
+                prevFusion = fusionPass(cb, prevBegin, own, &fresh_, &standInFresh_);
+                havePrevFusion = true;
+            }
+            const gm20b::FusionPass nextFusion = fusionPass(cb, next, own, &fresh_, &standInFresh_);
+            if (!gm20b::canFusePasses(prevFusion, nextFusion))
+                break;
+            SwitchMetalPassStorageMasks fused;
+            size_t nextEnd = next;
+            for (; nextEnd == next || (nextEnd < fuseLimit && gm20bContinuesPass(cb, nextEnd));
+                 nextEnd = (own ? cb->_plan.ownBegin(nextEnd).end : cb->_plan.begin(nextEnd).end))
+                passStorageMasks(cb, nextEnd, fused, own);
+            bool linearArrayedConflict = false;
+            for (uint8_t m = fused.arrayedStorageMask; m; m &= uint8_t(m - 1)) {
+                const unsigned j = unsigned(__builtin_ctz(m));
+                if (j < 8 && pass.color[j].texture &&
+                    !((SwitchMetalTexture *)pass.color[j].texture)->_raw.blockLinear) {
+                    linearArrayedConflict = true;
+                    break;
+                }
+            }
+            if (linearArrayedConflict)
+                break;
+            p.storageMask |= fused.storageMask;
+            p.arrayedStorageMask |= fused.arrayedStorageMask;
+            p.mayFetch |= fused.mayFetch;
+            prevBegin = next;
+            prevFusion = nextFusion;
+            next = nextEnd;
+            fusedEnd = nextEnd;
+        }
+    }
+    bool hasRotated = false, mayOverlap = false, hasTexelRows = false;
     const uint8_t colorMask = pass.colorMask ? pass.colorMask : 0xffu;
     for (uint8_t cm = colorMask; cm; cm &= uint8_t(cm - 1)) {
         const unsigned j = unsigned(__builtin_ctz(cm));
@@ -121,6 +337,50 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
         __unsafe_unretained SwitchMetalTexture *t = (SwitchMetalTexture *)a.texture;
         if (!t)
             continue;
+        gm20b::Texture &raw = t->_raw;
+        if (__builtin_expect(!a.level && !a.slice && !a.resolve && !raw.planar && !raw.chain &&
+                                 raw.type == gm20b::fx::kTexTwoD && raw.layers <= 1 && raw.renderable &&
+                                 raw.nativePlane == ~0u && !raw.standIn && !raw.xrPlanes && !raw.texelRows &&
+                                 !raw.rotation && !raw.sampled && !raw.ycbcr && !raw.luma && !raw.chroma &&
+                                 !raw.volatileState && !raw.purged && !t->_levelsOwner && !t->_buffer &&
+                                 (raw.format == 80 || raw.format == 70 || raw.format == 115 || raw.format == 81 ||
+                                  raw.format == 71 || !gm20b::formatStandIn(raw.format)),
+                             1)) {
+            if (!fresh_.empty())
+                fresh_.erase(t);
+            if (!standInFresh_.empty())
+                standInFresh_.erase(t);
+            p.color[j].texture = &raw;
+            p.color[j].image = nullptr;
+            p.color[j].level = 0;
+            p.color[j].slice = 0;
+            p.color[j].load = a.load == MTLLoadActionClear  ? gm20b::ColorAttachment::Clear
+                              : a.load == MTLLoadActionLoad ? gm20b::ColorAttachment::Load
+                                                            : gm20b::ColorAttachment::DontCare;
+            p.color[j].store = a.store == MTLStoreActionStore || a.store == MTLStoreActionStoreAndMultisampleResolve;
+            p.color[j].discard = !p.color[j].store;
+            if (a.load == MTLLoadActionClear) {
+                const MTLClearColor k = a.clear;
+                if (__builtin_expect(raw.format == 80 || raw.format == 70 || raw.format == 115 || raw.format == 81 ||
+                                         raw.format == 71,
+                                     1)) {
+                    p.color[j].clear[0] = float(k.red);
+                    p.color[j].clear[1] = float(k.green);
+                    p.color[j].clear[2] = float(k.blue);
+                    p.color[j].clear[3] = float(k.alpha);
+                } else {
+                    const double exact[4] = {k.red, k.green, k.blue, k.alpha};
+                    if (!gm20b::integerClearSlots(raw.format, exact, p.color[j].clear))
+                        for (int c = 0; c < 4; c++)
+                            p.color[j].clear[c] = float(exact[c]);
+                }
+            }
+            p.count = j + 1;
+            continue;
+        }
+        hasRotated |= raw.rotation != 0;
+        mayOverlap |= gm20b::plainRowsPooled(t->_raw) || gm20b::xrPlanesOverlap(t->_raw);
+        hasTexelRows |= t->_raw.texelRows != nullptr;
         gm20b::Texture *standIn = t->_raw.planarStandIn;
         if (t->_raw.planar && !standIn &&
             !(standIn = planarScratch_[j] = rc->turnScratch(gm20b::kPlanarStandInFormat, t->_raw.width, t->_raw.height,
@@ -202,14 +462,16 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
             if (__unsafe_unretained SwitchMetalTexture *r = (SwitchMetalTexture *)a.resolve)
                 resolves_.push_back({j, r, a.store == MTLStoreActionStoreAndMultisampleResolve,
                                      uint32_t(a.resolveLevel), uint32_t(a.resolveSlice)});
-        const MTLClearColor k = a.clear;
-        const double exact[4] = {k.red, k.green, k.blue, k.alpha};
-        if (!gm20b::integerClearSlots(t->_raw.format, exact, p.color[j].clear))
-            for (int c = 0; c < 4; c++)
-                p.color[j].clear[c] = float(exact[c]);
-        if (t->_raw.ycbcrStore)  // Metal holds a clear's colour rounded to the nearest half, a draw's maybe not
-            for (float &c : p.color[j].clear)
-                c = float(_Float16(c));
+        if (a.load == MTLLoadActionClear) {
+            const MTLClearColor k = a.clear;
+            const double exact[4] = {k.red, k.green, k.blue, k.alpha};
+            if (!gm20b::integerClearSlots(t->_raw.format, exact, p.color[j].clear))
+                for (int c = 0; c < 4; c++)
+                    p.color[j].clear[c] = float(exact[c]);
+            if (t->_raw.ycbcrStore)  // Metal holds a clear's colour rounded to the nearest half, a draw's maybe not
+                for (float &c : p.color[j].clear)
+                    c = float(_Float16(c));
+        }
         if (gm20b::formatStandIn(t->_raw.format))
             formatTargets_.push_back({t, j});
         p.count = j + 1;
@@ -221,6 +483,7 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     separateResolved_[0] = separateResolved_[1] = nullptr;
     if (__unsafe_unretained SwitchMetalTexture *z =
             (SwitchMetalTexture *)pass.depth) {  // (gm20bDepthStencil: decided at record)
+        hasRotated |= z->_raw.rotation != 0;
         __unsafe_unretained SwitchMetalTexture *s = (SwitchMetalTexture *)pass.zeta[1].texture;
         // (gm20bSeparateZeta: two textures, or one at two levels or slices)
         const bool separate =
@@ -248,11 +511,13 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
                 return fail(PredPassRotated, kNoHeader, level | pass.depthSlice << 8);
             }
         }
-        p.depthStencil.clearDepth = pass.depthLoad == MTLLoadActionClear;
-        p.depthStencil.clearStencil = pass.stencilLoad == MTLLoadActionClear;
-        p.depthStencil.loaded = pass.depthLoad == MTLLoadActionLoad || pass.stencilLoad == MTLLoadActionLoad;
-        p.depthStencil.stored =
-            pass.zeta[0].store != MTLStoreActionDontCare || pass.zeta[1].store != MTLStoreActionDontCare;
+        p.depthStencil.clearDepth = pass.zeta[0].texture && pass.depthLoad == MTLLoadActionClear;
+        p.depthStencil.clearStencil = pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionClear;
+        p.depthStencil.loaded = (pass.zeta[0].texture && pass.depthLoad == MTLLoadActionLoad) ||
+                                (pass.zeta[1].texture && pass.stencilLoad == MTLLoadActionLoad);
+        p.depthStencil.stored = (pass.zeta[0].texture && pass.zeta[0].store != MTLStoreActionDontCare) ||
+                                (pass.zeta[1].texture && pass.zeta[1].store != MTLStoreActionDontCare);
+        p.depthStencil.resolved = pass.depthResolve != nil || pass.stencilResolve != nil;
         p.depthStencil.depthEnabled = (pass.zetaAspects & 1) != 0;
         p.depthStencil.stencilEnabled = (pass.zetaAspects & 2) != 0;
         p.depthStencil.depth = gm20b::metalClearDepth(pass.clearDepth, z->_raw.format);
@@ -272,26 +537,63 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     p.width = uint32_t(std::min<NSUInteger>(pass.width, UINT32_MAX));
     p.height = uint32_t(std::min<NSUInteger>(pass.height, UINT32_MAX));
     p.layers = pass.layers;
-    p.positions = pass.positions;
+    p.positions.count = pass.positions.count;
+    if (__builtin_expect(pass.positions.count != 0, 0))
+        p.positions = pass.positions;
     for (const auto &[t, j] : standInLoads_)
         if (standInPass(t, j, false))
             return false;
     standInLoads_.clear();
-    PlanDraws draws(cb, at, to_, *rc);
-    const size_t next = header.end;
-    if (!loadPlanes(p) || !formatStandIns(pass, p, draws, next < to_ && gm20bContinuesPass(cb, next)))
+    if (!planeLoads_.empty() && !loadPlanes(p))
         return false;
-    if (loadedTargets_ && !reachOfLoadedTargets(pass, p, draws, *rc, loadedReach_, why_)) {
-        gm20bReachFails(cb, ahead_, *why_, loadedReach_.memory, rc->refusal);
-        return fail(PredEncPlanarRT, *why_, loadedTargets_, 0, *why_);
-    }
-    overlappingPlanes(pass, p);
-    texelRowsTargets(pass);
-    if (!turned_.begin(*rc, p, draws, why_)) {
-        gm20bReachFails(cb, ahead_, *why_, turned_.failedForMemory(), rc->refusal);
-        return fail(PredPassRotated, *why_, 0, 0, *why_);
+    if (!formatTargets_.empty() || loadedTargets_ || hasRotated) {
+        PlanDraws draws(cb, at, to_, *rc);
+        const size_t next = header.end;
+        if (!formatTargets_.empty() && !formatStandIns(pass, p, draws, next < to_ && gm20bContinuesPass(cb, next)))
+            return false;
+        if (loadedTargets_ && !reachOfLoadedTargets(pass, p, draws, *rc, loadedReach_, why_)) {
+            gm20bReachFails(cb, ahead_, *why_, loadedReach_.memory, rc->refusal);
+            return fail(PredEncPlanarRT, *why_, loadedTargets_, 0, *why_);
+        }
+        if (mayOverlap)
+            overlappingPlanes(pass, p);
+        if (hasTexelRows)
+            texelRowsTargets(pass);
+        if (hasRotated && !turned_.begin(*rc, p, draws, why_)) {
+            gm20bReachFails(cb, ahead_, *why_, turned_.failedForMemory(), rc->refusal);
+            return fail(PredPassRotated, *why_, 0, 0, *why_);
+        }
+    } else {
+        if (mayOverlap)
+            overlappingPlanes(pass, p);
+        if (hasTexelRows)
+            texelRowsTargets(pass);
     }
     p.metalDraws = true;
+    std::optional<gm20b::ScopedPassMemorylessHints> memorylessHints;
+    if (__builtin_expect(p.count != 1 || p.depthStencil.texture != nullptr ||
+                             (p.color[0].texture && p.color[0].texture->memoryless),
+                         0)) {
+        uint8_t candidateColors = 0;
+        for (uint32_t j = 0; j < p.count && j < 8; ++j)
+            if (const gm20b::Texture *t = p.color[j].texture;
+                t && t->memoryless && p.color[j].load != gm20b::ColorAttachment::Load && !p.color[j].store &&
+                !((p.storageMask | p.arrayedStorageMask) >> j & 1))
+                candidateColors |= uint8_t(1u << j);
+        for (const auto &r : resolves_)
+            candidateColors &= uint8_t(~(1u << r.attachment));
+        for (const auto &ft : formatTargets_)
+            candidateColors &= uint8_t(~(1u << ft.second));
+        const bool candidateZeta = p.depthStencil.texture && p.depthStencil.texture->memoryless &&
+                                   !p.separate.stencil && !p.depthStencil.loaded && !p.depthStencil.stored &&
+                                   !p.depthStencil.resolved && !p.hiddenZeta && !shaderTestsDepth && !testsStencil;
+        if (candidateColors != 0 || candidateZeta) {
+            const gm20b::PassMemorylessHints hints =
+                passMemorylessHints(cb, at, fusedEnd, fuseLimit, own, candidateColors, candidateZeta);
+            if (hints.untouchedColorMask || hints.untouchedZeta)
+                memorylessHints.emplace(hints);
+        }
+    }
     // the recording failed every pass Metal's validation stops (TegraGM20BMetalPassErrors.h): render() refuses the rest for
     // want of memory alone
     if (!(re_ = rc->render(p, why_))) {
@@ -300,10 +602,10 @@ bool SwitchMetalRangeEncode::beginPass(size_t at)
     }
     counters_->started(at, *re_);
     passDraws_ = rc->draws;
-    planSplitPrograms(cb, at, *re_, own);
-    planned_.reset();
-    planned_.known = !sampledShadows_ && !standIns_;
-    planPassUses(cb, at, planned_, own);
+    planSplitPrograms(cb, at, *re_, own, fuseLimit);
+    gm20b::PassUses &planned = re_->plannedUses();
+    planned.known = true;
+    planPassUses(cb, at, planned, own);
     return true;
 }
 

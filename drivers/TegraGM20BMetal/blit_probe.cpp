@@ -41,6 +41,7 @@ void BlitEncoder::probe(const ProbeOp &recorded, const Texture *read, const Text
         p_.m(WAIT_FOR_IDLE, 0);
     }
     emitProbeOp(p_, op);
+    usedTwoD_ = true;
     if (op.bracketed)
         probeOpAfter(p_);
     cb_->taken_.ops++;

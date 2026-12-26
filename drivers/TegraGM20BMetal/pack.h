@@ -96,6 +96,13 @@ struct PackHeader {
 };
 
 constexpr uint64_t kPackTierAlign = 128 << 10;
+constexpr uint64_t kPackMapGrain = 64 << 10;
+constexpr uint64_t kPackProgramPrefetchBytes = 0x1000;
+// XNU reports a task's first non-fixed mapping of kPackMapGuardLimit or more (kGUARD_EXC_LARGE_ALLOCATION_TELEMETRY),
+// so Pack::load keeps every mapping under it and refuses a pack whose one section cannot fit. A pack under the soft
+// limit is one mapping.
+constexpr uint64_t kPackMapGuardLimit = 1ULL << 30;
+constexpr uint64_t kPackMapSoftLimit = kPackMapGuardLimit - kPackMapGrain;
 
 // A program's constant buffer as the pack and the runtime's capture name it: its nvk_cbuf_type in bits 0-2, and for a uniform
 // buffer's descriptor (CbufUbo) its byte offset in set 0 / 16 in bits 3-7, or 0 where the offset is past 496 bytes and the
@@ -168,12 +175,14 @@ constexpr uint64_t kPackHeldKernels = 0;
 // A compute state's answers to Metal's per-state queries as m2v's front end gave them when the pack was made (its
 // ComputePipelineMetalInfo, which no kernel's compile changes), so a state of the pack is made without m2v. The
 // PackComputeStates section, ascending by keyHash: Pack::fnv of its computeStateKey.
+constexpr uint32_t kComputeFactsMaskGrid = 1u << 0;
+
 struct PackComputeFacts {
     uint64_t keyHash;
     uint32_t maxThreads;      // maxTotalThreadsPerThreadgroup
     uint32_t executionWidth;  // threadExecutionWidth
     uint32_t staticMemory;    // staticThreadgroupMemoryLength
-    uint32_t reserved;
+    uint32_t flags;           // kComputeFacts*
 };
 
 // A state's reflection (reflection_blob.h) as the translator made it when the pack was made, so a state of the pack
@@ -326,9 +335,11 @@ inline uint32_t handleStage(const PackEntry &e)
     return e.stage == 1 ? 0 : 1;
 }
 
-// PackEntry::pad of a handle: bit 0 samples by comparison; bit 1 binds a 2D-array view (m2v cube_as_array).
+// PackEntry::pad of a handle: bit 0 samples by comparison; bit 1 binds a 2D-array view (m2v cube_as_array);
+// bit 2 binds a linear UNORM raw view of an sRGB texture (m2v RawTexture / CombinedSampler::raw).
 constexpr uint8_t kEntryCompares = 1;
 constexpr uint8_t kEntryArrayView = 2;
+constexpr uint8_t kEntryRawUnorm = 4;
 
 inline bool entryCompares(const PackEntry &e)
 {
@@ -338,6 +349,11 @@ inline bool entryCompares(const PackEntry &e)
 inline bool entryArrayView(const PackEntry &e)
 {
     return e.kind == EntryTexture && (e.pad & kEntryArrayView);
+}
+
+inline bool entryRawUnorm(const PackEntry &e)
+{
+    return (e.kind == EntryTexture || e.kind == EntryTexture3d) && (e.pad & kEntryRawUnorm);
 }
 
 // A buffer entry: storage, else uniform (NVK rounds its range up to the 256-byte cbuf alignment)
@@ -376,10 +392,24 @@ enum PackPipelineFlags : uint32_t {
     // its fragment program reads a turned plane's axes and no turned variant (AssumeTurned) could be made of it: a turned pass
     // does not draw it
     PipelineTurnRefused = 64,
+    // compiled with m2v's AmplificationDraws::instanced: one hardware draw with instanceCount * amplifications and uvec2
+    // layer/viewport offset push arrays instead of an amplify macro loop
+    PipelineAmplificationInstanced = 128,
     // its fragment program runs whole inside the pixel interlock with no colour in the storage form: m2v orders the
     // function's raster order groups so (rog.rs), each pixel's fragments in primitive order by the ticket
-    PipelineRasterOrdered = 256
+    PipelineRasterOrdered = 256,
+    // its functions are QuartzCore's own library's (pack/packfile.py quartzcore_flags): a state the render server asks
+    // for, which it places before Core Animation first does (Device::placeServerStates)
+    PipelineQuartzCore = 512,
+    // with PipelineQuartzCore: its vertex function is Core Animation's fixed transform (Pipeline::caTransform), which a
+    // creation reads off the function's name and a placement ahead of any creation reads here
+    PipelineCaTransform = 1024
 };
+
+inline bool isCaTransformVertex(const std::string &name)
+{
+    return name.rfind("fixed_vert_", 0) == 0 && name.size() >= 4 && name.compare(name.size() - 4, 4, "_spc") == 0;
+}
 
 // Where a key's variant name starts (" | cubic ...", then " | tests=<n>", then " | xrs=<slots>", then
 // " | wtex=<slot>:<format>,...": the runtime's names, TegraGM20BMetalCubic.mm), its size where it names none
@@ -627,12 +657,34 @@ enum PackKernelEntryKind : uint8_t {
 // header index or a sampler's (tic | tsc << 20, either alone in a word or both)
 struct PackKernelEntry {
     uint16_t offset;
-    uint8_t kind;  // PackKernelEntryKind
+    // PackKernelEntryKind in bits 0-3 (kernelEntryKind). A KernelTexture entry that is m2v's view of one level of its
+    // texture alone (an element of a storage slot's level views, through which a kernel stores into the level it
+    // chooses) holds that level + 1 in bits 4-7 (kernelTextureLevel); 0 there: the texture's own header, every level
+    uint8_t kindLevel;
     uint8_t slot;
     // buffers: kernelBufferWindow, kernelResidualWord; textures: header word 0 (bits 0-30) and kKernelWindowSrgb
     // (bit 31: m2v's view format is sRGB); samplers: kernelSamplerPairs (v26)
     uint32_t window;
 };
+
+inline PackKernelEntryKind kernelEntryKind(const PackKernelEntry &e)
+{
+    return PackKernelEntryKind(e.kindLevel & 0xF);
+}
+
+constexpr uint32_t kKernelLevelViews = 15;  // fx::kMaxLevels: no chain holds more
+
+// The kindLevel of a texture entry that views `level` (under kKernelLevelViews) alone
+constexpr uint8_t kernelLevelView(uint32_t level)
+{
+    return uint8_t(KernelTexture | (level + 1) << 4);
+}
+
+// The level a texture entry views alone, -1: its texture's own header
+inline int kernelTextureLevel(const PackKernelEntry &e)
+{
+    return int(e.kindLevel >> 4) - 1;
+}
 
 // Texture entries use slots 0-30, so bit 7 marks a 2D-array view (m2v cube_as_array).
 constexpr uint8_t kKernelTextureArray = 0x80;
@@ -831,24 +883,68 @@ struct PackRun {
 
 class Pack {
 public:
+    struct Mapping {
+        const uint8_t *base = nullptr;
+        uint64_t fileOffset = 0;
+        uint64_t bytes = 0;
+        uint64_t mappedBytes = 0;
+    };
+
     ~Pack();
     // `stack`: the plugin's own key; a pack of another build (another m2v, NVK or frontend) is refused. 0 takes any (host tests).
     bool load(const char *path, uint64_t stack, std::string &err);
+    bool loadWithMapLimit(const char *path, uint64_t stack, uint64_t mapSoftLimit, std::string &err);
 
     const PackHeader *header() const
     {
         return hdr_;
     }
 
-    // The mapping's bytes: the whole file
     size_t size() const
     {
         return size_;
     }
 
+    size_t mappingCount() const
+    {
+        return mappings_.size();
+    }
+
+    uint64_t maxMappingBytes() const
+    {
+        uint64_t best = 0;
+        for (const Mapping &m : mappings_)
+            best = std::max(best, m.mappedBytes);
+        return best;
+    }
+
+    const Mapping *sectionMapping(PackSectionId s) const
+    {
+        return mappings_.empty() ? nullptr : &mappings_[sectionMap_[s]];
+    }
+
+    const Mapping *mappingAtOffset(uint64_t fileOffset) const
+    {
+        for (const Mapping &m : mappings_)
+            if (fileOffset >= m.fileOffset && fileOffset - m.fileOffset < m.bytes)
+                return &m;
+        return nullptr;
+    }
+
+    const Mapping *mappingContaining(const void *ptr) const
+    {
+        const uintptr_t addr = uintptr_t(ptr);
+        for (const Mapping &m : mappings_) {
+            const uintptr_t lo = uintptr_t(m.base);
+            if (addr >= lo && addr - lo < m.bytes)
+                return &m;
+        }
+        return nullptr;
+    }
+
     template <class T> const T *section(PackSectionId s) const
     {
-        return reinterpret_cast<const T *>(base_ + hdr_->section[s].offset);
+        return reinterpret_cast<const T *>(sectionBase_[s]);
     }
 
     uint64_t bytes(PackSectionId s) const
@@ -908,7 +1004,11 @@ public:
     static uint64_t fnv(const void *p, size_t n);
 
 private:
-    const uint8_t *base_ = nullptr;
+    void reset();
+
+    std::vector<Mapping> mappings_;
+    const uint8_t *sectionBase_[PackSectionCount] = {};
+    uint8_t sectionMap_[PackSectionCount] = {};
     size_t size_ = 0;
     const PackHeader *hdr_ = nullptr;
 };

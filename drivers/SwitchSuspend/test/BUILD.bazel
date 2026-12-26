@@ -17,7 +17,9 @@ host_library(
     srcs = ["switch_wake_harness.c"],
     hdrs = [
         "switch_wake_harness.h",
+        "//drivers/SwitchSuspend:SwitchSc7Wake.h",
         "//drivers/SwitchSuspend:SwitchWakeSources.h",
+        "//drivers/SwitchUSB:SwitchPDPolicy.h",
     ],
     copts = [
         "-O1",
@@ -30,6 +32,14 @@ host_test(
     name = "switch_wake_test",
     srcs = ["switch_wake_test.cpp"],
     deps = [":switch_wake_harness"],
+)
+
+host_test(
+    name = "switch_wake_hold_test",
+    srcs = [
+        "switch_wake_hold_test.cpp",
+        "//drivers/SwitchSuspend:SwitchWakeHold.h",
+    ],
 )
 
 host_test(
@@ -57,10 +67,50 @@ host_test(
     data = [
         "//drivers/SwitchBluetooth:SwitchBluetooth.cpp",
         "//drivers/SwitchButtons:SwitchButtons.cpp",
+        "//drivers/SwitchPower:SwitchPowerMark.cpp",
         "//drivers/SwitchSuspend:SwitchWake.cpp",
         "//drivers/SwitchTouch:SwitchHIDDevice.cpp",
         "//drivers/TegraGPIO:TegraGPIO.cpp",
     ],
     defines = ["SWITCH_IPSW_KIND_21H461=1"],  # SwitchHID.h's per-build lengths; the buttons' reports are every build's
     deps = [":kernel"],
+)
+
+host_test(
+    name = "switch_shutdown_source_test",
+    srcs = ["switch_shutdown_source_test.cpp"],
+    data = [
+        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
+        "//drivers/SwitchBrightness:TegraPanel.cpp",
+        "//drivers/SwitchNVRAM:SwitchNVRAM.cpp",
+        "//drivers/SwitchPower:SwitchPMIC.cpp",
+        "//drivers/SwitchSuspend:SwitchSleepDevices.cpp",
+        "//drivers/SwitchSuspend:SwitchSuspend.cpp",
+        "//drivers/SwitchSuspend:SwitchWake.cpp",
+        "//drivers/TegraI2C:TegraI2C.cpp",
+    ],
+)
+
+host_test(
+    name = "switch_sc7_source_test",
+    srcs = ["switch_sc7_source_test.cpp"],
+    data = [
+        "//diagnostics/switch:SwitchPanicSave.c",
+        "//drivers/ArmCpu:ArmCpu.cpp",
+        "//drivers/ArmGIC:ArmGIC.cpp",
+        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
+        "//drivers/NativeMobileDisplay:TegraDisplayPower.cpp",
+        "//drivers/SwitchAudio:SwitchAudio.cpp",
+        "//drivers/SwitchAudio:SwitchAudioClocks.cpp",
+        "//drivers/SwitchBrightness:SwitchBacklight.cpp",
+        "//drivers/SwitchJoyCon:SwitchJoyConRail.cpp",
+        "//drivers/SwitchPower:SwitchPMIC.cpp",
+        "//drivers/SwitchPower:SwitchThermal.cpp",
+        "//drivers/SwitchSuspend:SwitchSleepDevices.cpp",
+        "//drivers/SwitchSuspend:SwitchSuspend.cpp",
+        "//drivers/SwitchSuspend:SwitchSuspendTimers.cpp",
+        "//drivers/TegraBPMP:TegraBPMP.c",
+        "//drivers/TegraI2C:TegraI2C.cpp",
+        "//drivers/TegraSE:TegraSE.cpp",
+    ],
 )

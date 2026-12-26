@@ -143,7 +143,8 @@ IOReturn arm(const void *owner, bool live)
 		}
 	}
 	for (const Buffer &b : r.buffers)
-		tgm_cpu_clean_pages(b.pas, b.npages);
+		tgm_cpu_clean_inval_pages_lines(b.pas, b.npages);
+	tgm_cpu_cache_sync();
 	r.owner = owner;
 	r.invalidated = false;
 	r.live = live;
@@ -182,7 +183,8 @@ void query(const void *owner, TegraGM20BAbiReadbackReply *out)
 		return;
 	if (!r.invalidated) {
 		for (const Buffer &b : r.buffers)
-			tgm_cpu_clean_pages(b.pas, b.npages);
+			tgm_cpu_inval_pages_lines(b.pas, b.npages);
+		tgm_cpu_cache_sync();
 		r.invalidated = true;
 	}
 	out->framebuffer_token = kTokens[0];
@@ -260,24 +262,27 @@ uint32_t tgm_readback_take(const TegraScanoutCopy *copy, uint64_t source, int32_
 	const bool sourceBlock = sourceBlockLog2 >= 0;
 	const uint32_t pitch = copy->width * 4;
 	const Shown before = gShown;
-	gShown.read =
-		direct ? tgm_present_read{source,
-					  0,
-					  sourceBlock ? pitch
-						      : static_cast<uint32_t>(copy->sourceStride),
-					  pitch,
-					  copy->width,
-					  copy->height,
-					  sourceBlockLog2,
-					  0}
-		       : tgm_present_read{target,
-					  0,
-					  copy->targetPitch,
-					  pitch,
-					  copy->width,
-					  copy->height,
-					  static_cast<int32_t>(copy->blockHeightLog2),
-					  0};
+	const tgm_present_read sourceRead = {
+		source,
+		0,
+		sourceBlock ? pitch : static_cast<uint32_t>(copy->sourceStride),
+		pitch,
+		copy->width,
+		copy->height,
+		sourceBlockLog2,
+		0,
+	};
+	const tgm_present_read targetRead = {
+		target,
+		0,
+		copy->targetPitch,
+		pitch,
+		copy->width,
+		copy->height,
+		static_cast<int32_t>(copy->blockHeightLog2),
+		0,
+	};
+	gShown.read = direct ? sourceRead : targetRead;
 	gShown.sequence = copy->sequence;
 	int armed = TegraGM20BReadbackArmed;
 	if (__atomic_load_n(&r.state, __ATOMIC_RELAXED) != armed ||
@@ -296,27 +301,10 @@ uint32_t tgm_readback_take(const TegraScanoutCopy *copy, uint64_t source, int32_
 		  (sourceBlock ? TegraGM20BReadbackSourceBlock : 0u);
 	r.previousSequence = 0;
 	r.status = 0;
-	const tgm_present_read framebuffer = {
-		source,
-		bufferVa(0),
-		sourceBlock ? pitch : static_cast<uint32_t>(copy->sourceStride),
-		pitch,
-		copy->width,
-		copy->height,
-		sourceBlockLog2,
-		0,
-	};
-	reads[0] = framebuffer;
+	reads[0] = sourceRead;
+	reads[0].dst_va = bufferVa(0);
 	// on direct scanout window A scans the swapped surface itself
-	reads[1] = direct ? framebuffer
-			  : tgm_present_read{target,
-					     0,
-					     copy->targetPitch,
-					     pitch,
-					     copy->width,
-					     copy->height,
-					     static_cast<int32_t>(copy->blockHeightLog2),
-					     0};
+	reads[1] = direct ? sourceRead : targetRead;
 	if (r.live && before.read.src_va && before.read.width == copy->width &&
 	    before.read.height == copy->height) {
 		reads[1] = before.read;

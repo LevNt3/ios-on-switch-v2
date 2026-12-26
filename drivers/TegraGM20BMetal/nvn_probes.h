@@ -20,7 +20,13 @@ enum : uint32_t {
     // DISCARD_RENDER_TARGET at the pass end for each attachment nothing reads after the pass (ColorAttachment::discard,
     // a depth/stencil neither stored nor loaded later)
     kNvnDiscard = 1u << 4,
+    kNvnShipped = kNvnZcullBounds | kNvnStencilZcull | kNvnZcull4x2 | kNvnZcullFp | kNvnDiscard,
 };
+
+struct DepthStencilAttachment;
+struct PassDesc;
+struct Push;
+struct ZcullPass;
 
 constexpr uint32_t kZcullBoundsUnbounded = 0x11;
 constexpr uint32_t kZcullDepthAndStencil = 0x11, kZcullDepth = 0x1;
@@ -32,5 +38,11 @@ constexpr uint32_t discardColour(uint32_t target)
 {
     return (target & 7) << 4;
 }
+
+uint32_t nvnEmitColorDiscards(Push &p, const PassDesc &pass);
+uint32_t nvnEmitZetaEnd(Push &p, const PassDesc &pass, ZcullPass &zcull, bool allowDiscard = true);
+uint32_t nvnEmitPassEnd(Push &p, const PassDesc &pass, ZcullPass &zcull);
+bool nvnEmitZcullFormats(Push &p, const DepthStencilAttachment &zs, bool stencilOn, uint32_t &regionFormat,
+                         uint32_t &zFormat);
 
 }  // namespace gm20b

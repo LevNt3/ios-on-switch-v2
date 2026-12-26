@@ -176,6 +176,59 @@ TEST_F(PlugIn, BuiltInInputIsAMicrophoneStream)
     const auto format = Value<AudioStreamBasicDescription>(kMicIn, kAudioStreamPropertyVirtualFormat);
     EXPECT_EQ(format.mChannelsPerFrame, kJ181 ? 2u : 1u);
     EXPECT_EQ(format.mBytesPerFrame, format.mChannelsPerFrame * 4);
+    EXPECT_EQ(Value<UInt32>(kMic, kAudioDevicePropertyClockDomain), SWITCH_AUDIO_MAGIC + 2u);
+    EXPECT_NE(Value<UInt32>(kMic, kAudioDevicePropertyClockDomain), 0u);
+    EXPECT_NE(Value<UInt32>(kMic, kAudioDevicePropertyClockDomain),
+              Value<UInt32>(kSpeaker, kAudioDevicePropertyClockDomain));
+}
+
+TEST_F(PlugIn, BuiltInInputChangesSampleRateAndScalesTiming)
+{
+    ASSERT_EQ((*driver_)->StartIO(driver_, kMic, 1), 0);
+    Float64 sampleTime = -1.0;
+    UInt64 hostTime = 0;
+    UInt64 prevSeed = 0;
+    ASSERT_EQ((*driver_)->GetZeroTimeStamp(driver_, kMic, 1, &sampleTime, &hostTime, &prevSeed), 0);
+    EXPECT_GE(sampleTime, 0.0);
+    EXPECT_GT(hostTime, 0u);
+    EXPECT_GT(prevSeed, 0u);
+
+    for (const auto [rate, expectedSafety] : {
+             std::pair<UInt64, UInt32>{8000u, 80u},
+             std::pair<UInt64, UInt32>{11025u, 110u},
+             std::pair<UInt64, UInt32>{16000u, 160u},
+             std::pair<UInt64, UInt32>{22050u, 221u},
+             std::pair<UInt64, UInt32>{24000u, 240u},
+             std::pair<UInt64, UInt32>{32000u, 320u},
+             std::pair<UInt64, UInt32>{44100u, 441u},
+             std::pair<UInt64, UInt32>{88200u, 882u},
+             std::pair<UInt64, UInt32>{96000u, 960u},
+             std::pair<UInt64, UInt32>{48000u, 480u},
+         }) {
+        ASSERT_EQ((*driver_)->PerformDeviceConfigurationChange(driver_, kMic, rate, nullptr), 0) << rate;
+        EXPECT_EQ(Value<Float64>(kMic, kAudioDevicePropertyNominalSampleRate), static_cast<Float64>(rate));
+        EXPECT_EQ(Value<AudioStreamBasicDescription>(kMicIn, kAudioStreamPropertyVirtualFormat).mSampleRate,
+                  static_cast<Float64>(rate));
+        EXPECT_EQ(Value<AudioStreamBasicDescription>(kMicIn, kAudioStreamPropertyPhysicalFormat).mSampleRate,
+                  static_cast<Float64>(rate));
+        EXPECT_EQ(Value<UInt32>(kMic, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput),
+                  expectedSafety);
+        EXPECT_EQ(Value<Float64>(kSpeaker, kAudioDevicePropertyNominalSampleRate), 48000.0);
+
+        UInt64 seed = 0;
+        ASSERT_EQ((*driver_)->GetZeroTimeStamp(driver_, kMic, 1, &sampleTime, &hostTime, &seed), 0) << rate;
+        EXPECT_GT(seed, prevSeed) << rate;
+        prevSeed = seed;
+    }
+
+    for (const UInt64 invalid : {0u, 12345u, 176400u, 192000u}) {
+        EXPECT_EQ((*driver_)->PerformDeviceConfigurationChange(driver_, kMic, invalid, nullptr),
+                  static_cast<OSStatus>(kAudioDeviceUnsupportedFormatError))
+            << invalid;
+        EXPECT_EQ(Value<Float64>(kMic, kAudioDevicePropertyNominalSampleRate), 48000.0);
+    }
+
+    EXPECT_EQ((*driver_)->StopIO(driver_, kMic, 1), 0);
 }
 
 // J181's speaker stream has its four channels so VirtualAudio passes the speaker graph's left, left, right, right
@@ -305,6 +358,8 @@ TEST_F(PlugIn, OutputMuteControlsAndTiming)
 
     EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertyLatency), 480u);
     EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput), 960u);
+    EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput), 480u);
+    EXPECT_EQ(Value<UInt32>(kCodec, kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput), 960u);
     EXPECT_EQ(Value<UInt32>(kSpeaker, kAudioDevicePropertyZeroTimeStampPeriod), 16384u);
 }
 

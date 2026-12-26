@@ -316,6 +316,83 @@ void standInPass()
     EXPECT_EQ(drawn[1], program(states[1]->_raw->methods, 2));
 }
 
+void rawSrgbVariants()
+{
+    const std::string directory = dir() + "/raw-srgb-" + std::to_string(getpid());
+    mkdir(directory.c_str(), 0700);
+    RenderCompiler compiler;
+    ASSERT_TRUE(compiler.serve(directory));
+    const std::vector<gm20b::PackEntry> entries = {{0, gm20b::EntryTexture, 2, 0, gm20b::SamplerNone, 0, 0}};
+    const std::string pack = writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {}, entries);
+    NSString *why = nil;
+    id<MTLDevice> device = metal_device_open(pack.c_str(), 0, 0, &why);
+    ASSERT_TRUE(device != nil) << (why ? why.UTF8String : "");
+    const std::string cache = directory + "/cache";
+    mkdir(cache.c_str(), 0700);
+    metal_complete_states(cache.c_str(), nullptr);
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
+    ASSERT_TRUE(library != nil);
+    id<MTLRenderPipelineState> state =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
+    ASSERT_TRUE(state != nil);
+    id<MTLTexture> tex85 = image(device, MTLTextureUsageShaderRead, MTLPixelFormat(85));
+    id<MTLTexture> tex85b = image(device, MTLTextureUsageShaderRead, MTLPixelFormat(85));
+    id<MTLTexture> tex11 = image(device, MTLTextureUsageShaderRead, MTLPixelFormat(11));
+    id<MTLTexture> tex81 = image(device, MTLTextureUsageShaderRead, MTLPixelFormatBGRA8Unorm_sRGB);
+    ASSERT_TRUE(tex85 != nil && tex85b != nil && tex11 != nil && tex81 != nil);
+    __unsafe_unretained SwitchMetalPipeline *pipeline = (SwitchMetalPipeline *)state;
+    const uint32_t baseProgram = program(pipeline->_raw->methods, 2);
+
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = image(device, MTLTextureUsageRenderTarget);
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    const size_t firstJob = kernel_model::model.jobs.size();
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:state];
+    texture(encoder, 2, tex85);
+    ASSERT_TRUE(compiler.wait(1));
+    const auto firstRequests = compiler.captured();
+    ASSERT_EQ(firstRequests.size(), 1u);
+    EXPECT_TRUE(firstRequests[0].variant.cubic.samplers.empty());
+    ASSERT_EQ(firstRequests[0].variant.cubic.textures.size(), 1u);
+    EXPECT_EQ(firstRequests[0].variant.cubic.textures[0].slot, 0u);
+    EXPECT_EQ(firstRequests[0].variant.cubic.textures[0].format, 85u);
+    EXPECT_EQ(firstRequests[0].variant.name(), " | cubic t0:85");
+    auto it85 = pipeline->_variants.find(" | cubic t0:85");
+    ASSERT_NE(it85, pipeline->_variants.end());
+    ASSERT_TRUE(ready(*it85->second));
+    const uint32_t prog85 = program(it85->second->value()->methods, 2);
+    EXPECT_NE(prog85, baseProgram);
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    texture(encoder, 2, tex85b);
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    EXPECT_EQ(compiler.captured().size(), 1u);
+
+    texture(encoder, 2, tex11);
+    ASSERT_TRUE(compiler.wait(2));
+    auto it11 = pipeline->_variants.find(" | cubic t0:11");
+    ASSERT_NE(it11, pipeline->_variants.end());
+    ASSERT_TRUE(ready(*it11->second));
+    const uint32_t prog11 = program(it11->second->value()->methods, 2);
+    EXPECT_NE(prog11, baseProgram);
+    EXPECT_NE(prog11, prog85);
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+
+    texture(encoder, 2, tex81);
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    EXPECT_EQ(compiler.captured().size(), 2u);
+
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    EXPECT_EQ(commands.status, MTLCommandBufferStatusCompleted) << commands.error.description.UTF8String;
+    EXPECT_EQ(drawnPrograms(firstJob, 2), (std::vector<uint32_t>{prog85, prog85, prog11, baseProgram}));
+}
+
 }  // namespace
 
 TEST(GM20BFacadeCubic, FragmentPreparationPrecedesDrawAndSameFormatRebindsReuseIt)
@@ -354,4 +431,9 @@ TEST(GM20BFacadeCubic, VertexCubicComposesWithDepthTestsAtSetup)
 TEST(GM20BFacadeCubic, AnExtendedRangeColourWrittenThenBlendedRendersThroughItsStandIn)
 {
     switch_ios::test::ExpectPassesInFreshProcess(standInPass);
+}
+
+TEST(GM20BFacadeCubic, RawSrgbFormatsSelectVariantsAndPlainSrgbRevertsToBase)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(rawSrgbVariants);
 }

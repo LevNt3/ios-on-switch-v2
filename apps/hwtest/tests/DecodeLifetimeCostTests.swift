@@ -23,9 +23,7 @@ struct DecodeViewLifetimeTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.memory(of: gpu.device)
         let set = DecodeVectors.set(203)
         guard !set.blocks.isEmpty else { return .fail("no 203 vectors") }
@@ -130,9 +128,7 @@ struct DecodeUploadCostTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let hdr = context.ios >= 27
         let before = GM20BFacade.memory(of: gpu.device)
         let ringsBefore = GM20BFacade.counters(of: gpu.device)["rings_outgrown"]
@@ -146,7 +142,8 @@ struct DecodeUploadCostTest: HWTest {
                 unmade.append(key)
                 return
             }
-            let views = forms.compactMap { texture.makeTextureView(pixelFormat: MTLPixelFormat(rawValue: UInt($0))!) }
+            let views = forms
+                .compactMap { texture.makeTextureView(pixelFormat: MTLPixelFormat(rawValue: UInt($0))!) }
             if views.count != forms.count { unmade.append(key + "_views") }
             let pvrtc = format >= 160 && format <= 167
             let vectors = pvrtc ? [] : DecodeVectors.set(format).bytes()

@@ -70,16 +70,61 @@ class SwitchGpuEventJob
 public:
 	// releases: one per signal (TegraGM20BJobABI.h), null when the job releases none mid-job; channel: the job's
 	int prepare(SwitchGpuEventClient &client, const TegraGM20BAbiSubmitEvents *input,
-		    const TegraGM20BAbiSignalRelease *releases = nullptr, uint32_t channel = 0);
+		    const TegraGM20BAbiSignalRelease *releases = nullptr, uint32_t channel = 0)
+	{
+		if (__builtin_expect(!input && !releases && !dirty_, 1))
+			return 0;
+		return prepareSlow(client, input, releases, channel);
+	}
+
 	int prepareKernel(const switch_gpu_event_submission *input);
-	int sequence(SwitchGpuEventChannel &channel);
-	int bind(const switch_gpu_backing_token *completion);
-	int captureDependencies(switch_gpu_backing_token *, uint32_t count);
+
+	int sequence(SwitchGpuEventChannel &channel)
+	{
+		channel_ = &channel;
+		if (__builtin_expect(!kernelPrepared_ && !waitCount_ && !signalCount_, 1))
+			return 0;
+		return sequenceSlow(channel);
+	}
+
+	int bind(const switch_gpu_backing_token *completion)
+	{
+		if (__builtin_expect(!record_ && !signalCount_ && !kernelPrepared_, 1))
+			return 0;
+		return bindSlow(completion);
+	}
+
+	int captureDependencies(switch_gpu_backing_token *tokens, uint32_t count)
+	{
+		if (__builtin_expect(!count && !capturedCount_, 1))
+			return 0;
+		return captureDependenciesSlow(tokens, count);
+	}
+
 	int inheritDependencies();
+
 	int append(switch_gpu_backing_token *dependencies, uint32_t capacity,
-		   uint32_t *count) const;
-	void commit();
-	void clear();
+		   uint32_t *count) const
+	{
+		if (__builtin_expect(!tokenCount_, 1))
+			return *count > capacity ? -28 : 0;
+		return appendSlow(dependencies, capacity, count);
+	}
+
+	void commit()
+	{
+		if (__builtin_expect(!record_ && !signalCount_, 1))
+			return;
+		commitSlow();
+	}
+
+	void clear()
+	{
+		if (__builtin_expect(dirty_, 0))
+			clearSlow();
+		else
+			channel_ = nullptr;
+	}
 
 	bool signals() const
 	{
@@ -126,7 +171,16 @@ private:
 	switch_gpu_word_wait words_[TegraGM20BMaxJobEvents] = {};
 	bool onWord_[TegraGM20BMaxJobEvents] = {};  // tokens_[i]'s wait acquires on a word instead
 	uint32_t eventCount_ = 0, signalCount_ = 0, tokenCount_ = 0, waitCount_ = 0, wordCount_ = 0;
-	bool released_ = false;
+	bool released_ = false, dirty_ = false;
+	int prepareSlow(SwitchGpuEventClient &client, const TegraGM20BAbiSubmitEvents *input,
+			const TegraGM20BAbiSignalRelease *releases, uint32_t channel);
+	int sequenceSlow(SwitchGpuEventChannel &channel);
+	int bindSlow(const switch_gpu_backing_token *completion);
+	int captureDependenciesSlow(switch_gpu_backing_token *, uint32_t count);
+	int appendSlow(switch_gpu_backing_token *dependencies, uint32_t capacity,
+		       uint32_t *count) const;
+	void commitSlow();
+	void clearSlow();
 	int release(SwitchGpuEventClient &client, uint64_t handle, uint32_t channel,
 		    uint32_t payload);
 };

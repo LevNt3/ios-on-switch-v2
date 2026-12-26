@@ -9,6 +9,7 @@ constexpr uint32_t kIOMemoryMapperNone = 0x800;
 
 #include "../SwitchAdma.h"
 #include "../SwitchSdPipeline.h"
+#include "../SwitchSdWait.h"
 
 namespace {
 constexpr uint32_t kIntErrors = 0xffff8000u;
@@ -228,5 +229,59 @@ TEST(SdPipeline, OverlapAndAdmaPaDisjointness)
     // Same physical page in both tables -> overlapping.
     ASSERT_EQ(tb.add(0x80001800ULL, 512, ok), kAdmaOk);
     EXPECT_TRUE(switchAdmaTablesOverlap(ta, tb, kSink, kSinkBytes));
+}
+
+TEST(SdPipeline, FlushPendingWaitDoesNotSpinOnBlockedLowerTierWork)
+{
+    // Reproduces the busy-spin: flushPending is active, one Tier-0 read is in flight, and Tier-1/2/3 writes, syncs,
+    // or unmaps are queued (hasPendingWork == true), while no NEW Tier-0 read has arrived since pickReadLocked ran.
+    const uint32_t seenGen = 7;
+    EXPECT_FALSE(switchSdShouldWakePipeline(SwitchSdWaitMode::kTier0Read, true, seenGen, seenGen));
+    EXPECT_FALSE(switchSdShouldWakePipeline(SwitchSdWaitMode::kHardwareOnly, true, seenGen + 1, seenGen));
+
+    // A newly submitted or promoted Tier-0 read bumps tier0ReadGen and wakes the pipeline immediately.
+    EXPECT_TRUE(switchSdShouldWakePipeline(SwitchSdWaitMode::kTier0Read, true, seenGen + 1, seenGen));
+
+    // Normal non-flush mode still wakes on any pending work.
+    EXPECT_TRUE(switchSdShouldWakePipeline(SwitchSdWaitMode::kAnyPending, true, seenGen, seenGen));
+    EXPECT_FALSE(switchSdShouldWakePipeline(SwitchSdWaitMode::kAnyPending, false, seenGen + 1, seenGen));
+
+    // FUA pending writes trigger CMD49 flush using the same Tier-0 deferral rule as explicit syncs.
+    EXPECT_FALSE(switchSdHasFlushWork(false, false, 0, 0, 4));
+    EXPECT_TRUE(switchSdHasFlushWork(false, true, 0, 0, 4));
+    EXPECT_FALSE(switchSdHasFlushWork(false, true, 2, 1, 4));
+    EXPECT_TRUE(switchSdHasFlushWork(false, true, 2, 4, 4));
+
+    // Interleaved Tier-0 reads yield the card once an async CMD49 flush passes kSwitchSdFlushReadLimitNs.
+    const uint64_t began = 100000000ULL;
+    EXPECT_TRUE(switchSdAllowFlushReads(began, began));
+    EXPECT_TRUE(switchSdAllowFlushReads(began + kSwitchSdFlushReadLimitNs - 1, began));
+    EXPECT_FALSE(switchSdAllowFlushReads(began + kSwitchSdFlushReadLimitNs, began));
+    EXPECT_FALSE(switchSdAllowFlushReads(began + 2 * kSwitchSdFlushReadLimitNs, began));
+}
+
+TEST(SdPipeline, RetractsLowerPriorityPreparedReadOnlyOnNewTier0Read)
+{
+    SwitchSdPipeline<TestSlot> pipe;
+    TestSlot s1;
+    s1.write = false;
+    s1.klass = 2;
+    s1.preparedTier0Gen = 10;
+    EXPECT_FALSE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(11));
+
+    pipe.prepared = &s1;
+    EXPECT_TRUE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(10));
+    EXPECT_TRUE(pipe.canRetractForTier0(11));
+
+    // Tier-0 reads and writes are never preempted.
+    s1.klass = 0;
+    EXPECT_FALSE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(11));
+    s1.klass = 2;
+    s1.write = true;
+    EXPECT_FALSE(pipe.preparedPreemptible());
+    EXPECT_FALSE(pipe.canRetractForTier0(11));
 }
 }  // namespace

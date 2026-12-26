@@ -2,9 +2,11 @@
 // stamps.h: a raw command buffer's GPU time from the two 16-byte semaphore releases its push writes, in nanoseconds of a
 // PTIMER that counts 32 a tick of the 19.2 MHz oscillator; and the guards that keep its last release from waiting longer than
 // the kernel's own end of the submission does.
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "bazel/testing/source_text.h"
@@ -206,6 +208,371 @@ TEST(GM20BStamps, TheEndReleaseWaitsNoLongerThanTheKernelsFence)
     ASSERT_NE(stamp, std::string::npos);
     EXPECT_LT(flush, stamp);
     EXPECT_THAT(Body(raw, "CommandBuffer *Device::begin()"), HasSubstr("emitStartStamp(p, stamps_.va, cb.stamp)"));
+}
+
+struct MockClockAnchor {
+    uint64_t units = 0;
+    uint64_t ns = 0;
+};
+
+struct MockClockAnchors {
+    uint32_t published = 0;
+    uint32_t reserved[3] = {};
+    MockClockAnchor slot[63] = {};
+
+    void publish(uint64_t units, uint64_t ns)
+    {
+        slot[published % 63u] = {units, ns};
+        __atomic_store_n(&published, published + 1u, __ATOMIC_RELEASE);
+    }
+};
+
+constexpr uint64_t ptimerUnitsForMs(uint64_t ms)
+{
+    return ms * 614'400ull;  // 19.2 MHz * 32 / 1000 = 614,400 units/ms
+}
+
+TEST(GM20BStamps, StampedUnitsValidatesBothPayloadsAndRejectsReuse)
+{
+    StampUnits units{11, 22};
+    const StampSlot valid{{9, 0, 1'000'000}, {9, 0, 1'000'000 + ptimerUnitsForMs(2)}};
+    ASSERT_TRUE(stampedUnits(valid, 9, units));
+    EXPECT_EQ(units.start, 1'000'000u);
+    EXPECT_EQ(units.end, 1'000'000u + ptimerUnitsForMs(2));
+
+    StampUnits untouched{11, 22};
+    const StampSlot startReused{{9 + kStampSlots, 0, 10}, {9, 0, 20}};
+    EXPECT_FALSE(stampedUnits(startReused, 9, untouched));
+    const StampSlot endReused{{9, 0, 10}, {9 + kStampSlots, 0, 20}};
+    EXPECT_FALSE(stampedUnits(endReused, 9, untouched));
+    const StampSlot backwards{{9, 0, 50}, {9, 0, 40}};
+    EXPECT_FALSE(stampedUnits(backwards, 9, untouched));
+    EXPECT_FALSE(stampedUnits(valid, 0, untouched));
+    EXPECT_EQ(untouched.start, 11u);
+    EXPECT_EQ(untouched.end, 22u);
+}
+
+TEST(GM20BStamps, LookupClockAnchorTracksPowerUpEpochsAndRingWrap)
+{
+    MockClockAnchors table;
+    EXPECT_FALSE(lookupClockAnchor(table, 1000).valid);
+
+    table.publish(1000, 5'000'000);
+    table.publish(9000, 20'000'000);
+    table.publish(9500, 90'000'000);
+    EXPECT_FALSE(lookupClockAnchor(table, 999).valid);
+
+    const ClockCalibration e1 = lookupClockAnchor(table, 8999);
+    ASSERT_TRUE(e1.valid);
+    EXPECT_EQ(e1.epoch, 1u);
+    EXPECT_EQ(e1.hostNs, 5'000'000u);
+
+    const ClockCalibration e2 = lookupClockAnchor(table, 9000);
+    ASSERT_TRUE(e2.valid);
+    EXPECT_EQ(e2.epoch, 2u);
+    EXPECT_EQ(e2.hostNs, 20'000'000u);
+
+    const ClockCalibration e3 = lookupClockAnchor(table, 9500 + 384);
+    ASSERT_TRUE(e3.valid);
+    EXPECT_EQ(e3.epoch, 3u);
+    uint64_t hostNs = 0;
+    ASSERT_TRUE(calibratedNanoseconds(e3, 9500 + 384, hostNs));
+    EXPECT_EQ(hostNs, 90'000'625u);
+
+    MockClockAnchors wrapped;
+    for (uint64_t n = 0; n < 200; ++n)
+        wrapped.publish(1000 * (n + 1), 7'000 * (n + 1));
+    EXPECT_EQ(lookupClockAnchor(wrapped, 1000 * 200 + 5).hostNs, 7'000u * 200);
+    EXPECT_EQ(lookupClockAnchor(wrapped, 1000 * 139).hostNs, 7'000u * 139);
+    EXPECT_FALSE(lookupClockAnchor(wrapped, 1000 * 139 - 1).valid);
+}
+
+TEST(GM20BStamps, CalibratedTimestampsIgnoreCompletionWakeupDelay)
+{
+    MockClockAnchors anchors;
+    constexpr uint64_t kAnchorUnits = 1'000'000'000ull;
+    constexpr uint64_t kAnchorNs = 10'000'000'000ull;  // 10.000 s
+    anchors.publish(kAnchorUnits, kAnchorNs);
+
+    const StampSlot slot{
+        {5, 0, kAnchorUnits + ptimerUnitsForMs(2)},  // 10.002 s
+        {5, 0, kAnchorUnits + ptimerUnitsForMs(5)},  // 10.005 s
+    };
+    StampRange range;
+    range.stamp = 5;
+    range.generation = 1;
+    ASSERT_TRUE(stampedUnits(slot, 5, range.units));
+    range.unitsValid = true;
+    ASSERT_TRUE(calibrateStampUnits(&anchors, range.units, range.startNs, range.endNs));
+    range.calibrated = true;
+
+    StampEnvelope env;
+    env.record(range);
+
+    const ResolvedCommandBufferTimes prompt = resolveCommandBufferTimes(10.000, 10.001, 10.005, env);
+    const ResolvedCommandBufferTimes delayed15ms = resolveCommandBufferTimes(10.000, 10.001, 10.020, env);
+    const ResolvedCommandBufferTimes delayed50ms = resolveCommandBufferTimes(10.000, 10.001, 10.055, env);
+
+    for (const ResolvedCommandBufferTimes &r : {prompt, delayed15ms, delayed50ms}) {
+        EXPECT_TRUE(r.stamped);
+        EXPECT_TRUE(r.calibrated);
+        expectMetalsOrder(r.times);
+        EXPECT_DOUBLE_EQ(r.times.kernelStart, 10.000);
+        EXPECT_DOUBLE_EQ(r.times.kernelEnd, 10.001);
+        EXPECT_NEAR(r.times.gpuStart, 10.002, 1e-12);
+        EXPECT_NEAR(r.times.gpuEnd, 10.005, 1e-12);
+    }
+}
+
+TEST(GM20BStamps, CalibratedTimestampsClampJitterAndKeepKernelDistinct)
+{
+    // Jitter puts gpuEnd 20 us after completed: gpuEnd clamps cleanly to completed without moving gpuStart.
+    const CommandBufferTimes lateEnd = orderedCalibratedTimes(10.000, 10.001, 10.005000, 10.002000, 10.005020);
+    expectMetalsOrder(lateEnd);
+    EXPECT_DOUBLE_EQ(lateEnd.kernelStart, 10.000);
+    EXPECT_DOUBLE_EQ(lateEnd.kernelEnd, 10.001);
+    EXPECT_DOUBLE_EQ(lateEnd.gpuStart, 10.002000);
+    EXPECT_DOUBLE_EQ(lateEnd.gpuEnd, 10.005000);
+
+    // GPU started slightly before host scheduled() recorded kernelEnd: kernelEnd yields to gpuStart, keeping
+    // kernelStart < kernelEnd and exact GPU duration.
+    const CommandBufferTimes earlyGpu = orderedCalibratedTimes(10.000, 10.001000, 10.020000, 10.000950, 10.004950);
+    expectMetalsOrder(earlyGpu);
+    EXPECT_DOUBLE_EQ(earlyGpu.kernelStart, 10.000);
+    EXPECT_DOUBLE_EQ(earlyGpu.kernelEnd, 10.000950);
+    EXPECT_LT(earlyGpu.kernelStart, earlyGpu.kernelEnd);
+    EXPECT_DOUBLE_EQ(earlyGpu.gpuStart, 10.000950);
+    EXPECT_DOUBLE_EQ(earlyGpu.gpuEnd, 10.004950);
+    EXPECT_NEAR(earlyGpu.gpuEnd - earlyGpu.gpuStart, 0.004, 1e-12);
+
+    // Jitter puts gpuStart 10 us before committed: monotonic order and GPU duration still hold.
+    const CommandBufferTimes beforeCommit =
+        orderedCalibratedTimes(10.000000, 10.001000, 10.020000, 9.999990, 10.003990);
+    expectMetalsOrder(beforeCommit);
+    EXPECT_DOUBLE_EQ(beforeCommit.kernelStart, 9.999990);
+    EXPECT_DOUBLE_EQ(beforeCommit.gpuStart, 9.999990);
+    EXPECT_NEAR(beforeCommit.gpuEnd - beforeCommit.gpuStart, 0.004, 1e-12);
+
+    // Implausible calibration (different clock epoch) falls back cleanly to duration-only stamped fallback.
+    StampEnvelope mismatched;
+    mismatched.record({3, 1, {1000, 1000 + ptimerUnitsForMs(4)}, 1'000'000'000ull, 1'004'000'000ull, true, true});
+    const ResolvedCommandBufferTimes fallback = resolveCommandBufferTimes(500.000, 500.001, 500.010, mismatched);
+    EXPECT_TRUE(fallback.stamped);
+    EXPECT_FALSE(fallback.calibrated);
+    expectMetalsOrder(fallback.times);
+    EXPECT_DOUBLE_EQ(fallback.times.gpuEnd, 500.010);
+    EXPECT_NEAR(fallback.times.gpuEnd - fallback.times.gpuStart, 0.004, 1e-12);
+}
+
+TEST(GM20BStamps, MultiRangeAndEventGatedCommandBufferEnvelopes)
+{
+    MockClockAnchors anchors;
+    constexpr uint64_t kAnchor1Units = 5'000'000'000ull;
+    constexpr uint64_t kAnchor1Ns = 20'000'000'000ull;  // 20.000 s
+    anchors.publish(kAnchor1Units, kAnchor1Ns);
+
+    auto makeRange = [&](uint32_t stamp, uint64_t gen, uint64_t startUnits, uint64_t endUnits) {
+        StampRange r;
+        r.stamp = stamp;
+        r.generation = gen;
+        r.units = {startUnits, endUnits};
+        r.unitsValid = true;
+        r.calibrated = calibrateStampUnits(&anchors, r.units, r.startNs, r.endNs);
+        return r;
+    };
+
+    // Multi-range with an 8 ms inter-range gap and 15 ms completion wakeup delay.
+    StampEnvelope multi;
+    multi.record(makeRange(10, 1, kAnchor1Units + ptimerUnitsForMs(2), kAnchor1Units + ptimerUnitsForMs(4)));
+    multi.record(StampRange{});  // push-less MTLEvent segment (stamp == 0) is ignored
+    multi.record(makeRange(11, 1, kAnchor1Units + ptimerUnitsForMs(12), kAnchor1Units + ptimerUnitsForMs(15)));
+    EXPECT_EQ(multi.rangeCount, 2u);
+    EXPECT_EQ(multi.lastStamp, 11u);
+    const ResolvedCommandBufferTimes multiRes = resolveCommandBufferTimes(20.000, 20.001, 20.030, multi);
+    EXPECT_TRUE(multiRes.stamped);
+    EXPECT_TRUE(multiRes.calibrated);
+    expectMetalsOrder(multiRes.times);
+    EXPECT_DOUBLE_EQ(multiRes.times.kernelStart, 20.000);
+    EXPECT_DOUBLE_EQ(multiRes.times.kernelEnd, 20.001);
+    EXPECT_NEAR(multiRes.times.gpuStart, 20.002, 1e-12);
+    EXPECT_NEAR(multiRes.times.gpuEnd, 20.015, 1e-12);
+
+    // Event-gated single raw range: [WaitEvent(stamp=0), RawRange(stamp=12), SignalEvent(stamp=0)].
+    StampEnvelope eventGated;
+    eventGated.record(StampRange{});
+    eventGated.record(makeRange(12, 1, kAnchor1Units + ptimerUnitsForMs(6), kAnchor1Units + ptimerUnitsForMs(9)));
+    eventGated.record(StampRange{});
+    EXPECT_EQ(eventGated.rangeCount, 1u);
+    const ResolvedCommandBufferTimes gatedRes = resolveCommandBufferTimes(20.000, 20.005, 20.025, eventGated);
+    EXPECT_TRUE(gatedRes.stamped);
+    EXPECT_TRUE(gatedRes.calibrated);
+    expectMetalsOrder(gatedRes.times);
+    EXPECT_NEAR(gatedRes.times.gpuStart, 20.006, 1e-12);
+    EXPECT_NEAR(gatedRes.times.gpuEnd, 20.009, 1e-12);
+
+    // Event-only command buffer (no raw GPU ranges) falls back to the host window.
+    StampEnvelope eventOnly;
+    eventOnly.record(StampRange{});
+    const ResolvedCommandBufferTimes eventOnlyRes = resolveCommandBufferTimes(20.000, 20.001, 20.010, eventOnly);
+    EXPECT_FALSE(eventOnlyRes.stamped);
+    EXPECT_FALSE(eventOnlyRes.calibrated);
+    expectMetalsOrder(eventOnlyRes.times);
+    EXPECT_DOUBLE_EQ(eventOnlyRes.times.gpuStart, 20.001);
+    EXPECT_DOUBLE_EQ(eventOnlyRes.times.gpuEnd, 20.010);
+
+    // Multi-range spanning a GPU power-up / clock epoch boundary.
+    StampEnvelope acrossPower;
+    acrossPower.record(makeRange(20, 1, kAnchor1Units + ptimerUnitsForMs(2), kAnchor1Units + ptimerUnitsForMs(4)));
+    constexpr uint64_t kAnchor2Units = kAnchor1Units + ptimerUnitsForMs(500);
+    constexpr uint64_t kAnchor2Ns = 20'025'000'000ull;  // 20.025 s (reseeded past sleep)
+    anchors.publish(kAnchor2Units, kAnchor2Ns);
+    acrossPower.record(makeRange(21, 2, kAnchor2Units + ptimerUnitsForMs(1), kAnchor2Units + ptimerUnitsForMs(3)));
+    const ResolvedCommandBufferTimes powerRes = resolveCommandBufferTimes(20.000, 20.001, 20.045, acrossPower);
+    EXPECT_TRUE(powerRes.stamped);
+    EXPECT_TRUE(powerRes.calibrated);
+    expectMetalsOrder(powerRes.times);
+    EXPECT_NEAR(powerRes.times.gpuStart, 20.002, 1e-12);
+    EXPECT_NEAR(powerRes.times.gpuEnd, 20.028, 1e-12);
+}
+
+TEST(GM20BStamps, EnvelopeCapturesBeforeSlotReuseAndRejectsLostOrCrossGenerationFallback)
+{
+    MockClockAnchors anchors;
+    constexpr uint64_t kAnchorUnits = 1'000'000ull;
+    constexpr uint64_t kAnchorNs = 5'000'000'000ull;  // 5.000 s
+    anchors.publish(kAnchorUnits, kAnchorNs);
+
+    // Range 0 retired and captured before 128+ later command buffers overwrite its slot.
+    alignas(StampSlot) uint8_t page[0x1000] = {};
+    auto writeSlot = [&](uint32_t stamp, uint64_t startU, uint64_t endU) {
+        auto *slot = reinterpret_cast<StampSlot *>(page + stampOffset(stamp));
+        *slot = {{stamp, 0, startU}, {stamp, 0, endU}};
+    };
+    auto readRange = [&](uint32_t stamp, uint64_t gen, bool useAnchors) {
+        StampRange r;
+        r.stamp = stamp;
+        r.generation = gen;
+        const auto *slot = reinterpret_cast<const volatile StampSlot *>(page + stampOffset(stamp));
+        if (stampedUnits(*slot, stamp, r.units)) {
+            r.unitsValid = true;
+            if (useAnchors)
+                r.calibrated = calibrateStampUnits(&anchors, r.units, r.startNs, r.endNs);
+        }
+        return r;
+    };
+
+    writeSlot(7, kAnchorUnits + ptimerUnitsForMs(1), kAnchorUnits + ptimerUnitsForMs(3));
+    StampEnvelope eager;
+    eager.record(readRange(7, 1, true));
+    // Overwrite slot 7 with a later command buffer before range 1 runs.
+    writeSlot(7 + kStampSlots, kAnchorUnits + ptimerUnitsForMs(50), kAnchorUnits + ptimerUnitsForMs(55));
+    writeSlot(8, kAnchorUnits + ptimerUnitsForMs(10), kAnchorUnits + ptimerUnitsForMs(14));
+    eager.record(readRange(8, 1, true));
+    const ResolvedCommandBufferTimes eagerRes = resolveCommandBufferTimes(5.000, 5.0005, 5.030, eager);
+    EXPECT_TRUE(eagerRes.calibrated);
+    EXPECT_NEAR(eagerRes.times.gpuStart, 5.001, 1e-12);
+    EXPECT_NEAR(eagerRes.times.gpuEnd, 5.014, 1e-12);
+
+    // First range slot lost before read -> envelope rejects partial start and falls back to host window.
+    StampEnvelope firstLost;
+    firstLost.record(readRange(7, 1, true));  // slot 7 currently holds 7 + kStampSlots
+    firstLost.record(readRange(8, 1, true));
+    const ResolvedCommandBufferTimes firstLostRes = resolveCommandBufferTimes(5.000, 5.001, 5.030, firstLost);
+    EXPECT_FALSE(firstLostRes.stamped);
+    EXPECT_DOUBLE_EQ(firstLostRes.times.gpuStart, 5.001);
+    EXPECT_DOUBLE_EQ(firstLostRes.times.gpuEnd, 5.030);
+
+    // Last range slot lost before read -> envelope rejects truncated end and falls back to host window.
+    writeSlot(9, kAnchorUnits + ptimerUnitsForMs(1), kAnchorUnits + ptimerUnitsForMs(3));
+    writeSlot(10 + kStampSlots, kAnchorUnits + ptimerUnitsForMs(20), kAnchorUnits + ptimerUnitsForMs(22));
+    StampEnvelope lastLost;
+    lastLost.record(readRange(9, 1, true));
+    lastLost.record(readRange(10, 1, true));
+    const ResolvedCommandBufferTimes lastLostRes = resolveCommandBufferTimes(5.000, 5.001, 5.030, lastLost);
+    EXPECT_FALSE(lastLostRes.stamped);
+    EXPECT_DOUBLE_EQ(lastLostRes.times.gpuStart, 5.001);
+    EXPECT_DOUBLE_EQ(lastLostRes.times.gpuEnd, 5.030);
+
+    // Uncalibrated multi-range: same generation uses duration fallback; different generations reject raw subtraction.
+    writeSlot(11, kAnchorUnits + ptimerUnitsForMs(1), kAnchorUnits + ptimerUnitsForMs(3));
+    writeSlot(12, kAnchorUnits + ptimerUnitsForMs(6), kAnchorUnits + ptimerUnitsForMs(9));
+    StampEnvelope sameGenUncal;
+    sameGenUncal.record(readRange(11, 4, false));
+    sameGenUncal.record(readRange(12, 4, false));
+    const ResolvedCommandBufferTimes sameGenRes = resolveCommandBufferTimes(5.000, 5.0005, 5.020, sameGenUncal);
+    EXPECT_TRUE(sameGenRes.stamped);
+    EXPECT_FALSE(sameGenRes.calibrated);
+    EXPECT_NEAR(sameGenRes.times.gpuEnd - sameGenRes.times.gpuStart, 0.008, 1e-12);
+
+    StampEnvelope crossGenUncal;
+    crossGenUncal.record(readRange(11, 4, false));
+    crossGenUncal.record(readRange(12, 5, false));
+    const ResolvedCommandBufferTimes crossGenRes = resolveCommandBufferTimes(5.000, 5.0005, 5.020, crossGenUncal);
+    EXPECT_FALSE(crossGenRes.stamped);
+    EXPECT_FALSE(crossGenRes.calibrated);
+}
+
+TEST(GM20BStamps, CompletionPublicationMakesTimestampsVisibleBeforeStatus)
+{
+    enum Status : uint32_t {
+        kCommitted = 2,
+        kCompleted = 4,
+        kError = 5,
+    };
+
+    constexpr int kRounds = 2000;
+
+    struct Shared {
+        std::atomic<double> kernelStart{0.0};
+        std::atomic<double> kernelEnd{0.0};
+        std::atomic<double> gpuStart{0.0};
+        std::atomic<double> gpuEnd{0.0};
+        std::atomic<Status> status{kCommitted};
+        std::atomic<int> round{0};
+        std::atomic<int> ack{0};
+    } shared;
+
+    std::thread observer([&] {
+        for (int r = 1; r <= kRounds; ++r) {
+            while (shared.round.load(std::memory_order_acquire) < r) {
+            }
+            Status s = kCommitted;
+            while ((s = shared.status.load(std::memory_order_acquire)) == kCommitted) {
+            }
+            const Status expected = (r % 5 == 0) ? kError : kCompleted;
+            EXPECT_EQ(s, expected);
+            const double ks = shared.kernelStart.load(std::memory_order_relaxed);
+            const double ke = shared.kernelEnd.load(std::memory_order_relaxed);
+            const double gs = shared.gpuStart.load(std::memory_order_relaxed);
+            const double ge = shared.gpuEnd.load(std::memory_order_relaxed);
+            const double base = double(r);
+            EXPECT_DOUBLE_EQ(ks, base + 0.001);
+            EXPECT_DOUBLE_EQ(ke, base + 0.002);
+            EXPECT_DOUBLE_EQ(gs, base + 0.003);
+            EXPECT_DOUBLE_EQ(ge, base + 0.007);
+            EXPECT_LE(ks, ke);
+            EXPECT_LE(ke, gs);
+            EXPECT_LE(gs, ge);
+            shared.ack.store(r, std::memory_order_release);
+        }
+    });
+
+    for (int r = 1; r <= kRounds; ++r) {
+        shared.kernelStart.store(0.0, std::memory_order_relaxed);
+        shared.kernelEnd.store(0.0, std::memory_order_relaxed);
+        shared.gpuStart.store(0.0, std::memory_order_relaxed);
+        shared.gpuEnd.store(0.0, std::memory_order_relaxed);
+        shared.status.store(kCommitted, std::memory_order_release);
+        shared.round.store(r, std::memory_order_release);
+
+        const double base = double(r);
+        const CommandBufferTimes times{base + 0.001, base + 0.002, base + 0.003, base + 0.007};
+        publishCommandBufferCompletion(shared.kernelStart, shared.kernelEnd, shared.gpuStart, shared.gpuEnd,
+                                       shared.status, times, (r % 5 == 0) ? kError : kCompleted);
+        while (shared.ack.load(std::memory_order_acquire) < r) {
+        }
+    }
+    observer.join();
 }
 
 }  // namespace

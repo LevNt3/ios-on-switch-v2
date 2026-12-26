@@ -419,6 +419,11 @@ static void scanService(io_service_t service, dispatch_group_t group, int64_t se
     pad->device = device;
     pad->lock = OS_UNFAIR_LOCK_INIT;
     pad->arrived = dispatch_semaphore_create(0);
+    if (!pad->arrived) {
+        CFRelease(device);
+        free(pad);
+        return;
+    }
     if (group)
         dispatch_group_enter(group);
     // Let JoyConHIDServicePlugin finish its own set-up (it sets report mode 0x30 when it activates) before taking over.
@@ -427,19 +432,25 @@ static void scanService(io_service_t service, dispatch_group_t group, int64_t se
         if (opened != kIOReturnSuccess) {
             os_log_error(logger, "joyconnfc: %{public}s: IOHIDDeviceOpen: %#x", pad->name, opened);
         } else {
-            IOHIDDeviceRegisterInputReportCallback(device, pad->buffer, sizeof(pad->buffer), inputReport, pad);
-            IOHIDDeviceSetDispatchQueue(device, hidQueue);
             dispatch_semaphore_t cancelled = dispatch_semaphore_create(0);
-            IOHIDDeviceSetCancelHandler(device, ^{
-                dispatch_semaphore_signal(cancelled);
-            });
-            IOHIDDeviceActivate(device);
-            scan(pad);
-            IOHIDDeviceCancel(device);
-            dispatch_semaphore_wait(cancelled, DISPATCH_TIME_FOREVER);
-            IOHIDDeviceClose(device, 0);
+            if (!cancelled) {
+                IOHIDDeviceClose(device, 0);
+            } else {
+                IOHIDDeviceRegisterInputReportCallback(device, pad->buffer, sizeof(pad->buffer), inputReport, pad);
+                IOHIDDeviceSetDispatchQueue(device, hidQueue);
+                IOHIDDeviceSetCancelHandler(device, ^{
+                    dispatch_semaphore_signal(cancelled);
+                });
+                IOHIDDeviceActivate(device);
+                scan(pad);
+                IOHIDDeviceCancel(device);
+                dispatch_semaphore_wait(cancelled, DISPATCH_TIME_FOREVER);
+                dispatch_release(cancelled);
+                IOHIDDeviceClose(device, 0);
+            }
         }
         CFRelease(device);
+        dispatch_release(pad->arrived);
         free(pad);
         if (group)
             dispatch_group_leave(group);
@@ -461,10 +472,17 @@ static CFMutableDictionaryRef matching(int32_t product)
     int32_t vendor = kNintendo;
     CFNumberRef v = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &vendor);
     CFNumberRef p = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &product);
-    CFDictionarySetValue(dict, CFSTR("VendorID"), v);
-    CFDictionarySetValue(dict, CFSTR("ProductID"), p);
-    CFRelease(v);
-    CFRelease(p);
+    if (dict && v && p) {
+        CFDictionarySetValue(dict, CFSTR("VendorID"), v);
+        CFDictionarySetValue(dict, CFSTR("ProductID"), p);
+    } else if (dict) {
+        CFRelease(dict);
+        dict = NULL;
+    }
+    if (v)
+        CFRelease(v);
+    if (p)
+        CFRelease(p);
     return dict;
 }
 
@@ -476,9 +494,14 @@ int main(int argc, char **argv)
     static const int32_t products[] = {kJoyConR, kProController};
     if (argc > 1 && !strcmp(argv[1], "--once")) {
         dispatch_group_t group = dispatch_group_create();
+        if (!group)
+            return 1;
         for (unsigned i = 0; i < sizeof(products) / sizeof(products[0]); ++i) {
+            CFMutableDictionaryRef match = matching(products[i]);
+            if (!match)
+                continue;
             io_iterator_t iterator = IO_OBJECT_NULL;
-            if (IOServiceGetMatchingServices(kIOMainPortDefault, matching(products[i]), &iterator) != KERN_SUCCESS)
+            if (IOServiceGetMatchingServices(kIOMainPortDefault, match, &iterator) != KERN_SUCCESS)
                 continue;
             io_service_t service;
             while ((service = IOIteratorNext(iterator))) {
@@ -488,6 +511,7 @@ int main(int argc, char **argv)
             IOObjectRelease(iterator);
         }
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        dispatch_release(group);
         return 0;
     }
     // launchd started this job for the SwitchJoyConNFC match: take the stream's events so it does not hold them for us
@@ -499,11 +523,16 @@ int main(int argc, char **argv)
             (void)event;
         });
     IONotificationPortRef port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!port)
+        return 1;
     IONotificationPortSetDispatchQueue(port, scanQueue);
     for (unsigned i = 0; i < sizeof(products) / sizeof(products[0]); ++i) {
+        CFMutableDictionaryRef match = matching(products[i]);
+        if (!match)
+            return 1;
         io_iterator_t iterator = IO_OBJECT_NULL;
-        const kern_return_t kr = IOServiceAddMatchingNotification(port, kIOFirstMatchNotification,
-                                                                  matching(products[i]), appeared, NULL, &iterator);
+        const kern_return_t kr =
+            IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, match, appeared, NULL, &iterator);
         if (kr != KERN_SUCCESS) {
             os_log_error(logger, "joyconnfc: IOServiceAddMatchingNotification: %#x", kr);
             return 1;

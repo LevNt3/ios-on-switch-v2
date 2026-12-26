@@ -201,10 +201,15 @@ struct SwitchTargetDeviceArchVersion {
     return NO;
 }
 
-// Unified memory: all of it shared, none dedicated (Core Image sizes its caches from these)
+// Unified memory: all of it shared, none dedicated (Core Image sizes its caches from these; clamped on iOS to the
+// process working-set budget so jetsam-constrained daemons like iconservicesagent do not size caches to total RAM)
 - (uint64_t)sharedMemorySize
 {
+#if TARGET_OS_IPHONE
+    return [(id<MTLDevice>)self recommendedMaxWorkingSetSize];
+#else
     return NSProcessInfo.processInfo.physicalMemory;
+#endif
 }
 
 - (uint64_t)dedicatedMemorySize

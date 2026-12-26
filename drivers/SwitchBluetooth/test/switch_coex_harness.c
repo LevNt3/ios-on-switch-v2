@@ -19,9 +19,24 @@ unsigned coex_command(uint16_t opcode, const uint8_t *params, uint32_t length)
     return switch_coex_bt_command(&state, opcode, params, length);
 }
 
+int coex_le_scan_should_clamp(int awdl_active, uint32_t infra_freq_mhz)
+{
+    return switch_coex_le_scan_should_clamp(awdl_active != 0, infra_freq_mhz) ? 1 : 0;
+}
+
+unsigned coex_le_scan_clamp_mode(int awdl_active, uint32_t infra_freq_mhz)
+{
+    return switch_coex_le_scan_clamp_mode(awdl_active != 0, infra_freq_mhz);
+}
+
 int coex_le_scan_shape(int awdl_active, uint16_t opcode, uint8_t *params, uint32_t length)
 {
     return switch_coex_le_scan_shape(awdl_active != 0, opcode, params, length) ? 1 : 0;
+}
+
+int coex_le_scan_shape_mode(unsigned mode, uint16_t opcode, uint8_t *params, uint32_t length)
+{
+    return switch_coex_le_scan_shape_mode(mode, opcode, params, length) ? 1 : 0;
 }
 
 int coex_describe(char *out, size_t size)
@@ -108,6 +123,11 @@ unsigned coex_pm(int bt_power, int sleep_return_set)
     return swlan_coex_pm(bt_power != 0, sleep_return_set != 0);
 }
 
+unsigned station_pm(int bt_power, int host_ps_enabled, int sleep_return_set)
+{
+    return swlan_station_pm(bt_power != 0, host_ps_enabled != 0, sleep_return_set != 0);
+}
+
 int btc_status_describe(const uint8_t *buffer, size_t length, char *out, size_t size)
 {
     struct swlan_btc_status s;
@@ -131,12 +151,12 @@ int btc_profile_static(uint8_t *profile, size_t length)
     return swlan_btc_profile_static(profile, length);
 }
 
-int btc_profile_for(const uint8_t *nvram, size_t length, unsigned links, uint8_t *out)
+int btc_profile_for(const uint8_t *nvram, size_t length, unsigned links, uint32_t freq_mhz, uint8_t *out)
 {
-    return swlan_btc_profile_for(nvram, length, links, out);
+    return swlan_btc_profile_for(nvram, length, links, freq_mhz, out);
 }
 
-unsigned coex_mode(unsigned links, unsigned idle_mode)
+unsigned coex_mode(unsigned links, uint32_t freq_mhz, unsigned idle_mode)
 {
-    return swlan_coex_mode(links, idle_mode);
+    return swlan_coex_mode(links, freq_mhz, idle_mode);
 }

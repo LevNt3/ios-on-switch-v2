@@ -21,31 +21,21 @@ struct ResolveOneSampleSwapTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for d in Self.destinations {
-            do {
-                let bytes = try await Self.resolved(gpu, into: d.format)
-                let off = Self.texelsOff(bytes, order: d.order)
-                metrics.set(d.key + "_off", off)
-                metrics.set(
-                    d.key + "_texel", bytes.pixel(5, 3, width: Self.side).map(String.init).joined(separator: "/")
-                )
-                checks.append(("\(d.key): every texel the source's codes in its byte order", off == 0))
-            } catch {
-                checks.append(("\(d.key): \(error)", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for d in Self.destinations {
+                do {
+                    let bytes = try await Self.resolved(gpu, into: d.format)
+                    let off = Self.texelsOff(bytes, order: d.order)
+                    metrics.set(d.key + "_off", off)
+                    metrics.set(
+                        d.key + "_texel", bytes.pixel(5, 3, width: Self.side).map(String.init).joined(separator: "/")
+                    )
+                    checks.append(("\(d.key): every texel the source's codes in its byte order", off == 0))
+                } catch {
+                    checks.append(("\(d.key): \(error)", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func codes(_ x: Int, _ y: Int) -> [Int] {
@@ -62,18 +52,15 @@ struct ResolveOneSampleSwapTest: HWTest {
         let destination = try gpu.texture(format, n, n)
         var width = UInt32(n)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = source
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            pass.colorAttachments[0].resolveTexture = destination
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                source,
+                store: .multisampleResolve,
+                resolve: destination
+            ))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentBuffer(values, offset: 0, index: 0)
             encoder.setFragmentBytes(&width, length: 4, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         return try await gpu.read(destination, bytesPerPixel: 4)

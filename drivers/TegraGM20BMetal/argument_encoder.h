@@ -104,20 +104,24 @@ public:
         return cpu_ + start_ + offset;
     }
 
-    ArgumentRefusal write(uint64_t word, uint64_t index, ArgumentKind kind)
+    ArgumentRefusal write(uint64_t word, uint64_t index, ArgumentKind kind, uint64_t *writtenOffset = nullptr)
     {
         ArgumentRefusal why;
-        if (uint8_t *to = at(index, kind, why))
+        if (uint8_t *to = at(index, kind, why)) {
             memcpy(to, &word, sizeof word);
+            if (writtenOffset)
+                *writtenOffset = uint64_t(to - cpu_);
+        }
         return why;
     }
 
     // A buffer of `length` bytes at `gpuAddress` (0: none) bound at `offset`
-    ArgumentRefusal writeBuffer(uint64_t gpuAddress, uint64_t length, uint64_t offset, uint64_t index)
+    ArgumentRefusal writeBuffer(uint64_t gpuAddress, uint64_t length, uint64_t offset, uint64_t index,
+                                uint64_t *writtenOffset = nullptr)
     {
         if (gpuAddress && offset >= length)
             return ArgumentRefusal::OffsetPastEnd;
-        return write(gpuAddress ? gpuAddress + offset : 0, index, ArgumentKind::Buffer);
+        return write(gpuAddress ? gpuAddress + offset : 0, index, ArgumentKind::Buffer, writtenOffset);
     }
 
     // Whether every index of [first, first + count) takes an argument of `kind`: a range call writes all or nothing
@@ -130,13 +134,15 @@ public:
         return why;
     }
 
-    uint8_t *constantData(uint64_t index, ArgumentRefusal &why) const
+    uint8_t *constantData(uint64_t index, ArgumentRefusal &why, uint64_t *writtenOffset = nullptr) const
     {
         why = cpu_ ? ArgumentRefusal::None : ArgumentRefusal::NoBuffer;
         if (!cpu_)
             return nullptr;
         ArgumentPlace place;
         const uint64_t offset = index <= UINT32_MAX && layout_.place(uint32_t(index), place) ? place.offset : 0;
+        if (writtenOffset)
+            *writtenOffset = start_ + offset;
         return cpu_ + start_ + offset;
     }
 

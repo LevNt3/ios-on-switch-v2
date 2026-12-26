@@ -2,7 +2,17 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
-load(":defs.bzl", "switch_wlan_a3_payload", "switch_wlan_a3_test_image")
+load(
+    ":defs.bzl",
+    "A3_FIRMWARE",
+    "A3_TEST_COPTS",
+    "switch_wlan_a3_control_cpu_test",
+    "switch_wlan_a3_cpu_test",
+    "switch_wlan_a3_link_image",
+    "switch_wlan_a3_lto_cpu_test",
+    "switch_wlan_a3_payload_pair",
+    "switch_wlan_a3_test_image",
+)
 
 package(default_visibility = ["//visibility:public"])
 
@@ -10,21 +20,26 @@ lint_files()
 
 exports_files([
     "abi.h",
+    "awdl_fullmac_wire.h",
     "beacon.h",
     "diagnostic.h",
+    "en0_offload_wire.h",
     "fault.h",
     "image.h",
+    "sec_wire.h",
     "wire.h",
 ])
 
 py_binary(
     name = "payload_header",
     srcs = ["payload_header.py"],
+    deps = ["//kits/SwitchElfPayload:elf_payload"],
 )
 
 py_library(
     name = "payload_header_lib",
     srcs = ["payload_header.py"],
+    deps = ["//kits/SwitchElfPayload:elf_payload"],
 )
 
 _PAYLOAD_SRCS = [
@@ -40,64 +55,88 @@ _PAYLOAD_SRCS = [
     "rx_symbols.S",
     "timer.c",
     "timer_symbols.S",
+    "util.c",
 ]
 
 _PAYLOAD_HDRS = [
     "abi.h",
     "ack.h",
+    "beacon.h",
     "clock.h",
     "control.h",
-    "beacon.h",
     "diagnostic.h",
     "fault.h",
     "rom.h",
     "rx.h",
     "rx_status.h",
     "timer.h",
+    "util.h",
     "wire.h",
 ]
 
-switch_wlan_a3_payload(
+switch_wlan_a3_payload_pair(
     name = "bootstrap",
     srcs = _PAYLOAD_SRCS,
     hdrs = _PAYLOAD_HDRS,
-    development = True,
-    header = "payload.h",
-    link_script = "bootstrap.ld",
-)
-
-switch_wlan_a3_payload(
-    name = "bootstrap_release",
-    srcs = _PAYLOAD_SRCS,
-    hdrs = _PAYLOAD_HDRS,
-    header = "payload_release.h",
+    header_base = "payload",
     link_script = "bootstrap.ld",
 )
 
 _CANDIDATE_SRCS = [
+    "awdl_fullmac.c",
+    "awdl_fullmac_frame.c",
     "beacon.c",
     "candidate_control.c",
     "channel.c",
     "channel_gate.S",
     "channel_symbols.S",
+    "crypto_rom.c",
+    "crypto_symbols.S",
     "diagnostic.c",
+    "en0_offload.c",
+    "en0_offload_hooks.S",
+    "en0_offload_symbols.S",
     "excursion.c",
     "excursion_symbols.S",
-    "pm_status.S",
+    "mfp.c",
+    "mfp_symbols.S",
+    "p256.c",
     "pm.S",
+    "pm_status.S",
     "pm_symbols.S",
+    "reclaim.c",
+    "reclaim_symbols.S",
     "rom_candidate.c",
+    "sae.c",
     "scheduler.c",
+    "security.c",
+    "security_symbols.S",
+    "supplicant.c",
     "tx.S",
     "tx.c",
-    "tx_timing.c",
     "tx_symbols.S",
+    "tx_timing.c",
+    "util_symbols.S",
+    "wowl.c",
 ]
 
 _CANDIDATE_HDRS = [
+    "awdl_fullmac.h",
+    "awdl_fullmac_internal.h",
+    "awdl_fullmac_wire.h",
     "channel.h",
+    "crypto_rom.h",
+    "en0_offload.h",
+    "en0_offload_wire.h",
     "excursion.h",
+    "mfp.h",
+    "p256.h",
+    "reclaim.h",
+    "sae.h",
     "scheduler.h",
+    "sec_wire.h",
+    "security.h",
+    "supplicant.h",
     "tx.h",
     "tx_timing.h",
 ]
@@ -110,124 +149,54 @@ _CANDIDATE_ROOTS = [
     "switch_a3_pm_set_entry",
     "switch_a3_tx_entry",
     "switch_a3_tx_radio_status",
+    "switch_a3_early_attach",
+    "switch_a3_auth_tx_hook",
+    "switch_a3_eapol_rx_hook",
+    "switch_a3_rsn_build_hook",
+    "switch_a3_rsn_calc_hook",
+    "switch_a3_rsn_parse_hook",
+    "switch_a3_chanim_close_guard",
+    "switch_a3_en0_pktfetch_hook",
+    "switch_a3_en0_rx_hook",
 ]
 
-_CANDIDATE_BASE = [source for source in _PAYLOAD_SRCS if source not in [
+_CANDIDATE_BASE = [source for source in _PAYLOAD_SRCS if source not in (
     "control.c",
     "rom.c",
-]]
+    "util.c",
+)]
 
-switch_wlan_a3_payload(
+switch_wlan_a3_payload_pair(
     name = "candidate",
     srcs = _CANDIDATE_BASE + _CANDIDATE_SRCS,
     hdrs = _PAYLOAD_HDRS + _CANDIDATE_HDRS,
     candidate = True,
-    development = True,
-    header = "payload_candidate.h",
+    header_base = "payload_candidate",
     link_script = "candidate.ld",
     lto = True,
     retain_symbols = _CANDIDATE_ROOTS,
 )
-
-switch_wlan_a3_payload(
-    name = "candidate_release",
-    srcs = _CANDIDATE_BASE + _CANDIDATE_SRCS,
-    hdrs = _PAYLOAD_HDRS + _CANDIDATE_HDRS,
-    candidate = True,
-    header = "payload_candidate_release.h",
-    link_script = "candidate.ld",
-    lto = True,
-    retain_symbols = _CANDIDATE_ROOTS,
-)
-
-# The payloads' ELFs and flat binaries (bootstrap_elf, bootstrap_binary, candidate_elf, candidate_binary), development
-# and release, as their tests read them.
-[
-    filegroup(
-        name = "%s_%s" % (payload, group),
-        srcs = [
-            ":" + payload,
-            ":%s_release" % payload,
-        ],
-        output_group = group,
-    )
-    for payload in [
-        "bootstrap",
-        "candidate",
-    ]
-    for group in [
-        "elf",
-        "binary",
-    ]
-]
 
 # The CPU tests' images. Each is one gcc compile and link, and srcs order is the link order.
 _TEST_HDRS = glob(["*.h"])
 
-_TEST_COPTS = [
-    "-mcpu=cortex-r4",
-    "-mthumb",
-    "-mno-unaligned-access",
-    "-Os",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-ffreestanding",
-    "-fno-builtin",
-    "-nostdlib",
-]
-
-# The native-symbol checks link at the island's address without running, for objdump.
-_LINK_COPTS = [
-    "-mcpu=cortex-r4",
-    "-mthumb",
-    "-mno-unaligned-access",
-    "-Os",
-    "-ffreestanding",
-    "-fno-builtin",
-    "-nostdlib",
-]
-
-_ASM_LINK_COPTS = [
-    "-mcpu=cortex-r4",
-    "-mthumb",
-    "-nostdlib",
-]
-
-_FIRMWARE = "//drivers/SwitchWLAN:firmware/brcm/brcmfmac4356A3-pcie.bin"
-
-_LTO = {
-    "": [],
-    "_lto": ["-flto"],
-}
-
 switch_wlan_a3_test_image(
     name = "bootstrap_harness",
     srcs = ["bootstrap_test_harness.S"],
-    copts = [
-        "-mcpu=cortex-r4",
-        "-mno-unaligned-access",
+    copts = A3_TEST_COPTS + [
         "-DDEVELOPMENT=1",
-        "-mthumb",
         "-mfloat-abi=soft",
-        "-Os",
-        "-ffreestanding",
-        "-fno-builtin",
         "-ffunction-sections",
         "-fdata-sections",
         "-fno-stack-protector",
         "-fno-unwind-tables",
         "-fno-asynchronous-unwind-tables",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-nostdlib",
         "-Wl,--build-id=none,--gc-sections,--no-warn-rwx-segments",
         "-Wl,-Ttext=0x10000,--entry=switch_test_start",
     ],
 )
 
-py_test(
+switch_wlan_a3_cpu_test(
     name = "bootstrap_cpu_test",
     srcs = ["bootstrap_cpu_test.py"],
     data = [
@@ -235,12 +204,7 @@ py_test(
         ":bootstrap_elf",
         ":bootstrap_harness",
     ],
-    tags = ["no-sandbox"],
-    deps = [
-        ":payload_header_lib",
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
-    ],
+    deps = [":payload_header_lib"],
 )
 
 py_test(
@@ -253,16 +217,17 @@ py_test(
     deps = [":payload_header_lib"],
 )
 
-switch_wlan_a3_test_image(
+switch_wlan_a3_link_image(
     name = "rx_link",
     srcs = [
         "rx.c",
         "clock.c",
+        "util.c",
         "rx.S",
         "rx_symbols.S",
     ],
     hdrs = _TEST_HDRS,
-    copts = _LINK_COPTS + ["-Wl,-Ttext=0x20e900,--entry=switch_a3_rx_entry,--build-id=none"],
+    entry = "switch_a3_rx_entry",
 )
 
 switch_wlan_a3_test_image(
@@ -270,28 +235,28 @@ switch_wlan_a3_test_image(
     srcs = [
         "rx.c",
         "clock.c",
+        "util.c",
         "rx.S",
         "rx_test.c",
         "rx_test_start.S",
     ],
     hdrs = _TEST_HDRS + ["//drivers/SwitchWLAN/awdl/test:switch_apple_frames.h"],
-    copts = _TEST_COPTS + [
+    copts = A3_TEST_COPTS + [
         "-std=c11",
+        "-DSWITCH_A3_FULLMAC_AWDL=1",
         "-Wl,-Ttext=0x10000,--entry=switch_rx_test_start,--build-id=none",
     ],
 )
 
-switch_wlan_a3_test_image(
+switch_wlan_a3_link_image(
     name = "ack_link",
     srcs = [
         "ack.c",
         "ack_symbols.S",
     ],
     hdrs = _TEST_HDRS,
-    copts = _LINK_COPTS + [
-        "-mfloat-abi=soft",
-        "-Wl,-Ttext=0x20e900,--entry=switch_a3_ack_prepare,--build-id=none",
-    ],
+    entry = "switch_a3_ack_prepare",
+    extra_copts = ["-mfloat-abi=soft"],
 )
 
 switch_wlan_a3_test_image(
@@ -301,138 +266,165 @@ switch_wlan_a3_test_image(
         "ack_test.c",
         "bssid_test.c",
         "bssid_native_test.S",
-        "ack_test_start.S",
+        "control_test_start.S",
     ],
     hdrs = _TEST_HDRS,
-    copts = _TEST_COPTS + [
+    copts = A3_TEST_COPTS + [
         "-mfloat-abi=soft",
         "-std=c11",
+        "-DSWITCH_TEST_START=switch_ack_test_start",
+        "-DSWITCH_TEST_RUN=switch_ack_test_run",
         "-Wl,-Ttext=0x200000,--section-start=.switch_bssid_rom=0x2000,--entry=switch_ack_test_start,--build-id=none",
     ],
-    incbin = [_FIRMWARE],
+    incbin = [A3_FIRMWARE],
 )
 
-py_test(
+switch_wlan_a3_cpu_test(
     name = "ack_cpu_test",
     srcs = ["ack_cpu_test.py"],
     data = [
         ":ack_cpu",
         ":ack_link",
-        _FIRMWARE,
-    ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+        A3_FIRMWARE,
     ],
 )
 
-_CONTROL_TESTS = {
-    "control_cpu": [
-        "control.c",
-        "control_test.c",
-    ],
-    "candidate_control_cpu": [
-        "diagnostic.c",
-        "candidate_control.c",
-        "scheduler.c",
-        "candidate_control_test.c",
-    ],
-    "scheduler_cpu": [
-        "diagnostic.c",
-        "scheduler.c",
-        "timer.c",
-        "scheduler_test.c",
-    ],
-    "timer_native_cpu": [
-        "timer.c",
-        "timer_native_test.c",
-        "timer_native_test.S",
-    ],
-    "timer_owned_cpu": [
-        "timer.c",
-        "timer_owned_test.c",
-    ],
-}
-
-_CONTROL_LINK_COPTS = {
-    "candidate_control_lto_cpu": ["-flto"],
-    "timer_native_cpu": ["-Wl,--section-start=.switch_native_timeout=0x5444c"],
-}
-
 [
-    switch_wlan_a3_test_image(
-        name = "%s_dev%d" % (image, development),
-        srcs = _CONTROL_TESTS[image.replace("_lto", "")] + ["control_test_start.S"],
+    switch_wlan_a3_control_cpu_test(
+        name = name,
+        timeout = spec.get("timeout"),
+        srcs = spec["srcs"],
         hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + [
-            "-std=c11",
-            "-DDEVELOPMENT=%d" % development,
-            "-Wl,-Ttext=0x10000,--entry=switch_control_test_start,--build-id=none",
-        ] + _CONTROL_LINK_COPTS.get(image, []),
+        cases = spec["cases"],
+        custom_py = spec.get("custom_py"),
+        extra_data = spec.get("extra_data", []),
+        link_copts = spec.get("link_copts", []),
+        lto = spec.get("lto", False),
     )
-    for image in _CONTROL_TESTS.keys() + ["candidate_control_lto_cpu"]
-    for development in [
-        0,
-        1,
-    ]
-]
-
-py_test(
-    name = "control_cpu_test",
-    srcs = ["control_cpu_test.py"],
-    data = [
-        ":control_cpu_dev0",
-        ":control_cpu_dev1",
-    ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
-    ],
-)
-
-py_test(
-    name = "candidate_control_cpu_test",
-    srcs = [
-        "candidate_control_cpu_test.py",
-        "control_cpu_test.py",
-    ],
-    data = [
-        ":candidate_control_cpu_dev0",
-        ":candidate_control_cpu_dev1",
-        ":candidate_control_lto_cpu_dev0",
-        ":candidate_control_lto_cpu_dev1",
-    ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
-    ],
-)
-
-[
-    py_test(
-        name = image + "_test",
-        srcs = [
-            "control_cpu_test.py",
-            image + "_test.py",
-        ],
-        data = [
-            ":%s_dev0" % image,
-            ":%s_dev1" % image,
-        ],
-        tags = ["no-sandbox"],
-        deps = [
-            "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-            "//drivers/SwitchWLAN/firmware/tools:arm_tools",
-        ],
-    )
-    for image in [
-        "scheduler_cpu",
-        "timer_native_cpu",
-        "timer_owned_cpu",
-    ]
+    for name, spec in {
+        "control_cpu": {
+            "srcs": [
+                "control.c",
+                "control_test.c",
+            ],
+            "cases": 14,
+        },
+        "candidate_control_cpu": {
+            "srcs": [
+                "diagnostic.c",
+                "candidate_control.c",
+                "scheduler.c",
+                "util.c",
+                "candidate_control_test.c",
+            ],
+            "cases": 39,
+            "link_copts": ["-DSWITCH_A3_FULLMAC_AWDL=1"],
+            "lto": True,
+        },
+        "scheduler_cpu": {
+            "srcs": [
+                "diagnostic.c",
+                "scheduler.c",
+                "timer.c",
+                "util.c",
+                "scheduler_test.c",
+            ],
+            "cases": 41,
+            "link_copts": ["-DSWITCH_A3_FULLMAC_AWDL=1"],
+        },
+        "timer_native_cpu": {
+            "srcs": [
+                "timer.c",
+                "timer_native_test.c",
+                "timer_native_test.S",
+            ],
+            "cases": 4,
+            "link_copts": ["-Wl,--section-start=.switch_native_timeout=0x5444c"],
+        },
+        "timer_owned_cpu": {
+            "srcs": [
+                "timer.c",
+                "timer_owned_test.c",
+            ],
+            "cases": 13,
+        },
+        "reclaim_cpu": {
+            "srcs": [
+                "reclaim.c",
+                "reclaim_test.c",
+            ],
+            "cases": 8,
+            "link_copts": ["-Wl,--defsym=switch_a3_init_start=0x220000,--defsym=switch_a3_island_end=0x220400"],
+        },
+        "p256_cpu": {
+            "srcs": [
+                "p256.c",
+                "util.c",
+                "p256_test.c",
+            ],
+            "cases": 8,
+        },
+        "sae_cpu": {
+            "srcs": [
+                "crypto_rom.c",
+                "crypto_test_stubs.c",
+                "p256.c",
+                "sae.c",
+                "util.c",
+                "sae_test.c",
+            ],
+            "cases": 10,
+            "timeout": 5.0,
+        },
+        "supplicant_cpu": {
+            "srcs": [
+                "crypto_rom.c",
+                "crypto_test_stubs.c",
+                "supplicant.c",
+                "util.c",
+                "supplicant_test.c",
+            ],
+            "cases": 8,
+            "timeout": 2.0,
+        },
+        "mfp_cpu": {
+            "srcs": [
+                "mfp.c",
+                "mfp_test.c",
+            ],
+            "cases": 4,
+        },
+        "security_cpu": {
+            "srcs": [
+                "security.c",
+                "util.c",
+                "security_test.c",
+            ],
+            "cases": 8,
+        },
+        "awdl_fullmac_cpu": {
+            "srcs": [
+                "awdl_fullmac.c",
+                "awdl_fullmac_frame.c",
+                "tx_timing.c",
+                "util.c",
+                "awdl_fullmac_test.c",
+            ],
+            "cases": 22,
+            "timeout": 2.0,
+        },
+        "en0_offload_cpu": {
+            "srcs": [
+                "en0_offload.c",
+                "en0_offload_hooks.S",
+                "util.c",
+                "en0_offload_test.c",
+            ],
+            "cases": 11,
+            "custom_py": "en0_offload_cpu_test.py",
+            "extra_data": [A3_FIRMWARE],
+        },
+    }.items()
 ]
 
 [
@@ -442,30 +434,27 @@ py_test(
             "timer.c",
             "clock.c",
             "timer_test.c",
-            "timer_test_start.S",
+            "control_test_start.S",
         ],
         hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + [
+        copts = A3_TEST_COPTS + [
             "-std=c11",
             "-DSWITCH_QUEUE_VARIANT=%d" % variant,
+            "-DSWITCH_TEST_START=switch_timer_test_start",
+            "-DSWITCH_TEST_RUN=switch_timer_test_run",
             "-Wl,-Ttext=0x10000,--entry=switch_timer_test_start,--build-id=none",
         ],
     )
     for variant in range(5)
 ]
 
-py_test(
+switch_wlan_a3_cpu_test(
     name = "timer_cpu_test",
     srcs = ["timer_cpu_test.py"],
     data = [":timer_cpu_variant%d" % variant for variant in range(5)],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
-    ],
 )
 
-switch_wlan_a3_test_image(
+switch_wlan_a3_link_image(
     name = "pm_status_link",
     srcs = [
         "pm_status.S",
@@ -473,10 +462,11 @@ switch_wlan_a3_test_image(
         "pm_status_link_test.S",
     ],
     hdrs = _TEST_HDRS,
-    copts = _ASM_LINK_COPTS + ["-Wl,-Ttext=0x20e900,--entry=switch_a3_pm_status_entry,--build-id=none"],
+    asm = True,
+    entry = "switch_a3_pm_status_entry",
 )
 
-switch_wlan_a3_test_image(
+switch_wlan_a3_link_image(
     name = "tx_link",
     srcs = [
         "tx.c",
@@ -484,62 +474,51 @@ switch_wlan_a3_test_image(
         "tx_symbols.S",
         "tx_timing.c",
         "clock.c",
+        "util.c",
         "rx_symbols.S",
         "tx_link_test.S",
     ],
     hdrs = _TEST_HDRS,
-    copts = _LINK_COPTS + [
+    entry = "switch_a3_tx_entry",
+    extra_copts = [
         "-mfloat-abi=soft",
         "-ffunction-sections",
         "-fdata-sections",
-        "-Wl,-Ttext=0x20e900,--entry=switch_a3_tx_entry,--build-id=none",
     ],
 )
 
-[
-    switch_wlan_a3_test_image(
-        name = "tx_cpu" + suffix,
-        srcs = [
-            "diagnostic.c",
-            "tx.c",
-            "rx.c",
-            "tx.S",
-            "tx_timing.c",
-            "tx_test.c",
-            "tx_test_start.S",
-            "tx_timing_test.c",
-            "pm_status.S",
-        ],
-        hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + lto + [
-            "-mfloat-abi=soft",
-            "-std=c11",
-            "-ffunction-sections",
-            "-fdata-sections",
-            "-DDEVELOPMENT=1",
-            "-Wl,-Ttext=0x10000,--entry=switch_tx_test_start,--build-id=none,--gc-sections",
-        ],
-    )
-    for suffix, lto in _LTO.items()
-]
-
-py_test(
-    name = "tx_cpu_test",
-    srcs = ["tx_cpu_test.py"],
-    data = [
+switch_wlan_a3_lto_cpu_test(
+    name = "tx_cpu",
+    srcs = [
+        "diagnostic.c",
+        "tx.c",
+        "rx.c",
+        "util.c",
+        "tx.S",
+        "tx_timing.c",
+        "tx_test.c",
+        "tx_test_start.S",
+        "tx_timing_test.c",
+        "pm_status.S",
+    ],
+    hdrs = _TEST_HDRS,
+    entry = "switch_tx_test_start",
+    extra_copts = [
+        "-mfloat-abi=soft",
+        "-std=c11",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-DDEVELOPMENT=1",
+        "-DSWITCH_A3_FULLMAC_AWDL=1",
+    ],
+    extra_data = [
         ":pm_status_link",
-        ":tx_cpu",
-        ":tx_cpu_lto",
         ":tx_link",
     ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
-    ],
+    gc_sections = True,
 )
 
-switch_wlan_a3_test_image(
+switch_wlan_a3_link_image(
     name = "channel_link",
     srcs = [
         "channel_gate.S",
@@ -547,58 +526,42 @@ switch_wlan_a3_test_image(
         "channel_link_test.S",
     ],
     hdrs = _TEST_HDRS,
-    copts = _ASM_LINK_COPTS + ["-Wl,-Ttext=0x20e900,--entry=switch_a3_channel_gate,--build-id=none"],
+    asm = True,
+    entry = "switch_a3_channel_gate",
 )
 
-[
-    switch_wlan_a3_test_image(
-        name = "channel_cpu" + suffix,
-        srcs = [
-            "diagnostic.c",
-            "channel.c",
-            "channel_gate.S",
-            "channel_test.c",
-            "channel_test_start.S",
-        ],
-        hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + lto + [
-            "-std=c11",
-            "-DDEVELOPMENT=1",
-            "-Wl,-Ttext=0x10000,--entry=switch_channel_test_start,--build-id=none",
-        ],
-    )
-    for suffix, lto in _LTO.items()
-]
-
-py_test(
-    name = "channel_cpu_test",
-    srcs = ["channel_cpu_test.py"],
-    data = [
-        ":channel_cpu",
-        ":channel_cpu_lto",
-        ":channel_link",
+switch_wlan_a3_lto_cpu_test(
+    name = "channel_cpu",
+    srcs = [
+        "diagnostic.c",
+        "channel.c",
+        "channel_gate.S",
+        "channel_test.c",
+        "channel_test_start.S",
     ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+    hdrs = _TEST_HDRS,
+    entry = "switch_channel_test_start",
+    extra_copts = [
+        "-std=c11",
+        "-DDEVELOPMENT=1",
     ],
+    extra_data = [":channel_link"],
 )
 
 # The power-management fixture links -Wl,--undefined for the stubs pm_cpu_test.py's SWITCH_STUBS patches in at run
 # time, so it compiles at test time from that one table.
-py_test(
+switch_wlan_a3_cpu_test(
     name = "pm_cpu_test",
     srcs = [
         "pm_cpu_test.py",
         "pm_native.py",
     ],
     data = [
+        "beacon.h",
         "channel.c",
         "channel.h",
         "clock.h",
         "diagnostic.c",
-        "beacon.h",
         "diagnostic.h",
         "fault.h",
         "pm.S",
@@ -606,104 +569,69 @@ py_test(
         "pm_symbols.S",
         "pm_test.c",
         "pm_test_start.S",
+        "test_support.h",
+        "util.h",
         "wire.h",
-        _FIRMWARE,
-    ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+        A3_FIRMWARE,
     ],
 )
 
-switch_wlan_a3_test_image(
+switch_wlan_a3_link_image(
     name = "excursion_link",
     srcs = [
         "excursion_symbols.S",
         "excursion_link_test.S",
     ],
     hdrs = _TEST_HDRS,
-    copts = _ASM_LINK_COPTS + ["-Wl,-Ttext=0x20e900,--entry=switch_excursion_link,--build-id=none"],
+    asm = True,
+    entry = "switch_excursion_link",
 )
 
-[
-    switch_wlan_a3_test_image(
-        name = "excursion_cpu" + suffix,
-        srcs = [
-            "diagnostic.c",
-            "excursion.c",
-            "excursion_test.c",
-            "excursion_test_start.S",
-        ],
-        hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + lto + [
-            "-mfloat-abi=soft",
-            "-std=c11",
-            "-DDEVELOPMENT=1",
-            "-Wl,-Ttext=0x10000,--entry=switch_excursion_test_start,--build-id=none",
-        ],
-    )
-    for suffix, lto in _LTO.items()
-]
-
-py_test(
-    name = "excursion_cpu_test",
-    srcs = ["excursion_cpu_test.py"],
-    data = [
-        ":excursion_cpu",
-        ":excursion_cpu_lto",
-        ":excursion_link",
+switch_wlan_a3_lto_cpu_test(
+    name = "excursion_cpu",
+    srcs = [
+        "diagnostic.c",
+        "excursion.c",
+        "excursion_test.c",
+        "control_test_start.S",
     ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+    hdrs = _TEST_HDRS,
+    entry = "switch_excursion_test_start",
+    extra_copts = [
+        "-mfloat-abi=soft",
+        "-std=c11",
+        "-DDEVELOPMENT=1",
+        "-DSWITCH_TEST_START=switch_excursion_test_start",
+        "-DSWITCH_TEST_RUN=switch_excursion_test_run",
     ],
+    extra_data = [":excursion_link"],
 )
 
-[
-    switch_wlan_a3_test_image(
-        name = "rom_candidate_cpu_dev%d%s" % (development, suffix),
-        srcs = [
-            "rom_candidate.c",
-            "rom_candidate_test.c",
-            "rom_candidate_test_start.S",
-            "rom_candidate_test_install.S",
-        ],
-        hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + lto + [
-            "-DDEVELOPMENT=%d" % development,
-            "-Wl,-Ttext=0x10000,--entry=switch_rom_test_start,--build-id=none",
-        ],
-        incbin = [_FIRMWARE],
-    )
-    for development in [
-        0,
-        1,
-    ]
-    for suffix, lto in _LTO.items()
-]
-
-py_test(
-    name = "rom_candidate_cpu_test",
-    srcs = ["rom_candidate_cpu_test.py"],
-    data = [
-        ":rom_candidate_cpu_dev0",
-        ":rom_candidate_cpu_dev0_lto",
-        ":rom_candidate_cpu_dev1",
-        ":rom_candidate_cpu_dev1_lto",
-        _FIRMWARE,
+switch_wlan_a3_lto_cpu_test(
+    name = "rom_candidate_cpu",
+    srcs = [
+        "rom_candidate.c",
+        "rom_candidate_test.c",
+        "control_test_start.S",
+        "rom_candidate_test_install.S",
     ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+    hdrs = _TEST_HDRS,
+    entry = "switch_rom_test_start",
+    extra_copts = [
+        "-DSWITCH_TEST_START=switch_rom_test_start",
+        "-DSWITCH_TEST_RUN=switch_rom_test_run",
     ],
+    extra_data = [A3_FIRMWARE],
+    incbin = [A3_FIRMWARE],
+    variants = [(
+        "_dev%d" % dev,
+        ["-DDEVELOPMENT=%d" % dev],
+    ) for dev in (0, 1)],
 )
 
 # Each case's begin, end, boundary and island end are both the fixture's defines and its expected values, so it compiles
 # at test time from candidate_heap_cpu_test.py's one table.
-py_test(
+switch_wlan_a3_cpu_test(
     name = "candidate_heap_cpu_test",
     srcs = ["candidate_heap_cpu_test.py"],
     data = [
@@ -711,82 +639,70 @@ py_test(
         "bootstrap.S",
         "candidate_heap_test.S",
     ],
-    tags = ["no-sandbox"],
-    deps = [
-        ":payload_header_lib",
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+    deps = [":payload_header_lib"],
+)
+
+switch_wlan_a3_lto_cpu_test(
+    name = "rx_limit_cpu",
+    srcs = [
+        "diagnostic.c",
+        "rx.c",
+        "util.c",
+        "rx_limit_test.c",
+        "control_test_start.S",
+    ],
+    hdrs = _TEST_HDRS,
+    entry = "switch_rx_limit_test_start",
+    extra_copts = [
+        "-DDEVELOPMENT=1",
+        "-DSWITCH_TEST_START=switch_rx_limit_test_start",
+        "-DSWITCH_TEST_RUN=switch_rx_limit_test_run",
+    ],
+    variants = [(
+        "_candidate%d" % c,
+        ["-DSWITCH_A3_CANDIDATE=%d" % c],
+    ) for c in (0, 1)],
+)
+
+switch_wlan_a3_lto_cpu_test(
+    name = "beacon_cpu",
+    srcs = [
+        "beacon.c",
+        "util.c",
+        "beacon_test.c",
+        "control_test_start.S",
+    ],
+    hdrs = _TEST_HDRS,
+    entry = "switch_beacon_test_start",
+    extra_copts = [
+        "-mfloat-abi=soft",
+        "-std=c11",
+        "-DDEVELOPMENT=1",
+        "-DSWITCH_TEST_START=switch_beacon_test_start",
+        "-DSWITCH_TEST_RUN=switch_beacon_test_run",
     ],
 )
 
-[
-    switch_wlan_a3_test_image(
-        name = "rx_limit_cpu_candidate%d%s" % (candidate, suffix),
-        srcs = [
-            "diagnostic.c",
-            "rx.c",
-            "rx_limit_test.c",
-            "rx_limit_test_start.S",
-        ],
-        hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + lto + [
-            "-DSWITCH_A3_CANDIDATE=%d" % candidate,
-            "-DDEVELOPMENT=1",
-            "-Wl,-Ttext=0x10000,--entry=switch_rx_limit_test_start,--build-id=none",
-        ],
-    )
-    for candidate in [
-        0,
-        1,
-    ]
-    for suffix, lto in _LTO.items()
-]
-
-py_test(
-    name = "rx_limit_cpu_test",
-    srcs = ["rx_limit_cpu_test.py"],
-    data = [
-        ":rx_limit_cpu_candidate0",
-        ":rx_limit_cpu_candidate0_lto",
-        ":rx_limit_cpu_candidate1",
-        ":rx_limit_cpu_candidate1_lto",
+switch_wlan_a3_test_image(
+    name = "reclaim_mpu_cpu",
+    srcs = [
+        "reclaim.c",
+        "reclaim_symbols.S",
+        "reclaim_mpu_test_start.S",
     ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+    hdrs = _TEST_HDRS,
+    copts = A3_TEST_COPTS + [
+        "-std=c11",
+        "-DDEVELOPMENT=1",
+        "-Wl,-Ttext=0x300000,--entry=switch_mpu_test_start,--build-id=none,--defsym=switch_a3_init_start=0x220000,--defsym=switch_a3_island_end=0x220400",
     ],
 )
 
-[
-    switch_wlan_a3_test_image(
-        name = "beacon_cpu" + suffix,
-        srcs = [
-            "beacon.c",
-            "beacon_test.c",
-            "beacon_test_start.S",
-        ],
-        hdrs = _TEST_HDRS,
-        copts = _TEST_COPTS + lto + [
-            "-mfloat-abi=soft",
-            "-std=c11",
-            "-DDEVELOPMENT=1",
-            "-Wl,-Ttext=0x10000,--entry=switch_beacon_test_start,--build-id=none",
-        ],
-    )
-    for suffix, lto in _LTO.items()
-]
-
-py_test(
-    name = "beacon_cpu_test",
-    srcs = ["beacon_cpu_test.py"],
+switch_wlan_a3_cpu_test(
+    name = "reclaim_mpu_cpu_test",
+    srcs = ["reclaim_mpu_cpu_test.py"],
     data = [
-        ":beacon_cpu",
-        ":beacon_cpu_lto",
-    ],
-    tags = ["no-sandbox"],
-    deps = [
-        "//drivers/SwitchWLAN/firmware/tools:a3_cpu_harness",
-        "//drivers/SwitchWLAN/firmware/tools:arm_tools",
+        ":reclaim_mpu_cpu",
+        A3_FIRMWARE,
     ],
 )

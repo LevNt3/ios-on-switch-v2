@@ -35,7 +35,7 @@ enum X1PassBarrierProbe {
     static let quick = ["s": 64, "m": 32, "f": 8]
 
     enum Shape: String {
-        case same, stride, flip, pyramid, waw
+        case same, stride, flip, pyramid, mip, waw
     }
 
     struct Cell {
@@ -109,6 +109,12 @@ enum X1PassBarrierProbe {
                     )
                 )
             }
+            out.append(
+                Cell(
+                    format: format, layout: .blockLinear, shape: .mip, width: 320, height: 180, trials: 1504,
+                    seconds: 3.2
+                )
+            )
             out.append(
                 Cell(
                     format: format, layout: .blockLinear, shape: .waw, width: 320, height: 180, trials: 1504,
@@ -198,10 +204,7 @@ enum X1PassBarrierProbe {
             finding.verdict = .fail
             finding.note = "production's pass barriers read other texels than today's"
         }
-        let none = ledger.cells.compactMap { cell in
-            ledger.tallies[cell]?["none"].map { "\(cell):\($0.trials):\($0.mismatchedTrials)" }
-        }
-        finding.metrics.set("none_cells", none.joined(separator: ","))
+        finding.metrics.set("none_cells", ledger.cellSummary("none"))
         finding.metrics.set("control_vs_cpu", controlVsCpu)
         finding.metrics.set("skipped", skipped.isEmpty ? "-" : skipped.joined(separator: ","))
         if controlVsCpu > 0 {
@@ -219,6 +222,7 @@ enum X1PassBarrierProbe {
         let targets: [MTLTexture]
         let views: [MTLTexture]
         let levels: [MTLTexture]
+        let mipViews: [[MTLTexture]]
         let atlas: MTLTexture
         let readback: MTLBuffer
 
@@ -226,11 +230,35 @@ enum X1PassBarrierProbe {
             self.kit = kit
             self.cell = cell
             var targets: [MTLTexture] = []
+            var mipViews: [[MTLTexture]] = []
             for _ in 0 ..< 2 {
-                guard let t = try kit.target(cell.width, cell.height, cell.layout) else { return nil }
-                targets.append(t)
+                if cell.shape == .mip {
+                    let descriptor = MTLTextureDescriptor.texture2D(
+                        kit.format,
+                        cell.width,
+                        cell.height,
+                        mipmapped: true,
+                        usage: [.renderTarget, .shaderRead],
+                        storage: .private,
+                        mipmaps: 4
+                    )
+                    guard let t = kit.gpu.device.makeTexture(descriptor: descriptor) else { return nil }
+                    targets.append(t)
+                    var perTarget: [MTLTexture] = []
+                    for l in 0 ..< 4 {
+                        guard let v = t.makeTextureView(
+                            pixelFormat: kit.format, textureType: .type2D, levels: l ..< (l + 1), slices: 0 ..< 1
+                        ) else { return nil }
+                        perTarget.append(v)
+                    }
+                    mipViews.append(perTarget)
+                } else {
+                    guard let t = try kit.target(cell.width, cell.height, cell.layout) else { return nil }
+                    targets.append(t)
+                }
             }
             self.targets = targets
+            self.mipViews = mipViews
             views = cell.shape == .waw ? targets.compactMap { $0.makeTextureView(pixelFormat: kit.format) } : []
             var levels: [MTLTexture] = []
             if cell.shape == .pyramid {
@@ -256,7 +284,7 @@ enum X1PassBarrierProbe {
                 // short of A's last strip at 320 x 180 and 1280 x 720 and never meet the hazard.
                 let end = SIMD2<Int32>(Int32(width - 1), Int32(height - 1)) &- stride &* Int32(t - 1)
                 return (SIMD2(max(0, end.x), max(0, end.y)), stride)
-            case .pyramid: return (SIMD2(0, 0), stride)
+            case .pyramid, .mip: return (SIMD2(0, 0), stride)
             case .flip: return (SIMD2(Int32(width - 1), Int32(height - 1)), SIMD2<Int32>(0, 0) &- stride)
             }
         }
@@ -273,6 +301,21 @@ enum X1PassBarrierProbe {
                         window: (cell.width - t, cell.height - t, cell.width, cell.height)
                     )
                 }
+                if cell.shape == .mip, k % 2 < mipViews.count {
+                    let chainViews = mipViews[k % 2]
+                    for l in 1 ..< chainViews.count {
+                        let pass = BarrierKit.pass(target)
+                        pass.colorAttachments[0].level = l
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                        encoder.setRenderPipelineState(kit.box)
+                        encoder.setFragmentTexture(chainViews[l - 1], index: 0)
+                        var corners = GPU.fullScreen
+                        encoder.setVertexBytes(&corners, length: 64, index: 0)
+                        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        encoder.endEncoding()
+                    }
+                    source = chainViews[chainViews.count - 1]
+                }
                 for level in levels {
                     kit.level(commands, source, into: level)
                     source = level
@@ -285,7 +328,7 @@ enum X1PassBarrierProbe {
 
         /// The CPU's reading where the tile copies texels of one seed's pattern
         func expected(seed: Int) -> [UInt8]? {
-            guard cell.shape != .pyramid && cell.shape != .waw else { return nil }
+            guard cell.shape != .pyramid && cell.shape != .mip && cell.shape != .waw else { return nil }
             let (base, step) = taps(cell.width, cell.height)
             return kit.expectedTap(seed: seed, base: base, step: step, width: cell.width, height: cell.height)
         }

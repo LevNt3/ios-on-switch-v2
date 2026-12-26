@@ -2,21 +2,26 @@
 #include "switch_linux_stubs.h"
 #include "switch_linux_record.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 std::vector<std::string> gSwitchLinuxCalls;
+std::function<void()> gSwitchLinuxOnBlock;
 boolean_t switch_linux_stub_interrupts = TRUE;
 int switch_linux_stub_preemption;
 uint64_t switch_linux_stub_now = 5000;
 uint64_t switch_linux_stub_tick = 0;
 wait_result_t switch_linux_stub_wait_result = THREAD_AWAKENED;
+boolean_t switch_linux_stub_fail_lck_mtx = FALSE;
 
 namespace {
 // Two "abs" ticks per ns, so a conversion the glue skips shows up in the numbers.
 constexpr uint64_t kAbsPerNs = 2;
+
+std::vector<thread_call *> gThreadCalls;
 
 struct Fake {
     int id;
@@ -77,6 +82,23 @@ void IOFree(void *address, vm_size_t size)
     std::free(address);
 }
 
+void *kalloc_data(vm_size_t size, zalloc_flags_t flags)
+{
+    switch_linux_record("kalloc_data %zu %#x", static_cast<size_t>(size), static_cast<unsigned>(flags));
+    if (flags & Z_ZERO)
+        return std::calloc(1, size);
+    void *block = std::malloc(size);
+    if (block)
+        std::memset(block, 0xa5, size);
+    return block;
+}
+
+void kfree_data(void *ptr, vm_size_t size)
+{
+    switch_linux_record("kfree_data %zu", static_cast<size_t>(size));
+    std::free(ptr);
+}
+
 uint64_t mach_absolute_time(void)
 {
     const uint64_t now = switch_linux_stub_now;
@@ -119,6 +141,8 @@ wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t, uint64_t dea
 wait_result_t thread_block(void *)
 {
     switch_linux_record("thread_block");
+    if (gSwitchLinuxOnBlock)
+        gSwitchLinuxOnBlock();
     return switch_linux_stub_wait_result;
 }
 
@@ -141,6 +165,8 @@ void lck_grp_free(lck_grp_t *)
 
 lck_mtx_t *lck_mtx_alloc_init(lck_grp_t *, void *)
 {
+    if (switch_linux_stub_fail_lck_mtx)
+        return nullptr;
     return static_cast<lck_mtx_t *>(fake("lck_mtx"));
 }
 
@@ -221,12 +247,15 @@ thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_
                                                 thread_call_priority_t pri, thread_call_options_t options)
 {
     switch_linux_record("thread_call_allocate priority %d options %u", pri, options);
-    return new thread_call{func, param0, false};
+    auto *tc = new thread_call{func, param0, false};
+    gThreadCalls.push_back(tc);
+    return tc;
 }
 
 boolean_t thread_call_free(thread_call_t call)
 {
     switch_linux_record("thread_call_free");
+    gThreadCalls.erase(std::remove(gThreadCalls.begin(), gThreadCalls.end(), call), gThreadCalls.end());
     delete call;
     return TRUE;
 }
@@ -317,7 +346,15 @@ vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size)
 // The thread call's own entry, as XNU would run it.
 void switch_linux_stub_fire(void *call)
 {
-    auto *c = static_cast<thread_call *>(call);
-    c->pending = false;
-    c->func(c->param0, nullptr);
+    thread_call *target = nullptr;
+    for (thread_call *tc : gThreadCalls) {
+        if (tc->param0 == call || tc == call) {
+            target = tc;
+            break;
+        }
+    }
+    if (!target)
+        return;
+    target->pending = false;
+    target->func(target->param0, nullptr);
 }

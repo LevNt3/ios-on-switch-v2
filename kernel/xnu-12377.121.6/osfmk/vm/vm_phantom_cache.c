@@ -349,6 +349,9 @@ vm_phantom_cache_update(vm_page_t m)
 
 		phantom_cache_stats.pcs_updated_phantom_state++;
 		vm_pageout_vminfo.vm_phantom_cache_found_ghost++;
+#if SWITCH_RESIDENT_COUNTS
+		switch_vm_resident_count_read_back(object->object_is_shared_cache);
+#endif
 
 		if (object->phantom_isssd) {
 			OSAddAtomic(1, &sample_period_ghost_found_count_ssd);
@@ -358,6 +361,32 @@ vm_phantom_cache_update(vm_page_t m)
 	}
 }
 
+
+#if DEVELOPMENT || DEBUG
+/* Switch: whether the eviction of `object`'s page at `offset` is still held here. The object is locked. */
+bool
+switch_vm_phantom_evicted(vm_object_t object, vm_object_offset_t offset)
+{
+	const uint32_t  g_obj_id = object->phantom_object_id;
+	const uint64_t  g_obj_offset = (offset >> (PAGE_SHIFT + VM_GHOST_PAGE_SHIFT)) & VM_GHOST_OFFSET_MASK;
+	const int       pg_mask = pg_masks[(offset >> PAGE_SHIFT) & VM_GHOST_PAGE_MASK];
+	bool            found = false;
+
+	if (vm_phantom_cache_num_entries == 0 || g_obj_id == 0) {
+		return false;
+	}
+	vm_page_lock_queues();
+	for (uint32_t i = vm_phantom_cache_hash[vm_phantom_hash(g_obj_id, g_obj_offset)]; i != 0;
+	    i = vm_phantom_cache[i].g_next_index) {
+		if (vm_phantom_cache[i].g_obj_id == g_obj_id && vm_phantom_cache[i].g_obj_offset == g_obj_offset) {
+			found = (vm_phantom_cache[i].g_pages_held & pg_mask) != 0;
+			break;
+		}
+	}
+	vm_page_unlock_queues();
+	return found;
+}
+#endif
 
 #define PHANTOM_CACHE_DEBUG     1
 

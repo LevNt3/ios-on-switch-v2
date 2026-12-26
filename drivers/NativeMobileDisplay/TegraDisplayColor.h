@@ -84,23 +84,39 @@ private:
         static void deviceWritesDone();
     };
 
-    void commit(bool paletteChanged, const uint32_t *newPalette = nullptr);
+    bool stageGammaTable(const void *table);
+    void publishPending();
     template <typename Change> IOReturn change(Change body);
+    IOReturn applyMatrix(const char *caller, uint32_t location, switch_color::Matrix &target,
+                         const switch_color::Matrix &value);
+    IOReturn updateCachedU32(uint32_t &field, uint32_t &cached, uint32_t value, uint32_t *previousOut = nullptr,
+                             bool *changedOut = nullptr);
     void noteLock();
 
-    IOLock *lock = nullptr;  // the setters' (and attach, detach, restoreAfterPowerUp): never at a frame end
+    // Short spinlock protecting inputs, gammaTable, palette staging, and publication handoff;
+    // never held during LUT/CSC build(), IOLog(), or DC A MMIO.
+    IOSimpleLock *stateLock = nullptr;
     uint32_t takes = 0;
     uint32_t edrScaleCached = 0;
     uint32_t correctionCached = 0;
     uint32_t accessibilityScaleCached = 0;
     uint32_t remapModeCached = 0;
     uint32_t contrastCached = 0;
+    uint8_t blankCached = 0;
+    bool attached = false;
+    uint32_t inputSeq = 0;
+    uint32_t publishedSeq = 0;
+    uint32_t paletteSeq = 0;
+    uint32_t publishedPaletteSeq = 0;
     SwitchMMIOWords dc;
     switch_color::ColourPublication<Platform> unit;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
     bool announced = false;  // the last enable was logged (a blank alone is not); the action's
+#endif
     switch_color::Inputs inputs;
     uint32_t gammaTable[switch_color::kGammaWords];
     bool paletteOn = false;
+    uint32_t paletteWords[switch_color::kPaletteWords];
 #if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_FRAME) && \
     SWITCH_STATS_FRAME
     uint16_t loggedCsc[switch_color::kCscWords];

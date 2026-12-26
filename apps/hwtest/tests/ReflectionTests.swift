@@ -12,9 +12,7 @@ struct RenderReflectionTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = gpu.library.makeFunction(name: "quad_vertex")
         descriptor.fragmentFunction = gpu.library.makeFunction(name: "solid_fragment")
@@ -45,9 +43,7 @@ struct ComputeReflectionTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let function = gpu.library.makeFunction(name: "multiply_add") else {
             throw TestFailure("no multiply_add")
         }

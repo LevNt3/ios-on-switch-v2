@@ -32,37 +32,26 @@ struct ResolveCodesPartsTest: HWTest {
     static let cases = ["level", "slice", "area", "shadow"]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for f in Self.formats {
-            for c in Self.cases {
-                let key = "\(f.key)_\(c)"
-                do {
-                    let read = try await Self.resolved(gpu, f, c)
-                    let judged = Self.judged(f, c, read.inside)
-                    let outside = read.outside.filter { $0 != Self.fill }.count
-                    metrics.set(key + "_off", judged.off)
-                    metrics.set(key + "_max", judged.worst)
-                    metrics.set(key + "_outside", outside)
-                    checks.append(
-                        ("\(key): the codes' mean inside, the prior bytes outside", judged.off + outside == 0)
-                    )
-                } catch {
-                    checks.append(("\(key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged(fitLogLimit: 720) { gpu, metrics, checks in
+            for f in Self.formats {
+                for c in Self.cases {
+                    let key = "\(f.key)_\(c)"
+                    do {
+                        let read = try await Self.resolved(gpu, f, c)
+                        let judged = Self.judged(f, c, read.inside)
+                        let outside = read.outside.filter { $0 != Self.fill }.count
+                        metrics.set(key + "_off", judged.off)
+                        metrics.set(key + "_max", judged.worst)
+                        metrics.set(key + "_outside", outside)
+                        checks.append(
+                            ("\(key): the codes' mean inside, the prior bytes outside", judged.off + outside == 0)
+                        )
+                    } catch {
+                        checks.append(("\(key): \(GPU.describe(error))", false))
+                    }
                 }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["paths", "failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func size(_ c: String) -> (width: Int, height: Int) {
@@ -96,10 +85,7 @@ struct ResolveCodesPartsTest: HWTest {
     }
 
     static func target(_ gpu: GPU, _ f: ResolveCodesTest.Format, _ c: String) async throws -> (MTLTexture, MTLBuffer?) {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: f.format, width: side, height: side, mipmapped: false
-        )
-        d.usage = [.renderTarget, .shaderRead]
+        let d = MTLTextureDescriptor.texture2D(f.format, side, side, usage: [.renderTarget, .shaderRead])
         switch c {
         case "level":
             (d.width, d.height, d.mipmapLevelCount) = (2 * side, 2 * side, 8)
@@ -129,36 +115,12 @@ struct ResolveCodesPartsTest: HWTest {
     }
 
     static func resolved(_ gpu: GPU, _ f: ResolveCodesTest.Format, _ c: String) async throws -> Read {
-        let texels = side * side
         let codes = ResolveCodesTest.codes(f, samples: samples)
-        let values = try gpu.buffer(
-            (0 ..< samples * texels).map { at in
-                SIMD4<Float>((0 ..< 4).map { $0 < f.channels ? f.value(codes[at * 4 + $0]) : 0 })
-            }
-        )
-        let state = try gpu.render(fragment: "masked_texel_values", format: f.format, samples: samples)
-        let drawn = try gpu.texture(f.format, side, side, usage: [.renderTarget], samples: samples)
         let (into, shadow) = try await target(gpu, f, c)
-        try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = drawn
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            pass.colorAttachments[0].resolveTexture = into
+        try await ResolveCodesTest.drawSamples(gpu, f, codes: codes, samples: samples, resolve: into) { pass in
             pass.colorAttachments[0].resolveLevel = c == "level" ? 1 : 0
             pass.colorAttachments[0].resolveSlice = c == "slice" ? 1 : 0
             if c == "area" { (pass.renderTargetWidth, pass.renderTargetHeight) = area }
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-            encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-            for sample in 0 ..< samples {
-                var at = SIMD2<UInt32>(UInt32(side), UInt32(sample))
-                encoder.setFragmentBuffer(values, offset: sample * texels * 16, index: 0)
-                encoder.setFragmentBytes(&at, length: 8, index: 1)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            }
-            encoder.endEncoding()
         }
         let row = side * f.bytesPerTexel
         var read = Read()

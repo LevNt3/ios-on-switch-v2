@@ -1,7 +1,7 @@
-"""boot.py's nested Bazel calls, against a fake bazel that parses its command line the way Bazel does."""
+"""boot.py's nested Bazel call, against a fake bazel emitting Build Event Protocol JSON."""
 
+import json
 import os
-import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -11,12 +11,12 @@ from tools.emu import boot
 
 OUTPUT_BASE = '/fake/output_base'
 EXECUTION_ROOT = '/fake/output_base/execroot/_main'
-FILES = {'//:boot': 'bazel-out/cfg/bin/boot/ios', '//kernel:prelinked': 'bazel-out/cfg/bin/kernel/kernel.macho'}
-LABEL = re.compile(r'^//[\w/.-]*:[\w/.-]+$')
+PREFIX = ['bazel-out', 'cfg', 'bin']
+FILES = {'//:boot': 'boot/ios', '//kernel:prelinked': 'kernel/kernel.macho'}
 
 
 class FakeBazel:
-    """Records each call; a query command's words that are not flags form one expression, as Bazel joins them."""
+    """Records each call and writes a minimal BEP JSON log for build invocations."""
 
     def __init__(self) -> None:
         self.calls = []
@@ -26,14 +26,38 @@ class FakeBazel:
         self.calls.append((verb, rest))
         if binary != 'bazel' or startup != f'--output_base={OUTPUT_BASE}':
             return subprocess.CompletedProcess(command, 2, '')
-        words = [word for word in rest if not word.startswith('--')]
-        if verb == 'cquery':
-            expression = ' '.join(words)
-            if not LABEL.match(expression):
-                return subprocess.CompletedProcess(command, 2, f'syntax error in {expression!r}')
-            return subprocess.CompletedProcess(command, 0, FILES[expression] + '\n')
-        if verb == 'info':
-            return subprocess.CompletedProcess(command, 0, EXECUTION_ROOT + '\n')
+        if verb == 'build':
+            bep_flag = next((a for a in rest if a.startswith('--build_event_json_file=')), None)
+            if bep_flag is None:
+                return subprocess.CompletedProcess(command, 2, 'missing --build_event_json_file')
+            bep = Path(bep_flag.split('=', 1)[1])
+            events = [
+                {'id': {'workspace': {}}, 'workspaceInfo': {'localExecRoot': EXECUTION_ROOT}},
+                {
+                    'id': {'namedSet': {'id': '0'}},
+                    'namedSetOfFiles': {'files': [{'name': 'boot/ios/switchroot/ios/bl33.bin', 'pathPrefix': PREFIX}]},
+                },
+                {
+                    'id': {'targetCompleted': {'label': '//:boot'}},
+                    'completed': {
+                        'success': True,
+                        'outputGroup': [{'name': 'default', 'fileSets': [{'id': '0'}]}],
+                        'directoryOutput': [{'name': FILES['//:boot'], 'pathPrefix': PREFIX}],
+                    },
+                },
+                {
+                    'id': {'namedSet': {'id': '1'}},
+                    'namedSetOfFiles': {'files': [{'name': FILES['//kernel:prelinked'], 'pathPrefix': PREFIX}]},
+                },
+                {
+                    'id': {'targetCompleted': {'label': '//kernel:prelinked'}},
+                    'completed': {
+                        'success': True,
+                        'outputGroup': [{'name': 'default', 'fileSets': [{'id': '1'}]}],
+                    },
+                },
+            ]
+            bep.write_text('\n'.join(json.dumps(e) for e in events) + '\n')
         return subprocess.CompletedProcess(command, 0, '')
 
 
@@ -50,18 +74,18 @@ class BuildPackageTest(unittest.TestCase):
 
     def test_builds_the_kind_and_finds_both_outputs(self):
         package, kernel = boot.build_package('ios27', ['--config=agent'])
-        self.assertEqual(package, Path(EXECUTION_ROOT) / FILES['//:boot'])
-        self.assertEqual(kernel, Path(EXECUTION_ROOT) / FILES['//kernel:prelinked'])
-        for verb, rest in self.bazel.calls:
-            self.assertIn('--//ipsw:kind=24B119', rest, verb)
-            self.assertIn('--config=agent', rest, verb)
-        self.assertEqual([verb for verb, _ in self.bazel.calls], ['build', 'info', 'cquery', 'cquery'])
-        self.assertEqual(self.bazel.calls[0][1][-2:], ['//:boot', '//kernel:prelinked'])
+        self.assertEqual(package, Path(EXECUTION_ROOT, *PREFIX, FILES['//:boot']))
+        self.assertEqual(kernel, Path(EXECUTION_ROOT, *PREFIX, FILES['//kernel:prelinked']))
+        self.assertEqual([verb for verb, _ in self.bazel.calls], ['build'])
+        rest = self.bazel.calls[0][1]
+        self.assertIn('--//ipsw:kind=24B119', rest)
+        self.assertIn('--config=agent', rest)
+        self.assertEqual(rest[-2:], ['//:boot', '//kernel:prelinked'])
 
     def test_every_kind_has_a_build(self):
         for kind in boot.KINDS:
             boot.build_package(kind, [])
-        self.assertEqual(len(self.bazel.calls), 4 * len(boot.KINDS))
+        self.assertEqual(len(self.bazel.calls), len(boot.KINDS))
 
 
 class CardTimeTest(unittest.TestCase):

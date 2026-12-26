@@ -15,14 +15,9 @@
 #include <string>
 #include <vector>
 
-extern "C" {
-int idle_test_masked;
-unsigned idle_test_violations;
-const char *idle_test_violation;
-uint64_t idle_test_now = 1'000 * SWITCH_IDLE_TICKS_US(1000);
-uint64_t idle_test_wfi_until;
-unsigned idle_test_thread_call_enters;
-}
+#define SWITCH_IDLE_TEST_CUSTOM_THREAD_CALL 1
+#define SWITCH_IDLE_TEST_CUSTOM_LOG         1
+#include "kits/SwitchIdle/test/switch_idle_test_runtime.h"
 
 namespace {
 constexpr uint64_t kMs = SWITCH_IDLE_TICKS_US(1000);
@@ -30,7 +25,6 @@ constexpr int64_t kDenied = -3;  // PSCI_E_DENIED
 constexpr int64_t kTaken = 0;    // CPU_SUSPEND returned at once for a pending interrupt
 
 cpu_data gCurrent;
-thread_call_func_t gReport;
 std::vector<std::string> gLines;
 int64_t gAnswer[SWITCH_SMP_CORE_COUNT];
 unsigned gRequests[SWITCH_SMP_CORE_COUNT];
@@ -52,29 +46,9 @@ void record(const char *format, va_list args)
 }  // namespace
 
 extern "C" {
-void idle_test_count_rmw(void)
-{}
-
-uint64_t mach_absolute_time(void)
-{
-    return idle_test_now;
-}
-
 cpu_data_t *getCpuDatap(void)
 {
     return &gCurrent;
-}
-
-void ClearIdlePop(int)
-{}
-
-void switch_secondary_vectors_leave(void)
-{}
-
-void idle_test_wfi(void)
-{
-    if (idle_test_wfi_until > idle_test_now)
-        idle_test_now = idle_test_wfi_until;
 }
 
 thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t, int, unsigned)
@@ -86,6 +60,7 @@ thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_
 
 bool thread_call_enter(thread_call_t)
 {
+    mayNotRunMasked("thread_call_enter");
     ++idle_test_thread_call_enters;
     return true;
 }
@@ -164,6 +139,7 @@ void idle(uint32_t cpu)
     idle_test_masked = 1;
     switch_idle_wfi(&gCurrent);
     idle_test_masked = 0;
+    switch_idle_flush_report();
 }
 
 // The core back from a power-down through XNU's reset path (arm_init_idle_cpu), masked.

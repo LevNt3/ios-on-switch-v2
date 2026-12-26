@@ -7,20 +7,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#define GM20B_STUB_LINUX_TYPES 1
+#include "gm20b_test_stubs.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef uint64_t u64;
-typedef int32_t s32;
 typedef int atomic_t;
-
-struct list_head {
-	struct list_head *next, *prev;
-};
 
 static inline void INIT_LIST_HEAD(struct list_head *head)
 {
@@ -46,12 +39,6 @@ static inline void list_rotate_left(struct list_head *head)
 	list_add_tail(first, head);
 }
 
-#define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
-#define list_for_each_entry(pos, head, member)                               \
-	for ((pos) = container_of((head)->next, __typeof__(*(pos)), member); \
-	     &(pos)->member != (head);                                       \
-	     (pos) = container_of((pos)->member.next, __typeof__(*(pos)), member))
-
 struct mutex {
 	int held;
 };
@@ -71,8 +58,6 @@ void spin_unlock_irqrestore_stub(spinlock_t *l);
 #define spin_unlock_irqrestore(l, f) ((void)(f), spin_unlock_irqrestore_stub(l))
 
 /* The shim's are single-copy-atomic volatile accesses (nvif/os.h); here relaxed atomics, which ThreadSanitizer reads alike */
-#define READ_ONCE(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
-#define WRITE_ONCE(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
 #define atomic_set(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #define atomic_read(p) __atomic_load_n((p), __ATOMIC_RELAXED)
 #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
@@ -97,7 +82,7 @@ struct nvkm_device;
 struct nvkm_fifo;
 
 struct nvkm_memory {
-	int unused;
+	bool switch_wo;
 };
 
 struct nvkm_timer {
@@ -221,6 +206,7 @@ int nvkm_chan_preempt_locked(struct nvkm_chan *chan, bool wait);
 u32 nvkm_rd32(struct nvkm_device *device, u32 addr);
 void nvkm_wr32(struct nvkm_device *device, u32 addr, u32 value);
 u64 nvkm_timer_read(struct nvkm_timer *timer);
+u64 tgm_clock_ptimer_now(void);
 #define nvkm_wait_msec(device, ms, addr, mask, value) ((void)(device), (void)(ms), 0)
 #define nvkm_kmap(mem) ((void)(mem))
 #define nvkm_done(mem) ((void)(mem))

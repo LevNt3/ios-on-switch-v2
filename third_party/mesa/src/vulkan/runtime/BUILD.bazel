@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_file", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_codegen", "mesa_file")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -37,6 +37,7 @@ filegroup(
 
 mesa_cc_library(
     name = "vulkan_lite_runtime",
+    headers = "//third_party/mesa:headers_vk",
     c_args = mesa_args(
         "c",
         extra = [
@@ -133,6 +134,7 @@ mesa_cc_library(
 
 mesa_cc_library(
     name = "vulkan_runtime",
+    headers = "//third_party/mesa:headers_vk",
     c_args = mesa_args(
         "c",
         extra = [
@@ -192,6 +194,7 @@ mesa_cc_library(
 
 mesa_cc_library(
     name = "vulkan_instance",
+    headers = "//third_party/mesa:headers_vk",
     c_args = mesa_args(
         "c",
         extra = [
@@ -244,150 +247,182 @@ mesa_file(
     out = "astc_spv.h",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_cmd_enqueue_entrypoints_h",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints.py",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--proto",
+        "--weak",
+        "--out-h",
+        "{out:vk_cmd_enqueue_entrypoints.h}",
+        "--out-c",
+        "{out:vk_cmd_enqueue_entrypoints.c}",
+        "--prefix",
+        "vk_cmd_enqueue",
+        "--prefix",
+        "vk_cmd_enqueue_unless_primary",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_cmd_enqueue_entrypoints.c",
         "vk_cmd_enqueue_entrypoints.h",
     ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_entrypoints_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --proto --weak --out-h $(execpath vk_cmd_enqueue_entrypoints.h) --out-c $(execpath vk_cmd_enqueue_entrypoints.c) --prefix vk_cmd_enqueue --prefix vk_cmd_enqueue_unless_primary --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints_gen",
-    ],
+    tool = "//third_party/mesa/src/vulkan/util:vk_entrypoints_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_cmd_queue_c",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints.py",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_cmd_queue.c}",
+        "--out-h",
+        "{out:vk_cmd_queue.h}",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_cmd_queue.c",
         "vk_cmd_queue.h",
     ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_cmd_queue_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_cmd_queue.c) --out-h $(execpath vk_cmd_queue.h) --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_cmd_queue_gen",
-    ],
+    tool = "//third_party/mesa/src/vulkan/util:vk_cmd_queue_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_common_entrypoints_h",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints.py",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--proto",
+        "--weak",
+        "--out-h",
+        "{out:vk_common_entrypoints.h}",
+        "--out-c",
+        "{out:vk_common_entrypoints.c}",
+        "--prefix",
+        "vk_common",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_common_entrypoints.c",
         "vk_common_entrypoints.h",
     ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_entrypoints_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --proto --weak --out-h $(execpath vk_common_entrypoints.h) --out-c $(execpath vk_common_entrypoints.c) --prefix vk_common --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints_gen",
-    ],
+    tool = "//third_party/mesa/src/vulkan/util:vk_entrypoints_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_dispatch_trampolines_c",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints.py",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_dispatch_trampolines.c}",
+        "--out-h",
+        "{out:vk_dispatch_trampolines.h}",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_dispatch_trampolines.c",
         "vk_dispatch_trampolines.h",
     ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_dispatch_trampolines_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_dispatch_trampolines.c) --out-h $(execpath vk_dispatch_trampolines.h) --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_dispatch_trampolines_gen",
-    ],
+    tool = "//third_party/mesa/src/vulkan/util:vk_dispatch_trampolines_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_format_info_c",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_format_info.c}",
+        "--out-h",
+        "{out:vk_format_info.h}",
     ],
     outs = [
         "vk_format_info.c",
         "vk_format_info.h",
     ],
-    cmd = "$(execpath :vk_format_info_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_format_info.c) --out-h $(execpath vk_format_info.h)",
-    tools = [
-        ":vk_format_info_gen",
-    ],
+    tool = ":vk_format_info_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_physical_device_features_c",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_physical_device_features.c}",
+        "--out-h",
+        "{out:vk_physical_device_features.h}",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_physical_device_features.c",
         "vk_physical_device_features.h",
     ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_physical_device_features_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_physical_device_features.c) --out-h $(execpath vk_physical_device_features.h) --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_physical_device_features_gen",
-    ],
+    tool = "//third_party/mesa/src/vulkan/util:vk_physical_device_features_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_physical_device_properties_c",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_physical_device_properties.c}",
+        "--out-h",
+        "{out:vk_physical_device_properties.h}",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_physical_device_properties.c",
         "vk_physical_device_properties.h",
     ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_physical_device_properties_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_physical_device_properties.c) --out-h $(execpath vk_physical_device_properties.h) --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_physical_device_properties_gen",
-    ],
+    tool = "//third_party/mesa/src/vulkan/util:vk_physical_device_properties_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_physical_device_spirv_caps_c",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
-        "//third_party/mesa/src/vulkan/util:vk_physical_device_features_gen.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_physical_device_spirv_caps.c}",
+        "--beta",
+        "true",
     ],
-    outs = [
-        "vk_physical_device_spirv_caps.c",
-    ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_physical_device_spirv_caps_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_physical_device_spirv_caps.c) --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_physical_device_spirv_caps_gen",
-    ],
+    outs = ["vk_physical_device_spirv_caps.c"],
+    tool = "//third_party/mesa/src/vulkan/util:vk_physical_device_spirv_caps_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_synchronization_helpers_c",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_synchronization_helpers.c}",
+        "--beta",
+        "true",
     ],
-    outs = [
-        "vk_synchronization_helpers.c",
-    ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_synchronization_helpers_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_synchronization_helpers.c) --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_synchronization_helpers_gen",
-    ],
+    outs = ["vk_synchronization_helpers.c"],
+    tool = "//third_party/mesa/src/vulkan/util:vk_synchronization_helpers_gen",
 )
 
 py_binary(

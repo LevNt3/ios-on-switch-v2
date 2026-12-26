@@ -16,6 +16,17 @@ py_library(
         "//drivers/TegraGM20BMetal:__pkg__",
         "//gpu:__subpackages__",
         "//apps/hwtest:__pkg__",
+        "//tools/gpu:__pkg__",
+    ],
+)
+
+py_library(
+    name = "units",
+    srcs = ["units.py"],
+    visibility = [
+        "//drivers/TegraGM20BMetal:__pkg__",
+        "//gpu:__subpackages__",
+        "//tools/gpu:__pkg__",
     ],
 )
 
@@ -26,7 +37,10 @@ py_library(
         "journal.py",
         "plan.py",
     ],
-    deps = [":metallib"],
+    deps = [
+        ":metallib",
+        ":units",
+    ],
 )
 
 py_binary(
@@ -128,8 +142,54 @@ py_binary(
 ) for name in (
     "derive_test",
     "metallib_test",
-    "plan_test",
 )]
+
+py_test(
+    name = "plan_test",
+    srcs = ["plan_test.py"],
+    data = ["//gpu/seed/test:seed_domains_spec"],
+    env = {"SEED_DOMAINS_SPEC": "$(rootpath //gpu/seed/test:seed_domains_spec)"},
+    deps = [":lib"],
+)
+
+py_test(
+    name = "units_test",
+    size = "large",
+    srcs = ["units_test.py"],
+    data = [
+        "//drivers/TegraGM20BMetal:app_state_lists",
+        "//drivers/TegraGM20BMetal:archive_inventories",
+        "//drivers/TegraGM20BMetal:pack/ca/qc-24B119.json",
+        "//drivers/TegraGM20BMetal:pack/rb/rb-24B119.json",
+        "//drivers/TegraGM20BMetal:precompile/ca-names/24B119.txt",
+        "//drivers/TegraGM20BMetal:precompile/corpus.log",
+        "//gpu:ca_prefs.json",
+        "//gpu/seed/test:domains_parity",
+        "//gpu/seed/test:pack_domains_spec",
+        "//gpu/seed/test:seed_domains_spec",
+    ],
+    env = {
+        "APP_STATES": "$(rootpaths //drivers/TegraGM20BMetal:app_state_lists)",
+        "ARCHIVES": "$(rootpaths //drivers/TegraGM20BMetal:archive_inventories)",
+        "CA_NAMES_24B119": "$(rootpath //drivers/TegraGM20BMetal:precompile/ca-names/24B119.txt)",
+        "CA_PREFS": "$(rootpath //gpu:ca_prefs.json)",
+        "CORPUS_LOG": "$(rootpath //drivers/TegraGM20BMetal:precompile/corpus.log)",
+        "DOMAINS_PARITY": "$(rootpath //gpu/seed/test:domains_parity)",
+        "PACK_DOMAINS_SPEC": "$(rootpath //gpu/seed/test:pack_domains_spec)",
+        "QC_24B119_JSON": "$(rootpath //drivers/TegraGM20BMetal:pack/ca/qc-24B119.json)",
+        "RB_24B119_JSON": "$(rootpath //drivers/TegraGM20BMetal:pack/rb/rb-24B119.json)",
+        "SEED_DOMAINS_SPEC": "$(rootpath //gpu/seed/test:seed_domains_spec)",
+    },
+    deps = [
+        ":lib",
+        ":units",
+        "//drivers/TegraGM20BMetal:pack_bucket",
+        "//drivers/TegraGM20BMetal:pack_ca_24B119",
+        "//drivers/TegraGM20BMetal:pack_core",
+        "//drivers/TegraGM20BMetal:pack_link",
+        "//drivers/TegraGM20BMetal:pack_rb_24B119",
+    ],
+)
 
 py_test(
     name = "merge_test",

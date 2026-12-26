@@ -30,13 +30,18 @@ constexpr uint64_t SWITCH_GPU_SPARE_UNITS_FROM = 512ULL << 10;
 // 96 MiB plus the compositor's reserved 24 MiB spare (owner, 25 Nov: up to 24 MiB more wired for it)
 constexpr uint64_t SWITCH_GPU_SPARE_CAP_BYTES = 120ULL << 20;
 
-// The size classes cached BoAllocs and their spares are made in: 4 KiB to 64 KiB by doubling, then four to an octave, to
-// 256 MiB (kMaxBoBytes)
-constexpr uint32_t SWITCH_GPU_SPARE_CLASSES = 53;
+// Geometric/power-of-2 size classes from 4 KiB to 256 MiB (kMaxBoBytes), keeping the dedicated 24 MiB backdrop class.
+constexpr uint32_t SWITCH_GPU_SPARE_CLASSES = 15;
+
+constexpr uint64_t SWITCH_GPU_SPARE_CLASS_BYTES[SWITCH_GPU_SPARE_CLASSES] = {
+	4ULL << 10,  16ULL << 10, 64ULL << 10, 256ULL << 10, 512ULL << 10,
+	1ULL << 20,  2ULL << 20,  4ULL << 20,  8ULL << 20,   16ULL << 20,
+	24ULL << 20, 32ULL << 20, 64ULL << 20, 128ULL << 20, 256ULL << 20,
+};
 
 constexpr uint64_t switch_gpu_spare_class_bytes(uint32_t c)
 {
-	return c < 5 ? 4096ULL << c : ((64ULL << 10) << ((c - 5) / 4)) * (5 + (c - 5) % 4) / 4;
+	return c < SWITCH_GPU_SPARE_CLASSES ? SWITCH_GPU_SPARE_CLASS_BYTES[c] : 0;
 }
 
 // The smallest class of at least `bytes`; SWITCH_GPU_SPARE_CLASSES past the largest
@@ -48,28 +53,32 @@ constexpr uint32_t switch_gpu_spare_class_up(uint64_t bytes)
 	return c;
 }
 
-// Whether a ready spare of class `spare` serves a BoAlloc of class `asked`: its own class, or a larger one up to about
+// Whether a ready spare of class `spare` serves a BoAlloc of class `asked`: its own class, or a larger one up to
 // twice its size (the BO is the spare's first pages)
 constexpr bool switch_gpu_spare_serves(uint32_t asked, uint32_t spare)
 {
-	return spare >= asked && spare <= asked + (asked < 5 ? 1 : 4);
+	return asked < SWITCH_GPU_SPARE_CLASSES && spare >= asked &&
+	       spare < SWITCH_GPU_SPARE_CLASSES &&
+	       switch_gpu_spare_class_bytes(spare) <= 2 * switch_gpu_spare_class_bytes(asked);
 }
 
 struct switch_gpu_spare_warm {
 	uint64_t bytes;
 	uint16_t ready;
 	bool reserved;  // other clients leave the class's last ready spare to the compositor
+	switch_gpu_spare_kind kind = SWITCH_GPU_SPARE_CACHED;
 };
 
 // The classes kept ready from boot, before a miss teaches any a depth; a miss never takes one below its count here.
-// 24 MiB: Photos' 1792x1472 RGBA16F attachment in backboardd (22 Nov: 17.3 ms of zero-fill and clean on its render
-// thread, no spare of the class), which an app's launch target of the same size took first: two, the last one
-// reserved for the compositor.
-constexpr switch_gpu_spare_warm SWITCH_GPU_SPARE_WARM[] = {{64ULL << 10, 8, false},
-							   {4ULL << 20, 2, false},
-							   {8ULL << 20, 1, false},
-							   {16ULL << 20, 2, false},
-							   {24ULL << 20, 2, true}};
+// 24 MiB cached: Photos' 1792x1472 RGBA16F attachment in backboardd, which an app's launch target of the same size
+// took first (two, the last reserved for the compositor). 24 MiB WC: system coherent fallback (serves 16-24 MiB).
+constexpr switch_gpu_spare_warm SWITCH_GPU_SPARE_WARM[] = {
+	{64ULL << 10, 8, false, SWITCH_GPU_SPARE_CACHED},
+	{4ULL << 20, 1, false, SWITCH_GPU_SPARE_CACHED},
+	{8ULL << 20, 1, false, SWITCH_GPU_SPARE_CACHED},
+	{16ULL << 20, 2, false, SWITCH_GPU_SPARE_CACHED},
+	{24ULL << 20, 2, true, SWITCH_GPU_SPARE_CACHED},
+	{24ULL << 20, 1, false, SWITCH_GPU_SPARE_WC}};
 
 constexpr uint64_t switch_gpu_spare_warm_bytes()
 {
@@ -116,15 +125,13 @@ inline switch_gpu_spare_miss switch_gpu_spare_miss_of(uint16_t target, uint16_t 
 	return zeroing ? SWITCH_GPU_SPARE_ZEROING : SWITCH_GPU_SPARE_DRAINED;
 }
 
-// Whether the spares go back to the VM: a VM pressure level above normal, or available pages within `cap_pages` of the
-// long-idle reaper's threshold (0: no reaper). xnu-12377's memorystatus kills every process idle past its minimum age
-// once available pages fall below that threshold (five times the critical level), while the pressure level still reads
-// normal: zeroed spares kept wired then cost idle daemons and extensions their lives.
+// Whether the spares go back to the VM: a VM pressure level above normal, or available pages below
+// `threshold_pages + margin_pages` (0 threshold: pressure level alone).
 constexpr bool switch_gpu_spares_give_back(int pressure_level, uint64_t available_pages,
-					   uint64_t reaper_threshold_pages, uint64_t cap_pages)
+					   uint64_t threshold_pages, uint64_t margin_pages)
 {
-	return pressure_level != 0 || (reaper_threshold_pages != 0 &&
-				       available_pages < reaper_threshold_pages + cap_pages);
+	return pressure_level != 0 ||
+	       (threshold_pages != 0 && available_pages < threshold_pages + margin_pages);
 }
 
 constexpr uint16_t SWITCH_GPU_SPARE_DEPTH_MAX = 8;

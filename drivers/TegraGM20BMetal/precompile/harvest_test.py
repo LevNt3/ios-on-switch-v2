@@ -47,6 +47,10 @@ class Lines(unittest.TestCase):
         tagged = render.replace(' samples=', ' os=21H461 samples=', 1)
         self.assertEqual(harvest.normal(tagged, '24B119')[0], tagged)
 
+    def test_a_truncated_os_log_line_is_dropped(self):
+        truncated = 'D ok=1 tg=32,32,1 edge=0,0,0 threads=0 | form=d opt=0 | k VTMTSComputeFunction1x1 #0:53:00 <…>'
+        self.assertEqual(harvest.normal(truncated, '24B119'), (None, None))
+
     def test_a_merge_tags_the_journals_lines_but_leaves_the_corpus_as_it_was(self):
         with tempfile.TemporaryDirectory() as d:
             corpus = Path(d) / 'corpus.log'

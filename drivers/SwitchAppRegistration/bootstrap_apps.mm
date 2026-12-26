@@ -13,6 +13,8 @@
 #include <unistd.h>
 
 static NSString *switch_apps_root = @SWITCH_BOOTSTRAP_ROOT;
+static NSString *switch_apps_state_path =
+    @"/private/var/mobile/Library/com.brunostjohn.switch.bootstrap-apps.state.plist";
 
 static NSString *switch_app_path(NSString *path)
 {
@@ -67,7 +69,7 @@ static int switch_open_directory(NSString *path, int *result)
     return error;
 }
 
-static NSDictionary *switch_bundle_info(NSString *path, int *error)
+static NSDictionary *switch_bundle_info(NSString *path, int *error, NSString **fingerprint = nullptr)
 {
     int bundle = -1;
     *error = switch_open_directory(path, &bundle);
@@ -75,16 +77,16 @@ static NSDictionary *switch_bundle_info(NSString *path, int *error)
         return nil;
     const int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
     const int info = openat(bundle, "Info.plist", flags);
-    struct stat metadata;
-    *error = info < 0 ? errno : switch_checked_file(info, NO, &metadata);
+    struct stat infoMetadata = {}, execMetadata = {};
+    *error = info < 0 ? errno : switch_checked_file(info, NO, &infoMetadata);
     NSData *data = nil;
     if (info >= 0) {
         NSFileHandle *handle = [[NSFileHandle alloc] initWithFileDescriptor:info closeOnDealloc:YES];
-        if (!*error && (metadata.st_size <= 0 || metadata.st_size > 1024 * 1024))
+        if (!*error && (infoMetadata.st_size <= 0 || infoMetadata.st_size > 1024 * 1024))
             *error = EFBIG;
         if (!*error) {
-            data = [handle readDataUpToLength:(NSUInteger)metadata.st_size error:nil];
-            if (data.length != (NSUInteger)metadata.st_size)
+            data = [handle readDataUpToLength:(NSUInteger)infoMetadata.st_size error:nil];
+            if (data.length != (NSUInteger)infoMetadata.st_size)
                 *error = EIO;
         }
     }
@@ -110,23 +112,39 @@ static NSDictionary *switch_bundle_info(NSString *path, int *error)
             return nil;
         }
         const int image = openat(bundle, name, flags);
-        *error = image < 0 ? errno : switch_checked_file(image, NO, &metadata);
-        if (!*error && !(metadata.st_mode & 0111))
+        *error = image < 0 ? errno : switch_checked_file(image, NO, &execMetadata);
+        if (!*error && !(execMetadata.st_mode & 0111))
             *error = EACCES;
         if (image >= 0)
             close(image);
     }
     close(bundle);
-    return *error ? nil : @{@"Path" : path, @"CFBundleIdentifier" : identifier, @"CFBundleExecutable" : executable};
+    if (*error)
+        return nil;
+    if (fingerprint) {
+        *fingerprint = [NSString
+            stringWithFormat:@"%@|%@|%@|%u:%llu:%lld:%ld.%09ld|%u:%llu:%lld:%ld.%09ld", path, identifier, executable,
+                             (unsigned)infoMetadata.st_dev, (unsigned long long)infoMetadata.st_ino,
+                             (long long)infoMetadata.st_size, infoMetadata.st_mtimespec.tv_sec,
+                             infoMetadata.st_mtimespec.tv_nsec, (unsigned)execMetadata.st_dev,
+                             (unsigned long long)execMetadata.st_ino, (long long)execMetadata.st_size,
+                             execMetadata.st_mtimespec.tv_sec, execMetadata.st_mtimespec.tv_nsec];
+    }
+    return @{@"Path" : path, @"CFBundleIdentifier" : identifier, @"CFBundleExecutable" : executable};
 }
 
-static NSArray<NSDictionary *> *switch_package_bundles(NSDictionary *app, int *error)
+static NSArray<NSDictionary *> *switch_package_bundles(NSDictionary *app, NSString *appFingerprint, int *error,
+                                                       NSString **fingerprint)
 {
+    NSMutableArray<NSString *> *parts =
+        appFingerprint ? [NSMutableArray arrayWithObject:appFingerprint] : [NSMutableArray new];
     NSString *plugins = [app[@"Path"] stringByAppendingPathComponent:@"PlugIns"];
     int directory = -1;
     *error = switch_open_directory(plugins, &directory);
     if (*error == ENOENT) {
         *error = 0;
+        if (fingerprint)
+            *fingerprint = [parts componentsJoinedByString:@"\n"];
         return @[ app ];
     }
     if (*error)
@@ -143,7 +161,9 @@ static NSArray<NSDictionary *> *switch_package_bundles(NSDictionary *app, int *e
     for (NSString *name in [names sortedArrayUsingSelector:@selector(compare:)]) {
         if (![name.pathExtension isEqualToString:@"appex"])
             continue;
-        NSDictionary *bundle = switch_bundle_info([plugins stringByAppendingPathComponent:name], error);
+        NSString *pluginFingerprint = nil;
+        NSDictionary *bundle =
+            switch_bundle_info([plugins stringByAppendingPathComponent:name], error, &pluginFingerprint);
         if (!bundle)
             return nil;
         NSString *identifier = bundle[@"CFBundleIdentifier"];
@@ -153,42 +173,37 @@ static NSArray<NSDictionary *> *switch_package_bundles(NSDictionary *app, int *e
         }
         [identifiers addObject:identifier];
         [bundles addObject:bundle];
+        if (pluginFingerprint)
+            [parts addObject:pluginFingerprint];
     }
+    if (fingerprint)
+        *fingerprint = [parts componentsJoinedByString:@"\n"];
     return bundles;
 }
 
-static int switch_apply_app(NSString *path, NSString *oldIdentifier, BOOL remove)
+static NSMutableDictionary<NSString *, NSString *> *switch_load_apps_state(void)
 {
-    int error = 0;
-    NSDictionary *app = remove ? nil : switch_bundle_info(path, &error);
-    if (error == ENOENT) {
-        struct stat metadata;
-        // A deleted bundle is an unregister request; an incomplete bundle is an installation error.
-        if (lstat(path.fileSystemRepresentation, &metadata) && errno == ENOENT) {
-            error = 0;
-            remove = YES;
-        }
+    NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:switch_apps_state_path];
+    if (![saved isKindOfClass:NSDictionary.class])
+        return [NSMutableDictionary new];
+    NSMutableDictionary<NSString *, NSString *> *state = [NSMutableDictionary new];
+    for (id key in saved) {
+        if ([key isKindOfClass:NSString.class] && [saved[key] isKindOfClass:NSString.class])
+            state[key] = saved[key];
     }
-    NSArray<NSDictionary *> *bundles = error || remove ? nil : switch_package_bundles(app, &error);
-    if (error) {
-        os_log_error(OS_LOG_DEFAULT, "SwitchAppRegistration: invalid bundle %{public}@: %{public}s", path,
-                     strerror(error));
-        return EX_DATAERR;
-    }
-    NSString *identifier = app[@"CFBundleIdentifier"];
-    if (identifier) {
-        NSString *registered = switch_registered_app_path(identifier);
-        if (registered && ![switch_app_path(registered) isEqual:path])
-            return EX_NOPERM;
-    }
-    if (oldIdentifier && (remove || ![oldIdentifier isEqual:identifier])) {
-        if (![switch_app_path(switch_registered_app_path(oldIdentifier)) isEqual:path])
-            return EX_NOPERM;
-        const int status = switch_apply_package_registration(path, oldIdentifier, nil);
-        if (status)
-            return status;
-    }
-    return remove ? EX_OK : switch_apply_package_registration(path, identifier, bundles);
+    return state;
+}
+
+static void switch_save_apps_state(NSDictionary<NSString *, NSString *> *state)
+{
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:state
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:nil];
+    if (data)
+        [data writeToFile:switch_apps_state_path
+                  options:NSDataWritingAtomic | NSDataWritingFileProtectionNone
+                    error:nil];
 }
 
 static NSMutableDictionary<NSString *, NSString *> *switch_registered_bootstrap_apps(void)
@@ -203,10 +218,77 @@ static NSMutableDictionary<NSString *, NSString *> *switch_registered_bootstrap_
     return registered;
 }
 
+static int switch_apply_app(NSString *path, BOOL remove, BOOL skipUnchanged, BOOL sileoOnly,
+                            NSMutableDictionary<NSString *, NSString *> **registeredMap,
+                            NSMutableDictionary<NSString *, NSString *> *savedState, BOOL *stateDirty)
+{
+    int error = 0;
+    NSString *appFingerprint = nil;
+    NSDictionary *app = remove ? nil : switch_bundle_info(path, &error, &appFingerprint);
+    if (error == ENOENT) {
+        struct stat metadata;
+        // A deleted bundle is an unregister request; an incomplete bundle is an installation error.
+        if (lstat(path.fileSystemRepresentation, &metadata) && errno == ENOENT) {
+            error = 0;
+            remove = YES;
+        }
+    }
+    NSString *fingerprint = nil;
+    NSArray<NSDictionary *> *bundles =
+        error || remove ? nil : switch_package_bundles(app, appFingerprint, &error, &fingerprint);
+    if (error) {
+        os_log_error(OS_LOG_DEFAULT, "SwitchAppRegistration: invalid bundle %{public}@: %{public}s", path,
+                     strerror(error));
+        return EX_DATAERR;
+    }
+    NSString *identifier = app[@"CFBundleIdentifier"];
+    NSString *registered = identifier ? switch_registered_app_path(identifier) : nil;
+    if (registered && ![switch_app_path(registered) isEqual:path])
+        return EX_NOPERM;
+    NSString *oldIdentifier = nil;
+    if (*registeredMap) {
+        oldIdentifier = (*registeredMap)[path];
+    } else if (!remove && registered) {
+        oldIdentifier = identifier;
+    } else if (remove || !sileoOnly) {
+        *registeredMap = switch_registered_bootstrap_apps();
+        oldIdentifier = (*registeredMap)[path];
+    }
+    if (skipUnchanged && !remove && oldIdentifier && [oldIdentifier isEqual:identifier] && registered &&
+        [switch_app_path(registered) isEqual:path] && fingerprint && [savedState[path] isEqualToString:fingerprint] &&
+        switch_installed_record(path, identifier, nil))
+        return EX_OK;
+    if (oldIdentifier && (remove || ![oldIdentifier isEqual:identifier])) {
+        if (![switch_app_path(switch_registered_app_path(oldIdentifier)) isEqual:path])
+            return EX_NOPERM;
+        const int status = switch_apply_package_registration(path, oldIdentifier, nil);
+        if (status)
+            return status;
+        if (savedState[path]) {
+            [savedState removeObjectForKey:path];
+            *stateDirty = YES;
+        }
+    }
+    if (remove) {
+        if (savedState[path]) {
+            [savedState removeObjectForKey:path];
+            *stateDirty = YES;
+        }
+        return EX_OK;
+    }
+    const int status = switch_apply_package_registration(path, identifier, bundles);
+    if (!status && fingerprint && ![savedState[path] isEqualToString:fingerprint]) {
+        savedState[path] = fingerprint;
+        *stateDirty = YES;
+    }
+    return status;
+}
+
 int switch_registration_apps(NSArray<NSString *> *arguments, NSString **output)
 {
     const BOOL migration = [arguments isEqual:@[ @"--finish-migration" ]];
-    const BOOL sileo = migration || [arguments isEqual:@[ @"--register-sileo" ]];
+    const BOOL sileoOnly = [arguments isEqual:@[ @"--register-sileo" ]];
+    const BOOL sileo = migration || sileoOnly;
     NSString *sileoPath = [switch_apps_root stringByAppendingPathComponent:@"Applications/Sileo.app"];
     if (sileo) {
         int error = 0;
@@ -236,9 +318,10 @@ int switch_registration_apps(NSArray<NSString *> *arguments, NSString **output)
         os_log_error(OS_LOG_DEFAULT, "SwitchAppRegistration: %{public}@", nativeError);
         return EX_UNAVAILABLE;
     }
-    NSMutableDictionary<NSString *, NSString *> *registered = switch_registered_bootstrap_apps();
     NSMutableOrderedSet<NSString *> *paths = [NSMutableOrderedSet new];
     NSMutableSet<NSString *> *remove = [NSMutableSet new];
+    NSMutableDictionary<NSString *, NSString *> *registered =
+        (options.all || options.list || !options.unregister.empty()) ? switch_registered_bootstrap_apps() : nil;
     if (options.all) {
         NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:applications error:&nativeError];
         if (!names)
@@ -263,12 +346,25 @@ int switch_registration_apps(NSArray<NSString *> *arguments, NSString **output)
         [paths addObject:path];
         [remove addObject:path];
     }
+    NSMutableDictionary<NSString *, NSString *> *savedState = switch_load_apps_state();
+    BOOL stateDirty = NO;
     int status = EX_OK;
     for (NSString *path in paths) {
-        const int result = switch_apply_app(path, registered[path], [remove containsObject:path]);
+        const int result = switch_apply_app(path, [remove containsObject:path], migration, sileoOnly, &registered,
+                                            savedState, &stateDirty);
         if (result && !status)
             status = result;
     }
+    if (options.all && !status) {
+        for (NSString *stale in [savedState.allKeys copy]) {
+            if (![paths containsObject:stale]) {
+                [savedState removeObjectForKey:stale];
+                stateDirty = YES;
+            }
+        }
+    }
+    if (stateDirty)
+        switch_save_apps_state(savedState);
     if (options.list) {
         if (paths.count)
             registered = switch_registered_bootstrap_apps();

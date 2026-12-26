@@ -10,10 +10,9 @@
 //     /System/Library/AppleUSBDevice/USBDeviceConfiguration.plist, with the UDID as serial number;
 //   * the functions' drivers register: AppleUSBDeviceMux (prelinked) for AppleUSBMux (usbmuxd, lockdownd, Xcode,
 //     Finder, atc sync), ptpd (launched by launchd on the PTP interface) for photos;
-//   * once every function has registered, the family's startUSBStack asks getConnectionSpeed(): anything but -1 means
-//     a cable, so it calls handleUSBCableConnect(), which calls goOnBus(true). Without a cable detector (the BM92T36
-//     is not ours yet, see SwitchUSB.h) the port always reports a cable: the pull-up goes on once the functions are
-//     ready, and a host plugged in later simply resets the bus.
+//   * once every function has registered, the family's startUSBStack asks getConnectionSpeed(): -1 when no USB host
+//     cable is attached (kPowerStateOff on 24B119 so SwitchXUDC does not hold IOPMrootDomain's idle sleep preventer),
+//     or the connection speed when VBUS is present in device mode (kPowerStateOn -> handleUSBCableConnect -> goOnBus).
 // SwitchXUDC*.cpp implement the 18 pure-virtual hardware methods the in-cache reference backend (AppleUSBXDCI, a DWC3
 // driver) implements, on top of XudcHardware. Full, high and SuperSpeed; bulk, interrupt and isochronous endpoints. Data
 // moves between the controller and the functions' own buffers, scatter-gather, many requests in flight
@@ -40,8 +39,9 @@
 #include "SwitchXUDCStats.h"
 #include "UsbSmmuSpace.h"
 #include "XudcIova.h"
-#include <IOKit/IOCommandGate.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
@@ -126,17 +126,34 @@ class SwitchXUDC : public IOUSBDeviceController {
         uint32_t iovaIndex, iovaPages;
     };
 
-    // queue: kQueueDepth requests from head, the first tds->onRing() of them with TDs on the ring. queue and tds are
-    // allocated at the first activation: SwitchXUDC itself is capped at 16 KiB. serial: the head request runs alone one
-    // TRB at a time through `serial` (its one-TRB TD in tds, serialLength in flight).
+    enum class PendingEpOp : uint8_t {
+        None,
+        Halt,
+        UnhaltReset,
+        Disable,
+        Enable
+    };
+
+    enum class Ep0PendingHalt : uint8_t {
+        None,
+        Halt,
+        Unhalt
+    };
+
+    // queue: kQueueDepth requests split into an optional in-flight cancelling slice [cancelHead, cancelCount) and active
+    // requests [head, count), where the first tds->onRing() active requests are on the ring. queue and tds are
+    // allocated at the first activation: SwitchXUDC itself is capped at 16 KiB.
     struct Endpoint {
-        bool active, in, serialBusy, isoch;
+        bool active, in, serialBusy, isoch, cancelling, cancelIsoch;
+        PendingEpOp pendingOp;
         uint32_t mps, head, count, serialLength;
+        uint32_t cancelHead, cancelCount;
+        IOReturn cancelStatus;
+        uint32_t pendingType, pendingPacket, pendingPeriod, pendingBurst, pendingPauseMask;
         uint64_t isocInterval;  // one service interval, absolute time
         Request *queue;
         Tds *tds;
         IsocTds *iso;
-        DmaBuffer serial;
     };
 
     enum class Stage : uint8_t {
@@ -150,21 +167,21 @@ class SwitchXUDC : public IOUSBDeviceController {
     Hardware hw;
     IOWorkLoop *loop;
     IOFilterInterruptEventSource *interrupt;
-    IOTimerEventSource *busReturn;  // forceReEnumeration's off time
-    IOCommandGate *settleGate;
-    IOTimerEventSource *settleTimer;
-    uint64_t settleDeadline;
-    uint32_t settlingDcis, settleWaiters, settleBlockedWaiters;
-    uint8_t settleEvent;
-    bool settleTimerArmed, settleDeferredDrain;
+    IOTimerEventSource *busReturn;    // forceReEnumeration's off time
+    IOTimerEventSource *settleTimer;  // async continuation when an endpoint transition outlasts kFastSettleUs
+    uint32_t settlingDcis;
+    bool settleTimerArmed;
+    DciSettle dciSettles[kMaxDci];
     Endpoint endpoints[kMaxDci];
     _IOUSBDeviceIORequestTag *ep0Queue[kEp0Depth];
     uint32_t ep0Head, ep0Count;
     DmaBuffer ep0Buffer;
-    DmaBuffer pool;  // bounce pages (XudcTransfer.h), below 4 GiB
+    DmaBuffer serialBuf[2];   // 0: OUT, 1: IN (pre-allocated in begin(), never on the I/O path)
+    uint32_t serialOwner[2];  // owning DCI (0 = free)
+    DmaBuffer pool;           // bounce pages (XudcTransfer.h), below 4 GiB
     uint8_t poolUsed[kPoolPages];
     uint32_t poolFree, poolCursor;
-    bool poolFreed;  // pages came back since the last kickWaiting (another endpoint may be waiting for them)
+    bool poolFreed;  // pages or serial buffer came back since the last kickWaiting
     XudcStats stats;
     // Scratch of admit() (work loop only, never nested: it calls out to no one before it is done), allocated with the
     // controller: SwitchXUDC itself is capped at 16 KiB.
@@ -184,13 +201,20 @@ class SwitchXUDC : public IOUSBDeviceController {
     uint32_t ep0Trb, ep0Length;
     uint8_t setup[8];
     uint16_t sequence;
+    uint8_t pendingSetup[8];
+    uint16_t pendingSequence;
+    bool hasPendingSetup;
+    Ep0PendingHalt ep0PendingHalt;
     int speed;
     bool onBus, suspended, hostPresent, reportedOnBus, hostOwnsPort, wantBus;
-    bool returning;                           // off the bus for forceReEnumeration, on again when busReturn fires
-    bool asleep, busAfterSleep, lostToSleep;  // systemSleep: between suspend and resume; resume could not power on
-    IOPMDriverAssertionID idleHold;           // while a host is attached (setHostPresent; idleHoldCall only)
+    bool returning;            // off the bus for forceReEnumeration, on again when busReturn fires
+    bool asleep, lostToSleep;  // systemSleep: between suspend and resume; resume could not power on
+    volatile bool stopping;
+    IOPMDriverAssertionID idleHold;  // while a host is attached (setHostPresent; idleHoldCall only)
     thread_call_t idleHoldCall;
     volatile bool idleWanted;  // what setHostPresent last asked idleHoldCall for
+    bool cableAttached() const;
+    void syncCableState();
     void setHostPresent(bool present);
     static void applyIdleHold(thread_call_param_t owner, thread_call_param_t);
 
@@ -200,49 +224,30 @@ class SwitchXUDC : public IOUSBDeviceController {
     static void interruptOccurred(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void busReturned(OSObject *owner, IOTimerEventSource *sender);
     static void settleTimerFired(OSObject *owner, IOTimerEventSource *sender);
-    static void waitForSettle(void *context, uint32_t mask, uint64_t remainingNs);
-    void sleepForSettle(uint32_t mask, uint64_t remainingNs);
-    void waitForSettling(uint32_t mask);
-
-    class DciOp {
-        SwitchXUDC *self;
-        uint32_t mask;
-
-    public:
-        DciOp(SwitchXUDC *owner, uint32_t bits) : self(owner), mask(bits)
-        {
-            self->waitForSettling(mask);
-            self->settlingDcis |= mask;
-        }
-
-        ~DciOp()
-        {
-            end();
-        }
-
-        void end()
-        {
-            if (!mask)
-                return;
-            self->settlingDcis &= ~mask;
-            mask = 0;
-            if (self->settleBlockedWaiters && self->settleGate)
-                self->settleGate->commandWakeup(&self->settleWaiters, false);
-            if (self->settleDeferredDrain && !self->settlingDcis) {
-                self->settleDeferredDrain = false;
-                self->drainSoon();
-            }
-        }
-    };
+    void armSettleTimer();
+    void recomputeSettlingMask();
+    void abortSettles();
+    void finishDciSettle(uint32_t dci, SettleOp op, SettleStatus status);
+    void finishEp0Settle(SettleOp op);
+    void runPendingOp(uint32_t dci);
+    void startSetHalt(uint32_t dci, bool halt);
+    void startHaltAfterBabble(uint32_t dci);
+    void startResetSequence(uint32_t dci);
+    void startDisableEndpoint(uint32_t dci);
+    void stopIfNoActiveEndpoints();
+    void emergencyDisconnect(const char *reason);
+    void dropAllAfterDisconnect();
 
     bool endReturn();
     void portEvent();
     void setupEvent(const Event &e);
+    void deliverSetup(const uint8_t packet[8], uint16_t seq, bool alreadyDropped);
     void transferEvent(const Event &e);
     void ep0Complete(const Event &e);
     IOReturn ep0Io(_IOUSBDeviceIORequestTag *request, bool in);
     void ep0Kick();
     void ep0Cancel(IOReturn status);
+    void ep0CancelNow(IOReturn status);
     enum class Admit : uint8_t {
         Queued,
         Wait,
@@ -265,11 +270,12 @@ class SwitchXUDC : public IOUSBDeviceController {
     void smmuBegin();
     const Run *viewOf(const Request &r, uint32_t runCount, uint32_t *count);
     uint32_t bounceBytes(const Run *runs, uint32_t count, uint32_t length, uint32_t mps, bool out);
-    bool remap(Request &r, uint32_t runCount);
+    bool remap(Request &r, uint32_t runCount, bool writable);
     void releaseMemory(Request &r);
     void drainSoon();
     Admit admit(uint32_t dci, Request &r, HeldTrb *last);
-    void startSerial(uint32_t dci);
+    bool startSerial(uint32_t dci);
+    void releaseSerial(uint32_t dci);
     void serialPiece(uint32_t dci);
     void serialEvent(uint32_t dci, const Decision &d);
     void complete(uint32_t dci, IOReturn status, uint32_t actual, const Decision *event);
@@ -283,6 +289,7 @@ class SwitchXUDC : public IOUSBDeviceController {
     void failHeadIsoc(uint32_t dci, IOReturn status);
     void finishIsoc(_IOUSBDeviceIORequestTag *request, IOReturn status);
     void cancelIsoc(uint32_t dci, IOReturn status);
+    void completeIsocCancelSlice(uint32_t dci);
     bool runsOf(Request &r, uint32_t *runCount, uint32_t *covered);
     void oddEvent(uint32_t dci, const Event &e, uint32_t index, const char *what);
     int poolTake();
@@ -293,7 +300,11 @@ class SwitchXUDC : public IOUSBDeviceController {
         return (pool.va != nullptr) && pa >= pool.pa && pa < static_cast<uint64_t>(pool.pa) + pool.size;
     }
 
+    void stagePiecesAndSync(Request &r, Piece *pieces, uint32_t count, uint32_t bounces, bool out);
+    void beginCancel(uint32_t dci, IOReturn status, bool isoch);
     void cancel(uint32_t dci, IOReturn status);
+    void cancelUnqueued(uint32_t dci, IOReturn status);
+    void completeCancelSlice(uint32_t dci);
     void finish(_IOUSBDeviceIORequestTag *request, IOReturn status, uint32_t actual);
     static bool copy(_IOUSBDeviceIORequestTag *request, uint32_t offset, uint8_t *bytes, uint32_t length,
                      bool toDevice);
@@ -316,6 +327,9 @@ class SwitchXUDC : public IOUSBDeviceController {
 public:
     bool begin(IOService *provider, char *why, size_t whySize);
     static SwitchXUDC *running;
+    static SwitchXUDC *retainRunning();
+    static void setRunning(SwitchXUDC *controller);
+    static void clearRunning(SwitchXUDC *controller);
     IOReturn portOwner(bool host);
     void vbusChanged();
     IOReturn systemSleep(bool entering);
@@ -347,8 +361,11 @@ public:
 
     int getConnectionSpeed() override
     {
-        return speed == kSpeedNone ? kSpeedHigh : speed;
-    }  // always a cable
+        if (!cableAttached())
+            return kSpeedNone;
+        const int current = __atomic_load_n(&speed, __ATOMIC_ACQUIRE);
+        return current == kSpeedNone ? kSpeedHigh : current;
+    }
 
     IOReturn provideEndpointIDsForConfiguration(OSArray *interfaces, uint8_t *ids) override;
 

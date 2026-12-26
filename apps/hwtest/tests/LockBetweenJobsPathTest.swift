@@ -52,15 +52,13 @@ struct LockBetweenJobsPathTest: GPUPathTest {
     }
 
     func exercise(_ gpu: GPU, _: TestContext, _ metrics: inout Metrics) async throws -> [String] {
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: Self.side, .height: Self.side, .bytesPerElement: 4, .bytesPerRow: Self.rowBytes,
-            .allocSize: Self.rowBytes * Self.side, .pixelFormat: 0x4247_5241,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface creation failed") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.side, height: Self.side, mipmapped: false
+        let surface = try GPU.makeBGRA8Surface(width: Self.side, height: Self.side, rowBytes: Self.rowBytes)
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            Self.side,
+            Self.side,
+            usage: [.renderTarget, .shaderRead]
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture over the IOSurface")
         }
@@ -70,12 +68,7 @@ struct LockBetweenJobsPathTest: GPUPathTest {
         var locks = 0, halfDrawn = 0
         for _ in 0 ..< Self.rounds {
             _ = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, texture, clear: MTLClearColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1))
             }
             let seen = Seen()
             let stopped = DispatchSemaphore(value: 0)
@@ -100,11 +93,7 @@ struct LockBetweenJobsPathTest: GPUPathTest {
                 halfDrawn += seen.halfDrawn
             }
             let draw = try gpu.commit { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = .load
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!
                 encoder.setRenderPipelineState(pipeline)
                 var corners = GPU.pixelQuad(0, 0, Self.side, Self.side, width: Self.side, height: Self.side)
                 encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

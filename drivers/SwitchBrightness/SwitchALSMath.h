@@ -106,16 +106,31 @@ inline uint32_t leewayUS(uint32_t intervalUS)
     return fraction < kMaxLeewayUS ? fraction : kMaxLeewayUS;
 }
 
-// Always report the first sample after enable/wake/re-subscribe, transitions into/out of 0 lux, or a lux change
-// exceeding the ~3% deadband (1 lux below 32 lux) so steady readings do not allocate and dispatch IOHIDEvents.
+constexpr uint32_t kMinLuxDelta = 3;
+constexpr uint32_t kSteadyMaxIntervalUS = 1000000;
+constexpr unsigned kSteadyBackoffSamples = 4;
+
+// Always report the first sample after enable/wake/re-subscribe or a lux change exceeding max(lastLevel / 32,
+// kMinLuxDelta), so dark-room 0..3 lux noise never triggers CoreBrightness ramp storms.
 inline bool shouldReport(bool hasLast, uint32_t lastLevel, uint32_t level)
 {
     if (!hasLast)
         return true;
-    if ((level == 0) != (lastLevel == 0))
-        return true;
     const uint32_t diff = level > lastLevel ? level - lastLevel : lastLevel - level;
-    return diff > lastLevel / 32;
+    const uint32_t threshold = lastLevel / 32 > kMinLuxDelta ? lastLevel / 32 : kMinLuxDelta;
+    return diff > threshold;
+}
+
+inline uint32_t nextPollIntervalUS(uint32_t baseUS, uint32_t currentUS, unsigned steadyCount)
+{
+    const uint32_t floorUS = baseUS > kSampleUS ? baseUS : kSampleUS;
+    if (steadyCount < kSteadyBackoffSamples)
+        return floorUS;
+    const uint32_t cur = currentUS > floorUS ? currentUS : floorUS;
+    if (steadyCount % kSteadyBackoffSamples != 0)
+        return cur;
+    const uint32_t ceiling = floorUS > kSteadyMaxIntervalUS ? floorUS : kSteadyMaxIntervalUS;
+    return cur <= ceiling / 2 ? cur * 2 : ceiling;
 }
 }  // namespace switch_als
 #endif

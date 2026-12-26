@@ -20,9 +20,9 @@ enum switch_prefs_result {
 };
 
 /*
- * A binary plist (bplist00, cfprefsd's format) or an XML one as the setup writes it (<key>name</key><true/>, no
- * whitespace); at most 8 ASCII keys. A binary plist keeps its length: the top-level dictionary shrinks where it is, the
- * dropped entries' objects stay behind unreferenced. Only a DROPPED buffer is a plist to write back.
+ * A binary plist (bplist00, cfprefsd's format) or an XML one (<key>name</key> followed by optional whitespace and
+ * <true/> or <false/>); at most 8 ASCII keys. A binary plist keeps its length: the top-level dictionary shrinks where
+ * it is, the dropped entries' objects stay behind unreferenced. Only a DROPPED buffer is a plist to write back.
  */
 enum switch_prefs_result switch_prefs_drop_keys(uint8_t *plist, size_t *length, const char *const *keys, size_t count);
 
@@ -43,5 +43,12 @@ size_t switch_prefs_add_room(size_t length);
  * False when `ours` sets nothing, or sets a value of another kind: the caller then writes its own file.
  */
 bool switch_prefs_holds(const uint8_t *plist, size_t length, const char *ours, size_t ours_length);
+
+/*
+ * Whether `plist` (binary or XML) holds every key in `ours` with its value (as switch_prefs_holds) and none of the
+ * `not_true` keys is set to <true/> (missing or <false/> both pass; a non-boolean value fails).
+ */
+bool switch_prefs_policy_holds(const uint8_t *plist, size_t length, const char *ours, size_t ours_length,
+                               const char *const *not_true, size_t not_true_count);
 
 #endif /* SWITCH_PREFS_H */

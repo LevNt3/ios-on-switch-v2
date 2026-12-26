@@ -314,6 +314,11 @@ TESTS: dict[str, bool] = {
             'gpu.decode.views',
             'gpu.decode.view_lifetime',
             'gpu.decode.upload_cost',
+            'gpu.3d.pipeline',
+            'gpu.3d.shadows_lighting',
+            'gpu.3d.instanced_msaa',
+            'gpu.3d.deferred_mrt',
+            'gpu.3d.pacing',
             'gpu.gm20b.fetch_list',
             'gpu.gm20b.fetch_long',
             'gpu.gm20b.fetch_strip_restart',
@@ -339,6 +344,7 @@ TESTS: dict[str, bool] = {
             'gpu.gm20b.stencil_byte_copies',
             'gpu.gm20b.kernel_ycbcr_one_plane',
             'gpu.gm20b.kernel_converted_write',
+            'gpu.gm20b.level_view_stores',
             'gpu.gm20b.draw_five_dynamic_strides',
             'gpu.gm20b.reach_shapes',
             'gpu.gm20b.resolve_codes',
@@ -590,7 +596,9 @@ TESTS: dict[str, bool] = {
     'display.scanout_routes': False,
     'display.plain_surfaces': False,
     'display.snapshot': False,
+    'display.cde': False,
     'display.wake_gpu': True,
+    'power.sc7_sleep': True,
     'display.planes_cropped': False,
     'display.plane_tags': False,
     'display.x1.overlay_block_yuv': False,
@@ -613,6 +621,7 @@ TESTS: dict[str, bool] = {
     'ui.list': False,
     'ui.renderbox': False,
     'ui.compressed_image': False,
+    'ui.spinner': False,
     'ui.video_alpha': False,
     'pacing.metal_layer': False,
     'pacing.text': False,
@@ -622,6 +631,14 @@ TESTS: dict[str, bool] = {
     'ui.scale_pacing': False,
     'ui.title_scroll': False,
     'anim.timing': False,
+    'gpu.compositor_breakdown': False,
+    'ui.cc_widgets_pacing': False,
+    'hitch.theory.vm_madvise_churn': False,
+    'hitch.theory.view_material_burst': False,
+    'hitch.theory.surface_size_churn': False,
+    'hitch.theory.storage_io_scroll': False,
+    'hitch.theory.deadline_recovery': False,
+    'ui.touch_scroll_ab': True,
     'sensor.accelerometer': False,
     'sensor.gyroscope': False,
     'sensor.device_motion': False,
@@ -636,6 +653,7 @@ TESTS: dict[str, bool] = {
     'storage.sequential': False,
     'storage.random': False,
     'storage.io': False,
+    'storage.mixed_ui': False,
     'cpu.single': False,
     'cpu.multi': False,
     'a64x.self': False,
@@ -646,6 +664,8 @@ TESTS: dict[str, bool] = {
     'crypto.local_authentication': False,
     'system.identity': False,
     'system.power': False,
+    'system.sc7_ready': False,
+    'system.last_boot_clean': False,
     'system.thermal': False,
     'system.soctherm_throttle': False,
     'system.memory': False,
@@ -690,6 +710,8 @@ TESTS: dict[str, bool] = {
     'system.overlay_app_records': False,
     'system.icon_cache': False,
     'system.icon_cache_reset': False,
+    'system.icon_burst': False,
+    'system.os_pulse': False,
     'system.widgets_render': False,
     'ui.icon_render': False,
     'system.snapshot_purgeable': False,
@@ -724,6 +746,9 @@ BY_IOS: dict[str, dict[str, bool]] = {
         'gpu.ca.glass_axes': False,
         'gpu.ca.glass_split': False,
         'gpu.ca.fetch_routes': False,
+        'gpu.gm20b.ca_variable_blur_routes': False,
+        'gpu.gm20b.ca_variable_blur_routes_xr': False,
+        'gpu.gm20b.ca_variable_blur_routes_half': False,
         'metal4.device': False,
         'metal.archive.framework': False,
         'ui.glass_ab': False,
@@ -741,6 +766,10 @@ BY_IOS: dict[str, dict[str, bool]] = {
         'pacing.glass_over': False,
         'pacing.glass_under': False,
         'system.no_camera': False,
+        'compute.amx_offload': False,
+        'images.vic_offload': False,
+        'cpu.phase3_crypto_compression': False,
+        'cpu.phase3_jsc_smoke': False,
         'video.frame_processor': False,
         'gpu.x1.buffer_zero': False,
         'gpu.x1.clean_l2_syncpoint': False,
@@ -805,6 +834,19 @@ OPEN: dict[str, str] = {
         "target's codes where an M4 Max holds halves; 19:18: BGR5A1 blue 1 code off at 1 triangle and 3 at 2 (the "
         'case triples what it reads), 4x BGRA8Unorm_sRGB 1 code at 2 triangles, every other case exact'
     ),
+    'gpu.gm20b.level_view_stores': (
+        "built, unjudged: a kernel's store through a texture header of one level alone; the driver's level headers "
+        'have been sampled on the device and never stored through'
+    ),
+    'gpu.gm20b.ca_variable_blur_routes': (
+        "built, unjudged: Core Animation's variable blur pyramid by its compute kernels beside its render passes; no "
+        'device has drawn either, and the 2 codes the two may differ by is a guess'
+    ),
+    'gpu.gm20b.ca_variable_blur_routes_xr': (
+        'built, unjudged: the same into a BGR10_XR target, an extended-range context, whose base copy reads an '
+        'extended-range surface into a half-float pyramid'
+    ),
+    'gpu.gm20b.ca_variable_blur_routes_half': ('built, unjudged: the same into an RGBA16Float target'),
     'gpu.gm20b.plain_rows_quarter_turns': (
         "an M4 Max stores a quarter-turned pass's frame tiles concurrently: no fixed order fits the rows it keeps "
         "(40x40 fits the upper tile row later; 72x40 to 136x100 fit the driver's order best and still miss, and the "

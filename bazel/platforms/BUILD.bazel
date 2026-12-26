@@ -48,6 +48,7 @@ platform(
         "@platforms//os:ios",
         "@platforms//cpu:arm64",
         ":user",
+        "@rules_go//go/toolchain:cgo_on",
     ],
 )
 
@@ -90,4 +91,5 @@ platform(
 string_flag(
     name = "outer",
     build_setting_default = "",
+    scope = "target",
 )

@@ -30,12 +30,12 @@
 #include <stdint.h>
 #include <string.h>
 #include <IOKit/IOLib.h>
-#include <IOKit/IOLocks.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include "SwitchHID.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 // IOHIDEventService's reserved slot n is vtable slot 190 + n in both builds' IOHIDFamily: 21H461's from its
@@ -67,17 +67,22 @@ constexpr const char *kPlugIn = "IOHIDFamily.kext/PlugIns/IOHIDLib.plugin";
 
 IOService *motionDevice;
 IONotifier *notifier;
+IOLock *installLock;
 uintptr_t *original;  // the event driver class's vtable, and the copy every motion event driver of the boot gets
 uintptr_t *table;
 uintptr_t originalDispatch;
 uintptr_t originalCopyProperty;
-// copyEventForClient runs on the user client's thread, not the event driver's work loop (IOHIDEventService.h), while
-// dispatchEvent replaces the event on the work loop: both run in thread context, never primary IRQ.
-IOLock *lock;
+
+IOLock *latestLock;
 OSObject *latest;
 #if DEVELOPMENT || DEBUG
 uint64_t copies;
 #endif
+
+IOLock *ensureInstallLock()
+{
+    return switch_lazy_lock(installLock);
+}
 
 template <typename R, typename... A> R call(void *object, unsigned slot, A... args)
 {
@@ -86,37 +91,40 @@ template <typename R, typename... A> R call(void *object, unsigned slot, A... ar
 
 void keep(OSObject *event)
 {
-    if (!event && !__atomic_load_n(&latest, __ATOMIC_RELAXED))
+    if (!__atomic_load_n(&latestLock, __ATOMIC_ACQUIRE))
+        return;
+    if (!event && !__atomic_load_n(&latest, __ATOMIC_ACQUIRE))
         return;
     if (event)
         event->retain();
-    IOLockLock(lock);
+    IOLockLock(latestLock);
     const OSObject *replaced = latest;
-    __atomic_store_n(&latest, event, __ATOMIC_RELAXED);
-    IOLockUnlock(lock);
+    __atomic_store_n(&latest, event, __ATOMIC_RELEASE);
+    IOLockUnlock(latestLock);
     OSSafeReleaseNULL(replaced);
 }
 
 // NOLINTBEGIN(misc-const-correctness): IOHIDEventService's slots, their parameters as declared
 void dispatch(IOService *driver, OSObject *event, IOOptionBits options)
 {
-    reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(originalDispatch)(driver, event, options);
+    const uintptr_t orig = __atomic_load_n(&originalDispatch, __ATOMIC_ACQUIRE);
+    reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(orig)(driver, event, options);
     keep(event);
 }
 
 OSObject *copyEventForClient(IOService *, OSObject *, IOOptionBits, void *)
 {
-    if (!__atomic_load_n(&latest, __ATOMIC_RELAXED))
+    if (!__atomic_load_n(&latestLock, __ATOMIC_ACQUIRE) || !__atomic_load_n(&latest, __ATOMIC_ACQUIRE))
         return nullptr;
-    IOLockLock(lock);
+    IOLockLock(latestLock);
     OSObject *event = latest;
-    if (event) {
+    if (event)
         event->retain();
+    IOLockUnlock(latestLock);
 #if DEVELOPMENT || DEBUG
-        __atomic_store_n(&copies, copies + 1, __ATOMIC_RELAXED);
+    if (event)
+        __atomic_fetch_add(&copies, 1, __ATOMIC_RELAXED);
 #endif
-    }
-    IOLockUnlock(lock);
     return event;
 }
 
@@ -124,8 +132,8 @@ OSObject *copyPropertyForClient(const IOService *driver, const char *key, void *
 {
     if (key && strcmp(key, "QueueSize") == 0)
         return OSNumber::withNumber(kQueueSize, 32);
-    return reinterpret_cast<OSObject *(*)(const IOService *, const char *, void *)>(originalCopyProperty)(driver, key,
-                                                                                                          context);
+    const uintptr_t orig = __atomic_load_n(&originalCopyProperty, __ATOMIC_ACQUIRE);
+    return reinterpret_cast<OSObject *(*)(const IOService *, const char *, void *)>(orig)(driver, key, context);
 }
 
 bool openForClient(IOService *, IOService *, IOOptionBits, OSDictionary *properties, void **context)
@@ -153,30 +161,32 @@ void publishPlugIn(IOService *driver)
     OSSafeReleaseNULL(merged);
 }
 
-// The lock and the vtable copy, once a boot: the copy outlives every driver that uses it.
+// The vtable copy, once a boot under installLock: the copy outlives every driver that uses it.
 bool makeTable(uintptr_t *vtable)
 {
-    IOLock *created = IOLockAlloc();
+    if (!__atomic_load_n(&latestLock, __ATOMIC_ACQUIRE)) {
+        IOLock *lock = IOLockAlloc();
+        if (!lock) {
+            IOLog("SwitchHID: device motion fast path off: no memory\n");
+            return false;
+        }
+        __atomic_store_n(&latestLock, lock, __ATOMIC_RELEASE);
+    }
     auto *copy = static_cast<uintptr_t *>(IOMalloc(kSlots * sizeof(uintptr_t)));
-    if (!created || !copy) {
-        if (created)
-            IOLockFree(created);
-        if (copy)
-            IOFree(copy, kSlots * sizeof(uintptr_t));
+    if (!copy) {
         IOLog("SwitchHID: device motion fast path off: no memory\n");
         return false;
     }
     memcpy(copy, vtable, kSlots * sizeof(uintptr_t));
-    originalDispatch = copy[kDispatch];
-    originalCopyProperty = copy[kCopyPropertyForClient];
+    __atomic_store_n(&originalDispatch, copy[kDispatch], __ATOMIC_RELEASE);
+    __atomic_store_n(&originalCopyProperty, copy[kCopyPropertyForClient], __ATOMIC_RELEASE);
     copy[kDispatch] = reinterpret_cast<uintptr_t>(&dispatch);
     copy[kCopyEventForClient] = reinterpret_cast<uintptr_t>(&copyEventForClient);
     copy[kCopyPropertyForClient] = reinterpret_cast<uintptr_t>(&copyPropertyForClient);
     copy[kOpenForClient] = reinterpret_cast<uintptr_t>(&openForClient);
     copy[kCloseForClient] = reinterpret_cast<uintptr_t>(&closeForClient);
-    __atomic_store_n(&lock, created, __ATOMIC_RELEASE);
     original = vtable;
-    table = copy;
+    __atomic_store_n(&table, copy, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -190,18 +200,23 @@ bool install(IOService *driver)
               page, usage);
         return false;
     }
-    uintptr_t *const vtable = *reinterpret_cast<uintptr_t **>(driver);
-    if (table && vtable != original) {
+    uintptr_t *const vtable = __atomic_load_n(reinterpret_cast<uintptr_t **>(driver), __ATOMIC_ACQUIRE);
+    uintptr_t *tbl = __atomic_load_n(&table, __ATOMIC_ACQUIRE);
+    if (tbl && vtable == tbl)
+        return true;
+    if (tbl && vtable != original) {
         IOLog("SwitchHID: device motion fast path off: a new event driver of another class\n");
         return false;
     }
-    if (!table && !makeTable(vtable))
-        return false;
+    if (!tbl) {
+        if (!makeTable(vtable))
+            return false;
+        tbl = __atomic_load_n(&table, __ATOMIC_ACQUIRE);
+    }
     keep(nullptr);
     publishPlugIn(driver);
     driver->setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,locationd");
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    *reinterpret_cast<uintptr_t **>(driver) = table;
+    __atomic_store_n(reinterpret_cast<uintptr_t **>(driver), tbl, __ATOMIC_RELEASE);
 #if DEVELOPMENT || DEBUG
     IOLog("SwitchHID: device motion fast path on (event driver slots 199/200 answer 0xff0c/0x5)\n");
 #endif
@@ -214,15 +229,24 @@ bool install(IOService *driver)
 bool published(void *, void *, IOService *driver, IONotifier *)
 {
     const IOService *interface = driver ? driver->getProvider() : nullptr;
-    if (interface && interface->getProvider() == motionDevice && *reinterpret_cast<uintptr_t **>(driver) != table)
+    if (!interface || interface->getProvider() != __atomic_load_n(&motionDevice, __ATOMIC_ACQUIRE))
+        return true;
+    IOLock *lock = ensureInstallLock();
+    if (!lock)
+        return true;
+    IOLockLock(lock);
+    uintptr_t *const vtable = __atomic_load_n(reinterpret_cast<uintptr_t **>(driver), __ATOMIC_ACQUIRE);
+    if (vtable != __atomic_load_n(&table, __ATOMIC_ACQUIRE))
         (void)install(driver);
+    IOLockUnlock(lock);
     return true;
 }
 }  // namespace
 
 void switch_hid_fastpath_watch(IOService *device)
 {
-    motionDevice = device;
+    (void)ensureInstallLock();
+    __atomic_store_n(&motionDevice, device, __ATOMIC_RELEASE);
     OSDictionary *matching = IOService::serviceMatching("IOHIDEventDriver");
     if (matching)
         notifier = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, &published, nullptr);
@@ -233,7 +257,7 @@ void switch_hid_fastpath_watch(IOService *device)
 
 void switch_hid_forget_latest(const IOService *device)
 {
-    if (device == motionDevice && __atomic_load_n(&lock, __ATOMIC_ACQUIRE))
+    if (device == __atomic_load_n(&motionDevice, __ATOMIC_ACQUIRE) && __atomic_load_n(&table, __ATOMIC_ACQUIRE))
         keep(nullptr);
 }
 

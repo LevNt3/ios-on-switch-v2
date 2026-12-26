@@ -88,8 +88,13 @@ extern "C" int tgm_cpu_view_of(void *client, uint32_t id, struct tgm_cpu_view *o
 	if (map && (!md || map->getLength() != md->getLength())) {
 		mapped = -1;
 	} else if (map) {
-		*out = {client, map->getAddressTask(), map->getAddress(), map->getLength(),
-			0,      map->getMapOptions(),  nullptr};
+		*out = {client,
+			map->getAddressTask(),
+			map->getAddress(),
+			map->getLength(),
+			0,
+			map->getMapOptions(),
+			nullptr};
 	}
 	c->release();
 	return mapped;
@@ -124,8 +129,9 @@ extern "C" int tgm_cpu_view_remap(const struct tgm_cpu_view *view, void *memory,
 	auto *md = static_cast<IOMemoryDescriptor *>(memory);
 	if (!md || md->getLength() < offset + view->length)
 		return -22;
-	const IOOptionBits options = (view->options & ~uint32_t(kIOMapAnywhere)) | kIOMapOverwrite |
-				     kIOMapUnique | (prefault ? kIOMapPrefault : 0);
+	const IOOptionBits options = (view->options & ~uint32_t(kIOMapAnywhere | kIOMapPrefault)) |
+				     kIOMapOverwrite | kIOMapUnique |
+				     (prefault ? kIOMapPrefault : 0);
 	const IOMemoryMap *map = md->createMappingInTask(
 		static_cast<task_t>(view->task), view->address, options, offset, view->length);
 	if (!map)
@@ -218,13 +224,13 @@ SwitchGpuSurfaceMatch surfacePages(OSObject *surface, const uint64_t *pages, uin
 }
 }
 
-extern "C" OSObject *switch_gpu_surface_hold(uint32_t id, void *task, const uint64_t *pages,
-					     uint32_t count)
+extern "C" OSObject *switch_gpu_surface_hold_existing(OSObject *surface, uint32_t id,
+						      const uint64_t *pages, uint32_t count,
+						      int prepared)
 {
-	OSObject *surface = tgm_surface_lookup(id, task);
 	if (!surface)
 		return nullptr;
-	const auto match = surfacePages(surface, pages, count);
+	const auto match = surfacePages(surface, pages, count, prepared != 0);
 	if (match != SwitchGpuSurfaceMatch::Match) {
 		auto *memory = tegra_vic_ios_memory(surface);
 		IOLog("SwitchGPU: IOSurface %u import rejected (%u): %u pages, allocation %llu at "
@@ -232,12 +238,21 @@ extern "C" OSObject *switch_gpu_surface_hold(uint32_t id, void *task, const uint
 		      id, unsigned(match), count, tegra_vic_ios_alloc_size(surface),
 		      at<uint64_t>(surface, OriginalIOSurface::baseOffset),
 		      memory ? memory->getLength() : 0);
-	}
-	if (match != SwitchGpuSurfaceMatch::Match) {
-		surface->release();
 		return nullptr;
 	}
+	surface->retain();
 	return surface;
+}
+
+extern "C" OSObject *switch_gpu_surface_hold(uint32_t id, void *task, const uint64_t *pages,
+					     uint32_t count)
+{
+	OSObject *surface = tgm_surface_lookup(id, task);
+	if (!surface)
+		return nullptr;
+	OSObject *held = switch_gpu_surface_hold_existing(surface, id, pages, count, 0);
+	surface->release();
+	return held;
 }
 
 extern "C" int switch_gpu_surface_pages_match(uint32_t id, void *task, const uint64_t *pages,
@@ -250,6 +265,23 @@ extern "C" int switch_gpu_surface_pages_match(uint32_t id, void *task, const uin
 	return 1;
 }
 
+extern "C" int switch_gpu_surface_geometry_held(OSObject *surface,
+						SwitchGpuSurfaceGeometry *geometry)
+{
+	if (!surface || !geometry)
+		return -22;
+	*geometry = {tegra_vic_ios_width(surface),
+		     tegra_vic_ios_height(surface),
+		     tegra_vic_ios_bytes_per_row(surface),
+		     tegra_vic_ios_alloc_size(surface),
+		     tegra_gm20b_ios_bpe(surface),
+		     tegra_gm20b_ios_element_width(surface),
+		     tegra_gm20b_ios_element_height(surface),
+		     tegra_vic_ios_plane_count(surface),
+		     at<uint64_t>(surface, OriginalIOSurface::clientMemory) != 0};
+	return 0;
+}
+
 extern "C" int switch_gpu_surface_geometry(uint32_t id, void *task, const uint64_t *pages,
 					   uint32_t count, SwitchGpuSurfaceGeometry *geometry)
 {
@@ -258,15 +290,7 @@ extern "C" int switch_gpu_surface_geometry(uint32_t id, void *task, const uint64
 		return -22;
 	const auto match = surfacePages(surface, pages, count);
 	if (match == SwitchGpuSurfaceMatch::Match)
-		*geometry = {tegra_vic_ios_width(surface),
-			     tegra_vic_ios_height(surface),
-			     tegra_vic_ios_bytes_per_row(surface),
-			     tegra_vic_ios_alloc_size(surface),
-			     tegra_gm20b_ios_bpe(surface),
-			     tegra_gm20b_ios_element_width(surface),
-			     tegra_gm20b_ios_element_height(surface),
-			     tegra_vic_ios_plane_count(surface),
-			     at<uint64_t>(surface, OriginalIOSurface::clientMemory) != 0};
+		switch_gpu_surface_geometry_held(surface, geometry);
 	surface->release();
 	return match == SwitchGpuSurfaceMatch::Match ? 0 : -22;
 }
@@ -439,8 +463,8 @@ extern "C" int tgm_cpu_view_at(void *task, struct tgm_coh *c, uint64_t fault_va,
 	if (!surface) {
 		const uint32_t id = tgm_coh_surface_id(c);
 		lookedUp = id ? tgm_surface_lookup(id, task) : nullptr;
-		if (!lookedUp ||
-		    surfacePages(lookedUp, pages.pas, pages.npages) != SwitchGpuSurfaceMatch::Match) {
+		if (!lookedUp || surfacePages(lookedUp, pages.pas, pages.npages) !=
+					 SwitchGpuSurfaceMatch::Match) {
 			if (lookedUp)
 				lookedUp->release();
 			return 0;
@@ -487,9 +511,14 @@ extern "C" void tgm_cpu_view_hold(struct tgm_cpu_view *view, int hold)
 	}
 }
 
-extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *task,
-					      uint32_t access, switch_gpu_backing **out,
-					      switch_gpu_cpu_lease **owned, void **descriptor)
+namespace
+{
+using NativeSurfacePrepareFn = int (*)(OSObject *, uint32_t, void *, uint32_t,
+				       switch_gpu_backing **, switch_gpu_cpu_lease **);
+
+int prepareSurface(void *object, uint32_t id, void *task, uint32_t options,
+		   NativeSurfacePrepareFn prepareFn, switch_gpu_backing **out,
+		   switch_gpu_cpu_lease **owned, void **descriptor)
 {
 	*out = nullptr;
 	*owned = nullptr;
@@ -498,14 +527,12 @@ extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *t
 	auto *memory = surface ? tegra_vic_ios_memory(surface) : nullptr;
 	if (!memory)
 		return -22;
-	int result = SwitchMemoryAttachment::enterCpu(memory, true);
+	int result = SwitchMemoryAttachment::enterCpu(memory, (options & 2u) != 0);
 	if (result)
 		return result;
 	*descriptor = memory;
-	if (switch_native_surface_prepare_gpu)
-		result = switch_native_surface_prepare_gpu(
-			surface, id, task, (access & SWITCH_GPU_BACKING_WRITE ? 0u : 1u) | 2u, out,
-			owned);
+	if (prepareFn)
+		result = prepareFn(surface, id, task, options, out, owned);
 	if (!result && bool(*out) != bool(*owned))
 		result = -22;
 	if (result) {
@@ -519,38 +546,25 @@ extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *t
 	}
 	return result;
 }
+}  // namespace
+
+extern "C" int switch_gpu_surface_prepare_gpu(void *object, uint32_t id, void *task,
+					      uint32_t access, switch_gpu_backing **out,
+					      switch_gpu_cpu_lease **owned, void **descriptor)
+{
+	const uint32_t options = (access & SWITCH_GPU_BACKING_WRITE ? 0u : 1u) | 2u;
+	return prepareSurface(object, id, task, options, switch_native_surface_prepare_gpu, out,
+			      owned, descriptor);
+}
 
 extern "C" int switch_gpu_surface_prepare_cpu(void *object, uint32_t id, void *task,
 					      uint32_t access, switch_gpu_backing **out,
 					      switch_gpu_cpu_lease **owned, void **descriptor)
 {
-	*out = nullptr;
-	*owned = nullptr;
-	*descriptor = nullptr;
-	auto *surface = static_cast<OSObject *>(object);
-	auto *memory = surface ? tegra_vic_ios_memory(surface) : nullptr;
-	if (!memory)
-		return -22;
 	const uint32_t options = (access & SWITCH_GPU_BACKING_WRITE ? 0u : 1u) |
 				 (access & SWITCH_GPU_BACKING_CPU_AVOID_SYNC ? 2u : 0u);
-	int result = SwitchMemoryAttachment::enterCpu(memory, options & 2);
-	if (result)
-		return result;
-	*descriptor = memory;
-	if (switch_native_surface_prepare)
-		result = switch_native_surface_prepare(surface, id, task, options, out, owned);
-	if (!result && bool(*out) != bool(*owned))
-		result = -22;
-	if (result) {
-		if (*owned)
-			switch_gpu_backing_cpu_release_owned(owned, 0);
-		if (*out)
-			switch_gpu_backing_release(*out);
-		switch_gpu_surface_finish(*descriptor);
-		*out = nullptr;
-		*descriptor = nullptr;
-	}
-	return result;
+	return prepareSurface(object, id, task, options, switch_native_surface_prepare, out, owned,
+			      descriptor);
 }
 
 extern "C" int switch_native_surface_gpu_admission(OSObject *, uint32_t, switch_gpu_backing *)

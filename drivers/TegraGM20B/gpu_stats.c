@@ -523,20 +523,6 @@ void tgm_stats_mem(u64 ms)
 #undef MEAN_US
 }
 
-const char *tgm_prof_name(unsigned int c, char *buf, unsigned int len)
-{
-	static const char *const size[] = {"full", "mid", "small"};
-	static const char *const other[] = {"pass", "sync",  "compute", "copy",
-					    "2D",   "state", "fence"};
-	if (c < TGM_PC_PASS) {
-		scnprintf(buf, len, "%s %s %s%s", c < TGM_PC_CLEAR ? "draw" : "clear",
-			  size[(c % 12) / 4], c & 2 ? "pitch" : "block", c & 1 ? " MSAA" : "");
-	} else {
-		scnprintf(buf, len, "%s", other[c - TGM_PC_PASS]);
-	}
-	return buf;
-}
-
 void tgm_stats_l2_inval_window(void)
 {
 	const u32 total = __atomic_exchange_n(&tgm_stats.l2_inval, 0, __ATOMIC_RELAXED);

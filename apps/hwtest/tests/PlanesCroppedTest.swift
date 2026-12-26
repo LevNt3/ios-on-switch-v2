@@ -24,20 +24,15 @@ struct PlanesCroppedTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let (before, unread) = PlanesTest.totals(Self.counters)
         guard before.count == Self.counters.count else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(
-                KernelSysctl.unreadable("kern.switch_planes_*", unread, flag: "--//bazel:stats_frame"), metrics
-            )
+            return KernelSysctl.skipOutcome("kern.switch_planes_*", unread, flag: "--//bazel:stats_frame")
         }
         guard let clip = Clip.all.first(where: { $0.codec == .h264 && $0.height == 1080 }) else {
             return .skip("no H.264 1080p clip")
         }
         let asset = AVURLAsset(url: context.media.appendingPathComponent(clip.file))
         let duration = try await asset.load(.duration)
-        nonisolated(unsafe) let source = asset
         let (item, player) = await MainActor.run { () -> (AVPlayerItem, AVPlayer) in
-            let item = AVPlayerItem(asset: source)
+            let item = AVPlayerItem(asset: asset)
             return (item, AVPlayer(playerItem: item))
         }
         let turnedFrom = await Self.request(.portrait)
@@ -59,14 +54,7 @@ struct PlanesCroppedTest: HWTest {
             metrics.set("restored", await Self.turnBack(turnedFrom))
             return .skip("the scene stayed landscape: no unturned video layer reaches window B", metrics)
         }
-        let ended = Waiter<Bool>()
-        let observer = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-        ) { _ in ended.resume(true) }
-        await MainActor.run { player.play() }
-        let finished = await ended.wait(timeout: duration.seconds + 15)
-        await MainActor.run { player.pause() }
-        NotificationCenter.default.removeObserver(observer)
+        let finished = await PlayerView.playItemToEnd(item, on: player, timeout: duration.seconds + 15)
         let after = PlanesTest.totals(Self.counters).values
         await context.clearStage()
         let restored = await Self.turnBack(turnedFrom)
@@ -77,7 +65,7 @@ struct PlanesCroppedTest: HWTest {
         metrics.set("native_share", share, digits: 3)
         return .judged(
             [
-                ("played to the end", finished == true),
+                ("played to the end", finished),
                 ("window B flipped (d_flips > 0)", delta("flips") > 0),
                 ("the decoder's own picture, clipped, on window B (native_share >= 0.9)", share >= 0.9),
                 ("no detached layer went unshown (d_dropped 0)", delta("dropped") == 0),
@@ -86,7 +74,6 @@ struct PlanesCroppedTest: HWTest {
         )
     }
 
-    /// Asks the scene for `mask` again and waits up to 3 s for it to report that orientation.
     static func turnBack(_ mask: UIInterfaceOrientationMask) async -> Bool {
         _ = await request(mask)
         for _ in 0 ..< 30 {
@@ -109,7 +96,6 @@ struct PlanesCroppedTest: HWTest {
         }
     }
 
-    /// Asks the app's scene for `mask`; the orientations it had.
     @MainActor static func request(_ mask: UIInterfaceOrientationMask) -> UIInterfaceOrientationMask {
         guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
             return mask

@@ -69,7 +69,7 @@ static bool holdInPlanes(SwitchMetalTexture *t, IOSurfaceRef s, uint64_t word, u
         t->_cpuRows = static_cast<uint8_t *>(IOSurfaceGetBaseAddress(s)) + word;
         t->_cpuPitch = wordPitch;
     }
-    if (!keepExtendedRange(d, t->_raw, false)) {
+    if (!keepExtendedRange(d, t->_raw, true)) {
         gm20b::surfaceRefusal = "no memory or texture header for the stand-in it is sampled through";
         gRM->raw->destroyTexture(t->_raw);
         return false;
@@ -104,7 +104,7 @@ uint32_t xrWordsFormat(uint32_t format)
 
 bool xrWordsTexture(SwitchMetalTexture *t)
 {
-    return t->_surface && t->_gm20bOk && gm20b::twoPlaneXr(uint32_t(t->_descriptor.pixelFormat)) && !t->_raw.xrPlanes;
+    return t->_surface && t->_gm20bOk && gm20b::twoPlaneXr(t->_props.shape.format) && !t->_raw.xrPlanes;
 }
 
 void readAlphaZero(gm20b::Texture &standIn)
@@ -117,21 +117,36 @@ bool xrPlaneWords(SwitchMetalTexture *t, MTLRegion r, NSUInteger level, NSUInteg
                   NSUInteger row, bool write)
 {
     const gm20b::Texture *w = t->_gm20bOk && t->_raw.xrPlanes ? t->_raw.luma : nullptr;
-    if (!w || !w->cpu || level || slice || r.origin.z || r.size.depth != 1 || r.origin.x + r.size.width > w->width ||
+    if (!w || level || slice || r.origin.z || r.size.depth != 1 || r.origin.x + r.size.width > w->width ||
         r.origin.y + r.size.height > w->height)
         return false;
-    gm20b::HostAccess access;
-    if (w->blockLinear) {  // the kernel's layout of the surface (cpuTiled)
-        if (!gRM->raw->hostAccess(*w, write, access))
-            [NSException raise:NSInternalInconsistencyException format:@"GPU texture CPU ownership failed"];
-        const tgm_layout &l = w->import->layout;
-        const uint32_t x = uint32_t(r.origin.x) + w->surfaceX, y = uint32_t(r.origin.y) + w->surfaceY;
+    if (w->blockLinear) {
+        const uint32_t origin[] = {uint32_t(r.origin.x), uint32_t(r.origin.y), 0u};
+        const uint32_t size[] = {uint32_t(r.size.width), uint32_t(r.size.height), 1u};
         if (write)
-            tgm_layout_write(&l, w->cpu, x, y, uint32_t(r.size.width), uint32_t(r.size.height), bytes, row);
-        else
-            tgm_layout_read(&l, w->cpu, x, y, uint32_t(r.size.width), uint32_t(r.size.height), bytes, row);
-        return true;
+            declareGpuWrites(t);
+        auto owner = std::shared_ptr<void>((__bridge_retained void *)t, [](void *held) {
+            CFRelease(held);
+        });
+        const auto result = gRM->raw->transferTexture(*w, 0, 0, origin, size, bytes, row, 0, write, std::move(owner));
+        if (result == gm20b::TextureTransferResult::Complete) {
+            if (write)
+                t->_gpuDirty.store(true, std::memory_order_release);
+            return true;
+        }
+        // Tiled IOSurfaces disconnect CPU PTEs and fault into a pitch-linear scratch view; never touch w->cpu directly.
+        if (w->import && w->import->kernelTiled()) {
+            SWITCH_REFUSE_DETAIL("gm20b", "texture.cpu.unreached", t->_surface ? IOSurfaceGetID(t->_surface) : 0u,
+                                 "%s of %ux%u at (%u, %u) of block-linear IOSurface %u: the copy engine's transfer "
+                                 "failed: nothing moved",
+                                 write ? "replaceRegion" : "getBytes", size[0], size[1], origin[0], origin[1],
+                                 t->_surface ? IOSurfaceGetID(t->_surface) : 0u);
+            return true;
+        }
     }
+    if (!w->cpu)
+        return false;
+    gm20b::HostAccess access;
     uint8_t *const rows = t->_cpuRows ? t->_cpuRows : w->cpu;
     const size_t pitch = t->_cpuRows ? t->_cpuPitch : w->pitch;
     const size_t line = r.size.width * gm20b::bufferTexelBytes(t->_raw.format, t->_raw.bpp);
@@ -144,6 +159,11 @@ bool xrPlaneWords(SwitchMetalTexture *t, MTLRegion r, NSUInteger level, NSUInteg
             memcpy(words, bytes + y * row, line);
         else
             memcpy(bytes + y * row, words, line);
+    }
+    if (write) {
+        w->markCpuDirty();
+        if (w->import)
+            w->import->markCpuDirty();
     }
     return true;
 }

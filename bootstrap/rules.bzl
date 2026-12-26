@@ -1,5 +1,15 @@
 """Build the adapted package manager and hook engine, then assemble one Data seed."""
 
+LAUNCHCTL_ROOT = Label("@bootstrap_launchctl//:Info.plist").workspace_root
+
+BootstrapDevelopmentInfo = provider(
+    doc = "The signed development debs and their record.json.",
+    fields = {
+        "record": "File: record.json describing the development packages and SSH metadata",
+        "packages": "dict[str, File]: package name -> its declared .deb File",
+    },
+)
+
 def _root(files, suffix):
     candidates = [file for file in files if file.path.endswith(suffix)]
     if not candidates:
@@ -43,55 +53,129 @@ xcode_source_product = rule(
 )
 
 def _payload_impl(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + ".tar")
-    manifest = ctx.actions.declare_file(ctx.label.name + ".manifest.json")
-    packages = ctx.actions.declare_directory(ctx.label.name + ".packages")
+    base_tar = ctx.actions.declare_file(ctx.label.name + ".base.tar")
+    base_provenance = ctx.actions.declare_file(ctx.label.name + ".base-provenance.json")
     args = ctx.actions.args()
-    files = {
-        "base": ctx.file.base,
-        "sileo-deb": ctx.file.sileo_deb,
-        "sileo-built": ctx.file.sileo_built,
-        "built": ctx.file.built,
-        "uicache": ctx.file.uicache,
-        "sbreload": ctx.file.sbreload,
-        "launchctl": ctx.file.launchctl,
-        "launchctl-license": ctx.file._launchctl_license,
-        "sources": ctx.file.sources,
-        "zstd-lib": ctx.file._zstd,
-    }
-    for name, file in files.items():
-        args.add("--" + name, file.path)
-    args.add("--out", out)
-    args.add("--manifest", manifest)
-    args.add("--debs", packages.path)
-    inputs = list(files.values())
-    if ctx.attr.development:
-        development = ctx.attr.development[OutputGroupInfo].packages.to_list()[0]
-        args.add("--development", development.path)
-        inputs.append(development)
+    args.add("base")
+    args.add("--base", ctx.file.base)
+    args.add("--sources", ctx.file.sources)
+    args.add("--zstd-lib", ctx.file._zstd)
+    args.add("--out-tar", base_tar)
+    args.add("--out-provenance", base_provenance)
     ctx.actions.run(
         executable = ctx.executable._tool,
         arguments = [args],
-        inputs = inputs,
-        outputs = [out, manifest, packages],
+        inputs = [ctx.file.base, ctx.file.sources, ctx.file._zstd],
+        outputs = [base_tar, base_provenance],
         execution_requirements = {"requires-darwin": ""},
-        mnemonic = "BootstrapPayload",
-        progress_message = "Assembling and signing the rootless Sileo bootstrap",
+        mnemonic = "BootstrapBase",
+        progress_message = "Signing the pinned Procursus bootstrap base",
     )
-    managed = {}
-    for name in ("sileo", "ellekit", "uikittools", "launchctl"):
-        package = ctx.actions.declare_file(ctx.label.name + "." + name + ".deb")
-        ctx.actions.run_shell(
-            inputs = [packages],
-            outputs = [package],
-            arguments = [packages.path + "/" + name + ".deb", package.path],
-            command = '/bin/cp "$1" "$2"',
-            mnemonic = "BootstrapManagedPackage",
-        )
-        managed["managed_" + name] = depset([package])
+
+    sileo_deb = ctx.actions.declare_file(ctx.label.name + ".packages/sileo.deb")
+    args = ctx.actions.args()
+    args.add("sileo-deb")
+    args.add("--sileo-deb", ctx.file.sileo_deb)
+    args.add("--sileo-built", ctx.file.sileo_built.path)
+    args.add("--out", sileo_deb)
+    ctx.actions.run(
+        executable = ctx.executable._tool,
+        arguments = [args],
+        inputs = [ctx.file.sileo_deb, ctx.file.sileo_built],
+        outputs = [sileo_deb],
+        execution_requirements = {"requires-darwin": ""},
+        mnemonic = "BootstrapSileoDeb",
+        progress_message = "Signing and packaging Sileo for the bootstrap",
+    )
+
+    ellekit_deb = ctx.actions.declare_file(ctx.label.name + ".packages/ellekit.deb")
+    args = ctx.actions.args()
+    args.add("ellekit-deb")
+    args.add("--built", ctx.file.built.path)
+    args.add("--out", ellekit_deb)
+    ctx.actions.run(
+        executable = ctx.executable._tool,
+        arguments = [args],
+        inputs = [ctx.file.built],
+        outputs = [ellekit_deb],
+        execution_requirements = {"requires-darwin": ""},
+        mnemonic = "BootstrapEllekitDeb",
+        progress_message = "Signing and packaging ElleKit for the bootstrap",
+    )
+
+    uikittools_deb = ctx.actions.declare_file(ctx.label.name + ".packages/uikittools.deb")
+    args = ctx.actions.args()
+    args.add("uikittools-deb")
+    args.add("--base-tar", base_tar)
+    args.add("--uicache", ctx.file.uicache)
+    args.add("--sbreload", ctx.file.sbreload)
+    args.add("--out", uikittools_deb)
+    ctx.actions.run(
+        executable = ctx.executable._tool,
+        arguments = [args],
+        inputs = [base_tar, ctx.file.uicache, ctx.file.sbreload],
+        outputs = [uikittools_deb],
+        mnemonic = "BootstrapUikittoolsDeb",
+        progress_message = "Packaging uikittools for the bootstrap",
+    )
+
+    launchctl_deb = ctx.actions.declare_file(ctx.label.name + ".packages/launchctl.deb")
+    args = ctx.actions.args()
+    args.add("launchctl-deb")
+    args.add("--base-tar", base_tar)
+    args.add("--launchctl", ctx.file.launchctl)
+    args.add("--launchctl-license", ctx.file._launchctl_license)
+    args.add("--out", launchctl_deb)
+    ctx.actions.run(
+        executable = ctx.executable._tool,
+        arguments = [args],
+        inputs = [base_tar, ctx.file.launchctl, ctx.file._launchctl_license],
+        outputs = [launchctl_deb],
+        mnemonic = "BootstrapLaunchctlDeb",
+        progress_message = "Packaging launchctl for the bootstrap",
+    )
+
+    out = ctx.actions.declare_file(ctx.label.name + ".tar")
+    manifest = ctx.actions.declare_file(ctx.label.name + ".manifest.json")
+    args = ctx.actions.args()
+    args.add("merge")
+    args.add("--base-tar", base_tar)
+    args.add("--base-provenance", base_provenance)
+    args.add("--sources", ctx.file.sources)
+    args.add("--sileo-deb", sileo_deb)
+    args.add("--ellekit-deb", ellekit_deb)
+    args.add("--uikittools-deb", uikittools_deb)
+    args.add("--launchctl-deb", launchctl_deb)
+    args.add("--out", out)
+    args.add("--manifest", manifest)
+    merge_inputs = [base_tar, base_provenance, ctx.file.sources, sileo_deb, ellekit_deb, uikittools_deb, launchctl_deb]
+    if ctx.attr.development:
+        dev = ctx.attr.development[BootstrapDevelopmentInfo]
+        args.add("--development", dev.record)
+        merge_inputs.append(dev.record)
+        for pkg_name in sorted(dev.packages):
+            deb = dev.packages[pkg_name]
+            args.add("--development-deb", pkg_name + "=" + deb.path)
+            merge_inputs.append(deb)
+    ctx.actions.run(
+        executable = ctx.executable._tool,
+        arguments = [args],
+        inputs = merge_inputs,
+        outputs = [out, manifest],
+        mnemonic = "BootstrapPayload",
+        progress_message = "Assembling the rootless Sileo bootstrap",
+    )
+
     return [
         DefaultInfo(files = depset([out])),
-        OutputGroupInfo(manifest = depset([manifest]), packages = depset([packages]), **managed),
+        OutputGroupInfo(
+            manifest = depset([manifest]),
+            packages = depset([sileo_deb, ellekit_deb, uikittools_deb, launchctl_deb]),
+            managed_sileo = depset([sileo_deb]),
+            managed_ellekit = depset([ellekit_deb]),
+            managed_uikittools = depset([uikittools_deb]),
+            managed_launchctl = depset([launchctl_deb]),
+        ),
     ]
 
 bootstrap_payload = rule(
@@ -101,7 +185,7 @@ bootstrap_payload = rule(
         "sileo_built": attr.label(allow_single_file = True, mandatory = True),
         "sileo_deb": attr.label(allow_single_file = True, mandatory = True),
         "built": attr.label(allow_single_file = True, mandatory = True),
-        "development": attr.label(),
+        "development": attr.label(providers = [BootstrapDevelopmentInfo]),
         "uicache": attr.label(default = "//drivers/SwitchAppRegistration:switch-appregd", allow_single_file = True),
         "sbreload": attr.label(default = "//bootstrap/respring:sbreload", allow_single_file = True),
         "launchctl": attr.label(default = "//bootstrap/launchctl:launchctl", allow_single_file = True),
@@ -112,44 +196,67 @@ bootstrap_payload = rule(
     },
 )
 
+_UPSTREAM_DEVELOPMENT_PACKAGES = ["openssh-client", "openssh-sftp-server", "openssh-server", "top"]
 DEVELOPMENT_PACKAGES = ["openssh-client", "openssh-sftp-server", "openssh-server", "switch-ssh", "top"]
 
 def _development_impl(ctx):
-    out = ctx.actions.declare_directory(ctx.label.name + ".packages")
-    files = {
+    upstream_sources = {
         "openssh-client": ctx.file.openssh_client,
         "openssh-sftp-server": ctx.file.openssh_sftp_server,
         "openssh-server": ctx.file.openssh_server,
         "top": ctx.file.top,
-        "wrapper": ctx.file.wrapper,
-        "switch-threads": ctx.file.switch_threads,
-        "zstd-lib": ctx.file._zstd,
     }
+    upstream_debs = {
+        name: ctx.actions.declare_file(ctx.label.name + "." + name + ".deb")
+        for name in _UPSTREAM_DEVELOPMENT_PACKAGES
+    }
+    upstream_record = ctx.actions.declare_file(ctx.label.name + ".upstream.json")
     args = ctx.actions.args()
-    for name, file in files.items():
-        args.add("--" + name, file.path)
-    args.add("--out", out.path)
+    args.add("upstream")
+    for name in _UPSTREAM_DEVELOPMENT_PACKAGES:
+        args.add("--" + name, upstream_sources[name])
+        args.add("--out-" + name, upstream_debs[name])
+    args.add("--zstd-lib", ctx.file._zstd)
+    args.add("--record", upstream_record)
     ctx.actions.run(
         executable = ctx.executable._tool,
         arguments = [args],
-        inputs = files.values(),
-        outputs = [out],
+        inputs = list(upstream_sources.values()) + [ctx.file._zstd],
+        outputs = list(upstream_debs.values()) + [upstream_record],
         execution_requirements = {"requires-darwin": ""},
-        mnemonic = "BootstrapDevelopment",
-        progress_message = "Signing a development image's SSH server and process tools",
+        mnemonic = "BootstrapDevelopmentUpstream",
+        progress_message = "Signing pinned upstream development SSH and top packages",
     )
-    groups = {"packages": depset([out])}
-    for name in DEVELOPMENT_PACKAGES:
-        package = ctx.actions.declare_file(ctx.label.name + "." + name + ".deb")
-        ctx.actions.run_shell(
-            inputs = [out],
-            outputs = [package],
-            arguments = [out.path + "/" + name + ".deb", package.path],
-            command = '/bin/cp "$1" "$2"',
-            mnemonic = "BootstrapDevelopmentPackage",
-        )
-        groups[name.replace("-", "_")] = depset([package])
-    return [DefaultInfo(files = depset([out])), OutputGroupInfo(**groups)]
+
+    switch_ssh_deb = ctx.actions.declare_file(ctx.label.name + ".switch-ssh.deb")
+    record = ctx.actions.declare_file(ctx.label.name + ".record.json")
+    args = ctx.actions.args()
+    args.add("switch-ssh")
+    args.add("--wrapper", ctx.file.wrapper)
+    args.add("--switch-threads", ctx.file.switch_threads)
+    args.add("--switch-ctl", ctx.file.switch_ctl)
+    args.add("--upstream-record", upstream_record)
+    args.add("--out-deb", switch_ssh_deb)
+    args.add("--out-record", record)
+    ctx.actions.run(
+        executable = ctx.executable._tool,
+        arguments = [args],
+        inputs = [ctx.file.wrapper, ctx.file.switch_threads, ctx.file.switch_ctl, upstream_record],
+        outputs = [switch_ssh_deb, record],
+        execution_requirements = {"requires-darwin": ""},
+        mnemonic = "BootstrapDevelopmentSwitchSsh",
+        progress_message = "Packaging switch-ssh development integration",
+    )
+
+    all_debs = dict(upstream_debs)
+    all_debs["switch-ssh"] = switch_ssh_deb
+    groups = {name.replace("-", "_"): depset([deb]) for name, deb in all_debs.items()}
+    groups["packages"] = depset(list(all_debs.values()) + [record])
+    return [
+        DefaultInfo(files = depset(list(all_debs.values()) + [record])),
+        BootstrapDevelopmentInfo(record = record, packages = all_debs),
+        OutputGroupInfo(**groups),
+    ]
 
 bootstrap_development = rule(
     implementation = _development_impl,
@@ -160,6 +267,7 @@ bootstrap_development = rule(
         "top": attr.label(allow_single_file = True, mandatory = True),
         "wrapper": attr.label(default = "//bootstrap:switch-sshd.sh", allow_single_file = True),
         "switch_threads": attr.label(default = "//bootstrap/threads:switch-threads", allow_single_file = True),
+        "switch_ctl": attr.label(default = "//bootstrap/ctl:switch-ctl", allow_single_file = True),
         "_zstd": attr.label(default = "//bootstrap:zstd", allow_single_file = True, cfg = "exec"),
         "_tool": attr.label(default = "//bootstrap:development_tool", executable = True, cfg = "exec"),
     },

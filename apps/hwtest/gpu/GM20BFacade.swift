@@ -160,6 +160,17 @@ public enum GM20BFacade {
         guard let object = object as? NSObject, object.responds(to: selector) else { return nil }
         return object.perform(selector)?.takeUnretainedValue()
     }
+
+    public static func supports(_ object: Any, _ name: String) -> Bool {
+        let selector = NSSelectorFromString(name)
+        return (object as? NSObject)?.responds(to: selector) == true
+    }
+
+    public static func ask(_ object: Any, _ name: String, with argument: Any?) -> Any? {
+        let selector = NSSelectorFromString(name)
+        guard let object = object as? NSObject, object.responds(to: selector) else { return nil }
+        return object.perform(selector, with: argument)?.takeUnretainedValue()
+    }
 }
 
 extension Outcome {

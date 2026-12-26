@@ -6,7 +6,7 @@
 
 struct SwitchGpuScanoutSnapshot {
 	switch_gpu_backing_token tokens[SWITCH_GPU_PRESENT_MAX_DEPENDENCIES];
-	switch_gpu_cpu_lease *leases[2];
+	switch_gpu_snapshot_lease leases[2];
 	uint32_t count, leaseCount, active;
 	void (*done)(void *, int);
 	void *display;
@@ -51,7 +51,7 @@ struct SwitchGpuScanoutSnapshot {
 
 	void cancel()
 	{
-		switch_gpu_cpu_lease *held[2] = {};
+		switch_gpu_snapshot_lease held[2] = {};
 		const uint32_t n = leaseCount;
 		for (uint32_t i = 0; i < n; ++i)
 			held[i] = leases[i];
@@ -60,7 +60,7 @@ struct SwitchGpuScanoutSnapshot {
 		display = nullptr;
 		__atomic_store_n(&active, 0u, __ATOMIC_RELEASE);
 		for (uint32_t i = n; i > 0; --i)
-			switch_gpu_backing_cpu_release_owned(&held[i - 1], 0);
+			switch_gpu_backing_snapshot_release(&held[i - 1]);
 	}
 
 	static void complete(void *context, int status)

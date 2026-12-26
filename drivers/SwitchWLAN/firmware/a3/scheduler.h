@@ -15,6 +15,10 @@ int switch_a3_scheduler_run(void *wlc, uint32_t session, uint32_t epoch, uint32_
                             void (*changed)(void *, int), void *context);
 int switch_a3_scheduler_stop(void);
 int switch_a3_scheduler_admit(void *wlc, uint16_t chanspec, uint64_t *until);
+int switch_a3_scheduler_admit_current(void *wlc, uint16_t *chanspec, uint64_t *until);
+int switch_a3_scheduler_update_slots(void *wlc, const uint16_t chanspecs[SWITCH_A3_MAX_SLOTS]);
 void switch_a3_scheduler_observed(void *wlc);
+uint64_t switch_a3_scheduler_anchor(void);
+void switch_a3_scheduler_adjust_anchor(uint64_t anchor_tsf);
 
 #endif

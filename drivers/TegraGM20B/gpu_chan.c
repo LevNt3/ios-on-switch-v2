@@ -3,12 +3,7 @@
 #include "gpu_internal.h"
 #include "SwitchGpuChannelEpoch.h"
 
-#if TGM_STATS && TGM_PROF
-#define CHAN_SEMA_BYTES \
-	0x2000 /* nvif's GET semaphore at +0; stats stamps at CHAN_STAMPS, push profile at CHAN_PROF */
-#else
 #define CHAN_SEMA_BYTES 0x1000
-#endif
 #define CHAN_BYTES (CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES + CHAN_SEMA_BYTES)
 
 /* A channel's fence and room waiters (WaitFence, sync_for_cpu, its teardown, a submission waiting for room) sleep on its
@@ -57,34 +52,86 @@ void tgm_chan_on_fence(struct tgm_chan *chan, void (*fenced)(void *arg), void *a
 	__atomic_store_n(&chan->fenced, fenced, __ATOMIC_RELEASE);
 }
 
-static void chan_free(struct tgm_chan *chan)
+static void chan_free_tail(struct tgm_chan *chan)
 {
-	int i = 0;
-	tgm_fault_unpublish(chan);
 	if (chan->high || chan->tracked)
 		tgm_sched_forget(tgm_gpu.device, chan->chid);
-	nvif_event_dtor(&chan->kill);
-	for (i = chan->nobj - 1; i >= 0; i--)
-		nvif_object_dtor(&chan->obj[i]);
-	nvif_object_unmap(&chan->user);
-	nvif_object_dtor(&chan->user);
 	/* After the channel: until the teardown above took it off the runlist, the channel could still execute a job's
 	 * increments (one whose fence never landed). Only now can the timeline's close hand its syncpoint on
 	 * (SwitchGpuTimelineInternal.h syncpt_return_locked), so none of them lands on the next owner's. */
 	switch_gpu_timeline_close(chan->timeline);
 	chan->timeline = NULL;
-	/* the channel is gone: unmap its ring (TLB invalidated) before the ring's pages go back to the pool */
-	nvif_vmm_put(&chan->vm->vmm, &chan->ring_vma);
-	if (chan->ring_mem) {
-		struct tgm_mem *m = chan->ring_mem;
-		mem_big_views_drop(m);
-		nvif_mem_dtor(&m->mem);
-		kfree(m);
-	}
 	if (chan->ring)
 		dma_free_attrs(&tgm_gpu_pdev.dev, CHAN_BYTES, chan->ring, chan->ring_pa, 0);
 	kfree(chan->ring_pas);
 	kfree(chan);
+}
+
+static void chan_free_shutdown(struct tgm_chan *chan)
+{
+	tgm_fault_unpublish(chan);
+	switch_gpu_timeline_close(chan->timeline);
+	chan->timeline = NULL;
+}
+
+static void chan_release_hw(struct tgm_chan *chan)
+{
+	struct nvkm_instobj_batch ltc_batch = {0, NULL};
+	int i = 0;
+
+	mutex_lock(&tgm_gpu.chan_lock);
+	nvkm_instobj_batch_begin(tgm_gpu.device);
+	nvif_event_dtor(&chan->kill);
+	for (i = chan->nobj - 1; i >= 0; i--)
+		nvif_object_dtor(&chan->obj[i]);
+	nvif_object_unmap(&chan->user);
+	nvif_object_dtor(&chan->user);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
+	mutex_unlock(&tgm_gpu.chan_lock);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
+	mutex_lock(&chan->vm->map_lock);
+	nvkm_instobj_batch_begin(tgm_gpu.device);
+	nvif_vmm_put(&chan->vm->vmm, &chan->ring_vma);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
+	mutex_unlock(&chan->vm->map_lock);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
+	if (chan->ring_mem) {
+		struct tgm_mem *m = chan->ring_mem;
+		mutex_lock(&tgm_gpu.mem_lock);
+		mem_big_views_drop(m);
+		nvif_mem_dtor(&m->mem);
+		mutex_unlock(&tgm_gpu.mem_lock);
+		kfree(m);
+		chan->ring_mem = NULL;
+	}
+}
+
+static void chan_free(struct tgm_chan *chan)
+{
+	u64 held = 0;
+
+	if (READ_ONCE(tgm_gpu.shutting_down)) {
+		chan_free_shutdown(chan);
+		return;
+	}
+	tgm_gate_enter();
+	if (READ_ONCE(tgm_gpu.shutting_down)) {
+		gate_leave();
+		chan_free_shutdown(chan);
+		return;
+	}
+	held = stats_on() ? nvxnu_nanotime() : 0;
+	tgm_fault_unpublish(chan);
+	chan_release_hw(chan);
+	if (stats_on()) {
+		__atomic_fetch_add(&tgm_stats.lock_free, 1, __ATOMIC_RELAXED);
+		stats_add(&tgm_stats.lock_free_sum, &tgm_stats.lock_free_max,
+			  nvxnu_nanotime() - held);
+	}
+	gate_leave();
+	switch_gpu_timeline_close(chan->timeline);
+	chan->timeline = NULL;
+	chan_free_tail(chan);
 }
 
 static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *fence_cpu,
@@ -140,7 +187,7 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	chan->event_through = chan->submitted;
 	switch_gpu_jobs_init(&chan->jobs, chan->submitted);
 	switch_gpu_quiet_init(&chan->quiet, chan->submitted);
-#if TGM_STATS
+#if TGM_JOB_STAMPS
 	chan->stat_done = chan->submitted;
 #endif
 	chan->woken_done = chan->submitted;
@@ -151,115 +198,128 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	chan->ring_pas = kcalloc(npages, sizeof(u64), GFP_KERNEL);
 	chan->ring_mem = kzalloc(sizeof(*chan->ring_mem), GFP_KERNEL);
 	if (!chan->ring || !chan->ring_pas || !chan->ring_mem) {
-		chan_free(chan);
+		kfree(chan->ring_mem);
+		chan->ring_mem = NULL;
+		chan_free_tail(chan);
 		return -ENOMEM;
 	}
 	for (i = 0; i < npages; i++)
 		chan->ring_pas[i] = chan->ring_pa + ((u64)i << PAGE_SHIFT);
 
-	tgm_gpu_lock();
-	locked = stats_on() ? nvxnu_nanotime() : 0;
 	{
+		struct nvkm_instobj_batch ltc_batch = {0, NULL};
 		struct nvif_mem_ram_v0 rargs = {.version = 0, .dma = (dma_addr_t *)chan->ring_pas};
+
 		chan->ring_mem->bytes = CHAN_BYTES;
+		mutex_lock(&tgm_gpu.mem_lock);
 		ret = nvif_mem_ctor_type(&tgm_gpu.mmu, "chanRing", NVIF_CLASS_MEM_GF100,
 					 tgm_gpu.mem_type, PAGE_SHIFT, CHAN_BYTES, &rargs,
 					 sizeof(rargs), &chan->ring_mem->mem);
+		mutex_unlock(&tgm_gpu.mem_lock);
 		if (ret) {
 			kfree(chan->ring_mem);
 			chan->ring_mem = NULL;
-		}
-	}
-	if (!ret) {
-		ret = nvif_vmm_get(&vm->vmm, ADDR, false, PAGE_SHIFT, 0, CHAN_BYTES,
-				   &chan->ring_vma);
-	}
-	if (!ret) {
-		ret = nvif_vmm_map(&vm->vmm, chan->ring_vma.addr, CHAN_BYTES, &margs, sizeof(margs),
-				   &chan->ring_mem->mem, 0);
-		chan->ring_va = chan->ring_vma.addr;
-	}
-	if (ret)
-		goto fail;
-
-	/* nouveau_channel_ctor(): GPFIFO channel on the GR runlist, in this VM, GPFIFO after the pushbuf */
-	runm = nvif_fifo_runlist(&tgm_gpu.dev, NV_DEVICE_HOST_RUNLIST_ENGINES_GR);
-	args.chan.version = 0;
-	args.chan.namelen = 32;
-	args.chan.runlist = runm ? __ffs64(runm) : 0;
-	args.chan.runq = 0;
-	args.chan.priv = 0;
-	/* NOLINTNEXTLINE(bugprone-signed-bitwise): nouveau's BIT is int */
-	args.chan.devm = BIT(0);
-	args.chan.vmm = nvif_handle(&vm->vmm.object);
-	args.chan.ctxdma = 0;
-	args.chan.offset = chan->ring_va + CHAN_PUSH_BYTES;
-	args.chan.length = CHAN_GPFIFO_BYTES;
-	args.chan.huserd = 0;
-	args.chan.ouserd = 0;
-	snprintf((char *)args.chan.name, 32, "%s", chan->owner); /* nvkm names it in its reports */
-	ret = nvif_object_ctor(&tgm_gpu.dev.object, "chan", 0, MAXWELL_CHANNEL_GPFIFO_A, &args,
-			       sizeof(args), &chan->user);
-	chan->chid = args.chan.chid;
-	if (!ret)
-		ret = tgm_chan_ramfc_open(chan, critical);
-	if (!ret && critical && vm_owner)
-		chan_prioritize(chan);
-	if (!ret)
-		ret = nvif_object_map(&chan->user, NULL, 0); /* USERD (BAR1) for GP_PUT */
-	if (ret)
-		goto fail;
-
-	/* CE-only channels share the verified runlist but never instantiate a GR context. */
-	for (i = switch_gpu_channel_first_object(copy_only); i < 5; i++) {
-		ret = nvif_object_ctor(&chan->user, "obj", 0x00010000 + i, classes[i], NULL, 0,
-				       &chan->obj[chan->nobj]);
-		if (ret) {
-			pr_err("class %04x on channel: %d\n", classes[i], ret);
 			goto fail;
 		}
-		chan->nobj++;
-	}
-	host->version = 0;
-	host->type = NVIF_CHAN_EVENT_V0_KILLED;
-	ret = nvif_event_ctor(&chan->user, "chanKilled", args.chan.chid, tgm_chan_killed, false,
-			      &kargs.ev, sizeof(kargs), &chan->kill);
-	if (!ret)
+		mutex_lock(&vm->map_lock);
+		nvkm_instobj_batch_begin(tgm_gpu.device);
+		ret = nvif_vmm_get(&vm->vmm, ADDR, false, PAGE_SHIFT, 0, CHAN_BYTES,
+				   &chan->ring_vma);
+		if (!ret) {
+			ret = nvif_vmm_map(&vm->vmm, chan->ring_vma.addr, CHAN_BYTES, &margs,
+					   sizeof(margs), &chan->ring_mem->mem, 0);
+			chan->ring_va = chan->ring_vma.addr;
+		}
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
+		mutex_unlock(&vm->map_lock);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
+		if (ret)
+			goto fail;
+
+		mutex_lock(&tgm_gpu.chan_lock);
+		locked = stats_on() ? nvxnu_nanotime() : 0;
+		nvkm_instobj_batch_begin(tgm_gpu.device);
+		/* nouveau_channel_ctor(): GPFIFO channel on the GR runlist, in this VM, GPFIFO after the pushbuf */
+		runm = nvif_fifo_runlist(&tgm_gpu.dev, NV_DEVICE_HOST_RUNLIST_ENGINES_GR);
+		args.chan.version = 0;
+		args.chan.namelen = 32;
+		args.chan.runlist = runm ? __ffs64(runm) : 0;
+		args.chan.runq = 0;
+		args.chan.priv = 0;
+		/* NOLINTNEXTLINE(bugprone-signed-bitwise): nouveau's BIT is int */
+		args.chan.devm = BIT(0);
+		args.chan.vmm = nvif_handle(&vm->vmm.object);
+		args.chan.ctxdma = 0;
+		args.chan.offset = chan->ring_va + CHAN_PUSH_BYTES;
+		args.chan.length = CHAN_GPFIFO_BYTES;
+		args.chan.huserd = 0;
+		args.chan.ouserd = 0;
+		snprintf((char *)args.chan.name, 32, "%s",
+			 chan->owner); /* nvkm names it in its reports */
+		ret = nvif_object_ctor(&tgm_gpu.dev.object, "chan", 0, MAXWELL_CHANNEL_GPFIFO_A,
+				       &args, sizeof(args), &chan->user);
+		chan->chid = args.chan.chid;
+		if (ret)
+			goto fail_chan;
+		ret = nvif_object_map(&chan->user, NULL, 0); /* USERD (BAR1) for GP_PUT */
+		if (ret)
+			goto fail_chan;
+		/* CE-only channels share the verified runlist but never instantiate a GR context. */
+		for (i = switch_gpu_channel_first_object(copy_only); i < 5; i++) {
+			ret = nvif_object_ctor(&chan->user, "obj", 0x00010000 + i, classes[i], NULL,
+					       0, &chan->obj[chan->nobj]);
+			if (ret) {
+				pr_err("class %04x on channel: %d\n", classes[i], ret);
+				goto fail_chan;
+			}
+			chan->nobj++;
+		}
+		host->version = 0;
+		host->type = NVIF_CHAN_EVENT_V0_KILLED;
+		ret = nvif_event_ctor(&chan->user, "chanKilled", args.chan.chid, tgm_chan_killed,
+				      false, &kargs.ev, sizeof(kargs), &chan->kill);
+		if (ret)
+			goto fail_chan;
 		ret = nvif_event_allow(&chan->kill);
-	if (ret)
-		goto fail;
-	ret = nvif_chan906f_ctor(&chan->chan, chan->user.map.ptr,
-				 (u8 *)chan->ring + CHAN_PUSH_BYTES, CHAN_GPFIFO_BYTES, chan->ring,
-				 chan->ring_va, CHAN_PUSH_BYTES,
-				 (u8 *)chan->ring + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES,
-				 chan->ring_va + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES);
-	if (stats_on()) {
-		__atomic_fetch_add(&tgm_stats.lock_new, 1, __ATOMIC_RELAXED);
-		stats_add(&tgm_stats.lock_new_sum, &tgm_stats.lock_new_max,
-			  nvxnu_nanotime() - locked);
-	}
-	mutex_unlock(&tgm_gpu.lock);
-	if (ret) {
-		tgm_gpu_lock();
-		goto fail;
+		if (ret)
+			goto fail_chan;
+	fail_chan:
+		ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
+		if (stats_on()) {
+			__atomic_fetch_add(&tgm_stats.lock_new, 1, __ATOMIC_RELAXED);
+			stats_add(&tgm_stats.lock_new_sum, &tgm_stats.lock_new_max,
+				  nvxnu_nanotime() - locked);
+		}
+		mutex_unlock(&tgm_gpu.chan_lock);
+		nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
+		if (ret)
+			goto fail;
+		ret = nvif_chan906f_ctor(&chan->chan, chan->user.map.ptr,
+					 (u8 *)chan->ring + CHAN_PUSH_BYTES, CHAN_GPFIFO_BYTES,
+					 chan->ring, chan->ring_va, CHAN_PUSH_BYTES,
+					 (u8 *)chan->ring + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES,
+					 chan->ring_va + CHAN_PUSH_BYTES + CHAN_GPFIFO_BYTES);
+		if (ret)
+			goto fail;
+		ret = tgm_chan_ramfc_open(chan, critical);
+		if (ret)
+			goto fail;
+		if (critical && vm_owner)
+			chan_prioritize(chan);
 	}
 
 	push = &chan->chan.push;
 	ret = chan_push_wait(chan, bind_count);
-	if (ret) {
-		tgm_gpu_lock();
+	if (ret)
 		goto fail;
-	}
 	for (i = 0; i < bind_count; i++)
 		PUSH_DATA(push, bind_words[i]);
 	PUSH_KICK(push);
 	WRITE_ONCE(chan->progress_held, tgm_hold_held_ns(chan->chid, nvxnu_nanotime()));
 	chan->app = vm_owner != NULL && vm->connection != NULL;
 	ret = switch_gpu_timeline_init();
-	if (ret) {
-		tgm_gpu_lock();
+	if (ret)
 		goto fail;
-	}
 	mutex_lock(&tgm_live_lock);
 	chan->id = ++tgm_live_ids;
 #if DEVELOPMENT || DEBUG
@@ -269,7 +329,6 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	if (!chan->timeline) {
 		mutex_unlock(&tgm_live_lock);
 		ret = -ENOMEM;
-		tgm_gpu_lock();
 		goto fail;
 	}
 	list_add_tail(&chan->live, &tgm_live_chans);
@@ -280,8 +339,8 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 						 ? (u32)(ptr - base)
 						 : SWITCH_GPU_LIVE_NO_FENCE;
 
-		switch_gpu_live_dir_set(&tgm_live_dir, chan->chid, chan->id, fence_offset,
-					chan->vm);
+		switch_gpu_live_dir_open(&tgm_live_dir, chan->chid, chan->id, fence_offset,
+					 chan->fence_cpu, chan->vm, chan->submitted, chan->error);
 	}
 	switch_gpu_busy_open(&tgm_busy, chan->chid, chan->submitted);
 	switch_gpu_busy_level(&tgm_busy, chan->chid, !chan->high);
@@ -292,8 +351,8 @@ static int chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *
 	return 0;
 
 fail:
-	mutex_unlock(&tgm_gpu.lock);
-	chan_free(chan);
+	chan_release_hw(chan);
+	chan_free_tail(chan);
 	return ret;
 }
 
@@ -303,6 +362,8 @@ int tgm_chan_new(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t *fen
 {
 	int ret = 0;
 
+	if (READ_ONCE(tgm_gpu.shutting_down))
+		return -ENODEV;
 	tgm_gate_enter();
 	switch_gpu_channel_create_begins();
 	ret = chan_new(vm, vm_owner, fence_cpu, fence_gpu_va, owner, critical, 0, pchan);
@@ -315,6 +376,8 @@ int tgm_chan_new_copy(struct tgm_vm *vm, const void *vm_owner, volatile uint32_t
 		      uint64_t fence_gpu_va, const char *owner, int critical,
 		      struct tgm_chan **pchan)
 {
+	if (READ_ONCE(tgm_gpu.shutting_down))
+		return -ENODEV;
 	tgm_gate_enter();
 	switch_gpu_channel_create_begins();
 	const int ret = chan_new(vm, vm_owner, fence_cpu, fence_gpu_va, owner, critical, 1, pchan);
@@ -412,24 +475,35 @@ void tgm_chan_del(struct tgm_chan **pchan)
 	/* bounded wait for idle (CONTRACT.md: <= 1 s), then nvkm tears the channel down (preempt + runlist). The caller owns
 	 * the channel's submissions: a quiet last job gets its wake entry here. */
 	end = nvxnu_nanotime() + NSEC_PER_SEC;
-	if ((s32)(tgm_chan_completed(chan) - chan->submitted) < 0 &&
-	    switch_gpu_quiet_need(&chan->quiet, chan->submitted))
-		tgm_chan_quiet_wake(chan);
-	for (;;) {
-		u32 seq = tgm_waiter_seq(waiter);
-		switch_gpu_waiter_want(&chan->wanted, chan->submitted);
-		if (__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE) ||
-		    (s32)(tgm_chan_completed(chan) - chan->submitted) >= 0 ||
-		    nvxnu_nanotime() >= end)
-			break;
-		if (!tgm_waiter_idle(waiter, seq, end) && tgm_chan_announced(chan, chan->submitted))
-			tgm_waiter_unwoken(waiter, seq, chan->submitted);
+	if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+	    !nvxnu_irq_is_off()) {
+		if ((s32)(tgm_chan_completed(chan) - chan->submitted) < 0 &&
+		    switch_gpu_quiet_need(&chan->quiet, chan->submitted))
+			tgm_chan_quiet_wake(chan);
+		for (;;) {
+			u32 seq = tgm_waiter_seq(waiter);
+			switch_gpu_waiter_want(&chan->wanted, chan->submitted);
+			if (__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE) ||
+			    (s32)(tgm_chan_completed(chan) - chan->submitted) >= 0 ||
+			    READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) ||
+			    nvxnu_irq_is_off() || nvxnu_nanotime() >= end)
+				break;
+			if (!tgm_waiter_idle(waiter, seq, end) && !READ_ONCE(tgm_gpu.railed) &&
+			    !READ_ONCE(tgm_gpu.shutting_down) &&
+			    tgm_chan_announced(chan, chan->submitted))
+				tgm_waiter_unwoken(waiter, seq, chan->submitted);
+		}
 	}
 	/* tearing down a channel that still runs would free pages the GPU is using: its owner is gone, so it is killed
 	 * as a hung client's is, and the teardown waits for that */
 	if (tgm_gpu.stage >= 3 && !__atomic_load_n(&chan->error, __ATOMIC_ACQUIRE) &&
-	    (s32)(tgm_chan_completed(chan) - chan->submitted) < 0)
-		chan_abandon(chan);
+	    (s32)(tgm_chan_completed(chan) - chan->submitted) < 0) {
+		if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+		    !nvxnu_irq_is_off())
+			chan_abandon(chan);
+		else
+			tgm_chan_abort_offline(chan);
+	}
 	/* A watched producer whose fence passed with its pass still to come (an asked wake entry not taken yet) gets no
 	 * pass of this channel after the teardown: the teardown hands the watch to its work item, as a kill does. */
 	if (!chan->kernel)
@@ -442,22 +516,21 @@ void tgm_chan_del(struct tgm_chan **pchan)
 #endif
 	switch_gpu_live_dir_clear(&tgm_live_dir, chan->chid);
 	mutex_unlock(&tgm_live_lock);
+	tgm_chan_ramfc_drain();
 	switch_gpu_chan_table_set(&tgm_chan_table, chan->chid, NULL);
 	nvxnu_pass_barrier();
-	tgm_gpu_lock();
-	held = stats_on() ? nvxnu_nanotime() : 0;
 	/* A closing user channel leaves binding retirement unable to check its visibility word
 	 * later, so flush L2 once here if its last work did not end externally visible. */
 	if (tgm_gpu.stage >= 3 && !chan->kernel && tgm_gpu.device && tgm_gpu.device->ltc &&
-	    !tgm_chan_visible_at(chan, chan->submitted))
-		nvkm_ltc_flush(tgm_gpu.device->ltc);
-	chan_free(chan);
-	if (stats_on()) {
-		__atomic_fetch_add(&tgm_stats.lock_free, 1, __ATOMIC_RELAXED);
-		stats_add(&tgm_stats.lock_free_sum, &tgm_stats.lock_free_max,
-			  nvxnu_nanotime() - held);
+	    !tgm_chan_visible_at(chan, chan->submitted) && !READ_ONCE(tgm_gpu.shutting_down) &&
+	    !READ_ONCE(tgm_gpu.railed) && !nvxnu_irq_is_off() && gate_try()) {
+		if (!READ_ONCE(tgm_gpu.shutting_down) && !READ_ONCE(tgm_gpu.railed) &&
+		    !nvxnu_irq_is_off())
+			nvkm_ltc_flush(tgm_gpu.device->ltc);
+		gate_leave();
 	}
-	mutex_unlock(&tgm_gpu.lock);
+	chan_free(chan);
+	(void)held;
 	*pchan = NULL;
 	switch_gpu_channel_epoch_move();
 	nvxnu_wword_wake(&tgm_waiter_words[waiter], 0);

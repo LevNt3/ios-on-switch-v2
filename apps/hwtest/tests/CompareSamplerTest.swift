@@ -27,9 +27,7 @@ struct CompareSamplerTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let fill = try gpu.render(fragment: "compare_fill_depth", format: .r32Float, depth: .depth32Float)
         let depthWrite = MTLDepthStencilDescriptor()
         depthWrite.depthCompareFunction = .always
@@ -46,19 +44,14 @@ struct CompareSamplerTest: HWTest {
         var paths: [String] = []
         paths.append(
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = scratch
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .dontCare
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    scratch,
+                    store: .dontCare,
+                    depth: depth
+                ))!
                 encoder.setRenderPipelineState(fill)
                 encoder.setDepthStencilState(writes)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder)
                 encoder.endEncoding()
             }.path
         )
@@ -73,11 +66,7 @@ struct CompareSamplerTest: HWTest {
             paths.append(
                 try await gpu.run { commands in
                     for (state, target) in [(comparedState, comparedOut), (plainState, plainOut)] {
-                        let pass = MTLRenderPassDescriptor()
-                        pass.colorAttachments[0].texture = target
-                        pass.colorAttachments[0].loadAction = .clear
-                        pass.colorAttachments[0].storeAction = .store
-                        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                         encoder.setRenderPipelineState(state)
                         var corners = GPU.fullScreen
                         encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

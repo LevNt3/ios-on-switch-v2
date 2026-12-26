@@ -1,8 +1,9 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//kernel/rules:inputs.bzl", "tool_output")
 load(":development_profile_test.bzl", "debug_payload_test", "release_payload_test")
 load(":rules.bzl", "DEVELOPMENT_PACKAGES", "bootstrap_development", "bootstrap_payload", "xcode_source_product")
 
@@ -60,7 +61,10 @@ py_test(
     size = "small",
     srcs = ["signing_test.py"],
     exec_compatible_with = ["@platforms//os:macos"],
-    deps = [":signing"],
+    deps = [
+        ":signing",
+        "//tools/common:macho",
+    ],
 )
 
 py_binary(
@@ -101,31 +105,60 @@ py_binary(
     ],
 )
 
-tool_output(
+cc_library(
+    name = "zstd_decoder_lib",
+    srcs = [
+        "@zstd_src//:lib/common/debug.c",
+        "@zstd_src//:lib/common/entropy_common.c",
+        "@zstd_src//:lib/common/error_private.c",
+        "@zstd_src//:lib/common/fse_decompress.c",
+        "@zstd_src//:lib/common/xxhash.c",
+        "@zstd_src//:lib/common/zstd_common.c",
+        "@zstd_src//:lib/decompress/huf_decompress.c",
+        "@zstd_src//:lib/decompress/zstd_ddict.c",
+        "@zstd_src//:lib/decompress/zstd_decompress.c",
+        "@zstd_src//:lib/decompress/zstd_decompress_block.c",
+    ],
+    hdrs = [
+        "@zstd_src//:lib/common/allocations.h",
+        "@zstd_src//:lib/common/bits.h",
+        "@zstd_src//:lib/common/bitstream.h",
+        "@zstd_src//:lib/common/compiler.h",
+        "@zstd_src//:lib/common/cpu.h",
+        "@zstd_src//:lib/common/debug.h",
+        "@zstd_src//:lib/common/error_private.h",
+        "@zstd_src//:lib/common/fse.h",
+        "@zstd_src//:lib/common/huf.h",
+        "@zstd_src//:lib/common/mem.h",
+        "@zstd_src//:lib/common/portability_macros.h",
+        "@zstd_src//:lib/common/xxhash.h",
+        "@zstd_src//:lib/common/zstd_deps.h",
+        "@zstd_src//:lib/common/zstd_internal.h",
+        "@zstd_src//:lib/common/zstd_trace.h",
+        "@zstd_src//:lib/decompress/zstd_ddict.h",
+        "@zstd_src//:lib/decompress/zstd_decompress_block.h",
+        "@zstd_src//:lib/decompress/zstd_decompress_internal.h",
+        "@zstd_src//:lib/zstd.h",
+        "@zstd_src//:lib/zstd_errors.h",
+    ],
+    copts = [
+        "-O2",
+        "-DZSTD_DISABLE_ASM=1",
+        "-DZSTD_LEGACY_SUPPORT=0",
+    ],
+    strip_include_prefix = "/lib",
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "libzstd.dylib",
+    linkshared = True,
+    deps = [":zstd_decoder_lib"],
+)
+
+alias(
     name = "zstd",
-    srcs = ["@bootstrap_zstd//:source_tree"],
-    outs = ["libzstd.dylib"],
-    args = [
-        "--xcode-env={xcode_env}",
-        "--out={out}",
-        "--flag=-dynamiclib",
-        "--flag=-DZSTD_DISABLE_ASM=1",
-        "--flag=-DZSTD_LEGACY_SUPPORT=0",
-        "--flag=-Iexternal/+bootstrap_dependencies+bootstrap_zstd/lib",
-    ] + ["external/+bootstrap_dependencies+bootstrap_zstd/" + path for path in [
-        "lib/common/debug.c",
-        "lib/common/entropy_common.c",
-        "lib/common/error_private.c",
-        "lib/common/fse_decompress.c",
-        "lib/common/xxhash.c",
-        "lib/common/zstd_common.c",
-        "lib/decompress/huf_decompress.c",
-        "lib/decompress/zstd_ddict.c",
-        "lib/decompress/zstd_decompress.c",
-        "lib/decompress/zstd_decompress_block.c",
-    ]],
-    message = "Building the pinned zstd bootstrap decoder",
-    tool = "host_c_binary.py",
+    actual = ":libzstd.dylib",
 )
 
 xcode_source_product(

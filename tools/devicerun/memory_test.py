@@ -100,6 +100,18 @@ class Memory(unittest.TestCase):
         got = rows(held(1, 'backboardd', 90000, None))
         self.assertEqual(got['memory.small-daemon-held'].verdict, NO_DATA)
 
+    def test_driver_line_with_parked_chunks_is_parsed(self):
+        msg = (
+            'SwitchMetal: memory held 6200 KB: chunks 4504 KB in 2 (pinned 1024 KB in 1, kept for reuse 0 KB), '
+            'write-combined 256 KB, heaps 0 KB, kept imports 240 KB, tables 1200 KB; GPU-only heaps 8192 KB, '
+            'volatile heaps 0 KB; parked chunks 512 KB in 1, heaps 0 KB in 0; footprint 12200 KB of limit 15360 KB, '
+            'IOKit 2400 KB'
+        )
+        got = rows(record(msg, 1, 'iconservicesagent', 'com.brunostjohn.switch.TegraGM20BMetal'))
+        row = got['memory.small-daemon-held']
+        self.assertEqual(row.verdict, FAIL)
+        self.assertIn('iconservicesagent held 6200 KB', row.observed)
+
 
 if __name__ == '__main__':
     unittest.main()

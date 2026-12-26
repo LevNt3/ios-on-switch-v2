@@ -13,7 +13,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#if SWITCH_DEBUG
 #include "compiler_times.h"
+#endif
 #include "../direct_nvk.h"
 
 namespace switch_compiler {
@@ -221,7 +223,9 @@ public:
             return gm20b::compileStageNow(c, info, layout, out);
         const StageDigest key = inputs.key();
         std::shared_ptr<Slot> slot;
+#if SWITCH_DEBUG
         SWITCH_JOB_COUNT(stagesAsked);
+#endif
         {
             std::lock_guard<std::mutex> l(lock_);
             std::shared_ptr<Slot> &s = slots_[key];
@@ -242,7 +246,9 @@ public:
             }
             slot->made = made;
             record(key, slot, bytesOf(made->stage));
+#if SWITCH_DEBUG
             SWITCH_JOB_COUNT(stagesMade);
+#endif
         }
         out = slot->made->stage;
         out.owner = nullptr;

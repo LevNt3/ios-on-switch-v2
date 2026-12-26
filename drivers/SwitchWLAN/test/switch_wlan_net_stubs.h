@@ -4,41 +4,19 @@
 // times each frame was copied. The family's interface is the test's model of IOEthernetInterface's queues.
 #ifndef SWITCH_TEST_SWITCH_WLAN_NET_STUBS_H
 #define SWITCH_TEST_SWITCH_WLAN_NET_STUBS_H
-#include <cstdarg>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#define SWITCH_WLAN_NET_HOST_TEST 1
 #include <deque>
 #include <functional>
-#include <string>
-#include <vector>
-
-using UInt8 = uint8_t;
-using UInt16 = uint16_t;
-using UInt32 = uint32_t;
-using UInt64 = uint64_t;
-using SInt32 = int32_t;
-using IOReturn = int;
-using IOOptionBits = uint32_t;
-using errno_t = int;
-
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002be);
-constexpr IOReturn kIOReturnNoFrames = static_cast<IOReturn>(0xe00002d0);
-constexpr IOReturn kIOReturnNotAttached = static_cast<IOReturn>(0xe00002d9);
+#include "drivers/SwitchWLAN/test/switch_wlan_common_stubs.h"
 
 inline std::vector<std::string> gLog;
 
 __attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
 {
-    char line[512];
     va_list ap;
     va_start(ap, format);
-    vsnprintf(line, sizeof(line), format, ap);
+    swlan_test_append_log(gLog, format, ap);
     va_end(ap);
-    gLog.emplace_back(line);
 }
 
 // The tests are single-threaded: the lock only checks that the driver pairs its calls.
@@ -51,6 +29,11 @@ inline int gLocksHeld;
 inline IOLock *IOLockAlloc()
 {
     return new IOLock;
+}
+
+inline void IOLockFree(IOLock *l)
+{
+    delete l;
 }
 
 inline void IOLockLock(IOLock *l)
@@ -70,17 +53,13 @@ inline uint64_t mach_absolute_time()
     return 0;
 }
 
-inline void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns)
-{
-    *ns = t;
-}
-
-class IOService;
-class IOWorkLoop;
-
 // ---- mbufs: a packet is a chain of buffers of kMbufRoom bytes, linked to the next packet by nextpkt ------------------
 struct mbuf {
     unsigned char room[2048];
+    unsigned char *ext = nullptr;
+    size_t extSize = 0;
+    void (*extFree)(caddr_t, u_int, caddr_t) = nullptr;
+    caddr_t extArg = nullptr;
     size_t lead = 0, len = 0;
     mbuf *next = nullptr, *nextpkt = nullptr;
     size_t pktlen = 0;
@@ -89,7 +68,8 @@ struct mbuf {
 using mbuf_t = mbuf *;
 
 enum {
-    MBUF_DONTWAIT = 1
+    MBUF_DONTWAIT = 1,
+    MBUF_TYPE_DATA = 1
 };
 
 inline size_t gMbufRoom = 2048;  // a buffer's size (the test makes it small to force chains)
@@ -111,14 +91,37 @@ inline errno_t mbuf_allocpacket(int, size_t length, unsigned *, mbuf_t *out)
     return 0;
 }
 
+inline errno_t mbuf_gethdr(int, int, mbuf_t *out)
+{
+    if (gMbufExhausted)
+        return 12;
+    *out = new mbuf;
+    ++gMbufLive;
+    return 0;
+}
+
+inline errno_t mbuf_attachcluster(int, int, mbuf_t *mbuf, caddr_t extbuf, void (*extfree)(caddr_t, u_int, caddr_t),
+                                  size_t extsize, caddr_t extarg)
+{
+    if (!mbuf || !*mbuf || !extbuf || !extfree || !extsize)
+        return 22;
+    (*mbuf)->ext = reinterpret_cast<unsigned char *>(extbuf);
+    (*mbuf)->extSize = extsize;
+    (*mbuf)->extFree = extfree;
+    (*mbuf)->extArg = extarg;
+    (*mbuf)->lead = 0;
+    (*mbuf)->len = 0;
+    return 0;
+}
+
 inline mbuf_t mbuf_next(mbuf_t m)
 {
     return m->next;
 }
 
-inline size_t mbuf_maxlen(mbuf_t)
+inline size_t mbuf_maxlen(mbuf_t m)
 {
-    return gMbufRoom;
+    return m->ext ? m->extSize : gMbufRoom;
 }
 
 inline size_t mbuf_leadingspace(mbuf_t m)
@@ -128,17 +131,18 @@ inline size_t mbuf_leadingspace(mbuf_t m)
 
 inline void *mbuf_datastart(mbuf_t m)
 {
-    return m->room;
+    return m->ext ? m->ext : m->room;
 }
 
 inline void *mbuf_data(mbuf_t m)
 {
-    return m->room + m->lead;
+    return (m->ext ? m->ext : m->room) + m->lead;
 }
 
 inline errno_t mbuf_setdata(mbuf_t m, void *data, size_t len)
 {
-    m->lead = static_cast<size_t>(static_cast<unsigned char *>(data) - m->room);
+    unsigned char *base = m->ext ? m->ext : m->room;
+    m->lead = static_cast<size_t>(static_cast<unsigned char *>(data) - base);
     m->len = len;
     return 0;
 }
@@ -173,6 +177,8 @@ inline void mbuf_freem(mbuf_t m)
 {
     while (m) {
         mbuf_t n = m->next;
+        if (m->extFree)
+            m->extFree(reinterpret_cast<caddr_t>(m->ext), static_cast<u_int>(m->extSize), m->extArg);
         delete m;
         --gMbufLive;
         m = n;
@@ -210,12 +216,43 @@ inline errno_t mbuf_copydata(mbuf_t m, size_t offset, size_t length, void *out)
 }
 
 // ---- the ifnet ------------------------------------------------------------------------------------------------------
+struct sockaddr {
+    uint8_t sa_len;
+    uint8_t sa_family;
+    char sa_data[14];
+};
+
+struct ifreq {
+    char ifr_name[16];
+
+    union {
+        struct sockaddr ifru_addr;
+        int ifru_intval;
+        uint32_t ifru_tcp_kao_max;
+    } ifr_ifru;
+};
+
+#define ifr_addr        ifr_ifru.ifru_addr
+#define ifr_intval      ifr_ifru.ifru_intval
+#define ifr_tcp_kao_max ifr_ifru.ifru_tcp_kao_max
+
 struct ifnet {
-    unsigned starts = 0, purges = 0;
+    unsigned starts = 0, purges = 0, lladdrSets = 0;
     uint32_t errorsOut = 0;
+    uint8_t lladdr[6] = {};
+    int linkQuality = -1;
+    uint16_t enqueueMultiQlen = 0, enqueueMultiTimeoutUs = 0;
 };
 
 using ifnet_t = ifnet *;
+
+extern "C" inline void ifnet_enqueue_multi_setup(ifnet_t ifp, uint16_t delay_qlen, uint16_t delay_timeout)
+{
+    if (!ifp)
+        return;
+    ifp->enqueueMultiQlen = delay_qlen;
+    ifp->enqueueMultiTimeoutUs = delay_timeout;
+}
 
 inline errno_t ifnet_start(ifnet_t ifp)
 {
@@ -229,16 +266,30 @@ inline errno_t ifnet_purge(ifnet_t ifp)
     return 0;
 }
 
+inline errno_t ifnet_set_lladdr(ifnet_t ifp, const void *lladdr, size_t len)
+{
+    if (!ifp || !lladdr || len != 6)
+        return 22;
+    memcpy(ifp->lladdr, lladdr, 6);
+    ++ifp->lladdrSets;
+    return 0;
+}
+
 inline errno_t ifnet_stat_increment_out(ifnet_t ifp, uint32_t, uint32_t, uint32_t errors)
 {
     ifp->errorsOut += errors;
     return 0;
 }
 
-// ---- IONetworkingFamily, as SwitchWLANNet.cpp uses it ---------------------------------------------------------------
-class IONetworkMedium;
-class OSData;
+inline errno_t ifnet_set_link_quality(ifnet_t ifp, int quality)
+{
+    if (!ifp)
+        return 22;
+    ifp->linkQuality = quality;
+    return 0;
+}
 
+// ---- IONetworkingFamily, as SwitchWLANNet.cpp uses it ---------------------------------------------------------------
 class IOEthernetController {
 public:
     struct Report {
@@ -267,7 +318,18 @@ public:
     bool outputHalted = true;  // IONetworkInterface::init leaves the start thread halted
     std::deque<mbuf_t> output;
     std::vector<mbuf_t> input, delivered;
+    std::vector<UInt32> flushSizes;
     unsigned flushes = 0, dequeues = 0;
+    uint64_t rateOutMax = 0, rateInMax = 0, rateOutEff = 0, rateInEff = 0;
+
+    void reportDataTransferRates(uint64_t outputRateMax, uint64_t inputRateMax, uint64_t outputRateEffective = 0,
+                                 uint64_t inputRateEffective = 0)
+    {
+        rateOutMax = outputRateMax;
+        rateInMax = inputRateMax;
+        rateOutEff = outputRateEffective;
+        rateInEff = inputRateEffective;
+    }
 
     IOReturn enqueueInputPacket(mbuf_t m, void * = nullptr, IOOptionBits = 0)
     {
@@ -282,8 +344,10 @@ public:
     UInt32 flushInputQueue()
     {
         const auto n = static_cast<UInt32>(input.size());
-        if (n)
+        if (n) {
             ++flushes;
+            flushSizes.push_back(n);
+        }
         delivered.insert(delivered.end(), input.begin(), input.end());
         input.clear();
         return n;

@@ -10,9 +10,13 @@ Layouts: Apple File System Reference (nx_superblock_t, checkpoint areas, omap_ph
 apfs_superblock_t).
 """
 
+import ctypes
+import itertools
 import os
 import struct
 import uuid
+from collections.abc import Callable
+from pathlib import Path
 
 NX_MAGIC = b'NXSB'
 APFS_MAGIC = b'APSB'
@@ -37,16 +41,37 @@ class ApfsError(Exception):
     pass
 
 
-def fletcher64(block: bytes) -> int:
-    """APFS object checksum of `block` (the first 8 bytes, the stored checksum, are excluded)."""
+def _load_fletcher64() -> Callable[[bytes, int], int] | None:
+    lib_path = Path(__file__).with_name('libapfs_fletcher.dylib')
+    if not lib_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        fn = lib.switch_apfs_fletcher64
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    fn.restype = ctypes.c_uint64
+    return fn
+
+
+_FLETCHER64_C = _load_fletcher64()
+
+
+def _fletcher64_python(block: bytes) -> int:
     words = struct.unpack_from(f'<{(len(block) - 8) // 4}I', block, 8)
-    sum1 = sum2 = 0
-    for w in words:
-        sum1 = (sum1 + w) % 0xFFFFFFFF
-        sum2 = (sum2 + sum1) % 0xFFFFFFFF
+    sum1 = sum(words) % 0xFFFFFFFF
+    sum2 = sum(itertools.accumulate(words)) % 0xFFFFFFFF
     c1 = 0xFFFFFFFF - ((sum1 + sum2) % 0xFFFFFFFF)
     c2 = 0xFFFFFFFF - ((sum1 + c1) % 0xFFFFFFFF)
     return (c2 << 32) | c1
+
+
+def fletcher64(block: bytes) -> int:
+    """APFS object checksum of `block` (the first 8 bytes, the stored checksum, are excluded)."""
+    if _FLETCHER64_C is not None and isinstance(block, bytes):
+        return _FLETCHER64_C(block, len(block))
+    return _fletcher64_python(block)
 
 
 def checksum_ok(block: bytes) -> bool:
@@ -162,18 +187,51 @@ class Container:
                 child = struct.unpack_from('<Q', node, value_end - v)[0]
                 self._walk(child, entries, depth + 1, flags)
 
+    @staticmethod
+    def _live_volume_paddrs(
+        nxsb: bytes, entries: dict[tuple[int, int], tuple[int, int]], fs_oids: set[int]
+    ) -> set[int]:
+        xid = object_header(nxsb)[1]
+        newest: dict[int, tuple[int, int, int]] = {}
+        for (oid, at), (flags, paddr) in entries.items():
+            if oid in fs_oids and at <= xid and (oid not in newest or at > newest[oid][0]):
+                newest[oid] = (at, flags, paddr)
+        return {paddr for _, flags, paddr in newest.values() if not flags & OMAP_VAL_DELETED}
+
+    def _collect_checkpoint_volumes(
+        self, nxsb: bytes, is_newest: bool, blocks: dict[int, bytes]
+    ) -> None:
+        omap = struct.unpack_from('<Q', nxsb, 160)[0]
+        try:
+            entries = self._entries_with_flags(omap)
+        except ApfsError:
+            if is_newest:
+                raise
+            # Older checkpoints in the ring may point at omap blocks APFS already reclaimed and reused.
+            return
+        fs_oids = set(self.fs_oids(nxsb))
+        live = self._live_volume_paddrs(nxsb, entries, fs_oids) if is_newest else set()
+        for (oid, _xid), (_flags, paddr) in entries.items():
+            if oid not in fs_oids or paddr in blocks:
+                continue
+            try:
+                block = self.read(paddr)
+            except ApfsError:
+                if paddr in live:
+                    raise
+                continue
+            if (
+                block[32:36] == APFS_MAGIC
+                and object_header(block)[2] == OBJECT_TYPE_FS
+                and (paddr in live or checksum_ok(block))
+            ):
+                blocks[paddr] = block
+
     def volume_blocks(self) -> dict[int, bytes]:
-        """{paddr: block} of every volume superblock any checkpoint's object map points at."""
-        blocks = {}
-        for nxsb in self.superblocks():
-            omap = struct.unpack_from('<Q', nxsb, 160)[0]
-            entries = self.omap_entries(omap)
-            for fs_oid in self.fs_oids(nxsb):
-                for (oid, _xid), paddr in entries.items():
-                    if oid == fs_oid and paddr not in blocks:
-                        block = self.read(paddr)
-                        if block[32:36] == APFS_MAGIC and object_header(block)[2] == OBJECT_TYPE_FS:
-                            blocks[paddr] = block
+        """{paddr: block} of live volume superblocks plus still-intact copies from older checkpoints."""
+        blocks: dict[int, bytes] = {}
+        for idx, nxsb in enumerate(self.superblocks()):
+            self._collect_checkpoint_volumes(nxsb, idx == 0, blocks)
         return blocks
 
     def volumes(self) -> list[tuple[uuid.UUID, int, str]]:

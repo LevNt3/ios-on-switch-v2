@@ -3,6 +3,23 @@
 #include "TegraGM20BUserClientInternal.h"
 #include "SwitchGpuQuiet.h"
 
+extern "C" __attribute__((weak)) uint64_t switch_gpu_cde_apply_zbc(struct switch_gpu_backing *,
+								   uint8_t, uint8_t, uint32_t)
+{
+	return 0;
+}
+
+extern "C" __attribute__((weak)) void switch_gpu_cde_store_zbc(struct switch_gpu_backing *,
+							       uint64_t)
+{
+}
+
+extern "C" __attribute__((weak)) bool
+switch_gpu_cde_mark_untracked_write(struct switch_gpu_backing *, uint64_t *)
+{
+	return false;
+}
+
 IOReturn AGXDeviceUserClient::submitJob(const TegraGM20BAbiSubmitAddress *in,
 					TegraGM20BAbiExecReply *out)
 {
@@ -25,28 +42,40 @@ IOReturn AGXDeviceUserClient::takeJob(const TegraGM20BAbiSubmitAddress *in,
 				      uint32_t &channel)
 {
 	const uint64_t entered = statsNowNs();
-	if (in->reserved || in->bytes < sizeof(TegraGM20BAbiJob) ||
+	if (in->reserved > kMaxChannels || in->bytes < sizeof(TegraGM20BAbiJob) ||
 	    in->bytes > SwitchGpuJobRecord::kMaxBytes || !in->address)
 		return switch_gpu_refuse(why, SwitchGpuRefusal::JobRecord, kIOReturnBadArgument,
 					 in->reserved, in->bytes, in->address);
 	TegraGM20BAbiJob header = {};
-	if (copyin(in->address, &header, sizeof(header)) || !header.channel ||
-	    header.channel > kMaxChannels)
-		return switch_gpu_refuse(why, SwitchGpuRefusal::JobHeader, kIOReturnBadArgument,
-					 in->address);
-	channel = header.channel;
-	const uint32_t slot = header.channel - 1;
+	const bool singleCopy = in->reserved != 0u;
+	if (singleCopy) {
+		channel = in->reserved;
+	} else {
+		if (copyin(in->address, &header, sizeof(header)) || !header.channel ||
+		    header.channel > kMaxChannels)
+			return switch_gpu_refuse(why, SwitchGpuRefusal::JobHeader,
+						 kIOReturnBadArgument, in->address);
+		channel = header.channel;
+	}
+	const uint32_t slot = channel - 1;
 	IOLockLock(submitLocks_[slot]);
 	auto &job = channelJobs_[slot];
 	job.phases.start(entered);
 	IOReturn result = switch_gpu_refuse(why, SwitchGpuRefusal::JobScratch, kIOReturnNoMemory);
 	if (reserveJob(job, TegraGM20BMaxJobUses + TegraGM20BMaxJobPushes)) {
 		why = {};
-		const auto record = job.record->stage(
-			header, in->bytes, [&](uint8_t *dst, size_t tail) {
-				return copyin(in->address + sizeof(header), dst, tail) == 0;
-			});
-		const bool parsed = record.valid() && record.job->channel == header.channel;
+		const auto record =
+			singleCopy ? job.record->stageFull(in->bytes,
+							   [&](uint8_t *dst, size_t n) {
+								   return copyin(in->address, dst,
+										 n) == 0;
+							   })
+				   : job.record->stage(
+					     header, in->bytes, [&](uint8_t *dst, size_t tail) {
+						     return copyin(in->address + sizeof(header),
+								   dst, tail) == 0;
+					     });
+		const bool parsed = record.valid() && record.job->channel == channel;
 		result = parsed ? kIOReturnSuccess
 				: switch_gpu_refuse(why, SwitchGpuRefusal::JobParse,
 						    kIOReturnBadArgument, in->bytes,
@@ -71,7 +100,7 @@ IOReturn AGXDeviceUserClient::takeJob(const TegraGM20BAbiSubmitAddress *in,
 		}
 		if (parsed) {
 			const int prepared = job.events->prepare(events_, record.events,
-								 record.releases, header.channel);
+								 record.releases, channel);
 			if (prepared)
 				result = switch_gpu_refuse(why, SwitchGpuRefusal::EventPrepare,
 							   ioreturn(prepared),
@@ -101,16 +130,17 @@ IOReturn AGXDeviceUserClient::takeJob(const TegraGM20BAbiSubmitAddress *in,
 	return result;
 }
 
-SwitchGpuRefusal AGXDeviceUserClient::useRefusal(const Bo *bo, const BindingTable::Entry *binding,
+SwitchGpuRefusal AGXDeviceUserClient::useRefusal(const Bo *bo, switch_gpu_backing *backing,
+						 const BindingTable::Entry *binding,
 						 const TegraGM20BAbiSurfaceUse &use, uint64_t bytes,
 						 uint64_t &offset)
 {
 	if (!bo)
 		return use.access & TegraGM20BSurfaceGpuAddress ? SwitchGpuRefusal::UseNoBinding
 								: SwitchGpuRefusal::UseNoBo;
-	if (!bo->backing)
+	if (!backing)
 		return SwitchGpuRefusal::UseNoBacking;
-	if (switch_gpu_backing_set(bo->backing))
+	if (switch_gpu_backing_set(backing))
 		return SwitchGpuRefusal::UseSetMember;
 	if (bytes && (!binding || !switch_gpu_binding_offset(*binding, use.handle, bytes, offset)))
 		return SwitchGpuRefusal::UseRange;
@@ -122,6 +152,12 @@ SwitchGpuRefusal AGXDeviceUserClient::useRefusal(const Bo *bo, const BindingTabl
 void AGXDeviceUserClient::leaveSubmitGateForWait(uint32_t slot, JobScratch &job,
 						 switch_gpu_resource_set *set)
 {
+	if (__atomic_load_n(&submitActive_[slot], __ATOMIC_RELAXED)) {
+		__atomic_store_n(&submitActive_[slot], 0u, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE) & (1u << slot))
+			scheduleRetirement();
+	}
 	if (set)
 		switch_gpu_set_leave_slot(set, slot);
 	if (job.gateHeld) {
@@ -147,12 +183,15 @@ uint32_t AGXDeviceUserClient::collectSiblings(const switch_gpu_resource_set *set
 {
 	static_assert(kMaxChannels == SWITCH_GPU_SET_SLOTS, "a set slot per channel");
 	const uint32_t used = switch_gpu_set_used(set) & ~(1u << slot);
+	if (!used)
+		return 0;
 	uint32_t live = 0, completed[kMaxChannels] = {};
-	for (uint32_t other = 0; other < kMaxChannels; ++other) {
+	for (uint32_t m = used; m; m &= m - 1u) {
+		const uint32_t other = static_cast<uint32_t>(__builtin_ctz(m));
 		if (chans_[other] && !tgm_chan_error(chans_[other])) {
 			live |= 1u << other;
 			completed[other] = tgm_chan_completed(chans_[other]);
-		} else if (!chans_[other] && (used & (1u << other)) &&
+		} else if (!chans_[other] &&
 			   __atomic_load_n(&retiringChans_[other].active, __ATOMIC_ACQUIRE)) {
 			live |= 1u << other;
 			completed[other] = __atomic_load_n(
@@ -184,25 +223,23 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 			return switch_gpu_refuse(why, SwitchGpuRefusal::NoChannel,
 						 kIOReturnBadArgument);
 		const uint32_t roleGen = __atomic_load_n(&tgm_uc::appRoleGen, __ATOMIC_ACQUIRE);
-		if (roleGen != __atomic_load_n(&roleGen_, __ATOMIC_RELAXED) ||
-		    (++job.roleChecks & 63u) == 0u) {
+		if (roleGen != __atomic_load_n(&roleGen_, __ATOMIC_RELAXED)) {
 			const bool background =
 				clientHasPrivilege(current_task(), kIOClientPrivilegeForeground) !=
 				kIOReturnSuccess;
-			if (background != backgroundRole_ ||
-			    roleGen != __atomic_load_n(&roleGen_, __ATOMIC_RELAXED)) {
-				IOLockLock(lock_);
-				__atomic_store_n(&roleGen_, roleGen, __ATOMIC_RELEASE);
-				if (background != backgroundRole_) {
-					backgroundRole_ = background;
-					applyLevel();
-				}
-				IOLockUnlock(lock_);
+			IOLockLock(lock_);
+			__atomic_store_n(&roleGen_, roleGen, __ATOMIC_RELEASE);
+			if (background != backgroundRole_) {
+				backgroundRole_ = background;
+				applyLevel();
 			}
+			IOLockUnlock(lock_);
 		}
 		if (channelLevels_[slot] != level_)
 			syncChannelLevel(slot, chan, false);
-		switch_gpu_resource_set *set = head.set ? sets_[head.set - 1] : nullptr;
+		switch_gpu_resource_set *set =
+			head.set ? __atomic_load_n(&sets_[head.set - 1], __ATOMIC_ACQUIRE)
+				 : nullptr;
 		if (head.set && !set)
 			return switch_gpu_refuse(why, SwitchGpuRefusal::NoSet, kIOReturnBadArgument,
 						 head.set);
@@ -218,14 +255,19 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 		const uint32_t siblingCount = set ? collectSiblings(set, slot, siblings) : 0;
 		const IOReturn result =
 			runJobUses(record, job, out, set, siblings, siblingCount, why);
+		if (__atomic_load_n(&submitActive_[slot], __ATOMIC_RELAXED)) {
+			__atomic_store_n(&submitActive_[slot], 0u, __ATOMIC_RELEASE);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&submitRetireWaitMask_, __ATOMIC_ACQUIRE) &
+			    (1u << slot))
+				scheduleRetirement();
+		}
 		if (set && job.setHeld) {
 			switch_gpu_set_leave_slot(set, slot);
 			job.setHeld = false;
 		}
 		if (job.roomRetry) {
 			job.roomRetry = false;
-			if (record.promises && record.promises->count)
-				reholdPromises(record.promises);
 			const int prepared = job.events->prepare(events_, record.events,
 								 record.releases, head.channel);
 			if (prepared)
@@ -234,16 +276,50 @@ IOReturn AGXDeviceUserClient::runJob(const SwitchGpuJobRecord &record, JobScratc
 							 switch_gpu_refusal_errno(prepared));
 			continue;
 		}
-		if (result != kIOReturnSuccess && record.promises && record.promises->count)
-			reholdPromises(record.promises);
 		return result;
 	}
 }
 
+IOReturn AGXDeviceUserClient::reenterJobAfterPrepare(
+	uint32_t slot, tgm_chan *chan, const TegraGM20BAbiJob &head, JobScratch &job,
+	switch_gpu_resource_set *set, const BindingTable::Snapshot *bindSnap, uint64_t snapBindGen,
+	uint64_t snapBoGen, switch_gpu_sibling_wait *siblings, uint32_t &siblingCount,
+	SwitchGpuRefusalNote &why)
+{
+	if (!reenterSubmitGate(slot, job))
+		return switch_gpu_refuse(why, SwitchGpuRefusal::Closing, kIOReturnNotOpen);
+	if (chans_[slot] != chan)
+		return switch_gpu_refuse(why, SwitchGpuRefusal::NoChannel, kIOReturnNotResponding);
+	const bool gensChanged = __atomic_load_n(&boGen_, __ATOMIC_ACQUIRE) != snapBoGen ||
+				 __atomic_load_n(&bindGen_, __ATOMIC_ACQUIRE) != snapBindGen;
+	if (set && (__atomic_load_n(&sets_[head.set - 1], __ATOMIC_ACQUIRE) != set ||
+		    !switch_gpu_set_enter_slot(set, slot, head.set_generation))) {
+		job.roomRetry = true;
+		return kIOReturnSuccess;
+	}
+	if (set)
+		job.setHeld = true;
+	if (gensChanged) {
+		job.useCache.invalidate();
+		job.roomRetry = true;
+		return kIOReturnSuccess;
+	}
+	__atomic_store_n(&submitActive_[slot], (snapBindGen << 1) | 1u, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (bindTable_.snapshot() != bindSnap) {
+		job.useCache.invalidate();
+		job.roomRetry = true;
+		return kIOReturnSuccess;
+	}
+	if (set)
+		siblingCount = collectSiblings(set, slot, siblings);
+	return kIOReturnSuccess;
+}
+
 IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobScratch &job,
 					 TegraGM20BAbiExecReply *out, switch_gpu_resource_set *set,
-					 switch_gpu_sibling_wait *siblings,
-					 uint32_t siblingCount, SwitchGpuRefusalNote &why)
+					 switch_gpu_sibling_wait *siblings, uint32_t siblingCount,
+					 SwitchGpuRefusalNote &why)
 {
 	const TegraGM20BAbiJob &head = *record.job;
 	const uint32_t slot = head.channel - 1, count = head.push_count;
@@ -288,17 +364,12 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	if (switch_gpu_job_fences(pushes, count, &fences))
 		return switch_gpu_refuse(why, SwitchGpuRefusal::Fences, kIOReturnBadArgument,
 					 count);
-#if TGM_STATS
-	tgm_prof prof;
-	const tgm_prof *profile = scanSubmission(slot, fences, pushes, count, prof, true);
-#else
-	const tgm_prof *profile = nullptr;
-#endif
 	uint32_t useTotal = 0, writeCount = 0, surfaceCount = 0, nativeGuardCount = 0,
 		 writtenCount = 0, nativeWrittenCount = 0, rangedUses = 0, nativeReads = 0;
 	bool hostWritten = job.carryHostWritten || (head.flags & TegraGM20BJobHostWritten) ||
 			   (set && switch_gpu_set_take_host_written(set));
 	job.carryHostWritten = hostWritten;
+	bool usesHostWritten = false;
 	bool unlockedWrites = false, scanoutWrites = false;
 	constexpr uint32_t kUseAccess = TegraGM20BSurfaceRead | TegraGM20BSurfaceWrite;
 	constexpr uint32_t kUseFlags = kUseAccess | TegraGM20BSurfaceHostWritten |
@@ -311,10 +382,20 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 		return ret;
 	};
 	const uint64_t chanUid = tgm_chan_uid(chan);
-	const uint64_t snapBindGen = __atomic_load_n(&bindGen_, __ATOMIC_ACQUIRE);
+	const BindingTable::Snapshot *bindSnap = nullptr;
+	uint64_t snapBindGen = 1u;
+	uint32_t snapBindEpoch = 0u;
+	for (;;) {
+		bindSnap = bindTable_.snapshot();
+		snapBindGen = bindSnap ? bindSnap->gen : 1u;
+		snapBindEpoch = bindSnap ? bindSnap->bindEpoch : 0u;
+		__atomic_store_n(&submitActive_[slot], (snapBindGen << 1) | 1u, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (bindTable_.snapshot() == bindSnap)
+			break;
+	}
 	const uint64_t snapBoGen = __atomic_load_n(&boGen_, __ATOMIC_ACQUIRE);
 	const bool sameUses = (head.flags & TegraGM20BJobSameUses) != 0;
-	bool usesHostWritten = false;
 	if (sameUses) {
 		if (!job.useCache.matches(chanUid, snapBindGen, snapBoGen, claim, head.set)) {
 			job.useCache.invalidate();
@@ -323,7 +404,8 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 		}
 		job.useCache.restore(job.uses, useTotal, job.writes, writeCount, job.surfaces,
 				     surfaceCount, job.written, writtenCount, rangedUses,
-				     unlockedWrites, hostWritten);
+				     unlockedWrites, usesHostWritten);
+		hostWritten |= usesHostWritten;
 		for (uint32_t i = 0; i < writeCount; ++i)
 			scanoutWrites |= switch_gpu_backing_scanned(job.writes[i].backing) != 0;
 	} else {
@@ -340,13 +422,16 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 					use.access, use.reserved));
 			rangedUses += bytes != 0;
 			const BindingTable::Entry *binding =
-				addressed ? bindTable_.find(use.handle, bytes ? bytes : 1)
+				addressed ? BindingTable::findIn(bindSnap, use.handle,
+								 bytes ? bytes : 1)
 					  : nullptr;
 			const Bo *bo =
 				addressed ? (binding ? binding->bo : nullptr) : findBo(use.handle);
+			switch_gpu_backing *backing =
+				bo ? __atomic_load_n(&bo->backing, __ATOMIC_ACQUIRE) : nullptr;
 			uint64_t offset = 0;
 			if (const SwitchGpuRefusal refused =
-				    useRefusal(bo, binding, use, bytes, offset);
+				    useRefusal(bo, backing, binding, use, bytes, offset);
 			    refused != SwitchGpuRefusal::None)
 				return refuseWrites(switch_gpu_refuse(
 					why, refused, kIOReturnBadArgument, i, use.handle,
@@ -378,19 +463,19 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 				}
 				continue;
 			}
-			job.uses[useTotal++] = {bo->backing,
+			job.uses[useTotal++] = {backing,
 						access | switch_gpu_claim_use(claim, access), 0};
 			if (access & TegraGM20BSurfaceWrite) {
-				job.writes[writeCount++] = {bo->backing,
+				job.writes[writeCount++] = {backing,
 							    bo->representation ? 0 : offset,
 							    bo->representation ? 0 : bytes};
 				unlockedWrites |= bo->unlockedReads;
-				scanoutWrites |= switch_gpu_backing_scanned(bo->backing) != 0;
+				scanoutWrites |= switch_gpu_backing_scanned(backing) != 0;
 				job.written[writtenCount++] = bo->coh;
 			}
 			if (bo->representation)
 				job.surfaces[surfaceCount++] = {
-					bo->backing,
+					backing,
 					bo->surface,
 					bo->representation,
 					&const_cast<Bo *>(bo)->representationValue,
@@ -400,6 +485,41 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 					nullptr,
 					nullptr,
 					nullptr};
+		}
+	}
+	struct ZbcUpdate {
+		switch_gpu_backing *backing;
+		uint64_t prev;
+		uint32_t color;
+		uint8_t state;
+		uint8_t flags;
+		bool untracked;
+	};
+	ZbcUpdate zbcUpdates[TegraGM20BMaxJobZbc];
+	uint32_t zbcUpdateCount = 0;
+	if (count && switch_gpu_cde_apply_zbc && switch_gpu_cde_store_zbc) {
+		if (head.flags & TegraGM20BJobHasZbc) {
+			if (record.zbc && record.zbc->count) {
+				const auto *entries =
+					reinterpret_cast<const TegraGM20BAbiJobZbcEntry *>(
+						record.zbc + 1);
+				for (uint32_t i = 0; i < record.zbc->count; ++i) {
+					const Bo *bo = findBo(entries[i].handle);
+					switch_gpu_backing *backing =
+						bo ? __atomic_load_n(&bo->backing, __ATOMIC_ACQUIRE)
+						   : nullptr;
+					if (backing && zbcUpdateCount < TegraGM20BMaxJobZbc)
+						zbcUpdates[zbcUpdateCount++] = {
+							backing,	 0,
+							entries[i].color, entries[i].state,
+							entries[i].flags, false};
+				}
+			}
+		} else if (switch_gpu_cde_mark_untracked_write) {
+			for (uint32_t i = 0;
+			     i < writeCount && zbcUpdateCount < TegraGM20BMaxJobZbc; ++i)
+				zbcUpdates[zbcUpdateCount++] = {job.writes[i].backing, 0, 0, 0, 0,
+								true};
 		}
 	}
 	const uint32_t guardCount = surfaceCount + nativeGuardCount;
@@ -422,7 +542,43 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 	const uint32_t sharedNamed = 0;
 	(void)sharedNamed;
 #endif
-	tgm_views_job_writes(job.written, writtenCount);
+	const bool needViews =
+		writtenCount && tgm_views_job_writes_needed(job.written, writtenCount) != 0;
+	const bool needPreclean =
+		count && useTotal && switch_gpu_backing_preclean_needed(job.uses, useTotal) != 0;
+	if (needViews || needPreclean) {
+		if (needViews) {
+			for (uint32_t i = 0; i < writtenCount; ++i)
+				if (job.written[i])
+					tgm_coh_hold(job.written[i]);
+		}
+		if (needPreclean) {
+			for (uint32_t i = 0; i < useTotal; ++i)
+				if (job.uses[i].backing)
+					switch_gpu_backing_retain(job.uses[i].backing);
+		}
+		leaveSubmitGateForWait(slot, job, job.setHeld ? set : nullptr);
+		job.setHeld = false;
+		if (needViews) {
+			tgm_views_job_writes(job.written, writtenCount);
+			for (uint32_t i = 0; i < writtenCount; ++i)
+				if (job.written[i])
+					tgm_coherency_put(job.written[i]);
+		}
+		if (needPreclean) {
+			switch_gpu_backing_preclean(job.uses, useTotal);
+			for (uint32_t i = 0; i < useTotal; ++i)
+				if (job.uses[i].backing)
+					switch_gpu_backing_release(job.uses[i].backing);
+		}
+		const IOReturn prep =
+			reenterJobAfterPrepare(slot, chan, head, job, set, bindSnap, snapBindGen,
+					       snapBoGen, siblings, siblingCount, why);
+		if (prep != kIOReturnSuccess)
+			return refuseWrites(prep);
+		if (job.roomRetry)
+			return prep;
+	}
 	job.phases.end(TGM_SUBMIT_RESOLVE);
 	SwitchGpuEventJob *events = job.events;
 	// the job's event waits, then the pack image's word while the image streams in (its programs are read from the
@@ -447,23 +603,20 @@ IOReturn AGXDeviceUserClient::runJobUses(const SwitchGpuJobRecord &record, JobSc
 		(head.flags & TegraGM20BJobQuiet) && !(head.flags & TegraGM20BJobHasEvents);
 	const bool closesGroup =
 		!(head.flags & TegraGM20BJobAdmission) || (head.flags & TegraGM20BJobAdmissionEnd);
-	switch_gpu_release releases[TegraGM20BMaxJobPromises] = {};
+	switch_gpu_release releases[TegraGM20BMaxJobPromises];
 	const uint32_t keptCount = record.promises ? record.promises->count : 0;
 	// the job's fence releases them: a job with no pushes and no events has none
 	const bool fenced = count || (head.flags & TegraGM20BJobHasEvents);
-	const IOReturn kept =
-		keptCount && fenced ? keepPromises(record.promises, releases) : kIOReturnSuccess;
-	if (keptCount && (!fenced || kept))
-		return refuseWrites(switch_gpu_refuse(
-			why, SwitchGpuRefusal::Promises,
-			kept == kIOReturnTimeout ? kIOReturnTimeout : kIOReturnBadArgument,
-			keptCount, count));
+	if (keptCount && !fenced)
+		return refuseWrites(switch_gpu_refuse(why, SwitchGpuRefusal::Promises,
+						      kIOReturnBadArgument, keptCount, count));
 	switch_gpu_backing_transaction transaction = {};
 	switch_gpu_backing_token completion = {};
 	uint32_t seqno = 0, dependencies = 0, jobVisibility = 0, leaseCount = 0;
 	const uint64_t prevAdmissionCookie = lastAdmissionCookies_[slot];
 	bool ownershipBusy = false, ownershipFailed = false, semanticBound = false,
 	     channelGone = false;
+	IOReturn kept = kIOReturnSuccess;
 	SwitchGpuRefusal stage = SwitchGpuRefusal::Refresh;
 refresh:
 	stage = SwitchGpuRefusal::Refresh;
@@ -474,7 +627,8 @@ refresh:
 				__atomic_load_n(job.surfaces[i].cached, __ATOMIC_ACQUIRE)};
 		error = 0;
 	} else {
-		error = count || admissionBegin
+		leaseCount = 0;
+		error = surfaceCount && (count || admissionBegin)
 				? SwitchGpuSurfaceRefresh::prepare(
 					  job.surfaces, surfaceCount, task_,
 					  job.guards + nativeGuardCount, job.leases, &leaseCount)
@@ -494,6 +648,17 @@ refresh:
 	ownershipFailed = error == -5;
 	switch_gpu_chan_submit_enter(chan);
 	job.phases.end(TGM_SUBMIT_ENTER);
+	// Promise unhold runs inside the sleep gate and reholds before leaving on failure so a writer blocked at a
+	// closed gate never disables give-up for a GPU reader that sleep_fences() must drain.
+	bool promisesHeld = false;
+	kept = kIOReturnSuccess;
+	if (!error && keptCount) {
+		stage = SwitchGpuRefusal::Promises;
+		promisesHeld = true;
+		kept = keepPromises(record.promises, releases);
+		if (kept != kIOReturnSuccess)
+			error = kept == kIOReturnTimeout ? -60 : -22;
+	}
 	for (; !error;) {
 		dependencies = 0;
 		const bool runs = count || (head.flags & TegraGM20BJobHasEvents);
@@ -556,7 +721,8 @@ refresh:
 		ownershipFailed = error == -5;
 		if (!error) {
 			wordCount = events->wordCount();
-			memcpy(words, events->words(), wordCount * sizeof(words[0]));
+			if (wordCount)
+				memcpy(words, events->words(), wordCount * sizeof(words[0]));
 			if (packWait > 0)
 				words[wordCount++] = {packPool, packChunks, 0};
 		}
@@ -580,10 +746,31 @@ refresh:
 				(quietEnd ? uint32_t(SWITCH_GPU_SUBMIT_QUIET) : 0u);
 			if (events->released())
 				switch_gpu_chan_event_releases(chan, uint32_t(completion.value));
+			switch_gpu_chan_bind_cap(chan, snapBindEpoch);
+			uint32_t zbcAppliedMask = 0;
+			for (uint32_t i = 0; i < zbcUpdateCount; ++i) {
+				if (zbcUpdates[i].untracked) {
+					if (switch_gpu_cde_mark_untracked_write(
+						    zbcUpdates[i].backing, &zbcUpdates[i].prev))
+						zbcAppliedMask |= 1u << i;
+				} else {
+					zbcUpdates[i].prev = switch_gpu_cde_apply_zbc(
+						zbcUpdates[i].backing, zbcUpdates[i].state,
+						zbcUpdates[i].flags, zbcUpdates[i].color);
+					zbcAppliedMask |= 1u << i;
+				}
+			}
 			error = switch_gpu_chan_exec_events_validated(
 				chan, pushes, count, fences, job.dependencies, dependencies,
-				siblings, siblingCount, words, wordCount, &seqno, profile,
+				siblings, siblingCount, words, wordCount, &seqno, nullptr,
 				jobVisibility, releases, keptCount, &transaction);
+			if (error && zbcAppliedMask) {
+				for (uint32_t i = zbcUpdateCount; i > 0; --i)
+					if (zbcAppliedMask & (1u << (i - 1u)))
+						switch_gpu_cde_store_zbc(
+							zbcUpdates[i - 1u].backing,
+							zbcUpdates[i - 1u].prev);
+			}
 			job.phases.end(TGM_SUBMIT_EXEC);
 		}
 		if (error != -11)
@@ -596,7 +783,7 @@ refresh:
 		leaveSubmitGateForWait(slot, job, job.setHeld ? set : nullptr);
 		job.setHeld = false;
 		error = switch_gpu_chan_wait_submission_room(
-			chan, pushes, count, dependencies + siblingCount + wordCount, profile);
+			chan, pushes, count, dependencies + siblingCount + wordCount, nullptr);
 		job.phases.end(TGM_SUBMIT_ROOM);
 		if (!reenterSubmitGate(slot, job)) {
 			useTotal = 0;
@@ -618,7 +805,7 @@ refresh:
 		if (error)
 			break;
 		if (set) {
-			if (sets_[head.set - 1] != set ||
+			if (__atomic_load_n(&sets_[head.set - 1], __ATOMIC_ACQUIRE) != set ||
 			    !switch_gpu_set_enter_slot(set, slot, head.set_generation)) {
 				job.roomRetry = true;
 				error = -11;
@@ -631,6 +818,14 @@ refresh:
 			error = -11;
 			break;
 		}
+		__atomic_store_n(&submitActive_[slot], (snapBindGen << 1) | 1u, __ATOMIC_RELEASE);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (bindTable_.snapshot() != bindSnap) {
+			job.useCache.invalidate();
+			job.roomRetry = true;
+			error = -11;
+			break;
+		}
 		if (set)
 			siblingCount = collectSiblings(set, slot, siblings);
 	}
@@ -638,6 +833,8 @@ refresh:
 		switch_gpu_backing_abort(&transaction);
 	if (keptCount && !error)
 		keptPromises(record.promises, slot, completion);
+	else if (promisesHeld)
+		reholdPromises(record.promises);
 	if (!error) {
 		events->commit();
 		if (set && (count || (head.flags & TegraGM20BJobHasEvents)))
@@ -648,7 +845,8 @@ refresh:
 		}
 	}
 	switch_gpu_chan_submit_leave();
-	SwitchGpuSurfaceRefresh::release(job.surfaces, surfaceCount);
+	if (surfaceCount)
+		SwitchGpuSurfaceRefresh::release(job.surfaces, surfaceCount);
 	if (job.roomRetry) {
 		if (admissionBegin && admission.active() &&
 		    admissionCookies_[slot] == record.admission) {
@@ -675,6 +873,11 @@ refresh:
 	if (!ownershipFailed && ownershipBusy)
 		return switch_gpu_refuse(why, SwitchGpuRefusal::Busy, kIOReturnCannotLock);
 	if (ownershipFailed || error) {
+		if (stage == SwitchGpuRefusal::Promises)
+			return refuseWrites(switch_gpu_refuse(
+				why, SwitchGpuRefusal::Promises,
+				kept == kIOReturnTimeout ? kIOReturnTimeout : kIOReturnBadArgument,
+				keptCount, count));
 		const IOReturn ret = ownershipFailed ? kIOReturnAborted : ioreturn(error);
 		if (stage == SwitchGpuRefusal::DependencyRoom)
 			return refuseWrites(switch_gpu_refuse(

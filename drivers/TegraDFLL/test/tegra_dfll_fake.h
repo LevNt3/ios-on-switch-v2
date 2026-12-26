@@ -18,9 +18,10 @@ struct tegra_dfll_fake {
 	unsigned pmic_reads, probes, maps, lines;
 	// TRM 35.4: an I2C5 transfer while CL-DVFS is out of reset with its clock stopped hangs the bus
 	unsigned i2c5_hangs;
-	// CAR: CL-DVFS out of reset with its clock stopped after a write (TRM 35.4), and a write of CLK_OUT_ENB_x or
-	// RST_DEVICES_x itself instead of its _SET/_CLR register
-	unsigned cl_dvfs_unsafe, car_direct_writes;
+	// CAR: CL-DVFS out of reset with its clock stopped after a write (TRM 35.4), a write of CLK_OUT_ENB_x or
+	// RST_DEVICES_x itself instead of its _SET/_CLR register, and CCLK switched to an unclocked source (source 4 or
+	// source 5 with PLLP_OUT_CPU / PLLP_OUTB OUT4 shut).
+	unsigned cl_dvfs_unsafe, car_direct_writes, cclk_stopped;
 };
 
 // Every CAR write and delay in order: a delay is offset TEGRA_DFLL_FAKE_DELAY with its microseconds as the value.

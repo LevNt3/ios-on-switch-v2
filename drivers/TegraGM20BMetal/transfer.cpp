@@ -30,16 +30,29 @@ bool failNextTransfer(bool armed)
 }
 #endif
 
-void TextureTransfers::reset(Kernel &kernel)
+void TextureTransfers::reset(Kernel &kernel, std::unique_lock<gm20b::PiMutex> &serial)
 {
-    if (channel_)
-        kernel.closeChannel(channel_);
+    channelReady_.wait(serial, [&] {
+        return submitting_ == 0 && !channelOpening_;
+    });
+    const uint32_t oldChannel = channel_;
     channel_ = next_ = 0;
     ++resets_;
     fence_ = nullptr;
+    std::vector<std::shared_ptr<void>> droppedOwners;
     for (auto &slot : slots_) {
         slot.pending = false;
-        slot.owner.reset();
+        if (slot.owner)
+            droppedOwners.push_back(std::move(slot.owner));
+    }
+    if (oldChannel) {
+        channelOpening_ = true;
+        serial.unlock();
+        kernel.closeChannel(oldChannel);
+        droppedOwners.clear();
+        serial.lock();
+        channelOpening_ = false;
+        channelReady_.notify_all();
     }
 }
 
@@ -47,7 +60,7 @@ void TextureTransfers::reset(Kernel &kernel)
 // kernel's wait looks the channel up again and a close wakes it). False: the copy failed, or another thread's reset()
 // closed the channel meanwhile (its copies drained, the slot no longer pending), whose fence record a new channel may hold
 // by now.
-bool TextureTransfers::retire(Kernel &kernel, std::unique_lock<gm20b::UnfairMutex> &serial, Slot &slot)
+bool TextureTransfers::retire(Kernel &kernel, std::unique_lock<gm20b::PiMutex> &serial, Slot &slot)
 {
     if (!slot.pending)
         return true;
@@ -119,6 +132,7 @@ bool TextureTransfers::copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allo
                             const TextureTransfer &region, void *bytes, uint64_t row, uint64_t image, bool write,
                             std::shared_ptr<void> owner)
 {
+    (void)allocationLock;
     if (!kernel.exactJobs() || !bytes || !region.width || !region.height || !region.planes || !region.bpp ||
         region.bpp > 16 || (region.bpp & (region.bpp - 1)) || !region.samples ||
         (region.samples > 1 && (region.planes != 1 || region.samples != (1u << (region.sxLog2 + region.syLog2)))))
@@ -141,32 +155,39 @@ bool TextureTransfers::copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allo
     if (plane > UINT64_MAX / region.planes)
         return false;
     const uint64_t dataBytes = plane * region.planes;
-    const uint64_t commandOffset = (dataBytes + 255) & ~uint64_t(255);
+    const uint64_t commandOffset = write ? ((dataBytes + 255) & ~uint64_t(255)) : 0;
     const uint64_t commandBytes = uint64_t(region.planes) * 32 * sizeof(uint32_t);
-    if (commandOffset < dataBytes || commandOffset > UINT64_MAX - commandBytes || commandBytes / 4 >= (1u << 21))
+    if ((write && commandOffset < dataBytes) || commandOffset > UINT64_MAX - commandBytes ||
+        commandBytes / 4 >= (1u << 21))
         return false;
-    std::unique_lock<gm20b::UnfairMutex> serial(lock_);
-    const Claim opened = open(kernel, serial, allocationLock, commandOffset + commandBytes);
+    std::unique_lock<gm20b::PiMutex> serial(lock_);
+    uint32_t channel = 0, resets = 0;
+    const Claim opened = open(kernel, serial, commandOffset + commandBytes, write ? 0 : dataBytes, channel, resets);
     if (!opened)
         return false;
+    serial.unlock();
     Slot &slot = *opened;
+    const Bo &stagingBo = write ? slot.memory : slot.readback;
     if (write)
-        moveRows(region, static_cast<uint8_t *>(bytes), row, image, slot.memory.cpu, pitch, plane, true);
+        moveRows(region, static_cast<uint8_t *>(bytes), row, image, stagingBo.cpu, pitch, plane, true);
     auto *start = reinterpret_cast<uint32_t *>(slot.memory.cpu + commandOffset);
     Push push{start, start + commandBytes / sizeof(uint32_t)};
     SurfaceList uses;
-    uses.add(slot.memory.handle, !write);
-    set.view(view_);
-    const uint32_t removals = view_.removals;
-    recorded_.clear();
+    uses.add(slot.memory.handle, false);
+    if (!write)
+        uses.add(stagingBo.handle, true);
+    SetView localView;
+    std::vector<SetUse> localRecorded;
+    set.view(localView);
+    const uint32_t removals = localView.removals;
     for (uint32_t z = 0; z < region.planes; ++z) {
         CopySurface texture = region.texture;
         if (region.layerBytes)
             texture.va += z * region.layerBytes;
         else
             texture.layer += z;
-        const CopySurface staging{slot.memory.va + z * plane, uint32_t(pitch)};
-        name(kernel, set, uses, texture.va, 1, write, 0);
+        const CopySurface staging{stagingBo.va + z * plane, uint32_t(pitch)};
+        name(kernel, set, localView, localRecorded, uses, texture.va, 1, write, 0);
         const uint32_t remap = write ? region.remapIn : region.remapOut;
         emitCopy(push, write ? staging : texture, write ? texture : staging, gridWidth, gridHeight,
                  remap ? remap : copyTexelRemap(region.bpp), true);
@@ -179,43 +200,57 @@ bool TextureTransfers::copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allo
         return false;
     }
 #endif
-    if (!submit(kernel, set, slot, commandOffset, start, push.at, uses, removals, job, std::move(owner)))
+    if (!submit(kernel, set, serial, slot, channel, resets, localView, localRecorded, commandOffset, start, push.at,
+                uses, removals, job, std::move(owner)))
         return false;
     if (write)
         return true;
     if (!retire(kernel, serial, slot))
         return false;
     serial.unlock();
+#if defined(__aarch64__)
+    const uintptr_t begin = uintptr_t(stagingBo.cpu) & ~uintptr_t(63);
+    const uintptr_t end = (uintptr_t(stagingBo.cpu) + dataBytes + 63) & ~uintptr_t(63);
+    for (uintptr_t address = begin; address < end; address += 64)
+        __asm__ volatile("dc civac, %0" ::"r"(address) : "memory");
+    __asm__ volatile("dsb osh" ::: "memory");
+#else
     std::atomic_thread_fence(std::memory_order_acquire);
-    moveRows(region, static_cast<uint8_t *>(bytes), row, image, slot.memory.cpu, pitch, plane, false);
+#endif
+    moveRows(region, static_cast<uint8_t *>(bytes), row, image, stagingBo.cpu, pitch, plane, false);
     return true;
 }
 
 bool TextureTransfers::copyBytes(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allocationLock, uint64_t source,
                                  uint64_t destination, uint64_t bytes, std::shared_ptr<void> owner)
 {
+    (void)allocationLock;
     if (!kernel.exactJobs() || !source || !destination || !bytes || bytes > UINT32_MAX)
         return false;
-    std::unique_lock<gm20b::UnfairMutex> serial(lock_);
+    std::unique_lock<gm20b::PiMutex> serial(lock_);
     constexpr uint32_t kWords = kCopyBytesWords + SWITCH_GM20B_KIND_SWITCH_WORDS;
-    const Claim slot = open(kernel, serial, allocationLock, kWords * sizeof(uint32_t));
+    uint32_t channel = 0, resets = 0;
+    const Claim slot = open(kernel, serial, kWords * sizeof(uint32_t), 0, channel, resets);
     if (!slot)
         return false;
+    serial.unlock();
     auto *start = reinterpret_cast<uint32_t *>(slot->memory.cpu);
     Push push{start, start + kWords};
     emitCopyBytes(push, source, destination, bytes);
     kit(push, switch_gm20b_kind_switch);
     SurfaceList uses;
     uses.add(slot->memory.handle, false);
-    set.view(view_);
-    const uint32_t removals = view_.removals;
-    recorded_.clear();
+    SetView localView;
+    std::vector<SetUse> localRecorded;
+    set.view(localView);
+    const uint32_t removals = localView.removals;
     KernelJob job;
     job.visibility = JobVisibility::Internal;
-    job.hostWritten =
-        name(kernel, set, uses, source, bytes, false, TegraGM20BSurfaceRange | TegraGM20BSurfaceHostWritten);
-    name(kernel, set, uses, destination, bytes, true, TegraGM20BSurfaceRange);
-    return submit(kernel, set, *slot, 0, start, push.at, uses, removals, job, std::move(owner));
+    job.hostWritten = name(kernel, set, localView, localRecorded, uses, source, bytes, false,
+                           TegraGM20BSurfaceRange | TegraGM20BSurfaceHostWritten);
+    name(kernel, set, localView, localRecorded, uses, destination, bytes, true, TegraGM20BSurfaceRange);
+    return submit(kernel, set, serial, *slot, channel, resets, localView, localRecorded, 0, start, push.at, uses,
+                  removals, job, std::move(owner));
 }
 
 // lock_ held: the next slot no copy holds, claimed, next_ past it; a new slot when every one is held
@@ -237,80 +272,192 @@ TextureTransfers::Claim TextureTransfers::claim()
 
 // lock_ held through `serial`: the next slot, claimed, its last copy retired, with `bytes` of memory, on a live channel;
 // null: none
-TextureTransfers::Claim TextureTransfers::open(Kernel &kernel, std::unique_lock<gm20b::UnfairMutex> &serial,
-                                               gm20b::Mutex &allocationLock, uint64_t bytes)
+TextureTransfers::Claim TextureTransfers::open(Kernel &kernel, std::unique_lock<gm20b::PiMutex> &serial, uint64_t bytes,
+                                               uint64_t readbackBytes, uint32_t &channel, uint32_t &resets)
 {
     Claim slot = claim();
-    const bool killed =
-        channel_ && kernel.killRecords() && reinterpret_cast<const volatile TegraGM20BAbiFence *>(fence_)->error;
-    if (channel_ && (killed || kernel.lost(channel_) || (!retire(kernel, serial, *slot) && slot->pending)))
-        reset(kernel);
-    if (!channel_) {
-        if (!refusal_.mayAsk(kernel))
-            return nullptr;
-        std::lock_guard<gm20b::Mutex> allocate(allocationLock);
-        if (!kernel.channel(TegraGM20BEngineCopy, channel_, fence_)) {
-            refusal_.refused(false);
-            return nullptr;
+    auto ensureChannel = [&]() -> bool {
+        channelReady_.wait(serial, [&] {
+            return !channelOpening_;
+        });
+        const bool killed =
+            channel_ && kernel.killRecords() && reinterpret_cast<const volatile TegraGM20BAbiFence *>(fence_)->error;
+        if (channel_ && (killed || kernel.lost(channel_) || (!retire(kernel, serial, *slot) && slot->pending)))
+            reset(kernel, serial);
+        channelReady_.wait(serial, [&] {
+            return !channelOpening_;
+        });
+        if (!channel_) {
+            if (!refusal_.mayAsk(kernel))
+                return false;
+            channelOpening_ = true;
+            serial.unlock();
+            uint32_t ch = 0;
+            const volatile uint32_t *fence = nullptr;
+            const bool made = kernel.channel(TegraGM20BEngineCopy, ch, fence);
+            serial.lock();
+            channelOpening_ = false;
+            if (made) {
+                channel_ = ch;
+                fence_ = fence;
+                refusal_.made();
+            } else {
+                refusal_.refused(false);
+            }
+            channelReady_.notify_all();
+            if (!made)
+                return false;
         }
-        refusal_.made();
-    }
-    if (slot->memory.bytes < bytes) {
-        std::lock_guard<gm20b::Mutex> allocate(allocationLock);
-        Bo replacement;
-        if (!kernel.allocControl(std::max<uint64_t>(0x10000, bytes), replacement, ControlUse::TransferSlot))
+        return true;
+    };
+    if (!ensureChannel())
+        return nullptr;
+    const bool needMem = slot->memory.bytes < bytes;
+    const bool needReadback = readbackBytes && slot->readback.bytes < readbackBytes;
+    if (needMem || needReadback) {
+        serial.unlock();
+        bool ok = true;
+        if (needMem) {
+            Bo replacement;
+            if (kernel.allocControl(std::max<uint64_t>(0x10000, bytes), replacement, ControlUse::TransferSlot)) {
+                kernel.free(slot->memory);
+                slot->memory = replacement;
+            } else {
+                ok = false;
+            }
+        }
+        if (ok && needReadback) {
+            Bo replacement;
+            if (kernel.alloc(std::max<uint64_t>(0x10000, readbackBytes), false, replacement, 0, 0x10000, false,
+                             false)) {
+                kernel.free(slot->readback);
+                slot->readback = replacement;
+            } else {
+                ok = false;
+            }
+        }
+        serial.lock();
+        if (!ok)
             return nullptr;
-        kernel.free(slot->memory);
-        slot->memory = replacement;
+        if (!channel_ && !ensureChannel())
+            return nullptr;
     }
+    channel = channel_;
+    resets = resets_;
     return slot;
 }
 
-// lock_ held, view_ current: [va, va + bytes) named to the job. A set member goes with the set (recorded_), so the device
-// channel's latest set job and this one follow each other; anything else is a use of its own with `flags`. True: a member.
-bool TextureTransfers::name(Kernel &kernel, ResourceSet &set, SurfaceList &uses, uint64_t va, uint64_t bytes,
-                            bool write, uint32_t flags)
+bool TextureTransfers::name(Kernel &kernel, ResourceSet &set, const SetView &view, std::vector<SetUse> &recorded,
+                            SurfaceList &uses, uint64_t va, uint64_t bytes, bool write, uint32_t flags)
 {
-    if (const SetMember *m = view_.find(va, bytes)) {
+    if (const SetMember *m = view.find(va, bytes)) {
         if (write && !(m->access & TegraGM20BSurfaceWrite))
             set.promote(kernel, m->handle);
-        recorded_.push_back({m->handle, write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)});
+        recorded.push_back({m->handle, write ? uint32_t(TegraGM20BSurfaceWrite) : uint32_t(TegraGM20BSurfaceRead)});
         return true;
     }
     uses.addAddress(va, bytes, write, flags);
     return false;
 }
 
-// lock_ held: the slot's commands [start, end), `offset` bytes into its memory, run as `job` with `uses` and the members
-// recorded since the view of `removals`; the slot pending until they complete
-bool TextureTransfers::submit(Kernel &kernel, ResourceSet &set, Slot &slot, uint64_t offset, const uint32_t *start,
-                              const uint32_t *end, SurfaceList &uses, uint32_t removals, KernelJob job,
-                              std::shared_ptr<void> owner)
+// serial unlocked on entry; returns with serial locked on true, unlocked on false
+bool TextureTransfers::submit(Kernel &kernel, ResourceSet &set, std::unique_lock<gm20b::PiMutex> &serial, Slot &slot,
+                              uint32_t channel, uint32_t resets, SetView &view, const std::vector<SetUse> &recorded,
+                              uint64_t offset, const uint32_t *start, const uint32_t *end, SurfaceList &uses,
+                              uint32_t removals, KernelJob job, std::shared_ptr<void> owner)
 {
 #if defined(__aarch64__)
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
 #endif
+    serial.lock();
+    channelReady_.wait(serial, [&] {
+        return !channelOpening_;
+    });
+    if (!channel_) {
+        serial.unlock();
+        return false;
+    }
+    channel = channel_;
+    resets = resets_;
+    ++submitting_;
+    serial.unlock();
+
     const TegraGM20BAbiPush commands{slot.memory.va + offset, uint32_t(end - start), 0};
-    job.channel = channel_;
+    job.channel = channel;
     job.pushes = &commands;
     job.pushCount = 1;
     uint32_t sequence = 0;
-    if (!submitInSet(kernel, set, view_, !recorded_.empty(), job, sequence, nullptr, &uses, &recorded_, removals))
+    const bool ok =
+        submitInSet(kernel, set, view, !recorded.empty(), job, sequence, nullptr, &uses, &recorded, removals);
+
+    serial.lock();
+    if (--submitting_ == 0)
+        channelReady_.notify_all();
+    if (!ok || resets != resets_) {
+        serial.unlock();
         return false;
+    }
     slot.sequence = sequence;
     slot.pending = true;
     slot.owner = std::move(owner);
     return true;
 }
 
+void TextureTransfers::trim(Kernel &kernel)
+{
+    std::vector<Bo> toFree;
+    {
+        std::lock_guard<gm20b::PiMutex> serial(lock_);
+        const auto *fence = fence_ ? reinterpret_cast<const volatile TegraGM20BAbiFence *>(fence_) : nullptr;
+        const auto *semantic =
+            fence ? reinterpret_cast<const volatile TegraGM20BAbiFenceSemantic *>(fence + 1) : nullptr;
+        for (Slot &slot : slots_) {
+            if (slot.claimed.load(std::memory_order_acquire))
+                continue;
+            if (slot.pending) {
+                if (fence) {
+                    if (int32_t(__atomic_load_n(fence_, __ATOMIC_ACQUIRE) - slot.sequence) < 0)
+                        continue;
+                    if (readSemanticFence(semantic, slot.sequence).status == SemanticFenceStatus::Pending)
+                        continue;
+                }
+                slot.pending = false;
+                slot.owner.reset();
+            }
+            if (slot.memory.handle) {
+                toFree.push_back(slot.memory);
+                slot.memory = {};
+            }
+            if (slot.readback.handle) {
+                toFree.push_back(slot.readback);
+                slot.readback = {};
+            }
+        }
+    }
+    for (Bo &bo : toFree)
+        kernel.free(bo);
+}
+
 void TextureTransfers::close(Kernel &kernel, gm20b::Mutex &allocationLock)
 {
-    std::lock_guard<gm20b::UnfairMutex> serial(lock_);
-    reset(kernel);
-    for (auto &slot : slots_) {
-        std::lock_guard<gm20b::Mutex> allocate(allocationLock);
-        kernel.free(slot.memory);
+    (void)allocationLock;
+    std::vector<Bo> toFree;
+    {
+        std::unique_lock<gm20b::PiMutex> serial(lock_);
+        reset(kernel, serial);
+        for (auto &slot : slots_) {
+            if (slot.memory.handle) {
+                toFree.push_back(slot.memory);
+                slot.memory = {};
+            }
+            if (slot.readback.handle) {
+                toFree.push_back(slot.readback);
+                slot.readback = {};
+            }
+        }
     }
+    for (Bo &bo : toFree)
+        kernel.free(bo);
 }
 
 }  // namespace gm20b

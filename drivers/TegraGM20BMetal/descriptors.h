@@ -69,30 +69,55 @@ struct PreparedDescriptorWords : SetResiduals {
 class PreparedDescriptors {
 public:
     template <typename Build, typename Upload>
-    const PreparedDescriptorWords *resolve(const void *pipeline, uint32_t moved, uint32_t memory, Build build,
-                                           Upload upload, uint32_t bytes = 256)
+    const PreparedDescriptorWords *resolveTracked(const void *pipeline, uint32_t moved, uint32_t memory, Build build,
+                                                  Upload upload, uint32_t bytes = 256)
     {
-        const bool same = value_.address && pipeline_ == pipeline;
+        const bool same = value_.address && pipeline_ == pipeline && bytes_ == bytes;
         if (same && !moved)
             return &value_;
         if (!same) {
-            memset(value_.words.data(), 0, bytes);
+            if (lastLayoutPipeline_ != pipeline || lastLayoutBytes_ < bytes) {
+                memset(value_.words.data(), 0, std::max(bytes, lastLayoutBytes_));
+                lastLayoutBytes_ = bytes;
+            }
             value_.residualMask = 0;
             value_.spilled[0].mask = 0;
             value_.spilled[1].mask = 0;
             value_.address = 0;
         }
         pipeline_ = nullptr;  // until this build succeeds
-        if (!build(value_, same ? moved : ~0u))
+        bool memoryChanged = !same;
+        if (!build(value_, same ? moved : ~0u, memoryChanged)) {
+            value_.address = 0;
+            lastLayoutPipeline_ = nullptr;
             return nullptr;
-        if (!same || (moved & memory)) {
-            const uint64_t address = snapshot_.resolve(value_.words, upload, bytes);
-            if (!address)
+        }
+        if (!same || ((moved & memory) && memoryChanged)) {
+            const uint64_t address = upload(value_.words);
+            if (!address) {
+                value_.address = 0;
+                lastLayoutPipeline_ = nullptr;
                 return nullptr;
+            }
             value_.address = address;
+            bytes_ = bytes;
         }
         pipeline_ = pipeline;
+        lastLayoutPipeline_ = pipeline;
         return &value_;
+    }
+
+    template <typename Build, typename Upload>
+    const PreparedDescriptorWords *resolve(const void *pipeline, uint32_t moved, uint32_t memory, Build build,
+                                           Upload upload, uint32_t bytes = 256)
+    {
+        return resolveTracked(
+            pipeline, moved, memory,
+            [&](PreparedDescriptorWords &val, uint32_t m, bool &changed) {
+                changed = true;
+                return build(val, m);
+            },
+            upload, bytes);
     }
 
     const PreparedDescriptorWords &last() const
@@ -112,20 +137,24 @@ public:
     {
         value_ = {};
         pipeline_ = nullptr;
-        snapshot_.forget();
+        lastLayoutPipeline_ = nullptr;
+        bytes_ = 0;
+        lastLayoutBytes_ = 0;
     }
 
     void resetLight()
     {
         pipeline_ = nullptr;
         value_.address = 0;
-        snapshot_.forget();
+        bytes_ = 0;
     }
 
 private:
-    DescriptorSnapshot snapshot_;
     PreparedDescriptorWords value_;
     const void *pipeline_ = nullptr;
+    const void *lastLayoutPipeline_ = nullptr;
+    uint32_t bytes_ = 0;
+    uint32_t lastLayoutBytes_ = 0;
 };
 
 struct WideDescriptorWords : SetResiduals {
@@ -173,10 +202,19 @@ class DescriptorBinding {
 public:
     static constexpr uint32_t kUbos = 32;
 
+    bool samePipeline(const void *pipeline) const
+    {
+        return pipeline_ == pipeline;
+    }
+
     bool changed(const void *pipeline, uint64_t address)
     {
-        if (pipeline_ != pipeline)
+        if (pipeline_ != pipeline) {
             ubosBound_ = 0;
+            heapBindPipeline_ = nullptr;
+            heapBindVa_ = 0;
+            heapBindBytes_ = 0;
+        }
         if (pipeline_ == pipeline && address_ == address)
             return false;
         pipeline_ = pipeline;
@@ -218,8 +256,16 @@ public:
 
     void reset()
     {
+        if (!pipeline_ && !heapBound_)
+            return;
         pipeline_ = nullptr;
         address_ = 0;
+        heapBound_ = false;
+        heapVa_ = 0;
+        heapBytes_ = 0;
+        heapBindPipeline_ = nullptr;
+        heapBindVa_ = 0;
+        heapBindBytes_ = 0;
         ubosBound_ = 0;
     }
 

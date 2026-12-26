@@ -13,12 +13,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MICodeSigningInfo SwitchFixtureMICodeSigningInfo
-#define MIBundle SwitchFixtureMIBundle
-#define MIExecutableBundle SwitchFixtureMIExecutableBundle
+#define MICodeSigningInfo    SwitchFixtureMICodeSigningInfo
+#define MIBundle             SwitchFixtureMIBundle
+#define MIExecutableBundle   SwitchFixtureMIExecutableBundle
 #define MIAppExtensionBundle SwitchFixtureMIAppExtensionBundle
-#define MIInstallableBundle SwitchFixtureMIInstallableBundle
-#define MIInstaller SwitchFixtureMIInstaller
+#define MIInstallableBundle  SwitchFixtureMIInstallableBundle
+#define MIInstaller          SwitchFixtureMIInstaller
 #define MIExtensionKitBundle SwitchFixtureMIExtensionKitBundle
 
 void switch_policy_capability_tests(NSURL *root);
@@ -34,19 +34,28 @@ static NSError *failure(void)
 - (id)initWithDictionaryRepresentation:(NSDictionary *)dictionary;
 @end
 @implementation MICodeSigningInfo
+
 - (id)initWithDictionaryRepresentation:(NSDictionary *)dictionary
 {
     if ((self = [super init]))
         _dictionary = [dictionary copy];
     return self;
 }
+
 @end
 
 @interface SwitchFixtureBundleBase : NSObject
 - (BOOL)_validateExtensions:(id)extensions error:(NSError **)error;
 @end
 @implementation SwitchFixtureBundleBase
-- (BOOL)_validateExtensions:(id)extensions error:(NSError **)error { (void)extensions; (void)error; return NO; }
+
+- (BOOL)_validateExtensions:(id)extensions error:(NSError **)error
+{
+    (void)extensions;
+    (void)error;
+    return NO;
+}
+
 @end
 
 @interface MIBundle : SwitchFixtureBundleBase
@@ -67,40 +76,92 @@ static NSError *failure(void)
 - (BOOL)thinningMatchesCurrentDeviceWithError:(NSError **)error;
 @end
 @implementation MIBundle
+
 - (NSArray *)pluginKitBundlesPerformingPlatformValidation:(unsigned char)flags withError:(NSError **)error
-{ (void)flags; (void)error; return self.pluginKitBundles ?: @[]; }
+{
+    (void)flags;
+    (void)error;
+    return self.pluginKitBundles ?: @[];
+}
+
 - (NSArray *)extensionKitBundlesPerformingPlatformValidation:(unsigned char)flags withError:(NSError **)error
-{ (void)flags; (void)error; return self.extensionKitBundles ?: @[]; }
-- (NSURL *)executableURL { return [self.bundleURL URLByAppendingPathComponent:@"Executable"]; }
+{
+    (void)flags;
+    (void)error;
+    return self.extensionKitBundles ?: @[];
+}
+
+- (NSURL *)executableURL
+{
+    return [self.bundleURL URLByAppendingPathComponent:@"Executable"];
+}
+
 - (BOOL)validateBundleMetadataWithError:(NSError **)error
 {
     if (!self.identifier.length && error)
         *error = failure();
     return self.identifier.length != 0;
 }
-- (BOOL)validateAppMetadataWithError:(NSError **)error { (void)error; return NO; }
-- (BOOL)isApplicableToCurrentDeviceCapabilitiesWithError:(NSError **)error { (void)error; return NO; }
-- (BOOL)isApplicableToCurrentDeviceFamilyWithError:(NSError **)error { (void)error; return NO; }
-- (BOOL)isApplicableToCurrentOSVersionWithError:(NSError **)error { (void)error; return NO; }
-- (BOOL)thinningMatchesCurrentDeviceWithError:(NSError **)error { (void)error; return NO; }
+
+- (BOOL)validateAppMetadataWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
+- (BOOL)isApplicableToCurrentDeviceCapabilitiesWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
+- (BOOL)isApplicableToCurrentDeviceFamilyWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
+- (BOOL)isApplicableToCurrentOSVersionWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
+- (BOOL)thinningMatchesCurrentDeviceWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
 @end
 
 @interface MIExecutableBundle : MIBundle {
-  @public
+@public
     uint64_t _codeSignatureVerificationState;
 }
 @property MICodeSigningInfo *codeSigningInfo;
 @property MICodeSigningInfo *nativeSigningInfo;
-- (id)codeSigningInfoByValidatingResources:(BOOL)resources performingOnlineAuthorization:(BOOL)online
-                   ignoringCachedSigningInfo:(BOOL)cached checkingTrustCacheIfApplicable:(BOOL)trust
-                    skippingProfileIDValidation:(BOOL)profile error:(NSError **)error;
+- (id)codeSigningInfoByValidatingResources:(BOOL)resources
+             performingOnlineAuthorization:(BOOL)online
+                 ignoringCachedSigningInfo:(BOOL)cached
+            checkingTrustCacheIfApplicable:(BOOL)trust
+               skippingProfileIDValidation:(BOOL)profile
+                                     error:(NSError **)error;
 @end
 @implementation MIExecutableBundle
-- (id)codeSigningInfoByValidatingResources:(BOOL)resources performingOnlineAuthorization:(BOOL)online
-                   ignoringCachedSigningInfo:(BOOL)cached checkingTrustCacheIfApplicable:(BOOL)trust
-                    skippingProfileIDValidation:(BOOL)profile error:(NSError **)error
+
+- (id)codeSigningInfoByValidatingResources:(BOOL)resources
+             performingOnlineAuthorization:(BOOL)online
+                 ignoringCachedSigningInfo:(BOOL)cached
+            checkingTrustCacheIfApplicable:(BOOL)trust
+               skippingProfileIDValidation:(BOOL)profile
+                                     error:(NSError **)error
 {
-    (void)resources; (void)online; (void)cached; (void)trust; (void)profile;
+    (void)resources;
+    (void)online;
+    (void)cached;
+    (void)trust;
+    (void)profile;
     if (self.nativeSigningInfo) {
         self.codeSigningInfo = self.nativeSigningInfo;
         _codeSignatureVerificationState = 2;
@@ -112,6 +173,7 @@ static NSError *failure(void)
         *error = failure();
     return nil;
 }
+
 @end
 
 @interface MIAppExtensionBundle : MIExecutableBundle
@@ -119,12 +181,14 @@ static NSError *failure(void)
 - (BOOL)validateHasNoDotInBundleIDSuffix:(NSError **)error;
 @end
 @implementation MIAppExtensionBundle
+
 - (BOOL)validateBundleMetadataWithError:(NSError **)error
 {
     if (error)
         *error = failure();
     return NO;
 }
+
 - (BOOL)validateHasCorrespondingEntitlements:(id)entitlements error:(NSError **)error
 {
     (void)entitlements;
@@ -132,12 +196,14 @@ static NSError *failure(void)
         *error = failure();
     return NO;
 }
+
 - (BOOL)validateHasNoDotInBundleIDSuffix:(NSError **)error
 {
     if (error)
         *error = failure();
     return NO;
 }
+
 @end
 
 @interface MIExtensionKitBundle : MIAppExtensionBundle
@@ -145,12 +211,15 @@ static NSError *failure(void)
 - (BOOL)getMayTargetThirdPartyExtensionPoint:(BOOL *)allowed withError:(NSError **)error;
 @end
 @implementation MIExtensionKitBundle
+
 - (BOOL)getMayTargetThirdPartyExtensionPoint:(BOOL *)allowed withError:(NSError **)error
 {
     (void)error;
-    if (allowed) *allowed = NO;
+    if (allowed)
+        *allowed = NO;
     return YES;
 }
+
 - (BOOL)validateBundleMetadataWithError:(NSError **)error
 {
     BOOL allowed = NO;
@@ -160,6 +229,7 @@ static NSError *failure(void)
     self.extensionPointReady = YES;
     return YES;
 }
+
 @end
 
 @interface SwitchFixtureOptions : NSObject
@@ -182,15 +252,24 @@ static NSError *failure(void)
 - (BOOL)_validateApplicationIdentifierForNewBundleSigningInfo:(id)info error:(NSError **)error;
 - (BOOL)_performBuiltInAppUpgradeValidationWithSigningInfo:(id)info error:(NSError **)error;
 - (BOOL)_validateAppManagementDomainForSigningInfo:(id)info error:(NSError **)error;
-- (BOOL)_performAppClipSpecificValidationForEntitlements:(id)entitlements isAppClip:(BOOL *)clip withError:(NSError **)error;
+- (BOOL)_performAppClipSpecificValidationForEntitlements:(id)entitlements
+                                               isAppClip:(BOOL *)clip
+                                               withError:(NSError **)error;
 - (BOOL)_checkEligibilityForEntitlements:(id)info withError:(NSError **)error;
-- (BOOL)_checkEligibilityForAppWithSigningInfo:(id)info distributorInfo:(id)distributor
-                           isWebDistribution:(BOOL)web withError:(NSError **)error;
-- (id)_validateBundle:(id)bundle validatingResources:(BOOL)resources performingOnlineAuthorization:(BOOL)online
-    checkingTrustCacheIfApplicable:(BOOL)trust allowingFreeProfileValidation:(BOOL)free
-     skippingProfileIDValidation:(BOOL)profile error:(NSError **)error;
+- (BOOL)_checkEligibilityForAppWithSigningInfo:(id)info
+                               distributorInfo:(id)distributor
+                             isWebDistribution:(BOOL)web
+                                     withError:(NSError **)error;
+- (id)_validateBundle:(id)bundle
+               validatingResources:(BOOL)resources
+     performingOnlineAuthorization:(BOOL)online
+    checkingTrustCacheIfApplicable:(BOOL)trust
+     allowingFreeProfileValidation:(BOOL)free
+       skippingProfileIDValidation:(BOOL)profile
+                             error:(NSError **)error;
 @end
 @implementation MIInstallableBundle
+
 - (BOOL)performInstallationWithError:(NSError **)error
 {
     if (!self.moveDestination)
@@ -200,19 +279,27 @@ static NSError *failure(void)
         chmod(oldMarker.fileSystemRepresentation, 0644))
         return NO;
     if (![[NSFileManager defaultManager] createDirectoryAtURL:self.moveDestination.URLByDeletingLastPathComponent
-                                withIntermediateDirectories:YES attributes:nil error:error] ||
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:error] ||
         ![[NSFileManager defaultManager] moveItemAtURL:self.bundle.bundleURL toURL:self.moveDestination error:error])
         return NO;
     self.bundle.bundleURL = self.moveDestination;
     return YES;
 }
+
 - (BOOL)performVerificationWithError:(NSError **)error
 {
     if (self.forceFailure)
         return NO;
     for (MIExecutableBundle *bundle in [@[ self.bundle ] arrayByAddingObjectsFromArray:self.children ?: @[]]) {
-        id info = [self _validateBundle:bundle validatingResources:YES performingOnlineAuthorization:YES
-             checkingTrustCacheIfApplicable:YES allowingFreeProfileValidation:NO skippingProfileIDValidation:NO error:error];
+        id info = [self _validateBundle:bundle
+                       validatingResources:YES
+             performingOnlineAuthorization:YES
+            checkingTrustCacheIfApplicable:YES
+             allowingFreeProfileValidation:NO
+               skippingProfileIDValidation:NO
+                                     error:error];
         if (!info)
             return NO;
         if ([bundle isKindOfClass:MIAppExtensionBundle.class] &&
@@ -220,37 +307,90 @@ static NSError *failure(void)
             return NO;
     }
     BOOL clip = YES;
-    if (![self _performAppClipSpecificValidationForEntitlements:
-        self.bundle.codeSigningInfo.dictionary[@"com.apple.MobileContainerManager.Entitlements"] isAppClip:&clip withError:error])
+    if (![self _performAppClipSpecificValidationForEntitlements:self.bundle.codeSigningInfo.dictionary
+                                                                    [@"com.apple.MobileContainerManager.Entitlements"]
+                                                      isAppClip:&clip
+                                                      withError:error])
         return NO;
     self.appClip = clip;
     return [self _validateApplicationIdentifierForNewBundleSigningInfo:self.bundle.codeSigningInfo error:error] &&
-        [self _validateAppManagementDomainForSigningInfo:self.bundle.codeSigningInfo error:error];
+           [self _validateAppManagementDomainForSigningInfo:self.bundle.codeSigningInfo error:error];
 }
-- (id)_validateBundle:(id)bundle validatingResources:(BOOL)resources performingOnlineAuthorization:(BOOL)online
-    checkingTrustCacheIfApplicable:(BOOL)trust allowingFreeProfileValidation:(BOOL)free
-     skippingProfileIDValidation:(BOOL)profile error:(NSError **)error
+
+- (id)_validateBundle:(id)bundle
+               validatingResources:(BOOL)resources
+     performingOnlineAuthorization:(BOOL)online
+    checkingTrustCacheIfApplicable:(BOOL)trust
+     allowingFreeProfileValidation:(BOOL)free
+       skippingProfileIDValidation:(BOOL)profile
+                             error:(NSError **)error
 {
     (void)free;
     ++self.nativeValidationCalls;
-    return [bundle codeSigningInfoByValidatingResources:resources performingOnlineAuthorization:online
-        ignoringCachedSigningInfo:NO checkingTrustCacheIfApplicable:trust
-        skippingProfileIDValidation:profile error:error];
+    return [bundle codeSigningInfoByValidatingResources:resources
+                          performingOnlineAuthorization:online
+                              ignoringCachedSigningInfo:NO
+                         checkingTrustCacheIfApplicable:trust
+                            skippingProfileIDValidation:profile
+                                                  error:error];
 }
-- (BOOL)_installEmbeddedProfilesWithError:(NSError **)error { (void)error; return NO; }
+
+- (BOOL)_installEmbeddedProfilesWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
 - (BOOL)_validateApplicationIdentifierForNewBundleSigningInfo:(id)info error:(NSError **)error
-{ (void)info; (void)error; return NO; }
+{
+    (void)info;
+    (void)error;
+    return NO;
+}
+
 - (BOOL)_performBuiltInAppUpgradeValidationWithSigningInfo:(id)info error:(NSError **)error
-{ (void)info; (void)error; return NO; }
+{
+    (void)info;
+    (void)error;
+    return NO;
+}
+
 - (BOOL)_validateAppManagementDomainForSigningInfo:(id)info error:(NSError **)error
-{ (void)info; (void)error; return NO; }
-- (BOOL)_performAppClipSpecificValidationForEntitlements:(id)entitlements isAppClip:(BOOL *)clip withError:(NSError **)error
-{ (void)entitlements; (void)clip; (void)error; return NO; }
+{
+    (void)info;
+    (void)error;
+    return NO;
+}
+
+- (BOOL)_performAppClipSpecificValidationForEntitlements:(id)entitlements
+                                               isAppClip:(BOOL *)clip
+                                               withError:(NSError **)error
+{
+    (void)entitlements;
+    (void)clip;
+    (void)error;
+    return NO;
+}
+
 - (BOOL)_checkEligibilityForEntitlements:(id)info withError:(NSError **)error
-{ (void)info; (void)error; return NO; }
-- (BOOL)_checkEligibilityForAppWithSigningInfo:(id)info distributorInfo:(id)distributor
-                           isWebDistribution:(BOOL)web withError:(NSError **)error
-{ (void)info; (void)distributor; (void)web; (void)error; return NO; }
+{
+    (void)info;
+    (void)error;
+    return NO;
+}
+
+- (BOOL)_checkEligibilityForAppWithSigningInfo:(id)info
+                               distributorInfo:(id)distributor
+                             isWebDistribution:(BOOL)web
+                                     withError:(NSError **)error
+{
+    (void)info;
+    (void)distributor;
+    (void)web;
+    (void)error;
+    return NO;
+}
+
 @end
 
 @interface MIInstaller : NSObject
@@ -265,6 +405,7 @@ static NSError *failure(void)
 - (BOOL)_installProvisioningProfilesAtStagingRootWithError:(NSError **)error;
 @end
 @implementation MIInstaller
+
 - (BOOL)performInstallationWithError:(NSError **)error
 {
     ++self.stages;
@@ -279,8 +420,19 @@ static NSError *failure(void)
     ++self.stages;
     return YES;
 }
-- (BOOL)_installProvisioningProfilesFromUserOptionsWithError:(NSError **)error { (void)error; return NO; }
-- (BOOL)_installProvisioningProfilesAtStagingRootWithError:(NSError **)error { (void)error; return NO; }
+
+- (BOOL)_installProvisioningProfilesFromUserOptionsWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
+- (BOOL)_installProvisioningProfilesAtStagingRootWithError:(NSError **)error
+{
+    (void)error;
+    return NO;
+}
+
 @end
 
 static MIExecutableBundle *bundle(Class type, NSURL *root, NSString *name, NSString *identifier)
@@ -289,11 +441,191 @@ static MIExecutableBundle *bundle(Class type, NSURL *root, NSString *name, NSStr
     result.bundleURL = [root URLByAppendingPathComponent:name];
     result.identifier = identifier;
     result.infoPlistSubset = @{@"CFBundleName" : name, @"CFBundleVersion" : @"1"};
-    assert([[NSFileManager defaultManager] createDirectoryAtURL:result.bundleURL withIntermediateDirectories:YES
-                                                   attributes:nil error:nil]);
+    assert([[NSFileManager defaultManager] createDirectoryAtURL:result.bundleURL
+                                    withIntermediateDirectories:YES
+                                                     attributes:nil
+                                                          error:nil]);
     uint32_t magic = 0xfeedfacf;
     assert([[NSData dataWithBytes:&magic length:sizeof(magic)] writeToURL:result.executableURL atomically:YES]);
     return result;
+}
+
+static NSData *switch_test_unsigned_macho(uint32_t filetype)
+{
+    const bool hasPagezero = (filetype == MH_EXECUTE);
+    const uint32_t ncmds = hasPagezero ? 3u : 2u;
+    const uint32_t sizeofcmds =
+        (hasPagezero ? (uint32_t)sizeof(segment_command_64) : 0u) +
+        (uint32_t)(sizeof(segment_command_64) + sizeof(section_64) + sizeof(segment_command_64));
+    const uint64_t textSize = 0x4000;
+    const uint64_t linkeditSize = 0x100;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)(textSize + linkeditSize)];
+    uint8_t *bytes = (uint8_t *)data.mutableBytes;
+    mach_header_64 hdr = {MH_MAGIC_64,
+                          CPU_TYPE_ARM64,
+                          CPU_SUBTYPE_ARM64_ALL,
+                          filetype,
+                          ncmds,
+                          sizeofcmds,
+                          (uint32_t)(hasPagezero ? (MH_DYLDLINK | MH_PIE) : MH_DYLDLINK),
+                          0};
+    memcpy(bytes, &hdr, sizeof(hdr));
+    size_t pos = sizeof(hdr);
+    uint64_t vmBase = hasPagezero ? UINT64_C(0x100000000) : 0;
+    if (hasPagezero) {
+        segment_command_64 pz = {};
+        pz.cmd = LC_SEGMENT_64;
+        pz.cmdsize = sizeof(pz);
+        memcpy(pz.segname, "__PAGEZERO", 10);
+        pz.vmsize = vmBase;
+        memcpy(bytes + pos, &pz, sizeof(pz));
+        pos += sizeof(pz);
+    }
+    segment_command_64 text = {};
+    text.cmd = LC_SEGMENT_64;
+    text.cmdsize = sizeof(segment_command_64) + sizeof(section_64);
+    memcpy(text.segname, "__TEXT", 6);
+    text.vmaddr = vmBase;
+    text.vmsize = text.filesize = textSize;
+    text.maxprot = text.initprot = VM_PROT_READ | VM_PROT_EXECUTE;
+    text.nsects = 1;
+    memcpy(bytes + pos, &text, sizeof(text));
+    pos += sizeof(text);
+    section_64 sect = {};
+    memcpy(sect.sectname, "__text", 6);
+    memcpy(sect.segname, "__TEXT", 6);
+    sect.addr = vmBase + 0x400;
+    sect.size = 16;
+    sect.offset = 0x400;
+    sect.flags = S_ATTR_PURE_INSTRUCTIONS;
+    memcpy(bytes + pos, &sect, sizeof(sect));
+    pos += sizeof(sect);
+    segment_command_64 le = {};
+    le.cmd = LC_SEGMENT_64;
+    le.cmdsize = sizeof(le);
+    memcpy(le.segname, "__LINKEDIT", 10);
+    le.vmaddr = vmBase + textSize;
+    le.vmsize = 0x4000;
+    le.fileoff = textSize;
+    le.filesize = linkeditSize;
+    le.maxprot = le.initprot = VM_PROT_READ;
+    memcpy(bytes + pos, &le, sizeof(le));
+    return data;
+}
+
+static BOOL switch_test_has_valid_adhoc_signature(NSURL *url, NSString *expectedIdentifier)
+{
+    static void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+    using CreateFn = int32_t (*)(CFURLRef, uint32_t, CFTypeRef *);
+    using ValidateFn = int32_t (*)(CFTypeRef, uint32_t, CFTypeRef);
+    using CopyInfoFn = int32_t (*)(CFTypeRef, uint32_t, CFDictionaryRef *);
+    static auto create = security ? (CreateFn)dlsym(security, "SecStaticCodeCreateWithPath") : nullptr;
+    static auto validate = security ? (ValidateFn)dlsym(security, "SecStaticCodeCheckValidity") : nullptr;
+    static auto copyInfo = security ? (CopyInfoFn)dlsym(security, "SecCodeCopySigningInformation") : nullptr;
+    static auto identKey = security ? (CFStringRef *)dlsym(security, "kSecCodeInfoIdentifier") : nullptr;
+    assert(create && validate && copyInfo && identKey && *identKey);
+    CFTypeRef code = nullptr;
+    if (create((__bridge CFURLRef)url, 0, &code) != 0 || !code)
+        return NO;
+    // kSecCSCheckAllArchitectures (1) | kSecCSDoNotValidateResources (4) verifies the Mach-O signature without CodeResources.
+    BOOL valid = (validate(code, 1u | 4u, nullptr) == 0);
+    CFDictionaryRef info = nullptr;
+    if (valid && copyInfo(code, 0, &info) == 0 && info) {
+        NSString *ident = ((__bridge NSDictionary *)info)[(__bridge NSString *)*identKey];
+        valid = [ident isEqualToString:expectedIdentifier];
+        CFRelease(info);
+    } else {
+        valid = NO;
+    }
+    CFRelease(code);
+    return valid;
+}
+
+static void switch_adhoc_staging_integration_test(NSURL *root, NSData *preSignedBinary)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *staging = [root URLByAppendingPathComponent:@"adhoc-staging"];
+    MIExecutableBundle *app = bundle(MIExecutableBundle.class, staging, @"Warp.app", @"org.example.warp");
+    MIAppExtensionBundle *widget =
+        (id)bundle(MIAppExtensionBundle.class, app.bundleURL, @"PlugIns/ShiftWidget.appex", @"org.example.warp.widget");
+    NSURL *reactDir = [app.bundleURL URLByAppendingPathComponent:@"Frameworks/React.framework"];
+    NSURL *signedDir = [app.bundleURL URLByAppendingPathComponent:@"Frameworks/PreSigned.framework"];
+    assert([fm createDirectoryAtURL:reactDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtURL:signedDir withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    NSData *appPlist = [NSPropertyListSerialization
+        dataWithPropertyList:@{@"CFBundleIdentifier" : @"org.example.warp", @"CFBundleExecutable" : @"Executable"}
+                      format:NSPropertyListXMLFormat_v1_0
+                     options:0
+                       error:nil];
+    NSData *reactPlist = [NSPropertyListSerialization
+        dataWithPropertyList:@{@"CFBundleIdentifier" : @"org.cocoapods.React", @"CFBundleExecutable" : @"React"}
+                      format:NSPropertyListXMLFormat_v1_0
+                     options:0
+                       error:nil];
+    NSData *widgetPlist = [NSPropertyListSerialization dataWithPropertyList:@{
+        @"CFBundleIdentifier" : @"org.example.warp.widget",
+        @"CFBundleExecutable" : @"Executable"
+    }
+                                                                     format:NSPropertyListXMLFormat_v1_0
+                                                                    options:0
+                                                                      error:nil];
+    assert([appPlist writeToURL:[app.bundleURL URLByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+    assert([reactPlist writeToURL:[reactDir URLByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+    assert([widgetPlist writeToURL:[widget.bundleURL URLByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+
+    NSData *unsignedExe = switch_test_unsigned_macho(MH_EXECUTE);
+    NSData *unsignedDylib = switch_test_unsigned_macho(MH_DYLIB);
+    assert([unsignedExe writeToURL:app.executableURL atomically:YES]);
+    assert([unsignedExe writeToURL:widget.executableURL atomically:YES]);
+    assert([unsignedDylib writeToURL:[reactDir URLByAppendingPathComponent:@"React"] atomically:YES]);
+    assert([unsignedDylib writeToURL:[app.bundleURL URLByAppendingPathComponent:@"Frameworks/libsupport.dylib"]
+                          atomically:YES]);
+    assert([preSignedBinary writeToURL:[signedDir URLByAppendingPathComponent:@"PreSigned"] atomically:YES]);
+
+    MIInstaller *installer = [MIInstaller new];
+    installer.options = [SwitchFixtureOptions new];
+    installer.stagingRoot = staging;
+    installer.installable = [MIInstallableBundle new];
+    installer.installable.bundle = app;
+    installer.installable.children = @[ widget ];
+    installer.installable.moveDestination = [root URLByAppendingPathComponent:@"containers/WARP/Warp.app"];
+    NSError *error = nil;
+    assert([installer performInstallationWithError:&error] && !error);
+
+    NSURL *installed = app.bundleURL;
+    NSURL *installedMain = [installed URLByAppendingPathComponent:@"Executable"];
+    NSURL *installedReact = [installed URLByAppendingPathComponent:@"Frameworks/React.framework/React"];
+    NSURL *installedDylib = [installed URLByAppendingPathComponent:@"Frameworks/libsupport.dylib"];
+    NSURL *installedWidget = [installed URLByAppendingPathComponent:@"PlugIns/ShiftWidget.appex/Executable"];
+    NSURL *installedPreSigned = [installed URLByAppendingPathComponent:@"Frameworks/PreSigned.framework/PreSigned"];
+
+    assert(switch_test_has_valid_adhoc_signature(installedMain, @"org.example.warp"));
+    assert(switch_test_has_valid_adhoc_signature(installedReact, @"org.cocoapods.React"));
+    assert(switch_test_has_valid_adhoc_signature(installedDylib, @"libsupport.dylib"));
+    assert(switch_test_has_valid_adhoc_signature(installedWidget, @"org.example.warp.widget"));
+    assert([[NSData dataWithContentsOfURL:installedPreSigned] isEqual:preSignedBinary]);
+
+    struct stat status = {};
+    NSString *marker = [installed.path stringByAppendingPathComponent:@".SwitchUnsigned"];
+    assert(!lstat(marker.fileSystemRepresentation, &status) && S_ISREG(status.st_mode) &&
+           (status.st_mode & 0777) == 0600 && status.st_size == 0);
+    for (NSURL *binary in @[ installedMain, installedReact, installedDylib, installedWidget, installedPreSigned ]) {
+        NSData *sidecar = [NSData dataWithContentsOfFile:[binary.path stringByAppendingString:@".SwitchEntitlements"]];
+        assert(switch_deserialize_entitlements(sidecar) != nil);
+    }
+
+    MIExecutableBundle *trusted =
+        bundle(MIExecutableBundle.class, staging, @"NativeWithDylib.app", @"org.example.native");
+    assert([unsignedExe writeToURL:trusted.executableURL atomically:YES]);
+    trusted.nativeSigningInfo = [[MICodeSigningInfo alloc] initWithDictionaryRepresentation:@{
+        @"CodeInfoIdentifier" : trusted.identifier,
+        @"com.apple.MobileContainerManager.Entitlements" : @{@"application-identifier" : trusted.identifier},
+    }];
+    installer.installable = [MIInstallableBundle new];
+    installer.installable.bundle = trusted;
+    assert([installer performInstallationWithError:&error] && !error);
+    assert([[NSData dataWithContentsOfURL:trusted.executableURL] isEqual:unsignedExe]);
 }
 
 static void switch_native_signing_test(NSURL *root)
@@ -305,7 +637,7 @@ static void switch_native_signing_test(NSURL *root)
     MIExecutableBundle *app = bundle(MIExecutableBundle.class, root, @"Trusted.app", @"org.example.trusted");
     NSDictionary *rights = @{
         @"application-identifier" : @"TEAM.org.example.trusted",
-        @"com.apple.private.mobileinstall.allowedSPI" : @[@"InstallForInstallCoordination"],
+        @"com.apple.private.mobileinstall.allowedSPI" : @[ @"InstallForInstallCoordination" ],
         @"com.apple.private.security.container-required" : @YES,
     };
     MICodeSigningInfo *info = [[MICodeSigningInfo alloc] initWithDictionaryRepresentation:@{
@@ -320,19 +652,22 @@ static void switch_native_signing_test(NSURL *root)
     assert(app.codeSigningInfo == info);
     assert(app->_codeSignatureVerificationState == 2);
     assert([app.codeSigningInfo.dictionary[@"com.apple.MobileContainerManager.Entitlements"] isEqual:rights]);
-    assert(![[NSFileManager defaultManager] fileExistsAtPath:
-        [app.bundleURL.path stringByAppendingPathComponent:@".SwitchUnsigned"]]);
-    assert(![[NSFileManager defaultManager] fileExistsAtPath:
-        [app.executableURL.path stringByAppendingString:@".SwitchEntitlements"]]);
+    assert(![[NSFileManager defaultManager]
+        fileExistsAtPath:[app.bundleURL.path stringByAppendingPathComponent:@".SwitchUnsigned"]]);
+    assert(![[NSFileManager defaultManager]
+        fileExistsAtPath:[app.executableURL.path stringByAppendingString:@".SwitchEntitlements"]]);
 }
-
 
 int main(int argc, char **argv)
 {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "bad-abi")) {
-            assert(class_addMethod(MIBundle.class, @selector(_validateExtensions:error:),
-                                   (IMP)+[](id, SEL, id, id) -> uint64_t { return 0; }, "Q@:@@"));
+            assert(class_addMethod(
+                MIBundle.class, @selector(_validateExtensions:error:),
+                (IMP) + [](id, SEL, id, id) -> uint64_t {
+                    return 0;
+                },
+                "Q@:@@"));
             NSError *error = nil;
             assert(!switch_install_policy_activate(&error));
             assert(error != nil);
@@ -353,11 +688,11 @@ int main(int argc, char **argv)
         installer.installable = [MIInstallableBundle new];
         MIExecutableBundle *app = bundle(MIExecutableBundle.class, root, @"Example.app", @"org.example.app");
         MIAppExtensionBundle *extension = (id)bundle(MIAppExtensionBundle.class, app.bundleURL,
-            @"PlugIns/Extension.appex", @"unrelated.extension.with.dots");
-        MIExecutableBundle *framework = bundle(MIExecutableBundle.class, app.bundleURL,
-            @"Frameworks/Example.framework", @"unrelated.framework");
-        MIExtensionKitBundle *modern = (id)bundle(MIExtensionKitBundle.class, app.bundleURL,
-            @"Extensions/Modern.appex", @"unrelated.modern.extension");
+                                                     @"PlugIns/Extension.appex", @"unrelated.extension.with.dots");
+        MIExecutableBundle *framework =
+            bundle(MIExecutableBundle.class, app.bundleURL, @"Frameworks/Example.framework", @"unrelated.framework");
+        MIExtensionKitBundle *modern = (id)bundle(MIExtensionKitBundle.class, app.bundleURL, @"Extensions/Modern.appex",
+                                                  @"unrelated.modern.extension");
         installer.installable.bundle = app;
         installer.installable.children = @[ extension, framework, modern ];
         assert(![extension validateBundleMetadataWithError:nil]);
@@ -370,8 +705,10 @@ int main(int argc, char **argv)
             assert([dictionary[@"AdHocSigned"] boolValue]);
             assert(![dictionary[@"ValidatedByProfile"] boolValue]);
             assert([dictionary[@"CodeInfoIdentifier"] isEqual:item.identifier]);
-            assert(([dictionary[@"com.apple.MobileContainerManager.Entitlements"]
-                isEqual:@{@"application-identifier" : item.identifier, @"keychain-access-groups" : @[item.identifier]}]));
+            assert(([dictionary[@"com.apple.MobileContainerManager.Entitlements"] isEqual:@{
+                @"application-identifier" : item.identifier,
+                @"keychain-access-groups" : @[ item.identifier ]
+            }]));
             assert(item->_codeSignatureVerificationState == 2);
         }
         NSString *marker = [app.bundleURL.path stringByAppendingPathComponent:@".SwitchUnsigned"];
@@ -399,8 +736,9 @@ int main(int argc, char **argv)
             assert([nativeError.domain isEqualToString:@"fixture"]);
             assert(system.installable.nativeValidationCalls == 1);
             assert(system.installable.bundle.codeSigningInfo == nil);
-            assert(![[NSFileManager defaultManager] fileExistsAtPath:
-                [system.installable.bundle.bundleURL.path stringByAppendingPathComponent:@".SwitchUnsigned"]]);
+            assert(![[NSFileManager defaultManager]
+                fileExistsAtPath:[system.installable.bundle.bundleURL.path
+                                     stringByAppendingPathComponent:@".SwitchUnsigned"]]);
             assert([extension validateHasNoDotInBundleIDSuffix:nil]);
             system.duringInstallation = ^{
                 assert(![extension validateHasNoDotInBundleIDSuffix:nil]);
@@ -450,22 +788,26 @@ int main(int argc, char **argv)
         NSString *movedMarker = [moved.bundleURL.path stringByAppendingPathComponent:@".SwitchUnsigned"];
         assert(!lstat(movedMarker.fileSystemRepresentation, &status));
         assert(S_ISREG(status.st_mode) && (status.st_mode & 0777) == 0600);
-        MIExecutableBundle *declared = bundle(MIExecutableBundle.class, staging, @"Declared.app", @"org.example.source");
+        MIExecutableBundle *declared =
+            bundle(MIExecutableBundle.class, staging, @"Declared.app", @"org.example.source");
         NSData *rawSource = [NSData dataWithContentsOfURL:[root URLByAppendingPathComponent:@"UnverifiedSource"]];
         assert([rawSource writeToURL:declared.executableURL atomically:YES]);
         installer.installable.bundle = declared;
         installer.installable.moveDestination = [root URLByAppendingPathComponent:@"containers/SECOND/Declared.app"];
         assert([installer performInstallationWithError:&error]);
-        NSDictionary *registration = declared.codeSigningInfo.dictionary[@"com.apple.MobileContainerManager.Entitlements"];
+        NSDictionary *registration =
+            declared.codeSigningInfo.dictionary[@"com.apple.MobileContainerManager.Entitlements"];
         assert(installer.installable.appClip);
         assert([registration[@"application-identifier"] isEqual:@"TEAM.org.example.unverified"]);
         assert([declared.codeSigningInfo.dictionary[@"TeamIdentifier"] isEqual:@"TEAM"]);
-        assert([registration[@"keychain-access-groups"] isEqual:@[@"TEAM.shared"]]);
+        assert([registration[@"keychain-access-groups"] isEqual:@[ @"TEAM.shared" ]]);
         assert(registration[@"platform-application"] == nil);
-        NSData *published = [NSData dataWithContentsOfFile:[declared.executableURL.path stringByAppendingString:@".SwitchEntitlements"]];
+        NSData *published = [NSData
+            dataWithContentsOfFile:[declared.executableURL.path stringByAppendingString:@".SwitchEntitlements"]];
         assert([switch_deserialize_entitlements(published) isEqual:registration]);
         assert([published isEqual:switch_serialize_entitlements(registration)]);
         assert([[NSData dataWithContentsOfURL:declared.executableURL] isEqual:rawSource]);
+        switch_adhoc_staging_integration_test(root, rawSource);
         assert([[NSFileManager defaultManager] removeItemAtURL:root error:nil]);
     }
     return 0;

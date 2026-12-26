@@ -36,11 +36,7 @@ enum ViewportTiles {
     static func target(_ gpu: GPU) throws -> MTLTexture { try gpu.texture(.rgba8Unorm, size, size) }
 
     static func pass(_ t: MTLTexture) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = t
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(t, clear: GPU.black)
         return pass
     }
 

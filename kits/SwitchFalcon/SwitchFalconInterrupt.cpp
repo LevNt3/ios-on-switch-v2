@@ -11,7 +11,8 @@ bool SwitchFalconInterrupt::start(const char *name, uint32_t intid, volatile uin
     intid_ = intid;
     engine_ = engine;
     failed_ = failed;
-    call_ = thread_call_allocate_with_options(&deferredAction, this, THREAD_CALL_PRIORITY_KERNEL, 0);
+    call_ =
+        thread_call_allocate_with_options(&deferredAction, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     IOService *nub = call_ ? switch_interrupt_nub(intid, false) : nullptr;
     if (!nub || nub->registerInterrupt(0, nullptr, &interruptHandler, this) != kIOReturnSuccess) {
         if (call_) {
@@ -29,7 +30,7 @@ void SwitchFalconInterrupt::on()
 {
     if (!nub_)
         return;
-    onAt_ = taken();
+    __atomic_store_n(&onAt_, taken(), __ATOMIC_RELEASE);
     __atomic_store_n(&powered_, true, __ATOMIC_RELEASE);
 #if defined(__aarch64__) && !defined(SWITCH_MMIO_HOST_MODEL)
     __asm__ volatile("dmb ishst" ::: "memory");
@@ -45,6 +46,25 @@ void SwitchFalconInterrupt::off()
     // disableInterrupt synchronizes with any active primary handler on another CPU before clearing powered_.
     nub_->disableInterrupt(0);
     __atomic_store_n(&powered_, false, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&generation_, 1u, __ATOMIC_ACQ_REL);
+    if (call_)
+        thread_call_cancel_wait(call_);
+}
+
+void SwitchFalconInterrupt::stop()
+{
+    if (nub_) {
+        nub_->disableInterrupt(0);
+        __atomic_store_n(&powered_, false, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&generation_, 1u, __ATOMIC_ACQ_REL);
+        nub_->unregisterInterrupt(0);
+        nub_ = nullptr;
+    }
+    if (call_) {
+        thread_call_cancel_wait(call_);
+        thread_call_free(call_);
+        call_ = nullptr;
+    }
 }
 
 void SwitchFalconInterrupt::interruptHandler(OSObject *, void *refCon, IOService *nub, int source)
@@ -54,6 +74,7 @@ void SwitchFalconInterrupt::interruptHandler(OSObject *, void *refCon, IOService
         return;
     if (!switch_falcon_error_read(self->engine_, &self->error_))
         return;
+    __atomic_store_n(&self->errorGen_, __atomic_load_n(&self->generation_, __ATOMIC_ACQUIRE), __ATOMIC_RELAXED);
     __atomic_store_n(&self->taken_, self->taken_ + 1, __ATOMIC_RELEASE);
     // The falcon stays parked with the level line asserted; soft-disable causes ArmGIC to mask the line before EOI
     // until cancellation resets the engine and calls on().
@@ -64,7 +85,18 @@ void SwitchFalconInterrupt::interruptHandler(OSObject *, void *refCon, IOService
 void SwitchFalconInterrupt::deferredAction(void *param, void *)
 {
     auto *self = static_cast<SwitchFalconInterrupt *>(param);
-    self->failed_(self->error_);
+    if (!__atomic_load_n(&self->powered_, __ATOMIC_ACQUIRE))
+        return;
+    const uint32_t gen = __atomic_load_n(&self->generation_, __ATOMIC_ACQUIRE);
+    const uint32_t takenBefore = __atomic_load_n(&self->taken_, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&self->errorGen_, __ATOMIC_ACQUIRE) != gen)
+        return;
+    const switch_falcon_error error = self->error_;
+    if (!__atomic_load_n(&self->powered_, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&self->generation_, __ATOMIC_ACQUIRE) != gen ||
+        __atomic_load_n(&self->taken_, __ATOMIC_ACQUIRE) != takenBefore)
+        return;
+    self->failed_(error);
 }
 
 void SwitchFalconInterrupt::lostCheckStart()
@@ -76,7 +108,7 @@ void SwitchFalconInterrupt::lostCheckStart()
 
 void SwitchFalconInterrupt::lostCheckEnd()
 {
-    if (!nub_ || !checkPending_ || !switch_falcon_error_pending(engine_) || taken() != onAt_ ||
+    if (!nub_ || !checkPending_ || !switch_falcon_error_pending(engine_) || taken() != onAt() ||
         !__atomic_load_n(&powered_, __ATOMIC_ACQUIRE) ||
         !(switch_mmio_read32(engine_, SWITCH_FALCON_THI_INT_MASK) & SWITCH_FALCON_THI_FALCON_INT))
         return;

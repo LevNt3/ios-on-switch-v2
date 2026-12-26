@@ -8,6 +8,7 @@ host_test(
     srcs = ["tegra_se_source_test.cpp"],
     data = [
         "//drivers/TegraSE:TegraSE.cpp",
+        "//drivers/TegraSE:TegraSERsa.cpp",
         "//drivers/TegraSE:TegraSESmmu.cpp",
     ],
 )
@@ -31,28 +32,38 @@ host_shims(
         "os/log.h",
     ],
     stubs = "tegra_se_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
+
+_MODEL_SRCS = [
+    "tegra_se_crypto_ref.h",
+    "tegra_se_model.h",
+    "//drivers/ArmGIC:SwitchInterrupts.h",
+    "//drivers/TegraSE:TegraSE.h",
+    "//drivers/TegraSE:TegraSERsa.h",
+    "//drivers/TegraSE:TegraSESmmu.h",
+    "//drivers/TegraSMMU:TegraSMMU.h",
+    "//kits/SwitchCAR:SwitchCAR.h",
+    "//kits/SwitchDMA:SwitchDMABuffer.h",
+    "//kits/SwitchDMA:SwitchDcache.h",
+    "//kits/SwitchMMIO:SwitchMMIO.h",
+    "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+    "//kits/SwitchLock:SwitchLazyLock.h",
+    "//kits/SwitchRefusal:SwitchRefusal.h",
+    "//kits/SwitchTime:SwitchTime.h",
+]
+
+_MODEL_INPUTS = [
+    "//drivers/TegraSE:TegraSE.cpp",
+    "//drivers/TegraSE:TegraSERsa.cpp",
+]
 
 # Bring-up against a register model of both engines: an engine that never ends an operation is off for the boot and
 # nothing after it waits for it.
 host_test(
     name = "tegra_se_bringup_test",
-    srcs = [
-        "tegra_se_bringup_test.cpp",
-        "tegra_se_model.h",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraSE:TegraSE.h",
-        "//drivers/TegraSE:TegraSESmmu.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraSE:TegraSE.cpp"],
+    srcs = ["tegra_se_bringup_test.cpp"] + _MODEL_SRCS,
+    additional_compiler_inputs = _MODEL_INPUTS,
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [":kernel"],
 )
@@ -61,22 +72,31 @@ host_test(
 # the run goes on without it.
 host_test(
     name = "tegra_se_timing_test",
-    srcs = [
-        "tegra_se_timing_test.cpp",
-        "tegra_se_model.h",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraSE:TegraSE.h",
-        "//drivers/TegraSE:TegraSESmmu.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-        "//kits/SwitchTime:SwitchTime.h",
+    srcs = ["tegra_se_timing_test.cpp"] + _MODEL_SRCS,
+    additional_compiler_inputs = _MODEL_INPUTS,
+    debug_only = True,
+    defines = ["SWITCH_MMIO_HOST_MODEL=1"],
+    deps = [":kernel"],
+)
+
+# Hardware RSA-512/1024/1536/2048 modular exponentiation, keyslot caching/wiping, and per-engine KAT isolation.
+host_test(
+    name = "tegra_se_rsa_test",
+    srcs = ["tegra_se_rsa_test.cpp"] + _MODEL_SRCS,
+    additional_compiler_inputs = _MODEL_INPUTS,
+    defines = ["SWITCH_MMIO_HOST_MODEL=1"],
+    deps = [":kernel"],
+)
+
+# Release-profile verification (neither DEVELOPMENT nor DEBUG): static SHA-384/SHA-512 offload activates at bring-up.
+host_test(
+    name = "tegra_se_release_test",
+    srcs = ["tegra_se_release_test.cpp"] + _MODEL_SRCS,
+    additional_compiler_inputs = _MODEL_INPUTS,
+    copts = [
+        "-UDEBUG",
+        "-UDEVELOPMENT",
     ],
-    additional_compiler_inputs = ["//drivers/TegraSE:TegraSE.cpp"],
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [":kernel"],
 )

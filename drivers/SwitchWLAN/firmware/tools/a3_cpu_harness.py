@@ -3,9 +3,16 @@ import json
 import socket
 import struct
 import subprocess
-from collections.abc import Callable, Iterator
+import tempfile
+import time
+import unittest
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import BinaryIO
+
+from drivers.SwitchWLAN.firmware.tools.arm_tools import switch_tool
+
+SWITCH_DONE_MAGIC = 0x53574133
 
 
 def switch_qmp_command(control: BinaryIO, name: str, arguments: dict[str, str] | None = None) -> str:
@@ -21,12 +28,58 @@ def switch_qmp_command(control: BinaryIO, name: str, arguments: dict[str, str] |
             return str(reply['return'])
 
 
-def switch_read_words(memory: BinaryIO, address: int, count: int) -> tuple[int, ...]:
-    memory.write(f'read {address:#x} {count * 4}\n'.encode())
+def switch_read_bytes(memory: BinaryIO, address: int, size: int) -> bytes:
+    memory.write(f'read {address:#x} {size}\n'.encode())
     reply = memory.readline().decode().split()
     if len(reply) != 2 or reply[0] != 'OK':
         raise RuntimeError(reply)
-    return struct.unpack(f'<{count}I', bytes.fromhex(reply[1][2:]))
+    return bytes.fromhex(reply[1][2:])
+
+
+def switch_read_words(memory: BinaryIO, address: int, count: int) -> tuple[int, ...]:
+    return struct.unpack(f'<{count}I', switch_read_bytes(memory, address, count * 4))
+
+
+def switch_nm_symbols(elf: Path) -> dict[str, int]:
+    nm = switch_tool('arm-none-eabi-nm')
+    symbols = {}
+    for line in subprocess.check_output([nm, str(elf)], text=True).splitlines():
+        fields = line.split()
+        if len(fields) == 3:
+            symbols[fields[2]] = int(fields[0], 16)
+    return symbols
+
+
+def switch_thumb_branch(source: int, target: int, link: bool = False) -> bytes:
+    displacement = (target & ~1) - source - 4
+    if displacement & 1 or not -(1 << 24) <= displacement < 1 << 24:
+        raise ValueError('Thumb branch outside range')
+    value = displacement & 0x1FFFFFF
+    sign, first, second = value >> 24, (value >> 23) & 1, (value >> 22) & 1
+    return struct.pack(
+        '<HH',
+        0xF000 | (sign << 10) | ((value >> 12) & 0x3FF),
+        (0xD000 if link else 0x9000)
+        | ((~(first ^ sign) & 1) << 13)
+        | ((~(second ^ sign) & 1) << 11)
+        | ((value >> 1) & 0x7FF),
+    )
+
+
+def switch_assert_thumb_link(
+    case: unittest.TestCase,
+    elf: Path,
+    symbols: Iterable[tuple[str, str]] = (),
+    *,
+    raw_patterns: Iterable[str] = (),
+) -> str:
+    disassembly = subprocess.check_output([switch_tool('arm-none-eabi-objdump'), '-d', str(elf)], text=True)
+    case.assertNotIn('blx', disassembly)
+    for name, address in symbols:
+        case.assertRegex(disassembly, rf'\b{address} <{name}>')
+    for pattern in raw_patterns:
+        case.assertRegex(disassembly, pattern)
+    return disassembly
 
 
 @contextlib.contextmanager
@@ -39,7 +92,7 @@ def switch_qemu(arguments: list[str], path: Path) -> Iterator[tuple[socket.socke
             (path / name).unlink(missing_ok=True)
             server.bind(str(path / name))
             server.listen(1)
-            server.settimeout(3)
+            server.settimeout(15)
         proc = subprocess.Popen(
             [*arguments, '-qtest', f'unix:{path}/qtest', '-qmp', f'unix:{path}/qmp', '-S'],
             stdout=subprocess.DEVNULL,
@@ -54,8 +107,8 @@ def switch_qemu(arguments: list[str], path: Path) -> Iterator[tuple[socket.socke
                 detail = proc.communicate()[1].decode()
                 raise RuntimeError('QEMU did not connect its control sockets: ' + detail) from None
             with qmp, qtest:
-                qmp.settimeout(3)
-                qtest.settimeout(3)
+                qmp.settimeout(10)
+                qtest.settimeout(10)
                 yield qmp, qtest
         finally:
             proc.terminate()
@@ -95,3 +148,37 @@ def switch_run_arm(
     ]
     with switch_qemu(arguments, path) as (qmp, qtest):
         return reader(qmp, qtest, symbols)
+
+
+def switch_run_elf(
+    elf: Path,
+    done_sym: str,
+    result_specs: Sequence[tuple[str, int]],
+    *,
+    timeout_s: float = 1.5,
+    label: str = 'ARM',
+    prefix: str = 'switch-a3-',
+) -> tuple[int, ...]:
+    symbols = switch_nm_symbols(elf)
+
+    def reader(qmp: socket.socket, qtest: socket.socket, syms: dict[str, int]) -> tuple[int, ...]:
+        with qmp.makefile('rwb', buffering=0) as control, qtest.makefile('rwb', buffering=0) as memory:
+            json.loads(control.readline())
+            switch_qmp_command(control, 'qmp_capabilities')
+            deadline = time.monotonic() + timeout_s
+            while True:
+                switch_qmp_command(control, 'cont')
+                time.sleep(0.05)
+                switch_qmp_command(control, 'stop')
+                done = switch_read_words(memory, syms[done_sym], 1) == (SWITCH_DONE_MAGIC,)
+                if done or time.monotonic() >= deadline:
+                    results: tuple[int, ...] = ()
+                    for sym, count in result_specs:
+                        results += switch_read_words(memory, syms[sym], count)
+                    if done:
+                        return results
+                    registers = switch_qmp_command(control, 'human-monitor-command', {'command-line': 'info registers'})
+                    raise AssertionError(f'{label} tests did not finish; results={results}; {registers}')
+
+    with tempfile.TemporaryDirectory(prefix=prefix, dir='/private/tmp') as directory:
+        return switch_run_arm(switch_tool('qemu-system-arm'), elf, Path(directory), symbols, reader)

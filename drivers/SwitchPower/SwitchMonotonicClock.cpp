@@ -14,11 +14,13 @@
 #include "SwitchMonotonicBase.h"
 #include "SwitchTegraRTC.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 namespace {
 constexpr unsigned kRtcClock = 4;  // TEGRA210_CLK_RTC: CAR L bit 4
@@ -103,30 +105,37 @@ struct sysctl_oid gOids[4];
 
 extern "C" bool switch_monotonic_clock_start(int64_t rtc_secs, uint64_t rtc_stamp)
 {
-    if (gRtc)
+    if (__atomic_load_n(&gRtc, __ATOMIC_ACQUIRE))
         return true;
     if (switch_car_reset_asserted(kRtcClock)) {
         IOLog("SwitchMonotonicClock: the Tegra RTC is held in reset; no monotonic clock, sleep is timed by the UTC "
               "RTC\n");
         return false;
     }
-    volatile uint8_t *rtc = switch_mmio_map(SWITCH_PMC_PA & ~0xfffULL, 0x1000);
     IOSimpleLock *lock = IOSimpleLockAlloc();
-    if (!rtc || !lock) {
-        if (lock)
-            IOSimpleLockFree(lock);
+    if (!lock) {
+        IOLog("SwitchMonotonicClock: cannot allocate RTC lock; no monotonic clock\n");
+        return false;
+    }
+    volatile uint8_t *rtc = switch_mmio_map(SWITCH_PMC_PA & ~0xfffULL, 0x1000);
+    if (!rtc) {
+        IOSimpleLockFree(lock);
         IOLog("SwitchMonotonicClock: cannot map the Tegra RTC; no monotonic clock\n");
         return false;
     }
+    if (!switch_car_clock_enabled(kRtcClock))
+        switch_car_clock_enable(kRtcClock);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
+    const switch_tegra_rtc_reading initial = switch_tegra_rtc_read(rtc);
+    const uint64_t firstMach = mach_absolute_time();
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
+    const uint64_t firstUsec = (static_cast<uint64_t>(initial.seconds) * 1000 + initial.millis) * 1000;
+    const uint64_t machUsec = switch_abs_to_us(firstMach);
+    const uint64_t sinceRtcUsec =
+        (rtc_secs >= 0 && firstMach > rtc_stamp) ? switch_abs_to_us(firstMach - rtc_stamp) : 0;
+    gBaseUsec = switch_monotonic_base_usec(rtc_secs, firstUsec, sinceRtcUsec, machUsec);
     gLatch = lock;
-    gRtc = rtc;
-    const LatchedTime first = latch();
-    uint64_t machNsec = 0;
-    uint64_t sinceRtcNsec = 0;
-    absolutetime_to_nanoseconds(first.machTime, &machNsec);
-    if (rtc_secs >= 0 && first.machTime > rtc_stamp)
-        absolutetime_to_nanoseconds(first.machTime - rtc_stamp, &sinceRtcNsec);
-    gBaseUsec = switch_monotonic_base_usec(rtc_secs, first.monotonicUsec, sinceRtcNsec / 1000, machNsec / 1000);
+    __atomic_store_n(&gRtc, rtc, __ATOMIC_RELEASE);
 
     constexpr unsigned kRead = CTLFLAG_RD | CTLFLAG_KERN | CTLFLAG_LOCKED;
     constexpr unsigned kReadWrite = CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED;
@@ -141,8 +150,8 @@ extern "C" bool switch_monotonic_clock_start(int64_t rtc_secs, uint64_t rtc_stam
     for (struct sysctl_oid &oid : gOids)
         sysctl_register_oid(&oid);
 #if DEVELOPMENT || DEBUG
-    IOLog("SwitchMonotonicClock: Tegra RTC at %llu ms, the clock at %llu s%s\n", first.monotonicUsec / 1000,
-          (first.monotonicUsec + gBaseUsec) / kUsecPerSec,
+    IOLog("SwitchMonotonicClock: Tegra RTC at %llu ms, the clock at %llu s%s\n", firstUsec / 1000,
+          (firstUsec + gBaseUsec) / kUsecPerSec,
           rtc_secs >= 0 ? " (seconds since 2000 by the MAX77620)" : " (no MAX77620 reading)");
 #endif
     return true;
@@ -150,7 +159,7 @@ extern "C" bool switch_monotonic_clock_start(int64_t rtc_secs, uint64_t rtc_stam
 
 extern "C" bool switch_monotonic_clock_read(uint64_t *usec, uint64_t *mach_time)
 {
-    if (!gRtc)
+    if (!__atomic_load_n(&gRtc, __ATOMIC_ACQUIRE))
         return false;
     const LatchedTime t = latch();
     *usec = t.monotonicUsec;
@@ -160,7 +169,7 @@ extern "C" bool switch_monotonic_clock_read(uint64_t *usec, uint64_t *mach_time)
 
 extern "C" bool switch_monotonic_clock_offset(int64_t *usec)
 {
-    return (gRtc != nullptr) && calendarOffsetUsec(latch(), usec);
+    return (__atomic_load_n(&gRtc, __ATOMIC_ACQUIRE) != nullptr) && calendarOffsetUsec(latch(), usec);
 }
 
 extern "C" void switch_monotonic_clock_set_offset(int64_t usec)

@@ -527,7 +527,15 @@ pub(super) fn select(
     // for a slot under its YCbCr variant; on one that samples natively, the device's filter is the
     // answer.
     let metal_sampler = cx.profile.device_samples();
-    if metal_sampler && !crate::lower::texture::ycbcr_texture(cx, image, shape)? {
+    let metal_own = cx
+        .profile
+        .fields()
+        .enabled
+        .properties
+        .contains(&crate::device::requirements::VkProperty::MetalSampler);
+    let srgb_raw_linear = !metal_own && crate::lower::texture::srgb_slot(cx, image, shape)?;
+    if metal_sampler && !crate::lower::texture::ycbcr_texture(cx, image, shape)? && !srgb_raw_linear
+    {
         cx.families.sampler.metal_sampler = true;
         return Ok(None);
     }

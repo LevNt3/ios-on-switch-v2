@@ -24,9 +24,7 @@ struct AegirMoonTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let layer = CAMetalLayer()
         layer.device = gpu.device
         layer.pixelFormat = .bgr10_xr_srgb

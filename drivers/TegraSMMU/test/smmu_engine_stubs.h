@@ -9,69 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 
-typedef uintptr_t vm_offset_t;
-typedef uint32_t IOOptionBits;
+#define SWITCH_TEST_UNCHECKED_LOCKS   1
+#define SWITCH_TEST_CUSTOM_LOCK_SLEEP 1
+#define IONew(type, count)            static_cast<type *>(calloc(count, sizeof(type)))
+#include "kits/SwitchTestStubs/SwitchTestLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
+
 class IOBufferMemoryDescriptor;
-
-#define NSEC_PER_USEC 1000u
-
-struct IOSimpleLock {
-    bool held;
-};
-
-struct IOLock {
-    bool held;
-};
-
-inline IOSimpleLock *IOSimpleLockAlloc()
-{
-    return new IOSimpleLock{};
-}
-
-inline void IOSimpleLockFree(IOSimpleLock *lock)
-{
-    delete lock;
-}
-
-inline void IOSimpleLockLock(IOSimpleLock *lock)
-{
-    lock->held = true;
-}
-
-inline void IOSimpleLockUnlock(IOSimpleLock *lock)
-{
-    lock->held = false;
-}
-
-inline IOLock *IOLockAlloc()
-{
-    return new IOLock{};
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-    delete lock;
-}
-
-inline void IOLockLock(IOLock *lock)
-{
-    lock->held = true;
-}
-
-inline void IOLockUnlock(IOLock *lock)
-{
-    lock->held = false;
-}
-
-inline void *IOMalloc(size_t size)
-{
-    return malloc(size);
-}
-
-inline void IOFree(void *address, size_t)
-{
-    free(address);
-}
 
 inline void IOSleep(unsigned)
 {}
@@ -99,13 +43,6 @@ inline uint64_t mach_absolute_time()
 {
     return 0;
 }
-
-#define IONew(type, count) static_cast<type *>(calloc(count, sizeof(type)))
-#define IODelete(ptr, type, count) \
-    do {                           \
-        (void)(count);             \
-        free(ptr);                 \
-    } while (0)
 
 #ifndef SWITCH_DCACHE_OP
 #define SWITCH_DCACHE_OP(op, address) \

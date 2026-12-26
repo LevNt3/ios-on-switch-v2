@@ -12,72 +12,11 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "resolve_oracle_common.h"
 
 namespace {
 
-constexpr NSUInteger W = 64, H = 64;
-
-NSString *const kSource =
-    @"#include <metal_stdlib>\nusing namespace metal;\n"
-    @"struct V { float4 p [[position]]; };\n"
-    @"vertex V cover(uint v [[vertex_id]]) { V o; o.p = float4((v & 1) ? 1.0 : -1.0, (v & 2) ? 1.0 : -1.0, 0, 1); "
-    @"return o; }\n"
-    @"fragment float4 per_sample(V in [[stage_in]], uint s [[sample_id]], constant float4 *v [[buffer(0)]], "
-    @"constant uint &n [[buffer(1)]]) {\n"
-    @"  uint2 p = uint2(in.p.xy); return v[(p.y * 64 + p.x) * n + s]; }\n"
-    @"fragment float4 per_pixel(V in [[stage_in]], constant float4 *v [[buffer(0)]]) {\n"
-    @"  uint2 p = uint2(in.p.xy); return v[p.y * 64 + p.x]; }\n";
-
-id<MTLDevice> gDevice;
-id<MTLLibrary> gLibrary;
-id<MTLCommandQueue> gQueue;
-
-id<MTLRenderPipelineState> state(MTLPixelFormat f, NSUInteger samples, const char *fragment)
-{
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [gLibrary newFunctionWithName:@"cover"];
-    d.fragmentFunction = [gLibrary newFunctionWithName:@(fragment)];
-    d.colorAttachments[0].pixelFormat = f;
-    d.rasterSampleCount = samples;
-    NSError *e = nil;
-    id<MTLRenderPipelineState> s = [gDevice newRenderPipelineStateWithDescriptor:d error:&e];
-    if (!s)
-        printf("no state of %lu: %s\n", (unsigned long)f, e.localizedDescription.UTF8String);
-    return s;
-}
-
-id<MTLTexture> texture(MTLPixelFormat f, NSUInteger samples)
-{
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:W height:H mipmapped:NO];
-    if (samples > 1) {
-        d.textureType = MTLTextureType2DMultisample;
-        d.sampleCount = samples;
-    }
-    d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    return [gDevice newTextureWithDescriptor:d];
-}
-
-std::vector<uint8_t> bytesOf(id<MTLTexture> t, NSUInteger bpp)
-{
-    id<MTLBuffer> b = [gDevice newBufferWithLength:W * H * bpp options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cb = [gQueue commandBuffer];
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromTexture:t
-                     sourceSlice:0
-                     sourceLevel:0
-                    sourceOrigin:MTLOriginMake(0, 0, 0)
-                      sourceSize:MTLSizeMake(W, H, 1)
-                        toBuffer:b
-               destinationOffset:0
-          destinationBytesPerRow:W * bpp
-        destinationBytesPerImage:W * H * bpp];
-    [blit endEncoding];
-    [cb commit];
-    [cb waitUntilCompleted];
-    const uint8_t *p = static_cast<const uint8_t *>(b.contents);
-    return {p, p + W * H * bpp};
-}
+using namespace resolveoracle;
 
 void draw(id<MTLTexture> into, id<MTLTexture> resolve, id<MTLRenderPipelineState> s, const std::vector<float> &v,
           uint32_t n)

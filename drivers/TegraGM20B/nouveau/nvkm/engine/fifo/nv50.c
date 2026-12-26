@@ -263,6 +263,7 @@ nv50_runl_alloc(struct nvkm_runl *runl, u32 *offset)
 			RUNL_ERROR(runl, "alloc %d\n", ret);
 			return ERR_PTR(ret);
 		}
+		runl->mem->switch_wo = true;
 	} else {
 		if (runl->offset + segment >= nvkm_memory_size(runl->mem)) {
 			ret = runl->func->wait(runl);

@@ -3,8 +3,176 @@ load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
-# host1x's general interrupt on a sync-unit model: attach and masks, a stopped channel taken once and masked until its
-# restart, its jobs failed, and the illegal-opcode probe's error delivered or lost.
+HOST1X_SHIM_BASE_HEADERS = [
+    "IOKit/IOBufferMemoryDescriptor.h",
+    "IOKit/IOFilterInterruptEventSource.h",
+    "IOKit/IOInterruptEventSource.h",
+    "IOKit/IOLib.h",
+    "IOKit/IOLocks.h",
+    "IOKit/IOWorkLoop.h",
+    "kern/clock.h",
+    "os/log.h",
+]
+
+HOST1X_CORE_HDRS = [
+    "switch_host1x_test_platform.h",
+    "//drivers/ArmGIC:SwitchInterrupts.h",
+    "//drivers/TegraGM20B:SwitchGpuBacking.h",
+    "//drivers/TegraGM20B:SwitchGpuBridge.h",
+    "//drivers/TegraHost1x:SwitchHost1xArena.h",
+    "//drivers/TegraHost1x:SwitchHost1xChannels.h",
+    "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
+    "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
+    "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
+    "//drivers/TegraHost1x:SwitchHost1xErrorProbe.h",
+    "//drivers/TegraHost1x:SwitchHost1xErrors.h",
+    "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
+    "//drivers/TegraHost1x:SwitchHost1xFence.h",
+    "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
+    "//drivers/TegraHost1x:SwitchHost1xIntr.h",
+    "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
+    "//drivers/TegraHost1x:TegraHost1x.h",
+    "//drivers/TegraSMMU:TegraSMMU.h",
+    "//kits/SwitchCAR:SwitchCAR.h",
+    "//kits/SwitchDMA:SwitchDMABuffer.h",
+    "//kits/SwitchDMA:SwitchDcache.h",
+    "//kits/SwitchEngineGate:SwitchSharedPartition.h",
+    "//kits/SwitchIdle:switch_idle.h",
+    "//kits/SwitchMMIO:SwitchMMIO.h",
+    "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+    "//kits/SwitchTime:SwitchTime.h",
+]
+
+HOST1X_SUBMIT_INPUTS = [
+    "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
+    "//drivers/TegraHost1x:TegraHost1x.cpp",
+]
+
+HOST1X_ENGINE_DATA = [
+    "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
+    "//drivers/TegraNVDEC:TegraNVDEC.cpp",
+    "//drivers/TegraNVENC:TegraNVENC.cpp",
+    "//drivers/TegraNVJPG:TegraNVJPG.cpp",
+    "//drivers/TegraNVJPG:TegraNVJPGFlight.cpp",
+    "//drivers/TegraVIC:SwitchVICJobs.cpp",
+    "//drivers/TegraVIC:TegraVIC.cpp",
+]
+
+_BASIC_LOCK_HEADERS = [
+    "IOKit/IOLib.h",
+    "IOKit/IOLocks.h",
+    "kern/thread.h",
+]
+
+[host_shims(
+    name = name,
+    headers = headers,
+    stubs = stubs,
+) for name, headers, stubs in [
+    (
+        "vic_failure_kernel",
+        HOST1X_SHIM_BASE_HEADERS + [
+            "kern/sched_prim.h",
+            "kern/thread.h",
+            "kern/thread_call.h",
+        ],
+        "switch_host1x_fence_stubs.h",
+    ),
+    (
+        "fence_kernel",
+        HOST1X_SHIM_BASE_HEADERS + [
+            "kern/sched_prim.h",
+            "kern/thread_call.h",
+        ],
+        "switch_host1x_fence_stubs.h",
+    ),
+    (
+        "submit_kernel",
+        HOST1X_SHIM_BASE_HEADERS + ["kern/thread.h"],
+        "switch_host1x_submit_stubs.h",
+    ),
+    ("results_kernel", _BASIC_LOCK_HEADERS, "switch_host1x_results_stubs.h"),
+    ("token_fence_kernel", _BASIC_LOCK_HEADERS, "switch_host1x_token_fence_stubs.h"),
+]]
+
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + hdrs,
+    data = data,
+) for name, hdrs, data in [
+    (
+        "switch_host1x_syncpt_pool_test",
+        ["//drivers/TegraHost1x:SwitchHost1xSyncptPool.h"],
+        [],
+    ),
+    (
+        "switch_host1x_smmu_source_test",
+        [],
+        ["//drivers/TegraHost1x:SwitchHost1xSmmu.cpp"],
+    ),
+    (
+        "switch_host1x_release_test",
+        ["//drivers/TegraHost1x:SwitchHost1xFailureRelease.h"],
+        [],
+    ),
+    (
+        "switch_host1x_cpu_increment_test",
+        ["//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h"],
+        [],
+    ),
+    (
+        "switch_host1x_arena_test",
+        [
+            "//drivers/TegraHost1x:SwitchHost1xArena.h",
+            "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
+        ],
+        [],
+    ),
+    (
+        "switch_host1x_fence_list_test",
+        [
+            "//drivers/TegraHost1x:SwitchHost1xFence.h",
+            "//drivers/TegraHost1x:SwitchHost1xFenceList.h",
+        ],
+        [],
+    ),
+    (
+        "switch_host1x_mlock_probe_test",
+        [
+            "//drivers/TegraHost1x:SwitchHost1xMlockProbe.h",
+            "//drivers/TegraHost1x:TegraHost1x.h",
+        ],
+        [],
+    ),
+    (
+        "switch_host1x_stages_test",
+        [
+            "//drivers/TegraGM20B:SwitchGpuBacking.h",
+            "//drivers/TegraGM20B:SwitchGpuBridge.h",
+            "//drivers/TegraHost1x:SwitchHost1xFence.h",
+            "//drivers/TegraHost1x:SwitchHost1xStages.h",
+            "//drivers/TegraHost1x:TegraHost1x.h",
+        ],
+        [
+            "//drivers/TegraHost1x:SwitchHost1xSemantics.h",
+            "//drivers/TegraHost1x:SwitchHost1xStages.h",
+        ],
+    ),
+]]
+
+host_test(
+    name = "switch_host1x_release_shape_test",
+    srcs = [
+        "switch_host1x_release_shape_test.cpp",
+        "//drivers/TegraHost1x:TegraHost1x.h",
+    ],
+    # apple_support's host compiles add -DDEBUG outside --config=release.
+    copts = [
+        "-UDEBUG",
+        "-UDEVELOPMENT",
+    ],
+)
+
 host_test(
     name = "switch_host1x_errors_test",
     srcs = [
@@ -22,45 +190,30 @@ host_test(
         "DEVELOPMENT=1",
         "SWITCH_MMIO_HOST_MODEL=1",
     ],
-    deps = [":fence_kernel"],
+    deps = [
+        ":fence_kernel",
+        "//kits/SwitchEngineIO/test:gpu_noop_stubs",
+    ],
 )
 
-# An illegal opcode on VIC's channel, from host1x's general interrupt to VIC's own cancellation: the real host1x and
-# VIC's real queue, each in its own translation unit, on one set of kernel stand-ins.
 host_test(
     name = "switch_host1x_vic_failure_test",
     srcs = [
         "switch_host1x_vic_failure.h",
         "switch_host1x_vic_failure_host1x.cpp",
         "switch_host1x_vic_failure_test.cpp",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
         "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xChannels.h",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
         "//drivers/TegraHost1x:SwitchHost1xDependencies.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrorProbe.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrors.h",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
         "//drivers/TegraHost1x:SwitchHost1xFenceList.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-        "//drivers/TegraHost1x:SwitchHost1xIntr.h",
         "//drivers/TegraHost1x:SwitchHost1xResults.cpp",
         "//drivers/TegraHost1x:SwitchHost1xResults.h",
         "//drivers/TegraHost1x:SwitchHost1xStages.h",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
         "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:SwitchVICDependencies.h",
         "//drivers/TegraVIC:SwitchVICEvents.h",
         "//drivers/TegraVIC:SwitchVICJobs.h",
         "//drivers/TegraVIC:SwitchVICQueue.h",
+        "//kits/SwitchEngineIO:SwitchEngineCancel.h",
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
         "//drivers/TegraVIC:SwitchVICSemantics.h",
         "//drivers/TegraVIC:TegraVIC.h",
         "//drivers/TegraVIC:TegraVICColor.h",
@@ -68,82 +221,18 @@ host_test(
         "//drivers/TegraVIC:TegraVICEngine.h",
         "//drivers/TegraVIC:TegraVICFormats.h",
         "//drivers/TegraVIC:TegraVICRequest.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchIdle:switch_idle.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
+    ] + HOST1X_CORE_HDRS,
+    additional_compiler_inputs = HOST1X_SUBMIT_INPUTS + [
         "//drivers/TegraHost1x:SwitchHost1xErrors.cpp",
         "//drivers/TegraHost1x:SwitchHost1xFence.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
         "//drivers/TegraVIC:SwitchVICJobs.cpp",
         "//drivers/TegraVIC:TegraVICCancel.cpp",
     ],
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
-    deps = [":vic_failure_kernel"],
-)
-
-host_shims(
-    name = "vic_failure_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOFilterInterruptEventSource.h",
-        "IOKit/IOInterruptEventSource.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOWorkLoop.h",
-        "kern/clock.h",
-        "kern/sched_prim.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-        "os/log.h",
+    deps = [
+        ":vic_failure_kernel",
+        "//kits/SwitchEngineIO/test:gpu_noop_stubs",
     ],
-    stubs = "switch_host1x_fence_stubs.h",
-)
-
-host_test(
-    name = "switch_host1x_syncpt_pool_test",
-    srcs = [
-        "switch_host1x_syncpt_pool_test.cpp",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-    ],
-)
-
-host_test(
-    name = "switch_host1x_smmu_source_test",
-    srcs = ["switch_host1x_smmu_source_test.cpp"],
-    data = ["//drivers/TegraHost1x:SwitchHost1xSmmu.cpp"],
-)
-
-host_test(
-    name = "switch_host1x_release_test",
-    srcs = [
-        "switch_host1x_release_test.cpp",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-    ],
-)
-
-host_test(
-    name = "switch_host1x_cpu_increment_test",
-    srcs = [
-        "switch_host1x_cpu_increment_test.cpp",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
-    ],
-)
-
-host_shims(
-    name = "results_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_host1x_results_stubs.h",
 )
 
 host_library(
@@ -178,343 +267,61 @@ host_test(
     ],
 )
 
-host_shims(
-    name = "submit_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOFilterInterruptEventSource.h",
-        "IOKit/IOInterruptEventSource.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOWorkLoop.h",
-        "kern/clock.h",
-        "kern/thread.h",
-        "os/log.h",
-    ],
-    stubs = "switch_host1x_submit_stubs.h",
-)
-
-host_test(
-    name = "switch_host1x_arena_test",
-    srcs = [
-        "switch_host1x_arena_test.cpp",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-    ],
-)
-
-# TegraHost1x.cpp and SwitchHost1xChannels.cpp with a memory register file: GATHERs of the arena words engines wrote,
-# room given back by fences, and every engine's doorbell preceded by EMC demand.
-host_test(
-    name = "switch_host1x_submit_test",
+[host_test(
+    name = name,
     srcs = [
         "switch_host1x_submit_harness.h",
+        src,
+    ] + HOST1X_CORE_HDRS,
+    additional_compiler_inputs = HOST1X_SUBMIT_INPUTS,
+    data = data,
+    defines = defines,
+    tsan = tsan,
+    deps = [":submit_kernel"],
+) for name, src, data, defines, tsan in [
+    ("switch_host1x_submit_test", "switch_host1x_submit_test.cpp", HOST1X_ENGINE_DATA, [], False),
+    (
+        "switch_host1x_submit_debug_test",
         "switch_host1x_submit_test.cpp",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xChannels.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrorProbe.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrors.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xIntr.h",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchIdle:switch_idle.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
-    ],
-    data = [
-        "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
-        "//drivers/TegraNVDEC:TegraNVDEC.cpp",
-        "//drivers/TegraNVENC:TegraNVENC.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPG.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGFlight.cpp",
-        "//drivers/TegraVIC:SwitchVICJobs.cpp",
-        "//drivers/TegraVIC:TegraVIC.cpp",
-    ],
-    deps = [":submit_kernel"],
-)
-
-# The same with DEVELOPMENT: the channels' tick and stall counters and the stats line that reads them.
-host_test(
-    name = "switch_host1x_submit_debug_test",
-    srcs = [
-        "switch_host1x_submit_harness.h",
-        "switch_host1x_submit_test.cpp",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xChannels.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrors.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xIntr.h",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchIdle:switch_idle.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
-    ],
-    data = [
-        "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
-        "//drivers/TegraNVDEC:TegraNVDEC.cpp",
-        "//drivers/TegraNVENC:TegraNVENC.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPG.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGFlight.cpp",
-        "//drivers/TegraVIC:SwitchVICJobs.cpp",
-        "//drivers/TegraVIC:TegraVIC.cpp",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_IO=1",
-    ],
-    deps = [":submit_kernel"],
-)
-
-# The display stream's publication raced against a jobless bridge's failed release on two threads (real locks), plain
-# and under ThreadSanitizer.
-host_test(
-    name = "switch_host1x_publish_race_test",
-    srcs = [
-        "switch_host1x_submit_harness.h",
-        "switch_host1x_publish_race_test.cpp",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xChannels.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrors.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xIntr.h",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchIdle:switch_idle.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
-    ],
-    deps = [":submit_kernel"],
-)
-
-host_test(
-    name = "switch_host1x_publish_race_tsan_test",
-    srcs = [
-        "switch_host1x_submit_harness.h",
-        "switch_host1x_publish_race_test.cpp",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xChannels.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrors.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xIntr.h",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchIdle:switch_idle.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":submit_kernel"],
-)
-
-host_test(
-    name = "switch_host1x_release_shape_test",
-    srcs = [
-        "switch_host1x_release_shape_test.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-    ],
-    # apple_support's host compiles add -DDEBUG outside --config=release.
-    copts = [
-        "-UDEBUG",
-        "-UDEVELOPMENT",
-    ],
-)
-
-# The same harness built as a debug kernel (DEVELOPMENT=1): VIC's probe channels made at the module lock probe's first
-# ask, and the probes' one shared set of syncpoints.
-host_test(
-    name = "switch_host1x_probe_resources_test",
-    srcs = [
-        "switch_host1x_submit_harness.h",
+        HOST1X_ENGINE_DATA,
+        [
+            "DEVELOPMENT=1",
+            "SWITCH_STATS_IO=1",
+        ],
+        False,
+    ),
+    ("switch_host1x_publish_race_test", "switch_host1x_publish_race_test.cpp", [], [], True),
+    (
+        "switch_host1x_probe_resources_test",
         "switch_host1x_probe_resources_test.cpp",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xChannels.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrors.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xIntr.h",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchIdle:switch_idle.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
-    ],
-    data = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
-        "//drivers/TegraHost1x:SwitchHost1xMlockProbe.cpp",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_IO=1",
-    ],
-    deps = [":submit_kernel"],
-)
+        [
+            "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
+            "//drivers/TegraHost1x:SwitchHost1xMlockProbe.cpp",
+        ],
+        [
+            "DEVELOPMENT=1",
+            "SWITCH_STATS_IO=1",
+        ],
+        False,
+    ),
+]]
 
-host_test(
-    name = "switch_host1x_fence_list_test",
-    srcs = [
-        "switch_host1x_fence_list_test.cpp",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xFenceList.h",
-    ],
-)
-
-host_shims(
-    name = "fence_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOFilterInterruptEventSource.h",
-        "IOKit/IOInterruptEventSource.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOWorkLoop.h",
-        "kern/clock.h",
-        "kern/sched_prim.h",
-        "kern/thread_call.h",
-        "os/log.h",
-    ],
-    stubs = "switch_host1x_fence_stubs.h",
-)
-
-# TegraHost1x.cpp, SwitchHost1xChannels.cpp and SwitchHost1xFence.cpp with a memory register file: waits, the
-# work-loop hand-off, bounds, SC7, and a submitter sleeping for arena room until a job's fence interrupt.
 host_test(
     name = "switch_host1x_fence_test",
     srcs = [
         "switch_host1x_fence_test.cpp",
-        "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraHost1x:SwitchHost1xArena.h",
-        "//drivers/TegraHost1x:SwitchHost1xChannels.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplayChannel.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrorProbe.h",
-        "//drivers/TegraHost1x:SwitchHost1xErrors.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraHost1x:SwitchHost1xGatherStats.h",
-        "//drivers/TegraHost1x:SwitchHost1xCpuIncrement.h",
-        "//drivers/TegraHost1x:SwitchHost1xFailureRelease.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
         "//drivers/TegraHost1x:SwitchHost1xFenceList.h",
-        "//drivers/TegraHost1x:SwitchHost1xIntr.h",
-        "//drivers/TegraHost1x:SwitchHost1xSyncptPool.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchIdle:switch_idle.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-        "//kits/SwitchTime:SwitchTime.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraHost1x:SwitchHost1xChannels.cpp",
+    ] + HOST1X_CORE_HDRS,
+    additional_compiler_inputs = HOST1X_SUBMIT_INPUTS + [
         "//drivers/TegraHost1x:SwitchHost1xErrors.cpp",
         "//drivers/TegraHost1x:SwitchHost1xFence.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
     ],
-    deps = [":fence_kernel"],
+    deps = [
+        ":fence_kernel",
+        "//kits/SwitchEngineIO/test:gpu_noop_stubs",
+    ],
 )
 
-host_shims(
-    name = "token_fence_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_host1x_token_fence_stubs.h",
-)
-
-# The display's syncpoint-armed flip: VIC and NVDEC producers, joined, delivered by the fences' callbacks.
 host_test(
     name = "switch_host1x_token_fence_test",
     srcs = [
@@ -527,13 +334,4 @@ host_test(
     ],
     additional_compiler_inputs = ["//drivers/TegraHost1x:SwitchHost1xTokenFence.cpp"],
     deps = [":token_fence_kernel"],
-)
-
-host_test(
-    name = "switch_host1x_mlock_probe_test",
-    srcs = [
-        "switch_host1x_mlock_probe_test.cpp",
-        "//drivers/TegraHost1x:SwitchHost1xMlockProbe.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-    ],
 )

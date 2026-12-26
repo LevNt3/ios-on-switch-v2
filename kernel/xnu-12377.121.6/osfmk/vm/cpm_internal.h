@@ -54,4 +54,10 @@
 extern kern_return_t
 cpm_allocate(vm_size_t size, vm_page_t *list, ppnum_t max_pnum, ppnum_t pnum_mask, boolean_t wire, int flags);
 
+extern kern_return_t
+switch_cpm_allocate_free(vm_size_t size, vm_page_t *list, ppnum_t max_pnum, ppnum_t pnum_mask, boolean_t wire, int flags);
+
+extern kern_return_t
+switch_cpm_allocate_free_runs(vm_size_t size, vm_size_t run, vm_page_t *list, int flags);
+
 #endif  /* _VM_CPM_H_ */

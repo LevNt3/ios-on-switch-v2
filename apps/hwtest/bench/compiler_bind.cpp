@@ -45,6 +45,10 @@ struct DeviceHarness {
                      descriptor[2]);
                 break;
             case 1:
+                if (entry.kind != EntryTexture || !descriptor[0])
+                    return false;
+                handles.combined(descriptor[0]);
+                break;
             case 2:
                 if (entry.kind != EntryTexture || !descriptor[0])
                     return false;

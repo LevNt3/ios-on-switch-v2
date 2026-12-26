@@ -128,10 +128,7 @@ def store(value: float, fmt: str, lane: int, model: str) -> int:
     return texels.unorm(value, texels.UNORM_BITS[fmt][lane], model)
 
 
-def stored(texel: bytes, fmt: str) -> tuple[int, ...]:
-    if fmt == 'rgba16float':
-        return struct.unpack('<4H', texel)
-    return texels.codes(texel, fmt)
+stored = texels.stored
 
 
 def models(fmt: str) -> tuple[str, ...]:

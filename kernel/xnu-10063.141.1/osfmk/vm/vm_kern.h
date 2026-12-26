@@ -709,6 +709,14 @@ kmem_alloc_contig(
 	return kmr.kmr_return;
 }
 
+extern kern_return_t switch_kmem_alloc_runs(
+	vm_map_t                map,
+	vm_offset_t            *addrp,
+	vm_size_t               size,
+	vm_size_t               run,
+	kma_flags_t             flags,
+	vm_tag_t                tag);
+
 
 /*!
  * @typedef kms_flags_t

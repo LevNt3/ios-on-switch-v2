@@ -46,11 +46,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 struct Opened {
     id<MTLDevice> device;
     id<MTLLibrary> library;
@@ -552,6 +547,60 @@ TEST(GM20BFacadeCreation, AnInProcessCoreAnimationMissLogsOncePerLabel)
                                    }];
         ASSERT_EQ(dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))), 0);
         EXPECT_EQ(gm20b::gInProcessCaLogged.load(std::memory_order_relaxed), 3u);
+    });
+}
+
+TEST(GM20BFacadeCreation, FailOnBinaryArchiveMissIgnoresUndeclaredConstantsForNonQuartzCore)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        const std::string archivePath = dir() + "/cmi_archive.metallib";
+        const uint8_t header[8] = {'M', 'T', 'L', 'B', 1, 0, 2, 0};
+        std::ofstream(archivePath, std::ios::binary).write(reinterpret_cast<const char *>(header), sizeof header);
+
+        const std::string declaredCompute = gm20b::computeArchiveKey("kernelNccMatch", "", 0, false);
+        const std::string section =
+            packArchivesSection(archivePath, {gm20b::Pack::fnv(declaredCompute.data(), declaredCompute.size())});
+        kernel_model::model.compilerFlags = kServing;
+        kernel_model::model.compileResults = {TegraGM20BCompileUnavailable};
+        id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "", {}, {}, section));
+        ASSERT_TRUE(device != nil);
+        const std::string cache = dir() + "/cache";
+        mkdir(cache.c_str(), 0700);
+        metal_complete_states(cache.c_str(), nullptr);
+
+        const std::string libBytes =
+            made_metallib::thin({"kernelNccMatch"}, {2}, {made_metallib::wrappedBitcode(0x41)});
+        const std::string libPath = dir() + "/default.metallib";
+        std::ofstream(libPath, std::ios::binary).write(libBytes.data(), std::streamsize(libBytes.size()));
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(libPath.c_str())] error:&error];
+        ASSERT_TRUE(library != nil) << text(error);
+
+        MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+        ad.url = [NSURL fileURLWithPath:@(archivePath.c_str())];
+        id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:ad error:&error];
+        ASSERT_TRUE(archive != nil) << text(error);
+
+        MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+        bool v0 = true, v1 = false;
+        [values setConstantValue:&v0 type:MTLDataTypeBool atIndex:0];
+        [values setConstantValue:&v1 type:MTLDataTypeBool atIndex:1];
+        id<MTLFunction> fn = [library newFunctionWithName:@"kernelNccMatch" constantValues:values error:&error];
+        ASSERT_TRUE(fn != nil) << text(error);
+        EXPECT_EQ(((SwitchMetalFunction *)fn)->_constants, "#0:53:01 #1:53:00");
+
+        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+        cd.computeFunction = fn;
+        cd.binaryArchives = @[ archive ];
+        error = nil;
+        id<MTLComputePipelineState> state =
+            [device newComputePipelineStateWithDescriptor:cd
+                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                               reflection:nil
+                                                    error:&error];
+        EXPECT_EQ(state, nil);
+        ASSERT_TRUE(error != nil);
+        EXPECT_NE(error.code, 3) << text(error);
     });
 }
 

@@ -315,7 +315,27 @@ inline bool &failZeroAllocation()
 	return fail;
 }
 
-#define IONewZero(type, count) (failZeroAllocation() ? nullptr : new type[(count)]{})
+// Objects of each type IONew or IONewZero made that IODelete has not freed yet.
+template <typename T> inline std::atomic<long> &ioLive()
+{
+	static std::atomic<long> live;
+	return live;
+}
+
+template <typename T> inline T *ioMade(T *made)
+{
+	if (made)
+		++ioLive<T>();
+	return made;
+}
+
+template <typename T> inline void ioFreed(bool freed)
+{
+	if (freed)
+		--ioLive<T>();
+}
+
+#define IONewZero(type, count) (failZeroAllocation() ? nullptr : ioMade<type>(new type[(count)]{}))
 
 inline bool &failAllocation()
 {
@@ -323,8 +343,8 @@ inline bool &failAllocation()
 	return fail;
 }
 
-#define IONew(type, count) (failAllocation() ? nullptr : new type[(count)])
-#define IODelete(ptr, type, count) (delete[] (ptr))
+#define IONew(type, count) (failAllocation() ? nullptr : ioMade<type>(new type[(count)]))
+#define IODelete(ptr, type, count) (ioFreed<type>((ptr) != nullptr), delete[] (ptr))
 
 inline void bzero(void *p, size_t n)
 {

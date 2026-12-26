@@ -22,13 +22,15 @@ public:
     void stop(IOService *provider) override;
     void free() override;
     bool begin(SwitchDisplayPort *transport, IOWorkLoop *workLoop);
+    void clearTransport();
     bool publish(const struct switch_dp_mode_list &modes, const uint8_t *edid, unsigned bytes);
     void linkUp(const struct switch_dp_mode &mode, TegraDisplayB *controller);
     void linkDown();
+    void quiesceFence();
     void modeFailed();
     void detach();
     bool frameEnd(uint64_t stamp = 0, uint64_t continuous = 0);
-    void gpuComplete(int status);
+    void gpuComplete(int status, bool fromExternal = false);
 
     bool requested() const
     {
@@ -61,7 +63,7 @@ public:
 
     bool areTimingsEnabled() const override
     {
-        return dcb != nullptr;
+        return __atomic_load_n(&dcb, __ATOMIC_ACQUIRE) != nullptr;
     }
 
     IOReturn collectCompletionReports(uint32_t, void *, uint32_t *count, uint32_t) override;
@@ -158,11 +160,14 @@ private:
     } layerRecords[kLayers] = {};
 
     SwitchDisplayPort *transport = nullptr;
+    IOService *platformNub = nullptr;
     IOWorkLoop *loop = nullptr;
     IOLock *colorLock = nullptr;
-    IOInterruptEventSource *completion = nullptr, *readySource = nullptr;
+    IOLock *callbackLock = nullptr;
+    IOInterruptEventSource *completion = nullptr, *readySource = nullptr, *powerSource = nullptr;
     thread_call_t fenceCall = nullptr;
-    bool fenceStopping = false;
+    uint32_t pendingPowerState = 0, externalFences = 0, staleExternalFences = 0;
+    bool fenceStopping = false, fenceQuiescing = false, completionPending = false;
     switch_gpu_ready_watch *ready = nullptr;
     TegraDisplayB *dcb = nullptr;
     switch_dma_buffer tables = {};
@@ -173,7 +178,7 @@ private:
     // The fence thread's work, fixed on the work loop before it is signalled: the next frame's slots, whether VIC converts
     // into some of them first, and the producers a GPU fence waits for.
     switch_gpu_backing_token fenceTokens[kFenceTokens] = {};
-    uint32_t fenceCount = 0, unshownErrors = 0;
+    uint32_t fenceCount = 0, unshownErrors = 0, refreshSeq = 0;
     int fenceSlots[kWindows] = {-1, -1, -1};
     bool fenceConverts = false;
     int front[kWindows] = {-1, -1, -1}, drawing[kWindows] = {-1, -1, -1};
@@ -189,13 +194,19 @@ private:
 #if DEVELOPMENT || DEBUG
     uint32_t diagValidateRejects = 0;
     uint32_t diagScanoutFailures = 0;
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
     uint32_t diagShapeLogs = 0;
     uint64_t diagShape = 0;
     void noteShape(uint32_t updated, const native_planes::Layer layers[], const bool present[],
                    const switch_external::Plan &plan, const int slotOf[]);
 #endif
+#endif
     void noteUnshown(unsigned layer, int why);
     static void completionFired(OSObject *owner, IOInterruptEventSource *, int);
+    static void powerFired(OSObject *owner, IOInterruptEventSource *, int);
+    bool fenceCancelled() const;
+    bool beginExternalFence();
+    void cancelExternalFence();
     void fenceWork();
     void failFence(int result);
     static native_planes::Layer layerOf(const uint8_t *request, unsigned layer, OSObject *surface);
@@ -206,13 +217,20 @@ private:
     bool lookupValidatedLayers(const OriginalLegacySwapRequest *request, uint32_t id, uint32_t updated,
                                OSObject *surfaces[], native_planes::Layer layers[]) const;
     void releaseEventSources();
+    void detachSmmu();
+    void setConnected(bool value);
+    bool isConnected() const;
+    void publishRefresh(uint64_t period, uint64_t ticks);
+    void readRefresh(uint64_t &period, uint64_t &ticks) const;
     void publishActiveGeometry();
     void drainSwapQueue();
     void clearLayerState();
     bool applyLayout(Slot &slot, uint64_t firstPage, uint64_t bytes);
     bool mapDomain();
     void cleanDomain();
-    void releaseSlot(unsigned slot);
+    void cleanDomainFresh();
+    void cleanDomainGranules();
+    void releaseSlot(unsigned slot, bool publish = true);
     void releaseRead(unsigned slot);
     bool slotShown(int slot) const;
     int prepareSlot(OSObject *surface, uint32_t building);
@@ -235,6 +253,7 @@ private:
     void requestFrame();
     void retryWhenReady();
     static int readyQuery(void *);
+    static void readyComplete(void *, int);
     static void readyFired(OSObject *, IOInterruptEventSource *, int);
     bool publishModes(OSString *uuid);
     void publishScanoutLimits();

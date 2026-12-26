@@ -4137,7 +4137,7 @@ pmap_cpu_data_array_init(void)
 			pt_entry_t *ptep = pmap_pte(kernel_pmap, cur_va);
 			assert(*ptep == ARM_PTE_EMPTY);
 
-			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
+			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(SH_INNER_MEMORY) |
 			    ARM_PTE_TYPE | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | xprr_perm_to_pte(XPRR_PPL_RW_PERM);
 
 #if __ARM_KERNEL_PROTECT__
@@ -4228,7 +4228,7 @@ pmap_cpu_data_array_init(void)
 			pt_entry_t *ptep = pmap_pte(kernel_pmap, cur_va);
 			assert(*ptep == ARM_PTE_EMPTY);
 
-			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) |
+			pt_entry_t template = pa_to_pte(avail_start) | ARM_PTE_AF | ARM_PTE_SH(SH_INNER_MEMORY) |
 			    ARM_PTE_TYPE | ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DEFAULT) | xprr_perm_to_pte(XPRR_PPL_RW_PERM);
 
 #if __ARM_KERNEL_PROTECT__

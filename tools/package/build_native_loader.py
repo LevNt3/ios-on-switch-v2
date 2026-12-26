@@ -34,7 +34,6 @@ import os
 import shutil
 import struct
 import subprocess
-import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
@@ -71,35 +70,51 @@ from loader_abi import (
     staged_bl33_bytes,
 )
 from native_oled_adt import root_matching
-from native_xnu_layout import LayoutRequest, build_layout, parse_adt, validate_data_seed, validate_trustcache
+from native_xnu_layout import LayoutRequest, compose_layout, parse_adt, validate_data_seed, validate_trustcache
 
 
-def pack_window(payload: bytes) -> tuple[list[tuple[int, int]], bytes]:
-    """Return the payload's nonzero extents as (offset, bytes) and their bytes back to back.
-
-    Checked by expanding them again.
-    """
-    zero, runs, offset = bytes(PACK_PAGE), [], 0
-    while offset < len(payload):
-        if payload[offset : offset + PACK_PAGE] == zero[: len(payload) - offset]:
-            offset += PACK_PAGE
+def window_runs(payload: bytes | bytearray) -> list[tuple[int, int]]:
+    """Return the payload's nonzero extents as (offset, bytes), verifying every gap is zero."""
+    mv = memoryview(payload)
+    total = len(mv)
+    zero, runs, offset = memoryview(bytes(PACK_PAGE)), [], 0
+    while offset < total:
+        end_page = min(offset + PACK_PAGE, total)
+        if mv[offset:end_page] == zero[: end_page - offset]:
+            offset = end_page
             continue
         start = offset
-        while offset < len(payload) and payload[offset : offset + PACK_PAGE] != zero[: len(payload) - offset]:
-            offset += PACK_PAGE
-        end = min(offset, len(payload))
+        while offset < total:
+            end_page = min(offset + PACK_PAGE, total)
+            if mv[offset:end_page] == zero[: end_page - offset]:
+                break
+            offset = end_page
+        end = min(offset, total)
         if runs and start - (runs[-1][0] + runs[-1][1]) < PACK_MIN_GAP:
             runs[-1] = (runs[-1][0], end - runs[-1][0])
         else:
             runs.append((start, end - start))
-    packed = b''.join(payload[start : start + size] for start, size in runs)
-    expanded, at = bytearray(len(payload)), 0
+    cursor = 0
     for start, size in runs:
-        expanded[start : start + size] = packed[at : at + size]
-        at += size
-    if expanded != payload:
-        raise ValueError('packed kernel window does not expand to the layout image')
-    return runs, packed
+        if start < cursor or size <= 0 or start + size > total:
+            raise ValueError('packed kernel window does not expand to the layout image')
+        for pos in range(cursor, start, PACK_PAGE):
+            chunk = min(PACK_PAGE, start - pos)
+            if mv[pos : pos + chunk] != zero[:chunk]:
+                raise ValueError('packed kernel window does not expand to the layout image')
+        cursor = start + size
+    for pos in range(cursor, total, PACK_PAGE):
+        chunk = min(PACK_PAGE, total - pos)
+        if mv[pos : pos + chunk] != zero[:chunk]:
+            raise ValueError('packed kernel window does not expand to the layout image')
+    return runs
+
+
+def pack_window(payload: bytes) -> tuple[list[tuple[int, int]], bytes]:
+    """Return the payload's nonzero extents as (offset, bytes) and their bytes back to back."""
+    runs = window_runs(payload)
+    mv = memoryview(payload)
+    return runs, b''.join(mv[start : start + size] for start, size in runs)
 
 
 def lz4_frame_blocks(frame: bytes, length: int) -> list[tuple[int, bool, bytes]]:
@@ -649,47 +664,51 @@ def with_boot_manifest_hash(adt: bytes, digest: bytes) -> bytes:
 def layout(args: argparse.Namespace) -> None:
     """Lay out and check the window, then write its blocks, each in its shard's directory (shard_of)."""
     command_line = args.boot_args.read_text().rstrip('\n')
-    with tempfile.TemporaryDirectory() as temporary:
-        scratch = Path(temporary)
-        # The layout refuses symlinked inputs, and Bazel's sandbox stages every input as one: regular copies.
-        inputs = {}
-        for name in ('kernel', 'adt', 'trustcache', 'data_seed'):
-            inputs[name] = scratch / name
-            shutil.copyfile(getattr(args, name), inputs[name])
-        manifest_hash = None
-        if args.boot_manifest_hash:
-            manifest_hash = hashlib.sha384(inputs['kernel'].read_bytes() + inputs['trustcache'].read_bytes()).digest()
-            inputs['adt'].write_bytes(with_boot_manifest_hash(inputs['adt'].read_bytes(), manifest_hash))
-        m = build_layout(
-            inputs['kernel'],
-            inputs['adt'],
-            scratch / 'layout',
-            LayoutRequest(
-                physical_base=WINDOW_BASE,
-                window_size=WINDOW_SIZE,
-                reserved_ranges=[{'name': n, 'start': s, 'size': z} for n, s, z in NATIVE_FULL_RAM_EXCLUSIONS],
-                command_line=command_line,
-                trustcache_path=inputs['trustcache'],
-                data_seed_path=inputs['data_seed'],
-                video=VIDEO,
-                full_ram=True,
-            ),
-        )
-        payload = (scratch / 'layout/kernel-window.bin').read_bytes()
-        constants = window_checks(
-            m,
-            payload,
-            inputs['adt'].read_bytes(),
-            KindPins(args.kind, args.virt_base, args.root_volume_uuid),
-            manifest_hash,
-        )
-    runs, _ = pack_window(payload)
+    kernel_bytes = args.kernel.read_bytes()
+    adt_bytes = args.adt.read_bytes()
+    trustcache_bytes = args.trustcache.read_bytes()
+    data_seed_bytes = args.data_seed.read_bytes()
+    manifest_hash = None
+    if args.boot_manifest_hash:
+        digest = hashlib.sha384()
+        digest.update(kernel_bytes)
+        digest.update(trustcache_bytes)
+        manifest_hash = digest.digest()
+        adt_bytes = with_boot_manifest_hash(adt_bytes, manifest_hash)
+    m, payload = compose_layout(
+        args.kernel,
+        kernel_bytes,
+        args.adt,
+        adt_bytes,
+        LayoutRequest(
+            physical_base=WINDOW_BASE,
+            window_size=WINDOW_SIZE,
+            reserved_ranges=[{'name': n, 'start': s, 'size': z} for n, s, z in NATIVE_FULL_RAM_EXCLUSIONS],
+            command_line=command_line,
+            video=VIDEO,
+            full_ram=True,
+        ),
+        sidecar_bytes={
+            'TrustCache': (args.trustcache, trustcache_bytes),
+            'NativeDataSeed': (args.data_seed, data_seed_bytes),
+        },
+    )
+    constants = window_checks(
+        m,
+        payload,
+        adt_bytes,
+        KindPins(args.kind, args.virt_base, args.root_volume_uuid),
+        manifest_hash,
+    )
+    runs = window_runs(payload)
     blocks = lz4_blocks(runs)
     shards = sorted(p.name for p in args.blocks.iterdir())
     if shards != sorted(shard_of(i * WINDOW_SHARD_BYTES) for i in range(WINDOW_SHARDS)):
         raise SystemExit(f'{args.blocks}: not the {WINDOW_SHARDS} shard directories (boot/defs.bzl _WINDOW_SHARDS)')
+    mv = memoryview(payload)
     for at, length in blocks:
-        (args.blocks / shard_of(at) / block_name(at)).write_bytes(payload[at : at + length])
+        with (args.blocks / shard_of(at) / block_name(at)).open('wb') as out:
+            out.write(mv[at : at + length])
     # image: what the loader's decode must give (boot:window_decode_test decodes the staged window against it).
     image = {'bytes': len(payload), 'sha256': m['image']['sha256']}  # window_checks: the payload's
     args.plan.write_text(

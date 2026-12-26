@@ -7,6 +7,7 @@
 
 struct TegraSMMUSpace {
     static constexpr uint64_t kGranule = 64ULL * 1024;
+    static constexpr uint64_t kSection = 4ULL << 20;
     uint64_t base = 0;
     uint32_t granules = 0, free = 0, cursor = 0;
     uint32_t *used = nullptr;
@@ -60,16 +61,55 @@ struct TegraSMMUSpace {
         }
     }
 
-    // The lowest free run of `bytes` (rounded up to granules) leaving at least `reserveBytes` free; 0 when none.
-    uint64_t alloc(uint64_t bytes, uint64_t reserveBytes = 0)
+    // The lowest free run of `bytes` (rounded up to granules), aligned to `align` (a power-of-two multiple of
+    // kGranule), leaving at least `reserveBytes` free; 0 when none.
+    uint64_t alloc(uint64_t bytes, uint64_t reserveBytes = 0, uint64_t align = kGranule)
     {
-        if (!used || !bytes)
+        if (!used || !bytes || align < kGranule || align > (1ULL << 31) || (align & (align - 1)) != 0)
             return 0;
         const uint64_t rounded = round(bytes);
         const uint64_t avail = bytesFree();
         if (rounded < bytes || avail < rounded || avail - rounded < reserveBytes)
             return 0;
         const uint32_t count = static_cast<uint32_t>(rounded / kGranule);
+        const uint32_t alignGranules = static_cast<uint32_t>(align / kGranule);
+        if (alignGranules > 1) {
+            const uint32_t baseOffset = static_cast<uint32_t>((base / kGranule) & (alignGranules - 1));
+            const auto alignUp = [alignGranules, baseOffset](uint32_t idx) -> uint32_t {
+                const uint32_t rem = (idx + baseOffset) & (alignGranules - 1);
+                return rem ? idx + (alignGranules - rem) : idx;
+            };
+            for (uint32_t candidate = alignUp(cursor); candidate <= granules && count <= granules - candidate;) {
+                uint32_t run = 0;
+                while (run < count) {
+                    const uint32_t pos = candidate + run;
+                    const uint32_t wordIdx = pos >> 5;
+                    const uint32_t bit = pos & 31u;
+                    const uint32_t w = used[wordIdx];
+                    if (!bit && w == 0u) {
+                        const uint32_t take = count - run < 32u ? count - run : 32u;
+                        run += take;
+                        continue;
+                    }
+                    const uint32_t takenAbove = w >> bit;
+                    if (takenAbove & 1u)
+                        break;
+                    const uint32_t freeRun =
+                        takenAbove ? static_cast<uint32_t>(__builtin_ctz(takenAbove)) : (32u - bit);
+                    const uint32_t take = count - run < freeRun ? count - run : freeRun;
+                    run += take;
+                }
+                if (run == count) {
+                    mark(candidate, count, true);
+                    free -= count;
+                    if (candidate == cursor)
+                        cursor = candidate + count;
+                    return base + static_cast<uint64_t>(candidate) * kGranule;
+                }
+                candidate = alignUp(candidate + run + 1);
+            }
+            return 0;
+        }
         uint32_t run = 0;
         uint32_t first = 0;
         uint32_t lowestFree = granules;

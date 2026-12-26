@@ -225,12 +225,6 @@ TEST(HostWrittenVolatileWc, BufferTextureViewTexelBufferAndHeapPropagateGpuVolat
     gm20b::Device dev;
     std::string err;
     ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
-    {
-        gm20b::CommandBuffer *cb = dev.begin();
-        ASSERT_NE(cb, nullptr);
-        uint32_t seqno = 0;
-        ASSERT_TRUE(cb->commit(seqno));
-    }
     gm20b::Buffer shared, privBuf;
     gm20b::Texture bufTex, bufTexView, texelBuf, privTex;
     ASSERT_TRUE(dev.createBuffer(4096, shared, true, true, true));
@@ -239,6 +233,13 @@ TEST(HostWrittenVolatileWc, BufferTextureViewTexelBufferAndHeapPropagateGpuVolat
     ASSERT_TRUE(dev.createBufferTexture(shared, 0, kSide, kSide, kSide * 4, kBgra8, bufTex));
     ASSERT_TRUE(dev.createView(bufTex, kBgra8, bufTexView));
     ASSERT_TRUE(dev.createTexelBuffer(shared, 0, 64, kBgra8, texelBuf));
+    // Drain the cached TIC creation invalidation before checking volatile reads alone.
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    }
 
     EXPECT_TRUE(bufTex.storageRange().gpuVolatile);
     EXPECT_TRUE(bufTexView.storageRange().gpuVolatile);
@@ -643,6 +644,110 @@ TEST(HostWrittenVolatileWc, CachedHostBufferOnlyInvalidatesL2WhenCpuDirty)
     EXPECT_FALSE(copyOnce()) << "subsequent steady read skips L2 invalidate again";
 
     dev.destroyBuffer(shared);
+    dev.destroyBuffer(dst);
+}
+
+TEST(HostWrittenVolatileWc, DirtyGenTracksNoCopyBuffersTexturesAndSharedHeaps)
+{
+    kernel_model::model = {};
+    kernel_model::model.coherentFromPool = false;
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    }
+
+    gm20b::Buffer dst;
+    gm20b::Texture privTex;
+    ASSERT_TRUE(dev.createBuffer(4096, dst, false, false, false));
+    ASSERT_TRUE(dev.createTexture(kSide, kSide, kBgra8, privTex, false));
+
+    alignas(4096) uint8_t pages[4096] = {};
+    gm20b::Buffer noCopy;
+    bool tiled = false;
+    ASSERT_TRUE(dev.createBufferNoCopy(pages, sizeof pages, noCopy, tiled));
+    ASSERT_FALSE(tiled);
+    auto copyBuf = [&](const gm20b::Buffer &src) -> bool {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        cb->internalCompletion();
+        gm20b::BlitEncoder *e = cb->blit();
+        EXPECT_NE(e, nullptr);
+        cb->use(src, false);
+        cb->use(dst, true);
+        e->copyBytes(src.va, dst.va, 256);
+        e->end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        return !kernel_model::model.jobs.empty() && kernel_model::model.jobs.back().hostWritten;
+    };
+    EXPECT_TRUE(copyBuf(noCopy));
+    EXPECT_FALSE(copyBuf(noCopy));
+    noCopy.markCpuDirty();
+    EXPECT_TRUE(copyBuf(noCopy));
+    EXPECT_FALSE(copyBuf(noCopy));
+
+    gm20b::Buffer backing;
+    gm20b::Texture bufTex;
+    ASSERT_TRUE(dev.createBuffer(4096, backing, false, true, false));
+    ASSERT_TRUE(dev.createBufferTexture(backing, 0, kSide, kSide, kSide * 4, kBgra8, bufTex));
+    auto copyTex = [&](const gm20b::Texture &src) -> bool {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        cb->internalCompletion();
+        gm20b::BlitEncoder *e = cb->blit();
+        EXPECT_NE(e, nullptr);
+        e->copyTexels(src, 0, 0, 0, privTex, 0, 0, 0, kSide, kSide);
+        e->end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        return !kernel_model::model.jobs.empty() && kernel_model::model.jobs.back().hostWritten;
+    };
+    EXPECT_TRUE(copyTex(bufTex));
+    EXPECT_FALSE(copyTex(bufTex));
+    EXPECT_EQ(bufTex.cpuSeenGen.gen, bufTex.cpuDirtyGen);
+    EXPECT_FALSE(copyTex(bufTex));
+    gm20b::Texture bufTexCopy = bufTex;
+    EXPECT_EQ(bufTexCopy.cpuSeenGen.gen, 0u);
+    EXPECT_FALSE(copyTex(bufTexCopy));
+    EXPECT_EQ(bufTexCopy.cpuSeenGen.gen, bufTexCopy.cpuDirtyGen);
+    bufTex.markCpuDirty();
+    EXPECT_TRUE(copyTex(bufTex));
+    EXPECT_FALSE(copyTex(bufTex));
+    EXPECT_EQ(bufTex.cpuSeenGen.gen, bufTex.cpuDirtyGen);
+
+    uint32_t arena = 0;
+    ASSERT_TRUE(dev.createArena(1u << 20, false, arena));
+    gm20b::HeapMembers heap(arena, true);
+    auto useHeapOnce = [&]() -> bool {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        cb->internalCompletion();
+        cb->useHeap(heap);
+        gm20b::BlitEncoder *e = cb->blit();
+        EXPECT_NE(e, nullptr);
+        cb->use(dst, true, false);
+        e->fillWords(dst.va, 16, 0);
+        e->end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        return !kernel_model::model.jobs.empty() && kernel_model::model.jobs.back().hostWritten;
+    };
+    EXPECT_TRUE(useHeapOnce());
+    EXPECT_FALSE(useHeapOnce());
+    heap.markCpuDirty();
+    EXPECT_TRUE(useHeapOnce());
+    EXPECT_FALSE(useHeapOnce());
+
+    dev.destroyArena(arena);
+    dev.destroyTexture(bufTex);
+    dev.destroyBuffer(backing);
+    dev.destroyBuffer(noCopy);
+    dev.destroyTexture(privTex);
     dev.destroyBuffer(dst);
 }
 

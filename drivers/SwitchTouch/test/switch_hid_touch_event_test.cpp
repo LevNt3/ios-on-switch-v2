@@ -87,6 +87,32 @@ TEST(SwitchHIDTouchEvent, SingleFingerEmitsOnlyOneChildThroughLifecycle)
     EXPECT_FALSE(switch_hid_touch_plan(r, 0, state, plan));
 }
 
+TEST(SwitchHIDTouchEvent, TouchDownAtOriginOrPreviousPixelSetsPositionMask)
+{
+    SwitchHIDTouchState state = {};
+    SwitchHIDTouchPlan plan = {};
+
+    SwitchTouchReport r = makeReport();
+    setSlot(r, 0, true, 0, 0);
+    ASSERT_TRUE(switch_hid_touch_plan(r, 0, state, plan));
+    ASSERT_EQ(plan.count, 1u);
+    EXPECT_EQ(plan.fingers[0].eventMask,
+              kSwitchHidDigitizerMaskRange | kSwitchHidDigitizerMaskTouch | kSwitchHidDigitizerMaskPosition);
+
+    setSlot(r, 0, false, 0, 0);
+    ASSERT_TRUE(switch_hid_touch_plan(r, 0, state, plan));
+
+    // Re-touch at the exact same non-zero pixel also carries Position.
+    setSlot(r, 1, true, 250, 400);
+    ASSERT_TRUE(switch_hid_touch_plan(r, 0, state, plan));
+    setSlot(r, 1, false, 250, 400);
+    ASSERT_TRUE(switch_hid_touch_plan(r, 0, state, plan));
+    setSlot(r, 1, true, 250, 400);
+    ASSERT_TRUE(switch_hid_touch_plan(r, 0, state, plan));
+    EXPECT_EQ(plan.fingers[0].eventMask,
+              kSwitchHidDigitizerMaskRange | kSwitchHidDigitizerMaskTouch | kSwitchHidDigitizerMaskPosition);
+}
+
 TEST(SwitchHIDTouchEvent, MultiFingerCentroidAndPartialLift)
 {
     SwitchHIDTouchState state = {};

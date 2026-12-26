@@ -99,13 +99,12 @@ enum StandInResolveCases {
         )
         let data = try gpu.buffer(values ?? [])
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = drawn
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = clear
-            pass.colorAttachments[0].storeAction = store
-            pass.colorAttachments[0].resolveTexture = resolve
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                drawn,
+                store: store,
+                clear: clear,
+                resolve: resolve
+            ))!
             guard values != nil else { return encoder.endEncoding() }
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
@@ -124,17 +123,11 @@ enum StandInResolveCases {
         let state = try gpu.render(fragment: "ms_sample_fragment", format: .rgba32Float)
         var count = UInt32(samples)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(drawn, index: 0)
             encoder.setFragmentBytes(&count, length: 4, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         let bytes = try await gpu.read(target, bytesPerPixel: 16)
@@ -147,17 +140,11 @@ enum StandInResolveCases {
         let data = try gpu.buffer(values)
         var width = UInt32(side)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentBuffer(data, offset: 0, index: 0)
             encoder.setFragmentBytes(&width, length: 4, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         return texture

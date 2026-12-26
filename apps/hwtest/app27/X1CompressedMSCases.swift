@@ -59,12 +59,7 @@ extension X1CompressedCopyProbe {
 
     /// A clear to opaque black and the pattern over a left part whose right edge crosses pixels
     static func slanted(_ commands: MTLCommandBuffer, _ target: MTLTexture, _ state: MTLRenderPipelineState) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
         encoder.setRenderPipelineState(state)
         var corners = [
             SIMD4<Float>(-1, -1, 0.5, 1), SIMD4(0.3, -1, 0.5, 1), SIMD4(-1, 1, 0.5, 1), SIMD4(-0.2, 1, 0.5, 1),
@@ -80,11 +75,7 @@ extension X1CompressedCopyProbe {
         let grid = try gpu.texture(.bgra8Unorm, texture.width * count, texture.height)
         let state = try gpu.render(fragment: "ms_sample_fragment", format: .bgra8Unorm)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = grid
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(grid, load: .dontCare))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             encoder.setVertexBytes(&corners, length: 64, index: 0)

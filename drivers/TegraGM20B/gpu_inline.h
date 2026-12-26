@@ -15,15 +15,9 @@ static inline void gate_wake_closer(void)
 	mutex_unlock(&tgm_gate_lock);
 }
 
-/* The gate counts on this CPU's cell, so the caller stays on it until the count is in (TegraGM20BSleepGate.h). */
 static inline enum tgm_gate_entry gate_try_enter(void)
 {
-	enum tgm_gate_entry entry = TGM_GATE_IN;
-
-	_disable_preemption();
-	entry = tgm_gate_try_enter(&tgm_sc7_gate, (unsigned int)cpu_number());
-	_enable_preemption();
-	return entry;
+	return tgm_gate_try_enter(&tgm_sc7_gate, (unsigned int)cpu_number());
 }
 
 /* In (1), or refused while the gate is shut (0). */
@@ -38,12 +32,7 @@ static inline int gate_try(void)
 
 static inline void gate_leave(void)
 {
-	int wake = 0;
-
-	_disable_preemption();
-	wake = tgm_gate_leave(&tgm_sc7_gate, (unsigned int)cpu_number());
-	_enable_preemption();
-	if (wake)
+	if (tgm_gate_leave(&tgm_sc7_gate, (unsigned int)cpu_number()))
 		gate_wake_closer();
 }
 
@@ -122,6 +111,16 @@ static inline int stats_on(void)
 	return TGM_STATS;
 }
 
+static inline int stamps_on(void)
+{
+	return TGM_JOB_STAMPS;
+}
+
+static inline int chan_stamps_on(const struct tgm_chan *chan)
+{
+	return stamps_on() || (chan->high && !chan->kernel);
+}
+
 static inline void tgm_stats_l2_inval(const struct tgm_chan *chan, int host_written, int tlb)
 {
 #if TGM_STATS
@@ -191,9 +190,10 @@ static inline void idle_wake(void)
 {
 	if (!READ_ONCE(tgm_idle.on))
 		return;
-	__atomic_store_n(&tgm_idle.last_busy, nvxnu_nanotime(), __ATOMIC_SEQ_CST);
-	if (__atomic_load_n(&tgm_idle.low, __ATOMIC_SEQ_CST) ||
-	    __atomic_load_n(&tgm_idle.dropping, __ATOMIC_SEQ_CST))
+	__atomic_store_n(&tgm_idle.last_busy, nvxnu_nanotime(), __ATOMIC_RELAXED);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&tgm_idle.low, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&tgm_idle.dropping, __ATOMIC_ACQUIRE))
 		(void)tgm_idle_raise();
 }
 
@@ -248,18 +248,11 @@ static inline void chan_prioritize(struct tgm_chan *chan)
 
 static inline int sync_done(u64 id, u32 seqno)
 {
-	struct tgm_chan *chan = NULL;
-	int done = 1; /* a channel that is gone was drained or stopped by tgm_chan_del */
-	mutex_lock(&tgm_live_lock);
-	list_for_each_entry(chan, &tgm_live_chans, live)
-	{
-		if (chan->id == id) {
-			done = chan->error || (s32)(tgm_chan_completed(chan) - seqno) >= 0;
-			break;
-		}
-	}
-	mutex_unlock(&tgm_live_lock);
-	return done;
+	struct switch_gpu_live_info info;
+
+	if (!switch_gpu_live_dir_find_id(&tgm_live_dir, id, &info))
+		return 1;
+	return switch_gpu_live_dir_info_done(&info, tgm_fence_pages.va, TGM_FENCE_BYTES, seqno);
 }
 
 /* tgm_live_lock held */
@@ -303,18 +296,224 @@ static inline void push_stamp(struct nvif_push *push, u64 va, u32 payload)
 	/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
 }
 
+#define GM20B_RING_PBPTR_BITS 15u
+#define GM20B_RING_PBPTR_MASK ((1u << GM20B_RING_PBPTR_BITS) - 1u)
+#define GM20B_RING_POST_SIZE 5u
+
+static inline void gm20b_gpfifo_push(struct nvif_chan *c, bool main, u64 addr, u32 size,
+				     bool no_prefetch)
+{
+#ifdef SWITCH_MMIO_HOST_MODEL
+	c->func->gpfifo.push(c, main, addr, size, no_prefetch);
+#else
+	u32 *entry = (u32 *)((u8 *)c->gpfifo.map.ptr + (c->gpfifo.cur << 3));
+
+	entry[0] = lower_32_bits(addr);
+	entry[1] = upper_32_bits(addr) | (main ? 0u : (1u << 9)) | ((size >> 2) << 10) |
+		   (no_prefetch ? (1u << 31) : 0u);
+	c->gpfifo.cur = (c->gpfifo.cur + 1u) & c->gpfifo.max;
+	c->gpfifo.free--;
+	if (!c->gpfifo.free)
+		c->push.end = c->push.cur;
+#endif
+}
+
+static inline void gm20b_gpfifo_post(struct nvif_chan *c)
+{
+	struct nvif_push *push = &c->push;
+	const u32 pbptr = (u32)(push->cur - (u32 *)push->mem.object.map.ptr) + GM20B_RING_POST_SIZE;
+	const u32 gpptr = (c->gpfifo.cur + 1u) & c->gpfifo.max;
+	const u32 data = (gpptr << GM20B_RING_PBPTR_BITS) | pbptr;
+	const u64 addr = c->sema.addr;
+
+	/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
+	/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
+	PUSH_MTHD(push, NV906F, SEMAPHOREA,
+		  NVVAL(NV906F, SEMAPHOREA, OFFSET_UPPER, upper_32_bits(addr)), SEMAPHOREB,
+		  lower_32_bits(addr), SEMAPHOREC, data, SEMAPHORED,
+		  NVDEF(NV906F, SEMAPHORED, OPERATION, RELEASE) |
+			  NVDEF(NV906F, SEMAPHORED, RELEASE_WFI, DIS) |
+			  NVDEF(NV906F, SEMAPHORED, RELEASE_SIZE, 16BYTE));
+	/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
+}
+
+static inline void gm20b_push_kick(struct nvif_chan *c)
+{
+	struct nvif_push *push = &c->push;
+	const u32 put = (u32)(push->bgn - (u32 *)push->mem.object.map.ptr);
+
+	if (push->end - push->cur < (ptrdiff_t)GM20B_RING_POST_SIZE)
+		push->end = push->cur + GM20B_RING_POST_SIZE;
+	gm20b_gpfifo_post(c);
+	gm20b_gpfifo_push(c, true, push->addr + ((u64)put << 2), (u32)(push->cur - push->bgn) << 2,
+			  false);
+	push->bgn = push->cur;
+	if (!c->defer_kick) {
+		wmb();
+		writel_relaxed(c->gpfifo.cur, (u8 __iomem *)c->userd.map.ptr + 0x8c);
+	}
+}
+
+static inline u32 gm20b_push_read_get(struct nvif_chan *c, u32 *sema_out, int *have_sema)
+{
+#ifdef SWITCH_MMIO_HOST_MODEL
+	(void)sema_out;
+	(void)have_sema;
+	return c->func->push.read_get(c);
+#else
+	if (!*have_sema) {
+		*sema_out = READ_ONCE(*(volatile u32 *)c->sema.map.ptr);
+		*have_sema = 1;
+	}
+	return *sema_out & GM20B_RING_PBPTR_MASK;
+#endif
+}
+
+static inline u32 gm20b_gpfifo_read_get(struct nvif_chan *c, u32 *sema_out, int *have_sema)
+{
+#ifdef SWITCH_MMIO_HOST_MODEL
+	(void)sema_out;
+	(void)have_sema;
+	return c->func->gpfifo.read_get(c);
+#else
+	if (!*have_sema) {
+		*sema_out = READ_ONCE(*(volatile u32 *)c->sema.map.ptr);
+		*have_sema = 1;
+	}
+	return *sema_out >> GM20B_RING_PBPTR_BITS;
+#endif
+}
+
+static inline int gm20b_ring_room(struct nvif_chan *c, u32 gpfifo_nr, u32 push_nr)
+{
+	struct nvif_push *push = &c->push;
+	u32 sema = 0;
+	int have_sema = 0;
+
+	if (gpfifo_nr)
+		push_nr += GM20B_RING_POST_SIZE;
+	if (push_nr)
+		gpfifo_nr++;
+	if (push->cur + push_nr > push->end) {
+		const u32 nr = push_nr + GM20B_RING_POST_SIZE;
+		const u32 cur = (u32)(push->cur - (u32 *)push->mem.object.map.ptr);
+		const u32 get = gm20b_push_read_get(c, &sema, &have_sema);
+
+		if (get <= cur) {
+			if (push->hw.max - cur < nr) {
+				if (!get || get - 1u < nr)
+					return 0;
+				if (push->cur != push->bgn)
+					gpfifo_nr++;
+			}
+		} else if (get - cur - 1u < nr) {
+			return 0;
+		}
+	}
+	if (c->gpfifo.free >= 0 && (u32)c->gpfifo.free >= gpfifo_nr)
+		return 1;
+	{
+		s32 free =
+			(s32)gm20b_gpfifo_read_get(c, &sema, &have_sema) - (s32)c->gpfifo.cur - 1;
+
+		if (free < 0)
+			free += (s32)c->gpfifo.max + 1;
+		return free >= 0 && (u32)free >= gpfifo_nr;
+	}
+}
+
+/* Single-pass inline ring reserve: returns 0 with push/GPFIFO space ready, or -EAGAIN without mutating state. */
+static inline int gm20b_ring_reserve(struct nvif_chan *c, u32 gpfifo_nr, u32 push_nr)
+{
+	struct nvif_push *push = &c->push;
+	u32 sema = 0;
+	int have_sema = 0;
+
+	if (gpfifo_nr)
+		push_nr += GM20B_RING_POST_SIZE;
+	if (push_nr)
+		gpfifo_nr++;
+	if (unlikely(push->cur + push_nr > push->end)) {
+		u32 *const map = (u32 *)push->mem.object.map.ptr;
+		const u32 nr = push_nr + GM20B_RING_POST_SIZE;
+		const u32 cur = (u32)(push->cur - map);
+		const u32 get = gm20b_push_read_get(c, &sema, &have_sema);
+		u32 free = 0;
+		int wrap = 0;
+		int did_wrap = 0;
+		u32 need_gp = gpfifo_nr;
+		s32 gp_free = c->gpfifo.free;
+		int gp_updated = 0;
+
+		if (get <= cur) {
+			free = push->hw.max - cur;
+			if (free < nr) {
+				if (!get || get - 1u < nr)
+					return -EAGAIN;
+				if (push->cur != push->bgn) {
+					wrap = 1;
+					need_gp++;
+				}
+				did_wrap = 1;
+				free = get - 1u;
+			}
+		} else {
+			free = get - cur - 1u;
+			if (free < nr)
+				return -EAGAIN;
+		}
+		if (gp_free < 0 || (u32)gp_free < need_gp) {
+			gp_free = (s32)gm20b_gpfifo_read_get(c, &sema, &have_sema) -
+				  (s32)c->gpfifo.cur - 1;
+			if (gp_free < 0)
+				gp_free += (s32)c->gpfifo.max + 1;
+			if (gp_free < 0 || (u32)gp_free < need_gp)
+				return -EAGAIN;
+			gp_updated = 1;
+		}
+		if (gp_updated)
+			c->gpfifo.free = gp_free;
+		if (did_wrap) {
+			if (wrap)
+				gm20b_push_kick(c);
+			push->bgn = map;
+			push->cur = map;
+			push->end = map + free - GM20B_RING_POST_SIZE;
+		} else {
+			push->end = push->cur + free - GM20B_RING_POST_SIZE;
+		}
+		return 0;
+	}
+	if (unlikely(c->gpfifo.free < 0 || (u32)c->gpfifo.free < gpfifo_nr)) {
+		s32 gp_free =
+			(s32)gm20b_gpfifo_read_get(c, &sema, &have_sema) - (s32)c->gpfifo.cur - 1;
+
+		if (gp_free < 0)
+			gp_free += (s32)c->gpfifo.max + 1;
+		if (gp_free < 0 || (u32)gp_free < gpfifo_nr)
+			return -EAGAIN;
+		c->gpfifo.free = gp_free;
+	}
+	return 0;
+}
+
 static inline int chan_wait_room(struct tgm_chan *chan, u32 gpfifo_nr, u32 push_nr)
 {
-	int ret = tgm_chan_wait_ready(chan, gpfifo_nr, push_nr);
-	return ret ? ret : nvif_chan_gpfifo_wait(&chan->chan, gpfifo_nr, push_nr);
+	int ret = gm20b_ring_reserve(&chan->chan, gpfifo_nr, push_nr);
+
+	while (ret == -EAGAIN) {
+		ret = tgm_chan_wait_ready(chan, gpfifo_nr, push_nr);
+		if (ret)
+			return ret;
+		ret = gm20b_ring_reserve(&chan->chan, gpfifo_nr, push_nr);
+	}
+	return ret;
 }
 
 /* nvif's PUSH_WAIT for push_nr dwords, waited for as chan_wait_room does. */
 static inline int chan_push_wait(struct tgm_chan *chan, u32 push_nr)
 {
-	struct nvif_push *push = &chan->chan.push;
-
-	return push->cur + push_nr > push->end ? chan_wait_room(chan, 1, push_nr) : 0;
+	return chan_wait_room(chan, 1, push_nr);
 }
 
 static inline u32 chan_fence_visibility(struct tgm_chan *chan, int external)

@@ -1,33 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// awdl0: the AWDL interface iPadOS's wifip2pd asks en0 to create (VIRTUAL_IF_CREATE, role AWDL), as 21H461 expects it
-// (out/agent-scratch/r12-awdl-stack/AWDL-CONTRACT.md):
-//   - an Ethernet ifnet "awdl<unit>" with IFEF_AWDL (so XNU uses ND6ALT: no neighbour discovery; peers are installed
-//     with ifnet_notice_node_presence when the stack finds them);
-//   - its Apple80211 requests on the socket path (awdl/awdl_apple80211.c answers them);
-//   - an IOService wifip2pd matches (IOInterfaceName, IO80211InterfaceRole "AWDL") with the IO80211 user client that
-//     IO80211.framework's P2P event monitoring requires: selectors 0-5, the event ring (memory type 1) and its state
-//     page (type 2), and the async wake-up;
-//   - the AWDL protocol itself (awdl/awdl_core.c) on the radio services of SwitchWLANAwdlRadio.h (r12-awdl).
-//
-// en0 advertises AWDL (capability bit 32) when a backend can carry it: the firmware's own AWDL (the bring-up probe
-// found interface_create v3 or awdl_if), or the soft one (monitor rx, data injection and action frames on a chosen
-// channel). Otherwise it never does, and awdl0 exists but stays down (a80211_awdl_down_if) with no IO80211 service and
-// no AWDL stack; 7.35.252.108 has neither. A debug build's switch-awdl-soft boot-arg runs the soft backend there
-// anyway, for a device run to show what its actframe and receive paths do. Nothing touches the firmware before
-// wifip2pd enables AWDL: that is when the radio is opened (event mask) and the interface made. Every step
-// that has never run on hardware fails with one log line and AWDL off.
-#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
-#include <libkern/c++/OSData.h>
-#include <libkern/c++/OSNumber.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSNumber.h>
 #include <os/log.h>
-#include <sys/param.h>  // (before sys/mbuf.h: the cluster sizes)
+#include <sys/param.h>  // before sys/mbuf.h for cluster sizes
 #include <sys/errno.h>
 #include <sys/mbuf.h>
 #include <sys/proc.h>
@@ -43,27 +25,23 @@
 extern "C" {
 #include <net/bpf.h>
 }
-#include "SwitchWLANAwdlRadio.h"
 #include "SwitchWLANAwdlInput.h"
 #include "SwitchWLANAwdlNeighbor.h"
 #include "SwitchWLANAwdlPresence.h"
-#include "SwitchWLANAwdlSoft.h"
-#include "SwitchWLANProbeHooks.h"
+#include "SwitchWLANAwdlRadio.h"
+#include "SwitchWLANNet.h"
 #include "SwitchWLANStation.h"
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-#include <pexpert/pexpert.h>
-#include "SwitchWLANAwdlHomeTrial.h"
-extern "C" int switch_awdl_echo_mark(mbuf_t);
-#endif
+#include "SwitchWLANUserClient.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
+#include "firmware/a3/awdl_fullmac_wire.h"
 #if DEVELOPMENT || DEBUG
 #include "SwitchWLANA3Diagnostic.h"
-#include "SwitchWLANAwdlRxTrace.h"
-#include "SwitchWLANTrace.h"
 #endif
 #include "awdl/awdl.h"
 #include "awdl/awdl_apple80211.h"
 #include "awdl/awdl_bcm.h"
 #include "awdl/awdl_radio.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 #define SIOCSA80211 0x802869c8UL
 #define SIOCGA80211 0xc02869c9UL
@@ -78,17 +56,24 @@ struct apple80211req {
     user_addr_t req_data __attribute__((aligned(8)));
 };
 
-constexpr uint32_t kRingSize = 64 * 1024;
-constexpr IOOptionBits kSharedOptions =
-    static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
-constexpr uint32_t kMaxRequest = 4096;  // largest awdl0 request payload we copy (CHANNELS_INFO is answered EOPNOTSUPP)
+constexpr uint32_t kEventStageSize = 64 * 1024;
+constexpr uint32_t kMaxRequest = 4096;
 
-IOLock *gLock;      // the core, the facade, the ring and the interface state
-IOLock *gSend;      // one awdl0 output at a time: taken before gLock, held across the radio's transmit
-int gCapable = -1;  // -1 not decided yet (the radio cannot answer yet), 0 off, 1 on
-// The radio is opened for AWDL (event_msgs) the first time wifip2pd enables AWDL, never before (ensureRadio).
-IOLock *gOpenLock;
-int gRadioOpen;  // 0 not yet, 1 open, -1 refused for good (one log line)
+template <typename F> void radioLocked(F f)
+{
+    swlan_radio_run(
+        [](void *arg) {
+            (*static_cast<F *>(arg))();
+        },
+        &f);
+}
+
+int gCapable = -1;  // -1 undecided, 0 off, 1 on
+int gRadioOpen;     // 0 not open, 1 open, 2 opening, -1 refused
+bool gNetHandlerRegistered;
+
+// Owned by radioLoop (accessed from other threads via radioLocked).
+swlan_awdl_caps gCapsStorage;
 const struct swlan_awdl_caps *gCaps;
 struct awdl_core *gCore;
 a80211_awdl gFacade;
@@ -97,25 +82,22 @@ switch_awdl_radio_clock gRadioClock;
 switch_awdl_radio_clock_request gClockRequest;
 swlan_awdl_state gRadioState;
 int gRadioError;
+unsigned gRadioFaultStreak;
+uint64_t gCommittedSinceNs;
 bool gRestorePending, gRestoring, gRadioLost;
 bool gActivationCommitted;
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-using HomeTrial = swlan::SwitchAwdlHomeTrial;
-HomeTrial gHomeTrial;
-thread_call_t gHomeTrialTimer;
-uint16_t gHomeTrialChannel;
-const char *gHomeTrialBlocker;
-unsigned gHomeTrialBlockLogs;
-const swlan_rx_meta *gEchoRxMeta;
-unsigned gEchoRxCount;
-#endif
+bool gHasFullmacData, gFullmacDataReady, gFullmacDataEnabled;
 #if DEVELOPMENT || DEBUG
 unsigned gActivationTransitions;
-uint32_t gRawPsf, gRawMif, gRawData, gRawRxGated;
-swlan::SwitchAwdlRxActionBudget gA3RxActionBudget;
 #endif
-bool gSoft;  // the soft backend (actframe excursions) rather than the firmware's own AWDL
-thread_call_t gTimer, gDeferred, gCreate, gIovarWork, gRadioWork;
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+uint32_t gRawPsf, gRawMif, gRawData, gRawRxGated;
+#endif
+bool gSoft;
+bool gFullmacStopPending, gFullmacConfigPending, gFullmacTlvsPending, gFullmacCoexPending, gFullmacResetPeers;
+bool gBtActive;
+uint32_t gFullmacGeneration, gFullmacAppliedGen;
+uint64_t gArmedTimerHostNs = UINT64_MAX;
 ifnet_t gIf;
 uint8_t gMac[6];
 unsigned gUnit;
@@ -123,15 +105,26 @@ char gName[16];
 bool gCreating, gRxStarted;
 bool gAddressChanging;
 IOService *gService;
-IOBufferMemoryDescriptor *gRingMemory, *gStateMemory;
-a80211_ring gRing;
-OSAsyncReference64 gAsync;
-bool gAsyncArmed, gMonitoring;
-IOUserClient *gEventClient;  // the client whose ring this is
-IOUserClient *gAsyncClient;
 
-// work done outside gLock: kernel neighbour entries and packets for the stack
+// Lock-free SPSC staging ring (radioLoop -> netLoop) + netLoop work flags.
+uint8_t *gEventStageBuf;
+volatile uint32_t gEventStageState[2];
+a80211_ring gEventStage;
+SwitchIO80211UserClient *gReplayClient;
+uint32_t gCreatePending, gDownCreatePending, gPeerWorkPending, gDrainPending;
+thread_call_t gIfWorkerCall;
+
+constexpr uint32_t kAwdlInputQueueCap = 512u;
+constexpr unsigned kAwdlNetEventBatch = 64u;
+
+struct AwdlIfTxState {
+    mbuf_t held;
+    bool purge;
+    uint8_t frame[AWDL_MAX_FRAME];
+};
+
 using PeerChange = SwitchWLANAwdlPresence::Change;
+
 struct PeerSlot {
     uint64_t incarnation;
     SwitchWLANAwdlPresence presence;
@@ -139,12 +132,94 @@ struct PeerSlot {
     mbuf_t head, tail;
     unsigned count;
 };
+
 PeerSlot gPeers[AWDL_MAX_PEERS];
 bool gPeerWork;
 uint64_t gRetryPresenceAfter;
 mbuf_t gInputHead, gInputTail;
+uint32_t gInputCount;
 
-// One log line per (process, reason) for a request awdl0 turns down.
+struct Iovar {
+    uint32_t generation;
+    int32_t ifidx;
+    uint8_t get;
+    char name[32];
+    uint16_t length;
+    uint8_t value[512];
+};
+
+Iovar gIovars[40];
+unsigned gIovarHead, gIovarCount;
+bool gIovarInFlight;
+Iovar gActiveIovar;
+
+void awdlNetWork(void *);
+void awdlIfWorker(thread_call_param_t, thread_call_param_t);
+void radioWorkCb(void *);
+void timerFired(void *);
+void pumpIovars();
+void rearm(bool refreshed = false);
+void drain();
+
+void ensureNetHandler()
+{
+    if (!__atomic_exchange_n(&gNetHandlerRegistered, true, __ATOMIC_ACQ_REL)) {
+        swlan::net::ensure_net_loop();
+        swlan::net::register_awdl_net_handler(awdlNetWork, nullptr);
+    }
+}
+
+bool scheduleIfWorker()
+{
+    thread_call_t call = __atomic_load_n(&gIfWorkerCall, __ATOMIC_ACQUIRE);
+    if (!call) {
+        thread_call_t fresh = thread_call_allocate_with_options(awdlIfWorker, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                                THREAD_CALL_OPTIONS_ONCE);
+        if (!fresh) {
+            IOLog("SwitchWLAN: AWDL: failed to allocate interface worker\n");
+            return false;
+        }
+        thread_call_t expected = nullptr;
+        if (__atomic_compare_exchange_n(&gIfWorkerCall, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            call = fresh;
+        } else {
+            thread_call_free(fresh);
+            call = expected;
+        }
+    }
+    thread_call_enter(call);
+    return true;
+}
+
+void schedulePeerWork()
+{
+    __atomic_store_n(&gPeerWorkPending, 1u, __ATOMIC_RELEASE);
+    swlan::net::signal_awdl_net();
+}
+
+void scheduleDrainIfNeeded()
+{
+    if (gInputHead) {
+        __atomic_store_n(&gDrainPending, 1u, __ATOMIC_RELEASE);
+        swlan::net::signal_awdl_net();
+    }
+}
+
+void markAwdlTxPurge(ifnet_t ifp)
+{
+    if (ifp) {
+        if (auto *tx = static_cast<AwdlIfTxState *>(ifnet_softc(ifp)))
+            __atomic_store_n(&tx->purge, true, __ATOMIC_RELEASE);
+    }
+}
+
+IOLock *gRefuseLock;
+
+IOLock *refuseLock()
+{
+    return switch_lazy_lock(gRefuseLock);
+}
+
 void refuseOnce(const char *reason)
 {
     static struct {
@@ -155,19 +230,26 @@ void refuseOnce(const char *reason)
     static unsigned count;
     char process[32] = {};
     proc_selfname(process, sizeof(process));
+    IOLock *lock = refuseLock();
+    bool shouldLog = true;
+    if (lock)
+        IOLockLock(lock);
     for (unsigned i = 0; i < count; ++i) {
-        if (said[i].reason == reason && !strncmp(said[i].process, process, sizeof(process)))
-            return;
+        if (said[i].reason == reason && !strncmp(said[i].process, process, sizeof(process))) {
+            shouldLog = false;
+            break;
+        }
     }
-    if (count < sizeof(said) / sizeof(said[0])) {
+    if (shouldLog && count < sizeof(said) / sizeof(said[0])) {
         strlcpy(said[count].process, process, sizeof(said[count].process));
         said[count++].reason = reason;
     }
-    IOLog("SwitchWLAN: AWDL: refused for %s: %s\n", process, reason);
+    if (lock)
+        IOLockUnlock(lock);
+    if (shouldLog)
+        IOLog("SwitchWLAN: AWDL: refused for %s: %s\n", process, reason);
 }
 
-// The address our AWDL frames leave with: awdl0's, unless the radio sends them through actframe, which takes the
-// station's whatever awdl0 is (said once: peers then know us by the station's address).
 const uint8_t *airAddress(const uint8_t *address = gMac)
 {
     if (!gSoft || !gCaps || gCaps->can_inject)
@@ -177,18 +259,9 @@ const uint8_t *airAddress(const uint8_t *address = gMac)
     return gCaps->self_mac;
 }
 
-uint64_t hostNs()
-{
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
-}
-
-// The rule for every radio call that waits on the firmware (swlan_awdl_var): never under gLock and never from a radio
-// callback (the radio's work loop would wait on itself). They run from iovarWork only, with gLock dropped.
 uint64_t nowTsf()
 {
-    const uint64_t ns = hostNs();
+    const uint64_t ns = switch_now_ns();
     if (gCaps && gCaps->has_tsf_clock)
         return switch_awdl_radio_clock_valid(&gRadioClock, ns) ? awdl_tsf_clock_now(&gRadioClock.affine, ns) : 0;
     if (!gClock.valid)
@@ -196,13 +269,35 @@ uint64_t nowTsf()
     return awdl_tsf_clock_now(&gClock, ns);
 }
 
+void cancelArmedTimer()
+{
+    if (gArmedTimerHostNs != UINT64_MAX) {
+        gArmedTimerHostNs = UINT64_MAX;
+        swlan_awdl_cancel_timer();
+    }
+}
+
+void resetActivation(bool clearFullmacGen = false)
+{
+    gActivationCommitted = false;
+    gCommittedSinceNs = 0;
+    if (clearFullmacGen)
+        gFullmacGeneration = gFullmacAppliedGen = 0;
+}
+
+mbuf_t takeInputQueue()
+{
+    mbuf_t input = gInputHead;
+    gInputHead = gInputTail = nullptr;
+    gInputCount = 0;
+    return input;
+}
+
 void armTimer(uint64_t tsf)
 {
-    if (!gTimer)
-        return;
     const bool radioClock = gCaps && gCaps->has_tsf_clock;
-    if (radioClock && !switch_awdl_radio_clock_valid(&gRadioClock, hostNs())) {
-        thread_call_cancel(gTimer);
+    if (radioClock && !switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns())) {
+        cancelArmedTimer();
         return;
     }
     uint64_t host =
@@ -213,64 +308,134 @@ void armTimer(uint64_t tsf)
             host = clockDeadline;
     }
     if (host == UINT64_MAX) {
-        thread_call_cancel(gTimer);
+        cancelArmedTimer();
         return;
     }
-    uint64_t deadline = 0;
-    uint64_t leeway = 0;
-    nanoseconds_to_absolutetime(host, &deadline);
-    // AWDL accepts 3 ms of synchronisation error and a slot opens 2 ms in (awdl_internal.h AWDL_SLOT_GUARD_US): a
-    // millisecond of leeway lets the timer coalesce with others at no cost to either
-    nanoseconds_to_absolutetime(radioClock ? 0 : 1000000, &leeway);
-    thread_call_enter_delayed_with_leeway(gTimer, nullptr, deadline, leeway, THREAD_CALL_DELAY_LEEWAY);
-}
-
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-void advanceHomeTrial();
-
-void armHomeTrialTimer()
-{
-    uint64_t deadline;
-    nanoseconds_to_absolutetime(gHomeTrial.deadlineNs, &deadline);
-    thread_call_enter_delayed(gHomeTrialTimer, deadline);
-}
-
-void endHomeTrial(const char *reason)
-{
-    if (gHomeTrial.phase == HomeTrial::Phase::Off || gHomeTrial.phase == HomeTrial::Phase::Armed)
+    const bool fullmac = gCaps && gCaps->has_fullmac_awdl;
+    if (gArmedTimerHostNs != UINT64_MAX && host >= gArmedTimerHostNs &&
+        host - gArmedTimerHostNs < (fullmac ? 5000000ULL : 1ULL))
         return;
-    const bool applied = gHomeTrial.phase == HomeTrial::Phase::Active;
-    if (applied)
-        switch_wlan_a3_trial_boundary(false, gHomeTrialChannel);
-    gHomeTrial.cancel();
-    thread_call_cancel(gHomeTrialTimer);
-    switch_awdl_core_home_trial(gCore, 0, nowTsf());
-    IOLog("SwitchWLAN: AWDL: home trial ended (%s), applied %u channel %u gen %u, restoring normal scheduling\n",
-          reason, applied, gHomeTrialChannel, gRadioState.applied_generation);
+    gArmedTimerHostNs = host;
+    swlan_awdl_arm_timer(host);
 }
 
-void homeTrialTimeout(thread_call_param_t, thread_call_param_t)
+size_t fillFullmacCfg(uint8_t op, bool resetPeers, switch_a3_awdl_cfg &cfg)
 {
-    IOLockLock(gLock);
-    if (gHomeTrial.deadlineNs && hostNs() < gHomeTrial.deadlineNs)
-        armHomeTrialTimer();
-    else
-        advanceHomeTrial();
-    IOLockUnlock(gLock);
+    memset(&cfg, 0, offsetof(switch_a3_awdl_cfg, service_tlvs));
+    cfg.magic = SWITCH_A3_AWDL_CFG_MAGIC;
+    cfg.version = SWITCH_A3_AWDL_CFG_VERSION;
+    cfg.op = op;
+    cfg.awdl_version = 0x34u;
+    cfg.device_class = 2u;
+    cfg.ht_streams = 2u;
+    cfg.flags = SWITCH_A3_AWDL_CFG_SUPPRESS_KA;
+    if (!swlan_awdl_infra_freq())
+        cfg.flags |= SWITCH_A3_AWDL_CFG_UNASSOC;
+    if (gBtActive)
+        cfg.flags |= SWITCH_A3_AWDL_CFG_BT_ACTIVE;
+    if (op == SWITCH_A3_AWDL_OP_CONFIGURE && resetPeers)
+        cfg.flags |= SWITCH_A3_AWDL_CFG_RESET_PEERS;
+    cfg.self_metric = 60u;
+    cfg.wake_gpio = 0xffu;
+    memcpy(cfg.addr, gMac, 6);
+    cfg.country[0] = 'X';
+    cfg.country[1] = 'X';
+    if (gCore) {
+        const awdl_chan *seq = awdl_core_sequence(gCore);
+        for (unsigned i = 0; i < SWITCH_A3_AWDL_SLOTS; ++i) {
+            cfg.seq[i].number = seq[i].number;
+            cfg.seq[i].opclass = seq[i].opclass;
+        }
+    }
+    size_t arpaLen = 0;
+    uint8_t hasBloom = 0;
+    uint16_t sui = 0;
+    const size_t svcLen =
+        (gCore && (op == SWITCH_A3_AWDL_OP_CONFIGURE || op == SWITCH_A3_AWDL_OP_UPDATE_TLVS))
+            ? switch_awdl_core_pack_fullmac(gCore, cfg.arpa_tlv, sizeof cfg.arpa_tlv, &arpaLen, cfg.service_bloom,
+                                            &hasBloom, cfg.service_tlvs, sizeof cfg.service_tlvs, &sui)
+            : 0;
+    cfg.service_update_indicator = sui;
+    if (hasBloom)
+        cfg.flags |= SWITCH_A3_AWDL_CFG_HAS_BLOOM;
+    if (arpaLen) {
+        cfg.flags |= SWITCH_A3_AWDL_CFG_HAS_ARPA;
+        cfg.arpa_len = static_cast<uint16_t>(arpaLen);
+    }
+    cfg.service_len = static_cast<uint16_t>(svcLen);
+    const size_t total = offsetof(switch_a3_awdl_cfg, service_tlvs) + svcLen;
+    cfg.size = static_cast<uint16_t>(total);
+    return total;
 }
-#endif
+
+void queueFullmac(uint8_t op)
+{
+    if (!gCaps || !gCaps->has_fullmac_awdl || !gCore)
+        return;
+    if (op == SWITCH_A3_AWDL_OP_STOP) {
+        gFullmacStopPending = true;
+        gFullmacConfigPending = false;
+        gFullmacTlvsPending = false;
+        gFullmacCoexPending = false;
+        gFullmacResetPeers = true;
+        gFullmacGeneration = gFullmacAppliedGen = 0;
+    } else if (op == SWITCH_A3_AWDL_OP_CONFIGURE) {
+        gFullmacStopPending = false;
+        gFullmacConfigPending = true;
+        gFullmacTlvsPending = false;
+        gFullmacCoexPending = false;
+    } else if (op == SWITCH_A3_AWDL_OP_UPDATE_TLVS) {
+        gFullmacTlvsPending = true;
+    } else if (op == SWITCH_A3_AWDL_OP_SET_COEX) {
+        gFullmacCoexPending = true;
+    } else {
+        return;
+    }
+    swlan_awdl_signal_radio();
+}
+
+void updateFullmacDataReady()
+{
+    const bool ready = gIf && gCaps && gCaps->has_fullmac_data && gActivationCommitted && gRadioState.ready &&
+                       !gAddressChanging && gCore && awdl_core_running(gCore);
+    const bool enabled = gIf && gFacade.enabled != 0;
+    const bool prevEnabled = __atomic_exchange_n(&gFullmacDataEnabled, enabled, __ATOMIC_ACQ_REL);
+    const bool prevReady = __atomic_exchange_n(&gFullmacDataReady, ready, __ATOMIC_ACQ_REL);
+    const bool channelsAllowed =
+        !gCaps || !gCaps->requires_radio_ready || !gRadioState.social_channels_valid || gRadioState.social_channels;
+    const bool radioActive =
+        !gRadioLost && !gRadioError && gRadioOpen == 1 && channelsAllowed &&
+        ((gFacade.enabled && !gAddressChanging) || gRxStarted || (gCore && awdl_core_running(gCore)));
+    swlan_awdl_set_active(radioActive ? 1 : 0);
+    if (gIf && ((ready && !prevReady) || (!enabled && prevEnabled)))
+        ifnet_start(gIf);
+}
+
+void stopSoftRx()
+{
+    if (!gSoft)
+        return;
+    swlan_awdl_chanseq_clear();
+    swlan_awdl_rx_stop();
+    if (gCaps && gCaps->has_fullmac_awdl)
+        swlan_awdl_fullmac_events(nullptr, nullptr);
+    if (gCaps && gCaps->has_fullmac_data) {
+        swlan_awdl_eth_rx_loan(nullptr, nullptr, nullptr);
+        swlan_awdl_tx_ready(nullptr, nullptr);
+    }
+    gRxStarted = false;
+}
 
 void suspendRadio()
 {
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-    endHomeTrial("radio recovery");
-#endif
-    gActivationCommitted = false;
+    queueFullmac(SWITCH_A3_AWDL_OP_STOP);
+    resetActivation();
     if (gFacade.core)
         switch_a80211_awdl_suspend(&gFacade);
     if (gCore)
         switch_awdl_core_radio_ready(gCore, 0);
     gRestorePending = gFacade.enabled;
+    updateFullmacDataReady();
 }
 
 bool radioPending(int error)
@@ -282,6 +447,8 @@ void requestClock()
 {
     if (gCaps && gCaps->requires_radio_ready && gRadioState.social_channels_valid && !gRadioState.social_channels)
         return;
+    if (gCaps && !gCaps->has_tsf_clock && gRadioState.social_channels_valid)
+        return;
     if (!switch_awdl_radio_clock_request_begin(&gClockRequest, 0))
         return;
     const int error = swlan_awdl_clock_request();
@@ -291,8 +458,7 @@ void requestClock()
 
 bool radioChannelsReady()
 {
-    return !gCaps || !gCaps->requires_radio_ready ||
-           (gRadioState.social_channels_valid && gRadioState.social_channels);
+    return !gCaps || !gCaps->requires_radio_ready || (gRadioState.social_channels_valid && gRadioState.social_channels);
 }
 
 uint16_t radioInfraFreq()
@@ -304,94 +470,6 @@ uint16_t radioInfraFreq()
     const uint16_t observed = awdl_chan_freq({channel, awdl_opclass_20mhz(channel)});
     return observed ? observed : station;
 }
-
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-const char *homeTrialBlocker(uint16_t station, uint16_t radio, uint64_t tsf)
-{
-    if (!gFacade.enabled)
-        return "waiting for Apple AWDL enable";
-    if (gRadioLost || gRadioError || gRadioState.error)
-        return "radio recovery or error";
-    if (gAddressChanging)
-        return "AWDL address changing";
-    if (!radioChannelsReady())
-        return "no legal social channels";
-    if (!tsf)
-        return "radio clock unavailable";
-    if (!gRxStarted)
-        return "receive registration pending";
-    if (!gRadioState.ready || !gRadioState.applied_generation)
-        return "mandatory radio resources pending";
-    if (!awdl_core_running(gCore))
-        return "AWDL core not running";
-    if (!gActivationCommitted)
-        return "activation not committed";
-    if (!station)
-        return "station not associated";
-    if (station != radio)
-        return "station and firmware channels differ";
-    return nullptr;
-}
-
-void advanceHomeTrial()
-{
-    for (;;) {
-        if (gHomeTrial.phase == HomeTrial::Phase::Off)
-            return;
-        const uint64_t now = hostNs();
-        if (gHomeTrial.phase == HomeTrial::Phase::Active && now < gHomeTrial.deadlineNs)
-            return;
-        const uint16_t station = swlan_awdl_infra_freq(), radio = radioInfraFreq();
-        const uint64_t tsf = nowTsf();
-        const char *reason = homeTrialBlocker(station, radio, tsf);
-        const bool applying = gHomeTrial.phase == HomeTrial::Phase::Applying;
-        const bool applied = applying && gFacade.enabled && gActivationCommitted &&
-                             switch_wlan_a3_trial_applied(gHomeTrialChannel, &reason);
-        const auto action = gHomeTrial.advance(now, gFacade.enabled, gActivationCommitted, !reason, applied);
-        if (reason && gHomeTrialBlocker != reason && gHomeTrialBlockLogs < 10) {
-            ++gHomeTrialBlockLogs;
-            IOLog("SwitchWLAN: AWDL: home trial blocked (%s) station/radio MHz %u/%u legal %#x "
-                  "enabled %u committed %u ready %u error %d/%d session %u epoch %u config %u\n",
-                  reason, station, radio, gRadioState.social_channels, gFacade.enabled, gActivationCommitted,
-                  gRadioState.ready, gRadioError, gRadioState.error, gRadioState.generation,
-                  gRadioClock.epoch, gRadioState.applied_generation);
-        }
-        gHomeTrialBlocker = reason;
-        switch (action) {
-        case HomeTrial::Action::Request:
-            IOLog("SwitchWLAN: AWDL: home trial requested by committed AWDL activation\n");
-            armHomeTrialTimer();
-            break;
-        case HomeTrial::Action::Install:
-            gHomeTrialChannel = switch_awdl_core_home_trial(gCore, 1, tsf);
-            if (!gHomeTrialChannel) {
-                IOLog("SwitchWLAN: AWDL: home trial blocked (core rejected home) station/radio MHz %u/%u legal %#x\n",
-                      station, radio, gRadioState.social_channels);
-                endHomeTrial("core rejected home channel");
-                return;
-            }
-            break;
-        case HomeTrial::Action::Start:
-            armHomeTrialTimer();
-            switch_wlan_a3_trial_boundary(true, gHomeTrialChannel);
-            IOLog("SwitchWLAN: AWDL: home trial started channel %u duration 60s session %u epoch %u config %u\n",
-                  gHomeTrialChannel, gRadioState.generation, gRadioClock.epoch, gRadioState.applied_generation);
-            return;
-        case HomeTrial::Action::Timeout:
-            IOLog("SwitchWLAN: AWDL: home trial setup timed out (%s) station/radio MHz %u/%u config %u\n",
-                  reason ? reason : "deadline elapsed before commit was observed", station, radio,
-                  gRadioState.applied_generation);
-            endHomeTrial("setup timeout");
-            return;
-        case HomeTrial::Action::Finish:
-            endHomeTrial("60 seconds");
-            return;
-        case HomeTrial::Action::None:
-            return;
-        }
-    }
-}
-#endif
 
 void refreshRadio()
 {
@@ -405,23 +483,35 @@ void refreshRadio()
             switch_awdl_radio_clock_clear(&gRadioClock);
             gRxStarted = false;
             gRadioError = 0;
-            __atomic_store_n(&gRadioOpen, 0, __ATOMIC_RELEASE);
+            gRadioFaultStreak = 0;
+            gRadioOpen = 0;
         }
-        if (state.error && !radioPending(state.error))
+        if (state.error && !radioPending(state.error)) {
+            if (!gRadioError) {
+                if (gCommittedSinceNs && switch_now_ns() - gCommittedSinceNs >= 10000000000ULL)
+                    gRadioFaultStreak = 0;
+                ++gRadioFaultStreak;
+            }
             gRadioError = state.error;
-        else if (radioPending(gRadioError))
+        } else if (!state.error && gRadioError && (radioPending(gRadioError) || gRadioFaultStreak <= 3)) {
             gRadioError = 0;
+        }
         if (radioPending(state.error) && gFacade.enabled)
             gRestorePending = true;
         if (gCaps->has_tsf_clock) {
             const uint32_t oldEpoch = gRadioClock.epoch;
             if (oldEpoch && state.clock.epoch != oldEpoch) {
-                suspendRadio();
-                switch_awdl_radio_clock_clear(&gRadioClock);
-                gRxStarted = false;
+                if (gCaps->has_fullmac_awdl) {
+                    resetActivation(true);
+                    switch_awdl_radio_clock_clear(&gRadioClock);
+                } else {
+                    suspendRadio();
+                    switch_awdl_radio_clock_clear(&gRadioClock);
+                    gRxStarted = false;
+                }
             }
             switch_awdl_radio_clock_update(&gRadioClock, state.clock.tsf_us, state.clock.host_ns,
-                                           state.clock.uncertainty_ns, state.clock.epoch, hostNs());
+                                           state.clock.uncertainty_ns, state.clock.epoch, switch_now_ns());
         }
         const uint16_t oldInfra = radioInfraFreq();
         const uint16_t oldSocial = gRadioState.social_channels_valid ? gRadioState.social_channels : 0;
@@ -429,93 +519,93 @@ void refreshRadio()
         if (gCaps->requires_radio_ready) {
             const uint16_t social = state.social_channels_valid ? state.social_channels : 0;
             const uint16_t infra = radioInfraFreq();
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-            if ((gHomeTrial.phase == HomeTrial::Phase::Applying || gHomeTrial.phase == HomeTrial::Phase::Active) &&
-                (awdl_chan_of_freq(infra).number != gHomeTrialChannel || social != oldSocial))
-                endHomeTrial("home or regulatory change");
-#endif
             if (social != oldSocial) {
                 if (!social) {
                     suspendRadio();
-                    if (state.social_channels_valid && gRxStarted) {
-                        swlan_awdl_chanseq_clear();
-                        swlan_awdl_rx_stop();
-                        gRxStarted = false;
-                    }
+                    if (state.social_channels_valid && gRxStarted)
+                        stopSoftRx();
                 }
                 switch_awdl_core_set_channels(gCore, social, nowTsf());
             }
-            if (infra != oldInfra)
+            if (infra != oldInfra) {
                 awdl_core_set_infra(gCore, infra, nowTsf());
+                if (gActivationCommitted && gCaps->has_fullmac_awdl && (infra == 0) != (oldInfra == 0))
+                    queueFullmac(SWITCH_A3_AWDL_OP_CONFIGURE);
+            }
         }
     }
-    const bool clockValid = !gCaps->has_tsf_clock || switch_awdl_radio_clock_valid(&gRadioClock, hostNs());
-    const bool resources = !gAddressChanging && !gRadioLost && !gRadioError && got && !state.error && state.generation &&
-                           radioChannelsReady() &&
+    const bool clockValid = !gCaps->has_tsf_clock || switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns());
+    const bool resources = !gAddressChanging && !gRadioLost && !gRadioError && got && !state.error &&
+                           state.generation && radioChannelsReady() &&
                            (!gCaps->requires_radio_ready || (gRxStarted && state.ready && state.applied_generation));
-    if (!resources || !awdl_core_running(gCore))
-        gActivationCommitted = false;
-    else if (clockValid) {
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
+    if (!resources || !awdl_core_running(gCore)) {
+        resetActivation(true);
+    } else if (clockValid) {
+        const bool resync = !gActivationCommitted || gFullmacGeneration != state.generation ||
+                            gFullmacAppliedGen != state.applied_generation;
+        if (resync) {
+            gFullmacGeneration = state.generation;
+            gFullmacAppliedGen = state.applied_generation;
+            queueFullmac(SWITCH_A3_AWDL_OP_CONFIGURE);
+        }
         if (!gActivationCommitted)
-            gEchoRxCount = 0;
-#endif
-        if (!gActivationCommitted)
-            switch_wlan_probe_activated();
+            gCommittedSinceNs = switch_now_ns();
         gActivationCommitted = true;
     }
     switch_awdl_core_radio_ready(gCore, resources && clockValid);
-    if (gRadioError && awdl_core_running(gCore)) {
-        suspendRadio();
+    if (gRadioError) {
+        if (awdl_core_running(gCore))
+            suspendRadio();
+        if (gRxStarted)
+            stopSoftRx();
     } else if (!clockValid && !gRadioLost && gFacade.enabled) {
         if (awdl_core_running(gCore))
             requestClock();
     }
+    updateFullmacDataReady();
 }
 
-void rearm()
+void rearm(bool refreshed)
 {
-    refreshRadio();
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-    advanceHomeTrial();
-#endif
+    if (!refreshed)
+        refreshRadio();
     if (gCore && awdl_core_running(gCore)) {
         const bool radioClock = gCaps && gCaps->has_tsf_clock;
-        if (radioClock && gFacade.enabled && switch_awdl_radio_clock_try_renew(&gRadioClock, hostNs()))
+        if (radioClock && gFacade.enabled && switch_awdl_radio_clock_try_renew(&gRadioClock, switch_now_ns()))
             requestClock();
         const uint64_t now = nowTsf();
         armTimer(!now && radioClock ? UINT64_MAX : awdl_core_timer(gCore, now));
-    } else if (gTimer) {
-        thread_call_cancel(gTimer);
+    } else {
+        cancelArmedTimer();
     }
+    updateFullmacDataReady();
     switch_a80211_awdl_refresh(&gFacade);
 }
 
-// ---- events to wifip2pd ---------------------------------------------------------------------------------------------
-void wakeEventClient();  // below the user client (sendAsyncResult64 is its protected member)
-
 void postEvent(uint32_t event, const void *payload, uint32_t length)
 {
-    if (!gMonitoring)
-        return;
-    if (a80211_ring_post(&gRing, event, gName, payload, length)) {
-        static unsigned said;
-        if (said++ < 2)
-            IOLog("SwitchWLAN: AWDL: event ring full, event %u dropped (%u so far)\n", event, gRing.dropped);
+    if (gReplayClient) {
+        swlan::net::awdl_event_hub()->postToClient(gReplayClient, event, gName, payload, length);
         return;
     }
-    if (gAsyncArmed && gAsyncClient == gEventClient)
-        wakeEventClient();
+    if (!gEventStage.buf || !__atomic_load_n(&swlan::net::awdl_event_hub()->head, __ATOMIC_ACQUIRE))
+        return;
+    if (a80211_ring_post(&gEventStage, event, gName, payload, length)) {
+        static unsigned said;
+        if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 2u)
+            IOLog("SwitchWLAN: AWDL: event stage ring full, event %u dropped (%u so far)\n", event,
+                  gEventStage.dropped);
+        return;
+    }
+    swlan::net::signal_awdl_net();
 }
 
-// ---- what the core asks of us (gLock held) --------------------------------------------------------------------------
-// The radio's request ids of the core's unicast data frames, until their outcome. A frame whose entry is replaced
-// hears nothing more: the core lets it go and counts it as dropped.
 struct DataTx {
     uint32_t request, order;
     uint16_t token;
 };
-DataTx gDataTx[16];
+
+DataTx gDataTx[32];
 uint32_t gDataTxOrder;
 
 int hostTx(void *, const uint8_t *frame, size_t length, uint16_t freq, uint64_t stayUntil, int noAck)
@@ -579,7 +669,9 @@ void hostSchedule(void *, const struct awdl_chan seq[AWDL_SEQ_SLOTS], uint64_t a
     static struct swlan_chan_slot slots[AWDL_SEQ_SLOTS];
     for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i)
         slots[i] = {awdl_chan_freq(seq[i]), AWDL_EAW_TU * AWDL_TU_US};
-    const struct swlan_chan_seq s = {anchorTsf, AWDL_EAW_TU * AWDL_TU_US * AWDL_SEQ_SLOTS, AWDL_SEQ_SLOTS,
+    const uint64_t anchor =
+        gCaps && !gCaps->has_tsf_clock && gCaps->requires_radio_ready ? gRadioState.clock.tsf_us : anchorTsf;
+    const struct swlan_chan_seq s = {anchor, AWDL_EAW_TU * AWDL_TU_US * AWDL_SEQ_SLOTS, AWDL_SEQ_SLOTS,
                                      radioInfraFreq(), slots};
     const int e = swlan_awdl_chanseq_set(&s);
     const bool rejectedUpdate = e == -EINVAL && gCaps && gCaps->requires_radio_ready && gActivationCommitted;
@@ -594,15 +686,15 @@ void hostSchedule(void *, const struct awdl_chan seq[AWDL_SEQ_SLOTS], uint64_t a
         }
     }
     static unsigned said;
-    if (e < 0 && said++ < 2)
+    if (e < 0 && __atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 2u)
         IOLog("SwitchWLAN: AWDL: the radio refused the channel sequence (%d)\n", e);
 }
 
 void retryPeerPresence()
 {
-    if (gRetryPresenceAfter && hostNs() >= gRetryPresenceAfter) {
+    if (gRetryPresenceAfter && switch_now_ns() >= gRetryPresenceAfter) {
         gRetryPresenceAfter = 0;
-        thread_call_enter(gDeferred);
+        schedulePeerWork();
     }
 }
 
@@ -618,7 +710,7 @@ void hostPeer(void *, const uint8_t address[6], int present, int8_t)
         }
     }
     gPeerWork = true;
-    thread_call_enter(gDeferred);
+    schedulePeerWork();
 }
 
 bool desiredPeer(unsigned index, SwitchWLANPeerIdentity &identity)
@@ -650,30 +742,8 @@ void clearPeerInput(PeerSlot &slot)
     slot.count = 0;
 }
 
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-void logRadioEcho(const uint8_t *eth, size_t length)
-{
-    static uint16_t ids[8];
-    if (!gEchoRxMeta || gEchoRxCount == sizeof ids / sizeof ids[0] || (eth[0] & 1))
-        return;
-    const auto echo = switch_wlan_echo6_read(eth, length, length);
-    if (echo.type != 128 || echo.destination[0] == 0xff)
-        return;
-    for (unsigned i = 0; i < gEchoRxCount; ++i)
-        if (ids[i] == echo.id)
-            return;
-    ids[gEchoRxCount++] = echo.id;
-    char source[SWITCH_WLAN_IPV6_TEXT_LEN], destination[SWITCH_WLAN_IPV6_TEXT_LEN];
-    IOLog("SwitchWLAN: AWDL radio RX echo id %u seq %u src %s dst %s freq %u MHz TSF %llu us session %u epoch %u applied %u\n",
-          echo.id, echo.sequence, switch_wlan_awdl_ipv6_text(echo.source, source),
-          switch_wlan_awdl_ipv6_text(echo.destination, destination), gEchoRxMeta->freq_mhz,
-          static_cast<unsigned long long>(gEchoRxMeta->tsf), gEchoRxMeta->generation,
-          gEchoRxMeta->clock_epoch, gEchoRxMeta->applied_generation);
-}
-#endif
-
 #if DEVELOPMENT || DEBUG
-switch_wlan_awdl_input_facts gQueued;  // hostDeliver's last packet, for the TCP trace (both under gLock)
+switch_wlan_awdl_input_facts gQueued;
 
 void hostQueued(void *, char *line, size_t size)
 {
@@ -688,9 +758,6 @@ void hostDeliver(void *, const uint8_t *eth, size_t length)
 #endif
     if (!gIf || length < ETHER_HDR_LEN)
         return;
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-    logRadioEcho(eth, length);
-#endif
     mbuf_t m = switch_wlan_awdl_input_packet(eth, length);
     if (!m) {
         ifnet_stat_increment_in(gIf, 0, 0, 1);
@@ -727,7 +794,16 @@ void hostDeliver(void *, const uint8_t *eth, size_t length)
             return;
         }
     }
+    if (gInputCount >= kAwdlInputQueueCap) {
+#if DEVELOPMENT || DEBUG
+        gQueued = {};
+#endif
+        mbuf_freem(m);
+        ifnet_stat_increment_in(gIf, 0, 0, 1);
+        return;
+    }
     appendInput(gInputHead, gInputTail, m, m);
+    ++gInputCount;
 }
 
 void hostLog(void *, const char *line)
@@ -742,22 +818,6 @@ void hostProbe(void *, const char *line)
 }
 #endif
 
-// Native backend: the core's firmware requests, in order, from a thread (they wait for the firmware's answer), on
-// the firmware interface the core names; each answer goes back to the core (awdl_core_fw_result), which ends the
-// session on a refused interface creation and resends a refused awdl_payload in its other form.
-struct Iovar {
-    uint32_t generation;
-    int32_t ifidx;
-    uint8_t get;
-    char name[32];
-    uint16_t length;
-    uint8_t value[512];
-};
-
-Iovar gIovars[40];  // the series' bring-up is 18 requests after the creation, a resync 6
-unsigned gIovarHead, gIovarCount;
-bool gIovarBusy;  // one worker drains the queue (a thread call entered while it runs may run again beside it)
-
 int hostIovar(void *, int32_t ifidx, int get, const char *name, const void *buf, size_t length)
 {
     if (gRadioLost)
@@ -765,7 +825,7 @@ int hostIovar(void *, int32_t ifidx, int get, const char *name, const void *buf,
     if (gIovarCount == sizeof gIovars / sizeof gIovars[0] || length > sizeof gIovars[0].value || ifidx < 0 ||
         ifidx > 255) {
         static unsigned said;
-        if (said++ < 4) {
+        if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 4u) {
             IOLog("SwitchWLAN: AWDL: %s not queued (queue %u, %zu bytes, ifidx %d)\n", name, gIovarCount, length,
                   ifidx);
         }
@@ -779,242 +839,186 @@ int hostIovar(void *, int32_t ifidx, int get, const char *name, const void *buf,
     v.length = static_cast<uint16_t>(length);
     if (length)
         memcpy(v.value, buf, length);
-    if (gIovarWork)
-        thread_call_enter(gIovarWork);
+    swlan_awdl_signal_radio();
     return 0;
 }
 
-void iovarWork(thread_call_param_t, thread_call_param_t)
+int hostTxEth(void *, const uint8_t *eth, size_t length)
 {
-    static Iovar v;  // the busy worker's only (gIovarBusy)
-    static uint8_t reply[64];
-    IOLockLock(gLock);
-    if (gIovarBusy) {  // the running worker takes what was queued, in order
-        IOLockUnlock(gLock);
+    return swlan_awdl_eth_tx(eth, length);
+}
+
+void finishRestore()
+{
+    refreshRadio();
+    if (!gAddressChanging && !gRadioLost && !gRadioError && gFacade.enabled && gRadioOpen == 1) {
+        if (!radioChannelsReady() ||
+            (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns()))) {
+            requestClock();
+        } else {
+            gRestorePending = false;
+            if (switch_a80211_awdl_resume(&gFacade, nowTsf()))
+                gRestorePending = true;
+        }
+    }
+    gRestoring = false;
+    rearm();
+    pumpIovars();
+    scheduleDrainIfNeeded();
+}
+
+void onRadioOpenDone(int r, const struct swlan_awdl_caps *caps, void *)
+{
+    if (r >= 0 && caps) {
+        gCapsStorage = *caps;
+        gCaps = &gCapsStorage;
+        __atomic_store_n(&gHasFullmacData, gCaps->has_fullmac_data != 0, __ATOMIC_RELEASE);
+        updateFullmacDataReady();
+        gRadioOpen = 1;
+    } else {
+        IOLog("SwitchWLAN: AWDL: wifip2pd enabled AWDL but the radio did not open for it (%d): AWDL off%s\n", r,
+              r == -ENXIO ? " until the next enable" : "");
+        const bool pending = radioPending(r);
+        if (!pending) {
+            gRadioOpen = -1;
+            gRestorePending = false;
+            gRadioError = r < 0 ? r : -ENXIO;
+        } else {
+            gRadioOpen = 0;
+            gRestorePending = true;
+        }
+    }
+    finishRestore();
+}
+
+void onFullmacCfgDone(int fmErr, const void *, size_t, void *ctx)
+{
+    if (fmErr) {
+        static unsigned fmSaid;
+        if (__atomic_fetch_add(&fmSaid, 1u, __ATOMIC_RELAXED) < 8u)
+            IOLog("SwitchWLAN: AWDL: fullmac op %u failed (%d)\n",
+                  static_cast<unsigned>(reinterpret_cast<uintptr_t>(ctx)), fmErr);
+    }
+    gIovarInFlight = false;
+    pumpIovars();
+}
+
+void onIovarDone(int e, const void *, size_t, void *)
+{
+    gIovarInFlight = false;
+    int status = swlan_is_fwerr(e) ? swlan_fwerr_code(e) : AWDL_FW_NO_ANSWER;
+    if (!e)
+        status = 0;
+    if (status) {
+        static unsigned said;
+        if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 24u) {
+            IOLog("SwitchWLAN: AWDL: %s (%u bytes, ifidx %d) answered %d %s\n", gActiveIovar.name, gActiveIovar.length,
+                  gActiveIovar.ifidx, status, bcme_name(status));
+        }
+    }
+    if (gCore && gActiveIovar.generation == switch_awdl_core_generation(gCore))
+        awdl_core_fw_result(gCore, gActiveIovar.name, status, nowTsf());
+    rearm();
+    pumpIovars();
+    scheduleDrainIfNeeded();
+}
+
+void pumpIovars()
+{
+    if (gIovarInFlight)
+        return;
+    if (gFullmacStopPending || gFullmacConfigPending || gFullmacTlvsPending || gFullmacCoexPending) {
+        static switch_a3_awdl_cfg fmCfg;
+        uint8_t op = SWITCH_A3_AWDL_OP_UPDATE_TLVS;
+        bool resetPeers = false;
+        if (gFullmacStopPending) {
+            op = SWITCH_A3_AWDL_OP_STOP;
+            gFullmacStopPending = false;
+            gFullmacCoexPending = false;
+            gFullmacResetPeers = false;
+        } else if (gFullmacConfigPending) {
+            op = SWITCH_A3_AWDL_OP_CONFIGURE;
+            gFullmacConfigPending = false;
+            gFullmacTlvsPending = false;
+            gFullmacCoexPending = false;
+            resetPeers = gFullmacResetPeers;
+            gFullmacResetPeers = false;
+        } else if (gFullmacTlvsPending) {
+            gFullmacTlvsPending = false;
+        } else {
+            op = SWITCH_A3_AWDL_OP_SET_COEX;
+            gFullmacCoexPending = false;
+        }
+        const size_t fmLen = fillFullmacCfg(op, resetPeers, fmCfg);
+        gIovarInFlight = true;
+        swlan_awdl_fullmac_cfg_async(&fmCfg, fmLen, onFullmacCfgDone,
+                                     reinterpret_cast<void *>(static_cast<uintptr_t>(op)));
         return;
     }
-    gIovarBusy = true;
-    IOLockUnlock(gLock);
-    for (;;) {
-        IOLockLock(gLock);
-        if (!gIovarCount) {
-            gIovarBusy = false;
-            IOLockUnlock(gLock);
-            return;
-        }
-        v = gIovars[gIovarHead];
+    while (gIovarCount) {
+        const Iovar v = gIovars[gIovarHead];
         gIovarHead = (gIovarHead + 1) % (sizeof gIovars / sizeof gIovars[0]);
-        gIovarCount--;
+        --gIovarCount;
         const bool teardown =
             !v.get &&
             (!strcmp(v.name, "interface_remove") ||
              (!strcmp(v.name, "awdl") && v.length == 4 && !(v.value[0] | v.value[1] | v.value[2] | v.value[3])) ||
              ((!strcmp(v.name, "awdl_if") || !strcmp(v.name, "awdl_if2")) && v.length >= 8 &&
               !(v.value[4] | v.value[5] | v.value[6] | v.value[7])));
-        if (!gCore || (v.generation != switch_awdl_core_generation(gCore) && !teardown)) {
-            IOLockUnlock(gLock);
+        if (!gCore || (v.generation != switch_awdl_core_generation(gCore) && !teardown))
             continue;
-        }
-        IOLockUnlock(gLock);
-        size_t got = 0;
-        const size_t replySize = !strcmp(v.name, "interface_create") ? BCM_IFC_V3_LEN : sizeof(reply);
-        const int e = swlan_awdl_var(v.get ? 0 : 1, static_cast<uint8_t>(v.ifidx), v.name, v.value, v.length,
-                                     v.get ? reply : nullptr, v.get ? replySize : 0, &got);
-        int status = swlan_is_fwerr(e) ? swlan_fwerr_code(e) : AWDL_FW_NO_ANSWER;
-        if (!e)
-            status = 0;
-        if (status) {
-            static unsigned said;
-            if (said++ < 24) {
-                IOLog("SwitchWLAN: AWDL: %s (%u bytes, ifidx %d) answered %d %s\n", v.name, v.length, v.ifidx, status,
-                      bcme_name(status));
-            }
-        }
-        IOLockLock(gLock);
-        if (gCore && v.generation == switch_awdl_core_generation(gCore))
-            awdl_core_fw_result(gCore, v.name, status, nowTsf());
-        rearm();
-        IOLockUnlock(gLock);
-    }
-}
-
-// The firmware's AWDL interface takes frames under the radio's gate, and the radio calls the stack (under gLock)
-// from its work loop with that gate held: so a frame is never handed over with gLock held. ifOutput gives the core a
-// stash for the one frame it may send, and passes it on after dropping gLock.
-struct TxStash {
-    size_t length;
-    uint8_t frame[AWDL_MAX_FRAME];
-};
-
-TxStash *gStash;  // only while ifOutput holds gLock
-
-int hostTxEth(void *, const uint8_t *eth, size_t length)
-{
-    if (!gStash || gStash->length || length > sizeof gStash->frame)
-        return -1;
-    memcpy(gStash->frame, eth, length);
-    gStash->length = length;
-    return 0;
-}
-
-#if DEVELOPMENT || DEBUG
-struct EchoTrial {
-    ifnet_t ifp;
-    mbuf_t packet;
-    uint32_t generation;
-    switch_wlan_echo6 echo;
-    bool logged[2];
-};
-EchoTrial gEchoTrial;
-thread_call_t gEchoAfter;
-uint32_t gEchoGeneration;
-unsigned gEchoLogs[2], gEchoTrials;
-uint16_t gLastEchoId;
-uint64_t gLastEchoStart;
-
-switch_wlan_echo6 echoSample(mbuf_t packet)
-{
-    const size_t length = mbuf_pkthdr_len(packet);
-    uint8_t prefix[SWITCH_WLAN_ECHO6_PREFIX];
-    if (length < sizeof prefix || mbuf_copydata(packet, 0, sizeof prefix, prefix))
-        return {};
-    return switch_wlan_echo6_read(prefix, sizeof prefix, length);
-}
-
-void resetEchoBudget(uint32_t generation)
-{
-    if (gEchoGeneration != generation) {
-        gEchoGeneration = generation;
-        gEchoLogs[0] = gEchoLogs[1] = gEchoTrials = 0;
-        gLastEchoStart = 0;
-    }
-}
-
-bool stageEcho(ifnet_t ifp, mbuf_t packet, const switch_wlan_echo6 &echo)
-{
-    if (echo.type != 128)
-        return false;
-    IOLockLock(gLock);
-    const uint32_t generation = switch_awdl_core_generation(gCore);
-    resetEchoBudget(generation);
-    const uint64_t now = hostNs();
-    const bool eligible = !gEchoTrial.ifp && gEchoTrials < 8 &&
-                          (!gLastEchoStart || (echo.id != gLastEchoId && now - gLastEchoStart > 3000000000ULL));
-    const bool stage = eligible && gIf == ifp && awdl_core_running(gCore) && !ifnet_reference(ifp);
-    if (stage) {
-        gEchoTrial = {ifp, packet, generation, echo, {false, false}};
-        gLastEchoId = echo.id;
-        gLastEchoStart = now;
-        ++gEchoTrials;
-        if (gCaps && gCaps->requires_radio_ready)
-            switch_wlan_a3_echo_snapshot(gRadioState.generation, gRadioState.clock.epoch, echo.id, echo.sequence);
-        thread_call_enter(gDeferred);
-    }
-    IOLockUnlock(gLock);
-    return stage;
-}
-
-void logEcho(ifnet_t ifp, bool input, const switch_wlan_echo6 &echo, int status)
-{
-    if (!echo.type)
+        gActiveIovar = v;
+        gIovarInFlight = true;
+        const size_t replySize = !strcmp(v.name, "interface_create") ? BCM_IFC_V3_LEN : 64u;
+        swlan_awdl_var_async(v.get ? 0 : 1, static_cast<uint8_t>(v.ifidx), v.name, v.value, v.length,
+                             v.get ? replySize : 0, onIovarDone, nullptr);
         return;
-    IOLockLock(gLock);
-    const uint32_t generation = switch_awdl_core_generation(gCore);
-    resetEchoBudget(generation);
-    auto &count = gEchoLogs[input ? 0 : 1];
-    const bool selected = gEchoTrial.ifp == ifp && gEchoTrial.generation == generation &&
-                          gEchoTrial.echo.id == echo.id && gEchoTrial.echo.sequence == echo.sequence;
-    auto &logged = gEchoTrial.logged[input ? 0 : 1];
-    const bool log = (selected && !logged) || count < 16;
-    if (selected)
-        logged = true;
-    if (count < 16)
-        ++count;
-    IOLockUnlock(gLock);
-    if (log) {
-        char source[SWITCH_WLAN_IPV6_TEXT_LEN], destination[SWITCH_WLAN_IPV6_TEXT_LEN];
-        IOLog("SwitchWLAN: AWDL ICMPv6 %s type %u id %u seq %u status %d ifindex %u generation %u "
-              "src %s dst %s checksum %#x\n", input ? "ifnet_input" : "ifOutput", echo.type, echo.id, echo.sequence,
-              status, ifnet_index(ifp), generation, switch_wlan_awdl_ipv6_text(echo.source, source),
-              switch_wlan_awdl_ipv6_text(echo.destination, destination), echo.checksum);
     }
 }
 
-void snapshotEcho(const char *stage, const EchoTrial &trial)
+void radioWorkCb(void *)
 {
-    switch_wlan_echo_counters counts = {};
-    switch_wlan_awdl_echo_counters(trial.ifp, trial.echo.source, &counts);
-    IOLog("SwitchWLAN: AWDL echo %s ifindex %u generation %u id %u seq %u requests %llu replies %llu "
-          "stats-error %d neighbor-state %d neighbor-error %d\n", stage, ifnet_index(trial.ifp), trial.generation,
-          trial.echo.id, trial.echo.sequence, counts.input_requests, counts.output_replies, counts.stats_error,
-          counts.neighbor_state, counts.neighbor_error);
+    if (!gAddressChanging && !gRestoring && gRestorePending && gFacade.enabled && !gRadioLost && !gRadioError) {
+        if (gRadioOpen == 0) {
+            gRadioOpen = 2;
+            gRestoring = true;
+            swlan_awdl_open_async(onRadioOpenDone, nullptr);
+        } else if (gRadioOpen == 1) {
+            gRestoring = true;
+            finishRestore();
+        } else if (gRadioOpen < 0) {
+            gRestorePending = false;
+            gRadioError = -ENXIO;
+            rearm();
+        }
+    }
+    pumpIovars();
 }
 
-void echoAfter(thread_call_param_t, thread_call_param_t)
-{
-    IOLockLock(gLock);
-    const auto trial = gEchoTrial;
-    const bool valid = trial.ifp && gIf == trial.ifp && trial.generation == switch_awdl_core_generation(gCore);
-    gEchoTrial = {};
-    IOLockUnlock(gLock);
-    if (valid)
-        snapshotEcho("after", trial);
-    if (trial.ifp)
-        ifnet_release(trial.ifp);
-}
-#endif
-
-#if DEVELOPMENT || DEBUG
-void deliverPackets(ifnet_t ifp, mbuf_t input, bool measured = false)
-#else
 void deliverPackets(ifnet_t ifp, mbuf_t input)
-#endif
 {
-    for (mbuf_t m = input, next = nullptr; m; m = next) {
-        next = mbuf_nextpkt(m);
-        mbuf_setnextpkt(m, nullptr);
+    struct ifnet_stat_increment_param inc = {};
+    for (mbuf_t m = input; m; m = mbuf_nextpkt(m)) {
         const size_t length = mbuf_pkthdr_len(m);
-#if DEVELOPMENT || DEBUG
-        const auto echo = echoSample(m);
-        if (echo.type == 128 && stageEcho(ifp, m, echo))
-            continue;
-#endif
         bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
         mbuf_pkthdr_setheader(m, mbuf_data(m));
         mbuf_adj(m, ETHER_HDR_LEN);
-#if DEVELOPMENT || DEBUG
-        if (measured) {
-            uint16_t sum = 0;
-            const auto error = mbuf_len(m) < 40 ? EMSGSIZE : mbuf_inet6_cksum(m, IPPROTO_ICMPV6, 40, echo.payload, &sum);
-            IOLog("SwitchWLAN: AWDL echo checksum id %u seq %u residue %#x error %d\n",
-                  echo.id, echo.sequence, sum, error);
-#if defined(SWITCH_IPSW_KIND_24B119)
-            const int tagError = switch_awdl_echo_mark(m);
-            if (tagError)
-                IOLog("SwitchWLAN: XNU echo tag failed id %u seq %u errno %d\n", echo.id, echo.sequence, tagError);
-#endif
-        }
-#endif
-        struct ifnet_stat_increment_param inc = {};
-        inc.packets_in = 1;
-        inc.bytes_in = static_cast<uint32_t>(length);
-        const errno_t inputStatus = ifnet_input(ifp, m, &inc);
-#if DEVELOPMENT || DEBUG
-        logEcho(ifp, true, echo, inputStatus);
-#else
-        (void)inputStatus;
-#endif
+        ++inc.packets_in;
+        inc.bytes_in += static_cast<uint32_t>(length);
     }
+    (void)ifnet_input(ifp, input, &inc);
 }
 
 void drain()
 {
-    IOLockLock(gLock);
-    mbuf_t input = gInputHead;
-    gInputHead = gInputTail = nullptr;
-    ifnet_t ifp = gIf;
-    const bool retained = input && ifp && !ifnet_reference(ifp);
-    IOLockUnlock(gLock);
+    mbuf_t input = nullptr;
+    ifnet_t ifp = nullptr;
+    bool retained = false;
+    radioLocked([&] {
+        input = takeInputQueue();
+        ifp = gIf;
+        retained = input && ifp && !ifnet_reference(ifp);
+    });
     if (retained) {
         deliverPackets(ifp, input);
         ifnet_release(ifp);
@@ -1033,93 +1037,87 @@ bool otherRoute(unsigned index, const SwitchWLANPeerIdentity &peer)
     return false;
 }
 
-#if DEVELOPMENT || DEBUG
-void measureEcho()
+void deferredPeerWork()
 {
-    IOLockLock(gLock);
-    const auto trial = gEchoTrial;
-    if (!trial.packet) {
-        IOLockUnlock(gLock);
+    ifnet_t ifp = nullptr;
+    radioLocked([&] {
+        if (gIf && !ifnet_reference(gIf))
+            ifp = gIf;
+    });
+    if (!ifp)
         return;
-    }
-    gEchoTrial.packet = nullptr;
-    const bool valid = gIf == trial.ifp && trial.generation == switch_awdl_core_generation(gCore);
-    if (!valid)
-        gEchoTrial = {};
-    IOLockUnlock(gLock);
-    if (!valid) {
-        mbuf_freem(trial.packet);
-        ifnet_release(trial.ifp);
-        return;
-    }
-    snapshotEcho("before", trial);
-    IOLockLock(gLock);
-    const bool current = gIf == trial.ifp && trial.generation == switch_awdl_core_generation(gCore);
-    IOLockUnlock(gLock);
-    if (current)
-        deliverPackets(trial.ifp, trial.packet, true);
-    else
-        mbuf_freem(trial.packet);
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
-    thread_call_enter_delayed(gEchoAfter, deadline);
-}
-#endif
 
-void deferredWork(thread_call_param_t, thread_call_param_t)
-{
-#if DEVELOPMENT || DEBUG
-    measureEcho();
-#endif
-    IOLockLock(gLock);
-    ifnet_t ifp = gIf;
-    if (!ifp || ifnet_reference(ifp)) {
-        IOLockUnlock(gLock);
-        return;
-    }
     bool failed = false;
     const PeerChange passes[] = {PeerChange::Remove, PeerChange::Add};
     for (PeerChange pass : passes) {
-        for (unsigned i = 0; i < AWDL_MAX_PEERS && gIf == ifp; ++i) {
-            auto &slot = gPeers[i];
-            SwitchWLANPeerIdentity desired = {};
-            const auto *want = desiredPeer(i, desired) ? &desired : nullptr;
-            if (slot.head && (!want || !slot.bufferedFor.same(desired)))
-                clearPeerInput(slot);
-            const auto change = slot.presence.change(want);
-            if (change != pass || (change == PeerChange::Add && otherRoute(i, desired)))
+        for (unsigned i = 0; i < AWDL_MAX_PEERS; ++i) {
+            PeerChange change = PeerChange::None;
+            SwitchWLANPeerIdentity request = {};
+            bool sameIf = true;
+            radioLocked([&] {
+                if (gIf != ifp) {
+                    sameIf = false;
+                    return;
+                }
+                auto &slot = gPeers[i];
+                SwitchWLANPeerIdentity desired = {};
+                const auto *want = desiredPeer(i, desired) ? &desired : nullptr;
+                if (slot.head && (!want || !slot.bufferedFor.same(desired)))
+                    clearPeerInput(slot);
+                const auto c = slot.presence.change(want);
+                if (c != pass || (c == PeerChange::Add && otherRoute(i, desired)))
+                    return;
+                change = c;
+                request = c == PeerChange::Add ? desired : slot.presence.installed;
+            });
+            if (!sameIf)
+                break;
+            if (change == PeerChange::None)
                 continue;
-            const auto request = change == PeerChange::Add ? desired : slot.presence.installed;
-            IOLockUnlock(gLock);
+
             uint32_t flags = 0;
             const int error =
                 switch_wlan_awdl_neighbor_update(ifp, request.address, change == PeerChange::Add, request.rssi, &flags);
-            IOLockLock(gLock);
-            if (gIf != ifp)
+
+            radioLocked([&] {
+                if (gIf != ifp) {
+                    sameIf = false;
+                    return;
+                }
+                if (error && change == PeerChange::Add) {
+                    if (!failed && !gRetryPresenceAfter)
+                        IOLog("SwitchWLAN: AWDL neighbor add failed (%d)\n", error);
+                    failed = true;
+                    return;
+                }
+                if (error) {
+                    const uint8_t *a = request.address;
+                    IOLog(
+                        "SwitchWLAN: AWDL neighbor remove failed (%d): %02x:%02x:%02x:%02x:%02x:%02x route flags %#x\n",
+                        error, a[0], a[1], a[2], a[3], a[4], a[5], flags);
+                }
+                auto &slot = gPeers[i];
+                SwitchWLANPeerIdentity desired = {};
+                const auto *want = desiredPeer(i, desired) ? &desired : nullptr;
+                const int publish = slot.presence.complete(change, request, want);
+                if (publish)
+                    a80211_awdl_peer(&gFacade, request.address, publish > 0, request.rssi);
+                if (want && slot.presence.ready(desired) && slot.head && slot.bufferedFor.same(desired)) {
+                    appendInput(gInputHead, gInputTail, slot.head, slot.tail);
+                    gInputCount += slot.count;
+                    slot.head = slot.tail = nullptr;
+                    slot.count = 0;
+                }
+            });
+            if (!sameIf)
                 break;
-            if (error && change == PeerChange::Add) {
-                if (!failed && !gRetryPresenceAfter)
-                    IOLog("SwitchWLAN: AWDL neighbor add failed (%d)\n", error);
-                failed = true;
-                continue;
-            }
-            if (error) {
-                const uint8_t *a = request.address;
-                IOLog("SwitchWLAN: AWDL neighbor remove failed (%d): %02x:%02x:%02x:%02x:%02x:%02x route flags %#x\n",
-                      error, a[0], a[1], a[2], a[3], a[4], a[5], flags);
-            }
-            want = desiredPeer(i, desired) ? &desired : nullptr;
-            const int publish = slot.presence.complete(change, request, want);
-            if (publish)
-                a80211_awdl_peer(&gFacade, request.address, publish > 0, request.rssi);
-            if (want && slot.presence.ready(desired) && slot.head && slot.bufferedFor.same(desired)) {
-                appendInput(gInputHead, gInputTail, slot.head, slot.tail);
-                slot.head = slot.tail = nullptr;
-                slot.count = 0;
-            }
         }
     }
-    if (ifp == gIf) {
+
+    bool needMore = false;
+    radioLocked([&] {
+        if (ifp != gIf)
+            return;
         gPeerWork = false;
         for (unsigned i = 0; i < AWDL_MAX_PEERS; ++i) {
             SwitchWLANPeerIdentity desired = {};
@@ -1129,86 +1127,73 @@ void deferredWork(thread_call_param_t, thread_call_param_t)
             }
         }
         if (failed)
-            gRetryPresenceAfter = hostNs() + 1000000000ULL;
+            gRetryPresenceAfter = switch_now_ns() + 1000000000ULL;
         else if (gPeerWork)
-            thread_call_enter(gDeferred);
+            needMore = true;
         else
             gRetryPresenceAfter = 0;
-    }
-    IOLockUnlock(gLock);
+    });
     ifnet_release(ifp);
+    if (needMore)
+        schedulePeerWork();
     drain();
 }
 
-// Once a minute, to the unified log (not the console): whether the firmware's AWDL frames and events arrive at all.
-void statsLine()
+bool statsLine()
 {
-#if DEVELOPMENT || DEBUG
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     static uint64_t last;
-    const uint64_t ns = hostNs();
+    const uint64_t ns = switch_now_ns();
     if (ns - last < 60000000000ULL || !gCore)
-        return;
+        return false;
     last = ns;
     const awdl_stats *st = awdl_core_stats(gCore);
-    char soft[160] = "";
-    switch_wlan_soft_stat(soft, sizeof(soft));
     os_log(
         OS_LOG_DEFAULT,
         "SwitchWLAN: AWDL stats: ifidx %d, fw events %u (unknown %u), AWs %u, frames %u parsed %u bad %u, fw role %d "
         "(%u), peers +%u -%u, syncs %u, iovars %u refused %u skipped %u, data rx %u tx %u drop %u bad %u refused %u "
-        "not-AWDL %u, sent PSF %u MIF %u, sync error %d us, resyncs %u%s",
+        "not-AWDL %u, sent PSF %u MIF %u, sync error %d us, resyncs %u",
         awdl_core_fw_ifidx(gCore), st->fw_events, st->fw_unknown, st->aws, st->fw_frames, st->af_rx, st->af_bad,
         st->fw_role, st->roles, st->peer_adds, st->peer_dels, st->syncs_pushed, st->iovars, st->iovar_refused,
         st->iovar_skipped, st->data_rx, st->data_tx, st->data_drop, st->data_bad, st->tx_refused, st->data_not_awdl,
-        st->psf_tx, st->mif_tx, st->last_sync_error_us, st->resyncs, soft);
+        st->psf_tx, st->mif_tx, st->last_sync_error_us, st->resyncs);
+    return gCaps && gCaps->has_fullmac_awdl && gActivationCommitted;
+#else
+    return false;
 #endif
 }
 
-void timerFired(thread_call_param_t, thread_call_param_t)
+void timerFired(void *)
 {
-    IOLockLock(gLock);
+    gArmedTimerHostNs = UINT64_MAX;
     refreshRadio();
     if (gCore && switch_awdl_core_ready(gCore))
         awdl_core_set_infra(gCore, radioInfraFreq(), nowTsf());
-    rearm();
-    statsLine();
-    IOLockUnlock(gLock);
-    drain();
-}
-
-// ---- the radio's callbacks -------------------------------------------------------------------------------------------
-#if DEVELOPMENT || DEBUG
-enum class ActionDisposition { Gated, Stopped, Ignored, Malformed, Accepted };
-
-void logA3RxAction(const uint8_t *frame, size_t length, const swlan_rx_meta &meta,
-                   const swlan::SwitchAwdlRxAction &action, ActionDisposition disposition)
-{
-    const char *const names[] = {"gated", "stopped", "ignored", "malformed", "accepted"};
-    int parseResult = 1;  // awdl_af_parse returns zero or a negative error. One marks a skipped parse.
-    if (disposition == ActionDisposition::Accepted)
-        parseResult = 0;
-    else if (disposition == ActionDisposition::Ignored || disposition == ActionDisposition::Malformed) {
-        awdl_af decoded;
-        parseResult = awdl_af_parse(frame, length, &decoded);
+    rearm(true);
+    const bool logFullmac = statsLine();
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+    if (logFullmac) {
+        swlan_awdl_fullmac_status_async(
+            [](int err, const void *reply, size_t len, void *) {
+                if (err || !reply || len < sizeof(switch_a3_awdl_status))
+                    return;
+                switch_a3_awdl_status fm = {};
+                memcpy(&fm, reply, sizeof fm);
+                if (fm.magic == SWITCH_A3_AWDL_CFG_MAGIC) {
+                    os_log(OS_LOG_DEFAULT,
+                           "SwitchWLAN: AWDL fullmac: active %u role %u peers %u psf %u mif %u rx %u filt %u fwd %u "
+                           "resyncs %u",
+                           fm.active, fm.role, fm.peer_count, fm.psf_tx, fm.mif_tx, fm.af_rx, fm.af_filtered,
+                           fm.af_forwarded, fm.resyncs);
+                }
+            },
+            nullptr);
     }
-
-    char oui[7] = "-";
-    if (action.oui >= 0)
-        snprintf(oui, sizeof oui, "%06x", static_cast<unsigned>(action.oui));
-    IOLog("SwitchWLAN: A3 action RX fc %#x order %u retry %u seq %u frag %u "
-          "src %02x:%02x:%02x:%02x:%02x:%02x dst %02x:%02x:%02x:%02x:%02x:%02x "
-          "bssid %02x:%02x:%02x:%02x:%02x:%02x no-fcs-bytes %zu channel %u freq %u MHz TSF %llu "
-          "session %u epoch %u applied %u body-offset %u category %d BA-action %d OUI %s Apple-type %d "
-          "version %d subtype %d core %s parse %d\n",
-          action.fc, action.fc >> 15, (action.fc >> 11) & 1u, action.sequenceControl >> 4, action.sequenceControl & 15u,
-          frame[10], frame[11], frame[12], frame[13], frame[14], frame[15], frame[4], frame[5], frame[6], frame[7],
-          frame[8], frame[9], frame[16], frame[17], frame[18], frame[19], frame[20], frame[21], length,
-          awdl_chan_of_freq(meta.freq_mhz).number, meta.freq_mhz, static_cast<unsigned long long>(meta.tsf),
-          meta.generation, meta.clock_epoch, meta.applied_generation, action.headerBytes, action.category,
-          action.blockAckAction, oui, action.appleType, action.version, action.subtype,
-          names[static_cast<unsigned>(disposition)], parseResult);
-}
+#else
+    (void)logFullmac;
 #endif
+    scheduleDrainIfNeeded();
+}
 
 void radioRx(void *, const uint8_t *frame, size_t length, const struct swlan_rx_meta *meta)
 {
@@ -1217,40 +1202,25 @@ void radioRx(void *, const uint8_t *frame, size_t length, const struct swlan_rx_
             return;
         length -= 4;
     }
-    IOLockLock(gLock);
-    refreshRadio();
     const bool stamped = gCaps && gCaps->has_tsf_clock;
-    const bool admitted = stamped ? gActivationCommitted && gRxStarted && gRadioState.ready && meta && meta->tsf &&
-                                      meta->generation == gRadioState.generation &&
-                                      meta->clock_epoch == gRadioState.clock.epoch &&
-                                      meta->applied_generation == gRadioState.applied_generation
-                                  : gCore && switch_awdl_core_ready(gCore);
-#if DEVELOPMENT || DEBUG
-    swlan::SwitchAwdlRxAction sample{};
-    const bool candidate = stamped && gCaps->requires_radio_ready && meta && meta->tsf && meta->generation &&
-                           meta->clock_epoch && meta->applied_generation &&
-                           swlan::switch_awdl_rx_action(frame, length, sample);
-    auto disposition = ActionDisposition::Gated;
-#endif
+    auto stampedReady = [&]() {
+        return gActivationCommitted && gRxStarted && gRadioState.ready && meta && meta->tsf &&
+               meta->generation == gRadioState.generation && meta->clock_epoch == gRadioState.clock.epoch &&
+               meta->applied_generation == gRadioState.applied_generation;
+    };
+    const bool fastAdmitted = stamped && stampedReady();
+    if (!fastAdmitted)
+        refreshRadio();
+    const bool admitted = fastAdmitted || (stamped ? stampedReady() : gCore && switch_awdl_core_ready(gCore));
     if (gCore && admitted) {
         const bool action = length >= 24 && (frame[0] & 0xfc) == 0xd0;
         const uint32_t parsed = action ? awdl_core_stats(gCore)->af_rx : 0;
-#if DEVELOPMENT || DEBUG
-        const uint32_t bad = candidate ? awdl_core_stats(gCore)->af_bad : 0;
-        const bool canParse = candidate && awdl_core_running(gCore);
-#endif
         const struct awdl_rx_meta m = {meta && meta->tsf ? meta->tsf : nowTsf(),
                                        meta ? meta->freq_mhz : static_cast<uint16_t>(0),
                                        meta ? meta->rssi_dbm : static_cast<int8_t>(-90)};
 #if defined(SWITCH_IPSW_KIND_24B119)
-#if DEVELOPMENT || DEBUG
-        gEchoRxMeta = stamped ? meta : nullptr;
-#endif
         const bool service = awdl_core_rx(gCore, frame, length, &m);
-#if DEVELOPMENT || DEBUG
-        gEchoRxMeta = nullptr;
-#endif
-        if (service && gMonitoring) {
+        if (service && __atomic_load_n(&swlan::net::awdl_event_hub()->head, __ATOMIC_ACQUIRE)) {
             static uint8_t event[A80211_RING_MAX_PAYLOAD];
             const auto size = switch_a80211_awdl_action_rx(event, sizeof event, frame, length, &m);
             if (size)
@@ -1261,52 +1231,54 @@ void radioRx(void *, const uint8_t *frame, size_t length, const struct swlan_rx_
 #endif
         if (action && awdl_core_stats(gCore)->af_rx != parsed) {
             retryPeerPresence();
-#if DEVELOPMENT || DEBUG
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
             if (length > 30) {
                 gRawPsf += frame[30] == AWDL_SUBTYPE_PSF;
                 gRawMif += frame[30] == AWDL_SUBTYPE_MIF;
             }
 #endif
         }
-#if DEVELOPMENT || DEBUG
-        if (candidate) {
-            const awdl_stats *stats = awdl_core_stats(gCore);
-            if (!canParse)
-                disposition = ActionDisposition::Stopped;
-            else if (stats->af_rx != parsed)
-                disposition = ActionDisposition::Accepted;
-            else if (stats->af_bad != bad)
-                disposition = ActionDisposition::Malformed;
-            else
-                disposition = ActionDisposition::Ignored;
-        }
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
         gRawData += length >= 24 && (frame[0] & 0x0c) == 8;
 #endif
-        rearm();
+        if (action || !gCaps || !gCaps->has_fullmac_awdl)
+            rearm(true);
     }
-#if DEVELOPMENT || DEBUG
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     else if (stamped) {
         ++gRawRxGated;
     }
-    const bool discovery = sample.kind == swlan::SwitchAwdlRxActionKind::Psf ||
-                           sample.kind == swlan::SwitchAwdlRxActionKind::Mif;
-    const bool unexpected = disposition == ActionDisposition::Malformed || disposition == ActionDisposition::Gated ||
-                            disposition == ActionDisposition::Stopped ||
-                            (discovery && disposition != ActionDisposition::Accepted);
-    const bool selected = candidate && gA3RxActionBudget.take(sample, unexpected);
 #endif
-    IOLockUnlock(gLock);
-#if DEVELOPMENT || DEBUG
-    if (selected)
-        logA3RxAction(frame, length, *meta, sample, disposition);
-#endif
-    drain();
+    scheduleDrainIfNeeded();
 }
 
-// Native backend: the firmware's AWDL events and the frames of its AWDL interface.
+void fullmacEvent(void *, const void *raw, size_t length)
+{
+    if (!raw || length != sizeof(switch_a3_awdl_event))
+        return;
+    switch_a3_awdl_event ev = {};
+    memcpy(&ev, raw, sizeof ev);
+    if (ev.magic != SWITCH_A3_AWDL_EVENT_MAGIC || ev.version != SWITCH_A3_AWDL_EVENT_VERSION || ev.size != sizeof ev)
+        return;
+    if (gCore && awdl_core_running(gCore) && !gAddressChanging) {
+        const uint64_t now = nowTsf();
+        if (ev.type == SWITCH_A3_AWDL_EVT_PEER_UP || ev.type == SWITCH_A3_AWDL_EVT_PEER_DOWN) {
+            switch_awdl_core_fw_peer(gCore, ev.addr, ev.type == SWITCH_A3_AWDL_EVT_PEER_UP, ev.rssi, ev.awdl_version,
+                                     ev.device_class, ev.hostname, now);
+            retryPeerPresence();
+        } else if (ev.type == SWITCH_A3_AWDL_EVT_ROLE_CHANGED) {
+            const enum awdl_role role = ev.role == 2u   ? AWDL_ROLE_FOLLOWER
+                                        : ev.role == 1u ? AWDL_ROLE_ROOT
+                                                        : AWDL_ROLE_OFF;
+            switch_awdl_core_fw_role(gCore, role, ev.root, ev.parent, ev.root_metric, ev.root_counter, ev.hops);
+        }
+        rearm();
+    }
+    scheduleDrainIfNeeded();
+}
+
 void fwEvent(void *, const struct swlan_fw_event *e, const uint8_t *data, size_t length)
 {
-    IOLockLock(gLock);
     if (gCore && awdl_core_running(gCore)) {
         const struct awdl_fw_event fe = {
             e->type,  e->status,   e->reason, {e->addr[0], e->addr[1], e->addr[2], e->addr[3], e->addr[4], e->addr[5]},
@@ -1314,57 +1286,85 @@ void fwEvent(void *, const struct swlan_fw_event *e, const uint8_t *data, size_t
         awdl_core_fw_event(gCore, &fe, data, length, nowTsf());
         rearm();
     }
-    IOLockUnlock(gLock);
-    drain();
+    scheduleDrainIfNeeded();
 }
 
-// The firmware's AWDL interface: 802.3 frames with the AWDL data header, which the core strips (hostDeliver).
 void ethRx(void *, const uint8_t *frame, size_t length)
 {
-    IOLockLock(gLock);
     if (gCore && awdl_core_running(gCore))
         awdl_core_rx_eth(gCore, frame, length, nowTsf());
-    IOLockUnlock(gLock);
-    drain();
+    scheduleDrainIfNeeded();
+}
+
+void ethRxDirect(void *, const uint8_t *eth, size_t length)
+{
+    if (gCore && awdl_core_running(gCore) && !gAddressChanging)
+        hostDeliver(nullptr, eth, length);
+    scheduleDrainIfNeeded();
+}
+
+bool hostDeliverLoan(void *, uint8_t *base, uint32_t offset, size_t length, size_t bufferSize, uint32_t id,
+                     swlan_rx_release_fn release, void *releaseContext)
+{
+    if (length < ETHER_HDR_LEN)
+        return false;
+    ifnet_t ifp = (!gPeerWork && !gAddressChanging && gCore && awdl_core_running(gCore)) ? gIf : nullptr;
+    if (!ifp || gInputCount >= kAwdlInputQueueCap)
+        return false;
+    mbuf_t m = swlan::net::attachRxLoan(base, offset, length, bufferSize, id, release, releaseContext);
+    if (!m)
+        return false;
+    mbuf_pkthdr_setrcvif(m, ifp);
+    appendInput(gInputHead, gInputTail, m, m);
+    ++gInputCount;
+    scheduleDrainIfNeeded();
+    return true;
+}
+
+void onAwdlTxReady(void *)
+{
+    // Called under radioLocked (SwitchWLAN::gate_), which serializes gIf teardown before ifnet_detach; ifnet_start
+    // only takes the leaf if_start_lock spin-mutex and wakes ifnet_start_awdl0 (IFEF_TXSTART never re-enters).
+    if (gIf && __atomic_load_n(&gFullmacDataReady, __ATOMIC_ACQUIRE))
+        ifnet_start(gIf);
 }
 
 void radioEvent(void *, const struct swlan_awdl_event *e)
 {
-    IOLockLock(gLock);
     if (e->generation && (e->type == SWLAN_AWDL_RADIO_DOWN || e->type == SWLAN_AWDL_RADIO_UP ||
                           e->type == SWLAN_AWDL_RECOVERY_REQUIRED)) {
         swlan_awdl_state state = {};
-        if (!swlan_awdl_get_state(&state) && state.generation != e->generation) {
-            IOLockUnlock(gLock);
+        if (!swlan_awdl_get_state(&state) && state.generation != e->generation)
             return;
-        }
     }
     if (e->type == SWLAN_AWDL_CHIP_LOST || e->type == SWLAN_AWDL_RADIO_DOWN ||
         e->type == SWLAN_AWDL_RECOVERY_REQUIRED) {
         IOLog("SwitchWLAN: AWDL: the radio was lost; requested AWDL state retained for recovery\n");
         gRadioLost = true;
         gIovarHead = gIovarCount = 0;
+        gIovarInFlight = false;
         suspendRadio();
         switch_awdl_radio_clock_clear(&gRadioClock);
         gClockRequest = {};
         gRadioError = 0;
+        gRadioFaultStreak = 0;
         gRxStarted = false;
-        __atomic_store_n(&gRadioOpen, 0, __ATOMIC_RELEASE);
+        gRadioOpen = 0;
+        gRestoring = false;
+        rearm(false);
     } else {
         const bool powered = e->type == SWLAN_AWDL_RADIO_UP;
         if (powered) {
             gRadioLost = false;
             gRadioError = 0;
+            gRadioFaultStreak = 0;
         }
         const bool stateEvent = powered || e->type == SWLAN_AWDL_CONFIG_CHANGED || e->type == SWLAN_AWDL_CLOCK_CHANGED;
         if (gRadioLost && stateEvent) {
-            if (gCaps && gCaps->requires_radio_ready && (!e->generation || e->generation == gRadioState.generation)) {
-                IOLockUnlock(gLock);
+            if (gCaps && gCaps->requires_radio_ready && (!e->generation || e->generation == gRadioState.generation))
                 return;
-            }
             gRadioLost = false;
         } else if (e->generation && gRadioState.generation && e->generation != gRadioState.generation && !stateEvent) {
-            IOLockUnlock(gLock);
             return;
         }
         if (e->type == SWLAN_AWDL_CLOCK_CHANGED)
@@ -1373,44 +1373,42 @@ void radioEvent(void *, const struct swlan_awdl_event *e)
             gClockRequest.blocked = 0;
         const uint32_t credits = gRadioState.tx_credits, applied = gRadioState.applied_generation;
         refreshRadio();
-        const bool reopened = stateEvent && gRadioState.tx_credits && (!credits || applied != gRadioState.applied_generation);
+        const bool reopened =
+            stateEvent && gRadioState.tx_credits && (!credits || applied != gRadioState.applied_generation);
         if (e->type == SWLAN_AWDL_TXDONE && gCore)
             dataTxDone(*e);
         if (reopened || e->type == SWLAN_AWDL_TXDONE || e->type == SWLAN_AWDL_TX_CREDIT)
             if (gCore && (!gCaps || !gCaps->has_tsf_clock || !e->clock_epoch || e->clock_epoch == gRadioClock.epoch))
                 switch_awdl_core_tx_ready(gCore, nowTsf());
-        if (stateEvent && gRestorePending && gFacade.enabled && !gRadioError && gRadioWork)
-            thread_call_enter(gRadioWork);
+        if (stateEvent && gRestorePending && gFacade.enabled && !gRadioError)
+            swlan_awdl_signal_radio();
+        rearm(true);
     }
-    rearm();
-    IOLockUnlock(gLock);
-    drain();
+    scheduleDrainIfNeeded();
 }
 
-// ---- the facade's operations (gLock held) ---------------------------------------------------------------------------
 int opStart(void *)
 {
     if (gAddressChanging) {
         gRestorePending = true;
         return EINPROGRESS;
     }
-    const int open = __atomic_load_n(&gRadioOpen, __ATOMIC_ACQUIRE);
-    if (open < 0)
+    if (gRadioOpen < 0)
         return ENXIO;
     const int registered = swlan_awdl_events(radioEvent, nullptr);
     if (registered < 0)
         return -registered;
-    if (gRadioLost || !open) {
+    if (gRadioLost || gRadioOpen != 1) {
         gRestorePending = true;
-        if (!gRadioLost)
-            thread_call_enter(gRadioWork);
+        if (!gRadioLost && gRadioOpen == 0)
+            swlan_awdl_signal_radio();
         return EINPROGRESS;
     }
     refreshRadio();
     if (gRadioError)
         return gRadioError < 0 ? -gRadioError : gRadioError;
     if (!radioChannelsReady() ||
-        (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, hostNs()))) {
+        (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, switch_now_ns()))) {
         gRestorePending = true;
         requestClock();
         return EINPROGRESS;
@@ -1437,6 +1435,12 @@ int opStart(void *)
             e = swlan_awdl_rx_filter(gMac, awdl_bssid, 0);
         if (e >= 0)
             e = swlan_awdl_rx_start(radioRx, nullptr);
+        if (e >= 0 && gCaps && gCaps->has_fullmac_awdl)
+            e = swlan_awdl_fullmac_events(fullmacEvent, nullptr);
+        if (e >= 0 && gCaps && gCaps->has_fullmac_data)
+            e = swlan_awdl_eth_rx_loan(ethRxDirect, hostDeliverLoan, nullptr);
+        if (e >= 0 && gCaps && gCaps->has_fullmac_data)
+            e = swlan_awdl_tx_ready(onAwdlTxReady, nullptr);
         if (e < 0) {
             IOLog("SwitchWLAN: AWDL: the radio refused receive configuration (%d): AWDL off\n", e);
             const bool pending = radioPending(e);
@@ -1449,30 +1453,27 @@ int opStart(void *)
         }
         gRxStarted = true;
     }
+    updateFullmacDataReady();
     return 0;
 }
 
 int opActive(void *)
 {
-    return gCaps && (gCaps->requires_radio_ready || gCaps->has_tsf_clock)
-               ? gActivationCommitted
-               : gCore && switch_awdl_core_ready(gCore);
+    return gCaps && (gCaps->requires_radio_ready || gCaps->has_tsf_clock) ? gActivationCommitted
+                                                                          : gCore && switch_awdl_core_ready(gCore);
 }
 
 void opStop(void *)
 {
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-    endHomeTrial("disabled");
-#endif
-    gActivationCommitted = false;
+    resetActivation();
     gRestorePending = false;
-    if (gTimer)
-        thread_call_cancel(gTimer);
-    if (gSoft) {  // native: the core's "awdl_if down" stops the firmware; its events stay on
-        swlan_awdl_chanseq_clear();
-        swlan_awdl_rx_stop();
-        gRxStarted = false;
-    }
+    gRadioError = 0;
+    gRadioFaultStreak = 0;
+    queueFullmac(SWITCH_A3_AWDL_OP_STOP);
+    cancelArmedTimer();
+    stopSoftRx();
+    markAwdlTxPurge(gIf);
+    updateFullmacDataReady();
 }
 
 void opPost(void *, uint32_t event, const void *payload, uint32_t length)
@@ -1509,154 +1510,209 @@ void opLog(void *, const char *line)
     IOLog("SwitchWLAN: %s\n", line);
 }
 
-#if DEVELOPMENT || DEBUG
-void logPeerProbes()
-{
-    for (unsigned index = 0; index < AWDL_MAX_PEERS; ++index) {
-        const awdl_peer *peer = awdl_core_peer(gCore, index);
-        switch_awdl_data_probe p = {};
-        if (!peer || !peer->reachable || !switch_awdl_core_data_probe(gCore, index, &p))
-            continue;
-        os_log(OS_LOG_DEFAULT,
-               "SwitchWLAN: probe peer %02x:%02x:%02x:%02x:%02x:%02x rx ch6 %u ch44 %u ch149 %u other %u retry %u "
-               "dup %u to-awdl0 %u; tx queued %u handed %u acked %u unacked %u expired %u cancelled %u failed %u "
-               "requeued %u; longest queue wait %llu us, hand-off to done %llu us",
-               p.addr[0], p.addr[1], p.addr[2], p.addr[3], p.addr[4], p.addr[5], p.rx_frames[0], p.rx_frames[1],
-               p.rx_frames[2], p.rx_frames[3], p.rx_retry, p.rx_dup, p.rx_delivered, p.tx_queued, p.tx_handed,
-               p.tx_acked, p.tx_unacked, p.tx_expired, p.tx_cancelled, p.tx_failed, p.tx_requeued,
-               static_cast<unsigned long long>(p.max_wait_us), static_cast<unsigned long long>(p.max_done_us));
-    }
-}
-#endif
-
-// A short suffix for SwitchWLAN's 5-s stats line, so en0 rx and AWDL state read off one line (empty when off).
-#if DEVELOPMENT || DEBUG
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 extern "C" int switch_wlan_awdl_stat(char *buf, size_t size)
 {
-    if (!gLock || !gCore)
+    if (!__atomic_load_n(&gCore, __ATOMIC_ACQUIRE))
         return 0;
     int n = 0;
-    IOLockLock(gLock);
-    if (gCore && awdl_core_running(gCore)) {
-        const awdl_stats *st = awdl_core_stats(gCore);
-        const enum awdl_role role = awdl_core_role(gCore);
-        const char *roleName = role == AWDL_ROLE_FOLLOWER ? "follower" : "off";
-        if (role == AWDL_ROLE_ROOT)
-            roleName = "root";
-        unsigned live = 0;
-        for (unsigned index = 0; index < AWDL_MAX_PEERS; ++index) {
-            const awdl_peer *peer = awdl_core_peer(gCore, index);
-            live += peer && peer->reachable;
+    radioLocked([&] {
+        if (gCore && awdl_core_running(gCore)) {
+            const awdl_stats *st = awdl_core_stats(gCore);
+            const enum awdl_role role = awdl_core_role(gCore);
+            const char *roleName = role == AWDL_ROLE_FOLLOWER ? "follower" : "off";
+            if (role == AWDL_ROLE_ROOT)
+                roleName = "root";
+            unsigned live = 0;
+            for (unsigned index = 0; index < AWDL_MAX_PEERS; ++index) {
+                const awdl_peer *peer = awdl_core_peer(gCore, index);
+                live += peer && peer->reachable;
+            }
+            n = snprintf(buf, size, "; AWDL %s %u/16 away, peers %u af_rx %u bad %u PSF %u MIF %u data %u gated %u",
+                         roleName, awdl_slots_away(awdl_core_sequence(gCore), radioInfraFreq()), live, st->af_rx,
+                         st->af_bad, gRawPsf, gRawMif, gRawData, gRawRxGated);
         }
-        n = snprintf(buf, size, "; AWDL %s %u/16 away, peers %u af_rx %u bad %u PSF %u MIF %u data %u gated %u",
-                     roleName, awdl_slots_away(awdl_core_sequence(gCore), radioInfraFreq()), live,
-                     st->af_rx, st->af_bad, gRawPsf, gRawMif, gRawData, gRawRxGated);
-        logPeerProbes();
-    }
-    IOLockUnlock(gLock);
+    });
     return n < 0 ? 0 : n;
 }
 #endif
 
-// ---- the ifnet ------------------------------------------------------------------------------------------------------
-errno_t ifOutput(ifnet_t ifp, mbuf_t m)
+constexpr unsigned kAwdlTxBatch = 32;
+constexpr unsigned kAwdlTxMaxBatches = 4;
+constexpr unsigned kAwdlSoftTxLimit = 32;
+
+struct BatchTxCtx {
+    mbuf_t frames[kAwdlTxBatch];
+    unsigned queued;
+    unsigned cursor;
+    mbuf_t sent[kAwdlTxBatch];
+    unsigned sentCount;
+    mbuf_t dropped[kAwdlTxBatch];
+    unsigned droppedCount;
+};
+
+size_t dequeueEthFrame(void *raw, uint8_t *dst, size_t room)
 {
-    bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
-    const size_t length = mbuf_pkthdr_len(m);
-    static uint8_t frame[AWDL_MAX_FRAME];  // under gLock
-    static TxStash stash;                  // filled under gLock, sent after it (one output at a time: gSend)
-    int r = -1;
-    IOLockLock(gSend);
-    IOLockLock(gLock);
-    stash.length = 0;
-    refreshRadio();
-    if (ifp == gIf && !gAddressChanging && length >= ETHER_HDR_LEN && length <= sizeof frame - 64 && gCore &&
-        !mbuf_copydata(m, 0, length, frame)) {
-        gStash = &stash;
-        r = awdl_core_output(gCore, frame, length, nowTsf());
-        gStash = nullptr;
-        rearm();
+    auto *c = static_cast<BatchTxCtx *>(raw);
+    while (c->cursor < c->queued) {
+        mbuf_t m = c->frames[c->cursor++];
+        const size_t length = mbuf_pkthdr_len(m);
+        if (length < ETHER_HDR_LEN || length > 1514 || length > room || mbuf_copydata(m, 0, length, dst)) {
+            c->dropped[c->droppedCount++] = m;
+            continue;
+        }
+        c->sent[c->sentCount++] = m;
+        return length;
     }
-    IOLockUnlock(gLock);
-    if (!r && stash.length && swlan_awdl_eth_tx(stash.frame, stash.length) < 0)
-        r = -1;
-    IOLockUnlock(gSend);
-#if DEVELOPMENT || DEBUG
-    logEcho(ifp, false, echoSample(m), r);
-#endif
-    if (r) {
-        ifnet_stat_increment_out(ifp, 0, 0, 1);
-    } else {
-        ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(length), 0);
-    }
-    mbuf_freem(m);
     return 0;
 }
 
-// The first AWDL enable request opens the radio (the AWDL event bits in event_msgs; the station is not
-// touched before). Thread context, without gLock (it waits for the firmware). 0 or an errno for wifip2pd.
-int ensureRadio()
+void finishBatchTx(ifnet_t ifp, AwdlIfTxState *tx, const BatchTxCtx &c, unsigned posted)
 {
-    IOLockLock(gOpenLock);
-    int e = 0;
-    const int open = __atomic_load_n(&gRadioOpen, __ATOMIC_ACQUIRE);
-    if (open < 0) {
-        e = ENXIO;
-    } else if (!open) {
-        const struct swlan_awdl_caps *caps = nullptr;
-        const int r = swlan_awdl_open(&caps);
-        if (r >= 0 && caps) {
-            IOLockLock(gLock);
-            gCaps = caps;
-            IOLockUnlock(gLock);
-            __atomic_store_n(&gRadioOpen, 1, __ATOMIC_RELEASE);
+    uint32_t okPackets = 0;
+    uint32_t okBytes = 0;
+    uint32_t errPackets = c.droppedCount;
+    mbuf_t heldHead = nullptr;
+    mbuf_t heldTail = nullptr;
+    const auto hold = [&](mbuf_t m) {
+        mbuf_setnextpkt(m, nullptr);
+        if (heldTail)
+            mbuf_setnextpkt(heldTail, m);
+        else
+            heldHead = m;
+        heldTail = m;
+    };
+    for (unsigned i = 0; i < c.sentCount; ++i) {
+        mbuf_t m = c.sent[i];
+        if (i < posted) {
+            bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
+            ++okPackets;
+            okBytes += static_cast<uint32_t>(mbuf_pkthdr_len(m));
+            mbuf_freem(m);
         } else {
-            // the radio says why in its own line; a radio that was only down (recovering) is asked again next time
-            IOLog("SwitchWLAN: AWDL: wifip2pd enabled AWDL but the radio did not open for it (%d): AWDL off%s\n", r,
-                  r == -ENXIO ? " until the next enable" : "");
-            const bool pending = radioPending(r);
-            if (!pending)
-                __atomic_store_n(&gRadioOpen, -1, __ATOMIC_RELEASE);
-            if (pending) {
-                IOLockLock(gLock);
-                gRestorePending = true;
-                IOLockUnlock(gLock);
-            } else {
-                e = r < 0 ? -r : ENXIO;
-            }
+            hold(m);
         }
     }
-    IOLockUnlock(gOpenLock);
-    return e;
+    for (unsigned i = c.cursor; i < c.queued; ++i)
+        hold(c.frames[i]);
+    for (unsigned i = 0; i < c.droppedCount; ++i) {
+        bpf_tap_out(ifp, DLT_EN10MB, c.dropped[i], nullptr, 0);
+        mbuf_freem(c.dropped[i]);
+    }
+    if (okPackets || errPackets)
+        ifnet_stat_increment_out(ifp, okPackets, okBytes, errPackets);
+    if (heldHead) {
+        if (tx) {
+            mbuf_setnextpkt(heldTail, tx->held);
+            tx->held = heldHead;
+        } else {
+            mbuf_freem_list(heldHead);
+        }
+    }
 }
 
-void radioWork(thread_call_param_t, thread_call_param_t)
+void freeHeld(AwdlIfTxState *tx)
 {
-    IOLockLock(gLock);
-    if (gAddressChanging || gRestoring || !gRestorePending || !gFacade.enabled || gRadioLost || gRadioError) {
-        IOLockUnlock(gLock);
+    if (tx && tx->held) {
+        mbuf_freem_list(tx->held);
+        tx->held = nullptr;
+    }
+}
+
+void ifStart(ifnet_t ifp)
+{
+    auto *tx = static_cast<AwdlIfTxState *>(ifnet_softc(ifp));
+    if (tx && __atomic_exchange_n(&tx->purge, false, __ATOMIC_ACQ_REL))
+        freeHeld(tx);
+    if (__atomic_load_n(&gHasFullmacData, __ATOMIC_ACQUIRE)) {
+        if (ifp != __atomic_load_n(&gIf, __ATOMIC_ACQUIRE)) {
+            freeHeld(tx);
+            return;
+        }
+        if (!__atomic_load_n(&gFullmacDataReady, __ATOMIC_ACQUIRE)) {
+            if (!__atomic_load_n(&gFullmacDataEnabled, __ATOMIC_ACQUIRE)) {
+                if (tx && tx->held) {
+                    uint32_t heldErrs = 0;
+                    for (mbuf_t m = tx->held; m; m = mbuf_nextpkt(m)) {
+                        bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
+                        ++heldErrs;
+                    }
+                    ifnet_stat_increment_out(ifp, 0, 0, heldErrs);
+                    freeHeld(tx);
+                }
+                mbuf_t m = nullptr;
+                unsigned purged = 0;
+                while (purged < kAwdlTxBatch * kAwdlTxMaxBatches && !ifnet_dequeue(ifp, &m) && m) {
+                    bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
+                    ifnet_stat_increment_out(ifp, 0, 0, 1);
+                    mbuf_freem(m);
+                    ++purged;
+                }
+                if (purged == kAwdlTxBatch * kAwdlTxMaxBatches)
+                    ifnet_start(ifp);
+            }
+            return;
+        }
+        for (unsigned batch = 0; batch < kAwdlTxMaxBatches; ++batch) {
+            BatchTxCtx ctx = {};
+            while (tx && tx->held && ctx.queued < kAwdlTxBatch) {
+                mbuf_t m = tx->held;
+                tx->held = mbuf_nextpkt(m);
+                mbuf_setnextpkt(m, nullptr);
+                ctx.frames[ctx.queued++] = m;
+            }
+            bool queueEmpty = false;
+            while (ctx.queued < kAwdlTxBatch) {
+                mbuf_t m = nullptr;
+                if (ifnet_dequeue(ifp, &m) || !m) {
+                    queueEmpty = true;
+                    break;
+                }
+                mbuf_setnextpkt(m, nullptr);
+                ctx.frames[ctx.queued++] = m;
+            }
+            if (!ctx.queued)
+                break;
+            const unsigned sent = swlan_awdl_tx_eth_batch(dequeueEthFrame, &ctx, kAwdlTxBatch);
+            finishBatchTx(ifp, tx, ctx, sent);
+            if ((tx && tx->held) || !__atomic_load_n(&gFullmacDataReady, __ATOMIC_ACQUIRE))
+                break;
+            if (queueEmpty)
+                break;
+            if (batch + 1u == kAwdlTxMaxBatches)
+                ifnet_start(ifp);
+        }
         return;
     }
-    gRestoring = true;
-    IOLockUnlock(gLock);
-    const int opened = ensureRadio();
-    IOLockLock(gLock);
-    refreshRadio();
-    if (!opened && !gAddressChanging && !gRadioLost && !gRadioError && gFacade.enabled &&
-        __atomic_load_n(&gRadioOpen, __ATOMIC_ACQUIRE) == 1) {
-        if (!radioChannelsReady() ||
-            (gCaps && gCaps->has_tsf_clock && !switch_awdl_radio_clock_valid(&gRadioClock, hostNs()))) {
-            requestClock();
-        } else {
-            gRestorePending = false;
-            if (switch_a80211_awdl_resume(&gFacade, nowTsf()))
-                gRestorePending = true;
+    if (!tx)
+        return;
+    mbuf_t m = nullptr;
+    unsigned sentCount = 0;
+    while (sentCount < kAwdlSoftTxLimit && !ifnet_dequeue(ifp, &m) && m) {
+        bpf_tap_out(ifp, DLT_EN10MB, m, nullptr, 0);
+        const size_t length = mbuf_pkthdr_len(m);
+        const bool copied =
+            length >= ETHER_HDR_LEN && length <= sizeof(tx->frame) - 64 && !mbuf_copydata(m, 0, length, tx->frame);
+        int r = -1;
+        if (copied) {
+            radioLocked([&] {
+                if (!gActivationCommitted || !gRadioState.ready)
+                    refreshRadio();
+                if (ifp == gIf && !gAddressChanging && gCore) {
+                    r = awdl_core_output(gCore, tx->frame, length, nowTsf());
+                    rearm(true);
+                }
+            });
         }
+        if (r)
+            ifnet_stat_increment_out(ifp, 0, 0, 1);
+        else
+            ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(length), 0);
+        mbuf_freem(m);
+        ++sentCount;
     }
-    gRestoring = false;
-    rearm();
-    IOLockUnlock(gLock);
-    drain();
+    if (sentCount == kAwdlSoftTxLimit)
+        ifnet_start(ifp);
 }
 
 int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
@@ -1678,18 +1734,16 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
             memcpy(&request, data, sizeof request);
             if (request.version != 1 || request.enabled > 1)
                 e = EINVAL;
-            else if (request.enabled)
-                e = ensureRadio();
         }
     }
     uint32_t length = set ? capacity : 0;
     if (!e) {
-        IOLockLock(gLock);
-        if (ifp != gIf) {
-            e = ENXIO;
-        } else {
-            if (set && (rq.req_type == A80211_IOC_AWDL_SYNC_ENABLED ||
-                        rq.req_type == A80211_IOC_VIRTUAL_IF_STATE ||
+        radioLocked([&] {
+            if (ifp != gIf) {
+                e = ENXIO;
+                return;
+            }
+            if (set && (rq.req_type == A80211_IOC_AWDL_SYNC_ENABLED || rq.req_type == A80211_IOC_VIRTUAL_IF_STATE ||
                         rq.req_type == A80211_IOC_AWDL_PEER_SERVICE_REQUEST ||
                         rq.req_type == A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION))
                 gClockRequest.blocked = 0;
@@ -1697,25 +1751,18 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
                 refreshRadio();
             e = a80211_awdl_request(&gFacade, static_cast<int>(set), rq.req_type, &rq.req_val, data, &length, capacity,
                                     nowTsf());
-#if DEVELOPMENT || DEBUG
-            if (!e && set) {
-                if (rq.req_type == A80211_IOC_AWDL_PEER_SERVICE_REQUEST && capacity > sizeof(a80211_peer_service_request) &&
-                    !reinterpret_cast<const a80211_peer_service_request *>(data)->delete_request) {
-                    switch_wlan_a3_discovery_trial();
-                } else if (rq.req_type == A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION &&
-                         capacity == sizeof(a80211_awdl_peer_traffic_registration) &&
-                         reinterpret_cast<const a80211_awdl_peer_traffic_registration *>(data)->active)
-                    switch_wlan_a3_discovery_trial();
-            }
-#endif
+            if (!e && set && rq.req_type == A80211_IOC_AWDL_PEER_SERVICE_REQUEST &&
+                (gActivationCommitted || gFullmacAppliedGen != 0))
+                queueFullmac(SWITCH_A3_AWDL_OP_UPDATE_TLVS);
             if (!e && set && !gFacade.enabled &&
                 (rq.req_type == A80211_IOC_AWDL_SYNC_ENABLED || rq.req_type == A80211_IOC_VIRTUAL_IF_STATE)) {
                 gRadioError = 0;
+                gRadioFaultStreak = 0;
                 gRestorePending = false;
             }
             rearm();
-        }
-        IOLockUnlock(gLock);
+            scheduleDrainIfNeeded();
+        });
     }
     if (!e && !set && length && rq.req_data)
         e = copyout(data, rq.req_data, length);
@@ -1723,14 +1770,13 @@ int awdlRequest(ifnet_t ifp, bool set, apple80211req &rq)
         rq.req_len = length;
     if (data)
         IOFreeData(data, capacity);
-    drain();
     return e;
 }
 
 errno_t answerMedia(void *arg, int status)
 {
     struct ifmediareq64 *m = static_cast<struct ifmediareq64 *>(arg);
-    static const int media = IFM_IEEE80211 | IFM_AUTO;  // wifip2pd: (ifm_active & 0xe0) == IFM_IEEE80211
+    static const int media = IFM_IEEE80211 | IFM_AUTO;
     m->ifm_current = media;
     m->ifm_mask = 0;
     m->ifm_status = status;
@@ -1743,71 +1789,75 @@ errno_t answerMedia(void *arg, int status)
 
 errno_t changeAddress(ifnet_t ifp, const uint8_t *mac)
 {
-    IOLockLock(gSend);
-    IOLockLock(gLock);
     errno_t error = 0;
-    const bool changed = memcmp(mac, gMac, ETHER_ADDR_LEN) != 0;
+    bool changed = false;
     bool filterQueued = false;
     mbuf_t oldInput = nullptr;
-    if (ifp != gIf) {
-        error = ENXIO;
-    } else if (gAddressChanging) {
-        error = EBUSY;
-    } else if (changed) {
-        if (!gSoft && gCore && awdl_core_running(gCore)) {
-            refuseOnce("awdl0's address changes only while AWDL is off");
+    radioLocked([&] {
+        changed = memcmp(mac, gMac, ETHER_ADDR_LEN) != 0;
+        if (ifp != gIf) {
+            error = ENXIO;
+        } else if (gAddressChanging) {
             error = EBUSY;
-        } else {
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-            endHomeTrial("address change");
-#endif
-            filterQueued = gRxStarted && !gRadioLost;
-            const int filter = filterQueued ? swlan_awdl_rx_filter(mac, awdl_bssid, 0) : 0;
-            if (filter < 0) {
-                error = -filter;
+        } else if (changed) {
+            if (!gSoft && gCore && awdl_core_running(gCore)) {
+                refuseOnce("awdl0's address changes only while AWDL is off");
+                error = EBUSY;
             } else {
-                gAddressChanging = true;
-                gActivationCommitted = false;
-                gClockRequest.blocked = 0;
-                if (gCore) {
-                    switch_awdl_core_radio_ready(gCore, 0);
-                    awdl_core_set_addr(gCore, airAddress(mac));
+                filterQueued = gRxStarted && !gRadioLost;
+                const int filter = filterQueued ? swlan_awdl_rx_filter(mac, awdl_bssid, 0) : 0;
+                if (filter < 0) {
+                    error = -filter;
+                } else {
+                    gAddressChanging = true;
+                    gActivationCommitted = false;
+                    gFullmacConfigPending = false;
+                    gFullmacTlvsPending = false;
+                    gFullmacResetPeers = true;
+                    gFullmacGeneration = gFullmacAppliedGen = 0;
+                    gClockRequest.blocked = 0;
+                    if (gCore) {
+                        switch_awdl_core_radio_ready(gCore, 0);
+                        awdl_core_set_addr(gCore, airAddress(mac));
+                    }
+                    oldInput = takeInputQueue();
+                    updateFullmacDataReady();
+                    switch_a80211_awdl_refresh(&gFacade);
                 }
-                oldInput = gInputHead;
-                gInputHead = gInputTail = nullptr;
-                switch_a80211_awdl_refresh(&gFacade);
             }
         }
-    }
-    IOLockUnlock(gLock);
-    IOLockUnlock(gSend);
+    });
     if (error || !changed)
         return error;
 
     if (oldInput)
         mbuf_freem_list(oldInput);
-    // XNU posts link-address events from this call; they must be free to enter the driver again.
+    markAwdlTxPurge(ifp);
+    ifnet_purge(ifp);
+    // XNU posts link-address events from this call; they must be free to re-enter the driver.
     error = ifnet_set_lladdr(ifp, mac, ETHER_ADDR_LEN);
 
-    IOLockLock(gLock);
-    gAddressChanging = false;
-    if (ifp == gIf) {
-        if (!error) {
-            memcpy(gMac, mac, ETHER_ADDR_LEN);
-        } else {
-            if (gCore)
-                awdl_core_set_addr(gCore, airAddress());
-            if (filterQueued && swlan_awdl_rx_filter(gMac, awdl_bssid, 0) < 0) {
-                gRxStarted = false;
-                suspendRadio();
+    radioLocked([&] {
+        gAddressChanging = false;
+        if (gIf == ifp) {
+            if (!error) {
+                memcpy(gMac, mac, ETHER_ADDR_LEN);
+                if (gFacade.enabled && !filterQueued)
+                    queueFullmac(SWITCH_A3_AWDL_OP_CONFIGURE);
+            } else {
+                if (gCore)
+                    awdl_core_set_addr(gCore, airAddress());
+                if (filterQueued && swlan_awdl_rx_filter(gMac, awdl_bssid, 0) < 0) {
+                    gRxStarted = false;
+                    suspendRadio();
+                }
             }
+            if (gRestorePending && gFacade.enabled && !gRadioLost && !gRadioError)
+                swlan_awdl_signal_radio();
+            rearm();
+            scheduleDrainIfNeeded();
         }
-        if (gRestorePending && gFacade.enabled && !gRadioLost && !gRadioError)
-            thread_call_enter(gRadioWork);
-        rearm();
-    }
-    IOLockUnlock(gLock);
-    drain();
+    });
     return error;
 }
 
@@ -1818,14 +1868,14 @@ errno_t ifIoctl(ifnet_t ifp, unsigned long cmd, void *arg)
     case SIOCSA80211:
         return awdlRequest(ifp, cmd == SIOCSA80211, *static_cast<apple80211req *>(arg));
     case SIOCGIFMEDIA64: {
-        IOLockLock(gLock);
-        refreshRadio();
-        const bool ready = ifp == gIf && switch_a80211_awdl_active(&gFacade);
-        IOLockUnlock(gLock);
+        bool ready = false;
+        radioLocked([&] {
+            refreshRadio();
+            ready = ifp == gIf && switch_a80211_awdl_active(&gFacade);
+        });
         return answerMedia(arg, IFM_AVALID | (ready ? IFM_ACTIVE : 0u));
     }
     case SIOCSIFLLADDR: {
-        // wifip2pd's AWDL address: the stack transmits with it and the kernel derives fe80::/64 from it
         const struct ifreq *ifr = static_cast<const struct ifreq *>(arg);
         if (ifr->ifr_addr.sa_len != ETHER_ADDR_LEN)
             return EINVAL;
@@ -1849,7 +1899,7 @@ errno_t ifIoctl(ifnet_t ifp, unsigned long cmd, void *arg)
         return 0;
     default: {
         static unsigned said;
-        if (said++ < 8)
+        if (__atomic_fetch_add(&said, 1u, __ATOMIC_RELAXED) < 8u)
             IOLog("SwitchWLAN: AWDL: %s request %lx not handled\n", gName, cmd);
         return EOPNOTSUPP;
     }
@@ -1858,152 +1908,32 @@ errno_t ifIoctl(ifnet_t ifp, unsigned long cmd, void *arg)
 
 void ifDetached(ifnet_t ifp)
 {
+    if (auto *tx = static_cast<AwdlIfTxState *>(ifnet_softc(ifp))) {
+        if (tx->held)
+            mbuf_freem_list(tx->held);
+        IOFree(tx, sizeof(*tx));
+    }
     ifnet_release(ifp);
 }
 
 void ifEventStub(ifnet_t, const struct kev_msg *)
 {}
 
-}  // namespace
-
-// ---- the IOService and its user client -----------------------------------------------------------------------------
-// NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage (its kalloc type view)
-class SwitchAwdlUserClient : public IOUserClient {
-    // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
-    OSDeclareDefaultStructors(SwitchAwdlUserClient);
-
-public:
-    static void wake(OSAsyncReference64 reference)
-    {
-        sendAsyncResult64(reference, kIOReturnSuccess, nullptr, 0);
-    }
-
-    IOReturn clientClose() APPLE_KEXT_OVERRIDE;
-    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
-    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments, IOExternalMethodDispatch *dispatch,
-                            OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
-
-private:
-    static IOReturn passthrough(IOExternalMethodArguments *a);
-};
-
-OSDefineMetaClassAndStructors(SwitchAwdlUserClient, IOUserClient);
-
-namespace {
-void wakeEventClient()
+int awdlIoucGet(void *, int32_t type, int32_t *val, void *out, uint32_t *len, uint32_t capacity)
 {
-    SwitchAwdlUserClient::wake(gAsync);
-}
-}  // namespace
-
-IOReturn SwitchAwdlUserClient::clientClose()
-{
-    IOLockLock(gLock);
-    if (gEventClient == this) {
-        gMonitoring = false;
-        gEventClient = nullptr;
-    }
-    if (gAsyncClient == this) {
-        if (gAsyncArmed)
-            releaseAsyncReference64(gAsync);
-        gAsyncArmed = false;
-        gAsyncClient = nullptr;
-    }
-    IOLockUnlock(gLock);
-    terminate();
-    return kIOReturnSuccess;
+    int e = ENXIO;
+    radioLocked([&] {
+        refreshRadio();
+        e = a80211_awdl_request(&gFacade, 0, type, val, out, len, capacity, nowTsf());
+    });
+    return e;
 }
 
-IOReturn SwitchAwdlUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
+void onMonitorStart(void *, SwitchIO80211UserClient *client)
 {
-    IOBufferMemoryDescriptor *md = type == 2 ? gStateMemory : nullptr;
-    if (type == 1)
-        md = gRingMemory;
-    if (!md)
-        return kIOReturnBadArgument;
-    md->retain();
-    *memory = md;
-    *options = type == 1 ? kIOMapReadOnly : 0;
-    return kIOReturnSuccess;
-}
-
-// Selector 0: an Apple80211 request over the user client. The input is a buffer whose last 0x28 bytes are an
-// apple80211req (name, type, value, length, pointer) and whose payload starts at +8; IO80211's Bind sends
-// DRIVER_VERSION this way as its sanity test. Larger than an inband struct, so it arrives as a descriptor.
-IOReturn SwitchAwdlUserClient::passthrough(IOExternalMethodArguments *a)
-{
-    const uint32_t size = a->structureInputDescriptor ? static_cast<uint32_t>(a->structureInputDescriptor->getLength())
-                                                      : a->structureInputSize;
-    if (size < 0x30 + 8 || size > 0x40000)
-        return kIOReturnBadArgument;
-    uint8_t head[8];
-    uint8_t trailer[0x28];
-    if (a->structureInputDescriptor) {
-        IOMemoryDescriptor *md = a->structureInputDescriptor;
-        if (md->prepare() != kIOReturnSuccess)
-            return kIOReturnVMError;
-        const bool ok = md->readBytes(0, head, 8) == 8 && md->readBytes(size - 0x28, trailer, 0x28) == 0x28;
-        md->complete();
-        if (!ok)
-            return kIOReturnVMError;
-    } else {
-        memcpy(head, a->structureInput, 8);
-        memcpy(trailer, static_cast<const uint8_t *>(a->structureInput) + size - 0x28, 0x28);
-    }
-    uint32_t cmd = 0;
-    int32_t type = 0;
-    int32_t val = 0;
-    memcpy(&cmd, head, 4);
-    memcpy(&type, trailer + 0x10, 4);
-    memcpy(&val, trailer + 0x14, 4);
-    if (cmd != SIOCGA80211)
-        return kIOReturnUnsupported;  // sets go through the socket (useIOUCWhenPossible = 0)
-    uint8_t out[512] = {};
-    uint32_t length = 0;
-    const uint32_t capacity = a->structureOutputSize < sizeof out ? a->structureOutputSize : sizeof out;
-    IOLockLock(gLock);
-    refreshRadio();
-    const int e = a80211_awdl_request(&gFacade, 0, type, &val, out, &length, capacity, nowTsf());
-    IOLockUnlock(gLock);
-    if (e)
-        return kIOReturnUnsupported;
-    memcpy(a->structureOutput, out, length);
-    a->structureOutputSize = length;
-    return kIOReturnSuccess;
-}
-
-IOReturn SwitchAwdlUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
-                                              IOExternalMethodDispatch *, OSObject *, void *)
-{
-    switch (selector) {
-    case 0:
-        return passthrough(a);
-    case 1:  // useIOUCWhenPossible: no, keep Apple80211RawGet/RawSet on the socket
-#if defined(SWITCH_IPSW_KIND_24B119)
-    case 7:  // isDKSupported
-#endif
-    case 5: {  // useIOUCEventPipe: yes
-        if (a->structureOutputSize < 1 || !a->structureOutput)
-            return kIOReturnBadArgument;
-        *static_cast<uint8_t *>(a->structureOutput) = static_cast<uint8_t>(selector == 5);
-        a->structureOutputSize = 1;
-        return kIOReturnSuccess;
-    }
-    case 3: {  // start event monitoring: this client owns the ring from now on
-        IOLockLock(gLock);
-        if (gEventClient && gEventClient != this) {
-            IOLog("SwitchWLAN: AWDL: a second event monitor on %s takes over the ring\n", gName);
-            if (gAsyncArmed && gAsyncClient != this) {
-                releaseAsyncReference64(gAsync);
-                gAsyncArmed = false;
-                gAsyncClient = nullptr;
-            }
-        }
-        gEventClient = this;
-        a80211_ring_init(&gRing, gRingMemory->getBytesNoCopy(), kRingSize,
-                         static_cast<volatile uint32_t *>(gStateMemory->getBytesNoCopy()));
-        gMonitoring = true;
-        postEvent(A80211_M_AWDL_SYNC_STATE_CHANGED, nullptr, 0);
+    swlan::net::awdl_event_hub()->postToClient(client, A80211_M_AWDL_SYNC_STATE_CHANGED, gName, nullptr, 0);
+    radioLocked([&] {
+        gReplayClient = client;
         if (switch_a80211_awdl_active(&gFacade)) {
             for (unsigned index = 0; index < AWDL_MAX_PEERS; ++index) {
                 SwitchWLANPeerIdentity current = {};
@@ -2011,45 +1941,13 @@ IOReturn SwitchAwdlUserClient::externalMethod(uint32_t selector, IOExternalMetho
                     a80211_awdl_peer(&gFacade, current.address, 1, current.rssi);
             }
         }
-        IOLockUnlock(gLock);
-        return kIOReturnSuccess;
-    }
-    case 4: {  // stop
-        IOLockLock(gLock);
-        if (gEventClient == this) {
-            gMonitoring = false;
-            gEventClient = nullptr;
-        }
-        if (gAsyncClient == this) {
-            if (gAsyncArmed)
-                releaseAsyncReference64(gAsync);
-            gAsyncArmed = false;
-            gAsyncClient = nullptr;
-        }
-        IOLockUnlock(gLock);
-        return kIOReturnSuccess;
-    }
-    case 2: {  // the wake-up for new events
-        if (!a->asyncReference || a->asyncReferenceCount < kOSAsyncRef64Count)
-            return kIOReturnBadArgument;
-        IOLockLock(gLock);
-        if (gAsyncArmed)
-            releaseAsyncReference64(gAsync);
-        bcopy(a->asyncReference, gAsync, sizeof(OSAsyncReference64));
-        gAsyncArmed = true;
-        gAsyncClient = this;
-        if (gEventClient == this && gMonitoring && gRing.state &&
-            __atomic_load_n(&gRing.state[0], __ATOMIC_ACQUIRE) != __atomic_load_n(&gRing.state[1], __ATOMIC_ACQUIRE))
-            wakeEventClient();
-        IOLockUnlock(gLock);
-        return kIOReturnSuccess;
-    }
-    default:
-        return kIOReturnUnsupported;
-    }
+        gReplayClient = nullptr;
+    });
 }
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage (its kalloc type view)
+}  // namespace
+
+// NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs external linkage
 class SwitchAwdlInterface : public IOService {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(SwitchAwdlInterface);
@@ -2061,25 +1959,13 @@ public:
         if (type != 0)
             return kIOReturnBadArgument;
 #if defined(SWITCH_A80211_AWDL_CLIENT_ENTITLEMENT)
-        if (!IOTaskHasEntitlement(task, SWITCH_A80211_AWDL_CLIENT_ENTITLEMENT))
+        if (!IOTaskHasEntitlement(task, SWITCH_A80211_AWDL_CLIENT_ENTITLEMENT) &&
+            !IOTaskHasEntitlement(task, "com.apple.wifi.manager-access") &&
+            IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
             return kIOReturnNotPrivileged;
 #endif
-        SwitchAwdlUserClient *client = OSTypeAlloc(SwitchAwdlUserClient);
-        if (!client || !client->initWithTask(task, security, type, properties)) {
-            OSSafeReleaseNULL(client);
-            return kIOReturnNoMemory;
-        }
-        if (!client->attach(this)) {
-            client->release();
-            return kIOReturnError;
-        }
-        if (!client->start(this)) {
-            client->detach(this);
-            client->release();
-            return kIOReturnError;
-        }
-        *handler = client;
-        return kIOReturnSuccess;
+        return SwitchIO80211UserClient::openClient(this, swlan::net::awdl_event_hub(), task, security, type, properties,
+                                                   handler);
     }
 };
 
@@ -2089,67 +1975,92 @@ namespace {
 
 void publishService()
 {
+    char name[16] = {};
+    unsigned unit = 0;
+    uint8_t mac[6] = {};
+    ifnet_t expectedIf = nullptr;
+    radioLocked([&] {
+        expectedIf = gIf;
+        unit = gUnit;
+        memcpy(mac, gMac, sizeof(mac));
+        strlcpy(name, gName, sizeof(name));
+    });
+    if (!expectedIf)
+        return;
     SwitchAwdlInterface *s = OSTypeAlloc(SwitchAwdlInterface);
     IOService *platform = IOService::getPlatform();
     if (!s || !platform || !s->init()) {
         OSSafeReleaseNULL(s);
-        IOLog("SwitchWLAN: AWDL: no registry entry for %s\n", gName);
+        IOLog("SwitchWLAN: AWDL: no registry entry for %s\n", name);
         return;
     }
-    s->setName(gName);
-    s->setProperty("IOInterfaceName", gName);
-    s->setProperty("BSD Name", gName);
+    s->setName(name);
+    s->setProperty("IOInterfaceName", name);
+    s->setProperty("BSD Name", name);
     s->setProperty("IOInterfaceNamePrefix", "awdl");
     s->setProperty("IO80211InterfaceRole", SWITCH_A80211_AWDL_ROLE);
     s->setProperty("IO80211VirtualInterfaceRole", SWITCH_A80211_AWDL_VIRTUAL_ROLE);
 #if defined(SWITCH_A80211_AWDL_CLIENT_PROCESS)
     if (!s->setProperty("NativeSandboxGrantProcess", SWITCH_A80211_AWDL_CLIENT_PROCESS)) {
         s->release();
-        IOLog("SwitchWLAN: AWDL: could not set client access policy for %s\n", gName);
+        IOLog("SwitchWLAN: AWDL: could not set client access policy for %s\n", name);
         return;
     }
 #endif
-    if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(gUnit), 32)) {
-        s->setProperty("IOInterfaceUnit", n);
-        n->release();
+    auto setU32 = [&](const char *key, uint32_t value) {
+        if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(value), 32)) {
+            s->setProperty(key, n);
+            n->release();
+        }
+    };
+    setU32("IOInterfaceUnit", unit);
+    setU32("IOInterfaceType", IFT_ETHER);
+    if (OSData *macData = OSData::withBytes(mac, 6)) {
+        s->setProperty("IOMACAddress", macData);
+        macData->release();
     }
-    if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) {
-        s->setProperty("IOInterfaceType", n);
-        n->release();
-    }
-    if (OSData *mac = OSData::withBytes(gMac, 6)) {
-        s->setProperty("IOMACAddress", mac);
-        mac->release();
-    }
-    if (!s->attach(platform) || !s->start(platform)) {
+    if (!s->attach(platform)) {
         s->release();
-        IOLog("SwitchWLAN: AWDL: registry entry for %s did not start\n", gName);
+        IOLog("SwitchWLAN: AWDL: registry entry for %s did not attach\n", name);
+        return;
+    }
+    if (!s->start(platform)) {
+        s->detach(platform);
+        s->release();
+        IOLog("SwitchWLAN: AWDL: registry entry for %s did not start\n", name);
+        return;
+    }
+    bool published = false;
+    radioLocked([&] {
+        if (gIf == expectedIf && !gService) {
+            s->retain();
+            gService = s;
+            published = true;
+        }
+    });
+    if (!published) {
+        s->terminate();
+        s->release();
         return;
     }
     s->registerService();
-    gService = s;
+    s->release();
 }
 
-// awdl0 is made on a thread call: VIRTUAL_IF_CREATE arrives inside en0's ioctl, and wifip2pd waits for the interface
-// (and its IOService) anyway.
-void createInterface(thread_call_param_t, thread_call_param_t)
+bool attachAwdlIfnet(struct ifnet_init_eparams &p, const char *logName, uint32_t mtu, uint16_t ifFlags,
+                     uint64_t baudrate, const uint8_t *lladdr, ifnet_t &outIfp)
 {
-    struct ifnet_init_eparams p = {};
     p.ver = IFNET_INIT_CURRENT_VERSION;
     p.len = sizeof p;
-    p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
     p.name = "awdl";
-    p.unit = gUnit;
     p.family = IFNET_FAMILY_ETHERNET;
     p.subfamily = IFNET_SUBFAMILY_WIFI;
     p.type = IFT_ETHER;
-    p.output = ifOutput;
     p.demux = ether_demux;
     p.add_proto = ether_add_proto;
     p.del_proto = ether_del_proto;
     p.check_multi = ether_check_multi;
     p.framer = ether_frameout;
-    p.ioctl = ifIoctl;
     p.event = ifEventStub;
     p.detach = ifDetached;
     static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
@@ -2158,36 +2069,75 @@ void createInterface(thread_call_param_t, thread_call_param_t)
     ifnet_t ifp = nullptr;
     errno_t e = ifnet_allocate_extended(&p, &ifp);
     if (e || !ifp) {
-        IOLog("SwitchWLAN: AWDL: %s allocation failed (%d)\n", gName, e);
-        gCreating = false;
-        return;
+        IOLog("SwitchWLAN: AWDL: %s allocation failed (%d)\n", logName, e);
+        return false;
     }
-    ifnet_set_mtu(ifp, gSoft ? 1500 : SWITCH_AWDL_MTU);
-    ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
-    ifnet_set_baudrate(ifp, 300000000ULL);
+    ifnet_set_mtu(ifp, mtu);
+    ifnet_set_flags(ifp, ifFlags, 0xffff);
+    if (baudrate)
+        ifnet_set_baudrate(ifp, baudrate);
     ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
     ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-    ifnet_set_eflags(ifp, IFEF_AWDL, IFEF_AWDL);  // XNU adds LOCALNET_PRIVATE, IPV6_ND6ALT, RESTRICTED_RECV
+    ifnet_set_eflags(ifp, IFEF_AWDL, IFEF_AWDL);
     e = ifnet_attach(ifp, nullptr);
     if (e) {
-        IOLog("SwitchWLAN: AWDL: %s attach failed (%d)\n", gName, e);
+        IOLog("SwitchWLAN: AWDL: %s attach failed (%d)\n", logName, e);
         ifnet_release(ifp);
-        gCreating = false;
-        return;
+        return false;
     }
-    ifnet_set_lladdr(ifp, gMac, 6);
+    ifnet_set_lladdr(ifp, lladdr, 6);
     bpf_attach(ifp, DLT_EN10MB, ETHER_HDR_LEN, nullptr, nullptr);
-    ifnet_set_flags(ifp, IFF_RUNNING, IFF_RUNNING);
-    IOLockLock(gLock);
-    gIf = ifp;
-    gCreating = false;
-    IOLockUnlock(gLock);
-    publishService();
-    IOLog("SwitchWLAN: AWDL: %s created (%02x:%02x:%02x:%02x:%02x:%02x)\n", gName, gMac[0], gMac[1], gMac[2], gMac[3],
-          gMac[4], gMac[5]);
+    outIfp = ifp;
+    return true;
 }
 
-thread_call_t gDownCreate;
+void createInterface()
+{
+    unsigned unit = 0;
+    uint8_t mac[6] = {};
+    bool soft = false;
+    char name[16] = {};
+    radioLocked([&] {
+        unit = gUnit;
+        memcpy(mac, gMac, sizeof(mac));
+        soft = gSoft;
+        strlcpy(name, gName, sizeof(name));
+    });
+    auto *txState = static_cast<AwdlIfTxState *>(IOMallocZero(sizeof(AwdlIfTxState)));
+    if (!txState) {
+        IOLog("SwitchWLAN: AWDL: %s tx state allocation failed\n", name);
+        radioLocked([&] {
+            gCreating = false;
+        });
+        return;
+    }
+    struct ifnet_init_eparams p = {};
+    p.flags = IFNET_INIT_NX_NOAUTO;
+    p.unit = unit;
+    p.sndq_maxlen = 256;
+    p.start = ifStart;
+    p.ioctl = ifIoctl;
+    p.softc = txState;
+    ifnet_t ifp = nullptr;
+    if (!attachAwdlIfnet(p, name, soft ? 1500u : SWITCH_AWDL_MTU, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST,
+                         300000000ULL, mac, ifp)) {
+        IOFree(txState, sizeof(*txState));
+        radioLocked([&] {
+            gCreating = false;
+        });
+        return;
+    }
+    ifnet_set_flags(ifp, IFF_RUNNING, IFF_RUNNING);
+    radioLocked([&] {
+        __atomic_store_n(&gIf, ifp, __ATOMIC_RELEASE);
+        gCreating = false;
+        updateFullmacDataReady();
+    });
+    publishService();
+    IOLog("SwitchWLAN: AWDL: %s created (%02x:%02x:%02x:%02x:%02x:%02x)\n", name, mac[0], mac[1], mac[2], mac[3],
+          mac[4], mac[5]);
+}
+
 static_assert(A80211_IFF_BROADCAST == IFF_BROADCAST && A80211_IFF_SIMPLEX == IFF_SIMPLEX &&
               A80211_IFF_MULTICAST == IFF_MULTICAST && A80211_IFM_AVALID == IFM_AVALID);
 
@@ -2198,8 +2148,6 @@ errno_t downOutput(ifnet_t ifp, mbuf_t m)
     return ENETDOWN;
 }
 
-// Apple80211 requests are refused (EOPNOTSUPP): this awdl0 has no AWDL behind it, and without an IO80211 service
-// wifip2pd never adopts it.
 errno_t downIoctl(ifnet_t, unsigned long cmd, void *arg)
 {
     switch (cmd) {
@@ -2216,8 +2164,7 @@ errno_t downIoctl(ifnet_t, unsigned long cmd, void *arg)
     }
 }
 
-// en0 is attached before any caller decides the verdict (en0's own CARD_CAPABILITIES, or the worker after en0).
-void createDownInterface(thread_call_param_t, thread_call_param_t)
+void createDownInterface()
 {
     uint8_t station[6] = {};
     ifnet_t en0 = nullptr;
@@ -2232,147 +2179,119 @@ void createDownInterface(thread_call_param_t, thread_call_param_t)
         return;
     }
     struct ifnet_init_eparams p = {};
-    p.ver = IFNET_INIT_CURRENT_VERSION;
-    p.len = sizeof p;
     p.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
-    p.name = "awdl";
-    p.unit = 0;
-    p.family = IFNET_FAMILY_ETHERNET;
-    p.subfamily = IFNET_SUBFAMILY_WIFI;
-    p.type = IFT_ETHER;
     p.output = downOutput;
-    p.demux = ether_demux;
-    p.add_proto = ether_add_proto;
-    p.del_proto = ether_del_proto;
-    p.check_multi = ether_check_multi;
-    p.framer = ether_frameout;
     p.ioctl = downIoctl;
-    p.event = ifEventStub;
-    p.detach = ifDetached;
-    static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-    p.broadcast_addr = bcast;
-    p.broadcast_len = 6;
     ifnet_t ifp = nullptr;
-    e = ifnet_allocate_extended(&p, &ifp);
-    if (e || !ifp) {
-        IOLog("SwitchWLAN: AWDL: awdl0 allocation failed (%d)\n", e);
+    if (!attachAwdlIfnet(p, "awdl0", d.mtu, d.if_flags, 0, d.lladdr, ifp))
         return;
-    }
-    ifnet_set_mtu(ifp, d.mtu);
-    ifnet_set_flags(ifp, d.if_flags, 0xffff);
-    ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
-    ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-    ifnet_set_eflags(ifp, IFEF_AWDL, IFEF_AWDL);
-    e = ifnet_attach(ifp, nullptr);
-    if (e) {
-        IOLog("SwitchWLAN: AWDL: awdl0 attach failed (%d)\n", e);
-        ifnet_release(ifp);
-        return;
-    }
-    ifnet_set_lladdr(ifp, d.lladdr, 6);
-    bpf_attach(ifp, DLT_EN10MB, ETHER_HDR_LEN, nullptr, nullptr);
     IOLog("SwitchWLAN: AWDL: awdl0 present and down (%02x:%02x:%02x:%02x:%02x:%02x): this radio cannot run AWDL\n",
           d.lladdr[0], d.lladdr[1], d.lladdr[2], d.lladdr[3], d.lladdr[4], d.lladdr[5]);
 }
 
-// Under switch_wlan_awdl_capable's `deciding`, once a boot; the caller may be inside en0's ioctl.
+void awdlIfWorker(thread_call_param_t, thread_call_param_t)
+{
+    for (;;) {
+        const bool doCreate = __atomic_exchange_n(&gCreatePending, 0u, __ATOMIC_ACQ_REL) != 0u;
+        const bool doDown = __atomic_exchange_n(&gDownCreatePending, 0u, __ATOMIC_ACQ_REL) != 0u;
+        if (!doCreate && !doDown)
+            break;
+        if (doCreate)
+            createInterface();
+        if (doDown)
+            createDownInterface();
+    }
+}
+
+void awdlNetWork(void *)
+{
+    if (gEventStage.buf) {
+        static uint8_t payload[A80211_RING_MAX_PAYLOAD];
+        uint32_t ev = 0, len = 0;
+        char ifname[16] = {};
+        unsigned taken = 0;
+        while (taken < kAwdlNetEventBatch &&
+               a80211_ring_take(&gEventStage, &ev, ifname, payload, &len, sizeof(payload)) == 1) {
+            swlan::net::awdl_event_hub()->broadcast(ev, ifname, len ? payload : nullptr, len);
+            ++taken;
+        }
+        if (taken == kAwdlNetEventBatch)
+            swlan::net::signal_awdl_net();
+    }
+    if (__atomic_exchange_n(&gPeerWorkPending, 0u, __ATOMIC_ACQ_REL))
+        deferredPeerWork();
+    if (__atomic_exchange_n(&gDrainPending, 0u, __ATOMIC_ACQ_REL))
+        drain();
+}
+
 void scheduleDownInterface()
 {
-    gDownCreate = thread_call_allocate(createDownInterface, nullptr);
-    if (!gDownCreate) {
-        IOLog("SwitchWLAN: AWDL: awdl0 not made: no thread call\n");
-        return;
-    }
-    thread_call_enter(gDownCreate);
+    ensureNetHandler();
+    __atomic_store_n(&gDownCreatePending, 1u, __ATOMIC_RELEASE);
+    (void)scheduleIfWorker();
 }
 
-// The stack's locks, core and thread calls, in this order; false at the first one there is no memory for.
-bool allocateStack()
+bool allocateStack(awdl_core *&outCore)
 {
-    gLock = IOLockAlloc();
-    if (!gLock)
+    outCore = static_cast<awdl_core *>(IOMallocZero(awdl_core_size()));
+    if (!outCore)
         return false;
-    gSend = IOLockAlloc();
-    if (!gSend)
+    gEventStageBuf = static_cast<uint8_t *>(IOMallocZeroData(kEventStageSize));
+    if (!gEventStageBuf) {
+        IOFree(outCore, awdl_core_size());
+        outCore = nullptr;
+        gCore = nullptr;
         return false;
-    gOpenLock = IOLockAlloc();
-    if (!gOpenLock)
-        return false;
-    gCore = static_cast<awdl_core *>(IOMallocZero(awdl_core_size()));
-    if (!gCore)
-        return false;
-    gTimer = thread_call_allocate_with_priority(timerFired, nullptr, THREAD_CALL_PRIORITY_HIGH);
-    if (!gTimer)
-        return false;
-    gDeferred = thread_call_allocate_with_options(deferredWork, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
-    if (!gDeferred)
-        return false;
-#if DEVELOPMENT || DEBUG
-    gEchoAfter = thread_call_allocate_with_options(echoAfter, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-    if (!gEchoAfter)
-        return false;
-#endif
-    gCreate = thread_call_allocate(createInterface, nullptr);
-    if (!gCreate)
-        return false;
-    gIovarWork = thread_call_allocate(iovarWork, nullptr);
-    gRadioWork = thread_call_allocate(radioWork, nullptr);
-    return gIovarWork && gRadioWork;
+    }
+    a80211_ring_init(&gEventStage, gEventStageBuf, kEventStageSize, gEventStageState);
+    ensureNetHandler();
+    auto *hub = swlan::net::awdl_event_hub();
+    hub->passthroughGet = awdlIoucGet;
+    hub->onMonitorStart = onMonitorStart;
+    hub->ctx = nullptr;
+    hub->logTag = "awdl0";
+    swlan_awdl_register_radio_handlers(radioWorkCb, timerFired, nullptr);
+    return true;
 }
 
-}  // namespace
-
-namespace {
-
-void startStack(const awdl_radio_verdict &v, const struct swlan_awdl_caps *caps)
+void startStack(const awdl_radio_verdict &v, const struct swlan_awdl_caps *caps, awdl_core *core)
 {
-    gActivationCommitted = false;
+    radioLocked([&] {
+        gActivationCommitted = false;
 #if DEVELOPMENT || DEBUG
-    gActivationTransitions = 0;
+        gActivationTransitions = 0;
 #endif
-    gClockRequest = {};
-    gCaps = caps;
-    gSoft = v.mode == AWDL_RADIO_SOFT;
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-    unsigned homeTrial = 0;
-    const bool option = PE_parse_boot_argn("switch-awdl-home-trial", &homeTrial, sizeof homeTrial);
-    if (!option || homeTrial != 1) {
-        IOLog("SwitchWLAN: AWDL: home trial disabled by boot argument (present %u value %u)\n", option, homeTrial);
-    } else if (!gSoft || !caps->requires_radio_ready || !caps->has_tsf_clock) {
-        IOLog("SwitchWLAN: AWDL: home trial blocked (backend) soft %u needs-ready %u has-TSF %u\n",
-              gSoft, caps->requires_radio_ready, caps->has_tsf_clock);
-    } else {
-        gHomeTrialTimer = thread_call_allocate_with_options(homeTrialTimeout, nullptr, THREAD_CALL_PRIORITY_HIGH,
-                                                           THREAD_CALL_OPTIONS_ONCE);
-        if (gHomeTrialTimer) {
-            gHomeTrial.arm();
-            IOLog("SwitchWLAN: AWDL: home trial armed, waiting for committed AWDL activation\n");
-        } else {
-            IOLog("SwitchWLAN: AWDL: home trial blocked (timer allocation failed)\n");
-        }
-    }
-#endif
-    memcpy(gMac, caps->self_mac, 6);
-    awdl_config cfg;
-    awdl_config_default(&cfg, gMac);
-    cfg.backend = gSoft ? AWDL_BACKEND_SOFT : AWDL_BACKEND_NATIVE;
-    cfg.fw_api = static_cast<uint8_t>(v.api);
-    cfg.fw_absent = bcm_probe_absent(caps->probe);
-    awdl_host host = {};
-    host.tx = hostTx;
-    host.schedule = hostSchedule;
-    host.peer = hostPeer;
-    host.deliver = hostDeliver;
-    host.log = hostLog;
-    host.iovar = hostIovar;
-    host.tx_eth = hostTxEth;
+        gClockRequest = {};
+        gCapsStorage = *caps;
+        gCaps = &gCapsStorage;
+        __atomic_store_n(&gHasFullmacData, gCaps->has_fullmac_data != 0, __ATOMIC_RELEASE);
+        updateFullmacDataReady();
+        gSoft = v.mode == AWDL_RADIO_SOFT;
+        memcpy(gMac, gCaps->self_mac, 6);
+        awdl_config cfg;
+        awdl_config_default(&cfg, gMac);
+        cfg.backend = gSoft ? AWDL_BACKEND_SOFT : AWDL_BACKEND_NATIVE;
+        cfg.offload_af = gSoft && gCaps->has_fullmac_awdl ? 1 : 0;
+        cfg.offload_data = gSoft && gCaps->has_fullmac_data ? 1 : 0;
+        cfg.fw_api = static_cast<uint8_t>(v.api);
+        cfg.fw_absent = bcm_probe_absent(gCaps->probe);
+        awdl_host host = {};
+        host.tx = hostTx;
+        host.schedule = hostSchedule;
+        host.peer = hostPeer;
+        host.deliver = hostDeliver;
+        host.log = hostLog;
+        host.iovar = hostIovar;
+        host.tx_eth = hostTxEth;
 #if DEVELOPMENT || DEBUG
-    host.probe = hostProbe;
-    host.queued = hostQueued;
+        host.probe = hostProbe;
+        host.queued = hostQueued;
 #endif
-    awdl_core_init(gCore, &host, &cfg);
-    if (caps->requires_radio_ready)
-        switch_awdl_core_set_channels(gCore, 0, 0);
+        awdl_core_init(core, &host, &cfg);
+        if (gCaps->requires_radio_ready)
+            switch_awdl_core_set_channels(core, 0, 0);
+        __atomic_store_n(&gCore, core, __ATOMIC_RELEASE);
+    });
     if (v.trial) {
         IOLog("SwitchWLAN: AWDL: soft backend trial (switch-awdl-soft=%u) on a radio without %s: action frames out "
               "through actframe, in through WLC_E_ACTION_FRAME_RX%s; AWDL data cannot leave this radio\n",
@@ -2388,29 +2307,43 @@ void startStack(const awdl_radio_verdict &v, const struct swlan_awdl_caps *caps)
 
 }  // namespace
 
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-extern "C" void switch_wlan_awdl_station_change(void)
+extern "C" void switch_wlan_awdl_set_wake(bool enable, uint8_t gpio, uint8_t pol)
 {
-    if (__atomic_load_n(&gCapable, __ATOMIC_ACQUIRE) != 1 || !gHomeTrialTimer)
+    if (!__atomic_load_n(&gCore, __ATOMIC_ACQUIRE))
         return;
-    IOLockLock(gLock);
-    endHomeTrial("station ownership");
-    IOLockUnlock(gLock);
+    radioLocked([&] {
+        if (!gCaps || !gCaps->has_fullmac_awdl || !gCore || !awdl_core_running(gCore))
+            return;
+        switch_a3_awdl_cfg cfg = {};
+        cfg.magic = SWITCH_A3_AWDL_CFG_MAGIC;
+        cfg.version = SWITCH_A3_AWDL_CFG_VERSION;
+        cfg.size = static_cast<uint16_t>(offsetof(switch_a3_awdl_cfg, service_tlvs));
+        cfg.op = SWITCH_A3_AWDL_OP_SET_WAKE;
+        cfg.flags = enable ? SWITCH_A3_AWDL_CFG_WAKE_ON_AWDL : 0u;
+        cfg.wake_gpio = gpio;
+        cfg.wake_gpiopol = pol;
+        swlan_awdl_fullmac_cfg_async(&cfg, offsetof(switch_a3_awdl_cfg, service_tlvs), nullptr, nullptr);
+    });
 }
-#endif
 
 extern "C" int switch_wlan_awdl_capable(void)
 {
-    if (__atomic_load_n(&gCapable, __ATOMIC_ACQUIRE) >= 0)
-        return gCapable;
-    // one caller decides; a concurrent one is told "not (yet)" and asks again at its next request
+    const int cached = __atomic_load_n(&gCapable, __ATOMIC_ACQUIRE);
+    if (cached >= 0)
+        return cached;
     static unsigned deciding;
     if (__atomic_exchange_n(&deciding, 1u, __ATOMIC_ACQ_REL))
         return 0;
-    if (gCapable < 0) {
+    if (__atomic_load_n(&gCapable, __ATOMIC_ACQUIRE) < 0) {
         int verdict = -1;
+        const struct swlan_awdl_caps *capsPtr = nullptr;
+        const int e = swlan_awdl_query(&capsPtr);
+        swlan_awdl_caps capsCopy = {};
         const struct swlan_awdl_caps *caps = nullptr;
-        const int e = swlan_awdl_query(&caps);  // what the bring-up found; no firmware request
+        if (capsPtr) {
+            capsCopy = *capsPtr;
+            caps = &capsCopy;
+        }
         const awdl_radio_verdict v = awdl_radio_verdict_of(
             e == 0 && !caps ? -ENODEV : e,
             static_cast<int>((caps != nullptr) && caps->abi_version == SWLAN_AWDL_ABI_VERSION),
@@ -2419,12 +2352,13 @@ extern "C" int switch_wlan_awdl_capable(void)
             static_cast<int>((caps != nullptr) && caps->can_inject != 0u),
             static_cast<int>((caps != nullptr) && caps->can_tx_action != 0u),
             static_cast<int>((caps != nullptr) && caps->soft_trial != 0u), caps ? caps->probe : nullptr);
+        awdl_core *core = nullptr;
         if (v.mode == AWDL_RADIO_UNDECIDED) {
-        } else if (v.mode != AWDL_RADIO_OFF && caps && !allocateStack()) {
+        } else if (v.mode != AWDL_RADIO_OFF && caps && !allocateStack(core)) {
             IOLog("SwitchWLAN: AWDL: no memory for the stack: off\n");
             verdict = 0;
         } else if (v.mode != AWDL_RADIO_OFF && caps) {
-            startStack(v, caps);
+            startStack(v, caps, core);
             verdict = 1;
         } else if (v.off == AWDL_OFF_NO_RADIO || !caps) {
             IOLog("SwitchWLAN: AWDL: the radio has no AWDL (%d): off\n", e);
@@ -2449,8 +2383,9 @@ extern "C" int switch_wlan_awdl_capable(void)
         if (verdict == 0)
             scheduleDownInterface();
     }
+    const int finalCap = __atomic_load_n(&gCapable, __ATOMIC_ACQUIRE);
     __atomic_store_n(&deciding, 0u, __ATOMIC_RELEASE);
-    return gCapable > 0 ? 1 : 0;
+    return finalCap > 0 ? 1 : 0;
 }
 
 extern "C" int switch_wlan_awdl_vif_create(void *payload, size_t length)
@@ -2462,86 +2397,105 @@ extern "C" int switch_wlan_awdl_vif_create(void *payload, size_t length)
         return EOPNOTSUPP;
     if (r->mac[0] & 1u)
         return EINVAL;
-    IOLockLock(gLock);
-    if (!gIf && !gCreating) {
-        gUnit = r->unit < 8 ? r->unit : 0;
-        snprintf(gName, sizeof gName, "awdl%u", gUnit);
-        static const uint8_t zero[6] = {};
-        if (memcmp(r->mac, zero, 6))
-            memcpy(gMac, r->mac, 6);
-        awdl_core_set_addr(gCore, airAddress());
-        uint8_t caps[12] = {0x4c, 0x46, 0x0a, 0, 0x01};  // en0's bitmap (SwitchWLANNet kCardCaps) plus bit 32
-        const a80211_awdl_ops ops = {nullptr, opStart, opStop, opPost, opLog, opActive};
-        gActivationCommitted = false;
-        a80211_awdl_init(&gFacade, gCore, &ops, gName, "en0", caps);
-        if (!gRingMemory)
-            gRingMemory = IOBufferMemoryDescriptor::withOptions(kSharedOptions, kRingSize, PAGE_SIZE);
-        if (!gStateMemory)
-            gStateMemory = IOBufferMemoryDescriptor::withOptions(kSharedOptions, PAGE_SIZE, PAGE_SIZE);
-        if (!gRingMemory || !gStateMemory) {
-            IOLockUnlock(gLock);
-            IOLog("SwitchWLAN: AWDL: no memory for the event ring\n");
+    bool needCreate = false;
+    radioLocked([&] {
+        if (!gIf && !gCreating) {
+            gUnit = r->unit < 8 ? r->unit : 0;
+            snprintf(gName, sizeof gName, "awdl%u", gUnit);
+            static const uint8_t zero[6] = {};
+            if (memcmp(r->mac, zero, 6))
+                memcpy(gMac, r->mac, 6);
+            awdl_core_set_addr(gCore, airAddress());
+            uint8_t caps[12] = {0x4c, 0x46, 0x0a, 0, 0x01};
+            const a80211_awdl_ops ops = {nullptr, opStart, opStop, opPost, opLog, opActive};
+            gActivationCommitted = false;
+            a80211_awdl_init(&gFacade, gCore, &ops, gName, "en0", caps);
+            gCreating = true;
+            needCreate = true;
+        }
+        memset(r->bsd_name, 0, sizeof r->bsd_name);
+        strlcpy(r->bsd_name, gName, sizeof r->bsd_name);
+    });
+    if (needCreate) {
+        __atomic_store_n(&gCreatePending, 1u, __ATOMIC_RELEASE);
+        if (!scheduleIfWorker()) {
+            __atomic_store_n(&gCreatePending, 0u, __ATOMIC_RELEASE);
+            radioLocked([&] {
+                gCreating = false;
+            });
             return ENOMEM;
         }
-        a80211_ring_init(&gRing, gRingMemory->getBytesNoCopy(), kRingSize,
-                         static_cast<volatile uint32_t *>(gStateMemory->getBytesNoCopy()));
-        gCreating = true;
-        thread_call_enter(gCreate);
     }
-    memset(r->bsd_name, 0, sizeof r->bsd_name);
-    strlcpy(r->bsd_name, gName, sizeof r->bsd_name);
-    IOLockUnlock(gLock);
     return 0;
 }
 
 extern "C" int switch_wlan_awdl_vif_delete(const void *payload, size_t length)
 {
-    if (length < sizeof(a80211_virt_if_delete) || gCapable != 1)
+    if (length < sizeof(a80211_virt_if_delete) || __atomic_load_n(&gCapable, __ATOMIC_ACQUIRE) != 1)
         return EOPNOTSUPP;
     const a80211_virt_if_delete *d = static_cast<const a80211_virt_if_delete *>(payload);
-    IOLockLock(gLock);
-    if (!gIf || strncmp(d->name, gName, sizeof d->name)) {
-        IOLockUnlock(gLock);
-        return ENXIO;
-    }
-    awdl_core_stop(gCore);
-    opStop(nullptr);
-    gFacade.enabled = 0;
-    rearm();
-    // NOLINTNEXTLINE(misc-const-correctness): a const ifnet_t is a const pointer (misc-misplaced-const)
-    ifnet_t ifp = gIf;
-    gIf = nullptr;
-    for (auto &slot : gPeers) {
-        clearPeerInput(slot);
-        slot.presence = {};
-    }
-    mbuf_t oldInput = gInputHead;
-    gInputHead = gInputTail = nullptr;
-    gPeerWork = false;
-    gRetryPresenceAfter = 0;
-    IOService *s = gService;
-    gService = nullptr;
-    IOLockUnlock(gLock);
+    ifnet_t ifp = nullptr;
+    mbuf_t oldInput = nullptr;
+    IOService *s = nullptr;
+    char name[16] = {};
+    int err = 0;
+    radioLocked([&] {
+        if (!gIf || strncmp(d->name, gName, sizeof d->name)) {
+            err = ENXIO;
+            return;
+        }
+        strlcpy(name, gName, sizeof(name));
+        awdl_core_stop(gCore);
+        opStop(nullptr);
+        gFacade.enabled = 0;
+        rearm();
+        ifp = gIf;
+        __atomic_store_n(&gIf, nullptr, __ATOMIC_RELEASE);
+        updateFullmacDataReady();
+        for (auto &slot : gPeers) {
+            clearPeerInput(slot);
+            slot.presence = {};
+        }
+        oldInput = takeInputQueue();
+        gPeerWork = false;
+        gRetryPresenceAfter = 0;
+        s = gService;
+        gService = nullptr;
+    });
+    if (err)
+        return err;
     if (oldInput)
         mbuf_freem_list(oldInput);
     if (s) {
         s->terminate();
         s->release();
     }
-    ifnet_detach(ifp);  // released in ifDetached
-    IOLog("SwitchWLAN: AWDL: %s deleted\n", gName);
+    markAwdlTxPurge(ifp);
+    ifnet_purge(ifp);
+    ifnet_detach(ifp);
+    IOLog("SwitchWLAN: AWDL: %s deleted\n", name);
     return 0;
+}
+
+extern "C" void switch_wlan_awdl_bt_active(int active)
+{
+    const bool want = active != 0;
+    if (gBtActive == want)
+        return;
+    gBtActive = want;
+    if (gCaps && gCaps->has_fullmac_awdl && gCore && awdl_core_running(gCore))
+        queueFullmac(SWITCH_A3_AWDL_OP_SET_COEX);
 }
 
 #if defined(SWITCH_IPSW_KIND_24B119)
 extern "C" int switch_wlan_awdl_vif_state(const void *payload, size_t length)
 {
-    if (!gLock)
+    if (!__atomic_load_n(&gCore, __ATOMIC_ACQUIRE))
         return ENXIO;
-    IOLockLock(gLock);
-    // en0 receives wifip2pd's observed-state feedback. The radio applies coexistence with its schedule.
-    const int status = gIf ? switch_a80211_awdl_parent_state(&gFacade, payload, length) : ENXIO;
-    IOLockUnlock(gLock);
+    int status = ENXIO;
+    radioLocked([&] {
+        status = gIf ? switch_a80211_awdl_parent_state(&gFacade, payload, length) : ENXIO;
+    });
     return status;
 }
 #endif

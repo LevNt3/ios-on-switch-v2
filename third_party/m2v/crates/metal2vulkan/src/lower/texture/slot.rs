@@ -1429,7 +1429,10 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     for (index, d, volatile) in decls {
         // An 8-bit sRGB format's codes convert through Metal's twelve-bit tables (`emit::
         // srgb_codes`, `emit::srgb_raw_texel`), which the module declares once.
-        if d.class == StorageImageClass::SrgbEncode {
+        if matches!(
+            d.class,
+            StorageImageClass::SrgbEncode | StorageImageClass::SrgbEncodeRotateArgb
+        ) {
             let written = cx
                 .families
                 .texture

@@ -14,6 +14,9 @@
 #include <iterator>
 #include <type_traits>
 #include <utility>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace gm20b {
 
@@ -160,14 +163,82 @@ public:
         return at;
     }
 
+    T *prepareBack()
+    {
+        const size_t n = size();
+        if (n == capacity_)
+            grow(n + 1);
+        return mine() + n;
+    }
+
+    void commitBack()
+    {
+        size_.store(size() + 1, std::memory_order_relaxed);
+    }
+
     void appendBytes(const T *first, size_t more)
     {
         if (!more)
             return;
         const size_t n = size();
-        if (n + more > capacity_)
+        if (__builtin_expect(n + more > capacity_, 0))
             grow(n + more);
-        memcpy(static_cast<void *>(mine() + n), first, more * sizeof(T));
+        T *dst = mine() + n;
+        if constexpr (sizeof(T) == 1) {
+#if defined(__aarch64__)
+            if (__builtin_expect(more == 64, 1)) {
+                const auto *s = reinterpret_cast<const uint8_t *>(first);
+                auto *d = reinterpret_cast<uint8_t *>(dst);
+                const uint8x16_t v0 = vld1q_u8(s);
+                const uint8x16_t v1 = vld1q_u8(s + 16);
+                const uint8x16_t v2 = vld1q_u8(s + 32);
+                const uint8x16_t v3 = vld1q_u8(s + 48);
+                vst1q_u8(d, v0);
+                vst1q_u8(d + 16, v1);
+                vst1q_u8(d + 32, v2);
+                vst1q_u8(d + 48, v3);
+                size_.store(n + 64, std::memory_order_relaxed);
+                return;
+            }
+            if (more == 256) {
+                const auto *s = reinterpret_cast<const uint8_t *>(first);
+                auto *d = reinterpret_cast<uint8_t *>(dst);
+                for (size_t off = 0; off < 256; off += 64) {
+                    const uint8x16_t v0 = vld1q_u8(s + off);
+                    const uint8x16_t v1 = vld1q_u8(s + off + 16);
+                    const uint8x16_t v2 = vld1q_u8(s + off + 32);
+                    const uint8x16_t v3 = vld1q_u8(s + off + 48);
+                    vst1q_u8(d + off, v0);
+                    vst1q_u8(d + off + 16, v1);
+                    vst1q_u8(d + off + 32, v2);
+                    vst1q_u8(d + off + 48, v3);
+                }
+                size_.store(n + 256, std::memory_order_relaxed);
+                return;
+            }
+            if (more <= 256 && (more & 15u) == 0u) {
+                const auto *s = reinterpret_cast<const uint8_t *>(first);
+                auto *d = reinterpret_cast<uint8_t *>(dst);
+                for (size_t off = 0; off < more; off += 16)
+                    vst1q_u8(d + off, vld1q_u8(s + off));
+                size_.store(n + more, std::memory_order_relaxed);
+                return;
+            }
+#else
+            if (__builtin_expect(more == 64, 1)) {
+                for (size_t off = 0; off < 64; off += 16) {
+                    uint64_t lo, hi;
+                    memcpy(&lo, first + off, 8);
+                    memcpy(&hi, first + off + 8, 8);
+                    memcpy(dst + off, &lo, 8);
+                    memcpy(dst + off + 8, &hi, 8);
+                }
+                size_.store(n + 64, std::memory_order_relaxed);
+                return;
+            }
+#endif
+        }
+        memcpy(static_cast<void *>(dst), first, more * sizeof(T));
         size_.store(n + more, std::memory_order_relaxed);
     }
 

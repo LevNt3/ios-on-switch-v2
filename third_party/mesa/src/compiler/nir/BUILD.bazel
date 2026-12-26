@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -33,6 +33,7 @@ filegroup(
 
 mesa_cc_library(
     name = "nir",
+    headers = "//third_party/mesa:headers_nir",
     c_args = mesa_args(
         "c",
         extra = [
@@ -311,121 +312,72 @@ mesa_cc_library(
     ],
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_builder_opcodes_h_gen",
-    srcs = [
-        "nir_intrinsics.py",
-        "nir_opcodes.py",
-    ],
-    outs = [
-        "nir_builder_opcodes.h",
-    ],
-    cmd = "$(execpath :nir_builder_opcodes_h) > $(execpath nir_builder_opcodes.h)",
-    tools = [
-        ":nir_builder_opcodes_h",
-    ],
+    outs = ["nir_builder_opcodes.h"],
+    stdout_out = "nir_builder_opcodes.h",
+    tool = ":nir_builder_opcodes_h",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_constant_expressions_c",
-    srcs = [
-        "nir_intrinsics.py",
-        "nir_opcodes.py",
-    ],
-    outs = [
-        "nir_constant_expressions.c",
-    ],
-    cmd = "$(execpath :nir_constant_expressions) > $(execpath nir_constant_expressions.c)",
-    tools = [
-        ":nir_constant_expressions",
-    ],
+    outs = ["nir_constant_expressions.c"],
+    stdout_out = "nir_constant_expressions.c",
+    tool = ":nir_constant_expressions",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_intrinsics_c_gen",
-    srcs = [
-        "nir_intrinsics.py",
+    args = [
+        "--out",
+        "{out:nir_intrinsics.c}",
     ],
-    outs = [
-        "nir_intrinsics.c",
-    ],
-    cmd = "$(execpath :nir_intrinsics_c) --out $(execpath nir_intrinsics.c)",
-    tools = [
-        ":nir_intrinsics_c",
-    ],
+    outs = ["nir_intrinsics.c"],
+    tool = ":nir_intrinsics_c",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_intrinsics_h_gen",
-    srcs = [
-        "nir_intrinsics.py",
+    args = [
+        "--out",
+        "{out:nir_intrinsics.h}",
     ],
-    outs = [
-        "nir_intrinsics.h",
-    ],
-    cmd = "$(execpath :nir_intrinsics_h) --out $(execpath nir_intrinsics.h)",
-    tools = [
-        ":nir_intrinsics_h",
-    ],
+    outs = ["nir_intrinsics.h"],
+    tool = ":nir_intrinsics_h",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_intrinsics_indices_h_gen",
-    srcs = [
-        "nir_intrinsics.py",
+    args = [
+        "--out",
+        "{out:nir_intrinsics_indices.h}",
     ],
-    outs = [
-        "nir_intrinsics_indices.h",
-    ],
-    cmd = "$(execpath :nir_intrinsics_indices_h) --out $(execpath nir_intrinsics_indices.h)",
-    tools = [
-        ":nir_intrinsics_indices_h",
-    ],
+    outs = ["nir_intrinsics_indices.h"],
+    tool = ":nir_intrinsics_indices_h",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_opcodes_c_gen",
-    srcs = [
-        "nir_intrinsics.py",
-        "nir_opcodes.py",
-    ],
-    outs = [
-        "nir_opcodes.c",
-    ],
-    cmd = "$(execpath :nir_opcodes_c) > $(execpath nir_opcodes.c)",
-    tools = [
-        ":nir_opcodes_c",
-    ],
+    outs = ["nir_opcodes.c"],
+    stdout_out = "nir_opcodes.c",
+    tool = ":nir_opcodes_c",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_opcodes_h_gen",
-    srcs = [
-        "nir_intrinsics.py",
-        "nir_opcodes.py",
-    ],
-    outs = [
-        "nir_opcodes.h",
-    ],
-    cmd = "$(execpath :nir_opcodes_h) > $(execpath nir_opcodes.h)",
-    tools = [
-        ":nir_opcodes_h",
-    ],
+    outs = ["nir_opcodes.h"],
+    stdout_out = "nir_opcodes.h",
+    tool = ":nir_opcodes_h",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "nir_opt_algebraic_c",
-    srcs = [
-        "nir_algebraic.py",
-        "nir_opcodes.py",
+    args = [
+        "--out",
+        "{out:nir_opt_algebraic.c}",
     ],
-    outs = [
-        "nir_opt_algebraic.c",
-    ],
-    cmd = "$(execpath :nir_opt_algebraic) --out $(execpath nir_opt_algebraic.c)",
-    tools = [
-        ":nir_opt_algebraic",
-    ],
+    outs = ["nir_opt_algebraic.c"],
+    tool = ":nir_opt_algebraic",
 )
 
 py_binary(

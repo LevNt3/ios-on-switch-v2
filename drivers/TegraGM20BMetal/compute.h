@@ -40,7 +40,8 @@ struct BufferDescriptor;
 // its program never addresses: the translator places a bind offset for every slot the program reads, and a kernel
 // whose plan changes under a bind offset, whose record would hold no word at all, is refused at its compile
 // (direct_compute.cpp attachResiduals). It binds at its base rounded down to 16 bytes.
-void kernelBufferDescriptor(const PackKernelEntry &e, uint64_t va, uint32_t size, BufferDescriptor &d);
+void kernelBufferDescriptor(const PackKernelEntry &e, uint64_t va, uint32_t size, BufferDescriptor &d,
+                            bool storage = true);
 
 // A kernel ready to dispatch: its record and where its program lies in the heap
 struct ComputeState {
@@ -58,6 +59,27 @@ struct ComputeState {
     const HeapSet *heapSet = nullptr;
     bool heapMissing = false;
     const uint32_t *spill = nullptr;  // its argument table's words (spill_table.h): the pack's or its record's
+    uint32_t uboMask = 0;
+    uint32_t texReadMask = 0, texWriteMask = 0, texWindowMask = 0;
+    uint32_t bufReadMask = 0, bufWriteMask = 0;
+    uint16_t sampSlotMask = 0;
+
+    struct WindowCheck {
+        uint32_t word0 = 0;
+        uint8_t slot = 0;
+        uint8_t texelBytes = 0;
+        bool wantSrgb = false;
+    };
+
+    WindowCheck windowChecks[4] = {};
+    uint8_t windowCheckCount = 0;
+    bool windowChecksExact = false;
+    bool hasTexPlane = false;
+    bool hasUnpairedSampler = false;
+    bool hasTableEntry = false;
+    bool hasActiveRootPush = false;
+    bool hasStageIn = false;
+    bool metaReady = false;
 };
 
 // What a refused compute command is to its command buffer: Metal's out-of-memory error where the device had no memory
@@ -77,7 +99,9 @@ const ComputeState *placeCompute(Device &dev, const ComputeRecord &r);
 
 class ComputeEncoder {
 public:
+    ComputeEncoder() = default;
     ComputeEncoder(CommandBuffer &cb, Device &dev);
+    void open(CommandBuffer &cb, Device &dev);
 
     void setState(const ComputeState *k)
     {
@@ -93,6 +117,18 @@ public:
     void setBytes(uint32_t slot, const void *bytes, uint32_t length);
     void setBytesAt(uint32_t slot, uint64_t va, uint32_t length,
                     const Buffer *allocation = nullptr);  // bytes already where the GPU reads them
+
+    void setNamedBytesAt(uint32_t slot, uint64_t va, uint32_t length, uint64_t resourceVa)
+    {
+        if (slot < 31)
+            bindBuffer(slot, {va, length, nullptr, 0, resourceVa});
+    }
+
+    bool hasTouchedStrides() const
+    {
+        return touchedStrides_ != 0;
+    }
+
     // The kernel's own memory mapped for the connection (its clock anchor table): bound, never a job's use, since no BO of
     // the client's holds it and SubmitJob refuses a use it cannot find
     void setKernelBytes(uint32_t slot, uint64_t va, uint32_t length);
@@ -113,9 +149,15 @@ public:
     // nothing encoded
     bool dispatchIndirect(const Buffer *arguments, uint64_t offset, const std::array<uint32_t, 3> &threads,
                           const char **why);
+
     // setStageInRegionWithIndirectBuffer: the dispatches after it take their stage-in origin and size from the six words
     // at `offset` in `region` as the GPU reads them at each dispatch; null: setStageInRegion:'s words again
-    void setStageInRegionIndirect(const Buffer *region, uint64_t offset);
+    void setStageInRegionIndirect(const Buffer *region, uint64_t offset)
+    {
+        stageInRegion_ = region;
+        stageInRegionOffset_ = offset;
+    }
+
     bool dispatchRegion(const ComputeRegion &region, const std::array<uint32_t, 3> &grid,
                         const std::array<uint32_t, 3> &nominal, bool first, bool last, const char **why);
     // memoryBarrier...: the dispatches before have written, and their writes are visible to the ones after
@@ -225,8 +267,10 @@ private:
                           uint32_t *root);
     static uint32_t activeRootBytes(const ComputeState &k, const PackKernel &r, uint32_t residualMask,
                                     bool indirectStageIn);
+    static uint32_t kernelUboOffsets(const ComputeState &k);
     static bool qmdWords(const ComputeState &k, const uint32_t groups[3], uint64_t rootVa, uint64_t setVa,
-                         uint32_t *qmd, const char **why, uint32_t rootBytes = 0x800);
+                         uint32_t *qmd, const char **why, uint32_t rootBytes = 0x800,
+                         const uint32_t *setWords = nullptr, uint32_t setBytes = 0);
     // Why an indirect dispatch command cannot carry kernel `k`, null where it can
     static const char *icbRefusal(const ComputeState &k);
     // The header index sampler entry `e`, whose record holds its pairs, binds: its own, where the address maps of the
@@ -251,20 +295,29 @@ private:
         }
     };
 
-    CommandBuffer &cb_;
-    Device &dev_;
-    Push p_;
+    CommandBuffer *cb_ = nullptr;
+    Device *dev_ = nullptr;
+    Push p_{};
     uint32_t *start_ = nullptr;
     const ComputeState *state_ = nullptr;
     Bound bufs_[31];
     const Texture *textures_[31] = {};
     const Sampler *samplers_[16] = {};
+    uint32_t touchedBufs_ = 0;
+    uint32_t touchedTexs_ = 0;
+    uint16_t touchedSamps_ = 0;
+    uint32_t touchedStrides_ = 0;
+    bool stageInDirty_ = false;
     bool serial_ = false, dispatched_ = false;
     uint64_t apiWork_ = 0;
     uint64_t bindingRevision_ = 0, describedRevision_ = 0;
     const ComputeState *describedState_ = nullptr;
-    std::vector<uint32_t> descriptorWords_;
-    std::array<uint32_t, 32> residuals_{};
+    static constexpr uint32_t kInlineDescriptorWords = 128;
+    uint32_t descriptorInline_[kInlineDescriptorWords];
+    std::vector<uint32_t> descriptorOverflow_;
+    const uint32_t *descriptorData_ = nullptr;
+    uint32_t descriptorBytes_ = 0;
+    std::array<uint32_t, 32> residuals_;
     uint32_t residualMask_ = 0;
     SpillResiduals spilled_;
     uint64_t setVa_ = 0, rootVa_ = 0;
@@ -281,12 +334,15 @@ private:
     };
 
     static constexpr uint32_t kHazardRanges = 32;
-    AccessRange curReads_[kHazardRanges] = {}, curWrites_[kHazardRanges] = {};
+    AccessRange curReads_[kHazardRanges], curWrites_[kHazardRanges];
     uint32_t curReadCount_ = 0, curWriteCount_ = 0;
     bool curUnknownRead_ = false, curUnknownWrite_ = false;
-    AccessRange pendingReads_[kHazardRanges] = {}, pendingWrites_[kHazardRanges] = {};
+    AccessRange pendingReads_[kHazardRanges], pendingWrites_[kHazardRanges];
     uint32_t pendingReadCount_ = 0, pendingWriteCount_ = 0;
     bool pendingUnknownRead_ = false, pendingUnknownWrite_ = false;
+    void openStream();
+    bool resolveKernelTextureTic(const Texture &t, uint32_t window, const FormatInfo *fmt, uint32_t own, int level,
+                                 bool oneLevel, bool cubeAsArray, bool useChainStore, uint32_t &tic, const char **why);
     bool dispatchHasHazard(const AccessRange *extraReads = nullptr, uint32_t extraReadCount = 0) const;
     void recordDispatchAccesses(const AccessRange *extraReads = nullptr, uint32_t extraReadCount = 0);
     // `bytes` at `dst` written by the compute class's inline engine from the same bytes at `src`, which the channel

@@ -17,6 +17,10 @@ public:
     // Clocks (DPAUX1, SOR_SAFE, PLL_DP at 270 MHz), reset, pads in AUX mode, HPD debounce, every interrupt but none
     // pending. False with one line in `why` when a clock or PLL does not come up.
     bool powerUp(char *why, size_t size);
+    // Non-blocking power-up split across timer steps: powerUpBegin -> 2 ms -> powerUpDeassert -> 1 ms -> powerUpFinish.
+    bool powerUpBegin(char *why, size_t size);
+    void powerUpDeassert();
+    void powerUpFinish();
     void powerDown();
     void setDownspread(bool enabled);
 

@@ -19,11 +19,10 @@ volume and the same records in <out>/gpu.stage. Each --root says where the files
 """
 
 import argparse
-import shutil
 from pathlib import Path
 
 from tools.common import hashing
-from tools.gpu import seed_pack, stage_format
+from tools.gpu import clone, seed_pack, stage_format
 
 SEED = 'ngpu/addons/TegraGM20BMetal.seed/shared'
 RAW = 'ngpu/addons/TegraGM20BMetal.pack'
@@ -57,14 +56,18 @@ def tree(directory: Path, rlocation: str, under: str) -> list[tuple[Path, str, s
 
 
 def seed_files(args: argparse.Namespace) -> list[tuple[Path, str, str]]:
-    """Return the seed's, the pack's and the native seed's files, each with where it goes and its rlocation."""
-    files = tree(Path(args.seed), args.seed_rlocation, SEED + '/')
-    files += tree(Path(args.raw), args.raw_rlocation, RAW + '/')
-    files += [
-        (path, target, rlocation)
-        for path, relative, rlocation in tree(Path(args.native), args.native_rlocation, '')
-        if (target := native_target(Path(args.native), relative))
-    ]
+    """Return the selected seed, pack, and native seed files, each with where it goes and its rlocation."""
+    files: list[tuple[Path, str, str]] = []
+    if args.seed:
+        files += tree(Path(args.seed), args.seed_rlocation, SEED + '/')
+    if args.raw:
+        files += tree(Path(args.raw), args.raw_rlocation, RAW + '/')
+    if args.native:
+        files += [
+            (path, target, rlocation)
+            for path, relative, rlocation in tree(Path(args.native), args.native_rlocation, '')
+            if (target := native_target(Path(args.native), relative))
+        ]
     return files
 
 
@@ -85,7 +88,7 @@ def write_tree(manifest: Path, roots: list[str], out: Path) -> None:
         relative = stage_format.check_path(source[len(top) + 1 :])
         target = out / stage_format.check_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(Path(where[top]) / relative, target)
+        clone.clone_file(Path(where[top]) / relative, target)
         target.chmod(mode)
     tree_manifest = out / stage_format.TREE_MANIFEST
     tree_manifest.write_text(''.join(line + '\n' for line in stage_format.as_tree(lines)))
@@ -93,15 +96,14 @@ def write_tree(manifest: Path, roots: list[str], out: Path) -> None:
 
 
 def main() -> None:
-    """Write the manifest, the seed's part of it, or a stage tree."""
+    """Write the manifest, a seed part of it, or a stage tree."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ('self', 'base', 'base-rlocation', 'seed', 'seed-rlocation', 'raw', 'raw-rlocation', 'native'):
         parser.add_argument('--' + name)
     parser.add_argument('--native-rlocation')
     parser.add_argument('--out', required=True)
     parser.add_argument('--part', action='store_true')
-    parser.add_argument('--from-part')
-    parser.add_argument('--kext-digest', help="a file holding the GPU kext's build identity")
+    parser.add_argument('--from-part', action='append', default=[])
     parser.add_argument('--tree')
     parser.add_argument('--root', action='append', default=[])
     args = parser.parse_args()
@@ -112,10 +114,12 @@ def main() -> None:
         Path(args.out).write_text(''.join(entry + '\n' for entry in sorted(records_of(seed_files(args)))))
         return
     files = records_of(tree(Path(args.base) / 'ngpu', args.base_rlocation + '/ngpu', 'ngpu/'))
-    files += Path(args.from_part).read_text().splitlines() if args.from_part else records_of(seed_files(args))
-    header = [stage_format.runfiles_header(args.self)]
-    if args.kext_digest:
-        header.append(stage_format.kext_header(Path(args.kext_digest).read_text().strip()))
+    if args.from_part:
+        for part in args.from_part:
+            files += Path(part).read_text().splitlines()
+    else:
+        files += records_of(seed_files(args))
+    header = [stage_format.runfiles_header(args.self), stage_format.icon_pixels_header()]
     lines = [*header, *sorted(files), *stage_format.pref_records()]
     Path(args.out).write_text(''.join(line + '\n' for line in lines))
 

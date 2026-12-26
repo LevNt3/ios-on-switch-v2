@@ -50,9 +50,7 @@ struct ZbcFullTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard !GM20BFacade.compression(of: gpu.device).isEmpty,
               (gpu.device as? NSObject)?.responds(to: CompressionSettled.factsSelector) == true
         else { return .skip(GM20BFacade.missing("switchMetalCompression", on: gpu.device)) }
@@ -110,12 +108,7 @@ struct ZbcFullTest: HWTest {
         for _ in 0 ..< repeats {
             buffers.append(
                 try gpu.commit { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].clearColor = color
-                    pass.colorAttachments[0].storeAction = .store
-                    commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                    GPU.clear(commands, target, clear: color)
                 }
             )
         }

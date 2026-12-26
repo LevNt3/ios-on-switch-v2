@@ -1252,41 +1252,131 @@ impl<'a> ShaderFromNir<'a> {
                 } else if alu.def.bit_size() == 16
                     && (53..70).contains(&self.sm.sm())
                 {
-                    // ios-on-switch-lmao: SM53 has no HMNMX2. A compare and a
-                    // select of halves, as Apple's GPUs answer Metal's fmax
-                    // and fmin (an M1, host gpu_test SignedZeroTests): x
-                    // where x > y (x < y for fmin) or y is a NaN, y
-                    // otherwise, so a NaN loses and a tie of +0 and -0 gives
-                    // y. A half kept as a half where it was widened for
-                    // FMNMX: three quarter-rate F2F gone a scalar (nak_nir.c
-                    // keeps these scalar).
-                    assert!(alu.def.num_components == 1);
                     let (x, y) = (srcs(0), srcs(1));
-                    let y_nan = b.alloc_ssa(RegFile::Pred);
-                    b.push_op(OpHSetP2 {
-                        dsts: [y_nan.into(), Dst::None],
-                        set_op: PredSetOp::And,
-                        cmp_op: FloatCmpOp::IsNan,
-                        srcs: [y.clone(), y.clone()],
-                        accum: SrcRef::True.into(),
-                        ftz: false,
-                        horizontal: false,
-                    });
-                    let keep_x = b.alloc_ssa(RegFile::Pred);
-                    b.push_op(OpHSetP2 {
-                        dsts: [keep_x.into(), Dst::None],
-                        set_op: PredSetOp::Or,
-                        cmp_op: if alu.op == nir_op_fmax {
-                            FloatCmpOp::OrdGt
+                    let is_max = alu.op == nir_op_fmax;
+                    let ord_cmp = if is_max {
+                        FloatCmpOp::OrdGt
+                    } else {
+                        FloatCmpOp::OrdLt
+                    };
+                    let unord_cmp = if is_max {
+                        FloatCmpOp::UnordGt
+                    } else {
+                        FloatCmpOp::UnordLt
+                    };
+                    let non_nan_f16 = |src_idx: usize| -> bool {
+                        let s = &alu.srcs_as_slice()[src_idx];
+                        let Some(lc) =
+                            s.src.as_def().parent_instr().as_load_const()
+                        else {
+                            return false;
+                        };
+                        let values = lc.values();
+                        (0..usize::from(alu.def.num_components)).all(|c| {
+                            let swz = usize::from(s.swizzle[c]);
+                            let bits = unsafe { values[swz].u16_ };
+                            (bits & 0x7fff) <= 0x7c00
+                        })
+                    };
+                    if alu.def.num_components == 1 {
+                        let keep_x = b.alloc_ssa(RegFile::Pred);
+                        if non_nan_f16(1) {
+                            b.push_op(OpHSetP2 {
+                                dsts: [keep_x.into(), Dst::None],
+                                set_op: PredSetOp::And,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                                horizontal: false,
+                            });
+                        } else if non_nan_f16(0) {
+                            b.push_op(OpHSetP2 {
+                                dsts: [keep_x.into(), Dst::None],
+                                set_op: PredSetOp::And,
+                                cmp_op: unord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                                horizontal: false,
+                            });
                         } else {
-                            FloatCmpOp::OrdLt
-                        },
-                        srcs: [x.clone(), y.clone()],
-                        accum: y_nan.into(),
-                        ftz: self.float_ctl.fp16.ftz,
-                        horizontal: false,
-                    });
-                    dst = b.sel(keep_x.into(), x, y).into();
+                            let y_nan = b.alloc_ssa(RegFile::Pred);
+                            b.push_op(OpHSetP2 {
+                                dsts: [y_nan.into(), Dst::None],
+                                set_op: PredSetOp::And,
+                                cmp_op: FloatCmpOp::IsNan,
+                                srcs: [y.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: false,
+                                horizontal: false,
+                            });
+                            b.push_op(OpHSetP2 {
+                                dsts: [keep_x.into(), Dst::None],
+                                set_op: PredSetOp::Or,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: y_nan.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                                horizontal: false,
+                            });
+                        }
+                        dst = b.sel(keep_x.into(), x, y).into();
+                    } else {
+                        assert!(alu.def.num_components == 2);
+                        let (x, y) = (restrict_f16v2_src(x), restrict_f16v2_src(y));
+                        let mask = b.alloc_ssa(RegFile::GPR);
+                        if non_nan_f16(1) {
+                            b.push_op(OpHSet2 {
+                                dst: mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                            });
+                        } else if non_nan_f16(0) {
+                            b.push_op(OpHSet2 {
+                                dst: mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: unord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                            });
+                        } else {
+                            let cmp_mask = b.alloc_ssa(RegFile::GPR);
+                            b.push_op(OpHSet2 {
+                                dst: cmp_mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: ord_cmp,
+                                srcs: [x.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: self.float_ctl.fp16.ftz,
+                            });
+                            let y_nan_mask = b.alloc_ssa(RegFile::GPR);
+                            b.push_op(OpHSet2 {
+                                dst: y_nan_mask.into(),
+                                set_op: PredSetOp::And,
+                                cmp_op: FloatCmpOp::IsNan,
+                                srcs: [y.clone(), y.clone()],
+                                accum: SrcRef::True.into(),
+                                ftz: false,
+                            });
+                            b.push_op(OpLop2 {
+                                dst: mask.into(),
+                                srcs: [cmp_mask.into(), y_nan_mask.into()],
+                                op: LogicOp2::Or,
+                            });
+                        }
+                        let res = b.alloc_ssa(RegFile::GPR);
+                        b.push_op(OpLop3 {
+                            dst: res.into(),
+                            srcs: [mask.into(), x, y],
+                            op: LogicOp3::new_lut(&|m, a, c| (m & a) | (!m & c)),
+                        });
+                        dst = res.into();
+                    }
                 } else if alu.def.bit_size() == 16 {
                     dst = b.alloc_ssa_vec(RegFile::GPR, 1);
                     b.push_op(OpHMnMx2 {
@@ -2325,6 +2415,14 @@ impl<'a> ShaderFromNir<'a> {
         }
     }
 
+    fn is_interlocked_fs(&self) -> bool {
+        matches!(
+            &self.info.stage,
+            ShaderStageInfo::Fragment(fs)
+                if !matches!(fs.interlock_mode, FragmentInterlockMode::Disabled)
+        )
+    }
+
     fn get_eviction_priority(
         &mut self,
         access: gl_access_qualifier,
@@ -2339,29 +2437,19 @@ impl<'a> ShaderFromNir<'a> {
         }
     }
 
+    fn get_load_eviction_priority(
+        &self,
+        access: gl_access_qualifier,
+    ) -> MemEvictionPriority {
+        sm_load_eviction_priority(
+            self.sm.sm(),
+            access,
+            self.is_interlocked_fs(),
+        )
+    }
+
     fn get_load_mem_order(&self, access: gl_access_qualifier) -> MemOrder {
-        let interlocked = matches!(
-            &self.info.stage,
-            ShaderStageInfo::Fragment(fs)
-                if !matches!(fs.interlock_mode, FragmentInterlockMode::Disabled)
-        );
-        if access & ACCESS_CAN_REORDER != 0 {
-            MemOrder::Constant
-        } else if self.sm.sm() >= 50
-            && self.sm.sm() < 70
-            && (access & ACCESS_COHERENT != 0 || interlocked)
-        {
-            // Maxwell and Pascal load global memory and images through the
-            // SM's L1 (LdCacheOp::CacheAll), which other SMs' writes do not
-            // invalidate, and an acquire there invalidates only L1's global
-            // lines: a coherent load, or any load of a shader in the fragment
-            // interlock (whose critical section may read what another
-            // invocation's wrote, made visible by a barrier on images alone
-            // under the Vulkan memory model), reads L2 (.CV).
-            MemOrder::Strong(MemScope::System)
-        } else {
-            MemOrder::Strong(MemScope::GPU)
-        }
+        sm_load_mem_order(access)
     }
 
     fn get_image_dim(&mut self, intrin: &nir_intrinsic_instr) -> ImageDim {
@@ -3016,7 +3104,7 @@ impl<'a> ShaderFromNir<'a> {
                     self.sm,
                     MemSpace::Global(MemAddrType::A64),
                     mem_order,
-                    self.get_eviction_priority(intrin.access()),
+                    self.get_load_eviction_priority(intrin.access()),
                 );
 
                 let dst = b.alloc_ssa_vec(RegFile::GPR, comps);
@@ -3054,7 +3142,7 @@ impl<'a> ShaderFromNir<'a> {
                     image_dim: dim,
                     mem_order,
                     mem_eviction_priority: self
-                        .get_eviction_priority(intrin.access()),
+                        .get_load_eviction_priority(intrin.access()),
                     handle: handle,
                     coord: coord,
                 });
@@ -3084,7 +3172,7 @@ impl<'a> ShaderFromNir<'a> {
                     image_dim: dim,
                     mem_order,
                     mem_eviction_priority: self
-                        .get_eviction_priority(intrin.access()),
+                        .get_load_eviction_priority(intrin.access()),
                     handle: handle,
                     coord: coord,
                 });
@@ -3478,7 +3566,7 @@ impl<'a> ShaderFromNir<'a> {
                     space: MemSpace::Global(MemAddrType::A64),
                     order: order,
                     eviction_priority: self
-                        .get_eviction_priority(intrin.access()),
+                        .get_load_eviction_priority(intrin.access()),
                 };
                 let addr = self.get_src(&srcs[0]);
                 let uaddr = self.get_src(&srcs[1]);
@@ -3829,34 +3917,19 @@ impl<'a> ShaderFromNir<'a> {
                     }
                     _ => panic!("Unhandled execution scope"),
                 }
-                if intrin.memory_scope() != SCOPE_NONE {
-                    let mem_scope = match intrin.memory_scope() {
-                        SCOPE_INVOCATION | SCOPE_SUBGROUP => MemScope::CTA,
-                        // A membar.gpu is very expensive so use .cta whenever
-                        // possible.
-                        // TODO: Figure out under which conditions we can relax
-                        //       them for global memory/images to CTA.
-                        SCOPE_WORKGROUP => {
-                            let global_modes = nir_var_image
-                                | nir_var_mem_global
-                                | nir_var_mem_ssbo;
-                            if intrin.memory_modes() & global_modes != 0 {
-                                MemScope::GPU
-                            } else {
-                                MemScope::CTA
-                            }
-                        }
-                        SCOPE_QUEUE_FAMILY | SCOPE_DEVICE => MemScope::GPU,
-                        _ => panic!("Unhandled memory scope"),
-                    };
+                if let Some(mem_scope) =
+                    barrier_mem_scope(intrin.memory_scope(), modes)
+                {
                     b.push_op(OpMemBar {
                         scope: mem_scope,
                         vc: false,
                     });
                 }
-                if (modes & nir_var_mem_global) != 0
-                    && (semantics & NIR_MEMORY_ACQUIRE) != 0
-                {
+                if barrier_needs_global_ivall(
+                    intrin.memory_scope(),
+                    modes,
+                    semantics,
+                ) {
                     b.push_op(OpCCtl {
                         op: CCtlOp::IVAll,
                         mem_space: MemSpace::Global(MemAddrType::A64),
@@ -4836,6 +4909,79 @@ impl<'a> ShaderFromNir<'a> {
             functions: functions,
         }
     }
+}
+
+pub(crate) fn sm_load_eviction_priority(
+    sm: u8,
+    access: gl_access_qualifier,
+    interlocked_fs: bool,
+) -> MemEvictionPriority {
+    if sm >= 70 {
+        if access & ACCESS_NON_TEMPORAL != 0 {
+            MemEvictionPriority::First
+        } else {
+            MemEvictionPriority::Normal
+        }
+    } else if access & ACCESS_CAN_REORDER != 0 {
+        MemEvictionPriority::Normal
+    } else if access & ACCESS_ATOMIC != 0 {
+        MemEvictionPriority::NoAllocate
+    } else if access & ACCESS_VOLATILE != 0 {
+        MemEvictionPriority::Normal
+    } else if sm >= 50
+        && (access & ACCESS_COHERENT != 0
+            || (interlocked_fs && access & ACCESS_NON_WRITEABLE == 0))
+    {
+        // Maxwell/Pascal coherent and mutable interlocked loads bypass L1 (.CG)
+        // while staying cached in L2 instead of invalidating L2 (.CV).
+        MemEvictionPriority::NoAllocate
+    } else {
+        MemEvictionPriority::Normal
+    }
+}
+
+pub(crate) fn sm_load_mem_order(access: gl_access_qualifier) -> MemOrder {
+    if access & ACCESS_CAN_REORDER != 0 {
+        MemOrder::Constant
+    } else if access & ACCESS_VOLATILE != 0 && access & ACCESS_ATOMIC == 0 {
+        MemOrder::Strong(MemScope::System)
+    } else {
+        MemOrder::Strong(MemScope::GPU)
+    }
+}
+
+pub(crate) fn barrier_mem_scope(
+    scope: mesa_scope,
+    modes: nir_variable_mode,
+) -> Option<MemScope> {
+    let global_modes = nir_var_image | nir_var_mem_global | nir_var_mem_ssbo;
+    match scope {
+        SCOPE_NONE => None,
+        SCOPE_INVOCATION => Some(MemScope::CTA),
+        // Maxwell MEMBAR.CTA orders shared memory only; barriers covering global,
+        // SSBO, or storage-image memory require MEMBAR.GL even at subgroup or
+        // workgroup scope.
+        SCOPE_SUBGROUP | SCOPE_WORKGROUP => {
+            if (modes & global_modes) != 0 {
+                Some(MemScope::GPU)
+            } else {
+                Some(MemScope::CTA)
+            }
+        }
+        SCOPE_QUEUE_FAMILY | SCOPE_DEVICE => Some(MemScope::GPU),
+        _ => panic!("Unhandled memory scope"),
+    }
+}
+
+pub(crate) fn barrier_needs_global_ivall(
+    scope: mesa_scope,
+    modes: nir_variable_mode,
+    semantics: nir_memory_semantics,
+) -> bool {
+    let global_modes = nir_var_image | nir_var_mem_global | nir_var_mem_ssbo;
+    (modes & global_modes) != 0
+        && (semantics & NIR_MEMORY_ACQUIRE) != 0
+        && !matches!(scope, SCOPE_NONE | SCOPE_INVOCATION)
 }
 
 pub fn nak_shader_from_nir<'a>(

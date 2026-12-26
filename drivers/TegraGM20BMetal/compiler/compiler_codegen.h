@@ -6,6 +6,7 @@
 // and the bytes the front end reads) and answers without a compile; every other is made and kept, with its provenance
 // (SwitchCompileReply.h), for the next build's store and for the device harvest.
 #pragma once
+#include <pthread.h>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,6 +27,9 @@ public:
     // `p`'s library, or the front end's error log, as the store keeps it (library_entry.h); TegraGM20BCompilerABI.h's
     // result. No entry where the front end did not load or did not answer: a later ask may.
     int32_t make(const Prepared &p, std::string &entry, std::string &why);
+
+    uint64_t raiseWorker(pthread_t caller, uint32_t qos);
+    void lowerWorker(uint64_t token);
 
 private:
     struct State;

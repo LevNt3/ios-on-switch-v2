@@ -36,8 +36,14 @@ def compute_key(line: str) -> str:
 
 def refused_keys(states: Collection[dict], refused: Collection[dict]) -> set[int]:
     """Give key hashes of render states refused by directpack whose default record was not made."""
-    made = {packfile.fnv(rec['key'].encode()) for rec in states}
-    return {packfile.fnv(rec['key'].encode()) for rec in refused} - made
+    if not refused:
+        return set()
+    pending = {rec['key'] for rec in refused}
+    for rec in states:
+        pending.discard(rec['key'])
+        if not pending:
+            return set()
+    return {packfile.fnv(key.encode()) for key in pending}
 
 
 def declared(inventory: str, refused: Collection[int] = ()) -> tuple[dict[str, set[int]], Counter[str]]:

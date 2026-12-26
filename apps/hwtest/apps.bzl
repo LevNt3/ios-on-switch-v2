@@ -13,6 +13,48 @@ outgoing transition.
 """
 
 load("@rules_apple//apple:ios.bzl", "ios_application")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_swift//swift:swift_interop_hint.bzl", "swift_interop_hint")
+load("@rules_swift//swift:swift_library.bzl", "swift_library")
+
+SWIFT_COPTS = [
+    "-O",
+    "-swift-version",
+    "5",
+]
+
+def hwtest_swift_library(name, module_name, srcs, deps = [], ios_only = False, testable = False, copts = None, **kwargs):
+    """A Swift library in //apps/hwtest with standard optimization flags."""
+    if ios_only:
+        kwargs["target_compatible_with"] = ["@platforms//os:ios"]
+    if testable:
+        kwargs["features"] = ["swift.enable_testing"]
+    swift_library(
+        name = name,
+        srcs = srcs,
+        copts = SWIFT_COPTS if copts == None else copts,
+        module_name = module_name,
+        deps = deps,
+        **kwargs
+    )
+
+def hwtest_c_module(name, module_name, hdrs, srcs = [], copts = ["-O2"], ios_only = True, hint_name = None, **kwargs):
+    """A C library exposed to Swift via a swift_interop_hint."""
+    hint = hint_name or (name + "_module")
+    swift_interop_hint(
+        name = hint,
+        module_name = module_name,
+    )
+    if ios_only:
+        kwargs["target_compatible_with"] = ["@platforms//os:ios"]
+    cc_library(
+        name = name,
+        srcs = srcs,
+        hdrs = hdrs,
+        aspect_hints = [":" + hint],
+        copts = copts if srcs else [],
+        **kwargs
+    )
 
 def hwtest_app(name, minimum_os_version, deps, bundle_id, bundle_name, entitlements, infoplist, **kwargs):
     """One iOS version's hardware test app.

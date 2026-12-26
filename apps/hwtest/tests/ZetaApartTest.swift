@@ -48,33 +48,26 @@ struct ZetaApartTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for c in Self.cases {
-            do {
-                var off: [Aspect: Int] = [:]
-                for check in try await c.run(gpu) { off[check.aspect, default: 0] += try await Self.off(gpu, check) }
-                metrics.set(c.key + "_depth_off", off[.depth] ?? 0)
-                metrics.set(c.key + "_stencil_off", off[.stencil] ?? 0)
-                if let colour = off[.colour] { metrics.set(c.key + "_colour_off", colour) }
-                checks.append(
-                    ("\(c.key): each aspect in its own part, nothing else touched", off.values.allSatisfy { $0 == 0 })
-                )
-            } catch {
-                checks.append(("\(c.key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged(fitLogLimit: 720) { gpu, metrics, checks in
+            for c in Self.cases {
+                do {
+                    var off: [Aspect: Int] = [:]
+                    for check in try await c
+                        .run(gpu) { off[check.aspect, default: 0] += try await Self.off(gpu, check) }
+                    metrics.set(c.key + "_depth_off", off[.depth] ?? 0)
+                    metrics.set(c.key + "_stencil_off", off[.stencil] ?? 0)
+                    if let colour = off[.colour] { metrics.set(c.key + "_colour_off", colour) }
+                    checks.append(
+                        (
+                            "\(c.key): each aspect in its own part, nothing else touched",
+                            off.values.allSatisfy { $0 == 0 }
+                        )
+                    )
+                } catch {
+                    checks.append(("\(c.key): \(GPU.describe(error))", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["paths", "failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func depth(_ value: Double) -> UInt32 { Float(value).bitPattern }

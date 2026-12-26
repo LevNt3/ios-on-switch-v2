@@ -55,11 +55,13 @@ public enum XrCopyClamp {
     public static func observe(_ gpu: GPU, _ arm: Arm) async throws -> Reading {
         let n = arm.size * arm.size, row = arm.size * 8
         let input = fields(n)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: arm.format)!, width: arm.size, height: arm.size, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: arm.format)!,
+            arm.size,
+            arm.size,
+            usage: [.shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
         descriptor.allowGPUOptimizedContents = arm.optimized
         guard let texture = gpu.device.makeTexture(descriptor: descriptor)
         else { throw TestFailure("no \(arm.key) texture") }

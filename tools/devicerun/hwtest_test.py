@@ -7,6 +7,7 @@ from pathlib import Path
 
 from tools.devicerun import devicerun, hwtest, reports
 from tools.devicerun.rules import FAIL, INFO, NA, NO_DATA, PASS
+from tools.devicerun.test_support import make_record
 
 APP = Path(__file__).resolve().parents[2] / 'apps/hwtest'
 SHARED = (APP / 'tests', APP / 'gpu/scenes')
@@ -17,15 +18,16 @@ PARAMETERIZED = re.compile(
 
 
 def line(message: str, second: int = 0) -> dict:
-    return {
-        'timestamp': f'2026-11-07 12:00:{second:02d}.000000+0000',
-        'bootUUID': 'B00T',
-        'processImagePath': '/Applications/SwitchHWTest.app/SwitchHWTest',
-        'subsystem': hwtest.SUBSYSTEM,
-        'category': 'results',
-        'messageType': 'Default',
-        'eventMessage': message,
-    }
+    return make_record(
+        message,
+        process='/Applications/SwitchHWTest.app/SwitchHWTest',
+        second=second,
+        boot='B00T',
+        subsystem=hwtest.SUBSYSTEM,
+        category='results',
+        date='2026-11-07 12:00',
+        tz='+0000',
+    )
 
 
 def run(*messages: str) -> dict:

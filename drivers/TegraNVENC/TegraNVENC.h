@@ -14,6 +14,7 @@
 #include "../../kits/SwitchDMA/SwitchDMAPages.h"
 
 struct switch_dma_buffer;
+struct switch_gpu_bridge;
 struct SwitchNVENCCompletion;
 struct TegraNVENCPitchPlan;
 
@@ -43,7 +44,7 @@ enum {
 
 struct TegraNVENCOrder {
     int (*begin)(void *context, uint32_t fence, TegraNVENCAfter *waits, uint32_t *count);
-    void (*end)(void *context, uint32_t fence, bool queued);
+    void (*end)(void *context, uint32_t fence, bool queued, void **map, struct switch_gpu_bridge **bridge);
     void *context;
 };
 

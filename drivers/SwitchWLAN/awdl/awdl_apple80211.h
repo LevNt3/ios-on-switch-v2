@@ -9,8 +9,8 @@
 #include "awdl.h"
 
 #if defined(SWITCH_IPSW_KIND_24B119)
-#define SWITCH_A80211_AWDL_ROLE "AirLink"
-#define SWITCH_A80211_AWDL_CLIENT_PROCESS "wifip2pd"
+#define SWITCH_A80211_AWDL_ROLE               "AirLink"
+#define SWITCH_A80211_AWDL_CLIENT_PROCESS     "wifip2pd,wifid"
 #define SWITCH_A80211_AWDL_CLIENT_ENTITLEMENT "com.apple.wifi_awdl.event_monitor"
 #elif defined(SWITCH_IPSW_KIND_21H461)
 #define SWITCH_A80211_AWDL_ROLE "AWDL"
@@ -239,7 +239,7 @@ struct a80211_awdl {
     uint32_t sync_flags, strategy, strategy_param, oper_mode, social_time_slots;
     uint16_t preferred, master_channel, secondary_preferred;
     uint64_t userspace_p2p_flags;
-    uint32_t traffic_registrations;
+    uint32_t traffic_registrations, peer_traffic_registrations;
     uint8_t enabled, published_ready;
 #if defined(SWITCH_IPSW_KIND_24B119)
     uint8_t switch_activation_explicit;
@@ -259,7 +259,7 @@ void a80211_awdl_peer(struct a80211_awdl *f, const uint8_t addr[6], int present,
 #if defined(SWITCH_IPSW_KIND_24B119)
 int switch_a80211_awdl_parent_state(const struct a80211_awdl *f, const void *data, size_t length);
 size_t switch_a80211_awdl_action_rx(void *out, size_t capacity, const uint8_t *frame, size_t length,
-                                   const struct awdl_rx_meta *meta);
+                                    const struct awdl_rx_meta *meta);
 #endif
 void switch_a80211_awdl_refresh(struct a80211_awdl *f);
 int switch_a80211_awdl_active(const struct a80211_awdl *f);

@@ -12,7 +12,7 @@ using switch_ios::test::Body;
 using switch_ios::test::Count;
 using switch_ios::test::SourceText;
 
-TEST(XusbSettle, NeverReadyIsLookedAtTwice)
+TEST(XusbSettle, NeverReadyBacksOffGeometricallyUpToBound)
 {
     xusbModelReset();
     unsigned looks = 0;
@@ -20,8 +20,20 @@ TEST(XusbSettle, NeverReadyIsLookedAtTwice)
         ++looks;
         return false;
     }));
-    EXPECT_EQ(looks, 2u);
-    EXPECT_EQ(xusbModel().log, (std::vector<XusbEvent>{xusbSleep(2), xusbSleep(198)}));
+    EXPECT_EQ(looks, 7u);
+    EXPECT_EQ(xusbModel().log, (std::vector<XusbEvent>{xusbSleep(2), xusbSleep(4), xusbSleep(8), xusbSleep(16),
+                                                       xusbSleep(32), xusbSleep(64), xusbSleep(74)}));
+}
+
+TEST(XusbSettle, ReadyMidBackoffExitsEarly)
+{
+    xusbModelReset();
+    unsigned looks = 0;
+    EXPECT_TRUE(xusb::settle("test", 1, 700, [&] {
+        return ++looks == 3u;
+    }));
+    EXPECT_EQ(looks, 3u);
+    EXPECT_EQ(xusbModel().log, (std::vector<XusbEvent>{xusbSleep(1), xusbSleep(2), xusbSleep(4)}));
 }
 
 TEST(XusbSettle, ReadyAtTheFirstLookStopsThere)

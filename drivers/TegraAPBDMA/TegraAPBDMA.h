@@ -56,6 +56,7 @@ typedef void (*tegra_apbdma_handler)(void *context);
 
 // A buffer for one channel's transfers: `size` bytes (page-rounded), zeroed and written back.
 bool tegra_apbdma_alloc(uint32_t size, struct tegra_apbdma_buffer *out);
+void tegra_apbdma_free(struct tegra_apbdma_buffer *buf);
 
 // Brings the controller up once (clock, reset, enable, every channel's interrupt unmasked at the controller), then
 // claims `channel` with its interrupt on `loop`. `handler(context)` runs in primary interrupt context after each
@@ -77,7 +78,7 @@ void tegra_apbdma_start_once(struct tegra_apbdma_channel *ch, uint32_t apb, unsi
 // at one byte), each read stored as one word from `pa` (4-byte aligned; at most TEGRA_APBDMA_MAX_BYTES / 4 words).
 // End-of-count (and the handler) after the last. No byte is left below a burst for PIO to take, so the channel is the
 // FIFO's only reader while it runs (SwitchBluetooth "RX by APB DMA").
-void tegra_apbdma_start_rx_words(struct tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa,
+bool tegra_apbdma_start_rx_words(struct tegra_apbdma_channel *ch, uint32_t apb, unsigned req, uint32_t pa,
                                  uint32_t words);
 // Bytes moved in the current pass of the transfer last started (0 .. size, word-granular), and whether an end-of-count
 // is pending that the interrupt has not taken yet (the count then belongs to the next pass, or the transfer is done).
@@ -88,10 +89,13 @@ void tegra_apbdma_stop(const struct tegra_apbdma_channel *ch);
 bool tegra_apbdma_running(const struct tegra_apbdma_channel *ch);
 // Interrupts taken (end-of-counts) since open.
 uint32_t tegra_apbdma_interrupts(const struct tegra_apbdma_channel *ch);
+// Monotonic per-channel transfer generation, incremented on each start and stop.
+uint32_t tegra_apbdma_generation(const struct tegra_apbdma_channel *ch);
 // One line of the channel's registers and its interrupt's GIC state, for a log or panic line.
 void tegra_apbdma_describe(const struct tegra_apbdma_channel *ch, char *buffer, size_t size);
 
-// System sleep (SwitchSuspend): re-enables the controller clock/reset and control registers after SC7.
+// System sleep (SwitchSuspend): stops channels and gates the controller before SC7; restores it after SC7.
+extern "C" void tegra_apbdma_suspend(void);
 extern "C" void tegra_apbdma_resume(void);
 
 #endif

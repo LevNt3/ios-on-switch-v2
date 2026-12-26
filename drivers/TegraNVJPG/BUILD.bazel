@@ -34,6 +34,7 @@ kernel_driver(
     name = "TegraNVJPG",
     srcs = [
         "TegraNVJPG.cpp",
+        "TegraNVJPGEncode.cpp",
         "TegraNVJPGFlight.cpp",
         "TegraNVJPGJobs.cpp",
         "TegraNVJPGMapping.cpp",
@@ -50,6 +51,7 @@ kernel_driver(
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchEngineGate",
+        "kits/SwitchEngineIO",
         "kits/SwitchFalcon",
         "kits/SwitchMMIO",
         "kits/SwitchMath",

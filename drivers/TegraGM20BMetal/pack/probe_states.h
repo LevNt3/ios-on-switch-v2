@@ -12,42 +12,23 @@
 #include "../cubic.h"
 #include "../written_textures.h"
 
+#ifndef GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+#define GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+@protocol GM20BSealedLibraryDevice <NSObject>
+- (id<MTLLibrary>)newSealedLibraryWithURL:(NSURL *)url error:(NSError **)error;
+@end
+#endif
+
 namespace probe {
 
 inline std::vector<std::string> split(const std::string &s)
 {
-    std::vector<std::string> out;
-    size_t at = 0;
-    while (at < s.size()) {
-        size_t e = s.find(' ', at);
-        if (e == std::string::npos)
-            e = s.size();
-        if (e > at)
-            out.push_back(s.substr(at, e - at));
-        at = e + 1;
-    }
-    return out;
+    return gm20b::splitSpaces(s);
 }
 
 inline MTLFunctionConstantValues *constants(const std::vector<std::string> &items)
 {
-    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
-    for (const std::string &item : items) {
-        size_t a = item.rfind(':'), b = a == std::string::npos ? a : item.rfind(':', a - 1);
-        if (a == std::string::npos || b == std::string::npos)
-            continue;
-        std::string name = item.substr(0, b), type = item.substr(b + 1, a - b - 1), hex = item.substr(a + 1);
-        uint8_t bytes[64] = {};
-        for (size_t i = 0; i + 1 < hex.size() && i / 2 < sizeof bytes; i += 2)
-            bytes[i / 2] = (uint8_t)strtoul(hex.substr(i, 2).c_str(), nullptr, 16);
-        if (name[0] == '#')
-            [v setConstantValue:bytes
-                           type:(MTLDataType)atoi(type.c_str())
-                        atIndex:strtoul(name.c_str() + 1, nullptr, 10)];
-        else
-            [v setConstantValue:bytes type:(MTLDataType)atoi(type.c_str()) withName:@(name.c_str())];
-    }
-    return v;
+    return gm20b::parseFunctionConstants(items);
 }
 
 // `key`: the function as the runtime keys it (its library function and the text of the values it is made with)
@@ -113,6 +94,7 @@ struct State {
     MTLRenderPipelineDescriptor *d;
     id<MTLLibrary> library = nil;  // the library its functions are made from
     std::string framework;         // that library's framework (parseState), "" for QuartzCore's and a bundle's
+    std::string libraryPath;       // the crawl path from "@L <path>", "" for QuartzCore's and own states
     unsigned vertexBuffer = 99, vertexStride = 0;
     gm20b::CubicBinds cubic;  // a line naming the state's cubic variant (" | cubic ...", cubic.h): its binds
     // a line naming the state's sampled two-plane variant (" | xrs=<slots>", xr_pass.h): its slots, which its key
@@ -292,9 +274,12 @@ inline std::string libraryPath(const std::string &line)
     const bool resources =
         path.find(".bundle/") != std::string::npos || path.find(".framework/Resources/") != std::string::npos;
     const bool bundle = path.rfind("/System/Library/", 0) == 0 && endsWith(path, ".metallib") && resources;
+    const bool extension =
+        endsWith(path, ".appex/default.metallib") && (path.rfind("/System/Library/ExtensionKit/Extensions/", 0) == 0 ||
+                                                      path.rfind("/private/var/staged_system_apps/", 0) == 0);
     const bool app = path.rfind("/Applications/Switch", 0) == 0 && endsWith(path, ".app/default.metallib") &&
                      path.find('/', 14) == path.size() - 17;
-    if ((!framework && !bundle && !app) || path.find("/QuartzCore.framework/") != std::string::npos)
+    if ((!framework && !bundle && !extension && !app) || path.find("/QuartzCore.framework/") != std::string::npos)
         return "";
     return path;
 }
@@ -316,9 +301,10 @@ inline id<MTLLibrary> frameworkLibrary(id<MTLDevice> dev, const std::string &pat
     if (!loaded[key]) {
         const char *root = getenv("PROBE_LIB_ROOT");
         NSError *e = nil;
-        if (id<MTLLibrary> l =
-                [dev newLibraryWithURL:[NSURL fileURLWithPath:@((std::string(root ? root : "") + path).c_str())]
-                                 error:&e])
+        NSURL *url = [NSURL fileURLWithPath:@((std::string(root ? root : "") + path).c_str())];
+        if (id<MTLLibrary> l = [dev respondsToSelector:@selector(newSealedLibraryWithURL:error:)]
+                                   ? [(id<GM20BSealedLibraryDevice>)dev newSealedLibraryWithURL:url error:&e]
+                                   : [dev newLibraryWithURL:url error:&e])
             loaded[key] = l;
     }
     return loaded[key];
@@ -377,10 +363,14 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
                             "125 | v ycbcr_vert | f ycbcr_load_srgb_frag",
                             "125 | v ycbcr_vert | f ycbcr_load_codes_frag",
                             "125 | v ycbcr_vert | f ycbcr_load_luma_first_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_converted_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_srgb_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_codes10_frag",
-                            "125 | v ycbcr_vert | f ycbcr_load_packed_luma_first_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_converted_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_srgb_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_codes_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_luma_first_f16_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_converted_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_srgb_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_codes10_frag",
+                            "115 | v ycbcr_vert | f ycbcr_load_packed_luma_first_frag",
                             "10 | v ycbcr_store_vert | f ycbcr_store_luma8_frag",
                             "20 | v ycbcr_store_vert | f ycbcr_store_luma16_frag",
                             "30 | v ycbcr_store_vert | f ycbcr_store_chroma8_frag",
@@ -454,6 +444,8 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
                             "70 | v resolve_vert | f resolve_rgba8_srgb_4x_frag",
                             "80 | v resolve_vert | f resolve_bgra8_srgb_2x_frag",
                             "80 | v resolve_vert | f resolve_bgra8_srgb_4x_frag",
+                            "71 | v resolve_vert | f resolve_rgba8_srgb_4x_rop_frag",
+                            "81 | v resolve_vert | f resolve_bgra8_srgb_4x_rop_frag",
                             "92 | v resolve_vert | f resolve_rg11b10f_frag",
                             "115 | v resolve_vert | f resolve_rgba16f_frag",
                             "1 | v resolve_vert | f resolve_a8_frag",
@@ -536,7 +528,7 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
     // the formats the GM20B renders none of (runtime/format_standin.h): their stand-ins' load and store states and their
     // mip states, each into its words' integer view
     for (const char *out : {"125 | v fmt_vert | f fmt_load_frag",
-                            "125 | v fmt_vert | f fmt_load_rgb9e5_frag",
+                            "115 | v fmt_vert | f fmt_load_rgb9e5_frag",
                             "23 | v fmt_vert | f fmt_store_abgr4_frag",
                             "23 | v fmt_vert | f fmt_store_a1bgr5_frag",
                             "23 | v fmt_vert | f fmt_store_bgra4_frag",
@@ -618,7 +610,7 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
     // a multisampled format stand-in's per-sample load and store states (runtime/format_standin.h bySamples), drawn at
     // the target's sample count; RGB9E5Float's resolve of one (runtime/attachment_target.h formatResolveState)
     for (const char *samples : {"2", "4"})
-        for (const char *out : {"125 | v fmt_vert | f fmt_load_ms", "125 | v fmt_vert | f fmt_load_rgb9e5_ms",
+        for (const char *out : {"125 | v fmt_vert | f fmt_load_ms", "115 | v fmt_vert | f fmt_load_rgb9e5_ms",
                                 "23 | v fmt_vert | f fmt_store_abgr4_ms", "23 | v fmt_vert | f fmt_store_bgra4_ms",
                                 "23 | v fmt_vert | f fmt_store_a1bgr5_ms", "53 | v fmt_vert | f fmt_store_rgb9e5_ms",
                                 "115 | v xr_target_vert | f xr_target_load_bgr10_ms",
@@ -634,11 +626,11 @@ inline std::vector<std::string> corpusLines(NSString *text, bool own)
             lines.push_back(std::string("@O R ok=1 label=raw.own samples=") + samples + " topo=0 ds=0/0 c0=" +
                             o.substr(0, bar) + ":15:0:1:0:0:1:0:0" + o.substr(bar) + samples + "_frag");
         }
-    lines.push_back("@O R ok=1 label=raw.own samples=1 topo=0 ds=0/0 c0=125:15:0:1:0:0:1:0:0 | v fmt_vert | f "
+    lines.push_back("@O R ok=1 label=raw.own samples=1 topo=0 ds=0/0 c0=115:15:0:1:0:0:1:0:0 | v fmt_vert | f "
                     "fmt_resolve_rgb9e5_frag");
     // and the one-draw stencil route's (runtime/zeta_colour.h): a multisampled Depth32Float_Stencil8 source's through
     // write mask G alone (MTLColorWriteMaskGreen), its target's depth word kept
-    for (const char *out : {"c0=115:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_load",
+    for (const char *out : {"c0=70:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_load",
                             "c0=10:15:0:1:0:0:1:0:0 c1=30:15:0:1:0:0:1:0:0 | v two_plane_cover | f two_plane_store",
                             "c0=53:15:0:1:0:0:1:0:0 c1=13:15:0:1:0:0:1:0:0 | v xr_vert | f xr_planes_split_frag",
                             "c0=53:15:0:1:0:0:1:0:0 c1=13:15:0:1:0:0:1:0:0 | v xr_target_vert | f "

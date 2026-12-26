@@ -102,6 +102,7 @@ private:
             {
                 std::lock_guard<std::mutex> l(kernel_model::callLock);
                 job = model.jobs[at];
+                model.signalsCompleted(job);
             }
             {
                 std::lock_guard<std::mutex> g(lock_);

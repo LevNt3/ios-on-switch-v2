@@ -18,7 +18,7 @@ struct PlainRowsReadsTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let arms: [(String, (GPU) async throws -> PlainRows.Reading)] = [
                 ("overlap", PlainRows.overlapReads), ("past_page", PlainRows.pastPageReads),
             ]
@@ -49,7 +49,7 @@ struct PlainRowsStoreOrderTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let s = PlainRows.Shape(MTLPixelFormat.rgba32Uint.rawValue, 40, 40, bpp: 16, pitch: 128)
             return try await PlainRowsRun.stores(gpu, s, "plain_order", &metrics) {
                 PlainRows.passed(s, $0, scissor: nil)
@@ -70,7 +70,7 @@ struct PlainRowsLoadedTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let s = PlainRows.Shape(MTLPixelFormat.r32Uint.rawValue, 80, 40, bpp: 4, pitch: 160)
             let scissor = MTLScissorRect(x: 8, y: 4, width: 40, height: 20)
             return try await PlainRowsRun.stores(gpu, s, "plain_loaded", scissor: scissor, &metrics) {
@@ -91,7 +91,7 @@ struct PlainRowsCpuTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try PlainRows.cpuCopies(gpu)
             metrics.set("plain_cpu_made", r.made)
             guard r.made else { return [("no R8Unorm over rows of 64", false)] }
@@ -116,7 +116,7 @@ struct PlainRowsUnder16Test: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let u = try await PlainRows.rowsUnder16(gpu)
             metrics.set("plain_under16_made", u.made)
             guard u.made else { return [("no R8Unorm over rows of 8", false)] }

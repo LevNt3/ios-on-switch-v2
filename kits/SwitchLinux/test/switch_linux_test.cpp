@@ -13,6 +13,8 @@
 
 using ::testing::ElementsAre;
 using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::StartsWith;
 
 namespace {
 class SwitchLinux : public ::testing::Test {
@@ -20,11 +22,13 @@ protected:
     void SetUp() override
     {
         gSwitchLinuxCalls.clear();
+        gSwitchLinuxOnBlock = nullptr;
         switch_linux_stub_interrupts = TRUE;
         switch_linux_stub_preemption = 0;
         switch_linux_stub_now = 5000;
         switch_linux_stub_tick = 0;
         switch_linux_stub_wait_result = THREAD_AWAKENED;
+        switch_linux_stub_fail_lck_mtx = FALSE;
     }
 };
 
@@ -44,8 +48,7 @@ TEST_F(SwitchLinux, LogsThroughIOLogOnlyWhereItMayBlock)
     switch_linux_stub_preemption = 0;
     switch_linux_stub_interrupts = FALSE;
     switch_linux_log_line("masked\n");
-    EXPECT_THAT(gSwitchLinuxCalls,
-                ElementsAre("IOLog bpmp: ch 3 busy\n", "os_log_error held spinlock\n", "os_log_error masked\n"));
+    EXPECT_THAT(gSwitchLinuxCalls, ElementsAre("IOLog bpmp: ch 3 busy\n", "os_log held spinlock\n", "os_log masked\n"));
 }
 
 TEST_F(SwitchLinux, HeapBlocksCarryTheirSize)
@@ -71,6 +74,30 @@ TEST_F(SwitchLinux, HeapRefusesMoreThanAGibibyte)
 {
     EXPECT_EQ(switch_linux_malloc((1ULL << 30) + 1, 1), nullptr);
     EXPECT_THAT(gSwitchLinuxCalls, IsEmpty());
+}
+
+TEST_F(SwitchLinux, MallocFlagsAndNonblockingContextsUseKallocDataNowait)
+{
+    auto *zeroed = static_cast<uint8_t *>(switch_linux_malloc_flags(64, 1, 1));
+    ASSERT_NE(zeroed, nullptr);
+    EXPECT_EQ(switch_linux_malloc_size(zeroed), 64u);
+    for (int i = 0; i < 64; ++i)
+        EXPECT_EQ(zeroed[i], 0);
+    switch_linux_free(zeroed);
+
+    switch_linux_stub_interrupts = FALSE;
+    void *irqOff = switch_linux_malloc(16, 0);
+    ASSERT_NE(irqOff, nullptr);
+    switch_linux_free(irqOff);
+
+    switch_linux_stub_interrupts = TRUE;
+    switch_linux_stub_preemption = 1;
+    void *preemptOff = switch_linux_malloc(16, 1);
+    ASSERT_NE(preemptOff, nullptr);
+    switch_linux_free(preemptOff);
+
+    EXPECT_THAT(gSwitchLinuxCalls, ElementsAre("kalloc_data 80 0x5", "kfree_data 80", "kalloc_data 32 0x1",
+                                               "kfree_data 32", "kalloc_data 32 0x5", "kfree_data 32"));
 }
 
 TEST_F(SwitchLinux, IrqSaveReturnsWhatItFound)
@@ -111,6 +138,14 @@ TEST_F(SwitchLinux, DelaysAreXnusDelayWithTheRangeAsLeeway)
     switch_linux_cond_resched();
     EXPECT_THAT(gSwitchLinuxCalls, ElementsAre("delay 40 1000", "delay 1000 leeway 1000 1000", "delay 50 leeway 0 1000",
                                                "thread_yield_to_preemption"));
+}
+
+TEST_F(SwitchLinux, DelaysOverUint32MaxAreChunked)
+{
+    switch_linux_udelay(static_cast<uint64_t>(UINT32_MAX) + 50ULL);
+    switch_linux_usleep_range(static_cast<uint64_t>(UINT32_MAX) + 100ULL, static_cast<uint64_t>(UINT32_MAX) + 300ULL);
+    EXPECT_THAT(gSwitchLinuxCalls, ElementsAre("delay 4294967295 1000", "delay 50 1000",
+                                               "delay 4294967295 leeway 200 1000", "delay 100 leeway 0 1000"));
 }
 
 // A hardware settle of a few microseconds spins on the clock instead of sleeping on a timer, as Linux's udelay does
@@ -200,10 +235,10 @@ TEST_F(SwitchLinux, CallsMoveWhenEnteredAgainAndCancel)
     EXPECT_TRUE(switch_linux_call_cancel(call));
     EXPECT_FALSE(switch_linux_call_cancel_wait(call));
     switch_linux_call_free(call);
-    EXPECT_THAT(gSwitchLinuxCalls,
-                ElementsAre("thread_call_allocate priority 0 options 1", "thread_call_enter_delayed 5200",
-                            "thread_call_enter", "thread_call_enter", "thread_call_cancel", "thread_call_cancel_wait",
-                            "thread_call_free"));
+    EXPECT_THAT(gSwitchLinuxCalls, ElementsAre(StartsWith("IOMallocZero "), "thread_call_allocate priority 0 options 1",
+                                               "thread_call_enter_delayed 5200", "thread_call_enter",
+                                               "thread_call_enter", "thread_call_cancel", "thread_call_cancel_wait",
+                                               "thread_call_free", StartsWith("IOFree ")));
 }
 
 TEST_F(SwitchLinux, DeferrableCallsUseKernelPriorityAndLeeway)
@@ -213,13 +248,12 @@ TEST_F(SwitchLinux, DeferrableCallsUseKernelPriorityAndLeeway)
     EXPECT_FALSE(switch_linux_call_enter_after_leeway(call, 100, 50));
     EXPECT_TRUE(switch_linux_call_enter_after_leeway(call, 0, 50));
     switch_linux_call_free(call);
-    EXPECT_THAT(gSwitchLinuxCalls, ElementsAre("thread_call_allocate priority 1 options 1",
+    EXPECT_THAT(gSwitchLinuxCalls, ElementsAre(StartsWith("IOMallocZero "), "thread_call_allocate priority 1 options 1",
                                                "thread_call_enter_delayed_with_leeway 5200 100 0x22",
-                                               "thread_call_enter", "thread_call_free"));
+                                               "thread_call_enter", "thread_call_free", StartsWith("IOFree ")));
 }
 
-// flush_work: a run still queued is made by the flusher; with none queued nothing runs.
-TEST_F(SwitchLinux, FlushMakesAPendingRun)
+TEST_F(SwitchLinux, FlushWaitsForSingleFlightWorkerInsteadOfRunningSynchronously)
 {
     int weight = 5;
     gFired = 0;
@@ -227,10 +261,38 @@ TEST_F(SwitchLinux, FlushMakesAPendingRun)
     EXPECT_FALSE(switch_linux_call_flush(call, fire, &weight));
     EXPECT_EQ(gFired, 0);
     EXPECT_FALSE(switch_linux_call_enter(call));
+    gSwitchLinuxCalls.clear();
+    gSwitchLinuxOnBlock = [call] {
+        switch_linux_stub_fire(call);
+    };
     EXPECT_TRUE(switch_linux_call_flush(call, fire, &weight));
     EXPECT_EQ(gFired, 5);
+    EXPECT_THAT(gSwitchLinuxCalls, Not(::testing::Contains("thread_call_cancel_wait")));
     EXPECT_FALSE(switch_linux_call_cancel(call));
     switch_linux_call_free(call);
+}
+
+TEST_F(SwitchLinux, FlushUnblocksWhenPendingCallIsCancelled)
+{
+    int weight = 7;
+    gFired = 0;
+    void *call = switch_linux_call_alloc(fire, &weight);
+    EXPECT_FALSE(switch_linux_call_enter(call));
+    gSwitchLinuxOnBlock = [call] {
+        EXPECT_TRUE(switch_linux_call_cancel(call));
+    };
+    EXPECT_TRUE(switch_linux_call_flush(call, fire, &weight));
+    EXPECT_EQ(gFired, 0);
+    switch_linux_call_free(call);
+}
+
+TEST_F(SwitchLinux, LazyMutexOomDoesNotInstallOrFreeNull)
+{
+    void *slot = nullptr;
+    switch_linux_stub_fail_lck_mtx = TRUE;
+    EXPECT_EQ(switch_linux_mutex_of(&slot), nullptr);
+    EXPECT_EQ(slot, nullptr);
+    EXPECT_THAT(gSwitchLinuxCalls, Not(::testing::Contains(StartsWith("lck_mtx_free"))));
 }
 
 TEST_F(SwitchLinux, IoremapPicksTheMapping)

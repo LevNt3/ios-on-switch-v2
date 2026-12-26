@@ -5,20 +5,10 @@
 // its own schedule. Measured: the access point's share of our radio and the longest absence, the master's frames we
 // catch in our AWDL slots, our EAW boundaries against the master's (AWDL accepts 3 ms, Stute et al. §6.2), whether the
 // master sees us, and how often our core wakes and transmits.
-#include "../awdl.h"
 #include "../awdl_apple80211.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "awdl_test_common.h"
 
-extern int test_failures;
-#define SCHECK(x)                                                        \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            test_failures++;                                             \
-        }                                                                \
-    } while (0)
+#define SCHECK AWDL_CHECK
 
 #define HOME_MHZ  5180u
 #define OFFSET_US 2345678
@@ -29,8 +19,7 @@ static uint32_t s_rand = 12345;
 
 static uint32_t rnd(uint32_t n)
 {
-    s_rand = s_rand * 1103515245u + 12345u;
-    return (s_rand >> 8) % n;
+    return awdl_test_rnd(&s_rand, n);
 }
 
 static uint64_t us_local(uint64_t g)
@@ -304,8 +293,8 @@ static void switch_test_legal_channels(void)
     SCHECK(awdl_slots_away(switch_installed, 5260) == 4);
     SCHECK(awdl_social_map(switch_installed) == 3);
     for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i)
-        SCHECK(switch_installed[i].number == 0 || switch_installed[i].opclass ==
-               awdl_opclass_20mhz(switch_installed[i].number));
+        SCHECK(switch_installed[i].number == 0 ||
+               switch_installed[i].opclass == awdl_opclass_20mhz(switch_installed[i].number));
     SCHECK(!switch_installed[1].number && switch_installed[0].number == 44);
     uint8_t frame[AWDL_MAX_FRAME];
     const size_t length = awdl_core_build_af(core, AWDL_SUBTYPE_MIF, 0, frame, sizeof frame);
@@ -454,8 +443,8 @@ static void switch_test_search_windows(uint16_t infra_mhz)
             for (unsigned n = 0; n < 2; ++n) {
                 uint8_t frame[AWDL_MAX_FRAME];
                 struct awdl_af action;
-                const size_t size = awdl_core_build_af(core, n ? AWDL_SUBTYPE_MIF : AWDL_SUBTYPE_PSF,
-                                                       now, frame, sizeof frame);
+                const size_t size =
+                    awdl_core_build_af(core, n ? AWDL_SUBTYPE_MIF : AWDL_SUBTYPE_PSF, now, frame, sizeof frame);
                 SCHECK(size && !awdl_af_parse(frame, size, &action));
                 SCHECK(action.sync.has_seq && !memcmp(action.sync.seq.chan, switch_installed, sizeof switch_installed));
                 SCHECK(action.chanseq.count == AWDL_SEQ_SLOTS &&
@@ -895,9 +884,44 @@ static void switch_test_discovery_boost(void)
         AWDL_TLV_SERVICE_REQUEST, 18, 0, 0, 0, 0, 0, 8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c, 0, 12, 1,
     };
     static const uint8_t advert[] = {
-        AWDL_TLV_SERVICE_RESPONSE, 35,  0,   14,  0,   8,   '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c, 0,
-        12,                        1,   15,  0,   0,   0,   12,  '0', '1', '2', '3', '4', '5', '6', '7',  '8',  '9',
-        'a',                       'b', 0xc0, 0x27,
+        AWDL_TLV_SERVICE_RESPONSE,
+        35,
+        0,
+        14,
+        0,
+        8,
+        '_',
+        'a',
+        'i',
+        'r',
+        'd',
+        'r',
+        'o',
+        'p',
+        0xc0,
+        0x0c,
+        0,
+        12,
+        1,
+        15,
+        0,
+        0,
+        0,
+        12,
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+        'a',
+        'b',
+        0xc0,
+        0x27,
     };
 
     awdl_core_start(core, 0);
@@ -1039,6 +1063,63 @@ static void switch_test_syn_and_deferred_data_schedule(void)
     free(core);
 }
 
+static void switch_test_offload_af_schedule_and_tx(void)
+{
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t us[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0e};
+    const uint8_t them[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0f};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, us);
+    cfg.offload_af = 1;
+    const struct awdl_host host = {NULL, m_tx, switch_schedule, NULL, NULL, NULL, NULL, NULL};
+    SCHECK(awdl_core_init(core, &host, &cfg) == 0);
+    awdl_core_set_infra(core, 2437, 0);
+    switch_awdl_core_set_channels(core, 7, 0);
+    awdl_core_start(core, 1000);
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+    SCHECK(awdl_core_timer(core, 2000) == UINT64_MAX);
+    SCHECK(awdl_core_timer(core, 20000000) == UINT64_MAX);
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+
+    /* Traffic registration and peer arrival must not mutate host schedule in offload_af mode. */
+    switch_awdl_core_set_traffic(core, 1, 3000);
+    SCHECK(awdl_slots_away(switch_installed, 2437) == 2);
+
+    switch_awdl_core_fw_peer(core, them, 1, -48, 0x34, 2, "ipad-peer", 4000);
+    const struct awdl_peer *p = awdl_core_find(core, them);
+    SCHECK(p && p->reachable && p->rssi == -48 && !strcmp(p->hostname, "ipad-peer"));
+    SCHECK(awdl_core_timer(core, 4000 + AWDL_PEER_TIMEOUT_US + 5000000) == UINT64_MAX);
+    SCHECK(awdl_core_find(core, them) != NULL);
+
+    switch_awdl_core_fw_role(core, AWDL_ROLE_FOLLOWER, them, them, 520, 7, 1);
+    SCHECK(awdl_core_role(core) == AWDL_ROLE_FOLLOWER);
+    SCHECK(!memcmp(awdl_core_election(core)->root, them, 6) && awdl_core_election(core)->hops == 1);
+
+    /* Unicast TX works without host-side p->seq.count when offload_af is enabled. */
+    uint8_t eth[64] = {0};
+    memcpy(eth, them, 6);
+    memcpy(eth + 6, us, 6);
+    eth[12] = 0x86;
+    eth[13] = 0xdd;
+    nair = 0;
+    SCHECK(awdl_core_output(core, eth, sizeof eth, 5000) == 0);
+    SCHECK(awdl_core_stats(core)->data_tx == 1);
+    SCHECK(nair == 1 && air[0].freq == 0);
+
+    /* Multicast mDNS TX also delegates channel/slot timing to firmware (freq == 0) in offload_af mode. */
+    const uint8_t mdns[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+    memcpy(eth, mdns, 6);
+    SCHECK(awdl_core_output(core, eth, sizeof eth, 65536 + 5000) == 0);
+    SCHECK(awdl_core_stats(core)->data_tx == 2);
+    SCHECK(nair == 2 && air[1].freq == 0);
+
+    switch_awdl_core_fw_peer(core, them, 0, -48, 0, 0, NULL, 6000);
+    SCHECK(awdl_core_find(core, them) == NULL);
+
+    awdl_core_stop(core);
+    free(core);
+}
+
 void test_sched_main(void)
 {
     const int before = test_failures;
@@ -1052,6 +1133,7 @@ void test_sched_main(void)
     switch_test_rx_data_schedule();
     switch_test_tx_data_and_keepalive();
     switch_test_syn_and_deferred_data_schedule();
+    switch_test_offload_af_schedule_and_tx();
 #if defined(SWITCH_IPSW_KIND_24B119)
     switch_test_discovery_boost();
 #endif

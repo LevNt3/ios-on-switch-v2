@@ -12,9 +12,10 @@
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//boot:overlay.bzl", "OVERLAY_BINARIES")
-load(":defs.bzl", "fake_boot_package", "image_inputs", "install_artifacts", "install_spec", "ipsw_pins", "prelink_options", "release_prelink", "release_tree", "test_member")
-load(":translated.bzl", "delta_metadata", "packed_image", "pretranslated_delta", "pretranslated_updates", "translated_cryptex")
+load("//ipsw:pins.bzl", "IPSWS")
+load(":defs.bzl", "fake_boot_package", "image_inputs", "install_artifacts", "install_spec", "ipsw_pins", "prelink_options", "release_prelink", "test_member")
+load(":translated.bzl", "packed_image", "pretranslated_delta", "pretranslated_updates", "translated_cryptex", "translated_exec_proxy")
+load(":translated_cache_test.bzl", "translated_cache_tests")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -90,7 +91,16 @@ py_binary(
     # `bazel run //install:sd` builds it on demand.
     tags = ["manual"],
     deps = [
-        "//tools/install:lib",
+        "//tools/common:paths",
+        "//tools/common:sudo",
+        "//tools/install:apfs_lib",
+        "//tools/install:bootstrap_lib",
+        "//tools/install:card_lib",
+        "//tools/install:cryptex_lib",
+        "//tools/install:disks_lib",
+        "//tools/install:host_lib",
+        "//tools/install:stages_lib",
+        "//tools/install:translated_tree_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -231,59 +241,121 @@ image_inputs(
     },
 )
 
-# iOS 27: each role's pretranslate delta and the two cryptexes rebuilt from theirs, made as the user on a build host
-# and kept in its cache (install/translated.bzl). The System cryptex's dyld cache takes the other two roles' cdhash
-# pairs.
-[pretranslated_delta(
-    name = "delta_" + role,
-    image = image,
-    pairs = pairs,
-    pins = ":ipsw_pins",
-    tags = ["manual"],
-    translator = "//translate/arm64e/pretranslate:" + role,
-) for role, image, pairs in [
-    ("os", "@ipsw//:os", []),
-    ("app_cryptex", "@ipsw//:app_cryptex", []),
-    (
-        "system_cryptex",
-        ":system_cryptex",
-        [
-            ":delta_os",
-            ":delta_app_cryptex",
-        ],
-    ),
-]]
+# iOS 27+: each role's pretranslate delta and the two cryptexes rebuilt from theirs, evaluated per concrete IPSW kind
+# inside the canonical exec configuration (translated_exec_proxy) so debug, release, measure, and all worktrees share
+# 100% of action keys. The System cryptex's dyld cache takes the other two roles' cdhash pairs.
+_PRETRANSLATED_KINDS = sorted([
+    kind
+    for kind, ipsw in IPSWS.items()
+    if ipsw.get("derived", {}).get("pretranslated")
+])
 
-# iOS 27: the delta's translations of the files the boot package's pinned update list names, for //deploy:sd and
-# //install:sd to place under Data's Switch/pretranslated-updates (tools/deploy/translated_tree.py).
-pretranslated_updates(
-    name = "pretranslated_updates",
-    delta = ":delta_os",
-    pinned = "//ipsw:pretranslated_os_updates",
+[
+    (
+        [
+            (
+                pretranslated_delta(
+                    name = "{}_delta_{}_exec".format(kind, role),
+                    image = "//ipsw:{}_{}".format(kind, role),
+                    out_name = "{}/delta_{}".format(kind, role),
+                    pairs = pairs,
+                    tags = ["manual"],
+                    translator = "//translate/arm64e/pretranslate:{}_{}".format(kind, role),
+                    visibility = ["//visibility:private"],
+                    volume_uuid = IPSWS[kind]["volumes"]["os_volume_uuid"] if role == "os" else "",
+                ),
+                translated_exec_proxy(
+                    name = "{}_delta_{}".format(kind, role),
+                    actual = ":{}_delta_{}_exec".format(kind, role),
+                    tags = ["manual"],
+                ),
+            )
+            for role, pairs in [
+                ("os", []),
+                ("app_cryptex", []),
+                (
+                    "system_cryptex",
+                    [
+                        ":{}_delta_os_exec".format(kind),
+                        ":{}_delta_app_cryptex_exec".format(kind),
+                    ],
+                ),
+            ]
+        ],
+        pretranslated_updates(
+            name = "{}_pretranslated_updates_exec".format(kind),
+            delta = ":{}_delta_os_exec".format(kind),
+            out_name = "{}/pretranslated_updates".format(kind),
+            pinned = "//ipsw:pretranslated/{}/os.updates.json".format(kind),
+            tags = ["manual"],
+            visibility = ["//visibility:private"],
+        ),
+        translated_exec_proxy(
+            name = "{}_pretranslated_updates".format(kind),
+            actual = ":{}_pretranslated_updates_exec".format(kind),
+            tags = ["manual"],
+        ),
+        [
+            (
+                translated_cryptex(
+                    name = "{}_translated_{}_exec".format(kind, role),
+                    apfs_tool = ":image_apfs_tool",
+                    delta = ":{}_delta_{}_exec".format(kind, role),
+                    image = "//ipsw:{}_{}".format(kind, role),
+                    out_name = "{}/translated_{}".format(kind, role),
+                    role = role,
+                    tags = ["manual"],
+                    visibility = ["//visibility:private"],
+                    volume_uuid = IPSWS[kind]["volumes"][role + "_uuid"],
+                ),
+                translated_exec_proxy(
+                    name = "{}_translated_{}".format(kind, role),
+                    actual = ":{}_translated_{}_exec".format(kind, role),
+                    tags = ["manual"],
+                ),
+            )
+            for role in ("app_cryptex", "system_cryptex")
+        ],
+    )
+    for kind in _PRETRANSLATED_KINDS
+]
+
+[alias(
+    name = name,
+    actual = select(
+        {"//ipsw:" + kind: ":{}_{}".format(kind, name) for kind in _PRETRANSLATED_KINDS},
+        no_match_error = "pretranslated targets exist only for IPSW kinds with derived.pretranslated (e.g. --config=ios27)",
+    ),
+    tags = ["manual"],
+) for name in (
+    "delta_os",
+    "delta_app_cryptex",
+    "delta_system_cryptex",
+    "pretranslated_updates",
+    "translated_app_cryptex",
+    "translated_system_cryptex",
+)]
+
+filegroup(
+    name = "delta_system_cryptex_trustcache",
+    srcs = [":delta_system_cryptex"],
+    output_group = "trustcache",
     tags = ["manual"],
 )
 
-[translated_cryptex(
-    name = "translated_" + role,
-    apfs_tool = ":image_apfs_tool",
-    delta = ":delta_" + role,
-    image = image,
-    pins = ":ipsw_pins",
-    role = role,
+filegroup(
+    name = "delta_system_cryptex_cache_list",
+    srcs = [":delta_system_cryptex"],
+    output_group = "cache_list",
     tags = ["manual"],
-) for role, image in [
-    ("app_cryptex", "@ipsw//:app_cryptex"),
-    ("system_cryptex", ":system_cryptex"),
-]]
+)
 
-[delta_metadata(
-    name = "delta_" + role + "_meta",
-    delta = ":delta_" + role,
+filegroup(
+    name = "translated_system_cryptex_sha256",
+    srcs = [":translated_system_cryptex"],
+    output_group = "sha256",
     tags = ["manual"],
-) for role in [
-    "app_cryptex",
-    "system_cryptex",
-]]
+)
 
 # The IPSW's large members, and the shader seed made from them: building these fetches the 5.2 GB OS image and
 # inflates the 3.3 GB system cryptex (and for iOS 27 translates them).
@@ -294,9 +366,9 @@ _IMAGE_IPSW_INPUTS = {
     "shader_seed_size": ":shader_seed_size",
 } | select({
     "//ipsw:ios27": {
-        "delta_app_cryptex": ":delta_app_cryptex_meta",
+        "delta_app_cryptex": ":delta_app_cryptex",
         "delta_os": ":delta_os",
-        "delta_system_cryptex": ":delta_system_cryptex_meta",
+        "delta_system_cryptex": ":delta_system_cryptex",
         "translated_app_cryptex": ":translated_app_cryptex",
         "translated_system_cryptex": ":translated_system_cryptex",
     },
@@ -316,7 +388,7 @@ packed_image(
     name = "packed_image",
     apfs_tool = ":image_apfs_tool",
     extra_inputs = select({
-        ":from_release": ["@switch_release//:inputs"],
+        ":from_release": ["@switch_release//:gpu"],
         "//conditions:default": [],
     }),
     inputs = {
@@ -340,7 +412,10 @@ py_binary(
     main = "//tools/install:stage_image.py",
     tags = ["manual"],
     deps = [
-        "//tools/install:lib",
+        "//tools/common:files",
+        "//tools/common:paths",
+        "//tools/install:card_lib",
+        "//tools/install:host_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -355,7 +430,13 @@ py_binary(
     data = [":image_inputs"],
     main = "//tools/install:image.py",
     deps = [
-        "//tools/install:lib",
+        "//tools/common:paths",
+        "//tools/install:apfs_lib",
+        "//tools/install:card_lib",
+        "//tools/install:cryptex_lib",
+        "//tools/install:disks_lib",
+        "//tools/install:host_lib",
+        "//tools/install:stages_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -370,7 +451,13 @@ py_binary(
     data = [":image_inputs"],
     main = "//tools/install:image.py",
     deps = [
-        "//tools/install:lib",
+        "//tools/common:paths",
+        "//tools/install:apfs_lib",
+        "//tools/install:card_lib",
+        "//tools/install:cryptex_lib",
+        "//tools/install:disks_lib",
+        "//tools/install:host_lib",
+        "//tools/install:stages_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -384,7 +471,10 @@ py_binary(
     env = {"SWITCH_APFS_TOOL": "$(rlocationpath :image_apfs_tool)"},
     main = "//tools/install:to_card.py",
     deps = [
-        "//tools/install:lib",
+        "//tools/common:paths",
+        "//tools/install:card_lib",
+        "//tools/install:direct_lib",
+        "//tools/install:host_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -398,28 +488,4 @@ prelink_options(
     tags = ["manual"],
 )
 
-release_tree(
-    name = "release_inputs",
-    files = {
-        ":kernel_inputs": "kernel",
-        "//gpu:base": "gpu",
-        "//boot:loader": "loader/loader.uboot.bin",
-        "//boot:loader_constants": "loader/constants.json",
-        "//bootstrap:payload": "bootstrap/payload.tar",
-        "//bootstrap:manifest": "bootstrap/manifest.json",
-        "//bootstrap:packages": "bootstrap/packages",
-    } | {target: "overlay/" + source for target, source in OVERLAY_BINARIES.items()},
-    tags = ["manual"],
-)
-
-# The release's host tools (ios-on-switch-lmao-<version>-host-tools-darwin-arm64.tar): lz4 for the kernel window and
-# the shader compiler (shader/).
-release_tree(
-    name = "host_tools",
-    files = {
-        ":shader_tools": "shader",
-        "//boot/installer:apfs_tool": "apfs_tool",
-        "//tools:lz4": "lz4",
-    },
-    tags = ["manual"],
-)
+translated_cache_tests(name = "translated_cache_test")

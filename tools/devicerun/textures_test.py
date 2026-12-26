@@ -2,9 +2,9 @@
 
 import unittest
 
-from tools.devicerun import devicerun
 from tools.devicerun.cut import REFUSAL_SUBSYSTEM
 from tools.devicerun.rules import FAIL, INFO, PASS
+from tools.devicerun.test_support import make_record, run_rows
 from tools.devicerun.textures import TEXTURES
 
 FORM = (
@@ -19,20 +19,19 @@ ACROSS = (
 
 
 def record(process: str, message: str, second: int = 0) -> dict:
-    return {
-        'timestamp': f'2026-11-19 09:12:{second:02d}.000000-0800',
-        'bootUUID': '7C1E0A22',
-        'processImagePath': '/System/Library/CoreServices/' + process,
-        'subsystem': REFUSAL_SUBSYSTEM,
-        'category': 'gm20b',
-        'messageType': 'Default',
-        'eventMessage': message,
-    }
+    return make_record(
+        message,
+        process='/System/Library/CoreServices/' + process,
+        second=second,
+        boot='7C1E0A22',
+        subsystem=REFUSAL_SUBSYSTEM,
+        category='gm20b',
+        date='2026-11-19 09:12',
+    )
 
 
 def results(*records: dict) -> dict:
-    found, _ = devicerun.run_checks(list(records), TEXTURES)
-    return {r.check.name: r for r in found}
+    return run_rows(TEXTURES, *records)
 
 
 class Textures(unittest.TestCase):

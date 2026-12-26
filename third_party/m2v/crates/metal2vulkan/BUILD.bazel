@@ -4,6 +4,7 @@ load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/rust:defs.bzl", "THIRD_PARTY_LINT_EXCLUDE", "cargo_ids")
+load(":test_slice.bzl", "rust_slice_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -74,9 +75,36 @@ filegroup(
     ] + glob(["src/**"]),
 )
 
+# Compiled once and shared by every test slice below so Bazel runs rustc --test once instead of 30+ times.
+rust_test(
+    name = "unit_tests_bin",
+    compile_data = glob(["tests/**"]),
+    crate = ":metal2vulkan",
+    tags = ["manual"],
+    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+)
+
+_LLVM_DATA = ["@llvm//:bin/llvm-as"]
+
+_LLVM_ENV = {"METAL2VULKAN_LLVM_AS": "$(rootpath @llvm//:bin/llvm-as)"}
+
+_SPIRV_DATA = [
+    "@spirv_tools//:spirv-dis",
+    "@spirv_tools//:spirv-val",
+]
+
+_SPIRV_ENV = {
+    "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
+    "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
+}
+
+_TOOLS_DATA = _LLVM_DATA + _SPIRV_DATA
+
+_TOOLS_ENV = _LLVM_ENV | _SPIRV_ENV
+
 # The pixel-format tables (metal::format, metal::texel_format): every format's representation, raw twin and conversion.
 # Three tests read upstream profiles this import leaves out (translation_test_inputs holds five), so they are skipped.
-rust_test(
+rust_slice_test(
     name = "format_tables_test",
     args = [
         "metal::format::",
@@ -88,39 +116,26 @@ rust_test(
         "--skip",
         "refused_formats_are_exactly_the_documented_set",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
+    binary = ":unit_tests_bin",
     data = ["//third_party/m2v:translation_test_inputs"],
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
-rust_test(
+rust_slice_test(
     name = "bound_alignment_test",
     args = [
         "tests::engine_bound_alignment::",
         "tests::engine_access::a_constant_vector_is_exact_at_every_word_residual",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
 # The raw path's argument buffers: a function's layouts (arrays of arrays included), their flat runs against their own
 # lookup, a function's buffer encoders against each index's layout alone, a plain struct buffer's encoder and the data
 # types reflection names its members, every handle of an array of arrays an element a shader reads, and a heap class's
 # word
-rust_test(
+rust_slice_test(
     name = "argument_runs_test",
     args = [
         "argument_buffers",
@@ -131,84 +146,68 @@ rust_test(
         "plain_index_encoders",
         "reflection::tests::the_type_grammar",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
-rust_test(
+rust_slice_test(
     name = "center_fragment_depth_test",
     args = ["device::tests::profile::center_fragment_depth_contract_is_explicit_and_keys_the_profile"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
 # The stages a process keeps (pipeline::compile::kept): one compile per key, every use charged as its compile was
-rust_test(
+rust_slice_test(
     name = "kept_stages_test",
     args = ["pipeline::compile::kept::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
 # A library over bytes its caller holds: read in place, and a sealed volume's function hashes taken as its tags state them
-rust_test(
+rust_slice_test(
     name = "held_library_test",
     args = ["library::function::held_tests::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
 # Every residual a render stage pushes stays within the 31 argument-table words a raw record names
-rust_test(
+rust_slice_test(
     name = "push_placement_test",
     args = ["lower::push::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
-rust_test(
+rust_slice_test(
     name = "rop_blend_test",
     args = ["lower::fragment::rop_blend::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
-rust_test(
+rust_slice_test(
     name = "half_blend_test",
     args = ["lower::arith::extended_range::blend::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
-rust_test(
+rust_slice_test(
     name = "packed_storage_test",
     args = ["lower::fragment::fetch::packed::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
-rust_test(
+rust_slice_test(
     name = "native_sm53_test",
     args = ["native_sm53"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
 # powr's and pow's special-operand rules on the interpreter against the rules read from the bits (every half base and
 # exponent against the specials), the compositions they wrap, and their word estimates. The other arith tests that run
 # modules check them against the committed Vulkan profiles, which this import leaves out.
-rust_test(
+rust_slice_test(
     name = "powr_specials_test",
     size = "large",
     args = [
@@ -216,136 +215,101 @@ rust_test(
         "fast_functions_are_metals_compositions",
         "second_stage_fits_its_word_estimates",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
 # Metal's sRGB decode of every byte and encode at every threshold, run on the interpreter, and the words each charges
-rust_test(
+rust_slice_test(
     name = "srgb_conversions_test",
     args = [
         "lower::arith::tests::narrow::srgb_conversions_",
         "lower::arith::srgb_conversions::",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
+    binary = ":unit_tests_bin",
     data = [
         "//third_party/m2v:translation_test_inputs",
         "@spirv_tools//:spirv-val",
     ],
     env = {"METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)"},
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
-rust_test(
+rust_slice_test(
     name = "store_code_test",
     args = ["lower::arith::tests::store_code::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
 )
 
-rust_test(
+rust_slice_test(
     name = "fast_fabs_cmp_test",
     args = ["tests::engine_arith::fast_fabs_gt_zero_nan_matches_apple_fast_math"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
-rust_test(
+rust_slice_test(
     name = "array_ref_space_test",
     args = ["tests::engine_buffer_table::array_ref_addrspace_8_table_through_stack_cell_lowers_and_runs"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
-rust_test(
+rust_slice_test(
     name = "native_artifact_test",
     args = ["pipeline::compile::tests::native::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
 # A slice-choosing vertex function links with the layered storage form, and a slice-reading fragment function compiled
 # for another vertex function stays refused (pipeline/link/varyings.rs); an amplified draw takes the storage form one
 # amplification at a time (tests/engine_amplified_storage.rs)
-rust_test(
+rust_slice_test(
     name = "layered_storage_link_test",
     args = [
         "tests::engine_amplified_storage::",
         "tests::engine_layered_storage_link::",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
 # The storage form's choice (lower/fragment/fetch/tests.rs): what blocks it and how it declares an attachment, on the
 # committed profiles it names
-rust_test(
+rust_slice_test(
     name = "fetch_form_test",
     args = ["lower::fragment::fetch::tests::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
+    binary = ":unit_tests_bin",
     data = [
         "//third_party/m2v:fetch_test_inputs",
         "//third_party/m2v:translation_test_inputs",
     ],
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
 )
 
 # The binder's storage attachments on MoltenVK's M3 profile (tests/engine_fragment.rs): the attachment's own storage
 # view, the layered variant in a pass of layers, an amplified draw drawn one amplification at a time, refused as views.
 # The file's other tests need fixtures this import leaves out.
-rust_test(
+rust_slice_test(
     name = "storage_binder_test",
     args = [
         "--exact",
         "tests::engine_fragment::the_binder_writes_storage_attachments_and_layers_them_in_layered_passes",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
+    binary = ":unit_tests_bin",
     data = [
         "//third_party/m2v:fetch_test_inputs",
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-    ],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    ] + _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
 # ios-on-switch-lmao: two-plane YCbCr reads converted from their surfaces (bind/ycbcr_convert.rs), the packed 10-bit
 # code formats with them, and the formats the crate holds a texture of. The profile sweep runs in validation; this
 # target checks the native conversion.
-rust_test(
+rust_slice_test(
     name = "ycbcr_convert_test",
     args = [
         "bind::ycbcr_convert::",
@@ -353,191 +317,142 @@ rust_test(
         "--skip",
         "the_ycbcr_conversion_kernels_are_valid_on_every_committed_profile",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = ["@gpu_llvm_as//:bin/llvm-as"],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
 # A fragment function's [[stencil]] output (lower/fragment/stencil.rs): the shader-side stencil, the binder's words, and
 # the variant that runs both tests where a draw's stencil write follows its depth test
-rust_test(
+rust_slice_test(
     name = "shadow_stencil_test",
     args = ["tests::engine_stencil::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
 # A Depth16Unorm attachment's in-shader depth test (lower/fragment/depth_test.rs): the stand-in holds its codes as
 # floats, the variant tests and writes the code Metal stores, and neither form links into the other's pipeline
-rust_test(
+rust_slice_test(
     name = "depth16_shader_tests_test",
     args = ["tests::engine_depth16_shader_tests::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
 # A fragment output to an extended-range attachment's RGBA16Float stand-in carries Metal's clamp
-rust_test(
+rust_slice_test(
     name = "stand_in_colors_test",
     args = ["tests::engine_stand_in_colors::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-    ],
-    env = {"METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)"},
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _LLVM_DATA,
+    env = _LLVM_ENV,
 )
 
 # A kernel's RGB10A8_2P_XR10 texture in its two planes (VariantKey::two_plane_textures): the binder's variant and plane
 # binding, and stores, reads and samples against Apple's bytes (src/tests/engine_extended_range/planes_m4.txt)
-rust_test(
+rust_slice_test(
     name = "kernel_planes_test",
     args = ["tests::engine_extended_range::kernel_planes::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
 # An RGB10A8_2P_XR10 texture buffer as its colour words alone: the binder's R32_UINT view, and stores and reads against
 # Apple's bytes (src/tests/engine_extended_range/planes_m4.txt)
-rust_test(
+rust_slice_test(
     name = "texel_buffer_words_test",
     args = ["tests::engine_extended_range::texel_buffer_words::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
-[rust_test(
+[rust_slice_test(
     name = name,
     args = [test_filter],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
 ) for name, test_filter in [
     ("binary_linking_test", "tests::engine_linking::binary_functions_link_under_their_specialized_names_and_compute_exact_outputs"),
     ("group_linking_test", "tests::engine_linking::groups::"),
     ("signed_linking_test", "tests::engine_linking::signed::"),
 ]]
 
-rust_test(
+rust_slice_test(
     name = "spirv_edit_test",
     args = [
         "spirv::dead::tests::",
         "spirv::ir::edit::tests::",
         "spirv::roll::tests::",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "//third_party/m2v:translation_test_inputs",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _SPIRV_DATA,
+    env = _SPIRV_ENV,
 )
 
-rust_test(
+rust_slice_test(
     name = "fragment_read_inputs_test",
     args = [
+        "pipeline::color_writes::tests::unorm_min_blend_rounds_while_max_stays_device",
         "pipeline::compile::tests::read_inputs::",
         "pipeline::link::tests::render::color_writes_are_the_pipelines",
     ],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
+    binary = ":unit_tests_bin",
     data = [
         "//third_party/m2v:fetch_test_inputs",
         "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
-    ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    ] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )
 
-rust_test(
+rust_slice_test(
     name = "undef_pointer_phi_test",
     args = ["tests::engine_arena::undef_pointer_phi::"],
-    compile_data = glob(["tests/**"]),
-    crate = ":metal2vulkan",
-    data = [
-        "//third_party/m2v:translation_test_inputs",
-        "@gpu_llvm_as//:bin/llvm-as",
-        "@spirv_tools//:spirv-dis",
-        "@spirv_tools//:spirv-val",
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
+)
+
+rust_slice_test(
+    name = "coherent_scope_test",
+    args = [
+        "spirv::builder::tests::coherent_",
+        "lower::sync::memory_model::tests::",
+        "lower::arith::extended_range::table::tests::",
+        "lower::sampler::bicubic::tests::",
+        "lower::sampler::constexpr::tests::",
+        "lower::simd::tests::",
+        "--skip",
+        "the_vulkan_model_is_checked_against_the_profile",
     ],
-    env = {
-        "METAL2VULKAN_LLVM_AS": "$(rootpath @gpu_llvm_as//:bin/llvm-as)",
-        "METAL2VULKAN_SPIRV_DIS": "$(rootpath @spirv_tools//:spirv-dis)",
-        "METAL2VULKAN_SPIRV_VAL": "$(rootpath @spirv_tools//:spirv-val)",
-    },
-    deps = ["//third_party/m2v/crates/metal2vulkan-devtools"],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"],
+)
+
+rust_slice_test(
+    name = "mask_grid_test",
+    args = [
+        "pipeline::compile::partition::tests::",
+        "bind::dispatch::tests::mask_grid_",
+        "tests::engine_dispatch::mask_grid_",
+    ],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
+)
+
+rust_slice_test(
+    name = "cooperative_slice_test",
+    args = [
+        "lower::simd::uniform::tests::",
+        "tests::engine_imageblock_coop::",
+    ],
+    binary = ":unit_tests_bin",
+    data = ["//third_party/m2v:translation_test_inputs"] + _TOOLS_DATA,
+    env = _TOOLS_ENV,
 )

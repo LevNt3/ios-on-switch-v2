@@ -178,10 +178,23 @@ void switch_exec_chan_dirty_tlb(struct switch_exec_chan *chan)
 	tgm_tlb_mapped(&chan->vm.tlb);
 }
 
+void switch_exec_chan_unmap_tlb(struct switch_exec_chan *chan)
+{
+	tgm_tlb_unmapped(&chan->vm.tlb);
+}
+
 void switch_exec_chan_enable_visible(struct switch_exec_chan *chan)
 {
 	chan->tgm.visible_cpu = chan->tgm.fence_cpu + 1;
 	chan->tgm.visible_gpu = chan->tgm.fence_gpu + 4;
+}
+
+void switch_exec_chan_bind_wait(struct switch_exec_chan *chan, uint64_t va,
+				const volatile uint32_t *cpu, uint32_t target)
+{
+	chan->tgm.vm->bind_va = va;
+	__atomic_store_n(&chan->tgm.vm->bind_target, target, __ATOMIC_RELEASE);
+	__atomic_store_n(&chan->tgm.vm->bind_cpu, cpu, __ATOMIC_RELEASE);
 }
 
 void switch_exec_set_low_busy(uint32_t chid, int busy)

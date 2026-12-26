@@ -90,6 +90,13 @@ tegra_se_smmu_attach_result tegra_se_smmu_attach(unsigned engine, const switch_d
         if (gView[engine].attachNarrow(swgroups[i], kTranslationReg[engine][i], kClients[engine][i], line, size)) {
             if (i)
                 tegra_smmu_detach(kAsid[engine], swgroups[0]);
+            gView[engine].unlocked([&](auto &core) {
+                for (unsigned j = 0; j < count; ++j)
+                    (void)core.release(buffers[j]->pa, buffers[j]->size);
+                core.commit();
+            });
+            for (unsigned j = 0; j < count; ++j)
+                gOwned[engine][j] = {};
             return translated ? TEGRA_SE_SMMU_TRANSLATED : TEGRA_SE_SMMU_UNTRANSLATED;
         }
     }

@@ -13,6 +13,7 @@
 #include "../gm20b_cache.h"
 #include "../compile_request.h"
 #include "../pack.h"
+#include "../record_layout.h"
 #include "../TegraGM20BMetalCompileRequest.h"
 #include "../TegraGM20BMetalReflection.h"
 #include "../reflection_blob.h"
@@ -224,6 +225,16 @@ void fullForms()
     for (gm20b::CompileRequest r : requests()) {
         if (r.kind != gm20b::RequestKind::Render)
             continue;
+        r.form = gm20b::RequestForm::Primary;
+        switch_compiler::Prepared pp;
+        std::string primaryEntry;
+        if (!switch_compiler::prepare(gm20b::encodeRequest(r), 0, system, pp, why) ||
+            engine.compile(pp, primaryEntry, why) != TegraGM20BCompileMade)
+            continue;
+        gm20b::RuntimeRecord primaryRec;
+        std::string refusal;
+        ASSERT_EQ(gm20b::decodeEntry(primaryEntry, pp.content, primaryRec, refusal), gm20b::RecordCache::Found::Record);
+
         r.form = gm20b::RequestForm::Full;
         switch_compiler::Prepared p;
         std::string entry;
@@ -231,8 +242,24 @@ void fullForms()
             engine.compile(p, entry, why) != TegraGM20BCompileMade)
             continue;
         gm20b::RuntimeRecord record, filed;
-        std::string refusal;
         ASSERT_EQ(gm20b::decodeEntry(entry, p.content, record, refusal), gm20b::RecordCache::Found::Record);
+        const gm20b::RecordLayout placedLayout = gm20b::layoutOf(primaryRec);
+        const gm20b::RecordLayout fullLayout = gm20b::layoutOf(record);
+        if (const char *diff = gm20b::layoutDifference(placedLayout, fullLayout)) {
+            std::string detail;
+            if (!strcmp(diff, "pipeline record")) {
+                const auto *a = reinterpret_cast<const uint8_t *>(&placedLayout.pipeline);
+                const auto *b = reinterpret_cast<const uint8_t *>(&fullLayout.pipeline);
+                for (size_t off = 0; off < sizeof(gm20b::PackPipeline); ++off) {
+                    if (a[off] != b[off]) {
+                        char buf[48];
+                        snprintf(buf, sizeof buf, " @%zu:%02x!=%02x", off, a[off], b[off]);
+                        detail += buf;
+                    }
+                }
+            }
+            ADD_FAILURE() << r.key << " primary vs full layout differs in " << diff << detail;
+        }
         const std::string primary = switch_compiler::asPrimary(p, entry);
         ASSERT_EQ(gm20b::decodeEntry(primary, p.primaryContent, filed, refusal), gm20b::RecordCache::Found::Record);
         EXPECT_EQ(filed.variants.size(), record.variants.size());

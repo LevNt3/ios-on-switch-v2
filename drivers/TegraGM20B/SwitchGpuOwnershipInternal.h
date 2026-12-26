@@ -53,7 +53,8 @@ inline bool host_acquire_wanted(const switch_gpu_backing &backing,
 }
 
 // Marks in a transaction's uses' reserved words (zero again when it ends): lock/clean state and cached prepare slot.
-constexpr uint32_t kUseLocked = 1, kUseHasSlot = 2, kUseCleaned = 8, kUseSlotShift = 4;
+constexpr uint32_t kUseLocked = 1, kUseHasSlot = 2, kUseFastLocked = 4, kUseCleaned = 8,
+		   kUseNoConflict = 16, kUseSlotShift = 5;
 
 void hold_ordered(switch_gpu_backing_transaction *transaction);
 void hold_claimed(switch_gpu_backing_transaction *transaction);
@@ -63,36 +64,34 @@ inline bool holds(const switch_gpu_backing_transaction *transaction)
 	return transaction->ordered || transaction->locked == transaction->count;
 }
 
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-inline uint64_t uses_digest(const switch_gpu_backing_use *uses, uint32_t count)
+template <typename T, typename Less> inline void heap_sort(T *items, uint32_t count, Less &&less)
 {
-	uint64_t digest = 0xcbf29ce484222325ull ^ uintptr_t(uses);
-	for (uint32_t i = 0; i < count; ++i) {
-		digest = (digest ^ uintptr_t(uses[i].backing)) * 0x100000001b3ull;
-		digest = (digest ^ uses[i].access) * 0x100000001b3ull;
+	uint32_t sorted = 1;
+	while (sorted < count && !less(items[sorted], items[sorted - 1]))
+		++sorted;
+	if (sorted >= count)
+		return;
+	const auto swap = [&](uint32_t a, uint32_t b) {
+		const T value = items[a];
+		items[a] = items[b];
+		items[b] = value;
+	};
+	const auto sift = [&](uint32_t root, uint32_t end) {
+		while (root < end / 2) {
+			uint32_t child = root * 2 + 1;
+			if (child + 1 < end && less(items[child], items[child + 1]))
+				++child;
+			if (!less(items[root], items[child]))
+				break;
+			swap(root, child);
+			root = child;
+		}
+	};
+	for (uint32_t root = count / 2; root; --root)
+		sift(root - 1, count);
+	for (uint32_t end = count; end > 1; --end) {
+		swap(0, end - 1);
+		sift(0, end - 1);
 	}
-	return digest | 1;
-}
-#endif
-
-// Debug kernels: the use array still holds what begin left in it, or the transaction is not touched (its backings stay
-// locked) rather than unlocked and recorded through whatever the array now holds.
-inline bool uses_intact(switch_gpu_backing_transaction *transaction, const char *step)
-{
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-	if (!transaction->uses_check ||
-	    uses_digest(transaction->uses, transaction->count) == transaction->uses_check)
-		return true;
-	transaction->ordered = 0;
-	IOLog("SwitchGpu: engine %u queue %u job %llu: its %u uses changed between begin and %s "
-	      "(the caller's array went "
-	      "away); nothing is recorded or unlocked\n",
-	      transaction->completion.engine, transaction->completion.queue,
-	      transaction->completion.value, transaction->count, step);
-	return false;
-#else
-	(void)transaction, (void)step;
-	return true;
-#endif
 }
 }  // namespace switch_gpu_ownership

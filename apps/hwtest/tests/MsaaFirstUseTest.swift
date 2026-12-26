@@ -44,11 +44,7 @@ struct MsaaFirstUseTest: HWTest {
                 }
             }
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .dontCare
+                let pass = GPU.pass(target, store: .dontCare, clear: GPU.black)
                 commands.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
             }
             let after = GM20BFacade.compression(of: gpu.device)

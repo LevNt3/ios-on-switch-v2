@@ -44,11 +44,13 @@ uint64_t RenderEncoder::rootTable(const PackPipeline &r, uint32_t k, bool writes
     const uint32_t slots = r.rootSlots[k], entries = drawRootEntries(slots);
     RootSlot slot[32];
     for (uint32_t n = 0; kFirstSlotRoot + n < entries; n++) {
-        const Bound &b = bufs_[k + 1][n];
+        const Bound &b = bufs_[k][n];
         slot[n] = {};
         if (!(slots >> n & 1) || !b.va)
             continue;
         if (b.buffer) {
+            if (b.buffer->hostVisible && !b.buffer->wc && b.buffer->cpu && b.offset < b.buffer->length)
+                cb_->clean(b.buffer->cpu + b.offset, b.buffer->length - b.offset, writes);
             cb_->use(*b.buffer, true, writes);
             slot[n] = {b.buffer->va, b.buffer->length, b.offset};
         } else {
@@ -59,7 +61,7 @@ uint64_t RenderEncoder::rootTable(const PackPipeline &r, uint32_t k, bool writes
     uint64_t va = 0;
     auto *table = reinterpret_cast<RootEntry *>(d.alloc(d.upload_, entries * sizeof(RootEntry), 256, va));
     writeDrawRoots(table, va, slots, slot, d.heapTables_.sinkVa(), d.heapTables_.identityVa(), d.zero_.va);
-    SWITCH_METAL_DIAGNOSTIC(d.stats.uploadBytes += entries * sizeof(RootEntry));
+    SWITCH_METAL_DIAGNOSTIC(cb_->counts_.uploadBytes += entries * sizeof(RootEntry));
     return va;
 }
 
@@ -70,7 +72,7 @@ bool RenderEncoder::guestSlotMoved(const Pipeline &pl) const
     for (const Pipeline::GuestBase &g : pl.guestBases) {
         if (!g.word)
             break;
-        if (g.stage <= 1 && g.slot < 31 && (moved_.buffers[g.stage + 1] >> g.slot & 1))
+        if (g.stage <= 1 && g.slot < 31 && (moved_.buffers[g.stage] >> g.slot & 1))
             return true;
     }
     return false;
@@ -85,9 +87,12 @@ uint32_t RenderEncoder::guestBaseWords(const Pipeline &pl, uint32_t (&want)[32])
             break;
         if (g.word > 31 || g.stage > 1 || g.slot >= 31)
             continue;
-        const Bound &b = bufs_[g.stage + 1][g.slot];
-        if (b.buffer)
+        const Bound &b = bufs_[g.stage][g.slot];
+        if (b.buffer) {
+            if (b.buffer->hostVisible && !b.buffer->wc && b.buffer->cpu && b.offset < b.buffer->length)
+                cb_->clean(b.buffer->cpu + b.offset, b.buffer->length - b.offset, pl.writesMemory[g.stage]);
             cb_->use(*b.buffer, true, pl.writesMemory[g.stage]);
+        }
         want[g.word - 1] = uint32_t(b.va);
         want[g.word] = uint32_t(b.va >> 32);
         written |= 3u << (g.word - 1);
@@ -103,7 +108,7 @@ uint32_t RenderEncoder::guestBaseWords(const Pipeline &pl, uint32_t (&want)[32])
 bool RenderEncoder::matrixConstants(const Pipeline &pl, const char **why)
 {
     static_assert(kMatrixWords == SWITCH_GM20B_MACRO_VCM_ARGUMENTS, "the colour matrix macro's arguments");
-    const Bound &b = bufs_[2][pl.freeForm.matrixSlot];
+    const Bound &b = bufs_[1][pl.freeForm.matrixSlot];
     const uint32_t words = pl.freeForm.matrixWords;
     if (!b.va || uint64_t(pl.freeForm.matrixOffset) + 4 * words > b.size || ((b.va + pl.freeForm.matrixOffset) & 3)) {
         *why = "a colour matrix form's draw binds no uniform buffer that holds the matrix";
@@ -130,13 +135,20 @@ bool RenderEncoder::matrixConstants(const Pipeline &pl, const char **why)
 // of one instance, with its matrix, positions and indices where the CPU maps them; anything else is its scissor alone
 bool RenderEncoder::entryMoved(const PackEntry &e) const
 {
-    const bool buffer = e.kind == EntryUbo && (moved_.buffers[e.stage] >> e.slot & 1);
-    const bool texture = (e.kind == EntryTexture || e.kind == EntryTexture3d) && e.slot < kStageTextures &&
-                         hasSlot(moved_.textures[handleStage(e)], e.slot);
-    const bool sampler =
-        e.kind != EntryUbo && e.samplerKind == SamplerSlot && (moved_.samplers[handleStage(e)] >> e.sampler & 1);
-    const bool spill = e.kind == EntrySpillTable && (moved_.buffers[e.stage] || (e.stage == 2 && spillDirty_));
-    return buffer || texture || sampler || spill;
+    switch (e.kind) {
+    case EntryUbo:
+        return e.stage >= 1 && e.stage <= 2 && (moved_.buffers[e.stage - 1] >> e.slot & 1);
+    case EntryTexture:
+    case EntryTexture3d: {
+        const uint32_t st = handleStage(e);
+        return (e.slot < kStageTextures && hasSlot(moved_.textures[st], e.slot)) ||
+               (e.samplerKind == SamplerSlot && (moved_.samplers[st] >> e.sampler & 1));
+    }
+    case EntrySpillTable:
+        return e.stage >= 1 && e.stage <= 2 && (moved_.buffers[e.stage - 1] || (e.stage == 2 && spillDirty_));
+    default:
+        return e.samplerKind == SamplerSlot && (moved_.samplers[handleStage(e)] >> e.sampler & 1);
+    }
 }
 
 // The entries of a set of kPackEntries or fewer whose bindings moved since the last draw, bit k entry k
@@ -144,6 +156,9 @@ uint32_t RenderEncoder::movedEntries(const SetEntries &entries) const
 {
     if (moved_.all)
         return ~0u;
+    if (!(moved_.buffers[0] | moved_.buffers[1] | moved_.samplers[0] | moved_.samplers[1]) && !spillDirty_ &&
+        !anySlot(moved_.textures[0]) && !anySlot(moved_.textures[1]))
+        return 0;
     uint32_t moved = 0;
     for (uint32_t i = 0; i < entries.size(); i++)
         moved |= uint32_t(entryMoved(entries[i])) << i;
@@ -154,6 +169,9 @@ bool RenderEncoder::anyEntryMoved(const SetEntries &entries) const
 {
     if (moved_.all)
         return true;
+    if (!(moved_.buffers[0] | moved_.buffers[1] | moved_.samplers[0] | moved_.samplers[1]) && !spillDirty_ &&
+        !anySlot(moved_.textures[0]) && !anySlot(moved_.textures[1]))
+        return false;
     for (uint32_t i = 0; i < entries.size(); i++)
         if (entryMoved(entries[i]))
             return true;
@@ -162,7 +180,8 @@ bool RenderEncoder::anyEntryMoved(const SetEntries &entries) const
 
 // `pl`'s argument tables (spill_table.h) whose entries moved: the record's words with the spilled bind offsets'
 // residuals and a fragment table's dynamic words, uploaded where they differ from the encoder's last upload, named in set 0
-void RenderEncoder::fillSpills(const Pipeline &pl, uint32_t moved, bool all, SetResiduals &prepared, uint32_t *set)
+void RenderEncoder::fillSpills(const Pipeline &pl, uint32_t moved, bool all, SetResiduals &prepared, uint32_t *set,
+                               bool *memoryChanged)
 {
     const PackPipeline &r = *pl.rec;
     Device &d = *dev_;
@@ -170,20 +189,26 @@ void RenderEncoder::fillSpills(const Pipeline &pl, uint32_t moved, bool all, Set
         const uint32_t entry = spillEntryOf(r, k), count = r.spillWords[k];
         if (!entry || !(all || (entry <= 32 && moved >> (entry - 1) & 1)))
             continue;
+        if (!spillUploads_)
+            spillUploads_ = std::make_unique<std::array<SpillUpload, 2>>();
         uint32_t words[kSpillWordsMax];
         composeSpill(pl.spill[k], count, prepared.spilled[k], words);
         if (k == 1) {
             patchBlendPush(r, blendColor_, words, kRootPushWords, count);
             patchShaderTestPush(r.shaderTests, ds_, stencilRef_, depthRange_, false, words, kRootPushWords, count);
         }
-        const uint64_t va = spillUploads_[k].resolve(words, count, [&](const uint32_t *from, uint32_t n) {
+        const uint64_t va = (*spillUploads_)[k].resolve(words, count, [&](const uint32_t *from, uint32_t n) {
             SWITCH_METAL_ENCODE_COUNT(DescriptorUploads);
             uint64_t address = 0;
             uint8_t *upload = d.alloc(d.upload_, spillRange(n), 256, address);
             memcpy(upload, from, n * sizeof(uint32_t));
             return address;
         });
-        spillDescriptor(va, count, set + pl.entries[entry - 1].offset / 4);
+        uint32_t *at = set + pl.entries[entry - 1].offset / 4;
+        const uint32_t old0 = at[0], old1 = at[1], old2 = at[2], old3 = at[3];
+        spillDescriptor(va, count, at);
+        if (memoryChanged && !*memoryChanged && (at[0] != old0 || at[1] != old1 || at[2] != old2 || at[3] != old3))
+            *memoryChanged = true;
     }
 }
 
@@ -198,8 +223,8 @@ DrawGeometry RenderEncoder::geometry(const Pipeline &pl, uint32_t primitive, int
     g.indices = drawIndices_;
     g.indexSize = drawIndices_ ? drawIndexSize_ : 0;
     g.strip = primitive == 4;
-    const Bound &m = bufs_[1][2];
-    const Bound &v = pl.rec->vertexSlot < 31 ? bufs_[1][pl.rec->vertexSlot] : bufs_[1][0];
+    const Bound &m = bufs_[0][2];
+    const Bound &v = pl.rec->vertexSlot < 31 ? bufs_[0][pl.rec->vertexSlot] : bufs_[0][0];
     // only what the recording copied (setBytes) is read: a transform, vertices or indices in a buffer leave it unbounded
     g.bounded = !indirectGeometry_ && pl.caTransform && pl.positionComponents && (primitive == 3 || primitive == 4) &&
                 !m.buffer && m.cpu && m.size >= 64 && !v.buffer && v.cpu && pl.rec->vertexSlot < 31;

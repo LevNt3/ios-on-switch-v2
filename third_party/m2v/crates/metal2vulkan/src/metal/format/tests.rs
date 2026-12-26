@@ -2532,4 +2532,19 @@ fn argb8_srgb_is_read_through_its_raw_twin_alone() {
     ] {
         assert!(!FormatEmulation::RotatedRawSrgb.admits(usage), "{usage:?}");
     }
+    assert_eq!(
+        crate::metal::bicubic::texels(pf),
+        crate::metal::bicubic::texels(PixelFormat::RGBA8UnormSRGB),
+    );
+    for (stem, device) in committed_devices() {
+        let p = device.profile();
+        let choice = storage_choice(pf, StorageUse::texture(false, true), p)
+            .unwrap_or_else(|e| panic!("{stem}: ARGB8Unorm_sRGB storage choice: {e}"));
+        assert_eq!(choice.vk_format, vk::Format::R8G8B8A8_UNORM, "{stem}");
+        assert_eq!(
+            choice.class,
+            StorageImageClass::SrgbEncodeRotateArgb,
+            "{stem}"
+        );
+    }
 }

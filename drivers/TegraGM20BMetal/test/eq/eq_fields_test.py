@@ -60,6 +60,34 @@ class Split(unittest.TestCase):
         self.assertEqual(len(f.draws), 1)
         self.assertEqual(f.draws[0].fields['ib'], 'ib size=2 first=0 count=6 idx=0,1,2,2,1,3 restart=ffff end=0')
 
+    def test_a_split_strips_begins_repeating_shared_vertices_fold_into_the_strip(self):
+        f = frame(
+            'SUBMIT 1\n'
+            + draw(0, 3, OPENS)
+            + draw(1, 3, CONTINUES)
+            + draw(2, 3, CONTINUES)
+            + draw(3, 0, CLOSES)
+            + 'SUBMIT 2\n'
+        )
+        self.assertEqual(len(f.draws), 1)
+        self.assertEqual(f.draws[0].fields['draw'], 'DRAW 0 5 00000004')
+        self.assertEqual(f.draws[0].fields['vb0'], 'vb0 stride=48 data=5:90')
+
+    def test_an_indexed_split_strips_shared_indices_join_once(self):
+        f = frame(
+            'SUBMIT 1\n'
+            + indexed(0, 3, OPENS, '0,1,2')
+            + indexed(1, 3, CONTINUES, '1,2,3')
+            + indexed(2, 0, CLOSES, '')
+            + 'SUBMIT 2\n'
+        )
+        self.assertEqual(len(f.draws), 1)
+        self.assertEqual(f.draws[0].fields['ib'], 'ib size=2 first=0 count=4 idx=0,1,2,3 restart=ffff end=0')
+
+    def test_a_begin_repeating_other_indices_stays_a_draw(self):
+        f = frame('SUBMIT 1\n' + indexed(0, 3, OPENS, '0,1,2') + indexed(1, 3, CLOSES, '1,4,3') + 'SUBMIT 2\n')
+        self.assertEqual(len(f.draws), 2)
+
     def test_normal_begins_stay_draws(self):
         f = frame('SUBMIT 1\n' + draw(0, 3, NORMAL) + draw(3, 3, NORMAL) + 'SUBMIT 2\n')
         self.assertEqual(len(f.draws), 2)
@@ -69,6 +97,8 @@ class Split(unittest.TestCase):
         self.assertEqual(len(other.draws), 2)
         apart = frame('SUBMIT 1\n' + draw(0, 3, OPENS) + draw(4, 3, CLOSES) + 'SUBMIT 2\n')
         self.assertEqual(len(apart.draws), 2)
+        before = frame('SUBMIT 1\n' + draw(2, 3, OPENS) + draw(1, 3, CLOSES) + 'SUBMIT 2\n')
+        self.assertEqual(len(before.draws), 2)
 
 
 if __name__ == '__main__':

@@ -9,9 +9,8 @@ import tempfile
 from pathlib import Path
 
 from bootstrap import packages
-from bootstrap.development import read_package
 from bootstrap.launchctl.package import adapt_launchctl
-from bootstrap.signing import sign, sign_bundle
+from bootstrap.signing import check_signature, sign, sign_bundle
 from tools.common import macho
 from tools.install_policy.installd import DYLIB_COMMANDS
 
@@ -151,6 +150,19 @@ def validate_linkage(entries: dict) -> None:
                 raise ValueError(f'{name}: unresolved bootstrap dependency {dependency}')
 
 
+def validate_executables(entries: dict) -> None:
+    """Every bootstrap executable needs platform-application so Sandbox allows non-launchd parents to spawn it."""
+    for name, (member, data) in entries.items():
+        if not member.isfile() or len(data) < 32 or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
+            continue
+        image = macho.macho(data)
+        if image['kind'] == macho.MH_EXECUTE:
+            try:
+                check_signature(data, image, require_platform_application=True)
+            except ValueError as error:
+                raise ValueError(f'{name}: {error}') from error
+
+
 def control_package(package: str, version: str, text: str = '') -> dict:
     result = {}
     packages.add_file(
@@ -170,104 +182,140 @@ def control_package(package: str, version: str, text: str = '') -> dict:
     return result
 
 
-def register_development(entries: dict, directory: Path | None, zstd_lib: Path) -> dict | None:
-    if not directory:
-        return None
-    record = json.loads((directory / 'record.json').read_text())
-    for name, item in record['packages'].items():
-        control, files = read_package(directory / item['file'], zstd_lib)
-        if packages.register_package(entries, control, files) != name:
-            raise ValueError(f'{item["file"]}: not the {name} package')
-        packages.add_file(
-            entries, 'usr/share/Switch/bootstrap-packages/' + item['file'], (directory / item['file']).read_bytes()
-        )
-    return record
-
-
-def assemble(args: argparse.Namespace) -> None:
-    provenance = base_provenance(args)
-    entries = packages.read_bootstrap(args.base, args.zstd_lib)
+def build_base(base: Path, sources: Path, zstd_lib: Path, out_tar: Path, out_provenance: Path) -> None:
+    provenance = base_provenance(argparse.Namespace(base=base, sources=sources))
+    entries = packages.read_bootstrap(base, zstd_lib)
     adapt_prep(entries)
     for required in ('Library/dpkg/status', 'bin/sh', '.procursus_strapped'):
         if required not in entries:
             raise ValueError('incomplete Procursus bootstrap')
-    with tempfile.TemporaryDirectory(prefix='switch-bootstrap-sign-', dir=args.out.parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix='switch-bootstrap-base-', dir=out_tar.parent) as temporary:
+        sign(entries, Path(temporary))
+    out_tar.write_bytes(packages.tar_bytes(entries))
+    out_provenance.write_text(json.dumps(provenance, sort_keys=True, indent=2) + '\n')
+
+
+def build_sileo_deb(sileo_deb: Path, sileo_built: Path, out: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix='switch-bootstrap-sileo-', dir=out.parent) as temporary:
         work = Path(temporary)
-        sign(entries, work)
-        args.debs.mkdir(parents=True, exist_ok=True)
-        adapt_uikittools(entries, args.debs / 'uikittools.deb', args.uicache, args.sbreload)
-        adapt_launchctl(entries, args.debs / 'launchctl.deb', args.launchctl, args.launchctl_license)
-        app = sign_bundle(args.sileo_built / 'Sileo.app', work / 'Sileo.app', args.sileo_built / 'Sileo.entitlements')
+        app = sign_bundle(sileo_built / 'Sileo.app', work / 'Sileo.app', sileo_built / 'Sileo.entitlements')
         sileo = tree(app, 'var/jb/Applications/Sileo.app')
-        packages.add_file(
-            sileo, 'var/jb/usr/share/doc/Sileo/LICENSE', (args.sileo_built / 'Sileo.LICENSE').read_bytes()
-        )
-        sileo.update(tree(args.sileo_built / 'licenses', 'var/jb/usr/share/doc/Sileo/dependencies'))
-        control = read_control(args.sileo_deb)
-        packages.add_file(control, 'control', metadata(control['control'][1].decode(), {'Version': SILEO_VERSION}))
-        adapt_sileo_control(control)
-        packages.register_package(entries, control, sileo)
-        packages.write_deb(args.debs / 'sileo.deb', control, sileo)
-        ellekit = {}
-        for name, destination in (
-            ('libellekit.dylib', 'usr/lib/libellekit.dylib'),
-            ('libinjector.dylib', 'usr/lib/ellekit/libinjector.dylib'),
-            ('MobileSafety.dylib', 'usr/lib/ellekit/MobileSafety.dylib'),
-        ):
-            packages.add_file(ellekit, 'var/jb/' + destination, (args.built / name).read_bytes())
-        for name, target in (
-            ('usr/lib/TweakLoader.dylib', '/var/jb/usr/lib/ellekit/libinjector.dylib'),
-            ('usr/lib/TweakInject.dylib', '/var/jb/usr/lib/ellekit/libinjector.dylib'),
-            ('usr/lib/libsubstrate.dylib', '/var/jb/usr/lib/libellekit.dylib'),
-            ('usr/lib/libhooker.dylib', '/var/jb/usr/lib/libellekit.dylib'),
-            ('usr/lib/libblackjack.dylib', '/var/jb/usr/lib/libellekit.dylib'),
-            ('Library/MobileSubstrate/DynamicLibraries', '/var/jb/usr/lib/TweakInject'),
-            ('Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate', '/var/jb/usr/lib/libellekit.dylib'),
-        ):
-            packages.add_link(ellekit, 'var/jb/' + name, target)
-        for name in ('usr/lib/TweakInject', 'Library/LaunchDaemons'):
-            directory = tarfile.TarInfo('var/jb/' + name)
-            directory.type, directory.mode = tarfile.DIRTYPE, 0o755
-            ellekit[directory.name] = directory, b''
-        for name in ('ElleKit.LICENSE', 'ElleKit.Logger.swift'):
-            packages.add_file(ellekit, 'var/jb/usr/share/doc/ellekit/' + name, (args.built / name).read_bytes())
-        control = control_package(
-            'ellekit',
-            ELLEKIT_VERSION,
-            'Provides: mobilesubstrate (= 99), org.coolstar.libhooker (= 1.6.9)\n'
-            'Conflicts: com.ex.substitute, org.coolstar.libhooker, science.xnu.substitute, '
-            'mobilesubstrate, com.saurik.substrate.safemode\n'
-            'Replaces: com.ex.libsubstitute, org.coolstar.libhooker, mobilesubstrate\n',
-        )
-        packages.add_file(
-            control,
-            'postinst',
-            b'#!/var/jb/bin/sh\n'
-            b'set -- ${SILEO:-${CYDIA:-}}\n'
-            b'if [ "$#" -eq 2 ] && [ "$2" = 1 ]; then\n'
-            b'  case "$1" in ""|*[!0-9]*) exit 0;; esac\n'
-            b'  echo finish:usreboot >&"$1"\nfi\n',
-            0o755,
-        )
-        sign(ellekit, work)
-        packages.register_package(entries, control, ellekit)
-        packages.write_deb(args.debs / 'ellekit.deb', control, ellekit)
-    development = register_development(entries, args.development, args.zstd_lib)
-    for name in ('sileo.deb', 'ellekit.deb', 'uikittools.deb', 'launchctl.deb'):
-        packages.add_file(entries, 'usr/share/Switch/bootstrap-packages/' + name, (args.debs / name).read_bytes())
+    packages.add_file(sileo, 'var/jb/usr/share/doc/Sileo/LICENSE', (sileo_built / 'Sileo.LICENSE').read_bytes())
+    sileo.update(tree(sileo_built / 'licenses', 'var/jb/usr/share/doc/Sileo/dependencies'))
+    control = read_control(sileo_deb)
+    packages.add_file(control, 'control', metadata(control['control'][1].decode(), {'Version': SILEO_VERSION}))
+    adapt_sileo_control(control)
+    packages.ensure_directories(sileo, boundary=packages.PREFIX)
+    packages.write_deb(out, control, sileo)
+
+
+def build_ellekit_deb(built: Path, out: Path) -> None:
+    ellekit = {}
+    for name, destination in (
+        ('libellekit.dylib', 'usr/lib/libellekit.dylib'),
+        ('libinjector.dylib', 'usr/lib/ellekit/libinjector.dylib'),
+        ('MobileSafety.dylib', 'usr/lib/ellekit/MobileSafety.dylib'),
+    ):
+        packages.add_file(ellekit, 'var/jb/' + destination, (built / name).read_bytes())
+    for name, target in (
+        ('usr/lib/TweakLoader.dylib', '/var/jb/usr/lib/ellekit/libinjector.dylib'),
+        ('usr/lib/TweakInject.dylib', '/var/jb/usr/lib/ellekit/libinjector.dylib'),
+        ('usr/lib/libsubstrate.dylib', '/var/jb/usr/lib/libellekit.dylib'),
+        ('usr/lib/libhooker.dylib', '/var/jb/usr/lib/libellekit.dylib'),
+        ('usr/lib/libblackjack.dylib', '/var/jb/usr/lib/libellekit.dylib'),
+        ('Library/MobileSubstrate/DynamicLibraries', '/var/jb/usr/lib/TweakInject'),
+        ('Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate', '/var/jb/usr/lib/libellekit.dylib'),
+    ):
+        packages.add_link(ellekit, 'var/jb/' + name, target)
+    for name in ('usr/lib/TweakInject', 'Library/LaunchDaemons'):
+        directory = tarfile.TarInfo('var/jb/' + name)
+        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+        ellekit[directory.name] = directory, b''
+    for name in ('ElleKit.LICENSE', 'ElleKit.Logger.swift'):
+        packages.add_file(ellekit, 'var/jb/usr/share/doc/ellekit/' + name, (built / name).read_bytes())
+    control = control_package(
+        'ellekit',
+        ELLEKIT_VERSION,
+        'Provides: mobilesubstrate (= 99), org.coolstar.libhooker (= 1.6.9)\n'
+        'Conflicts: com.ex.substitute, org.coolstar.libhooker, science.xnu.substitute, '
+        'mobilesubstrate, com.saurik.substrate.safemode\n'
+        'Replaces: com.ex.libsubstitute, org.coolstar.libhooker, mobilesubstrate\n',
+    )
+    packages.add_file(
+        control,
+        'postinst',
+        b'#!/var/jb/bin/sh\n'
+        b'set -- ${SILEO:-${CYDIA:-}}\n'
+        b'if [ "$#" -eq 2 ] && [ "$2" = 1 ]; then\n'
+        b'  case "$1" in ""|*[!0-9]*) exit 0;; esac\n'
+        b'  echo finish:usreboot >&"$1"\nfi\n',
+        0o755,
+    )
+    with tempfile.TemporaryDirectory(prefix='switch-bootstrap-ellekit-', dir=out.parent) as temporary:
+        sign(ellekit, Path(temporary))
+    packages.ensure_directories(ellekit, boundary=packages.PREFIX)
+    packages.write_deb(out, control, ellekit)
+
+
+def merge_payload(args: argparse.Namespace) -> None:
+    provenance = json.loads(args.base_provenance.read_text())
+    entries = packages.read_base_tar(args.base_tar)
+    managed_paths = {
+        'uikittools': ('uikittools.deb', args.uikittools_deb),
+        'launchctl': ('launchctl.deb', args.launchctl_deb),
+        'org.coolstar.sileo': ('sileo.deb', args.sileo_deb),
+        'ellekit': ('ellekit.deb', args.ellekit_deb),
+    }
+    for expected_pkg, (filename, path) in managed_paths.items():
+        control, files = packages.read_gz_deb(path)
+        if packages.register_package(entries, control, files) != expected_pkg:
+            raise ValueError(f'{filename}: not the {expected_pkg} package')
+    development = None
+    dev_paths: dict[str, tuple[str, Path]] = {}
+    if args.development:
+        development = json.loads(args.development.read_text())
+        provided = {}
+        for spec in args.development_deb:
+            name, _, path_str = spec.partition('=')
+            provided[name] = Path(path_str).resolve()
+        for name, item in development['packages'].items():
+            if name not in provided:
+                raise ValueError(f'missing development deb for {name}')
+            deb_path = provided[name]
+            control, files = packages.read_gz_deb(deb_path)
+            if packages.register_package(entries, control, files) != name:
+                raise ValueError(f'{item["file"]}: not the {name} package')
+            packages.add_file(entries, 'usr/share/Switch/bootstrap-packages/' + item['file'], deb_path.read_bytes())
+            dev_paths[name] = (item['file'], deb_path)
+    for filename, path in (
+        ('sileo.deb', args.sileo_deb),
+        ('ellekit.deb', args.ellekit_deb),
+        ('uikittools.deb', args.uikittools_deb),
+        ('launchctl.deb', args.launchctl_deb),
+    ):
+        packages.add_file(entries, 'usr/share/Switch/bootstrap-packages/' + filename, path.read_bytes())
     packages.add_file(entries, '.switch_strapped', b'1\n')
     packages.add_file(entries, '.switch-bootstrap-ready', b'1\n')
     refresh_checksums(entries)
     packages.ensure_directories(entries)
     validate_linkage(entries)
-    args.out.write_bytes(packages.tar_bytes(entries))
-    managed = managed_package_manifest(args.debs, args.development, development)
+    validate_executables(entries)
+    tar_data = packages.tar_bytes(entries)
+    args.out.write_bytes(tar_data)
+    ordered = (
+        ('org.coolstar.sileo', 'sileo.deb', args.sileo_deb),
+        ('ellekit', 'ellekit.deb', args.ellekit_deb),
+        ('uikittools', 'uikittools.deb', args.uikittools_deb),
+        ('launchctl', 'launchctl.deb', args.launchctl_deb),
+        *((name, *dev_paths[name]) for name in sorted(dev_paths)),
+    )
+    managed = _managed_manifest_entries(ordered)
     generation = hashlib.sha256(
         b'Switch bootstrap migration v1\n' + json.dumps(managed, sort_keys=True, separators=(',', ':')).encode('ascii')
     ).hexdigest()
     details = {
         'schema_version': 1,
-        'archive_sha256': hashlib.sha256(args.out.read_bytes()).hexdigest(),
+        'archive_sha256': hashlib.sha256(tar_data).hexdigest(),
         'sileo_executable_sha256': hashlib.sha256(entries['Applications/Sileo.app/Sileo'][1]).hexdigest(),
         'managed_packages': managed,
         'managed_generation': generation,
@@ -280,27 +328,16 @@ def assemble(args: argparse.Namespace) -> None:
         ],
         'license_notices': {'depictionkit': 'Pinned upstream README lists its license as TBD; LICENSE.md is absent.'},
         'sources': json.loads(args.sources.read_text()),
+        'base': provenance,
     }
-    details['base'] = provenance
     if development:
         details['ssh'] = development['ssh']
     args.manifest.write_text(json.dumps(details, sort_keys=True, indent=2) + '\n')
 
 
-def managed_package_manifest(directory: Path, development: Path | None = None, record: dict | None = None) -> dict:
-    """Return every image's four managed packages followed by a development image's packages."""
+def _managed_manifest_entries(items: tuple[tuple[str, str, Path], ...]) -> dict:
     result = {}
-    every = (
-        ('org.coolstar.sileo', directory / 'sileo.deb'),
-        ('ellekit', directory / 'ellekit.deb'),
-        ('uikittools', directory / 'uikittools.deb'),
-        ('launchctl', directory / 'launchctl.deb'),
-    )
-    added = tuple(
-        (name, development / item['file']) for name, item in sorted((record or {'packages': {}})['packages'].items())
-    )
-    for package, path in every + added:
-        filename = path.name
+    for package, filename, path in items:
         text = read_control(path)['control'][1].decode()
         names = [line[9:] for line in text.splitlines() if line.startswith('Package: ')]
         versions = [line[9:] for line in text.splitlines() if line.startswith('Version: ')]
@@ -310,6 +347,21 @@ def managed_package_manifest(directory: Path, development: Path | None = None, r
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         result[package] = {'file': filename, 'sha256': digest, 'size': path.stat().st_size, 'version': versions[0]}
     return result
+
+
+def managed_package_manifest(directory: Path, development: Path | None = None, record: dict | None = None) -> dict:
+    """Return every image's four managed packages followed by a development image's packages."""
+    every = (
+        ('org.coolstar.sileo', 'sileo.deb', directory / 'sileo.deb'),
+        ('ellekit', 'ellekit.deb', directory / 'ellekit.deb'),
+        ('uikittools', 'uikittools.deb', directory / 'uikittools.deb'),
+        ('launchctl', 'launchctl.deb', directory / 'launchctl.deb'),
+    )
+    added = tuple(
+        (name, item['file'], development / item['file'])
+        for name, item in sorted((record or {'packages': {}})['packages'].items())
+    )
+    return _managed_manifest_entries(every + added)
 
 
 def base_provenance(args: argparse.Namespace) -> dict:
@@ -359,27 +411,79 @@ def adapt_uikittools(entries: dict, out: Path, uicache: Path, sbreload: Path) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest='step', required=True)
+
+    p = sub.add_parser('base')
+    for name in ('base', 'sources', 'zstd-lib', 'out-tar', 'out-provenance'):
+        p.add_argument('--' + name, required=True, type=Path)
+
+    p = sub.add_parser('sileo-deb')
+    for name in ('sileo-deb', 'sileo-built', 'out'):
+        p.add_argument('--' + name, required=True, type=Path)
+
+    p = sub.add_parser('ellekit-deb')
+    for name in ('built', 'out'):
+        p.add_argument('--' + name, required=True, type=Path)
+
+    p = sub.add_parser('uikittools-deb')
+    for name in ('base-tar', 'uicache', 'sbreload', 'out'):
+        p.add_argument('--' + name, required=True, type=Path)
+
+    p = sub.add_parser('launchctl-deb')
+    for name in ('base-tar', 'launchctl', 'launchctl-license', 'out'):
+        p.add_argument('--' + name, required=True, type=Path)
+
+    p = sub.add_parser('merge')
     for name in (
-        'base',
+        'base-tar',
+        'base-provenance',
+        'sources',
         'sileo-deb',
-        'sileo-built',
-        'built',
-        'uicache',
-        'sbreload',
-        'launchctl',
-        'launchctl-license',
+        'ellekit-deb',
+        'uikittools-deb',
+        'launchctl-deb',
         'out',
         'manifest',
-        'debs',
-        'sources',
-        'zstd-lib',
     ):
-        parser.add_argument('--' + name, required=True, type=Path)
-    parser.add_argument('--development', type=Path)
+        p.add_argument('--' + name, required=True, type=Path)
+    p.add_argument('--development', type=Path)
+    p.add_argument('--development-deb', action='append', default=[])
+
     args = parser.parse_args()
-    for name, path in vars(args).items():
-        setattr(args, name, path.resolve() if path else None)
-    assemble(args)
+    if args.step == 'base':
+        build_base(
+            args.base.resolve(),
+            args.sources.resolve(),
+            args.zstd_lib.resolve(),
+            args.out_tar.resolve(),
+            args.out_provenance.resolve(),
+        )
+    elif args.step == 'sileo-deb':
+        build_sileo_deb(args.sileo_deb.resolve(), args.sileo_built.resolve(), args.out.resolve())
+    elif args.step == 'ellekit-deb':
+        build_ellekit_deb(args.built.resolve(), args.out.resolve())
+    elif args.step == 'uikittools-deb':
+        entries = packages.read_base_tar(args.base_tar.resolve())
+        adapt_uikittools(entries, args.out.resolve(), args.uicache.resolve(), args.sbreload.resolve())
+    elif args.step == 'launchctl-deb':
+        entries = packages.read_base_tar(args.base_tar.resolve())
+        adapt_launchctl(entries, args.out.resolve(), args.launchctl.resolve(), args.launchctl_license.resolve())
+    else:
+        for attr in (
+            'base_tar',
+            'base_provenance',
+            'sources',
+            'sileo_deb',
+            'ellekit_deb',
+            'uikittools_deb',
+            'launchctl_deb',
+            'out',
+            'manifest',
+            'development',
+        ):
+            val = getattr(args, attr)
+            setattr(args, attr, val.resolve() if val else None)
+        merge_payload(args)
 
 
 if __name__ == '__main__':

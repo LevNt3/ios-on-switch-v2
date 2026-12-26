@@ -50,6 +50,7 @@ struct nvkm_mm {
 
 struct nvkm_tags {
 	nvkm_mm_node *mn;
+	nvkm_tags *next;
 	refcount_t refcount;
 };
 
@@ -58,10 +59,15 @@ struct nvkm_memory {
 	bool switch_tags_held = false;
 };
 
+struct nvkm_device;
+
 struct nvkm_fb {
 	struct {
 		std::mutex mutex;
 		nvkm_mm mm;
+		nvkm_tags *dirty = nullptr;
+		void (*clear_async)(nvkm_device *) = nullptr;
+		bool precleared = false;
 	} tags;
 };
 
@@ -217,4 +223,59 @@ TEST_F(MemoryTags, ManagedOnlyReleaseDropsAllTagsWithoutCreatingRawOwner)
 	EXPECT_EQ(memory.tags, nullptr);
 	nvkm_memory_tags_hold(&memory, &device, &managed);
 	EXPECT_FALSE(memory.switch_tags_held);
+}
+
+TEST_F(MemoryTags, PreclearedFastPathSkipsClearOnGetAndQueuesAsyncClearOnPut)
+{
+	static unsigned asyncScheduled = 0;
+	asyncScheduled = 0;
+	fb.tags.precleared = true;
+	fb.tags.clear_async = [](nvkm_device *) {
+		++asyncScheduled;
+	};
+
+	auto *tags = get();
+	ASSERT_NE(tags, nullptr);
+	ASSERT_NE(tags->mn, nullptr);
+	EXPECT_EQ(clears, 0u) << "pre-cleared comptags must not poll CBC clear on bind";
+
+	nvkm_memory_tags_put(&memory, &device, &tags);
+	EXPECT_EQ(tags, nullptr);
+	EXPECT_EQ(asyncScheduled, 1u);
+	EXPECT_EQ(clears, 0u);
+	EXPECT_EQ(fb.tags.mm.releases, 0u)
+		<< "dirty tags stay withheld until background clear runs";
+
+	nvkm_memory_tags_drain(&device, clearTags);
+	EXPECT_EQ(clears, 1u);
+	EXPECT_EQ(fb.tags.mm.releases, 1u);
+}
+
+TEST_F(MemoryTags, PreclearedPoolExhaustionDrainsDirtyTagsAndRetries)
+{
+	fb.tags.precleared = true;
+	fb.tags.clear_async = [](nvkm_device *) {};
+
+	auto *first = get();
+	ASSERT_NE(first, nullptr);
+	nvkm_memory_tags_put(&memory, &device, &first);
+	EXPECT_EQ(fb.tags.mm.releases, 0u);
+
+	fb.tags.mm.full = true;
+	static nvkm_mm *mmPtr = nullptr;
+	mmPtr = &fb.tags.mm;
+	auto clearAndMakeRoom = [](nvkm_device *, u32, u32) {
+		++clears;
+		mmPtr->full = false;
+	};
+
+	nvkm_tags *second = nullptr;
+	EXPECT_EQ(nvkm_memory_tags_get(&memory, &device, 32, clearAndMakeRoom, &second), 0);
+	ASSERT_NE(second, nullptr);
+	ASSERT_NE(second->mn, nullptr);
+	EXPECT_EQ(clears, 1u);
+	EXPECT_EQ(fb.tags.mm.releases, 1u);
+
+	nvkm_memory_tags_put(&memory, &device, &second);
+	nvkm_memory_tags_drain(&device, clearTags);
 }

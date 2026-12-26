@@ -1,0 +1,20 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "machimage",
+    srcs = [
+        "image.go",
+        "metadata.go",
+        "preparation_cache.go",
+        "range.go",
+        "reader.go",
+        "shared.go",
+    ],
+    importpath = "github.com/londek/ipadecrypt/internal/sap/machimage",
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+    deps = [
+        "@com_github_blacktop_go_macho//:go-macho",
+        "@com_github_blacktop_go_macho//pkg/fixupchains",
+        "@com_github_blacktop_go_macho//types",
+    ],
+)

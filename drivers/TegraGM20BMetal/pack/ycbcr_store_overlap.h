@@ -6,7 +6,7 @@
 // for step; `copied`: a copy's stores in copyOrder):
 // each plane byte from the pool image of its rows' own texels, the row whose store lands last as an M4 Max stores a pass:
 // tiles of 64x32 frame texels from the last tile row up and each row's last tile back (at a quarter turn the 64-wide frame
-// column further left later, then the tile further down), a tile by 32-texel column, then 2x2 quad row, then quad column,
+// column further left later, then the tile further up), a tile by 32-texel column, then 2x2 quad row, then quad column,
 // the even row of a quad after the odd one. The target is the plane's bytes `pitch` apart from `base`; a texel of the
 // source is a texel of the target, its bits moved as the unorm it is. A one-plane 4:2:2 target's bytes come from its luma
 // (texture 0) and chroma (texture 2) images.
@@ -64,7 +64,7 @@ static uint frameOrder(constant Tiles &t, uint2 f)
 {
     if (t.ax != 0)
         return overlapOrder(f.x, f.y);
-    return (0x3ffu - f.x / 64) << 22 | (f.y / 32) << 10 | inTileOrder(f.x, f.y);
+    return (0x3ffu - f.x / 64) << 22 | (0x3ffu - f.y / 32) << 10 | inTileOrder(f.x, f.y);
 }
 
 static bool overlapWinner(constant OverlapRows &s, Reach reach, uint a, thread uint &row, thread uint &offset)

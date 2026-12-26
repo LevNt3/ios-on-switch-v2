@@ -29,13 +29,16 @@ enum SwitchHIDKind : unsigned {
     kSwitchHIDOrientation = 5,
     kSwitchHIDTemperature = 6,  // switch_hid_create_temperature only
     kSwitchHIDDeviceMotion = 7,
+#if DEVELOPMENT || DEBUG
+    kSwitchHIDKeyboard = 8,
+#endif
 };
 
 // Touch screen, report ID 1: ten finger slots, slot n always carries contact n. Coordinates are panel pixels in
 // the landscape frame iOS draws in (0..1279 left to right, 0..719 top to bottom); the descriptor's logical range
 // is the whole panel, so backboardd scales them to whatever logical size the UI uses.
 constexpr unsigned kSwitchTouchSlots = 10, kSwitchTouchWidth = 1280, kSwitchTouchHeight = 720;
-constexpr uint32_t kSwitchTouchReportIntervalUs = 8000;
+constexpr uint32_t kSwitchTouchReportIntervalUs = 5000;
 constexpr uint32_t kSwitchLightReportIntervalUs = 116662;
 // Portrait-native (SwitchPortrait.h): reports carry the panel's own frame instead, the one iOS is given as its screen
 // (0..719 left to right, 0..1279 top to bottom of the portrait panel): landscape (x, y) is reported as (y, 1279 - x),
@@ -198,11 +201,21 @@ SwitchHIDHook switch_hid_temperature_hook(IOService *device);
 // event did not read back what was set.
 OSObject *switch_hid_temperature_event(uint64_t timestamp, int32_t fixed);
 
+// Feature reports the event system sends the device: IOHIDEventDriver::setProperties writes a client's ReportInterval
+// (microseconds; 0 when the last client stops) into the Report Interval element, and IOHIDDevice::postElementValues
+// hands that feature report to the device's setReport (slot 183). Called with the report's bytes (the report ID first
+// when the report carries one) on the thread that set the property, which may hold IOHIDEventDriver's work loop gate:
+// it must not wait for anything. Devices without a handler answer kIOReturnUnsupported, as the original setReport does.
+typedef void (*SwitchHIDFeatureHandler)(void *context, const uint8_t *report, size_t length);
+
 // Creates, attaches (under IOResources) and starts the device. The first call loads IOHIDFamily, registers the
 // device class and adds the IOHIDEventDriver personalities. Thread context; panics with the reason on failure. The
 // device comes back unretained: its attachment under IOResources keeps it.
 IOService *switch_hid_create(SwitchHIDKind kind);
 IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop);
+IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop, SwitchHIDFeatureHandler featureHandler,
+                             void *featureContext, SwitchHIDCopyEventHandler copyHandler = nullptr,
+                             void *copyContext = nullptr);
 
 // Hands one input report to the device (and from there synchronously to its IOHIDEventDriver). Reports sent before
 // the event driver has opened the device are dropped by IOHIDFamily. Call from one thread per device.
@@ -222,12 +235,6 @@ bool switch_hid_supports_timestamps(IOService *device);
 IOReturn switch_hid_dispatch_event(IOService *device, OSObject *event);
 void switch_hid_set_light_copy_handler(IOService *device, SwitchHIDCopyEventHandler handler, void *context);
 
-// Feature reports the event system sends the device: IOHIDEventDriver::setProperties writes a client's ReportInterval
-// (microseconds; 0 when the last client stops) into the Report Interval element, and IOHIDDevice::postElementValues
-// hands that feature report to the device's setReport (slot 183). Called with the report's bytes (the report ID first
-// when the report carries one) on the thread that set the property, which may hold IOHIDEventDriver's work loop gate:
-// it must not wait for anything. Devices without a handler answer kIOReturnUnsupported, as the original setReport does.
-typedef void (*SwitchHIDFeatureHandler)(void *context, const uint8_t *report, size_t length);
 void switch_hid_set_feature_handler(IOService *device, SwitchHIDFeatureHandler handler, void *context);
 
 // Device motion only: drops the event its fast path answers (SwitchHIDFastPath.cpp), when a session ends, so the next

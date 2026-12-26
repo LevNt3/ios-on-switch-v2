@@ -230,4 +230,5 @@ TEST(SwitchFrameInfo, PresentsInContinuousTime)
     EXPECT_EQ(sent, present + sleptTicks);
     EXPECT_EQ(sent - nowContinuous + nowAbsolute, present);  // egest: value - continuous + absolute
     EXPECT_EQ(continuousTime(present, nowAbsolute, nowAbsolute), present);
+    EXPECT_EQ(continuousTime(present, nowAbsolute, nowAbsolute - 10), present);
 }

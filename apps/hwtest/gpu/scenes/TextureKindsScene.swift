@@ -102,16 +102,9 @@ struct TextureKindsScene: GPUScene {
                 sourceSize: size, to: flat, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin()
             )
             for plane in 0 ..< depth {
-                blit.copy(
-                    from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: plane),
-                    sourceSize: size, to: out, destinationOffset: plane * image, destinationBytesPerRow: side * 4,
-                    destinationBytesPerImage: image
-                )
+                blit.copyTexture(texture, to: out, bytesPerPixel: 4, plane: plane, destinationOffset: plane * image)
             }
-            blit.copy(
-                from: flat, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(), sourceSize: size, to: out,
-                destinationOffset: depth * image, destinationBytesPerRow: side * 4, destinationBytesPerImage: image
-            )
+            blit.copyTexture(flat, to: out, bytesPerPixel: 4, destinationOffset: depth * image)
             blit.endEncoding()
         }
         let bytes = [UInt8](UnsafeRawBufferPointer(start: out.contents(), count: image * (depth + 1)))

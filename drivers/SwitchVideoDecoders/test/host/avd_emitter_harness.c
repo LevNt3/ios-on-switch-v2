@@ -16,12 +16,18 @@ static _Atomic uint32_t gLocks;
 static _Atomic uint32_t gBroadcasts;
 static _Atomic uint32_t gOutputAllocs;
 static _Atomic uint32_t gEmittedCount;
+static _Atomic uint32_t gEmittedTileCount;
 static _Atomic uint32_t gWaitCalls;
 static _Atomic int32_t gLastStatus;
 static _Atomic(void *) gLastFrame;
+static _Atomic int32_t gLastTileStatus;
+static _Atomic uint32_t gLastTileFlags;
+static _Atomic int64_t gLastTileFrameID;
 
 static void (*gEmitHook)(void *frame, OSStatus status, void *ctx);
 static void *gEmitHookCtx;
+static void (*gTileEmitHook)(int64_t frameID, OSStatus status, VTDecodeInfoFlags flags, void *ctx);
+static void *gTileEmitHookCtx;
 static int (*gWaitHook)(uint32_t fence, void *ctx);
 static void *gWaitHookCtx;
 static int gWaitRet;
@@ -57,6 +63,19 @@ OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession session, VTVideo
     atomic_store_explicit(&gLastFrame, frame, memory_order_relaxed);
     if (gEmitHook)
         gEmitHook(frame, status, gEmitHookCtx);
+    return noErr;
+}
+
+OSStatus VTDecoderSessionEmitDecodedTile(VTTileDecoderSession session, int64_t frameID, OSStatus status,
+                                         VTDecodeInfoFlags info, CVImageBufferRef image)
+{
+    (void)session, (void)image;
+    atomic_fetch_add_explicit(&gEmittedTileCount, 1, memory_order_relaxed);
+    atomic_store_explicit(&gLastTileStatus, status, memory_order_relaxed);
+    atomic_store_explicit(&gLastTileFlags, info, memory_order_relaxed);
+    atomic_store_explicit(&gLastTileFrameID, frameID, memory_order_relaxed);
+    if (gTileEmitHook)
+        gTileEmitHook(frameID, status, info, gTileEmitHookCtx);
     return noErr;
 }
 
@@ -96,11 +115,17 @@ void avd_emitter_harness_reset(void)
     atomic_store(&gBroadcasts, 0);
     atomic_store(&gOutputAllocs, 0);
     atomic_store(&gEmittedCount, 0);
+    atomic_store(&gEmittedTileCount, 0);
     atomic_store(&gWaitCalls, 0);
     atomic_store(&gLastStatus, 0);
     atomic_store(&gLastFrame, NULL);
+    atomic_store(&gLastTileStatus, 0);
+    atomic_store(&gLastTileFlags, 0);
+    atomic_store(&gLastTileFrameID, 0);
     gEmitHook = NULL;
     gEmitHookCtx = NULL;
+    gTileEmitHook = NULL;
+    gTileEmitHookCtx = NULL;
     gWaitHook = NULL;
     gWaitHookCtx = NULL;
     gWaitRet = 0;
@@ -117,9 +142,13 @@ AVDEmitterHarnessStats avd_emitter_harness_stats(void)
     s.broadcasts = atomic_load(&gBroadcasts);
     s.outputHeapAllocs = atomic_load(&gOutputAllocs);
     s.emittedCount = atomic_load(&gEmittedCount);
+    s.emittedTileCount = atomic_load(&gEmittedTileCount);
     s.waitCalls = atomic_load(&gWaitCalls);
     s.lastEmittedStatus = atomic_load(&gLastStatus);
     s.lastEmittedFrame = atomic_load(&gLastFrame);
+    s.lastTileStatus = atomic_load(&gLastTileStatus);
+    s.lastTileFlags = atomic_load(&gLastTileFlags);
+    s.lastTileFrameID = atomic_load(&gLastTileFrameID);
     return s;
 }
 
@@ -127,6 +156,14 @@ void avd_emitter_harness_set_emit_hook(void (*hook)(void *frame, OSStatus status
 {
     gEmitHook = hook;
     gEmitHookCtx = ctx;
+}
+
+void avd_emitter_harness_set_tile_emit_hook(void (*hook)(int64_t frameID, OSStatus status, VTDecodeInfoFlags flags,
+                                                         void *ctx),
+                                            void *ctx)
+{
+    gTileEmitHook = hook;
+    gTileEmitHookCtx = ctx;
 }
 
 void avd_emitter_harness_set_wait_hook(int (*hook)(uint32_t fence, void *ctx), void *ctx)

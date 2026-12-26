@@ -13,7 +13,7 @@
 #include <vector>
 
 extern "C" {
-#include "../sd_reference.h"
+#include "../../../kits/SwitchSDRef/sd_reference.h"
 }
 
 namespace {

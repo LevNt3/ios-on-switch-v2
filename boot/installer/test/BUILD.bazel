@@ -14,6 +14,7 @@ host_library(
         "//boot/installer:manifest.c",
         "//boot/installer:stream.c",
         "//boot/installer:target.c",
+            "//kits/SwitchEndian:SwitchEndian.h",
     ],
     hdrs = [
         "//boot/installer:apfs.h",
@@ -22,6 +23,7 @@ host_library(
         "//boot/installer:manifest.h",
         "//boot/installer:stream.h",
         "//boot/installer:target.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
     ],
 )
 

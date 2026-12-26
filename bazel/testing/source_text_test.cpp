@@ -89,4 +89,16 @@ TEST(CodeText, OccurrencesNameTheirFunction)
     }
 }
 
+TEST(CodeText, StripCommentsReplacesCommentsAndKeepsLiterals)
+{
+    const std::string src = "int a = 1; // drop me\nconst char *s = \"// keep\"; /* block\nline2 */ int b = 2;\n";
+    const std::string stripped = switch_ios::test::StripComments(src);
+    EXPECT_NE(stripped.find("int a = 1;"), std::string::npos);
+    EXPECT_EQ(stripped.find("drop me"), std::string::npos);
+    EXPECT_NE(stripped.find("\"// keep\""), std::string::npos);
+    EXPECT_EQ(stripped.find("block"), std::string::npos);
+    EXPECT_EQ(stripped.find("line2"), std::string::npos);
+    EXPECT_NE(stripped.find("int b = 2;"), std::string::npos);
+}
+
 }  // namespace

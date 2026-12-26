@@ -241,4 +241,32 @@ TEST(BandRates, AHugeDrawsPriceDoesNotOverflow)
     EXPECT_GT(gm20b::estimatedNs(rate, UINT64_MAX / 2, 0), uint64_t(1e15));
 }
 
+TEST(BandRates, PlanarInstancedSequenceKeepsBandingAfterLearningWfiCost)
+{
+    constexpr uint64_t kUnits = 352ull * 160 * 17;
+    constexpr uint64_t kPixelNs = 700'000, kWfiPerBandNs = 120'000;
+    const uint64_t staticNs = gm20b::workNs(gm20b::laneWork(kUnits, 200));
+    BandRate rate;
+    gm20b::learn(rate, kPixelNs + kWfiPerBandNs, kUnits, 1);
+
+    const auto armBands = [&](uint64_t budgetNs) {
+        BandDraw d;
+        d.fragmentNs = gm20b::estimatedNs(rate, kUnits, staticNs);
+        d.vertexNs = rate.nsPerBand.load();
+        d.rows = 160;
+        d.cols = 352;
+        d.unmeasured = !gm20b::measuredOnce(rate);
+        return gm20b::bandGrid(d, budgetNs, gm20b::kMaxTileBands, gm20b::kMaxTileBands).total();
+    };
+
+    const uint32_t arm4 = armBands(kPixelNs / 4);
+    EXPECT_GE(arm4, 2u);
+    gm20b::learn(rate, kPixelNs + arm4 * kWfiPerBandNs, kUnits, arm4);
+    EXPECT_TRUE(rate.separated.load());
+    EXPECT_GT(rate.nsPerBand.load(), kPixelNs / 8);
+
+    EXPECT_GE(armBands(kPixelNs / 7), 2u);
+    EXPECT_GE(armBands(kPixelNs / 14), 2u);
+}
+
 }  // namespace

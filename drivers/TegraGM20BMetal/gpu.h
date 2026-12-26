@@ -46,6 +46,7 @@
 #include "view.h"
 #include "depth_bias.h"
 #include "sampler_map.h"
+#include "made_ahead.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -74,7 +75,6 @@
 #include "stats.h"
 #include "descriptors.h"
 #include "encode_profile.h"
-#include "use_memo.h"
 #include "transfer.h"
 #include "fetch_free.h"
 #include "fetch_order.h"
@@ -86,6 +86,7 @@
 #include "arena_trim.h"
 #include "heap.h"
 #include "heap_members.h"
+#include "heap_texture_pool.h"
 #include "heap_tables.h"
 #include "variants.h"
 #include "device_open.h"
@@ -129,6 +130,9 @@
 #include "command_buffer.h"
 
 namespace gm20b {
+
+using RecycledHeapShell = RecycledHeapShellT<Texture::Chain>;
+using HeapShellPool = HeapShellPoolT<Texture::Chain>;
 
 struct FillStream;
 
@@ -232,6 +236,22 @@ public:
     // The same of a tier-0 state, placed as a tier-0 hit is (no lock, no page read), or nullptr: its record is not in tier
     // 0, takes the device lock to place, or has a storage form's twin (variantPipeline places those)
     Pipeline *variantPipelineLockFree(const PackRun &run, const std::string &name, bool caTransform);
+    // The render server's own launch-set states (PipelineQuartzCore: every form and variant record) placed as a tier-0
+    // hit places them, before Core Animation asks: its first use of one is then a hand-back, not a build on the render
+    // thread inside a frame. No lock is taken: a record that needs the device lock is left to its first use, and one
+    // asked for meanwhile is placed by whichever thread gets there. `stop` ends it between two records. How many it
+    // placed.
+    uint32_t placeServerStates(const std::atomic<bool> &stop);
+    // Until an open that works off the opening thread has ended that work, the render server's placing ahead included
+    void waitOpenWork() const;
+    // A state's pipeline where a creation found its record placed with the other transform: the render server places by
+    // the linker's mark, read off the record's key, and a creation reads the vertex function's own name and framework,
+    // which is the state's. Its launch-set records are placed again with `caTransform`. Nothing has drawn with what
+    // they replace (every creation of the state comes through here first), which is kept until the device goes: a twin
+    // may still name it.
+    Pipeline *pipelineOfTransform(const PackRun &run, uint64_t keyHash, bool caTransform);
+    // How many creations found their record placed with the other transform
+    std::atomic<uint32_t> transformMismatches{0};
     // A state the runtime made a record of (record.h), drawn from then on as the pack's are; null: its programs find no room
     // in the heap or its samplers none in the header pool (`why`)
     Pipeline *addRecord(const RuntimeRecord &r, bool caTransform, std::string &why, bool *retry = nullptr);
@@ -272,6 +292,11 @@ public:
     bool compositorClass() const
     {
         return role_ == Role::RenderServer || criticalPriority_.load(std::memory_order_relaxed);
+    }
+
+    bool anySplitPipeline() const
+    {
+        return anySplitPipeline_.load(std::memory_order_relaxed);
     }
 
     uint64_t bandBudgetNs() const
@@ -318,6 +343,12 @@ public:
     // A two-plane YCbCr surface's texture of `width` x `height` as `plan` reads its planes, its image one of the pool
     bool createYcbcrTexture(uint64_t surfaceId, void *base, uint64_t allocBytes, const void *surface,
                             const YcbcrPlan &plan, uint32_t width, uint32_t height, Texture &t);
+    // An 8-bit converted YCbCr texture backed by an RGBA8 IOSurface populated by TegraVIC.
+    bool createVicYcbcrTexture(uint64_t dstSurfaceId, void *dstBase, uint64_t dstAllocBytes, const void *dstSurface,
+                               uint32_t dstPitch, const YcbcrPlan &plan, uint32_t width, uint32_t height, Texture &t);
+    // Replaces a VIC-backed YCbCr image with a standard GPU conversion image in-place, preserving `t.tic`.
+    bool replaceYcbcrImageWithGpu(uint64_t surfaceId, void *base, uint64_t allocBytes, const void *surface,
+                                  const YcbcrPlan &plan, uint32_t width, uint32_t height, Texture &t);
     // Its planes moved into a VA window of `end` bytes past the surface's base, the pages past its import sparse
     // (sparse_window.cpp), and `sink` sparse bytes more at its end, from a page of their own; false: the kernel maps no VA
     // sparse, the import is tiled, no VA is left or a bind was refused. closeSparseWindow unbinds and releases it
@@ -335,6 +366,7 @@ public:
     Pipeline *xrPipeline(XrForm form, bool twoPlanes = false);
     // The pack's resolve state into a target of `format` (samples.h resolveState), null if the pack has none
     Pipeline *resolvePipeline(uint32_t format, uint32_t samples);
+    Pipeline *resolveSrgbRopPipeline(uint32_t format, uint32_t samples);
     // The pack's state that draws a chain level of `format` from the level above (mip.h mipState), null if the pack has none
     // Whether the pack converts a Depth16Unorm's depth to and from a Depth32Float_Stencil8's at `samples` samples
     // (turn_copy.h turnDepthState)
@@ -467,8 +499,9 @@ public:
                      uint32_t levels = 1, const ArenaAt *at = nullptr, uint32_t compressKind = 0);
     // A mipmapped 2D texture of `levels` levels: level 0 of its block-linear chain (Texture::chain), its header the chain's.
     // False: not one the driver keeps (not a render target format, extended range, no memory).
+    // `storeViews`: a kernel may store it (TextureAsk::storeViews).
     bool createMipTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t levels, Texture &t,
-                          const ArenaAt *at = nullptr, uint32_t compressKind = 0);
+                          const ArenaAt *at = nullptr, uint32_t compressKind = 0, bool storeViews = false);
     // A block-compressed 2D texture (or 2D array, `type`) of `levels` levels and `layers` layers in block-linear memory
     // of its own: NIL's image (fx::blockChainLayout), which the copy engine and the CPU (in its view of kind-0xFE
     // memory) address; a 3D one (fx::kTexThreeD) `depth` planes of blocks (fx::volumeLayout's)
@@ -502,6 +535,15 @@ public:
     // the level fetches its color or depth through it); `codes`: an sRGB chain's level read as its codes, with no sRGB conversion
     // (pack/mip.metal decodes them); a 3D texture's level as a volume; 0: none
     uint32_t levelTic(const Texture &t, uint32_t level, bool codes = false);
+    // The same header of a colour chain's level with word 0 `word0` and sRGB conversion `srgb` (m2v's view of that level
+    // alone at a kernel's slot, in the texture's format or another of its texel size: view.h): levelTic's where the
+    // words are its own, else one made on first use, kept as viewTic's and freed with t's header; 0: none
+    uint32_t levelViewTic(const Texture &t, uint32_t level, uint32_t word0, bool srgb);
+    // lock_ held, as a colour chain of `format` is made: each level's storage view's header (Chain::levelStoreTic), as
+    // many as the header pool has room for, each made of `whole`, the chain's own header as just laid out (a view
+    // differs from it in three fields: laying each out again is what a pyramid new every frame cannot afford on the
+    // thread that records). The caller notes the header writes with its own.
+    void makeStoreViews(Texture::Chain &chain, uint32_t format, const uint32_t whole[8]);
     // The header a fetch from `part` (gm20b::attachmentTarget of level `level`, slice `slice` of `t`, maybe in a format view's
     // format; or one layer of a multisampled texture, its sample grid's header) reads: levelTic's for a 2D chain's level in
     // t's format, else attachmentHeader's, made on first use and freed with t's header. Color parts use the encode view
@@ -525,12 +567,25 @@ public:
     // The memory no resource holds goes back to the kernel: empty chunks of the pool, of images and of buffers, the kept
     // dedicated ones (the kernel keeps their pages until the work submitted before has completed) and the kept surface
     // imports, which it counts
+    enum class PurgeState : uint8_t {
+        KeepCurrent = 1,
+        NonVolatile = 2,
+        Volatile = 3,
+        Empty = 4,
+    };
+
+    PurgeState setBufferPurgeable(Buffer &b, PurgeState state, bool allowImmediatePark = false);
+    PurgeState setTexturePurgeable(Texture &t, PurgeState state, bool allowImmediatePark = false);
+    bool ensureBufferResident(Buffer &b);
+    bool ensureTextureResident(Texture &t);
+
     struct Trimmed {
         size_t keptImports = 0;
         uint64_t keptImportBytes = 0;
     };
 
-    Trimmed trim();
+    Trimmed trim(bool dropKept = true);
+    void shrinkIdleRings();
     // The kept surface imports trim would give back now (debug builds' rates line)
     Trimmed keptImports();
 
@@ -559,9 +614,50 @@ public:
     }
 
     void destroyTexture(Texture &t);
+
+    // Precomputed layout and VA=0 TIC templates for a private heap texture shape (patched with ticAt on creation).
+    struct PreparedHeapTexture {
+        bool ok = false;
+        bool hasChain = false;
+        bool hasStoreViews = false;
+        bool renderable = false;
+        bool blockLinear = false;
+        bool zeta = false;
+        uint8_t bpp = 0;
+        uint8_t blockHeight = 0;
+        uint8_t type = fx::kTexTwoD;
+        uint8_t blockDepth = 0;
+        uint8_t samples = 1;
+        uint32_t width = 0, height = 0, format = 0, pitch = 0;
+        uint32_t depth = 1, layers = 1;
+        uint64_t layerBytes = 0;
+        uint64_t bytes = 0, align = 0;
+        uint32_t compressKind = 0;
+        uint64_t arenaBytes = 0, arenaAlign = 0;
+        uint32_t arenaKind = 0;
+        fx::MipChain chainLayout;
+        uint64_t chainLayoutHash = 0;
+        uint32_t chainFmt2d = 0;
+        uint32_t tic[8] = {};
+        uint32_t storeWord0 = 0;
+        uint32_t storeTic0[8] = {};
+        uint32_t storeTicLater[8] = {};
+    };
+
+    static bool prepareHeapTexture(const TextureAsk &ask, uint32_t compressKind, PreparedHeapTexture &out);
     // Private render targets on compressed memory (private_comp.h): made when compressed memory of the size is
     // ready
     bool createCompressedTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t kind, Texture &t);
+    bool createHeapCompressedTexture(const TextureAsk &ask, uint32_t kind, Texture &t);
+    bool createPreparedHeapCompressed(const PreparedHeapTexture &prepared, Texture &t, uint32_t arena = UINT32_MAX,
+                                      uint64_t usedAfter = 0, uint64_t heapLimit = 0, bool *roomExceeded = nullptr,
+                                      RecycledHeapShell *shell = nullptr, bool alreadyZeroed = false);
+    bool createPreparedHeapArena(uint32_t arena, const PreparedHeapTexture &prepared, Texture &t, uint64_t heapUsed = 0,
+                                 uint64_t heapLimit = 0, RecycledHeapShell *shell = nullptr,
+                                 bool alreadyZeroed = false);
+    bool recycleHeapTexture(Texture &t, RecycledHeapShell &out);
+    void destroyRecycledShell(RecycledHeapShell &shell);
+    void compPrearmHeap();
     // createOwnedZeta's zeta of `bytes` on compressed memory of kind `kind` where some of its size is ready, lock_ held
     bool createCompressedZeta(uint64_t bytes, uint32_t kind, Texture &t);
     bool privateCompressed(const Texture &t);
@@ -575,6 +671,9 @@ public:
     // t's want withdrawn, for a CPU copy: t stays on its plain memory for life, as one with a raw view does. The submit
     // worker's, between its submissions, where no move of t is under way
     void keepPlain(const Texture &t);
+    // Withdraws t's want under lock_ without blocking on the submit worker unless a move of t is currently in flight;
+    // returns false only when a move is in flight and the caller must wait for the submit worker.
+    bool keepPlainIfIdle(const Texture &t);
 
     // t as it is between the submit worker's moves of its memory, which write it under lock_ (a debug probe's read)
     Texture lockedCopy(const Texture &t)
@@ -760,6 +859,8 @@ public:
     // them sees the other: the commit restores what it reaches, or the purge does not happen.
     bool setArenaVolatile(uint32_t arena, bool isVolatile);  // whether its pages had gone (arena_purge.h)
     bool setArenaVolatileIfPurged(uint32_t arena);
+    PurgeState setArenaPurgeable(uint32_t arena, PurgeState state, const std::atomic<uint32_t> &committed,
+                                 bool *restoredOut = nullptr, PurgeState *currentOut = nullptr);
     bool hasBoundVolatileArena();
     void purgeArena(uint32_t arena, const std::atomic<uint32_t> &committed);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -847,6 +948,30 @@ public:
         return __atomic_load_n(fence_.load(std::memory_order_acquire), __ATOMIC_ACQUIRE);
     }
 
+    bool canCommitDirect() const
+    {
+        if (!channelReady_.load(std::memory_order_acquire) || contextless_.load(std::memory_order_relaxed) ||
+            k_.lost(channel_.load(std::memory_order_acquire)))
+            return false;
+        const volatile uint32_t *fence = fence_.load(std::memory_order_acquire);
+        return fence == &kNoFence || uint32_t(lastSubmitted() - __atomic_load_n(fence, __ATOMIC_ACQUIRE)) < 8u;
+    }
+
+    bool directRingsReady() const
+    {
+        return ringHasDirectRoom(push_, 64 << 10) && ringHasDirectRoom(upload_, 32 << 10);
+    }
+
+    void setNonBlockingEncode(bool on)
+    {
+        nonBlockingEncode_ = on;
+    }
+
+    bool wouldBlock() const
+    {
+        return wouldBlock_;
+    }
+
     // 0 before the channel is made (it may be made on another thread: a client's first mipmapped texture)
     uint32_t submitted() const
     {
@@ -882,6 +1007,8 @@ public:
 
     // A completed command buffer's GPU time from its stamps; false when its slot holds a later one's
     bool gpuNanoseconds(uint32_t stamp, uint64_t &ns) const;
+    bool gpuStampUnits(uint32_t stamp, StampUnits &units) const;
+    bool gpuStampRange(uint32_t stamp, uint64_t generation, StampRange &range);
 #if SWITCH_METAL_DIAGNOSTICS
     // The PTIMER value its submission started at, while its slot still holds its stamps
     bool gpuStartUnits(uint32_t stamp, uint64_t &units) const;
@@ -909,7 +1036,8 @@ public:
     void committedDrawTimes(CommandBuffer &cb, uint32_t seqno);
     void reportDrawTimes();
     DrawTimesTaken drawTimesTaken();
-
+#endif
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     int kernelDebugCall(uint32_t method, const void *in, size_t inSize, void *out, size_t outSize)
     {
         return k_.debugCall(method, in, inSize, out, outSize);
@@ -1306,7 +1434,7 @@ public:
     // form (4); a blended storage form's barrier twin (5 a barrier a triangle, 6 one a draw: fetch_rungs.h); 0: the
     // rules decide (fetch_free.h fetchFreeTaken)
     std::atomic<uint8_t> probeFetchRung{0};
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     // HW Test's wait for the compression thread (TegraGM20BMetalProbe.mm switchMetalProbeCompressionSettled:): `settled` runs once
     // nothing asked of compThread_ is left, each compressed memory and each ZBC entry made or refused, on that thread with
     // lock_ dropped; at once, on the caller's thread, when none is asked
@@ -1409,6 +1537,9 @@ private:
         bool hostTouched = false;
         ChunkPark park = ChunkPark::Live;
         uint64_t parkedVa = 0;
+        uint64_t volatileUsed = 0;
+        uint64_t purgeEpoch = 0;
+        bool volatileParked = false;
     };
 
     struct ParkCandidate {
@@ -1417,11 +1548,16 @@ private:
         uint32_t index = 0;
         Bo bo;
         uint64_t bytes = 0;
+        uint64_t used = 0;
         uint64_t pitchVa = 0;
         uint64_t mapped = 0;
         bool dedicated = false;
+        bool hostTouched = false;
+        bool volatileLive = false;
         bool parked = false;
     };
+
+    class DeferredFrees;
 
     static bool chunkSlotOccupied(const Chunk &ch)
     {
@@ -1429,12 +1565,19 @@ private:
     }
 
     std::vector<Chunk> &chunkVec(ChunkVec vec, uint32_t zetaIndex = 0);
+    static uint32_t chunkPteKind(ChunkVec vec, uint32_t zetaIndex);
+    static uint32_t chunkSetAccess(ChunkVec vec);
     bool hasTransientChunksLocked() const;
     void collectParkableChunksLocked(std::vector<ParkCandidate> &out);
     void finishParkChunks(std::vector<ParkCandidate> &candidates);
     bool tryUnparkChunk(std::unique_lock<gm20b::Mutex> &l, ChunkVec vec, uint32_t zetaIndex, uint64_t bytes,
                         bool dedicated, uint64_t align, uint32_t setAccess, uint32_t &index, bool &resident,
                         uint64_t maxBytes = 0);
+    bool unparkVolatileChunkLocked(std::unique_lock<gm20b::Mutex> &l, ChunkVec vec, uint32_t zetaIndex, uint32_t index);
+    PurgeState setSpanPurgeable(ChunkVec vec, uint32_t zetaIndex, const Span &span, bool &volatileState, bool &purged,
+                                uint64_t &volatileEpoch, PurgeState state, bool allowImmediatePark);
+    bool releaseVolatileSpanLocked(std::unique_lock<gm20b::Mutex> &l, ChunkVec vec, uint32_t zetaIndex, Span &span,
+                                   bool &volatileState, DeferredFrees &deferred);
     void releaseParkedChunksOnClose();
 
     // A role's memory steps: the shared pool chunk (a span over half of one gets its own), a chunk of block-linear images, a
@@ -1536,6 +1679,21 @@ private:
     uint64_t tablesInvalidated_ = 0;
     std::atomic<uint64_t> ticWritten_{1}, tscWritten_{1};
     uint64_t ticInvalidated_ = 0, tscInvalidated_ = 0;
+    uint64_t ticL2Invalidated_ = 0, tscL2Invalidated_ = 0, segmentsL2Invalidated_ = 0, setHostWriteInvalidated_ = 0;
+#if !SWITCH_METAL_DIAGNOSTICS
+    struct ReleaseTiming {
+        BandRate *rate = nullptr;
+        uint64_t units = 0;
+        uint32_t bands = 0;
+        uint32_t seq = 0;
+        uint32_t stamp = 0;
+        uint64_t submitNs = 0;
+        uint64_t otherKnownNs = 0;
+    };
+
+    ReleaseTiming releasePending_;
+    uint64_t releaseLastCheckNs_ = 0;
+#endif
 
     void noteTicWrite()
     {
@@ -1546,6 +1704,7 @@ private:
     {
         tscWritten_.fetch_add(1, std::memory_order_release);
     }
+
     HeapHolds heapHolds_ = nullptr;
     bool heapMemory();
     const HeapSet *heapSet(const HeapLayout &layout);
@@ -1583,12 +1742,30 @@ private:
     std::deque<StoreRegion> storeRegions_;
     uint64_t heapStoresAt_ = 0;
     SlotLookup slotLookup_;
+    uint64_t slotLookupGen_ = 0;
+    uint32_t slotLookupOps_ = 0;
     std::vector<Bo> inPlaceImports_;  // the pages programs run from in place, held as long as the device
     Ring push_, upload_;
     // rings replaced by larger ones, freed once the GPU passed the seqno
     std::vector<OutgrownRing> grownOut_;
     bool overflowing_ = false;  // the open command buffer outgrew a ring with no memory for a larger one
+    bool nonBlockingEncode_ = false;
+    bool wouldBlock_ = false;
     std::deque<std::vector<uint8_t>> overflow_;  // where it is written then (never submitted)
+
+    bool ringHasDirectRoom(const Ring &r, uint64_t bytes) const
+    {
+        if (!r.bo.bytes || bytes > r.bo.bytes)
+            return false;
+        uint64_t at = (r.head + 255u) & ~uint64_t(255u);
+        if (at + bytes > r.bo.bytes)
+            at = 0;
+        for (const Ring::Span &s : r.inflight)
+            if (s.submitted && !done(s.seqno) && s.begin < at + bytes && at < s.end)
+                return false;
+        return true;
+    }
+
     // Written by openChannel (under channelLock_) and reopen (submit thread); read unlocked by waitFence, promise,
     // eventWord, channelCurrent and captureCpuCompletion on other threads.
     std::atomic<uint32_t> channel_{0};
@@ -1637,6 +1814,9 @@ private:
     gm20b::UnfairMutex channelLock_;
     std::atomic<bool> channelReady_{false};
     ChannelGenerations generations_;
+    const volatile TegraGM20BAbiClockAnchors *clockAnchorTable();
+    std::once_flag clockAnchorsOnce_;
+    const volatile TegraGM20BAbiClockAnchors *clockAnchors_ = nullptr;
     // channelLock_'s until the first channel is made (ensureChannel), then the submit thread's (reopen), as contextless_
     ChannelRefusal channelRefusal_;
     std::string channelError_;
@@ -1691,6 +1871,7 @@ private:
     Tier0PipelineSlots tier0Pipelines_;
     // the pack's, by record index, each made at its first lookup (a process uses a few of the pack's thousands); owned
     // individually so placeRecord builds off a private Pipeline while lock_ may drop, and pointers stay valid
+    mutable gm20b::UnfairMutex pipelineLock_;
     std::unordered_map<uint32_t, std::unique_ptr<Pipeline>> pipelines_;
     // each own state's (ownPipeline) once a lookup placed it: any recording thread may place it first, the others read
     // it without lock_ after
@@ -1709,7 +1890,8 @@ private:
     std::vector<Bo> slmOutgrown_;
     // Off-lock placement state under lock_: deduplicates concurrent grain imports and serializes heap/SLM growth.
     std::set<std::pair<const uint8_t *, uint64_t>> importingGrains_;
-    bool heapGrowing_ = false, slmGrowing_ = false;
+    std::set<uint32_t> pitchVaCreating_;
+    bool heapGrowing_ = false, slmGrowing_ = false, heapMemoryGrowing_ = false;
     uint32_t heapWaiters_ = 0;
     gm20b::CondVar heapReady_;
     // the per-warp size the channel was last given (commit; 0 on a new channel): the submitting thread's
@@ -1727,10 +1909,27 @@ private:
     uint64_t programSlm(const PlacedProgram &p) const;
     std::atomic<bool> packWindowReady_{true}, packInitDone_{true};
     bool packWindowOk_ = true;
+    bool deferPackCpuWire_ = false;
     mutable gm20b::CondVar packWindowCv_;
 
     void waitPackWindow() const;
     void runAsyncPackWindow();
+    // The render server's placeServerStates on a utility thread once its pack window is in; the destructor stops it
+    void startServerStates();
+    Pipeline *placeTier0LockFree(uint32_t recIndex, bool caTransform);
+    Pipeline *placeTier0Again(uint32_t recIndex, bool caTransform);
+    std::vector<std::unique_ptr<Pipeline>> replacedTier0_;  // pipelineLock_
+    std::atomic<bool> serverStatesStop_{false}, serverStatesDone_{true};
+
+    // serverStatesDone_ goes false before packInitDone_ goes true, so the two never read true between them
+    bool openWorkEnded() const
+    {
+        return packInitDone_.load(std::memory_order_acquire) && serverStatesDone_.load(std::memory_order_acquire);
+    }
+
+    // The last thing a piece of the open's work does. It wakes the destructor while it holds lock_: woken after, the
+    // destructor could read both flags set and free the device before the wake had run.
+    void endOpenWork(std::atomic<bool> &done);
 
     void ensurePackWindow() const
     {
@@ -1742,6 +1941,7 @@ private:
     bool finishPackWindow(std::string &err);
     void warmRenderServer();
     bool initPackWindow(std::string &err);
+    void wirePackCpuRanges();
     bool place(uint32_t prog, uint32_t &program, uint64_t &data);
     bool heapGrow(uint64_t end);
     const HeapPart *heapPartAt(uint64_t at) const;
@@ -1876,8 +2076,10 @@ private:
     uint32_t alphaHeld_ = ~0u;       // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
     uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
+    bool dsDefaultOff_ = false;
     uint32_t clampRange_[2] = {};
-    DepthStencilRegs ds_;            // and its depth/stencil registers
+    DepthStencilRegs ds_;  // and its depth/stencil registers
+    RasterHeld rasterHeld_;
     uint32_t tiledCacheSize_ = kTiledCacheDefaultSize;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, Import *> surfaces_;
     // The surfaces being imported with lock_ released (importSurface), each owned by its importing thread until it is
@@ -1887,13 +2089,21 @@ private:
     // Surface imports no texture holds, kept for the surface's next texture: Core Animation makes a texture over its
     // pooled surface every frame after it drops the last, and an import made again is bound, untiled, cleaned and laid
     // out again (boot 21: 3.4-4 ms of each app-close frame). Oldest first, at most kKeptImports and kKeptImportBytes;
-    // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) until then.
-    static constexpr size_t kKeptImports = 32;
+    // trim (idle, memory pressure) gives them all back. Each holds its surface (Import::owner) and wires its pages, so
+    // a client never keeps a surface no one else holds: Metal holds a surface only while a resource over it lives, and
+    // its pages stay charged to its creator's footprint while we hold them (wired pages count as non-volatile even when
+    // the surface is volatile). keepImport looks at kKeptSweep of the kept ones for such a surface each time.
+    static constexpr size_t kKeptImports = 256;
     static constexpr uint64_t kKeptImportBytes = 64ull << 20;
+    static constexpr size_t kClientKeptImports = 16;
+    static constexpr uint64_t kClientKeptImportBytes = 16ull << 20;
+    static constexpr size_t kKeptSweep = 4;
     std::vector<Import *> keptImports_;
     uint64_t keptImportBytes_ = 0;
+    size_t keptSweep_ = 0;
     std::vector<std::unique_ptr<NativeSurface>> nativeSurfaces_;
     uint64_t nativeGeneration_ = 0;
+    template <bool Writable> const Texture *nativeAccess(const Texture &source, NativeSurface *&owner, int &error);
     const Texture *nativeRead(const Texture &source, NativeSurface *&owner, int &error);
     const Texture *nativeWrite(const Texture &source, NativeSurface *&owner, int &error);
     // What teardown, trim, purge or creation rollback detaches under lock_ and frees synchronously once lock_ is let go
@@ -1995,7 +2205,8 @@ private:
     // separate VOL=1 WC chunks for streaming shared buffers so shared textures in wcChunks_ stay L2-cached
     std::vector<Chunk> volatileWcChunks_;
 
-    // lock_ (scrub.h)
+    // scrubLock_ (leaf lock, ordered after lock_)
+    gm20b::UnfairMutex scrubLock_;
     std::vector<Scrub> scrubWanted_, scrubbing_;
     // begin()'s, a successful commit()'s (with its closing job, whose end flushes the zeros) and abandon()'s, on the
     // submitting thread: the spans a command buffer fills at its front
@@ -2004,7 +2215,7 @@ private:
     void scrubsReturned(CommandBuffer &cb);
     std::atomic<bool> scrubDue_{false};
     // lock_ held. Null `deferred`: an emptied chunk is kept (the allocation that asked will use it)
-    void retireScrubs(DeferredFrees *deferred);
+    bool retireScrubs(DeferredFrees *deferred);
     void scrubbedFree(const Scrub &s, DeferredFrees *deferred);
     bool wcPoolAlloc(std::unique_lock<gm20b::Mutex> &l, std::vector<Chunk> &pool, uint64_t bytes, bool gpuVolatile,
                      Span &s, bool *dirty = nullptr);
@@ -2044,6 +2255,7 @@ private:
         bool busy = false;  // an off-lock purge, trim or restore is in flight on this slot (lock_)
         bool kernelBo = false;
         bool boParked = false;
+        bool emptied = false;
 
         // its BO bound again under another PTE kind (createArena's comment)
         struct View {
@@ -2059,11 +2271,16 @@ private:
     };
 
     std::vector<Arena> arenas_;
+    std::vector<ArenaStorage *> arenaStoragePool_;  // lock_ held
     uint64_t nextArenaId_ = 0;
     // Encode-thread-only tracking of multi-kind arenas (empty unless an arena has overlapping different-kind placements).
     uint64_t l2InvalidatedBeforeCb_ = 0;
     std::map<uint64_t, KindRanges> arenaKindUses_;
     std::map<uint64_t, uint64_t> arenaCrossSeen_;
+    std::atomic<uint64_t> nextTextureDirtyId_{1};
+    std::unordered_map<uint64_t, uint64_t> textureCpuSeen_;
+    std::vector<uint64_t> retiredTextureDirtyIds_;
+    std::atomic<bool> retiredTextureDirtyPending_{false};
 
     uint64_t arenaCrossSeen(uint64_t arenaId) const
     {
@@ -2071,11 +2288,18 @@ private:
         return it == arenaCrossSeen_.end() ? 0 : it->second;
     }
 
+    enum class ArenaRestoreOutcome : uint8_t {
+        Failed,
+        AlreadyLive,
+        UnparkedResident,
+        ReclaimedOrFresh,
+    };
+
     gm20b::CondVar arenaReady_;
     std::atomic<uint32_t> purgedArenas_{0};
     void waitArena(std::unique_lock<gm20b::Mutex> &l, uint32_t index);
-    bool restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index);
-    bool restoreKernelArenaOffLock(bool wasParked, Bo &oldBo, uint8_t *cpu, uint64_t va, uint64_t bufferVa,
+    bool restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, ArenaRestoreOutcome *outcome = nullptr);
+    bool restoreKernelArenaOffLock(bool wasParked, bool wc, Bo &oldBo, uint8_t *cpu, uint64_t va, uint64_t bufferVa,
                                    uint64_t bytes, uint32_t kind, const std::vector<Arena::View> &views, Bo &outBo,
                                    bool &unparkResident, bool &unparkReclaimed, bool &unparkMismatch);
     bool bindArenaOffLock(Arena &a);
@@ -2084,13 +2308,14 @@ private:
     // lock_ held through `l` (released across kernel imports/binds): the holes a placement of [offset, offset + bytes)
     // reaches bound again; false: no memory for them
     bool backPlacement(std::unique_lock<gm20b::Mutex> &l, uint32_t index, uint64_t offset, uint64_t bytes);
-    bool purgeKernelArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index);
+    bool purgeKernelArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, bool explicitEmpty = false);
     bool purgeLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, const std::atomic<uint32_t> &committed,
-                     bool *parkBusy = nullptr);
+                     bool *parkBusy = nullptr, bool explicitEmpty = false);
     void freeArena(Arena &a, DeferredFrees &deferred);                                    // lock_ held
     void arenaFree(std::unique_lock<gm20b::Mutex> &l, Span &s, DeferredFrees &deferred);  // lock_ held
     const ArenaStorage *arenaStorage(const Arena &arena, uint32_t index, uint64_t offset, uint64_t bytes, uint64_t va,
-                                     uint32_t kind) const;
+                                     uint32_t kind);
+    void recycleArenaStorage(const ArenaStorage *storage);  // lock_ held
     // lock_ held through `l` (released across kernel VA/alias calls): the arena's mapping of `kind`; 0: none
     uint64_t arenaView(std::unique_lock<gm20b::Mutex> &l, uint32_t index, uint32_t kind);
     // The layout every create* but createTexture's own memory gives its kind of texture: t's shape, rows and kind fields
@@ -2119,6 +2344,7 @@ private:
     struct TiledWant {
         std::vector<Chunk> *chunks;
         uint32_t kind;
+        ReleaseEpoch::Stamp asked;
     };
 
     std::vector<TiledWant> tiledWanted_;
@@ -2223,6 +2449,7 @@ private:
 
     std::array<BackingAsk, 16> asks_{};
     uint32_t nextAsk_ = 0;
+    std::atomic<uint32_t> lastHitAsk_{0};
     // moved, lock_ held, by everything that changes what backing() answers: memory made, a backing retired, a trim
     std::atomic<uint64_t> backingEpoch_{1};
 
@@ -2243,10 +2470,16 @@ private:
     std::thread grower_;
     uint32_t clientStalls_ = 0;
     bool newChunk(uint64_t size, bool dedicated, std::unique_lock<gm20b::Mutex> &l, uint32_t &index);
+    bool finishOffLockAlloc(std::unique_lock<gm20b::Mutex> &l, bool made, Bo &bo);
+    static uint32_t takeChunkSlot(std::vector<Chunk> &chunks);
+    void finishPreparedHeapTexture(const PreparedHeapTexture &p, Texture &t, uint32_t tic, Texture::Chain *chain,
+                                   bool reuseChain, RecycledHeapShell *shell, bool reuseTic);
     void growLoop();
+    void giveBackGrown(std::vector<Chunk> &chunks, uint32_t index, bool shared, std::unique_lock<gm20b::Mutex> &l);
     void startGrower();
     void clientStalled();
     uint64_t growChunk(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const;
+    uint64_t growWatermark(const std::vector<Chunk> &chunks, uint64_t cap, uint64_t align) const;
     bool growAheadRoom(uint64_t chunk);
     static bool readFootprint(uint64_t &footprint, uint64_t &available);
     // Written by the submitting thread alone (the submit worker, which runs every move too), each a load and a store; a
@@ -2254,6 +2487,15 @@ private:
     std::atomic<uint64_t> commitCount_{0};
     uint64_t begun_ = 0;                    // CommandBuffer::serial's source: Device::begin's, on the submit worker
     std::atomic<uint64_t> closedCount_{0};  // command buffers committed or abandoned
+    bool cbOpen_ = false;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    // closedCount_ when cb_ was begun, kNotOpen while none is: a release frees a backing once closedCount_ passes the
+    // stamp an open command buffer put on it (comp.h backingIdle), so only that command buffer's own close may move it
+    static constexpr uint64_t kNotOpen = UINT64_MAX;
+    uint64_t closedAtBegin_ = kNotOpen;
+    void rawOpened();
+    void rawClosing();
+#endif
 
     // A pass's backing texture (Device::backing) is its Backing's first member
     static Backing &backingOf(Texture &t)
@@ -2310,7 +2552,19 @@ private:
     std::array<Killed, 4> killedKept_{};
     uint32_t killedNext_ = 0;
     mutable std::atomic<uint32_t> killedError_{0};
-    uint8_t *alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va);
+
+    uint8_t *alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
+    {
+        const uint64_t at = (r.head + align - 1) & ~uint64_t(align - 1);
+        if (__builtin_expect(!overflowing_ && bytes && at + bytes <= r.clear && at >= r.head, 1)) {
+            r.head = at + bytes;
+            va = r.bo.va + at;
+            return r.bo.cpu + at;
+        }
+        return allocSlow(r, bytes, align, va);
+    }
+
+    uint8_t *allocSlow(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va);
     void retire(Ring &r, uint32_t seqno);
     bool ownWords(const Ring &r, uint64_t at, uint64_t bytes) const;
     bool outgrow(Ring &r, uint32_t bytes, uint64_t &at);
@@ -2337,10 +2591,12 @@ private:
                           const LayoutAsk *ask = nullptr);
     Import *makeImport(uint64_t id, void *base, uint64_t bytes, const void *owner, const LayoutAsk *ask);
     // lock_ held: a texture's hold on its import goes. A surface's import no texture holds is kept (keepImport)
-    void release(Import *i, DeferredFrees &deferred);
+    void release(Import *i, DeferredFrees &deferred, bool dropVolatile = false);
     void keepImport(Import *i, DeferredFrees &deferred);
     void dropImport(Import *i, DeferredFrees &deferred, bool wasKept = false);
     Trimmed dropKeptImports(DeferredFrees &deferred);
+    size_t dropOrphanedKept(DeferredFrees &deferred, size_t most);
+    static bool surfaceVolatile(const Import *i);
     // lock_ held (alias.cpp): a hold on a span's lease, made at its first alias; the last drop frees what the lease holds
     Lease *leaseSpan(Lease *&lease, const Span &span, Memory from);
     void dropLocked(std::unique_lock<gm20b::Mutex> &l, Lease *lease, DeferredFrees &deferred);
@@ -2367,11 +2623,30 @@ private:
     // changed since (backingEpoch_); nullptr: ask backing() under lock_. The encoding thread's alone.
     Texture *lastBacking(const Texture &memoryless, uint32_t tag = 0, bool blockLinear = false, bool compression = true,
                          bool copied = false);
-    void trimBackings(DeferredFrees &deferred);
+    // `releasing`: a client's release (memory pressure, the background, going clean) gives back every backing no open
+    // command buffer holds and the GPU finished with, every ready compressed buffer and every idle compressed chunk,
+    // whatever their age; the spare chunks are trim's to park
+    void trimBackings(DeferredFrees &deferred, bool releasing = false);
 
     // Compressed backings (comp.cpp), lock_ held: the compressible kind a backing of this shape takes (0: none or
     // compression off); a backing on compressed memory made off this thread, or nullptr after asking compThread_ for some
     CompQueue comp_;
+    CompPool compPool_;
+
+    uint64_t compChunkBytes() const
+    {
+        return role_ == Role::RenderServer ? (4ull << 20) : (2ull << 20);
+    }
+
+    uint64_t compChunkMaxAlloc() const
+    {
+        return role_ == Role::RenderServer ? (4ull << 20) : (1ull << 20);
+    }
+
+    void compAskChunk(uint32_t kind, uint64_t bytes);
+    void compWarmRenderServer();
+    bool compAvailableLocked(uint64_t bytes, uint32_t kind, uint64_t align = kCompTileAlign) const;
+    void compReturnUnused(const PrivateComp &comp);
     // made off the render thread on a thread of its own, started at the first ask: the kernel zeroes the pages a free left
     // dirty and clears the comptags at the bind, which takes milliseconds for a full-screen target, and no other thread (the
     // pool's grower included, which a render thread may wait for) waits behind it
@@ -2403,11 +2678,14 @@ private:
     void compPrearm(const Texture &m);
     // compThread_ started where it is not: it trims what an idle process holds when it turns stale (compDeadline)
     void compStart();
+    void compRearmIdle(uint64_t dueNs);
+    void compLookNow();
     bool compRearm_ = false;  // shared plain memory was made: compThread_ takes its deadline (lock_)
+    CompIdleSleep compIdle_;  // (lock_)
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t reclaimAhead_ = 0;  // lock_: how far ahead of the clock the next trimBackings judges (reclaimIdleNow)
 #endif
-#if SWITCH_METAL_DIAGNOSTICS
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     std::vector<std::function<void()>> compSettled_;  // lock_
     bool compUnsettled();                             // lock_
     void compSettledRun(std::unique_lock<gm20b::Mutex> &l);
@@ -2427,17 +2705,16 @@ private:
     // (compressedFromPlain), lock_ held
     void noteView(const Texture &of, Texture &view);
     void forgetView(const Texture &view);  // lock_ held
-    // private textures on compressed memory and their memory (private_comp.h), lock_
-    std::unordered_map<const Texture *, PrivateComp> privateComp_;
     // Compressed memory of `kind` holding `bytes`, taken from what comp_ made; false (and asked for) where none is
     // ready or a debug probe holds private textures plain, lock_ held
-    bool takeCompressed(uint64_t bytes, uint32_t kind, Bo &bo);
-    // `t` laid out as `ask` on memory `bo` of kind ask.compressKind (createLaidOut), recorded as a private compressed
+    bool takeCompressed(uint64_t bytes, uint32_t kind, PrivateComp &out, uint64_t align = kCompPoolDefaultAlign,
+                        bool preferPool = false);
+    // `t` laid out as `ask` on memory `comp` of kind ask.compressKind (createLaidOut), recorded as a private compressed
     // texture, lock_ held
-    void noteCompressed(const TextureAsk &ask, const Bo &bo, uint64_t bytes, Texture &t);
+    void noteCompressed(const TextureAsk &ask, const PrivateComp &comp, uint64_t bytes, Texture &t);
     // written under lock_, read without it by the counters
     std::atomic<uint64_t> privateMade_{0};
-    void releasePrivateCompressed(const Texture &t, DeferredFrees &deferred);  // lock_ held
+    void releasePrivateCompressed(Texture &t, DeferredFrees &deferred);  // lock_ held
     // A closed private texture's compressed memory, lock_ held: kept made for the next of its kind where that holds
     // back no ask refused for a shortage, else given back
     void compRelease(PrivateComp comp, DeferredFrees &deferred);
@@ -2447,6 +2724,7 @@ private:
         uint32_t kind = 0;
         uint64_t bytes = 0;            // its block-linear image's
         void *owner = nullptr;         // wantCompressed's
+        bool moving = false;           // compressedFromPlain is in flight for this texture
         std::vector<Texture *> views;  // raw views of its plain memory (createView, createPartView)
     };
 
@@ -2496,7 +2774,20 @@ private:
     bool zbcHeld(const TegraGM20BAbiZbc &e);
     // compThread_ asks the kernel for the ZBC entries wanted, `l` dropped around each call
     void zbcMake(std::unique_lock<gm20b::Mutex> &l);
+    // The chunks' releases (trim), and the one the shared chunk being grown was asked for after (lock_). Last, so no
+    // member the frame path reads moves.
+    ReleaseEpoch chunkReleases_;
+    ReleaseEpoch::Stamp growAsked_ = 0;
+    std::atomic<bool> anySplitPipeline_{false};
 };
+
+inline void CommandBuffer::segment(uint32_t *from, uint32_t *to)
+{
+    if (to == from)
+        return;
+    const uint64_t va = dev_->push_.bo.va + (reinterpret_cast<uint8_t *>(from) - dev_->push_.bo.cpu);
+    segments_.append({va, uint32_t(to - from), 0});
+}
 
 // NV topology for an MTLPrimitiveType (point, line, lineStrip, triangle, triangleStrip)
 uint32_t nvTopology(uint32_t mtlPrimitive);

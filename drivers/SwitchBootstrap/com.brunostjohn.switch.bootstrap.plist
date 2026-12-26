@@ -10,6 +10,8 @@
     </array>
     <key>UserName</key>
     <string>root</string>
+    <key>ProcessType</key>
+    <string>Standard</string>
     <key>RunAtLoad</key>
     <true/>
     <key>EnablePressuredExit</key>

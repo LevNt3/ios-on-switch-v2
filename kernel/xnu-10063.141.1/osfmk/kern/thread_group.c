@@ -38,6 +38,9 @@
 #include <kern/queue.h>
 #include <kern/locks.h>
 #include <kern/thread_group.h>
+#include <os/log.h>
+#include <switch/sfi_overlay.h>
+#include <switch/ui_critical_tg.h>
 #include <kern/sched_clutch.h>
 
 #if CONFIG_THREAD_GROUPS
@@ -52,6 +55,9 @@ struct thread_group {
 		uint32_t                tg_flags;
 		cluster_type_t          tg_recommendation;
 	};
+	/* Switch: the shell's or the render server's group. THREAD_GROUP_FLAGS_CRITICAL cannot be relied on to say so: a
+	 * group an app-type task's spawn tagged Application first can never take it. Set once, under the flags lock. */
+	bool                    tg_switch_ui;
 	/* We make the mpsc destroy chain link a separate field here because while
 	 * refs = 0 and the thread group is enqueued on the daemon queue, CLPC
 	 * (which does not hold an explicit ref) is still under the assumption that
@@ -333,8 +339,91 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
 		    *(uint32_t*)(void*)&tg->tg_name[sizeof(uint32_t) * 2]
 		    );
 #endif /* defined(__LP64__) */
+		if (switch_ui_critical_tg_name(name)) {
+			thread_group_mark_ui_critical(tg);
+		}
 	}
 	thread_group_release(tg);
+}
+
+bool
+thread_group_is_switch_ui(struct thread_group *tg)
+{
+	return tg != NULL && os_atomic_load(&tg->tg_switch_ui, relaxed);
+}
+
+void
+thread_group_mark_ui_critical(struct thread_group *tg)
+{
+	if (tg == NULL || tg == tg_system) {
+		return;
+	}
+	thread_group_flags_update_lock();
+	os_atomic_store(&tg->tg_switch_ui, true, relaxed);
+	uint32_t add = switch_ui_critical_promote_flags(tg->tg_flags,
+	    THREAD_GROUP_EXCLUSIVE_FLAGS_MASK, THREAD_GROUP_FLAGS_DEFAULT,
+	    THREAD_GROUP_FLAGS_CRITICAL, THREAD_GROUP_FLAGS_STRICT_TIMERS);
+	if ((tg->tg_flags & add) != add) {
+		__kdebug_only uint64_t old_flags = tg->tg_flags;
+		tg->tg_flags |= add;
+		assert(thread_group_valid_flags(tg->tg_flags));
+		machine_thread_group_flags_update(tg, tg->tg_flags);
+		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
+		    tg->tg_id, tg->tg_flags, old_flags);
+	}
+	thread_group_flags_update_unlock();
+}
+
+/*
+ * sfi_thread_classify, with the thread locked, while a wait window is open (<switch/sfi_overlay.h>): `shell` when the
+ * thread's own task is in the shell's or the render server's group, which is its whole coalition; `adopted` when the thread runs on another group
+ * that is one of those two or a focal coalition's, where the voucher of a request from such a task puts the thread
+ * serving it: Apple's own mark for work done on a task's behalf. A thread's group changes under its lock and a group
+ * outlives the threads on it.
+ */
+void
+switch_thread_group_waited(thread_t thread, bool *shell, bool *adopted)
+{
+	struct thread_group *home = thread_group_get_home_group(thread);
+	struct thread_group *tg = thread->thread_group;
+
+	*shell = home != NULL && os_atomic_load(&home->tg_switch_ui, relaxed);
+	*adopted = tg != NULL && switch_sfi_group_adopted(tg == home, os_atomic_load(&tg->tg_switch_ui, relaxed),
+	    (tg->tg_flags & THREAD_GROUP_FLAGS_UI_APP) != 0);
+}
+
+/*
+ * exec_activate_image, on every successful exec, with the path exec was handed. A shell or render server recognised
+ * by its name and not by its system path says so, once per boot each, with that path: it is how a build whose real
+ * string differs from SWITCH_UI_SHELL_PATH or SWITCH_UI_RENDER_SERVER_PATH tells us what to put there.
+ */
+void
+switch_ui_exec_note(const char *path)
+{
+	static uint32_t noted;
+	bool by_name = false;
+	const enum switch_ui_exec kind = switch_ui_exec_kind(path, &by_name);
+
+	if (!by_name) {
+		return;
+	}
+	if (switch_ui_exec_first_by_name(os_atomic_or_orig(&noted, SWITCH_UI_EXEC_BIT(kind), relaxed), kind)) {
+		os_log_error(OS_LOG_DEFAULT, "SwitchUICritical: %{public}s recognised by its name, not by its system path: "
+		    "exec path %{public}s", kind == SWITCH_UI_EXEC_SHELL ? "SpringBoard" : "backboardd", path);
+	}
+}
+
+void
+switch_task_mark_ui_critical(task_t task)
+{
+	if (task == TASK_NULL) {
+		return;
+	}
+	struct thread_group *tg = task_coalition_get_thread_group(task);
+	if (tg != NULL && thread_group_retain_try(tg)) {
+		thread_group_mark_ui_critical(tg);
+		thread_group_release(tg);
+	}
 }
 
 void
@@ -870,6 +959,58 @@ thread_resolve_and_enforce_thread_group_hierarchy_if_needed(thread_t t)
 	}
 }
 #endif
+
+void
+switch_task_isolate_thread_group(task_t task, const char *name)
+{
+	if (task == TASK_NULL || name == NULL) {
+		return;
+	}
+	struct thread_group *existing = os_atomic_load(&task->switch_thread_group, acquire);
+	if (existing != NULL) {
+		thread_group_set_name(existing, name);
+		return;
+	}
+	struct thread_group *tg = thread_group_create_and_retain(
+		THREAD_GROUP_FLAGS_DEFAULT | THREAD_GROUP_FLAGS_STRICT_TIMERS);
+	thread_group_set_name(tg, name);
+
+	task_lock(task);
+	if (task->switch_thread_group != NULL) {
+		task_unlock(task);
+		thread_group_release(tg);
+		return;
+	}
+	os_atomic_store(&task->switch_thread_group, tg, release);
+
+	thread_t thread;
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		spl_t s = splsched();
+		thread_lock(thread);
+		struct thread_group *old_tg = thread->thread_group;
+		struct thread_group *resolved_tg = NULL;
+		if (thread_compute_resolved_thread_group(thread, &resolved_tg)) {
+			if ((thread->state & (TH_RUN | TH_IDLE)) != TH_RUN) {
+				thread->thread_group = resolved_tg;
+				thread_mark_thread_group_hierarchy_resolved(thread);
+			} else if (thread == current_thread()) {
+				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, true);
+			} else if (thread_run_queue_remove(thread)) {
+				thread_set_resolved_thread_group(thread, old_tg, resolved_tg, false);
+				thread_run_queue_reinsert(thread, SCHED_TAILQ);
+			} else {
+#if CONFIG_PREADOPT_TG
+				thread_set_reevaluate_tg_hierarchy_locked(thread);
+#else
+				thread->thread_group = resolved_tg;
+#endif
+			}
+		}
+		thread_unlock(thread);
+		splx(s);
+	}
+	task_unlock(task);
+}
 
 #if CONFIG_PREADOPT_TG
 /*

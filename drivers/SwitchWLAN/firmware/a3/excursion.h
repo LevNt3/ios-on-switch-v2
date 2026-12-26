@@ -37,8 +37,12 @@ struct switch_a3_excursion_result {
 #endif
     union {
         struct switch_a3_owner owner;
-        struct { uint32_t session, clock_epoch, generation; };
+
+        struct {
+            uint32_t session, clock_epoch, generation;
+        };
     };
+
     uint32_t reason, channel_result;
     int32_t native_status;
 };

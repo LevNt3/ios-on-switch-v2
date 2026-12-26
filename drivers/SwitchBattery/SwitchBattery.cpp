@@ -1,49 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Nintendo Switch (OLED, T210B01) battery for iPadOS: MAX17050 fuel gauge (0x36) and BQ24193 charger (0x6B) on I2C1,
 // published as an IOPMPowerSource, and the charger's settings (SwitchChargePolicy.h has every limit and its source).
-// Re-read when one of them interrupts (the charger's and gauge's TegraGPIO pins, see kAlerts) or the BM92T36 USB-PD
-// controller changes something (SwitchPD, which owns that chip and its ALERT and tells us about every event), plus a
-// slow re-read that bounds the staleness of what has no interrupt (voltage, current) and carries the stats line. The
-// battery temperature has one: the gauge's temperature window, a degree either way of the last reading for
-// thermalmonitord's battery sensors (switch_battery_temperature), narrowed to the charge zone's edges.
-// There is no polled mode: alerts that cannot be attached or keep firing panic.
-//
-// powerd (iOS 17) matches IOServiceMatching("IOPMPowerSource") with a first-match
-// notification, then re-reads all properties whenever the source sends
-// kIOPMMessageBatteryStatusHasChanged (IOPMPowerSource::updateStatus does). It requires
-// BatteryInstalled == true plus CurrentCapacity and MaxCapacity, and shows
-// round(100 * CurrentCapacity / MaxCapacity), so CurrentCapacity is a percentage and
-// MaxCapacity is 100, as on Apple's own gauges; raw mAh go in AppleRaw*Capacity.
-// The service registers only after the chips identify and a first reading is published.
-//
-// Conversions (hekate bdk/power/max17050.c, effective Rsense 10 mOhm: 5 mOhm, CGAIN 2):
-// capacity LSB 0.5 mAh, current LSB 156.25 uA (positive = charging), VCELL LSB 0.625 mV
-// (bits 15:3), TEMP s16 1/256 C, RepSOC 1/256 %, Cycles 1 % of a cycle (datasheet).
-//
-// The charger. At start one line says what an earlier boot or the bootloader left (REG00-REG0A; REG09 bit 7 set =
-// default mode: the chip's I2C watchdog expired, or it never had a host write, and every register is at its reset
-// value). Then, as Horizon (Atmosphere Bq24193Driver::InitializeSession) and switchroot (bq2419x_charger_init) do: the
-// I2C watchdog off (so nothing reverts to defaults behind us, and nothing has to be kicked), the safety timer off,
-// pre-charge/termination 128 mA with termination on, SYS_MIN 3000 mV, VINDPM 4360 mV, TREG 120 C, no IR compensation,
-// and the charge current/voltage of the battery's temperature zone. The zone comes from the MAX17050's TEMP and changes
-// by interrupt: TALRT_Th is set to the zone's window (charge::temperatureWindow), so the gauge's ALRT fires when the
-// battery leaves it. The input current limit (REG00 IINLIM): a USB-PD contract SwitchPD requested and verified gives
-// it; a USB-PD source without one (the controller's own contract while the request runs, or a failed request) and a
-// contract withdrawn while the cable stays get 500 mA (Horizon boot: before anything is known about the source); a
-// source that is not USB-PD keeps the chip's own detection on plug-in ([TI] 8.3.1.3), raised to 500 mA if it is lower,
-// and Hi-Z is cleared. A start-up battery temperature that is not plausible leaves the charger as found (one line).
-// Every charger interrupt reads REG09 twice (the chip sends no INT for new faults until it is read) and checks the
-// settings: a chip that lost them (power-on reset) is set again with one line. A setup the chip does not take is put
-// back as found with one line, and the driver then only reads.
-// REG01 has one writer, under one lock: CHG_CONFIG is OTG while this boot's boost runs (switch_battery_set_otg_boost,
-// for SwitchPD's VBUS to a sink-only partner), off in a no-charge temperature zone, charge otherwise; BOOST_LIM 1.3 A
-// with the boost (bq2419x_vbus_enable). An earlier boot that rebooted with its OTG boost on is put back at start.
-// The gauge's alert is armed as Linux max17042_battery.c does (max17042_set_soc_threshold, max17042_thread_handler):
-// CONFIG.Aen, an SOC window of +-1 % around the current RepSOC, re-centred on every reading, STATUS alert bits cleared
-// (POR, BST kept); voltage window wide open (maxim,volt-alrt-threshold 0xff00); temperature window about +-1 C around
-// the reading (switch_max17050_talrt) intersected with the zone's (charge::intersectWindows) while managed.
-// A stats line (os_log, not the console) at every change of contract, input limit or zone and every 4 minutes.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOInterruptEventSource.h>
@@ -51,6 +10,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -65,24 +25,34 @@
 #include "SwitchChargePolicy.h"
 #include "SwitchBatteryPack.h"
 #include "SwitchBatteryStore.h"
+#include "../SwitchPower/SwitchEMC.h"
+#include "../SwitchPower/SwitchEMCGovernor.h"
 #include "../SwitchPower/SwitchPower.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchPower/SwitchSensors.h"
 #include "../SwitchSuspend/SwitchWake.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
+#include "../../kits/SwitchLock/SwitchAsyncFlight.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+
+class SwitchBattery;
+static SwitchBattery *gBatteryService;
 
 namespace {
 namespace bq = charge::bq;
 constexpr unsigned kBus = 1;
-constexpr uint32_t kIdentifyRetryMS = 30000;  // until the chips answer on I2C1
-constexpr uint32_t kRefreshMS = 120000;       // re-read for the values without an interrupt
+constexpr uint32_t kIdentifyRetryMS = 30000;
+constexpr uint32_t kIdentifyLeewayMS = 5000;
+constexpr uint32_t kRefreshMS = 120000;
+constexpr uint32_t kRefreshLeewayMS = 20000;
 #if SWITCH_STATS_POWER
-constexpr unsigned kStatsEvery = 2;  // re-reads per periodic stats line (4 minutes)
+constexpr unsigned kStatsEvery = 2;
 #endif
-constexpr uint32_t kSettleMS = 250;   // after an interrupt: coalesce the chips' alerts, let them settle
-constexpr unsigned kAlertBurst = 20;  // interrupts per second from one line that mean it is stuck
-constexpr unsigned kLostLimit = 3;    // settings lost this many readings in a row: stop managing
+constexpr uint32_t kSettleMS = 250;
+constexpr unsigned kAlertBurst = 20;
+constexpr unsigned kLostLimit = 3;
 constexpr uint8_t kGauge = 0x36, kCharger = 0x6b;
 
-// MAX17050 registers.
 enum : uint8_t {
     Status = 0x00,
     VAlrtTh = 0x01,
@@ -102,14 +72,15 @@ enum : uint8_t {
     DevName = 0x21,
 };
 
-constexpr unsigned kStatusKeep = (1u << 1) | (1u << 3);  // POR, BST; the rest are alert flags
-constexpr uint16_t kConfigAen = 1u << 2;
+constexpr uint8_t kGaugeReadRegs[10] = {
+    RepCap, RepSOC, Temp, VCell, Current, AvgCurrent, FullCap, Cycles, DesignCap, QH,
+};
 
-// Interrupt lines, all on TegraGPIO (OLED DTB, decompiled: i2c@7000c000 children):
-//   BQ24193 INT   PZ0  interrupts = <0xc8 0x00>; a 256 us active-low pulse per event (datasheet): falling edge.
-//   MAX17050 ALRT PY0  interrupts = <0xc0 0x00>; open drain, low while a STATUS alert flag is set: falling edge,
-//                      and every reading clears the flags, so the next alert is a new edge.
-//   BM92T36 ALERT PK4  SwitchPD's (level low, released by its ALERT_STATUS read); its events reach pdChanged().
+constexpr unsigned kStatusKeep = (1u << 1) | (1u << 3);  // POR, BST; the rest are alert flags
+constexpr unsigned kStatusVmn = 1u << 8, kStatusSmn = 1u << 10;
+// MAX17047/MAX17050 Config (1Dh): Vs (12), Ts (13), Ss (14) keep alert flags latched until Status is written.
+constexpr unsigned kConfigAlerts = (1u << 2) | (1u << 12) | (1u << 13) | (1u << 14);
+
 struct Alert {
     unsigned gpio, trigger;
     const char *name;
@@ -121,7 +92,6 @@ constexpr Alert kAlerts[] = {
 };
 constexpr unsigned kAlertCount = sizeof(kAlerts) / sizeof(kAlerts[0]);
 
-// What SwitchPD last said, packed so its work loop can hand it to ours in one atomic store.
 struct PdSnapshot {
     bool plugged, pdSource;
     unsigned millivolts, inputLimit;
@@ -157,7 +127,6 @@ uint64_t packPd(const SwitchPDState *s)
 
 PdSnapshot unpackPd(uint64_t w)
 {
-    // Before SwitchPD's first word (or without the controller): a cable might be in; no contract.
     if (!(w & 1))
         return PdSnapshot{true, false, 0, 0};
     return PdSnapshot{(w >> 1 & 1) != 0, (w >> 2 & 1) != 0, static_cast<unsigned>(w >> 16 & 0xffff),
@@ -169,9 +138,19 @@ struct Reading {
     uint16_t qh;
     int rawCapacity, fullCapacity, designCapacity, milliamps, avgMilliamps, centiCelsius, milliCelsius, chargeAccum;
     bool external, charging, full;
-    uint8_t charger[9];  // BQ24193 REG00-REG08 (one multi-read, [TI] 8.3.6.5.2)
-    uint8_t fault;       // REG09: the latched read and the current one, OR'd ([TI] 8.3.4.3)
+    uint8_t charger[9];
+    uint8_t fault;
 };
+
+void armRefreshTimer(IOTimerEventSource *timer, uint32_t ms)
+{
+    if (ms >= kIdentifyRetryMS) {
+        const uint32_t leewayMs = ms >= kRefreshMS ? kRefreshLeewayMS : kIdentifyLeewayMS;
+        timer->setTimeout(kIOTimeOptionsWithLeeway, switch_abs_from_ms(ms), switch_abs_from_ms(leewayMs));
+        return;
+    }
+    timer->setTimeoutMS(ms);
+}
 
 int gaugeWord(uint8_t reg, uint16_t *value)
 {
@@ -187,36 +166,18 @@ int gaugeWrite(uint8_t reg, uint16_t value)
     return tegra_i2c_write(kBus, kGauge, reg, b, sizeof(b));
 }
 
-// Alert on the next 1 % step of RepSOC either way and when the temperature leaves `temperatureWindow` (about a degree
-// around the reading for thermalmonitord, switch_max17050_talrt; within the charge zone's edges while the charger is
-// managed), the voltage window wide open (the DT's maxim,volt-alrt-threshold 0xff00), then clear the alert flags so
-// ALRT releases.
-int armGauge(unsigned percent, uint16_t temperatureWindow)
+int gaugeAlertsOn()
 {
     uint16_t config = 0;
-    uint16_t status = 0;
-    int err = gaugeWrite(SAlrtTh, static_cast<uint16_t>((percent + 1) << 8 | (percent > 1 ? percent - 1 : 0)));
-    if (!err)
-        err = gaugeWrite(VAlrtTh, 0xff00);
-    if (!err)
-        err = gaugeWrite(TAlrtTh, temperatureWindow);
-    if (!err)
-        err = gaugeWord(Config, &config);
-    if (!err && !(config & kConfigAen))
-        err = gaugeWrite(Config, config | kConfigAen);
-    if (!err)
-        err = gaugeWord(Status, &status);
-    if (!err && (status & ~kStatusKeep))
-        err = gaugeWrite(Status, status & kStatusKeep);
+    int err = gaugeWord(Config, &config);
+    if (!err && (static_cast<unsigned>(config) & kConfigAlerts) != kConfigAlerts)
+        err = gaugeWrite(Config, static_cast<uint16_t>(static_cast<unsigned>(config) | kConfigAlerts));
     return err;
 }
 
-// REG09's faults as every reader of it saw them (readFaults: refresh, the as-found line, switch_battery_describe_otg),
-// taken by the next reading: reading REG09 clears what latched, so no reader may lose them for the others.
 uint8_t gFaultsSeen;
 
-// REG09 twice: the first read returns (and clears) what latched since the last one, the second the state now; a fault
-// is reported again only after it was read ([TI] 8.3.4.3).
+#if DEVELOPMENT || DEBUG
 int readFaults(uint8_t *latched, uint8_t *now)
 {
     int err = tegra_i2c_read(kBus, kCharger, bq::Fault, latched, 1);
@@ -226,15 +187,7 @@ int readFaults(uint8_t *latched, uint8_t *now)
         __atomic_fetch_or(&gFaultsSeen, static_cast<uint8_t>(*latched | *now), __ATOMIC_ACQ_REL);
     return err;
 }
-
-// REG00-REG08 in one read, then REG09 twice.
-int readCharger(uint8_t regs[9], uint8_t *latched, uint8_t *now)
-{
-    int err = tegra_i2c_read(kBus, kCharger, bq::InputSource, regs, 9);
-    if (!err)
-        err = readFaults(latched, now);
-    return err;
-}
+#endif
 
 int chargerUpdate(uint8_t reg, uint8_t mask, uint8_t value)
 {
@@ -244,25 +197,6 @@ int chargerUpdate(uint8_t reg, uint8_t mask, uint8_t value)
     const uint8_t next = static_cast<uint8_t>((current & ~bits) | (value & bits));
     if (!err && next != current)
         err = tegra_i2c_write(kBus, kCharger, reg, &next, 1);
-    return err;
-}
-
-// The settings of a decision, watchdog first (the first host write starts it: [TI] 8.4.1), then less charge before
-// more. REG00's IINLIM and Hi-Z are applyInput()'s, REG01 is the arbiter's.
-int writeCharger(const charge::Decision &d)
-{
-    const charge::ChargerSetting s = charge::chargerSetting(d);
-    int err = chargerUpdate(bq::TerminationTimer, charge::kReg05Mask, s.reg05);
-    if (!err)
-        err = chargerUpdate(bq::ChargeCurrent, bq::kIchgMask | bq::kForce20Pct, s.reg02);
-    if (!err)
-        err = chargerUpdate(bq::PreChargeTermination, 0xff, s.reg03);
-    if (!err)
-        err = chargerUpdate(bq::ChargeVoltage, bq::kVregMask, s.reg04);
-    if (!err)
-        err = chargerUpdate(bq::IrThermal, charge::kReg06Mask, s.reg06);
-    if (!err)
-        err = chargerUpdate(bq::InputSource, bq::kVindpmMask, charge::kReg00Vindpm);
     return err;
 }
 
@@ -283,8 +217,6 @@ void setNumber(OSDictionary *dict, const char *key, int64_t value)
     }
 }
 
-// ChargerData ([IOS-TLC]: PowerUI and PowerLog read NotChargingReason from it): what the charger is set to and why it
-// does not charge, as Apple's battery services publish it.
 OSDictionary *chargerData(const charge::Decision &d, uint8_t reg00, bool charging)
 {
     OSDictionary *dict = OSDictionary::withCapacity(5);
@@ -298,16 +230,26 @@ OSDictionary *chargerData(const charge::Decision &d, uint8_t reg00, bool chargin
     return dict;
 }
 
-// Adapter details for powerd/IOPSCopyExternalPowerAdapterDetails: the published USB-PD contract (SwitchPD) at its
-// input limit; otherwise the BQ24193 input current limit at 5 V (a USB-PD source without our contract, a USB host
-// port or a charging port, from REG08 VBUS_STAT).
+void setAdapterPowerTier(OSDictionary *dict, int millivolts, int milliamps)
+{
+#if SWITCH_IPSW_KIND_24B119
+    setNumber(dict, "AdapterPowerTier",
+              charge::adapterPowerTier(static_cast<unsigned>(millivolts), static_cast<unsigned>(milliamps)));
+#else
+    (void)dict;
+    (void)millivolts;
+    (void)milliamps;
+#endif
+}
+
 OSDictionary *adapterDetails(bool external, uint8_t reg00, uint8_t reg08, const PdSnapshot &pd)
 {
-    OSDictionary *dict = OSDictionary::withCapacity(5);
+    OSDictionary *dict = OSDictionary::withCapacity(8);
     if (!dict)
         return nullptr;
     if (!external && !pd.millivolts) {
         setNumber(dict, kIOPMPSAdapterDetailsFamilyKey, kIOPSFamilyCodeDisconnected);
+        setAdapterPowerTier(dict, 0, 0);
         return dict;
     }
     int millivolts = 5000;
@@ -326,7 +268,9 @@ OSDictionary *adapterDetails(bool external, uint8_t reg00, uint8_t reg08, const 
     setNumber(dict, kIOPMPSAdapterDetailsWattsKey, static_cast<int64_t>(millivolts) * milliamps / 1000000);
     setNumber(dict, kIOPMPSAdapterDetailsVoltage, millivolts);
     setNumber(dict, kIOPMPSAdapterDetailsAmperageKey, milliamps);
-    setNumber(dict, "PMUConfiguration", milliamps);  // [IOS-CLTM]: the input current limit thermalmonitord reads
+    setNumber(dict, "PMUConfiguration", milliamps);
+    // A USB-PD source's input limit before its contract is the 500 mA of an unknown source, not what the adapter gives.
+    setAdapterPowerTier(dict, pd.pdSource && !pd.millivolts ? 0 : millivolts, milliamps);
     dict->setObject("IsWireless", kOSBooleanFalse);
     if (const OSString *text = OSString::withCString(description)) {
         dict->setObject(kIOPMPSAdapterDetailsDescriptionKey, text);
@@ -335,62 +279,131 @@ OSDictionary *adapterDetails(bool external, uint8_t reg00, uint8_t reg08, const 
     return dict;
 }
 
-// REG01's writers (start-up, the temperature zone, switch_battery_set_otg_boost) under one lock, created on first use.
+// Token serializer for all BQ24193 REG00/REG01/REG05 RMWs across SwitchBattery's async FSM and SwitchPD's sync
+// callers. gBoostLock is only held briefly to test/flip gChargerBusy, never across I2C or sleep.
 IOLock *gBoostLock;
-bool gBoosting;              // this boot's boost is on
-bool gChargeAllowed = true;  // the decision (charge::decide: temperature zone and iPadOS's requests) charges
-bool gManaged;               // the charger is ours (SYS_MIN too)
-bool gPdInputBlocked;        // Battery-loop writes and watchdog arbitration share the boost lock.
+bool gChargerBusy;
+bool gChargerLoopWaiting;
+bool gBoosting;
+bool gChargeAllowed = true;
+bool gManaged;
+bool gPdInputBlocked;
+uint8_t gWatchdogSaved = 0xff;
+
+void notifyChargerReady();
 
 IOLock *boostLock()
 {
-    IOLock *lock = __atomic_load_n(&gBoostLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gBoostLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(gBoostLock);
 }
 
-// The BQ24193's I2C watchdog (REG05 5:4), its one owner (boost lock held). A host write starts it (40 s from reset,
-// [TI] 8.4.1) and its expiry resets every register, so it is off whenever that would undo something of ours: always
-// while the charger is managed (writeCharger, as Horizon and switchroot run it: InitializeSession watchdog 0,
-// ti,watchdog-timeout <0>), and, not managed, while the boost runs or charging is off by temperature (switchroot
-// ti,no-otg-watchdog: no watchdog in OTG). Not managed, it goes back to what it was once neither holds (the boost
-// ended), so an unmanaged charger is otherwise as it was found.
-uint8_t gWatchdogSaved = 0xff;  // REG05 watchdog bits from before we turned it off (not managed); 0xff: none saved
-
-int watchdogLocked()
+bool acquireChargerSync()
 {
-    if (gManaged && !gPdInputBlocked)
-        return 0;  // off with the rest of the settings (writeCharger); nothing to restore
-    uint8_t reg = 0;
-    int err = tegra_i2c_read(kBus, kCharger, bq::TerminationTimer, &reg, 1);
-    if (err)
-        return err;
+    IOLock *lock = boostLock();
+    if (!lock)
+        return false;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+    IOLockLock(lock);
+    while (gChargerBusy) {
+        if (IOLockSleepDeadline(lock, &gChargerBusy, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && gChargerBusy) {
+            IOLockUnlock(lock);
+            return false;
+        }
+    }
+    gChargerBusy = true;
+    IOLockUnlock(lock);
+    return true;
+}
+
+bool tryAcquireChargerAsync()
+{
+    IOLock *lock = boostLock();
+    if (!lock)
+        return false;
+    IOLockLock(lock);
+    if (gChargerBusy) {
+        gChargerLoopWaiting = true;
+        IOLockUnlock(lock);
+        return false;
+    }
+    gChargerBusy = true;
+    IOLockUnlock(lock);
+    return true;
+}
+
+void releaseCharger()
+{
+    IOLock *lock = boostLock();
+    if (!lock)
+        return;
+    IOLockLock(lock);
+    gChargerBusy = false;
+    const bool wakeLoop = gChargerLoopWaiting;
+    gChargerLoopWaiting = false;
+    IOLockWakeup(lock, &gChargerBusy, false);
+    IOLockUnlock(lock);
+    if (wakeLoop)
+        notifyChargerReady();
+}
+
+bool watchdogNeedsWrite(uint8_t reg, uint8_t *nextOut)
+{
+    const bool boosting = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+    const bool pdBlocked = __atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE);
+    if (gManaged && !pdBlocked)
+        return false;
     uint8_t next = reg;
-    if (gBoosting || !gChargeAllowed || gPdInputBlocked) {
+    if (boosting || !gChargeAllowed || pdBlocked) {
         if ((reg & bq::kWatchdogMask) && gWatchdogSaved == 0xff)
             gWatchdogSaved = reg & bq::kWatchdogMask;
         next = static_cast<uint8_t>(reg & ~bq::kWatchdogMask);
     } else if (gWatchdogSaved != 0xff) {
         next = static_cast<uint8_t>((reg & ~bq::kWatchdogMask) | gWatchdogSaved);
     }
-    if (next != reg)
-        err = tegra_i2c_write(kBus, kCharger, bq::TerminationTimer, &next, 1);
-    if (!err && !gBoosting && gChargeAllowed && !gPdInputBlocked)
+    *nextOut = next;
+    return next != reg;
+}
+
+void watchdogFinishWrite()
+{
+    const bool boosting = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+    const bool pdBlocked = __atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE);
+    if (!boosting && gChargeAllowed && !pdBlocked)
         gWatchdogSaved = 0xff;
+}
+
+uint8_t reg01Desired(uint8_t reg)
+{
+    const bool boosting = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+    uint8_t next = static_cast<uint8_t>(reg & ~(bq::kChgConfigMask | bq::kWatchdogReset | 0x80));
+    unsigned mode = gChargeAllowed ? bq::kChgConfigCharge : bq::kChgConfigOff;
+    if (boosting)
+        mode = bq::kChgConfigOtg;
+    next |= mode;
+    if (boosting)
+        next |= bq::kBoostLim1300;
+    if (gManaged)
+        next = static_cast<uint8_t>((next & ~bq::kSysMinMask) | charge::kReg01SysMin);
+    return next;
+}
+
+int watchdogLocked()
+{
+    if (gManaged && !__atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE))
+        return 0;
+    uint8_t reg = 0;
+    int err = tegra_i2c_read(kBus, kCharger, bq::TerminationTimer, &reg, 1);
+    if (err)
+        return err;
+    uint8_t next = reg;
+    if (watchdogNeedsWrite(reg, &next))
+        err = tegra_i2c_write(kBus, kCharger, bq::TerminationTimer, &next, 1);
+    if (!err)
+        watchdogFinishWrite();
     return err;
 }
 
-// REG01 from the state above (boost lock held): CHG_CONFIG OTG with the boost, else charge or off by the zone;
-// BOOST_LIM 1.3 A with the boost; SYS_MIN 3000 mV once managed; the self-clearing reset bits written 0. The watchdog
-// first (watchdogLocked): off before a REG01 its expiry would undo, back (not managed) after the boost ends.
 int reg01Locked(uint8_t *was, uint8_t *now)
 {
     uint8_t reg = 0;
@@ -399,15 +412,7 @@ int reg01Locked(uint8_t *was, uint8_t *now)
         err = tegra_i2c_read(kBus, kCharger, bq::PowerOnConfig, &reg, 1);
     if (err)
         return err;
-    uint8_t next = static_cast<uint8_t>(reg & ~(bq::kChgConfigMask | bq::kWatchdogReset | 0x80));
-    unsigned mode = gChargeAllowed ? bq::kChgConfigCharge : bq::kChgConfigOff;
-    if (gBoosting)
-        mode = bq::kChgConfigOtg;
-    next |= mode;
-    if (gBoosting)
-        next |= bq::kBoostLim1300;
-    if (gManaged)
-        next = static_cast<uint8_t>((next & ~bq::kSysMinMask) | charge::kReg01SysMin);
+    const uint8_t next = reg01Desired(reg);
     if (was)
         *was = reg;
     if (now)
@@ -415,32 +420,23 @@ int reg01Locked(uint8_t *was, uint8_t *now)
     return next == reg ? 0 : tegra_i2c_write(kBus, kCharger, bq::PowerOnConfig, &next, 1);
 }
 
-// REG01 after a change of `gChargeAllowed`/`gManaged` (nullptr: keep them), or as a check.
-int applyReg01(const bool *chargeAllowed, const bool *managed, uint8_t *was, uint8_t *now, bool *boosting)
+int disableInputSync(bool preparePd)
 {
-    IOLock *lock = boostLock();
-    if (!lock)
+    if (!acquireChargerSync())
         return -1;
-    IOLockLock(lock);
-    if (chargeAllowed)
-        gChargeAllowed = *chargeAllowed;
-    if (managed)
-        gManaged = *managed;
-    const int err = reg01Locked(was, now);
-    if (boosting)
-        *boosting = gBoosting;
-    IOLockUnlock(lock);
+    if (preparePd)
+        __atomic_store_n(&gPdInputBlocked, true, __ATOMIC_RELEASE);
+    int err = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE) ? -1 : tegra_i2c_init(kBus);
+    if (!err && __atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE))
+        err = watchdogLocked();
+    if (!err)
+        err = chargerUpdate(bq::InputSource, bq::kHiZ, bq::kHiZ);
+    releaseCharger();
     return err;
 }
 
-// Start-up REG01: CHG_CONFIG to charge (or off, in a no-charge zone) unless this boot's own boost is on. An earlier
-// boot that rebooted with its OTG boost on (or anything else in REG01) must not keep the battery from charging. One
-// line when it changes CHG_CONFIG.
-int startMode(const bool *chargeAllowed, const bool *managed)
+void logStartMode(int err, uint8_t was, uint8_t now)
 {
-    uint8_t was = 0;
-    uint8_t now = 0;
-    const int err = applyReg01(chargeAllowed, managed, &was, &now, nullptr);
     static const char *const kModes[] = {"off", "charge", "OTG", "OTG"};
     if (err) {
         IOLog("SwitchBattery: charge mode check failed (I2C %d)\n", err);
@@ -448,14 +444,11 @@ int startMode(const bool *chargeAllowed, const bool *managed)
         IOLog("SwitchBattery: charger was left with CHG_CONFIG %u (REG01 %#x), now %s (REG01 %#x)\n",
               (was & bq::kChgConfigMask) >> 4, was, kModes[(now & bq::kChgConfigMask) >> 4], now);
     }
-    return err;
 }
 
-// The battery temperature for thermalmonitord's sensors (switch_battery_temperature): written by the work loop only,
-// generation (odd while writing), value, time, generation.
 uint32_t gTempGen;
 int gTempMilliC;
-uint64_t gTempAt;  // 0: no reading (none yet, or the last read failed)
+uint64_t gTempAt;
 
 uint32_t gGaugeGen;
 switch_battery_gauge gGauge;
@@ -491,14 +484,12 @@ void formatCentiC(char *out, size_t size, int centi)
     snprintf(out, size, "%s%u.%02u", centi < 0 ? "-" : "", a / 100, a % 100);
 }
 
-// What REG08 says: external power (not our boost), charging, done.
 void statusFields(Reading *r)
 {
     const uint8_t status = r->charger[bq::SystemStatus];
     const unsigned vbus = bq::vbusStat(status);
     const unsigned chrg = bq::chargeStat(status);
-    // VBUS 3 = OTG: we power the partner; and while we source the port (the boost on), what the charger sees is ours.
-    r->external = ((status & bq::kPowerGood) != 0) && vbus != 3 && !__atomic_load_n(&gBoosting, __ATOMIC_RELAXED);
+    r->external = ((status & bq::kPowerGood) != 0) && vbus != 3 && !__atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
     r->charging = r->external && (chrg == 1 || chrg == 2);
     r->full = r->external && chrg == 3;
 }
@@ -513,49 +504,28 @@ uint64_t calendarSeconds()
 }
 #endif
 
-int readAll(Reading *r)
+uint16_t le16(const uint8_t b[2])
 {
-    uint16_t repCap = 0;
-    uint16_t repSoc = 0;
-    uint16_t temp = 0;
-    uint16_t vcell = 0;
-    uint16_t current = 0;
-    uint16_t avgCurrent = 0;
-    uint16_t fullCap = 0;
-    uint16_t cycles = 0;
-    uint16_t designCap = 0;
-    uint8_t latched = 0;
-    uint8_t now = 0;
-    int err = gaugeWord(RepCap, &repCap);
-    if (!err)
-        err = gaugeWord(RepSOC, &repSoc);
-    if (!err)
-        err = gaugeWord(Temp, &temp);
-    if (!err)
-        err = gaugeWord(VCell, &vcell);
-    if (!err)
-        err = gaugeWord(Current, &current);
-    if (!err)
-        err = gaugeWord(AvgCurrent, &avgCurrent);
-    if (!err)
-        err = gaugeWord(FullCap, &fullCap);
-    if (!err)
-        err = gaugeWord(Cycles, &cycles);
-    if (!err)
-        err = gaugeWord(DesignCap, &designCap);
-    uint16_t qh = 0;
-    if (!err)
-        err = gaugeWord(QH, &qh);
+    return switch_le16(b);
+}
+
+void decodeReading(const uint8_t gaugeBuf[10][2], Reading *r)
+{
+    const uint16_t repCap = le16(gaugeBuf[0]);
+    const uint16_t repSoc = le16(gaugeBuf[1]);
+    const uint16_t temp = le16(gaugeBuf[2]);
+    const uint16_t vcell = le16(gaugeBuf[3]);
+    const uint16_t current = le16(gaugeBuf[4]);
+    const uint16_t avgCurrent = le16(gaugeBuf[5]);
+    const uint16_t fullCap = le16(gaugeBuf[6]);
+    const uint16_t cycles = le16(gaugeBuf[7]);
+    const uint16_t designCap = le16(gaugeBuf[8]);
+    const uint16_t qh = le16(gaugeBuf[9]);
     r->qh = qh;
 #if SWITCH_IPSW_KIND_24B119
     r->chargeAccum = static_cast<int16_t>(qh) * static_cast<int>(SWITCH_BATTERY_QH_UAH) / 1000;
 #endif
-    if (!err)
-        err = readCharger(r->charger, &latched, &now);
-    if (err)
-        return err;
-    r->fault = __atomic_exchange_n(&gFaultsSeen, 0, __ATOMIC_ACQ_REL);  // ours and the other readers' since the last
-
+    r->fault = __atomic_exchange_n(&gFaultsSeen, 0, __ATOMIC_ACQ_REL);
     statusFields(r);
     r->rawPercent = repSoc >> 8;
     r->percent = r->full ? 100 : (repSoc + 128u) >> 8;
@@ -570,94 +540,243 @@ int readAll(Reading *r)
     r->avgMilliamps = static_cast<int16_t>(avgCurrent) * 15625 / 100000;
     r->centiCelsius = static_cast<int16_t>(temp) * 100 / 256;
     r->milliCelsius = switch_max17050_millic(temp);
-    return 0;
 }
 }  // namespace
 
-// switch_battery_avg_ma: the last reading's AvgCurrent (mA) and whether external power was in.
 static int gBatteryAvgMa = INT32_MIN;
 static bool gBatteryExternal;
-class SwitchBattery;
-static SwitchBattery *gBatteryService;
+static bool gPowerIn;
+static bool gWakeCriticalPending;
+
+constexpr unsigned kCriticalPercent = charge::kSleepCriticalPercent;
+constexpr unsigned kCriticalMilliVolts = charge::kSleepCriticalMilliVolts;
 
 extern "C" bool native_aks_device_digest(const char *label, uint8_t out[32]);
 
-// iPadOS 27's powerd and batteryintelligenced find the battery as an AppleSmartBattery (SwitchBatteryPack.h).
 #if SWITCH_IPSW_KIND_24B119
 #define SWITCH_BATTERY_SUPER AppleSmartBattery
 #else
 #define SWITCH_BATTERY_SUPER IOPMPowerSource
 #endif
 
-// NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage (its kalloc type view)
+// NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
 class SwitchBattery : public SWITCH_BATTERY_SUPER {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(SwitchBattery);
+
+    enum class FsmPhase : uint8_t {
+        Idle,
+        IdentifyDev,
+        IdentifyFound,
+        IdentifyTemp,
+        IdentifySetup,
+        IdentifyFallback,
+        IdentifyStartMode,
+        RefreshRead,
+        RefreshManage,
+        RefreshRampReadback,
+        RefreshArmGauge,
+        RampStep,
+        RampReadback,
+        EndPdInput,
+        RequestApply,
+    };
+
+    enum class StepKind : uint8_t {
+        Read,
+        Write,
+        ChargerRmw,
+        Watchdog,
+        Reg01,
+        GaugeAlertsOn,
+        GaugeClearAlert,
+    };
+
+    struct I2cStep {
+        StepKind kind = StepKind::Read;
+        uint8_t addr = 0;
+        uint8_t reg = 0;
+        uint8_t len = 0;
+        uint8_t mask = 0;
+        uint8_t val = 0;
+        uint8_t tx[2] = {};
+        uint8_t *dst = nullptr;
+        bool hasCharge = false;
+        bool chargeVal = false;
+        bool hasManaged = false;
+        bool managedVal = false;
+        bool recordReg01 = false;
+        bool updateFaults = false;
+        bool ignoreErr = false;
+    };
+
+    static constexpr unsigned kMaxSteps = 24;
+
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *timer = nullptr;
+    IOTimerEventSource *rampTimer = nullptr;
     IOInterruptEventSource *alerts[kAlertCount] = {};
+    IOInterruptEventSource *i2cDone = nullptr;
+    IOInterruptEventSource *pdSignal = nullptr;
+    IOInterruptEventSource *chargerReadySignal = nullptr;
+    IOSimpleLock *pdSignalLock = nullptr;
+    SwitchAsyncFlight i2cFlight = {};
     bool published = false;
+    bool asleep = false;
+    bool pdListening = false;
     bool serialPublished = false;
     bool reportedFailure = false;
-    unsigned alertCount[kAlertCount] = {};
-    uint64_t alertWindowStart[kAlertCount] = {};
-    // The charger (file comment).
+    switch_burst_window alertBurst[kAlertCount] = {};
     bool managed = false;
-    bool zoneControl = false;  // the decision switches charging on/off (also when not managed: never more charge)
+    bool zoneControl = false;
     charge::Zone zone = charge::Zone::Cold;
-    // The one owner of what the charger does: the zone and iPadOS's requests (setProperties) through charge::decide;
-    // `decision` is what the chip was last set to. Both only on the work loop.
     charge::Requests requests = {};
     charge::Decision decision = charge::decide(charge::Zone::Cold, charge::Requests{});
-    bool wasExternal = false;  // power in (not ours) as of the last reading: an attach is a wake source
-    int lastCentiCelsius = 0;  // the last reading's battery temperature
-    bool appliedPd = false;    // PD owns the input limit or Hi-Z until its conservative budget is restored.
-    bool boosting = false;     // this boot's OTG boost, as of the last reading
+    bool wasExternal = false;
+    int lastCentiCelsius = 0;
+    unsigned lastPercent = 100, lastMilliVolts = 4000;
+    bool emcBoostAllowed = true, emcBoostPublished = false;
+    bool appliedPd = false;
+    bool boosting = false;
     bool statsDue = true;
     unsigned refreshes = 0, lostInARow = 0;
-    uint64_t pdWord = 0;               // SwitchPD's last state (packPd), written on its work loop
-    OSString *serialString = nullptr;  // publishSerial's, also the pack's BatteryData Serial
+    uint64_t pdWord = 0;
+    bool pdEndPending = false, pdCancelRamp = false, pdSettlePending = false, pdSignalQueued = false;
+    OSString *serialString = nullptr;
+
+    // Async I2C FSM state (owned exclusively by `loop`, except `i2cInFlight`/`i2cStatus`).
+    FsmPhase phase = FsmPhase::Idle;
+    bool chargerTokenHeld = false;
+    bool waitingForCharger = false;
+    bool needEndPd = false;
+    bool needRequestApply = false;
+    bool needRampStep = false;
+    bool needRefresh = false;
+    tegra_i2c_request i2cReq = {};
+    I2cStep steps[kMaxSteps] = {};
+    unsigned stepCount = 0, stepIdx = 0;
+    uint8_t stepSub = 0;
+    int stepErr = 0;
+    uint8_t stepScratch[2] = {};
+    uint8_t lastReg01Was = 0, lastReg01Now = 0;
+    bool lastReg01Boosting = false;
+
+    // Identify scratch.
+    uint8_t idDev[2] = {};
+    uint8_t idVendor = 0;
+    uint8_t idFound[11] = {};
+    uint8_t idTemp[2] = {};
+    int idTempErr = 0;
+    uint8_t setupNow[9] = {};
+    uint8_t setupFaults[2] = {};
+    char idCelsius[16] = "";
+
+    // Refresh & ramp scratch.
+    uint8_t gaugeBuf[10][2] = {};
+    uint8_t refreshFaults[2] = {};
+    Reading curReading = {};
+    PdSnapshot curPd = {};
+    bool manageZoneChanged = false;
+    charge::Decision manageApplyDecision = {};
+    char manageApplyWhy[48] = "";
+    bool manageLogReg01 = false;
+    bool followZoneChanged = false;
+    charge::Zone followZoneFrom = charge::Zone::Cold;
+    bool inputHiZChanged = false;
+    bool inputHiZHadHiZ = false;
+    bool inputHiZForPd = false;
+    bool inputDirectReadback = false;
+    bool rampActive = false;
+    uint8_t rampReg00 = 0;
+    unsigned rampFound = 0;
+    bool rampHadHiZ = false;
+    uint8_t rampWant = 0;
+    uint8_t rampStep = 0;
+    const char *rampWhy = nullptr;
+    PdSnapshot rampPd = {};
+    uint8_t readbackReg00 = 0, readbackReg02 = 0, readbackReg08 = 0;
+    int rampWriteErr = 0;
+    bool endPdResetApplied = false;
+    bool reqApplyManaged = false;
+    charge::Decision reqApplyFrom = {};
+    charge::Decision reqApplyNext = {};
+    int reqApplyTemp = 0;
+
 #if SWITCH_IPSW_KIND_24B119
-    AppleSmartBatteryPack *pack = nullptr;  // published with the battery (SwitchBatteryPack.h)
+    AppleSmartBatteryPack *pack = nullptr;
     SwitchPackReading packReading = {};
     uint64_t updateTime = 0;
-    uint64_t dateOfFirstUse = 0;              // powerd's, kept in NVRAM (SwitchBatteryStore.h)
-    OSDictionary *shipChargeLimit = nullptr;  // the same
-    // Saves them from a kernel thread: setProperties runs on powerd's thread, where IODTNVRAM would judge powerd.
-    IOTimerEventSource *storeSave = nullptr;
-    bool storeSaveFailed = false;  // logged once
-    bool lastSaveFailed = false;   // both on the work loop's gate
+    uint64_t dateOfFirstUse = 0;
+    OSDictionary *shipChargeLimit = nullptr;
+    IOLock *storeLock = nullptr;
+    thread_call_t storeSaveCall = nullptr;
+    uint64_t pendingSaveDate = 0;
+    uint8_t pendingSaveLimit[SWITCH_BATTERY_SHIP_LIMIT_MAX] = {};
+    size_t pendingSaveLimitLen = 0;
+    bool pendingSaveDirty = false;
+    bool storeSaveFailed = false;
+    bool lastSaveFailed = false;
 #endif
 
     static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+    static void rampTimerFired(OSObject *owner, IOTimerEventSource *sender);
     static void alertFired(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void i2cCallback(void *ctx, int status);
+    static void i2cDoneFired(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void pdSignalFired(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void chargerReadyFired(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void pdChanged(void *context, const SwitchPDState *state);
     void attachAlerts();
     void publishSerial();
-    bool identify();
-    bool refresh();
-    static bool reportAsFound(uint8_t found[11]);
-    bool setUpCharger(const uint8_t found[11]);
-    void manage(Reading &r);
-    void apply(const charge::Decision &next, const char *why, int centiCelsius);
-    void followZone(const Reading &r);
+    void drainI2c();
+    void releaseChargerToken();
+    bool acquireChargerForPhase();
+    void resetSteps();
+    void addStep(const I2cStep &s);
+    void queueRead(uint8_t addr, uint8_t reg, uint8_t *dst, uint8_t len, bool updateFaults = false);
+    void queueWrite(uint8_t addr, uint8_t reg, const uint8_t *data, uint8_t len, bool ignoreErr = false);
+    void queueGaugeWrite(uint8_t reg, uint16_t value);
+    void queueChargerUpdate(uint8_t reg, uint8_t mask, uint8_t value, bool ignoreErr = false);
+    void queueWriteCharger(const charge::Decision &d);
+    void queueWatchdog();
+    void queueReg01(const bool *chargeAllowed, const bool *managedVal, bool record, bool ignoreErr = false);
+    void queueApplySteps(const charge::Decision &from, const charge::Decision &next);
+    void startSteps();
+    void advanceStep();
+    bool submitRead(uint8_t addr, uint8_t reg, void *dst, size_t len);
+    bool submitWrite(uint8_t addr, uint8_t reg, const void *src, size_t len);
+    void kickFsm();
+    void onPhaseComplete();
+    void startIdentifyDev();
+    void beginIdentifySetupOrFallback();
+    void startRefreshRead();
+    void beginRefreshManage();
+    void applyInput(Reading &r, const PdSnapshot &pd);
+    void beginRampReadback(FsmPhase nextPhase);
+    void finishRampReadback(bool fromRampTimer);
+    void publishRefresh();
+    void publishRampUpdate();
+    void startArmGauge();
+    void beginEndPdInput();
+    void beginRequestApply();
+    void beginRampStep();
+    void cancelRamp();
+    void reportAsFoundLine(const uint8_t found[11]);
+    void stats(const Reading &r, const PdSnapshot &pd);
     static IOReturn requestAction(OSObject *owner, void *dict, void *, void *, void *);
     IOReturn request(const OSDictionary *dict);
 #if SWITCH_IPSW_KIND_24B119
     bool takeStored(const OSDictionary *dict);
     void publishStored();
-    static void saveStored(OSObject *owner, IOTimerEventSource *sender);
+    void applyRestored(uint64_t date, OSDictionary *limit);
+    static void saveStoredWorker(thread_call_param_t owner, thread_call_param_t);
 #endif
-    int disableInput(bool preparePd);
-    void releasePdInput(bool resetInput);
-    void endPdInput(const SwitchPDState &current);
-    void applyInput(Reading &r, const PdSnapshot &pd);
-    void stats(const Reading &r, const PdSnapshot &pd);
     void setKey(const char *key, OSObject *value);
     void setKeyNumber(const char *key, int64_t value);
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
     IOReturn setProperties(OSObject *properties) override;
 #if SWITCH_IPSW_KIND_24B119
@@ -669,11 +788,28 @@ public:
         return loop;
     }
 
+    void signalChargerReady();
     void sleep(bool entering);
+    void flushNvram();
+    void shutdown();
     int preparePdInput(const SwitchPDState &current);
 };
 
 OSDefineMetaClassAndStructors(SwitchBattery, SWITCH_BATTERY_SUPER);
+
+namespace {
+void notifyChargerReady()
+{
+    if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
+        b->signalChargerReady();
+}
+}  // namespace
+
+void SwitchBattery::signalChargerReady()
+{
+    if (chargerReadySignal)
+        chargerReadySignal->interruptOccurred(nullptr, nullptr, 0);
+}
 
 void SwitchBattery::setKey(const char *key, OSObject *value)
 {
@@ -683,9 +819,6 @@ void SwitchBattery::setKey(const char *key, OSObject *value)
     }
 }
 
-// The pack has no readable serial (the MAX17050 keeps none) and powerd's battery health needs one: 17 characters of
-// Apple's serial alphabet, derived from this console's device key (AppleKeyStore), so the same on every boot and
-// different on every console. Published once AppleKeyStore has started.
 void SwitchBattery::publishSerial()
 {
     static const char kAlphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -711,114 +844,527 @@ void SwitchBattery::setKeyNumber(const char *key, int64_t value)
     }
 }
 
-bool SwitchBattery::start(IOService *provider)
+void SwitchBattery::i2cCallback(void *ctx, int status)
 {
-    if (!SWITCH_BATTERY_SUPER::start(provider))
-        return false;
-    loop = IOWorkLoop::workLoop();
-    timer = loop ? IOTimerEventSource::timerEventSource(this, &SwitchBattery::timerFired) : nullptr;
-    if (!timer || loop->addEventSource(timer) != kIOReturnSuccess) {
-        IOLog("SwitchBattery: work loop setup failed\n");
+    auto *self = static_cast<SwitchBattery *>(ctx);
+    self->i2cFlight.complete(status, self->i2cDone);
+}
+
+bool SwitchBattery::submitRead(uint8_t addr, uint8_t reg, void *dst, size_t len)
+{
+    if (addr != kGauge && addr != kCharger) {
+        stepErr = TEGRA_I2C_EINVAL;
         return false;
     }
-    setName("SwitchBattery");
-    attachAlerts();
-    timer->setTimeoutMS(1);
-    __atomic_store_n(&gBatteryService, this, __ATOMIC_RELEASE);
-#if SWITCH_IPSW_KIND_24B119
-    storeSave = IOTimerEventSource::timerEventSource(this, &SwitchBattery::saveStored);
-    if (storeSave && loop->addEventSource(storeSave) != kIOReturnSuccess)
-        OSSafeReleaseNULL(storeSave);
-    if (!storeSave)
-        IOLog("SwitchBattery: no NVRAM save timer: powerd's battery data lasts until the next boot\n");
-    loop->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<SwitchBattery *>(owner)->restoreStored();
-            return kIOReturnSuccess;
-        },
-        this);
-#endif
-    // The PD controller's events (a plug, a contract): settle and re-read, as for the other two lines.
-    if (switch_pd_add_listener(&SwitchBattery::pdChanged, this))
-        IOLog("SwitchBattery: no PD controller events\n");
+    i2cFlight.begin();
+    const int err = tegra_i2c_read_async(kBus, &i2cReq, addr, reg, dst, len, &SwitchBattery::i2cCallback, this);
+    if (err) {
+        i2cFlight.abort();
+        stepErr = err;
+        return false;
+    }
     return true;
 }
 
-void SwitchBattery::free()
+bool SwitchBattery::submitWrite(uint8_t addr, uint8_t reg, const void *src, size_t len)
 {
-    for (auto *&alert : alerts) {
-        if (!alert)
-            continue;
-        alert->disable();
-        if (loop)
-            loop->removeEventSource(alert);
-        OSSafeReleaseNULL(alert);
+    if (addr != kGauge && addr != kCharger) {
+        stepErr = TEGRA_I2C_EINVAL;
+        return false;
     }
-    if (timer) {
-        timer->cancelTimeout();
-        if (loop)
-            loop->removeEventSource(timer);
-        timer->release();
+    i2cFlight.begin();
+    const int err = tegra_i2c_write_async(kBus, &i2cReq, addr, reg, src, len, &SwitchBattery::i2cCallback, this);
+    if (err) {
+        i2cFlight.abort();
+        stepErr = err;
+        return false;
     }
-#if SWITCH_IPSW_KIND_24B119
-    if (storeSave) {
-        storeSave->cancelTimeout();
-        if (loop)
-            loop->removeEventSource(storeSave);
-        OSSafeReleaseNULL(storeSave);
-    }
-#endif
-    OSSafeReleaseNULL(loop);
-#if SWITCH_IPSW_KIND_24B119
-    if (pack) {
-        pack->unpublish(this);
-        OSSafeReleaseNULL(pack);
-    }
-    OSSafeReleaseNULL(shipChargeLimit);
-#endif
-    OSSafeReleaseNULL(serialString);
-    SWITCH_BATTERY_SUPER::free();
+    return true;
 }
 
-bool SwitchBattery::identify()
+void SwitchBattery::drainI2c()
 {
-    uint8_t name[2] = {};
-    uint8_t vendor = 0;
-    int err = tegra_i2c_init(kBus);
-    if (!err)
-        err = tegra_i2c_read(kBus, kGauge, DevName, name, sizeof(name));
-    if (!err)
-        err = tegra_i2c_read(kBus, kCharger, bq::VendorPart, &vendor, 1);
-    if (!err && (name[0] | static_cast<unsigned>(name[1]) << 8) == 0x00ac && vendor == 0x2f) {
-        uint8_t found[11] = {};
-        const bool foundRead = reportAsFound(found);
-        managed = foundRead && setUpCharger(found);  // no snapshot to fall back to: read only
-        if (!managed)
-            (void)startMode(nullptr, nullptr);
+    if (!i2cFlight.drainTimeoutMs(500))
+        IOLog("SwitchBattery: I2C transfer still in flight after 500 ms\n");
+}
+
+bool SwitchBattery::acquireChargerForPhase()
+{
+    if (chargerTokenHeld)
+        return true;
+    if (tryAcquireChargerAsync()) {
+        chargerTokenHeld = true;
         return true;
     }
-    if (!reportedFailure) {
-        IOLog("SwitchBattery: MAX17050/BQ24193 not found on I2C1 (err %d, dev 0x%02x%02x, vendor 0x%02x)\n", err,
-              name[1], name[0], vendor);
-        reportedFailure = true;
-    }
+    waitingForCharger = true;
     return false;
 }
 
-// One line with the charger as an earlier boot, the bootloader or the chip's own reset left it, before any write.
-bool SwitchBattery::reportAsFound(uint8_t found[11])
+void SwitchBattery::releaseChargerToken()
 {
-    uint8_t latched = 0;
-    uint8_t now = 0;
-    const int err = readCharger(found, &latched, &now);
-    found[9] = now;
-    found[10] = latched;
-    if (err) {
-        IOLog("SwitchBattery: BQ24193 as found: read failed (I2C %d): charger left alone, read only\n", err);
-        return false;
+    if (!chargerTokenHeld)
+        return;
+    chargerTokenHeld = false;
+    releaseCharger();
+}
+
+void SwitchBattery::resetSteps()
+{
+    stepCount = 0;
+    stepIdx = 0;
+    stepSub = 0;
+    stepErr = 0;
+}
+
+void SwitchBattery::addStep(const I2cStep &s)
+{
+    if (stepCount >= kMaxSteps)
+        panic("SwitchBattery: I2C step queue overflow");
+    steps[stepCount++] = s;
+}
+
+void SwitchBattery::queueRead(uint8_t addr, uint8_t reg, uint8_t *dst, uint8_t len, bool updateFaults)
+{
+    I2cStep s = {};
+    s.kind = StepKind::Read;
+    s.addr = addr;
+    s.reg = reg;
+    s.dst = dst;
+    s.len = len;
+    s.updateFaults = updateFaults;
+    addStep(s);
+}
+
+void SwitchBattery::queueWrite(uint8_t addr, uint8_t reg, const uint8_t *data, uint8_t len, bool ignoreErr)
+{
+    I2cStep s = {};
+    s.kind = StepKind::Write;
+    s.addr = addr;
+    s.reg = reg;
+    s.len = len;
+    s.ignoreErr = ignoreErr;
+    for (unsigned i = 0; i < len && i < sizeof(s.tx); ++i)
+        s.tx[i] = data[i];
+    addStep(s);
+}
+
+void SwitchBattery::queueGaugeWrite(uint8_t reg, uint16_t value)
+{
+    const uint8_t b[2] = {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8)};
+    queueWrite(kGauge, reg, b, 2);
+}
+
+void SwitchBattery::queueChargerUpdate(uint8_t reg, uint8_t mask, uint8_t value, bool ignoreErr)
+{
+    I2cStep s = {};
+    s.kind = StepKind::ChargerRmw;
+    s.addr = kCharger;
+    s.reg = reg;
+    s.mask = mask;
+    s.val = value;
+    s.ignoreErr = ignoreErr;
+    addStep(s);
+}
+
+void SwitchBattery::queueWriteCharger(const charge::Decision &d)
+{
+    const charge::ChargerSetting s = charge::chargerSetting(d);
+    queueChargerUpdate(bq::TerminationTimer, charge::kReg05Mask, s.reg05);
+    queueChargerUpdate(bq::ChargeCurrent, bq::kIchgMask | bq::kForce20Pct, s.reg02);
+    queueChargerUpdate(bq::PreChargeTermination, 0xff, s.reg03);
+    queueChargerUpdate(bq::ChargeVoltage, bq::kVregMask, s.reg04);
+    queueChargerUpdate(bq::IrThermal, charge::kReg06Mask, s.reg06);
+    queueChargerUpdate(bq::InputSource, bq::kVindpmMask, charge::kReg00Vindpm);
+}
+
+void SwitchBattery::queueWatchdog()
+{
+    I2cStep s = {};
+    s.kind = StepKind::Watchdog;
+    s.addr = kCharger;
+    s.reg = bq::TerminationTimer;
+    addStep(s);
+}
+
+void SwitchBattery::queueReg01(const bool *chargeAllowed, const bool *managedVal, bool record, bool ignoreErr)
+{
+    I2cStep s = {};
+    s.kind = StepKind::Reg01;
+    s.addr = kCharger;
+    s.reg = bq::PowerOnConfig;
+    if (chargeAllowed) {
+        s.hasCharge = true;
+        s.chargeVal = *chargeAllowed;
     }
+    if (managedVal) {
+        s.hasManaged = true;
+        s.managedVal = *managedVal;
+    }
+    s.recordReg01 = record;
+    s.ignoreErr = ignoreErr;
+    addStep(s);
+}
+
+void SwitchBattery::queueApplySteps(const charge::Decision &from, const charge::Decision &next)
+{
+    const charge::ChargerSetting s = charge::chargerSetting(next);
+    const bool charges = next.charge;
+    if (!charge::raises(from, next)) {
+        queueReg01(&charges, nullptr, false);
+        queueChargerUpdate(bq::ChargeCurrent, bq::kIchgMask | bq::kForce20Pct, s.reg02);
+        queueChargerUpdate(bq::ChargeVoltage, bq::kVregMask, s.reg04);
+    } else {
+        queueChargerUpdate(bq::ChargeVoltage, bq::kVregMask, s.reg04);
+        queueChargerUpdate(bq::ChargeCurrent, bq::kIchgMask | bq::kForce20Pct, s.reg02);
+        queueReg01(&charges, nullptr, false);
+    }
+}
+
+void SwitchBattery::startSteps()
+{
+    stepIdx = 0;
+    stepSub = 0;
+    stepErr = 0;
+    advanceStep();
+}
+
+void SwitchBattery::advanceStep()
+{
+    while (stepIdx < stepCount) {
+        const I2cStep &s = steps[stepIdx];
+        switch (s.kind) {
+        case StepKind::Read:
+            if (submitRead(s.addr, s.reg, s.dst, s.len))
+                return;
+            break;
+        case StepKind::Write:
+            if (submitWrite(s.addr, s.reg, s.tx, s.len))
+                return;
+            break;
+        case StepKind::ChargerRmw:
+            if (submitRead(kCharger, s.reg, stepScratch, 1))
+                return;
+            break;
+        case StepKind::Watchdog:
+            if (gManaged && !__atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE)) {
+                ++stepIdx;
+                stepSub = 0;
+                continue;
+            }
+            if (submitRead(kCharger, bq::TerminationTimer, stepScratch, 1))
+                return;
+            break;
+        case StepKind::Reg01:
+            if (s.hasCharge)
+                gChargeAllowed = s.chargeVal;
+            if (s.hasManaged)
+                gManaged = s.managedVal;
+            if (gManaged && !__atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE)) {
+                stepSub = 2;
+                if (submitRead(kCharger, bq::PowerOnConfig, stepScratch, 1))
+                    return;
+            } else {
+                stepSub = 0;
+                if (submitRead(kCharger, bq::TerminationTimer, stepScratch, 1))
+                    return;
+            }
+            break;
+        case StepKind::GaugeAlertsOn:
+            if (submitRead(kGauge, Config, stepScratch, 2))
+                return;
+            break;
+        case StepKind::GaugeClearAlert:
+            if (submitRead(kGauge, Status, stepScratch, 2))
+                return;
+            break;
+        }
+        if (s.ignoreErr) {
+            ++stepIdx;
+            stepSub = 0;
+            continue;
+        }
+        onPhaseComplete();
+        return;
+    }
+    onPhaseComplete();
+}
+
+void SwitchBattery::i2cDoneFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *self = OSDynamicCast(SwitchBattery, owner);
+    if (!self || self->phase == FsmPhase::Idle)
+        return;
+    if (self->asleep) {
+        self->releaseChargerToken();
+        self->phase = FsmPhase::Idle;
+        return;
+    }
+    const int status = self->i2cFlight.status();
+    const I2cStep &s = self->steps[self->stepIdx];
+    if (status != TEGRA_I2C_OK) {
+        if (!s.ignoreErr) {
+            self->stepErr = status;
+            self->onPhaseComplete();
+            return;
+        }
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    }
+    switch (s.kind) {
+    case StepKind::Read:
+        if (s.updateFaults && s.dst)
+            __atomic_fetch_or(&gFaultsSeen, *s.dst, __ATOMIC_ACQ_REL);
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    case StepKind::Write:
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    case StepKind::ChargerRmw:
+        if (self->stepSub == 0) {
+            const uint8_t cur = self->stepScratch[0];
+            const unsigned bits = s.mask;
+            const uint8_t next = static_cast<uint8_t>((cur & ~bits) | (s.val & bits));
+            if (next != cur) {
+                self->stepSub = 1;
+                if (self->submitWrite(kCharger, s.reg, &next, 1))
+                    return;
+                if (!s.ignoreErr) {
+                    self->onPhaseComplete();
+                    return;
+                }
+            }
+        }
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    case StepKind::Watchdog:
+        if (self->stepSub == 0) {
+            uint8_t next = self->stepScratch[0];
+            if (watchdogNeedsWrite(self->stepScratch[0], &next)) {
+                self->stepSub = 1;
+                if (self->submitWrite(kCharger, bq::TerminationTimer, &next, 1))
+                    return;
+                if (!s.ignoreErr) {
+                    self->onPhaseComplete();
+                    return;
+                }
+            } else {
+                watchdogFinishWrite();
+            }
+        } else {
+            watchdogFinishWrite();
+        }
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    case StepKind::Reg01:
+        if (self->stepSub == 0) {
+            uint8_t next = self->stepScratch[0];
+            if (watchdogNeedsWrite(self->stepScratch[0], &next)) {
+                self->stepSub = 1;
+                if (self->submitWrite(kCharger, bq::TerminationTimer, &next, 1))
+                    return;
+                if (!s.ignoreErr) {
+                    self->onPhaseComplete();
+                    return;
+                }
+            } else {
+                watchdogFinishWrite();
+                self->stepSub = 2;
+                if (self->submitRead(kCharger, bq::PowerOnConfig, self->stepScratch, 1))
+                    return;
+                if (!s.ignoreErr) {
+                    self->onPhaseComplete();
+                    return;
+                }
+            }
+        } else if (self->stepSub == 1) {
+            watchdogFinishWrite();
+            self->stepSub = 2;
+            if (self->submitRead(kCharger, bq::PowerOnConfig, self->stepScratch, 1))
+                return;
+            if (!s.ignoreErr) {
+                self->onPhaseComplete();
+                return;
+            }
+        } else if (self->stepSub == 2) {
+            const uint8_t cur = self->stepScratch[0];
+            const uint8_t next = reg01Desired(cur);
+            if (s.recordReg01) {
+                self->lastReg01Was = cur;
+                self->lastReg01Now = next;
+                self->lastReg01Boosting = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+            }
+            if (next != cur) {
+                self->stepSub = 3;
+                if (self->submitWrite(kCharger, bq::PowerOnConfig, &next, 1))
+                    return;
+                if (!s.ignoreErr) {
+                    self->onPhaseComplete();
+                    return;
+                }
+            }
+        }
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    case StepKind::GaugeAlertsOn:
+        if (self->stepSub == 0) {
+            const uint16_t cfg = le16(self->stepScratch);
+            if ((static_cast<unsigned>(cfg) & kConfigAlerts) != kConfigAlerts) {
+                const uint16_t val = static_cast<uint16_t>(static_cast<unsigned>(cfg) | kConfigAlerts);
+                const uint8_t b[2] = {static_cast<uint8_t>(val), static_cast<uint8_t>(val >> 8)};
+                self->stepSub = 1;
+                if (self->submitWrite(kGauge, Config, b, 2))
+                    return;
+                self->onPhaseComplete();
+                return;
+            }
+        }
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    case StepKind::GaugeClearAlert:
+        if (self->stepSub == 0) {
+            const uint16_t st = le16(self->stepScratch);
+            if (st & ~kStatusKeep) {
+                const uint16_t val = static_cast<uint16_t>(st & kStatusKeep);
+                const uint8_t b[2] = {static_cast<uint8_t>(val), static_cast<uint8_t>(val >> 8)};
+                self->stepSub = 1;
+                if (self->submitWrite(kGauge, Status, b, 2))
+                    return;
+                self->onPhaseComplete();
+                return;
+            }
+        }
+        ++self->stepIdx;
+        self->stepSub = 0;
+        self->advanceStep();
+        return;
+    }
+}
+
+void SwitchBattery::cancelRamp()
+{
+    rampActive = false;
+    needRampStep = false;
+    if (rampTimer)
+        rampTimer->cancelTimeout();
+}
+
+void SwitchBattery::kickFsm()
+{
+    if (asleep || phase != FsmPhase::Idle)
+        return;
+    if (needEndPd) {
+        if (!acquireChargerForPhase())
+            return;
+        needEndPd = false;
+        beginEndPdInput();
+        return;
+    }
+    if (needRequestApply) {
+        if (!acquireChargerForPhase())
+            return;
+        needRequestApply = false;
+        beginRequestApply();
+        return;
+    }
+    if (needRampStep) {
+        if (!rampActive) {
+            needRampStep = false;
+        } else {
+            if (!acquireChargerForPhase())
+                return;
+            needRampStep = false;
+            beginRampStep();
+            return;
+        }
+    }
+    if (needRefresh) {
+        needRefresh = false;
+        if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE)) {
+            startIdentifyDev();
+        } else {
+            ++refreshes;
+            startRefreshRead();
+        }
+    }
+}
+
+void SwitchBattery::chargerReadyFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *self = OSDynamicCast(SwitchBattery, owner);
+    if (!self || self->asleep || !self->waitingForCharger)
+        return;
+    self->waitingForCharger = false;
+    if (self->phase == FsmPhase::IdentifyTemp) {
+        self->beginIdentifySetupOrFallback();
+        return;
+    }
+    if (self->phase == FsmPhase::IdentifyStartMode) {
+        if (!self->acquireChargerForPhase())
+            return;
+        self->resetSteps();
+        self->queueReg01(nullptr, nullptr, true);
+        self->startSteps();
+        return;
+    }
+    if (self->phase == FsmPhase::RefreshRead) {
+        self->beginRefreshManage();
+        return;
+    }
+    self->kickFsm();
+}
+
+void SwitchBattery::beginIdentifySetupOrFallback()
+{
+    if (!acquireChargerForPhase())
+        return;
+    if (idTempErr) {
+        __builtin_memset(setupNow, 0, sizeof(setupNow));
+        rampWriteErr = idTempErr;
+        phase = FsmPhase::IdentifyFallback;
+        resetSteps();
+        for (uint8_t reg = bq::ChargeCurrent; reg <= bq::IrThermal; ++reg)
+            queueWrite(kCharger, reg, &idFound[reg], 1, true);
+        queueChargerUpdate(bq::InputSource, bq::kVindpmMask, idFound[bq::InputSource], true);
+        const bool allowed = decision.charge;
+        const bool no = false;
+        queueReg01(&allowed, &no, true, true);
+        queueChargerUpdate(bq::PowerOnConfig, bq::kSysMinMask, idFound[bq::PowerOnConfig], true);
+        startSteps();
+        return;
+    }
+    phase = FsmPhase::IdentifySetup;
+    __builtin_memset(setupNow, 0, sizeof(setupNow));
+    resetSteps();
+    queueWriteCharger(decision);
+    const bool charges = decision.charge;
+    const bool yes = true;
+    queueReg01(&charges, &yes, true);
+    queueRead(kCharger, bq::InputSource, setupNow, 9);
+    queueRead(kCharger, bq::Fault, &setupFaults[0], 1, true);
+    queueRead(kCharger, bq::Fault, &setupFaults[1], 1, true);
+    startSteps();
+}
+
+void SwitchBattery::reportAsFoundLine(const uint8_t found[11])
+{
     static const char *const kVbus[] = {"none", "USB host", "adapter", "OTG"};
     static const char *const kCharge[] = {"not charging", "pre-charge", "fast charge", "done"};
+    const uint8_t now = found[9];
+    const uint8_t latched = found[10];
     IOLog("SwitchBattery: BQ24193 as found: REG00-09 %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x/%02x: input "
           "limit %u mA%s, VINDPM %u mV, ICHG %u mA%s, VREG %u mV, watchdog %u s, safety timer %s, VBUS %s%s%s, %s, %s "
           "mode\n",
@@ -829,104 +1375,377 @@ bool SwitchBattery::reportAsFound(uint8_t found[11])
           kVbus[bq::vbusStat(found[8])], (found[8] & bq::kPowerGood) ? ", power good" : "",
           (found[8] & bq::kDpm) ? ", in DPM" : "", kCharge[bq::chargeStat(found[8])],
           ((static_cast<unsigned>(latched) | now) & bq::kFaultWatchdog) ? "default" : "host");
-    return true;
 }
 
-// The settings (file comment); a chip that does not take them is put back as found, with one line.
-bool SwitchBattery::setUpCharger(const uint8_t found[11])
+void SwitchBattery::startIdentifyDev()
 {
-    uint16_t temp = 0;
-    int err = gaugeWord(Temp, &temp);
-    const int centi = static_cast<int16_t>(temp) * 100 / 256;
-    char celsius[16];
-    formatCentiC(celsius, sizeof(celsius), centi);
-    if (!err && (!temp || centi < charge::kPlausibleMinCentiC || centi > charge::kPlausibleMaxCentiC)) {
-        IOLog("SwitchBattery: battery temperature %s C (TEMP 0x%04x) is not plausible: charger left as found, read "
-              "only\n",
-              celsius, temp);
-        return false;
-    }
-    zone = charge::nextZone(charge::Zone::Cold, centi);  // from no charge: the entry margins apply
-    zoneControl = true;
-    decision = charge::decide(zone, requests);
-    if (!err)
-        err = writeCharger(decision);
-    const bool charges = decision.charge;
-    const bool yes = true;
-    if (!err)
-        err = startMode(&charges, &yes);
-    uint8_t now[9] = {};
-    uint8_t latched = 0;
-    uint8_t current = 0;
-    if (!err)
-        err = readCharger(now, &latched, &current);
-    if (!err && chargerMatches(now, decision)) {
-        __atomic_store_n(&gFaultsSeen, 0, __ATOMIC_RELEASE);  // the as-found faults (default mode) are not news
-        IOLog("SwitchBattery: charger set: VINDPM %u mV, ICHG %u mA, VREG %u mV, pre-charge/termination %u/%u mA, "
-              "watchdog off, safety timer off, battery %s C (%s%s)\n",
-              bq::decodeInputVoltage(now[0]), bq::decodeChargeCurrent(now[2]), bq::decodeChargeVoltage(now[4]),
-              charge::kPreChargeMA, charge::kTerminationMA, celsius, charge::zoneName(zone),
-              charge::zoneCharges(zone) ? "" : ": charging off");
-        return true;
-    }
-    // Back as found (REG02-REG06 and REG00's VINDPM; REG00's IINLIM was not touched); REG01 still charges, but only
-    // within the temperature zones that charge (zoneControl: the one thing kept, as it only ever stops charging).
-    for (uint8_t reg = bq::ChargeCurrent; reg <= bq::IrThermal; ++reg) {
-        (void)tegra_i2c_write(kBus, kCharger, reg, &found[reg], 1);
-    }
-    (void)chargerUpdate(bq::InputSource, bq::kVindpmMask, found[bq::InputSource]);
-    const bool allowed = decision.charge;
-    const bool no = false;
-    (void)startMode(&allowed, &no);
-    if (IOLock *lock = boostLock()) {  // SYS_MIN as found (REG01's other bits are the arbiter's)
-        IOLockLock(lock);
-        (void)chargerUpdate(bq::PowerOnConfig, bq::kSysMinMask, found[bq::PowerOnConfig]);
-        IOLockUnlock(lock);
-    }
-    IOLog("SwitchBattery: charger setup did not take (I2C %d, REG00-06 %02x %02x %02x %02x %02x %02x %02x): left as "
-          "found but for charging on/off by temperature\n",
-          err, now[0], now[1], now[2], now[3], now[4], now[5], now[6]);
-    return false;
+    phase = FsmPhase::IdentifyDev;
+    idDev[0] = idDev[1] = 0;
+    idVendor = 0;
+    resetSteps();
+    queueRead(kGauge, DevName, idDev, 2);
+    queueRead(kCharger, bq::VendorPart, &idVendor, 1);
+    startSteps();
 }
 
-bool SwitchBattery::refresh()
+void SwitchBattery::startRefreshRead()
 {
-    Reading r = {};
-    const int err = readAll(&r);
-    if (err) {
-        if (!reportedFailure)
-            IOLog("SwitchBattery: read failed (%d), keeping last values\n", err);
-        reportedFailure = true;
-        storeTemperature(false, 0);
-        return false;
+    phase = FsmPhase::RefreshRead;
+    curReading = {};
+    resetSteps();
+    for (unsigned i = 0; i < 10; ++i)
+        queueRead(kGauge, kGaugeReadRegs[i], gaugeBuf[i], 2);
+    queueRead(kCharger, bq::InputSource, curReading.charger, 9);
+    queueRead(kCharger, bq::Fault, &refreshFaults[0], 1, true);
+    queueRead(kCharger, bq::Fault, &refreshFaults[1], 1, true);
+    startSteps();
+}
+
+void SwitchBattery::beginRefreshManage()
+{
+    const bool pdBlocked = __atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE);
+    const bool applied = __atomic_load_n(&appliedPd, __ATOMIC_ACQUIRE);
+    const bool needInput =
+        managed || pdBlocked || (applied && (!curPd.inputLimit || (curReading.charger[bq::InputSource] & bq::kHiZ)));
+    if (!managed && !zoneControl && !needInput) {
+        publishRefresh();
+        startArmGauge();
+        return;
     }
-    reportedFailure = false;
-    storeTemperature(true, r.milliCelsius);
-    lastCentiCelsius = r.centiCelsius;
-    const PdSnapshot pd = unpackPd(__atomic_load_n(&pdWord, __ATOMIC_ACQUIRE));
+    if (!acquireChargerForPhase())
+        return;
+    phase = FsmPhase::RefreshManage;
+    boosting = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+    manageZoneChanged = false;
+    manageLogReg01 = false;
+    followZoneChanged = false;
+    inputHiZChanged = false;
+    inputDirectReadback = false;
+    resetSteps();
+
     if (managed) {
-        manage(r);
+        if ((curReading.fault & bq::kFaultWatchdog) || !chargerMatches(curReading.charger, decision)) {
+            if (++lostInARow > kLostLimit) {
+                const bool allowed = decision.charge;
+                const bool no = false;
+                queueReg01(&allowed, &no, false);
+                managed = false;
+                IOLog("SwitchBattery: charger keeps losing its settings (REG00-06 %02x %02x %02x %02x %02x %02x %02x, "
+                      "REG09 %#x): left alone from now but for charging on/off by temperature\n",
+                      curReading.charger[0], curReading.charger[1], curReading.charger[2], curReading.charger[3],
+                      curReading.charger[4], curReading.charger[5], curReading.charger[6], curReading.fault);
+            } else {
+                IOLog("SwitchBattery: charger settings lost (REG00-06 %02x %02x %02x %02x %02x %02x %02x, REG09 %#x): "
+                      "set again\n",
+                      curReading.charger[0], curReading.charger[1], curReading.charger[2], curReading.charger[3],
+                      curReading.charger[4], curReading.charger[5], curReading.charger[6], curReading.fault);
+                queueWriteCharger(decision);
+                statsDue = true;
+            }
+        } else {
+            lostInARow = 0;
+        }
+        if (managed) {
+            const charge::Zone next = charge::nextZone(zone, curReading.centiCelsius);
+            if (next != zone) {
+                const charge::Zone from = zone;
+                zone = next;
+                snprintf(manageApplyWhy, sizeof(manageApplyWhy), "%s -> %s", charge::zoneName(from),
+                         charge::zoneName(next));
+                const charge::Decision prev = decision;
+                decision = charge::decide(zone, requests);
+                manageApplyDecision = decision;
+                manageZoneChanged = true;
+                queueApplySteps(prev, decision);
+                statsDue = true;
+            }
+            queueReg01(nullptr, nullptr, true);
+            manageLogReg01 = true;
+        }
     } else if (zoneControl) {
-        followZone(r);
+        const charge::Zone next = charge::nextZone(zone, curReading.centiCelsius);
+        decision = charge::decide(next, requests);
+        const bool charges = decision.charge;
+        queueReg01(&charges, nullptr, false);
+        if (next != zone) {
+            followZoneFrom = zone;
+            zone = next;
+            followZoneChanged = true;
+            statsDue = true;
+        }
     }
-    if (managed || gPdInputBlocked || (appliedPd && (!pd.inputLimit || (r.charger[bq::InputSource] & bq::kHiZ))))
-        applyInput(r, pd);
-    // What the charger does now (manage may just have stopped or started it), for what is published below.
-    if (zoneControl && !tegra_i2c_read(kBus, kCharger, bq::SystemStatus, &r.charger[bq::SystemStatus], 1)) {
-        statusFields(&r);
+
+    const bool doInput =
+        managed || pdBlocked || (applied && (!curPd.inputLimit || (curReading.charger[bq::InputSource] & bq::kHiZ)));
+    if (doInput)
+        applyInput(curReading, curPd);
+
+    if (zoneControl && !inputDirectReadback)
+        queueRead(kCharger, bq::SystemStatus, &curReading.charger[bq::SystemStatus], 1);
+
+    startSteps();
+}
+
+void SwitchBattery::applyInput(Reading &r, const PdSnapshot &pd)
+{
+    const uint8_t reg00 = r.charger[bq::InputSource];
+    const bool hiZ = (reg00 & bq::kHiZ) != 0;
+    const bool pdBlocked = __atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE);
+    if (requests.inflowDisabled || (pdBlocked && !pd.inputLimit)) {
+        cancelRamp();
+        const bool watchdogNeedsOff = pdBlocked && (r.charger[bq::TerminationTimer] & bq::kWatchdogMask);
+        if (!boosting && (!hiZ || watchdogNeedsOff)) {
+            if (pdBlocked)
+                queueWatchdog();
+            queueChargerUpdate(bq::InputSource, bq::kHiZ, bq::kHiZ);
+            inputHiZChanged = true;
+            inputHiZHadHiZ = hiZ;
+            inputHiZForPd = pdBlocked;
+        }
+        return;
     }
-    // Power in that is not ours: SpringBoard lights the screen with the charging UI on this change ([IOS-SB]); with the
-    // panel off it is also a wake source, so the wake guarantee lights it if iPadOS does not (SwitchWake.h).
-    if (published && r.external && !wasExternal)
+    if (boosting || (!(r.charger[bq::SystemStatus] & bq::kPowerGood) && !hiZ)) {
+        if (boosting)
+            cancelRamp();
+        return;
+    }
+    const unsigned found = bq::decodeInputLimit(reg00);
+    unsigned target = found;
+    const char *why = "the charger's own detection";
+    if (pd.inputLimit) {
+        target = pd.inputLimit;
+        why = "USB-PD contract";
+        __atomic_store_n(&appliedPd, true, __ATOMIC_RELEASE);
+    } else if (__atomic_load_n(&appliedPd, __ATOMIC_ACQUIRE)) {
+        target = charge::kUnknownSourceMA;
+        why = "USB-PD contract withdrawn";
+    } else if (pd.pdSource) {
+        target = charge::kUnknownSourceMA;
+        why = "USB-PD source without our contract";
+    } else if (hiZ) {
+        target = charge::kUnknownSourceMA;
+        why = "out of Hi-Z, unknown source";
+    } else if (target < charge::kUnknownSourceMA) {
+        target = charge::kUnknownSourceMA;
+        why = "the charger's own detection, raised to 500 mA";
+    }
+    const uint8_t want = bq::encodeInputLimit(target);
+    if ((reg00 & bq::kIinlimMask) == want && !hiZ) {
+        cancelRamp();
+        if (pd.inputLimit) {
+            if (pdBlocked) {
+                __atomic_store_n(&gPdInputBlocked, false, __ATOMIC_RELEASE);
+                if (!requests.inflowDisabled)
+                    queueWatchdog();
+            }
+        } else {
+            __atomic_store_n(&appliedPd, false, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    uint8_t step = reg00 & bq::kIinlimMask;
+    const uint8_t floor = bq::encodeInputLimit(charge::kUnknownSourceMA);
+    if (want > step && step < floor)
+        step = floor;
+    if (want < step)
+        step = want;
+
+    rampReg00 = reg00;
+    rampFound = found;
+    rampHadHiZ = hiZ;
+    rampWant = want;
+    rampStep = step;
+    rampWhy = why;
+    rampPd = pd;
+    rampActive = true;
+    const unsigned keepHiZ = pdBlocked && step != want ? bq::kHiZ : 0;
+    const uint8_t next = static_cast<uint8_t>((reg00 & ~(bq::kHiZ | bq::kIinlimMask)) | keepHiZ | step);
+    queueChargerUpdate(bq::InputSource, bq::kHiZ | bq::kIinlimMask, static_cast<uint8_t>(keepHiZ | step));
+    rampReg00 = next;
+    if (step >= want) {
+        inputDirectReadback = true;
+    } else {
+        rampStep = static_cast<uint8_t>(step + 1);
+        rampTimer->setTimeoutMS(1);
+    }
+}
+
+void SwitchBattery::beginRampReadback(FsmPhase nextPhase)
+{
+    phase = nextPhase;
+    readbackReg00 = 0;
+    readbackReg02 = 0;
+    readbackReg08 = curReading.charger[bq::SystemStatus];
+    resetSteps();
+    if (!rampWriteErr) {
+        if (rampPd.inputLimit) {
+            if (__atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gPdInputBlocked, false, __ATOMIC_RELEASE);
+                if (!requests.inflowDisabled)
+                    queueWatchdog();
+            }
+        } else {
+            __atomic_store_n(&appliedPd, false, __ATOMIC_RELEASE);
+        }
+    }
+    queueRead(kCharger, bq::InputSource, &readbackReg00, 1);
+    queueRead(kCharger, bq::ChargeCurrent, &readbackReg02, 1);
+    if (zoneControl || nextPhase == FsmPhase::RampReadback)
+        queueRead(kCharger, bq::SystemStatus, &readbackReg08, 1);
+    startSteps();
+}
+
+void SwitchBattery::finishRampReadback(bool fromRampTimer)
+{
+    const int readErr = stepErr;
+    curReading.charger[bq::InputSource] = readErr ? rampReg00 : readbackReg00;
+    if (!readErr) {
+        curReading.charger[bq::ChargeCurrent] = readbackReg02;
+        curReading.charger[bq::SystemStatus] = readbackReg08;
+    }
+    char contract[40] = "";
+    if (rampPd.inputLimit)
+        snprintf(contract, sizeof(contract), " %u mV", rampPd.millivolts);
+    IOLog("SwitchBattery: input limit %u mA (was %u mA%s): %s%s; read back REG00 %#04x (IINLIM %u mA, VINDPM %u mV%s) "
+          "REG02 %#04x (ICHG %u mA)%s%s\n",
+          bq::decodeInputLimit(rampWant), rampFound, rampHadHiZ ? ", Hi-Z" : "", rampWhy ? rampWhy : "", contract,
+          readbackReg00, bq::decodeInputLimit(readbackReg00), bq::decodeInputVoltage(readbackReg00),
+          (readbackReg00 & bq::kHiZ) ? ", Hi-Z" : "", readbackReg02, bq::decodeChargeCurrent(readbackReg02),
+          (!readErr && (readbackReg00 & (bq::kHiZ | bq::kIinlimMask)) != rampWant) ? ": NOT what was written" : "",
+          rampWriteErr || readErr ? " (I2C error)" : "");
+    rampActive = false;
+    statsDue = true;
+    releaseChargerToken();
+    if (fromRampTimer) {
+        publishRampUpdate();
+#if SWITCH_STATS_POWER
+        stats(curReading, rampPd);
+        statsDue = false;
+#else
+        if (curReading.fault)
+            stats(curReading, rampPd);
+#endif
+        phase = FsmPhase::Idle;
+        kickFsm();
+    } else {
+        publishRefresh();
+        startArmGauge();
+    }
+}
+
+void SwitchBattery::beginRampStep()
+{
+    const PdSnapshot livePd = unpackPd(__atomic_load_n(&pdWord, __ATOMIC_ACQUIRE));
+    const bool pdBlocked = __atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE);
+    const bool boostNow = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+    if (!rampActive || requests.inflowDisabled || boostNow || (pdBlocked && !livePd.inputLimit) ||
+        livePd.inputLimit != rampPd.inputLimit) {
+        cancelRamp();
+        releaseChargerToken();
+        phase = FsmPhase::Idle;
+        kickFsm();
+        return;
+    }
+    phase = FsmPhase::RampStep;
+    const uint8_t step = rampStep;
+    const unsigned keepHiZ = pdBlocked && step != rampWant ? bq::kHiZ : 0;
+    rampReg00 = static_cast<uint8_t>((rampReg00 & ~(bq::kHiZ | bq::kIinlimMask)) | keepHiZ | step);
+    resetSteps();
+    queueChargerUpdate(bq::InputSource, bq::kHiZ | bq::kIinlimMask, static_cast<uint8_t>(keepHiZ | step));
+    startSteps();
+}
+
+void SwitchBattery::beginEndPdInput()
+{
+    const bool wasBlocked = __atomic_load_n(&gPdInputBlocked, __ATOMIC_ACQUIRE);
+    const bool wasApplied = __atomic_load_n(&appliedPd, __ATOMIC_ACQUIRE);
+    if (!wasBlocked && !wasApplied) {
+        releaseChargerToken();
+        phase = FsmPhase::Idle;
+        kickFsm();
+        return;
+    }
+    phase = FsmPhase::EndPdInput;
+    __atomic_store_n(&gPdInputBlocked, false, __ATOMIC_RELEASE);
+    const bool boostNow = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+    endPdResetApplied = !requests.inflowDisabled || boostNow;
+    resetSteps();
+    if (endPdResetApplied)
+        queueChargerUpdate(bq::InputSource, bq::kHiZ | bq::kIinlimMask, bq::encodeInputLimit(charge::kUnknownSourceMA));
+    if (!requests.inflowDisabled)
+        queueWatchdog();
+    startSteps();
+}
+
+void SwitchBattery::beginRequestApply()
+{
+    phase = FsmPhase::RequestApply;
+    resetSteps();
+    if (reqApplyManaged) {
+        queueApplySteps(reqApplyFrom, reqApplyNext);
+    } else {
+        const bool charges = reqApplyNext.charge;
+        queueReg01(&charges, nullptr, false);
+    }
+    startSteps();
+}
+
+void SwitchBattery::publishRampUpdate()
+{
+    Reading &r = curReading;
+    statusFields(&r);
+    const bool inflowOff = (zoneControl && requests.inflowDisabled) || (r.charger[bq::InputSource] & bq::kHiZ);
+    const bool charging = r.charging && !inflowOff;
+    const bool powerIn = r.external && !inflowOff;
+    setExternalConnected(powerIn);
+    if (__atomic_exchange_n(&gPowerIn, powerIn, __ATOMIC_RELEASE) != powerIn)
+        switch_thermal_dock_changed();
+    setExternalChargeCapable(powerIn);
+    setIsCharging(charging);
+    const bool rawExternal =
+        r.external || (inflowOff && rampPd.plugged && !__atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE));
+    setKey("AppleRawExternalConnected", rawExternal ? kOSBooleanTrue : kOSBooleanFalse);
+    const uint32_t notCharging = zoneControl && r.external && !charging ? decision.notChargingReason : 0;
+    setKeyNumber("NotChargingReason", notCharging);
+    charge::Decision shown = decision;
+    shown.notChargingReason = notCharging;
+    if (OSDictionary *data = chargerData(shown, r.charger[bq::InputSource], charging)) {
+        setKey("ChargerData", data);
+        data->release();
+    }
+    if (OSDictionary *adapter =
+            adapterDetails(r.external, r.charger[bq::InputSource], r.charger[bq::SystemStatus], rampPd)) {
+        setKey(kIOPMPSAdapterDetailsKey, adapter);
+        adapter->release();
+    }
+    updateStatus();
+}
+
+void SwitchBattery::publishRefresh()
+{
+    Reading &r = curReading;
+    statusFields(&r);
+    if (__atomic_load_n(&published, __ATOMIC_ACQUIRE) && r.external && !wasExternal)
         switch_wake_event(SWITCH_WAKE_POWER_IN);
     wasExternal = r.external;
     const bool inflowOff = (zoneControl && requests.inflowDisabled) || (r.charger[bq::InputSource] & bq::kHiZ);
     const bool charging = r.charging && !inflowOff;
     setBatteryInstalled(true);
     setExternalConnected(r.external && !inflowOff);
+    const bool powerIn = r.external && !inflowOff;
+    if (__atomic_exchange_n(&gPowerIn, powerIn, __ATOMIC_RELEASE) != powerIn)
+        switch_thermal_dock_changed();
     setExternalChargeCapable(r.external && !inflowOff);
     setIsCharging(charging);
-    setAtCriticalLevel(false);
+    const bool critical =
+        !r.external && (r.percent <= kCriticalPercent || (r.millivolts > 0 && r.millivolts <= kCriticalMilliVolts));
+    setAtCriticalLevel(critical);
+    const bool emcBoostOk = switch_emc_battery_boost_safe(emcBoostAllowed, r.external, r.percent, r.millivolts);
+    if (!emcBoostPublished || emcBoostOk != emcBoostAllowed) {
+        emcBoostAllowed = emcBoostOk;
+        emcBoostPublished = true;
+        switch_emc_set_battery_boost_allowed(emcBoostOk);
+    }
     setCurrentCapacity(r.percent);
     setMaxCapacity(100);
     setVoltage(r.millivolts);
@@ -936,8 +1755,9 @@ bool SwitchBattery::refresh()
     storeGauge(r.qh, r.avgMilliamps, r.milliamps, r.millivolts);
     setCycleCount(r.cycles);
     setKey(kIOPMFullyChargedKey, r.full ? kOSBooleanTrue : kOSBooleanFalse);
-    setKey("AppleRawExternalConnected", (r.external || (inflowOff && pd.plugged)) ? kOSBooleanTrue : kOSBooleanFalse);
-    // What iPadOS reads back about the charge ([IOS-PS], [IOS-TLC], [IOS-CLTM]); nothing claimed without the decision.
+    const bool rawExternal =
+        r.external || (inflowOff && curPd.plugged && !__atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE));
+    setKey("AppleRawExternalConnected", rawExternal ? kOSBooleanTrue : kOSBooleanFalse);
     const uint32_t notCharging = zoneControl && r.external && !charging ? decision.notChargingReason : 0;
     setKeyNumber("NotChargingReason", notCharging);
     setKeyNumber("ChargingOverride", zoneControl ? decision.chargingOverride : 0);
@@ -956,7 +1776,7 @@ bool SwitchBattery::refresh()
     setKeyNumber("AppleRawCurrentCapacity", r.rawCapacity);
     setKeyNumber("AppleRawMaxCapacity", r.fullCapacity);
     if (OSDictionary *adapter =
-            adapterDetails(r.external, r.charger[bq::InputSource], r.charger[bq::SystemStatus], pd)) {
+            adapterDetails(r.external, r.charger[bq::InputSource], r.charger[bq::SystemStatus], curPd)) {
         setKey(kIOPMPSAdapterDetailsKey, adapter);
         adapter->release();
     }
@@ -966,8 +1786,6 @@ bool SwitchBattery::refresh()
                    r.cycles,       r.percent,      r.full,           dateOfFirstUse};
     if (pack)
         pack->update(packReading, serialString);
-    // batteryintelligenced reads UpdateTime around the pack and bank: it goes to the registry with updateStatus, after
-    // them, and moves at every reading so a read that straddles one is retried.
     const uint64_t now = calendarSeconds();
     updateTime = updateTime < now ? now : updateTime + 1;
     if (OSNumber *n = OSNumber::withNumber(updateTime, 64)) {
@@ -977,279 +1795,499 @@ bool SwitchBattery::refresh()
     setKeyNumber("BatteryPackCount", 1);
 #endif
     updateStatus();
-    // Acknowledge: re-centre the gauge's windows (releases ALRT).
-    const uint16_t around = switch_max17050_talrt(r.milliCelsius);
-    const uint16_t window =
-        zoneControl ? charge::intersectWindows(charge::temperatureWindow(zone, r.centiCelsius), around) : around;
-    if (armGauge(r.rawPercent, window) && !reportedFailure)
-        IOLog("SwitchBattery: gauge alert setup failed\n");
-    if (r.fault)
-        statsDue = true;  // a charger fault is news
-#if SWITCH_STATS_POWER
-    if (statsDue || refreshes % kStatsEvery == 0) {
-        stats(r, pd);
-        statsDue = false;
-    }
-#else
-    if (r.fault)
-        stats(r, pd);
+    if (!__atomic_load_n(&published, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&published, true, __ATOMIC_RELEASE);
+#if SWITCH_IPSW_KIND_24B119
+        pack = AppleSmartBatteryPack::publish(this, packReading, serialString);
 #endif
+        registerService();
+        IOLog("SwitchBattery: started\n");
+    }
+    armRefreshTimer(timer, kRefreshMS);
+}
+
+void SwitchBattery::startArmGauge()
+{
+    phase = FsmPhase::RefreshArmGauge;
+    const uint16_t around = switch_max17050_talrt(curReading.milliCelsius);
+    const uint16_t window =
+        zoneControl ? charge::intersectWindows(charge::temperatureWindow(zone, curReading.centiCelsius), around)
+                    : around;
+    const unsigned pct = curReading.rawPercent;
+    resetSteps();
+    queueGaugeWrite(SAlrtTh, static_cast<uint16_t>((pct + 1) << 8 | (pct > 1 ? pct - 1 : 0)));
+    queueGaugeWrite(VAlrtTh, 0xff00);
+    queueGaugeWrite(TAlrtTh, window);
+    I2cStep alertsOn = {};
+    alertsOn.kind = StepKind::GaugeAlertsOn;
+    addStep(alertsOn);
+    I2cStep clearAlert = {};
+    clearAlert.kind = StepKind::GaugeClearAlert;
+    addStep(clearAlert);
+    startSteps();
+}
+
+void SwitchBattery::onPhaseComplete()
+{
+    switch (phase) {
+    case FsmPhase::IdentifyDev:
+        if (!stepErr && le16(idDev) == 0x00ac && idVendor == 0x2f) {
+            phase = FsmPhase::IdentifyFound;
+            __builtin_memset(idFound, 0, sizeof(idFound));
+            resetSteps();
+            queueRead(kCharger, bq::InputSource, idFound, 9);
+            queueRead(kCharger, bq::Fault, &idFound[10], 1, true);
+            queueRead(kCharger, bq::Fault, &idFound[9], 1, true);
+            startSteps();
+            return;
+        }
+        if (!reportedFailure) {
+            IOLog("SwitchBattery: MAX17050/BQ24193 not found on I2C1 (err %d, dev 0x%02x%02x, vendor 0x%02x)\n",
+                  stepErr, idDev[1], idDev[0], idVendor);
+            reportedFailure = true;
+        }
+        armRefreshTimer(timer, kIdentifyRetryMS);
+        phase = FsmPhase::Idle;
+        kickFsm();
+        return;
+
+    case FsmPhase::IdentifyFound:
+        if (stepErr) {
+            IOLog("SwitchBattery: BQ24193 as found: read failed (I2C %d): charger left alone, read only\n", stepErr);
+            managed = false;
+            phase = FsmPhase::IdentifyStartMode;
+            if (!acquireChargerForPhase())
+                return;
+            resetSteps();
+            queueReg01(nullptr, nullptr, true);
+            startSteps();
+            return;
+        }
+        reportAsFoundLine(idFound);
+        phase = FsmPhase::IdentifyTemp;
+        idTemp[0] = idTemp[1] = 0;
+        resetSteps();
+        queueRead(kGauge, Temp, idTemp, 2);
+        startSteps();
+        return;
+
+    case FsmPhase::IdentifyTemp: {
+        const uint16_t temp = le16(idTemp);
+        const int centi = static_cast<int16_t>(temp) * 100 / 256;
+        formatCentiC(idCelsius, sizeof(idCelsius), centi);
+        if (!stepErr && (!temp || centi < charge::kPlausibleMinCentiC || centi > charge::kPlausibleMaxCentiC)) {
+            IOLog("SwitchBattery: battery temperature %s C (TEMP 0x%04x) is not plausible: charger left as found, read "
+                  "only\n",
+                  idCelsius, temp);
+            managed = false;
+            phase = FsmPhase::IdentifyStartMode;
+            if (!acquireChargerForPhase())
+                return;
+            resetSteps();
+            queueReg01(nullptr, nullptr, true);
+            startSteps();
+            return;
+        }
+        zone = charge::nextZone(charge::Zone::Cold, centi);
+        zoneControl = true;
+        decision = charge::decide(zone, requests);
+        idTempErr = stepErr;
+        beginIdentifySetupOrFallback();
+        return;
+    }
+
+    case FsmPhase::IdentifySetup:
+        if (!stepErr)
+            logStartMode(0, lastReg01Was, lastReg01Now);
+        if (!stepErr && chargerMatches(setupNow, decision)) {
+            __atomic_store_n(&gFaultsSeen, 0, __ATOMIC_RELEASE);
+            managed = true;
+            IOLog("SwitchBattery: charger set: VINDPM %u mV, ICHG %u mA, VREG %u mV, pre-charge/termination %u/%u mA, "
+                  "watchdog off, safety timer off, battery %s C (%s%s)\n",
+                  bq::decodeInputVoltage(setupNow[0]), bq::decodeChargeCurrent(setupNow[2]),
+                  bq::decodeChargeVoltage(setupNow[4]), charge::kPreChargeMA, charge::kTerminationMA, idCelsius,
+                  charge::zoneName(zone), charge::zoneCharges(zone) ? "" : ": charging off");
+            releaseChargerToken();
+            startRefreshRead();
+            return;
+        }
+        phase = FsmPhase::IdentifyFallback;
+        {
+            const int savedErr = stepErr;
+            resetSteps();
+            for (uint8_t reg = bq::ChargeCurrent; reg <= bq::IrThermal; ++reg)
+                queueWrite(kCharger, reg, &idFound[reg], 1, true);
+            queueChargerUpdate(bq::InputSource, bq::kVindpmMask, idFound[bq::InputSource], true);
+            const bool allowed = decision.charge;
+            const bool no = false;
+            queueReg01(&allowed, &no, true, true);
+            queueChargerUpdate(bq::PowerOnConfig, bq::kSysMinMask, idFound[bq::PowerOnConfig], true);
+            rampWriteErr = savedErr;
+            startSteps();
+        }
+        return;
+
+    case FsmPhase::IdentifyFallback:
+        logStartMode(0, lastReg01Was, lastReg01Now);
+        IOLog("SwitchBattery: charger setup did not take (I2C %d, REG00-06 %02x %02x %02x %02x %02x %02x %02x): left "
+              "as found but for charging on/off by temperature\n",
+              rampWriteErr, setupNow[0], setupNow[1], setupNow[2], setupNow[3], setupNow[4], setupNow[5], setupNow[6]);
+        managed = false;
+        releaseChargerToken();
+        startRefreshRead();
+        return;
+
+    case FsmPhase::IdentifyStartMode:
+        logStartMode(stepErr, lastReg01Was, lastReg01Now);
+        releaseChargerToken();
+        startRefreshRead();
+        return;
+
+    case FsmPhase::RefreshRead:
+        if (stepErr) {
+            if (!reportedFailure)
+                IOLog("SwitchBattery: read failed (%d), keeping last values\n", stepErr);
+            reportedFailure = true;
+            storeTemperature(false, 0);
+            armRefreshTimer(timer, __atomic_load_n(&published, __ATOMIC_ACQUIRE) ? kRefreshMS : kIdentifyRetryMS);
+            phase = FsmPhase::Idle;
+            kickFsm();
+            return;
+        }
+        decodeReading(gaugeBuf, &curReading);
+        reportedFailure = false;
+        storeTemperature(true, curReading.milliCelsius);
+        lastCentiCelsius = curReading.centiCelsius;
+        lastPercent = curReading.percent;
+        lastMilliVolts = curReading.millivolts;
+        curPd = unpackPd(__atomic_load_n(&pdWord, __ATOMIC_ACQUIRE));
+        beginRefreshManage();
+        return;
+
+    case FsmPhase::RefreshManage: {
+        if (manageZoneChanged) {
+            const charge::ChargerSetting s = charge::chargerSetting(manageApplyDecision);
+            char celsius[16];
+            formatCentiC(celsius, sizeof(celsius), curReading.centiCelsius);
+            IOLog("SwitchBattery: battery %s C: %s, %s (ICHG %u mA, VREG %u mV%s%s%s)%s\n", celsius, manageApplyWhy,
+                  manageApplyDecision.charge ? "charging" : "charging off", bq::decodeChargeCurrent(s.reg02),
+                  bq::decodeChargeVoltage(s.reg04), requests.osInhibit ? ", inhibited by powerd" : "",
+                  requests.predictiveInhibit ? ", held by PowerUI" : "", requests.inflowDisabled ? ", inflow off" : "",
+                  stepErr ? " (I2C error: set again at the next reading)" : "");
+        }
+        if (manageLogReg01 && !stepErr) {
+            boosting = lastReg01Boosting;
+            if (lastReg01Was != lastReg01Now) {
+                IOLog("SwitchBattery: REG01 was %#x, set %#x (CHG_CONFIG %u)\n", lastReg01Was, lastReg01Now,
+                      (lastReg01Now & bq::kChgConfigMask) >> 4);
+            }
+        }
+        if (followZoneChanged) {
+            char celsius[16];
+            formatCentiC(celsius, sizeof(celsius), curReading.centiCelsius);
+            IOLog("SwitchBattery: battery %s C: %s -> %s, %s (charger otherwise as found)%s\n", celsius,
+                  charge::zoneName(followZoneFrom), charge::zoneName(zone),
+                  decision.charge ? "charging" : "charging off",
+                  stepErr ? " (I2C error: set again at the next reading)" : "");
+        }
+        if (inputHiZChanged) {
+            if (!stepErr) {
+                curReading.charger[bq::InputSource] |= bq::kHiZ;
+                if (inputHiZForPd)
+                    curReading.charger[bq::TerminationTimer] &= static_cast<uint8_t>(~bq::kWatchdogMask);
+            }
+            if (!inputHiZHadHiZ || stepErr) {
+                IOLog("SwitchBattery: input off (Hi-Z) for %s%s\n",
+                      inputHiZForPd ? "zero-current USB-PD" : "powerd's DisableInflow", stepErr ? " (I2C error)" : "");
+                statsDue = true;
+            }
+        }
+        if (inputDirectReadback) {
+            curReading.charger[bq::InputSource] = rampReg00;
+            rampWriteErr = stepErr;
+            beginRampReadback(FsmPhase::RefreshRampReadback);
+            return;
+        }
+        if (rampActive) {
+            if (stepErr) {
+                rampTimer->cancelTimeout();
+                rampWriteErr = stepErr;
+                beginRampReadback(FsmPhase::RefreshRampReadback);
+                return;
+            }
+            curReading.charger[bq::InputSource] = rampReg00;
+        }
+        releaseChargerToken();
+        publishRefresh();
+        startArmGauge();
+        return;
+    }
+
+    case FsmPhase::RefreshRampReadback:
+        finishRampReadback(false);
+        return;
+
+    case FsmPhase::RefreshArmGauge:
+        if (stepErr && !reportedFailure)
+            IOLog("SwitchBattery: gauge alert setup failed\n");
+        if (curReading.fault)
+            statsDue = true;
+        if (!rampActive) {
+#if SWITCH_STATS_POWER
+            if (statsDue || refreshes % kStatsEvery == 0) {
+                stats(curReading, curPd);
+                statsDue = false;
+            }
+#else
+            if (curReading.fault)
+                stats(curReading, curPd);
+#endif
+        }
+        phase = FsmPhase::Idle;
+        kickFsm();
+        return;
+
+    case FsmPhase::RampStep:
+        if (stepErr || rampStep >= rampWant) {
+            rampWriteErr = stepErr;
+            beginRampReadback(FsmPhase::RampReadback);
+            return;
+        }
+        ++rampStep;
+        releaseChargerToken();
+        rampTimer->setTimeoutMS(1);
+        phase = FsmPhase::Idle;
+        kickFsm();
+        return;
+
+    case FsmPhase::RampReadback:
+        finishRampReadback(true);
+        return;
+
+    case FsmPhase::EndPdInput:
+        if (!stepErr && endPdResetApplied)
+            __atomic_store_n(&appliedPd, false, __ATOMIC_RELEASE);
+        if (stepErr)
+            IOLog("SwitchBattery: USB-PD input release failed (I2C %d)\n", stepErr);
+        releaseChargerToken();
+        phase = FsmPhase::Idle;
+        kickFsm();
+        return;
+
+    case FsmPhase::RequestApply:
+        if (reqApplyManaged) {
+            const charge::ChargerSetting s = charge::chargerSetting(reqApplyNext);
+            char celsius[16];
+            formatCentiC(celsius, sizeof(celsius), reqApplyTemp);
+            IOLog("SwitchBattery: battery %s C: iPadOS request, %s (ICHG %u mA, VREG %u mV%s%s%s)%s\n", celsius,
+                  reqApplyNext.charge ? "charging" : "charging off", bq::decodeChargeCurrent(s.reg02),
+                  bq::decodeChargeVoltage(s.reg04), requests.osInhibit ? ", inhibited by powerd" : "",
+                  requests.predictiveInhibit ? ", held by PowerUI" : "", requests.inflowDisabled ? ", inflow off" : "",
+                  stepErr ? " (I2C error: set again at the next reading)" : "");
+        }
+        releaseChargerToken();
+        phase = FsmPhase::Idle;
+        kickFsm();
+        return;
+
+    case FsmPhase::Idle:
+        return;
+    }
+}
+
+bool SwitchBattery::start(IOService *provider)
+{
+    if (!SWITCH_BATTERY_SUPER::start(provider))
+        return false;
+    loop = IOWorkLoop::workLoop();
+    // Create `timer` before `rampTimer` so the main refresh timer stays the first timer owned by this service.
+    timer = loop ? IOTimerEventSource::timerEventSource(this, &SwitchBattery::timerFired) : nullptr;
+    rampTimer = loop ? IOTimerEventSource::timerEventSource(this, &SwitchBattery::rampTimerFired) : nullptr;
+    i2cDone = loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchBattery::i2cDoneFired) : nullptr;
+    pdSignal = loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchBattery::pdSignalFired) : nullptr;
+    chargerReadySignal =
+        loop ? IOInterruptEventSource::interruptEventSource(this, &SwitchBattery::chargerReadyFired) : nullptr;
+    pdSignalLock = IOSimpleLockAlloc();
+    const bool i2cFlightOk = i2cFlight.init();
+    if (!loop || !timer || !rampTimer || !i2cDone || !pdSignal || !chargerReadySignal || !pdSignalLock ||
+        !i2cFlightOk || loop->addEventSource(timer) != kIOReturnSuccess ||
+        loop->addEventSource(rampTimer) != kIOReturnSuccess || loop->addEventSource(i2cDone) != kIOReturnSuccess ||
+        loop->addEventSource(pdSignal) != kIOReturnSuccess ||
+        loop->addEventSource(chargerReadySignal) != kIOReturnSuccess) {
+        IOLog("SwitchBattery: work loop setup failed\n");
+        SWITCH_BATTERY_SUPER::stop(provider);
+        return false;
+    }
+    i2cDone->enable();
+    pdSignal->enable();
+    chargerReadySignal->enable();
+    setName("SwitchBattery");
+    attachAlerts();
+    (void)tegra_i2c_init(kBus);
+#if SWITCH_IPSW_KIND_24B119
+    storeLock = IOLockAlloc();
+    storeSaveCall = storeLock ? thread_call_allocate_with_options(&SwitchBattery::saveStoredWorker, this,
+                                                                  THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE)
+                              : nullptr;
+    if (!storeSaveCall)
+        IOLog("SwitchBattery: no NVRAM save worker: powerd's battery data lasts until the next boot\n");
+    restoreStored();
+#endif
+    __atomic_store_n(&gBatteryService, this, __ATOMIC_RELEASE);
+    if (switch_pd_add_listener(&SwitchBattery::pdChanged, this)) {
+        IOLog("SwitchBattery: no PD controller events\n");
+    } else {
+        pdListening = true;
+    }
+    timer->setTimeoutMS(1);
     return true;
 }
 
-// The charger, after every reading: settings still there, the zone, REG01, the input limit.
-void SwitchBattery::manage(Reading &r)
+void SwitchBattery::stop(IOService *provider)
 {
-    if ((r.fault & bq::kFaultWatchdog) || !chargerMatches(r.charger, decision)) {
-        if (++lostInARow > kLostLimit) {
-            const bool allowed = decision.charge;
-            const bool no = false;
-            (void)applyReg01(&allowed, &no, nullptr, nullptr, nullptr);
-            managed = false;  // zoneControl stays: charging still stops outside 4-51 C
-            IOLog("SwitchBattery: charger keeps losing its settings (REG00-06 %02x %02x %02x %02x %02x %02x %02x, "
-                  "REG09 %#x): left alone from now but for charging on/off by temperature\n",
-                  r.charger[0], r.charger[1], r.charger[2], r.charger[3], r.charger[4], r.charger[5], r.charger[6],
-                  r.fault);
-            return;
-        }
-        IOLog("SwitchBattery: charger settings lost (REG00-06 %02x %02x %02x %02x %02x %02x %02x, REG09 %#x): set "
-              "again\n",
-              r.charger[0], r.charger[1], r.charger[2], r.charger[3], r.charger[4], r.charger[5], r.charger[6],
-              r.fault);
-        (void)writeCharger(decision);
-        statsDue = true;
+    SwitchBattery *expected = this;
+    (void)__atomic_compare_exchange_n(&gBatteryService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (pdListening) {
+        switch_pd_remove_listener(&SwitchBattery::pdChanged, this);
+        pdListening = false;
+    }
+    if (loop) {
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchBattery *>(owner);
+                self->asleep = true;
+                for (auto *alert : self->alerts) {
+                    if (alert)
+                        alert->disable();
+                }
+                if (self->pdSignal)
+                    self->pdSignal->disable();
+                if (self->chargerReadySignal)
+                    self->chargerReadySignal->disable();
+                if (self->timer)
+                    self->timer->cancelTimeout();
+                self->cancelRamp();
+                self->needEndPd = false;
+                self->needRequestApply = false;
+                self->needRefresh = false;
+                self->waitingForCharger = false;
+                return kIOReturnSuccess;
+            },
+            this);
     } else {
-        lostInARow = 0;
+        asleep = true;
     }
-    const charge::Zone next = charge::nextZone(zone, r.centiCelsius);
-    if (next != zone) {
-        const charge::Zone from = zone;
-        zone = next;
-        char why[48];
-        snprintf(why, sizeof(why), "%s -> %s", charge::zoneName(from), charge::zoneName(next));
-        apply(charge::decide(zone, requests), why, r.centiCelsius);
+    drainI2c();
+#if SWITCH_IPSW_KIND_24B119
+    if (storeSaveCall)
+        (void)thread_call_cancel_wait(storeSaveCall);
+#endif
+    if (loop) {
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchBattery *>(owner);
+                if (self->i2cDone)
+                    self->i2cDone->disable();
+                self->releaseChargerToken();
+                self->phase = FsmPhase::Idle;
+                return kIOReturnSuccess;
+            },
+            this);
     }
-    uint8_t was = 0;
-    uint8_t now = 0;
-    const int err = applyReg01(nullptr, nullptr, &was, &now, &boosting);
-    if (!err && was != now) {
-        IOLog("SwitchBattery: REG01 was %#x, set %#x (CHG_CONFIG %u)\n", was, now, (now & bq::kChgConfigMask) >> 4);
-    }
+    SWITCH_BATTERY_SUPER::stop(provider);
 }
 
-// The one place the charger's charge settings change (managed): REG01 by the arbiter, REG02/REG04, less charge first
-// (charge::raises), one line. A failed write shows as lost settings at the next reading and is set again.
-void SwitchBattery::apply(const charge::Decision &next, const char *why, int centiCelsius)
+void SwitchBattery::free()
 {
-    const charge::Decision from = decision;
-    const charge::ChargerSetting s = charge::chargerSetting(next);
-    const bool charges = next.charge;
-    int err = 0;
-    decision = next;                    // what the chip must hold from now
-    if (!charge::raises(from, next)) {  // less (or the same): stop or lower first
-        err = applyReg01(&charges, nullptr, nullptr, nullptr, nullptr);
-        if (!err)
-            err = chargerUpdate(bq::ChargeCurrent, bq::kIchgMask | bq::kForce20Pct, s.reg02);
-        if (!err)
-            err = chargerUpdate(bq::ChargeVoltage, bq::kVregMask, s.reg04);
-    } else {
-        err = chargerUpdate(bq::ChargeVoltage, bq::kVregMask, s.reg04);
-        if (!err)
-            err = chargerUpdate(bq::ChargeCurrent, bq::kIchgMask | bq::kForce20Pct, s.reg02);
-        if (!err)
-            err = applyReg01(&charges, nullptr, nullptr, nullptr, nullptr);
+    SwitchBattery *expected = this;
+    (void)__atomic_compare_exchange_n(&gBatteryService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (pdListening) {
+        switch_pd_remove_listener(&SwitchBattery::pdChanged, this);
+        pdListening = false;
     }
-    char celsius[16];
-    formatCentiC(celsius, sizeof(celsius), centiCelsius);
-    IOLog("SwitchBattery: battery %s C: %s, %s (ICHG %u mA, VREG %u mV%s%s%s)%s\n", celsius, why,
-          charges ? "charging" : "charging off", bq::decodeChargeCurrent(s.reg02), bq::decodeChargeVoltage(s.reg04),
-          requests.osInhibit ? ", inhibited by powerd" : "", requests.predictiveInhibit ? ", held by PowerUI" : "",
-          requests.inflowDisabled ? ", inflow off" : "", err ? " (I2C error: set again at the next reading)" : "");
-    statsDue = true;
-}
-
-// Not managed (a setup that did not take, settings that kept getting lost) but the temperature known: only charging
-// on/off by zone, through REG01; the rest of the charger stays as the chip has it.
-void SwitchBattery::followZone(const Reading &r)
-{
-    const charge::Zone next = charge::nextZone(zone, r.centiCelsius);
-    decision = charge::decide(next, requests);
-    const bool charges = decision.charge;
-    uint8_t was = 0;
-    uint8_t now = 0;
-    const int err = applyReg01(&charges, nullptr, &was, &now, nullptr);
-    if (next == zone)
-        return;
-    char celsius[16];
-    formatCentiC(celsius, sizeof(celsius), r.centiCelsius);
-    IOLog("SwitchBattery: battery %s C: %s -> %s, %s (charger otherwise as found)%s\n", celsius, charge::zoneName(zone),
-          charge::zoneName(next), charges ? "charging" : "charging off",
-          err ? " (I2C error: set again at the next reading)" : "");
-    zone = next;
-    statsDue = true;
-}
-
-int SwitchBattery::disableInput(bool preparePd)
-{
-    IOLock *lock = boostLock();
-    if (!lock)
-        return -1;
-    IOLockLock(lock);
-    if (preparePd)
-        gPdInputBlocked = true;
-    int err = gBoosting ? -1 : tegra_i2c_init(kBus);
-    if (!err && gPdInputBlocked)
-        err = watchdogLocked();
-    if (!err)
-        err = chargerUpdate(bq::InputSource, bq::kHiZ, bq::kHiZ);
-    IOLockUnlock(lock);
-    return err;
+#if SWITCH_IPSW_KIND_24B119
+    if (storeSaveCall) {
+        (void)thread_call_cancel_wait(storeSaveCall);
+        thread_call_free(storeSaveCall);
+        storeSaveCall = nullptr;
+    }
+#endif
+    releaseChargerToken();
+    for (auto *&alert : alerts) {
+        if (!alert)
+            continue;
+        alert->disable();
+        if (loop)
+            loop->removeEventSource(alert);
+        OSSafeReleaseNULL(alert);
+    }
+    IOInterruptEventSource *signals[] = {i2cDone, pdSignal, chargerReadySignal};
+    for (IOInterruptEventSource *source : signals) {
+        if (!source)
+            continue;
+        source->disable();
+        if (loop)
+            loop->removeEventSource(source);
+        source->release();
+    }
+    i2cDone = pdSignal = chargerReadySignal = nullptr;
+    IOTimerEventSource *timers[] = {timer, rampTimer};
+    for (IOTimerEventSource *source : timers) {
+        if (!source)
+            continue;
+        source->cancelTimeout();
+        if (loop)
+            loop->removeEventSource(source);
+        source->release();
+    }
+    timer = rampTimer = nullptr;
+    OSSafeReleaseNULL(loop);
+    i2cFlight.destroy();
+    if (pdSignalLock) {
+        IOSimpleLockFree(pdSignalLock);
+        pdSignalLock = nullptr;
+    }
+#if SWITCH_IPSW_KIND_24B119
+    if (storeLock) {
+        IOLockFree(storeLock);
+        storeLock = nullptr;
+    }
+    if (pack) {
+        pack->unpublish(this);
+        OSSafeReleaseNULL(pack);
+    }
+    OSSafeReleaseNULL(shipChargeLimit);
+#endif
+    OSSafeReleaseNULL(serialString);
+    SWITCH_BATTERY_SUPER::free();
 }
 
 int SwitchBattery::preparePdInput(const SwitchPDState &current)
 {
-    // A preceding positive budget must not release the hold before PD publishes its new request.
     __atomic_store_n(&pdWord, packPd(&current), __ATOMIC_RELEASE);
-    appliedPd = true;
-    return disableInput(true);
+    __atomic_store_n(&appliedPd, true, __ATOMIC_RELEASE);
+    bool kick = false;
+    if (pdSignalLock) {
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(pdSignalLock);
+        pdEndPending = false;
+        pdCancelRamp = true;
+        kick = !pdSignalQueued;
+        pdSignalQueued = true;
+        IOSimpleLockUnlockEnableInterrupt(pdSignalLock, s);
+    }
+    const int err = disableInputSync(true);
+    if (kick && pdSignal)
+        pdSignal->interruptOccurred(nullptr, nullptr, 0);
+    return err;
 }
 
-void SwitchBattery::releasePdInput(bool resetInput)
-{
-    if (!gPdInputBlocked && !(resetInput && appliedPd))
-        return;
-    IOLock *lock = boostLock();
-    if (!lock)
-        return;
-    IOLockLock(lock);
-    gPdInputBlocked = false;
-    int err = 0;
-    if (resetInput && (!requests.inflowDisabled || gBoosting)) {
-        err =
-            chargerUpdate(bq::InputSource, bq::kHiZ | bq::kIinlimMask, bq::encodeInputLimit(charge::kUnknownSourceMA));
-        if (!err)
-            appliedPd = false;
-    }
-    if (!err && !requests.inflowDisabled)
-        err = watchdogLocked();
-    IOLockUnlock(lock);
-    if (err)
-        IOLog("SwitchBattery: USB-PD input release failed (I2C %d)\n", err);
-}
-
-void SwitchBattery::endPdInput(const SwitchPDState &current)
-{
-    __atomic_store_n(&pdWord, packPd(&current), __ATOMIC_RELEASE);
-    releasePdInput(true);
-}
-
-// REG00 IINLIM and Hi-Z (file comment). Raised one step at a time from 500 mA, 1 ms apart, lowered at once
-// (bq2419x_configure_input_charging_current).
-void SwitchBattery::applyInput(Reading &r, const PdSnapshot &pd)
-{
-    uint8_t reg00 = r.charger[bq::InputSource];
-    const bool hiZ = (reg00 & bq::kHiZ) != 0;
-    if (requests.inflowDisabled || (gPdInputBlocked && !pd.inputLimit)) {
-        const bool watchdogNeedsOff = gPdInputBlocked && (r.charger[bq::TerminationTimer] & bq::kWatchdogMask);
-        if (!boosting && (!hiZ || watchdogNeedsOff)) {
-            const int err = disableInput(false);
-            if (!err) {
-                r.charger[bq::InputSource] = static_cast<uint8_t>(reg00 | bq::kHiZ);
-                if (gPdInputBlocked)
-                    r.charger[bq::TerminationTimer] &= static_cast<uint8_t>(~bq::kWatchdogMask);
-            }
-            if (!hiZ || err) {
-                IOLog("SwitchBattery: input off (Hi-Z) for %s%s\n",
-                      gPdInputBlocked ? "zero-current USB-PD" : "powerd's DisableInflow", err ? " (I2C error)" : "");
-                statsDue = true;
-            }
-        }
-        return;
-    }
-    // Our boost, or no input to limit. Hi-Z is cleared even without power good: in Hi-Z (host mode) the chip neither
-    // takes power nor runs its detection again ([TI] 8.3.1.3, 8.3.1.3.5).
-    if (boosting || (!(r.charger[bq::SystemStatus] & bq::kPowerGood) && !hiZ))
-        return;
-    const unsigned found = bq::decodeInputLimit(reg00);
-    unsigned target = found;
-    const char *why = "the charger's own detection";
-    if (pd.inputLimit) {
-        target = pd.inputLimit;
-        why = "USB-PD contract";
-        appliedPd = true;
-    } else if (appliedPd) {
-        target = charge::kUnknownSourceMA;
-        why = "USB-PD contract withdrawn";
-    } else if (pd.pdSource) {
-        target = charge::kUnknownSourceMA;  // the controller's own contract, of a voltage and current we do not know
-        why = "USB-PD source without our contract";
-    } else if (hiZ) {
-        target = charge::kUnknownSourceMA;  // what was detected may be a previous source's
-        why = "out of Hi-Z, unknown source";
-    } else if (target < charge::kUnknownSourceMA) {
-        target = charge::kUnknownSourceMA;
-        why = "the charger's own detection, raised to 500 mA";
-    }
-    const uint8_t want = bq::encodeInputLimit(target);
-    if ((reg00 & bq::kIinlimMask) == want && !hiZ) {
-        if (pd.inputLimit)
-            releasePdInput(false);
-        else
-            appliedPd = false;
-        return;
-    }
-    uint8_t step = reg00 & bq::kIinlimMask;
-    const uint8_t floor = bq::encodeInputLimit(charge::kUnknownSourceMA);
-    if (want > step && step < floor)
-        step = floor;
-    if (want < step)
-        step = want;
-    int err = 0;
-    for (;;) {
-        const unsigned keepHiZ = gPdInputBlocked && step != want ? bq::kHiZ : 0;
-        const uint8_t next = static_cast<uint8_t>((reg00 & ~(bq::kHiZ | bq::kIinlimMask)) | keepHiZ | step);
-        err = tegra_i2c_write(kBus, kCharger, bq::InputSource, &next, 1);
-        if (err)
-            break;
-        reg00 = next;
-        if (step >= want)
-            break;
-        IOSleep(1);  // BQ2419x_CHARGING_CURRENT_STEP_DELAY_US (1000 us); the battery's work loop may sleep
-        ++step;
-    }
-    r.charger[bq::InputSource] = reg00;
-    if (!err) {
-        if (pd.inputLimit)
-            releasePdInput(false);
-        else
-            appliedPd = false;
-    }
-    // What the chip holds now, read back (the proof that the contract's limit applied): one line per change.
-    uint8_t back00 = 0;
-    uint8_t back02 = 0;
-    int readErr = tegra_i2c_read(kBus, kCharger, bq::InputSource, &back00, 1);
-    if (!readErr)
-        readErr = tegra_i2c_read(kBus, kCharger, bq::ChargeCurrent, &back02, 1);
-    char contract[40] = "";
-    if (pd.inputLimit)
-        snprintf(contract, sizeof(contract), " %u mV", pd.millivolts);
-    IOLog("SwitchBattery: input limit %u mA (was %u mA%s): %s%s; read back REG00 %#04x (IINLIM %u mA, VINDPM %u mV%s) "
-          "REG02 %#04x (ICHG %u mA)%s%s\n",
-          bq::decodeInputLimit(want), found, hiZ ? ", Hi-Z" : "", why, contract, back00, bq::decodeInputLimit(back00),
-          bq::decodeInputVoltage(back00), (back00 & bq::kHiZ) ? ", Hi-Z" : "", back02, bq::decodeChargeCurrent(back02),
-          (!readErr && (back00 & (bq::kHiZ | bq::kIinlimMask)) != want) ? ": NOT what was written" : "",
-          err || readErr ? " (I2C error)" : "");
-    statsDue = true;
-}
-
-// One os_log line: input (source, voltage, limit), charge (current, settings, state), battery, raw status/fault.
 void SwitchBattery::stats(const Reading &r, const PdSnapshot &pd)
 {
     static const char *const kCharge[] = {"not charging", "pre-charge", "fast charge", "done"};
     const uint8_t s = r.charger[bq::SystemStatus];
     const unsigned vbus = bq::vbusStat(s);
     const bool good = (s & bq::kPowerGood) != 0;
-    const char *source = inputSource(boosting, good, pd, vbus);
+    const char *source = inputSource(__atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE), good, pd, vbus);
     char celsius[16];
     formatCentiC(celsius, sizeof(celsius), r.centiCelsius);
     os_log(
@@ -1266,9 +2304,6 @@ void SwitchBattery::stats(const Reading &r, const PdSnapshot &pd)
         managed ? "" : " (charger as found)", r.percent, r.millivolts, celsius, s, r.fault);
 }
 
-// What iPadOS writes to the battery service ([IOS-PD], [IOS-PUI], [IOS-CLTM] in SwitchChargePolicy.h), on our work
-// loop: the requests change, the decision follows (charge::decide), one line per change. Keys we do not know are
-// refused (kIOReturnUnsupported), as IOService does.
 IOReturn SwitchBattery::setProperties(OSObject *properties)
 {
     OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
@@ -1328,48 +2363,155 @@ IOReturn SwitchBattery::request(const OSDictionary *dict)
                charge::kThermalRatePercent[next.thermalLimitIndex > 3 ? 3 : next.thermalLimitIndex]);
     }
     requests = next;
+    if (requests.inflowDisabled)
+        cancelRamp();
     const charge::Decision d = charge::decide(zone, requests);
     if (managed && !charge::sameDecision(d, decision)) {
-        apply(d, "iPadOS request", lastCentiCelsius);
+        reqApplyFrom = decision;
+        reqApplyNext = d;
+        reqApplyManaged = true;
+        reqApplyTemp = lastCentiCelsius;
+        decision = d;
+        needRequestApply = true;
     } else if (!managed && zoneControl) {
         decision = d;
-        const bool charges = decision.charge;
-        (void)applyReg01(&charges, nullptr, nullptr, nullptr, nullptr);
+        reqApplyNext = d;
+        reqApplyManaged = false;
+        needRequestApply = true;
     }
     statsDue = true;
-    if (published)
-        timer->setTimeoutMS(kSettleMS);  // republish (and Hi-Z/input limit, applyInput) after the change
+    if (__atomic_load_n(&published, __ATOMIC_ACQUIRE))
+        timer->setTimeoutMS(kSettleMS);
+    kickFsm();
     return kIOReturnSuccess;
 }
 
-// System sleep (SwitchSuspend, SC7): only the battery's zone edges may wake it (the gauge's ALRT, PMC wake 27, armed
-// while it reads high): the SOC and voltage windows off, the temperature window the zone's own (no thermalmonitord
-// degree), no re-read until the wake. Linux arms the gauge the same way (OLED DTB battery-gauge@36
-// nvidia,pmc-wakeup event 27); switchroot's bq2419x keeps charging in suspend with its last settings.
 void SwitchBattery::sleep(bool entering)
 {
     if (!entering) {
-        if (published)
-            timer->setTimeoutMS(kSettleMS);  // what changed while asleep, and the normal windows
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchBattery *>(owner);
+                self->asleep = false;
+                for (auto *alert : self->alerts) {
+                    if (alert)
+                        alert->enable();
+                }
+                if (self->pdSignal)
+                    self->pdSignal->enable();
+                if (self->chargerReadySignal)
+                    self->chargerReadySignal->enable();
+                const bool criticalWake = __atomic_exchange_n(&gWakeCriticalPending, false, __ATOMIC_ACQ_REL);
+                self->timer->setTimeoutMS(criticalWake ? 1u : kSettleMS);
+                if (self->needRequestApply)
+                    self->kickFsm();
+                return kIOReturnSuccess;
+            },
+            this);
         return;
     }
-    timer->cancelTimeout();
-    const uint16_t window = zoneControl ? charge::temperatureWindow(zone, lastCentiCelsius) : 0x7f80;
-    uint16_t status = 0;
-    int err = gaugeWrite(SAlrtTh, 0xff00);
-    if (!err)
-        err = gaugeWrite(VAlrtTh, 0xff00);
-    if (!err)
-        err = gaugeWrite(TAlrtTh, window);
-    if (!err)
-        err = gaugeWord(Status, &status);
-    if (!err && (status & ~kStatusKeep))
-        err = gaugeWrite(Status, status & kStatusKeep);
-    if (err)
-        IOLog("SwitchBattery: gauge sleep window failed (I2C %d)\n", err);
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBattery *>(owner);
+            self->asleep = true;
+            for (auto *alert : self->alerts) {
+                if (alert)
+                    alert->disable();
+            }
+            if (self->pdSignal)
+                self->pdSignal->disable();
+            if (self->chargerReadySignal)
+                self->chargerReadySignal->disable();
+            self->timer->cancelTimeout();
+            self->cancelRamp();
+            self->needEndPd = false;
+            self->needRefresh = false;
+            self->waitingForCharger = false;
+            return kIOReturnSuccess;
+        },
+        this);
+    drainI2c();
+#if SWITCH_IPSW_KIND_24B119
+    if (storeSaveCall)
+        (void)thread_call_cancel_wait(storeSaveCall);
+#endif
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBattery *>(owner);
+            self->releaseChargerToken();
+            self->phase = FsmPhase::Idle;
+            const uint16_t window =
+                self->zoneControl ? charge::temperatureWindow(self->zone, self->lastCentiCelsius) : 0x7f80;
+            const uint16_t sAlrt = charge::sleepSocAlertThreshold(self->wasExternal, self->lastPercent);
+            const uint16_t vAlrt = charge::sleepVoltageAlertThreshold(self->wasExternal, self->lastMilliVolts);
+            uint16_t status = 0;
+            int err = gaugeAlertsOn();
+            if (!err)
+                err = gaugeWrite(SAlrtTh, sAlrt);
+            if (!err)
+                err = gaugeWrite(VAlrtTh, vAlrt);
+            if (!err)
+                err = gaugeWrite(TAlrtTh, window);
+            if (!err)
+                err = gaugeWord(Status, &status);
+            if (!err && (status & ~kStatusKeep))
+                err = gaugeWrite(Status, status & kStatusKeep);
+            if (err)
+                IOLog("SwitchBattery: gauge sleep window failed (I2C %d)\n", err);
+            return kIOReturnSuccess;
+        },
+        this);
 }
 
-// The charger's and gauge's alert lines through TegraGPIO (which may sleep until the GIC is up).
+void SwitchBattery::flushNvram()
+{
+#if SWITCH_IPSW_KIND_24B119
+    if (storeSaveCall)
+        (void)thread_call_cancel_wait(storeSaveCall);
+    if (storeLock)
+        saveStoredWorker(this, nullptr);
+#endif
+}
+
+void SwitchBattery::shutdown()
+{
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBattery *>(owner);
+            self->asleep = true;
+            for (auto *alert : self->alerts) {
+                if (alert)
+                    alert->disable();
+            }
+            if (self->pdSignal)
+                self->pdSignal->disable();
+            if (self->chargerReadySignal)
+                self->chargerReadySignal->disable();
+            if (self->timer)
+                self->timer->cancelTimeout();
+            self->cancelRamp();
+            self->needEndPd = false;
+            self->needRequestApply = false;
+            self->needRefresh = false;
+            self->waitingForCharger = false;
+            return kIOReturnSuccess;
+        },
+        this);
+    drainI2c();
+#if SWITCH_IPSW_KIND_24B119
+    if (storeSaveCall)
+        (void)thread_call_cancel_wait(storeSaveCall);
+#endif
+    loop->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchBattery *>(owner);
+            self->releaseChargerToken();
+            self->phase = FsmPhase::Idle;
+            return kIOReturnSuccess;
+        },
+        this);
+}
+
 void SwitchBattery::attachAlerts()
 {
     for (unsigned i = 0; i < kAlertCount; ++i) {
@@ -1384,8 +2526,6 @@ void SwitchBattery::attachAlerts()
         alert->enable();
 }
 
-// Work loop: one of the chips reported a change. Read everything a moment later (the charger, PD controller and
-// gauge tend to fire together on a plug event). A line that keeps firing is stuck: panic and name it.
 void SwitchBattery::alertFired(OSObject *owner, IOInterruptEventSource *sender, int)
 {
     auto *self = OSDynamicCast(SwitchBattery, owner);
@@ -1396,59 +2536,76 @@ void SwitchBattery::alertFired(OSObject *owner, IOInterruptEventSource *sender, 
         ++i;
     if (i == kAlertCount)
         return;
-    const uint64_t now = mach_absolute_time();
     uint64_t elapsedNS = 0;
-    absolutetime_to_nanoseconds(now - self->alertWindowStart[i], &elapsedNS);
-    if (elapsedNS > 1000000000ULL) {
-        self->alertWindowStart[i] = now;
-        self->alertCount[i] = 0;
-    }
-    if (++self->alertCount[i] > kAlertBurst) {
+    if (switch_burst_window_hit(&self->alertBurst[i], mach_absolute_time(), 1000000000ULL, kAlertBurst, &elapsedNS)) {
         char state[256];
         tegra_gpio_describe(kAlerts[i].gpio, state, sizeof(state));
-        panic("SwitchBattery: %s fired %u times in %llu ms, %s", kAlerts[i].name, self->alertCount[i],
+        panic("SwitchBattery: %s fired %u times in %llu ms, %s", kAlerts[i].name, self->alertBurst[i].count,
               elapsedNS / 1000000, state);
     }
     self->timer->setTimeoutMS(kSettleMS);
 }
 
-// SwitchPD's work loop, after each BM92T36 event and each step of its USB-PD request. The state is kept for our loop;
-// a change (a plug, a contract published or withdrawn) is re-read and applied after the settle time.
 void SwitchBattery::pdChanged(void *context, const SwitchPDState *state)
 {
     auto *self = static_cast<SwitchBattery *>(context);
     const uint64_t word = packPd(state);
-    const uint64_t old = __atomic_load_n(&self->pdWord, __ATOMIC_ACQUIRE);
+    const uint64_t old = __atomic_exchange_n(&self->pdWord, word, __ATOMIC_ACQ_REL);
     const bool source = state->role == SWITCH_PD_ROLE_SOURCE || (state->status1 & SWITCH_PD_STATUS1_SRC_MODE);
-    if ((old & 2) && (!state->plugged || ((old & 4) && source))) {
-        self->loop->runAction(
-            [](OSObject *owner, void *current, void *, void *, void *) -> IOReturn {
-                static_cast<SwitchBattery *>(owner)->endPdInput(*static_cast<const SwitchPDState *>(current));
-                return kIOReturnSuccess;
-            },
-            self, const_cast<SwitchPDState *>(state));
-    } else {
-        __atomic_store_n(&self->pdWord, word, __ATOMIC_RELEASE);
-    }
-    // Before the first reading the identify timer runs on its own (and that reading takes this word).
-    if (!__atomic_load_n(&self->published, __ATOMIC_ACQUIRE))
+    const bool endPd = (old & 2) && (!state->plugged || ((old & 4) && source));
+    const bool settle = __atomic_load_n(&self->published, __ATOMIC_ACQUIRE) && (old != word || state->alert);
+    if ((!endPd && !settle) || !self->pdSignalLock || !self->pdSignal)
         return;
-    if (old != word || state->alert)
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->pdSignalLock);
+    if (endPd)
+        self->pdEndPending = true;
+    if (settle)
+        self->pdSettlePending = true;
+    const bool kick = !self->pdSignalQueued;
+    self->pdSignalQueued = true;
+    IOSimpleLockUnlockEnableInterrupt(self->pdSignalLock, s);
+    if (kick)
+        self->pdSignal->interruptOccurred(nullptr, nullptr, 0);
+}
+
+void SwitchBattery::pdSignalFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *self = OSDynamicCast(SwitchBattery, owner);
+    if (!self || !self->pdSignalLock)
+        return;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->pdSignalLock);
+    const bool endPd = self->pdEndPending;
+    const bool cancelRamp = self->pdCancelRamp;
+    const bool settle = self->pdSettlePending;
+    self->pdEndPending = false;
+    self->pdCancelRamp = false;
+    self->pdSettlePending = false;
+    self->pdSignalQueued = false;
+    IOSimpleLockUnlockEnableInterrupt(self->pdSignalLock, s);
+    if (self->asleep)
+        return;
+    if (cancelRamp || endPd)
+        self->cancelRamp();
+    if (endPd)
+        self->needEndPd = true;
+    if (settle && __atomic_load_n(&self->published, __ATOMIC_ACQUIRE))
         self->timer->setTimeoutMS(kSettleMS);
+    if (endPd)
+        self->kickFsm();
 }
 
 #if SWITCH_IPSW_KIND_24B119
-// powerd's DateOfFirstUse and ShipChargeLimitData (SwitchBatteryStore.h), on the work loop: kept in NVRAM, then
-// published where powerd reads them. A ShipChargeLimitData the store cannot hold is refused, and logged.
 bool SwitchBattery::takeStored(const OSDictionary *dict)
 {
     const OSNumber *date = OSDynamicCast(OSNumber, dict->getObject("DateOfFirstUse"));
     const OSDictionary *limit = OSDynamicCast(OSDictionary, dict->getObject("ShipChargeLimitData"));
     OSDictionary *copy = nullptr;
+    uint8_t bytes[SWITCH_BATTERY_SHIP_LIMIT_MAX] = {};
+    size_t length = 0;
     bool sameLimit = !limit;
     if (limit) {
-        uint8_t bytes[SWITCH_BATTERY_SHIP_LIMIT_MAX], held[SWITCH_BATTERY_SHIP_LIMIT_MAX];
-        const size_t length = switch_battery_store_encode(limit, bytes, sizeof(bytes));
+        uint8_t held[SWITCH_BATTERY_SHIP_LIMIT_MAX] = {};
+        length = switch_battery_store_encode(limit, bytes, sizeof(bytes));
         const size_t heldLength =
             shipChargeLimit ? switch_battery_store_encode(shipChargeLimit, held, sizeof(held)) : 0;
         sameLimit = length && switch_battery_store_same(held, heldLength, bytes, length);
@@ -1457,11 +2614,18 @@ bool SwitchBattery::takeStored(const OSDictionary *dict)
             IOLog("SwitchBattery: powerd's ShipChargeLimitData not kept: over %u bytes stored\n",
                   SWITCH_BATTERY_SHIP_LIMIT_MAX);
     }
-    // An unchanged write is taken as it is: publishing it again would have powerd read and write it again. A save that
-    // failed is tried again.
     if ((!date || date->unsigned64BitValue() == dateOfFirstUse) && sameLimit) {
-        if (lastSaveFailed && storeSave)
-            storeSave->setTimeoutMS(1);
+        bool retry = false;
+        if (storeLock && storeSaveCall) {
+            IOLockLock(storeLock);
+            if (lastSaveFailed) {
+                pendingSaveDirty = true;
+                retry = true;
+            }
+            IOLockUnlock(storeLock);
+        }
+        if (retry)
+            thread_call_enter(storeSaveCall);
         return date || limit;
     }
     if (!date && !copy)
@@ -1472,22 +2636,60 @@ bool SwitchBattery::takeStored(const OSDictionary *dict)
         OSSafeReleaseNULL(shipChargeLimit);
         shipChargeLimit = copy;
     }
-    if (storeSave)
-        storeSave->setTimeoutMS(1);
+    if (storeLock && storeSaveCall) {
+        uint8_t snap[SWITCH_BATTERY_SHIP_LIMIT_MAX] = {};
+        const size_t snapLen = shipChargeLimit ? switch_battery_store_encode(shipChargeLimit, snap, sizeof(snap)) : 0;
+        IOLockLock(storeLock);
+        pendingSaveDate = dateOfFirstUse;
+        pendingSaveLimitLen = snapLen;
+        if (snapLen)
+            __builtin_memcpy(pendingSaveLimit, snap, snapLen);
+        pendingSaveDirty = true;
+        IOLockUnlock(storeLock);
+        thread_call_enter(storeSaveCall);
+    }
     publishStored();
     return true;
 }
 
-// The work loop's timer, on a kernel thread with the gate held: what takeStored took, to NVRAM.
-void SwitchBattery::saveStored(OSObject *owner, IOTimerEventSource *)
+void SwitchBattery::saveStoredWorker(thread_call_param_t owner, thread_call_param_t)
 {
-    auto *self = OSDynamicCast(SwitchBattery, owner);
-    if (!self)
+    auto *self = static_cast<SwitchBattery *>(owner);
+    if (!self || !self->storeLock)
         return;
-    self->lastSaveFailed = !switch_battery_store_save(self->dateOfFirstUse, self->shipChargeLimit);
-    if (self->lastSaveFailed && !self->storeSaveFailed) {
-        self->storeSaveFailed = true;
-        IOLog("SwitchBattery: powerd's battery data not saved to NVRAM; its next write tries again (logged once)\n");
+    for (;;) {
+        IOLockLock(self->storeLock);
+        if (!self->pendingSaveDirty) {
+            IOLockUnlock(self->storeLock);
+            return;
+        }
+        const uint64_t date = self->pendingSaveDate;
+        uint8_t bytes[SWITCH_BATTERY_SHIP_LIMIT_MAX] = {};
+        const size_t len = self->pendingSaveLimitLen;
+        if (len)
+            __builtin_memcpy(bytes, self->pendingSaveLimit, len);
+        self->pendingSaveDirty = false;
+        IOLockUnlock(self->storeLock);
+
+        OSDictionary *limit = len ? switch_battery_store_decode(bytes, len) : nullptr;
+        const bool ok = switch_battery_store_save(date, limit);
+        OSSafeReleaseNULL(limit);
+
+        bool logOnce = false;
+        IOLockLock(self->storeLock);
+        self->lastSaveFailed = !ok;
+        if (!ok && !self->storeSaveFailed) {
+            self->storeSaveFailed = true;
+            logOnce = true;
+        }
+        const bool more = self->pendingSaveDirty;
+        IOLockUnlock(self->storeLock);
+        if (logOnce) {
+            IOLog("SwitchBattery: powerd's battery data not saved to NVRAM; its next write tries again (logged "
+                  "once)\n");
+        }
+        if (!more)
+            return;
     }
 }
 
@@ -1504,18 +2706,12 @@ void SwitchBattery::publishStored()
     }
     if (shipChargeLimit)
         setKey("ShipChargeLimitData", shipChargeLimit);
-    if (published)
+    if (__atomic_load_n(&published, __ATOMIC_ACQUIRE))
         updateStatus();
 }
 
-// Once at start and once Data is mounted (switch_battery_data_mounted): what NVRAM holds by then.
-void SwitchBattery::restoreStored()
+void SwitchBattery::applyRestored(uint64_t date, OSDictionary *limit)
 {
-    uint64_t date = 0;
-    OSDictionary *limit = nullptr;
-    switch_battery_store_load(&date, &limit);
-    if (!date && !limit)
-        return;
     if (date)
         dateOfFirstUse = date;
     if (limit) {
@@ -1526,30 +2722,48 @@ void SwitchBattery::restoreStored()
           static_cast<unsigned long long>(dateOfFirstUse), shipChargeLimit ? ", ShipChargeLimitData" : "");
     publishStored();
 }
+
+void SwitchBattery::restoreStored()
+{
+    uint64_t date = 0;
+    OSDictionary *limit = nullptr;
+    switch_battery_store_load(&date, &limit);
+    if (!date && !limit)
+        return;
+
+    struct RestoredArgs {
+        uint64_t date;
+        OSDictionary *limit;
+    } args{date, limit};
+
+    loop->runAction(
+        [](OSObject *owner, void *p, void *, void *, void *) -> IOReturn {
+            auto *a = static_cast<RestoredArgs *>(p);
+            static_cast<SwitchBattery *>(owner)->applyRestored(a->date, a->limit);
+            return kIOReturnSuccess;
+        },
+        this, &args);
+}
 #endif
 
-void SwitchBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
+void SwitchBattery::timerFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = OSDynamicCast(SwitchBattery, owner);
-    if (!self)
+    if (!self || self->asleep)
         return;
-    if (self->published) {
-        ++self->refreshes;
-        self->refresh();
-    } else if (self->identify() && self->refresh()) {  // the first reading also arms the gauge window
-        __atomic_store_n(&self->published, true, __ATOMIC_RELEASE);
-#if SWITCH_IPSW_KIND_24B119
-        self->pack = AppleSmartBatteryPack::publish(self, self->packReading, self->serialString);
-#endif
-        self->registerService();
-        IOLog("SwitchBattery: started\n");
-    }
-    sender->setTimeoutMS(self->published ? kRefreshMS : kIdentifyRetryMS);
+    self->needRefresh = true;
+    self->kickFsm();
 }
 
-// The gauge's average current at the last reading (mA, positive = charging; INT32_MIN before a reading) and whether
-// external power was in (then it is the charger's net, not the console's draw). For SwitchPerf's periodic line, which
-// sets clocks against draw. Any context.
+void SwitchBattery::rampTimerFired(OSObject *owner, IOTimerEventSource *)
+{
+    auto *self = OSDynamicCast(SwitchBattery, owner);
+    if (!self || self->asleep || !self->rampActive)
+        return;
+    self->needRampStep = true;
+    self->kickFsm();
+}
+
 extern "C" int switch_battery_avg_ma(bool *external)
 {
     if (external)
@@ -1557,10 +2771,26 @@ extern "C" int switch_battery_avg_ma(bool *external)
     return __atomic_load_n(&gBatteryAvgMa, __ATOMIC_RELAXED);
 }
 
+extern "C" bool switch_battery_power_in(void)
+{
+    return __atomic_load_n(&gPowerIn, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool switch_battery_wake_critical(void)
+{
+    uint16_t status = 0;
+    const int err = gaugeWord(Status, &status);
+    if (err)
+        IOLog("SwitchBattery: gauge status not read at wake (I2C %d)\n", err);
+    const bool critical = err == 0 && (static_cast<unsigned>(status) & (kStatusVmn | kStatusSmn)) != 0u;
+    if (critical)
+        __atomic_store_n(&gWakeCriticalPending, true, __ATOMIC_RELEASE);
+    return critical;
+}
+
 extern "C" int switch_battery_start(void)
 {
-    static SwitchBattery *battery;
-    if (battery)
+    if (__atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
         return 0;
     IOService *resources = IOService::getResourceService();
     SwitchBattery *candidate = OSTypeAlloc(SwitchBattery);
@@ -1574,58 +2804,48 @@ extern "C" int switch_battery_start(void)
         candidate->release();
         return -1;
     }
-    battery = candidate;
+    candidate->release();
     return 0;
 }
 
 #if SWITCH_IPSW_KIND_24B119
-// SwitchNVRAM, once NVRAM is restored from Data and before launchd (SwitchBatteryStore.h): powerd's first read finds
-// what it wrote at an earlier boot.
 extern "C" void switch_battery_data_mounted(void)
 {
-    SwitchBattery *battery = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE);
-    if (!battery)
-        return;
-    battery->getWorkLoop()->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            static_cast<SwitchBattery *>(owner)->restoreStored();
-            return kIOReturnSuccess;
-        },
-        battery);
+    if (SwitchBattery *battery = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
+        battery->restoreStored();
 }
 #endif
 
 extern "C" int switch_battery_prepare_pd_input(const SwitchPDState *current)
 {
     SwitchBattery *battery = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE);
-    if (!battery)
+    if (!battery || !current)
         return -1;
-    return static_cast<int>(battery->getWorkLoop()->runAction(
-        [](OSObject *owner, void *state, void *, void *, void *) -> IOReturn {
-            return static_cast<IOReturn>(
-                static_cast<SwitchBattery *>(owner)->preparePdInput(*static_cast<const SwitchPDState *>(state)));
-        },
-        battery, const_cast<SwitchPDState *>(current)));
+    return battery->preparePdInput(*current);
 }
 
-// NOLINTNEXTLINE(misc-const-correctness): IOWorkLoop::Action fixes the signature
-static IOReturn sleepAction(OSObject *owner, void *entering, void *, void *, void *)
-{
-    static_cast<SwitchBattery *>(owner)->sleep(entering != nullptr);
-    return kIOReturnSuccess;
-}
-
-// SwitchSuspend (SwitchBattery.h). Thread context, I2C up.
 extern "C" void switch_battery_suspend(void)
 {
     if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
-        b->getWorkLoop()->runAction(&sleepAction, b, b);
+        b->sleep(true);
 }
 
 extern "C" void switch_battery_resume(void)
 {
     if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
-        b->getWorkLoop()->runAction(&sleepAction, b, nullptr);
+        b->sleep(false);
+}
+
+extern "C" void switch_battery_flush_nvram(void)
+{
+    if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
+        b->flushNvram();
+}
+
+extern "C" void switch_battery_shutdown(void)
+{
+    if (SwitchBattery *b = __atomic_load_n(&gBatteryService, __ATOMIC_ACQUIRE))
+        b->shutdown();
 }
 
 extern "C" int switch_battery_gauge_sample(struct switch_battery_gauge *sample)
@@ -1671,7 +2891,6 @@ extern "C" int switch_battery_gauge_cached(struct switch_battery_gauge *sample)
     return -1;
 }
 
-// thermalmonitord's battery sensors (SwitchBattery.h). Any context.
 extern "C" int switch_battery_temperature(int *milli_c, unsigned long long *at)
 {
     for (unsigned tries = 0; tries < 4; ++tries) {
@@ -1690,29 +2909,26 @@ extern "C" int switch_battery_temperature(int *milli_c, unsigned long long *at)
     return 0;
 }
 
-// VBUS for a sink-only partner (drivers/SwitchUSB/SwitchPD; SwitchBattery.h). Thread context.
 extern "C" int switch_battery_set_otg_boost(bool on, bool ourVbus)
 {
-    IOLock *lock = boostLock();
-    if (!lock)
+    if (!acquireChargerSync())
         return -1;
-    IOLockLock(lock);
     uint8_t status = 0;
     bool refused = false;
     int err = tegra_i2c_init(kBus);
-    if (!err && on && !gBoosting && !ourVbus) {
+    const bool curBoosting = __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE);
+    if (!err && on && !curBoosting && !ourVbus) {
         err = tegra_i2c_read(kBus, kCharger, bq::SystemStatus, &status, 1);
         refused =
             (err == 0) && (((status & bq::kPowerGood) != 0) || bq::vbusStat(status) == 1 || bq::vbusStat(status) == 2);
     }
     if (!err && !refused) {
-        const bool was = gBoosting;
-        gBoosting = on;
+        __atomic_store_n(&gBoosting, on, __ATOMIC_RELEASE);
         err = reg01Locked(nullptr, nullptr);
         if (err)
-            gBoosting = was;
+            __atomic_store_n(&gBoosting, curBoosting, __ATOMIC_RELEASE);
     }
-    IOLockUnlock(lock);
+    releaseCharger();
     if (err)
         IOLog("SwitchBattery: OTG boost %s failed (I2C %d)\n", on ? "on" : "off", err);
     if (err)
@@ -1721,8 +2937,6 @@ extern "C" int switch_battery_set_otg_boost(bool on, bool ourVbus)
 }
 
 #if DEVELOPMENT || DEBUG
-// The USB role report's charger line (SwitchBattery.h). Writes nothing; REG09's faults go through readFaults, so the
-// next reading still sees what this read cleared.
 extern "C" int switch_battery_describe_otg(char *buffer, size_t size)
 {
     if (!buffer || !size)
@@ -1754,7 +2968,7 @@ extern "C" int switch_battery_describe_otg(char *buffer, size_t size)
              "BQ24193 REG01 %#x (CHG_CONFIG %u, %s%s) REG05 %#x (watchdog %s) REG08 %#x (VBUS %s, %s, PG %u) REG09 "
              "%#x/%#x (boost fault %u/%u, watchdog fault %u/%u); battery %d mA",
              config, (config & bq::kChgConfigMask) >> 4, (config & bq::kBoostLim1300) ? "1.3 A" : "500 mA",
-             __atomic_load_n(&gBoosting, __ATOMIC_RELAXED) ? ", ours" : "", timer,
+             __atomic_load_n(&gBoosting, __ATOMIC_ACQUIRE) ? ", ours" : "", timer,
              kWatchdog[(static_cast<unsigned>(timer) >> 4) & 3], status, kVbusStat[static_cast<unsigned>(status) >> 6],
              kChrgStat[(static_cast<unsigned>(status) >> 4) & 3], flag(status, bq::kPowerGood), latched, now,
              flag(latched, 0x40), flag(now, 0x40), flag(latched, 0x80), flag(now, 0x80),

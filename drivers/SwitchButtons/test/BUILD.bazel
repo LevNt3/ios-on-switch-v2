@@ -16,6 +16,7 @@ host_shims(
         "os/log.h",
     ],
     stubs = "switch_buttons_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
@@ -31,6 +32,7 @@ host_library(
         "//drivers/TegraGPIO:TegraGPIO.h",
         "//drivers/TegraI2C:TegraI2C.h",
         "//kits/SwitchCAR:SwitchPMC.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 

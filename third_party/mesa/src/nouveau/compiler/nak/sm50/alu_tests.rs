@@ -267,3 +267,255 @@ fn a_variable_latency_reader_collects_its_operand_after_issue() {
         instr_latency(53, &m, 0)
     );
 }
+
+#[test]
+fn ffma32i_encodes_tied_dst_and_full_imm32() {
+    let imm = 0x3f80_0001_u32;
+    let w = encode(OpFFma {
+        dst: gpr(5),
+        srcs: [
+            Src::from(RegRef::new(RegFile::GPR, 2, 1)).fneg(),
+            Src::from(imm),
+            Src::from(RegRef::new(RegFile::GPR, 5, 1)).fneg(),
+        ],
+        saturate: true,
+        rnd_mode: FRndMode::NearestEven,
+        ftz: true,
+        dnz: false,
+    });
+    assert_eq!(bits(w, 58, 6), 0b000011); // 0x0c00
+    assert_eq!(bits(w, 0, 8), 5);
+    assert_eq!(bits(w, 8, 8), 2);
+    assert_eq!(bits(w, 20, 32), u64::from(imm));
+    assert_eq!(bits(w, 52, 1), 0); // cc
+    assert_eq!(bits(w, 53, 2), 1); // ftz
+    assert_eq!(bits(w, 55, 1), 1); // sat
+    assert_eq!(bits(w, 56, 1), 1); // neg_a
+    assert_eq!(bits(w, 57, 1), 1); // neg_c
+}
+
+#[test]
+fn opt_sm50_ffma32i_folds_dead_mov32i_and_keeps_live_mov32i() {
+    use compiler::cfg::CFGBuilder;
+    use rustc_hash::FxBuildHasher;
+
+    let sm = ShaderModelInfo::new(53, 64);
+    let r = |idx| RegRef::new(RegFile::GPR, idx, 1);
+    let imm = 0x3f80_0001_u32;
+
+    let mut cfg = CFGBuilder::<_, _, FxBuildHasher>::new();
+    let mut labels = LabelAllocator::new();
+    let b1_lbl = labels.alloc();
+    cfg.add_node(
+        0,
+        BasicBlock {
+            label: labels.alloc(),
+            uniform: true,
+            instrs: vec![
+                // Dead r10 after FFMA -> folds into FFMA32I and removes MOV32I
+                Instr::new(OpMov {
+                    dst: Dst::Reg(r(10)),
+                    src: imm.into(),
+                    quad_lanes: 0xf,
+                }),
+                Instr::new(OpFFma {
+                    dst: Dst::Reg(r(4)),
+                    srcs: [r(2).into(), r(10).into(), r(4).into()],
+                    saturate: false,
+                    rnd_mode: FRndMode::NearestEven,
+                    ftz: false,
+                    dnz: false,
+                }),
+                // r11 is read in successor block -> must NOT delete MOV32I
+                Instr::new(OpMov {
+                    dst: Dst::Reg(r(11)),
+                    src: imm.into(),
+                    quad_lanes: 0xf,
+                }),
+                Instr::new(OpFFma {
+                    dst: Dst::Reg(r(5)),
+                    srcs: [r(11).into(), r(3).into(), r(5).into()],
+                    saturate: false,
+                    rnd_mode: FRndMode::NearestEven,
+                    ftz: false,
+                    dnz: false,
+                }),
+                Instr::new(OpBra {
+                    target: b1_lbl,
+                    cond: SrcRef::True.into(),
+                }),
+            ],
+        },
+    );
+    cfg.add_node(
+        1,
+        BasicBlock {
+            label: b1_lbl,
+            uniform: true,
+            instrs: vec![
+                Instr::new(OpFAdd {
+                    dst: Dst::Reg(r(0)),
+                    srcs: [r(11).into(), r(4).into()],
+                    saturate: false,
+                    rnd_mode: FRndMode::NearestEven,
+                    ftz: false,
+                }),
+                Instr::new(OpExit {}),
+            ],
+        },
+    );
+    cfg.add_edge(0, 1);
+
+    let mut shader = Shader {
+        sm: &sm,
+        info: ShaderInfo {
+            max_warps_per_sm: 64,
+            num_gprs: 16,
+            num_control_barriers: 0,
+            num_instrs: 0,
+            num_static_cycles: 0,
+            num_spills_to_mem: 0,
+            num_fills_from_mem: 0,
+            num_spills_to_reg: 0,
+            num_fills_from_reg: 0,
+            slm_size: 0,
+            max_crs_depth: 0,
+            uses_global_mem: false,
+            writes_global_mem: false,
+            uses_fp64: false,
+            stage: ShaderStageInfo::Compute(ComputeShaderInfo {
+                local_size: [32, 1, 1],
+                smem_size: 0,
+            }),
+            io: ShaderIoInfo::None,
+        },
+        functions: vec![Function {
+            ssa_alloc: SSAValueAllocator::new(),
+            phi_alloc: PhiAllocator::new(),
+            blocks: cfg.as_cfg(true),
+        }],
+    };
+
+    assert_eq!(shader.opt_sm50_ffma32i(), 1);
+    let b0 = &shader.functions[0].blocks[0].instrs;
+    assert_eq!(b0.len(), 4);
+    assert!(matches!(
+        &b0[0].op,
+        Op::FFma(f) if f.srcs[1].src_ref == SrcRef::Imm32(imm)
+    ));
+    assert!(matches!(
+        &b0[1].op,
+        Op::Mov(m) if matches!(m.dst, Dst::Reg(reg) if reg == r(11))
+    ));
+}
+
+#[test]
+fn sm53_half_imm10_legalize_and_encode() {
+    let mut alloc = SSAValueAllocator::new();
+    let x = alloc.alloc(RegFile::GPR);
+    let c = alloc.alloc(RegFile::GPR);
+    let d = alloc.alloc(RegFile::GPR);
+    // 1.0h = 0x3c00, -0.5h = 0xb800 (both have low 6 bits zero -> imm10)
+    let imm10_val: u32 = 0xb800_3c00;
+    // 0x3c01 has bit 0 set -> not imm10, must be copied to GPR
+    let non_imm10_val: u32 = 0x3c00_3c01;
+
+    let add_imm = legalized(
+        OpHAdd2 {
+            dst: d.into(),
+            srcs: [imm10_val.into(), x.into()],
+            saturate: true,
+            ftz: false,
+            f32: false,
+            a_f32: false,
+        },
+        &mut alloc,
+    );
+    assert!(matches!(
+        add_imm.srcs[1].src_ref,
+        SrcRef::Imm32(v) if v == imm10_val
+    ));
+
+    let add_non_imm = legalized(
+        OpHAdd2 {
+            dst: d.into(),
+            srcs: [x.into(), non_imm10_val.into()],
+            saturate: false,
+            ftz: false,
+            f32: false,
+            a_f32: false,
+        },
+        &mut alloc,
+    );
+    assert!(add_non_imm.srcs[1].as_ssa().is_some());
+
+    let r = |idx| RegRef::new(RegFile::GPR, idx, 1);
+    let w_add = encode(OpHAdd2 {
+        dst: gpr(3),
+        srcs: [r(1).into(), imm10_val.into()],
+        saturate: true,
+        ftz: true,
+        f32: false,
+        a_f32: false,
+    });
+    assert_eq!(bits(w_add, 48, 16) & 0xfe80, 0x7a00);
+    assert_eq!(bits(w_add, 20, 9), 0x3c00 >> 6);
+    assert_eq!(bits(w_add, 29, 1), 0);
+    assert_eq!(bits(w_add, 30, 9), (0xb800 >> 6) & 0x1ff);
+    assert_eq!(bits(w_add, 56, 1), 1);
+    assert_eq!(bits(w_add, 39, 1), 1); // ftz
+    assert_eq!(bits(w_add, 52, 1), 1); // sat
+
+    let w_mul = encode(OpHMul2 {
+        dst: gpr(3),
+        srcs: [r(1).into(), imm10_val.into()],
+        saturate: false,
+        ftz: true,
+        dnz: false,
+    });
+    assert_eq!(bits(w_mul, 48, 16) & 0xfe80, 0x7800);
+    assert_eq!(bits(w_mul, 39, 2), 1); // ftz
+
+    let w_mul_neg = encode(OpHMul2 {
+        dst: gpr(3),
+        srcs: [Src::from(r(1)).fabs().fneg(), imm10_val.into()],
+        saturate: false,
+        ftz: false,
+        dnz: false,
+    });
+    assert_eq!(bits(w_mul_neg, 48, 16) & 0xfe80, 0x7800);
+    assert_eq!(bits(w_mul_neg, 43, 1), 0); // fneg folded into immediate signs
+    assert_eq!(bits(w_mul_neg, 44, 1), 1); // fabs
+    assert_eq!(bits(w_mul_neg, 29, 1), 1); // lo sign flipped (0 -> 1)
+    assert_eq!(bits(w_mul_neg, 56, 1), 0); // hi sign flipped (1 -> 0)
+
+    let fma_imm = legalized(
+        OpHFma2 {
+            dst: d.into(),
+            srcs: [imm10_val.into(), x.into(), c.into()],
+            saturate: false,
+            ftz: false,
+            dnz: false,
+            f32: false,
+        },
+        &mut alloc,
+    );
+    assert!(matches!(
+        fma_imm.srcs[1].src_ref,
+        SrcRef::Imm32(v) if v == imm10_val
+    ));
+
+    let w_fma = encode(OpHFma2 {
+        dst: gpr(3),
+        srcs: [r(1).into(), imm10_val.into(), Src::from(r(2)).fneg()],
+        saturate: true,
+        ftz: false,
+        dnz: true,
+        f32: false,
+    });
+    assert_eq!(bits(w_fma, 48, 16) & 0xf880, 0x7000);
+    assert_eq!(bits(w_fma, 39, 8), 2); // c
+    assert_eq!(bits(w_fma, 51, 1), 1); // neg_c
+    assert_eq!(bits(w_fma, 52, 1), 1); // sat
+    assert_eq!(bits(w_fma, 57, 2), 2); // dnz/fmz
+}

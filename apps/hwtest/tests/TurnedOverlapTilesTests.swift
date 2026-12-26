@@ -19,7 +19,7 @@ struct TurnedOverlapTileOrderTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let scenes = [
                 ("turned_overlap_chroma_off", TurnedOverlapTiles.chromaRows),
                 ("turned_overlap_words_off", TurnedOverlapTiles.wordRows),
@@ -41,7 +41,7 @@ struct XrTurnedClearOrderTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             try await TurnedOverlapRun.judged(
                 gpu, [("xr_clear_order_off", TurnedOverlapTiles.clearOrder)], status: "xr_clear_order_status", &metrics
             )

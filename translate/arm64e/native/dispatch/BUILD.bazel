@@ -1,0 +1,81 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBDISPATCH = "/usr/lib/system/libdispatch.dylib"
+
+a64x_dsc_splice(
+    name = "dispatch",
+    srcs = [
+        "dispatch_object.S",
+        "dispatch_queue.S",
+        "dispatch_sync_prim.S",
+    ],
+    entries = [
+        _LIBDISPATCH + " - 1af3ceb40 d503237f _switch_dispatch_once_callout",
+        _LIBDISPATCH + " - 1af3d2270 aa0003f1 _switch_dispatch_barrier_sync_f_int",
+        _LIBDISPATCH + " - 1af3d23b8 aa0303e5 _switch_dispatch_sync_f_flags",
+        _LIBDISPATCH + " - 1af3d7bd8 aa0103e8 _switch_dispatch_lane_push",
+        _LIBDISPATCH + " - 1af3dc0f8 d503237f _switch_dispatch_lane_barrier_sync_invoke_and_complete",
+        _LIBDISPATCH + " __os_object_release 0 b9400c08 _switch_os_object_release",
+        _LIBDISPATCH + " __os_object_release_internal 0 b9400808 _switch_os_object_release_internal",
+        _LIBDISPATCH + " __os_object_release_internal_n 0 b9400808 _switch_os_object_release_internal_n",
+        _LIBDISPATCH + " __os_object_retain 0 b9400c08 _switch_os_object_retain",
+        _LIBDISPATCH + " __os_object_retain_internal 0 b9400808 _switch_os_object_retain_internal",
+        _LIBDISPATCH + " __os_object_retain_internal_n 0 b9400808 _switch_os_object_retain_internal_n",
+        _LIBDISPATCH + " _dispatch_async_f 0 aa0103e8 _switch_dispatch_async_f",
+        _LIBDISPATCH + " _dispatch_barrier_sync 0 aa0103f1 _switch_dispatch_barrier_sync",
+        _LIBDISPATCH + " _dispatch_barrier_sync_f 0 aa0003f1 _switch_dispatch_barrier_sync_f",
+        _LIBDISPATCH + " _dispatch_group_enter 0 d503237f _switch_dispatch_group_enter",
+        _LIBDISPATCH + " _dispatch_group_leave 0 d503237f _switch_dispatch_group_leave",
+        _LIBDISPATCH + " _dispatch_once 0 aa0103f1 _switch_dispatch_once",
+        _LIBDISPATCH + " _dispatch_once_f 0 f8bfc008 _switch_dispatch_once_f",
+        _LIBDISPATCH + " _dispatch_release 0 f9400010 _switch_dispatch_release",
+        _LIBDISPATCH + " _dispatch_retain 0 f9400010 _switch_dispatch_retain",
+        _LIBDISPATCH + " _dispatch_semaphore_signal 0 9100c008 _switch_dispatch_semaphore_signal",
+        _LIBDISPATCH + " _dispatch_semaphore_wait 0 9100c008 _switch_dispatch_semaphore_wait",
+        _LIBDISPATCH + " _dispatch_sync 0 aa0103f1 _switch_dispatch_sync",
+        _LIBDISPATCH + " _dispatch_sync_f 0 7940a008 _switch_dispatch_sync_f",
+    ],
+    imports = [
+        "_dsc_dispatch_async_f_slow " + _LIBDISPATCH + " - 1af3d1558 d503237f 0",
+        "_dsc_dispatch_async_voucher_trap " + _LIBDISPATCH + " - 1af3d1938 a9bf57f4 0",
+        "_dsc_dispatch_block_special_invoke " + _LIBDISPATCH + " - 1e53ccbd8 0 0",
+        "_dsc_dispatch_class_hi " + _LIBDISPATCH + " - 1e1171990 0 0",
+        "_dsc_dispatch_class_lo " + _LIBDISPATCH + " - 1e1171958 0 0",
+        "_dsc_dispatch_client_callout " + _LIBDISPATCH + " - 1af3e5fa4 d503237f 0",
+        "_dsc_dispatch_dispose " + _LIBDISPATCH + " - 1af3cc3f4 d503237f 0",
+        "_dsc_dispatch_group_overflow " + _LIBDISPATCH + " - 1af403508 2a0003e8 0",
+        "_dsc_dispatch_group_underflow " + _LIBDISPATCH + " - 1af4034e0 aa0003e8 0",
+        "_dsc_dispatch_group_wake " + _LIBDISPATCH + " - 1af3ce168 d503237f 0",
+        "_dsc_dispatch_lane_barrier_complete_slow " + _LIBDISPATCH + " - 1af3d7a48 d503237f 0",
+        "_dsc_dispatch_lane_push_slow " + _LIBDISPATCH + " - 1af3d7c94 d503237f 0",
+        "_dsc_dispatch_lane_sync_invoke_and_complete " + _LIBDISPATCH + " - 1af3dc7c8 d503237f 0",
+        "_dsc_dispatch_objc_release " + _LIBDISPATCH + " - 1af3ccd0c 14353e49 0",
+        "_dsc_dispatch_objc_retain " + _LIBDISPATCH + " - 1af3ccd08 14353e82 0",
+        "_dsc_dispatch_once_gate_broadcast_slow " + _LIBDISPATCH + " - 1af3cdc64 d53bd068 0",
+        "_dsc_dispatch_once_wait " + _LIBDISPATCH + " - 1af3cdbfc d503237f 0",
+        "_dsc_dispatch_over_release " + _LIBDISPATCH + " - 1af402834 a9bf57f4 0",
+        "_dsc_dispatch_semaphore_signal_slow " + _LIBDISPATCH + " - 1af3cde34 d503237f 0",
+        "_dsc_dispatch_semaphore_wait_slow " + _LIBDISPATCH + " - 1af3cdeb4 d503237f 0",
+        "_dsc_dispatch_sync_badq_trap " + _LIBDISPATCH + " - 1af3d1e08 a9bf57f4 0",
+        "_dsc_dispatch_sync_block_special " + _LIBDISPATCH + " - 1af3d1f04 d503237f 0",
+        "_dsc_dispatch_sync_f_slow " + _LIBDISPATCH + " - 1af3dbf3c d503237f 0",
+        "_dsc_dispatch_sync_recurse " + _LIBDISPATCH + " - 1af3dc040 d53bd068 0",
+        "_dsc_os_object_dispose " + _LIBDISPATCH + " - 1af3ccc94 91002008 0",
+        "_dsc_os_object_release_internal_trap " + _LIBDISPATCH + " - 1af3cc0b0 a9bf57f4 0",
+        "_dsc_os_object_release_trap " + _LIBDISPATCH + " - 1af3cc1fc a9bf57f4 0",
+        "_dsc_os_object_retain_internal_trap " + _LIBDISPATCH + " - 1af3cc01c a9bf57f4 0",
+        "_dsc_os_object_retain_trap " + _LIBDISPATCH + " - 1af3cc148 a9bf57f4 0",
+        "_dsc_os_object_xref_dispose " + _LIBDISPATCH + " - 1af3ccc88 91003008 0",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "dispatch_test",
+    srcs = ["dispatch_test.cpp"],
+    data = [":dispatch"],
+)

@@ -375,30 +375,29 @@ TEST_F(NVJPGGate, AllocationsKeepDisjointMappingsUntilTheirOwnRelease)
     for (uint32_t i = 0; i < 300; ++i)
         ASSERT_EQ(gDomain.translate(first + i * 4096ULL), pages[i]) << "page " << i;
     EXPECT_EQ(gDomain.translate(first + 300 * 4096ULL), UINT64_MAX);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
-    SmmuRangeFlush f = gSmmuRangeFlushes.back();
-    EXPECT_EQ(f.asid, uint32_t(TEGRA_SMMU_ASID_NVJPG));
-    EXPECT_EQ(f.tablesPa, tablesPa);
-    EXPECT_EQ(f.tableBytes, 300u * 4);
-    EXPECT_EQ(f.iova, first);
-    EXPECT_EQ(f.iovaBytes, 300u * 4096);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
 
     const uint64_t second = tegra_nvjpg_pages_map(kWindow, pages.data(), 100, 0, false);
     ASSERT_EQ(second, first + TegraSMMUSpace::round(300u * 4096) + TegraSMMUSpace::kGranule);
     EXPECT_EQ(gDomain.translate(first + 299 * 4096ULL), pages[299]);
     EXPECT_EQ(gDomain.translate(second + 99 * 4096ULL), pages[99]);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 2u);
-    EXPECT_EQ(gSmmuRangeFlushes.back().iova, second);
-    EXPECT_EQ(gSmmuRangeFlushes.back().iovaBytes, 100u * 4096);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 0u);
 
     tegra_nvjpg_pages_unmap(kWindow, first, 300);
     EXPECT_EQ(gDomain.translate(first), UINT64_MAX);
     EXPECT_EQ(gDomain.translate(second), pages[0]);
-    ASSERT_EQ(gSmmuRangeFlushes.size(), 3u);
-    EXPECT_EQ(gSmmuRangeFlushes.back().iovaBytes, 300u * 4096);
+    ASSERT_EQ(gSmmuRangeFlushes.size(), 1u);
+    const SmmuRangeFlush f = gSmmuRangeFlushes.back();
+    EXPECT_EQ(f.asid, uint32_t(TEGRA_SMMU_ASID_NVJPG));
+    EXPECT_EQ(f.tablesPa, tablesPa);
+    EXPECT_EQ(f.tableBytes, ((300u * 4 + 63u) & ~63u));
+    EXPECT_EQ(f.iova, first);
+    EXPECT_EQ(f.iovaBytes, 300u * 4096);
     EXPECT_EQ(tegra_nvjpg_pages_map(kWindow, pages.data(), 300, 0, true), first);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 1u);
     tegra_nvjpg_pages_unmap(kWindow, first, 300);
     tegra_nvjpg_pages_unmap(kWindow, second, 100);
+    EXPECT_EQ(gSmmuRangeFlushes.size(), 3u);
     EXPECT_EQ(gSmmuFlushAlls, 0u);
 }
 
@@ -462,4 +461,108 @@ TEST_F(NVJPGGate, AnUnmapTheWindowDoesNotHoldLeavesThePageEntries)
     EXPECT_TRUE(logged("which window 0 does not hold"));
     tegra_nvjpg_pages_unmap(TEGRA_NVJPG_WINDOW_OUT, address, 3);
     EXPECT_EQ(gDomain.translate(address), UINT64_MAX);
+}
+
+TEST_F(NVJPGGate, SharedPowerLockDropsAcrossFalconBootAndProofAndGuardsEngineOff)
+{
+    idle();
+    TegraNVJPGJob job = decodeJob();
+    nvjpg_dec_status status = {};
+    ASSERT_EQ(runDecode(&job, &status), 0);
+    EXPECT_FALSE(gEngine.powerLockInFalconLoad) << "gateOn must not hold shared power lock during bootFalcon";
+    EXPECT_FALSE(gEngine.powerLockInWait) << "gateOn must not hold shared power lock during answer";
+    EXPECT_TRUE(gEngine.powerLockInClockDisable) << "gateOff must hold shared power lock across clock disable";
+
+    gEngine.stallDecodes = true;
+    gEngine.deadAfterReset = true;
+    EXPECT_EQ(runDecode(&job, &status), -5);
+    EXPECT_FALSE(gEngine.powerLockInFalconLoad) << "cancelled() must drop shared power lock across bootFalcon";
+    EXPECT_FALSE(gEngine.powerLockInWait) << "cancelled() must drop shared power lock across answer";
+    EXPECT_TRUE(gEngine.powerLockInClockDisable) << "cancelled() must hold shared power lock across engineOff()";
+    gEngine.stallDecodes = false;
+    gEngine.deadAfterReset = false;
+    EXPECT_EQ(runDecode(&job, &status), 0);
+}
+
+TEST_F(NVJPGGate, JobLockIsNotHeldAcrossFlightAndSuspendResumesCleanly)
+{
+    TegraNVJPGJob job = decodeJob();
+    nvjpg_dec_status status = {};
+    int ends = 0;
+    const TegraNVJPGSignal signal = {[](void *count) {
+                                         ++*static_cast<int *>(count);
+                                     },
+                                     &ends};
+    tegra_nvjpg_lock();
+    EXPECT_FALSE(gJobLock->locked) << "gJobLock must be released during flight ownership";
+    ASSERT_EQ(tegra_nvjpg_start(&job, &signal), 0);
+    EXPECT_FALSE(gJobLock->locked);
+    deliver();
+    EXPECT_EQ(ends, 1);
+    EXPECT_EQ(tegra_nvjpg_finish(&job, &status, nullptr), 0);
+    tegra_nvjpg_unlock();
+
+    engineSuspend();
+    EXPECT_FALSE(gGate.powered());
+    EXPECT_FALSE(gAttached);
+    engineResume();
+    EXPECT_TRUE(gAttached);
+    EXPECT_EQ(runDecode(&job, &status), 0);
+}
+
+TEST_F(NVJPGGate, AnEncodeJobSubmitsEncoderApplicationIdAndCancelsCleanlyOnStall)
+{
+    TegraNVJPGJob job = {};
+    job.encode = true;
+    job.selector = 3;
+    job.planes = 2;
+    job.bitstream = 0x2000000;
+    job.plane[0] = 0x2100000;
+    job.plane[1] = 0x2200000;
+    job.pixels = 256 * 256;
+    job.encSetup.imageWidth = 256;
+    job.encSetup.imageHeight = 256;
+    job.encSetup.jpegWidth = 256;
+    job.encSetup.jpegHeight = 256;
+    job.encSetup.widthMcu = 16;
+    job.encSetup.heightMcu = 16;
+    job.encSetup.totalMcu = 256;
+    job.encSetup.bitstream_start_off = 623;
+    job.encSetup.bitstream_buf_size = 65536;
+    job.encSetup.inputType = 0;
+    job.encSetup.chromaFormat = 3;
+    job.encSetup.yuvMemoryMode = 0;
+
+    nvjpg_dec_status status = {};
+    ASSERT_EQ(runDecode(&job, &status), 0);
+    EXPECT_EQ(gEngine.lastAppId, uint32_t(NVE7D0_SET_APPLICATION_ID_ID_NVJPG_ENCODER));
+    EXPECT_EQ(gEngine.lastEncSetup.imageWidth, 256u);
+    EXPECT_EQ(gEngine.lastEncSetup.bitstream_start_off, 623u);
+
+    gEngine.stallDecodes = true;
+    EXPECT_EQ(runDecode(&job, &status), -5);
+    gEngine.stallDecodes = false;
+    EXPECT_TRUE(logged("encode selector 3, 256x256"));
+    EXPECT_TRUE(logged("engine reset: running again"));
+    EXPECT_EQ(runDecode(&job, &status), 0);
+}
+
+TEST_F(NVJPGGate, SharedPartition26StaysOnWhileNvdecOwnsItAndPowersOffWhenLastOwnerLeaves)
+{
+    TegraNVJPGJob job = decodeJob();
+    nvjpg_dec_status status = {};
+    ASSERT_EQ(runDecode(&job, &status), 0);
+    EXPECT_TRUE((gNvjpgPartitionOwners & TEGRA_NVJPG_OWNER_NVJPG) != 0);
+
+    tegra_nvjpg_partition_acquire(TEGRA_NVJPG_OWNER_NVDEC);
+    idle();
+    EXPECT_TRUE(gEngine.partitionOn) << "partition 26 stays on while NVDEC still holds its owner bit";
+    EXPECT_FALSE((gNvjpgPartitionOwners & TEGRA_NVJPG_OWNER_NVJPG) != 0);
+    EXPECT_TRUE(tegra_nvjpg_partition_release(TEGRA_NVJPG_OWNER_NVDEC))
+        << "NVDEC releasing after NVJPG leaves no owners";
+
+    ASSERT_EQ(runDecode(&job, &status), 0);
+    idle();
+    EXPECT_FALSE(gEngine.partitionOn) << "partition 26 powers off when NVJPG is the last owner";
+    EXPECT_EQ(gNvjpgPartitionOwners, 0u);
 }

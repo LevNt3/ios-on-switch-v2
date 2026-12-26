@@ -100,6 +100,19 @@ TEST(GM20BRecordLiveness, AVariantsSurfaceLoadIsTheRecords)
     EXPECT_TRUE(gm20b::loadsSurface(rec));
 }
 
+TEST(GM20BRecordLiveness, SplitProloguePushLoadDoesNotPinUnreadFetch)
+{
+    gm20b::RuntimeRecord rec = storageForm(1u << 0);
+    rec.split = true;
+    // LDC R0, c[0][0x38] in CbufSplitParams (push word 14, matching kRootSetAddress in CbufRoot).
+    const uint64_t ldcPush14 = (uint64_t(0xef94u) << 48) | (uint64_t(0x38u) << 20) | (uint64_t(255u) << 8);
+    rec.splitPrograms[0] = programWith(0, 1);
+    rec.splitPrograms[0].cbufTypes = {gm20b::CbufRoot, gm20b::CbufSet, gm20b::CbufFrontier};
+    rec.splitPrograms[1] = programWith(ldcPush14, 1);
+    rec.splitPrograms[1].cbufTypes = {gm20b::CbufSplitParams};
+    EXPECT_EQ(gm20b::dropUnreadFetches(rec), 1u << 1);
+}
+
 // NRFV1's Fusion states draw to c0, c2 and c3: c3's write mask and blend are theirs, c1's no state's
 TEST(GM20BRecordTargets, ATargetBetweenTwoAStateHasIsForeignToIt)
 {

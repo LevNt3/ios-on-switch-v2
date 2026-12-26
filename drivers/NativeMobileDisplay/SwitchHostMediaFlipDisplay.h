@@ -2,6 +2,7 @@
 struct MediaHostOffer {
     void *display;
     uint32_t generation;
+    switch_host1x_filter_handle handle;
 };
 
 static inline SwitchHost1xDisplayStream mediaHostStream;
@@ -51,11 +52,33 @@ void stampMediaHostFlip()
     mediaFlip.writtenAt = mach_absolute_time();
 }
 
+void cancelMediaHostFilterWaiter(uint32_t generation)
+{
+    if (!generation)
+        return;
+    auto &offer = mediaHostOffers[generation & 1];
+    if (__atomic_load_n(&offer.generation, __ATOMIC_ACQUIRE) != generation)
+        return;
+    if (const switch_host1x_filter_handle h = __atomic_exchange_n(&offer.handle, 0, __ATOMIC_ACQ_REL))
+        switch_host1x_filter_cancel(h);
+}
+
+void cancelAllMediaHostFlipWaiters()
+{
+    for (auto &offer : mediaHostOffers) {
+        if (const switch_host1x_filter_handle h = __atomic_exchange_n(&offer.handle, 0, __ATOMIC_ACQ_REL))
+            switch_host1x_filter_cancel(h);
+    }
+}
+
 int submitMediaHostFlip(const switch_gpu_backing_token *producers, unsigned count, switch_gpu_bridge *bridge = nullptr)
 {
     const uint32_t generation = mediaFlip.generation();
     auto &offer = mediaHostOffers[generation & 1];
-    offer = {this, generation};
+    if (const switch_host1x_filter_handle old = __atomic_exchange_n(&offer.handle, 0, __ATOMIC_ACQ_REL))
+        switch_host1x_filter_cancel(old);
+    offer.display = this;
+    __atomic_store_n(&offer.generation, generation, __ATOMIC_RELEASE);
     __atomic_store_n(&mediaHostGeneration, generation, __ATOMIC_RELEASE);
     const int error = switch_host1x_display_submit(&mediaHostStream, producers, count, mediaFlip.word, mediaFlip.value,
                                                    mediaFlip.stores, mediaFlip.update, mediaFlip.request,
@@ -71,8 +94,15 @@ int submitMediaHostFlip(const switch_gpu_backing_token *producers, unsigned coun
         switch_host1x_filter_handle handle = 0;
         const int waiting = switch_host1x_filter_wait(mediaHostStream.syncpt, mediaHostStream.fence.threshold,
                                                       &mediaHostFiltered<decltype(this)>, &offer, &handle);
-        if (waiting && SWITCH_FRAME_TIMELINE)
+        if (!waiting && handle) {
+            __atomic_store_n(&offer.handle, handle, __ATOMIC_RELEASE);
+            const uint32_t after = mediaFlip.now();
+            if (SwitchFlipWord::generationOf(after) != generation ||
+                SwitchFlipWord::stateOf(after) == SwitchFlipWord::kIdle)
+                cancelMediaHostFilterWaiter(generation);
+        } else if (waiting && SWITCH_FRAME_TIMELINE) {
             noteMediaFlipTotal(6, 1);
+        }
     }
     return 0;
 }
@@ -83,6 +113,7 @@ int submitMediaHostFlip(const switch_gpu_backing_token *producers, unsigned coun
 void cancelMediaHostFlip()
 {
     const uint32_t generation = mediaFlip.generation();
+    cancelMediaHostFilterWaiter(generation);
     if (!generation || __atomic_load_n(&mediaHostGeneration, __ATOMIC_ACQUIRE) != generation)
         return;
     if (!switch_host1x_display_cancel(&mediaHostStream))

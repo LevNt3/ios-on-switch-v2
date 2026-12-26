@@ -135,16 +135,18 @@ pub fn query_min_level(s: &SamplerState) -> Result<u32, Error> {
     if s.lod_bias.to_f32() != 0.0 {
         return Err(Unsupported::not_implemented(Feature::ImplicitLodOutsideFragment).into());
     }
-    Ok(crate::metal::sampler::query_min_level(&descriptor(s)?))
+    Ok(crate::metal::sampler::query_min_level(&descriptor(s, false)?))
 }
 
-fn min_mag(f: Filter) -> Result<SamplerMinMagFilter, Error> {
+fn min_mag(f: Filter, linear_bicubic: bool) -> Result<SamplerMinMagFilter, Error> {
     match f {
         Filter::Nearest => Ok(SamplerMinMagFilter::Nearest),
         Filter::Linear => Ok(SamplerMinMagFilter::Linear),
-        // A sample through a bicubic sampler is emulated by fetches and a gather ignores the
-        // filter: the immutable sampler's filters select nothing, so they are nearest.
-        Filter::Bicubic => Ok(SamplerMinMagFilter::Nearest),
+        Filter::Bicubic => Ok(if linear_bicubic {
+            SamplerMinMagFilter::Linear
+        } else {
+            SamplerMinMagFilter::Nearest
+        }),
     }
 }
 
@@ -198,11 +200,11 @@ pub fn address_modes(words: [u64; 2]) -> Option<[SamplerAddressMode; 3]> {
 
 /// The `MTLSamplerDescriptor` a constexpr sampler state states (the fields Metal's runtime
 /// descriptor shares with it).
-fn descriptor(s: &SamplerState) -> Result<SamplerDescriptor, Error> {
+fn descriptor(s: &SamplerState, linear_bicubic: bool) -> Result<SamplerDescriptor, Error> {
     use crate::metal::CompareFunction as C;
     Ok(SamplerDescriptor {
-        min_filter: min_mag(s.min_filter)?,
-        mag_filter: min_mag(s.mag_filter)?,
+        min_filter: min_mag(s.min_filter, linear_bicubic)?,
+        mag_filter: min_mag(s.mag_filter, linear_bicubic)?,
         mip_filter: match s.mip_filter {
             MipFilter::None => SamplerMipFilter::NotMipmapped,
             MipFilter::Nearest => SamplerMipFilter::Nearest,
@@ -252,7 +254,10 @@ pub fn constexpr_desc(
     profile: &DeviceProfile,
 ) -> Result<vk::SamplerDesc, Error> {
     let s = state_of(words)?;
-    let mut desc = crate::metal::sampler::vk_sampler(&descriptor(&s)?, use_, profile)?;
+    let linear_bicubic =
+        profile.fields().native_target == crate::device::NativeShaderTarget::Sm53;
+    let mut desc =
+        crate::metal::sampler::vk_sampler(&descriptor(&s, linear_bicubic)?, use_, profile)?;
     let bias = s.lod_bias.to_f32();
     if bias.is_nan() {
         return Err(Unsupported::not_representable(Feature::SamplerLodBias).into());
@@ -402,6 +407,19 @@ mod tests {
         assert_eq!(
             (d.min_filter, d.mag_filter),
             (vk::Filter::NEAREST, vk::Filter::NEAREST)
+        );
+        let sm53 = crate::device::Device::new(
+            crate::device::DeviceDescription::new(crate::device::requirements::ApiVersion::V1_3),
+            DevicePolicy::default(),
+        )
+        .unwrap()
+        .with_native_target(crate::device::NativeShaderTarget::Sm53)
+        .profile()
+        .clone();
+        let d_sm53 = constexpr_desc(state_words(&s), SamplerUse::default(), &sm53).expect("maps");
+        assert_eq!(
+            (d_sm53.min_filter, d_sm53.mag_filter),
+            (vk::Filter::LINEAR, vk::Filter::LINEAR)
         );
         let mut s = state(FIXTURE_WORDS[0]);
         s.max_anisotropy = 8;

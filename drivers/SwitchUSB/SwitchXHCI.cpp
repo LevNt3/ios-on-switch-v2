@@ -26,6 +26,7 @@
 #include <os/log.h>
 #endif
 #include "../ArmGIC/SwitchInterrupts.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 OSReturn switch_kernel_classes(void (*initialize)());
@@ -39,9 +40,87 @@ using xhost::gHost;
 OSDefineMetaClassAndStructors(SwitchXHCI, AppleUSBXHCI);
 SwitchXHCI *SwitchXHCI::running;
 
+namespace {
+IOLock *gRunningLock;
+
+IOLock *runningLock()
+{
+    IOLock *lock = switch_lazy_lock(gRunningLock);
+    if (__builtin_expect(!lock, 0))
+        panic("SwitchUSB: no memory for SwitchXHCI running lock");
+    return lock;
+}
+}  // namespace
+
+SwitchXHCI *SwitchXHCI::retainRunning()
+{
+    IOLock *lock = runningLock();
+    IOLockLock(lock);
+    SwitchXHCI *controller = running;
+    if (controller)
+        controller->retain();
+    IOLockUnlock(lock);
+    return controller;
+}
+
+void SwitchXHCI::setRunning(SwitchXHCI *controller)
+{
+    IOLock *lock = runningLock();
+    IOLockLock(lock);
+    running = controller;
+    IOLockUnlock(lock);
+}
+
+void SwitchXHCI::clearRunning(SwitchXHCI *controller)
+{
+    IOLock *lock = runningLock();
+    IOLockLock(lock);
+    if (running == controller)
+        running = nullptr;
+    IOLockUnlock(lock);
+}
+
+void SwitchXHCI::detachTegraSources()
+{
+    if (tegraLoop) {
+        if (mailboxAdded && mailbox) {
+            tegraLoop->removeEventSource(mailbox);
+            mailboxAdded = false;
+        }
+        if (mboxReplyTimerAdded && mboxReplyTimer) {
+            tegraLoop->removeEventSource(mboxReplyTimer);
+            mboxReplyTimerAdded = false;
+        }
+        if (commandGateAdded && commandGate) {
+            tegraLoop->removeEventSource(commandGate);
+            commandGateAdded = false;
+        }
+    }
+}
+
+void SwitchXHCI::releaseTegraResources()
+{
+    if (lostPowerCall) {
+        thread_call_cancel_wait(lostPowerCall);
+        thread_call_free(lostPowerCall);
+        lostPowerCall = nullptr;
+    }
+    detachTegraSources();
+    OSSafeReleaseNULL(mailbox);
+    OSSafeReleaseNULL(mboxReplyTimer);
+    OSSafeReleaseNULL(commandGate);
+    OSSafeReleaseNULL(tegraLoop);
+    if (regLock) {
+        IOSimpleLockFree(regLock);
+        regLock = nullptr;
+    }
+}
+
 bool SwitchXHCI::start(IOService *provider)
 {
-    hardwareInterrupters = (gHost.xhci(4) >> 8) & 0x7ff;
+    const uint32_t hcsparams1 = gHost.xhci(4);
+    hardwareInterrupters = (hcsparams1 >> 8) & 0x7ff;
+    maxPorts = hcsparams1 >> 24;
     runtimeOffset = gHost.runtimeOffset();  // read once: regRead32 also runs in the primary interrupt filter
     operationalOffset = gHost.capLength();
     // Controller structures non-cacheable: the write-combine cache mode (normal non-cacheable) in place of the one
@@ -57,30 +136,47 @@ bool SwitchXHCI::start(IOService *provider)
     if (!switch_usb_dma_mapper(dmaReach()))
         return false;
 
-    tegraLoop = IOWorkLoop::workLoop();
-    if (!tegraLoop)
+    regLock = IOSimpleLockAlloc();
+    if (!regLock)
         return false;
+    tegraLoop = IOWorkLoop::workLoop();
+    if (!tegraLoop) {
+        releaseTegraResources();
+        return false;
+    }
     IOService *nub = switch_interrupt_nub(xhost::kMailboxIntid, false);
     mailbox = IOFilterInterruptEventSource::filterInterruptEventSource(this, &SwitchXHCI::mailboxAction,
                                                                        &SwitchXHCI::mailboxFilter, nub, 0);
     if (!mailbox || tegraLoop->addEventSource(mailbox) != kIOReturnSuccess) {
         panic("SwitchUSB: cannot attach the XUSB mailbox interrupt (INTID %u)", xhost::kMailboxIntid);
     }
+    mailboxAdded = true;
     commandGate = IOCommandGate::commandGate(this);
-    if (!commandGate || tegraLoop->addEventSource(commandGate) != kIOReturnSuccess)
+    if (!commandGate || tegraLoop->addEventSource(commandGate) != kIOReturnSuccess) {
+        releaseTegraResources();
         return false;
+    }
+    commandGateAdded = true;
     mboxReplyTimer = IOTimerEventSource::timerEventSource(this, &SwitchXHCI::mboxReplyFired);
-    if (!mboxReplyTimer || tegraLoop->addEventSource(mboxReplyTimer) != kIOReturnSuccess)
+    if (!mboxReplyTimer || tegraLoop->addEventSource(mboxReplyTimer) != kIOReturnSuccess) {
+        releaseTegraResources();
         return false;
-    mailbox->enable();
+    }
+    mboxReplyTimerAdded = true;
+    lostPowerCall = thread_call_allocate_with_options(&SwitchXHCI::reportLostPower, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                      THREAD_CALL_OPTIONS_ONCE);
+    if (!lostPowerCall) {
+        releaseTegraResources();
+        return false;
+    }
 #if !XNU_12377_121_6
     nameUSBCPort(this);
 #endif
-    if (!AppleUSBXHCI::start(provider))
+    if (!AppleUSBXHCI::start(provider)) {
+        releaseTegraResources();
         return false;
-    // For powerStateWillChangeTo's system wake. 24B119's AppleUSBHostController registers too (it reads the root
-    // domain's changes in its own powerStateWillChangeTo); IOServicePM keeps one entry per driver.
-    getPMRootDomain()->registerInterestedDriver(this);
+    }
+    mailbox->enable();
     // xhci-tegra.c tegra_xusb_probe_finish: firmware messages on (USBCMD.EU3S is regWrite32's).
     if (!enableMessages())
         IOLog("SwitchUSB: XUSB falcon did not take MSG_ENABLED\n");
@@ -99,6 +195,8 @@ IOBufferMemoryDescriptor *SwitchXHCI::createIOBuffer(IOOptionBits options, uint6
 
 void SwitchXHCI::stop(IOService *provider)
 {
+    clearRunning(this);
+    __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
     if (mailbox)
         mailbox->disable();
     if (tegraLoop) {
@@ -109,26 +207,24 @@ void SwitchXHCI::stop(IOService *provider)
                     self->mboxReplyTimer->cancelTimeout();
                 if (xusb_mbox_deferred_cancel(&self->deferredReply) && self->commandGate)
                     self->commandGate->commandWakeup(&self->deferredReply, false);
+                if (xusb_mbox_wait_abandon(&self->commandWait) && self->commandGate)
+                    self->commandGate->commandWakeup(&self->commandWait);
+                if (self->commandGate)
+                    self->commandGate->commandWakeup(&self->commandBusy, false);
                 return kIOReturnSuccess;
             },
             this);
     }
-    getPMRootDomain()->deRegisterInterestedDriver(this);
+    if (lostPowerCall)
+        thread_call_cancel_wait(lostPowerCall);
+    detachTegraSources();
     AppleUSBXHCI::stop(provider);
 }
 
 void SwitchXHCI::free()
 {
-    if (tegraLoop && mailbox)
-        tegraLoop->removeEventSource(mailbox);
-    if (tegraLoop && mboxReplyTimer)
-        tegraLoop->removeEventSource(mboxReplyTimer);
-    if (tegraLoop && commandGate)
-        tegraLoop->removeEventSource(commandGate);
-    OSSafeReleaseNULL(mailbox);
-    OSSafeReleaseNULL(mboxReplyTimer);
-    OSSafeReleaseNULL(commandGate);
-    OSSafeReleaseNULL(tegraLoop);
+    clearRunning(this);
+    releaseTegraResources();
     AppleUSBXHCI::free();
 }
 
@@ -191,22 +287,31 @@ IOService *SwitchXHCI::createPort(void *protocol, uint32_t port, uint32_t)
 }
 
 // Interrupter register sets (runtime base + 0x20 + 32 * n) that the hardware does not have.
-uint32_t *SwitchXHCI::shadowFor(uint64_t address)
+uint32_t *SwitchXHCI::shadowFor(uint64_t address, uint32_t bytes)
 {
 #if XNU_12377_121_6
     (void)address;
+    (void)bytes;
     return nullptr;
 #else
-    if (!capBase || hardwareInterrupters >= xhost::kAppleInterrupters)
+    uint32_t set = 0;
+    uint32_t word = 0;
+    const uint64_t base = __atomic_load_n(&capBase, __ATOMIC_ACQUIRE);
+    if (!xhci_shadow_slot(address, base, runtimeOffset, hardwareInterrupters, xhost::kAppleInterrupters, bytes, &set,
+                          &word)) {
         return nullptr;
-    const uint64_t first = capBase + runtimeOffset + 0x20;
-    const uint64_t from = first + 32ULL * hardwareInterrupters;
-    const uint64_t to = first + 32ULL * xhost::kAppleInterrupters;
-    if (address < from || address >= to)
-        return nullptr;
-    const uint64_t at = address - first;
-    return &shadow[at / 32][(at % 32) / 4];
+    }
+    return &shadow[set][word];
 #endif
+}
+
+bool SwitchXHCI::isPortscOffset(uint32_t offset) const
+{
+    const uint32_t start = operationalOffset + XHCI_PORTSC_BASE;
+    if (offset < start || !maxPorts)
+        return false;
+    const uint32_t rel = offset - start;
+    return (rel & 0xfu) == 0u && (rel >> 4) < maxPorts;
 }
 
 namespace {
@@ -220,37 +325,59 @@ uint32_t adjustWrite(uint32_t offset, uint32_t value, uint32_t runtime, uint32_t
 
 uint32_t SwitchXHCI::regRead32(uint64_t base, uint32_t offset)
 {
-    if (!capBase && offset == 4)
-        capBase = base;  // start reads the capability registers first
-    if (const uint32_t *s = shadowFor(base + offset))
-        return *s;
+    uint64_t cap = __atomic_load_n(&capBase, __ATOMIC_ACQUIRE);
+    if (!cap && offset == 4) {
+        __atomic_store_n(&capBase, base, __ATOMIC_RELEASE);  // start reads the capability registers first
+        cap = base;
+    }
+    if (const uint32_t *s = shadowFor(base + offset, 4)) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
+        const uint32_t shadowed = *s;
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
+        return shadowed;
+    }
     uint32_t value = AppleUSBXHCI::regRead32(base, offset);
-    if (capBase && base + offset == capBase + operationalOffset + 4)
+    if (cap && base + offset == cap + operationalOffset + 4) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
         value = xusb_hold_usbsts(&hold, value);
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
+    }
     return value;
 }
 
 uint64_t SwitchXHCI::regRead64(uint64_t base, uint32_t offset)
 {
-    if (const uint32_t *s = shadowFor(base + offset))
-        return s[0] | static_cast<uint64_t>(s[1]) << 32;
+    if (const uint32_t *s = shadowFor(base + offset, 8)) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
+        const uint64_t shadowed = s[0] | static_cast<uint64_t>(s[1]) << 32;
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
+        return shadowed;
+    }
     return AppleUSBXHCI::regRead64(base, offset);
 }
 
 // USBCMD and USBSTS writes through the held Save State (XusbPorts.h xusb_hold).
 uint32_t SwitchXHCI::heldWrite32(uint64_t address, uint32_t value)
 {
-    const uint64_t usbcmd = capBase + operationalOffset;
+    const uint64_t usbcmd = __atomic_load_n(&capBase, __ATOMIC_ACQUIRE) + operationalOffset;
     if (address == usbcmd + 4) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
         xusb_hold_usbsts_write(&hold, value);
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
         return value;
     }
     if (address != usbcmd)
         return value;
-    const bool failed = hold.sre;
-    // xhci-tegra.c tegra_xusb_probe_finish: USBCMD.EU3S (MFINDEX stops in U3), on every write so that a reset or a
-    // controller AppleUSBXHCI reinitializes after SC7 keeps it.
-    value = xusb_hold_usbcmd(&hold, value) | XHCI_USBCMD_EU3S;
+    bool logRestoreFailed = false;
+    {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
+        const bool failed = hold.sre;
+        // xhci-tegra.c tegra_xusb_probe_finish: USBCMD.EU3S (MFINDEX stops in U3), on every write so that a reset or a
+        // controller AppleUSBXHCI reinitializes after SC7 keeps it.
+        value = xusb_hold_usbcmd(&hold, value) | XHCI_USBCMD_EU3S;
+        logRestoreFailed = hold.sre && !failed;
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
+    }
     // The controller's reset leaves the SuperSpeed port powered, so the falcon's SuperSpeed interface reset is owed
     // again (SwitchXHCIEvents.cpp); the role thread does it once the controller runs.
     if (value & XHCI_USBCMD_HCRST) {
@@ -259,7 +386,7 @@ uint32_t SwitchXHCI::heldWrite32(uint64_t address, uint32_t value)
     }
     if ((value & XHCI_USBCMD_RS) && __atomic_load_n(&sspiDue, __ATOMIC_ACQUIRE))
         switch_usb_reconsider();
-    if (hold.sre && !failed)
+    if (logRestoreFailed)
         IOLog("SwitchUSB: XUSB host restore after SC7: the controller's state went with the falcon, USBSTS.SRE\n");
     return value;
 }
@@ -267,40 +394,58 @@ uint32_t SwitchXHCI::heldWrite32(uint64_t address, uint32_t value)
 // Interrupter 0's ERSTBA written back with what the halted controller still holds: not sent (XusbPorts.h xusb_hold).
 bool SwitchXHCI::keepsEventRing(uint64_t address, uint64_t value, unsigned bytes)
 {
+    const uint64_t cap = __atomic_load_n(&capBase, __ATOMIC_ACQUIRE);
     const uint32_t erstba = runtimeOffset + XHCI_ERSTBA0;
-    const uint64_t offset = address - capBase;
+    const uint64_t offset = address - cap;
     if (offset != erstba && !(bytes == 4 && offset == erstba + 4))
         return false;
-    if (!xusb_hold_retained(&hold))
+    const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
+    const bool missing = !xusb_hold_retained(&hold);
+    IOSimpleLockUnlockEnableInterrupt(regLock, irq);
+    if (missing)
         return false;
-    return value == (bytes == 8 ? AppleUSBXHCI::regRead64(capBase, erstba)
-                                : AppleUSBXHCI::regRead32(capBase, static_cast<uint32_t>(offset)));
+    return value == (bytes == 8 ? AppleUSBXHCI::regRead64(cap, erstba)
+                                : AppleUSBXHCI::regRead32(cap, static_cast<uint32_t>(offset)));
 }
 
 void SwitchXHCI::regWrite32(uint64_t base, uint32_t offset, uint32_t value)
 {
     const uint64_t address = base + offset;
-    if (uint32_t *s = shadowFor(address)) {
+    if (uint32_t *s = shadowFor(address, 4)) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
         *s = value;
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
         return;
     }
-    if (capBase && address >= capBase && address - capBase < xhost::kXhciBytes) {
-        value = adjustWrite(static_cast<uint32_t>(address - capBase), value, runtimeOffset, hardwareInterrupters);
+    const uint64_t cap = __atomic_load_n(&capBase, __ATOMIC_ACQUIRE);
+    bool isPortsc = false;
+    if (cap && address >= cap && address - cap < xhost::kXhciBytes) {
+        const uint32_t regOffset = static_cast<uint32_t>(address - cap);
+        value = adjustWrite(regOffset, value, runtimeOffset, hardwareInterrupters);
         value = heldWrite32(address, value);
         if (keepsEventRing(address, value, 4))
             return;
+        isPortsc = isPortscOffset(regOffset);
+    }
+    if (isPortsc) {
+        const IOInterruptState irq = gHost.lockMmio();
+        AppleUSBXHCI::regWrite32(base, offset, value);
+        gHost.unlockMmio(irq);
+        return;
     }
     AppleUSBXHCI::regWrite32(base, offset, value);
 }
 
 void SwitchXHCI::regWrite64(uint64_t base, uint32_t offset, uint64_t value)
 {
-    if (uint32_t *s = shadowFor(base + offset)) {
+    if (uint32_t *s = shadowFor(base + offset, 8)) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
         s[0] = static_cast<uint32_t>(value);
         s[1] = static_cast<uint32_t>(value >> 32);
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
         return;
     }
-    if (capBase && keepsEventRing(base + offset, value, 8))
+    if (__atomic_load_n(&capBase, __ATOMIC_ACQUIRE) && keepsEventRing(base + offset, value, 8))
         return;
     AppleUSBXHCI::regWrite64(base, offset, value);
 }
@@ -366,14 +511,24 @@ bool switchxhci_start(char *why, size_t whySize)
     auto *controller = OSTypeAlloc(SwitchXHCI);
     if (!nub || !controller || !controller->init(nullptr) || !controller->attach(nub)) {
         OSSafeReleaseNULL(controller);
+        if (nub) {
+            nub->detach(IOService::getResourceService());
+            OSSafeReleaseNULL(nub);
+        }
         snprintf(why, whySize, "service setup failed");
         return false;
     }
-    if (!controller->start(nub)) {  // the original start may have taken references: the controller is kept
+    if (!controller->start(nub)) {
+        controller->detach(nub);
+        OSSafeReleaseNULL(controller);
+        nub->detach(IOService::getResourceService());
+        OSSafeReleaseNULL(nub);
         snprintf(why, whySize, "AppleUSBXHCI::start failed (USBSTS %#x)", gHost.xhci(gHost.capLength() + 4));
         return false;
     }
-    __atomic_store_n(&SwitchXHCI::running, controller, __ATOMIC_RELEASE);
+    SwitchXHCI::setRunning(controller);
+    controller->release();
+    nub->release();
     IOLog("SwitchUSB: host controller up (AppleUSBXHCI, %u interrupter%s)\n", interrupters,
           interrupters == 1 ? "" : "s");
     return true;

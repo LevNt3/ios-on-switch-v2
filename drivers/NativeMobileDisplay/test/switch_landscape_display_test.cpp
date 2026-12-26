@@ -5,10 +5,8 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <stdexcept>
-#include "../SwitchDisplayComposition.h"
-#include "../SwitchDisplayMemoryEnvelope.h"
-#include "../SwitchLandscapeWindows.h"
 #include "../SwitchLandscape.h"
+#include "display_overlay_test_base.h"
 
 namespace {
 int switch_emc_display_memory_ready()
@@ -34,23 +32,7 @@ void IOLog(const char *, ...)
 using SwitchMMIOWords = uint32_t *;
 using namespace native_planes;
 
-struct Display {
-    bool entryPlaneSet[4] = {};
-    using PlaneSet = switch_display::Composition;
-    using Window = switch_landscape::Window;
-    using Commits = switch_display::Compositions<PlaneSet>;
-    static constexpr uint32_t kWinABase = 0xb80, kWinBBase = 0xd80, kWinCBase = 0xf80;
-    static constexpr uint32_t kWinAUpdate = 1 << 9, kWinBUpdate = 1 << 10, kWinCUpdate = 1 << 11;
-    static constexpr uint32_t kWinAActReq = 2, kWinBActReq = 4, kWinCActReq = 8;
-    static constexpr uint32_t kGeneralUpdate = 1 << 8, kGeneralActReq = 1;
-    static constexpr uint32_t kWinBActHcntrSel = 1 << 4, kWinCActHcntrSel = 1 << 6;
-    static constexpr uint32_t kWinBUnderflowInt = 1 << 9, kWinCUnderflowInt = 1 << 10;
-    static constexpr uint32_t kDcRegActControl = 0x43, kDcStateControl = 0x41;
-    static constexpr uint32_t kDcIntEnable = 0x39, kDcIntStatus = 0x37;
-    static constexpr uint32_t kDcStateAccess = 0x40, kReadMuxActive = 1, kWriteMuxActive = 4;
-    static constexpr uint32_t kWinOptions = 0x700, kWinbufStartAddr = 0x800, kWinEnable = 1u << 30;
-    static constexpr int kNoBuffer = -1;
-    static constexpr unsigned kLatchFrames = 4;
+struct Display : display_test::OverlayDisplayBase {
     std::array<uint32_t, 4096> registers = {};
     uint32_t *dc = registers.data();
 
@@ -58,16 +40,7 @@ struct Display {
         uint64_t low = 0;
     } planeSlots[8];
 
-    PlaneSet sets[Commits::kSlots + 1] = {};
-    Commits planeLatch;
-    PlaneSet planeTarget = {}, planeHeld = {};
-    bool planeHeldSet = false, planeBlending = false, planeFiltersWritten[2] = {};
-    bool stats = false, gpuScanout = false, planesOn = true;
-    int planeCsc[2][2] = {{-1, -1}, {-1, -1}};
-    uint32_t planeBlendSaved[3] = {0x00ff0000u | 255, 0, 0}, pitchActControl = UINT32_MAX;
-    uint64_t planeRequestedAt = 0, frameEnds = 10;
-    unsigned stPlaneFlips = 0, stPlaneDropped = 0, deadlines = 0, planeUnderflowRun = 0, kicks = 0, withdrawals = 0,
-             mediaFromGate = 0;
+    unsigned kicks = 0, mediaFromGate = 0;
     uint64_t retiredUnshown = 0;
 
     struct Ring {
@@ -91,24 +64,22 @@ struct Display {
     bool transferred = false, copyQueued = false, planeFencePending = false, probeRequest = false;
     bool tapeAttached = false, tapeSettle = false, hwSuspended = false, scanoutStopped = false, kickDeferred = false;
 
+    static bool asyncPresentBusy()
+    {
+        return false;
+    }
+
     Display()
     {
         landscapeState = {};
         reserveError = 0;
-        planeLatch.values = sets;
-        switch_display_memory_head mode{};
-        mode.pixel_clock_hz = 78000000;
-        mode.active_width = 720;
-        mode.active_height = 1280;
-        mode.total_width = 1000;
-        mode.total_height = 1300;
-        EXPECT_TRUE(displayMemory.configure(mode, 720, 1280, false));
+        planeBlendSaved[0] = 0x00ff0000u | 255;
+        EXPECT_TRUE(displayMemory.configure(display_test::switchPanelMode(), 720, 1280, false));
         for (unsigned i = 0; i < 3; ++i)
             dc[kWinABase + kBlendLayer + i] = planeBlendSaved[i];
         ui(kWinABase);
     }
 
-    // The UI's block-linear portrait frame as window A scans it (hekate's pitch window with the block layout).
     void ui(uint32_t base)
     {
         dc[base + kColorDepth] = kDepthB8G8R8A8;
@@ -178,24 +149,8 @@ struct Display {
         return true;
     }
 
-    static bool planeWindowIdle()
-    {
-        return false;
-    }
-
-    void scanoutMemoryBarrier()
-    {}
-
-    void planeReleaseIdle()
-    {}
-
     void chainPanicHook()
     {}
-
-    void armFlipDeadline()
-    {
-        ++deadlines;
-    }
 
     void kickSwapQueue()
     {
@@ -207,30 +162,9 @@ struct Display {
         retiredUnshown = seq;
     }
 
-    const void *firstUntaken() const
+    bool planeMayReplace() const
     {
-        return nullptr;
-    }
-
-    void getDisplayDimensions(uint32_t *width, uint32_t *height)
-    {
-        *width = 720;
-        *height = 1280;
-    }
-
-    uint32_t planeSlotIova(int slot) const
-    {
-        return 0x10000000 + uint32_t(slot) * 0x100000;
-    }
-
-    PlaneSet &planeSetOf(int id)
-    {
-        return sets[id >= 0 ? id : Commits::kSlots];
-    }
-
-    const PlaneSet &planeSetOf(int id) const
-    {
-        return sets[id >= 0 ? id : Commits::kSlots];
+        return true;
     }
 
 #include "../SwitchLandscapeState.h"

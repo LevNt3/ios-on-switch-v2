@@ -16,6 +16,9 @@ typedef uintptr_t vm_offset_t;
 #define NSEC_PER_USEC 1000u
 
 inline unsigned switch_test_spinlocks_held;
+inline unsigned switch_test_spinlock_ops;
+inline unsigned switch_test_max_spinlock_ops;
+inline unsigned switch_test_spinlock_acquires;
 inline std::vector<std::string> switch_test_under_spinlock;
 
 inline void switch_test_may_block(const char *what)
@@ -23,6 +26,8 @@ inline void switch_test_may_block(const char *what)
     if (switch_test_spinlocks_held)
         switch_test_under_spinlock.emplace_back(what);
 }
+
+using IOInterruptState = bool;
 
 struct IOSimpleLock {
     bool held;
@@ -49,10 +54,34 @@ inline void IOSimpleLockLock(IOSimpleLock *lock)
     switch_test_may_block("IOSimpleLockLock");
     lock->held = true;
     ++switch_test_spinlocks_held;
+    ++switch_test_spinlock_acquires;
+    switch_test_spinlock_ops = 0;
 }
 
 inline void IOSimpleLockUnlock(IOSimpleLock *lock)
 {
+    if (switch_test_spinlock_ops > switch_test_max_spinlock_ops)
+        switch_test_max_spinlock_ops = switch_test_spinlock_ops;
+    switch_test_spinlock_ops = 0;
+    lock->held = false;
+    --switch_test_spinlocks_held;
+}
+
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    switch_test_may_block("IOSimpleLockLockDisableInterrupt");
+    lock->held = true;
+    ++switch_test_spinlocks_held;
+    ++switch_test_spinlock_acquires;
+    switch_test_spinlock_ops = 0;
+    return true;
+}
+
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+{
+    if (switch_test_spinlock_ops > switch_test_max_spinlock_ops)
+        switch_test_max_spinlock_ops = switch_test_spinlock_ops;
+    switch_test_spinlock_ops = 0;
     lock->held = false;
     --switch_test_spinlocks_held;
 }

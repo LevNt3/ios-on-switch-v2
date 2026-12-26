@@ -19,7 +19,7 @@ from bootstrap import packages, signing
 
 SUFFIX = '+switch1'
 UPSTREAM = '9.7p1-1'
-SWITCH_SSH_VERSION = '1+switch1'
+SWITCH_SSH_VERSION = '1+switch4'
 LABEL = 'com.brunostjohn.switch.sshd'
 DIRECTORY = 'var/jb/etc/ssh/switch'
 CONFIG = '/' + DIRECTORY + '/sshd_config'
@@ -27,7 +27,12 @@ HOST_KEY = '/' + DIRECTORY + '/ssh_host_ed25519_key'
 AUTHORIZED = '/' + DIRECTORY + '/authorized_keys'
 AUTHORIZED_STAGED = '/private/var/Switch/ssh/authorized_keys'
 WRAPPER = '/var/jb/libexec/switch-sshd'
+SSHD = 'var/jb/usr/sbin/sshd'
+# OpenSSH always chroots its privilege-separated child. Without this, xnu-12377's DEVELOPMENT and DEBUG kernels write a
+# simulated EXC_GUARD crash report for every connection (chroot() in vfs_syscalls.c); xnu-10063 never checks it.
+SSHD_ENTITLEMENTS = {'com.apple.private.vfs.chroot': True}
 THREADS = '/var/jb/usr/bin/switch-threads'
+CTL = '/var/jb/usr/bin/switch-ctl'
 UPSTREAM_FILES = {
     'openssh-client': 'openssh-client.deb',
     'openssh-sftp-server': 'openssh-sftp-server.deb',
@@ -44,6 +49,7 @@ PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 UsePAM no
+UsePrivilegeSeparation no
 PermitRootLogin prohibit-password
 AllowUsers root
 AllowTcpForwarding no
@@ -62,6 +68,7 @@ def job() -> bytes:
     return plistlib.dumps(
         {
             'Label': LABEL,
+            'ProcessType': 'Interactive',
             'ProgramArguments': [WRAPPER],
             'Sockets': {'Listeners': {'SockNodeName': 'localhost', 'SockServiceName': '22'}},
             'inetdCompatibility': {'Wait': False},
@@ -169,7 +176,7 @@ def adapt(name: str, control: dict, files: dict) -> None:
             control.pop(script, None)
 
 
-def switch_ssh(wrapper: bytes, threads: bytes) -> tuple[dict, dict, str]:
+def switch_ssh(wrapper: bytes, threads: bytes, ctl: bytes) -> tuple[dict, dict, str]:
     """Return hermetic switch-ssh control, files and version with zero embedded SSH keys."""
     control = {}
     packages.add_file(
@@ -181,7 +188,7 @@ def switch_ssh(wrapper: bytes, threads: bytes) -> tuple[dict, dict, str]:
             'Architecture: iphoneos-arm64\n'
             'Maintainer: Switch\n'
             f'Depends: openssh-server (= {UPSTREAM}{SUFFIX}), openssh-sftp-server (= {UPSTREAM}{SUFFIX})\n'
-            'Description: Switch development images: loopback-only SSH over USB and per-thread CPU and memory tool\n'
+            'Description: Switch development images: loopback-only SSH over USB and dev control tools\n'
         ).encode(),
     )
     files = {}
@@ -192,8 +199,52 @@ def switch_ssh(wrapper: bytes, threads: bytes) -> tuple[dict, dict, str]:
     packages.add_file(files, CONFIG.removeprefix('/'), SSHD_CONFIG.encode())
     packages.add_file(files, WRAPPER.removeprefix('/'), wrapper, 0o755)
     packages.add_file(files, THREADS.removeprefix('/'), threads, 0o755)
+    packages.add_file(files, CTL.removeprefix('/'), ctl, 0o755)
     packages.ensure_directories(files, boundary=packages.PREFIX)
     return control, files, SWITCH_SSH_VERSION
+
+
+SSH_METADATA = {
+    'authorized_keys': AUTHORIZED_STAGED,
+    'host_key': HOST_KEY,
+    'listen': 'loopback (127.0.0.1 and ::1) port 22, through launchd',
+    'user': 'root',
+}
+
+
+def build_upstream(
+    sources: dict[str, Path], outputs: dict[str, Path], zstd_lib: Path, record_out: Path
+) -> dict[str, dict[str, str]]:
+    """Sign and adapt the immutable pinned upstream debs into their individual declared outputs."""
+    packages_record = {}
+    with tempfile.TemporaryDirectory(prefix='switch-development-upstream-', dir=record_out.parent) as temporary:
+        work = Path(temporary)
+        for name, filename in UPSTREAM_FILES.items():
+            control, files = read_package(sources[name], zstd_lib)
+            adapt(name, control, files)
+            signing.sign(files, work, {SSHD: SSHD_ENTITLEMENTS} if name == 'openssh-server' else None)
+            packages.write_deb(outputs[name], control, files)
+            packages_record[name] = {'file': filename, 'version': field(control, 'Version')}
+    record_out.write_text(json.dumps(packages_record, sort_keys=True, indent=2) + '\n')
+    return packages_record
+
+
+def build_switch_ssh(
+    wrapper: Path, switch_threads: Path, switch_ctl: Path, upstream_record: Path, deb_out: Path, record_out: Path
+) -> dict:
+    """Sign and package switch-ssh.deb and emit the combined development record.json."""
+    upstream_packages = json.loads(upstream_record.read_text())
+    with tempfile.TemporaryDirectory(prefix='switch-development-ssh-', dir=deb_out.parent) as temporary:
+        work = Path(temporary)
+        control, files, version = switch_ssh(wrapper.read_bytes(), switch_threads.read_bytes(), switch_ctl.read_bytes())
+        signing.sign(files, work)
+        packages.write_deb(deb_out, control, files)
+    record = {
+        'packages': {**upstream_packages, 'switch-ssh': {'file': 'switch-ssh.deb', 'version': version}},
+        'ssh': dict(SSH_METADATA),
+    }
+    record_out.write_text(json.dumps(record, sort_keys=True, indent=2) + '\n')
+    return record
 
 
 def build(args: argparse.Namespace) -> dict:
@@ -201,22 +252,19 @@ def build(args: argparse.Namespace) -> dict:
     args.out.mkdir(parents=True, exist_ok=True)
     record = {
         'packages': {},
-        'ssh': {
-            'authorized_keys': AUTHORIZED_STAGED,
-            'host_key': HOST_KEY,
-            'listen': 'loopback (127.0.0.1 and ::1) port 22, through launchd',
-            'user': 'root',
-        },
+        'ssh': dict(SSH_METADATA),
     }
     with tempfile.TemporaryDirectory(prefix='switch-development-sign-', dir=args.out.parent) as temporary:
         work = Path(temporary)
         for name, filename in UPSTREAM_FILES.items():
             control, files = read_package(getattr(args, name.replace('-', '_')), args.zstd_lib)
             adapt(name, control, files)
-            signing.sign(files, work)
+            signing.sign(files, work, {SSHD: SSHD_ENTITLEMENTS} if name == 'openssh-server' else None)
             packages.write_deb(args.out / filename, control, files)
             record['packages'][name] = {'file': filename, 'version': field(control, 'Version')}
-        control, files, version = switch_ssh(args.wrapper.read_bytes(), args.switch_threads.read_bytes())
+        control, files, version = switch_ssh(
+            args.wrapper.read_bytes(), args.switch_threads.read_bytes(), args.switch_ctl.read_bytes()
+        )
         signing.sign(files, work)
         packages.write_deb(args.out / 'switch-ssh.deb', control, files)
         record['packages']['switch-ssh'] = {'file': 'switch-ssh.deb', 'version': version}
@@ -226,12 +274,32 @@ def build(args: argparse.Namespace) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    for name in (*UPSTREAM_FILES, 'wrapper', 'switch-threads', 'zstd-lib', 'out'):
-        parser.add_argument('--' + name, required=True, type=Path)
+    sub = parser.add_subparsers(dest='step', required=True)
+    up = sub.add_parser('upstream')
+    for name in UPSTREAM_FILES:
+        up.add_argument('--' + name, required=True, type=Path)
+        up.add_argument('--out-' + name, required=True, type=Path)
+    up.add_argument('--zstd-lib', required=True, type=Path)
+    up.add_argument('--record', required=True, type=Path)
+
+    ssh = sub.add_parser('switch-ssh')
+    for name in ('wrapper', 'switch-threads', 'switch-ctl', 'upstream-record', 'out-deb', 'out-record'):
+        ssh.add_argument('--' + name, required=True, type=Path)
+
     args = parser.parse_args()
-    for name, path in vars(args).items():
-        setattr(args, name, path.resolve())
-    build(args)
+    if args.step == 'upstream':
+        sources = {name: getattr(args, name.replace('-', '_')).resolve() for name in UPSTREAM_FILES}
+        outputs = {name: getattr(args, 'out_' + name.replace('-', '_')).resolve() for name in UPSTREAM_FILES}
+        build_upstream(sources, outputs, args.zstd_lib.resolve(), args.record.resolve())
+    else:
+        build_switch_ssh(
+            args.wrapper.resolve(),
+            args.switch_threads.resolve(),
+            args.switch_ctl.resolve(),
+            args.upstream_record.resolve(),
+            args.out_deb.resolve(),
+            args.out_record.resolve(),
+        )
 
 
 if __name__ == '__main__':

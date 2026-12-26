@@ -37,7 +37,7 @@ struct switch_pmc_mc_client {
 // REMOVE_CLAMPING_CMD's bit clears, 100 us), reset deasserted, the memory client's hot reset released (`client` NULL: the
 // partition has none, or its driver releases it), 10 us between steps. Clock sources go first (the caller's), and
 // engine quirks (MBIST work-arounds) stay with the engine's driver. False if the partition did not power on or its
-// clamps stayed; the sequence runs to its end either way.
+// clamps stayed (clamps stuck aborts and powers the partition down).
 bool switch_pmc_power_up(unsigned partition, unsigned clock_id, unsigned reset_id,
                          const struct switch_pmc_mc_client *client);
 // tegra_powergate_power_down: clock on, reset asserted, clock off, partition off.

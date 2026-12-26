@@ -39,9 +39,12 @@ uint32_t privateCompressedKind(MTLTextureDescriptor *d)
                   : d.textureType == MTLTextureType2DArray       ? gm20b::PrivateShape2D::Array
                   : d.textureType == MTLTextureType2DMultisample ? gm20b::PrivateShape2D::Multisample
                                                                  : gm20b::PrivateShape2D::Other;
-    facts.compressibleUsage =
-        d.usage != MTLTextureUsageUnknown &&
-        !(d.usage & ~NSUInteger(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite));
+    constexpr NSUInteger kCompressibleUsage =
+        MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+        MTLTextureUsagePixelFormatView;
+    const bool writable = d.usage == MTLTextureUsageUnknown ||
+                          (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0;
+    facts.compressibleUsage = writable && !(d.usage & ~kCompressibleUsage);
     facts.plainColour =
         f && f->rt && !gm20b::blockCompressed(f) && gm20b::xrForm(uint32_t(d.pixelFormat)) == gm20b::XrForm::None;
     facts.zeta = gm20b::zetaFormatIndex(uint32_t(d.pixelFormat)) < gm20b::kZetaFormats ? uint32_t(d.pixelFormat) : 0;
@@ -78,14 +81,11 @@ static void takeWanting(void *owner)
 void gm20bMoveWanting()
 {
     gm20b::Device &d = *gRM->raw;
-    if (!d.privateMoveDue())
+    if (!d.privateMoveDue() || gm20bPipelineOpen())
         return;
     d.privateMoves(takeWanting);
     if (gMoving.empty())
         return;
-    // a move's job is a command buffer of its own: an encode ahead holding the device's goes back first
-    if (gm20bPipelineOpen())
-        gm20bPipelineYield(nil, SIZE_MAX, false);
     for (SwitchMetalTexture *t : gMoving)
         d.compressedFromPlain(t->_raw);
     gMoving.clear();

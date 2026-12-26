@@ -8,7 +8,6 @@
 
 namespace {
 constexpr uint32_t kSyncpt = 170, kBridgeSyncpt = 190;
-std::vector<switch_host1x_fence *> gRetirements;
 int gBridgesLive, gBridgesSubmitted, gBridgeSubmitError, gBridgeFailed;
 std::vector<const switch_gpu_bridge *> gBridgesWatched;
 IOReturn gLookupResult = -1;
@@ -78,7 +77,6 @@ protected:
             ASSERT_EQ(switch_gpu_backing_register_engine(SWITCH_GPU_ENGINE_NVENC, &nvenc), 0);
             registered = true;
         }
-        gRetirements.clear();
         gLookupResult = -1;
         gAcquireResult = -95;
         gAcquireOwner = nullptr;
@@ -90,9 +88,6 @@ protected:
 
     void TearDown() override
     {
-        for (auto *fence : gRetirements)
-            fence->signaled(fence, 0);
-        gRetirements.clear();
         Backing::TearDown();
     }
 };
@@ -123,21 +118,6 @@ IOReturn tegra_vic_surface_lookup(uint32_t, task_t, TegraVICSurface *)
 
 void tegra_vic_surface_release(TegraVICSurface *)
 {}
-
-void switch_host1x_fence_init(switch_host1x_fence *fence, uint32_t syncpt, uint32_t threshold,
-                              void (*signaled)(switch_host1x_fence *, int))
-{
-    *fence = {};
-    fence->syncpt = syncpt;
-    fence->threshold = threshold;
-    fence->signaled = signaled;
-}
-
-int switch_host1x_fence_add(switch_host1x_fence *fence, uint32_t)
-{
-    gRetirements.push_back(fence);
-    return TEGRA_HOST1X_OK;
-}
 }
 
 // The GPU-to-host1x bridge (SwitchGpuBridge.h, its own test in TegraGM20B/test): covers the tokens it was given, and
@@ -234,10 +214,12 @@ TEST_F(NVENCDirect, AQueuedReadCommitsOnThePicturesBackingsAfterTheStackBetweenI
     ASSERT_EQ(begin(&d, 41, waits, &count), 0);
     EXPECT_EQ(count, 0u);
     runBetweenBeginAndEnd();
-    end(&d, 41, true);
-    EXPECT_EQ(d.map, nullptr) << "the mapping goes with the job's fence";
-    ASSERT_EQ(gRetirements.size(), 1u);
-    EXPECT_EQ(gRetirements[0]->threshold, 41u);
+    void *retiredMap = nullptr;
+    switch_gpu_bridge *retiredBridge = nullptr;
+    end(&d, 41, true, &retiredMap, &retiredBridge);
+    EXPECT_EQ(d.map, nullptr) << "the mapping transfers into the pre-allocated flight slot";
+    EXPECT_EQ(retiredMap, reinterpret_cast<void *>(0x1));
+    EXPECT_EQ(retiredBridge, nullptr);
     for (auto *allocation : {picture.native, picture.logical}) {
         const auto waitsFor = writerWaits(allocation);
         ASSERT_EQ(waitsFor.size(), 1u) << "a later writer waits for NVENC's read";
@@ -254,8 +236,8 @@ TEST_F(NVENCDirect, AJobNotQueuedAbortsAndLeavesNothingBehind)
     uint32_t count = 0;
     ASSERT_EQ(begin(&d, 42, waits, &count), 0);
     runBetweenBeginAndEnd();
-    end(&d, 42, false);
-    EXPECT_TRUE(gRetirements.empty());
+    end(&d, 42, false, nullptr, nullptr);
+    EXPECT_EQ(d.map, reinterpret_cast<void *>(0x1));
     EXPECT_TRUE(writerWaits(picture.native).empty());
     EXPECT_TRUE(writerWaits(picture.logical).empty());
 }
@@ -275,7 +257,10 @@ TEST_F(NVENCDirect, APendingDecodeIsWaitedForAndTheReadStillCommits)
     EXPECT_EQ(waits[0].syncpt, 162u);
     EXPECT_EQ(waits[0].threshold, 7u);
     runBetweenBeginAndEnd();
-    end(&d, 43, true);
+    void *retiredMap = nullptr;
+    switch_gpu_bridge *retiredBridge = nullptr;
+    end(&d, 43, true, &retiredMap, &retiredBridge);
+    EXPECT_EQ(retiredMap, reinterpret_cast<void *>(0x1));
     complete(decode);
     const auto waitsFor = writerWaits(picture.native);
     ASSERT_EQ(waitsFor.size(), 1u);
@@ -284,8 +269,7 @@ TEST_F(NVENCDirect, APendingDecodeIsWaitedForAndTheReadStillCommits)
 
 // A picture a GM20B job still writes (a GPU-rendered frame) is read in place behind the GPU-to-host1x bridge: prepare's
 // pass submits the bridge for the writer, the job's stream waits on the bridge's syncpoint with the writer as its
-// input's producer, and the bridge goes with the job's fence. No callback waits on the bridge, so it is watched: the
-// GPU's hang check covers a stalled writer.
+// input's producer, and the bridge transfers into the flight slot with zero per-frame allocation.
 TEST_F(NVENCDirect, AGpuWriterIsOrderedOnTheBridge)
 {
     Picture picture;
@@ -304,12 +288,14 @@ TEST_F(NVENCDirect, AGpuWriterIsOrderedOnTheBridge)
     EXPECT_EQ(waits[0].threshold, d.bridge->threshold);
     EXPECT_EQ(waits[0].producer.engine, uint32_t(SWITCH_GPU_ENGINE_GM20B)) << "a failed render fails the frame";
     runBetweenBeginAndEnd();
-    end(&d, 44, true);
+    void *retiredMap = nullptr;
+    switch_gpu_bridge *retiredBridge = nullptr;
+    end(&d, 44, true, &retiredMap, &retiredBridge);
     EXPECT_EQ(d.bridge, nullptr);
-    EXPECT_EQ(gBridgesLive, 1) << "held until NVENC's job retires";
-    ASSERT_EQ(gRetirements.size(), 1u);
-    gRetirements[0]->signaled(gRetirements[0], 0);
-    gRetirements.clear();
+    EXPECT_EQ(d.map, nullptr);
+    ASSERT_NE(retiredBridge, nullptr);
+    EXPECT_EQ(gBridgesLive, 1) << "held in the flight slot until NVENC's job retires";
+    switch_gpu_bridge_release(&retiredBridge);
     EXPECT_EQ(gBridgesLive, 0);
     complete(render);
 }

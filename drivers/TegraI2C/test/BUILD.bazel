@@ -8,5 +8,9 @@ lint_files()
 host_test(
     name = "tegra_i2c_source_test",
     srcs = ["tegra_i2c_source_test.cpp"],
-    data = ["//drivers/TegraI2C:TegraI2C.cpp"],
+    data = [
+        "//drivers/TegraI2C:TegraI2C.cpp",
+        "//drivers/TegraI2C:TegraI2C.h",
+        "//kits/SwitchLock:SwitchBusQueue.h",
+    ],
 )

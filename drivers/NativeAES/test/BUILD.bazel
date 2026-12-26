@@ -11,11 +11,13 @@ host_shims(
         "OriginalIOAESAccelerator.h",
         "corecrypto/cc.h",
         "kern/task.h",
+        "kern/thread_call.h",
         "libkern/crypto/aes.h",
         "libkern/crypto/crypto_internal.h",
         "mach/vm_param.h",
     ],
     stubs = "native_aes_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_test(
@@ -25,6 +27,9 @@ host_test(
         "//drivers/TegraSE:TegraSE.h",
         "//kits/SwitchRefusal:SwitchRefusal.h",
     ],
-    additional_compiler_inputs = ["//drivers/NativeAES:NativeAES.cpp"],
+    additional_compiler_inputs = [
+        "//drivers/NativeAES:NativeAES.cpp",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+    ],
     deps = [":kernel"],
 )

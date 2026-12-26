@@ -7,6 +7,7 @@ class IOWorkLoop;
 
 // The lists' lock, the hand-off source on host1x's work loop and the bound timer; false: one could not be made.
 bool switch_host1x_intr_init(IOWorkLoop *loop, volatile uint8_t *sync, uint32_t intid);
+void switch_host1x_intr_teardown(IOWorkLoop *loop);
 // The sync unit is up (boot, or SC7 resume with the syncpoint values restored): fences may be added, and every pending
 // fence's syncpoint is armed again. Before it and after stop, adds and waits fail with TEGRA_HOST1X_ENODEV.
 void switch_host1x_intr_start();

@@ -300,4 +300,45 @@ TEST(KernelShadow, AStandInItsOwnDispatchWroteIsDrawnAgainBeforeItIsRead)
     EXPECT_EQ(next.redraw[0], &r.pool);
 }
 
+TEST(KernelShadow, ResetClearsTrackedStateAndSteps)
+{
+    Frame f;
+    Refill r(false);
+    const gm20b::KernelUse buffer = {f.planes.data(), {kPlanesVa, f.planes.size()}, false, true};
+    const gm20b::KernelUse first[] = {use(f.luma, true), use(f.rgba, false), buffer, r.read};
+    gm20b::KernelShadows plan;
+    plan.begin(first, 4);
+    EXPECT_TRUE(plan.before(first, 4).empty());
+    plan.after(first, 4);
+    const gm20b::KernelUse trigger[] = {
+        {f.planes.data(), {kPlanesVa, f.planes.size()}, false, false},
+        use(f.chroma, false),
+        {r.read.object, r.read.span, false, true, false},
+    };
+    const auto &populated = plan.before(trigger, 3);
+    ASSERT_FALSE(populated.copyBack.empty());
+    ASSERT_FALSE(populated.fill.empty());
+    plan.after(trigger, 3);
+    ASSERT_FALSE(plan.before(&r.read, 1).redraw.empty());
+    plan.after(first, 1);
+
+    plan.reset();
+
+    EXPECT_TRUE(plan.end().empty());
+    EXPECT_TRUE(plan.before(nullptr, 0).empty());
+    const gm20b::KernelUse planesRead = {f.planes.data(), {kPlanesVa, f.planes.size()}, false, false};
+    EXPECT_TRUE(plan.before(&planesRead, 1).copyBack.empty());
+    EXPECT_TRUE(plan.before(&r.read, 1).redraw.empty());
+    const gm20b::KernelUse rgbaRead = use(f.rgba, false);
+    const auto &afterReset = plan.before(&rgbaRead, 1);
+    ASSERT_EQ(afterReset.fill.size(), 1u);
+    EXPECT_EQ(afterReset.fill[0], &f.rgba);
+
+    plan.reset();
+    plan.begin(&rgbaRead, 1);
+    EXPECT_TRUE(plan.before(&rgbaRead, 1).empty());
+    plan.after(&rgbaRead, 1);
+    EXPECT_TRUE(plan.end().empty());
+}
+
 }  // namespace

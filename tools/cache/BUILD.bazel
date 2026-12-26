@@ -1,0 +1,25 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+py_library(
+    name = "gc_lib",
+    srcs = ["gc.py"],
+)
+
+py_binary(
+    name = "gc",
+    srcs = ["gc.py"],
+    deps = [":gc_lib"],
+)
+
+py_test(
+    name = "gc_test",
+    srcs = ["gc_test.py"],
+    deps = [":gc_lib"],
+)

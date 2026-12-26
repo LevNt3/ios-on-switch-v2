@@ -1,9 +1,10 @@
+load("@bazel_skylib//rules:run_binary.bzl", "run_binary")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_test")
-load("//kernel/rules:inputs.bzl", "tool_output")
+load("//bootstrap:rules.bzl", "LAUNCHCTL_ROOT")
 load("//kernel/rules:package.bzl", "ios_binary")
 
 lint_files()
@@ -13,30 +14,28 @@ py_binary(
     srcs = ["adapt.py"],
 )
 
-tool_output(
+run_binary(
     name = "adapted_bootstrap",
     srcs = ["@bootstrap_launchctl//:bootstrap.c"],
     outs = ["bootstrap.c"],
     args = [
         "bootstrap",
-        "$(execpath @bootstrap_launchctl//:bootstrap.c)",
-        "{out}",
+        "$(location @bootstrap_launchctl//:bootstrap.c)",
+        "$(location bootstrap.c)",
     ],
-    binary = ":adapt",
-    xcode = False,
+    tool = ":adapt",
 )
 
-tool_output(
+run_binary(
     name = "adapted_userswitch",
     srcs = ["@bootstrap_launchctl//:userswitch.c"],
     outs = ["userswitch.c"],
     args = [
         "userswitch",
-        "$(execpath @bootstrap_launchctl//:userswitch.c)",
-        "{out}",
+        "$(location @bootstrap_launchctl//:userswitch.c)",
+        "$(location userswitch.c)",
     ],
-    binary = ":adapt",
-    xcode = False,
+    tool = ":adapt",
 )
 
 _PROC_INFO_HEADERS = {
@@ -44,20 +43,19 @@ _PROC_INFO_HEADERS = {
     "//conditions:default": "//kernel/xnu-10063.141.1/bsd:sys/proc_info.h",
 }
 
-tool_output(
+run_binary(
     name = "adapted_procinfo",
     srcs = ["@bootstrap_launchctl//:procinfo.c"] + select({key: [header] for key, header in _PROC_INFO_HEADERS.items()}),
     outs = ["procinfo.c"],
     args = [
         "procinfo",
-        "$(execpath @bootstrap_launchctl//:procinfo.c)",
-        "{out}",
+        "$(location @bootstrap_launchctl//:procinfo.c)",
+        "$(location procinfo.c)",
     ] + select({
-        key: ["$(execpath " + header + ")"]
+        key: ["$(location " + header + ")"]
         for key, header in _PROC_INFO_HEADERS.items()
     }),
-    binary = ":adapt",
-    xcode = False,
+    tool = ":adapt",
 )
 
 ios_binary(
@@ -105,8 +103,8 @@ ios_binary(
         "-O2",
         "-fblocks",
         "-I.",
-        "-Iexternal/+bootstrap_dependencies+bootstrap_launchctl",
-        "-Wl,-sectcreate,__TEXT,__info_plist,external/+bootstrap_dependencies+bootstrap_launchctl/Info.plist",
+        "-I" + LAUNCHCTL_ROOT,
+        "-Wl,-sectcreate,__TEXT,__info_plist," + LAUNCHCTL_ROOT + "/Info.plist",
     ],
     entitlements = "@bootstrap_launchctl//:launchctl.xml",
     pagesize = "4096",

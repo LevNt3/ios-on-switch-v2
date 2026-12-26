@@ -449,6 +449,7 @@ void switch_audio_display_mix(UInt32 frames, const AudioServerPlugInIOCycleInfo 
     if (run < total)
         switch_dcache_clean_lines(gOutput, (total - run) * 2 * width);
     switch_dcache_sync();
-    if (first + total > gControl->out_written)
-        gControl->out_written = first + total;
+    const uint64_t end = first + total;
+    if (end > __atomic_load_n(&gControl->out_written, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&gControl->out_written, end, __ATOMIC_RELEASE);
 }

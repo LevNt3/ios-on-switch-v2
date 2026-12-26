@@ -22,10 +22,7 @@ struct CompressionChurnTest: HWTest {
     static let idleSeconds = 10.0 + 2.0
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard !GM20BFacade.compression(of: gpu.device).isEmpty else {
             return .skip(GM20BFacade.missing("switchMetalCompression", on: gpu.device))
         }
@@ -46,17 +43,14 @@ struct CompressionChurnTest: HWTest {
         var paths: Set<String> = []
         func encodePass(_ target: (colour: MTLTexture, zeta: MTLTexture)) -> (MTLCommandBuffer) -> Void {
             { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target.colour
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .dontCare
-                pass.depthAttachment.texture = target.zeta
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.storeAction = .dontCare
-                pass.stencilAttachment.texture = target.zeta
-                pass.stencilAttachment.loadAction = .clear
-                pass.stencilAttachment.storeAction = .dontCare
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target.colour,
+                    store: .dontCare,
+                    depth: target.zeta,
+                    depthStore: .dontCare,
+                    stencil: target.zeta,
+                    stencilStore: .dontCare
+                ))!.endEncoding()
             }
         }
         func sweep(_ order: [Int]) throws {

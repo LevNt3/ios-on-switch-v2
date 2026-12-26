@@ -86,8 +86,16 @@ constexpr bool xrCodesSampler(uint64_t minFilter, uint64_t magFilter, uint64_t m
     return minFilter == kCubic || magFilter == kCubic || (minFilter == magFilter && !mipFilter && maxAnisotropy <= 1);
 }
 
+// Whether a kernel may store a texture of this MTLTextureUsage: one made with ShaderWrite, or with the usage Core
+// Animation gives the surfaces its kernels write through imageblock slices alone (heap_classes.h kBlockWritesOnly)
+constexpr bool kernelMayStore(uint64_t usage)
+{
+    constexpr uint64_t kShaderWrite = 0x2, kBlockWritesOnly = 0x10000;
+    return (usage & (kShaderWrite | kBlockWritesOnly)) != 0;
+}
+
 // Whether a kernel reads extended-range texture slot `slot` by its codes, not its stand-in: a slot it may store
-// (`written`) of a texture made with ShaderWrite (`storable`), or one whose components it reads as floats (`floats`)
+// (`written`) of a texture a kernel may store (`storable`: kernelMayStore), or one whose components it reads as floats (`floats`)
 // beside samplers the codes' fetches all take (`fetched`: xrCodesSampler). The RGBA16Float stand-in holds each value
 // to half precision: gpu.compute.exact_round read 6,628 of BGR10_XR's and BGRA10_XR's float channels off through it
 // on boot 2, every one a half's rounding, and every half read right. A slot read as halves keeps the stand-in, which

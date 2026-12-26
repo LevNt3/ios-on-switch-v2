@@ -59,22 +59,7 @@ extern "C" int switch_gpu_event_waits_prepare(switch_gpu_event_use *const *uses,
 extern "C" int switch_gpu_event_waits_bind(switch_gpu_event_waits *batch,
 					   const switch_gpu_backing_token *consumer)
 {
-	if (!batch || !consumer || !consumer->engine)
-		return -22;
-	if (batch->bound)
-		return batch->consumer.engine == consumer->engine &&
-				       batch->consumer.queue == consumer->queue &&
-				       batch->consumer.reset_generation ==
-					       consumer->reset_generation &&
-				       batch->consumer.value == consumer->value
-			       ? 0
-			       : -22;
-	const int result = switch_gpu_backing_token_retain(consumer);
-	if (result)
-		return result;
-	batch->consumer = *consumer;
-	batch->bound = true;
-	return 0;
+	return batch ? switchGpuBindBackingToken(batch->consumer, batch->bound, consumer) : -22;
 }
 
 extern "C" void switch_gpu_event_waits_commit(switch_gpu_event_waits **owned)
@@ -101,7 +86,7 @@ extern "C" void switch_gpu_event_waits_commit(switch_gpu_event_waits **owned)
 	else
 		s->waits = batch;
 	s->waitsTail = batch;
-	__atomic_store_n(&s->pendingSignals, s->pendingSignals + 1u, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&s->pendingSignals, 1u, __ATOMIC_ACQ_REL);
 	IOLockUnlock(s->lock);
 	switch_gpu_events_schedule();
 }
@@ -144,13 +129,15 @@ int switch_gpu_event_waits_query_locked(switch_gpu_event_waits *batch)
 // the waiter's own failure fails it (switch_gpu_event_waits_query_locked).
 int switch_gpu_event_waits_producers_locked(const switch_gpu_event_waits *batch)
 {
-	bool pending = batch->previous && !batch->previous->result;
+	bool pending =
+		batch->previous && !__atomic_load_n(&batch->previous->result, __ATOMIC_ACQUIRE);
 	for (uint32_t i = 0; i < batch->count; ++i) {
 		const auto *use = batch->uses[i];
-		const int result = use->authority ? use->authority->result
-				   : use->batchAuthority
-					   ? use->batchAuthority->result
-					   : switch_gpu_backing_token_status(&use->token);
+		const int result =
+			use->authority ? __atomic_load_n(&use->authority->result, __ATOMIC_ACQUIRE)
+			: use->batchAuthority
+				? __atomic_load_n(&use->batchAuthority->result, __ATOMIC_ACQUIRE)
+				: switch_gpu_backing_token_status(&use->token);
 		pending |= result == 0;
 	}
 	return pending ? 0 : 1;
@@ -223,6 +210,61 @@ extern "C" int switch_gpu_event_waits_wait(switch_gpu_event_waits *batch, uint64
 	return result;
 }
 
+namespace
+{
+int makeTokenUse(const switch_gpu_backing_token &token, switch_gpu_event_waits *authority,
+		 switch_gpu_event_use **out)
+{
+	uint32_t quota = 0;
+	if (!switch_gpu_events_reserve(&quota)) {
+		if (authority)
+			switch_gpu_event_waits_release(&authority);
+		return -16;
+	}
+	auto *use = IONewZero(switch_gpu_event_use, 1);
+	if (!use) {
+		switch_gpu_events_unreserve(quota);
+		if (authority)
+			switch_gpu_event_waits_release(&authority);
+		return -12;
+	}
+	const int error = switch_gpu_backing_token_retain(&token);
+	if (error) {
+		IODelete(use, switch_gpu_event_use, 1);
+		switch_gpu_events_unreserve(quota);
+		if (authority)
+			switch_gpu_event_waits_release(&authority);
+		return error;
+	}
+	use->quota = quota;
+	use->refs = 1;
+	use->kind = SwitchEventUse;
+	use->token = token;
+	use->batchAuthority = authority;
+	*out = use;
+	return 0;
+}
+
+template <typename Collect>
+int prepareTokenWaits(const switch_gpu_backing_token *tokens, uint32_t count,
+		      switch_gpu_event_waits **out, Collect collect)
+{
+	auto **uses = IONewZero(switch_gpu_event_use *, count);
+	if (!uses)
+		return -12;
+	uint32_t used = 0;
+	int error = 0;
+	for (uint32_t i = 0; i < count && !error; ++i)
+		error = collect(tokens[i], uses, used);
+	if (!error && used)
+		error = switch_gpu_event_waits_prepare(uses, used, out);
+	for (uint32_t i = 0; i < used; ++i)
+		switch_gpu_event_use_release(&uses[i]);
+	IODelete(uses, switch_gpu_event_use *, count);
+	return error;
+}
+}  // namespace
+
 extern "C" int switch_gpu_event_waits_prepare_dependencies(const switch_gpu_backing_token *tokens,
 							   uint32_t count,
 							   switch_gpu_event_waits **out)
@@ -232,55 +274,24 @@ extern "C" int switch_gpu_event_waits_prepare_dependencies(const switch_gpu_back
 	*out = nullptr;
 	if (!count || !switch_gpu_backing_has_semantics())
 		return 0;
-	auto **uses = IONewZero(switch_gpu_event_use *, count);
-	if (!uses)
-		return -12;
-	uint32_t used = 0;
-	int error = 0;
-	for (uint32_t i = 0; i < count && !error; ++i) {
-		switch_gpu_event_waits *authority = nullptr;
-		if (switch_gpu_backing_semantic_snapshot(&tokens[i], &authority) <= 0)
-			continue;
-		bool duplicate = false;
-		for (uint32_t j = 0; j < used; ++j)
-			duplicate |= uses[j]->batchAuthority == authority;
-		if (duplicate) {
-			switch_gpu_event_waits_release(&authority);
-			continue;
-		}
-		uint32_t quota = 0;
-		if (!switch_gpu_events_reserve(&quota)) {
-			switch_gpu_event_waits_release(&authority);
-			error = -16;
-			break;
-		}
-		auto *use = IONewZero(switch_gpu_event_use, 1);
-		if (!use) {
-			switch_gpu_events_unreserve(quota);
-			switch_gpu_event_waits_release(&authority);
-			error = -12;
-			break;
-		}
-		error = switch_gpu_backing_token_retain(&tokens[i]);
-		if (error) {
-			IODelete(use, switch_gpu_event_use, 1);
-			switch_gpu_events_unreserve(quota);
-			switch_gpu_event_waits_release(&authority);
-			break;
-		}
-		use->quota = quota;
-		use->refs = 1;
-		use->kind = SwitchEventUse;
-		use->token = tokens[i];
-		use->batchAuthority = authority;
-		uses[used++] = use;
-	}
-	if (!error && used)
-		error = switch_gpu_event_waits_prepare(uses, used, out);
-	for (uint32_t i = 0; i < used; ++i)
-		switch_gpu_event_use_release(&uses[i]);
-	IODelete(uses, switch_gpu_event_use *, count);
-	return error;
+	return prepareTokenWaits(
+		tokens, count, out,
+		[](const switch_gpu_backing_token &token, switch_gpu_event_use **uses,
+		   uint32_t &used) {
+			switch_gpu_event_waits *authority = nullptr;
+			if (switch_gpu_backing_semantic_snapshot(&token, &authority) <= 0)
+				return 0;
+			for (uint32_t j = 0; j < used; ++j)
+				if (uses[j]->batchAuthority == authority) {
+					switch_gpu_event_waits_release(&authority);
+					return 0;
+				}
+			switch_gpu_event_use *use = nullptr;
+			const int error = makeTokenUse(token, authority, &use);
+			if (!error)
+				uses[used++] = use;
+			return error;
+		});
 }
 
 extern "C" int switch_gpu_event_waits_merge_uncommitted(switch_gpu_event_waits *destination,
@@ -384,43 +395,17 @@ extern "C" int switch_gpu_event_waits_prepare_tokens(const switch_gpu_backing_to
 	*out = nullptr;
 	if (!count)
 		return 0;
-	auto **uses = IONewZero(switch_gpu_event_use *, count);
-	if (!uses)
-		return -12;
-	uint32_t used = 0;
-	int error = 0;
-	for (uint32_t i = 0; i < count && !error; ++i) {
-		if (switch_gpu_backing_token_status(&tokens[i]))
-			continue;
-		uint32_t quota = 0;
-		if (!switch_gpu_events_reserve(&quota)) {
-			error = -16;
-			break;
-		}
-		auto *use = IONewZero(switch_gpu_event_use, 1);
-		if (!use) {
-			switch_gpu_events_unreserve(quota);
-			error = -12;
-			break;
-		}
-		error = switch_gpu_backing_token_retain(&tokens[i]);
-		if (error) {
-			IODelete(use, switch_gpu_event_use, 1);
-			switch_gpu_events_unreserve(quota);
-			break;
-		}
-		use->quota = quota;
-		use->refs = 1;
-		use->kind = SwitchEventUse;
-		use->token = tokens[i];
-		uses[used++] = use;
-	}
-	if (!error && used)
-		error = switch_gpu_event_waits_prepare(uses, used, out);
-	for (uint32_t i = 0; i < used; ++i)
-		switch_gpu_event_use_release(&uses[i]);
-	IODelete(uses, switch_gpu_event_use *, count);
-	return error;
+	return prepareTokenWaits(tokens, count, out,
+				 [](const switch_gpu_backing_token &token,
+				    switch_gpu_event_use **uses, uint32_t &used) {
+					 if (switch_gpu_backing_token_status(&token))
+						 return 0;
+					 switch_gpu_event_use *use = nullptr;
+					 const int error = makeTokenUse(token, nullptr, &use);
+					 if (!error)
+						 uses[used++] = use;
+					 return error;
+				 });
 }
 
 extern "C" int switch_gpu_event_waits_covers_token(switch_gpu_event_waits *batch,
@@ -435,11 +420,7 @@ extern "C" int switch_gpu_event_waits_covers_token(switch_gpu_event_waits *batch
 	if (batch->committed)
 		return -22;
 	bool covered = false;
-	for (uint32_t i = 0; i < batch->count && !covered; ++i) {
-		const auto &held = batch->uses[i]->token;
-		covered = held.engine == token->engine && held.queue == token->queue &&
-			  held.reset_generation == token->reset_generation &&
-			  held.value == token->value;
-	}
+	for (uint32_t i = 0; i < batch->count && !covered; ++i)
+		covered = switchGpuTokensEqual(batch->uses[i]->token, *token);
 	return covered ? 1 : 0;
 }

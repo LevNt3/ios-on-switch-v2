@@ -1,1392 +1,54 @@
-# drivers/TegraGM20B on the host:
-#   gm20b_comp_test          TegraGM20BComp.h against nvgpu's gm20b: the compbit backing store's size, lines and base for
-#                            every plausible CBC_PARAM, which page lists and binds may compress, a compressed bind's PTEs
-#   gm20b_load_test          TegraGM20BLoad.h: the PMU idle counters' program (nvgpu's raw load pair) and their reads
-#                            extended to 64 bits, an interval counted only when it cannot hide a wrap
-#   gm20b_zcull_test         TegraGM20BZcull.h against nvgpu's zcull report for the X1's GR; its record is
-#                            drm_nouveau_get_zcull_info's
-#   gm20b_zcull_context_test TegraGM20BZcullContext.h: each GR context's own zcull image and the context words
-#                            pointing FECS at it (nvgpu's separate buffer mode), released at teardown
-#   gm20b_tiled_cache_test   TegraGM20BTiledCache.h: the tile coalescer's table in the golden context is deko3d's masked
-#                            writes folded over sw_ctx's zero
-#   gm20b_nvn_golden_test    TegraGM20BNvnGolden.h: NVN's three golden-context bits over the netlist's values, written
-#                            after sw_ctx; only a debug kernel's boot-arg leaves one out
-#   gm20b_coherency_test     TegraGM20BCoherency.cpp: which IOSurface lock/unlock traps clean or invalidate an import,
-#                            across imports of one surface and their release, and traps racing a release; each surface's
-#                            layout decision (TegraGM20BTiled.cpp) and its contents tiled in place; CPU locks of a
-#                            block-linear surface (TegraGM20BViews.cpp): rows in a scratch at the task's own address
-#                            while the pages keep texels, shared readers, nested locks, writes put back, dead tasks
-#   gm20b_relayout_test      TegraGM20BRelayout.h's copy-engine pushes over a model of MAXWELL_DMA_COPY_A: every move
-#                            gives back exactly TegraGM20BLayout.h's bytes, for every texel size and NIL's shapes
-#   gm20b_copy_test          TegraGM20BCopyPush.h (TegraVIC's plane bounce) over the same model: rows at the new pitch
-#                            from pitch, block-linear and two-plane sources; writer and syncpoint waits first, the
-#                            syncpoint increment after the copy is in DRAM
-#   gm20b_wiring_test        TegraGM20BSharedWiring.cpp: one wiring per task and range, shared while the task still
-#                            maps it there, a racing publish, the last import's release
-#   gm20b_tlb_test           TegraGM20BTlb.h over a GMMU model (PTEs, the L2's copies, a TLB per space, running work
-#                            that refills it): GPU-ordered maps and synchronous unmaps never reach a released page
-#   gm20b_pool_policy_test   TegraGM20BPoolPolicy.h (where a coherent BO's memory comes from) over a model of the pool
-#                            when Maps opened: its first buffers come from system memory instead of being refused;
-#                            MapKit's 4 KiB, the compositor's 16 MiB block, the floor, room for everyone
-#   gm20b_prefault_test      TegraGM20BSurfacePrefault.h over a mock create ABI: which IOSurfaceRootUserClient outputs
-#                            name a new surface, and which surfaces are faulted in (size, memory pressure)
-#   gm20b_push_scan_test     TegraGM20BPushScan.h (the kernel's method-stream reader and the push profile's classes) over
-#                            streams laid out as NVK and the driver write them: every counter, each drawn target's
-#                            image under its sample grid, a raw job's indirect command buffer draws inside their executed
-#                            range (its macro slots the generator's), and no profile stamp after a push whose method
-#                            continues, one the kernel could not read or one with an opcode NVK never writes
-#   gm20b_target_peaks_test  SwitchGpuTargetPeaks.h: each process's largest target image since boot, and its line
-#   gm20b_span_notes_test    SwitchGpuSpanNotes.h: the render server's long spans and the compositor's longest job
-#   gm20b_preempt_landing_test SwitchGpuPreemptLanding.h: where a kick's preempt landed (a band's release, a job's end)
-#   gm20b_inheritor_sleep_test SwitchGpuInheritorSleep.h's kernel branch: an owner is pushed, no owner is a plain sleep,
-#                            and a wake reaches both
-#   gm20b_cost_hist_test     TegraGM20BCostHist.h: the debug lines' buckets, and a p95 a single slow frame leaves alone
-#   switch_gpu_owner_memory_test SwitchGpuOwnerMemory.h: a connection's BO counts, the debug line summing them by process
-#   gm20b_sched_test         TegraGM20BSchedPolicy.h and tgm_hang_blame over deploy-2045's hang registers: what a
-#                            compositor kick preempts, the interleaved runlist (full, empty, one level), which channel a
-#                            late wait kills (the context GR cannot switch, a self-hung channel, never slow work)
-#   gm20b_recover_test       TegraGM20BRecover.h over device boots 7 and 9: every SCHED_ERROR and BIND_ERROR code's name,
-#                            which engine whose switch timed out is waited for, killed off or reset (a killed channel's
-#                            context), which engines hold a channel at its unbind, that a PBDMA ENG_RESET or ACQUIRE never
-#                            reaches nvkm as the channel's error; F-v1's twod_clear save timeout and its engine line
-#   gm20b_kernel_hang_model_test  T-v5a's pool-scrub panic over a model of runlist 0 under hundreds of client
-#                            kills: the rule before ends in it, the kernel channel's steps (TegraGM20BKernelHang.h)
-#                            never do while a reset frees the GPU, and panic only once a clean reset of every engine
-#                            did not
-#   gm20b_eng_reset_order_test  recover_engine.c's hold of the PBDMA's ENG_RESET over a model of an engine reset and
-#                            the interrupt pass: at every point the pass can run, the PBDMA goes on only once the engine is
-#                            back, its live channel preempted, a killed one's method dropped
-#   gm20b_bystander_test     one client's kill with other clients' work on runlist 0 (gm20b_bystander_model.h): boot 21's
-#                            reset, a bystander mid-copy, one on PBDMA0 with a method pending while another preempt is in
-#                            flight, two bystanders and every such state: no other channel killed or its work lost
-#   gm20b_owed_preempt_test  recover_engine.c's owed preempt as the kernel builds it: asked once no preempt is in flight
-#                            and while its channel is on the PBDMA, never during a hold, under the runlist's mutex, and
-#                            its step with interrupts off takes no lock, sleep or allocation
-#   gm20b_view_merge_test    TegraGM20BViewMerge.h: a CPU write lock's unlock keeps the bytes a GPU write left where the
-#                            CPU wrote none, byte by byte
-#   gm20b_pmc_enable_test    TegraGM20BPmcEnable.h with a recovery's GR reset and an engine's first use on PMC_ENABLE: no
-#                            change made inside another is lost
-#   gm20b_ramfc_order_test   TegraGM20BRamfcOrder.h over a model of the host's RAMFC save: a level change's timeslice
-#                            written while the save of the switched-out channel is in flight still holds after a job
-#   gm20b_acquire_test       TegraGM20BAcquire.h: the RAMFC ACQUIRE word as nvgpu computes it, CCSR's parked states, the
-#                            semaphore or syncpoint a parked channel's RAMFC names
-#   gm20b_sleep_test         TegraGM20BSleepGate.h (system sleep's gate and plan): every transition, and on threads moving
-#                            between CPUs with gpu_power.c's sleeping protocol around it, no caller inside between the drain
-#                            and the wake, a submission waiting at the gate goes on at the wake, a caller that never leaves
-#                            fails the drain
-#   gm20b_source_test        how the user client and gpu_*.c use both, the pool's zeroing (nvkm shim, scrubber), the
-#                            fence-only present, and which paths go through the sleep gate in what order (none of which a
-#                            host model runs); NVK's stencil copy temp on the bind alignment
-#   gm20b_rail_test          TegraGM20BRail.h: the rail goes down with the display off and the GPU idle, once a demand's
-#                            hold has run out, up on its thread call only for the display, never while system sleep holds it;
-#                            gpu_bringup.c's lock protocol on threads; GPU time never backwards across rail cycles
-#   gm20b_rail_sequence_test platform.c's rail-gating and ungating against the TRM's GPU procedure (12.2.7.17) step for step,
-#                            on a register file of CAR, PMC, MC and the MAX77812, from a cold boot and after a gate
-#   gm20b_clkgate_test       TegraGM20BClkgate.h against nvgpu's gm20b_gating_reglist.c (nvidia/, verbatim): the SLCG and
-#                            BLCG writes are nvgpu's prod lists in its load order; ELCG's gate control; where gpu_bringup.c
-#                            applies them; GR's reset in a recovery with gating off; TegraGM20BTherm.h's slowdown arming
-#                            against L4T's captured THERM registers
-#   gm20b_tex_trap_test      TegraGM20BTexTrap.h: GR traps that are TEX exceptions alone, their ESR line and repeats; nouveau's
-#                            handler reports them as nvgpu does and leaves the channel running, other traps as before
-#   gm20b_gr_init_test       GR floorsweeps at every init as nvgpu's power-on setup does; every GR context's debug line
-#   gm20b_regdump_test       TegraGM20BRegDump.h against regs_gm20b.txt, the L4T capture's register list: same offsets,
-#                            order and list id; the dump's lines are the capture's form, one value per register; the
-#                            kernel log's lines carry every value once, in order, under a count and sum
-#   switch_gpu_async_rights_test     an asynchronous call's wake port right on every return of EventObserve and
-#                                    ResourceObserve: MIG releases it after an error, the notification after a success
-#   switch_gpu_probe_gate_test       HW Test's paths op 7 (host1x syncpoints) and the facade's raw 3D-class methods: debug
-#                                    builds alone, and only for a process holding SWITCH_GPU_PROBES_ENTITLEMENT
-#   switch_gpu_refusal_sites_test    SwitchGpuRefusalSites.h: a SubmitJob or ResourceSetCreate refusal's line (process,
-#                                    channel, site, values) from the call's one exit, silent only for an ended set and a
-#                                    held admission, four then every 256th per connection and site
-#   switch_gpu_compiler_rights_test  the same for the shader compiler broker's Compile: a request answered, abandoned or
-#                                    refused (past its connection's bound, a stack not the compiler's, no compiler while
-#                                    one was lost a third time); kern.switch_shader_compiler's line of the broker
-#
+# Host tests for drivers/TegraGM20B.
 #   bazel test //drivers/TegraGM20B/test:all
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
+load("//bazel/testing:defs.bzl", "host_library")
+load(
+    ":defs.bzl",
+    "gm20b_awk_source",
+    "gm20b_library",
+    "gm20b_shim_table",
+    "gm20b_shims",
+    "gm20b_stripped_source",
+    "gm20b_test",
+    "gm20b_test_group",
+)
 
 lint_files()
 
-host_shims(
-    name = "recovery_kernel",
-    headers = [
-        "nouveau/nvkm/engine/fifo/runl.h",
-        "nouveau/nvkm/engine/fifo/cgrp.h",
-        "nouveau/nvkm/engine/fifo/chan.h",
-        "nouveau/nvkm/engine/fifo/chid.h",
-        "nouveau/nvkm/engine/fifo/priv.h",
-        "nouveau/nvkm/engine/fifo/runq.h",
-        "subdev/timer.h",
-    ],
-    stubs = "switch_gpu_recovery_stubs.h",
-)
-
-host_shims(
-    name = "client_retirement_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_gpu_client_fixture.h",
-)
-
-host_test(
-    name = "switch_gpu_client_retirement_test",
-    srcs = [
-        "switch_gpu_client_retirement_test.cpp",
-        "switch_gpu_client_fixture.h",
-        "//drivers/TegraGM20B:SwitchGpuBoIndex.h",
-        "//drivers/TegraGM20B:SwitchGpuBindingTable.h",
-        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:SwitchGpuOwnerMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuClientBinds.h",
-        "//drivers/TegraGM20B:SwitchGpuBindings.h",
-        "//drivers/TegraGM20B:TegraGM20BBindHistory.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitGate.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "gm20b_gpu_memory.h",
-    ],
-    deps = [":client_retirement_kernel"],
-)
-
-# MapSparse's bindings: no BO, pages that read 0 and drop writes, cut, replaced, retired and closed as any binding
-host_test(
-    name = "switch_gpu_client_sparse_test",
-    srcs = [
-        "switch_gpu_client_sparse_test.cpp",
-        "switch_gpu_client_fixture.h",
-        "//drivers/TegraGM20B:SwitchGpuBoIndex.h",
-        "//drivers/TegraGM20B:SwitchGpuBindingTable.h",
-        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:SwitchGpuOwnerMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuClientBinds.h",
-        "//drivers/TegraGM20B:SwitchGpuBindings.h",
-        "//drivers/TegraGM20B:TegraGM20BBindHistory.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitGate.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "gm20b_gpu_memory.h",
-    ],
-    deps = [":client_retirement_kernel"],
-)
-
-# SubmitJob's lock-free reads of BOs and bindings against the connection's changes and retirement, under ThreadSanitizer.
-host_test(
-    name = "switch_gpu_submit_publication_test",
-    srcs = [
-        "switch_gpu_client_fixture.h",
-        "switch_gpu_submit_publication_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBoIndex.h",
-        "//drivers/TegraGM20B:SwitchGpuBindingTable.h",
-        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:SwitchGpuOwnerMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuClientBinds.h",
-        "//drivers/TegraGM20B:SwitchGpuBindings.h",
-        "//drivers/TegraGM20B:TegraGM20BBindHistory.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitGate.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "gm20b_gpu_memory.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":client_retirement_kernel"],
-)
-
-host_library(
-    name = "switch_gpu_recovery",
-    srcs = ["//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/recovery.c"],
-    c_std = "gnu11",
-    deps = [":recovery_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_recovery_test",
-    srcs = ["switch_gpu_recovery_test.cpp"],
-    deps = [
-        ":switch_gpu_recovery",
-        ":recovery_kernel",
-    ],
-)
-
-host_shims(
-    name = "gr_fault_kernel",
-    headers = [
-        "core/device.h",
-        "engine/fifo/chan.h",
-        "engine/fifo/runl.h",
-    ],
-    stubs = "switch_gpu_gr_fault_fixture.h",
-)
-
-host_test(
-    name = "switch_gpu_gr_fault_test",
-    srcs = [
-        "switch_gpu_gr_fault_test.cpp",
-        "switch_gpu_gr_fault_fixture.h",
-        "//drivers/TegraGM20B:TegraGM20BGrFault.h",
-    ],
-    deps = [":gr_fault_kernel"],
-)
-
-genrule(
-    name = "switch_gpu_recovery_phase_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:recover_engine.c"],
-    outs = ["switch_gpu_recovery_phase_source.h"],
-    cmd = """
-set -e
-awk '/^static .* switch_gpu_recover_/ || /^bool switch_gpu_recover_/ || /^void tgm_recover_preempt_unblock\\(/ { body = 1; count++ } body { print } /^}/ { body = 0 } END { if (count != 8) exit 1 }' $< > $@
-""",
-)
-
-host_test(
-    name = "switch_gpu_recovery_phase_test",
-    srcs = [
-        "switch_gpu_recovery_phase_test.cpp",
-        "switch_gpu_recovery_phase_fixture.h",
-        ":switch_gpu_recovery_phase_source",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-        "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_library(
-    name = "switch_gpu_gpfifo",
-    srcs = ["//drivers/TegraGM20B:nouveau/nvif/chan.c"],
-    hdrs = ["gpfifo_include/nvif/chan.h"],
-    c_std = "gnu11",
-    copts = ["-Wno-sign-compare"],
-    includes = ["gpfifo_include"],
-)
-
-host_test(
-    name = "switch_gpu_gpfifo_test",
-    srcs = ["switch_gpu_gpfifo_test.cpp"],
-    deps = [":switch_gpu_gpfifo"],
-)
-
-host_test(
-    name = "switch_gpu_mapping_test",
-    srcs = [
-        "switch_gpu_mapping_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuMapping.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_surface_pages_test",
-    srcs = [
-        "switch_gpu_surface_pages_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSurfacePages.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_bindings_test",
-    srcs = [
-        "switch_gpu_bindings_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBindings.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_comp_test",
-    srcs = [
-        "gm20b_comp_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BComp.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_surface_comp_test",
-    srcs = [
-        "switch_gpu_surface_comp_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSurfaceComp.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_load_test",
-    srcs = [
-        "gm20b_load_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BLoad.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_zcull_test",
-    srcs = [
-        "gm20b_zcull_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BZcull.h",
-        "//drivers/TegraGM20B:TegraGM20BZcullABI.h",
-    ],
-)
-
-host_shims(
-    name = "zcull_context_kernel",
-    headers = [
-        "core/gpuobj.h",
-        "core/memory.h",
-        "subdev/mmu.h",
-    ],
-    stubs = "gm20b_zcull_context_fixture.h",
-)
-
-host_test(
-    name = "gm20b_zcull_context_test",
-    srcs = [
-        "gm20b_zcull_context_fixture.h",
-        "gm20b_zcull_context_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BZcull.h",
-        "//drivers/TegraGM20B:TegraGM20BZcullABI.h",
-        "//drivers/TegraGM20B:TegraGM20BZcullContext.h",
-    ],
-    deps = [":zcull_context_kernel"],
-)
-
-host_test(
-    name = "gm20b_tiled_cache_test",
-    srcs = [
-        "gm20b_tiled_cache_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BTiledCache.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_nvn_golden_test",
-    srcs = [
-        "gm20b_nvn_golden_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BNvnGolden.h",
-    ],
-    cxx_std = "c++17",
-    data = [
-        "//drivers/TegraGM20B:TegraGM20B.cpp",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c",
-    ],
-)
-
-host_test(
-    name = "gm20b_pool_policy_test",
-    srcs = [
-        "gm20b_pool_policy_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BPoolPolicy.h",
-        "//drivers/TegraGM20B:SwitchGpuPoolAllocation.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_prefault_test",
-    srcs = [
-        "gm20b_prefault_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BSurfacePrefault.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_push_scan_test",
-    srcs = [
-        "gm20b_push_scan_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPushScanQueue.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BPushScan.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BMacroSlots.h",
-    ],
-    copts = ["-Wno-unused-parameter"],
-    cxx_std = "c++17",
-    deps = ["//kits/SwitchGM20BEmit:macros_h"],
-)
-
-host_test(
-    name = "gm20b_push_scan_deferred_test",
-    srcs = [
-        "gm20b_push_scan_deferred_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPushScanQueue.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BPushScan.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BMacroSlots.h",
-    ],
-    copts = ["-Wno-unused-parameter"],
-    cxx_std = "c++17",
-    deps = ["//kits/SwitchGM20BEmit:macros_h"],
-)
-
-host_test(
-    name = "gm20b_target_peaks_test",
-    srcs = [
-        "gm20b_target_peaks_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuTargetPeaks.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_shims(
-    name = "inheritor_sleep_kernel",
-    headers = [
-        "IOKit/IOLocks.h",
-        "kern/thread.h",
-    ],
-    stubs = "gm20b_inheritor_sleep_stubs.h",
-)
-
-host_test(
-    name = "gm20b_inheritor_sleep_test",
-    srcs = [
-        "gm20b_inheritor_sleep_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-    ],
-    defines = ["KERNEL"],
-    deps = [":inheritor_sleep_kernel"],
-)
-
-host_test(
-    name = "gm20b_preempt_landing_test",
-    srcs = [
-        "gm20b_preempt_landing_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPreemptLanding.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_span_notes_test",
-    srcs = [
-        "gm20b_span_notes_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSpanNotes.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_hang_detail_test",
-    srcs = [
-        "gm20b_hang_detail_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BHangDecode.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_owner_memory_test",
-    srcs = [
-        "switch_gpu_owner_memory_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuOwnerMemory.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_bo_index_test",
-    srcs = [
-        "switch_gpu_bo_index_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBoIndex.h",
-        "//drivers/TegraGM20B:SwitchGpuBindingTable.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_job_abi_test",
-    srcs = [
-        "gm20b_job_abi_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyResetABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGrPreemptABI.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-        "//drivers/TegraGM20B:TegraGM20BReadbackABI.h",
-        "//drivers/TegraGM20B:TegraGM20BRegDumpABI.h",
-        "//drivers/TegraGM20B:TegraGM20BSchedABI.h",
-        "//drivers/TegraGM20B:TegraGM20BVolatileABI.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_job_record_test",
-    srcs = [
-        "gm20b_job_record_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuJobRecord.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-        "//drivers/TegraGM20B:TegraGM20BSchedABI.h",
-        "//drivers/TegraGM20B:TegraGM20BVolatileABI.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_use_cache_test",
-    srcs = [
-        "switch_gpu_use_cache_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBindingTable.h",
-        "//drivers/TegraGM20B:SwitchGpuBindings.h",
-        "//drivers/TegraGM20B:SwitchGpuBoIndex.h",
-        "//drivers/TegraGM20B:SwitchGpuSurfaceRefresh.h",
-        "//drivers/TegraGM20B:SwitchGpuUseCache.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BSchedABI.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJob.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientPark.cpp",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_fence_record_test",
-    srcs = [
-        "switch_gpu_fence_record_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuFenceRecord.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_job_fences_test",
-    srcs = [
-        "switch_gpu_job_fences_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuJobFences.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    cxx_std = "c++17",
-)
-
-# The give-up's raise as the kernel builds it, so the test runs it under switch_gpu_interrupts_off_stubs.h.
-genrule(
-    name = "promise_raise_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:gpu_promise_giveup.c"],
-    outs = ["promise_raise_source.h"],
-    cmd = """
-set -e
-awk '/^static int promise_slot\\(/ || /^static uint32_t \\*promise_made\\(/ || /^static int promise_raise\\(/ { on = 1 } on { print } on && /^}/ { on = 0 }' $< > $@
-grep -q local_irq_restore $@
-grep -q switch_gpu_promise_raise_unmark $@
-""",
-)
-
-host_test(
-    name = "switch_gpu_promise_guard_test",
-    srcs = [
-        "switch_gpu_interrupts_off_stubs.h",
-        "switch_gpu_promise_guard_test.cpp",
-        ":promise_raise_source",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_writer_promise_test",
-    srcs = [
-        "switch_gpu_fence_model.h",
-        "switch_gpu_interrupts_off_stubs.h",
-        "switch_gpu_writer_promise_test.cpp",
-        ":promise_raise_source",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_quiet_test",
-    srcs = [
-        "switch_gpu_quiet_model.h",
-        "switch_gpu_quiet_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuJobFences.h",
-        "//drivers/TegraGM20B:SwitchGpuQuiet.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_prof_cost_test",
-    srcs = [
-        "switch_gpu_prof_cost_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuProfileSequence.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_job_timing_test",
-    srcs = [
-        "switch_gpu_job_timing_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuJobTiming.h",
-        "//drivers/TegraGM20B:SwitchGpuProfileSequence.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_bind_history_test",
-    srcs = [
-        "gm20b_bind_history_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BBindHistory.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_cost_hist_test",
-    srcs = [
-        "gm20b_cost_hist_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BCostHist.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_sched_test",
-    srcs = [
-        "gm20b_sched_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-        "//drivers/TegraGM20B:TegraGM20BSchedPolicy.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_kernel_hang_model_test",
-    srcs = [
-        "gm20b_kernel_hang_model.h",
-        "gm20b_kernel_hang_model_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_recover_test",
-    srcs = [
-        "gm20b_recover_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-        "//drivers/TegraGM20B:TegraGM20BHangDecode.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-    ],
-    cxx_std = "c++17",
-)
-
-# The give-up as the kernel builds it: gpu_promise_giveup.c whole, and gpu_promise.c's GPU-reader park with gpu_exec.c's
-# pick of the tokens it parks on, with only their #include lines left out for switch_gpu_promise_giveup_stubs.h's
-# stand-ins.
-genrule(
-    name = "promise_giveup_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:gpu_promise_giveup.c"],
-    outs = ["promise_giveup_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^void tgm_promise_pass(void)' $@
-""",
-)
-
-genrule(
-    name = "promise_park_source",
-    testonly = True,
-    srcs = [
-        "//drivers/TegraGM20B:gpu_exec.c",
-        "//drivers/TegraGM20B:gpu_promise.c",
-    ],
-    outs = ["promise_park_source.h"],
-    cmd = """
-set -e
-awk '/^static u32 backing_unsettled\\(/ || /^void switch_gpu_chan_park_promises_locked\\(/ { on = 1; count++ } on { print } on && /^}/ { on = 0 } END { if (count != 2) exit 1 }' $(SRCS) > $@
-""",
-)
-
-# Every driver and kit source, read for a CPU atomic read-modify-write on write-combined or uncached memory, and the
-# fence page model that faults on one. //:lint_files leaves out assembly and vendored trees (linux/, nouveau/,
-# nvidia/): each package's .S and every package with vendored code are named here.
-host_test(
-    name = "switch_wc_atomic_source_test",
-    srcs = [
-        "switch_gpu_fence_model.h",
-        "switch_wc_atomic_scan.h",
-        "switch_wc_atomic_source_test.cpp",
-    ],
-    cxx_std = "c++17",
-    data = [
-        "//:lint_files",
-        "//drivers/SwitchUSB:firmware.S",
-        "//drivers/SwitchWLAN:firmware.S",
-        "//drivers/TegraBPMP:all_files",
-        "//drivers/TegraDFLL:all_files",
-        "//drivers/TegraGM20B:all_files",
-        "//drivers/TegraNVDEC:all_files",
-        "//drivers/TegraNVENC:all_files",
-        "//drivers/TegraNVJPG:all_files",
-        "//drivers/TegraVIC:firmware.S",
-    ],
-)
-
-# Every driver and kit source, read for the one place a writer promise is given up.
-host_test(
-    name = "switch_promise_giveup_site_test",
-    srcs = ["switch_promise_giveup_site_test.cpp"],
-    cxx_std = "c++17",
-    data = ["//:lint_files"],
-)
-
-PROMISE_GIVEUP_SRCS = [
-    "switch_gpu_interrupts_off_stubs.h",
-    "switch_gpu_promise_giveup_fixture.h",
-    "switch_gpu_promise_giveup_stubs.h",
-    ":promise_giveup_source",
-    ":promise_park_source",
-    "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    "//drivers/TegraGM20B:SwitchGpuJobFences.h",
-    "//drivers/TegraGM20B:SwitchGpuPathStats.h",
-    "//drivers/TegraGM20B:SwitchGpuPromiseGiveUp.h",
-    "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
-    "//drivers/TegraGM20B:TegraGM20BABI.h",
-    "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-    "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-]
-
-host_test(
-    name = "switch_gpu_promise_giveup_test",
-    srcs = PROMISE_GIVEUP_SRCS + ["switch_gpu_promise_giveup_test.cpp"],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_promise_giveup_call_test",
-    srcs = PROMISE_GIVEUP_SRCS + ["switch_gpu_promise_giveup_call_test.cpp"],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_promise_giveup_power_test",
-    srcs = PROMISE_GIVEUP_SRCS + ["switch_gpu_promise_giveup_power_test.cpp"],
-    cxx_std = "c++17",
-)
-
-# tgm_promise_pass as the kernel build compiled it: with no give-up armed, one acquire load and a branch.
-py_test(
-    name = "gm20b_promise_pass_object_test",
-    srcs = ["gm20b_promise_pass_object_test.py"],
-    data = [
-        "//drivers/TegraGM20B",
-        "@llvm//:bin/llvm-objdump",
-    ],
-    deps = ["@rules_python//python/runfiles"],
-)
-
-host_test(
-    name = "gm20b_eng_reset_order_test",
-    srcs = [
-        "gm20b_eng_reset_order_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_bystander_test",
-    srcs = [
-        "gm20b_bystander_model.h",
-        "gm20b_bystander_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-    ],
-    cxx_std = "c++17",
-)
-
-# recover_engine.c's owed preempt and its locked entry as the kernel builds them, so the test runs them under
-# switch_gpu_interrupts_off_stubs.h.
-genrule(
-    name = "owed_preempt_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:recover_engine.c"],
-    outs = ["owed_preempt_source.h"],
-    cmd = """
-set -e
-awk '/^static enum tgm_owed owed_preempt\\(/ || /^static int owed_ask\\(/ || /^int tgm_recover_owed\\(/ { on = 1 } on { print } on && /^}/ { on = 0 }' $< > $@
-grep -q 'nvkm_wr32(device, PFIFO_PREEMPT' $@
-grep -q spin_lock_irqsave $@
-grep -q 'mutex_lock(&runl->mutex)' $@
-""",
-)
-
-host_test(
-    name = "gm20b_owed_preempt_test",
-    srcs = [
-        "gm20b_owed_preempt_test.cpp",
-        "switch_gpu_interrupts_off_stubs.h",
-        ":owed_preempt_source",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_view_merge_test",
-    srcs = [
-        "gm20b_view_merge_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BViewMerge.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_pmc_enable_test",
-    srcs = [
-        "gm20b_pmc_enable_test.cpp",
-        "switch_gpu_interrupts_off_stubs.h",
-        "//drivers/TegraGM20B:TegraGM20BPmcEnable.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_ramfc_order_test",
-    srcs = [
-        "gm20b_ramfc_order_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BGrPreempt.h",
-        "//drivers/TegraGM20B:TegraGM20BRamfcOrder.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_acquire_test",
-    srcs = [
-        "gm20b_acquire_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_clkgate_test",
-    srcs = [
-        "gm20b_clkgate_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BClkgate.h",
-        "//drivers/TegraGM20B:TegraGM20BTherm.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:clkgate.c",
-        "//drivers/TegraGM20B:gpu_bringup.c",
-        "//drivers/TegraGM20B:gpu_power.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/base.c",
-        "//drivers/TegraGM20B:nvidia/gm20b_gating_reglist.c",
-    ],
-    defines = [
-        'CLKGATE_C=\\"$(rootpath //drivers/TegraGM20B:clkgate.c)\\"',
-        'GPU_BRINGUP_C=\\"$(rootpath //drivers/TegraGM20B:gpu_bringup.c)\\"',
-        'GPU_POWER_C=\\"$(rootpath //drivers/TegraGM20B:gpu_power.c)\\"',
-        'GR_BASE_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/base.c)\\"',
-        'REGLIST=\\"$(rootpath //drivers/TegraGM20B:nvidia/gm20b_gating_reglist.c)\\"',
-    ],
-)
-
-host_test(
-    name = "gm20b_tex_trap_test",
-    srcs = [
-        "gm20b_tex_trap_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BTexTrap.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:gpu_chan.c",
-        "//drivers/TegraGM20B:gpu_fault.c",
-        "//drivers/TegraGM20B:gpu_hang.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gk20a.c",
-        "//drivers/TegraGM20B:recover.c",
-        "//drivers/TegraGM20B:recover_engine.c",
-    ],
-    defines = [
-        'GF100_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c)\\"',
-        'GK20A_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/gk20a.c)\\"',
-        'GPU_CHAN_C=\\"$(rootpath //drivers/TegraGM20B:gpu_chan.c)\\"',
-        'GPU_FAULT_C=\\"$(rootpath //drivers/TegraGM20B:gpu_fault.c)\\"',
-        'GPU_HANG_C=\\"$(rootpath //drivers/TegraGM20B:gpu_hang.c)\\"',
-        'RECOVER_C=\\"$(rootpath //drivers/TegraGM20B:recover.c)\\"',
-        'RECOVER_ENGINE_C=\\"$(rootpath //drivers/TegraGM20B:recover_engine.c)\\"',
-    ],
-)
-
-host_test(
-    name = "gm20b_compositor_round_test",
-    srcs = [
-        "gm20b_compositor_round_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuCompositorRound.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_push_scan_queue_test",
-    srcs = [
-        "switch_gpu_push_scan_queue_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPushScanQueue.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_spares_test",
-    srcs = [
-        "switch_gpu_spares_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSpares.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_spare_books_test",
-    srcs = [
-        "switch_gpu_spare_books_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSpareBooks.h",
-        "//drivers/TegraGM20B:SwitchGpuSpareRecord.h",
-        "//drivers/TegraGM20B:SwitchGpuSpares.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_spare_record_test",
-    srcs = [
-        "switch_gpu_spare_record_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSpareBooks.h",
-        "//drivers/TegraGM20B:SwitchGpuSpareRecord.h",
-        "//drivers/TegraGM20B:SwitchGpuSpares.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_parked_test",
-    srcs = [
-        "switch_gpu_parked_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuParked.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_parked_tsan_test",
-    srcs = [
-        "switch_gpu_parked_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuParked.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    cxx_std = "c++17",
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "gm20b_gr_init_test",
-    srcs = ["gm20b_gr_init_test.cpp"],
-    data = [
-        "//drivers/TegraGM20B:gpu_chan.c",
-        "//drivers/TegraGM20B:gpu_fenced.h",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gk20a.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gm20b.c",
-    ],
-    defines = [
-        'CTXGF100_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.c)\\"',
-        'CTXGM20B_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c)\\"',
-        'GK20A_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/gk20a.c)\\"',
-        'GM20B_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/gm20b.c)\\"',
-        'GPU_CHAN_C=\\"$(rootpath //drivers/TegraGM20B:gpu_chan.c)\\"',
-        'GPU_FENCED_H=\\"$(rootpath //drivers/TegraGM20B:gpu_fenced.h)\\"',
-    ],
-)
-
-host_test(
-    name = "gm20b_gr_preempt_test",
-    srcs = [
-        "gm20b_gr_preempt_test.cpp",
-        "gm20b_zcull_context_fixture.h",
-        "//drivers/TegraGM20B:TegraGM20BGrPreempt.h",
-        "//drivers/TegraGM20B:TegraGM20BGrPreemptContext.h",
-        "//drivers/TegraGM20B:TegraGM20BRamfcOrder.h",
-        "//drivers/TegraGM20B:TegraGM20BZcull.h",
-        "//drivers/TegraGM20B:TegraGM20BZcullABI.h",
-        "//drivers/TegraGM20B:TegraGM20BZcullContext.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.h",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c",
-    ],
-    defines = [
-        'CTXGF100_H=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.h)\\"',
-        'CTXGM20B_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c)\\"',
-        'GF100_C=\\"$(rootpath //drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c)\\"',
-    ],
-    deps = [":zcull_context_kernel"],
-)
-
-host_test(
-    name = "gm20b_regdump_test",
-    srcs = [
-        "gm20b_regdump_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BRegDump.h",
-        "//drivers/TegraGM20B:TegraGM20BRegDumpList.h",
-    ],
-    cxx_std = "c++17",
-    data = ["regs_gm20b.txt"],
-    defines = ['REGS_TXT=\\"$(rootpath regs_gm20b.txt)\\"'],
-)
-
-host_test(
-    name = "gm20b_rail_test",
-    srcs = [
-        "gm20b_gate_cpus.h",
-        "gm20b_rail_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BRail.h",
-        "//drivers/TegraGM20B:TegraGM20BSleepGate.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_shims(
-    name = "rail_sequence_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "libkern/libkern.h",
-    ],
-    stubs = "gm20b_rail_sequence_stubs.h",
-)
-
-host_library(
-    name = "rail_sequence",
-    srcs = [
-        "//drivers/TegraGM20B:platform.c",
-        "//drivers/TegraGM20B:shim/include/nvxnu.h",
-        "//drivers/TegraI2C:TegraI2C.h",
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraMCNames.h",
-        "//drivers/TegraSMMU:TegraSMMU.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchCAR:SwitchPMC.h",
-        "//kits/SwitchLinux:SwitchLinux.h",
-        "//kits/SwitchLinux:SwitchLinuxLock.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-    ],
-    defines = ["SWITCH_MMIO_HOST_MODEL=1"],
-    deps = [":rail_sequence_kernel"],
-)
-
-host_test(
-    name = "gm20b_rail_sequence_test",
-    srcs = [
-        "gm20b_rail_sequence_test.cpp",
-        "//drivers/TegraGM20B:shim/include/nvxnu.h",
-        "//drivers/TegraI2C:TegraI2C.h",
-        "//kits/SwitchLinux:SwitchLinux.h",
-        "//kits/SwitchLinux:SwitchLinuxLock.h",
-    ],
-    deps = [
-        ":rail_sequence",
-        ":rail_sequence_kernel",
-    ],
-)
-
-host_test(
-    name = "gm20b_sleep_test",
-    srcs = [
-        "gm20b_gate_cpus.h",
-        "gm20b_sleep_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BSleepGate.h",
-    ],
-    cxx_std = "c++17",
-)
-
-# The same, its submitters and closer under ThreadSanitizer.
-host_test(
-    name = "gm20b_sleep_tsan_test",
-    srcs = [
-        "gm20b_gate_cpus.h",
-        "gm20b_sleep_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BSleepGate.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    cxx_std = "c++17",
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-# gpu_sync.c whole, its #include lines left out for gm20b_sync_stubs.h's stand-ins: CPU syncs on threads.
-genrule(
-    name = "sync_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:gpu_sync.c"],
-    outs = ["sync_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^int tegra_gm20b_sync_for_cpu(' $@
-""",
-)
-
-SYNC_UNIT_HDRS = [
-    "gm20b_sync_stubs.h",
-    "//drivers/TegraGM20B:TegraGM20BABI.h",
-    "//drivers/TegraGM20B:TegraGM20BFences.h",
-    "//drivers/TegraGM20B:TegraGM20BGpu.h",
+DEV_STATS_DEFINES = [
+    "DEVELOPMENT=1",
+    "SWITCH_STATS_GPU=1",
 ]
 
 host_library(
-    name = "sync_unit",
-    srcs = [
-        "gm20b_sync_unit.c",
-        ":sync_source",
+    name = "gm20b_test_stubs",
+    hdrs = ["gm20b_test_stubs.h"],
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+exports_files(
+    [
+        "gm20b_ce_model.h",
+        "gm20b_gpu_memory.h",
     ],
-    hdrs = SYNC_UNIT_HDRS,
-    c_std = "gnu11",
-    copts = ["-Wno-unused-function"],
+    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
 )
 
-host_test(
-    name = "gm20b_sync_test",
-    srcs = ["gm20b_sync_test.cpp"],
-    deps = [":sync_unit"],
+exports_files(
+    ["switch_gpu_backing_fixture.h"],
+    visibility = ["//drivers/TegraNVENC/test:__pkg__"],
 )
 
-# The same CPU syncs under ThreadSanitizer
-host_library(
-    name = "sync_unit_tsan",
-    srcs = [
-        "gm20b_sync_unit.c",
-        ":sync_source",
-    ],
-    hdrs = SYNC_UNIT_HDRS,
-    c_std = "gnu11",
-    copts = [
-        "-Wno-unused-function",
-        "-fsanitize=thread",
-    ],
-    sanitize = False,
-)
-
-host_test(
-    name = "gm20b_sync_tsan_test",
-    srcs = ["gm20b_sync_test.cpp"],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":sync_unit_tsan"],
-)
-
-host_test(
-    name = "gm20b_source_test",
-    srcs = ["gm20b_source_test.cpp"],
-    # c++20 (not the harnesses' c++17): bazel/testing's headers use string_view and nested namespaces.
-    data = [
-        "//drivers/TegraGM20BMetal:amplification.cpp",
-        "//drivers/TegraGM20BMetal:vertex_streams.cpp",
-        "//drivers/TegraGM20BMetal:command_buffer.cpp",
-        "//drivers/TegraGM20BMetal:device_channel.cpp",
-        "//drivers/TegraGM20BMetal:gpu.cpp",
-        "//drivers/TegraGM20BMetal:gm20b_gpu_internal.h",
-        "//drivers/TegraGM20BMetal:tessellation.cpp",
-        "//drivers/TegraGM20BMetal:multisample.h",
-        "//drivers/TegraGM20BMetal:pack.cpp",
-        "//drivers/TegraGM20B:TegraGM20BCopy.cpp",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-        "//drivers/TegraGM20B:SwitchGpuCachedBuffer.cpp",
-        "//drivers/TegraGM20B:SwitchGpuCachedZero.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBacking.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBridge.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBridgeGate.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBridgeRetire.cpp",
-        "//drivers/TegraGM20B:SwitchGpuTimelineSyncpt.cpp",
-        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
-        "//drivers/TegraGM20B:TegraGM20B.cpp",
-        "//drivers/TegraGM20B:TegraGM20BAccelerator.cpp",
-        "//drivers/TegraGM20B:TegraGM20BDeviceClient.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.cpp",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BReadback.cpp",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.cpp",
-        "//drivers/TegraGM20B:TegraGM20BSurfaceClient.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientPark.cpp",
-        "//drivers/TegraGM20B:SwitchGpuParkedPool.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
-        "//kernel/switch:iokit/park_mapping.cpp",
-        "//kernel/switch:iokit/fresh_memory.cpp",
-        "//kernel/switch:vm/park_vm.c",
-        "//drivers/TegraGM20B:TegraGM20BPushScan.h",
-        "//drivers/TegraGM20B:TegraGM20BPushScanRun.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientInternal.h",
-        "//drivers/TegraGM20B:TegraGM20BUserClientPool.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareRecord.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSubmit.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJob.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientPromise.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
-        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:SwitchGpuClientBinds.h",
-        "//drivers/TegraGM20B:SwitchGpuUserCpuComplete.h",
-        "//drivers/TegraGM20B:SwitchGpuGatedMethods.h",
-        "//drivers/TegraGM20B:SwitchGpuNativeImport.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.cpp",
-        "//drivers/TegraGM20B:gpu_sources",
-        "//drivers/TegraGM20B:SwitchGpuVmMap.h",
-        "//drivers/TegraGM20B:SwitchGpuChannelCompletion.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
-        "//drivers/TegraGM20B:recover.c",
-        "//drivers/TegraGM20B:recover_engine.c",
-        "//drivers/TegraGM20B:recover_held.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/subdev/ltc/base.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/subdev/privring/gk20a.c",
-        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gm20b.c",
-        "//drivers/TegraGM20B:sched.c",
-        "//drivers/TegraGM20B:shim/include/nvif/os.h",
-        "//drivers/TegraGM20B:shim/include/nvxnu.h",
-        "//drivers/TegraGM20B:shim/linux.c",
-        "//drivers/TegraGM20B:shim/xnu_glue.cpp",
+exports_files(
+    ["switch_gpu_event_fixture.h"],
+    visibility = [
+        "//drivers/TegraVIC/test:__pkg__",
+        "//drivers/TegraNVDEC/test:__pkg__",
     ],
 )
 
-host_test(
-    name = "switch_gpu_probe_gate_test",
-    srcs = ["switch_gpu_probe_gate_test.cpp"],
-    data = [
-        "//apps/hwtest:SwitchHWTest.entitlements",
-        "//apps/hwtest:SwitchHWTest27.entitlements",
-        "//drivers/TegraGM20B:TegraGM20BPathsABI.h",
-        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
-        "//drivers/TegraGM20BMetal:TegraGM20BMetalProbe.mm",
-    ],
-)
-
-# SwitchGpuConnectionQuota.h: GPU connections shared out by process, the last eighth the UI-critical processes'
-host_test(
-    name = "switch_gpu_connection_quota_test",
-    srcs = [
-        "switch_gpu_connection_quota_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuConnectionQuota.h",
-    ],
-)
-
-# SwitchGpuRefusalSites.h's sites, line and rate bound, and every SubmitJob and ResourceSetCreate refusal going through one
-host_test(
-    name = "switch_gpu_refusal_sites_test",
-    srcs = [
-        "switch_gpu_refusal_sites_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuRefusalSites.h",
-        "//drivers/TegraGM20B:TegraGM20BHost.h",
-        "//drivers/TegraGM20B:TegraGM20BSchedPolicy.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:TegraGM20BUserClientJob.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
-    ],
-)
-
-# BoImport's wiring, page walk, nvkm memory, coherency, pin and clean, and a cached BoAlloc's backing, before lock_ and
-# with the submit gate open; only the BO's publication under lock_
-host_test(
-    name = "gm20b_import_lock_source_test",
-    srcs = ["gm20b_import_lock_source_test.cpp"],
-    data = [
-        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
-    ],
-)
-
-host_test(
-    name = "gm20b_quiet_source_test",
-    srcs = ["gm20b_quiet_source_test.cpp"],
-    data = [
-        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:SwitchGpuClientBinds.h",
-        "//drivers/TegraGM20B:SwitchGpuIdleDeadline.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientWake.cpp",
-        "//drivers/TegraGM20B:SwitchGpuScanoutSnapshot.h",
-        "//drivers/TegraGM20B:SwitchGpuAdmission.cpp",
-        "//drivers/TegraGM20B:SwitchGpuCpuAccess.cpp",
-        "//drivers/TegraGM20B:SwitchGpuCpuLease.cpp",
-        "//drivers/TegraGM20B:SwitchGpuOwnership.cpp",
-        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
-        "//drivers/TegraGM20B:TegraGM20BRecover.h",
-        "//drivers/TegraGM20B:gpu_sources",
-        "//drivers/TegraGM20B:shim/xnu_glue.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
-        "//drivers/TegraVIC:SwitchVICJobs.cpp",
-    ],
-)
-
-host_shims(
+gm20b_shims(
     name = "coherency_kernel",
     headers = [
         "IOKit/IOLib.h",
@@ -1402,50 +64,380 @@ host_shims(
     ],
 )
 
-host_shims(
-    name = "surface_kernel",
+gm20b_shims(
+    name = "path_stats_kernel",
     headers = [
-        "switch/memory_attachment.h",
         "IOKit/IOLib.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOUserClient.h",
-        "kern/locks.h",
-        "mach/vm_param.h",
-        "OriginalIOSurface.h",
-        "OriginalIOSurfaceClient.h",
-        "OriginalIOSurfaceRootUserClient.h",
+        "IOKit/IOLocks.h",
+        "kern/clock.h",
+        "kern/cpu_number.h",
+        "sys/sysctl.h",
     ],
-    stubs = "gm20b_surface_stubs.h",
+    stubs = "switch_gpu_path_stats_stubs.h",
+    deps = [":coherency_kernel"],
 )
 
-host_library(
-    name = "surface_client",
-    srcs = ["//drivers/TegraGM20B:TegraGM20BSurfaceClient.cpp"],
-    hdrs = [
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuSurfacePages.h",
-        "//drivers/TegraGM20B:SwitchGpuSurfaceGeometry.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRecord.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
+gm20b_shims(
+    name = "event_kernel",
+    headers = [
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+        "kern/clock.h",
+        "kern/thread.h",
+        "kern/thread_call.h",
+        "libkern/c++/OSObject.h",
     ],
-    deps = [":surface_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_surface_client_test",
-    srcs = ["switch_gpu_surface_client_test.cpp"],
-    deps = [
-        ":surface_client",
-        ":surface_kernel",
+    stubs = "switch_gpu_event_stubs.h",
+    visibility = [
+        "//drivers/TegraVIC/test:__pkg__",
+        "//drivers/TegraNVDEC/test:__pkg__",
     ],
 )
 
-# The backing registry and what records on it: :backing's units, which the ThreadSanitizer build compiles again.
+gm20b_library(
+    name = "ready_stub_headers",
+    hdrs = ["switch_gpu_event_stubs.h"],
+)
+
+gm20b_shims(
+    name = "ready_kernel",
+    headers = [
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+        "kern/thread_call.h",
+        "libkern/c++/OSObject.h",
+    ],
+    stubs = "switch_gpu_ready_stubs.h",
+    deps = [":ready_stub_headers"],
+)
+
+gm20b_shim_table([
+    (
+        "recovery_kernel",
+        "switch_gpu_recovery_stubs.h",
+        [
+            "nouveau/nvkm/engine/fifo/runl.h",
+            "nouveau/nvkm/engine/fifo/cgrp.h",
+            "nouveau/nvkm/engine/fifo/chan.h",
+            "nouveau/nvkm/engine/fifo/chid.h",
+            "nouveau/nvkm/engine/fifo/priv.h",
+            "nouveau/nvkm/engine/fifo/runq.h",
+            "subdev/timer.h",
+        ],
+    ),
+    (
+        "client_retirement_kernel",
+        "switch_gpu_client_fixture.h",
+        [
+            "IOKit/IOLib.h",
+            "kern/thread.h",
+        ],
+    ),
+    (
+        "gr_fault_kernel",
+        "switch_gpu_gr_fault_fixture.h",
+        [
+            "core/device.h",
+            "engine/fifo/chan.h",
+            "engine/fifo/runl.h",
+        ],
+    ),
+    (
+        "zcull_context_kernel",
+        "gm20b_zcull_context_fixture.h",
+        [
+            "core/gpuobj.h",
+            "core/memory.h",
+            "subdev/mmu.h",
+        ],
+    ),
+    (
+        "inheritor_sleep_kernel",
+        "gm20b_inheritor_sleep_stubs.h",
+        [
+            "IOKit/IOLocks.h",
+            "kern/thread.h",
+        ],
+    ),
+    (
+        "rail_sequence_kernel",
+        "gm20b_rail_sequence_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "kern/clock.h",
+            "libkern/libkern.h",
+        ],
+    ),
+    (
+        "surface_kernel",
+        "gm20b_surface_stubs.h",
+        [
+            "switch/memory_attachment.h",
+            "switch/tiled_fault.h",
+            "IOKit/IOLib.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOUserClient.h",
+            "kern/locks.h",
+            "mach/vm_param.h",
+            "OriginalIOSurface.h",
+            "OriginalIOSurfaceClient.h",
+            "OriginalIOSurfaceRootUserClient.h",
+        ],
+    ),
+    (
+        "wiring_kernel",
+        "gm20b_wiring_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "mach/mach_types.h",
+        ],
+    ),
+    (
+        "submit_gate_kernel",
+        "switch_gpu_submit_gate_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "kern/thread.h",
+        ],
+    ),
+    (
+        "submit_gate_push_kernel",
+        "switch_gpu_submit_gate_push_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "kern/thread.h",
+        ],
+    ),
+    (
+        "timeline_kernel",
+        "switch_gpu_timeline_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "kern/cpu_number.h",
+        ],
+    ),
+    (
+        "bridge_kernel",
+        "switch_gpu_bridge_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "kern/clock.h",
+            "kern/thread_call.h",
+            "kern/thread.h",
+        ],
+    ),
+    (
+        "cached_zero_kernel",
+        "switch_gpu_cached_zero_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "kern/clock.h",
+            "kern/thread.h",
+            "kern/thread_call.h",
+        ],
+    ),
+    (
+        "relayout_control_kernel",
+        "switch_gpu_relayout_control_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "kern/task.h",
+            "kern/thread.h",
+            "mach/mach_types.h",
+        ],
+    ),
+    (
+        "pin_kernel",
+        "switch_gpu_pin_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOMemoryDescriptor.h",
+        ],
+    ),
+    (
+        "event_client_kernel",
+        "switch_gpu_event_client_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+        ],
+    ),
+    (
+        "copy_kernel",
+        "switch_gpu_copy_stubs.h",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "kern/thread.h",
+            "kern/thread_call.h",
+        ],
+    ),
+    (
+        "async_rights_kernel",
+        "switch_gpu_async_rights_stubs.h",
+        [
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOUserClient.h",
+            "kern/locks.h",
+            "kern/thread.h",
+            "libkern/c++/OSBoolean.h",
+            "pexpert/pexpert.h",
+            "switch/user_turnstile.h",
+        ],
+    ),
+    (
+        "pack_image_kernel",
+        "switch_gpu_pack_image_stubs.h",
+        [
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOMultiMemoryDescriptor.h",
+            "IOKit/IOReturn.h",
+            "kern/clock.h",
+            "kern/thread.h",
+            "mach/mach_types.h",
+            "mach/memory_object_types.h",
+            "mach/vm_param.h",
+            "sys/systm.h",
+            "sys/ubc.h",
+            "sys/vnode.h",
+        ],
+    ),
+    (
+        "switch_gpu_smmu_padded_kernel",
+        "switch_gpu_smmu_padded_stubs.h",
+        [
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+        ],
+    ),
+    (
+        "instmem_batch_kernel",
+        "gm20b_instmem_batch_stubs.h",
+        ["core/subdev.h"],
+    ),
+])
+
+# Whole C units compiled with their #include lines stripped for host-stub stand-ins.
+[gm20b_stripped_source(
+    name = name,
+    src = "//drivers/TegraGM20B:" + src,
+    expect = expect,
+) for name, src, expect in [
+    ("promise_giveup_source", "gpu_promise_giveup.c", "^void tgm_promise_pass(void)"),
+    ("sync_source", "gpu_sync.c", "^int tegra_gm20b_sync_for_cpu("),
+    ("sched_source", "sched.c", "^enum tgm_sched_kick tgm_sched_kicked("),
+    ("deadline_source", "deadline.c", "^void tegra_gm20b_compositor_vsync("),
+    ("deadline_stats_source", "deadline_stats.c", "^void tgm_deadline_stats("),
+    ("deadline_lines_source", "deadline_lines.c", "^void tgm_latency_add("),
+    ("hold_source", "hold.c", "^uint64_t tgm_hold_due("),
+    ("hold_stats_source", "hold_stats.c", "^void tgm_hold_stats("),
+]]
+
+gm20b_awk_source(
+    name = "switch_gpu_recovery_phase_source",
+    srcs = ["//drivers/TegraGM20B:recover_engine.c"],
+    awk = "/^static .* switch_gpu_recover_/ || /^bool switch_gpu_recover_/ || /^void tgm_recover_preempt_unblock\\(/ { body = 1; count++ } body { print } /^}/ { body = 0 } END { if (count != 8) exit 1 }",
+)
+
+gm20b_awk_source(
+    name = "promise_raise_source",
+    srcs = ["//drivers/TegraGM20B:gpu_promise_giveup.c"],
+    awk = "/^static int promise_slot\\(/ || /^static uint32_t \\*promise_made\\(/ || /^static int promise_raise\\(/ { on = 1 } on { print } on && /^}/ { on = 0 }",
+    expects = [
+        "local_irq_restore",
+        "switch_gpu_promise_raise_unmark",
+    ],
+)
+
+gm20b_awk_source(
+    name = "promise_park_source",
+    srcs = [
+        "//drivers/TegraGM20B:gpu_exec.c",
+        "//drivers/TegraGM20B:gpu_promise.c",
+    ],
+    awk = "/^static u32 backing_unsettled\\(/ || /^void switch_gpu_chan_park_promises_locked\\(/ { on = 1; count++ } on { print } on && /^}/ { on = 0 } END { if (count != 2) exit 1 }",
+)
+
+gm20b_awk_source(
+    name = "owed_preempt_source",
+    srcs = ["//drivers/TegraGM20B:recover_engine.c"],
+    awk = "/^static enum tgm_owed owed_preempt\\(/ || /^static int owed_ask\\(/ || /^int tgm_recover_owed\\(/ { on = 1 } on { print } on && /^}/ { on = 0 }",
+    expects = [
+        "nvkm_wr32(device, PFIFO_PREEMPT",
+        "spin_lock_irqsave",
+        "mutex_lock(&runl->mutex)",
+    ],
+)
+
+gm20b_awk_source(
+    name = "switch_gpu_mem_smmu_source",
+    srcs = ["//drivers/TegraGM20B:gpu_mem.c"],
+    awk = "/^static int mem_smmu_pages_unique\\(/ { on = 1 } on { print } on && /^}$$/ { count++; if (count == 17) on = 0 } END { if (count != 17) exit 1 }",
+)
+
+gm20b_awk_source(
+    name = "timer_wait_source",
+    srcs = ["//drivers/TegraGM20B:nouveau/nvkm/subdev/timer/base.c"],
+    awk = "/^#define NVKM_WAIT_SPIN_NS / { on = 1 } on { print } on && /^}$$/ { count++; if (count == 2) on = 0 } END { if (count != 2) exit 1 }",
+    expects = [
+        "nvkm_timer_wait_test(",
+        "usleep_range(",
+    ],
+)
+
+gm20b_awk_source(
+    name = "instmem_batch_source",
+    srcs = ["//drivers/TegraGM20B:nouveau/nvkm/subdev/instmem/gk20a.c"],
+    awk = """
+{
+	if (/^struct gk20a_instobj \\{/ || /^struct gk20a_instmem \\{/) {
+		on = 1
+		blocks++
+	} else if (/^gk20a_instobj_batch_need_flush\\(/ || /^gk20a_instobj_release_dma\\(/ || /^gk20a_instobj_dtor_dma\\(/) {
+		print prev
+		on = 1
+		blocks++
+	}
+	if (on) print
+	if (/container_of\\(gk20a_instobj\\(p\\), struct gk20a_instobj_dma, base\\)/ || /^#define gk20a_instmem\\(p\\)/) {
+		on = 0
+	} else if (on && /^}$$/) {
+		if (in_acquire || in_single) {
+			on = 0
+			in_acquire = 0
+			in_single = 0
+		}
+	}
+	if (/^gk20a_instobj_acquire_dma\\(/) in_acquire = 1
+	if (/^gk20a_instobj_release_dma\\(/ || /^gk20a_instobj_dtor_dma\\(/) in_single = 1
+	prev = $$0
+}
+END { if (blocks != 5) exit 1 }
+""",
+    expects = [
+        "nvkm_instobj_batch_release(",
+        "gk20a_instobj_dtor_dma(",
+    ],
+)
+
 BACKING_SRCS = [
     "//drivers/TegraGM20B:SwitchGpuBacking.cpp",
     "//drivers/TegraGM20B:SwitchGpuBackingOrder.cpp",
@@ -1486,9 +478,149 @@ BACKING_HDRS = [
     "//drivers/TegraGM20B:TegraGM20BLayout.h",
     "//drivers/TegraGM20B:TegraGM20BRelayout.h",
     "//drivers/TegraGM20B:TegraGM20BABI.h",
+    "switch_gpu_backing_stubs.h",
 ]
 
-host_library(
+BACKING_TSAN_TIMELINE_SRCS = [
+    "switch_gpu_backing_completion_stub.cpp",
+    "switch_gpu_dependency_stub.cpp",
+    "switch_gpu_submit_stubs.h",
+    "//drivers/TegraGM20B:SwitchGpuBridge.h",
+    "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
+    "//drivers/TegraGM20B:SwitchGpuTimeline.cpp",
+    "//drivers/TegraGM20B:SwitchGpuTimeline.h",
+    "//drivers/TegraGM20B:SwitchGpuTimelineInternal.h",
+    "//drivers/TegraGM20B:SwitchGpuTimelineRefs.cpp",
+] + BACKING_SRCS + BACKING_HDRS
+
+SCHED_UNIT_HDRS = [
+    "gm20b_sched_stubs.h",
+    "//drivers/TegraGM20B:SwitchGpuBusy.h",
+    "//drivers/TegraGM20B:TegraGM20BAcquire.h",
+    "//drivers/TegraGM20B:TegraGM20BCostHist.h",
+    "//drivers/TegraGM20B:TegraGM20BGpu.h",
+    "//drivers/TegraGM20B:TegraGM20BHost.h",
+    "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
+    "//drivers/TegraGM20B:TegraGM20BRamfcOrder.h",
+    "//drivers/TegraGM20B:TegraGM20BRecover.h",
+    "//drivers/TegraGM20B:TegraGM20BSched.h",
+    "//drivers/TegraGM20B:TegraGM20BSchedPolicy.h",
+    "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
+]
+
+CHECKED_COPY_INPUTS = [
+    "//drivers/TegraGM20B:TegraGM20BLayout.h",
+    "//drivers/TegraGM20B:TegraGM20BCopy.cpp",
+    "//drivers/TegraGM20B:TegraGM20BCopy.h",
+    "//drivers/TegraGM20B:SwitchGpuKqueue.h",
+    "//drivers/TegraGM20B:SwitchGpuSubmitTurn.h",
+    "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
+    "//drivers/TegraGM20B:TegraGM20BCopyPush.h",
+    "//drivers/TegraGM20B:TegraGM20BRelayout.h",
+    "//drivers/TegraGM20B:TegraGM20BTiled.h",
+    "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
+    "//drivers/TegraGM20B:TegraGM20BFences.h",
+    "//drivers/TegraGM20B:TegraGM20BABI.h",
+    "//drivers/TegraGM20B:SwitchGpuEventClient.h",
+    "//drivers/TegraGM20B:SwitchGpuEventChannel.h",
+    "//drivers/TegraGM20B:SwitchGpuWordWait.h",
+    "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
+    "//drivers/TegraGM20B:SwitchGpuTimeline.h",
+]
+
+PRESENT_FILTER_DATA = [
+    "//drivers/TegraGM20B:gpu_present.c",
+    "//drivers/TegraGM20B:gpu_promise.c",
+    "//drivers/TegraGM20B:shim/xnu_glue.cpp",
+]
+
+gm20b_library(
+    name = "dependency_trace",
+    srcs = ["switch_gpu_dependency_stub.cpp"],
+)
+
+gm20b_library(
+    name = "switch_gpu_recovery",
+    srcs = ["//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/recovery.c"],
+    c_std = "gnu11",
+    deps = [":recovery_kernel"],
+)
+
+gm20b_library(
+    name = "switch_gpu_gpfifo",
+    srcs = ["//drivers/TegraGM20B:nouveau/nvif/chan.c"],
+    hdrs = ["gpfifo_include/nvif/chan.h"],
+    c_std = "gnu11",
+    copts = ["-Wno-sign-compare"],
+    includes = ["gpfifo_include"],
+)
+
+gm20b_library(
+    name = "switch_gpu_gpfifo_kick",
+    srcs = ["//drivers/TegraGM20B:nouveau/nvif/chan506f.c"],
+    hdrs = [
+        "gpfifo_include/nvif/chan.h",
+        "kick_include/nvif/chan.h",
+    ],
+    c_std = "gnu11",
+    copts = ["-Wno-sign-compare"],
+    includes = ["kick_include"],
+)
+
+gm20b_library(
+    name = "rail_sequence",
+    srcs = [
+        "//drivers/TegraGM20B:platform.c",
+        "//drivers/TegraGM20B:shim/include/nvxnu.h",
+        "//drivers/TegraI2C:TegraI2C.h",
+        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
+        "//drivers/TegraSMMU:TegraMCNames.h",
+        "//drivers/TegraSMMU:TegraSMMU.cpp",
+        "//drivers/TegraSMMU:TegraSMMU.h",
+        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
+        "//kits/SwitchCAR:SwitchCAR.h",
+        "//kits/SwitchCAR:SwitchPMC.h",
+        "//kits/SwitchLinux:SwitchLinux.h",
+        "//kits/SwitchLinux:SwitchLinuxLock.h",
+        "//kits/SwitchMMIO:SwitchMMIO.h",
+        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+    ],
+    defines = ["SWITCH_MMIO_HOST_MODEL=1"],
+    deps = [":rail_sequence_kernel"],
+)
+
+gm20b_library(
+    name = "sync_unit",
+    srcs = [
+        "gm20b_sync_unit.c",
+        ":sync_source",
+    ],
+    hdrs = [
+        "gm20b_sync_stubs.h",
+        "//drivers/TegraGM20B:SwitchGpuChanTable.h",
+        "//drivers/TegraGM20B:SwitchGpuLiveDir.h",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BFences.h",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
+    ],
+    c_std = "gnu11",
+    copts = ["-Wno-unused-function"],
+    tsan_copy = True,
+)
+
+[gm20b_library(
+    name = name,
+    srcs = ["//drivers/TegraGM20B:" + src],
+    driver_hdrs = True,
+    deps = [kernel],
+) for name, src, kernel in [
+    ("pin", "SwitchGpuPin.cpp", ":pin_kernel"),
+    ("relayout_cache", "SwitchGpuRelayoutCache.cpp", ":coherency_kernel"),
+    ("surface_client", "TegraGM20BSurfaceClient.cpp", ":surface_kernel"),
+    ("wiring", "TegraGM20BSharedWiring.cpp", ":wiring_kernel"),
+]]
+
+gm20b_library(
     name = "backing",
     srcs = ["switch_gpu_backing_completion_stub.cpp"] + BACKING_SRCS,
     hdrs = BACKING_HDRS,
@@ -1497,334 +629,57 @@ host_library(
         "//drivers/TegraNVENC/test:__pkg__",
     ],
     deps = [
-        ":dependency_trace",
         ":coherency_kernel",
+        ":dependency_trace",
     ],
 )
 
-host_library(
+gm20b_library(
     name = "backing_stats",
     srcs = ["switch_gpu_backing_completion_stub.cpp"] + BACKING_SRCS,
     hdrs = BACKING_HDRS,
     defines = ["SWITCH_STATS_GPU=1"],
     deps = [
+        ":coherency_kernel",
         ":dependency_trace",
-        ":coherency_kernel",
     ],
 )
 
-host_test(
-    name = "switch_gpu_backing_test",
-    srcs = [
-        "switch_gpu_backing_test.cpp",
-        "switch_gpu_backing_fixture.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-# An ownership transaction's lifetime: the caller's use array kept until commit or abort, a refused begin empty, commit
-# and abort of an empty transaction nothing, a debug kernel refusing a use array that changed since begin.
-host_test(
-    name = "switch_gpu_transaction_test",
-    srcs = [
-        "switch_gpu_transaction_test.cpp",
-        "switch_gpu_backing_fixture.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-# The GM20B timeline engine on the backings' IOLock stand-in, so one count sees both of their locks.
-host_library(
+gm20b_library(
     name = "timeline_on_backing",
     srcs = [
-        "//drivers/TegraGM20B:SwitchGpuDependencyTrace.h",
         "//drivers/TegraGM20B:SwitchGpuTimeline.cpp",
         "//drivers/TegraGM20B:SwitchGpuTimelineRefs.cpp",
     ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:SwitchGpuTimelineInternal.h",
-    ],
+    driver_hdrs = True,
     deps = [
         ":backing",
         ":coherency_kernel",
     ],
 )
 
-# A compositor job's ownership work at 6 and 60 shared uses on the real registry and timeline engine: the IOLocks it
-# takes besides its uses' own, and its time.
-host_test(
-    name = "switch_gpu_submit_cost_test",
-    srcs = [
-        "switch_gpu_submit_cost_test.cpp",
-        "switch_gpu_submit_stubs.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-        "//drivers/TegraGM20B:SwitchGpuScanoutSnapshot.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-        ":timeline_on_backing",
-    ],
-)
-
-host_shims(
-    name = "path_stats_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "kern/cpu_number.h",
-        "sys/sysctl.h",
-    ],
-    stubs = "switch_gpu_path_stats_stubs.h",
-    deps = [":coherency_kernel"],
-)
-
-host_library(
+gm20b_library(
     name = "path_stats",
     srcs = [
-        "//drivers/TegraGM20B:SwitchGpuCompositorRound.h",
         "//drivers/TegraGM20B:SwitchGpuPathStats.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPreemptLanding.h",
-        "//drivers/TegraGM20B:SwitchGpuSpanNotes.h",
         "//kits/SwitchSysctl:SwitchSysctl.h",
     ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BPathsABI.h",
-        "//drivers/TegraGM20B:TegraGM20BSched.h",
-        "//drivers/TegraGM20B:SwitchGpuBusy.h",
-        "//drivers/TegraGM20B:deadline_stats.h",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
+    defines = DEV_STATS_DEFINES,
+    driver_hdrs = True,
     deps = [":path_stats_kernel"],
 )
 
-# A debug kernel's path counts per process: no lock for a process that has its slot.
-host_test(
-    name = "switch_gpu_path_stats_test",
-    srcs = ["switch_gpu_path_stats_test.cpp"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    deps = [
-        ":path_stats",
-        ":path_stats_kernel",
-    ],
-)
-
-# The same work on several threads under ThreadSanitizer: compositor jobs read their producers through record handles while
-# the apps draw, fail semantic waits and close channels, and every thread counts into its CPU's cells. Built without
-# AddressSanitizer, which does not link with it.
-host_test(
-    name = "switch_gpu_submit_race_test",
-    srcs = [
-        "switch_gpu_backing_completion_stub.cpp",
-        "switch_gpu_dependency_stub.cpp",
-        "switch_gpu_submit_race_test.cpp",
-        "switch_gpu_submit_stubs.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:SwitchGpuCompositorRound.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPreemptLanding.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuSpanNotes.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.cpp",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:SwitchGpuTimelineInternal.h",
-        "//drivers/TegraGM20B:SwitchGpuTimelineRefs.cpp",
-        "//drivers/TegraGM20B:TegraGM20BSched.h",
-        "//drivers/TegraGM20B:SwitchGpuBusy.h",
-        "//drivers/TegraGM20B:deadline_stats.h",
-        "//kits/SwitchSysctl:SwitchSysctl.h",
-    ] + BACKING_SRCS + BACKING_HDRS,
-    copts = ["-fsanitize=thread"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [
-        ":coherency_kernel",
-        ":path_stats_kernel",
-    ],
-)
-
-# A job whose records go up at exec's point of no return kicks with none of its backings' locks held: the interrupt
-# pass's scanout lease release, the display's next snapshot and a CPU lock trap go on during the kick, and the same
-# actors run in a loop under ThreadSanitizer.
-host_test(
-    name = "switch_gpu_kick_race_test",
-    srcs = [
-        "switch_gpu_backing_completion_stub.cpp",
-        "switch_gpu_dependency_stub.cpp",
-        "switch_gpu_kick_race_test.cpp",
-        "switch_gpu_submit_stubs.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-        "//drivers/TegraGM20B:SwitchGpuScanoutSnapshot.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.cpp",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:SwitchGpuTimelineInternal.h",
-        "//drivers/TegraGM20B:SwitchGpuTimelineRefs.cpp",
-    ] + BACKING_SRCS + BACKING_HDRS,
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":coherency_kernel"],
-)
-
-host_test(
-    name = "gm20b_mem_source_test",
-    srcs = ["gm20b_mem_source_test.cpp"],
-    data = [
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:gpu_exec.c",
-        "//drivers/TegraGM20B:SwitchGpuCachedBuffer.cpp",
-        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
-        "//drivers/TegraGM20B:TegraGM20BPushScanRun.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientPool.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareRecord.cpp",
-        "//drivers/TegraGM20B:TegraGM20BRecord.cpp",
-        "//drivers/TegraGM20B:TegraGM20BSurfacePrefault.cpp",
-    ],
-)
-
-host_test(
-    name = "gm20b_submit_locks_source_test",
-    srcs = ["gm20b_submit_locks_source_test.cpp"],
-    data = [
-        "//drivers/TegraGM20B:SwitchGpuMethodGate.h",
-        "//drivers/TegraGM20B:TegraGM20BSleepGate.h",
-        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientInternal.h",
-        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
-        "//drivers/TegraGM20B:gpu_sources",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_resource_set_test",
-    srcs = [
-        "switch_gpu_resource_set_test.cpp",
-        "switch_gpu_backing_fixture.h",
-    ],
-    defines = ["SWITCH_STATS_GPU=1"],
-    deps = [
-        ":backing_stats",
-        ":coherency_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_program_pages_test",
-    srcs = [
-        "gm20b_record_model.h",
-        "switch_gpu_program_pages_stubs.cpp",
-        "switch_gpu_program_pages_test.cpp",
-    ],
-    deps = [
-        ":backing",
-        ":coherency",
-        ":coherency_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_backing_failure_test",
-    srcs = [
-        "switch_gpu_backing_failure_test.cpp",
-        "switch_gpu_backing_fixture.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_claims_test",
-    srcs = [
-        "switch_gpu_backing_fixture.h",
-        "switch_gpu_claims_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuClaims.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_write_ranges_test",
-    srcs = [
-        "switch_gpu_write_ranges_test.cpp",
-        "switch_gpu_backing_fixture.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-# A GPU write into a native view (SwitchGpuNativeUse.h) through the job's ownership transaction and its write ranges, as
-# runJobUses builds them: a write use with no range naming its native backing is refused.
-host_test(
-    name = "switch_gpu_native_write_test",
-    srcs = [
-        "switch_gpu_backing_fixture.h",
-        "switch_gpu_native_write_test.cpp",
-    ],
-    data = ["//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp"],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-# The kernel's copy-engine pushes on kits/SwitchGM20BEmit, as TegraGM20B_emit builds them for the kernel.
-host_library(
+gm20b_library(
     name = "copy_emit",
-    srcs = [
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyEmit.c",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-    ],
-    hdrs = ["//drivers/TegraGM20B:TegraGM20BCopyEmit.h"],
+    srcs = ["//drivers/TegraGM20B:TegraGM20BCopyEmit.c"],
     copts = ["-Ikits/SwitchGM20BEmit"],
+    driver_hdrs = True,
+    tsan_copy = True,
     visibility = ["//kits/SwitchGM20BEmit/test:__pkg__"],
     deps = ["//kits/SwitchGM20BEmit:emit"],
 )
 
-host_library(
+gm20b_library(
     name = "coherency",
     srcs = [
         "//drivers/TegraGM20B:TegraGM20BCoherency.cpp",
@@ -1832,335 +687,39 @@ host_library(
         "//drivers/TegraGM20B:TegraGM20BViews.cpp",
     ],
     hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
         "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BLayoutAsk.h",
-        "//drivers/TegraGM20B:TegraGM20BLayoutFit.h",
-        "//drivers/TegraGM20B:TegraGM20BRecord.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BTiledDecision.h",
-        "//drivers/TegraGM20B:TegraGM20BViewMerge.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
-        "//drivers/TegraGM20B:SwitchGpuSmmu.h",
-        "//drivers/TegraGM20B:SwitchGpuSurfaceComp.h",
         "//kits/SwitchRefusal:SwitchRefusal.h",
     ],
+    driver_hdrs = True,
     deps = [
         ":coherency_kernel",
         ":copy_emit",
     ],
 )
 
-host_test(
-    name = "gm20b_layout_flags_test",
-    srcs = [
-        "gm20b_layout_flags_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BLayoutAsk.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_coherency_test",
-    srcs = [
-        "gm20b_coherency_test.cpp",
-        "gm20b_backing_stubs.cpp",
-        "gm20b_deferred_test.cpp",
-        "gm20b_layout_ask_test.cpp",
-        "gm20b_record_model.h",
-        "gm20b_tiled_model.h",
-        "gm20b_views_test.cpp",
-    ],
-    deps = [
-        ":coherency",
-        ":coherency_kernel",
-    ],
-)
-
-host_test(
-    name = "gm20b_relayout_test",
-    size = "medium",
-    srcs = [
-        "gm20b_ce_model.h",
-        "gm20b_gpu_memory.h",
-        "gm20b_relayout_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-    ],
-    cxx_std = "c++17",
-    deps = [":copy_emit"],
-)
-
-host_test(
-    name = "switch_gpu_job_visibility_test",
-    srcs = [
-        "gm20b_gpu_memory.h",
-        "switch_gpu_job_visibility_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuJobVisibility.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-        "//drivers/TegraGM20B:TegraGM20BVolatileABI.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "gm20b_copy_test",
-    srcs = [
-        "gm20b_ce_model.h",
-        "gm20b_gpu_memory.h",
-        "gm20b_copy_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyPush.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-    ],
-    cxx_std = "c++17",
-    deps = [":copy_emit"],
-)
-
-host_test(
-    name = "gm20b_tlb_test",
-    srcs = [
-        "gm20b_tlb_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BTlb.h",
-    ],
-)
-
-host_shims(
-    name = "wiring_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "mach/mach_types.h",
-    ],
-    stubs = "gm20b_wiring_stubs.h",
-)
-
-host_library(
-    name = "wiring",
-    srcs = ["//drivers/TegraGM20B:TegraGM20BSharedWiring.cpp"],
-    hdrs = [
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BSharedWiring.h",
-    ],
-    deps = [":wiring_kernel"],
-)
-
-host_test(
-    name = "gm20b_wiring_test",
-    srcs = ["gm20b_wiring_test.cpp"],
-    deps = [
-        ":wiring",
-        ":wiring_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_retirement_test",
-    srcs = ["switch_gpu_retirement_test.cpp"],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-host_shims(
-    name = "submit_gate_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_gpu_submit_gate_stubs.h",
-)
-
-host_shims(
-    name = "submit_gate_push_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_gpu_submit_gate_push_stubs.h",
-)
-
-host_test(
-    name = "switch_gpu_submit_gate_push_test",
-    srcs = [
-        "switch_gpu_submit_gate_push_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitGate.h",
-    ],
-    defines = ["KERNEL"],
-    deps = [":submit_gate_push_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_submit_gate_test",
-    srcs = [
-        "switch_gpu_submit_gate_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuGatedMethods.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitGate.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-    deps = [":submit_gate_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_generation_test",
-    srcs = ["switch_gpu_generation_test.cpp"],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-host_shims(
-    name = "timeline_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/cpu_number.h",
-    ],
-    stubs = "switch_gpu_timeline_stubs.h",
-)
-
-host_library(
+gm20b_library(
     name = "timeline",
     srcs = [
         "//drivers/TegraGM20B:SwitchGpuTimeline.cpp",
-        "//drivers/TegraGM20B:SwitchGpuTimelineInternal.h",
         "//drivers/TegraGM20B:SwitchGpuTimelineRefs.cpp",
         "//drivers/TegraGM20B:SwitchGpuTimelineSyncpt.cpp",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-        "//drivers/TegraGM20B:SwitchGpuDependencyTrace.h",
     ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-    ],
+    driver_hdrs = True,
     deps = [
         ":dependency_trace",
         ":timeline_kernel",
     ],
 )
 
-host_test(
-    name = "switch_gpu_timeline_test",
-    srcs = ["switch_gpu_timeline_test.cpp"],
-    deps = [
-        ":timeline",
-        ":timeline_kernel",
-    ],
-)
-
-host_library(
+gm20b_library(
     name = "present_filter",
     srcs = ["//drivers/TegraGM20B:SwitchGpuPresentFilter.cpp"],
-    hdrs = [
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
+    hdrs = ["//drivers/TegraDisplayFlip:TegraScanoutCopy.h"],
+    driver_hdrs = True,
     deps = [":timeline_kernel"],
 )
 
-# The present watch's producer read in the nonstall interrupt's filter: the real timeline's lock-free view, the
-# display's callout once per watch and never after the claim's detach, and the hook order in gpu_present.c and
-# shim/xnu_glue.cpp.
-host_test(
-    name = "switch_gpu_present_filter_test",
-    srcs = [
-        "switch_gpu_present_filter_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:gpu_present.c",
-        "//drivers/TegraGM20B:gpu_promise.c",
-        "//drivers/TegraGM20B:shim/xnu_glue.cpp",
-    ],
-    deps = [
-        ":present_filter",
-        ":timeline",
-        ":timeline_kernel",
-    ],
-)
-
-# The view's publication and reclamation against filter runs on other CPUs, under ThreadSanitizer: the filter and the
-# timeline built into the test, instrumented with it.
-host_test(
-    name = "switch_gpu_present_filter_tsan_test",
-    srcs = [
-        "switch_gpu_dependency_stub.cpp",
-        "switch_gpu_present_filter_test.cpp",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:SwitchGpuDependencyTrace.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentFilter.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.cpp",
-        "//drivers/TegraGM20B:SwitchGpuTimelineInternal.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:SwitchGpuTimelineRefs.cpp",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    data = [
-        "//drivers/TegraGM20B:gpu_present.c",
-        "//drivers/TegraGM20B:gpu_promise.c",
-        "//drivers/TegraGM20B:shim/xnu_glue.cpp",
-    ],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":timeline_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_transfer_test",
-    srcs = ["switch_gpu_transfer_test.cpp"],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-host_shims(
-    name = "bridge_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "kern/thread_call.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_gpu_bridge_stubs.h",
-)
-
-host_library(
+gm20b_library(
     name = "bridge",
     srcs = [
         "//drivers/TegraGM20B:SwitchGpuBridge.cpp",
@@ -2168,511 +727,24 @@ host_library(
         "//drivers/TegraGM20B:SwitchGpuBridgeGate.cpp",
         "//drivers/TegraGM20B:SwitchGpuBridgeRetire.cpp",
     ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:SwitchGpuBridgeProducer.h",
-        "//drivers/TegraGM20B:SwitchGpuBridgeQueue.h",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitTurn.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-    ],
+    hdrs = ["//drivers/TegraHost1x:TegraHost1x.h"],
+    driver_hdrs = True,
+    tsan_copy = True,
     deps = [":bridge_kernel"],
 )
 
-host_test(
-    name = "switch_gpu_bridge_test",
-    srcs = ["switch_gpu_bridge_test.cpp"],
-    deps = [
-        ":bridge",
-        ":bridge_kernel",
-    ],
-)
-
-# The bridge queue under ThreadSanitizer: a submission sleeping for ring room against the queue's other users
-host_library(
-    name = "bridge_tsan",
-    srcs = [
-        "//drivers/TegraGM20B:SwitchGpuBridge.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBridgeProducer.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBridgeGate.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBridgeRetire.cpp",
-    ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:SwitchGpuBridgeProducer.h",
-        "//drivers/TegraGM20B:SwitchGpuBridgeQueue.h",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitTurn.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":bridge_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_bridge_tsan_test",
-    srcs = ["switch_gpu_bridge_test.cpp"],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [
-        ":bridge_kernel",
-        ":bridge_tsan",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_surface_refresh_test",
-    srcs = [
-        "switch_gpu_surface_refresh_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSurfaceRefresh.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_present_tokens_test",
-    srcs = [
-        "switch_gpu_present_tokens_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_present_watch_test",
-    srcs = [
-        "switch_gpu_present_watch_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_present_watch_tsan_test",
-    srcs = [
-        "switch_gpu_present_watch_tsan_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    cxx_std = "c++17",
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "switch_gpu_present_quiet_test",
-    srcs = [
-        "switch_gpu_present_model.h",
-        "switch_gpu_present_quiet_test.cpp",
-        "switch_gpu_quiet_model.h",
-        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuJobFences.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
-        "//drivers/TegraGM20B:SwitchGpuQuiet.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_present_promise_test",
-    srcs = [
-        "switch_gpu_present_model.h",
-        "switch_gpu_present_promise_test.cpp",
-        "switch_gpu_quiet_model.h",
-        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuJobFences.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
-        "//drivers/TegraGM20B:SwitchGpuQuiet.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_present_deadline_test",
-    srcs = [
-        "switch_gpu_present_deadline_test.cpp",
-        "switch_gpu_present_model.h",
-        "switch_gpu_quiet_model.h",
-        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuJobFences.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
-        "//drivers/TegraGM20B:SwitchGpuQuiet.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    cxx_std = "c++17",
-)
-
-host_test(
-    name = "switch_gpu_scanout_snapshot_test",
-    srcs = [
-        "switch_gpu_scanout_snapshot_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuScanoutSnapshot.h",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_native_import_test",
-    srcs = [
-        "gm20b_gpu_memory.h",
-        "switch_gpu_native_import_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBoIndex.h",
-        "//drivers/TegraGM20B:SwitchGpuBindingTable.h",
-        "//drivers/TegraGM20B:SwitchGpuNativeImport.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
-        "//drivers/TegraGM20B:SwitchGpuNativeSurface.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_ordered_test",
-    srcs = [
-        "switch_gpu_ordered_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuOrdered.h",
-    ],
-    cxx_std = "c++20",
-)
-
-host_test(
-    name = "switch_gpu_vm_map_test",
-    srcs = [
-        "switch_gpu_vm_map_test.cpp",
-        "switch_gpu_vm_map_stubs.h",
-        "//drivers/TegraGM20B:SwitchGpuVmMap.h",
-        "//drivers/TegraGM20B:SwitchGpuOrdered.h",
-        "//drivers/TegraGM20B:SwitchGpuMapping.h",
-        "//drivers/TegraGM20B:TegraGM20BTlb.h",
-        "//drivers/TegraGM20B:TegraGM20BComp.h",
-    ],
-    copts = ["-Wno-missing-field-initializers"],
-    cxx_std = "gnu++20",
-)
-
-# MapSparse's PTEs (SwitchGpuVmSparse.h) and the installs it shares with prepared maps
-host_test(
-    name = "switch_gpu_vm_sparse_test",
-    srcs = [
-        "switch_gpu_vm_map_stubs.h",
-        "switch_gpu_vm_sparse_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuMapping.h",
-        "//drivers/TegraGM20B:SwitchGpuOrdered.h",
-        "//drivers/TegraGM20B:SwitchGpuVmMap.h",
-        "//drivers/TegraGM20B:SwitchGpuVmSparse.h",
-        "//drivers/TegraGM20B:TegraGM20BComp.h",
-        "//drivers/TegraGM20B:TegraGM20BTlb.h",
-    ],
-    copts = ["-Wno-missing-field-initializers"],
-    cxx_std = "gnu++20",
-)
-
-host_test(
-    name = "switch_gpu_clock_test",
-    srcs = [
-        "switch_gpu_clock_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuClock.h",
-        "//drivers/TegraGM20B:SwitchGpuClockControl.h",
-    ],
-)
-
-host_test(
-    name = "gm20b_napll_test",
-    srcs = [
-        "gm20b_napll_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BNapll.h",
-        "//drivers/TegraGM20B:TegraGM20BNapllMath.h",
-    ],
-    data = [
-        "//drivers/TegraGM20B:gpu_clock.c",
-        "//drivers/TegraGM20B:gpu_power.c",
-    ],
-    defines = [
-        'GPU_CLOCK_C=\\"$(rootpath //drivers/TegraGM20B:gpu_clock.c)\\"',
-        'GPU_POWER_C=\\"$(rootpath //drivers/TegraGM20B:gpu_power.c)\\"',
-    ],
-)
-
-host_test(
-    name = "switch_gpu_cpu_surface_test",
-    srcs = [
-        "switch_gpu_cpu_surface_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuCpuSurface.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_channel_test",
-    srcs = [
-        "switch_gpu_channel_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuChannelPolicy.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_completion_test",
-    srcs = [
-        "switch_gpu_completion_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuChannelCompletion.h",
-        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
-        "//drivers/TegraGM20B:SwitchGpuBusy.h",
-        "//drivers/TegraGM20B:SwitchGpuChanTable.h",
-    ],
-)
-
-host_library(
-    name = "relayout_cache",
-    srcs = ["//drivers/TegraGM20B:SwitchGpuRelayoutCache.cpp"],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    deps = [":coherency_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_relayout_cache_test",
-    srcs = ["switch_gpu_relayout_cache_test.cpp"],
-    deps = [
-        ":relayout_cache",
-        ":coherency_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_deadline_test",
-    srcs = [
-        "switch_gpu_deadline_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBusy.h",
-        "//drivers/TegraGM20B:SwitchGpuIdleCount.h",
-        "//drivers/TegraGM20B:SwitchGpuIdleDeadline.h",
-        "//drivers/TegraGM20B:SwitchGpuJobFences.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_pool_allocation_test",
-    srcs = [
-        "switch_gpu_pool_allocation_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPoolAllocation.h",
-        "//drivers/TegraGM20B:TegraGM20BPoolPolicy.h",
-    ],
-)
-
-host_shims(
-    name = "cached_zero_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-    ],
-    stubs = "switch_gpu_cached_zero_stubs.h",
-)
-
-host_library(
+gm20b_library(
     name = "cached_zero",
     srcs = ["//drivers/TegraGM20B:SwitchGpuCachedZero.cpp"],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuCachedZero.h",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
+    hdrs = ["//kits/SwitchDMA:SwitchDcache.h"],
+    driver_hdrs = True,
     deps = [
         ":cached_zero_kernel",
         ":copy_emit",
     ],
 )
 
-host_test(
-    name = "switch_gpu_cached_zero_test",
-    srcs = [
-        "switch_gpu_cached_zero_test.cpp",
-        "gm20b_ce_model.h",
-        "gm20b_gpu_memory.h",
-    ],
-    deps = [
-        ":cached_zero",
-        ":cached_zero_kernel",
-    ],
-)
-
-host_shims(
-    name = "relayout_control_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "kern/task.h",
-        "kern/thread.h",
-        "mach/mach_types.h",
-    ],
-    stubs = "switch_gpu_relayout_control_stubs.h",
-)
-
-host_test(
-    name = "switch_gpu_relayout_control_test",
-    srcs = [
-        "switch_gpu_relayout_control_test.cpp",
-        "switch_gpu_copy_stubs.h",
-        "gm20b_ce_model.h",
-        "gm20b_gpu_memory.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:SwitchGpuPin.h",
-        "//drivers/TegraGM20B:SwitchGpuSpares.h",
-        "//drivers/TegraGM20B:SwitchGpuCachedBuffer.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuCachedZero.h",
-        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-        "//kits/SwitchScratch:SwitchScratch.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraGM20B:TegraGM20BRelayout.cpp"],
-    deps = [
-        ":copy_emit",
-        ":relayout_control_kernel",
-    ],
-)
-
-# Relayout moves on threads under ThreadSanitizer: a move waits for the GPU in its own push slot, without the lock
-host_test(
-    name = "switch_gpu_relayout_control_tsan_test",
-    srcs = [
-        "switch_gpu_relayout_control_test.cpp",
-        "switch_gpu_copy_stubs.h",
-        "gm20b_ce_model.h",
-        "gm20b_gpu_memory.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:SwitchGpuPin.h",
-        "//drivers/TegraGM20B:SwitchGpuSpares.h",
-        "//drivers/TegraGM20B:SwitchGpuCachedBuffer.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuCachedZero.h",
-        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-        "//kits/SwitchScratch:SwitchScratch.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraGM20B:TegraGM20BRelayout.cpp"],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [
-        ":copy_emit_tsan",
-        ":relayout_control_kernel",
-    ],
-)
-
-host_shims(
-    name = "pin_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOMemoryDescriptor.h",
-    ],
-    stubs = "switch_gpu_pin_stubs.h",
-)
-
-host_library(
-    name = "pin",
-    srcs = ["//drivers/TegraGM20B:SwitchGpuPin.cpp"],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuPin.h",
-        "//drivers/TegraGM20B:SwitchGpuSpares.h",
-        "//drivers/TegraGM20B:SwitchGpuCachedBuffer.h",
-        "//drivers/TegraGM20B:SwitchGpuCachedZero.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    deps = [":pin_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_pin_test",
-    srcs = ["switch_gpu_pin_test.cpp"],
-    deps = [
-        ":pin",
-        ":pin_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_event_pending_test",
-    srcs = [
-        "switch_gpu_event_pending_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuEventPending.h",
-    ],
-)
-
-host_shims(
-    name = "event_client_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-    ],
-    stubs = "switch_gpu_event_client_stubs.h",
-)
-
-host_library(
+gm20b_library(
     name = "switch_gpu_event_client",
     srcs = [
         "//drivers/TegraGM20B:SwitchGpuEventClient.cpp",
@@ -2680,48 +752,11 @@ host_library(
         "//drivers/TegraGM20B:SwitchGpuEventChannel.cpp",
         "//drivers/TegraGM20B:SwitchGpuEventJob.cpp",
     ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuEventClient.h",
-        "//drivers/TegraGM20B:SwitchGpuEventChannel.h",
-        "//drivers/TegraGM20B:SwitchGpuEventWord.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuWordWait.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-    ],
+    driver_hdrs = True,
     deps = [":event_client_kernel"],
 )
 
-host_test(
-    name = "switch_gpu_event_client_test",
-    srcs = ["switch_gpu_event_client_test.cpp"],
-    deps = [
-        ":switch_gpu_event_client",
-        ":event_client_kernel",
-    ],
-)
-
-host_shims(
-    name = "event_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-        "libkern/c++/OSObject.h",
-    ],
-    stubs = "switch_gpu_event_stubs.h",
-    visibility = [
-        "//drivers/TegraVIC/test:__pkg__",
-        "//drivers/TegraNVDEC/test:__pkg__",
-    ],
-)
-
-host_library(
+gm20b_library(
     name = "switch_gpu_event",
     srcs = [
         "//drivers/TegraGM20B:SwitchGpuSharedEvent.cpp",
@@ -2730,18 +765,7 @@ host_library(
         "//drivers/TegraGM20B:SwitchGpuEventDisposal.cpp",
         "//drivers/TegraGM20B:SwitchGpuEventWord.cpp",
     ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuEventInternal.h",
-        "//drivers/TegraGM20B:SwitchGpuEventStats.h",
-        "//drivers/TegraGM20B:SwitchGpuEventWord.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEventNative.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuWordWait.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-    ],
+    driver_hdrs = True,
     visibility = [
         "//drivers/TegraVIC/test:__pkg__",
         "//drivers/TegraNVDEC/test:__pkg__",
@@ -2749,65 +773,7 @@ host_library(
     deps = [":event_kernel"],
 )
 
-host_test(
-    name = "switch_gpu_event_test",
-    srcs = [
-        "switch_gpu_event_test.cpp",
-        "switch_gpu_event_fixture.h",
-    ],
-    deps = [
-        ":switch_gpu_event",
-        ":event_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_event_word_test",
-    srcs = [
-        "switch_gpu_event_word_test.cpp",
-        "switch_gpu_event_fixture.h",
-    ],
-    deps = [
-        ":switch_gpu_event",
-        ":event_kernel",
-    ],
-)
-
-# A producer that failed or whose client died ends the waits on it: the waiting job is admitted, its outcome kept
-host_test(
-    name = "switch_gpu_event_ended_test",
-    srcs = [
-        "switch_gpu_event_ended_test.cpp",
-        "switch_gpu_event_fixture.h",
-    ],
-    deps = [
-        ":switch_gpu_event",
-        ":event_kernel",
-    ],
-)
-
-exports_files(
-    [
-        "gm20b_ce_model.h",
-        "gm20b_gpu_memory.h",
-    ],
-    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
-)
-
-exports_files(
-    ["switch_gpu_backing_fixture.h"],
-    visibility = ["//drivers/TegraNVENC/test:__pkg__"],
-)
-
-exports_files(
-    ["switch_gpu_event_fixture.h"],
-    visibility = [
-        "//drivers/TegraVIC/test:__pkg__",
-        "//drivers/TegraNVDEC/test:__pkg__",
-    ],
-)
-
-host_library(
+gm20b_library(
     name = "event_wait",
     srcs = [
         "//drivers/TegraGM20B:nouveau/nvkm/core/event.c",
@@ -2829,19 +795,1164 @@ host_library(
     includes = ["event_wait_include"],
 )
 
-host_test(
-    name = "nvkm_event_wait_test",
-    srcs = ["nvkm_event_wait_test.cpp"],
-    deps = [":event_wait"],
+gm20b_library(
+    name = "copy_mappings",
+    srcs = [
+        "//drivers/TegraGM20B:SwitchGpuCopyMappings.cpp",
+        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.cpp",
+    ],
+    driver_hdrs = True,
+    tsan_copy = True,
+    deps = [":copy_kernel"],
 )
 
-host_test(
-    name = "switch_gpu_nonstall_test",
+gm20b_library(
+    name = "ready",
     srcs = [
-        "switch_gpu_nonstall_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuNonstall.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
+        "//drivers/TegraGM20B:SwitchGpuReady.cpp",
+        "//drivers/TegraGM20B:SwitchGpuResourceClient.cpp",
     ],
+    driver_hdrs = True,
+    deps = [":ready_kernel"],
+)
+
+gm20b_library(
+    name = "compiler_broker",
+    srcs = [
+        "//drivers/TegraGM20B:SwitchGpuShaderCompiler.cpp",
+        "//drivers/TegraGM20B:SwitchGpuShaderCompilerQueue.cpp",
+    ],
+    hdrs = ["//kits/SwitchBootArgs:SwitchBootArgs.h"],
+    defines = ["DEVELOPMENT=1"],
+    driver_hdrs = True,
+    deps = [":async_rights_kernel"],
+)
+
+gm20b_library(
+    name = "deadline_lines_unit",
+    srcs = [
+        "gm20b_deadline_lines_unit.c",
+        ":deadline_lines_source",
+    ],
+    hdrs = ["gm20b_sched_stubs.h"],
+    c_std = "gnu11",
+    defines = DEV_STATS_DEFINES,
+    driver_hdrs = True,
+    tsan_copy = True,
+)
+
+gm20b_library(
+    name = "sched_unit",
+    srcs = [
+        "gm20b_sched_unit.c",
+        ":sched_source",
+    ],
+    hdrs = SCHED_UNIT_HDRS,
+    c_std = "gnu11",
+    copts = ["-Wno-unused-function"],
+    defines = DEV_STATS_DEFINES,
+)
+
+gm20b_library(
+    name = "deadline_unit",
+    srcs = [
+        "gm20b_deadline_unit.c",
+        ":deadline_source",
+        ":deadline_stats_source",
+    ],
+    hdrs = SCHED_UNIT_HDRS + [
+        "//drivers/TegraGM20B:SwitchGpuKeptWindow.h",
+        "//drivers/TegraGM20B:deadline_stats.h",
+    ],
+    c_std = "gnu11",
+    copts = ["-Wno-unused-function"],
+    defines = DEV_STATS_DEFINES,
+    tsan_copy = True,
+    tsan_deps = [":deadline_lines_unit_tsan"],
+    deps = [":deadline_lines_unit"],
+)
+
+gm20b_library(
+    name = "hold_unit",
+    srcs = [
+        "gm20b_hold_unit.c",
+        ":hold_source",
+        ":hold_stats_source",
+    ],
+    hdrs = SCHED_UNIT_HDRS + [
+        "gm20b_hold_stubs.h",
+        "//drivers/TegraGM20B:SwitchGpuChanTable.h",
+        "//drivers/TegraGM20B:SwitchGpuPreemptLanding.h",
+        "//drivers/TegraGM20B:deadline_stats.h",
+    ],
+    c_std = "gnu11",
+    copts = ["-Wno-unused-function"],
+    defines = DEV_STATS_DEFINES,
+    tsan_copy = True,
+    tsan_deps = [":deadline_lines_unit_tsan"],
+    deps = [":deadline_lines_unit"],
+)
+
+gm20b_library(
+    name = "pack_image",
+    srcs = [
+        "//drivers/TegraGM20B:SwitchGpuPackImage.cpp",
+        "//drivers/TegraGM20B:SwitchGpuPackTransfer.cpp",
+    ],
+    hdrs = [
+        "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchTime:SwitchTime.h",
+    ],
+    copts = [
+        "-DSWITCH_GPU_PACK_IMAGE_HOST_TEST=1",
+        "-DDEVELOPMENT=1",
+    ],
+    driver_hdrs = True,
+    deps = [":pack_image_kernel"],
+)
+
+gm20b_library(
+    name = "vm_compress_emit",
+    srcs = ["//drivers/TegraGM20B:SwitchGpuVmCompressEmit.c"],
+    copts = [
+        "-Ikits/SwitchGM20BEmit",
+        "-Ithird_party/mesa/src/nouveau/headers",
+    ],
+    driver_hdrs = True,
+    deps = [
+        "//kits/SwitchGM20B:classes",
+        "//kits/SwitchGM20BEmit:emit",
+    ],
+)
+
+gm20b_library(
+    name = "instmem_batch_unit",
+    srcs = [
+        "gm20b_instmem_batch_unit.c",
+        ":instmem_batch_source",
+    ],
+    hdrs = [
+        "gm20b_instmem_batch_stubs.h",
+        "//drivers/TegraGM20B:nouveau/include/nvkm/subdev/instmem.h",
+    ],
+    c_std = "gnu11",
+    deps = [":instmem_batch_kernel"],
+)
+
+gm20b_test_group(
+    driver_hdrs = True,
+    names = [
+        "gm20b_comp_test",
+        "gm20b_compositor_round_test",
+        "gm20b_job_record_test",
+        "gm20b_layout_flags_test",
+        "gm20b_load_test",
+        "gm20b_ramfc_order_test",
+        "gm20b_tlb_test",
+        "gm20b_zcull_test",
+        "switch_gpu_bindings_test",
+        "switch_gpu_channel_epoch_test",
+        "switch_gpu_channel_test",
+        "switch_gpu_clock_test",
+        "switch_gpu_completion_test",
+        "switch_gpu_connection_quota_test",
+        "switch_gpu_cpu_surface_test",
+        "switch_gpu_deadline_test",
+        "switch_gpu_event_pending_test",
+        "switch_gpu_fence_record_test",
+        "switch_gpu_fence_waiter_test",
+        "switch_gpu_mapping_test",
+        "switch_gpu_memory_tags_test",
+        "switch_gpu_pool_allocation_test",
+        "switch_gpu_present_tokens_test",
+        "switch_gpu_present_watch_test",
+        "switch_gpu_push_scan_queue_test",
+        "switch_gpu_scanout_snapshot_test",
+        "switch_gpu_spare_books_test",
+        "switch_gpu_spares_test",
+        "switch_gpu_surface_comp_test",
+        "switch_gpu_surface_pages_test",
+        "switch_gpu_surface_refresh_test",
+    ],
+)
+
+gm20b_test_group(
+    driver_hdrs = True,
+    names = [
+        "switch_gpu_busy_test",
+        "switch_gpu_chan_table_test",
+        "switch_gpu_wake_word_test",
+    ],
+    tsan_copy = True,
+)
+
+gm20b_test_group(
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    names = [
+        "gm20b_acquire_test",
+        "gm20b_bind_history_test",
+        "gm20b_cost_hist_test",
+        "gm20b_eng_reset_order_test",
+        "gm20b_hang_detail_test",
+        "gm20b_pool_policy_test",
+        "gm20b_preempt_landing_test",
+        "gm20b_prefault_test",
+        "gm20b_recover_test",
+        "gm20b_sched_test",
+        "gm20b_span_notes_test",
+        "gm20b_target_peaks_test",
+        "gm20b_tiled_cache_test",
+        "gm20b_view_merge_test",
+        "switch_gpu_bo_index_test",
+        "switch_gpu_fence_page_test",
+        "switch_gpu_job_fences_test",
+        "switch_gpu_job_timing_test",
+        "switch_gpu_owner_memory_test",
+        "switch_gpu_power_policy_test",
+        "switch_gpu_prof_cost_test",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_parked_test",
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    tsan_copy = True,
+)
+
+gm20b_test_group(
+    backing = True,
+    names = [
+        "switch_gpu_admission_test",
+        "switch_gpu_backing_test",
+        "switch_gpu_generation_test",
+        "switch_gpu_transaction_test",
+        "switch_gpu_write_ranges_test",
+    ],
+)
+
+gm20b_test_group(
+    backing = True,
+    driver_hdrs = True,
+    names = [
+        "switch_gpu_backing_failure_test",
+        "switch_gpu_backing_memory_test",
+        "switch_gpu_backing_order_test",
+        "switch_gpu_claims_test",
+        "switch_gpu_cpu_complete_test",
+    ],
+)
+
+gm20b_test_group(
+    coherency = True,
+    names = [
+        "switch_gpu_retirement_test",
+        "switch_gpu_transfer_test",
+    ],
+    deps = [":backing"],
+)
+
+gm20b_test_group(
+    driver_hdrs = True,
+    extra_srcs = [
+        "switch_gpu_client_fixture.h",
+        "gm20b_gpu_memory.h",
+    ],
+    names = [
+        "switch_gpu_client_retirement_test",
+        "switch_gpu_client_sparse_test",
+    ],
+    deps = [":client_retirement_kernel"],
+)
+
+gm20b_test(
+    name = "switch_gpu_submit_publication_test",
+    driver_hdrs = True,
+    extra_srcs = [
+        "switch_gpu_client_fixture.h",
+        "gm20b_gpu_memory.h",
+    ],
+    tsan = True,
+    deps = [":client_retirement_kernel"],
+)
+
+gm20b_test_group(
+    copts = ["-Wno-unused-parameter"],
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    extra_srcs = ["//kits/SwitchGM20BEmit:SwitchGM20BMacroSlots.h"],
+    names = [
+        "gm20b_push_scan_test",
+        "gm20b_push_scan_deferred_test",
+    ],
+    deps = ["//kits/SwitchGM20BEmit:macros_h"],
+)
+
+gm20b_test_group(
+    cxx_std = "c++17",
+    extra_srcs = [
+        "switch_gpu_interrupts_off_stubs.h",
+        "switch_gpu_promise_giveup_fixture.h",
+        "switch_gpu_promise_giveup_stubs.h",
+        ":promise_giveup_source",
+        ":promise_park_source",
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraGM20B:SwitchGpuJobFences.h",
+        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
+        "//drivers/TegraGM20B:SwitchGpuPromiseGiveUp.h",
+        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
+        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
+    ],
+    names = [
+        "switch_gpu_promise_giveup_test",
+        "switch_gpu_promise_giveup_call_test",
+        "switch_gpu_promise_giveup_power_test",
+    ],
+)
+
+gm20b_test_group(
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    extra_srcs = [
+        "switch_gpu_present_model.h",
+        "switch_gpu_quiet_model.h",
+    ],
+    names = [
+        "switch_gpu_present_quiet_test",
+        "switch_gpu_present_promise_test",
+        "switch_gpu_present_deadline_test",
+    ],
+)
+
+gm20b_test_group(
+    copts = ["-Wno-missing-field-initializers"],
+    cxx_std = "gnu++20",
+    driver_hdrs = True,
+    extra_srcs = ["switch_gpu_vm_map_stubs.h"],
+    names = [
+        "switch_gpu_vm_map_test",
+        "switch_gpu_vm_sparse_test",
+    ],
+)
+
+gm20b_test_group(
+    extra_srcs = ["switch_gpu_event_fixture.h"],
+    names = [
+        "switch_gpu_event_test",
+        "switch_gpu_event_word_test",
+        "switch_gpu_event_ended_test",
+    ],
+    deps = [
+        ":event_kernel",
+        ":switch_gpu_event",
+    ],
+)
+
+gm20b_test_group(
+    copts = ["-Idrivers/TegraGM20B"],
+    defines = ["DEVELOPMENT=1"],
+    extra_srcs = ["switch_gpu_compiler_fixture.h"],
+    names = [
+        "switch_gpu_compiler_rights_test",
+        "switch_gpu_compiler_turnstile_test",
+    ],
+    deps = [
+        ":async_rights_kernel",
+        ":compiler_broker",
+    ],
+)
+
+[gm20b_test(
+    name = name,
+    copts = ["-DSWITCH_GPU_PACK_IMAGE_HOST_TEST=1"],
+    data = data,
+    extra_srcs = [
+        "gm20b_pack_image_model.h",
+        "//drivers/TegraGM20BMetal:pack.h",
+    ],
+    deps = [
+        ":pack_image",
+        ":pack_image_kernel",
+    ],
+) for name, data in [
+    (
+        "gm20b_pack_image_boot_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20B.cpp",
+            "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+            "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+        ],
+    ),
+    (
+        "gm20b_pack_image_stream_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
+            "//drivers/TegraGM20B:gpu_acquire.c",
+            "//drivers/TegraGM20B:gpu_exec.c",
+        ],
+    ),
+    (
+        "gm20b_pack_image_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
+            "//drivers/TegraGM20BMetal/test:pack_v34_fixture",
+            "//kernel/switch:shutdown/shutdown.c",
+            "//kernel/xnu-10063.141.1/iokit:Kernel/IOPMrootDomain.cpp",
+            "//kernel/xnu-12377.121.6/iokit:Kernel/IOPMrootDomain.cpp",
+        ],
+    ),
+]]
+
+[gm20b_test(
+    name = name,
+    deps = deps,
+) for name, deps in [
+    (
+        "gm20b_copy_emit_test",
+        [":copy_emit"],
+    ),
+    (
+        "gm20b_instmem_batch_test",
+        [
+            ":instmem_batch_kernel",
+            ":instmem_batch_unit",
+        ],
+    ),
+    (
+        "gm20b_wiring_test",
+        [
+            ":wiring",
+            ":wiring_kernel",
+        ],
+    ),
+    (
+        "nvkm_event_wait_test",
+        [":event_wait"],
+    ),
+    (
+        "switch_gpu_event_client_test",
+        [
+            ":event_client_kernel",
+            ":switch_gpu_event_client",
+        ],
+    ),
+    (
+        "switch_gpu_gpfifo_kick_test",
+        [
+            ":switch_gpu_gpfifo",
+            ":switch_gpu_gpfifo_kick",
+        ],
+    ),
+    (
+        "switch_gpu_gpfifo_test",
+        [":switch_gpu_gpfifo"],
+    ),
+    (
+        "switch_gpu_pin_test",
+        [
+            ":pin",
+            ":pin_kernel",
+        ],
+    ),
+    (
+        "switch_gpu_recovery_test",
+        [
+            ":recovery_kernel",
+            ":switch_gpu_recovery",
+        ],
+    ),
+    (
+        "switch_gpu_surface_client_test",
+        [
+            ":surface_client",
+            ":surface_kernel",
+        ],
+    ),
+    (
+        "switch_gpu_timeline_test",
+        [
+            ":timeline",
+            ":timeline_kernel",
+        ],
+    ),
+]]
+
+[gm20b_test(
+    name = name,
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    extra_srcs = extra_srcs,
+) for name, extra_srcs in [
+    (
+        "gm20b_bystander_test",
+        ["gm20b_bystander_model.h"],
+    ),
+    (
+        "gm20b_kernel_hang_model_test",
+        ["gm20b_kernel_hang_model.h"],
+    ),
+    (
+        "gm20b_owed_preempt_test",
+        [
+            "switch_gpu_interrupts_off_stubs.h",
+            ":owed_preempt_source",
+        ],
+    ),
+    (
+        "gm20b_rail_test",
+        ["gm20b_gate_cpus.h"],
+    ),
+    (
+        "switch_gpu_job_visibility_test",
+        ["gm20b_gpu_memory.h"],
+    ),
+    (
+        "switch_gpu_promise_guard_test",
+        [
+            "switch_gpu_interrupts_off_stubs.h",
+            ":promise_raise_source",
+        ],
+    ),
+    (
+        "switch_gpu_quiet_test",
+        ["switch_gpu_quiet_model.h"],
+    ),
+    (
+        "switch_gpu_recovery_phase_test",
+        [
+            "switch_gpu_recovery_phase_fixture.h",
+            ":switch_gpu_recovery_phase_source",
+        ],
+    ),
+    (
+        "switch_gpu_writer_promise_test",
+        [
+            "switch_gpu_fence_model.h",
+            "switch_gpu_interrupts_off_stubs.h",
+            ":promise_raise_source",
+        ],
+    ),
+]]
+
+[gm20b_test(
+    name = name,
+    driver_hdrs = True,
+    extra_srcs = extra_srcs,
+) for name, extra_srcs in [
+    (
+        "gm20b_pmc_enable_test",
+        ["switch_gpu_interrupts_off_stubs.h"],
+    ),
+    (
+        "switch_gpu_mem_smmu_test",
+        [":switch_gpu_mem_smmu_source"],
+    ),
+    (
+        "switch_gpu_native_import_test",
+        [
+            "gm20b_gpu_memory.h",
+            "//kits/SwitchRefusal:SwitchRefusal.h",
+        ],
+    ),
+    (
+        "switch_gpu_smmu_test",
+        ["//drivers/TegraSMMU:TegraSMMU.h"],
+    ),
+]]
+
+[gm20b_test(
+    name = name,
+    driver_hdrs = True,
+    extra_srcs = [fixture],
+    deps = [kernel],
+) for name, fixture, kernel in [
+    ("gm20b_zcull_context_test", "gm20b_zcull_context_fixture.h", ":zcull_context_kernel"),
+    ("switch_gpu_gr_fault_test", "switch_gpu_gr_fault_fixture.h", ":gr_fault_kernel"),
+]]
+
+[gm20b_test(
+    name = name,
+    defines = ["KERNEL"],
+    driver_hdrs = True,
+    deps = [kernel],
+) for name, kernel in [
+    ("gm20b_inheritor_sleep_test", ":inheritor_sleep_kernel"),
+    ("switch_gpu_submit_gate_push_test", ":submit_gate_push_kernel"),
+]]
+
+[gm20b_test(
+    name = name,
+    data = data,
+    driver_hdrs = True,
+) for name, data in [
+    (
+        "gm20b_clkgate_test",
+        [
+            "//drivers/TegraGM20B:clkgate.c",
+            "//drivers/TegraGM20B:gpu_bringup.c",
+            "//drivers/TegraGM20B:gpu_power.c",
+            "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/base.c",
+            "//drivers/TegraGM20B:nvidia/gm20b_gating_reglist.c",
+        ],
+    ),
+    (
+        "gm20b_job_abi_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20BABI.h",
+            "//drivers/TegraGM20B:TegraGM20BJobABI.h",
+        ],
+    ),
+    (
+        "gm20b_napll_test",
+        [
+            "//drivers/TegraGM20B:gpu_clock.c",
+            "//drivers/TegraGM20B:gpu_power.c",
+        ],
+    ),
+    (
+        "gm20b_tex_trap_test",
+        [
+            "//drivers/TegraGM20B:gpu_chan.c",
+            "//drivers/TegraGM20B:gpu_fault.c",
+            "//drivers/TegraGM20B:gpu_hang.c",
+            "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c",
+            "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gk20a.c",
+            "//drivers/TegraGM20B:recover.c",
+            "//drivers/TegraGM20B:recover_engine.c",
+        ],
+    ),
+    (
+        "switch_gpu_refusal_sites_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20BUserClientJob.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
+        ],
+    ),
+    (
+        "switch_gpu_use_cache_test",
+        [
+            "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
+            "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientJob.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientPark.cpp",
+        ],
+    ),
+    (
+        "switch_gpu_zbc_test",
+        ["//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c"],
+    ),
+]]
+
+[gm20b_test(
+    name = name,
+    cxx_std = "c++17",
+    data = data,
+    driver_hdrs = True,
+) for name, data in [
+    (
+        "gm20b_nvn_golden_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20B.cpp",
+            "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c",
+        ],
+    ),
+    (
+        "switch_gpu_bo_limits_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
+            "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
+        ],
+    ),
+]]
+
+gm20b_test(
+    name = "switch_wc_atomic_source_test",
+    cxx_std = "c++17",
+    data = [
+        "//:lint_files",
+        "//drivers/SwitchUSB:firmware.S",
+        "//drivers/SwitchWLAN:firmware.S",
+        "//drivers/TegraBPMP:all_files",
+        "//drivers/TegraDFLL:all_files",
+        "//drivers/TegraGM20B:all_files",
+        "//drivers/TegraNVDEC:all_files",
+        "//drivers/TegraNVENC:all_files",
+        "//drivers/TegraNVJPG:all_files",
+        "//drivers/TegraVIC:firmware.S",
+    ],
+    extra_srcs = [
+        "switch_gpu_fence_model.h",
+        "switch_wc_atomic_scan.h",
+    ],
+)
+
+gm20b_test(
+    name = "switch_promise_giveup_site_test",
+    cxx_std = "c++17",
+    data = ["//:lint_files"],
+)
+
+py_test(
+    name = "gm20b_promise_pass_object_test",
+    srcs = ["gm20b_promise_pass_object_test.py"],
+    data = [
+        "//drivers/TegraGM20B",
+        "@llvm//:bin/llvm-objdump",
+    ],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+gm20b_test(
+    name = "gm20b_gr_init_test",
+    data = [
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gk20a.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gm20b.c",
+    ],
+)
+
+gm20b_test(
+    name = "gm20b_gr_preempt_test",
+    data = [
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.h",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgm20b.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gf100.c",
+    ],
+    driver_hdrs = True,
+    extra_srcs = ["gm20b_zcull_context_fixture.h"],
+    deps = [":zcull_context_kernel"],
+)
+
+gm20b_test(
+    name = "gm20b_regdump_test",
+    cxx_std = "c++17",
+    data = ["regs_gm20b.txt"],
+    defines = ['REGS_TXT=\\"$(rootpath regs_gm20b.txt)\\"'],
+    driver_hdrs = True,
+)
+
+gm20b_test(
+    name = "gm20b_rail_sequence_test",
+    extra_srcs = [
+        "//drivers/TegraGM20B:shim/include/nvxnu.h",
+        "//drivers/TegraI2C:TegraI2C.h",
+        "//kits/SwitchLinux:SwitchLinux.h",
+        "//kits/SwitchLinux:SwitchLinuxLock.h",
+    ],
+    deps = [
+        ":rail_sequence",
+        ":rail_sequence_kernel",
+    ],
+)
+
+gm20b_test(
+    name = "gm20b_sleep_test",
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    extra_srcs = ["gm20b_gate_cpus.h"],
+    tsan_copy = True,
+)
+
+gm20b_test(
+    name = "gm20b_sync_test",
+    tsan_copy = True,
+    tsan_deps = [":sync_unit_tsan"],
+    deps = [":sync_unit"],
+)
+
+gm20b_test(
+    name = "gm20b_source_test",
+    data = [
+        "//drivers/TegraGM20BMetal:amplification.cpp",
+        "//drivers/TegraGM20BMetal:vertex_streams.cpp",
+        "//drivers/TegraGM20BMetal:command_buffer.cpp",
+        "//drivers/TegraGM20BMetal:device_channel.cpp",
+        "//drivers/TegraGM20BMetal:gpu.cpp",
+        "//drivers/TegraGM20BMetal:gm20b_gpu_internal.h",
+        "//drivers/TegraGM20BMetal:tessellation.cpp",
+        "//drivers/TegraGM20BMetal:multisample.h",
+        "//drivers/TegraGM20BMetal:pack.cpp",
+        "//drivers/TegraGM20B:TegraGM20BCopy.cpp",
+        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
+        "//drivers/TegraGM20B:SwitchGpuLiveDir.h",
+        "//drivers/TegraGM20B:SwitchGpuCachedBuffer.cpp",
+        "//drivers/TegraGM20B:SwitchGpuCachedZero.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBacking.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBridge.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBridgeGate.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBridgeRetire.cpp",
+        "//drivers/TegraGM20B:SwitchGpuTimelineSyncpt.cpp",
+        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
+        "//drivers/TegraGM20B:TegraGM20B.cpp",
+        "//drivers/TegraGM20B:TegraGM20BAccelerator.cpp",
+        "//drivers/TegraGM20B:TegraGM20BDeviceClient.cpp",
+        "//drivers/TegraHost1x:TegraHost1x.cpp",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
+        "//drivers/TegraGM20B:TegraGM20BReadback.cpp",
+        "//drivers/TegraGM20B:TegraGM20BRelayout.cpp",
+        "//drivers/TegraGM20B:TegraGM20BSurfaceClient.cpp",
+        "//drivers/TegraGM20B:TegraGM20BViews.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPark.cpp",
+        "//drivers/TegraGM20B:SwitchGpuParkedPool.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
+        "//kernel/switch:iokit/park_mapping.cpp",
+        "//kernel/switch:iokit/fresh_memory.cpp",
+        "//kernel/switch:vm/park_vm.c",
+        "//drivers/TegraGM20B:TegraGM20BPushScan.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientInternal.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPool.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientSubmit.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientJob.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPromise.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
+        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
+        "//drivers/TegraGM20B:SwitchGpuClientBinds.h",
+        "//drivers/TegraGM20B:SwitchGpuUserCpuComplete.h",
+        "//drivers/TegraGM20B:SwitchGpuGatedMethods.h",
+        "//drivers/TegraGM20B:SwitchGpuNativeImport.h",
+        "//drivers/TegraGM20B:SwitchGpuPathStats.cpp",
+        "//drivers/TegraGM20B:gpu_sources",
+        "//drivers/TegraGM20B:SwitchGpuVmMap.h",
+        "//drivers/TegraGM20B:SwitchGpuChannelCompletion.h",
+        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
+        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
+        "//drivers/TegraGM20B:SwitchGpuClockControl.h",
+        "//drivers/TegraGM20B:recover.c",
+        "//drivers/TegraGM20B:recover_engine.c",
+        "//drivers/TegraGM20B:recover_held.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/chan.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/gk104.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/runl.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/ctxgf100.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/engine/gr/gm20b.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/subdev/instmem/base.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/subdev/instmem/gk20a.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/subdev/ltc/base.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/base.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/subdev/mmu/vmmgf100.c",
+        "//drivers/TegraGM20B:nouveau/nvkm/subdev/privring/gk20a.c",
+        "//drivers/TegraGM20B:sched.c",
+        "//drivers/TegraGM20B:shim/include/nvif/os.h",
+        "//drivers/TegraGM20B:shim/include/nvxnu.h",
+        "//drivers/TegraGM20B:shim/linux.c",
+        "//drivers/TegraGM20B:shim/xnu_glue.cpp",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_probe_gate_test",
+    data = [
+        "//apps/hwtest:SwitchHWTest.entitlements",
+        "//apps/hwtest:SwitchHWTest27.entitlements",
+        "//drivers/TegraGM20B:TegraGM20BPathsABI.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
+        "//drivers/TegraGM20BMetal:TegraGM20BMetalProbe.mm",
+    ],
+)
+
+gm20b_test(
+    name = "gm20b_import_lock_source_test",
+    data = [
+        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
+    ],
+)
+
+gm20b_test(
+    name = "gm20b_quiet_source_test",
+    data = [
+        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
+        "//drivers/TegraGM20B:SwitchGpuClientBinds.h",
+        "//drivers/TegraGM20B:SwitchGpuIdleDeadline.h",
+        "//drivers/TegraGM20B:TegraGM20BCopy.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientWake.cpp",
+        "//drivers/TegraGM20B:SwitchGpuScanoutSnapshot.h",
+        "//drivers/TegraGM20B:SwitchGpuAdmission.cpp",
+        "//drivers/TegraGM20B:SwitchGpuCpuAccess.cpp",
+        "//drivers/TegraGM20B:SwitchGpuCpuLease.cpp",
+        "//drivers/TegraGM20B:SwitchGpuOwnership.cpp",
+        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
+        "//drivers/TegraGM20B:TegraGM20BRecover.h",
+        "//drivers/TegraGM20B:gpu_sources",
+        "//drivers/TegraGM20B:shim/xnu_glue.cpp",
+        "//drivers/TegraHost1x:SwitchHost1xDependencies.h",
+        "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
+        "//drivers/TegraVIC:SwitchVICJobs.cpp",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_submit_cost_test",
+    coherency = True,
+    driver_hdrs = True,
+    extra_srcs = ["switch_gpu_submit_stubs.h"],
+    deps = [
+        ":backing",
+        ":timeline_on_backing",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_path_stats_test",
+    defines = DEV_STATS_DEFINES,
+    deps = [
+        ":path_stats",
+        ":path_stats_kernel",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_submit_race_test",
+    coherency = True,
+    defines = DEV_STATS_DEFINES,
+    extra_srcs = BACKING_TSAN_TIMELINE_SRCS + [
+        "//drivers/TegraGM20B:SwitchGpuCompositorRound.h",
+        "//drivers/TegraGM20B:SwitchGpuPathStats.cpp",
+        "//drivers/TegraGM20B:SwitchGpuPreemptLanding.h",
+        "//drivers/TegraGM20B:SwitchGpuSpanNotes.h",
+        "//drivers/TegraGM20B:TegraGM20BSched.h",
+        "//drivers/TegraGM20B:SwitchGpuBusy.h",
+        "//drivers/TegraGM20B:deadline_stats.h",
+        "//kits/SwitchSysctl:SwitchSysctl.h",
+    ],
+    tsan = True,
+    deps = [":path_stats_kernel"],
+)
+
+gm20b_test(
+    name = "switch_gpu_kick_race_test",
+    coherency = True,
+    extra_srcs = BACKING_TSAN_TIMELINE_SRCS + [
+        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
+        "//drivers/TegraGM20B:SwitchGpuScanoutSnapshot.h",
+    ],
+    tsan = True,
+)
+
+gm20b_test(
+    name = "gm20b_mem_source_test",
+    data = [
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
+        "//drivers/TegraGM20B:gpu_exec.c",
+        "//drivers/TegraGM20B:SwitchGpuCachedBuffer.cpp",
+        "//drivers/TegraGM20B:SwitchGpuClientRetirement.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientChannel.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientDispatch.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPool.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
+        "//drivers/TegraGM20B:TegraGM20BRecord.cpp",
+        "//drivers/TegraGM20B:TegraGM20BSurfaceClient.cpp",
+        "//drivers/TegraGM20B:TegraGM20BSurfacePrefault.cpp",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-10063.141.1/osfmk:vm/vm_map.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
+        "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
+    ],
+)
+
+gm20b_test(
+    name = "gm20b_submit_locks_source_test",
+    data = [
+        "//drivers/TegraGM20B:SwitchGpuMethodGate.h",
+        "//drivers/TegraGM20B:TegraGM20BSleepGate.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientInternal.h",
+        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
+        "//drivers/TegraGM20B:gpu_sources",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_resource_set_test",
+    coherency = True,
+    defines = ["SWITCH_STATS_GPU=1"],
+    extra_srcs = ["switch_gpu_backing_fixture.h"],
+    deps = [":backing_stats"],
+)
+
+gm20b_test(
+    name = "switch_gpu_program_pages_test",
+    coherency = True,
+    extra_srcs = [
+        "gm20b_record_model.h",
+        "switch_gpu_program_pages_stubs.cpp",
+    ],
+    deps = [
+        ":backing",
+        ":coherency",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_native_write_test",
+    backing = True,
+    data = ["//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp"],
+)
+
+gm20b_test(
+    name = "gm20b_coherency_test",
+    coherency = True,
+    extra_srcs = [
+        "gm20b_backing_stubs.cpp",
+        "gm20b_deferred_test.cpp",
+        "gm20b_layout_ask_test.cpp",
+        "gm20b_record_model.h",
+        "gm20b_tiled_model.h",
+        "gm20b_views_test.cpp",
+    ],
+    deps = [":coherency"],
+)
+
+gm20b_test(
+    name = "gm20b_relayout_test",
+    size = "medium",
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    extra_srcs = [
+        "gm20b_ce_model.h",
+        "gm20b_gpu_memory.h",
+    ],
+    deps = [":copy_emit"],
+)
+
+gm20b_test(
+    name = "gm20b_copy_test",
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    extra_srcs = [
+        "gm20b_ce_model.h",
+        "gm20b_gpu_memory.h",
+    ],
+    deps = [":copy_emit"],
+)
+
+gm20b_test(
+    name = "switch_gpu_submit_gate_test",
+    driver_hdrs = True,
+    deps = [":submit_gate_kernel"],
+)
+
+gm20b_test(
+    name = "switch_gpu_present_filter_test",
+    data = PRESENT_FILTER_DATA,
+    driver_hdrs = True,
+    deps = [
+        ":present_filter",
+        ":timeline",
+        ":timeline_kernel",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_present_filter_tsan_test",
+    srcs = [
+        "switch_gpu_dependency_stub.cpp",
+        "switch_gpu_present_filter_test.cpp",
+        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
+        "//drivers/TegraGM20B:SwitchGpuPresentFilter.cpp",
+        "//drivers/TegraGM20B:SwitchGpuTimeline.cpp",
+        "//drivers/TegraGM20B:SwitchGpuTimelineRefs.cpp",
+    ],
+    data = PRESENT_FILTER_DATA,
+    driver_hdrs = True,
+    tsan = True,
+    deps = [":timeline_kernel"],
+)
+
+gm20b_test(
+    name = "switch_gpu_bridge_test",
+    tsan_copy = True,
+    tsan_deps = [
+        ":bridge_kernel",
+        ":bridge_tsan",
+    ],
+    deps = [
+        ":bridge",
+        ":bridge_kernel",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_present_watch_tsan_test",
+    cxx_std = "c++17",
+    driver_hdrs = True,
+    tsan = True,
+)
+
+gm20b_test(
+    name = "switch_gpu_ordered_test",
+    cxx_std = "c++20",
+    driver_hdrs = True,
+)
+
+gm20b_test(
+    name = "switch_gpu_relayout_cache_test",
+    coherency = True,
+    deps = [":relayout_cache"],
+)
+
+gm20b_test(
+    name = "switch_gpu_cached_zero_test",
+    extra_srcs = [
+        "gm20b_ce_model.h",
+        "gm20b_gpu_memory.h",
+        "switch_gpu_kqueue_fixture.h",
+    ],
+    deps = [
+        ":cached_zero",
+        ":cached_zero_kernel",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_relayout_control_test",
+    additional_compiler_inputs = ["//drivers/TegraGM20B:TegraGM20BRelayout.cpp"],
+    driver_hdrs = True,
+    extra_srcs = [
+        "switch_gpu_copy_stubs.h",
+        "gm20b_ce_model.h",
+        "gm20b_gpu_memory.h",
+        "//kits/SwitchRefusal:SwitchRefusal.h",
+        "//kits/SwitchScratch:SwitchScratch.h",
+    ],
+    tsan_copy = True,
+    tsan_deps = [
+        ":copy_emit_tsan",
+        ":relayout_control_kernel",
+    ],
+    deps = [
+        ":copy_emit",
+        ":relayout_control_kernel",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_nonstall_test",
     data = [
         "//drivers/TegraGM20B:gpu_bringup.c",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/gk104.c",
@@ -2849,183 +1960,42 @@ host_test(
         "//drivers/TegraGM20B:shim/xnu_glue.cpp",
     ],
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
+    driver_hdrs = True,
+    extra_srcs = ["//kits/SwitchMMIO:SwitchMMIO.h"],
 )
 
-host_test(
-    name = "switch_gpu_fence_waiter_test",
-    srcs = [
-        "switch_gpu_fence_waiter_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuFenceWaiter.h",
-    ],
-)
-
-host_shims(
-    name = "copy_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-    ],
-    stubs = "switch_gpu_copy_stubs.h",
-)
-
-host_library(
-    name = "copy_mappings",
-    srcs = [
-        "//drivers/TegraGM20B:SwitchGpuCopyMappings.cpp",
-        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.cpp",
-    ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuCopyMappings.h",
-        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    deps = [":copy_kernel"],
-)
-
-host_test(
+gm20b_test(
     name = "switch_gpu_checked_copy_test",
-    srcs = [
-        "switch_gpu_checked_copy_test.cpp",
+    additional_compiler_inputs = CHECKED_COPY_INPUTS,
+    extra_srcs = [
         "gm20b_ce_model.h",
         "gm20b_gpu_memory.h",
     ],
-    additional_compiler_inputs = [
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.cpp",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitTurn.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyPush.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:SwitchGpuEventClient.h",
-        "//drivers/TegraGM20B:SwitchGpuEventChannel.h",
-        "//drivers/TegraGM20B:SwitchGpuWordWait.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-    ],
-    deps = [
-        ":copy_mappings",
-        ":copy_kernel",
-        ":copy_emit",
-    ],
-)
-
-# The copy queue under ThreadSanitizer: a copy sleeping for ring room lets the queue's lock go
-host_library(
-    name = "copy_mappings_tsan",
-    srcs = [
-        "//drivers/TegraGM20B:SwitchGpuCopyMappings.cpp",
-        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.cpp",
-    ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuCopyMappings.h",
-        "//drivers/TegraGM20B:SwitchGpuRelayoutCache.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":copy_kernel"],
-)
-
-host_library(
-    name = "copy_emit_tsan",
-    srcs = [
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyEmit.c",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-    ],
-    hdrs = ["//drivers/TegraGM20B:TegraGM20BCopyEmit.h"],
-    copts = [
-        "-Ikits/SwitchGM20BEmit",
-        "-fsanitize=thread",
-    ],
-    sanitize = False,
-    deps = ["//kits/SwitchGM20BEmit:emit"],
-)
-
-host_test(
-    name = "switch_gpu_checked_copy_tsan_test",
-    srcs = [
-        "switch_gpu_checked_copy_test.cpp",
-        "gm20b_ce_model.h",
-        "gm20b_gpu_memory.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.cpp",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraGM20B:SwitchGpuKqueue.h",
-        "//drivers/TegraGM20B:SwitchGpuSubmitTurn.h",
-        "//drivers/TegraGM20B:SwitchGpuInheritorSleep.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyPush.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:SwitchGpuEventClient.h",
-        "//drivers/TegraGM20B:SwitchGpuEventChannel.h",
-        "//drivers/TegraGM20B:SwitchGpuWordWait.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:SwitchGpuTimeline.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [
+    tsan_copy = True,
+    tsan_deps = [
         ":copy_emit_tsan",
         ":copy_kernel",
         ":copy_mappings_tsan",
     ],
-)
-
-host_test(
-    name = "switch_gpu_backing_memory_test",
-    srcs = [
-        "switch_gpu_backing_memory_test.cpp",
-        "switch_gpu_backing_fixture.h",
-        "//drivers/TegraGM20B:SwitchGpuBackingMemory.h",
-    ],
     deps = [
-        ":backing",
-        ":coherency_kernel",
+        ":copy_emit",
+        ":copy_kernel",
+        ":copy_mappings",
     ],
 )
 
-host_test(
+gm20b_test(
     name = "switch_gpu_allocated_memory_test",
-    srcs = [
+    backing = True,
+    driver_hdrs = True,
+    extra_srcs = [
         "switch_gpu_allocated_memory_peer.cpp",
         "switch_gpu_allocated_memory_peer.h",
-        "switch_gpu_allocated_memory_test.cpp",
-        "switch_gpu_backing_fixture.h",
         "//drivers/TegraGM20B:SwitchGpuAllocatedMemory.cpp",
-        "//drivers/TegraGM20B:SwitchGpuAllocatedMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuBackingMemory.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
     ],
 )
 
-host_test(
+gm20b_test(
     name = "switch_gpu_allocated_memory_tsan_test",
     srcs = [
         "switch_gpu_allocated_memory_peer.cpp",
@@ -3037,129 +2007,27 @@ host_test(
         "//drivers/TegraGM20B:SwitchGpuAllocatedMemory.cpp",
         "//drivers/TegraGM20B:SwitchGpuAllocatedMemory.h",
     ] + BACKING_SRCS + BACKING_HDRS,
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":coherency_kernel"],
+    coherency = True,
+    tsan = True,
 )
 
-host_test(
-    name = "switch_gpu_memory_tags_test",
-    srcs = [
-        "switch_gpu_memory_tags_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuMemoryTags.h",
-    ],
-)
-
-host_library(
-    name = "dependency_trace",
-    srcs = ["switch_gpu_dependency_stub.cpp"],
-)
-
-host_test(
-    name = "switch_gpu_admission_test",
-    srcs = [
-        "switch_gpu_admission_test.cpp",
-        "switch_gpu_backing_fixture.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
+gm20b_test_group(
+    backing = True,
+    driver_hdrs = True,
+    extra_srcs = ["//drivers/TegraGM20B:SwitchGpuWriterPromise.cpp"],
+    names = [
+        "switch_gpu_promise_backing_test",
+        "switch_gpu_promise_sleepers_test",
     ],
 )
 
-host_test(
-    name = "switch_gpu_promise_backing_test",
-    srcs = [
-        "switch_gpu_backing_fixture.h",
-        "switch_gpu_promise_backing_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-        "//drivers/TegraGM20B:SwitchGpuWriterPromise.cpp",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-# The ownership order: a job's uses take no lock of their own, and each party that keeps a backing's lock (a CPU lock's
-# cache pass and sleep, another engine's kick inside its transaction, a CPU-dirty backing's clean) holds jobs on that
-# backing only.
-host_test(
-    name = "switch_gpu_backing_order_test",
-    srcs = [
-        "switch_gpu_backing_fixture.h",
-        "switch_gpu_backing_order_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPresentTokens.h",
-        "//drivers/TegraGM20B:SwitchGpuScanoutSnapshot.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-# The writer promises' sleepers list: with the registry it takes no locks in a cycle (the host IOLock records the
-# order), and a waiting snapshot that orders behind a promise on the GPU wakes when its CPU writer leaves.
-host_test(
-    name = "switch_gpu_promise_sleepers_test",
-    srcs = [
-        "switch_gpu_backing_fixture.h",
-        "switch_gpu_promise_sleepers_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuWriterPromise.cpp",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-host_shims(
-    name = "ready_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/thread_call.h",
-        "libkern/c++/OSObject.h",
-    ],
-    stubs = "switch_gpu_ready_stubs.h",
-    deps = [":ready_stub_headers"],
-)
-
-host_library(
-    name = "ready_stub_headers",
-    hdrs = ["switch_gpu_event_stubs.h"],
-)
-
-host_library(
-    name = "ready",
-    srcs = [
-        "//drivers/TegraGM20B:SwitchGpuReady.cpp",
-        "//drivers/TegraGM20B:SwitchGpuResourceClient.cpp",
-    ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuReady.h",
-        "//drivers/TegraGM20B:SwitchGpuResourceClient.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
-        "//drivers/TegraGM20B:SwitchGpuAdmission.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-    ],
-    deps = [":ready_kernel"],
-)
-
-host_test(
+gm20b_test(
     name = "switch_gpu_ready_test",
-    srcs = [
-        "switch_gpu_ready_test.cpp",
+    driver_hdrs = True,
+    extra_srcs = [
         "switch_gpu_resource_test.cpp",
         "switch_gpu_ready_stubs.h",
         "switch_gpu_event_stubs.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
     ],
     deps = [
         ":ready",
@@ -3167,433 +2035,61 @@ host_test(
     ],
 )
 
-host_test(
-    name = "switch_gpu_cpu_complete_test",
-    srcs = [
-        "switch_gpu_cpu_complete_test.cpp",
-        "switch_gpu_backing_fixture.h",
-        "//drivers/TegraGM20B:SwitchGpuUserCpuComplete.h",
-        "//drivers/TegraGM20B:SwitchGpuPathStats.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    ],
-    deps = [
-        ":backing",
-        ":coherency_kernel",
-    ],
-)
-
-host_test(
-    name = "gm20b_copy_emit_test",
-    srcs = ["gm20b_copy_emit_test.cpp"],
-    deps = [":copy_emit"],
-)
-
-# SwitchGpuShaderCompilerPolicy.h: the shader compiler broker stops waiting for a compiler that declined, has nothing to
-# start it again, or was lost a third time
-host_test(
+gm20b_test(
     name = "switch_gpu_compiler_policy_test",
-    srcs = [
-        "switch_gpu_compiler_policy_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuShaderCompilerPolicy.h",
-    ],
     copts = ["-Idrivers/TegraGM20B"],
+    driver_hdrs = True,
 )
 
-# An asynchronous call's wake port right on every return (the MIG server releases it after an error, the method owns it
-# after a success): SwitchGpuAsyncReference, EventObserve and ResourceObserve, and the shader compiler broker's Compile
-host_shims(
-    name = "async_rights_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOUserClient.h",
-        "kern/locks.h",
-        "kern/thread.h",
-        "libkern/c++/OSBoolean.h",
-        "pexpert/pexpert.h",
-        "switch/user_turnstile.h",
-    ],
-    stubs = "switch_gpu_async_rights_stubs.h",
-)
-
-host_test(
+gm20b_test(
     name = "switch_gpu_async_rights_test",
-    srcs = [
-        "switch_gpu_async_rights_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuAsyncReference.h",
-        "//drivers/TegraGM20B:SwitchGpuUserEvents.h",
-        "//drivers/TegraGM20B:SwitchGpuUserResources.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
     copts = ["-Idrivers/TegraGM20B"],
+    driver_hdrs = True,
     deps = [":async_rights_kernel"],
 )
 
-host_library(
-    name = "compiler_broker",
-    srcs = [
-        "//drivers/TegraGM20B:SwitchGpuShaderCompiler.cpp",
-        "//drivers/TegraGM20B:SwitchGpuShaderCompilerQueue.cpp",
-    ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuAsyncReference.h",
-        "//drivers/TegraGM20B:SwitchGpuCompilerScope.h",
-        "//drivers/TegraGM20B:SwitchGpuShaderCompiler.h",
-        "//drivers/TegraGM20B:SwitchGpuShaderCompilerPolicy.h",
-        "//drivers/TegraGM20B:SwitchGpuShaderCompilerQueue.h",
-        "//drivers/TegraGM20B:TegraGM20BCompilerABI.h",
-    ],
-    # a debug kernel's broker, with kern.switch_shader_compiler's line
-    defines = ["DEVELOPMENT=1"],
-    deps = [":async_rights_kernel"],
-)
-
-host_test(
-    name = "switch_gpu_compiler_rights_test",
-    srcs = ["switch_gpu_compiler_rights_test.cpp"],
-    copts = ["-Idrivers/TegraGM20B"],
-    defines = ["DEVELOPMENT=1"],
-    deps = [
-        ":async_rights_kernel",
-        ":compiler_broker",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_compiler_turnstile_test",
-    srcs = ["switch_gpu_compiler_turnstile_test.cpp"],
-    copts = ["-Idrivers/TegraGM20B"],
-    defines = ["DEVELOPMENT=1"],
-    deps = [
-        ":async_rights_kernel",
-        ":compiler_broker",
-    ],
-)
-
-# sched.c and deadline.c whole, their #include lines left out for gm20b_sched_stubs.h's stand-ins.
-genrule(
-    name = "sched_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:sched.c"],
-    outs = ["sched_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^enum tgm_sched_kick tgm_sched_kicked(' $@
-""",
-)
-
-genrule(
-    name = "deadline_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:deadline.c"],
-    outs = ["deadline_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^void tegra_gm20b_compositor_vsync(' $@
-""",
-)
-
-genrule(
-    name = "deadline_stats_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:deadline_stats.c"],
-    outs = ["deadline_stats_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^void tgm_deadline_stats(' $@
-""",
-)
-
-genrule(
-    name = "deadline_lines_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:deadline_lines.c"],
-    outs = ["deadline_lines_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^void tgm_latency_add(' $@
-""",
-)
-
-host_library(
-    name = "deadline_lines_unit",
-    srcs = [
-        "gm20b_deadline_lines_unit.c",
-        ":deadline_lines_source",
-    ],
-    hdrs = [
-        "gm20b_sched_stubs.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:deadline_stats.h",
-    ],
-    c_std = "gnu11",
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-)
-
-# deadline_lines.c: the deadline's stats lines at every count's widest, and many channels' latencies, each line whole
-# within nvxnu_stats's 1 KiB
-host_test(
-    name = "gm20b_deadline_lines_test",
-    srcs = ["gm20b_deadline_lines_test.cpp"],
+[gm20b_test(
+    name = name,
     cxx_std = "c++17",
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    deps = [":deadline_lines_unit"],
-)
+    defines = DEV_STATS_DEFINES,
+    deps = [dep],
+) for name, dep in [
+    ("gm20b_deadline_lines_test", ":deadline_lines_unit"),
+    ("gm20b_sched_kick_test", ":sched_unit"),
+    ("gm20b_deadline_window_test", ":deadline_unit"),
+]]
 
-SCHED_UNIT_HDRS = [
-    "gm20b_sched_stubs.h",
-    "//drivers/TegraGM20B:SwitchGpuBusy.h",
-    "//drivers/TegraGM20B:TegraGM20BAcquire.h",
-    "//drivers/TegraGM20B:TegraGM20BCostHist.h",
-    "//drivers/TegraGM20B:TegraGM20BGpu.h",
-    "//drivers/TegraGM20B:TegraGM20BHost.h",
-    "//drivers/TegraGM20B:TegraGM20BKernelHang.h",
-    "//drivers/TegraGM20B:TegraGM20BRamfcOrder.h",
-    "//drivers/TegraGM20B:TegraGM20BRecover.h",
-    "//drivers/TegraGM20B:TegraGM20BSched.h",
-    "//drivers/TegraGM20B:TegraGM20BSchedPolicy.h",
-    "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-]
-
-host_library(
-    name = "sched_unit",
-    srcs = [
-        "gm20b_sched_unit.c",
-        ":sched_source",
-    ],
-    hdrs = SCHED_UNIT_HDRS,
-    c_std = "gnu11",
-    copts = ["-Wno-unused-function"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-)
-
-DEADLINE_UNIT_SRCS = [
-    "gm20b_deadline_unit.c",
-    ":deadline_source",
-    ":deadline_stats_source",
-]
-
-DEADLINE_UNIT_HDRS = SCHED_UNIT_HDRS + [
-    "//drivers/TegraGM20B:SwitchGpuKeptWindow.h",
-    "//drivers/TegraGM20B:deadline_stats.h",
-]
-
-host_library(
-    name = "deadline_unit",
-    srcs = DEADLINE_UNIT_SRCS,
-    hdrs = DEADLINE_UNIT_HDRS,
-    c_std = "gnu11",
-    copts = ["-Wno-unused-function"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    deps = [":deadline_lines_unit"],
-)
-
-host_test(
-    name = "gm20b_sched_kick_test",
-    srcs = ["gm20b_sched_kick_test.cpp"],
+[gm20b_test(
+    name = name,
     cxx_std = "c++17",
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    deps = [":sched_unit"],
-)
+    defines = DEV_STATS_DEFINES,
+    extra_srcs = ["gm20b_period_harness.h"],
+    tsan = tsan,
+    deps = deps,
+) for name, tsan, deps in [
+    (
+        "gm20b_period_test",
+        False,
+        [
+            ":deadline_unit",
+            ":hold_unit",
+        ],
+    ),
+    (
+        "gm20b_period_tsan_test",
+        True,
+        [
+            ":deadline_unit_tsan",
+            ":hold_unit_tsan",
+        ],
+    ),
+]]
 
-host_test(
-    name = "gm20b_deadline_window_test",
-    srcs = ["gm20b_deadline_window_test.cpp"],
-    cxx_std = "c++17",
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    deps = [":deadline_unit"],
-)
-
-# hold.c and hold_stats.c whole, their #include lines left out for gm20b_hold_stubs.h's stand-ins.
-genrule(
-    name = "hold_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:hold.c"],
-    outs = ["hold_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^uint64_t tgm_hold_due(' $@
-""",
-)
-
-genrule(
-    name = "hold_stats_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:hold_stats.c"],
-    outs = ["hold_stats_source.h"],
-    cmd = """
-set -e
-grep -v '^#include' $< > $@
-grep -q '^void tgm_hold_stats(' $@
-""",
-)
-
-HOLD_UNIT_SRCS = [
-    "gm20b_hold_unit.c",
-    ":hold_source",
-    ":hold_stats_source",
-]
-
-HOLD_UNIT_HDRS = SCHED_UNIT_HDRS + [
-    "gm20b_hold_stubs.h",
-    "//drivers/TegraGM20B:SwitchGpuChanTable.h",
-    "//drivers/TegraGM20B:SwitchGpuPreemptLanding.h",
-    "//drivers/TegraGM20B:deadline_stats.h",
-]
-
-host_library(
-    name = "hold_unit",
-    srcs = HOLD_UNIT_SRCS,
-    hdrs = HOLD_UNIT_HDRS,
-    c_std = "gnu11",
-    copts = ["-Wno-unused-function"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    deps = [":deadline_lines_unit"],
-)
-
-# deadline.c and hold.c over whole display periods: the locks, read-modify-writes and thread calls one costs, and the
-# order of a frame end, the holds, a preempt's check, the present and the expiry
-host_test(
-    name = "gm20b_period_test",
-    srcs = ["gm20b_period_test.cpp"],
-    cxx_std = "c++17",
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    deps = [
-        ":deadline_unit",
-        ":hold_unit",
-    ],
-)
-
-host_library(
-    name = "deadline_lines_unit_tsan",
-    srcs = [
-        "gm20b_deadline_lines_unit.c",
-        ":deadline_lines_source",
-    ],
-    hdrs = [
-        "gm20b_sched_stubs.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:deadline_stats.h",
-    ],
-    c_std = "gnu11",
-    copts = ["-fsanitize=thread"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    sanitize = False,
-)
-
-host_library(
-    name = "deadline_unit_tsan",
-    srcs = DEADLINE_UNIT_SRCS,
-    hdrs = DEADLINE_UNIT_HDRS,
-    c_std = "gnu11",
-    copts = [
-        "-Wno-unused-function",
-        "-fsanitize=thread",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    sanitize = False,
-    deps = [":deadline_lines_unit_tsan"],
-)
-
-host_library(
-    name = "hold_unit_tsan",
-    srcs = HOLD_UNIT_SRCS,
-    hdrs = HOLD_UNIT_HDRS,
-    c_std = "gnu11",
-    copts = [
-        "-Wno-unused-function",
-        "-fsanitize=thread",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    sanitize = False,
-    deps = [":deadline_lines_unit_tsan"],
-)
-
-# deadline.c and hold.c between the frame end, the pass, the kicks, teardown, sleep and the owner's thread calls,
-# under ThreadSanitizer
-host_test(
-    name = "gm20b_period_tsan_test",
-    srcs = ["gm20b_period_tsan_test.cpp"],
-    copts = ["-fsanitize=thread"],
-    cxx_std = "c++17",
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_GPU=1",
-    ],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [
-        ":deadline_unit_tsan",
-        ":hold_unit_tsan",
-    ],
-)
-
-host_library(
-    name = "switch_gpu_gpfifo_kick",
-    srcs = ["//drivers/TegraGM20B:nouveau/nvif/chan506f.c"],
-    hdrs = [
-        "gpfifo_include/nvif/chan.h",
-        "kick_include/nvif/chan.h",
-    ],
-    c_std = "gnu11",
-    copts = ["-Wno-sign-compare"],
-    includes = ["kick_include"],
-)
-
-host_test(
-    name = "switch_gpu_gpfifo_kick_test",
-    srcs = ["switch_gpu_gpfifo_kick_test.cpp"],
-    deps = [
-        ":switch_gpu_gpfifo",
-        ":switch_gpu_gpfifo_kick",
-    ],
-)
-
-host_test(
+gm20b_test(
     name = "gm20b_frame_cpu_source_test",
-    srcs = ["gm20b_frame_cpu_source_test.cpp"],
     data = [
         "//drivers/TegraGM20B:SwitchGpuChannelCompletion.h",
+        "//drivers/TegraGM20B:TegraGM20BGpu.h",
         "//drivers/TegraGM20B:gpu_sources",
         "//drivers/TegraGM20B:nouveau/nvkm/engine/fifo/gk104.c",
         "//drivers/TegraGM20B:shim/linux.c",
@@ -3601,259 +2097,80 @@ host_test(
     ],
 )
 
-host_test(
-    name = "switch_gpu_busy_test",
-    srcs = [
-        "switch_gpu_busy_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBusy.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_wake_word_test",
-    srcs = [
-        "switch_gpu_wake_word_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuWakeWord.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_channel_epoch_test",
-    srcs = [
-        "switch_gpu_channel_epoch_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuChannelEpoch.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-)
-
-# The fence page (TegraGM20BFencePageABI.h) as the kernel writes it: each power-up's clock anchor and the writer promises,
-# made, kept and cancelled, each writing bytes of its own region alone
-host_test(
-    name = "switch_gpu_fence_page_test",
-    srcs = [
-        "switch_gpu_fence_page_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BClockABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
-    ],
-    cxx_std = "c++17",
-)
-
-# The busy words and the wake word between threads, under ThreadSanitizer
-host_test(
-    name = "switch_gpu_busy_tsan_test",
-    srcs = [
-        "switch_gpu_busy_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBusy.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "switch_gpu_wake_word_tsan_test",
-    srcs = [
-        "switch_gpu_wake_word_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuWakeWord.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "switch_gpu_chan_table_test",
-    srcs = [
-        "switch_gpu_chan_table_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuChanTable.h",
-        "//drivers/TegraGM20B:SwitchGpuLiveDir.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_chan_table_tsan_test",
-    srcs = [
-        "switch_gpu_chan_table_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuChanTable.h",
-        "//drivers/TegraGM20B:SwitchGpuLiveDir.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "switch_gpu_bo_limits_test",
-    srcs = [
-        "switch_gpu_bo_limits_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBoLimits.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-    ],
-    cxx_std = "c++17",
-    data = [
-        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientImport.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpares.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareStats.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientSpareRecord.cpp",
-    ],
-)
-
-host_shims(
-    name = "pack_image_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOMultiMemoryDescriptor.h",
-        "IOKit/IOReturn.h",
-        "kern/clock.h",
-        "kern/thread.h",
-        "mach/mach_types.h",
-        "mach/memory_object_types.h",
-        "mach/vm_param.h",
-        "sys/systm.h",
-        "sys/ubc.h",
-        "sys/vnode.h",
-    ],
-    stubs = "switch_gpu_pack_image_stubs.h",
-)
-
-host_library(
-    name = "pack_image",
-    srcs = [
-        "//drivers/TegraGM20B:SwitchGpuPackImage.cpp",
-        "//drivers/TegraGM20B:SwitchGpuPackTransfer.cpp",
-    ],
-    hdrs = [
-        "//drivers/TegraGM20B:SwitchGpuCachedZero.h",
-        "//drivers/TegraGM20B:SwitchGpuMapping.h",
-        "//drivers/TegraGM20B:SwitchGpuPackImage.h",
-        "//drivers/TegraGM20B:SwitchGpuPackTransfer.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    copts = [
-        "-DSWITCH_GPU_PACK_IMAGE_HOST_TEST=1",
-        "-DDEVELOPMENT=1",
-    ],
-    deps = [":pack_image_kernel"],
-)
-
-host_test(
-    name = "gm20b_pack_image_boot_test",
-    srcs = [
-        "gm20b_pack_image_boot_test.cpp",
-        "gm20b_pack_image_model.h",
-        "//drivers/TegraGM20BMetal:pack.h",
-    ],
-    copts = ["-DSWITCH_GPU_PACK_IMAGE_HOST_TEST=1"],
-    data = [
-        "//drivers/TegraGM20B:TegraGM20B.cpp",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-    ],
-    deps = [
-        ":pack_image",
-        ":pack_image_kernel",
-    ],
-)
-
-host_test(
-    name = "gm20b_pack_image_stream_test",
-    srcs = [
-        "gm20b_pack_image_model.h",
-        "gm20b_pack_image_stream_test.cpp",
-        "//drivers/TegraGM20BMetal:pack.h",
-    ],
-    copts = ["-DSWITCH_GPU_PACK_IMAGE_HOST_TEST=1"],
-    data = [
-        "//drivers/TegraGM20B:TegraGM20BUserClientJobSubmit.cpp",
-        "//drivers/TegraGM20B:gpu_acquire.c",
-        "//drivers/TegraGM20B:gpu_exec.c",
-    ],
-    deps = [
-        ":pack_image",
-        ":pack_image_kernel",
-    ],
-)
-
-host_test(
-    name = "gm20b_pack_image_test",
-    srcs = [
-        "gm20b_pack_image_model.h",
-        "gm20b_pack_image_test.cpp",
-        "//drivers/TegraGM20BMetal:pack.h",
-    ],
-    copts = ["-DSWITCH_GPU_PACK_IMAGE_HOST_TEST=1"],
-    data = [
-        "//drivers/TegraGM20B:TegraGM20BUserClient.cpp",
-        "//drivers/TegraGM20BMetal/test:pack_v34_fixture",
-        "//kernel/switch:shutdown/shutdown.c",
-        "//kernel/xnu-10063.141.1/iokit:Kernel/IOPMrootDomain.cpp",
-        "//kernel/xnu-12377.121.6/iokit:Kernel/IOPMrootDomain.cpp",
-    ],
-    deps = [
-        ":pack_image",
-        ":pack_image_kernel",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_smmu_test",
-    srcs = [
-        "switch_gpu_smmu_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuSmmu.h",
+gm20b_test(
+    name = "switch_gpu_smmu_padded_test",
+    driver_hdrs = True,
+    extra_srcs = [
+        "//drivers/TegraGM20B:SwitchGpuSmmu.cpp",
         "//drivers/TegraSMMU:TegraSMMU.h",
+        "//drivers/TegraSMMU:TegraSMMUDomain.h",
+        "//drivers/TegraSMMU:TegraSMMUEngine.cpp",
+        "//drivers/TegraSMMU:TegraSMMUEngine.h",
+        "//drivers/TegraSMMU:TegraSMMUIdentity.h",
+        "//drivers/TegraSMMU:TegraSMMUPublish.h",
+        "//drivers/TegraSMMU:TegraSMMURamView.h",
+        "//drivers/TegraSMMU:TegraSMMUSpace.h",
+        "//kits/SwitchDMA:SwitchDMABuffer.h",
+        "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchDMA:SwitchHwPage.h",
     ],
+    deps = [":switch_gpu_smmu_padded_kernel"],
 )
 
-genrule(
-    name = "switch_gpu_mem_smmu_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:gpu_mem.c"],
-    outs = ["switch_gpu_mem_smmu_source.h"],
-    cmd = """
-set -e
-awk '/^static int mem_smmu_pages_unique\\(/ { on = 1 } on { print } on && /^}$$/ { count++; if (count == 17) on = 0 } END { if (count != 17) exit 1 }' $< > $@
-""",
-)
-
-host_test(
-    name = "switch_gpu_mem_smmu_test",
-    srcs = [
-        "switch_gpu_mem_smmu_test.cpp",
-        ":switch_gpu_mem_smmu_source",
-        "//drivers/TegraGM20B:SwitchGpuSmmu.h",
-        "//drivers/TegraGM20B:TegraGM20BComp.h",
-    ],
-)
-
-genrule(
-    name = "timer_wait_source",
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:nouveau/nvkm/subdev/timer/base.c"],
-    outs = ["timer_wait_source.h"],
-    cmd = """
-set -e
-awk '/^#define NVKM_WAIT_SPIN_NS / { on = 1 } on { print } on && /^}$$/ { count++; if (count == 2) on = 0 } END { if (count != 2) exit 1 }' $< > $@
-grep -q 'nvkm_timer_wait_test(' $@
-grep -q 'usleep_range(' $@
-""",
-)
-
-host_test(
+gm20b_test(
     name = "gm20b_timer_wait_test",
-    srcs = [
-        "gm20b_timer_wait_test.cpp",
-        ":timer_wait_source",
-    ],
     cxx_std = "c++17",
+    extra_srcs = [":timer_wait_source"],
+)
+
+gm20b_test(
+    name = "gm20b_tiled_notile_test",
+    coherency = True,
+    data = ["//drivers/TegraGM20B:TegraGM20BTiled.cpp"],
+    driver_hdrs = True,
+    extra_srcs = [
+        "//drivers/TegraGM20B:TegraGM20BTiled.cpp",
+        "//kits/SwitchRefusal:SwitchRefusal.h",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_page_scrubber_test",
+    data = ["//drivers/TegraGM20B:gpu_power.c"],
+    driver_hdrs = True,
+    extra_srcs = [
+        "gm20b_ce_model.h",
+        "gm20b_gpu_memory.h",
+        "switch_gpu_kqueue_fixture.h",
+        "//drivers/TegraGM20B:SwitchGpuPageScrubber.cpp",
+    ],
+    deps = [
+        ":cached_zero",
+        ":cached_zero_kernel",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_vm_compress_test",
+    copts = [
+        "-Idrivers/TegraGM20B/test",
+        "-Ithird_party/mesa/src/nouveau/headers",
+    ],
+    driver_hdrs = True,
+    extra_srcs = [
+        "switch_gpu_cached_zero_stubs.h",
+        "switch_gpu_kqueue_fixture.h",
+        "//drivers/TegraGM20B:SwitchGpuVmCompress.cpp",
+    ],
+    deps = [
+        ":vm_compress_emit",
+        "//kits/SwitchGM20B:classes",
+    ],
+)
+
+gm20b_test(
+    name = "switch_gpu_cde_test",
+    data = ["//drivers/TegraGM20B:firmware/nvidia/gm20b/gpu2cde.bin"],
+    defines = ['GPU2CDE_BIN=\\"$(rootpath //drivers/TegraGM20B:firmware/nvidia/gm20b/gpu2cde.bin)\\"'],
+    driver_hdrs = True,
 )

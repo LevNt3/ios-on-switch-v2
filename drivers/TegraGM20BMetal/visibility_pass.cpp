@@ -19,7 +19,7 @@ uint64_t Device::visibilitySlot()
 
 bool RenderEncoder::setVisibility(uint32_t mode, const Buffer *results, uint64_t offset, bool accumulate)
 {
-    if (mode == kVisibilityDisabled && !visibility_.any())
+    if (mode == kVisibilityDisabled && (!visibility_ || !visibility_->any()))
         return true;  // Core Animation sets Disabled at every encoder state change: it emits nothing
     uint64_t resultVa = 0, slotVa = 0;
     if (mode != kVisibilityDisabled) {
@@ -29,24 +29,26 @@ bool RenderEncoder::setVisibility(uint32_t mode, const Buffer *results, uint64_t
         cb_->use(*results, true);
         cb_->use(dev_->visibilityPage_, true);
     }
+    if (!visibility_)
+        visibility_ = std::make_unique<VisibilityQueries>();
     if (p_.room() < VisibilityQueries::kSetWords)
         reserve();
-    return visibility_.set(p_, mode, resultVa, slotVa, accumulate) == VisibilityQueries::Set::Done;
+    return visibility_->set(p_, mode, resultVa, slotVa, accumulate) == VisibilityQueries::Set::Done;
 }
 
-void RenderEncoder::finishVisibility()
+void RenderEncoder::finishVisibilitySlow()
 {
-    if (!visibility_.any())
+    if (!visibility_ || !visibility_->any())
         return;
     if (p_.room() < VisibilityQueries::kFinishWords)
         reserve();
-    visibility_.finish(p_);
-    for (size_t i = 0; i < visibility_.results(); i++) {
+    visibility_->finish(p_);
+    for (size_t i = 0; i < visibility_->results(); i++) {
         if (p_.room() < VisibilityQueries::kResultWords)
             reserve();
-        visibility_.finishResult(p_, i);
+        visibility_->finishResult(p_, i);
     }
-    visibility_.clear();
+    visibility_->clear();
 }
 
 }  // namespace gm20b

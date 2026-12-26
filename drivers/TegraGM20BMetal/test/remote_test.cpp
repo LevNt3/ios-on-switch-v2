@@ -83,12 +83,8 @@ public:
         }
         const auto callback = reinterpret_cast<IOAsyncCallback>(uintptr_t(w.reference[kIOAsyncCalloutFuncIndex]));
         uint64_t words[TegraGM20BCompileAnswerWords] = {
-            w.cookie,
-            uint64_t(uint32_t(answer)) | uint64_t(gen) << 32,
-            t.compile_start,
-            t.compile_end,
-            t.answered,
-            uint64_t(t.answer_priority) | uint64_t(t.reserved) << 32};
+            w.cookie,   uint64_t(uint32_t(answer)) | uint64_t(gen) << 32,        t.compile_start, t.compile_end,
+            t.answered, uint64_t(t.answer_priority) | uint64_t(t.reserved) << 32};
         callback(reinterpret_cast<void *>(uintptr_t(w.reference[kIOAsyncCalloutRefconIndex])), result,
                  reinterpret_cast<void **>(words), TegraGM20BCompileAnswerWords);
     }
@@ -655,7 +651,93 @@ TEST_F(RemoteCompile, AnUnwaitedAsynchronousRequestRunsAtTheBackgroundClass)
     EXPECT_NE(kernel.waiting[0].port, kernel.waiting[1].port);
     kernel.send(TegraGM20BCompileMade);
     ASSERT_EQ(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))), 0);
-    EXPECT_EQ(unwaitedAt, QOS_CLASS_BACKGROUND);
+    EXPECT_EQ(unwaitedAt, QOS_CLASS_UTILITY);
+}
+
+TEST_F(RemoteCompile, WaitedAsyncRequestsBypassSpeculativeBacklogAndPromoteFirst)
+{
+    publish();
+    kernel.bound = 8;
+    gm20b::Remote remote(kernel.call(), kStack);
+    std::vector<std::string> completed;
+    std::vector<uint64_t> unwaitedCookies;
+
+    for (size_t i = 0; i < gm20b::Remote::kMaxUnwaitedPending + 3; ++i) {
+        uint64_t cookie = 0;
+        const std::string tag = "bg-" + std::to_string(i);
+        ASSERT_TRUE(remote.compileAsync(
+            tag, false, QOS_CLASS_BACKGROUND,
+            [&, tag](gm20b::Remote::Answer a, const gm20b::Remote::Answered &) {
+                EXPECT_EQ(a, gm20b::Remote::Answer::Made);
+                completed.push_back(tag);
+            },
+            &cookie));
+        unwaitedCookies.push_back(cookie);
+    }
+    ASSERT_EQ(kernel.waiting.size(), gm20b::Remote::kMaxUnwaitedPending)
+        << "speculative unwaited requests must leave kernel slots open for waited callers";
+
+    for (size_t i = 0; i < kernel.bound - gm20b::Remote::kMaxUnwaitedPending; ++i) {
+        const std::string tag = "waited-fill-" + std::to_string(i);
+        ASSERT_TRUE(remote.compileAsync(tag, true, QOS_CLASS_USER_INITIATED,
+                                        [&, tag](gm20b::Remote::Answer a, const gm20b::Remote::Answered &) {
+                                            EXPECT_EQ(a, gm20b::Remote::Answer::Made);
+                                            completed.push_back(tag);
+                                        }));
+    }
+    ASSERT_EQ(kernel.waiting.size(), kernel.bound);
+
+    uint64_t cUtil = 0, cUi1 = 0, cInit = 0, cUi2 = 0, cBgExtra = 0;
+    ASSERT_TRUE(remote.compileAsync(
+        "held-util", true, QOS_CLASS_UTILITY,
+        [&](gm20b::Remote::Answer, const gm20b::Remote::Answered &) {
+            completed.push_back("held-util");
+        },
+        &cUtil));
+    ASSERT_TRUE(remote.compileAsync(
+        "held-ui-1", true, QOS_CLASS_USER_INTERACTIVE,
+        [&](gm20b::Remote::Answer, const gm20b::Remote::Answered &) {
+            completed.push_back("held-ui-1");
+        },
+        &cUi1));
+    ASSERT_TRUE(remote.compileAsync(
+        "held-init", true, QOS_CLASS_USER_INITIATED,
+        [&](gm20b::Remote::Answer, const gm20b::Remote::Answered &) {
+            completed.push_back("held-init");
+        },
+        &cInit));
+    ASSERT_TRUE(remote.compileAsync(
+        "held-ui-2", true, QOS_CLASS_USER_INTERACTIVE,
+        [&](gm20b::Remote::Answer, const gm20b::Remote::Answered &) {
+            completed.push_back("held-ui-2");
+        },
+        &cUi2));
+    ASSERT_TRUE(remote.compileAsync(
+        "held-bg-extra", false, QOS_CLASS_BACKGROUND,
+        [&](gm20b::Remote::Answer, const gm20b::Remote::Answered &) {
+            completed.push_back("held-bg-extra");
+        },
+        &cBgExtra));
+
+    std::vector<uint64_t> promoted;
+    auto deliverAndRecord = [&] {
+        const uint64_t prevBack = kernel.waiting.empty() ? 0 : kernel.waiting.back().cookie;
+        kernel.deliver(kIOReturnSuccess, TegraGM20BCompileMade);
+        if (!kernel.waiting.empty() && kernel.waiting.back().cookie != prevBack)
+            promoted.push_back(kernel.waiting.back().cookie);
+    };
+
+    for (int i = 0; i < 4; ++i)
+        deliverAndRecord();
+    ASSERT_EQ(promoted, (std::vector<uint64_t>{cUi1, cUi2, cInit, cUtil}));
+
+    while (!kernel.waiting.empty())
+        deliverAndRecord();
+    EXPECT_EQ(completed.size(),
+              gm20b::Remote::kMaxUnwaitedPending + 3 + (kernel.bound - gm20b::Remote::kMaxUnwaitedPending) + 5);
+    ASSERT_GE(promoted.size(), 8u);
+    EXPECT_EQ(promoted[4], unwaitedCookies[gm20b::Remote::kMaxUnwaitedPending]);
+    EXPECT_EQ(promoted[7], cBgExtra);
 }
 
 TEST_F(RemoteCompile, WaitAsyncCallsCompileWaitForActiveAndHeldCookies)

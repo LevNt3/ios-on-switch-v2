@@ -50,19 +50,20 @@ template <typename Texture> Texture ycbcrReachAttachment(const Texture &t)
 // its read's order, red Y, green Cb, blue Cr, and stores as its surface's codes format, red Cr, green Y, blue Cb (an M4
 // Max), so a kept texel's channels move round. An sRGB 4:2:0 or 4:2:2 one loads the same: what an M4 Max stores of its
 // loaded texels a draw misses differs from process to process (about half the luma codes of a stored tile)
-inline const char *ycbcrLoadState(uint8_t output)
+inline const char *ycbcrLoadState(uint8_t output, uint32_t standInFormat = kYcbcrTargetStandIn)
 {
+    const bool f16 = standInFormat == kYcbcr10TargetStandIn;
     switch (output) {
     case YcbcrConverted:
-        return "raw.ycbcr.ycbcr_load_converted_frag";
+        return f16 ? "raw.ycbcr.ycbcr_load_converted_f16_frag" : "raw.ycbcr.ycbcr_load_converted_frag";
     case YcbcrSrgb:
-        return "raw.ycbcr.ycbcr_load_srgb_frag";
+        return f16 ? "raw.ycbcr.ycbcr_load_srgb_f16_frag" : "raw.ycbcr.ycbcr_load_srgb_frag";
     case YcbcrCodes8:
     case YcbcrCodes10:
-        return "raw.ycbcr.ycbcr_load_codes_frag";
+        return f16 ? "raw.ycbcr.ycbcr_load_codes_f16_frag" : "raw.ycbcr.ycbcr_load_codes_frag";
     case YcbcrLumaFirst8:
     case YcbcrLumaFirst10:
-        return "raw.ycbcr.ycbcr_load_luma_first_frag";
+        return f16 ? "raw.ycbcr.ycbcr_load_luma_first_f16_frag" : "raw.ycbcr.ycbcr_load_luma_first_frag";
     case YcbcrConvertedPacked:
         return "raw.ycbcr.ycbcr_load_packed_converted_frag";
     case YcbcrSrgbPacked:

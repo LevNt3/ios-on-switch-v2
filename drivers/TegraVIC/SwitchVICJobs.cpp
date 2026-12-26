@@ -2,9 +2,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <string.h>
 #include "SwitchVICJobs.h"
-#include "SwitchVICDependencies.h"
+#include "../TegraHost1x/SwitchHost1xDependencies.h"
 #include "SwitchVICEvents.h"
 #include "SwitchVICSemantics.h"
 #include "../TegraHost1x/SwitchHost1xResults.h"
@@ -35,11 +36,26 @@ uint32_t gConfigBusy;
 uint32_t gConfigWaiters;
 uint8_t gConfigSlot[SwitchVICQueue::kSlots];
 uint32_t gCountWaiters;
+uint32_t gSuspendWaiters;
 uint32_t gSyncpt;
-bool gSuspended, gFailed;
+bool gSuspended, gSuspending, gFailed;
 bool gCancelling, gRecovered, gRecoveredReady;  // a stalled job's cancellation (TegraVICCancel.cpp)
 uint64_t gCompleted;
 int gResults[SwitchVICQueue::kSlots];
+
+struct DoneItem {
+    uint32_t slot;
+    int result;
+};
+
+constexpr uint32_t kDoneRing = SwitchVICQueue::kSlots * 2;
+IOSimpleLock *gDoneLock;
+IOLock *gDoneDrainLock;
+thread_call_t gDoneWorker;
+DoneItem gDoneItems[kDoneRing];
+uint32_t gDoneHead, gDoneTail, gDoneCount;
+uint32_t gDoneDrainWaiters;
+bool gDoneRunning;
 constexpr uint32_t kThiMethod0 = 0x40;
 constexpr uint64_t kQueueUs = 2000000, kMaxBoundUs = 30000000, kAcquireUs = 2000000;
 constexpr uint32_t kBatchMax = 3;
@@ -52,8 +68,8 @@ void releaseConfigMaskLocked(uint32_t mask)
 {
     if (!mask)
         return;
-    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&gConfigWaiters, __ATOMIC_ACQUIRE))
+    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gConfigWaiters, __ATOMIC_RELAXED))
         IOLockWakeup(gLock, &gConfigBusy, false);
 }
 
@@ -61,10 +77,12 @@ void releaseConfigMask(uint32_t mask)
 {
     if (!mask)
         return;
-    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_SEQ_CST);
+    __atomic_fetch_and(&gConfigBusy, ~mask, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&gConfigWaiters, __ATOMIC_ACQUIRE) && gLock) {
         IOLockLock(gLock);
-        IOLockWakeup(gLock, &gConfigBusy, false);
+        if (__atomic_load_n(&gConfigWaiters, __ATOMIC_RELAXED))
+            IOLockWakeup(gLock, &gConfigBusy, false);
         IOLockUnlock(gLock);
     }
 }
@@ -76,36 +94,6 @@ uint32_t boundPixels(uint64_t pixels, bool acquire)
 }
 
 using Results = SwitchHost1xResults<SWITCH_GPU_ENGINE_VIC>;
-
-int tokenStatus(const switch_gpu_backing_token *token)
-{
-    return Results::status(token);
-}
-
-int tokenFailure(const switch_gpu_backing_token *token)
-{
-    return Results::why(token);
-}
-
-int waitSequence(uint64_t sequence)
-{
-    return Results::waitLegacy(sequence);
-}
-
-int tokenWait(const switch_gpu_backing_token *token)
-{
-    return Results::wait(token);
-}
-
-int tokenRetain(const switch_gpu_backing_token *token)
-{
-    return Results::retain(token);
-}
-
-void tokenRelease(const switch_gpu_backing_token *token)
-{
-    Results::release(token);
-}
 
 struct Retirement;
 using Stages = SwitchHost1xStages<Retirement, SwitchVICQueue::kSlots>;
@@ -130,6 +118,83 @@ void renumberLocked()
     __atomic_store_n(&gCancelling, false, __ATOMIC_RELEASE);
     IOLockWakeup(gLock, &gCancelling, false);
     IOLockWakeup(gLock, &gQueue.count, false);
+}
+
+void retireEnded(uint32_t slot, int result)
+{
+    auto *semantics = __atomic_load_n(&gQueue.jobs[slot].semantics, __ATOMIC_ACQUIRE);
+    if (semantics) {
+        const int semantic = switch_gpu_event_waits_cached_status(semantics);
+        if (semantic < 0)
+            result = semantic;
+    }
+    Completed completed[SwitchVICQueue::kSlots];
+    uint32_t count = 0, releasedConfigs = 0;
+    IOLockLock(gLock);
+    semantics = gQueue.jobs[slot].semantics;
+    auto *outcome = gQueue.jobs[slot].outcome;
+    __atomic_store_n(&gQueue.jobs[slot].semantics, static_cast<switch_gpu_event_waits *>(nullptr), __ATOMIC_RELEASE);
+    gQueue.jobs[slot].outcome = nullptr;
+    Stages::stages[slot].ended = true;
+    gResults[slot] = result;
+    while (gQueue.count) {
+        const uint32_t headSlot = gQueue.head;
+        const auto &head = gQueue.jobs[headSlot];
+        const uint32_t end = gQueue.batchEnd();
+        if (!Stages::stages[end].ended)
+            break;
+        if (head.completion)
+            completed[count++] = {head.completion, head.context, gResults[end]};
+        releasedConfigs |= 1u << gConfigSlot[headSlot];
+        gQueue.retire(static_cast<uint32_t>(head.fence));
+    }
+    if (gRecovered && !gQueue.count)
+        renumberLocked();
+    if (!gQueue.count)
+        switch_vic_power_idle();
+    __atomic_store_n(&gCompleted, gQueue.completed, __ATOMIC_RELEASE);
+    releaseConfigMaskLocked(releasedConfigs);
+    if (gCountWaiters)
+        IOLockWakeup(gLock, &gQueue.count, false);
+    IOLockUnlock(gLock);
+    if (semantics)
+        switch_gpu_event_waits_release(&semantics);
+    Results::complete(&outcome, result);
+    switch_gpu_backing_completed();
+    for (uint32_t i = 0; i < count; ++i)
+        completed[i].completion(completed[i].context, completed[i].result < 0 ? completed[i].result : 0);
+}
+
+void doneWorkerRun(thread_call_param_t, thread_call_param_t)
+{
+    IOLockLock(gDoneDrainLock);
+    gDoneRunning = true;
+    IOLockUnlock(gDoneDrainLock);
+    for (;;) {
+        DoneItem item = {};
+        bool have = false;
+        const IOInterruptState ints = IOSimpleLockLockDisableInterrupt(gDoneLock);
+        if (gDoneCount) {
+            item = gDoneItems[gDoneHead & (kDoneRing - 1)];
+            ++gDoneHead;
+            --gDoneCount;
+            have = true;
+        }
+        IOSimpleLockUnlockEnableInterrupt(gDoneLock, ints);
+        if (!have)
+            break;
+        retireEnded(item.slot, item.result);
+    }
+    IOLockLock(gDoneDrainLock);
+    gDoneRunning = false;
+    const IOInterruptState ints = IOSimpleLockLockDisableInterrupt(gDoneLock);
+    const bool more = gDoneCount != 0;
+    IOSimpleLockUnlockEnableInterrupt(gDoneLock, ints);
+    if (!more && gDoneDrainWaiters)
+        IOLockWakeup(gDoneDrainLock, &gDoneRunning, false);
+    IOLockUnlock(gDoneDrainLock);
+    if (more)
+        thread_call_enter(gDoneWorker);
 }
 
 // The batch's last job carries its bridge, outcome, semantic batch and completion; the jobs before it retire with it.
@@ -161,64 +226,25 @@ struct Retirement {
         switch_vic_semantics_physical(0);
     }
 
+    // Keep Host1x's shared work loop non-blocking: enqueue onto a fixed ring and run teardown/IPC on gDoneWorker.
     static void ended(uint32_t slot, int result)
     {
-        auto *semantics = __atomic_load_n(&gQueue.jobs[slot].semantics, __ATOMIC_ACQUIRE);
-        if (semantics) {
-            const int semantic = switch_gpu_event_waits_cached_status(semantics);
-            if (semantic < 0)
-                result = semantic;
+        if (!gDoneLock || !gDoneWorker) {
+            retireEnded(slot, result);
+            return;
         }
-        Completed completed[SwitchVICQueue::kSlots];
-        uint32_t count = 0, releasedConfigs = 0;
-        IOLockLock(gLock);
-        semantics = gQueue.jobs[slot].semantics;
-        auto *outcome = gQueue.jobs[slot].outcome;
-        __atomic_store_n(&gQueue.jobs[slot].semantics, static_cast<switch_gpu_event_waits *>(nullptr),
-                         __ATOMIC_RELEASE);
-        gQueue.jobs[slot].outcome = nullptr;
-        Stages::stages[slot].ended = true;
-        gResults[slot] = result;
-        while (gQueue.count) {
-            const uint32_t headSlot = gQueue.head;
-            const auto &head = gQueue.jobs[headSlot];
-            const uint32_t end = gQueue.batchEnd();
-            if (!Stages::stages[end].ended)
-                break;
-            if (head.completion)
-                completed[count++] = {head.completion, head.context, gResults[end]};
-            releasedConfigs |= 1u << gConfigSlot[headSlot];
-            gQueue.retire(static_cast<uint32_t>(head.fence));
-        }
-        if (gRecovered && !gQueue.count)
-            renumberLocked();
-        if (!gQueue.count)
-            switch_vic_power_idle();
-        __atomic_store_n(&gCompleted, gQueue.completed, __ATOMIC_RELEASE);
-        releaseConfigMaskLocked(releasedConfigs);
-        if (gCountWaiters)
-            IOLockWakeup(gLock, &gQueue.count, false);
-        IOLockUnlock(gLock);
-        if (semantics)
-            switch_gpu_event_waits_release(&semantics);
-        Results::complete(&outcome, result);
-        switch_gpu_backing_completed();
-        for (uint32_t i = 0; i < count; ++i)
-            completed[i].completion(completed[i].context, completed[i].result < 0 ? completed[i].result : 0);
+        const IOInterruptState ints = IOSimpleLockLockDisableInterrupt(gDoneLock);
+        gDoneItems[gDoneTail & (kDoneRing - 1)] = {slot, result};
+        ++gDoneTail;
+        ++gDoneCount;
+        IOSimpleLockUnlockEnableInterrupt(gDoneLock, ints);
+        thread_call_enter(gDoneWorker);
     }
 };
 
-void semanticRetired(switch_gpu_event_waits *batch)
+void semanticRetired(uint32_t slot, switch_gpu_event_waits *batch)
 {
-    uint32_t slot = SwitchVICQueue::kSlots;
-    IOLockLock(gLock);
-    for (uint32_t i = 0; i < gQueue.count && slot == SwitchVICQueue::kSlots; ++i) {
-        const uint32_t at = (gQueue.head + i) % SwitchVICQueue::kSlots;
-        if (gQueue.jobs[at].semantics == batch)
-            slot = at;
-    }
-    IOLockUnlock(gLock);
-    if (slot < SwitchVICQueue::kSlots)
+    if (slot < SwitchVICQueue::kSlots && __atomic_load_n(&gQueue.jobs[slot].semantics, __ATOMIC_ACQUIRE) == batch)
         Stages::semantic(slot);
 }
 }  // namespace
@@ -258,21 +284,75 @@ void switch_vic_config_release(const uint8_t *slots, uint32_t count)
 
 bool switch_vic_jobs_start(const TegraVICBuffer &configs, uint32_t syncpt, uint32_t completed)
 {
-    if (configs.size < kSwitchVICConfigBytes || !(gLock = IOLockAlloc()))
+    if (configs.size < kSwitchVICConfigBytes)
         return false;
+    gLock = IOLockAlloc();
+    gDoneLock = IOSimpleLockAlloc();
+    gDoneDrainLock = IOLockAlloc();
+    gDoneWorker = thread_call_allocate_with_options(doneWorkerRun, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                    THREAD_CALL_OPTIONS_ONCE);
+    if (!gLock || !gDoneLock || !gDoneDrainLock || !gDoneWorker) {
+        switch_vic_jobs_stop();
+        return false;
+    }
+    gDoneHead = gDoneTail = gDoneCount = gDoneDrainWaiters = 0;
+    gDoneRunning = false;
     gConfigs = configs;
     __atomic_store_n(&gConfigBusy, 0u, __ATOMIC_RELEASE);
     gSyncpt = syncpt;
     gQueue.reset(completed);
     __atomic_store_n(&gCompleted, completed, __ATOMIC_RELEASE);
-    const switch_gpu_backing_engine operations = {tokenStatus, tokenWait, tokenRetain, tokenRelease, 64};
+    const switch_gpu_backing_engine operations = Results::engineOps();
     if (switch_gpu_backing_register_engine(SWITCH_GPU_ENGINE_VIC, &operations) ||
-        !switch_vic_semantics_start(syncpt, semanticRetired))
+        !switch_vic_semantics_start(syncpt, semanticRetired)) {
+        switch_vic_jobs_stop();
         return false;
+    }
     (void)switch_gpu_backing_register_filter_status(SWITCH_GPU_ENGINE_VIC, switch_vic_token_filter_status);
-    (void)switch_gpu_backing_register_failure(SWITCH_GPU_ENGINE_VIC, tokenFailure);
+    (void)switch_gpu_backing_register_failure(SWITCH_GPU_ENGINE_VIC, Results::why);
     switch_vic_semantics_physical(completed);
     return true;
+}
+
+void switch_vic_jobs_drain_completions()
+{
+    if (!gDoneDrainLock || !gDoneLock)
+        return;
+    IOLockLock(gDoneDrainLock);
+    for (;;) {
+        const IOInterruptState ints = IOSimpleLockLockDisableInterrupt(gDoneLock);
+        const uint32_t pending = gDoneCount;
+        IOSimpleLockUnlockEnableInterrupt(gDoneLock, ints);
+        if (!pending && !gDoneRunning)
+            break;
+        ++gDoneDrainWaiters;
+        IOLockSleep(gDoneDrainLock, &gDoneRunning, THREAD_UNINT);
+        --gDoneDrainWaiters;
+    }
+    IOLockUnlock(gDoneDrainLock);
+}
+
+void switch_vic_jobs_stop()
+{
+    switch_vic_jobs_drain_completions();
+    if (gDoneWorker) {
+        thread_call_cancel_wait(gDoneWorker);
+        thread_call_free(gDoneWorker);
+        gDoneWorker = nullptr;
+    }
+    if (gDoneDrainLock) {
+        IOLockFree(gDoneDrainLock);
+        gDoneDrainLock = nullptr;
+    }
+    if (gDoneLock) {
+        IOSimpleLockFree(gDoneLock);
+        gDoneLock = nullptr;
+    }
+    if (gLock) {
+        IOLockFree(gLock);
+        gLock = nullptr;
+    }
+    gConfigs = {};
 }
 
 int switch_vic_submit_batch(const TegraVICJob *jobs, uint32_t count, const TegraVICAcquire *acquire,
@@ -323,10 +403,36 @@ int switch_vic_submit_checked(const TegraVICJob *jobs, uint32_t count, const Teg
         if (configs != 1)
             return -22;
     }
-    const SwitchVICPowerUse power;
-    if (power.error)
-        return power.error;
-    SwitchVICDependencies dependencies;
+
+    struct PowerGuard {
+        bool held = false;
+
+        int acquire()
+        {
+            if (held)
+                return 0;
+            const int error = switch_vic_power_use();
+            held = error == 0;
+            return error;
+        }
+
+        void release()
+        {
+            if (held) {
+                held = false;
+                switch_vic_power_done();
+            }
+        }
+
+        ~PowerGuard()
+        {
+            release();
+        }
+    } power;
+
+    if (const int error = power.acquire())
+        return error;
+    SwitchHost1xDependencies dependencies;
 
     struct ConfigGuard {
         uint8_t slots[kBatchMax] = {};
@@ -366,28 +472,49 @@ int switch_vic_submit_checked(const TegraVICJob *jobs, uint32_t count, const Teg
 
     struct Batch {
         switch_gpu_event_waits *value = nullptr;
+        bool owned = false;
 
         ~Batch()
         {
-            switch_gpu_event_waits_abort(&value);
+            if (owned)
+                switch_gpu_event_waits_abort(&value);
+            else
+                switch_gpu_event_waits_release(&value);
         }
     } batch;
 
     batch.value = switch_vic_events_batch(events);
-    switch_gpu_event_waits_retain(batch.value);
-    if (!batch.value)
+    if (batch.value) {
+        switch_gpu_event_waits_retain(batch.value);
+    } else {
         if (const int error = switch_gpu_event_waits_prepare(nullptr, 0, &batch.value))
             return error;
+        batch.owned = true;
+    }
     const switch_gpu_backing_token *eventTokens = nullptr;
     const uint32_t eventCount = switch_vic_events_tokens(events, &eventTokens);
 retry:
+    if (const int error = power.acquire())
+        return error;
     IOLockLock(gLock);
     while ((gSuspended || gQueue.count + count > SwitchVICQueue::kSlots ||
             __atomic_load_n(&gCancelling, __ATOMIC_ACQUIRE)) &&
-           !gFailed) {
+           !gFailed && !gSuspending) {
         ++gCountWaiters;
         IOLockSleep(gLock, &gQueue.count, THREAD_UNINT);
         --gCountWaiters;
+    }
+    if (gSuspending) {
+        IOLockUnlock(gLock);
+        power.release();
+        IOLockLock(gLock);
+        while (gSuspending) {
+            ++gSuspendWaiters;
+            IOLockSleep(gLock, &gSuspending, THREAD_UNINT);
+            --gSuspendWaiters;
+        }
+        IOLockUnlock(gLock);
+        goto retry;
     }
     if (gFailed || !gQueue.canPublish(count)) {
         IOLockUnlock(gLock);
@@ -396,14 +523,15 @@ retry:
     if (!configSlots.count) {
         uint8_t *vas[kBatchMax] = {};
         while (!switch_vic_config_reserve(count, configSlots.slots, vas)) {
-            __atomic_fetch_add(&gConfigWaiters, 1u, __ATOMIC_SEQ_CST);
+            __atomic_fetch_add(&gConfigWaiters, 1u, __ATOMIC_ACQ_REL);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (switch_vic_config_reserve(count, configSlots.slots, vas)) {
                 __atomic_fetch_sub(&gConfigWaiters, 1u, __ATOMIC_RELAXED);
                 break;
             }
             IOLockSleep(gLock, &gConfigBusy, THREAD_UNINT);
             __atomic_fetch_sub(&gConfigWaiters, 1u, __ATOMIC_RELAXED);
-            if (gSuspended || gQueue.count + count > SwitchVICQueue::kSlots ||
+            if (gSuspended || gSuspending || gQueue.count + count > SwitchVICQueue::kSlots ||
                 __atomic_load_n(&gCancelling, __ATOMIC_ACQUIRE) || gFailed) {
                 IOLockUnlock(gLock);
                 goto retry;
@@ -454,12 +582,7 @@ retry:
     for (uint32_t i = 0; i < eventCount; ++i)
         dependencies.tokens[needed++] = eventTokens[i];
     bool capture = false;
-    for (uint32_t i = 0; i < needed && !error; ++i) {
-        const int covered = switch_gpu_event_waits_covers_token(batch.value, &dependencies.tokens[i]);
-        capture |= covered == 0;
-        if (covered < 0)
-            error = covered;
-    }
+    error = dependencies.checkEventWaits(batch.value, needed, &capture);
     if (error) {
         switch_gpu_backing_abort(&transaction);
         IOLockUnlock(gLock);
@@ -474,14 +597,7 @@ retry:
             SWITCH_VIC_REFUSED("holding dependencies");
             return error;
         }
-        switch_gpu_event_waits *inferred = nullptr;
-        error = switch_gpu_event_waits_prepare_tokens(dependencies.tokens, needed, &inferred);
-        dependencies.releaseTokens();
-        if (!error && !batch.value)
-            error = switch_gpu_event_waits_prepare(nullptr, 0, &batch.value);
-        if (!error && inferred)
-            error = switch_gpu_event_waits_merge_uncommitted(batch.value, inferred);
-        switch_gpu_event_waits_abort(&inferred);
+        error = dependencies.mergeInferredWaits(needed, &batch.value, &batch.owned);
         if (error) {
             SWITCH_VIC_REFUSED("event waits for dependencies");
             return error;
@@ -506,27 +622,8 @@ retry:
     }
     bool bridgeRequired = false;
     SwitchHost1xProducers producers;
-    for (uint32_t i = 0; i < needed; ++i) {
-        auto &dependency = dependencies.tokens[i];
-        const int physical = switch_gpu_backing_token_physical_status(&dependency, 0);
-        const int ready = physical < 0 ? physical : switch_gpu_backing_token_external_status(&dependency);
-        if (ready == 1) {
-            dependency = {};
-            continue;
-        }
-        if (!ready && producers.add(dependency))
-            continue;
-        if (!ready &&
-            (dependency.engine == SWITCH_GPU_ENGINE_GM20B || dependency.engine == SWITCH_GPU_ENGINE_PROMISE)) {
-            const int covered = dependencies.covered(dependency);
-            if (covered >= 0) {
-                bridgeRequired |= covered == 0;
-                continue;
-            }
-            error = covered;
-        } else {
-            error = ready < 0 ? ready : -95;
-        }
+    error = dependencies.classify(needed, producers, &bridgeRequired);
+    if (error) {
         switch_gpu_backing_abort(&transaction);
         IOLockUnlock(gLock);
         SWITCH_VIC_REFUSED("a dependency's engine state");
@@ -570,17 +667,6 @@ retry:
         }
         goto retry;
     }
-    SwitchVICSemantic *semantic = nullptr;
-    error = switch_vic_semantics_bind(batch.value, &token, &semantic);
-    if (!error)
-        error = switch_vic_events_bind(events, &token);
-    if (error) {
-        switch_host1x_job_cancel(TEGRA_HOST1X_CHANNEL_VIC);
-        switch_gpu_backing_abort(&transaction);
-        IOLockUnlock(gLock);
-        SWITCH_VIC_REFUSED("semantic or event binding");
-        return error;
-    }
     uint32_t n = 0;
     if (bridged)
         n += tegra_host1x_op_wait_syncpt(words + n, bridgeSyncpoint, bridgeThreshold);
@@ -612,6 +698,10 @@ retry:
     const uint32_t ahead = gQueue.count ? gQueue.last() : SwitchVICQueue::kSlots;
     const switch_gpu_bridge *bridge = nullptr;
     if (!status) {
+        const uint32_t endSlot = (gQueue.head + gQueue.count + count - 1) % SwitchVICQueue::kSlots;
+        SwitchVICSemantic *semantic = nullptr;
+        const int semError = switch_vic_semantics_bind(batch.value, &token, endSlot, &semantic);
+        const int evtError = !semError ? switch_vic_events_bind(events, &token) : semError;
         uint32_t boundUs = 0;
         for (uint32_t j = 0; j < count; ++j) {
             const uint64_t pixels = staged ? staged[j].methods.pixels : jobs[j].pixels;
@@ -620,17 +710,22 @@ retry:
             gConfigSlot[qslot] = configSlots.slots[j];
             gQueue.publish({0, started, j + 1 == count ? completion : nullptr, context,
                             j + 1 == count ? dependencies.takeBridge() : nullptr,
-                            j + 1 == count ? batch.value : nullptr, j + 1 == count ? outcome.take() : nullptr,
-                            count - 1 - j});
+                            j + 1 == count && !semError ? batch.value : nullptr,
+                            j + 1 == count ? outcome.take() : nullptr, count - 1 - j});
         }
         configSlots.commit();
-        if (batch.value)
+        if (batch.value && !semError) {
+            __atomic_store_n(&gQueue.jobs[gQueue.last()].semantics, batch.value, __ATOMIC_RELEASE);
             switch_gpu_event_waits_retain(batch.value);
+        }
         if (useCount)
             switch_gpu_backing_commit(&transaction);
-        switch_vic_semantics_commit(semantic);
-        switch_gpu_event_waits_commit(&batch.value);
-        switch_vic_events_commit(events);
+        if (!semError) {
+            switch_vic_semantics_commit(semantic);
+            switch_gpu_event_waits_commit(&batch.value);
+        }
+        if (!evtError)
+            switch_vic_events_commit(events);
         if (fence)
             *fence = static_cast<uint32_t>(gQueue.submitted);
         if (written)
@@ -638,10 +733,10 @@ retry:
         end = gQueue.last();
         const auto &last = gQueue.jobs[end];
         bridge = last.bridge;
-        if (const int error =
+        if (const int stageError =
                 Stages::start(end, gSyncpt, static_cast<uint32_t>(last.fence), bridge != nullptr,
                               last.semantics != nullptr, boundUs, producers, ahead, bridgeSyncpoint, bridgeThreshold))
-            Retirement::unarmed(end, error);
+            Retirement::unarmed(end, stageError);
         if (gCountWaiters)
             IOLockWakeup(gLock, &gQueue.count, false);
     } else if (useCount) {
@@ -649,8 +744,8 @@ retry:
     }
     IOLockUnlock(gLock);
     if (bridge)
-        if (const int error = Stages::notify(end, bridge))
-            Retirement::unarmed(end, error);
+        if (const int notifyError = Stages::notify(end, bridge))
+            Retirement::unarmed(end, notifyError);
     return status;
 }
 }  // namespace
@@ -698,21 +793,23 @@ extern "C" int switch_vic_token_filter_status(const switch_gpu_backing_token *to
 
 extern "C" int switch_vic_wait(uint32_t fence)
 {
-    if (!gLock)
-        return -19;
-    uint64_t sequence = 0;
-    IOLockLock(gLock);
-    const bool valid = gQueue.legacySequence(fence, &sequence);
-    IOLockUnlock(gLock);
-    return valid ? waitSequence(sequence) : -22;
+    return Results::waitLegacyFence(gLock, gQueue, fence);
 }
 
 bool switch_vic_jobs_park(bool drain)
 {
     IOLockLock(gLock);
     const bool parked = drain || (!gQueue.count && !__atomic_load_n(&gCancelling, __ATOMIC_ACQUIRE));
-    if (parked)
+    if (parked) {
         gSuspended = true;
+        if (drain) {
+            gSuspending = true;
+            if (gCountWaiters)
+                IOLockWakeup(gLock, &gQueue.count, false);
+            if (__atomic_load_n(&gConfigWaiters, __ATOMIC_RELAXED))
+                IOLockWakeup(gLock, &gConfigBusy, false);
+        }
+    }
     while (parked && gQueue.count) {
         ++gCountWaiters;
         IOLockSleep(gLock, &gQueue.count, THREAD_UNINT);
@@ -722,17 +819,30 @@ bool switch_vic_jobs_park(bool drain)
     return parked;
 }
 
+void switch_vic_jobs_unsuspend()
+{
+    IOLockLock(gLock);
+    gSuspending = false;
+    if (gSuspendWaiters)
+        IOLockWakeup(gLock, &gSuspending, false);
+    IOLockUnlock(gLock);
+}
+
 void switch_vic_jobs_resume(bool ready, uint32_t completed)
 {
     IOLockLock(gLock);
     const bool resumed = ready && gQueue.rebase(completed);
     __atomic_store_n(&gFailed, !resumed, __ATOMIC_RELEASE);
-    __atomic_store_n(&gCompleted, gQueue.completed, __ATOMIC_RELEASE);
+    const uint64_t done = gQueue.completed;
+    __atomic_store_n(&gCompleted, done, __ATOMIC_RELEASE);
     gSuspended = false;
+    gSuspending = false;
     IOLockWakeup(gLock, &gQueue.count, false);
     IOLockWakeup(gLock, &gQueue.completed, false);
+    if (gSuspendWaiters)
+        IOLockWakeup(gLock, &gSuspending, false);
     IOLockUnlock(gLock);
-    switch_vic_semantics_physical(gQueue.completed);
+    switch_vic_semantics_physical(done);
     switch_gpu_backing_completed();
 }
 

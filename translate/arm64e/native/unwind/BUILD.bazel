@@ -1,0 +1,28 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBUNWIND = "/usr/lib/system/libunwind.dylib"
+
+a64x_dsc_splice(
+    name = "unwind",
+    srcs = ["unwind_clonemap.S"],
+    entries = [
+        _LIBUNWIND + " - 2c96df7dc d503237f _switch_unwind_set_info_by_ip",
+        _LIBUNWIND + " - 2c96e2a4c d503237f _switch_unwind_get_func_name",
+    ],
+    imports = [
+        "_dsc_unwind_get_func_name_body " + _LIBUNWIND + " - 2c96e2a50 d101c3ff 0",
+        "_dsc_unwind_set_info_by_ip_body " + _LIBUNWIND + " - 2c96df7e0 d10383ff 0",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "unwind_test",
+    srcs = ["unwind_test.cpp"],
+    data = [":unwind"],
+    deps = ["//translate/arm64e/opt:a64opt_host"],
+)

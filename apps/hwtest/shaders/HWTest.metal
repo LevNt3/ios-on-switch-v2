@@ -487,6 +487,20 @@ kernel void write_converted_texture(texture2d<float, access::write> texture [[te
         texture.write(float4(0.25f, 0.5f, 0.75f, 1), id);
 }
 
+/// tests/LevelViewStoresTest.swift: one colour into every texel of level `level` of the texture, each level through
+/// the storage view of that level alone
+struct LevelStore {
+    float4 colour;
+    uint level;
+};
+
+kernel void store_level(texture2d<float, access::write> texture [[texture(0)]],
+                        constant LevelStore &store [[buffer(0)]], uint2 id [[thread_position_in_grid]])
+{
+    if (id.x < texture.get_width(store.level) && id.y < texture.get_height(store.level))
+        texture.write(store.colour, id, store.level);
+}
+
 /// tests/KernelConvertedWriteTest.swift: reads of whatever texture is bound, its size unchecked (none bound reads 0)
 kernel void read_bound_texture(texture2d<float, access::read> texture [[texture(0)]], device float4 *out [[buffer(0)]],
                                uint id [[thread_position_in_grid]])

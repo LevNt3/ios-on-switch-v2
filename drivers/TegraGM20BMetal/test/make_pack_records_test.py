@@ -24,33 +24,59 @@ def handle(tex: tuple | None) -> dict:
     return {'off': 228, 'kind': 'handle', 'tex': tex, 'smp': None}
 
 
+def make_rec(key: str, **kw) -> dict:
+    return {
+        'key': key,
+        'vs': 0,
+        'fs': 1,
+        'blob': [],
+        'entries': [],
+        'push': [],
+        'vbs': [],
+        'set_size': 0,
+        'fetch': False,
+        **kw,
+    }
+
+
+def make_probe(
+    rec: dict,
+    data: bytes | None = None,
+    *,
+    programs_count: int = 2,
+    prog_extra: dict | None = None,
+    form: str = '',
+    targets: int = 1,
+    regs: dict | None = None,
+    **extra,
+) -> tuple[dict, dict, list[dict]]:
+    base_prog = prog_extra or {}
+    programs = [{'image': bytes([i]), 'data': b'', 'cbufs': [], **base_prog} for i in range(programs_count)]
+    ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
+    record = {
+        'pipeline': packfile.pipeline_bytes(rec, 0, 0) if data is None else data,
+        'key': rec['key'],
+        'programs': programs[:2],
+        'samplers': [],
+        'probe': {'index': 0, 'form': form, 'targets': targets, 'records': [{'regs': {} if regs is None else regs}]},
+        **extra,
+    }
+    return record, ids, programs
+
+
 class RecordsTest(unittest.TestCase):
     def test_dynamic_blend_metadata_round_trip(self):
-        rec = {
-            'key': 'samples=1 c0=554:15:1:11:0:0:1:0:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [(0x700 + 4 * i, i) for i in range(32)],
-            'vbs': [],
-            'set_size': 0,
-            'fetch': True,
-            'form': 'barrier',
-            'push_metadata': True,
-            'half_blend_color_word': 29,
-        }
+        rec = make_rec(
+            'samples=1 c0=554:15:1:11:0:0:1:0:0',
+            push=[(0x700 + 4 * i, i) for i in range(32)],
+            fetch=True,
+            form='barrier',
+            push_metadata=True,
+            half_blend_color_word=29,
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
         self.assertEqual(len(data), directlink.PIPELINE_BYTES)
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': {'index': 0, 'form': 'barrier', 'targets': 1, 'records': [{'regs': {}}]},
-        }
+        record, ids, _ = make_probe(rec, data, form='barrier')
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(packfile.pipeline_bytes(back, 0, 0), data)
         self.assertTrue(back['push_metadata'])
@@ -60,35 +86,15 @@ class RecordsTest(unittest.TestCase):
             directlink.pipeline_of(record, [], ids, [])
 
     def test_vertex_streams_past_stream_0_round_trip_and_a_bind_stride_is_the_pack_s(self):
-        rec = {
-            'key': 'samples=1 c0=80:15:0 a0=30:0:1:12:1:1 a1=31:0:4:16:1:1',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [],
-            'vbs': [{'stream': 0, 'slot': 1, 'stride': 12}],
-            'set_size': 0,
-            'fetch': False,
-            'vertex_streams': [5],
-        }
+        rec = make_rec(
+            'samples=1 c0=80:15:0 a0=30:0:1:12:1:1 a1=31:0:4:16:1:1',
+            vbs=[{'stream': 0, 'slot': 1, 'stride': 12}],
+            vertex_streams=[5],
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
         v21 = directlink.V21_AT
         self.assertEqual(data[v21 : v21 + packfile.PIPELINE_V21.size], bytes(24) + bytes([5]) + bytes(7))
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': {
-                'index': 0,
-                'form': '',
-                'targets': 1,
-                'records': [{'regs': {0x1C00: 0x1000 | 12, 0x1C10: 0x1000 | 16}}],
-            },
-        }
+        record, ids, _ = make_probe(rec, data, regs={0x1C00: 0x1000 | 12, 0x1C10: 0x1000 | 16})
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(back['vertex_streams'], [5])
         self.assertEqual(packfile.pipeline_bytes(back, 0, 0), data)
@@ -113,62 +119,22 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(packfile.pipeline_bytes(back, 0, 0), record['pipeline'])
 
     def test_a_record_keeps_its_sampled_two_plane_slots_and_flags(self):
-        rec = {
-            'key': 'samples=1 c0=550:15:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [],
-            'vbs': [],
-            'set_size': 0,
-            'fetch': False,
-            'turn_refused': True,
-            'xr_slots': 0x8001,
-        }
+        rec = make_rec('samples=1 c0=550:15:0', turn_refused=True, xr_slots=0x8001)
         data = packfile.pipeline_bytes(rec, 0, 0)
         self.assertEqual(data[directlink.V24_AT - 4 : directlink.V24_AT], struct.pack('<HH', 0x8001, 0))
         self.assertEqual(directlink.PIPELINE.unpack_from(data)[-1] & 0xE0, 0x40)
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': {'index': 0, 'form': '', 'targets': 0b11, 'records': [{'regs': {}}]},
-        }
+        record, ids, _ = make_probe(rec, data, targets=0b11)
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual((back['turn_refused'], back['xr_slots']), (True, 0x8001))
         self.assertEqual(packfile.pipeline_bytes(back, 0, 0), data)
 
     def test_a_vertex_stream_fetches_at_its_layouts_stride_alone(self):
-        rec = {
-            'key': 'samples=1 c0=80:15:0 a0=30:0:1:12:1:1 a1=31:0:4:4100:1:1',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [],
-            'vbs': [{'stream': 0, 'slot': 1, 'stride': 12}],
-            'set_size': 0,
-            'fetch': False,
-            'vertex_streams': [5],
-        }
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        record = {
-            'pipeline': packfile.pipeline_bytes(rec, 0, 0),
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': {
-                'index': 0,
-                'form': '',
-                'targets': 1,
-                'records': [{'regs': {0x1C00: 0x1000 | 12, 0x1C10: 0x1000 | (4100 & 0xFFF)}}],
-            },
-        }
+        rec = make_rec(
+            'samples=1 c0=80:15:0 a0=30:0:1:12:1:1 a1=31:0:4:4100:1:1',
+            vbs=[{'stream': 0, 'slot': 1, 'stride': 12}],
+            vertex_streams=[5],
+        )
+        record, ids, _ = make_probe(rec, regs={0x1C00: 0x1000 | 12, 0x1C10: 0x1000 | (4100 & 0xFFF)})
         with self.assertRaisesRegex(ValueError, 'vertex stream 1 of buffer 4'):
             directlink.pipeline_of(record, [], ids, [])
         record['pipeline'] = packfile.pipeline_bytes(dict(rec, vertex_streams=[]), 0, 0)
@@ -179,32 +145,19 @@ class RecordsTest(unittest.TestCase):
 
     def test_record_v15_tail_round_trip(self):
         uniform = bytes([0, 1, 2, 9]) + b'\xff\x00\x00\x00' * 7
-        rec = {
-            'key': 'samples=1 c0=80:15:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [handle(('fetch', 0))],
-            'push': [],
-            'vbs': [],
-            'set_size': 256,
-            'fetch': True,
-            'bound_entries': 1,
-            'uniform': uniform,
-            'fetch_rung': [1, 0, 0, 0, 0, 0, 0, 0],
-        }
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': [], 'gprs': 24, 'bound_textures': 0} for i in range(3)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
+        rec = make_rec(
+            'samples=1 c0=80:15:0',
+            entries=[handle(('fetch', 0))],
+            set_size=256,
+            fetch=True,
+            bound_entries=1,
+            uniform=uniform,
+            fetch_rung=[1, 0, 0, 0, 0, 0, 0, 0],
+        )
         data = packfile.pipeline_bytes(dict(rec, variants=[{'stage': 1, 'assume': 1, 'program': 2}]), 0, 0, 5)
         self.assertEqual(len(data), directlink.PIPELINE_BYTES)
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs[:2],
-            'samplers': [],
-            'variants': [{'assume': 1, 'program': programs[2], 'memory': 4}],
-            'probe': {'index': 0, 'form': '', 'targets': 1, 'records': [{'regs': {}}]},
-        }
+        record, ids, programs = make_probe(rec, data, programs_count=3, prog_extra={'gprs': 24, 'bound_textures': 0})
+        record['variants'] = [{'assume': 1, 'program': programs[2], 'memory': 4}]
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(back['variants'], [{'stage': 1, 'assume': 1, 'program': 2, 'memory': 4}])
         self.assertEqual((back['bound_entries'], back['uniform'], back['fetch_rung']), (1, uniform, rec['fetch_rung']))
@@ -224,28 +177,19 @@ class RecordsTest(unittest.TestCase):
     def test_argument_buffer_tail_round_trip(self):
         tables = [{'off': 32, 'kind': 'texture_table', 'stage': 2}, {'off': 48, 'kind': 'sampler_table', 'stage': 2}]
         heap = [{'class': 0x25, 'offset': 0}, {'class': 2, 'offset': 0x8000}]
-        rec = {
-            'key': 'samples=1 c0=70:15:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': tables,
-            'push': [],
-            'vbs': [],
-            'set_size': 64,
-            'fetch': False,
-            'root_table_word': [0, 17],
-            'status_word': [0, 19],
-            'root_slots': [0, 5],
-            'heap': heap,
-            'heap_bytes': 0x10000,
-        }
+        rec = make_rec(
+            'samples=1 c0=70:15:0',
+            entries=tables,
+            set_size=64,
+            root_table_word=[0, 17],
+            status_word=[0, 19],
+            root_slots=[0, 5],
+            heap=heap,
+            heap_bytes=0x10000,
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
         self.assertEqual(len(data), directlink.PIPELINE_BYTES)
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        probe = {'index': 0, 'form': '', 'targets': 1, 'records': [{'regs': {}}]}
-        record = {'pipeline': data, 'key': rec['key'], 'programs': programs, 'samplers': [], 'probe': probe}
+        record, ids, _ = make_probe(rec, data)
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(back['entries'], tables)
         self.assertEqual((back['root_table_word'], back['status_word'], back['root_slots']), ([0, 17], [0, 19], [0, 5]))
@@ -254,34 +198,18 @@ class RecordsTest(unittest.TestCase):
 
     def test_argument_tables_round_trip_and_take_their_words_in_the_blob_section(self):
         entries = [{'off': 0, 'kind': 'spill_table', 'stage': 1}, {'off': 16, 'kind': 'spill_table', 'stage': 2}]
-        rec = {
-            'key': 'samples=1 c0=70:15:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': entries,
-            'push': [],
-            'vbs': [],
-            'set_size': 32,
-            'fetch': False,
-            'spill_entry': [1, 2],
-            'spill': [[7, 8], [1, 2, 3, 4]],
-            'spill_at': 5,
-        }
+        rec = make_rec(
+            'samples=1 c0=70:15:0',
+            entries=entries,
+            set_size=32,
+            spill_entry=[1, 2],
+            spill=[[7, 8], [1, 2, 3, 4]],
+            spill_at=5,
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
         self.assertEqual(len(data), directlink.PIPELINE_BYTES)
         self.assertEqual(packfile.PIPELINE_V20.unpack_from(data, directlink.V20_AT)[24:], (1, 2, 2, 4, 5))
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        probe = {'index': 0, 'form': '', 'targets': 1, 'records': [{'regs': {}}]}
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': probe,
-            'spill': [7, 8, 1, 2, 3, 4],
-        }
+        record, ids, _ = make_probe(rec, data, spill=[7, 8, 1, 2, 3, 4])
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual((back['entries'], back['spill_entry'], back['spill']), (entries, [1, 2], rec['spill']))
         self.assertEqual(packfile.pipeline_bytes(dict(back, spill_at=5), 0, 0), data)
@@ -298,37 +226,22 @@ class RecordsTest(unittest.TestCase):
     def test_a_tessellation_amplification_and_stride_twin_record_is_the_pack_s(self):
         # directpack.mm's record of a tessellation state of a dynamic stream-0 stride (its stride twin's hash in its
         # v24 tail) and of vertex amplification: what the runtime makes of such a state at its creation
-        rec = {
-            'key': 'samples=1 topo=3 ds=0/0 c0=80:15:0 a0=30:0:1:4294967295:1:1 t=0:0:0:0:0:16:0 amp=2',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [],
-            'vbs': [{'stream': 0, 'slot': 1, 'stride': 0}],
-            'set_size': 0,
-            'fetch': False,
-            'runtime_head': bytes([5, 4, 2, 1, 2, 3, 4]),
-            'pulled_stride': bytes([2, 6, 0, 0, 0, 0, 0, 0]),
-            'tess': [2, 3],
-            'stride_twin': 0xFEED,
-            'amplification_layer_word': 7,
-            'amplification_viewport_word': 8,
-        }
+        rec = make_rec(
+            'samples=1 topo=3 ds=0/0 c0=80:15:0 a0=30:0:1:4294967295:1:1 t=0:0:0:0:0:16:0 amp=2',
+            vbs=[{'stream': 0, 'slot': 1, 'stride': 0}],
+            runtime_head=bytes([5, 4, 2, 1, 2, 3, 4]),
+            pulled_stride=bytes([2, 6, 0, 0, 0, 0, 0, 0]),
+            tess=[2, 3],
+            stride_twin=0xFEED,
+            amplification_layer_word=7,
+            amplification_viewport_word=8,
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(4)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
         extras, restore = [(0x0320, 0x202), (0x2080, 0x21)], [(0x2080, 0x20)]
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs[:2],
-            'tess_programs': programs[2:],
-            'extras': extras,
-            'restore': restore,
-            'samplers': [],
-            'probe': {'index': 0, 'form': '', 'targets': 1, 'records': [{'regs': {0x1C00: 0x1000}}]},
-        }
+        record, ids, programs = make_probe(
+            rec, data, programs_count=4, regs={0x1C00: 0x1000}, extras=extras, restore=restore
+        )
+        record['tess_programs'] = programs[2:]
         back = directlink.pipeline_of(record, [0x1C00], ids, [])
         self.assertEqual((back['tess'], back['stride_twin']), ([2, 3], 0xFEED))
         self.assertEqual((back['amplification_layer_word'], back['amplification_viewport_word']), (7, 8))
@@ -342,47 +255,25 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(packfile.PIPELINE_V24.unpack_from(pipes, directlink.V24_AT), (2, 3, 0, 7, 8, 2, 6))
 
     def test_record_v24_tail_and_its_restore_pairs_in_the_blob(self):
-        rec = {
-            'key': 'samples=1 c0=80:15:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [(0x1A00, 9)],
-            'entries': [],
-            'push': [],
-            'vbs': [],
-            'set_size': 0,
-            'fetch': False,
-            'tess': [2, 3],
-            'stride_twin': 0x1234,
-            'amplification_layer_word': 3,
-            'amplification_viewport_word': 4,
-            'restore': [(0x2080, 0x20), (0x20C0, 0x30)],
-        }
+        rec = make_rec(
+            'samples=1 c0=80:15:0',
+            blob=[(0x1A00, 9)],
+            tess=[2, 3],
+            stride_twin=0x1234,
+            amplification_layer_word=3,
+            amplification_viewport_word=4,
+            restore=[(0x2080, 0x20), (0x20C0, 0x30)],
+        )
         pipes, blob, _, _ = packfile.pipeline_sections([rec])
         self.assertEqual(packfile.PIPELINE_V24.unpack_from(pipes, directlink.V24_AT), (2, 3, 0, 3, 4, 4, 2))
         self.assertEqual(blob, [0x1A00, 9, 0x2080, 0x20, 0x20C0, 0x30])
 
     def test_a_buffers_metal_address_words_round_trip(self):
-        rec = {
-            'key': 'samples=1 c0=80:15:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [],
-            'vbs': [],
-            'set_size': 0,
-            'fetch': False,
-            'guest_base_word': [7, 21],
-            'guest_base_slot': [5, 0x80 | 2],
-        }
+        rec = make_rec('samples=1 c0=80:15:0', guest_base_word=[7, 21], guest_base_slot=[5, 0x80 | 2])
         data = packfile.pipeline_bytes(rec, 0, 0)
         self.assertEqual(len(data), directlink.PIPELINE_BYTES)
         self.assertEqual(data[directlink.V36_AT :], bytes([7, 21, 0, 0, 5, 0x82, 0, 0]))
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        probe = {'index': 0, 'form': '', 'targets': 1, 'records': [{'regs': {}}]}
-        record = {'pipeline': data, 'key': rec['key'], 'programs': programs, 'samplers': [], 'probe': probe}
+        record, ids, _ = make_probe(rec, data)
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(back['guest_base_word'], [7, 21, 0, 0])
         self.assertEqual(back['guest_base_slot'], [5, 0x82, 0, 0])
@@ -391,41 +282,26 @@ class RecordsTest(unittest.TestCase):
         )
 
     def test_a_stride_twin_is_its_records_index_of_the_same_form(self):
-        base = {'vs': 0, 'fs': 1, 'blob': [], 'entries': [], 'push': [], 'vbs': [], 'set_size': 0, 'fetch': False}
         twin_key = 'samples=1 c0=80:15:0 a0=30:0:1:4096:1:1 | v t | f u'
         twin = packfile.key_hash({'key': twin_key})
         pipes = [
-            dict(base, key='samples=1 c0=80:15:0 | v a | f b', stride_twin=twin),
-            dict(base, key='samples=1 c0=80:15:0 | v a | f b', form='barrier', stride_twin=twin),
-            dict(base, key='samples=1 c0=80:15:0 | v c | f d', stride_twin=0x1234),
-            dict(base, key=twin_key),
-            dict(base, key=twin_key, form='barrier'),
+            make_rec('samples=1 c0=80:15:0 | v a | f b', stride_twin=twin),
+            make_rec('samples=1 c0=80:15:0 | v a | f b', form='barrier', stride_twin=twin),
+            make_rec('samples=1 c0=80:15:0 | v c | f d', stride_twin=0x1234),
+            make_rec(twin_key),
+            make_rec(twin_key, form='barrier'),
         ]
         self.assertEqual(packfile.twin_indices(pipes), [4, 5, 0, 0, 0])
 
     def test_record_v22_written_formats_round_trip(self):
-        rec = {
-            'key': 'samples=1 c0=80:15:0 | v a | f b | wtex=1:23',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [handle(('slot', 1))],
-            'push': [],
-            'vbs': [],
-            'set_size': 256,
-            'fetch': False,
-            'written_format': [0, 23] + [0] * 14,
-        }
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': [], 'gprs': 24, 'bound_textures': 0} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
+        rec = make_rec(
+            'samples=1 c0=80:15:0 | v a | f b | wtex=1:23',
+            entries=[handle(('slot', 1))],
+            set_size=256,
+            written_format=[0, 23] + [0] * 14,
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': {'index': 0, 'form': '', 'targets': 1, 'records': [{'regs': {}}]},
-        }
+        record, ids, _ = make_probe(rec, data, prog_extra={'gprs': 24, 'bound_textures': 0})
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(back['written_format'], rec['written_format'])
         self.assertEqual(packfile.pipeline_bytes(back, 0, 0), data)
@@ -454,17 +330,7 @@ class RecordsTest(unittest.TestCase):
         )
 
     def test_a_variant_record_lies_under_its_states_key_and_is_named(self):
-        own = {
-            'key': 'samples=1 ds=260/260 c0=80:15:0 | v a | f b',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [],
-            'vbs': [],
-            'set_size': 0,
-            'fetch': True,
-        }
+        own = make_rec('samples=1 ds=260/260 c0=80:15:0 | v a | f b', fetch=True)
         tests = {**own, 'key': own['key'] + ' | tests=3'}
         self.assertEqual(packfile.key_hash(tests), packfile.key_hash(own))
         pipes, _, strings, _ = packfile.pipeline_sections([own, tests])
@@ -476,39 +342,21 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(strings[name:].split(b'\0')[0], b' | tests=3')
 
     def test_ordered_storage_metadata_round_trip_and_explicit_registers(self):
-        rec = {
-            'key': 'samples=1 c0=81:15:0:1:0:0:1:0:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [handle(('fetch', 0))],
-            'push': [],
-            'vbs': [],
-            'set_size': 256,
-            'fetch': True,
-            'storage_mask': 1,
-            'storage_write_mask': 1,
-            'storage_samples': 1,
-            'storage_tests': 2,
-            'storage_tic': [0x24912] + [0] * 7,
-            'storage_blend_mask': 1,
-            'storage_blend_model': 71,
-        }
+        rec = make_rec(
+            'samples=1 c0=81:15:0:1:0:0:1:0:0',
+            entries=[handle(('fetch', 0))],
+            set_size=256,
+            fetch=True,
+            storage_mask=1,
+            storage_write_mask=1,
+            storage_samples=1,
+            storage_tests=2,
+            storage_tic=[0x24912] + [0] * 7,
+            storage_blend_mask=1,
+            storage_blend_model=71,
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': {
-                'index': 0,
-                'form': '',
-                'targets': 1,
-                'records': [{'regs': {0x0210: 1, 0x0754: 1, 0x1224: 2, 0x1A00: 0}}],
-            },
-        }
+        record, ids, _ = make_probe(rec, data, regs={0x0210: 1, 0x0754: 1, 0x1224: 2, 0x1A00: 0})
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(back['storage_mask'], 1)
         self.assertEqual(back['storage_write_mask'], 1)
@@ -520,18 +368,7 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(directlink.PIPELINE.unpack_from(packfile.pipeline_bytes(back, 0, 0))[-1] & 8, 8)
 
     def test_legacy_records_do_not_claim_push_metadata(self):
-        rec = {
-            'key': 'samples=1',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [],
-            'push': [],
-            'vbs': [],
-            'set_size': 0,
-            'fetch': False,
-        }
-        data = packfile.pipeline_bytes(rec, 0, 0)
+        data = packfile.pipeline_bytes(make_rec('samples=1'), 0, 0)
         self.assertEqual(directlink.PIPELINE.unpack_from(data)[-1] & 4, 0)
         v21, v20 = directlink.V21_AT, directlink.V20_AT
         self.assertEqual(data[v20 - 8 : v20 - 4], bytes(4))
@@ -547,38 +384,26 @@ class RecordsTest(unittest.TestCase):
         )
 
     def test_shader_test_views_and_push_placements_round_trip(self):
-        rec = {
-            'key': 'samples=4 ds=260/260 c0=80:15:0',
-            'vs': 0,
-            'fs': 1,
-            'blob': [],
-            'entries': [handle(('fetch', 0)), handle(('depth_test', 0)), handle(('stencil_test', 0))],
-            'push': [(0x700 + 4 * i, i) for i in range(8)],
-            'vbs': [],
-            'set_size': 256,
-            'fetch': True,
-            'push_metadata': True,
-            'storage_mask': 1,
-            'storage_write_mask': 1,
-            'storage_samples': 4,
-            'storage_tests': 4,
-            'storage_tic': [0x24912] + [0] * 7,
-            'depth_test_word': 1,
-            'stencil_test_word': 5,
-            'test_flags': 3,
-            'depth_tic': 100,
-            'stencil_tic': 13,
-        }
+        rec = make_rec(
+            'samples=4 ds=260/260 c0=80:15:0',
+            entries=[handle(('fetch', 0)), handle(('depth_test', 0)), handle(('stencil_test', 0))],
+            push=[(0x700 + 4 * i, i) for i in range(8)],
+            set_size=256,
+            fetch=True,
+            push_metadata=True,
+            storage_mask=1,
+            storage_write_mask=1,
+            storage_samples=4,
+            storage_tests=4,
+            storage_tic=[0x24912] + [0] * 7,
+            depth_test_word=1,
+            stencil_test_word=5,
+            test_flags=3,
+            depth_tic=100,
+            stencil_tic=13,
+        )
         data = packfile.pipeline_bytes(rec, 0, 0)
-        programs = [{'image': bytes([i]), 'data': b'', 'cbufs': []} for i in range(2)]
-        ids = {directlink.program_id(p): i for i, p in enumerate(programs)}
-        record = {
-            'pipeline': data,
-            'key': rec['key'],
-            'programs': programs,
-            'samplers': [],
-            'probe': {'index': 0, 'form': '', 'targets': 1, 'records': [{'regs': {0x0754: 20, 0x1224: 2}}]},
-        }
+        record, ids, _ = make_probe(rec, data, regs={0x0754: 20, 0x1224: 2})
         back = directlink.pipeline_of(record, [], ids, [])
         self.assertEqual(
             [entry['tex'] for entry in back['entries']], [('fetch', 0), ('depth_test', 0), ('stencil_test', 0)]

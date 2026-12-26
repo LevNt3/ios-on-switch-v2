@@ -21,7 +21,7 @@ struct XrRowsUnder16Test: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await XrRowsUnder16.observe(gpu)
             metrics.set("xr_rows16_made", r.made)
             guard r.made else { return [("no 550 over planes of rows 8 and 2", false)] }
@@ -55,7 +55,7 @@ struct YcbcrRowsUnder16StoresTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await YcbcrRowsUnder16Stores.observe(gpu)
             guard r.made else { return [("no 500 over planes of rows under 16 bytes", false)] }
             var counts: [(String, Int)] = []

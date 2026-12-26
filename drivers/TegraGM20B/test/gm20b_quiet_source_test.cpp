@@ -43,7 +43,7 @@ TEST(GM20BQuietSource, TheFenceInterruptsOnlyWhenItAnnounces)
 			       "semanticBound = events->semanticFence();"));
 	EXPECT_TRUE(job.before("semanticBound = events->semanticFence();",
 			       "switch_gpu_quiet_end(quiet, semanticBound,"));
-	EXPECT_TRUE(job.before("scanoutWrites |= switch_gpu_backing_scanned(bo->backing) != 0;",
+	EXPECT_TRUE(job.before("scanoutWrites |= switch_gpu_backing_scanned(backing) != 0;",
 			       "switch_gpu_quiet_end(quiet, semanticBound,"));
 	EXPECT_TRUE(job.has("scanoutWrites, closesGroup);"));
 	EXPECT_TRUE(job.has("!(head.flags & TegraGM20BJobAdmission) || (head.flags & "
@@ -74,7 +74,10 @@ TEST(GM20BQuietSource, EverySleepOnAUserChannelAsksFirst)
 	EXPECT_TRUE(room.before("switch_gpu_quiet_need(&chan->quiet, chan->submitted)",
 				"tgm_chan_wake_push(chan);"));
 	EXPECT_TRUE(room.before("tgm_chan_wake_push(chan);", "nvxnu_idle(seq, end)"));
-	EXPECT_TRUE(Block(unit("SwitchGpuClientRetirement.h"), "void AGXDeviceUserClient::retire(")
+	const std::string retirement = unit("SwitchGpuClientRetirement.h");
+	EXPECT_TRUE(Block(retirement, "void AGXDeviceUserClient::retire(")
+			    .has("snapshotBindingSlotLocked(record, slot);"));
+	EXPECT_TRUE(Block(retirement, "void AGXDeviceUserClient::snapshotBindingSlotLocked(")
 			    .has("tgm_chan_need(chans_[slot], "
 				 "uint32_t(record->snapshots[slot].value));"));
 	EXPECT_TRUE(CodeText(unit("TegraGM20BUserClient.cpp"))
@@ -137,7 +140,7 @@ TEST(GM20BQuietSource, WakeEntriesKeepTheSubmissionOrder)
 	EXPECT_TRUE(Block(quiet, "void tgm_chan_quiet_wake(")
 			    .before("tgm_gate_enter();", "tgm_chan_wake_push(chan);"));
 	const CodeText push = Block(quiet, "void tgm_chan_wake_push(");
-	EXPECT_TRUE(push.before("NON_STALL_INTERRUPT", "PUSH_KICK(push);"));
+	EXPECT_TRUE(push.before("NON_STALL_INTERRUPT", "gm20b_push_kick(&chan->chan);"));
 	EXPECT_TRUE(push.has("nvxnu_panic("));
 	EXPECT_TRUE(Block(unit("TegraGM20BUserClientChannel.cpp"),
 			  "IOReturn AGXDeviceUserClient::channelCreate(")
@@ -171,8 +174,14 @@ TEST(GM20BPromiseSource, PresentsAndJobsOrderBehindWriterPromises)
 		Block(unit("SwitchGpuScanoutSnapshot.h"), "int add(switch_gpu_backing *backing)")
 			.before("switch_gpu_backing_snapshot_read_promises(", "tokens + count,"));
 	const CodeText job(unit("TegraGM20BUserClientJobSubmit.cpp"));
-	EXPECT_TRUE(job.before("keepPromises(record.promises, releases)",
-			       "switch_gpu_chan_submit_enter(chan);"));
+	// keepPromises runs inside the sleep gate and reholds before leaving on failure, so a writer blocked at a
+	// closed gate never disables give-up for a GPU reader sleep_fences() is draining.
+	EXPECT_TRUE(job.before("switch_gpu_chan_submit_enter(chan);",
+			       "keepPromises(record.promises, releases)"));
+	EXPECT_TRUE(
+		job.before("reholdPromises(record.promises);", "switch_gpu_chan_submit_leave();"));
+	EXPECT_TRUE(Block(unit("gpu_power.c"), "static void sleep_fences(void)")
+			    .before("tgm_promise_sleep_drain();", "for (;;) {"));
 	EXPECT_TRUE(job.before(
 		"events->captureDependencies(job.dependencies, dependencies);",
 		"switch_gpu_backing_promise_dependencies(&transaction, job.dependencies,"));
@@ -196,8 +205,8 @@ TEST(GM20BPromiseSource, PresentsAndJobsOrderBehindWriterPromises)
 	const CodeText kick =
 		Block(exec, "static inline __attribute__((always_inline)) int chan_exec_body(");
 	EXPECT_TRUE(kick.before("backing_waits(chan, dependencies, dependency_count, unsettled);",
-				"PUSH_KICK(&chan->chan.push);"));
-	EXPECT_TRUE(kick.before("PUSH_KICK(&chan->chan.push);",
+				"gm20b_push_kick(&chan->chan);"));
+	EXPECT_TRUE(kick.before("gm20b_push_kick(&chan->chan);",
 				"switch_gpu_chan_park_promises_locked(chan, dependencies, "
 				"dependency_count, unsettled);"));
 	const CodeText copy = Block(unit("gpu_present.c"), "static int present_copy(");
@@ -291,7 +300,10 @@ TEST(GM20BPromiseSource, PresentsAndJobsOrderBehindWriterPromises)
 	     {"../TegraVIC/SwitchVICJobs.cpp", "../TegraNVDEC/SwitchNVDECJobs.cpp"})
 		EXPECT_TRUE(CodeText(unit(reader))
 				    .before("switch_gpu_backing_promise_dependencies(&transaction,",
-					    "dependency.engine == SWITCH_GPU_ENGINE_PROMISE"));
+					    "dependencies.classify("));
+	EXPECT_TRUE(Block(unit("../TegraHost1x/SwitchHost1xDependencies.h"),
+			  "template <class Producers> int classify(")
+			    .has("dependency.engine == SWITCH_GPU_ENGINE_PROMISE"));
 	const CodeText ceCopy = Block(unit("TegraGM20BCopy.cpp"), "int submit(");
 	EXPECT_TRUE(ceCopy.before("queue.events.captureDependencies(queue.dependencies, count);",
 				  "switch_gpu_backing_promise_dependencies("));

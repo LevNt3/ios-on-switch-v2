@@ -109,4 +109,20 @@ TEST(GM20BTiledCache, SetSizeShadowCachesAndSkipsWithoutTiledCache)
     EXPECT_EQ(shadow, 0x00800040u);
 }
 
+TEST(GM20BTiledCache, TileSizeCompatibleAllowsSmallerTileForLowerBppWithoutFlush)
+{
+    const uint32_t t128x128 = gm20b::tiledCacheTileSize(4);
+    const uint32_t t64x128 = gm20b::tiledCacheTileSize(8);
+    const uint32_t t64x64 = gm20b::tiledCacheTileSize(16);
+    EXPECT_TRUE(gm20b::tiledCacheSizeCompatible(t64x128, 4));
+    EXPECT_TRUE(gm20b::tiledCacheSizeCompatible(t64x128, 8));
+    EXPECT_FALSE(gm20b::tiledCacheSizeCompatible(t64x128, 16));
+    EXPECT_TRUE(gm20b::tiledCacheSizeCompatible(t128x128, 4));
+    EXPECT_FALSE(gm20b::tiledCacheSizeCompatible(t128x128, 8));
+    EXPECT_TRUE(gm20b::tiledCacheSizeCompatible(t64x64, 4));
+    EXPECT_TRUE(gm20b::tiledCacheSizeCompatible(t64x64, 16));
+    EXPECT_FALSE(gm20b::tiledCacheSizeCompatible(t64x64, 24));
+    EXPECT_TRUE(gm20b::tiledCacheSizeCompatible(t128x128, 0));
+}
+
 }  // namespace

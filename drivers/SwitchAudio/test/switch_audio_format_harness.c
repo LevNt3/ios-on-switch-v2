@@ -145,6 +145,11 @@ int SWITCH_AUDIO_HARNESS(h_is_44k_family)(uint32_t rate)
     return switch_audio_is_44k_family(rate);
 }
 
+uint32_t SWITCH_AUDIO_HARNESS(h_scale_frames)(uint32_t frames_at_48k, uint32_t rate)
+{
+    return switch_audio_scale_frames(frames_at_48k, rate);
+}
+
 int32_t SWITCH_AUDIO_HARNESS(h_mvc_linear_db_q8)(int32_t millidb)
 {
     return switch_audio_mvc_linear_db_q8(millidb);

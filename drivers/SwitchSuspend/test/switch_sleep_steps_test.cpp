@@ -26,6 +26,9 @@ TEST(SwitchSleepSteps, EachStepHasItsOwnName)
         {SWITCH_STEP_DISPLAY_CLOCKS_OFF, "display clocks off"},
         {SWITCH_STEP_GPU_GATE, "gpu gate"},
         {SWITCH_STEP_GPU_DOWN, "gpu down"},
+        {SWITCH_STEP_GPU_WAKE_OPEN, "gpu wake open"},
+        {SWITCH_STEP_GPU_WAKE_ACR, "gpu wake acr"},
+        {SWITCH_STEP_GPU_WAKE_GR, "gpu wake gr"},
         {SWITCH_STEP_SLEEP, "sleep"},
         {SWITCH_STEP_SLEEP_RTC, "sleep rtc"},
         {SWITCH_STEP_SLEEP_BATTERY, "sleep battery"},
@@ -40,8 +43,15 @@ TEST(SwitchSleepSteps, EachStepHasItsOwnName)
         {SWITCH_STEP_RESUME_ACTIVE, "resume active"},
         {SWITCH_STEP_WAKE_I2C, "wake i2c"},
         {SWITCH_STEP_WAKE_SD, "wake sd"},
+        {SWITCH_STEP_GPU_WAKE_POWER, "gpu wake power"},
+        {SWITCH_STEP_GPU_WAKE_M1, "gpu wake m1"},
+        {SWITCH_STEP_GPU_WAKE_CLOCK, "gpu wake clock"},
+        {SWITCH_STEP_GPU_WAKE_DEVICE, "gpu wake device"},
+        {SWITCH_STEP_GPU_WAKE_NVKM, "gpu wake nvkm"},
+        {SWITCH_STEP_GPU_WAKE_FENCE, "gpu wake fence"},
         {SWITCH_STEP_WAKE_BATTERY, "wake battery"},
         {SWITCH_STEP_WAKE_ALS, "wake als"},
+        {SWITCH_STEP_WAKE_MEDIA, "wake media"},
         {SWITCH_STEP_AWAKE, "awake"},
     };
 
@@ -58,8 +68,14 @@ TEST(SwitchSleepSteps, PhasesMatchThePowerTrail)
     EXPECT_LE(code(SWITCH_STEP_SYSTEM_SUSPEND), 0x3fu);
     EXPECT_EQ(code(SWITCH_STEP_RESUME), 0x40u);
     EXPECT_LE(code(SWITCH_STEP_WAKE_SD), 0x4fu);
+    EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_POWER), 0x4au);
+    EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_FENCE), 0x4fu);
+    EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_OPEN), 0x0cu);
+    EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_ACR), 0x0du);
+    EXPECT_EQ(code(SWITCH_STEP_GPU_WAKE_GR), 0x0eu);
     EXPECT_EQ(code(SWITCH_STEP_WAKE_BATTERY), 0x50u);
-    EXPECT_LT(code(SWITCH_STEP_WAKE_ALS), code(SWITCH_STEP_AWAKE));
+    EXPECT_LT(code(SWITCH_STEP_WAKE_ALS), code(SWITCH_STEP_WAKE_MEDIA));
+    EXPECT_EQ(code(SWITCH_STEP_WAKE_MEDIA), 0x5eu);
     EXPECT_EQ(code(SWITCH_STEP_AWAKE), 0x5fu);
 }
 
@@ -75,17 +91,15 @@ TEST(SwitchSleepSteps, NamesAreUniqueAndOnlyForSteps)
         EXPECT_TRUE(seen.insert(name).second) << name;
         EXPECT_TRUE((value >= 0x01u && value <= 0x0fu) || (value >= 0x20u && value <= 0x5fu)) << value;
     }
-    const unsigned steps = (code(SWITCH_STEP_GPU_DOWN) - code(SWITCH_STEP_SLEEP_WATCHDOG) + 1) +
+    const unsigned steps = (code(SWITCH_STEP_GPU_WAKE_GR) - code(SWITCH_STEP_SLEEP_WATCHDOG) + 1) +
                            (code(SWITCH_STEP_SLEEP_RTC) - code(SWITCH_STEP_SLEEP) + 1) +
                            (code(SWITCH_STEP_SYSTEM_SUSPEND) - code(SWITCH_STEP_SLEEP_BATTERY) + 1) +
-                           (code(SWITCH_STEP_WAKE_SD) - code(SWITCH_STEP_RESUME) + 1) +
-                           (code(SWITCH_STEP_WAKE_ALS) - code(SWITCH_STEP_WAKE_BATTERY) + 1) + 1;
+                           (code(SWITCH_STEP_GPU_WAKE_FENCE) - code(SWITCH_STEP_RESUME) + 1) +
+                           (code(SWITCH_STEP_WAKE_MEDIA) - code(SWITCH_STEP_WAKE_BATTERY) + 1) + 1;
     EXPECT_EQ(named, steps);
     EXPECT_EQ(switch_sleep_step_name(0x00), nullptr);
-    EXPECT_EQ(switch_sleep_step_name(0x0c), nullptr);
+    EXPECT_EQ(switch_sleep_step_name(0x0f), nullptr);
     EXPECT_EQ(switch_sleep_step_name(0x3d), nullptr);
-    EXPECT_EQ(switch_sleep_step_name(0x4a), nullptr);
-    EXPECT_EQ(switch_sleep_step_name(0x5e), nullptr);
 }
 
 }  // namespace

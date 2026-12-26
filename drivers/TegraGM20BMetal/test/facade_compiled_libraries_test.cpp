@@ -24,11 +24,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 void consume(LibraryCompiler &compiler, id<MTLDevice> device, id<MTLFunction> function, NSArray *linked = nil,
              bool stageInput = false)
 {
@@ -148,7 +143,19 @@ void sourceLibrary()
     EXPECT_EQ(options.find("-fmodules-cache-path"), std::string_view::npos) << options;
 
     EXPECT_TRUE([device newLibraryWithSource:source options:nil error:&error] != nil) << text(error);
-    EXPECT_EQ(compiler.asked.size(), 1u) << "the second library of the source is the store's";
+    EXPECT_EQ(compiler.asked.size(), 1u) << "the second library of the source is cached";
+
+    // In-process cache serves repeat requests even if the compiler store is unavailable.
+    const uint8_t *savedStore = kernel_model::model.store;
+    const uint64_t savedBytes = kernel_model::model.storeBytes;
+    kernel_model::model.store = nullptr;
+    kernel_model::model.storeBytes = 0;
+    id<MTLLibrary> fromCache = [device newLibraryWithSource:source options:nil error:&error];
+    EXPECT_TRUE(fromCache != nil) << text(error);
+    EXPECT_NE(fromCache, library) << "each call receives an independent library wrapper";
+    EXPECT_EQ(compiler.asked.size(), 1u);
+    kernel_model::model.store = savedStore;
+    kernel_model::model.storeBytes = savedBytes;
 
     MTLCompileOptions *options2 = [MTLCompileOptions new];
     options2.preprocessorMacros = @{@"TILE" : @16, @"NAME" : @"a b"};
@@ -421,6 +428,11 @@ void filterLibrary()
     linked[1] = {"mul", reinterpret_cast<const uint8_t *>(kMul.data()), kMul.size(), false, {}};
     const std::vector<uint8_t> request = switch_metal::imageFilterLinkRequest(linked);
     EXPECT_EQ(compiler.asked[0].codeGen, std::string(request.begin(), request.end()));
+    id<MTLLibrary> cachedFilter = ((id (*)(id, SEL, NSArray *, const void *, NSError **))objc_msgSend)(
+        device, sel_registerName("newLibraryWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:"),
+        @[ [functions newFunctionWithName:@"add"], [functions newFunctionWithName:@"mul"] ], infos, &error);
+    EXPECT_TRUE(cachedFilter != nil) << text(error);
+    EXPECT_EQ(compiler.asked.size(), 1u);
     consume(compiler, device, [library newFunctionWithName:@"ciKernelMain"]);
 }
 

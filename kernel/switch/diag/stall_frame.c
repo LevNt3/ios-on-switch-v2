@@ -86,19 +86,6 @@ static void frame_watch(unsigned int which, thread_t thread, task_t task)
     }
 }
 
-static thread_t main_thread(task_t task)
-{
-    thread_t thread = THREAD_NULL;
-
-    task_lock(task);
-    if (!queue_empty(&task->threads)) {
-        thread = (thread_t)queue_first(&task->threads);
-        thread_reference(thread);
-    }
-    task_unlock(task);
-    return thread;
-}
-
 void switch_stall_frame_role(task_t task, int role)
 {
     char name[32];
@@ -106,7 +93,7 @@ void switch_stall_frame_role(task_t task, int role)
     unsigned place = SWITCH_FOCAL_PLACES;
 
     if (role == TASK_FOREGROUND_APPLICATION) {
-        if ((thread = main_thread(task)) == THREAD_NULL) {
+        if ((thread = switch_task_main_thread(task)) == THREAD_NULL) {
             return;
         }
         switch_task_name(task, name, sizeof(name));
@@ -180,12 +167,7 @@ void switch_stall_frame(uint64_t last_present)
 
 static uint64_t ms_between(uint64_t from, uint64_t to)
 {
-    uint64_t ns = 0;
-
-    if (to > from) {
-        absolutetime_to_nanoseconds(to - from, &ns);
-    }
-    return ns / NSEC_PER_MSEC;
+    return to > from ? switch_abs_to_ms(to - from) : 0;
 }
 
 static void frame_write_one(const struct frame_report *r, unsigned int i, const struct stall_cpu *cpus)

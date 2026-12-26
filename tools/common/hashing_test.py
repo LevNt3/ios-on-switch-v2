@@ -41,6 +41,18 @@ class Sha256File(unittest.TestCase):
         )
         self.assertEqual(hashing.sha256_files([]), [])
 
+    def test_copy_and_sha256_matches_hashlib_and_copies_bytes(self):
+        for size in (0, 1, hashing.CHUNK - 1, hashing.CHUNK, hashing.CHUNK + 1, 2 * hashing.CHUNK + 7):
+            with self.subTest(size=size):
+                src, data = self.write(f'src_{size}.bin', size)
+                dst = self.root / f'dst_{size}.bin'
+                seen = []
+                copied, digest = hashing.copy_and_sha256(src, dst, seen.append)
+                self.assertEqual(copied, len(data))
+                self.assertEqual(sum(seen), len(data))
+                self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+                self.assertEqual(dst.read_bytes(), data)
+
     def test_a_missing_file_raises(self):
         with self.assertRaises(FileNotFoundError):
             hashing.sha256_file(self.root / 'absent')

@@ -6,6 +6,7 @@
 #include "SwitchVICDecodeOutput.h"
 #include "SwitchVICJobs.h"
 #include "SwitchVICMapping.h"
+#include "SwitchVICSlotPool.h"
 #include "SwitchVICSurfaceAccess.h"
 #include "SwitchVICTransform.h"
 #include "TegraVICRequest.h"
@@ -28,6 +29,8 @@ struct DecodeOutput {
     void *context;
 };
 
+SwitchVICSlotPool<DecodeOutput, 8> gDecodeOutputPool;
+
 void release(DecodeOutput *work)
 {
     if (__atomic_sub_fetch(&work->refs, 1, __ATOMIC_ACQ_REL))
@@ -35,7 +38,7 @@ void release(DecodeOutput *work)
     for (auto *mapping : work->mappings)
         switch_vic_mapping_release(mapping);
     switch_vic_surface_release_access(&work->access);
-    IODelete(work, DecodeOutput, 1);
+    gDecodeOutputPool.release(work);
 }
 
 void completed(void *context, int status)
@@ -145,7 +148,7 @@ int switch_vic_decode_output(const TegraVICSurface *destination, const SwitchVIC
         *why = "VIC is not up";
         return -19;
     }
-    auto *work = IONewZero(DecodeOutput, 1);
+    auto *work = gDecodeOutputPool.acquire();
     if (!work) {
         *why = "memory";
         return -12;

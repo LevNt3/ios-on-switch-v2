@@ -1,5 +1,96 @@
 import Darwin
 import Foundation
+import HWTestCore
+
+public final class IOKitClient: @unchecked Sendable {
+    typealias Matching = @convention(c) (UnsafePointer<CChar>) -> UnsafeMutableRawPointer?
+    typealias Service = @convention(c) (mach_port_t, UnsafeMutableRawPointer?) -> mach_port_t
+    typealias Open =
+        @convention(c) (mach_port_t, mach_port_t, UInt32, UnsafeMutablePointer<mach_port_t>) -> kern_return_t
+    typealias Release = @convention(c) (mach_port_t) -> kern_return_t
+    typealias Call =
+        @convention(c) (
+            mach_port_t, UInt32, UnsafeRawPointer?, Int, UnsafeMutableRawPointer?, UnsafeMutablePointer<Int>?
+        ) -> kern_return_t
+
+    private var connection: mach_port_t
+    private let callStruct: Call
+    private let closeFunction: Release
+
+    private init(connection: mach_port_t, callStruct: Call, closeFunction: Release) {
+        self.connection = connection
+        self.callStruct = callStruct
+        self.closeFunction = closeFunction
+    }
+
+    deinit { close() }
+
+    public func close() {
+        guard connection != 0 else { return }
+        _ = closeFunction(connection)
+        connection = 0
+    }
+
+    public static func open(service serviceName: String, type: UInt32 = 0) -> Result<IOKitClient, TestFailure> {
+        guard let iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW),
+              let matching = dlsym(iokit, "IOServiceMatching"),
+              let service = dlsym(iokit, "IOServiceGetMatchingService"),
+              let open = dlsym(iokit, "IOServiceOpen"),
+              let release = dlsym(iokit, "IOObjectRelease"),
+              let close = dlsym(iokit, "IOServiceClose"),
+              let call = dlsym(iokit, "IOConnectCallStructMethod")
+        else { return .failure(TestFailure("no IOKit")) }
+        let matched = unsafeBitCast(service, to: Service.self)(
+            0, unsafeBitCast(matching, to: Matching.self)(serviceName)
+        )
+        guard matched != 0 else { return .failure(TestFailure("no \(serviceName) service")) }
+        var connection: mach_port_t = 0
+        let kr = unsafeBitCast(open, to: Open.self)(matched, mach_task_self_, type, &connection)
+        _ = unsafeBitCast(release, to: Release.self)(matched)
+        guard kr == KERN_SUCCESS else {
+            return .failure(TestFailure("open \(String(UInt32(bitPattern: kr), radix: 16))"))
+        }
+        return .success(
+            IOKitClient(
+                connection: connection, callStruct: unsafeBitCast(call, to: Call.self),
+                closeFunction: unsafeBitCast(close, to: Release.self)
+            )
+        )
+    }
+
+    public func send(_ selector: UInt32, _ input: [UInt8], replyBytes: Int) -> (kern_return_t, [UInt8], Int) {
+        var output = [UInt8](repeating: 0, count: max(replyBytes, 1))
+        var size = replyBytes
+        let kr = input.withUnsafeBytes { inBytes in
+            output.withUnsafeMutableBytes { outBytes in
+                callStruct(
+                    connection, selector, inBytes.baseAddress, inBytes.count,
+                    replyBytes > 0 ? outBytes.baseAddress : nil, &size
+                )
+            }
+        }
+        return (kr, Array(output.prefix(replyBytes)), size)
+    }
+
+    public func callExact(
+        _ selector: UInt32, _ input: [UInt8], replyBytes: Int, label: String = "call"
+    ) -> Result<[UInt8], TestFailure> {
+        let (kr, output, size) = send(selector, input, replyBytes: replyBytes)
+        guard kr == KERN_SUCCESS, size == replyBytes else {
+            return .failure(TestFailure("\(label) \(String(UInt32(bitPattern: kr), radix: 16)) size \(size)"))
+        }
+        return .success(output)
+    }
+
+    public static func callExact(
+        service: String, selector: UInt32, _ input: [UInt8], replyBytes: Int, label: String = "call"
+    ) -> Result<[UInt8], TestFailure> {
+        open(service: service).flatMap { client in
+            defer { client.close() }
+            return client.callExact(selector, input, replyBytes: replyBytes, label: label)
+        }
+    }
+}
 
 /// A TegraGM20B connection of the test's own (drivers/TegraGM20B/TegraGM20BABI.h's wire form): IOKit through dlsym,
 /// which the iOS SDK has no headers for. Debug kernels answer the methods kept out of that header (the scanout
@@ -16,17 +107,6 @@ public final class GPUConnection {
         }
     }
 
-    typealias Matching = @convention(c) (UnsafePointer<CChar>) -> UnsafeMutableRawPointer?
-    typealias Service = @convention(c) (mach_port_t, UnsafeMutableRawPointer?) -> mach_port_t
-    typealias Open =
-        @convention(c) (mach_port_t, mach_port_t, UInt32, UnsafeMutablePointer<mach_port_t>) ->
-        kern_return_t
-    typealias Release = @convention(c) (mach_port_t) -> kern_return_t
-    typealias Call =
-        @convention(c) (
-            mach_port_t, UInt32, UnsafeRawPointer?, Int, UnsafeMutableRawPointer?, UnsafeMutablePointer<Int>?
-        ) -> kern_return_t
-
     public static let kIOReturnUnsupported = kern_return_t(bitPattern: 0xe000_02c7)
     static let openType: UInt32 = 0x4e56
     static let tunnelMagic: UInt32 = 0x4e56_544e
@@ -35,38 +115,19 @@ public final class GPUConnection {
     static let unmapMethod: UInt32 = 13
     static let mapReadOnly: UInt32 = 1
 
-    let connection: mach_port_t
-    let callStruct: Call
-    let close: Release
+    let client: IOKitClient
     /// The first selector the sandbox admits, which carries every method with the tunnel's prefix; nil: none answered
     /// the probe, and each method goes by its own selector.
     var tunnel: UInt32?
 
     public init?() {
-        guard let iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW),
-              let matching = dlsym(iokit, "IOServiceMatching"), let service = dlsym(
-                  iokit,
-                  "IOServiceGetMatchingService"
-              ),
-              let open = dlsym(iokit, "IOServiceOpen"), let release = dlsym(iokit, "IOObjectRelease"),
-              let close = dlsym(iokit, "IOServiceClose"), let call = dlsym(iokit, "IOConnectCallStructMethod")
-        else { return nil }
-        let accelerator = unsafeBitCast(service, to: Service.self)(
-            0, unsafeBitCast(matching, to: Matching.self)("IOAcceleratorES")
-        )
-        guard accelerator != 0 else { return nil }
-        var connection: mach_port_t = 0
-        let kr = unsafeBitCast(open, to: Open.self)(accelerator, mach_task_self_, Self.openType, &connection)
-        _ = unsafeBitCast(release, to: Release.self)(accelerator)
-        guard kr == KERN_SUCCESS else { return nil }
-        self.connection = connection
-        callStruct = unsafeBitCast(call, to: Call.self)
-        self.close = unsafeBitCast(close, to: Release.self)
+        guard case .success(let opened) = IOKitClient.open(service: "IOAcceleratorES", type: Self.openType) else {
+            return nil
+        }
+        client = opened
         let probe = Self.words([Self.tunnelMagic, Self.tunnelProbe])
         tunnel = (0 ..< 256).map(UInt32.init).first { send($0, probe, 0).0 == KERN_SUCCESS }
     }
-
-    deinit { _ = close(connection) }
 
     public func map(_ token: UInt32, bytes: Int, readOnly: Bool = true) -> Mapping? {
         let flags: UInt32 = readOnly ? Self.mapReadOnly : 0
@@ -94,13 +155,7 @@ public final class GPUConnection {
     }
 
     func send(_ selector: UInt32, _ input: [UInt8], _ outputSize: Int) -> (kern_return_t, [UInt8]) {
-        var output = [UInt8](repeating: 0, count: outputSize)
-        var size = outputSize
-        let kr = input.withUnsafeBytes { inBytes in
-            output.withUnsafeMutableBytes { outBytes in
-                callStruct(connection, selector, inBytes.baseAddress, inBytes.count, outBytes.baseAddress, &size)
-            }
-        }
+        let (kr, output, _) = client.send(selector, input, replyBytes: outputSize)
         return (kr, output)
     }
 

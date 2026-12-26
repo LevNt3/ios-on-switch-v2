@@ -18,11 +18,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 // name:type:index:(r)equired or (o)ptional, in name order
 std::string constants(id<MTLFunction> f)
 {

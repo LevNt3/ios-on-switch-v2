@@ -1,0 +1,120 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//kernel/rules:package.bzl", "ios_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files([
+    "com.brunostjohn.switch.aotd.plist",
+])
+
+ios_binary(
+    name = "switch-aotd",
+    srcs = [
+        "aot_index.c",
+        "aot_policy.c",
+        "aotd.c",
+        "//translate/arm64e:macho_aot_c_srcs",
+    ],
+    out = "switch-aotd",
+    hdrs = [
+        "aot_index.h",
+        "aot_policy.h",
+        "//kernel/switch:include/switch/a64x_aot.h",
+        "//kernel/switch:include/switch/bolt_arena.h",
+        "//kits/SwitchEndian:SwitchHex.h",
+        "//translate/arm64e:macho_hdrs",
+    ],
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I.",
+        "-Ikernel/switch/include",
+        "-Itranslate/arm64e/a64x",
+        "-Itranslate/arm64e/macho",
+        "-Itranslate/arm64e/opt",
+    ],
+    pagesize = "4096",
+    sign_identifier = "com.brunostjohn.switch.aotd",
+    deps = [
+        "//translate/arm64e:a64x",
+        "//translate/arm64e/opt:a64opt",
+    ],
+)
+
+filegroup(
+    name = "overlay_files",
+    srcs = [
+        "com.brunostjohn.switch.aotd.plist",
+    ],
+)
+
+host_library(
+    name = "aot_index",
+    srcs = [
+        "aot_index.c",
+        "//kits/SwitchEndian:SwitchHex.h",
+    ],
+    hdrs = ["aot_index.h"],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    includes = ["."],
+)
+
+host_test(
+    name = "aot_index_test",
+    srcs = ["aot_index_test.cpp"],
+    deps = [
+        ":aot_index",
+        "//translate/arm64e:macho",
+    ],
+)
+
+host_library(
+    name = "aot_policy",
+    srcs = ["aot_policy.c"],
+    hdrs = ["aot_policy.h"],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    includes = ["."],
+)
+
+host_test(
+    name = "aot_policy_test",
+    srcs = ["aot_policy_test.cpp"],
+    data = [
+        "aotd.c",
+        "com.brunostjohn.switch.aotd.plist",
+    ],
+    deps = [":aot_policy"],
+)
+
+cc_binary(
+    name = "aot_opt_target",
+    srcs = ["aot_opt_target.c"],
+    copts = [
+        "-O2",
+        "-mcpu=apple-a12",
+    ],
+)
+
+host_test(
+    name = "aot_opt_exec_test",
+    srcs = ["aot_opt_exec_test.cpp"],
+    data = [":aot_opt_target"],
+    deps = ["//translate/arm64e:macho"],
+)

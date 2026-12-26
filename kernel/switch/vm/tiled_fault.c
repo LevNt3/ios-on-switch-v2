@@ -18,7 +18,7 @@
 extern int tegra_gm20b_tiled_cpu_fault(void *task, uint64_t vaddr, uint64_t pa, uint32_t prot) __attribute__((weak));
 
 uint32_t switch_vm_tiled_live;
-uint16_t switch_vm_tiled_counts[SWITCH_VM_TILED_BUCKETS];
+uint8_t switch_vm_tiled_counts[SWITCH_VM_TILED_BUCKETS];
 
 void switch_vm_tiled_mark_pages(const uint64_t *pas, uint32_t npages, int mark)
 {
@@ -34,9 +34,9 @@ void switch_vm_tiled_mark_pages(const uint64_t *pas, uint32_t npages, int mark)
         last_pn = pn;
         const uint32_t b = switch_vm_tiled_bucket(pn);
         if (mark) {
-            __atomic_add_fetch(&switch_vm_tiled_counts[b], 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&switch_vm_tiled_counts[b], 1u, __ATOMIC_RELAXED);
         } else {
-            __atomic_sub_fetch(&switch_vm_tiled_counts[b], 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_sub(&switch_vm_tiled_counts[b], 1u, __ATOMIC_RELAXED);
         }
     }
     if (mark) {
@@ -51,6 +51,8 @@ void switch_vm_disconnect_pages(const uint64_t *pas, uint32_t npages)
     if (!pas || !npages) {
         return;
     }
+    ppnum_t batch[256];
+    unsigned int count = 0;
     uint32_t last_pn = UINT32_MAX;
     for (uint32_t i = 0; i < npages; ++i) {
         const uint32_t pn = (uint32_t)(pas[i] >> PAGE_SHIFT);
@@ -58,7 +60,14 @@ void switch_vm_disconnect_pages(const uint64_t *pas, uint32_t npages)
             continue;
         }
         last_pn = pn;
-        pmap_disconnect((ppnum_t)pn);
+        batch[count++] = (ppnum_t)pn;
+        if (count == (unsigned int)(sizeof(batch) / sizeof(batch[0]))) {
+            pmap_disconnect_batch(batch, count);
+            count = 0;
+        }
+    }
+    if (count > 0) {
+        pmap_disconnect_batch(batch, count);
     }
 }
 
@@ -96,8 +105,8 @@ static uint32_t wimg_to_cache_index(uint32_t wimg)
     }
 }
 
-int switch_vm_mapping_bounds(void *task_arg, uint64_t vaddr, uint64_t *start_out, uint64_t *end_out,
-                             uint32_t *wimg_out, int *writable_out)
+int switch_vm_mapping_bounds(void *task_arg, uint64_t vaddr, uint64_t *start_out, uint64_t *end_out, uint32_t *wimg_out,
+                             int *writable_out)
 {
     task_t task = (task_t)task_arg;
     if (task == TASK_NULL || !start_out || !end_out || !wimg_out || !writable_out) {

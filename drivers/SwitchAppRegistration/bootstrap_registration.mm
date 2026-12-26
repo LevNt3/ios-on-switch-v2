@@ -155,7 +155,7 @@ int switch_registration_request(NSArray<NSString *> *arguments)
     if (reply && xpc_get_type(reply) == XPC_TYPE_ERROR) {
         os_log_error(OS_LOG_DEFAULT, "SwitchAppRegistration: bootstrap request failed: %{public}s",
                      xpc_dictionary_get_string(reply, XPC_ERROR_KEY_DESCRIPTION));
-        return EX_UNAVAILABLE;
+        return reply == XPC_ERROR_CONNECTION_INTERRUPTED ? EX_TEMPFAIL : EX_UNAVAILABLE;
     }
     if (!reply || xpc_get_type(reply) != XPC_TYPE_DICTIONARY)
         return EX_UNAVAILABLE;

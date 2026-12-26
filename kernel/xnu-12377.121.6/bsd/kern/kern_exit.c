@@ -2036,9 +2036,13 @@ extern int get_system_inshutdown(void);
 static void
 native_switch_watchdogd_exit(proc_t p, int rv)
 {
-	/* At shutdown launchd's SIGTERM ends it (no crash), and the kernel's shutdown check stays Apple's. */
+	/* At shutdown launchd's SIGTERM/SIGKILL ends it before reboot(2) sets system_inshutdown. */
 	if (strncmp(p->p_name, "watchdogd", sizeof(p->p_name)) != 0 || (WIFEXITED(rv) && WEXITSTATUS(rv) == 0) ||
 	    get_system_inshutdown()) {
+		return;
+	}
+	if (WIFSIGNALED(rv) && (WTERMSIG(rv) == SIGTERM || WTERMSIG(rv) == SIGKILL) &&
+	    (p->p_exit_reason == OS_REASON_NULL || !_proc_is_fatal_reason(p->p_exit_reason))) {
 		return;
 	}
 	p->p_crash_behavior = 0;

@@ -276,4 +276,164 @@ TEST(SemanticPlan, PageSpacedPointerKeysKeepLookupProbesBounded)
         }
 }
 
+TEST(SemanticPlan, DirectRasterBindersAndDrawIndexedMatchRecordedCommands)
+{
+    SwitchMetalCommandPlan direct, recorded;
+    direct.recordRenderBegin(nullptr, 0);
+    recorded.record(cmd(OpRender), {});
+
+    const auto pushFloatWords = [](std::vector<uint64_t> &extra, std::initializer_list<float> vals) {
+        const size_t at = extra.size();
+        for (float v : vals) {
+            uint32_t u = 0;
+            memcpy(&u, &v, 4);
+            extra.push_back(u);
+        }
+        return at;
+    };
+    const auto pushDoubleWords = [](std::vector<uint64_t> &extra, std::initializer_list<double> vals) {
+        const size_t at = extra.size();
+        for (double v : vals) {
+            uint64_t u = 0;
+            memcpy(&u, &v, 8);
+            extra.push_back(u);
+        }
+        return at;
+    };
+
+    std::vector<uint64_t> extra;
+    direct.bindPipeline(object(0x10), object(0x20));
+    recorded.record(binding(OpPipeline, 0, 0, 0x10, 0x20), {});
+
+    direct.bindViewport(4.0, 8.0, 640.0, 360.0, 0.25, 0.75);
+    {
+        Cmd c = cmd(OpViewport);
+        c.x = pushDoubleWords(extra, {4.0, 8.0, 640.0, 360.0, 0.25, 0.75});
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindCull(2);
+    {
+        Cmd c = cmd(OpCull);
+        c.a = 2;
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindWinding(1);
+    {
+        Cmd c = cmd(OpWinding);
+        c.a = 1;
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindFillMode(1);
+    {
+        Cmd c = cmd(OpFillMode);
+        c.a = 1;
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindDepthClip(1);
+    {
+        Cmd c = cmd(OpDepthClip);
+        c.a = 1;
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+    {
+        Cmd c = cmd(OpBlendColor);
+        c.x = pushFloatWords(extra, {0.25f, 0.5f, 0.75f, 1.0f});
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindStencilRef(0x12, 0x34);
+    {
+        Cmd c = cmd(OpStencilRef);
+        c.a = 0x12;
+        c.b = 0x34;
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindDepthBias(1.5f, 2.5f, 0.5f);
+    {
+        Cmd c = cmd(OpDepthBias);
+        c.x = pushFloatWords(extra, {1.5f, 2.5f, 0.5f});
+        recorded.record(c, extra.data(), extra.size());
+    }
+    direct.bindScissor(10, 20, 100, 50);
+    recorded.bindScissor(10, 20, 100, 50);
+
+    // Draw 1: resolvesUses=true then resolveRenderDrawUses, matching OpDrawIndexed with resolvesUses=true.
+    direct.recordDrawIndexed(3, 36, 1, object(0x100), 64, 2, -4, 7, true);
+    direct.resolveRenderDrawUses(direct.draw(direct.size() - 1).state, [](auto add) {
+        add(object(0x300), gm20b::ResourceUse::Read, 0u);
+    });
+    {
+        Cmd c = cmd(OpDrawIndexed, 3);
+        c.a = 36;
+        c.b = 1;
+        c.c = 64;
+        c.obj = object(0x100);
+        c.x = extra.size();
+        extra.push_back(2);
+        extra.push_back(uint64_t(int64_t(-4)));
+        extra.push_back(7);
+        recorded.record(c, extra.data(), extra.size(), true);
+        recorded.resolveRenderDrawUses(recorded.draw(recorded.size() - 1).state, [](auto add) {
+            add(object(0x300), gm20b::ResourceUse::Read, 0u);
+        });
+    }
+
+    // Draw 2: unchanged render state (usesFinal=true) with a different index buffer must still record index use.
+    direct.recordDrawIndexed(3, 18, 0, object(0x200), 128, 1, 0, 0, true);
+    {
+        Cmd c = cmd(OpDrawIndexed, 3);
+        c.a = 18;
+        c.b = 0;
+        c.c = 128;
+        c.obj = object(0x200);
+        c.x = extra.size();
+        extra.push_back(1);
+        extra.push_back(0);
+        extra.push_back(0);
+        recorded.record(c, extra.data(), extra.size(), true);
+    }
+
+    direct.recordEnd();
+    recorded.record(cmd(OpEnd), {});
+
+    ASSERT_EQ(direct.size(), recorded.size());
+    ASSERT_EQ(direct.renderStates.size(), recorded.renderStates.size());
+    for (size_t at = 1; at <= 2; ++at) {
+        EXPECT_EQ(direct.operation(at).op, OpDrawIndexed);
+        const SwitchMetalPlanDraw &a = direct.draw(at), &b = recorded.draw(at);
+        EXPECT_EQ(a.primitive, b.primitive);
+        EXPECT_EQ(a.count, b.count);
+        EXPECT_EQ(a.indexType, b.indexType);
+        EXPECT_EQ(a.indices, b.indices);
+        EXPECT_EQ(a.indexOffset, b.indexOffset);
+        EXPECT_EQ(a.instances, b.instances);
+        EXPECT_EQ(a.baseVertex, b.baseVertex);
+        EXPECT_EQ(a.baseInstance, b.baseInstance);
+    }
+    const gm20b::RasterState &ra = direct.raster[direct.renderStates[direct.draw(1).state].raster];
+    const gm20b::RasterState &rb = recorded.raster[recorded.renderStates[recorded.draw(1).state].raster];
+    EXPECT_EQ(ra.set, rb.set);
+    EXPECT_EQ(ra.viewport, rb.viewport);
+    EXPECT_EQ(ra.viewports, rb.viewports);
+    EXPECT_EQ(ra.cull, rb.cull);
+    EXPECT_EQ(ra.winding, rb.winding);
+    EXPECT_EQ(ra.fill, rb.fill);
+    EXPECT_EQ(ra.depthClip, rb.depthClip);
+    EXPECT_EQ(ra.blend, rb.blend);
+    EXPECT_EQ(ra.stencil, rb.stencil);
+    EXPECT_EQ(ra.depthBias, rb.depthBias);
+
+    std::vector<void *> directUses, recordedUses;
+    direct.forEachUse(0, direct.size(), [&](void *obj, uint8_t) {
+        directUses.push_back(obj);
+    });
+    recorded.forEachUse(0, recorded.size(), [&](void *obj, uint8_t) {
+        recordedUses.push_back(obj);
+    });
+    std::sort(directUses.begin(), directUses.end());
+    std::sort(recordedUses.begin(), recordedUses.end());
+    EXPECT_EQ(directUses, recordedUses);
+    EXPECT_NE(std::find(directUses.begin(), directUses.end(), object(0x200)), directUses.end());
+}
+
 }  // namespace

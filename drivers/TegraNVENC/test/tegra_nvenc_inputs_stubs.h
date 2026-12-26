@@ -12,6 +12,11 @@ inline IOLock *IOLockAlloc()
     return new IOLock{};
 }
 
+inline void IOLockFree(IOLock *lock)
+{
+    delete lock;
+}
+
 inline void IOLockLock(IOLock *lock)
 {
     if (lock->held)

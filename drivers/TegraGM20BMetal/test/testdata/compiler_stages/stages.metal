@@ -39,6 +39,16 @@ fragment float4 stages_fetch_discard_fragment(StagesOut in [[stage_in]], float4 
     return fract(fetched + float4(in.uv, 0.25f, 0.5f));
 }
 
+fragment float4 stages_texel_read_fragment(StagesOut in [[stage_in]], texture2d<float, access::read> t [[texture(0)]])
+{
+    return t.read(uint2(in.position.xy));
+}
+
+fragment float4 stages_ms_read_fragment(StagesOut in [[stage_in]], texture2d_ms<float> t [[texture(0)]])
+{
+    return t.read(uint2(in.position.xy), 0);
+}
+
 kernel void stages_kernel(texture2d<float, access::read> t [[texture(0)]], device float4 *out [[buffer(0)]],
                           uint2 id [[thread_position_in_grid]])
 {
@@ -75,4 +85,32 @@ kernel void stages_texel_read(texture_buffer<float, access::read> t [[texture(0)
 {
     if (id < t.get_width())
         out[id] = t.read(id);
+}
+
+kernel void stages_srgb_sample(texture2d<float, access::sample> t [[texture(0)]],
+                               device float4 *out [[buffer(0)]], uint2 id [[thread_position_in_grid]])
+{
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    if (id.x < t.get_width() && id.y < t.get_height()) {
+        const float2 uv = (float2(id) + float2(0.25f, 0.5f)) / float2(t.get_width(), t.get_height());
+        out[id.y * t.get_width() + id.x] = t.sample(s, uv, level(0));
+    }
+}
+
+kernel void stages_srgb_write(texture2d<float, access::write> t [[texture(0)]],
+                              const device float4 *in [[buffer(0)]], uint2 id [[thread_position_in_grid]])
+{
+    if (id.x < t.get_width() && id.y < t.get_height())
+        t.write(in[id.y * t.get_width() + id.x], id);
+}
+
+kernel void stages_wide_shift(const device uint64_t *vals [[buffer(0)]], const device uint64_t *shifts [[buffer(1)]],
+                              device uint64_t *out [[buffer(2)]], uint id [[thread_position_in_grid]])
+{
+    const uint64_t v = vals[id];
+    const uint64_t sh = shifts[id] & 63ull;
+    const uint64_t lo = (v >> sh) | (v << (63ull - sh));
+    const ushort s16 = ushort(sh & 15ull);
+    const ushort v16 = ushort(v) >> s16;
+    out[id] = lo ^ uint64_t(v16) ^ uint64_t(popcount(v));
 }

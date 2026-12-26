@@ -162,9 +162,10 @@ TEST(DisplayPlanesSource, TheConsoleHoldKeepsTheScreen)
                             "return switch_console_hold != 0;"));
     const CodeText kick = Block(source, "void kickOnce()");
     EXPECT_TRUE(kick.before("planeDecide(request, pd);", "if (consoleHolds()) { kickHeld(request,"));
-    for (const char *taker : {"kickPlaneOnly(request, pd", "native_legacy_prepare_scanout()", "offerDirect(",
-                              "offerGpuCopy(", "startCopy(", "presentBlock();"})
-        EXPECT_TRUE(kick.before("kickHeld(request,", taker));
+    for (const char *taker : {"kickPlaneOnly(request, pd", "native_legacy_prepare_scanout()", "queueAsyncPrepare(",
+                              "offerDirect(", "offerGpuCopy(", "kickCpuOrVicFallback(", "presentBlock();"})
+        EXPECT_TRUE(kick.before("kickHeld(request,", taker)) << taker;
+    EXPECT_TRUE(Block(source, "bool kickCpuOrVicFallback(").has("startCopy("));
     const CodeText held = Block(source, "void kickHeld(const OriginalLegacySwapRequest *request, uint64_t kickAt)");
     EXPECT_TRUE(held.before("noteTaken(request, kickAt);", "retireUnshown(seqOf(request));"));
     EXPECT_TRUE(held.has("finishTransfer(request, true);"));
@@ -194,6 +195,7 @@ TEST(DisplayPlanesSource, PlaneSlotsHoldTheSurfaceTheyScan)
     const CodeText native(SourceText("../SwitchNativePlaneDisplay.h"));
     EXPECT_TRUE(native.before("switch_native_scanout_acquire(surface", "planeMapSnapshot(scanout, image)"));
     EXPECT_TRUE(native.has("surfaceLayout(surface, block, &scanout)"));
+    EXPECT_TRUE(native.before("tegra_gm20b_surface_hold(firstPa, &held)", "(held != 0) != wantTiled"));
     const CodeText layout = Block(planes, "static const tgm_layout *surfaceLayout(");
     EXPECT_TRUE(
         layout.before("scanout->allocation.pages[scanout->pitchOffset / 4096]", "memory->prepare(kIODirectionOut)"));
@@ -259,8 +261,8 @@ TEST(DisplayPlanesSource, RefusedLayoutsLoggedOnlyByDebugKernels)
                     "uint32_t, uint32_t, const native_planes::Limits &) {}"));
     const CodeText statsOn(Configured(totals, "SWITCH_FRAME_TIMELINE", true));
     const CodeText statsOff(Configured(totals, "SWITCH_FRAME_TIMELINE", false));
-    EXPECT_TRUE(statsOn.has("sysctl_register_oid(&planeTotalOids[i]);"));
-    EXPECT_FALSE(statsOff.has("sysctl_register_oid(&planeTotalOids[i]);"));
+    EXPECT_TRUE(statsOn.has("switch_sysctl_register_batch(planeTotalOids,"));
+    EXPECT_FALSE(statsOff.has("switch_sysctl_register_batch(planeTotalOids,"));
 }
 
 // Window B changes whose surface the GPU renders follow NativePlaneFence.h: they ride on the window A frame's present,
@@ -275,8 +277,10 @@ TEST(DisplayPlanesSource, WindowBWaitsForTheGpuOnSurfacesItRenders)
     EXPECT_TRUE(Block(source, "bool offerDirect(")
                     .before("copy.alsoWritten = planeNextAlsoWritten();", "offerWithCompletionFlip(copy, entry)"));
     const CodeText kick = Block(source, "void kickOnce()");
+    const CodeText fallback = Block(source, "bool kickCpuOrVicFallback(");
     EXPECT_FALSE(kick.has("planeNextUnfenced"));
-    EXPECT_TRUE(kick.has("!(planeNextSet && planeFenced(planeNext))"));
+    EXPECT_FALSE(fallback.has("planeNextUnfenced"));
+    EXPECT_TRUE(fallback.has("!(planeNextSet && planeFenced(planeNext))"));
     EXPECT_TRUE(CodeText(SourceText("../SwitchCopiedPlanes.h")).has("if (!copyPixelsReady || !copyPlaneReady)"));
     EXPECT_TRUE(Block(source, "void startCopy(").has("beginCopiedPlaneFence()"));
     EXPECT_TRUE(Block(source, "void copyFinished()").has("copiedPixelsFinished()"));

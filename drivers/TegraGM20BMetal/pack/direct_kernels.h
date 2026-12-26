@@ -32,16 +32,9 @@ inline void dispatchOf(const Shape &s, const uint32_t threads[3], NSArray<MTLTex
         local[2] = 1;
     }
     out = std::make_unique<gm20b::KernelDispatch>(local, memory, s.regionMode);
-    for (size_t i = 0; i < s.textures.size(); i++) {
-        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
-        d.pixelFormat = bound[i].pixelFormat;
-        d.textureType = bound[i].textureType;
-        d.usage = bound[i].usage;
-        d.mipmapLevelCount = bound[i].mipmapLevelCount;
-        d.arrayLength = bound[i].arrayLength;
-        d.sampleCount = bound[i].sampleCount;
-        out->texture(s.textures[i].slot, d);
-    }
+    out->imageblock(s.imageblock[0], s.imageblock[1]);
+    for (size_t i = 0; i < s.textures.size(); i++)
+        out->texture(s.textures[i].slot, bound[i], s.textures[i].planes);
     for (const gm20b::BoundSampler &b : s.samplers)
         out->sampler(b.slot, samplerDescriptor(b));
 }

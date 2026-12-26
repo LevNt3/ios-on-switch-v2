@@ -58,10 +58,7 @@ enum KernelConvertedWrites {
         let base = IOSurfaceGetBaseAddress(surface).bindMemory(to: UInt8.self, capacity: IOSurfaceGetAllocSize(surface))
         for at in 0 ..< IOSurfaceGetAllocSize(surface) { base[at] = UInt8(truncatingIfNeeded: at &* 131 &+ 17) }
         IOSurfaceUnlock(surface, [], nil)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: view.width, height: view.height, mipmapped: false
-        )
-        descriptor.usage = view.usage
+        let descriptor = MTLTextureDescriptor.texture2D(format, view.width, view.height, usage: view.usage)
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no \(view.key) texture")
         }

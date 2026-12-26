@@ -171,14 +171,47 @@ inline std::string computeArchiveKey(const std::string &function, const std::str
     return "k " + function + (constants.empty() ? "" : " " + constants) + b;
 }
 
+// A dispatch's imageblock size (setImageblockWidth:height:) as its key names it: " | ib=<width>,<height>", nothing for
+// an encoder that never set one, so a kernel of no imageblock keeps the key it had
+constexpr char kImageblockKey[] = " | ib=";
+
+inline std::string computeImageblock(const uint32_t imageblock[2])
+{
+    if (!imageblock[0] && !imageblock[1])
+        return "";
+    return kImageblockKey + std::to_string(imageblock[0]) + "," + std::to_string(imageblock[1]);
+}
+
+// The size a key's imageblock field names, 0 by 0 for a key with none; false: a field that is not one
+inline bool parseComputeImageblock(const std::string &key, uint32_t imageblock[2])
+{
+    imageblock[0] = imageblock[1] = 0;
+    const size_t at = key.find(kImageblockKey);
+    if (at == std::string::npos)
+        return true;
+    int used = 0;
+    const char *text = key.c_str() + at + sizeof kImageblockKey - 1;
+    if (sscanf(text, "%u,%u%n", &imageblock[0], &imageblock[1], &used) != 2 || (text[used] && text[used] != ' '))
+        return false;
+    return imageblock[0] && imageblock[1];
+}
+
+constexpr uint8_t kComputeRegionNone = 0;
+constexpr uint8_t kComputeRegionSplit = 1;
+constexpr uint8_t kComputeRegionMasked = 2;
+
 inline std::string computeKey(const AirHash &air, const std::string &constants, uint32_t maxThreads,
                               bool multipleOfWidth, const uint32_t threads[3], const std::string &threadgroupMemory,
-                              const std::string &textures, const std::string &samplers, bool regionMode = false)
+                              const std::string &textures, const std::string &samplers,
+                              uint8_t regionMode = kComputeRegionNone, const std::string &imageblock = "")
 {
     char b[64];
     snprintf(b, sizeof b, " | tg=%u,%u,%u | tgmem=", threads[0], threads[1], threads[2]);
+    const char *region = regionMode == kComputeRegionMasked  ? " | region=2"
+                         : regionMode == kComputeRegionSplit ? " | region=1"
+                                                             : "";
     return computeStateKey(air, constants, maxThreads, multipleOfWidth) + b + threadgroupMemory + " | tex=" + textures +
-           " | smp=" + samplers + (regionMode ? " | region=1" : "");
+           " | smp=" + samplers + imageblock + region;
 }
 
 inline uint64_t computeKeyHash(const std::string &key)

@@ -20,40 +20,35 @@ def workspace_root(target):
     """`external/<canonical repo name>` of a target in an external repository ("" for the main repository)."""
     return target.label.workspace_root
 
-# The kernel build's tools: py_binary targets in tools/kernel (each on the hermetic rules_python toolchain), named by
-# their script's stem. run_tool(ctx, "corecrypto", ...) runs //tools/kernel:corecrypto.
-KERNEL_TOOLS = [
-    "corecrypto",
-    "firehose",
-    "host_c_binary",
-    "im4p",
-    "ios_binary",
-    "libpthread",
-    "storage_abi",
-    "unxz",
-    "xnu_symbols",
-]
-
-KERNEL_TOOL_ATTRS = {
-    "_tools": attr.label_list(default = ["//tools/kernel:" + t for t in KERNEL_TOOLS], cfg = "exec"),
+XCODE_ATTRS = {
     "_xcode_env": attr.label(default = "@xcode//:xcode.env", allow_single_file = True),
     "_xcode_identity": attr.label(default = "@xcode//:identity", allow_single_file = True),
-    "_path_root": attr.label(default = "//kernel/rules:path_root"),
-    "_build_date": attr.label(default = "//kernel/rules:build_date"),
-    "_builder": attr.label(default = "//kernel/rules:builder"),
 }
 
-def run_tool(ctx, tool, arguments, inputs, outputs, mnemonic, progress, execution_requirements = None, env = None, xcode = True, tools = None):
-    """Runs a tool: a tools/kernel name ("corecrypto", or "corecrypto.py") or any executable target (a py_binary).
+PATH_ROOT_ATTR = {
+    "_path_root": attr.label(default = "//kernel/rules:path_root"),
+}
+
+def run_tool(
+        ctx,
+        tool,
+        arguments,
+        inputs,
+        outputs,
+        mnemonic,
+        progress,
+        execution_requirements = None,
+        env = None,
+        xcode = True,
+        tools = None,
+        resource_set = None):
+    """Runs an executable tool target (a py_binary).
 
     xcode = False for a tool that runs nothing of Xcode's: its action then takes no Xcode input and runs without one.
     """
-    if type(tool) == "string":
-        name = tool[:-3] if tool.endswith(".py") else tool
-        found = [t for t in ctx.attr._tools if t.label.name == name]
-        if len(found) != 1:
-            fail("no //tools/kernel:" + name)
-        tool = found[0]
+    kwargs = {}
+    if resource_set != None:
+        kwargs["resource_set"] = resource_set
     ctx.actions.run(
         executable = tool[DefaultInfo].files_to_run,
         arguments = arguments,
@@ -64,4 +59,5 @@ def run_tool(ctx, tool, arguments, inputs, outputs, mnemonic, progress, executio
         progress_message = progress,
         execution_requirements = execution_requirements or (XCODE_EXECUTION if xcode else {}),
         env = env or {},
+        **kwargs
     )

@@ -66,9 +66,14 @@ class ViewsOtherTexelSize(unittest.TestCase):
                     'max_threads': 256,
                     'execution_width': 32,
                     'static_memory': 1024,
+                    'flags': 0,
                 }
             ],
         )
+        masked_rec = dict(facts_rec, facts=(256, 32, 1024, 1))
+        packed = packfile.compute_facts_bytes(kernels.state_facts([masked_rec]))
+        self.assertEqual(len(packed), 24)
+        self.assertEqual(int.from_bytes(packed[20:24], 'little'), 1)
 
 
 if __name__ == '__main__':

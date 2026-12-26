@@ -1,100 +1,124 @@
-# drivers/TegraNVJPG (NVJPG 1.0 as the AppleJPEGDriver hardware JPEG codec) on the host:
-#   nvjpg_host_test     TegraNVJPGJpeg.h's parser against libjpeg-turbo's own parse (BCR @libjpeg_turbo, pinned in
-#                       MODULE.bazel) over a matrix of files libjpeg-turbo writes, every refusal, the output targets and
-#                       the JFIF matrix (nvjpg_host.c)
-#   request_host_test   the AppleJPEGDriver decode request's translation, refusals and route onto the destination's
-#                       layout (request_host.c)
-#   tegra_nvjpg_vendored_test  the vendored firmware and NVIDIA headers are the files their SOURCE files name
-#   tegra_nvjpg_layout_source_test  a decode's order around GM20B's layout of its destination (TegraNVJPGJobs.cpp)
+# drivers/TegraNVJPG (NVJPG 1.0 as the AppleJPEGDriver hardware JPEG codec) on the host.
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
-host_library(
-    name = "nvjpg_host",
-    srcs = [
-        "nvjpg_host.c",
-        "//drivers/TegraNVJPG:TegraNVJPGJpeg.h",
-        "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
-    ],
+[host_library(
+    name = name,
+    srcs = srcs,
     copts = ["-O1"],
-    defines = [
-        "HAVE_LIBJPEG",
-        "main=nvjpg_host_main",
+    defines = defines,
+    deps = deps,
+) for name, srcs, defines, deps in [
+    (
+        "nvjpg_host",
+        [
+            "nvjpg_host.c",
+            "//drivers/TegraNVJPG:TegraNVJPGJpeg.h",
+            "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
+        ],
+        [
+            "HAVE_LIBJPEG",
+            "main=nvjpg_host_main",
+        ],
+        ["@libjpeg_turbo//:jpeg"],
+    ),
+    (
+        "request_host",
+        [
+            "request_host.c",
+            "//drivers/TegraGM20B:TegraGM20BLayout.h",
+            "//drivers/TegraGM20B:TegraGM20BLayoutFit.h",
+            "//drivers/TegraNVJPG:TegraNVJPGJpeg.h",
+            "//drivers/TegraNVJPG:TegraNVJPGRequest.h",
+            "//drivers/TegraNVJPG:TegraNVJPGRoute.h",
+            "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
+        ],
+        ["main=request_host_main"],
+        [],
+    ),
+]]
+
+[host_test(
+    name = name + "_test",
+    srcs = [name + "_test.cpp"],
+    deps = [":" + name],
+) for name in ("nvjpg_host", "request_host")]
+
+host_test(
+    name = "tegra_nvjpg_encode_test",
+    srcs = [
+        "tegra_nvjpg_encode_test.cpp",
+        "//drivers/TegraNVJPG:TegraNVJPGEncode.cpp",
+        "//drivers/TegraNVJPG:TegraNVJPGEncode.h",
+        "//drivers/TegraNVJPG:TegraNVJPGJpeg.h",
+        "//drivers/TegraNVJPG:TegraNVJPGRequest.h",
+        "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
     ],
     deps = ["@libjpeg_turbo//:jpeg"],
 )
 
-host_test(
-    name = "nvjpg_host_test",
-    srcs = ["nvjpg_host_test.cpp"],
-    deps = [":nvjpg_host"],
-)
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"],
+    data = data,
+) for name, data in [
+    (
+        "tegra_nvjpg_layout_source_test",
+        [
+            "//drivers/TegraNVJPG:TegraNVJPG.cpp",
+            "//drivers/TegraNVJPG:TegraNVJPG.h",
+            "//drivers/TegraNVJPG:TegraNVJPGFlight.cpp",
+            "//drivers/TegraNVJPG:TegraNVJPGJobs.cpp",
+            "//drivers/TegraNVJPG:TegraNVJPGRepack.cpp",
+        ],
+    ),
+    (
+        "tegra_nvjpg_vendored_test",
+        [
+            "//drivers/TegraNVDEC:firmware/LICENCE.nvidia",
+            "//drivers/TegraNVJPG:firmware/LICENCE.nvidia",
+            "//drivers/TegraNVJPG:firmware/SOURCE",
+            "//drivers/TegraNVJPG:firmware/nvidia/tegra210/nvjpg.bin",
+            "//drivers/TegraNVJPG:nvidia/SOURCE",
+            "//drivers/TegraNVJPG:nvidia/cle7d0.h",
+            "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
+        ],
+    ),
+]]
 
-host_library(
-    name = "request_host",
-    srcs = [
-        "request_host.c",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BLayoutFit.h",
-        "//drivers/TegraNVJPG:TegraNVJPGJpeg.h",
-        "//drivers/TegraNVJPG:TegraNVJPGRequest.h",
-        "//drivers/TegraNVJPG:TegraNVJPGRoute.h",
-        "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=request_host_main"],
-)
+_GATE_HEADERS = [
+    "IOKit/IOBufferMemoryDescriptor.h",
+    "IOKit/IOLib.h",
+    "IOKit/IOLocks.h",
+    "IOKit/IOService.h",
+    "kern/clock.h",
+    "kern/thread.h",
+    "kern/thread_call.h",
+    "os/log.h",
+]
 
-host_test(
-    name = "request_host_test",
-    srcs = ["request_host_test.cpp"],
-    deps = [":request_host"],
-)
-
-host_test(
-    name = "tegra_nvjpg_layout_source_test",
-    srcs = ["tegra_nvjpg_layout_source_test.cpp"],
-    data = [
-        "//drivers/TegraNVJPG:TegraNVJPG.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGFlight.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGJobs.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGRepack.cpp",
-    ],
-)
-
-host_test(
-    name = "tegra_nvjpg_vendored_test",
-    srcs = ["tegra_nvjpg_vendored_test.cpp"],
-    data = [
-        "//drivers/TegraNVDEC:firmware/LICENCE.nvidia",
-        "//drivers/TegraNVJPG:firmware/LICENCE.nvidia",
-        "//drivers/TegraNVJPG:firmware/SOURCE",
-        "//drivers/TegraNVJPG:firmware/nvidia/tegra210/nvjpg.bin",
-        "//drivers/TegraNVJPG:nvidia/SOURCE",
-        "//drivers/TegraNVJPG:nvidia/cle7d0.h",
-        "//drivers/TegraNVJPG:nvidia/nvjpg_drv.h",
-    ],
-)
-
-host_shims(
-    name = "gate_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOService.h",
-        "kern/clock.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-        "os/log.h",
-    ],
+[host_shims(
+    name = name,
+    headers = _GATE_HEADERS + extra,
     stubs = "switch_nvjpg_gate_stubs.h",
     deps = ["//kits/SwitchFalcon/test:switch_falcon_interrupt_stubs"],
-)
+) for name, extra in [
+    ("gate_kernel", []),
+    (
+        "user_client_kernel",
+        [
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOReturn.h",
+            "IOKit/IOTypes.h",
+            "IOKit/IOUserClient.h",
+            "kern/task.h",
+            "sys/proc.h",
+        ],
+    ),
+]]
 
-# TegraNVJPG.cpp's model of the engine (switch_nvjpg_engine_model.h) and every header it reaches
 ENGINE_MODEL = [
     "switch_nvjpg_engine_model.h",
     "//drivers/TegraHost1x:SwitchHost1xFence.h",
@@ -136,110 +160,79 @@ ENGINE_SOURCES = [
     "//kits/SwitchFalcon:SwitchFalconInterrupt.cpp",
 ]
 
-# TegraNVJPG.cpp against a model of the engine: a job after the idle power-off powers the partition on, boots and
-# proves the falcon and runs; a job past its bound is cancelled (channel torn down, engine reset and rebooted) and the
-# next job runs; an engine the reset does not bring back refuses the next job. A job window's map flushes only the page
-# entries it wrote.
-host_test(
-    name = "switch_nvjpg_gate_test",
-    srcs = ["switch_nvjpg_gate_test.cpp"] + ENGINE_MODEL,
-    additional_compiler_inputs = ENGINE_SOURCES,
-    deps = [":gate_kernel"],
-)
-
-# The same model with a debug kernel's counts on the periodic decode line: each job's engine wait run with gStateLock
-# free, and the longest a cancellation or an idle gate call waited to take gStateLock; the counts taken on another
-# thread while jobs run, under ThreadSanitizer too.
-host_test(
-    name = "switch_nvjpg_lock_counts_test",
-    srcs = ["switch_nvjpg_lock_counts_test.cpp"] + ENGINE_MODEL,
-    additional_compiler_inputs = ENGINE_SOURCES,
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_IO=1",
-    ],
-    deps = [":gate_kernel"],
-)
-
-host_test(
-    name = "switch_nvjpg_lock_counts_tsan_test",
-    srcs = ["switch_nvjpg_lock_counts_test.cpp"] + ENGINE_MODEL,
-    additional_compiler_inputs = ENGINE_SOURCES,
-    copts = ["-fsanitize=thread"],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_IO=1",
-    ],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":gate_kernel"],
-)
-
-host_test(
-    name = "switch_nvjpg_mapping_test",
-    srcs = [
-        "switch_nvjpg_mapping_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraNVJPG:TegraNVJPGMapping.h",
-        "//kits/SwitchDMA:SwitchDMAPages.h",
-    ] + ENGINE_MODEL,
-    additional_compiler_inputs = ENGINE_SOURCES + ["//drivers/TegraNVJPG:TegraNVJPGMapping.cpp"],
-    deps = [":gate_kernel"],
-)
-
-host_shims(
-    name = "user_client_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOService.h",
-        "IOKit/IOTypes.h",
-        "IOKit/IOUserClient.h",
-        "kern/clock.h",
-        "kern/task.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-        "os/log.h",
-        "sys/proc.h",
-    ],
-    stubs = "switch_nvjpg_gate_stubs.h",
-    deps = ["//kits/SwitchFalcon/test:switch_falcon_interrupt_stubs"],
-)
-
-host_test(
-    name = "switch_nvjpg_user_client_test",
-    srcs = [
-        "switch_nvjpg_user_client_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraNVJPG:TegraNVJPGJobs.h",
-        "//drivers/TegraNVJPG:TegraNVJPGMapping.h",
-        "//drivers/TegraNVJPG:TegraNVJPGRepack.h",
-        "//drivers/TegraNVJPG:TegraNVJPGRoute.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:SwitchVICDecodeOutput.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//kits/SwitchDMA:SwitchDMAPages.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-    ] + ENGINE_MODEL,
-    additional_compiler_inputs = ENGINE_SOURCES + [
-        "//drivers/TegraNVJPG:TegraNVJPGMapping.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGJobs.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGRepack.cpp",
-        "//drivers/TegraNVJPG:TegraNVJPGUserClient.cpp",
-    ],
-    defines = ["SWITCH_STATS_IO=1"],
-    deps = [":user_client_kernel"],
-)
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + extra_srcs + ENGINE_MODEL,
+    additional_compiler_inputs = ENGINE_SOURCES + extra_inputs,
+    defines = defines,
+    tsan = tsan,
+    deps = [kernel],
+) for name, extra_srcs, extra_inputs, defines, tsan, kernel in [
+    ("switch_nvjpg_gate_test", [], [], [], False, ":gate_kernel"),
+    (
+        "switch_nvjpg_lock_counts_test",
+        [],
+        [],
+        [
+            "DEVELOPMENT=1",
+            "SWITCH_STATS_IO=1",
+        ],
+        True,
+        ":gate_kernel",
+    ),
+    (
+        "switch_nvjpg_mapping_test",
+        [
+            "//drivers/TegraGM20B:SwitchGpuBacking.h",
+            "//drivers/TegraNVJPG:TegraNVJPGMapping.h",
+            "//kits/SwitchDMA:SwitchDMAPages.h",
+        ],
+        ["//drivers/TegraNVJPG:TegraNVJPGMapping.cpp"],
+        [],
+        False,
+        ":gate_kernel",
+    ),
+    (
+        "switch_nvjpg_user_client_test",
+        [
+            "//drivers/TegraGM20B:SwitchGpuBacking.h",
+            "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
+            "//drivers/TegraGM20B:TegraGM20BCopy.h",
+            "//drivers/TegraGM20B:TegraGM20BLayout.h",
+            "//drivers/TegraNVJPG:TegraNVJPGEncode.h",
+            "//drivers/TegraNVJPG:TegraNVJPGJobs.h",
+            "//drivers/TegraNVJPG:TegraNVJPGMapping.h",
+            "//drivers/TegraNVJPG:TegraNVJPGRepack.h",
+            "//drivers/TegraNVJPG:TegraNVJPGRoute.h",
+            "//drivers/TegraVIC:SwitchSurfaceColor.h",
+            "//drivers/TegraVIC:SwitchVICDecodeOutput.h",
+            "//drivers/TegraVIC:SwitchVICJobs.h",
+            "//drivers/TegraVIC:SwitchVICQueue.h",
+            "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+            "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
+            "//drivers/TegraVIC:TegraVIC.h",
+            "//drivers/TegraVIC:TegraVICColor.h",
+            "//drivers/TegraVIC:TegraVICConfig.h",
+            "//drivers/TegraVIC:TegraVICFormats.h",
+            "//drivers/TegraVIC:TegraVICRequest.h",
+            "//drivers/TegraVIC:TegraVICSurface.h",
+            "//kits/SwitchDMA:SwitchDMAPages.h",
+            "//kits/SwitchEngineIO:SwitchEngineErrno.h",
+            "//kits/SwitchEngineIO:SwitchEngineUserClient.h",
+            "//kits/SwitchRefusal:SwitchRefusal.h",
+        ],
+        [
+            "//drivers/TegraNVJPG:TegraNVJPGEncode.cpp",
+            "//drivers/TegraNVJPG:TegraNVJPGMapping.cpp",
+            "//drivers/TegraNVJPG:TegraNVJPGJobs.cpp",
+            "//drivers/TegraNVJPG:TegraNVJPGRepack.cpp",
+            "//drivers/TegraNVJPG:TegraNVJPGUserClient.cpp",
+        ],
+        [
+            "DEVELOPMENT=1",
+            "SWITCH_STATS_IO=1",
+        ],
+        False,
+        ":user_client_kernel",
+    ),
+]]

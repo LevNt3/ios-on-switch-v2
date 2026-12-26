@@ -165,10 +165,17 @@ TEST(RecordFar, EachUniformBufferPastByte496KeepsTheOffsetNvkCompiledItAt)
 // compile joins its planes by, whatever word it falls in
 TEST(RecordFar, ATwoPlaneTexturePastBinding63IsInTheStageCompilesMask)
 {
-    std::vector<NmbDirectWrite> writes(3);
-    writes[0] = {0, 70, 0, gm20b::SampledImage, NmbDirectTexture, 2, 3, 0, 0, 1, 0, 0};
-    writes[1] = {0, 300, 0, gm20b::SampledImage, NmbDirectTexture, 2, 9, 0, 0, 1, 0, 0};
-    writes[2] = {0, 5, 0, gm20b::SampledImage, NmbDirectTexture, 2, 4, 0, 0, 1, 0, 0};
+    const auto texWrite = [](uint32_t binding, uint32_t slot) {
+        NmbDirectWrite w = {};
+        w.binding = binding;
+        w.type = gm20b::SampledImage;
+        w.source = NmbDirectTexture;
+        w.stage = 2;
+        w.slot = slot;
+        w.viewType = 1;
+        return w;
+    };
+    const std::vector<NmbDirectWrite> writes = {texWrite(70, 3), texWrite(300, 9), texWrite(5, 4)};
     NmbDirectDraw draw = {};
     draw.writes = writes.data();
     draw.writeCount = uint32_t(writes.size());

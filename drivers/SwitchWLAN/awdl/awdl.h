@@ -226,6 +226,8 @@ struct awdl_config {
     // and the AWDL data encapsulation; the core configures it with iovars, learns peers from the action frames the
     // firmware forwards and adds them for data. SOFT: the core does everything over monitor + injection.
     uint8_t backend;
+    uint8_t offload_af;
+    int offload_data;
     // Native: creation API and station-context probe results; interface-specific support is learned after creation.
     uint8_t fw_api;
     uint32_t fw_absent;
@@ -312,6 +314,10 @@ uint8_t switch_awdl_core_home_trial(struct awdl_core *c, int enable, uint64_t no
 #endif
 void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t now);
 void switch_awdl_core_set_traffic(struct awdl_core *c, int active, uint64_t now);
+void switch_awdl_core_fw_peer(struct awdl_core *c, const uint8_t addr[6], int present, int8_t rssi,
+                              uint8_t awdl_version, uint8_t device_class, const char hostname[32], uint64_t now);
+void switch_awdl_core_fw_role(struct awdl_core *c, enum awdl_role role, const uint8_t root[6], const uint8_t parent[6],
+                              uint32_t root_metric, uint32_t root_counter, uint32_t hops);
 // The operational AWDL interface's firmware index, -1 while absent or being configured.
 int awdl_core_fw_ifidx(const struct awdl_core *c);
 
@@ -350,6 +356,9 @@ struct awdl_chan awdl_core_channel_at(const struct awdl_core *c, uint64_t now);
 // Our PSF or MIF stamped for `now` (OWL's TLV order: sync, election, channel sequence, election v2, service params,
 // then for a MIF HT capabilities and arpa, then data path state and version) into buf; its length (0 if no room).
 size_t awdl_core_build_af(struct awdl_core *c, uint8_t subtype, uint64_t now, uint8_t *buf, size_t size);
+size_t switch_awdl_core_pack_fullmac(struct awdl_core *c, uint8_t *arpa_out, size_t arpa_cap, size_t *arpa_len,
+                                     uint8_t bloom_out[32], uint8_t *has_bloom, uint8_t *svcs_out, size_t svcs_cap,
+                                     uint16_t *sui_out);
 
 // ---- data path -------------------------------------------------------------------------------------------------------
 // Ethernet frame -> AWDL 802.11 data frame (src = our address). Returns the length or 0.

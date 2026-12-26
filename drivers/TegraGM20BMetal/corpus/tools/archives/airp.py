@@ -46,8 +46,11 @@ class Archive:
         self.specialized = gpubin.specializations(found.get('__metallib', b''))
         self.hashes = gpubin.function_hashes(found.get('__metallib', b''))
         self.visible = len(gpubin.buffers(self.descriptors, b'AIRF'))
+        self.tables = gpubin.air_tables(binary)
 
     def pipelines(self) -> list[Pipeline]:
+        if getattr(self, 'tables', None) is not None:
+            return self._pipelines_from_tables(self.tables)
         out = []
         for buffer in gpubin.buffers(self.descriptors, b'AIRP'):
             root = Table.root(buffer)
@@ -55,6 +58,82 @@ class Archive:
             body = root.table(3)
             if kind and body is not None:
                 out.append({RENDER: self._render, COMPUTE: self._compute, TILE: self._tile}[kind](body))
+        return out
+
+    def _pipelines_from_tables(self, tables: gpubin.AirTables) -> list[Pipeline]:
+        lib_entries = [gpubin.entries(m) for m in tables.metallibs]
+        lib_specs = [gpubin.specialization_of(m) for m in tables.metallibs]
+        modules: list[tuple[str, tuple[tuple[int, int, bytes], ...], bool, int] | None] = []
+        for fhash, ml_idx in tables.modules:
+            if ml_idx >= len(tables.metallibs):
+                modules.append(None)
+                continue
+            ent = next((e for e in lib_entries[ml_idx] if e.get('HASH') == fhash), None)
+            if ent is None:
+                modules.append(None)
+                continue
+            ftype = ent['TYPE'][0] if ent.get('TYPE') else -1
+            spec = lib_specs[ml_idx][1] if 'SPCI' in ent and lib_specs[ml_idx] is not None else None
+            name = spec.base if spec and spec.base else gpubin.name_of(ent)
+            base_hash = ent['SPCI'][1:33] if 'SPCI' in ent and len(ent['SPCI']) >= 33 else fhash
+            self.hashes.setdefault(name, base_hash)
+            modules.append((name, spec.constants if spec else (), spec is not None, ftype))
+
+        def make_fn(mod_idx: int) -> Function | None:
+            if mod_idx >= len(modules) or modules[mod_idx] is None:
+                return None
+            name, consts, is_spec, _ = modules[mod_idx]
+            return Function(name, constants=[Constant(i, None, k, v) for i, k, v in consts], specialized=is_spec)
+
+        out: list[Pipeline] = []
+        seen: set[tuple[int, int | None, int | None]] = set()
+        for index, desc_idx, flags in tables.objects:
+            if desc_idx >= len(tables.descriptors):
+                continue
+            buf = tables.descriptors[desc_idx]
+            if len(buf) < 8 or buf[4:8] != b'AIRP':
+                continue
+            root = Table.root(buf)
+            kind = KINDS.get(root.scalar(2, 1))
+            body = root.table(3)
+            if not kind or body is None:
+                continue
+            if kind == RENDER and (flags & 4):
+                if index >= len(tables.object_indices):
+                    continue
+                m0, m1 = tables.object_indices[index]
+                t0 = modules[m0][3] if m0 < len(modules) and modules[m0] is not None else -1
+                t1 = modules[m1][3] if m1 < len(modules) and modules[m1] is not None else -1
+                if t0 == 0:
+                    v_mod, f_mod = m0, (m1 if t1 == 1 else None)
+                elif t0 == 1:
+                    f_mod, v_mod = m0, (m1 if t1 == 0 else None)
+                else:
+                    continue
+                p = self._render(body)
+                if p.fragment is None:
+                    f_mod = None
+                if p.vertex is None:
+                    v_mod = None
+                key = (desc_idx, v_mod, f_mod)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if v_mod is not None:
+                    p.vertex = make_fn(v_mod)
+                if f_mod is not None:
+                    p.fragment = make_fn(f_mod)
+                out.append(p)
+            elif kind in (COMPUTE, TILE):
+                key = (desc_idx, index, None)
+                if key in seen:
+                    continue
+                seen.add(key)
+                p = self._compute(body) if kind == COMPUTE else self._tile(body)
+                fn = make_fn(index)
+                if fn is not None:
+                    p.kernel = fn
+                out.append(p)
         return out
 
     def function(self, name: str | None) -> Function | None:

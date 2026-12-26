@@ -134,29 +134,7 @@ Launches run(const std::vector<uint32_t> &w)
             break;
         }
     };
-    uint32_t op = 0, subc = 0, m = 0, left = 0;
-    for (const uint32_t word : w) {
-        if (left) {
-            method(subc, m, word);
-            left--;
-            if (op == 1 || op == 5)
-                m += 4;
-            if (op == 5)
-                op = 3;
-            continue;
-        }
-        const uint32_t form = word >> 29;
-        if (!word)
-            continue;
-        subc = word >> 13 & 7;
-        m = (word & 0xfff) << 2;
-        if (form == 4) {
-            method(subc, m, word >> 16 & 0x1fff);
-            continue;
-        }
-        op = form;
-        left = word >> 16 & 0x1fff;
-    }
+    kernel_model::forEachPushMethod(w.data(), w.size(), method);
     return out;
 }
 

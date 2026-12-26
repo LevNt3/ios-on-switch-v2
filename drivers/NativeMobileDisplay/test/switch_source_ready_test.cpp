@@ -45,7 +45,7 @@ public:
     using Action = void (*)(OSObject *, IOInterruptEventSource *, int);
     OSObject *owner = nullptr;
     Action action = nullptr;
-    unsigned fires = 0, released = 0;
+    unsigned fires = 0, released = 0, disabled = 0;
 
     static IOInterruptEventSource *interruptEventSource(OSObject *owner, Action action)
     {
@@ -53,6 +53,11 @@ public:
         source->owner = owner;
         source->action = action;
         return source;
+    }
+
+    void disable()
+    {
+        ++disabled;
     }
 
     void interruptOccurred(void *, void *, int)
@@ -159,7 +164,7 @@ int switch_native_scanout_pitch(OSObject *, SwitchNativeScanout *scanout)
     if (!pitchAnswers.empty())
         pitchAnswers.erase(pitchAnswers.begin());
     if (!answer)
-        scanout->lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        scanout->lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
     return answer;
 }
 
@@ -195,7 +200,7 @@ struct NativeLegacyDisplay : OSObject {
 
     SourceWait storage = {};
     SourceWait *sourceWait = &storage;
-    bool sourceWaitQueued = false, copyStopping = false;
+    bool sourceWaitQueued = false, copyStopping = false, copySuspending = false;
     IOWorkLoop loop;
     IOInterruptEventSource copyThread;
     IOInterruptEventSource *copySource = &copyThread;
@@ -265,7 +270,7 @@ TEST_F(SourceReady, ABusyWriterIsWatchedNotSleptOn)
     display.sourceReadySource->run();
     ASSERT_EQ(display.finished.size(), 1u);
     EXPECT_EQ(display.finished[0], 0);
-    EXPECT_NE(display.sourceWait->read.lease, nullptr);
+    EXPECT_TRUE(display.sourceWait->read.lease);
     EXPECT_EQ(display.sourceReady, nullptr);
     EXPECT_EQ(watches[0]->references, 0u);
 }

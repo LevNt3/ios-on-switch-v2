@@ -1,0 +1,124 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBSWIFT = "/usr/lib/swift/libswiftCore.dylib"
+
+_LIBOBJC = "/usr/lib/libobjc.A.dylib"
+
+_LIBMALLOC = "/usr/lib/system/libsystem_malloc.dylib"
+
+_X_REGS = list(range(1, 16)) + list(range(19, 29))
+
+_RELEASE_X_OVERRIDES = {
+    4: "aa0403e0",
+    7: "aa0703e0",
+    8: "d0349ce9",
+    14: "aa0e03e0",
+    15: "aa0f03e0",
+}
+
+_SWIFT_X_ENTRIES = (
+    [
+        "%s _swift_%s_x%d 0 aa%s03e0 _switch_swift_%s_x%d" % (
+            _LIBSWIFT,
+            fn,
+            r,
+            ("0" + ("%x" % r))[-2:],
+            fn,
+            r,
+        )
+        for fn in ("retain", "bridgeObjectRetain")
+        for r in _X_REGS
+    ] +
+    [
+        "%s _swift_release_x%d 0 %s _switch_swift_release_x%d" % (
+            _LIBSWIFT,
+            r,
+            _RELEASE_X_OVERRIDES.get(
+                r,
+                "aa%s03e8" % ("0" + ("%x" % r))[-2:],
+            ),
+            r,
+        )
+        for r in _X_REGS
+    ] +
+    [
+        "%s _swift_bridgeObjectRelease_x%d 0 %s _switch_swift_bridgeObjectRelease_x%d" % (
+            _LIBSWIFT,
+            r,
+            "b7f80108" if r == 8 else "aa%s03e8" % ("0" + ("%x" % r))[-2:],
+            r,
+        )
+        for r in _X_REGS
+    ]
+)
+
+a64x_dsc_splice(
+    name = "swift",
+    srcs = [
+        "swift_alloc.S",
+        "swift_bridge.S",
+        "swift_rc.S",
+    ],
+    entries = [
+        _LIBSWIFT + " _swift_allocObject 0 d503237f _switch_swift_allocObject",
+        _LIBSWIFT + " _swift_bridgeObjectRelease 0 b7f80100 _switch_swift_bridgeObjectRelease",
+        _LIBSWIFT + " _swift_bridgeObjectRelease_n 0 d503237f _switch_swift_bridgeObjectRelease_n",
+        _LIBSWIFT + " _swift_bridgeObjectRetain 0 b7f800c0 _switch_swift_bridgeObjectRetain",
+        _LIBSWIFT + " _swift_bridgeObjectRetain_n 0 d503237f _switch_swift_bridgeObjectRetain_n",
+        _LIBSWIFT + " _swift_isUniquelyReferenced 0 b5000040 _switch_swift_isUniquelyReferenced",
+        _LIBSWIFT + " _swift_isUniquelyReferencedNonObjC 0 f100041f _switch_swift_isUniquelyReferencedNonObjC",
+        _LIBSWIFT + " _swift_isUniquelyReferencedNonObjC_nonNull 0 b7f801a0 _switch_swift_isUniquelyReferencedNonObjC_nonNull",
+        _LIBSWIFT + " _swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject 0 b7f80340 _switch_swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject",
+        _LIBSWIFT + " _swift_isUniquelyReferenced_native 0 b40000c0 _switch_swift_isUniquelyReferenced_native",
+        _LIBSWIFT + " _swift_isUniquelyReferenced_nonNull 0 b6f80060 _switch_swift_isUniquelyReferenced_nonNull",
+        _LIBSWIFT + " _swift_isUniquelyReferenced_nonNull_bridgeObject 0 b7f801a0 _switch_swift_isUniquelyReferenced_nonNull_bridgeObject",
+        _LIBSWIFT + " _swift_isUniquelyReferenced_nonNull_native 0 f9400408 _switch_swift_isUniquelyReferenced_nonNull_native",
+        _LIBSWIFT + " _swift_release 0 d0349d28 _switch_swift_release",
+        _LIBSWIFT + " _swift_release_n 0 aa0103e2 _switch_swift_release_n",
+        _LIBSWIFT + " _swift_retain 0 d0349d28 _switch_swift_retain",
+        _LIBSWIFT + " _swift_retain_n 0 aa0103e2 _switch_swift_retain_n",
+        _LIBSWIFT + " _swift_slowAlloc 0 d503237f _switch_swift_slowAlloc",
+        _LIBSWIFT + " _swift_tryRetain 0 b0349668 _switch_swift_tryRetain",
+        _LIBSWIFT + " _swift_unknownObjectRelease 0 f100041f _switch_swift_unknownObjectRelease",
+        _LIBSWIFT + " _swift_unknownObjectRelease_n 0 f100041f _switch_swift_unknownObjectRelease_n",
+        _LIBSWIFT + " _swift_unknownObjectRetain 0 f100041f _switch_swift_unknownObjectRetain",
+        _LIBSWIFT + " _swift_unknownObjectRetain_n 0 d503237f _switch_swift_unknownObjectRetain_n",
+        _LIBSWIFT + " _swift_unownedRelease 0 d503237f _switch_swift_unownedRelease",
+        _LIBSWIFT + " _swift_unownedRetain 0 f100041f _switch_swift_unownedRetain",
+        _LIBSWIFT + " _swift_unownedRetainStrong 0 d503237f _switch_swift_unownedRetainStrong",
+    ] + _SWIFT_X_ENTRIES,
+    imports = [
+        "_dsc_malloc_type_malloc " + _LIBMALLOC + " _malloc_type_malloc 0 aa0103e2 0",
+        "_dsc_malloc_type_posix_memalign " + _LIBMALLOC + " _malloc_type_posix_memalign 0 d503237f 0",
+        "_dsc_objc_isUniquelyReferenced " + _LIBOBJC + " _objc_isUniquelyReferenced 0 f100041f 0",
+        "_dsc_objc_release " + _LIBOBJC + " _objc_release 0 ea000000 0",
+        "_dsc_objc_retain " + _LIBOBJC + " _objc_retain 0 ea000000 0",
+        "_dsc_swift_allocObject_default " + _LIBSWIFT + " - 181e34ce0 d503237f 0",
+        "_dsc_swift_allocObject_hook " + _LIBSWIFT + " - 1ef0bb790 0 0",
+        "_dsc_swift_allocObject_slow " + _LIBSWIFT + " _swift_allocObject 0 d503237f 4",
+        "_dsc_swift_alloc_oom " + _LIBSWIFT + " - 181e00e3c d503237f 0",
+        "_dsc_swift_do_decrement_slow " + _LIBSWIFT + " - 181c78848 7100045f 0",
+        "_dsc_swift_increment_slow " + _LIBSWIFT + " - 181c8f7c8 3100043f 0",
+        "_dsc_swift_release_adapter " + _LIBSWIFT + " - 181e21300 d503237f 0",
+        "_dsc_swift_release_n_hook " + _LIBSWIFT + " - 1ef0bb780 0 0",
+        "_dsc_swift_retain_adapter " + _LIBSWIFT + " - 1ef0bb7f8 0 0",
+        "_dsc_swift_retain_n_hook " + _LIBSWIFT + " - 1ef0bb770 0 0",
+        "_dsc_swift_swizzle_flag " + _LIBSWIFT + " - 1eb01e5e9 0 0",
+        "_dsc_swift_tryRetain_hook " + _LIBSWIFT + " - 1ef0bb768 0 0",
+        "_dsc_swift_tryRetain_slow " + _LIBSWIFT + " _swift_tryRetain 0 b0349668 24",
+        "_dsc_swift_unownedRelease_slow " + _LIBSWIFT + " _swift_unownedRelease 0 d503237f 4",
+        "_dsc_swift_unownedRetainStrong_slow " + _LIBSWIFT + " _swift_unownedRetainStrong 0 d503237f 4",
+        "_dsc_swift_unownedRetain_slow " + _LIBSWIFT + " _swift_unownedRetain 0 f100041f 8",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "swift_test",
+    srcs = ["swift_test.cpp"],
+    data = [":swift"],
+)

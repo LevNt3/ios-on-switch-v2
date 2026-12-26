@@ -6,7 +6,7 @@
 #   bazel test //drivers/SwitchNVRAM/test:all
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
@@ -39,4 +39,41 @@ host_test(
         ":switch_nvram_store_harness",
         ":zlib",
     ],
+)
+
+host_shims(
+    name = "driver_kernel",
+    headers = [
+        "IOKit/IODeviceTreeSupport.h",
+        "IOKit/IOLib.h",
+        "IOKit/IOMessage.h",
+        "IOKit/IONVRAM.h",
+        "IOKit/IORegistryEntry.h",
+        "IOKit/nvram/IONVRAMController.h",
+        "IOKit/pwr_mgt/IOPM.h",
+        "IOKit/pwr_mgt/RootDomain.h",
+        "kern/clock.h",
+        "kern/thread.h",
+        "kern/thread_call.h",
+        "libkern/c++/OSData.h",
+        "machine/machine_routines.h",
+        "sys/vnode.h",
+    ],
+    stubs = "switch_nvram_driver_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+host_test(
+    name = "switch_nvram_driver_test",
+    srcs = [
+        "switch_nvram_driver_test.cpp",
+        "//drivers/SwitchNVRAM:SwitchNVRAM.h",
+        "//drivers/SwitchNVRAM:SwitchNVRAMStore.h",
+        "//kits/SwitchCRC:SwitchCRC.h",
+        "//kits/SwitchDT:SwitchDTProperty.h",
+        "//kits/SwitchMMIO:SwitchKernelContext.h",
+    ],
+    additional_compiler_inputs = ["//drivers/SwitchNVRAM:SwitchNVRAM.cpp"],
+    data = ["//drivers/SwitchNVRAM:SwitchNVRAM.cpp"],
+    deps = [":driver_kernel"],
 )

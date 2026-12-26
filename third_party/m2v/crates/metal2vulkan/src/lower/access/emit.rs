@@ -259,7 +259,10 @@ pub(super) fn prepare(
         return Err(cx.fail("an access names an unplanned slot"));
     };
     let lowering = cx.plan.families.access.slots.get(t.slot).copied().flatten();
-    let ops = WordOps::of(crate::lower::sync::memory_model::coherence(cx.plan));
+    let writable = choice.access.write || cx.plan.families.access.dynamic.used;
+    let ops = WordOps::of(crate::lower::sync::memory_model::coherence_for(
+        cx.plan, writable,
+    ));
     if let Some(SlotLowering::Psb { start }) = lowering {
         let table = cx.push_field(fb, PushField::RootTableAddress)?;
         let contained = cx.plan.families.access.psb_contained;
@@ -395,11 +398,20 @@ pub(super) fn access_at(
     m: SValue,
     stored: Option<SValue>,
 ) -> BResult<Option<SValue>> {
-    // A `*_coherent` access's own coherence, or the function's; `Volatile` for a volatile one.
+    let writable = stored.is_some()
+        || cx.plan.families.access.dynamic.used
+        || a.targets.iter().any(|t| {
+            cx.plan
+                .slots
+                .get(t.slot)
+                .copied()
+                .flatten()
+                .is_none_or(|c| c.access.write)
+        });
     let ops = WordOps {
-        coherence: a
-            .coherence
-            .unwrap_or_else(|| crate::lower::sync::memory_model::coherence(cx.plan)),
+        coherence: a.coherence.unwrap_or_else(|| {
+            crate::lower::sync::memory_model::coherence_for(cx.plan, writable)
+        }),
         volatile: a.volatile,
     };
     let mut prepared = Vec::with_capacity(a.targets.len());

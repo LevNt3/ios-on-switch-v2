@@ -40,5 +40,15 @@ inline void thread_call_enter(thread_call_t call)
     switch_cancel_entered = call;
 }
 
+inline bool thread_call_cancel_wait(thread_call_t)
+{
+    return true;
+}
+
+inline void thread_call_free(thread_call_t call)
+{
+    delete call;
+}
+
 inline void IOLog(const char *, ...)
 {}

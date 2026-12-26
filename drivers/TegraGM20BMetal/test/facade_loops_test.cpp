@@ -69,7 +69,7 @@ class FacadeLoops : public ::testing::Test {
 protected:
     static void SetUpTestSuite()
     {
-        const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+        const uint32_t maxThreads = defaultMaxThreads();
         std::vector<gm20b::PackKernel> kernels;
         std::vector<gm20b::PackComputeFacts> facts;
         for (uint32_t i = 0; i < kKernels; i++) {
@@ -78,33 +78,7 @@ protected:
         }
         gDevice = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), kernels, facts));
         ASSERT_TRUE(gDevice != nil);
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        for (uint32_t i = 0; i < kKernels; i++) {
-            MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-            d.computeFunction = [library newFunctionWithName:@(kernelName(i).c_str())];
-            gStates[i] = [gDevice newComputePipelineStateWithDescriptor:d
-                                                                options:MTLPipelineOptionNone
-                                                             reflection:nil
-                                                                  error:&error];
-            ASSERT_TRUE(gStates[i] != nil) << i << ": " << (error.description.UTF8String ?: "");
-        }
-        // each state's kernel is looked up in the pack off the encoding thread: once found, every later dispatch has it
-        id<MTLCommandBuffer> cb = [[gDevice newCommandQueue] commandBuffer];
-        id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-        for (uint32_t i = 0; i < kKernels; i++) {
-            [e setComputePipelineState:gStates[i]];
-            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(i + 1, 1, 1)];
-        }
-        [e endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        openKernelStates(gDevice, gStates, kKernels, true);
     }
 
     // Each tape a command buffer of one compute encoder on one queue, each dispatch a kernel of its own, its words a raw

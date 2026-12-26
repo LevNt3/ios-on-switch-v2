@@ -237,6 +237,18 @@ pub(crate) struct StageReflection {
     pub attributes: BTreeSet<u32>,
 }
 
+impl StageReflection {
+    pub(crate) fn footprint(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(self.bindings.capacity().saturating_mul(std::mem::size_of::<Binding>()))
+            .saturating_add(self.attributes.len().saturating_mul(2 * std::mem::size_of::<u32>()));
+        for b in &self.bindings {
+            bytes = bytes.saturating_add(b.footprint_extra());
+        }
+        bytes
+    }
+}
+
 /// The reflection of stage `source` in a pipeline, its calls nesting `depth` deep through visible
 /// functions. A stage the compile layer already compiled answers what its compile kept, from the
 /// entry it compiled (`FunctionArtifact::reflection`); one whose answer was unmeasured kept none
@@ -580,6 +592,25 @@ impl Binding {
             _ => None,
         }
     }
+
+    fn footprint_extra(&self) -> usize {
+        let kind = match &self.kind {
+            BindingKind::Buffer(b) => b
+                .struct_type
+                .as_ref()
+                .map_or(0, StructType::footprint_extra)
+                .saturating_add(
+                    b.pointer_type
+                        .as_ref()
+                        .map_or(0, PointerType::footprint_extra),
+                ),
+            BindingKind::Plain
+            | BindingKind::Threadgroup(_)
+            | BindingKind::Texture(_)
+            | BindingKind::ObjectPayload(_) => 0,
+        };
+        self.name.capacity().saturating_add(kind)
+    }
 }
 
 /// `MTLObjectPayloadBinding`'s fields: an object function's payload, which it writes and the mesh
@@ -763,6 +794,19 @@ impl StructType {
     pub fn member_by_name(&self, name: &str) -> Option<&StructMember> {
         self.members.iter().find(|m| m.name == name)
     }
+
+    fn footprint_extra(&self) -> usize {
+        let mut bytes = self
+            .members
+            .capacity()
+            .saturating_mul(std::mem::size_of::<StructMember>());
+        for m in &self.members {
+            bytes = bytes
+                .saturating_add(m.name.capacity())
+                .saturating_add(m.detail.footprint_extra());
+        }
+        bytes
+    }
 }
 
 /// `MTLStructMember`.
@@ -873,6 +917,19 @@ impl TypeDetail {
         match self {
             TypeDetail::Pointer(p) => Some(p),
             _ => None,
+        }
+    }
+
+    fn footprint_extra(&self) -> usize {
+        match self {
+            TypeDetail::Plain | TypeDetail::TextureReference(_) => 0,
+            TypeDetail::Struct(s) => s.footprint_extra(),
+            TypeDetail::Array(a) => {
+                std::mem::size_of::<ArrayType>().saturating_add(a.element.footprint_extra())
+            }
+            TypeDetail::Pointer(p) => {
+                std::mem::size_of::<PointerType>().saturating_add(p.footprint_extra())
+            }
         }
     }
 }
@@ -1013,6 +1070,10 @@ impl PointerType {
     /// `elementArrayType`.
     pub fn element_array_type(&self) -> Option<&ArrayType> {
         self.element.array_type()
+    }
+
+    fn footprint_extra(&self) -> usize {
+        self.element.footprint_extra()
     }
 }
 

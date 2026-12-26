@@ -136,11 +136,7 @@ public enum PlaneCopies {
         case .r8OverBuffer:
             let pitch = max(16, gpu.device.minimumLinearTextureAlignment(for: .r8Unorm))
             let buffer = try gpu.buffer((0 ..< pitch * 8).map { UInt8(truncatingIfNeeded: 13 * $0 + 5) })
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .r8Unorm, width: 16, height: 8, mipmapped: false
-            )
-            descriptor.storageMode = .shared
-            descriptor.usage = [.shaderRead]
+            let descriptor = MTLTextureDescriptor.texture2D(.r8Unorm, 16, 8, usage: [.shaderRead], storage: .shared)
             guard let texture = buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: pitch) else {
                 throw TestFailure("\(c.key): no R8Unorm texture over a buffer of rows \(pitch)")
             }

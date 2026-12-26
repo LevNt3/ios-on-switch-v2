@@ -170,10 +170,7 @@ enum X1IteratedBlendProbe {
             do {
                 let drawn = try await GM20BMethods.draw(gpu, before: words(arm), after: restore) { commands in
                     let encoder = commands.makeRenderCommandEncoder(descriptor: X1RawProbes.pass(target, load: .load))!
-                    encoder.setRenderPipelineState(state)
-                    var corners = GPU.fullScreen
-                    encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(encoder, pipeline: state)
                     encoder.endEncoding()
                 }
                 paths.append(drawn.path)

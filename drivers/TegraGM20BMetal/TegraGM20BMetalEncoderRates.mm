@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Debug builds' "frame" rates line: what a frame's CPU work met in the window (frame_cpu_counts.h)
 #import "TegraGM20BMetalPipeline.h"
+#import "TegraGM20BMetalFresh.h"
 #include "object_pool.h"
 #include "scheduled_wait.h"
 #include <cstdarg>
@@ -218,6 +219,8 @@ size_t metal_frame_rates(char *out, size_t size)
     put(line, " enq=%llu/%llu/%llu", (unsigned long long)take(c.enqueues[size_t(E::BeforeFirstEncoder)]),
         (unsigned long long)take(c.enqueues[size_t(E::BeforeCommit)]),
         (unsigned long long)take(c.enqueues[size_t(E::Never)]));
+    // the textures and buffers made and named by no submission yet, as the line is written (TegraGM20BMetalFresh.h)
+    put(line, " fresh=%zu", gm20bFreshWaiting());
     return line.used;
 #else
     (void)out;

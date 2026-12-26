@@ -62,10 +62,7 @@ public struct YcbcrCornerTest: HWTest {
     public static let usage: MTLTextureUsage = [.shaderRead, .shaderWrite, .renderTarget]
 
     public func run(_ context: TestContext) async throws -> Outcome {
-        let probe = try GPU.make()
-        guard GM20BFacade.kind(of: probe.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: probe.device)))")
-        }
+        let probe = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         for corner in Self.corners {
@@ -103,22 +100,36 @@ public struct YcbcrCornerTest: HWTest {
         return .judged(checks, metrics, proof: probe.proof)
     }
 
+    private static func compareCorner(
+        before: [[[UInt8]]], after: [[[UInt8]]], want: [[UInt16]], width w: Int, height h: Int,
+        into result: inout Result
+    ) {
+        for plane in 0 ..< 2 {
+            let rows = plane == 0 ? h : h / 2
+            for y in 0 ..< after[plane].count {
+                for x in 0 ..< after[plane][y].count {
+                    if y < rows && x < w {
+                        let wrong = UInt16(after[plane][y][x]) != want[plane][y * w + x] ? 1 : 0
+                        if plane == 0 { result.luma += wrong } else { result.chroma += wrong }
+                    } else {
+                        result.outside += after[plane][y][x] == before[plane][y][x] ? 0 : 1
+                    }
+                }
+            }
+        }
+    }
+
     func twoTargets(_ gpu: GPU) async throws -> Result {
         var result = Result()
         let corners = Array(Self.corners.prefix(2))
         var buffers: [CVPixelBuffer] = []
         var textures: [MTLTexture] = []
         for corner in corners {
-            guard let buffer = Self.pixelBuffer(corner.surfaceWidth, corner.surfaceHeight, corner.fourcc),
-                  let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
-                  let format = MTLPixelFormat(rawValue: corner.format)
-            else { throw TestFailure("no surface") }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: corner.width, height: corner.height, mipmapped: false
-            )
-            descriptor.usage = Self.usage
-            guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-                result.note = "no texture"
+            guard let (buffer, texture) = YcbcrTargetTest.surfaceTexture(
+                gpu, fourcc: corner.fourcc, format: corner.format, width: corner.width, height: corner.height,
+                surfaceWidth: corner.surfaceWidth, surfaceHeight: corner.surfaceHeight, usage: Self.usage
+            ) else {
+                result.note = "no surface or texture"
                 return result
             }
             YcbcrTargetTest.scribble(buffer, seed: UInt8(textures.count + 5))
@@ -142,30 +153,21 @@ public struct YcbcrCornerTest: HWTest {
             }
             let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentBuffer(data, offset: 0, index: 0)
             encoder.setFragmentBytes(&width, length: 4, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         for (index, corner) in corners.enumerated() {
             let texels = index == 0 ? values : values.map { SIMD4<Float>($0.z, $0.x, $0.y, $0.w) }
-            let want = Self.codes(corner, texels, .drawnFloat)
-            let after = Self.planes(buffers[index])
-            for plane in 0 ..< 2 {
-                let rows = plane == 0 ? h : h / 2
-                for y in 0 ..< after[plane].count {
-                    for x in 0 ..< after[plane][y].count {
-                        if y < rows && x < w {
-                            let wrong = UInt16(after[plane][y][x]) != want[plane][y * w + x] ? 1 : 0
-                            if plane == 0 { result.luma += wrong } else { result.chroma += wrong }
-                        } else {
-                            result.outside += after[plane][y][x] == before[index][plane][y][x] ? 0 : 1
-                        }
-                    }
-                }
-            }
+            Self.compareCorner(
+                before: before[index], after: Self.planes(buffers[index]), want: Self.codes(
+                    corner,
+                    texels,
+                    .drawnFloat
+                ),
+                width: w, height: h, into: &result
+            )
         }
         return result
     }
@@ -177,66 +179,28 @@ public struct YcbcrCornerTest: HWTest {
 
     func exercise(_ gpu: GPU, _ corner: Corner) async throws -> Result {
         var result = Result()
-        guard let buffer = Self.pixelBuffer(corner.surfaceWidth, corner.surfaceHeight, corner.fourcc),
-              let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
-              let format = MTLPixelFormat(rawValue: corner.format)
-        else {
-            result.note = "no surface"
-            return result
-        }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: corner.width, height: corner.height, mipmapped: false
-        )
-        descriptor.usage = Self.usage
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-            result.note = "no texture"
+        guard let (buffer, texture) = YcbcrTargetTest.surfaceTexture(
+            gpu, fourcc: corner.fourcc, format: corner.format, width: corner.width, height: corner.height,
+            surfaceWidth: corner.surfaceWidth, surfaceHeight: corner.surfaceHeight, usage: Self.usage
+        ), let format = MTLPixelFormat(rawValue: corner.format) else {
+            result.note = "no surface or texture"
             return result
         }
         let floats = try gpu.render(fragment: "texel_values", format: format)
         let (w, h) = (corner.width, corner.height)
         let values = YcbcrTargetTest.values(w * h)
-        let c = YcbcrTargetTest.clear
-        let clear = SIMD4<Float>(Float(c.red), Float(c.green), Float(c.blue), 1)
+        let clear = YcbcrTargetTest.clearFloat4
         let passes: [(MTLRenderPipelineState?, [SIMD4<Float>], YcbcrStore.Source)] = [
             (nil, Array(repeating: clear, count: w * h), .clear), (floats, values, .drawnFloat),
         ]
         for (index, (state, texels, source)) in passes.enumerated() {
             YcbcrTargetTest.scribble(buffer, seed: UInt8(index))
             let before = Self.planes(buffer)
-            let data = try gpu.buffer(values)
-            var width = UInt32(w)
-            try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = state == nil ? .clear : .dontCare
-                pass.colorAttachments[0].clearColor = c
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-                if let state {
-                    encoder.setRenderPipelineState(state)
-                    var corners = GPU.fullScreen
-                    encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    encoder.setFragmentBuffer(data, offset: 0, index: 0)
-                    encoder.setFragmentBytes(&width, length: 4, index: 1)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                }
-                encoder.endEncoding()
-            }
-            let after = Self.planes(buffer)
-            let want = Self.codes(corner, texels, source)
-            for plane in 0 ..< 2 {
-                let rows = plane == 0 ? h : h / 2
-                for y in 0 ..< after[plane].count {
-                    for x in 0 ..< after[plane][y].count {
-                        if y < rows && x < w {
-                            let wrong = UInt16(after[plane][y][x]) != want[plane][y * w + x] ? 1 : 0
-                            if plane == 0 { result.luma += wrong } else { result.chroma += wrong }
-                        } else {
-                            result.outside += after[plane][y][x] == before[plane][y][x] ? 0 : 1
-                        }
-                    }
-                }
-            }
+            try await YcbcrPackedTargetTest.pass(gpu, texture, state, try gpu.buffer(values), w)
+            Self.compareCorner(
+                before: before, after: Self.planes(buffer), want: Self.codes(corner, texels, source),
+                width: w, height: h, into: &result
+            )
         }
         result.readOff = try await readOff(gpu, corner, texture, buffer)
         return result
@@ -249,10 +213,7 @@ public struct YcbcrCornerTest: HWTest {
               let surface = CVPixelBufferGetIOSurface(own)?.takeUnretainedValue()
         else { throw TestFailure("no \(w)x\(h) surface") }
         Self.copyCorner(from: buffer, to: own, width: w, height: h)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: texture.pixelFormat, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = Self.usage
+        let descriptor = MTLTextureDescriptor.texture2D(texture.pixelFormat, w, h, usage: Self.usage)
         guard let twin = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture over a \(w)x\(h) surface")
         }
@@ -261,16 +222,10 @@ public struct YcbcrCornerTest: HWTest {
         for source in [texture, twin] {
             let target = try gpu.texture(.rgba32Float, w, h)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 encoder.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentTexture(source, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder)
                 encoder.endEncoding()
             }
             reads.append(try await gpu.read(target, bytesPerPixel: 16))

@@ -206,4 +206,33 @@ TEST(XusbMailbox, DeferredReplySetTakeCancel)
     EXPECT_FALSE(xusb_mbox_deferred_cancel(&d));
     EXPECT_FALSE(xusb_mbox_deferred_take(&d, &taken));
 }
+
+TEST(XusbMailbox, GeometricLookOffsetsBackOffToBoundAndExitEarlyOnRelease)
+{
+    uint32_t offsets[8] = {};
+    const unsigned count = xusb_mbox_look_offsets(1u, 250u, offsets, 8u);
+    ASSERT_EQ(count, 8u);
+    EXPECT_EQ(offsets[0], 1u);
+    EXPECT_EQ(offsets[1], 3u);
+    EXPECT_EQ(offsets[2], 7u);
+    EXPECT_EQ(offsets[3], 15u);
+    EXPECT_EQ(offsets[4], 31u);
+    EXPECT_EQ(offsets[5], 63u);
+    EXPECT_EQ(offsets[6], 127u);
+    EXPECT_EQ(offsets[7], 250u);
+
+    xusb_mbox_wait wait{};
+    xusb_mbox_wait_begin(&wait, 1u);
+    unsigned looks = 0;
+    const xusb_mbox_outcome outcome = xusb::awaitAnswer(
+        wait, count,
+        [](unsigned) {
+            return false;
+        },
+        [&] {
+            return ++looks == 3u;
+        });
+    EXPECT_EQ(outcome, XUSB_MBOX_RELEASED);
+    EXPECT_EQ(looks, 3u);
+}
 }  // namespace

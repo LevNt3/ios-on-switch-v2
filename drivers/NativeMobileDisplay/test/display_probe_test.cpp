@@ -156,6 +156,8 @@ struct Model {
 
     void detach()
     {
+        if (fault != kNoLatch)
+            EXPECT_NE(active, kSlot) << "SMMU detached while window A still scans IOVA";
         translated = false;
     }
 
@@ -306,6 +308,34 @@ TEST(DisplaySmmuProbe, PartialFirstFrame)
 {
     expect(kNone, DisplaySmmuProbe::kIdle, "working unit, partial first CRC", {false, 2, true});
     expect(kNone, DisplaySmmuProbe::kIdle, "working unit, partial first CRC, late", {true, 2, true});
+}
+
+// Aborting while window A scans an IOVA switches back to PA first and waits for the latch before detaching the SMMU.
+TEST(DisplaySmmuProbe, AbortWaitsForPaLatchBeforeDetaching)
+{
+    Model m(kWrongSlot);
+    DisplaySmmuProbe probe;
+    m.crcOn = true;
+    probe.start();
+    bool sawAborting = false;
+    for (unsigned frame = 0; frame < 60 && probe.active(); ++frame) {
+        const bool underflow = m.boundary();
+        const bool done = probe.perform(probe.frameEnd(m.latched, m.request, underflow), m);
+        if (probe.stage == DisplaySmmuProbe::kAborting) {
+            sawAborting = true;
+            EXPECT_EQ(m.active, kSlot) << "still scanning IOVA until the next boundary latches PA";
+            EXPECT_EQ(m.assembly, kBufferPa);
+            EXPECT_TRUE(m.translated) << "must stay translated until PA latches";
+            EXPECT_FALSE(done);
+        }
+        if (done)
+            break;
+    }
+    EXPECT_TRUE(sawAborting);
+    EXPECT_EQ(probe.stage, DisplaySmmuProbe::kFailed);
+    EXPECT_EQ(m.active, kBufferPa);
+    EXPECT_FALSE(m.translated);
+    EXPECT_FALSE(m.crcOn);
 }
 
 // A CRC that moves on a still frame never settles: the unit is not trusted.

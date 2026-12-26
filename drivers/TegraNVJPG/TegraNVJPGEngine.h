@@ -21,6 +21,8 @@ extern volatile uint8_t *gJpg;
 extern char gLine[256];
 extern SwitchFalconInterrupt gErrors;
 extern IOLock *gJobLock, *gFlightLock;
+extern bool gJobOwned, gJobSuspending;
+extern uint32_t gJobWaiters;
 extern SwitchEngineGate<SwitchEngineGateKernel> gGate;
 extern uint32_t gSyncpt, gNext, gPicture, gPowerOns;
 extern uint64_t gPoweredAtUs;

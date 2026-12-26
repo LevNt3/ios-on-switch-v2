@@ -55,6 +55,7 @@
 #include "joycon_pairing_import.h"
 
 typedef void *BTSession;
+typedef void *BTLocalDevice;
 typedef void *BTAccessoryManager;
 typedef void *BTDevice;
 
@@ -63,6 +64,7 @@ typedef struct {
 } BTDeviceAddress;
 
 typedef void (*BTSessionEventCallback)(BTSession session, int event, int result, void *context);
+typedef void (*BTLocalDeviceStatusEventCallback)(BTLocalDevice localDevice, int event, int state, void *context);
 
 // Event 0 with result 0 = attached, 1 detached, 2 terminated, 3 failed (GameController's JoyConHIDServicePlugin).
 typedef struct {
@@ -70,8 +72,19 @@ typedef struct {
     void *reserved[3];
 } BTSessionCallbacks;
 
+typedef struct {
+    BTLocalDeviceStatusEventCallback statusEvent;
+    void *leTestStopped;
+    void *afhMapChanged;
+} BTLocalDeviceCallbacks;
+
 static int (*BTSessionAttachWithQueue)(const char *name, const BTSessionCallbacks *callbacks, void *context,
                                        dispatch_queue_t queue);
+static int (*BTLocalDeviceGetDefault)(BTSession session, BTLocalDevice *localDevice);
+static int (*BTLocalDeviceGetModulePower)(BTLocalDevice localDevice, uint32_t module, int *power);
+static int (*BTLocalDeviceAddCallbacks)(BTLocalDevice localDevice, const BTLocalDeviceCallbacks *callbacks,
+                                        void *context);
+static int (*BTLocalDeviceRemoveCallbacks)(BTLocalDevice localDevice, const BTLocalDeviceCallbacks *callbacks);
 static int (*BTAccessoryManagerGetDefault)(BTSession session, BTAccessoryManager *manager);
 static int (*BTDeviceAddressFromString)(const char *string, BTDeviceAddress *address);
 static int (*BTAccessoryManagerSetLinkKeyEx)(BTAccessoryManager manager, const BTDeviceAddress *address,
@@ -79,7 +92,10 @@ static int (*BTAccessoryManagerSetLinkKeyEx)(BTAccessoryManager manager, const B
                                              const uint8_t key[16], BTDevice *device);
 
 enum {
-    kServiceHID = 0x20
+    kModulePowerManager = 1,
+    kServiceHID = 0x20,
+    kPowerStateUnknown = 0xcafebabeu,
+    kPowerStateOn = 0xffffffffu,
 };
 
 static const char kStagedPath[] = "/private/var/Switch/bluetooth/joycon-pairing.plist";  // deploy's, read-only here
@@ -87,9 +103,11 @@ static const char kImportedPath[] = "/private/var/mobile/Library/com.brunostjohn
 static const char kLockPath[] = "/private/var/tmp/com.brunostjohn.switch.joyconpaird.lock";
 
 static dispatch_queue_t queue;
+static BTLocalDevice localDevice;
 static BTAccessoryManager manager;
 static IONotificationPortRef port;
 static io_iterator_t records;
+static bool matchingStarted;
 static os_log_t logger;
 
 static CFTypeRef property(io_service_t service, const char *key, CFTypeID type)
@@ -158,12 +176,61 @@ static void import(io_service_t service)
         CFRelease(cod);
 }
 
+static bool recordSuperseded(io_service_t service)
+{
+    if (!IORegistryEntryInPlane(service, kIOServicePlane))
+        return true;
+    CFBooleanRef flag = property(service, "Superseded", CFBooleanGetTypeID());
+    const bool superseded = flag && CFBooleanGetValue(flag);
+    if (flag)
+        CFRelease(flag);
+    return superseded;
+}
+
 static void matched(void *context, io_iterator_t iterator)
 {
+    struct {
+        io_service_t service;
+        char address[18];
+    } pending[16];
+
+    size_t count = 0;
     io_service_t service;
     while ((service = IOIteratorNext(iterator))) {
-        import(service);
-        IOObjectRelease(service);
+        if (recordSuperseded(service)) {
+            IOObjectRelease(service);
+            continue;
+        }
+        char address[18] = "";
+        CFStringRef addressString = property(service, "AddressString", CFStringGetTypeID());
+        if (addressString) {
+            CFStringGetCString(addressString, address, sizeof(address), kCFStringEncodingUTF8);
+            CFRelease(addressString);
+        }
+        size_t slot = count;
+        if (address[0]) {
+            for (size_t i = 0; i < count; ++i) {
+                if (!strcasecmp(pending[i].address, address)) {
+                    IOObjectRelease(pending[i].service);
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        if (slot < sizeof(pending) / sizeof(pending[0])) {
+            pending[slot].service = service;
+            memcpy(pending[slot].address, address, sizeof(address));
+            if (slot == count)
+                ++count;
+        } else {
+            import(service);
+            IOObjectRelease(service);
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!recordSuperseded(pending[i].service))
+            import(pending[i].service);
+        IOObjectRelease(pending[i].service);
     }
 }
 
@@ -177,6 +244,10 @@ static bool railHas(const char *address)
     bool found = false;
     io_service_t service;
     while (!found && (service = IOIteratorNext(iterator))) {
+        if (recordSuperseded(service)) {
+            IOObjectRelease(service);
+            continue;
+        }
         CFStringRef string = property(service, "AddressString", CFStringGetTypeID());
         char other[18] = "";
         found = string && CFStringGetCString(string, other, sizeof(other), kCFStringEncodingUTF8) &&
@@ -198,10 +269,12 @@ static CFDataRef readFile(const char *path)
     CFMutableDataRef data = NULL;
     if (!fstat(fd, &st) && st.st_size > 0 && st.st_size < 65536) {
         data = CFDataCreateMutable(kCFAllocatorDefault, st.st_size);
-        CFDataSetLength(data, st.st_size);
-        if (read(fd, CFDataGetMutableBytePtr(data), st.st_size) != st.st_size) {
-            CFRelease(data);
-            data = NULL;
+        if (data) {
+            CFDataSetLength(data, st.st_size);
+            if (read(fd, CFDataGetMutableBytePtr(data), st.st_size) != st.st_size) {
+                CFRelease(data);
+                data = NULL;
+            }
         }
     }
     close(fd);
@@ -282,6 +355,63 @@ static void quit(bool retry)
     exit(retry ? EXIT_FAILURE : EXIT_SUCCESS);
 }
 
+static bool bluetoothPowerIsOn(int power)
+{
+    const uint32_t state = (uint32_t)power;
+    return state == kPowerStateOn || (power > 0 && state != kPowerStateUnknown && (state & kModulePowerManager) != 0u);
+}
+
+static bool bluetoothReady(void)
+{
+    if (!localDevice || !BTLocalDeviceGetModulePower)
+        return true;
+    int power = 0;
+    return BTLocalDeviceGetModulePower(localDevice, kModulePowerManager, &power) == 0 && bluetoothPowerIsOn(power);
+}
+
+static void startMatching(void)
+{
+    if (matchingStarted)
+        return;
+    matchingStarted = true;
+    // Records already published, then any the rail driver publishes while this process lives.
+    port = IONotificationPortCreate(kIOMainPortDefault);
+    CFMutableDictionaryRef match = port ? IOServiceMatching("SwitchJoyConPairing") : NULL;
+    if (!port || !match) {
+        os_log_error(logger, "joyconpaird: notification setup failed");
+        quit(false);
+    }
+    IONotificationPortSetDispatchQueue(port, queue);
+    kern_return_t kr =
+        IOServiceAddMatchingNotification(port, kIOFirstMatchNotification, match, matched, NULL, &records);
+    if (kr != KERN_SUCCESS) {
+        os_log_error(logger, "joyconpaird: IOServiceAddMatchingNotification: %#x", kr);
+        quit(false);
+    }
+    matched(NULL, records);
+    importStaged();
+}
+
+static void localStatusEvent(BTLocalDevice device, int event, int state, void *context);
+static const BTLocalDeviceCallbacks localCallbacks = {localStatusEvent, NULL, NULL};
+
+static void localStatusEvent(BTLocalDevice device, int event, int state, void *context)
+{
+    (void)device;
+    (void)event;
+    (void)state;
+    (void)context;
+    if (matchingStarted)
+        return;
+    dispatch_async(queue, ^{
+        if (matchingStarted || !bluetoothReady())
+            return;
+        if (BTLocalDeviceRemoveCallbacks && localDevice)
+            BTLocalDeviceRemoveCallbacks(localDevice, &localCallbacks);
+        startMatching();
+    });
+}
+
 static void sessionEvent(BTSession session, int event, int result, void *context)
 {
     if (event != 0 || result != 0) {
@@ -293,17 +423,29 @@ static void sessionEvent(BTSession session, int event, int result, void *context
         os_log_error(logger, "joyconpaird: no accessory manager: %d", error);
         quit(false);
     }
-    // Records already published, then any the rail driver publishes while this process lives.
-    port = IONotificationPortCreate(kIOMainPortDefault);
-    IONotificationPortSetDispatchQueue(port, queue);
-    kern_return_t kr = IOServiceAddMatchingNotification(
-        port, kIOFirstMatchNotification, IOServiceMatching("SwitchJoyConPairing"), matched, NULL, &records);
-    if (kr != KERN_SUCCESS) {
-        os_log_error(logger, "joyconpaird: IOServiceAddMatchingNotification: %#x", kr);
-        quit(false);
+    // bluetoothd attaches sessions before its core stack reads the controller's BD_ADDR; a link key written before
+    // power-on is tagged with the wrong local address and dropped when the stack starts.
+    if (BTLocalDeviceGetDefault && BTLocalDeviceGetModulePower && BTLocalDeviceAddCallbacks) {
+        error = BTLocalDeviceGetDefault(session, &localDevice);
+        if (error || !localDevice) {
+            os_log_error(logger, "joyconpaird: BTLocalDeviceGetDefault: %d", error);
+        } else if (bluetoothReady()) {
+            startMatching();
+            return;
+        } else if ((error = BTLocalDeviceAddCallbacks(localDevice, &localCallbacks, NULL)) == 0) {
+            if (bluetoothReady()) {
+                if (BTLocalDeviceRemoveCallbacks)
+                    BTLocalDeviceRemoveCallbacks(localDevice, &localCallbacks);
+                startMatching();
+                return;
+            }
+            os_log(logger, "joyconpaird: waiting for bluetoothd power-on before importing pairings");
+            return;
+        } else {
+            os_log_error(logger, "joyconpaird: BTLocalDeviceAddCallbacks: %d", error);
+        }
     }
-    matched(NULL, records);
-    importStaged();
+    startMatching();
 }
 
 int main(void)
@@ -320,9 +462,15 @@ int main(void)
     }
     if (!locked)
         return 0;
-    queue = dispatch_queue_create("com.brunostjohn.switch.joyconpaird", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    queue = dispatch_queue_create("com.brunostjohn.switch.joyconpaird", attr);
     void *mb = dlopen("/System/Library/PrivateFrameworks/MobileBluetooth.framework/MobileBluetooth", RTLD_NOW);
     BTSessionAttachWithQueue = mb ? dlsym(mb, "BTSessionAttachWithQueue") : NULL;
+    BTLocalDeviceGetDefault = mb ? dlsym(mb, "BTLocalDeviceGetDefault") : NULL;
+    BTLocalDeviceGetModulePower = mb ? dlsym(mb, "BTLocalDeviceGetModulePower") : NULL;
+    BTLocalDeviceAddCallbacks = mb ? dlsym(mb, "BTLocalDeviceAddCallbacks") : NULL;
+    BTLocalDeviceRemoveCallbacks = mb ? dlsym(mb, "BTLocalDeviceRemoveCallbacks") : NULL;
     BTAccessoryManagerGetDefault = mb ? dlsym(mb, "BTAccessoryManagerGetDefault") : NULL;
     BTDeviceAddressFromString = mb ? dlsym(mb, "BTDeviceAddressFromString") : NULL;
     BTAccessoryManagerSetLinkKeyEx = mb ? dlsym(mb, "BTAccessoryManagerSetLinkKeyEx") : NULL;

@@ -41,11 +41,9 @@ enum PocketKeylineProbe {
         }
     }
 
-    static func run(
-        _ context: TestContext, _ metrics: inout Metrics, _ reasons: inout [String]
-    ) async
-        -> [(String, Raster)]
-    {
+    static func stageHardPocket(
+        _ context: TestContext
+    ) async -> (host: UIHostingController<PocketList>, described: (Layers, Int, Metrics)?) {
         let host = await context.onStage(fullScreen: true) { stage -> UIHostingController<PocketList> in
             let host = UIHostingController(rootView: PocketList(hidden: false, style: .hard))
             host.view.frame = Snapshots.aligned(UIScreen.main.bounds)
@@ -58,13 +56,50 @@ enum PocketKeylineProbe {
             scroll.contentOffset.y = 400 - scroll.adjustedContentInset.top
         }
         await Snapshots.settle()
-        guard let (layers, row, found) = await MainActor.run(body: { describe(host.view) }) else {
+        return (host, await MainActor.run { describe(host.view) })
+    }
+
+    static func forEachVariant(
+        _ layers: Layers, view: UIView, variants: [(String, @MainActor () -> Void)],
+        observe: (String, Raster) -> Void
+    ) async {
+        let (color, filters, frame) = await MainActor.run {
+            (layers.keyline.backgroundColor, layers.pocket?.filters, layers.keyline.frame)
+        }
+        for (name, change) in variants {
+            await MainActor.run {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                change()
+                CATransaction.commit()
+            }
+            await Snapshots.settle()
+            observe(name, await MainActor.run { Snapshots.composited(view) })
+            await MainActor.run {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layers.keyline.isHidden = false
+                layers.keyline.backgroundColor = color
+                layers.keyline.frame = frame
+                layers.pocket?.filters = filters
+                layers.pocket?.isHidden = false
+                CATransaction.commit()
+            }
+        }
+    }
+
+    static func run(
+        _ context: TestContext, _ metrics: inout Metrics, _ reasons: inout [String]
+    ) async
+        -> [(String, Raster)]
+    {
+        let (host, described) = await stageHardPocket(context)
+        guard let (layers, row, found) = described else {
             metrics.set("keyline", "none")
             return []
         }
         metrics.merge(found)
         if let problem = fillProblem(layers) { reasons.append(problem) }
-        let original = await MainActor.run { layers.keyline.backgroundColor }
         let filters = await MainActor.run { layers.pocket?.filters }
         let opaque = { (r: CGFloat, g: CGFloat, b: CGFloat) in CGColor(srgbRed: r, green: g, blue: b, alpha: 1) }
         let runs: [(String, @MainActor () -> Void)] = [
@@ -77,30 +112,13 @@ enum PocketKeylineProbe {
             ("nopocket", { layers.pocket?.isHidden = true }),
         ]
         var saved: [(String, Raster)] = []
-        for (name, change) in runs {
-            await MainActor.run {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                change()
-                CATransaction.commit()
-            }
-            await Snapshots.settle()
-            let settled = await MainActor.run { Snapshots.composited(host.view) }
+        await forEachVariant(layers, view: host.view, variants: runs) { name, settled in
             let rows = PocketStripTest.purpleRows(settled)
             metrics.set(name + "_at", PocketStripTest.ranges(rows))
             if row < settled.height {
                 metrics.set(name + "_rgb", PocketStripTest.bytes(settled, settled.width / 2, row))
             }
             if !rows.isEmpty { saved.append(("keyline_" + name, settled)) }
-            await MainActor.run {
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layers.keyline.isHidden = false
-                layers.keyline.backgroundColor = original
-                layers.pocket?.filters = filters
-                layers.pocket?.isHidden = false
-                CATransaction.commit()
-            }
         }
         return saved
     }

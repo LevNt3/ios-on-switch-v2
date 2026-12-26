@@ -96,6 +96,16 @@ int pd_hard_reset(uint16_t alert, uint16_t status1)
     return switch_pd_hard_reset(alert, status1) ? 1 : 0;
 }
 
+int pd_alert_wake(int stuck)
+{
+    return switch_pd_alert_wake(stuck != 0) ? 1 : 0;
+}
+
+int pd_resume_reads_alert(int alert_low, int explicit_contract, int stuck, int reset_pending)
+{
+    return switch_pd_resume_reads_alert(alert_low != 0, explicit_contract != 0, stuck != 0, reset_pending != 0) ? 1 : 0;
+}
+
 // --- XusbPorts.h ---
 static uint32_t fake_space[0x2000 / 4];
 
@@ -227,4 +237,13 @@ int hold_keeps(uint64_t value, uint64_t current)
 uint32_t hold_erstba0(void)
 {
     return XHCI_ERSTBA0;
+}
+
+int shadow_slot(uint64_t address, uint64_t cap_base, uint32_t runtime_offset, uint32_t hw_interrupters,
+                uint32_t apple_interrupters, uint32_t bytes, uint32_t *set_out, uint32_t *word_out)
+{
+    return xhci_shadow_slot(address, cap_base, runtime_offset, hw_interrupters, apple_interrupters, bytes, set_out,
+                            word_out)
+               ? 1
+               : 0;
 }

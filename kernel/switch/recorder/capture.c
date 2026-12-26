@@ -36,9 +36,12 @@
 #define SWITCH_RECORDER_CAPTURE_PRI 52
 #define SWITCH_RECORDER_SHOT_BYTES  (4u << 20)
 #define SWITCH_RECORDER_SHOT_MAX    (8u << 20) /* stackshot's cap (max_tracebuf_size) */
-#define SWITCH_RECORDER_SHOT_FLAGS                                                                 \
-    ((uint64_t)(STACKSHOT_KCDATA_FORMAT | STACKSHOT_SAVE_LOADINFO | STACKSHOT_SAVE_KEXT_LOADINFO | \
-                STACKSHOT_THREAD_WAITINFO | STACKSHOT_NO_IO_STATS | STACKSHOT_INCLUDE_DRIVER_THREADS_IN_KERNEL))
+/* STACKSHOT_THREAD_GROUP: each thread's group and each group's flags, which say whose work a thread was doing
+ * (<switch/sfi_overlay.h> reads the same to decide who is waited on). */
+#define SWITCH_RECORDER_SHOT_FLAGS                                                                               \
+    ((uint64_t)(STACKSHOT_KCDATA_FORMAT | STACKSHOT_SAVE_LOADINFO | STACKSHOT_SAVE_KEXT_LOADINFO |               \
+                STACKSHOT_THREAD_WAITINFO | STACKSHOT_NO_IO_STATS | STACKSHOT_INCLUDE_DRIVER_THREADS_IN_KERNEL | \
+                STACKSHOT_THREAD_GROUP))
 /* The ring's file starts with a RAW_VERSION1 header and no thread or CPU map, its events at the next 4 KiB. */
 #define SWITCH_RECORDER_RAW_PAGE 4096u
 #define SWITCH_RECORDER_RAW_V1   0x55aa0101u
@@ -153,6 +156,9 @@ static void switch_recorder_ring(struct switch_recorder_capture *c, bool mark)
         return;
     }
     h->frozen_at = mach_absolute_time();
+    for (unsigned int i = 0; i < SWITCH_RECORDER_CLOCKS; i++) {
+        h->clocks[i] = switch_recorder_clock_now(i);
+    }
     clock_get_calendar_microtime(&secs, &usecs);
     switch_recorder_dumping_set(true);
     error =

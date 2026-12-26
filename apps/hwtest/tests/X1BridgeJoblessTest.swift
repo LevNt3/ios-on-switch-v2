@@ -40,11 +40,7 @@ struct X1BridgeJoblessTest: HWTest {
             let target = try X1GpuVicSyncTest.texture(gpu, source)
             let sampled = try X1GpuVicSyncTest.texture(gpu, destination)
             let draw = try gpu.commit { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .load
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load))!
                 encoder.setRenderPipelineState(state)
                 var corners = GPU.fullScreen
                 var seeded: (UInt32, UInt32, Float, UInt32) = (0, X1GpuVicSyncTest.spin, 0, 0)

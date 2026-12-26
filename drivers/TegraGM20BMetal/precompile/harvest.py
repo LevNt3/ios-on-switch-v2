@@ -103,7 +103,7 @@ def normal(line: str, build: str | None = None) -> tuple[str | None, str | None]
 
     A render or dispatch line that names no OS build takes `build`.
     """
-    if ' ok=1 ' not in line:
+    if ' ok=1 ' not in line or '<…>' in line:
         return None, None
     if line.startswith('S '):
         return _normal_specialization(line)

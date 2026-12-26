@@ -212,9 +212,9 @@ int move(const tgm_relayout_pages &surface, const tgm_relayout_pages &rows, cons
 	releaseSlot(slot);
 	switch_gpu_relayout_mapping_put(rowsMap);
 	switch_gpu_relayout_mapping_put(surfaceMap);
-	if (ret && (tgm_chan_error(chan) || compressed)) {
+	if (ret && tgm_chan_error(chan)) {
 		switch_gpu_relayout_cache_clear(r.space.vm, &gRelayout.mappings);
-		if (tgm_chan_error(chan) && !flushForCpu())
+		if (!flushForCpu())
 			switch_refusal("iosurface-layout", "fault-unflushed",
 				       "a faulted relayout leaves the GPU's L2 unflushed for the "
 				       "CPU's move: "
@@ -223,11 +223,11 @@ int move(const tgm_relayout_pages &surface, const tgm_relayout_pages &rows, cons
 	if (restorePitch) {
 		// Copy 1 already saved intact pitch rows before Copy 2 faulted mid-compression;
 		// restore them so the caller's pitch fallback does not expose half-compressed bytes.
-		tgm_cpu_clean_pages(rows.pas, rows.npages);
+		tgm_cpu_inval_pages(rows.pas, rows.npages);
 		tgm_relayout_finish_cpu(&surface, &rows, &l, bytesPerRow,
 					TGM_RELAYOUT_UNTILE_IN_PLACE);
 	} else if (finish) {
-		tgm_cpu_clean_pages(rows.pas, rows.npages);
+		tgm_cpu_inval_pages(rows.pas, rows.npages);
 		tgm_relayout_finish_cpu(&surface, &rows, &l, bytesPerRow, op);
 		ret = 0;
 	}
@@ -286,7 +286,7 @@ void tgm_relayout_finish_cpu(const tgm_relayout_pages *surface, const tgm_relayo
 			     const tgm_layout *layout, uint32_t bytesPerRow, tgm_relayout_op op)
 {
 	countCpuMove(*surface);
-	tgm_cpu_clean_pages(surface->pas, surface->npages);
+	tgm_cpu_inval_pages(surface->pas, surface->npages);
 	if (op == TGM_RELAYOUT_TILE_IN_PLACE)
 		tgm_relayout_cpu(surface, rows, layout, bytesPerRow, 0, physical);
 	else if (op == TGM_RELAYOUT_UNTILE_IN_PLACE)
@@ -305,8 +305,8 @@ extern "C" void tgm_relayout_by_cpu(const struct tgm_relayout_pages *surface,
 	const bool toRows = op == TGM_RELAYOUT_TO_ROWS;
 	const tgm_relayout_pages &to = toRows ? *rows : *surface;
 	countCpuMove(*surface);
-	tgm_cpu_clean_pages(surface->pas, surface->npages);
-	tgm_cpu_clean_pages(rows->pas, rows->npages);
+	tgm_cpu_inval_pages(surface->pas, surface->npages);
+	tgm_cpu_inval_pages(rows->pas, rows->npages);
 	tgm_relayout_cpu(surface, rows, layout, bytes_per_row, static_cast<int>(toRows), physical);
 	tgm_cpu_clean_pages(to.pas, to.npages);
 }
@@ -343,8 +343,8 @@ extern "C" int tgm_relayout(const struct tgm_relayout_pages *surface,
 		if (!tgm_writer_done(writers[i].uid, writers[i].seqno))
 			tgm_writer_wait(writers[i].uid, writers[i].seqno);
 	IOLockLock(gRelayout.lock);
-	const int ret = move(*surface, *rows, *layout, bytes_per_row, tgm_relayout_op(op), writers,
-			     nwriters);
+	const int ret =
+		move(*surface, *rows, *layout, bytes_per_row, tgm_relayout_op(op), nullptr, 0);
 	IOLockUnlock(gRelayout.lock);
 	return ret;
 }

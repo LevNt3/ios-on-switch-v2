@@ -13,6 +13,7 @@
 #include <os/log.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/task.h>
 #include <pexpert/pexpert.h>
 #include "SwitchAudioAbi.h"
 #include "SwitchAudioAhub.h"
@@ -97,8 +98,8 @@ enum : uint32_t {
 // Supported nominal client rates (advertised to CoreAudio); link clocks natively at 48 kHz or 44.1 kHz,
 // with AHUB SFC converting any other rate in hardware.
 constexpr switch_audio_clock kClocks[2] = {SWITCH_AUDIO_CLOCK_48000, SWITCH_AUDIO_CLOCK_44100};
-constexpr uint32_t kSupportedRates[SWITCH_AUDIO_MAX_RATES] = {48000u, 44100u, 96000u, 88200u, 32000u,
-                                                              24000u, 22050u, 16000u, 11025u, 8000u};
+constexpr uint32_t kSupportedRates[SWITCH_AUDIO_MAX_RATES] = {8000u,  11025u, 16000u, 22050u, 24000u,
+                                                              32000u, 44100u, 48000u, 88200u, 96000u};
 static_assert(kClocks[0].rate == SWITCH_AUDIO_RATE, "a service starts at SWITCH_AUDIO_RATE");
 constexpr uint32_t kPllaPHw = 1, kApeSource = (4u << 29) | 30;
 static_assert(kClocks[0].p == 2 && kClocks[1].p == 2, "p 2 is hardware 1");

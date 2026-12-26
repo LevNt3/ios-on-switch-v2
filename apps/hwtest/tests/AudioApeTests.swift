@@ -26,7 +26,7 @@ struct AudioKernelSnapshot {
     var mvcPeak: UInt32 { UInt32(fields["mvc_peak"] ?? "") ?? 0 }
     var mvcPeakL: UInt32 { UInt32(fields["mvc_peak_l"] ?? "") ?? 0 }
     var mvcPeakR: UInt32 { UInt32(fields["mvc_peak_r"] ?? "") ?? 0 }
-    var mvcErr: UInt32 { Self.hex32(fields["mvc_err"]) }
+    var mvcErr: UInt32 { Self.hex(fields["mvc_err"]) }
     var opeEn: Int { Int(fields["ope_en"] ?? "") ?? 0 }
     var peqEn: Int { Int(fields["peq_en"] ?? "") ?? 0 }
     var mbdrcEn: Int { Int(fields["mbdrc_en"] ?? "") ?? 0 }
@@ -36,21 +36,15 @@ struct AudioKernelSnapshot {
     var hwSample: UInt64 { UInt64(fields["hw_sample"] ?? "") ?? 0 }
     var underruns: UInt32 { UInt32(fields["underruns"] ?? "") ?? 0 }
     var codecOk: Int { Int(fields["codec_ok"] ?? "") ?? 0 }
-    var hpVol: UInt16 { Self.hex16(fields["hp_vol"]) }
-    var spkVol: UInt16 { Self.hex16(fields["spk_vol"]) }
-    var addaClk1: UInt16 { Self.hex16(fields["adda_clk1"]) }
-    var svZcd1: UInt16 { Self.hex16(fields["sv_zcd1"]) }
+    var hpVol: UInt16 { Self.hex(fields["hp_vol"]) }
+    var spkVol: UInt16 { Self.hex(fields["spk_vol"]) }
+    var addaClk1: UInt16 { Self.hex(fields["adda_clk1"]) }
+    var svZcd1: UInt16 { Self.hex(fields["sv_zcd1"]) }
 
-    private static func hex16(_ text: String?) -> UInt16 {
+    private static func hex<T: FixedWidthInteger>(_ text: String?) -> T {
         guard let text else { return 0 }
         let stripped = text.hasPrefix("0x") ? String(text.dropFirst(2)) : text
-        return UInt16(stripped, radix: 16) ?? 0
-    }
-
-    private static func hex32(_ text: String?) -> UInt32 {
-        guard let text else { return 0 }
-        let stripped = text.hasPrefix("0x") ? String(text.dropFirst(2)) : text
-        return UInt32(stripped, radix: 16) ?? 0
+        return T(stripped, radix: 16) ?? 0
     }
 }
 
@@ -71,38 +65,10 @@ enum AudioSysctl {
         return nil
     }
 
-    /// Plays a 1 kHz sine at `amplitude` while running `probe` mid-stream, returning measured frames/s.
     static func playToneWithProbe(
         seconds: Double, amplitude: Float = 0.1, probe: () async throws -> Void
     ) async throws -> Double {
-        let session = AVAudioSession.sharedInstance()
-        let rate = session.sampleRate
-        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
-        let counter = FrameCounter()
-        var phase = 0.0
-        let source = AVAudioSourceNode(format: format) { _, _, count, buffers in
-            let list = UnsafeMutableAudioBufferListPointer(buffers)
-            for frame in 0 ..< Int(count) {
-                let sample = Float(sin(phase)) * amplitude
-                phase += 2 * .pi * 1000 / rate
-                for buffer in list { buffer.mData!.assumingMemoryBound(to: Float.self)[frame] = sample }
-            }
-            counter.add(Int(count))
-            return noErr
-        }
-        let engine = AVAudioEngine()
-        engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: format)
-        try engine.start()
-        defer { engine.stop() }
-        try await Task.sleep(nanoseconds: 250_000_000)
-        let before = counter.snapshot.frames
-        let start = CFAbsoluteTimeGetCurrent()
-        try await probe()
-        let remain = max(0.0, seconds - (CFAbsoluteTimeGetCurrent() - start))
-        if remain > 0 { try await Task.sleep(nanoseconds: UInt64(remain * 1e9)) }
-        let elapsed = max(0.001, CFAbsoluteTimeGetCurrent() - start)
-        return Double(counter.snapshot.frames - before) / elapsed
+        try await Audio.playTone(seconds: seconds, amplitude: amplitude, probe: probe).rate
     }
 }
 
@@ -114,11 +80,7 @@ struct AudioApePipelineTest: HWTest {
 
     func run(_ context: TestContext) async throws -> Outcome {
         let initial = AudioSysctl.read()
-        guard case .value = initial else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(initial.error))
-            return .skip(KernelSysctl.unreadable(AudioSysctl.name, initial.error), metrics)
-        }
+        guard case .value = initial else { return KernelSysctl.skipOutcome(AudioSysctl.name, initial.error) }
         try Audio.activate(category: .playback, rate: 48_000)
         defer { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
 
@@ -199,8 +161,11 @@ struct AudioSfcRatesTest: HWTest {
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
 
+        defer { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         for rate in Self.rates {
-            try Audio.activate(category: .playback, rate: rate)
+            // MediaExperience clamps output-only sessions (!hasInput) to >= 22050 Hz in cmsSetDeviceSampleRateAndBufferSize.
+            let category: AVAudioSession.Category = rate < 22_050 ? .playAndRecord : .playback
+            try Audio.activate(category: category, rate: rate)
             let session = AVAudioSession.sharedInstance()
             let actualRate = session.sampleRate
             var snap: AudioKernelSnapshot?

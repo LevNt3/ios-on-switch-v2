@@ -189,9 +189,9 @@ def _tidy_units(target, ctx):
             arguments = [args],
             inputs = depset(
                 [src] + reachable + ctx.files._resource_dir,
-                transitive = [compilation_context.headers, cc_toolchain.all_files],
+                transitive = [compilation_context.headers],
             ),
-            tools = [ctx.executable._clang_tidy],
+            tools = depset([ctx.executable._clang_tidy], transitive = [cc_toolchain.all_files]),
             outputs = [report],
             env = cc_common.get_environment_variables(
                 feature_configuration = feature_configuration,
@@ -225,8 +225,7 @@ clang_tidy_aspect = aspect(
     attr_aspects = ATTRS,
     attrs = {
         "_clang_tidy": attr.label(default = "@llvm//:bin/clang-tidy", executable = True, cfg = "exec", allow_single_file = True),
-        # .clang-tidy (and .clang-format, for clang-tidy's FormatStyle) files, wherever lint_files() collects them.
-        "_configs": attr.label(default = "//:lint_files"),
+        "_configs": attr.label(default = "//:clang_tidy_configs"),
         "_resource_dir": attr.label(default = "@llvm//:clang_resource_headers"),
     },
     fragments = ["cpp"],

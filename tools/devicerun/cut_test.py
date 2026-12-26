@@ -5,9 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tools.devicerun import devicerun, reports
+from tools.devicerun import reports
 from tools.devicerun.cut import CUT, GPU_METAL_SUBSYSTEM, REFUSAL_SUBSYSTEM
 from tools.devicerun.rules import FAIL, INFO, NO_DATA, PASS
+from tools.devicerun.test_support import make_record, run_rows
 
 PATH_ON = 'TegraGM20BMetal: raw GM20B path on in {who} (pack raw.pack, stack 00ff00ff00ff00ff)'
 READY = 'TegraGM20BMetal: device NVIDIA Tegra X1 (GM20B) ready in {who}, open 41 ms'
@@ -19,20 +20,19 @@ RAISE = (
 
 
 def record(process: str, message: str, subsystem: str = '', second: int = 0) -> dict:
-    return {
-        'timestamp': f'2026-11-19 09:12:{second:02d}.000000-0800',
-        'bootUUID': '7C1E0A22',
-        'processImagePath': '/System/Library/CoreServices/' + process,
-        'subsystem': subsystem,
-        'category': 'gm20b',
-        'messageType': 'Default',
-        'eventMessage': message,
-    }
+    return make_record(
+        message,
+        process='/System/Library/CoreServices/' + process,
+        second=second,
+        boot='7C1E0A22',
+        subsystem=subsystem,
+        category='gm20b',
+        date='2026-11-19 09:12',
+    )
 
 
 def results(*records: dict) -> dict:
-    found, _ = devicerun.run_checks(list(records), CUT)
-    return {r.check.name: r for r in found}
+    return run_rows(CUT, *records)
 
 
 def clean_boot() -> list[dict]:

@@ -108,6 +108,23 @@ final class RecoverBystander: @unchecked Sendable {
         return ended.wait(timeout: .now() + seconds) == .success
     }
 
+    var gapMs: Double { Double(longestNs) / 1e6 }
+
+    func recordMetrics(_ metrics: inout Metrics, prefix: String) {
+        metrics.set(prefix + "errors", errors)
+        metrics.set(prefix + "kills", kills)
+        metrics.set(prefix + "runs", runs)
+        metrics.set(prefix + "gap_ms", gapMs, digits: 1)
+        if !firstError.isEmpty { metrics.set(prefix + "first", String(firstError.prefix(80))) }
+    }
+
+    func errorCheck(stopped: Bool) -> (String, Bool) {
+        (
+            failure.isEmpty ? "\(role.rawValue) ran with no error" : failure,
+            stopped && runs > 0 && errors == 0
+        )
+    }
+
     private func locked<T>(_ body: () -> T) -> T {
         lock.lock()
         defer { lock.unlock() }
@@ -154,11 +171,68 @@ final class RecoverCompositorProbe: NSObject {
 
     var presented: [Double] { shown.measured }
 
+    struct Report {
+        let shown: Pacing
+        let gapMs: Double
+        let fillErrors: Int
+        let firstFillError: String
+
+        func recordMetrics(_ metrics: inout Metrics, gapBoundMs: Double, includeFirstError: Bool = false) {
+            metrics.set("present_gap_ms", gapMs, digits: 1)
+            metrics.set("gap_bound_ms", gapBoundMs, digits: 0)
+            metrics.set("present_frames", shown.frames)
+            metrics.set("probe_fill_errors", fillErrors)
+            if includeFirstError && !firstFillError.isEmpty {
+                metrics.set("probe_fill_first", String(firstFillError.prefix(80)))
+            }
+        }
+
+        func presentCheck(gapBoundMs: Double) -> (String, Bool) {
+            ("the compositor kept presenting within the bound", shown.frames > 0 && gapMs <= gapBoundMs)
+        }
+
+        var fillCheck: (String, Bool) {
+            (
+                fillErrors == 0
+                    ? "the compositor probe's bench channel filled every frame"
+                    : "the compositor probe's bench channel: \(firstFillError)",
+                fillErrors == 0
+            )
+        }
+    }
+
+    static func stageAndWarmUp(
+        _ context: TestContext, device: MTLDevice, bench: BenchRunner, bystanders: [RecoverBystander] = []
+    ) async throws -> RecoverCompositorProbe {
+        let compositor = await context.onStage { stage -> RecoverCompositorProbe in
+            let probe = RecoverCompositorProbe(device: device, bench: bench)
+            probe.probe.frame = CGRect(x: stage.bounds.width - 58, y: 10, width: 48, height: 48)
+            probe.probe.contentsScale = UIScreen.main.scale
+            stage.layer.addSublayer(probe.probe)
+            return probe
+        }
+        bystanders.forEach { $0.start() }
+        await MainActor.run { compositor.start() }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        bystanders.forEach { $0.measure() }
+        await MainActor.run { compositor.measure() }
+        return compositor
+    }
+
+    static func stopAndClear(_ compositor: RecoverCompositorProbe, _ context: TestContext) async -> Report {
+        let (presented, fillErrors, firstFillError) = await MainActor.run {
+            compositor.stop()
+            return (compositor.presented, compositor.fillErrors, compositor.firstFillError)
+        }
+        await context.clearStage()
+        let shown = Pacing(times: presented.sorted(), period: 1.0 / 60)
+        return Report(
+            shown: shown, gapMs: shown.intervals.max() ?? 0, fillErrors: fillErrors, firstFillError: firstFillError
+        )
+    }
+
     func start() {
-        let link = CADisplayLink(target: self, selector: #selector(tick))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        link.add(to: .main, forMode: .common)
-        self.link = link
+        link = CADisplayLink.make60Hz(target: self, selector: #selector(tick))
     }
 
     /// Presented times count from now on.

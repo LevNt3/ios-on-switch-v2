@@ -1,23 +1,54 @@
 // SPDX-License-Identifier: MIT
 // VM binds, surface layouts, channels, and the hung submission's interlocks (the push scan: TegraGM20BPushScanRun.cpp).
 #include "TegraGM20BUserClientInternal.h"
+#include "SwitchGpuChannelEpoch.h"
 #include "SwitchGpuSurfaceComp.h"
 #include "TegraGM20BFencePageABI.h"
 #include "TegraGM20BLayoutAsk.h"
 #include "TegraGM20BRecord.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 
-// lock_ held. A Map into VA no binding holds publishes its binding with the submit gate open: no job in flight can have
-// resolved that VA. A cut (an Unmap, or a Map over a live binding) closes the gate first: its retirement snapshot and the
-// bind epoch it publishes must have no kick between them (tgm_vm_bind_wait), which a job inside the gate could make.
+void AGXDeviceUserClient::ensurePitchRowsLocked(const TegraGM20BAbiVmBind *in, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; ++i) {
+		const TegraGM20BAbiBindOp &op = in->ops[i];
+		if ((op.op != TegraGM20BBindMap && op.op != TegraGM20BBindMapVolatile) || op.kind)
+			continue;
+		Bo *bo = findBo(op.handle);
+		if (!bo || !bo->coh ||
+		    (!tgm_coh_is_block_linear(bo->coh) && tgm_coh_pitch_mapped(bo->coh)))
+			continue;
+		tgm_coh *coh = bo->coh;
+		OSObject *object = bo->surface;
+		bo->layoutAsked = true;
+		tgm_coh_hold_asker(coh);
+		if (object)
+			object->retain();
+		IOLockUnlock(lock_);
+		const bool exclusive =
+			object && switch_gpu_surface_layout_exclusive(object, true) == 0;
+		if (tgm_tiled_untile_for_pitch(coh, 2) == 0) {
+			tgm_coh_undefer(coh);
+			tgm_coh_unpark(coh);
+		}
+		if (exclusive)
+			switch_gpu_surface_layout_exclusive(object, false);
+		tgm_coh_put_asker(coh);
+		if (object)
+			object->release();
+		IOLockLock(lock_);
+		if (submitGate_.closed())
+			return;
+	}
+}
+
+// lock_ held. VmBind never closes submitGate_: cuts publish the new binding table and bind epoch atomically, then seal
+// retired bindings against any SubmitJob in flight that resolved an older generation.
 IOReturn AGXDeviceUserClient::vmBind(const TegraGM20BAbiVmBind *in, uint32_t count)
 {
-	const bool cuts = bindCuts(in, count);
-	if (cuts && !submitGate_.beginMutation(lock_)) {
-		switch_refusal("vm-bind", "shut",
-			       "%u bind ops: the connection's submissions are shut", count);
+	ensurePitchRowsLocked(in, count);
+	if (submitGate_.closed())
 		return kIOReturnNotOpen;
-	}
 	BindingTable::Snapshot *snapshot = BindingTable::prepare(nbinds_ + 2 * count);
 	IOReturn ret = snapshot ? kIOReturnSuccess : kIOReturnNoMemory;
 	if (!snapshot)
@@ -30,29 +61,7 @@ IOReturn AGXDeviceUserClient::vmBind(const TegraGM20BAbiVmBind *in, uint32_t cou
 		publishBindings(snapshot);
 	else
 		BindingTable::discard(snapshot);
-	if (cuts)
-		submitGate_.endMutation(lock_);
 	return ret;
-}
-
-// lock_ held: whether an op would take VA from a live binding (one that is the same binding again changes nothing).
-bool AGXDeviceUserClient::bindCuts(const TegraGM20BAbiVmBind *in, uint32_t count)
-{
-	for (uint32_t i = 0; i < count; i++) {
-		const TegraGM20BAbiBindOp &op = in->ops[i];
-		if (!op.range || op.va > UINT64_MAX - op.range)
-			continue;
-		const uint32_t after =
-			switch_gpu_binding_upper(binds_, nbinds_, op.va + op.range - 1);
-		const Binding *b = after ? &binds_[after - 1] : nullptr;
-		if (!b || b->va + b->range <= op.va)
-			continue;
-		const bool mapsBo =
-			op.op == TegraGM20BBindMap || op.op == TegraGM20BBindMapVolatile;
-		if (!bindingIs(*b, op, mapsBo ? findBo(op.handle) : nullptr))
-			return true;
-	}
-	return false;
 }
 
 IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &changed)
@@ -84,9 +93,61 @@ IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &change
 			       !bo ? "no such BO" : "past the BO's end");
 		return kIOReturnBadArgument;
 	}
+	if (!unmap && !sparse && !op.kind && bo->coh &&
+	    (tgm_coh_is_block_linear(bo->coh) || !tgm_coh_pitch_mapped(bo->coh))) {
+		noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset, uint8_t(op.kind));
+		switch_refusal(
+			"vm-bind", "tiled-as-pitch",
+			"a pitch map of VA %#llx+%#llx from block-linear BO %llu (IOSurface %u)",
+			op.va, op.range, op.handle, tgm_coh_surface_id(bo->coh));
+		return kIOReturnNotReady;
+	}
 	const Binding *same = switch_gpu_binding_find(binds_, nbinds_, op.va, op.range);
 	if (same && bindingIs(*same, op, bo))
 		return kIOReturnSuccess;
+	const uint64_t pteRange = (!unmap && !sparse && bo && bo->mem)
+					  ? switch_gpu_vm_mapped_range(bo->mem, op.va, op.bo_offset,
+								       op.range, uint8_t(op.kind))
+					  : op.range;
+	if (pteRange > op.range) {
+		if (packClient_.gpuBytes && op.va < TGM_PACK_WINDOW_VA + packClient_.gpuBytes &&
+		    op.va + pteRange > TGM_PACK_WINDOW_VA) {
+			noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset,
+				 uint8_t(op.kind));
+			switch_refusal("vm-bind", "arguments",
+				       "op %u of VA %#llx+%#llx (padded %#llx): overlaps pack "
+				       "window",
+				       op.op, op.va, op.range, pteRange);
+			return kIOReturnBadArgument;
+		}
+		const uint64_t tailStart = op.va + op.range;
+		const uint64_t tailEnd = op.va + pteRange;
+		const auto mappedEnd = [](const Binding &b) {
+			uint64_t from = 0, span = 0;
+			const uint64_t logicalEnd = b.va + b.range;
+			if (b.retirement && b.retirement->mapping &&
+			    !switch_gpu_mapping_span(b.retirement->mapping, &from, &span) &&
+			    from + span > logicalEnd)
+				return from + span;
+			return logicalEnd;
+		};
+		for (uint32_t i = switch_gpu_binding_first_overlap(binds_, nbinds_, tailStart,
+								   mappedEnd);
+		     i < nbinds_ && binds_[i].va < tailEnd; ++i) {
+			const Binding &b = binds_[i];
+			const uint64_t bEnd = mappedEnd(b);
+			const bool removedWhole = op.va <= b.va && b.va + b.range <= tailStart;
+			if (!removedWhole && bEnd > tailStart) {
+				noteBind(TGM_BIND_REFUSED, op.va, op.range, bo, op.bo_offset,
+					 uint8_t(op.kind));
+				switch_refusal("vm-bind", "tail-overlap",
+					       "op %u of VA %#llx+%#llx (padded %#llx): tail "
+					       "overlaps binding %#llx+%#llx",
+					       op.op, op.va, op.range, pteRange, b.va, b.range);
+				return kIOReturnBadArgument;
+			}
+		}
+	}
 	// Everything a cut and the new binding need, before any binding changes.
 	if (nbinds_ + 2 > cap_binds_) {
 		uint32_t cap = cap_binds_ ? cap_binds_ * 2 : 64;
@@ -117,7 +178,8 @@ IOReturn AGXDeviceUserClient::bindOp(const TegraGM20BAbiBindOp &op, bool &change
 								     : kIOReturnSuccess;
 	// Work queued now may still use what the range held: its PTEs stay until that work completes, and a Map's
 	// new PTEs wait for retirement behind the bind epoch. With none queued, both happen here.
-	const bool queued = workQueued(op.va, op.range);
+	const uint64_t checkRange = pteRange > op.range ? pteRange : op.range;
+	const bool queued = workQueued(op.va, checkRange);
 	const uint32_t after = switch_gpu_binding_upper(binds_, nbinds_, op.va + op.range - 1);
 	changed = changed ||
 		  (!cut && after && binds_[after - 1].va + binds_[after - 1].range > op.va);
@@ -175,7 +237,14 @@ IOReturn AGXDeviceUserClient::surfaceLayoutInfo(const TegraGM20BAbiSurfaceLayout
 	const bool firstAsk = !bo->layoutAsked;
 	bo->layoutAsked = true;
 	SwitchGpuSurfaceGeometry surface = {};
-	if (switch_gpu_surface_geometry(surfaceId, task_, bo->pas, bo->npages, &surface)) {
+	const bool heldCurrent =
+		bo->surface && bo->representation &&
+		__atomic_load_n(bo->representation, __ATOMIC_ACQUIRE) == bo->representationValue;
+	const int gotGeometry = heldCurrent
+					? switch_gpu_surface_geometry_held(bo->surface, &surface)
+					: switch_gpu_surface_geometry(surfaceId, task_, bo->pas,
+								      bo->npages, &surface);
+	if (gotGeometry) {
 		switch_refusal(
 			"iosurface-layout", "geometry",
 			"IOSurface %u: import %llu of %u pages is not its memory in this task",
@@ -446,6 +515,7 @@ IOReturn AGXDeviceUserClient::channelDestroy(const TegraGM20BAbiChannel *in)
 	admissionCookies_[slot] = 0;
 	submitGate_.endMutation(lock_);
 	IOLockUnlock(lock_);
+	switch_gpu_channel_epoch_move();
 	thread_call_enter(chanRetireCall_);
 	return kIOReturnSuccess;
 }

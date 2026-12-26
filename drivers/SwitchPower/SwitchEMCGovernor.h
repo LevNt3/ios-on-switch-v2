@@ -22,12 +22,23 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SWITCH_EMC_SAMPLE_MS    4u
-#define SWITCH_EMC_UP_PERCENT   60u
-#define SWITCH_EMC_DOWN_PERCENT 40u
-#define SWITCH_EMC_DOWN_SAMPLES 8u
-#define SWITCH_EMC_HINT_HOLD_US 500000u
-#define SWITCH_EMC_MAX_RATES    8u
+#define SWITCH_EMC_SAMPLE_MS             4u
+#define SWITCH_EMC_TOP_SAMPLE_MS         40u /* 40 ms * 8 = 320 ms ACTMON down window at top rate */
+#define SWITCH_EMC_UP_PERCENT            60u
+#define SWITCH_EMC_DOWN_PERCENT          40u
+#define SWITCH_EMC_DOWN_SAMPLES          8u
+#define SWITCH_EMC_FRAME_HOLD_MS         400u
+#define SWITCH_EMC_HINT_HOLD_US          500000u
+#define SWITCH_EMC_MAX_RATES             16u
+#define SWITCH_EMC_STOCK_MAX_KHZ         1600000u
+#define SWITCH_EMC_UNLOCK_MAX_KHZ        2133000u
+#define SWITCH_EMC_UNLOCK_CORE_MV        725u
+#define SWITCH_EMC_THERMAL_CAP_MC        64000
+#define SWITCH_EMC_THERMAL_CLEAR_MC      60000
+#define SWITCH_EMC_BATTERY_CAP_PERCENT   15
+#define SWITCH_EMC_BATTERY_CLEAR_PERCENT 18
+#define SWITCH_EMC_BATTERY_CAP_MV        3550
+#define SWITCH_EMC_BATTERY_CLEAR_MV      3650
 /* The CPU time, summed over the CPUs, that makes one window of the CPU governor's tick (8 ms while anything runs) a
  * window of work: one raise's latency, hint to the top rate (674-718 us mean on 23 Nov). The EMC's own work loop and
  * the tick, which run when a hold ends, stay far below it, so they do not hold the top rate themselves. */
@@ -47,9 +58,74 @@ enum switch_emc_reason {
 };
 
 struct switch_emc_wmarks {
-    uint32_t up, down;
+    uint32_t up, down, sample_ms;
     bool up_on, down_on;
 };
+
+static inline bool switch_emc_is_t210b01_lpddr4(uint32_t hidrev, uint32_t fbio)
+{
+    return ((hidrev >> 8) & 0xffu) == 0x21u && ((hidrev >> 4) & 0xfu) == 2u && (fbio & 3u) == 1u;
+}
+
+static inline uint32_t switch_emc_unlock_ceiling(const uint32_t *table, unsigned n, uint32_t base_khz, uint32_t hidrev,
+                                                 uint32_t fbio, uint32_t core_mv, bool thermal_safe)
+{
+    uint32_t ceiling = base_khz;
+    if (!switch_emc_is_t210b01_lpddr4(hidrev, fbio) || !thermal_safe || core_mv < SWITCH_EMC_UNLOCK_CORE_MV) {
+        return ceiling;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        const uint32_t khz = table[i];
+        if (khz > ceiling && khz <= SWITCH_EMC_UNLOCK_MAX_KHZ) {
+            ceiling = khz;
+        }
+    }
+    return ceiling;
+}
+
+static inline bool switch_emc_thermal_safe(bool was_safe, int soc_millic)
+{
+    if (soc_millic >= SWITCH_EMC_THERMAL_CAP_MC) {
+        return false;
+    }
+    if (soc_millic <= SWITCH_EMC_THERMAL_CLEAR_MC) {
+        return true;
+    }
+    return was_safe;
+}
+
+static inline bool switch_emc_battery_boost_safe(bool was_safe, bool external, int percent, int millivolts)
+{
+    if (external) {
+        return true;
+    }
+    if (percent <= SWITCH_EMC_BATTERY_CAP_PERCENT || (millivolts > 0 && millivolts <= SWITCH_EMC_BATTERY_CAP_MV)) {
+        return false;
+    }
+    if (percent >= SWITCH_EMC_BATTERY_CLEAR_PERCENT && (millivolts <= 0 || millivolts >= SWITCH_EMC_BATTERY_CLEAR_MV)) {
+        return true;
+    }
+    return was_safe;
+}
+
+static inline bool switch_emc_boost_allowed(bool thermal_safe, bool battery_safe, bool display_on, bool lpm)
+{
+    return thermal_safe && battery_safe && display_on && !lpm;
+}
+
+static inline unsigned switch_emc_active_count(const uint32_t *khz, unsigned count, bool boost_allowed)
+{
+    if (boost_allowed || count <= 1) {
+        return count;
+    }
+    unsigned active = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        if (khz[i] <= SWITCH_EMC_STOCK_MAX_KHZ + SWITCH_EMC_STOCK_MAX_KHZ / 1000u) {
+            active = i + 1;
+        }
+    }
+    return active >= 2 ? active : count;
+}
 
 /* The table's rates from the lowest to `ceiling_khz`, ascending and without repeats, into `out`; how many. */
 static inline unsigned switch_emc_rates(const uint32_t *table, unsigned n, uint32_t ceiling_khz, uint32_t *out)
@@ -95,9 +171,10 @@ static inline struct switch_emc_wmarks switch_emc_watermarks(const uint32_t *khz
 {
     struct switch_emc_wmarks w;
     w.up_on = cur + 1 < n;
-    w.up = khz[cur] * SWITCH_EMC_SAMPLE_MS * SWITCH_EMC_UP_PERCENT / 100u;
+    w.sample_ms = w.up_on ? SWITCH_EMC_SAMPLE_MS : SWITCH_EMC_TOP_SAMPLE_MS;
+    w.up = (uint32_t)((uint64_t)khz[cur] * w.sample_ms * SWITCH_EMC_UP_PERCENT / 100u);
     w.down_on = cur > 0 && !held;
-    w.down = cur > 0 ? khz[cur - 1] * SWITCH_EMC_SAMPLE_MS * SWITCH_EMC_DOWN_PERCENT / 100u : 0;
+    w.down = cur > 0 ? (uint32_t)((uint64_t)khz[cur - 1] * w.sample_ms * SWITCH_EMC_DOWN_PERCENT / 100u) : 0;
     return w;
 }
 

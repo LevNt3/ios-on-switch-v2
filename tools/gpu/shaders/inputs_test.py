@@ -90,6 +90,28 @@ class ShaderInputsTest(unittest.TestCase):
             inputs.application(self.archive(extra='Payload/Fixture.app/../../outside.metallib'), self.out, '27')
         self.assertFalse((self.root / 'outside.metallib').exists())
 
+    def test_extract_app_and_apps_overlay_do_not_copy_crawl_tree(self):
+        extracted = self.root / 'extracted'
+        inputs.extract_app(self.archive(), extracted, '27')
+        inventory = self.root / 'inventory.json'
+        inventory.write_text('{"entries": [{"path": "root/System/default.metallib"}]}')
+        overlay = self.root / 'apps_overlay'
+        report = inputs.merge_extracted_apps([extracted], overlay, inventory)
+        self.assertEqual(len(report['applications'][0]['libraries']), 2)
+        self.assertFalse((overlay / 'root/System/default.metallib').exists())
+        self.assertEqual((overlay / 'root/Applications/Fixture.app/default.metallib').read_bytes(), self.library)
+
+    def test_embedded_overlay_accepts_raw_metallib_and_header(self):
+        raw = self.root / 'amx.metallib'
+        raw.write_bytes(self.library)
+        header = self.root / 'standin.h'
+        header.write_text('const unsigned char shader[] = {' + ','.join(f'0x{x:02x}' for x in self.system) + '};')
+        overlay = self.root / 'embedded_overlay'
+        report = inputs.build_embedded_overlay([raw, header], overlay)
+        self.assertEqual(len(report['embedded']), 2)
+        for entry, payload in zip(report['embedded'], [self.library, self.system], strict=True):
+            self.assertEqual((overlay / entry['path']).read_bytes(), payload)
+
 
 if __name__ == '__main__':
     unittest.main()

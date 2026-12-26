@@ -44,6 +44,8 @@ ios_binary(
         "AVE/HEVCNVENC.c",
         "AVE/NVENCClient.c",
         "AVE/NVENCListener.c",
+        "//kits/SwitchMediaClient:SwitchMediaClient.c",
+        "//kits/SwitchMediaClient:SwitchMediaListener.c",
         "//kits/SwitchRefusal:SwitchRefusal.c",
     ],
     out = "build/switch-video/H264H7.videoencoder",
@@ -53,6 +55,8 @@ ios_binary(
     ) + [
         "//drivers/SwitchVideoDecoders:AVD/VTDecoderSPI.h",
         "//drivers/TegraNVENC:headers",
+        "//kits/SwitchMediaClient:SwitchMediaClient.h",
+        "//kits/SwitchMediaClient:SwitchMediaListener.h",
         "//kits/SwitchRefusal:SwitchRefusal.h",
         "//kits/SwitchServiceWait:SwitchServiceWait.h",
     ],

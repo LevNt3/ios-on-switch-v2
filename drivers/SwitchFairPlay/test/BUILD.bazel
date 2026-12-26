@@ -1,0 +1,91 @@
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+
+lint_files()
+
+copy_file(
+    name = "SwitchADI_source",
+    src = "//drivers/SwitchFairPlay:SwitchADI.mm",
+    out = "SwitchADI.cpp",
+)
+
+copy_file(
+    name = "SwitchADI_header",
+    src = "//drivers/SwitchFairPlay:SwitchADI.h",
+    out = "SwitchADI.h",
+)
+
+copy_file(
+    name = "SwitchADITests_source",
+    src = "SwitchADITests.mm",
+    out = "host/SwitchADITests.cpp",
+)
+
+host_test(
+    name = "switch_adi_test",
+    srcs = [
+        ":SwitchADITests_source",
+        ":SwitchADI_header",
+        ":SwitchADI_source",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "Foundation",
+    ],
+)
+
+host_library(
+    name = "bionic",
+    srcs = [
+        "//drivers/SwitchFairPlay:BionicADI.c",
+        "//drivers/SwitchFairPlay:BionicLoader.c",
+        "//drivers/SwitchFairPlay:BionicPOSIX.c",
+        "//drivers/SwitchFairPlay:BionicThread.c",
+        "//drivers/SwitchFairPlay:BionicInternal.h",
+    ],
+    copts = ["-fvisibility=default"],
+    sanitize = False,
+)
+
+host_test(
+    name = "bionic_adi_test",
+    srcs = ["BionicADITests.c"],
+    args = ["$(rootpath @fairplay_android//:libCoreADI.so)"],
+    data = ["@fairplay_android//:libCoreADI.so"],
+    linkopts = ["-Wl,-export_dynamic"],
+    sanitize = False,
+    deps = [":bionic"],
+)
+
+host_test(
+    name = "unicorn_arm64_test",
+    srcs = ["UnicornArm64Test.c"],
+    sanitize = False,
+    deps = ["//drivers/SwitchFairPlay/modern:unicorn"],
+)
+
+py_test(
+    name = "elf2macho_test",
+    srcs = ["elf2macho_test.py"],
+    data = [
+        "//drivers/SwitchFairPlay:tools/elf2macho.py",
+        "//drivers/SwitchFairPlay:tools/elf_image.py",
+        "//drivers/SwitchFairPlay:tools/export_trie.py",
+        "@fairplay_android//:libstoreservicescore.so",
+    ],
+    env = {
+        "PYTHONPATH": "drivers/SwitchFairPlay/tools",
+        "SWITCH_STORESERVICESCORE_RLOCATION": "$(rlocationpath @fairplay_android//:libstoreservicescore.so)",
+    },
+    main = "elf2macho_test.py",
+    deps = ["@rules_python//python/runfiles"],
+)

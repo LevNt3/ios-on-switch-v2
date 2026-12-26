@@ -24,6 +24,7 @@
 #include "XudcTransfer.h"
 #include "XudcIsoch.h"
 #include "XudcLink.h"
+#include "XudcSettle.h"
 
 namespace xudc {
 
@@ -91,6 +92,7 @@ class Hardware {
 public:
     bool map();                               // MMIO only, no access
     bool powerOn(char *why, size_t whySize);  // partitions, clocks, PHY, FPCI/IPFS, event ring, EP0
+    void release();                           // frees control, events, and per-endpoint ring buffers
     void connect();                           // ID floating, enable, port to RxDetect; VBUS is setVbus's
     void setVbus(bool present);               // the VBUS override (Tegra X1 TRM 22.16.7.164, p. 1572)
     void disconnect();                        // device mode and VBUS override off: the host sees a detach
@@ -100,28 +102,28 @@ public:
     bool takeInterrupt();                     // ST.IP or ST.DSE set? Then acknowledge them (W1C)
 
     bool nextTransferEventReady(uint32_t blockedDcis) const;
-    using SettleSleep = void (*)(void *context, uint32_t mask, uint64_t remainingNs);
-    void setSettleWait(SettleSleep fn, void *context);
 
-    struct SystemError {  // the first ST.DSE: the IPFS's interrupt code and signature
+    struct SystemError {  // the first ST.DSE: the IPFS's interrupt code and signature (seen is release/acquire)
         bool seen;
         uint32_t code, signature;
     } systemError = {};
 
-    PortChange portChange();  // Linux __tegra_xudc_handle_port_status, every change acked
+    PortChange portChange(DciSettle &ep0Settle);  // Linux __tegra_xudc_handle_port_status, every change acked
 
-    // Endpoints (DCI = 2 * number + IN; EP0 is DCI 0). A data endpoint's first call allocates its kDataRingTrbs ring
-    // (false: no DMA memory); maxBurst 0 below SuperSpeed.
+    // Endpoints (DCI = 2 * number + IN; EP0 is DCI 0). ensureRing allocates a data endpoint's ring before any
+    // hardware state changes (false: no DMA memory); maxBurst 0 below SuperSpeed.
+    bool ensureRing(uint32_t dci);
     bool initEndpoint(uint32_t dci, uint32_t type, uint32_t maxPacket, uint32_t interval, uint32_t maxBurst = 0);
-    bool enableEndpoint(uint32_t dci);  // an endpoint initEndpoint set up into service, CTRL.RUN with the first
-    void disableEndpoint(uint32_t dci);
-    bool reloadEndpoint(uint32_t dci);
-    void setHalt(uint32_t dci, bool halt);
-    void haltAfterBabble(uint32_t dci);
-    void setPause(uint32_t dci, bool pause);
+    SettleStatus startEnableEndpoint(uint32_t dci, uint32_t type, uint32_t maxPacket, uint32_t interval,
+                                     uint32_t maxBurst, uint32_t pauseMask, DciSettle &state);
+    SettleStatus startDisableEndpoint(uint32_t dci, DciSettle &state);
+    SettleStatus startReloadEndpoint(uint32_t dci, DciSettle &state);
+    SettleStatus startSetHalt(uint32_t dci, bool halt, DciSettle &state);
+    SettleStatus startHaltAfterBabble(uint32_t dci, DciSettle &state);
+    SettleStatus startResetSequence(uint32_t dci, DciSettle &state);
+    SettleStatus startDropQueued(uint32_t dci, DciSettle &state);
+    SettleStatus advanceSettle(DciSettle &state, bool allowFastPoll);
     bool halted(uint32_t dci);
-    void resetSequence(uint32_t dci);  // CLEAR_FEATURE(HALT): data toggle 0, ring position kept
-    void dropQueued(uint32_t dci);     // discard every TRB not yet completed, keep the toggle
     uint32_t push(uint32_t dci, uint32_t bufferPA, uint32_t length, uint32_t flags);  // returns TRB PA
     // Data endpoints: one TRB at the enqueue position (buffer, length, TD size = TRBs after it in the TD, flags without
     // the cycle bit); returns its ring index. The ring's indices, the TRB at one (as written), the index of a TRB
@@ -189,8 +191,6 @@ private:
     DmaBuffer events;   // the event ring's two segments of kEventSegmentTrbs
     Ring rings[kMaxDci];
     uint32_t eventIndex = 0, eventCycle = 1;
-    SettleSleep settleSleep = nullptr;
-    void *settleContext = nullptr;
 
     uint32_t xr(uint32_t o)
     {
@@ -204,13 +204,13 @@ private:
 
     static bool powerUp(unsigned partition, unsigned id, const struct switch_pmc_mc_client *client);
     void clearPortChange(uint32_t change);
-    void resetEp0();
+    void resetEp0(DciSettle &ep0Settle);
     volatile uint32_t *context(uint32_t dci) const;
     void resetRing(uint32_t dci);
-    bool reload(uint32_t dci);
-    bool changeState(uint32_t reg, uint32_t bits, uint32_t value);
-    bool toggleBit(uint32_t reg, uint32_t dci, bool set);
-    bool settled(uint32_t offset, uint32_t mask, uint32_t value);
+    static void beginWait(SettleWait &wait, uint32_t reg, uint32_t mask, uint32_t value, uint32_t ackReg = 0,
+                          uint32_t ackBits = 0);
+    void startChangeState(SettleWait &wait, uint32_t reg, uint32_t bits, uint32_t value);
+    void startToggleBit(SettleWait &wait, uint32_t reg, uint32_t dci, bool set);
 };
 
 }  // namespace xudc

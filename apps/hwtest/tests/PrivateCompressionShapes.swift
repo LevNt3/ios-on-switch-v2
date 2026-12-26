@@ -57,18 +57,12 @@ extension PrivateCompressionTest {
         let state = try gpu.render(fragment: "ms_sample_fragment", format: .bgra8Unorm)
         run.paths.append(
             try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = grid
-                p.colorAttachments[0].loadAction = .dontCare
-                p.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: p)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(grid, load: .dontCare))!
                 e.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 var samples = UInt32(count)
                 e.setFragmentBytes(&samples, length: 4, index: 0)
                 e.setFragmentTexture(texture, index: 0)
-                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(e)
                 e.endEncoding()
             }.path
         )
@@ -91,24 +85,21 @@ extension PrivateCompressionTest {
             state: MTLRenderPipelineState? = nil, clear: Int? = nil
         ) -> (MTLCommandBuffer) -> Void {
             { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = target
-                p.colorAttachments[0].slice = slice
-                p.colorAttachments[0].level = level
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].clearColor = Self.sliceClears[(clear ?? slice) % Self.sliceClears.count]
-                p.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: p)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target,
+                    clear: Self.sliceClears[(clear ?? slice) % Self.sliceClears.count],
+                    slice: slice,
+                    level: level
+                ))!
                 e.setRenderPipelineState(state ?? pattern)
-                var corners =
+                let corners =
                     slant
                         ? [
                             SIMD4<Float>(-1, -1, 0.5, 1), SIMD4(0.3, -1, 0.5, 1), SIMD4(-1, 1, 0.5, 1),
                             SIMD4(-0.2, 1, 0.5, 1),
                         ]
                         : half ? GPU.quad(x0: -1, y0: -1, x1: 0, y1: 1, z: 0.5) : GPU.fullScreen
-                e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(e, corners: corners)
                 e.endEncoding()
             }
         }
@@ -131,13 +122,14 @@ extension PrivateCompressionTest {
             run.compressed = comptags(facade, target)
         case "array":
             let target = try await made(facade, plain: plain) {
-                let d = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: .bgra8Unorm, width: 128, height: 128, mipmapped: false
+                let d = MTLTextureDescriptor.texture2D(
+                    .bgra8Unorm,
+                    128,
+                    128,
+                    usage: [.renderTarget, .shaderRead],
+                    storage: .private,
+                    arrayLength: 3
                 )
-                d.textureType = .type2DArray
-                d.arrayLength = 3
-                d.storageMode = .private
-                d.usage = [.renderTarget, .shaderRead]
                 guard let t = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no 2D array made") }
                 return t
             }
@@ -160,12 +152,7 @@ extension PrivateCompressionTest {
             let kernel = try gpu.compute("comp_pattern_kernel")
             run.paths.append(
                 try await gpu.run { commands in
-                    let p = MTLRenderPassDescriptor()
-                    p.colorAttachments[0].texture = target
-                    p.colorAttachments[0].loadAction = .clear
-                    p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                    p.colorAttachments[0].storeAction = .store
-                    commands.makeRenderCommandEncoder(descriptor: p)!.endEncoding()
+                    GPU.clear(commands, target, clear: GPU.black)
                     let e = commands.makeComputeCommandEncoder()!
                     e.setComputePipelineState(kernel)
                     e.setTexture(target, index: 0)

@@ -53,6 +53,17 @@ filegroup(
     ),
 )
 
+filegroup(
+    name = "c_srcs",
+    srcs = glob(
+        [
+            "**/*.c",
+            "**/*.cpp",
+        ],
+        allow_empty = True,
+    ),
+)
+
 # Every vendored file (r18-xnu-hdrs' :srcs): not ours, BUILD.bazel and .bzl.
 filegroup(
     name = "all",

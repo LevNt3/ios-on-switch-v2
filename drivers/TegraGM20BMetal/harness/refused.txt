@@ -4,7 +4,6 @@ MTLArgumentEncoder	setVisibleFunctionTable:atIndex:	function pointers, visible f
 MTLArgumentEncoder	setVisibleFunctionTables:withRange:	function pointers, visible function tables and dynamic libraries: Apple6 and Mac2, not among the families advertised (NativeMetalTarget.rs FAMILIES)
 MTLBinaryArchive	addTileRenderPipelineFunctionsWithDescriptor:error:	tile shaders and imageblocks: Apple4, not among the families advertised (NativeMetalTarget.rs FAMILIES); no GM20B form
 MTLCommandBuffer	resourceStateCommandEncoder	sparse textures: Apple6, not among the families advertised (NativeMetalTarget.rs FAMILIES)
-MTLComputeCommandEncoder	setImageblockWidth:height:	tile shaders and imageblocks: Apple4, not among the families advertised (NativeMetalTarget.rs FAMILIES); no GM20B form
 MTLComputeCommandEncoder	setVisibleFunctionTable:atBufferIndex:	function pointers, visible function tables and dynamic libraries: Apple6 and Mac2, not among the families advertised (NativeMetalTarget.rs FAMILIES)
 MTLComputeCommandEncoder	setVisibleFunctionTables:withBufferRange:	function pointers, visible function tables and dynamic libraries: Apple6 and Mac2, not among the families advertised (NativeMetalTarget.rs FAMILIES)
 MTLComputePipelineDescriptor	supportAddingBinaryFunctions	function pointers, visible function tables and dynamic libraries: Apple6 and Mac2, not among the families advertised (NativeMetalTarget.rs FAMILIES)

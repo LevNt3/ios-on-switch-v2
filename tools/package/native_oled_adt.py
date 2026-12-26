@@ -26,6 +26,7 @@ TIMEBASE_HZ = 19_200_000
 GICD_BASE, GICD_SIZE = 0x50041000, 0x1000
 GICC_BASE, GICC_SIZE = 0x50042000, 0x100
 MODEL = 'Nintendo Switch (OLED model)'
+DISPLAY_DOT_PITCH = 237  # The LCD's integer PPI, 6.2" 1280x720 (IOMobileFramebuffer dot-pitch); the OLED's is 210.
 COMPATIBLE = ('nvidia,fric', 'nintendo,aula', 'nintendo,nx', 'nvidia,tegra210b01')
 ROOT_VOLUME_UUID = '04769D26-2CA0-4825-B443-E2E5F88300F2'
 
@@ -229,6 +230,7 @@ def generate_adt(seed: bytes | None, profile: Profile) -> bytes:
                 'arm-io',
                 [
                     ('device_type', b'nvidia,tegra210b01\0'),
+                    ('dot-pitch', struct.pack('<I', DISPLAY_DOT_PITCH)),
                     # Exactly the contiguous GICD/GICC span. The driver adds bus base
                     # to these relative reg offsets; no wider Tegra bus is invented.
                     ('ranges', struct.pack('<3Q', 0, GICD_BASE, GICC_BASE + GICC_SIZE - GICD_BASE)),

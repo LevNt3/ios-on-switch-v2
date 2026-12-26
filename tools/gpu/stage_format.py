@@ -1,11 +1,11 @@
 r"""The GPU stage manifest, format 2: what is staged onto the iPadOS Data volume and the preferences merged there.
 
-One tab-separated record a line, after a header that says where the files are (and optionally the GPU kext's build
-identity).
+One tab-separated record a line, after a header that says where the files are and the notes ('# ' lines) that follow
+it.
 
     # gpu stage 2 runfiles <the manifest's own rlocation path>     files below the runfiles root (//gpu:bundle)
     # gpu stage 2 tree                                            files below the manifest's directory (gpu.stage)
-    # kext <the GPU kext's build identity>                        optional, for the icon cache record
+    # icon pixels <ICON_PIXELS>                                   for the icon cache record
     file\t<path below the Data volume>\t<sha256>\t<size>\t<mode, octal>\t<the file, below the root>
     pref\t<plist below the Data volume>\t<owner uid>\t<key>\t<value, JSON>
 
@@ -18,19 +18,24 @@ of the reader.
 """
 
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 HEADER = '# gpu stage 2 '
-KEXT = '# kext '
+NOTE = '# '
+ICON_PIXELS_NOTE = '# icon pixels '
 TREE_MANIFEST = 'gpu.stage'
 
+# The epoch of what the GPU draws for an icon. iconservicesagent keeps every icon it drew for as long as the OS build
+# stands, and the kernel lets them go on the boot after a stage that names another epoch (the stager's
+# Switch/icon-cache-gpu, kernel/switch/boot/icon_cache.c). A build that draws the same icons keeps them, whatever else
+# of it changed, so raise this with a change to the pixels an icon comes out as (coverage, blending, sampling, formats,
+# resolves, the shaders RenderBox draws with) and with nothing else. A boot whose cache holds icons this build would
+# not draw fails HW Test's gpu.gm20b.icon_corners (icon27_cached, icon68_cached).
+ICON_PIXELS = 1
+
 # Core Animation's framebuffer and IOSurface formats: the GPU and the display driver take plain 8-bit rows, so
-# backboardd must read these before it creates its first surface. pack/ca/deepcolour.py reads PREFS from this file.
-PREFS = {
-    'CAEnableDeepFramebuffer': False,
-    'CAEnableFramebufferCompression': False,
-    'CAEnableIOSurfaceCompression': False,
-}
+# backboardd must read these before it creates its first surface. Loaded from gpu/ca_prefs.json.
+PREFS: dict[str, bool] = json.loads((Path(__file__).parent.parent.parent / 'gpu/ca_prefs.json').read_text())
 # backboardd's defaults domain is its bundle ID, com.apple.backboardd; the global domain is what took effect first.
 PREFERENCE_FILES = ('com.apple.backboardd.plist', 'backboardd.plist', '.GlobalPreferences.plist')
 HOMES = (('mobile', 501), ('root', 0))
@@ -44,8 +49,8 @@ def tree_header() -> str:
     return HEADER + 'tree'
 
 
-def kext_header(digest: str) -> str:
-    return KEXT + digest
+def icon_pixels_header() -> str:
+    return f'{ICON_PIXELS_NOTE}{ICON_PIXELS}'
 
 
 def file_record(path: str, digest: str, size: int, mode: int, source: str) -> str:
@@ -72,7 +77,7 @@ def as_tree(lines: list[str]) -> list[str]:
     _check_header(lines)
     out = [tree_header()]
     for line in lines[1:]:
-        if line.startswith(KEXT):
+        if line.startswith(NOTE):
             out.append(line)
             continue
         kind, *fields = line.split('\t')
@@ -86,7 +91,7 @@ def as_tree(lines: list[str]) -> list[str]:
 def files(lines: list[str]) -> list[tuple[str, int, str]]:
     """Return each file record's path below the Data volume, its mode and its file column."""
     _check_header(lines)
-    records = [line.split('\t') for line in lines[1:] if not line.startswith(KEXT)]
+    records = [line.split('\t') for line in lines[1:] if not line.startswith(NOTE)]
     return [(r[1], int(r[4], 8), r[5]) for r in records if r[0] == 'file']
 
 

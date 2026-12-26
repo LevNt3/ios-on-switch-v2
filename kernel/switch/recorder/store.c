@@ -415,7 +415,10 @@ static bool store_persist(struct switch_recorder_capture *c, struct switch_recor
 
 static void store_call(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
-    const int iopol = proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL);
+    /* Save raw tier + passive bits: TASK_POLICY_IOPOL returns IOPOL_DEFAULT (0) for tier 0/none,
+     * which proc_iopol_to_tier() rejects with a panic if passed back to proc_set_thread_policy(). */
+    const int iotier = proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IO);
+    const int iopassive = proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO);
     vfs_context_t ctx = vfs_context_kernel();
 
     proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL, IOPOL_THROTTLE);
@@ -451,7 +454,8 @@ static void store_call(__unused thread_call_param_t p0, __unused thread_call_par
         switch_recorder_expect_done(c->head.tid);
         switch_recorder_capture_free(c);
     }
-    proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL, iopol);
+    proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IO, iotier);
+    proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO, iopassive);
 }
 
 #endif /* SWITCH_RECORDER */

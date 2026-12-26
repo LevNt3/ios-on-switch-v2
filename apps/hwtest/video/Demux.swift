@@ -75,7 +75,8 @@ public enum Demux {
 
     /// One compressed frame as a sample buffer; `sync: false` marks it a non-key frame (kCMSampleAttachmentKey_NotSync).
     public static func sample(
-        _ data: Data, format: CMFormatDescription, pts: CMTime, duration: CMTime, sync: Bool = true
+        _ data: Data, format: CMFormatDescription, pts: CMTime, duration: CMTime, dts: CMTime = .invalid,
+        sync: Bool = true
     ) throws -> CMSampleBuffer {
         var block: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(
@@ -89,7 +90,7 @@ public enum Demux {
             )
         }
         guard status == noErr else { throw VideoError.status("CMBlockBufferReplaceDataBytes", status) }
-        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
+        var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: pts, decodeTimeStamp: dts)
         var size = data.count
         var sample: CMSampleBuffer?
         status = CMSampleBufferCreateReady(

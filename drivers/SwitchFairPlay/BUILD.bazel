@@ -1,0 +1,164 @@
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:package.bzl", "ios_binary")
+load(":defs.bzl", "fairplay_dylib", "modern_adi")
+load(":pins.bzl", "ANDROID_LIBS", "MACOS_CACHE_FILES")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["**"],
+    exclude = [
+        "BUILD.bazel",
+        "anisette.json",
+        "cache/**",
+        "vendor/**",
+    ],
+))
+
+py_binary(
+    name = "elf2macho",
+    srcs = [
+        "tools/elf2macho.py",
+        "tools/elf_image.py",
+        "tools/export_trie.py",
+    ],
+    imports = ["tools"],
+    main = "tools/elf2macho.py",
+    deps = ["//tools/kernel:common"],
+)
+
+ios_binary(
+    name = "SwitchBionicShim",
+    srcs = [
+        "BionicADI.c",
+        "BionicLoader.c",
+        "BionicPOSIX.c",
+        "BionicThread.c",
+    ],
+    out = "build/switch-fairplay/libSwitchBionicShim.dylib",
+    hdrs = ["BionicInternal.h"],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fvisibility=hidden",
+        "-dynamiclib",
+        "-install_name",
+        "/usr/lib/libSwitchBionicShim.dylib",
+    ],
+    sign_identifier = "com.brunostjohn.switch.bionic-shim",
+)
+
+fairplay_dylib(
+    name = "SwitchCoreFP",
+    src = "@fairplay_android//:libCoreFP.so",
+    out = "build/switch-fairplay/libSwitchCoreFP.dylib",
+    install_name = "/usr/lib/libSwitchCoreFP.dylib",
+    sha256 = ANDROID_LIBS["libCoreFP.so"]["content_sha256"],
+    shim = "/usr/lib/libSwitchBionicShim.dylib",
+    sign_identifier = "com.brunostjohn.switch.corefp",
+)
+
+fairplay_dylib(
+    name = "SwitchStoreServicesCore",
+    src = "@fairplay_android//:libstoreservicescore.so",
+    out = "build/switch-fairplay/libSwitchStoreServicesCore.dylib",
+    install_name = "/usr/lib/libSwitchStoreServicesCore.dylib",
+    sha256 = ANDROID_LIBS["libstoreservicescore.so"]["content_sha256"],
+    shim = "/usr/lib/libSwitchBionicShim.dylib",
+    sign_identifier = "com.brunostjohn.switch.storeservicescore",
+)
+
+ios_binary(
+    name = "sapd",
+    srcs = [
+        "SAPSession.mm",
+        "SwitchADI.mm",
+        "sapd.mm",
+    ],
+    out = "build/switch-fairplay/sapd",
+    hdrs = [
+        "SAPSession.h",
+        "SwitchADI.h",
+    ],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fobjc-arc",
+        "-lc++",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Security",
+    ],
+    sign_identifier = "com.brunostjohn.switch.sapd",
+)
+
+ios_binary(
+    name = "xpc_probe",
+    srcs = ["XPCProbe.mm"],
+    out = "build/switch-fairplay/xpc-probe",
+    copts = [
+        "-fobjc-arc",
+        "-lc++",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Security",
+    ],
+    sign_identifier = "com.brunostjohn.switch.sapd",
+)
+
+ios_binary(
+    name = "anisette_probe",
+    srcs = [
+        "AnisetteProbe.mm",
+        "SAPSession.mm",
+        "SwitchADI.mm",
+    ],
+    out = "build/switch-fairplay/anisette-probe",
+    hdrs = [
+        "SAPSession.h",
+        "SwitchADI.h",
+    ],
+    copts = [
+        "-fobjc-arc",
+        "-lc++",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Security",
+    ],
+    sign_identifier = "com.brunostjohn.switch.sapd",
+)
+
+modern_adi(
+    name = "modern-adi",
+    out = "build/switch-fairplay/modern-adi",
+    backend = "//drivers/SwitchFairPlay/modern/cmd/anisette-backend",
+    entitlements = "modern-adi.entitlements",
+    sign_identifier = "com.brunostjohn.switch.modern-adi",
+)
+
+filegroup(
+    name = "overlay_files",
+    srcs = [
+        "com.brunostjohn.switch.sapd.plist",
+    ],
+)
+
+[
+    copy_file(
+        name = "cache_" + name,
+        src = "@fairplay_macos//:cache/" + name,
+        out = "build/switch-fairplay/cache/" + name,
+    )
+    for name in sorted(MACOS_CACHE_FILES.keys()) + ["store-profile.json"]
+]

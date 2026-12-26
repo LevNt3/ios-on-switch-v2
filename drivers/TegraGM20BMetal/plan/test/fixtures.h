@@ -56,6 +56,10 @@ Caps chipCaps(uint32_t proven = 0);
 // layer (content, quarter-resolution capture, three pyramid levels, glass) and a steady one (the backdrop kept)
 Recording glassFrame0();
 Recording glassFrame1();
+// glassFrame0 with its pyramid made as Core Animation's compute path makes it (24B119
+// CA::OGL::MetalContext::create_variable_blur_mip_surface with imageblocks): the capture still a render pass, then one
+// compute encoder that copies it into the pyramid's base level and downsamples each level from the one above
+Recording glassFrame0Compute();
 
 // A scroll frame shaped as pacing.list's measured one (12 passes, ~92 draws, ~27 targets); the pass composition is assumed.
 // Its offscreen passes' memoryless attachments share one memory as gm20b::Device::backing's views of a tag do, or each has

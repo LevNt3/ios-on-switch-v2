@@ -1,0 +1,35 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library")
+
+go_library(
+    name = "anisette-backend_lib",
+    srcs = [
+        "adi.go",
+        "main.go",
+        "sap.go",
+        "unicorn_link_ios.go",
+    ],
+    cdeps = ["//drivers/SwitchFairPlay/modern:unicorn"],
+    cgo = True,
+    copts = ["-target arm64-apple-ios17.0"],
+    importpath = "github.com/londek/ipadecrypt/cmd/anisette-backend",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//drivers/SwitchFairPlay/modern/internal/sap/assets",
+        "//drivers/SwitchFairPlay/modern/internal/sap/machine",
+        "//drivers/SwitchFairPlay/modern/internal/storeauth",
+    ],
+)
+
+go_binary(
+    name = "anisette-backend",
+    embed = [":anisette-backend_lib"],
+    gc_linkopts = [
+        "-extldflags",
+        "-Wl,-export_dynamic -target arm64-apple-ios17.0",
+    ],
+    goarch = "arm64",
+    goos = "ios",
+    linkmode = "normal",
+    pure = "off",
+    visibility = ["//visibility:public"],
+)

@@ -130,6 +130,27 @@ class KindTest(unittest.TestCase):
                         self.assertEqual(entries[path]['mode'], 0o755)
                         self.assertIn([entries[path]['directory'], ''], plan['dirs'])
 
+    def test_compat_libraries_are_trusted_in_both_profiles_and_kinds(self):
+        expected = {
+            '/usr/lib/libSwitchLocation.dylib': 'build/switch-location/libSwitchLocation.dylib',
+            '/usr/lib/libSwitchActivation.dylib': 'build/switch-appleid/libSwitchActivation.dylib',
+            '/usr/lib/libSwitchAppleID.dylib': 'build/switch-appleid/libSwitchAppleID.dylib',
+            '/usr/lib/libSwitchBionicShim.dylib': 'build/switch-fairplay/libSwitchBionicShim.dylib',
+            '/usr/lib/libSwitchCoreFP.dylib': 'build/switch-fairplay/libSwitchCoreFP.dylib',
+            '/usr/lib/libSwitchStoreServicesCore.dylib': 'build/switch-fairplay/libSwitchStoreServicesCore.dylib',
+            '/usr/libexec/sapd': 'build/switch-fairplay/sapd',
+        }
+        for kind in KINDS:
+            for release in (False, True):
+                with self.subTest(kind=kind, release=release):
+                    plan = self.plan(kind, release=release)
+                    entries = {entry['path']: entry for entry in plan['files']}
+                    for path, source in expected.items():
+                        self.assertEqual(entries[path]['source'], source)
+                        self.assertTrue(entries[path]['trust'])
+                        self.assertEqual(entries[path]['mode'], 0o755)
+                        self.assertIn(['/usr/lib', ''], plan['dirs'])
+
     def test_a_debug_package_carries_its_kinds_test_apps(self):
         apps = {
             kind: sorted(f['path'] for f in self.plan(kind, release=False)['files'] if f['bundle']) for kind in KINDS

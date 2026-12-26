@@ -57,11 +57,13 @@ public enum SurfaceReads {
         _ gpu: GPU, _ format: UInt, _ width: Int, _ height: Int, over surface: IOSurfaceRef, plane: Int = 0,
         usage: MTLTextureUsage = [.shaderRead]
     ) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: format)!, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: format)!,
+            width,
+            height,
+            usage: usage,
+            storage: .shared
         )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
         return gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: plane)
     }
 

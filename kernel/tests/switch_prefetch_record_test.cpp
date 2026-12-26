@@ -176,6 +176,20 @@ TEST(SwitchPrefetchRecord, DataFilesAreNamedByTheirVnodeFirst)
     EXPECT_EQ(groups[0].file_id, kFileB);
 }
 
+TEST(SwitchPrefetchRecord, LoggedBytesCountsOnlyValidVolumeEntries)
+{
+    const File root = {(void *)0xa200, 1, SWITCH_PREFETCH_VOL_ROOT, kFileA};
+    const File data = {(void *)0xb200, 2, SWITCH_PREFETCH_VOL_DATA, kFileB};
+    const File invalidVol = {(void *)0xc200, 3, SWITCH_PREFETCH_VOLUME_COUNT, 0x303};
+    const switch_record_entry log[] = {
+        entry(root, 0, kVmPage, 1),       entry(data, 0, 2 * kVmPage, 2),
+        entry(root, kVmPage, kVmPage, 0),  // incomplete (when == 0)
+        entry(root, 2 * kVmPage, 0, 3),    // zero length
+        entry(invalidVol, 0, kVmPage, 4),  // out-of-range volume
+    };
+    EXPECT_EQ(switch_prefetch_logged_bytes(log, 5), 3 * kVmPage);
+}
+
 namespace {
 
 std::string between(const std::string &text, const std::string &from, const std::string &to)
@@ -261,7 +275,7 @@ TEST(SwitchPrefetchRecordSource, TheSaveCarriesNothingFromTheLastList)
     EXPECT_THAT(next, HasSubstr("switch_prefetch_log_ranges(log, groups, group_count, ranges"));
 
     const std::string prefetch = SourceText("../switch/vm/prefetch.c");
-    const std::string replay = between(prefetch, "static uint32_t switch_prefetch_replay_runs(", "\n}\n");
+    const std::string replay = between(prefetch, "uint32_t switch_prefetch_replay_runs(", "\n}\n");
     const size_t vget = replay.find("switch_prefetch_vget_regular(");
     const size_t kept = replay.find("files[file_count++] = file;");
     ASSERT_NE(kept, std::string::npos);

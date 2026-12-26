@@ -7,14 +7,15 @@
 #include <IOKit/IOUserClient.h>
 #include "SwitchNVDECQueue.h"
 #include "TegraNVDEC.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineCompletions.h"
 
 struct SwitchNVDECCompletions;
 
-// IOUserClient's async-result statics, protected: the user client hands them over.
-struct SwitchNVDECCompletionPort {
-    IOReturn (*send)(OSAsyncReference64 reference, IOReturn result, io_user_reference_t *arguments, UInt32 count);
-    void (*refer)(OSAsyncReference64 reference, mach_port_t port, task_t task);
-};
+using SwitchNVDECCompletionPort = SwitchEngineCompletionPort;
+
+bool switch_nvdec_completions_start();
+void switch_nvdec_completions_drain();
+void switch_nvdec_completions_stop();
 
 SwitchNVDECCompletions *switch_nvdec_completions_create(const SwitchNVDECCompletionPort &port);
 void switch_nvdec_completions_release(SwitchNVDECCompletions *completions);  // the connection's reference

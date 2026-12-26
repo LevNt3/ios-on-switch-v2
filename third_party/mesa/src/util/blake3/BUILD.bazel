@@ -27,6 +27,7 @@ filegroup(
 
 mesa_cc_library(
     name = "blake3",
+    headers = "//third_party/mesa:headers_util",
     c_args = mesa_args(
         "c",
         extra = [

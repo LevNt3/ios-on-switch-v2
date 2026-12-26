@@ -3,6 +3,12 @@
 #import "TegraGM20BMetalObjects.h"
 #include "compute_lookup.h"
 
+enum class SwitchBackdropDownsample : uint8_t {
+    None = 0,
+    Capture,
+    BlurCopy,
+};
+
 @interface SwitchMetalComputeState : SwitchMetalObject {
 @public
     // its stage input's layouts are in its key (gm20b::stageInText), which no facts or reflection request carries
@@ -18,6 +24,8 @@
     gm20b::PackComputeFacts _facts;  // the pack's answers, or the shader compiler's
     std::once_flag _writtenOnce;
     uint32_t _texturesWritten, _texturesFloat;
+    gm20b::BackdropPassKind _backdropKind;
+    SwitchBackdropDownsample _backdropDownsample;
 }
 @end
 

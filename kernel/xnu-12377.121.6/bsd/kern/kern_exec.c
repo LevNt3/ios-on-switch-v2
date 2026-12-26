@@ -1,4 +1,5 @@
 #include <switch/bootstrap.h>
+#include <switch/compat_inject.h>
 #include <switch/migration_home.h>
 #include <switch/app_code.h>
 #include "SwitchDiag.h"
@@ -126,6 +127,8 @@
 #include <switch/spawn.h>
 #include <sys/process_policy.h>
 #include <switch/identity.h>
+#include <switch/app_prefetch.h>
+#include <switch/ephemeral_scratch.h>
 #include <sys/codesign.h>
 #include <sys/random.h>
 #include <crypto/sha1.h>
@@ -181,7 +184,7 @@
 #include <vm/vm_pageout_xnu.h>
 #include <vm/pmap.h>
 #include <vm/vm_reclaim_xnu.h>
-#include <vm/switch_ui_scale.h>
+#include <switch/ui_scale.h>
 
 #include <kdp/kdp_dyld.h>
 
@@ -423,6 +426,11 @@ static errno_t exec_handle_exception_port_actions(const struct image_params *img
     const struct exec_port_actions *port_actions);
 extern int switch_boot_band_classify(const char *path);
 extern void switch_boot_band_spawned(task_t task, int band_class);
+extern void switch_task_mark_ui_critical(task_t task);
+extern void switch_ui_exec_note(const char *path);
+extern void switch_task_isolate_thread_group(task_t task, const char *name);
+#include <switch/connectivity_tg.h>
+#include <switch/ui_critical_tg.h>
 extern void switch_stall_exec(thread_t thread);
 /* drivers/SwitchPower/SwitchPerfGovernor.cpp (SwitchPower.h SWITCH_PERF_HINT_LAUNCH = 3): the CPU at its top clock
  * for a while, and the GPU back at its full clock if it was idling low (TegraGM20B's idle clock); any context */
@@ -2074,6 +2082,10 @@ grade:
 	imgp->ip_switch_tweaks =
 	    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID)) &&
 	    switch_bootstrap_target(imgp->ip_vp);
+	imgp->ip_switch_compat =
+	    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))
+	        ? switch_compat_target(imgp->ip_vp)
+	        : NULL;
 	/* Copy in arguments/environment from the old process */
 	error = exec_extract_strings(imgp);
 	if (error) {
@@ -3174,6 +3186,9 @@ encapsulated_binary:
 		 * band after this returns, find ip_strings NULL (r7p8: "0 processes held").
 		 */
 		imgp->ip_switch_band = switch_boot_band_classify(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		imgp->ip_switch_ui_critical = switch_ui_critical_exec_path(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		switch_ui_exec_note(imgp->ip_strings + strlen(EXECUTABLE_KEY));
+		imgp->ip_switch_connectivity_tg = switch_connectivity_tg_exec_name(imgp->ip_strings + strlen(EXECUTABLE_KEY));
 
 		/*
 		 * Switch: an app is starting (its executable sits in a .app bundle: /Applications, the containers'
@@ -3183,8 +3198,22 @@ encapsulated_binary:
 		 */
 		{
 			const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
+			if (switch_app_prefetch_exec_classify != NULL) {
+				const bool is_app_default = (imgp->ip_px_sa != NULL &&
+				    (((struct _posix_spawnattr *)imgp->ip_px_sa)->psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK) ==
+				    POSIX_SPAWN_PROC_TYPE_APP_DEFAULT);
+				const uint64_t fsid = (imgp->ip_vattr != NULL && VATTR_IS_SUPPORTED(imgp->ip_vattr, va_fsid)) ?
+				    (uint64_t)imgp->ip_vattr->va_fsid : 0ULL;
+				const uint64_t file_id = (imgp->ip_vattr != NULL && VATTR_IS_SUPPORTED(imgp->ip_vattr, va_fileid)) ?
+				    imgp->ip_vattr->va_fileid : 0ULL;
+				imgp->ip_switch_app_key = switch_app_prefetch_exec_classify(
+				    path, imgp->ip_vp, (uint64_t)imgp->ip_arch_offset, fsid, file_id, is_app_default);
+			}
 			if (strnstr(path, ".app/", strlen(path)) != NULL) {
 				switch_perf_hint(3);
+			}
+			if (switch_ui_critical_exec_path(path)) {
+				switch_perf_hint(6); /* SWITCH_PERF_HINT_SHELL */
 			}
 		}
 	}
@@ -5556,6 +5585,18 @@ bad:
 	 * the class was taken in exec_activate_image, which has freed the path by now). */
 	if (error == 0 && imgp->ip_new_thread != THREAD_NULL) {
 		switch_boot_band_spawned(get_threadtask(imgp->ip_new_thread), imgp->ip_switch_band);
+		if (imgp->ip_switch_ui_critical) {
+			switch_task_mark_ui_critical(get_threadtask(imgp->ip_new_thread));
+		}
+		if (imgp->ip_switch_connectivity_tg != NULL) {
+			switch_task_isolate_thread_group(get_threadtask(imgp->ip_new_thread), imgp->ip_switch_connectivity_tg);
+		}
+		if (imgp->ip_switch_app_key != 0ULL && switch_app_prefetch_on_exec != NULL) {
+			const bool is_app_default = (imgp->ip_px_sa != NULL &&
+			    (((struct _posix_spawnattr *)imgp->ip_px_sa)->psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK) ==
+			    POSIX_SPAWN_PROC_TYPE_APP_DEFAULT);
+			switch_app_prefetch_on_exec(proc_getpid(p), imgp->ip_switch_app_key, is_app_default);
+		}
 		switch_stall_exec(imgp->ip_new_thread);
 	}
 
@@ -6285,6 +6326,15 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
 	/* Switch: the boot band for execve() too (xpcproxy may exec the daemon in place; switch_boot_band.c). */
 	if (!error && imgp->ip_new_thread != THREAD_NULL) {
 		switch_boot_band_spawned(new_task, imgp->ip_switch_band);
+		if (imgp->ip_switch_ui_critical) {
+			switch_task_mark_ui_critical(new_task);
+		}
+		if (imgp->ip_switch_connectivity_tg != NULL) {
+			switch_task_isolate_thread_group(new_task, imgp->ip_switch_connectivity_tg);
+		}
+		if (imgp->ip_switch_app_key != 0ULL && switch_app_prefetch_on_exec != NULL) {
+			switch_app_prefetch_on_exec(proc_getpid(p), imgp->ip_switch_app_key, false);
+		}
 		switch_stall_exec(imgp->ip_new_thread);
 	}
 
@@ -6863,6 +6913,43 @@ native_switch_disabled(const char *name)
 	return PE_parse_boot_argn(name, &value, sizeof(value)) && value;
 }
 static int
+switch_compat_environment(struct image_params *imgp, int pointer_size)
+{
+    if (!imgp->ip_switch_compat) return 0;
+    const char *library = imgp->ip_switch_compat;
+    static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
+    const size_t capacity = (size_t)(imgp->ip_strendp - imgp->ip_endargv) + sizeof(prefix) + strlen(library) + 2;
+    char *value = kalloc_data(capacity, Z_WAITOK);
+    if (!value) return ENOMEM;
+    memcpy(value, prefix, sizeof(prefix));
+    char *entry = imgp->ip_endargv;
+    while (entry < imgp->ip_strendp) {
+        const size_t size = strlen(entry) + 1;
+        if (strncmp(entry, prefix, sizeof(prefix) - 1)) {
+            entry += size;
+            continue;
+        }
+        if (value[sizeof(prefix) - 1] && entry[sizeof(prefix) - 1]) strlcat(value, ":", capacity);
+        strlcat(value, entry + sizeof(prefix) - 1, capacity);
+        memmove(entry, entry + size, (size_t)(imgp->ip_strendp - entry) - size);
+        imgp->ip_strendp -= size;
+        imgp->ip_strspace += size;
+        imgp->ip_argspace += size + pointer_size;
+        imgp->ip_envc--;
+    }
+    if (!switch_bootstrap_env_has(value + sizeof(prefix) - 1, library)) {
+        if (value[sizeof(prefix) - 1]) strlcat(value, ":", capacity);
+        strlcat(value, library, capacity);
+    }
+    int error = exec_add_user_string(imgp, CAST_USER_ADDR_T(value), UIO_SYSSPACE, TRUE);
+    kfree_data(value, capacity);
+    if (error) return error;
+    if (imgp->ip_argspace < pointer_size) return E2BIG;
+    imgp->ip_argspace -= pointer_size;
+    imgp->ip_envc++;
+    return 0;
+}
+static int
 switch_bootstrap_environment(struct image_params *imgp, int pointer_size)
 {
     if (!imgp->ip_switch_tweaks) return 0;
@@ -7170,6 +7257,9 @@ exec_extract_strings(struct image_params *imgp)
 		imgp->ip_argspace -= new_ptr_size;
 		imgp->ip_envc++;
 	}
+
+	error = switch_compat_environment(imgp, new_ptr_size);
+	if (error) goto bad;
 
 	error = switch_bootstrap_environment(imgp, new_ptr_size);
 	if (error) goto bad;
@@ -9966,6 +10056,83 @@ native_switch_release_panic(void *context, int error)
 	switch_panic_save_done(error, ((const struct native_switch_finish_data *)context)->panic_path);
 }
 
+/* Preserve launchd's own overrides in disabled.plist (e.g. bootpd, dhcp6d): leave the file alone when our required
+ * jobs are disabled and none of our enabled conditional jobs are; if an enabled job is still disabled (e.g.
+ * switch-no-bt turned off), drop the enabled keys in place before falling back to replacing with `policy`. */
+static int
+native_switch_disabled_plist(proc_t p, user_addr_t scratch, const char *path, const char *policy, int policy_size,
+    const char *const *enabled, size_t enabled_count, mount_t data_mount)
+{
+	vfs_context_t context = vfs_context_current();
+	vnode_t vp = NULLVP;
+	struct vnode_attr attributes;
+	const char *why = "absent";
+	char *existing = NULL;
+	int size = 0;
+
+	if (policy_size <= 0 || policy_size > 64 * 1024) return EINVAL;
+	if (!vnode_open(path, FREAD | O_NOFOLLOW_ANY, 0, 0, &vp, context)) {
+		VATTR_INIT(&attributes);
+		VATTR_WANTED(&attributes, va_uid);
+		VATTR_WANTED(&attributes, va_gid);
+		VATTR_WANTED(&attributes, va_mode);
+		VATTR_WANTED(&attributes, va_data_size);
+		if (vnode_mount(vp) != data_mount || !vnode_isreg(vp) || VNOP_GETATTR(vp, &attributes, context) ||
+		    !VATTR_IS_SUPPORTED(&attributes, va_uid) || !VATTR_IS_SUPPORTED(&attributes, va_gid) ||
+		    !VATTR_IS_SUPPORTED(&attributes, va_mode) || !VATTR_IS_SUPPORTED(&attributes, va_data_size)) {
+			why = "not a regular Data file";
+		} else if (attributes.va_uid != 0 || attributes.va_gid != 0 || (attributes.va_mode & 07777) != 0644) {
+			why = "owner or mode";
+		} else if (attributes.va_data_size == 0 || attributes.va_data_size > 64 * 1024) {
+			why = "size";
+		} else {
+			size = (int)attributes.va_data_size;
+			existing = kalloc_data((vm_size_t)size, Z_WAITOK);
+			int residual = size;
+			why = "read";
+			if (existing && !vn_rdwr(UIO_READ, vp, existing, size, 0, UIO_SYSSPACE, 0,
+			    vfs_context_ucred(context), &residual, p) && residual == 0) {
+				if (switch_prefs_policy_holds((const uint8_t *)existing, (size_t)size, policy,
+				    (size_t)policy_size, enabled, enabled_count)) {
+					why = NULL;
+				} else {
+					why = "policy";
+				}
+			} else if (existing) {
+				kfree_data(existing, (vm_size_t)size);
+				existing = NULL;
+			}
+		}
+		(void)vnode_close(vp, FREAD, context);
+	}
+	if (!why) {
+		if (existing) kfree_data(existing, (vm_size_t)size);
+		NATIVE_SWITCH_COUNT(native_switch_policy_unchanged);
+		return 0;
+	}
+	const char *write_bytes = policy;
+	int write_size = policy_size;
+	if (existing && enabled_count) {
+		size_t edited = (size_t)size;
+		if (switch_prefs_drop_keys((uint8_t *)existing, &edited, enabled, enabled_count) == SWITCH_PREFS_DROPPED &&
+		    switch_prefs_policy_holds((const uint8_t *)existing, edited, policy, (size_t)policy_size, enabled,
+		    enabled_count)) {
+			write_bytes = existing;
+			write_size = (int)edited;
+#if DEVELOPMENT || DEBUG
+			why = "enabled keys dropped";
+#endif
+		}
+	}
+#if DEVELOPMENT || DEBUG
+	printf("SwitchRawBoot: %s written: %s\n", path, why);
+#endif
+	int error = native_switch_replace_file(p, scratch, path, write_bytes, write_size, data_mount, 0, 0, 0644,
+	    SWITCH_BOOT_DURABLE);
+	if (existing) kfree_data(existing, (vm_size_t)size);
+	return error;
+}
+
 static int
 native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 {
@@ -10002,14 +10169,13 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 	/* maild and financed are not here, as on a Wi-Fi iPad with no account: without maild, Mail retries it about 460
 	 * times a second for minutes after every launch, and without financed FinanceKit traps destinationd at each boot.
 	 * Every other job J120 loads runs as it does there (11-07); one that spins here is a contract of ours to fix, not
-	 * a job to turn off. softwareupdateservicesd stays off: an OTA must never replace this system. FairPlay is out of
-	 * scope (FairPlayIOKit is not prelinked), so fairplayd stays off with the FairPlay daemons that start on their own:
-	 * adid (CoreADI) and lskdd. lskdd's daily XPC activity launches it, it exits (92) before completing the activity,
-	 * and launchd respawns it once a second. Jobs limited to device-tree nodes J120 has not (SepUpdateTimer and
-	 * iomfb_bics_daemon on "hilo", biometrickitd.mesa on "mesa") are refused by launchd itself, as on J120. */
+	 * a job to turn off. softwareupdateservicesd stays off: an OTA must never replace this system. FairPlayIOKit is
+	 * prelinked on iOS 27 so fairplayd.A2 stays enabled (launchd_catalog.py still throttles it on exit); lskdd stays off
+	 * (its daily XPC activity launches it, it exits (92) before completing the activity, and launchd respawns it once a
+	 * second). adid (CoreADI) stays enabled so akd can obtain Anisette data for Apple ID sign-in. Jobs limited to
+	 * device-tree nodes J120 has not (SepUpdateTimer and iomfb_bics_daemon on "hilo", biometrickitd.mesa on "mesa") are
+	 * refused by launchd itself, as on J120. */
 #define NATIVE_SWITCH_POLICY_TAIL "<key>com.apple.softwareupdateservicesd</key><true/>" \
-	    "<key>com.apple.fairplayd.A2</key><true/>" \
-	    "<key>com.apple.adid</key><true/>" \
 	    "<key>com.apple.lskdd</key><true/>" \
 	    "<key>com.apple.prngseedd</key><true/>" \
 	    "</dict></plist>\n"
@@ -10029,6 +10195,8 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 #undef NATIVE_SWITCH_POLICY_AUDIO
 #undef NATIVE_SWITCH_POLICY_TAIL
 	const int with_bluetooth = !native_switch_disabled("switch-no-bt");
+	const char *enabled[4] = {NULL};
+	size_t enabled_count = 0;
 	int policy_size = 0;
 	static const char *const paths[] = {
 	    "/private/var/db/com.apple.xpc.launchd/disabled.plist",
@@ -10053,8 +10221,14 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 		const int with_watchdog = switch_watchdog_ready();
 		strlcpy(policy, head, sizeof(policy));
 		if (!with_bluetooth) strlcat(policy, bluetooth_off, sizeof(policy));
+		else {
+			enabled[enabled_count++] = "com.apple.bluetoothd";
+			enabled[enabled_count++] = "com.brunostjohn.switch.joyconpaird";
+		}
 		if (!with_audio) strlcat(policy, audio_off, sizeof(policy));
+		else enabled[enabled_count++] = "com.apple.audiomxd";
 		if (!with_watchdog) strlcat(policy, watchdogd_off, sizeof(policy));
+		else enabled[enabled_count++] = "com.apple.watchdogd";
 		policy_size = (int)strlcat(policy, tail, sizeof(policy));
 		if (!with_audio) printf("SwitchRawBoot: audiomxd stays disabled: no Bluetooth (switch-no-bt)\n");
 		if (!with_watchdog) printf("SwitchRawBoot: watchdogd stays disabled: NativeSwitchWatchdog not published\n");
@@ -10062,7 +10236,10 @@ native_switch_watchdog_policy(proc_t p, user_addr_t scratch)
 	if (!error) error = native_switch_watchdog_directory(p, scratch, "/private/var/db", data_mount);
 	if (!error) error = native_switch_watchdog_directory(p, scratch,
 	    "/private/var/db/com.apple.xpc.launchd", data_mount);
-	if (!error) error = native_switch_watchdog_file(p, scratch, paths[0], policy, policy_size, data_mount, 0, 0, 0644);
+	if (!error) {
+		error = native_switch_disabled_plist(p, scratch, paths[0], policy, policy_size, enabled, enabled_count,
+		    data_mount);
+	}
 	/* Persist the policy name before allowing launchd's migration marker. */
 	if (!error) error = native_switch_watchdog_directory(p, scratch,
 	    "/private/var/db/com.apple.xpc.launchd", data_mount);
@@ -10273,9 +10450,6 @@ load_init_program(proc_t p)
 	int watchdog_error = native_switch_watchdog_policy(p, (user_addr_t)scratch_addr);
 	if (watchdog_error) printf("SwitchRawBoot: watchdogd launchd policy not written: %d (continuing)\n", watchdog_error);
 	switch_boot_steps_mark(&steps, "watchdog policy");
-	if (native_owner_data_mount != NULL && rootvnode != NULLVP && switch_prefetch_volumes_mounted != NULL) {
-		switch_prefetch_volumes_mounted(vnode_mount(rootvnode), native_owner_data_mount);
-	}
 	/* The NVRAM saved on Data (drivers/SwitchNVRAM, /private/var/Switch/nvram.bin): restored now, so that userland
 	 * sees it from its first read, and saved there from now on. */
 	extern uint32_t switch_nvram_data_mounted(void);
@@ -10297,6 +10471,16 @@ load_init_program(proc_t p)
 	switch_boot_steps_mark(&steps, "pretranslated");
 	switch_protection_capture();
 	switch_boot_steps_mark(&steps, "protection");
+	if (switch_ephemeral_scratch_mount != NULL) {
+		switch_ephemeral_scratch_mount();
+		switch_boot_steps_mark(&steps, "ephemeral tmp");
+	}
+	/* The replay starts after the steps above. Started ahead of them, the 17 overlay unions took 528 to 834 ms
+	 * where 13 cryptex unions before it took 41 ms: their lookups on Data most likely waited behind its bulk
+	 * card reads. */
+	if (native_owner_data_mount != NULL && rootvnode != NULLVP && switch_prefetch_volumes_mounted != NULL) {
+		switch_prefetch_volumes_mounted(vnode_mount(rootvnode), native_owner_data_mount);
+	}
 #endif
 #endif
 	switch_boot_steps_log(&steps, "before launchd");
@@ -11032,6 +11216,7 @@ done:
 	if (0 == error) {
 		switch_app_code_exec(p, switch_unsigned_app);
 		switch_bootstrap_exec(p, imgp->ip_switch_tweaks);
+		switch_compat_exec(p, imgp->ip_switch_compat != NULL && csproc_get_platform_binary(p));
 	}
 
 	if (0 == error) {

@@ -13,29 +13,21 @@ struct KernelConvertedWriteTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for view in KernelConvertedWrites.views {
-            do {
-                let r = try await KernelConvertedWrites.run(gpu, view)
-                metrics.set("\(view.key)_bytes_changed", r.bytesChanged)
-                metrics.set("\(view.key)_reads_changed", r.readsChanged)
-                metrics.set("\(view.key)_null_nonzero", r.nullNonZero)
-                metrics.set("\(view.key)_paths", r.paths.map { String($0.prefix(60)) }.joined(separator: ","))
-                checks.append(("\(view.key): the surface as it was", r.bytesChanged + r.readsChanged == 0))
-                checks.append(("\(view.key): a null binding reads 0 after it", r.nullNonZero == 0))
-                checks.append(("\(view.key): completed on raw", r.paths.allSatisfy { $0 == "gm20b" }))
-            } catch {
-                checks.append(("\(view.key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged(checkRaw: false, pathsKey: nil) { gpu, metrics, checks in
+            for view in KernelConvertedWrites.views {
+                do {
+                    let r = try await KernelConvertedWrites.run(gpu, view)
+                    metrics.set("\(view.key)_bytes_changed", r.bytesChanged)
+                    metrics.set("\(view.key)_reads_changed", r.readsChanged)
+                    metrics.set("\(view.key)_null_nonzero", r.nullNonZero)
+                    metrics.set("\(view.key)_paths", r.paths.map { String($0.prefix(60)) }.joined(separator: ","))
+                    checks.append(("\(view.key): the surface as it was", r.bytesChanged + r.readsChanged == 0))
+                    checks.append(("\(view.key): a null binding reads 0 after it", r.nullNonZero == 0))
+                    checks.append(("\(view.key): completed on raw", r.paths.allSatisfy { $0 == "gm20b" }))
+                } catch {
+                    checks.append(("\(view.key): \(GPU.describe(error))", false))
+                }
             }
         }
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

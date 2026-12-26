@@ -18,13 +18,15 @@ namespace gm20b {
 // A dispatch's shape and what it binds besides its buffers, as the direct compile of its kernel takes them
 class KernelDispatch {
 public:
-    KernelDispatch(const uint32_t threads[3], const std::map<uint32_t, uint32_t> &memory, bool regionMode = false);
+    KernelDispatch(const uint32_t threads[3], const std::map<uint32_t, uint32_t> &memory, uint8_t regionMode = 0);
     KernelDispatch(const KernelDispatch &) = delete;
     KernelDispatch &operator=(const KernelDispatch &) = delete;
 
     // `planes`: an RGB10A8_2P_XR10 texture held in Metal's two planes (BoundTexture::planes)
     void texture(uint32_t slot, MTLTextureDescriptor *d, bool planes = false);
     void sampler(uint32_t slot, MTLSamplerDescriptor *d);
+    // The encoder's imageblock size (setImageblockWidth:height:), which a kernel's explicit imageblock is compiled for
+    void imageblock(uint32_t width, uint32_t height);
     const NmbDirectDispatch &dispatch();
 
 private:

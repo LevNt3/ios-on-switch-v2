@@ -25,9 +25,10 @@
 extern "C" {
 #endif
 
-#define TEGRA_VIC_COMPOSE_MAX_SLOTS        8u
-#define TEGRA_VIC_SLOT_LUMA_METHOD(slot)   (TEGRA_VIC_M_SURFACE0_SLOT0_LUMA + 0x60u * (slot))
-#define TEGRA_VIC_SLOT_CHROMA_METHOD(slot) (TEGRA_VIC_M_SURFACE0_SLOT0_CHROMA_U + 0x60u * (slot))
+#define TEGRA_VIC_COMPOSE_MAX_SLOTS          8u
+#define TEGRA_VIC_SLOT_LUMA_METHOD(slot)     (TEGRA_VIC_M_SURFACE0_SLOT0_LUMA + 0x60u * (slot))
+#define TEGRA_VIC_SLOT_CHROMA_METHOD(slot)   (TEGRA_VIC_M_SURFACE0_SLOT0_CHROMA_U + 0x60u * (slot))
+#define TEGRA_VIC_SLOT_CHROMA_V_METHOD(slot) (TEGRA_VIC_M_SURFACE0_SLOT0_CHROMA_V + 0x60u * (slot))
 
 enum {
     SLOT_BLEND_K1_BIT = 0,
@@ -74,6 +75,10 @@ typedef struct {
     uint32_t x, y, width, height;
 } TegraVICRect;
 
+typedef struct {
+    uint32_t r10, g10, b10, a10;
+} TegraVICComposeBackground;
+
 static inline uint32_t tegra_vic_compose_methods(const TegraVICComposeSlot *slots, uint32_t count,
                                                  const TegraVICImage *dst)
 {
@@ -91,12 +96,14 @@ static inline const char *tegra_vic_compose_check_slot(const TegraVICComposeSlot
         return "slot without a source";
     if (src->format->packed && !t->packedYcc)
         return "packed 4:2:2 this engine has not proven";
-    if (src->format->planes > 2)
-        return "three-plane slot source";
+    if (src->format->planes > TEGRA_VIC_MAX_PLANES)
+        return "slot source exceeds maximum plane count";
     const char *why = tegra_vic_check_image(src, tegra_vic_pitch_align(t, true));
     if (why)
         return why;
-    if (src->blockLinear && (!t->blockLinearIn || !(src->format->subY || src->format->vic == TEGRA_VIC_T_L8)))
+    if (src->blockLinear && (src->format->kind == TEGRA_VIC_KIND_RGB
+                                 ? !t->blockLinearRgbIn
+                                 : !t->blockLinearIn || !(src->format->subY || src->format->vic == TEGRA_VIC_T_L8)))
         return "block-linear source this engine has not proven";
     if (src->format->kind != TEGRA_VIC_KIND_RGB) {
         if (!(t->yccIn & TEGRA_VIC_YCC_IN_RGB))
@@ -177,12 +184,12 @@ static inline void tegra_vic_compose_put_slot(uint8_t *c, uint32_t index, const 
     TEGRA_VIC_SET(c, blend, SLOT_BLEND_DST_A, TEGRA_VIC_DST_A_ONE_MINUS_K1_SRC_ALPHA);
 }
 
-// Composes slots[0] (bottom) .. slots[count - 1] (top) into dst's `target` rectangle, black and opaque wherever no slot
-// lies. `configAddr`, `filterAddr` as tegra_vic_build. Returns 0, or why the job is refused (nothing is written then).
-static inline const char *tegra_vic_compose_build(const TegraVICComposeSlot *slots, uint32_t count,
-                                                  const TegraVICImage *dst, const TegraVICRect *target,
-                                                  const TegraVICTraits *t, uint64_t configAddr, uint64_t filterAddr,
-                                                  TegraVICJob *job)
+// Composes slots[0] (bottom) .. slots[count - 1] (top) into dst's `target` rectangle, over `bg` (or opaque black
+// when null). `configAddr`, `filterAddr` as tegra_vic_build. Returns 0, or why the job is refused.
+static inline const char *tegra_vic_compose_build_ex(const TegraVICComposeSlot *slots, uint32_t count,
+                                                     const TegraVICImage *dst, const TegraVICRect *target,
+                                                     const TegraVICComposeBackground *bg, const TegraVICTraits *t,
+                                                     uint64_t configAddr, uint64_t filterAddr, TegraVICJob *job)
 {
     if (!slots || !count || count > TEGRA_VIC_COMPOSE_MAX_SLOTS)
         return "slot count outside 1..8";
@@ -212,7 +219,10 @@ static inline const char *tegra_vic_compose_build(const TegraVICComposeSlot *slo
     TEGRA_VIC_SET(c, TEGRA_VIC_PIPE, PIPE_DOWNSAMPLE_HORIZ, 4);
     TEGRA_VIC_SET(c, TEGRA_VIC_PIPE, PIPE_DOWNSAMPLE_VERT, 4);
     TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_ALPHA_FILL_MODE, TEGRA_VIC_ALPHA_COMPOSITED);
-    TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_BACKGROUND_ALPHA, 1023);
+    TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_BACKGROUND_R, bg ? (bg->r10 & 1023) : 0);
+    TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_BACKGROUND_G, bg ? (bg->g10 & 1023) : 0);
+    TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_BACKGROUND_B, bg ? (bg->b10 & 1023) : 0);
+    TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_BACKGROUND_ALPHA, bg ? (bg->a10 & 1023) : 1023);
     TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_TARGET_LEFT, target->x);
     TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_TARGET_RIGHT, target->x + target->width - 1);
     TEGRA_VIC_SET(c, TEGRA_VIC_OUTPUT, OUT_TARGET_TOP, target->y);
@@ -251,7 +261,12 @@ static inline const char *tegra_vic_compose_build(const TegraVICComposeSlot *slo
         const TegraVICImage *src = slots[i].source;
         job->method[n] = TEGRA_VIC_SLOT_LUMA_METHOD(i);
         job->value[n++] = (uint32_t)(src->base[0] >> 8);
-        if (src->format->planes > 1) {
+        if (src->format->planes > 2) {
+            job->method[n] = TEGRA_VIC_SLOT_CHROMA_METHOD(i);
+            job->value[n++] = (uint32_t)(tegra_vic_planar_chroma(src, &t->in, 1) >> 8);
+            job->method[n] = TEGRA_VIC_SLOT_CHROMA_V_METHOD(i);
+            job->value[n++] = (uint32_t)(tegra_vic_planar_chroma(src, &t->in, 2) >> 8);
+        } else if (src->format->planes > 1) {
             job->method[n] = TEGRA_VIC_SLOT_CHROMA_METHOD(i);
             job->value[n++] = (uint32_t)(src->base[1] >> 8);
         }
@@ -261,6 +276,15 @@ static inline const char *tegra_vic_compose_build(const TegraVICComposeSlot *slo
     job->count = n;
     job->pixels = pixels;
     return NULL;  // NOLINT(modernize-use-nullptr): C too
+}
+
+static inline const char *tegra_vic_compose_build(const TegraVICComposeSlot *slots, uint32_t count,
+                                                  const TegraVICImage *dst, const TegraVICRect *target,
+                                                  const TegraVICTraits *t, uint64_t configAddr, uint64_t filterAddr,
+                                                  TegraVICJob *job)
+{
+    return tegra_vic_compose_build_ex(slots, count, dst, target, NULL, t, configAddr, filterAddr,
+                                      job);  // NOLINT(modernize-use-nullptr): C too
 }
 
 #ifdef __cplusplus

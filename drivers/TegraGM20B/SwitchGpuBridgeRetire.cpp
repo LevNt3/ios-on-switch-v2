@@ -239,3 +239,17 @@ void retire(thread_call_param_t, thread_call_param_t)
 	}
 }
 }  // namespace switch_gpu_bridge_queue
+
+extern "C" void switch_gpu_bridge_suspend(void)
+{
+	using namespace switch_gpu_bridge_queue;
+	if (!__atomic_load_n(&queue.lock, __ATOMIC_ACQUIRE))
+		return;
+	if (thread_call_cancel_wait(queue.retirement))
+		retire(nullptr, nullptr);
+	thread_call_cancel_wait(queue.hangCheck);
+	IOLockLock(queue.lock);
+	queue.checkAt = 0;
+	IOLockUnlock(queue.lock);
+	thread_call_cancel_wait(queue.hangCheck);
+}

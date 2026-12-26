@@ -296,6 +296,35 @@ fragment float4 ycbcr_load_luma_first_frag(Out in [[stage_in]], texture2d<float,
     return float4(loadHalf(c.x, s.max), loadHalf(c.y, s.max), loadHalf(c.z, s.max), 1.0f);
 }
 
+fragment float4 ycbcr_load_converted_f16_frag(Out in [[stage_in]], texture2d<float, access::read> luma [[texture(0)]],
+                                              texture2d<float, access::read> chroma [[texture(1)]],
+                                              constant Shape &s [[buffer(0)]])
+{
+    return loadedConverted(sums(codes(luma, chroma, s, uint2(in.position.xy)), s));
+}
+
+fragment float4 ycbcr_load_srgb_f16_frag(Out in [[stage_in]], texture2d<float, access::read> luma [[texture(0)]],
+                                         texture2d<float, access::read> chroma [[texture(1)]],
+                                         constant Shape &s [[buffer(0)]])
+{
+    return loadedSrgb(sums(codes(luma, chroma, s, uint2(in.position.xy)), s));
+}
+
+fragment float4 ycbcr_load_codes_f16_frag(Out in [[stage_in]], texture2d<float, access::read> luma [[texture(0)]],
+                                          texture2d<float, access::read> chroma [[texture(1)]],
+                                          constant Shape &s [[buffer(0)]])
+{
+    return loadedCodes(luma, chroma, s, uint2(in.position.xy));
+}
+
+fragment float4 ycbcr_load_luma_first_f16_frag(Out in [[stage_in]], texture2d<float, access::read> luma [[texture(0)]],
+                                               texture2d<float, access::read> chroma [[texture(1)]],
+                                               constant Shape &s [[buffer(0)]])
+{
+    const uint3 c = codes(luma, chroma, s, uint2(in.position.xy));
+    return float4(loadHalf(c.x, s.max), loadHalf(c.y, s.max), loadHalf(c.z, s.max), 1.0f);
+}
+
 fragment float4 ycbcr_load_packed_converted_frag(Out in [[stage_in]], PackedPlane luma [[texture(0)]],
                                                  PackedPlane chroma [[texture(1)]], constant Shape &s [[buffer(0)]])
 {

@@ -1,0 +1,12 @@
+name switch_lift_rb_cubic_iterator_half4_ctor
+dylib /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox
+symbol __ZN2RB13CubicIteratorIDv4_DF16_EC2ES1_S1_S1_S1_i
+va 0x1b3c22a64
+abi void ptr:x0 i32:x1 v4h:v0 v4h:v1 v4h:v2 v4h:v3
+fp16 widen
+words
+0ec01424 0f02a445 2e451c84 0ec11441 2ef8f882 0e410ca2 0e441401 0e421421
+0ec11461 1e220023 1e2e1005 1e2318a3 1e230865 1e2308a6 0f02a4c7 2e471c27
+1e23c0c6 0f0690e7 fd000c07 1e23c0a5 0f059042 0f02a405 0e420ca7 1e23c063
+0f031082 0f061022 fd000000 6d009c02 d65f03c0
+end

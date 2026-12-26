@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMultiMemoryDescriptor.h>
 #include <kern/clock.h>
@@ -16,6 +17,8 @@
 #include "SwitchGpuPackTransfer.h"
 #include "TegraGM20BGpu.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 #ifndef O_NOFOLLOW_ANY
 #define O_NOFOLLOW_ANY 0x20000000
@@ -42,6 +45,17 @@ constexpr uint64_t kDmaMask34 = 0x3ffffffffULL;
 constexpr uint64_t kContigMask = kDmaMask34 & ~(kSwitchGpuPackTierAlign - 1);
 constexpr uint32_t kMaxUplAttempts = 4;
 
+// Coordinates GPU CE copies with sleep_gate(): while sleeping, streaming falls back to CPU reads so
+// frontier still advances for GPU jobs already parked on it without blocking on the shut sleep gate.
+IOLock *gPackCopyLock = nullptr;
+uint32_t gPackSleepDepth = 0;
+bool gPackInCopy = false;
+
+IOLock *packCopyLock()
+{
+	return switch_lazy_lock(gPackCopyLock);
+}
+
 bool collectDescriptorPages(IOMemoryDescriptor *md, uint64_t bytes, uint64_t *pas)
 {
 	for (uint64_t off = 0; off < bytes;) {
@@ -65,9 +79,7 @@ bool collectDescriptorPages(IOMemoryDescriptor *md, uint64_t bytes, uint64_t *pa
 #if TGM_STATS
 uint64_t switch_gpu_pack_now_ns(void)
 {
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-	return ns;
+	return switch_now_ns();
 }
 #endif
 
@@ -170,7 +182,8 @@ bool switch_gpu_pack_alloc_tier0(uint64_t tier0Bytes, IOMemoryDescriptor **multi
 	// Cached kernel allocations come zeroed through CPU caches; clean and invalidate once
 	// before CE writes so no dirty CPU lines can later evict over CE-written program bytes.
 	for (uint32_t c = 0; c < chunkCount; ++c)
-		switch_dcache_clean_invalidate(chunkCpu[c], size_t(kSwitchGpuPackTierAlign));
+		switch_dcache_clean_invalidate_lines(chunkCpu[c], size_t(kSwitchGpuPackTierAlign));
+	switch_dcache_sync();
 	*multiOut = multi;
 	*chunkCpuOut = chunkCpu;
 	*pasOut = pas;
@@ -288,6 +301,21 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 			break;
 		const uint32_t firstChunk = uint32_t(off / kSwitchGpuPackTierAlign);
 		const uint32_t chunks = uint32_t(chunkBytes / kSwitchGpuPackTierAlign);
+		if (haveUpl) {
+			bool useGpuCopy = false;
+			if (IOLock *copyLock = packCopyLock()) {
+				IOLockLock(copyLock);
+				if (!gPackSleepDepth) {
+					gPackInCopy = true;
+					useGpuCopy = true;
+				}
+				IOLockUnlock(copyLock);
+			}
+			if (!useGpuCopy) {
+				ubc_upl_commit_range(upl, 0, upl_size_t(chunkBytes), kCommitFlags);
+				haveUpl = false;
+			}
+		}
 		if (!haveUpl) {
 			vfs_context_t ctx = vfs_context_kernel();
 			for (uint32_t c = 0; c < chunks; ++c) {
@@ -302,11 +330,12 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 					ok = false;
 					break;
 				}
-				switch_dcache_clean_invalidate(chunkCpu[firstChunk + c],
-							       size_t(kSwitchGpuPackTierAlign));
+				switch_dcache_clean_lines(chunkCpu[firstChunk + c],
+							  size_t(kSwitchGpuPackTierAlign));
 			}
 			if (!ok)
 				break;
+			switch_dcache_sync();
 			off += chunkBytes;
 			if (frontier)
 				switch_gpu_pack_raise(frontier, ++landed);
@@ -321,6 +350,12 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 #if TGM_STATS
 		stats->copyNs += switch_gpu_pack_now_ns() - copyStart;
 #endif
+		if (IOLock *copyLock = __atomic_load_n(&gPackCopyLock, __ATOMIC_ACQUIRE)) {
+			IOLockLock(copyLock);
+			gPackInCopy = false;
+			IOLockWakeup(copyLock, &gPackInCopy, false);
+			IOLockUnlock(copyLock);
+		}
 		ubc_upl_commit_range(upl, 0, upl_size_t(chunkBytes), kCommitFlags);
 		if (copyErr != 0) {
 			*whyOut = "copy engine failed";
@@ -329,14 +364,38 @@ bool switch_gpu_pack_stream_tier0(vnode_t vp, uint64_t heapOff, uint64_t tier0By
 			break;
 		}
 		for (uint32_t c = 0; c < chunks; ++c)
-			switch_dcache_invalidate(chunkCpu[firstChunk + c],
-						 size_t(kSwitchGpuPackTierAlign));
+			switch_dcache_invalidate_lines(chunkCpu[firstChunk + c],
+						       size_t(kSwitchGpuPackTierAlign));
+		switch_dcache_sync();
 		off += chunkBytes;
 		if (frontier)
 			switch_gpu_pack_raise(frontier, ++landed);
 	}
 	IODelete(srcPas, uint64_t, kMaxChunkGpuPages);
 	return ok;
+}
+
+extern "C" void switch_gpu_pack_sleep_begin(void)
+{
+	IOLock *copyLock = packCopyLock();
+	if (!copyLock)
+		return;
+	IOLockLock(copyLock);
+	++gPackSleepDepth;
+	while (gPackInCopy)
+		IOLockSleep(copyLock, &gPackInCopy, THREAD_UNINT);
+	IOLockUnlock(copyLock);
+}
+
+extern "C" void switch_gpu_pack_sleep_end(void)
+{
+	IOLock *copyLock = __atomic_load_n(&gPackCopyLock, __ATOMIC_ACQUIRE);
+	if (!copyLock)
+		return;
+	IOLockLock(copyLock);
+	if (gPackSleepDepth)
+		--gPackSleepDepth;
+	IOLockUnlock(copyLock);
 }
 
 namespace

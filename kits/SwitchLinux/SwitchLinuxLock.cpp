@@ -2,6 +2,7 @@
 #include "SwitchLinuxLock.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include "../SwitchTime/SwitchTime.h"
 
 namespace {
 constexpr uint32_t kSpinsPerClockLook = 256;
@@ -16,11 +17,8 @@ public:
         if (++spins_ % kSpinsPerClockLook)
             return true;
         const uint64_t now = mach_absolute_time();
-        if (!deadline_) {
-            uint64_t timeout = 0;
-            nanoseconds_to_absolutetime(SWITCH_LINUX_SPIN_TIMEOUT_NS, &timeout);
-            deadline_ = now + timeout;
-        }
+        if (!deadline_)
+            deadline_ = now + switch_abs_from_ns(SWITCH_LINUX_SPIN_TIMEOUT_NS);
         return now < deadline_;
     }
 
@@ -55,7 +53,7 @@ extern "C" void switch_linux_read_contended(switch_linux_rwlock *lock)
     Patience patience;
     for (;;) {
         uint32_t seen = __atomic_load_n(&lock->state, __ATOMIC_RELAXED);
-        if (!(seen & SWITCH_LINUX_RW_WRITER)) {
+        if (!(seen & SWITCH_LINUX_RW_WRITER_MASK)) {
             if (__atomic_compare_exchange_n(&lock->state, &seen, seen + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
                 return;
             continue;
@@ -72,10 +70,15 @@ extern "C" void switch_linux_write_contended(switch_linux_rwlock *lock)
     Patience patience;
     for (;;) {
         uint32_t seen = __atomic_load_n(&lock->state, __ATOMIC_RELAXED);
-        if (!seen) {
+        if (!(seen & ~SWITCH_LINUX_RW_WRITER_WAITING)) {
             if (__atomic_compare_exchange_n(&lock->state, &seen, SWITCH_LINUX_RW_WRITER, true, __ATOMIC_ACQUIRE,
                                             __ATOMIC_RELAXED))
                 return;
+            continue;
+        }
+        if (!(seen & SWITCH_LINUX_RW_WRITER_WAITING)) {
+            (void)__atomic_compare_exchange_n(&lock->state, &seen, seen | SWITCH_LINUX_RW_WRITER_WAITING, true,
+                                              __ATOMIC_RELAXED, __ATOMIC_RELAXED);
             continue;
         }
         if (!patience.wait()) {

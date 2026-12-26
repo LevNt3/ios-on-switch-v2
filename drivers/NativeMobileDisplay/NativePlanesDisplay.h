@@ -47,7 +47,7 @@ static native_planes::Surface planeSurfaceOf(OSObject *surface)
     f.allocation = native_legacy_surface_allocation(surface);
     const IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
     // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): the surface's own descriptor, not retained for us
-    f.descriptorBytes = memory && memory->metaCast("IOMemoryDescriptor") ? memory->getLength() : 0;
+    f.descriptorBytes = memory && switch_is_memory_descriptor(memory) ? memory->getLength() : 0;
     const auto narrow = [](uint64_t v) {
         return v > 0xffffffffULL ? 0xffffffffu : static_cast<uint32_t>(v);
     };
@@ -106,7 +106,7 @@ static const tgm_layout *surfaceLayout(OSObject *surface, tgm_layout &block,
         return pa && tegra_gm20b_surface_layout(pa & ~0xfffULL, &block) == 1 ? &block : nullptr;
     }
     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
-    if (!memory || !memory->metaCast("IOMemoryDescriptor") || memory->prepare(kIODirectionOut) != kIOReturnSuccess)
+    if (!memory || !switch_is_memory_descriptor(memory) || memory->prepare(kIODirectionOut) != kIOReturnSuccess)
         return nullptr;
     IOByteCount length = 0;
     const addr64_t pa = memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
@@ -137,6 +137,38 @@ bool planeWindowIdle() const
 #include "SwitchPlaneSlots.h"
 
 // --- Window B's registers ------------------------------------------------------------------------------------------------
+bool planeMayReplace() const
+{
+    return !planeLatch.requested() || ring.superseded == kNoBuffer;
+}
+
+bool planeBlocksUiReplace() const
+{
+    if (planeLatch.superseded >= 0)
+        return true;
+    if (planeNextSet && planeLatch.requested() && ring.pending != kNoBuffer &&
+        planeSetOf(planeLatch.armed).seq != entrySeq[ring.pending])
+        return true;
+    return false;
+}
+
+bool unshownMergeBusy() const
+{
+    if (planeRecoveryWaits())
+        return planeRecoveryTarget.pendingSeq && planeRecoveryTarget.seq > planeRecoveryTarget.pendingSeq;
+    if (!planeRecoveryStuck && planeLatch.requested()) {
+        const PlaneSet &armed = planeSetOf(planeLatch.armed);
+        return armed.pendingSeq && armed.seq > armed.pendingSeq;
+    }
+    if (!planeRecoveryStuck && planeHeldSet)
+        return planeHeld.pendingSeq && planeHeld.seq > planeHeld.pendingSeq;
+    if (ring.held != kNoBuffer)
+        return entryPendingSeq[ring.held] && entrySeq[ring.held] > entryPendingSeq[ring.held];
+    if (ring.pending != kNoBuffer)
+        return entryPendingSeq[ring.pending] && entrySeq[ring.pending] > entryPendingSeq[ring.pending];
+    return false;
+}
+
 // Window B is (or may be) scanning: the live registers (CSC, filters) must not change now.
 #include "SwitchOverlayRegisters.h"
 
@@ -232,6 +264,9 @@ void planeFrameEnd()
             landscapeLatched();
             const PlaneSet now = planeSetOf(planeLatch.active);
             planeDeliver(now);
+            const uint64_t feNow = __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE);
+            if (latchRetire && now.pendingSeq && now.pendingSeq < now.seq)
+                scanoutRetirement.observe(now.pendingSeq, feNow);
             retireThrough(now.seq, __atomic_load_n(&feStamp, __ATOMIC_ACQUIRE));
             if (planeHeldSet && planeLatch.mayWrite()) {
                 planeHeldSet = false;
@@ -268,7 +303,7 @@ void stopPlanes()
     mediaFlipFromGate();
     if (planeProbe.active()) {
         PlaneProbeIo io = {this};
-        planeProbe.perform(planeProbe.fail("the display stopped"), io);
+        planeProbe.abortImmediate("the display stopped", io);
     }
     if (dc && planesAttached && !hwSuspended)
         landscapeLeaveNow("the display stopped");
@@ -306,7 +341,7 @@ void planesQuiesce()
 {
     if (planeProbe.active()) {
         PlaneProbeIo io = {this};
-        planeProbe.perform(planeProbe.fail("the display suspended (SC7)"), io);
+        planeProbe.abortImmediate("the display suspended (SC7)", io);
         planeProbeFinish();
     }
     planeLatch.settle();
@@ -463,7 +498,9 @@ void planeProbeStart()
 // copy; then the swgroup with window B's client (display0b) translated.
 bool planeDomainAttach()
 {
+    lockDomain();
     if (!directAttached && !planesAttached && !probeDomain.init(probeTables.va, probeTables.pa, kProbeTables)) {
+        unlockDomain();
         snprintf(planeProbeLine, sizeof(planeProbeLine), "the table buffer cannot hold a directory");
         return false;
     }
@@ -480,13 +517,15 @@ bool planeDomainAttach()
         ok = probeDomain.map(kPlaneSlot0 + off, pages, n, false);
     }
     if (!ok) {
+        unlockDomain();
         snprintf(planeProbeLine, sizeof(planeProbeLine), "more than %u SMMU tables needed", kProbeTables);
         return false;
     }
     uintptr_t low = 0;
     uintptr_t high = 0;
     if (probeDomain.takeDirty(&low, &high))
-        switch_dcache_clean_invalidate(reinterpret_cast<const void *>(low), high - low);
+        switch_dcache_clean(reinterpret_cast<const void *>(low), high - low);
+    unlockDomain();
     if (tegra_smmu_attach(TEGRA_SMMU_ASID_DISPLAY, probeDomain.ptb(), TEGRA_SMMU_DC_ASID,
                           TEGRA_SMMU_TRANSLATION_ENABLE_0,
                           kDisplay0bTranslation | kDisplay0cTranslation | (directAttached ? kDisplay0aTranslation : 0),
@@ -507,10 +546,12 @@ void planeProbeScan(bool iova)
 // probe's mapping goes; the swgroup back to bypass unless direct scanout uses it.
 void planeProbeDetach()
 {
+    lockDomain();
     probeDomain.unmap(kPlaneSlot0, static_cast<uint32_t>(kNativeBlockBytes / 4096));
     if (planeProbe.stage == DisplaySmmuProbe::kDone) {
         if (probeDomain.reserve(kPlaneSlot0, kPlaneSpace)) {
             cleanDomain();
+            unlockDomain();
             // A swap retires when its frame is seen: the video's previous frame may still be scanned.
             latchRetire = true;
             __atomic_store_n(&planesOn, true, __ATOMIC_RELEASE);
@@ -520,6 +561,7 @@ void planeProbeDetach()
                  static_cast<unsigned long long>(kPlaneSpace >> 20));
     }
     cleanDomain();
+    unlockDomain();
     if (!directAttached)
         tegra_smmu_detach(TEGRA_SMMU_ASID_DISPLAY, TEGRA_SMMU_DC_ASID);
     planesAttached = false;

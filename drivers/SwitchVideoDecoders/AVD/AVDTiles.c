@@ -22,6 +22,7 @@ enum {
     kCanvasSide = 8192,   // VIC's largest surface
     kRowAlignment = 256,  // VIC's pitch and plane alignment
     kCanvasRowBytes = 16384,
+    kTileRingMax = 4,  // rotated DPB slots so NVDEC tile N+1 overlaps VIC tile N
 };
 
 static CFDictionaryRef copyCanvasAttributes(bool fullRange, bool tenBit)
@@ -89,6 +90,9 @@ OSStatus avd_start_tile_session(VTVideoDecoderRef ref, VTTileDecoderSession sess
         CFRelease(d->avcC);
     d->avcC = avd_copy_atom(format, CFSTR("hvcC"));
     const HEVCSPS *sps = d->avcC && !avd_load_hvcc(d, d->avcC) ? hevc_decoder_sps(d->hevc) : NULL;
+    const uint32_t inFlight = nvdec_jobs_in_flight(d->client);
+    const uint32_t ring = inFlight > kTileRingMax ? kTileRingMax : (inFlight > 1 ? inFlight : 1);
+    hevc_decoder_set_tile_ring(d->hevc, ring);
     const char *why = prepare(d, sps);
     if (why) {
         avd_decoder_leave(d);
@@ -98,6 +102,7 @@ OSStatus avd_start_tile_session(VTVideoDecoderRef ref, VTTileDecoderSession sess
     const bool tenBit = sps->bit_depth == 10;
     hevc_decoder_allow_10bit(d->hevc, tenBit);
     d->tileSession = session;
+    avd_emitter_set_tile_session(d->emitter, session);
     d->width = (uint32_t)(sps->width - sps->crop_left - sps->crop_right);
     d->height = (uint32_t)(sps->height - sps->crop_top - sps->crop_bottom);
     CFDictionaryRef attributes = copyCanvasAttributes(sps->full_range, tenBit),
@@ -105,6 +110,10 @@ OSStatus avd_start_tile_session(VTVideoDecoderRef ref, VTTileDecoderSession sess
     const OSStatus status = VTTileDecoderSessionSetTileDecodeRequirements(session, attributes, requirements);
     CFRelease(attributes);
     CFRelease(requirements);
+    if (status) {
+        d->tileSession = NULL;
+        avd_emitter_set_tile_session(d->emitter, NULL);
+    }
     avd_decoder_leave(d);
     if (status)
         os_log_error(gAVDLog, "AVD: tile requirements refused in %{public}s: %d", getprogname(), (int)status);
@@ -128,9 +137,7 @@ void *avd_tile_decoded(Decoder *d, const H264Picture *picture)
 
 void avd_tile_emit(Decoder *d, Output *out)
 {
-    const int64_t frame = (int64_t)(intptr_t)out->frame;
-    const OSStatus status = avd_emitter_settle_output(d->emitter, out);
-    VTDecoderSessionEmitDecodedTile(d->tileSession, frame, status, 0, NULL);
+    avd_emitter_push(d->emitter, out);
     d->tile.answered = true;
 }
 
@@ -138,7 +145,7 @@ OSStatus avd_decode_tile(VTVideoDecoderRef ref, int64_t frameID, CMSampleBufferR
                          VTInt32Size size, CVPixelBufferRef canvas, VTInt32Point offset, VTDecodeFrameFlags flags,
                          VTDecodeInfoFlags *info)
 {
-    (void)tile, (void)size, (void)flags;
+    (void)tile, (void)size;
     Decoder *d = CMBaseObjectGetDerivedStorage(ref);
     if (info)
         *info = 0;
@@ -151,13 +158,13 @@ OSStatus avd_decode_tile(VTVideoDecoderRef ref, int64_t frameID, CMSampleBufferR
         (AVDTile){frameID, canvas, offset.x < 0 ? 0 : (uint32_t)offset.x, offset.y < 0 ? 0 : (uint32_t)offset.y, false};
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     const uint64_t began = mach_absolute_time(), placed = d->copyTicks;
+    avd_emitter_frame_began(d->emitter, began);
     avd_frame_begin(&d->timing, began);
 #endif
     const int ret = readable && offset.x >= 0 && offset.y >= 0
-                        ? hevc_decoder_decode(d->hevc, data, bytes, d->lengthSize, (void *)(intptr_t)frameID, true)
+                        ? hevc_decoder_decode(d->hevc, data, bytes, d->lengthSize, (void *)(intptr_t)frameID, false)
                         : -1;
     if (ret == 1) {
-        hevc_decoder_flush(d->hevc);
         d->frames++;
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
         const uint64_t done = mach_absolute_time();
@@ -167,10 +174,34 @@ OSStatus avd_decode_tile(VTVideoDecoderRef ref, int64_t frameID, CMSampleBufferR
     }
     if (!d->tile.answered) {
         const OSStatus status = ret <= -2 ? kVTVideoDecoderMalfunctionErr : ret < 0 ? kVTVideoDecoderBadDataErr : noErr;
-        VTDecoderSessionEmitDecodedTile(d->tileSession, frameID, status, kVTDecodeInfo_FrameDropped, NULL);
+        Output *out = avd_emitter_output(d->emitter, (VTVideoDecoderFrame)(intptr_t)frameID, 0, 0);
+        if (out) {
+            out->status = status;
+            out->dropped = true;
+            avd_emitter_push(d->emitter, out);
+        } else {
+            VTDecoderSessionEmitDecodedTile(d->tileSession, frameID, status, kVTDecodeInfo_FrameDropped, NULL);
+        }
     }
     d->tile.canvas = NULL;
     avd_decoder_leave(d);
     free(copy);
+    const bool asynchronous = flags & kVTDecodeFrame_EnableAsynchronousDecompression;
+    if (asynchronous && info)
+        *info |= kVTDecodeInfo_Asynchronous;
+    avd_emitter_drain(d->emitter);
+    if (!asynchronous)
+        avd_emitter_settle(d->emitter, true);
+    return noErr;
+}
+
+OSStatus avd_finish_delayed_tiles(VTVideoDecoderRef ref)
+{
+    Decoder *d = CMBaseObjectGetDerivedStorage(ref);
+    avd_decoder_enter(d);
+    if (d->hevc)
+        hevc_decoder_flush(d->hevc);
+    avd_decoder_leave(d);
+    avd_emitter_settle(d->emitter, true);
     return noErr;
 }

@@ -25,54 +25,28 @@ enum Depth16LayeredCases {
         var path = ""
     }
 
-    static func depthState(_ gpu: GPU) throws -> MTLDepthStencilState {
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .less
-        d.isDepthWriteEnabled = true
-        guard let state = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
-        return state
-    }
-
-    static func array(_ gpu: GPU, _ format: MTLPixelFormat) throws -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: side, height: side, mipmapped: false
-        )
-        d.textureType = .type2DArray
-        d.arrayLength = layers
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .private
-        guard let t = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no \(format.rawValue) array") }
-        return t
-    }
-
     static func cleared(_ commands: MTLCommandBuffer, _ depth: MTLTexture, slice: Int, to value: Double) {
-        let pass = MTLRenderPassDescriptor()
-        pass.depthAttachment.texture = depth
+        let pass = GPU.pass(depth: depth, clearDepth: value)
         pass.depthAttachment.slice = slice
-        pass.depthAttachment.loadAction = .clear
-        pass.depthAttachment.clearDepth = value
-        pass.depthAttachment.storeAction = .store
         commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
     }
 
     static func layered(_ gpu: GPU) async throws -> Layered {
-        let depth = try array(gpu, .depth16Unorm), colour = try array(gpu, .rgba8Unorm)
+        let depth = try gpu.texture(.depth16Unorm, side, side, arrayLength: layers)
+        let colour = try gpu.texture(.rgba8Unorm, side, side, arrayLength: layers)
         let state = try gpu.render(
             vertex: "r5_layer_vertex", fragment: "r5_layer_fetch", format: .rgba8Unorm, depth: .depth16Unorm
         ) { $0.inputPrimitiveTopology = .triangle }
-        let less = try depthState(gpu)
+        let less = try gpu.depthStencil(.less, write: true)
         try await gpu.run { commands in
             for l in 0 ..< layers { cleared(commands, depth, slice: l, to: 0.25 + 0.3 * Double(l)) }
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .load
-            pass.depthAttachment.storeAction = .store
-            pass.renderTargetArrayLength = layers
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                clear: GPU.black,
+                depth: depth,
+                depthLoad: .load,
+                arrayLength: layers
+            ))!
             e.setRenderPipelineState(state)
             e.setDepthStencilState(less)
             var corners = GPU.pixelQuad(rect.x0, rect.y0, rect.x1, rect.y1, width: side, height: side, z: 0.5)
@@ -120,7 +94,7 @@ enum Depth16LayeredCases {
         let cells = RotatedCells(gpu: gpu, states: states, turn: 1, width: 96, height: 64, aligned: true)
         guard let plane = try cells.makePlane() else { return nil }
         let state = try gpu.render(fragment: "fetch_add_fragment", format: .bgra8Unorm, depth: .depth16Unorm)
-        let less = try depthState(gpu)
+        let less = try gpu.depthStencil(.less, write: true)
         let plain = try gpu.texture(.bgra8Unorm, cells.width, cells.height)
         var depths: [[UInt8]] = []
         var result = Turned()
@@ -128,15 +102,12 @@ enum Depth16LayeredCases {
             let depth = try gpu.texture(.depth16Unorm, cells.width, cells.height)
             let path = try await gpu.run { commands in
                 cleared(commands, depth, slice: 0, to: 0.55)
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .load
-                pass.depthAttachment.storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target,
+                    clear: GPU.black,
+                    depth: depth,
+                    depthLoad: .load
+                ))!
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(less)
                 let r = turnedRect
@@ -154,17 +125,7 @@ enum Depth16LayeredCases {
                 depths[0][$0] != depths[1][$0] || depths[0][$0 + 1] != depths[1][$0 + 1]
             }.count
         let expected = try await gpu.read(plain, bytesPerPixel: 4)
-        guard plane.surface.lock(options: .readOnly, seed: nil) == 0 else { throw TestFailure("IOSurfaceLock failed") }
-        defer { plane.surface.unlock(options: .readOnly, seed: nil) }
-        for y in 0 ..< cells.height {
-            for x in 0 ..< cells.width {
-                let (px, py) = cells.stored(x, y)
-                let got = UnsafeRawBufferPointer(
-                    start: plane.surface.baseAddress + py * plane.rowBytes + px * 4, count: 4
-                )
-                if !got.elementsEqual(expected.pixel(x, y, width: cells.width)) { result.colourOff += 1 }
-            }
-        }
+        result.colourOff = try cells.planeWrong(plane, against: expected)
         return result
     }
 }

@@ -40,6 +40,7 @@ void BlitEncoder::copyElements(const CopySide &s, const CopySide &d, uint32_t w,
     if (h < 2 || fits >= w) {
         room(kLaunchWords);
         copyRemapped(p_, s, d, w, h, remap, bytes, dev_->stats, ordered);
+        ceMark_ = p_.at;
         return;
     }
     const bool overlaid = rowElements(d, dElement) < w;
@@ -49,6 +50,7 @@ void BlitEncoder::copyElements(const CopySide &s, const CopySide &d, uint32_t w,
             room(kLaunchWords);
             copyRemapped(p_, shifted(s, 0, y, sElement), shifted(d, 0, y, dElement), w, 1, remap, bytes, dev_->stats,
                          y ? overlaid : ordered);
+            ceMark_ = p_.at;
         }
         return;
     }
@@ -58,6 +60,7 @@ void BlitEncoder::copyElements(const CopySide &s, const CopySide &d, uint32_t w,
         room(kLaunchWords);
         copyRemapped(p_, shifted(s, x, 0, sElement), shifted(d, x, 0, dElement), std::min(fits, w - x), h, remap, bytes,
                      dev_->stats, k ? overlaid : ordered);
+        ceMark_ = p_.at;
     }
 }
 
@@ -179,7 +182,7 @@ void BlitEncoder::copyBufferTexels(uint64_t va, uint32_t pitch, const Texture &t
     if (t.samples > 1 && !t.zeta)
         return copyBufferSamples(va, pitch, t, x, y, w, h, toTexture);
     if (!toTexture)
-        cb_->bufferWrites_.note(va, uint64_t(pitch) * h + uint64_t(w) * 16);
+        cb_->scratch_->bufferWrites.note(va, uint64_t(pitch) * h + uint64_t(w) * 16);
     cb_->use(t, toTexture);
     room(48);
     const CopySide rows{va, pitch}, texels = sideOf(t, x, y, z);
@@ -204,6 +207,7 @@ void BlitEncoder::copyBufferTexels(uint64_t va, uint32_t pitch, const Texture &t
             if (xr) {
                 room(64);
                 p_.m(CE_SET_REMAP_CONST_A, 0, SUBC_COPY);
+                ceMark_ = p_.at;
             }
             copyElements(rows, temp, w, h,
                          remapOf(0, xr ? kRemapConstA : kRemapNoWrite, kRemapNoWrite, kRemapNoWrite, 1, 1, 2),
@@ -235,7 +239,7 @@ void BlitEncoder::copyBufferSamples(uint64_t va, uint32_t pitch, const Texture &
     grid.samples = 1;
     const uint32_t bpp = t.bpp, pair = 2 * bpp;
     if (!toTexture)
-        cb_->bufferWrites_.note(va, uint64_t(pitch) * (h - 1) + uint64_t(w) * (bpp << (gx + gy)));
+        cb_->scratch_->bufferWrites.note(va, uint64_t(pitch) * (h - 1) + uint64_t(w) * (bpp << (gx + gy)));
     cb_->use(t, toTexture);
     room(48);
     const CopySide rows{va, pitch}, texels = sideOf(grid, x << gx, y << gy, 0);

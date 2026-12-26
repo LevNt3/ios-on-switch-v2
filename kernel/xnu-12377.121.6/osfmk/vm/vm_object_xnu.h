@@ -372,7 +372,9 @@ struct vm_object {
 	                                    * so this shouldn't be used for
 	                                    * policy decisions */
 	    has_been_clipped:1,            /* true if it's ever been clipped */
-	    __object4_unused_bits:5;
+	    vo_contig_phase:2,
+	    vo_contig_eligible:1,
+	    __object4_unused_bits:2;
 
 #if VM_OBJECT_ACCESS_TRACKING
 	uint32_t        access_tracking_reads;

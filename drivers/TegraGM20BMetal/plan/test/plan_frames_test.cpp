@@ -2,6 +2,7 @@
 // Golden graphs of recorded frames: their nodes, and the barriers the edge rules place against today's unconditional
 // prologue. The glass frames are Core Animation's as a Mac recorded them with tile shaders denied (the Apple3 path); the
 // scroll frame's composition is assumed from pacing.list's measured shape.
+#include "../plan_lower.h"
 #include "../plan_validate.h"
 #include "fixtures.h"
 #include "today_model.h"
@@ -79,6 +80,36 @@ TEST(Frames, GlassFirstFrame)
     expectCounts(f.relaxed, {3, 0, 3, 7, 7}, "edges and the barrier probes");
 }
 
+// The same frame with the pyramid's three passes as three dispatches of one compute encoder: what the compute class
+// costs in barriers where the frame enters and leaves it
+TEST(Frames, GlassFirstFrameWithAComputedPyramid)
+{
+    const Frame f = planFrame(glassFrame0Compute(), "glass frame 0, pyramid computed");
+    const WorkGraph &g = f.built.graph;
+    ASSERT_EQ(g.nodes.size(), 7u);
+    EXPECT_EQ(g.nodes[0].kind, NodeKind::RenderPass);
+    EXPECT_EQ(g.nodes[1].kind, NodeKind::RenderPass);
+    for (uint32_t i = 2; i < 5; ++i)
+        EXPECT_EQ(g.nodes[i].kind, NodeKind::Dispatch) << i;
+    EXPECT_EQ(g.nodes[5].kind, NodeKind::RenderPass);
+    EXPECT_EQ(g.nodes[6].kind, NodeKind::Present);
+    EXPECT_EQ(g.nodes[2].before, TiledCacheFlush | WaitForIdle | InvalidateTextureData | EngineSwitch)
+        << "the frame enters the compute class once, where the copy reads the capture";
+    for (uint32_t i = 3; i < 5; ++i)
+        EXPECT_EQ(g.nodes[i].before, FlushShaderData | InvalidateShaderData | InvalidateTextureData)
+            << i << ": a level reads what the dispatch before it stored";
+    EXPECT_EQ(g.nodes[5].before, FlushShaderData | InvalidateTextureData | EngineSwitch)
+        << "and leaves it once, where the glass pass samples the pyramid";
+    // against GlassFirstFrame's {9, 6, 9, 8, 7}, {8, 4, 4, 7, 7} and {3, 0, 3, 7, 7}: two idle waits and three tiled
+    // cache flushes fewer under the rules in use, and three drains more once passes are ordered by the pixel barrier
+    expectCounts(f.today, {9, 4, 9, 8, 4}, "today");
+    expectCounts(f.edges, {8, 2, 6, 7, 4}, "edges");
+    expectCounts(f.relaxed, {6, 0, 5, 7, 4}, "edges and the barrier probes");
+    EXPECT_EQ(f.today.switchDrains, 0u);
+    EXPECT_EQ(f.edges.switchDrains, 0u) << "each switch falls on a drain the frame makes anyway";
+    EXPECT_EQ(f.relaxed.switchDrains, 1u);
+}
+
 TEST(Frames, GlassSteadyFrame)
 {
     const Recording r = glassFrame1();
@@ -108,6 +139,38 @@ TEST(Frames, MixedEngines)
     expectCounts(f.relaxed, {6, 0, 1, 7, 4}, "edges and the barrier probes");
     EXPECT_EQ(f.edges.switchDrains, 2u);
     EXPECT_EQ(f.edges.setReference, 1u) << "the indirect draw reads arguments the GPU wrote";
+}
+
+TEST(Frames, ProvenOnChipEnablesZeroDrainAndTwoD)
+{
+    const Caps proven = chipCaps(kProvenOnChip);
+    for (const auto &[name, r] : std::vector<std::pair<const char *, Recording>>{
+             {"glass0", glassFrame0()},
+             {"glass0_compute", glassFrame0Compute()},
+             {"glass1", glassFrame1()},
+             {"scroll", scrollFrame(true)},
+             {"mixed", mixedFrame()},
+         }) {
+        const Built b = plan(r, proven, JobContext{});
+        EXPECT_TRUE(validate(r, b, Answers{}, ChannelState{}).plannable()) << name;
+        EXPECT_EQ(b.graph.entry & (FlushShaderData | WaitForIdle), 0u) << name;
+        const std::vector<EmitOp> ops = lower(b.graph, r, JobContext{});
+        EXPECT_FALSE(ops.empty()) << name;
+    }
+
+    EXPECT_EQ(countGraph(plan(glassFrame0(), proven, JobContext{}).graph).wfi, 0u);
+    EXPECT_EQ(countGraph(plan(glassFrame1(), proven, JobContext{}).graph).wfi, 0u);
+    EXPECT_EQ(countGraph(plan(scrollFrame(true), proven, JobContext{}).graph).drains, 0u);
+
+    const Built mixed = plan(mixedFrame(), proven, JobContext{});
+    bool sawTwodResolve = false;
+    for (const Node &n : mixed.graph.nodes)
+        if (n.rule == Rule::ResolveTwoD)
+            sawTwodResolve = true;
+    EXPECT_TRUE(sawTwodResolve);
+    const Counts c = countGraph(mixed.graph);
+    EXPECT_EQ(c.tiledFlushes, 3u) << "2D resolve drops one tiled-cache flush vs 3D resolve draw";
+    EXPECT_GE(c.switchDrains, 4u) << "engine switches elide explicit WFI drains";
 }
 
 }  // namespace

@@ -251,10 +251,48 @@ fn offset_base_axes(shape: &BindShape, slot: SlotRef) -> u64 {
 /// `float` results, which the raw code serves as a float slot's: the variant's compile states
 /// `SrgbTexture` there. The variant's compile states the same facts, so its plan for the same shape
 /// states the same key.
+fn srgb_slot_uses_raw(
+    pf: metal::PixelFormat,
+    has_cubic: bool,
+    profile: &DeviceProfile,
+) -> bool {
+    if !metal::texel_format::srgb_raw(pf) {
+        return false;
+    }
+    if has_cubic {
+        return true;
+    }
+    use crate::device::policy::TexelConversionPolicy;
+    use crate::device::requirements::VkProperty;
+    let properties = &profile.enabled().properties;
+    let native_device = properties.contains(&VkProperty::DeviceSampling)
+        && !properties.contains(&VkProperty::MetalSampler)
+        && profile.fields().texel_conversion == TexelConversionPolicy::Device;
+    if !native_device {
+        return true;
+    }
+    if matches!(
+        pf,
+        metal::PixelFormat::R8UnormSRGB
+            | metal::PixelFormat::RGBA8UnormSRGB
+            | metal::PixelFormat::ARGB8UnormSRGB
+    ) {
+        return true;
+    }
+    crate::metal::format::vk_format(
+        pf,
+        &[crate::device::FormatUsage::SampledImage].into(),
+        profile,
+    )
+    .is_err()
+}
+
 pub(crate) fn srgb_variant(
     dependencies: &[RuntimeDependency],
     shape: &BindShape,
     cross: &BTreeMap<SlotRef, SampledType>,
+    has_cubic: bool,
+    profile: &DeviceProfile,
 ) -> std::collections::BTreeSet<SlotRef> {
     let read_float = cross
         .iter()
@@ -269,7 +307,7 @@ pub(crate) fn srgb_variant(
         .chain(read_float)
         .filter(|slot| {
             matches!(bound_texture(shape, *slot), Some(TextureShape::Texture { pixel_format, .. })
-                if metal::texel_format::srgb_raw(*pixel_format))
+                if srgb_slot_uses_raw(*pixel_format, has_cubic, profile))
         })
         .collect()
 }

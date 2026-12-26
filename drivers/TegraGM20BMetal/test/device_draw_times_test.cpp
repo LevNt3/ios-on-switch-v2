@@ -15,20 +15,7 @@ constexpr uint32_t kRGBA8 = 70, kTriangle = 3, kSide = 512;
 constexpr uint16_t kTiledCacheFlush = 0x0f80;
 constexpr uint64_t kUnit = 384;  // PTIMER units: 625 ns
 
-gm20b::RuntimeRecord plainRecord(uint64_t key)
-{
-    gm20b::RuntimeRecord r;
-    r.keyString = "samples=1 c0=70 ds=0/0 ";
-    for (gm20b::CapturedProgram &p : r.programs) {
-        p.image.assign(80 + 64, 0);
-        p.gprs = 8;
-    }
-    r.programs[0].id = "vs";
-    r.programs[1].id = "fs";
-    r.pipeline.keyHash = key;
-    r.blob = {0x1a00, 0x1111};
-    return r;
-}
+using harness::plainRecord;
 
 // A four-method semaphore or report at m[i]: its address and its D word
 struct Report {
@@ -219,6 +206,84 @@ TEST_F(DeviceDrawTimes, ACompleterReadsBackEachMarksTimeAndInvocations)
     EXPECT_EQ(t.rows[5].row.invocations, 500);
     EXPECT_EQ(t.rows[3].state.key, 0x3e01u);
     EXPECT_EQ(t.rows[3].pass.width, kSide);
+}
+
+TEST_F(DeviceDrawTimes, BlitAndComputeEncodersEmitTimedMarks)
+{
+    gm20b::Buffer src, dst;
+    ASSERT_TRUE(dev.createBuffer(4096, src));
+    ASSERT_TRUE(dev.createBuffer(4096, dst));
+    gm20b::ComputeRecord rec;
+    rec.code.assign(64, 0);
+    rec.kernel.qmd[18] = 32u << 16;
+    rec.kernel.qmd[19] = 0x10001;
+    const gm20b::ComputeState *cs = gm20b::placeCompute(dev, rec);
+    ASSERT_NE(cs, nullptr);
+
+    dev.askDrawTimes(1);
+    const size_t before = kernel_model::model.jobs.size();
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    // Empty blit and compute encoders emit no timing mark.
+    cb->blit()->end();
+    {
+        gm20b::ComputeEncoder emptyCompute(*cb, dev);
+        emptyCompute.end();
+    }
+    gm20b::BlitEncoder *b = cb->blit();
+    cb->use(src, false);
+    cb->use(dst, true, false);
+    b->copyBytes(src.va, dst.va, 256);
+    b->end();
+    {
+        gm20b::ComputeEncoder c(*cb, dev);
+        c.setState(cs);
+        const uint32_t one[3] = {1, 1, 1};
+        const char *why = nullptr;
+        ASSERT_TRUE(c.dispatch(one, one, &why)) << (why ? why : "");
+        c.end();
+    }
+    uint32_t seqno = 0;
+    ASSERT_TRUE(cb->commit(seqno));
+
+    std::vector<uint32_t> words;
+    for (size_t j = before; j < kernel_model::model.jobs.size(); j++)
+        words.insert(words.end(), kernel_model::model.jobs[j].words.begin(), kernel_model::model.jobs[j].words.end());
+    std::vector<switch_gm20b_method> m(words.size());
+    const long decoded = switch_gm20b_push_decode(words.data(), words.size(), m.data(), m.size());
+    ASSERT_GE(decoded, 0);
+    m.resize(size_t(decoded));
+    uint64_t ptimer = 100000, counter = 0;
+    uint32_t mark = 0;
+    for (size_t i = 0; i < m.size(); i++) {
+        Report r;
+        if ((report(m, i, NVB06F_SEMAPHOREA, r) && r.d == gm20b::HOST_SEMAPHORE_RELEASE_16_WFI &&
+             r.va != dev.channelProgressVa()) ||
+            (report(m, i, NVB197_SET_REPORT_SEMAPHORE_A, r) && !marks(r.va))) {
+            ptimer += mark == 3 ? kUnit : 0;
+            const gm20b::StampRelease release{r.payload, 0, ptimer};
+            memcpy(kernel_model::model.host(r.va, sizeof release), &release, sizeof release);
+        } else if (report(m, i, NVB197_SET_REPORT_SEMAPHORE_A, r) && marks(r.va)) {
+            if (r.d == gm20b::kInvocationsReport) {
+                const uint64_t counted[2] = {counter, ptimer};
+                memcpy(kernel_model::model.host(r.va, sizeof counted), counted, sizeof counted);
+                continue;
+            }
+            mark++;
+            ptimer += mark * kUnit;
+            const gm20b::StampRelease release{r.payload, 0, ptimer};
+            memcpy(kernel_model::model.host(r.va, sizeof release), &release, sizeof release);
+        }
+    }
+    ASSERT_EQ(mark, 3u);
+    dev.learnCompleted();
+    const gm20b::DrawTimesTaken t = dev.drawTimesTaken();
+    std::string kinds;
+    for (const gm20b::DrawTimesTaken::Row &r : t.rows)
+        kinds += gm20b::timedKindLetter(r.row.label.kind);
+    EXPECT_EQ(kinds, "skct");
+    dev.destroyBuffer(dst);
+    dev.destroyBuffer(src);
 }
 
 }  // namespace

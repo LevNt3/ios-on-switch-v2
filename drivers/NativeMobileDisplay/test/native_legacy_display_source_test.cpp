@@ -23,7 +23,8 @@ const std::string &display()
         SourceText("../NativeLegacyDisplay.cpp") + SourceText("../SwitchScanoutStart.h") +
         SourceText("../SwitchDirectSlots.h") + SourceText("../SwitchRetireDisplay.h") +
         SourceText("../SwitchDisplayResume.h") + SourceText("../SwitchFrameEndDisplay.h") +
-        SourceText("../SwitchGpuDoneDisplay.h") + SourceText("../SwitchFlipDeadlineDisplay.h");
+        SourceText("../SwitchGpuDoneDisplay.h") + SourceText("../SwitchFlipDeadlineDisplay.h") +
+        SourceText("../SwitchAsyncPresentDisplay.h");
     return source;
 }
 
@@ -47,6 +48,10 @@ TEST(DirectScanoutSource, ProductionInitializesBeforeEnablingScanout)
 {
     const CodeText setup(SourceText("../SwitchScanoutSetup.h"));
     EXPECT_TRUE(code().before("startGpuCopy();", "->initializeScanout();"));
+    EXPECT_TRUE(setup.before("captureDisplayMemory()", "applyUiMemoryPlan();"));
+    EXPECT_TRUE(setup.before("SwitchDisplayPriority::initialize(dc);", "landscapeMemfetchReset();"));
+    EXPECT_TRUE(method("static void tapeShow(void *owner, uint32_t line)")
+                    .has("dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;"));
     EXPECT_TRUE(setup.before("otherWindowEnabled()", "tegra_smmu_attach("));
     EXPECT_TRUE(setup.before("probeDomain.identity(", "tegra_smmu_attach("));
     EXPECT_TRUE(setup.before("probeDomain.reserve(kPlaneSlot0", "tegra_smmu_attach("));
@@ -76,12 +81,16 @@ TEST(DirectScanoutSource, RetireAtTheLatchInQueueOrder)
     EXPECT_TRUE(code().has("retireThrough(entrySeq[replaced], stamp)"));
 }
 
-// Every present of a swap reaches its frame-info clients (the swap's entry first, at the latch's stamp), in both
-// retire modes: frameShown comes before retireThrough's latchRetire check.
+// Every present of a swap reaches its frame-info clients in both retire modes, with tickets recorded before retireSwap
+// drops them and frame_info queued after retireSwap sends relbuf info.
 TEST(DirectScanoutSource, FrameInfoAtEveryPresent)
 {
-    EXPECT_TRUE(method("void retireThrough(uint64_t seq, uint64_t shownAt)")
-                    .before("frameShown(seq, shownAt);", "if (!latchRetire || !seq)"));
+    const CodeText retire = method("void retireThrough(uint64_t seq, uint64_t shownAt)");
+    EXPECT_TRUE(
+        retire.before("recordFrameShown(ready[i].sequence, ready[i].shownAt);", "retireSwap(head, true, retireAt)"));
+    EXPECT_TRUE(retire.before("recordFrameShown(seq, shownAt);", "retireSwap(head, true, retireAt)"));
+    EXPECT_TRUE(retire.before("retireSwap(head, true, retireAt)", "frameShown(ready[i].sequence, ready[i].shownAt);"));
+    EXPECT_TRUE(retire.before("retireSwap(head, true, retireAt)", "frameShown(seq, shownAt);"));
     EXPECT_TRUE(method("void noteTaken(").has("noteFrameInfoTaken(request)"));
     EXPECT_TRUE(method("void frameShown(").has("native_legacy_frame_info_notify(this, &frame)"));
     EXPECT_TRUE(
@@ -116,9 +125,15 @@ TEST(DirectScanoutSource, SlotsHoldTheSurfaceTheyScan)
     EXPECT_TRUE(method("void checkFlip(bool atFrameEnd)")
                     .before("releaseIdleDirectReads();", "retireThrough(entrySeq[asked], stamp);"));
     EXPECT_TRUE(method("static bool holdLayout(").has("tegra_gm20b_surface_hold("));
-    const CodeText drop = method("void dropSlot(unsigned k)");
-    EXPECT_TRUE(drop.before("probeDomain.unmap(", "tegra_gm20b_surface_unhold(slot.layout);"));
-    EXPECT_TRUE(drop.before("tegra_gm20b_surface_unhold(slot.layout);", "OSSafeReleaseNULL(slot.surface);"));
+    const CodeText drop = method("void dropSlotInternal(unsigned k, bool publish)");
+    EXPECT_TRUE(drop.before("detachSlot(k);", "cleanDomainGranules();"));
+    EXPECT_TRUE(drop.before("cleanDomainGranules();", "releaseEvictedDirectSlot(evicted);"));
+    const CodeText rel = method("static void releaseEvictedDirectSlot(EvictedDirectSlot &evicted)");
+    EXPECT_TRUE(rel.before("tegra_gm20b_surface_unhold(evicted.layout);", "OSSafeReleaseNULL(evicted.surface);"));
+    EXPECT_TRUE(method("void dropSlot(unsigned k)").has("dropSlotInternal(k, true);"));
+    // Built-in LCD stays the <main> display (no IOMFBUUID) so backboardd binds Switch Touch Screen to it.
+    EXPECT_FALSE(method("void publishRefreshProperties()").has("IOMFBUUID"));
+    EXPECT_TRUE(code().has("static constexpr bool frameHists = SWITCH_FRAME_LINES;"));
 }
 
 TEST(DirectScanoutSource, NeverReplacedAcrossLayouts)
@@ -145,11 +160,41 @@ TEST(DirectScanoutSource, TiledSurfacesScanBlockLinear)
     EXPECT_TRUE(kick.before("const bool asScanned = !tiled || blockLog2 == static_cast<int>(kScanBlockLog2);",
                             "if (direct && asScanned &&"));
     EXPECT_TRUE(kick.before("offerGpuCopy(request, memory, sourceStride, allocation, width, height, blockLog2, kickAt)",
-                            "native_legacy_transfer_observed(kIOReturnUnsupported, request, 0);"));
-    EXPECT_TRUE(kick.before("if (!asScanned) {", "native_legacy_gpu_offer(this, memory, sourceStride, width, height)"));
+                            "kickCpuOrVicFallback("));
+    const CodeText fallback = method("bool kickCpuOrVicFallback(");
+    EXPECT_TRUE(
+        fallback.before("offerVicCopy(request, surface, sourceStride, allocation, width, height, blockLog2, kickAt)",
+                        "native_legacy_transfer_observed(kIOReturnUnsupported, request, 0);"));
+    EXPECT_TRUE(
+        fallback.before("if (!asScanned) {", "native_legacy_gpu_offer(this, memory, sourceStride, width, height)"));
     EXPECT_TRUE(method("static Swizzled swizzle(").has("memcpy(out, source, kNativeBlockBytes);"));
     EXPECT_TRUE(
-        kick.has("swizzle(drawSurface(), sourceAddress, source->getLength(), sourceStride, width, height, tiled)"));
+        fallback.has("swizzle(drawSurface(), sourceAddress, source->getLength(), sourceStride, width, height, tiled)"));
+}
+
+TEST(AsyncPresentSource, OffloadsSmmuAndGpuOfferFromWorkLoopAndOffloadsInteractionLog)
+{
+    const CodeText kick = method("void kickOnce()");
+    EXPECT_TRUE(kick.before("drainPresentResults();", "if (transferred) {"));
+    EXPECT_TRUE(kick.before("tryPipelineNextSwap();", "dispatchPreparedResult()"));
+    EXPECT_TRUE(kick.before("queueAsyncPrepare(", "const addr64_t firstPa = directFirstPa(memory);"));
+    const CodeText worker = method("void presentWorkerRun()");
+    EXPECT_TRUE(worker.has("tegra_gm20b_scanout_copy(&work.copy)"));
+    EXPECT_TRUE(worker.has("directSlotFor("));
+    const CodeText startWorker = method("void startPresentWorker()");
+    EXPECT_TRUE(startWorker.has("SwitchDisplayPresent"));
+    EXPECT_TRUE(startWorker.has("importance = 4"));
+    const CodeText closeInt = method("void closeInteraction(uint64_t lastDownUs)");
+    EXPECT_FALSE(closeInt.has("os_log("));
+    EXPECT_TRUE(closeInt.has("thread_call_enter(interactionCall);"));
+    const std::string presentSrc = SourceText("../../TegraGM20B/TegraGM20BUserClientPresent.cpp");
+    const CodeText present(presentSrc);
+    EXPECT_TRUE(present.has("kPresentSurfaces = 32"));
+    EXPECT_TRUE(present.has("kPresentSurface = 0x60000000"));
+    EXPECT_TRUE(present.has("presentFenceBacking("));
+    EXPECT_TRUE(present.has("retireSurfacesWork"));
+    const CodeText copyFn = Block(presentSrc, "extern \"C\" int tegra_gm20b_scanout_copy(");
+    EXPECT_TRUE(copyFn.before("if (fenceOnly && !needSurfaceVa)", "presentSurface("));
 }
 
 // Every flip, latch check and copy target goes through TegraScanoutRing (TegraDisplayFlip/test:scanout_ring_test): the
@@ -211,7 +256,7 @@ TEST(DisplayProbeSource, ProbeRequestUnderTheFlipDeadline)
 {
     // A probe START_ADDR request is under the flip deadline like a flip: a lost DC A interrupt panics, never freezes.
     EXPECT_TRUE(method("void checkFlipDeadline()").has("!probeRequest"));
-    EXPECT_TRUE(method("struct ProbeIo").has("flipTimer->setTimeoutMS(kFlipDeadlineMS)"));
+    EXPECT_TRUE(method("struct ProbeIo").has("d->armFlipDeadline();"));
 }
 
 // The panic-time screen restore works in every kernel config: PE_arm_debug_panic_hook is a const NULL outside DEVELOPMENT
@@ -255,8 +300,10 @@ TEST(FrameEndSource, MaskedWhileNothingWaits)
 {
     EXPECT_EQ(code().count("dc[kDcIntMask] ="), 3u);
     for (const char *helper :
-         {"void writeIntMask(uint32_t clear, uint32_t set)", "void unmaskFrameEnd()", "void maskIdleFrameEnd()"})
-        EXPECT_TRUE(method(helper).has("IOLockLock(intMaskLock)")) << helper;
+         {"void writeIntMask(uint32_t clear, uint32_t set)", "void unmaskFrameEnd()", "void maskIdleFrameEnd()",
+          "void suspendIntMask()", "void resumeIntMask(uint32_t mask)", "void intMaskDead()"})
+        EXPECT_TRUE(method(helper).has("IOSimpleLockLockDisableInterrupt(intMaskLock)")) << helper;
+    EXPECT_FALSE(code().has("IOLockLock(intMaskLock)"));
     EXPECT_TRUE(method("void kickSwapQueue() override").startsWith("if (primary) kickUnmaskFrameEnd();"));
     EXPECT_TRUE(method("void vblankTick()")
                     .endsWith("if ((status & kFrameEndInt) && !frameEndNeeded() && tegra_panel_holds_frame_end()) { "
@@ -266,7 +313,8 @@ TEST(FrameEndSource, MaskedWhileNothingWaits)
     // The kick's shadow: set with the lock held, cleared only by the gate.
     EXPECT_TRUE(method("void kickUnmaskFrameEnd()")
                     .has("if (!__atomic_load_n(&frameEndUnmasked, __ATOMIC_RELAXED)) unmaskFrameEnd();"));
-    EXPECT_EQ(code().count("__atomic_store_n(&frameEndUnmasked, false"), 2u);
+    EXPECT_TRUE(method("void syncIntMaskStateLocked()").has("__atomic_store_n(&frameEndUnmasked, unmasked,"));
+    EXPECT_TRUE(method("void maskIdleFrameEnd()").has("__atomic_store_n(&frameEndUnmasked, false,"));
     EXPECT_EQ(code().count("noteFrameEndMask("), 2u);
 }
 
@@ -289,16 +337,23 @@ TEST(FrameEndSource, TheStartCheckWritesNoInterruptEnable)
 // 10 ms sleep.
 TEST(Sc7Source, StatusReadsNotFixedSleeps)
 {
-    EXPECT_FALSE(Block(display(), "extern \"C\" void tegra_display_suspend(void)").has("IOSleep"));
-    EXPECT_TRUE(method("void quiesceForSuspend()").before("setScanout(false);", "waitScanoutHalted();"));
-    EXPECT_TRUE(method("void quiesceForSuspend()").before("waitScanoutHalted();", "vblankSource->disable();"));
+    const CodeText suspend = Block(display(), "extern \"C\" void tegra_display_suspend(void)");
+    EXPECT_FALSE(suspend.has("IOSleep"));
+    EXPECT_TRUE(suspend.before("display->quiesceAsyncForSuspend();", "d->beginQuiesceForSuspend("));
+    EXPECT_TRUE(suspend.before("d->beginQuiesceForSuspend(", "display->waitScanoutHaltedOffGate(deadline)"));
+    EXPECT_TRUE(suspend.before("display->waitScanoutHaltedOffGate(deadline)", "d->finishQuiesceForSuspend("));
+    EXPECT_TRUE(method("bool beginQuiesceForSuspend(").before("setScanout(false);", "beginWaitScanoutHalted("));
+    EXPECT_TRUE(method("void finishQuiesceForSuspend(").before("suspendIntMask();", "vblankSource->disable();"));
     const std::string halt = SourceText("../SwitchScanoutHalt.h");
-    const CodeText halted = Block(halt, "void waitScanoutHalted()");
+    const CodeText beginHalt = Block(halt, "bool beginWaitScanoutHalted(");
+    const CodeText waitHalt = Block(halt, "bool waitScanoutHaltedOffGate(");
+    const CodeText endHalt = Block(halt, "void endWaitScanoutHalted(");
     EXPECT_TRUE(Block(halt, "bool scanoutHalted()").has("kReadMuxActive"));
-    EXPECT_TRUE(halted.has("assert_wait_deadline(reinterpret_cast<event_t>(&scanoutStopFrames)"));
-    EXPECT_TRUE(halted.has("2 * period"));
-    EXPECT_TRUE(halted.has("IOLog("));
-    EXPECT_FALSE(halted.has("panic("));
+    EXPECT_TRUE(beginHalt.has("2 * period"));
+    EXPECT_TRUE(waitHalt.has("assert_wait_deadline(reinterpret_cast<event_t>(&scanoutStopFrames)"));
+    EXPECT_TRUE(endHalt.has("IOLog("));
+    EXPECT_FALSE(waitHalt.has("panic("));
+    EXPECT_FALSE(endHalt.has("panic("));
     const std::string power = SourceText("../TegraDisplayPower.cpp");
     const CodeText up = Block(power, "extern \"C\" void tegra_display_power_up(void)");
     EXPECT_FALSE(up.has("for (unsigned pass"));
@@ -388,28 +443,31 @@ TEST(DisplayResumeSource, RestoreRunsOnTheFamilyGateBeforeCompletionCallbacks)
     EXPECT_TRUE(source.has("display->getWorkLoop()->runAction("));
     EXPECT_TRUE(source.has("return d->finishResume();"));
     EXPECT_TRUE(resume.before("getWorkLoop()->inGate()", "reattachDirect();"));
-    EXPECT_TRUE(resume.before("planesResume();", "hwSuspended = false"));
+    EXPECT_TRUE(resume.before("planesResume();", "applyUiMemoryPlan();"));
+    EXPECT_TRUE(resume.before("applyUiMemoryPlan();", "setScanout(true)"));
+    EXPECT_TRUE(resume.before("planesResume();", "resumeIntMask(savedIntMask);"));
+    EXPECT_TRUE(resume.before("resumeIntMask(savedIntMask);", "vblankSource->enable();"));
     EXPECT_TRUE(resume.before("planesResume();", "setScanout(true)"));
     EXPECT_TRUE(resume.before("planesResume();", "presentCopied()"));
     EXPECT_TRUE(resume.before("planesResume();", "presentGpuCopy()"));
 }
 
-// retireScanoutStorage sleeps up to kFlipDeadlineMS with the family's gate held, woken by the DC A filter (which needs no
-// gate): only the display's teardown (stop, free, through stopVsync's gated stopVblank) may reach it, never a swap, a
-// frame end or SC7.
-TEST(ScanoutRetirementSource, OnlyTheDisplaysTeardownWaitsUnderTheGate)
+// Scanout storage retirement waits off-gate inside stopVsync() between prepareStopVblank() and stopVblank(), so
+// thread_block() never sleeps while holding the display workloop gate.
+TEST(ScanoutRetirementSource, OnlyTheDisplaysTeardownWaitsOffGate)
 {
-    EXPECT_EQ(code().count("retireScanoutStorage();"), 1u);
-    EXPECT_TRUE(method("void stopRotation()").has("retireScanoutStorage();"));
-    EXPECT_EQ(code().count("stopRotation();"), 1u);
-    EXPECT_TRUE(method("void stopVblank()").has("stopRotation();"));
-    EXPECT_EQ(code().count("->stopVblank();"), 1u);
-    EXPECT_TRUE(method("void stopVsync()").has("->stopVblank();"));
+    EXPECT_FALSE(method("void stopRotation()").has("retireScanoutStorage();"));
+    EXPECT_TRUE(method("bool prepareStopVblank()").has("beginRetireScanoutStorage();"));
+    EXPECT_TRUE(method("void stopVblank(bool retired)").has("endRetireScanoutStorage();"));
+    EXPECT_TRUE(method("void stopVblank(bool retired)").has("stopRotation();"));
+    const CodeText stopVsync = method("void stopVsync()");
+    EXPECT_TRUE(stopVsync.before("prepareStopVblank();", "waitRetireScanoutStorage("));
+    EXPECT_TRUE(stopVsync.before("waitRetireScanoutStorage(", "stopVblank("));
     EXPECT_EQ(code().count("stopVsync();"), 2u);
     EXPECT_TRUE(method("void stop(IOService *provider) override").has("stopVsync();"));
     EXPECT_TRUE(method("void free() override").has("stopVsync();"));
     const CodeText wait(SourceText("../SwitchScanoutRetirement.h"));
-    EXPECT_TRUE(wait.before("assert_wait_deadline(", "if (scanoutStorageRetired() ||"));
+    EXPECT_TRUE(wait.before("assert_wait_deadline(", "if (retired() ||"));
     EXPECT_TRUE(code().has("thread_wakeup(reinterpret_cast<event_t>(&self->scanoutStopFrames));"));
 }
 
@@ -439,7 +497,7 @@ TEST(FrameEndSource, TheFilterHandsOffWithoutReadModifyWrites)
 TEST(FrameEndSource, ConsoleTapeRearmsBeforePublishingItsWaitCallback)
 {
     const CodeText start = method("void startConsoleTape()");
-    EXPECT_TRUE(start.has("tapeAttached = true; unmaskFrameEnd();"));
+    EXPECT_TRUE(start.has("__atomic_store_n(&tapeAttached, true, __ATOMIC_RELEASE); unmaskFrameEnd();"));
     EXPECT_TRUE(start.before("unmaskFrameEnd();", "vc_tape_attach("));
     EXPECT_TRUE(method("switch_frame_end::Holder frameEndHolder()").has("tapeAttached"));
     EXPECT_TRUE(method("int waitTapeFrame()").has("panic(\"SwitchDisplay: the console waited"));
@@ -450,9 +508,12 @@ TEST(FrameEndSource, ConsoleTapeRearmsBeforePublishingItsWaitCallback)
 TEST(FrameEndSource, OnePassAndOneDeadlineAPeriod)
 {
     const CodeText complete = method("void gpuComplete(int status)");
-    EXPECT_TRUE(complete.before("writeCompletionFlip(status);", "if (!completionFlipCarries() ||"));
+    EXPECT_TRUE(complete.before("writeCompletionFlip(status);", "if (source && (!completionFlipCarries() ||"));
+    EXPECT_FALSE(complete.has("runAction("));
+    EXPECT_FALSE(complete.has("IOLog("));
     EXPECT_TRUE(method("void kickSwapQueue() override").has("kickCompletionPass("));
-    EXPECT_TRUE(method("bool setScanout(bool on)").before("scanoutStopped = !on;", "publishCompletionPass();"));
+    EXPECT_TRUE(
+        method("bool setScanout(bool on)").before("setIntMaskScanoutStopped(!on);", "publishCompletionPass();"));
     EXPECT_FALSE(method("void flipLatched()").has("cancelTimeout"));
     EXPECT_FALSE(method("void cancelGpuDeadline()").has("cancelTimeout"));
     EXPECT_TRUE(method("void armDeadlineTimer()").startsWith("if (flipDeadlineArmed || !flipTimer) return;"));
@@ -555,4 +616,194 @@ TEST(SwapZeroLayerSource, SwapSubmitFilterMatchesBothIpswTables)
     EXPECT_TRUE(method("void stop(IOService *provider) override").has("resetSwapZeroLayer();"));
     EXPECT_TRUE(method("void free() override").has("removeSwapSubmitFilter();"));
     EXPECT_TRUE(method("IOReturn newUserClient(").has("resetSwapZeroLayer();"));
+}
+
+TEST(AuditRemediationSource, PanicRestoreGatesOnClockedAndUnhooksOnTeardown)
+{
+    const CodeText restore = method("void restorePitchOnPanic(const char *message)");
+    EXPECT_TRUE(restore.before("__atomic_load_n(&gPanicRestore.hwClocked, __ATOMIC_ACQUIRE)", "dc["));
+    EXPECT_TRUE(restore.before("__atomic_load_n(&gPanicRestore.hwSuspended, __ATOMIC_ACQUIRE)", "dc["));
+    EXPECT_TRUE(restore.has("dc[kWinbufMemfetchControl] = kWinbufMemfetchReset;"));
+    EXPECT_TRUE(restore.has("kDcModeContinuous"));
+    EXPECT_TRUE(method("void unchainPanicHook()").has("switch_display_panic_hook = nullptr;"));
+    EXPECT_TRUE(method("void stopVblank(bool retired)").has("unchainPanicHook();"));
+    EXPECT_TRUE(method("void stop(IOService *provider) override").has("unchainPanicHook();"));
+    EXPECT_TRUE(method("void free() override").has("unchainPanicHook();"));
+}
+
+TEST(AuditRemediationSource, TeardownFreesProbeTablesRelbufLoopSharedVtablesAndSysctls)
+{
+    EXPECT_FALSE(method("static void answerPowerRequests(").has("IOMalloc("));
+    EXPECT_TRUE(code().has("sharedPatchedClientVtable("));
+    EXPECT_TRUE(method("void stopRotation()").has("switch_dma_free(&probeTables);"));
+    EXPECT_TRUE(method("void free() override").has("switch_dma_free(&probeTables);"));
+    EXPECT_TRUE(method("void stop(IOService *provider) override").has("stopPresentWorker();"));
+    EXPECT_TRUE(method("void free() override").has("stopPresentWorker();"));
+    EXPECT_TRUE(method("void stopCopyLoop()").before("copySource->disable();", "copyLoop->removeEventSource("));
+    EXPECT_TRUE(method("void stopGpuCopy()").before("done->disable();", "loop->removeEventSource(done);"));
+    EXPECT_TRUE(
+        method("void stopGpuCopy()").before("deadline->cancelTimeout();", "loop->removeEventSource(deadline);"));
+    EXPECT_TRUE(
+        method("void stopRotation()").before("flipTimer->cancelTimeout();", "loop->removeEventSource(flipTimer);"));
+    EXPECT_TRUE(
+        method("void stopVsync()").before("vsyncTimer->cancelTimeout();", "loop->removeEventSource(vsyncTimer);"));
+    EXPECT_TRUE(method("IOMemoryMap *sourceMapping(").before("memory->prepare(kIODirectionOut)", "memory->map("));
+    EXPECT_TRUE(method("void flushSourceMappingCache()").has("complete(kIODirectionOut)"));
+    EXPECT_TRUE(method("void finishQuiesceForSuspend(").has("flushSourceMappingCache();"));
+    EXPECT_TRUE(method("void stop(IOService *provider) override").has("dcClassCleanup();"));
+    EXPECT_TRUE(method("void stop(IOService *provider) override").has("columnScanCleanup();"));
+    EXPECT_TRUE(method("void stop(IOService *provider) override").has("windowProbeCleanup();"));
+    EXPECT_TRUE(method("void stop(IOService *provider) override").has("host1xFlipCleanup();"));
+}
+
+TEST(AuditRemediationSource, PlaneSlotsFlushSmmuBeforeUnpinningPages)
+{
+    const CodeText drop = Block(SourceText("../SwitchPlaneSlots.h"), "void planeDropSlot(unsigned k)");
+    EXPECT_TRUE(drop.before("probeDomain.unmap(", "cleanDomainGranules();"));
+    EXPECT_TRUE(drop.before("cleanDomainGranules();", "tegra_gm20b_surface_unhold(slot.layout);"));
+    EXPECT_TRUE(drop.before("cleanDomainGranules();", "slot.memory->complete(kIODirectionOut);"));
+    EXPECT_TRUE(drop.before("cleanDomainGranules();", "OSSafeReleaseNULL(slot.surface);"));
+}
+
+TEST(AuditRemediationSource, DisplayPowerUsesSafeMapCarPmcAndLpTriggerCheck)
+{
+    const std::string powerSrc = SourceText("../TegraDisplayPower.cpp");
+    const CodeText power(powerSrc);
+    EXPECT_FALSE(power.has("gCar"));
+    EXPECT_FALSE(power.has("gPmc"));
+    EXPECT_TRUE(Block(powerSrc, "void map()").has("IOLockLock(lock);"));
+    EXPECT_TRUE(power.has("switch_car_clock_enable("));
+    EXPECT_TRUE(power.has("switch_car_reset_assert("));
+    EXPECT_TRUE(power.has("switch_pmc_io_pad_on("));
+    EXPECT_TRUE(Block(powerSrc, "bool waitLpTrigger()").has("switch_mmio_wait32(gDsiBase, DSI_TRIGGER * 4"));
+    EXPECT_TRUE(Block(powerSrc, "void sendLp(uint32_t word, unsigned ms = 0)").has("waitLpTrigger();"));
+}
+
+TEST(AuditRemediationSource, DisplayColorAvoidsSleepingLockAndGatesRoutineLogs)
+{
+    const std::string colorSrc = SourceText("../TegraDisplayColor.cpp");
+    const CodeText color(colorSrc);
+    EXPECT_FALSE(color.has("IOLockLock"));
+    EXPECT_TRUE(color.has("IOSimpleLockLock(stateLock)"));
+    EXPECT_TRUE(Block(colorSrc, "void TegraDisplayColor::publishPending()")
+                    .before("IOSimpleLockUnlock(stateLock);", "build(snapInputs, built);"));
+    EXPECT_FALSE(Block(colorSrc, "void TegraDisplayColor::restoreAfterPowerUp()").has("IOSimpleLockLock"));
+    EXPECT_TRUE(Block(colorSrc, "void TegraDisplayColor::setBlank(bool blank)")
+                    .has("__atomic_load_n(&blankCached, __ATOMIC_ACQUIRE)"));
+    const std::string heldSrc = SourceText("../SwitchHeldHeadDisplay.h");
+    const CodeText held(heldSrc);
+    EXPECT_TRUE(held.has("if (count <= 4 || (count & 0xffu) == 0u)"));
+    EXPECT_FALSE(CodeText(switch_ios::test::Configured(
+                              heldSrc, "(defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)", false))
+                     .has("IOLog("));
+}
+
+TEST(AuditRemediationSource, GopPresenterRetainsHandoffGuardsInactiveClientAndFixesWaitSwapError)
+{
+    const std::string gopSrc = SourceText("../NativeGOPPresenter.cpp");
+    const CodeText gop(gopSrc);
+    EXPECT_TRUE(gop.has("IOSimpleLock *gHandoffLock"));
+    EXPECT_TRUE(gop.has("retainHandoff()"));
+    EXPECT_TRUE(Block(gopSrc, "IOReturn NativeGOPClient::externalMethod(").has("isInactive()"));
+    EXPECT_TRUE(Block(gopSrc, "IOReturn NativeGOPClient::clientMemoryForType(").has("isInactive()"));
+    EXPECT_TRUE(Block(gopSrc, "IOReturn NativeGOPPresenter::waitSwap(")
+                    .has("dispatchCompletion(failed.display, offline ? kIOReturnAborted : kIOReturnNoMemory)"));
+    EXPECT_TRUE(Block(gopSrc, "IOReturn NativeGOPPresenter::waitSwap(").has("THREAD_INTERRUPTED"));
+    EXPECT_TRUE(Block(gopSrc, "bool NativeGOPPresenter::start(IOService *provider)").has("IOService::stop(provider);"));
+    EXPECT_TRUE(Block(gopSrc, "bool NativeGOPClient::start(IOService *provider)").has("IOUserClient::stop(provider);"));
+    EXPECT_TRUE(Block(gopSrc, "IOReturn NativeGOPPresenter::transfer(")
+                    .before("IOLockUnlock(gate);", "IOLockLock(transferLock);"));
+}
+
+TEST(AuditRemediationSource, DcClassLineIsLockedAndCleanedUp)
+{
+    const std::string probeSrc = SourceText("../SwitchDcHost1xClassProbe.h");
+    const CodeText probe(probeSrc);
+    EXPECT_TRUE(probe.has("IOSimpleLockLock(lock)"));
+    EXPECT_TRUE(probe.has("dcClassSetLine("));
+    EXPECT_TRUE(probe.has("dcClassCopyLine("));
+    EXPECT_TRUE(probe.has("sysctl_unregister_oid(&dcClassOid);"));
+}
+
+TEST(DisplayIdentitySource, GopDisplayNubPublishesDotPitchForGetDotPitch)
+{
+    const CodeText probe =
+        Block(SourceText("../../../kits/qemu/LegacyDisplayProbe.cpp"), "void native_legacy_display_late_probe(");
+    EXPECT_TRUE(probe.has(R"(switch_dt_value(displayTreeParent, "dot-pitch", &dtDotPitch))"));
+    EXPECT_TRUE(probe.before(R"(nub->setProperty("dot-pitch", pitchData);)", "display->start(nub);"));
+    const CodeText dotPitch = method("IOReturn getDotPitch(uint32_t *pitch) override");
+    EXPECT_TRUE(dotPitch.has(R"(provider->getProperty("dot-pitch"))"));
+    EXPECT_TRUE(dotPitch.has("switch_osdata_value(property, pitch)"));
+}
+
+TEST(DisplayPowerSource, ShutdownQuiescesUnconditionallyAndPowerDownFlushesMcAndGatesClocks)
+{
+    const std::string header = SourceText("../TegraDisplayPower.h");
+    EXPECT_THAT(header, HasSubstr("void tegra_display_shutdown(void);"));
+
+    const CodeText shutdown = Block(display(), "extern \"C\" void tegra_display_shutdown(void)");
+    EXPECT_TRUE(shutdown.before("display->quiesceAsyncForSuspend();", "d->beginQuiesceForShutdown("));
+    EXPECT_TRUE(shutdown.before("d->beginQuiesceForShutdown(", "display->waitScanoutHaltedOffGate(deadline)"));
+    EXPECT_TRUE(shutdown.before("display->waitScanoutHaltedOffGate(deadline)", "d->finishQuiesceForShutdown("));
+
+    const CodeText streams = method("void quiesceStreamsForShutdown()");
+    EXPECT_TRUE(streams.has("suspendCompletionFlip();"));
+    EXPECT_TRUE(streams.has("switch_host1x_display_cancel(&mediaHostStream)"));
+    EXPECT_TRUE(streams.has("drainPresentWorker();"));
+
+    const CodeText beginShutdown = method("bool beginQuiesceForShutdown(");
+    EXPECT_TRUE(beginShutdown.has("quiesceStreamsForShutdown();"));
+    EXPECT_TRUE(beginShutdown.before("setScanout(false);", "beginWaitScanoutHalted("));
+    EXPECT_TRUE(method("bool beginQuiesceForSuspend(").has("switch_host1x_display_cancel(&mediaHostStream)"));
+
+    const CodeText planesResume = Block(SourceText("../SwitchPlanesResume.h"), "void planesResume()");
+    EXPECT_TRUE(planesResume.has("planeReserveBandwidth(now, true)"));
+    EXPECT_TRUE(planesResume.has("if (planeLatch.requested()) armFlipDeadline();"));
+    EXPECT_TRUE(planesResume.before("planeReserveBandwidth(held, true)", "planeFlipOnly(held);"));
+
+    const std::string powerSrc = SourceText("../TegraDisplayPower.cpp");
+    const CodeText down = Block(powerSrc, "extern \"C\" void tegra_display_power_down(void)");
+    EXPECT_TRUE(down.before("const bool stillScanning = dcScanningActive();", "write(gDc, kDcDisable);"));
+    EXPECT_TRUE(down.before("write(gDc, kDcDisable);", "flushDcMcHotReset();"));
+    EXPECT_TRUE(down.has("switch_car_clock_disable(kClkUartFstMipiCal);"));
+    EXPECT_TRUE(down.has("switch_car_clock_disable(kClkDsiaLp);"));
+    EXPECT_TRUE(down.has("switch_car_rmw(PLLD_BASE, kPllEnable, 0);"));
+    EXPECT_TRUE(down.has("switch_car_rmw(PLLD_MISC, kPlldClkEnable, 0);"));
+
+    const CodeText flush = Block(powerSrc, "void flushDcMcHotReset()");
+    EXPECT_TRUE(flush.has("tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, true);"));
+    EXPECT_TRUE(flush.has("tegra_smmu_read(kMcHotResetStatus)"));
+
+    const CodeText up = Block(powerSrc, "extern \"C\" void tegra_display_power_up(void)");
+    EXPECT_TRUE(up.before("switch_pmc_partition_is_on(kPartitionDis)", "switch_pmc_partition_on(kPartitionDis)"));
+    EXPECT_TRUE(up.before("switch_pmc_partition_on(kPartitionDis)", "switch_pmc_unclamp(kPartitionDis)"));
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkDisp1);", "switch_pmc_unclamp(kPartitionDis)"));
+    EXPECT_TRUE(up.before("switch_pmc_unclamp(kPartitionDis)", "switch_car_reset_deassert(kClkDisp1);"));
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkMipiCal);", "switch_car_reset_deassert(kClkMipiCal);"));
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkDsi);", "switch_car_reset_deassert(kClkDsi);"));
+    EXPECT_TRUE(up.before("switch_car_clock_enable(kClkDisp1);",
+                          "tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDc, false);"));
+    EXPECT_TRUE(up.before("switch_car_write(CLK_SOURCE_UART_FST_MIPI_CAL, kDiv6);",
+                          "switch_car_clock_enable(kClkUartFstMipiCal);"));
+    EXPECT_TRUE(up.before("switch_car_write(CLK_SOURCE_DSIA_LP, kDiv6);", "switch_car_clock_enable(kClkDsiaLp);"));
+    EXPECT_TRUE(up.has("setPlld("));
+}
+
+TEST(DisplayPowerClientSource, PowerRequestsHookBothIpswUserClientAbis)
+{
+    const CodeText newClient = method("IOReturn newUserClient(");
+    EXPECT_TRUE(newClient.has("displaySleepEnabled()"));
+    EXPECT_TRUE(newClient.has("answerPowerRequests(*client);"));
+    EXPECT_FALSE(newClient.has("#if !SWITCH_IPSW_KIND_24B119"));
+
+    EXPECT_TRUE(code().has("#include \"SwitchPowerClient.h\""));
+    EXPECT_TRUE(code().has("static constexpr unsigned kClientSlots = 188, kExternalMethodSlot = 186;"));
+    EXPECT_TRUE(code().has("static constexpr unsigned kClientSlots = 187, kExternalMethodSlot = 168;"));
+    EXPECT_TRUE(code().has("static_cast<ExternalMethodMember>(&IOUserClient2022::externalMethod)"));
+    EXPECT_TRUE(code().has("static_cast<ExternalMethodMember>(&IOUserClient::externalMethod)"));
+
+    const CodeText answer = method("static void answerPowerRequests(");
+    EXPECT_TRUE(answer.before("expectedExternalMethodSlot()", "sharedPatchedClientVtable(table)"));
+    EXPECT_TRUE(answer.has("OSDynamicCast(IOUserClient2022, client)"));
+    EXPECT_TRUE(answer.has("__atomic_store_n("));
 }

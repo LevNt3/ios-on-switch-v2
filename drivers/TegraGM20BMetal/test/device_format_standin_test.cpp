@@ -138,8 +138,9 @@ TEST(FormatStandIn, AnUncompressedTexturesClearIsADrawOfItsColour)
 TEST(FormatStandIn, EachFormatsStandIn)
 {
     EXPECT_EQ(gm20b::formatStandIn(11), 71u);
-    for (uint32_t format : {41u, 42u, 93u})
+    for (uint32_t format : {41u, 42u, 44u})
         EXPECT_EQ(gm20b::formatStandIn(format), 125u);
+    EXPECT_EQ(gm20b::formatStandIn(93u), 115u);
     for (uint32_t format : {10u, 70u, 71u, 80u, 125u, 540u})
         EXPECT_EQ(gm20b::formatStandIn(format), 0u);
     EXPECT_TRUE(gm20b::formatHoldsAlpha(41) && gm20b::formatHoldsAlpha(42));
@@ -151,30 +152,19 @@ TEST_F(DeviceFormatStandIn, AnSrgbR8TargetsFirstByteGoesIntoItsStandInAndBack)
     gm20b::Texture t;
     ASSERT_TRUE(dev.createTexture(40, 12, gm20b::kR8UnormSrgb, t));
     EXPECT_FALSE(t.renderable || t.shadowTarget) << "no render target format of the GM20B's";
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    const size_t first = kernel_model::model.jobs.size();
-    const char *why = nullptr;
-    gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 3, true, &why);
-    ASSERT_NE(s, nullptr) << why;
-    EXPECT_EQ(s->format, 71u) << "RGBA8Unorm_sRGB";
-    EXPECT_TRUE(s->renderable && s->blockLinear);
-    EXPECT_EQ(s->width, 40u);
-    EXPECT_EQ(s->height, 12u);
-    const uint64_t standIn = s->va;
-    ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
-    uint32_t seq = 0;
-    ASSERT_TRUE(cb->commit(seq));
-    std::vector<Launch> launches;
-    std::vector<Method> methods;
-    decode(first, launches, methods);
-    ASSERT_EQ(launches.size(), 2u);
-    EXPECT_EQ(launches[0].from, t.va);
-    EXPECT_EQ(launches[0].to, standIn);
-    EXPECT_EQ(launches[0].remap, remap(1, 4)) << "the byte into red, green, blue and alpha left";
-    EXPECT_EQ(launches[1].from, standIn);
-    EXPECT_EQ(launches[1].to, t.va);
-    EXPECT_EQ(launches[1].remap, remap(4, 1)) << "red back into the byte";
+    RoundTrip rt;
+    ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 3, true, true, rt));
+    EXPECT_EQ(rt.standIn.format, 71u) << "RGBA8Unorm_sRGB";
+    EXPECT_TRUE(rt.standIn.renderable && rt.standIn.blockLinear);
+    EXPECT_EQ(rt.standIn.width, 40u);
+    EXPECT_EQ(rt.standIn.height, 12u);
+    ASSERT_EQ(rt.launches.size(), 2u);
+    EXPECT_EQ(rt.launches[0].from, t.va);
+    EXPECT_EQ(rt.launches[0].to, rt.standIn.va);
+    EXPECT_EQ(rt.launches[0].remap, remap(1, 4)) << "the byte into red, green, blue and alpha left";
+    EXPECT_EQ(rt.launches[1].from, rt.standIn.va);
+    EXPECT_EQ(rt.launches[1].to, t.va);
+    EXPECT_EQ(rt.launches[1].remap, remap(4, 1)) << "red back into the byte";
 }
 
 // RG8Unorm_sRGB alike, its two bytes (the GM20B has no two-component sRGB target): red and green of the stand-in, blue and
@@ -184,45 +174,26 @@ TEST_F(DeviceFormatStandIn, AnSrgbRg8TargetsTwoBytesGoIntoItsStandInAndBack)
     gm20b::Texture t;
     ASSERT_TRUE(dev.createTexture(40, 12, gm20b::kRg8UnormSrgb, t));
     EXPECT_FALSE(t.renderable || t.shadowTarget) << "no render target format of the GM20B's";
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    const size_t first = kernel_model::model.jobs.size();
-    const char *why = nullptr;
-    gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 2, true, &why);
-    ASSERT_NE(s, nullptr) << why;
-    EXPECT_EQ(s->format, 71u) << "RGBA8Unorm_sRGB";
-    const uint64_t standIn = s->va;
-    ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
-    uint32_t seq = 0;
-    ASSERT_TRUE(cb->commit(seq));
-    std::vector<Launch> launches;
-    std::vector<Method> methods;
-    decode(first, launches, methods);
-    ASSERT_EQ(launches.size(), 2u);
+    RoundTrip rt;
+    ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 2, true, true, rt));
+    EXPECT_EQ(rt.standIn.format, 71u) << "RGBA8Unorm_sRGB";
+    ASSERT_EQ(rt.launches.size(), 2u);
     constexpr uint32_t kTwoOfOne = 1u << 4 | 6u << 8 | 6u << 12;  // DST_X from 0, DST_Y from 1, Z and W not written
-    EXPECT_EQ(launches[0].from, t.va);
-    EXPECT_EQ(launches[0].to, standIn);
-    EXPECT_EQ(launches[0].remap, kTwoOfOne | 1u << 20 | 3u << 24) << "two bytes into red and green";
-    EXPECT_EQ(launches[1].from, standIn);
-    EXPECT_EQ(launches[1].to, t.va);
-    EXPECT_EQ(launches[1].remap, kTwoOfOne | 3u << 20 | 1u << 24) << "red and green back into the two bytes";
+    EXPECT_EQ(rt.launches[0].from, t.va);
+    EXPECT_EQ(rt.launches[0].to, rt.standIn.va);
+    EXPECT_EQ(rt.launches[0].remap, kTwoOfOne | 1u << 20 | 3u << 24) << "two bytes into red and green";
+    EXPECT_EQ(rt.launches[1].from, rt.standIn.va);
+    EXPECT_EQ(rt.launches[1].to, t.va);
+    EXPECT_EQ(rt.launches[1].remap, kTwoOfOne | 3u << 20 | 1u << 24) << "red and green back into the two bytes";
 }
 
 TEST_F(DeviceFormatStandIn, AClearedTargetsStandInIsNotFilled)
 {
     gm20b::Texture t;
     ASSERT_TRUE(dev.createTexture(16, 16, gm20b::kR8UnormSrgb, t));
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    const size_t first = kernel_model::model.jobs.size();
-    const char *why = nullptr;
-    ASSERT_NE(gm20b::formatStandInFor(dev, *cb, whole(t), 1, 0, false, &why), nullptr) << why;
-    uint32_t seq = 0;
-    ASSERT_TRUE(cb->commit(seq));
-    std::vector<Launch> launches;
-    std::vector<Method> methods;
-    decode(first, launches, methods);
-    EXPECT_TRUE(launches.empty());
+    RoundTrip rt;
+    ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 0, false, false, rt));
+    EXPECT_TRUE(rt.launches.empty());
 }
 
 TEST_F(DeviceFormatStandIn, WithoutThePacksStatesAPackedFormatHasNoStandIn)
@@ -241,32 +212,22 @@ TEST_F(DeviceFormatStandIn, WithoutThePacksStatesAPackedFormatHasNoStandIn)
 TEST_F(DeviceFormatStandIn, APackedTargetIsFilledByTheLoadStateAndStoredIntoItsWords)
 {
     for (uint32_t format : {gm20b::kA1Bgr5Unorm, gm20b::kAbgr4Unorm, gm20b::kRgb9e5Float}) {
-        addState(gm20b::formatLoadState(format), 125);
+        addState(gm20b::formatLoadState(format), gm20b::formatStandIn(format));
         addState(gm20b::formatStoreState(format), gm20b::formatStoreView(format));
     }
     const std::map<uint32_t, uint32_t> view = {
         {gm20b::kA1Bgr5Unorm, 0xf1}, {gm20b::kAbgr4Unorm, 0xf1}, {gm20b::kRgb9e5Float, 0xe4}};  // R16_UINT, R32_UINT
     for (const auto &[format, rt] : view) {
+        const uint32_t expectedStandIn = gm20b::formatStandIn(format);
         gm20b::Texture t;
         ASSERT_TRUE(dev.createTexture(64, 16, format, t, false, true));
-        gm20b::CommandBuffer *cb = dev.begin();
-        ASSERT_NE(cb, nullptr);
-        const size_t first = kernel_model::model.jobs.size();
-        const char *why = nullptr;
-        gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 1, true, &why);
-        ASSERT_NE(s, nullptr) << why;
-        EXPECT_EQ(s->format, 125u) << "RGBA32Float";
-        const uint64_t standIn = s->va;
-        ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
-        uint32_t seq = 0;
-        ASSERT_TRUE(cb->commit(seq));
-        std::vector<Launch> launches;
-        std::vector<Method> methods;
-        decode(first, launches, methods);
-        const auto passes = targets(methods);
+        RoundTrip trip;
+        ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 1, true, true, trip));
+        EXPECT_EQ(trip.standIn.format, expectedStandIn) << format;
+        const auto passes = targets(trip.methods);
         ASSERT_EQ(passes.size(), 2u) << format;
-        EXPECT_EQ(passes[0].first, standIn) << "the load state's pass into the stand-in";
-        EXPECT_EQ(passes[0].second, 0xc0u) << "RGBA32Float's target";
+        EXPECT_EQ(passes[0].first, trip.standIn.va) << "the load state's pass into the stand-in";
+        EXPECT_EQ(passes[0].second, gm20b::formatInfo(expectedStandIn)->rt) << format;
         EXPECT_EQ(passes[1].first, t.va) << "the store state's pass into the texture's words";
         EXPECT_EQ(passes[1].second, rt) << format;
     }
@@ -284,23 +245,12 @@ TEST_F(DeviceFormatStandIn, AnSrgbExtendedRangeTargetRendersThroughAHalfStandInI
     EXPECT_FALSE(t.renderable || t.shadowTarget) << "no render target format of the GM20B's";
     EXPECT_EQ(gm20b::DeviceHarness::header(dev, t.tic)[0], gm20b::DeviceHarness::header(dev, words.tic)[0])
         << "its codes, read as R32Uint's are";
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    const size_t first = kernel_model::model.jobs.size();
-    const char *why = nullptr;
-    gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 0, true, &why);
-    ASSERT_NE(s, nullptr) << why;
-    EXPECT_EQ(s->format, 115u) << "RGBA16Float: Metal's tile holds the pass in halves";
-    const uint64_t standIn = s->va;
-    ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
-    uint32_t seq = 0;
-    ASSERT_TRUE(cb->commit(seq));
-    std::vector<Launch> launches;
-    std::vector<Method> methods;
-    decode(first, launches, methods);
-    const auto passes = targets(methods);
+    RoundTrip trip;
+    ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 0, true, true, trip));
+    EXPECT_EQ(trip.standIn.format, 115u) << "RGBA16Float: Metal's tile holds the pass in halves";
+    const auto passes = targets(trip.methods);
     ASSERT_EQ(passes.size(), 2u);
-    EXPECT_EQ(passes[0].first, standIn) << "the load state's pass into the stand-in";
+    EXPECT_EQ(passes[0].first, trip.standIn.va) << "the load state's pass into the stand-in";
     EXPECT_EQ(passes[0].second, gm20b::formatInfo(115)->rt) << "RGBA16Float's target";
     EXPECT_EQ(passes[1].first, t.va) << "the store state's pass into the codes";
     EXPECT_EQ(passes[1].second, gm20b::formatInfo(53)->rt) << "R32Uint's target";
@@ -315,23 +265,12 @@ TEST_F(DeviceFormatStandIn, AnSrgbExtendedRangeTargetWithAlphaRendersThroughAHal
     gm20b::Texture t;
     ASSERT_TRUE(dev.createTexture(64, 32, gm20b::kBgra10XrSrgb, t, true, true));
     EXPECT_FALSE(t.renderable || t.shadowTarget) << "no render target format of the GM20B's";
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    const size_t first = kernel_model::model.jobs.size();
-    const char *why = nullptr;
-    gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 0, true, &why);
-    ASSERT_NE(s, nullptr) << why;
-    EXPECT_EQ(s->format, 115u) << "RGBA16Float: Metal's tile holds the pass in halves";
-    const uint64_t standIn = s->va;
-    ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
-    uint32_t seq = 0;
-    ASSERT_TRUE(cb->commit(seq));
-    std::vector<Launch> launches;
-    std::vector<Method> methods;
-    decode(first, launches, methods);
-    const auto passes = targets(methods);
+    RoundTrip trip;
+    ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 0, true, true, trip));
+    EXPECT_EQ(trip.standIn.format, 115u) << "RGBA16Float: Metal's tile holds the pass in halves";
+    const auto passes = targets(trip.methods);
     ASSERT_EQ(passes.size(), 2u);
-    EXPECT_EQ(passes[0].first, standIn) << "the load state's pass into the stand-in";
+    EXPECT_EQ(passes[0].first, trip.standIn.va) << "the load state's pass into the stand-in";
     EXPECT_EQ(passes[1].first, t.va) << "the store state's pass into the fields";
     EXPECT_EQ(passes[1].second, gm20b::formatInfo(113)->rt) << "RGBA16Uint's target";
 }
@@ -344,23 +283,12 @@ TEST_F(DeviceFormatStandIn, AnSrgbTwoPlaneFormatOfADescriptorKeepsItsTexels)
     addState(gm20b::formatStoreState(gm20b::kRgb10A8XrSrgb), gm20b::formatStoreView(gm20b::kRgb10A8XrSrgb));
     gm20b::Texture t;
     ASSERT_TRUE(dev.createTexture(64, 32, gm20b::kRgb10A8XrSrgb, t, true, true));
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    const size_t first = kernel_model::model.jobs.size();
-    const char *why = nullptr;
-    gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 0, true, &why);
-    ASSERT_NE(s, nullptr) << why;
-    EXPECT_EQ(s->format, 115u);
-    const uint64_t standIn = s->va;
-    ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
-    uint32_t seq = 0;
-    ASSERT_TRUE(cb->commit(seq));
-    std::vector<Launch> launches;
-    std::vector<Method> methods;
-    decode(first, launches, methods);
-    const auto passes = targets(methods);
+    RoundTrip trip;
+    ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 0, true, true, trip));
+    EXPECT_EQ(trip.standIn.format, 115u);
+    const auto passes = targets(trip.methods);
     ASSERT_EQ(passes.size(), 2u);
-    EXPECT_EQ(passes[0].first, standIn) << "the load state's pass into the stand-in";
+    EXPECT_EQ(passes[0].first, trip.standIn.va) << "the load state's pass into the stand-in";
     EXPECT_EQ(passes[1].first, t.va) << "the store state's pass into its texels";
     EXPECT_EQ(passes[1].second, gm20b::formatInfo(103)->rt) << "RG32Uint's target";
 }
@@ -379,22 +307,11 @@ TEST_F(DeviceFormatStandIn, AnExtendedRangeTargetRendersThroughAHalfStandInIntoI
         addState(gm20b::formatStoreState(format), gm20b::formatStoreView(format));
         gm20b::Texture t;
         ASSERT_TRUE(dev.createTexture(64, 32, format, t, true, true));
-        gm20b::CommandBuffer *cb = dev.begin();
-        ASSERT_NE(cb, nullptr);
-        const size_t first = kernel_model::model.jobs.size();
-        const char *why = nullptr;
-        gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 0, true, &why);
-        ASSERT_NE(s, nullptr) << why;
-        const uint64_t standIn = s->va;
-        ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why, true)) << why;
-        uint32_t seq = 0;
-        ASSERT_TRUE(cb->commit(seq));
-        std::vector<Launch> launches;
-        std::vector<Method> methods;
-        decode(first, launches, methods);
-        const auto passes = targets(methods);
+        RoundTrip trip;
+        ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 0, true, true, trip, true));
+        const auto passes = targets(trip.methods);
         ASSERT_EQ(passes.size(), 2u);
-        EXPECT_EQ(passes[0].first, standIn) << "the load state's pass into the stand-in";
+        EXPECT_EQ(passes[0].first, trip.standIn.va) << "the load state's pass into the stand-in";
         EXPECT_EQ(passes[0].second, gm20b::formatInfo(115)->rt) << "RGBA16Float's target";
         EXPECT_EQ(passes[1].first, t.va) << "the store state's pass into the codes";
         EXPECT_EQ(passes[1].second, gm20b::formatInfo(gm20b::formatStoreView(format))->rt);
@@ -425,23 +342,13 @@ TEST_F(DeviceFormatStandIn, ATurnedTargetsStandInIsStoredAsThePlaneLies)
     gm20b::Texture t;
     ASSERT_TRUE(dev.createTexture(64, 32, gm20b::kBgr10XrSrgb, t, true, true));
     t.rotation = 1;
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    const size_t first = kernel_model::model.jobs.size();
-    const char *why = nullptr;
-    gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, whole(t), 1, 0, true, &why);
-    ASSERT_NE(s, nullptr) << why;
-    EXPECT_EQ(s->width, 64u) << "the plane's";
-    ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, whole(t), 1, *s, false, &why)) << why;
-    uint32_t seq = 0;
-    ASSERT_TRUE(cb->commit(seq));
-    std::vector<Launch> launches;
-    std::vector<Method> methods;
-    decode(first, launches, methods);
-    const auto passes = targets(methods);
+    RoundTrip trip;
+    ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(whole(t), 0, true, true, trip));
+    EXPECT_EQ(trip.standIn.width, 64u) << "the plane's";
+    const auto passes = targets(trip.methods);
     ASSERT_EQ(passes.size(), 2u);
     EXPECT_EQ(passes[1].first, t.va) << "the store state's pass into the codes";
-    for (const Method &m : methods)
+    for (const Method &m : trip.methods)
         if (m.method == NVB197_SET_VIEWPORT_COORDINATE_SWIZZLE(0))
             EXPECT_NE(m.value, gm20b::kSwizzleExchange) << "a store drawn turned";
 }
@@ -449,7 +356,7 @@ TEST_F(DeviceFormatStandIn, ATurnedTargetsStandInIsStoredAsThePlaneLies)
 TEST_F(DeviceFormatStandIn, ALevelOfAChainRendersThroughItsOwnStandIn)
 {
     for (uint32_t format : {gm20b::kA1Bgr5Unorm, gm20b::kAbgr4Unorm, gm20b::kRgb9e5Float}) {
-        addState(gm20b::formatLoadState(format), 125);
+        addState(gm20b::formatLoadState(format), gm20b::formatStandIn(format));
         addState(gm20b::formatStoreState(format), gm20b::formatStoreView(format));
     }
     for (uint32_t format : {gm20b::kR8UnormSrgb, gm20b::kA1Bgr5Unorm, gm20b::kAbgr4Unorm, gm20b::kRgb9e5Float}) {
@@ -463,25 +370,15 @@ TEST_F(DeviceFormatStandIn, ALevelOfAChainRendersThroughItsOwnStandIn)
         part.texture = &level;
         part.image = &t;
         part.level = 2;
-        gm20b::CommandBuffer *cb = dev.begin();
-        ASSERT_NE(cb, nullptr);
-        const size_t first = kernel_model::model.jobs.size();
-        const char *why = nullptr;
-        gm20b::Texture *s = gm20b::formatStandInFor(dev, *cb, part, 1, 0, true, &why);
-        ASSERT_NE(s, nullptr) << why;
-        EXPECT_EQ(s->width, 16u);
-        EXPECT_EQ(s->height, 8u);
-        ASSERT_TRUE(gm20b::storeFormatStandIn(dev, *cb, part, 1, *s, false, &why)) << why;
-        uint32_t seq = 0;
-        ASSERT_TRUE(cb->commit(seq));
-        std::vector<Launch> launches;
-        std::vector<Method> methods;
-        decode(first, launches, methods);
+        RoundTrip trip;
+        ASSERT_NO_FATAL_FAILURE(runStandInRoundTrip(part, 0, true, true, trip));
+        EXPECT_EQ(trip.standIn.width, 16u);
+        EXPECT_EQ(trip.standIn.height, 8u);
         if (format == gm20b::kR8UnormSrgb) {
-            ASSERT_EQ(launches.size(), 2u);
-            EXPECT_EQ(launches[1].to, level.va) << "the level's bytes";
+            ASSERT_EQ(trip.launches.size(), 2u);
+            EXPECT_EQ(trip.launches[1].to, level.va) << "the level's bytes";
         } else {
-            const auto passes = targets(methods);
+            const auto passes = targets(trip.methods);
             ASSERT_EQ(passes.size(), 2u);
             EXPECT_EQ(passes[1].first, level.va) << "the store state's pass into the level's words";
         }

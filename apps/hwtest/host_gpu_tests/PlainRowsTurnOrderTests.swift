@@ -44,26 +44,13 @@ final class PlainRowsTurnOrderTests: XCTestCase {
         static let driver = Order(tileW: 64, tileH: 32, columnMajor: true, rightLater: false, downLater: true)
     }
 
-    private func makeGPU() throws -> GPU {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "") + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        var source = ""
-        for file in ["HWTest.metal", "PlainRows.metal"] {
-            source += try String(contentsOfFile: directory + "/" + file, encoding: .utf8) + "\n"
-        }
-        let library = try device.makeLibrary(source: source, options: MTLCompileOptions())
-        return GPU(device: device, queue: queue, library: library)
-    }
-
     /// Frame texel of plane texel (x, y) under `turn` (PlainRows.metal plain_rows_texel's inverse)
     static func frame(_ s: PlainRows.Shape, _ x: Int, _ y: Int) -> (Int, Int) {
         s.turn == 1 ? (y, s.width - 1 - x) : (s.height - 1 - y, x)
     }
 
     func testQuarterTurnedPassesKeepRowsInOneOrder() async throws {
-        let gpu = try makeGPU()
+        let gpu = try HostFacts.makeGPU(shaders: ["HWTest.metal", "PlainRows.metal"])
         let runs = 8
         var fitsEverywhere = Set(Order.all.indices)
         for (width, height) in [(40, 16), (40, 24), (40, 40), (72, 40), (100, 48), (40, 64), (72, 72), (40, 100),

@@ -18,9 +18,16 @@ class IOWorkLoop;
 void switch_pd_alt_alert(IOService *pd, IOWorkLoop *loop, bool (*at_rest)(const void *pd), uint16_t alert,
                          uint16_t status1, bool port_session, bool dock_power, bool is_source);
 bool switch_pd_alt_partner_is_usb_host();
+void switch_pd_alt_set_usb_host_callback(void (*callback)(IOService *pd));
 // Shut Down or Restart, on the same loop: the step timer off, so nothing reaches COMMAND after SwitchPD has put the
 // controller back.
 void switch_pd_alt_leave();
+// Detach the engine's timers from SwitchPD's work loop during SwitchPD teardown.
+void switch_pd_alt_stop();
+// A wake that lit the panel (SwitchPD's dockWake): the dock's DP sleep/wake pair, now or at the first ALERT that finds
+// SwitchPD at rest. SC7 entry (switch_pd_alt_sleep) drops one still pending, so a dark wake never sends it; the next
+// lit wake asks again.
 void switch_pd_alt_resume();
+void switch_pd_alt_sleep();
 
 #endif

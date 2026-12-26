@@ -45,7 +45,8 @@ tgm_vm space;
 tgm_chan gpu;
 volatile uint32_t fence;
 unsigned maps, unmaps, execs, commits, aborts, tokenRefs, roomWaits, roomWaitsUnderQueueLock,
-	adoptions, binds, retirementPendingAtRoomWait;
+	adoptions, binds, retirementPendingAtRoomWait, lastCommittedUses, expectedCommitUses;
+uint32_t lastExecFlags;
 // A full ring's exec runs the retirement work on another thread, which finds queue.lock held.
 bool retireAtFullRing;
 // Each channel's tokens carry its id; a replaced channel keeps answering for them.
@@ -245,6 +246,10 @@ extern "C" int switch_gpu_vm_map(tgm_vm *vm, uint64_t va, uint64_t bytes, tgm_me
 	return switch_gpu_vm_map_volatile(vm, va, bytes, mem, offset, kind, readOnly, 0, out);
 }
 
+extern "C" void switch_gpu_mapping_mark_l2_flushed(switch_gpu_mapping *)
+{
+}
+
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **p)
 {
 	if (!*p)
@@ -307,9 +312,12 @@ extern "C" int switch_gpu_chan_exec_visibility(tgm_chan *, const tgm_push *push,
 					       const tgm_prof *, uint32_t flags)
 {
 	EXPECT_TRUE(entered);
-	EXPECT_TRUE(locked);
-	EXPECT_GT(binds, 0u);
-	EXPECT_TRUE(flags & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY);
+	lastExecFlags = flags;
+	if (count) {
+		EXPECT_TRUE(locked);
+		EXPECT_GT(binds, 0u);
+		EXPECT_TRUE(flags & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY);
+	}
 	execDeps.assign(deps, deps + depCount);
 	++execs;
 	if (nextError) {
@@ -481,7 +489,8 @@ extern "C" int switch_gpu_backing_promise_dependencies(switch_gpu_backing_transa
 extern "C" void switch_gpu_backing_commit(switch_gpu_backing_transaction *p)
 {
 	EXPECT_TRUE(locked);
-	EXPECT_EQ(p->count, 2u);
+	EXPECT_EQ(p->count, expectedCommitUses);
+	lastCommittedUses = p->count;
 	++commits;
 	locked = false;
 	*p = {};
@@ -532,24 +541,26 @@ void SwitchGpuEventChannel::reset()
 int SwitchGpuEventJob::prepareKernel(const switch_gpu_event_submission *p)
 {
 	clear();
+	dirty_ = true;
+	kernelPrepared_ = true;
 	borrowedSignals_ = p ? p->signals : nullptr;
 	signalCount_ = p ? p->signal_count : 0;
 	return 0;
 }
 
-int SwitchGpuEventJob::sequence(SwitchGpuEventChannel &)
+int SwitchGpuEventJob::sequenceSlow(SwitchGpuEventChannel &)
 {
 	EXPECT_FALSE(locked);
 	++adoptions;
 	return 0;
 }
 
-int SwitchGpuEventJob::append(switch_gpu_backing_token *, uint32_t, uint32_t *) const
+int SwitchGpuEventJob::appendSlow(switch_gpu_backing_token *, uint32_t, uint32_t *) const
 {
 	return 0;
 }
 
-int SwitchGpuEventJob::captureDependencies(switch_gpu_backing_token *deps, uint32_t count)
+int SwitchGpuEventJob::captureDependenciesSlow(switch_gpu_backing_token *deps, uint32_t count)
 {
 	capturedDeps.assign(deps, deps + count);
 	return capture && !covered ? 1 : 0;
@@ -562,14 +573,14 @@ int SwitchGpuEventJob::inheritDependencies()
 	return 0;
 }
 
-int SwitchGpuEventJob::bind(const switch_gpu_backing_token *)
+int SwitchGpuEventJob::bindSlow(const switch_gpu_backing_token *)
 {
 	EXPECT_TRUE(locked);
 	++binds;
 	return 0;
 }
 
-void SwitchGpuEventJob::commit()
+void SwitchGpuEventJob::commitSlow()
 {
 	for (uint32_t i = 0; i < signalCount_; ++i)
 		borrowedSignals_[i] = nullptr;
@@ -579,10 +590,13 @@ void SwitchGpuEventChannel::destroy()
 {
 }
 
-void SwitchGpuEventJob::clear()
+void SwitchGpuEventJob::clearSlow()
 {
 	borrowedSignals_ = nullptr;
 	signalCount_ = 0;
+	kernelPrepared_ = false;
+	dirty_ = false;
+	channel_ = nullptr;
 }
 
 namespace
@@ -597,7 +611,8 @@ protected:
 	{
 		maps = unmaps = execs = commits = aborts = tokenRefs = roomWaits =
 			roomWaitsUnderQueueLock = adoptions = binds = leaseCount = channelsMade =
-				resets = retirementPendingAtRoomWait = 0;
+				resets = retirementPendingAtRoomWait = lastCommittedUses = 0;
+		expectedCommitUses = 2;
 		retireAtFullRing = false;
 		replaced.clear();
 		nextError = guardError = promiseError = 0;
@@ -639,12 +654,14 @@ protected:
 		new (&queue) Copier{};
 	}
 
-	std::pair<IOMemoryDescriptor *, switch_gpu_backing *> allocation(uint32_t prefix = 0)
+	std::pair<IOMemoryDescriptor *, switch_gpu_backing *> allocation(uint32_t prefix = 0,
+									 uint32_t pageCount = 4)
 	{
 		auto b = std::make_unique<switch_gpu_backing>();
 		b->id = owners.size() + 1;
-		for (unsigned i = 0; i < 4; i++)
-			b->pages.push_back((b->id << 28) + i * 4096);
+		b->bytes.assign(size_t(pageCount) * 4096, 0);
+		for (uint32_t i = 0; i < pageCount; i++)
+			b->pages.push_back((b->id << 28) + uint64_t(i) * 4096);
 		auto d = std::make_unique<IOMemoryDescriptor>();
 		for (uint32_t i = 0; i < prefix; i++)
 			d->pages.push_back(0x90000000 + i * 4096);
@@ -1049,5 +1066,223 @@ TEST_F(CheckedCopy, WriterPromiseErrorAbortsWithoutBindingOrExecuting)
 	EXPECT_EQ(binds, 0u);
 	EXPECT_EQ(execs, 0u);
 	EXPECT_EQ(aborts, 1u);
+	EXPECT_EQ(tokenRefs, 0u);
+}
+
+TEST_F(CheckedCopy, QueuedFlushesCoalesceWhenBusyAndPropagateTlbInvalAll)
+{
+	auto a = allocation(), b = allocation();
+	for (uint32_t i = 0; i < Jobs; ++i)
+		ASSERT_EQ(copy(a, b), 0);
+	EXPECT_EQ(execs, Jobs);
+
+	unsigned doneCount = 0;
+	auto onDone = [](void *arg, int status) {
+		EXPECT_EQ(status, 0);
+		++*static_cast<unsigned *>(arg);
+	};
+	EXPECT_EQ(switch_gpu_copy_l2_flush_queued(onDone, &doneCount, 0), 0);
+	EXPECT_EQ(switch_gpu_copy_l2_flush_queued(onDone, &doneCount, 1), 0);
+	EXPECT_EQ(execs, Jobs) << "all slots busy: queued without submitting";
+	EXPECT_EQ(doneCount, 0u);
+
+	finish();
+	EXPECT_EQ(execs, Jobs + 1u) << "both queued flushes coalesced into one GPU flush";
+	EXPECT_TRUE(lastExecFlags & SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE);
+	EXPECT_TRUE(lastExecFlags & SWITCH_GPU_SUBMIT_TLB_INVAL_ALL);
+	EXPECT_EQ(doneCount, 0u);
+
+	finish();
+	EXPECT_EQ(doneCount, 2u);
+}
+
+TEST_F(CheckedCopy, TiledToTiledCopyEmulatesBetweenDistinctBlockLinearLayouts)
+{
+	emulate = true;
+	tgm_layout srcLayout = {}, dstLayout = {};
+	ASSERT_TRUE(tgm_layout_tiled(32, 24, 4, &srcLayout));
+	dstLayout = srcLayout;
+	dstLayout.y_log2 = 1;
+	dstLayout.row_bytes = srcLayout.row_bytes + 64;
+	dstLayout.rows = 32;
+	dstLayout.align = 4096;
+	dstLayout.bytes = (uint64_t(dstLayout.row_bytes) * dstLayout.rows + dstLayout.align - 1) /
+			  dstLayout.align * dstLayout.align;
+
+	auto a = allocation(0, uint32_t((srcLayout.bytes + 4095) / 4096));
+	auto b = allocation(0, uint32_t((dstLayout.bytes + 4095) / 4096));
+	a.second->layout.plane_count = 1;
+	a.second->layout.planes[0] = {0,
+				      srcLayout.bytes,
+				      srcLayout.width,
+				      srcLayout.height,
+				      srcLayout.row_bytes,
+				      srcLayout.bpp,
+				      SWITCH_GPU_BACKING_BLOCK_LINEAR,
+				      srcLayout.y_log2};
+	b.second->layout.plane_count = 1;
+	b.second->layout.planes[0] = {0,
+				      dstLayout.bytes,
+				      dstLayout.width,
+				      dstLayout.height,
+				      dstLayout.row_bytes,
+				      dstLayout.bpp,
+				      SWITCH_GPU_BACKING_BLOCK_LINEAR,
+				      dstLayout.y_log2};
+
+	std::vector<uint8_t> rows(size_t(srcLayout.width) * srcLayout.height * srcLayout.bpp);
+	for (size_t i = 0; i < rows.size(); ++i)
+		rows[i] = uint8_t(i * 37 + 13);
+	tgm_layout_write(&srcLayout, a.second->bytes.data(), 0, 0, srcLayout.width,
+			 srcLayout.height, rows.data(), srcLayout.width * srcLayout.bpp);
+
+	const tegra_gm20b_ce_plane src = {a.first, 0, 0}, dst = {b.first, 0, 0};
+	const tegra_gm20b_ce_done done = {TEGRA_GM20B_CE_NO_SYNCPT, callback, this};
+	ASSERT_EQ(tegra_gm20b_ce_copy_plane_checked(&src, &dst, srcLayout.width * srcLayout.bpp,
+						    srcLayout.height, nullptr, &done, a.second, 0,
+						    b.second, 0, nullptr, nullptr),
+		  0);
+	finish();
+	EXPECT_EQ(calls, 1u);
+	EXPECT_EQ(callbackStatus, 0);
+
+	std::vector<uint8_t> gotRows(rows.size(), 0);
+	tgm_layout_read(&dstLayout, b.second->bytes.data(), 0, 0, dstLayout.width, dstLayout.height,
+			gotRows.data(), dstLayout.width * dstLayout.bpp);
+	EXPECT_EQ(gotRows, rows);
+
+	b.second->layout.planes[0].width = srcLayout.width * 2;
+	b.second->layout.planes[0].bytes_per_element = 2;
+	EXPECT_EQ(tegra_gm20b_ce_copy_plane_checked(&src, &dst, srcLayout.width * srcLayout.bpp,
+						    srcLayout.height, nullptr, &done, a.second, 0,
+						    b.second, 0, nullptr, nullptr),
+		  -22);
+	EXPECT_EQ(execs, 1u);
+}
+
+TEST_F(CheckedCopy, FillPlaneEmulatesLargeMultiLineAndStridedPitchFills)
+{
+	emulate = true;
+	expectedCommitUses = 1;
+
+	constexpr uint32_t kPages = 72;
+	constexpr uint32_t kTotalBytes = kPages * 4096;
+	auto buf = allocation(0, kPages);
+	std::fill(buf.second->bytes.begin(), buf.second->bytes.end(), 0x55);
+
+	const tegra_gm20b_ce_plane dst = {buf.first, 0, kTotalBytes};
+	const tegra_gm20b_ce_wait wait = {19, 42, 0, 0};
+	const tegra_gm20b_ce_done done = {20, callback, this};
+	const uint32_t pattern = 0xa1b2c3d4u;
+	ASSERT_EQ(tegra_gm20b_ce_fill_plane_checked(&dst, kTotalBytes, 1, pattern, 0, &wait, &done,
+						    buf.second, 0, nullptr, nullptr),
+		  0);
+	EXPECT_EQ(lastCommittedUses, 1u);
+	EXPECT_EQ(calls, 0u) << "async DMA fill must not spin-wait for completion";
+	finish();
+	EXPECT_EQ(calls, 1u);
+	EXPECT_EQ(callbackStatus, 0);
+	ASSERT_EQ(syncpts.size(), 1u + TGM_SYNCPT_INCRS);
+	EXPECT_FALSE(syncpts.front().incr);
+	EXPECT_EQ(syncpts.front().id, 19u);
+	EXPECT_TRUE(syncpts.back().incr);
+	EXPECT_EQ(syncpts.back().id, 20u);
+	for (uint32_t i = 0; i < kTotalBytes; ++i)
+		ASSERT_EQ(buf.second->bytes[i], uint8_t(pattern >> (8 * (i & 3)))) << i;
+
+	auto rect = allocation(0, 4);
+	std::fill(rect.second->bytes.begin(), rect.second->bytes.end(), 0xee);
+	const tegra_gm20b_ce_plane rectDst = {rect.first, 0, 256};
+	ASSERT_EQ(tegra_gm20b_ce_fill_plane_checked(&rectDst, 96, 8, 0x3cu, 1, nullptr, &done,
+						    rect.second, 0, nullptr, nullptr),
+		  0);
+	finish();
+	EXPECT_EQ(calls, 2u);
+	for (uint32_t y = 0; y < 8; ++y)
+		for (uint32_t x = 0; x < 256; ++x)
+			ASSERT_EQ(rect.second->bytes[y * 256 + x], x < 96 ? 0x3c : 0xee);
+}
+
+TEST_F(CheckedCopy, FillPlaneEmulatesBlockLinearTiledFill)
+{
+	emulate = true;
+	expectedCommitUses = 1;
+	tgm_layout tiled = {};
+	ASSERT_TRUE(tgm_layout_tiled(32, 24, 4, &tiled));
+	auto surf = allocation(0, uint32_t(tiled.bytes / 4096));
+	std::fill(surf.second->bytes.begin(), surf.second->bytes.end(), 0x77);
+	surf.second->layout.plane_count = 1;
+	surf.second->layout.planes[0] = {0,
+					 tiled.bytes,
+					 tiled.width,
+					 tiled.height,
+					 tiled.row_bytes,
+					 tiled.bpp,
+					 SWITCH_GPU_BACKING_BLOCK_LINEAR,
+					 tiled.y_log2};
+
+	const tegra_gm20b_ce_plane dst = {surf.first, 0, 0};
+	const tegra_gm20b_ce_done done = {TEGRA_GM20B_CE_NO_SYNCPT, callback, this};
+	const uint32_t value = 0x10203040u;
+	ASSERT_EQ(tegra_gm20b_ce_fill_plane_checked(&dst, tiled.width * tiled.bpp, tiled.height,
+						    value, 0, nullptr, &done, surf.second, 0,
+						    nullptr, nullptr),
+		  0);
+	finish();
+	EXPECT_EQ(calls, 1u);
+	EXPECT_EQ(callbackStatus, 0);
+
+	std::vector<uint8_t> rows(size_t(tiled.width) * tiled.height * tiled.bpp, 0);
+	tgm_layout_read(&tiled, surf.second->bytes.data(), 0, 0, tiled.width, tiled.height,
+			rows.data(), tiled.width * tiled.bpp);
+	for (size_t i = 0; i < rows.size(); ++i)
+		ASSERT_EQ(rows[i], uint8_t(value >> (8 * (i & 3)))) << i;
+}
+
+TEST_F(CheckedCopy, FillPlaneRefusesInvalidAlignmentPredicationAndLayout)
+{
+	expectedCommitUses = 1;
+	auto buf = allocation();
+	const tegra_gm20b_ce_plane dst = {buf.first, 0, 256};
+	const tegra_gm20b_ce_plane badOff = {buf.first, 8, 256};
+	const tegra_gm20b_ce_plane badPitch = {buf.first, 0, 64};
+	const tegra_gm20b_ce_wait pred = {7, 3, 1, 0};
+	const tegra_gm20b_ce_done done = {TEGRA_GM20B_CE_NO_SYNCPT, callback, this};
+
+	EXPECT_EQ(tegra_gm20b_ce_fill_plane_checked(&dst, 256, 4, 0, 0, &pred, &done, buf.second, 0,
+						    nullptr, nullptr),
+		  -22);
+	EXPECT_EQ(tegra_gm20b_ce_fill_plane_checked(&badOff, 256, 4, 0, 0, nullptr, &done,
+						    buf.second, 0, nullptr, nullptr),
+		  -22);
+	EXPECT_EQ(tegra_gm20b_ce_fill_plane_checked(&badPitch, 128, 4, 0, 0, nullptr, &done,
+						    buf.second, 0, nullptr, nullptr),
+		  -22);
+	EXPECT_EQ(tegra_gm20b_ce_fill_plane_checked(&dst, 102, 4, 0x12345678u, 0, nullptr, &done,
+						    buf.second, 0, nullptr, nullptr),
+		  -22);
+	EXPECT_EQ(tegra_gm20b_ce_fill_plane_checked(&dst, 0, 4, 0, 1, nullptr, &done, buf.second, 0,
+						    nullptr, nullptr),
+		  -22);
+
+	tgm_layout bpp1 = {};
+	ASSERT_TRUE(tgm_layout_tiled(64, 16, 1, &bpp1));
+	auto tiled = allocation(0, uint32_t(bpp1.bytes / 4096));
+	tiled.second->layout.plane_count = 1;
+	tiled.second->layout.planes[0] = {0,
+					  bpp1.bytes,
+					  bpp1.width,
+					  bpp1.height,
+					  bpp1.row_bytes,
+					  bpp1.bpp,
+					  SWITCH_GPU_BACKING_BLOCK_LINEAR,
+					  bpp1.y_log2};
+	const tegra_gm20b_ce_plane tiledDst = {tiled.first, 0, 0};
+	EXPECT_EQ(tegra_gm20b_ce_fill_plane_checked(&tiledDst, bpp1.width, bpp1.height, 0x12345678u,
+						    0, nullptr, &done, tiled.second, 0, nullptr,
+						    nullptr),
+		  -22);
+	EXPECT_EQ(execs, 0u);
+	EXPECT_EQ(calls, 0u);
 	EXPECT_EQ(tokenRefs, 0u);
 }

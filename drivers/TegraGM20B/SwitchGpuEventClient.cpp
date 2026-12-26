@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
 #include "SwitchGpuEventClient.h"
+#include "SwitchGpuClientWatch.h"
 #include "SwitchGpuEventWord.h"
 
 struct SwitchGpuEventClient::Watch {
@@ -124,14 +125,7 @@ int SwitchGpuEventClient::probe(uint64_t handle, uint64_t value, bool terminal)
 
 bool SwitchGpuEventClient::unlink(Watch *watch)
 {
-	Watch **entry = &watches_;
-	while (*entry && *entry != watch)
-		entry = &(*entry)->next;
-	if (!*entry)
-		return false;
-	*entry = watch->next;
-	--count_;
-	return true;
+	return switchGpuWatchUnlink(watches_, count_, watch);
 }
 
 void SwitchGpuEventClient::drop(Watch *watch)
@@ -144,22 +138,9 @@ void SwitchGpuEventClient::completed(void *context, uint64_t cookie, int result)
 {
 	auto *watch = static_cast<Watch *>(context);
 	auto *owner = watch->owner;
-	switch_gpu_event_watch *native = nullptr;
-	IOLockLock(owner->lock_);
-	watch->finished = true;
-	const bool removed = !watch->registering && owner->unlink(watch);
-	if (!watch->registering) {
-		native = watch->watch;
-		watch->watch = nullptr;
-	}
-	IOLockUnlock(owner->lock_);
-	switch_gpu_event_observe_cancel(&native);
-	if (removed)
-		drop(watch);
-	const auto callback = watch->callback;
-	void *argument = watch->context;
-	drop(watch);
-	callback(argument, cookie, result);
+	switchGpuWatchComplete<Watch, switch_gpu_event_watch>(
+		owner->lock_, owner->watches_, owner->count_, watch, cookie, result,
+		switch_gpu_event_observe_cancel, drop);
 }
 
 int SwitchGpuEventClient::observe(uint64_t handle, uint64_t value, uint64_t cookie,
@@ -198,42 +179,19 @@ int SwitchGpuEventClient::observe(uint64_t handle, uint64_t value, uint64_t cook
 			  : switch_gpu_event_observe(event, value, cookie, completed, watch,
 						     &native);
 	switch_gpu_event_release(&event);
-	IOLockLock(lock_);
-	watch->registering = false;
-	const bool remove = result || watch->finished || watch->cancelled;
-	const bool removed = remove && unlink(watch);
-	if (!remove) {
-		watch->watch = native;
-		native = nullptr;
-	}
-	IOLockUnlock(lock_);
-	switch_gpu_event_observe_cancel(&native);
-	if (removed)
-		drop(watch);
-	if (result)
-		drop(watch);
-	drop(watch);
+	switchGpuWatchFinishRegister(lock_, watches_, count_, watch, native, result,
+				     switch_gpu_event_observe_cancel, drop);
 	return result;
 }
 
 int SwitchGpuEventClient::cancel(uint64_t handle, uint64_t cookie)
 {
-	IOLockLock(lock_);
-	Watch *watch = watches_;
-	while (watch && (watch->handle != handle || watch->cookie != cookie))
-		watch = watch->next;
-	switch_gpu_event_watch *native = nullptr;
-	if (watch) {
-		unlink(watch);
-		watch->cancelled = true;
-		native = watch->watch;
-		watch->watch = nullptr;
-	}
-	IOLockUnlock(lock_);
-	switch_gpu_event_observe_cancel(&native);
-	if (watch)
-		drop(watch);
-	return 0;
+	return switchGpuWatchCancel<Watch, switch_gpu_event_watch>(
+		lock_, watches_, count_,
+		[handle, cookie](const Watch *w) {
+			return w->handle == handle && w->cookie == cookie;
+		},
+		switch_gpu_event_observe_cancel, drop);
 }
 
 bool SwitchGpuEventClient::compositor(int pid, bool on)

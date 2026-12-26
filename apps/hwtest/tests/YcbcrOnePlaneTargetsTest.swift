@@ -20,28 +20,18 @@ struct YcbcrOnePlaneTargetsTest: HWTest {
     var timeout: TimeInterval { 45 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for c in YcbcrOnePlaneTargets.cases {
-            do {
-                let r = try await YcbcrOnePlaneTargets.observe(gpu, c)
-                metrics.set(c.key + "_status", r.status)
-                metrics.set(c.key + "_bytes_off", r.bytesOff)
-                let label = r.status == 1 ? "\(c.key): failed \(r.path)" : "\(c.key): status \(r.status), first off \(r.first)"
-                checks.append((label, r.status == 0 && r.bytesOff == 0))
-            } catch {
-                checks.append(("\(c.key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for c in YcbcrOnePlaneTargets.cases {
+                do {
+                    let r = try await YcbcrOnePlaneTargets.observe(gpu, c)
+                    metrics.set(c.key + "_status", r.status)
+                    metrics.set(c.key + "_bytes_off", r.bytesOff)
+                    let label = r.status == 1 ? "\(c.key): failed \(r.path)" : "\(c.key): status \(r.status), first off \(r.first)"
+                    checks.append((label, r.status == 0 && r.bytesOff == 0))
+                } catch {
+                    checks.append(("\(c.key): \(GPU.describe(error))", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

@@ -145,4 +145,27 @@ TEST(SwitchWLANScan, ElementsBoundedByTheNetworksOwn)
     EXPECT_EQ(at<uint16_t>(r, kElementsLength), sizeof b.ie);
 }
 
+TEST(SwitchWLANScan, LargeWifi6BeaconPreservesTrailingRsnxe)
+{
+    swlan_bss b = network(5180);
+    while (b.ie_len < 440) {
+        ASSERT_LE(static_cast<size_t>(b.ie_len) + 66, sizeof b.ie);
+        b.ie[b.ie_len++] = 221;
+        b.ie[b.ie_len++] = 64;
+        memset(b.ie + b.ie_len, 0x22, 64);
+        b.ie_len += 64;
+    }
+    const size_t rsnxeAt = b.ie_len;
+    b.ie[b.ie_len++] = 244;
+    b.ie[b.ie_len++] = 1;
+    b.ie[b.ie_len++] = 0x20;
+
+    const std::vector<uint8_t> r = framework_reads(b, 1000000);
+    EXPECT_EQ(at<uint16_t>(r, kElementsLength), b.ie_len);
+    EXPECT_GT(b.ie_len, 440u);
+    EXPECT_EQ(r[kElements + rsnxeAt], 244u);
+    EXPECT_EQ(r[kElements + rsnxeAt + 1], 1u);
+    EXPECT_EQ(r[kElements + rsnxeAt + 2], 0x20u);
+}
+
 }  // namespace

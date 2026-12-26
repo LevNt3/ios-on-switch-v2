@@ -98,6 +98,9 @@ void *a64x_shared_cache_pager(void *file_object, uint64_t file_offset, uint64_t 
 
 /* Undefined-instruction fallback (EL0): emulate what the static rewriter left; true if handled. */
 int a64x_emulate_user(struct arm_saved_state *state, uint32_t instr);
+bool a64x_jit_patch_stub(user_addr_t pc, uint32_t instr);
+struct vnode *a64x_aot_lookup_vnode(const uint8_t orig_cdhash[20], uint64_t expected_text_size);
+void a64x_aot_note_miss(struct vnode *vp, off_t slice_off);
 
 /* a64x_traps.c: a trap a64x_emulate_user handled (an instruction of class `cls` emulated, or a JIT word patched), and
  * the report's window of them (<switch/a64x_traps.h>). Debug kernels only. */

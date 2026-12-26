@@ -4,7 +4,9 @@
 // (a pause before a lift, and the lift itself).
 #pragma once
 #include <IOKit/IOLib.h>
+#if DEVELOPMENT || DEBUG
 #include <os/log.h>
+#endif
 #include <stdint.h>
 
 struct SwitchTouchTrace {
@@ -45,6 +47,7 @@ struct SwitchTouchTrace {
     // Report-frame pixels from the first point; z as SwitchTouch.cpp strength(); `reported` where it lifted.
     void log(unsigned contact, int x, int y, unsigned ms, int reportedDx, int reportedDy) const
     {
+#if DEVELOPMENT || DEBUG
         const unsigned skipped = count > kHead + kTail ? count - kHead - kTail : 0;
         const unsigned lines = (count - skipped + kPerLine - 1) / kPerLine;
         unsigned i = 0;
@@ -66,5 +69,13 @@ struct SwitchTouchTrace {
                    "%u/%u%s",
                    contact, x, y, ms, count, skipped, reportedDx, reportedDy, line, lines, text);
         }
+#else
+        (void)contact;
+        (void)x;
+        (void)y;
+        (void)ms;
+        (void)reportedDx;
+        (void)reportedDy;
+#endif
     }
 };

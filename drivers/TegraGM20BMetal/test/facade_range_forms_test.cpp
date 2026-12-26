@@ -22,11 +22,6 @@ NSDictionary *pipelined(id<MTLCommandBuffer> cb)
     return ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
 }
 
-std::string path(id<MTLCommandBuffer> cb)
-{
-    return [[(id)cb performSelector:@selector(switchMetalPath)] UTF8String];
-}
-
 NSError *failure(id<MTLCommandBuffer> cb)
 {
     std::lock_guard<gm20b::UnfairMutex> l(((SwitchMetalCommandBuffer *)cb)->_lock);
@@ -245,6 +240,99 @@ TEST(GM20BFacadeRangeForms, ExtendedRangeSamplesAndTheEncodeAhead)
             EXPECT_EQ(([p[@"veto"] intValue] | [p[@"stopped"] intValue]) & int(VetoShadows), 0) << format;
         }
     }
+}
+
+// Binding a two-plane RGB10A8_2P_XR10 IOSurface texture (which carries a fallback standIn but samples directly through
+// its plane headers) must not set _standIns or fire VetoShadows.
+TEST(GM20BFacadeRangeForms, TwoPlaneXrDirectSampleNeverTriggersVetoShadowsOrStandIns)
+{
+    ASSERT_TRUE(opened().device != nil);
+    NSDictionary *words = @{
+        (id)kIOSurfacePlaneWidth : @32,
+        (id)kIOSurfacePlaneHeight : @8,
+        (id)kIOSurfacePlaneBytesPerElement : @4,
+        (id)kIOSurfacePlaneBytesPerRow : @128,
+        (id)kIOSurfacePlaneOffset : @0,
+        (id)kIOSurfacePlaneSize : @1024
+    };
+    NSDictionary *alphas = @{
+        (id)kIOSurfacePlaneWidth : @32,
+        (id)kIOSurfacePlaneHeight : @8,
+        (id)kIOSurfacePlaneBytesPerElement : @1,
+        (id)kIOSurfacePlaneBytesPerRow : @32,
+        (id)kIOSurfacePlaneOffset : @1024,
+        (id)kIOSurfacePlaneSize : @256
+    };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+        (id)kIOSurfaceWidth : @32,
+        (id)kIOSurfaceHeight : @8,
+        (id)kIOSurfacePixelFormat : @(uint32_t('b3a8')),
+        (id)kIOSurfaceAllocSize : @16384,
+        (id)kIOSurfacePlaneInfo : @[ words, alphas ]
+    });
+    ASSERT_NE(surface, nullptr);
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(550) width:32 height:8 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> xrTex = [opened().device newTextureWithDescriptor:td iosurface:surface plane:0];
+    CFRelease(surface);
+    ASSERT_NE(xrTex, nil);
+    SwitchMetalTexture *rawXr = (SwitchMetalTexture *)xrTex;
+    if (!rawXr->_raw.xrPlanes) {
+        printf("two-plane xrPlanes unavailable in this harness pack; skipping\n");
+        return;
+    }
+
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    const scale_frames::Shape shape{15, 90, 4};
+    const auto into = scale_frames::targets(opened().device, shape);
+    id<MTLCommandBuffer> cb = paced(queue, into, shape, 9, ^(id<MTLCommandBuffer> c, id<MTLTexture> t) {
+        onePass(c, t, ^(id<MTLRenderCommandEncoder> e) {
+            [e setFragmentTexture:xrTex atIndex:0];
+        });
+    });
+    SwitchMetalCommandBuffer *rawCb = (SwitchMetalCommandBuffer *)cb;
+    EXPECT_FALSE(rawCb->_standIns);
+    EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
+    [cb commit];
+    [cb waitUntilCompleted];
+    ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    NSDictionary *p = pipelined(cb);
+    ASSERT_NE(p, nil);
+    EXPECT_EQ(([p[@"veto"] intValue] | [p[@"stopped"] intValue]) & int(VetoShadows), 0) << [[p description] UTF8String];
+    EXPECT_GE([p[@"pipelined"] intValue], 10) << [[p description] UTF8String];
+}
+
+// One pass binding a shadowed buffer texture must not poison pass fusion on unrelated passes in the same CB.
+TEST(GM20BFacadeRangeForms, ShadowedPassDoesNotPoisonFusionOnUnrelatedPasses)
+{
+    ASSERT_TRUE(opened().device != nil);
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    id<MTLBuffer> rows = [opened().device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                  width:12
+                                                                                 height:8
+                                                                              mipmapped:NO];
+    sd.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> shadowed = [rows newTextureWithDescriptor:sd offset:48 bytesPerRow:48];
+    ASSERT_TRUE(shadowed != nil && ((SwitchMetalTexture *)shadowed)->_raw.sampled != nullptr);
+
+    const scale_frames::Shape shape{4, 32, 2};
+    const auto into = scale_frames::targets(opened().device, shape);
+    const long long fusedBefore = [harness::counters(opened().device)[@"fused_passes"] longLongValue];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    onePass(cb, into[0], ^(id<MTLRenderCommandEncoder> e) {
+        [e setFragmentTexture:shadowed atIndex:0];
+    });
+    // Two consecutive unrelated passes over into[1]: must still fuse even though cb->_sampledShadows is true.
+    onePass(cb, into[1], nil);
+    onePass(cb, into[1], nil);
+    [cb commit];
+    [cb waitUntilCompleted];
+    ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    const long long fusedAfter = [harness::counters(opened().device)[@"fused_passes"] longLongValue];
+    EXPECT_GE(fusedAfter - fusedBefore, 1) << "shadowed pass poisoned unrelated pass fusion";
 }
 
 }  // namespace

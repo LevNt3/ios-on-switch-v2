@@ -19,7 +19,6 @@ namespace {
 
 using namespace harness;
 
-constexpr uint32_t kCompute = 1, kSendPcasA = 0x02b4;  // NVB1C0_SEND_PCAS_A
 // QMDV01_07's CTA_RASTER_WIDTH, then CTA_RASTER_HEIGHT and CTA_RASTER_DEPTH (clb1c0qmd.h, bits 384-447)
 constexpr uint32_t kRasterWidth = 12, kRasterHeightDepth = 13;
 // Threadgroups down that the QMD's 16-bit height takes in nine launches (dispatch_bands.h qmdSlice): more than a
@@ -48,26 +47,6 @@ gm20b::PackKernel tablesRecord(uint32_t maxThreads)
     return k;
 }
 
-// The compute launches in the words of every job submitted from `first` on
-uint32_t launches(size_t first)
-{
-    uint32_t n = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, sub = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4)
-                continue;
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i) {
-                const uint32_t m = op == 1 ? method + 4 * k : op == 5 ? method + (k ? 4 : 0) : method;
-                n += sub == kCompute && m == kSendPcasA;
-            }
-        }
-    }
-    return n;
-}
-
 struct Ran {
     MTLCommandBufferStatus status;
     std::string path;
@@ -82,7 +61,7 @@ Ran ranCommands(const std::function<void(id<MTLCommandBuffer>)> &record)
     [cb commit];
     [cb waitUntilCompleted];
     NSString *path = [(id)cb valueForKey:@"switchMetalPath"];
-    return {cb.status, path.UTF8String ?: "", launches(jobs)};
+    return {cb.status, path.UTF8String ?: "", computeLaunches(jobs)};
 }
 
 // An execute of `range` of `icb` under gState
@@ -127,7 +106,7 @@ class FacadeIcbCompute : public ::testing::Test {
 protected:
     static void SetUpTestSuite()
     {
-        const uint32_t maxThreads = uint32_t([MTLComputePipelineDescriptor new].maxTotalThreadsPerThreadgroup);
+        const uint32_t maxThreads = defaultMaxThreads();
         std::vector<gm20b::PackKernel> kernels;
         std::vector<gm20b::PackComputeFacts> facts;
         for (uint32_t i = 0; i < kKernels; i++) {
@@ -137,26 +116,7 @@ protected:
         kernels.push_back(tablesRecord(maxThreads));
         gDevice = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), kernels, facts));
         ASSERT_TRUE(gDevice != nil);
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-        d.computeFunction = [library newFunctionWithName:@(kernelName(0).c_str())];
-        gState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gState != nil) << (error.description.UTF8String ?: "");
-        // the kernels' program placed while there is memory, so a placement inside a refusal adds only its tables
-        const Ran placed = ranCommands([](id<MTLCommandBuffer> cb) {
-            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-            [e setComputePipelineState:gState];
-            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-            [e endEncoding];
-        });
-        ASSERT_EQ(placed.status, MTLCommandBufferStatusCompleted);
+        openKernelStates(gDevice, &gState, 1, true);
     }
 };
 

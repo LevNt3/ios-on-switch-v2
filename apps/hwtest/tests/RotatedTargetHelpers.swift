@@ -41,13 +41,7 @@ public struct RotatedStates {
         pair = try gpu.render(vertex: "rotated_vertex", fragment: "rotated_pair_fragment", format: .bgra8Unorm) {
             $0.colorAttachments[1].pixelFormat = .bgra8Unorm
         }
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .lessEqual
-        d.isDepthWriteEnabled = true
-        guard let state = gpu.device.makeDepthStencilState(descriptor: d) else {
-            throw TestFailure("makeDepthStencilState returned nil")
-        }
-        lessEqual = state
+        lessEqual = try gpu.depthStencil(.lessEqual, write: true)
     }
 }
 
@@ -108,16 +102,8 @@ public struct RotatedCells {
         let w = width, h = height
         let pw = quarter ? h : w, ph = quarter ? w : h
         let rowBytes = aligned ? (pw * 4 + 255) / 256 * 256 : (pw * 4 + 15) / 16 * 16
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: pw, .height: ph, .bytesPerElement: 4, .bytesPerRow: rowBytes, .allocSize: rowBytes * ph,
-            .pixelFormat: 0x4247_5241,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface creation failed") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = .renderTarget
-        descriptor.storageMode = .shared
+        let surface = try GPU.makeBGRA8Surface(width: pw, height: ph, rowBytes: rowBytes)
+        let descriptor = MTLTextureDescriptor.texture2D(.bgra8Unorm, w, h, usage: .renderTarget, storage: .shared)
         guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else { return nil }
         descriptor.setValue(NSNumber(value: turn), forKey: "rotation")
         if descriptor.responds(to: NSSelectorFromString("setFramebufferOnly:")) {
@@ -163,19 +149,29 @@ public struct RotatedCells {
         defer { plane.surface.unlock(options: .readOnly, seed: nil) }
         // the plain run's 4x resolve into a private texture nothing reads as data takes the 2D engine, within one code
         // of Metal (resolve_rule.h resolve.twod); a turned target's takes the exact resolve pass
-        let slack = cell == .resolve ? 1 : 0
+        let wrong = try planeWrong(plane, against: expected, slack: cell == .resolve ? 1 : 0, label: "the readback")
+        return Result(path: path, referencePath: referencePath, wrong: wrong + wrongBeside)
+    }
+
+    public func planeWrong(_ plane: Plane, against expected: [UInt8], slack: Int = 0,
+                           label: String = "the readback") throws -> Int {
+        guard plane.surface.lock(options: .readOnly, seed: nil) == 0 else {
+            throw TestFailure("IOSurfaceLock for \(label) failed")
+        }
+        defer { plane.surface.unlock(options: .readOnly, seed: nil) }
         var wrong = 0
-        for y in 0 ..< h {
-            for x in 0 ..< w {
+        for y in 0 ..< height {
+            for x in 0 ..< width {
                 let (px, py) = stored(x, y)
-                let at = plane.surface.baseAddress + py * plane.rowBytes + px * 4
-                let got = UnsafeRawBufferPointer(start: at, count: 4)
-                if !zip(got, expected.pixel(x, y, width: w)).allSatisfy({ abs(Int($0) - Int($1)) <= slack }) {
+                let got = UnsafeRawBufferPointer(
+                    start: plane.surface.baseAddress + py * plane.rowBytes + px * 4, count: 4
+                )
+                if !zip(got, expected.pixel(x, y, width: width)).allSatisfy({ abs(Int($0) - Int($1)) <= slack }) {
                     wrong += 1
                 }
             }
         }
-        return Result(path: path, referencePath: referencePath, wrong: wrong + wrongBeside)
+        return wrong
     }
 
     private func fill(_ plane: Plane, _ byte: UInt8) throws {
@@ -251,11 +247,11 @@ public struct RotatedCells {
         case .sized:
             return mixedSizes()
         case .keptStencil:
-            return [keptStencil]
+            return [keptZeta(.depth32Float_stencil8, .depth32Float_stencil8)]
         case .keptPair:
-            return [keptPair(.depth32Float)]
+            return [keptZeta(.depth32Float, .stencil8)]
         case .keptPair16:
-            return [keptPair(.depth16Unorm)]
+            return [keptZeta(.depth16Unorm, .stencil8)]
         case .tie:
             return [
                 encode(load: .clear) { e in shapes(e, halfPixelRect(10.5, 5.5, 30.5, 20.5), [1, 1, 1, 1], states.plain)
@@ -281,16 +277,13 @@ public struct RotatedCells {
     /// they overlap, whichever order they come in
     private func depthTested(_ commands: MTLCommandBuffer, _ target: MTLTexture) {
         guard let depth = try? gpu.texture(.depth32Float, width, height, usage: .renderTarget) else { return }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
-        pass.depthAttachment.texture = depth
-        pass.depthAttachment.loadAction = .clear
-        pass.depthAttachment.clearDepth = 1
-        pass.depthAttachment.storeAction = .dontCare
-        let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1),
+            depth: depth,
+            depthStore: .dontCare,
+            clearDepth: 1
+        ))!
         e.setDepthStencilState(states.lessEqual)
         let at = { (r: [SIMD4<Float>], z: Float) in r.map { SIMD4<Float>($0.x, $0.y, z, 1) } }
         shapes(e, at(rect(4, 2, 60, 40), 0.7), [1, 0, 0, 1], states.depthTested)
@@ -304,17 +297,10 @@ public struct RotatedCells {
     private func besideStored(_ commands: MTLCommandBuffer, _ target: MTLTexture) {
         guard let beside = try? gpu.texture(.bgra8Unorm, width, height) else { return }
         self.beside.textures.append(beside)
-        let pass = MTLRenderPassDescriptor()
-        for (i, texture) in [target, beside].enumerated() {
-            pass.colorAttachments[i].texture = texture
-            pass.colorAttachments[i].loadAction = .clear
-            pass.colorAttachments[i].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[i].storeAction = .store
+        pair(commands, target, beside, load: .clear) { e in
+            shapes(e, rect(4, 2, 60, 40), [1, 0, 0, 1], states.pair)
+            shapes(e, rect(30, 20, 90, 60), [0, 1, 0, 1], states.pair)
         }
-        let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-        shapes(e, rect(4, 2, 60, 40), [1, 0, 0, 1], states.pair)
-        shapes(e, rect(30, 20, 90, 60), [0, 1, 0, 1], states.pair)
-        e.endEncoding()
     }
 
     /// A depth-only pass of the frame's private depth texture, stored, then a pass into the target loading it: the nearer
@@ -326,147 +312,61 @@ public struct RotatedCells {
               )
         else { return }
         let at = { (r: [SIMD4<Float>], z: Float) in r.map { SIMD4<Float>($0.x, $0.y, z, 1) } }
-        let first = MTLRenderPassDescriptor()
-        first.depthAttachment.texture = depth
-        first.depthAttachment.loadAction = .clear
-        first.depthAttachment.clearDepth = 1
-        first.depthAttachment.storeAction = .store
-        let e = commands.makeRenderCommandEncoder(descriptor: first)!
+        let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: depth, clearDepth: 1))!
         e.setDepthStencilState(states.lessEqual)
         shapes(e, at(rect(10, 5, 50, 45), 0.25), [0, 0, 0, 1], depthOnly)
         e.endEncoding()
-        let second = MTLRenderPassDescriptor()
-        second.colorAttachments[0].texture = target
-        second.colorAttachments[0].loadAction = .clear
-        second.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-        second.colorAttachments[0].storeAction = .store
-        second.depthAttachment.texture = depth
-        second.depthAttachment.loadAction = .load
-        second.depthAttachment.storeAction = .dontCare
-        let f = commands.makeRenderCommandEncoder(descriptor: second)!
+        let f = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1),
+            depth: depth,
+            depthLoad: .load,
+            depthStore: .dontCare
+        ))!
         f.setDepthStencilState(states.lessEqual)
         shapes(f, at(rect(20, 10, 80, 55), 0.5), [1, 1, 0, 1], states.depthTested)
         f.endEncoding()
     }
 
-    /// A pass into the target writing a private Depth32Float_Stencil8 texture of the frame beside it, stored: stencil 0xA5 at
-    /// depth 0.25 in one rectangle, 0x5A at 0.5 in another behind it. A pass into the target loading it draws red where the
-    /// stencil is 0xA5, green where 0x5A, then blue alone where the depth is past 0.375
-    private func keptStencil(_ commands: MTLCommandBuffer, _ target: MTLTexture) {
-        let zs = MTLPixelFormat.depth32Float_stencil8
-        guard let zeta = try? gpu.texture(zs, width, height, usage: .renderTarget),
-              let tested = try? gpu.render(
-                  vertex: "rotated_vertex", fragment: "rotated_fragment", format: .bgra8Unorm, depth: zs, stencil: zs
-              ),
-              let blue = try? gpu.render(
-                  vertex: "rotated_vertex", fragment: "rotated_fragment", format: .bgra8Unorm, depth: zs, stencil: zs,
-                  configure: { $0.colorAttachments[0].writeMask = .blue }
-              ),
-              let writes = zetaState(.lessEqual, writes: true, stencil: .always, replace: true),
-              let equal = zetaState(.always, writes: false, stencil: .equal, replace: false),
-              let beyond = zetaState(.lessEqual, writes: false, stencil: .always, replace: false)
-        else { return }
-        let at = { (r: [SIMD4<Float>], z: Float) in r.map { SIMD4<Float>($0.x, $0.y, z, 1) } }
-        let whole = rect(0, 0, width, height)
-        for (n, load) in [MTLLoadAction.clear, .load].enumerated() {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = zeta
-            pass.depthAttachment.loadAction = load
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = n == 0 ? .store : .dontCare
-            pass.stencilAttachment.texture = zeta
-            pass.stencilAttachment.loadAction = load
-            pass.stencilAttachment.clearStencil = 0
-            pass.stencilAttachment.storeAction = n == 0 ? .store : .dontCare
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-            if n == 0 {
-                e.setDepthStencilState(writes)
-                e.setStencilReferenceValue(0xA5)
-                shapes(e, at(rect(10, 5, 50, 45), 0.25), [1, 1, 0, 1], tested)
-                e.setStencilReferenceValue(0x5A)
-                shapes(e, at(rect(20, 10, 80, 55), 0.5), [0, 1, 1, 1], tested)
-            } else {
-                e.setDepthStencilState(equal)
-                e.setStencilReferenceValue(0xA5)
-                shapes(e, at(whole, 0.9), [1, 0, 0, 1], tested)
-                e.setStencilReferenceValue(0x5A)
-                shapes(e, at(whole, 0.9), [0, 1, 0, 1], tested)
-                e.setDepthStencilState(beyond)
-                shapes(e, at(whole, 0.375), [0, 0, 1, 1], blue)
-            }
-            e.endEncoding()
-        }
-    }
-
-    private func zetaState(
-        _ depth: MTLCompareFunction, writes: Bool, stencil: MTLCompareFunction, replace: Bool
-    ) -> MTLDepthStencilState? {
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = stencil
-        face.depthStencilPassOperation = replace ? .replace : .keep
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = depth
-        d.isDepthWriteEnabled = writes
-        d.frontFaceStencil = face
-        d.backFaceStencil = face
-        return gpu.device.makeDepthStencilState(descriptor: d)
-    }
-
-    /// The draws into a 4x private texture of the frame, resolved into the target
-    private func resolved(_ commands: MTLCommandBuffer, _ target: MTLTexture) {
-        guard let samples = try? gpu.texture(.bgra8Unorm, width, height, usage: .renderTarget, samples: 4) else {
-            return
-        }
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = samples
-        pass.colorAttachments[0].resolveTexture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-        pass.colorAttachments[0].storeAction = .multisampleResolve
-        let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-        shapes(e, rect(4, 2, 40, 30), [1, 0, 0, 1], states.multisampled)
-        shapes(e, halfPixelRect(20.3, 10.55, 70.7, 50.35), [0, 0, 1, 1], states.multisampled)
-        e.endEncoding()
-    }
-
-    /// keptStencil's two passes over a depth texture of `depthFormat` and a Stencil8 texture of the frame
-    func keptPair(_ depthFormat: MTLPixelFormat) -> Pass {
+    /// Two passes writing and reloading a combined or separate depth/stencil attachment beside the target: stencil 0xA5
+    /// at depth 0.25 in one rectangle, 0x5A at 0.5 in another behind it, then red/green by stencil and blue past 0.375
+    private func keptZeta(_ depthFormat: MTLPixelFormat, _ stencilFormat: MTLPixelFormat) -> Pass {
         { commands, target in
             guard let depth = try? gpu.texture(depthFormat, width, height, usage: .renderTarget),
-                  let stencil = try? gpu.texture(.stencil8, width, height, usage: .renderTarget),
+                  let stencil = depthFormat == stencilFormat
+                  ? depth : (try? gpu.texture(stencilFormat, width, height, usage: .renderTarget)),
                   let tested = try? gpu.render(
                       vertex: "rotated_vertex", fragment: "rotated_fragment", format: .bgra8Unorm, depth: depthFormat,
-                      stencil: .stencil8
+                      stencil: stencilFormat
                   ),
                   let blue = try? gpu.render(
                       vertex: "rotated_vertex", fragment: "rotated_fragment", format: .bgra8Unorm, depth: depthFormat,
-                      stencil: .stencil8, configure: { $0.colorAttachments[0].writeMask = .blue }
+                      stencil: stencilFormat, configure: { $0.colorAttachments[0].writeMask = .blue }
                   ),
-                  let writes = zetaState(.lessEqual, writes: true, stencil: .always, replace: true),
-                  let equal = zetaState(.always, writes: false, stencil: .equal, replace: false),
-                  let beyond = zetaState(.lessEqual, writes: false, stencil: .always, replace: false)
+                  let writes = try? gpu.stencilState(
+                      compare: .always,
+                      pass: .replace,
+                      depthCompare: .lessEqual,
+                      depthWrite: true
+                  ),
+                  let equal = try? gpu.stencilState(compare: .equal),
+                  let beyond = try? gpu.stencilState(compare: .always, depthCompare: .lessEqual)
             else { return }
             let at = { (r: [SIMD4<Float>], z: Float) in r.map { SIMD4<Float>($0.x, $0.y, z, 1) } }
             let whole = rect(0, 0, width, height)
             for (n, load) in [MTLLoadAction.clear, .load].enumerated() {
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = load
-                pass.depthAttachment.clearDepth = 1
-                pass.depthAttachment.storeAction = n == 0 ? .store : .dontCare
-                pass.stencilAttachment.texture = stencil
-                pass.stencilAttachment.loadAction = load
-                pass.stencilAttachment.clearStencil = 0
-                pass.stencilAttachment.storeAction = n == 0 ? .store : .dontCare
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target,
+                    clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1),
+                    depth: depth,
+                    depthLoad: load,
+                    depthStore: n == 0 ? .store : .dontCare,
+                    clearDepth: 1,
+                    stencil: stencil,
+                    stencilLoad: load,
+                    stencilStore: n == 0 ? .store : .dontCare,
+                    clearStencil: 0
+                ))!
                 if n == 0 {
                     e.setDepthStencilState(writes)
                     e.setStencilReferenceValue(0xA5)
@@ -487,14 +387,29 @@ public struct RotatedCells {
         }
     }
 
+    /// The draws into a 4x private texture of the frame, resolved into the target
+    private func resolved(_ commands: MTLCommandBuffer, _ target: MTLTexture) {
+        guard let samples = try? gpu.texture(.bgra8Unorm, width, height, usage: .renderTarget, samples: 4) else {
+            return
+        }
+        let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            samples,
+            store: .multisampleResolve,
+            clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1),
+            resolve: target
+        ))!
+        shapes(e, rect(4, 2, 40, 30), [1, 0, 0, 1], states.multisampled)
+        shapes(e, halfPixelRect(20.3, 10.55, 70.7, 50.35), [0, 0, 1, 1], states.multisampled)
+        e.endEncoding()
+    }
+
     public func encode(load: MTLLoadAction, _ draw: @escaping (MTLRenderCommandEncoder) -> Void) -> Pass {
         { commands, target in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = load
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                load: load,
+                clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
+            ))!
             draw(encoder)
             encoder.endEncoding()
         }

@@ -60,55 +60,45 @@ struct FunctionTagsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var wrong: [String] = []
+        try await FacadeRun.checked { gpu, metrics, wrong in
 
-        for m in Self.measured {
-            guard let f = gpu.library.makeFunction(name: m.function) else { throw TestFailure("no \(m.function)") }
-            let answers = [
-                Self.constants(f), Self.attributes(f.vertexAttributes), Self.attributes(f.stageInputAttributes),
-            ]
-            metrics.set("\(m.function)_constants", answers[0].isEmpty ? "-" : answers[0])
-            if answers != [m.constants, m.vertex, m.stageInput] { wrong.append(m.function) }
-        }
-        let values = MTLFunctionConstantValues()
-        var mode: Int32 = 2
-        values.setConstantValue(&mode, type: .int, index: 3)
-        let specialized = try await gpu.library.makeFunction(name: "tags_kernel", constantValues: values)
-        if !Self.constants(specialized).isEmpty { wrong.append("specialized_constants") }
-        for normal in [false, true] {
-            let gated = MTLFunctionConstantValues()
-            var has = normal
-            var scale: Float = 1
-            gated.setConstantValue(&has, type: .bool, index: 4)
-            gated.setConstantValue(&scale, type: .float, index: 1)
-            let f = try await gpu.library.makeFunction(name: "tags_vertex", constantValues: gated)
-            let expected =
-                "position:0:6:a-- uv:2:4:a-- " + (normal ? "normal:5:5:a-- " : "") + "colour:7:19:--- "
-            let answered = Self.attributes(f.vertexAttributes)
-            metrics.set("specialized_normal\(normal ? 1 : 0)", answered)
-            if answered != expected || Self.attributes(f.stageInputAttributes) != expected {
-                wrong.append("specialized_attributes")
+            for m in Self.measured {
+                guard let f = gpu.library.makeFunction(name: m.function) else { throw TestFailure("no \(m.function)") }
+                let answers = [
+                    Self.constants(f), Self.attributes(f.vertexAttributes), Self.attributes(f.stageInputAttributes),
+                ]
+                metrics.set("\(m.function)_constants", answers[0].isEmpty ? "-" : answers[0])
+                if answers != [m.constants, m.vertex, m.stageInput] { wrong.append(m.function) }
+            }
+            let values = MTLFunctionConstantValues()
+            var mode: Int32 = 2
+            values.setConstantValue(&mode, type: .int, index: 3)
+            let specialized = try await gpu.library.makeFunction(name: "tags_kernel", constantValues: values)
+            if !Self.constants(specialized).isEmpty { wrong.append("specialized_constants") }
+            for normal in [false, true] {
+                let gated = MTLFunctionConstantValues()
+                var has = normal
+                var scale: Float = 1
+                gated.setConstantValue(&has, type: .bool, index: 4)
+                gated.setConstantValue(&scale, type: .float, index: 1)
+                let f = try await gpu.library.makeFunction(name: "tags_vertex", constantValues: gated)
+                let expected =
+                    "position:0:6:a-- uv:2:4:a-- " + (normal ? "normal:5:5:a-- " : "") + "colour:7:19:--- "
+                let answered = Self.attributes(f.vertexAttributes)
+                metrics.set("specialized_normal\(normal ? 1 : 0)", answered)
+                if answered != expected || Self.attributes(f.stageInputAttributes) != expected {
+                    wrong.append("specialized_attributes")
+                }
+            }
+
+            let size = 32
+            let source = try gpu.texture(.rgba8Unorm, size, size, usage: [.shaderRead])
+            let destination = try gpu.texture(.rgba8Unorm, size, size, usage: [.shaderRead, .shaderWrite])
+            try await gpu.upload([UInt8](repeating: 128, count: size * size * 4), to: source, bytesPerRow: size * 4)
+            let blur = MPSImageGaussianBlur(device: gpu.device, sigma: 2)
+            try await gpu.run { commands in
+                blur.encode(commandBuffer: commands, sourceTexture: source, destinationTexture: destination)
             }
         }
-
-        let size = 32
-        let source = try gpu.texture(.rgba8Unorm, size, size, usage: [.shaderRead])
-        let destination = try gpu.texture(.rgba8Unorm, size, size, usage: [.shaderRead, .shaderWrite])
-        try await gpu.upload([UInt8](repeating: 128, count: size * size * 4), to: source, bytesPerRow: size * 4)
-        let blur = MPSImageGaussianBlur(device: gpu.device, sigma: 2)
-        try await gpu.run { commands in
-            blur.encode(commandBuffer: commands, sourceTexture: source, destinationTexture: destination)
-        }
-
-        let failed = FailedCounts.judged(
-            before: before, after: GM20BFacade.counters(of: gpu.device), own: gpu.paths, &metrics
-        )
-        if !failed.1 { wrong.append(failed.0) }
-        return wrong.isEmpty ? .pass(metrics) : .fail(wrong.joined(separator: ","), metrics)
     }
 }

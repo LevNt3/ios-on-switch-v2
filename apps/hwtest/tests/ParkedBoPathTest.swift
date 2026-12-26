@@ -174,6 +174,7 @@ struct ParkedBoPathTest: GPUPathTest {
         let purgedState = heap.setPurgeableState(.keepCurrent)
         let restoredFrom = heap.setPurgeableState(.nonVolatile)
         let ptrAfter = UInt(bitPattern: heapBuf.contents())
+        let wrongIntact = UnsafeRawBufferPointer(start: heapBuf.contents(), count: 4096).filter { $0 != 0x4B }.count
         memset(heapBuf.contents(), 0x7D, 4096)
         try await gpu.run { commands in
             let blit = commands.makeBlitCommandEncoder()!
@@ -186,23 +187,45 @@ struct ParkedBoPathTest: GPUPathTest {
         let heapRes = (memAfterHeap["heap_unparks_resident"] ?? 0) - (memBeforeHeap["heap_unparks_resident"] ?? 0)
         let heapRec = (memAfterHeap["heap_unparks_reclaimed"] ?? 0) - (memBeforeHeap["heap_unparks_reclaimed"] ?? 0)
         let wrongHeap = UnsafeRawBufferPointer(start: readback.contents(), count: 4096).filter { $0 != 0x7D }.count
+        let emptyPrev = heap.setPurgeableState(.empty)
+        let emptyKeep = heap.setPurgeableState(.keepCurrent)
+        let emptyRestored = heap.setPurgeableState(.nonVolatile)
+        let ptrAfterEmpty = UInt(bitPattern: heapBuf.contents())
         metrics.set("heap_purged", purgedState == .empty ? 1 : 0)
-        metrics.set("heap_va_same", ptrBefore == ptrAfter ? 1 : 0)
+        metrics.set("heap_resident_intact", heapRes > 0 && wrongIntact == 0 ? 1 : 0)
+        metrics.set("heap_empty_ok", emptyKeep == .empty && emptyRestored == .empty ? 1 : 0)
+        metrics.set("heap_va_same", ptrBefore == ptrAfter && ptrBefore == ptrAfterEmpty ? 1 : 0)
         metrics.set("heap_hz_kb", heapHzKb)
         metrics.set("heap_parks", heapParks)
         metrics.set("heap_unparks_res", heapRes)
         metrics.set("heap_unparks_rec", heapRec)
-        if purgedState != .empty && restoredFrom != .empty {
-            failures.append("volatile shared heap did not purge on idle give-back")
+        if purgedState != .volatile && purgedState != .empty {
+            failures.append("volatile shared heap reported state \(purgedState.rawValue) after idle give-back")
         }
         if heapParks <= 0 {
             failures.append("idle give-back parked no shared heap")
         }
         if heapRes + heapRec <= 0 {
-            failures.append("restoring purged shared heap did not unpark a parked heap")
+            failures.append("restoring parked shared heap did not unpark a parked heap")
         }
-        if ptrBefore != ptrAfter {
-            failures.append("shared heap [buf contents] moved across purge/restore")
+        if heapRes > 0 && restoredFrom != .volatile {
+            failures
+                .append("resident unpark of volatile heap returned state \(restoredFrom.rawValue) instead of volatile")
+        }
+        if heapRes > 0 && wrongIntact != 0 {
+            failures.append("resident unpark lost \(wrongIntact) bytes of volatile heap contents")
+        }
+        if heapRec > 0 && restoredFrom != .empty {
+            failures
+                .append("reclaimed unpark of volatile heap returned state \(restoredFrom.rawValue) instead of empty")
+        }
+        if emptyPrev != .nonVolatile || emptyKeep != .empty || emptyRestored != .empty {
+            failures.append(
+                "explicit empty purgeable transition failed (prev=\(emptyPrev.rawValue) keep=\(emptyKeep.rawValue) restored=\(emptyRestored.rawValue))"
+            )
+        }
+        if ptrBefore != ptrAfter || ptrBefore != ptrAfterEmpty {
+            failures.append("shared heap [buf contents] moved across park/restore")
         }
         if heapHzKb > 0 { failures.append("shared heap host-zeroed \(heapHzKb) KiB") }
         if wrongHeap != 0 { failures.append("\(wrongHeap) bytes wrong on restored shared heap") }

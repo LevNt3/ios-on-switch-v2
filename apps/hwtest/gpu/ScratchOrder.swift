@@ -71,10 +71,7 @@ public enum ScratchOrder {
     }
 
     static func pass(_ target: MTLTexture, _ scratch: MTLTexture, clear: MTLClearColor?) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .dontCare
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, load: .dontCare)
         pass.colorAttachments[1].texture = scratch
         pass.colorAttachments[1].loadAction = clear == nil ? .dontCare : .clear
         pass.colorAttachments[1].clearColor = clear ?? MTLClearColor()

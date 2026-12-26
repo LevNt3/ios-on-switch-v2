@@ -12,69 +12,18 @@
  *                                  ITERS --gen N CLASS  N random words of one a64x class, one per encoding form
  */
 #include "../a64x/a64x.h"
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
+#include "arm64_state_jit.h"
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
-struct state {
-    uint64_t x[31];
-    uint64_t nzcv;
-    uint64_t q[32][2];
-} __attribute__((aligned(16)));
+#define state a64x_test_state
+typedef a64x_test_state_fn fn_t;
 
 static uint32_t *jit;
 #define JIT_WORDS 4096
-
-typedef void (*fn_t)(struct state *);
-
-static int emit_frame(uint32_t *c, const uint32_t *body, int nbody)
-{
-    int n = 0;
-    c[n++] = 0xA9BF7BFDu; /* stp x29, x30, [sp, #-16]! */
-    c[n++] = 0xD10283FFu; /* sub sp, sp, #160 */
-    for (int i = 0; i < 5; i++)
-        c[n++] = 0xA9000000u | ((uint32_t)(2 * i) << 15) | ((20u + 2 * i) << 10) | (31u << 5) |
-                 (19u + 2 * i); /* stp x19+2i.. */
-    for (int i = 0; i < 4; i++)
-        c[n++] = 0x6D000000u | ((uint32_t)(10 + 2 * i) << 15) | ((9u + 2 * i) << 10) | (31u << 5) |
-                 (8u + 2 * i); /* stp d8+2i.. */
-    c[n++] = 0xF9004BE0u;      /* str x0, [sp, #144] */
-    for (uint32_t i = 0; i < 32; i++)
-        c[n++] = 0x3DC00000u | ((256u / 16 + i) << 10) | i; /* ldr qi, [x0, #256+16i] */
-    c[n++] = 0xF9407C01u;                                   /* ldr x1, [x0, #248] */
-    c[n++] = 0xD51B4201u;                                   /* msr nzcv, x1 */
-    for (uint32_t i = 1; i < 31; i++)
-        if (i != 18)
-            c[n++] = 0xF9400000u | (i << 10) | i; /* ldr xi, [x0, #8i] */
-    c[n++] = 0xF9400000u;                         /* ldr x0, [x0] */
-    memcpy(c + n, body, (size_t)nbody * 4);
-    n += nbody;
-    c[n++] = 0xA9BF07E0u; /* stp x0, x1, [sp, #-16]! */
-    c[n++] = 0xF94053E0u; /* ldr x0, [sp, #160] (state) */
-    for (uint32_t i = 2; i < 31; i++)
-        if (i != 18)
-            c[n++] = 0xF9000000u | (i << 10) | i; /* str xi, [x0, #8i] */
-    c[n++] = 0xD53B4201u;                         /* mrs x1, nzcv */
-    c[n++] = 0xF9007C01u;                         /* str x1, [x0, #248] */
-    c[n++] = 0xA8C10FE2u;                         /* ldp x2, x3, [sp], #16 */
-    c[n++] = 0xF9000002u;                         /* str x2, [x0] */
-    c[n++] = 0xF9000403u;                         /* str x3, [x0, #8] */
-    for (uint32_t i = 0; i < 32; i++)
-        c[n++] = 0x3D800000u | ((256u / 16 + i) << 10) | i; /* str qi */
-    for (int i = 0; i < 5; i++)
-        c[n++] = 0xA9400000u | ((uint32_t)(2 * i) << 15) | ((20u + 2 * i) << 10) | (31u << 5) | (19u + 2 * i);
-    for (int i = 0; i < 4; i++)
-        c[n++] = 0x6D400000u | ((uint32_t)(10 + 2 * i) << 15) | ((9u + 2 * i) << 10) | (31u << 5) | (8u + 2 * i);
-    c[n++] = 0x910283FFu; /* add sp, sp, #160 */
-    c[n++] = 0xA8C17BFDu; /* ldp x29, x30, [sp], #16 */
-    c[n++] = 0xD65F03C0u; /* ret */
-    return n;
-}
 
 /* the stub sits inline: its final `b site+4` must land right after it, so site = stub_end - 4 */
 static uint32_t cur_vdead;
@@ -87,35 +36,22 @@ static fn_t build(uint32_t *at, uint32_t w, bool stub, uint32_t dead, int *nword
         body[0] = w;
         nb = 1;
     } else {
-        /* the body starts after the frame prologue: compute where */
-        uint32_t tmp[512];
-        int pro = emit_frame(tmp, NULL, 0);
-        (void)pro;
-        int head = 2 + 5 + 4 + 1 + 32 + 2 + 29 + 1; /* prologue words before body */
-        uint64_t stub_pc = (uint64_t)(uintptr_t)(at + head);
+        uint64_t stub_pc = (uint64_t)(uintptr_t)(at + A64X_TEST_FRAME_HEAD);
         int n = a64x_stub_v(w, 0, stub_pc, dead, cur_vdead, false, body, 256);
         if (n <= 0 || n > 256)
             return NULL;
-        /* regenerate with the right site: the trailing branch must go to stub_pc + 4n */
         n = a64x_stub_v(w, stub_pc + 4 * (uint64_t)n - 4, stub_pc, dead, cur_vdead, false, body, 256);
         nb = n;
     }
-    pthread_jit_write_protect_np(0);
-    int n = emit_frame(at, body, nb);
-    pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(at, (size_t)n * 4);
     *nwords = nb;
-    return (fn_t)(uintptr_t)at;
+    return a64x_test_compile_frame(at, body, nb);
 }
 
 static uint64_t rng = 0x9E3779B97F4A7C15ull;
 
 static uint64_t rnd(void)
 {
-    rng ^= rng << 13;
-    rng ^= rng >> 7;
-    rng ^= rng << 17;
-    return rng;
+    return a64x_test_xorshift64(&rng);
 }
 
 static const uint16_t h_special[] = {0x0000, 0x8000, 0x7C00, 0xFC00, 0x7E00, 0xFE00, 0x7D00, 0x7C01,
@@ -460,7 +396,7 @@ void fp_semantics_counts(uint64_t out[4])
 int fp_semantics_main(int argc, char **argv)
 {
     int iters = argc > 1 ? atoi(argv[1]) : 20000;
-    jit = mmap(NULL, JIT_WORDS * 4, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    jit = a64x_test_alloc_jit(JIT_WORDS * 4);
     if (jit == MAP_FAILED) {
         perror("mmap");
         return 1;

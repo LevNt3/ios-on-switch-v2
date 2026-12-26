@@ -1,0 +1,122 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_VIMAGE = "/System/Library/Frameworks/Accelerate.framework/Frameworks/vImage.framework/vImage"
+
+_COREGRAPHICS = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+
+_COREFOUNDATION = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+
+_LIBKERNEL = "/usr/lib/system/libsystem_kernel.dylib"
+
+_VIC_ABI_HDRS = [
+    "vic_offload_common.h",
+    "vic_offload_neon.h",
+    "//drivers/TegraVIC:SwitchSurfaceColor.h",
+    "//drivers/TegraVIC:SwitchVICUserABI.h",
+    "//drivers/TegraVIC:TegraVICColor.h",
+    "//drivers/TegraVIC:TegraVICCompose.h",
+    "//drivers/TegraVIC:TegraVICConfig.h",
+    "//drivers/TegraVIC:TegraVICFormats.h",
+    "//drivers/TegraVIC:TegraVICRequest.h",
+]
+
+_SPLICE_COPTS = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-fno-builtin",
+    "-fno-jump-tables",
+]
+
+a64x_dsc_splice(
+    name = "vimage_vic",
+    srcs = ["vimage_vic.c"],
+    hdrs = _VIC_ABI_HDRS,
+    copts = _SPLICE_COPTS,
+    entries = [
+        _VIMAGE + " _vImageScale_ARGB8888 0 d503237f _switch_vimage_scale_argb8888",
+        _VIMAGE + " _vImageScale_Planar8 0 d503237f _switch_vimage_scale_planar8",
+        _VIMAGE + " _vImageConvert_420Yp8_CbCr8ToARGB8888 0 d503237f _switch_vimage_420_to_argb8888",
+        _VIMAGE + " _vImageConvert_ARGB8888To420Yp8_CbCr8 0 d503237f _switch_vimage_argb8888_to_420",
+        _VIMAGE + " _vImagePermuteChannels_ARGB8888 0 d503237f _switch_vimage_permute_argb8888",
+        _VIMAGE + " _vImageConvert_BGRA8888toRGB888 0 d503237f _switch_vimage_bgra8888_to_rgb888",
+        _VIMAGE + " _vImageConvert_RGBA8888toRGB888 0 d503237f _switch_vimage_rgba8888_to_rgb888",
+        _VIMAGE + " _vImageConvert_ARGB8888toRGB888 0 d503237f _switch_vimage_argb8888_to_rgb888",
+    ],
+    imports = [
+        "_dsc_cf_initialized " + _COREFOUNDATION + " - 1edd9f3c2 0 0",
+        "_dsc_mach_task_self " + _LIBKERNEL + " _mach_task_self_ 0 0 0",
+        "_dsc_io_object_release " + _VIMAGE + " - 2480d5fd0 90a3a5b0 0",
+        "_dsc_io_service_matching " + _VIMAGE + " - 2480d6000 f0a3a570 0",
+        "_dsc_io_service_get_matching_service " + _VIMAGE + " - 2480d8fc0 b0a3a570 0",
+        "_dsc_io_service_close " + _VIMAGE + " - 2480d9890 90a3a570 0",
+        "_dsc_io_service_open " + _VIMAGE + " - 2480d98a0 90a3a570 0",
+        "_dsc_io_connect_call_method " + _VIMAGE + " - 2480df1e0 d0a3a4d0 0",
+        "_dsc_vimage_scale_argb8888_orig " + _VIMAGE + " _vImageScale_ARGB8888 0 d503237f 4",
+        "_dsc_vimage_scale_planar8_orig " + _VIMAGE + " _vImageScale_Planar8 0 d503237f 4",
+        "_dsc_vimage_420_to_argb8888_orig " + _VIMAGE + " _vImageConvert_420Yp8_CbCr8ToARGB8888 0 d503237f 4",
+        "_dsc_vimage_argb8888_to_420_orig " + _VIMAGE + " _vImageConvert_ARGB8888To420Yp8_CbCr8 0 d503237f 4",
+        "_dsc_vimage_permute_argb8888_orig " + _VIMAGE + " _vImagePermuteChannels_ARGB8888 0 d503237f 4",
+        "_dsc_vimage_bgra8888_to_rgb888_orig " + _VIMAGE + " _vImageConvert_BGRA8888toRGB888 0 d503237f 4",
+        "_dsc_vimage_rgba8888_to_rgb888_orig " + _VIMAGE + " _vImageConvert_RGBA8888toRGB888 0 d503237f 4",
+        "_dsc_vimage_argb8888_to_rgb888_orig " + _VIMAGE + " _vImageConvert_ARGB8888toRGB888 0 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "coregraphics_vic",
+    srcs = ["coregraphics_vic.c"],
+    hdrs = _VIC_ABI_HDRS,
+    copts = _SPLICE_COPTS,
+    entries = [
+        _COREGRAPHICS + " _CGBlt_copyBytes 0 d503237f _switch_cgblt_copy_bytes",
+        _COREGRAPHICS + " _CGBlt_fillBytes 0 d503237f _switch_cgblt_fill_bytes",
+    ],
+    imports = [
+        "_dsc_cf_initialized " + _COREFOUNDATION + " - 1edd9f3c2 0 0",
+        "_dsc_mach_task_self " + _LIBKERNEL + " _mach_task_self_ 0 0 0",
+        "_dsc_io_service_close " + _COREGRAPHICS + " - 188148100 b003a1f0 0",
+        "_dsc_io_object_release " + _COREGRAPHICS + " - 1881503e0 b003a1d0 0",
+        "_dsc_io_service_get_matching_service " + _COREGRAPHICS + " - 188150450 b003a1b0 0",
+        "_dsc_io_service_matching " + _COREGRAPHICS + " - 188150470 b003a1b0 0",
+        "_dsc_io_connect_call_method " + _COREGRAPHICS + " - 18815e680 f003a0d0 0",
+        "_dsc_io_service_open " + _COREGRAPHICS + " - 18815e690 f003a130 0",
+        "_dsc_cgblt_copy_bytes_orig " + _COREGRAPHICS + " _CGBlt_copyBytes 0 d503237f 4",
+        "_dsc_cgblt_fill_bytes_orig " + _COREGRAPHICS + " _CGBlt_fillBytes 0 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice_bundle(
+    name = "vic_offload_24B119",
+    units = [
+        ":vimage_vic",
+        ":coregraphics_vic",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "vic_offload_test",
+    srcs = [
+        "vic_offload_common.h",
+        "vic_offload_test.cpp",
+        "vic_offload_test_harness.h",
+        "//drivers/TegraVIC:SwitchSurfaceColor.h",
+        "//drivers/TegraVIC:SwitchVICUserABI.h",
+        "//drivers/TegraVIC:SwitchVICUserPlan.h",
+        "//drivers/TegraVIC:TegraVICColor.h",
+        "//drivers/TegraVIC:TegraVICCompose.h",
+        "//drivers/TegraVIC:TegraVICConfig.h",
+        "//drivers/TegraVIC:TegraVICFormats.h",
+        "//drivers/TegraVIC:TegraVICRequest.h",
+        "//drivers/TegraVIC/test:vic_model.h",
+        "//drivers/TegraVIC/test:vic_model_color.h",
+    ],
+    copts = ["-Idrivers/TegraVIC"],
+    data = [":vic_offload_24B119"],
+)

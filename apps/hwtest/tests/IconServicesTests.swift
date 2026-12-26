@@ -168,7 +168,8 @@ struct IconCacheTest: HWTest {
 }
 
 /// The kernel's drop of the rendered-icon cache at boot (kernel/switch/boot/icon_cache.c):
-/// `request`, the GPU build the stager last named in /private/var/Switch/icon-cache-gpu (stage-tegra-gm20b-metal.py),
+/// `request`, what the stager last named in /private/var/Switch/icon-cache-gpu (stage-tegra-gm20b-metal.py: the icon
+/// pixel epoch of the GPU build it staged),
 /// `none` without one; `dropped_for`, the build the kernel last removed __cache_info__ for (icon-cache-reset), and
 /// `dropped_this_boot`; `container`, the agent's group container folder, which the kernel names by the group;
 /// `reset_this_boot`, whether the agent wrote __cache_info__ since this boot; `restored`, the build whose kept folders

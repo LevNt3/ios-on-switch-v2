@@ -19,9 +19,7 @@ struct YcbcrRowsPastPageTest: HWTest {
     var timeout: TimeInterval { 45 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let sparse = switch_bench_kernel_flags() & 1
         let before = GM20BFacade.counters(of: gpu.device)
         var metrics = Metrics()
@@ -35,7 +33,10 @@ struct YcbcrRowsPastPageTest: HWTest {
             metrics.set("sparse_faults", r.paths.filter { $0.hasPrefix("error:") }.count)
             if sparse == 1 {
                 checks.append(("made over sparse pages", r.made))
-                checks.append(("rows_matched=\(r.rowsMatched) of \(YcbcrRowsPastPage.height)", r.rowsMatched == 512))
+                checks.append((
+                    "rows_matched=\(r.rowsMatched) of \(YcbcrRowsPastPage.height)",
+                    r.rowsMatched == 512
+                ))
                 checks.append((
                     "no failed read: \(r.paths.joined(separator: ","))",
                     !r.paths.contains { $0.hasPrefix("error:") }
@@ -46,11 +47,6 @@ struct YcbcrRowsPastPageTest: HWTest {
         } catch {
             checks.append(("\(GPU.describe(error))", false))
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(gpu, before: before, metrics: metrics, checks: checks)
     }
 }

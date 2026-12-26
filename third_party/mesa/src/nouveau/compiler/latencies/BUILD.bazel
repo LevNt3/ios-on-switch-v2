@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_codegen")
 load("//third_party/mesa/bazel:rust.bzl", "RUST_GLOBAL_ARGS", "mesa_rust_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -27,24 +27,22 @@ filegroup(
     ),
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "lib_rs",
-    srcs = [
-        "sm100.rs",
-        "//third_party/mesa/src/nouveau/headers:util.py",
+    srcs = ["//third_party/mesa/src/nouveau/headers:util.py"],
+    args = [
+        "-p",
+        "third_party/mesa/src/nouveau/headers",
+        "--out-rs",
+        "{out:lib.rs}",
+        "sm100",
     ],
-    outs = [
-        "lib.rs",
-    ],
-    cmd = "PATH=\"$$PWD/$$(dirname $(execpath @nvk_rust//:bin/rustfmt)):$$PATH\" $(execpath :lib_rs_gen) -p third_party/mesa/src/nouveau/headers --out-rs $(execpath lib.rs) sm100",
-    tools = [
-        ":lib_rs_gen",
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
+    outs = ["lib.rs"],
+    tool = ":lib_rs_gen",
+    use_rustfmt = True,
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "sm100_rs",
     srcs = [
         "sm100/pred_raw.csv",
@@ -61,15 +59,29 @@ mesa_genrule(
         "sm100/ureg_waw.csv",
         "//third_party/mesa/src/nouveau/headers:util.py",
     ],
-    outs = [
-        "sm100.rs",
+    args = [
+        "{in:pred_raw.csv}",
+        "{in:pred_war.csv}",
+        "{in:pred_waw.csv}",
+        "{in:reg_raw.csv}",
+        "{in:reg_war.csv}",
+        "{in:reg_waw.csv}",
+        "{in:upred_raw.csv}",
+        "{in:upred_war.csv}",
+        "{in:upred_waw.csv}",
+        "{in:ureg_raw.csv}",
+        "{in:ureg_war.csv}",
+        "{in:ureg_waw.csv}",
+        "-p",
+        "third_party/mesa/src/nouveau/headers",
+        "--out-rs",
+        "{out:sm100.rs}",
+        "--sm",
+        "sm100",
     ],
-    cmd = "PATH=\"$$PWD/$$(dirname $(execpath @nvk_rust//:bin/rustfmt)):$$PATH\" $(execpath :lat_rs_gen) $(execpath sm100/pred_raw.csv) $(execpath sm100/pred_war.csv) $(execpath sm100/pred_waw.csv) $(execpath sm100/reg_raw.csv) $(execpath sm100/reg_war.csv) $(execpath sm100/reg_waw.csv) $(execpath sm100/upred_raw.csv) $(execpath sm100/upred_war.csv) $(execpath sm100/upred_waw.csv) $(execpath sm100/ureg_raw.csv) $(execpath sm100/ureg_war.csv) $(execpath sm100/ureg_waw.csv) -p third_party/mesa/src/nouveau/headers --out-rs $(execpath sm100.rs) --sm sm100",
-    tools = [
-        ":lat_rs_gen",
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
+    outs = ["sm100.rs"],
+    tool = ":lat_rs_gen",
+    use_rustfmt = True,
 )
 
 py_binary(

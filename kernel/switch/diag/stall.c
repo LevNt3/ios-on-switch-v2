@@ -26,6 +26,7 @@
 
 #include <switch/recorder.h>
 #include <switch/sched.h>
+#include <switch/sort.h>
 #include <switch/xnu.h>
 
 #include "stall.h"
@@ -57,8 +58,6 @@ void switch_stall_report(thread_call_param_t p0, thread_call_param_t p1);
 #define STALL_USED     4096         /* more threads than the system runs */
 #define STALL_TOP      4
 #define STALL_WIDGETS  4 /* the extensions exec'd last; a new one takes the slot of its own name, else the oldest */
-
-extern void qsort(void *a, size_t n, size_t es, int (*cmp)(const void *, const void *));
 
 struct stall_slot {
     const char *name; /* a widget slot's names its last exec, rewritten under stall_lock */
@@ -314,7 +313,7 @@ static void stall_used_take(int slot)
         n++;
     }
     lck_mtx_unlock(&tasks_threads_lock);
-    qsort(stall_used, n, sizeof(stall_used[0]), switch_stall_used_cmp);
+    switch_heapsort(stall_used, n, sizeof(stall_used[0]), switch_stall_used_cmp);
     stall_used_n = n;
     stall_used_complete = complete;
     stall_used_slot = slot;

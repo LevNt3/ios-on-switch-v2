@@ -10,10 +10,12 @@ summary.txt.
 
 import argparse
 import contextlib
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -45,16 +47,72 @@ def bazel(base: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+def _first_file(set_id: str, named_sets: dict[str, dict]) -> dict | None:
+    stack = [set_id]
+    seen = set()
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        entry = named_sets.get(current, {})
+        files = entry.get('files') or []
+        if files:
+            return files[0]
+        for child in reversed(entry.get('fileSets') or []):
+            stack.append(child['id'])
+    return None
+
+
+def _bep_outputs(bep: Path, labels: tuple[str, ...]) -> tuple[Path, ...]:
+    exec_root: Path | None = None
+    named_sets: dict[str, dict] = {}
+    completed: dict[str, dict] = {}
+    for line in bep.read_text().splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        event_id = event.get('id', {})
+        if 'workspace' in event_id:
+            local_root = (event.get('workspaceInfo') or {}).get('localExecRoot')
+            if local_root:
+                exec_root = Path(local_root)
+        elif 'namedSet' in event_id:
+            named_sets[event_id['namedSet']['id']] = event.get('namedSetOfFiles', {})
+        elif 'targetCompleted' in event_id:
+            completed[event_id['targetCompleted']['label']] = event.get('completed', {})
+    if exec_root is None:
+        sys.exit('build event log reported no localExecRoot')
+    resolved = []
+    for label in labels:
+        info = completed.get(label)
+        if not info or not info.get('success'):
+            sys.exit(f'{label} did not complete in build event log')
+        dirs = info.get('directoryOutput') or []
+        if dirs:
+            item = dirs[0]
+        else:
+            default_group = next((g for g in info.get('outputGroup', []) if g.get('name') == 'default'), None)
+            file_sets = default_group.get('fileSets', []) if default_group else []
+            item = next((f for fs in file_sets if (f := _first_file(fs['id'], named_sets)) is not None), None)
+        if item is None:
+            sys.exit(f'{label} produced no output in build event log')
+        resolved.append(exec_root.joinpath(*item.get('pathPrefix', ()), item['name']))
+    return tuple(resolved)
+
+
 def build_package(kind: str, flags: list[str]) -> tuple[Path, Path]:
     """Build //:boot for the kind; return it and the prelinked kernel it carries (its symbols find the live log)."""
     base = output_base()
     options = [f'--//ipsw:kind={KINDS[kind]}', *flags]
-    # The kernel is a top-level target too: Bazel takes only those out of the disk cache, so with //:boot alone a cache
-    # hit leaves no kernel file at the path cquery names. A Mac on the remote host downloads nothing by default.
-    bazel(base, 'build', *options, '--remote_download_toplevel', '//:boot', '//kernel:prelinked')
-    root = Path(bazel(base, 'info', *options, 'execution_root'))
-    package, kernel = (bazel(base, 'cquery', *options, '--output=files', t) for t in ('//:boot', '//kernel:prelinked'))
-    return root / package, root / kernel
+    targets = ('//:boot', '//kernel:prelinked')
+    with tempfile.TemporaryDirectory(prefix='switch-emu-bep-') as tmp:
+        bep = Path(tmp) / 'bep.json'
+        # The kernel is a top-level target too: Bazel takes only those out of the disk cache, so with //:boot alone a
+        # cache hit leaves no kernel file on disk. A Mac on the remote host downloads nothing by default.
+        bazel(base, 'build', *options, '--remote_download_toplevel', f'--build_event_json_file={bep}', *targets)
+        package, kernel = _bep_outputs(bep, targets)
+    return package, kernel
 
 
 def default_image(kind: str) -> Path | None:

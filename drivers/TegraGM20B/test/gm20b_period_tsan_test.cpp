@@ -11,23 +11,20 @@
 #include <random>
 #include <thread>
 #include <vector>
-#include "drivers/TegraGM20B/test/gm20b_hold_stubs.h"
-extern "C" {
-#include "drivers/TegraGM20B/TegraGM20BSched.h"
-}
-#include "drivers/TegraGM20B/TegraGM20BSchedPolicy.h"
-
-extern "C" void tegra_gm20b_compositor_vsync(uint64_t stamp, uint32_t lead_us, uint64_t interval);
-
-extern "C" {
-struct switch_gpu_busy tgm_busy;
-}
+#include "drivers/TegraGM20B/test/gm20b_period_harness.h"
 
 namespace
 {
 using Clock = std::chrono::steady_clock;
-constexpr u64 kMs = 1000000, kPeriod = 16666667, kLatency = 5 * kMs;
-constexpr unsigned kChids = 512, kApps[] = {21, 22, 23};
+using gm20b_period::chans;
+using gm20b_period::device;
+using gm20b_period::kChids;
+using gm20b_period::kLatency;
+using gm20b_period::kMs;
+using gm20b_period::kPeriod;
+using gm20b_period::stopped;
+
+constexpr unsigned kApps[] = {21, 22, 23};
 constexpr int kPeriods = 48;
 
 const Clock::time_point kStart = Clock::now();
@@ -35,15 +32,6 @@ std::atomic<int> resident{TGM_VICTIM_NONE};
 std::atomic<bool> stopping{false};
 std::recursive_mutex gate;
 
-nvkm_device device;
-nvkm_fifo fifo;
-nvkm_runl runl;
-nvkm_chid chids;
-nvkm_timer timer;
-nvkm_chan_func chanFunc;
-nvkm_cgrp cgrps[kChids];
-nvkm_chan chans[kChids];
-int stopped[kChids];  // chan->lock's
 std::atomic<unsigned> stops[kChids], starts[kChids];
 std::atomic<bool> dropped{false};
 
@@ -201,33 +189,9 @@ int atomic_dec_and_test(atomic_t *v)
 	return __atomic_sub_fetch(v, 1, __ATOMIC_SEQ_CST) == 0;
 }
 
-int proc_selfpid(void)
-{
-	return 1;
-}
-
 nvkm_chan *nvkm_runl_chan_get_chid(nvkm_runl *, int id, unsigned long *)
 {
 	return id >= 0 && (unsigned)id < kChids && chans[id].func ? &chans[id] : nullptr;
-}
-
-void nvkm_chan_put(nvkm_chan **chan, unsigned long)
-{
-	*chan = nullptr;
-}
-
-u32 nvkm_rd32(nvkm_device *, u32)
-{
-	return 0;
-}
-
-void nvkm_wr32(nvkm_device *, u32, u32)
-{
-}
-
-u64 nvkm_timer_read(nvkm_timer *)
-{
-	return nowNs();
 }
 
 int tgm_sched_resident(nvkm_device *)
@@ -238,20 +202,6 @@ int tgm_sched_resident(nvkm_device *)
 u64 nvxnu_nanotime(void)
 {
 	return nowNs();
-}
-
-u64 nvxnu_abstime_to_ns(u64 t)
-{
-	return t;
-}
-
-void nvxnu_log(const char *, ...)
-{
-}
-
-void nvxnu_panic(const char *, ...)
-{
-	ADD_FAILURE() << "panic";
 }
 
 void *nvxnu_work_alloc(void (*fn)(void *), void *arg)
@@ -298,23 +248,9 @@ int nvxnu_pass_try(void (*fn)(void *), void *arg)
 
 TEST(PeriodThreads, EveryContextAtOnce)
 {
-	INIT_LIST_HEAD(&fifo.runls);
-	list_add_tail(&runl.head, &fifo.runls);
-	chids.nr = kChids;
-	runl.chid = &chids;
-	runl.fifo = &fifo;
-	device.fifo = &fifo;
-	device.timer = &timer;
-	chanFunc.stop = chanStop;
-	chanFunc.start = chanStart;
-	for (unsigned chid : kApps) {
-		cgrps[chid].runl = &runl;
-		chans[chid].id = (int)chid;
-		chans[chid].cgrp = &cgrps[chid];
-		chans[chid].func = &chanFunc;
-		switch_gpu_busy_open(&tgm_busy, chid, 0);
-		switch_gpu_busy_level(&tgm_busy, chid, 1);
-	}
+	gm20b_period::initDevice(chanStop, chanStart);
+	for (unsigned chid : kApps)
+		gm20b_period::initAppChannel(chid);
 	tgm_hold_init();
 	tgm_deadline_init(&device);
 	const u64 t0 = nowNs();

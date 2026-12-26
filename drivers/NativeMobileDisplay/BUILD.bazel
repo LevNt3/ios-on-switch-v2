@@ -39,6 +39,7 @@ kernel_driver(
     name = "NativeLegacyDisplay",
     srcs = [
         "NativeLegacyDisplay.cpp",
+        "SwitchDisplayCde.cpp",
         "SwitchScanoutBuffer.cpp",
         "TegraDisplayColor.cpp",
         # The display across SC7 (tegra_display_suspend/resume): hekate's cold display init/power-down.
@@ -53,25 +54,26 @@ kernel_driver(
     # The IPSW kind's iPad (SWITCH_IPSW_DEVICE_*): SwitchFrameInfo.h's key set.
     copts = IPSW_KIND_FLAGS,
     hdr_deps = [
+        "diagnostics/switch",
         "drivers/ArmGIC",
         "drivers/SwitchPower",
         "drivers/SwitchSuspend",
         "drivers/TegraDisplayFlip",
-        # TegraGM20BLayout.h: the column-scan experiment's block-linear surfaces (NativeColumnScan.h).
         "drivers/TegraGM20B",
         "drivers/TegraGPIO",
-        # SwitchHost1xTokenFence.h: video planes flip from VIC's and NVDEC's syncpoint interrupts.
         "drivers/TegraHost1x",
         "drivers/TegraSMMU",
-        # TegraVICConfig.h: the traits the detach gate reads (r18-planes).
         "drivers/TegraVIC",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchDT",
         "kits/SwitchEntitlement",
+        "kits/SwitchLock",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
         "kits/SwitchSysctl",
+        "kits/SwitchTime",
     ],
     late = ["NativeLegacyDisplay.cpp"],
 )
@@ -90,6 +92,10 @@ kernel_driver(
     name = "NativeGOPPresenter",
     srcs = ["NativeGOPPresenter.cpp"],
     # TegraGM20BLayout.h: a block-linear surface's rows for the CPU read.
-    hdr_deps = ["drivers/TegraGM20B"],
+    hdr_deps = [
+        "drivers/TegraGM20B",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
+    ],
     late = ["NativeGOPPresenter.cpp"],
 )

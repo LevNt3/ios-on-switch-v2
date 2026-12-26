@@ -10,6 +10,7 @@
 #include "XusbPartitions.h"
 #include "XusbPorts.h"
 #include "XusbUtmiPad.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
 
 namespace xhost {
 namespace {
@@ -49,12 +50,40 @@ constexpr uint32_t kIpfsContext[] = {IPFS_MSI_BAR_SZ,   IPFS_MSI_AXI_BAR_ST,    
 static_assert(sizeof(kFpciContext) / sizeof(kFpciContext[0]) == Controller::kFpciContextRegs &&
                   sizeof(kIpfsContext) / sizeof(kIpfsContext[0]) == Controller::kIpfsContextRegs,
               "the context arrays are XusbHost.h's");
+
+IOSimpleLock *gMmioLock;
+
+IOSimpleLock *mmioLock()
+{
+    IOSimpleLock *lock = switch_lazy_simple_lock(gMmioLock);
+    if (__builtin_expect(!lock, 0))
+        panic("SwitchUSB: no memory for XUSB host MMIO lock");
+    return lock;
+}
 }  // namespace
+
+IOInterruptState Controller::lockMmio() const
+{
+    return IOSimpleLockLockDisableInterrupt(mmioLock());
+}
+
+void Controller::unlockMmio(IOInterruptState state) const
+{
+    IOSimpleLockUnlockEnableInterrupt(mmioLock(), state);
+}
+
+void Controller::lostPower()
+{
+    const IOInterruptState irq = lockMmio();
+    __atomic_store_n(&isPowered, false, __ATOMIC_RELEASE);
+    unlockMmio(irq);
+}
 
 bool Controller::map()
 {
     if (isMapped)
         return true;
+    (void)mmioLock();
     car = switch_mmio_map(kCarPA, 0x1000);
     fusePage = switch_mmio_map(kFusePagePA, 0x1000);
     mc = switch_mmio_map(kMcPA, 0x1000);
@@ -89,17 +118,17 @@ uint32_t Controller::startPllre()
     const bool running = (base & PLL_ENABLE) != 0u && (switch_mmio_read32(car, PLLRE_MISC0) & PLLRE_MISC0_LOCK) != 0u;
     if (!running || (base & PLLRE_MNP_MASK) != mnp) {
         if (base & PLL_ENABLE) {
-            switch_mmio_write32(car, PLLRE_BASE, base & ~PLL_ENABLE);
+            switch_car_rmw(PLLRE_BASE, PLL_ENABLE, 0);
             IODelay(1);
         }
-        switch_mmio_write32(car, PLLRE_BASE, base & ~(PLL_ENABLE | PLLRE_BASE_DEFAULT_MASK));
-        switch_mmio_write32(car, PLLRE_MISC0, PLLRE_MISC0_DEFAULT);
+        switch_car_rmw(PLLRE_BASE, PLL_ENABLE | PLLRE_BASE_DEFAULT_MASK, 0);
+        switch_car_write(PLLRE_MISC0, PLLRE_MISC0_DEFAULT);
         IODelay(1);
         // Tegra X1 TRM 5.1.5: IDDQ off, 5 us, then the dividers, then ENABLE.
-        switch_mmio_rmw32(car, PLLRE_MISC0, PLLRE_MISC0_IDDQ, 0);
+        switch_car_rmw(PLLRE_MISC0, PLLRE_MISC0_IDDQ, 0);
         IODelay(5);
-        switch_mmio_rmw32(car, PLLRE_BASE, PLLRE_MNP_MASK, mnp);
-        switch_mmio_rmw32(car, PLLRE_BASE, 0, PLL_ENABLE);
+        switch_car_rmw(PLLRE_BASE, PLLRE_MNP_MASK, mnp);
+        switch_car_rmw(PLLRE_BASE, 0, PLL_ENABLE);
         IOSleep(kPllreLockMS);
         if (!(switch_mmio_read32(car, PLLRE_MISC0) & PLLRE_MISC0_LOCK))
             return 0;
@@ -149,15 +178,10 @@ bool Controller::powerOn(char *why, size_t whySize)
 
     // L4T's init table (clk-tegra210.c:3753-3759): host core 102 MHz from PLLP_OUT_XUSB, the falcon from PLL_RE_OUT at
     // up to 336 MHz, FS 48 MHz from PLLU, SS 120 MHz from PLLU's 480 MHz branch.
-    switch_mmio_write32(car, CLK_SOURCE_XUSB_CORE_HOST,
-                        (switch_mmio_read32(car, CLK_SOURCE_XUSB_CORE_HOST) & 0x1fffff00u) | 1u << 29 | 6);
-    switch_mmio_write32(car, CLK_SOURCE_XUSB_FALCON,
-                        (switch_mmio_read32(car, CLK_SOURCE_XUSB_FALCON) & 0x1fffff00u) | FALCON_SRC_PLLRE_OUT |
-                            kFalconDivider);
-    switch_mmio_write32(car, CLK_SOURCE_XUSB_FS,
-                        (switch_mmio_read32(car, CLK_SOURCE_XUSB_FS) & 0x1fffff00u) | 2u << 29);
-    switch_mmio_write32(car, CLK_SOURCE_XUSB_SS,
-                        (switch_mmio_read32(car, CLK_SOURCE_XUSB_SS) & 0x1fffff00u) | 3u << 29 | 6);
+    switch_car_rmw(CLK_SOURCE_XUSB_CORE_HOST, ~0x1fffff00u, 1u << 29 | 6);
+    switch_car_rmw(CLK_SOURCE_XUSB_FALCON, ~0x1fffff00u, FALCON_SRC_PLLRE_OUT | kFalconDivider);
+    switch_car_rmw(CLK_SOURCE_XUSB_FS, ~0x1fffff00u, 2u << 29);
+    switch_car_rmw(CLK_SOURCE_XUSB_SS, ~0x1fffff00u, 3u << 29 | 6);
 
     switch_padctl_modify(padctl, USB2_PAD_MUX, 3u << 18 | 3u, 1u << 18 | 1u);  // bias pad and OTG pad 0 to XUSB
     if (switch_mmio_read32(padctl, OTG_PAD0_CTL_0) & (OTG_PAD_PD | OTG_PAD_PD_ZI))
@@ -176,10 +200,10 @@ bool Controller::powerOn(char *why, size_t whySize)
     switch_mmio_write32(car, RST_DEV_U_CLR, U_XUSB_HOST);
     IODelay(2);
     // tegra_xhci_exit_elpg: back from SC7, the host role's ID override goes back on before the configuration.
-    if (contextSaved && hostRole) {
-        const SwitchPadctlLocked locked;
+    if (contextSaved && hostRole)
         groundId();
-    }
+
+    __atomic_store_n(&mailboxHang, false, __ATOMIC_RELEASE);
 
     // The xHCI's BAR as memory-mapped space, posted writes (Tegra X1 TRM 22.8.4 step 9: FPCI_BAR0_ACCESS_TYPE 0); Linux
     // leaves the reset value, non-posted I/O or config access.
@@ -199,19 +223,30 @@ bool Controller::powerOn(char *why, size_t whySize)
     }
     if (contextSaved)
         restoreContext();
-    isPowered = true;
+    {
+        const IOInterruptState irq = lockMmio();
+        __atomic_store_n(&isPowered, true, __ATOMIC_RELEASE);
+        unlockMmio(irq);
+    }
     return true;
 }
 
-// tegra210_xusb_padctl_id_override: a VBUS override that is on goes off first, 1-2 ms, then ID grounded. Pad
-// controller lock held.
+// tegra210_xusb_padctl_id_override: a VBUS override that is on goes off first, 1-2 ms, then ID grounded.
+// Drops the pad controller lock across IOSleep so concurrent pad users do not stall.
 void Controller::groundId()
 {
-    const uint32_t v = switch_mmio_read32(padctl, XUSB_USB2_VBUS_ID);
-    if (v & XUSB_VBUS_ID_VBUS_ON) {
-        switch_mmio_write32(padctl, XUSB_USB2_VBUS_ID, xusb_vbus_id_drop_vbus(v));
-        IOSleep(kVbusOffMS);
+    bool waitVbus = false;
+    {
+        const SwitchPadctlLocked locked;
+        const uint32_t v = switch_mmio_read32(padctl, XUSB_USB2_VBUS_ID);
+        if (v & XUSB_VBUS_ID_VBUS_ON) {
+            switch_mmio_write32(padctl, XUSB_USB2_VBUS_ID, xusb_vbus_id_drop_vbus(v));
+            waitVbus = true;
+        }
     }
+    if (waitVbus)
+        IOSleep(kVbusOffMS);
+    const SwitchPadctlLocked locked;
     switch_mmio_write32(padctl, XUSB_USB2_VBUS_ID, xusb_vbus_id_host(switch_mmio_read32(padctl, XUSB_USB2_VBUS_ID)));
 }
 
@@ -237,21 +272,34 @@ void Controller::setHostRole(bool host)
 {
     hostRole = host;
     padctlUp();
-    const SwitchPadctlLocked locked;
-    switch_mmio_rmw32(padctl, XUSB_USB2_PORT_CAP, kPort0CapFields, XUSB_PORT0_CAP_OTG);
-    if (!host) {
-        switch_mmio_write32(padctl, XUSB_USB2_VBUS_ID,
-                            xusb_vbus_id_device(switch_mmio_read32(padctl, XUSB_USB2_VBUS_ID)));
-        return;
+    {
+        const SwitchPadctlLocked locked;
+        switch_mmio_rmw32(padctl, XUSB_USB2_PORT_CAP, kPort0CapFields, XUSB_PORT0_CAP_OTG);
+        if (!host) {
+            switch_mmio_write32(padctl, XUSB_USB2_VBUS_ID,
+                                xusb_vbus_id_device(switch_mmio_read32(padctl, XUSB_USB2_VBUS_ID)));
+            return;
+        }
     }
     groundId();
-    const uint32_t ctl0 = switch_mmio_read32(padctl, XUSB_CHRG_OTGPAD0_CTL0);
-    const uint32_t ctl1 = switch_mmio_read32(padctl, XUSB_CHRG_OTGPAD0_CTL1);
-    const uint32_t ocMap = switch_mmio_read32(padctl, XUSB_USB2_OC_MAP);
-    if (ctl0 != xusb_chrg_ctl0_host(ctl0) || ctl1 != xusb_chrg_ctl1_host(ctl1) || ocMap != xusb_oc_map_host(ocMap)) {
-        switch_mmio_write32(padctl, XUSB_CHRG_OTGPAD0_CTL0, xusb_chrg_ctl0_host(ctl0));
-        switch_mmio_write32(padctl, XUSB_CHRG_OTGPAD0_CTL1, xusb_chrg_ctl1_host(ctl1));
-        switch_mmio_write32(padctl, XUSB_USB2_OC_MAP, xusb_oc_map_host(ocMap));
+    uint32_t ctl0 = 0;
+    uint32_t ctl1 = 0;
+    uint32_t ocMap = 0;
+    bool cleared = false;
+    {
+        const SwitchPadctlLocked locked;
+        ctl0 = switch_mmio_read32(padctl, XUSB_CHRG_OTGPAD0_CTL0);
+        ctl1 = switch_mmio_read32(padctl, XUSB_CHRG_OTGPAD0_CTL1);
+        ocMap = switch_mmio_read32(padctl, XUSB_USB2_OC_MAP);
+        if (ctl0 != xusb_chrg_ctl0_host(ctl0) || ctl1 != xusb_chrg_ctl1_host(ctl1) ||
+            ocMap != xusb_oc_map_host(ocMap)) {
+            switch_mmio_write32(padctl, XUSB_CHRG_OTGPAD0_CTL0, xusb_chrg_ctl0_host(ctl0));
+            switch_mmio_write32(padctl, XUSB_CHRG_OTGPAD0_CTL1, xusb_chrg_ctl1_host(ctl1));
+            switch_mmio_write32(padctl, XUSB_USB2_OC_MAP, xusb_oc_map_host(ocMap));
+            cleared = true;
+        }
+    }
+    if (cleared) {
         IOLog("SwitchUSB: host role: pad 0 had charger-detect or over-current settings left (CHRG_OTGPAD0 %#x/%#x, "
               "USB2_OC_MAP %#x), now %#x/%#x, %#x\n",
               ctl0, ctl1, ocMap, xusb_chrg_ctl0_host(ctl0), xusb_chrg_ctl1_host(ctl1), xusb_oc_map_host(ocMap));

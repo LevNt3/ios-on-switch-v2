@@ -8,6 +8,9 @@
 .global switch_a3_attach
 .extern switch_a3_state
 .extern switch_a3_initialize
+#if defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
+.extern switch_a3_reclaim_init
+#endif
 .extern switch_a3_island_end
 
 .thumb_func
@@ -52,6 +55,9 @@ switch_a3_attach:
     push {r0-r3, r12, lr}
     mov r0, r4
     bl switch_a3_initialize
+#if defined(SWITCH_A3_CANDIDATE) && SWITCH_A3_CANDIDATE
+    bl switch_a3_reclaim_init
+#endif
     pop {r0-r3, r12, lr}
     mov r0, r4
     add sp, #68

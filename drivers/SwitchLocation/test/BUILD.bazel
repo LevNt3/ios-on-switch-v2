@@ -1,0 +1,45 @@
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+lint_files()
+
+copy_file(
+    name = "location_source",
+    src = "//drivers/SwitchLocation:SwitchLocation.mm",
+    out = "SwitchLocation.cpp",
+)
+
+copy_file(
+    name = "location_header",
+    src = "//drivers/SwitchLocation:SwitchLocation.h",
+    out = "SwitchLocation.h",
+)
+
+copy_file(
+    name = "location_tests",
+    src = "LocationTests.mm",
+    out = "host/LocationTests.cpp",
+)
+
+host_test(
+    name = "location_test",
+    srcs = [
+        ":location_header",
+        ":location_source",
+        ":location_tests",
+    ],
+    copts = [
+        "-x",
+        "objective-c++",
+        "-fobjc-arc",
+        "-UNDEBUG",
+    ],
+    defines = ["SWITCH_LOCATION_TEST=1"],
+    gtest_main = False,
+    linkopts = [
+        "-framework",
+        "Foundation",
+    ],
+    deps = ["//kits/SwitchObjC:headers"],
+)

@@ -17,9 +17,16 @@ bool tegra_dfll_fake_refuse_map[TEGRA_DFLL_FAKE_BLOCKS];
 struct tegra_dfll_fake_write tegra_dfll_fake_car_log[512];
 unsigned tegra_dfll_fake_car_writes;
 
+#define CAR_CCLK_BURST_POLICY 0x020
+#define CAR_PLLP_OUTB 0x0a8
+#define CAR_CLK_OUT_ENB_Y 0x298
+#define CAR_RST_DEVICES_Y 0x2a4
 #define CAR_RST_DEVICES_W 0x35c
 #define CAR_CLK_OUT_ENB_W 0x364
+#define CAR_CCLKG_BURST_POLICY 0x368
+#define CAR_Y_PLLP_OUT_CPU BIT(31)
 #define CAR_W_DVFS BIT(27)
+#define CAR_PLLP_OUT4_RUNNING (3u << 16)
 
 static uint32_t blocks[TEGRA_DFLL_FAKE_BLOCKS][0x1000 / 4];
 static const uint64_t block_pa[TEGRA_DFLL_FAKE_BLOCKS] = {0x60006000, 0x7000f800, 0x70000800,
@@ -43,14 +50,17 @@ void tegra_dfll_fake_console(void)
 		0x12120;  // HIDREV: T210B01 (0x21), major 2, minor 1
 	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, 0x014) =
 		BIT(15);  // CLK_OUT_ENB_H: I2C5 clocked, out of reset
+	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_PLLP_OUTB) =
+		0x00030003u;  // PLLP_OUTB: OUT4 enabled, 408 MHz
 	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, 0x128) = 0x13;  // CLK_SOURCE_I2C5: PLLP / 20
 	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, 0x0e0) =
-		BIT(30) | BIT(27);  // PLLX_BASE: enabled, locked
-	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, 0x020) =
-		BIT(29) | (8u << 4);  // CCLK_BURST_POLICY: RUN on PLLX
-	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, 0x368) =
-		BIT(29) | (8u << 4);  // CCLKG_BURST_POLICY: the same
+		BIT(30) | BIT(27) | (2u << 20) | (156u << 8) | 2u;  // PLLX_BASE: 998.4 MHz, locked
+	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_CCLK_BURST_POLICY) =
+		BIT(29) | 0x8888u;  // CCLK_BURST_POLICY: RUN on PLLX
+	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_CCLKG_BURST_POLICY) =
+		BIT(29) | 0x8888u;  // CCLKG_BURST_POLICY: the same
 	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_I2C5, 0x000) = BIT(17);  // I2C_CNFG: multi-master
+	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, 0x200) = 0x4au;    // LUT[0]: matches fake PMIC
 	tegra_dfll_fake.speedo_id = 0;
 	tegra_dfll_fake.speedo_value = 1659;
 	tegra_dfll_fake.process_id = 0;
@@ -70,6 +80,25 @@ static bool cl_dvfs_unsafe(void)
 	       !(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_CLK_OUT_ENB_W) & CAR_W_DVFS);
 }
 
+static bool cclk_unclocked(void)
+{
+	const uint32_t policy = *tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_CCLKG_BURST_POLICY);
+	const uint32_t state = policy & (0xfu << 28);
+	const uint32_t src = (policy >> (state == BIT(28) ? 0u : 4u)) & 0xfu;
+
+	if (src == 4u)
+		return true;
+	if (src == 5u) {
+		return (*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_PLLP_OUTB) &
+			CAR_PLLP_OUT4_RUNNING) != CAR_PLLP_OUT4_RUNNING ||
+		       !(*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_CLK_OUT_ENB_Y) &
+			 CAR_Y_PLLP_OUT_CPU) ||
+		       (*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_RST_DEVICES_Y) &
+			CAR_Y_PLLP_OUT_CPU) != 0;
+	}
+	return false;
+}
+
 static void car_log(uint32_t offset, uint32_t value)
 {
 	if (tegra_dfll_fake_car_writes <
@@ -78,7 +107,7 @@ static void car_log(uint32_t offset, uint32_t value)
 			(struct tegra_dfll_fake_write){offset, value};
 }
 
-/* The CAR's _SET/_CLR pairs for banks L, H, U (0x300..0x33c), V, W (0x430..0x44c) and their registers. */
+/* The CAR's _SET/_CLR pairs for banks L, H, U (0x300..0x33c), V, W (0x430..0x44c), Y (0x298..0x2ac). */
 static void car_write(uint32_t offset, uint32_t value)
 {
 	static const struct {
@@ -86,7 +115,7 @@ static void car_write(uint32_t offset, uint32_t value)
 	} banks[] = {
 		{0x300, 0x320, 0x004, 0x010}, {0x308, 0x328, 0x008, 0x014},
 		{0x310, 0x330, 0x00c, 0x018}, {0x430, 0x440, 0x358, 0x360},
-		{0x438, 0x448, 0x35c, 0x364},
+		{0x438, 0x448, 0x35c, 0x364}, {0x2a8, 0x29c, 0x2a4, 0x298},
 	};
 
 	unsigned int i = 0;
@@ -108,9 +137,15 @@ static void car_write(uint32_t offset, uint32_t value)
 			tegra_dfll_fake.car_direct_writes++;
 	}
 	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, offset) = value;
+	if (offset == CAR_CCLKG_BURST_POLICY)
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_CCLK_BURST_POLICY) = value;
+	else if (offset == CAR_CCLK_BURST_POLICY)
+		*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_CAR, CAR_CCLKG_BURST_POLICY) = value;
 written:
 	if (cl_dvfs_unsafe())
 		tegra_dfll_fake.cl_dvfs_unsafe++;
+	if (cclk_unclocked())
+		tegra_dfll_fake.cclk_stopped++;
 }
 
 static volatile uint32_t *model_reg(uintptr_t address, enum tegra_dfll_fake_block *block)
@@ -236,6 +271,11 @@ void *switch_linux_call_alloc(void (*fn)(void *arg), void *arg)
 void *switch_linux_call_alloc_deferrable(void (*fn)(void *arg), void *arg)
 {
 	return switch_linux_malloc(1, 1);
+}
+
+void switch_linux_call_free(void *call)
+{
+	switch_linux_free(call);
 }
 
 bool switch_linux_call_cancel(void *call)

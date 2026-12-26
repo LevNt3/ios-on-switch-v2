@@ -7,8 +7,10 @@
 #include <IOKit/IOLocks.h>
 
 struct switch_dma_buffer;
+struct SwitchHost1xDisplayStream;
 
 bool switch_host1x_channels_alloc(volatile uint8_t *host, volatile uint8_t *sync, IOLock *lock);
+void switch_host1x_channels_free();
 // Every channel's push buffer and arena, the only memory host1x fetches: up to `room` of them into `out`.
 uint32_t switch_host1x_channels_buffers(const switch_dma_buffer **out, uint32_t room);
 // After alloc, before the first program: host1x's command DMA through the SMMU (SwitchHost1xSmmu.cpp), reaching those
@@ -22,6 +24,8 @@ void switch_host1x_channels_program(uint32_t clockKHz);
 // waits would not run.
 uint32_t switch_host1x_channels_filter_stuck();
 // Suspend: every channel stopped; submits fail until program.
+SwitchHost1xDisplayStream *switch_host1x_channels_stop_locked();
+void switch_host1x_channels_finish_stop(SwitchHost1xDisplayStream *cancelled);
 void switch_host1x_channels_stop();
 
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)

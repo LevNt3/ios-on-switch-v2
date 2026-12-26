@@ -142,14 +142,11 @@ struct TextureShapesDepthTest: HWTest {
             throw TestFailure("no depth state")
         }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .load
-            pass.depthAttachment.storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                depth: depth,
+                depthLoad: .load
+            ))!
             encoder.setRenderPipelineState(state)
             encoder.setDepthStencilState(depthState)
             var corners = GPU.fullScreen

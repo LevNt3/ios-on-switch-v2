@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwitchVICTurnRun.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include <IOKit/IOLib.h>
 #include <os/log.h>
 #include <string.h>
@@ -15,7 +15,7 @@ extern "C" IOReturn switch_display_landscape_run_call(const IOExternalMethodArgu
 namespace {
 SwitchVICTurnCounters gCounters;
 int gTestPid = -1;
-#if defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 constexpr unsigned kShapes = 32;
 uint64_t gShapes[kShapes];
 
@@ -61,7 +61,7 @@ void fourcc(char out[5], uint32_t f)
 void switch_vic_turn_request_seen(const TegraVICRequest &r, const TegraVICSurfaceDesc &s, const TegraVICSurfaceDesc &d,
                                   int pid)
 {
-#if defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     if (!firstOf(shapeOf(r, s, d, pid)))
         return;
     char name[32] = {}, from[5], to[5];
@@ -85,14 +85,24 @@ void switch_vic_turn_request_seen(const TegraVICRequest &r, const TegraVICSurfac
 #endif
 }
 
-uint8_t switch_vic_turn_origin(int pid)
+bool switch_vic_is_backboardd()
 {
     char name[32] = {};
     proc_selfname(name, sizeof(name));
-    if (!strcmp(name, "backboardd"))
+    return strcmp(name, "backboardd") == 0;
+}
+
+uint8_t switch_vic_turn_origin_cached(bool isBackboardd, int pid)
+{
+    if (isBackboardd)
         return SWITCH_DISPLAY_LANDSCAPE_ORIGIN_DISPLAY_SERVER;
     return pid == __atomic_load_n(&gTestPid, __ATOMIC_RELAXED) ? SWITCH_DISPLAY_LANDSCAPE_ORIGIN_TEST
                                                                : SWITCH_DISPLAY_LANDSCAPE_ORIGIN_OTHER;
+}
+
+uint8_t switch_vic_turn_origin(int pid)
+{
+    return switch_vic_turn_origin_cached(switch_vic_is_backboardd(), pid);
 }
 
 void switch_vic_turn_count(uint8_t origin, bool submitted, bool turned, bool eventTurn, uint64_t ticks)
@@ -104,7 +114,8 @@ void switch_vic_turn_count(uint8_t origin, bool submitted, bool turned, bool eve
         __atomic_add_fetch(&gCounters.turns[at], 1u, __ATOMIC_RELAXED);
     if (eventTurn)
         __atomic_add_fetch(&gCounters.eventTurns[at], 1u, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&gCounters.ticks, ticks, __ATOMIC_RELAXED);
+    if (ticks)
+        __atomic_add_fetch(&gCounters.ticks, ticks, __ATOMIC_RELAXED);
 }
 
 extern "C" void switch_vic_turn_counters(SwitchVICTurnCounters *out)

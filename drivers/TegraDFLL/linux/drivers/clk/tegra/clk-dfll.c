@@ -383,6 +383,8 @@ struct tegra_dfll {
 	struct hrtimer			tune_timer;
 	ktime_t				tune_delay;
 	ktime_t				tune_ramp_delay;
+	unsigned int			tune_retries;
+	u32				rate_req_seq;
 
 	/* Parameters from DT */
 	u32				droop_ctrl;
@@ -816,6 +818,7 @@ static void dfll_set_close_loop_config(struct tegra_dfll *td,
 	case DFLL_TUNE_LOW:
 		if (dfll_tune_target(td, req->rate) > DFLL_TUNE_LOW) {
 			td->tune_range = DFLL_TUNE_WAIT_DFLL;
+			td->tune_retries = 0;
 			if (!timekeeping_suspended)
 				hrtimer_start(&td->tune_timer, td->tune_delay,
 					      HRTIMER_MODE_REL);
@@ -860,16 +863,24 @@ static void dfll_set_close_loop_config(struct tegra_dfll *td,
  * reach tune_high_out_min, then waits for the PMIC to react to the
  * command.  No return value.
  */
+#define DFLL_TUNE_MAX_RETRIES 50
+
 static enum hrtimer_restart dfll_tune_timer_cb(struct hrtimer *timer)
 {
 	struct tegra_dfll *td;
-	u32 out_min, out_last;
+	u32 out_min = 0, out_last = 0;
 	bool use_ramp_delay;
+	bool timed_out = false;
 	unsigned long flags;
 
 	td = container_of(timer, struct tegra_dfll, tune_timer);
 
 	spin_lock_irqsave(&td->lock, flags);
+
+	if (td->mode != DFLL_CLOSED_LOOP) {
+		spin_unlock_irqrestore(&td->lock, flags);
+		return HRTIMER_NORESTART;
+	}
 
 	if (td->tune_range == DFLL_TUNE_WAIT_DFLL) {
 		out_min = td->lut_min;
@@ -886,12 +897,22 @@ static enum hrtimer_restart dfll_tune_timer_cb(struct hrtimer *timer)
 		if (use_ramp_delay &&
 		    (out_last >= td->tune_high_out_min) &&
 		    (out_min >= td->tune_high_out_min)) {
+			td->tune_retries = 0;
 			td->tune_range = DFLL_TUNE_WAIT_PMIC;
 			hrtimer_start(&td->tune_timer, td->tune_ramp_delay,
 				      HRTIMER_MODE_REL);
-		} else {
+		} else if (td->tune_retries < DFLL_TUNE_MAX_RETRIES) {
+			td->tune_retries++;
 			hrtimer_start(&td->tune_timer, td->tune_delay,
 				      HRTIMER_MODE_REL);
+		} else {
+			u8 low_min;
+
+			timed_out = true;
+			dfll_tune_low(td);
+			low_min = dfll_get_output_min(td);
+			if (td->lut_min != low_min)
+				dfll_set_output_limits(td, low_min, td->lut_max);
 		}
 	} else if (td->tune_range == DFLL_TUNE_WAIT_PMIC) {
 		dfll_tune_high(td);
@@ -899,6 +920,11 @@ static enum hrtimer_restart dfll_tune_timer_cb(struct hrtimer *timer)
 	pr_debug("%s: dvco tuning state %d\n", __func__, td->tune_range);
 
 	spin_unlock_irqrestore(&td->lock, flags);
+
+	if (timed_out)
+		dev_warn(td->dev,
+			 "dfll tune-high timed out (out_last %u, out_min %u, need %u)\n",
+			 out_last, out_min, td->tune_high_out_min);
 
 	return HRTIMER_NORESTART;
 }
@@ -1205,7 +1231,32 @@ static int dfll_wait_monitor_data(struct tegra_dfll *td, u32 *reg)
 			*reg = readl_relaxed(td->base + DFLL_MONITOR_DATA);
 			return (*reg & DFLL_MONITOR_DATA_NEW_MASK) ? 0 : tdfll_poll_timed_out();
 		}
+		udelay(sample_period / 2);
+	}
+}
+
+static int dfll_wait_monitor_data_locked(struct tegra_dfll *td, u32 *reg,
+					 unsigned long *flags, u32 seq)
+{
+	int sample_period;
+	u64 end;
+
+	sample_period = DIV_ROUND_UP(1000000, td->sample_rate);
+	end = switch_linux_nanotime() + (u64)(sample_period * 2) * NSEC_PER_USEC;
+
+	for (;;) {
+		*reg = readl_relaxed(td->base + DFLL_MONITOR_DATA);
+		if (*reg & DFLL_MONITOR_DATA_NEW_MASK)
+			return 0;
+		if (switch_linux_nanotime() > end) {
+			*reg = readl_relaxed(td->base + DFLL_MONITOR_DATA);
+			return (*reg & DFLL_MONITOR_DATA_NEW_MASK) ? 0 : tdfll_poll_timed_out();
+		}
+		spin_unlock_irqrestore(&td->lock, *flags);
 		usleep_range(sample_period / 2, sample_period);
+		spin_lock_irqsave(&td->lock, *flags);
+		if (td->mode != DFLL_CLOSED_LOOP || td->rate_req_seq != seq)
+			return -EAGAIN;
 	}
 }
 
@@ -1214,6 +1265,28 @@ static int dfll_get_monitor_data(struct tegra_dfll *td, u32 *reg)
 	u32 val;
 
 	dfll_wait_monitor_data(td, reg);
+	*reg &= DFLL_MONITOR_DATA_VAL_MASK;
+
+	val = dfll_readl(td, DFLL_MONITOR_DATA) & DFLL_MONITOR_DATA_VAL_MASK;
+	if (abs(*reg - val) <= 2)
+		return 0;
+
+	*reg = dfll_readl(td, DFLL_MONITOR_DATA) & DFLL_MONITOR_DATA_VAL_MASK;
+	if (abs(*reg - val) <= 2)
+		return 0;
+
+	return -EINVAL;
+}
+
+static int dfll_get_monitor_data_locked(struct tegra_dfll *td, u32 *reg,
+					unsigned long *flags, u32 seq)
+{
+	u32 val;
+	int err;
+
+	err = dfll_wait_monitor_data_locked(td, reg, flags, seq);
+	if (err == -EAGAIN)
+		return -EAGAIN;
 	*reg &= DFLL_MONITOR_DATA_VAL_MASK;
 
 	val = dfll_readl(td, DFLL_MONITOR_DATA) & DFLL_MONITOR_DATA_VAL_MASK;
@@ -1299,13 +1372,15 @@ static void dfll_invalidate_one_shot(struct tegra_dfll *td)
  * Opportunistic calibrate implements s/w closed loop that updates calibrate
  * targets if DFLL is already at floor voltage because of low frequency request.
  */
-static void dfll_calibrate(struct tegra_dfll *td)
+static void dfll_calibrate(struct tegra_dfll *td, unsigned long *flags)
 {
 	u32 val, data;
+	u32 seq = td->rate_req_seq;
 	ktime_t now;
 	unsigned long rate, pinned_rate;
 	unsigned long rate_min = td->dvco_rate_min;
 	u8 out_min = dfll_get_output_min(td);
+	int err;
 
 	if (!td->calibration_delay || (td->cfg_flags & DFLL_ONE_SHOT_CALIBRATE))
 		return;
@@ -1371,8 +1446,13 @@ static void dfll_calibrate(struct tegra_dfll *td)
 	dfll_set_monitor_mode(td, DFLL_FREQ);
 
 	/* Defer calibration if data reading is not consistent */
-	dfll_get_monitor_data(td, &data);
-	if (dfll_get_monitor_data(td, &data) < 0) {
+	err = dfll_get_monitor_data_locked(td, &data, flags, seq);
+	if (err == -EAGAIN)
+		return;
+	err = dfll_get_monitor_data_locked(td, &data, flags, seq);
+	if (err == -EAGAIN)
+		return;
+	if (err < 0) {
 		calibration_timer_retry(td);
 		return;
 	}
@@ -1393,10 +1473,19 @@ static void dfll_calibrate(struct tegra_dfll *td)
 		/* Get last output (there is no such thing as pending PWM) */
 		/* Defer calibration if data reading is not consistent */
 		dfll_set_monitor_mode(td, DFLL_OUTPUT_VALUE);
-		if (dfll_get_monitor_data(td, &val) < 0) {
+		err = dfll_get_monitor_data_locked(td, &val, flags, seq);
+		if (err == -EAGAIN)
+			return;
+		if (err < 0) {
 			calibration_timer_retry(td);
 			return;
 		}
+	}
+
+	if ((td->tune_range > DFLL_TUNE_LOW) &&
+	    (td->tune_range < DFLL_TUNE_HIGH)) {
+		calibration_timer_retry(td);
+		return;
 	}
 
 	if (td->cfg_flags & DFLL_CALIBRATE_FORCE_VMIN) {
@@ -2020,7 +2109,9 @@ static void dfll_set_frequency_request(struct tegra_dfll *td,
  * -EPERM if the DFLL driver has not yet been initialized, or -EINVAL
  * if @rate is outside the DFLL's tunable range.
  */
-static bool dfll_needs_calibration(struct tegra_dfll *td)
+static bool dfll_needs_calibration(struct tegra_dfll *td,
+				   unsigned long prev_rate,
+				   bool tune_crossed)
 {
 	int floor_idx = td->thermal_floor_index;
 	u8 out_min = dfll_get_output_min(td);
@@ -2028,7 +2119,9 @@ static bool dfll_needs_calibration(struct tegra_dfll *td)
 		? (td->tune_high_dvco_rate_floors[floor_idx] != 0)
 		: (td->dvco_rate_floors[floor_idx] != 0);
 
-	if (!calibrated)
+	if (!calibrated || tune_crossed)
+		return true;
+	if (td->last_req.rate < prev_rate)
 		return true;
 	if (td->last_req.dvco_target_rate <= td->dvco_rate_min + td->ref_rate / 2)
 		return true;
@@ -2042,6 +2135,7 @@ static int dfll_request_rate(struct tegra_dfll *td, unsigned long rate)
 	int ret;
 	struct dfll_rate_req req;
 	bool dvco_min_updated;
+	const unsigned long prev_rate = td->last_req.rate;
 
 	if (td->mode == DFLL_UNINITIALIZED) {
 		dev_err(td->dev, "%s: Cannot set DFLL rate in %s mode\n",
@@ -2071,16 +2165,18 @@ static int dfll_request_rate(struct tegra_dfll *td, unsigned long rate)
 
 	td->last_unrounded_rate = rate;
 	td->last_req = req;
+	td->rate_req_seq++;
 
 	if (td->mode == DFLL_CLOSED_LOOP) {
 		dfll_set_close_loop_config(td, &td->last_req);
 		dfll_set_frequency_request(td, &td->last_req);
-		/* SWITCH: defer opportunistic calibration to the timer, and only arm it when uncalibrated or
-		 * near/at the DVCO floor so upward ramps never block on monitor sleeps. */
-		if (dfll_needs_calibration(td)) {
+		/* SWITCH: defer opportunistic calibration to the timer so upward ramps never block on
+		 * monitor sleeps; keep it armed across downward steps and tune crossings. */
+		if (dfll_needs_calibration(td, prev_rate, dvco_min_updated)) {
 			td->calibration_retries = 0;
 			calibration_timer_update(td);
 		} else {
+			dfll_set_force_output_enabled(td, false);
 			del_timer(&td->calibration_timer);
 		}
 	}
@@ -2105,15 +2201,18 @@ unsigned long dfll_request_get(struct tegra_dfll *td)
 static void calibration_timer_cb(unsigned long data)
 {
 	unsigned long rate_min, flags;
+	u32 seq;
 	struct tegra_dfll *td = (struct tegra_dfll *)data;
 
 	spin_lock_irqsave(&td->lock, flags);
 
+	seq = td->rate_req_seq;
 	rate_min = td->dvco_rate_min;
-	dfll_calibrate(td);
+	dfll_calibrate(td, &flags);
 
-	if ((rate_min != td->dvco_rate_min) ||
-	    (td->cfg_flags & DFLL_ONE_SHOT_CALIBRATE))
+	if (td->mode == DFLL_CLOSED_LOOP && td->rate_req_seq == seq &&
+	    ((rate_min != td->dvco_rate_min) ||
+	     (td->cfg_flags & DFLL_ONE_SHOT_CALIBRATE)))
 		dfll_request_rate(td, dfll_request_get(td));
 
 	pr_debug("%s: dvco min in %lu / out %lu\n", __func__, rate_min,
@@ -2220,6 +2319,7 @@ static int _dfll_lock(struct tegra_dfll *td)
 		dfll_set_close_loop_config(td, req);
 		dfll_set_frequency_request(td, req);
 		dfll_set_force_output_enabled(td, false);
+		td->rate_req_seq++;
 		td->calibration_retries = 0;
 		calibration_timer_update(td);
 
@@ -2244,6 +2344,7 @@ static int _dfll_unlock(struct tegra_dfll *td)
 {
 	switch (td->mode) {
 	case DFLL_CLOSED_LOOP:
+		td->rate_req_seq++;
 		del_timer(&td->calibration_timer);
 		hrtimer_try_to_cancel(&td->tune_timer);
 		dfll_set_open_loop_config(td);
@@ -2384,8 +2485,13 @@ static unsigned long dfll_clk_recalc_rate(struct clk_hw *hw,
 					  unsigned long parent_rate)
 {
 	struct tegra_dfll *td = clk_hw_to_dfll(hw);
+	unsigned long flags, rate;
 
-	return td->last_unrounded_rate;
+	spin_lock_irqsave(&td->lock, flags);
+	rate = td->last_unrounded_rate;
+	spin_unlock_irqrestore(&td->lock, flags);
+
+	return rate;
 }
 
 /* Must use determine_rate since it allows for rates exceeding 2^31-1 */
@@ -2394,9 +2500,12 @@ static int dfll_clk_determine_rate(struct clk_hw *hw,
 {
 	struct tegra_dfll *td = clk_hw_to_dfll(hw);
 	struct dfll_rate_req req;
+	unsigned long flags;
 	int ret;
 
+	spin_lock_irqsave(&td->lock, flags);
 	ret = dfll_calculate_rate_request(td, &req, clk_req->rate);
+	spin_unlock_irqrestore(&td->lock, flags);
 	if (ret)
 		return ret;
 
@@ -3991,6 +4100,8 @@ void tegra_dfll_resume(struct platform_device *pdev, bool on_dfll)
 	pm_runtime_get(td->dev);
 
 	/* Re-init DFLL */
+	if (td->i2c_clk)
+		td->i2c_clk_rate = clk_get_rate(td->i2c_clk);
 	dfll_init_out_if(td);
 	dfll_set_default_params(td);
 	dfll_set_open_loop_config(td);
@@ -4028,6 +4139,7 @@ int tegra_dfll_resume_tuning(struct device *dev)
 
 	if ((td->tune_range > DFLL_TUNE_LOW) &&
 	    (td->tune_range < DFLL_TUNE_HIGH)) {
+		td->tune_retries = 0;
 		hrtimer_start(&td->tune_timer, td->tune_delay,
 			      HRTIMER_MODE_REL);
 	}
@@ -4084,7 +4196,7 @@ int tegra_dfll_register(struct platform_device *pdev,
 
 	td->tune_high_dvco_rate_floors = devm_kzalloc(&pdev->dev, t_floor_size,
 						      GFP_KERNEL);
-	if (!td->dvco_rate_floors)
+	if (!td->tune_high_dvco_rate_floors)
 		return -ENOMEM;
 
 
@@ -4252,6 +4364,9 @@ struct tegra_dfll_soc_data *tegra_dfll_unregister(struct platform_device *pdev)
 			"must disable DFLL before removing driver\n");
 		return ERR_PTR(-EBUSY);
 	}
+
+	tdfll_timer_free(&td->calibration_timer);
+	tdfll_hrtimer_free(&td->tune_timer);
 
 	tegra_dfll_dev = NULL;
 

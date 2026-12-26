@@ -153,12 +153,13 @@ switch_gpu_park_reclaim_pick(uint64_t totalBytes, uint64_t cachedBytes, bool pre
 			     uint64_t demandBytes, bool spareRoom,
 			     uint64_t capBytes = SWITCH_GPU_PARKED_CAP_BYTES)
 {
+	(void)cachedBytes;
+	(void)demandBytes;
+	(void)spareRoom;
 	if (totalBytes == 0u)
 		return SwitchGpuParkReclaimPick::None;
 	if (pressure || totalBytes > capBytes)
 		return SwitchGpuParkReclaimPick::Head;
-	if (demandBytes > 0u && spareRoom && cachedBytes > 0u)
-		return SwitchGpuParkReclaimPick::OldestCached;
 	return SwitchGpuParkReclaimPick::None;
 }
 

@@ -59,6 +59,20 @@ TEST(KernelTexture, AnExtendedRangeTextureNoKernelReadsByItsCodesIsCompiledForAs
     EXPECT_EQ(gm20b::kernelTextureFormat(codes, 554, false), 554u);
 }
 
+// The surfaces Core Animation's kernels write carry the block-writes usage (0x10000) with no ShaderWrite (24B119
+// CA::OGL::MetalContext::create_surface_with_properties): a kernel may store one, so the slot it stores is keyed by
+// the texture's codes
+TEST(KernelTexture, ATextureMadeForBlockWritesIsOneAKernelMayStore)
+{
+    constexpr uint64_t kRead = 0x1, kWrite = 0x2, kTarget = 0x4, kBlockWrites = 0x10000;
+    EXPECT_TRUE(gm20b::kernelMayStore(kTarget | kRead | kBlockWrites));
+    EXPECT_TRUE(gm20b::kernelMayStore(kRead | kWrite));
+    EXPECT_FALSE(gm20b::kernelMayStore(kTarget | kRead));
+    EXPECT_FALSE(gm20b::kernelMayStore(0));
+    EXPECT_TRUE(gm20b::kernelReadsCodes(1, gm20b::kernelMayStore(kTarget | kRead | kBlockWrites), 1u << 1, 0, true));
+    EXPECT_FALSE(gm20b::kernelReadsCodes(0, gm20b::kernelMayStore(kTarget | kRead | kBlockWrites), 1u << 1, 0, true));
+}
+
 // An RGB10A8_2P_XR10 texel buffer over a surface's plane, held as BGR10_XR's words: an M4 Max's kernel stores
 // 0x27f80100 for (0.5, 0.25, -0.25, 0.75) into each word, bits 30 and 31 clear, and nothing else, and reads alpha 0. A
 // kernel that may store it is compiled for its format, whose texel buffer the translator holds as the words alone; one

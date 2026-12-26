@@ -23,11 +23,7 @@ extension PlainRows {
         )
         var shape = SIMD4<UInt32>(UInt32(s.bpp), UInt32(s.width), UInt32(s.height), UInt32(s.turn))
         return try await gpu.run(tolerateError: true) { commands in
-            let descriptor = MTLRenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = texture
-            descriptor.colorAttachments[0].loadAction = load
-            descriptor.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: load))!
             if let scissor { encoder.setScissorRect(scissor) }
             var corners = GPU.fullScreen
             encoder.setRenderPipelineState(pipeline)

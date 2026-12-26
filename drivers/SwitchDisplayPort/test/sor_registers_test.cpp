@@ -157,9 +157,8 @@ protected:
             EXPECT_EQ(r[kDpauxPadctl], b01 ? 0x23a2u : 0x24c2u);
             EXPECT_EQ(r[kPllDpCfg], 0x80000000u);
             const uint32_t profile = b01 ? 0x00282a01 : 0x00181c01;
-            EXPECT_EQ(xusbWritesTo(kPllDp),
-                      (std::vector<uint32_t>{initialBase & ~(1u << 30), profile | 1u << 18, profile,
-                                             profile | 1u << 30}));
+            EXPECT_EQ(xusbWritesTo(kPllDp), (std::vector<uint32_t>{initialBase & ~(1u << 30), profile | 1u << 18,
+                                                                   profile, profile | 1u << 30}));
             EXPECT_EQ(r[kPllDp] & ~(1u << 27), profile | 1u << 30);
             EXPECT_EQ(r[kCar + 0x594], b01 ? 0x40000000u : 0x40000020u);
             EXPECT_EQ(r[kCar + 0x59c], b01 ? 0xf600f200u : 0xf400f0dau);
@@ -169,8 +168,7 @@ protected:
             const long stopped = firstMaskedWrite(kPllDpCfg, 0xffffffff, initialCfg & ~(1u << 30));
             const long disabled = firstMaskedWrite(kPllDp, 0xffffffff, initialBase & ~(1u << 30), stopped);
             const long iddq = firstMaskedWrite(kPllDp, 0xffffffff, profile | 1u << 18, disabled);
-            const long defaults = firstMaskedWrite(kCar + 0x594, 0xffffffff,
-                                                  b01 ? 0x40000000u : 0x40000020u, iddq);
+            const long defaults = firstMaskedWrite(kCar + 0x594, 0xffffffff, b01 ? 0x40000000u : 0x40000020u, iddq);
             ASSERT_GE(stopped, 0);
             ASSERT_GE(disabled, 0);
             ASSERT_GE(iddq, 0);
@@ -259,8 +257,7 @@ TEST_F(SorRegisters, ProgramsTheB01PixelClockWithoutAFixedPostDivider)
     EXPECT_EQ(r.at(kCar + 0x574), 0xf6e0f620u);
     EXPECT_EQ(r.at(kCar + 0x578), 0x0001f680u);
     EXPECT_EQ(r.at(kCar + 0x76c), 0u);
-    const int64_t effective = ((r.at(kPllD2) >> 8) & 0xff) * 8192 + 4096 +
-                              static_cast<int16_t>(r.at(kCar + 0x578));
+    const int64_t effective = ((r.at(kPllD2) >> 8) & 0xff) * 8192 + 4096 + static_cast<int16_t>(r.at(kCar + 0x578));
     EXPECT_EQ(38400000 * effective / (8192 * 12), 74250000);
 
     sor.powerDown();
@@ -342,8 +339,8 @@ TEST_F(SorRegisters, ConfiguresTransferUnitsBeforeEnablingThePort)
     switch_dp_tu tu{};
     ASSERT_TRUE(switch_dp_tu_config(74250, 1280, 1650, link.rate, link.lanes, true, &tu));
     sor.enableLink(tu);
-    const uint32_t expected = 0x94000000u | (tu.active_polarity ? 1u << 24 : 0) | tu.active_frac << 16 |
-                              tu.active_count << 8 | tu.watermark;
+    const uint32_t expected =
+        0x94000000u | (tu.active_polarity ? 1u << 24 : 0) | tu.active_frac << 16 | tu.active_count << 8 | tu.watermark;
     const long units = firstMaskedWrite(kLinkCtl, 0x1fc, tu.tu_size << 2);
     const long config = firstMaskedWrite(kLinkConfig, 0x950f7f3f, expected);
     const long enabled = firstMaskedWrite(kLinkCtl, 1, 1);
@@ -487,14 +484,13 @@ TEST_F(SorRegisters, AttachAndWakeFollowTrmHandshakeOrder)
     switch_dp_mode mode{};
     ASSERT_TRUE(switch_dp_cta_vic(4, &mode));
     switch_dp_tu tu{};
-    ASSERT_TRUE(switch_dp_tu_config(mode.pixel_khz, mode.hactive, switch_dp_mode_htotal(&mode),
-                                    SWITCH_DP_RATE_HBR, 2, true, &tu));
+    ASSERT_TRUE(switch_dp_tu_config(mode.pixel_khz, mode.hactive, switch_dp_mode_htotal(&mode), SWITCH_DP_RATE_HBR, 2,
+                                    true, &tu));
     xusbModel().log.clear();
     ASSERT_TRUE(sor.attach(mode, tu, why, sizeof(why))) << why;
     EXPECT_EQ(xusbWritesTo(kSor + 0x018), (std::vector<uint32_t>{0u}));
     EXPECT_LT(xusbFirstWrite(kSor + 0x018), xusbFirstWrite(kSor + 0x020));
-    const uint32_t expectedHead1 =
-        ((switch_dp_mode_vtotal(&mode) - 1u) << 16) | (switch_dp_mode_htotal(&mode) - 1u);
+    const uint32_t expectedHead1 = ((switch_dp_mode_vtotal(&mode) - 1u) << 16) | (switch_dp_mode_htotal(&mode) - 1u);
     EXPECT_EQ(xusbModel().registers.at(kSor + 0x020), expectedHead1);
     const long seq0 = firstMaskedWrite(kSor + 0x088, 0xffffffff, 0x0080a001u);
     const long seq8 = firstMaskedWrite(kSor + 0x0a8, 0xffffffff, 0x0080a001u);
@@ -560,9 +556,113 @@ TEST_F(SorRegisters, PacksTheConfiguredCrossbarDriveBytes)
     sor.drive(train, out);
     EXPECT_EQ(r.at(kTpg), 0x50505050u);
 }
+
+TEST_F(SorRegisters, DpauxNonBlockingPowerUpStepsMatchSyncSequence)
+{
+    auto &r = xusbModel().registers;
+    r[kPmc + 0x038] = 0;
+    xusbModel().log.clear();
+    TegraDpaux1 aux;
+    ASSERT_TRUE(aux.powerUpBegin(why, sizeof(why))) << why;
+    aux.powerUpDeassert();
+    aux.powerUpFinish();
+    EXPECT_NE(r[kPmc + 0x038] & (1u << 17), 0u);
+    const long resetAssert = firstMaskedWrite(kCar + 0x2a8, 1u << 15, 1u << 15);
+    const long clkEnable = firstMaskedWrite(kCar + 0x29c, 1u << 15, 1u << 15, resetAssert);
+    const long resetDeassert = firstMaskedWrite(kCar + 0x2ac, 1u << 15, 1u << 15, clkEnable);
+    const long padConfig = xusbFirstWrite(kDpauxPadctl);
+    ASSERT_GE(resetAssert, 0);
+    ASSERT_GE(clkEnable, 0);
+    ASSERT_GE(resetDeassert, 0);
+    ASSERT_GE(padConfig, 0);
+    EXPECT_LT(resetAssert, clkEnable);
+    EXPECT_LT(clkEnable, resetDeassert);
+    EXPECT_LT(resetDeassert, padConfig);
 }
 
-extern "C" int tegra_i2c_write(unsigned, uint8_t, uint8_t, const void *, size_t)
+TEST_F(SorRegisters, AsyncStepStateMachinesYieldPendingUntilHardwareClears)
 {
+    auto &r = xusbModel().registers;
+    ASSERT_TRUE(sor.powerUpHardwareBegin(why, sizeof(why))) << why;
+    sor.powerUpHardwareFinish();
+    ASSERT_TRUE(sor.pixelClock(74250, why, sizeof(why))) << why;
+
+    // Hold lane sequencer busy across the first poll, then release it.
+    r[kLaneSeq] = 1u << 28;
+    const switch_dp_link link{SWITCH_DP_RATE_HBR, 2};
+    ASSERT_TRUE(sor.startLinkSetup(link, true, why, sizeof(why))) << why;
+    EXPECT_EQ(sor.startLinkStep(why, sizeof(why)), TegraSor1::PollStatus::Pending);
+    r[kLaneSeq] = 0;
+    EXPECT_EQ(sor.startLinkStep(why, sizeof(why)), TegraSor1::PollStatus::Done);
+
+    switch_dp_mode mode{};
+    ASSERT_TRUE(switch_dp_cta_vic(4, &mode));
+    switch_dp_tu tu{};
+    ASSERT_TRUE(switch_dp_tu_config(mode.pixel_khz, mode.hactive, switch_dp_mode_htotal(&mode), SWITCH_DP_RATE_HBR, 2,
+                                    true, &tu));
+    sor.enableLink(tu);
+
+    // Hold SOR_PWR busy for one poll during attachStep, then clear it.
+    const auto origAfterWrite = xusbModel().afterWrite;
+    xusbModel().afterWrite = [prev = origAfterWrite](uintptr_t addr, uint32_t value) {
+        if (addr == kSor + 0x054)
+            return;
+        if (prev)
+            prev(addr, value);
+    };
+    sor.attachBegin(mode, tu);
+    EXPECT_EQ(sor.attachStep(why, sizeof(why)), TegraSor1::PollStatus::Pending);
+    r[kSor + 0x054] &= ~(1u << 31);
+    EXPECT_EQ(sor.attachStep(why, sizeof(why)), TegraSor1::PollStatus::Done);
+    xusbModel().afterWrite = origAfterWrite;
+
+    sor.wakeBegin();
+    EXPECT_EQ(sor.wakeStep(why, sizeof(why)), TegraSor1::PollStatus::Done);
+    EXPECT_EQ(sor.detachHeadBegin(), TegraSor1::PollStatus::Pending);
+    r[kSor + 0x054] |= 1u << 28;
+    EXPECT_EQ(sor.detachHeadStep(), TegraSor1::PollStatus::Done);
+    EXPECT_EQ(sor.powerDownHardwareBegin(), TegraSor1::PollStatus::Done);
+}
+
+struct LastI2cWrite {
+    unsigned bus = 0;
+    uint8_t addr = 0;
+    uint8_t reg = 0;
+    uint8_t value = 0;
+    unsigned count = 0;
+} gLastI2cWrite;
+
+TEST_F(SorRegisters, PowerDownHardwareFinishesPendingStepAndDisableLdo8WritesPmic)
+{
+    auto &r = xusbModel().registers;
+    ASSERT_TRUE(sor.powerUpHardwareBegin(why, sizeof(why))) << why;
+    sor.powerUpHardwareFinish();
+    ASSERT_TRUE(sor.pixelClock(74250, why, sizeof(why))) << why;
+
+    r[kLaneSeq] = 1u << 28;
+    EXPECT_EQ(sor.powerDownHardwareBegin(), TegraSor1::PollStatus::Pending);
+    EXPECT_NE(r[kPllD2] & (1u << 30), 0u);
+    r[kLaneSeq] = 0;
+    sor.powerDownHardware();
+    EXPECT_EQ(r[kPllD2] & (1u << 30), 0u);
+    EXPECT_EQ(r[kCar + 0x280] & (1u << 23), 0u);
+
+    gLastI2cWrite = {};
+    sor.disableLdo8();
+    EXPECT_EQ(gLastI2cWrite.count, 1u);
+    EXPECT_EQ(gLastI2cWrite.bus, TegraSor1::kPmicBus);
+    EXPECT_EQ(gLastI2cWrite.addr, TegraSor1::kPmicAddr);
+    EXPECT_EQ(gLastI2cWrite.reg, TegraSor1::kLdo8Reg);
+    EXPECT_EQ(gLastI2cWrite.value, TegraSor1::kLdo8Off);
+}
+}
+
+extern "C" int tegra_i2c_write(unsigned bus, uint8_t addr, uint8_t reg, const void *buf, size_t len)
+{
+    gLastI2cWrite.bus = bus;
+    gLastI2cWrite.addr = addr;
+    gLastI2cWrite.reg = reg;
+    gLastI2cWrite.value = (buf && len > 0) ? *static_cast<const uint8_t *>(buf) : 0;
+    ++gLastI2cWrite.count;
     return 0;
 }

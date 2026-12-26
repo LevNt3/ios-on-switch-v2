@@ -6,7 +6,7 @@
 
 namespace gm20b {
 
-constexpr uint32_t kEarlySchedulePasses = 4;
+constexpr uint32_t kEarlySchedulePasses = 2;
 
 constexpr bool earlySchedule(bool compositor, bool workerBusy, uint32_t remainingPasses, bool multiRange)
 {

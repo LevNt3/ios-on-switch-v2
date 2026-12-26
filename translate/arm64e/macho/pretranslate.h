@@ -28,10 +28,18 @@ struct a64x_pt_result {
     enum a64x_pt_status status;
     char why[128];
     struct a64x_stats stats; /* rewrite1 by class; stubs = sites placed; left = words not translated (A13+) */
-    uint64_t sites, shared_sites, shared_copies, stub_words, spill_sites;
+    uint64_t sites, inline_sites, shared_sites, shared_copies, stub_words, spill_sites;
     uint64_t dead_checks, hole_words, tail_words, island_words, changed;
+    uint64_t opt_fns, opt_inplace_fns, opt_clone_fns, opt_clone_words;
+    uint64_t opt_inlined_sites, opt_fp16_loops, opt_pac_deleted, opt_checks_deleted, opt_callers_redirected;
     int fips_mac; /* corecrypto's FIPS integrity MAC rewritten for the translated text (fips.h) */
     uint8_t cdhash_in[A64X_CDHASH_SIZE], cdhash_out[A64X_CDHASH_SIZE];
+};
+
+struct a64x_pt_opts {
+    bool optimize;               /* run a64opt_optimize_fn over eligible leaf functions */
+    bool require_adhoc_cs;       /* require and rehash an ad-hoc SHA-256 code signature */
+    uint64_t clone_budget_bytes; /* 0 = default: min(25% of exec segment, 2 MiB) */
 };
 
 struct a64x_pt_edit {
@@ -45,8 +53,14 @@ struct a64x_pt_edit {
 
 /* out: m->size bytes, the slice translated (or copied unchanged). 0, or -1 with a message (unreadable slice). */
 int a64x_pretranslate(const struct a64x_macho *m, uint8_t *out, struct a64x_pt_result *r, char *err, size_t errlen);
+int a64x_pretranslate_aot(const struct a64x_macho *m, uint8_t *out, struct a64x_pt_result *r, char *err, size_t errlen);
+int a64x_pretranslate_opts(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_opts *opts,
+                           struct a64x_pt_result *r, char *err, size_t errlen);
 int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits, size_t nedits,
                             struct a64x_pt_result *r, char *err, size_t errlen);
+int a64x_pretranslate_edits_opts(const struct a64x_macho *m, uint8_t *out, const struct a64x_pt_edit *edits,
+                                 size_t nedits, const struct a64x_pt_opts *opts, struct a64x_pt_result *r, char *err,
+                                 size_t errlen);
 
 /*
  * A translated slice against its original, from the bytes: only the executable segment's code words, its tail,
@@ -56,12 +70,15 @@ int a64x_pretranslate_edits(const struct a64x_macho *m, uint8_t *out, const stru
  * or -1 with a message.
  */
 struct a64x_pt_check {
-    uint64_t code_words, rewritten, dead_checks, stub_words, sites, left_baseline;
+    uint64_t code_words, rewritten, dead_checks, stub_words, sites, inline_sites, left_baseline;
+    uint64_t opt_fns;
     uint64_t entered_stub_words; /* stub words something branches to (each one fails the check) */
     uint8_t cdhash[A64X_CDHASH_SIZE];
 };
 
 long a64x_pt_verify(const struct a64x_macho *m, const uint8_t *out, struct a64x_pt_check *v, char *err, size_t errlen);
+long a64x_pt_verify_aot(const struct a64x_macho *m, const uint8_t *out, struct a64x_pt_check *v, char *err,
+                        size_t errlen);
 long a64x_pt_verify_edits(const struct a64x_macho *m, const uint8_t *out, const struct a64x_pt_edit *edits,
                           size_t nedits, struct a64x_pt_check *v, char *err, size_t errlen);
 
@@ -85,6 +102,11 @@ void a64x_pt_tail(const struct a64x_macho *m, uint64_t *lo, uint64_t *hi);
 
 /* corecrypto's FIPS integrity check of the slice at bytes (fips.h), its text and MAC inside the slice: 1 or 0. */
 int a64x_pt_fips(const struct a64x_macho *m, const uint8_t *bytes, struct a64x_fips *fips);
+
+uint64_t *a64x_pt_load_fstarts(const struct a64x_macho *m, size_t *nfs_out);
+uint8_t *a64x_pt_ext_entries(const struct a64x_macho *m, const uint8_t *data, const uint64_t *fstarts, size_t nfs);
+uint32_t a64x_pt_fn_words(const struct a64x_macho *m, const uint8_t *data, const uint8_t *entries,
+                          const uint64_t *fstarts, size_t nfs, size_t idx, uint32_t *slot_words_out);
 
 #ifdef __cplusplus
 }

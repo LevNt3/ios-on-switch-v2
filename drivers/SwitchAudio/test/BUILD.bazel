@@ -34,6 +34,14 @@ host_test(
     ],
 )
 
+host_test(
+    name = "switch_rt5639_async_test",
+    srcs = [
+        "switch_rt5639_async_test.cpp",
+        "//drivers/SwitchAudio:SwitchRT5639Async.h",
+    ],
+)
+
 # The harness twice: NEON (as on the device), and the scalar fallback the plug-in has without it.
 host_library(
     name = "neon_harness",
@@ -94,6 +102,15 @@ host_test(
 )
 
 host_test(
+    name = "switch_audio_power_test",
+    srcs = [
+        "switch_audio_power_test.cpp",
+        "//drivers/SwitchAudio:SwitchAudioPower.h",
+        "//kits/SwitchEngineGate:SwitchEngineGate.h",
+    ],
+)
+
+host_test(
     name = "switch_audio_source_test",
     srcs = [
         "switch_audio_source_test.cpp",
@@ -103,6 +120,7 @@ host_test(
     ],
     data = [
         "//drivers/SwitchAudio:SwitchAudio.cpp",
+        "//drivers/SwitchAudio:SwitchAudio.h",
         "//drivers/SwitchAudio:SwitchAudioAhub.h",
         "//drivers/SwitchAudio:SwitchAudioClocks.cpp",
         "//drivers/SwitchAudio:SwitchAudioCodec.cpp",
@@ -110,6 +128,7 @@ host_test(
         "//drivers/SwitchAudio:SwitchAudioMixer.cpp",
         "//drivers/SwitchAudio:SwitchAudioMvc.cpp",
         "//drivers/SwitchAudio:SwitchAudioOpe.cpp",
+        "//drivers/SwitchAudio:SwitchAudioPower.h",
         "//drivers/SwitchAudio:SwitchAudioRegisters.h",
         "//drivers/SwitchAudio:SwitchAudioSfc.cpp",
         "//drivers/SwitchAudio:SwitchAudioStream.cpp",
@@ -117,8 +136,10 @@ host_test(
         "//drivers/SwitchAudio:SwitchCodecSeq.h",
         "//drivers/SwitchAudio:SwitchDisplayAudio.cpp",
         "//drivers/SwitchAudio:SwitchHDA.cpp",
+        "//drivers/SwitchAudio:SwitchHDA.h",
         "//drivers/SwitchAudio:SwitchRT5639.cpp",
         "//drivers/SwitchAudio:SwitchRT5639.h",
+        "//drivers/SwitchAudio:SwitchRT5639Async.h",
         "//drivers/SwitchAudio:hal/SwitchAudioPlugIn.c",
         "//drivers/SwitchAudio:hal/SwitchDisplayAudio.c",
         "//drivers/TegraGPIO:TegraGPIO.cpp",

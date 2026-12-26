@@ -18,6 +18,7 @@
 #pragma once
 #import <Metal/Metal.h>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,19 +32,23 @@ namespace switch_compiler {
 
 class LibraryCache : public std::enable_shared_from_this<LibraryCache> {
 public:
+    static constexpr int64_t kKeptForNs = 5 * int64_t(NSEC_PER_SEC);
+
     // `root`: where the system volumes are (SystemLibraries)
-    explicit LibraryCache(std::string root) : root_(std::move(root))
+    explicit LibraryCache(std::string root, int64_t keptForNs = kKeptForNs)
+        : root_(std::move(root)), keptForNs_(keptForNs)
     {}
 
-    // A compile begins and ends: the libraries are let go `kKeptFor` after the last ends, unless another begins
+    // A compile begins and ends: the libraries are let go `keptForNs_` after the last ends, unless another begins
     void began();
     void ended();
+    uint32_t timersScheduled() const;
     // The library `l` names, nil with `why`
     id<MTLLibrary> library(const gm20b::RequestLibrary &l, std::string &why,
                            const std::shared_ptr<const MappedClientLibrary> &mapped = nullptr);
 
 private:
-    static constexpr int64_t kKeptForNs = 5 * int64_t(NSEC_PER_SEC);
+    static constexpr size_t kSystemLibraries = 8;
     static constexpr size_t kDataLibraries = 16;
     static constexpr size_t kClientScopes = 1024;
 
@@ -51,6 +56,11 @@ private:
     struct Slot {
         std::mutex making;
         id<MTLLibrary> made = nil;
+    };
+
+    struct SystemEntry {
+        std::shared_ptr<Slot> slot;
+        std::list<std::string>::iterator lru;
     };
 
     // A data library: a registered one by its client's handle (no bytes), a request's own by its bytes
@@ -89,17 +99,22 @@ private:
     };
 
     const std::string root_;
-    std::mutex lock_;
+    const int64_t keptForNs_;
+    mutable std::mutex lock_;
     uint32_t running_ = 0;
-    uint64_t generation_ = 0;  // compiles begun, which a pending release checks
-    std::map<std::string, std::shared_ptr<Slot>> system_;
+    uint32_t timersScheduled_ = 0;
+    bool releaseArmed_ = false;
+    uint64_t idleSinceNs_ = 0;
+    std::map<std::string, SystemEntry> system_;
+    std::list<std::string> systemOrder_;
     std::map<DataKey, std::shared_ptr<Slot>, DataOrder> data_;
-    std::deque<DataKey> dataOrder_;
+    std::list<DataKey> dataOrder_;
     std::map<uint64_t, uint64_t> scopes_;
     std::deque<uint64_t> scopeOrder_;
 
     uint64_t clientScopeLocked(uint64_t client);
-    void release(uint64_t generation);
+    void scheduleReleaseLocked(int64_t delayNs);
+    void release();
 };
 
 }  // namespace switch_compiler

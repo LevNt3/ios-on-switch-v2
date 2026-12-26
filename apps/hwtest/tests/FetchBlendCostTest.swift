@@ -66,11 +66,7 @@ struct FetchBlendCostTest: HWTest {
         var offRaw: [String] = []
         for variant in variants {
             let draw = { (commands: MTLCommandBuffer) in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 encoder.setRenderPipelineState(variant.pipeline)
                 encoder.setVertexBuffer(points, offset: 0, index: 0)
                 encoder.setVertexBuffer(instances, offset: 0, index: 1)

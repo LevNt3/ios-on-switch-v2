@@ -1,0 +1,16 @@
+# Shared 5x7 bitmap font and fixed OLED framebuffer geometry for boot handoff and kernel panic diagnostics.
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:kernel.bzl", "kernel_headers")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(["SwitchFont5x7.h"])
+
+filegroup(
+    name = "all_files",
+    srcs = ["SwitchFont5x7.h"],
+)
+
+kernel_headers()

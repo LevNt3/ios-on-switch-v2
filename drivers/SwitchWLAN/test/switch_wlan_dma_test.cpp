@@ -13,8 +13,8 @@
 
 namespace {
 constexpr uint64_t kTablesPa = 0x98000000, kPool = 0x9a3ff000, kFramebuffer = 0xf5a00000;
-constexpr size_t kLarge = 2u << 20, kSmall = 512u << 10;
-alignas(4096) std::array<uint32_t, 3072> switch_tables;
+constexpr size_t kLarge = 6u << 20, kSmall = 512u << 10;
+alignas(4096) std::array<uint32_t, 4096> switch_tables;
 IOBufferMemoryDescriptor switch_memory;
 uint64_t switch_table_pa = kTablesPa;
 uint64_t switch_unmanaged_page = UINT64_MAX;
@@ -37,7 +37,7 @@ TegraSMMUDomain switch_view()
     TegraSMMUDomain domain;
     domain.va = switch_tables.data();
     domain.pa = switch_table_pa;
-    domain.pages = 3;
+    domain.pages = 4;
     return domain;
 }
 
@@ -55,6 +55,17 @@ void switch_expect_mapping(uint64_t address = 0, size_t bytes = 0)
         if (!pde)
             continue;
         ++directories;
+        if (!(pde & TegraSMMUDomain::kNext)) {
+            const uint64_t sectionBase = static_cast<uint64_t>(directory) * TegraSMMUDomain::kSpan;
+            EXPECT_GE(sectionBase, address);
+            EXPECT_LE(sectionBase + TegraSMMUDomain::kSpan, address + bytes);
+            EXPECT_EQ(pde, TegraSMMUDomain::entry(sectionBase, true));
+            EXPECT_EQ(domain.translate(sectionBase), sectionBase);
+            EXPECT_EQ(domain.translate(sectionBase + TegraSMMUDomain::kSpan - 1),
+                      sectionBase + TegraSMMUDomain::kSpan - 1);
+            mapped += TegraSMMUDomain::kEntries;
+            continue;
+        }
         EXPECT_EQ(pde & ~TegraSMMUDomain::kPfnMask, TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
                                                         TegraSMMUDomain::kNonSecure | TegraSMMUDomain::kNext);
         const uint64_t table = static_cast<uint64_t>(pde & TegraSMMUDomain::kPfnMask) << 12;
@@ -245,7 +256,7 @@ TEST(SwitchWlanDma, RejectsAnyIntersectionWithItsTableAllocation)
         REQUIRE(switch_start());
         EXPECT_FALSE(switch_map(kTablesPa - 4096, 8192));
         EXPECT_FALSE(switch_map(kTablesPa, 4096));
-        EXPECT_FALSE(switch_map(kTablesPa + 8192, 8192));
+        EXPECT_FALSE(switch_map(kTablesPa + 12288, 8192));
         EXPECT_EQ(switch_restores, 0u);
         switch_expect_mapping();
     });
@@ -360,7 +371,7 @@ TEST_P(SwitchWlanDmaTableFailure, RefusesInvalidTablePhysicalAddresses)
 }
 
 INSTANTIATE_TEST_SUITE_P(Physical, SwitchWlanDmaTableFailure,
-                         ::testing::Values(kTablesPa + 1, 1ULL << 32, 0xffffe000ULL));
+                         ::testing::Values(kTablesPa + 1, 1ULL << 32, 0xffffd000ULL));
 
 TEST(SwitchWlanDma, FailedRestoreRetainsThePoolAndNeverFallsBackToBypass)
 {

@@ -18,28 +18,16 @@ struct PushScanTargetsTest: HWTest {
 
     func run(_ context: TestContext) async throws -> Outcome {
         var metrics = Metrics()
-        guard let connection = GPUConnection() else { return .skip("no TegraGM20B connection", metrics) }
-        let (kr, reply) = connection.call(
-            GPUPaths.method, GPUConnection.words([PosterTargetsTest.targetPeaksOp, 0]), outputSize: GPUPaths.replySize
-        )
-        guard kr == KERN_SUCCESS else {
-            let why =
-                kr == GPUConnection.kIOReturnUnsupported
-                    ? (KernelSysctl.isReleaseKernel()
-                        ? "a release kernel keeps no target peaks"
-                        : "no target peaks (build with --//bazel:prof_gpu)")
-                    : "target peaks unreadable (\(GPUConnection.hex(kr)))"
-            return .skip(why, metrics)
+        return PosterTargetsTest.withPeaks(&metrics) { peaks, metrics in
+            let outside = peaks.filter { max($0.width, $0.height) > Self.maxSide }
+            metrics.set("processes", peaks.count)
+            if let largest = peaks.first { metrics.set("largest", largest.text) }
+            metrics.set("outside", outside.isEmpty ? "-" : outside.map(\.text).joined(separator: ","))
+            guard !peaks.isEmpty else { return .skip("no process has drawn since boot", metrics) }
+            return .judged(
+                [("every process's largest target has no side past \(Self.maxSide) (outside = -)", outside.isEmpty)],
+                metrics
+            )
         }
-        let peaks = TargetPeak.parse(String(decoding: reply.prefix { $0 != 0 }, as: UTF8.self))
-        let outside = peaks.filter { max($0.width, $0.height) > Self.maxSide }
-        metrics.set("processes", peaks.count)
-        if let largest = peaks.first { metrics.set("largest", largest.text) }
-        metrics.set("outside", outside.isEmpty ? "-" : outside.map(\.text).joined(separator: ","))
-        guard !peaks.isEmpty else { return .skip("no process has drawn since boot", metrics) }
-        return .judged(
-            [("every process's largest target has no side past \(Self.maxSide) (outside = -)", outside.isEmpty)],
-            metrics
-        )
     }
 }

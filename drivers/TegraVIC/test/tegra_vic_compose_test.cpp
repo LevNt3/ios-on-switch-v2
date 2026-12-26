@@ -227,14 +227,15 @@ TEST(TegraVICCompose, BlockLinearDestinationIsWholeBlocksOfSixteenGobs)
 TEST(TegraVICCompose, RefusesWhatOneJobCannotCarry)
 {
     const TegraVICImage v = nv12(0x10000000, 640, 360), dst = bgra(0x20000000, 720, 1280, 64);
-    TegraVICComposeSlot slots[4] = {slot(v, 0, 0, 640, 360), slot(v, 0, 360, 640, 360), slot(v, 0, 720, 640, 360),
-                                    slot(v, 0, 900, 640, 360)};
+    TegraVICComposeSlot slots[9];
+    for (uint32_t i = 0; i < 9; ++i)
+        slots[i] = slot(v, 0, i * 100, 640, 100);
     const TegraVICRect target = {0, 0, 720, 1280};
     TegraVICJob job;
-    EXPECT_EQ(tegra_vic_compose_build(slots, 3, &dst, &target, &kTegraVICTraits, 0, 0, &job), nullptr);
-    EXPECT_EQ(job.count, uint32_t(TEGRA_VIC_MAX_METHODS));
-    EXPECT_STREQ(tegra_vic_compose_build(slots, 4, &dst, &target, &kTegraVICTraits, 0, 0, &job),
-                 "more surface methods than one job holds");
+    EXPECT_EQ(tegra_vic_compose_build(slots, 8, &dst, &target, &kTegraVICTraits, 0, 0, &job), nullptr);
+    EXPECT_EQ(job.count, 6u + 8u * 2u);
+    EXPECT_STREQ(tegra_vic_compose_build(slots, 9, &dst, &target, &kTegraVICTraits, 0, 0, &job),
+                 "slot count outside 1..8");
     EXPECT_STREQ(tegra_vic_compose_build(slots, 0, &dst, &target, &kTegraVICTraits, 0, 0, &job),
                  "slot count outside 1..8");
     TegraVICTraits one = kTegraVICTraits;
@@ -263,6 +264,56 @@ TEST(TegraVICCompose, RefusesWhatOneJobCannotCarry)
     const TegraVICRect past = {0, 1000, 720, 400};
     EXPECT_STREQ(tegra_vic_compose_build(slots, 1, &dst, &past, &kTegraVICTraits, 0, 0, &job),
                  "target rectangle outside the destination");
+}
+
+TEST(TegraVICCompose, EightThreePlaneSlotsAndBlockLinearRgbAndCustomBackground)
+{
+    TegraVICImage y420 = {};
+    y420.format = tegra_vic_format(TEGRA_VIC_FOURCC('y', '4', '2', '0'));
+    y420.width = 512;
+    y420.height = 256;
+    y420.pitch[0] = 512;
+    y420.pitch[1] = y420.pitch[2] = 256;
+    y420.rows[0] = 256;
+    y420.rows[1] = y420.rows[2] = 128;
+    y420.base[0] = 0x10000000;
+    y420.base[1] = 0x10020000;
+    y420.base[2] = 0x10030000;
+    y420.span[0] = 0x20000;
+    y420.span[1] = y420.span[2] = 0x10000;
+    y420.standard = TEGRA_VIC_YCC_709;
+
+    const TegraVICImage dst = bgra(0x20000000, 1024, 1024, 64);
+    TegraVICComposeSlot slots[8];
+    for (uint32_t i = 0; i < 8; ++i)
+        slots[i] = slot(y420, 0, i * 128, 512, 128);
+    const TegraVICRect target = {0, 0, 1024, 1024};
+    const TegraVICComposeBackground bg = {120, 340, 560, 0};
+    TegraVICJob job;
+    ASSERT_EQ(tegra_vic_compose_build_ex(slots, 8, &dst, &target, &bg, &kTegraVICTraits, 0x1000, 0x2000, &job),
+              nullptr);
+    EXPECT_EQ(job.count, 6u + 8u * 3u);
+    const ConfigStruct c = configOf(job);
+    EXPECT_EQ(c.outputConfig.BackgroundR, 120u);
+    EXPECT_EQ(c.outputConfig.BackgroundG, 340u);
+    EXPECT_EQ(c.outputConfig.BackgroundB, 560u);
+    EXPECT_EQ(c.outputConfig.BackgroundAlpha, 0u);
+    bool slot7ChromaV = false;
+    for (uint32_t i = 0; i < job.count; ++i)
+        slot7ChromaV |= job.method[i] == TEGRA_VIC_SLOT_CHROMA_V_METHOD(7) && job.value[i] == (0x10020000u >> 8);
+    EXPECT_TRUE(slot7ChromaV);
+
+    TegraVICImage blRgb = bgra(0x14000000, 256, 256, 64);
+    blRgb.blockLinear = 1;
+    blRgb.blockHeightLog2 = 4;
+    blRgb.rows[0] = 256;
+    blRgb.span[0] = uint64_t(blRgb.pitch[0]) * 256;
+    const TegraVICComposeSlot blSlot = slot(blRgb, 0, 0, 256, 256, TEGRA_VIC_BLEND_PREMULTIPLIED);
+    EXPECT_EQ(tegra_vic_compose_build(&blSlot, 1, &dst, &target, &kTegraVICTraits, 0, 0, &job), nullptr);
+    TegraVICTraits noBlRgb = kTegraVICTraits;
+    noBlRgb.blockLinearRgbIn = 0;
+    EXPECT_STREQ(tegra_vic_compose_build(&blSlot, 1, &dst, &target, &noBlRgb, 0, 0, &job),
+                 "block-linear source this engine has not proven");
 }
 
 TEST(TegraVICCompose, SlotsDoNotCompareTransferOrPrimaries)

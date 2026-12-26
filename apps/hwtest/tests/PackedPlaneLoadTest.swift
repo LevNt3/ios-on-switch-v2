@@ -24,9 +24,7 @@ struct PackedPlaneLoadTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var failures: [String] = []
         for view in Self.views {
@@ -36,7 +34,8 @@ struct PackedPlaneLoadTest: HWTest {
                 metrics.set("identity_wrong_" + key, identity)
                 metrics.set("partial_wrong_" + key, partial)
                 metrics.set("words_" + key, first)
-                if identity + partial != 0 { failures.append("\(view.label): \(identity) + \(partial) words wrong") }
+                if identity + partial !=
+                    0 { failures.append("\(view.label): \(identity) + \(partial) words wrong") }
             } catch {
                 failures.append("\(view.label): \(GPU.describe(error))")
             }
@@ -50,26 +49,13 @@ struct PackedPlaneLoadTest: HWTest {
     }
 
     func exercise(_ gpu: GPU, _ view: PackedPlaneTargetTest.View) async throws -> (Int, Int, String) {
-        var made: CVPixelBuffer?
-        let attributes =
-            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
-        guard
-            CVPixelBufferCreate(
-                nil, YcbcrTargetTest.width, YcbcrTargetTest.height, view.fourcc, attributes, &made
-            ) == kCVReturnSuccess,
-            let buffer = made, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
-            let format = MTLPixelFormat(rawValue: view.format)
-        else { throw TestFailure("no surface") }
-        let (w, h) = (
-            CVPixelBufferGetWidthOfPlane(buffer, view.plane), CVPixelBufferGetHeightOfPlane(buffer, view.plane)
-        )
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: view.plane) else {
-            throw TestFailure("no texture")
-        }
+        guard let (buffer, texture) = YcbcrTargetTest.surfaceTexture(
+            gpu, fourcc: view.fourcc, format: view.format,
+            width: YcbcrTargetTest.width, height: YcbcrTargetTest.height,
+            plane: view.plane, planeSize: true
+        ), let format = MTLPixelFormat(rawValue: view.format)
+        else { throw TestFailure("no surface or texture") }
+        let (w, h) = (texture.width, texture.height)
         let perRow = w * view.channels
         var codes = (0 ..< (perRow * h)).map { UInt16(($0 % perRow * 7 + $0 / perRow * 13) % 1024) }
         Self.fill(buffer, view.plane, codes, rows: h)
@@ -117,18 +103,12 @@ struct PackedPlaneLoadTest: HWTest {
         let data = try gpu.buffer(values.isEmpty ? [SIMD4<Float>.zero] : values)
         var width = UInt32(w)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!
             if let state {
                 encoder.setRenderPipelineState(state)
-                var corners = GPU.pixelQuad(0, 0, w / 2, h, width: w, height: h)
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentBuffer(data, offset: 0, index: 0)
                 encoder.setFragmentBytes(&width, length: 4, index: 1)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder, corners: GPU.pixelQuad(0, 0, w / 2, h, width: w, height: h))
             }
             encoder.endEncoding()
         }

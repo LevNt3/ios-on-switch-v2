@@ -28,20 +28,17 @@ int ended(int result)
 int terminalLocked(switch_gpu_event *event, uint64_t value, switch_gpu_event_signal **authority)
 {
 	if (authority && *authority)
-		return ended((*authority)->result);
+		return ended(__atomic_load_n(&(*authority)->result, __ATOMIC_ACQUIRE));
 	if (switch_gpu_event_native_value(event->native) >= value || event->readyThrough >= value)
 		return 1;
-	switch_gpu_event_signal *chosen = nullptr;
-	for (auto *signal = event->signals; signal; signal = signal->next)
-		if (signal->value >= value && (!chosen || signal->value < chosen->value))
-			chosen = signal;
+	switch_gpu_event_signal *chosen = switchGpuEventFindSignalLocked(event, value);
 	if (!chosen)
 		return event->failure && value <= event->failedThrough ? 1 : 0;
 	if (authority) {
 		__atomic_add_fetch(&chosen->refs, 1u, __ATOMIC_RELAXED);
 		*authority = chosen;
 	}
-	return ended(chosen->result);
+	return ended(__atomic_load_n(&chosen->result, __ATOMIC_ACQUIRE));
 }
 
 void nativeReady(OSObject *, OSObject *, uint64_t, void *)
@@ -108,9 +105,9 @@ static int observe(switch_gpu_event *event, uint64_t value, uint64_t cookie,
 		watch->release();
 		return -12;
 	}
-	IOLockLock(s->lock);
+	IOLockLock(event->lock);
 	if (quota && event->observers >= 256) {
-		IOLockUnlock(s->lock);
+		IOLockUnlock(event->lock);
 		watch->waiter->release();
 		watch->waiter = nullptr;
 		watch->release();
@@ -122,11 +119,11 @@ static int observe(switch_gpu_event *event, uint64_t value, uint64_t cookie,
 	watch->retain();
 	watch->next = event->watches;
 	event->watches = watch;
-	IOLockUnlock(s->lock);
+	IOLockUnlock(event->lock);
 	switch_gpu_event_native_waiter_arm(event->native, watch->waiter);
-	IOLockLock(s->lock);
+	IOLockLock(event->lock);
 	watch->arming = false;
-	IOLockUnlock(s->lock);
+	IOLockUnlock(event->lock);
 	*out = watch;
 	switch_gpu_events_schedule();
 	return 0;
@@ -136,10 +133,9 @@ extern "C" int switch_gpu_event_terminal(switch_gpu_event *event, uint64_t value
 {
 	if (!event)
 		return -22;
-	auto *s = switch_gpu_events_state();
-	IOLockLock(s->lock);
+	IOLockLock(event->lock);
 	const int result = terminalLocked(event, value, nullptr);
-	IOLockUnlock(s->lock);
+	IOLockUnlock(event->lock);
 	return result;
 }
 
@@ -172,14 +168,13 @@ extern "C" void switch_gpu_event_observe_cancel(switch_gpu_event_watch **owned)
 		return;
 	auto *watch = *owned;
 	*owned = nullptr;
-	auto *s = switch_gpu_events_state();
-	IOLockLock(s->lock);
+	IOLockLock(watch->event->lock);
 	const bool cancelled = !watch->done;
 	if (cancelled) {
 		unlinkLocked(watch);
 		watch->result = -125;
 	}
-	IOLockUnlock(s->lock);
+	IOLockUnlock(watch->event->lock);
 	if (cancelled)
 		deliver(watch);
 	watch->release();
@@ -191,6 +186,7 @@ void switch_gpu_event_watches_retire()
 	switch_gpu_event_watch *ready = nullptr;
 	IOLockLock(s->lock);
 	for (auto *event = s->events; event; event = event->next) {
+		IOLockLock(event->lock);
 		auto *watch = event->watches;
 		while (watch) {
 			auto *next = watch->next;
@@ -210,6 +206,7 @@ void switch_gpu_event_watches_retire()
 			}
 			watch = next;
 		}
+		IOLockUnlock(event->lock);
 	}
 	IOLockUnlock(s->lock);
 	while (ready) {

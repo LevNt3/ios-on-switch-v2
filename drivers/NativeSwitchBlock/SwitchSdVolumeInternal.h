@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 #include "../../diagnostics/switch/storage/partition.h"
-#include "../../diagnostics/switch/storage/sd_reference.h"
+#include "../../kits/SwitchSDRef/sd_reference.h"
 
 bool switch_sd_handoff_cid(const volatile uint8_t *handoff, uint8_t cid[16]);
 

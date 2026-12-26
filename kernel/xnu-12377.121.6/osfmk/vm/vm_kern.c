@@ -1202,6 +1202,36 @@ kmem_alloc_contig_guard(
 	return kmem_alloc_guard_internal(map, size, mask, flags, guard, alloc_pages);
 }
 
+kern_return_t
+switch_kmem_alloc_runs(
+	vm_map_t                map,
+	vm_offset_t            *addrp,
+	vm_size_t               size,
+	vm_size_t               run,
+	kma_flags_t             flags,
+	vm_tag_t                tag)
+{
+	if (size == 0 || run < PAGE_SIZE || (run & (run - 1)) != 0 || (size % PAGE_SIZE) != 0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	const unsigned int need_pages = (unsigned int)atop(size);
+	if (need_pages != atop(size) || need_pages >= vm_page_free_count ||
+	    vm_page_free_count - need_pages < vm_page_free_reserved) {
+		return KERN_NO_SPACE;
+	}
+	__auto_type alloc_pages = ^(vm_size_t fill_size, kma_flags_t kma_flags, vm_page_t *pages) {
+		return switch_cpm_allocate_free_runs(fill_size, run, pages, kma_flags);
+	};
+	kmem_guard_t guard = {
+		.kmg_tag = tag,
+	};
+	kmem_return_t kmr = kmem_alloc_guard_internal(map, size, 0, flags, guard, alloc_pages);
+	if (kmr.kmr_return == KERN_SUCCESS) {
+		*addrp = kmr.kmr_address;
+	}
+	return kmr.kmr_return;
+}
+
 kmem_return_t
 kmem_suballoc(
 	vm_map_t                parent,

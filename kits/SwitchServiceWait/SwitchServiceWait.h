@@ -33,17 +33,26 @@ static inline void switch_service_wait_matched(void *semaphore, io_iterator_t it
 static inline CFMutableDictionaryRef switch_service_wait_resource(const char *resource)
 {
     CFMutableDictionaryRef matching = IOServiceMatching("IOResources");
-    CFStringRef name = CFStringCreateWithCString(NULL, resource, kCFStringEncodingASCII);
-    if (matching && name)
-        CFDictionarySetValue(matching, CFSTR("IOResourceMatch"), name);
-    if (name)
-        CFRelease(name);
+    CFStringRef name =
+        (resource && *resource) ? CFStringCreateWithCString(NULL, resource, kCFStringEncodingUTF8) : NULL;
+    if (!matching || !name) {
+        if (name)
+            CFRelease(name);
+        if (matching)
+            CFRelease(matching);
+        return NULL;
+    }
+    CFDictionarySetValue(matching, CFSTR("IOResourceMatch"), name);
+    CFRelease(name);
     return matching;
 }
 
 static inline bool switch_service_present(const char *service)
 {
-    const io_service_t found = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service));
+    CFMutableDictionaryRef matching = service ? IOServiceMatching(service) : NULL;
+    if (!matching)
+        return false;
+    const io_service_t found = IOServiceGetMatchingService(kIOMainPortDefault, matching);
     if (found)
         IOObjectRelease(found);
     return found != 0;
@@ -57,17 +66,36 @@ typedef struct {
     bool armed, found;
 } SwitchServiceWait;
 
+static inline void switch_service_wait_release_matching(SwitchServiceWait *w, int from)
+{
+    for (int i = from; i < 2; i++) {
+        if (w->matching[i]) {
+            CFRelease(w->matching[i]);
+            w->matching[i] = NULL;
+        }
+    }
+}
+
 // On the wait's queue, so the first drain of each iterator (what is already published) runs before any callback the
 // drain arms.
 static inline void switch_service_wait_arm(void *context)
 {
     SwitchServiceWait *w = (SwitchServiceWait *)context;
+    if (!w->matching[0] || !w->matching[1]) {
+        switch_service_wait_release_matching(w, 0);
+        w->armed = false;
+        return;
+    }
     for (int i = 0; i < 2; i++) {
-        if (!w->matching[i] ||
-            IOServiceAddMatchingNotification(w->port, kIOFirstMatchNotification, w->matching[i],
-                                             switch_service_wait_matched, w->semaphore, &w->matches[i]) != KERN_SUCCESS)
+        CFMutableDictionaryRef dict = w->matching[i];
+        w->matching[i] = NULL;
+        if (IOServiceAddMatchingNotification(w->port, kIOFirstMatchNotification, dict, switch_service_wait_matched,
+                                             w->semaphore, &w->matches[i]) != KERN_SUCCESS) {
             w->armed = false;
-        else if (switch_service_wait_drain(w->matches[i]))
+            switch_service_wait_release_matching(w, i + 1);
+            return;
+        }
+        if (switch_service_wait_drain(w->matches[i]))
             w->found = true;
     }
 }
@@ -92,7 +120,7 @@ static inline bool switch_service_wait(const char *service, const char *absent, 
     w.port = IONotificationPortCreate(kIOMainPortDefault);
     if (w.port && queue && w.semaphore) {
         IONotificationPortSetDispatchQueue(w.port, queue);
-        w.matching[0] = IOServiceMatching(service);
+        w.matching[0] = service ? IOServiceMatching(service) : NULL;
         w.matching[1] = switch_service_wait_resource(absent);
         w.armed = true;
         dispatch_sync_f(queue, &w, switch_service_wait_arm);

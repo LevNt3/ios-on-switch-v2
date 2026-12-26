@@ -228,4 +228,70 @@ TEST_F(Power, TheResumeWaitsOutACallInFlight)
 	EXPECT_FALSE(fake::call.pending) << "nothing is waited on after the give-up";
 	tgm_promise_leave(kOffset, kValue, 0);
 }
+
+// System sleep and shutdown quiesce the give-up call completely so no timer stays armed across SC7;
+// unquiescing after an SC7 cycle while still rail-gated restores CPU-only bounds without reading registers.
+TEST_F(Power, QuiesceDisarmsCallAcrossSc7AndUnquiesceRestoresWhileStillDown)
+{
+	tgm_promise_hold(kOffset, kValue, 200 * kMs, 0);
+	ASSERT_EQ(cpuPark(kOffset, "SpringBoard", "a CPU lock"), 1);
+	ASSERT_TRUE(fake::call.pending);
+
+	fake::poweredDown = true;
+	tgm_promise_quiesce();
+	EXPECT_FALSE(fake::call.pending);
+
+	tgm_promise_hold(kOffset, kValue, 100 * kMs, 0);
+	EXPECT_FALSE(fake::call.pending) << "quiesced state suppresses re-arming";
+
+	tgm_promise_unquiesce();
+	EXPECT_TRUE(fake::call.pending);
+	until(fake::now + 100 * kMs);
+	ASSERT_EQ(lines.size(), 1u);
+	EXPECT_EQ(fake::pool[kOffset / 4], kValue);
+	tgm_promise_leave(kOffset, kValue, 0);
+	powerUp();
+}
+
+// Once sleep_gate() shuts tgm_sc7_gate, no writer can submit until sleep_fences() finishes. Sleep drain immediately
+// gives up unkept promises with parked GPU readers (even when armed with a long bound) while leaving CPU-only waiters
+// and kept promises untouched, and does not falsely time out a holder whose Metal bound has not yet elapsed.
+TEST_F(Power, SleepDrainGivesUpUnkeptGpuReadersWithoutTouchingCpuWaitersOrKeptPromises)
+{
+	const uint32_t cpuOffset = kOffset + 4;
+	const uint32_t keptOffset = kOffset + 8;
+
+	readerSubmits();
+	holderArms(60000, 1, kOffset);
+	ASSERT_EQ(cpuPark(cpuOffset, "SpringBoard", "a CPU lock"), 1);
+
+	fake::pool[keptOffset / 4] = kValue - 1;
+	tgm_fence_pages.made[0][keptOffset / 4 - TGM_FENCE_PROMISE_WORD] = kValue;
+	const struct switch_gpu_giveup_job keptReader = {uint32_t(reader.id), reader.submitted};
+	ASSERT_EQ(tgm_promise_park(keptOffset, kValue, "present", "a GPU copy", &keptReader, 0), 1);
+	keeps(keptOffset, kValue);
+
+	tgm_promise_sleep_drain();
+
+	EXPECT_EQ(fake::pool[kOffset / 4], kValue)
+		<< "parked GPU reader on unkept promise is freed";
+	EXPECT_EQ(status(), -5) << "drained promise is marked abandoned so stale present drops";
+	EXPECT_EQ(lines.size(), 1u);
+
+	EXPECT_EQ(fake::pool[cpuOffset / 4], kValue - 1) << "CPU-only waiter keeps its bound";
+	EXPECT_EQ(fake::pool[keptOffset / 4], kValue - 1) << "kept promise waits on its GPU job";
+
+	EXPECT_EQ(tgm_promise_unhold(kOffset, kValue), 0)
+		<< "early sleep drain does not fail a holder whose Metal bound has not elapsed";
+	tgm_promise_rehold(kOffset, kValue);
+
+	until(fake::now + 1000 * kMs);
+	EXPECT_EQ(fake::pool[cpuOffset / 4], kValue)
+		<< "CPU-only waiter still expires at its bound";
+	tgm_promise_leave(cpuOffset, kValue, 0);
+
+	fake::now += 60000 * kMs;
+	EXPECT_EQ(tgm_promise_unhold(kOffset, kValue), 1)
+		<< "holder still times out once its real Metal bound passes";
+}
 }  // namespace

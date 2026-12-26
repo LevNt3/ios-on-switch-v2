@@ -74,6 +74,7 @@ static DEFINE_MUTEX(giveup_table_lock);
 /* giveup_table_lock: the GPU is powered down (system sleep, rail-gating) from tgm_promise_suspend to tgm_promise_resume, its
  * registers out of reach. The call stays armed for holders' bounds, which are memory work only. */
 static int giveup_down;
+static int giveup_quiesced;
 /* the call's arming: taken by the interrupt pass's cancel, never around anything that sleeps */
 static DEFINE_SPINLOCK(giveup_lock);
 
@@ -244,15 +245,21 @@ static const struct switch_gpu_giveup_call giveup_arming = {giveup_after, giveup
  * looking while the direct present waits on an unkept promise with no bound, and cancelled once nothing is waited on */
 static void giveup_arm(void)
 {
-	u64 next = switch_gpu_giveup_next(&giveups, &giveup_ops);
+	u64 next = giveup_quiesced ? 0 : switch_gpu_giveup_next(&giveups, &giveup_ops);
 	unsigned long flags;
 
-	if (!next && switch_gpu_giveup_watched(&giveups))
+	if (!giveup_quiesced && !next && switch_gpu_giveup_watched(&giveups))
 		next = SWITCH_GPU_GIVEUP_WATCHING;
 
 	spin_lock_irqsave(&giveup_lock, flags);
 	switch_gpu_giveup_arm_locked(&giveups, &giveup_arming, next, nvxnu_nanotime());
 	spin_unlock_irqrestore(&giveup_lock, flags);
+}
+
+/* giveup_table_lock held */
+static void run_table_locked(void)
+{
+	switch_gpu_giveup_run(&giveups, &giveup_ops, nvxnu_nanotime());
 }
 
 /* The call: thread context, under giveup_table_lock alone */
@@ -265,8 +272,25 @@ static void giveup_run(void *unused)
 	__atomic_store_n(&giveups.armed_ns, 0, __ATOMIC_RELEASE);
 	spin_unlock_irqrestore(&giveup_lock, flags);
 	mutex_lock(&giveup_table_lock);
-	switch_gpu_giveup_run(&giveups, &giveup_ops, nvxnu_nanotime());
-	giveup_arm();
+	if (!giveup_quiesced) {
+		run_table_locked();
+		giveup_arm();
+	}
+	mutex_unlock(&giveup_table_lock);
+}
+
+/* After sleep_gate() shuts and drains tgm_sc7_gate, no writer can submit to keep an unkept promise until
+ * sleep_fences() finishes. Give up unkept promises that still have parked GPU readers so sleep_fences() does not stall
+ * or panic while leaving CPU-only waiters on their original bounds. */
+void tgm_promise_sleep_drain(void)
+{
+	mutex_lock(&giveup_table_lock);
+	if (!giveup_quiesced) {
+		giveups.drain_gpu = 1;
+		run_table_locked();
+		giveups.drain_gpu = 0;
+		giveup_arm();
+	}
 	mutex_unlock(&giveup_table_lock);
 }
 
@@ -411,12 +435,36 @@ void tgm_promise_suspend(void)
 	mutex_unlock(&giveup_table_lock);
 }
 
+void tgm_promise_quiesce(void)
+{
+	unsigned long flags;
+
+	mutex_lock(&giveup_table_lock);
+	giveup_down = 1;
+	giveup_quiesced = 1;
+	spin_lock_irqsave(&giveup_lock, flags);
+	switch_gpu_giveup_arm_locked(&giveups, &giveup_arming, 0, 0);
+	spin_unlock_irqrestore(&giveup_lock, flags);
+	mutex_unlock(&giveup_table_lock);
+	if (__atomic_load_n(&giveup_call, __ATOMIC_ACQUIRE))
+		nvxnu_work_cancel_wait(giveup_call);
+}
+
+void tgm_promise_unquiesce(void)
+{
+	mutex_lock(&giveup_table_lock);
+	giveup_quiesced = 0;
+	giveup_arm();
+	mutex_unlock(&giveup_table_lock);
+}
+
 /* The power-up (tgm_wake, tgm_rail_up_locked) */
 void tgm_promise_resume(void)
 {
 	mutex_lock(&giveup_table_lock);
 	switch_gpu_giveup_resume(&giveups, nvxnu_nanotime());
 	giveup_down = 0;
+	giveup_quiesced = 0;
 	giveup_arm();
 	mutex_unlock(&giveup_table_lock);
 }

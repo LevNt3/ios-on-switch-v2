@@ -91,6 +91,12 @@ public struct Metrics: Equatable, Sendable {
     public mutating func set(_ key: String, _ value: String) { set(key, .text(value)) }
     public mutating func set(_ key: String, _ value: Bool) { set(key, .flag(value)) }
 
+    public mutating func setDistribution(_ prefix: String, values: [Double], digits: Int = 2) {
+        set(prefix + "p50_ms", Stats.percentile(values, 0.5), digits: digits)
+        set(prefix + "p99_ms", Stats.percentile(values, 0.99), digits: digits)
+        set(prefix + "max_ms", values.max() ?? 0, digits: digits)
+    }
+
     public mutating func merge(_ other: Metrics, prefix: String = "") {
         for key in other.keys { set(prefix + key, other.values[key]!) }
         for key in other.faults where !faults.contains(prefix + key) { faults.append(prefix + key) }
@@ -183,6 +189,16 @@ public struct TestFailure: Error, CustomStringConvertible {
     public let description: String
 
     public init(_ description: String) { self.description = description }
+}
+
+public struct TestSkip: Error, CustomStringConvertible, Sendable {
+    public let description: String
+    public let metrics: Metrics
+
+    public init(_ description: String, _ metrics: Metrics = Metrics()) {
+        self.description = description
+        self.metrics = metrics
+    }
 }
 
 public struct TestRecord: Sendable {

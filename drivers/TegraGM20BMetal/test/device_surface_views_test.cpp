@@ -290,19 +290,7 @@ std::vector<Launch> copyLaunches(size_t first)
         else if (m == NVB0B5_LAUNCH_DMA)
             out.push_back(at);
     };
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           m = (h & 0xfff) << 2;
-            if (op == 4) {
-                method(subc, m, count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i)
-                method(subc, op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m, w[i]);
-        }
-    }
+    kernel_model::forEachJobMethod(first, method);
     return out;
 }
 
@@ -427,6 +415,43 @@ TEST_F(DeviceSparseWindow, RowsPastTheLastPageAreReadThroughAWindowWhoseTailIsSp
     const auto unbound = at(TegraGM20BBindUnmap, window.va);
     ASSERT_NE(unbound, ops.end());
     EXPECT_EQ(unbound->range, window.bytes);
+    free(base);
+}
+
+TEST_F(DeviceSparseWindow, RowStraddlingSparseBoundaryPoolsPlaneThroughCopyEngine)
+{
+    addOwnState("raw.ycbcr.ycbcr_packed_plane_frag", 90);
+    const size_t page = size_t(getpagesize());
+    const uint64_t offset = page - 480;
+    void *base = aligned_alloc(page, page);
+    gm20b::YcbcrFacts f;
+    f.pixelFormat = 589;
+    f.fourcc = 'p420';
+    f.planes = 2;
+    f.plane = 1;
+    f.width = 16;
+    f.height = 8;
+    f.surfaceWidth = 32;
+    f.surfaceHeight = 16;
+    f.pitch[0] = f.pitch[1] = 64;
+    f.offset[0] = 0;
+    f.offset[1] = offset;
+    f.allocBytes = page;
+    f.mappedBytes = page;
+    f.simple = true;
+    f.sparseTail = true;
+    gm20b::YcbcrPlan plan;
+    ASSERT_EQ(gm20b::planYcbcr(f, plan), nullptr);
+    ASSERT_TRUE(plan.window);
+    gm20b::Texture t;
+    ASSERT_TRUE(dev.createYcbcrTexture(0, base, page, nullptr, plan, 16, 8, t));
+    ASSERT_TRUE(t.luma && t.luma->sampled);
+    EXPECT_EQ(t.luma->tic, t.luma->sampled->tic);
+    EXPECT_EQ(t.luma->va, t.window.va + offset);
+    EXPECT_EQ(t.luma->storage.va, t.luma->va);
+    EXPECT_EQ(t.luma->storage.bytes, 480u);
+    EXPECT_GT(t.window.bytes, t.window.pages);
+    dev.destroyTexture(t);
     free(base);
 }
 

@@ -24,34 +24,26 @@ struct XrTexelBufferStoresTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        var off = 0, past = 0
-        for arm in Self.apple {
-            do {
-                let stored = try await Self.stored(gpu, arm.format, wordsPerTexel: arm.words.count)
-                for (key, word) in Self.keys(arm.format, stored.first) { metrics.set(key, word) }
-                let judged = Self.judged(stored.words, arm.words)
-                off += judged.off
-                past += judged.past
-                checks.append(("\(arm.format): every texel Apple's words, nothing past", judged == (0, 0)))
-            } catch {
-                checks.append(("\(arm.format): \(GPU.describe(error))", false))
+        try await FacadeRun.judged(
+            fitLogLimit: 720,
+            fitLogKeeping: ["w552_lo", "w552_hi", "w553_lo", "w553_hi", "w554", "w555", "failed_cbs"]
+        ) { gpu, metrics, checks in
+            var off = 0, past = 0
+            for arm in Self.apple {
+                do {
+                    let stored = try await Self.stored(gpu, arm.format, wordsPerTexel: arm.words.count)
+                    for (key, word) in Self.keys(arm.format, stored.first) { metrics.set(key, word) }
+                    let judged = Self.judged(stored.words, arm.words)
+                    off += judged.off
+                    past += judged.past
+                    checks.append(("\(arm.format): every texel Apple's words, nothing past", judged == (0, 0)))
+                } catch {
+                    checks.append(("\(arm.format): \(GPU.describe(error))", false))
+                }
             }
+            metrics.set("off", off)
+            metrics.set("past", past)
         }
-        metrics.set("off", off)
-        metrics.set("past", past)
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["w552_lo", "w552_hi", "w553_lo", "w553_hi", "w554", "w555", "failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func keys(_ format: UInt, _ words: [UInt32]) -> [(String, String)] {

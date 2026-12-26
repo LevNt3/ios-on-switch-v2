@@ -33,6 +33,8 @@ typedef struct {
     uint8_t *inputVA, *bitstreamVA, *auxVA;
     AVETileSlot tileSlots[AVE_TILE_SLOTS];
     uint32_t tileSlotCount;
+    AVETileSlot frameSlots[AVE_TILE_SLOTS];
+    uint32_t frameSlotCount;
     uint32_t buffers[24];  // every buffer allocated, reordering and pipelined tile buffers among them
     unsigned bufferCount;
     CMVideoFormatDescriptionRef format;
@@ -68,6 +70,7 @@ extern os_log_t gLog;
 
 void ave_begin_encode(Encoder *e);
 void ave_end_encode(Encoder *e);
+void ave_flush_frames(Encoder *e);
 
 // The TegraNVENC client for a session of e->size and e->codec, or kVTCouldNotFindVideoEncoderErr with the refusal
 // logged once (a size NVENC cannot code, the process refused, no H.265 on this kernel).

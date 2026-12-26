@@ -67,19 +67,17 @@ public enum KeylineReplica {
         let second = try gpu.texture(.rgba16Float, width, height, usage: usage, storage: storage)
         let thirdTarget = try gpu.texture(.r32Float, width, height, usage: usage, storage: storage)
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let clear = MTLRenderPassDescriptor()
-            clear.colorAttachments[0].texture = target
-            clear.colorAttachments[0].loadAction = .clear
-            clear.colorAttachments[0].clearColor = MTLClearColor(
-                red: Double(backdrop[0]) / 255, green: Double(backdrop[1]) / 255, blue: Double(backdrop[2]) / 255,
-                alpha: 1
+            let clear = GPU.pass(
+                target,
+                clear: MTLClearColor(
+                    red: Double(backdrop[0]) / 255,
+                    green: Double(backdrop[1]) / 255,
+                    blue: Double(backdrop[2]) / 255,
+                    alpha: 1
+                )
             )
-            clear.colorAttachments[0].storeAction = .store
             commands.makeRenderCommandEncoder(descriptor: clear)!.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(target, load: .load)
             for (index, texture, value) in [(1, second, other), (2, thirdTarget, [third, 0, 0, 0])] {
                 pass.colorAttachments[index].texture = texture
                 pass.colorAttachments[index].loadAction = .clear

@@ -54,12 +54,7 @@ struct X1ViewportsTest: HWTest {
     ) async throws -> [UInt8] {
         let target = try gpu.texture(.bgra8Unorm, side, side)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
             encoder.setRenderPipelineState(state)
             encoder.setViewport(
                 MTLViewport(originX: origin, originY: origin, width: size, height: size, znear: 0, zfar: 1)
@@ -132,13 +127,14 @@ struct X1TextureExtentsTest: HWTest {
         let gpu = try GPU.make()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
-        let array = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r8Unorm, width: 4, height: 4, mipmapped: false
+        let array = MTLTextureDescriptor.texture2D(
+            .r8Unorm,
+            4,
+            4,
+            usage: [.renderTarget, .shaderRead],
+            storage: .private,
+            arrayLength: Self.layers
         )
-        array.textureType = .type2DArray
-        array.arrayLength = Self.layers
-        array.usage = [.renderTarget, .shaderRead]
-        array.storageMode = .private
         let lastLayer = SIMD3<UInt32>(3, 3, UInt32(Self.layers - 1))
         let layerCode = try await Self.cleared(gpu, array, slices: Self.layers, at: lastLayer) { $0 >> 3 }
         metrics.set("array_code", layerCode ?? -1)
@@ -177,15 +173,12 @@ struct X1TextureExtentsTest: HWTest {
         for first in stride(from: 0, to: slices, by: 256) {
             try await gpu.run { commands in
                 for slice in first ..< min(first + 256, slices) {
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = texture
-                    pass.colorAttachments[0].slice = slice
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].clearColor = MTLClearColor(
-                        red: Double(code(slice)) / 255, green: 0, blue: 0, alpha: 1
+                    GPU.clear(
+                        commands,
+                        texture,
+                        clear: MTLClearColor(red: Double(code(slice)) / 255, green: 0, blue: 0, alpha: 1),
+                        slice: slice
                     )
-                    pass.colorAttachments[0].storeAction = .store
-                    commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
                 }
             }
         }
@@ -242,12 +235,7 @@ struct X1Mme2Test: HWTest {
             let one = MTLSize(width: 1, height: 1, depth: 1)
             compute.dispatchThreads(one, threadsPerThreadgroup: one)
             compute.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
             encoder.setRenderPipelineState(state)
             encoder.executeCommandsInBuffer(icb, indirectBuffer: range, offset: 0)
             encoder.endEncoding()

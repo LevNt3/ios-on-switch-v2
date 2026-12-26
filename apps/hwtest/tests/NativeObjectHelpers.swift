@@ -45,10 +45,7 @@ extension NativeObjectTest {
 
     public func run(_ context: TestContext) async throws -> Outcome {
         if let why = unavailable { return .skip(why) }
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard !GM20BFacade.counters(of: gpu.device).isEmpty else {
             return .skip("a release runtime: objects do not answer switchMetalObject")
         }

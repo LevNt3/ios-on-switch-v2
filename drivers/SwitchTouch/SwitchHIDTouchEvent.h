@@ -71,7 +71,7 @@ inline bool switch_hid_touch_plan(const SwitchTouchReport &report, uint32_t edge
         uint32_t mask = 0;
         if (down != prev.down)
             mask |= kSwitchHidDigitizerMaskTouch | kSwitchHidDigitizerMaskRange;
-        if (down && (fx != prev.fx || fy != prev.fy))
+        if (down && (!prev.down || fx != prev.fx || fy != prev.fy))
             mask |= kSwitchHidDigitizerMaskPosition;
         if ((edgeContacts & (1u << i)) != 0)
             mask |= kSwitchHidDigitizerMaskFromEdgeTip;

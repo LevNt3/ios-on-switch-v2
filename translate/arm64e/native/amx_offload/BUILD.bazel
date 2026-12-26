@@ -1,0 +1,112 @@
+# Cortex-A57 native 24B119 DSC offload splices for Accelerate BLAS, vDSP, vImage blur, and BNNS.
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBDYLD = "/usr/lib/system/libdyld.dylib"
+
+_LIBBLAS = "/System/Library/Frameworks/Accelerate.framework/Frameworks/vecLib.framework/libBLAS.dylib"
+
+_LIBVDSP = "/System/Library/Frameworks/Accelerate.framework/Frameworks/vecLib.framework/libvDSP.dylib"
+
+_VIMAGE = "/System/Library/Frameworks/Accelerate.framework/Frameworks/vImage.framework/vImage"
+
+_LIBBNNS = "/System/Library/Frameworks/Accelerate.framework/Frameworks/vecLib.framework/libBNNS.dylib"
+
+_DYLD_IMPORTS = [
+    "_dsc_dlopen " + _LIBDYLD + " _dlopen 0 aa0103e2 0",
+    "_dsc_dlsym " + _LIBDYLD + " - 18046058c aa0103e2 0",
+]
+
+a64x_dsc_splice(
+    name = "blas_24b119",
+    srcs = ["blas_splice.S"],
+    entries = [
+        _LIBBLAS + " _cblas_sgemm 0 d503237f _switch_cblas_sgemm",
+        _LIBBLAS + " _cblas_sgemm$NEWLAPACK 0 d503237f _switch_cblas_sgemm_newlapack",
+        _LIBBLAS + " _cblas_sgemm$NEWLAPACK$ILP64 0 d503237f _switch_cblas_sgemm_ilp64",
+    ],
+    imports = _DYLD_IMPORTS + [
+        "_dsc_cblas_sgemm_orig " + _LIBBLAS + " _cblas_sgemm 0 d503237f 4",
+        "_dsc_cblas_sgemm_newlapack_orig " + _LIBBLAS + " _cblas_sgemm$NEWLAPACK 0 d503237f 4",
+        "_dsc_cblas_sgemm_ilp64_orig " + _LIBBLAS + " _cblas_sgemm$NEWLAPACK$ILP64 0 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "vdsp_24b119",
+    srcs = ["vdsp_splice.S"],
+    entries = [
+        _LIBVDSP + " _vDSP_mmul 0 d503237f _switch_vdsp_mmul",
+    ],
+    imports = _DYLD_IMPORTS + [
+        "_dsc_vdsp_mmul_orig " + _LIBVDSP + " _vDSP_mmul 0 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "vimage_blur_24b119",
+    srcs = ["vimage_blur_splice.S"],
+    entries = [
+        _VIMAGE + " _vImageBoxConvolve_ARGB8888 0 d503237f _switch_vimage_box_argb8888",
+        _VIMAGE + " _vImageTentConvolve_ARGB8888 0 d503237f _switch_vimage_tent_argb8888",
+    ],
+    imports = _DYLD_IMPORTS + [
+        "_dsc_vimage_box_orig " + _VIMAGE + " _vImageBoxConvolve_ARGB8888 0 d503237f 4",
+        "_dsc_vimage_tent_orig " + _VIMAGE + " _vImageTentConvolve_ARGB8888 0 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "bnns_24b119",
+    srcs = ["bnns_splice.S"],
+    entries = [
+        _LIBBNNS + " _BNNSMatMul 0 d503237f _switch_bnns_matmul",
+        # _BNNSDirectApplyFullyConnectedBatch (0x248bf497c) tail-branches to 0x248bb5f7c.
+        _LIBBNNS + " - 248bb5f7c d503237f _switch_bnns_fc",
+        # BNNSGraph / MIL.framework / BNNSFilter* row-major threaded GEMM dispatcher (0x248c99140)
+        # and direct tier-0 column-major GEMM kernel (0x248b71c40, also covers Conv/__bnns_hgemm).
+        _LIBBNNS + " - 248c99140 d503237f _switch_bnns_graph_gemm",
+        _LIBBNNS + " - 248b71c40 d503237f _switch_bnns_tier0_gemm",
+    ],
+    imports = _DYLD_IMPORTS + [
+        "_dsc_bnns_matmul_orig " + _LIBBNNS + " _BNNSMatMul 0 d503237f 4",
+        "_dsc_bnns_fc_orig " + _LIBBNNS + " - 248bb5f7c d503237f 4",
+        "_dsc_bnns_graph_gemm_orig " + _LIBBNNS + " - 248c99140 d503237f 4",
+        "_dsc_bnns_tier0_gemm_orig " + _LIBBNNS + " - 248b71c40 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice_bundle(
+    name = "amx_offload_24b119",
+    units = [
+        ":blas_24b119",
+        ":bnns_24b119",
+        ":vdsp_24b119",
+        ":vimage_blur_24b119",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "amx_splice_test",
+    srcs = ["amx_splice_test.cpp"],
+    copts = [
+        "-DACCELERATE_NEW_LAPACK",
+        "-Idrivers/TegraGM20BMetal/compute_offload",
+    ],
+    cxx_std = "c++17",
+    data = [":amx_offload_24b119"],
+    linkopts = [
+        "-framework",
+        "Accelerate",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Metal",
+        "-lobjc",
+    ],
+    deps = ["//drivers/TegraGM20BMetal/compute_offload:switch_amx_host"],
+)

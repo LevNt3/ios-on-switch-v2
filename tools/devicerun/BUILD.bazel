@@ -50,7 +50,10 @@ py_library(
         "usb_sequence.py",
         "usb_watch.py",
     ],
-    visibility = ["//tools/perf:__pkg__"],
+    visibility = [
+        "//tools/ctl:__pkg__",
+        "//tools/perf:__pkg__",
+    ],
     deps = [
         ":renamed",
         "//tools/frames:lib",
@@ -80,11 +83,9 @@ py_binary(
     deps = [":lib"],
 )
 
-# owed_*.py: every owed check against a line made from its format string, and the per-lane rows.
-py_test(
-    name = "owed_test",
-    size = "small",
-    srcs = ["owed_test.py"],
+py_library(
+    name = "test_support",
+    srcs = ["test_support.py"],
     deps = [":lib"],
 )
 
@@ -93,7 +94,10 @@ py_test(
     size = "small",
     srcs = ["devicerun_test.py"],
     data = glob(["test/**"]),
-    deps = [":lib"],
+    deps = [
+        ":lib",
+        ":test_support",
+    ],
 )
 
 # hwtest.py's checks over synthetic app lines, and its TESTS against the app's own test IDs.
@@ -107,166 +111,52 @@ py_test(
         "//apps/hwtest:swift_sources",
         "//apps/hwtest:test_sources",
     ],
-    deps = [":lib"],
+    deps = [
+        ":lib",
+        ":test_support",
+    ],
 )
 
-# audio.py's checks over boot 16's audiomxd lines.
-py_test(
-    name = "audio_test",
-    size = "small",
-    srcs = ["audio_test.py"],
-    deps = [":lib"],
-)
-
-# battery.py's checks over boot 2's dasd and powerd lines.
-py_test(
-    name = "battery_test",
-    size = "small",
-    srcs = ["battery_test.py"],
-    deps = [":lib"],
-)
-
-# motion.py's checks over boot 2's CoreMotion lines.
-py_test(
-    name = "motion_test",
-    size = "small",
-    srcs = ["motion_test.py"],
-    deps = [":lib"],
-)
-
-# pretranslated.py's checks over the kernel's deploy-update lines.
-py_test(
-    name = "pretranslated_test",
-    size = "small",
-    srcs = ["pretranslated_test.py"],
-    deps = [":lib"],
-)
-
-# lockscreen.py's checks over boot 15's lock-screen lines.
-py_test(
-    name = "lockscreen_test",
-    size = "small",
-    srcs = ["lockscreen_test.py"],
-    deps = [":lib"],
-)
-
-# dispatch.py's checks over boot 18's locationd starts and its kernel crash lines.
-py_test(
-    name = "dispatch_test",
-    size = "small",
-    srcs = ["dispatch_test.py"],
-    deps = [":lib"],
-)
-
-# protection.py's checks over boot 15's content-protection lines and a kernel that labels.
-py_test(
-    name = "protection_test",
-    size = "small",
-    srcs = ["protection_test.py"],
-    deps = [":lib"],
-)
-
-# cut.py's checks and reports.py's cut rows over lines and crash reports as the m2v cut's sources write them.
-py_test(
-    name = "cut_test",
-    size = "small",
-    srcs = ["cut_test.py"],
-    deps = [":lib"],
-)
-
-# textures.py's checks over refusal lines as kits/SwitchRefusal writes them.
-py_test(
-    name = "textures_test",
-    size = "small",
-    srcs = ["textures_test.py"],
-    deps = [":lib"],
-)
-
-# commit.py's summaries over the commit and touch-delivery lines (why commits wait, the commit path).
-py_test(
-    name = "commit_test",
-    size = "small",
-    srcs = ["commit_test.py"],
-    deps = [":lib"],
-)
-
-# launch.py's summaries: the memory clock around each launch, page-ins, the cryptex cache.
-py_test(
-    name = "launch_test",
-    size = "small",
-    srcs = ["launch_test.py"],
-    deps = [":lib"],
-)
-
-# cpu.py's summaries over the kernel probes' lines (who used the CPU, the interrupt sources, translation traps).
-py_test(
-    name = "cpu_test",
-    size = "small",
-    srcs = ["cpu_test.py"],
-    deps = [":lib"],
-)
-
-# springboard.py: the first SpringBoard of a boot finishes launching inside backboardd's check-in watchdog.
-py_test(
-    name = "springboard_test",
-    size = "small",
-    srcs = ["springboard_test.py"],
-    deps = [":lib"],
-)
-
-# pack_image.py: the pack image's build, open and stream, backboardd's wait at its open and the boot time, in uptime.
-py_test(
-    name = "pack_image_test",
-    size = "small",
-    srcs = ["pack_image_test.py"],
-    deps = [":lib"],
-)
-
-# memory.py's kill and small-daemon rows over lines in the Metal driver's and XNU's formats.
-py_test(
-    name = "memory_test",
-    size = "small",
-    srcs = ["memory_test.py"],
-    deps = [":lib"],
-)
-
-# shared_cache.py's per-boot judgement of each pinned dyld cache over lines in the kernel's formats.
-py_test(
-    name = "shared_cache_test",
-    size = "small",
-    srcs = ["shared_cache_test.py"],
-    deps = [":lib"],
-)
-
-# stutter.py's frame-pacing checks over lines in the kernel's formats.
-py_test(
-    name = "stutter_test",
-    size = "small",
-    srcs = ["stutter_test.py"],
-    deps = [":lib"],
-)
-
-# apps.py's checks over boot 16b's lsd and SpringBoard lines.
-py_test(
-    name = "apps_test",
-    size = "small",
-    srcs = ["apps_test.py"],
-    deps = [":lib"],
-)
-
-# joycon.py's checks over boot 18's Joy-Con lines.
-py_test(
-    name = "joycon_test",
-    size = "small",
-    srcs = ["joycon_test.py"],
-    deps = [":lib"],
-)
+[
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = [name + "_test.py"],
+        deps = [
+            ":lib",
+            ":test_support",
+        ],
+    )
+    for name in [
+        "apps",
+        "audio",
+        "battery",
+        "commit",
+        "cpu",
+        "cut",
+        "dispatch",
+        "joycon",
+        "launch",
+        "lockscreen",
+        "memory",
+        "motion",
+        "owed",
+        "pack_image",
+        "pretranslated",
+        "protection",
+        "shared_cache",
+        "springboard",
+        "stutter",
+        "textures",
+    ]
+]
 
 # bazel run //tools/devicerun:frame_weights -- <absolute .logarchive> --pack <pack.bin>: the frame-weights capture's table
 # (drivers/TegraGM20BMetal/draw_times.h, tools/devicerun/README.md)
 py_library(
     name = "frame_weights_lib",
     srcs = ["frame_weights.py"],
+    visibility = ["//tools/perf:__pkg__"],
     deps = [
         ":lib",
         "//tools/gpu/maxwell:nakstat",
@@ -284,6 +174,28 @@ py_test(
     size = "small",
     srcs = ["frame_weights_test.py"],
     deps = [":frame_weights_lib"],
+)
+
+# bazel run //tools/devicerun:ca_passes -- <absolute .logarchive>: a compositor frame's passes by Core Animation's own
+# reasons (drivers/TegraGM20BMetal/ca_pass_log.h, ca_passes.py's docstring)
+py_library(
+    name = "ca_passes_lib",
+    srcs = ["ca_passes.py"],
+    visibility = ["//tools/perf:__pkg__"],
+    deps = [":lib"],
+)
+
+py_binary(
+    name = "ca_passes",
+    srcs = ["ca_passes.py"],
+    deps = [":ca_passes_lib"],
+)
+
+py_test(
+    name = "ca_passes_test",
+    size = "small",
+    srcs = ["ca_passes_test.py"],
+    deps = [":ca_passes_lib"],
 )
 
 # usb.py's layers over the emulator's port-contract runs, and every Switch line's format string in the sources the

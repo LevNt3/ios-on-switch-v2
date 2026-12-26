@@ -3,38 +3,18 @@
 // heard each device; the addresses are stand-ins that keep their order), the parent kept through alternating
 // announcements, the radio schedule left alone through the parent's countdown jitter and re-installed when the parent
 // changes or drift needs it, and the channel maps beside an Apple device's own sequences.
-#include "../awdl.h"
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "awdl_test_common.h"
 
-extern int test_failures;
-#define ECHECK(x)                                                        \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            test_failures++;                                             \
-        }                                                                \
-    } while (0)
+#define ECHECK AWDL_CHECK
 
 static uint32_t e_rand = 77;
 
 static uint32_t rnd(uint32_t n)
 {
-    e_rand = e_rand * 1103515245u + 12345u;
-    return (e_rand >> 8) % n;
+    return awdl_test_rnd(&e_rand, n);
 }
 
-static int e_tx(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay_until, int no_ack)
-{
-    (void)ctx;
-    (void)frame;
-    (void)len;
-    (void)freq;
-    (void)stay_until;
-    (void)no_ack;
-    return 0;
-}
+#define e_tx awdl_test_noop_tx
 
 static unsigned e_installs;
 static uint64_t e_anchor;

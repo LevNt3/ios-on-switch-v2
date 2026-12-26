@@ -213,6 +213,34 @@ class DeltasTest(unittest.TestCase):
         self.assertEqual((out / 'usr/bin/tool').read_bytes(), b'arm64')
         self.assertEqual(json.loads((out / pretranslate.UPDATES_LIST).read_text()), {'/usr/bin/tool': '00' * 20})
 
+    def test_carried_updates_accepts_separate_edited_manifest_relative_to_delta_dir(self) -> None:
+        delta_dir = self.dir / 'sharded_os'
+        (delta_dir / 'edited/files/usr/bin').mkdir(parents=True)
+        (delta_dir / 'edited/files/usr/bin/tool').write_bytes(b'edited-arm64')
+        edited_manifest = self.dir / 'sharded_os_work/reports/edited.manifest.json'
+        edited_manifest.parent.mkdir(parents=True)
+        edited_manifest.write_text(
+            json.dumps(
+                {
+                    'role': 'os',
+                    'translator': 't',
+                    'files': [
+                        {
+                            'path': '/usr/bin/tool',
+                            'file': 'edited/files/usr/bin/tool',
+                            'sha256_in': hashlib.sha256(b'arm64e').hexdigest(),
+                            'sha256_out': hashlib.sha256(b'edited-arm64').hexdigest(),
+                            'cdhash': ['aa' * 20],
+                        }
+                    ],
+                }
+            )
+        )
+        out = self.dir / 'carried_edited'
+        pretranslate.carried_updates(delta_dir, 'os', {'/usr/bin/tool': 'aa' * 20}, out, manifest=edited_manifest)
+        self.assertEqual((out / 'usr/bin/tool').read_bytes(), b'edited-arm64')
+        self.assertEqual(json.loads((out / pretranslate.UPDATES_LIST).read_text()), {'/usr/bin/tool': 'aa' * 20})
+
     def test_an_update_whose_pin_is_older_than_the_translation_fails_the_build(self) -> None:
         delta = self.dir / 'bazel-out/delta_os'
         with self.assertRaisesRegex(host.HostError, 'regenerate'):

@@ -31,9 +31,7 @@ struct ReflectionKindsTest: HWTest {
     static let wrongKindAsks: [Int: Int] = [17: 76, 27: 116]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let system = Self.systemKernels[context.ios] ?? []
         let made = ReflectionKinds.made(gpu.device, gpu.library, system: system) {
             try gpu.device.makeLibrary(URL: CAState.library)
@@ -57,10 +55,16 @@ struct ReflectionKindsTest: HWTest {
                 "kinds: \(compared.mismatches) answers off Metal's over \(compared.bindings) bindings, first "
                     + compared.firstMismatch, compared.mismatches == 0 && compared.bindings > 0
             ),
-            ("kinds: \(compared.respondsMismatches) respondsToSelector answers off", compared.respondsMismatches == 0),
+            (
+                "kinds: \(compared.respondsMismatches) respondsToSelector answers off",
+                compared.respondsMismatches == 0
+            ),
         ]
         guard let functions = ReflectionWrongKind.Functions.load() else {
-            checks.append(("wrong_kind: Metal exports no report-failure block: no wrong-type selector asked", false))
+            checks.append((
+                "wrong_kind: Metal exports no report-failure block: no wrong-type selector asked",
+                false
+            ))
             return .judged(checks, metrics, proof: gpu.proof)
         }
         let counted = ReflectionWrongKind.asked(made.seen, functions)

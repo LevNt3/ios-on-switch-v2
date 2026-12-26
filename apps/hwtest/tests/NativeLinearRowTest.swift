@@ -20,9 +20,7 @@ struct NativeLinearRowTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let selector = NSSelectorFromString("requiredLinearTextureBytesPerRowForDescriptor:")
         typealias Row = @convention(c) (AnyObject, Selector, MTLTextureDescriptor) -> Int
         let row = unsafeBitCast((gpu.device as AnyObject).method(for: selector), to: Row.self)

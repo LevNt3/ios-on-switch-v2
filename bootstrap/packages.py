@@ -158,6 +158,32 @@ def read_bootstrap(path: Path, library: Path) -> dict:
         return read_tar(archive)
 
 
+def read_base_tar(path: Path) -> dict:
+    """Read a normalized tar_bytes() base archive back without stripping member names (e.g. a top-level 'var' dir)."""
+    entries = {}
+    with tarfile.open(path, mode='r:') as archive:
+        for member in archive:
+            stream = archive.extractfile(member) if member.isfile() else None
+            entries[member.name] = member, stream.read() if stream else b''
+    return entries
+
+
+def read_gz_deb(path: Path) -> tuple[dict, dict]:
+    """Read a gzip-compressed deb written by write_deb(), returning (control, files) with var/jb prefix kept."""
+    members = read_deb(path)
+    result = []
+    for kind in ('control', 'data'):
+        name = kind + '.tar.gz'
+        if name not in members:
+            raise ValueError(f'{path.name}: expected {name}')
+        with tarfile.open(fileobj=io.BytesIO(members[name])) as archive:
+            entries = read_tar(archive, strip_prefix=False)
+        result.append({key.removeprefix('./'): value for key, value in entries.items()})
+    control, files = result
+    control.pop('md5sums', None)
+    return control, files
+
+
 def add_file(entries: dict, name: str, data: bytes, mode: int = 0o644) -> None:
     member = tarfile.TarInfo(name)
     member.mode, member.size = mode, len(data)

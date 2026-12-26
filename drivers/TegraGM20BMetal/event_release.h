@@ -45,10 +45,13 @@ inline void emitEventRelease(Push &p, uint64_t va, uint32_t payload, bool publis
         p.inc(NVB06F_MEM_OP_C, {0, NVDEF(NVB06F, MEM_OP_D, OPERATION, L2_FLUSH_DIRTY)});
         p.inc(NVB06F_FB_FLUSH, {0});
     }
+    const uint32_t releaseWfi =
+        publish ? uint32_t(NVDEF(NVB06F, SEMAPHORED, RELEASE_WFI, DIS))
+                : uint32_t(NVDEF(NVB06F, SEMAPHORED, RELEASE_WFI, EN));
     p.inc(NVB06F_SEMAPHOREA,
           {uint32_t(va >> 32) & 0xff, uint32_t(va), payload,
-           NVDEF(NVB06F, SEMAPHORED, OPERATION, RELEASE) | NVDEF(NVB06F, SEMAPHORED, RELEASE_WFI, EN) |
-               NVDEF(NVB06F, SEMAPHORED, RELEASE_SIZE, 4BYTE)});
+           uint32_t(NVDEF(NVB06F, SEMAPHORED, OPERATION, RELEASE) | releaseWfi |
+                    NVDEF(NVB06F, SEMAPHORED, RELEASE_SIZE, 4BYTE))});
     p.inc(NVB06F_NON_STALL_INTERRUPT, {0});
 }
 

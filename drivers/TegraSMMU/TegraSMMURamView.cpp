@@ -5,30 +5,126 @@
 #include "TegraSMMURamView.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 
-TegraSMMUIdentityTable *TegraSMMURamViewEnv::makeTable()
+namespace {
+void lockIf(IOLock *lock)
 {
-    if (chunk.va && chunkUsed == chunk.size / TegraSMMUDomain::kPage)
-        chunk = {};
-    if (!chunk.va) {
-        if (!switch_dma_alloc(&chunk, static_cast<size_t>(chunkTables) * TegraSMMUDomain::kPage)) {
-            chunk = {};
-            return nullptr;
-        }
-        chunkUsed = 0;
+    if (lock)
+        IOLockLock(lock);
+}
+
+void unlockIf(IOLock *lock)
+{
+    if (lock)
+        IOLockUnlock(lock);
+}
+
+struct StagedTable {
+    TegraSMMUIdentityTable *table = nullptr;
+    uint16_t *users = nullptr;
+    TegraSMMURamViewChunk *chunk = nullptr;
+
+    bool any() const
+    {
+        return table != nullptr || users != nullptr || chunk != nullptr;
     }
-    auto *table = IONew(TegraSMMUIdentityTable, 1);
-    auto *users = IONew(uint16_t, TegraSMMUDomain::kEntries);
-    if (!table || !users) {
+
+    bool ready(bool needChunk) const
+    {
+        return table != nullptr && users != nullptr && (!needChunk || chunk != nullptr);
+    }
+
+    bool alloc(bool needChunk, uint32_t chunkTables)
+    {
+        if (!table)
+            table = IONew(TegraSMMUIdentityTable, 1);
+        if (!users) {
+            users = IONew(uint16_t, TegraSMMUDomain::kEntries);
+            if (users)
+                bzero(users, TegraSMMUDomain::kEntries * sizeof(uint16_t));
+        }
+        if (needChunk && !chunk)
+            chunk = TegraSMMURamViewEnv::allocChunk(chunkTables);
+        return ready(needChunk);
+    }
+
+    void free()
+    {
         if (table)
             IODelete(table, TegraSMMUIdentityTable, 1);
         if (users)
             IODelete(users, uint16_t, TegraSMMUDomain::kEntries);
+        if (chunk)
+            TegraSMMURamViewEnv::freeChunk(chunk);
+        table = nullptr;
+        users = nullptr;
+        chunk = nullptr;
+    }
+};
+}  // namespace
+
+TegraSMMURamViewChunk *TegraSMMURamViewEnv::allocChunk(uint32_t tables)
+{
+    uint32_t count = tables < kChunkTables ? kChunkTables : tables;
+    if (count > kReserveChunkTables)
+        count = kReserveChunkTables;
+    auto *chunk = IONew(TegraSMMURamViewChunk, 1);
+    if (!chunk)
+        return nullptr;
+    *chunk = {};
+    if (!switch_dma_alloc(&chunk->buffer, static_cast<size_t>(count) * TegraSMMUDomain::kPage)) {
+        IODelete(chunk, TegraSMMURamViewChunk, 1);
         return nullptr;
     }
-    bzero(users, TegraSMMUDomain::kEntries * sizeof(uint16_t));
-    const uint64_t at = static_cast<uint64_t>(chunkUsed++) * TegraSMMUDomain::kPage;
-    *table = {reinterpret_cast<uint32_t *>(chunk.va + at), chunk.pa + at, 0, users, 0, 0, nullptr, 0, 0, 0, {}};
-    return table;  // kept for good with its chunk: a view's tables outlive every hold
+    chunk->capacity = static_cast<uint32_t>(chunk->buffer.size / TegraSMMUDomain::kPage);
+    return chunk;
+}
+
+void TegraSMMURamViewEnv::freeChunk(TegraSMMURamViewChunk *chunk)
+{
+    if (!chunk)
+        return;
+    switch_dma_free(&chunk->buffer);
+    IODelete(chunk, TegraSMMURamViewChunk, 1);
+}
+
+TegraSMMUIdentityTable *TegraSMMURamViewEnv::takeTable(TegraSMMUIdentityTable *table, uint16_t *users)
+{
+    const uint64_t at = static_cast<uint64_t>(chunks->used++) * TegraSMMUDomain::kPage;
+    *table = {reinterpret_cast<uint32_t *>(chunks->buffer.va + at),
+              chunks->buffer.pa + at,
+              0,
+              users,
+              0,
+              0,
+              nullptr,
+              0,
+              0,
+              0,
+              {},
+              0,
+              false};
+    return table;
+}
+
+TegraSMMUIdentityTable *TegraSMMURamViewEnv::makeTable()
+{
+    if (staged) {
+        TegraSMMUIdentityTable *table = staged;
+        staged = nullptr;
+        return table;
+    }
+    if (!hasFreePage()) {
+        TegraSMMURamViewChunk *fresh = allocChunk(kChunkTables);
+        if (!fresh)
+            return nullptr;
+        addChunk(fresh);
+    }
+    StagedTable fresh;
+    if (!fresh.alloc(false, kChunkTables)) {
+        fresh.free();
+        return nullptr;
+    }
+    return takeTable(fresh.table, fresh.users);
 }
 
 void TegraSMMURamViewEnv::clean(const void *va, size_t bytes)
@@ -95,15 +191,83 @@ int TegraSMMURamView::attachNarrow(uint32_t asidReg, uint32_t translationReg, ui
     return tegra_smmu_attach(core_.halves[0].asid, core_.ptb(0), asidReg, translationReg, translationBits, line, size);
 }
 
+bool TegraSMMURamView::ensureSlotLocked(uint64_t pa, uint32_t chunkTables)
+{
+    if (core_.hasTable(pa))
+        return true;
+    StagedTable staged;
+    bool ok = false;
+    for (;;) {
+        if (core_.hasTable(pa)) {
+            ok = true;
+            break;
+        }
+        const bool needChunk = !env_.hasFreePage();
+        if (!staged.ready(needChunk)) {
+            unlockIf(lock_);
+            const bool allocOk = staged.alloc(needChunk, chunkTables);
+            lockIf(lock_);
+            if (!allocOk) {
+                ok = core_.hasTable(pa);
+                break;
+            }
+            continue;
+        }
+        if (staged.chunk && !env_.hasFreePage()) {
+            env_.addChunk(staged.chunk);
+            staged.chunk = nullptr;
+        }
+        if (!env_.hasFreePage())
+            continue;
+        env_.staged = env_.takeTable(staged.table, staged.users);
+        staged.table = nullptr;
+        staged.users = nullptr;
+        ok = core_.ensureTable(pa);
+        break;
+    }
+    if (staged.any()) {
+        unlockIf(lock_);
+        staged.free();
+        lockIf(lock_);
+    }
+    return ok;
+}
+
+bool TegraSMMURamView::ensureRangeLocked(uint64_t pa, uint64_t bytes, uint32_t chunkTables)
+{
+    using Core = TegraSMMUIdentityCore<TegraSMMURamViewEnv>;
+    if (!Core::inRam(pa, bytes))
+        return false;
+    const uint64_t first = pa & ~(Core::kSpan - 1);
+    const uint64_t end = (pa + bytes + Core::kPage - 1) & ~(Core::kPage - 1);
+    for (uint64_t at = first; at < end; at += Core::kSpan) {
+        if (!ensureSlotLocked(at, chunkTables))
+            return false;
+    }
+    return true;
+}
+
 bool TegraSMMURamView::reserveTables(uint64_t limit)
 {
     using Core = TegraSMMUIdentityCore<TegraSMMURamViewEnv>;
+    if (limit <= Core::kRamBase)
+        return true;
+    const uint64_t end = limit < Core::kRamEnd ? limit : Core::kRamEnd;
     bool made = false;
     locked([&](auto &core) {
-        env_.chunkTables =
-            static_cast<uint32_t>(((limit < Core::kRamEnd ? limit : Core::kRamEnd) - Core::kRamBase) / Core::kSpan);
-        made = core.makeTables(limit);
-        env_.chunkTables = TegraSMMURamViewEnv::kChunkTables;
+        made = true;
+        for (uint64_t at = Core::kRamBase; at < end; at += Core::kSpan) {
+            const uint64_t remaining = (end - at + Core::kSpan - 1) / Core::kSpan;
+            const uint32_t chunkTables = remaining < TegraSMMURamViewEnv::kReserveChunkTables
+                                             ? static_cast<uint32_t>(remaining < TegraSMMURamViewEnv::kChunkTables
+                                                                         ? TegraSMMURamViewEnv::kChunkTables
+                                                                         : remaining)
+                                             : TegraSMMURamViewEnv::kReserveChunkTables;
+            if (!ensureSlotLocked(at, chunkTables)) {
+                made = false;
+                break;
+            }
+        }
         core.commit();
     });
     return made;
@@ -111,8 +275,13 @@ bool TegraSMMURamView::reserveTables(uint64_t limit)
 
 bool TegraSMMURamView::hold(uint64_t pa, uint64_t bytes)
 {
+    using Core = TegraSMMUIdentityCore<TegraSMMURamViewEnv>;
+    if (!Core::inRam(pa, bytes))
+        return false;
     bool held = false;
     locked([&](auto &core) {
+        if (!ensureRangeLocked(pa, bytes, TegraSMMURamViewEnv::kChunkTables))
+            return;
         held = core.hold(pa, bytes);
     });
     return held;
@@ -138,13 +307,33 @@ void TegraSMMURamView::commit()
 
 bool TegraSMMURamView::holdPages(const uint64_t *pages, uint32_t count)
 {
+    using Core = TegraSMMUIdentityCore<TegraSMMURamViewEnv>;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!Core::inRam(pages[i], TegraSMMUDomain::kPage))
+            return false;
+    }
     uint32_t held = 0;
     locked([&](auto &core) {
-        while (held < count && core.hold(pages[held], TegraSMMUDomain::kPage))
-            ++held;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!ensureSlotLocked(pages[i], TegraSMMURamViewEnv::kChunkTables))
+                return;
+        }
+        while (held < count) {
+            uint32_t run = 1;
+            while (held + run < count && pages[held + run] == pages[held + run - 1] + TegraSMMUDomain::kPage)
+                ++run;
+            if (!core.hold(pages[held], static_cast<uint64_t>(run) * TegraSMMUDomain::kPage))
+                break;
+            held += run;
+        }
         if (held < count) {
-            for (uint32_t i = 0; i < held; ++i)
-                (void)core.release(pages[i], TegraSMMUDomain::kPage);
+            for (uint32_t i = 0; i < held;) {
+                uint32_t run = 1;
+                while (i + run < held && pages[i + run] == pages[i + run - 1] + TegraSMMUDomain::kPage)
+                    ++run;
+                (void)core.release(pages[i], static_cast<uint64_t>(run) * TegraSMMUDomain::kPage);
+                i += run;
+            }
         }
         core.commit();
     });
@@ -155,8 +344,13 @@ void TegraSMMURamView::releasePages(const uint64_t *pages, uint32_t count)
 {
     bool released = true;
     locked([&](auto &core) {
-        for (uint32_t i = 0; i < count; ++i)
-            released &= core.release(pages[i], TegraSMMUDomain::kPage);
+        for (uint32_t i = 0; i < count;) {
+            uint32_t run = 1;
+            while (i + run < count && pages[i + run] == pages[i + run - 1] + TegraSMMUDomain::kPage)
+                ++run;
+            released &= core.release(pages[i], static_cast<uint64_t>(run) * TegraSMMUDomain::kPage);
+            i += run;
+        }
         core.commit();
     });
     if (!released)

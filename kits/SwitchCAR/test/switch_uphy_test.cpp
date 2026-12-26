@@ -103,4 +103,77 @@ TEST(SwitchUphy, NoCalibrationUnderALiveLane)
     switch_uphy_listen(nullptr, nullptr);
 }
 
+TEST(SwitchUphy, ConcurrentListenSwapNeverTearsCallbackAndContext)
+{
+    struct Tag {
+        int id;
+        std::atomic<int> *mismatches;
+    };
+
+    std::atomic<int> mismatches{0};
+    Tag tagA{1, &mismatches};
+    Tag tagB{2, &mismatches};
+    const auto cbA = [](void *context, bool) {
+        const auto *tag = static_cast<const Tag *>(context);
+        if (!tag) {
+            ADD_FAILURE() << "null context";
+        } else if (tag->id != 1) {
+            tag->mismatches->fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    const auto cbB = [](void *context, bool) {
+        const auto *tag = static_cast<const Tag *>(context);
+        if (!tag) {
+            ADD_FAILURE() << "null context";
+        } else if (tag->id != 2) {
+            tag->mismatches->fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::atomic<bool> stop{false};
+    std::thread swapper([&] {
+        for (int i = 0; !stop.load(std::memory_order_relaxed); ++i) {
+            if (i % 3 == 0) {
+                switch_uphy_listen(cbA, &tagA);
+            } else if (i % 3 == 1) {
+                switch_uphy_listen(cbB, &tagB);
+            } else {
+                switch_uphy_listen(nullptr, nullptr);
+            }
+        }
+    });
+    for (int i = 0; i < 4000; ++i)
+        switch_uphy_announce((i & 1) != 0);
+    stop.store(true, std::memory_order_relaxed);
+    swapper.join();
+    EXPECT_EQ(mismatches.load(), 0);
+    switch_uphy_listen(nullptr, nullptr);
+}
+
+TEST(SwitchUphy, ConcurrentListenAndAnnounceNeverMissesReady)
+{
+    for (int i = 0; i < 500; ++i) {
+        switch_uphy_listen(nullptr, nullptr);
+        switch_uphy_lost();
+        std::atomic<bool> start{false};
+        std::atomic<bool> heardReady{false};
+        std::thread announcer([&] {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            switch_uphy_announce(true);
+        });
+        start.store(true, std::memory_order_release);
+        switch_uphy_listen(
+            [](void *context, bool ready) {
+                if (ready)
+                    static_cast<std::atomic<bool> *>(context)->store(true, std::memory_order_release);
+            },
+            &heardReady);
+        const bool sawReady = switch_uphy_ready();
+        announcer.join();
+        EXPECT_TRUE(sawReady || heardReady.load(std::memory_order_acquire)) << i;
+    }
+    switch_uphy_listen(nullptr, nullptr);
+}
+
 }  // namespace

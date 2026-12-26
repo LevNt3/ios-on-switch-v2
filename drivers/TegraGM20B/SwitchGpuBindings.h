@@ -25,6 +25,24 @@ static inline uint32_t switch_gpu_binding_upper(const Binding *bindings, uint32_
 	return low;
 }
 
+template <typename Binding, typename EndFn>
+static inline uint32_t switch_gpu_binding_first_overlap(const Binding *bindings, uint32_t count,
+							uint64_t address, EndFn mappedEnd)
+{
+	const uint32_t after = switch_gpu_binding_upper(bindings, count, address);
+	return after && mappedEnd(bindings[after - 1]) > address ? after - 1 : after;
+}
+
+template <typename Binding>
+static inline uint32_t switch_gpu_binding_first_overlap(const Binding *bindings, uint32_t count,
+							uint64_t address)
+{
+	return switch_gpu_binding_first_overlap(bindings, count, address,
+						[](const Binding &binding) {
+							return binding.va + binding.range;
+						});
+}
+
 template <typename Binding>
 static inline const Binding *switch_gpu_binding_find(const Binding *bindings, uint32_t count,
 						     uint64_t address, uint64_t bytes)

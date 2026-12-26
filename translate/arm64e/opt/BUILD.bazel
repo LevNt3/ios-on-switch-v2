@@ -1,0 +1,112 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(["bolt_profile_24B119.txt"])
+
+COPTS = [
+    "-O2",
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+]
+
+_A64OPT_CORE_SRCS = [
+    "a64opt_cfg.c",
+    "a64opt_dce.c",
+    "a64opt_emit.c",
+    "a64opt_fp16_decode.c",
+    "a64opt_fp16_decode.h",
+    "a64opt_fp16_loop.c",
+    "a64opt_fp16_lower.c",
+    "a64opt_inline.c",
+    "a64opt_live.c",
+]
+
+_A64OPT_HDRS = [
+    "a64opt.h",
+    "a64opt_clonemap.h",
+    "bolt_pack.h",
+    "//kernel/switch:include/switch/bolt_arena.h",
+]
+
+cc_library(
+    name = "a64opt_core",
+    srcs = _A64OPT_CORE_SRCS,
+    hdrs = [
+        "a64opt.h",
+        "a64opt_internal.h",
+    ],
+    copts = COPTS,
+    deps = ["//translate/arm64e:a64x"],
+)
+
+cc_library(
+    name = "a64opt",
+    srcs = ["bolt_pack.c"],
+    hdrs = [
+        "a64opt_clonemap.h",
+        "bolt_pack.h",
+        "//kernel/switch:include/switch/bolt_arena.h",
+    ],
+    copts = COPTS,
+    deps = [
+        ":a64opt_core",
+        "//translate/arm64e:a64x",
+    ],
+)
+
+host_library(
+    name = "a64opt_host",
+    srcs = _A64OPT_CORE_SRCS + [
+        "a64opt_internal.h",
+        "bolt_pack.c",
+    ],
+    hdrs = _A64OPT_HDRS,
+    deps = ["//translate/arm64e/test:a64x"],
+    alwayslink = False,
+)
+
+host_test(
+    name = "a64opt_test",
+    srcs = ["a64opt_test.cpp"],
+    deps = [
+        ":a64opt_host",
+        "//translate/arm64e/test:a64x",
+    ],
+)
+
+host_test(
+    name = "bolt_pack_test",
+    srcs = ["bolt_pack_test.cpp"],
+    deps = [
+        ":a64opt_host",
+        "//translate/arm64e/test:a64x",
+    ],
+)
+
+py_library(
+    name = "kprof_to_bolt_lib",
+    srcs = ["kprof_to_bolt.py"],
+)
+
+py_binary(
+    name = "kprof_to_bolt",
+    srcs = ["kprof_to_bolt.py"],
+    deps = [":kprof_to_bolt_lib"],
+)
+
+py_test(
+    name = "kprof_to_bolt_test",
+    size = "small",
+    srcs = ["kprof_to_bolt_test.py"],
+    deps = [":kprof_to_bolt_lib"],
+)

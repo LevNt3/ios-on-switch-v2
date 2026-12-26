@@ -18,10 +18,7 @@ struct TurnedSeparatePairTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let states = try RotatedStates(gpu)
         var metrics = Metrics()
         var checks: [(String, Bool)] = []

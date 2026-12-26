@@ -21,8 +21,9 @@ struct {
 	int settling;
 } tgm_idle;
 
-uint64_t now, last_swap;
+uint64_t now, last_swap, external_swap;
 unsigned scheduled;
+bool display_on = true;
 
 uint64_t nvxnu_nanotime()
 {
@@ -32,6 +33,16 @@ uint64_t nvxnu_nanotime()
 uint64_t native_display_last_swap_ns()
 {
 	return last_swap;
+}
+
+uint64_t tgm_external_last_swap_ns()
+{
+	return external_swap;
+}
+
+int tgm_display_is_on()
+{
+	return display_on ? 1 : 0;
 }
 
 void nvxnu_work_schedule(void *)
@@ -52,7 +63,9 @@ protected:
 		tgm_idle.on = 1;
 		now = 1000000000;
 		last_swap = 0;
+		external_swap = 0;
 		scheduled = 0;
+		display_on = true;
 	}
 };
 
@@ -159,6 +172,17 @@ TEST_F(GpuDeadline, WorkInFlightOrARecentSwapKeepsTheRunClock)
 	EXPECT_EQ(scheduled, 1u);
 }
 
+TEST_F(GpuDeadline, ARecentExternalSwapKeepsTheRunClock)
+{
+	idleFor(IDLE_DROP_NS);
+	external_swap = now - IDLE_DROP_NS / 2;
+	tegra_gm20b_idle_tick();
+	EXPECT_EQ(scheduled, 0u);
+	external_swap = now - IDLE_DROP_NS;
+	tegra_gm20b_idle_tick();
+	EXPECT_EQ(scheduled, 1u);
+}
+
 // A torn-down channel counts no more, whatever its fence; a late pass of it changes nothing.
 TEST_F(GpuDeadline, TeardownForgetsADeadChannel)
 {
@@ -181,5 +205,18 @@ TEST_F(GpuDeadline, TheSequenceWraps)
 	EXPECT_EQ(idle_in_flight(), 1);
 	switch_gpu_busy_done(&tgm_busy, kChid, last);
 	EXPECT_EQ(idle_in_flight(), 0);
+}
+
+TEST_F(GpuDeadline, DisplayOffDropsAt100Ms)
+{
+	display_on = false;
+	idleFor(99ull * 1000 * 1000);
+	tegra_gm20b_idle_tick();
+	EXPECT_EQ(scheduled, 0u);
+	EXPECT_EQ(tgm_idle.dropping, 0);
+	idleFor(100ull * 1000 * 1000);
+	tegra_gm20b_idle_tick();
+	EXPECT_EQ(scheduled, 1u);
+	EXPECT_EQ(tgm_idle.dropping, 1);
 }
 }  // namespace

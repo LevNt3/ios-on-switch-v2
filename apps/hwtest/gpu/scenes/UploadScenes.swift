@@ -121,11 +121,14 @@ struct ChainLevelZeroScene: GPUScene {
     func run(_ gpu: GPU) async throws -> SceneResult {
         var result = SceneResult()
         let (width, height, format) = (64, 64, TexelFormat.bgra8Unorm)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format.metal, width: width, height: height, mipmapped: true
+        let descriptor = MTLTextureDescriptor.texture2D(
+            format.metal,
+            width,
+            height,
+            mipmapped: true,
+            usage: [.shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor) else {
             throw TestFailure("makeTexture of a mipmapped shared 64x64 BGRA8 returned nil")
         }

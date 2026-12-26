@@ -10,6 +10,7 @@ each such state without c, and with c only where the state has an image whose fo
 """
 
 import ast
+import json
 from pathlib import Path
 
 import caspec
@@ -19,6 +20,11 @@ PREFERENCE = 'CAEnableDeepFramebuffer'
 
 def cif10(preferences: Path) -> bool | None:
     """Give CADeviceUseCIF10 as the staged preferences fix it, None where MobileGestalt's answer decides it."""
+    if preferences.suffix == '.json':
+        prefs = json.loads(preferences.read_text())
+        if not isinstance(prefs, dict):
+            raise ValueError(f'{preferences} sets no PREFS: the preferences the device runs with are unknown')
+        return None if prefs.get(PREFERENCE, True) else False
     for node in ast.parse(preferences.read_text()).body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'PREFS' for t in node.targets):
             return None if ast.literal_eval(node.value).get(PREFERENCE, True) else False

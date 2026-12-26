@@ -49,6 +49,8 @@ bool failNextTransfer(bool armed);
 
 class TextureTransfers {
 public:
+    static constexpr size_t kInitialSlots = 16;
+
     // A job of the copy channel; it names `set` only when the texture is one of its members, so that job and the device
     // channel's set jobs follow each other
     bool copy(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allocationLock, const TextureTransfer &region,
@@ -59,11 +61,13 @@ public:
     // whose texels are read through 0xfe next: the copy ends with a kind switch.
     bool copyBytes(Kernel &kernel, ResourceSet &set, gm20b::Mutex &allocationLock, uint64_t source,
                    uint64_t destination, uint64_t bytes, std::shared_ptr<void> owner);
+    void trim(Kernel &kernel);
     void close(Kernel &kernel, gm20b::Mutex &allocationLock);
 
 private:
     struct Slot {
         Bo memory;
+        Bo readback;
         uint32_t sequence = 0;
         bool pending = false;
         std::shared_ptr<void> owner;
@@ -81,22 +85,26 @@ private:
 
     using Claim = std::unique_ptr<Slot, Unclaim>;
 
-    bool retire(Kernel &kernel, std::unique_lock<gm20b::UnfairMutex> &serial, Slot &slot);
-    void reset(Kernel &kernel);
+    bool retire(Kernel &kernel, std::unique_lock<gm20b::PiMutex> &serial, Slot &slot);
+    void reset(Kernel &kernel, std::unique_lock<gm20b::PiMutex> &serial);
     Claim claim();
-    Claim open(Kernel &kernel, std::unique_lock<gm20b::UnfairMutex> &serial, gm20b::Mutex &allocationLock,
-               uint64_t bytes);
-    bool name(Kernel &kernel, ResourceSet &set, SurfaceList &uses, uint64_t va, uint64_t bytes, bool write,
-              uint32_t flags);
-    bool submit(Kernel &kernel, ResourceSet &set, Slot &slot, uint64_t offset, const uint32_t *start,
-                const uint32_t *end, SurfaceList &uses, uint32_t removals, KernelJob job, std::shared_ptr<void> owner);
-    gm20b::UnfairMutex lock_;
-    std::deque<Slot> slots_ = std::deque<Slot>(4);  // grows, never shrinks: a claimed slot stays where it is
-    SetView view_;
-    std::vector<SetUse> recorded_;
+    Claim open(Kernel &kernel, std::unique_lock<gm20b::PiMutex> &serial, uint64_t bytes, uint64_t readbackBytes,
+               uint32_t &channel, uint32_t &resets);
+    static bool name(Kernel &kernel, ResourceSet &set, const SetView &view, std::vector<SetUse> &recorded,
+                     SurfaceList &uses, uint64_t va, uint64_t bytes, bool write, uint32_t flags);
+    bool submit(Kernel &kernel, ResourceSet &set, std::unique_lock<gm20b::PiMutex> &serial, Slot &slot,
+                uint32_t channel, uint32_t resets, SetView &view, const std::vector<SetUse> &recorded, uint64_t offset,
+                const uint32_t *start, const uint32_t *end, SurfaceList &uses, uint32_t removals, KernelJob job,
+                std::shared_ptr<void> owner);
+    gm20b::PiMutex lock_;
+    gm20b::PiCondVar channelReady_;
+    std::deque<Slot> slots_ =
+        std::deque<Slot>(kInitialSlots);  // grows, never shrinks: a claimed slot stays where it is
     uint32_t channel_ = 0, next_ = 0;
     // channels reset() closed: a copy that waited without lock_ checks no other thread closed its one meanwhile
     uint32_t resets_ = 0;
+    uint32_t submitting_ = 0;
+    bool channelOpening_ = false;
     const volatile uint32_t *fence_ = nullptr;
     ChannelRefusal refusal_;
 };

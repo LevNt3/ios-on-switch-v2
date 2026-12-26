@@ -9,8 +9,23 @@
 extern "C" {
 #endif
 
+#define NSEC_PER_USEC 1000ull
+#define NSEC_PER_MSEC 1000000ull
 uint64_t mach_absolute_time(void);
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs);
+
+static inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
+{
+    *ns = abs;
+}
+
+static inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime((uint64_t)interval * scale, &delta);
+    *deadline = mach_absolute_time() + delta;
+}
+
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *fmt, ...);
 
 int switch_linux_model_preemption_level(void);

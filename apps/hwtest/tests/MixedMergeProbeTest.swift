@@ -42,9 +42,7 @@ struct MixedMergeProbeTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let scene = try MixedSamplesCases.Scene(gpu)
         let shaded = try gpu.render(
             fragment: "blend_kill_discard_fragment", format: .rgba8Unorm, samples: 4, depth: .depth32Float
@@ -73,7 +71,10 @@ struct MixedMergeProbeTest: HWTest {
                         return .skip(GM20BFacade.missing("switchMetalProbeTir:", on: gpu.device))
                     }
                     let bytes = try await gpu.read(colour, bytesPerPixel: 4)
-                    let centre = (MixedSamplesCases.side / 2 * MixedSamplesCases.side + MixedSamplesCases.side / 2) * 4
+                    let centre = (
+                        MixedSamplesCases.side / 2 * MixedSamplesCases.side + MixedSamplesCases.side / 2
+                    ) *
+                        4
                     white += bytes[centre] == 255 ? "1" : "0"
                     let after = try await scene.samples(depth)
                     for s in 0 ..< 4 {
@@ -101,15 +102,12 @@ struct MixedMergeProbeTest: HWTest {
     static func encode(_ commands: MTLCommandBuffer, _ scene: MixedSamplesCases.Scene, _ state: MTLRenderPipelineState,
                        _ colour: MTLTexture, _ depth: MTLTexture)
     {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = colour
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        pass.colorAttachments[0].storeAction = .store
-        pass.depthAttachment.texture = depth
-        pass.depthAttachment.loadAction = .load
-        pass.depthAttachment.storeAction = .store
-        let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            colour,
+            clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
+            depth: depth,
+            depthLoad: .load
+        ))!
         e.setRenderPipelineState(state)
         e.setDepthStencilState(scene.less)
         var corners = GPU.fullScreen

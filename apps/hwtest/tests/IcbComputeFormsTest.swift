@@ -153,41 +153,33 @@ struct IcbComputeFormsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        let cases: [(String, [UInt32])] = [
-            ("handle_table", [43]), ("inherited_root_slots", [11, 22]), ("binds_over_20", [300]),
-            ("residual_off16_4", [101, 102]), ("residual_off16_20", [105, 106]),
-        ]
-        for (key, want) in cases {
-            do {
-                let ran: Ran
-                switch key {
-                case "handle_table": ran = try await Self.handleTable(gpu, library)
-                case "inherited_root_slots":
-                    let slots: String
-                    (ran, slots) = try await Self.rootSlots(gpu, library)
-                    metrics.set("icb_root_slots", slots)
-                case "binds_over_20": ran = try await Self.bindsOver20(gpu, library)
-                default: ran = try await Self.residual(gpu, library, offset: key.hasSuffix("_4") ? 4 : 20)
+        try await FacadeRun.judged(checkRaw: false, pathsKey: nil) { gpu, metrics, checks in
+            let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
+            let cases: [(String, [UInt32])] = [
+                ("handle_table", [43]), ("inherited_root_slots", [11, 22]), ("binds_over_20", [300]),
+                ("residual_off16_4", [101, 102]), ("residual_off16_20", [105, 106]),
+            ]
+            for (key, want) in cases {
+                do {
+                    let ran: Ran
+                    switch key {
+                    case "handle_table": ran = try await Self.handleTable(gpu, library)
+                    case "inherited_root_slots":
+                        let slots: String
+                        (ran, slots) = try await Self.rootSlots(gpu, library)
+                        metrics.set("icb_root_slots", slots)
+                    case "binds_over_20": ran = try await Self.bindsOver20(gpu, library)
+                    default: ran = try await Self.residual(gpu, library, offset: key.hasSuffix("_4") ? 4 : 20)
+                    }
+                    let ok = ran.words == want && ran.path == "gm20b"
+                    metrics.set("icb_\(key)_value", ran.words.map(String.init).joined(separator: "/"))
+                    metrics.set("icb_\(key)_path", String(ran.path.prefix(60)))
+                    metrics.set("icb_\(key)_ok", ok)
+                    checks.append(("\(key): \(want.map(String.init).joined(separator: "/")) on the driver", ok))
+                } catch {
+                    checks.append(("\(key): \(GPU.describe(error))", false))
                 }
-                let ok = ran.words == want && ran.path == "gm20b"
-                metrics.set("icb_\(key)_value", ran.words.map(String.init).joined(separator: "/"))
-                metrics.set("icb_\(key)_path", String(ran.path.prefix(60)))
-                metrics.set("icb_\(key)_ok", ok)
-                checks.append(("\(key): \(want.map(String.init).joined(separator: "/")) on the driver", ok))
-            } catch {
-                checks.append(("\(key): \(GPU.describe(error))", false))
             }
         }
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

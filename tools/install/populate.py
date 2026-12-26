@@ -8,13 +8,15 @@ Data     the System volume's /private/var (once), mobile's Preferences, the boot
 Preboot  the two cryptex images, checked against the IPSW pins
 """
 
+import concurrent.futures
 import os
 import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 from tools.common import files, hashing
-from tools.install import cryptex_record, host, owners as ownership, progress
+from tools.install import cryptex_record, host, linearize, owners as ownership, progress
 
 SKIP = ('.fseventsd', '.Spotlight-V100', '.Trashes')
 
@@ -137,19 +139,78 @@ def stage_gpu(data: Path, stager: str, gpu_base: str, log: host.Log) -> None:
 
 def merge_tree(source: str | Path, target: Path, owners: ownership.Owners | None, log: host.Log, what: str) -> None:
     """Copy `source` onto `target` (directories merged, files replaced): directories 0755, files 0644, root's."""
-    count = 0
-    paths = sorted(Path(source).rglob('*'))
-    with progress.step(f'{what}: copying', sum(p.stat().st_size for p in paths if not p.is_dir())):
-        for path in paths:
-            destination = Path(target) / path.relative_to(source)
-            if path.is_dir():
-                destination.mkdir(exist_ok=True)
-                destination.chmod(0o755)
-            else:
-                shutil.copyfile(path, destination)
-                destination.chmod(0o644)
-                count += 1
-                progress.advance(destination.stat().st_size)
-            if owners:
-                owners.set(destination, 0, 0, 0o755 if path.is_dir() else 0o644)
-    log(f'{what}: {count} files')
+    source_root = Path(source)
+    target_root = Path(target)
+    paths = sorted(source_root.rglob('*'))
+    entries: list[tuple[Path, bool]] = []
+    file_jobs: list[tuple[Path, Path, int]] = []
+    for path in paths:
+        destination = target_root / path.relative_to(source_root)
+        is_dir = path.is_dir()
+        entries.append((destination, is_dir))
+        if is_dir:
+            destination.mkdir(exist_ok=True)
+            destination.chmod(0o755)
+        else:
+            file_jobs.append((path, destination, path.stat().st_size))
+
+    def copy_one(src: Path, dst: Path, size: int) -> int:
+        shutil.copyfile(src, dst)
+        dst.chmod(0o644)
+        return size
+
+    with progress.step(f'{what}: copying', sum(size for _, _, size in file_jobs)):
+        if len(file_jobs) <= 1:
+            for src, dst, size in file_jobs:
+                progress.advance(copy_one(src, dst, size))
+        else:
+            workers = min(len(file_jobs), os.cpu_count() or 4)
+            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+                futures = [pool.submit(copy_one, src, dst, size) for src, dst, size in file_jobs]
+                try:
+                    for done in concurrent.futures.as_completed(futures):
+                        progress.advance(done.result())
+                finally:
+                    for pending in futures:
+                        pending.cancel()
+    if owners:
+        for destination, is_dir in entries:
+            owners.set(destination, 0, 0, 0o755 if is_dir else 0o644)
+    log(f'{what}: {len(file_jobs)} files')
+
+
+def _preboot_order(spec: dict | None) -> tuple[str, ...]:
+    if not spec:
+        return ()
+    return tuple(item['path'].removeprefix('/private/preboot/') for item in spec.get('cryptexes', ()))
+
+
+def optimize_layout(
+    data: Path | None,
+    preboot: Path | None,
+    log: host.Log,
+    *,
+    traces: Sequence[Path] = (),
+    spec: dict | None = None,
+) -> dict[str, linearize.LinearizeReport]:
+    """Linearize hot-boot files on mounted writable Data and Preboot volumes in launch order."""
+    reports: dict[str, linearize.LinearizeReport] = {}
+    if data is not None:
+        reports['data'] = linearize.linearize_volume(
+            data,
+            traces=traces,
+            config=linearize.LinearizeConfig(volume=linearize.VOL_DATA, decompress_zlib=True),
+        )
+        log(reports['data'].format_summary())
+    if preboot is not None:
+        reports['preboot'] = linearize.linearize_volume(
+            preboot,
+            traces=traces,
+            config=linearize.LinearizeConfig(
+                volume=linearize.VOL_SYSTEM_CRYPTEX,
+                decompress_zlib=False,
+                preferred_paths=_preboot_order(spec),
+            ),
+        )
+        log(reports['preboot'].format_summary())
+    return reports

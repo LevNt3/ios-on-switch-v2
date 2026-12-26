@@ -63,6 +63,34 @@ TEST(PassFusion, ResolvesClearsAndDiscardedResultsKeepTheirBoundaries)
     EXPECT_FALSE(gm20b::canFusePasses(b, a));
 }
 
+TEST(PassFusion, ConsecutiveClearOnlyPassesCoalesceWhileDrawPassesKeepClearBoundaries)
+{
+    auto a = pass(), b = pass();
+    a.clearOnly = true;
+    b.clearOnly = true;
+    a.attachments[0].loads = false;
+    a.attachments[0].clears = true;
+    b.attachments[0].loads = false;
+    b.attachments[0].clears = true;
+    EXPECT_TRUE(gm20b::canFusePasses(a, b));
+
+    // A clear-only pass with a subsequent load-only pass keeps the first pass's clear when stored.
+    b.attachments[0].clears = false;
+    b.attachments[0].loads = true;
+    EXPECT_TRUE(gm20b::canFusePasses(a, b));
+    a.attachments[0].stores = false;
+    EXPECT_FALSE(gm20b::canFusePasses(a, b));
+
+    // A pass with draws must not fuse into a subsequent clearing pass.
+    a = pass();
+    b = pass();
+    a.clearOnly = false;
+    b.clearOnly = true;
+    b.attachments[0].loads = false;
+    b.attachments[0].clears = true;
+    EXPECT_FALSE(gm20b::canFusePasses(a, b));
+}
+
 TEST(PassFusion, EveryColorDepthAndStencilAttachmentMustMatch)
 {
     auto a = pass();
@@ -248,5 +276,36 @@ TEST(AttachmentLifetime, OnlyACompleteInitialClearEliminatesTheShadowInputCopy)
     EXPECT_TRUE(gm20b::attachmentStartsCleared(0, 64, 64, clears));
     EXPECT_TRUE(gm20b::attachmentStartsCleared(0, 31, 29, clears));
     EXPECT_FALSE(gm20b::attachmentStartsCleared(0, 65, 64, clears));
+}
+
+TEST(AttachmentLifetime, UntouchedMemorylessElisionAndFusionEligibilityGuardInvariants)
+{
+    Image image;
+    image.va = 0;
+    image.memoryless = true;
+    EXPECT_FALSE(gm20b::fusionTargetEligible(image, 0));
+    EXPECT_FALSE(gm20b::fusionTargetEligible(image, 0, false));
+    EXPECT_TRUE(gm20b::fusionTargetEligible(image, 0, true));
+    image.memoryless = false;
+    EXPECT_FALSE(gm20b::fusionTargetEligible(image, 0, true));
+
+    EXPECT_TRUE(gm20b::canElideMemorylessColor(true, true, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(false, true, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, true, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, false, true, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, false, false, true, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessColor(true, true, false, false, false, true));
+
+    EXPECT_TRUE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(false, true, false, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, false, false, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, true, false, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, true, false, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, true, false, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, true, false, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, true, false, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, false, true, false));
+    EXPECT_FALSE(gm20b::canElideMemorylessZeta(true, true, false, false, false, false, false, false, true));
 }
 }  // namespace

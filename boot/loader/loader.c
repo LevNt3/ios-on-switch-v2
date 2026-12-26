@@ -287,7 +287,13 @@ void loader_after_transition(void)
          * registers and the BPMP's own channel area) and never refuses. */
         struct loader_emc_report emc;
         const uint64_t emc_start = ticks();
-        loader_emc_raise((uint32_t)LOAD_EMC_KHZ, (uint32_t)r[R_EL1_CNTFRQ], &emc);
+        const uint32_t hidrev = *(const volatile uint32_t *)(uintptr_t)0x70000804u;
+        const uint32_t fbio = *(const volatile uint32_t *)(uintptr_t)0x7001b104u;
+        const uint32_t ceiling = (((hidrev >> 8) & 0xffu) == 0x21u && ((hidrev >> 4) & 0xfu) == 2u &&
+                                  (fbio & 3u) == 1u && (uint32_t)LOAD_EMC_KHZ <= 2133000u)
+                                     ? 2133000u
+                                     : (uint32_t)LOAD_EMC_KHZ;
+        loader_emc_raise_up_to((uint32_t)LOAD_EMC_KHZ, ceiling, (uint32_t)r[R_EL1_CNTFRQ], &emc);
 #if LOAD_STAMPS_ADT_OFFSET
         boot_stamps[SWITCH_STAMP_EMC_START] = emc_start;
         boot_stamps[SWITCH_STAMP_EMC_END] = ticks();

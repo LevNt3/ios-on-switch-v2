@@ -1,4 +1,4 @@
-"""Add the selected build's application and embedded libraries to its immutable shader inputs."""
+"""Extract application metallibs and build tiny overlay trees for shader crawl inputs."""
 
 import argparse
 import hashlib
@@ -56,20 +56,52 @@ def application(archive: Path, out: Path, major: str) -> dict:
         }
 
 
-def embedded(header: Path, out: Path) -> dict:
-    text = header.read_text()
-    array = text[text.index('{') : text.rindex('}')]
-    data = bytes(int(value, 16) for value in re.findall(r'0x([0-9a-fA-F]{2})\b', array))
+def embedded(source: Path, out: Path) -> dict:
+    if source.suffix == '.metallib':
+        data = source.read_bytes()
+    else:
+        text = source.read_text()
+        array = text[text.index('{') : text.rindex('}')]
+        data = bytes(int(value, 16) for value in re.findall(r'0x([0-9a-fA-F]{2})\b', array))
     digest = hashlib.sha256(data).hexdigest()
     return put_library(out, 'data/' + digest + '.metallib', data)
 
 
-def copy_tree(source: Path, out: Path) -> None:
-    """Copy the files under `source` into `out`, their bytes alone.
+def extract_app(archive: Path, out: Path, major: str) -> dict:
+    """Extract only .metallib files and minimal bundle metadata from an .ipa into `out`."""
+    meta = application(archive, out, major)
+    (out / 'meta.json').write_text(json.dumps(meta, indent=2, sort_keys=True) + '\n')
+    return meta
 
-    copytree's copystat of a directory fails on an output directory a remote worker made (Errno 13), and the crawl's
-    read-only modes would refuse the application's writes after it.
-    """
+
+def merge_extracted_apps(extracted: list[Path], out: Path, inventory: Path | None = None) -> dict:
+    """Assemble an app-only overlay directory (`root/Applications/...`) from extracted app dirs."""
+    crawled: dict[str, str] = {}
+    if inventory and inventory.is_file():
+        data = json.loads(inventory.read_text())
+        crawled = {'root/' + entry['where']: entry['sha256'] for entry in data.get('libraries', [])}
+    (out / 'root').mkdir(parents=True, exist_ok=True)
+    apps = []
+    for directory in extracted:
+        meta = json.loads((directory / 'meta.json').read_text())
+        for entry in meta['libraries']:
+            rel = entry['path']
+            content = (directory / rel).read_bytes()
+            if rel in crawled and crawled[rel] != entry['sha256']:
+                raise ValueError(f'conflicting library inputs at {rel}')
+            put_library(out, rel, content)
+        apps.append(meta)
+    return {'applications': apps, 'embedded': []}
+
+
+def build_embedded_overlay(sources: list[Path], out: Path) -> dict:
+    """Assemble an embedded-only overlay directory (`data/<sha256>.metallib`) from `.h` or `.metallib` inputs."""
+    (out / 'data').mkdir(parents=True, exist_ok=True)
+    return {'applications': [], 'embedded': [embedded(src, out) for src in sources]}
+
+
+def copy_tree(source: Path, out: Path) -> None:
+    """Copy the files under `source` into `out`, their bytes alone."""
     for root, _, files in os.walk(source, followlinks=True):
         target = out / Path(root).relative_to(source)
         target.mkdir(parents=True, exist_ok=True)
@@ -89,18 +121,39 @@ def prepare(crawl: Path, applications: list[Path], headers: list[Path], major: s
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--crawl', type=Path, required=True)
-    parser.add_argument('--application', type=Path, action='append', default=[])
-    parser.add_argument('--embedded', type=Path, action='append', default=[])
-    parser.add_argument('--ios-major', required=True)
-    parser.add_argument('--ipsw', required=True)
-    parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--report', type=Path)
+    steps = parser.add_subparsers(dest='step')
+
+    ex = steps.add_parser('extract-app')
+    ex.add_argument('--ipa', type=Path, required=True)
+    ex.add_argument('--ios-major', required=True)
+    ex.add_argument('--out', type=Path, required=True)
+
+    apps = steps.add_parser('apps-overlay')
+    apps.add_argument('--extracted', type=Path, action='append', default=[])
+    apps.add_argument('--inventory', type=Path)
+    apps.add_argument('--ipsw', required=True)
+    apps.add_argument('--out', type=Path, required=True)
+    apps.add_argument('--report', type=Path, required=True)
+
+    emb = steps.add_parser('embedded-overlay')
+    emb.add_argument('--embedded', type=Path, action='append', default=[])
+    emb.add_argument('--ipsw', required=True)
+    emb.add_argument('--out', type=Path, required=True)
+    emb.add_argument('--report', type=Path, required=True)
+
     args = parser.parse_args()
-    report = prepare(args.crawl, args.application, args.embedded, args.ios_major, args.out)
-    report['ipsw'] = args.ipsw
-    if args.report:
+    if args.step == 'extract-app':
+        extract_app(args.ipa, args.out, args.ios_major)
+    elif args.step == 'apps-overlay':
+        report = merge_extracted_apps(args.extracted, args.out, args.inventory)
+        report['ipsw'] = args.ipsw
         args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+    elif args.step == 'embedded-overlay':
+        report = build_embedded_overlay(args.embedded, args.out)
+        report['ipsw'] = args.ipsw
+        args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+    else:
+        parser.error('expected one of extract-app, apps-overlay, embedded-overlay')
 
 
 if __name__ == '__main__':

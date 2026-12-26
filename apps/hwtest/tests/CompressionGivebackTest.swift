@@ -28,9 +28,7 @@ struct CompressionGivebackTest: HWTest {
     static let width = 1792, height = 1472
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard (gpu.device as? NSObject)?.responds(to: CompressionSettled.factsSelector) == true else {
             return .skip(GM20BFacade.missing("switchMetalProbeFacts:", on: gpu.device))
         }
@@ -61,11 +59,7 @@ struct CompressionGivebackTest: HWTest {
         let scratch = try gpu.texture(.bgra8Unorm, 16, 16, usage: [.renderTarget, .pixelFormatView])
         for _ in 0 ..< 2 {
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = scratch
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, scratch)
             }
         }
         let after = CompressionSettled.comptags(gpu.device, target) ?? -1

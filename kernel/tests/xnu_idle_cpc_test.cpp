@@ -13,6 +13,9 @@
 #include "bazel/testing/fresh_process.h"
 #include "kits/SwitchIdle/switch_idle_governor.h"
 #include "xnu_idle_cpc_stubs.h"
+#define SWITCH_IDLE_TEST_CUSTOM_RMW 1
+#define SWITCH_IDLE_TEST_CUSTOM_WFI 1
+#include "kits/SwitchIdle/test/switch_idle_test_runtime.h"
 
 namespace {
 constexpr uint64_t kMs = SWITCH_IDLE_TICKS_US(1000);
@@ -20,11 +23,8 @@ constexpr int64_t kDenied = -3;  // PSCI_E_DENIED
 constexpr int64_t kTaken = 0;    // CPU_SUSPEND returned at once for a pending interrupt
 constexpr uint32_t kCpu = 1;
 
-uint64_t gNow = 1'000 * kMs;
-uint64_t gWfiUntil;
 int64_t gAnswer;
 cpu_data gCurrent;
-thread_call_func_t gReport;
 std::vector<std::string> gEvents;
 
 const char *name(cpc_cpu_event_t event)
@@ -42,7 +42,7 @@ const char *name(cpc_cpu_event_t event)
 int64_t powerDown(uint32_t, uint64_t)
 {
     gEvents.emplace_back("c7");
-    gNow += 1;
+    idle_test_now += 1;
     return gAnswer;
 }
 
@@ -55,8 +55,8 @@ const switch_idle_platform kPlatform = {powerDown, resumed, uint64_t{1} << 29};
 std::vector<std::string> idle(uint64_t away = 100 * kMs)
 {
     gEvents.clear();
-    gCurrent = {static_cast<int>(kCpu), gNow + away};
-    gWfiUntil = gCurrent.rtcPop;
+    gCurrent = {static_cast<int>(kCpu), idle_test_now + away};
+    idle_test_wfi_until = gCurrent.rtcPop;
     switch_idle_wfi(&gCurrent);
     return gEvents;
 }
@@ -81,45 +81,17 @@ void cpc_cpu_transition(cpc_cpu_event_t event, void *cpu)
     gEvents.emplace_back(name(event));
 }
 
-uint64_t mach_absolute_time(void)
-{
-    return gNow;
-}
-
 cpu_data_t *getCpuDatap(void)
 {
     return &gCurrent;
 }
 
-void ClearIdlePop(int)
-{}
-
-void switch_secondary_vectors_leave(void)
-{}
-
 void xnu_idle_wfi(void)
 {
     gEvents.emplace_back("wfi");
-    if (gWfiUntil > gNow)
-        gNow = gWfiUntil;
+    if (idle_test_wfi_until > idle_test_now)
+        idle_test_now = idle_test_wfi_until;
 }
-
-thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t, int, unsigned)
-{
-    gReport = func;
-    return reinterpret_cast<thread_call_t>(&gReport);
-}
-
-bool thread_call_enter(thread_call_t)
-{
-    return true;
-}
-
-void os_log(void *, const char *, ...)
-{}
-
-void os_log_error(void *, const char *, ...)
-{}
 }
 
 // Before ArmCpu starts C7, and after it for an idle shorter than C7's break-even.
@@ -146,6 +118,19 @@ TEST(XnuIdleCpc, AC7RequestTheFirmwareReturnedForAPendingInterruptRestartsThem)
     switch_ios::test::ExpectPassesInFreshProcess([] {
         switch_idle_start(&kPlatform);
         gAnswer = kTaken;
+        EXPECT_EQ(idleUntilC7(), (std::vector<std::string>{"offline", "c7", "active-cold"}));
+    });
+}
+
+TEST(XnuIdleCpc, InteractiveWaitWindowHoldsCoresInWfiUntilClosed)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        switch_idle_start(&kPlatform);
+        gAnswer = kTaken;
+        EXPECT_EQ(idleUntilC7(), (std::vector<std::string>{"offline", "c7", "active-cold"}));
+        switch_idle_set_interactive(true);
+        EXPECT_EQ(idle(), std::vector<std::string>{"wfi"});
+        switch_idle_set_interactive(false);
         EXPECT_EQ(idleUntilC7(), (std::vector<std::string>{"offline", "c7", "active-cold"}));
     });
 }

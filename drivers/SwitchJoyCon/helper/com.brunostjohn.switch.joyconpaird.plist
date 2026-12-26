@@ -10,6 +10,8 @@
 	</array>
 	<key>UserName</key>
 	<string>mobile</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -17,5 +19,9 @@
 		<key>SuccessfulExit</key>
 		<false/>
 	</dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>EnableTransactions</key>
+	<false/>
 </dict>
 </plist>

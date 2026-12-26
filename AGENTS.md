@@ -39,6 +39,26 @@ Patching Apple's code directly is only for code that is right for Apple's hardwa
 or hardware differs, like SpringBoard's layout metrics at our UI scale. Even then, give the component the right input if
 you can instead of patching it.
 
+## Fix the bug class
+
+When a panic or bug turns up, look past the failing line and find what let it happen. Check the simple explanation first
+before assuming you need an architectural rewrite. Once you know the cause, remove the whole class: put the invariant in
+a type or helper, audit sibling sites for the same mistake, and add a test or source guard so it cannot slip back in.
+
+Do not paper over a bug with defensive checks or retries that leave the broken assumption in place. Replacing raw
+`uint64_t *` pointer math with a byte-addressed `SwitchGpuJobBuffer`, or banning `Z_NOFAIL` on `kalloc` calls that can
+cross `KHEAP_MAX_SIZE`, costs nothing at runtime and stops the next crash from the same pattern.
+
+## State machines over extra locks
+
+Treat drivers and submission paths as state machines, and shape their types and transitions so invalid states are
+unreachable. When something races or corrupts state, trace who owns that state and which transition broke an invariant
+before reaching for a lock.
+
+Adding another lock or barrier to hide a race slows down the hot path and turns broken ownership into lock-ordering
+problems. Keep state owned by one context where you can, and synchronize only the handoff between contexts with the
+lightest lock or atomic ordering that holds the invariant.
+
 ## Release builds carry no debug work
 
 Release builds keep Apple's RELEASE options: Apple's printfs are stripped and there is no `-v` console. They keep panic

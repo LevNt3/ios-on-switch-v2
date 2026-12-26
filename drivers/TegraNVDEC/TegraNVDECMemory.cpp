@@ -10,12 +10,15 @@
 #include "../TegraSMMU/TegraSMMUEngine.h"
 #include "../TegraGM20B/SwitchGpuBacking.h"
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
+#include "../../kits/SwitchDMA/SwitchSlab4M.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineBufferPool.h"
 
 namespace {
 constexpr uint64_t kWindowBase = 1ULL << 30, kWindowBytes = 1ULL << 30;
 constexpr uint32_t kIdentityTables = 4;  // the firmware and the setup slots: at most two 4 MiB sections each
 constexpr uint64_t kWiredLimit = 512ULL << 20;
 constexpr uint32_t kTranslation = (1u << 24) | (1u << 25);  // nvdecsrd, nvdecswr
+constexpr uint32_t kMaxStaticSlices = 4;
 
 // NVDEC's only memory clients are nvdecsrd and nvdecswr, both in swgroup "nvdec". MC_SMMU_NVDEC1_ASID (0xae0) has no
 // client, and on the T210B01 it drops ENABLE when written, which failed N1 on every boot.
@@ -24,22 +27,39 @@ const TegraSMMUSwgroup kGroups[] = {
 };
 
 TegraSMMUEngine gSpace;
-uint64_t gWired;  // atomic: bytes of every live buffer
+SwitchEngineBufferPool<TegraSMMUEngine, switch_dma_pages> gPool{&gSpace, kWiredLimit, 0};
+SwitchSlab4M gStaticSlab;
+SwitchSlab4MSlice gStaticSlices[kMaxStaticSlices];
+uint32_t gStaticSliceCount;
+bool gStaticSlabTried;
 
-struct SwitchNVDECAllocation {
-    switch_dma_pages pages;
-    uint64_t iova, bytes;
-};
-
-void releaseAllocation(void *context)
+bool allocPages(switch_dma_pages *out, size_t bytes)
 {
-    auto *allocation = static_cast<SwitchNVDECAllocation *>(context);
-    gSpace.unmap(allocation->iova, allocation->pages.count);
-    switch_dma_pages_free(&allocation->pages);
-    __atomic_sub_fetch(&gWired, allocation->bytes, __ATOMIC_RELAXED);
-    IODelete(allocation, SwitchNVDECAllocation, 1);
+    return bytes >= kSwitchSlab4MBytes
+               ? switch_slab4m_alloc_pages(out, bytes, kSwitchSlab4M34Bit, kIOMemoryKernelUserShared, true)
+               : switch_dma_pages_alloc(out, bytes, kIOMemoryKernelUserShared);
 }
 }  // namespace
+
+extern "C" bool tegra_nvdec_static_alloc(size_t bytes, switch_dma_buffer *out)
+{
+    *out = {};
+    if (!bytes)
+        return false;
+    if (!gStaticSlabTried) {
+        gStaticSlabTried = true;
+        (void)gStaticSlab.init(kSwitchSlab4MBelow4G);
+    }
+    if (gStaticSlab.valid() && gStaticSliceCount < kMaxStaticSlices) {
+        SwitchSlab4MSlice slice = {};
+        if (gStaticSlab.allocSlice(bytes, &slice)) {
+            gStaticSlices[gStaticSliceCount++] = slice;
+            *out = {nullptr, slice.va, slice.pa, bytes};
+            return true;
+        }
+    }
+    return switch_dma_alloc(out, bytes);
+}
 
 extern "C" int tegra_nvdec_memory_init(const switch_dma_buffer *firmware, const switch_dma_buffer *setup, char *line,
                                        size_t size)
@@ -48,7 +68,12 @@ extern "C" int tegra_nvdec_memory_init(const switch_dma_buffer *firmware, const 
         snprintf(line, size, "N1 FAIL no contiguous memory below 4 GiB for NVDEC's SMMU tables");
         return -1;
     }
-    if (!gSpace.identity(firmware->pa, firmware->size, false) || !gSpace.identity(setup->pa, setup->size, false)) {
+    const bool identityOk =
+        gStaticSlab.valid() && gStaticSlab.contains(firmware->pa, firmware->size) &&
+                gStaticSlab.contains(setup->pa, setup->size)
+            ? gSpace.identity(gStaticSlab.buffer.pa, kSwitchSlab4MBytes, false)
+            : (gSpace.identity(firmware->pa, firmware->size, false) && gSpace.identity(setup->pa, setup->size, false));
+    if (!identityOk) {
         snprintf(line, size, "N1 FAIL the firmware and setup slots need more than %u identity tables", kIdentityTables);
         gSpace.release();
         return -1;
@@ -75,61 +100,25 @@ extern "C" void tegra_nvdec_memory_release(void)
 {
     gSpace.detach();
     gSpace.release();
+    for (uint32_t i = 0; i < gStaticSliceCount; ++i)
+        (void)gStaticSlab.freeSlice(&gStaticSlices[i]);
+    gStaticSliceCount = 0;
+    gStaticSlab.release();
+    gStaticSlabTried = false;
 }
 
 extern "C" int tegra_nvdec_buffer_alloc(uint64_t size, TegraNVDECBlock *block)
 {
-    *block = {};
-    const uint64_t bytes = TegraSMMUSpace::round(size);
-    if (!size || !gSpace.lock)
-        return -12;
-    if (__atomic_add_fetch(&gWired, bytes, __ATOMIC_RELAXED) > kWiredLimit) {
-        __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        return -12;
-    }
-    if (!switch_dma_pages_alloc(&block->pages, (size_t)bytes, kIOMemoryKernelUserShared)) {
-        __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        return -12;
-    }
-    block->iova = gSpace.map(block->pages.pages, block->pages.count, true);
-    if (!block->iova) {
-        switch_dma_pages_free(&block->pages);
-        __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        return -12;
-    }
-    block->size = bytes;
-    block->va = block->pages.va;
-    auto *allocation = IONew(SwitchNVDECAllocation, 1);
-    if (allocation) {
-        *allocation = {block->pages, block->iova, bytes};
-        block->backing =
-            switch_gpu_backing_register(block->pages.pages, block->pages.count, 0, allocation, releaseAllocation);
-    }
-    if (!block->backing) {
-        if (allocation) {
-            releaseAllocation(allocation);
-        } else {
-            gSpace.unmap(block->iova, block->pages.count);
-            switch_dma_pages_free(&block->pages);
-            __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        }
-        *block = {};
-        return -12;
-    }
-    return 0;
+    return gPool.alloc(size, block, &TegraSMMUSpace::round, allocPages, &switch_dma_pages_free,
+                       &switch_gpu_backing_register);
 }
 
 extern "C" void tegra_nvdec_buffer_free(TegraNVDECBlock *block)
 {
-    if (!block->iova)
-        return;
-    switch_gpu_backing_release(block->backing);
-    *block = {};
+    gPool.free(block, &switch_gpu_backing_release);
 }
 
 extern "C" void tegra_nvdec_memory_usage(uint64_t *limit, uint64_t *free)
 {
-    const uint64_t wired = __atomic_load_n(&gWired, __ATOMIC_RELAXED);
-    *limit = kWiredLimit;
-    *free = wired < kWiredLimit ? kWiredLimit - wired : 0;
+    gPool.usage(limit, free);
 }

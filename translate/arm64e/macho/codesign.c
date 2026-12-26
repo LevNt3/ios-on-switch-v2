@@ -1,9 +1,8 @@
 #include "codesign.h"
 
+#include "macho_util.h"
 #include "sha256.h"
 
-#include <stdarg.h>
-#include <stdio.h>
 #include <string.h>
 
 #define CSMAGIC_EMBEDDED_SIGNATURE 0xFADE0CC0u
@@ -17,35 +16,10 @@
 #define CS_HASHTYPE_SHA256         2u
 #define LC_CODE_SIGNATURE          0x1Du
 
-static uint32_t be32(const uint8_t *p)
-{
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-
-static uint64_t be64(const uint8_t *p)
-{
-    return (uint64_t)be32(p) << 32 | be32(p + 4);
-}
-
-static uint32_t le32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
-{
-    if (err && errlen) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(err, errlen, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
+#define be32 a64x_be32
+#define be64 a64x_be64
+#define le32 a64x_rd32
+#define fail a64x_fail
 
 int a64x_cs_find(const uint8_t *slice, size_t size, uint64_t *sig_off, uint64_t *sig_size)
 {

@@ -388,4 +388,70 @@ TEST(Zcull, EarlyFragmentTestsReadFromPipelineMethods)
     EXPECT_FALSE(gm20b::zcullEarlyFragmentTests(words.data(), size_t(p.at - words.data())));
 }
 
+TEST(Zcull, AutoCriterionPopulatesConsistentStencilTestAndClearsOnConflict)
+{
+    gm20b::ZcullPass z;
+    z.candidate = true;
+    gm20b::DepthStencilDesc ds = depth(kLess, false);
+    ds.front.compare = 2;  // Equal
+    ds.front.readMask = 0x7f;
+    ds.back = ds.front;
+    gm20b::zcullNoteStencilCriterion(z, ds, 0x12, 0x12, true, false, 0);
+    EXPECT_TRUE(z.criterionSeen);
+    EXPECT_FALSE(z.criterionConflict);
+    EXPECT_EQ(z.criterion, gm20b::zcullCriterion(2, 0x12, 0x7f));
+
+    // Identical stencil criterion across draws keeps criterion
+    gm20b::zcullNoteStencilCriterion(z, ds, 0x12, 0x12, true, false, 0);
+    EXPECT_FALSE(z.criterionConflict);
+
+    // Changing stencil reference invalidates pass-wide criterion
+    gm20b::zcullNoteStencilCriterion(z, ds, 0x34, 0x34, true, false, 0);
+    EXPECT_TRUE(z.criterionConflict);
+    EXPECT_EQ(z.criterion, 0u);
+
+    // Stencil writes disable criterion
+    gm20b::ZcullPass zWrite;
+    zWrite.candidate = true;
+    gm20b::DepthStencilDesc writing = ds;
+    writing.front.pass = 2;  // Replace
+    gm20b::zcullNoteStencilCriterion(zWrite, writing, 1, 1, true, false, 0);
+    EXPECT_TRUE(zWrite.criterionConflict);
+
+    // Back-face culled draw uses front stencil face only
+    gm20b::ZcullPass zCulled;
+    zCulled.candidate = true;
+    gm20b::DepthStencilDesc frontOnly = ds;
+    frontOnly.back.compare = 7;  // Always (culled)
+    gm20b::zcullNoteStencilCriterion(zCulled, frontOnly, 0x5, 0x9, true, false, 2);
+    EXPECT_TRUE(zCulled.criterionSeen);
+    EXPECT_FALSE(zCulled.criterionConflict);
+    EXPECT_EQ(zCulled.criterion, gm20b::zcullCriterion(2, 0x5, 0x7f));
+}
+
+TEST(Zcull, PersistentRetiredOverflowInvalidatesAllSlots)
+{
+    gm20b::ZcullCarry carry;
+    gm20b::ZcullStored stored;
+    stored.valid = true;
+    stored.zetaVa = 0x100000;
+    stored.memoryVa = 0x100000;
+    stored.memoryBytes = 0x40000;
+    stored.slot = 3;
+    std::vector<int> released;
+    const auto release = [&](int slot) {
+        released.push_back(slot);
+    };
+    carry.persistRegion(stored, 1, release);
+    ASSERT_TRUE(carry.hasPersistentSlot(3));
+    carry.noteRetiredRange(0x100000, 0x40000);
+    for (uint64_t i = 0; i < 70; ++i)
+        carry.noteRetiredRange(0x800000 + i * 0x10000, 0x10000);
+    carry.drainRetired(1, release);
+    EXPECT_FALSE(carry.hasPersistentSlot(3));
+    EXPECT_EQ(carry.findPersistent(0x100000, 1).zetaVa, 0u);
+    ASSERT_EQ(released.size(), 1u);
+    EXPECT_EQ(released[0], 3);
+}
+
 }  // namespace

@@ -87,12 +87,7 @@ public enum MirroredRequests {
         let target = try gpu.texture(.rgba8Unorm, gridSide, gridSide)
         var out = Drawn()
         out.path = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
             encoder.setRenderPipelineState(state)
             encoder.useResource(indices, usage: .read, stages: .vertex)
             encoder.executeCommandsInBuffer(icb, range: 0 ..< 1)
@@ -215,12 +210,10 @@ public enum MirroredRequests {
         let first = commands.makeBlitCommandEncoder()!
         first.fill(buffer: before, range: 0 ..< bytes, value: 0x5a)
         first.endEncoding()
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        ))!
         if let heap { encoder.useHeap(heap, stages: [.vertex, .fragment]) }
         encoder.setRenderPipelineState(state)
         encoder.executeCommandsInBuffer(icb, indirectBuffer: range, offset: offset)
@@ -267,13 +260,14 @@ public enum MirroredRequests {
     ) async throws -> Layered {
         var arrays: [MTLTexture] = []
         for (format, layers, bytesPerPixel) in formats {
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: layerSide, height: layerSide, mipmapped: false
+            let d = MTLTextureDescriptor.texture2D(
+                format,
+                layerSide,
+                layerSide,
+                usage: [.renderTarget, .shaderRead],
+                storage: .private,
+                arrayLength: layers
             )
-            d.textureType = .type2DArray
-            d.arrayLength = layers
-            d.usage = [.renderTarget, .shaderRead]
-            d.storageMode = .private
             guard let t = gpu.device.makeTexture(descriptor: d) else {
                 throw TestFailure("no \(format.rawValue) array")
             }

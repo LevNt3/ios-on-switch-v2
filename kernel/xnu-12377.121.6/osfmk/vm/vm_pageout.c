@@ -130,6 +130,7 @@
 #include <vm/vm_mteinfo_internal.h>
 #endif /* HAS_MTE */
 #include <switch/prefetch_vm.h>
+#include <switch/dma_clean.h>
 
 #if UPL_DEBUG
 #include <libkern/OSDebug.h>
@@ -3559,6 +3560,18 @@ vm_pageout_scan(void)
 
 	/* Ask the pmap layer to return any pages it no longer needs. */
 	pmap_release_pages_fast();
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+	(void)switch_vm_contig64_reclaim(
+	    (vm_page_free_wanted > 0 || vm_page_free_wanted_privileged > 0 ||
+	     vm_page_free_count < vm_page_free_min)
+	    ? ~0u : (vm_page_free_target + 1024u));
+#endif
+	extern void switch_sd_cache_pressure_shrink(void) __attribute__((weak));
+	if (switch_sd_cache_pressure_shrink != NULL &&
+	    (vm_page_free_wanted > 0 || vm_page_free_wanted_privileged > 0 ||
+	     vm_page_free_count < vm_page_free_target)) {
+		switch_sd_cache_pressure_shrink();
+	}
 
 	vm_page_lock_queues();
 
@@ -3987,6 +4000,12 @@ reclaim_page:
 					switch_wake = true;
 				}
 			}
+#if SWITCH_RESIDENT_COUNTS
+			if (!object->internal) {
+				switch_vm_resident_count_reclaim(object->object_is_shared_cache, m->vmp_switch_hot, false);
+			}
+#endif
+			SWITCH_VM_PAGE_HOT_CLEAR(m);
 
 			m->vmp_busy = TRUE;
 
@@ -4100,6 +4119,19 @@ reclaim_page:
 		} else {
 			vm_pageout_state.vm_page_xpmapped_min = (vm_page_pageable_external_count * 10) /
 			    vm_pageout_state.vm_page_xpmapped_min_divisor;
+		}
+
+		/*
+		 * Switch: the resident set's keep (switch/resident.h), in a branch of its own: it is no term of the clause
+		 * below, takes no exemption from its reactivation limit and spends none of it, and keeps at most
+		 * SWITCH_RESIDENT_KEEP_RUN pages between one steal and the next. The page goes back on the inactive queue as
+		 * it came, with no pmap operation.
+		 */
+		if (__improbable(m->vmp_switch_hot) && !m->vmp_reference && !m->vmp_no_cache && page_from_bg_q == FALSE &&
+		    !object->internal && !m->vmp_dirty && !m->vmp_precious && switch_vm_resident_keep()) {
+			vm_page_enqueue_inactive(m, FALSE);
+			lock_yield_check = TRUE;
+			continue;
 		}
 
 		if (!m->vmp_no_cache &&
@@ -4321,6 +4353,7 @@ throttle_inactive:
 		 * since the last page was 'stolen'
 		 */
 		inactive_reclaim_run = 0;
+		switch_vm_resident_stole();
 
 		if (!m->vmp_dirty && !m->vmp_precious &&
 		    object->internal) {
@@ -5858,8 +5891,8 @@ vm_pageout(void)
 	vm_pageout_state.vm_memory_pressure = 0;
 	vm_pageout_state.vm_page_filecache_min = 0;
 #if CONFIG_JETSAM
-	vm_pageout_state.vm_page_filecache_min_divisor = 70;
-	vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
+	vm_pageout_state.vm_page_filecache_min_divisor = 40;
+	vm_pageout_state.vm_page_xpmapped_min_divisor = 28;
 #else
 	vm_pageout_state.vm_page_filecache_min_divisor = 27;
 	vm_pageout_state.vm_page_xpmapped_min_divisor = 36;
@@ -6191,7 +6224,12 @@ upl_create(int type, int flags, upl_size_t size)
 	upl_lock_init(upl);
 #if CONFIG_IOSCHED
 	if (type & UPL_CREATE_IO_TRACKING) {
-		upl->upl_priority = proc_get_effective_thread_policy(current_thread(), TASK_POLICY_IO);
+		extern bool switch_sd_should_demote_io(void *thread);
+		thread_t curthread = current_thread();
+		upl->upl_priority = proc_get_effective_thread_policy(curthread, TASK_POLICY_IO);
+		if (switch_sd_should_demote_io(curthread)) {
+			upl->flags |= UPL_SWITCH_SD_DEMOTED;
+		}
 	}
 
 	if ((type & UPL_CREATE_INTERNAL) && (type & UPL_CREATE_EXPEDITE_SUP)) {
@@ -6769,6 +6807,11 @@ vm_object_upl_request(
 		grab_options |= VM_PAGE_GRAB_SECLUDED;
 	}
 #endif /* CONFIG_SECLUDED_MEMORY */
+	if ((cntrl_flags & UPL_RET_ONLY_ABSENT) &&
+	    !(cntrl_flags & (UPL_COPYOUT_FROM | UPL_WILL_MODIFY)) &&
+	    !object->internal && object->pager != MEMORY_OBJECT_NULL) {
+		grab_options |= VM_PAGE_GRAB_DMA_READ;
+	}
 
 	/*
 	 * we can lock in the paging_offset once paging_in_progress is set
@@ -7128,6 +7171,9 @@ check_busy:
 					}
 
 					dst_page = vm_object_page_grab(object);
+					if (dst_page != VM_PAGE_NULL) {
+						switch_dma_page_clear(ptoa(VM_PAGE_GET_PHYS_PAGE(dst_page)));
+					}
 				}
 				if (dst_page == VM_PAGE_NULL) {
 					/*
@@ -7172,6 +7218,9 @@ check_busy:
 					continue;
 				}
 				vm_page_insert(dst_page, object, dst_offset);
+				if (grab_options & VM_PAGE_GRAB_DMA_READ) {
+					switch_dma_page_begin_upl_read(ptoa(VM_PAGE_GET_PHYS_PAGE(dst_page)));
+				}
 
 				dst_page->vmp_absent = TRUE;
 				dst_page->vmp_busy = FALSE;
@@ -10869,6 +10918,14 @@ switch_vm_pressure_headroom_pages(void)
 		thresh = (uint64_t)VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD;
 	}
 	return avail > thresh ? avail - thresh : 0;
+}
+
+void switch_vm_jetsam_pages(uint64_t *available, uint64_t *soft_threshold);
+void
+switch_vm_jetsam_pages(uint64_t *available, uint64_t *soft_threshold)
+{
+	*available = (uint64_t)memorystatus_get_available_page_count();
+	*soft_threshold = (uint64_t)memorystatus_get_soft_memlimit_page_shortage_threshold();
 }
 
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO

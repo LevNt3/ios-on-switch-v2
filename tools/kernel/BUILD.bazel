@@ -4,7 +4,6 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//kernel/rules:common.bzl", "KERNEL_TOOLS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -19,6 +18,12 @@ py_library(
     imports = ["."],
 )
 
+py_library(
+    name = "starlark_flags",
+    srcs = ["starlark_flags.py"],
+    imports = ["."],
+)
+
 # The symbol names an archive defines (corecrypto's and libpthread's namespacing against the kernel's).
 py_library(
     name = "kernel_names",
@@ -26,20 +31,29 @@ py_library(
     imports = ["."],
 )
 
+_TOOL_DEPS = {
+    "corecrypto": [
+        ":common",
+        ":kernel_names",
+        "//tools/common:macho",
+    ],
+    "firehose": [":common"],
+    "im4p": [],
+    "ios_sign": [],
+    "libpthread": [
+        ":common",
+        ":kernel_names",
+        "//tools/common:macho",
+    ],
+    "unxz": [],
+    "xnu_symbols": [],
+}
+
 [py_binary(
     name = tool,
     srcs = [tool + ".py"],
-    deps = [":common"] + {
-        "corecrypto": [
-            ":kernel_names",
-            "//tools/common:macho",
-        ],
-        "libpthread": [
-            ":kernel_names",
-            "//tools/common:macho",
-        ],
-    }.get(tool, []),
-) for tool in KERNEL_TOOLS]
+    deps = deps,
+) for tool, deps in _TOOL_DEPS.items()]
 
 # bazel run //tools/kernel:hdr_deps [-- --write]: every kernel_driver's hdr_deps against what its sources include.
 py_binary(

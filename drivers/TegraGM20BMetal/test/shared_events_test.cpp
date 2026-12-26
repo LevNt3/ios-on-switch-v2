@@ -105,8 +105,11 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
     }
     case TegraGM20BMethodSubmitJob: {
         const auto &address = request<TegraGM20BAbiSubmitAddress>(input, size);
-        check(!address.reserved && outputSize && *outputSize == sizeof(TegraGM20BAbiExecReply), "addressed reply ABI");
         const auto *bytes = reinterpret_cast<const uint8_t *>(uintptr_t(address.address));
+        const auto *job = reinterpret_cast<const TegraGM20BAbiJob *>(bytes);
+        check(address.bytes >= sizeof(TegraGM20BAbiJob) && address.reserved == job->channel && outputSize &&
+                  *outputSize == sizeof(TegraGM20BAbiExecReply),
+              "addressed reply ABI");
         model.submitted.assign(bytes, bytes + address.bytes);
         model.records.push_back(model.submitted);
         *static_cast<TegraGM20BAbiExecReply *>(output) = {++model.submissions, 0};

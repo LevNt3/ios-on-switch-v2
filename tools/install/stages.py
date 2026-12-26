@@ -83,20 +83,27 @@ def key_inputs(args: argparse.Namespace, spec: dict, pins: dict) -> dict:
     members = pins['members']
     deltas = {r: getattr(args, 'delta_' + r, None) for r in pretranslate.ORDER}
     translated = [getattr(args, f'translated_{m}', None) for m in ('system_cryptex', 'app_cryptex')]
+    populate_inputs: dict[str, object] = {
+        'cryptexes': [members[m]['content_sha256'] for m in ('system_cryptex', 'app_cryptex')],
+        'spec': spec['cryptexes'],
+        'overlay': keys.tree_digest(Path(args.boot_package) / 'overlay'),
+        'bootstrap': keys.tree_digest(Path(args.boot_package) / 'bootstrap'),
+        'gpu': keys.tree_digest(args.gpu_base),
+        'seed': keys.tree_digest(getattr(args, 'shader_seed', None)),
+        'pretranslated_pins': keys.tree_digest(getattr(args, 'pretranslated_pins', None)),
+        # A delta is its manifest (each replacement's sha256), a translated cryptex its sha256 (both Bazel's).
+        'deltas': {r: hashing.sha256_file(Path(d) / f'{r}.manifest.json') for r, d in deltas.items() if d},
+        'translated': [Path(t + '.sha256').read_text().strip() if t else None for t in translated],
+    }
+    if getattr(args, 'linearize', True):
+        trace_paths = getattr(args, 'prefetch_trace', None) or ()
+        populate_inputs['linearize'] = True
+        populate_inputs['prefetch_traces'] = [hashing.sha256_file(Path(p)) for p in trace_paths]
+    else:
+        populate_inputs['linearize'] = False
     return {
         'compose': {'os': members['os']['content_sha256'], 'volumes': spec['volumes'], 'nominal': NOMINAL},
-        'populate': {
-            'cryptexes': [members[m]['content_sha256'] for m in ('system_cryptex', 'app_cryptex')],
-            'spec': spec['cryptexes'],
-            'overlay': keys.tree_digest(Path(args.boot_package) / 'overlay'),
-            'bootstrap': keys.tree_digest(Path(args.boot_package) / 'bootstrap'),
-            'gpu': keys.tree_digest(args.gpu_base),
-            'seed': keys.tree_digest(getattr(args, 'shader_seed', None)),
-            'pretranslated_pins': keys.tree_digest(getattr(args, 'pretranslated_pins', None)),
-            # A delta is its manifest (each replacement's sha256), a translated cryptex its sha256 (both Bazel's).
-            'deltas': {r: hashing.sha256_file(Path(d) / f'{r}.manifest.json') for r, d in deltas.items() if d},
-            'translated': [Path(t + '.sha256').read_text().strip() if t else None for t in translated],
-        },
+        'populate': populate_inputs,
     }
 
 
@@ -214,6 +221,8 @@ class Stages:
             gpu_base=self.args.gpu_base,
             shader_seed=getattr(self.args, 'shader_seed', None),
             pins=self.pins,
+            linearize_layout=bool(getattr(self.args, 'linearize', True)),
+            prefetch_traces=tuple(Path(p) for p in (getattr(self.args, 'prefetch_trace', None) or ())),
         )
         fill.fill(partial, self.state()['offset'], inputs, self.log)
 

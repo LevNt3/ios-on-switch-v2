@@ -10,217 +10,17 @@ exports_files(
     visibility = ["//drivers/SwitchBootstrap:__pkg__"],
 )
 
-copy_file(
-    name = "daemon_jobs_source",
-    src = "daemon_jobs_test.mm",
-    out = "daemon_jobs_test.cpp",
-)
+SB = "//drivers/SwitchBootstrap:"
 
-host_test(
-    name = "daemon_jobs_test",
-    srcs = [
-        ":daemon_jobs_source",
-        "//bootstrap/launchctl:daemon_result.h",
-        "//drivers/SwitchBootstrap:daemon_jobs.h",
-        "//drivers/SwitchBootstrap:process.h",
-        "//drivers/SwitchBootstrap:state.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:daemon_jobs.mm"],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-UNDEBUG",
-        "-I.",
-        "-Wno-deprecated-declarations",
-    ],
-    gtest_main = False,
-    linkopts = [
-        "-framework",
-        "Foundation",
-    ],
-)
+OBJCXX_BASE_COPTS = [
+    "-x",
+    "objective-c++",
+    "-fobjc-arc",
+    "-UNDEBUG",
+    "-Wno-deprecated-declarations",
+]
 
-host_test(
-    name = "process_test",
-    srcs = [
-        "process_test.cpp",
-        "//drivers/SwitchBootstrap:process.h",
-        "//drivers/SwitchBootstrap:process_wait.h",
-        "//bootstrap/launchctl:daemon_result.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:process.c"],
-    copts = [
-        "-UNDEBUG",
-        "-I.",
-        "-Wno-writable-strings",
-    ],
-    gtest_main = False,
-)
-
-host_test(
-    name = "payload_test",
-    srcs = [
-        "archive_fixture.h",
-        "payload_test.cpp",
-        "//drivers/SwitchBootstrap:archive.h",
-        "//drivers/SwitchBootstrap:payload.h",
-    ],
-    copts = ["-UNDEBUG"],
-    gtest_main = False,
-    linkopts = ["-larchive.2"],
-    deps = [":payload"],
-)
-
-host_library(
-    name = "payload",
-    srcs = ["//drivers/SwitchBootstrap:payload.c"],
-    hdrs = [
-        "//drivers/SwitchBootstrap:archive.h",
-        "//drivers/SwitchBootstrap:payload.h",
-    ],
-)
-
-copy_file(
-    name = "seed_source",
-    src = "seed_test.mm",
-    out = "seed_test.cpp",
-)
-
-host_test(
-    name = "seed_test",
-    srcs = [
-        ":seed_source",
-        ":configuration",
-        ":hash",
-        "archive_fixture.h",
-        "//drivers/SwitchBootstrap:archive.h",
-        "//drivers/SwitchBootstrap:payload.h",
-        "//drivers/SwitchBootstrap:seed.h",
-        "//drivers/SwitchBootstrap:state.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:seed.mm"],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-Wno-deprecated-declarations",
-        "-UNDEBUG",
-        "-I.",
-        "-I$(GENDIR)/drivers/SwitchBootstrap/test",
-    ],
-    gtest_main = False,
-    linkopts = [
-        "-framework",
-        "Foundation",
-        "-larchive.2",
-    ],
-    deps = [":payload"],
-)
-
-copy_file(
-    name = "activation_source",
-    src = "activation_test.mm",
-    out = "activation_test.cpp",
-)
-
-host_test(
-    name = "activation_test",
-    srcs = [
-        ":activation_source",
-        ":configuration",
-        ":hash",
-        "//drivers/SwitchBootstrap:core_update.h",
-        "//drivers/SwitchBootstrap:daemon_jobs.h",
-        "//drivers/SwitchBootstrap:migration_boot.h",
-        "//drivers/SwitchBootstrap:migration_state.h",
-        "//drivers/SwitchBootstrap:payload.h",
-        "//drivers/SwitchBootstrap:process.h",
-        "//drivers/SwitchBootstrap:seed.h",
-        "//drivers/SwitchBootstrap:state.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:bootstrap.mm"],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-Wno-deprecated-declarations",
-        "-UNDEBUG",
-        "-I.",
-        "-I$(GENDIR)/drivers/SwitchBootstrap/test",
-    ],
-    gtest_main = False,
-    linkopts = [
-        "-framework",
-        "Foundation",
-    ],
-)
-
-copy_file(
-    name = "core_update_source",
-    src = "core_update_test.mm",
-    out = "core_update_test.cpp",
-)
-
-host_test(
-    name = "core_update_test",
-    srcs = [
-        ":core_update_source",
-        ":hash",
-        "//drivers/SwitchBootstrap:core_update.h",
-        "//drivers/SwitchBootstrap:payload.h",
-        "//drivers/SwitchBootstrap:state.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:core_update.mm"],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-UNDEBUG",
-        "-I.",
-        "-I$(GENDIR)/drivers/SwitchBootstrap/test",
-        "-Wno-deprecated-declarations",
-    ],
-    gtest_main = False,
-    linkopts = [
-        "-framework",
-        "Foundation",
-    ],
-)
-
-genrule(
-    name = "hash_development",
-    srcs = ["core_manifest_dev.json"],
-    outs = ["development/payload_hash.h"],
-    cmd = "$(execpath //drivers/SwitchBootstrap:configuration) --manifest $(execpath :core_manifest_dev.json) --out $@",
-    tools = ["//drivers/SwitchBootstrap:configuration"],
-)
-
-host_test(
-    name = "core_update_development_test",
-    srcs = [
-        ":core_update_source",
-        ":hash_development",
-        "//drivers/SwitchBootstrap:core_update.h",
-        "//drivers/SwitchBootstrap:payload.h",
-        "//drivers/SwitchBootstrap:state.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:core_update.mm"],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-UNDEBUG",
-        "-I.",
-        "-I$(GENDIR)/drivers/SwitchBootstrap/test/development",
-        "-Wno-deprecated-declarations",
-    ],
-    gtest_main = False,
-    linkopts = [
-        "-framework",
-        "Foundation",
-    ],
-)
+GEN_INC = "-I$(GENDIR)/drivers/SwitchBootstrap/test"
 
 write_file(
     name = "configuration",
@@ -234,115 +34,228 @@ write_file(
     ],
 )
 
-genrule(
-    name = "hash",
-    srcs = ["core_manifest.json"],
-    outs = ["payload_hash.h"],
-    cmd = "$(execpath //drivers/SwitchBootstrap:configuration) --manifest $(execpath :core_manifest.json) --out $@",
-    tools = ["//drivers/SwitchBootstrap:configuration"],
-)
+[genrule(
+    name = name,
+    srcs = [manifest],
+    outs = [out],
+    cmd = "$(execpath //drivers/SwitchBootstrap:configuration) --manifest $(execpath :" + manifest + ") --out $@",
+    tools = [SB + "configuration"],
+) for name, manifest, out in [
+    ("hash", "core_manifest.json", "payload_hash.h"),
+    ("hash_development", "core_manifest_dev.json", "development/payload_hash.h"),
+]]
 
-copy_file(
-    name = "runtime_source",
-    src = "runtime_test.mm",
-    out = "runtime_test.cpp",
+host_library(
+    name = "payload",
+    srcs = [SB + "payload.c"],
+    hdrs = [
+        SB + "archive.h",
+        SB + "payload.h",
+    ],
 )
 
 host_test(
-    name = "runtime_test",
+    name = "process_test",
     srcs = [
-        ":runtime_source",
-        ":configuration",
-        ":hash",
-        "archive_fixture.h",
-        "//drivers/SwitchBootstrap:archive.h",
-        "//drivers/SwitchBootstrap:core_update.h",
-        "//drivers/SwitchBootstrap:daemon_jobs.h",
-        "//drivers/SwitchBootstrap:migration_boot.h",
-        "//drivers/SwitchBootstrap:migration_state.h",
-        "//drivers/SwitchBootstrap:seed.h",
-        "//drivers/SwitchBootstrap:payload.h",
-        "//drivers/SwitchBootstrap:process.h",
-        "//drivers/SwitchBootstrap:state.h",
+        "process_test.cpp",
+        SB + "process.h",
+        SB + "process_wait.h",
+        "//bootstrap/launchctl:daemon_result.h",
     ],
-    additional_compiler_inputs = [
-        "//drivers/SwitchBootstrap:bootstrap.mm",
-        "//drivers/SwitchBootstrap:core_update.mm",
-        "//drivers/SwitchBootstrap:seed.mm",
-    ],
+    additional_compiler_inputs = [SB + "process.c"],
     copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-Wno-deprecated-declarations",
         "-UNDEBUG",
-        "-Idrivers/SwitchBootstrap/test",
-        "-I$(GENDIR)/drivers/SwitchBootstrap/test",
+        "-I.",
+        "-Wno-writable-strings",
     ],
     gtest_main = False,
-    linkopts = [
-        "-framework",
-        "Foundation",
-        "-larchive.2",
+)
+
+host_test(
+    name = "payload_test",
+    srcs = [
+        "archive_fixture.h",
+        "payload_test.cpp",
+        SB + "archive.h",
+        SB + "payload.h",
     ],
+    copts = ["-UNDEBUG"],
+    gtest_main = False,
+    linkopts = ["-larchive.2"],
     deps = [":payload"],
 )
 
-copy_file(
-    name = "migration_state_source",
-    src = "migration_state_test.mm",
-    out = "migration_state_test.cpp",
-)
+[copy_file(
+    name = stem + "_source",
+    src = stem + "_test.mm",
+    out = stem + "_test.cpp",
+) for stem in [
+    "daemon_jobs",
+    "seed",
+    "activation",
+    "core_update",
+    "runtime",
+    "migration_state",
+    "migration_boot",
+]]
 
-host_test(
-    name = "migration_state_test",
-    srcs = [
-        ":configuration",
-        ":migration_state_source",
-        "//drivers/SwitchBootstrap:migration_state.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:migration_state.mm"],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-UNDEBUG",
-        "-I$(GENDIR)/drivers/SwitchBootstrap/test",
-    ],
+[host_test(
+    name = name,
+    srcs = [":" + source] + srcs,
+    additional_compiler_inputs = inputs,
+    copts = OBJCXX_BASE_COPTS + extra_copts,
     gtest_main = False,
     linkopts = [
         "-framework",
         "Foundation",
-    ],
-)
-
-copy_file(
-    name = "migration_boot_source",
-    src = "migration_boot_test.mm",
-    out = "migration_boot_test.cpp",
-)
-
-host_test(
-    name = "migration_boot_test",
-    srcs = [
-        ":migration_boot_source",
-        "//drivers/SwitchBootstrap:daemon_jobs.h",
-        "//drivers/SwitchBootstrap:migration_boot.h",
-        "//drivers/SwitchBootstrap:migration_state.h",
-        "//drivers/SwitchBootstrap:process.h",
-        "//drivers/SwitchBootstrap:state.h",
-    ],
-    additional_compiler_inputs = ["//drivers/SwitchBootstrap:migration_boot.mm"],
-    copts = [
-        "-x",
-        "objective-c++",
-        "-fobjc-arc",
-        "-UNDEBUG",
-        "-I.",
-    ],
-    gtest_main = False,
-    linkopts = [
-        "-framework",
-        "Foundation",
-    ],
-)
+    ] + extra_linkopts,
+    deps = deps,
+) for name, source, srcs, inputs, extra_copts, extra_linkopts, deps in [
+    (
+        "daemon_jobs_test",
+        "daemon_jobs_source",
+        [
+            "//bootstrap/launchctl:daemon_result.h",
+            SB + "daemon_jobs.h",
+            SB + "process.h",
+            SB + "state.h",
+        ],
+        [SB + "daemon_jobs.mm"],
+        ["-I."],
+        [],
+        [],
+    ),
+    (
+        "seed_test",
+        "seed_source",
+        [
+            ":configuration",
+            ":hash",
+            "archive_fixture.h",
+            SB + "archive.h",
+            SB + "payload.h",
+            SB + "seed.h",
+            SB + "state.h",
+        ],
+        [SB + "seed.mm"],
+        [
+            "-I.",
+            GEN_INC,
+        ],
+        ["-larchive.2"],
+        [":payload"],
+    ),
+    (
+        "activation_test",
+        "activation_source",
+        [
+            ":configuration",
+            ":hash",
+            SB + "core_update.h",
+            SB + "daemon_jobs.h",
+            SB + "migration_boot.h",
+            SB + "migration_state.h",
+            SB + "payload.h",
+            SB + "process.h",
+            SB + "seed.h",
+            SB + "state.h",
+        ],
+        [SB + "bootstrap.mm"],
+        [
+            "-I.",
+            GEN_INC,
+        ],
+        [],
+        [],
+    ),
+    (
+        "core_update_test",
+        "core_update_source",
+        [
+            ":hash",
+            SB + "core_update.h",
+            SB + "payload.h",
+            SB + "state.h",
+        ],
+        [SB + "core_update.mm"],
+        [
+            "-I.",
+            GEN_INC,
+        ],
+        [],
+        [],
+    ),
+    (
+        "core_update_development_test",
+        "core_update_source",
+        [
+            ":hash_development",
+            SB + "core_update.h",
+            SB + "payload.h",
+            SB + "state.h",
+        ],
+        [SB + "core_update.mm"],
+        [
+            "-I.",
+            GEN_INC + "/development",
+        ],
+        [],
+        [],
+    ),
+    (
+        "runtime_test",
+        "runtime_source",
+        [
+            ":configuration",
+            ":hash",
+            "archive_fixture.h",
+            SB + "archive.h",
+            SB + "core_update.h",
+            SB + "daemon_jobs.h",
+            SB + "migration_boot.h",
+            SB + "migration_state.h",
+            SB + "seed.h",
+            SB + "payload.h",
+            SB + "process.h",
+            SB + "state.h",
+        ],
+        [
+            SB + "bootstrap.mm",
+            SB + "core_update.mm",
+            SB + "seed.mm",
+        ],
+        [
+            "-Idrivers/SwitchBootstrap/test",
+            GEN_INC,
+        ],
+        ["-larchive.2"],
+        [":payload"],
+    ),
+    (
+        "migration_state_test",
+        "migration_state_source",
+        [
+            ":configuration",
+            SB + "migration_state.h",
+        ],
+        [SB + "migration_state.mm"],
+        [GEN_INC],
+        [],
+        [],
+    ),
+    (
+        "migration_boot_test",
+        "migration_boot_source",
+        [
+            SB + "daemon_jobs.h",
+            SB + "migration_boot.h",
+            SB + "migration_state.h",
+            SB + "process.h",
+            SB + "state.h",
+        ],
+        [SB + "migration_boot.mm"],
+        ["-I."],
+        [],
+        [],
+    ),
+]]

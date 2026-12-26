@@ -31,6 +31,8 @@ void switch_joycon_hid_prepare();
 
 // Creates the shared system-buttons Consumer Control device bound to `loop` once at startup.
 void switch_joycon_hid_buttons_init(IOWorkLoop *loop);
+// Terminates and releases the system-buttons device (off-workloop teardown).
+void switch_joycon_hid_buttons_destroy();
 
 // Updates the Home (R) or Capture (L) state on the system-buttons device (call on edges only).
 void switch_joycon_hid_buttons_edge(bool left, bool down, uint64_t timestamp);
@@ -39,6 +41,7 @@ void switch_joycon_hid_buttons_edge(bool left, bool down, uint64_t timestamp);
 void switch_joycon_hid_buttons_release(bool left);
 
 // Creates, attaches (under IOResources) and starts a Joy-Con device sharing the rail side's `loop`.
+// Must be called off `loop` (never holding `loop`'s gate).
 IOService *switch_joycon_hid_create(IOWorkLoop *loop, bool left, const uint8_t mac[6], uint32_t generation,
                                     SwitchJoyConOutput output, SwitchJoyConSessionEnded ended, void *context);
 
@@ -46,5 +49,8 @@ IOService *switch_joycon_hid_create(IOWorkLoop *loop, bool left, const uint8_t m
 // Caller must be on the device's shared rail work loop.
 IOReturn switch_joycon_hid_input(const IOService *device, const uint8_t *report, size_t length, uint64_t timestamp);
 
-// Detaches callbacks, terminates the device, and drops the creator's reference. Rail work loop.
+// Stops callbacks immediately (lock-free, safe on the rail work loop) before off-workloop destruction.
+void switch_joycon_hid_detach(const IOService *device);
+
+// Detaches callbacks, terminates the device, and drops the creator's reference. Must run off the rail work loop.
 void switch_joycon_hid_destroy(const IOService *device);

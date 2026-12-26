@@ -36,12 +36,7 @@ public enum XrTiledSurface {
               )
         else { throw TestFailure("no 554 over a 'w30r'") }
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, target, clear: MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1))
         }
         guard !timing.path.hasPrefix("error:") else { throw TestFailure("the 554 clear failed: \(timing.facadePath)") }
         return (

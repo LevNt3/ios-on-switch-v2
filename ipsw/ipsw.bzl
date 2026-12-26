@@ -23,15 +23,12 @@ them, so building it never needs the OS image or the cryptexes.
 load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo", "string_flag")
 load("//gpu/seed:crawl.bzl", "QUARTZCORE", "shader_crawl_repository")
+load(":member.bzl", "ipsw_member")
 load(":os_files.bzl", "os_files_repository")
 load(":pins.bzl", "DEFAULT_KIND", "IPSWS")
 
 # Members above this are inflated only on demand (the SD install): they stay out of `bazel build //...`.
 _LARGE = 256 << 20
-
-_STORED_BUILD = """\
-exports_files([{name}], visibility = ["//visibility:public"])
-"""
 
 # The members a crawl reads, and what the hub names of a crawl repository.
 _CRAWLED = ("os", "system_cryptex", "app_cryptex")
@@ -55,33 +52,6 @@ def pinned_kinds():
 
 def _filename(pin):
     return pin["member"].split("/")[-1]
-
-def _ipsw_member_impl(rctx):
-    first, last = rctx.attr.byte_range.split("-")
-    rctx.report_progress("{} (bytes {})".format(rctx.attr.member, rctx.attr.byte_range))
-    rctx.download(
-        url = rctx.attr.url,
-        output = rctx.attr.output,
-        sha256 = rctx.attr.sha256,
-        headers = {"Range": ["bytes={}-{}".format(first, last)]},
-    )
-    rctx.file("BUILD.bazel", _STORED_BUILD.format(name = repr(rctx.attr.output)))
-
-    # download() copies the cached member into the repository (only download_and_extract hardlinks). On APFS the copy is
-    # a clone, but a clone per output base stops sharing blocks once its repository cache entry is replaced; the
-    # contents cache holds one clone, and every output base links to it.
-    return rctx.repo_metadata(reproducible = True)
-
-ipsw_member = repository_rule(
-    implementation = _ipsw_member_impl,
-    attrs = {
-        "url": attr.string(mandatory = True),
-        "member": attr.string(mandatory = True),
-        "byte_range": attr.string(mandatory = True, doc = "first-last byte of the stored member in the IPSW"),
-        "output": attr.string(mandatory = True, doc = "the member's file name, or stored.deflate"),
-        "sha256": attr.string(mandatory = True, doc = "of the stored bytes"),
-    },
-)
 
 def _ipsw_hub_impl(rctx):
     lines = ['package(default_visibility = ["//visibility:public"])', ""]
@@ -129,6 +99,7 @@ def _ipsw_hub_impl(rctx):
         lines.append("    }),")
         lines.append(")")
     rctx.file("BUILD.bazel", "\n".join(lines) + "\n")
+    return rctx.repo_metadata(reproducible = True)
 
 _ipsw_hub = repository_rule(
     implementation = _ipsw_hub_impl,
@@ -268,8 +239,22 @@ _ipsw_unpinned = rule(implementation = _ipsw_unpinned_impl, attrs = {"kind": att
 def _inflate_resources(_os, _inputs):
     return {"cpu": 2, "memory": 512}
 
+def _ipsw_exec_proxy_impl(ctx):
+    return [DefaultInfo(files = ctx.attr.actual[DefaultInfo].files)]
+
+# Target-scoped flags (//bazel:*, //ipsw:kind) and --compilation_mode must not split multi-gigabyte IPSW member
+# caches across debug/release/measure configs. Concrete per-kind rules carry no select() on //ipsw:kind, so
+# cfg = "exec" gives one canonical exec_darwin_arm64-opt-exec output path across every configuration and worktree.
+_ipsw_exec_proxy = rule(
+    implementation = _ipsw_exec_proxy_impl,
+    attrs = {
+        "actual": attr.label(cfg = "exec", mandatory = True),
+    },
+)
+
 def _ipsw_inflate_impl(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + "/" + ctx.attr.filename)
+    out_dir = ctx.attr.out_dir or ctx.label.name
+    out = ctx.actions.declare_file(out_dir + "/" + ctx.attr.filename)
     ctx.actions.run(
         executable = ctx.executable._inflate,
         arguments = [ctx.file.src.path, out.path, ctx.attr.content_sha256],
@@ -281,10 +266,11 @@ def _ipsw_inflate_impl(ctx):
     )
     return [DefaultInfo(files = depset([out]))]
 
-ipsw_inflate = rule(
+_ipsw_inflate = rule(
     implementation = _ipsw_inflate_impl,
-    doc = "A deflated IPSW member's content (<name>/<filename>), checked against its content sha256.",
+    doc = "A deflated IPSW member's content (<out_dir>/<filename>), checked against its content sha256.",
     attrs = {
+        "out_dir": attr.string(),
         "src": attr.label(mandatory = True, allow_single_file = True, doc = "the member's stored (deflated) bytes"),
         "filename": attr.string(mandatory = True),
         "content_sha256": attr.string(mandatory = True),
@@ -292,30 +278,75 @@ ipsw_inflate = rule(
     },
 )
 
+def ipsw_inflate(name, visibility = None, tags = None, **kwargs):
+    """A deflated IPSW member's content (<name>/<filename>), evaluated in the canonical exec configuration."""
+    impl_name = name + "_exec"
+    _ipsw_inflate(
+        name = impl_name,
+        out_dir = name,
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    _ipsw_exec_proxy(
+        name = name,
+        actual = ":" + impl_name,
+        tags = tags,
+        visibility = visibility,
+    )
+
 def _ipsw_aea_decrypt_impl(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + "/" + ctx.attr.filename)
-    ctx.actions.run(
-        executable = ctx.executable._aea_decrypt,
+    out_dir = ctx.attr.out_dir or ctx.label.name
+    out = ctx.actions.declare_file(out_dir + "/" + ctx.attr.filename)
+    ctx.actions.run_shell(
+        command = """\
+set -eu
+/usr/bin/aea decrypt -i "$1" -o "$2" -key-value "$3"
+got=$(/usr/bin/openssl dgst -sha256 -r "$2" | /usr/bin/awk '{print $1}')
+if [ "$got" != "$4" ]; then
+    echo "$2: decrypted content is $got, pinned $4" >&2
+    rm -f "$2"
+    exit 1
+fi
+""",
         arguments = [ctx.file.src.path, out.path, ctx.attr.key, ctx.attr.content_sha256],
         inputs = [ctx.file.src],
         outputs = [out],
         mnemonic = "IpswAeaDecrypt",
         progress_message = "Decrypting the IPSW's " + ctx.attr.filename,
+        resource_set = _inflate_resources,
         execution_requirements = {"requires-darwin": ""},
     )
     return [DefaultInfo(files = depset([out]))]
 
-ipsw_aea_decrypt = rule(
+_ipsw_aea_decrypt = rule(
     implementation = _ipsw_aea_decrypt_impl,
-    doc = "An AEA member's content (<name>/<filename>), decrypted by /usr/bin/aea and checked against its content sha256.",
+    doc = "An AEA member's content (<out_dir>/<filename>), decrypted by /usr/bin/aea and checked against its content sha256.",
     attrs = {
+        "out_dir": attr.string(),
         "content_sha256": attr.string(mandatory = True),
         "filename": attr.string(mandatory = True),
         "key": attr.string(mandatory = True, doc = "aea decrypt's -key-value"),
         "src": attr.label(mandatory = True, allow_single_file = True, doc = "the member's stored archive"),
-        "_aea_decrypt": attr.label(default = "//ipsw:aea_decrypt", executable = True, cfg = "exec"),
     },
 )
+
+def ipsw_aea_decrypt(name, visibility = None, tags = None, **kwargs):
+    """An AEA member's content (<name>/<filename>), evaluated in the canonical exec configuration without Python deps."""
+    impl_name = name + "_exec"
+    _ipsw_aea_decrypt(
+        name = impl_name,
+        out_dir = name,
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        **kwargs
+    )
+    _ipsw_exec_proxy(
+        name = name,
+        actual = ":" + impl_name,
+        tags = tags,
+        visibility = visibility,
+    )
 
 def kinds_where(field, value):
     """The kinds whose pins.bzl entry has field == value.
@@ -431,6 +462,7 @@ def ipsw_kinds():  # buildifier: disable=unnamed-macro
     string_flag(
         name = "kind",
         build_setting_default = DEFAULT_KIND,
+        scope = "target",
         values = list(IPSWS),
         visibility = ["//visibility:public"],
     )

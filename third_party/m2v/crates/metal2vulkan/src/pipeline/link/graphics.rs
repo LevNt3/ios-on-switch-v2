@@ -606,6 +606,7 @@ fn reads_flat_inputs(io: &StageIo) -> bool {
                 ..
             } | IoRole::ViewportIndex
                 | IoRole::RenderTargetArrayIndex
+                | IoRole::AmplificationId
         )
     });
     flat || io

@@ -8,6 +8,30 @@ int switch_gpu_vm_volatile_kind_ok(u8 kind, int vol)
 	return !vol || tgm_gpu.mmu.kind[kind] == kind;
 }
 
+uint64_t switch_gpu_vm_mapped_range(const struct tgm_mem *mem, uint64_t va, uint64_t offset,
+				    uint64_t range, uint8_t kind)
+{
+	if (!mem || !range || ((va | range | offset) & (PAGE_SIZE - 1)) || va < TGM_USER_VA_START ||
+	    range > TGM_KERNEL_VA || va > TGM_KERNEL_VA - range || offset > mem->bytes ||
+	    range > mem->bytes - offset || !nvif_mmu_kind_valid(&tgm_gpu.mmu, kind))
+		return 0;
+	if (tgm_gpu.mmu.kind[kind] == kind)
+		return range;
+	if (tgm_comp_bind_ok(va, offset, range, mem->page))
+		return range;
+	/* Tail-padded SMMU compressible memory rounds a whole-tail bind up to its 64 KiB granule so
+	 * the final compressed big PTE covers the shared SMMU sink pages past mem->bytes. */
+	if (mem->smmu_iova && mem->page >= TGM_COMP_SHIFT && mem->smmu_npages > mem->npages &&
+	    !((va | offset) & (TGM_COMP_BYTES - 1)) && range == mem->bytes - offset) {
+		const u64 padded_bytes = (u64)mem->smmu_npages << PAGE_SHIFT;
+		const u64 map_range = padded_bytes - offset;
+		if (tgm_comp_bind_ok(va, offset, map_range, mem->page) &&
+		    map_range <= TGM_KERNEL_VA && va <= TGM_KERNEL_VA - map_range)
+			return map_range;
+	}
+	return 0;
+}
+
 /* Sysmem is mapped volatile (GPU L2 does not keep its lines): CONTRACT.md §3(b) option one; cacheable with
  * l2_on(). A compressible kind maps with 64 KiB pages and the memory's comptags (TegraGM20BComp.h) or is refused: a map
  * demoted to its uncompressed kind, as nvgpu demotes one, would look compressed to its caller, who would go on clearing
@@ -41,17 +65,17 @@ int tgm_vm_map_raw(struct tgm_vm *vm, uint64_t va, uint64_t range, struct tgm_me
 		ret = nvif_vmm_raw_map(&vm->vmm, va, range, shift, &args, sizeof(args), &mem->mem,
 				       offset);
 	}
+	if (ret && got)
+		nvif_vmm_raw_put(&vm->vmm, va, range, shift);
 	if (gpu_ordered)
 		nvxnu_gpu_ordered_end(ordered_scope);
-	if (gpu_ordered && !ret)
-		tgm_tlb_mapped(&vm->tlb);
-	if (ret) {
-		/* removals are synchronous (TegraGM20BTlb.h): a failed get may have dropped page tables it made */
-		if (got) {
-			nvif_vmm_raw_put(&vm->vmm, va, range, shift);
-		} else if (gpu_ordered) {
-			mmu_invalidate_all();
-		}
+	if (!ret && !read_only && !vol && l2_on())
+		vm->raw_l2_writable++;
+	if (gpu_ordered) {
+		if (!ret)
+			tgm_tlb_mapped(&vm->tlb);
+		else
+			tgm_tlb_unmapped(&vm->tlb);
 	}
 	mutex_unlock(&vm->map_lock);
 	gate_leave();
@@ -80,39 +104,43 @@ int tgm_vm_map_ordered(struct tgm_vm *vm, uint64_t va, uint64_t range, struct tg
 	return tgm_vm_map_raw(vm, va, range, mem, offset, kind, read_only, !l2_on(), 1, page_shift);
 }
 
-int tgm_vm_unmap_pages(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t page_shift)
+static int vm_unmap_raw(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t page_shift,
+			bool flush_l2)
 {
+	u32 ordered_scope = 0;
 	int ret = 0;
 	if (va < TGM_USER_VA_START || range > TGM_KERNEL_VA || va > TGM_KERNEL_VA - range)
 		return -EINVAL;
 	tgm_gate_enter();
 	mutex_lock(&vm->map_lock);
-	if (l2_on())
+	if (flush_l2 && l2_on() && vm->raw_l2_writable)
 		nvkm_ltc_flush(tgm_gpu.device->ltc);
+	if (vm->owner)
+		ordered_scope = nvxnu_gpu_ordered_begin();
 	ret = nvif_vmm_raw_unmap(&vm->vmm, va, range, page_shift, false);
 	nvif_vmm_raw_put(&vm->vmm, va, range, page_shift);
+	if (vm->owner) {
+		nvxnu_gpu_ordered_end(ordered_scope);
+		tgm_tlb_unmapped(&vm->tlb);
+	}
 	mutex_unlock(&vm->map_lock);
 	gate_leave();
 	return ret;
+}
+
+int tgm_vm_unmap_pages(struct tgm_vm *vm, uint64_t va, uint64_t range, uint8_t page_shift)
+{
+	return vm_unmap_raw(vm, va, range, page_shift, true);
 }
 
 int tgm_vm_unmap(struct tgm_vm *vm, uint64_t va, uint64_t range)
 {
-	return tgm_vm_unmap_pages(vm, va, range, PAGE_SHIFT);
+	return vm_unmap_raw(vm, va, range, PAGE_SHIFT, true);
 }
 
 int tgm_vm_unmap_volatile(struct tgm_vm *vm, uint64_t va, uint64_t range)
 {
-	int ret = 0;
-	if (va < TGM_USER_VA_START || range > TGM_KERNEL_VA || va > TGM_KERNEL_VA - range)
-		return -EINVAL;
-	tgm_gate_enter();
-	mutex_lock(&vm->map_lock);
-	ret = nvif_vmm_raw_unmap(&vm->vmm, va, range, PAGE_SHIFT, false);
-	nvif_vmm_raw_put(&vm->vmm, va, range, PAGE_SHIFT);
-	mutex_unlock(&vm->map_lock);
-	gate_leave();
-	return ret;
+	return vm_unmap_raw(vm, va, range, PAGE_SHIFT, false);
 }
 
 /* Debug kernels: the first big view a constructor refused this boot (its error), for the demotion line below */
@@ -197,7 +225,7 @@ static void map_volatile_stats(const struct tgm_mem *mem, const struct switch_gp
 			big += entry->bytes;
 		else
 			small += entry->bytes;
-		if (made->compressed)
+		if (made->compressed || entry->shift != PAGE_SHIFT)
 			planned += entry->bytes;
 		else if (switch_gpu_mapping_next(mem->pages, mem->npages, entry->va, entry->offset,
 						 entry->bytes, &run) &&
@@ -226,28 +254,45 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 		.version = 0, .vol = !!vol || !l2_on(), .ro = !!read_only, .kind = kind};
 	struct switch_gpu_mapping_run run;
 	struct switch_gpu_mapping *made;
-	u64 at = 0;
+	u64 at = 0, map_range = 0;
 	u32 count = 0, got = 0, i, ordered_scope;
 	int ret = 0, failed_get = 0;
-	bool compressed;
-	if (!mapping || !vm || !mem || !vm->owner || !range ||
-	    ((va | range | offset) & (PAGE_SIZE - 1)) || va < TGM_USER_VA_START ||
-	    range > TGM_KERNEL_VA || va > TGM_KERNEL_VA - range || offset > mem->bytes ||
-	    range > mem->bytes - offset || !nvif_mmu_kind_valid(&tgm_gpu.mmu, kind))
+	bool compressed, whole_big = false;
+	if (!mapping || !vm || !mem || !vm->owner)
 		return -EINVAL;
 	*mapping = NULL;
-	compressed = tgm_gpu.mmu.kind[kind] != kind;
-	if (!switch_gpu_vm_volatile_kind_ok(kind, vol) ||
-	    (compressed && !tgm_comp_bind_ok(va, offset, range, mem->page)))
+	map_range = switch_gpu_vm_mapped_range(mem, va, offset, range, kind);
+	if (!map_range || !switch_gpu_vm_volatile_kind_ok(kind, vol))
 		return -EINVAL;
-	while (at < range) {
-		if (compressed)
-			run = (struct switch_gpu_mapping_run){range, SWITCH_GPU_BIG_SHIFT};
-		else if (!switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
-						  range - at, &run))
-			return -EINVAL;
-		++count;
-		at += run.bytes;
+	compressed = tgm_gpu.mmu.kind[kind] != kind;
+	if (compressed) {
+		whole_big = true;
+	} else if (!((va | offset | range) & (SWITCH_GPU_BIG_BYTES - 1))) {
+		if (mem->page >= SWITCH_GPU_BIG_SHIFT) {
+			whole_big = true;
+		} else {
+			const struct switch_gpu_memory_view *view;
+			for (view = mem->big_views; view; view = view->next) {
+				if (offset >= view->offset &&
+				    !((offset - view->offset) & (SWITCH_GPU_BIG_BYTES - 1)) &&
+				    offset - view->offset <= view->bytes &&
+				    range <= view->bytes - (offset - view->offset)) {
+					whole_big = true;
+					break;
+				}
+			}
+		}
+	}
+	if (whole_big) {
+		count = 1;
+	} else {
+		while (at < range) {
+			if (!switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
+						     range - at, &run))
+				return -EINVAL;
+			++count;
+			at += run.bytes;
+		}
 	}
 	made = kzalloc(sizeof(*made) + count * sizeof(made->entries[0]), GFP_KERNEL);
 	if (!made)
@@ -255,16 +300,18 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 	made->count = count;
 	made->compressed = compressed ? 1 : 0;
 	made->l2_writable = (!read_only && !args.vol) ? 1 : 0;
-	at = 0;
-	for (i = 0; i < count; ++i) {
-		if (compressed)
-			run = (struct switch_gpu_mapping_run){range, SWITCH_GPU_BIG_SHIFT};
-		else
+	if (whole_big) {
+		made->entries[0] = (struct switch_gpu_mapping_entry){va, offset, map_range,
+								     SWITCH_GPU_BIG_SHIFT, 0};
+	} else {
+		at = 0;
+		for (i = 0; i < count; ++i) {
 			switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
 						range - at, &run);
-		made->entries[i] = (struct switch_gpu_mapping_entry){va + at, offset + at,
-								     run.bytes, run.shift, 0};
-		at += run.bytes;
+			made->entries[i] = (struct switch_gpu_mapping_entry){
+				va + at, offset + at, run.bytes, run.shift, 0};
+			at += run.bytes;
+		}
 	}
 	tgm_gate_enter();
 	mutex_lock(&vm->map_lock);
@@ -284,15 +331,17 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, u64 va, u64 range, struct tgm_
 		if (ret)
 			break;
 	}
-	nvxnu_gpu_ordered_end(ordered_scope);
 	if (ret) {
 		for (i = 0; i < got; ++i) {
 			const struct switch_gpu_mapping_entry *entry = &made->entries[i];
 			nvif_vmm_raw_unmap(&vm->vmm, entry->va, entry->bytes, entry->shift, false);
 			nvif_vmm_raw_put(&vm->vmm, entry->va, entry->bytes, entry->shift);
 		}
-		if (failed_get)
-			mmu_invalidate_all();
+	}
+	nvxnu_gpu_ordered_end(ordered_scope);
+	if (ret) {
+		if (got || failed_get)
+			tgm_tlb_unmapped(&vm->tlb);
 	} else {
 		tgm_tlb_mapped(&vm->tlb);
 	}
@@ -337,7 +386,7 @@ void switch_gpu_mapping_mark_l2_flushed(struct switch_gpu_mapping *mapping)
 void switch_gpu_vm_unmap(struct tgm_vm *vm, struct switch_gpu_mapping **mapping)
 {
 	struct switch_gpu_mapping *made = *mapping;
-	u32 i;
+	u32 i, ordered_scope;
 	if (!made)
 		return;
 	if (!switch_gpu_mapping_installed(made)) {
@@ -349,6 +398,7 @@ void switch_gpu_vm_unmap(struct tgm_vm *vm, struct switch_gpu_mapping **mapping)
 	mutex_lock(&vm->map_lock);
 	if (switch_gpu_mapping_needs_ltc_flush(made))
 		nvkm_ltc_flush(tgm_gpu.device->ltc);
+	ordered_scope = nvxnu_gpu_ordered_begin();
 	for (i = 0; i < made->count; ++i) {
 		const struct switch_gpu_mapping_entry *entry = &made->entries[i];
 		if (entry->pending)
@@ -356,6 +406,8 @@ void switch_gpu_vm_unmap(struct tgm_vm *vm, struct switch_gpu_mapping **mapping)
 		nvif_vmm_raw_unmap(&vm->vmm, entry->va, entry->bytes, entry->shift, false);
 		nvif_vmm_raw_put(&vm->vmm, entry->va, entry->bytes, entry->shift);
 	}
+	nvxnu_gpu_ordered_end(ordered_scope);
+	tgm_tlb_unmapped(&vm->tlb);
 	mutex_unlock(&vm->map_lock);
 	gate_leave();
 	kfree(made);
@@ -467,32 +519,33 @@ int switch_gpu_vm_prepare(struct tgm_vm *vm, u64 va, u64 range, struct tgm_mem *
 {
 	struct switch_gpu_mapping_run run;
 	struct switch_gpu_mapping *made;
-	u64 at = 0;
+	u64 at = 0, map_range = 0;
 	u32 count = 0;
-	if (!mapping || !vm || !mem || !vm->owner || !range ||
-	    ((va | range | offset) & (PAGE_SIZE - 1)) || va < TGM_USER_VA_START ||
-	    range > TGM_KERNEL_VA || va > TGM_KERNEL_VA - range || offset > mem->bytes ||
-	    range > mem->bytes - offset || !nvif_mmu_kind_valid(&tgm_gpu.mmu, kind))
+	if (!mapping || !vm || !mem || !vm->owner)
 		return -EINVAL;
 	*mapping = NULL;
-	if (tgm_gpu.mmu.kind[kind] != kind && !tgm_comp_bind_ok(va, offset, range, mem->page))
+	map_range = switch_gpu_vm_mapped_range(mem, va, offset, range, kind);
+	if (!map_range)
 		return -EINVAL;
+	if (tgm_gpu.mmu.kind[kind] != kind) {
+		made = mapping_alloc(1);
+		if (!made)
+			return -ENOMEM;
+		made->compressed = 1;
+		mapping_add_pending(made, va, offset, map_range, SWITCH_GPU_BIG_SHIFT, 1);
+		*mapping = made;
+		return 0;
+	}
 	for (at = 0; at < range; at += run.bytes, ++count)
-		if (tgm_gpu.mmu.kind[kind] != kind)
-			run = (struct switch_gpu_mapping_run){range, SWITCH_GPU_BIG_SHIFT};
-		else if (!switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
-						  range - at, &run))
+		if (!switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
+					     range - at, &run))
 			return -EINVAL;
 	made = mapping_alloc(count);
 	if (!made)
 		return -ENOMEM;
-	made->compressed = tgm_gpu.mmu.kind[kind] != kind ? 1 : 0;
 	for (at = 0; at < range; at += run.bytes) {
-		if (tgm_gpu.mmu.kind[kind] != kind)
-			run = (struct switch_gpu_mapping_run){range, SWITCH_GPU_BIG_SHIFT};
-		else
-			switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at,
-						range - at, &run);
+		switch_gpu_mapping_next(mem->pages, mem->npages, va + at, offset + at, range - at,
+					&run);
 		mapping_add_pending(made, va + at, offset + at, run.bytes, run.shift, 1);
 	}
 	*mapping = made;
@@ -551,16 +604,6 @@ int switch_gpu_vm_install(struct tgm_vm *vm, struct switch_gpu_mapping *mapping,
 			++failed;
 		}
 	}
-	nvxnu_gpu_ordered_end(ordered_scope);
-	if (installed_any && !mapping->sparse) {
-		if (tgm_gpu.mmu.kind[kind] != kind)
-			mapping->compressed = 1;
-		if (!read_only && !args.vol) {
-			mapping->l2_writable = 1;
-			mapping->l2_clean = 0;
-		}
-	}
-	tgm_tlb_mapped(&vm->tlb);
 	/* an entry that could not be mapped stays unmapped and leaves the mapping */
 	for (i = 0; failed && i < mapping->count;) {
 		struct switch_gpu_mapping_entry *e = &mapping->entries[i];
@@ -573,9 +616,18 @@ int switch_gpu_vm_install(struct tgm_vm *vm, struct switch_gpu_mapping *mapping,
 		memmove(e, e + 1, (mapping->count - i - 1) * sizeof(*e));
 		--mapping->count;
 	}
-	/* a failed get may have dropped page tables it made, with nvkm's flush skipped in the ordered scope */
-	if (failed_get)
-		mmu_invalidate_all();
+	nvxnu_gpu_ordered_end(ordered_scope);
+	if (installed_any && !mapping->sparse) {
+		if (tgm_gpu.mmu.kind[kind] != kind)
+			mapping->compressed = 1;
+		if (!read_only && !args.vol) {
+			mapping->l2_writable = 1;
+			mapping->l2_clean = 0;
+		}
+	}
+	tgm_tlb_mapped(&vm->tlb);
+	if (failed || failed_get)
+		tgm_tlb_unmapped(&vm->tlb);
 	mutex_unlock(&vm->map_lock);
 	gate_leave();
 	return failed ? -ENOMEM : 0;
@@ -638,11 +690,13 @@ int tgm_vm_kmap_raw(struct tgm_vm *vm, struct tgm_mem *mem, uint64_t bytes, int 
 	struct gf100_vmm_map_v0 args = {
 		.version = 0, .vol = 1, .ro = !!read_only, .priv = 0, .kind = 0};
 	struct tgm_kmap *k = kzalloc(sizeof(*k), GFP_KERNEL);
+	struct nvkm_instobj_batch ltc_batch = {0, NULL};
 	int ret = 0;
 	if (!k)
 		return -ENOMEM;
 	tgm_gate_enter();
 	mutex_lock(&vm->map_lock);
+	nvkm_instobj_batch_begin(tgm_gpu.device);
 	ret = nvif_vmm_get(&vm->vmm, ADDR, false, PAGE_SHIFT, 0, bytes, &k->vma);
 	if (!ret) {
 		ret = nvif_vmm_map(&vm->vmm, k->vma.addr, bytes, &args, sizeof(args), &mem->mem, 0);
@@ -651,7 +705,9 @@ int tgm_vm_kmap_raw(struct tgm_vm *vm, struct tgm_mem *mem, uint64_t bytes, int 
 	}
 	if (!ret)
 		list_add(&k->head, &vm->kmaps);
+	ltc_batch = nvkm_instobj_batch_end(tgm_gpu.device);
 	mutex_unlock(&vm->map_lock);
+	nvkm_instobj_batch_flush(tgm_gpu.device, ltc_batch);
 	gate_leave();
 	if (ret) {
 		kfree(k);

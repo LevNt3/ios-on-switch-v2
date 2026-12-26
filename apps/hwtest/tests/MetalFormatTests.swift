@@ -121,12 +121,10 @@ struct MetalPixelFormatTest: HWTest {
         let target = try gpu.texture(test.format, size, size)
         let pipeline = test.clear == nil ? try gpu.render(fragment: "exact_fragment", format: test.format) : nil
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = test.clear ?? MTLClearColor()
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                clear: test.clear ?? MTLClearColor()
+            ))!
             if let pipeline {
                 encoder.setRenderPipelineState(pipeline)
                 GPU.draw(
@@ -143,16 +141,12 @@ struct MetalPixelFormatTest: HWTest {
         let depth = try gpu.texture(.depth32Float, size, size, usage: [.renderTarget])
         let stencil = try gpu.texture(.stencil8, size, size, usage: [.renderTarget])
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 0.25
-            pass.depthAttachment.storeAction = .store
-            pass.stencilAttachment.texture = stencil
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.clearStencil = 0x5A
-            pass.stencilAttachment.storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                depth: depth,
+                clearDepth: 0.25,
+                stencil: stencil,
+                clearStencil: 0x5A
+            ))!.endEncoding()
         }
         let depthBytes = try await gpu.read(depth, bytesPerPixel: 4)
         let stencilBytes = try await gpu.read(stencil, bytesPerPixel: 1)
@@ -207,11 +201,7 @@ struct MetalHalfRoundingTest: HWTest {
         let target = try gpu.texture(.rgba16Float, 4, 4)
         let pipeline = try gpu.render(fragment: "exact_fragment", format: .rgba16Float)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(pipeline)
             GPU.draw(encoder, corners: GPU.fullScreen, color: Self.inputs)
             encoder.endEncoding()

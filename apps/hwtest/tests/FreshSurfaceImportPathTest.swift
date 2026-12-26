@@ -23,25 +23,20 @@ struct FreshSurfaceImportPathTest: GPUPathTest {
     static let width = 1280, height = 720, rowBytes = 1280 * 4, surfaces = 6, writtenBytes = 256 << 10
 
     func exercise(_ gpu: GPU, _: TestContext, _ metrics: inout Metrics) async throws -> [String] {
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: Self.width, .height: Self.height, .bytesPerElement: 4, .bytesPerRow: Self.rowBytes,
-            .allocSize: Self.rowBytes * Self.height, .pixelFormat: 0x4247_5241,
-        ]
         var surfaces: [IOSurface] = []
         for _ in 0 ..< Self.surfaces {
-            guard let surface = IOSurface(properties: properties) else {
-                throw TestFailure("IOSurface creation failed")
-            }
-            surfaces.append(surface)
+            surfaces.append(try GPU.makeBGRA8Surface(width: Self.width, height: Self.height, rowBytes: Self.rowBytes))
         }
         try await Task.sleep(nanoseconds: 100_000_000)
         for surface in surfaces[(Self.surfaces / 2)...] {
             memset(surface.baseAddress, 0xff, Self.writtenBytes)
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.width, height: Self.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            Self.width,
+            Self.height,
+            usage: [.renderTarget, .shaderRead]
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
         var textures: [MTLTexture] = []
         var importNs: [UInt64] = []
         for surface in surfaces {
@@ -58,12 +53,7 @@ struct FreshSurfaceImportPathTest: GPUPathTest {
         metrics.set("import_us_unlocked_writer_max", Int((written.max() ?? 0) / 1000))
         try await gpu.run { commands in
             for texture in textures {
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, texture, clear: MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1))
             }
         }
         var wrong = 0, wrongWritten = 0

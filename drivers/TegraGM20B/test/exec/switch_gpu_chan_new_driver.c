@@ -44,11 +44,32 @@ void nvkm_ltc_flush(struct nvkm_ltc *ltc)
 	++ltc_flushes;
 }
 
+void nvkm_instobj_batch_begin(struct nvkm_device *dev)
+{
+	(void)dev;
+}
+
+struct nvkm_instobj_batch nvkm_instobj_batch_end(struct nvkm_device *dev)
+{
+	(void)dev;
+	return (struct nvkm_instobj_batch){0, NULL};
+}
+
+void nvkm_instobj_batch_flush(struct nvkm_device *dev, struct nvkm_instobj_batch batch)
+{
+	(void)dev;
+	(void)batch;
+}
+
 __attribute__((constructor)) static void switch_chan_new_device(void)
 {
 	device.ltc = &ltc_stub;
 	tgm_gpu.device = &device;
 	tgm_gpu.stage = 3;
+	mutex_init(&tgm_gpu.lock);
+	mutex_init(&tgm_gpu.mem_lock);
+	mutex_init(&tgm_gpu.vm_lock);
+	mutex_init(&tgm_gpu.chan_lock);
 }
 
 struct switch_chan_new_host *switch_chan_new_host(void)
@@ -277,9 +298,16 @@ static void push_kick(struct nvif_push *push)
 int nvif_chan906f_ctor(struct nvif_chan *chan, void *userd_map, void *gpfifo, u32 gpfifo_size,
 		       void *push, u64 push_addr, u32 push_size, void *sema, u64 sema_addr)
 {
+	chan->push.mem.object.map.ptr = push_words;
+	chan->push.hw.max = ARRAY_SIZE(push_words);
 	chan->push.bgn = chan->push.cur = push_words;
 	chan->push.end = push_words + ARRAY_SIZE(push_words);
 	chan->push.kick = push_kick;
+	chan->gpfifo.map.ptr = gpfifo;
+	chan->gpfifo.max = (gpfifo_size >> 3) - 1u;
+	chan->gpfifo.free = (s32)chan->gpfifo.max;
+	chan->sema.map.ptr = sema;
+	chan->sema.addr = sema_addr;
 	return 0;
 }
 
@@ -477,6 +505,19 @@ void nvxnu_pass_barrier(void)
 {
 }
 
+void *switch_linux_call_alloc(void (*fn)(void *), void *arg)
+{
+	(void)fn;
+	(void)arg;
+	return NULL;
+}
+
+bool switch_linux_call_cancel_wait(void *call)
+{
+	(void)call;
+	return false;
+}
+
 void nvxnu_wword_wake(struct switch_gpu_wake_word *word, int pass)
 {
 }
@@ -603,4 +644,14 @@ int tgm_waiter_idle(uint32_t waiter, uint32_t seq, uint64_t deadline_ns)
 
 void tgm_waiter_unwoken(uint32_t waiter, uint32_t seq, uint32_t seqno)
 {
+}
+
+int nvxnu_irq_is_off(void)
+{
+	return 0;
+}
+
+void tgm_chan_abort_offline(struct tgm_chan *chan)
+{
+	(void)chan;
 }

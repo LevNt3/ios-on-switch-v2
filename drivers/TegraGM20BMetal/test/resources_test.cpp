@@ -61,4 +61,54 @@ TEST(GM20BResources, APassFindsAWrittenTexturesImagePastItsInlineOnes)
     EXPECT_EQ(pass.writtenImage(absent), nullptr);
 }
 
+TEST(GM20BResources, PassDescCopyAndResetActiveClearStaleSlotsAndTrackWrittenPlanes)
+{
+    gm20b::Texture c0, c1, c2, xrTex, xrImg;
+    gm20b::PassDesc dst;
+    dst.count = 3;
+    dst.color[0].texture = &c0;
+    dst.color[1].texture = &c1;
+    dst.color[2].texture = &c2;
+    dst.writtenPlanes[1] = {&xrTex, &xrImg};
+    EXPECT_EQ(dst.writtenImage(xrTex), &xrImg);
+
+    gm20b::PassDesc compact;
+    compact.count = 1;
+    compact.color[0].texture = &c0;
+    compact.color[0].load = gm20b::ColorAttachment::Clear;
+    compact.noWrittenPlanes = true;
+    compact.positions.count = 2;
+    compact.positions.xy[0] = 0x34u;
+    compact.positions.xy[1] = 0xab;
+
+    dst.copyActiveFrom(compact);
+    EXPECT_EQ(dst.count, 1u);
+    EXPECT_EQ(dst.color[0].texture, &c0);
+    EXPECT_EQ(dst.color[0].load, gm20b::ColorAttachment::Clear);
+    EXPECT_EQ(dst.color[1].texture, nullptr);
+    EXPECT_EQ(dst.color[2].texture, nullptr);
+    EXPECT_TRUE(dst.noWrittenPlanes);
+    EXPECT_EQ(dst.writtenImage(xrTex), nullptr);
+    EXPECT_EQ(dst.positions.count, 2u);
+    EXPECT_EQ(dst.positions.xy[0], 0x34u);
+    EXPECT_EQ(dst.positions.xy[1], 0xabu);
+
+    gm20b::PassDesc withPlanes;
+    withPlanes.count = 2;
+    withPlanes.color[0].texture = &c0;
+    withPlanes.color[1].texture = &c1;
+    withPlanes.writtenPlanes[0] = {&xrTex, &xrImg};
+    dst.copyActiveFrom(withPlanes);
+    EXPECT_FALSE(dst.noWrittenPlanes);
+    EXPECT_EQ(dst.writtenImage(xrTex), &xrImg);
+    EXPECT_EQ(dst.positions.count, 0u);
+
+    dst.resetActive();
+    EXPECT_EQ(dst.count, 0u);
+    EXPECT_EQ(dst.color[0].texture, nullptr);
+    EXPECT_EQ(dst.color[1].texture, nullptr);
+    EXPECT_TRUE(dst.noWrittenPlanes);
+    EXPECT_EQ(dst.writtenImage(xrTex), nullptr);
+}
+
 }  // namespace

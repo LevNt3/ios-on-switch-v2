@@ -10,6 +10,7 @@
 #include <kern/misc_protos.h>
 #include <switch/frames.h>
 #include <switch/sched.h>
+#include <switch/xnu.h>
 
 #include "commit.h"
 
@@ -26,14 +27,6 @@ static uint64_t server_tid;
 static struct switch_commit_server server;
 static struct switch_commit_shown shown;
 static struct switch_commit_shown shown_reported;
-
-static uint64_t abs_us(uint64_t ticks)
-{
-    uint64_t ns = 0;
-
-    absolutetime_to_nanoseconds(ticks, &ns);
-    return ns / NSEC_PER_USEC;
-}
 
 void switch_sched_commit_sent(uint64_t now)
 {
@@ -72,7 +65,7 @@ void switch_sched_watch_display_woke(uint64_t now)
     const struct switch_commit_applied a = server.applied[published % 2];
 
     os_atomic_thread_fence(acquire);
-    switch_commit_woke(&shown, &a, published, os_atomic_load(&server.published, relaxed), now, abs_us);
+    switch_commit_woke(&shown, &a, published, os_atomic_load(&server.published, relaxed), now, switch_abs_to_us);
 }
 
 void switch_sched_commit_server_named(uint64_t tid)

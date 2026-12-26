@@ -114,3 +114,35 @@ TEST(SdBusSource, FailedWaitCapturesTheInterruptBeforeDeassertingItsSource)
     EXPECT_EQ(Count(driver(), "interruptLost(signals);"), 1u);
     EXPECT_EQ(Count(driver(), "interruptLost(awaited);"), 2u);
 }
+
+TEST(SdBusSource, WaitSignalAndPipelineGuardAndGraceWait)
+{
+    const std::string isr = body("void NativeSwitchBlock::interruptHandler(");
+    EXPECT_LT(Index(isr, "if (!self->pipe.active)"), Index(isr, "self->irqFired = true;"));
+
+    const std::string wait = body("bool NativeSwitchBlock::waitSignal(");
+    EXPECT_LT(Index(wait, "IOSimpleLockLockDisableInterrupt(hwLock)"), Index(wait, "irqFired = false;"));
+    EXPECT_LT(Index(wait, "irqFired = false;"), Index(wait, "assert_wait_deadline(&irqEvent"));
+    EXPECT_LT(Index(wait, "assert_wait_deadline(&irqEvent"), Index(wait, "IOSimpleLockUnlockEnableInterrupt(hwLock"));
+    EXPECT_THAT(wait, HasSubstr("kInterruptGraceNs"));
+
+    const std::string pipeWait = body("void NativeSwitchBlock::waitForPipeline(");
+    EXPECT_LT(Index(pipeWait, "kInterruptGraceNs"), Index(pipeWait, "interruptLost(awaited);"));
+    EXPECT_THAT(pipeWait, HasSubstr("logShutdownIrqLost("));
+    EXPECT_THAT(body("int NativeSwitchBlock::complete("), HasSubstr("logShutdownIrqLost("));
+    EXPECT_THAT(body("int NativeSwitchBlock::retry("), HasSubstr("__atomic_load_n(&inShutdown"));
+}
+
+TEST(SdBusSource, ControllerWaitsYieldAndRecheckAfterDeadline)
+{
+    EXPECT_FALSE(Search(driver(), R"(IODelay\(\s*1000\b)"));
+    const std::string wait = body("bool waitControllerCondition(");
+    EXPECT_THAT(wait, HasSubstr("\"yield\""));
+    EXPECT_THAT(wait, HasSubstr("IOSleep(1);"));
+    EXPECT_LT(Index(wait, "if (elapsed >= timeoutNs)"), Index(wait, "return ready();"));
+    for (const char *fn : {"bool NativeSwitchBlock::awaitTuningIdle(", "void NativeSwitchBlock::resetLines()",
+                           "void NativeSwitchBlock::setTiming(", "bool NativeSwitchBlock::calibratePads()",
+                           "void NativeSwitchBlock::powerOnController()"}) {
+        EXPECT_THAT(body(fn), HasSubstr("waitControllerCondition(")) << fn;
+    }
+}

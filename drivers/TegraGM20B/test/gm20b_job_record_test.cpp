@@ -222,7 +222,7 @@ TEST(JobRecord, StageHandlesMaxSizeHeaderOnlyAndErrors)
 		0,
 		TegraGM20BMaxJobUses,
 		TegraGM20BJobAdmissionBegin | TegraGM20BJobFulfills | TegraGM20BJobHasEvents |
-			TegraGM20BJobEventReleases};
+			TegraGM20BJobEventReleases | TegraGM20BJobHasZbc};
 	std::vector<uint8_t> maxUser(SwitchGpuJobRecord::kMaxBytes, 0);
 	uint8_t *at = maxUser.data();
 	memcpy(at, &maxHead, sizeof(maxHead));
@@ -255,6 +255,16 @@ TEST(JobRecord, StageHandlesMaxSizeHeaderOnlyAndErrors)
 		const TegraGM20BAbiSignalRelease rel = {i + 1, TegraGM20BSignalReleased};
 		memcpy(at, &rel, sizeof(rel));
 		at += sizeof(rel);
+	}
+	const TegraGM20BAbiJobZbcHeader zbcHeader = {TegraGM20BMaxJobZbc, 0};
+	memcpy(at, &zbcHeader, sizeof(zbcHeader));
+	at += sizeof(zbcHeader);
+	for (uint32_t i = 0; i < TegraGM20BMaxJobZbc; ++i) {
+		const TegraGM20BAbiJobZbcEntry entry = {
+			i + 1, 0xff000000u + i, TegraGM20BZbcStateSingle, TegraGM20BZbcEntryReset,
+			{0, 0}};
+		memcpy(at, &entry, sizeof(entry));
+		at += sizeof(entry);
 	}
 	ASSERT_EQ(size_t(at - maxUser.data()), SwitchGpuJobRecord::kMaxBytes);
 

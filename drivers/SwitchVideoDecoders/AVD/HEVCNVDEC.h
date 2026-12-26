@@ -29,6 +29,7 @@ const HEVCSPS *hevc_decoder_sps(const HEVCDecoder *decoder);
 // Buffers for the stream's first SPS (the session start, so a session NVDEC has no memory for goes to software now).
 // 0, -1 without an SPS, -3 when NVDEC buffers could not be allocated.
 int hevc_decoder_configure(HEVCDecoder *decoder);
+void hevc_decoder_set_tile_ring(HEVCDecoder *decoder, uint32_t slots);
 // Whether Main 10 pictures are decoded (TEGRA_NVDEC_HEVC_MAIN10); 8-bit only when false.
 void hevc_decoder_allow_10bit(HEVCDecoder *decoder, bool allow);
 // Main 10 pictures go out as the 8-bit NV12 NVDEC writes into a display buffer in the same job, the references staying

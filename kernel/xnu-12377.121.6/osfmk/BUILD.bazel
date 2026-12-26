@@ -58,6 +58,17 @@ filegroup(
     ],
 )
 
+filegroup(
+    name = "c_srcs",
+    srcs = glob(
+        [
+            "**/*.c",
+            "**/*.cpp",
+        ],
+        allow_empty = True,
+    ),
+)
+
 # Every vendored file (r18-xnu-hdrs' :srcs): not ours, BUILD.bazel and .bzl.
 filegroup(
     name = "all",
@@ -84,6 +95,7 @@ xnu_objects(
     name = "pthread_bootstrap",
     srcs = ["//kernel/xnu-12377.121.6/bsd:kern/source_pthread_bootstrap.c"],
     component = "osfmk",
+    emit_symbols = False,
     release = PTHREAD_BOOTSTRAP_RELEASE,
     table = PTHREAD_BOOTSTRAP,
 )

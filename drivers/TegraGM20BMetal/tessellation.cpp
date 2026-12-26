@@ -37,8 +37,13 @@ RenderEncoder::Bound RenderEncoder::boundFrom(const Buffer *buffer, uint64_t off
 {
     if (!buffer || !buffer->va || offset >= buffer->length)
         return {};
-    return {buffer->va + offset, uint32_t(std::min<uint64_t>(buffer->length - offset, 0xffffffffu)), buffer, offset,
-            buffer->cpu ? buffer->cpu + offset : nullptr};
+    return {buffer->va + offset,
+            buffer,
+            offset,
+            buffer->cpu ? buffer->cpu + offset : nullptr,
+            0,
+            uint32_t(std::min<uint64_t>(buffer->length - offset, 0xffffffffu)),
+            false};
 }
 
 void RenderEncoder::setTessellationFactors(const Buffer *buffer, uint64_t offset, uint64_t instanceStride)
@@ -49,6 +54,7 @@ void RenderEncoder::setTessellationFactors(const Buffer *buffer, uint64_t offset
     if (factors.va == next.va && factors.size == next.size && factors.buffer == next.buffer &&
         tess_.instanceStride == stride)
         return;
+    coldDirty_ |= kColdTess;
     factors = next;
     tess_.instanceStride = stride;
     tessWordsDirty_ = true;
@@ -61,6 +67,7 @@ void RenderEncoder::setTessellationFactorScale(float scale)
     const bool valid = tessellationScaleBits(scale, bits);
     if (valid == tess_.scaleValid && bits == tess_.scaleBits)
         return;
+    coldDirty_ |= kColdTess;
     tess_.scaleValid = valid;
     tess_.scaleBits = bits;
     tessWordsDirty_ = true;
@@ -98,11 +105,13 @@ bool RenderEncoder::bindPatches(uint32_t controlPoints, const Buffer *patchIndic
     const uint32_t indexed = patches.va ? 1 : 0;
     Bound &p = tess_.buffers[TessPatchIndices], &c = tess_.buffers[TessControlPointIndices];
     if (p.va != patches.va || p.size != patches.size || c.va != points.va || c.size != points.size) {
+        coldDirty_ |= kColdTess;
         p = patches;
         c = points;
         invalidateDescriptors();
     }
     if (indexed != tess_.indexed) {
+        coldDirty_ |= kColdTess;
         tess_.indexed = indexed;
         tessWordsDirty_ = true;
     }
@@ -216,7 +225,8 @@ void RenderEncoder::icbPatchesDone()
     p_.m(NVB197_LOAD_CONSTANT_BUFFER_OFFSET, 0x700 + 4 * first);
     p_.nonInc(NVB197_LOAD_CONSTANT_BUFFER(0), cb_->rootPush_ + first, kWords);
     descriptors_.forget();
-    wideDescriptors_.forget();
+    if (wideDescriptors_)
+        wideDescriptors_->forget();
     invalidateDescriptors();
 }
 

@@ -32,12 +32,7 @@ struct TextureShapesTest: HWTest {
         let snormTarget = try gpu.texture(.rgba8Snorm, 4, 4, usage: [.renderTarget, .shaderRead])
         arms.route("snorm_target", snormTarget, expect: "gm20b")
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = snormTarget
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: -1, green: -0.5, blue: 0.5, alpha: 1)
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, snormTarget, clear: MTLClearColor(red: -1, green: -0.5, blue: 0.5, alpha: 1))
         }
         arms.off(
             "snorm_target", try await gpu.read(snormTarget, bytesPerPixel: 4),
@@ -68,12 +63,7 @@ struct TextureShapesTest: HWTest {
         let samples = try gpu.texture(.rgba8Unorm, 4, 4, samples: 4, storage: .shared)
         arms.route("shared_ms", samples, expect: "gm20b")
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = samples
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, samples, clear: MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1))
         }
         var cleared = [UInt8](repeating: 0, count: 4 * 4 * 4 * 4)
         samples.getBytes(&cleared, bytesPerRow: 64, from: MTLRegionMake2D(0, 0, 4, 4), mipmapLevel: 0)

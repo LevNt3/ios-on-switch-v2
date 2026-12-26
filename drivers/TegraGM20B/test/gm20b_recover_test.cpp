@@ -710,4 +710,22 @@ TEST(ProgressWord, BandReleasesKeepAOnePointThreeSecondJobFromBeingStuck)
 	}
 	EXPECT_TRUE(blamed);
 }
+
+TEST(KernelStall, PreemptedResidentContextStillMatchesHoldsContextAfterClientKill)
+{
+	constexpr uint32_t busy = 0x80052005u;
+	constexpr uint32_t residentIdle = 0x00052005u;
+
+	EXPECT_TRUE(tgm_engine_holds(busy, 5));
+	EXPECT_TRUE(tgm_engine_holds_context(busy, 5));
+	EXPECT_FALSE(tgm_engine_holds(residentIdle, 5));
+	EXPECT_TRUE(tgm_engine_holds_context(residentIdle, 5));
+	EXPECT_FALSE(tgm_engine_holds_context(residentIdle, 7));
+	EXPECT_FALSE(tgm_engine_holds_context(0x00000005u, 5)) << "INVALID context";
+	EXPECT_FALSE(tgm_engine_holds_context(residentIdle | PFIFO_ENG_ID_TSG, 5)) << "TSG";
+	EXPECT_TRUE(tgm_engine_holds_context(engine(5, 4, 5) & ~kBusy, 5)) << "LOAD NEXT_ID";
+	EXPECT_FALSE(
+		tgm_engine_holds_context((engine(5, 4, 5) & ~kBusy) | PFIFO_ENG_NEXT_ID_TSG, 5))
+		<< "LOAD TSG";
+}
 }  // namespace

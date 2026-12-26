@@ -45,8 +45,15 @@ void switch_bluetooth_data_mounted(void);
 // controller send what it held and turns sleep mode off. suspend returns whether the host wake is set up. Both do
 // nothing (false) with Bluetooth off or the controller not up.
 #include <stdbool.h>
+#include <stdint.h>
 bool switch_bluetooth_suspend(void);
 void switch_bluetooth_resume(void);
+void switch_bluetooth_shutdown(void);
+
+// SwitchJoyConRail, once a rail pairing saves a fresh link key: display-order controller address and HCI-order 16-byte
+// link key. Used to substitute the current rail key if bluetoothd answers HCI_Link_Key_Request with a stale key before
+// joyconpaird finishes persisting it.
+void switch_bluetooth_rail_link_key(const uint8_t address[6], const uint8_t key[16]);
 
 #ifdef __cplusplus
 }

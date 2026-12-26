@@ -37,10 +37,10 @@ from pathlib import Path
 from typing import NamedTuple, Self
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_prelink import native_bindings, plan_original, prelink_info
+from native_prelink import native_bindings, plan_original, prelink_info  # noqa: E402
 
-from kits.SwitchABI import sites as declared_sites
-from tools.common.macho import backed_offset, macho
+from kits.SwitchABI import sites as declared_sites  # noqa: E402
+from tools.common.macho import backed_offset, macho  # noqa: E402
 
 # Standard SHA-256 round constants, stored as 64 little-endian words. Some
 # assemblers embed these data in executable sections; do not decode as code.
@@ -198,6 +198,8 @@ def internal_pc_relative_count(
 KCID_STAND_IN = b'\xa5\x5a' * 8
 KCID_DOMAIN = b'SWITCH-MEMORY-V21-KCID\0'
 PLAN_MAGIC = b'SWCHPLK1'
+# Fail-closed placeholder written in prepare() for branch_to sites, replaced by B <sym> in apply().
+BRANCH_PLACEHOLDER = 0xD4200000  # brk #0
 
 
 class Plan:
@@ -227,6 +229,7 @@ class Plan:
                 'extents': self.extents,
                 'early_security_init': self.early_security_init,
                 'index': self.index,
+                'branch_splices': self.branch_splices,
                 'layout': layout,
             },
             sort_keys=True,
@@ -340,7 +343,7 @@ def prepare(original: Original) -> tuple[Plan, dict[str, object], dict[str, list
     report['early_security_initializers'] = early_security_initializers(cache, early_security_init, slide)
     image = CoalescedImage()
     segments = copy_coalesced_segments(image, cache, report['kernel_interfaces'], slide)
-    write_sites(image, cache, original.sites, report['known_inline_data'], slide)
+    branch_splices = write_sites(image, cache, original.sites, report['known_inline_data'], slide)
     pointers = component_pointers(image, report['bindings'], unbound)
     rebase_headers(image, cache, slide)
     report['module_entrypoints'] = module_entrypoints(image, cache, report['components'], slide)
@@ -379,6 +382,7 @@ def prepare(original: Original) -> tuple[Plan, dict[str, object], dict[str, list
         extents=[[e['va'], e['size']] for e in report['extents']],
         early_security_init=bool(early_security_init),
         index=[report['sparse_index']['va'], report['sparse_index']['size'], index_at],
+        branch_splices=branch_splices,
         xml_head=xml_head,
         xml_tail=xml_tail,
     )
@@ -640,11 +644,12 @@ def write_sites(
     sites: list[declared_sites.Site],
     inline_data: list[dict[str, object]],
     slide: int,
-) -> None:
+) -> list[list[object]]:
     """Write the kind's declared sites into the copied code, each original word checked first (kits/SwitchABI/sites.py).
 
-    A site may not touch what the inherited findings describe: it is neither a PC-relative encoding before or after
-    (pc_relative_encodings_preserved counts Apple's) nor inside known inline data.
+    Static sites may not touch PC-relative encodings before or after (pc_relative_encodings_preserved counts Apple's).
+    Branch splices (branch_to) write a fail-closed brk #0 placeholder here and bind B <symbol> in apply().
+    No site may lie inside known inline data.
     """
     for site in sites:
         module = cache.modules.get(site.bundle)
@@ -655,7 +660,9 @@ def write_sites(
             for s in module['segments']
         ):
             raise ValueError(f'{site.bundle} {site.at:#x}: a declared site outside its code')
-        if any(pc_relative_target(word, site.at) is not None for word in (site.original, site.replacement)):
+        if site.branch_to is None and any(
+            pc_relative_target(word, site.at) is not None for word in (site.original, site.replacement)
+        ):
             raise ValueError(f'{site.bundle} {site.at:#x}: a declared site with a PC-relative encoding')
         if any(d['va'] <= site.at < d['va'] + d['size'] for d in inline_data):
             raise ValueError(f'{site.bundle} {site.at:#x}: a declared site in known inline data')
@@ -663,11 +670,16 @@ def write_sites(
     def at(address: int) -> int:
         return image.new_offset(address + slide, 4)
 
+    materialized = [
+        declared_sites.Site(s.bundle, s.at, s.original, BRANCH_PLACEHOLDER, s.why) if s.branch_to is not None else s
+        for s in sites
+    ]
     declared_sites.apply(
-        sites,
+        materialized,
         lambda address: struct.unpack_from('<I', image.output, at(address))[0],
         lambda address, word: image.write('<I', at(address), word),
     )
+    return [[at(s.at), (s.at + slide) & ((1 << 64) - 1), s.branch_to] for s in sites if s.branch_to is not None]
 
 
 def executable_hashes(
@@ -691,7 +703,8 @@ def executable_hashes(
                 expected = bytearray(apple)
                 own = [s for s in sites if segment['va'] <= s.at < segment['va'] + segment['filesize']]
                 for site in own:
-                    struct.pack_into('<I', expected, site.at - segment['va'], site.replacement)
+                    word = BRANCH_PLACEHOLDER if site.branch_to is not None else site.replacement
+                    struct.pack_into('<I', expected, site.at - segment['va'], word)
                 if image.output[new : new + segment['filesize']] != expected or native_sites.hits(
                     new, segment['filesize']
                 ):
@@ -777,6 +790,15 @@ def apply(
         pack(image.output, base + at, addresses[group])
     for (at, *_), address in zip(plan.cuts, stubs, strict=False):
         pack(image.output, base + at, address)
+    if getattr(plan, 'branch_splices', None):
+        patched = bind_branch_splices(image, base, plan.branch_splices, native, exported)
+        if report is not None:
+            by_va = {row['va']: row for row in report['declared_sites']}
+            for va, word, target in patched:
+                row = by_va.get(va)
+                if row is not None:
+                    row['to'] = word
+                    row['target'] = target
     kcid = hashlib.sha256(KCID_DOMAIN)
     kcid.update(native_data)
     kcid.update(bytes.fromhex(plan.original_sha256))
@@ -795,6 +817,34 @@ def apply(
             candidate_bytes=len(image.output),
         )
     return bytes(image.output)
+
+
+def bind_branch_splices(
+    image: NativeImage,
+    base: int,
+    splices: list[list[object]],
+    native: dict[str, object],
+    exported: dict[int, list[str]],
+) -> list[tuple[str, str, str]]:
+    by_name: dict[str, set[int]] = {}
+    for address, names in exported.items():
+        for name in names:
+            by_name.setdefault(name, set()).add(address)
+    exec_segs = [s for s in native['segments'] if s['size'] and (s['initprot'] & 4)]
+    patched: list[tuple[str, str, str]] = []
+    for at, pc_va, symbol in splices:
+        choices = by_name.get(symbol, set())
+        if len(choices) != 1:
+            raise ValueError(f'Branch splice target {symbol} has {len(choices)} native export candidates')
+        target = next(iter(choices))
+        if not any(s['va'] <= target < s['va'] + s['size'] for s in exec_segs):
+            raise ValueError(f'Branch splice target {symbol} ({target:#x}) is not in executable kernel text')
+        if struct.unpack_from('<I', image.output, base + at)[0] != BRANCH_PLACEHOLDER:
+            raise ValueError(f'Branch splice at {pc_va:#x} missing expected placeholder')
+        word = declared_sites.encode_branch(pc_va, target)
+        struct.pack_into('<I', image.output, base + at, word)
+        patched.append((f'{pc_va:#x}', f'{word:08x}', f'{target:#x}'))
+    return patched
 
 
 def check_native_abi(

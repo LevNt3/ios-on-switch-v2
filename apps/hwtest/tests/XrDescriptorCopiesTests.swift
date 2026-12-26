@@ -18,7 +18,7 @@ struct XrDescriptorCopiesTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             var completed = 0
             for (storage, name) in [(MTLStorageMode.shared, "shared"), (.private, "private")] {
@@ -57,7 +57,7 @@ struct XrDescriptorPaddingTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for (storage, name) in [(MTLStorageMode.shared, "shared"), (.private, "private")] {
                 for (w, h, size) in [(17, 4, (16, 4)), (33, 5, (32, 5))] {

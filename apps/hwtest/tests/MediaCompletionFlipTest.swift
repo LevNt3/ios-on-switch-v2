@@ -30,36 +30,17 @@ struct MediaCompletionFlipTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let (before, unread) = Self.totals()
         guard !before.isEmpty else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(
-                KernelSysctl.unreadable("kern.switch_media_flips_*", unread, flag: "--//bazel:stats_frame"), metrics
-            )
+            return KernelSysctl.skipOutcome("kern.switch_media_flips_*", unread, flag: "--//bazel:stats_frame")
         }
         guard let clip = Clip.all.first(where: { $0.codec == .h264 && $0.height == 1080 }) else {
             return .skip("no 1080p H.264 clip", Metrics())
         }
-        let item = await MainActor.run {
-            AVPlayerItem(asset: AVURLAsset(url: context.media.appendingPathComponent(clip.file)))
-        }
-        let player = await MainActor.run { AVPlayer(playerItem: item) }
-        let finished = try await CopyRouteHold.during {
-            await context.onStage { stage in
-                let view = PlayerView(frame: stage.bounds)
-                view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                view.playerLayer.player = player
-                view.playerLayer.videoGravity = .resizeAspect
-                stage.addSubview(view)
-            }
-            let ended = Waiter<Bool>()
-            let observer = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
-            ) { _ in ended.resume(true) }
-            defer { NotificationCenter.default.removeObserver(observer) }
-            await MainActor.run { player.play() }
-            let finished = await ended.wait(timeout: Double(clip.frames) / Double(clip.fps) + 15)
-            await MainActor.run { player.pause() }
-            return finished
+        let (finished, item) = try await CopyRouteHold.during {
+            try await PlayerView.playToEnd(
+                context,
+                clip: clip,
+                timeoutSeconds: Double(clip.frames) / Double(clip.fps) + 15
+            )
         }
         let after = Self.totals().values
         let delta = { (name: String) in (after[name] ?? 0) - (before[name] ?? 0) }
@@ -87,7 +68,7 @@ struct MediaCompletionFlipTest: HWTest {
         return .judged(
             [
                 ("windows B and C latched every completion's set as written (refused = 0)", refused == 0),
-                ("played to the end", finished == true),
+                ("played to the end", finished),
                 ("completions wrote video sets (d_completion > 0)", completion > 0),
                 (
                     "every armed set was written by its completion or withdrawn (one may straddle the end)",
@@ -99,16 +80,7 @@ struct MediaCompletionFlipTest: HWTest {
         )
     }
 
-    /// kern.switch_media_flips_* by name, and the errno of the first that could not be read.
     static func totals() -> (values: [String: Int], unread: Int32) {
-        var values: [String: Int] = [:]
-        var unread: Int32 = 0
-        for name in counters {
-            switch KernelSysctl.integer("kern.switch_media_flips_" + name, as: Int32.self) {
-            case .value(let value): values[name] = Int(value)
-            case .failed(let error): if unread == 0 { unread = error }
-            }
-        }
-        return (values, unread)
+        KernelSysctl.totals(counters) { "kern.switch_media_flips_" + $0 }
     }
 }

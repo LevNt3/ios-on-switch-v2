@@ -4,13 +4,14 @@
 #include <strings.h>
 
 #define SWITCH_IPSW_KIND_24B119 1
-#include <vm/switch_ui_scale_sites.h>
+#include <switch/ui_scale_sites.h>
 
 #include "xnu_ui_scale_page_harness.h"
 
-#define SWITCH_HG_CHUNK             4096ULL
-#define relaxed                     __ATOMIC_RELAXED
-#define os_atomic_xchg(p, v, order) __atomic_exchange_n((p), (v), (order))
+#define SWITCH_HG_CHUNK                4096ULL
+#define relaxed                        __ATOMIC_RELAXED
+#define os_atomic_xchg(p, v, order)    __atomic_exchange_n((p), (v), (order))
+#define os_atomic_or_orig(p, v, order) __atomic_fetch_or((p), (v), (order))
 
 static char page_log[4096];
 static size_t page_log_used;

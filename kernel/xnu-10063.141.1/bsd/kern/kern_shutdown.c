@@ -214,6 +214,7 @@ reboot_kernel(int howto, char *message)
 	/*
 	 * Notify the power management root domain that the system will shut down.
 	 */
+	switch_shutdown_enter("IOSystemShutdown(ProcessExit)", 0);
 	IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationStageProcessExit);
 
 	if ((howto & RB_QUICK) == RB_QUICK) {
@@ -232,6 +233,7 @@ reboot_kernel(int howto, char *message)
 
 		/* handle live procs (deallocate their root and current directories), suspend initproc */
 
+		switch_shutdown_enter("proc_shutdown(1)", 0);
 		startTime = mach_absolute_time();
 		proc_shutdown(TRUE);
 		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
@@ -248,6 +250,7 @@ reboot_kernel(int howto, char *message)
 		}
 #endif
 
+		switch_shutdown_enter("sync", 0);
 		startTime = mach_absolute_time();
 		sync((proc_t)NULL, (void *)NULL, (int *)NULL);
 
@@ -257,6 +260,7 @@ reboot_kernel(int howto, char *message)
 			halt_log_enter("shutdown.trace", 0, mach_absolute_time() - startTime);
 		}
 
+		switch_shutdown_enter("IOSystemShutdown(RootUnmount)", 0);
 		IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationStageRootUnmount);
 
 		if (cl_sparse_push_error) {
@@ -271,13 +275,16 @@ reboot_kernel(int howto, char *message)
 		if (!(howto & RB_PANIC) || !kdp_has_polled_corefile())
 #endif /* DEVELOPMENT || DEBUG */
 		{
+			switch_shutdown_enter("vfs_unmountall(1)", 0);
 			startTime = mach_absolute_time();
 			vfs_unmountall(TRUE);
 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
 		}
 
+		switch_shutdown_enter("IOSystemShutdown(TerminateDEXTs)", 0);
 		IOSystemShutdownNotification(howto, kIOSystemShutdownNotificationTerminateDEXTs);
 
+		switch_shutdown_enter("proc_shutdown(2)", 0);
 		startTime = mach_absolute_time();
 		proc_shutdown(FALSE);
 		halt_log_enter("proc_shutdown", 0, mach_absolute_time() - startTime);
@@ -286,6 +293,7 @@ reboot_kernel(int howto, char *message)
 		if (!(howto & RB_PANIC) || !kdp_has_polled_corefile())
 #endif /* DEVELOPMENT || DEBUG */
 		{
+			switch_shutdown_enter("vfs_unmountall(2)", 0);
 			startTime = mach_absolute_time();
 			vfs_unmountall(FALSE);
 			halt_log_enter("vfs_unmountall", 0, mach_absolute_time() - startTime);
@@ -294,6 +302,7 @@ reboot_kernel(int howto, char *message)
 
 
 		/* Wait for the buffer cache to clean remaining dirty buffers */
+		switch_shutdown_enter("bufferclean", 0);
 		startTime = mach_absolute_time();
 		for (iter = 0; iter < 100; iter++) {
 			nbusy = count_busy_buffers();
@@ -316,6 +325,7 @@ reboot_kernel(int howto, char *message)
 	 * because that will lock out softints which the disk
 	 * drivers depend on to finish DMAs.
 	 */
+	switch_shutdown_enter("if_down_all", 0);
 	startTime = mach_absolute_time();
 	if_down_all();
 	halt_log_enter("if_down_all", 0, mach_absolute_time() - startTime);
@@ -341,6 +351,7 @@ force_reboot:
 		hostboot_option = HOST_REBOOT_UPSDELAY;
 	}
 
+	switch_shutdown_enter("host_reboot", 0);
 	host_reboot(host_priv_self(), hostboot_option);
 	/*
 	 * should not be reached
@@ -549,6 +560,7 @@ sd_callback3(proc_t p, void * args)
 			sd_log(ctx, "%s[%d] had to be forced closed with exit1().\n", p->p_comm, proc_getpid(p));
 
 			proc_unlock(p);
+			switch_shutdown_proc_stuck("exit1", p->p_comm, proc_getpid(p));
 			KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_FRCEXIT) | DBG_FUNC_NONE,
 			    proc_getpid(p), 0, 1, 0, 0);
 			sd->activecount++;
@@ -715,6 +727,7 @@ sigterm_loop:
 			if (p->p_shutdownstate == 2) {
 				printf("%s[%d]: didn't act on SIGKILL\n", p->p_comm, proc_getpid(p));
 				sd_log(ctx, "%s[%d]: didn't act on SIGKILL\n", p->p_comm, proc_getpid(p));
+				switch_shutdown_proc_stuck("sigkill", p->p_comm, proc_getpid(p));
 			}
 		}
 

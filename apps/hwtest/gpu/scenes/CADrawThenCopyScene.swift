@@ -43,11 +43,7 @@ struct CADrawThenCopyScene: GPUScene {
         var stale = 0
         for round in 0 ..< Self.rounds {
             let timing = try await gpu.run(tolerateError: true) { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target.texture
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = Self.sentinel
-                pass.colorAttachments[0].storeAction = .store
+                let pass = GPU.pass(target.texture, clear: Self.sentinel)
                 pass.colorAttachments[1].texture = colour1
                 pass.colorAttachments[1].loadAction = .clear
                 pass.colorAttachments[1].storeAction = .dontCare

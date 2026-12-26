@@ -308,5 +308,32 @@ unsigned emc_scenarios(void)
     CHECK(r.result == LOADER_EMC_REFUSED && r.bpmp_code == -22 && m.emc_hz == 204000000 && (m.sta & 3u) == 2u);
     ++checks;
 
+    /* Mariko 2133 MHz ceiling unlock when BPMP table has 2133 MHz and VDD_CORE >= 725 mV. */
+    reset();
+    loader_emc_raise_up_to(1600000, 2133000, 19200000, &r);
+    CHECK(r.result == LOADER_EMC_RAISED && r.after_khz == 2133000 && m.emc_hz == 2133000000ull);
+    ++checks;
+
+    /* VDD_CORE = 700 mV (< 725 mV) falls back to 1600 MHz instead of taking 2133 MHz. */
+    reset();
+    m.sd0 = 0x08; /* 600 + 8 * 12.5 = 700 mV */
+    loader_emc_raise_up_to(1600000, 2133000, 19200000, &r);
+    CHECK(r.result == LOADER_EMC_RAISED && r.after_khz == 1600000 && r.core_mv == 700);
+    ++checks;
+
+    /* Stock table without 2133 MHz selects 1600 MHz cleanly. */
+    reset();
+    m.table_n = 3;
+    loader_emc_raise_up_to(1600000, 2133000, 19200000, &r);
+    CHECK(r.result == LOADER_EMC_RAISED && r.after_khz == 1600000);
+    ++checks;
+
+    /* 1866 MHz table row selected when 2133 MHz absent and VDD_CORE >= 725 mV. */
+    reset();
+    m.table_khz[3] = 1866000;
+    loader_emc_raise_up_to(1600000, 2133000, 19200000, &r);
+    CHECK(r.result == LOADER_EMC_RAISED && r.after_khz == 1866000);
+    ++checks;
+
     return checks;
 }

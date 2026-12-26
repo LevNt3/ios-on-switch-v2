@@ -4694,16 +4694,20 @@ vfs_init_io_attributes(vnode_t devvp, mount_t mp)
 	}
 
 #if CONFIG_IOSCHED
+	extern bool switch_cryptex_is_direct_dev(dev_t dev) __attribute__((weak));
 	if (iosched_enabled && (features & DK_FEATURE_PRIORITY)) {
 		mp->mnt_ioflags |= MNT_IOFLAGS_IOSCHED_SUPPORTED;
-		/*
-		 * Switch: the software throttle stays on for every device that reports Priority, as it does for a fusion
-		 * drive. SwitchSD and the cryptex images over it schedule by tier and take doSetPriority, but the card
-		 * serves one command at a time and the four cores are what the throttled threads would take instead. A USB
-		 * drive or disk image that reports Priority keeps the throttle too.
-		 */
+		throttle_info_disable_throttle(mp->mnt_devbsdunit, (mp->mnt_ioflags & MNT_IOFLAGS_FUSION_DRIVE) != 0);
 #if DEVELOPMENT || DEBUG
-		printf("SwitchIOSched: %s (%s, bsd unit %d) schedules I/O by tier, software throttle kept\n",
+		printf("SwitchIOSched: %s (%s, bsd unit %d) schedules I/O by tier, software throttle disabled\n",
+		    mp->mnt_vfsstat.f_mntfromname, mp->mnt_vfsstat.f_fstypename, mp->mnt_devbsdunit);
+#endif
+	} else if (iosched_enabled && switch_cryptex_is_direct_dev != NULL &&
+	    switch_cryptex_is_direct_dev(vnode_specrdev(devvp))) {
+		mp->mnt_ioflags |= MNT_IOFLAGS_IOSCHED_SUPPORTED;
+		throttle_info_disable_throttle(mp->mnt_devbsdunit, (mp->mnt_ioflags & MNT_IOFLAGS_FUSION_DRIVE) != 0);
+#if DEVELOPMENT || DEBUG
+		printf("SwitchIOSched: %s (%s, bsd unit %d) direct cryptex schedules I/O by tier, software throttle disabled\n",
 		    mp->mnt_vfsstat.f_mntfromname, mp->mnt_vfsstat.f_fstypename, mp->mnt_devbsdunit);
 #endif
 	}

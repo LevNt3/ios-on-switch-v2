@@ -9,12 +9,11 @@
 //     forced-interrupt register (LIC bank 0 CPU_IEP_FIR, 0x60004014); the CPU handler clears it through FIR_CLR
 //     (0x6000401c) first, as irq-tegra.c's doorbell_handler -> ack_doorbell does, then runs mail.c's handler.
 //   * outbound, CPU -> BPMP: `outgoing-doorbell = <6>`: FIR_SET bit 6 (tegra_ring_doorbell, CPU_OB_DOORBELL 4).
-// Each inbound doorbell is an IOFilterInterruptEventSource on this service's work loop: the filter (primary
-// interrupt context) clears the FIR bit and runs mail.c's bpmp_handle_irq() directly, avoiding an extra prio-81
-// work-loop hop (mail.c, mailman.c, and shim/linux.c synchronize thread paths with spin_lock_irqsave, and
-// complete()/up() only wake waiters via thread_wakeup_one). ArmGIC gates the LIC CPU_IER bit with the SPI. A doorbell
-// that cannot be claimed panics; one that never comes for an answered request panics from mail.c (bpxnu_doorbell_lost).
-// No polled mode.
+// Each inbound doorbell is registered directly on its ArmGIC interrupt nub: the primary interrupt handler clears
+// the FIR bit and runs mail.c's bpmp_handle_irq() directly, avoiding a prio-81 work-loop hop (mail.c, mailman.c,
+// and shim/linux.c synchronize thread paths with spin_lock_irqsave, and complete()/up() only wake waiters via
+// thread_wakeup_one). ArmGIC gates the LIC CPU_IER bit with the SPI. A doorbell that cannot be claimed panics; one
+// that never comes for an answered request panics from mail.c (bpxnu_doorbell_lost). No polled mode.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include "../../ArmGIC/SwitchInterrupts.h"
@@ -48,9 +47,16 @@ Doorbell gDoorbells[kDoorbells];
 
 volatile uint8_t *lic()
 {
-	if (!gLic)
-		gLic = switch_mmio_map(kLicPA, 0x1000);
-	return gLic;
+	volatile uint8_t *mapped = __atomic_load_n(&gLic, __ATOMIC_ACQUIRE);
+	if (__builtin_expect(mapped != nullptr, 1))
+		return mapped;
+	volatile uint8_t *fresh = switch_mmio_map(kLicPA, 0x1000);
+	if (!fresh)
+		return nullptr;
+	if (__atomic_compare_exchange_n(&gLic, &mapped, fresh, false, __ATOMIC_RELEASE,
+					__ATOMIC_ACQUIRE))
+		return fresh;
+	return mapped;
 }
 
 inline uint32_t licRead(uint32_t offset)
@@ -62,6 +68,7 @@ inline void licWrite(uint32_t offset, uint32_t value)
 {
 	switch_mmio_write32(lic(), offset, value);
 }
+
 // NOLINTNEXTLINE(misc-const-correctness): IOInterruptAction's signature
 void doorbellInterrupt(OSObject *, void *refCon, IOService *, int)
 {
@@ -77,15 +84,14 @@ void doorbellInterrupt(OSObject *, void *refCon, IOService *, int)
 class TegraBPMPDoorbells : public IOService
 {
 	// NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
-	OSDeclareDefaultStructors(TegraBPMPDoorbells)
+OSDeclareDefaultStructors(TegraBPMPDoorbells)
 
-public:
-	bool claim();
+	public : bool claim();
 };
 
 OSDefineMetaClassAndStructors(TegraBPMPDoorbells, IOService)
 
-bool TegraBPMPDoorbells::claim()
+	bool TegraBPMPDoorbells::claim()
 {
 	IOService *nubs[kDoorbells] = {};
 	for (unsigned i = 0; i < kDoorbells; ++i) {
@@ -93,7 +99,8 @@ bool TegraBPMPDoorbells::claim()
 		IOService *nub = switch_interrupt_nub(intid, false);
 		// NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): ArmGIC owns its interrupt nubs
 		if (!nub || nub->registerInterrupt(0, nullptr, &doorbellInterrupt,
-						   reinterpret_cast<void *>(uintptr_t{i})) != kIOReturnSuccess) {
+						   reinterpret_cast<void *>(uintptr_t{i})) !=
+				    kIOReturnSuccess) {
 			panic("TegraBPMP: cannot attach BPMP doorbell %u (INTID %u)", i, intid);
 		}
 		nubs[i] = nub;
@@ -102,7 +109,8 @@ bool TegraBPMPDoorbells::claim()
 	// mail.c then answers whatever inbound mail it signalled, as Linux does after request_irq().
 	for (unsigned i = 0; i < kDoorbells; ++i) {
 		if (nubs[i]->enableInterrupt(0) != kIOReturnSuccess)
-			panic("TegraBPMP: cannot enable BPMP doorbell %u (INTID %u)", i, 32 + kInboundSpi[i]);
+			panic("TegraBPMP: cannot enable BPMP doorbell %u (INTID %u)", i,
+			      32 + kInboundSpi[i]);
 	}
 	return true;
 }
@@ -131,20 +139,31 @@ int tegra_ring_doorbell(unsigned int doorbell_id)
 
 void bpxnu_doorbells_start(void)
 {
+	static void *mutexSlot;
 	static TegraBPMPDoorbells *service;
-	if (service)
+	if (__atomic_load_n(&service, __ATOMIC_ACQUIRE))
 		return;
+	void *mtx = switch_linux_mutex_of(&mutexSlot);
+	switch_linux_mutex_lock(mtx);
+	if (__atomic_load_n(&service, __ATOMIC_ACQUIRE)) {
+		switch_linux_mutex_unlock(mtx);
+		return;
+	}
 	IOService *resources = IOService::getResourceService();
+	if (!lic() || !resources)
+		panic("TegraBPMP: cannot create the BPMP doorbell service");
 	TegraBPMPDoorbells *candidate = OSTypeAlloc(TegraBPMPDoorbells);
-	if (!lic() || !resources || !candidate || !candidate->init() ||
-	    !candidate->attach(resources) || !candidate->start(resources)) {
+	if (!candidate || !candidate->init() || !candidate->attach(resources) ||
+	    !candidate->start(resources)) {
 		panic("TegraBPMP: cannot create the BPMP doorbell service");
 	}
 	if (!candidate->claim())
-		panic("TegraBPMP: no work loop for the BPMP doorbells");
+		panic("TegraBPMP: cannot claim the BPMP doorbells");
 	candidate->setName("TegraBPMP");
 	candidate->registerService();
-	service = candidate;
+	__atomic_store_n(&service, candidate, __ATOMIC_RELEASE);
+	candidate->release();
+	switch_linux_mutex_unlock(mtx);
 }
 
 void bpxnu_doorbell_lost(int ch, int mrq)

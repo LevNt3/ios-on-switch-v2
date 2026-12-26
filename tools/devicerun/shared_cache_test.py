@@ -93,14 +93,65 @@ class Nested(unittest.TestCase):
         )
         self.assertEqual(got['cache.nested.driverkit'].verdict, PASS)
 
-    def test_a_mapped_cache_the_pager_never_filled_fails(self):
-        got = rows(DK_MAPPED)
+    def test_a_boot_with_fill_logging_off_passes_without_bad_unnests_and_fails_on_regressions(self):
+        got = rows(MAIN_MAPPED, DK_MAPPED)
+        self.assertEqual(got['cache.nested.main'].verdict, PASS)
+        self.assertIn('fill log off', got['cache.nested.main'].observed)
+        self.assertEqual(got['cache.nested.driverkit'].verdict, PASS)
+        self.assertIn('fill log off', got['cache.nested.driverkit'].observed)
+
+        bad_main = rows(MAIN_MAPPED, unnest('xpcproxy', 0x1EBC00000, 0x1EDC00000))
+        self.assertEqual(bad_main['cache.nested.main'].verdict, FAIL)
+        self.assertIn('xpcproxy[91]', bad_main['cache.nested.main'].observed)
+
+        bad_dk = rows(
+            DK_MAPPED,
+            unnest('com.apple.DriverKit-AppleUSBHostDriver', 0x181600000 + DK_SLIDE, 0x181800000 + DK_SLIDE),
+        )
+        self.assertEqual(bad_dk['cache.nested.driverkit'].verdict, FAIL)
+
+    def test_a_mapped_cache_the_pager_never_filled_fails_when_fill_logging_is_active(self):
+        got = rows(MAIN_MAPPED, filled(6, 0x1ED9E8000 + MAIN_SLIDE), DK_MAPPED)
+        self.assertEqual(got['cache.nested.main'].verdict, PASS)
         self.assertEqual(got['cache.nested.driverkit'].verdict, FAIL)
         self.assertIn('filled none', got['cache.nested.driverkit'].observed)
 
+    def test_single_twig_data_const_cow_unnest_is_allowed_but_multi_twig_or_auth_const_fails(self):
+        # Single-twig (2 MiB) libobjc dlopen __objc_protorefs COW unnest in .25 __DATA_CONST (0x1e1e98000 unslid).
+        protoref_start = (0x1E1E98000 + MAIN_SLIDE) & ~0x1FFFFF
+        protoref_end = protoref_start + 0x200000
+        for messages in (
+            (MAIN_MAPPED, filled(6, 0x1ED9E8000 + MAIN_SLIDE), unnest('SpringBoard', protoref_start, protoref_end)),
+            (MAIN_MAPPED, unnest('SpringBoard', protoref_start, protoref_end)),
+        ):
+            got = rows(*messages)
+            self.assertEqual(got['cache.nested.main'].verdict, PASS)
+            self.assertIn('single-twig COW', got['cache.nested.main'].observed)
+
+        # Multi-twig (> 2 MiB) unnest in __DATA_CONST fails even without fill logs.
+        multi = rows(MAIN_MAPPED, unnest('SpringBoard', protoref_start, protoref_start + 0x400000))
+        self.assertEqual(multi['cache.nested.main'].verdict, FAIL)
+        self.assertIn('SpringBoard[91]', multi['cache.nested.main'].observed)
+
+        # Single-twig unnest inside __AUTH_CONST fails when slide is known.
+        auth_start = (0x1E4000000 + MAIN_SLIDE) & ~0x1FFFFF
+        auth = rows(
+            MAIN_MAPPED,
+            filled(6, 0x1ED9E8000 + MAIN_SLIDE),
+            unnest('xpcproxy', auth_start, auth_start + 0x200000),
+        )
+        self.assertEqual(auth['cache.nested.main'].verdict, FAIL)
+        self.assertIn('xpcproxy[91]', auth['cache.nested.main'].observed)
+
     def test_a_boot_without_a_dext_says_nothing_and_another_boot_is_judged(self):
         self.assertEqual(rows(MAIN_MAPPED, filled(6, 0x1ED9E8000))['cache.nested.driverkit'].verdict, NO_DATA)
-        got = rows((DK_MAPPED, 'BOOT0001'), (DK_MAPPED, 'BOOT0002'), (filled(1, 0x183800000), 'BOOT0002'))
+        got = rows(
+            (MAIN_MAPPED, 'BOOT0001'),
+            (filled(6, 0x1ED9E8000), 'BOOT0001'),
+            (DK_MAPPED, 'BOOT0001'),
+            (DK_MAPPED, 'BOOT0002'),
+            (filled(1, 0x183800000), 'BOOT0002'),
+        )
         self.assertEqual(got['cache.nested.driverkit'].verdict, FAIL)
         self.assertIn('boot BOOT0001', got['cache.nested.driverkit'].observed)
         self.assertNotIn('BOOT0002', got['cache.nested.driverkit'].observed)

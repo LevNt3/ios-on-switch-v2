@@ -38,6 +38,7 @@ cc_library(
     hdrs = [
         "golden_files.h",
         "record_digest.h",
+        "//drivers/TegraGM20BMetal:gm20b_util.h",
         "//drivers/TegraGM20BMetal:pack.h",
         "//drivers/TegraGM20BMetal:set_entries.h",
     ],
@@ -100,11 +101,9 @@ host_test(
 
 sample_pipeline_pack(
     name = "sample_pack",
-    srcs = [GM20B_METAL + ":pack_generator"],
     corpus = select({"//ipsw:" + kind: "testdata/records_%s_sample.corpus" % kind for kind in KINDS}),
     crawl = "//gpu/seed:crawl",
     device_libraries = "@gpu_device_data//:libraries",
-    generator = GM20B_METAL + ":pack/make_pack.py",
     tools = "//gpu/seed:default_tools",
 )
 
@@ -155,6 +154,7 @@ host_test(
         GM20B_METAL + ":descriptors.h",
         GM20B_METAL + ":own_states.h",
         GM20B_METAL + ":owned.h",
+        GM20B_METAL + ":gm20b_util.h",
         GM20B_METAL + ":pack.cpp",
         GM20B_METAL + ":pack.h",
         GM20B_METAL + ":pack/probe_bind.h",
@@ -195,6 +195,7 @@ cc_test(
     srcs = [
         GM20B_METAL + ":emit.cpp",
         GM20B_METAL + ":emit.h",
+        GM20B_METAL + ":gm20b_util.h",
         GM20B_METAL + ":pack.cpp",
         GM20B_METAL + ":pack.h",
         GM20B_METAL + ":set_entries.h",
@@ -229,6 +230,7 @@ cc_test(
         GM20B_METAL + ":pipeline_fields.h",
         GM20B_METAL + ":emit.cpp",
         GM20B_METAL + ":emit.h",
+        GM20B_METAL + ":gm20b_util.h",
         GM20B_METAL + ":pack.cpp",
         GM20B_METAL + ":pack.h",
         GM20B_METAL + ":set_entries.h",

@@ -27,9 +27,7 @@ struct MixedSamplesTest: HWTest {
     static let expectedWhite = [1: "0111111111111111", 4: "0101010101010101"]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         return await Self.outcome(gpu)
     }
 
@@ -96,12 +94,9 @@ struct MixedSamplesTest: HWTest {
         metrics.set("mixed_fill_off", fillOff)
         checks.append(("no colour value but 0 and 255", grey == 0))
         checks.append(("the 4x fill wrote each sample its mask's bit", fillOff == 0))
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: kept.union(["mixed_grey", "mixed_fill_off"]))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics, checks: checks,
+            fitLogLimit: 720, fitLogKeeping: kept.union(["mixed_grey", "mixed_fill_off"])
+        )
     }
 }

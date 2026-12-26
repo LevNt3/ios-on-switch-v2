@@ -34,6 +34,7 @@ struct DisplaySmmuProbe {
         kAttached,
         kIova,
         kBack,
+        kAborting,
         kDone,
         kFailed
     };
@@ -128,6 +129,13 @@ struct DisplaySmmuProbe {
         if (!active())
             return kNothing;
         ++frames;
+        if (stage == kAborting) {
+            if (requestOut && ++latchFrames < kLatchFrames)
+                return kNothing;
+            latchPending = false;
+            stage = kFailed;
+            return kAbort;
+        }
         if (stage == kAttached && !isAttached)
             return fail("the domain did not attach");
         if (isAttached && underflow)
@@ -207,13 +215,31 @@ struct DisplaySmmuProbe {
     {
         why = reason;
         failedAt = stage;
+        if (isAttached && (onIova || latchPending)) {
+            stage = kAborting;
+            latchPending = true;
+            latchFrames = 0;
+            return kAbort;
+        }
         stage = kFailed;
         return kAbort;
     }
 
+    // Immediate abort when no further frame ends will arrive (scanout stop, SC7, teardown).
+    template <typename Io> bool abortImmediate(const char *reason, Io &io)
+    {
+        if (stage != kAborting) {
+            why = reason;
+            failedAt = stage;
+        }
+        stage = kFailed;
+        return perform(kAbort, io);
+    }
+
     // Carries out an action with the driver's (or the test model's) I/O: tweakPixel(), restorePixel(), attach() -> bool,
     // scan(bool iova) (window A START_ADDR and ACT_REQ), detach(), crcOff(). An abort undoes, in reverse, what is still
-    // changed. Returns true when the probe is over (passed or failed).
+    // changed; when still attached and scanning an IOVA, kAbort switches back to PA first and detaches on the next latch.
+    // Returns true when the probe is over (passed or failed).
     template <typename Io> bool perform(Action a, Io &io)
     {
         switch (a) {
@@ -242,6 +268,11 @@ struct DisplaySmmuProbe {
             if (pixelChanged)
                 io.restorePixel();
             pixelChanged = false;
+            if (stage == kAborting) {
+                io.scan(false);
+                onIova = false;
+                return false;
+            }
             if (onIova || latchPending)
                 io.scan(false);  // a START_ADDR request may be out: the physical address wins
             onIova = latchPending = false;
@@ -256,8 +287,8 @@ struct DisplaySmmuProbe {
 
     static const char *name(Stage s)
     {
-        static const char *const names[] = {"idle", "crc",  "pixel", "pixel", "attach",
-                                            "iova", "back", "done",  "failed"};
+        static const char *const names[] = {"idle", "crc",  "pixel",    "pixel", "attach",
+                                            "iova", "back", "aborting", "done",  "failed"};
         return s <= kFailed ? names[s] : "?";
     }
 };

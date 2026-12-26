@@ -48,6 +48,8 @@ constexpr CompilerMethods compilerMethods(int called, uint32_t flags)
 
 class Remote {
 public:
+    static constexpr size_t kMaxUnwaitedPending = 4;
+
     enum class Answer : uint8_t {
         Made,
         Refused,
@@ -175,6 +177,7 @@ private:
     struct Pending {
         Done done;
         bool confirmed = false;
+        bool waited = true;
     };
 
     static constexpr qos_class_t kAnswerClasses[] = {QOS_CLASS_USER_INTERACTIVE, QOS_CLASS_USER_INITIATED,
@@ -186,11 +189,13 @@ private:
     uint64_t nextCookie_ = 1;
     uint64_t deliveredCount_ = 0;
     size_t confirmedPending_ = 0;
+    size_t unwaitedPending_ = 0, unwaitedConfirmed_ = 0;
     uint32_t asyncInFlight_ = 0, asyncWaiters_ = 0;
     bool closing_ = false, promoting_ = false, promoteAgain_ = false;
 
     // asyncLock_ held through `l` (released across the kernel call and recheck): asked or held past the bound; false: neither
     bool ask(std::unique_lock<gm20b::Mutex> &l, Held &&held, bool fromHeld);
+    size_t nextHeldLocked() const;
     bool capable();
     void refresh(const TegraGM20BAbiCompilerInfoReply &info);
     void recheck();

@@ -56,6 +56,11 @@ static void switch_test_log(const char *, const char *stage, int error)
     switch_test_errors.emplace_back(stage, error);
 }
 
+static void switch_test_log(const char *, NSString *path, int error)
+{
+    switch_test_errors.emplace_back(path.lastPathComponent.UTF8String, error);
+}
+
 static int switch_test_lstat(const char *path, struct stat *info)
 {
     const int result = lstat(path, info);
@@ -208,9 +213,11 @@ static void switch_test_check_lifecycle(NSString *root)
     [switch_test_lifecycle removeAllObjects];
     [loaded removeAllObjects];
     switch_test_failure = @"00-first";
-    assert(switch_bootstrap_start_runtime(root, loaded) == EIO);
-    assert(([switch_test_lifecycle isEqual:@[ @"00-first" ]]));
-    assert(!loaded.count);
+    assert(!switch_bootstrap_start_runtime(root, loaded));
+    assert(([switch_test_lifecycle isEqual:@[ @"00-first", @"10-second", @"bootstrap" ]]));
+    assert(loaded.count == 1);
+    assert(switch_test_errors.back() == std::make_pair(std::string("00-first"), EIO));
+    [loaded removeAllObjects];
 
     [switch_test_lifecycle removeAllObjects];
     switch_test_failure = @"bootstrap";

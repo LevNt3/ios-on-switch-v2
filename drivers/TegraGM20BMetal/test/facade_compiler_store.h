@@ -54,8 +54,8 @@ struct LibraryCompiler {
     {
         std::string entry;
         if (r.kind == gm20b::RequestKind::Facts) {
-            const uint32_t facts[] = {256, 32, 0};
-            entry = gm20b::encodeFactsEntry(key, facts, "");
+            const uint32_t facts[4] = {256, 32, 0, 0};
+            entry = gm20b::encodeFactsEntry(key, &facts, "");
         } else if (gm20b::computeReflection(r)) {
             gm20b::ReflectionHeader header = {};
             memcpy(header.magic, gm20b::kReflectionMagic, sizeof header.magic);

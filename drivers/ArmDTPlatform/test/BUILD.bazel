@@ -23,5 +23,6 @@ host_test(
         "//drivers/ArmDTPlatform:SwitchNVRAM.h",
         "//kits/SwitchDT:SwitchDTProperty.h",
     ],
+    data = ["//drivers/ArmDTPlatform:ArmDTPlatform.cpp"],
     deps = [":kernel"],
 )

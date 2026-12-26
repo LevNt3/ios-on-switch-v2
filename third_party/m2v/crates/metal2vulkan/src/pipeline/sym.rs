@@ -802,6 +802,12 @@ pub enum PushField {
     /// `LoweringInputs::amplification_draws` reads as its `[[amplification_count]]`, so one
     /// pipeline draws at every count up to its `maxVertexAmplificationCount`.
     AmplificationCount,
+    /// Two-entry `uvec2` table of `renderTargetArrayIndexOffset`s (`[amp0, amp1]`) for
+    /// single-instanced-draw amplification (`AmplificationDraws::instanced`).
+    AmplificationLayerOffsets,
+    /// Two-entry `uvec2` table of `viewportArrayIndexOffset`s (`[amp0, amp1]`) for
+    /// single-instanced-draw amplification (`AmplificationDraws::instanced`).
+    AmplificationViewportOffsets,
     /// Region base and grid of a multi-region dispatch.
     DispatchRegion,
     /// Device address (`u64`) of the region record a device-replay variant's dispatch reads its

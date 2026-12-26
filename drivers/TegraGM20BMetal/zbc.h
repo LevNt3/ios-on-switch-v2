@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include "TegraGM20BABI.h"
+#include "TegraGM20BCdeABI.h"
 
 namespace gm20b {
 
@@ -159,6 +160,72 @@ inline bool zbcColorEntry(uint32_t mtl, const uint32_t ds[4], TegraGM20BAbiZbc &
     }
 }
 
+inline bool zbcBootColorL2(uint32_t mtl, const uint32_t ds[4], uint32_t &l2_0)
+{
+    const uint32_t one = 0x3f800000u;
+    if (!(ds[0] | ds[1] | ds[2] | ds[3])) {
+        l2_0 = 0;
+        return true;
+    }
+    const bool white = ds[0] == one && ds[1] == one && ds[2] == one && ds[3] == one;
+    const bool black = !(ds[0] | ds[1] | ds[2]) && ds[3] == one;
+    if (mtl == 70 || mtl == 71 || mtl == 80 || mtl == 81) {
+        if (white) {
+            l2_0 = 0xffffffffu;
+            return true;
+        }
+        if (black) {
+            l2_0 = 0xff000000u;
+            return true;
+        }
+        return false;
+    }
+    if (mtl == 125 && white) {
+        l2_0 = one;
+        return true;
+    }
+    return false;
+}
+
+inline bool zbcClearColorL2(uint32_t mtl, const uint32_t ds[4], uint32_t &l2_0)
+{
+    if (zbcBootColorL2(mtl, ds, l2_0))
+        return true;
+    TegraGM20BAbiZbc e;
+    if (!zbcColorEntry(mtl, ds, e))
+        return false;
+    l2_0 = e.l2[0];
+    return true;
+}
+
+struct ZbcClearRecord {
+    uint64_t handle = 0;
+    uint32_t color = 0;
+    uint8_t state = TegraGM20BZbcStateNone;
+    uint8_t flags = TegraGM20BZbcEntryMerge;
+};
+
+// Any clear color representable in the ZBC table is tracked regardless of local ZbcTable state
+// because the GPU's 15-entry ZBC table is global across processes and populated asynchronously.
+inline void zbcNoteSurfaceClear(ZbcClearRecord &rec, bool full, bool hasColor, uint32_t l2_0)
+{
+    if (full) {
+        rec.flags = TegraGM20BZbcEntryReset;
+        rec.state = hasColor ? uint8_t(TegraGM20BZbcStateSingle) : uint8_t(TegraGM20BZbcStateNone);
+        rec.color = hasColor ? l2_0 : 0u;
+        return;
+    }
+    if (!hasColor)
+        return;
+    if (rec.state == TegraGM20BZbcStateNone) {
+        rec.state = TegraGM20BZbcStateSingle;
+        rec.color = l2_0;
+    } else if (rec.state == TegraGM20BZbcStateSingle && rec.color != l2_0) {
+        rec.state = TegraGM20BZbcStateMulti;
+        rec.color = 0;
+    }
+}
+
 // The entry for a depth clear to `depth`: the table holds 32-bit float depths, which a Depth16Unorm tile cleared to one
 // reads as the ZROP converts its clear (gpu.gm20b.compressed_targets zbc_depth16)
 inline bool zbcDepthEntry(uint32_t mtl, float depth, TegraGM20BAbiZbc &out)
@@ -188,15 +255,22 @@ public:
 
     static constexpr uint8_t kZbcRepeats = 3;
 
+    bool isHeld(const TegraGM20BAbiZbc &e) const
+    {
+        const uint32_t held = heldCount_.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < held; i++)
+            if (!memcmp(&held_[i], &e, sizeof e))
+                return true;
+        return false;
+    }
+
     // Whether a clear to `e` writes comptags only; true in `wanted` when it just became wanted (the caller wakes the
     // thread that asks)
     bool lookup(const TegraGM20BAbiZbc &e, bool &wanted)
     {
         wanted = false;
-        const uint32_t held = heldCount_.load(std::memory_order_acquire);
-        for (uint32_t i = 0; i < held; i++)
-            if (!memcmp(&held_[i], &e, sizeof e))
-                return true;
+        if (isHeld(e))
+            return true;
         std::lock_guard<gm20b::UnfairMutex> l(lock_);
         Entry *x = find(e);
         if (!x) {

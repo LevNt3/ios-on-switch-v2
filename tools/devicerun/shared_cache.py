@@ -3,15 +3,16 @@
 The shared region pager stores each pinned cache's function-variant slots (kernel/switch/include/switch/fvariant.h),
 so dyld never remaps the cache's __DATA_CONST and __AUTH_CONST in a process. On a debug kernel, XNU logs "triggered
 unnest" for a range below the region's lowest writable mapping, which is where those mappings lie. The region logs
-`SwitchFvariant: cache <uuid>` once when it maps a pinned cache, and the pager logs `filled N ... in 0x<address>` for
-each slot page it pages in. A filled page gives the region's slide: its address less the slot page's unslid one.
+`SwitchFvariant: cache <uuid>` once when it maps a pinned cache. With `SWITCH_DIAG_FVARIANT`, the pager also logs
+`filled N ... in 0x<address>` for each slot page it pages in, giving the region's slide; in default debug builds those
+per-page fill lines are compiled out and unnests are checked across the full possible slide window.
 
-For each pinned cache whose line a boot has, that boot must also have a fill line, and no unnest may overlap the
-cache's read-only data range slid by that slide. A boot that never mapped the cache (no dext started, for the DriverKit
-one) or a release kernel says nothing. An `os_log_error` about an unpinned cache fails in any build.
+Single-twig (<= 2 MiB) COW unnests in the main cache's __DATA_CONST (e.g. libobjc dlopen __objc_protorefs) are allowed;
+multi-twig / vm_protect / __AUTH_CONST unnests and any DriverKit read-only data unnest fail. A boot that never mapped
+the cache (no dext started, for the DriverKit one) or a release kernel says nothing. An `os_log_error` about an
+unpinned cache fails in any build.
 """
 
-import re
 from dataclasses import dataclass
 
 from tools.devicerun.rules import FAIL, NO_DATA, PASS, REPORT, Check, Result
@@ -21,6 +22,7 @@ KERNEL = 'kernel'
 FVARIANT_SOURCE = 'kernel/switch/vm/fvariant.c'
 UNNEST_SOURCE = 'kernel/xnu-12377.121.6/bsd/vm/vm_unix.c'
 MAX_SLIDE = 0x20000000
+TWIG_SIZE = 0x200000
 
 
 @dataclass(frozen=True)
@@ -29,12 +31,20 @@ class Cache:
     uuid: str  # the first four bytes, as SwitchFvariant prints them
     slot_pages: tuple[int, ...]  # unslid
     const: tuple[int, int]  # unslid read-only data range the region logs unnests in
+    # Unslid __DATA_CONST subrange where <= TWIG_SIZE COW unnests (libobjc dlopen __objc_protorefs) are benign.
+    allow_single_twig_const: tuple[int, int] | None = None
 
 
 # 24B119 (kernel/switch/include/switch/fvariant_24B119.h): the main cache's .25.dylddata __DATA_CONST and __AUTH_CONST,
 # and the DriverKit cache's __DATA_CONST, __AUTH_CONST and data up to its first writable mapping.
 CACHES = (
-    Cache('main', 'a2dca908', (0x1ED9E8000, 0x2758D0000), (0x1E00E4000, 0x1E8F70000)),
+    Cache(
+        'main',
+        'a2dca908',
+        (0x1ED9E8000, 0x2758D0000),
+        (0x1E00E4000, 0x1E8F70000),
+        allow_single_twig_const=(0x1E00E4000, 0x1E1F58000),
+    ),
     Cache('driverkit', '7f89cbd0', (0x183800000,), (0x181690000, 0x18377C000)),
 )
 
@@ -71,8 +81,9 @@ def nested_check(cache: Cache) -> Check:
         'SwitchFvariant: ',
         'count == 0',
         source=FVARIANT_SOURCE,
-        note=f'each boot that maps cache {cache.uuid}: a fill of slot page '
-        f'{", ".join(hex(p) for p in cache.slot_pages)} and no unnest of {lo:#x}..{hi:#x} (+ slide)',
+        note=f'each boot that maps cache {cache.uuid}: no multi-twig or __AUTH_CONST unnest of {lo:#x}..{hi:#x} '
+        f'(+ slide); when SWITCH_DIAG_FVARIANT logs fills, slot page '
+        f'{", ".join(hex(p) for p in cache.slot_pages)} must also fill',
     )
 
 
@@ -87,19 +98,46 @@ def slide_of(cache: Cache, line: dict) -> int | None:
     return None
 
 
+def _is_benign_cow(cache: Cache, start: int, end: int, slides: list[int]) -> bool:
+    if cache.allow_single_twig_const is None or end <= start or end - start > TWIG_SIZE:
+        return False
+    dlo, dhi = cache.allow_single_twig_const
+    if slides:
+        return all(start < dhi + s and end > dlo + s for s in slides)
+    return start < dhi + MAX_SLIDE and end > dlo
+
+
 def boot_verdict(cache: Cache, fvariant: list[dict], unnests: list[dict]) -> tuple[str, str]:
     """Return one boot's verdict and observed text for `cache`; NO_DATA when the boot never mapped it."""
     if not any(line.get('cache') == cache.uuid and 'pager fills' in (line.get('rest') or '') for line in fvariant):
         return NO_DATA, 'not mapped'
     slides = sorted({s for line in fvariant if (s := slide_of(cache, line)) is not None})
-    if not slides:
+    any_filled = any(line.get('filled') for line in fvariant)
+    if not slides and any_filled:
         return FAIL, 'mapped, but the pager filled none of its slot pages'
     lo, hi = cache.const
-    inside = [u for u in unnests if any(int(u['start'], 16) < hi + s and int(u['end'], 16) > lo + s for s in slides)]
-    if inside:
-        named = ', '.join(f'{u["who"]}[{u["pid"]}] {u["start"]}->{u["end"]}' for u in inside[:4])
-        return FAIL, f'slide {slides[0]:#x}: {len(inside)} unnests of its read-only data: {named}'
-    return PASS, f'slide {slides[0]:#x}: filled, no unnest of its read-only data'
+    if slides:
+        inside = [
+            u for u in unnests if any(int(u['start'], 16) < hi + s and int(u['end'], 16) > lo + s for s in slides)
+        ]
+        prefix = f'slide {slides[0]:#x}'
+    else:
+        inside = [u for u in unnests if int(u['start'], 16) < hi + MAX_SLIDE and int(u['end'], 16) > lo]
+        prefix = 'mapped, fill log off'
+    bad = [u for u in inside if not _is_benign_cow(cache, int(u['start'], 16), int(u['end'], 16), slides)]
+    if bad:
+        named = ', '.join(f'{u["who"]}[{u["pid"]}] {u["start"]}->{u["end"]}' for u in bad[:4])
+        return FAIL, f'{prefix}: {len(bad)} unnests of its read-only data: {named}'
+    benign = len(inside)
+    if benign:
+        detail = (
+            f'filled, {benign} single-twig COW unnest(s) allowed'
+            if slides
+            else f'{benign} single-twig COW unnest(s) allowed'
+        )
+        return PASS, f'{prefix}: {detail}'
+    detail = 'filled, no unnest of its read-only data' if slides else 'no unnest of its read-only data'
+    return PASS, f'{prefix}: {detail}'
 
 
 def cache_rows(by_check: dict[str, Result]) -> list[Result]:

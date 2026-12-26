@@ -322,6 +322,35 @@ def _fetch_free_iterated(rec: dict, iterated_list: list[dict]) -> tuple[int, dic
     return None
 
 
+NOOP_ZERO_SOURCE_EXCLUDED = frozenset({'dlc', 'dlc.u', 'sds', 'adc.f16'})
+
+
+def _iterated_program_reads_dst(words: list[int]) -> bool:
+    for w in words:
+        op = (w >> 3) & 7
+        a = (w >> 9) & 7
+        b = (w >> 12) & 15
+        c = (w >> 16) & 7
+        d = (w >> 19) & 15
+        uses_a = op <= 4
+        uses_b = op <= 3 or op in (5, 6)
+        uses_cd = op <= 1
+        uses_d = uses_cd or op in (5, 6)
+        if (uses_a and a == 1) or (uses_b and b == 5) or (uses_cd and c == 1) or (uses_d and d == 5):
+            return True
+    return False
+
+
+def _iterated_noop_zero_source(it: dict) -> bool:
+    prog_words = it['words']
+    if not prog_words or not _iterated_program_reads_dst(prog_words):
+        return False
+    if 'noop_zero_source' in it:
+        return bool(it['noop_zero_source'])
+    name = it.get('name', '')
+    return name not in NOOP_ZERO_SOURCE_EXCLUDED and not name.endswith('.x')
+
+
 def _emit_iterated_blend(out: list[int], it: dict, colour: int, fmt: int) -> None:
     out.append(_hdr(1, 0x1360 + 4 * colour, 1))
     out.append(1)
@@ -336,7 +365,11 @@ def _emit_iterated_blend(out: list[int], it: dict, colour: int, fmt: int) -> Non
         consts = it['constants']
         for j in range(len(consts)):
             _push_inc(out, 0x1480 + 16 * j, consts.get(j, (0, 0, 0)))
-        _push_m(out, 0x02F4, 0)
+        _push_m(
+            out,
+            ITERATED_BLEND_OPTIMIZATION,
+            NOOP_SOURCE_RGBA_0000 if _iterated_noop_zero_source(it) else NOOP_NEVER,
+        )
         _push_m(out, 0x0DF0, 0)
         _push_0inc(out, 0x0DF4, prog_words)
         _push_m(out, 0x0DD4, len(prog_words))

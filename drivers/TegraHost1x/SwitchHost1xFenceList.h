@@ -95,6 +95,42 @@ public:
         return true;
     }
 
+    // Unlink without touching MMIO (used while host1x is suspended).
+    bool unlinkOnly(switch_host1x_fence *fence)
+    {
+        if (fence->state != SWITCH_HOST1X_FENCE_QUEUED)
+            return false;
+        unlink(fence);
+        fence->state = SWITCH_HOST1X_FENCE_IDLE;
+        return true;
+    }
+
+    void disarmAll(Registers &r)
+    {
+        for (uint32_t word = 0; word < kSyncpts / 32; ++word) {
+            r.write(kIntDisable + 4 * word, 0xffffffffu);
+            r.write(kIntStatus + 4 * word, 0xffffffffu);
+            armed[word] = 0;
+        }
+        (void)r.read(kIntStatus);
+    }
+
+    uint64_t earliestDeadline() const
+    {
+        if (!boundedCount)
+            return 0;
+        uint64_t earliest = 0;
+        for (uint32_t word = 0; word < kSyncpts / 32; ++word) {
+            for (uint32_t bits = active[word]; bits; bits &= bits - 1) {
+                const uint32_t id = word * 32 + static_cast<uint32_t>(__builtin_ctz(bits));
+                for (auto *fence = head[id]; fence; fence = fence->next)
+                    if (fence->deadline && (!earliest || fence->deadline < earliest))
+                        earliest = fence->deadline;
+            }
+        }
+        return earliest;
+    }
+
     // Whether a fence is queued on syncpoint `id`.
     bool names(uint32_t id) const
     {
@@ -228,6 +264,17 @@ public:
     {
         for (auto *fence = head[id]; fence; fence = fence->next)
             visit(fence);
+    }
+
+    template <class Visit> void forEachActive(Visit visit) const
+    {
+        for (uint32_t word = 0; word < kSyncpts / 32; ++word) {
+            for (uint32_t bits = active[word]; bits; bits &= bits - 1) {
+                const uint32_t id = word * 32 + static_cast<uint32_t>(__builtin_ctz(bits));
+                for (auto *fence = head[id]; fence; fence = fence->next)
+                    visit(fence);
+            }
+        }
     }
 
 private:

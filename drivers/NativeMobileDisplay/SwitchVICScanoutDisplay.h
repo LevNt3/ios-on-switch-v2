@@ -18,6 +18,7 @@ struct VicScanoutJob {
     SwitchVICPlaceReads also;  // retained backings
     int target;
     bool tiled;
+    uint32_t flipGeneration;
     uint64_t stride;
     switch_gpu_backing *targets[kScanBuffers];  // the scan surfaces as backings VIC maps
 };
@@ -43,15 +44,14 @@ static void scanoutRoutesRegister()
 {
     static const char *const names[kScanoutRoutes] = {"switch_scanout_vic", "switch_scanout_cpu",
                                                       "switch_scanout_unshown", "switch_scanout_vic_up"};
-    for (unsigned i = 0; i < kScanoutRoutes; ++i) {
-        if (scanoutRouteOids[i].oid_name)
-            continue;
-        switch_sysctl_oid(&scanoutRouteOids[i], &sysctl__kern_children, names[i],
-                          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, scanoutRouteSysctl, "I",
-                          "scanout frames since boot: copied by VIC, copied by the CPU, not shown; VIC up now");
-        scanoutRouteOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&scanoutRouteOids[i]);
-    }
+    switch_sysctl_register_batch(scanoutRouteOids, names, static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED),
+                                 scanoutRouteSysctl, "I",
+                                 "scanout frames since boot: copied by VIC, copied by the CPU, not shown; VIC up now");
+}
+
+static void scanoutRoutesUnregister()
+{
+    switch_sysctl_unregister_batch(scanoutRouteOids);
 }
 
 static void noteScanoutRoute(unsigned route)
@@ -60,6 +60,9 @@ static void noteScanoutRoute(unsigned route)
 }
 #else
 static void scanoutRoutesRegister()
+{}
+
+static void scanoutRoutesUnregister()
 {}
 
 static void noteScanoutRoute(unsigned)
@@ -124,7 +127,8 @@ bool offerVicCopy(const OriginalLegacySwapRequest *request, OSObject *surface, u
                   uint32_t width, uint32_t height, int blockLog2, uint64_t kickAt)
 {
     const TegraVICTraits *traits = vicRouteUp() ? tegra_vic_traits() : nullptr;
-    if (!traits || copyStopping || vicCopyQueued || width != kNativeBlockWidth || height != kNativeBlockHeight)
+    if (!traits || copyStopping || __atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE) || vicCopyQueued ||
+        width != kNativeBlockWidth || height != kNativeBlockHeight)
         return false;
     const bool tiled = blockLog2 >= 0;
     if (tiled && blockLog2 != int(kScanBlockLog2))
@@ -177,7 +181,7 @@ bool offerVicCopy(const OriginalLegacySwapRequest *request, OSObject *surface, u
         gpuRetired = true;
         native_legacy_early_retires = native_legacy_early_retires + 1;
     }
-    armCompletionFlip(target);
+    job.flipGeneration = armCompletionFlip(target) ? completionFlip.generation() : 0u;
     vicCopyQueued = true;
     copySource->interruptOccurred(nullptr, nullptr, 0);
     return true;
@@ -238,7 +242,7 @@ bool vicCopyWork()
     if (!__atomic_exchange_n(&vicCopyQueued, false, __ATOMIC_ACQ_REL))
         return false;
     auto &job = *vicJob;
-    int error = __atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE)
+    int error = (__atomic_load_n(&copyStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&copySuspending, __ATOMIC_ACQUIRE))
                     ? kIOReturnAborted
                     : switch_native_scanout_pitch_wait(job.surface, &job.source);
     if (!error && !vicSourceIsDescriptor(job)) {
@@ -257,12 +261,17 @@ bool vicCopyWork()
         error = switch_vic_scanout_place(&job.source, &image, job.targets[job.target], &job.layout, &operation,
                                          job.also, &job.output);
     }
-    if (!error)
-        error = switch_host1x_token_fence(&job.output.view.producer, 1, native_legacy_gpu_complete, this);
+    if (!error) {
+        const switch_gpu_backing_token producer = job.output.view.producer;
+        const uint32_t flipGen = job.flipGeneration;
+        // Arm the syncpoint filter waiter before fencing so an instant completion cannot fire first or release vicJob.
+        armCompletionFlipWaiter(producer, flipGen);
+        error = switch_host1x_token_fence(&producer, 1, native_legacy_gpu_complete, this);
+        if (error)
+            cancelCompletionFlipWaiter(flipGen);
+    }
     if (error)
         native_legacy_gpu_complete(this, error);
-    else
-        armCompletionFlipWaiter(job.output.view.producer);
     return true;
 }
 
@@ -374,11 +383,14 @@ void stopVicCopy()
         gpuRequest = nullptr;
         vicScanout = transferred = false;
     }
-    if (vicScanout || !vicJob)
+    if (vicScanout || !vicJob) {
+        scanoutRoutesUnregister();
         return;
+    }
     for (auto *target : vicJob->targets)
         if (target)
             switch_gpu_backing_release(target);
     IODelete(vicJob, VicScanoutJob, 1);
     vicJob = nullptr;
+    scanoutRoutesUnregister();
 }

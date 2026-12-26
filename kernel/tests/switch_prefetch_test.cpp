@@ -466,6 +466,31 @@ TEST(SwitchPrefetchPace, EnforcesInflightAndLeadBoundsAndFirstReclaimClamp)
     EXPECT_EQ(switch_pace_inflight_bytes(&drain), 0u);
 }
 
+TEST(SwitchPrefetchPace, BootHeadroomCapsLeadAndEnforcesLiveFreeFloor)
+{
+    constexpr uint64_t kMaxLeadPages = SWITCH_PREFETCH_MAX_LEAD_BYTES / 16384u;
+    constexpr uint64_t kFloor = 12000u;
+
+    EXPECT_EQ(switch_pace_boot_headroom_pages(100000u, 180000u, kFloor, kMaxLeadPages), kMaxLeadPages);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(100000u, kFloor + 500u, kFloor, kMaxLeadPages), 500u);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(300u, 180000u, kFloor, kMaxLeadPages), 300u);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(100000u, kFloor, kFloor, kMaxLeadPages), 0u);
+    EXPECT_EQ(switch_pace_boot_headroom_pages(0u, 180000u, kFloor, kMaxLeadPages), 0u);
+
+    struct switch_prefetch_pace p = {};
+    switch_pace_init(&p, 100000u, kMaxLeadPages, SWITCH_PREFETCH_INFLIGHT_LIMIT);
+    EXPECT_TRUE(switch_pace_can_issue_live(&p, kFloor + 1u, kFloor, 1000u));
+    EXPECT_FALSE(switch_pace_can_issue_live(&p, kFloor, kFloor, 1000u));
+    EXPECT_FALSE(switch_pace_can_issue_live(&p, kFloor + 5000u, kFloor, 0u));
+    switch_pace_committed(&p, kMaxLeadPages);
+    EXPECT_FALSE(switch_pace_can_issue_live(&p, kFloor + 5000u, kFloor, 1000u));
+
+    const std::string vm = SourceText("../switch/vm/prefetch_vm.c");
+    EXPECT_THAT(bodyOf(vm, "switch_vm_prefetch_begin("), HasSubstr("switch_pace_boot_headroom_pages("));
+    EXPECT_THAT(bodyOf(vm, "switch_vm_prefetch_can_issue_now("), HasSubstr("switch_pace_can_issue_live("));
+    EXPECT_THAT(bodyOf(vm, "switch_vm_prefetch_wait_can_issue("), HasSubstr("switch_vm_prefetch_can_issue_now()"));
+}
+
 // A run waits until this boot is within SWITCH_PREFETCH_LOOKAHEAD_S of its recorded first use; unknown and early runs go
 // at once.
 TEST(SwitchPrefetchPace, RunsWaitUntilTheirRecordedUseIsNear)
@@ -476,6 +501,90 @@ TEST(SwitchPrefetchPace, RunsWaitUntilTheirRecordedUseIsNear)
     EXPECT_EQ(switch_pace_run_due_s(17, 15), 1u);
     EXPECT_EQ(switch_pace_run_due_s(60, 15), 44u);
     EXPECT_EQ(switch_pace_run_due_s(255, 15), 239u);
+}
+
+TEST(SwitchPrefetchPace, SaveDelayWaitsForMinimumAndQuietWindowOrCeiling)
+{
+    EXPECT_FALSE(switch_pace_save_ready(0u, 15u, 45u, 2u, 2u));
+    EXPECT_FALSE(switch_pace_save_ready(14u, 15u, 45u, 5u, 2u));
+    EXPECT_FALSE(switch_pace_save_ready(15u, 15u, 45u, 0u, 2u));
+    EXPECT_FALSE(switch_pace_save_ready(17u, 15u, 45u, 1u, 2u));
+    EXPECT_TRUE(switch_pace_save_ready(19u, 15u, 45u, 2u, 2u));
+    EXPECT_TRUE(switch_pace_save_ready(45u, 15u, 45u, 0u, 2u));
+}
+
+TEST(SwitchPrefetchPace, WarmConvergedBootSkipsRedundantSave)
+{
+    constexpr uint64_t kMiB = 1ULL << 20;
+    const struct switch_prefetch_coverage warm = {
+        .list_loaded = true,
+        .replay_stopped_by_pressure = false,
+        .list_bytes = 2000u * kMiB,
+        .skipped_bytes = 40u * kMiB,  // 2% skipped
+        .replayed_bytes = 1800u * kMiB,
+        .used_bytes = 1500u * kMiB,     // 83% of replayed used
+        .reclaimed_bytes = 20u * kMiB,  // 1.1% reclaimed unused
+        .logged_bytes = 1600u * kMiB,   // 100 MiB demand miss = 6.25%
+        .appended = 120000u,
+        .log_capacity = 262144u,
+    };
+    EXPECT_FALSE(switch_prefetch_should_save(&warm));
+
+    // Boundary: exact 10% skipped, 10% reclaimed, 50% used, 10% miss still skips.
+    struct switch_prefetch_coverage edge = {
+        .list_loaded = true,
+        .replay_stopped_by_pressure = false,
+        .list_bytes = 1000u * kMiB,
+        .skipped_bytes = 100u * kMiB,
+        .replayed_bytes = 1000u * kMiB,
+        .used_bytes = 500u * kMiB,
+        .reclaimed_bytes = 100u * kMiB,
+        .logged_bytes = 550u * kMiB,
+        .appended = 262144u,
+        .log_capacity = 262144u,
+    };
+    EXPECT_FALSE(switch_prefetch_should_save(&edge));
+
+    // Cold boot (no saved list) or deploy invalidation always saves.
+    auto cold = warm;
+    cold.list_loaded = false;
+    EXPECT_TRUE(switch_prefetch_should_save(&cold));
+
+    // Memory pressure during replay always saves so the oversized list gets trimmed.
+    auto pressure = warm;
+    pressure.replay_stopped_by_pressure = true;
+    EXPECT_TRUE(switch_prefetch_should_save(&pressure));
+
+    // Zero replayed bytes always saves.
+    auto none = warm;
+    none.replayed_bytes = 0u;
+    EXPECT_TRUE(switch_prefetch_should_save(&none));
+
+    // >10% demand misses triggers save.
+    auto missed = warm;
+    missed.logged_bytes = 1700u * kMiB;  // 200 MiB miss / 1700 MiB = 11.8%
+    EXPECT_TRUE(switch_prefetch_should_save(&missed));
+
+    // >10% stale skipped list bytes triggers save.
+    auto stale = warm;
+    stale.skipped_bytes = 201u * kMiB;
+    EXPECT_TRUE(switch_prefetch_should_save(&stale));
+
+    // >10% reclaimed unused bytes triggers save.
+    auto reclaimed = warm;
+    reclaimed.reclaimed_bytes = 181u * kMiB;
+    EXPECT_TRUE(switch_prefetch_should_save(&reclaimed));
+
+    // <50% of replayed bytes used (bloated list from deploy/migration boot) triggers save.
+    auto bloated = warm;
+    bloated.used_bytes = 899u * kMiB;
+    bloated.logged_bytes = 899u * kMiB;
+    EXPECT_TRUE(switch_prefetch_should_save(&bloated));
+
+    // Log overflow triggers save.
+    auto overflow = warm;
+    overflow.appended = 262145u;
+    EXPECT_TRUE(switch_prefetch_should_save(&overflow));
 }
 
 // The replay waits for each run's due time before it reads it, releasing its vnode first, and a stop ends the wait. Its
@@ -495,7 +604,7 @@ TEST(SwitchPrefetchSource, ReplayWaitsForEachRunsDueTime)
     const size_t thread = prefetch.find("static void switch_prefetch_thread(");
     const size_t passive = prefetch.find("throttle_set_thread_io_policy(IOPOL_PASSIVE);");
     EXPECT_LT(thread, passive);
-    EXPECT_LT(passive, prefetch.find("switch_prefetch_replay_runs(runs, run_count, files)"));
+    EXPECT_LT(passive, prefetch.find("switch_prefetch_replay_runs(runs, run_count, files, false)"));
     const std::string vm = SourceText("../switch/vm/prefetch_vm.c");
     const size_t until = vm.find("bool switch_vm_prefetch_wait_until(uint64_t deadline_abs)");
     ASSERT_NE(until, std::string::npos);
@@ -817,6 +926,7 @@ TEST(SwitchPrefetchSource, ShutdownCannotHangSilentlyOnTheReplay)
     ASSERT_FALSE(begin.empty());
     const size_t wait = begin.find("switch_prefetch_shutdown();");
     ASSERT_NE(wait, std::string::npos);
+    EXPECT_LT(begin.find("switch_idle_set_c7_paused(true);"), begin.find("switch_power_trail_watch(WATCHDOG_S"));
     EXPECT_LT(begin.find("switch_power_trail_watch(WATCHDOG_S"), wait);
     EXPECT_LT(begin.find("switch_shutdown_arm_deadline();"), wait);
     EXPECT_LT(begin.find("switch_gpu_pack_shutdown_request();"), wait);
@@ -990,6 +1100,19 @@ TEST(SwitchPrefetchSource, RootAndDataVolumesWiredAcrossBothXnuTrees)
             EXPECT_LT(policyPos, mountHookPos) << tree;
             EXPECT_LT(mountHookPos, launchdPos) << tree;
         }
+        // The steps that read Data before launchd run ahead of the replay, not queued behind its bulk reads.
+        for (const char *step : {"native_switch_raw_overlay(p, (user_addr_t)scratch_addr);",
+                                 "switch_bootstrap_capture();", "switch_nvram_data_mounted();"}) {
+            const size_t stepPos = init.find(step);
+            ASSERT_NE(stepPos, std::string::npos) << tree << " " << step;
+            EXPECT_LT(stepPos, mountHookPos) << tree << " " << step;
+        }
+        for (const char *step : {"switch_pretranslated_capture();", "switch_protection_capture();"}) {
+            const size_t stepPos = init.find(step);
+            if (stepPos != std::string::npos) {
+                EXPECT_LT(stepPos, mountHookPos) << tree << " " << step;
+            }
+        }
     }
 
     const std::string prefetch = SourceText("../switch/vm/prefetch.c");
@@ -1003,12 +1126,13 @@ TEST(SwitchPrefetchSource, RootAndDataVolumesWiredAcrossBothXnuTrees)
     EXPECT_THAT(volsMounted, HasSubstr("MNT_RDONLY"));
     EXPECT_THAT(volsMounted, HasSubstr("switch_prefetch_mount_at(SWITCH_PREFETCH_VOL_ROOT) != NULL"));
 
-    const std::string expKey = bodyOf(prefetch, "switch_prefetch_expected_key(");
+    const std::string load = SourceText("../switch/vm/prefetch_load.c");
+    const std::string expKey = bodyOf(load, "switch_prefetch_expected_key(");
     EXPECT_THAT(expKey, HasSubstr("SWITCH_OS_VOLUME_UUID"));
     EXPECT_THAT(expKey, HasSubstr("key->root_uuid"));
     EXPECT_THAT(expKey, HasSubstr("key->data_uuid"));
-    EXPECT_THAT(bodyOf(prefetch, "switch_prefetch_mount_uuid("), HasSubstr("VFSATTR_WANTED(&vfa, f_uuid)"));
-    EXPECT_THAT(bodyOf(prefetch, "switch_prefetch_mount_uuid("), HasSubstr("switch_prefetch_busy_mount(mp, fsid)"));
+    EXPECT_THAT(bodyOf(load, "switch_prefetch_mount_uuid("), HasSubstr("VFSATTR_WANTED(&vfa, f_uuid)"));
+    EXPECT_THAT(bodyOf(load, "switch_prefetch_mount_uuid("), HasSubstr("switch_prefetch_busy_mount(mp, fsid)"));
 
     const std::string replay = bodyOf(prefetch, "switch_prefetch_replay_runs(");
     EXPECT_THAT(replay, Not(HasSubstr("SWITCH_PREFETCH_CRYPTEX_COUNT")));
@@ -1102,4 +1226,253 @@ TEST(SwitchPrefetchSource, TheReplayThreadIsForgottenOnlyAfterItsReadsDrain)
     EXPECT_LT(drain, forget);
     const std::string end = bodyOf(SourceText("../switch/vm/prefetch_vm.c"), "switch_vm_prefetch_end_replay(void)");
     EXPECT_THAT(end, Not(HasSubstr("g_replay_thread")));
+}
+
+// The user list: what user-facing threads read in the ten minutes after Boot Complete, replayed into the resident set.
+TEST(SwitchPrefetchUser, AQuietBootKeepsTheListAndAStaleListIsReplaced)
+{
+    const uint64_t mib = 1ull << 20;
+    switch_prefetch_user_coverage c = {};
+    EXPECT_FALSE(switch_prefetch_user_should_save(&c)) << "nothing recorded";
+    c.logged_bytes = 3 * mib;
+    EXPECT_TRUE(switch_prefetch_user_should_save(&c)) << "no list yet";
+
+    c.list_loaded = true;
+    c.list_bytes = 100 * mib;
+    c.replayed_bytes = 60 * mib;
+    c.used_bytes = 50 * mib;
+    c.logged_bytes = 49 * mib;
+    EXPECT_FALSE(switch_prefetch_user_should_save(&c)) << "a lighter window keeps the list";
+    c.logged_bytes = 50 * mib;
+    EXPECT_TRUE(switch_prefetch_user_should_save(&c));
+
+    // The device sat on the lock screen: nothing used, next to nothing recorded.
+    c.used_bytes = 0;
+    c.logged_bytes = 2 * mib;
+    EXPECT_FALSE(switch_prefetch_user_should_save(&c));
+    // The user did other things than the list holds: little of it used, a real record beside it.
+    c.used_bytes = 10 * mib;
+    c.logged_bytes = 13 * mib;
+    EXPECT_TRUE(switch_prefetch_user_should_save(&c));
+    c.used_bytes = 15 * mib;
+    EXPECT_FALSE(switch_prefetch_user_should_save(&c)) << "a quarter of the replay used: the list still fits";
+    // Nothing replayed (pressure, or every page already resident) says nothing about the list.
+    c.replayed_bytes = 0;
+    c.used_bytes = 0;
+    EXPECT_FALSE(switch_prefetch_user_should_save(&c));
+}
+
+TEST(SwitchPrefetchUser, ListCoversHalfTheResidentSetsCap)
+{
+    const uint64_t memory = 4ull << 30;
+    EXPECT_EQ(switch_prefetch_user_cap_pages(memory) * SWITCH_PREFETCH_LIST_PAGE, 128ull << 20);
+    // 128 MiB in runs of at most 128 list pages: a full list is a few hundred runs to a few thousand, 40 bytes each.
+    EXPECT_EQ(switch_prefetch_user_cap_pages(memory) / SWITCH_PREFETCH_MAX_RUN_PAGES, 256u);
+}
+
+TEST(SwitchPrefetchUser, RearmLetsAStopLandAgain)
+{
+    // <switch/prefetch_vm.h>'s stop reasons.
+    constexpr uint32_t SWITCH_PREFETCH_STOP_NONE = 0;
+    constexpr uint32_t SWITCH_PREFETCH_STOP_PRESSURE = 1;
+    constexpr uint32_t SWITCH_PREFETCH_STOP_SHUTDOWN = 2;
+    constexpr uint32_t SWITCH_PREFETCH_STOP_BOOT_COMPLETE = 3;
+    switch_prefetch_pace p = {};
+    uint32_t first = 0;
+    switch_pace_init(&p, 100, 100, 1u << 20);
+    switch_pace_stop_boot(&p, SWITCH_PREFETCH_STOP_BOOT_COMPLETE, &first);
+    EXPECT_FALSE(switch_pace_can_issue(&p));
+    switch_pace_rearm_replay(&p);
+    EXPECT_EQ(switch_pace_replay_stop_reason(&p), SWITCH_PREFETCH_STOP_NONE);
+    EXPECT_EQ(switch_pace_boot_stop_reason(&p), SWITCH_PREFETCH_STOP_BOOT_COMPLETE);
+    switch_pace_init(&p, 100, 100, 1u << 20);
+    EXPECT_TRUE(switch_pace_can_issue(&p));
+    switch_pace_stop_replay(&p, SWITCH_PREFETCH_STOP_PRESSURE, &first);
+    EXPECT_EQ(first, SWITCH_PREFETCH_STOP_PRESSURE);
+    EXPECT_FALSE(switch_pace_can_issue(&p));
+    switch_pace_rearm_replay(&p);
+    switch_pace_stop_boot(&p, SWITCH_PREFETCH_STOP_SHUTDOWN, &first);
+    EXPECT_EQ(switch_pace_replay_stop_reason(&p), SWITCH_PREFETCH_STOP_SHUTDOWN);
+    EXPECT_EQ(first, SWITCH_PREFETCH_STOP_BOOT_COMPLETE) << "the boot's own stop stays the first";
+}
+
+// The boot's replay leaves prefetched pages behind, and the scan can reclaim one at any moment. That clamps a boot
+// replay's lead bound to its lead; a user replay's pages are not used for minutes, so the same clamp would end it after
+// its first megabytes or leave it waiting for a first use with the boot list's save behind it.
+TEST(SwitchPrefetchUser, AReclaimNeitherEndsNorParksTheUserReplay)
+{
+    switch_prefetch_pace boot = {};
+    switch_pace_init(&boot, 1000, 1000, 1u << 20);
+    switch_pace_committed(&boot, 10);
+    (void)switch_pace_on_reclaimed(&boot);
+    switch_pace_committed(&boot, 10);
+    EXPECT_FALSE(switch_pace_can_issue(&boot)) << "the boot replay's clamp, for contrast";
+
+    switch_prefetch_pace user = {};
+    switch_pace_init_user(&user, 1u << 20);
+    EXPECT_TRUE(switch_pace_can_issue(&user));
+    for (int round = 0; round < 64; ++round) {
+        switch_pace_committed(&user, 128);
+        (void)switch_pace_on_reclaimed(&user);
+        ASSERT_TRUE(switch_pace_can_issue(&user)) << round;
+    }
+    switch_pace_inflight_add(&user, 1u << 20);
+    EXPECT_FALSE(switch_pace_can_issue(&user)) << "what is in flight still bounds it";
+    user.waiting = 1;
+    EXPECT_TRUE(switch_pace_inflight_done(&user, 1u << 20)) << "and its completion wakes the replay";
+    EXPECT_TRUE(switch_pace_can_issue(&user));
+}
+
+// Boot Complete can arrive twice on a slow boot: the 120 s fallback (SwitchPerfGovernor.cpp), then System Boot
+// Complete itself. The second finds the user replay already running on a re-armed replay stop.
+TEST(SwitchPrefetchUser, ASecondBootCompleteLeavesTheUserReplayRunning)
+{
+    constexpr uint32_t kPressure = 1, kShutdown = 2, kBootComplete = 3;
+    switch_prefetch_pace p = {};
+    uint32_t first = 0;
+    switch_pace_init(&p, 100, 100, 1u << 20);
+    switch_pace_stop_boot(&p, kBootComplete, &first);
+    EXPECT_EQ(first, kBootComplete);
+    EXPECT_EQ(switch_pace_replay_stop_reason(&p), kBootComplete) << "the first one stops the boot's replay";
+    switch_pace_rearm_replay(&p);
+    switch_pace_init_user(&p, 1u << 20);
+    ASSERT_TRUE(switch_pace_can_issue(&p));
+
+    switch_pace_stop_boot(&p, kBootComplete, &first);
+    EXPECT_EQ(first, kBootComplete);
+    EXPECT_TRUE(switch_pace_can_issue(&p)) << "the late hint must not cut the user replay short";
+    EXPECT_EQ(switch_pace_replay_stop_reason(&p), 0u);
+
+    switch_pace_stop_boot(&p, kShutdown, &first);
+    EXPECT_EQ(first, kBootComplete) << "the boot's own stop stays the first";
+    EXPECT_FALSE(switch_pace_can_issue(&p)) << "shutdown still stops it";
+    EXPECT_EQ(switch_pace_replay_stop_reason(&p), kShutdown);
+
+    // A boot that shuts down before Boot Complete, then a pressure stop, as before.
+    switch_prefetch_pace q = {};
+    switch_pace_init(&q, 100, 100, 1u << 20);
+    switch_pace_stop_replay(&q, kPressure, &first);
+    switch_pace_stop_boot(&q, kShutdown, &first);
+    EXPECT_EQ(first, kShutdown);
+    EXPECT_EQ(switch_pace_replay_stop_reason(&q), kPressure);
+    EXPECT_EQ(switch_pace_boot_stop_reason(&q), kShutdown);
+}
+
+TEST(SwitchPrefetchSource, TheUserWindowStartsBeforeTheBootSaveAndEndsOnShutdown)
+{
+    const std::string prefetch = SourceText("../switch/vm/prefetch.c");
+    const std::string threadBody = bodyOf(prefetch, "switch_prefetch_thread(");
+    const size_t stop = threadBody.find("switch_cluster_record_stop()");
+    const size_t counts = threadBody.find("switch_vm_prefetch_counts(");
+    const size_t begin = threadBody.find("switch_prefetch_user_begin(&key, &user);");
+    const size_t save = threadBody.find("switch_prefetch_save_next(");
+    const size_t finish = threadBody.find("switch_prefetch_user_finish(&key, &user);");
+    const size_t done = threadBody.find("g_prefetch.thread_done, 1u, __ATOMIC_SEQ_CST");
+    for (const size_t at : {stop, counts, begin, save, finish, done}) {
+        ASSERT_NE(at, std::string::npos);
+    }
+    EXPECT_LT(stop, counts);
+    EXPECT_LT(counts, begin) << "the user replay restarts the pace's counts";
+    EXPECT_LT(begin, save) << "the save waits up to a minute; the first unlock falls in it";
+    EXPECT_LT(save, finish);
+    EXPECT_LT(finish, done) << "shutdown waits for this thread";
+    EXPECT_THAT(threadBody.substr(stop, begin - stop), HasSubstr("if (boot_complete) {"));
+
+    const std::string user = SourceText("../switch/vm/prefetch_user.c");
+    const std::string userBegin = bodyOf(user, "void switch_prefetch_user_begin(");
+    const size_t only = userBegin.find("switch_cluster_record_set_user_only(true);");
+    const size_t start = userBegin.find("switch_cluster_record_start(user->log, SWITCH_PREFETCH_USER_LOG_ENTRIES);");
+    const size_t marks = userBegin.find("switch_vm_resident_set_replay_marks(true);");
+    const size_t replay = userBegin.find("switch_prefetch_replay_runs(runs, run_count, user->files, true)");
+    const size_t unmarks = userBegin.find("switch_vm_resident_set_replay_marks(false);");
+    for (const size_t at : {only, start, marks, replay, unmarks}) {
+        ASSERT_NE(at, std::string::npos);
+    }
+    EXPECT_LT(only, start);
+    EXPECT_LT(start, marks);
+    EXPECT_LT(marks, replay);
+    EXPECT_LT(replay, unmarks);
+    EXPECT_THAT(prefetch, Not(HasSubstr("switch_vm_resident_set_replay_marks"))) << "the boot list is not kept";
+
+    const std::string userFinish = bodyOf(user, "void switch_prefetch_user_finish(");
+    const size_t wait = userFinish.find("switch_vm_prefetch_wait_window(SWITCH_PREFETCH_USER_WINDOW_S)");
+    const size_t recordStop = userFinish.find("switch_cluster_record_stop()");
+    const size_t gate = userFinish.find("if (whole_window) {");
+    const size_t write = userFinish.find("switch_prefetch_save_next(");
+    for (const size_t at : {wait, recordStop, gate, write}) {
+        ASSERT_NE(at, std::string::npos);
+    }
+    EXPECT_LT(wait, recordStop);
+    EXPECT_LT(recordStop, gate);
+    EXPECT_LT(gate, write) << "a window cut short by shutdown saves nothing";
+    EXPECT_THAT(userFinish, HasSubstr("switch_prefetch_user_should_save(&coverage)"));
+
+    const std::string vm = SourceText("../switch/vm/prefetch_vm.c");
+    const std::string window = bodyOf(vm, "bool switch_vm_prefetch_wait_window(uint32_t seconds)");
+    ASSERT_FALSE(window.empty());
+    EXPECT_THAT(window, HasSubstr("assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, deadline)"));
+    EXPECT_THAT(window, HasSubstr("g_shutdown_requested"));
+    EXPECT_THAT(window, Not(HasSubstr("__atomic_store_n(&g_pace.waiting")));
+    size_t deadlines = 0;
+    for (size_t at = window.find("clock_interval_to_deadline("); at != std::string::npos;
+         at = window.find("clock_interval_to_deadline(", at + 1)) {
+        ++deadlines;
+    }
+    EXPECT_EQ(deadlines, 1u) << "one deadline for the whole window, no periodic wake";
+
+    const std::string beginUser = bodyOf(vm, "bool switch_vm_prefetch_begin_user(");
+    // A shutdown's stop either finds replay_stop clear or is seen by the read after the fence: without the fence the
+    // store could still sit in this core's store buffer when the read runs, and both sides would miss each other.
+    const size_t rearm = beginUser.find("switch_pace_rearm_replay(&g_pace);");
+    const size_t fence = beginUser.find("__atomic_thread_fence(__ATOMIC_SEQ_CST);");
+    const size_t asked = beginUser.find("__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE)");
+    ASSERT_NE(rearm, std::string::npos);
+    ASSERT_NE(fence, std::string::npos);
+    ASSERT_NE(asked, std::string::npos);
+    EXPECT_LT(rearm, fence);
+    EXPECT_LT(fence, asked);
+
+    EXPECT_THAT(beginUser, HasSubstr("switch_pace_init_user(&g_pace, SWITCH_PREFETCH_INFLIGHT_LIMIT);"));
+    EXPECT_THAT(beginUser, Not(HasSubstr("switch_pace_init(&g_pace")));
+    // It reads only while the resident set would keep what it reads.
+    const std::string replayBody = bodyOf(prefetch, "switch_prefetch_replay_runs(");
+    const size_t room = replayBody.find("if (user && !switch_vm_resident_has_room()) {\n            break;");
+    const size_t pagein = replayBody.find("vnode_pagein(vp, NULL, 0, in.offset,");
+    ASSERT_NE(room, std::string::npos);
+    ASSERT_NE(pagein, std::string::npos);
+    EXPECT_LT(room, pagein);
+}
+
+TEST(SwitchPrefetchSource, BothXnuTreesFilterTheUserWindowsRecord)
+{
+    for (const char *tree : {"xnu-10063.141.1", "xnu-12377.121.6"}) {
+        const std::string cluster = SourceText(std::string("../") + tree + "/bsd/vfs/vfs_cluster.c");
+        const std::string record = bodyOf(cluster, "\nswitch_cluster_record(vnode_t vp, int index,");
+        ASSERT_FALSE(record.empty()) << tree;
+        const size_t filter = record.find(
+            "if (os_atomic_load(&switch_record_user_only, relaxed) != 0 && !switch_vm_resident_records()) {");
+        const size_t enter = record.find("switch_quiesce_enter(&switch_record_gate");
+        ASSERT_NE(filter, std::string::npos) << tree;
+        ASSERT_NE(enter, std::string::npos) << tree;
+        EXPECT_LT(filter, enter) << tree;
+    }
+}
+
+TEST(SwitchPrefetchSource, ConvergedSaveGateRunsBeforePostBootSaveAndWaitStopDoesNotPublishWaiting)
+{
+    const std::string prefetch = SourceText("../switch/vm/prefetch.c");
+    const std::string threadBody = bodyOf(prefetch, "switch_prefetch_thread(");
+    const size_t counts = threadBody.find("switch_vm_prefetch_counts(");
+    const size_t gate = threadBody.find("switch_prefetch_should_save(&coverage)");
+    const size_t save = threadBody.find("switch_prefetch_save_next(");
+    ASSERT_NE(counts, std::string::npos);
+    ASSERT_NE(gate, std::string::npos);
+    ASSERT_NE(save, std::string::npos);
+    EXPECT_LT(counts, gate);
+    EXPECT_LT(gate, save);
+
+    const std::string vm = SourceText("../switch/vm/prefetch_vm.c");
+    const std::string waitStop = bodyOf(vm, "uint32_t switch_vm_prefetch_wait_stop(void)");
+    ASSERT_FALSE(waitStop.empty());
+    EXPECT_THAT(waitStop, Not(HasSubstr("__atomic_store_n(&g_pace.waiting")));
 }

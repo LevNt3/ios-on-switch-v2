@@ -226,6 +226,31 @@ static void testTic()
     CHECK(t.maxLevel == 0 && t.maxView == 0, "single-level view %u %u", t.maxLevel, t.maxView);
 }
 
+// A level's view made from the chain's own header is the view laid out from the chain
+static void testLevelView()
+{
+    struct Shape {
+        uint32_t w, h, levels, bpp;
+    };
+
+    for (const Shape &shape :
+         {Shape{776, 24, 10, 4}, Shape{96, 64, 4, 4}, Shape{1920, 1080, 7, 8}, Shape{1, 1, 1, 4}}) {
+        fx::MipChain c;
+        CHECK(fx::mipChainLayout(shape.w, shape.h, shape.levels, shape.bpp, c), "layout %ux%u", shape.w, shape.h);
+        for (const bool srgb : {false, true}) {
+            uint32_t whole[8];
+            fx::mipChainTic(c, 0x12345678000ull, 0x54e24908, srgb, 0, shape.levels, whole);
+            for (uint32_t level = 0; level < shape.levels; level++) {
+                uint32_t laid[8], made[8];
+                fx::mipChainTic(c, 0x12345678000ull, 0x2491d08b, false, level, 1, laid);
+                fx::mipChainLevelView(c, whole, 0x2491d08b, level, made);
+                CHECK(!memcmp(laid, made, sizeof laid), "level %u of %ux%u (%u levels, srgb %d)", level, shape.w,
+                      shape.h, shape.levels, srgb);
+            }
+        }
+    }
+}
+
 // ---- 3. generation through the 2D engine model ----
 struct Run {
     std::vector<uint8_t> pitch, chain;
@@ -408,19 +433,17 @@ static uint32_t sweepBad(fx::Sampling sampling, bool measured)
 
 static void testTeeth()
 {
-    // (a) the per-level 2D wait dropped: the next level reads what the last wrote before it is done
+    // (a) mip chain generation uses L1 texture cache invalidation without per-mip 2D WAIT_FOR_IDLE stalls
     {
         Run run;
         prepare(run, 180, 180, 8, 7);
         size_t n = emit(run, 8);
-        for (size_t i = 0; i < n; i++)
-            if (run.push[i] == (4u << 29 | 0u << 16 | 3u << 13 | (0x0110 >> 2)))
-                run.push[i] = 4u << 29 | 3u << 13 | (0x0100 >> 2);
         twodsim::Sim sim;
         sim.map(run.l0.va, run.pitch);
         sim.map(run.chainVa, run.chain);
-        CHECK(!sim.run(run.push.data(), n) && sim.error().find("hazard") != std::string::npos,
-              "teeth (a): a stream without the per-level wait passed");
+        CHECK(sim.run(run.push.data(), n) && sim.waits2d == 0 && sim.texInvalidates2d == 8 && sim.waits3d == 2,
+              "teeth (a): expected 0 per-mip 2D waits, 8 2D tex invalidates, 2 engine-switch 3D waits (got %u/%u/%u)",
+              sim.waits2d, sim.texInvalidates2d, sim.waits3d);
     }
     // (b) the texture cache invalidate dropped
     {
@@ -558,6 +581,7 @@ int main(int argc, char **argv)
     testLayout(argv[1], 4, 80);
     testLayout(argv[2], 8, 115);
     testTic();
+    testLevelView();
     testGenerate();
     testTeeth();
     testCopy();

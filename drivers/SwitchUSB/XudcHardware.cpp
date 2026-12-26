@@ -3,8 +3,10 @@
 #include "XudcHardware.h"
 #include "XudcSettle.h"
 #include "UsbDmaCache.h"
+#include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "XusbPadctl.h"
 #include "XusbUtmiPad.h"
@@ -227,6 +229,23 @@ bool Hardware::map()
     return (car != nullptr) && (fusePage != nullptr) && (mc != nullptr) && (padctl != nullptr) && (xudc != nullptr);
 }
 
+void Hardware::release()
+{
+    for (uint32_t dci = 0; dci < kMaxDci; ++dci) {
+        rings[dci].own.release();
+        if (rings[dci].written) {
+            IODelete(rings[dci].written, Written, kDataRingTrbs);
+            rings[dci].written = nullptr;
+        }
+        rings[dci].trb = nullptr;
+        rings[dci].pa = 0;
+        rings[dci].enqueue = 0;
+        rings[dci].cycle = 1;
+    }
+    control.release();
+    events.release();
+}
+
 // A partition already on (the boot chain's, the host's) is left as it is but for its clock, which SC7 takes with the
 // CAR. Otherwise its clock goes on only once the partition is (switch_pmc_power_up).
 bool Hardware::powerUp(unsigned partition, unsigned id, const switch_pmc_mc_client *client)
@@ -253,6 +272,9 @@ bool Hardware::powerOn(char *why, size_t whySize)
         snprintf(why, whySize, "no DMA memory below 4 GiB");
         return false;
     }
+    bzero(control.va, kControlBytes);
+    bzero(events.va, kEventBytes);
+    switch_dma_publish();
     // EP0's ring in the control area; data endpoints get their own at their first initEndpoint.
     rings[0].trb = reinterpret_cast<volatile uint32_t *>(control.va + kRingOffset);
     rings[0].pa = control.pa + kRingOffset;
@@ -272,14 +294,11 @@ bool Hardware::powerOn(char *why, size_t whySize)
 
     // Clock sources, the port assignment and pad, then partitions XUSBB and XUSBA (each partition's clock after it).
     // Device core 102 MHz from PLLP, FS logic from FO 48 MHz, SS 120 MHz from HSIC 480.
-    switch_mmio_write32(car, PLLU_OUTA, switch_mmio_read32(car, PLLU_OUTA) | 1);
+    switch_car_rmw(PLLU_OUTA, 0, 1);
     IODelay(2);
-    switch_mmio_write32(car, CLK_SOURCE_XUSB_CORE_DEV,
-                        (switch_mmio_read32(car, CLK_SOURCE_XUSB_CORE_DEV) & 0x1fffff00u) | 1u << 29 | 6);
-    switch_mmio_write32(car, CLK_SOURCE_XUSB_FS,
-                        (switch_mmio_read32(car, CLK_SOURCE_XUSB_FS) & 0x1fffff00u) | 2u << 29);
-    switch_mmio_write32(car, CLK_SOURCE_XUSB_SS,
-                        (switch_mmio_read32(car, CLK_SOURCE_XUSB_SS) & 0x1fffff00u) | 3u << 29 | 6);
+    switch_car_rmw(CLK_SOURCE_XUSB_CORE_DEV, ~0x1fffff00u, 1u << 29 | 6);
+    switch_car_rmw(CLK_SOURCE_XUSB_FS, ~0x1fffff00u, 2u << 29);
+    switch_car_rmw(CLK_SOURCE_XUSB_SS, ~0x1fffff00u, 3u << 29 | 6);
     // OTG pad 0 and the bias pad to XUSB while the controller is still in reset: "the XUSB and USB2 controllers should be
     // under reset when updating the port assignments" (Tegra X1 TRM 22.8.4 step 5, p.1350).
     switch_padctl_modify(padctl, USB2_PAD_MUX, 3u << 18 | 3u, 1u << 18 | 1u);
@@ -379,13 +398,15 @@ void Hardware::setVbus(bool present)
 void Hardware::disconnect()
 {
     xw(CTRL, xr(CTRL) & ~(CTRL_ENABLE | CTRL_RUN));
+    (void)xr(CTRL);  // flush posted BAR write so DMA stops before any buffer is released
     switch_padctl_modify(padctl, USB2_VBUS_ID, VBUS_ID_VBUS_ON, 0);
     switch_usb_padctl_fake_port_down(padctl);
 }
 
 bool Hardware::nextEvent(Event &event)
 {
-    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va) + static_cast<size_t>(eventIndex) * 4;
+    const size_t offset = static_cast<size_t>(eventIndex) * 16;
+    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va + offset);
     const uint32_t d3 = e[3];
     if ((d3 & TRB_CYCLE) != eventCycle)
         return false;
@@ -403,25 +424,21 @@ bool Hardware::nextEvent(Event &event)
 
 bool Hardware::eventPending() const
 {
-    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va) + static_cast<size_t>(eventIndex) * 4;
+    const size_t offset = static_cast<size_t>(eventIndex) * 16;
+    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va + offset);
     return (e[3] & TRB_CYCLE) == eventCycle;
 }
 
 bool Hardware::nextTransferEventReady(uint32_t blockedDcis) const
 {
-    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va) + static_cast<size_t>(eventIndex) * 4;
+    const size_t offset = static_cast<size_t>(eventIndex) * 16;
+    volatile uint32_t *e = reinterpret_cast<volatile uint32_t *>(events.va + offset);
     const uint32_t d3 = e[3];
     if ((d3 & TRB_CYCLE) != eventCycle)
         return true;
     const uint32_t type = (d3 >> 10) & 0x3fu;
     const uint32_t dci = (d3 >> 16) & 0x1fu;
     return type == TRB_TRANSFER_EVENT && dci >= 2u && (blockedDcis & (1u << dci)) == 0u;
-}
-
-void Hardware::setSettleWait(SettleSleep fn, void *context)
-{
-    settleSleep = fn;
-    settleContext = context;
 }
 
 // Linux tegra_xudc_process_event_ring(): the new dequeue pointer with EHB written as 1 (W1C), which re-enables the
@@ -441,8 +458,10 @@ bool Hardware::takeInterrupt()
     const uint32_t ack = xr(ST) & (ST_IP | ST_DSE);
     if (ack == 0u)
         return false;
-    if ((ack & ST_DSE) != 0u && !systemError.seen) {
-        systemError = {true, xr(IPFS_INTR_CODE), xr(IPFS_INTR_SIGNATURE)};
+    if ((ack & ST_DSE) != 0u && !__atomic_load_n(&systemError.seen, __ATOMIC_RELAXED)) {
+        systemError.code = xr(IPFS_INTR_CODE);
+        systemError.signature = xr(IPFS_INTR_SIGNATURE);
+        __atomic_store_n(&systemError.seen, true, __ATOMIC_RELEASE);
         xw(IPFS_INTR_CODE, 0);
     }
     xw(ST, ack);
@@ -458,10 +477,11 @@ void Hardware::clearPortChange(uint32_t change)
 
 // Linux tegra_xudc_reset() for EP0: drop what is queued (dequeue = enqueue), sequence and partial-TD state cleared,
 // every endpoint unhalted, EP0 reloaded and unpaused. The device address goes back to 0 with the bus reset.
-void Hardware::resetEp0()
+void Hardware::resetEp0(DciSettle &ep0Settle)
 {
     const Ring &ring = rings[0];
     volatile uint32_t *c = context(0);
+    switch_dma_consume();
     c[2] = ((ring.pa + ring.enqueue * 16) & ~0xfu) | ring.cycle;
     c[3] = 0;
     c[5] &= 0x00ffffffu;  // rsvd, partial_td, splitxstate, seq_num
@@ -469,15 +489,18 @@ void Hardware::resetEp0()
     c[1] = (c[1] & 0x0000ffffu) | ep0Packet(portSpeed(xr(PORTSC))) << 16;
     switch_dma_publish();
     xw(CTRL, xr(CTRL) & ~(0x7fu << 24));
+    ep0Settle.reset();
+    ep0Settle.op = SettleOp::ResetEp0;
+    ep0Settle.dci = 0;
+    ep0Settle.busyMask = 1u;
     if (const uint32_t halted = xr(EP_HALT))  // Linux ep_unhalt_all
-        (void)changeState(EP_HALT, halted, 0);
-    (void)reload(0);
-    (void)toggleBit(EP_PAUSE, 0, false);
+        startChangeState(ep0Settle.wait, EP_HALT, halted, 0);
+    (void)advanceSettle(ep0Settle, true);
 }
 
 // Linux __tegra_xudc_handle_port_status(), run until no change is left (tegra_xudc_handle_port_status). Port reset and
 // connect also get Linux's tegra_xudc_port_connect() setup: USB2 LPM answered NYET, ST.RC cleared.
-PortChange Hardware::portChange()
+PortChange Hardware::portChange(DciSettle &ep0Settle)
 {
     PortChange change;
     for (unsigned pass = 0;; ++pass) {
@@ -497,14 +520,14 @@ PortChange Hardware::portChange()
         bool connectNow = false;
         if ((sc & PORTSC_PRC) && !(sc & PORTSC_PR)) {
             clearPortChange(PORTSC_PRC | PORTSC_PED);
-            resetEp0();
+            resetEp0(ep0Settle);
             change.reset = connectNow = true;
         }
         sc = xr(PORTSC);
         if (sc & PORTSC_WRC) {
             clearPortChange(PORTSC_WRC | PORTSC_PED);
             if (!(xr(PORTSC) & PORTSC_WPR)) {
-                resetEp0();
+                resetEp0(ep0Settle);
                 change.reset = connectNow = true;
             }
         }
@@ -512,10 +535,10 @@ PortChange Hardware::portChange()
         if (sc & PORTSC_CSC) {
             clearPortChange(PORTSC_CSC);
             if (sc & PORTSC_CCS) {
-                resetEp0();
+                resetEp0(ep0Settle);
                 change.connected = connectNow = true;
             } else {
-                resetEp0();
+                resetEp0(ep0Settle);
                 change.disconnected = true;
             }
         }
@@ -562,22 +585,34 @@ void Hardware::resetRing(uint32_t dci)
     switch_dma_publish();
 }
 
+bool Hardware::ensureRing(uint32_t dci)
+{
+    Ring &ring = rings[dci];
+    if (!dci || ring.trb)
+        return true;
+    if (!ring.written)
+        ring.written = IONewZero(Written, kDataRingTrbs);
+    if (!ring.written)
+        return false;
+    if (!ring.own.allocate(kDataRingTrbs * 16, true)) {
+        IODelete(ring.written, Written, kDataRingTrbs);
+        ring.written = nullptr;
+        return false;
+    }
+    ring.trb = reinterpret_cast<volatile uint32_t *>(ring.own.va);
+    ring.pa = ring.own.pa;
+    ring.trbs = kDataRingTrbs;
+    return true;
+}
+
 // hekate xusb_ep_ctx_t / Linux tegra_xudc_ep_context_setup: state running, CErr/CEC 3, dequeue = ring start with
 // DCS 1, Linux's average TRB length per type (control 8, interrupt 1024, bulk and isochronous 3072), the max burst
 // (SuperSpeed; at high speed a periodic endpoint's extra transactions per microframe); EP0 keeps the current device
 // address.
 bool Hardware::initEndpoint(uint32_t dci, uint32_t type, uint32_t maxPacket, uint32_t interval, uint32_t maxBurst)
 {
-    Ring &ring = rings[dci];
-    if (dci && !ring.trb) {
-        if (!ring.written)
-            ring.written = IONewZero(Written, kDataRingTrbs);
-        if (!ring.written || !ring.own.allocate(kDataRingTrbs * 16, true))
-            return false;
-        ring.trb = reinterpret_cast<volatile uint32_t *>(ring.own.va);
-        ring.pa = ring.own.pa;
-        ring.trbs = kDataRingTrbs;
-    }
+    if (dci && !ensureRing(dci))
+        return false;
     resetRing(dci);
     volatile uint32_t *c = context(dci);
     const uint32_t address = dci == 0 ? (xr(CTRL) >> 24) & 0x7f : 0;
@@ -601,102 +636,273 @@ bool Hardware::initEndpoint(uint32_t dci, uint32_t type, uint32_t maxPacket, uin
     return true;
 }
 
-// Endpoint state changes raise no interrupt (T210 TRM 22.9.4-5): check immediately and poll briefly for microsecond
-// completions, then release the work-loop gate via settleSleep if still pending up to kStateChangeMs.
-bool Hardware::settled(uint32_t offset, uint32_t mask, uint32_t value)
+void Hardware::beginWait(SettleWait &wait, uint32_t reg, uint32_t mask, uint32_t value, uint32_t ackReg,
+                         uint32_t ackBits)
 {
-    uint32_t seen = 0;
-    const bool done = settleRegister(
-        mask, value, kFastSettleUs, kStateChangeMs,
-        [this, offset] {
-            return xr(offset);
-        },
-        [] {
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-            return ns;
-        },
-        [this, mask](uint64_t remainingNs) {
-            if (settleSleep) {
-                settleSleep(settleContext, mask, remainingNs);
-            } else {
-                const uint32_t ms = static_cast<uint32_t>((remainingNs + 999999ULL) / 1000000ULL);
-                IOSleep(ms ? ms : 1u);
-            }
-        },
-        &seen);
-    if (done)
-        return true;
-    IOLog("SwitchUSB: DCI bits %#x: %s reads %#x, not %#x, %u ms after the change\n", mask, registerName(offset), seen,
-          value, kStateChangeMs);
-    return false;
-}
-
-// Linux ep_reload.
-bool Hardware::reload(uint32_t dci)
-{
-    xw(EP_RELOAD, 1u << dci);
-    return settled(EP_RELOAD, 1u << dci, 0);
-}
-
-// T210 TRM 22.9.4.2, Set_Configuration in the addressed state, which each endpoint added later follows too: Reload,
-// CTRL.RUN right after the first Reload, then the wait for Reload to clear; Pause cleared, its EP_STCHG waited for and
-// cleared; Halt cleared and its EP_STCHG cleared, not waited on.
-bool Hardware::enableEndpoint(uint32_t dci)
-{
-    const uint32_t bit = 1u << dci;
-    xw(EP_RELOAD, bit);
-    run();
-    const bool reloaded = settled(EP_RELOAD, bit, 0);
-    (void)toggleBit(EP_PAUSE, dci, false);
-    xw(EP_HALT, xr(EP_HALT) & ~bit);
-    xw(EP_STCHG, bit);
-    return reloaded;
-}
-
-// Linux __tegra_xudc_ep_enable: reload, unpause, unhalt. Only the reload decides: Linux ignores every one of these
-// waits, and an EP_STCHG miss is logged but has not been seen to leave an endpoint unusable.
-bool Hardware::reloadEndpoint(uint32_t dci)
-{
-    const bool reloaded = reload(dci);
-    (void)toggleBit(EP_PAUSE, dci, false);
-    (void)toggleBit(EP_HALT, dci, false);
-    return reloaded;
+    wait.reg = reg;
+    wait.mask = mask;
+    wait.value = value;
+    wait.ackReg = ackReg;
+    wait.ackBits = ackBits;
+    wait.ticksLeft = static_cast<uint8_t>(kSettleMaxTicks + 1u);
+    wait.active = true;
 }
 
 // Linux ep_pause/ep_halt/ep_unhalt_all: change the bits, wait for EP_STCHG to report them, acknowledge it whatever the
-// wait saw (write 1 to clear). The bits are cleared first too, so a report left from an earlier change cannot pass this
-// wait. With CTRL.RUN clear the controller runs no endpoint and reports nothing: the bits are written for when it does,
-// and not waited on (T210 TRM 22.9.5.3-4 step 1).
-bool Hardware::changeState(uint32_t reg, uint32_t bits, uint32_t value)
+// wait saw (write 1 to clear). With CTRL.RUN clear the controller runs no endpoint and reports nothing: the bits are
+// written for when it does, and not waited on (T210 TRM 22.9.5.3-4 step 1).
+void Hardware::startChangeState(SettleWait &wait, uint32_t reg, uint32_t bits, uint32_t value)
 {
     if ((xr(CTRL) & CTRL_RUN) == 0u) {
         xw(reg, (xr(reg) & ~bits) | value);
-        return true;
+        wait.active = false;
+        return;
     }
     xw(EP_STCHG, bits);
     xw(reg, (xr(reg) & ~bits) | value);
-    const bool done = settled(EP_STCHG, bits, bits);
-    xw(EP_STCHG, bits);
-    return done;
+    beginWait(wait, EP_STCHG, bits, bits, EP_STCHG, bits);
 }
 
-bool Hardware::toggleBit(uint32_t reg, uint32_t dci, bool set)
+void Hardware::startToggleBit(SettleWait &wait, uint32_t reg, uint32_t dci, bool set)
 {
     const uint32_t bit = 1u << dci;
-    if (((xr(reg) & bit) != 0u) == set)
-        return true;
-    return changeState(reg, bit, set ? bit : 0);
+    if (((xr(reg) & bit) != 0u) == set) {
+        wait.active = false;
+        return;
+    }
+    startChangeState(wait, reg, bit, set ? bit : 0);
 }
 
-void Hardware::setHalt(uint32_t dci, bool halt)
+SettleStatus Hardware::advanceSettle(DciSettle &state, bool allowFastPoll)
 {
-    (void)toggleBit(EP_HALT, dci, halt);
+    while (state.op != SettleOp::None) {
+        if (state.wait.active) {
+            uint32_t seen = 0;
+            const SettleStatus polled = pollSettleWait(
+                state.wait, allowFastPoll,
+                [this, reg = state.wait.reg] {
+                    return xr(reg);
+                },
+                [] {
+                    return switch_now_ns();
+                },
+                &seen);
+            if (polled == SettleStatus::Pending)
+                return SettleStatus::Pending;
+            if (state.wait.ackReg)
+                xw(state.wait.ackReg, state.wait.ackBits);
+            if (polled == SettleStatus::TimedOut) {
+                IOLog("SwitchUSB: DCI bits %#x: %s reads %#x, not %#x, %u ms after the change\n", state.wait.mask,
+                      registerName(state.wait.reg), seen, state.wait.value, kStateChangeMs);
+                if (state.op == SettleOp::DropQueued && state.step <= 2u) {
+                    state.failed = true;
+                    state.op = SettleOp::None;
+                    return SettleStatus::TimedOut;
+                }
+                if ((state.op == SettleOp::Enable && state.step == 1u) ||
+                    (state.op == SettleOp::Reload && state.step == 0u)) {
+                    state.failed = true;
+                }
+            }
+        }
+        const uint32_t dci = state.dci;
+        const uint32_t bit = 1u << dci;
+        switch (state.op) {
+        case SettleOp::SetHalt:
+            state.op = SettleOp::None;
+            return SettleStatus::Done;
+        case SettleOp::HaltAfterBabble:
+            if (state.step == 0u) {
+                state.step = 1u;
+                startToggleBit(state.wait, EP_HALT, dci, true);
+                break;
+            }
+            state.op = SettleOp::None;
+            return SettleStatus::Done;
+        case SettleOp::ResetSequence:
+            if (state.step == 0u) {
+                state.step = 1u;
+                volatile uint32_t *c = context(dci);
+                switch_dma_consume();
+                c[0] = (c[0] & ~7u) | 1u;
+                c[5] &= 0x00ffffffu;  // rsvd, partial_td, splitxstate, seq_num
+                switch_dma_publish();
+                xw(EP_RELOAD, bit);
+                beginWait(state.wait, EP_RELOAD, bit, 0);
+                break;
+            }
+            if (state.step == 1u) {
+                state.step = 2u;
+                startToggleBit(state.wait, EP_PAUSE, dci, false);
+                break;
+            }
+            if (state.step == 2u) {
+                state.step = 3u;
+                startToggleBit(state.wait, EP_HALT, dci, false);
+                break;
+            }
+            state.op = SettleOp::None;
+            return SettleStatus::Done;
+        case SettleOp::DropQueued:
+            if (state.step == 0u) {
+                state.step = 1u;
+                beginWait(state.wait, EP_THREAD_ACTIVE, bit, 0);
+                break;
+            }
+            if (state.step == 1u) {
+                state.step = 2u;
+                const Ring &ring = rings[dci];
+                volatile uint32_t *c = context(dci);
+                switch_dma_consume();
+                c[2] = ((ring.pa + ring.enqueue * 16) & ~0xfu) | ring.cycle;
+                c[3] = 0;
+                c[5] &= 0xf8000000u;  // keep seq_num; clear edtla, rsvd, partial_td, splitxstate
+                switch_dma_publish();
+                xw(EP_RELOAD, bit);
+                beginWait(state.wait, EP_RELOAD, bit, 0);
+                break;
+            }
+            if (state.step == 2u) {
+                state.step = 3u;
+                startToggleBit(state.wait, EP_PAUSE, dci, false);
+                break;
+            }
+            state.op = SettleOp::None;
+            return SettleStatus::Done;
+        case SettleOp::Disable:
+            if (state.step == 0u) {
+                state.step = 1u;
+                volatile uint32_t *c = context(dci);
+                switch_dma_consume();
+                c[0] &= ~7u;
+                for (uint32_t i = 5; i < 16; ++i)
+                    c[i] = 0;
+                switch_dma_publish();
+                if ((xr(CTRL) & CTRL_RUN) != 0u) {
+                    xw(EP_STCHG, bit);
+                    xw(EP_RELOAD, bit);
+                    beginWait(state.wait, EP_STCHG, bit, bit, EP_STCHG, bit);
+                } else {
+                    xw(EP_RELOAD, bit);
+                }
+                break;
+            }
+            if (xr(EP_STOPPED) & bit)
+                xw(EP_STOPPED, bit);
+            state.op = SettleOp::None;
+            return SettleStatus::Done;
+        case SettleOp::Enable:
+            if (state.step == 0u) {
+                state.step = 1u;
+                (void)initEndpoint(dci, state.epType, state.epMaxPacket, state.epInterval, state.epMaxBurst);
+                xw(EP_RELOAD, bit);
+                run();
+                beginWait(state.wait, EP_RELOAD, bit, 0);
+                break;
+            }
+            if (state.step == 1u) {
+                state.step = 2u;
+                startToggleBit(state.wait, EP_PAUSE, dci, false);
+                break;
+            }
+            if (state.step == 2u) {
+                xw(EP_HALT, xr(EP_HALT) & ~bit);
+                xw(EP_STCHG, bit);
+                state.step = 3u;
+                if (state.pausedMask) {
+                    const uint32_t toUnpause = state.pausedMask & xr(EP_PAUSE);
+                    if (toUnpause)
+                        startChangeState(state.wait, EP_PAUSE, toUnpause, 0);
+                }
+                break;
+            }
+            {
+                const bool failed = state.failed;
+                state.op = SettleOp::None;
+                return failed ? SettleStatus::TimedOut : SettleStatus::Done;
+            }
+        case SettleOp::Reload:
+            if (state.step == 0u) {
+                state.step = 1u;
+                startToggleBit(state.wait, EP_PAUSE, dci, false);
+                break;
+            }
+            if (state.step == 1u) {
+                state.step = 2u;
+                startToggleBit(state.wait, EP_HALT, dci, false);
+                break;
+            }
+            {
+                const bool failed = state.failed;
+                state.op = SettleOp::None;
+                return failed ? SettleStatus::TimedOut : SettleStatus::Done;
+            }
+        case SettleOp::ResetEp0:
+            if (state.step == 0u) {
+                state.step = 1u;
+                xw(EP_RELOAD, 1u);
+                beginWait(state.wait, EP_RELOAD, 1u, 0);
+                break;
+            }
+            if (state.step == 1u) {
+                state.step = 2u;
+                startToggleBit(state.wait, EP_PAUSE, 0, false);
+                break;
+            }
+            state.op = SettleOp::None;
+            return SettleStatus::Done;
+        case SettleOp::None:
+            break;
+        }
+    }
+    return SettleStatus::Done;
 }
 
-void Hardware::setPause(uint32_t dci, bool pause)
+// T210 TRM 22.9.4.2, Set_Configuration in the addressed state, which each endpoint added later follows too: optional
+// bulk/interrupt pause for isochronous endpoints, init, Reload, CTRL.RUN right after the first Reload, then wait for
+// Reload to clear; Pause cleared and waited on; Halt cleared and acknowledged; paused endpoints unpaused.
+SettleStatus Hardware::startEnableEndpoint(uint32_t dci, uint32_t type, uint32_t maxPacket, uint32_t interval,
+                                           uint32_t maxBurst, uint32_t pauseMask, DciSettle &state)
 {
-    (void)toggleBit(EP_PAUSE, dci, pause);
+    state.reset();
+    state.op = SettleOp::Enable;
+    state.dci = static_cast<uint8_t>(dci);
+    state.epType = type;
+    state.epMaxPacket = maxPacket;
+    state.epInterval = interval;
+    state.epMaxBurst = maxBurst;
+    state.pauseMask = pauseMask;
+    state.busyMask = (1u << dci) | pauseMask;
+    if (pauseMask) {
+        const uint32_t toPause = pauseMask & ~xr(EP_PAUSE);
+        state.pausedMask = toPause;
+        if (toPause)
+            startChangeState(state.wait, EP_PAUSE, toPause, toPause);
+    }
+    return advanceSettle(state, true);
+}
+
+// Linux __tegra_xudc_ep_enable: reload, unpause, unhalt.
+SettleStatus Hardware::startReloadEndpoint(uint32_t dci, DciSettle &state)
+{
+    const uint32_t bit = 1u << dci;
+    state.reset();
+    state.op = SettleOp::Reload;
+    state.dci = static_cast<uint8_t>(dci);
+    state.busyMask = bit;
+    xw(EP_RELOAD, bit);
+    beginWait(state.wait, EP_RELOAD, bit, 0);
+    return advanceSettle(state, true);
+}
+
+SettleStatus Hardware::startSetHalt(uint32_t dci, bool halt, DciSettle &state)
+{
+    state.reset();
+    state.op = SettleOp::SetHalt;
+    state.dci = static_cast<uint8_t>(dci);
+    state.busyMask = 1u << dci;
+    startToggleBit(state.wait, EP_HALT, dci, halt);
+    return advanceSettle(state, true);
 }
 
 bool Hardware::halted(uint32_t dci)
@@ -707,55 +913,44 @@ bool Hardware::halted(uint32_t dci)
 // T210 TRM 22.9.4.2, removing an endpoint: Pause and its state change; Disabled, with the context past the xHCI
 // fields (DW5 on: sequence number, partial TD, the controller's own state) cleared; Reload and its state change,
 // acknowledged. EP_STOPPED acknowledged as Linux __tegra_xudc_ep_disable does.
-void Hardware::disableEndpoint(uint32_t dci)
+SettleStatus Hardware::startDisableEndpoint(uint32_t dci, DciSettle &state)
 {
-    const uint32_t bit = 1u << dci;
-    (void)toggleBit(EP_PAUSE, dci, true);
-    volatile uint32_t *c = context(dci);
-    c[0] &= ~7u;
-    for (uint32_t i = 5; i < 16; ++i)
-        c[i] = 0;
-    switch_dma_publish();
-    if ((xr(CTRL) & CTRL_RUN) != 0u) {
-        xw(EP_STCHG, bit);
-        xw(EP_RELOAD, bit);
-        (void)settled(EP_STCHG, bit, bit);
-        xw(EP_STCHG, bit);
-    } else {
-        xw(EP_RELOAD, bit);
-    }
-    if (xr(EP_STOPPED) & bit)
-        xw(EP_STOPPED, bit);
+    state.reset();
+    state.op = SettleOp::Disable;
+    state.dci = static_cast<uint8_t>(dci);
+    state.busyMask = 1u << dci;
+    startToggleBit(state.wait, EP_PAUSE, dci, true);
+    return advanceSettle(state, true);
 }
 
 // Linux __tegra_xudc_ep_set_halt(false): disable, reload, running with the sequence number and partial-TD state
 // cleared, reload, unpause, unhalt.
-void Hardware::resetSequence(uint32_t dci)
+SettleStatus Hardware::startResetSequence(uint32_t dci, DciSettle &state)
 {
+    const uint32_t bit = 1u << dci;
     volatile uint32_t *c = context(dci);
+    switch_dma_consume();
     c[0] &= ~7u;
     switch_dma_publish();
-    (void)reload(dci);
-    c[0] = (c[0] & ~7u) | 1;
-    c[5] &= 0x00ffffffu;  // rsvd, partial_td, splitxstate, seq_num
-    switch_dma_publish();
-    (void)reloadEndpoint(dci);
+    state.reset();
+    state.op = SettleOp::ResetSequence;
+    state.dci = static_cast<uint8_t>(dci);
+    state.busyMask = bit;
+    xw(EP_RELOAD, bit);
+    beginWait(state.wait, EP_RELOAD, bit, 0);
+    return advanceSettle(state, true);
 }
 
 // Linux __tegra_xudc_ep_dequeue (busy case): pause, wait until idle, move the dequeue pointer to the enqueue position,
 // clear partial-TD state, reload. The sequence number (data toggle) survives.
-void Hardware::dropQueued(uint32_t dci)
+SettleStatus Hardware::startDropQueued(uint32_t dci, DciSettle &state)
 {
-    const Ring &ring = rings[dci];
-    (void)toggleBit(EP_PAUSE, dci, true);
-    (void)settled(EP_THREAD_ACTIVE, 1u << dci, 0);
-    volatile uint32_t *c = context(dci);
-    c[2] = ((ring.pa + ring.enqueue * 16) & ~0xfu) | ring.cycle;
-    c[3] = 0;
-    c[5] &= 0xf8000000u;  // keep seq_num; clear edtla, rsvd, partial_td, splitxstate
-    switch_dma_publish();
-    (void)reload(dci);
-    (void)toggleBit(EP_PAUSE, dci, false);
+    state.reset();
+    state.op = SettleOp::DropQueued;
+    state.dci = static_cast<uint8_t>(dci);
+    state.busyMask = 1u << dci;
+    startToggleBit(state.wait, EP_PAUSE, dci, true);
+    return advanceSettle(state, true);
 }
 
 uint32_t Hardware::push(uint32_t dci, uint32_t bufferPA, uint32_t length, uint32_t flags)
@@ -827,12 +1022,15 @@ void Hardware::setAddress(uint32_t address)
 // After a babble (the host sent more than a data packet's length): the controller stops the endpoint; once it reports
 // that, it is acknowledged and the endpoint halted, so the host's next request is answered with STALL (T210 TRM
 // 22.9.8.7; Linux tegra_xudc waits for EP_STOPPED the same way).
-void Hardware::haltAfterBabble(uint32_t dci)
+SettleStatus Hardware::startHaltAfterBabble(uint32_t dci, DciSettle &state)
 {
     const uint32_t bit = 1u << dci;
-    (void)settled(EP_STOPPED, bit, bit);
-    xw(EP_STOPPED, bit);
-    (void)toggleBit(EP_HALT, dci, true);
+    state.reset();
+    state.op = SettleOp::HaltAfterBabble;
+    state.dci = static_cast<uint8_t>(dci);
+    state.busyMask = bit;
+    beginWait(state.wait, EP_STOPPED, bit, bit, EP_STOPPED, bit);
+    return advanceSettle(state, true);
 }
 
 // Back to the addressed state once no data endpoint is left (T210 TRM 22.9.4.2, SET_CONFIGURATION 0; Linux

@@ -95,14 +95,22 @@ class Journal:
         return journal
 
 
-def apply(fd: int, base: int, volume_uuid: object, by_inode: dict[int, Owner]) -> int:
+def apply(
+    fd: int,
+    base: int,
+    volume_uuid: object,
+    by_inode: dict[int, Owner],
+    *,
+    volume: apfs_tree.Volume | None = None,
+) -> int:
     """Rewrite the inodes of the detached volume on `fd` to `by_inode`; return how many.
 
     Every inode outside APFS's reserved range must be named: one the walk could not reach (a file without a path)
     would keep the builder's own uid, which on the device is mobile's. The one exception is what fseventsd writes in
     the volume's .fseventsd when it is unmounted, after the walk: it is given root's, as fseventsd's own files are.
     """
-    volume = apfs_tree.Volume(fd, base, volume_uuid)
+    if volume is None:
+        volume = apfs_tree.Volume(fd, base, volume_uuid)
     current = volume.inodes()
     unnamed = [i for i in current if i >= FIRST_USER_INODE and i not in by_inode]
     late = [i for i in unnamed if _in_event_log(current, i)]

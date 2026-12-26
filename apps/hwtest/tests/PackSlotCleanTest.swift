@@ -17,20 +17,12 @@ struct PackSlotCleanTest: HWTest {
     var subsystem: Subsystem { .metal }
 
     func run(_: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         if before["state_segment_binds"] == nil {
             return .skip(GM20BFacade.missing("state_segment_binds", on: gpu.device))
         }
-        let library: MTLLibrary
-        do {
-            library = try gpu.device.makeLibrary(URL: CAState.library)
-        } catch {
-            return .skip("no QuartzCore library here (\(GPU.describe(error)))")
-        }
+        let library = try FacadeRun.caLibrary(on: gpu)
         var made = 0
         var refused: [String] = []
         var labels = Set<String>()

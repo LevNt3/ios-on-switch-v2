@@ -28,11 +28,7 @@ struct AheadMovesTest: HWTest {
         func start(_ device: MTLDevice) {
             let side = AheadMovesTest.moveSide
             let bytes = [UInt8](repeating: 0x3c, count: side * side * 4)
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm, width: side, height: side, mipmapped: false
-            )
-            d.storageMode = .private
-            d.usage = [.shaderRead]
+            let d = MTLTextureDescriptor.texture2D(.rgba8Unorm, side, side, usage: [.shaderRead], storage: .private)
             Thread { [self] in
                 while true {
                     asked.wait()
@@ -67,16 +63,8 @@ struct AheadMovesTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
-        let library: MTLLibrary
-        do {
-            library = try gpu.device.makeLibrary(URL: CAState.library)
-        } catch {
-            return .skip("no QuartzCore library here (\(GPU.describe(error)))")
-        }
+        let gpu = try FacadeRun.device()
+        let library = try FacadeRun.caLibrary(on: gpu)
         guard let line = CACorpus.state("PBGRAXm_A2Xhf") else { return .fail("CACorpus has no PBGRAXm_A2Xhf") }
         let pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
         let side = CommitLatencyPathTest.width
@@ -126,7 +114,11 @@ struct AheadMovesTest: HWTest {
         metrics.set("device_abandons", delta("pipeline_abandons.device"))
         if moves == 0 { failures.append("the mover made no texture") }
         if differ != 0 { failures.append("\(differ) target bytes differ from the frames with no mover") }
-        if otherWork > moves { failures.append("\(otherWork) encodes ahead given back for other work, \(moves) moves") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        if otherWork >
+            moves { failures.append("\(otherWork) encodes ahead given back for other work, \(moves) moves") }
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

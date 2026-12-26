@@ -8,12 +8,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <filesystem>
-#include <fstream>
-#include <regex>
-#include <string>
-#include <vector>
-
 #include "bazel/testing/source_text.h"
 
 namespace {
@@ -56,32 +50,10 @@ TEST_F(DpdOwner, BackToBackPadsAtTheSlowestApbClockAreAllTaken)
 
 TEST(DpdOwnerSource, OnlyTheKitWritesTheRequestRegisters)
 {
-    const std::regex call(R"((write32\w*|rmw32|\bw32|\.modify|switch_pmc_write)\s*\()");
-    const std::regex named(R"(IO_DPD2?_REQ|IoDpd2?Req|DPD2?_REQ)");
-    std::vector<std::string> writers;
-    for (const char *tree : {"../../../drivers/", "../../"}) {
-        const std::filesystem::path root = switch_ios::test::PackagePath(tree);
-        for (const auto &entry : std::filesystem::recursive_directory_iterator(root)) {
-            const std::string name = entry.path().generic_string();
-            const std::string ext = entry.path().extension().string();
-            if ((ext != ".c" && ext != ".cpp" && ext != ".h") || name.find("/test/") != std::string::npos ||
-                name.ends_with("kits/SwitchCAR/SwitchCAR.cpp"))
-                continue;
-            std::ifstream file(entry.path(), std::ios::binary);
-            std::string line;
-            for (unsigned number = 1; std::getline(file, line); ++number) {
-                if (line.find("DPD") == std::string::npos && line.find("Dpd") == std::string::npos)
-                    continue;
-                if (std::regex_search(line, call) && std::regex_search(line, named)) {
-                    std::string &site = writers.emplace_back(name);
-                    site += ':';
-                    site += std::to_string(number);
-                    site += ": ";
-                    site += line;
-                }
-            }
-        }
-    }
+    const auto writers =
+        findWriters({switch_ios::test::PackagePath("../../../drivers/"), switch_ios::test::PackagePath("../../")},
+                    {"DPD", "Dpd"}, R"((write32\w*|rmw32|\bw32|\.modify|switch_pmc_write)\s*\()",
+                    R"(IO_DPD2?_REQ|IoDpd2?Req|DPD2?_REQ)", "kits/SwitchCAR/SwitchCAR.cpp");
     EXPECT_THAT(writers, testing::IsEmpty());
 }
 }  // namespace

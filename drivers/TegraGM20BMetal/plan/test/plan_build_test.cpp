@@ -286,5 +286,118 @@ TEST(Build, AClearOnlyPassIsAClearNode)
     EXPECT_EQ(b.graph.nodes[0].engine, Engine::TwoD);
 }
 
+TEST(Build, FusesConsecutivePassesWithUntouchedMemorylessAttachments)
+{
+    Rec rec;
+    const uint32_t c0 = rec.texture(80, 256, 256);
+    const uint32_t c1 = rec.texture(115, 256, 256, ResourceFacts::Memoryless, 1, 1, 900);
+    const uint32_t c2 = rec.texture(55, 256, 256, ResourceFacts::Memoryless, 1, 1, 901);
+    const uint32_t z = rec.texture(252, 256, 256, ResourceFacts::Memoryless, 1, 1, 902);
+    ProgramFacts a3 = caState(1, {80, 115, 55});
+    a3.writeMask = 0b001u;
+    const uint32_t a3Prog = rec.program(a3);
+    const uint32_t a1Prog = rec.program(caState(2, {80}));
+    const uint32_t a3State = rec.state(a3Prog, {});
+    const uint32_t a1State = rec.state(a1Prog, {});
+
+    auto makeA3Pass = [&](Load c0Load) {
+        PassDesc p = pass({colour(c0, c0Load, Store::Store), colour(c1, Load::Clear, Store::DontCare),
+                           colour(c2, Load::Clear, Store::DontCare)},
+                          256, 256);
+        p.depth = colour(z, Load::Clear, Store::DontCare);
+        return p;
+    };
+
+    rec.render(makeA3Pass(Load::Clear));
+    rec.draw(a3State);
+    rec.end();
+    rec.render(makeA3Pass(Load::Load));
+    rec.draw(a3State);
+    rec.end();
+    rec.render(pass({colour(c0, Load::Load, Store::Store)}, 256, 256));
+    rec.draw(a1State);
+    rec.end();
+    rec.render(makeA3Pass(Load::Load));
+    rec.draw(a3State);
+    rec.end();
+
+    const Built b = plan(rec.r, chipCaps(), JobContext{});
+    ASSERT_EQ(b.graph.nodes.size(), 4u);
+    EXPECT_TRUE(b.graph.nodes[1].continues) << "A3 -> A3 fuses";
+    EXPECT_TRUE(b.graph.nodes[2].continues) << "A3 -> A1 fuses";
+    EXPECT_TRUE(b.graph.nodes[3].continues) << "A1 -> A3 fuses";
+    for (uint32_t n = 0; n < 4; ++n) {
+        const auto &node = b.graph.nodes[n];
+        for (uint32_t u = 0; u < node.uses.count; ++u) {
+            const uint32_t slot = b.graph.uses[node.uses.first + u].slot;
+            EXPECT_NE(slot, c1);
+            EXPECT_NE(slot, c2);
+            EXPECT_NE(slot, z);
+        }
+    }
+}
+
+TEST(Build, TouchedMemorylessAttachmentBlocksFusion)
+{
+    enum Case {
+        WriteMask,
+        ReadMask,
+        FetchMask,
+        StorageMask,
+        LoadAction,
+        StoreAction,
+        ResolveTarget,
+        DepthTest,
+        DepthWrite,
+        Count,
+    };
+
+    for (int tc = 0; tc < Count; ++tc) {
+        SCOPED_TRACE(tc);
+        Rec rec;
+        const uint32_t c0 = rec.texture(80, 128, 128);
+        const uint32_t c1 = rec.texture(115, 128, 128, ResourceFacts::Memoryless);
+        const uint32_t res = rec.texture(115, 128, 128);
+        const uint32_t z = rec.texture(252, 128, 128, ResourceFacts::Memoryless);
+        ProgramFacts pf = caState(1, {80, 115});
+        pf.writeMask = tc == WriteMask ? 0b011u : 0b001u;
+        pf.readMask = tc == ReadMask ? 0b010u : 0u;
+        pf.fetchMask = tc == FetchMask ? 0b010u : 0u;
+        pf.storageMask = tc == StorageMask ? 0b010u : 0u;
+        const uint32_t prog = rec.program(pf);
+        const uint32_t st = rec.state(prog, {});
+        if (tc == DepthTest)
+            rec.r.states[st].depthTest = true;
+        if (tc == DepthWrite)
+            rec.r.states[st].depthWrite = true;
+
+        auto makePass = [&](Load c0Load) {
+            Attachment a1 = colour(c1, tc == LoadAction ? Load::Load : Load::Clear,
+                                   tc == StoreAction ? Store::Store : Store::DontCare);
+            if (tc == ResolveTarget) {
+                a1.store = Store::Resolve;
+                a1.resolve = res;
+            }
+            PassDesc p = pass({colour(c0, c0Load, Store::Store), a1}, 128, 128);
+            if (tc == DepthTest || tc == DepthWrite)
+                p.depth = colour(z, Load::Clear, Store::DontCare);
+            return p;
+        };
+
+        rec.render(makePass(Load::Clear));
+        rec.draw(st);
+        rec.end();
+        rec.render(makePass(Load::Load));
+        rec.draw(st);
+        rec.end();
+
+        const Built b = plan(rec.r, chipCaps(), JobContext{});
+        ASSERT_GE(b.graph.nodes.size(), 2u);
+        for (const Node &n : b.graph.nodes)
+            if (n.kind == NodeKind::RenderPass && n.source == 1)
+                EXPECT_FALSE(n.continues) << "touched memoryless attachment must block fusion";
+    }
+}
+
 }  // namespace
 }  // namespace gm20b::plan::test

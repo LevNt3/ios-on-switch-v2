@@ -55,7 +55,7 @@ public:
 		const uint32_t count = __atomic_load_n(&t->count, __ATOMIC_ACQUIRE);
 		const uint32_t at = lower(t->entries, count, handle);
 		return at < count && t->entries[at].handle == handle
-			       ? __atomic_load_n(&t->entries[at].bo, __ATOMIC_ACQUIRE)
+			       ? __atomic_load_n(&t->entries[at].bo, __ATOMIC_RELAXED)
 			       : nullptr;
 	}
 

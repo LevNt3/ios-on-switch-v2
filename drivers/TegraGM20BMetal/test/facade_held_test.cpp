@@ -102,7 +102,7 @@ void heldCommandBufferFailsAtMetalsBound(bool drawFirst)
     id<MTLCommandQueue> queue = [o.device newCommandQueue], other = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     MTLTextureDescriptor *td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kPacked width:64 height:64 mipmapped:NO];
     td.storageMode = MTLStorageModePrivate;
@@ -165,7 +165,7 @@ void heldCommandBufferSignalledInTimeCompletes()
     id<MTLCommandQueue> queue = [o.device newCommandQueue], other = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     kernel_model::Model &m = kernel_model::model;
     const kernel_model::HooksCleared cleared;
     advanceEventClock(o.device, other, 0);
@@ -208,7 +208,7 @@ void stoppedHolderIsReleasedByTheKernelAtItsBound()
     id<MTLCommandQueue> queue = [o.device newCommandQueue], other = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device), next = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil && next != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     id<MTLSharedEvent> event = [o.device newSharedEvent];
     kernel_model::Model &m = kernel_model::model;
     const kernel_model::HooksCleared cleared;
@@ -261,7 +261,7 @@ void signalAfterTheKernelsBoundStillFails()
     id<MTLCommandQueue> queue = [o.device newCommandQueue], other = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     id<MTLSharedEvent> event = [o.device newSharedEvent];
     kernel_model::Model &m = kernel_model::model;
     const kernel_model::HooksCleared cleared;
@@ -296,7 +296,7 @@ void heldWaitUntilScheduledReturnsAtTheSignalOrTheFailure()
     id<MTLCommandQueue> queue = [o.device newCommandQueue], other = [o.device newCommandQueue];
     id<MTLTexture> frame = surfaceTarget(o.device);
     ASSERT_TRUE(frame != nil);
-    ASSERT_GE(jobsOfDrawn(queue, frame, o.state, nil), 1u);
+    ASSERT_GE(warmChannel(queue, frame, o.state), 1u);
     const kernel_model::HooksCleared cleared;
     advanceEventClock(o.device, other, 0);
     dispatch_semaphore_t made = countMakes();

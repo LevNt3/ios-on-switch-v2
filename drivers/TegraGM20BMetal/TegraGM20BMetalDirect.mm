@@ -198,7 +198,8 @@ CompileOutcome Direct::strideTwin(MTLRenderPipelineDescriptor *descriptor, Probe
 
 namespace gm20b {
 
-KernelDispatch::KernelDispatch(const uint32_t threads[3], const std::map<uint32_t, uint32_t> &memory, bool regionMode)
+KernelDispatch::KernelDispatch(const uint32_t threads[3], const std::map<uint32_t, uint32_t> &memory,
+                               uint8_t regionMode)
 {
     memcpy(dispatch_.threads, threads, sizeof dispatch_.threads);
     dispatch_.regionMode = regionMode;
@@ -225,6 +226,12 @@ void KernelDispatch::sampler(uint32_t slot, MTLSamplerDescriptor *d)
         {slot,
          {d.minFilter, d.magFilter, d.mipFilter, d.sAddressMode, d.tAddressMode, d.rAddressMode, d.borderColor,
           d.normalizedCoordinates, d.maxAnisotropy, d.compareFunction, d.lodAverage, d.lodMinClamp, d.lodMaxClamp}});
+}
+
+void KernelDispatch::imageblock(uint32_t width, uint32_t height)
+{
+    dispatch_.imageblock[0] = width;
+    dispatch_.imageblock[1] = height;
 }
 
 const NmbDirectDispatch &KernelDispatch::dispatch()

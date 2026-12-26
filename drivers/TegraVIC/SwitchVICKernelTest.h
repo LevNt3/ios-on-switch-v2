@@ -7,7 +7,7 @@
 #pragma once
 #include "TegraVIC.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include "SwitchVICBouncePool.h"
 
 struct SwitchVICProbeBuffers {
@@ -36,6 +36,45 @@ int switch_vic_probe_cpu(const SwitchVICProbeBuffers &buffers, uint32_t which, u
 // One job reading buffer 0 and writing buffer 1, run to completion. `probe` and `index` name it while it runs.
 int switch_vic_probe_submit(const SwitchVICProbeBuffers &buffers, const TegraVICJob &job, uint32_t probe,
                             uint32_t index);
+
+template <class Reply, class InitResult, class FillSrc, class BuildJob, class Compare, class Summarise>
+int switch_vic_probe_run_cases(void *out, uint64_t bufferBytes, uint8_t poison, uint32_t magic, uint32_t caseCount,
+                               InitResult &&initResult, FillSrc &&fillSrc, BuildJob &&buildJob, Compare &&compareFn,
+                               Summarise &&summariseFn)
+{
+    auto *reply = static_cast<Reply *>(out);
+    SwitchVICProbeBuffers buffers;
+    int error = switch_vic_probe_buffers(bufferBytes, &buffers);
+    for (uint32_t i = 0; !error && i < caseCount; i++, reply->count++) {
+        auto *r = &reply->results[i];
+        *r = {};
+        initResult(i, r);
+        error = switch_vic_probe_cpu(buffers, 0, SWITCH_GPU_BACKING_WRITE, [&](uint8_t *bytes) {
+            fillSrc(i, bytes);
+        });
+        if (!error)
+            error = switch_vic_probe_cpu(buffers, 1, SWITCH_GPU_BACKING_WRITE, [&](uint8_t *bytes) {
+                memset(bytes, poison, bufferBytes);
+            });
+        TegraVICJob job;
+        if (!error && buildJob(i, buffers.address[0], buffers.address[1], &job)) {
+            r->status = -95;
+            continue;
+        }
+        if (!error)
+            error = switch_vic_probe_submit(buffers, job, magic, i);
+        if (!error)
+            error = switch_vic_probe_cpu(buffers, 1, SWITCH_GPU_BACKING_READ, [&](uint8_t *bytes) {
+                compareFn(i, bytes, r);
+            });
+        if (error)
+            r->status = error;
+    }
+    switch_vic_probe_buffers_release(&buffers);
+    reply->magic = magic;
+    summariseFn(reply);
+    return error;
+}
 
 // The probe case a job is running for ("probe VBLK case 3"), or an empty string.
 const char *switch_vic_probe_running();

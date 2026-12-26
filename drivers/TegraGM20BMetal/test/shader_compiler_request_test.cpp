@@ -732,8 +732,23 @@ TEST(CompileRequest, AKernelIsKeyedByItsFunctionAndNamedByItsDispatch)
     EXPECT_NE(nameOf(p.key, used), p.name);
 
     gm20b::CompileRequest region = r;
-    region.kernel.regionMode = true;
+    region.kernel.regionMode = gm20b::kComputeRegionSplit;
     EXPECT_FALSE(switch_compiler::prepare(gm20b::encodeRequest(region), kStack, system, p, why));
+
+    gm20b::CompileRequest masked = r;
+    masked.kernel.regionMode = gm20b::kComputeRegionMasked;
+    EXPECT_FALSE(switch_compiler::prepare(gm20b::encodeRequest(masked), kStack, system, p, why));
+    masked.key = "kernel | " + gm20b::computeKey(air, "", 1024, false, masked.kernel.threads, "",
+                                                 "0:80:2:1:1:00010203", "", gm20b::kComputeRegionMasked);
+    ASSERT_TRUE(switch_compiler::prepare(gm20b::encodeRequest(masked), kStack, system, p, why)) << why;
+    EXPECT_EQ(p.request.kernel.regionMode, gm20b::kComputeRegionMasked);
+    EXPECT_NE(p.name, nameOf(p.key, region));
+
+    gm20b::CompileRequest badRegion = masked;
+    badRegion.kernel.regionMode = 3;
+    gm20b::CompileRequest decoded;
+    EXPECT_FALSE(gm20b::decodeRequest(gm20b::encodeRequest(badRegion), decoded));
+
     gm20b::CompileRequest other = r;
     other.libraries[0] = data(made_metallib::universal({"kernel_fn"}, 0x31));
     EXPECT_FALSE(switch_compiler::prepare(gm20b::encodeRequest(other), kStack, system, p, why));

@@ -21,9 +21,7 @@ struct VertexCubicSamplerTest: HWTest {
     static let metal: [UInt8] = [250, 41, 183, 115, 66, 125]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.coordinates.count
         let texture = try gpu.texture(.rgba8Unorm, Self.reds.count, Self.rows, usage: [.shaderRead])
         let texels = Self.reds.flatMap { r -> [UInt8] in [r, 255 - r, 0, 255] }
@@ -37,7 +35,8 @@ struct VertexCubicSamplerTest: HWTest {
             d.magFilter = MTLSamplerMinMagFilter(rawValue: filter)!
             d.sAddressMode = .clampToEdge
             d.tAddressMode = .clampToEdge
-            guard let s = gpu.device.makeSamplerState(descriptor: d) else { throw TestFailure("no sampler \(filter)") }
+            guard let s = gpu.device.makeSamplerState(descriptor: d)
+            else { throw TestFailure("no sampler \(filter)") }
             return s
         }
         let cubic = try sampler(2), linear = try sampler(1)
@@ -49,11 +48,7 @@ struct VertexCubicSamplerTest: HWTest {
         func draw(vertexStage: Bool, _ s: MTLSamplerState) async throws -> [UInt8] {
             let out = try gpu.texture(.rgba8Unorm, n, 1)
             let path = try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = out
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: p)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(out))!
                 var us = Self.coordinates
                 if vertexStage {
                     e.setRenderPipelineState(points)
@@ -65,12 +60,10 @@ struct VertexCubicSamplerTest: HWTest {
                     e.drawPrimitives(type: .point, vertexStart: 0, vertexCount: n)
                 } else {
                     e.setRenderPipelineState(row)
-                    var corners = GPU.fullScreen
-                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
                     e.setFragmentTexture(texture, index: 0)
                     e.setFragmentSamplerState(s, index: 0)
                     e.setFragmentBytes(&us, length: 4 * n, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(e)
                 }
                 e.endEncoding()
             }.path
@@ -92,6 +85,9 @@ struct VertexCubicSamplerTest: HWTest {
             where zip(values, Self.metal).contains(where: { abs(Int($0) - Int($1)) > 2 }) {
             failures.append("the \(stage) stage's cubic samples are not Metal's")
         }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

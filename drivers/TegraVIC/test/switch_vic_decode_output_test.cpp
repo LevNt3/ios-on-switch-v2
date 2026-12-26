@@ -12,11 +12,8 @@ inline void IOLog(const char *, ...)
 {}
 
 #include "../SwitchVICDecodeOutput.cpp"
+#include "switch_vic_test_common.h"
 #include "vic_model.h"
-
-struct SwitchVICMapping {
-    uint64_t address;
-};
 
 namespace {
 OSObject surfaceObject;
@@ -40,24 +37,9 @@ void heard(void *context, int status)
 }
 }  // namespace
 
-extern "C" const TegraVICTraits *tegra_vic_traits()
-{
-    return &kTegraVICTraits;
-}
-
 extern "C" bool tegra_vic_ready()
 {
     return vicUp;
-}
-
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
 }
 
 bool switch_vic_pitch_backing(switch_gpu_backing *, uint64_t)
@@ -109,11 +91,6 @@ void switch_vic_mapping_release(SwitchVICMapping *mapping)
         --mappings;
         delete mapping;
     }
-}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *mapping)
-{
-    return mapping->address;
 }
 
 int switch_vic_submit_checked(const TegraVICJob *jobs, uint32_t count, const TegraVICAcquire *after,

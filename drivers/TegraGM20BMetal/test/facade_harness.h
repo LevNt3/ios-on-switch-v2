@@ -47,6 +47,17 @@ inline std::string dir()
     return tmp ? tmp : "/tmp";
 }
 
+inline std::string text(id object)
+{
+    return [object description].UTF8String ?: "";
+}
+
+inline std::string path(id<MTLCommandBuffer> cb)
+{
+    NSString *p = ((NSString * (*)(id, SEL)) objc_msgSend)(cb, sel_registerName("switchMetalPath"));
+    return p.UTF8String ?: "";
+}
+
 // A render state of `format` over the library's functions "v" and "f", one color attachment
 inline MTLRenderPipelineDescriptor *descriptor(id<MTLLibrary> library, MTLPixelFormat format)
 {

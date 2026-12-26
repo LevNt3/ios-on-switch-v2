@@ -62,6 +62,9 @@ def main() -> None:
     here = common.execroot()
     xcode = common.xcode_env(args.xcode_env)
     env = common.environment(xcode)
+    clang = xcode['XCODE_TOOLCHAIN'] + '/clang'
+    ar = xcode['XCODE_TOOLCHAIN'] + '/ar'
+    nm = xcode['XCODE_TOOLCHAIN'] + '/nm'
     source = Path(here, args.source)
     framework = Path(here, args.sdkroot, 'System/Library/Frameworks/Kernel.framework/Versions/A')
     root = args.path_root.rstrip('/')
@@ -79,10 +82,7 @@ def main() -> None:
 
     def compile_one(path: Path, destination: Path, namespace: Path | None = None) -> None:
         command = [
-            'xcrun',
-            '--sdk',
-            'iphoneos',
-            'clang',
+            clang,
             '-target',
             'arm64-apple-ios17.0',
             '-mcpu=cortex-a57',
@@ -137,15 +137,15 @@ def main() -> None:
         for s, o in zip(sources, objects, strict=False):
             compile_one(s, o)
         names = {line.partition(' ')[2] for line in Path(args.kernel_names).read_text().splitlines() if line}
-        definitions = set().union(*(archive_names(o, '-U', env) for o in objects))
+        definitions = set().union(*(archive_names(o, '-U', env, nm=nm) for o in objects))
         collisions = definitions & names
         if collisions:
             namespace = out / 'namespace.h'
             namespace.write_text(''.join(f'#define {n[1:]} pthread519_{n[1:]}\n' for n in sorted(collisions)))
             for s, o in zip(sources, objects, strict=False):
                 compile_one(s, o, namespace)
-        definitions = set().union(*(archive_names(o, '-U', env) for o in objects))
-        imports = set().union(*(archive_names(o, '-u', env) for o in objects)) - definitions
+        definitions = set().union(*(archive_names(o, '-U', env, nm=nm) for o in objects))
+        imports = set().union(*(archive_names(o, '-u', env, nm=nm) for o in objects)) - definitions
         missing = sorted(imports - names - {'___dso_handle'})
         if not {'_pthread_kern', '_current_uthread'} <= collisions:
             sys.exit('Missing expected pthread/XNU static symbol isolation')
@@ -155,9 +155,7 @@ def main() -> None:
         bootstrap.write_bytes(Path(args.bootstrap).read_bytes())
         check(bootstrap)
         archive = out / 'libpthread_kernel.a'
-        subprocess.run(
-            ['xcrun', 'ar', 'rcs', str(archive), *[str(o) for o in objects], str(bootstrap)], check=True, env=env
-        )
+        subprocess.run([ar, 'rcs', str(archive), *[str(o) for o in objects], str(bootstrap)], check=True, env=env)
         Path(args.out).write_bytes(archive.read_bytes())
         Path(args.bootstrap_out).write_bytes(bootstrap.read_bytes())
 

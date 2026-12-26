@@ -20,6 +20,13 @@ extern "C" dispatch_queue_global_t dispatch_pthread_root_queue_create(const char
 
 namespace gm20b {
 
+// On Darwin/XNU, USER_INTERACTIVE QoS sets priority + latency/throughput tier 0 together; calling Mach
+// thread_policy_set(THREAD_LATENCY_QOS_POLICY) directly clears the pthread QoS class back to UNSPECIFIED.
+inline void promoteFollowerSelf()
+{
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
 class Followers {
 public:
     // On the follower itself, as it starts: it takes the class committers have shown so far, and leaves the list as its
@@ -36,10 +43,18 @@ public:
         };
 
         static thread_local Member member{this};
-        std::lock_guard<gm20b::UnfairMutex> l(lock_);
-        threads_.push_back(pthread_self());
-        if (policy_ != SCHED_OTHER)
-            pthread_setschedparam(pthread_self(), policy_, &param_);
+        int policy = SCHED_OTHER;
+        sched_param param{};
+        {
+            std::lock_guard<gm20b::UnfairMutex> l(lock_);
+            threads_.push_back(pthread_self());
+            policy = policy_;
+            param = param_;
+        }
+        if (policy != SCHED_OTHER)
+            pthread_setschedparam(pthread_self(), policy, &param);
+        else
+            promoteFollowerSelf();
     }
 
     // On a committing thread. libpthread keeps a thread's policy in its pthread (pthread_getschedparam makes no call).
@@ -117,7 +132,7 @@ inline dispatch_queue_global_t followingRoot()
             dispatch_pthread_root_queue_create("com.brunostjohn.switch.gm20b.following", 0, &attr, ^{
                 pthread_setname_np("com.brunostjohn.switch.gm20b.following");
                 if (!followers().isFixed())
-                    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                    promoteFollowerSelf();
                 followers().join();
             });
         pthread_attr_destroy(&attr);

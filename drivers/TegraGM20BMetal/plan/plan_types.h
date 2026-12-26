@@ -87,4 +87,14 @@ struct Use {
     bool write = false;
 };
 
+struct UntouchedMemoryless {
+    uint8_t colorMask = 0;
+    bool depth = false;
+    bool stencil = false;
+};
+
+struct Recording;
+struct Encoder;
+UntouchedMemoryless untouchedMemoryless(const Recording &r, const Encoder &e);
+
 }  // namespace gm20b::plan

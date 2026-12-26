@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::device::subgroup::SubgroupRequirement;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SpecKey, VaryingKey};
+use crate::pipeline::sym::{
+    PushField, ResourceKind, ResourceSlot, SpecKey, SyntheticBinding, VaryingKey,
+};
 use crate::spirv::builder::constructs;
 use crate::spirv::builder::function::FunctionBuilder;
 use crate::spirv::dead::Offer;
@@ -58,6 +60,14 @@ pub(super) struct BlockDraft {
 
 /// Builds one SPIR-V 1.5 module through typed constructors. Every method checks its typing rules
 /// before recording anything, so a rejected call leaves the builder unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CoherentScope {
+    #[default]
+    None,
+    All,
+    Written,
+}
+
 #[derive(Debug, Default)]
 pub struct ModuleBuilder {
     types: Types,
@@ -82,9 +92,8 @@ pub struct ModuleBuilder {
     invariant: BTreeSet<GlobalId>,
     /// User varyings decorated `PerPrimitiveEXT` (`ModuleBuilder::per_primitive`).
     per_primitive: BTreeSet<GlobalId>,
-    /// Every storage buffer and storage image resource is decorated `Coherent`
-    /// (`ModuleBuilder::coherent_resources`).
-    coherent: bool,
+    /// Which storage resources of the module are decorated `Coherent`.
+    coherent: CoherentScope,
     /// Storage-image resources decorated `Volatile` (`ModuleBuilder::volatile`).
     volatile: BTreeSet<GlobalId>,
     /// The enabling capability lowering chose for a builtin whose registry offers alternatives
@@ -844,7 +853,13 @@ impl ModuleBuilder {
     /// critical section orders its accesses by. The Vulkan memory model bans the decoration
     /// ([`ModuleBuilder::finalize`]); its accesses carry the per-access operands instead.
     pub fn coherent_resources(&mut self) {
-        self.coherent = true;
+        self.coherent = CoherentScope::All;
+    }
+
+    pub fn coherent_written_resources(&mut self) {
+        if self.coherent != CoherentScope::All {
+            self.coherent = CoherentScope::Written;
+        }
     }
 
     /// Decorate storage-image resource `g` `Volatile`: under the `GLSL450` memory model every
@@ -1252,13 +1267,15 @@ impl ModuleBuilder {
         if !self.volatile.is_empty() && vulkan {
             return Err(BuildError::Global(GlobalRule::VolatileTarget));
         }
-        if self.coherent && vulkan {
+        if self.coherent != CoherentScope::None && vulkan {
             return Err(BuildError::Global(GlobalRule::CoherentTarget));
         }
-        let coherent = if self.coherent {
-            shared_resources(&self.types, &self.globals)?
-        } else {
-            BTreeSet::new()
+        let coherent = match self.coherent {
+            CoherentScope::None => BTreeSet::new(),
+            CoherentScope::All => shared_resources(&self.types, &self.globals)?,
+            CoherentScope::Written => {
+                written_shared_resources(&self.types, &self.values, &self.globals, &blocks)?
+            }
         };
         Ok(TypedModule {
             types: self.types,
@@ -1481,6 +1498,167 @@ fn shared_resources(types: &Types, globals: &[GlobalVar]) -> BResult<BTreeSet<Gl
         if shared {
             let id = u32::try_from(i).map_err(|_| BuildError::IdSpaceExhausted)?;
             out.insert(GlobalId::new(id));
+        }
+    }
+    Ok(out)
+}
+
+fn interlocked_target_slot(slot: ResourceSlot) -> bool {
+    matches!(
+        slot.kind,
+        ResourceKind::TileAttachment(_)
+            | ResourceKind::Synthetic(
+                SyntheticBinding::Imageblock
+                    | SyntheticBinding::ShadowStencil
+                    | SyntheticBinding::DepthStandIn
+                    | SyntheticBinding::StencilStandIn
+                    | SyntheticBinding::TileMemory
+            )
+    )
+}
+
+fn written_shared_resources(
+    types: &Types,
+    values: &[ValueDef],
+    globals: &[GlobalVar],
+    blocks: &[Block],
+) -> BResult<BTreeSet<GlobalId>> {
+    use crate::spirv::ir::{Inst, RayQueryInst};
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Kind {
+        Buffer,
+        Image,
+    }
+
+    let mut candidates: Vec<(GlobalId, Kind, ResourceSlot)> = Vec::new();
+    for (i, gv) in globals.iter().enumerate() {
+        let GlobalKind::Resource(slot) = gv.kind else {
+            continue;
+        };
+        let kind = match gv.class {
+            StorageClass::StorageBuffer => Some(Kind::Buffer),
+            StorageClass::UniformConstant => {
+                let mut ty = gv.pointee;
+                if let Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } = types.get(ty)? {
+                    ty = *elem;
+                }
+                matches!(
+                    types.get(ty)?,
+                    Type::Image(ImageType {
+                        usage: ImageUsage::Storage,
+                        dim,
+                        ..
+                    }) if *dim != Dim::SubpassData
+                )
+                .then_some(Kind::Image)
+            }
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let id = u32::try_from(i).map_err(|_| BuildError::IdSpaceExhausted)?;
+            candidates.push((GlobalId::new(id), kind, slot));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let mut from: BTreeMap<Value, Value> = BTreeMap::new();
+    for b in blocks {
+        for node in &b.insts {
+            let Some(r) = node.result else { continue };
+            match &node.inst {
+                Inst::AccessChain { base, .. } => {
+                    from.insert(r, *base);
+                }
+                Inst::ImageTexelPointer { image, .. } => {
+                    from.insert(r, *image);
+                }
+                Inst::Load { ptr, .. } => {
+                    let ty = values
+                        .get(r.index())
+                        .ok_or(BuildError::Dangling(Dangling::Value(r)))?
+                        .ty;
+                    if matches!(types.get(ty)?, Type::Image(_)) {
+                        from.insert(r, *ptr);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let root = |mut v: Value| -> BResult<Option<GlobalId>> {
+        for _ in 0..=from.len() {
+            let def = values
+                .get(v.index())
+                .ok_or(BuildError::Dangling(Dangling::Value(v)))?;
+            match def.origin {
+                ValueOrigin::Global(g) => return Ok(Some(g)),
+                ValueOrigin::Inst(_) => match from.get(&v) {
+                    Some(b) => v = *b,
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    };
+
+    let mut written: BTreeSet<GlobalId> = BTreeSet::new();
+    let mut every: BTreeSet<Kind> = BTreeSet::new();
+    let mut mark_write = |v: Value, kind: Kind| -> BResult<()> {
+        match root(v)? {
+            Some(g) => {
+                written.insert(g);
+            }
+            None => {
+                every.insert(kind);
+            }
+        }
+        Ok(())
+    };
+
+    for b in blocks {
+        for node in &b.insts {
+            match &node.inst {
+                Inst::Store { ptr, .. }
+                | Inst::AtomicStore { ptr, .. }
+                | Inst::Atomic { ptr, .. }
+                | Inst::AtomicCompareExchange { ptr, .. } => {
+                    let ty = values
+                        .get(ptr.index())
+                        .ok_or(BuildError::Dangling(Dangling::Value(*ptr)))?
+                        .ty;
+                    if let Type::Pointer { class, .. } = types.get(ty)? {
+                        match class {
+                            StorageClass::StorageBuffer => mark_write(*ptr, Kind::Buffer)?,
+                            StorageClass::Image => mark_write(*ptr, Kind::Image)?,
+                            _ => {}
+                        }
+                    }
+                }
+                Inst::ImageWrite { image, .. } => mark_write(*image, Kind::Image)?,
+                Inst::RayQuery(
+                    RayQueryInst::Initialize { .. }
+                    | RayQueryInst::Proceed { .. }
+                    | RayQueryInst::Confirm { .. },
+                ) => {}
+                _ => {}
+            }
+        }
+    }
+
+    let written_slots: BTreeSet<ResourceSlot> = candidates
+        .iter()
+        .filter(|(g, _, _)| written.contains(g))
+        .map(|(_, _, slot)| *slot)
+        .collect();
+    let mut out = BTreeSet::new();
+    for (g, kind, slot) in candidates {
+        if every.contains(&kind) || written_slots.contains(&slot) || interlocked_target_slot(slot) {
+            out.insert(g);
         }
     }
     Ok(out)

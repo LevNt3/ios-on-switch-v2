@@ -32,9 +32,7 @@ struct FencePageRegionsTest: HWTest {
     static let surfaces = GPUConnection.FencePage.promiseWords, rounds = 3
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let connection = GPUConnection() else { throw TestFailure("no TegraGM20B connection") }
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
@@ -97,14 +95,7 @@ struct FencePageRegionsTest: HWTest {
             withExtendedLifetime(surfaces) {}
         }
         for _ in 0 ..< Self.surfaces {
-            let rowBytes = PromiseAnchors.side * 4
-            let properties: [IOSurfacePropertyKey: Any] = [
-                .width: PromiseAnchors.side, .height: PromiseAnchors.side, .bytesPerElement: 4,
-                .bytesPerRow: rowBytes, .allocSize: rowBytes * PromiseAnchors.side, .pixelFormat: 0x4247_5241,
-            ]
-            guard let surface = IOSurface(properties: properties) else {
-                throw TestFailure("IOSurface creation failed")
-            }
+            let surface = try GPU.makeBGRA8Surface(width: PromiseAnchors.side, height: PromiseAnchors.side)
             surfaces.append(surface)
             handles.append(try PromiseCancelPathTest.imported(surface, connection))
         }

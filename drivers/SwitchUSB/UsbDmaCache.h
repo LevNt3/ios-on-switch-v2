@@ -26,6 +26,7 @@ enum class UsbDmaCacheOp {
     None,
     Clean,               // write dirty lines back to memory, keep them
     CleanAndInvalidate,  // write dirty lines back, then drop every line
+    Invalidate,          // drop clean/speculative lines after device DMA writes
 };
 
 struct UsbDmaPlan {
@@ -69,5 +70,5 @@ constexpr UsbDmaPlan usbDmaPlan(bool cacheable, bool deviceMayWrite, bool wholeL
     // its command and status blocks in one buffer), and copying less than a line costs next to nothing.
     if (!wholeLines)
         return {true, UsbDmaCacheOp::None, UsbDmaCacheOp::None};
-    return {false, UsbDmaCacheOp::CleanAndInvalidate, UsbDmaCacheOp::CleanAndInvalidate};
+    return {false, UsbDmaCacheOp::CleanAndInvalidate, UsbDmaCacheOp::Invalidate};
 }

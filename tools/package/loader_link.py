@@ -29,8 +29,8 @@ def validate_elf(data: bytes) -> dict:
     if len(data) < 64 or data[:6] != b'\x7fELF\x02\x01':
         raise ValueError('expected little-endian ELF64')
     header = struct.unpack_from('<HHIQQQIHHHHHH', data, 16)
-    etype, machine, version, entry, phoff = header[:5]
-    phsize, phnum = header[8:10]
+    etype, machine, version, entry, phoff, shoff = header[:6]
+    phsize, phnum, shsize, shnum = header[8:12]
     if (etype, machine, version, entry) != (2, 183, 1, LOAD):
         raise ValueError('ELF must be an AArch64 executable with entry 0xA0000000')
     if phsize != 56 or not 1 <= phnum <= 32 or phoff + phsize * phnum > len(data):
@@ -53,6 +53,13 @@ def validate_elf(data: bytes) -> dict:
         segments.append((virt, memsz, flags))
     if not segments or not any(virt == LOAD and flags & 1 for virt, _, flags in segments):
         raise ValueError('ELF entry is not covered by an executable load segment')
+    if shnum:
+        if shnum >= 0xFF00 or shsize != 64 or shoff + shsize * shnum > len(data):
+            raise ValueError('invalid ELF section header table')
+        for index in range(shnum):
+            sh_type = struct.unpack_from('<I', data, shoff + index * shsize + 4)[0]
+            if sh_type in (4, 9, 19):  # SHT_RELA, SHT_REL, SHT_RELR
+                raise ValueError('unresolved loader relocations')
     return {'footprint_end': max(virt + memsz for virt, memsz, _ in segments)}
 
 
@@ -102,9 +109,6 @@ def main() -> None:
         subprocess.run([args.objcopy, '-O', 'binary', elf, flat], check=True)
         if flat.stat().st_size > SD_REFERENCE - LOAD:
             raise too_big('loader file overlaps the fixed SD reference page', args.readelf, args.objects)
-        report = subprocess.run([args.readelf, '-h', '-l', '-r', '-s', elf], check=True, capture_output=True, text=True)
-        if 'There are no relocations in this file.' not in report.stdout:
-            raise SystemExit('unresolved loader relocations')
         image = legacy_image(flat.read_bytes(), Header(os_type=5, kind=2, name='Loader', load=LOAD, entry=LOAD))
         args.out.write_bytes(image)
 

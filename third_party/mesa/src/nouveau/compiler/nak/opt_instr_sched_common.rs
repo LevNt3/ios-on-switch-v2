@@ -394,7 +394,7 @@ pub fn calc_statistics(g: &mut DepGraph) -> Vec<usize> {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReadyInstr {
-    cycles_to_end: u32,
+    pub(crate) cycles_to_end: u32,
 
     // We use the original instruction order as a final tie-breaker, the idea
     // being that the original schedule is often not too bad. Since we're

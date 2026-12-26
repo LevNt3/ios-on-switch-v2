@@ -47,11 +47,7 @@ struct StorageOffsetScene: GPUScene {
             vertex: "device_textured_vertex", fragment: "nearest_fragment", format: .rgba8Unorm
         )
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             encoder.setRenderPipelineState(pipeline)
             encoder.setVertexBuffer(cornerBuffer, offset: cornerOffset, index: 0)
             encoder.setVertexBuffer(uvBuffer, offset: uvOffset, index: 1)
@@ -108,11 +104,7 @@ struct PixelSamplerScene: GPUScene {
             }
             let target = try gpu.texture(.rgba8Unorm, size, size)
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .dontCare
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
                 encoder.setRenderPipelineState(pipeline)
                 var corners = GPU.fullScreen
                 var uvs = uvs
@@ -288,11 +280,7 @@ struct CubicSamplerScene: GPUScene {
             try await gpu.upload(picture.samples.map { UInt8(($0 * 255).rounded()) }, to: texture, bytesPerRow: s * 4)
             let out = try gpu.texture(.rgba8Unorm, t, t)
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = out
-                pass.colorAttachments[0].loadAction = .dontCare
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(out, load: .dontCare))!
                 encoder.setRenderPipelineState(pipeline)
                 var corners = GPU.fullScreen
                 var uvs: [SIMD2<Float>] = [SIMD2(0, 1), SIMD2(1, 1), SIMD2(0, 0), SIMD2(1, 0)]

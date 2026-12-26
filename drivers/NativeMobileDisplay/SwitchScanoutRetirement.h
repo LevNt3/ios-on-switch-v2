@@ -18,9 +18,9 @@ bool scanoutStorageRetired()
            (pitch && overlays && !(dc[kDcStateControl] & (kWinAActReq | kWinBActReq | kWinCActReq)));
 }
 
-void retireScanoutStorage()
+void beginRetireScanoutStorage()
 {
-    if (hwSuspended)
+    if (__atomic_load_n(&hwSuspended, __ATOMIC_ACQUIRE))
         panic("SwitchDisplay: cannot retire scanout storage while DC is powered off");
     __atomic_store_n(&scanoutQuiescing, true, __ATOMIC_RELEASE);
     restorePitchWindow();
@@ -30,18 +30,34 @@ void retireScanoutStorage()
     dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate | kWinBUpdate | kWinCUpdate;
     dc[kDcStateControl] = kGeneralActReq | kWinAActReq | kWinBActReq | kWinCActReq;
     unmaskFrameEnd();
+}
+
+template <class Check> void waitRetireScanoutStorage(Check retired)
+{
     uint64_t deadline = 0;
     clock_interval_to_deadline(kFlipDeadlineMS, kMillisecondScale, &deadline);
-    while (!scanoutStorageRetired()) {
+    while (!retired()) {
         const uint64_t seen = __atomic_load_n(&scanoutStopFrames, __ATOMIC_ACQUIRE);
         assert_wait_deadline(reinterpret_cast<event_t>(&scanoutStopFrames), THREAD_UNINT, deadline);
-        // The filter remains live while this thread holds the gate, including between the first check and wait registration.
-        if (scanoutStorageRetired() || __atomic_load_n(&scanoutStopFrames, __ATOMIC_ACQUIRE) != seen) {
+        if (retired() || __atomic_load_n(&scanoutStopFrames, __ATOMIC_ACQUIRE) != seen) {
             clear_wait(current_thread(), THREAD_AWAKENED);
             continue;
         }
-        if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && !scanoutStorageRetired())
+        if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && !retired())
             panic("SwitchDisplay: scanout storage remains active after %u ms", kFlipDeadlineMS);
     }
+}
+
+void endRetireScanoutStorage()
+{
     __atomic_store_n(&scanoutQuiescing, false, __ATOMIC_RELEASE);
+}
+
+void retireScanoutStorage()
+{
+    beginRetireScanoutStorage();
+    waitRetireScanoutStorage([this] {
+        return scanoutStorageRetired();
+    });
+    endRetireScanoutStorage();
 }

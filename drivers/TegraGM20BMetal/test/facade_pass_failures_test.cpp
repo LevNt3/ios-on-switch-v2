@@ -130,11 +130,45 @@ void aShaderTestedDepth16ScratchWithNoHeaderLeft()
     aShaderTestedDepth16WithNoHeaderLeft(false);
 }
 
-// A memoryless colour beside a stored one: its backing takes a header the device has none of
+// A state of two BGRA8 colours the compiler makes writing colour 0's four channels (SET_CT_WRITE(0))
+id<MTLRenderPipelineState> writingColour0(RenderCompiler &compiler, id<MTLDevice> __strong &device)
+{
+    compiler.shapes = [](const gm20b::CompileRequest &, gm20b::RuntimeRecord &record) {
+        record.blob = {0x1a00, 0x1111};
+    };
+    id<MTLLibrary> library =
+        served(compiler, "memoryless-backing", writePack(packKey(MTLPixelFormatBGRA8Unorm)), device);
+    if (!library)
+        return nil;
+    MTLRenderPipelineDescriptor *d = descriptor(library, MTLPixelFormatBGRA8Unorm);
+    d.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:d error:nil];
+    __unsafe_unretained SwitchMetalPipeline *made = (SwitchMetalPipeline *)state;
+    return made && made->_raw && (made->_raw->writeBits & 1) ? state : nil;
+}
+
+void (^aQuad(id<MTLRenderPipelineState> state))(id<MTLRenderCommandEncoder>)
+{
+    return ^(id<MTLRenderCommandEncoder> e) {
+        const float vertices[16] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1};
+        const float transform[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        const float colour[4] = {0.25f, 0.5f, 0.75f, 1};
+        [e setRenderPipelineState:state];
+        [e setVertexBytes:vertices length:sizeof vertices atIndex:0];
+        [e setVertexBytes:transform length:sizeof transform atIndex:2];
+        [e setFragmentBytes:colour length:sizeof colour atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    };
+}
+
+// A memoryless colour a draw writes, beside a stored one: its backing takes a header the device has none of (a
+// memoryless colour no draw touches takes no backing: attachment_lifetime.h canElideMemorylessColor)
 void aMemorylessColoursBackingWithNoHeaderLeft()
 {
-    id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm)));
-    ASSERT_TRUE(device != nil);
+    RenderCompiler compiler;
+    id<MTLDevice> device = nil;
+    id<MTLRenderPipelineState> state = writingColour0(compiler, device);
+    ASSERT_TRUE(state != nil);
     id<MTLTexture> memoryless =
                        attachmentTexture(device, MTLPixelFormatBGRA8Unorm, 64, 64, 1, MTLStorageModeMemoryless),
                    stored = attachmentTexture(device, MTLPixelFormatBGRA8Unorm, 64, 64),
@@ -149,7 +183,7 @@ void aMemorylessColoursBackingWithNoHeaderLeft()
     p.colorAttachments[1].storeAction = MTLStoreActionStore;
     NSMutableArray *held = takeEveryHeader(device, viewed);
     ASSERT_EQ(headersLeft(device), 0u);
-    expectFailed(device, run(device, p), "enc.pass", MTLCommandBufferErrorOutOfMemory,
+    expectFailed(device, run(device, p, aQuad(state)), "enc.pass", MTLCommandBufferErrorOutOfMemory,
                  "no memory for a pass's attachment backing: MTLCommandBufferErrorOutOfMemory (MTLCommandBuffer.h)");
     EXPECT_GT(held.count, 0u);
 }

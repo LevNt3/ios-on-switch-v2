@@ -1,0 +1,38 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+exports_files([
+    "emit.go",
+    "version.go",
+])
+
+go_library(
+    name = "profilegen",
+    srcs = [
+        "classes.go",
+        "collect.go",
+        "discover.go",
+        "emit.go",
+        "features.go",
+        "generate.go",
+        "objc.go",
+        "realize.go",
+        "references.go",
+        "source.go",
+        "swift_metadata.go",
+        "symbols.go",
+        "validate.go",
+        "version.go",
+        "vm.go",
+    ],
+    importpath = "github.com/londek/ipadecrypt/internal/store/profilegen",
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+    deps = [
+        "//drivers/SwitchFairPlay/modern/internal/sap/assets",
+        "//drivers/SwitchFairPlay/modern/internal/sap/machimage",
+        "//drivers/SwitchFairPlay/modern/internal/sap/unicorn",
+        "//drivers/SwitchFairPlay/modern/internal/store/profile/format",
+        "@com_github_blacktop_go_macho//:go-macho",
+        "@com_github_klauspost_compress//zstd",
+        "@net_howett_plist//:plist",
+    ],
+)

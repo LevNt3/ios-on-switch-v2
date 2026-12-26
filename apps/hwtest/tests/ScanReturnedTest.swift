@@ -22,9 +22,7 @@ struct ScanReturnedTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let (before, unread) = Self.totals()
         guard !before.isEmpty else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(KernelSysctl.unreadable("kern.switch_scan_*", unread), metrics)
+            return KernelSysctl.skipOutcome("kern.switch_scan_*", unread)
         }
         let done = Waiter<Bool>()
         let recorder = await context.onStage(fullScreen: true) { stage -> PacingRecorder in
@@ -60,17 +58,8 @@ struct ScanReturnedTest: HWTest {
         )
     }
 
-    /// kern.switch_scan_* by name, and the errno of the first that could not be read.
     static func totals() -> (values: [String: Int], unread: Int32) {
-        var values: [String: Int] = [:]
-        var unread: Int32 = 0
-        for name in counters {
-            switch KernelSysctl.integer("kern.switch_scan_" + name, as: Int32.self) {
-            case .value(let value): values[name] = Int(value)
-            case .failed(let error): if unread == 0 { unread = error }
-            }
-        }
-        return (values, unread)
+        KernelSysctl.totals(counters) { "kern.switch_scan_" + $0 }
     }
 }
 
@@ -100,10 +89,7 @@ final class BlurScroller: NSObject {
     }
 
     func start() {
-        let link = CADisplayLink(target: self, selector: #selector(step))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
-        link.add(to: .main, forMode: .common)
-        self.link = link
+        link = CADisplayLink.make60Hz(target: self, selector: #selector(step))
     }
 
     @objc private func step() {

@@ -34,6 +34,7 @@ struct switch_gpu_event_signal : SwitchGpuEventRecord {
 
 struct switch_gpu_event {
 	switch_gpu_event *next;
+	IOLock *lock;
 	OSObject *native;
 	switch_gpu_event_signal *signals;
 	struct switch_gpu_event_watch *watches;
@@ -99,3 +100,35 @@ void switch_gpu_events_dispose();
 // One event record from the pool, counted against the calling task unless it is a compositor's (`quota` 0)
 bool switch_gpu_events_reserve(uint32_t *quota);
 void switch_gpu_events_unreserve(uint32_t quota);
+
+inline bool switchGpuTokensEqual(const switch_gpu_backing_token &a,
+				 const switch_gpu_backing_token &b)
+{
+	return a.engine == b.engine && a.queue == b.queue &&
+	       a.reset_generation == b.reset_generation && a.value == b.value;
+}
+
+inline switch_gpu_event_signal *switchGpuEventFindSignalLocked(const switch_gpu_event *event,
+							       uint64_t value)
+{
+	switch_gpu_event_signal *chosen = nullptr;
+	for (auto *signal = event->signals; signal; signal = signal->next)
+		if (signal->value >= value && (!chosen || signal->value < chosen->value))
+			chosen = signal;
+	return chosen;
+}
+
+inline int switchGpuBindBackingToken(switch_gpu_backing_token &dst, bool &bound,
+				     const switch_gpu_backing_token *token)
+{
+	if (!token || !token->engine)
+		return -22;
+	if (bound)
+		return switchGpuTokensEqual(dst, *token) ? 0 : -22;
+	const int result = switch_gpu_backing_token_retain(token);
+	if (result)
+		return result;
+	dst = *token;
+	bound = true;
+	return 0;
+}

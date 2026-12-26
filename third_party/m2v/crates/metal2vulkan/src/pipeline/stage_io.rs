@@ -57,6 +57,7 @@ const COLOR: u8 = 2;
 const VIEWPORT_INDEX: u8 = 3;
 const RENDER_TARGET_ARRAY_INDEX: u8 = 4;
 const WINDOW_DEPTH: u8 = 5;
+const AMPLIFICATION_ID: u8 = 6;
 
 impl VaryingKey {
     /// The key of the user varying with AIR user key `k` (vertex output and fragment input).
@@ -98,6 +99,12 @@ impl VaryingKey {
     /// its draw's depth test itself at more than one sample reads (`IoRole::WindowDepth`).
     pub fn window_depth() -> VaryingKey {
         VaryingKey(AirUserKey(vec![WINDOW_DEPTH].into()))
+    }
+
+    /// The key of the flat amplification id a vertex function compiled under
+    /// `AmplificationDraws::instanced` writes for its fragment function (`IoRole::AmplificationId`).
+    pub fn amplification_id() -> VaryingKey {
+        VaryingKey(AirUserKey(vec![AMPLIFICATION_ID].into()))
     }
 }
 
@@ -609,6 +616,9 @@ pub enum IoRole {
     /// sample, which reads it at its sample and at the pixel centre to compute each sample's
     /// depth (`lower::fragment`'s `depth_test`).
     WindowDepth,
+    /// The flat amplification id a vertex function compiled under `AmplificationDraws::instanced`
+    /// writes for its fragment function.
+    AmplificationId,
 }
 
 impl IoRole {
@@ -621,6 +631,7 @@ impl IoRole {
                 | IoRole::ViewportIndex
                 | IoRole::RenderTargetArrayIndex
                 | IoRole::WindowDepth
+                | IoRole::AmplificationId
         )
     }
 }

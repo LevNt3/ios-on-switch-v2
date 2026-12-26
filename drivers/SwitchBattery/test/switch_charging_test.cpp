@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <typeinfo>
 #include <gtest/gtest.h>
@@ -43,6 +44,9 @@ extern "C" void switch_sensors_note(void)
 {
     ++gSensorNotes;
 }  // SwitchSensors (SwitchPower.h)
+
+extern "C" void switch_thermal_dock_changed(void)
+{}
 
 static std::vector<unsigned> gWakeEvents;
 
@@ -653,6 +657,97 @@ extern "C" int tegra_i2c_write(unsigned bus, uint8_t addr, uint8_t reg, const vo
     return TEGRA_I2C_ENACK;
 }
 
+struct AsyncI2cItem {
+    unsigned bus;
+    tegra_i2c_request *req;
+};
+
+static std::deque<AsyncI2cItem> gAsyncI2cQueue;
+
+extern "C" int tegra_i2c_submit_async(unsigned bus, struct tegra_i2c_request *req)
+{
+    if (!req || !req->complete)
+        return TEGRA_I2C_EINVAL;
+    gAsyncI2cQueue.push_back({bus, req});
+    return TEGRA_I2C_OK;
+}
+
+extern "C" int tegra_i2c_read_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg, void *buf,
+                                    size_t len, tegra_i2c_callback complete, void *ctx)
+{
+    if (!req || !buf || !len || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->reg_buf[0] = reg;
+    req->addr = addr;
+    req->tx = req->reg_buf;
+    req->txlen = 1;
+    req->rx = buf;
+    req->rxlen = len;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+extern "C" int tegra_i2c_write_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg,
+                                     const void *buf, size_t len, tegra_i2c_callback complete, void *ctx)
+{
+    if (!req || len > TEGRA_I2C_MAX_REG_WRITE || (len && !buf) || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->reg_buf[0] = reg;
+    if (len)
+        std::memcpy(req->reg_buf + 1, buf, len);
+    req->addr = addr;
+    req->tx = req->reg_buf;
+    req->txlen = len + 1;
+    req->rx = nullptr;
+    req->rxlen = 0;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+static bool drainAsync()
+{
+    bool progress = false;
+    for (int round = 0; round < 1000; ++round) {
+        bool any = false;
+        if (!gAsyncI2cQueue.empty()) {
+            const AsyncI2cItem item = gAsyncI2cQueue.front();
+            gAsyncI2cQueue.pop_front();
+            tegra_i2c_request *req = item.req;
+            const auto *tx = static_cast<const uint8_t *>(req->tx);
+            int status = TEGRA_I2C_EINVAL;
+            if (req->rx && req->rxlen && tx && req->txlen == 1)
+                status = tegra_i2c_read(item.bus, req->addr, tx[0], req->rx, req->rxlen);
+            else if (tx && req->txlen >= 1)
+                status = tegra_i2c_write(item.bus, req->addr, tx[0], tx + 1, req->txlen - 1);
+            if (req->complete)
+                req->complete(req->ctx, status);
+            any = true;
+            progress = true;
+            continue;
+        }
+        for (auto *s : IOInterruptEventSource::all) {
+            if (!s->provider && s->enabled && s->pending) {
+                s->pending = false;
+                s->action(s->owner, s, 1);
+                any = true;
+                progress = true;
+                break;
+            }
+        }
+        if (!any)
+            return progress;
+    }
+    check(false, "async I2C never settles");
+    return progress;
+}
+
+static void drainAsyncHook()
+{
+    (void)drainAsync();
+}
+
 extern "C" IOService *tegra_gpio_interrupt_nub(unsigned gpio, unsigned)
 {
     if (!gNubs[gpio])
@@ -668,6 +763,15 @@ extern "C" void tegra_gpio_describe(unsigned gpio, char *buffer, size_t size)
 extern "C" int tegra_gpio_config(unsigned gpio)  // SwitchPD's report: an output at its last value
 {
     return 1 | 2 | (gOutputs[gpio] ? 4 : 0);
+}
+
+extern "C" int tegra_gpio_read(unsigned gpio)
+{
+    if (gpio == TEGRA_GPIO_PK4)
+        return gPd.alert ? 0 : 1;
+    if (gpio == TEGRA_GPIO_PY0)
+        return gGauge.line ? 1 : 0;
+    return 1;
 }
 
 extern "C" int tegra_gpio_output(unsigned gpio, int value)
@@ -698,7 +802,17 @@ static void deliver()
 {
     for (int round = 0; round < 200; ++round) {
         gGauge.update();
-        bool any = false;
+        bool any = drainAsync();
+        for (auto *c : gThreadCalls) {
+            if (c->pending) {
+                c->pending = false;
+                c->fn(c->p0, nullptr);
+                any = true;
+                break;
+            }
+        }
+        if (any)
+            continue;
         if (gPd.alert) {
             if (auto *s = sourceFor(TEGRA_GPIO_PK4); s && s->enabled) {
                 any = true;
@@ -772,6 +886,18 @@ static unsigned iinlim()
     return charge::bq::decodeInputLimit(gCharger.reg[0]);
 }
 
+// [IOS-TIER]: PowerLog on 24B119 logs an error for an AdapterDetails without AdapterPowerTier; 21H461's is unchanged.
+static bool adapterTier(long long want)
+{
+    const auto &numbers = battery()->adapter.numbers;
+#if SWITCH_IPSW_KIND_24B119
+    return numbers.count("AdapterPowerTier") && numbers.at("AdapterPowerTier") == want;
+#else
+    (void)want;
+    return !numbers.count("AdapterPowerTier");
+#endif
+}
+
 static void nintendoBoot()
 {
     bootWithNintendoCharger();
@@ -791,12 +917,13 @@ static void nintendoBoot()
           "RDO: PDO 2, 1.2 A op, 2.6 A max, USB comms, no suspend");
     check(!logHas("SwitchPD: contract"), "not published before 2 s");
     check(iinlim() == 500, "input limit as detected until the contract is published");
+    check(adapterTier(charge::kAdapterTierNone), "a USB-PD source is no slow charger while its contract is pending");
     const size_t mark = gLog.size();
     const uint64_t slept = gSleptMS, delayed = gDelayedUS;
     advance(2300);
     check(logHas("IOLog: SwitchPD: contract 15 V 1.2 A (5 V 1.5 A, *15 V 2.6 A)", mark), "contract line");
     check(iinlim() == 1200, "input limit 1200 mA: " + std::to_string(iinlim()));
-    check(gSleptMS - slept >= 1 && gDelayedUS == delayed, "raised in steps 1 ms apart, asleep between them");
+    check(gSleptMS == slept && gDelayedUS == delayed, "raised in steps 1 ms apart by timer, no IOSleep or IODelay");
     check(
         logHas("IOLog: SwitchBattery: input limit 1200 mA (was 500 mA): USB-PD contract 15000 mV; read back REG00 0x34 "
                "(IINLIM 1200 mA, VINDPM 4360 mV) REG02 0x60 (ICHG 2048 mA)",
@@ -808,6 +935,7 @@ static void nintendoBoot()
               ps->adapter.numbers["AdapterVoltage"] == 15000 && ps->adapter.numbers["Current"] == 1200 &&
               ps->adapter.numbers["Watts"] == 18,
           "adapter details 15 V 1.2 A 18 W");
+    check(adapterTier(charge::kAdapterTierFull), "18 W feeds the full charge rate");
     {
         // 17 characters of Apple's serial alphabet from the digest's first 17 bytes, digit or letter but I and O.
         static const char kAlphabet[] = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -895,6 +1023,9 @@ static void hotplug()
     gCharger.unplug();
     gPd.unplug();
     advance(500);
+    check(battery()->adapter.numbers["FamilyCode"] == kIOPSFamilyCodeDisconnected &&
+              adapterTier(charge::kAdapterTierNone),
+          "no adapter: family disconnected, tier none");
     gCharger.plug(3000, 2);
     gPd.sink({}, 0, 0x8);
     advance(500);
@@ -910,6 +1041,7 @@ static void hotplug()
     advance(500);
     check(iinlim() == 500 && !(gCharger.reg[0] & 0x80), "USB host: 500 mA, Hi-Z off: " + hex(gCharger.reg[0]));
     check(battery()->adapter.numbers["FamilyCode"] == kIOPSFamilyCodeUSBHost, "family USB host");
+    check(adapterTier(charge::kAdapterTierSlow), "a 500 mA host port is a slow charger");
     // A Mac: PD 5 V 3 A.
     gCharger.unplug();
     gPd.unplug();
@@ -1905,6 +2037,7 @@ static void zeroBudgetPowerdHold()
               battery()->adapter.numbers.count(kIOPMPSAdapterDetailsWattsKey) &&
               battery()->adapter.numbers[kIOPMPSAdapterDetailsWattsKey] == 0,
           "powerd-held input also publishes zero usable power while retaining raw attachment");
+    check(adapterTier(charge::kAdapterTierNone), "an isolated input is no slow charger");
     check(setProperty("ExternalConnected", true) == kIOReturnSuccess, "powerd DisableInflow released");
     advance(300);
     check((gCharger.reg[0] & charge::bq::kHiZ) == 0 && iinlim() == 1500,
@@ -2094,6 +2227,17 @@ static void policy()
     check(temperatureWindow(Zone::Normal, 3000) == (51u << 8 | 17u), "normal window");
     check(temperatureWindow(Zone::Hot, 6000) == (127u << 8 | 50u), "hot window");
     check(chargerSetting(Zone::Cool).reg02 == 0x10 && chargerSetting(Zone::Hot).reg02 == 0x00, "zone ICHG");
+
+    check(sleepSocAlertThreshold(true, 50) == 0xff00u, "external power disables sleep SOC alert");
+    check(sleepSocAlertThreshold(false, 50) == 0xff02u, "normal sleep SOC alert at 2%");
+    check(sleepSocAlertThreshold(false, 2) == 0xff01u, "2% sleep steps SOC alert down to 1%");
+    check(sleepSocAlertThreshold(false, 1) == 0xff00u, "1% sleep defers to voltage alert");
+    check(sleepVoltageAlertThreshold(true, 3800) == 0xff00u, "external power disables sleep voltage alert");
+    check(sleepVoltageAlertThreshold(false, 3800) == (0xff00u | (3300u / 20u)), "normal sleep VAlrt at 3300 mV");
+    check(sleepVoltageAlertThreshold(false, 3330) == (0xff00u | (3270u / 20u)),
+          "near-critical sleep steps VAlrt down instead of disabling");
+    check(sleepVoltageAlertThreshold(false, 3150) == (0xff00u | (3100u / 20u)), "VAlrt clamps at 3100 mV hard floor");
+    check(sleepVoltageAlertThreshold(false, 3140) == 0xff00u, "below hard floor margin disables VAlrt");
 }
 
 // iPadOS 27 reads the battery as an AppleSmartBattery with an AppleSmartBatteryPack under it and an
@@ -2187,9 +2331,13 @@ static void batteryPack()
 
 // SwitchBatteryStore.h's NVRAM: what IODTNVRAM holds, by variable.
 static std::map<std::string, std::vector<uint8_t>> gNvram;
+static bool gNvramReadInGate = false;
+static bool gNvramWriteInGate = false;
 
 bool switch_battery_nvram_read(const char *key, uint8_t *bytes, size_t *length)
 {
+    if (auto *ps = battery(); ps && ps->getWorkLoop() && ps->getWorkLoop()->inGateDepth > 0)
+        gNvramReadInGate = true;
     auto it = gNvram.find(key);
     if (it == gNvram.end() || it->second.size() > *length)
         return false;
@@ -2202,6 +2350,8 @@ static bool gNvramFull;  // every write refused, as a full NVRAM bank refuses it
 
 bool switch_battery_nvram_write(const char *key, const uint8_t *bytes, size_t length)
 {
+    if (auto *ps = battery(); ps && ps->getWorkLoop() && ps->getWorkLoop()->inGateDepth > 0)
+        gNvramWriteInGate = true;
     if (gNvramFull)
         return false;
     gNvram[key] = std::vector<uint8_t>(bytes, bytes + length);
@@ -2353,6 +2503,7 @@ static void run(void (*scenario)())
 {
     switch_ios::test::ExpectPassesInFreshProcess([scenario] {
         gCharger.gauge = &gGauge;
+        gAsyncDrainHook = &drainAsyncHook;
         try {
             scenario();
         } catch (const Panic &p) {
@@ -2536,10 +2687,13 @@ static void exitAsFound()
     stubSystemPowerMessage(kIOMessageSystemWillSleep);
     check((gPd.config2 & 0x1f) == 0xe && gPd.dpAlertEnable == 0, "sleep puts nothing back");
     stubSystemPowerMessage(kIOMessageSystemWillRestart);
-    check(gPd.config1 == 0x00e0 && gPd.config2 == 0x0010 && gPd.dpAlertEnable == 0x0003 && gPd.alertEnable[1] == 0xfb &&
+    check((gPd.config2 & 0x1f) == 0xe && gPd.dpAlertEnable == 0,
+          "phase-1 power notification waits for coordinated shutdown");
+    switch_pd_shutdown();
+    check(gPd.config1 == 0xc0e0 && gPd.config2 == 0x0010 && gPd.dpAlertEnable == 0x0003 && gPd.alertEnable[1] == 0xfb &&
               gPd.vendor == 0x4,
-          "every setting as found: CONFIG1 " + hex(gPd.config1) + " CONFIG2 " + hex(gPd.config2) + " DP_ALERT_EN " +
-              hex(gPd.dpAlertEnable) + " VENDOR_CONFIG " + hex(gPd.vendor));
+          "every setting as found (source switches kept off): CONFIG1 " + hex(gPd.config1) + " CONFIG2 " +
+              hex(gPd.config2) + " DP_ALERT_EN " + hex(gPd.dpAlertEnable) + " VENDOR_CONFIG " + hex(gPd.vendor));
     check(logHas("SwitchPD: BM92T36 settings back as found"), "one line");
     const size_t commands = gPd.commands.size();
     gPd.alert |= 0x1000 | 0x4000;  // a late contract: nothing answers it any more
@@ -2560,6 +2714,8 @@ static void exitAfterFaultReset()
     advance(150);
     check((gPd.config2 & 0xf) == 0xe, "role swaps set again after the reset");
     stubSystemPowerMessage(kIOMessageSystemWillPowerOff);
+    check((gPd.config2 & 0xf) == 0xe, "phase-1 notification defers to switch_pd_shutdown");
+    switch_pd_shutdown();
     check(gPd.config2 == 0 && (gPd.vendor & 0x4) == 0 && ((gPd.config1 >> 14) & 3u) == 3u, "as found at start");
 }
 
@@ -2799,3 +2955,88 @@ TEST(SwitchCharging, SourceSwapsUs)
 {
     run(sourceSwapsUs);
 }
+
+static void auditAsyncRampAndLeeway()
+{
+    bootWithNintendoCharger();
+    IOTimerEventSource *refresh = nullptr;
+    for (auto *timer : IOTimerEventSource::all) {
+        if (!refresh && dynamic_cast<IOPMPowerSource *>(timer->owner))
+            refresh = timer;
+    }
+    check(refresh != nullptr, "refresh timer");
+    if (!refresh)
+        return;
+    const unsigned runActionsBefore = battery()->getWorkLoop()->runActionCount;
+    const uint64_t sleptBefore = gSleptMS;
+    advance(2300);
+    check(iinlim() == 1200, "ramped to 1200 mA");
+    check(gSleptMS == sleptBefore, "ramp uses timer, zero IOSleep");
+    check(battery()->getWorkLoop()->runActionCount == runActionsBefore, "pdChanged does not runAction Battery loop");
+    check(refresh->lastOptions == kIOTimeOptionsWithLeeway && refresh->lastLeeway == 20000ull * NSEC_PER_MSEC,
+          "120 s refresh timer arms with 20 s leeway");
+    gPd.sink({PdChip::fixed(5000, 0)}, 0, 0x1000 | 0x4000);
+    gPd.status1 &= ~0x4000;
+    advance(10);
+    check((gCharger.reg[0] & charge::bq::kHiZ) != 0, "prepare_pd_input isolated charger");
+    check(battery()->getWorkLoop()->runActionCount == runActionsBefore,
+          "switch_battery_prepare_pd_input does not runAction Battery loop");
+}
+
+static void auditStopAndFreeTeardown()
+{
+    bootWithNintendoCharger();
+    advance(2300);
+    IOPMPowerSource *ps = battery();
+    check(ps != nullptr && ps->provider != nullptr, "battery started and attached");
+    if (!ps)
+        return;
+    IOService *prov = ps->provider;
+    ps->stop(prov);
+    ps->detach(prov);
+    check(battery() == nullptr, "battery stopped and freed");
+    SwitchPDState st = {};
+    check(switch_battery_prepare_pd_input(&st) == -1, "prepare_pd_input sees cleared gBatteryService");
+    gCharger.unplug();
+    gPd.unplug();
+    advance(300);
+    check(switch_battery_start() == 0, "battery restarts cleanly after stop/free");
+    advance(10);
+    check(battery() != nullptr, "restarted battery active");
+}
+
+#if SWITCH_IPSW_KIND_24B119
+static void auditNvramOffWorkLoop()
+{
+    gNvram[SWITCH_BATTERY_NVRAM_DATE_OF_FIRST_USE] = {0x00, 0xe1, 0x06, 0x6b, 0, 0, 0, 0};
+    bootWithNintendoCharger();
+    advance(2300);
+    switch_battery_data_mounted();
+    OSNumber *date = OSNumber::withNumber(1795569999, 64);
+    OSDictionary dict;
+    dict.setObject("DateOfFirstUse", date);
+    check(battery()->setProperties(&dict) == kIOReturnSuccess, "setProperties accepted");
+    advance(10);
+    date->release();
+    check(gNvram.count(SWITCH_BATTERY_NVRAM_DATE_OF_FIRST_USE) == 1, "saved to NVRAM");
+    check(!gNvramReadInGate, "NVRAM read ran off SwitchBattery work loop");
+    check(!gNvramWriteInGate, "NVRAM write ran off SwitchBattery work loop");
+}
+#endif
+
+TEST(SwitchCharging, AuditAsyncRampAndLeeway)
+{
+    run(auditAsyncRampAndLeeway);
+}
+
+TEST(SwitchCharging, AuditStopAndFreeTeardown)
+{
+    run(auditStopAndFreeTeardown);
+}
+
+#if SWITCH_IPSW_KIND_24B119
+TEST(SwitchCharging, AuditNvramOffWorkLoop)
+{
+    run(auditNvramOffWorkLoop);
+}
+#endif

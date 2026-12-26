@@ -5,6 +5,28 @@
 #import "TegraGM20BMetalStatesKey.h"
 #include "creation_cost.h"
 
+uint64_t gm20bKeepKeyPod(SwitchMetalPipeline *p, const SwitchMetalRenderPipelinePod &pod, SwitchMetalFunction *vertex,
+                         SwitchMetalFunction *fragment)
+{
+    p->_fields = pod.fields;
+    p->_vertexFunction = vertex;
+    p->_fragmentFunction = fragment;
+    if (__builtin_expect(pod.vertexLinkedFunctions != nil || pod.fragmentLinkedFunctions != nil, 0)) {
+        MTLLinkedFunctions *v = pod.vertexLinkedFunctions, *f = pod.fragmentLinkedFunctions;
+        NSArray *lists[4] = {v.functions, v.privateFunctions, f.functions, f.privateFunctions};
+        bool linked = false;
+        for (int k = 0; k < 4; k++)
+            if (lists[k].count) {
+                p->_linkedLists[k] = lists[k];
+                linked = true;
+            }
+        if (linked)
+            p->_linked = gm20bLinkedText(lists[0], lists[1], lists[2], lists[3]);
+    }
+    return gm20b::fastKey(p->_fields, vertex->_stageHash, fragment ? fragment->_stageHash : gm20b::kKeyNoStage,
+                          gm20b::linkedHash(p->_linked), gm20b::frameworkHash(vertex->_framework));
+}
+
 uint64_t gm20bKeepKey(SwitchMetalPipeline *p, MTLRenderPipelineDescriptor *d, SwitchMetalFunction *vertex,
                       SwitchMetalFunction *fragment)
 {

@@ -88,7 +88,7 @@ TEST_F(Backing, ADisplaySnapshotTakesThePromisesBehindALeaseTheWriteAdmissionIgn
 {
 	auto *b = promised();
 	switch_gpu_backing_token producer = {}, tokens[4] = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	ASSERT_EQ(switch_gpu_backing_snapshot_read_promises(b, &producer, &lease, tokens, 4), 1);
 	EXPECT_EQ(tokens[0].engine, uint32_t(SWITCH_GPU_ENGINE_PROMISE));
 	EXPECT_EQ(tokens[0].queue, kOffset);
@@ -98,11 +98,11 @@ TEST_F(Backing, ADisplaySnapshotTakesThePromisesBehindALeaseTheWriteAdmissionIgn
 	EXPECT_EQ(switch_gpu_backing_admission_ready(b, kWrite), 1);
 	ASSERT_EQ(admission.begin(&write, 1, nullptr, 0, nullptr, 0), 0);
 	admission.end();
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_promise_drop(b, kOffset);
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(b, &producer, &lease), 0);
 	EXPECT_EQ(admission.begin(&write, 1, nullptr, 0, nullptr, 0), -16);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(b);
 }
 
@@ -112,7 +112,7 @@ TEST_F(Backing, ThePromisedJobsOwnSubmissionGoesThroughAPromisedDisplayLease)
 {
 	auto *b = promised();
 	switch_gpu_backing_token producer = {}, tokens[4] = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	ASSERT_EQ(switch_gpu_backing_snapshot_read_promises(b, &producer, &lease, tokens, 4), 1);
 	EXPECT_EQ(switch_gpu_backing_conversion_ready(b, kWrite), 1);
 	switch_gpu_cpu_lease *conversion = nullptr;
@@ -121,11 +121,11 @@ TEST_F(Backing, ThePromisedJobsOwnSubmissionGoesThroughAPromisedDisplayLease)
 	const auto job = token(3, 4);
 	EXPECT_EQ(publish(b, kWrite, job), 0);
 	complete(job);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_promise_drop(b, kOffset);
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(b, &producer, &lease), 0);
 	EXPECT_EQ(publish(b, kWrite, token(3, 5)), -16);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(b);
 }
 
@@ -133,7 +133,7 @@ TEST_F(Backing, APlainSnapshotOfAPromisedSurfaceIsAPromisedLeaseToo)
 {
 	auto *b = promised();
 	switch_gpu_backing_token producer = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(b, &producer, &lease), 0);
 	EXPECT_EQ(switch_gpu_backing_promised(b), 1);
 	SwitchGpuAdmission admission;
@@ -141,9 +141,9 @@ TEST_F(Backing, APlainSnapshotOfAPromisedSurfaceIsAPromisedLeaseToo)
 	EXPECT_EQ(admission.begin(&write, 1, nullptr, 0, nullptr, 0), 0);
 	admission.end();
 	switch_gpu_backing_token tokens[1] = {};
-	switch_gpu_cpu_lease *second = nullptr;
+	switch_gpu_snapshot_lease second = {};
 	EXPECT_EQ(switch_gpu_backing_snapshot_read_promises(b, &producer, &second, tokens, 0), -28);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_promise_drop(b, kOffset);
 	EXPECT_EQ(switch_gpu_backing_promised(b), 0);
 	switch_gpu_backing_release(b);
@@ -175,7 +175,7 @@ TEST_F(Backing, TheCpusSnapshotSleepsUntilThePromisedJobIsSubmittedAndNamesIt)
 	auto *b = promised();
 	std::atomic<int> result{1};
 	switch_gpu_backing_token producer = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	std::thread copy([&] {
 		result = switch_gpu_backing_snapshot_read_cpu(b, &producer, &lease);
 	});
@@ -186,7 +186,7 @@ TEST_F(Backing, TheCpusSnapshotSleepsUntilThePromisedJobIsSubmittedAndNamesIt)
 	copy.join();
 	EXPECT_EQ(result.load(), 0);
 	EXPECT_EQ(producer.value, 9u);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(b);
 }
 
@@ -202,7 +202,7 @@ TEST_F(Backing, CpuReadersParkOnAPromiseOnceForTheirWholeWait)
 		leaves = 0;
 	}
 	switch_gpu_backing_token producer = {}, tokens[4] = {};
-	switch_gpu_cpu_lease *engine = nullptr, *lease = nullptr;
+	switch_gpu_snapshot_lease engine = {}, lease = {};
 	ASSERT_EQ(switch_gpu_backing_snapshot_read_promises(b, &producer, &engine, tokens, 4), 1);
 	std::atomic<int> copied{1}, locked{1};
 	std::thread copy([&] {
@@ -236,8 +236,8 @@ TEST_F(Backing, CpuReadersParkOnAPromiseOnceForTheirWholeWait)
 		EXPECT_EQ(parks.size(), 2u);
 		EXPECT_EQ(leaves, 2u);
 	}
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&engine, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&engine), 0);
 	EXPECT_EQ(switch_gpu_backing_cpu_release(b, 0, 4096, kRead), 0);
 	switch_gpu_backing_release(b);
 }
@@ -310,7 +310,7 @@ TEST_F(Backing, CpuReadersAsleepOnAPromiseGivenUpOnGoOnAtItsWake)
 	complete(token(3, 2));
 	std::atomic<int> copied{1}, locked{1};
 	switch_gpu_backing_token producer = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	std::thread copy([&] {
 		copied = switch_gpu_backing_snapshot_read_cpu(b, &producer, &lease);
 	});
@@ -330,7 +330,7 @@ TEST_F(Backing, CpuReadersAsleepOnAPromiseGivenUpOnGoOnAtItsWake)
 	lock.join();
 	EXPECT_LT(std::chrono::steady_clock::now() - woken, std::chrono::milliseconds(100));
 	EXPECT_EQ(copied.load(), SWITCH_GPU_BACKING_WRITE_REFUSED);
-	EXPECT_EQ(lease, nullptr);
+	EXPECT_FALSE(lease);
 	EXPECT_EQ(locked.load(), 0);
 	EXPECT_EQ(switch_gpu_backing_cpu_release(b, 0, 4096, kRead), 0);
 	abandoned = 0;
@@ -344,7 +344,7 @@ TEST_F(Backing, AnEngineReadersWaitingSnapshotTakesThePromiseAsADependency)
 {
 	auto *b = promised();
 	switch_gpu_backing_token producer = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	ASSERT_EQ(switch_gpu_backing_snapshot_read_wait(b, &producer, &lease), 0);
 	SwitchGpuAdmission admission;
 	const switch_gpu_backing_use write{b, kWrite, 0};
@@ -360,7 +360,7 @@ TEST_F(Backing, AnEngineReadersWaitingSnapshotTakesThePromiseAsADependency)
 		  0);
 	EXPECT_EQ(tokens[0].engine, uint32_t(SWITCH_GPU_ENGINE_PROMISE));
 	switch_gpu_backing_abort(&transaction);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_promise_drop(b, kOffset);
 	switch_gpu_backing_release(b);
 }
@@ -607,9 +607,9 @@ TEST_F(Backing, APromiseWhoseWordWasRaisedHoldsNothingOff)
 	fence[kOffset / 4] = 1;
 	EXPECT_EQ(switch_gpu_backing_promised(b), 0);
 	switch_gpu_backing_token producer = {}, tokens[4] = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	EXPECT_EQ(switch_gpu_backing_snapshot_read_promises(b, &producer, &lease, tokens, 4), 0);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	EXPECT_EQ(switch_gpu_backing_cpu_acquire(b, 0, 4096, kRead | avoid), 0);
 	EXPECT_EQ(switch_gpu_backing_cpu_release(b, 0, 4096, kRead | avoid), 0);
 	switch_gpu_backing_promise_drop(b, kOffset);
@@ -625,20 +625,20 @@ TEST_F(Backing, AGivenUpPromiseRefusesTheSnapshotUntilTheNextWrite)
 	abandoned = uint64_t(kOffset) << 32 | 1;
 	fence[kOffset / 4] = 1;
 	switch_gpu_backing_token producer = {}, tokens[4] = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	EXPECT_EQ(switch_gpu_backing_snapshot_read_promises(b, &producer, &lease, tokens, 4),
 		  SWITCH_GPU_BACKING_WRITE_REFUSED);
-	EXPECT_EQ(lease, nullptr);
+	EXPECT_FALSE(lease);
 	switch_gpu_backing_write_refused(b);
 	switch_gpu_backing_promise_drop(b, kOffset);
 	abandoned = 0;
 	EXPECT_EQ(switch_gpu_backing_snapshot_read(b, &producer, &lease),
 		  SWITCH_GPU_BACKING_WRITE_REFUSED);
-	EXPECT_EQ(lease, nullptr);
+	EXPECT_FALSE(lease);
 	ASSERT_EQ(publish(b, kWrite, token(3, 6)), 0);
 	ASSERT_EQ(switch_gpu_backing_snapshot_read(b, &producer, &lease), 0);
 	EXPECT_EQ(producer.value, 6u);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(b);
 }
 

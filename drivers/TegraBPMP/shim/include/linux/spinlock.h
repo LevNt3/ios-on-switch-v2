@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Switch TegraBPMP shim: spin locks and the local interrupt mask, kits/SwitchLinux's. The doorbell filter only
- * acknowledges the LIC and mail.c's handler runs on a work loop thread, so nothing here runs in primary interrupt
- * context. */
+/* Switch TegraBPMP shim: spin locks and the local interrupt mask, kits/SwitchLinux's. Inbound doorbells invoke
+ * mail.c's bpmp_handle_irq() directly in primary interrupt context, so thread paths synchronize with
+ * spin_lock_irqsave(). */
 #ifndef BPXNU_LINUX_SPINLOCK_H
 #define BPXNU_LINUX_SPINLOCK_H
 #include <bpxnu.h>

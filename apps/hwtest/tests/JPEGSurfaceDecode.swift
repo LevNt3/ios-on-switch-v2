@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import HWTestCore
+import HWTestGPU
 import HWTestShared
 import ImageIO
 import IOSurface
@@ -95,25 +96,12 @@ public enum JPEGSurfaceDecode {
         source.lock(options: [], seed: nil)
         file.withUnsafeBytes { source.baseAddress.copyMemory(from: $0.baseAddress!, byteCount: file.count) }
         source.unlock(options: [], seed: nil)
-        guard let iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW),
-              let matching = dlsym(iokit, "IOServiceMatching"), let service = dlsym(
-                  iokit,
-                  "IOServiceGetMatchingService"
-              ),
-              let open = dlsym(iokit, "IOServiceOpen"), let release = dlsym(iokit, "IOObjectRelease"),
-              let close = dlsym(iokit, "IOServiceClose"), let call = dlsym(iokit, "IOConnectCallStructMethod")
-        else { return TestFailure("no IOKit") }
-        let jpeg = unsafeBitCast(service, to: JPEGRoute.Service.self)(
-            0, unsafeBitCast(matching, to: JPEGRoute.Matching.self)("AppleJPEGDriver")
-        )
-        guard jpeg != 0 else { return TestFailure("no AppleJPEGDriver service") }
-        var connection: mach_port_t = 0
-        let opened = unsafeBitCast(open, to: JPEGRoute.Open.self)(jpeg, mach_task_self_, 0, &connection)
-        _ = unsafeBitCast(release, to: JPEGRoute.Release.self)(jpeg)
-        guard opened == KERN_SUCCESS else {
-            return TestFailure("open \(String(UInt32(bitPattern: opened), radix: 16))")
+        let client: IOKitClient
+        switch IOKitClient.open(service: "AppleJPEGDriver") {
+        case .failure(let failure): return failure
+        case .success(let opened): client = opened
         }
-        defer { _ = unsafeBitCast(close, to: JPEGRoute.Release.self)(connection) }
+        defer { client.close() }
         var request = [UInt8](repeating: 0, count: JPEGRoute.requestBytes)
         let fields: [(Int, UInt32)] = [
             (0x00, IOSurfaceGetID(unsafeBitCast(source, to: IOSurfaceRef.self))),
@@ -128,15 +116,7 @@ public enum JPEGSurfaceDecode {
                 raw.storeBytes(of: value.littleEndian, toByteOffset: offset, as: UInt32.self)
             }
         }
-        var reply = [UInt8](repeating: 0, count: JPEGRoute.requestBytes)
-        var size = JPEGRoute.requestBytes
-        let kr = request.withUnsafeBytes { input in
-            reply.withUnsafeMutableBytes { output in
-                unsafeBitCast(call, to: JPEGRoute.Call.self)(
-                    connection, 7, input.baseAddress, input.count, output.baseAddress, &size
-                )
-            }
-        }
+        let (kr, _, _) = client.send(7, request, replyBytes: JPEGRoute.requestBytes)
         withExtendedLifetime(source) {}
         return kr == KERN_SUCCESS ? nil : TestFailure("selector 7 \(String(UInt32(bitPattern: kr), radix: 16))")
     }

@@ -15,11 +15,33 @@ py_binary(
     srcs = ["check.py"],
 )
 
+py_library(
+    name = "cache_check_lib",
+    srcs = ["cache_check.py"],
+    data = ["//bootstrap:zstd"],
+    deps = [
+        "//tools/common:paths",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 # bazel run //tools/repro:cache_check [-- TARGET...]: a second worktree of this commit, built in a fresh output base,
 # must execute nothing (every action a disk-cache hit): action keys do not depend on the checkout's or output base's path.
 py_binary(
     name = "cache_check",
     srcs = ["cache_check.py"],
+    data = ["//bootstrap:zstd"],
+    env = {"SWITCH_ZSTD_LIB": "$(rlocationpath //bootstrap:zstd)"},
+    deps = [":cache_check_lib"],
+)
+
+py_test(
+    name = "cache_check_test",
+    size = "small",
+    srcs = ["cache_check_test.py"],
+    data = ["//bootstrap:zstd"],
+    env = {"SWITCH_ZSTD_LIB": "$(rlocationpath //bootstrap:zstd)"},
+    deps = [":cache_check_lib"],
 )
 
 # bazel run //tools/repro:linkedit -- OLD NEW: two kernel.macho files that may differ only in __LINKEDIT (renamed

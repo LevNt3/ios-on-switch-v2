@@ -22,9 +22,17 @@ pass older requests of a worse rank unless it overlaps an older write. A write a
 passes, and never passes an older write. While a synchronize waits, the writes it counts rank with tier 0. A request
 that may not pass an older one lends that one its rank, so a page-in inside a queued write, or a write a synchronize
 waits for, is not held to the share turn. A request passed over for 100 ms goes first once, and again after every 50 ms
-or 8 chains. Both block devices publish IOStorage's Priority feature and implement `doSetPriority`, so XNU raises a
-lower-tier page-in that a foreground thread is waiting on. Both XNU trees keep the software throttle on for them
-(`bsd/vfs/vfs_subr.c`).
+or 8 chains. Nothing keeps it from that turn. Each turn owes the tier-0 reads eight times the card time it took, so a
+long chain gets no more of the card than a short one. Tier 0 loses about one chain in nine to starved requests and no
+more, and the lower tiers are the ones that wait when the card is overloaded: in the card model a background read waits
+up to 1.3 s while the card's writes are slow, and a page-in 44 ms. `kSwitchSdShareChains` and `kSwitchSdOweHeadTurn` in
+`SwitchSdPick.h` set the split. An aged write that goes ahead of a better read owes the reads the card time it took
+beyond 2 ms, and no other goes ahead until the reads have had that time back. With its cache full this card takes 5 to
+22 ms for a small write and 0.6 ms for a read. Requests for the FAT partition queue one class below tier 0. After eight
+of its small reads in a row, the next is read ahead 256 KiB (`SwitchSdReadAhead.h`), and the buffer answers reads until
+a write to that partition is queued or the console sleeps. Both block devices publish IOStorage's Priority feature and
+implement `doSetPriority`, so XNU raises a lower-tier page-in that a foreground thread is waiting on. Both XNU trees
+keep the software throttle on for them (`bsd/vfs/vfs_subr.c`).
 
 When the card exposes the SD 6.00 Performance Enhancement extension with cache support, `setup()` enables the card's
 volatile write cache and `doSynchronize` / `doSynchronizeCache` flush it with CMD49. At suspend, shutdown, and restart,

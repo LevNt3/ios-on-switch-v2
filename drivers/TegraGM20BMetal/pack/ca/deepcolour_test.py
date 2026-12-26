@@ -16,7 +16,7 @@ from make_pack import state_key
 from packfile import fnv
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PREFERENCES = Path(HERE).parents[3] / 'tools/gpu/stage_format.py'
+PREFERENCES = Path(HERE).parents[3] / 'gpu/ca_prefs.json'
 # A state iOS 27's backboardd drew on the device, with its key (T1 18:06:13 "keyline draw"); the manifest names it
 # PBGRABsovXmw_A3Xhfc
 DRAWN_27 = ('PBGRABsovXmw_A3Xhf', 0x72A38B147949318A)

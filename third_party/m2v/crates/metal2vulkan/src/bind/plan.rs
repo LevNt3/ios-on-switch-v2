@@ -190,6 +190,10 @@ pub struct GraphicsTemplate {
     /// whose pipeline is not the variant its amplification asks for sets `other_layer_variant`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) amplifications: Vec<[u32; 2]>,
+    /// True when the amplification variant folds all amplifications into one instanced hardware
+    /// draw (`AmplificationDraws::instanced`), scaling `instance_count` by `amplifications.len()`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) instanced_amplification: bool,
     /// A tessellation pipeline's control stage: its draws draw patches.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) tessellation: Option<FactorTemplate>,
@@ -541,6 +545,11 @@ pub(crate) struct LocalRules {
     /// one deep. Every region of its dispatches carries it as the nominal threadgroup
     /// (`MultiRegion` 1) and the grid of its tiles, whatever threads per tile run.
     pub tile_threadgroup: Option<[u32; 3]>,
+    /// The pipeline was compiled under `VariantKey::mask_grid` (`RuntimeFact::MaskGrid`):
+    /// `Dispatch::Threads` runs whole nominal threadgroups with `MultiRegion` 1 instead of
+    /// shrunken edge regions.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mask_grid: bool,
 }
 
 /// A region of `N` threads takes `fixed + ⌈N / 32⌉ · per_simdgroup` bytes of threadgroup memory,

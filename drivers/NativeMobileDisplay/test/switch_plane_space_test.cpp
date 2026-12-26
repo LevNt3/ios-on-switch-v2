@@ -159,6 +159,10 @@ TEST_F(PlaneSpace, AGpuSurfaceTakesItsIovaFromTheSameSpaceAndGivesItBack)
     d->expectSpaceConsistent();
     d->windowIdle = true;
     d->planeReleaseIdle();
+    EXPECT_EQ(memory.completes, 0u);
+    EXPECT_EQ(memory.refs, 2u);
+    for (unsigned f = 1; f < Shipped::kPlaneIdleDropFrames; ++f)
+        d->planeReleaseIdle();
     EXPECT_EQ(memory.completes, 1u);
     EXPECT_EQ(memory.refs, 1u);
     EXPECT_EQ(d->planeSpace.bytesFree(), d->planeSpace.bytesTotal());
@@ -184,7 +188,8 @@ TEST_F(PlaneSpace, ARangePastTheSurfacesMemoryIsMappedOnce)
     EXPECT_EQ(d->probeDomain.unmaps, 0u);
     d->expectSpaceConsistent();
     d->windowIdle = true;
-    d->planeReleaseIdle();
+    for (unsigned f = 0; f < Shipped::kPlaneIdleDropFrames; ++f)
+        d->planeReleaseIdle();
     EXPECT_EQ(memory.completes, 1u);
     EXPECT_EQ(d->planeSpace.bytesFree(), d->planeSpace.bytesTotal());
 }

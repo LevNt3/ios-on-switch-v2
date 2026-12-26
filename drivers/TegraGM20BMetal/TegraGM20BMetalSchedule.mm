@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
+#import "TegraGM20BMetalFresh.h"
 #include "compute.h"
 #include "compute_lookup.h"
 #include "scheduled_wait.h"
 #include "texel_rows.h"
 #include "TegraGM20BJobABI.h"
 #import "TegraGM20BMetalPipeline.h"
+#if SWITCH_METAL_PROF
+#include "encode_mallocs.h"
+#include <optional>
+#endif
+
+extern void gm20bNoteRetirementWriters(const gm20b::RetirementWrites &writes, uint32_t seqno, uint64_t generation);
 
 void wakeSubmit(void *queue, uint32_t dependencies)
 {
@@ -20,8 +27,10 @@ void enqueueBuffer(SwitchMetalCommandBuffer *cb)
     uint8_t none = 0;
     if (!cb->_enqueueState.compare_exchange_strong(none, 2, std::memory_order_acq_rel))
         return;
-    cb->_before = (__bridge_transfer SwitchMetalCommandBuffer *)cb->_queue->_last.exchange(
-        (__bridge_retained void *)cb, std::memory_order_acq_rel);
+    cb->_queuedCounted.store(true, std::memory_order_release);
+    cb->_queue->_queuedOnSubmit.fetch_add(1, std::memory_order_acq_rel);
+    cb->_before = (__bridge_transfer SwitchMetalCommandBuffer *)cb->_queue->_last.exchange((__bridge_retained void *)cb,
+                                                                                           std::memory_order_acq_rel);
     MTLCommandBufferStatus status = MTLCommandBufferStatusNotEnqueued;
     cb->_status.compare_exchange_strong(status, MTLCommandBufferStatusEnqueued, std::memory_order_acq_rel,
                                         std::memory_order_relaxed);
@@ -48,15 +57,15 @@ static void appendImportHandle(const gm20b::Import *import, std::vector<uint64_t
 
 static void appendSurfaceHandles(void *object, const SwitchMetalResourceFacts *facts, std::vector<uint64_t> &handles)
 {
-    const bool isBuffer = facts ? facts->kind == SwitchMetalResourceKind::Buffer
-                                : gm20bAsBuffer((__bridge id)object) != nil;
+    const bool isBuffer =
+        facts ? facts->kind == SwitchMetalResourceKind::Buffer : gm20bAsBuffer((__bridge id)object) != nil;
     if (isBuffer) {
         __unsafe_unretained SwitchMetalBuffer *buffer = (__bridge SwitchMetalBuffer *)object;
         appendImportHandle(buffer->_raw.import, handles);
         return;
     }
-    const bool isTexture = facts ? facts->kind == SwitchMetalResourceKind::Texture
-                                 : gm20bAsTexture((__bridge id)object) != nil;
+    const bool isTexture =
+        facts ? facts->kind == SwitchMetalResourceKind::Texture : gm20bAsTexture((__bridge id)object) != nil;
     if (!isTexture)
         return;
     __unsafe_unretained SwitchMetalTexture *texture = (__bridge SwitchMetalTexture *)object;
@@ -71,16 +80,37 @@ static void appendSurfaceHandles(void *object, const SwitchMetalResourceFacts *f
             appendImportHandle(plane->import, handles);
 }
 
+static void appendResidencySurfaceHandles(SwitchMetalCommandBuffer *cb, std::vector<uint64_t> &handles)
+{
+    for (const auto &snapshot : cb->_residencySnapshots)
+        for (const SwitchMetalResidencyEntry &entry : snapshot->hostVisible) {
+            if (entry.kind == SwitchMetalResidencyEntry::Kind::Buffer) {
+                SwitchMetalBuffer *buffer = (SwitchMetalBuffer *)entry.allocation;
+                appendImportHandle(buffer->_raw.import, handles);
+            } else if (entry.kind == SwitchMetalResidencyEntry::Kind::Texture && entry.write) {
+                SwitchMetalTexture *texture = (SwitchMetalTexture *)entry.allocation;
+                if (texture->_idNamed.load(std::memory_order_acquire) ||
+                    texture->_viewIdNamed.load(std::memory_order_acquire))
+                    appendSurfaceHandles((__bridge void *)texture, nullptr, handles);
+            }
+        }
+}
+
 // The imports of the IOSurfaces it writes. Only while the submit thread cannot take it: under the schedule lock, or on
 // the submit thread.
 static std::vector<uint64_t> writtenSurfaces(SwitchMetalCommandBuffer *cb)
 {
-    for (const SwitchMetalSegment &range : cb->_segs)
-        cb->_plan.prepareRange(range.from, range.to);
+    if (cb->_segs.empty() && !cb->_plan.empty())
+        cb->_plan.prepareRange(0, cb->_plan.size());
+    else
+        for (const SwitchMetalSegment &range : cb->_segs)
+            cb->_plan.prepareRange(range.from, range.to);
     std::vector<uint64_t> handles;
     cb->_plan.forEachWritten(0, cb->_plan.size(), [&](void *object) {
-        appendSurfaceHandles(object, cb->_plan.factsOf(object), handles);
+        appendSurfaceHandles(object, cb->_plan.factsOf(object, gm20bStampSlot((__bridge id)object)), handles);
     });
+    if (!cb->_residencySnapshots.empty())
+        appendResidencySurfaceHandles(cb, handles);
     return handles;
 }
 
@@ -239,7 +269,149 @@ static bool canFastPathEmpty(SwitchMetalCommandBuffer *cb)
     return true;
 }
 
+static thread_local uint32_t tSubmitGuardDepth = 0;
+
+static void acquireSubmitDeviceOwner(GM20BState &r)
+{
+    for (;;) {
+        uint32_t cur = r.deviceOwner.load(std::memory_order_acquire);
+        if (cur == 1u)
+            return;
+        if (cur == 0u &&
+            r.deviceOwner.compare_exchange_strong(cur, 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+        r.deviceOwnerChanges.waitOnce([&] {
+            return r.deviceOwner.load(std::memory_order_acquire) != 2u;
+        });
+    }
+}
+
+static void releaseSubmitDeviceOwner(GM20BState &r)
+{
+    if (gm20bPipelineOpen())
+        return;
+    uint32_t expected = 1u;
+    if (r.deviceOwner.compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_relaxed))
+        r.deviceOwnerChanges.changed();
+}
+
+struct SubmitDeviceGuard {
+    GM20BState &r;
+
+    explicit SubmitDeviceGuard(GM20BState &state) : r(state)
+    {
+        if (tSubmitGuardDepth++ == 0)
+            acquireSubmitDeviceOwner(r);
+    }
+
+    ~SubmitDeviceGuard()
+    {
+        if (--tSubmitGuardDepth == 0)
+            releaseSubmitDeviceOwner(r);
+    }
+};
+
+static bool tryAcquireDirectDeviceOwner(GM20BState &r)
+{
+    uint32_t idle = 0u;
+    return r.deviceOwner.compare_exchange_strong(idle, 2u, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+static void releaseDirectDeviceOwner(GM20BState &r)
+{
+    r.deviceOwner.store(0u, std::memory_order_release);
+    r.deviceOwnerChanges.changed();
+}
+
+static void releaseDirectActive(GM20BState &r, SwitchMetalQueue *queue)
+{
+    queue->_directActive.store(false, std::memory_order_seq_cst);
+    if (queue->_queuedOnSubmit.load(std::memory_order_seq_cst) != 0 && r.progress.progressed())
+        wakeSubmit((__bridge void *)queue, SwitchMetalRawProgress);
+}
+
+static bool tryCommitDirect(SwitchMetalCommandBuffer *cb)
+{
+    GM20BState &r = *gRM;
+    if (cb->_directIneligible || cb->_handedOnce || cb->_segError.set() || cb->_predicates.recorded() ||
+        !cb->_counterMarks.empty() || !cb->_eventWaits.empty() || !cb->_computeJobs.empty() ||
+        !cb->_residencySnapshots.empty() || cb->_sampledShadows || cb->_standIns || cb->_borderSamplers ||
+        cb->_enqueueState.load(std::memory_order_acquire) != 1 ||
+        cb->_pipelineVeto.load(std::memory_order_acquire) != 0 ||
+        cb->_plan.recordingError() != SwitchMetalPlanError::None || cb->_plan.empty() || !cb->_plan.events().empty() ||
+        r.uncommittedCBs.load(std::memory_order_acquire) != 0 ||
+        cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) != 0 ||
+        (cb->_before &&
+         (!cb->_before->_submittedAll.load(std::memory_order_acquire) || !cb->_before->_scheduledTurn.ran())) ||
+        r.raw->role() == gm20b::Device::Role::RenderServer || !r.raw->canCommitDirect() || r.raw->purgedArenas() ||
+        r.raw->privateMoveDue())
+        return false;
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+    if (!cb->_probeOps.empty() || cb->_forceWholePrograms.load(std::memory_order_relaxed) ||
+        cb->_inlineStates.load(std::memory_order_relaxed))
+        return false;
+#endif
+    bool expectedDirect = false;
+    if (!cb->_queue->_directActive.compare_exchange_strong(expectedDirect, true, std::memory_order_acq_rel))
+        return false;
+    if (cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) != 0 ||
+        (cb->_before &&
+         (!cb->_before->_submittedAll.load(std::memory_order_acquire) || !cb->_before->_scheduledTurn.ran()))) {
+        releaseDirectActive(r, cb->_queue);
+        return false;
+    }
+    if (!tryAcquireDirectDeviceOwner(r)) {
+        releaseDirectActive(r, cb->_queue);
+        return false;
+    }
+    [cb closeEncoder];
+    r.committed.fetch_add(1, std::memory_order_acq_rel);
+    if (r.raw->purgedArenas() || !r.raw->canCommitDirect() || gm20bCommandBufferNamesFresh(cb)) {
+        r.committed.fetch_sub(1, std::memory_order_release);
+        releaseDirectDeviceOwner(r);
+        releaseDirectActive(r, cb->_queue);
+        return false;
+    }
+    if (cb->_retired == cb->_retirements.size())
+        cb->_retirements.emplace_back();
+    gm20b::RetirementWrites &writes = cb->_retirements[cb->_retired];
+    gm20b::CpuCompletion cpu;
+    uint32_t encoderCount = 0;
+    const char *why = nullptr;
+    const SwitchMetalDirectResult res = encodeDirectRender(cb, writes, cpu, encoderCount, &why);
+    if (res == SwitchMetalDirectResult::Fallback) {
+        r.committed.fetch_sub(1, std::memory_order_release);
+        releaseDirectDeviceOwner(r);
+        releaseDirectActive(r, cb->_queue);
+        return false;
+    }
+    if (res == SwitchMetalDirectResult::Failed) {
+        cancelPromises(cb);
+        releaseDirectDeviceOwner(r);
+        releaseDirectActive(r, cb->_queue);
+        NSError *error = nil;
+        {
+            std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
+            error = cb->_segError;
+        }
+        finish(cb, error);
+        return true;
+    }
+    ++cb->_retired;
+    cb->_submittedAll.store(true, std::memory_order_release);
+    if (__builtin_expect(gm20bCAPassCapture(), 0))
+        gm20bCAPassFresh(gm20bFreshWaiting(), 0);
+    gm20bNoteRetirementWriters(writes, cb->_seqno, cb->_channelGeneration);
+    retireDirectRange(cb, &writes, std::move(cpu));
+    releaseDirectDeviceOwner(r);
+    scheduled(cb, false);
+    releaseDirectActive(r, cb->_queue);
+    finish(cb, nil);
+    return true;
+}
+
 static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit);
+static void promiseDeferredSurfaceWrites(SwitchMetalCommandBuffer *cb);
 
 void commitBuffer(SwitchMetalCommandBuffer *cb)
 {
@@ -251,10 +423,12 @@ void commitBuffer(SwitchMetalCommandBuffer *cb)
         gm20bFinishEmpty(cb);
         return;
     }
+    if (tryCommitDirect(cb))
+        return;
+    if (!cb->_queuedCounted.exchange(true, std::memory_order_acq_rel))
+        cb->_queue->_queuedOnSubmit.fetch_add(1, std::memory_order_acq_rel);
     planSegments(cb);
-    r.committed.fetch_add(1);
-    if (r.raw->purgedArenas())
-        restoreArenas(cb);
+    r.committed.fetch_add(1, std::memory_order_acq_rel);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (waitsForEvent(cb)) {
         std::lock_guard<gm20b::UnfairMutex> h(gHoldersLock);
@@ -263,11 +437,14 @@ void commitBuffer(SwitchMetalCommandBuffer *cb)
     }
 #endif
     armEventWaits(cb);
-    if (r.raw->role() != gm20b::Device::Role::RenderServer)
-        scheduleAppEarly(cb, true);
+    const bool nonCompositor = r.raw->role() != gm20b::Device::Role::RenderServer;
+    const bool scheduledEarly = nonCompositor && scheduleAppEarly(cb, true);
+    if (!scheduledEarly && nonCompositor)
+        promiseDeferredSurfaceWrites(cb);
     SWITCH_METAL_DIAGNOSTIC(r.stats.deferred++);
-    if (const uint32_t submitter = r.submitThread.load(std::memory_order_acquire))
-        cb->_submitOwner.setOwner(submitter);
+    if (!scheduledEarly)
+        if (const uint32_t submitter = r.submitThread.load(std::memory_order_acquire))
+            cb->_submitOwner.setOwner(submitter);
     r.schedule.push({SwitchMetalScheduleChange::Commit, cb});
 }
 
@@ -282,23 +459,54 @@ bool gm20bOnSubmitWorker()
 // encode ahead holding it goes back first
 static void runMove(const std::function<void()> &work, bool yieldAll)
 {
+    SubmitDeviceGuard guard(*gRM);
     if (yieldAll)
         gm20bPipelineYield(nil, SIZE_MAX, false);
     work();
 }
 
-void gm20bRunOnSubmitWorker(const std::function<void()> &work)
+static void runMoveSynchronously(const std::function<void()> &work, bool yieldAll)
 {
     if (tSubmitWorker) {
-        runMove(work, true);
+        runMove(work, yieldAll);
         return;
     }
-    SwitchMetalMove move{&work, dispatch_semaphore_create(0), true};
+
+    struct MoveSync {
+        gm20b::OwnedWord owned;
+        gm20b::ChangeWord fallback;
+        std::atomic<bool> finished{false};
+    };
+
+    auto sync = std::make_shared<MoveSync>();
+    const uint32_t submitter = gRM->submitThread.load(std::memory_order_acquire);
+    if (submitter)
+        sync->owned.setOwner(submitter);
+    const std::function<void()> wrapped = [&work, sync, submitter] {
+        work();
+        sync->finished.store(true, std::memory_order_release);
+        if (submitter)
+            sync->owned.clear();
+        sync->fallback.changed();
+    };
+    SwitchMetalMove move{&wrapped, nullptr, yieldAll};
     SwitchMetalScheduleChange change;
     change.kind = SwitchMetalScheduleChange::Move;
     change.move = &move;
     gRM->schedule.push(std::move(change));
-    dispatch_semaphore_wait(move.done, DISPATCH_TIME_FOREVER);
+    if (submitter)
+        sync->owned.waitWhileOwned([&] {
+            return sync->finished.load(std::memory_order_acquire);
+        });
+    if (!sync->finished.load(std::memory_order_acquire))
+        sync->fallback.waitFor([&] {
+            return sync->finished.load(std::memory_order_acquire);
+        });
+}
+
+void gm20bRunOnSubmitWorker(const std::function<void()> &work)
+{
+    runMoveSynchronously(work, true);
 }
 
 void gm20bReleaseAhead(bool yieldOpen)
@@ -308,51 +516,75 @@ void gm20bReleaseAhead(bool yieldOpen)
             gm20bPipelineOrphans(yieldOpen);
         }
     };
-    if (tSubmitWorker) {
-        work();
-        return;
-    }
-    SwitchMetalMove move{&work, dispatch_semaphore_create(0), false};
-    SwitchMetalScheduleChange change;
-    change.kind = SwitchMetalScheduleChange::Move;
-    change.move = &move;
-    gRM->schedule.push(std::move(change));
-    dispatch_semaphore_wait(move.done, DISPATCH_TIME_FOREVER);
+    runMoveSynchronously(work, false);
 }
 
-struct EarlyPromisedEntry {
-    void *cb = nullptr;
-    std::vector<uint64_t> handles;
+constexpr uint32_t kMaxEarlyPromisesPerSurface = 3;
+
+struct EarlyPromisedState {
+    gm20b::UnfairMutex lock;
+    std::unordered_map<uint64_t, uint32_t> handleCounts;
+    std::unordered_map<void *, std::vector<uint64_t>> byCb;
+    std::atomic<uint32_t> activeCount{0};
 };
 
-static std::vector<EarlyPromisedEntry> &earlyPromised()
+static EarlyPromisedState &earlyPromised()
 {
-    static auto *entries = new std::vector<EarlyPromisedEntry>;
-    return *entries;
+    static auto *state = new EarlyPromisedState;
+    return *state;
 }
 
-static bool hasEarlyPromisedHandle(const std::vector<uint64_t> &handles)
+static bool exceedsEarlyPromiseCapLocked(const EarlyPromisedState &state, const std::vector<uint64_t> &handles)
 {
-    for (const EarlyPromisedEntry &entry : earlyPromised())
-        for (uint64_t h : handles)
-            if (std::find(entry.handles.begin(), entry.handles.end(), h) != entry.handles.end())
-                return true;
+    if (state.handleCounts.empty())
+        return false;
+    for (uint64_t h : handles) {
+        const auto it = state.handleCounts.find(h);
+        if (it != state.handleCounts.end() && it->second >= kMaxEarlyPromisesPerSurface)
+            return true;
+    }
     return false;
+}
+
+static void recordEarlyPromisedLocked(EarlyPromisedState &state, void *cbKey, const std::vector<uint64_t> &handles)
+{
+    auto &entry = state.byCb[cbKey];
+    entry = handles;
+    for (uint64_t h : entry)
+        ++state.handleCounts[h];
+    state.activeCount.fetch_add(1, std::memory_order_release);
 }
 
 static void releaseEarlyPromised(SwitchMetalCommandBuffer *cb)
 {
-    if (!cb->_earlyPromised)
+    if (!cb->_earlyPromised.exchange(false, std::memory_order_acq_rel))
         return;
-    cb->_earlyPromised = false;
-    auto &entries = earlyPromised();
-    void *key = (__bridge void *)cb;
-    for (size_t i = 0; i < entries.size(); ++i)
-        if (entries[i].cb == key) {
-            entries[i] = std::move(entries.back());
-            entries.pop_back();
-            return;
-        }
+    EarlyPromisedState &state = earlyPromised();
+    std::lock_guard<gm20b::UnfairMutex> l(state.lock);
+    auto it = state.byCb.find((__bridge void *)cb);
+    if (it == state.byCb.end())
+        return;
+    for (uint64_t h : it->second) {
+        auto hit = state.handleCounts.find(h);
+        if (hit != state.handleCounts.end() && --hit->second == 0)
+            state.handleCounts.erase(hit);
+    }
+    state.byCb.erase(it);
+    state.activeCount.fetch_sub(1, std::memory_order_release);
+}
+
+static void fallbackScheduledPresentsToDeferred(SwitchMetalCommandBuffer *cb)
+{
+    if (!cb->_hasScheduledPresents.load(std::memory_order_acquire))
+        return;
+    std::lock_guard<gm20b::UnfairMutex> l(cb->_lock);
+    if (cb->_scheduledPresents.empty())
+        return;
+    cb->_deferredPresents.insert(cb->_deferredPresents.end(), std::make_move_iterator(cb->_scheduledPresents.begin()),
+                                 std::make_move_iterator(cb->_scheduledPresents.end()));
+    cb->_scheduledPresents.clear();
+    cb->_hasScheduledPresents.store(false, std::memory_order_release);
+    cb->_hasDeferredPresents.store(true, std::memory_order_release);
 }
 
 static void markQueueScheduled(SwitchMetalCommandBuffer *cb)
@@ -367,17 +599,26 @@ static void markQueueScheduled(SwitchMetalCommandBuffer *cb)
 static void earlyWrittenSurfaces(SwitchMetalCommandBuffer *cb, std::vector<uint64_t> &handles)
 {
     handles.clear();
-    const SwitchMetalCommandPlan &plan = cb->_plan;
-    plan.forEachOperationUse(0, plan.size(), [&](void *object, uint8_t access) {
-        if (access & gm20b::ResourceUse::Write)
-            appendSurfaceHandles(object, plan.factsOf(object), handles);
-    });
+    if (!cb->_hasImportedResource && cb->_residencySnapshots.empty())
+        return;
+    if (cb->_hasImportedResource) {
+        const SwitchMetalCommandPlan &plan = cb->_plan;
+        plan.forEachOperationUseSlot(0, plan.size(), [&](void *object, uint8_t access, uint32_t slot) {
+            if (access & gm20b::ResourceUse::Write)
+                appendSurfaceHandles(object, plan.factsOf(object, slot ? slot : gm20bStampSlot((__bridge id)object)),
+                                     handles);
+        });
+    }
+    if (!cb->_residencySnapshots.empty())
+        appendResidencySurfaceHandles(cb, handles);
 }
 
 // A refusal the kernel answered once per process: an early schedule it refuses leaves Core Animation waiting for the
 // submit worker's encode every frame
 static void noteEarlyRefused(int kr, size_t surfaces)
 {
+    if (gRM->raw->role() != gm20b::Device::Role::RenderServer)
+        return;
     static std::atomic<bool> told{false};
     if (!told.exchange(true, std::memory_order_relaxed))
         os_log_error(
@@ -432,6 +673,19 @@ static bool promiseWritesEarly(SwitchMetalCommandBuffer *cb, const std::vector<u
     return true;
 }
 
+static bool reserveEarlyPromised(SwitchMetalCommandBuffer *cb, const std::vector<uint64_t> &handles)
+{
+    if (handles.empty())
+        return true;
+    EarlyPromisedState &epState = earlyPromised();
+    std::lock_guard<gm20b::UnfairMutex> ep(epState.lock);
+    if (exceedsEarlyPromiseCapLocked(epState, handles))
+        return false;
+    recordEarlyPromisedLocked(epState, (__bridge void *)cb, handles);
+    cb->_earlyPromised.store(true, std::memory_order_release);
+    return true;
+}
+
 // An app's command buffer is scheduled once its dependencies (shared events) are met and its queue's earlier command
 // buffer is scheduled, before its encode and its kernel submission: SubmitJob waits in the kernel for room on the app's
 // channel while the GPU is behind (gpu_exec.c tgm_chan_wait_ready), and Metal's waitUntilScheduled does not wait on GPU
@@ -451,26 +705,58 @@ static bool scheduleAppEarly(SwitchMetalCommandBuffer *cb, bool atCommit)
     // a pipeline still being made keeps it: its waitUntilScheduled lends the compile its priority (CompileWait)
     if (cb->_pipelineVeto.load(std::memory_order_acquire) & VetoVariant)
         return false;
-    for (const auto &[set, kernels] : cb->_computeJobs)
-        if (kernels->state() == gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Pending)
+    for (const auto &kernels : cb->_computeJobs)
+        if (kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready)
             return false;
     const bool ordered = atCommit || cb->_enqueueState.load(std::memory_order_acquire) == 1;
     if (ordered && cb->_before && !cb->_before->_scheduledTurn.ran())
         return false;
-    // Non-presenting IOSurface writers must reach the kernel before waitUntilScheduled returns so an immediate
-    // IOSurfaceLock sees the write; presenting drawables wait for completion via deferPresent.
-    if (!cb->_presents.load(std::memory_order_acquire)) {
+    // Non-presenting IOSurface writers wait for kernel submission before waitUntilScheduled returns so an immediate
+    // IOSurfaceLock sees the write. Scheduled-time IOSurface drawables defer promise creation from the committing
+    // thread until gm20b.submit reaches queueHead only when the queue or worker is backed up.
+    const bool hasScheduledPresents = cb->_hasScheduledPresents.load(std::memory_order_acquire);
+    if (atCommit && hasScheduledPresents &&
+        (cb->_queue->_queuedOnSubmit.load(std::memory_order_acquire) > 1 ||
+         gRM->waitingCommitted.load(std::memory_order_relaxed) != 0))
+        return false;
+    if (hasScheduledPresents || !cb->_presents.load(std::memory_order_acquire)) {
         static thread_local std::vector<uint64_t> handles;
         earlyWrittenSurfaces(cb, handles);
-        if (!handles.empty())
-            return false;
+        if (!handles.empty()) {
+            if (!hasScheduledPresents)
+                return false;
+            if (!reserveEarlyPromised(cb, handles))
+                return false;
+            if (!promiseWritesEarly(cb, handles)) {
+                releaseEarlyPromised(cb);
+                return false;
+            }
+        }
     }
     SWITCH_METAL_STAT(
         gm20b::frameCpuCounts().early[size_t(gm20b::EarlyOutcome::Made)].fetch_add(1, std::memory_order_relaxed));
-    scheduled(cb);
+    scheduled(cb, atCommit && hasScheduledPresents);
     if (!atCommit)
         markQueueScheduled(cb);
     return true;
+}
+
+// Non-presenting IOSurface writes that fell off tryCommitDirect must be visible to the kernel before commit returns, so
+// an immediate cross-engine reader (VIC, NVDEC, IOSurfaceLock) orders behind the deferred job without early scheduling
+// waitUntilScheduled.
+static void promiseDeferredSurfaceWrites(SwitchMetalCommandBuffer *cb)
+{
+    if (cb->_presents.load(std::memory_order_acquire) || cb->_segError.set() || cb->_segs.empty() ||
+        cb->_promised.load(std::memory_order_acquire) || waitsForEvent(cb))
+        return;
+    static thread_local std::vector<uint64_t> handles;
+    earlyWrittenSurfaces(cb, handles);
+    if (handles.empty())
+        return;
+    if (!reserveEarlyPromised(cb, handles))
+        return;
+    if (!promiseWritesEarly(cb, handles))
+        releaseEarlyPromised(cb);
 }
 
 static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool queueHead, bool workerBusy,
@@ -492,11 +778,18 @@ static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool q
 #endif
     using O = gm20b::EarlyOutcome;
     if (cb->_scheduledSent.load(std::memory_order_acquire) || cb->_held.load(std::memory_order_acquire) ||
-        cb->_segError.set() || cb->_segs.empty() || cb->_predicates.recorded())
+        cb->_segError.set() || cb->_segNext >= cb->_segs.size() || cb->_predicates.recorded())
         return refused(O::Shape);
     const bool allChecked = readyChecked && cb->_segs.size() == 1;
     const bool variantPending = (cb->_pipelineVeto.load(std::memory_order_acquire) & VetoVariant) != 0;
-    if (!allChecked && (!cb->_computeJobs.empty() || variantPending))
+    bool computePending = false;
+    if (!allChecked)
+        for (const auto &kernels : cb->_computeJobs)
+            if (kernels->state() != gm20b::ComputeKernelSet<gm20b::ComputeState>::State::Ready) {
+                computePending = true;
+                break;
+            }
+    if (!allChecked && (computePending || variantPending))
         return refused(O::Pending);
     for (const SwitchMetalSegment &seg : cb->_segs)
         if (seg.event || seg.held)
@@ -513,15 +806,13 @@ static bool tryEarlySchedule(GM20BState &r, SwitchMetalCommandBuffer *cb, bool q
         return refused(O::Small);
     static thread_local std::vector<uint64_t> handles;
     earlyWrittenSurfaces(cb, handles);
-    if (!handles.empty() && hasEarlyPromisedHandle(handles))
+    if (!reserveEarlyPromised(cb, handles))
         return refused(O::Busy);
-    if (!promiseWritesEarly(cb, handles))
+    if (!promiseWritesEarly(cb, handles)) {
+        releaseEarlyPromised(cb);
         return refused(O::Kernel);
-    SWITCH_METAL_STAT(gm20b::frameCpuCounts().early[size_t(O::Made)].fetch_add(1, std::memory_order_relaxed));
-    if (!handles.empty()) {
-        earlyPromised().push_back({(__bridge void *)cb, handles});
-        cb->_earlyPromised = true;
     }
+    SWITCH_METAL_STAT(gm20b::frameCpuCounts().early[size_t(O::Made)].fetch_add(1, std::memory_order_relaxed));
     scheduled(cb);
     markQueueScheduled(cb);
     return true;
@@ -536,8 +827,12 @@ static void applyChange(GM20BState &r, const SwitchMetalScheduleChange &change)
         return;
     }
     if (change.kind == SwitchMetalScheduleChange::Move) {
-        runMove(*change.move->work, change.move->yieldAll);
-        dispatch_semaphore_signal(change.move->done);
+        dispatch_semaphore_t done = change.move->done;
+        const bool yieldAll = change.move->yieldAll;
+        const std::function<void()> work = *change.move->work;
+        runMove(work, yieldAll);
+        if (done)
+            dispatch_semaphore_signal(done);
         return;
     }
     // a commit on one thread can hand over before the enqueue another thread made of the same command buffer
@@ -554,12 +849,15 @@ static void applyChange(GM20BState &r, const SwitchMetalScheduleChange &change)
         bool held = false;
         r.waiting.commit((__bridge void *)cb->_queue, cb, cb->_reservation, &held);
         if (held) {
+            gm20bPipelineCommit(cb);
             promiseWrites(cb, writtenSurfaces(cb));
             cb->_held.store(true, std::memory_order_release);
             armBound(cb, cb->_queue->_heldBound);
             cb->_submitOwner.clearIf(r.submitThread.load(std::memory_order_relaxed));
             gm20bChanged(cb);
         } else {
+            gm20bFoldReachedWaits(cb);
+            gm20bPipelineCommit(cb);
             const bool workerBusy = r.waiting.committed() > 1 || r.waiting.parked() != 0;
             tryEarlySchedule(r, cb, false, workerBusy, false);
         }
@@ -680,6 +978,26 @@ static void closePromise()
     gRM->inflight.wake();
 }
 
+#if SWITCH_METAL_PROF
+struct WorkerMallocsScope {
+    gm20b::EncodeProfile profile;
+    std::optional<gm20b::EncodeMallocs> guard;
+    gm20b::EncodeTotals &totals;
+
+    explicit WorkerMallocsScope(gm20b::EncodeTotals &t) : guard(std::in_place, profile), totals(t)
+    {}
+
+    ~WorkerMallocsScope()
+    {
+        guard.reset();
+        if (const uint64_t m = profile.counts[size_t(gm20b::EncodeCount::Mallocs)])
+            totals.counts[size_t(gm20b::EncodeCount::Mallocs)].fetch_add(m, std::memory_order_relaxed);
+        if (const uint64_t f = profile.counts[size_t(gm20b::EncodeCount::Frees)])
+            totals.counts[size_t(gm20b::EncodeCount::Frees)].fetch_add(f, std::memory_order_relaxed);
+    }
+};
+#endif
+
 void submitLoop()
 {
     GM20BState &r = *gRM;
@@ -702,8 +1020,15 @@ void submitLoop()
                 }
                 closePromise();
                 // nothing to submit: what the command buffer being recorded has published, encoded ahead of its commit
-                if (gm20bPipelineStep())
-                    continue;
+                {
+                    SubmitDeviceGuard guard(r);
+                    gm20bMoveWanting();
+#if SWITCH_METAL_PROF
+                    WorkerMallocsScope mallocs(r.raw->stats.encode);
+#endif
+                    if (gm20bPipelineStep())
+                        continue;
+                }
                 r.progress.idle(r.waiting.parked() != 0);
                 const auto due = r.waiting.deadline();
                 dispatch_time_t until = DISPATCH_TIME_FOREVER;
@@ -743,15 +1068,26 @@ void submitLoop()
             };
             NSError *error = failed();
             if (!error) {
+                gm20bFoldReachedWaits(cb);
                 blocked = eventReadiness(cb, deadline) == gm20b::EventReadiness::blocked;
                 if (blocked)
                     wait = eventWait(cb);
                 error = failed();
             }
+            if (!error && !blocked && cb->_queue->_directActive.load(std::memory_order_acquire)) {
+                blocked = true;
+                dependencies = SwitchMetalRawProgress;
+            }
             if (!error && !blocked && cb->_segNext < cb->_segs.size()) {
-                gm20bPipelineSplit(cb);
+                {
+#if SWITCH_METAL_PROF
+                    WorkerMallocsScope mallocs(r.raw->stats.encode);
+#endif
+                    gm20bPipelineSplit(cb);
+                    SwitchMetalSegment &range = cb->_segs[cb->_segNext];
+                    cb->_plan.prepareRange(range.from, range.to);
+                }
                 SwitchMetalSegment &range = cb->_segs[cb->_segNext];
-                cb->_plan.prepareRange(range.from, range.to);
                 // the completion's _loopContinue is written before its range's completed() releases the count
                 const bool loopRetiring = range.held && cb->_finishState.pending() != 0;
                 if (loopRetiring) {
@@ -781,9 +1117,11 @@ void submitLoop()
                     continue;
                 }
                 r.waiting.park(ticket, dependencies, deadline);
-                if (wait == gm20b::HeadWait::compile)
+                if (wait == gm20b::HeadWait::compile) {
+                    if (r.raw->role() != gm20b::Device::Role::RenderServer)
+                        fallbackScheduledPresentsToDeferred(cb);
                     gm20bSetCompileWaits(cb, std::move(compileWaits));
-                else
+                } else
                     cb->_submitOwner.clearIf(selfPort);
                 SWITCH_METAL_STAT(gm20bNoteParked(cb, unsigned(wait)));
                 if (!gm20b::holds(wait)) {
@@ -802,17 +1140,26 @@ void submitLoop()
             }
             bool submitted = true;
             if (error) {
-                gm20bPipelineFailed(cb);
+                {
+                    SubmitDeviceGuard guard(r);
+                    gm20bPipelineFailed(cb);
+                }
                 finish(cb, error);
             } else {
                 if (!cb->_segNext)
                     tryEarlySchedule(r, cb, true, followed, true);
+                if (!cb->_segNext && r.raw->purgedArenas())
+                    restoreArenas(cb);
+                SubmitDeviceGuard guard(r);
                 submitted = submitRangeExclusive(cb, followed);
             }
             r.waiting.release(ticket.key, marked);
             if (submitted) {
                 cb->_submitOwner.clearIf(selfPort);
+                if (cb->_queuedCounted.exchange(false, std::memory_order_acq_rel))
+                    cb->_queue->_queuedOnSubmit.fetch_sub(1, std::memory_order_release);
                 r.waiting.retire(ticket);
+                r.waitingCommitted.store(uint32_t(r.waiting.committed()), std::memory_order_relaxed);
                 markQueueScheduled(cb);
                 releaseEarlyPromised(cb);
             } else

@@ -51,7 +51,25 @@ enum {
     SWITCH_LE_META_RULES_RESET = 0x1e,
     SWITCH_LE_META_ADDRESSES = 0x35,
     SWITCH_LE_OLYMPIC_DUP_BYPASS = 0x1e,
+    SWITCH_LE_RULE_LENGTH = 54,
 };
+
+/* A rule's last two bytes, by bluetoothd build. 24B119's order is read from its _BCM_LEMetaMatchingRules and the rules
+ * its own log describes; 21H461's builder writes the same two arguments in the same places, but which of them is the
+ * RSSI floor there is unchecked. */
+#if defined(SWITCH_IPSW_KIND_24B119)
+enum {
+    SWITCH_LE_RULE_RSSI = 52,
+    SWITCH_LE_RULE_TYPE = 53,
+};
+#elif defined(SWITCH_IPSW_KIND_21H461)
+enum {
+    SWITCH_LE_RULE_TYPE = 52,
+    SWITCH_LE_RULE_RSSI = 53,
+};
+#else
+#error "no 0xFCE9 rule layout for this IPSW kind"
+#endif
 
 /* APCF sub-codes, actions and feature bits (btm_ble_api.h). */
 enum {
@@ -107,43 +125,15 @@ typedef struct {
     switch_le_uuid uuids[SWITCH_LE_MAX_UUIDS];
     switch_le_rule rules[SWITCH_LE_MAX_RULES];
     switch_le_address addresses[SWITCH_LE_MAX_ADDRESSES];
+    /* The program the controller has (switch_le_filter_apply); a count of 0 when it is not known. */
+    unsigned programmedCount;
+    switch_le_command programmed[SWITCH_LE_MAX_COMMANDS];
 } switch_le_filter;
-
-#if defined(SWITCH_IPSW_KIND_24B119)
-/* This daemon's filtered scans on A3 stopped delivering advertising reports. */
-#define SWITCH_LE_HOST_FILTERING 1
-#else
-#define SWITCH_LE_HOST_FILTERING 0
-#endif
 
 /* The 0xFD53 reply's return parameters (status first): APCF needs status 0, filter_support and max_filter >= 3. */
 SWITCH_LE_FN bool switch_le_filter_capabilities(const uint8_t *ret, uint8_t length)
 {
-    return !SWITCH_LE_HOST_FILTERING && length >= 8 && ret[0] == 0 && ret[6] != 0 && ret[7] >= 3;
-}
-
-SWITCH_LE_FN bool switch_le_filter_host_command(uint16_t opcode, const uint8_t *params, uint8_t length)
-{
-    if (!SWITCH_LE_HOST_FILTERING)
-        return false;
-    if (opcode == SWITCH_LE_OP_APCF)
-        return true;
-    if (opcode != SWITCH_LE_OP_META || !length)
-        return false;
-    switch (params[0]) {
-    case SWITCH_LE_META_ENABLE:
-    case SWITCH_LE_META_PCF_SELECT:
-    case SWITCH_LE_META_UUID:
-    case SWITCH_LE_META_UUID_V2:
-    case SWITCH_LE_META_UUID_V3:
-    case SWITCH_LE_META_RULE_ADD:
-    case SWITCH_LE_META_RULE_REMOVE:
-    case SWITCH_LE_META_RULES_RESET:
-    case SWITCH_LE_META_ADDRESSES:
-        return true;
-    default:
-        return false;
-    }
+    return length >= 8 && ret[0] == 0 && ret[6] != 0 && ret[7] >= 3;
 }
 
 SWITCH_LE_FN void switch_le_command_init(switch_le_command *c, uint16_t opcode)
@@ -361,12 +351,12 @@ SWITCH_LE_FN void switch_le_address_update(switch_le_filter *f, uint8_t action, 
 }
 
 /* One of bluetoothd's commands. True when it is a filtering command this header translates: the state takes it and
- * *sub is the sub-operation the synthetic Command Complete echoes ([00][sub]); the caller then programs the
- * controller (switch_le_filter_program). False leaves the command to the controller. */
+ * *sub is the sub-operation the synthetic Command Complete echoes ([status][sub]); the caller then programs the
+ * controller (switch_le_filter_apply). False leaves the command to the controller. */
 SWITCH_LE_FN bool switch_le_filter_take(switch_le_filter *f, uint16_t opcode, const uint8_t *p, uint8_t length,
                                         uint8_t *sub)
 {
-    if ((!f->apcf && !SWITCH_LE_HOST_FILTERING) || !length)
+    if (!f->apcf || !length)
         return false;
     *sub = p[0];
     if (opcode == SWITCH_LE_OP_OLYMPIC) {
@@ -375,7 +365,7 @@ SWITCH_LE_FN bool switch_le_filter_take(switch_le_filter *f, uint16_t opcode, co
         f->dupBypass = (uint32_t)p[4] | (uint32_t)p[5] << 8 | (uint32_t)p[6] << 16 | (uint32_t)p[7] << 24;
         return true;
     }
-    if (!f->apcf || opcode != SWITCH_LE_OP_META)
+    if (opcode != SWITCH_LE_OP_META)
         return false;
     switch (p[0]) {
     case SWITCH_LE_META_ENABLE:
@@ -399,10 +389,11 @@ SWITCH_LE_FN bool switch_le_filter_take(switch_le_filter *f, uint16_t opcode, co
         switch_le_uuid_update(f, p[1], p + 13, (uint8_t)(length > 13 ? length - 13 : 0));
         return true;
     case SWITCH_LE_META_RULE_ADD:
-    case SWITCH_LE_META_RULE_REMOVE: /* [op][flag][6 x 00][blob 22][mask 22][type][rssi] */
-        if (length < 54)
+    case SWITCH_LE_META_RULE_REMOVE: /* [op][flag][6 x 00][blob 22][mask 22][SWITCH_LE_RULE_RSSI and _TYPE] */
+        if (length < SWITCH_LE_RULE_LENGTH)
             return false;
-        switch_le_rule_update(f, p[0] == SWITCH_LE_META_RULE_ADD, p[52], (int8_t)p[53]);
+        switch_le_rule_update(f, p[0] == SWITCH_LE_META_RULE_ADD, p[SWITCH_LE_RULE_TYPE],
+                              (int8_t)p[SWITCH_LE_RULE_RSSI]);
         return true;
     case SWITCH_LE_META_RULES_RESET:
         f->ruleCount = 0;
@@ -421,10 +412,71 @@ SWITCH_LE_FN bool switch_le_filter_take(switch_le_filter *f, uint16_t opcode, co
  * changed the command. */
 SWITCH_LE_FN bool switch_le_filter_scan_enable(const switch_le_filter *f, uint8_t *params, uint8_t length)
 {
-    if ((!f->apcf && !SWITCH_LE_HOST_FILTERING) || !f->dupBypass || length < 2 || !params[1])
+    if (!f->apcf || !f->dupBypass || length < 2 || !params[1])
         return false;
     params[1] = 0;
     return true;
+}
+
+/* What switch_le_filter_apply's sender returns for an APCF command it could not give the controller (the driver's
+ * inject(): the UART did not take it, a command before it was never answered, or it was not answered in time); any
+ * other value is the controller's status. bluetoothd's command is then answered Hardware Failure, the status a
+ * controller gives for a command it could not carry out. */
+enum {
+    SWITCH_LE_SEND_NOT_SENT = 0xfd,
+    SWITCH_LE_SEND_BUSY = 0xfe,
+    SWITCH_LE_SEND_NO_ANSWER = 0xff,
+    SWITCH_LE_HARDWARE_FAILURE = 0x03,
+};
+
+typedef uint8_t (*switch_le_send)(void *context, const switch_le_command *c);
+
+typedef struct {
+    switch_le_command command; /* the APCF command that failed */
+    uint8_t status;            /* the controller's status for it, or a SWITCH_LE_SEND_* value */
+} switch_le_failure;
+
+SWITCH_LE_FN bool switch_le_program_same(const switch_le_command *a, unsigned aCount, const switch_le_command *b,
+                                         unsigned bCount)
+{
+    if (aCount != bCount)
+        return false;
+    for (unsigned i = 0; i < aCount; ++i) {
+        if (a[i].opcode != b[i].opcode || a[i].length != b[i].length || memcmp(a[i].params, b[i].params, a[i].length))
+            return false;
+    }
+    return true;
+}
+
+/* The state into the controller through `send`, unless the controller already has this program. Returns the status
+ * bluetoothd's filtering command is answered with: 0, the controller's status for an APCF command it refused, or
+ * SWITCH_LE_HARDWARE_FAILURE for one it could not be given. Either failure (*failure) disables APCF and turns the
+ * translation off (apcf false), so the controller never filters with less than bluetoothd asked for. */
+SWITCH_LE_FN uint8_t switch_le_filter_apply(switch_le_filter *f, switch_le_send send, void *context,
+                                            switch_le_failure *failure)
+{
+    switch_le_command commands[SWITCH_LE_MAX_COMMANDS];
+    const unsigned n = switch_le_filter_program(f, commands, SWITCH_LE_MAX_COMMANDS);
+    failure->status = 0;
+    if (switch_le_program_same(commands, n, f->programmed, f->programmedCount))
+        return 0;
+    f->programmedCount = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const uint8_t status = send(context, &commands[i]);
+        if (!status)
+            continue;
+        failure->command = commands[i];
+        failure->status = status;
+        f->apcf = false;
+        switch_le_enable_command(&commands[0], false);
+        send(context, &commands[0]);
+        if (status >= SWITCH_LE_SEND_NOT_SENT)
+            return SWITCH_LE_HARDWARE_FAILURE;
+        return status;
+    }
+    memcpy(f->programmed, commands, n * sizeof(commands[0]));
+    f->programmedCount = n;
+    return 0;
 }
 
 #ifdef __cplusplus

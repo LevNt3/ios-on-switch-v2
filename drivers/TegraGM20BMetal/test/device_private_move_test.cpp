@@ -525,24 +525,7 @@ TEST(DeviceContext, ChannelContextDisablesZcullStats)
 {
     kernel_model::model = {};
     const auto zcullStatsValues = [](const std::vector<uint32_t> &words) {
-        std::vector<uint32_t> out;
-        for (size_t at = 0; at < words.size();) {
-            const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (!h)
-                continue;
-            if (form == 4) {
-                if (subc == 0 && method == NVB197_SET_ZCULL_STATS)
-                    out.push_back(count);
-                continue;
-            }
-            for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
-                const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
-                if (subc == 0 && m == NVB197_SET_ZCULL_STATS)
-                    out.push_back(words[at]);
-            }
-        }
-        return out;
+        return kernel_model::methodValues(words, NVB197_SET_ZCULL_STATS);
     };
 
     const char *dir = getenv("TEST_TMPDIR");

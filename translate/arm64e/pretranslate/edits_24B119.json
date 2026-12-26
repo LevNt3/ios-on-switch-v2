@@ -1,6 +1,20 @@
 {
   "build": "24B119",
   "files": {
+    "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd": [
+      {
+        "fileoff": "0x4e6c0",
+        "stock": "490500b020c143f90900781ee8a700a9f30300f9",
+        "at": 8,
+        "patched": "0900681e"
+      },
+      {
+        "fileoff": "0x4f858",
+        "stock": "f50300aa800f00b40801781ee90180522819082a",
+        "at": 8,
+        "patched": "0801681e"
+      }
+    ],
     "/usr/libexec/locationd": [
       {
         "fileoff": "0x7f0a3c",

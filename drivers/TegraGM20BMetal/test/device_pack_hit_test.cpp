@@ -3,6 +3,7 @@
 // creation at both gm20b::Device and SwitchMetalDevice layers, exact GM20B method-stream equivalence vs dynamic builder,
 // tier-1 / runtime-compiled fallback cleanup, and 8-thread TSan concurrency stress.
 #include "facade_harness.h"
+#include "pack_fixture_facade.h"
 #include "pack_fixture_image.h"
 #include "bazel/testing/fresh_process.h"
 #include "../blend_kill.h"
@@ -35,7 +36,7 @@ namespace {
 
 constexpr const char *kFixturePath = pack_fixture::kPath;
 
-constexpr const char *kPlainKey = "samples=1 topo=0 ds=0/0 c0=80:15:0:1:0:0:1:0:0  | v v  | f f";
+constexpr const char *kPlainKey = pack_fixture::kPlainKey;
 constexpr const char *kBlendInterlockKey = "samples=2 topo=0 ds=0/0 c0=80:15:1:4:5:0:4:5:0  | v blend_v  | f blend_f";
 constexpr const char *kNoPixelRast0Key = "samples=1 topo=0 ds=0/0 rast=0  | v nopix_v  | f -";
 constexpr const char *kTessKey = "samples=1 topo=0 ds=0/0 c0=80:15:0:1:0:0:1:0:0  | v tess_v  | f tess_f";
@@ -185,6 +186,18 @@ CreationSnapshot takeSnapshot()
     return s;
 }
 
+constexpr std::array<std::pair<const char *, gm20b::PackForm>, 9> kTier0Keys = {{
+    {kPlainKey, gm20b::PackForm::Default},
+    {kBlendInterlockKey, gm20b::PackForm::Default},
+    {kNoPixelRast0Key, gm20b::PackForm::Default},
+    {kTessKey, gm20b::PackForm::Default},
+    {kFetchKey, gm20b::PackForm::Default},
+    {kMatrixKey, gm20b::PackForm::FetchFree},
+    {kVariantsKey, gm20b::PackForm::Default},
+    {kStrideMainKey, gm20b::PackForm::Default},
+    {kPassWriteKey, gm20b::PackForm::Default},
+}};
+
 TEST(GM20BPackHitStage3, PackScanAcceptsGeneratedV34PackAndHeaderMetadata)
 {
     gm20b::Pack pack;
@@ -219,17 +232,7 @@ TEST(GM20BPackHitStage3, FirstAndRepeatTier0HitsAreLockFreeAndZeroKernelCalls)
     ASSERT_GT(dev.packWindowBytes(), 0u);
     dev.probeFetchRung.store(3, std::memory_order_relaxed);
 
-    const std::array<std::pair<const char *, gm20b::PackForm>, 9> tier0Keys = {{
-        {kPlainKey, gm20b::PackForm::Default},
-        {kBlendInterlockKey, gm20b::PackForm::Default},
-        {kNoPixelRast0Key, gm20b::PackForm::Default},
-        {kTessKey, gm20b::PackForm::Default},
-        {kFetchKey, gm20b::PackForm::Default},
-        {kMatrixKey, gm20b::PackForm::FetchFree},
-        {kVariantsKey, gm20b::PackForm::Default},
-        {kStrideMainKey, gm20b::PackForm::Default},
-        {kPassWriteKey, gm20b::PackForm::Default},
-    }};
+    const auto &tier0Keys = kTier0Keys;
 
     gm20b::EncodeProfile profile;
     gm20b::EncodeProfile *saved = gm20b::tEncodeProfile;
@@ -345,6 +348,121 @@ std::string patchedKillPack(bool words, bool flag)
 // wires: its creation reads none of the segment's words, heap pages no process keeps resident. A pack built before a
 // rule change may decide otherwise than the runtime's rule: the state is what the GPU gets, and the disagreement is
 // counted.
+// The render server's own states placed ahead of their first use (Device::placeServerStates): the placing takes no lock
+// and makes no kernel call, a first ask then builds nothing, a state outside the launch set is left to its first use,
+// and a stop asked before it begins places nothing
+TEST(GM20BPackHitStage3, ServerStatesPlacedAheadAreHandedBackAtTheirFirstUse)
+{
+    const std::vector<uint8_t> file = readFileBytes(kFixturePath);
+    ASSERT_FALSE(file.empty());
+    configurePackImageFromBytes(file, true);
+
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(kFixturePath, 0, err, gm20b::Device::Role::Client)) << err;
+    ASSERT_GT(dev.packWindowBytes(), 0u);
+    dev.probeFetchRung.store(3, std::memory_order_relaxed);
+
+    const std::atomic<bool> stopped{true}, running{false};
+    EXPECT_EQ(dev.placeServerStates(stopped), 0u);
+    const CreationSnapshot before = takeSnapshot();
+    const uint32_t placed = dev.placeServerStates(running);
+    const CreationSnapshot after = takeSnapshot();
+    EXPECT_GE(placed, kTier0Keys.size());
+    EXPECT_EQ(after.locks - before.locks, 0u);
+    EXPECT_EQ(after.controlAllocs - before.controlAllocs, 0u);
+    EXPECT_EQ(after.bos - before.bos, 0u);
+    EXPECT_EQ(after.imports - before.imports, 0u);
+    EXPECT_EQ(after.binds - before.binds, 0u);
+    EXPECT_EQ(after.work.pieces - before.work.pieces, 0u);
+    EXPECT_EQ(after.work.copies - before.work.copies, 0u);
+    EXPECT_GE(after.work.builds - before.work.builds, uint64_t(placed));
+    EXPECT_EQ(dev.placeServerStates(running), 0u) << "each is placed once";
+
+    for (const auto &[key, form] : kTier0Keys) {
+        const uint64_t h = hashKey(key);
+        const gm20b::PackRun run = dev.pack().fastRun(h);
+        ASSERT_GT(run.records, 0u) << key;
+        const CreationSnapshot asking = takeSnapshot();
+        gm20b::Pipeline *pl = dev.pipeline(run, h, form, false);
+        const CreationSnapshot asked = takeSnapshot();
+        ASSERT_NE(pl, nullptr) << key;
+        EXPECT_EQ(asked.work.builds - asking.work.builds, 0u) << key;
+        EXPECT_EQ(asked.locks - asking.locks, 0u) << key;
+    }
+
+    const CreationSnapshot cold = takeSnapshot();
+    ASSERT_NE(dev.pipeline(hashKey(kTier1Key)), nullptr);
+    EXPECT_GT(takeSnapshot().work.builds - cold.work.builds, 0u) << "a state outside the launch set was placed ahead";
+}
+
+// Placed on one thread while another asks for the same states, as Core Animation's first frames may: each state is one
+// pipeline whoever placed it, and every ask is answered (the thread-sanitized build watches the two)
+TEST(GM20BPackHitStage3, ServerStatesPlacedWhileTheyAreAskedForAreEachPlacedOnce)
+{
+    const std::vector<uint8_t> file = readFileBytes(kFixturePath);
+    ASSERT_FALSE(file.empty());
+    configurePackImageFromBytes(file, true);
+
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(kFixturePath, 0, err, gm20b::Device::Role::Client)) << err;
+    ASSERT_GT(dev.packWindowBytes(), 0u);
+    dev.probeFetchRung.store(3, std::memory_order_relaxed);
+
+    const std::atomic<bool> running{false};
+    std::array<gm20b::Pipeline *, kTier0Keys.size()> asked = {};
+    std::thread placer([&] {
+        (void)dev.placeServerStates(running);
+    });
+    for (size_t i = 0; i < kTier0Keys.size(); i++) {
+        const uint64_t h = hashKey(kTier0Keys[i].first);
+        asked[i] = dev.pipeline(dev.pack().fastRun(h), h, kTier0Keys[i].second, false);
+        EXPECT_NE(asked[i], nullptr) << kTier0Keys[i].first;
+    }
+    placer.join();
+    for (size_t i = 0; i < kTier0Keys.size(); i++) {
+        const uint64_t h = hashKey(kTier0Keys[i].first);
+        EXPECT_EQ(dev.pipeline(dev.pack().fastRun(h), h, kTier0Keys[i].second, false), asked[i]) << kTier0Keys[i].first;
+    }
+    EXPECT_EQ(dev.placeServerStates(running), 0u);
+}
+
+// The render server's open, off the opening thread as the facade opens it, places its states itself once its pack window
+// is in, and a client's open places none: a small process pays nothing for states it may never draw
+TEST(GM20BPackHitStage3, TheRenderServersOpenPlacesItsStatesAndAClientsPlacesNone)
+{
+    const std::vector<uint8_t> file = readFileBytes(kFixturePath);
+    ASSERT_FALSE(file.empty());
+    const std::atomic<bool> running{false};
+    for (const gm20b::Device::Role role : {gm20b::Device::Role::RenderServer, gm20b::Device::Role::Client}) {
+        configurePackImageFromBytes(file, true);
+        gm20b::Device dev;
+        std::string err;
+        ASSERT_TRUE(dev.open(kFixturePath, 0, err, role, true)) << err;
+        dev.waitOpenWork();
+        ASSERT_GT(dev.packWindowBytes(), 0u);
+        const uint32_t left = dev.placeServerStates(running);
+        if (role == gm20b::Device::Role::RenderServer)
+            EXPECT_EQ(left, 0u) << "the render server's open left its states to their first use";
+        else
+            EXPECT_GE(left, kTier0Keys.size()) << "a client's open placed states";
+    }
+}
+
+// A device closed while its states are being placed stops the placing and waits for it to end
+TEST(GM20BPackHitStage3, ADeviceClosedWhileItsStatesArePlacedWaitsForThePlacingToEnd)
+{
+    const std::vector<uint8_t> file = readFileBytes(kFixturePath);
+    ASSERT_FALSE(file.empty());
+    for (int i = 0; i < 32; i++) {
+        configurePackImageFromBytes(file, true);
+        gm20b::Device dev;
+        std::string err;
+        ASSERT_TRUE(dev.open(kFixturePath, 0, err, gm20b::Device::Role::RenderServer, true)) << err;
+    }
+}
+
 TEST(GM20BPackHitStage3, APrebuiltStatesKillIsItsSegmentsFlagNotItsWords)
 {
     const uint64_t key = hashKey(kBlendInterlockKey);
@@ -511,34 +629,10 @@ TEST(GM20BPackHitStage3, PrebuiltStateSegmentsMatchDynamicBuilderExactlyAndDrawF
 TEST(GM20BPackHitStage3, FacadeFirstAndRepeatTier0PackHitMeetPackHitCostContract)
 {
     switch_ios::test::ExpectPassesInFreshProcess([] {
-        // Copy fixture into TEST_TMPDIR and patch kPlainKey's fast key to match QuartzCore descriptor(BGRA8Unorm).
         std::vector<uint8_t> bytes = readFileBytes(kFixturePath);
         ASSERT_FALSE(bytes.empty());
-        gm20b::PackHeader h = {};
-        std::memcpy(&h, bytes.data(), sizeof h);
-        const std::string qcKey = harness::packKey(MTLPixelFormatBGRA8Unorm);
-        ASSERT_EQ(qcKey, kPlainKey);
-        const uint64_t wantFast = harness::fastKeyOfText(qcKey);
-        const uint64_t plainHash = hashKey(kPlainKey);
-        const uint64_t fkOff = h.section[gm20b::PackFastKeys].offset;
-        const uint64_t fkTier0 = h.tier0[gm20b::PackFastKeys] / sizeof(gm20b::PackFastKey);
-        auto *fks = reinterpret_cast<gm20b::PackFastKey *>(bytes.data() + fkOff);
-        bool patched = false;
-        for (uint64_t i = 0; i < fkTier0; ++i) {
-            if (fks[i].fast == plainHash) {
-                fks[i].fast = wantFast;
-                patched = true;
-                break;
-            }
-        }
-        ASSERT_TRUE(patched);
-        std::sort(fks, fks + fkTier0, [](const gm20b::PackFastKey &a, const gm20b::PackFastKey &b) {
-            return a.fast < b.fast;
-        });
-
-        const std::string packPath = harness::dir() + "/pack_v34_facade.bin";
-        std::ofstream(packPath, std::ios::binary)
-            .write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+        const std::string packPath = pack_fixture::writeFacadePack(bytes);
+        ASSERT_FALSE(packPath.empty());
 
         configurePackImageFromBytes(bytes, true);
         id<MTLDevice> device = harness::open(packPath);

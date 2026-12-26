@@ -76,17 +76,8 @@ struct WrittenTextureTest: HWTest {
         )
         let pixelWords = try gpu.buffer((0 ..< (size * size)).map { SIMD4<UInt32>(words($0)) })
         try await gpu.run { commands in
-            let clearing = MTLRenderPassDescriptor()
-            clearing.colorAttachments[0].texture = written
-            clearing.colorAttachments[0].loadAction = .clear
-            clearing.colorAttachments[0].clearColor = clear
-            clearing.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: clearing)!.endEncoding()
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            GPU.clear(commands, written, clear: clear)
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             e.setRenderPipelineState(state)
             var corners = GPU.pixelQuad(0, 0, size / 2, size, width: size, height: size)
             var width = UInt32(size)
@@ -111,25 +102,6 @@ struct WrittenTextureTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
-        var failed: [String] = []
-        for c in Self.cases {
-            do {
-                let wrong = try await Self.wrongPixels(gpu, c)
-                if wrong != 0 { failed.append("\(c.format.rawValue): \(wrong) pixels wrong") }
-            } catch {
-                failed.append("\(c.format.rawValue): \(GPU.describe(error))")
-            }
-        }
-        let raw = !gpu.paths.isEmpty && gpu.paths.paths.keys.allSatisfy { $0 == "gm20b" }
-        if !raw { failed.append("command buffers off the driver: \(gpu.paths.text)") }
-        var metrics = Metrics()
-        metrics.set("formats", Self.cases.count)
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        return failed.isEmpty
-            ? .pass(metrics, proof: gpu.proof) : .fail(failed.joined(separator: "; "), metrics, proof: gpu.proof)
+        try await IntegerTargetTest.runFormats(Self.cases, format: \.format, wrongPixels: Self.wrongPixels)
     }
 }

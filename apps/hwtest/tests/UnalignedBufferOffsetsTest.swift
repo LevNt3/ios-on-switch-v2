@@ -26,19 +26,13 @@ struct UnalignedBufferOffsetsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let uniforms = try Self.values(gpu, bytes: 8192, at: (1 ... 20).map(Self.uniformOffset))
         let storage = try Self.values(gpu, bytes: 1024, at: (0 ... 7).map(Self.storageOffset))
         let state = try gpu.render(vertex: "residual_vertex", fragment: "residual_fragment", format: .rgba8Unorm)
         let target = try gpu.texture(.rgba8Unorm, 4, 4)
         let drawn = try await gpu.run { commands in
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = target
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: p)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             e.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
@@ -56,6 +50,9 @@ struct UnalignedBufferOffsetsTest: HWTest {
         if abs(Int(pixel[0]) - 40) > 1 || abs(Int(pixel[1]) - 16) > 1 {
             failures.append("red \(pixel[0]) green \(pixel[1]), Metal 40 and 16")
         }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

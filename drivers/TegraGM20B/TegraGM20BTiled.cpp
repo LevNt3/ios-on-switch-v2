@@ -21,6 +21,11 @@
 #include "SwitchGpuSmmu.h"
 #include "SwitchGpuSurfaceComp.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
+
+extern "C" __attribute__((weak)) int switch_gpu_cde_on(void)
+{
+	return 0;
+}
 #if TGM_STATS
 #include <os/log.h>
 extern "C" void proc_selfname(char *buf, int size);
@@ -32,6 +37,125 @@ using namespace tgm_layout_decision;
 namespace
 {
 uint32_t gTiledLive;  // atomic: surfaces block-linear now
+constexpr uint32_t kNoTileSets = 32;
+constexpr uint32_t kNoTileWays = 8;
+
+// Keyed by surface ID plus O(1) backing-page identity (npages + first/mid/last PA; all zeros =
+// ID-only wildcard) so recycled IOSurface IDs with new backing pages evict the stale entry.
+struct NoTileEntry {
+	uint32_t id;
+	uint32_t npages;
+	uint64_t firstPa;
+	uint64_t midPa;
+	uint64_t lastPa;
+	uint64_t stamp;
+};
+
+NoTileEntry gNoTile[kNoTileSets][kNoTileWays];
+uint32_t gNoTileCount;  // atomic: occupied slots across gNoTile
+uint64_t gNoTileClock;
+uint32_t gNoTileLock;
+
+void noTileLock()
+{
+	while (__atomic_exchange_n(&gNoTileLock, 1u, __ATOMIC_ACQUIRE)) {
+#if defined(__aarch64__)
+		__asm__ volatile("yield" ::: "memory");
+#endif
+	}
+}
+
+void noTileUnlock()
+{
+	__atomic_store_n(&gNoTileLock, 0u, __ATOMIC_RELEASE);
+}
+
+bool noTileWildcard(const NoTileEntry &entry)
+{
+	return entry.npages == 0u && entry.firstPa == 0u && entry.midPa == 0u && entry.lastPa == 0u;
+}
+
+void forbidEntry(uint32_t surfaceId, uint32_t npages, uint64_t firstPa, uint64_t midPa,
+		 uint64_t lastPa)
+{
+	if (!surfaceId)
+		return;
+	noTileLock();
+	const uint64_t stamp = ++gNoTileClock;
+	NoTileEntry *set = gNoTile[surfaceId & (kNoTileSets - 1u)];
+	int emptyWay = -1;
+	uint32_t victim = 0;
+	uint64_t oldest = UINT64_MAX;
+	for (uint32_t w = 0; w < kNoTileWays; ++w) {
+		if (set[w].id == surfaceId) {
+			set[w] = {surfaceId, npages, firstPa, midPa, lastPa, stamp};
+			noTileUnlock();
+			return;
+		}
+		if (!set[w].id) {
+			if (emptyWay < 0)
+				emptyWay = static_cast<int>(w);
+		} else if (emptyWay < 0 && set[w].stamp < oldest) {
+			oldest = set[w].stamp;
+			victim = w;
+		}
+	}
+	if (emptyWay >= 0) {
+		set[emptyWay] = {surfaceId, npages, firstPa, midPa, lastPa, stamp};
+		__atomic_fetch_add(&gNoTileCount, 1u, __ATOMIC_RELEASE);
+	} else {
+		set[victim] = {surfaceId, npages, firstPa, midPa, lastPa, stamp};
+	}
+	noTileUnlock();
+}
+
+void forbidSurface(tgm_coh *c)
+{
+	const uint32_t surfaceId = tgm_coh_surface_id(c);
+	if (!surfaceId)
+		return;
+	const tgm_relayout_pages pages = tgm_coh_pages(c);
+	if (pages.npages && pages.pas) {
+		forbidEntry(surfaceId, pages.npages, pages.pas[0], pages.pas[pages.npages / 2u],
+			    pages.pas[pages.npages - 1u]);
+	} else {
+		forbidEntry(surfaceId, 0u, 0u, 0u, 0u);
+	}
+}
+
+bool surfaceForbidden(tgm_coh *c)
+{
+	const uint32_t surfaceId = tgm_coh_surface_id(c);
+	if (!surfaceId || __atomic_load_n(&gNoTileCount, __ATOMIC_ACQUIRE) == 0u)
+		return false;
+	noTileLock();
+	NoTileEntry *set = gNoTile[surfaceId & (kNoTileSets - 1u)];
+	for (uint32_t w = 0; w < kNoTileWays; ++w) {
+		if (set[w].id != surfaceId)
+			continue;
+		if (noTileWildcard(set[w])) {
+			set[w].stamp = ++gNoTileClock;
+			noTileUnlock();
+			return true;
+		}
+		const tgm_relayout_pages pages = tgm_coh_pages(c);
+		const bool sameBacking = pages.npages == set[w].npages && pages.pas != nullptr &&
+					 pages.pas[0] == set[w].firstPa &&
+					 pages.pas[pages.npages / 2u] == set[w].midPa &&
+					 pages.pas[pages.npages - 1u] == set[w].lastPa;
+		if (sameBacking) {
+			set[w].stamp = ++gNoTileClock;
+			noTileUnlock();
+			return true;
+		}
+		set[w] = {};
+		__atomic_fetch_sub(&gNoTileCount, 1u, __ATOMIC_RELEASE);
+		noTileUnlock();
+		return false;
+	}
+	noTileUnlock();
+	return false;
+}
 
 #if TGM_STATS
 uint64_t gDecisions[Decisions], gLive, gLiveBytes;  // atomic
@@ -65,7 +189,15 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 {
 	if (!writes && !samples)
 		return PitchSampledFirst;
-	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c))
+	if (surfaceForbidden(c))
+		return PitchSampledFirst;
+	if (!tgm_coh_unshared(c) || !tgm_coh_pinned(c) || tgm_coh_pitch_mapped(c))
+		return PitchShared;
+	const struct switch_gpu_backing *backing = tgm_coh_backing(c);
+	// Paired with SwitchDirectSlots' SEQ_CST fence between scanout hold and layout hold so a surface already
+	// mapped for pitch scanout is never tiled in place.
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (backing && switch_gpu_backing_scanned(backing))
 		return PitchShared;
 	const tgm_relayout_pages pages = tgm_coh_pages(c);
 	const uint64_t bytes = static_cast<uint64_t>(pages.npages) << 12;
@@ -76,13 +208,15 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 	    static_cast<uint64_t>(bytesPerRow) * height > bytes)
 		return PitchShape;
 	t.bytes_per_row = bytesPerRow;
-	const struct switch_gpu_backing *backing = tgm_coh_backing(c);
-	const int scanned = backing ? switch_gpu_backing_scanned(backing) : 0;
+	const int scanned = 0;
 	const int smmuReady = switch_gpu_smmu_ready();
+	const int cdeReady = switch_gpu_cde_on ? switch_gpu_cde_on() : 0;
 	uint32_t compKind =
 		compress && writes
-			? switch_gpu_surface_comp_kind(width, height, bpp, bytes, t.layout.bytes,
-						       scanned, tgm_coh_compressible(c), smmuReady)
+			? switch_gpu_surface_comp_kind_cde(width, height, bpp, bytes,
+							   t.layout.bytes, scanned,
+							   tgm_coh_compressible(c), smmuReady,
+							   cdeReady)
 			: 0u;
 	if (compKind) {
 		// Publish pendingKind before re-checking scanout_holds (paired with display slots'
@@ -105,7 +239,7 @@ Decision decide(tgm_coh *c, tgm_tiled &t, uint32_t width, uint32_t height, uint3
 	tgm_relayout_writer writers[TGM_RELAYOUT_MAX_WAITS];
 	const uint32_t n = tgm_coh_writers(c, writers, TGM_RELAYOUT_MAX_WAITS);
 	if (scratch)
-		tgm_cpu_clean_pages(rows.pas, rows.npages);
+		tgm_cpu_inval_pages(rows.pas, rows.npages);
 	const int ret = scratch ? tgm_relayout(&pages, &rows, &t.layout, bytesPerRow,
 					       TGM_RELAYOUT_TILE_IN_PLACE, writers, n)
 				: -12;
@@ -144,8 +278,8 @@ int askLayout(struct tgm_coh *c, uint32_t width, uint32_t height, uint32_t bpp,
 	tgm_tiled **slot = tgm_coh_tiled(c);
 	tgm_tiled *t = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 	const bool fresh = t == nullptr;
-	const bool again = t && t->retry && !t->tiled && (writes & TGM_LAYOUT_ASK_FIRST) &&
-			   tgm_coh_unshared(c);
+	const bool again = t && t->retry && !t->tiled && !t->noRetile &&
+			   (writes & TGM_LAYOUT_ASK_FIRST) && tgm_coh_unshared(c);
 	if (fresh)
 		t = IONew(tgm_tiled, 1);
 	if ((fresh || again) && t) {
@@ -162,8 +296,10 @@ int askLayout(struct tgm_coh *c, uint32_t width, uint32_t height, uint32_t bpp,
 		if (t->tiled) {
 			const tgm_relayout_pages pages = tgm_coh_pages(c);
 			__atomic_add_fetch(&gTiledLive, 1, __ATOMIC_ACQ_REL);
-			// Mark and publish before disconnecting PTEs so any concurrent fault sees the tiled state.
+			tgm_coh_tiled_index_add(c);
+			// Mark and publish before disconnecting PTEs so any concurrent fault or wire sees the tiled state.
 			tgm_tiled_mark_pages(pages.pas, pages.npages);
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			tgm_cpu_disconnect_pages(pages.pas, pages.npages);
 		}
 		note(d, tgm_coh_surface_id(c), width, height, bpp, 8u << t->layout.y_log2);
@@ -212,7 +348,7 @@ int untileLocked(tgm_coh *c, tgm_tiled *t)
 	tgm_relayout_writer writers[TGM_RELAYOUT_MAX_WAITS];
 	const uint32_t n = tgm_coh_writers(c, writers, TGM_RELAYOUT_MAX_WAITS);
 	if (scratch)
-		tgm_cpu_clean_pages(rows.pas, rows.npages);
+		tgm_cpu_inval_pages(rows.pas, rows.npages);
 	const int ret = scratch ? tgm_relayout(&pages, &rows, &t->layout, t->bytes_per_row,
 					       TGM_RELAYOUT_UNTILE_IN_PLACE, writers, n)
 				: -12;
@@ -224,7 +360,7 @@ int untileLocked(tgm_coh *c, tgm_tiled *t)
 		      tgm_coh_surface_id(c), ret);
 		return ret;
 	}
-	tgm_cpu_clean_pages(pages.pas, pages.npages);
+	tgm_cpu_inval_pages(pages.pas, pages.npages);
 	tgm_coh_clear_gpu_dirty(c);
 	tgm_tiled_count(TGM_RELAYOUT_MOVED);
 #if TGM_STATS
@@ -232,9 +368,14 @@ int untileLocked(tgm_coh *c, tgm_tiled *t)
 	__atomic_fetch_sub(&gLiveBytes, t->layout.bytes, __ATOMIC_RELAXED);
 #endif
 	__atomic_store_n(&t->tiled, 0, __ATOMIC_RELEASE);
+	tgm_coh_tiled_index_remove(c);
 	tgm_tiled_unmark_pages(pages.pas, pages.npages);
 	__atomic_sub_fetch(&gTiledLive, 1, __ATOMIC_ACQ_REL);
 	tgm_views_untile_finish(c, t);
+	if (__atomic_load_n(&t->untileRequested, __ATOMIC_ACQUIRE)) {
+		t->noRetile = 1;
+		__atomic_store_n(&t->untileRequested, 0, __ATOMIC_RELEASE);
+	}
 	return 0;
 }
 }  // namespace
@@ -258,6 +399,61 @@ extern "C" int tgm_tiled_untile_deferred(struct tgm_coh *c)
 	if (!ret)
 		tgm_tiled_count(TGM_RELAYOUT_LAZY);
 	return ret;
+}
+
+extern "C" int tgm_tiled_untile_requested(struct tgm_coh *c, uint32_t caller_refs)
+{
+	tgm_coh_lock(c);
+	tgm_tiled *t = __atomic_load_n(tgm_coh_tiled(c), __ATOMIC_ACQUIRE);
+	int ret = -16;
+	if (t && t->tiled &&
+	    (__atomic_load_n(&t->untileRequested, __ATOMIC_ACQUIRE) || tgm_coh_is_parked(c)) &&
+	    tgm_coh_untile_ready(c, caller_refs)) {
+		ret = untileLocked(c, t);
+		if (!ret) {
+			t->noRetile = 1;
+			__atomic_store_n(&t->untileRequested, 0, __ATOMIC_RELEASE);
+			forbidSurface(c);
+		}
+	}
+	tgm_coh_unlock(c);
+	return ret;
+}
+
+extern "C" int tgm_tiled_untile_for_pitch(struct tgm_coh *c, uint32_t caller_refs)
+{
+	if (!c)
+		return 0;
+	tgm_coh_lock(c);
+	tgm_tiled *t = __atomic_load_n(tgm_coh_tiled(c), __ATOMIC_ACQUIRE);
+	int ret = 0;
+	if (t && t->tiled) {
+		if (tgm_coh_untile_ready(c, caller_refs)) {
+			ret = untileLocked(c, t);
+			if (!ret) {
+				t->noRetile = 1;
+				__atomic_store_n(&t->untileRequested, 0, __ATOMIC_RELEASE);
+				forbidSurface(c);
+			}
+		} else {
+			__atomic_store_n(&t->untileRequested, 1, __ATOMIC_RELEASE);
+			ret = -16;
+		}
+	}
+	if (!ret)
+		tgm_coh_mark_pitch_mapped(c);
+	tgm_coh_unlock(c);
+	return ret;
+}
+
+extern "C" void tgm_tiled_forbid_surface(uint32_t surface_id)
+{
+	forbidEntry(surface_id, 0u, 0u, 0u, 0u);
+}
+
+extern "C" void tgm_tiled_forbid_entry(struct tgm_coh *c)
+{
+	forbidSurface(c);
 }
 
 extern "C" int tgm_tiled_any(void)

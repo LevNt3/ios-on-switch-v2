@@ -61,10 +61,12 @@ struct SamplerTableTest: HWTest {
             )
         }
         CVPixelBufferUnlockBaseAddress(pixels, [])
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 500)!, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 500)!,
+            width,
+            height,
+            usage: .shaderRead
         )
-        descriptor.usage = .shaderRead
         guard let texture = device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no converted 4:2:0 texture")
         }
@@ -76,10 +78,7 @@ struct SamplerTableTest: HWTest {
         into target: MTLTexture
     ) throws -> MTLCommandBuffer {
         let buffer = try gpu.commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(target)
             guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else {
                 throw TestFailure("no render encoder")
             }
@@ -97,10 +96,32 @@ struct SamplerTableTest: HWTest {
         return buffer
     }
 
+    static func sampleAndVerify(
+        _ gpu: GPU, texture: MTLTexture, width: Int, height: Int, wrongTag: String,
+        metrics: inout Metrics, wrong: inout [String], expected: (Int, Int) -> [UInt8]
+    ) async throws {
+        let state = try gpu.render(
+            vertex: "device_textured_vertex", fragment: "sampled_fragment", format: .bgra8Unorm
+        )
+        let target = try gpu.texture(.bgra8Unorm, width, height)
+        let sampler = try gpu.sampler()
+        let drawn = try draw(gpu, state, texture, sampler, into: target)
+        metrics.set("status", Int(drawn.status.rawValue))
+        if drawn.status != .completed { wrong.append("draw") }
+        let out = try await gpu.read(target, bytesPerPixel: 4)
+        var mismatched = 0
+        for y in 0 ..< height {
+            for x in 0 ..< width {
+                let pixel = (y * width + x) * 4
+                if Array(out[pixel ..< (pixel + 4)]) != expected(x, y) { mismatched += 1 }
+            }
+        }
+        metrics.set("wrong_texels", mismatched)
+        if mismatched != 0 { wrong.append(wrongTag) }
+    }
+
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         var metrics = Metrics()
         var wrong: [String] = []
@@ -133,7 +154,8 @@ struct SamplerTableTest: HWTest {
         }
         while let s = gpu.device.makeSamplerState(descriptor: Self.distinct(0)) { held.append(s) }
         metrics.set("held_samplers", held.count)
-        if gpu.device.makeSamplerState(descriptor: Self.wrapping(lodMax: 12)) != nil { wrong.append("table_not_full") }
+        if gpu.device
+            .makeSamplerState(descriptor: Self.wrapping(lodMax: 12)) != nil { wrong.append("table_not_full") }
         let full = try Self.draw(gpu, state, planar, afterFull, into: target)
         metrics.set("full_status", Int(full.status.rawValue))
         let fullError = (full.error as NSError?)?.code ?? 0

@@ -1,10 +1,14 @@
 # The TegraGM20B Metal plugin's sources and the precompile/stage tools (m2v and our changes to it: third_party/m2v). The bundle itself is
 # built by //gpu:bundle (gpu/BUILD.bazel); the device-side tools here are what //deploy:* runs.
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
+load("//gpu:metal.bzl", "metal_library")
 load("//kernel/rules:package.bzl", "ios_binary")
 load("//kits/SwitchGM20BEmit:defs.bzl", "EMIT_SOURCES")
 
@@ -42,8 +46,20 @@ filegroup(
         "pack/srgb_encode.h",  # the sRGB YCbCr store states' table, the device's copy of it (Device::srgbEncode_)
         "pack/xr_srgb_decode.h",  # BGR10_XR_sRGB's tables, which xr_srgb.h's model reads
         "pack/xr_srgb_encode.h",
-        "//drivers/TegraGM20BMetal/abi:MetalABI.h",
+        "//drivers/TegraGM20B:TegraGM20BCdeABI.h",
     ],
+)
+
+# The plugin's own units and headers, read as text by test/frame_waits_source_test.cpp
+filegroup(
+    name = "plugin_sources",
+    srcs = glob([
+        "*.cpp",
+        "*.mm",
+        "*.h",
+        "plugin/*.h",
+    ]),
+    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
 )
 
 # The plugin's own headers, which the plugin's units, the compiler daemon's and the runtime's include by name
@@ -86,6 +102,7 @@ filegroup(
         "own_states.h",
         # a kernel's key (pack/kernel_shapes.h)
         "compute_key.h",
+        "gm20b_util.h",
         "metallib.cpp",
         "metallib.h",
         "pack.h",
@@ -113,6 +130,7 @@ filegroup(
         "render_key.h",
         "gm20b_cache.cpp",
         "gm20b_cache.h",
+        "gm20b_util.h",
         "cache_io.h",
         "cbuf.h",
         "kernel_cache.cpp",
@@ -125,6 +143,8 @@ filegroup(
         "direct.cpp",
         "direct.h",
         "direct_abi.h",
+        "direct_stage_cache.h",
+        "compiler/compiler_stages.h",
         "translate/NativeMetalTranslate.h",
         "direct_compute.cpp",
         "direct_compute.h",
@@ -213,9 +233,11 @@ filegroup(
 filegroup(
     name = "compiler_cc_srcs",
     srcs = [
+        "backdrop_memo.cpp",
         "compiler/compiler_log.cpp",
         "compiler/compiler_pool.cpp",
         "compiler/compiler_store.cpp",
+        "glass_scale.cpp",
     ],
 )
 
@@ -303,8 +325,10 @@ ios_binary(
         "alias.cpp",
         "amplification.cpp",
         "arena.cpp",
+        "backdrop_memo.cpp",
         "comp.cpp",
         "completed.cpp",
+        "glass_scale.cpp",
         "gpu.cpp",
         "binds.cpp",
         "blit.cpp",
@@ -362,6 +386,7 @@ ios_binary(
     out = "build/switch-gpu/fetchform",
     hdrs = [
         ":gm20b_runtime_headers",
+        "//drivers/TegraGM20BMetal/abi:MetalABI.h",
         "//drivers/TegraGM20B:TegraGM20BABI.h",
         "//drivers/TegraGM20B:TegraGM20BClockABI.h",
         "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
@@ -406,34 +431,154 @@ ios_binary(
     tags = ["manual"],
 )
 
-# The pack generator (pack/make_pack.py and the modules it imports); //tools/gpu:make_pack runs it.
+cc_binary(
+    name = "libpack_fast.dylib",
+    srcs = [
+        "pack/pack_fast.c",
+        "pack/pack_fast.h",
+    ],
+    copts = [
+        "-O3",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-ffile-compilation-dir=/switch-ios",
+    ],
+    linkopts = [
+        "-Wl,-install_name,@rpath/libpack_fast.dylib",
+        "-Wl,-S",
+    ],
+    linkshared = True,
+)
+
+# Layered pack generator libraries so iOS 27 edits never bust iOS 17 split/hwtest, and probes/link/stamp take only
+# the modules they execute.
 py_library(
-    name = "pack",
+    name = "pack_core",
+    srcs = [
+        "pack/make_pack.py",
+        "pack/packfile.py",
+        "pack/probelog.py",
+    ],
+    data = [
+        "own_states.h",
+        ":libpack_fast.dylib",
+    ],
+)
+
+py_library(
+    name = "pack_iterated",
     srcs = glob(
-        [
-            "pack/*.py",
-            "pack/ca/*.py",
-            "pack/iterated/*.py",
-            "pack/rb/*.py",
-        ],
-        exclude = [
-            "pack/ca/*_test.py",
-            "pack/iterated/*_test.py",
-            "pack/rb/*_test.py",
-        ],
+        ["pack/iterated/*.py"],
+        exclude = ["pack/iterated/*_test.py"],
     ),
+)
+
+py_library(
+    name = "pack_ca_common",
+    srcs = glob(
+        ["pack/ca/*.py"],
+        exclude = ["pack/ca/*_test.py"],
+    ),
+    deps = [
+        ":pack_iterated",
+        "//tools/gpu/shaders:metallib",
+    ],
+)
+
+py_library(
+    name = "pack_ca_21H461",
     data = [
         "pack/ca/context-21H461.json",
-        "pack/ca/context-24B119.json",
         "pack/ca/demand-21H461.json",
-        "pack/ca/demand-24B119.json",
         "pack/ca/qc-21H461.json",
+    ],
+    deps = [":pack_ca_common"],
+)
+
+py_library(
+    name = "pack_ca_24B119",
+    data = [
+        "pack/ca/context-24B119.json",
+        "pack/ca/demand-24B119.json",
         "pack/ca/qc-24B119.json",
-        "pack/rb/rb-21H461.json",
+    ],
+    deps = [":pack_ca_common"],
+)
+
+py_library(
+    name = "pack_rb_common",
+    srcs = glob(
+        ["pack/rb/*.py"],
+        exclude = ["pack/rb/*_test.py"],
+    ),
+)
+
+py_library(
+    name = "pack_rb_21H461",
+    data = ["pack/rb/rb-21H461.json"],
+    deps = [":pack_rb_common"],
+)
+
+py_library(
+    name = "pack_rb_24B119",
+    data = [
+        "pack/rb/demand-24B119.json",
         "pack/rb/rb-24B119.json",
-        "srgb_table.h",  # pack/layouts.py reads it at import
-        "own_states.h",  # pack/packfile.py reads it at import
-        "owned.h",  # pack/mkpack.py and pack/segments.py read it
+    ],
+    deps = [":pack_rb_common"],
+)
+
+py_library(
+    name = "pack_link",
+    srcs = [
+        "pack/archives.py",
+        "pack/directlink.py",
+        "pack/fetchfree_link.py",
+        "pack/kernels.py",
+        "pack/layouts.py",
+        "pack/mkpack.py",
+        "pack/segments.py",
+        "pack/splits.py",
+    ],
+    data = [
+        "chip_facts.h",
+        "own_states.h",
+        "owned.h",
+        "pack/draw_context.txt",
+        "srgb_table.h",
+    ],
+    deps = [
+        ":pack_core",
+        ":pack_iterated",
+    ],
+)
+
+py_library(
+    name = "pack_bucket",
+    srcs = ["pack/directbucket.py"],
+)
+
+py_library(
+    name = "pack",
+    srcs = [
+        "pack/eqcheck.py",
+        "pack/eqsplit.py",
+        "pack/mkformats.py",
+        "pack/mkprograms.py",
+        "pack/mksamplers.py",
+        "pack/nvkshader.py",
+    ],
+    deps = [
+        ":pack_bucket",
+        ":pack_ca_21H461",
+        ":pack_ca_24B119",
+        ":pack_core",
+        ":pack_iterated",
+        ":pack_link",
+        ":pack_rb_21H461",
+        ":pack_rb_24B119",
     ],
 )
 
@@ -446,7 +591,7 @@ py_test(
         "pack/ca/qc-21H461.json",
     ],
     main = "pack/ca/caspec_test.py",
-    deps = [":pack"],
+    deps = [":pack_ca_21H461"],
 )
 
 # The same for iOS 27's QuartzCore (pack/ca/caspec27.py): every state of the pack's tiers against the functions
@@ -460,7 +605,27 @@ py_test(
         "pack/ca/qc-24B119.json",
     ],
     main = "pack/ca/caspec27_test.py",
-    deps = [":pack"],
+    deps = [":pack_ca_24B119"],
+)
+
+# pack/ca/cacapture.py: the backdrop capture's kernel in the states a capture asks for, made from layer states' names.
+py_binary(
+    name = "cacapture",
+    srcs = ["pack/ca/cacapture.py"],
+    main = "pack/ca/cacapture.py",
+    deps = [":pack_ca_common"],
+)
+
+py_test(
+    name = "cacapture_test",
+    srcs = ["pack/ca/cacapture_test.py"],
+    data = [
+        "pack/ca/drawn-24B119.txt",
+        "pack/ca/qc-24B119.json",
+        "precompile/ca-names/24B119.txt",
+    ],
+    main = "pack/ca/cacapture_test.py",
+    deps = [":pack_ca_24B119"],
 )
 
 # pack/ca/closure.py and caname.py: QuartzCore's names written back as it writes them, and every known content in every
@@ -476,7 +641,11 @@ py_test(
         "pack/ca/qc-24B119.json",
     ],
     main = "pack/ca/closure_test.py",
-    deps = [":pack"],
+    deps = [
+        ":pack_ca_21H461",
+        ":pack_ca_24B119",
+        ":pack_core",
+    ],
 )
 
 # pack/make_pack.py's tiers: every Core Animation state a device or QuartzCore names is in the pack's launch set (tier 0)
@@ -485,13 +654,19 @@ py_test(
     size = "medium",
     srcs = ["pack/ca/tiers_test.py"],
     data = [
-        "precompile/ca-names/24B119.txt",
-        "precompile/corpus.log",
+        "own_states.h",
+        "pack/ca/drawn-24B119.txt",
         "pack/ca/qc-21H461.json",
         "pack/ca/qc-24B119.json",
+        "precompile/ca-names/24B119.txt",
+        "precompile/corpus.log",
     ],
     main = "pack/ca/tiers_test.py",
-    deps = [":pack"],
+    deps = [
+        ":pack_ca_21H461",
+        ":pack_ca_24B119",
+        ":pack_core",
+    ],
 )
 
 # pack/ca/fetchfree.py: the fetch-free forms the pack makes of fetching Core Animation states, on both IPSWs' tables.
@@ -504,7 +679,10 @@ py_test(
         "pack/ca/qc-24B119.json",
     ],
     main = "pack/ca/fetchfree_test.py",
-    deps = [":pack"],
+    deps = [
+        ":pack_ca_21H461",
+        ":pack_ca_24B119",
+    ],
 )
 
 # pack/ca/deepcolour.py: the colour precision the device's QuartzCore names Core Animation's states with, from the
@@ -515,10 +693,14 @@ py_test(
     data = [
         "pack/ca/qc-21H461.json",
         "pack/ca/qc-24B119.json",
-        "//tools/gpu:stage_format.py",
+        "//gpu:ca_prefs.json",
     ],
     main = "pack/ca/deepcolour_test.py",
-    deps = [":pack"],
+    deps = [
+        ":pack_ca_21H461",
+        ":pack_ca_24B119",
+        ":pack_core",
+    ],
 )
 
 # pack/rb/rbfree.py: the fetch-free forms the pack makes of RenderBox's states that blend by fetching, on both
@@ -531,7 +713,10 @@ py_test(
         "pack/rb/rb-24B119.json",
     ],
     main = "pack/rb/rbfree_test.py",
-    deps = [":pack"],
+    deps = [
+        ":pack_rb_21H461",
+        ":pack_rb_24B119",
+    ],
 )
 
 py_test(
@@ -542,7 +727,11 @@ py_test(
         "precompile/corpus.log",
     ],
     main = "pack/rb/rbclosure_test.py",
-    deps = [":pack"],
+    deps = [
+        ":pack_core",
+        ":pack_rb_21H461",
+        ":pack_rb_24B119",
+    ],
 )
 
 # pack/fetchfree_link.py: where a colour matrix form's draws read the matrix uniform.
@@ -550,7 +739,7 @@ py_test(
     name = "fetchfree_link_test",
     srcs = ["pack/fetchfree_link_test.py"],
     main = "pack/fetchfree_link_test.py",
-    deps = [":pack"],
+    deps = [":pack_link"],
 )
 
 # pack/kernels.py: a kernel record viewing a texture slot in texels of another size is left out of the pack.
@@ -558,7 +747,7 @@ py_test(
     name = "kernels_view_test",
     srcs = ["pack/kernels_view_test.py"],
     main = "pack/kernels_view_test.py",
-    deps = [":pack"],
+    deps = [":pack_link"],
 )
 
 # pack/kernels.py and packfile.py: a kernel sampler entry's window (the texture slots it samples) reaches the pack.
@@ -566,7 +755,7 @@ py_test(
     name = "kernels_pairs_test",
     srcs = ["pack/kernels_pairs_test.py"],
     main = "pack/kernels_pairs_test.py",
-    deps = [":pack"],
+    deps = [":pack_link"],
 )
 
 # pack/iterated: every iterated blend program a fetch-free form names, against QuartzCore's formula.
@@ -578,7 +767,10 @@ py_test(
         "own_states.h",
     ],
     main = "pack/iterated/table_test.py",
-    deps = [":pack"],
+    deps = [
+        ":pack_core",
+        ":pack_iterated",
+    ],
 )
 
 # Developer tools, `bazel run //drivers/TegraGM20BMetal:<name> -- ...`: the shader corpus
@@ -784,4 +976,380 @@ py_binary(
     name = "stage",
     srcs = ["stage-tegra-gm20b-metal.py"],
     main = "stage-tegra-gm20b-metal.py",
+)
+
+_DIRECT_HOST_COPTS = [
+    "-Wno-deprecated-declarations",
+    "-ffile-compilation-dir=/switch-ios",
+    "-Idrivers/TegraGM20BMetal/plugin",
+    "-Idrivers/TegraGM20B",
+    "-Idrivers/TegraGM20BMetal",
+    "-Ikits/SwitchRefusal",
+]
+
+# Placed in cxxopts so -O2 and -UDEBUG follow objc_library's fastbuild -O0 -DDEBUG=1 flags.
+_DIRECT_HOST_CXXOPTS = [
+    "-std=c++17",
+    "-O2",
+    "-UDEBUG",
+]
+
+_DIRECT_HOST_HDRS = [
+    ":gm20b_runtime_headers",
+    ":plugin_headers",
+    "compiler/compiler_stages.h",
+    "compiler/compiler_times.h",
+    "precompile/PrecompileInputs.h",
+    "//drivers/TegraGM20B:TegraGM20BABI.h",
+    "//drivers/TegraGM20B:TegraGM20BClockABI.h",
+    "//drivers/TegraGM20B:TegraGM20BCompilerABI.h",
+    "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
+    "//drivers/TegraGM20B:TegraGM20BJobABI.h",
+    "//drivers/TegraGM20B:TegraGM20BLayout.h",
+    "//kits/SwitchRefusal:SwitchRefusal.h",
+    "//kits/SwitchRefusal:SwitchRefusalSite.h",
+    "//kits/SwitchSeedPack:SwitchSeedPack.h",
+    "//kits/SwitchSeedPack:SwitchSeedStore.h",
+]
+
+_DIRECT_TOOL_LINKOPTS = [
+    "-Wl,-rpath,@executable_path",
+    "-Wl,-S",
+    "-lobjc",
+    "-framework",
+    "CoreVideo",
+    "-framework",
+    "Foundation",
+    "-framework",
+    "IOKit",
+    "-framework",
+    "IOSurface",
+    "-framework",
+    "Metal",
+]
+
+cc_library(
+    name = "translate_host_cc",
+    srcs = ["//gpu:translate_host"],
+    linkstatic = True,
+    tags = ["no-lint"],
+)
+
+cc_library(
+    name = "direct_runtime_cc",
+    srcs = [
+        "direct.cpp",
+        "direct_compute.cpp",
+        "emit.cpp",
+        "metallib.cpp",
+        "pack.cpp",
+        "record_parts.cpp",
+    ],
+    hdrs = _DIRECT_HOST_HDRS,
+    copts = _DIRECT_HOST_COPTS,
+    cxxopts = _DIRECT_HOST_CXXOPTS,
+    tags = ["no-lint"],
+    deps = [
+        ":translate_host_cc",
+        "//drivers/TegraGM20BMetal/abi:metal_abi",
+        "//kits/SwitchGM20B:classes",
+        "//third_party/mesa/src/nouveau/switch_compile:host_cc",
+    ],
+)
+
+objc_library(
+    name = "direct_runtime_host",
+    srcs = [
+        "TegraGM20BMetalDirect.mm",
+        "TegraGM20BMetalOffline.mm",
+        "TegraGM20BMetalOfflineReflection.mm",
+        "TegraGM20BMetalRenderKey.mm",
+    ],
+    hdrs = _DIRECT_HOST_HDRS,
+    copts = _DIRECT_HOST_COPTS,
+    cxxopts = _DIRECT_HOST_CXXOPTS,
+    sdk_frameworks = [
+        "CoreVideo",
+        "Foundation",
+        "IOKit",
+        "IOSurface",
+        "Metal",
+    ],
+    tags = ["no-lint"],
+    deps = [":direct_runtime_cc"],
+)
+
+cc_library(
+    name = "direct_cache_host",
+    srcs = [
+        "gm20b_cache.cpp",
+        "kernel_cache.cpp",
+    ],
+    hdrs = _DIRECT_HOST_HDRS,
+    copts = _DIRECT_HOST_COPTS,
+    cxxopts = _DIRECT_HOST_CXXOPTS,
+    tags = ["no-lint"],
+    deps = [":direct_runtime_host"],
+)
+
+cc_library(
+    name = "mock_iokit_mesa",
+    srcs = [
+        "pack/mesa/mme_fermi.c",
+        "pack/mesa/mme_fermi_sim.c",
+    ],
+    hdrs = glob(["pack/mesa/**/*.h"]),
+    copts = [
+        "-O2",
+        "-std=c11",
+        "-w",
+        "-ffile-compilation-dir=/switch-ios",
+        "-Idrivers/TegraGM20BMetal/pack/mesa",
+    ],
+    tags = ["no-lint"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "libmock_iokit.dylib",
+    srcs = [
+        "fx/test/twod_sim.h",
+        "gm20b_util.h",
+        "pack/cap.cpp",
+        "pack/mock_comp.h",
+        "pack/mock_iokit.c",
+        "pack/mock_jobs.h",
+        "pack/nvdec.cpp",
+        "pack/nvdec.h",
+        "pack/nvdec_comp.h",
+        "pack/nvdec_compute.cpp",
+        "pack/nvdec_copy.cpp",
+        "pack/nvdec_draw.cpp",
+        "pack/nvdec_load.cpp",
+        "pack/nvdec_methods.h",
+        "pack/nvdec_state.cpp",
+        "pack/nvdec_text.cpp",
+        "pack/parse.h",
+        "pack/probe_record.h",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
+        "//drivers/TegraGM20B:TegraGM20BJobABI.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+    ],
+    conlyopts = [
+        "-O2",
+        "-Wall",
+        "-ffile-compilation-dir=/switch-ios",
+        "-Idrivers/TegraGM20B",
+    ],
+    cxxopts = [
+        "-O2",
+        "-Wall",
+        "-std=c++17",
+        "-ffile-compilation-dir=/switch-ios",
+        "-Idrivers/TegraGM20B",
+    ],
+    linkopts = [
+        "-Wl,-install_name,@rpath/libmock_iokit.dylib",
+        "-Wl,-S",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "IOKit",
+    ],
+    linkshared = True,
+    tags = ["no-lint"],
+    deps = [
+        ":mock_iokit_mesa",
+        "//kits/SwitchGM20B:classes",
+    ],
+)
+
+cc_import(
+    name = "mock_iokit",
+    shared_library = ":libmock_iokit.dylib",
+)
+
+cc_binary(
+    name = "context_state",
+    srcs = [
+        "pack/context_state.cpp",
+        "pack/nvdec.h",
+        "pack/nvdec_comp.h",
+        "pack/probe_record.h",
+        "//drivers/TegraGM20B:TegraGM20BABI.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+    ],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-std=c++17",
+        "-ffile-compilation-dir=/switch-ios",
+        "-Idrivers/TegraGM20B",
+    ],
+    linkopts = [
+        "-Wl,-S",
+        "-Wl,-rpath,@executable_path",
+    ],
+    tags = ["no-lint"],
+    deps = [
+        ":mock_iokit",
+        "//kits/SwitchGM20B:classes",
+        "//kits/SwitchGM20BEmit:context_h",
+    ],
+)
+
+metal_library(
+    name = "own_metallib",
+    srcs = [
+        "pack/ycbcr.metal",
+        "pack/ycbcr_store.metal",
+        "pack/xr.metal",
+        "pack/xr_target.metal",
+        "pack/resolve.metal",
+        "pack/mip.metal",
+        "pack/turn.metal",
+        "pack/stencil_bits.metal",
+        "pack/fmt.metal",
+        "pack/decode.metal",
+    ],
+    out = "own.metallib",
+    hdrs = [
+        "pack/astc_decode.h",
+        "pack/astc_endpoints.h",
+        "pack/astc_ise.h",
+        "pack/astc_texel.h",
+        "pack/decode_bits.h",
+        "pack/pvrtc_decode.h",
+        "pack/resolve_srgb.h",
+        "pack/srgb_knots.h",
+        "pack/xr_common.h",
+        "pack/xr_srgb_decode.h",
+        "pack/xr_srgb_encode.h",
+        "pack/ycbcr_store_masked.h",
+        "pack/ycbcr_store_overlap.h",
+    ],
+    includes = ["pack"],
+    per_file_copts = {
+        "decode.metal": ["-fno-fast-math"],
+        "fmt.metal": ["-fno-fast-math"],
+        "resolve.metal": ["-fno-fast-math"],
+        "stencil_bits.metal": ["-fno-fast-math"],
+        "xr_target.metal": ["-fno-fast-math"],
+        "ycbcr_store.metal": ["-fno-fast-math"],
+    },
+    sdk = "iphoneos",
+)
+
+objc_library(
+    name = "directpack_obj",
+    srcs = [
+        "pack/direct_kernels.h",
+        "pack/direct_states.h",
+        "pack/directpack.mm",
+        "pack/fetch_free.h",
+        "pack/fetch_free_make.h",
+        "pack/kernel_shapes.h",
+        "pack/probe_bind.h",
+        "pack/probe_record.h",
+        "pack/probe_states.h",
+        "pack/reflection_memo.h",
+    ],
+    copts = _DIRECT_HOST_COPTS,
+    cxxopts = _DIRECT_HOST_CXXOPTS,
+    tags = ["no-lint"],
+    deps = [":direct_runtime_host"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "directpack",
+    linkopts = _DIRECT_TOOL_LINKOPTS,
+    tags = ["no-lint"],
+    deps = [
+        ":directpack_obj",
+        ":mock_iokit",
+    ],
+)
+
+objc_library(
+    name = "native_seed_obj",
+    srcs = [
+        "pack/direct_states.h",
+        "pack/fetch_free.h",
+        "pack/fetch_free_make.h",
+        "pack/kernel_shapes.h",
+        "pack/native_seed.mm",
+        "pack/native_seed_compute.h",
+        "pack/native_seed_key.h",
+        "pack/native_seed_manifest.h",
+        "pack/probe_bind.h",
+        "pack/probe_record.h",
+        "pack/probe_states.h",
+    ],
+    copts = _DIRECT_HOST_COPTS,
+    cxxopts = _DIRECT_HOST_CXXOPTS,
+    tags = ["no-lint"],
+    deps = [":direct_cache_host"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "native-seed",
+    linkopts = _DIRECT_TOOL_LINKOPTS,
+    tags = ["no-lint"],
+    deps = [
+        ":mock_iokit",
+        ":native_seed_obj",
+    ],
+)
+
+objc_library(
+    name = "linkcheck_obj",
+    srcs = ["harness/linkcheck.mm"],
+    copts = _DIRECT_HOST_COPTS,
+    cxxopts = _DIRECT_HOST_CXXOPTS,
+    tags = ["no-lint"],
+    deps = [":direct_runtime_host"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "linkcheck",
+    linkopts = _DIRECT_TOOL_LINKOPTS,
+    tags = ["no-lint"],
+    deps = [
+        ":linkcheck_obj",
+        ":mock_iokit",
+    ],
+)
+
+objc_library(
+    name = "directcheck_obj",
+    srcs = [
+        "harness/directcheck.mm",
+        "harness/pipeline_capture.h",
+        "harness/record_compare.h",
+        "pack/direct_states.h",
+        "pack/fetch_free.h",
+        "pack/fetch_free_make.h",
+        "pack/probe_bind.h",
+        "pack/probe_record.h",
+        "pack/probe_states.h",
+    ],
+    copts = _DIRECT_HOST_COPTS,
+    cxxopts = _DIRECT_HOST_CXXOPTS,
+    tags = ["no-lint"],
+    deps = [":direct_cache_host"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "directcheck_bin",
+    linkopts = _DIRECT_TOOL_LINKOPTS,
+    tags = ["no-lint"],
+    deps = [
+        ":directcheck_obj",
+        ":mock_iokit",
+    ],
 )

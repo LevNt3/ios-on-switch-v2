@@ -37,30 +37,21 @@ struct XrSrgbTest: HWTest {
     )
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        var sections: [(String, (GPU, inout Metrics, inout [(String, Bool)]) async throws -> Void)] = [
-            ("decode", decodeAndKeep), ("drawn", drawn), ("blended", blended), ("cleared", cleared),
-        ]
-        if format.alpha { sections.append(("compressed_upload", compressedUpload)) }
-        for (section, body) in sections {
-            do {
-                try await body(gpu, &metrics, &checks)
-            } catch {
-                checks.append(("\(section): \(GPU.describe(error))", false))
+        try await FacadeRun.judged(
+            fitLogLimit: 720, fitLogKeeping: ["oracle", "paths", "failed_cbs"]
+        ) { gpu, metrics, checks in
+            var sections: [(String, (GPU, inout Metrics, inout [(String, Bool)]) async throws -> Void)] = [
+                ("decode", decodeAndKeep), ("drawn", drawn), ("blended", blended), ("cleared", cleared),
+            ]
+            if format.alpha { sections.append(("compressed_upload", compressedUpload)) }
+            for (section, body) in sections {
+                do {
+                    try await body(gpu, &metrics, &checks)
+                } catch {
+                    checks.append(("\(section): \(GPU.describe(error))", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["oracle", "paths", "failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     var golden: (drawn: [UInt64], blended: [UInt64], cleared: [UInt64]) {
@@ -103,11 +94,7 @@ struct XrSrgbTest: HWTest {
         metrics.set("decode_worst", Double(decode.worst), digits: 6)
         checks.append(("every code samples as Metal reads it", decode.off == 0))
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!.endEncoding()
         }
         let kept = every
         let off = zip(try await gpu.read(texture, bytesPerPixel: format.bytes), kept).filter { $0 != $1 }.count
@@ -129,17 +116,11 @@ struct XrSrgbTest: HWTest {
         let data = try gpu.buffer(values)
         var width = UInt32(XrSrgb.side)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = blend ? .load : .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: blend ? .load : .clear))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentBuffer(data, offset: 0, index: 0)
             encoder.setFragmentBytes(&width, length: 4, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
     }
@@ -181,12 +162,7 @@ struct XrSrgbTest: HWTest {
         for colour in XrSrgb.clears {
             let target = try gpu.texture(format.format, XrSrgb.side, XrSrgb.side)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = colour
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, target, clear: colour)
             }
             let texels = Set(words(try await gpu.read(target, bytesPerPixel: format.bytes)))
             got.append(texels.count == 1 ? texels.first! : 0)

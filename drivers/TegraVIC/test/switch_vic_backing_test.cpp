@@ -13,6 +13,14 @@ uint32_t lastRegisteredPages = 0;
 std::atomic<unsigned> adoptions{0};
 std::atomic<int> adoptionError{0};
 std::atomic<void *> adoptedDescriptor{nullptr};
+
+void evict(CachedSurface &item)
+{
+    EvictedSurface evicted[1];
+    uint32_t count = 0;
+    detachEntry(item, evicted, count);
+    releaseEvicted(evicted, count);
+}
 }
 
 extern "C" int switch_gpu_surface_adopt(void *descriptor, switch_gpu_backing *backing)
@@ -41,6 +49,7 @@ extern "C" void switch_gpu_backing_retain(switch_gpu_backing *backing)
 
 extern "C" void switch_gpu_backing_release(switch_gpu_backing *backing)
 {
+    EXPECT_EQ(switch_test_thread_locks_held, 0u);
     if (--backing->refs == 0) {
         backing->release(backing->owner);
         ++destroyed;
@@ -91,6 +100,7 @@ class SwitchVICBacking : public testing::Test {
         adoptions = 0;
         adoptionError = 0;
         adoptedDescriptor = nullptr;
+        switch_test_releases_while_locked = 0;
     }
 
     void TearDown() override
@@ -281,4 +291,18 @@ TEST_F(SwitchVICBacking, SoleOwnerRegistersFullVmPageRoundedDescriptorLength)
     EXPECT_EQ(owned.object.refs, 1u);
     EXPECT_EQ(subrange.object.refs, 1u);
     EXPECT_EQ(offset.object.refs, 1u);
+}
+
+TEST_F(SwitchVICBacking, CacheEvictionReleasesBackingAndSurfaceOutsideLock)
+{
+    std::array<Surface, kSurfaceCacheCount + 2> surfaces;
+    for (auto &surface : surfaces) {
+        auto *backing = switch_vic_surface_backing(&surface.value);
+        ASSERT_NE(backing, nullptr);
+        switch_gpu_backing_release(backing);
+    }
+    EXPECT_GE(destroyed, 2u);
+    for (auto &entry : gSurfaces)
+        evict(entry);
+    EXPECT_EQ(switch_test_releases_while_locked.load(), 0u);
 }

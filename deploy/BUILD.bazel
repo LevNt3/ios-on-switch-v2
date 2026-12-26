@@ -27,6 +27,7 @@ label_flag(
 [bool_flag(
     name = name,
     build_setting_default = False,
+    scope = "target",
 ) for name in ("logs", "harvest")]
 
 [config_setting(
@@ -60,8 +61,8 @@ py_binary(
             "--pretranslated-updates=$(rlocationpath //install:pretranslated_updates)",
             "--pretranslated-pins=$(rlocationpath //install:pretranslated_pins)",
             "--system-image=$(rlocationpath //install:translated_system_cryptex)",
-            "--system-trusted=$(rlocationpath :system_cryptex_trusted/system_cryptex.trustcache)",
-            "--system-trusted=$(rlocationpath :system_cryptex_trusted/a64x-cache-pretranslated.bin)",
+            "--system-trusted=$(rlocationpath //install:delta_system_cryptex_trustcache)",
+            "--system-trusted=$(rlocationpath //install:delta_system_cryptex_cache_list)",
         ],
         "//conditions:default": [],
     }),
@@ -75,11 +76,12 @@ py_binary(
         "@xnu_base//:tools/lldbmacros/kcdata.py",
     ] + select({
         "//ipsw:ios27": [
-            ":system_cryptex_trusted/a64x-cache-pretranslated.bin",
-            ":system_cryptex_trusted/system_cryptex.trustcache",
+            "//install:delta_system_cryptex_cache_list",
+            "//install:delta_system_cryptex_trustcache",
             "//install:pretranslated_pins",
             "//install:pretranslated_updates",
             "//install:translated_system_cryptex",
+            "//install:translated_system_cryptex_sha256",
             "//ipsw:pretranslated_os_trust",
         ],
         "//conditions:default": [],
@@ -115,19 +117,6 @@ py_binary(
     ],
 )
 
-# The two files of the System cryptex's delta that the boot package pins, on their own, so //deploy:system's runfiles
-# carry them and not the whole delta (gigabytes of translated dyld caches).
-genrule(
-    name = "system_cryptex_trusted",
-    srcs = ["//install:delta_system_cryptex"],
-    outs = [
-        "system_cryptex_trusted/system_cryptex.trustcache",
-        "system_cryptex_trusted/a64x-cache-pretranslated.bin",
-    ],
-    cmd = "for out in $(OUTS); do cp \"$(execpath //install:delta_system_cryptex)/$$(basename $$out)\" $$out; done",
-    tags = ["manual"],
-)
-
 # iOS 27: this build's translated System cryptex onto an installed card's Preboot, Data untouched
 # (tools/deploy/system_update.py). It builds the IPSW's translation (//install:translated_system_cryptex).
 py_binary(
@@ -141,8 +130,8 @@ py_binary(
         "//ipsw:ios27": [
             "--pretranslated-pins=$(rlocationpath //install:pretranslated_pins)",
             "--image=$(rlocationpath //install:translated_system_cryptex)",
-            "--trusted=$(rlocationpath :system_cryptex_trusted/system_cryptex.trustcache)",
-            "--trusted=$(rlocationpath :system_cryptex_trusted/a64x-cache-pretranslated.bin)",
+            "--trusted=$(rlocationpath //install:delta_system_cryptex_trustcache)",
+            "--trusted=$(rlocationpath //install:delta_system_cryptex_cache_list)",
         ],
         "//conditions:default": [],
     }),
@@ -152,10 +141,11 @@ py_binary(
         "//install:spec",
     ] + select({
         "//ipsw:ios27": [
-            ":system_cryptex_trusted/a64x-cache-pretranslated.bin",
-            ":system_cryptex_trusted/system_cryptex.trustcache",
+            "//install:delta_system_cryptex_cache_list",
+            "//install:delta_system_cryptex_trustcache",
             "//install:pretranslated_pins",
             "//install:translated_system_cryptex",
+            "//install:translated_system_cryptex_sha256",
         ],
         "//conditions:default": [],
     }),

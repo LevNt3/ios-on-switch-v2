@@ -1,11 +1,8 @@
 import AVFoundation
-import CoreMedia
-import CoreVideo
 import Foundation
 import HWTestCore
 import HWTestKit
 import HWTestShared
-import IOSurface
 import UIKit
 
 /// TegraVIC's gate (drivers/TegraVIC/SwitchVICGateABI.h, debug kernels), little-endian: ARM queues a VIC copy of one of
@@ -43,80 +40,6 @@ enum VICGate {
     }
 }
 
-/// Three 1280x720 '420v' IOSurface buffers on an AVSampleBufferDisplayLayer, which Core Animation detaches onto window
-/// B (display.plane_in_use): `gated` (VIC's destination), `shown` and `source`, on 256-byte rows so VIC addresses them as
-/// they are.
-@MainActor
-final class GatedRun {
-    let layer = AVSampleBufferDisplayLayer()
-    private(set) var buffers: [CVPixelBuffer] = []
-    private var format: CMVideoFormatDescription?
-    nonisolated static let gated = 0
-    nonisolated static let shown = 1
-    nonisolated static let source = 2
-    nonisolated static let luma: [Int32] = [160, 64, 235]
-
-    init() {
-        let attributes: [CFString: Any] = [
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
-            kCVPixelBufferBytesPerRowAlignmentKey: 256, kCVPixelBufferPlaneAlignmentKey: 256,
-        ]
-        for luma in Self.luma {
-            var buffer: CVPixelBuffer?
-            CVPixelBufferCreate(
-                nil, 1280, 720, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attributes as CFDictionary, &buffer
-            )
-            guard let buffer else { continue }
-            CVBufferSetAttachment(
-                buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate
-            )
-            CVPixelBufferLockBaseAddress(buffer, [])
-            for plane in 0 ..< 2 {
-                guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { continue }
-                let bytes =
-                    CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane)
-                memset(base, plane == 0 ? luma : 128, bytes)
-            }
-            CVPixelBufferUnlockBaseAddress(buffer, [])
-            buffers.append(buffer)
-        }
-        if let first = buffers.first {
-            CMVideoFormatDescriptionCreateForImageBuffer(
-                allocator: nil, imageBuffer: first, formatDescriptionOut: &format
-            )
-        }
-        layer.videoGravity = .resizeAspect
-    }
-
-    var surfaceIDs: [UInt32] {
-        buffers.compactMap { CVPixelBufferGetIOSurface($0).map { IOSurfaceGetID($0.takeUnretainedValue()) } }
-    }
-
-    func enqueue(_ index: Int, frame: Int) {
-        guard let format, index < buffers.count else { return }
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: CMTime(value: Int64(frame), timescale: 30), decodeTimeStamp: .invalid
-        )
-        var sample: CMSampleBuffer?
-        CMSampleBufferCreateReadyWithImageBuffer(
-            allocator: nil, imageBuffer: buffers[index], formatDescription: format, sampleTiming: &timing,
-            sampleBufferOut: &sample
-        )
-        guard let sample else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0
-        {
-            let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dictionary, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
-        }
-        layer.sampleBufferRenderer.enqueue(sample)
-    }
-}
-
 /// A video set that waits for its producer at its swap, written by that producer's completion
 /// (drivers/NativeMobileDisplay/SwitchMediaCompletionFlipDisplay.h). Nothing iOS presents waits so: the decoder emits a
 /// picture once NVDEC is done and Core Animation's VIC turns finish before it presents them (display.media_completion_flip
@@ -131,6 +54,8 @@ struct MediaCompletionFlipGatedTest: HWTest {
     let name = "A video set waiting for its VIC copy is written by the copy's completion"
     let subsystem = Subsystem.display
     static let rounds = 4
+    static let gated = 0, shown = 1, source = 2
+    static let luma: [Int32] = [160, 64, 235]
 
     struct Round {
         var armError: Int32 = -1
@@ -143,11 +68,7 @@ struct MediaCompletionFlipGatedTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let (first, unread) = MediaCompletionFlipTest.totals()
         guard !first.isEmpty else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(
-                KernelSysctl.unreadable("kern.switch_media_flips_*", unread, flag: "--//bazel:stats_frame"), metrics
-            )
+            return KernelSysctl.skipOutcome("kern.switch_media_flips_*", unread, flag: "--//bazel:stats_frame")
         }
         let session: VICKernelTest.Session
         switch VICKernelTest.Session.open() {
@@ -155,8 +76,8 @@ struct MediaCompletionFlipGatedTest: HWTest {
         case .success(let opened): session = opened
         }
         defer { session.close() }
-        let run = await context.onStage(fullScreen: true) { stage -> GatedRun in
-            let run = GatedRun()
+        let run = await context.onStage(fullScreen: true) { stage -> YCbCrSampleRun in
+            let run = YCbCrSampleRun(lumas: Self.luma, alignment: 256)
             run.layer.frame = stage.bounds
             stage.layer.addSublayer(run.layer)
             return run
@@ -164,7 +85,7 @@ struct MediaCompletionFlipGatedTest: HWTest {
         let ids = await MainActor.run { run.surfaceIDs }
         guard ids.count == 3 else { return .fail("three IOSurface buffers (\(ids.count) made)") }
         var frame = 0
-        for index in [GatedRun.gated, GatedRun.shown] {
+        for index in [Self.gated, Self.shown] {
             for _ in 0 ..< 10 {
                 let at = frame
                 await MainActor.run { run.enqueue(index, frame: at) }
@@ -175,12 +96,12 @@ struct MediaCompletionFlipGatedTest: HWTest {
         try await Task.sleep(nanoseconds: 300_000_000)
 
         let before = MediaCompletionFlipTest.totals().values
-        var onScreen = GatedRun.shown
+        var onScreen = Self.shown
         var rounds: [Round] = []
         for _ in 0 ..< Self.rounds {
-            let target = onScreen == GatedRun.shown ? GatedRun.gated : GatedRun.shown
+            let target = onScreen == Self.shown ? Self.gated : Self.shown
             let round = try await gatedRound(
-                session, run, source: ids[GatedRun.source], target: target, ids: ids, frame
+                session, run, source: ids[Self.source], target: target, ids: ids, frame
             )
             rounds.append(round)
             frame += 1
@@ -219,9 +140,9 @@ struct MediaCompletionFlipGatedTest: HWTest {
         )
     }
 
-    /// One gated copy into `target` (off screen), presented, released once armed or after a second, run to its end.
     func gatedRound(
-        _ session: VICKernelTest.Session, _ run: GatedRun, source: UInt32, target: Int, ids: [UInt32], _ frame: Int
+        _ session: VICKernelTest.Session, _ run: YCbCrSampleRun, source: UInt32, target: Int, ids: [UInt32],
+        _ frame: Int
     ) async throws -> Round {
         var round = Round()
         let before = MediaCompletionFlipTest.totals().values["armed"] ?? 0

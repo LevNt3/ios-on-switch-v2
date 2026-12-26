@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IOLib.h>
-#include <kern/clock.h>
-#include <kern/thread_call.h>
 #include <sys/errno.h>
 #include "SwitchWLANA3State.h"
 #include "SwitchWLANA3Wire.h"
@@ -10,23 +8,28 @@
 #include "awdl/awdl_bcm.h"
 
 namespace switch_a3_host {
-IOLock *gLock;
-thread_call_t gWorker, gTxExpiry;
+bool gInitialized;
+bool gControlInFlight;
 Job gJobs[kJobs];
 TxJob gTx[kJobs];
 PendingTx gPending[kJobs];
 swlan_awdl_event gCancelled[kJobs];
 unsigned gCancelCount;
 unsigned gHead, gCount;
-unsigned gTxHead, gTxCount, gDataAckStreak;
-uint8_t gDataRateIndex = kDataRateMax;
-bool gBusy, gAttached, gClockQueued, gPowered, gRecoveryRequired;
+unsigned gTxHead, gTxCount, gDataAckStreak, gDataMissStreak;
+uint8_t gDataRateIndex = kDataRateInitial;
+uint64_t gArmedTxExpiryNs = UINT64_MAX;
+bool gAttached, gClockQueued, gPowered, gRecoveryRequired;
 bool gDmaBlocked;
 bool gDrainDmaWait;
 bool gDrainPending, gDrainWaitEvent, gClosing, gHaveConfiguration, gHaveSchedule, gStopped, gStationPaused, gPauseReady;
+switch_a3_station_prepare_done_fn gPauseDone;
+void *gPauseDoneCtx;
+uint32_t gPauseSession;
+uint64_t gPauseDeadlineNs;
 bool gVerifyState;
 uint32_t gOwnershipEvent, gDrainEvent;
-uint64_t gDrainDeadlineNs;
+uint64_t gDrainDeadlineNs, gRetryAfterNs;
 switch_a3_configuration gDesiredConfiguration;
 switch_a3_schedule gDesiredSchedule;
 uint32_t gSession, gRequest, gConfiguration, gApplied, gFeatures, gSchedule, gAddressGeneration, gFirmwareGeneration;
@@ -44,6 +47,31 @@ uint8_t gMac[6];
 swlan_awdl_state gState;
 swlan_rx_fn gRx;
 void *gRxContext;
+swlan_eth_rx_fn gEthRx;
+swlan_rx_loan_fn gEthLoan;
+void *gEthContext;
+swlan_awdl_fm_evt_fn gFullmacEvent;
+void *gFullmacEventContext;
+swlan_tx_ready_fn gTxReady;
+void *gTxReadyContext;
+bool gEthTxWaiting;
+
+namespace {
+
+struct InFlightControl {
+    Job job;
+    swlan_awdl_clock_sample previousClock;
+    uint32_t observedEvent;
+    uint32_t drainSession;
+    uint32_t drainOwner;
+    bool address;
+    bool updating;
+    bool sequenced;
+};
+
+InFlightControl gInFlight;
+
+}  // namespace
 
 unsigned pendingCount()
 {
@@ -87,40 +115,24 @@ void updateCredits(uint32_t credits)
     gState.tx_credits = credits < room ? credits : room;
 }
 
-uint64_t hostNs()
-{
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns;
-}
-
 void emitRadioEvent(uint32_t session, uint32_t type, uint32_t id, uint16_t status, uint64_t tsf)
 {
-    swlan_awdl_event event = {};
-    IOLockLock(gLock);
     const bool current = gAttached && session == gSession;
-    event = {type, id, status, tsf, session, gState.clock.epoch};
+    const swlan_awdl_event event = {type, id, status, tsf, session, gState.clock.epoch};
 #if DEVELOPMENT || DEBUG
     const bool changed = current && gDiagnostics.transitions < 32 &&
                          (!gDiagnostics.transitions || gDiagnostics.last_ready != gState.ready ||
                           gDiagnostics.last_epoch != gState.clock.epoch || gDiagnostics.last_error != gState.error);
-    const swlan_awdl_state observed = gState;
-    const uint32_t revision = gStateRevision, applied = gApplied;
-    const bool updating = gScheduleUpdatePending, paused = gStationPaused;
     if (changed) {
         ++gDiagnostics.transitions;
         gDiagnostics.last_ready = gState.ready;
         gDiagnostics.last_epoch = gState.clock.epoch;
         gDiagnostics.last_error = gState.error;
-    }
-#endif
-    IOLockUnlock(gLock);
-#if DEVELOPMENT || DEBUG
-    if (changed)
         IOLog("SwitchWLAN: A3 resource transition: event %u status %u ready %u error %d owner %u/%u/%u "
               "revision %u clock-valid %u schedule-pending %u station-parked %u\n",
-              type, status, observed.ready, observed.error, session, observed.clock.epoch, applied, revision,
-              switch_wlan_a3_clock_valid(observed.clock, hostNs()), updating, paused);
+              type, status, gState.ready, gState.error, session, gState.clock.epoch, gApplied, gStateRevision,
+              switch_wlan_a3_clock_valid(gState.clock, hostNs()), gScheduleUpdatePending, gStationPaused);
+    }
 #endif
     if (current)
         switch_wlan_a3_notify(&event);
@@ -153,9 +165,9 @@ void deferDesired(bool waitForOwnership, uint32_t observedEvent)
     gPauseReady = gStationPaused && !owned;
     cancelTx();
     if (gPauseReady)
-        IOLockWakeup(gLock, &gStationPaused, false);
+        checkStationPauseDone();
     if (owned && gAttached && gPowered && !gRecoveryRequired && !gDrainWaitEvent && !gStopped)
-        enqueueLocked(SWITCH_A3_STOP, nullptr, 0, false);
+        enqueueJob(SWITCH_A3_STOP, nullptr, 0, false);
 }
 
 void replayDesired()
@@ -164,7 +176,7 @@ void replayDesired()
     armTxExpiry();
     if (gClosing || gStationPaused) {
         gPauseReady = gStationPaused;
-        IOLockWakeup(gLock, &gStationPaused, false);
+        checkStationPauseDone();
         return;
     }
     if (gRetireError) {
@@ -173,21 +185,18 @@ void replayDesired()
     }
     if (!gHaveConfiguration)
         return;
-    enqueueLocked(SWITCH_A3_CONFIGURE, &gDesiredConfiguration, sizeof gDesiredConfiguration, true);
+    enqueueJob(SWITCH_A3_CONFIGURE, &gDesiredConfiguration, sizeof gDesiredConfiguration, true);
     if (gHaveSchedule && gState.social_channels_valid && gState.social_channels) {
-        enqueueLocked(SWITCH_A3_INSTALL_SCHEDULE, &gDesiredSchedule, sizeof gDesiredSchedule, true);
-        enqueueLocked(SWITCH_A3_BIND_RINGS, &gRings, sizeof gRings, false);
-        enqueueLocked(SWITCH_A3_START, nullptr, 0, false);
+        enqueueJob(SWITCH_A3_INSTALL_SCHEDULE, &gDesiredSchedule, sizeof gDesiredSchedule, true);
+        enqueueJob(SWITCH_A3_BIND_RINGS, &gRings, sizeof gRings, false);
+        enqueueJob(SWITCH_A3_START, nullptr, 0, false);
     }
 }
 
 bool isCurrentCalibration(uint32_t session, uint32_t lifetime, uint32_t revision)
 {
-    IOLockLock(gLock);
-    const bool active = gAttached && gPowered && session == gSession && lifetime == gLifetime &&
-                        (!revision || !gStateRevision || static_cast<int32_t>(revision - gStateRevision) >= 0);
-    IOLockUnlock(gLock);
-    return active;
+    return gAttached && gPowered && session == gSession && lifetime == gLifetime &&
+           (!revision || !gStateRevision || static_cast<int32_t>(revision - gStateRevision) >= 0);
 }
 
 bool stoppedForOwner(const switch_a3_reply &reply, bool directStop)
@@ -213,8 +222,8 @@ bool applySnapshot(const switch_a3_reply &reply)
         gStopped = true;
         gDrainWaitEvent = false;
         gApplied = 0;
-    } else if (!gDrainPending && gConfigured && gSchedule == gApplied && gBound == gApplied &&
-               !error && reply.legal_social_channels && reply.state == SWITCH_A3_RUNNING &&
+    } else if (!gDrainPending && gConfigured && gSchedule == gApplied && gBound == gApplied && !error &&
+               reply.legal_social_channels && reply.state == SWITCH_A3_RUNNING &&
                reply.applied_generation == gApplied &&
                (reply.features & SWITCH_A3_FEATURE_REQUIRED) == SWITCH_A3_FEATURE_REQUIRED &&
                gState.clock.epoch == reply.clock_epoch) {
@@ -228,34 +237,54 @@ bool applySnapshot(const switch_a3_reply &reply)
         deferDesired(false, gOwnershipEvent);
         gState.error = gRetireError;
         if (terminal)
-            IOLog("SwitchWLAN: A3 firmware fault %d while retiring session %u configuration %u\n",
-                  reply.fault_status, gSession, reply.state_generation);
+            IOLog("SwitchWLAN: A3 firmware fault %d while retiring session %u configuration %u\n", reply.fault_status,
+                  gSession, reply.state_generation);
     }
     updateCredits(reply.tx_credits);
     return changedEpoch;
 }
 
-void calibrate(const Job &job)
+static Job makeJob(uint32_t operation, const void *payload, size_t length)
 {
-    IOLockLock(gLock);
-    const swlan_awdl_clock_sample previous = gState.clock;
-    const uint32_t observedEvent = gOwnershipEvent;
-    IOLockUnlock(gLock);
-    swlan_awdl_clock_sample sample = {};
-    switch_a3_reply reply = {};
-    int error = switch_wlan_a3_calibrate(job, previous, sample, reply, isCurrentCalibration);
-    IOLockLock(gLock);
-    const bool current = gAttached && gPowered && !gRecoveryRequired && job.control.session == gSession &&
-                         job.lifetime == gLifetime;
+    Job job = {};
+    job.lifetime = gLifetime;
+    job.control.magic = SWITCH_A3_CONTROL_MAGIC;
+    job.control.version = SWITCH_A3_WIRE_VERSION;
+    job.control.header_bytes = sizeof(job.control);
+    job.control.total_bytes = static_cast<uint32_t>(sizeof(job.control) + length);
+    if (++gRequest == 0)
+        ++gRequest;
+    job.control.request_id = gRequest;
+    job.control.session = gSession;
+    job.control.clock_epoch =
+        operation == SWITCH_A3_GET_CLOCK || operation == SWITCH_A3_GET_STATE || operation == SWITCH_A3_STOP
+            ? 0
+            : gState.clock.epoch;
+    job.control.config_generation = gConfiguration;
+    job.control.operation = operation;
+    if (length)
+        memcpy(job.payload, payload, length);
+    return job;
+}
+
+static void onCalibrateDone(int error, const swlan_awdl_clock_sample &sample, const switch_a3_reply &reply, void *)
+{
+    gControlInFlight = false;
+    const Job job = gInFlight.job;
+    const swlan_awdl_clock_sample previous = gInFlight.previousClock;
+    const uint32_t observedEvent = gInFlight.observedEvent;
+    const bool current =
+        gAttached && gPowered && !gRecoveryRequired && job.control.session == gSession && job.lifetime == gLifetime;
     if (current) {
         gClockQueued = false;
         const bool fresh = reply.state_revision && observeReply(reply);
         const bool epochChanged = gKnownEpoch && gKnownEpoch != gObservedEpoch;
         const bool superseded = reply.state_revision && !fresh;
-        const bool firmwareChanged = fresh && gState.ready &&
-                                     (reply.state != SWITCH_A3_RUNNING || !scheduleGenerationCurrent(reply.applied_generation) ||
-                                      !reply.legal_social_channels || reply.fault_status ||
-                                      (reply.features & SWITCH_A3_FEATURE_REQUIRED) != SWITCH_A3_FEATURE_REQUIRED);
+        const bool firmwareChanged =
+            fresh && gState.ready &&
+            (reply.state != SWITCH_A3_RUNNING || !scheduleGenerationCurrent(reply.applied_generation) ||
+             !reply.legal_social_channels || reply.fault_status ||
+             (reply.features & SWITCH_A3_FEATURE_REQUIRED) != SWITCH_A3_FEATURE_REQUIRED);
         if ((!error && (sample.epoch != gObservedEpoch || (superseded && epochChanged))) ||
             (error && reply.state_revision && (superseded || epochChanged))) {
             if (gState.clock.epoch != gObservedEpoch) {
@@ -280,12 +309,12 @@ void calibrate(const Job &job)
                 }
             }
             if (gFirmwareOwnerGeneration && gDrainPending && !gStopped && !gCount && !gDrainWaitEvent)
-                enqueueLocked(SWITCH_A3_STOP, nullptr, 0, false);
+                enqueueJob(SWITCH_A3_STOP, nullptr, 0, false);
             if (gClockError && gState.error == gClockError)
                 gState.error = 0;
             gClockError = 0;
-            if (!gFirmwareOwnerGeneration && !gDrainPending && gHaveConfiguration && !gClosing &&
-                !gStationPaused && !gRetireError)
+            if (!gFirmwareOwnerGeneration && !gDrainPending && gHaveConfiguration && !gClosing && !gStationPaused &&
+                !gRetireError)
                 gDrainPending = true;
         } else if (firmwareChanged) {
             gState.ready = gState.tx_credits = 0;
@@ -297,57 +326,237 @@ void calibrate(const Job &job)
             if (!gFirmwareOwnerGeneration)
                 gDrainPending = false;
         }
-    }
-    IOLockUnlock(gLock);
-    if (current)
         emitRadioEvent(job.control.session, SWLAN_AWDL_CLOCK_CHANGED, job.control.request_id,
                        static_cast<uint16_t>(-error), sample.tsf_us);
-}
-
-static Job makeJob(uint32_t operation, const void *payload, size_t length)
-{
-    Job job = {};
-    job.lifetime = gLifetime;
-    job.control.magic = SWITCH_A3_CONTROL_MAGIC;
-    job.control.version = SWITCH_A3_WIRE_VERSION;
-    job.control.header_bytes = sizeof(job.control);
-    job.control.total_bytes = static_cast<uint32_t>(sizeof(job.control) + length);
-    if (++gRequest == 0)
-        ++gRequest;
-    job.control.request_id = gRequest;
-    job.control.session = gSession;
-    job.control.clock_epoch = operation == SWITCH_A3_GET_CLOCK || operation == SWITCH_A3_GET_STATE ||
-                                      operation == SWITCH_A3_STOP
-                                  ? 0 : gState.clock.epoch;
-    job.control.config_generation = gConfiguration;
-    job.control.operation = operation;
-    if (length)
-        memcpy(job.payload, payload, length);
-    return job;
-}
-
-void work(thread_call_param_t, thread_call_param_t)
-{
-    IOLockLock(gLock);
-    if (gBusy) {
-        IOLockUnlock(gLock);
-        return;
     }
-    gBusy = true;
-    while (gCount || gTxCount || gCancelCount || gDrainPending || gVerifyState || gScheduleUpdatePending) {
+    scheduleWorkIfPending();
+}
+
+static void onControlJobDone(int error, const switch_a3_reply &reply, uint64_t, uint64_t, void *)
+{
+    gControlInFlight = false;
+    const Job job = gInFlight.job;
+    const bool address = gInFlight.address;
+    const bool updating = gInFlight.updating;
+    const bool sequenced = gInFlight.sequenced;
+    const uint32_t observedEvent = gInFlight.observedEvent;
+    if (!error && job.control.operation != SWITCH_A3_STOP && job.control.operation != SWITCH_A3_GET_STATE &&
+        reply.applied_generation != job.control.config_generation)
+        error = -EPROTO;
+
+    const uint32_t prevCredits = gState.tx_credits;
+    const bool current = gAttached && gPowered && !gRecoveryRequired && job.control.session == gSession &&
+                         job.lifetime == gLifetime &&
+                         (!address || job.control.config_generation == gAddressGeneration) &&
+                         (!sequenced || updating || job.control.config_generation == gConfiguration);
+    bool needsRecovery = false;
+    bool changedEpoch = false;
+    int snapshotFault = 0;
+    if (current) {
+        const bool observed = reply.state_revision && observeReply(reply);
+        if (updating) {
+            if (observed)
+                observeSchedule(reply);
+            finishScheduleUpdate(job, reply, error, observedEvent);
+        } else if (job.control.operation == SWITCH_A3_GET_STATE) {
+            if (!error && observed) {
+#if DEVELOPMENT || DEBUG
+                if ((!gHaveConfiguration || gClosing) && !gFirmwareOwnerGeneration &&
+                    reply.applied_generation > gConfiguration) {
+                    gConfiguration = reply.applied_generation;
+                    gFirmwareOwnerGeneration = reply.applied_generation;
+                }
+#endif
+                changedEpoch = applySnapshot(reply);
+                snapshotFault = gRetireError;
+            } else if (!error) {
+                gVerifyState = true;
+            } else if (!gDrainPending && !gState.ready && gFirmwareOwnerGeneration && !gRetireError) {
+                gRetireError = error;
+                deferDesired(false, gOwnershipEvent);
+                gState.error = error;
+            }
+        } else if (error) {
+            gState.ready = 0;
+            gBound = 0;
+            if (error == -EBUSY) {
+                const bool isStop = job.control.operation == SWITCH_A3_STOP;
+                if (!isStop)
+                    gRetryAfterNs = hostNs() + 25000000ULL;
+                deferDesired(isStop, observedEvent);
+                if (!isStop)
+                    armTxExpiry();
+                error = 0;
+            } else if (job.control.operation == SWITCH_A3_STOP) {
+                gRecoveryRequired = true;
+                gCount = gHead = 0;
+                gState.tx_credits = 0;
+                needsRecovery = true;
+                gDrainPending = false;
+                gState.error = error;
+                checkStationPauseDone();
+            }
+            if (needsRecovery) {
+                gState.error = error;
+            } else if (error == -ESTALE) {
+                gState.clock = {};
+                gState.error = 0;
+                gApplied = gSchedule = 0;
+                gConfigured = false;
+                cancelTx();
+                if (address && observed && reply.state == SWITCH_A3_STOPPED && !reply.applied_generation &&
+                    !reply.fault_status && gFirmwareOwnerGeneration == job.control.config_generation) {
+                    gFirmwareOwnerGeneration = 0;
+                    gStopped = true;
+                }
+                if (gFeatures & SWITCH_A3_FEATURE_FULLMAC_DATA)
+                    deferDesired(false, observedEvent);
+            } else {
+                if (!gState.error)
+                    gState.error = error;
+            }
+        } else {
+            gApplied = reply.applied_generation;
+            if (gApplied) {
+                gFirmwareOwnerGeneration = gApplied;
+                gStopped = false;
+            }
+            if (job.control.operation == SWITCH_A3_CONFIGURE && job.control.config_generation == gAddressGeneration)
+                gConfigured = true;
+            if (job.control.operation == SWITCH_A3_INSTALL_SCHEDULE) {
+                gSchedule = job.control.config_generation;
+                memcpy(&gAppliedSchedule, job.payload, sizeof gAppliedSchedule);
+            }
+            if (job.control.operation == SWITCH_A3_BIND_RINGS)
+                gBound = job.control.config_generation;
+            if (job.control.operation == SWITCH_A3_STOP) {
+                gApplied = gSchedule = gBound = 0;
+                gStopped = stoppedForOwner(reply, true);
+                if (!gStopped) {
+                    gState.error = -EPROTO;
+                    gRecoveryRequired = true;
+                    gDrainPending = false;
+                    needsRecovery = true;
+                    checkStationPauseDone();
+                }
+            }
+            if (job.control.config_generation == gConfiguration && !needsRecovery) {
+                gState.error = gRetireError;
+                gState.ready = observed && !reply.fault_status && reply.legal_social_channels &&
+                               job.control.operation == SWITCH_A3_START && gBound == gConfiguration &&
+                               gSchedule == gConfiguration && reply.state == SWITCH_A3_RUNNING &&
+                               reply.applied_generation == gConfiguration &&
+                               (reply.features & SWITCH_A3_FEATURE_REQUIRED) == SWITCH_A3_FEATURE_REQUIRED &&
+                               gState.clock.epoch == reply.clock_epoch;
+            }
+            updateCredits(reply.tx_credits);
+        }
+    }
+    swlan_tx_ready_fn txReady = nullptr;
+    void *txReadyContext = nullptr;
+    if (current && !needsRecovery)
+        takeTxReady(prevCredits, txReady, txReadyContext);
+    if (needsRecovery)
+        emitRadioEvent(job.control.session, SWLAN_AWDL_RECOVERY_REQUIRED, job.control.request_id,
+                       static_cast<uint16_t>(error ? -error : EPROTO), reply.tsf);
+    else if (current)
+        emitRadioEvent(job.control.session, changedEpoch ? SWLAN_AWDL_CLOCK_CHANGED : SWLAN_AWDL_CONFIG_CHANGED,
+                       job.control.request_id, static_cast<uint16_t>(-(error ? error : snapshotFault)), reply.tsf);
+    if (txReady)
+        txReady(txReadyContext);
+    scheduleWorkIfPending();
+}
+
+static bool finishDrainRetire(uint32_t session)
+{
+    int idle = 0;
+    if (gStopped) {
+        const uint32_t lifetime = gLifetime;
+        __atomic_store_n(&gDrainDmaWait, true, __ATOMIC_RELEASE);
+        idle = switch_wlan_a3_transport_idle();
+        if (!gAttached || !gPowered || gRecoveryRequired || session != gSession || lifetime != gLifetime)
+            return true;
+    }
+    if (!idle && gDrainDeadlineNs != kDrainExpired) {
+        if (!gDrainDeadlineNs) {
+            gDrainDeadlineNs = hostNs() + 1500000000ULL;
+            armTxExpiry();
+        }
+        if (!__atomic_load_n(&gDrainDmaWait, __ATOMIC_ACQUIRE))
+            return true;
+        return false;
+    }
+    __atomic_store_n(&gDrainDmaWait, false, __ATOMIC_RELEASE);
+    if (idle <= 0) {
+        const int error = idle < 0 ? idle : -ETIMEDOUT;
+#if DEVELOPMENT || DEBUG
+        PendingTx debt = {};
+        for (const auto &pending : gPending)
+            if (pending.id && pending.transport) {
+                debt = pending;
+                break;
+            }
+        IOLog("SwitchWLAN: A3 retirement unresolved: %s session %u owner %u request %u epoch %u schedule %u error %d\n",
+              gStopped ? "DMA" : "firmware", session, gFirmwareOwnerGeneration, debt.id,
+              debt.id ? debt.epoch : gKnownEpoch, debt.id ? debt.schedule : gConfiguration, error);
+#endif
+        gDrainPending = false;
+        gRecoveryRequired = true;
+        gVerifyState = false;
+        gState.error = error;
+        gState.clock = {};
+        armTxExpiry();
+        checkStationPauseDone();
+        emitRadioEvent(session, SWLAN_AWDL_RECOVERY_REQUIRED, 0, static_cast<uint16_t>(-error));
+        return true;
+    }
+    // A STOPPED snapshot and an empty Msgbuf retire the canceled requests even if status delivery failed.
+    for (auto &pending : gPending)
+        if (pending.transport && pending.notified)
+            pending = {};
+    gFirmwareOwnerGeneration = 0;
+    gDrainDeadlineNs = 0;
+    armTxExpiry();
+    return true;
+}
+
+static void onDrainCheckDone(int error, const switch_a3_reply &reply, uint64_t, uint64_t, void *)
+{
+    gControlInFlight = false;
+    const uint32_t session = gInFlight.drainSession;
+    const uint32_t owner = gInFlight.drainOwner;
+    if (gAttached && gPowered && !gRecoveryRequired && session == gSession && owner == gFirmwareOwnerGeneration &&
+        gDrainPending && gDrainDeadlineNs == kDrainExpired) {
+        if (!error && observeReply(reply) && stoppedForOwner(reply))
+            applySnapshot(reply);
+        finishDrainRetire(session);
+    }
+    scheduleWorkIfPending();
+}
+
+static void dispatchCancelEvent()
+{
+    const swlan_awdl_event event = gCancelled[--gCancelCount];
+    if (gAttached && event.generation == gSession)
+        switch_wlan_a3_notify(&event);
+}
+
+void work()
+{
+    while (gCancelCount)
+        dispatchCancelEvent();
+    if (gControlInFlight)
+        return;
+
+    while (hasPendingWork()) {
         if (gCancelCount) {
-            const swlan_awdl_event event = gCancelled[--gCancelCount];
-            const bool current = gAttached && event.generation == gSession;
-            IOLockUnlock(gLock);
-            if (current)
-                switch_wlan_a3_notify(&event);
-            IOLockLock(gLock);
+            dispatchCancelEvent();
             continue;
         }
         if (gVerifyState && !gCount && (!gDrainPending || gDrainDeadlineNs != kDrainExpired)) {
             gVerifyState = false;
             if (gAttached && gPowered && !gRecoveryRequired)
-                enqueueLocked(SWITCH_A3_GET_STATE, nullptr, 0, false);
+                enqueueJob(SWITCH_A3_GET_STATE, nullptr, 0, false);
             else
                 continue;
         }
@@ -355,109 +564,58 @@ void work(thread_call_param_t, thread_call_param_t)
             const bool final = gDrainDeadlineNs == kDrainExpired;
             const uint32_t session = gSession;
             if (final && !gStopped) {
-                const uint32_t owner = gFirmwareOwnerGeneration;
+                gInFlight = {};
+                gInFlight.drainSession = session;
+                gInFlight.drainOwner = gFirmwareOwnerGeneration;
                 const Job check = makeJob(SWITCH_A3_GET_STATE, nullptr, 0);
                 gVerifyState = false;
-                IOLockUnlock(gLock);
-                switch_a3_reply reply = {};
-                uint64_t before = 0, after = 0;
-                const int error = switch_wlan_a3_exchange(check, reply, before, after);
-                IOLockLock(gLock);
-                // Desired lifetime changes leave this native owner in place until the worker drains it.
-                if (!gAttached || !gPowered || gRecoveryRequired || session != gSession ||
-                    owner != gFirmwareOwnerGeneration || !gDrainPending || gDrainDeadlineNs != kDrainExpired)
-                    continue;
-                if (!error && observeReply(reply) && stoppedForOwner(reply))
-                    applySnapshot(reply);
-            }
-            if (!final && !gStopped) {
-                gBusy = false;
-                IOLockUnlock(gLock);
+                gControlInFlight = true;
+                switch_wlan_a3_exchange_async(check, onDrainCheckDone, nullptr);
                 return;
             }
-            int idle = 0;
-            if (gStopped) {
-                const uint32_t lifetime = gLifetime;
-                __atomic_store_n(&gDrainDmaWait, true, __ATOMIC_RELEASE);
-                IOLockUnlock(gLock);
-                idle = switch_wlan_a3_transport_idle();
-                IOLockLock(gLock);
-                if (!gAttached || !gPowered || gRecoveryRequired || session != gSession || lifetime != gLifetime)
-                    continue;
-            }
-            if (!idle && gDrainDeadlineNs != kDrainExpired) {
-                if (!gDrainDeadlineNs) {
-                    gDrainDeadlineNs = hostNs() + 1500000000ULL;
-                    armTxExpiry();
-                }
-                if (!__atomic_load_n(&gDrainDmaWait, __ATOMIC_ACQUIRE))
-                    continue;
-                gBusy = false;
-                IOLockUnlock(gLock);
+            if (!final && !gStopped)
                 return;
-            }
-            __atomic_store_n(&gDrainDmaWait, false, __ATOMIC_RELEASE);
-            if (idle <= 0) {
-                const int error = idle < 0 ? idle : -ETIMEDOUT;
-#if DEVELOPMENT || DEBUG
-                PendingTx debt = {};
-                for (const auto &pending : gPending)
-                    if (pending.id && pending.transport) {
-                        debt = pending;
-                        break;
-                    }
-                IOLog("SwitchWLAN: A3 retirement unresolved: %s session %u owner %u request %u epoch %u schedule %u "
-                      "error %d\n",
-                      gStopped ? "DMA" : "firmware", session, gFirmwareOwnerGeneration, debt.id,
-                      debt.id ? debt.epoch : gKnownEpoch, debt.id ? debt.schedule : gConfiguration, error);
-#endif
-                gDrainPending = false;
-                gRecoveryRequired = true;
-                gVerifyState = false;
-                gState.error = error;
-                gState.clock = {};
-                armTxExpiry();
-                IOLockWakeup(gLock, &gStationPaused, false);
-                IOLockUnlock(gLock);
-                emitRadioEvent(session, SWLAN_AWDL_RECOVERY_REQUIRED, 0, static_cast<uint16_t>(-error));
-                IOLockLock(gLock);
-                continue;
-            }
-            // A STOPPED snapshot and an empty Msgbuf retire the canceled requests even if status delivery failed.
-            for (auto &pending : gPending)
-                if (pending.transport && pending.notified)
-                    pending = {};
-            gFirmwareOwnerGeneration = 0;
-            gDrainDeadlineNs = 0;
-            armTxExpiry();
+            if (!finishDrainRetire(session))
+                return;
         }
         if (gDrainPending && !gCount) {
+            if (gHaveConfiguration && !gClosing && !gStationPaused && gRetryAfterNs) {
+                if (hostNs() < gRetryAfterNs) {
+                    armTxExpiry();
+                    return;
+                }
+                gRetryAfterNs = 0;
+            }
+            const bool fullmacData = (gFeatures & SWITCH_A3_FEATURE_FULLMAC_DATA) != 0;
             if (gHaveConfiguration && !gClosing && !gStationPaused &&
-                !switch_wlan_a3_clock_valid(gState.clock, hostNs())) {
-                enqueueLocked(SWITCH_A3_GET_CLOCK, nullptr, 0, false);
+                (!gKnownEpoch || !gState.clock.epoch || (gObservedEpoch && gState.clock.epoch != gObservedEpoch) ||
+                 (!fullmacData && !switch_wlan_a3_clock_valid(gState.clock, hostNs())))) {
+                enqueueJob(SWITCH_A3_GET_CLOCK, nullptr, 0, false);
                 continue;
             }
             replayDesired();
             continue;
         }
-        if (!gCount && gScheduleUpdatePending && !queueScheduleUpdate()) {
-            gBusy = false;
-            IOLockUnlock(gLock);
+        if (!gCount && gScheduleUpdatePending && !queueScheduleUpdate())
             return;
-        }
         if (!gCount) {
             if (!gTxCount)
                 continue;
-            const TxJob tx = gTx[gTxHead];
+            static TxJob tx;
+            tx = gTx[gTxHead];
             bool pending = false;
+            const uint64_t now = hostNs();
             for (auto &entry : gPending)
                 if (entry.id == tx.id && !entry.notified) {
-                    if (entry.submit_deadline_ns <= hostNs()) {
-                        thread_call_enter(gTxExpiry);
+                    if (entry.submit_deadline_ns <= now) {
+                        if (gArmedTxExpiryNs > now) {
+                            gArmedTxExpiryNs = now;
+                            switch_wlan_a3_arm_timer(now);
+                        }
                         continue;
                     }
                     entry.transport = true;
-                    entry.expires_ns = hostNs() + 1100000000ULL;
+                    entry.expires_ns = now + 1100000000ULL;
                     pending = true;
                 }
             if (!pending) {
@@ -467,9 +625,7 @@ void work(thread_call_param_t, thread_call_param_t)
             }
             armTxExpiry();
             __atomic_store_n(&gDmaBlocked, true, __ATOMIC_RELEASE);
-            IOLockUnlock(gLock);
             const int error = switch_wlan_a3_dma_tx(tx.frame, tx.bytes);
-            IOLockLock(gLock);
             for (auto &entry : gPending)
                 if (entry.id == tx.id && error) {
                     entry.transport = false;
@@ -490,26 +646,27 @@ void work(thread_call_param_t, thread_call_param_t)
             if (error == -ENOBUFS || error == -EAGAIN) {
                 if (!__atomic_load_n(&gDmaBlocked, __ATOMIC_ACQUIRE))
                     continue;
-                gBusy = false;
-                IOLockUnlock(gLock);
                 return;
             }
             __atomic_store_n(&gDmaBlocked, false, __ATOMIC_RELEASE);
             gTxHead = (gTxHead + 1) % kJobs;
             --gTxCount;
             if (error) {
-                for (auto &pending : gPending) {
-                    if (pending.id == tx.id) {
-                        pending = {};
+                const uint32_t prevCredits = gState.tx_credits;
+                for (auto &entry : gPending) {
+                    if (entry.id == tx.id) {
+                        entry = {};
                         gState.tx_credits = creditRoom();
                         armTxExpiry();
                         break;
                     }
                 }
-                IOLockUnlock(gLock);
+                swlan_tx_ready_fn txReady = nullptr;
+                void *txReadyContext = nullptr;
+                takeTxReady(prevCredits, txReady, txReadyContext);
                 emitRadioEvent(tx.session, SWLAN_AWDL_TXDONE, tx.id, static_cast<uint16_t>(-error));
-                emitRadioEvent(tx.session, SWLAN_AWDL_TX_CREDIT);
-                IOLockLock(gLock);
+                if (txReady)
+                    txReady(txReadyContext);
             }
             continue;
         }
@@ -539,135 +696,36 @@ void work(thread_call_param_t, thread_call_param_t)
         const uint32_t schedule = gSchedule;
         const uint32_t bound = gBound;
         const uint32_t observedEvent = gOwnershipEvent;
-        IOLockUnlock(gLock);
+        gInFlight = {};
+        gInFlight.job = job;
+        gInFlight.previousClock = gState.clock;
+        gInFlight.observedEvent = observedEvent;
+        gInFlight.address = address;
+        gInFlight.updating = updating;
+        gInFlight.sequenced = sequenced;
         if (job.control.operation == SWITCH_A3_GET_CLOCK) {
-            calibrate(job);
-        } else {
-            switch_a3_reply reply = {};
-            uint64_t before = 0, after = 0;
-            int error = 0;
-            if ((job.control.operation == SWITCH_A3_INSTALL_SCHEDULE && !configured) ||
-                ((job.control.operation == SWITCH_A3_BIND_RINGS || job.control.operation == SWITCH_A3_START) &&
-                 (!configured || schedule != job.control.config_generation)) ||
-                (job.control.operation == SWITCH_A3_START && bound != job.control.config_generation))
-                error = -EAGAIN;
-            else
-                error = switch_wlan_a3_exchange(job, reply, before, after);
-            if (!error && job.control.operation != SWITCH_A3_STOP && job.control.operation != SWITCH_A3_GET_STATE &&
-                reply.applied_generation != job.control.config_generation)
-                error = -EPROTO;
-            IOLockLock(gLock);
-            const bool current = gAttached && gPowered && !gRecoveryRequired && job.control.session == gSession &&
-                                 job.lifetime == gLifetime &&
-                                 (!address || job.control.config_generation == gAddressGeneration) &&
-                                 (!sequenced || updating || job.control.config_generation == gConfiguration);
-            bool needsRecovery = false;
-            bool changedEpoch = false;
-            int snapshotFault = 0;
-            if (current) {
-                const bool observed = reply.state_revision && observeReply(reply);
-                if (updating) {
-                    if (observed)
-                        observeSchedule(reply);
-                    finishScheduleUpdate(job, reply, error, observedEvent);
-                } else if (job.control.operation == SWITCH_A3_GET_STATE) {
-                    if (!error && observed) {
-#if DEVELOPMENT || DEBUG
-                        if ((!gHaveConfiguration || gClosing) && !gFirmwareOwnerGeneration &&
-                            reply.applied_generation > gConfiguration) {
-                            gConfiguration = reply.applied_generation;
-                            gFirmwareOwnerGeneration = reply.applied_generation;
-                        }
-#endif
-                        changedEpoch = applySnapshot(reply);
-                        snapshotFault = gRetireError;
-                    } else if (!error) {
-                        gVerifyState = true;
-                    } else if (!gDrainPending && !gState.ready && gFirmwareOwnerGeneration && !gRetireError) {
-                        gRetireError = error;
-                        deferDesired(false, gOwnershipEvent);
-                        gState.error = error;
-                    }
-                } else if (error) {
-                    gState.ready = 0;
-                    gBound = 0;
-                    if (error == -EBUSY) {
-                        deferDesired(true, observedEvent);
-                        error = 0;
-                    } else if (job.control.operation == SWITCH_A3_STOP) {
-                        gRecoveryRequired = true;
-                        gCount = gHead = 0;
-                        gState.tx_credits = 0;
-                        needsRecovery = true;
-                        gDrainPending = false;
-                        IOLockWakeup(gLock, &gStationPaused, false);
-                    }
-                    if (needsRecovery) {
-                        gState.error = error;
-                    } else if (error == -ESTALE) {
-                        gState.clock = {};
-                        gState.error = 0;
-                        gApplied = gSchedule = 0;
-                        gConfigured = false;
-                        cancelTx();
-                    } else {
-                        if (!gState.error)
-                            gState.error = error;
-                    }
-                } else {
-                    gApplied = reply.applied_generation;
-                    if (gApplied) {
-                        gFirmwareOwnerGeneration = gApplied;
-                        gStopped = false;
-                    }
-                    if (job.control.operation == SWITCH_A3_CONFIGURE &&
-                        job.control.config_generation == gAddressGeneration)
-                        gConfigured = true;
-                    if (job.control.operation == SWITCH_A3_INSTALL_SCHEDULE) {
-                        gSchedule = job.control.config_generation;
-                        memcpy(&gAppliedSchedule, job.payload, sizeof gAppliedSchedule);
-                    }
-                    if (job.control.operation == SWITCH_A3_BIND_RINGS)
-                        gBound = job.control.config_generation;
-                    if (job.control.operation == SWITCH_A3_STOP) {
-                        gApplied = gSchedule = gBound = 0;
-                        gStopped = stoppedForOwner(reply, true);
-                        if (!gStopped) {
-                            gState.error = -EPROTO;
-                            gRecoveryRequired = true;
-                            gDrainPending = false;
-                            needsRecovery = true;
-                        }
-                    }
-                    if (job.control.config_generation == gConfiguration && !needsRecovery) {
-                        gState.error = gRetireError;
-                        gState.ready = observed && !reply.fault_status && reply.legal_social_channels &&
-                                       job.control.operation == SWITCH_A3_START &&
-                                       gBound == gConfiguration && gSchedule == gConfiguration &&
-                                       reply.state == SWITCH_A3_RUNNING && reply.applied_generation == gConfiguration &&
-                                       (reply.features & SWITCH_A3_FEATURE_REQUIRED) == SWITCH_A3_FEATURE_REQUIRED &&
-                                       gState.clock.epoch == reply.clock_epoch;
-                    }
-                    updateCredits(reply.tx_credits);
-                }
-            }
-            IOLockUnlock(gLock);
-            if (needsRecovery)
-                emitRadioEvent(job.control.session, SWLAN_AWDL_RECOVERY_REQUIRED, job.control.request_id,
-                               static_cast<uint16_t>(error ? -error : EPROTO), reply.tsf);
-            else if (current)
-                emitRadioEvent(job.control.session,
-                               changedEpoch ? SWLAN_AWDL_CLOCK_CHANGED : SWLAN_AWDL_CONFIG_CHANGED,
-                               job.control.request_id, static_cast<uint16_t>(-(error ? error : snapshotFault)), reply.tsf);
+            gControlInFlight = true;
+            switch_wlan_a3_calibrate_async(job, gInFlight.previousClock, isCurrentCalibration, onCalibrateDone,
+                                           nullptr);
+            return;
         }
-        IOLockLock(gLock);
+        if ((job.control.operation == SWITCH_A3_INSTALL_SCHEDULE && !configured) ||
+            ((job.control.operation == SWITCH_A3_BIND_RINGS || job.control.operation == SWITCH_A3_START) &&
+             (!configured || schedule != job.control.config_generation)) ||
+            (job.control.operation == SWITCH_A3_START && bound != job.control.config_generation)) {
+            switch_a3_reply empty = {};
+            gControlInFlight = true;
+            onControlJobDone(-EAGAIN, empty, 0, 0, nullptr);
+            return;
+        }
+        gControlInFlight = true;
+        switch_wlan_a3_exchange_async(job, onControlJobDone, nullptr);
+        return;
     }
-    gBusy = false;
-    IOLockWakeup(gLock, &gStationPaused, false);
-    IOLockUnlock(gLock);
+    checkStationPauseDone();
 }
 
-int enqueueLocked(uint32_t operation, const void *payload, size_t length, bool changes)
+int enqueueJob(uint32_t operation, const void *payload, size_t length, bool changes)
 {
     if (changes) {
         if (++gConfiguration == 0)
@@ -692,9 +750,8 @@ int enqueueLocked(uint32_t operation, const void *payload, size_t length, bool c
 
 int queueControl(uint32_t operation, const void *payload, size_t length, bool changes)
 {
-    if (!gLock || length > sizeof(Job::payload))
+    if (!gInitialized || length > sizeof(Job::payload))
         return -ENXIO;
-    IOLockLock(gLock);
     int error = 0;
     if (!gAttached || !gPowered || gRecoveryRequired)
         error = -ENXIO;
@@ -703,22 +760,31 @@ int queueControl(uint32_t operation, const void *payload, size_t length, bool ch
         gClockQueued = false;
         ++gLifetime;
         gAddressGeneration = 0;
-        enqueueLocked(operation, payload, length, changes);
+        enqueueJob(operation, payload, length, changes);
     } else if (operation == SWITCH_A3_GET_CLOCK && gClockQueued) {
     } else if (operation != SWITCH_A3_GET_CLOCK && operation != SWITCH_A3_GET_STATE && !gState.clock.epoch)
         error = -EAGAIN;
     else if (gCount == kJobs)
         error = -ENOBUFS;
     else
-        enqueueLocked(operation, payload, length, changes);
-    IOLockUnlock(gLock);
+        enqueueJob(operation, payload, length, changes);
     if (!error)
-        thread_call_enter(gWorker);
+        switch_wlan_a3_schedule_work();
     return error;
 }
 }  // namespace switch_a3_host
 
 using namespace switch_a3_host;
+
+void switch_wlan_a3_radio_work(void)
+{
+    work();
+}
+
+void switch_wlan_a3_radio_expire_tx(void)
+{
+    expireTx();
+}
 
 int switch_wlan_a3_radio_clock(void)
 {
@@ -732,12 +798,38 @@ int switch_wlan_a3_radio_refresh(void)
 
 int switch_wlan_a3_radio_rx(swlan_rx_fn fn, void *context)
 {
-    if (!gLock)
+    if (!gInitialized)
         return -ENXIO;
-    IOLockLock(gLock);
     gRx = fn;
     gRxContext = context;
-    IOLockUnlock(gLock);
+    return 0;
+}
+
+int switch_wlan_a3_radio_eth_rx(swlan_eth_rx_fn copyFn, swlan_rx_loan_fn loanFn, void *context)
+{
+    if (!gInitialized)
+        return -ENXIO;
+    gEthRx = copyFn;
+    gEthLoan = loanFn;
+    gEthContext = context;
+    return 0;
+}
+
+int switch_wlan_a3_radio_fullmac_events(swlan_awdl_fm_evt_fn fn, void *context)
+{
+    if (!gInitialized)
+        return -ENXIO;
+    gFullmacEvent = fn;
+    gFullmacEventContext = context;
+    return 0;
+}
+
+int switch_wlan_a3_radio_tx_ready(swlan_tx_ready_fn fn, void *context)
+{
+    if (!gInitialized)
+        return -ENXIO;
+    gTxReady = fn;
+    gTxReadyContext = context;
     return 0;
 }
 
@@ -751,13 +843,8 @@ int switch_wlan_a3_radio_filter(const uint8_t address[6], const uint8_t bssid[6]
     config.ethertype = ethertype;
     const auto infra = awdl_chan_of_freq(swlan_awdl_infra_freq());
     config.flags = SWITCH_A3_CONFIG_RX | SWITCH_A3_CONFIG_ACK;
-    if (!gLock)
+    if (!gInitialized || !gAttached || !gPowered || gRecoveryRequired)
         return -ENXIO;
-    IOLockLock(gLock);
-    if (!gAttached || !gPowered || gRecoveryRequired) {
-        IOLockUnlock(gLock);
-        return -ENXIO;
-    }
     config.chanspec = bcm_chanspec20(infra.number, gD11n);
     if (!config.chanspec)
         config.chanspec = bcm_chanspec20(6, gD11n);
@@ -766,10 +853,10 @@ int switch_wlan_a3_radio_filter(const uint8_t address[6], const uint8_t bssid[6]
         gHaveConfiguration = true;
         gClosing = false;
         gRetireError = 0;
+        gRetryAfterNs = 0;
         deferDesired(false, gOwnershipEvent);
     }
-    IOLockUnlock(gLock);
-    thread_call_enter(gWorker);
+    switch_wlan_a3_schedule_work();
     return 0;
 }
 
@@ -798,9 +885,8 @@ int switch_wlan_a3_radio_schedule(const swlan_chan_seq *schedule)
 {
     if (!schedule)
         return switch_wlan_a3_radio_close();
-    if (!gLock)
+    if (!gInitialized)
         return -ENXIO;
-    IOLockLock(gLock);
     switch_a3_schedule wire = {};
     int error = encodeSchedule(schedule, gD11n, wire);
     if (error) {
@@ -810,40 +896,40 @@ int switch_wlan_a3_radio_schedule(const swlan_chan_seq *schedule)
         error = -ENXIO;
     else if (!gRings.ring_count)
         error = -EOPNOTSUPP;
-    else if (gScheduleRejected || !gHaveSchedule || memcmp(&wire, &gDesiredSchedule, sizeof wire) ||
-             gClosing || gState.error) {
+    else if (gScheduleRejected || !gHaveSchedule || memcmp(&wire, &gDesiredSchedule, sizeof wire) || gClosing ||
+             gState.error) {
         const bool replace = gState.ready && gConfigured && gApplied && !gDrainPending && !gClosing;
         gScheduleRejected = false;
         gDesiredSchedule = wire;
         gHaveSchedule = true;
         gClosing = false;
         gRetireError = 0;
+        gRetryAfterNs = 0;
         if (replace) {
             if (!gStationPaused || !gPauseReady)
                 requestScheduleUpdate();
-        } else {
+        } else if (!gStationPaused) {
             deferDesired(false, gOwnershipEvent);
         }
     }
-    IOLockUnlock(gLock);
     if (!error || error == -EINVAL)
-        thread_call_enter(gWorker);
+        switch_wlan_a3_schedule_work();
     return error;
 }
 
 int switch_wlan_a3_radio_close(void)
 {
-    if (!gLock)
+    if (!gInitialized)
         return -ENXIO;
-    IOLockLock(gLock);
     gClosing = true;
     gHaveSchedule = false;
+    gEthTxWaiting = false;
     gRetireError = 0;
+    gRetryAfterNs = 0;
     const bool current = gAttached && gPowered && !gRecoveryRequired;
     if (current)
         deferDesired(false, gOwnershipEvent);
-    IOLockUnlock(gLock);
     if (current)
-        thread_call_enter(gWorker);
+        switch_wlan_a3_schedule_work();
     return current ? 0 : -ENXIO;
 }

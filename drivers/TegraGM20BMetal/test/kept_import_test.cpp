@@ -5,6 +5,7 @@
 #include "device_harness.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
@@ -18,7 +19,7 @@ namespace {
 
 constexpr uint32_t kRGBA8 = 70, kWidth = 256, kHeight = 64, kPitch = kWidth * 4;
 constexpr uint64_t kBytes = 1 << 20;
-constexpr uint32_t kKept = 32;  // Device::kKeptImports
+constexpr uint32_t kKept = 16;  // Device::kClientKeptImportBytes / kBytes
 
 class KeptImport : public harness::DeviceTest {
 protected:
@@ -80,22 +81,204 @@ TEST_F(KeptImport, ASurfacesTextureEveryFrameTakesOneImport)
     EXPECT_EQ(kernel_model::model.freed.size(), freed);
 }
 
-TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesThemBack)
+TEST_F(KeptImport, ThirtyTwoAreKeptAndTrimGivesBackIdleOnesImmediately)
 {
     std::vector<uint64_t> handles;
     for (const Surface &s : surfaces)
         handles.push_back(frame(s));
-    // the surfaces released in order: the two oldest given back, the rest kept
     const std::vector<uint64_t> &freed = kernel_model::model.freed;
     ASSERT_EQ(freed.size(), 2u);
     EXPECT_EQ(freed[0], handles[0]);
     EXPECT_EQ(freed[1], handles[1]);
-    EXPECT_EQ(frame(surfaces[kKept + 1]), handles[kKept + 1]);
-    const gm20b::Device::Trimmed trimmed = dev.trim();
+
+    // Hold one surface import active (refs > 0) while the rest sit idle in keptImports_.
+    gm20b::Texture active;
+    ASSERT_TRUE(dev.createSurfaceTexture(surfaces[kKept + 1].id, surfaces[kKept + 1].pages, kBytes,
+                                         surfaces[kKept + 1].owner, 0, kWidth, kHeight, kPitch, kRGBA8, active, true));
+    ASSERT_NE(active.import, nullptr);
+    EXPECT_EQ(active.import->bo.handle, handles[kKept + 1]);
+
+    const gm20b::Device::Trimmed first = dev.trim();
+    EXPECT_EQ(first.keptImports, kKept - 1u);
+    EXPECT_EQ(first.keptImportBytes, (kKept - 1u) * kBytes);
+    EXPECT_EQ(freed.size(), kKept + 1u);
+    EXPECT_EQ(kernel_model::model.bos.count(handles[kKept + 1]), 1u);
+
+    dev.destroyTexture(active);
+    EXPECT_EQ(freed.size(), kKept + 1u);
+    const gm20b::Device::Trimmed second = dev.trim();
+    EXPECT_EQ(second.keptImports, 1u);
+    EXPECT_EQ(second.keptImportBytes, kBytes);
     EXPECT_EQ(freed.size(), kKept + 2u);
-    EXPECT_EQ(trimmed.keptImports, kKept);
-    EXPECT_EQ(trimmed.keptImportBytes, kKept * kBytes);
-    EXPECT_EQ(dev.trim().keptImports, 0u) << "trim gave every one back";
+    EXPECT_EQ(dev.trim().keptImports, 0u);
+}
+
+TEST_F(KeptImport, MildTrimPreservesHotKeptImportsWhileFullTrimDropsAll)
+{
+    for (uint32_t i = 0; i < 4; ++i)
+        ASSERT_NE(frame(surfaces[i]), 0u);
+    EXPECT_EQ(dev.keptImports().keptImports, 4u);
+    const gm20b::Device::Trimmed mild = dev.trim(false);
+    EXPECT_EQ(mild.keptImports, 0u);
+    EXPECT_EQ(dev.keptImports().keptImports, 4u);
+    const gm20b::Device::Trimmed full = dev.trim(true);
+    EXPECT_EQ(full.keptImports, 4u);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+}
+
+// A surface its creator let go (an icon the icon service rendered, stored and dropped): the import was all that held
+// it, its pages wired and charged to the creator's footprint
+TEST_F(KeptImport, ASurfaceOnlyTheImportHoldsIsNotKept)
+{
+    void *pages = nullptr;
+    ASSERT_EQ(posix_memalign(&pages, size_t(getpagesize()), kBytes), 0);
+    CFTypeRef owner = CFDataCreate(nullptr, nullptr, 0);
+    gm20b::Texture t;
+    ASSERT_TRUE(dev.createSurfaceTexture(7001, pages, kBytes, owner, 0, kWidth, kHeight, kPitch, kRGBA8, t, true));
+    ASSERT_NE(t.import, nullptr);
+    const uint64_t handle = t.import->bo.handle;
+    CFRelease(owner);
+    dev.destroyTexture(t);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+    EXPECT_EQ(kernel_model::model.bos.count(handle), 0u);
+    free(pages);
+}
+
+TEST_F(KeptImport, AKeptSurfaceItsCreatorLetsGoGoesBackAtTheNextKeep)
+{
+    Surface dropped[2];
+    uint64_t handles[2] = {};
+    for (uint32_t k = 0; k < 2; k++) {
+        ASSERT_EQ(posix_memalign(&dropped[k].pages, size_t(getpagesize()), kBytes), 0);
+        dropped[k].owner = CFDataCreate(nullptr, nullptr, 0);
+        dropped[k].id = 7100 + k;
+        handles[k] = frame(dropped[k]);
+        ASSERT_NE(handles[k], 0u);
+    }
+    EXPECT_EQ(dev.keptImports().keptImports, 2u);
+    CFRelease(dropped[0].owner);
+    const uint64_t held = frame(surfaces[0]);
+    EXPECT_EQ(kernel_model::model.bos.count(handles[0]), 0u) << "the next keep left a surface no one holds";
+    EXPECT_EQ(dev.keptImports().keptImports, 2u);
+    EXPECT_EQ(kernel_model::model.bos.count(held), 1u) << "a surface its creator still holds stays kept";
+    CFRelease(dropped[1].owner);
+    dev.trim();
+    for (Surface &s : dropped)
+        free(s.pages);
+}
+
+TEST_F(KeptImport, VolatileIOSurfaceIsDroppedImmediatelyInsteadOfKeptWired)
+{
+    const uint32_t w = 64, h = 64, bpp = 4, bpr = w * bpp, size = bpr * h;
+    const uint32_t fmt = 'BGRA';
+    const void *keys[] = {kIOSurfaceWidth,       kIOSurfaceHeight,    kIOSurfaceBytesPerElement,
+                          kIOSurfaceBytesPerRow, kIOSurfaceAllocSize, kIOSurfacePixelFormat};
+    CFNumberRef vals[6] = {
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &w),    CFNumberCreate(nullptr, kCFNumberSInt32Type, &h),
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &bpp),  CFNumberCreate(nullptr, kCFNumberSInt32Type, &bpr),
+        CFNumberCreate(nullptr, kCFNumberSInt32Type, &size), CFNumberCreate(nullptr, kCFNumberSInt32Type, &fmt),
+    };
+    CFDictionaryRef props = CFDictionaryCreate(nullptr, keys, reinterpret_cast<const void **>(vals), 6,
+                                               &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    for (CFNumberRef v : vals)
+        CFRelease(v);
+    IOSurfaceRef surf = IOSurfaceCreate(props);
+    CFRelease(props);
+    ASSERT_NE(surf, nullptr);
+    IOSurfaceLock(surf, 0, nullptr);
+    void *base = IOSurfaceGetBaseAddress(surf);
+    const size_t allocSize = IOSurfaceGetAllocSize(surf);
+    const uint32_t id = IOSurfaceGetID(surf) ? IOSurfaceGetID(surf) : 9001u;
+    gm20b::Texture t;
+    ASSERT_TRUE(dev.createSurfaceTexture(id, base, allocSize, surf, 0, w, h, bpr, kRGBA8, t, true));
+    ASSERT_NE(t.import, nullptr);
+    const uint64_t handle = t.import->bo.handle;
+    uint32_t oldState = 0;
+    ASSERT_EQ(IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableVolatile, &oldState), KERN_SUCCESS);
+    dev.destroyTexture(t);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+    EXPECT_EQ(kernel_model::model.bos.count(handle), 0u);
+    IOSurfaceUnlock(surf, 0, nullptr);
+    CFRelease(surf);
+}
+
+TEST(RenderServerKeptImport, Keeps256SmallSurfacesAndDropsOnTrim)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::RenderServer)) << err;
+    constexpr uint32_t kSmallW = 64, kSmallH = 64, kSmallPitch = kSmallW * 4;
+    constexpr uint64_t kSmallBytes = 64 << 10;
+    constexpr uint32_t kCap = 256;
+
+    struct Surf {
+        void *pages = nullptr;
+        CFTypeRef owner = nullptr;
+        uint32_t id = 0;
+    };
+
+    std::vector<Surf> surfs(kCap + 2);
+    for (uint32_t i = 0; i < surfs.size(); ++i) {
+        ASSERT_EQ(posix_memalign(&surfs[i].pages, size_t(getpagesize()), kSmallBytes), 0);
+        surfs[i].owner = CFDataCreate(nullptr, nullptr, 0);
+        surfs[i].id = 1000 + i;
+    }
+    for (const Surf &s : surfs) {
+        gm20b::Texture t;
+        ASSERT_TRUE(dev.createSurfaceTexture(s.id, s.pages, kSmallBytes, s.owner, 0, kSmallW, kSmallH, kSmallPitch,
+                                             kRGBA8, t, true));
+        dev.destroyTexture(t);
+    }
+    EXPECT_EQ(dev.keptImports().keptImports, kCap);
+    EXPECT_EQ(kernel_model::model.freed.size(), 2u);
+    const gm20b::Device::Trimmed trimmed = dev.trim();
+    EXPECT_EQ(trimmed.keptImports, kCap);
+    EXPECT_EQ(dev.keptImports().keptImports, 0u);
+    for (const Surf &s : surfs) {
+        CFRelease(s.owner);
+        free(s.pages);
+    }
+}
+
+TEST(OffLockIoctls, ControlBufferAndHeapTablesRunKernelCallsOffDeviceLock)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+
+    static gm20b::Device *checked = nullptr;
+    static std::atomic<int> ioctlCount{0}, underLock{0};
+    checked = &dev;
+    ioctlCount.store(0, std::memory_order_relaxed);
+    underLock.store(0, std::memory_order_relaxed);
+    kernel_model::arriving.store(
+        [](uint32_t method, const void *) -> int {
+            if (method == TegraGM20BMethodBoAlloc || method == TegraGM20BMethodVmBind ||
+                method == TegraGM20BMethodResourceSetCreate || method == TegraGM20BMethodResourceSetRelease ||
+                method == TegraGM20BMethodBoFree) {
+                ioctlCount.fetch_add(1, std::memory_order_relaxed);
+                if (!checked->lockFree())
+                    underLock.fetch_add(1, std::memory_order_relaxed);
+            }
+            return KERN_SUCCESS;
+        },
+        std::memory_order_release);
+    kernel_model::HooksCleared clearHooks;
+
+    gm20b::Buffer ctrl;
+    ASSERT_TRUE(dev.createControlBuffer(4096, ctrl));
+    gm20b::Texture tex;
+    ASSERT_TRUE(dev.createTexture(64, 64, kRGBA8, tex, false, false));
+    gm20b::HeapTextureFacts facts = {};
+    ASSERT_TRUE(dev.nameTexture(tex, facts, 0));
+    dev.forgetTexture(tex);
+    dev.destroyTexture(tex);
+    dev.destroyBuffer(ctrl);
+
+    EXPECT_GT(ioctlCount.load(), 0);
+    EXPECT_EQ(underLock.load(), 0);
 }
 
 struct FreeWatch {

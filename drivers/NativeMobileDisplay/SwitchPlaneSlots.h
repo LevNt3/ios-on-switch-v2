@@ -128,6 +128,14 @@ void planeHoldScanoutBacking(unsigned k, switch_gpu_backing *backing)
     planeSlots[k].scanoutBacking = backing;
 }
 
+void planeReleaseLayout(unsigned k)
+{
+    if (!planeSlots[k].layout)
+        return;
+    tegra_gm20b_surface_unhold(planeSlots[k].layout);
+    planeSlots[k].layout = nullptr;
+}
+
 // The slot holding [low, high) of the surface's memory (mapped now, if not yet, where planeSlotPlace puts it): -1 when
 // no slot or room can be had, the pages cannot be had, or the layout the GPU holds the surface in is not the one the
 // window's registers were made for (`tiled`: block-linear). A surface the CPU may have written (RGB: an image decoded
@@ -137,7 +145,7 @@ void planeHoldScanoutBacking(unsigned k, switch_gpu_backing *backing)
 int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool clean, OSObject *surface = nullptr,
                  bool tiled = false)
 {
-    if (!memory || !memory->metaCast("IOMemoryDescriptor") || high <= low || high - low > kPlaneSlotSpan)
+    if (!memory || !switch_is_memory_descriptor(memory) || high <= low || high - low > kPlaneSlotSpan)
         return -1;
     const uint64_t pages = (memory->getLength() + 4095) & ~4095ULL;
     const uint64_t end = high < pages ? high : pages;
@@ -165,12 +173,13 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
                     return -1;
                 }
             }
-            if (first && tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0) {
+            if (first && planeSlotCompressed(planeSlots[k].layout, first)) {
                 if (!planeSlotBusy(int(k)))
                     planeDropSlot(k);
                 return -1;
             }
             planeSlots[k].used = ++planeSlotUses;
+            planeSlots[k].idleFrames = 0;
             return static_cast<int>(k);
         }
     }
@@ -208,9 +217,11 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
             segRem -= 4096;
             at += 4096;
         }
+        lockDomain();
         ok = ok && probeDomain.map(slot.iova + (from - low), batch, n, false);
+        unlockDomain();
         if (ok && clean && n)
-            switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN_INVALIDATE, batch, n);
+            switch_dcache_hw_pages(SWITCH_DCACHE_CLEAN, batch, n);
     }
     if (!ok) {
         planeDropSlot(static_cast<unsigned>(k));
@@ -230,8 +241,11 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
     slot.surface = surface;
     slot.firstPa = first;
     slot.used = ++planeSlotUses;
+    slot.idleFrames = 0;
     slot.tiled = tiled;
-    cleanDomain();
+    lockDomain();
+    cleanDomainFresh();
+    unlockDomain();
     int held = 0;
     if (first) {
         if (auto *backing = switch_gpu_backing_find_pa(first & ~0xfffULL)) {
@@ -240,7 +254,7 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
         }
     }
     slot.layout = first ? tegra_gm20b_surface_hold(first & ~0xfffULL, &held) : nullptr;
-    const bool compressed = first && tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0;
+    const bool compressed = first && planeSlotCompressed(slot.layout, first);
     if ((slot.layout && (held != 0) != tiled) || compressed) {
         planeDropSlot(static_cast<unsigned>(k));
         return -1;
@@ -248,6 +262,16 @@ int planeSlotFor(IOMemoryDescriptor *memory, uint64_t low, uint64_t high, bool c
     if (stats)
         ++stPlaneMaps;
     return k;
+}
+
+static bool planeSlotCompressed(const void *hold, addr64_t first)
+{
+    if (hold) {
+        int compressed = 0;
+        if (tegra_gm20b_surface_held_info(hold, nullptr, &compressed) >= 0)
+            return compressed != 0;
+    }
+    return tegra_gm20b_surface_compressed(first & ~0xfffULL) != 0;
 }
 
 void planeDropSlot(unsigned k)
@@ -258,10 +282,15 @@ void planeDropSlot(unsigned k)
     if (slot.mappedAllocation)
         planeForgets.publish(k, 0);
     if (slot.iova) {
+        lockDomain();
         probeDomain.unmap(slot.iova, static_cast<uint32_t>((slot.high - slot.low) / 4096));
+        cleanDomainGranules();
+        unlockDomain();
         planeSpace.release(slot.iova, slot.high - slot.low);
-        if (slot.layout)
+        if (slot.layout) {
             tegra_gm20b_surface_unhold(slot.layout);
+            slot.layout = nullptr;
+        }
         if (slot.memory) {
             slot.memory->complete(kIODirectionOut);
             slot.memory->release();
@@ -270,8 +299,8 @@ void planeDropSlot(unsigned k)
             switch_native_scanout_deliver(slot.native);
             switch_native_scanout_release(slot.native);
         }
-        cleanDomain();
     }
+    planeReleaseLayout(k);
     OSSafeReleaseNULL(slot.surface);
     auto *storage = slot.native;
     slot = {};
@@ -282,6 +311,7 @@ void planeReleaseLease(unsigned k)
 {
     planeUseRelease(k);
     planeReleaseScanoutBacking(k);
+    planeReleaseLayout(k);
     auto *native = planeSlots[k].native;
     if (native && native->lease) {
         switch_native_scanout_deliver(native);
@@ -289,24 +319,38 @@ void planeReleaseLease(unsigned k)
     }
 }
 
-// After a latch: every frame no set shows goes back to its producer; with window B idle, GPU surfaces go back too, and
-// slots whose allocations were freed go. A slot with nothing to give back is passed before the busy check: most of a
-// pool's mappings hold no lease.
+static constexpr uint16_t kPlaneIdleDropFrames = 120;
+
 void planeReleaseIdle()
 {
     planeUseHoldScanned();
     planeForgetDrain();
     const bool idle = planeWindowIdle();
     for (unsigned k = 0; k < kPlaneSlots; ++k) {
-        const PlaneSlot &slot = planeSlots[k];
-        const bool engine = slot.mappedAllocation != 0;
-        const bool holds =
-            slot.forgotten || (engine ? (slot.native && slot.native->lease) || planeUseNotes(k) : slot.iova && idle);
-        if (!holds || planeSlotBusy(static_cast<int>(k)))
+        PlaneSlot &slot = planeSlots[k];
+        if (!slot.iova)
             continue;
-        if (engine && !slot.forgotten)
-            planeReleaseLease(k);
-        else
+        if (planeSlotBusy(static_cast<int>(k))) {
+            slot.idleFrames = 0;
+            continue;
+        }
+        const bool engine = slot.mappedAllocation != 0;
+        if (slot.forgotten) {
             planeDropSlot(k);
+            continue;
+        }
+        if (engine) {
+            if ((slot.native && slot.native->lease) || planeUseNotes(k) || slot.scanoutBacking || slot.layout)
+                planeReleaseLease(k);
+            continue;
+        }
+        if (slot.scanoutBacking || planeUseNotes(k) || slot.layout)
+            planeReleaseLease(k);
+        if (idle) {
+            if (++slot.idleFrames >= kPlaneIdleDropFrames)
+                planeDropSlot(k);
+        } else {
+            slot.idleFrames = 0;
+        }
     }
 }

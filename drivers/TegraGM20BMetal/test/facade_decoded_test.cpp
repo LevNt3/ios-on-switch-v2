@@ -9,6 +9,8 @@
 #include "../device_answers.h"
 #include "../TegraGM20BMetalDecoded.h"
 #include "bazel/testing/fresh_process.h"
+#include "kits/SwitchGM20B/SwitchGM20B.h"
+#include "kits/SwitchGM20BEmit/SwitchGM20BPushDecode.h"
 
 #include <gtest/gtest.h>
 #include <objc/message.h>
@@ -162,6 +164,74 @@ void uploadsAreDecodedByThePacksState()
         << "the whole level: drawn by a decode state, which this pack lacks";
 }
 
+gm20b::PackKernel makeDecodeKernel(const char *name)
+{
+    gm20b::PackKernel k = {};
+    k.keyHash = gm20b::Pack::fnv(name, strlen(name));
+    k.regionWord = -1;
+    k.setBytes = 64;
+    k.entries = 3;
+    k.entry[0] = {0, uint8_t(gm20b::KernelTexture), 0, 0};
+    k.entry[1] = {16, uint8_t(gm20b::KernelBuffer), 0, 0};
+    k.entry[2] = {32, uint8_t(gm20b::KernelBuffer), 1, 0};
+    k.readOnlyEntries = (1ull << 1) | (1ull << 2);
+    return k;
+}
+
+uint32_t countComputeLaunches(size_t firstJob)
+{
+    uint32_t launches = 0;
+    for (size_t j = firstJob; j < kernel_model::model.jobs.size(); ++j) {
+        const auto &words = kernel_model::model.jobs[j].words;
+        std::vector<switch_gm20b_method> methods(words.size());
+        const long n = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
+        for (long i = 0; i < n; ++i)
+            if (methods[i].subchannel == gm20b::SUBC_COMPUTE && methods[i].method == NVB1C0_SEND_PCAS_A)
+                launches++;
+    }
+    return launches;
+}
+
+void uploadsPreferComputeTileDecodeWhenKernelIsInPack()
+{
+    std::vector<gm20b::PackKernel> kernels = {
+        makeDecodeKernel(gm20b::decodeComputeName(gm20b::DecodeState::Pvrtc)),
+        makeDecodeKernel(gm20b::decodeComputeName(gm20b::DecodeState::AstcUnorm8)),
+    };
+    id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), std::move(kernels)));
+    ASSERT_TRUE(device != nil);
+
+    // PVRTC 4bpp 32x32 (8x8 blocks -> 1 compute launch of 1x1x1 threadgroup).
+    id<MTLTexture> pvrtc = made(device, 166, 32, 32, false, MTLStorageModePrivate);
+    ASSERT_TRUE(pvrtc != nil);
+    const size_t beforePvrtc = kernel_model::model.jobs.size();
+    EXPECT_EQ(uploaded(device, pvrtc, MTLOriginMake(0, 0, 0), MTLSizeMake(32, 32, 1), 64).status,
+              MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(countComputeLaunches(beforePvrtc), 1u) << "PVRTC upload must launch compute tile decode kernel";
+
+    // ASTC 4x2 sRGB 32x16 (8x8 blocks -> 1 compute launch).
+    id<MTLTexture> astc = made(device, 185, 32, 16, false, MTLStorageModePrivate);
+    ASSERT_TRUE(astc != nil);
+    id<MTLBuffer> blocks = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    const size_t beforeAstc = kernel_model::model.jobs.size();
+    id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromBuffer:blocks
+               sourceOffset:0
+          sourceBytesPerRow:8 * 16
+        sourceBytesPerImage:8 * 8 * 16
+                 sourceSize:MTLSizeMake(32, 16, 1)
+                  toTexture:astc
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [b endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    EXPECT_EQ(countComputeLaunches(beforeAstc), 1u) << "ASTC upload must launch compute tile decode kernel";
+}
+
 // What HW Test's decode cost and lifetime tests read (debug builds): switchMetalMemory's textures holds a decoded
 // texture's image and kept blocks, and its view of another form's image, while they live, and is back where it began
 // once they go (the view's once the blit that made its image completed); switchMetalCounters' rings_outgrown is the
@@ -217,6 +287,11 @@ TEST(GM20BFacadeDecoded, GetBytesGivesKeptBlocksBack)
 TEST(GM20BFacadeDecoded, UploadsAreDecodedByThePacksState)
 {
     switch_ios::test::ExpectPassesInFreshProcess(uploadsAreDecodedByThePacksState);
+}
+
+TEST(GM20BFacadeDecoded, UploadsPreferComputeTileDecodeWhenKernelIsInPack)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(uploadsPreferComputeTileDecodeWhenKernelIsInPack);
 }
 
 TEST(GM20BFacadeDecoded, DebugKeysCountTexturesAndRings)

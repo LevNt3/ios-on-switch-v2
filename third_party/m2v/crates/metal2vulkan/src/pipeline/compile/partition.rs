@@ -27,8 +27,8 @@
 use std::collections::BTreeSet;
 
 use crate::air;
-use crate::air::abi::{Builtin, ParamRole, Stage as AbiStage};
-use crate::air::intrinsics::{AirIntrinsic, Fragment, Sync, ThreadScope};
+use crate::air::abi::{Builtin, ImageblockKind, ParamRole, Stage as AbiStage};
+use crate::air::intrinsics::{AirIntrinsic, Fragment, LlvmIntrinsic, Sync, ThreadScope};
 use crate::air::ir::{AddrSpace, Callee, InstKind, Type, Value};
 
 /// Whether kernel `e` does not observe its threadgroup partition (see the module). Any other
@@ -172,6 +172,94 @@ fn observes(callee: &Callee) -> bool {
         // A global built-in read canonicalization left a call (its lane is no constant, and
         // lowering refuses it) reads its built-in as the parameter would.
         AirIntrinsic::GlobalBuiltin(g) => partition_builtin(g.var.builtin()),
+    }
+}
+
+/// Whether kernel `e` computes the same when non-uniform `dispatchThreads:` edges run in whole
+/// nominal threadgroups with out-of-grid threads masked (`KernelFacts::edge_maskable`,
+/// `LoweringInputs::mask_grid`).
+///
+/// Unlike [`oblivious`], threadgroup memory, explicit imageblocks, and workgroup barriers are
+/// allowed: out-of-grid threads participate in workgroup barriers while their side effects and
+/// non-uniform global/constant loads are masked. Rejected when the kernel observes shrunken edge
+/// threadgroup sizes, packed linear thread indices, simd/quad cross-lane operations, stage-in
+/// attributes, implicit tile imageblocks, or indirect-command writes.
+pub(super) fn edge_maskable(e: &air::Entry) -> bool {
+    if !matches!(e.ep.stage, AbiStage::Kernel { .. }) || e.lockstep.emulated {
+        return false;
+    }
+    let Some(body) = e.module.func(e.func).and_then(|f| f.body.as_ref()) else {
+        return false;
+    };
+    let mut read = BTreeSet::new();
+    for inst in body.insts.values() {
+        if let InstKind::Call(call) = &inst.kind {
+            if observes_edge_callee(&call.callee) {
+                return false;
+            }
+        }
+        inst.kind.for_each_value(|v| {
+            if let Value::Arg(a) = v {
+                read.insert(a.raw());
+            }
+        });
+    }
+    !e.ep.params.iter().any(|b| match &b.role {
+        ParamRole::StageIn { .. } => true,
+        ParamRole::Imageblock(ib) => ib.kind != ImageblockKind::Explicit || ib.alias_implicit,
+        ParamRole::Builtin(bi) => read.contains(&b.param) && observes_edge_builtin(*bi),
+        _ => false,
+    })
+}
+
+fn observes_edge_builtin(b: Builtin) -> bool {
+    !matches!(
+        b,
+        Builtin::ThreadPositionInGrid
+            | Builtin::ThreadPositionInThreadgroup
+            | Builtin::ThreadgroupPositionInGrid
+            | Builtin::ThreadsPerGrid
+            | Builtin::ThreadgroupsPerGrid
+            | Builtin::DispatchThreadsPerThreadgroup
+            | Builtin::DispatchSimdgroupsPerThreadgroup
+    )
+}
+
+fn observes_edge_callee(callee: &Callee) -> bool {
+    match callee {
+        Callee::Llvm { op, .. } => matches!(op, LlvmIntrinsic::Agx(_)),
+        Callee::Direct(_) | Callee::Indirect { .. } | Callee::UnknownIntrinsic(_) => true,
+        Callee::Air { op, .. } => match op {
+            AirIntrinsic::Sync(Sync::Barrier { scope, .. }) => *scope == ThreadScope::Simdgroup,
+            AirIntrinsic::Sync(Sync::Fence { scope, .. }) => *scope == ThreadScope::Simdgroup,
+            AirIntrinsic::Atomic(a) => a.scope == ThreadScope::Simdgroup,
+            AirIntrinsic::Group(_)
+            | AirIntrinsic::IsUniform(_)
+            | AirIntrinsic::SimdgroupSize(_)
+            | AirIntrinsic::SimdMatrix(_)
+            | AirIntrinsic::AsyncCopy(_)
+            | AirIntrinsic::IndirectCommand(_)
+            | AirIntrinsic::Fragment(
+                Fragment::Discard | Fragment::MapCoordinates { .. } | Fragment::NumSamples,
+            )
+            | AirIntrinsic::Tensor(_)
+            | AirIntrinsic::AccelerationStructure(_)
+            | AirIntrinsic::Intersect(_)
+            | AirIntrinsic::Mesh(_) => true,
+            AirIntrinsic::BoolReduce(_)
+            | AirIntrinsic::Imageblock(_)
+            | AirIntrinsic::Derivative(_)
+            | AirIntrinsic::Fragment(Fragment::IsHelperThread)
+            | AirIntrinsic::Math(_)
+            | AirIntrinsic::Convert(_)
+            | AirIntrinsic::Pack(_)
+            | AirIntrinsic::Coherent(_)
+            | AirIntrinsic::Texture(_)
+            | AirIntrinsic::Sampler(_)
+            | AirIntrinsic::FunctionConstant(_)
+            | AirIntrinsic::FunctionTable(_) => false,
+            AirIntrinsic::GlobalBuiltin(g) => observes_edge_builtin(g.var.builtin()),
+        },
     }
 }
 
@@ -504,6 +592,169 @@ entry:
             };
             let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(a.kernel.partition_oblivious, want, "{name}");
+        }
+    }
+
+    fn edge_maskable(name: &str, k: &Kernel<'_>) -> Option<bool> {
+        let bc = k.bitcode(name)?;
+        let mut m = Meter::new(&Budget::default());
+        let none = FunctionConstantValues::defaults();
+        let e = specialized_entry(&bc, "k", &lavapipe(), &none, &[], &mut m)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        Some(super::edge_maskable(&e))
+    }
+
+    #[test]
+    fn edge_maskable_allows_threadgroup_memory_and_workgroup_barriers_but_not_edge_size_or_simd() {
+        let tg_param = (
+            ", ptr addrspace(3) %tg",
+            r#"!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"tg"}"#,
+        );
+        let barrier = "declare void @air.wg.barrier(i32, i32)";
+        let simd_barrier = "declare void @air.simdgroup.barrier(i32, i32)";
+        let allowed = [
+            ("thread_position_in_grid", PLAIN),
+            (
+                "thread_position_in_threadgroup",
+                Kernel {
+                    builtin: "thread_position_in_threadgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "threadgroup_position_in_grid",
+                Kernel {
+                    builtin: "threadgroup_position_in_grid",
+                    ..PLAIN
+                },
+            ),
+            (
+                "threads_per_grid",
+                Kernel {
+                    builtin: "threads_per_grid",
+                    ..PLAIN
+                },
+            ),
+            (
+                "threadgroups_per_grid",
+                Kernel {
+                    builtin: "threadgroups_per_grid",
+                    ..PLAIN
+                },
+            ),
+            (
+                "dispatch_threads_per_threadgroup",
+                Kernel {
+                    builtin: "dispatch_threads_per_threadgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "threadgroup barrier",
+                Kernel {
+                    body: "call void @air.wg.barrier(i32 1, i32 1)\n  %v = add i32 %b, 1",
+                    declarations: barrier,
+                    ..PLAIN
+                },
+            ),
+            (
+                "threadgroup memory",
+                Kernel {
+                    extra: tg_param,
+                    body: "store i32 %b, ptr addrspace(3) %tg, align 4\n  \
+                           %v = load i32, ptr addrspace(3) %tg, align 4",
+                    ..PLAIN
+                },
+            ),
+            (
+                "bool vector reduce",
+                Kernel {
+                    body: "%cmp = icmp ne i32 %b, 0\n  %v0 = insertelement <2 x i1> zeroinitializer, i1 %cmp, i64 0\n  \
+                           %r = call i1 @air.any.v2i1(<2 x i1> %v0)\n  %v = zext i1 %r to i32",
+                    declarations: "declare i1 @air.any.v2i1(<2 x i1>)",
+                    ..PLAIN
+                },
+            ),
+        ];
+        for (name, k) in allowed {
+            let Some(ok) = edge_maskable(name, &k) else {
+                return;
+            };
+            assert!(ok, "expected edge_maskable=true for {name}");
+        }
+        let disallowed = [
+            (
+                "threads_per_threadgroup",
+                Kernel {
+                    builtin: "threads_per_threadgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "thread_index_in_threadgroup",
+                Kernel {
+                    builtin: "thread_index_in_threadgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "thread_index_in_simdgroup",
+                Kernel {
+                    builtin: "thread_index_in_simdgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "simdgroup_index_in_threadgroup",
+                Kernel {
+                    builtin: "simdgroup_index_in_threadgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "simdgroups_per_threadgroup",
+                Kernel {
+                    builtin: "simdgroups_per_threadgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "quadgroup_index_in_threadgroup",
+                Kernel {
+                    builtin: "quadgroup_index_in_threadgroup",
+                    ..PLAIN
+                },
+            ),
+            (
+                "simdgroup barrier",
+                Kernel {
+                    body: "call void @air.simdgroup.barrier(i32 1, i32 4)\n  %v = add i32 %b, 1",
+                    declarations: simd_barrier,
+                    ..PLAIN
+                },
+            ),
+            (
+                "simd shuffle",
+                Kernel {
+                    body: "%s = call i32 @air.simd_shuffle.u.i32(i32 %b, i16 0)\n  %v = add i32 %s, 1",
+                    declarations: "declare i32 @air.simd_shuffle.u.i32(i32, i16)",
+                    ..PLAIN
+                },
+            ),
+            (
+                "quad max",
+                Kernel {
+                    body: "%s = call i32 @air.quad_max.s.i32(i32 %b)\n  %v = add i32 %s, 1",
+                    declarations: "declare i32 @air.quad_max.s.i32(i32)",
+                    ..PLAIN
+                },
+            ),
+        ];
+        for (name, k) in disallowed {
+            let Some(ok) = edge_maskable(name, &k) else {
+                return;
+            };
+            assert!(!ok, "expected edge_maskable=false for {name}");
         }
     }
 }

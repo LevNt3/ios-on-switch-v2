@@ -24,11 +24,18 @@ __BEGIN_DECLS
 #define SWITCH_RECORDER_KDBG(code)   ((6u << 24) | (18u << 16) | ((uint32_t)(code) << 2))
 #define SWITCH_RECORDER_KDBG_TRIGGER 0x3e0 /* reason, thread id (0: none), value */
 #define SWITCH_RECORDER_KDBG_DUMP    0x3e1 /* DBG_FUNC_START / END around a dump: reason, slot */
+#define SWITCH_RECORDER_KDBG_CLOCK   0x3e2 /* <switch/recorder_clock.h>: clock, value, the value before */
+/* idle/idle.c, a core's power-down (C7) over: how (0 an interrupt ended it, 1 its wake timer did, 2 the firmware
+ * returned from the request), the idle period so far, the wake timer's lead, and its cost (1: how long after the timer
+ * the core was back; 2: how long the request took), in ticks. WFI periods write nothing: MACH_IDLE has them. */
+#define SWITCH_RECORDER_KDBG_IDLE 0x3e3
 
 #if SWITCH_RECORDER
 #if !(DEVELOPMENT || DEBUG)
 #error "--//kernel:recorder is for debug kernels only"
 #endif
+
+#include <switch/recorder_clock.h>
 
 #define SWITCH_RECORDER_RING_EVENTS (1u << 18) /* 16 MiB of 64-byte events */
 /* kdebug_startup: without a trace= boot-arg the recorder's ring, typefilter and wrapping; with one, Apple's. */
@@ -73,7 +80,9 @@ uint64_t switch_recorder_samples(void);
 bool switch_recorder_trigger(unsigned int reason, uint64_t tid, uint64_t value);
 bool switch_recorder_hang(uint64_t tid, uint64_t ms, uint32_t on_ms, uint32_t blocked_ms, uint32_t runnable_ms);
 void switch_recorder_late_frame(uint64_t interval_us);
+void switch_recorder_slow_pacing(uint64_t presents_slow);
 void switch_recorder_mark(void);
+uint64_t switch_recorder_clock_now(unsigned int clock);
 /* sched/stats.c and diag/stall.c: the UI main threads to watch for hangs, and the scheduler tick (watch.c). */
 struct thread;
 struct task;

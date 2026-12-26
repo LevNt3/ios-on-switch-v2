@@ -180,6 +180,11 @@ void switch_host1x_errors_stop()
         source->disable();
 }
 
+void switch_host1x_errors_drain()
+{
+    errorsOccurred(nullptr, nullptr, 0);
+}
+
 void switch_host1x_errors_resume()
 {
     if (IOFilterInterruptEventSource *source = __atomic_load_n(&gErrorsSource, __ATOMIC_ACQUIRE)) {
@@ -206,23 +211,26 @@ bool switch_host1x_errors_attached()
 void switch_host1x_errors_expect(uint32_t channel)
 {
     IOLockLock(gExpectLock);
-    gExpectedChannel = channel;
+    gExpectedChannel = channel < kChannels ? channel : kChannels;
     gExpectedTaken = 0;
     IOLockUnlock(gExpectLock);
 }
 
 uint32_t switch_host1x_errors_expect_end(uint32_t ms)
 {
-    const uint32_t channel = gExpectedChannel, bit = 1u << channel;
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     IOLockLock(gExpectLock);
+    const uint32_t channel = gExpectedChannel;
     while (!gExpectedTaken &&
            IOLockSleepDeadline(gExpectLock, &gExpectedTaken, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
     }
     const uint32_t taken = gExpectedTaken;
     gExpectedChannel = kChannels;
     IOLockUnlock(gExpectLock);
+    if (channel >= kChannels)
+        return taken;
+    const uint32_t bit = 1u << channel;
     const uint32_t pending = gErrorRegisters.read(kHintStatusExt) & bit,
                    stat = gErrorRegisters.read(kCmdprocStat) & bit;
     if (!taken && (pending || stat))

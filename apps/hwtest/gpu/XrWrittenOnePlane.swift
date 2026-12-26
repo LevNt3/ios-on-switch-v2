@@ -67,12 +67,11 @@ public enum XrWrittenOnePlane {
         async throws -> GPU.Timing
     {
         try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = load ? .load : .clear
-            pass.colorAttachments[0].clearColor = colour
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                load: load ? .load : .clear,
+                clear: colour
+            ))!
             try draw?(encoder)
             encoder.endEncoding()
         }
@@ -82,14 +81,13 @@ public enum XrWrittenOnePlane {
         var reading = Reading()
         guard let surface = surface(arm) else { throw TestFailure("no surface for \(arm.rawValue)") }
         let format = MTLPixelFormat(rawValue: arm == .clear551 ? 551 : 550)!, size = arm == .plane1 ? 16 : 64
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format,
-            width: size,
-            height: size,
-            mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            format,
+            size,
+            size,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(
             descriptor: descriptor,
             iosurface: surface,
@@ -129,30 +127,14 @@ public enum XrWrittenOnePlane {
         ) != 0xff }.count
         IOSurfaceUnlock(surface, .readOnly, nil)
         if arm == .read550 {
-            let target = try gpu.texture(.rgba16Float, size, size)
-            let state = try gpu.render(fragment: "read_texel_fragment", format: .rgba16Float)
-            let timing = try await gpu.run(tolerateError: true) { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-                var corners = GPU.fullScreen
-                encoder.setRenderPipelineState(state)
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                encoder.setFragmentTexture(texture, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                encoder.endEncoding()
-            }
+            let (timing, bytes) = try await XrPlanesRows.readTexels(gpu, texture, size: size)
             reading.paths.append(timing.facadePath)
-            let bytes = try await gpu.read(target, bytesPerPixel: 8), want = XrPlanesRows.texel(reading.word, 0)
-            reading.texelsOff = (0 ..< (size * size)).filter { i in
-                let got = bytes.loaded(as: SIMD4<Float16>.self, at: i)
-                return (0 ..< 4)
-                    .contains {
-                        abs(Int(Int16(bitPattern: got[$0].bitPattern)) - Int(Int16(bitPattern: want[$0].bitPattern))) >
-                            1 }
-            }.count
+            if let bytes {
+                let want = XrPlanesRows.texel(reading.word, 0)
+                reading.texelsOff = (0 ..< (size * size)).filter {
+                    XrPlanesRows.halfDiffExceedsOne(bytes.loaded(as: SIMD4<Float16>.self, at: $0), want)
+                }.count
+            }
         }
         return reading
     }

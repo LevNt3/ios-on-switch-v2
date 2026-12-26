@@ -85,12 +85,11 @@ extension X1TwodProbes {
                     )
                     let into = try gpu.texture(format.pixelFormat, w, h, usage: [.renderTarget, .shaderRead])
                     let batch = try await gpu.run(forms: "resolve=\(arm)") { commands in
-                        let pass = MTLRenderPassDescriptor()
-                        pass.colorAttachments[0].texture = ms
-                        pass.colorAttachments[0].resolveTexture = into
-                        pass.colorAttachments[0].loadAction = .clear
-                        pass.colorAttachments[0].storeAction = .multisampleResolve
-                        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                            ms,
+                            store: .multisampleResolve,
+                            resolve: into
+                        ))!
                         encoder.setRenderPipelineState(pipeline)
                         encoder.setFragmentBuffer(colors, offset: 0, index: 0)
                         var corners = GPU.fullScreen

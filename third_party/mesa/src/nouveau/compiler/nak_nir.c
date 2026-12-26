@@ -134,12 +134,9 @@ vectorize_filter_cb(const nir_instr *instr, const void *data)
    case nir_op_fsign:
    case nir_op_fsat:
       return bit_size == 16 ? 2 : 1;
-   /* ios-on-switch-lmao: SM53's half min and max select a register, one
-    * half at a time (nak/from_nir.rs)
-    */
    case nir_op_fmax:
    case nir_op_fmin:
-      return bit_size == 16 && (nak->sm < 53 || nak->sm >= 70) ? 2 : 1;
+      return bit_size == 16 ? 2 : 1;
    default:
       return 1;
    }
@@ -239,6 +236,7 @@ nak_optimize_nir(nir_shader *nir, const struct nak_compiler *nak)
       LOOP_OPT(nir, nir_opt_phi_to_bool);
       if (nir->options->max_unroll_iterations != 0) {
          LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_loop_unroll);
+         LOOP_OPT_NOT_IDEMPOTENT(nir, nak_nir_opt_loop_unroll_partial);
       }
       LOOP_OPT(nir, nir_opt_remove_phis);
       LOOP_OPT_NOT_IDEMPOTENT(nir, nir_opt_gcm, false);
@@ -1895,6 +1893,18 @@ nak_postprocess_nir(nir_shader *nir,
       }
    } while (progress);
 
+   /* Re-run partial unrolling once late algebraic rules strip metal2vulkan's
+    * software FP32 denormal flushes from tight inner loops.
+    */
+   if (nir->options->max_unroll_iterations != 0 &&
+       OPT(nir, nak_nir_opt_loop_unroll_partial)) {
+      OPT(nir, nir_opt_constant_folding);
+      OPT(nir, nir_opt_copy_prop);
+      OPT(nir, nir_opt_dce);
+      OPT(nir, nir_opt_cse);
+      OPT(nir, nir_opt_remove_phis);
+   }
+
    /* After the late rules: they fold a half target's rounding into what is a
     * half already, and match the integer float tests inside metal2vulkan's
     * half conversions
@@ -1950,6 +1960,8 @@ nak_postprocess_nir(nir_shader *nir,
       }
    }
 
+   if (OPT(nir, nak_nir_opt_dead_shared_stores))
+      OPT(nir, nir_opt_dce);
    OPT(nir, nak_nir_remove_barriers);
 
    if (NAK_CAN_PRINTF)

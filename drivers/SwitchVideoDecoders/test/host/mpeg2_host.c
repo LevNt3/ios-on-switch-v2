@@ -21,59 +21,19 @@
 #include "../MPEG2Trace.h"
 
 typedef struct {
-    uint8_t *va[64];
-    uint64_t size[64];
+    FakeEngine engine;
     int submits, refused, outputs;
     TegraNVDECSubmit last, first;
     uint64_t firstAvail[TEGRA_NVDEC_MAX_ENTRIES];
     bool haveFirst;
     H264Picture out;
-    FakeEngine engine;
 } Fake;
-
-static int fakeAlloc(void *ctx, uint64_t size, uint32_t *handle, void **va)
-{
-    Fake *f = ctx;
-    for (uint32_t h = 1; h < 64; h++) {
-        if (f->va[h])
-            continue;
-        if (!(f->va[h] = calloc(1, size)))
-            return -1;
-        f->size[h] = size;
-        fake_engine_allocated(&f->engine, h);
-        *handle = h;
-        *va = f->va[h];
-        return 0;
-    }
-    return -1;
-}
-
-static void fakeFree(void *ctx, uint32_t handle)
-{
-    Fake *f = ctx;
-    free(f->va[handle]);
-    f->va[handle] = NULL;
-}
-
-static const char *check(const Fake *f, const TegraNVDECSubmit *s, uint64_t *avail)
-{
-    memset(avail, 0, sizeof(uint64_t) * TEGRA_NVDEC_MAX_ENTRIES);
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const TegraNVDECEntry *e = &s->entries[i];
-        if (e->kind != TEGRA_NVDEC_ENTRY_RELOC)
-            continue;
-        if (e->value >= 64 || !f->va[e->value] || e->offset > f->size[e->value])
-            return "relocation outside a buffer";
-        avail[i] = f->size[e->value] - e->offset;
-    }
-    return tegra_nvdec_check(s, avail);
-}
 
 static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
 {
     Fake *f = ctx;
     uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES];
-    const char *why = check(f, s, avail);
+    const char *why = fake_engine_check(&f->engine, s, avail);
     if (why) {
         fprintf(stderr, "kernel check refuses MPEG-2 job %d: %s\n", f->submits, why);
         f->refused++;
@@ -90,12 +50,6 @@ static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
     return 0;
 }
 
-static int fakeWait(void *ctx, const TegraNVDECWait *wait)
-{
-    fake_engine_wait(&((Fake *)ctx)->engine, wait->fence);
-    return 0;
-}
-
 static void *fakeDecoded(void *ctx, const H264Picture *picture)
 {
     Fake *f = ctx;
@@ -104,38 +58,13 @@ static void *fakeDecoded(void *ctx, const H264Picture *picture)
     return NULL;
 }
 
-static uint32_t reloc(const TegraNVDECSubmit *s, uint16_t method, uint32_t *offset)
-{
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        if (s->entries[i].method == method && s->entries[i].kind == TEGRA_NVDEC_ENTRY_RELOC) {
-            if (offset)
-                *offset = s->entries[i].offset;
-            return s->entries[i].value;
-        }
-    }
-    return 0;
-}
-
-static uint32_t value(const TegraNVDECSubmit *s, uint16_t method)
-{
-    for (uint32_t i = 0; i < s->entry_count; i++)
-        if (s->entries[i].method == method && s->entries[i].kind == TEGRA_NVDEC_ENTRY_VALUE)
-            return s->entries[i].value;
-    return UINT32_MAX;
-}
-
-static uint32_t slot(const TegraNVDECSubmit *s, int i)
-{
-    return reloc(s, (uint16_t)(NVC5B0_SET_PICTURE_LUMA_OFFSET0 + 4 * i), NULL);
-}
-
 static MPEG2Decoder *create(Fake *f)
 {
     const H264Backend backend = {.ctx = f,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
+                                 .alloc = fake_engine_alloc_cb,
+                                 .free = fake_engine_free_cb,
                                  .submit = fakeSubmit,
-                                 .wait = fakeWait,
+                                 .wait = fake_engine_wait_cb,
                                  .decoded = fakeDecoded,
                                  .inputs = FAKE_ENGINE_DEPTH + 1};
     return mpeg2_decoder_create(&backend);
@@ -147,10 +76,10 @@ static const uint8_t kEnd[16] = {0, 0, 1, 0xb7, 0, 0, 0, 0, 0, 0, 1, 0xb7, 0, 0,
 static bool slicesMatch(const Fake *f, const TegraNVDECSubmit *s, const uint8_t *sample, size_t size)
 {
     uint32_t bitsOff = 0, slicesOff = 0;
-    const uint32_t input = reloc(s, NVC5B0_SET_IN_BUF_BASE_OFFSET, &bitsOff);
-    reloc(s, NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET, &slicesOff);
-    const uint8_t *bits = f->va[input] + bitsOff;
-    const uint32_t *offsets = (const uint32_t *)(f->va[input] + slicesOff);
+    const uint32_t input = fake_submit_reloc(s, NVC5B0_SET_IN_BUF_BASE_OFFSET, &bitsOff);
+    fake_submit_reloc(s, NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET, &slicesOff);
+    const uint8_t *bits = f->engine.va[input] + bitsOff;
+    const uint32_t *offsets = (const uint32_t *)(f->engine.va[input] + slicesOff);
     uint32_t at = 0, n = 0;
     for (size_t pos = avd_next_start_code(sample, size, 0); pos + 4 <= size;) {
         const size_t next = avd_next_start_code(sample, size, pos + 4);
@@ -226,15 +155,16 @@ static int runClip(const Clip *c, Fake *f)
                   p->slice_count == (unsigned)c->trace[i].slices && p->PicWidthInMbs == (c->size[0] + 15) / 16 &&
                   p->FrameHeightInMbs == hmbs && !memcmp(p->quant_mat_8x8intra, seq.intra_matrix, 64) &&
                   !memcmp(p->quant_mat_8x8nonintra, seq.inter_matrix, 64) &&
-                  (value(s, NVC5B0_SET_CONTROL_PARAMS) & 0xf) == (mpeg2 ? 1u : 0u);
+                  (fake_submit_value(s, NVC5B0_SET_CONTROL_PARAMS) & 0xf) == (mpeg2 ? 1u : 0u);
         for (int k = 0; k < 4; k++)
             ok = ok && (t[1 + k] < 0 || p->f_code[k] == t[1 + k]);
         ok = ok && slicesMatch(f, s, sample, size);
-        const uint32_t current = slot(s, 0);
+        const uint32_t current = fake_submit_slot(s, 0);
         ok = ok &&
-             (t[0] == 1   ? slot(s, 1) == current && slot(s, 2) == current
-              : t[0] == 2 ? slot(s, 1) == refs[1] && slot(s, 2) == current && current != refs[1]
-                          : slot(s, 1) == refs[0] && slot(s, 2) == refs[1] && current != refs[0] && current != refs[1]);
+             (t[0] == 1   ? fake_submit_slot(s, 1) == current && fake_submit_slot(s, 2) == current
+              : t[0] == 2 ? fake_submit_slot(s, 1) == refs[1] && fake_submit_slot(s, 2) == current && current != refs[1]
+                          : fake_submit_slot(s, 1) == refs[0] && fake_submit_slot(s, 2) == refs[1] &&
+                                current != refs[0] && current != refs[1]);
         const uint8_t fields = !mpeg2 || t[15] ? AVD_FIELDS_PROGRESSIVE
                                : t[9]          ? AVD_FIELDS_TOP_FIRST
                                                : AVD_FIELDS_BOTTOM_FIRST;
@@ -300,19 +230,19 @@ static bool fieldPairs(Fake *f, const MPEG2Sequence *interlaced)
     const int outputs = f->outputs;
     bool ok = mpeg2_decoder_decode(d, sample, n, NULL) == 1 && f->submits == submits + 2 && f->outputs == outputs + 1;
     const nvdec_mpeg2_pic_s *p = (const nvdec_mpeg2_pic_s *)f->last.setup;
-    const uint32_t pair = slot(&f->last, 0);
+    const uint32_t pair = fake_submit_slot(&f->last, 0);
     ok = ok && p->secondfield && p->picture_structure == 2 && p->picture_coding_type == 2 &&
-         slot(&f->last, 1) == pair && f->out.handle == pair && f->out.fields == AVD_FIELDS_TOP_FIRST;
+         fake_submit_slot(&f->last, 1) == pair && f->out.handle == pair && f->out.fields == AVD_FIELDS_TOP_FIRST;
     // A P frame after it, then a B field pair: bottom first, between the two references.
     n = fieldPicture(sample, 2, 3);
-    ok = ok && mpeg2_decoder_decode(d, sample, n, NULL) == 1 && slot(&f->last, 1) == pair;
-    const uint32_t future = slot(&f->last, 0);
+    ok = ok && mpeg2_decoder_decode(d, sample, n, NULL) == 1 && fake_submit_slot(&f->last, 1) == pair;
+    const uint32_t future = fake_submit_slot(&f->last, 0);
     n = fieldPicture(sample, 3, 2);
     n += fieldPicture(sample + n, 3, 1);
     submits = f->submits;
     ok = ok && mpeg2_decoder_decode(d, sample, n, NULL) == 1 && f->submits == submits + 2 &&
-         slot(&f->last, 1) == pair && slot(&f->last, 2) == future && f->out.fields == AVD_FIELDS_BOTTOM_FIRST &&
-         ((const nvdec_mpeg2_pic_s *)f->last.setup)->secondfield;
+         fake_submit_slot(&f->last, 1) == pair && fake_submit_slot(&f->last, 2) == future &&
+         f->out.fields == AVD_FIELDS_BOTTOM_FIRST && ((const nvdec_mpeg2_pic_s *)f->last.setup)->secondfield;
     // A lone field: decoded, never put out; the frame picture after it goes out on its own.
     n = fieldPicture(sample, 1, 1);
     const int lone = f->outputs;
@@ -338,14 +268,6 @@ static bool missingReferences(Fake *f, const MPEG2Sequence *seq)
 
 typedef void (*Mutation)(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *avail);
 
-static int indexOf(const TegraNVDECSubmit *s, uint16_t method)
-{
-    for (uint32_t i = 0; i < s->entry_count; i++)
-        if (s->entries[i].method == method)
-            return (int)i;
-    return 0;
-}
-
 static void setupSize(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 {
     (void)p, (void)a;
@@ -355,19 +277,19 @@ static void setupSize(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 static void controlType(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 {
     (void)p, (void)a;
-    s->entries[indexOf(s, NVC5B0_SET_CONTROL_PARAMS)].value =
-        (s->entries[indexOf(s, NVC5B0_SET_CONTROL_PARAMS)].value & ~0xfu) | 4;
+    const int idx = fake_submit_entry(s, NVC5B0_SET_CONTROL_PARAMS);
+    s->entries[idx].value = (s->entries[idx].value & ~0xfu) | 4;
 }
 
 static void noSlices(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 {
     (void)p, (void)a;
-    s->entries[indexOf(s, NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET)].method = NVC5B0_SET_HISTORY_OFFSET;
+    s->entries[fake_submit_entry(s, NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET)].method = NVC5B0_SET_HISTORY_OFFSET;
 }
 
 static void fewSlices(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 {
-    a[indexOf(s, NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET)] = p->slice_count * 4;
+    a[fake_submit_entry(s, NVC5B0_SET_SLICE_OFFSETS_BUF_OFFSET)] = p->slice_count * 4;
 }
 
 static void history(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
@@ -415,7 +337,7 @@ static void pitch(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 
 static void surface(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 {
-    a[indexOf(s, NVC5B0_SET_PICTURE_LUMA_OFFSET0 + 4)] =
+    a[fake_submit_entry(s, NVC5B0_SET_PICTURE_LUMA_OFFSET0 + 4)] =
         (uint64_t)p->pitch_luma * ((p->FrameHeightInMbs * 16u + 31) & ~31u) - 1;
 }
 
@@ -439,7 +361,7 @@ static void substreams(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 
 static void stream(TegraNVDECSubmit *s, nvdec_mpeg2_pic_s *p, uint64_t *a)
 {
-    a[indexOf(s, NVC5B0_SET_IN_BUF_BASE_OFFSET)] = p->stream_len - 1;
+    a[fake_submit_entry(s, NVC5B0_SET_IN_BUF_BASE_OFFSET)] = p->stream_len - 1;
 }
 
 static int refusals(const Fake *f)

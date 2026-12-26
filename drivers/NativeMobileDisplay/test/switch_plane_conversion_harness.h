@@ -15,6 +15,7 @@
 #include "../../TegraVIC/SwitchNativeVICImage.h"
 #include "../../TegraVIC/SwitchVICScanoutConvert.h"
 #include "../SwitchScanoutBuffer.h"
+#include "display_dc_test_model.h"
 #define IONewZero(type, count)         static_cast<type *>(std::calloc(count, sizeof(type)))
 #define IODelete(pointer, type, count) std::free(pointer)
 
@@ -31,7 +32,8 @@ struct OriginalLegacySwapRequest {
 
 class OSObject {};
 
-using IOReturn = int;
+using display_test::IOReturn;
+using display_test::panic;
 constexpr int kIOReturnSuccess = 0, kIOReturnNotReady = -10, kIOReturnAborted = -14;
 
 namespace {
@@ -51,11 +53,6 @@ void native_legacy_transfer_observed(int, const OriginalLegacySwapRequest *, uin
 
 void IOLog(const char *, ...)
 {}
-
-[[noreturn]] void panic(const char *, ...)
-{
-    throw std::runtime_error("panic");
-}
 
 int convertError, exportError;
 TegraVICImage lastInput;
@@ -102,11 +99,11 @@ extern "C" int switch_gpu_backing_tokens_failure(const switch_gpu_backing_token 
 }
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                              switch_gpu_cpu_lease **out)
+                                              switch_gpu_snapshot_lease *out)
 {
     if (exportError)
         return exportError;
-    *out = &lease;
+    *out = {&lease, backing, 0};
     *producer = {backing->content + (uint64_t(2) << 32), 1, SWITCH_GPU_ENGINE_VIC, 11};
     ++leases;
     return 0;
@@ -139,7 +136,7 @@ int switch_vic_scanout_convert(const SwitchNativeScanout *source, const TegraVIC
     EXPECT_TRUE(offGate);
     if (duringAdmission)
         duringAdmission();
-    EXPECT_NE(source->lease, nullptr);
+    EXPECT_TRUE(source->lease);
     EXPECT_EQ(width, operation->dstW);
     EXPECT_EQ(height, operation->dstH);
     EXPECT_GE(pitch, width * 4);
@@ -160,68 +157,7 @@ int switch_vic_scanout_convert(const SwitchNativeScanout *source, const TegraVIC
 }
 
 namespace {
-struct Event {
-    unsigned fires = 0;
-
-    void interruptOccurred(void *, void *, int)
-    {
-        ++fires;
-    }
-};
-
-struct Loop {
-    int runAction(int (*action)(OSObject *, void *, void *, void *, void *), OSObject *object)
-    {
-        offGate = false;
-        return action(object, nullptr, nullptr, nullptr, nullptr);
-    }
-};
-
-struct NativeLegacyDisplay : OSObject {
-    bool transferred = false, copyStopping = false, latchRetire = true, planeNextSet = true;
-    unsigned kicks = 0, unshown = 0, taken = 0;
-    static constexpr int kNoBuffer = -1;
-    static constexpr size_t swapId = offsetof(OriginalLegacySwapRequest, swap);
-    Event event;
-    Event *copySource = &event;
-    Loop loop;
-    const OriginalLegacySwapRequest *request = nullptr;
-
-    Loop *getWorkLoop()
-    {
-        return &loop;
-    }
-
-    const OriginalLegacySwapRequest *firstUntaken()
-    {
-        return request;
-    }
-
-    const OriginalLegacySwapRequest *pendingSwapRequest() const
-    {
-        return request;
-    }
-
-    static const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *)
-    {
-        return nullptr;
-    }
-
-    void kickSwapQueue()
-    {
-        ++kicks;
-    }
-
-    void noteTaken(const OriginalLegacySwapRequest *, uint64_t)
-    {
-        ++taken;
-    }
-
-    void retireSwapUnshown(const OriginalLegacySwapRequest *, int)
-    {
-        ++unshown;
-    }
-
+struct NativeLegacyDisplay : display_test::CopyThreadDisplayBase<OSObject, OriginalLegacySwapRequest> {
     static constexpr unsigned kPlaneSlots = 8;
     static constexpr uint64_t kPlaneSlotSpan = 20ULL << 20;
 
@@ -236,6 +172,9 @@ struct NativeLegacyDisplay : OSObject {
 
     NativeLegacyDisplay()
     {
+        loop.beforeAction = [] {
+            offGate = false;
+        };
         for (unsigned i = 0; i < kPlaneSlots; ++i)
             planeSlots[i].native = &snapshots[i];
     }
@@ -311,7 +250,7 @@ protected:
         auto &source = display->snapshots[0];
         source.view.native = new switch_gpu_backing{1, 3, 256 * 96, 1};
         ++backingCount;
-        source.lease = &lease;
+        source.lease.lease = &lease;
         ++leases;
         switch_gpu_backing_describe(source.view.native, &source.allocation);
         display->busy[0] = true;

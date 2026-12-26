@@ -233,20 +233,4 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
     const uint32_t readOnly = gpuVector ? kLowMedHigh : 0;
     gBlock.regs[offset] = (value & ~readOnly) | (gBlock.regs[offset] & readOnly);
 }
-
-uint16_t switch_mmio_model_read16(uintptr_t)
-{
-    return 0;
-}
-
-void switch_mmio_model_write16(uintptr_t, uint16_t)
-{}
-
-uint8_t switch_mmio_model_read8(uintptr_t)
-{
-    return 0;
-}
-
-void switch_mmio_model_write8(uintptr_t, uint8_t)
-{}
 }

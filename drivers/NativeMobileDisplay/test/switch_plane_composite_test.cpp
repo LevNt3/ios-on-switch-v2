@@ -4,11 +4,10 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
-#include "../SwitchDisplayMemoryEnvelope.h"
-#include "../SwitchPlaneComposite.h"
 #include "../../TegraVIC/SwitchNativeVICImage.h"
+#include "../SwitchPlaneComposite.h"
 #include "../SwitchScanoutBuffer.h"
-#include "../SwitchLandscapeWindows.h"
+#include "display_overlay_test_base.h"
 #define IONewZero(type, count)         static_cast<type *>(std::calloc(count, sizeof(type)))
 #define IODelete(pointer, type, count) std::free(pointer)
 
@@ -19,17 +18,13 @@ struct switch_gpu_backing {
 
 struct switch_gpu_cpu_lease {};
 
-class OSObject {};
+class OSObject : public display_test::RefCounted {};
+
+class IOMemoryDescriptor : public OSObject {};
 
 using thread_call_param_t = void *;
-using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
-
-struct thread_call {
-    thread_call_func_t func;
-    thread_call_param_t param;
-    bool pending;
-};
-
+using thread_call_func_t = display_test::ThreadCallStub::Func;
+using thread_call = display_test::ThreadCallStub;
 using thread_call_t = thread_call *;
 constexpr int THREAD_CALL_PRIORITY_KERNEL = 2, THREAD_CALL_OPTIONS_ONCE = 1;
 constexpr int kIOReturnSuccess = 0, kIOReturnAborted = -14;
@@ -37,7 +32,7 @@ using SwitchMMIOWords = uint32_t *;
 
 namespace {
 uint64_t reserved, reserveLimit = UINT64_MAX;
-unsigned composites, exports, kicks, retains;
+unsigned composites, exports, kicks, retains, activeLeases;
 bool vicReady = true;
 int composeError;
 std::vector<SwitchVICComposeSource> lastSources;
@@ -60,37 +55,29 @@ int switch_emc_display_memory_reserve(const switch_display_memory_head *request)
     return request->peak_bytes_per_second > reserveLimit ? -1 : 0;
 }
 
+using display_test::panic;
+
 void IOLog(const char *, ...)
 {}
 
-[[noreturn]] void panic(const char *, ...)
+thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param, int pri, int opt)
 {
-    throw std::runtime_error("panic");
-}
-
-thread_call_t thread_call_allocate_with_options(thread_call_func_t func, thread_call_param_t param, int, int)
-{
-    return new thread_call{func, param, false};
+    return thread_call::allocate(func, param, pri, opt);
 }
 
 bool thread_call_enter(thread_call_t call)
 {
-    const bool was = call->pending;
-    call->pending = true;
-    return was;
+    return thread_call::enter(call);
 }
 
 bool thread_call_cancel_wait(thread_call_t call)
 {
-    const bool was = call->pending;
-    call->pending = false;
-    return was;
+    return thread_call::cancelWait(call);
 }
 
 bool thread_call_free(thread_call_t call)
 {
-    delete call;
-    return true;
+    return thread_call::destroy(call);
 }
 }  // namespace
 
@@ -131,18 +118,29 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing, switch_
 }
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                              switch_gpu_cpu_lease **out)
+                                              switch_gpu_snapshot_lease *out)
 {
     ++exports;
-    *out = &lease;
+    ++activeLeases;
+    *out = {&lease, backing, 0};
     *producer = {backing->content + (uint64_t(2) << 32), 1, SWITCH_GPU_ENGINE_VIC, 11};
     return 0;
 }
 
 void switch_native_scanout_release(SwitchNativeScanout *scanout)
 {
+    if (scanout->lease) {
+        EXPECT_GT(activeLeases, 0u);
+        --activeLeases;
+    }
+    if (scanout->view.logical)
+        switch_gpu_backing_release(scanout->view.logical);
     if (scanout->view.native)
         switch_gpu_backing_release(scanout->view.native);
+    if (scanout->view.owner)
+        scanout->view.owner->release();
+    if (scanout->view.descriptor)
+        scanout->view.descriptor->release();
     *scanout = {};
 }
 
@@ -168,27 +166,9 @@ int switch_vic_scanout_compose(const SwitchVICComposeSource *sources, uint32_t c
 }
 
 namespace {
-struct Loop {
-    int runAction(int (*action)(OSObject *, void *, void *, void *, void *), OSObject *object)
-    {
-        return action(object, nullptr, nullptr, nullptr, nullptr);
-    }
-};
+using Loop = display_test::WorkLoopStub;
 
-struct NativeLegacyDisplay : OSObject {
-    bool entryPlaneSet[4] = {};
-    using PlaneSet = switch_display::Composition;
-    using Window = switch_landscape::Window;
-    using Commits = switch_display::Compositions<PlaneSet>;
-    static constexpr uint32_t kWinABase = 0xb80, kWinBBase = 0xd80, kWinCBase = 0xf80;
-    static constexpr uint32_t kWinAUpdate = 1 << 9, kWinBUpdate = 1 << 10, kWinCUpdate = 1 << 11;
-    static constexpr uint32_t kWinAActReq = 2, kWinBActReq = 4, kWinCActReq = 8;
-    static constexpr uint32_t kGeneralUpdate = 1 << 8, kGeneralActReq = 1;
-    static constexpr uint32_t kWinBActHcntrSel = 1 << 4, kWinCActHcntrSel = 1 << 6;
-    static constexpr uint32_t kWinBUnderflowInt = 1 << 9, kWinCUnderflowInt = 1 << 10;
-    static constexpr uint32_t kDcRegActControl = 0x43, kDcStateControl = 0x41;
-    static constexpr uint32_t kDcIntEnable = 0x39, kDcIntStatus = 0x37;
-    static constexpr uint32_t kDcStateAccess = 0x40, kReadMuxActive = 1, kWriteMuxActive = 4;
+struct NativeLegacyDisplay : OSObject, display_test::OverlayDisplayBase {
     static constexpr unsigned kPlaneSlots = 8;
     std::array<uint32_t, 4096> registers = {};
     uint32_t *dc = registers.data();
@@ -204,33 +184,17 @@ struct NativeLegacyDisplay : OSObject {
         native_planes::Layer layer;
     } planeLayers[native_planes::kLayers];
 
-    PlaneSet sets[Commits::kSlots + 1] = {};
-    Commits planeLatch;
-    PlaneSet planeTarget = {}, planeHeld = {};
-    bool planeHeldSet = false, planeBlending = false, planeFiltersWritten[2] = {};
-    bool stats = true, gpuScanout = false, planesOn = true;
-    int planeCsc[2][2] = {{-1, -1}, {-1, -1}};
-    uint32_t planeBlendSaved[3] = {}, pitchActControl = UINT32_MAX;
     uint64_t planeBuildingSlots = 0;
-    uint64_t planeRequestedAt = 0, frameEnds = 10;
-    unsigned stPlaneFlips = 0, stPlaneDropped = 0, stPlaneComposited = 0, deadlines = 0, withdrawals = 0, releases = 0,
-             planeUnderflowRun = 0, busyBacking = 0;
-    static constexpr unsigned kLatchFrames = 4;
+    unsigned stPlaneComposited = 0, busyBacking = 0;
     Loop loop;
 
     NativeLegacyDisplay()
     {
+        stats = true;
         landscapeState = {};
-        planeLatch.values = sets;
         for (unsigned i = 0; i < kPlaneSlots; ++i)
             planeSlots[i].native = &snapshots[i];
-        switch_display_memory_head mode{};
-        mode.pixel_clock_hz = 78000000;
-        mode.active_width = 720;
-        mode.active_height = 1280;
-        mode.total_width = 1000;
-        mode.total_height = 1300;
-        EXPECT_TRUE(displayMemory.configure(mode, 720, 1280, false));
+        EXPECT_TRUE(displayMemory.configure(display_test::switchPanelMode(), 720, 1280, false));
     }
 
     ~NativeLegacyDisplay()
@@ -240,47 +204,8 @@ struct NativeLegacyDisplay : OSObject {
             switch_native_scanout_release(&snapshot);
     }
 
-    void scanoutMemoryBarrier()
-    {}
-
-    void planeReleaseIdle()
-    {
-        ++releases;
-    }
-
-    const void *firstUntaken() const
-    {
-        return nullptr;
-    }
-
-    bool planeWindowIdle() const
-    {
-        return false;
-    }
-
-    void getDisplayDimensions(uint32_t *width, uint32_t *height)
-    {
-        *width = 720;
-        *height = 1280;
-    }
-
-    uint32_t planeSlotIova(int slot) const
-    {
-        return 0x10000000 + uint32_t(slot) * 0x100000;
-    }
-
-    const PlaneSet &planeSetOf(int id) const
-    {
-        return sets[id >= 0 ? id : Commits::kSlots];
-    }
-
     void retireUnshown(uint64_t)
     {}
-
-    void armFlipDeadline()
-    {
-        ++deadlines;
-    }
 
     void withdrawCompletionFlip()
     {
@@ -344,6 +269,11 @@ struct NativeLegacyDisplay : OSObject {
     void landscapeAbandonWant()
     {}
 
+    bool planeMayReplace() const
+    {
+        return true;
+    }
+
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"
 #include "../SwitchPlaneAdmissionDrop.h"
@@ -393,7 +323,8 @@ void capture(Display &display, unsigned slot, uint64_t id, const native_planes::
 {
     auto &s = display.snapshots[slot];
     s.view.native = new switch_gpu_backing{id, 3, layer.surface.descriptorBytes, 1};
-    s.lease = &lease;
+    s.lease.lease = &lease;
+    ++activeLeases;
     switch_gpu_backing_describe(s.view.native, &s.allocation);
 }
 
@@ -415,7 +346,8 @@ protected:
 
     void SetUp() override
     {
-        reserved = composites = exports = kicks = retains = 0;
+        reserved = composites = exports = kicks = retains = activeLeases = 0;
+        NativeLegacyDisplay::planeCompositeSuspending = false;
         reserveLimit = UINT64_MAX;
         composeError = 0;
         vicReady = true;
@@ -433,6 +365,7 @@ protected:
     {
         delete display;
         EXPECT_EQ(retains, 0u);
+        EXPECT_EQ(activeLeases, 0u);
     }
 
     uint64_t twoVideos()
@@ -499,6 +432,27 @@ TEST(PlaneCompositeGeometry, TheSurfaceIsTheUnionInWholeGobsAndBlocks)
     EXPECT_EQ(image.lineStride, 2880u);
     EXPECT_FALSE(image.yuv);
     EXPECT_LE(image.readHigh, block.bytes);
+}
+
+TEST(PlaneCompositeGeometry, CompositeDemandDistinguishesSurfaceKindAndRotation)
+{
+    switch_display::Overlay base[2] = {overlay(1, 1, video(40, 100)), overlay(3, 2, video(40, 600))};
+    const auto dPitch = switch_display::compositeDemand(base);
+
+    switch_display::Overlay block[2] = {base[0], base[1]};
+    block[0].image.surfaceKind = native_planes::kSurfaceKindBlock | (1u << native_planes::kSurfaceKindBlockHeightShift);
+    const auto dBlock = switch_display::compositeDemand(block);
+    EXPECT_FALSE(switch_display::sameDemand(dPitch, dBlock));
+
+    switch_display::Overlay rotated[2] = {base[0], base[1]};
+    rotated[1].image.options |= native_planes::kScanColumn;
+    const auto dRotated = switch_display::compositeDemand(rotated);
+    EXPECT_FALSE(switch_display::sameDemand(dPitch, dRotated));
+    EXPECT_FALSE(switch_display::sameDemand(dBlock, dRotated));
+
+    switch_display::Overlay flipped[2] = {base[0], base[1]};
+    flipped[0].image.options |= native_planes::kHDirection;
+    EXPECT_TRUE(switch_display::sameDemand(dPitch, switch_display::compositeDemand(flipped)));
 }
 
 TEST_F(PlaneComposite, OverlaysAdmissionTakesAreLeftAsTheyAre)
@@ -752,5 +706,57 @@ TEST_F(PlaneComposite, EveryBufferScannedWaitsForALatch)
         ++display->snapshots[1].allocation.content_generation;
     }
     EXPECT_EQ(composites, 3u);
+}
+
+TEST_F(PlaneComposite, AsyncJobOwnsIndependentLeaseOwnerAndDescriptorAndSuspendsCleanly)
+{
+    OSObject owner0, owner1;
+    IOMemoryDescriptor desc0, desc1;
+    display->snapshots[1].view.owner = &owner0;
+    display->snapshots[1].view.descriptor = &desc0;
+    owner0.retain();
+    desc0.retain();
+    display->snapshots[3].view.owner = &owner1;
+    display->snapshots[3].view.descriptor = &desc1;
+    owner1.retain();
+    desc1.retain();
+
+    reserveLimit = twoVideos() - 1;
+    ASSERT_TRUE(display->planeComposeWaits(wanted, selected, 720, 1280));
+    EXPECT_EQ(owner0.refs, 3u);
+    EXPECT_EQ(desc0.refs, 3u);
+    EXPECT_EQ(owner1.refs, 3u);
+    EXPECT_EQ(desc1.refs, 3u);
+    EXPECT_EQ(activeLeases, 4u);
+
+    display->quiescePlaneCompositeForSuspend();
+    EXPECT_EQ(retains, 0u);
+    EXPECT_EQ(owner0.refs, 2u);
+    EXPECT_EQ(desc0.refs, 2u);
+    EXPECT_EQ(owner1.refs, 2u);
+    EXPECT_EQ(desc1.refs, 2u);
+    EXPECT_EQ(activeLeases, 2u);
+
+    EXPECT_FALSE(display->planeComposeWaits(wanted, selected, 720, 1280));
+    display->resumePlaneCompositeAfterResume();
+    ASSERT_TRUE(display->planeComposeWaits(wanted, selected, 720, 1280));
+    runWorker();
+    EXPECT_EQ(owner0.refs, 2u);
+    EXPECT_EQ(desc0.refs, 2u);
+    EXPECT_EQ(owner1.refs, 2u);
+    EXPECT_EQ(desc1.refs, 2u);
+
+    display->snapshots[1].view.owner = nullptr;
+    display->snapshots[1].view.descriptor = nullptr;
+    display->snapshots[3].view.owner = nullptr;
+    display->snapshots[3].view.descriptor = nullptr;
+    owner0.release();
+    desc0.release();
+    owner1.release();
+    desc1.release();
+    EXPECT_EQ(owner0.refs, 1u);
+    EXPECT_EQ(desc0.refs, 1u);
+    EXPECT_EQ(owner1.refs, 1u);
+    EXPECT_EQ(desc1.refs, 1u);
 }
 }  // namespace

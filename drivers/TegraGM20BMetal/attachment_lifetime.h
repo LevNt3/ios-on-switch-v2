@@ -26,10 +26,33 @@ inline std::array<uint32_t, 8> transientColorTags(uint8_t scratch, uint32_t firs
     return tags;
 }
 
+struct PassMemorylessHints {
+    uint8_t untouchedColorMask = 0;
+    bool untouchedZeta = false;
+};
+
+constexpr bool canElideMemorylessColor(bool memoryless, bool hintedUntouched, bool loads, bool stores,
+                                       bool storageBound, bool drawn)
+{
+    return memoryless && hintedUntouched && !loads && !stores && !storageBound && !drawn;
+}
+
+constexpr bool canElideMemorylessZeta(bool memoryless, bool hintedUntouched, bool separate, bool loads, bool stores,
+                                      bool resolves, bool hiddenZeta, bool mixedRaster, bool drawn)
+{
+    return memoryless && hintedUntouched && !separate && !loads && !stores && !resolves && !hiddenZeta &&
+           !mixedRaster && !drawn;
+}
+
 template <class Texture> bool fusionTargetEligible(const Texture &texture, uint64_t level)
 {
     return texture.va && !texture.memoryless && !texture.sampled && !texture.standIn && !texture.planarStandIn &&
            !formatStandIn(texture.format) && !texture.converted() && !level;
+}
+
+template <class Texture> bool fusionTargetEligible(const Texture &texture, uint64_t level, bool untouchedMemoryless)
+{
+    return (untouchedMemoryless && texture.memoryless) || fusionTargetEligible(texture, level);
 }
 
 template <class Texture> uint64_t fusionImageBytes(const Texture &texture)

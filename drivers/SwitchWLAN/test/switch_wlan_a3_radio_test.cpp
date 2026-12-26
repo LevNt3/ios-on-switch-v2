@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "switch_wlan_a3_radio_stubs.h"
 #include "../SwitchWLANA3Radio.h"
-#include "../SwitchWLANA3Probe.h"
-#include "../SwitchWLANA3TxProbe.h"
 #include "../SwitchWLANA3Wire.h"
 #include "../SwitchWLANA3State.h"
+#include "../firmware/a3/awdl_fullmac_wire.h"
 #include "../awdl/awdl.h"
 #include "../awdl/awdl_radio.h"
 #include <gtest/gtest.h>
@@ -14,14 +13,19 @@
 #include <vector>
 #include "bazel/testing/fresh_process.h"
 
+bool switch_tx_expiry_pending();
+
 namespace {
 struct Firmware {
-    uint32_t epoch = 1, applied = 0, state = SWITCH_A3_STOPPED, credits = 8;
+    uint32_t epoch = 1, applied = 0, state = SWITCH_A3_STOPPED, credits = 16;
     uint32_t revision = 0, state_generation = 0;
     uint32_t features = SWITCH_A3_FEATURE_REQUIRED;
     uint16_t legal_social_channels = 7;
     int fault = 0;
     int failure = 0, bind_failure = 0, receive_failure = 0, stop_failure = 0, dma_refusals = 0;
+    int dma_direct_fail_after_fill = 0;
+    unsigned dma_batch_calls = 0, dma_batch_limit = 0;
+    unsigned radio_lock_depth = 0, radio_run_calls = 0;
     int transport_idle = 1, schedule_busy = 0, schedule_failure = 0, clock_failure = 0;
     uint32_t bound_generation = 0;
     uint64_t delay_ns = 100000, tsf_offset = 1000000;
@@ -75,6 +79,70 @@ swlan_awdl_state switch_state()
     swlan_awdl_state state = {};
     EXPECT_EQ(switch_wlan_a3_radio_state(&state), 0);
     return state;
+}
+
+int switch_wlan_a3_radio_station_prepare(void)
+{
+    struct PrepareWait {
+        bool done = false;
+        int error = 0;
+    } wait;
+
+    switch_wlan_a3_radio_station_prepare_async(
+        [](int error, void *ctx) {
+            auto *w = static_cast<PrepareWait *>(ctx);
+            w->error = error;
+            w->done = true;
+        },
+        &wait);
+    unsigned turns = 0;
+    while (!wait.done) {
+        EXPECT_LT(++turns, 200u);
+        if (switch_test_sleep_action) {
+            auto action = std::move(switch_test_sleep_action);
+            switch_test_sleep_action = {};
+            action();
+            if (wait.done)
+                break;
+        }
+        if (switch_test_run_one())
+            continue;
+        uint64_t next = UINT64_MAX;
+        for (const auto *call : switch_test_calls)
+            if (call->pending && call->deadline < next)
+                next = call->deadline;
+        if (next == UINT64_MAX)
+            break;
+        if (next > switch_test_now_ns)
+            switch_test_now_ns = next;
+        switch_test_run_one();
+    }
+    return wait.error;
+}
+
+int switch_wlan_a3_calibrate(SwitchWLANA3Job job, const swlan_awdl_clock_sample &previous,
+                             swlan_awdl_clock_sample &sample, switch_a3_reply &reply,
+                             bool (*current)(uint32_t, uint32_t, uint32_t))
+{
+    struct CalWait {
+        swlan_awdl_clock_sample *sample;
+        switch_a3_reply *reply;
+        int error = 0;
+        bool done = false;
+    } wait{&sample, &reply};
+
+    switch_wlan_a3_calibrate_async(
+        job, previous, current,
+        [](int error, const swlan_awdl_clock_sample &s, const switch_a3_reply &r, void *ctx) {
+            auto *w = static_cast<CalWait *>(ctx);
+            w->error = error;
+            *w->sample = s;
+            *w->reply = r;
+            w->done = true;
+        },
+        &wait);
+    EXPECT_TRUE(wait.done);
+    return wait.error;
 }
 
 int switch_filter()
@@ -288,7 +356,7 @@ TEST_F(SwitchA3Radio, BindingUsesActualRingRangeBeforeStart)
     EXPECT_EQ(binding.first_ring, 3u);
     EXPECT_EQ(binding.ring_count, 4u);
     EXPECT_EQ(binding.max_frame, 1800u);
-    EXPECT_EQ(binding.credits, 8u);
+    EXPECT_EQ(binding.credits, 16u);
     EXPECT_EQ(binding.reserved, 0u);
     EXPECT_EQ(binding.reserved2, 0u);
     const auto &requests = switch_firmware.controls;
@@ -452,7 +520,7 @@ TEST_F(SwitchA3Radio, QueuedDmaCannotTransmitAfterItsDeadline)
     switch_drain();
     EXPECT_TRUE(switch_firmware.dma.empty());
     EXPECT_TRUE(switch_state().ready);
-    EXPECT_EQ(switch_state().tx_credits, 8u);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
     unsigned expired = 0;
     for (const auto &event : switch_firmware.events)
         expired +=
@@ -493,13 +561,15 @@ TEST_F(SwitchA3Radio, UnicastCompletionRequiresActualAcknowledgement)
     switch_drain();
     ASSERT_EQ(switch_firmware.dma.size(), 1u);
     switch_complete(switch_firmware.dma[0]);
-    ASSERT_GE(switch_firmware.events.size(), 2u);
-    EXPECT_EQ(switch_firmware.events[switch_firmware.events.size() - 2].status, EIO);
+    ASSERT_GE(switch_firmware.events.size(), 1u);
+    EXPECT_EQ(switch_firmware.events.back().type, SWLAN_AWDL_TXDONE);
+    EXPECT_EQ(switch_firmware.events.back().status, EIO);
     ASSERT_GT(switch_send(true), 0);
     switch_drain();
     ASSERT_EQ(switch_firmware.dma.size(), 2u);
     switch_complete(switch_firmware.dma[1], SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
-    EXPECT_EQ(switch_firmware.events[switch_firmware.events.size() - 2].status, 0u);
+    EXPECT_EQ(switch_firmware.events.back().type, SWLAN_AWDL_TXDONE);
+    EXPECT_EQ(switch_firmware.events.back().status, 0u);
     EXPECT_EQ(switch_a3_host::gDiagnostics.tx_records, 2u);
     EXPECT_EQ(switch_a3_host::gDiagnostics.tx_sent, 2u);
     EXPECT_EQ(switch_a3_host::gDiagnostics.tx_ack_missing, 1u);
@@ -768,12 +838,11 @@ TEST_F(SwitchA3Radio, MissingCanceledStatusDoesNotBlockProvenRfAndDmaRetirement)
     switch_wlan_a3_radio_dma_ready();
     switch_drain();
     EXPECT_TRUE(switch_state().ready);
-    EXPECT_EQ(switch_state().tx_credits, 8u);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
     EXPECT_EQ(switch_firmware.schedules.size(), 2u);
     unsigned canceled = 0;
     for (const auto &event : switch_firmware.events)
-        canceled += event.type == SWLAN_AWDL_TXDONE && event.id == static_cast<uint32_t>(id) &&
-                    event.status == ETIME;
+        canceled += event.type == SWLAN_AWDL_TXDONE && event.id == static_cast<uint32_t>(id) && event.status == ETIME;
     EXPECT_EQ(canceled, 1u);
     const auto events = switch_firmware.events.size();
     switch_complete(packet);
@@ -931,8 +1000,8 @@ TEST_F(SwitchA3Radio, TwentyEarlyRenewalsKeepTheSameAppliedRadioReady)
         const auto before = switch_state();
         struct switch_awdl_radio_clock clock = {};
         ASSERT_EQ(switch_awdl_radio_clock_update(&clock, before.clock.tsf_us, before.clock.host_ns,
-                                                before.clock.uncertainty_ns, before.clock.epoch,
-                                                switch_test_now_ns), 1);
+                                                 before.clock.uncertainty_ns, before.clock.epoch, switch_test_now_ns),
+                  1);
         const uint64_t deadline = switch_awdl_radio_clock_deadline(&clock);
         ASSERT_GT(deadline, switch_test_now_ns);
         switch_test_now_ns = deadline;
@@ -966,13 +1035,13 @@ TEST_F(SwitchA3Radio, FailedRenewalStillRetiresAConfirmedFirmwareFault)
 TEST_F(SwitchA3Radio, StateRefreshCannotOverwriteHostReservationsWithCredits)
 {
     switch_ready();
-    for (unsigned i = 0; i < 8; ++i)
+    for (unsigned i = 0; i < 16; ++i)
         ASSERT_GT(switch_send(), 0);
     ASSERT_EQ(switch_wlan_a3_radio_refresh(), 0);
     switch_drain();
     EXPECT_EQ(switch_state().tx_credits, 0u);
     EXPECT_EQ(switch_send(), -ENOBUFS);
-    ASSERT_EQ(switch_firmware.dma.size(), 8u);
+    ASSERT_EQ(switch_firmware.dma.size(), 16u);
     switch_complete(switch_firmware.dma[0]);
     EXPECT_EQ(switch_state().tx_credits, 1u);
 }
@@ -1200,17 +1269,37 @@ TEST_F(SwitchA3Radio, StationPrepareTimesOutAndRequiresRecoveryWhenFirmwareStall
     EXPECT_EQ(recovery, 1u);
 }
 
+TEST_F(SwitchA3Radio, StationPauseHandlesBusyWithInFlightNoticeAndDoesNotChurnWhilePaused)
+{
+    switch_ready();
+    switch_firmware.schedule_busy = 1;
+    switch_firmware.during_control = [&](const switch_a3_control &control) {
+        if (control.operation == SWITCH_A3_INSTALL_SCHEDULE && switch_firmware.schedule_busy)
+            switch_state_notice();
+    };
+    EXPECT_EQ(switch_wlan_a3_radio_station_prepare(), 0);
+    switch_firmware.during_control = {};
+    const size_t controlsWhilePaused = switch_firmware.controls.size();
+    switch_state_notice();
+    switch_drain();
+    EXPECT_EQ(switch_firmware.controls.size(), controlsWhilePaused);
+    switch_wlan_a3_radio_station_resume();
+    switch_drain();
+    EXPECT_TRUE(switch_state().ready);
+}
+
 TEST_F(SwitchA3Radio, UnicastDataUsesAdaptiveOfdmRatesAndActionStaysAt6Mbps)
 {
     switch_ready();
-    auto sendFrame = [&](uint8_t fc0, uint8_t dst0, uint32_t flags) -> uint32_t {
-        uint8_t frame[64] = {fc0, 0};
+    auto sendFrame = [&](uint8_t fc0, uint8_t dst0, uint32_t flags, size_t len = 300) -> uint32_t {
+        std::vector<uint8_t> frame(len, 0);
+        frame[0] = fc0;
         frame[4] = dst0;
-        memcpy(frame + 16, awdl_bssid, 6);
+        memcpy(frame.data() + 16, awdl_bssid, 6);
         const auto state = switch_state();
         swlan_tx_req req = {};
-        req.frame = frame;
-        req.len = sizeof frame;
+        req.frame = frame.data();
+        req.len = frame.size();
         req.freq_mhz = 2437;
         req.rate_mcs = 0xff;
         req.flags = flags;
@@ -1227,40 +1316,126 @@ TEST_F(SwitchA3Radio, UnicastDataUsesAdaptiveOfdmRatesAndActionStaysAt6Mbps)
         return hdr.rate;
     };
 
-    EXPECT_EQ(sendFrame(0xd0, 1, SWLAN_TX_NO_ACK), 12u);
+    EXPECT_EQ(sendFrame(0xd0, 1, SWLAN_TX_NO_ACK, 64), 12u);
     switch_complete(switch_firmware.dma.back());
-    EXPECT_EQ(sendFrame(0x08, 1, SWLAN_TX_NO_ACK), 12u);
-    switch_complete(switch_firmware.dma.back());
-
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 108u);
+    EXPECT_EQ(sendFrame(0x08, 1, SWLAN_TX_NO_ACK, 64), 12u);
     switch_complete(switch_firmware.dma.back());
 
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 72u);
-    const auto first72 = switch_firmware.dma.back();
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 72u);
-    const auto second72 = switch_firmware.dma.back();
-    switch_complete(first72);
-    switch_complete(second72);
-
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 48u);
-    switch_complete(switch_firmware.dma.back(), 0, SWITCH_A3_TX_EXPIRED);
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 48u);
-    switch_complete(switch_firmware.dma.back(), 0, SWITCH_A3_TX_CANCELLED);
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 48u);
-    switch_complete(switch_firmware.dma.back(), 0, SWITCH_A3_TX_FAILED);
-
+    /* Small ACKed unicast frames (e.g. QUIC ACKs) also advance rate so RX-heavy AirDrop does not pin at 6 Mbps. */
     for (unsigned i = 0; i < switch_a3_host::kDataRateStepUpAcks; ++i) {
-        EXPECT_EQ(sendFrame(0x08, 2, 0), 24u);
+        EXPECT_EQ(sendFrame(0x08, 2, 0, 64), 0x01010006u);
         switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
     }
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 48u);
+    EXPECT_EQ(sendFrame(0x08, 2, 0, 64), 0x01010007u);
+    switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID);
+    /* Fewer than kDataRateStepDownMisses unacked frames must not drop rate. */
+    for (unsigned i = 1; i < switch_a3_host::kDataRateStepDownMisses; ++i) {
+        EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010007u);
+        switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID);
+    }
+
+    EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010006u);
+    std::vector<std::vector<uint8_t>> mcs6;
+    for (unsigned i = 0; i < switch_a3_host::kDataRateStepDownMisses; ++i) {
+        if (i)
+            EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010006u);
+        mcs6.push_back(switch_firmware.dma.back());
+    }
+    for (const auto &pkt : mcs6)
+        switch_complete(pkt, SWITCH_A3_TX_ACK_VALID);
+
+    /* Non-air failures (expired, cancelled, TX_FAILED) must not penalize the PHY rate. */
+    EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010005u);
+    switch_complete(switch_firmware.dma.back(), 0, SWITCH_A3_TX_EXPIRED);
+    EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010005u);
+    switch_complete(switch_firmware.dma.back(), 0, SWITCH_A3_TX_CANCELLED);
+    for (unsigned i = 0; i < switch_a3_host::kDataRateStepDownMisses + 1; ++i) {
+        EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010005u);
+        switch_complete(switch_firmware.dma.back(), 0, SWITCH_A3_TX_FAILED);
+    }
+
+    for (unsigned i = 0; i < switch_a3_host::kDataRateStepUpAcks; ++i) {
+        EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010005u);
+        switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
+    }
+    EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010006u);
     switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
 
     switch_wlan_a3_radio_power(false);
     switch_wlan_a3_radio_power(true);
     switch_drain();
-    EXPECT_EQ(sendFrame(0x08, 2, 0), 108u);
+    EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010006u);
     switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
+    for (unsigned i = 1; i < switch_a3_host::kDataRateStepUpAcks; ++i) {
+        EXPECT_EQ(sendFrame(0x08, 2, 0), 0x01010006u);
+        switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
+    }
+    for (const uint32_t rate : {0x01010007u, 0x0101000bu, 0x0101000cu, 0x0101000du, 0x0101000eu, 0x0101000fu}) {
+        for (unsigned i = 0; i < switch_a3_host::kDataRateStepUpAcks; ++i) {
+            EXPECT_EQ(sendFrame(0x08, 2, 0), rate);
+            switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
+        }
+    }
+    EXPECT_EQ(sendFrame(0x08, 2, 0), 0x0181000fu);
+    switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
+    for (unsigned i = 0; i < switch_a3_host::kDataRateStepDownMisses; ++i) {
+        EXPECT_EQ(sendFrame(0x08, 2, 0), 0x0181000fu);
+        switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID);
+    }
+    EXPECT_EQ(sendFrame(0x08, 2, 0), 0x0101000fu);
+    switch_complete(switch_firmware.dma.back(), SWITCH_A3_TX_ACK_VALID | SWITCH_A3_TX_ACKED);
+}
+
+TEST_F(SwitchA3Radio, BusyControlBacksOffBeforeReplaying)
+{
+    switch_attach();
+    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
+    switch_drain();
+    switch_firmware.schedule_busy = 1;
+    ASSERT_EQ(switch_filter(), 0);
+    ASSERT_EQ(switch_schedule(), 0);
+    switch_drain();
+    EXPECT_FALSE(switch_state().ready);
+    const size_t controlsAtBusy = switch_firmware.controls.size();
+
+    /* Before 25 ms backoff elapses, no retry control may fire. */
+    switch_test_now_ns += 10000000ULL;
+    switch_drain();
+    EXPECT_EQ(switch_firmware.controls.size(), controlsAtBusy);
+    EXPECT_FALSE(switch_state().ready);
+
+    /* After 25 ms backoff elapses, the replay succeeds cleanly. */
+    switch_test_now_ns += 20000000ULL;
+    switch_drain();
+    EXPECT_TRUE(switch_state().ready);
+}
+
+TEST_F(SwitchA3Radio, FullmacEventDispatchesWithoutLock)
+{
+    switch_ready();
+    unsigned received = 0;
+    uint8_t seenType = 0;
+    auto cb = [](void *ctx, const void *raw, size_t len) {
+        EXPECT_EQ(switch_test_adapter_locks, 0u);
+        ASSERT_EQ(len, sizeof(switch_a3_awdl_event));
+        auto *out = static_cast<std::pair<unsigned *, uint8_t *> *>(ctx);
+        switch_a3_awdl_event ev = {};
+        memcpy(&ev, raw, sizeof ev);
+        ++(*out->first);
+        *out->second = ev.type;
+    };
+    std::pair<unsigned *, uint8_t *> ctx{&received, &seenType};
+    ASSERT_EQ(switch_wlan_a3_radio_fullmac_events(cb, &ctx), 0);
+
+    switch_a3_awdl_event ev = {};
+    ev.magic = SWITCH_A3_AWDL_EVENT_MAGIC;
+    ev.version = SWITCH_A3_AWDL_EVENT_VERSION;
+    ev.size = sizeof ev;
+    ev.type = SWITCH_A3_AWDL_EVT_PEER_UP;
+    EXPECT_TRUE(switch_wlan_a3_radio_frame(reinterpret_cast<const uint8_t *>(&ev), sizeof ev));
+    EXPECT_EQ(received, 1u);
+    EXPECT_EQ(seenType, SWITCH_A3_AWDL_EVT_PEER_UP);
+    ASSERT_EQ(switch_wlan_a3_radio_fullmac_events(nullptr, nullptr), 0);
 }
 
 TEST_F(SwitchA3Radio, DesiredSessionIsRestoredAutomaticallyAfterFirmwareRecovery)
@@ -1504,86 +1679,12 @@ TEST_F(SwitchA3Radio, DiagnosticClockSuffixRepeatsEveryThirtySecondsWithoutExtra
     }
     EXPECT_EQ(switch_firmware.diagnostic_calls, 11u);
     EXPECT_EQ(switch_a3_host::gDiagnostics.requests, 11u);
-    switch_wlan_a3_discovery_trial();
-    switch_wlan_a3_discovery_trial();
-    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-    switch_drain();
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 12u);
-    switch_wlan_a3_discovery_trial();
-    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-    switch_drain();
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 12u);
-    switch_test_now_ns += 30000000000ULL;
-    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-    switch_drain();
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 13u);
-    const char *blocked = nullptr;
-    EXPECT_FALSE(switch_wlan_a3_trial_applied(44, &blocked));
-    EXPECT_STREQ(blocked, "firmware home channel differs");
-    ASSERT_TRUE(switch_wlan_a3_trial_applied(6, &blocked));
-    EXPECT_EQ(blocked, nullptr);
-    switch_wlan_a3_trial_boundary(true, 6);
-    switch_wlan_a3_trial_boundary(true, 6);
-    switch_drain();
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 14u);
-    const auto startGeneration = switch_state().applied_generation;
-    ASSERT_EQ(switch_schedule(false, 2000000), 0);
-    switch_drain();
-    ASSERT_GT(switch_state().applied_generation, startGeneration);
-    ASSERT_TRUE(switch_wlan_a3_trial_applied(6));
-    switch_wlan_a3_trial_boundary(false, 6);
-    switch_wlan_a3_trial_boundary(false, 6);
-    ASSERT_EQ(switch_schedule(true), 0);
-    EXPECT_FALSE(switch_wlan_a3_trial_applied(6, &blocked));
-    EXPECT_STREQ(blocked, "firmware schedule commit pending");
-    switch_drain();
-    EXPECT_FALSE(switch_wlan_a3_trial_applied(6, &blocked));
-    EXPECT_STREQ(blocked, "firmware has an away or inactive slot");
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 15u);
-    unsigned matched = 0;
-    for (const auto &line : switch_test_log)
-        matched += line.find("snapshot matched") != std::string::npos;
-    EXPECT_EQ(matched, 2u);
     SwitchWLANA3Diagnostics budget = {};
     budget.requests = 1;
     budget.requested_ns = switch_test_now_ns;
     EXPECT_FALSE(switch_a3_diagnostic_due(budget, switch_test_now_ns - 1));
     EXPECT_FALSE(switch_a3_diagnostic_due(budget, switch_test_now_ns + 29999999999ULL));
     EXPECT_TRUE(switch_a3_diagnostic_due(budget, switch_test_now_ns + 30000000000ULL));
-}
-
-TEST_F(SwitchA3Radio, MeasuredEchoUsesOneExistingExchangeAndExpiresOnAddressChange)
-{
-    switch_ready();
-    switch_a3_host::gDiagnostics.requests = 1;
-    switch_a3_host::gDiagnostics.requested_ns = switch_test_now_ns;
-    const auto state = switch_state();
-    const auto initial = switch_firmware.controls.size();
-    switch_wlan_a3_echo_snapshot(state.generation + 1, state.clock.epoch, 9, 3);
-    switch_wlan_a3_echo_snapshot(state.generation, state.clock.epoch + 1, 9, 3);
-    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-    switch_drain();
-    ASSERT_EQ(switch_firmware.diagnostic_calls, 0u);
-
-    switch_wlan_a3_echo_snapshot(state.generation, state.clock.epoch, 0, 0);
-    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-    switch_drain();
-    EXPECT_EQ(switch_firmware.controls.size(), initial + 6);
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 1u);
-    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-    switch_drain();
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 1u);
-
-    switch_wlan_a3_echo_snapshot(state.generation, state.clock.epoch, 13, 5);
-    ASSERT_EQ(switch_refilter(), 0);
-    switch_drain();
-    ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-    switch_drain();
-    EXPECT_EQ(switch_firmware.diagnostic_calls, 1u);
-    unsigned matched = 0;
-    for (const auto &line : switch_test_log)
-        matched += line.find("A3 echo snapshot id 0 seq 0 matched") != std::string::npos;
-    EXPECT_EQ(matched, 1u);
 }
 
 TEST_F(SwitchA3Radio, DiagnosticStatusCountsDecodedOutcomes)
@@ -1732,96 +1833,344 @@ TEST_F(SwitchA3Radio, TerminalTransportResourceFailureRequestsRecovery)
     EXPECT_EQ(recovery, 1u);
 }
 
-TEST_F(SwitchA3Radio, DevelopmentQualificationIsBoundedAndDoesNotAdvertiseFeatures)
+TEST_F(SwitchA3Radio, FullmacDataCapsDisablesClockPollAndPreservesCreditsAfterStaleWindow)
 {
-    switch_ios::test::ExpectPassesInFreshProcess([] {
-        switch_firmware.features = 0;
-        switch_attach();
-        ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-        switch_drain();
-        switch_firmware.controls.clear();
-        const uint8_t mac[6] = {2, 3, 4, 5, 6, 7};
-        switch_wlan_a3_probe(mac, 1);
-        switch_drain();
-        ASSERT_EQ(switch_firmware.controls.size(), 6u);
-        for (const auto &request : switch_firmware.controls)
-            EXPECT_NE(request.operation, SWITCH_A3_START);
-        EXPECT_EQ(switch_firmware.deadline_reads, 0u);
-        EXPECT_FALSE(switch_state().ready);
-        swlan_awdl_caps caps = {};
-        ASSERT_TRUE(switch_wlan_a3_radio_caps(&caps));
-        EXPECT_FALSE(caps.can_monitor || caps.can_inject || caps.can_scheduled_hops || caps.can_stay_assoc);
-        switch_test_now_ns += 200000000;
-        switch_drain();
-        EXPECT_EQ(switch_firmware.deadline_reads, 1u);
-        switch_test_now_ns += 2000000000;
-        switch_drain();
-        EXPECT_EQ(switch_firmware.deadline_reads, 1u);
-        unsigned fired = 0;
-        for (const auto &line : switch_test_log)
-            fired += line.find("deadline fired 1") != std::string::npos;
-        EXPECT_EQ(fired, 1u);
-        std::vector<uint8_t> raw(sizeof(switch_a3_raw_rx) + 28);
-        switch_a3_raw_rx header = {};
-        header.magic = SWITCH_A3_RAW_RX_MAGIC;
-        header.version = SWITCH_A3_RAW_RX_VERSION;
-        header.header_bytes = sizeof header;
-        header.frame_bytes = 28;
-        header.flags = SWITCH_A3_RX_FCS_PRESENT;
-        header.session = switch_state().generation + 1;
-        header.clock_epoch = switch_state().clock.epoch;
-        header.config_generation = 1;
-        header.tsf = switch_state().clock.tsf_us;
-        memcpy(raw.data(), &header, sizeof header);
-        switch_wlan_a3_probe_rx(raw.data(), raw.size());
-        --header.session;
-        memcpy(raw.data(), &header, sizeof header);
-        for (unsigned i = 0; i < 8; ++i)
-            switch_wlan_a3_probe_rx(raw.data(), raw.size());
-        unsigned received = 0;
-        for (const auto &line : switch_test_log)
-            received += line.find("qualification: raw RX") != std::string::npos;
-        EXPECT_EQ(received, 4u);
-    });
+    switch_firmware.features =
+        SWITCH_A3_FEATURE_REQUIRED | SWITCH_A3_FEATURE_FULLMAC_AWDL | SWITCH_A3_FEATURE_FULLMAC_DATA;
+    switch_ready();
+    swlan_awdl_caps caps = {};
+    ASSERT_TRUE(switch_wlan_a3_radio_caps(&caps));
+    EXPECT_EQ(caps.has_fullmac_awdl, 1u);
+    EXPECT_EQ(caps.has_fullmac_data, 1u);
+    EXPECT_EQ(caps.has_tsf_clock, 0u);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+
+    switch_firmware.controls.clear();
+    switch_test_now_ns += 5000000000ULL;
+    EXPECT_TRUE(switch_state().ready);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+
+    ASSERT_EQ(switch_refilter(), 0);
+    switch_drain();
+    EXPECT_TRUE(switch_state().ready);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+    unsigned clocks = 0;
+    for (const auto &control : switch_firmware.controls)
+        clocks += control.operation == SWITCH_A3_GET_CLOCK;
+    EXPECT_EQ(clocks, 0u);
+
+    switch_firmware.controls.clear();
+    bool injectedStale = false;
+    switch_firmware.during_control = [&](const switch_a3_control &request) {
+        if (!injectedStale && request.operation == SWITCH_A3_CONFIGURE) {
+            injectedStale = true;
+            ++switch_firmware.epoch;
+            switch_firmware.failure = SWITCH_A3_CLOCK_STALE;
+        } else if (request.operation == SWITCH_A3_GET_CLOCK) {
+            switch_firmware.failure = 0;
+        }
+    };
+    ASSERT_EQ(switch_filter(), 0);
+    switch_drain();
+    EXPECT_TRUE(injectedStale);
+    EXPECT_TRUE(switch_state().ready);
+    EXPECT_EQ(switch_state().clock.epoch, 2u);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+    clocks = 0;
+    for (const auto &control : switch_firmware.controls)
+        clocks += control.operation == SWITCH_A3_GET_CLOCK;
+    EXPECT_EQ(clocks, 3u);
+    switch_firmware.during_control = {};
 }
 
-TEST_F(SwitchA3Radio, DevelopmentQualificationStopsAfterReceiveFailure)
+TEST_F(SwitchA3Radio, DirectEthTxFillsOnceWithoutTimerOrRateMutationAndHandlesErrors)
 {
-    switch_ios::test::ExpectPassesInFreshProcess([] {
-        switch_attach();
-        ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-        switch_drain();
-        switch_firmware.controls.clear();
-        switch_firmware.receive_failure = -2;
-        const uint8_t mac[6] = {2, 3, 4, 5, 6, 7};
-        switch_wlan_a3_probe(mac, 1);
-        switch_drain();
-        ASSERT_EQ(switch_firmware.controls.size(), 4u);
-        EXPECT_EQ(switch_firmware.controls.back().operation, SWITCH_A3_STOP);
-        switch_test_now_ns += 1000000000;
-        switch_drain();
-        EXPECT_EQ(switch_firmware.deadline_reads, 0u);
-    });
+    switch_firmware.features =
+        SWITCH_A3_FEATURE_REQUIRED | SWITCH_A3_FEATURE_FULLMAC_AWDL | SWITCH_A3_FEATURE_FULLMAC_DATA;
+    switch_ready();
+    switch_firmware.events.clear();
+    switch_firmware.dma.clear();
+    const uint8_t initialRate = switch_a3_host::gDataRateIndex;
+    EXPECT_FALSE(switch_tx_expiry_pending());
+
+    std::vector<uint8_t> eth(128, 0);
+    eth[0] = 0x3a;
+    eth[1] = 0xd6;
+    eth[12] = 0x86;
+    eth[13] = 0xdd;
+    for (size_t i = 14; i < eth.size(); ++i)
+        eth[i] = static_cast<uint8_t>(i * 3 + 1);
+
+    struct CopyCtx {
+        const std::vector<uint8_t> *buf;
+        unsigned calls = 0;
+        bool fail = false;
+    } copyCtx{&eth};
+
+    const auto copyFn = [](void *raw, uint8_t *dst, size_t len) -> size_t {
+        auto *c = static_cast<CopyCtx *>(raw);
+        ++c->calls;
+        if (c->fail || len != c->buf->size())
+            return 0;
+        memcpy(dst, c->buf->data(), len);
+        return len;
+    };
+
+    ASSERT_EQ(switch_wlan_a3_radio_tx_eth(copyFn, &copyCtx, eth.size()), 0);
+    EXPECT_EQ(copyCtx.calls, 1u);
+    EXPECT_FALSE(switch_tx_expiry_pending());
+    EXPECT_EQ(switch_state().tx_credits, 15u);
+    ASSERT_EQ(switch_firmware.dma.size(), 1u);
+
+    switch_a3_tx_header tx = {};
+    ASSERT_TRUE(switch_a3_tx_decode(switch_firmware.dma[0].data(), switch_firmware.dma[0].size(),
+                                    switch_state().generation, switch_state().clock.epoch, &tx));
+    EXPECT_EQ(tx.flags,
+              static_cast<uint32_t>(SWITCH_A3_TX_ETHERNET | SWITCH_A3_TX_RELATIVE_TTL | SWITCH_A3_TX_ON_CHANNEL_ONLY));
+    EXPECT_EQ(tx.clock_epoch, 0u);
+    EXPECT_EQ(tx.schedule_generation, 0u);
+    EXPECT_EQ(tx.earliest_tsf, 0u);
+    EXPECT_EQ(tx.expiry_tsf, 1000000u);
+    EXPECT_EQ(tx.rate, 0u);
+    EXPECT_EQ(tx.chanspec, 0u);
+    EXPECT_EQ(tx.frame_bytes, eth.size());
+    EXPECT_EQ(memcmp(switch_firmware.dma[0].data() + 14 + sizeof tx, eth.data(), eth.size()), 0);
+
+    switch_complete(switch_firmware.dma[0], SWITCH_A3_TX_ACK_VALID, SWITCH_A3_TX_SENT);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+    EXPECT_EQ(switch_a3_host::gDataRateIndex, initialRate);
+    EXPECT_EQ(switch_a3_host::gDataMissStreak, 0u);
+    EXPECT_TRUE(switch_firmware.events.empty());
+
+    // Pre-validate firmware failures echo the active (epoch, schedule) identity rather than (0, 0).
+    ASSERT_EQ(switch_wlan_a3_radio_tx_eth(copyFn, &copyCtx, eth.size()), 0);
+    EXPECT_EQ(switch_state().tx_credits, 15u);
+    switch_a3_tx_header tx2 = {};
+    memcpy(&tx2, switch_firmware.dma.back().data() + 14, sizeof tx2);
+    switch_a3_tx_status earlyFail = {};
+    earlyFail.magic = SWITCH_A3_TX_STATUS_MAGIC;
+    earlyFail.version = SWITCH_A3_WIRE_VERSION;
+    earlyFail.header_bytes = earlyFail.total_bytes = sizeof earlyFail;
+    earlyFail.session = tx2.session;
+    earlyFail.clock_epoch = switch_firmware.epoch;
+    earlyFail.schedule_generation = switch_firmware.applied;
+    earlyFail.request_id = tx2.request_id;
+    earlyFail.status = SWITCH_A3_TX_FAILED;
+    EXPECT_TRUE(switch_wlan_a3_radio_frame(reinterpret_cast<const uint8_t *>(&earlyFail), sizeof earlyFail));
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+    EXPECT_TRUE(switch_firmware.events.empty());
+
+    copyCtx.fail = true;
+    EXPECT_EQ(switch_wlan_a3_radio_tx_eth(copyFn, &copyCtx, eth.size()), -EIO);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+    copyCtx.fail = false;
+
+    const unsigned callsBefore = copyCtx.calls;
+    switch_firmware.dma_refusals = 1;
+    EXPECT_EQ(switch_wlan_a3_radio_tx_eth(copyFn, &copyCtx, eth.size()), -ENOBUFS);
+    EXPECT_EQ(copyCtx.calls, callsBefore);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+
+    switch_firmware.dma_direct_fail_after_fill = 1;
+    EXPECT_EQ(switch_wlan_a3_radio_tx_eth(copyFn, &copyCtx, eth.size()), -ENOBUFS);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+
+    ASSERT_EQ(switch_wlan_a3_radio_tx_eth(copyFn, &copyCtx, eth.size()), 0);
+    ASSERT_EQ(switch_wlan_a3_radio_close(), 0);
+    switch_drain();
+    for (const auto &event : switch_firmware.events)
+        EXPECT_NE(event.type, SWLAN_AWDL_TXDONE);
 }
 
-TEST_F(SwitchA3Radio, DevelopmentQualificationRejectsStaleDeadlineSnapshot)
+TEST_F(SwitchA3Radio, EthRxLoanDeliversZeroCopyAndFallsBackToCopyCallback)
 {
-    switch_ios::test::ExpectPassesInFreshProcess([] {
-        switch_attach();
-        ASSERT_EQ(switch_wlan_a3_radio_clock(), 0);
-        switch_drain();
-        const uint8_t mac[6] = {2, 3, 4, 5, 6, 7};
-        switch_wlan_a3_probe(mac, 1);
-        switch_drain();
-        switch_firmware.bad_snapshot = true;
-        switch_test_now_ns += 200000000;
-        switch_drain();
-        unsigned rejected = 0;
-        for (const auto &line : switch_test_log)
-            rejected += line.find("deadline snapshot rejected") != std::string::npos;
-        EXPECT_EQ(rejected, 1u);
-    });
+    switch_firmware.features =
+        SWITCH_A3_FEATURE_REQUIRED | SWITCH_A3_FEATURE_FULLMAC_AWDL | SWITCH_A3_FEATURE_FULLMAC_DATA;
+    switch_ready();
+
+    struct EthRxState {
+        unsigned loanCalls = 0, copyCalls = 0;
+        bool acceptLoan = true;
+        uint8_t *loanBase = nullptr;
+        uint32_t loanOffset = 0, loanId = 0;
+        size_t loanLen = 0;
+        std::vector<uint8_t> copied;
+    } state;
+
+    const auto copyCb = [](void *raw, const uint8_t *eth, size_t len) {
+        EXPECT_EQ(switch_test_adapter_locks, 0u);
+        auto *s = static_cast<EthRxState *>(raw);
+        ++s->copyCalls;
+        s->copied.assign(eth, eth + len);
+    };
+    const auto loanCb = [](void *raw, uint8_t *base, uint32_t offset, size_t len, size_t, uint32_t id,
+                           swlan_rx_release_fn, void *) -> bool {
+        EXPECT_EQ(switch_test_adapter_locks, 0u);
+        auto *s = static_cast<EthRxState *>(raw);
+        ++s->loanCalls;
+        if (!s->acceptLoan)
+            return false;
+        s->loanBase = base;
+        s->loanOffset = offset;
+        s->loanLen = len;
+        s->loanId = id;
+        return true;
+    };
+    const auto releaseCb = [](void *, uint32_t) {};
+
+    ASSERT_EQ(switch_wlan_a3_radio_eth_rx(copyCb, loanCb, &state), 0);
+
+    std::vector<uint8_t> dmaBuf(2048, 0);
+    constexpr uint32_t kOff = 16;
+    std::vector<uint8_t> eth(64, 0x42);
+    switch_a3_raw_rx rx = {};
+    rx.magic = SWITCH_A3_RAW_RX_MAGIC;
+    rx.version = SWITCH_A3_RAW_RX_VERSION;
+    rx.header_bytes = sizeof rx;
+    rx.frame_bytes = static_cast<uint16_t>(eth.size());
+    rx.flags = SWITCH_A3_RX_ETHERNET;
+    rx.session = switch_state().generation;
+    rx.clock_epoch = switch_state().clock.epoch;
+    rx.config_generation = switch_firmware.applied;
+    rx.tsf = switch_state().clock.tsf_us + 100;
+    memcpy(dmaBuf.data() + kOff, &rx, sizeof rx);
+    memcpy(dmaBuf.data() + kOff + sizeof rx, eth.data(), eth.size());
+
+    EXPECT_TRUE(switch_wlan_a3_radio_rx_eth_loan(dmaBuf.data(), kOff, sizeof rx + eth.size(), dmaBuf.size(), 9,
+                                                 releaseCb, nullptr));
+    EXPECT_EQ(state.loanCalls, 1u);
+    EXPECT_EQ(state.copyCalls, 0u);
+    EXPECT_EQ(state.loanBase, dmaBuf.data());
+    EXPECT_EQ(state.loanOffset, kOff + sizeof rx);
+    EXPECT_EQ(state.loanLen, eth.size());
+    EXPECT_EQ(state.loanId, 9u);
+
+    rx.flags = SWITCH_A3_RX_FCS_PRESENT;
+    memcpy(dmaBuf.data() + kOff, &rx, sizeof rx);
+    EXPECT_FALSE(switch_wlan_a3_radio_rx_eth_loan(dmaBuf.data(), kOff, sizeof rx + eth.size(), dmaBuf.size(), 10,
+                                                  releaseCb, nullptr));
+    EXPECT_EQ(state.loanCalls, 1u);
+
+    rx.flags = SWITCH_A3_RX_ETHERNET;
+    memcpy(dmaBuf.data() + kOff, &rx, sizeof rx);
+    state.acceptLoan = false;
+    EXPECT_FALSE(switch_wlan_a3_radio_rx_eth_loan(dmaBuf.data(), kOff, sizeof rx + eth.size(), dmaBuf.size(), 11,
+                                                  releaseCb, nullptr));
+    EXPECT_EQ(state.loanCalls, 2u);
+    EXPECT_TRUE(switch_wlan_a3_radio_frame(dmaBuf.data() + kOff, sizeof rx + eth.size()));
+    EXPECT_EQ(state.copyCalls, 1u);
+    EXPECT_EQ(state.copied, eth);
+    ASSERT_EQ(switch_wlan_a3_radio_eth_rx(nullptr, nullptr, nullptr), 0);
 }
+
+TEST_F(SwitchA3Radio, BatchEthTxStopsAtCreditsWithoutOverDequeueAndWakesOnReady)
+{
+    switch_firmware.features =
+        SWITCH_A3_FEATURE_REQUIRED | SWITCH_A3_FEATURE_FULLMAC_AWDL | SWITCH_A3_FEATURE_FULLMAC_DATA;
+    switch_ready();
+    switch_firmware.events.clear();
+    switch_firmware.dma.clear();
+    switch_firmware.dma_batch_calls = 0;
+
+    unsigned wakeCalls = 0;
+    const auto wakeCb = [](void *raw) {
+        EXPECT_EQ(switch_test_adapter_locks, 0u);
+        ++*static_cast<unsigned *>(raw);
+    };
+    ASSERT_EQ(switch_wlan_a3_radio_tx_ready(wakeCb, &wakeCalls), 0);
+
+    struct QueueCtx {
+        std::vector<std::vector<uint8_t>> frames;
+        size_t head = 0;
+        unsigned calls = 0;
+    } q;
+
+    for (unsigned i = 0; i < 24; ++i) {
+        std::vector<uint8_t> eth(96, 0);
+        eth[0] = 0x3a;
+        eth[1] = 0xd6;
+        eth[12] = 0x86;
+        eth[13] = 0xdd;
+        eth[14] = static_cast<uint8_t>(i);
+        q.frames.push_back(std::move(eth));
+    }
+    const auto nextFn = [](void *raw, uint8_t *dst, size_t room) -> size_t {
+        auto *c = static_cast<QueueCtx *>(raw);
+        ++c->calls;
+        if (c->head >= c->frames.size())
+            return 0;
+        const auto &frame = c->frames[c->head];
+        if (frame.size() > room)
+            return 0;
+        ++c->head;
+        memcpy(dst, frame.data(), frame.size());
+        return frame.size();
+    };
+
+    EXPECT_EQ(switch_wlan_a3_radio_tx_eth_batch(nextFn, &q, 32), 16u);
+    EXPECT_EQ(switch_firmware.dma_batch_calls, 1u);
+    EXPECT_EQ(q.calls, 16u);
+    EXPECT_EQ(q.head, 16u);
+    EXPECT_EQ(switch_state().tx_credits, 0u);
+    EXPECT_FALSE(switch_tx_expiry_pending());
+    ASSERT_EQ(switch_firmware.dma.size(), 16u);
+    EXPECT_EQ(wakeCalls, 0u);
+
+    switch_complete(switch_firmware.dma[0], SWITCH_A3_TX_ACK_VALID, SWITCH_A3_TX_SENT);
+    EXPECT_EQ(switch_state().tx_credits, 1u);
+    EXPECT_EQ(wakeCalls, 1u);
+
+    switch_complete(switch_firmware.dma[1], SWITCH_A3_TX_ACK_VALID, SWITCH_A3_TX_SENT);
+    EXPECT_EQ(switch_state().tx_credits, 2u);
+    EXPECT_EQ(wakeCalls, 1u);
+
+    for (unsigned i = 2; i < 16; ++i)
+        switch_complete(switch_firmware.dma[i], SWITCH_A3_TX_ACK_VALID, SWITCH_A3_TX_SENT);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+    EXPECT_EQ(wakeCalls, 1u);
+
+    switch_firmware.dma.clear();
+    switch_firmware.dma_batch_calls = 0;
+    q.calls = 0;
+    EXPECT_EQ(switch_wlan_a3_radio_tx_eth_batch(nextFn, &q, 32), 8u);
+    EXPECT_EQ(switch_firmware.dma_batch_calls, 1u);
+    EXPECT_EQ(q.calls, 9u);
+    EXPECT_EQ(q.head, 24u);
+    EXPECT_EQ(switch_state().tx_credits, 8u);
+    ASSERT_EQ(switch_firmware.dma.size(), 8u);
+    for (unsigned i = 0; i < 8; ++i)
+        EXPECT_EQ(switch_firmware.dma[i][14 + sizeof(switch_a3_tx_header) + 14], static_cast<uint8_t>(16 + i));
+
+    for (unsigned i = 0; i < 8; ++i)
+        switch_complete(switch_firmware.dma[i], SWITCH_A3_TX_ACK_VALID, SWITCH_A3_TX_SENT);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
+    EXPECT_EQ(wakeCalls, 1u);
+
+    switch_firmware.dma.clear();
+    q.head = 0;
+    q.calls = 0;
+    switch_firmware.dma_batch_limit = 3;
+    EXPECT_EQ(switch_wlan_a3_radio_tx_eth_batch(nextFn, &q, 32), 3u);
+    switch_firmware.dma_batch_limit = 0;
+    EXPECT_EQ(q.calls, 3u);
+    EXPECT_EQ(q.head, 3u);
+    EXPECT_EQ(switch_state().tx_credits, 13u);
+
+    switch_wlan_a3_radio_tx_wake();
+    EXPECT_EQ(wakeCalls, 2u);
+
+    switch_firmware.dma_direct_fail_after_fill = 1;
+    q.calls = 0;
+    const unsigned radioRunsBefore = switch_firmware.radio_run_calls;
+    EXPECT_EQ(switch_wlan_a3_radio_tx_eth_batch(nextFn, &q, 32), 0u);
+    EXPECT_EQ(switch_firmware.radio_run_calls, radioRunsBefore + 1u);
+    EXPECT_EQ(switch_firmware.radio_lock_depth, 0u);
+    EXPECT_EQ(q.calls, 1u);
+    EXPECT_EQ(switch_state().tx_credits, 13u);
+
+    ASSERT_EQ(switch_wlan_a3_radio_tx_ready(nullptr, nullptr), 0);
+}
+
 #include "switch_wlan_a3_schedule_cases.h"
 #include "switch_wlan_a3_clock_cases.h"
 }
@@ -1869,8 +2218,7 @@ int switch_wlan_a3_control(const void *data, size_t length, void *out, size_t ca
     } else if (request.operation == SWITCH_A3_CONFIGURE || request.operation == SWITCH_A3_INSTALL_SCHEDULE) {
         switch_firmware.applied = request.config_generation;
         switch_firmware.state_generation = request.config_generation;
-        switch_firmware.bound_generation = switch_firmware.state == SWITCH_A3_RUNNING
-                                               ? request.config_generation : 0;
+        switch_firmware.bound_generation = switch_firmware.state == SWITCH_A3_RUNNING ? request.config_generation : 0;
         switch_firmware.fault = 0;
         if (request.operation == SWITCH_A3_INSTALL_SCHEDULE) {
             switch_a3_schedule schedule = {};
@@ -1943,8 +2291,8 @@ int switch_wlan_a3_control(const void *data, size_t length, void *out, size_t ca
         snapshot.state_revision = reply.state_revision;
         if (switch_firmware.diagnostic_modify)
             switch_firmware.diagnostic_modify(snapshot);
-        const size_t bytes = switch_firmware.diagnostic_bytes < sizeof snapshot
-                                 ? switch_firmware.diagnostic_bytes : sizeof snapshot;
+        const size_t bytes =
+            switch_firmware.diagnostic_bytes < sizeof snapshot ? switch_firmware.diagnostic_bytes : sizeof snapshot;
         memcpy(static_cast<uint8_t *>(out) + sizeof reply, &snapshot, bytes);
         *returned += bytes;
     }
@@ -1974,6 +2322,65 @@ int switch_wlan_a3_dma_tx(const uint8_t *packet, size_t length)
     return 0;
 }
 
+extern "C" void swlan_radio_run(swlan_radio_work_fn fn, void *ctx)
+{
+    ++switch_firmware.radio_run_calls;
+    ++switch_firmware.radio_lock_depth;
+    if (fn)
+        fn(ctx);
+    --switch_firmware.radio_lock_depth;
+}
+
+unsigned switch_wlan_a3_dma_tx_direct_batch(size_t (*fill)(void *ctx, uint8_t *dst, size_t room), void *ctx,
+                                            unsigned max, int *lastError)
+{
+    EXPECT_FALSE(switch_test_core_lock);
+    EXPECT_EQ(switch_test_adapter_locks, 0u);
+    EXPECT_GT(switch_firmware.radio_lock_depth, 0u);
+    ++switch_firmware.dma_batch_calls;
+    if (switch_firmware.during_dma)
+        switch_firmware.during_dma();
+    if (switch_firmware.dma_refusals) {
+        --switch_firmware.dma_refusals;
+        if (lastError)
+            *lastError = -ENOBUFS;
+        return 0;
+    }
+    unsigned sent = 0;
+    int err = 0;
+    while (sent < max) {
+        if (switch_firmware.dma_batch_limit && sent >= switch_firmware.dma_batch_limit) {
+            err = -ENOBUFS;
+            break;
+        }
+        std::vector<uint8_t> buf(2048, 0);
+        const size_t n = fill(ctx, buf.data(), buf.size());
+        if (!n) {
+            if (!sent)
+                err = -EAGAIN;
+            break;
+        }
+        if (switch_firmware.dma_direct_fail_after_fill) {
+            --switch_firmware.dma_direct_fail_after_fill;
+            err = -ENOBUFS;
+            break;
+        }
+        buf.resize(n);
+        switch_firmware.dma.push_back(std::move(buf));
+        ++sent;
+    }
+    if (lastError)
+        *lastError = err;
+    return sent;
+}
+
+int switch_wlan_a3_dma_tx_direct(size_t (*fill)(void *ctx, uint8_t *dst, size_t room), void *ctx)
+{
+    int err = 0;
+    const unsigned sent = switch_wlan_a3_dma_tx_direct_batch(fill, ctx, 1, &err);
+    return sent ? 0 : (err ? err : -EAGAIN);
+}
+
 int switch_wlan_a3_transport_idle(void)
 {
     EXPECT_FALSE(switch_test_core_lock);
@@ -1989,35 +2396,54 @@ void switch_wlan_a3_notify(const swlan_awdl_event *event)
     switch_firmware.events.push_back(*event);
 }
 
-int switch_wlan_a3_tx_probe_claim(uint32_t, uint32_t)
+namespace {
+thread_call_t gTestWorkCall;
+thread_call_t gTestTimerCall;
+
+void testWorkThunk(void *, void *)
 {
-    ADD_FAILURE() << "TX qualification was not prepared";
-    return -ENXIO;
+    switch_wlan_a3_radio_work();
 }
 
-int switch_wlan_a3_tx_probe_transmit(const uint8_t *, size_t)
+void testTimerThunk(void *, void *)
 {
-    ADD_FAILURE() << "TX qualification was not prepared";
-    return -ENXIO;
+    switch_wlan_a3_radio_expire_tx();
+}
+}  // namespace
+
+void switch_wlan_a3_schedule_work(void)
+{
+    if (!gTestWorkCall)
+        gTestWorkCall = thread_call_allocate(testWorkThunk, nullptr);
+    thread_call_enter(gTestWorkCall);
 }
 
-int switch_wlan_a3_tx_probe_cleanup(uint32_t, uint32_t, unsigned, switch_wlan_a3_probe_ownership *)
+void switch_wlan_a3_arm_timer(uint64_t deadline_ns)
 {
-    ADD_FAILURE() << "TX qualification was not prepared";
-    return -ENXIO;
+    if (!gTestTimerCall)
+        gTestTimerCall = thread_call_allocate(testTimerThunk, nullptr);
+    thread_call_enter_delayed(gTestTimerCall, deadline_ns);
 }
 
-int swlan_awdl_var(int, uint8_t, const char *name, const void *, size_t, void *out, size_t capacity, size_t *returned)
+void switch_wlan_a3_cancel_timer(void)
 {
-    EXPECT_STREQ(name, SWITCH_A3_DEADLINE_IOVAR);
-    EXPECT_FALSE(switch_test_core_lock);
-    EXPECT_EQ(switch_test_adapter_locks, 0u);
-    EXPECT_GE(capacity, sizeof(switch_a3_deadline_snapshot));
-    auto snapshot = switch_firmware.snapshot;
-    if (switch_firmware.bad_snapshot)
-        ++snapshot.session_generation;
-    memcpy(out, &snapshot, sizeof snapshot);
-    *returned = sizeof snapshot;
-    ++switch_firmware.deadline_reads;
-    return 0;
+    if (gTestTimerCall)
+        thread_call_cancel(gTestTimerCall);
+}
+
+bool switch_tx_expiry_pending()
+{
+    return gTestTimerCall && gTestTimerCall->pending;
+}
+
+void switch_wlan_a3_control_async(const void *request, size_t length, size_t reply_capacity,
+                                  switch_a3_control_done_fn done, void *ctx)
+{
+    std::vector<uint8_t> reply(reply_capacity, 0);
+    size_t returned = 0;
+    const uint64_t before = switch_test_now_ns;
+    const int error = switch_wlan_a3_control(request, length, reply.data(), reply.size(), &returned);
+    const uint64_t after = switch_test_now_ns;
+    if (done)
+        done(error, reply.data(), returned, before, after, ctx);
 }

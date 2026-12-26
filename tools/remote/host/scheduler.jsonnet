@@ -22,7 +22,7 @@ local storage = { grpc: { client: { address: '127.0.0.1:8980' } } };
   // Reads each Action message for its platform and timeout.
   contentAddressableStorage: {
     chunkStorage: storage,
-    chunkMappingStorage: { chunkMappingValidating: { backend: storage } },
+    chunkMappingStorage: storage,
     cdcParameterCache: { cacheSize: 1000, cacheDuration: '60s', cacheReplacementPolicy: 'LEAST_RECENTLY_USED' },
   },
   executeAuthorizer: allow,
@@ -36,7 +36,6 @@ local storage = { grpc: { client: { address: '127.0.0.1:8980' } } };
       initialSizeClassAnalyzer: { defaultExecutionTimeout: '3600s', maximumExecutionTimeout: '7200s' },
     },
   },
-  // With no worker of a platform left, Execute fails soon and Bazel builds those actions locally
-  // (--remote_local_fallback) instead of waiting for one.
+  // Fail Execute promptly when no worker matches the action's platform instead of waiting indefinitely.
   platformQueueWithNoWorkersTimeout: '120s',
 }

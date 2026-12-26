@@ -1,5 +1,6 @@
 # The SD installer's and deploy's Python: partition table, APFS, card guards, the install itself.
 # Entry points are in //install and //deploy; this package holds the code and its unit tests.
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
@@ -22,69 +23,271 @@ py_library(
 )
 
 py_library(
-    name = "lib",
+    name = "host_lib",
     srcs = [
-        "apfs.py",
-        "apfs_tree.py",
-        "bootstrap.py",
-        "bootstrap_migration.py",
-        "card.py",
-        "compose.py",
-        "cryptex.py",
-        "cryptex_record.py",
-        "delta.py",
-        "direct.py",
-        "direct_stream.py",
-        "disks.py",
-        "extents.py",
-        "fill.py",
-        "folder.py",
-        "gpt.py",
         "host.py",
-        "keys.py",
-        "manifest.py",
-        "owners.py",
-        "pack.py",
-        "populate.py",
-        "pretranslate.py",
         "progress.py",
         "renamed.py",
-        "room.py",
-        "space.py",
-        "stages.py",
-        "staged_apps.py",
+    ],
+    imports = ["../.."],
+    deps = ["//tools/common:sudo"],
+)
+
+py_library(
+    name = "disks_lib",
+    srcs = [
+        "disks.py",
+        "events.py",
+        "gpt.py",
         "target.py",
-        "to_card.py",
-        "translated_tree.py",
     ],
     imports = ["../.."],
     deps = [
+        ":host_lib",
+        "//tools/common:files",
+    ],
+)
+
+cc_binary(
+    name = "libapfs_fletcher.dylib",
+    srcs = ["apfs_fletcher.c"],
+    copts = [
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    linkshared = True,
+)
+
+py_library(
+    name = "apfs_lib",
+    srcs = [
+        "apfs.py",
+        "apfs_tree.py",
+        "extents.py",
+        "manifest.py",
+        "owners.py",
+        "room.py",
+    ],
+    data = [":libapfs_fletcher.dylib"],
+    imports = ["../.."],
+    deps = [
+        ":disks_lib",
+        ":host_lib",
+        "//tools/common:files",
+    ],
+)
+
+py_library(
+    name = "delta_lib",
+    srcs = ["delta.py"],
+    imports = ["../.."],
+    deps = [
+        ":host_lib",
+        "//tools/common:hashing",
+    ],
+)
+
+py_library(
+    name = "bootstrap_lib",
+    srcs = [
+        "bootstrap.py",
+        "bootstrap_migration.py",
+    ],
+    imports = ["../.."],
+    deps = [
+        ":apfs_lib",
+        ":host_lib",
+        "//tools/common:hashing",
+    ],
+)
+
+py_library(
+    name = "pretranslate_lib",
+    srcs = ["pretranslate.py"],
+    imports = ["../.."],
+    deps = [
+        ":apfs_lib",
+        ":delta_lib",
+        ":host_lib",
         ":overlay_index",
         "//tools/common:files",
         "//tools/common:hashing",
-        "//tools/common:paths",
+    ],
+)
+
+py_library(
+    name = "cryptex_lib",
+    srcs = [
+        "compose.py",
+        "cryptex.py",
+        "cryptex_record.py",
+        "space.py",
+    ],
+    imports = ["../.."],
+    deps = [
+        ":apfs_lib",
+        ":bootstrap_lib",
+        ":delta_lib",
+        ":disks_lib",
+        ":host_lib",
+        "//tools/common:files",
+        "//tools/common:hashing",
+    ],
+)
+
+py_library(
+    name = "card_lib",
+    srcs = [
+        "card.py",
+        "folder.py",
+        "staged_apps.py",
+    ],
+    imports = ["../.."],
+    deps = [
+        ":apfs_lib",
+        ":disks_lib",
+        ":host_lib",
+        "//tools/common:files",
+        "//tools/common:hashing",
         "//tools/common:seed_manifest",
+    ],
+)
+
+py_library(
+    name = "direct_lib",
+    srcs = [
+        "direct.py",
+        "direct_stream.py",
+        "to_card.py",
+    ],
+    imports = ["../.."],
+    deps = [
+        ":apfs_lib",
+        ":card_lib",
+        ":cryptex_lib",
+        ":disks_lib",
+        ":host_lib",
+        "//tools/common:files",
+        "//tools/common:paths",
         "//tools/common:sudo",
+    ],
+)
+
+py_library(
+    name = "translated_tree_lib",
+    srcs = ["translated_tree.py"],
+    imports = ["../.."],
+    deps = [
+        ":card_lib",
+        ":host_lib",
+        ":pretranslate_lib",
+        "//tools/common:files",
+        "//tools/common:hashing",
         "//tools/trustcache",
+    ],
+)
+
+py_library(
+    name = "stages_lib",
+    srcs = [
+        "fill.py",
+        "keys.py",
+        "linearize.py",
+        "linearize_fs.py",
+        "pack.py",
+        "populate.py",
+        "stages.py",
+    ],
+    imports = ["../.."],
+    deps = [
+        ":apfs_lib",
+        ":bootstrap_lib",
+        ":card_lib",
+        ":cryptex_lib",
+        ":delta_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":overlay_index",
+        ":pretranslate_lib",
+        "//tools/common:files",
+        "//tools/common:hashing",
+    ],
+)
+
+py_library(
+    name = "lib",
+    imports = ["../.."],
+    deps = [
+        ":apfs_lib",
+        ":bootstrap_lib",
+        ":card_lib",
+        ":cryptex_lib",
+        ":delta_lib",
+        ":direct_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":overlay_index",
+        ":pretranslate_lib",
+        ":stages_lib",
+        ":translated_tree_lib",
+    ],
+)
+
+py_binary(
+    name = "linearize",
+    srcs = ["linearize.py"],
+    deps = [
+        ":overlay_index",
+        ":pretranslate_lib",
+        ":stages_lib",
     ],
 )
 
 py_binary(
     name = "manifest_vectors",
     srcs = ["manifest_vectors.py"],
-    deps = [":lib"],
+    deps = [":apfs_lib"],
 )
 
 py_library(
     name = "image_lib",
-    srcs = [
-        "image.py",
-        "pack_action.py",
-        "stage_image.py",
-    ],
+    srcs = ["image.py"],
     imports = ["../.."],
     deps = [
-        ":lib",
+        ":apfs_lib",
+        ":card_lib",
+        ":cryptex_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":stages_lib",
+        "//tools/common:paths",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+py_library(
+    name = "pack_action_lib",
+    srcs = ["pack_action.py"],
+    imports = ["../.."],
+    deps = [
+        ":disks_lib",
+        ":host_lib",
+        ":image_lib",
+    ],
+)
+
+py_library(
+    name = "stage_image_lib",
+    srcs = ["stage_image.py"],
+    imports = ["../.."],
+    deps = [
+        ":card_lib",
+        ":host_lib",
+        "//tools/common:files",
+        "//tools/common:paths",
         "@rules_python//python/runfiles",
     ],
 )
@@ -98,20 +301,13 @@ py_binary(
 py_binary(
     name = "pack_action",
     srcs = ["pack_action.py"],
-    deps = [":image_lib"],
+    deps = [":pack_action_lib"],
 )
 
 py_binary(
     name = "stage_image",
     srcs = ["stage_image.py"],
-    deps = [":image_lib"],
-)
-
-py_test(
-    name = "cryptex_record_test",
-    size = "small",
-    srcs = ["cryptex_record_test.py"],
-    deps = [":lib"],
+    deps = [":stage_image_lib"],
 )
 
 # Bazel runs it for iOS 27's deltas and translated cryptexes (install/translated.bzl).
@@ -124,20 +320,103 @@ py_test(
         "//ipsw:pretranslated/24B119/os.updates.json",
         "//translate/arm64e/pretranslate:edits_24B119.json",
     ],
-    deps = [":lib"],
+    deps = [
+        ":card_lib",
+        ":pretranslate_lib",
+        ":translated_tree_lib",
+        "//tools/trustcache",
+    ],
+)
+
+py_library(
+    name = "translate_log_lib",
+    srcs = ["translate_log.py"],
+    imports = ["../.."],
+    deps = [":host_lib"],
+)
+
+py_library(
+    name = "translate_extract_lib",
+    srcs = ["translate_extract.py"],
+    imports = ["../.."],
+    deps = [
+        ":disks_lib",
+        ":host_lib",
+        ":translate_log_lib",
+        "//translate/arm64e/pretranslate:extract_lib",
+    ],
+)
+
+py_library(
+    name = "translate_updates_lib",
+    srcs = ["translate_updates.py"],
+    imports = ["../.."],
+    deps = [
+        ":host_lib",
+        ":pretranslate_lib",
+        ":translate_log_lib",
+    ],
+)
+
+py_library(
+    name = "translate_cryptex_lib",
+    srcs = ["translate_cryptex.py"],
+    imports = ["../.."],
+    deps = [
+        ":cryptex_lib",
+        ":delta_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":translate_log_lib",
+        "//tools/common:hashing",
+    ],
+)
+
+py_binary(
+    name = "translate_extract",
+    srcs = ["translate_extract.py"],
+    deps = [":translate_extract_lib"],
+)
+
+py_binary(
+    name = "translate_updates",
+    srcs = ["translate_updates.py"],
+    deps = [":translate_updates_lib"],
+)
+
+py_binary(
+    name = "translate_cryptex",
+    srcs = ["translate_cryptex.py"],
+    deps = [":translate_cryptex_lib"],
 )
 
 py_binary(
     name = "translate",
     srcs = ["translate.py"],
-    deps = [":lib"],
+    deps = [
+        ":disks_lib",
+        ":host_lib",
+        ":translate_cryptex_lib",
+        ":translate_extract_lib",
+        ":translate_log_lib",
+        ":translate_updates_lib",
+    ],
 )
 
 py_binary(
     name = "sd",
     srcs = ["sd.py"],
     deps = [
-        ":lib",
+        ":apfs_lib",
+        ":bootstrap_lib",
+        ":card_lib",
+        ":cryptex_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":stages_lib",
+        ":translated_tree_lib",
+        "//tools/common:paths",
+        "//tools/common:sudo",
         "@rules_python//python/runfiles",
     ],
 )
@@ -156,8 +435,9 @@ py_binary(
 py_library(
     name = "artifacts_lib",
     srcs = ["artifacts.py"],
+    imports = ["../.."],
     deps = [
-        ":lib",
+        ":bootstrap_lib",
         "//tools/common:hashing",
     ],
 )
@@ -186,7 +466,8 @@ py_binary(
     srcs = ["testcard.py"],
     data = ["//install:testdata/switch-card-1tb.json"],
     deps = [
-        ":lib",
+        ":disks_lib",
+        ":host_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -196,7 +477,7 @@ py_test(
     srcs = ["gpt_test.py"],
     data = ["//install:testdata/switch-card-1tb.json"],
     deps = [
-        ":lib",
+        ":disks_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -205,7 +486,7 @@ py_test(
     name = "apfs_test",
     srcs = ["apfs_test.py"],
     deps = [
-        ":lib",
+        ":apfs_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -215,9 +496,9 @@ py_test(
     srcs = ["spec_test.py"],
     data = [
         "//diagnostics/switch:SwitchRawMount.h",
+        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
         "//drivers/NativeSwitchBlock:SwitchCryptex.cpp",
         "//drivers/NativeSwitchBlock:SwitchCryptex.h",
-        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
         "//install:ipsw",
         "//kernel:ipsw_volumes_header",
     ],
@@ -234,58 +515,134 @@ py_library(
 )
 
 # Unit tests: Python on files in the test's own temporary directory, inside the sandbox.
+_UNIT_TESTS = {
+    "compose": [
+        ":apfs_lib",
+        ":cryptex_lib",
+        ":disks_lib",
+    ],
+    "cryptex_record": [
+        ":cryptex_lib",
+        ":host_lib",
+        ":stages_lib",
+    ],
+    "delta": [":delta_lib"],
+    "direct": [
+        ":apfs_lib",
+        ":card_lib",
+        ":direct_lib",
+        ":stages_lib",
+    ],
+    "disks": [
+        ":disks_lib",
+        ":host_lib",
+    ],
+    "extents": [":apfs_lib"],
+    "fill": [":stages_lib"],
+    "host": [":host_lib"],
+    "keys": [":stages_lib"],
+    "linearize": [
+        ":overlay_index",
+        ":pretranslate_lib",
+        ":stages_lib",
+    ],
+    "manifest": [":apfs_lib"],
+    "overlay_index": [":overlay_index"],
+    "owners": [":apfs_lib"],
+    "pretranslate": [
+        ":apfs_lib",
+        ":host_lib",
+        ":overlay_index",
+        ":pretranslate_lib",
+    ],
+    "progress": [":host_lib"],
+    "space": [
+        ":cryptex_lib",
+        ":host_lib",
+    ],
+    "staged_apps": [
+        ":apfs_lib",
+        ":card_lib",
+        ":host_lib",
+        "//tools/common:seed_manifest",
+    ],
+    "to_card": [
+        ":card_lib",
+        ":direct_lib",
+    ],
+}
+
 [py_test(
     name = name + "_test",
     size = "small",
     srcs = [name + "_test.py"],
-    deps = [":lib"],
-) for name in [
-    "compose",
-    "delta",
-    "direct",
-    "extents",
-    "fill",
-    "host",
-    "keys",
-    "manifest",
-    "overlay_index",
-    "owners",
-    "pretranslate",
-    "progress",
-    "space",
-    "staged_apps",
-    "to_card",
-]]
+    deps = deps,
+) for name, deps in _UNIT_TESTS.items()]
 
 py_test(
     name = "bootstrap_test",
     size = "small",
-    srcs = [
-        "artifacts.py",
-        "bootstrap_test.py",
+    srcs = ["bootstrap_test.py"],
+    deps = [
+        ":apfs_lib",
+        ":artifacts_lib",
+        ":bootstrap_lib",
+        ":host_lib",
     ],
-    deps = [":lib"],
 )
+
+# hdiutil/diskutil/fsck_apfs tests on real APFS images: macOS, outside the sandbox.
+_APFS_TESTS = {
+    "events_image": [
+        ":card_lib",
+        ":disks_lib",
+        ":host_lib",
+    ],
+    "fill_apfs": [
+        ":apfs_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":pretranslate_lib",
+        ":stages_lib",
+    ],
+    "owners_apfs": [
+        ":apfs_lib",
+        ":cryptex_lib",
+        ":disks_lib",
+        ":host_lib",
+    ],
+    "pack_apfs": [
+        ":apfs_lib",
+        ":cryptex_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":stages_lib",
+    ],
+}
+
+[
+    py_test(
+        name = name + "_test",
+        size = "large" if name == "events_image" else "medium",
+        srcs = [name + "_test.py"],
+        tags = [
+            "local",
+            "manual",
+        ],
+        deps = deps,
+    )
+    for name, deps in _APFS_TESTS.items()
+]
 
 py_test(
     name = "card_test",
     srcs = ["card_test.py"],
     data = ["//install:testdata/switch-card-1tb.json"],
     deps = [
-        ":lib",
+        ":card_lib",
+        ":disks_lib",
         "@rules_python//python/runfiles",
     ],
-)
-
-# hdiutil and fsck_apfs on a real 128 MB container: macOS, outside the sandbox.
-py_test(
-    name = "pack_apfs_test",
-    srcs = ["pack_apfs_test.py"],
-    tags = [
-        "local",
-        "manual",
-    ],
-    deps = [":lib"],
 )
 
 # cryptex.rebuild on a sealed stand-in: hdiutil and diskutil, macOS, outside the sandbox.
@@ -298,7 +655,14 @@ py_test(
         "local",
         "manual",
     ],
-    deps = [":lib"],
+    deps = [
+        ":apfs_lib",
+        ":cryptex_lib",
+        ":delta_lib",
+        ":disks_lib",
+        ":host_lib",
+        "//tools/common:files",
+    ],
 )
 
 # room.fit and apfs_tool on containers newfs_apfs made (a cryptex's kind), checked by macOS: hdiutil, diskutil and
@@ -308,29 +672,12 @@ py_test(
     srcs = ["room_apfs_test.py"],
     args = ["$(rootpath //boot/installer:apfs_tool)"],
     data = ["//boot/installer:apfs_tool"],
-    deps = [":lib"],
-)
-
-# Populate as the user on a small composed container: hdiutil and diskutil, macOS, outside the sandbox.
-py_test(
-    name = "fill_apfs_test",
-    srcs = ["fill_apfs_test.py"],
-    tags = [
-        "local",
-        "manual",
+    deps = [
+        ":apfs_lib",
+        ":cryptex_lib",
+        ":disks_lib",
+        ":host_lib",
     ],
-    deps = [":lib"],
-)
-
-# Owners given offline on real APFS images, sealed after: hdiutil and diskutil, macOS, outside the sandbox.
-py_test(
-    name = "owners_apfs_test",
-    srcs = ["owners_apfs_test.py"],
-    tags = [
-        "local",
-        "manual",
-    ],
-    deps = [":lib"],
 )
 
 # The direct install onto a disk image built like the card: hdiutil, diskutil, fsck_apfs and apfs_tool, so macOS,
@@ -351,7 +698,12 @@ py_test(
         "manual",
     ],
     deps = [
-        ":lib",
+        ":card_lib",
+        ":cryptex_lib",
+        ":direct_lib",
+        ":disks_lib",
+        ":host_lib",
+        ":stages_lib",
         "@rules_python//python/runfiles",
     ],
 )
@@ -361,7 +713,11 @@ py_library(
     testonly = True,
     srcs = ["sii_fixture.py"],
     imports = ["../.."],
-    deps = [":lib"],
+    deps = [
+        ":apfs_lib",
+        ":card_lib",
+        ":stages_lib",
+    ],
 )
 
 py_test(
@@ -369,16 +725,11 @@ py_test(
     size = "small",
     srcs = ["folder_test.py"],
     deps = [
-        ":lib",
+        ":apfs_lib",
+        ":card_lib",
+        ":host_lib",
         ":sii_fixture",
     ],
-)
-
-py_test(
-    name = "disks_test",
-    size = "small",
-    srcs = ["disks_test.py"],
-    deps = [":lib"],
 )
 
 py_test(
@@ -386,8 +737,10 @@ py_test(
     size = "small",
     srcs = ["stages_test.py"],
     deps = [
-        ":lib",
+        ":apfs_lib",
+        ":card_lib",
         ":sii_fixture",
+        ":stages_lib",
     ],
 )
 
@@ -395,5 +748,10 @@ py_test(
     name = "stage_image_test",
     size = "small",
     srcs = ["stage_image_test.py"],
-    deps = [":image_lib"],
+    deps = [
+        ":card_lib",
+        ":host_lib",
+        ":pack_action_lib",
+        ":stage_image_lib",
+    ],
 )

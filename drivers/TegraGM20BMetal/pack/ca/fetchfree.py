@@ -35,8 +35,16 @@ import table
 FIXED_FUNCTION_BLENDS = range(26)
 # its program and constants come from each draw's uniform (fetchfree_link.py: the GPU's macro loads them)
 COLOUR_MATRIX = 'vcm'
+ADDITIVE_CLAMP = 'adc'
+ADD_BLEND = 12
 UNORM8 = (70, 80)  # MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm
 RGBA16_FLOAT = 115
+XR_FORMATS = (550, 551, 552, 553, 554, 555)
+FLOAT_FORMATS = (RGBA16_FLOAT, *XR_FORMATS)
+
+
+def _blend_mode(tables: caspec.Tables, blend: int) -> str:
+    return {v: k for k, v in tables.dec['BlendFunction'].items()}.get(blend, '')
 
 
 def _image_reads_dest(tables: caspec.Tables, function: int) -> bool:
@@ -50,13 +58,16 @@ def classify(tables: caspec.Tables, name: str, line: str) -> tuple[int, str]:
     except (KeyError, IndexError, ValueError):
         return 0, 'name'
     colors = _colors(line)
-    why = _foreign(tables, line) or _kept_in_fragment(tables, s) or _unproven(s) or _target(s, colors)
+    why = _foreign(tables, line) or _kept_in_fragment(tables, s) or _unproven(s) or _target(tables, s, colors)
     if why:
         return 0, why
-    if s.fragB in FIXED_FUNCTION_BLENDS:
-        if s.flag('x'):
+    fmt = colors[s.S][0]
+    if s.fragB in FIXED_FUNCTION_BLENDS or (
+        tables.v27 and _blend_mode(tables, s.fragB) == ADDITIVE_CLAMP and fmt in UNORM8
+    ):
+        if s.flag('x') and fmt not in XR_FORMATS:
             return 0, 'extended range'
-        if s.flag('u') and colors[s.S][0] != RGBA16_FLOAT:
+        if s.flag('u') and fmt not in FLOAT_FORMATS:
             return 0, 'unbounded range on an 8-bit target'
         return 2, ''
     return _iterated(tables, s, colors)
@@ -64,25 +75,40 @@ def classify(tables: caspec.Tables, name: str, line: str) -> tuple[int, str]:
 
 def _iterated(tables: caspec.Tables, s: caspec.Spec, colors: dict[int, tuple[int, int]]) -> tuple[int, str]:
     """Give (3, the iterated program) of a blend with no fixed-function equation, else (0, why it has none)."""
-    mode = {v: k for k, v in tables.dec['BlendFunction'].items()}[s.fragB]
-    matrix = mode == COLOUR_MATRIX and not (s.flag('x') or s.flag('u'))
-    program = COLOUR_MATRIX if matrix else table.program_name(mode, s.flag('x'), s.flag('u'))
+    mode = _blend_mode(tables, s.fragB)
+    fmt = colors[s.S][0]
+    if s.flag('x') and fmt not in XR_FORMATS:
+        return 0, 'extended range'
+    matrix = mode == COLOUR_MATRIX and (
+        not (s.flag('x') and s.flag('u')) if tables.v27 else not (s.flag('x') or s.flag('u'))
+    )
+    program = (
+        COLOUR_MATRIX
+        if matrix
+        else table.program_name(mode, s.flag('x'), s.flag('u'), float_target=bool(tables.v27 and fmt in FLOAT_FORMATS))
+    )
     if not program:
         return 0, f'no iterated program for {mode}'
+    why = _iterated_rejection(tables, s, colors, fmt, program)
+    return (0, why) if why else (3, program)
+
+
+def _iterated_rejection(
+    tables: caspec.Tables, s: caspec.Spec, colors: dict[int, tuple[int, int]], fmt: int, program: str
+) -> str:
     if program in table.BEYOND_BOUND | table.BEYOND_BOUND_ON.get(tables.t['build'], frozenset()):
-        return 0, f'{program} beyond the bound on the host gate'
-    saturated = colors[s.S][0] in UNORM8
-    names = _image_names(tables, s)
+        return f'{program} beyond the bound on the host gate'
+    saturated = fmt in UNORM8
     with_image = [table.BEYOND_WITH_IMAGE] + ([table.BEYOND_SATURATED_WITH_IMAGE] if saturated else [])
-    if any(program in beyond.get(image, ()) for beyond in with_image for image in names):
-        return 0, f'{program} beyond the bound on the host gate with its image function'
+    if any(program in beyond.get(image, ()) for beyond in with_image for image in _image_names(tables, s)):
+        return f'{program} beyond the bound on the host gate with its image function'
     texture = {v: k for k, v in tables.dec['TextureFunction'].items()}.get(s.T)
     with_texture = [table.BEYOND_WITH_TEXTURE] + ([table.BEYOND_SATURATED_WITH_TEXTURE] if saturated else [])
     if any(program in beyond.get(texture, ()) for beyond in with_texture):
-        return 0, f'{program} beyond the bound on the host gate with its texture function'
+        return f'{program} beyond the bound on the host gate with its texture function'
     if s.S != 0 or any(mask for c, (_fmt, mask) in colors.items() if c != s.S):
-        return 0, 'writes another colour'
-    return 3, program
+        return 'writes another colour'
+    return ''
 
 
 def _kept_in_fragment(tables: caspec.Tables, s: caspec.Spec) -> str:
@@ -93,7 +119,10 @@ def _kept_in_fragment(tables: caspec.Tables, s: caspec.Spec) -> str:
         return 'reads the destination elsewhere'
     if tables.tfi_flags(s.T) >> 3 & 1:
         return 'texture function keeps its blend'
-    if s.flag('s') or s.flag('e'):
+    if s.flag('s'):
+        return 'HDR scale or EDR factor'
+    # vcm only reads source alpha, whereas fc_has_edr_factor transforms source RGB alone.
+    if s.flag('e') and not (tables.v27 and _blend_mode(tables, s.fragB) == COLOUR_MATRIX):
         return 'HDR scale or EDR factor'
     return 'destination function' if s.D else ''
 
@@ -112,14 +141,20 @@ def _image_names(tables: caspec.Tables, s: caspec.Spec) -> list[str]:
     return [names.get(image.I, '') for image in s.images[: _images(s)]]
 
 
-def _target(s: caspec.Spec, colors: dict[int, tuple[int, int]]) -> str:
+def _target(tables: caspec.Tables, s: caspec.Spec, colors: dict[int, tuple[int, int]]) -> str:
     """Give why the blended colour's format takes no form, '' where it takes one."""
     if s.S not in colors:
         return 'blended colour not 8-bit unorm'
-    if colors[s.S][0] in UNORM8 or (colors[s.S][0] == RGBA16_FLOAT and s.fragB in FIXED_FUNCTION_BLENDS):
+    fmt = colors[s.S][0]
+    if fmt in UNORM8 or (fmt in FLOAT_FORMATS and s.fragB in FIXED_FUNCTION_BLENDS):
         return ''
     unbounded_iterated = s.S == 0 and s.flag('u') and s.fragB not in FIXED_FUNCTION_BLENDS
-    return '' if colors[s.S][0] == RGBA16_FLOAT and unbounded_iterated else 'blended colour not 8-bit unorm'
+    extended_xr_iterated = bool(tables.v27) and s.S == 0 and s.flag('x') and fmt in XR_FORMATS
+    return (
+        ''
+        if fmt in FLOAT_FORMATS and (unbounded_iterated or extended_xr_iterated)
+        else 'blended colour not 8-bit unorm'
+    )
 
 
 def free_tokens(tables: caspec.Tables, name: str, line: str, rung: int) -> str:
@@ -139,7 +174,7 @@ def free_tokens(tables: caspec.Tables, name: str, line: str, rung: int) -> str:
         m = re.search(rf' c{s.S}=(\S+)', line)
         a = [int(x) for x in m[1].split(':')]
         lifted = caspec.decode(tables, name)
-        lifted.pipeB = s.fragB
+        lifted.pipeB = ADD_BLEND if tables.v27 and _blend_mode(tables, s.fragB) == ADDITIVE_CLAMP else s.fragB
         caspec._rules(tables)._blend(tables.v27 or tables, lifted, a)
         edits.append(f'c{s.S}=' + ':'.join(map(str, a)))
     return ','.join(edits)

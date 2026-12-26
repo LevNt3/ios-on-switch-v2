@@ -16,6 +16,7 @@ APPLE_GPU = 0x01000013
 MACHO = 0xFEEDFACF
 FAT = b'\xca\xfe\xba\xbe'
 LC_SEGMENT_64 = 0x19
+LC_NOTE = 0x31
 
 
 class Specialization(NamedTuple):
@@ -23,6 +24,16 @@ class Specialization(NamedTuple):
 
     base: str
     constants: tuple[tuple[int, int, bytes], ...]
+
+
+class AirTables(NamedTuple):
+    """The LC_NOTE AIR_* tables binding each compiled pipeline object to its descriptor and specialized metallib."""
+
+    metallibs: tuple[bytes, ...]
+    modules: tuple[tuple[bytes, int], ...]
+    descriptors: tuple[bytes, ...]
+    objects: tuple[tuple[int, int, int], ...]
+    object_indices: tuple[tuple[int, int], ...]
 
 
 def slices(data: bytes) -> list[bytes]:
@@ -114,28 +125,95 @@ def name_of(tags: dict[str, bytes]) -> str:
     return tags.get('NAME', tags.get('ALIS', b'')).split(b'\0')[0].decode('utf-8', 'replace')
 
 
-def specializations(section: bytes) -> dict[str, Specialization]:
-    """Give the specialized functions of a __metallib section by name, from each metallib's AIRC buffer.
+def specialization_of(library: bytes) -> tuple[str | None, Specialization] | None:
+    """Give `(specialized_name, Specialization)` from a metallib's AIRC buffer, or None if it has none.
 
-    AIRC: root field 2 is {0: the base function, 1: the specialized name, 2: its constants}; a constant is {0: its
+    AIRC: root field 2 is {0: the base function, 1: optional specialized name, 2: its constants}; a constant is {0: its
     index (u16), 1: its MTLDataType (u8), 2: an offset to its value's bytes, as many as the type's size}.
     """
+    at = library.find(b'AIRC')
+    if at < 4:
+        return None
+    buffer = library[at - 4 :]
+    body = Table.root(buffer).table(2)
+    if body is None:
+        return None
+    constants = []
+    for c in body.tables(2):
+        kind = c.scalar(1, 1)
+        value = buffer[c.target(2) : c.target(2) + type_width(kind, 16)] if c.has(2) else b''
+        constants.append((c.scalar(0, 2), kind, value))
+    return body.string(1) if body.has(1) else None, Specialization(body.string(0) or '', tuple(constants))
+
+
+def specializations(section: bytes) -> dict[str, Specialization]:
+    """Give the named specialized functions of a __metallib section by name, from each metallib's AIRC buffer."""
     out = {}
     for library in metallibs(section):
-        at = library.find(b'AIRC')
-        if at < 4:
-            continue
-        buffer = library[at - 4 :]
-        body = Table.root(buffer).table(2)
-        if body is None or not body.has(1):
-            continue
-        constants = []
-        for c in body.tables(2):
-            kind = c.scalar(1, 1)
-            value = buffer[c.target(2) : c.target(2) + type_width(kind, 16)] if c.has(2) else b''
-            constants.append((c.scalar(0, 2), kind, value))
-        out[body.string(1)] = Specialization(body.string(0) or '', tuple(constants))
+        parsed = specialization_of(library)
+        if parsed and parsed[0] is not None:
+            out[parsed[0]] = parsed[1]
     return out
+
+
+def air_tables(binary: bytes) -> AirTables | None:
+    """Give the LC_NOTE AIR_* index tables of a Mach-O GPU binary, or None when absent."""
+    if not is_gpu_binary(binary):
+        return None
+    ncmds = struct.unpack_from('<I', binary, 16)[0]
+    notes: dict[str, tuple[int, int]] = {}
+    at = 32
+    for _ in range(ncmds):
+        if at + 8 > len(binary):
+            return None
+        cmd, size = struct.unpack_from('<2I', binary, at)
+        if size < 8 or at + size > len(binary):
+            return None
+        if cmd == LC_NOTE and size >= 40:
+            owner = binary[at + 8 : at + 24].rstrip(b'\0').decode('latin-1')
+            off, _ = struct.unpack_from('<QQ', binary, at + 24)
+            if off + 16 <= len(binary):
+                notes[owner] = struct.unpack_from('<QQ', binary, off)
+        at += size
+    required = ('AIR_METALLIB', 'AIR_MODULE', 'AIR_DESCRIPTOR', 'AIR_OBJECT')
+    if not all(name in notes for name in required):
+        return None
+
+    ml_off, ml_cnt = notes['AIR_METALLIB']
+    mod_off, mod_cnt = notes['AIR_MODULE']
+    desc_off, desc_cnt = notes['AIR_DESCRIPTOR']
+    obj_off, obj_cnt = notes['AIR_OBJECT']
+    oi_off, oi_cnt = notes.get('AIR_OBJECT_INDEX', (0, 0))
+    if (
+        ml_off + 40 * ml_cnt > len(binary)
+        or mod_off + 40 * mod_cnt > len(binary)
+        or desc_off + 56 * desc_cnt > len(binary)
+        or obj_off + 36 * obj_cnt > len(binary)
+        or oi_off + 24 * oi_cnt > len(binary)
+    ):
+        return None
+
+    libs = []
+    for i in range(ml_cnt):
+        _, foff, fsz, _ = struct.unpack_from('<16sQQQ', binary, ml_off + 40 * i)
+        libs.append(binary[foff : foff + fsz])
+    mods = []
+    for i in range(mod_cnt):
+        fhash, ml_idx, _ = struct.unpack_from('<32sII', binary, mod_off + 40 * i)
+        mods.append((fhash, ml_idx))
+    descs = []
+    for i in range(desc_cnt):
+        _, foff, fsz, _ = struct.unpack_from('<32sQQQ', binary, desc_off + 56 * i)
+        descs.append(binary[foff : foff + fsz])
+    objs = []
+    for i in range(obj_cnt):
+        raw = struct.unpack_from('<9I', binary, obj_off + 36 * i)
+        objs.append((raw[0], raw[1], raw[8]))
+    ois = []
+    for i in range(oi_cnt):
+        m0, m1 = struct.unpack_from('<2I', binary, oi_off + 24 * i)
+        ois.append((m0, m1))
+    return AirTables(tuple(libs), tuple(mods), tuple(descs), tuple(objs), tuple(ois))
 
 
 def function_hashes(section: bytes) -> dict[str, bytes]:

@@ -49,6 +49,8 @@ enum {
     SWITCH_GM20B_MACRO_FETCH_DRAW,
     SWITCH_GM20B_MACRO_FETCH_DRAW_INDEXED,
     SWITCH_GM20B_MACRO_BAND_DRAW,
+    SWITCH_GM20B_MACRO_BIND_SET0,
+    SWITCH_GM20B_MACRO_BIND_CBUF,
     SWITCH_GM20B_MACRO_METAL_END,  // one past the driver's last slot
 };
 
@@ -137,8 +139,25 @@ enum {
 enum {
     SWITCH_GM20B_AMP_LAYER_FIRST = 0,
     SWITCH_GM20B_AMP_LAYER_RT = 1,
-    SWITCH_GM20B_AMP_MAX = 8,  // Metal's largest amplification count
+    SWITCH_GM20B_AMP_MODE_INSTANCED = 2,  // BARRIER scratch value: double instances for 2x instanced amplification
+    SWITCH_GM20B_AMP_MAX = 8,             // Metal's largest amplification count
     SWITCH_GM20B_AMP_MAP_VIEWPORT_SHIFT = 16,
+    SWITCH_GM20B_FETCH_ICB_NONE = 0,
+    SWITCH_GM20B_FETCH_ICB_ORDERED = 1,
+    SWITCH_GM20B_FETCH_ICB_AMP_INSTANCED = 2,
+};
+
+// SWITCH_GM20B_MACRO_BIND_SET0 arg2: setBytes >> 8 (bits 8:0), VS/FS/TC/TE slots in 5-bit fields (28:9), reselect root (29).
+// SWITCH_GM20B_MACRO_BIND_CBUF arg2: bindBytes >> 8 (bits 8:0, 0 = unbind), slot (13:9), group (16:14), reselect root (17).
+enum {
+    SWITCH_GM20B_BIND_BLOCKS_BITS = 9,
+    SWITCH_GM20B_BIND_SLOT_BITS = 5,
+    SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT = 9,
+    SWITCH_GM20B_BIND_SET0_RESELECT_BIT = 29,
+    SWITCH_GM20B_BIND_CBUF_SLOT_SHIFT = 9,
+    SWITCH_GM20B_BIND_CBUF_GROUP_SHIFT = 14,
+    SWITCH_GM20B_BIND_CBUF_GROUP_BITS = 3,
+    SWITCH_GM20B_BIND_CBUF_RESELECT_BIT = 17,
 };
 
 #ifdef __cplusplus

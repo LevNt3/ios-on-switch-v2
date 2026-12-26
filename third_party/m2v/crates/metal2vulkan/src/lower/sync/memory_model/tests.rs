@@ -74,3 +74,27 @@ fn llvm_fence_orders_map_onto_vulkan() {
 fn the_default_model_is_glsl450() {
     assert_eq!(MemoryModelPlan::default().model, BarrierModel::Glsl450);
 }
+
+#[test]
+fn interlocked_read_only_accesses_stay_non_private_under_vulkan_model() {
+    assert_eq!(
+        coherence_from(BarrierModel::Vulkan, true, true),
+        Coherence::Device
+    );
+    assert_eq!(
+        coherence_from(BarrierModel::Vulkan, true, false),
+        Coherence::NonPrivate
+    );
+    assert_eq!(
+        coherence_from(BarrierModel::Vulkan, false, true),
+        Coherence::NonPrivate
+    );
+    assert_eq!(
+        coherence_from(BarrierModel::Glsl450, true, true),
+        Coherence::Plain
+    );
+    assert_eq!(
+        coherence_from(BarrierModel::Glsl450, true, false),
+        Coherence::Plain
+    );
+}

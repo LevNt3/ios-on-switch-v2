@@ -51,6 +51,9 @@ inline int writeByte(uint8_t addr, uint8_t reg, uint8_t value)
     return tegra_i2c_write(kBus, addr, reg, &value, 1);
 }
 
+// Shared lock serializing MAX77620 RTC register & RTC_UPDATE0 sequences between SwitchRTC and SwitchPowerMark.
+void rtcLock();
+void rtcUnlock();
 // Until the last update is done: asleep when `canSleep`, else spinning (interrupts off). SwitchPowerMark.cpp.
 void rtcQuiet(bool canSleep);
 void rtcUpdated();
@@ -60,6 +63,8 @@ void rtcUpdated();
 // SwitchPowerMark.cpp, from switch_pmic_start once the PMIC answers (thread context): the last boot's durable mark is
 // logged, and this boot's first replaces it.
 extern "C" void switch_pmic_mark_start(void);
+extern "C" void switch_pmic_mark_suspend(void);
+extern "C" void switch_pmic_mark_resume(void);
 #endif
 
 // SwitchPowerMark.cpp, thread context, I2C5 up (SwitchThermalRecord.h). record: a software thermal shutdown writes its

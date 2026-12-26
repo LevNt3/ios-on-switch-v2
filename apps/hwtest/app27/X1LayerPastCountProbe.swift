@@ -19,13 +19,14 @@ enum X1LayerPastCountProbe {
     static func colour(_ l: Int) -> [UInt8] { [UInt8((l + 1) * 51), 64, 191, 255] }
 
     static func array(_ gpu: GPU) throws -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: side, height: side, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .rgba8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .private,
+            arrayLength: 4
         )
-        d.textureType = .type2DArray
-        d.arrayLength = 4
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .private
         guard let t = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no RGBA8Unorm array") }
         return t
     }

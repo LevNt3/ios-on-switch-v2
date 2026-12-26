@@ -543,4 +543,39 @@ TEST_F(AllocatedMemoryCrossTu, ABatchWithNothingDeferredReleasesAtOnce)
 	EXPECT_EQ(flushAsks.load(), 0u);
 	EXPECT_EQ(ownerReleases.load(), 1u);
 }
+
+TEST_F(AllocatedMemoryCrossTu, Non64KMultipleCompressibleSmmuSharesCanonicalAndRetiresCleanly)
+{
+	captureFlushes = true;
+	for (uint32_t npages : {17u, 900u}) {
+		std::vector<uint64_t> pages;
+		for (uint32_t p = 0; p < npages; ++p)
+			pages.push_back(next_page += 4096);
+		switch_gpu_backing *b = switch_gpu_backing_register(pages.data(), npages, 0,
+								    &batchOwner, [](void *) {
+									    ++ownerReleases;
+								    });
+		ASSERT_NE(b, nullptr) << npages;
+		tgm_mem *fromPeer = nullptr;
+		ASSERT_EQ(peer_allocated_memory_smmu(b, npages, &fromPeer), 0) << npages;
+		ASSERT_NE(fromPeer, nullptr);
+		EXPECT_TRUE(tgm_mem_is_smmu(fromPeer));
+		EXPECT_TRUE(tgm_mem_can_compress(fromPeer));
+
+		tgm_mem *fromMain = nullptr, *fromSubrange = nullptr;
+		ASSERT_EQ(allocatedMemorySmmu(b, npages, &fromMain), 0);
+		ASSERT_EQ(switch_gpu_backing_tgm_mem_existing(b, 16, &fromSubrange), 0);
+		EXPECT_EQ(fromMain, fromPeer);
+		EXPECT_EQ(fromSubrange, fromPeer);
+
+		switch_gpu_backing_release(b);
+	}
+	switch_gpu_backing_retire();
+	ASSERT_EQ(flushes.size(), 1u);
+	EXPECT_EQ(ownerReleases.load(), 0u);
+	flushes[0].fn(flushes[0].arg, 0);
+	EXPECT_EQ(ownerReleases.load(), 2u);
+	EXPECT_EQ(releaseCount.load(), 1u);
+	EXPECT_EQ(delCount.load(), 2u);
+}
 }  // namespace

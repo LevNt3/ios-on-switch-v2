@@ -121,7 +121,7 @@ void switch_sched_busy_exec(thread_t thread)
         /* The process this slot watched has exited, so no departure or dispatch of its thread writes the slot now. */
         simple_lock(&busy_lock, LCK_GRP_NULL);
         os_atomic_store(&s->tid, 0, release);
-        s->state = (struct switch_busy){0};
+        switch_busy_exec(&s->state, mach_absolute_time());
         s->pid = task_pid(get_threadtask(thread));
         os_atomic_or(&thread->switch_watch_mask, SWITCH_WATCH_MASK_BUSY, relaxed);
         os_atomic_store(&s->tid, thread->thread_id, release);
@@ -222,12 +222,13 @@ void switch_sched_busy_focal(task_t task, int role, thread_t main)
     lck_mtx_unlock(&busy_focal_mtx);
 }
 
-/* Under the thread's lock: whether its busy stretch is open (away from its run loop's wait), and since when. */
+/* Under the thread's lock: whether its busy stretch is open (away from its run loop's wait), and since when. A start
+ * from exec is not a hang: the recorder's trigger would otherwise capture every boot's. */
 bool switch_sched_busy_open(thread_t thread, uint64_t *woke)
 {
     const struct busy_slot *s = busy_slot_of(thread);
 
-    if (s == NULL || !s->state.open) {
+    if (s == NULL || !s->state.open || s->state.e.launch) {
         return false;
     }
     *woke = s->state.e.woke;
@@ -337,10 +338,10 @@ static void busy_write(__unused thread_call_param_t p0, __unused thread_call_par
             absolutetime_to_nanoseconds(e.woke, &woke_ns);
             absolutetime_to_nanoseconds(e.end - e.woke, &len_ns);
             n = snprintf(line, sizeof(line),
-                         "%s[%d] main thread 0x%llx busy %llu ms from its run loop's wake at %llu.%03llu s "
-                         "(%u not logged): ",
-                         who, pid, tid, len_ns / NSEC_PER_MSEC, woke_ns / NSEC_PER_SEC,
-                         woke_ns % NSEC_PER_SEC / NSEC_PER_MSEC, os_atomic_load(&s->dropped, relaxed));
+                         "%s[%d] main thread 0x%llx busy %llu ms from its %s at %llu.%03llu s (%u not logged): ", who,
+                         pid, tid, len_ns / NSEC_PER_MSEC, e.launch ? "exec" : "run loop's wake",
+                         woke_ns / NSEC_PER_SEC, woke_ns % NSEC_PER_SEC / NSEC_PER_MSEC,
+                         os_atomic_load(&s->dropped, relaxed));
             if (n > 0 && (size_t)n < sizeof(line)) {
                 switch_busy_format(line + n, sizeof(line) - (size_t)n, &e, tb.numer, tb.denom, BUSY_KINDS);
             }

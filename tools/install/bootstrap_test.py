@@ -178,7 +178,11 @@ class BootstrapTest(unittest.TestCase):
             f'working {generation} native-migration 2\n',
             f'working {generation} runtime\n',
             f'failed {generation} preparation 89\n',
+            f'failed {generation} preparation 60 2\n',
+            f'failed {generation} register-apps 60 1\n',
+            f'failed {generation} register-apps 60 3\n',
             f'failed {generation} unscheduled 89 2\n',
+            f'failed {generation} unscheduled 89 3\n',
         ):
             guard.touch()
             pending.unlink(missing_ok=True)

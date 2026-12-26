@@ -202,4 +202,28 @@ TEST(GpuOrderedTlb, ANewSpacesFirstSubmissionInvalidatesOverAReusedDirectory)
 	EXPECT_FALSE(c.submit(kVa).has_value());
 	EXPECT_EQ(c.invalidations, 1);
 }
+
+TEST(GpuOrderedTlb, SplitMapVsUnmapOnlyRequiresFullFlushAfterUnmap)
+{
+	tgm_tlb_space vm{};
+	tgm_tlb_chan chan{};
+	tgm_tlb_space_init(&vm);
+	tgm_tlb_chan_init(&chan);
+
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_MAP);
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_NONE);
+
+	tgm_tlb_mapped(&vm);
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_MAP);
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_NONE);
+
+	tgm_tlb_unmapped(&vm);
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_UNMAP);
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_NONE);
+
+	tgm_tlb_unmapped(&vm);
+	tgm_tlb_mapped(&vm);
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_UNMAP);
+	EXPECT_EQ(tgm_tlb_take(&chan, &vm), TGM_TLB_NONE);
+}
 }  // namespace

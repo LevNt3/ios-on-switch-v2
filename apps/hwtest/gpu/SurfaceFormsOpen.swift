@@ -65,12 +65,14 @@ public enum SurfaceFormsOpen {
               let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
         else { throw TestFailure("no 'p420' pixel buffer") }
         let (width, height, plane) = format == 588 ? (32, 16, 0) : (16, 8, 1)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: format)!, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: format)!,
+            width,
+            height,
+            usage: [.shaderRead],
+            storage: .shared,
+            mipmaps: levels
         )
-        descriptor.mipmapLevelCount = levels
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: plane) else {
             return Reading()
         }
@@ -117,11 +119,13 @@ public enum SurfaceFormsOpen {
             RowsUnder16.edit(surface) { base in for (at, byte) in read { base[at] = byte } }
         }
         let (fw, fh) = rotation == 2 ? (2, 8) : (8, 2)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 550)!, width: fw, height: fh, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 550)!,
+            fw,
+            fh,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else {
             throw TestFailure("MTLTextureDescriptor answers no setRotation:")
         }

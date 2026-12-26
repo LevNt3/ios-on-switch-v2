@@ -137,7 +137,7 @@
 #if __has_feature(ptrauth_calls)
 #include <libkern/ptrauth_utils.h>
 #endif
-#include <ipc/switch_render_senders.h>
+#include <switch/render_senders.h>
 #include <switch/frames.h>
 
 

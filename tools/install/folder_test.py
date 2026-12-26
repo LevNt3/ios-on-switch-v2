@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.install import folder, host, manifest, sii_fixture
+from tools.install import card as cards, folder, host, manifest, sii_fixture
 
 MIB = 1 << 20
 
@@ -89,6 +89,7 @@ class MergeTest(unittest.TestCase):
         for part in ('001', '002'):
             mine = (self.out / folder.SII_DIR / f'IOS17.SII.{part}').read_bytes()
             self.assertEqual(files[f'{folder.SII_DIR}/IOS17.SII.{part}'], mine)
+        self.assertEqual(files[cards.NEVER_INDEX], b'')
         self.assertEqual(self.merge(), ([], []))
 
     def test_new_boot_files_rewrite_only_the_head(self):

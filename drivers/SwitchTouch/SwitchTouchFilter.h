@@ -48,6 +48,7 @@ constexpr int32_t fromMicrometers(int32_t um)
 }
 
 constexpr int32_t kHysteresis = fromMicrometers(300);
+constexpr int32_t kPanHysteresis = fromMicrometers(100);
 constexpr uint32_t kSettleUs = 20000, kSettleTailUs = 60000;
 // Strength change, relative, per second: instability rises from nothing at the first to full at the second.
 constexpr uint32_t kStableRate = 12, kUnstableRate = 32;
@@ -56,6 +57,7 @@ constexpr uint32_t kFull = 256;  // instability 1.0
 // UIKit's 10 pt pan threshold at 1.25 px per point: 12.5 px, 1.5 mm.
 constexpr int32_t kPanGate = fromMicrometers(1500);
 constexpr int32_t kStillRadius = fromMicrometers(800), kCatchUpRadius = fromMicrometers(3000);
+constexpr uint32_t kFastEscapeSpeed = static_cast<uint32_t>(fromMicrometers(100));
 // The still radius lies inside UIKit's pan threshold, so creep under it is never a pan. Past it the point gains on the
 // finger until kCatchUpRadius: a pan starts when the finger is 1.9 mm out instead of 1.5 mm, and nothing trails after.
 static_assert(kStillRadius < 125 * kQ / 10, "the still radius stays inside UIKit's 10 pt pan threshold at 1.25 px/pt");
@@ -135,12 +137,12 @@ struct Axis {
         }
     }
 
-    void track(int32_t to)
+    void track(int32_t to, int32_t hysteresis = kHysteresis)
     {
-        if (to - centre > kHysteresis) {
-            centre = to - kHysteresis;
-        } else if (centre - to > kHysteresis) {
-            centre = to + kHysteresis;
+        if (to - centre > hysteresis) {
+            centre = to - hysteresis;
+        } else if (centre - to > hysteresis) {
+            centre = to + hysteresis;
         }
     }
 
@@ -156,6 +158,7 @@ struct Contact {
     uint64_t downUs, lastUs;
     int32_t downX, downY;  // 1/kQ px
     int32_t toX, toY;      // what the drag centre last followed, 1/kQ px
+    int32_t activeHyst;    // shrinks smoothly from kHysteresis to kPanHysteresis once panning
     bool panning, escaped;
     uint32_t level;  // the strength's recent level, 1/kQ
     uint32_t speed;  // the finger's while not lifting, 1/kQ px per ms
@@ -168,6 +171,7 @@ struct Contact {
         downUs = lastUs = us;
         downX = toX = px * kQ;
         downY = toY = py * kQ;
+        activeHyst = kHysteresis;
         panning = escaped = false;
         level = strength * kQ;
         speed = 0;
@@ -187,20 +191,27 @@ struct Contact {
         uint32_t unstable = 0;
         if (panning) {
             const uint32_t still = speed >= kFlickSpeed ? 0 : kFull - speed * kFull / kFlickSpeed;
-            const uint32_t settle = settling(us - downUs);
-            const uint32_t lifted = lift * still / kFull;
-            unstable = settle > lifted ? settle : lifted;
+            unstable = lift * still / kFull;
         } else {
             unstable = instability(us - downUs, sinceLastUs, strength, z);
+            if (!lift && speed >= kFastEscapeSpeed) {
+                const uint32_t fast = ramp(speed, kFastEscapeSpeed, kFastEscapeSpeed * 2);
+                unstable = unstable * (kFull - fast) / kFull;
+            }
         }
         x.absorb(px, unstable);
         y.absorb(py, unstable);
         int32_t nextX = x.follow();
         int32_t nextY = y.follow();
-        holdNearTouchDown(nextX, nextY);
-        limitStep(nextX, nextY, step);
-        x.track(toX = nextX);
-        y.track(toY = nextY);
+        holdNearTouchDown(nextX, nextY, !lift && speed >= kFastEscapeSpeed);
+        const uint32_t slack = limitStep(nextX, nextY, step);
+        if (panning && activeHyst > kPanHysteresis && slack > static_cast<uint32_t>(kQ)) {
+            const uint32_t avail = slack - static_cast<uint32_t>(kQ);
+            const int32_t shrink = static_cast<int32_t>(avail < step / 4 ? avail : step / 4);
+            activeHyst = activeHyst - shrink > kPanHysteresis ? activeHyst - shrink : kPanHysteresis;
+        }
+        x.track(toX = nextX, activeHyst);
+        y.track(toY = nextY, activeHyst);
         const int64_t fromDownX = x.centre - downX;
         const int64_t fromDownY = y.centre - downY;
         if (fromDownX * fromDownX + fromDownY * fromDownY >= static_cast<int64_t>(kPanGate) * kPanGate)
@@ -222,20 +233,21 @@ private:
     }
 
     // The offset's payback and the catch-up past kStillRadius together never move the point more than 1.5 of the
-    // finger's step.
-    void limitStep(int32_t &nextX, int32_t &nextY, uint32_t step) const
+    // finger's step. Returns unused step budget (in 1/kQ px) available for hysteresis tightening.
+    uint32_t limitStep(int32_t &nextX, int32_t &nextY, uint32_t step) const
     {
         const int64_t dx = nextX - toX;
         const int64_t dy = nextY - toY;
         const int64_t most = static_cast<int64_t>(step) * 3 / 2;
         const int64_t d = switch_isqrt_u64(static_cast<uint64_t>(dx * dx + dy * dy));
         if (d <= most)
-            return;
+            return static_cast<uint32_t>(most - d);
         nextX = toX + static_cast<int32_t>(dx * most / d);
         nextY = toY + static_cast<int32_t>(dy * most / d);
+        return 0;
     }
 
-    void holdNearTouchDown(int32_t &nextX, int32_t &nextY)
+    void holdNearTouchDown(int32_t &nextX, int32_t &nextY, bool fastEscape)
     {
         if (escaped)
             return;
@@ -246,9 +258,9 @@ private:
             escaped = true;
             return;
         }
-        const int64_t kept = d <= kStillRadius ? 0
-                                               : static_cast<int64_t>(d - kStillRadius) * kCatchUpRadius /
-                                                     (kCatchUpRadius - kStillRadius);
+        const int32_t still = fastEscape ? kStillRadius / 2 : kStillRadius;
+        const int64_t kept =
+            d <= still ? 0 : static_cast<int64_t>(d - still) * kCatchUpRadius / (kCatchUpRadius - still);
         nextX = downX + (d ? static_cast<int32_t>(dx * kept / d) : 0);
         nextY = downY + (d ? static_cast<int32_t>(dy * kept / d) : 0);
     }

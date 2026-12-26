@@ -12,6 +12,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <os/log.h>
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchBattery/SwitchBattery.h"
 #include "../SwitchBattery/SwitchChargePolicy.h"
 #include "../SwitchDisplayPort/SwitchPDAltModeHook.h"
@@ -133,12 +134,19 @@ class SwitchPD : public IOService {
     bool railRampPending = false, railRampVconn = false, railRampSwitches = false;
     bool reportedReadFailure = false, reportedSwitchFailure = false;
     bool asleepSinkOnly = false;  // SC7 holds an empty or canceled startup sink-only until resume
+    bool baselineValid = false, baselineReset = false;
+    uint16_t baselineStatus1 = 0, baselineDp = 0;
     bool resetPending = false, startResetPending = false, explicitContract = false;
-    enum class PrSwap : uint8_t { None, WaitingReady, Sent, RetryWait, Done };
+    enum class PrSwap : uint8_t {
+        None,
+        WaitingReady,
+        Sent,
+        RetryWait,
+        Done
+    };
     PrSwap prSwap = PrSwap::None;
     bool prSwapRetried = false;
-    unsigned alertCount = 0;
-    uint64_t alertWindow = 0;
+    switch_burst_window alertBurst = {};
 
     // The settings this boot changes, as begin() found them (SwitchPDSettings.cpp).
     struct {
@@ -147,8 +155,9 @@ class SwitchPD : public IOService {
         uint8_t alertEnable[4];
     } found = {};
 
-    IONotifier *exitNotifier = nullptr;
     bool leaving = false;  // Shut Down or Restart put the settings back: nothing touches the controller again
+    bool alertAdded = false, windowAdded = false, negoAdded = false, railAdded = false, altStopped = false,
+         inNotifyAlt = false;
     // The USB-PD request (SwitchPD.h).
     switchpd::Nego nego = switchpd::Nego::Idle;
     charge::PdChoice choice = {};
@@ -165,6 +174,7 @@ class SwitchPD : public IOService {
     void startSourcing();
     void sendPrSwap();
     void notifyAlt(uint16_t alertBits);
+    static void usbHostPartnerDetected(IOService *pd);
     void notify();
     void stopEvents();
     bool systemReset(uint32_t settleMS, const char *why);
@@ -173,7 +183,6 @@ class SwitchPD : public IOService {
     void setVconnSwap(bool accept);
     void recordAsFound();
     void leave();
-    static IOReturn powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t);
     bool handleFault(uint16_t alertBits, uint16_t status1);
     void negotiate(uint16_t alertBits);
     void choose();
@@ -195,9 +204,34 @@ public:
     }
 
     bool begin(uint16_t &type, uint16_t &revision, uint16_t &config, bool &turnedOff);
-    void watchForExit();
+    void stop(IOService *provider) override;
+    void free() override;
     IOReturn addListener(switchpd::Listener listener);
+    void removeListener(switchpd::Listener listener);
     void setAllowSource(bool allow);
     void systemSleep(bool entering);
+
+    // Only for a wake that lit the panel (SwitchSleepDevices.cpp): the pair restarts the dock's DisplayPort signal.
+    void dockWake() const
+    {
+        if (!leaving && explicitContract)
+            switch_pd_alt_resume();
+    }
+
+    // Any thread: `stuck` changes only on the work loop.
+    bool alertWakeArmable() const
+    {
+        return switch_pd_alert_wake(__atomic_load_n(&stuck, __ATOMIC_ACQUIRE));
+    }
+
+    void wakeBaseline();
+    const char *wakeReason() const;
+
+    void shutdown();
     void describe(char *buffer, size_t size);
 };
+
+namespace switchpd {
+SwitchPD *retainRunning();  // retained SwitchPD if running, or nullptr
+bool runningAlertWakeArmable();
+}  // namespace switchpd

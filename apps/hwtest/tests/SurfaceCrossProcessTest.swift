@@ -36,8 +36,7 @@ public struct SurfaceCrossProcessTest: HWTest {
     public init() {}
 
     public func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else { return .skip("the default device is not the facade") }
+        let gpu = try FacadeRun.device()
         let connection = try await TexturePeerLink.connection()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
@@ -218,11 +217,13 @@ public struct SurfaceCrossProcessTest: HWTest {
 
     /// Its texels as rows, through this process's own GPU import of it (a blit into a buffer), and that texture
     public static func gpuRows(_ gpu: GPU, _ surface: IOSurface) async throws -> ([UInt8], MTLTexture) {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: surface.width, height: surface.height, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            surface.width,
+            surface.height,
+            usage: .shaderRead,
+            storage: .shared
         )
-        d.usage = .shaderRead
-        d.storageMode = .shared
         guard
             let t = gpu.device.makeTexture(
                 descriptor: d, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0

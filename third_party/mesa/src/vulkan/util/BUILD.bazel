@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -34,6 +34,7 @@ filegroup(
 
 mesa_cc_library(
     name = "vulkan_util",
+    headers = "//third_party/mesa:headers_vk",
     c_args = mesa_args(
         "c",
         extra = [
@@ -80,69 +81,80 @@ mesa_cc_library(
     ],
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_dispatch_table_c",
-    srcs = [
-        "vk_entrypoints.py",
-        "vk_extensions.py",
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_dispatch_table.c}",
+        "--out-h",
+        "{out:vk_dispatch_table.h}",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_dispatch_table.c",
         "vk_dispatch_table.h",
     ],
-    cmd = "$(execpath :vk_dispatch_table_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_dispatch_table.c) --out-h $(execpath vk_dispatch_table.h) --beta true",
-    tools = [
-        ":vk_dispatch_table_gen",
-    ],
+    tool = ":vk_dispatch_table_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_enum_to_str_c",
-    srcs = [
-        "vk_extensions.py",
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_enum_to_str.c}",
+        "--out-h",
+        "{out:vk_enum_to_str.h}",
+        "--out-d",
+        "{out:vk_enum_defines.h}",
+        "--beta",
+        "true",
     ],
     outs = [
         "vk_enum_defines.h",
         "vk_enum_to_str.c",
         "vk_enum_to_str.h",
     ],
-    cmd = "$(execpath :gen_enum_to_str) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_enum_to_str.c) --out-h $(execpath vk_enum_to_str.h) --out-d $(execpath vk_enum_defines.h) --beta true",
-    tools = [
-        ":gen_enum_to_str",
-    ],
+    tool = ":gen_enum_to_str",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_extensions_c",
-    srcs = [
-        "vk_extensions.py",
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out-c",
+        "{out:vk_extensions.c}",
+        "--out-h",
+        "{out:vk_extensions.h}",
     ],
     outs = [
         "vk_extensions.c",
         "vk_extensions.h",
     ],
-    cmd = "$(execpath :vk_extensions_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out-c $(execpath vk_extensions.c) --out-h $(execpath vk_extensions.h)",
-    tools = [
-        ":vk_extensions_gen",
-    ],
+    tool = ":vk_extensions_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vk_struct_type_cast_h",
-    srcs = [
-        "vk_extensions.py",
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--out",
+        "{out:vk_struct_type_cast.h}",
+        "--beta",
+        "true",
     ],
-    outs = [
-        "vk_struct_type_cast.h",
-    ],
-    cmd = "$(execpath :vk_struct_type_cast_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --out $(execpath vk_struct_type_cast.h) --beta true",
-    tools = [
-        ":vk_struct_type_cast_gen",
-    ],
+    outs = ["vk_struct_type_cast.h"],
+    tool = ":vk_struct_type_cast_gen",
 )
 
 py_binary(

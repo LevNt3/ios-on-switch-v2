@@ -39,6 +39,7 @@
     "201": "forceReEnumeration",
     "204": "doRemoteWakeGated",
     "206": "handleUSBCableConnect",
+    "207": "handleUSBCableDisconnect",
     "218": "handleControlRequestStateChange",
     "235": "ioGated",
     "241": "getBufferOptions"
@@ -46,6 +47,9 @@
   "fields": {
     "controlRequest": "0x1e8",
     "deviceCapabilities": "0x1b0"
+  },
+  "constants": {
+    "superSpeedBulkMaxBurst": 15
   },
   "addresses": {
     "vtable": "0xfffffff008054f58",
@@ -116,7 +120,7 @@
     "opaque224": "0xfffffff009b68dd4",
     "handleUSBSuspend": "0xfffffff009b695ac",
     "opaque208": "0xfffffff009b699d0",
-    "opaque207": "0xfffffff009b69b44",
+    "handleUSBCableDisconnect": "0xfffffff009b69b44",
     "handleUSBReset": "0xfffffff009b69c48",
     "handleUSBConnectionDone": "0xfffffff009b6a4b4",
     "handleUSBResume": "0xfffffff009b6a764",
@@ -139,6 +143,7 @@
     "controlRequest": "offset shown by f900f660 at 0xfffffff009b60ca0",
     "createIOBuffer": "slot 189 by PAC of _ZN21IOUSBDeviceController14createIOBufferEjy",
     "deactivateEndpoint": "slot 188 by PAC of _ZN21IOUSBDeviceController18deactivateEndpointEi",
+    "deviceCapabilities": "offset shown by f940d800 at 0xfffffff009b6f05c",
     "doRemoteWakeGated": "slot 204 by PAC of _ZN21IOUSBDeviceController17doRemoteWakeGatedEv",
     "forceReEnumeration": "slot 201 by PAC of _ZN21IOUSBDeviceController18forceReEnumerationEv",
     "free": "slot 14 by PAC of _ZN8OSObject4freeEv",
@@ -156,6 +161,7 @@
     "handleSetAddressPreStatusPhase": "slot 182 by PAC of _ZN21IOUSBDeviceController30handleSetAddressPreStatusPhaseEi",
     "handleStallEndpoint": "slot 180 by PAC of _ZN21IOUSBDeviceController19handleStallEndpointEib",
     "handleUSBCableConnect": "slot 206 by PAC of _ZN21IOUSBDeviceController21handleUSBCableConnectEv",
+    "handleUSBCableDisconnect": "slot 207 by PAC of _ZN21IOUSBDeviceController24handleUSBCableDisconnectEv",
     "handleUSBConnectionDone": "slot 197 by PAC of _ZN21IOUSBDeviceController23handleUSBConnectionDoneEv",
     "handleUSBReset": "slot 196 by PAC of _ZN21IOUSBDeviceController14handleUSBResetEv",
     "handleUSBResume": "slot 198 by PAC of _ZN21IOUSBDeviceController15handleUSBResumeEv",
@@ -178,6 +184,7 @@
     "softDisconnect": "slot 175 by hint",
     "start": "slot 86 by PAC of _ZN9IOService5startEPS_",
     "stop": "slot 87 by PAC of _ZN9IOService4stopEPS_",
+    "superSpeedBulkMaxBurst": "value shown by 528001e9 at 0xfffffff009b50a4c",
     "terminate": "slot 94 by PAC of _ZN9IOService9terminateEj",
     "vtable": "metaclass initialiser"
   },
@@ -259,8 +266,5 @@
         "word": "528001e9"
       }
     }
-  },
-  "constants": {
-    "superSpeedBulkMaxBurst": 15
   }
 }

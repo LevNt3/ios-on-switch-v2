@@ -14,11 +14,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 NSURL *fileURL(const std::string &path)
 {
     return [NSURL fileURLWithPath:@(path.c_str())];

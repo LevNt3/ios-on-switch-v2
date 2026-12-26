@@ -34,6 +34,7 @@
 #include <pexpert/arm64/board_config.h>
 #include <kern/kalloc.h>
 #include <kern/machine.h>
+#include <kern/misc_protos.h>
 #include <kern/cpu_number.h>
 #include <kern/percpu.h>
 #include <kern/thread.h>
@@ -975,6 +976,41 @@ switch_smp_publish_cpu_state(void)
 	CleanPoC_DcacheRegion((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
 	extern int switch_smp_publish_tables(void);
 	return switch_smp_publish_tables();
+}
+
+void switch_cpu_start_timeout_describe(int cpu, char *buf, size_t size);
+void
+switch_cpu_start_timeout_describe(int cpu, char *buf, size_t size)
+{
+	if (buf == NULL || size == 0) {
+		return;
+	}
+	buf[0] = '\0';
+	size_t used = 0;
+	cpu_data_t *data = (cpu >= 0 && cpu < MAX_CPUS)
+	    ? __atomic_load_n(&CpuDataEntries[cpu].cpu_data_vaddr, __ATOMIC_ACQUIRE)
+	    : NULL;
+	int n = data != NULL
+	    ? snprintf(buf, size, " [xnu flags=%#x sig=%#x run=%u tok=%#x",
+	        (unsigned int)__atomic_load_n(&data->cpu_flags, __ATOMIC_RELAXED),
+	        (unsigned int)data->cpu_signal,
+	        (unsigned int)data->cpu_running,
+	        (unsigned int)data->cpu_sleep_token)
+	    : snprintf(buf, size, " [xnu none");
+	if (n > 0) {
+		used = (size_t)n < size ? (size_t)n : size - 1;
+	}
+	extern void armcpu_smp_timeout_describe(unsigned int cpu, char *buf, size_t size);
+	if (cpu >= 0 && used + 1 < size) {
+		armcpu_smp_timeout_describe((unsigned int)cpu, buf + used, size - used);
+		while (used + 1 < size && buf[used] != '\0') {
+			++used;
+		}
+	}
+	if (used + 1 < size) {
+		buf[used++] = ']';
+		buf[used] = '\0';
+	}
 }
 #endif
 

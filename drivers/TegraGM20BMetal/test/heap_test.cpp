@@ -153,4 +153,88 @@ TEST(GM20BHeap, KindRangesCrossOnlyOverlappingDifferentKinds)
     EXPECT_TRUE(uses.overlapsOther(4096, 4096, kKindPitch, 2));
 }
 
+TEST(GM20BHeap, KindRangesMatchesPerGobReferenceAcrossSplitsCoalescesAndPrunes)
+{
+    constexpr size_t kGobs = 64;
+
+    struct Gob {
+        bool set = false;
+        uint32_t kind = 0;
+        uint64_t stamp = 0;
+    };
+
+    Gob ref[kGobs] = {};
+    gm20b::KindRanges ranges;
+    uint32_t state = 0x12345678u;
+    const auto nextRand = [&]() {
+        state = state * 1664525u + 1013904223u;
+        return state;
+    };
+    const uint32_t kinds[3] = {0, 0xfe, 0xdb};
+    for (int step = 0; step < 500; ++step) {
+        const size_t loGob = nextRand() % kGobs;
+        const size_t lenGob = 1 + (nextRand() % std::min<size_t>(12, kGobs - loGob));
+        const uint32_t kind = kinds[nextRand() % 3];
+        const uint64_t stamp = (nextRand() % 6) + 1;
+        const uint64_t off = loGob * gm20b::KindRanges::kGobBytes + (nextRand() % 256);
+        const uint64_t bytes = (lenGob - 1) * gm20b::KindRanges::kGobBytes + 1;
+        const auto [lo, hi] = gm20b::KindRanges::gobRange(off, bytes);
+        const size_t gLo = lo / gm20b::KindRanges::kGobBytes;
+        const size_t gHi = hi / gm20b::KindRanges::kGobBytes;
+
+        const uint64_t minStamp = nextRand() % 7;
+        bool refOverlap = false;
+        for (size_t g = gLo; g < gHi; ++g)
+            if (ref[g].set && ref[g].kind != kind && ref[g].stamp >= minStamp)
+                refOverlap = true;
+        EXPECT_EQ(ranges.overlapsOther(off, bytes, kind, minStamp), refOverlap) << "step " << step;
+
+        bool refCrossed = false;
+        for (size_t g = gLo; g < gHi; ++g) {
+            if (ref[g].set && ref[g].kind != kind)
+                refCrossed = true;
+            ref[g] = {true, kind, stamp};
+        }
+        EXPECT_EQ(ranges.record(off, bytes, kind, stamp), refCrossed) << "step " << step;
+
+        if (step % 25 == 24) {
+            const uint64_t cut = (nextRand() % 6) + 1;
+            ranges.pruneBefore(cut);
+            for (size_t g = 0; g < kGobs; ++g)
+                if (ref[g].set && ref[g].stamp < cut)
+                    ref[g] = {};
+        }
+
+        uint64_t prevEnd = 0;
+        bool hasPrev = false;
+        uint32_t prevKind = 0;
+        uint64_t prevStamp = 0;
+        bool seen[kGobs] = {};
+        ranges.each([&](uint64_t start, uint64_t spanBytes, uint32_t spanKind, uint64_t spanStamp) {
+            EXPECT_GT(spanBytes, 0u);
+            EXPECT_EQ(start % gm20b::KindRanges::kGobBytes, 0u);
+            EXPECT_EQ(spanBytes % gm20b::KindRanges::kGobBytes, 0u);
+            if (hasPrev) {
+                EXPECT_GE(start, prevEnd);
+                if (start == prevEnd)
+                    EXPECT_FALSE(spanKind == prevKind && spanStamp == prevStamp) << "adjacent identical spans";
+            }
+            for (size_t g = start / gm20b::KindRanges::kGobBytes;
+                 g < (start + spanBytes) / gm20b::KindRanges::kGobBytes; ++g) {
+                ASSERT_LT(g, kGobs);
+                EXPECT_TRUE(ref[g].set);
+                EXPECT_EQ(ref[g].kind, spanKind);
+                EXPECT_EQ(ref[g].stamp, spanStamp);
+                seen[g] = true;
+            }
+            prevEnd = start + spanBytes;
+            prevKind = spanKind;
+            prevStamp = spanStamp;
+            hasPrev = true;
+        });
+        for (size_t g = 0; g < kGobs; ++g)
+            EXPECT_EQ(seen[g], ref[g].set) << "step " << step << " gob " << g;
+    }
+}
+
 }  // namespace

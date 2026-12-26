@@ -25,33 +25,13 @@ bool reserve_next(switch_gpu_backing *backing, uint32_t count)
 
 void sort_ranges(switch_gpu_backing_write_range *ranges, uint32_t count)
 {
-	const auto less = [&](uint32_t a, uint32_t b) {
-		return ranges[a].backing->id < ranges[b].backing->id ||
-		       (ranges[a].backing == ranges[b].backing &&
-			ranges[a].offset < ranges[b].offset);
-	};
-	const auto swap = [&](uint32_t a, uint32_t b) {
-		const auto range = ranges[a];
-		ranges[a] = ranges[b];
-		ranges[b] = range;
-	};
-	const auto sift = [&](uint32_t root, uint32_t end) {
-		while (root < end / 2) {
-			uint32_t child = root * 2 + 1;
-			if (child + 1 < end && less(child, child + 1))
-				++child;
-			if (!less(root, child))
-				break;
-			swap(root, child);
-			root = child;
-		}
-	};
-	for (uint32_t root = count / 2; root; --root)
-		sift(root - 1, count);
-	for (uint32_t end = count; end > 1; --end) {
-		swap(0, end - 1);
-		sift(0, end - 1);
-	}
+	switch_gpu_ownership::heap_sort(ranges, count,
+					[](const switch_gpu_backing_write_range &a,
+					   const switch_gpu_backing_write_range &b) {
+						return a.backing->id < b.backing->id ||
+						       (a.backing == b.backing &&
+							a.offset < b.offset);
+					});
 }
 
 int prepare_ranges(switch_gpu_backing *backing, const switch_gpu_backing_token &producer,
@@ -225,6 +205,8 @@ extern "C" int switch_gpu_backing_write_ranges(switch_gpu_backing_transaction *t
 	if (!transaction || !switch_gpu_ownership::holds(transaction) ||
 	    transaction->prepared != transaction->count || (count && !ranges))
 		return -22;
+	if (!count && !transaction->count)
+		return 0;
 	for (uint32_t i = 0; i < count; ++i) {
 		const auto &range = ranges[i];
 		if (!range.backing || (!range.bytes && range.offset))
@@ -245,7 +227,8 @@ extern "C" int switch_gpu_backing_write_ranges(switch_gpu_backing_transaction *t
 		if (range.offset > size || range.bytes > size - range.offset)
 			return -22;
 	}
-	sort_ranges(ranges, count);
+	if (count > 1)
+		sort_ranges(ranges, count);
 	uint32_t at = 0, total = 0;
 	for (uint32_t i = 0; i < transaction->count; ++i) {
 		const auto &use = transaction->uses[i];

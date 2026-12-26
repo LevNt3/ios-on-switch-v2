@@ -1,25 +1,15 @@
 #!/usr/bin/env python3
-"""Make one bucket of the driver's pipeline pack (drivers/TegraGM20BMetal/pack/directbucket.py).
-
-    probe.py --generator <directbucket.py> --raw <dir> --qc default.metallib [--root <dir>] [--data-dir <dir>]
-                [--data <metallib>]... --lines <bucket corpus> --out <dir named bucket<i>>
-        one bucket's states and kernels made directly by the raw tools in <dir> (directpack beside the mock GM20B;
-        bucket 0 also reads own.metallib and context.log, the channel's context init as nvdec ran it); their
-        libraries' paths under --root (the crawl's root/ with this build's applications in it), else under
-        QuartzCore's crawl, and the libraries --data and --data-dir name by their SHA-256
-
-The bucket step alone, apart from make_pack.py's other steps: a bucket's action runs this file and directbucket.py and
-nothing else of the generator, so an edit to the corpus, split, link or stamp reruns no bucket.
-"""
+"""Make one bucket of the driver's pipeline pack directly in-process (pack/directbucket.py)."""
 
 import argparse
 import hashlib
 import os
 import re
 import shutil
-import subprocess
-import sys
+import tempfile
 from pathlib import Path
+
+from drivers.TegraGM20BMetal.pack import directbucket
 
 # What the link reads of a bucket (directlink.py)
 KEPT = ('records.bin', 'context.log')
@@ -58,25 +48,49 @@ def library_view(libraries: list[Path], crawled: list[Path], destination: Path) 
     return destination
 
 
+def _merged_root(target: Path, roots: list[Path]) -> Path:
+    if len(roots) == 1:
+        return roots[0].resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    overlay_names: dict[str, list[Path]] = {}
+    for overlay in roots[1:]:
+        if overlay.is_dir():
+            for entry in sorted(overlay.iterdir()):
+                overlay_names.setdefault(entry.name, []).append(entry)
+    base = roots[0]
+    if base.is_dir():
+        for entry in sorted(base.iterdir()):
+            if entry.name not in overlay_names:
+                (target / entry.name).symlink_to(entry.resolve())
+            elif entry.is_dir():
+                _merged_root(target / entry.name, [entry, *overlay_names.pop(entry.name)])
+    for name, entries in overlay_names.items():
+        if len(entries) == 1:
+            (target / name).symlink_to(entries[0].resolve())
+        else:
+            _merged_root(target / name, entries)
+    return target
+
+
 def probe(args: argparse.Namespace, work: Path) -> None:
     out = fresh(Path(args.out).resolve())
+    is_own: bool | None = True if args.own else (False if args.no_own else None)
+    if is_own is False and not directbucket.has_state_lines(Path(args.lines)):
+        (out / 'records.bin').write_bytes(b'')
+        print(f'make_pack: {out.name}: empty unit, skipped directpack')
+        return
     shutil.copyfile(args.lines, out / 'corpus.log')
-    crawled = sorted(Path(args.data_dir).glob('*.metallib')) if args.data_dir else []
+    crawled = sorted(p for d in args.data_dir if Path(d).is_dir() for p in Path(d).glob('*.metallib'))
     data = library_view([Path(p) for p in args.data], crawled, work / 'data')
-    arguments = ['--probe-bucket', out, '--prebuilt', Path(args.raw).resolve(), '--data-libs', data]
-    arguments += ['--root', Path(args.root).resolve()] if args.root else []
-    arguments += ['--qc', Path(args.qc).resolve()]
-    env = {
-        'PATH': '/usr/bin:/bin',
-        'ZERO_AR_DATE': '1',
-        'HOME': str(work / 'home'),
-        'TMPDIR': os.environ.get('TMPDIR', str(work)),
-    }
-    command = [sys.executable, str(Path.cwd() / args.generator), *map(str, arguments)]
-    result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
-    if result.returncode:
-        sys.exit(f'making {out.name} failed:\n{(result.stdout + result.stderr)[-6000:]}')
-    print(result.stdout.rstrip())
+    roots = [p for p in ([Path(args.root)] if args.root else []) + [Path(p) for p in args.overlay_root] if p.is_dir()]
+    root_path: Path | None = _merged_root(work / 'root', roots) if roots else None
+    env = directbucket.probe_env(root=root_path, data_libs=data)
+    env['PATH'] = '/usr/bin:/bin'
+    env['ZERO_AR_DATE'] = '1'
+    env['HOME'] = str(work / 'home')
+    env['TMPDIR'] = os.environ.get('TMPDIR', str(work))
+    output = directbucket.bucket(Path(args.raw).resolve(), out, Path(args.qc).resolve(), env, is_own=is_own)
+    print(output.rstrip())
     for path in out.iterdir():
         if path.is_file() and path.name not in KEPT:
             path.unlink()
@@ -84,16 +98,19 @@ def probe(args: argparse.Namespace, work: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ('generator', 'raw', 'qc', 'lines', 'out'):
+    for name in ('raw', 'qc', 'lines', 'out'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--root')
-    parser.add_argument('--data-dir')
+    parser.add_argument('--overlay-root', action='append', default=[])
+    parser.add_argument('--data-dir', action='append', default=[])
     parser.add_argument('--data', action='append', default=[])
+    parser.add_argument('--own', action='store_true')
+    parser.add_argument('--no-own', action='store_true')
     args = parser.parse_args()
-    work = fresh(Path.cwd() / f'_probe_{os.getpid()}')
-    (work / 'home').mkdir()
-    probe(args, work)
-    shutil.rmtree(work)
+    with tempfile.TemporaryDirectory(prefix='_probe_', dir=Path.cwd()) as tmp:
+        work = Path(tmp)
+        (work / 'home').mkdir()
+        probe(args, work)
 
 
 if __name__ == '__main__':

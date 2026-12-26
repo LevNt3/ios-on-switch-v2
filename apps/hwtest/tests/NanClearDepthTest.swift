@@ -14,9 +14,7 @@ struct NanClearDepthTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = 16
         var metrics = Metrics()
         var failures: [String] = []
@@ -29,12 +27,9 @@ struct NanClearDepthTest: HWTest {
             let depth = try gpu.texture(format, n, n, usage: [.renderTarget])
             let out = try gpu.buffer(n * n * texel)
             let timing = try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.depthAttachment.texture = depth
-                p.depthAttachment.loadAction = .clear
-                p.depthAttachment.clearDepth = clear
-                p.depthAttachment.storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: p)!.endEncoding()
+                commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: depth, clearDepth: clear))!
+                    .endEncoding()
+
                 let b = commands.makeBlitCommandEncoder()!
                 b.copy(
                     from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
@@ -59,6 +54,9 @@ struct NanClearDepthTest: HWTest {
             if timing.path != "gm20b" { failures.append("\(label) went \(timing.path)") }
             if wrong != 0 { failures.append("\(label): \(wrong) texels not \(String(format: "%08x", want))") }
         }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

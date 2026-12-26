@@ -78,12 +78,13 @@ void railedDown()
 	gSteps.clear();
 }
 
-// The steps the TRM names, in order (delays, PLLP_OUT5 and the PMIC's voltage left out).
+// The steps the TRM names, in order (delays, fuse clock, PLLP_OUT5 and the PMIC's voltage left out).
 std::vector<std::string> trmSteps()
 {
 	std::vector<std::string> steps;
 	for (const Step &s : gSteps) {
-		if (s.what != "delay" && s.what.rfind("PLLP_OUT5", 0) != 0 && s.what != "M1_VOUT")
+		if (s.what != "delay" && s.what != "FUSE_READABLE" &&
+		    s.what.rfind("PLLP_OUT5", 0) != 0 && s.what != "M1_VOUT")
 			steps.push_back(s.what);
 	}
 	return steps;
@@ -97,9 +98,18 @@ const std::vector<std::string> kGating = {
 };
 
 const std::vector<std::string> kUngating = {
-	"VDD_GPU=on",    "CLK_ENB_GPU=1",      "CLK_ENB_PLLG_REF=1", "RAIL_CLAMP=1",
-	"RAIL_CLAMP=0",  "SWR_GPU_RST=1",      "CLK_ENB_GPU=0",      "SWR_GPU_RST=0",
-	"CLK_ENB_GPU=1", "GPU_FLUSH_ENABLE=0",
+	"VDD_GPU=on",
+	"CLK_ENB_GPU=1",
+	"CLK_ENB_PLLG_REF=1",
+	"RAIL_CLAMP=1",
+	"RAIL_CLAMP=0",
+	"SWR_GPU_RST=1",
+	"CLK_ENB_GPU=0",
+	"SWR_GPU_RST=0",
+	"CLK_ENB_GPU=1",
+	"GPU_FLUSH_ENABLE=1",
+	"GPU_HOTRESET_STATUS=FLUSH_DONE",
+	"GPU_FLUSH_ENABLE=0",
 };
 
 size_t indexOf(const std::string &what, size_t from = 0)
@@ -115,6 +125,8 @@ void expectUngated()
 {
 	EXPECT_EQ(reg(kCar, kClkOutEnbX) & (kXGpu | kXPllgRef), kXGpu | kXPllgRef);
 	EXPECT_EQ(reg(kCar, kRstDevicesX) & kXGpu, 0u);
+	EXPECT_EQ(reg(kCar, 0x67c) & ((1u << 18) | (1u << 17) | (1u << 16)),
+		  (1u << 18) | (1u << 17) | (1u << 16));
 	EXPECT_EQ(reg(kPmc, kGpuRgCntrl), 0u);
 	EXPECT_EQ(reg(kMc, kHotresetCtrl1) & kMcGpu, 0u);
 	EXPECT_EQ(gEnCtrl, kEnM4 | kEnM1);
@@ -123,9 +135,11 @@ void expectUngated()
 void expectUngatingSteps()
 {
 	EXPECT_EQ(trmSteps(), kUngating);
+	const size_t fuse = indexOf("FUSE_READABLE");
 	const size_t reset = indexOf("SWR_GPU_RST=1");
 	const size_t clockOff = indexOf("CLK_ENB_GPU=0", reset);
 	ASSERT_LT(clockOff, gSteps.size());
+	EXPECT_LT(fuse, reset) << "nvgpu unrailgate enables the fuse clock before reset release";
 	EXPECT_NE(indexOf("delay", reset), gSteps.size())
 		<< "TRM ungating step 5: a delay after SWR_GPU_RST=1";
 	EXPECT_LT(indexOf("delay", reset), clockOff);
@@ -279,26 +293,6 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
 	gRegisters[address] = value;
 }
 
-uint16_t switch_mmio_model_read16(uintptr_t address)
-{
-	return static_cast<uint16_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write16(uintptr_t address, uint16_t value)
-{
-	switch_mmio_model_write32(address, value);
-}
-
-uint8_t switch_mmio_model_read8(uintptr_t address)
-{
-	return static_cast<uint8_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write8(uintptr_t address, uint8_t value)
-{
-	switch_mmio_model_write32(address, value);
-}
-
 void IOLog(const char *, ...)
 {
 }
@@ -340,6 +334,7 @@ void nvxnu_log(const char *, ...)
 
 void switch_car_fuse_readable(void)
 {
+	step("FUSE_READABLE");
 }
 
 void switch_mc_errors_resume(void)

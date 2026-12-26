@@ -25,7 +25,8 @@ struct BatchWork {
 
     static uint64_t product(uint64_t a, uint64_t b)
     {
-        return b && a > kSaturated / b ? kSaturated : std::min(kSaturated, a * b);
+        const __uint128_t p = __uint128_t(a) * __uint128_t(b);
+        return p >= kSaturated ? kSaturated : uint64_t(p);
     }
 
     bool add(uint64_t estimate, uint64_t limit = kLimit)

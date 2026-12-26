@@ -1,7 +1,5 @@
-# drivers/NativeSwitchBlock on the host: the SD driver's header-only engines against models (ADMA2 descriptor tables
-# and their staging, the SD card's register decoders and command encodings, the client copy through copypv, read-chain
-# merging, the cryptex direct read map and prefetch runs), and guards on what NativeSwitchBlock.cpp and
-# SwitchCryptex.cpp do with them (*_source_test: the drivers themselves are not built for the host).
+# drivers/NativeSwitchBlock on the host: header-only engines against models and source guards on NativeSwitchBlock.cpp
+# and SwitchCryptex.cpp.
 #
 #   bazel test //drivers/NativeSwitchBlock/test:all
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
@@ -10,58 +8,142 @@ load("//bazel/testing:defs.bzl", "host_test")
 
 lint_files()
 
-# The installer's card checks test their layouts against the same model cards the kernel's rules are tested on.
 exports_files(
     ["sd_card_model.h"],
     visibility = ["//install:__subpackages__"],
 )
 
-# The randomized tests run their thousands of cases at -O1 (as the cryptex map's always did): ASan at -O0 took
-# minutes.
-host_test(
-    name = "sd_adma_test",
-    srcs = [
-        "sd_adma_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchAdma.h",
-    ],
-    copts = ["-O1"],
-)
+RELEASE_COPTS = [
+    "-O1",
+    "-UDEVELOPMENT",
+    "-DDEVELOPMENT=0",
+    "-UDEBUG",
+    "-DDEBUG=0",
+    "-DSWITCH_STATS_IO=0",
+]
 
-host_test(
-    name = "sd_card_test",
-    srcs = [
-        "sd_card_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdCard.h",
-    ],
-)
+SD = "//drivers/NativeSwitchBlock:"
 
-host_test(
-    name = "sd_bus_test",
-    srcs = [
-        "sd_bus_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdBus.h",
-    ],
-)
+# The randomized tests run their thousands of cases at -O1 (ASan at -O0 takes minutes).
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + srcs,
+    copts = copts,
+) for name, srcs, copts in [
+    (
+        "sd_adma_test",
+        [SD + "SwitchAdma.h"],
+        ["-O1"],
+    ),
+    (
+        "sd_card_test",
+        [SD + "SwitchSdCard.h"],
+        [],
+    ),
+    (
+        "sd_bus_test",
+        [SD + "SwitchSdBus.h"],
+        [],
+    ),
+    (
+        "sd_io_test",
+        [SD + "SwitchSdIo.h"],
+        [],
+    ),
+    (
+        "sd_trim_test",
+        [SD + "SwitchSdTrim.h"],
+        [],
+    ),
+    (
+        "sd_queue_test",
+        [
+            SD + "SwitchQueue.h",
+            SD + "SwitchSdWriteFence.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "sd_pick_test",
+        [
+            "sd_pick_model.h",
+            SD + "SwitchQueue.h",
+            SD + "SwitchSdPick.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "sd_fence_test",
+        [
+            "sd_pick_model.h",
+            SD + "SwitchQueue.h",
+            SD + "SwitchSdPick.h",
+            SD + "SwitchSdWriteFence.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "sd_pool_test",
+        [
+            SD + "SwitchSdPool.h",
+            SD + "SwitchQueue.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "sd_read_ahead_test",
+        [
+            "sd_read_ahead_model.h",
+            SD + "SwitchSdReadAhead.h",
+        ],
+        [],
+    ),
+    (
+        "sd_window_test",
+        [
+            SD + "SwitchSdWindow.h",
+            SD + "SwitchSdWriteFence.h",
+        ],
+        [],
+    ),
+    (
+        "sd_root_test",
+        [
+            "//diagnostics/switch:storage/fat32.h",
+            "//diagnostics/switch:storage/partition.h",
+            SD + "SwitchSdRoot.h",
+            SD + "SwitchSdWindow.h",
+        ],
+        [],
+    ),
+    (
+        "sd_pipeline_test",
+        [
+            SD + "SwitchAdma.h",
+            SD + "SwitchSdBus.h",
+            SD + "SwitchSdCard.h",
+            SD + "SwitchSdPipeline.h",
+            SD + "SwitchSdWait.h",
+        ],
+        [],
+    ),
+    (
+        "sd_ring_test",
+        [SD + "SwitchSdRing.h"],
+        ["-O1"],
+    ),
+    (
+        "sd_clock_test",
+        [SD + "SwitchSdClock.h"],
+        [],
+    ),
+    (
+        "sd_flush_policy_test",
+        [SD + "SwitchSdFlushPolicy.h"],
+        [],
+    ),
+]]
 
-# The request accounting's histograms, line and totals (debug kernels' SwitchSD io line and kern.switch_sd).
-host_test(
-    name = "sd_io_test",
-    srcs = [
-        "sd_io_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdIo.h",
-    ],
-)
-
-host_test(
-    name = "sd_trim_test",
-    srcs = [
-        "sd_trim_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdTrim.h",
-    ],
-)
-
-# copypv's flag values, from the XNU the driver links against (its osfmk/vm/pmap.h): the seven the helper and the test
-# use, each required.
 genrule(
     name = "xnu_pmap_flags",
     testonly = True,
@@ -89,84 +171,9 @@ host_test(
     name = "sd_client_copy_test",
     srcs = [
         "sd_client_copy_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchClientCopy.h",
+        SD + "SwitchClientCopy.h",
     ],
     deps = [":xnu_pmap_flags_header"],
-)
-
-host_test(
-    name = "sd_queue_test",
-    srcs = [
-        "sd_queue_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchQueue.h",
-        "//drivers/NativeSwitchBlock:SwitchSdWriteFence.h",
-    ],
-    copts = ["-O1"],
-)
-
-# The worker's choice of chain in a model of the card, against the rule it replaced.
-host_test(
-    name = "sd_pick_test",
-    srcs = [
-        "sd_pick_model.h",
-        "sd_pick_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchQueue.h",
-        "//drivers/NativeSwitchBlock:SwitchSdPick.h",
-    ],
-    copts = ["-O1"],
-)
-
-# The write fence end to end in the same model: synchronizes beginning mid-run, on both windows, both merge paths.
-host_test(
-    name = "sd_fence_test",
-    srcs = [
-        "sd_pick_model.h",
-        "sd_fence_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchQueue.h",
-        "//drivers/NativeSwitchBlock:SwitchSdPick.h",
-    ],
-    copts = ["-O1"],
-)
-
-host_test(
-    name = "sd_pool_test",
-    srcs = [
-        "sd_pool_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdPool.h",
-        "//drivers/NativeSwitchBlock:SwitchQueue.h",
-    ],
-    copts = ["-O1"],
-)
-
-host_test(
-    name = "sd_window_test",
-    srcs = [
-        "sd_window_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdWindow.h",
-        "//drivers/NativeSwitchBlock:SwitchSdWriteFence.h",
-    ],
-)
-
-host_test(
-    name = "sd_root_test",
-    srcs = [
-        "sd_root_test.cpp",
-        "//diagnostics/switch:storage/fat32.h",
-        "//diagnostics/switch:storage/partition.h",
-        "//drivers/NativeSwitchBlock:SwitchSdRoot.h",
-        "//drivers/NativeSwitchBlock:SwitchSdWindow.h",
-    ],
-)
-
-host_test(
-    name = "sd_pipeline_test",
-    srcs = [
-        "sd_pipeline_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchAdma.h",
-        "//drivers/NativeSwitchBlock:SwitchSdBus.h",
-        "//drivers/NativeSwitchBlock:SwitchSdCard.h",
-        "//drivers/NativeSwitchBlock:SwitchSdPipeline.h",
-    ],
 )
 
 host_test(
@@ -174,43 +181,39 @@ host_test(
     size = "medium",
     srcs = [
         "cryptex_map_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchCryptexMap.h",
+        SD + "SwitchCryptexMap.h",
     ],
     copts = ["-O2"],
 )
 
-# The direct read map's block cache against a model (random traffic with failing reads and retirements).
-host_test(
-    name = "cryptex_cache_test",
-    srcs = [
-        "cryptex_cache_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchCryptexCache.h",
-    ],
-    copts = ["-O1"],
-)
+# Debug + release (stats compiled out) cache tests.
+[host_test(
+    name = name + suffix,
+    srcs = [name + "_test.cpp"] + hdrs,
+    copts = RELEASE_COPTS if release else ["-O1"],
+    defines = ["KERNEL"] if release else [],
+) for name, hdrs in [
+    (
+        "cryptex_cache",
+        [SD + "SwitchCryptexCache.h"],
+    ),
+    (
+        "sd_block_cache",
+        [SD + "SwitchBlockCache.h"],
+    ),
+    (
+        "sd_warm_cache",
+        [
+            SD + "SwitchBlockCache.h",
+            SD + "SwitchBlockLz4.h",
+            SD + "SwitchWarmBlockCache.h",
+        ],
+    ),
+] for suffix, release in [
+    ("_test", False),
+    ("_release_test", True),
+]]
 
-# The same cache as a release kernel compiles it (its stats compiled out), less the two cases that count those stats.
-host_test(
-    name = "cryptex_cache_release_test",
-    srcs = [
-        "cryptex_cache_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchCryptexCache.h",
-    ],
-    args = ["--gtest_filter=-CryptexCache.AColdMissReadsItsWholeWindowOnceAndNeighboursWaitForIt:" +
-            "CryptexCache.ReadAheadReadsExactlyItsBlocksAndRequestsFindThem"],
-    copts = [
-        "-O1",
-        "-UDEVELOPMENT",
-        "-DDEVELOPMENT=0",
-        "-UDEBUG",
-        "-DDEBUG=0",
-        "-DSWITCH_STATS_IO=0",
-    ],
-    defines = ["KERNEL"],
-)
-
-# --- Source guards: what the drivers (not built for the host) do with the engines above --------------------------------
-# (At -O1: std::regex over a 5000-line source is slow at -O0 with ASan.)
 cc_library(
     name = "source_checks",
     testonly = True,
@@ -218,118 +221,103 @@ cc_library(
     deps = ["@googletest//:gtest"],
 )
 
-host_test(
-    name = "sd_adma_source_test",
-    srcs = ["sd_adma_source_test.cpp"],
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + extra_srcs,
     copts = ["-O1"],
-    data = [
-        "//drivers/NativeSwitchBlock:SwitchAdma.h",
-        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
-    ],
+    data = data,
     deps = [":source_checks"],
-)
+) for name, extra_srcs, data in [
+    (
+        "sd_adma_source_test",
+        [],
+        [
+            SD + "SwitchAdma.h",
+            SD + "NativeSwitchBlock.cpp",
+        ],
+    ),
+    (
+        "sd_bus_source_test",
+        [],
+        [SD + "NativeSwitchBlock.cpp"],
+    ),
+    (
+        "sd_card_source_test",
+        [],
+        [
+            SD + "NativeSwitchBlock.cpp",
+            SD + "SwitchSdCacheHost.h",
+            "//kernel/xnu-10063.141.1/osfmk:vm/vm_pageout.c",
+            "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
+        ],
+    ),
+    (
+        "sd_client_copy_source_test",
+        [],
+        [SD + "NativeSwitchBlock.cpp"],
+    ),
+    (
+        "sd_queue_source_test",
+        [],
+        [SD + "NativeSwitchBlock.cpp"],
+    ),
+    (
+        "sd_pool_source_test",
+        [],
+        [
+            SD + "SwitchSdPool.h",
+            SD + "NativeSwitchBlock.cpp",
+        ],
+    ),
+    (
+        "sd_card_detect_test",
+        [SD + "SwitchSdCardDetect.h"],
+        [
+            SD + "NativeSwitchBlock.cpp",
+            "//drivers/TegraGPIO:TegraGPIO.cpp",
+            "//drivers/TegraGPIO:TegraGPIO.h",
+        ],
+    ),
+    (
+        "sd_root_source_test",
+        [],
+        [SD + "NativeSwitchBlock.cpp"],
+    ),
+    (
+        "cryptex_source_test",
+        [],
+        [
+            SD + "SwitchCryptex.cpp",
+            SD + "SwitchCryptexCache.h",
+            "//diagnostics/switch:SwitchRawMount.h",
+        ],
+    ),
+]]
 
-host_test(
-    name = "sd_bus_source_test",
-    srcs = ["sd_bus_source_test.cpp"],
-    copts = ["-O1"],
-    data = ["//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp"],
-    deps = [":source_checks"],
-)
-
-host_test(
-    name = "sd_card_source_test",
-    srcs = ["sd_card_source_test.cpp"],
-    copts = ["-O1"],
-    data = ["//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp"],
-    deps = [":source_checks"],
-)
-
-host_test(
-    name = "sd_client_copy_source_test",
-    srcs = ["sd_client_copy_source_test.cpp"],
-    copts = ["-O1"],
-    data = ["//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp"],
-    deps = [":source_checks"],
-)
-
-host_test(
-    name = "sd_queue_source_test",
-    srcs = ["sd_queue_source_test.cpp"],
-    copts = ["-O1"],
-    data = ["//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp"],
-    deps = [":source_checks"],
-)
-
-# c37a9bd1c: the Priority feature on both devices, and the throttle both XNU trees keep on them.
 host_test(
     name = "sd_priority_source_test",
     srcs = ["sd_priority_source_test.cpp"],
     copts = ["-O1"],
     data = [
-        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
-        "//drivers/NativeSwitchBlock:SwitchCryptex.cpp",
+        SD + "NativeSwitchBlock.cpp",
+        SD + "SwitchCryptex.cpp",
         "//kernel/xnu-10063.141.1/bsd:vfs/vfs_subr.c",
         "//kernel/xnu-12377.121.6/bsd:vfs/vfs_subr.c",
     ],
 )
 
-host_test(
-    name = "sd_pool_source_test",
-    srcs = ["sd_pool_source_test.cpp"],
-    copts = ["-O1"],
-    data = [
-        "//drivers/NativeSwitchBlock:SwitchSdPool.h",
-        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
-    ],
-    deps = [":source_checks"],
-)
-
-host_test(
-    name = "sd_card_detect_test",
-    srcs = [
-        "sd_card_detect_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdCardDetect.h",
-    ],
-    copts = ["-O1"],
-    data = [
-        "//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp",
-        "//drivers/TegraGPIO:TegraGPIO.cpp",
-        "//drivers/TegraGPIO:TegraGPIO.h",
-    ],
-    deps = [":source_checks"],
-)
-
-host_test(
-    name = "sd_root_source_test",
-    srcs = ["sd_root_source_test.cpp"],
-    copts = ["-O1"],
-    data = ["//drivers/NativeSwitchBlock:NativeSwitchBlock.cpp"],
-    deps = [":source_checks"],
-)
-
-host_test(
-    name = "cryptex_source_test",
-    srcs = ["cryptex_source_test.cpp"],
-    copts = ["-O1"],
-    data = [
-        "//drivers/NativeSwitchBlock:SwitchCryptex.cpp",
-        "//diagnostics/switch:SwitchRawMount.h",
-    ],
-    deps = [":source_checks"],
-)
-
-# The shared volume's selection (SwitchSdVolume.cpp) and the strict GPT scan it runs, on cards sd_card_model.h builds.
 FILES_VOLUME_SRCS = [
     "sd_card_model.h",
     "//diagnostics/switch:storage/fat32.h",
     "//diagnostics/switch:storage/partition.c",
     "//diagnostics/switch:storage/partition.h",
-    "//diagnostics/switch:storage/sd_reference.c",
-    "//diagnostics/switch:storage/sd_reference.h",
-    "//drivers/NativeSwitchBlock:SwitchSdVolume.cpp",
-    "//drivers/NativeSwitchBlock:SwitchSdVolume.h",
-    "//drivers/NativeSwitchBlock:SwitchSdVolumeInternal.h",
+    "//kits/SwitchCRC:SwitchCRC.h",
+    "//kits/SwitchEndian:SwitchEndian.h",
+    "//kits/SwitchSDRef:sd_reference.c",
+    "//kits/SwitchSDRef:sd_reference.h",
+    SD + "SwitchSdVolume.cpp",
+    SD + "SwitchSdVolume.h",
+    SD + "SwitchSdVolumeInternal.h",
 ]
 
 host_test(
@@ -337,14 +325,12 @@ host_test(
     srcs = ["sd_files_volume_test.cpp"] + FILES_VOLUME_SRCS,
 )
 
-# setup()'s root rule and the shared volume's selection on the owner's 1 TB card, as read before the first install and
-# in the layouts the driver boots.
 host_test(
     name = "sd_layout_test",
     srcs = [
         "sd_layout_test.cpp",
-        "//drivers/NativeSwitchBlock:SwitchSdRoot.h",
-        "//drivers/NativeSwitchBlock:SwitchSdWindow.h",
+        SD + "SwitchSdRoot.h",
+        SD + "SwitchSdWindow.h",
     ] + FILES_VOLUME_SRCS,
     data = ["//install:testdata/switch-card-1tb.json"],
 )

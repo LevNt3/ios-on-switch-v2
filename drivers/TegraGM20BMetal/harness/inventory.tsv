@@ -318,7 +318,7 @@ MTLComputeCommandEncoder	setBuffers:offsets:withRange:	setBuffers:offsets:withRa
 MTLComputeCommandEncoder	setBytes:length:atIndex:	setBytes:length:atIndex:	I	21H461,24B119	raw
 MTLComputeCommandEncoder	setBytes:length:attributeStride:atIndex:	setBytes:length:attributeStride:atIndex:	I	24B119	raw
 MTLComputeCommandEncoder	setComputePipelineState:	setComputePipelineState:	I	21H461,24B119	raw
-MTLComputeCommandEncoder	setImageblockWidth:height:	setImageblockWidth:height:	I	21H461,24B119	refused
+MTLComputeCommandEncoder	setImageblockWidth:height:	setImageblockWidth:height:	I	21H461,24B119	raw
 MTLComputeCommandEncoder	setSamplerState:atIndex:	setSamplerState:atIndex:	I	21H461,24B119	raw
 MTLComputeCommandEncoder	setSamplerState:lodMinClamp:lodMaxClamp:atIndex:	setSamplerState:lodMinClamp:lodMaxClamp:atIndex:	I	24B119	raw
 MTLComputeCommandEncoder	setSamplerStates:lodMinClamps:lodMaxClamps:withRange:	setSamplerStates:lodMinClamps:lodMaxClamps:withRange:	I	21H461,24B119	raw

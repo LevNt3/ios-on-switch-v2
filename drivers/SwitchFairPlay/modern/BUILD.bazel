@@ -1,0 +1,28 @@
+load("@gazelle//:def.bzl", "gazelle")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files(subpackages = [])
+
+exports_files([
+    "go.mod",
+    "go.sum",
+    "go.work",
+    "unicorn-ios.patch",
+    "unicorn.BUILD.bazel",
+])
+
+gazelle(
+    name = "gazelle",
+    args = [
+        "-repo_root",
+        "drivers/SwitchFairPlay/modern",
+    ],
+    prefix = "github.com/londek/ipadecrypt",
+)
+
+alias(
+    name = "unicorn",
+    actual = "@unicorn//:unicorn",
+)

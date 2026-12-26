@@ -1,0 +1,41 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "unicorn",
+    srcs = [
+        "archive.go",
+        "archive_7z_windows.go",
+        "archive_tar_zstd.go",
+        "archive_unix.go",
+        "archive_zip.go",
+        "artifact.go",
+        "cache.go",
+        "cache_runtime.go",
+        "engine.go",
+        "engine_config.go",
+        "hook.go",
+        "library.go",
+        "library_ios.go",
+        "library_prepare_windows.go",
+        "library_prepare_windows_amd64.go",
+        "library_prepare_windows_arm64.go",
+        "library_prepare_windows_other.go",
+        "library_unix.go",
+        "library_windows.go",
+        "memory_guard.go",
+        "runtime_library_default.go",
+        "runtime_library_windows_arm64.go",
+        "runtime_patch.go",
+    ],
+    importpath = "github.com/londek/ipadecrypt/internal/sap/unicorn",
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+    deps = [
+        "@com_github_ebitengine_purego//:purego",
+        "@com_github_klauspost_compress//zstd",
+    ] + select({
+        "@rules_go//go/platform:windows": [
+            "@com_github_bodgit_sevenzip//:sevenzip",
+        ],
+        "//conditions:default": [],
+    }),
+)

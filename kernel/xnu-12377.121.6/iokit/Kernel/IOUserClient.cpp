@@ -3684,8 +3684,27 @@ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
 static bool
 native_sandbox_allow_get_property(IORegistryEntry * entry, const char * property_name)
 {
-	return entry && property_name && !strcmp(property_name, "gpu-core-count") &&
-	       entry->metaCast("AGXAccelerator");
+	if (!entry || !property_name) {
+		return false;
+	}
+	if ((!strcmp(property_name, "gpu-core-count") ||
+	    !strcmp(property_name, "MetalPluginName") ||
+	    !strcmp(property_name, "MetalPluginClassName") ||
+	    !strcmp(property_name, "IOGLESBundleName") ||
+	    !strcmp(property_name, "IOClass") ||
+	    !strcmp(property_name, "model")) &&
+	    entry->metaCast("AGXAccelerator")) {
+		return true;
+	}
+	if ((!strcmp(property_name, "PrimaryUsagePage") ||
+	    !strcmp(property_name, "PrimaryUsage") ||
+	    !strcmp(property_name, "DeviceUsagePairs")) &&
+	    (entry->metaCast("SwitchHIDDevice") ||
+	    entry->metaCast("SwitchJoyConButtons") ||
+	    entry->metaCast("SwitchJoyConDevice"))) {
+		return true;
+	}
+	return false;
 }
 #endif
 

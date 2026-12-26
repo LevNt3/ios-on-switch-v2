@@ -178,11 +178,7 @@ struct MetalBenchmarkTest: HWTest {
         let target = try gpu.texture(.bgra8Unorm, width, height)
         let solid = try gpu.render(fragment: "solid_fragment", format: .bgra8Unorm)
         let fill = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(solid)
             for index in 0 ..< draws {
                 GPU.draw(encoder, corners: GPU.fullScreen, color: SIMD4(Float(index) / Float(draws), 0.5, 0.25, 1))

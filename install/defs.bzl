@@ -4,6 +4,7 @@ load("//ipsw:defs.bzl", _ipsw_pins = "ipsw_pins")
 load("//ipsw:ipsw.bzl", "IpswInfo")
 load("//kernel:prelink.bzl", "PRELINK")
 load("//kernel/rules:kernel.bzl", "KernelObjectsInfo")
+load(":translated.bzl", "DeltaInfo", "TranslatedCryptexInfo")
 
 # The selected IPSW kind's member pins as JSON (//ipsw:defs.bzl).
 ipsw_pins = _ipsw_pins
@@ -182,34 +183,6 @@ release_prelink = rule(
     },
 )
 
-def _release_tree_impl(ctx):
-    out = ctx.actions.declare_directory(ctx.label.name)
-    commands, inputs = [], []
-    for target, destination in ctx.attr.files.items():
-        for f in target.files.to_list():
-            inputs.append(f)
-            where = destination if len(target.files.to_list()) == 1 else destination + "/" + f.basename
-            commands.append('/bin/mkdir -p "$1/{parent}" && /bin/cp -RL "{src}" "$1/{dest}"'.format(
-                parent = where.rpartition("/")[0],
-                src = f.path,
-                dest = where,
-            ))
-    ctx.actions.run_shell(
-        command = "set -e\n" + "\n".join(commands),
-        arguments = [out.path],
-        inputs = inputs,
-        outputs = [out],
-        mnemonic = "ReleaseTree",
-        progress_message = "Laying out %{label}",
-    )
-    return [DefaultInfo(files = depset([out]))]
-
-release_tree = rule(
-    implementation = _release_tree_impl,
-    attrs = {"files": attr.label_keyed_string_dict(allow_files = True, doc = "each target's file(s) -> its path")},
-    doc = "A directory with each target at the path //:image reads it from (one release asset).",
-)
-
 def _rlocation(ctx, f):
     return f.short_path[3:] if f.short_path.startswith("../") else ctx.workspace_name + "/" + f.short_path
 
@@ -217,6 +190,22 @@ def _image_inputs_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name + ".json")
     paths, files = {}, []
     for name, target in ctx.attr.inputs.items():
+        if DeltaInfo in target:
+            delta = target[DeltaInfo]
+            if delta.role == "os":
+                # image.py passes delta_os directly as a directory (unlike cryptex deltas, whose manifest it dirnames).
+                paths[name] = _rlocation(ctx, delta.manifest).rpartition("/")[0]
+                files.extend(delta.metadata)
+                files.extend(delta.file_dirs)
+            else:
+                paths[name] = _rlocation(ctx, delta.manifest)
+                files.extend(delta.metadata)
+            continue
+        if TranslatedCryptexInfo in target:
+            cryptex = target[TranslatedCryptexInfo]
+            paths[name] = _rlocation(ctx, cryptex.image)
+            files.extend([cryptex.image, cryptex.sha256])
+            continue
         found = target[DefaultInfo].files.to_list()
         if len(found) > 1:
             fail("{} ({}) must be one file or directory, not {}".format(name, target.label, len(found)))

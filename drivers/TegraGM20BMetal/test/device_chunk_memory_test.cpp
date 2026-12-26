@@ -2,7 +2,9 @@
 #include "device_harness.h"
 #include "../grow_ahead.h"
 #include <mach/mach.h>
+#include <pthread.h>
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -191,9 +193,124 @@ TEST(ClientChunkMemory, AClientGrowsAheadFromItsSecondStallOnlyBelowEightyPercen
         }
         EXPECT_EQ(h.chunkCount, room ? 3u : 2u)
             << (room ? "one chunk ahead of need" : "no chunk ahead at 80% of its limit");
+        if (room) {
+            buffers.emplace_back();
+            ASSERT_TRUE(dev.createBuffer(kSmall, buffers.back()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            ASSERT_TRUE(dev.held(h, true));
+            EXPECT_EQ(h.chunkCount, 3u) << "doubling must not cascade past one chunk ahead";
+        }
         for (gm20b::Buffer &b : buffers)
             dev.destroyBuffer(b);
     }
+}
+
+namespace {
+
+// The pool's grower, held as it asks the kernel for a chunk until a trim (the release memory pressure and the going-clean
+// warning run) has returned: the order a busy system can give them
+struct GrowerHold {
+    std::mutex lock;
+    std::condition_variable changed;
+    bool trimmed = false;
+    int held = 0;
+};
+
+GrowerHold &growerHold()
+{
+    static GrowerHold *h = new GrowerHold;
+    return *h;
+}
+
+constexpr auto kGrowerBound = std::chrono::seconds(10);
+
+int holdTheGrowerUntilTheTrim(uint32_t method, const void *)
+{
+    char name[64] = "";
+    pthread_getname_np(pthread_self(), name, sizeof name);
+    if (method != TegraGM20BMethodBoAlloc || strcmp(name, "com.brunostjohn.switch.gm20b.pool") != 0)
+        return KERN_SUCCESS;
+    GrowerHold &h = growerHold();
+    std::unique_lock<std::mutex> l(h.lock);
+    h.held++;
+    h.changed.notify_all();
+    h.changed.wait_for(l, kGrowerBound, [&] {
+        return h.trimmed;
+    });
+    return KERN_SUCCESS;
+}
+
+}  // namespace
+
+// A client whose grower runs (from its second stall), its pool's resources made with `makeOne` until the pool asks the
+// grower for a chunk ahead; the grower held as it asks the kernel for it until a trim has returned. The chunk it made
+// then is given back, not left mapped until the next release.
+template <class Make> void trimAsTheGrowerMakes(Make makeOne)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    dev.footprintProbe = [](uint64_t &footprint, uint64_t &available) {
+        footprint = 10ull << 20;
+        available = 990ull << 20;
+        return true;
+    };
+    std::vector<gm20b::Buffer> buffers;
+    std::vector<gm20b::Texture> textures;
+    gm20b::Device::Held h;
+    do {
+        buffers.emplace_back();
+        ASSERT_TRUE(dev.createBuffer(64 << 10, buffers.back()));
+        ASSERT_TRUE(dev.held(h, true));
+    } while (h.chunkCount < 2 && buffers.size() < 4096);
+    ASSERT_TRUE(dev.growerRunning());
+    ASSERT_TRUE(gm20b::DeviceHarness::grown(dev, kGrowerBound));
+    GrowerHold &hold = growerHold();
+    {
+        std::lock_guard<std::mutex> l(hold.lock);
+        hold.held = 0;
+        hold.trimmed = false;
+    }
+    kernel_model::arriving.store(holdTheGrowerUntilTheTrim, std::memory_order_release);
+    for (int made = 0; made < 4096 && !gm20b::DeviceHarness::growAsked(dev); made++)
+        ASSERT_TRUE(makeOne(dev, buffers, textures));
+    {
+        std::unique_lock<std::mutex> l(hold.lock);
+        ASSERT_TRUE(hold.changed.wait_for(l, kGrowerBound, [&] {
+            return hold.held > 0;
+        })) << "the grower was not asked for a chunk ahead";
+    }
+    for (gm20b::Buffer &b : buffers)
+        dev.destroyBuffer(b);
+    for (gm20b::Texture &t : textures)
+        dev.destroyTexture(t);
+    dev.trim();
+    {
+        std::lock_guard<std::mutex> l(hold.lock);
+        hold.trimmed = true;
+        hold.changed.notify_all();
+    }
+    ASSERT_TRUE(gm20b::DeviceHarness::grown(dev, kGrowerBound)) << "the held grow did not end";
+    kernel_model::arriving.store(nullptr, std::memory_order_release);
+    ASSERT_TRUE(dev.held(h, true));
+    EXPECT_EQ(h.chunks, 0u) << "the chunk the grower finished after the trim stays mapped";
+}
+
+TEST(ClientChunkMemory, AChunkTheGrowerMakesAsATrimRunsIsGivenBack)
+{
+    trimAsTheGrowerMakes([](gm20b::Device &dev, std::vector<gm20b::Buffer> &buffers, std::vector<gm20b::Texture> &) {
+        buffers.emplace_back();
+        return dev.createBuffer(64 << 10, buffers.back());
+    });
+}
+
+TEST(ClientChunkMemory, ATiledChunkTheGrowerMakesAsATrimRunsIsGivenBack)
+{
+    trimAsTheGrowerMakes([](gm20b::Device &dev, std::vector<gm20b::Buffer> &, std::vector<gm20b::Texture> &textures) {
+        textures.emplace_back();
+        return dev.createTexture(256, 256, kBgra8, textures.back(), false, true);
+    });
 }
 
 namespace {
@@ -578,6 +695,172 @@ TEST(ClientChunkMemory, ModelEnforcesCpuLeaseParkRefusalAndParkedVmBindOverlap)
     EXPECT_EQ(IOConnectCallStructMethod(kernel_model::kFirstConnection, TegraGM20BMethodVmBind, &bindIn, sizeof bindIn,
                                         nullptr, nullptr),
               kIOReturnNotReady);
+}
+
+TEST(ClientChunkMemory, StandaloneVolatileBuffersAndTexturesParkOnTrimAndUnparkResidentOrReclaimed)
+{
+    kernel_model::model = {};
+    kernel_model::model.infoFlags |= TegraGM20BInfoBoPark;
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+
+    gm20b::Buffer buf;
+    gm20b::Texture tex;
+    ASSERT_TRUE(dev.createBuffer(128 << 10, buf, false, true));
+    ASSERT_TRUE(dev.createTexture(512, 512, kBgra8, tex, false, true));
+    const uint64_t bufVa = buf.va, texVa = tex.va;
+    uint8_t *const bufCpu = buf.cpu;
+    uint8_t *const texCpu = tex.cpu;
+    ASSERT_NE(bufCpu, nullptr);
+    ASSERT_NE(texCpu, nullptr);
+    bufCpu[0] = 0x42;
+
+    using P = gm20b::Device::PurgeState;
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::KeepCurrent), P::NonVolatile);
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::Volatile), P::NonVolatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::Volatile), P::NonVolatile);
+
+    const unsigned parksBefore = model.parkCalls;
+    dev.trim();
+    EXPECT_GE(model.parkCalls, parksBefore + 2u);
+    gm20b::Device::Held h = {};
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_EQ(h.chunks, 0u);
+    EXPECT_EQ(pageProtection(bufCpu), VM_PROT_READ | VM_PROT_WRITE);
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::KeepCurrent), P::Volatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::KeepCurrent), P::Volatile);
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::NonVolatile), P::Volatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::NonVolatile), P::Volatile);
+    EXPECT_EQ(buf.va, bufVa);
+    EXPECT_EQ(buf.cpu, bufCpu);
+    EXPECT_EQ(tex.va, texVa);
+    EXPECT_EQ(tex.cpu, texCpu);
+    EXPECT_EQ(bufCpu[0], 0x42);
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::Volatile), P::NonVolatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::Volatile), P::NonVolatile);
+    dev.trim();
+    const std::vector<uint64_t> parkedHandles = model.parkedOrder;
+    ASSERT_GE(parkedHandles.size(), 2u);
+    ASSERT_EQ(model.reclaimAllParked(), parkedHandles.size());
+
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::NonVolatile), P::Empty);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::NonVolatile), P::Empty);
+    EXPECT_GE(model.unparkReclaimed, 2u);
+    for (uint64_t handle : parkedHandles)
+        EXPECT_EQ(model.bos.count(handle), 0u);
+    EXPECT_EQ(buf.va, bufVa);
+    EXPECT_EQ(buf.cpu, bufCpu);
+    bufCpu[0] = 0x77;
+    EXPECT_EQ(bufCpu[0], 0x77);
+    EXPECT_EQ(model.badUnmaps, 0u);
+
+    const unsigned parksBeforeEmpty = model.parkCalls;
+    EXPECT_EQ(dev.setBufferPurgeable(buf, P::Empty, true), P::NonVolatile);
+    EXPECT_EQ(dev.setTexturePurgeable(tex, P::Empty, true), P::NonVolatile);
+    EXPECT_GE(model.parkCalls, parksBeforeEmpty + 2u);
+    dev.destroyBuffer(buf);
+    dev.destroyTexture(tex);
+    EXPECT_TRUE(model.parkedOrder.empty());
+    EXPECT_EQ(model.badUnmaps, 0u);
+}
+
+TEST(ClientChunkMemory, ClientBaselineChunkSizesAreBounded)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    gm20b::Buffer small;
+    ASSERT_TRUE(dev.createBuffer(16 << 10, small, false, true));
+    gm20b::Device::Held h = {};
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_EQ(h.chunks, 256u << 10);
+
+    std::vector<gm20b::Buffer> many(10);
+    for (gm20b::Buffer &b : many)
+        ASSERT_TRUE(dev.createBuffer(256 << 10, b, false, true));
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_LE(h.chunks, 4u << 20);
+
+    for (gm20b::Buffer &b : many)
+        dev.destroyBuffer(b);
+    dev.destroyBuffer(small);
+}
+
+TEST(ClientChunkMemory, ClientFirstChunkStaysBoundedWithHighFootprintLimit)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    dev.footprintProbe = [](uint64_t &footprint, uint64_t &available) {
+        footprint = 10ull << 20;
+        available = 990ull << 20;
+        return true;
+    };
+    gm20b::Buffer small;
+    ASSERT_TRUE(dev.createBuffer(16 << 10, small, false, true));
+    gm20b::Device::Held h = {};
+    ASSERT_TRUE(dev.held(h, false));
+    EXPECT_EQ(h.chunks, 256u << 10);
+    dev.destroyBuffer(small);
+}
+
+TEST(ClientChunkMemory, ShrinkIdleRingsReclaimsOversizedClientRings)
+{
+    kernel_model::model = {};
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    const auto totalRingBytes = [&] {
+        uint64_t bytes = 0;
+        for (const auto &[handle, bo] : kernel_model::model.bos)
+            if (!bo.import && !bo.cached)
+                bytes += bo.bytes;
+        return bytes;
+    };
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    const uint64_t baseline = totalRingBytes();
+    gm20b::Buffer scratch;
+    ASSERT_TRUE(dev.createBuffer(4096, scratch, false, true));
+    gm20b::BlitEncoder *b = cb->blit();
+    ASSERT_NE(b, nullptr);
+    for (uint32_t i = 0; i < 6000; ++i)
+        b->fillBytes(scratch.va, 64, uint8_t(i));
+    b->end();
+    uint32_t seq = 0;
+    ASSERT_TRUE(cb->commit(seq));
+    ASSERT_TRUE(dev.wait(seq));
+    const uint64_t grown = totalRingBytes();
+    ASSERT_GT(grown, baseline);
+    dev.shrinkIdleRings();
+    const uint64_t shrunk = totalRingBytes();
+    EXPECT_LT(shrunk, grown);
+    EXPECT_EQ(shrunk, baseline);
+    dev.destroyBuffer(scratch);
+}
+
+TEST(ClientChunkMemory, KeepPlainIfIdleWithdrawsPendingMoveWithoutBlocking)
+{
+    kernel_model::model = {};
+    kernel_model::model.infoFlags |= TegraGM20BInfoCompression;
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    gm20b::Texture tex;
+    ASSERT_TRUE(dev.createTexture(128, 128, kBgra8, tex, false, true));
+    ASSERT_FALSE(tex.comptags);
+    ASSERT_TRUE(dev.wantCompressed(tex, 0x05, &tex));
+    EXPECT_TRUE(dev.wantsCompressed(tex));
+    EXPECT_TRUE(dev.keepPlainIfIdle(tex));
+    EXPECT_FALSE(dev.wantsCompressed(tex));
+    EXPECT_TRUE(dev.keepPlainIfIdle(tex));
+    dev.destroyTexture(tex);
 }
 
 }  // namespace

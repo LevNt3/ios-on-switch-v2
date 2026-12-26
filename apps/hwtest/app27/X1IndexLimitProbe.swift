@@ -34,11 +34,7 @@ enum X1IndexLimitProbe {
         let vertices = corners.map { CAState.Vertex($0.0, $0.1, u: 0, v: 0, color: white) }
         let indices = try gpu.buffer([UInt16]([1, 2, 3, 4, 5, 5, 5, 5]))
         let batch = try await gpu.run(forms: "index=8") { commands in
-            let descriptor = MTLRenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = target
-            descriptor.colorAttachments[0].loadAction = .clear
-            descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            descriptor.colorAttachments[0].storeAction = .store
+            let descriptor = GPU.pass(target, clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
             descriptor.colorAttachments[1].texture = scratch
             descriptor.colorAttachments[1].loadAction = .clear
             descriptor.colorAttachments[1].storeAction = .dontCare

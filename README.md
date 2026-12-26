@@ -69,8 +69,8 @@ applies two binary patches:
 
 - Driving the LCD backlight from `drivers/SwitchBrightness/TegraPanel.cpp`: `_tegra_panel_set_brightness` writes the
   level to `PWM0`, and `_tegra_panel_boot_brightness` reads back the level Hekate left there.
-  `_tegra_panel_power_off` and `_tegra_panel_power_on` are patched to `mov w0, #0; ret`, because the OLED commands they
-  send mean nothing to this panel. The backlight therefore stays on until the console powers off.
+  `_tegra_panel_power_off` and `_tegra_panel_power_on` send OLED commands this panel does not understand, so they are
+  patched to `mov w0, #0; ret` and the backlight stays on until the console powers off.
 - Preserving the V2 LCD backlight in `SwitchThermal::fanPowerOn()` (`drivers/SwitchPower/SwitchThermal.cpp`): writing
   `RST_DEV_L_SET` (`CAR +0x300`) or `CLK_ENB_L_CLR` (`CAR +0x324`) resets the shared PWM controller and kills `PWM0`.
   The patcher NOPs both stores while leaving `CLK_SOURCE_PWM`, `CLK_ENB_L_SET`, and `RST_DEV_L_CLR` intact for `PWM1`.
@@ -82,6 +82,12 @@ During Linux packaging, `tools/v2_linux_build.sh` also makes three board-level c
 - Preserves `"nintendo,aula"` in the generated Apple Device Tree so `switch_idle_board()` stays active in the prebuilt
   XNU kernel.
 - Writes `switch-no-sleep=1` to `bootargs.txt`. Leave it there: suspend panics on any panel but the OLED's.
+
+The source tree is newer than the kernel these steps boot. Upstream's last published `release-assets` are from
+27 November 2026, and their kernel only fits the loader and overlay manifest of that time, so the script and the
+baseline workflow take those from the commit in `tools/v2_release_base.txt`. Newer kernel and driver changes, including
+the source versions of the two patches above, need a kernel built on a Mac. When you move to newer release assets,
+update that commit with them.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -116,8 +122,8 @@ APFS image without touching `bl33.bin` or recompiling XNU, and uploads three art
   `installd` built for `21H461`.
 - `ios17-release-assets`: the verified prebuilt archive bundle (`SHA256SUMS`, `image-inputs.tar`, `sd.zip`).
 
-The image and the release bundle contain Apple's files and the artifacts of a public repository can be downloaded by
-anyone, so they expire after a day. Download them as soon as the run finishes, then delete them from the run's page.
+The artifacts contain Apple's files, and anyone can download the artifacts of a public repository. They expire after a
+day; download them as soon as the run finishes, then delete them from the run's page.
 
 Download `ios17-launchd-and-installd` into `./build-inputs/launchd-dir/`.
 

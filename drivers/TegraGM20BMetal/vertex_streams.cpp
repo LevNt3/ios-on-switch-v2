@@ -17,8 +17,6 @@ enum : uint32_t {
     kLimitMethods = NVB197_SET_VERTEX_STREAM_LIMIT_A_A(1) - NVB197_SET_VERTEX_STREAM_LIMIT_A_A(0),
 };
 
-constexpr uint64_t kBytesChunk = 0x100;  // a setBytes binding's upload block (m2v's)
-
 }  // namespace
 
 void RenderEncoder::bindStreams(Push &p, const Pipeline &pl, bool indexed, uint32_t vFirst, uint32_t count)
@@ -39,9 +37,9 @@ void RenderEncoder::bindStreams(Push &p, const Pipeline &pl, bool indexed, uint3
 void RenderEncoder::bindStream(Push &p, uint32_t stream, uint8_t slot, uint32_t stride, bool bindStride, bool indexed,
                                uint32_t vFirst, uint32_t count)
 {
-    const Bound &b = bufs_[1][slot];
+    const Bound &b = bufs_[0][slot];
     // the stream ends where the bound bytes end: a setBytes chunk or the buffer's end
-    uint64_t location = b.va, bytes = b.buffer ? b.size : (b.size + kBytesChunk - 1) & ~(kBytesChunk - 1);
+    uint64_t location = b.va, bytes = b.size;
     if (!location || !bytes) {  // none bound, or none of it left: NVK's empty stream (nvk_mme_bind_vb before Turing)
         location = dev_->zero_.va;
         bytes = 0;
@@ -56,6 +54,7 @@ void RenderEncoder::bindStream(Push &p, uint32_t stream, uint8_t slot, uint32_t 
         p.inc(kStreamLimit + kLimitMethods * stream, {uint32_t(limit >> 32), uint32_t(limit)});
         streamVa_[stream] = location;
         streamLimit_[stream] = limit;
+        streamsBound_ |= uint16_t(1u << stream);
     }
     if (bindStride) {
         const uint32_t fmt = kStreamEnable | stride;

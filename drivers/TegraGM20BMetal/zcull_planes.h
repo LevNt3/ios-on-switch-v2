@@ -14,8 +14,12 @@
 // it runs, so no region is ever loaded over a depth something else wrote, and none is loaded from a slot its store did
 // not fill (which kills the context: NVK).
 #pragma once
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <utility>
 #include <vector>
+#include "lock.h"
 #include "push.h"
 #include "stats.h"
 #include "zcull.h"
@@ -215,14 +219,206 @@ private:
 // taken by that range's job when no other job was submitted on the channel since (`submitted`, the channel's last
 // submission when parked, on channel `generation`)
 struct ZcullCarry {
+    // A depth's stored region kept for cross-CB reuse: persisted when a previous CB already stored it or when this
+    // depth has been loaded across CB boundaries, invalidated on any overlapping write, texture free, or channel reopen.
+    struct Persistent {
+        ZcullStored stored;
+        uint64_t writeGen = 0;
+        uint64_t channelGen = 0;
+        uint64_t lastUse = 0;
+    };
+
+    static constexpr uint64_t kPersistentOwner = ~uint64_t(0);
+    static constexpr size_t kMaxPersistent = 2;
+    static constexpr size_t kMaxWanted = 16;
+
     ZcullPlanes planes;
     const void *to = nullptr;
     uint64_t from = 0, owner = 0, generation = 0;
     uint32_t submitted = 0;
 
+    std::vector<Persistent> persistent;
+    std::vector<uint64_t> wantPersist;
+    uint64_t writeGen = 0;
+    uint64_t useSeq = 0;
+
+    // Cross-thread invalidation for destroyed zeta spans (Device::tiledFree under Device::lock_).
+    std::atomic<uint64_t> retiredGen{0};
+    uint64_t retiredSeen = 0;
+    UnfairMutex retiredLock;
+    bool retiredInvalidateAll = false;
+    std::vector<std::pair<uint64_t, uint64_t>> retiredRanges;
+
     bool live(uint64_t channelGeneration, uint32_t lastSubmitted) const
     {
         return to && generation == channelGeneration && submitted == lastSubmitted;
+    }
+
+    void noteRetiredRange(uint64_t va, uint64_t bytes)
+    {
+        if (!va || !bytes)
+            return;
+        {
+            std::lock_guard<UnfairMutex> l(retiredLock);
+            if (!retiredInvalidateAll) {
+                if (retiredRanges.size() >= 64) {
+                    retiredRanges.clear();
+                    retiredInvalidateAll = true;
+                } else {
+                    retiredRanges.emplace_back(va, bytes);
+                }
+            }
+        }
+        retiredGen.fetch_add(1, std::memory_order_release);
+    }
+
+    template <class Released> void drainRetired(uint64_t channelGen, Released released)
+    {
+        const uint64_t gen = retiredGen.load(std::memory_order_acquire);
+        if (gen != retiredSeen) {
+            std::vector<std::pair<uint64_t, uint64_t>> ranges;
+            bool invalidateAll = false;
+            {
+                std::lock_guard<UnfairMutex> l(retiredLock);
+                ranges.swap(retiredRanges);
+                invalidateAll = retiredInvalidateAll;
+                retiredInvalidateAll = false;
+                retiredSeen = gen;
+            }
+            if (invalidateAll) {
+                ++writeGen;
+                for (const Persistent &p : persistent)
+                    released(p.stored.slot);
+                persistent.clear();
+            } else {
+                for (const auto &[va, bytes] : ranges)
+                    invalidatePersistentRange(va, bytes, released);
+            }
+        }
+        for (auto it = persistent.begin(); it != persistent.end();) {
+            if (it->channelGen != channelGen) {
+                released(it->stored.slot);
+                it = persistent.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    template <class Released> void invalidatePersistentRange(uint64_t va, uint64_t bytes, Released released)
+    {
+        if (!va || !bytes)
+            return;
+        ++writeGen;
+        for (auto it = persistent.begin(); it != persistent.end();) {
+            const ZcullStored &s = it->stored;
+            if (va < s.memoryVa + s.memoryBytes && s.memoryVa < va + bytes) {
+                released(s.slot);
+                it = persistent.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void noteWanted(uint64_t zetaVa)
+    {
+        if (!zetaVa)
+            return;
+        auto it = std::find(wantPersist.begin(), wantPersist.end(), zetaVa);
+        if (it != wantPersist.end()) {
+            wantPersist.erase(it);
+        } else if (wantPersist.size() >= kMaxWanted) {
+            wantPersist.erase(wantPersist.begin());
+        }
+        wantPersist.push_back(zetaVa);
+    }
+
+    bool isWanted(uint64_t zetaVa) const
+    {
+        return zetaVa && std::find(wantPersist.begin(), wantPersist.end(), zetaVa) != wantPersist.end();
+    }
+
+    ZcullStored findPersistent(uint64_t zetaVa, uint64_t channelGen)
+    {
+        for (Persistent &p : persistent)
+            if (p.stored.zetaVa == zetaVa && p.stored.valid && p.channelGen == channelGen) {
+                p.lastUse = ++useSeq;
+                ZcullStored out = p.stored;
+                out.store = nullptr;
+                out.carried = true;
+                return out;
+            }
+        return {};
+    }
+
+    bool hasPersistentSlot(int slot) const
+    {
+        for (const Persistent &p : persistent)
+            if (p.stored.slot == slot)
+                return true;
+        return false;
+    }
+
+    int persistentSlotOf(uint64_t zetaVa, uint64_t channelGen) const
+    {
+        for (const Persistent &p : persistent)
+            if (p.stored.zetaVa == zetaVa && p.channelGen == channelGen)
+                return p.stored.slot;
+        return -1;
+    }
+
+    template <class Released> void evictSlot(int slot, Released released)
+    {
+        for (auto it = persistent.begin(); it != persistent.end(); ++it)
+            if (it->stored.slot == slot) {
+                released(it->stored.slot);
+                persistent.erase(it);
+                return;
+            }
+    }
+
+    template <class Released> int evictOldestPersistent(Released released)
+    {
+        if (persistent.empty())
+            return -1;
+        auto oldest = persistent.begin();
+        for (auto it = persistent.begin(); it != persistent.end(); ++it)
+            if (it->lastUse < oldest->lastUse)
+                oldest = it;
+        const int slot = oldest->stored.slot;
+        persistent.erase(oldest);
+        released(slot);
+        return slot;
+    }
+
+    template <class Released> void persistRegion(const ZcullStored &s, uint64_t channelGen, Released released)
+    {
+        if (!s.valid || !s.zetaVa || !s.memoryBytes || s.slot < 0)
+            return;
+        for (auto it = persistent.begin(); it != persistent.end();) {
+            if (it->stored.zetaVa == s.zetaVa || it->stored.slot == s.slot) {
+                if (it->stored.slot != s.slot)
+                    released(it->stored.slot);
+                it = persistent.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (persistent.size() >= kMaxPersistent)
+            evictOldestPersistent(released);
+        ZcullStored copy = s;
+        copy.store = nullptr;
+        copy.carried = true;
+        persistent.push_back({copy, ++writeGen, channelGen, ++useSeq});
+    }
+
+    ZcullPlanes persistentPlanes() const
+    {
+        ZcullPlanes out;
+        for (const Persistent &p : persistent)
+            out.stored(p.stored);
+        return out;
     }
 };
 

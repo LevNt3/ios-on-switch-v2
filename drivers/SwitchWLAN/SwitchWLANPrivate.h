@@ -11,12 +11,20 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 // Every device register access, for the host's msgbuf model (test/switch_wlan_msgbuf_test.cpp counts the PCIe reads
 // a received or sent frame costs); nothing in the kernel build.
 #ifndef SWLAN_MMIO_TRACE
 #define SWLAN_MMIO_TRACE(mmio, kind, offset) ((void)0)
+#endif
+
+#if ((DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO) || defined(SWITCH_WLAN_MSGBUF_HOST_TEST)
+#define SWITCH_WLAN_MSGBUF_STATS 1
+#else
+#define SWITCH_WLAN_MSGBUF_STATS 0
 #endif
 
 namespace swlan {
@@ -67,27 +75,24 @@ struct Mmio {
         w32(offset, (r32(offset) & ~clear) | set);
     }
 
-    // Bounded wait for a status bit that has no interrupt (PLL locks, calibration, power partitions, link
-    // training): true once (r32 & mask) == value, within `us`.
+    // Bounded wait for a status bit that has no interrupt (PLL locks, calibration, power partitions): true once
+    // (r32 & mask) == value, within `us`.
     bool wait(uint32_t offset, uint32_t mask, uint32_t value, uint32_t us) const
     {
         return switch_mmio_wait32(base, offset, mask, value, us);
     }
-
-    // The same for waits measured in milliseconds (link training), sleeping 1 ms between looks as Linux does.
-    bool waitMs(uint32_t offset, uint32_t mask, uint32_t value, uint32_t ms) const
-    {
-        for (uint32_t waited = 0;; ++waited) {
-            if ((r32(offset) & mask) == value)
-                return true;
-            if (waited >= ms)
-                return false;
-            IOSleep(1);
-        }
-    }
 };
 
-uint64_t nowNs();
+enum class StepStatus : uint8_t {
+    kDone,
+    kFailed,
+    kWaitMs,
+};
+
+inline uint64_t nowNs()
+{
+    return switch_now_ns();
+}
 
 // DMA memory shared with the chip goes through kits/SwitchDMA's cache maintenance: the AFI is not coherent with the
 // CPU caches (Linux uses dma_alloc_coherent's non-cacheable remap; nxk an uncached mapping), so every line the chip
@@ -98,31 +103,27 @@ uint64_t nowNs();
 // Little-endian fields of firmware messages, any alignment (the build is -mstrict-align).
 inline uint16_t le16(const uint8_t *p)
 {
-    return static_cast<uint16_t>(p[0] | (static_cast<unsigned>(p[1]) << 8));
+    return switch_le16(p);
 }
 
 inline uint32_t le32(const uint8_t *p)
 {
-    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
+    return switch_le32(p);
 }
 
 inline uint32_t be32(const uint8_t *p)
 {
-    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+    return switch_be32(p);
 }
 
 inline void put16(uint8_t *p, uint16_t v)
 {
-    p[0] = static_cast<uint8_t>(v);
-    p[1] = static_cast<uint8_t>(v >> 8);
+    switch_put_le16(p, v);
 }
 
 inline void put32(uint8_t *p, uint32_t v)
 {
-    for (unsigned i = 0; i < 4; ++i)
-        p[i] = static_cast<uint8_t>(v >> (8 * i));
+    switch_put_le32(p, v);
 }
 
 // --- TegraPCIe.cpp: the T210B01 PCIe root complex, root port 1 (x1, UPHY lane 0), the BCM4356 behind it ---------
@@ -132,14 +133,16 @@ public:
         uint16_t vendor, device;
         uint32_t bar0, bar2;  // physical addresses given to the chip's BAR0 (32 KiB registers) and BAR2 (4 MiB RAM)
         uint8_t linkSpeed, linkWidth;
+        uint16_t mpsBytes, mrrsBytes;
+        bool relaxedOrdering, extTag;
     };
 
-    // Rail, clocks, power partition, PLLE, UPHY, AFI, port 1, link, bus numbers and BARs. On failure `why` holds
-    // one line naming the stage and the registers that decided it, and nothing below the root port is touched.
-    bool bringUp(Endpoint &ep, char *why, size_t whyLength);
-    // The chip from cold again after it was lost (nxk pcie.rs `restart`): PERST# asserted, WL_REG_ON cycled, PERST#
-    // released, link trained, endpoint enumerated (to the same BARs). Rail, clocks, UPHY and AFI keep their setup.
-    bool restart(Endpoint &ep, char *why, size_t whyLength);
+    StepStatus startBringUp(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs, bool wowResume = false);
+    StepStatus startRestart(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
+    StepStatus step(Endpoint &ep, char *why, size_t whyLength, uint32_t &waitMs);
+    void disableBusMaster();
+    void moduleResetLow();
+    void suspendForWow();
     // The endpoint still decodes memory: a chip that reset itself comes back with its command register cleared.
     bool endpointDecodes();
 
@@ -158,25 +161,68 @@ public:
 
     // One line for a report: AFI error latch, link state of port 1, endpoint command/status.
     void describe(char *out, size_t length);
+#if DEVELOPMENT || DEBUG
+    uint32_t wowPmcsr() const
+    {
+        return wowPmcsr_;
+    }
+
+    bool wowPmeAck() const
+    {
+        return wowPmeAck_;
+    }
+#endif
 
 private:
-    Mmio car_, pmc_, gpio_, pinmux_, padctl_, pcie_, cs_, mselect_;
+    enum PcieMode : uint8_t {
+        kModeNone = 0,
+        kModeBringUp,
+        kModeRestart,
+        kModeWowResume,
+    };
+
+    enum PciePhase : uint8_t {
+        kPhaseIdle = 0,
+        kPhaseRailWait,
+        kPhaseModResetLow,
+        kPhaseModResetHigh,
+        kPhasePortEnableRst,
+        kPhaseRxDetectWait,
+        kPhaseLinkDlUp,
+        kPhaseLinkDlActive,
+        kPhaseLinkRetryRst,
+        kPhaseGen2Retrain,
+    };
+
+    Mmio pmc_, gpio_, pinmux_, padctl_, pcie_, cs_, mselect_;
     bool mapped_ = false;
+    bool controllerUp_ = false;
     uint32_t cfgPage_ = ~0u;
+    PcieMode mode_ = kModeNone;
+    PciePhase phase_ = kPhaseIdle;
+    uint8_t linkAttempt_ = 0;
+    bool gen2Tried_ = false;
+    uint64_t linkDeadlineNs_ = 0;
+#if DEVELOPMENT || DEBUG
+    uint32_t wowPmcsr_ = 0xFFFFu;
+    bool wowPmeAck_ = false;
+#endif
 
     bool map();
-    static bool rail(char *why, size_t whyLength);
+    static bool rail(bool &turnedOn, char *why, size_t whyLength);
     bool powerUp(char *why, size_t whyLength);
     bool plle(char *why, size_t whyLength);
     bool uphyManagementClock(char *why, size_t whyLength);
     bool uphy(char *why, size_t whyLength);
     void pads();
-    void moduleReset();
+    void moduleResetHigh();
     void controller();
-    void portEnable();
-    void portReset();
-    bool portLink();
+    void portEnableBegin();
+    void portEnableFinish();
     bool enumerate(Endpoint &ep, char *why, size_t whyLength);
+    bool configurePcieCap(Endpoint &ep);
+    uint32_t findEpCap(uint8_t capId);
+    StepStatus startPortEnable(char *why, size_t whyLength, uint32_t &waitMs);
     uint32_t rpRead(uint32_t offset) const;
     void rpWrite(uint32_t offset, uint32_t value) const;
     void rpModify(uint32_t offset, uint32_t clear, uint32_t set) const;
@@ -199,6 +245,12 @@ public:
 
     uint32_t read(uint32_t address);  // any backplane address, through the BAR0 window
     void write(uint32_t address, uint32_t value);
+    void ringSbMailbox();
+
+    void invalidateWindow()
+    {
+        window_ = ~0u;
+    }
 
     const Mmio &tcm() const
     {
@@ -235,14 +287,13 @@ public:
     bool containsRam(uint32_t address, uint32_t length, uint32_t alignment = 4) const
     {
         return ramBase_ <= kTcmLength && ramSize_ <= kTcmLength - ramBase_ && !(address % alignment) &&
-               address >= ramBase_ && length <= ramSize_ &&
-               address - ramBase_ <= ramSize_ - length;
+               address >= ramBase_ && length <= ramSize_ && address - ramBase_ <= ramSize_ - length;
     }
 
-    // brcmf_pcie_download_fw_nvram: ARM halted, image and NVRAM into RAM, ARM started, then the firmware's shared
-    // area address awaited (it has no interrupt for that: Linux and nxk poll every 50 ms for up to 5 s).
-    bool boot(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength, char *why,
-              size_t whyLength);
+    StepStatus startBoot(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength, char *why,
+                         size_t whyLength, uint32_t &waitMs);
+    StepStatus stepBoot(char *why, size_t whyLength, uint32_t &waitMs);
+    void cancelBoot();
 
     uint32_t shared() const
     {
@@ -276,15 +327,25 @@ private:
     uint8_t rev_ = 0;
     Core cores_[24] = {};
     unsigned coreCount_ = 0;
-    uint32_t ramBase_ = 0, ramSize_ = 0, shared_ = 0, sharedFlags_ = 0, console_ = 0;
-#if DEVELOPMENT || DEBUG
-    uint32_t romSize_ = 0;
-    bool captureRom(const uint8_t *image, size_t imageLength, const Core &arm);
-#endif
+    uint32_t ramBase_ = 0, ramSize_ = 0, romSize_ = 0, shared_ = 0, sharedFlags_ = 0, console_ = 0;
+    const uint8_t *bootStockImage_ = nullptr;
+    size_t bootStockLength_ = 0;
+    const uint8_t *bootNvram_ = nullptr;
+    size_t bootNvramLength_ = 0;
+    uint8_t *bootPatched_ = nullptr;
+    size_t bootPatchedLength_ = 0;
+    const uint8_t *bootActiveImage_ = nullptr;
+    size_t bootActiveLength_ = 0;
+    bool bootTryingA3_ = false;
+    int bootBackend_ = 0;
+    uint32_t bootTop_ = 0, bootToken_ = 0;
+    uint64_t bootStartNs_ = 0;
 
     uint32_t erom(uint32_t &at, uint32_t &type);
-    bool bootImage(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength, char *why,
-                   size_t whyLength);
+    void selectWindow(uint32_t address);
+    StepStatus launchImage(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength,
+                           char *why, size_t whyLength, uint32_t &waitMs);
+    StepStatus failBootStep(char *why, size_t whyLength, uint32_t &waitMs);
     bool regaddr(uint32_t &at, uint32_t &base, uint32_t &wrap);
     void scanCores();
     void coreDisable(const Core &core, uint32_t prereset, uint32_t reset);
@@ -313,21 +374,27 @@ struct AreaLayout {
     uint16_t rxBuffers, txBuffers;
 };
 
-constexpr AreaLayout kAreaLarge = {2u * 1024 * 1024, 256, 256};
+constexpr AreaLayout kAreaLarge = {6u * 1024 * 1024, 2048, 480};
+constexpr AreaLayout kAreaMedium = {2u * 1024 * 1024, 512, 256};
 constexpr AreaLayout kAreaSmall = {512u * 1024, 64, 32};
 constexpr uint32_t kTxBufferSize = 2048, kRxBufferSize = 2048;  // BRCMF_MSGBUF_MAX_PKT_SIZE
+// Two bytes ahead of each TX Ethernet header put data_buf_addr (after the 14-byte header) on a 16-byte boundary.
+constexpr uint32_t kTxAlign = 2, kTxFrameMax = kTxBufferSize - kTxAlign;
 
 // The data path's counters (monotonic, except the peak): what one stats window moved and what it cost.
 struct DataCounters {
-    uint64_t rxFrames, rxBytes, rxReposted;  // completions taken; their frame bytes; buffers given back to the chip
-    uint64_t txFrames, txBytes;              // frames posted and their bytes
-    uint64_t txDone, txFailed;               // their completions; completions with a status
-    uint64_t txRefused, txFull;              // sends refused (ring closed, too large, no room); txRoom() that found 0
+    uint64_t rxFrames, rxBytes;  // completions taken; their frame bytes
+    uint64_t txFrames, txBytes;  // frames posted and their bytes
+    uint64_t txDone, txFailed;   // their completions; completions with a status
+    uint64_t txRefused;          // sends refused (ring closed, too large, no room)
+#if SWITCH_WLAN_MSGBUF_STATS
+    uint64_t rxReposted;                     // buffers given back to the chip
+    uint64_t txFull;                         // txRoom() that found 0
     uint64_t doorbells, indexReads, drains;  // H2D doorbells rung; ring indices read from the chip's RAM; service()s
-    uint32_t txInFlight, txPeak;             // frames the chip holds now; the most it held since the last snapshot
-    uint32_t rxPosted;                       // receive buffers the chip holds now
-    uint64_t txReread, txRereadDiffer;       // txReadBack: buffers read back from memory; those that differed
-    uint32_t txRereadAt;                     // the first byte that differed, in the last one that did
+    uint32_t txPeak;                         // the most frames in flight since the last snapshot
+#endif
+    uint32_t txInFlight;  // frames the chip holds now
+    uint32_t rxPosted;    // receive buffers the chip holds now
 };
 
 class Msgbuf {
@@ -336,6 +403,18 @@ public:
     // Ethernet header + payload, and the firmware interface it came in on (0: the station)
     // `kind`: the rx completion's frame type (BCM_MSGBUF_RX_FRAME_*: 802.3 for the station, 802.11 in monitor mode).
     using FrameHandler = void (*)(void *context, const uint8_t *frame, size_t length, uint8_t ifidx, uint8_t kind);
+    using RxReleaseFn = void (*)(void *context, uint32_t id);
+    using RxLoanHandler = bool (*)(void *context, uint8_t *base, uint32_t offset, size_t length, size_t bufferSize,
+                                   uint32_t id, uint8_t ifidx, uint8_t kind, RxReleaseFn release, void *releaseContext);
+    using RxFlushHandler = void (*)(void *context);
+    using MsiAckHandler = void (*)(void *context);
+
+    enum DsState : uint8_t {
+        DS_AWAKE,
+        DS_ASLEEP,
+        DS_D3_INFORMED,
+        DS_D3_ACKED,
+    };
 
     enum Flow {
         FLOW_CLOSED,
@@ -353,6 +432,33 @@ public:
     // call, so a chip brought back after a reset (held in reset meanwhile: nothing DMAs into the old rings) reuses
     // it. Not yet interrupt-driven: call enableInterrupts() once the MSI source is ready.
     bool attach(Chip *chip, EventHandler events, FrameHandler frames, void *context, char *why, size_t whyLength);
+    void detach();
+
+    void setRxLoanHandler(RxLoanHandler handler)
+    {
+        rxLoan_ = handler;
+    }
+
+    void setRxFlushHandler(RxFlushHandler handler)
+    {
+        rxFlush_ = handler;
+    }
+
+    void returnRxBuffer(uint32_t id);
+    bool informD3();
+    void informD0();
+
+    DsState dsState() const
+    {
+        return dsState_;
+    }
+
+#if SWITCH_WLAN_MSGBUF_STATS
+    uint32_t dsEnters() const
+    {
+        return dsEnters_;
+    }
+#endif
 
     uint32_t msiPA() const
     {
@@ -361,13 +467,42 @@ public:
 
     void enableInterrupts();
     void disableInterrupts();
+    void rearmInterrupts();
     // One line for the bring-up log: the layout taken and what the firmware asked for.
     void describe(char *out, size_t length) const;
 
     // Work loop, on the MSI: mailbox status taken (mask dropped meanwhile, as brcmf_pcie_isr_thread, so an event
     // during the drain makes a fresh MSI), mailbox data answered, completion rings drained. Returns the mailbox
     // status that was seen; *halted set when the firmware reported a halt.
-    uint32_t service(bool *halted);
+    uint32_t service(bool *halted, bool rearm = true, MsiAckHandler ackMsi = nullptr, void *ackContext = nullptr);
+
+    unsigned lastDrainFrames() const
+    {
+        return lastDrainFrames_;
+    }
+
+    bool ioctlPending() const
+    {
+        return ioctlPending_;
+    }
+
+    bool landingPending() const
+    {
+        return landingPending_;
+    }
+
+    bool busLost() const
+    {
+        return busLost_;
+    }
+
+    void drainPending();
+
+    void consumeReply()
+    {
+        replyReady_ = false;
+    }
+
     // Chip-side interrupt state for the lost-interrupt check: (MAILBOXINT & MAILBOXMASK) != 0 means the chip is
     // signalling; *raw gets the two registers for the panic line.
     bool chipSignalling(uint32_t *mailboxInt, uint32_t *mailboxMask);
@@ -398,9 +533,10 @@ public:
         return replyLength_;
     }
 
-    // The station's TX flow ring (brcmf_msgbuf_flowring_create_worker): one, for interface 0, priority 0, created
-    // once per firmware run; the answer arrives through service() (flow() leaves FLOW_PENDING).
+    // The station's TX flow ring (brcmf_msgbuf_flowring_create_worker): one, for interface 0, priority 0; deleted and
+    // recreated when the station MAC changes so the firmware ring binds the active source address.
     bool flowCreateSubmit(const uint8_t destination[6], const uint8_t source[6]);
+    bool flowDeleteSubmit();
 
     Flow flow() const
     {
@@ -428,16 +564,19 @@ public:
     uint32_t txPost(size_t length);
     void txFlush();
     bool txResume();
-    // After txFlush: the first `length` bytes of posted buffer `id` as the chip reads them (out of the cache, from
-    // memory) against the `written` copy the CPU wrote, counted in DataCounters. Same gate as the post, so no
-    // completion can recycle the buffer in between.
-    void txReadBack(uint32_t id, const uint8_t *written, size_t length);
 
     // The AWDL interface's flow rings (the firmware's own AWDL, SwitchWLANAwdl.cpp): one per destination, group
     // addresses sharing the broadcast one, created on first use and deleted when the interface goes. Their memory is
     // at the end of the DMA area, after everything the station uses, so the station's layout never changes.
     // awdlSend: 1 posted, 0 kept until its flow ring is open (one frame per ring), -1 refused.
     static constexpr unsigned kAwdlFlows = 4;
+    bool awdlOpenMarkerFlow(uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6]);
+    unsigned awdlPostDirectBatch(uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6],
+                                 size_t (*fill)(void *ctx, uint8_t *dst, size_t room), void *ctx, unsigned max,
+                                 int *lastError = nullptr);
+    int awdlPostDirect(uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6],
+                       size_t (*fill)(void *ctx, uint8_t *dst, size_t room), void *ctx);
+    bool awdlTxResume();
     int awdlSend(uint8_t ifidx, const uint8_t *frame, size_t length, const uint8_t *source = nullptr);
     void awdlClose();  // flow rings deleted (or forgotten when the chip is gone)
 
@@ -455,11 +594,6 @@ public:
     unsigned awdlOutstanding() const;
     bool awdlClosed() const;
     bool awdlFailed() const;
-
-    uint32_t awdlRefused() const
-    {
-        return awdlRefused_;
-    }
 
     uint32_t framesReceived() const
     {
@@ -492,18 +626,27 @@ public:
         return txFailStatus_;
     }
 
+#if SWITCH_WLAN_MSGBUF_STATS
     // The data path's counters; the peak of frames in flight starts again from those in flight now.
     DataCounters takeCounters();
+#endif
+
+    unsigned txRoomFast() const
+    {
+        return __atomic_load_n(&txRoomAtomic_, __ATOMIC_ACQUIRE);
+    }
 
     unsigned rxBufferCount() const
     {
-        return rxCount_;
+        return rxPostLimit_;
     }
 
     unsigned txBufferCount() const
     {
         return txCount_;
     }
+
+    unsigned en0TxLimit() const;
 
 private:
     struct Ring {
@@ -516,6 +659,7 @@ private:
         // write index it was last told. D2H: the chip's write index as read at the interrupt.
         uint16_t seen, told;
         uint64_t consumed, cleared;  // D2H only: bytes read and bytes whose cache lines were zeroed (monotonic)
+        uint64_t stallDeadline;
     };
 
     struct Buffer {
@@ -526,6 +670,8 @@ private:
     Chip *chip_ = nullptr;
     EventHandler events_ = nullptr;
     FrameHandler frames_ = nullptr;
+    RxLoanHandler rxLoan_ = nullptr;
+    RxFlushHandler rxFlush_ = nullptr;
     void *context_ = nullptr;
     uint8_t *area_ = nullptr;
     uint32_t areaPA_ = 0, areaUsed_ = 0, msiPA_ = 0;
@@ -545,7 +691,6 @@ private:
     AwdlFlow awdl_[kAwdlFlows] = {};
     unsigned awdlRings_ = 0;  // how many AWDL flow rings the area and the firmware allow
     uint64_t awdlUse_ = 0;
-    uint32_t awdlRefused_ = 0;
     uint16_t maxFlowRings_ = 0, maxRxPost_ = 0;
     Buffer ioctlBuffer_ = {};
     Buffer control_[16] = {};
@@ -553,23 +698,46 @@ private:
     // (area offsets; id n is buffer n - 1). Free transmit ids wait in a FIFO, so an id the supplicant waits on
     // (sent()) is not reused at once; each id's state and last status live in the same allocation (txSlots_).
     uint32_t rxBase_ = 0, txBase_ = 0;
-    unsigned rxCount_ = 0, txCount_ = 0;
+    unsigned rxCount_ = 0, rxPostLimit_ = 0, txCount_ = 0;
+    uint16_t *rxFree_ = nullptr;
+    uint16_t *rxLoanBytes_ = nullptr;
+    uint8_t *rxInStack_ = nullptr;
+    void *rxSlots_ = nullptr;
+    unsigned rxFreeHead_ = 0, rxFreeCount_ = 0;
+    // Lock-free multi-producer bitmask for zero-copy RX buffers returned asynchronously by XNU.
+    uint64_t rxReturnedMask_[kAreaLarge.rxBuffers / 64] = {};
     uint16_t *txFree_ = nullptr;  // FIFO of free ids
     uint16_t *txStatus_ = nullptr;
     uint8_t *txRing_ = nullptr;
     void *txSlots_ = nullptr;
-    unsigned txFreeHead_ = 0, txFreeCount_ = 0;
+    unsigned txFreeHead_ = 0, txFreeCount_ = 0, en0TxInFlight_ = 0;
+    unsigned lastDrainFrames_ = 0;
+    uint32_t txRoomAtomic_ = 0;
     bool txWanted_ = false;
+    bool awdlTxWanted_ = false;
+    bool awdlTxWake_ = false;
     DataCounters data_ = {};
-    uint32_t pcie2_ = 0, dataOffset_ = 0, dtohMailbox_ = 0;
+    uint32_t pcie2_ = 0, dataOffset_ = 0, dtohMailbox_ = 0, htodMailbox_ = 0;
+    DsState dsState_ = DS_AWAKE;
+#if SWITCH_WLAN_MSGBUF_STATS
+    uint32_t dsEnters_ = 0;
+#endif
     uint16_t txFailStatus_ = 0;
     uint32_t ioctlCommand_ = 0;
+    size_t ioctlOutLength_ = 0;
     uint16_t transId_ = 0, flowStatus_ = 0;
     Flow flow_ = FLOW_CLOSED;
-    bool replyReady_ = false, ioctlPending_ = false;
+    bool replyReady_ = false, ioctlPending_ = false, landingPending_ = false, busLost_ = false;
     int16_t replyStatus_ = 0;
     uint8_t reply_[1536] = {};
     size_t replyLength_ = 0;
+
+    unsigned en0TxRoom() const;
+
+    void syncTxRoom()
+    {
+        __atomic_store_n(&txRoomAtomic_, en0TxRoom(), __ATOMIC_RELEASE);
+    }
 
     bool allocateArea(char *why, size_t whyLength);
     bool allocate(uint32_t length, uint32_t align, Buffer &out);
@@ -602,11 +770,22 @@ private:
     void commit(unsigned ring);
     bool postControl(uint32_t id);
     bool postRx(uint32_t id);
+    void reclaimReturnedRx();
+    void refillRx(bool reclaim = true);
+    bool sendMbData(uint32_t data);
+    void wakeDongle();
+    static void rxReleaseThunk(void *context, uint32_t token);
     void refresh(unsigned ring);
     bool next(unsigned ring, uint8_t *item);
     uint32_t postFrame(unsigned ring, uint8_t ifidx, size_t length);
     uint32_t post(unsigned ring, uint8_t ifidx, const uint8_t *frame, size_t length);
     void txRelease(uint32_t id, uint16_t status);
+    void pushFreeRx(uint16_t id);
+    bool submitFlowCreate(Ring &ring, uint16_t ringId, uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6]);
+    bool submitFlowDelete(uint16_t ringId, uint8_t ifidx);
+    unsigned findAwdlFlow(uint8_t ifidx, const uint8_t da[6], unsigned *freeSlot = nullptr) const;
+    bool awdlCreateFlow(unsigned index, uint8_t ifidx, const uint8_t da[6], const uint8_t sa[6],
+                        const uint8_t *pendingFrame, size_t pendingLength);
     void awdlDelete(unsigned index);
     void retire(unsigned ring);
     void drain();

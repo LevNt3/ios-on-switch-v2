@@ -22,15 +22,12 @@ struct CompileFirstDrawTest: HWTest {
     static let size = 16
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         let salt = UInt32.random(in: 1 ... UInt32.max / 4)
 
-        let made = try pipeline(gpu, salt: salt)
+        let made = try SaltedCompile.pipeline(gpu, salt: salt)
         if let answer = GM20BFacade.compile(of: made) {
             let madeHow = answer["how"] as? String ?? "?"
             metrics.set("created_how", madeHow)
@@ -38,7 +35,9 @@ struct CompileFirstDrawTest: HWTest {
         }
         checks += try await drawn(gpu, made, salt: salt, label: "created", &metrics)
 
-        let later = try await gpu.device.makeRenderPipelineState(descriptor: try descriptor(gpu, salt: salt + 1))
+        let later = try await gpu.device.makeRenderPipelineState(
+            descriptor: try SaltedCompile.descriptor(gpu, salt: salt + 1)
+        )
         checks += try await drawn(gpu, later, salt: salt + 1, label: "handler", &metrics)
 
         var probe = switch_compiler_probe()
@@ -47,7 +46,7 @@ struct CompileFirstDrawTest: HWTest {
         let armed = Self.armCompilerDeath()
         metrics.set("armed", armed ? "yes" : "no")
         checks.append(("the compiler's death armed for this app's next request", armed))
-        let survived = try pipeline(gpu, salt: salt + 2)
+        let survived = try SaltedCompile.pipeline(gpu, salt: salt + 2)
         switch_compiler_probe(&probe)
         if probe.generation > generation {
             do {
@@ -82,36 +81,14 @@ struct CompileFirstDrawTest: HWTest {
         return notify_set_state(token, UInt64(getpid())) == NOTIFY_STATUS_OK
     }
 
-    func descriptor(_ gpu: GPU, salt: UInt32) throws -> MTLRenderPipelineDescriptor {
-        var value = salt
-        let constants = MTLFunctionConstantValues()
-        constants.setConstantValue(&value, type: .uint, index: 0)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = gpu.library.makeFunction(name: "quad_vertex")
-        descriptor.fragmentFunction = try gpu.library.makeFunction(name: "salted_fragment", constantValues: constants)
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        return descriptor
-    }
-
-    func pipeline(_ gpu: GPU, salt: UInt32) throws -> MTLRenderPipelineState {
-        try gpu.device.makeRenderPipelineState(descriptor: try descriptor(gpu, salt: salt))
-    }
-
     /// The state drawn by the first command buffer after its creation, read back: salted_fragment's colour everywhere
     func drawn(
         _ gpu: GPU, _ state: MTLRenderPipelineState, salt: UInt32, label: String, _ metrics: inout Metrics
     ) async throws -> [(String, Bool)] {
         let target = try gpu.texture(.bgra8Unorm, Self.size, Self.size)
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-            encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
+            GPU.drawQuad(encoder, pipeline: state)
             encoder.endEncoding()
         }
         let bytes = try await gpu.read(target, bytesPerPixel: 4)

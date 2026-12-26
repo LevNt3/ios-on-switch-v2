@@ -157,11 +157,7 @@ struct NativeSharedTextureTest: NativeObjectTest {
     }
 
     static func descriptor(_ width: Int, _ height: Int, _ usage: MTLTextureUsage) -> MTLTextureDescriptor {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
-        )
-        d.usage = usage
-        d.storageMode = .private
+        let d = MTLTextureDescriptor.texture2D(.rgba8Unorm, width, height, usage: usage, storage: .private)
         return d
     }
 
@@ -188,12 +184,7 @@ struct NativeSharedTextureTest: NativeObjectTest {
         metrics.set("alloc_blitted", blitted.allocatedSize)
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm)
         let drawn = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = rendered
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(rendered, clear: GPU.black))!
             encoder.setRenderPipelineState(pipeline)
             for (x0, y0) in [(0, 0), (w / 2, 0), (0, h / 2), (w / 2, h / 2)] {
                 let c = Self.quarter(x0, y0, width: w, height: h).map { Float($0) / 255 }

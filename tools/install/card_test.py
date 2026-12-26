@@ -1,8 +1,10 @@
 """The card guards on the real partition table and on broken variants of it (no device, no diskutil)."""
 
 import base64
+import contextlib
 import json
 import os
+import shutil
 import tempfile
 import unittest
 import uuid
@@ -229,7 +231,7 @@ class MountedTest(unittest.TestCase):
         calls = self.mount({'WritableVolume': True, 'GlobalPermissionsEnabled': True})
         self.assertEqual(calls[0], ['diskutil', 'unmount', 'disk34s2'])
         self.assertEqual(calls[1][:3], ['diskutil', 'mount', '-mountOptions'])
-        self.assertEqual(calls[1][3], 'nobrowse,noowners')
+        self.assertEqual(calls[1][3], 'nobrowse,noatime,noowners')
         self.assertNotEqual(calls[2], ['root', '/Volumes/Data'])
 
     def test_owners_wanted_keeps_the_mount(self):
@@ -246,6 +248,135 @@ class MountedTest(unittest.TestCase):
     def test_a_volume_that_never_mounts_here_is_refused(self):
         with self.assertRaises(cards.host.HostError):
             self.mount({'WritableVolume': True, 'GlobalPermissionsEnabled': True}, taken=['/Volumes/SWITCH SD'] * 3)
+
+
+class TakeBackTest(unittest.TestCase):
+    """An iPad volume across our mounts: the options, the take-over of macOS's own mount and what it removes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.volume = Path(self.tmp.name) / 'volume'
+        (self.volume / '.fseventsd').mkdir(parents=True)
+        self.uuid = self.volume / '.fseventsd/fseventsd-uuid'
+        self.uuid.write_text('6F1D0B3C-0000-0000-0000-000000001234')
+        (self.volume / '.fseventsd/00000000001a2b3c').write_bytes(b'the device wrote this')
+        (self.volume / 'db/fseventsd').mkdir(parents=True)
+        self.root_uuid = self.volume / 'db/fseventsd/fseventsd-uuid'
+        self.root_uuid.write_text('6F1D0B3C-0000-0000-0000-00000000ABCD')
+        self.changed = int(self.uuid.stat().st_ctime)
+        self.stamps = (self.uuid.stat().st_ctime_ns, self.root_uuid.stat().st_ctime_ns)
+        self.logged = []
+        cards._histories.clear()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def session(self, automounted: bool, read_only: bool = False, owners: bool = False, **patches: object) -> list:
+        """Run cards.mounted over a fake volume whose tree is self.volume wherever it is mounted."""
+        calls = []
+        at = ['/Volumes/Data' if automounted else None]
+
+        def run(*args: str, **_: object) -> str:
+            calls.append(list(args))
+            if args[:2] == ('diskutil', 'unmount'):
+                calls.append(['on the volume', sorted(p.name for p in (self.volume / '.fseventsd').iterdir())])
+                at[0] = None
+            if args[:2] == ('diskutil', 'mount'):
+                at[0] = args[-2]
+            return ''
+
+        def under(path: object) -> Path:
+            if at[0] and str(path).startswith(at[0]):
+                return self.volume / Path(str(path)).relative_to(at[0])
+            return Path(str(path))
+
+        info = {'WritableVolume': True, 'GlobalPermissionsEnabled': False, 'FilesystemType': 'apfs'}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(cards.host, 'mount_point', side_effect=lambda _: at[0]))
+            stack.enter_context(mock.patch.object(cards.host, 'disk_info', return_value=info))
+            stack.enter_context(mock.patch.object(cards.host, 'run', side_effect=run))
+            stack.enter_context(mock.patch.object(cards.events, 'Path', side_effect=under))
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(cards.events, name, value))
+            mounting = cards.mounted('disk34s2', self.logged.append, read_only=read_only, owners=owners)
+            root = stack.enter_context(mounting)
+            calls.append(['root', str(root)])
+        return calls
+
+    def test_our_mounts_are_hidden_and_keep_access_times(self):
+        self.assertEqual(cards.MOUNT_OPTIONS, 'nobrowse,noatime')
+        mounts = [c for c in self.session(automounted=False) if c[:2] == ['diskutil', 'mount']]
+        self.assertEqual([m[2:4] for m in mounts], [['-mountOptions', 'nobrowse,noatime,noowners']])
+        mounts = [c for c in self.session(automounted=False, read_only=True) if c[:2] == ['diskutil', 'mount']]
+        self.assertEqual([m[2:5] for m in mounts], [['readOnly', '-mountOptions', 'nobrowse,noatime,noowners']])
+
+    def test_macos_own_mount_is_taken_back_silenced_and_only_the_marker_goes(self):
+        calls = self.session(automounted=True, read_only=True)
+        states = [c[1] for c in calls if c[0] == 'on the volume']
+        self.assertEqual(states[0], ['00000000001a2b3c', 'fseventsd-uuid', 'no_log'])
+        self.assertEqual(states[1:], [['00000000001a2b3c', 'fseventsd-uuid']] * 2)
+        self.assertNotEqual(calls[-1], ['root', '/Volumes/Data'])
+        self.assertEqual((self.volume / '.fseventsd/00000000001a2b3c').read_bytes(), b'the device wrote this')
+        self.assertEqual(self.uuid.read_text(), '6F1D0B3C-0000-0000-0000-000000001234')
+        self.assertIn('macOS had mounted it at /Volumes/Data', self.logged[0])
+        self.assertIn('silenced', self.logged[0])
+
+    def stamped(self) -> tuple[bool, bool]:
+        now = (self.uuid.stat().st_ctime_ns, self.root_uuid.stat().st_ctime_ns)
+        return now[0] > self.stamps[0], now[1] > self.stamps[1]
+
+    def modified(self, seconds_past: int) -> mock.Mock:
+        return mock.Mock(return_value=self.changed + seconds_past)
+
+    def test_valid_histories_are_stamped_after_a_writable_mount_both_of_them(self):
+        self.session(automounted=False, last_modified=self.modified(cards.events.SYNC_WINDOW - 2))
+        self.assertEqual(self.stamped(), (True, True))
+        self.assertEqual(self.uuid.read_text(), '6F1D0B3C-0000-0000-0000-000000001234')
+        self.assertEqual(
+            [str(p) for p in cards.events.UUID_FILES], ['.fseventsd/fseventsd-uuid', 'db/fseventsd/fseventsd-uuid']
+        )
+
+    def test_a_history_the_device_would_drop_is_left_to_it(self):
+        self.session(automounted=False, last_modified=self.modified(cards.events.SYNC_WINDOW + 2))
+        self.assertEqual(self.stamped(), (False, False))
+
+    def test_a_read_only_mount_stamps_nothing_and_a_fat_has_no_history(self):
+        self.session(automounted=False, read_only=True, last_modified=self.modified(0))
+        self.assertEqual(self.stamped(), (False, False))
+        cards._histories.clear()
+        self.session(automounted=False, last_modified=mock.Mock(return_value=None))
+        self.assertEqual(self.stamped(), (False, False))
+
+    def test_the_verdict_is_the_one_from_before_this_runs_first_write(self):
+        self.session(automounted=False, last_modified=self.modified(0))
+        first = (self.uuid.stat().st_ctime_ns, self.root_uuid.stat().st_ctime_ns)
+        self.session(automounted=False, last_modified=self.modified(cards.events.SYNC_WINDOW + 500))
+        self.assertGreater(self.uuid.stat().st_ctime_ns, first[0])
+
+    def test_an_owners_mount_without_root_is_judged_and_stamped_through_mounts_without_owners(self):
+        with mock.patch.object(cards.os, 'geteuid', return_value=501):
+            calls = self.session(automounted=False, owners=True, last_modified=self.modified(0))
+        mounts = [c[2:-3] for c in calls if c[:2] == ['diskutil', 'mount']]
+        self.assertEqual(
+            mounts,
+            [
+                ['readOnly', '-mountOptions', 'nobrowse,noatime,noowners'],
+                ['-mountOptions', 'nobrowse,noatime,owners'],
+                ['-mountOptions', 'nobrowse,noatime,noowners'],
+            ],
+        )
+        self.assertEqual(self.stamped(), (True, True))
+
+    def test_a_taken_back_volume_is_stamped_after_the_marker_comes_off(self):
+        self.session(automounted=True, read_only=True, last_modified=self.modified(0))
+        self.assertEqual(self.stamped(), (True, True))
+
+    def test_a_volume_with_no_log_directory_gets_none(self):
+        shutil.rmtree(self.volume / '.fseventsd')
+        added = cards.events.silence(self.volume)
+        self.assertEqual([str(p) for p in added], ['.fseventsd/no_log', '.fseventsd'])
+        cards.events.restore(self.volume, added)
+        self.assertEqual([p.name for p in self.volume.iterdir()], ['db'])
 
 
 if __name__ == '__main__':

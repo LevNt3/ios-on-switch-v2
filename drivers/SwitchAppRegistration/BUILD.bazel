@@ -1,5 +1,5 @@
-load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_test")
 load("//kernel/rules:package.bzl", "ios_binary")
@@ -42,6 +42,31 @@ host_test(
     srcs = [],
     sanitize = False,
     deps = [":registration_repair_test_lib"],
+)
+
+objc_library(
+    name = "steady_state_test_lib",
+    testonly = True,
+    srcs = [
+        "steady_state.h",
+        "steady_state.mm",
+        "steady_state_test.mm",
+    ],
+    copts = [
+        "-std=c++20",
+        "-fobjc-arc",
+    ],
+    includes = ["."],
+    sdk_frameworks = ["Foundation"],
+    deps = ["@googletest//:gtest"],
+    alwayslink = True,
+)
+
+host_test(
+    name = "steady_state_test",
+    srcs = [],
+    sanitize = False,
+    deps = [":steady_state_test_lib"],
 )
 
 exports_files(glob(
@@ -138,6 +163,7 @@ ios_binary(
         "bootstrap_apps.mm",
         "bootstrap_registration.mm",
         "package_records.mm",
+        "steady_state.mm",
     ],
     out = "build/switch-apps/switch-appregd",
     hdrs = [
@@ -145,6 +171,7 @@ ios_binary(
         "installer_handler.h",
         "bootstrap_registration.h",
         "package_records.h",
+        "steady_state.h",
         "uicache_options.h",
         "//drivers/SwitchBootstrap:build_configuration",
     ],

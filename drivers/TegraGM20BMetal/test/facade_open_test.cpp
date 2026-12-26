@@ -16,11 +16,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 std::string writeFile(const std::string &name, const std::string &bytes)
 {
     const std::string path = dir() + "/" + name;

@@ -13,8 +13,8 @@ use crate::lower::arith::legal::{form_on, refuse_bfloat_color, refuse_int64_inte
 use crate::lower::arith::{FloatFmt, Form, Held};
 use crate::lower::select::SelectCx;
 use crate::lower::stage_io::{
-    fetch, not_lowered, AmplifiedOutput, Compensation, DepthClamp, IoObject, PlannedOutput,
-    PlannedParam, Returned, RotatedSecond, Source, StageIoPlan,
+    fetch, not_lowered, AmplifiedOutput, Compensation, DepthClamp, InstancedAmp, IoObject,
+    PlannedOutput, PlannedParam, Returned, RotatedSecond, Source, StageIoPlan,
 };
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
@@ -572,6 +572,47 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
                 form: f,
             }
         }
+        // Single-instanced-draw amplification: vertex derives amp_id from InstanceIndex, fragment
+        // reads it from a flat varying written by vertex.
+        (ParamRole::Builtin(Builtin::AmplificationId), Stage::Vertex)
+            if cx.inputs.amplification_draws.is_some_and(|d| d.instanced) =>
+        {
+            refuse_int64_interface(cx.entry, ty)?;
+            let f = form_on(cx.entry, cx.profile, ty)?;
+            int_scalar(f)?;
+            ensure_instanced_amp(cx);
+            cx.families.stage_io.params.push(PlannedParam {
+                param: b.param,
+                source: Source::InstancedAmpId(f),
+            });
+            return Ok(());
+        }
+        (ParamRole::Builtin(Builtin::AmplificationId), Stage::Fragment)
+            if cx.inputs.amplification_draws.is_some_and(|d| d.instanced) =>
+        {
+            refuse_int64_interface(cx.entry, ty)?;
+            let f = form_on(cx.entry, cx.profile, ty)?;
+            int_scalar(f)?;
+            let object = amp_id_varying(&mut cx.families.stage_io, IoDir::Input)?;
+            Link {
+                object,
+                place: Place::Whole,
+                form: f,
+            }
+        }
+        (ParamRole::Builtin(Builtin::InstanceId), Stage::Vertex)
+            if cx.inputs.amplification_draws.is_some_and(|d| d.instanced) =>
+        {
+            refuse_int64_interface(cx.entry, ty)?;
+            let f = form_on(cx.entry, cx.profile, ty)?;
+            int_scalar(f)?;
+            ensure_instanced_amp(cx);
+            cx.families.stage_io.params.push(PlannedParam {
+                param: b.param,
+                source: Source::InstancedInstanceId(f),
+            });
+            return Ok(());
+        }
         // Drawn one amplification at a time, a stage reads its amplification from the push word the
         // binder writes before each draw, not `ViewIndex`. A mesh function always does: a mesh
         // pipeline draws one amplification at a time, without multiview.
@@ -664,7 +705,18 @@ pub fn param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error> {
         }
         // Drawn one amplification at a time beside a vertex function that writes no such index,
         // a fragment function reads the amplification's offset as the index, as Metal adds it to
-        // the index the vertex function writes, 0 (AMP Metal probe 1).
+        // the index the vertex function writes, 0 (AMP Metal probe 1). Under instanced
+        // amplification, select the offset by the flat `IoRole::AmplificationId` varying.
+        (ParamRole::Builtin(Builtin::RenderTargetArrayIndex), Stage::Fragment)
+            if cx.inputs.amplification_draws.is_some_and(|d| d.instanced) =>
+        {
+            return instanced_amp_offset_param(cx, b, ty, PushField::AmplificationLayerOffsets);
+        }
+        (ParamRole::Builtin(Builtin::ViewportArrayIndex), Stage::Fragment)
+            if cx.inputs.amplification_draws.is_some_and(|d| d.instanced) =>
+        {
+            return instanced_amp_offset_param(cx, b, ty, PushField::AmplificationViewportOffsets);
+        }
         (ParamRole::Builtin(Builtin::RenderTargetArrayIndex), Stage::Fragment)
             if cx.inputs.amplification_draws.is_some() =>
         {
@@ -872,7 +924,11 @@ fn zeroed_output(
 /// the amplification's offset below its count push field ([`AmplifiedOutput`]). Metal renders the
 /// amplification through the slice or viewport its offset names, the first at or past the count
 /// (AMP Metal probe 1).
-fn amplified_output(cx: &mut SelectCx<'_>, index: AmplifiedIndex) -> Result<(), Error> {
+fn amplified_output(
+    cx: &mut SelectCx<'_>,
+    index: AmplifiedIndex,
+    instanced: bool,
+) -> Result<(), Error> {
     let frag = cx.profile.fields().fragment;
     let (spirv, contract, offset, below) = match index {
         AmplifiedIndex::Layer => {
@@ -885,7 +941,11 @@ fn amplified_output(cx: &mut SelectCx<'_>, index: AmplifiedIndex) -> Result<(), 
             (
                 B::Layer,
                 StageBuiltin::Layer,
-                PushField::AmplificationLayerOffset,
+                if instanced {
+                    PushField::AmplificationLayerOffsets
+                } else {
+                    PushField::AmplificationLayerOffset
+                },
                 PushField::RenderTargetArrayLength,
             )
         }
@@ -900,11 +960,18 @@ fn amplified_output(cx: &mut SelectCx<'_>, index: AmplifiedIndex) -> Result<(), 
             (
                 B::ViewportIndex,
                 StageBuiltin::ViewportIndex,
-                PushField::AmplificationViewportOffset,
+                if instanced {
+                    PushField::AmplificationViewportOffsets
+                } else {
+                    PushField::AmplificationViewportOffset
+                },
                 PushField::ViewportCount,
             )
         }
     };
+    if instanced {
+        ensure_instanced_amp(cx);
+    }
     cx.push.insert(offset);
     cx.push.insert(below);
     let sp = &mut cx.families.stage_io;
@@ -923,6 +990,94 @@ fn amplified_output(cx: &mut SelectCx<'_>, index: AmplifiedIndex) -> Result<(), 
         },
         offset,
         below,
+    });
+    Ok(())
+}
+
+pub(super) fn ensure_instanced_amp(cx: &mut SelectCx<'_>) -> InstancedAmp {
+    if let Some(existing) = cx.families.stage_io.instanced_amp {
+        return existing;
+    }
+    let draw_parameters = cx.profile.fields().draw_parameters;
+    let sp = &mut cx.families.stage_io;
+    let instance = builtin(
+        sp,
+        B::InstanceIndex,
+        IoDir::Input,
+        Shape::U32,
+        StageBuiltin::InstanceIndex,
+    );
+    let base = if draw_parameters {
+        fetch::Base::Builtin {
+            index: builtin(
+                sp,
+                B::BaseInstance,
+                IoDir::Input,
+                Shape::U32,
+                StageBuiltin::BaseInstance,
+            ),
+        }
+    } else {
+        fetch::Base::Push
+    };
+    let amp = InstancedAmp { instance, base };
+    sp.instanced_amp = Some(amp);
+    cx.facts.insert(RuntimeFact::BaseVertexInstance);
+    cx.push.insert(PushField::AmplificationCount);
+    if matches!(base, fetch::Base::Push) {
+        cx.push.insert(PushField::BaseVertexInstance);
+    }
+    amp
+}
+
+fn amp_id_varying(sp: &mut StageIoPlan, dir: IoDir) -> Result<usize, Error> {
+    let key = VaryingKey::amplification_id();
+    let ty = IoType {
+        numeric: IoNumeric::Uint,
+        components: 1,
+        source_bits: 32,
+        bits: 32,
+    };
+    let mut deco = IoDecor {
+        packed: true,
+        ..IoDecor::default()
+    };
+    let list = match dir {
+        IoDir::Input => {
+            deco.interpolation = SInterp::Flat;
+            &mut sp.interface.inputs
+        }
+        IoDir::Output => &mut sp.interface.outputs,
+    };
+    push_var(
+        list,
+        IoVariable {
+            key: key.clone(),
+            role: IoRole::AmplificationId,
+            ty,
+        },
+    );
+    user(sp, key, dir, ty, deco)
+}
+
+fn instanced_amp_offset_param(
+    cx: &mut SelectCx<'_>,
+    b: &ParamBinding,
+    ty: AirTypeId,
+    field: PushField,
+) -> Result<(), Error> {
+    refuse_int64_interface(cx.entry, ty)?;
+    let f = form_on(cx.entry, cx.profile, ty)?;
+    int_scalar(f)?;
+    cx.push.insert(field);
+    let amp_id = amp_id_varying(&mut cx.families.stage_io, IoDir::Input)?;
+    cx.families.stage_io.params.push(PlannedParam {
+        param: b.param,
+        source: Source::InstancedAmpOffset {
+            amp_id,
+            field,
+            form: f,
+        },
     });
     Ok(())
 }
@@ -1557,8 +1712,19 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         cx.facts.insert(RuntimeFact::AmplificationDraws {
             layered: d.layered,
             viewports: d.viewports,
+            instanced: d.instanced,
         });
     }
+    let layer_offset_field = if amplified.is_some_and(|d| d.instanced) {
+        PushField::AmplificationLayerOffsets
+    } else {
+        PushField::AmplificationLayerOffset
+    };
+    let viewport_offset_field = if amplified.is_some_and(|d| d.instanced) {
+        PushField::AmplificationViewportOffsets
+    } else {
+        PushField::AmplificationViewportOffset
+    };
     let offset = |field| amplified.map(|_| field);
     // The pipeline's colors the pass lacks, whose writes plain Metal drops: stated whether or
     // not the function writes them, so the plan settles on the variant.
@@ -1626,7 +1792,10 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 let f = io_form(cx, ty)?;
                 int_scalar(f)?;
                 if amplified.is_some() {
-                    cx.push.insert(PushField::AmplificationLayerOffset);
+                    if amplified.is_some_and(|d| d.instanced) {
+                        ensure_instanced_amp(cx);
+                    }
+                    cx.push.insert(layer_offset_field);
                 }
                 let sp = &mut cx.families.stage_io;
                 let object = raw_index(sp, RawIndex::Layer, IoDir::Output)?;
@@ -1642,7 +1811,7 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                     rotated: false,
                     premultiplied: false,
                     stand_in: None,
-                    offset: offset(PushField::AmplificationLayerOffset),
+                    offset: offset(layer_offset_field),
                 });
                 continue;
             }
@@ -1770,13 +1939,13 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
                 Some((
                     RawIndex::Viewport,
                     PushField::ViewportCount,
-                    PushField::AmplificationViewportOffset,
+                    viewport_offset_field,
                 ))
             }
             OutputRole::RenderTargetArrayIndex if cx.stage == Stage::Vertex => Some((
                 RawIndex::Layer,
                 PushField::RenderTargetArrayLength,
-                PushField::AmplificationLayerOffset,
+                layer_offset_field,
             )),
             _ => None,
         };
@@ -1839,6 +2008,9 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         if let Some((index, count, _)) = raw {
             cx.push.insert(count);
             if let Some(field) = added {
+                if amplified.is_some_and(|d| d.instanced) {
+                    ensure_instanced_amp(cx);
+                }
                 cx.push.insert(field);
             }
             let sp = &mut cx.families.stage_io;
@@ -1867,10 +2039,15 @@ pub fn entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if let Some(d) = amplified.filter(|_| returned != Returned::Void) {
         let writes = |role: fn(&OutputRole) -> bool| outputs.iter().any(|o| role(&o.role));
         if d.layered && !writes(|r| matches!(r, OutputRole::RenderTargetArrayIndex)) {
-            amplified_output(cx, AmplifiedIndex::Layer)?;
+            amplified_output(cx, AmplifiedIndex::Layer, d.instanced)?;
         }
         if d.viewports && !writes(|r| matches!(r, OutputRole::ViewportArrayIndex)) {
-            amplified_output(cx, AmplifiedIndex::Viewport)?;
+            amplified_output(cx, AmplifiedIndex::Viewport, d.instanced)?;
+        }
+        if d.instanced {
+            ensure_instanced_amp(cx);
+            let obj = amp_id_varying(&mut cx.families.stage_io, IoDir::Output)?;
+            cx.families.stage_io.instanced_amp_out = Some(obj);
         }
     }
     // A viewport Vulkan's cannot be: the position compensated for it.
@@ -2599,7 +2776,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             elements
                 + super::POINT_SIZE_WORDS * u64::from(super::point_size_object(&sp.objects, o.link.object))
                 + u64::from(o.below.is_some())
-                + u64::from(o.offset.is_some())
+                + 4 * u64::from(o.offset.is_some())
                 + u64::from(o.rotated)
                 // Metal's blue premultiplied: two extracts, each lane's NaN test, select and
                 // clamp, the product (an `Fma` with `-0.0` where the builder writes one so), its
@@ -2612,7 +2789,8 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         .sum::<u64>()
         // A rotation's second output: its field, two shuffles and a store.
         + 4 * sp.rotated_seconds.len() as u64
-        + 3 * sp.amplified.len() as u64
+        + 6 * sp.amplified.len() as u64
+        + 4 * u64::from(sp.instanced_amp_out.is_some())
         + u64::from(sp.point_size_default.is_some())
         // The private sample mask's AND and store.
         + 2 * u64::from(sp.private_mask.is_some())
@@ -2707,6 +2885,9 @@ fn param_words(cx: &SelectCx<'_>) -> u64 {
             Source::PixelCenter(_) | Source::LoopSample(_) | Source::AtLoopSample(_) => {
                 loaded.push((p.param, USE_WORDS + PIXEL_WORDS))
             }
+            Source::InstancedAmpId(_)
+            | Source::InstancedInstanceId(_)
+            | Source::InstancedAmpOffset { .. } => loaded.push((p.param, USE_WORDS + 32)),
             Source::Uniform(_) => loaded.push((p.param, USE_WORDS + UNIFORM_WORDS)),
             Source::Pulled(r) => fetch_words = fetch_words.saturating_add(u64::from(r.words())),
         }

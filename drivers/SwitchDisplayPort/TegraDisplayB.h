@@ -7,6 +7,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
+#include <IOKit/IOLocks.h>
+#include <kern/thread_call.h>
+#endif
+
 #include "SwitchDPModes.h"
 #include "SwitchExternalWindows.h"
 #include "../SwitchPower/SwitchDisplayMemory.h"
@@ -15,6 +20,11 @@
 
 class TegraDisplayB {
 public:
+    enum class PollStatus : uint8_t {
+        Done,
+        Pending
+    };
+
     using Frame = switch_external::Frame;
     // The DISB partition with DISP2 (already sourced from pll_d2_out0) and the controller's base configuration.
     bool powerUp(char *why, size_t size);
@@ -35,8 +45,12 @@ public:
 
     void windowsOff();
     void frameInterrupt(bool enable);
+    void maskInterrupts();
     uint32_t takeInterrupt();
     void powerDown();
+    PollStatus powerDownBegin();
+    PollStatus powerDownStep();
+    void shutdownAsync();
 
 private:
     struct WindowCache {
@@ -58,7 +72,20 @@ private:
     WindowCache windows[switch_external::kWindows] = {};
     int csc[switch_external::kWindows][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
     uint32_t requested = 0;
+    uint32_t mcFlushSettled = 0;
+    uint32_t mcFlushPolls = 0;
+    bool mcFlushing = false;
     bool frameInterruptEnabled = false, emcRefusedLogged = false, memoryPending = false;
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
+    IOLock *emcLock = nullptr;
+    thread_call_t emcCall = nullptr;
+    switch_display_memory_head emcDesired = {};
+    bool emcDirty = false;
+    bool emcStopping = false;
+    static void emcWorker(thread_call_param_t arg, thread_call_param_t);
+    void flushEmc();
+#endif
+    void finishPowerDown();
     void reserveMemory(const FrameMemory &next);
     void releaseBandwidth();
     void forgetWindows();

@@ -44,6 +44,7 @@ struct PlaneComposite {
 
 PlaneComposite *planeComposite = nullptr;
 bool planeCompositeStopping = false;
+static inline bool planeCompositeSuspending = false;
 
 // The state and the thread call; false while either cannot be had.
 bool planeCompositeReady()
@@ -273,7 +274,7 @@ int planeCompositeSlot(const switch_display::Overlay wanted[2], const int select
         convertedReleaseIdle(chosen->backing);
     chosen->valid = false;
     auto &work = planeComposite->job;
-    work.count = count;
+    work.count = 0;
     work.target = int(chosen - planeComposite->plane);
     work.layout = layout;
     work.area = target;
@@ -283,13 +284,50 @@ int planeCompositeSlot(const switch_display::Overlay wanted[2], const int select
     if (work.value.backing)
         switch_gpu_backing_retain(work.value.backing);
     for (unsigned i = 0; i < count; ++i) {
+        const SwitchNativeScanout *src = planeSlots[sourceSlot[i]].native;
+        if (!src || !src->view.native) {
+            planeCompositeReleaseSources();
+            if (work.value.backing) {
+                switch_gpu_backing_release(work.value.backing);
+                work.value.backing = nullptr;
+            }
+            return -11;
+        }
+        SwitchNativeScanout &dst = work.sources[i];
+        dst = *src;
+        dst.lease = {};
+        dst.promiseCount = 0;
+        dst.view.owner = nullptr;
+        dst.view.descriptor = nullptr;
+        dst.view.native = nullptr;
+        dst.view.logical = nullptr;
+        const int leaseError = switch_gpu_backing_export_read(src->view.native, &dst.view.producer, &dst.lease);
+        if (leaseError) {
+            planeCompositeReleaseSources();
+            if (work.value.backing) {
+                switch_gpu_backing_release(work.value.backing);
+                work.value.backing = nullptr;
+            }
+            return leaseError;
+        }
+        dst.view.native = src->view.native;
+        switch_gpu_backing_retain(dst.view.native);
+        if (src->view.logical) {
+            dst.view.logical = src->view.logical;
+            switch_gpu_backing_retain(dst.view.logical);
+        }
+        if (src->view.owner) {
+            dst.view.owner = src->view.owner;
+            dst.view.owner->retain();
+        }
+        if (src->view.descriptor) {
+            dst.view.descriptor = src->view.descriptor;
+            dst.view.descriptor->retain();
+        }
         work.sourceSlot[i] = sourceSlot[i];
-        work.sources[i] = *planeSlots[sourceSlot[i]].native;
-        switch_gpu_backing_retain(work.sources[i].view.native);
-        if (work.sources[i].view.logical)
-            switch_gpu_backing_retain(work.sources[i].view.logical);
         work.compose[i] = compose[i];
         work.compose[i].scanout = &work.sources[i];
+        work.count = i + 1;
     }
     planeComposite->queued = true;
     retain();
@@ -338,7 +376,8 @@ void planeCompositeRun()
 {
     auto &work = planeComposite->job;
     work.status = kIOReturnAborted;
-    if (!__atomic_load_n(&planeCompositeStopping, __ATOMIC_ACQUIRE)) {
+    if (!__atomic_load_n(&planeCompositeStopping, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&planeCompositeSuspending, __ATOMIC_ACQUIRE)) {
         if (!work.value.backing)
             work.value.backing = switch_display_scanout_buffer(size_t(work.bytes));
         work.status = work.value.backing ? switch_vic_scanout_compose(work.compose, work.count, work.value.backing,
@@ -357,12 +396,8 @@ void planeCompositeRun()
 void planeCompositeReleaseSources()
 {
     auto &work = planeComposite->job;
-    for (unsigned i = 0; i < work.count; ++i) {
-        if (work.sources[i].view.logical)
-            switch_gpu_backing_release(work.sources[i].view.logical);
-        switch_gpu_backing_release(work.sources[i].view.native);
-        work.sources[i] = {};
-    }
+    for (unsigned i = 0; i < work.count; ++i)
+        switch_native_scanout_release(&work.sources[i]);
     work.count = 0;
 }
 
@@ -377,7 +412,7 @@ void planeCompositeFinished()
     target.valid = !work.status;
     switch_native_scanout_release(&work.output);
     planeComposite->queued = false;
-    if (planeCompositeStopping)
+    if (planeCompositeStopping || __atomic_load_n(&planeCompositeSuspending, __ATOMIC_ACQUIRE))
         return;
     if (work.status) {
         planeComposite->failed = target.key;
@@ -398,8 +433,9 @@ void planeCompositeFinished()
 // completion kicks again); otherwise 0, and wanted is what goes out, the composite if VIC took the overlays.
 int planeComposeWaits(switch_display::Overlay wanted[2], const int selected[2], uint32_t width, uint32_t height)
 {
-    if ((!wanted[0].on && !wanted[1].on) || !memoryAdmissionReady() || planeCompositeStopping || !tegra_vic_ready() ||
-        !tegra_vic_traits() || !planeCompositeReady() || planeAdmits(wanted))
+    if ((!wanted[0].on && !wanted[1].on) || !memoryAdmissionReady() || planeCompositeStopping ||
+        __atomic_load_n(&planeCompositeSuspending, __ATOMIC_ACQUIRE) || !tegra_vic_ready() || !tegra_vic_traits() ||
+        !planeCompositeReady() || planeAdmits(wanted))
         return 0;
     native_planes::Image image;
     const int slot = planeCompositeSlot(wanted, selected, width, height, image);
@@ -411,6 +447,43 @@ int planeComposeWaits(switch_display::Overlay wanted[2], const int selected[2], 
     wanted[1] = {};
     planeBuildingSlots |= uint64_t(1) << unsigned(slot);
     return 0;
+}
+
+// Outside the gate (SC7 suspend): prevent new composite submissions and wait for any running composite to finish.
+void quiescePlaneCompositeForSuspend()
+{
+    if (auto *workLoop = getWorkLoop())
+        workLoop->runAction(
+            [](OSObject *, void *, void *, void *, void *) -> IOReturn {
+                __atomic_store_n(&planeCompositeSuspending, true, __ATOMIC_RELEASE);
+                return kIOReturnSuccess;
+            },
+            this);
+    if (!planeComposite || !planeComposite->call)
+        return;
+    if (thread_call_cancel_wait(planeComposite->call)) {
+        if (auto *workLoop = getWorkLoop())
+            workLoop->runAction(
+                [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                    auto *self = static_cast<NativeLegacyDisplay *>(owner);
+                    if (!self->planeComposite)
+                        return kIOReturnSuccess;
+                    self->planeCompositeReleaseSources();
+                    if (self->planeComposite->job.value.backing) {
+                        switch_gpu_backing_release(self->planeComposite->job.value.backing);
+                        self->planeComposite->job.value.backing = nullptr;
+                    }
+                    self->planeComposite->queued = false;
+                    return kIOReturnSuccess;
+                },
+                this);
+        release();
+    }
+}
+
+void resumePlaneCompositeAfterResume()
+{
+    __atomic_store_n(&planeCompositeSuspending, false, __ATOMIC_RELEASE);
 }
 
 // Outside the gate (stop, free): no job is queued once this returns.

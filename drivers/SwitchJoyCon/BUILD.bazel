@@ -38,9 +38,11 @@ kernel_driver(
     abi = ["IOHIDDevice"],
     hdr_deps = [
         "drivers/ArmGIC",
+        "drivers/SwitchPower",
         "drivers/SwitchSuspend",
         "drivers/TegraAPBDMA",
         "drivers/TegraGPIO",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchMMIO",

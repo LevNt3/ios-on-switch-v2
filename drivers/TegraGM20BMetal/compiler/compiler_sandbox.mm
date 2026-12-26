@@ -3,13 +3,17 @@
 // process may only ever narrow its own sandbox.
 #import "compiler_sandbox.h"
 
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
 #include <stdlib.h>
 
 extern "C" int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[],
                                             char **errorbuf);
 extern "C" void sandbox_free_error(char *errorbuf);
+#endif
 
 namespace switch_compiler {
+#if !TARGET_OS_IPHONE
 namespace {
 
 constexpr const char kProfile[] = R"((version 1)
@@ -38,17 +42,25 @@ constexpr const char kProfile[] = R"((version 1)
 )";
 
 }  // namespace
+#endif
 
-bool enterSandbox(const std::string &storeRoot, std::string &why)
+SandboxResult enterSandbox(const std::string &storeRoot, std::string &why)
 {
+#if TARGET_OS_IPHONE
+    // iOS libsandbox strips runtime SBPL compilation, so sandbox_init_with_parameters always fails here.
+    (void)storeRoot;
+    why.clear();
+    return SandboxResult::Unsupported;
+#else
     const char *const parameters[] = {"STORE_ROOT", storeRoot.c_str(), nullptr};
     char *error = nullptr;
     if (!sandbox_init_with_parameters(kProfile, 0, parameters, &error))
-        return true;
+        return SandboxResult::Entered;
     why = error ? error : "sandbox_init_with_parameters failed";
     if (error)
         sandbox_free_error(error);
-    return false;
+    return SandboxResult::Failed;
+#endif
 }
 
 }  // namespace switch_compiler

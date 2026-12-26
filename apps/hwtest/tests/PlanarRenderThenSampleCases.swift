@@ -175,10 +175,7 @@ enum PlanarRenderThenSampleCases {
         }
         let pitch = IOSurfaceGetBytesPerRowOfPlane(surface, 0)
         IOSurfaceUnlock(surface, [], nil)
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: f.format)!, width: side, height: side, mipmapped: false
-        )
-        d.usage = usage
+        let d = MTLTextureDescriptor.texture2D(MTLPixelFormat(rawValue: f.format)!, side, side, usage: usage)
         guard let texture = gpu.device.makeTexture(descriptor: d, iosurface: surface, plane: 0) else {
             throw TestFailure("no format \(f.format) texture over its surface")
         }
@@ -194,12 +191,11 @@ enum PlanarRenderThenSampleCases {
     static func encode(_ step: Step, _ commands: MTLCommandBuffer, _ s: Subject, _ states: States) {
         switch step {
         case .draw(let draw):
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = s.texture
-            pass.colorAttachments[0].loadAction = draw.load
-            pass.colorAttachments[0].clearColor = draw.clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                s.texture,
+                load: draw.load,
+                clear: draw.clear
+            ))!
             if let quad = draw.quad {
                 var colour = quad.colour
                 encoder.setRenderPipelineState(states.solid)
@@ -209,11 +205,7 @@ enum PlanarRenderThenSampleCases {
             }
             encoder.endEncoding()
         case .sample(let k):
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = s.outputs[k]
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(s.outputs[k]))!
             encoder.setRenderPipelineState(states.sample)
             encoder.setFragmentTexture(s.texture, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

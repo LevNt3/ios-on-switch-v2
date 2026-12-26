@@ -33,9 +33,7 @@ struct CAAskedFormsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let url = Bundle.main.url(forResource: "ca_asked", withExtension: "log"),
               let text = try? String(contentsOf: url, encoding: .utf8)
         else { return .fail("ca_asked.log is not in the app's bundle") }
@@ -69,7 +67,10 @@ struct CAAskedFormsTest: HWTest {
             case .none: unanswered += 1
             }
         }
-        metrics.set("process_pack_misses", (GM20BFacade.counters(of: gpu.device)["pack_misses"] ?? 0) - missesBefore)
+        metrics.set(
+            "process_pack_misses",
+            (GM20BFacade.counters(of: gpu.device)["pack_misses"] ?? 0) - missesBefore
+        )
         metrics.set("made_ms", Double(DispatchTime.now().uptimeNanoseconds - started) / 1e6)
         metrics.set("slowest_ms", slowest)
         metrics.set("pack_misses", missed.count)

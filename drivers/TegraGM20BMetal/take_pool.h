@@ -7,20 +7,28 @@
 namespace gm20b {
 
 // Up to N items any thread keeps and any thread takes, with no lock. Each item lives in a node of the pool's own array,
-// on one of two stacks: kept (an item to take) and spare (an emptied one, to keep the next item in). A stack's head is a
-// node index and a count its compare-and-swap moves with it, so a node taken and kept again between a taker's load and
-// its swap fails that swap. Nodes are never freed: a taker may read the next index of a node another just took.
-template <typename T, uint32_t N> class TakePool {
+// on a kept stack (an item to take; `Stacks` of them, so a caller can keep items apart by a class of its own) or the
+// spare stack (an emptied one, to keep the next item in). A stack's head is a node index and a count its
+// compare-and-swap moves with it, so a node taken and kept again between a taker's load and its swap fails that swap.
+// Nodes are never freed: a taker may read the next index of a node another just took.
+template <typename T, uint32_t N, uint32_t Stacks = 1> class TakePool {
 public:
     static constexpr uint32_t kNone = ~0u;
 
-    // An item kept before, now the caller's until it gives the node back (`node` names it); null: none kept
-    T *take(uint32_t &node)
+    TakePool()
     {
-        node = pop(kept_);
+        for (std::atomic<uint64_t> &head : kept_)
+            head.store(pack(kNone, 0), std::memory_order_relaxed);
+    }
+
+    // An item kept before on `stack`, now the caller's until it gives the node back (`node` names it); null: none kept
+    T *take(uint32_t &node, uint32_t stack = 0)
+    {
+        node = pop(kept_[stack]);
         if (node == kNone)
             return nullptr;
         count_.fetch_sub(1, std::memory_order_relaxed);
+        counts_[stack].fetch_sub(1, std::memory_order_relaxed);
         return &nodes_[node].item;
     }
 
@@ -45,16 +53,22 @@ public:
         return &nodes_[node].item;
     }
 
-    void keep(uint32_t node)
+    void keep(uint32_t node, uint32_t stack = 0)
     {
         count_.fetch_add(1, std::memory_order_relaxed);
-        push(kept_, node);
+        counts_[stack].fetch_add(1, std::memory_order_relaxed);
+        push(kept_[stack], node);
     }
 
-    // Items kept, as any thread sees it
+    // Items kept, as any thread sees it: on every stack, or on `stack`
     uint32_t kept() const
     {
         return count_.load(std::memory_order_relaxed);
+    }
+
+    uint32_t kept(uint32_t stack) const
+    {
+        return counts_[stack].load(std::memory_order_relaxed);
     }
 
 private:
@@ -92,7 +106,9 @@ private:
     }
 
     std::array<Node, N> nodes_{};
-    std::atomic<uint64_t> kept_{pack(kNone, 0)}, spare_{pack(kNone, 0)};
+    std::array<std::atomic<uint64_t>, Stacks> kept_;
+    std::atomic<uint64_t> spare_{pack(kNone, 0)};
+    std::array<std::atomic<uint32_t>, Stacks> counts_{};
     std::atomic<uint32_t> made_{0}, count_{0};
 };
 

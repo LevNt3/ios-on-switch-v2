@@ -1,19 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "rom.h"
 #include "abi.h"
-#include <stddef.h>
-#include <stdint.h>
+#include "test_support.h"
 
 extern const uint32_t switch_a3_rom_guards[];
 volatile uint32_t switch_rom_test_results[6], switch_rom_test_done;
 volatile struct switch_a3_caps switch_a3_state;
 extern int32_t switch_rom_test_install(const uint32_t entry[3], void *overflow);
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
 
 static uint32_t switch_rejected(uint32_t address, uint32_t expected, uint32_t actual)
 {

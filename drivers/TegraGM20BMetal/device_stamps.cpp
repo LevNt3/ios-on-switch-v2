@@ -2,11 +2,23 @@
 // See gpu.h (the device's reads of its stamp page) and render_encoder.h (the span marks).
 #include "gpu.h"
 #include "stamps.h"
+#include "TegraGM20BClockABI.h"
 
 #include <algorithm>
 #include <vector>
 
 namespace gm20b {
+
+const volatile TegraGM20BAbiClockAnchors *Device::clockAnchorTable()
+{
+    std::call_once(clockAnchorsOnce_, [this] {
+        const volatile TegraGM20BAbiClockAnchors *table = nullptr;
+        uint64_t gpuVa = 0;
+        if (k_.clockAnchors(table, gpuVa))
+            clockAnchors_ = table;
+    });
+    return clockAnchors_;
+}
 
 uint64_t Device::loopRecordVa(uint32_t stamp) const
 {
@@ -21,23 +33,42 @@ LoopContinue Device::loopContinue(uint32_t stamp) const
     return gm20b::loopContinue(stamp, record[0], record[1]);
 }
 
-bool Device::gpuNanoseconds(uint32_t stamp, uint64_t &ns) const
+bool Device::gpuStampUnits(uint32_t stamp, StampUnits &units) const
 {
     if (!stamp || !stamps_.cpu)
         return false;
     const auto *slot = reinterpret_cast<const volatile StampSlot *>(stamps_.cpu + stampOffset(stamp));
-    return stampedNanoseconds(*slot, stamp, ns);
+    return stampedUnits(*slot, stamp, units);
+}
+
+bool Device::gpuNanoseconds(uint32_t stamp, uint64_t &ns) const
+{
+    StampUnits units;
+    if (!gpuStampUnits(stamp, units))
+        return false;
+    ns = ptimerNanoseconds(units.end - units.start);
+    return true;
+}
+
+bool Device::gpuStampRange(uint32_t stamp, uint64_t generation, StampRange &range)
+{
+    range = {};
+    range.stamp = stamp;
+    range.generation = generation;
+    if (!stamp || !gpuStampUnits(stamp, range.units))
+        return false;
+    range.unitsValid = true;
+    range.calibrated = calibrateStampUnits(clockAnchorTable(), range.units, range.startNs, range.endNs);
+    return true;
 }
 
 #if SWITCH_METAL_DIAGNOSTICS
 bool Device::gpuStartUnits(uint32_t stamp, uint64_t &units) const
 {
-    if (!stamp || !stamps_.cpu)
+    StampUnits read;
+    if (!gpuStampUnits(stamp, read))
         return false;
-    const auto *slot = reinterpret_cast<const volatile StampSlot *>(stamps_.cpu + stampOffset(stamp));
-    if (slot->start.payload != stamp || slot->end.payload != stamp)
-        return false;
-    units = slot->start.ptimer;
+    units = read.start;
     return true;
 }
 
@@ -46,10 +77,10 @@ std::vector<StateSpan> Device::longSpans(uint32_t stamp)
 {
     if (!spans_.on() || !stamp)
         return {};
-    const auto *slot = reinterpret_cast<const volatile StampSlot *>(stamps_.cpu + stampOffset(stamp));
-    if (slot->start.payload != stamp || slot->end.payload != stamp)
+    StampUnits read;
+    if (!gpuStampUnits(stamp, read))
         return {};
-    std::vector<StateSpan> spans = spans_.take(stamp, slot->start.ptimer, slot->end.ptimer);
+    std::vector<StateSpan> spans = spans_.take(stamp, read.start, read.end);
     spans.erase(std::remove_if(spans.begin(), spans.end(),
                                [](const StateSpan &s) {
                                    return s.ns < kLongSpanNs;

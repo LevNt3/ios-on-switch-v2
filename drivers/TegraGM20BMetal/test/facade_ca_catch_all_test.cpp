@@ -126,4 +126,31 @@ TEST(GM20BCaCatchAll, TheRatesLineTracksFixedPrioritySyncCreationsAndTheirMax)
     EXPECT_EQ(rtMaxUs, std::max<uint64_t>(afterFifoMax, 900u)) << line;
 }
 
+TEST(GM20BCaCatchAll, CatchAllKeyAndPreferTwinRouteDisjointQuadsOffInterlock)
+{
+    EXPECT_TRUE(gm20b::caCatchAllKey("fs=fc_generic:53:01 samples=1"));
+    EXPECT_TRUE(gm20b::caCatchAllKey("fs=fixed_frag_lph_cpf samples=1"));
+    EXPECT_FALSE(gm20b::caCatchAllKey("fs=custom_frag samples=1"));
+    EXPECT_FALSE(gm20b::caCatchAllKey(nullptr));
+
+    gm20b::CaCatchAllDraw quad;
+    quad.shape = {3, 6, 1, false, false};
+    quad.areaPixels = 1280 * 720;
+    EXPECT_TRUE(gm20b::caCatchAllPreferTwin(quad));
+
+    gm20b::CaCatchAllDraw multiQuad;
+    multiQuad.shape = {3, 24, 1, false, true};
+    multiQuad.areaPixels = 1280 * 720;
+    EXPECT_FALSE(gm20b::caCatchAllPreferTwin(multiQuad));
+    multiQuad.disjointQuads = true;
+    EXPECT_TRUE(gm20b::caCatchAllPreferTwin(multiQuad));
+
+    gm20b::CaCatchAllDraw smallMesh;
+    smallMesh.shape = {3, 18, 1, false, false};
+    smallMesh.areaPixels = 128 * 128;
+    EXPECT_TRUE(gm20b::caCatchAllPreferTwin(smallMesh));
+    smallMesh.hasColorCube3d = true;
+    EXPECT_FALSE(gm20b::caCatchAllPreferTwin(smallMesh));
+}
+
 }  // namespace

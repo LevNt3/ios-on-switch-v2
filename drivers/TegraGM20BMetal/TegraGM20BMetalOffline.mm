@@ -356,8 +356,8 @@ bool renderDescriptor(MTLRenderPipelineDescriptor *d, NmbOfflineRenderPipelineDe
     p.fragment = d.fragmentFunction ? ((GM20BOfflineFunction *)d.fragmentFunction).handle : nullptr;
     for (unsigned i = 0; i < 8; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[i];
-        // A two-plane code format renders into its texture's RGBA16Float stand-in (the frontend's rendersThroughStandIn)
-        const NSUInteger format = a.pixelFormat == 542 ? MTLPixelFormatRGBA16Float : a.pixelFormat;
+        // A two-plane code format renders into its texture's RGBA8Unorm stand-in (the frontend's rendersThroughStandIn)
+        const NSUInteger format = a.pixelFormat == 542 ? MTLPixelFormatRGBA8Unorm : a.pixelFormat;
         p.colors[i] = {(uint64_t)format,
                        (uint64_t)a.writeMask,
                        (uint64_t)a.blendingEnabled,
@@ -515,7 +515,7 @@ bool kernelMade(MTLComputePipelineDescriptor *descriptor, std::string &why)
     return false;
 }
 
-bool kernelFacts(MTLComputePipelineDescriptor *descriptor, uint32_t facts[3], std::string &why)
+bool kernelFacts(MTLComputePipelineDescriptor *descriptor, uint32_t facts[4], std::string &why)
 {
     NmbOfflineComputePipelineDescriptor p = {};
     std::vector<NmbOfflineFunction *> linked;

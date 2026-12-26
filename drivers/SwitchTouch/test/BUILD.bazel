@@ -22,11 +22,13 @@ host_shims(
         "IOKit/IOWorkLoop.h",
         "kern/clock.h",
         "kern/sched_prim.h",
+        "kern/thread_call.h",
         "libkern/OSAtomic.h",
         "os/log.h",
         "pexpert/pexpert.h",
     ],
     stubs = "switch_touch_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 # The headers the drivers and the models share.
@@ -45,14 +47,20 @@ host_library(
         "//drivers/TegraAPBDMA:TegraAPBDMA.h",
         "//drivers/TegraGPIO:TegraGPIO.h",
         "//drivers/TegraI2C:TegraI2C.h",
+        "//kits/SwitchBootArgs:SwitchBootArgs.h",
         "//kits/SwitchMath:SwitchMath.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 
 # TegraI2C with its register accessors and DMA cache maintenance left to the controller model (TEGRA_I2C_HOST_MODEL).
 host_library(
     name = "tegra_i2c",
-    srcs = ["//drivers/TegraI2C:TegraI2C.cpp"],
+    srcs = [
+        "//drivers/TegraI2C:TegraI2C.cpp",
+        "//kits/SwitchLock:SwitchBusQueue.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+    ],
     copts = ["-Wno-unused-parameter"],
     defines = ["TEGRA_I2C_HOST_MODEL"],
     force_includes = ["tegra_i2c_host_model.h"],
@@ -99,12 +107,23 @@ host_test(
     name = "switch_touch_source_test",
     srcs = ["switch_touch_source_test.cpp"],
     data = [
+        "//drivers/SwitchTouch:SwitchHID.h",
         "//drivers/SwitchTouch:SwitchHIDDevice.cpp",
+        "//drivers/SwitchTouch:SwitchHIDFastPath.cpp",
+        "//drivers/SwitchTouch:SwitchHIDInject.cpp",
         "//drivers/SwitchTouch:SwitchHIDTouchEvent.cpp",
         "//drivers/SwitchTouch:SwitchTouch.cpp",
         "//kits/SwitchABI:interface/IOHIDDevice.json",
         "//kits/SwitchABI:kinds/21H461/IOHIDDevice.json",
         "//kits/SwitchABI:kinds/24B119/IOHIDDevice.json",
+    ],
+)
+
+host_test(
+    name = "switch_hid_inject_test",
+    srcs = [
+        "//drivers/SwitchTouch:SwitchHIDInjectABI.h",
+        "switch_hid_inject_test.cpp",
     ],
 )
 
@@ -131,6 +150,7 @@ host_test(
 host_test(
     name = "switch_touch_trace_test",
     srcs = ["switch_touch_trace_test.cpp"],
+    copts = ["-DDEVELOPMENT=1"],
     deps = [
         ":headers",
         ":kernel",
@@ -160,6 +180,7 @@ host_shims(
         "libkern/c++/OSString.h",
     ],
     stubs = "switch_hid_fastpath_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
@@ -174,7 +195,10 @@ host_library(
 host_test(
     name = "switch_hid_fastpath_test",
     srcs = ["switch_hid_fastpath_test.cpp"],
-    additional_compiler_inputs = ["//drivers/SwitchTouch:SwitchHIDFastPath.cpp"],
+    additional_compiler_inputs = [
+        "//drivers/SwitchTouch:SwitchHIDFastPath.cpp",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+    ],
     copts = [
         "-DDEVELOPMENT=1",
         "-DSWITCH_IPSW_KIND_21H461=1",
@@ -189,7 +213,10 @@ host_test(
 host_test(
     name = "switch_hid_fastpath_24b119_test",
     srcs = ["switch_hid_fastpath_test.cpp"],
-    additional_compiler_inputs = ["//drivers/SwitchTouch:SwitchHIDFastPath.cpp"],
+    additional_compiler_inputs = [
+        "//drivers/SwitchTouch:SwitchHIDFastPath.cpp",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+    ],
     copts = [
         "-DDEVELOPMENT=1",
         "-DSWITCH_IPSW_KIND_24B119=1",

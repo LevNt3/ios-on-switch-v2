@@ -40,5 +40,6 @@ kernel_driver(
         "kits/SwitchRefusal",
         "kits/SwitchSysctl",
         "kits/SwitchTime",
+        "kits/SwitchLock",
     ],
 )

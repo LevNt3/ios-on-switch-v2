@@ -74,25 +74,20 @@ public enum YcbcrOverlapRows {
 
     public static func observe(_ gpu: GPU, _ s: Shape) async throws -> Reading {
         guard let surface = surface(s) else { return Reading(status: 2) }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 540)!, width: s.width, height: s.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 540)!,
+            s.width,
+            s.height,
+            usage: s.height & 1 == 1 ? [.shaderRead] : [.shaderRead, .renderTarget],
+            storage: .shared
         )
-        descriptor.usage = s.height & 1 == 1 ? [.shaderRead] : [.shaderRead, .renderTarget]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             return Reading(status: 2)
         }
         let state = try gpu.render(fragment: "overlap_codes", format: texture.pixelFormat)
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-            var corners = GPU.fullScreen
-            encoder.setRenderPipelineState(state)
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .dontCare))!
+            GPU.drawQuad(encoder, pipeline: state)
             encoder.endEncoding()
         }
         guard !timing.path.hasPrefix("error:") else { return Reading(status: 1, path: timing.facadePath) }

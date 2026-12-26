@@ -25,7 +25,7 @@ struct XrTexelBufferWrittenTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             var made = true, kernelOff = 0, fragmentOff = 0, outside = 0, readOff = 0, alpha: Float = 0
             for arm in Self.apple {

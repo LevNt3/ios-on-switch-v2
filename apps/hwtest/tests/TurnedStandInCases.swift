@@ -102,11 +102,13 @@ enum TurnedStandInCases {
     )
         throws -> MTLTexture
     {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: format)!, width: frame.width, height: frame.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: format)!,
+            frame.width,
+            frame.height,
+            usage: .renderTarget,
+            storage: .shared
         )
-        descriptor.usage = .renderTarget
-        descriptor.storageMode = .shared
         guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else {
             throw TestFailure("no rotation SPI on this descriptor")
         }
@@ -123,11 +125,7 @@ enum TurnedStandInCases {
             format: texture.pixelFormat
         )
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!
             encoder.setRenderPipelineState(state)
             GPU.draw(encoder, corners: GPU.fullScreen, color: SIMD4(Float(indexedWidth ?? 0), 0, 0, 0))
             encoder.endEncoding()

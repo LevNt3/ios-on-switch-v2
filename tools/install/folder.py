@@ -184,6 +184,7 @@ def merge(out: Path, fat_root: Path, names: list[str], log: host.Log) -> tuple[l
     if (fat_root / LEGACY).is_dir() and not any((fat_root / LEGACY).iterdir()):
         (fat_root / LEGACY).rmdir()
     removed += renamed.remove_older_boot_entries(fat_root, cards.INI, cards.BOOT_ENTRY, False)
+    cards.mark_never_indexed(fat_root)
     host.run('sync')
     log(f'card: {len(written)} written, {len(removed)} removed: {", ".join(written + removed) or "nothing"}')
     return written, removed

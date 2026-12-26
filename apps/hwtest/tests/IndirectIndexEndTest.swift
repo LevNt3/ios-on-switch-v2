@@ -31,9 +31,7 @@ struct IndirectIndexEndTest: HWTest {
     """
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "index_end_vertex")
@@ -54,11 +52,7 @@ struct IndirectIndexEndTest: HWTest {
             let arguments = try gpu.buffer([arm.count, 1, 0, 5, 0])
             let target = try gpu.texture(.r32Uint, 16, 1)
             let timing = try await gpu.run(tolerateError: true) { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 encoder.setRenderPipelineState(state)
                 encoder.drawIndexedPrimitives(
                     type: .point, indexType: .uint32, indexBuffer: indices, indexBufferOffset: arm.offset,

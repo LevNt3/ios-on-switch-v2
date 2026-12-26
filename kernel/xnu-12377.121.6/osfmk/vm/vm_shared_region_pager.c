@@ -782,6 +782,16 @@ shared_region_pager_data_request(
 			continue;
 		}
 
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+		/*
+		 * Switch: the VM asks for a 64 KiB block whole (vm_fault_page) and this loop faults its pages from the file
+		 * one at a time. What is left of the request is the file fault's read-ahead hint (vm_object.c
+		 * switch_cluster_hint_align), so the block is one page-in of the file.
+		 */
+		if (length > PAGE_SIZE) {
+			fault_info.cluster_size = length - cur_offset;
+		}
+#endif
 		/*
 		 * Map the source (dyld shared cache) page in the kernel's
 		 * virtual address space.

@@ -51,13 +51,15 @@ TEST(SdPoolSource, SlabPoolAndLockDiscipline)
     EXPECT_THAT(submit, HasSubstr("IOMalloc(sizeof(Request))"));
     EXPECT_THAT(submit, HasSubstr("IOFree(request, sizeof(*request))"));
 
-    // completeBatch() clears b.first and delegates to switchSdPoolComplete() so pooled nodes return under queueLock
-    // while IOFree, buffer->release(), and completion.action run outside queueLock.
+    // completeBatch() clears b.first and delegates to completeRequestList() -> switchSdPoolComplete() so pooled nodes
+    // return under queueLock while IOFree, buffer->release(), and completion.action run outside queueLock.
     const std::string complete = body("void NativeSwitchBlock::completeBatch(");
-    EXPECT_LT(Index(complete, "b.first = nullptr;"), Index(complete, "switchSdPoolComplete<kCompleteChunk,"));
-    EXPECT_THAT(complete, HasSubstr("IOFree(r, sizeof(*r));"));
-    EXPECT_THAT(complete, HasSubstr("d.buffer->release();"));
-    EXPECT_THAT(complete, HasSubstr("d.completion.action("));
+    EXPECT_LT(Index(complete, "b.first = nullptr;"), Index(complete, "completeRequestList(first, b.result);"));
+    const std::string completeList = body("void NativeSwitchBlock::completeRequestList(");
+    EXPECT_THAT(completeList, HasSubstr("switchSdPoolComplete<kCompleteChunk,"));
+    EXPECT_THAT(completeList, HasSubstr("IOFree(r, sizeof(*r));"));
+    EXPECT_THAT(completeList, HasSubstr("d.buffer->release();"));
+    EXPECT_THAT(completeList, HasSubstr("d.completion.action("));
 }
 
 TEST(SdPoolSource, LifecycleAndTeardown)
@@ -82,4 +84,51 @@ TEST(SdPoolSource, LifecycleAndTeardown)
 
     const std::string freeFn = body("void NativeSwitchBlock::free()");
     EXPECT_LT(Index(freeFn, "releaseRequestPool();"), Index(freeFn, "IOService::free();"));
+}
+
+TEST(SdPoolSource, WorkerExitDrainAndResourceCleanup)
+{
+    const std::string worker = body("void NativeSwitchBlock::worker(");
+    EXPECT_THAT(worker, HasSubstr("if (self->stopping)"));
+    EXPECT_LT(Index(worker, "self->workerExited = true;"), Index(worker, "thread_terminate(current_thread());"));
+
+    const std::string stop = body("void NativeSwitchBlock::stop(");
+    EXPECT_THAT(stop, HasSubstr("stopping = true;"));
+    EXPECT_THAT(stop, HasSubstr("while (workerStarted && !workerExited)"));
+    EXPECT_THAT(stop, HasSubstr("notifier->remove();"));
+    EXPECT_THAT(stop, HasSubstr("thread_call_cancel_wait(trimCall)"));
+    EXPECT_THAT(stop, HasSubstr("thread_call_cancel_wait(trimSaveCall)"));
+    EXPECT_THAT(stop, Not(HasSubstr("thread_call_cancel(")));
+
+    for (const char *fn : {"void NativeSwitchBlock::suspend()", "void NativeSwitchBlock::shutdown()"}) {
+        const std::string text = body(fn);
+        EXPECT_THAT(text, HasSubstr("thread_call_cancel_wait(trimCall)")) << fn;
+        EXPECT_THAT(text, HasSubstr("thread_call_cancel_wait(trimSaveCall)")) << fn;
+        EXPECT_THAT(text, Not(HasSubstr("thread_call_cancel("))) << fn;
+    }
+
+    const std::string drain = body("Request *NativeSwitchBlock::drainQueueLocked()");
+    EXPECT_THAT(drain, HasSubstr("fuaPending"));
+    EXPECT_THAT(drain, HasSubstr("flushFuaWaiters"));
+    EXPECT_THAT(drain, HasSubstr("flushWaiters"));
+    EXPECT_THAT(drain, Not(HasSubstr("IOLockUnlock")));
+    EXPECT_THAT(drain, Not(HasSubstr("finishFlushWaitersLocked")));
+
+    const std::string release = body("void NativeSwitchBlock::releaseResources()");
+    for (const char *needle : {"switch_dma_free(&bounceMemory);", "switch_dma_free(&cmdMemory);",
+                               "switch_dma_free(&sinkMemory);", "freeAdma();", "IOFree(trimBits, trimBytes);",
+                               "thread_call_free(trimCall);", "thread_call_free(trimSaveCall);",
+                               "thread_call_free(filesRemoval);", "IOSimpleLockFree(hwLock);", "IOLockFree(queueLock);",
+                               "IOLockFree(completeLock);", "stopCompletions();", "irqNub->unregisterInterrupt(0);"}) {
+        EXPECT_THAT(release, HasSubstr(needle));
+    }
+    EXPECT_LT(Index(release, "stopCompletions();"), Index(release, "releaseRequestPool();"));
+    EXPECT_LT(Index(stop, "stopCompletions();"), Index(stop, "releaseRequestPool();"));
+    EXPECT_THAT(body("void NativeSwitchBlock::suspend()"), HasSubstr("drainCompletions();"));
+    EXPECT_THAT(body("void NativeSwitchBlock::shutdown()"), HasSubstr("drainCompletions();"));
+    const std::string slotDone = body("void NativeSwitchBlock::completeSlot(");
+    EXPECT_LT(Index(slotDone, "slot.inUse = false;"), Index(slotDone, "dispatchCompletion("));
+    EXPECT_THAT(body("void NativeSwitchBlock::free()"), HasSubstr("releaseResources();"));
+    EXPECT_THAT(body("bool NativeSwitchBlock::setup()"), HasSubstr("self->releaseResources();"));
+    EXPECT_THAT(body("const char *NativeSwitchBlock::setupAdma()"), HasSubstr("freeAdma();"));
 }

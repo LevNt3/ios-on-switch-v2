@@ -87,6 +87,7 @@ class PackActionTest(unittest.TestCase):
                 def __init__(self, builder_args: object, _log: object) -> None:
                     captured['gpu_base'] = builder_args.gpu_base
                     captured['scratch'] = Path(builder_args.scratch)
+                    captured['linearize'] = builder_args.linearize
 
                 def run(self) -> int:
                     (captured['scratch'] / 'composed.img').write_bytes(b'x')
@@ -100,6 +101,7 @@ class PackActionTest(unittest.TestCase):
                 rc = pack_action.run(args)
             self.assertEqual(rc, 1)
             self.assertEqual(captured['gpu_base'], os.path.abspath(str(gpu_dir)))
+            self.assertTrue(captured['linearize'])
             self.assertFalse(captured['scratch'].exists())
             sweep.assert_called_once()
 

@@ -5,7 +5,8 @@
 # - switch_bluetooth_rx_dma_test: RX by APB DMA (SwitchBluetoothRxDma.h's framing and transfer lengths) at the peak
 #   load, against the PIO model.
 # - switch_coex_test: Wi-Fi/Bluetooth coexistence (SwitchCoex.h with SwitchWLAN's SwitchWLANCoex.h and NVRAM).
-# - switch_bluetooth_le_filter_test: bluetoothd's LE filtering commands into APCF filters (SwitchBluetoothLeFilter.h).
+# - switch_bluetooth_le_filter_test: bluetoothd's LE filtering commands into APCF filters (SwitchBluetoothLeFilter.h),
+#   once per IPSW kind; the _24B119 one adds the bytes that build's bluetoothd and controller sent on a device boot.
 # - switch_bluetooth_source_test: guards that SwitchBluetooth.cpp programs the UART as both models assume, and that
 #   iOS 27's BlueTool stand-in carries the original's seatbelt profile.
 #
@@ -84,13 +85,67 @@ host_test(
     deps = [":coex_harness"],
 )
 
+host_library(
+    name = "hci_harness",
+    srcs = [
+        "switch_bluetooth_hci_harness.c",
+        "//drivers/SwitchBluetooth:SwitchBluetoothHci.h",
+        "//drivers/SwitchBluetooth:SwitchBluetoothLeFilter.h",
+        "//drivers/SwitchBluetooth:SwitchCoex.h",
+    ],
+    hdrs = ["switch_bluetooth_hci_harness.h"],
+    copts = C_FLAGS,
+    defines = ["SWITCH_IPSW_KIND_24B119=1"],
+)
+
+host_test(
+    name = "switch_bluetooth_hci_test",
+    srcs = ["switch_bluetooth_hci_test.cpp"],
+    defines = ["SWITCH_IPSW_KIND_24B119=1"],
+    deps = [":hci_harness"],
+)
+
+host_library(
+    name = "sleep_le_harness",
+    srcs = [
+        "switch_bluetooth_sleep_le_harness.c",
+        "//drivers/SwitchBluetooth:SwitchBluetoothSleepLe.h",
+    ],
+    hdrs = ["switch_bluetooth_sleep_le_harness.h"],
+    copts = C_FLAGS,
+)
+
+host_test(
+    name = "switch_bluetooth_sleep_le_test",
+    srcs = ["switch_bluetooth_sleep_le_test.cpp"],
+    deps = [":sleep_le_harness"],
+)
+
 host_test(
     name = "switch_bluetooth_source_test",
     srcs = ["switch_bluetooth_source_test.cpp"],
     data = [
+        "//drivers/SwitchBluetooth:BlueTool/BlueTool.c",
         "//drivers/SwitchBluetooth:BlueTool/BlueTool.entitlements",
         "//drivers/SwitchBluetooth:BlueTool/BlueTool27.entitlements",
         "//drivers/SwitchBluetooth:SwitchBluetooth.cpp",
+        "//drivers/SwitchBluetooth:SwitchBluetooth.h",
+        "//drivers/SwitchBluetooth:SwitchBluetoothHci.h",
+        "//drivers/SwitchBluetooth:SwitchBluetoothLinks.h",
+        "//kits/SwitchLock:SwitchWorkSignal.cpp",
+        "//kits/SwitchLock:SwitchWorkSignal.h",
+    ],
+)
+
+host_test(
+    name = "switch_bluetooth_rom_dump_test",
+    srcs = [
+        "switch_bluetooth_rom_dump_test.cpp",
+        "//drivers/SwitchBluetooth:SwitchBluetoothRomDump.h",
+    ],
+    copts = [
+        "-Wconversion",
+        "-Wsign-conversion",
     ],
 )
 
@@ -105,15 +160,55 @@ host_test(
         copts = C_FLAGS,
         defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
     )
-    for suffix, kind in [("", "21H461"), ("_24B119", "24B119")]
+    for suffix, kind in [
+        ("", "21H461"),
+        ("_24B119", "24B119"),
+    ]
 ]
+
+LE_FILTER_LOGGED = {
+    "21H461": [],
+    "24B119": ["switch_bluetooth_le_filter_24B119_test.cpp"],
+}
 
 [
     host_test(
         name = "switch_bluetooth_le_filter" + suffix + "_test",
-        srcs = ["switch_bluetooth_le_filter" + suffix + "_test.cpp"],
+        srcs = ["switch_bluetooth_le_filter_test.cpp"] + LE_FILTER_LOGGED[kind],
         defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
         deps = [":le_filter_harness" + suffix],
     )
-    for suffix, kind in [("", "21H461"), ("_24B119", "24B119")]
+    for suffix, kind in [
+        ("", "21H461"),
+        ("_24B119", "24B119"),
+    ]
+]
+
+host_library(
+    name = "patch_harness",
+    srcs = [
+        "switch_bluetooth_patch_harness.c",
+        "//drivers/SwitchBluetooth:SwitchBluetoothPatch.h",
+        "//drivers/SwitchBluetooth/firmware:abi.h",
+    ],
+    hdrs = ["switch_bluetooth_patch_harness.h"],
+    copts = C_FLAGS,
+)
+
+[
+    host_test(
+        name = "switch_bluetooth_patch" + suffix + "_test",
+        srcs = [
+            "switch_bluetooth_patch_test.cpp",
+            "//drivers/SwitchBluetooth:SwitchBluetoothLeFilter.h",
+            "//drivers/SwitchBluetooth/firmware:payload",
+        ],
+        data = ["//bazel/pinned:firmware/BCM4356A3.hcd"],
+        defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
+        deps = [":patch_harness"],
+    )
+    for suffix, kind in [
+        ("", "21H461"),
+        ("_24B119", "24B119"),
+    ]
 ]

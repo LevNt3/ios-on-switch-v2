@@ -37,6 +37,16 @@ void SwitchExternalScreen::cleanDomain()
     switch_smmu_publish(domain, TEGRA_SMMU_ASID_DISPLAY_B, SWITCH_DCACHE_CLEAN);
 }
 
+void SwitchExternalScreen::cleanDomainFresh()
+{
+    switch_smmu_publish_fresh(domain, TEGRA_SMMU_ASID_DISPLAY_B, SWITCH_DCACHE_CLEAN);
+}
+
+void SwitchExternalScreen::cleanDomainGranules()
+{
+    switch_smmu_publish_granules(domain, TEGRA_SMMU_ASID_DISPLAY_B, SWITCH_DCACHE_CLEAN);
+}
+
 void SwitchExternalScreen::releaseRead(unsigned index)
 {
     auto &slot = slots[index];
@@ -144,7 +154,7 @@ bool SwitchExternalScreen::lookupValidatedLayers(const OriginalLegacySwapRequest
     return false;
 }
 
-void SwitchExternalScreen::releaseSlot(unsigned index)
+void SwitchExternalScreen::releaseSlot(unsigned index, bool publish)
 {
     auto &slot = slots[index];
     releaseRead(index);
@@ -157,7 +167,8 @@ void SwitchExternalScreen::releaseSlot(unsigned index)
         tegra_gm20b_surface_unhold(slot.hold);
     if (slot.pages) {
         domain.unmap(kSlotBase + index * kSlotSpan, slot.pages);
-        cleanDomain();
+        if (publish)
+            cleanDomainGranules();
     }
     if (slot.memory) {
         publishSlotPa(index, nullptr, 0);
@@ -272,14 +283,17 @@ int SwitchExternalScreen::prepareSlot(OSObject *surface, uint32_t building)
         return -1;
     }
     const unsigned index = static_cast<unsigned>(victim);
-    releaseSlot(index);
+    const bool hadPages = slots[index].pages != 0;
+    releaseSlot(index, false);
     if (memory->prepare(kIODirectionOut) != kIOReturnSuccess) {
+        if (hadPages)
+            cleanDomainGranules();
         switch_native_scanout_release(&snapshot);
         return -1;
     }
     if (!domain.map(kSlotBase + index * kSlotSpan, allocation.pages + offset / 4096, pages, false)) {
         domain.unmap(kSlotBase + index * kSlotSpan, pages);
-        cleanDomain();
+        cleanDomainGranules();
         memory->complete(kIODirectionOut);
         switch_native_scanout_release(&snapshot);
         return -1;
@@ -312,7 +326,10 @@ int SwitchExternalScreen::prepareSlot(OSObject *surface, uint32_t building)
         firstPa = memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
     }
     publishSlotPa(index, memory, firstPa);
-    cleanDomain();
+    if (hadPages)
+        cleanDomain();
+    else
+        cleanDomainFresh();
     return victim;
 }
 
@@ -497,7 +514,8 @@ void SwitchExternalScreen::requestFrame()
     pendingFrame = switch_external::frameOf(plan, images, iova, dcb->pixelClockHz());
     pending = request;
     gpuGeneration = linkGeneration;
-#if DEVELOPMENT || DEBUG
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_DISPLAY) && \
+    SWITCH_STATS_DISPLAY
     noteShape(native_planes::wordAt(bytes, swapUpdated), layers, present, plan, slotOf);
 #endif
     fenceFrame();

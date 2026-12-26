@@ -5,6 +5,7 @@
 #   als_source_test  TegraI2C.cpp's I2C2 row and pads, SwitchALS.cpp's BH1730FVC commands, the properties CoreBrightness
 #                    reads from SwitchHIDDevice.cpp and SwitchBacklight.cpp, SwitchBacklight::start's publishing order
 #   panel_steps_test TegraPanelSteps.h: a DCS command's frame-end and step-timer order, its deferrals and its settle times
+#   panel_pwm_test   TegraPanelPwm.h: the LCD backlight's PWM register against hekate's duty
 #   panel_filter_source_test  TegraPanel.cpp's frame-end step in the DC A filter: no lock, sleep, log, allocation or RMW
 #
 #   bazel test //drivers/SwitchBrightness/test:all
@@ -18,14 +19,18 @@ host_shims(
     headers = [
         "IOKit/IOInterruptEventSource.h",
         "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
         "IOKit/IOReturn.h",
         "IOKit/IOService.h",
         "IOKit/IOTimerEventSource.h",
         "IOKit/IOWorkLoop.h",
         "kern/clock.h",
+        "kern/sched_prim.h",
+        "kern/thread_call.h",
         "pexpert/pexpert.h",
     ],
     stubs = "switch_als_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
@@ -39,13 +44,19 @@ host_library(
         "//drivers/TegraI2C:TegraI2C.h",
         "//kits/SwitchCAR:SwitchPMC.h",
         "//kits/SwitchRefusal:SwitchRefusal.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
 )
 
 host_test(
     name = "switch_als_test",
     srcs = ["switch_als_test.cpp"],
-    additional_compiler_inputs = ["//drivers/SwitchBrightness:SwitchALS.cpp"],
+    additional_compiler_inputs = [
+        "//drivers/SwitchBrightness:SwitchALS.cpp",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchLock:SwitchLazySimpleLock.h",
+        "//kits/SwitchLock:SwitchRetainedService.h",
+    ],
     copts = [
         "-DDEVELOPMENT=1",
         "-DSWITCH_IPSW_KIND_21H461=1",
@@ -82,6 +93,15 @@ host_test(
     srcs = [
         "panel_steps_test.cpp",
         "//drivers/SwitchBrightness:TegraPanelSteps.h",
+    ],
+)
+
+host_test(
+    name = "panel_pwm_test",
+    srcs = [
+        "panel_pwm_test.cpp",
+        "//drivers/SwitchBrightness:TegraPanel.h",
+        "//drivers/SwitchBrightness:TegraPanelPwm.h",
     ],
 )
 

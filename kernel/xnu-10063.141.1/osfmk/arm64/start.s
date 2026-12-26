@@ -38,7 +38,7 @@
 #endif
 #include <arm64/exception_asm.h>
 #if defined(XNU_NATIVE_ARCH_TIMER) && XNU_NATIVE_ARCH_TIMER
-#include <arm64/switch_smp.h>
+#include <switch/smp.h>
 #endif
 #if defined(SWITCH_XNU_BOARD) && SWITCH_XNU_BOARD
 #include <switch/boot_layout.h>
@@ -471,6 +471,13 @@ LEXT(bootstrap_instructions)
 	tst \sctlr, \scratch
 	b.ne \failed
 .endmacro
+/* MDCR_EL2 as bl31 hands the primary core over (bl31 0x2394: HPMN = PMCR_EL0.N): every PMU event counter belongs to
+ * EL1. HPMN 0 leaves EL1 the cycle counter alone, so INST_RETIRED, which recount reads for every thread, stops. */
+.macro SWITCH_EL2_PMU_HANDOFF scratch
+	mrs \scratch, PMCR_EL0
+	ubfx \scratch, \scratch, #11, #5
+	msr MDCR_EL2, \scratch
+.endmacro
 .macro SWITCH_SMP_COUNTER_DOMAIN before, virtual, after, failed
 	cmp \virtual, \before
 	b.lo \failed
@@ -609,7 +616,7 @@ Lswitch_secondary_record_entry:
 	msr VTTBR_EL2, xzr
 	MOV64 x1, 0x33ff
 	msr CPTR_EL2, x1
-	msr MDCR_EL2, xzr
+	SWITCH_EL2_PMU_HANDOFF x1
 	msr HSTR_EL2, xzr
 	mrs x1, MIDR_EL1
 	msr VPIDR_EL2, x1
@@ -689,7 +696,7 @@ Lswitch_secondary_warm:
 	msr VTTBR_EL2, xzr
 	MOV64 x1, 0x33ff
 	msr CPTR_EL2, x1
-	msr MDCR_EL2, xzr
+	SWITCH_EL2_PMU_HANDOFF x1
 	msr HSTR_EL2, xzr
 	mrs x1, MIDR_EL1
 	msr VPIDR_EL2, x1
@@ -1443,11 +1450,13 @@ common_start:
 	isb		sy
 #endif
 
-#ifndef __ARM_IC_NOALIAS_ICACHE__
-	/* Invalidate the TLB and icache on systems that do not guarantee that the
-	 * caches are invalidated on reset.
+#if !defined(__ARM_IC_NOALIAS_ICACHE__) || defined(BCM2837)
+	/* Cortex-A57 has PIPT L1I at runtime but does not guarantee cache
+	 * invalidation on core reset; tlbi vmalle1 already ran above.
 	 */
+#ifndef __ARM_IC_NOALIAS_ICACHE__
 	tlbi	vmalle1
+#endif
 	ic		iallu
 #endif
 

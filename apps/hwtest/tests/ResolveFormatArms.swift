@@ -109,16 +109,11 @@ extension ResolveTwodTest {
             readbacks.append(out)
             committed.append(
                 try gpu.commit { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .dontCare
-                    pass.colorAttachments[0].storeAction = .store
-                    let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                    let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
                     e.setRenderPipelineState(state)
-                    var corners = GPU.fullScreen, index = UInt32(s)
-                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
+                    var index = UInt32(s)
                     e.setFragmentBytes(&index, length: 4, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(e)
                     e.endEncoding()
                     let blit = commands.makeBlitCommandEncoder()!
                     blit.copy(

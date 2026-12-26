@@ -471,6 +471,7 @@ struct upl {
 #if DEVELOPMENT || DEBUG
 #define UPL_SWITCH_DEMAND       0x20000000
 #endif
+#define UPL_SWITCH_SD_DEMOTED   0x40000000
 
 /* flags for upl_create flags parameter */
 #define UPL_CREATE_EXTERNAL     0

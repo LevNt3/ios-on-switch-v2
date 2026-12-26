@@ -3,7 +3,9 @@
 #include "SwitchGpuSmmu.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../TegraSMMU/TegraSMMUEngine.h"
+#include "../TegraSMMU/TegraSMMUPublish.h"
 #include "../TegraSMMU/TegraSMMURamView.h"
+#include "../../kits/SwitchDMA/SwitchHwPage.h"
 
 namespace
 {
@@ -17,8 +19,9 @@ constexpr struct {
 
 constexpr uint64_t kWindowSizes[] = {1ULL << 30, 512ULL << 20, 256ULL << 20};
 
-TegraSMMUEngine gEngine;  // the compaction window: field 2, its own ASID
-TegraSMMURamView gRam;    // RAM at its own address: fields 0 and 1
+TegraSMMUEngine gEngine;    // the compaction window: field 2, its own ASID
+TegraSMMURamView gRam;      // RAM at its own address: fields 0 and 1
+switch_dma_buffer gSink{};  // one zeroed 4 KiB page backing padded 64 KiB CBC tails
 int gReady;
 
 int attach(char *line, size_t size)
@@ -33,6 +36,10 @@ int attach(char *line, size_t size)
 	}
 	if (!initialized || !gRam.init(TEGRA_SMMU_ASID_GPU_LOW, TEGRA_SMMU_ASID_GPU_HIGH)) {
 		snprintf(line, size, "no table memory");
+		return -12;
+	}
+	if (!switch_dma_alloc(&gSink, SWITCH_HW_PAGE_SIZE)) {
+		snprintf(line, size, "no sink page");
 		return -12;
 	}
 	for (const auto &client : kGpubClients) {
@@ -57,6 +64,7 @@ extern "C" int switch_gpu_smmu_init(void)
 		IOLog("tegra-gm20b: GPU DMA not behind the SMMU (%s): every page the GPU is given "
 		      "is a raw address\n",
 		      line);
+		switch_dma_free(&gSink);
 		gEngine.release();
 		return ret;
 	}
@@ -91,6 +99,50 @@ extern "C" uint64_t switch_gpu_smmu_map_reserved(const uint64_t *pas, uint32_t n
 extern "C" uint64_t switch_gpu_smmu_map(const uint64_t *pas, uint32_t npages)
 {
 	return switch_gpu_smmu_map_reserved(pas, npages, 0);
+}
+
+extern "C" uint64_t switch_gpu_smmu_map_padded(const uint64_t *pas, uint32_t npages,
+					       uint32_t padded_npages)
+{
+	if (!switch_gpu_smmu_ready() || !pas || !npages || padded_npages < npages ||
+	    (padded_npages % SWITCH_GPU_SMMU_GRANULE_PAGES) != 0u ||
+	    padded_npages - npages >= SWITCH_GPU_SMMU_GRANULE_PAGES || !gSink.pa)
+		return 0;
+	if (padded_npages == npages)
+		return gEngine.map(pas, npages, true, 0);
+	for (uint32_t i = 0; i < npages; ++i) {
+		if (pas[i] >= TegraSMMUEngine::kPageLimit || (pas[i] & SWITCH_HW_PAGE_MASK) ||
+		    pas[i] == gSink.pa)
+			return 0;
+	}
+	const uint32_t tail = padded_npages - npages;
+	uint64_t tailPages[SWITCH_GPU_SMMU_GRANULE_PAGES];
+	for (uint32_t i = 0; i < tail; ++i)
+		tailPages[i] = gSink.pa;
+	const uint64_t bytes = static_cast<uint64_t>(padded_npages) * SWITCH_HW_PAGE_SIZE;
+	IOLockLock(gEngine.lock);
+	uint64_t iova = gEngine.space.alloc(bytes, 0);
+	if (iova) {
+		const bool mappedHead = gEngine.domain.map(iova, pas, npages, true);
+		const uint64_t tailIova =
+			iova + static_cast<uint64_t>(npages) * SWITCH_HW_PAGE_SIZE;
+		const bool mappedTail =
+			mappedHead && gEngine.domain.map(tailIova, tailPages, tail, true);
+		if (mappedHead && mappedTail) {
+			switch_smmu_publish_fresh(gEngine.domain, gEngine.asid,
+						  SWITCH_DCACHE_CLEAN);
+		} else {
+			if (mappedHead) {
+				gEngine.domain.unmap(iova, npages);
+				switch_smmu_publish_granules(gEngine.domain, gEngine.asid,
+							     SWITCH_DCACHE_CLEAN);
+			}
+			(void)gEngine.space.release(iova, bytes);
+			iova = 0;
+		}
+	}
+	IOLockUnlock(gEngine.lock);
+	return iova;
 }
 
 extern "C" void switch_gpu_smmu_unmap(uint64_t iova, uint32_t npages)
@@ -132,11 +184,27 @@ extern "C" void switch_gpu_smmu_release_ram(const uint64_t *pages, uint32_t npag
 		return;
 	uint64_t unheld = 0;
 	gRam.locked([&](auto &core) {
-		for (uint32_t i = 0; i < npages; ++i) {
-			const uint64_t pa = pages[i] & ~SWITCH_GPU_SMMU_BIT;
-			if (switch_gpu_smmu_is_ram_pa(pages[i]) &&
-			    !core.release(pa, TegraSMMUDomain::kPage) && !unheld)
-				unheld = pa;
+		for (uint32_t i = 0; i < npages;) {
+			if (!switch_gpu_smmu_is_ram_pa(pages[i])) {
+				++i;
+				continue;
+			}
+			const uint64_t start = pages[i] & ~SWITCH_GPU_SMMU_BIT;
+			uint32_t run = 1;
+			while (i + run < npages && switch_gpu_smmu_is_ram_pa(pages[i + run]) &&
+			       (pages[i + run] & ~SWITCH_GPU_SMMU_BIT) ==
+				       start + static_cast<uint64_t>(run) * TegraSMMUDomain::kPage)
+				++run;
+			if (!core.release(start,
+					  static_cast<uint64_t>(run) * TegraSMMUDomain::kPage)) {
+				for (uint32_t j = 0; j < run; ++j) {
+					const uint64_t pa = start + static_cast<uint64_t>(j) *
+									    TegraSMMUDomain::kPage;
+					if (!core.release(pa, TegraSMMUDomain::kPage) && !unheld)
+						unheld = pa;
+				}
+			}
+			i += run;
 		}
 		core.commit();
 	});

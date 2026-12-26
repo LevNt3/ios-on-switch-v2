@@ -87,6 +87,151 @@ class AirpTest(unittest.TestCase):
             ' a0=29:0:1:16:1:1 a1=27:8:1:16:1:1 | v quad_vertex  | f tint_fragment #0:50:0200 #3:53:01 | vl fetch  | ',
         )
 
+    @staticmethod
+    def _tag(fourcc: bytes, payload: bytes) -> bytes:
+        return fourcc + struct.pack('<H', len(payload)) + payload
+
+    def _mini_metallib(
+        self,
+        entries: list[tuple[str, int, bytes, bytes | None]],
+        airc: bytes = b'',
+    ) -> bytes:
+        listing = bytearray(struct.pack('<I', len(entries)))
+        for name, ftype, fhash, base_hash in entries:
+            e = bytearray(4)
+            e += self._tag(b'ALIS' if base_hash is not None else b'NAME', name.encode() + b'\0')
+            e += self._tag(b'TYPE', bytes([ftype]))
+            e += self._tag(b'HASH', fhash)
+            if base_hash is not None:
+                e += self._tag(b'SPCI', b'\0' + base_hash)
+            e += b'ENDT'
+            struct.pack_into('<I', e, 0, len(e))
+            listing += e
+        head = bytearray(0x58)
+        head[0:4] = b'MTLB'
+        struct.pack_into('<Q', head, 0x18, len(head))
+        body = bytes(head) + bytes(listing) + airc
+        struct.pack_into('<Q', head, 0x10, len(body))
+        return bytes(head) + bytes(listing) + airc
+
+    def _air_binary(
+        self,
+        metallibs: list[bytes],
+        modules: list[tuple[bytes, int]],
+        descriptors: list[bytes],
+        objects: list[tuple[int, int, int]],
+        object_indices: list[tuple[int, int]] = (),
+    ) -> bytes:
+        note_names = ['AIR_METALLIB', 'AIR_MODULE', 'AIR_DESCRIPTOR', 'AIR_OBJECT']
+        if object_indices:
+            note_names.append('AIR_OBJECT_INDEX')
+        hdr_size = 32 + 40 * len(note_names)
+        data = bytearray(hdr_size)
+        note_hdr_offs = {}
+        for name in note_names:
+            note_hdr_offs[name] = len(data)
+            data += bytes(16)
+
+        def append_aligned(blob: bytes) -> int:
+            data.extend(bytes(-len(data) % 16))
+            off = len(data)
+            data.extend(blob)
+            return off
+
+        ml_locs = [(append_aligned(m), len(m)) for m in metallibs]
+        desc_locs = [(append_aligned(d), len(d)) for d in descriptors]
+
+        ml_table = b''.join(struct.pack('<16sQQQ', bytes(16), off, sz, 0) for off, sz in ml_locs)
+        mod_table = b''.join(struct.pack('<32sII', fhash, ml_idx, 0) for fhash, ml_idx in modules)
+        desc_table = b''.join(struct.pack('<32sQQQ', bytes(32), off, sz, 16) for off, sz in desc_locs)
+        obj_table = b''.join(struct.pack('<9I', idx, didx, 0, 0, 0, 0, 0, 0, fl) for idx, didx, fl in objects)
+        oi_table = b''.join(struct.pack('<6I', m0, m1, 0, 0, 0, 0) for m0, m1 in object_indices)
+
+        tables = {
+            'AIR_METALLIB': (append_aligned(ml_table), len(metallibs)),
+            'AIR_MODULE': (append_aligned(mod_table), len(modules)),
+            'AIR_DESCRIPTOR': (append_aligned(desc_table), len(descriptors)),
+            'AIR_OBJECT': (append_aligned(obj_table), len(objects)),
+        }
+        if object_indices:
+            tables['AIR_OBJECT_INDEX'] = (append_aligned(oi_table), len(object_indices))
+
+        struct.pack_into(
+            '<8I', data, 0, gpubin.MACHO, gpubin.APPLE_GPU, 0, 13, len(note_names), 40 * len(note_names), 0, 0
+        )
+        at = 32
+        for name in note_names:
+            t_off, t_cnt = tables[name]
+            struct.pack_into('<QQ', data, note_hdr_offs[name], t_off, t_cnt)
+            owner = name.encode().ljust(16, b'\0')
+            struct.pack_into('<2I16sQQ', data, at, gpubin.LC_NOTE, 40, owner, note_hdr_offs[name], 16)
+            at += 40
+        return bytes(data)
+
+    def test_lc_note_anonymous_airc_specializations_for_compute_and_render(self):
+        base_k = b'\x11' * 32
+        spec_k0, spec_k1 = b'\x12' * 32, b'\x13' * 32
+        base_v, base_f = b'\x21' * 32, b'\x22' * 32
+        spec_f0, spec_f1 = b'\x23' * 32, b'\x24' * 32
+
+        airc_k0 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'k_down'), 2: (0, [{0: (2, 0), 1: (1, 53), 2: (0, b'\x00')}])})}
+        )
+        airc_k1 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'k_down'), 2: (0, [{0: (2, 0), 1: (1, 53), 2: (0, b'\x01')}])})}
+        )
+        airc_f0 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'f_cube'), 2: (0, [{0: (2, 6), 1: (1, 53), 2: (0, b'\x00')}])})}
+        )
+        airc_f1 = FlatBuffer(b'AIRC').finish(
+            {2: (0, {0: (0, 'f_cube'), 2: (0, [{0: (2, 6), 1: (1, 53), 2: (0, b'\x01')}])})}
+        )
+
+        ml_base = self._mini_metallib([('v_quad', 0, base_v, None), ('k_plain', 2, b'\x14' * 32, None)])
+        ml_k0 = self._mini_metallib([('k_down', 2, base_k, None), ('__k_down_1', 2, spec_k0, base_k)], airc_k0)
+        ml_k1 = self._mini_metallib([('k_down', 2, base_k, None), ('__k_down_1', 2, spec_k1, base_k)], airc_k1)
+        ml_f0 = self._mini_metallib([('f_cube', 1, base_f, None), ('__f_cube_1', 1, spec_f0, base_f)], airc_f0)
+        ml_f1 = self._mini_metallib([('f_cube', 1, base_f, None), ('__f_cube_1', 1, spec_f1, base_f)], airc_f1)
+
+        desc_k = FlatBuffer(b'AIRP').finish({1: (1, 1), 2: (1, 2), 3: (0, {0: (0, 'k_down')})})
+        desc_plain = FlatBuffer(b'AIRP').finish({1: (1, 1), 2: (1, 2), 3: (0, {0: (0, 'k_plain')})})
+        desc_r = FlatBuffer(b'AIRP').finish(
+            {
+                1: (1, 1),
+                2: (1, 1),
+                3: (
+                    0,
+                    {
+                        0: (0, '__air_resolved__::v_quad_0'),
+                        1: (0, '__air_resolved__::f_cube_0'),
+                        3: (0, {9: (0, [{0: (2, 80)}])}),
+                    },
+                ),
+            }
+        )
+
+        binary = self._air_binary(
+            metallibs=[ml_base, ml_k0, ml_k1, ml_f0, ml_f1],
+            modules=[(base_v, 0), (b'\x14' * 32, 0), (spec_k0, 1), (spec_k1, 2), (spec_f0, 3), (spec_f1, 4)],
+            descriptors=[desc_k, desc_plain, desc_r],
+            objects=[(2, 0, 0), (3, 0, 0), (1, 1, 0), (0, 2, 4), (1, 2, 4), (2, 2, 4), (3, 2, 4)],
+            object_indices=[(0, 4), (4, 0), (0, 5), (5, 0)],
+        )
+        archive = airp.Archive(binary, '/x/binaryArchive.g12p', 'X.framework')
+        lines = sorted(p.line() for p in archive.pipelines())
+        self.assertEqual(
+            lines,
+            [
+                'C ok=1 form=d opt=0 max=0 tgm=0 label=- | k k_down #0:53:00 | ',
+                'C ok=1 form=d opt=0 max=0 tgm=0 label=- | k k_down #0:53:01 | ',
+                'C ok=1 form=d opt=0 max=0 tgm=0 label=- | k k_plain  | ',
+                'R ok=1 label=- samples=1 topo=0 ds=0/0 c0=80:15:0:1:0:0:1:0:0 | v v_quad  | f f_cube #6:53:00 | ',
+                'R ok=1 label=- samples=1 topo=0 ds=0/0 c0=80:15:0:1:0:0:1:0:0 | v v_quad  | f f_cube #6:53:01 | ',
+            ],
+        )
+        self.assertEqual(archive.base_hash(Function('k_down')), base_k)
+        self.assertEqual(archive.base_hash(Function('f_cube')), base_f)
+
 
 class DescTest(unittest.TestCase):
     @staticmethod

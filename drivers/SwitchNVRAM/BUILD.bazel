@@ -34,5 +34,6 @@ kernel_driver(
     hdr_deps = [
         "kits/SwitchCRC",
         "kits/SwitchDT",
+        "kits/SwitchMMIO",
     ],
 )

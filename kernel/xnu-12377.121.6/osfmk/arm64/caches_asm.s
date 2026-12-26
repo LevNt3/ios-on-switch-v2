@@ -61,6 +61,7 @@ LEXT(invalidate_mmu_icache)
 LEXT(InvalidatePoU_IcacheRegion)
 	ARM64_STACK_PROLOG
 	PUSH_FRAME
+	cbz		x1, L_ipui_done
 	bl		EXT(CleanPoU_DcacheRegion)
 #if __ARM_IC_NOALIAS_ICACHE__
 	mov		x9, #((1<<MMU_I_CLINE)-1) 
@@ -81,6 +82,7 @@ L_ipui_loop:
 	dsb		ish
 	isb		sy
 #endif
+L_ipui_done:
 	POP_FRAME
 	ARM64_STACK_EPILOG EXT(InvalidatePoU_IcacheRegion)
 
@@ -427,6 +429,7 @@ LEXT(FlushPoC_DcacheRegion)
 #if defined(APPLE_ARM64_ARCH_FAMILY)
 	/* "Fully Coherent." */
 #else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
+	cbz		x1, L_fpcdr_done
 	mov		x9, #((1<<MMU_CLINE)-1)
 	and		x2, x0, x9
 	bic		x0, x0, x9							// Cached aligned
@@ -439,8 +442,37 @@ L_fpcdr_loop:
 	add		x0, x0, #(1<<MMU_CLINE)				// Get next cache aligned addr
 	subs	x1, x1, #1							// Decrementer cache line counter
 	b.pl	L_fpcdr_loop						// Loop in counter not null
+L_fpcdr_done:
 #endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
 	dsb		sy
+	ret
+
+/*
+ *	void FlushPoC_DcacheRegion_nobarrier(vm_offset_t va, size_t length)
+ *
+ *		Clean and Invalidate d-cache region to Point of Coherency without
+ *		leading/trailing barriers; caller brackets a batch with dmb sy / dsb sy.
+ */
+	.text
+	.align 2
+	.globl EXT(FlushPoC_DcacheRegion_nobarrier)
+LEXT(FlushPoC_DcacheRegion_nobarrier)
+	ARM64_PROLOG
+#if !defined(APPLE_ARM64_ARCH_FAMILY)
+	cbz		x1, L_fpcdr_nb_done
+	mov		x9, #((1<<MMU_CLINE)-1)
+	and		x2, x0, x9
+	bic		x0, x0, x9
+	add		x1, x1, x2
+	sub		x1, x1, #1
+	lsr		x1, x1, #MMU_CLINE
+L_fpcdr_nb_loop:
+	dc		civac, x0
+	add		x0, x0, #(1<<MMU_CLINE)
+	subs	x1, x1, #1
+	b.pl	L_fpcdr_nb_loop
+L_fpcdr_nb_done:
+#endif /* !defined(APPLE_ARM64_ARCH_FAMILY) */
 	ret
 
 /*

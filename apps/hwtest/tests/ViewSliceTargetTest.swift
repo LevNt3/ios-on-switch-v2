@@ -20,42 +20,32 @@ struct ViewSliceTargetTest: HWTest {
     static let red: [UInt8] = [0, 0, 255, 255]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            let parts = try await Self.drawn(gpu)
-            var targetOff = 0
-            var elsewhere = 0
-            var changed: [String] = []
-            for (part, bytes) in parts {
-                if part.slice == 2 && part.level == 0 {
-                    targetOff =
-                        stride(from: 0, to: bytes.count, by: 4).filter { Array(bytes[$0 ..< $0 + 4]) != Self.red }
-                            .count
-                    continue
+        try await FacadeRun.judged { gpu, metrics, checks in
+            do {
+                let parts = try await Self.drawn(gpu)
+                var targetOff = 0
+                var elsewhere = 0
+                var changed: [String] = []
+                for (part, bytes) in parts {
+                    if part.slice == 2 && part.level == 0 {
+                        targetOff =
+                            stride(from: 0, to: bytes.count, by: 4).filter { Array(bytes[$0 ..< $0 + 4]) != Self.red }
+                                .count
+                        continue
+                    }
+                    let off = zip(bytes, Self.uploaded(slice: part.slice, level: part.level)).filter { $0 != $1 }.count
+                    elsewhere += off
+                    if off > 0 { changed.append("s\(part.slice)l\(part.level)") }
                 }
-                let off = zip(bytes, Self.uploaded(slice: part.slice, level: part.level)).filter { $0 != $1 }.count
-                elsewhere += off
-                if off > 0 { changed.append("s\(part.slice)l\(part.level)") }
+                metrics.set("target_off", targetOff)
+                metrics.set("changed_elsewhere", elsewhere)
+                metrics.set("changed", changed.isEmpty ? "-" : changed.joined(separator: ","))
+                checks.append(("slice 2 level 0 red", targetOff == 0))
+                checks.append(("every other slice and level kept", elsewhere == 0))
+            } catch {
+                checks.append(("the pass: \(GPU.describe(error))", false))
             }
-            metrics.set("target_off", targetOff)
-            metrics.set("changed_elsewhere", elsewhere)
-            metrics.set("changed", changed.isEmpty ? "-" : changed.joined(separator: ","))
-            checks.append(("slice 2 level 0 red", targetOff == 0))
-            checks.append(("every other slice and level kept", elsewhere == 0))
-        } catch {
-            checks.append(("the pass: \(GPU.describe(error))", false))
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func uploaded(slice: Int, level: Int) -> [UInt8] {
@@ -85,13 +75,7 @@ struct ViewSliceTargetTest: HWTest {
             )
         else { throw TestFailure("no view of slices 1-2") }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = view
-            pass.colorAttachments[0].slice = 1
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, view, clear: MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1), slice: 1)
         }
         var parts: [(part: (slice: Int, level: Int), bytes: [UInt8])] = []
         for slice in 0 ..< slices {

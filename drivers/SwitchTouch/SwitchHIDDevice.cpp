@@ -44,10 +44,15 @@
 #include <libkern/c++/OSString.h>
 #include "SwitchHID.h"
 #include "SwitchHIDFastPath.h"
+#if DEVELOPMENT || DEBUG
+#include "SwitchHIDInject.h"
+#include "SwitchHIDInjectABI.h"
+#endif
 #include "SwitchHIDMotionAccess.h"
 #include "SwitchHIDTouchEvent.h"
 #include "../SwitchPower/SwitchPower.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" OSReturn switch_kernel_classes(void (*initialize)());
 
@@ -181,6 +186,20 @@ const uint8_t kDeviceMotionDescriptor[] = {
 // clang-format on
 static_assert(kSwitchDeviceMotionPayload < 0x80, "one-byte Report Count");
 
+#if DEVELOPMENT || DEBUG
+// clang-format off
+const uint8_t kKeyboardDescriptor[] = {
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x85, 0x01,              // Generic Desktop: Keyboard, Collection (App), ID 1
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7,                          // Keyboard/Keypad: LeftControl .. RightGUI
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,  // 8 x 1 bit modifiers, Input (Data, Var, Abs)
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x03,                          // 1 reserved byte, Input (Const)
+    0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xff, 0x00,        // 6 x 8-bit keycodes, Logical 0..255
+    0x05, 0x07, 0x19, 0x00, 0x29, 0xff, 0x81, 0x00,              // Keyboard/Keypad 0..255, Input (Data, Array, Abs)
+    0xc0,
+};
+// clang-format on
+#endif
+
 struct Profile {
     const uint8_t *descriptor;
     size_t descriptorSize, reportSize;
@@ -206,8 +225,16 @@ const Profile kProfiles[] = {
      "I2C"},
     {kDeviceMotionDescriptor, sizeof(kDeviceMotionDescriptor), sizeof(SwitchDeviceMotionReport), 0x5109, 0xff0c, 0x05,
      "Switch Device Motion", "SPI"},
+#if DEVELOPMENT || DEBUG
+    {kKeyboardDescriptor, sizeof(kKeyboardDescriptor), sizeof(SwitchKeyboardReport), 0x510a, 0x01, 0x06,
+     "Switch Dev Keyboard", "Virtual"},
+#endif
 };
+#if DEVELOPMENT || DEBUG
+static_assert(sizeof(kProfiles) / sizeof(kProfiles[0]) == kSwitchHIDKeyboard + 1, "one profile per SwitchHIDKind");
+#else
 static_assert(sizeof(kProfiles) / sizeof(kProfiles[0]) == kSwitchHIDDeviceMotion + 1, "one profile per SwitchHIDKind");
+#endif
 static_assert(sizeof(SwitchMotionReport) == 13 && sizeof(SwitchOrientationReport) == 11, "motion report layouts");
 
 namespace edge {
@@ -227,7 +254,7 @@ enum : uint32_t {
 };
 
 uintptr_t originalDispatch;
-volatile uint32_t contacts;
+uint32_t contacts;
 
 template <typename R, typename... A> R call(void *object, unsigned slot, A... args)
 {
@@ -249,7 +276,7 @@ void addEdge(OSObject *event)
 // NOLINTNEXTLINE(misc-const-correctness): IOHIDEventService::dispatchEvent's slot, its parameters as declared
 void dispatch(IOService *driver, OSObject *event, IOOptionBits options)
 {
-    const uint32_t marked = contacts;
+    const uint32_t marked = __atomic_load_n(&contacts, __ATOMIC_ACQUIRE);
     if (marked && event && event->metaCast("IOHIDEvent") && isDigitizer(event)) {
         const OSArray *children = *reinterpret_cast<OSArray **>(reinterpret_cast<uint8_t *>(event) + 24);
         bool any = false;
@@ -267,12 +294,13 @@ void dispatch(IOService *driver, OSObject *event, IOOptionBits options)
         if (any)
             addEdge(event);  // a collection's mask is the union of its fingers'
     }
-    reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(originalDispatch)(driver, event, options);
+    const uintptr_t orig = __atomic_load_n(&originalDispatch, __ATOMIC_ACQUIRE);
+    reinterpret_cast<void (*)(IOService *, OSObject *, IOOptionBits)>(orig)(driver, event, options);
 }
 
 // The IOHIDEventDriver that has opened this device's interface (device -> IOHIDInterface -> driver): its handleStart
-// opens the interface, so an instance only attached for probing is never taken.
-LIBKERN_RETURNS_NOT_RETAINED IOService *findDriver(const IOService *device)
+// opens the interface, so an instance only attached for probing is never taken. Returned retained (+1).
+IOService *findDriver(const IOService *device)
 {
     IOService *found = nullptr;
     OSIterator *interfaces = device->getChildIterator(gIOServicePlane);
@@ -285,8 +313,10 @@ LIBKERN_RETURNS_NOT_RETAINED IOService *findDriver(const IOService *device)
             auto *driver = OSDynamicCast(IOService, drivers->getNextObject());
             if (!driver)
                 break;
-            if (driver->metaCast("IOHIDEventDriver") && interface->isOpen(driver))
+            if (driver->metaCast("IOHIDEventDriver") && interface->isOpen(driver) && !driver->isInactive()) {
+                driver->retain();
                 found = driver;
+            }
         }
         OSSafeReleaseNULL(drivers);
     }
@@ -297,15 +327,14 @@ LIBKERN_RETURNS_NOT_RETAINED IOService *findDriver(const IOService *device)
 // Gives the driver its own vtable copy with the wrapped dispatchEvent; every other event driver keeps the original.
 bool install(IOService *driver)
 {
-    const uintptr_t *table = *reinterpret_cast<uintptr_t **>(driver);
+    const uintptr_t *table = __atomic_load_n(reinterpret_cast<uintptr_t **>(driver), __ATOMIC_ACQUIRE);
     auto *copy = static_cast<uintptr_t *>(IOMalloc(kSlots * sizeof(uintptr_t)));
     if (!copy)
         return false;
     memcpy(copy, table, kSlots * sizeof(uintptr_t));
-    originalDispatch = copy[kDispatch];
+    __atomic_store_n(&originalDispatch, copy[kDispatch], __ATOMIC_RELEASE);
     copy[kDispatch] = reinterpret_cast<uintptr_t>(&dispatch);
-    __asm__ volatile("dmb ish" ::: "memory");
-    *reinterpret_cast<uintptr_t **>(driver) = copy;
+    __atomic_store_n(reinterpret_cast<uintptr_t **>(driver), copy, __ATOMIC_RELEASE);
     return true;
 }
 }  // namespace edge
@@ -343,16 +372,17 @@ enum : unsigned {
 
 constexpr unsigned kMaxDevices = 64;
 
-volatile bool broken;  // a self-check failed: no more events this boot (one line said why)
+bool broken;  // a self-check failed: no more events this boot (one line said why)
+bool checked;
 
 OSObject *event(uint64_t timestamp, int32_t fixed)
 {
-    if (broken)
+    if (__atomic_load_n(&broken, __ATOMIC_ACQUIRE))
         return nullptr;
     OSObject *e = OSMetaClass::allocClassWithName("IOHIDEvent");
     if (!e) {
         IOLog("SwitchHID: temperature events off: no IOHIDEvent class (IOHIDFamily not loaded?)\n");
-        broken = true;
+        __atomic_store_n(&broken, true, __ATOMIC_RELEASE);
         return nullptr;
     }
     edge::call<void, uint32_t>(e, kSetType, kType);
@@ -362,8 +392,7 @@ OSObject *event(uint64_t timestamp, int32_t fixed)
     }
     edge::call<void, uint64_t>(e, kSetTimeStamp, timestamp);
     edge::call<void, uint32_t, int32_t, IOOptionBits>(e, kSetFixed, kFieldLevel, fixed, 0);
-    static bool checked;
-    if (!checked) {
+    if (!__atomic_load_n(&checked, __ATOMIC_ACQUIRE)) {
         const uint32_t type = edge::call<uint32_t>(e, kGetType);
         const int32_t back = edge::call<int32_t, uint32_t, IOOptionBits>(e, kGetFixed, kFieldLevel, 0);
         if (type != kType || back != fixed) {
@@ -371,44 +400,62 @@ OSObject *event(uint64_t timestamp, int32_t fixed)
                 "SwitchHID: temperature events off: IOHIDEvent reads back type %u level %#x, set %u %#x (wrong vtable "
                 "slots)\n",
                 type, static_cast<uint32_t>(back), kType, static_cast<uint32_t>(fixed));
-            broken = true;
+            __atomic_store_n(&broken, true, __ATOMIC_RELEASE);
             e->release();
             return nullptr;
         }
-        checked = true;
+        __atomic_store_n(&checked, true, __ATOMIC_RELEASE);
     }
     return e;
 }
 
 struct Entry {
-    IOService *driver;
-    void *device;  // SwitchHIDDevice
+    IOService *driver;  // retained while in entries[]
+    void *device;       // SwitchHIDDevice (unretained; removed on stop/willTerminate/free)
     uint32_t eventType;
 };
 
 Entry entries[kMaxDevices];
-uint32_t entryCount;  // atomic; entries below it are complete
+uint32_t entryCount;  // protected by `lock`
 uintptr_t *table;     // the event drivers' shared vtable copy with copyEvent replaced
 uintptr_t original, originalTable;
 IOLock *lock;
 IONotifier *notifier;
+IONotifier *terminatedNotifier;
 
 // The device's handler, given that driver (any thread: the event service's user client).
+void retainDevice(void *device);
+void releaseDevice(void *device);
+void clearDeviceHooked(void *device);
 OSObject *answer(void *device);
 void ensureLightHooked(IOService *driver, void *device);
+void removeDevice(void *device);
 
 // NOLINTNEXTLINE(misc-const-correctness): IOHIDEventService::copyEvent's slot, its parameters as declared
 OSObject *copyEvent(IOService *driver, uint32_t type, OSObject *matching, IOOptionBits options)
 {
     if (type == kType || type == kAmbientLightType) {
-        const uint32_t n = __atomic_load_n(&entryCount, __ATOMIC_ACQUIRE);
-        for (uint32_t i = 0; i < n; ++i) {
-            if (entries[i].driver == driver && entries[i].eventType == type)
-                return answer(entries[i].device);
+        void *matched = nullptr;
+        if (IOLock *l = __atomic_load_n(&lock, __ATOMIC_ACQUIRE)) {
+            IOLockLock(l);
+            for (uint32_t i = 0; i < entryCount; ++i) {
+                if (entries[i].driver == driver && entries[i].eventType == type) {
+                    matched = entries[i].device;
+                    retainDevice(matched);
+                    break;
+                }
+            }
+            IOLockUnlock(l);
+        }
+        if (matched) {
+            OSObject *result = answer(matched);
+            releaseDevice(matched);
+            return result;
         }
     }
-    return reinterpret_cast<OSObject *(*)(IOService *, uint32_t, OSObject *, IOOptionBits)>(original)(
-        driver, type, matching, options);
+    const uintptr_t orig = __atomic_load_n(&original, __ATOMIC_ACQUIRE);
+    return reinterpret_cast<OSObject *(*)(IOService *, uint32_t, OSObject *, IOOptionBits)>(orig)(driver, type,
+                                                                                                  matching, options);
 }
 }  // namespace temperature
 }  // namespace
@@ -420,7 +467,10 @@ class SwitchHIDDevice : public IOHIDDevice {
     IOWorkLoop *sharedLoop = nullptr;
     IOBufferMemoryDescriptor *buffer = nullptr;
     const Profile *profile = nullptr;
-    IOService *eventDriver = nullptr;
+    IOService *eventDriver = nullptr;  // retained under driverLock, cleared on termination/close/stop
+    IONotifier *eventDriverNotifier = nullptr;
+    IOLock *driverLock = nullptr;
+    IOLock *handlerLock = nullptr;
     bool edgeInstalled = false;
     SwitchHIDTouchState touchState = {};
     uint32_t edgeContacts = 0;
@@ -435,22 +485,111 @@ class SwitchHIDDevice : public IOHIDDevice {
     OSObject *cachedEvent = nullptr;
     bool hooked = false;
     bool hookedAtPublish = false;
+    bool stopping = false;
+
+    static bool eventDriverTerminated(void *target, void *, IOService *service, IONotifier *)
+    {
+        if (auto *self = static_cast<SwitchHIDDevice *>(target))
+            self->clearEventDriver(service);
+        return true;
+    }
+
+    void clearEventDriver(IOService *onlyIf = nullptr, bool markStopping = false)
+    {
+        if (!driverLock)
+            return;
+        IOService *oldDriver = nullptr;
+        IONotifier *oldWatch = nullptr;
+        IOLockLock(driverLock);
+        if (markStopping)
+            stopping = true;
+        if (!onlyIf || eventDriver == onlyIf) {
+            oldDriver = eventDriver;
+            eventDriver = nullptr;
+            oldWatch = eventDriverNotifier;
+            eventDriverNotifier = nullptr;
+        }
+        IOLockUnlock(driverLock);
+        if (oldWatch)
+            oldWatch->remove();
+        OSSafeReleaseNULL(oldDriver);
+    }
+
+    IOService *acquireEventDriver()
+    {
+        if (isInactive() || !driverLock)
+            return nullptr;
+        IOLockLock(driverLock);
+        if (stopping) {
+            IOLockUnlock(driverLock);
+            return nullptr;
+        }
+        if (eventDriver && !eventDriver->isInactive()) {
+            IOService *d = eventDriver;
+            d->retain();
+            IOLockUnlock(driverLock);
+            return d;
+        }
+        IOLockUnlock(driverLock);
+
+        IOService *found = edge::findDriver(this);
+        if (!found)
+            return nullptr;
+        OSDictionary *matching = IOService::registryEntryIDMatching(found->getRegistryEntryID());
+        IONotifier *watch = matching ? IOService::addMatchingNotification(gIOTerminatedNotification, matching,
+                                                                          &SwitchHIDDevice::eventDriverTerminated, this)
+                                     : nullptr;
+        OSSafeReleaseNULL(matching);
+
+        IOLockLock(driverLock);
+        if (stopping || isInactive() || found->isInactive()) {
+            IOLockUnlock(driverLock);
+            if (watch)
+                watch->remove();
+            found->release();
+            return nullptr;
+        }
+        if (eventDriver && !eventDriver->isInactive()) {
+            IOService *existing = eventDriver;
+            existing->retain();
+            IOLockUnlock(driverLock);
+            if (watch)
+                watch->remove();
+            found->release();
+            return existing;
+        }
+        IOService *staleDriver = eventDriver;
+        IONotifier *staleWatch = eventDriverNotifier;
+        eventDriver = found;
+        eventDriverNotifier = watch;
+        found->retain();
+        IOLockUnlock(driverLock);
+        if (staleWatch)
+            staleWatch->remove();
+        OSSafeReleaseNULL(staleDriver);
+        return found;
+    }
 
 public:
     bool initWithProfile(const Profile *p, IOWorkLoop *shared = nullptr)
     {
         profile = p;
         sharedLoop = shared;
-        return init();
+        if (!init())
+            return false;
+        driverLock = IOLockAlloc();
+        handlerLock = IOLockAlloc();
+        return driverLock != nullptr && handlerLock != nullptr;
     }
 
     bool initTemperature(const char *name, uint32_t location, SwitchHIDCopyEventHandler handler, void *context)
     {
         product = name;
         locationID = location;
-        copyHandler = handler;
-        copyContext = context;
-        return initWithProfile(&kProfiles[kSwitchHIDTemperature]);
+        if (!initWithProfile(&kProfiles[kSwitchHIDTemperature]))
+            return false;
+        setCopyHandler(handler, context);
+        return true;
     }
 
     bool isTemperature() const
@@ -480,13 +619,19 @@ public:
 
     bool isHookedAtPublish() const
     {
-        return hookedAtPublish;
+        return __atomic_load_n(&hookedAtPublish, __ATOMIC_ACQUIRE);
     }
 
     void setHooked(bool atPublish)
     {
-        hookedAtPublish = atPublish;
+        __atomic_store_n(&hookedAtPublish, atPublish, __ATOMIC_RELEASE);
         __atomic_store_n(&hooked, true, __ATOMIC_RELEASE);
+    }
+
+    void clearHooked()
+    {
+        __atomic_store_n(&hookedAtPublish, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&hooked, false, __ATOMIC_RELEASE);
     }
 
     void cacheEvent(OSObject *event)
@@ -504,47 +649,46 @@ public:
 
     void setCopyHandler(SwitchHIDCopyEventHandler handler, void *context)
     {
-        if (!lightLock) {
-            copyContext = context;
-            __atomic_store_n(&copyHandler, handler, __ATOMIC_RELEASE);
-            return;
-        }
-        IOSimpleLockLock(lightLock);
+        if (handlerLock)
+            IOLockLock(handlerLock);
         copyContext = context;
-        copyHandler = handler;
-        IOSimpleLockUnlock(lightLock);
+        __atomic_store_n(&copyHandler, handler, __ATOMIC_RELEASE);
+        if (handlerLock)
+            IOLockUnlock(handlerLock);
     }
 
     OSObject *answer()
     {
+        if (isInactive())
+            return nullptr;
         if (isLight()) {
-            SwitchHIDCopyEventHandler handler = nullptr;
-            void *context = nullptr;
+            OSObject *fresh = nullptr;
+            if (handlerLock) {
+                IOLockLock(handlerLock);
+                if (copyHandler)
+                    fresh = copyHandler(copyContext);
+                IOLockUnlock(handlerLock);
+            }
+            if (fresh)
+                return fresh;
             OSObject *cached = nullptr;
             if (lightLock) {
                 IOSimpleLockLock(lightLock);
-                handler = copyHandler;
-                context = copyContext;
-                if (!handler && cachedEvent) {
-                    cached = cachedEvent;
+                cached = cachedEvent;
+                if (cached)
                     cached->retain();
-                }
                 IOSimpleLockUnlock(lightLock);
-            }
-            if (handler) {
-                if (OSObject *fresh = handler(context))
-                    return fresh;
-                if (lightLock) {
-                    IOSimpleLockLock(lightLock);
-                    cached = cachedEvent;
-                    if (cached)
-                        cached->retain();
-                    IOSimpleLockUnlock(lightLock);
-                }
             }
             return cached;
         }
-        return copyHandler ? copyHandler(copyContext) : nullptr;
+        OSObject *result = nullptr;
+        if (handlerLock) {
+            IOLockLock(handlerLock);
+            if (copyHandler)
+                result = copyHandler(copyContext);
+            IOLockUnlock(handlerLock);
+        }
+        return result;
     }
 
     IOWorkLoop *getWorkLoop() const override
@@ -615,14 +759,34 @@ public:
         setProperty("VendorID", static_cast<unsigned long long>(kVendorID), 32);
         setProperty("ProductID", static_cast<unsigned long long>(profile->productID), 32);
         setProperty("Manufacturer", "Nintendo");
-        setProperty("Built-In", true);
+#if DEVELOPMENT || DEBUG
+        if (profile != &kProfiles[kSwitchHIDKeyboard])
+#endif
+            setProperty("Built-In", true);
         if (profile == &kProfiles[kSwitchHIDTouch])
             setProperty("ReportInterval", static_cast<unsigned long long>(kSwitchTouchReportIntervalUs), 32);
         if (isLight())
             setProperty("ReportInterval", static_cast<unsigned long long>(kSwitchLightReportIntervalUs), 32);
         if (profile == &kProfiles[kSwitchHIDOrientation])
             addAopPlugIn();
-        return IOHIDDevice::start(provider);
+#if DEVELOPMENT || DEBUG
+        if (profile == &kProfiles[kSwitchHIDTouch]) {
+            setProperty(SWITCH_HID_INJECT_PROPERTY, true);
+            setProperty("NativeSandboxGrantProcess", "switch-ctl");
+        }
+#endif
+        if (!IOHIDDevice::start(provider))
+            return false;
+#if DEVELOPMENT || DEBUG
+        if (profile == &kProfiles[kSwitchHIDTouch]) {
+            switch_hid_inject_register_device(kSwitchHIDTouch, this);
+        } else if (profile == &kProfiles[kSwitchHIDButtons]) {
+            switch_hid_inject_register_device(kSwitchHIDButtons, this);
+        } else if (profile == &kProfiles[kSwitchHIDKeyboard]) {
+            switch_hid_inject_register_device(kSwitchHIDKeyboard, this);
+        }
+#endif
+        return true;
     }
 
     // CoreMotion's orientation notifier opens this device, the event service's grandparent, with AppleSPULib's
@@ -642,23 +806,63 @@ public:
     IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties,
                            IOUserClient **handler) override
     {
+        if (isInactive())
+            return kIOReturnOffline;
         constexpr UInt32 kAopUserClient = 0x61736864;  // 'ashd'
         if (type == kAopUserClient && profile == &kProfiles[kSwitchHIDOrientation])
             return switch_motion_orientation_client(this, task, security, type, handler);
+#if DEVELOPMENT || DEBUG
+        if (type == SWITCH_HID_INJECT_OPEN_TYPE && profile == &kProfiles[kSwitchHIDTouch])
+            return switch_hid_inject_open(this, task, security, type, handler);
+#endif
         return IOHIDDevice::newUserClient(task, security, type, properties, handler);
+    }
+
+    bool willTerminate(IOService *provider, IOOptionBits options) override
+    {
+#if DEVELOPMENT || DEBUG
+        switch_hid_inject_unregister_device(this);
+#endif
+        clearEventDriver(nullptr, true);
+        temperature::removeDevice(this);
+        return IOHIDDevice::willTerminate(provider, options);
+    }
+
+    void handleClose(IOService *client, IOOptionBits options) override
+    {
+        clearEventDriver();
+        IOHIDDevice::handleClose(client, options);
     }
 
     void stop(IOService *provider) override
     {
+#if DEVELOPMENT || DEBUG
+        switch_hid_inject_unregister_device(this);
+#endif
+        clearEventDriver(nullptr, true);
+        temperature::removeDevice(this);
         IOHIDDevice::stop(provider);
     }
 
     void free() override
     {
+#if DEVELOPMENT || DEBUG
+        switch_hid_inject_unregister_device(this);
+#endif
+        clearEventDriver(nullptr, true);
+        temperature::removeDevice(this);
         OSSafeReleaseNULL(cachedEvent);
         if (lightLock) {
             IOSimpleLockFree(lightLock);
             lightLock = nullptr;
+        }
+        if (driverLock) {
+            IOLockFree(driverLock);
+            driverLock = nullptr;
+        }
+        if (handlerLock) {
+            IOLockFree(handlerLock);
+            handlerLock = nullptr;
         }
         OSSafeReleaseNULL(buffer);
         OSSafeReleaseNULL(loop);
@@ -670,38 +874,53 @@ public:
     void installEdge()
     {
         if (profile == &kProfiles[kSwitchHIDTouch] && !edgeInstalled) {
-            if (IOService *driver = edge::findDriver(this))
+            if (IOService *driver = edge::findDriver(this)) {
                 edgeInstalled = edge::install(driver);
+                driver->release();
+            }
         }
     }
 
     void setEdgeContacts(uint32_t contacts)
     {
-        edgeContacts = contacts;
+        __atomic_store_n(&edgeContacts, contacts, __ATOMIC_RELEASE);
     }
 
+#if DEVELOPMENT || DEBUG
+    bool hasEventDriver()
+    {
+        IOService *driver = acquireEventDriver();
+        if (!driver)
+            return false;
+        driver->release();
+        return true;
+    }
+#endif
+
     // Dispatches a digitizer collection directly to IOHIDEventDriver::dispatchEvent, bypassing handleReportWithTime's
-    // 60-element HID report parsing and this device's second work-loop gate. Returns false only if the one-time
-    // IOHIDEvent self-check fails, so postAt/post fall back to handleReportWithTime.
+    // 60-element HID report parsing and this device's second work-loop gate. Returns false when called off-gate or if
+    // the one-time IOHIDEvent self-check fails, so postAt/post fall back to gated dispatch.
     bool postTouchDirect(const SwitchTouchReport &report, uint64_t timestamp, IOReturn *result)
     {
-        if (touchState.broken)
+        if (!loop || !loop->inGate() || isInactive() || touchState.broken)
             return false;
-        if (!eventDriver)
-            eventDriver = edge::findDriver(this);
-        if (!eventDriver) {
+        IOService *driver = acquireEventDriver();
+        if (!driver) {
             *result = kIOReturnNotReady;
             return true;
         }
-        OSObject *event = switch_hid_touch_build_event(report, edgeContacts, timestamp, touchState);
+        const uint32_t edges = __atomic_load_n(&edgeContacts, __ATOMIC_ACQUIRE);
+        OSObject *event = switch_hid_touch_build_event(report, edges, timestamp, touchState);
         if (!event) {
+            driver->release();
             if (touchState.broken)
                 return false;
             *result = kIOReturnSuccess;
             return true;
         }
-        edge::call<void, OSObject *, IOOptionBits>(eventDriver, edge::kDispatch, event, 0);
+        edge::call<void, OSObject *, IOOptionBits>(driver, edge::kDispatch, event, 0);
         event->release();
+        driver->release();
         *result = kIOReturnSuccess;
         return true;
     }
@@ -710,6 +929,8 @@ public:
     {
         if (length != profile->reportSize)
             return kIOReturnBadArgument;
+        if (isInactive())
+            return kIOReturnOffline;
         IOReturn directResult = kIOReturnSuccess;
         if (profile == &kProfiles[kSwitchHIDTouch] &&
             postTouchDirect(*static_cast<const SwitchTouchReport *>(report), mach_absolute_time(), &directResult)) {
@@ -729,6 +950,8 @@ public:
     {
         if (length != profile->reportSize)
             return kIOReturnBadArgument;
+        if (isInactive())
+            return kIOReturnOffline;
         IOReturn directResult = kIOReturnSuccess;
         if (profile == &kProfiles[kSwitchHIDTouch] &&
             postTouchDirect(*static_cast<const SwitchTouchReport *>(report), timestamp, &directResult)) {
@@ -747,6 +970,12 @@ public:
             [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
                 auto *self = static_cast<SwitchHIDDevice *>(owner);
                 const auto *post = static_cast<const PostRequest *>(arg);
+                IOReturn gatedDirect = kIOReturnSuccess;
+                if (self->profile == &kProfiles[kSwitchHIDTouch] &&
+                    self->postTouchDirect(*static_cast<const SwitchTouchReport *>(post->report), post->timestamp,
+                                          &gatedDirect)) {
+                    return gatedDirect;
+                }
                 memcpy(self->buffer->getBytesNoCopy(), post->report, post->length);
                 return self->handleReportWithTime(post->timestamp, self->buffer, 0 /* kIOHIDReportTypeInput */, 0);
             },
@@ -757,22 +986,28 @@ public:
     {
         if (!event || !event->metaCast("IOHIDEvent"))
             return kIOReturnBadArgument;
+        if (isInactive())
+            return kIOReturnOffline;
         if (isLight())
             cacheEvent(event);
-        if (!eventDriver)
-            eventDriver = edge::findDriver(this);
+        IOService *eventDriver = acquireEventDriver();
         if (!eventDriver)
             return kIOReturnNotReady;
         if (isLight() && !isHooked())
             temperature::ensureLightHooked(eventDriver, this);
         edge::call<void, OSObject *, IOOptionBits>(eventDriver, edge::kDispatch, event, 0);
+        eventDriver->release();
         return kIOReturnSuccess;
     }
 
     void setFeatureHandler(SwitchHIDFeatureHandler handler, void *context)
     {
+        if (handlerLock)
+            IOLockLock(handlerLock);
         featureContext = context;
         __atomic_store_n(&featureHandler, handler, __ATOMIC_RELEASE);
+        if (handlerLock)
+            IOLockUnlock(handlerLock);
     }
 
     // Slot 183 is IOHIDDevice::setReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) (../SwitchJoyCon's
@@ -782,13 +1017,19 @@ public:
 
     IOReturn setReport(IOMemoryDescriptor *report, uint32_t type, IOOptionBits options)
     {
-        const SwitchHIDFeatureHandler handler = __atomic_load_n(&featureHandler, __ATOMIC_ACQUIRE);
+        if (isInactive())
+            return kIOReturnOffline;
         constexpr uint32_t kFeature = 2;  // kIOHIDReportTypeFeature
         // A temperature sensor streams nothing (thermalmonitord copies its value), so its Report Interval has nothing
         // to pace.
-        if (!handler && type == kFeature && isTemperature())
+        if (!__atomic_load_n(&featureHandler, __ATOMIC_ACQUIRE) && type == kFeature && isTemperature())
             return kIOReturnSuccess;
+        if (!handlerLock)
+            return kIOReturnUnsupported;
+        IOLockLock(handlerLock);
+        const SwitchHIDFeatureHandler handler = featureHandler;
         if (!handler || type != kFeature) {
+            IOLockUnlock(handlerLock);
             switch_refusal_k(switch_refusal_key_with(switch_refusal_key("hid", "set-report"), profile->productID),
                              "hid", "set-report", "%s refuses a type %u report: it takes none", profile->product, type);
             return kIOReturnUnsupported;
@@ -796,9 +1037,11 @@ public:
         uint8_t bytes[16];
         const size_t length = report ? report->getLength() : 0;
         if (!length || length > sizeof(bytes) || report->readBytes(0, bytes, length) != length) {
+            IOLockUnlock(handlerLock);
             return kIOReturnBadArgument;
         }
         handler(featureContext, bytes, length);
+        IOLockUnlock(handlerLock);
         return kIOReturnSuccess;
     }
 };
@@ -843,6 +1086,14 @@ OSDefineMetaClassAndStructors(SwitchHIDDevice, IOHIDDevice)
         }
     }
 
+    void addTouchProperties(OSDictionary * dict)
+    {
+        const OSNumber *interval = OSNumber::withNumber(kSwitchTouchReportIntervalUs, 32);
+        if (!interval || !dict->setObject("ReportInterval", interval))
+            panic("SwitchHID: no memory for the touch properties");
+        interval->release();
+    }
+
     // IOHIDEventDriver for one of our devices only: IOHIDFamily's MatchPropertyTable compares VendorID, ProductID and the
     // DeviceUsagePairs against the device.
     OSDictionary *personality(const Profile &p)
@@ -874,6 +1125,8 @@ OSDefineMetaClassAndStructors(SwitchHIDDevice, IOHIDDevice)
             dict->setObject("DeviceUsagePairs", pairs);
             if (&p == &kProfiles[kSwitchHIDLight])
                 addLightProperties(dict);
+            if (&p == &kProfiles[kSwitchHIDTouch])
+                addTouchProperties(dict);
         }
         OSSafeReleaseNULL(pair);
         OSSafeReleaseNULL(pairs);
@@ -921,9 +1174,78 @@ OSDefineMetaClassAndStructors(SwitchHIDDevice, IOHIDDevice)
 
 namespace {
 namespace temperature {
+void retainDevice(void *device)
+{
+    static_cast<SwitchHIDDevice *>(device)->retain();
+}
+
+void releaseDevice(void *device)
+{
+    static_cast<SwitchHIDDevice *>(device)->release();
+}
+
+void clearDeviceHooked(void *device)
+{
+    static_cast<SwitchHIDDevice *>(device)->clearHooked();
+}
+
 OSObject *answer(void *device)
 {
     return static_cast<SwitchHIDDevice *>(device)->answer();
+}
+
+void removeDevice(void *device)
+{
+    IOLock *l = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!l)
+        return;
+    IOService *dropped[kMaxDevices];
+    unsigned dropCount = 0;
+    IOLockLock(l);
+    uint32_t i = 0;
+    while (i < entryCount) {
+        if (entries[i].device == device) {
+            dropped[dropCount++] = entries[i].driver;
+            entries[i] = entries[--entryCount];
+            entries[entryCount] = {};
+        } else {
+            ++i;
+        }
+    }
+    IOLockUnlock(l);
+    clearDeviceHooked(device);
+    for (unsigned k = 0; k < dropCount; ++k)
+        OSSafeReleaseNULL(dropped[k]);
+}
+
+void removeDriver(IOService *driver)
+{
+    IOLock *l = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!l || !driver)
+        return;
+    IOService *dropped[kMaxDevices];
+    unsigned dropCount = 0;
+    IOLockLock(l);
+    uint32_t i = 0;
+    while (i < entryCount) {
+        if (entries[i].driver == driver) {
+            clearDeviceHooked(entries[i].device);
+            dropped[dropCount++] = entries[i].driver;
+            entries[i] = entries[--entryCount];
+            entries[entryCount] = {};
+        } else {
+            ++i;
+        }
+    }
+    IOLockUnlock(l);
+    for (unsigned k = 0; k < dropCount; ++k)
+        OSSafeReleaseNULL(dropped[k]);
+}
+
+bool terminated(void *, void *, IOService *driver, IONotifier *)
+{
+    removeDriver(driver);
+    return true;
 }
 
 // Gives a temperature device's IOHIDEventDriver the shared vtable copy whose copyEvent is ours. Under `lock`. A driver
@@ -934,11 +1256,13 @@ SwitchHIDHook install(IOService *driver, SwitchHIDDevice *device, bool atPublish
 {
     static bool slotsLogged;
     static bool vtableLogged;
+    if (!driver || driver->isInactive() || device->isInactive())
+        return kSwitchHIDHookNoDriver;
     const uint32_t page = edge::call<uint32_t>(driver, kPrimaryUsagePage);
     const uint32_t usage = edge::call<uint32_t>(driver, kPrimaryUsage);
     const uint32_t wantPage = device->usagePage();
     const uint32_t wantUsage = device->usage();
-    const uintptr_t *vtable = *reinterpret_cast<uintptr_t **>(driver);
+    const uintptr_t *vtable = __atomic_load_n(reinterpret_cast<uintptr_t **>(driver), __ATOMIC_ACQUIRE);
     if (page != wantPage || usage != wantUsage) {
         if (!slotsLogged) {
             IOLog("SwitchHID: %s sensor not hooked: event driver slots 199/200 answer %#x/%#x, not %#x/%#x "
@@ -954,10 +1278,10 @@ SwitchHIDHook install(IOService *driver, SwitchHIDDevice *device, bool atPublish
             return kSwitchHIDHookNoMemory;
         memcpy(copy, vtable, kSlots * sizeof(uintptr_t));
         originalTable = reinterpret_cast<uintptr_t>(vtable);
-        original = copy[kCopyEvent];
+        __atomic_store_n(&original, copy[kCopyEvent], __ATOMIC_RELEASE);
         copy[kCopyEvent] = reinterpret_cast<uintptr_t>(&copyEvent);
         table = copy;
-    } else if (reinterpret_cast<uintptr_t>(vtable) != originalTable) {
+    } else if (reinterpret_cast<uintptr_t>(vtable) != originalTable && vtable != table) {
         if (!vtableLogged) {
             IOLog("SwitchHID: %s sensor not hooked: its event driver has another vtable (%p, first %p)\n",
                   device->isLight() ? "light" : "temperature", vtable, reinterpret_cast<void *>(originalTable));
@@ -965,26 +1289,36 @@ SwitchHIDHook install(IOService *driver, SwitchHIDDevice *device, bool atPublish
         vtableLogged = true;
         return kSwitchHIDHookOtherVtable;
     }
-    const uint32_t n = entryCount;
-    if (n >= kMaxDevices)
-        return kSwitchHIDHookNoMemory;
-    entries[n] = {driver, device, device->isLight() ? kAmbientLightType : kType};
-    __atomic_store_n(&entryCount, n + 1, __ATOMIC_RELEASE);
-    __asm__ volatile("dmb ish" ::: "memory");
-    *reinterpret_cast<uintptr_t **>(driver) = table;
+    const uint32_t eventType = device->isLight() ? kAmbientLightType : kType;
+    bool present = false;
+    for (uint32_t i = 0; i < entryCount; ++i) {
+        if (entries[i].driver == driver && entries[i].device == device) {
+            entries[i].eventType = eventType;
+            present = true;
+            break;
+        }
+    }
+    if (!present) {
+        if (entryCount >= kMaxDevices)
+            return kSwitchHIDHookNoMemory;
+        driver->retain();
+        entries[entryCount++] = {driver, device, eventType};
+    }
+    __atomic_store_n(reinterpret_cast<uintptr_t **>(driver), table, __ATOMIC_RELEASE);
     device->setHooked(atPublish);
     return kSwitchHIDHooked;
 }
 
 void ensureLightHooked(IOService *driver, void *device)
 {
-    if (!lock)
+    IOLock *l = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!l)
         return;
     auto *hid = static_cast<SwitchHIDDevice *>(device);
-    IOLockLock(lock);
+    IOLockLock(l);
     if (!hid->isHooked())
         (void)install(driver, hid, false);
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
 }
 
 // IOKit's first-publish notification for every IOHIDEventDriver (the matching thread, before the event system learns of
@@ -996,9 +1330,12 @@ bool published(void *, void *, IOService *driver, IONotifier *)
     auto *device = interface ? OSDynamicCast(SwitchHIDDevice, interface->getProvider()) : nullptr;
     if (!device || (!device->isTemperature() && !device->isLight()))
         return true;
-    IOLockLock(lock);
+    IOLock *l = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!l)
+        return true;
+    IOLockLock(l);
     const bool done = device->isHooked() || install(driver, device, true) == kSwitchHIDHooked;
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
     if (done && device->isTemperature())
         switch_sensors_note();
     return true;
@@ -1007,15 +1344,21 @@ bool published(void *, void *, IOService *driver, IONotifier *)
 // Once, before the first temperature device: the notification above. Callers serialized by createLock().
 void prepare()
 {
-    if (lock)
+    if (__atomic_load_n(&lock, __ATOMIC_ACQUIRE))
         return;
-    lock = IOLockAlloc();
-    if (!lock)
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh)
         return;
+    __atomic_store_n(&lock, fresh, __ATOMIC_RELEASE);
     OSDictionary *matching = IOService::serviceMatching("IOHIDEventDriver");
     if (matching)
         notifier = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, &published, nullptr);
     OSSafeReleaseNULL(matching);
+    OSDictionary *termMatch = IOService::serviceMatching("IOHIDEventDriver");
+    if (termMatch)
+        terminatedNotifier =
+            IOService::addMatchingNotification(gIOTerminatedNotification, termMatch, &terminated, nullptr);
+    OSSafeReleaseNULL(termMatch);
     if (!notifier)
         IOLog("SwitchHID: temperature sensors: no publish notification for their event drivers\n");
 }
@@ -1038,19 +1381,20 @@ __asm__(".text\n"
 // The lock that serializes prepare() and temperature::prepare() for every creator.
 static IOLock *createLock()
 {
-    static IOLock *volatile lock;
-    if (!lock) {
-        IOLock *fresh = IOLockAlloc();
-        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, &lock))
-            IOLockFree(fresh);
-    }
-    return lock;
+    static IOLock *lock = nullptr;
+    return switch_lazy_lock(lock);
 }
 
-IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop)
+IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop, SwitchHIDFeatureHandler featureHandler,
+                             void *featureContext, SwitchHIDCopyEventHandler copyHandler, void *copyContext)
 {
     IOLock *lock = createLock();
-    if (!lock || kind == kSwitchHIDTemperature || kind > kSwitchHIDDeviceMotion)
+#if DEVELOPMENT || DEBUG
+    constexpr unsigned kMaxKind = kSwitchHIDKeyboard;
+#else
+    constexpr unsigned kMaxKind = kSwitchHIDDeviceMotion;
+#endif
+    if (!lock || kind == kSwitchHIDTemperature || kind > kMaxKind)
         panic("SwitchHID: bad device kind %u or no memory", kind);
     IOLockLock(lock);
     prepare();
@@ -1064,6 +1408,10 @@ IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop)
     if (!resources || !device || !device->initWithProfile(&profile, sharedLoop) || !device->attach(resources)) {
         panic("SwitchHID: %s: attach failed", profile.product);
     }
+    if (featureHandler)
+        device->setFeatureHandler(featureHandler, featureContext);
+    if (copyHandler)
+        device->setCopyHandler(copyHandler, copyContext);
     if (kind == kSwitchHIDDeviceMotion)
         switch_hid_fastpath_watch(device);
 #if SWITCH_IPSW_KIND_24B119
@@ -1077,9 +1425,14 @@ IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop)
     return device;
 }
 
+IOService *switch_hid_create(SwitchHIDKind kind, IOWorkLoop *sharedLoop)
+{
+    return switch_hid_create(kind, sharedLoop, nullptr, nullptr, nullptr, nullptr);
+}
+
 IOService *switch_hid_create(SwitchHIDKind kind)
 {
-    return switch_hid_create(kind, nullptr);
+    return switch_hid_create(kind, nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
 IOService *switch_hid_create_temperature(const char *product, uint32_t locationID, SwitchHIDCopyEventHandler handler,
@@ -1092,7 +1445,7 @@ IOService *switch_hid_create_temperature(const char *product, uint32_t locationI
     prepare();
     temperature::prepare();
     IOLockUnlock(lock);
-    if (!temperature::lock)
+    if (!__atomic_load_n(&temperature::lock, __ATOMIC_ACQUIRE))
         return nullptr;  // without the notifier, switch_hid_temperature_hook still hooks
 
     IOService *resources = IOService::getResourceService();
@@ -1123,21 +1476,23 @@ bool switch_hid_temperature_hooked(IOService *device)
 SwitchHIDHook switch_hid_temperature_hook(IOService *device)
 {
     auto *hid = OSDynamicCast(SwitchHIDDevice, device);
-    if (!hid || !hid->isTemperature() || !temperature::lock)
+    IOLock *l = __atomic_load_n(&temperature::lock, __ATOMIC_ACQUIRE);
+    if (!hid || !hid->isTemperature() || !l)
         return kSwitchHIDHookNoDriver;
     if (hid->isHooked())
         return hid->isHookedAtPublish() ? kSwitchHIDHookedAtPublish : kSwitchHIDHooked;
     IOService *driver = edge::findDriver(hid);
     if (!driver)
         return kSwitchHIDHookNoDriver;
-    IOLockLock(temperature::lock);
+    IOLockLock(l);
     SwitchHIDHook result = kSwitchHIDHooked;
     if (hid->isHooked()) {
         result = hid->isHookedAtPublish() ? kSwitchHIDHookedAtPublish : kSwitchHIDHooked;
     } else {
         result = temperature::install(driver, hid, false);
     }
-    IOLockUnlock(temperature::lock);
+    IOLockUnlock(l);
+    driver->release();
     return result;
 }
 
@@ -1187,9 +1542,17 @@ void switch_hid_set_feature_handler(IOService *device, SwitchHIDFeatureHandler h
 
 void switch_hid_set_edge_contacts(IOService *device, uint32_t contacts)
 {
-    edge::contacts = contacts;
+    __atomic_store_n(&edge::contacts, contacts, __ATOMIC_RELEASE);
     if (auto *hid = OSDynamicCast(SwitchHIDDevice, device))
         hid->setEdgeContacts(contacts);
 }
+
+#if DEVELOPMENT || DEBUG
+bool switch_hid_has_event_driver(IOService *device)
+{
+    auto *hid = OSDynamicCast(SwitchHIDDevice, device);
+    return (hid != nullptr) && hid->hasEventDriver();
+}
+#endif
 
 // NOLINTEND(misc-const-correctness)

@@ -3,13 +3,11 @@
 #include <IOKit/IOUserClient.h>
 #include "SwitchNVENCFlight.h"
 #include "TegraNVENC.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineCompletions.h"
 
 struct SwitchNVENCCompletions;
 
-struct SwitchNVENCCompletionPort {
-    IOReturn (*send)(OSAsyncReference64 reference, IOReturn result, io_user_reference_t *arguments, UInt32 count);
-    void (*refer)(OSAsyncReference64 reference, mach_port_t port, task_t task);
-};
+using SwitchNVENCCompletionPort = SwitchEngineCompletionPort;
 
 struct SwitchNVENCOutputSpec {
     uint32_t statusHandle, statusOffset;
@@ -32,6 +30,11 @@ void switch_nvenc_invalidate_output(const volatile uint8_t *statusVA, const vola
                                     SwitchNVENCOutputStatus *out);
 bool switch_nvenc_invalidate_spec(const SwitchNVENCOutputSpec *spec, TegraNVENCResolve resolve, void *context,
                                   bool statusInvalidated, SwitchNVENCOutputStatus *out);
+
+bool switch_nvenc_completions_start();
+void switch_nvenc_completions_drain();
+void switch_nvenc_completions_stop();
+void switch_nvenc_completions_enqueue_cleanup(void (*fn)(void *, void *), void *a, void *b);
 
 SwitchNVENCCompletions *switch_nvenc_completions_create(const SwitchNVENCCompletionPort &port);
 void switch_nvenc_completions_release(SwitchNVENCCompletions *completions);

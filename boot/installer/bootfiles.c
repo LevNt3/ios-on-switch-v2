@@ -66,5 +66,8 @@ int switch_boot_install(const struct switch_image *image, const struct switch_bo
             return (int)i + 1;
         }
     }
+    if (io->read_file(io->context, SWITCH_NEVER_INDEX, 0, buffer, 0) != 0) {
+        (void)io->write_file(io->context, SWITCH_NEVER_INDEX, 0, buffer, 0);
+    }
     return 0;
 }

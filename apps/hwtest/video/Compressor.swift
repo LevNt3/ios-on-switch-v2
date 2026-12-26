@@ -185,9 +185,12 @@ public enum Compressor {
     static func readString(_ session: VTSession, _ key: CFString) -> String { (read(session, key) as? String) ?? "" }
 
     final class Collector: @unchecked Sendable {
+        private let label: String
         private let lock = NSLock()
         private var samples: [CMSampleBuffer] = []
         private var failure: OSStatus = noErr
+
+        init(label: String = "encoder") { self.label = label }
 
         func add(_ status: OSStatus, _ sample: CMSampleBuffer?) {
             lock.lock()
@@ -202,9 +205,9 @@ public enum Compressor {
         func result(expected: Int) throws -> [CMSampleBuffer] {
             lock.lock()
             defer { lock.unlock() }
-            guard failure == noErr else { throw VideoError.status("encoder output", failure) }
+            guard failure == noErr else { throw VideoError.status("\(label) output", failure) }
             guard samples.count == expected else {
-                throw VideoError.message("the encoder returned \(samples.count) of \(expected) frames")
+                throw VideoError.message("the \(label) returned \(samples.count) of \(expected) frames")
             }
             return samples
         }

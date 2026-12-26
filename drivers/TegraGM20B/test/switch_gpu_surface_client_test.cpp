@@ -37,6 +37,21 @@ struct switch_gpu_backing {
 };
 
 extern "C" {
+struct tgm_relayout_pages tgm_coh_pages(const struct tgm_coh *)
+{
+	return {nullptr, 0};
+}
+
+void *tgm_coh_surface(const struct tgm_coh *)
+{
+	return nullptr;
+}
+
+uint32_t tgm_coh_surface_id(const struct tgm_coh *)
+{
+	return 0;
+}
+
 void switch_gpu_surface_idle(void *)
 {
 }
@@ -276,6 +291,30 @@ TEST_F(SurfaceClient, AnAttestedImportRetainsItsActualSurfaceIdentity)
 	auto wrong = current.memory.pages;
 	wrong.front() += 16384;
 	EXPECT_EQ(switch_gpu_surface_hold(4, nullptr, wrong.data(), 8), nullptr);
+	EXPECT_EQ(current.refs, 1u);
+}
+
+TEST_F(SurfaceClient, HoldExistingPreparedAndGeometryHeldSkipPrepareWalks)
+{
+	Surface current(32768, 0x90000000);
+	current.memory.prepared = 0;
+	current.memory.completed = 0;
+	auto *held =
+		switch_gpu_surface_hold_existing(&current, 4, current.memory.pages.data(), 8, 1);
+	ASSERT_EQ(held, &current);
+	EXPECT_EQ(current.refs, 2u);
+	EXPECT_EQ(current.memory.prepared, 0u);
+	EXPECT_EQ(current.memory.completed, 0u);
+
+	SwitchGpuSurfaceGeometry geometry = {};
+	ASSERT_EQ(switch_gpu_surface_geometry_held(held, &geometry), 0);
+	EXPECT_EQ(geometry.width, 64u);
+	EXPECT_EQ(geometry.height, 64u);
+	EXPECT_EQ(geometry.pitch, 512u);
+	EXPECT_EQ(geometry.bytes, 32768u);
+	EXPECT_EQ(current.memory.prepared, 0u);
+	EXPECT_EQ(current.memory.completed, 0u);
+	held->release();
 	EXPECT_EQ(current.refs, 1u);
 }
 

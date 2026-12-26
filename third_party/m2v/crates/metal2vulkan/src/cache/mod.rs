@@ -60,7 +60,7 @@ mod tests;
 /// unchanged version, and its bless records the version. Independent of the crate's version and of
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
-pub const SEMANTICS_VERSION: u32 = 1707;
+pub const SEMANTICS_VERSION: u32 = 1708;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 1707;
 /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
 /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
 /// bumps it says what changed; this comment keeps no history.
-pub const ARTIFACT_FORMAT_VERSION: u32 = 403;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 404;
 
 /// The version of what this crate's runtime does with a compiled pipeline: instantiating a binding
 /// plan (`BindingPlan::instantiate_*`: descriptor ranges, push bytes, root, argument, and handle
@@ -384,6 +384,11 @@ pub struct VariantKey {
     /// it states it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub anisotropic_samplers: BTreeSet<SlotRef>,
+    /// The kernel runs non-uniform `dispatchThreads:` grids in whole nominal threadgroups and masks
+    /// out-of-grid invocations (`LoweringInputs::mask_grid`). The plan of a pipeline compiled under
+    /// it states it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mask_grid: bool,
 }
 
 impl VariantKey {
@@ -485,6 +490,7 @@ impl VariantKey {
             && self.captured_positions.is_none()
             && self.cross_class.is_empty()
             && self.anisotropic_samplers.is_empty()
+            && !self.mask_grid
     }
 
     /// The lowering inputs of the function of `stage` under this key: its storage-image choices,
@@ -522,6 +528,7 @@ impl VariantKey {
             self.emulated_simdgroups && stage == crate::pipeline::sym::Stage::Kernel;
         out.flat_grid = self.flat_grid && stage == crate::pipeline::sym::Stage::Kernel;
         out.folded_groups = self.folded_groups && stage == crate::pipeline::sym::Stage::Kernel;
+        out.mask_grid = self.mask_grid && stage == crate::pipeline::sym::Stage::Kernel;
         out.replay_bindings = self.replay_bindings && stage == crate::pipeline::sym::Stage::Kernel;
         out.dropped_vertex_layer =
             self.dropped_vertex_layer && stage == crate::pipeline::sym::Stage::Vertex;

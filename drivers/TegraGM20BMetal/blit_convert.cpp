@@ -62,6 +62,7 @@ void BlitEncoder::convertPlanar(const Texture &t)
             t.planes.lumaPitch, t.pitch, t.width, t.height},
            SUBC_COPY);
     p_.m(CE_LAUNCH_DMA, kLaunchPitch | 1u << 10, SUBC_COPY);
+    ceMark_ = p_.at;
     room();
     // the chroma plane, two components a texel (Cb, Cr): red Cr, blue Cb
     p_.m(CE_SET_REMAP_COMPONENTS, 1 | W << 4 | 0 << 8 | W << 12 | one | 1u << 20 | dst4, SUBC_COPY);
@@ -70,6 +71,22 @@ void BlitEncoder::convertPlanar(const Texture &t)
             t.planes.chromaPitch, t.pitch, t.width, t.height},
            SUBC_COPY);
     p_.m(CE_LAUNCH_DMA, kLaunchPitch | 1u << 10, SUBC_COPY);
+    ceMark_ = p_.at;
+}
+
+void BlitEncoder::copyPlanarStandIn(const Texture &standIn, const Texture &planar)
+{
+    if (!planar.planar || !planar.width || !planar.height)
+        return;
+    const uint32_t w = std::min(standIn.width, planar.width), h = std::min(standIn.height, planar.height);
+    if (!w || !h)
+        return;
+    cb_->use(standIn, false);
+    cb_->use(planar, true);
+    room(SWITCH_GM20B_COPY_RECT_WORDS(1) + 4);
+    p_.m(CE_SET_REMAP_CONST_A, 0xff, SUBC_COPY);
+    const uint32_t remap = remapOf(0, 1, 2, 4, 1, 4, 4);
+    copyElements(sideOf(standIn, 0, 0, 0), sideOf(planar, 0, 0, 0), w, h, remap, 4);
 }
 
 void BlitEncoder::splitPlane(const Texture &t)

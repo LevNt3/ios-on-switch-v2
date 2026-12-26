@@ -1,0 +1,298 @@
+# Cortex-A57 native DSC splice libraries for iOS 27 (24B119).
+# Each library is an independent, profile-independent, sandboxed, RBE-cached target;
+# editing one routine never recompiles the others or //translate/arm64e:arm64e.
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library")
+load(":defs.bzl", "ARM_MATH_BASE_HDRS", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_lto_anchor", "a64x_splice_host_test", "a64x_sym_entries")
+load(":jsc_24b119.bzl", "jsc_24b119_inplace")
+load(":objc_24b119.bzl", "objc_24b119_inplace")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files([
+    "memset_pattern.h",
+    "pthread_mutex_fast.h",
+])
+
+a64x_lto_anchor(
+    name = "lto_anchor",
+)
+
+cc_binary(
+    name = "splice_pack",
+    srcs = [
+        "splice_pack.c",
+        "splice_pack_io.c",
+        "splice_pack_io.h",
+    ],
+    copts = [
+        "-O2",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    deps = [
+        "//translate/arm64e:a64x",
+        "//translate/arm64e:macho_core",
+        "//translate/arm64e:splice",
+    ],
+)
+
+_LIBPLATFORM = "/usr/lib/system/libsystem_platform.dylib"
+
+_LIBM = "/usr/lib/system/libsystem_m.dylib"
+
+_LIBZ = "/usr/lib/libz.1.dylib"
+
+_LIBBLOCKS = "/usr/lib/system/libsystem_blocks.dylib"
+
+_LIBPTHREAD = "/usr/lib/system/libsystem_pthread.dylib"
+
+a64x_dsc_splice(
+    name = "platform_mem",
+    srcs = [
+        "platform_mem_extra.S",
+        "@arm_optimized_routines//:string/aarch64/memchr.S",
+        "@arm_optimized_routines//:string/aarch64/memcmp.S",
+        "@arm_optimized_routines//:string/aarch64/memcpy-advsimd.S",
+        "@arm_optimized_routines//:string/aarch64/memset.S",
+        "@arm_optimized_routines//:string/aarch64/strchr.S",
+        "@arm_optimized_routines//:string/aarch64/strcmp.S",
+        "@arm_optimized_routines//:string/aarch64/strcpy.S",
+        "@arm_optimized_routines//:string/aarch64/strlen.S",
+        "@arm_optimized_routines//:string/aarch64/strncmp.S",
+        "@arm_optimized_routines//:string/aarch64/strnlen.S",
+    ],
+    hdrs = [
+        "memset_pattern.h",
+        "@arm_optimized_routines//:string/aarch64/asmdefs.h",
+    ],
+    copts = ["-DWANT_GNU_PROPERTY=0"],
+    entries = [
+        _LIBPLATFORM + " __platform_bzero 0 0 _switch_platform_bzero",
+        _LIBPLATFORM + " __platform_memchr 0 0 ___memchr_aarch64",
+        _LIBPLATFORM + " __platform_memcmp 0 0 ___memcmp_aarch64",
+        _LIBPLATFORM + " __platform_memmove 0 0 ___memcpy_aarch64_simd",
+        _LIBPLATFORM + " __platform_memset 0 0 ___memset_aarch64",
+        _LIBPLATFORM + " __platform_memset_pattern16 0 0 _switch_memset_pattern16",
+        _LIBPLATFORM + " __platform_memset_pattern4 0 0 _switch_memset_pattern4",
+        _LIBPLATFORM + " __platform_memset_pattern8 0 0 _switch_memset_pattern8",
+        _LIBPLATFORM + " __platform_strchr 0 0 ___strchr_aarch64",
+        _LIBPLATFORM + " __platform_strcmp 0 9030a990 ___strcmp_aarch64",
+        _LIBPLATFORM + " - 18c81cab0 f2400c1f ___strcmp_aarch64",
+        _LIBPLATFORM + " __platform_strcpy 0 0 ___strcpy_aarch64",
+        _LIBPLATFORM + " __platform_strlen 0 0 ___strlen_aarch64",
+        _LIBPLATFORM + " __platform_strncmp 0 9030a990 ___strncmp_aarch64",
+        _LIBPLATFORM + " - 18c81d9b0 ca030063 ___strncmp_aarch64",
+        _LIBPLATFORM + " __platform_strnlen 0 0 ___strnlen_aarch64",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "platform_locks",
+    srcs = ["platform_locks.S"],
+    entries = [
+        _LIBPLATFORM + " _os_unfair_lock_lock 0 0 _switch_os_unfair_lock_lock",
+        _LIBPLATFORM + " _os_unfair_lock_lock_no_tsd 0 0 _switch_os_unfair_lock_lock_no_tsd",
+        _LIBPLATFORM + " _os_unfair_lock_lock_with_options 0 0 _switch_os_unfair_lock_lock_with_options",
+        _LIBPLATFORM + " _os_unfair_lock_trylock 0 0 _switch_os_unfair_lock_trylock",
+        _LIBPLATFORM + " _os_unfair_lock_unlock 0 0 _switch_os_unfair_lock_unlock",
+        _LIBPLATFORM + " _os_unfair_lock_unlock_no_tsd 0 0 _switch_os_unfair_lock_unlock_no_tsd",
+    ],
+    imports = [
+        "_dsc_os_unfair_lock_lock_slow " + _LIBPLATFORM + " - 18c81df98 d503237f 0",
+        "_dsc_os_unfair_lock_unlock_slow " + _LIBPLATFORM + " - 18c81e0fc d503237f 0",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "libm",
+    srcs = [
+        "libm_wrappers.c",
+        "@arm_optimized_routines//:math/cosf.c",
+        "@arm_optimized_routines//:math/erf.c",
+        "@arm_optimized_routines//:math/erf_data.c",
+        "@arm_optimized_routines//:math/erff.c",
+        "@arm_optimized_routines//:math/erff_data.c",
+        "@arm_optimized_routines//:math/exp.c",
+        "@arm_optimized_routines//:math/exp10.c",
+        "@arm_optimized_routines//:math/exp2.c",
+        "@arm_optimized_routines//:math/exp2f.c",
+        "@arm_optimized_routines//:math/exp2f_data.c",
+        "@arm_optimized_routines//:math/exp_data.c",
+        "@arm_optimized_routines//:math/expf.c",
+        "@arm_optimized_routines//:math/log.c",
+        "@arm_optimized_routines//:math/log10f.c",
+        "@arm_optimized_routines//:math/log2.c",
+        "@arm_optimized_routines//:math/log2_data.c",
+        "@arm_optimized_routines//:math/log2f.c",
+        "@arm_optimized_routines//:math/log2f_data.c",
+        "@arm_optimized_routines//:math/log_data.c",
+        "@arm_optimized_routines//:math/logf.c",
+        "@arm_optimized_routines//:math/logf_data.c",
+        "@arm_optimized_routines//:math/math_err.c",
+        "@arm_optimized_routines//:math/math_errf.c",
+        "@arm_optimized_routines//:math/pow.c",
+        "@arm_optimized_routines//:math/pow_log_data.c",
+        "@arm_optimized_routines//:math/powf.c",
+        "@arm_optimized_routines//:math/powf_log2_data.c",
+        "@arm_optimized_routines//:math/sincosf.c",
+        "@arm_optimized_routines//:math/sincosf_data.c",
+        "@arm_optimized_routines//:math/sinf.c",
+    ],
+    hdrs = ARM_MATH_BASE_HDRS,
+    copts = [
+        "-DWANT_ERRNO=0",
+        "-DWANT_ROUNDING=1",
+        "-DUSE_GLIBC_ABI=0",
+        "-fno-math-errno",
+        "-fno-builtin-sincosf",
+        "-fno-builtin-exp10",
+        "-fno-builtin-sinf",
+        "-fno-builtin-cosf",
+    ],
+    entries = a64x_sym_entries(
+        _LIBM,
+        [
+            ("___exp10", "0", "_switch_exp10"),
+            ("___sincosf", "0", "_sincosf"),
+            ("___sincosf_stret", "0", "_switch_sincosf_stret"),
+            "_cosf",
+            "_erf",
+            "_erff",
+            "_exp",
+            "_exp2",
+            "_exp2f",
+            "_expf",
+            "_log",
+            "_log10f",
+            "_log2",
+            "_log2f",
+            "_logf",
+            "_pow",
+            "_powf",
+            "_sinf",
+        ],
+        default_stock = "0",
+    ),
+)
+
+a64x_dsc_splice(
+    name = "zlib_ng",
+    srcs = [
+        "zlib_entry.c",
+        "@zlib_ng//:arch/arm/adler32_neon.c",
+        "@zlib_ng//:arch/arm/crc32_armv8.c",
+    ],
+    hdrs = [
+        "@zlib_ng//:adler32_p.h",
+        "@zlib_ng//:arch/arm/acle_intrins.h",
+        "@zlib_ng//:arch/arm/neon_intrins.h",
+        "@zlib_ng//:crc32.h",
+        "@zlib_ng//:zbuild.h",
+    ],
+    copts = [
+        "-DARM_CRC32",
+        "-DARM_NEON",
+        "-DARM_NEON_HASLD4",
+        "-DDISABLE_RUNTIME_CPU_DETECTION",
+        "-DZLIB_COMPAT",
+    ],
+    entries = [
+        _LIBZ + " _adler32 0 0 _switch_adler32",
+        _LIBZ + " _adler32_z 0 0 _switch_adler32_z",
+        _LIBZ + " _crc32 0 0 _switch_crc32",
+        _LIBZ + " _crc32_z 0 0 _switch_crc32_z",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "blocks",
+    srcs = ["blocks_fast.S"],
+    entries = [
+        _LIBBLOCKS + " __Block_copy 0 d503237f _switch_block_copy",
+        _LIBBLOCKS + " __Block_release 0 b40001e0 _switch_block_release",
+    ],
+    imports = [
+        "_dsc_block_copy_slow " + _LIBBLOCKS + " __Block_copy 0 0 4",
+        "_dsc_block_release_slow " + _LIBBLOCKS + " __Block_release 0 0 4",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "pthread_locks",
+    srcs = ["pthread_locks.S"],
+    hdrs = ["pthread_mutex_fast.h"],
+    entries = [
+        _LIBPTHREAD + " _pthread_mutex_lock 0 d503237f _switch_pthread_mutex_lock",
+        _LIBPTHREAD + " _pthread_mutex_trylock 0 f9400008 _switch_pthread_mutex_trylock",
+        _LIBPTHREAD + " _pthread_mutex_unlock 0 d503237f _switch_pthread_mutex_unlock",
+    ],
+    imports = [
+        "_dsc_pthread_mutex_lock_slow " + _LIBPTHREAD + " _pthread_mutex_lock 0 0 4",
+        "_dsc_pthread_mutex_trylock_badsig " + _LIBPTHREAD + " - 18053ba94 d503237f 0",
+        "_dsc_pthread_mutex_trylock_rec " + _LIBPTHREAD + " - 180544514 d53bd06a 0",
+        "_dsc_pthread_mutex_unlock_prologue " + _LIBPTHREAD + " _pthread_mutex_unlock 0 0 4",
+        "_dsc_pthread_mutex_unlock_slow " + _LIBPTHREAD + " - 18053c010 d503237f 0",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "objc_fast",
+    inplace = objc_24b119_inplace(),
+)
+
+a64x_dsc_splice(
+    name = "jsc_features",
+    inplace = jsc_24b119_inplace(),
+)
+
+a64x_dsc_splice_bundle(
+    name = "splices_24B119",
+    units = [
+        ":blocks",
+        ":jsc_features",
+        ":libm",
+        ":objc_fast",
+        ":platform_locks",
+        ":platform_mem",
+        ":pthread_locks",
+        ":zlib_ng",
+        "//translate/arm64e/lift:lifted_24B119",
+        "//translate/arm64e/native/amx_offload:amx_offload_24b119",
+        "//translate/arm64e/native/arm_routines:arm_routines_24B119",
+        "//translate/arm64e/native/compression:compression_24B119",
+        "//translate/arm64e/native/crypto:crypto_24b119",
+        "//translate/arm64e/native/cxx:libcxx",
+        "//translate/arm64e/native/cxx:libcxxabi",
+        "//translate/arm64e/native/dispatch:dispatch",
+        "//translate/arm64e/native/fp16_neon:fp16_neon_24B119",
+        "//translate/arm64e/native/imageio:imageio_24B119",
+        "//translate/arm64e/native/jsc:jsc_jit_24b119",
+        "//translate/arm64e/native/malloc_objc:malloc_objc_24B119",
+        "//translate/arm64e/native/sqlite:sqlite",
+        "//translate/arm64e/native/swift:swift",
+        "//translate/arm64e/native/unwind:unwind",
+        "//translate/arm64e/native/vic_offload:vic_offload_24B119",
+    ],
+)
+
+host_library(
+    name = "splice_test_harness",
+    hdrs = ["splice_test_harness.h"],
+    deps = [
+        "//translate/arm64e/test:a64x",
+        "//translate/arm64e/test:macho",
+    ],
+    alwayslink = False,
+)
+
+a64x_splice_host_test(
+    name = "splice_test",
+    srcs = ["splice_test.cpp"],
+    data = [":splices_24B119"],
+)

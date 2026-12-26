@@ -99,10 +99,10 @@ TEST(SwitchTouchFilterCorpus, DragsFollowTheFinger)
     }
     ASSERT_EQ(drags, 55u);
     ASSERT_EQ(flickShort.size(), 46u);
-    EXPECT_LE(percentile(lag, 0.5), 3.0) << "the hysteresis, 2.5 px";
+    EXPECT_LE(percentile(lag, 0.5), 1.5) << "active pan hysteresis, 0.8 px";
     EXPECT_LE(percentile(lag, 0.95), 15.0);
     EXPECT_LE(frozen * 100, steps * 5) << frozen << " of " << steps << " steps held back";
-    EXPECT_LE(percentile(flickShort, 0.5), 3.0);
+    EXPECT_LE(percentile(flickShort, 0.5), 1.5);
     EXPECT_LE(percentile(flickShort, 0.95), 12.0);
     EXPECT_GE(percentile(release, 0.5), 0.97);
     EXPECT_GE(percentile(release, 0.1), 0.9);

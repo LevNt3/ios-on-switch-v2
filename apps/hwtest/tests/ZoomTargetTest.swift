@@ -28,19 +28,11 @@ struct ZoomTargetTest: HWTest {
     static let factsSelector = NSSelectorFromString("switchMetalProbeFacts:")
 
     func run(_: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: Self.plainSelector) else {
             return .skip(GM20BFacade.missing("switchMetalProbePlainPrivate:", on: gpu.device))
         }
-        let library: MTLLibrary
-        do {
-            library = try gpu.device.makeLibrary(URL: CAState.library)
-        } catch {
-            return .skip("no QuartzCore library here (\(GPU.describe(error)))")
-        }
+        let library = try FacadeRun.caLibrary(on: gpu)
         guard let line = CACorpus.state("PBGRAXm_A2Xhf") else { return .fail("CACorpus has no PBGRAXm_A2Xhf") }
         let pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
         let scratch = try gpu.texture(

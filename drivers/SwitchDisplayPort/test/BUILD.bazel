@@ -9,20 +9,22 @@
 #
 #   bazel test //drivers/SwitchDisplayPort/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
-POLICY = [
-    "//drivers/SwitchDisplayPort:SwitchDPAux.h",
-    "//drivers/SwitchDisplayPort:SwitchDPCEC.h",
-    "//drivers/SwitchDisplayPort:SwitchDPAppleTiming.h",
-    "//drivers/SwitchDisplayPort:SwitchDPLink.h",
-    "//drivers/SwitchDisplayPort:SwitchDPModes.h",
-    "//drivers/SwitchDisplayPort:SwitchDPTraining.h",
-    "//drivers/SwitchDisplayPort:SwitchPDAltMode.h",
-    "//drivers/SwitchDisplayPort:SwitchPDAltModeSteps.h",
-]
+DP = "//drivers/SwitchDisplayPort:"
+
+POLICY = [DP + n for n in [
+    "SwitchDPAux.h",
+    "SwitchDPCEC.h",
+    "SwitchDPAppleTiming.h",
+    "SwitchDPLink.h",
+    "SwitchDPModes.h",
+    "SwitchDPTraining.h",
+    "SwitchPDAltMode.h",
+    "SwitchPDAltModeSteps.h",
+]]
 
 host_library(
     name = "policy_c11",
@@ -33,44 +35,32 @@ host_library(
     ],
 )
 
-host_test(
-    name = "alt_mode_test",
-    srcs = ["alt_mode_test.cpp"] + POLICY,
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + POLICY,
     deps = [":policy_c11"],
-)
-
-host_test(
-    name = "dp_modes_test",
-    srcs = ["dp_modes_test.cpp"] + POLICY,
-    deps = [":policy_c11"],
-)
-
-host_test(
-    name = "dp_link_test",
-    srcs = ["dp_link_test.cpp"] + POLICY,
-    deps = [":policy_c11"],
-)
-
-host_test(
-    name = "dp_aux_test",
-    srcs = ["dp_aux_test.cpp"] + POLICY,
-    deps = [":policy_c11"],
-)
+) for name in [
+    "alt_mode_test",
+    "dp_modes_test",
+    "dp_link_test",
+    "dp_aux_test",
+]]
 
 host_library(
     name = "sor_registers",
     srcs = [
-        "//drivers/SwitchDisplayPort:TegraDpaux1.cpp",
-        "//drivers/SwitchDisplayPort:TegraSor1.cpp",
+        DP + "TegraDpaux1.cpp",
+        DP + "TegraSor1.cpp",
         "//kits/SwitchCAR:SwitchCAR.cpp",
     ],
-    hdrs = [
-        "//drivers/SwitchDisplayPort:SwitchDPAux.h",
-        "//drivers/SwitchDisplayPort:SwitchDPLink.h",
-        "//drivers/SwitchDisplayPort:SwitchDPModes.h",
-        "//drivers/SwitchDisplayPort:SwitchDPTraining.h",
-        "//drivers/SwitchDisplayPort:TegraDpaux1.h",
-        "//drivers/SwitchDisplayPort:TegraSor1.h",
+    hdrs = [DP + n for n in [
+        "SwitchDPAux.h",
+        "SwitchDPLink.h",
+        "SwitchDPModes.h",
+        "SwitchDPTraining.h",
+        "TegraDpaux1.h",
+        "TegraSor1.h",
+    ]] + [
         "//drivers/TegraI2C:TegraI2C.h",
         "//kits/SwitchCAR:SwitchCAR.h",
         "//kits/SwitchCAR:SwitchPMC.h",
@@ -85,7 +75,7 @@ host_test(
     name = "sor_registers_test",
     srcs = [
         "sor_registers_test.cpp",
-        "//drivers/SwitchDisplayPort:TegraSor1.h",
+        DP + "TegraSor1.h",
     ],
     deps = [
         ":sor_registers",
@@ -93,14 +83,15 @@ host_test(
     ],
 )
 
-PLANES = [
+PLANES = [DP + n for n in [
+    "SwitchDPModes.h",
+    "SwitchExternalPlanes.h",
+    "SwitchExternalWindows.h",
+]] + [
     "//drivers/NativeMobileDisplay:NativePlanes.h",
     "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
     "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
     "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-    "//drivers/SwitchDisplayPort:SwitchDPModes.h",
-    "//drivers/SwitchDisplayPort:SwitchExternalPlanes.h",
-    "//drivers/SwitchDisplayPort:SwitchExternalWindows.h",
     "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
     "//drivers/SwitchPower:SwitchDisplayMemory.h",
     "//drivers/SwitchPower:SwitchDisplayMemoryMath.h",
@@ -110,26 +101,23 @@ PLANES = [
 ]
 
 # The planner as each IPSW kind builds it (the published dictionary differs).
-[
-    host_test(
-        name = "external_planes_{}_test".format(kind),
-        srcs = ["external_planes_test.cpp"] + PLANES,
-        copts = ["-O1"],
-        defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
-    )
-    for kind in ("21H461", "24B119")
-]
+[host_test(
+    name = "external_planes_{}_test".format(kind),
+    srcs = ["external_planes_test.cpp"] + PLANES,
+    copts = ["-O1"],
+    defines = ["SWITCH_IPSW_KIND_{}=1".format(kind)],
+) for kind in ("21H461", "24B119")]
 
 host_test(
     name = "dcb_scanout_test",
-    srcs = [
-        "dcb_scanout_test.cpp",
-        "//drivers/SwitchDisplayPort:SwitchDPModes.h",
-        "//drivers/SwitchDisplayPort:SwitchExternalWindows.h",
-        "//drivers/SwitchDisplayPort:TegraDisplayB.cpp",
-        "//drivers/SwitchDisplayPort:TegraDisplayB.h",
-        "//drivers/SwitchDisplayPort:TegraDpaux1.h",
-        "//drivers/SwitchDisplayPort:TegraSor1.h",
+    srcs = ["dcb_scanout_test.cpp"] + [DP + n for n in [
+        "SwitchDPModes.h",
+        "SwitchExternalWindows.h",
+        "TegraDisplayB.cpp",
+        "TegraDisplayB.h",
+        "TegraDpaux1.h",
+        "TegraSor1.h",
+    ]] + [
         "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
         "//drivers/SwitchPower:SwitchDisplayMemory.h",
         "//drivers/TegraDisplayFlip:SwitchDisplayPriority.h",
@@ -150,21 +138,27 @@ host_test(
 host_test(
     name = "dp_scanout_source_test",
     srcs = ["dp_scanout_source_test.cpp"],
-    data = [
-        "//drivers/SwitchDisplayPort:SwitchDPSession.cpp",
-        "//drivers/SwitchDisplayPort:SwitchDisplayPort.cpp",
-        "//drivers/SwitchDisplayPort:SwitchExternalConvert.cpp",
-        "//drivers/SwitchDisplayPort:SwitchExternalPresent.cpp",
-        "//drivers/SwitchDisplayPort:SwitchExternalScanout.cpp",
-        "//drivers/SwitchDisplayPort:SwitchExternalScreen.cpp",
-        "//drivers/SwitchDisplayPort:SwitchExternalScreen.h",
-    ],
+    data = [DP + n for n in [
+        "SwitchDPCEC.cpp",
+        "SwitchDPSession.cpp",
+        "SwitchDisplayPort.cpp",
+        "SwitchDisplayPortService.h",
+        "SwitchExternalConvert.cpp",
+        "SwitchExternalPresent.cpp",
+        "SwitchExternalScanout.cpp",
+        "SwitchExternalScreen.cpp",
+        "SwitchExternalScreen.h",
+        "SwitchPDAltMode.cpp",
+        "TegraDisplayB.cpp",
+        "TegraDpaux1.cpp",
+        "TegraSor1.cpp",
+    ]],
 )
 
 host_test(
     name = "dp_cec_test",
     srcs = ["dp_cec_test.cpp"] + POLICY,
-    data = ["//drivers/SwitchDisplayPort:SwitchDPCEC.cpp"],
+    data = [DP + "SwitchDPCEC.cpp"],
     deps = [":policy_c11"],
 )
 
@@ -173,10 +167,50 @@ host_test(
     srcs = [
         "dp_properties_test.cpp",
         "switch_dp_properties_stubs.h",
-        "//drivers/SwitchDisplayPort:SwitchDPAppleTiming.h",
-        "//drivers/SwitchDisplayPort:SwitchDPModes.h",
-        "//drivers/SwitchDisplayPort:SwitchDPProperties.cpp",
-        "//drivers/SwitchDisplayPort:SwitchDPProperties.h",
-    ],
+    ] + [DP + n for n in [
+        "SwitchDPAppleTiming.h",
+        "SwitchDPModes.h",
+        "SwitchDPProperties.cpp",
+        "SwitchDPProperties.h",
+    ]],
     defines = ["SWITCH_DP_PROPERTIES_TEST"],
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+host_shims(
+    name = "pd_alt_kernel",
+    headers = [
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+        "IOKit/IOService.h",
+        "IOKit/IOTimerEventSource.h",
+        "IOKit/IOWorkLoop.h",
+    ],
+    stubs = "pd_alt_mode_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+PD_ALT_HDRS = [DP + n for n in [
+    "SwitchDisplayPort.h",
+    "SwitchPDAltMode.h",
+    "SwitchPDAltModeHook.h",
+]] + [
+    "//drivers/SwitchUSB:XusbLanes.h",
+    "//drivers/TegraI2C:TegraI2C.h",
+]
+
+host_library(
+    name = "pd_alt_mode",
+    srcs = [DP + "SwitchPDAltMode.cpp"],
+    hdrs = PD_ALT_HDRS + [DP + "SwitchPDAltModeSteps.h"],
+    deps = [":pd_alt_kernel"],
+)
+
+host_test(
+    name = "pd_alt_mode_async_test",
+    srcs = ["pd_alt_mode_async_test.cpp"] + PD_ALT_HDRS,
+    deps = [
+        ":pd_alt_kernel",
+        ":pd_alt_mode",
+    ],
 )

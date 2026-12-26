@@ -29,39 +29,29 @@ struct PlanarSampledTargetTest: HWTest {
     )
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            let sampled = try await Self.drawn(gpu, usage: [.shaderRead])
-            let target = try await Self.drawn(gpu, usage: [.shaderRead, .renderTarget])
-            let failed = (sampled.paths + target.paths).filter { $0.hasPrefix("error:") }
-            metrics.set("status", failed.count)
-            metrics.set("luma_bytes_differ", zip(sampled.luma, target.luma).filter { $0 != $1 }.count)
-            metrics.set("chroma_bytes_differ", zip(sampled.chroma, target.chroma).filter { $0 != $1 }.count)
-            metrics.set("apple_bytes_off", Self.offApple(target))
-            metrics.set("path", Set(sampled.paths).sorted().joined(separator: "/"))
-            if let first = failed.first { metrics.set("failed", first) }
-            checks.append(("both command buffers of each surface complete", failed.isEmpty))
-            checks.append(
-                (
-                    "the ShaderRead texture's planes are its twin's",
-                    sampled.luma == target.luma && sampled.chroma == target.chroma
+        try await FacadeRun.judged { gpu, metrics, checks in
+            do {
+                let sampled = try await Self.drawn(gpu, usage: [.shaderRead])
+                let target = try await Self.drawn(gpu, usage: [.shaderRead, .renderTarget])
+                let failed = (sampled.paths + target.paths).filter { $0.hasPrefix("error:") }
+                metrics.set("status", failed.count)
+                metrics.set("luma_bytes_differ", zip(sampled.luma, target.luma).filter { $0 != $1 }.count)
+                metrics.set("chroma_bytes_differ", zip(sampled.chroma, target.chroma).filter { $0 != $1 }.count)
+                metrics.set("apple_bytes_off", Self.offApple(target))
+                metrics.set("path", Set(sampled.paths).sorted().joined(separator: "/"))
+                if let first = failed.first { metrics.set("failed", first) }
+                checks.append(("both command buffers of each surface complete", failed.isEmpty))
+                checks.append(
+                    (
+                        "the ShaderRead texture's planes are its twin's",
+                        sampled.luma == target.luma && sampled.chroma == target.chroma
+                    )
                 )
-            )
-            checks.append(("the twin holds Apple's bytes", metrics["apple_bytes_off"] == .integer(0)))
-        } catch {
-            checks.append(("\(GPU.describe(error))", false))
+                checks.append(("the twin holds Apple's bytes", metrics["apple_bytes_off"] == .integer(0)))
+            } catch {
+                checks.append(("\(GPU.describe(error))", false))
+            }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     struct Drawn {
@@ -85,37 +75,9 @@ struct PlanarSampledTargetTest: HWTest {
         return off
     }
 
-    /// A two-plane '_RB4' surface of side x side, plane 1 at the next 4 KiB, every byte i * 31 + 7
-    static func surface() throws -> IOSurface {
-        let lumaBytes = side * side, chromaOffset = 4096 * ((lumaBytes + 4095) / 4096)
-        let plane = { (bytes: Int, offset: Int) -> [String: Any] in
-            [
-                IOSurfacePropertyKey.planeWidth.rawValue: side, IOSurfacePropertyKey.planeHeight.rawValue: side,
-                IOSurfacePropertyKey.planeBytesPerElement.rawValue: bytes,
-                IOSurfacePropertyKey.planeBytesPerRow.rawValue: side * bytes,
-                IOSurfacePropertyKey.planeOffset.rawValue: offset,
-                IOSurfacePropertyKey.planeSize.rawValue: side * side * bytes,
-            ]
-        }
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: side, .height: side, .pixelFormat: OSType(0x5F52_4234),
-            .planeInfo: [plane(1, 0), plane(2, chromaOffset)], .allocSize: chromaOffset + 2 * side * side,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("no '_RB4' surface") }
-        surface.lock(options: [], seed: nil)
-        let base = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
-        for i in 0 ..< surface.allocationSize { base[i] = UInt8(truncatingIfNeeded: i * 31 + 7) }
-        surface.unlock(options: [], seed: nil)
-        return surface
-    }
-
     static func drawn(_ gpu: GPU, usage: MTLTextureUsage) async throws -> Drawn {
-        let surface = try surface()
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: side, height: side, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
+        let surface = try GPU.makeRB4Surface(width: side, height: side, scribble: true)
+        let descriptor = MTLTextureDescriptor.texture2D(format, side, side, usage: usage, storage: .shared)
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0
@@ -126,12 +88,9 @@ struct PlanarSampledTargetTest: HWTest {
         for load in [MTLLoadAction.clear, .load] {
             paths.append(
                 try await gpu.run(tolerateError: true) { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = texture
-                    pass.colorAttachments[0].loadAction = load
-                    pass.colorAttachments[0].clearColor = clear
-                    pass.colorAttachments[0].storeAction = .store
-                    let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                    let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                        texture, load: load, clear: clear
+                    ))!
                     if load == .load {
                         encoder.setRenderPipelineState(state)
                         GPU.draw(
@@ -143,14 +102,7 @@ struct PlanarSampledTargetTest: HWTest {
                 }.path
             )
         }
-        surface.lock(options: .readOnly, seed: nil)
-        defer { surface.unlock(options: .readOnly, seed: nil) }
-        let ref = unsafeBitCast(surface, to: IOSurfaceRef.self)
-        let luma = IOSurfaceGetBaseAddressOfPlane(ref, 0).assumingMemoryBound(to: UInt8.self)
-        let chroma = IOSurfaceGetBaseAddressOfPlane(ref, 1).assumingMemoryBound(to: UInt8.self)
-        return Drawn(
-            paths: paths, luma: Array(UnsafeBufferPointer(start: luma, count: side * side)),
-            chroma: Array(UnsafeBufferPointer(start: chroma, count: 2 * side * side))
-        )
+        let (luma, chroma) = GPU.readTwoPlanes(surface, width: side, height: side)
+        return Drawn(paths: paths, luma: luma, chroma: chroma)
     }
 }

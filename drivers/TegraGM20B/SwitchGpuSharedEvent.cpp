@@ -16,6 +16,7 @@ void retire(thread_call_param_t, thread_call_param_t)
 	bool progress = false;
 	IOLockLock(s->lock);
 	for (auto *event = s->events; event; event = event->next) {
+		IOLockLock(event->lock);
 		auto **at = &event->signals;
 		while (*at) {
 			auto *signal = *at;
@@ -24,9 +25,10 @@ void retire(thread_call_param_t, thread_call_param_t)
 			if (!released) {
 				result = switch_gpu_backing_token_external_status(&signal->token);
 				if (result > 0 && signal->dependencies)
-					result = signal->dependencies->result;
+					result = __atomic_load_n(&signal->dependencies->result,
+								 __ATOMIC_ACQUIRE);
 			}
-			signal->result = result;
+			__atomic_store_n(&signal->result, result, __ATOMIC_RELEASE);
 			if (!result) {
 				at = &signal->next;
 				continue;
@@ -45,9 +47,9 @@ void retire(thread_call_param_t, thread_call_param_t)
 			ready = signal;
 			progress = true;
 			--event->reservations;
-			__atomic_store_n(&s->pendingSignals, s->pendingSignals - 1u,
-					 __ATOMIC_RELEASE);
+			__atomic_sub_fetch(&s->pendingSignals, 1u, __ATOMIC_ACQ_REL);
 		}
+		IOLockUnlock(event->lock);
 	}
 	auto **wait = &s->waits;
 	switch_gpu_event_waits *previous = nullptr;
@@ -67,7 +69,7 @@ void retire(thread_call_param_t, thread_call_param_t)
 			s->waitsTail = previous;
 		batch->next = consumed;
 		consumed = batch;
-		__atomic_store_n(&s->pendingSignals, s->pendingSignals - 1u, __ATOMIC_RELEASE);
+		__atomic_sub_fetch(&s->pendingSignals, 1u, __ATOMIC_ACQ_REL);
 	}
 	IOLockUnlock(s->lock);
 	while (consumed) {
@@ -149,7 +151,11 @@ extern "C" int switch_gpu_event_acquire(void *task, uint32_t port, switch_gpu_ev
 		return -2;
 	auto *s = switch_gpu_events_state();
 	auto *fresh = s ? IONewZero(switch_gpu_event, 1) : nullptr;
-	if (!fresh) {
+	if (fresh)
+		fresh->lock = IOLockAlloc();
+	if (!fresh || !fresh->lock) {
+		if (fresh)
+			IODelete(fresh, switch_gpu_event, 1);
 		native->release();
 		return -12;
 	}
@@ -157,9 +163,16 @@ extern "C" int switch_gpu_event_acquire(void *task, uint32_t port, switch_gpu_ev
 	for (auto *event = s->events; event; event = event->next) {
 		if (event->native != native)
 			continue;
-		++event->refs;
-		*out = event;
-		break;
+		uint32_t cur = __atomic_load_n(&event->refs, __ATOMIC_ACQUIRE);
+		while (cur > 0u) {
+			if (__atomic_compare_exchange_n(&event->refs, &cur, cur + 1u, true,
+							__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				*out = event;
+				break;
+			}
+		}
+		if (*out)
+			break;
 	}
 	if (!*out) {
 		fresh->native = native;
@@ -171,6 +184,7 @@ extern "C" int switch_gpu_event_acquire(void *task, uint32_t port, switch_gpu_ev
 	IOLockUnlock(s->lock);
 	if (*out != fresh) {
 		native->release();
+		IOLockFree(fresh->lock);
 		IODelete(fresh, switch_gpu_event, 1);
 	}
 	return 0;
@@ -180,9 +194,7 @@ extern "C" void switch_gpu_event_retain(switch_gpu_event *event)
 {
 	if (!event)
 		return;
-	IOLockLock(state->lock);
-	++event->refs;
-	IOLockUnlock(state->lock);
+	__atomic_add_fetch(&event->refs, 1u, __ATOMIC_RELAXED);
 }
 
 extern "C" void switch_gpu_event_release(switch_gpu_event **owned)
@@ -191,17 +203,36 @@ extern "C" void switch_gpu_event_release(switch_gpu_event **owned)
 		return;
 	auto *event = *owned;
 	*owned = nullptr;
+	uint32_t cur = __atomic_load_n(&event->refs, __ATOMIC_ACQUIRE);
+	while (cur > 1u) {
+		if (__atomic_compare_exchange_n(&event->refs, &cur, cur - 1u, true,
+						__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			return;
+	}
 	IOLockLock(state->lock);
-	const bool last = --event->refs == 0;
-	if (last) {
-		auto **at = &state->events;
-		while (*at && *at != event)
-			at = &(*at)->next;
-		if (*at)
-			*at = event->next;
+	bool last = false;
+	cur = __atomic_load_n(&event->refs, __ATOMIC_ACQUIRE);
+	for (;;) {
+		if (cur > 1u) {
+			if (__atomic_compare_exchange_n(&event->refs, &cur, cur - 1u, true,
+							__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+				break;
+			continue;
+		}
+		if (__atomic_compare_exchange_n(&event->refs, &cur, 0u, false, __ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE)) {
+			last = true;
+			auto **at = &state->events;
+			while (*at && *at != event)
+				at = &(*at)->next;
+			if (*at)
+				*at = event->next;
+			break;
+		}
 	}
 	IOLockUnlock(state->lock);
 	if (last) {
+		IOLockFree(event->lock);
 		event->native->release();
 		IODelete(event, switch_gpu_event, 1);
 	}
@@ -218,15 +249,12 @@ int switch_gpu_event_resolve_locked(switch_gpu_event *event, uint64_t value,
 {
 	if (switch_gpu_event_native_value(event->native) >= value || event->readyThrough >= value)
 		return 1;
-	switch_gpu_event_signal *chosen = nullptr;
-	for (auto *signal = event->signals; signal; signal = signal->next)
-		if (signal->value >= value && (!chosen || signal->value < chosen->value))
-			chosen = signal;
+	switch_gpu_event_signal *chosen = switchGpuEventFindSignalLocked(event, value);
 	if (!chosen)
 		return event->failure && value <= event->failedThrough ? 1 : 0;
-	const int result = chosen->result
-				   ? chosen->result
-				   : switch_gpu_backing_token_external_status(&chosen->token);
+	const int chosenResult = __atomic_load_n(&chosen->result, __ATOMIC_ACQUIRE);
+	const int result = chosenResult ? chosenResult
+					: switch_gpu_backing_token_external_status(&chosen->token);
 	if (result < 0)
 		return 1;
 	if (token) {
@@ -244,9 +272,9 @@ extern "C" int switch_gpu_event_resolve(switch_gpu_event *event, uint64_t value,
 	if (!event || !token)
 		return -22;
 	*token = {};
-	IOLockLock(state->lock);
+	IOLockLock(event->lock);
 	const int result = switch_gpu_event_resolve_locked(event, value, token);
-	IOLockUnlock(state->lock);
+	IOLockUnlock(event->lock);
 	return result;
 }
 
@@ -267,14 +295,14 @@ extern "C" int switch_gpu_event_signal_prepare(switch_gpu_event *event, uint64_t
 	signal->refs = 1;
 	signal->kind = SwitchEventSignal;
 	signal->quota = quota;
-	IOLockLock(state->lock);
+	IOLockLock(event->lock);
 	// the compositor's (an uncounted record) are not bounded by an event an app may share with it
 	const bool full = quota && event->reservations >= kReservations;
 	if (!full) {
 		++event->reservations;
-		++event->refs;
+		__atomic_add_fetch(&event->refs, 1u, __ATOMIC_RELAXED);
 	}
-	IOLockUnlock(state->lock);
+	IOLockUnlock(event->lock);
 	if (full) {
 		IODelete(signal, switch_gpu_event_signal, 1);
 		switch_gpu_events_unreserve(quota);
@@ -289,21 +317,7 @@ extern "C" int switch_gpu_event_signal_prepare(switch_gpu_event *event, uint64_t
 extern "C" int switch_gpu_event_signal_bind(switch_gpu_event_signal *signal,
 					    const switch_gpu_backing_token *token)
 {
-	if (!signal || !token || !token->engine)
-		return -22;
-	if (signal->bound)
-		return signal->token.engine == token->engine &&
-				       signal->token.queue == token->queue &&
-				       signal->token.reset_generation == token->reset_generation &&
-				       signal->token.value == token->value
-			       ? 0
-			       : -22;
-	const int result = switch_gpu_backing_token_retain(token);
-	if (result)
-		return result;
-	signal->token = *token;
-	signal->bound = true;
-	return 0;
+	return signal ? switchGpuBindBackingToken(signal->token, signal->bound, token) : -22;
 }
 
 extern "C" void switch_gpu_event_signal_commit(switch_gpu_event_signal **owned)
@@ -316,14 +330,14 @@ extern "C" void switch_gpu_event_signal_commit(switch_gpu_event_signal **owned)
 		return;
 	}
 	*owned = nullptr;
-	IOLockLock(state->lock);
+	IOLockLock(signal->event->lock);
 	if (signal->word)
 		switch_gpu_event_stats_released(1);
 	signal->next = signal->event->signals;
 	signal->event->signals = signal;
 	switch_gpu_event_watches_bind_locked(signal->event);
-	__atomic_store_n(&state->pendingSignals, state->pendingSignals + 1u, __ATOMIC_RELEASE);
-	IOLockUnlock(state->lock);
+	__atomic_add_fetch(&state->pendingSignals, 1u, __ATOMIC_ACQ_REL);
+	IOLockUnlock(signal->event->lock);
 	switch_gpu_events_schedule();
 }
 
@@ -333,11 +347,11 @@ extern "C" void switch_gpu_event_signal_abort(switch_gpu_event_signal **owned)
 		return;
 	auto *signal = *owned;
 	*owned = nullptr;
-	IOLockLock(state->lock);
+	IOLockLock(signal->event->lock);
 	--signal->event->reservations;
 	if (signal->word)
 		switch_gpu_event_word_aborted_locked(signal);
-	IOLockUnlock(state->lock);
+	IOLockUnlock(signal->event->lock);
 	switch_gpu_event_release(&signal->event);
 	switch_gpu_event_signal_drop(signal);
 }
@@ -351,7 +365,7 @@ extern "C" void switch_gpu_event_signal_fail(switch_gpu_event_signal **owned, in
 	auto *event = signal->event;
 	const uint64_t value = signal->value;
 	const int failure = status < 0 ? status : -5;
-	IOLockLock(state->lock);
+	IOLockLock(event->lock);
 	if (value >= event->failedThrough) {
 		event->failedThrough = value;
 		event->failure = failure;
@@ -359,7 +373,7 @@ extern "C" void switch_gpu_event_signal_fail(switch_gpu_event_signal **owned, in
 	--event->reservations;
 	if (signal->word)
 		switch_gpu_event_word_aborted_locked(signal);
-	IOLockUnlock(state->lock);
+	IOLockUnlock(event->lock);
 	switch_gpu_event_native_signal(event->native, value, true);
 	switch_gpu_event_watches_retire();
 	switch_gpu_event_release(&signal->event);
@@ -402,7 +416,7 @@ extern "C" int switch_gpu_event_resolve_use(switch_gpu_event *event, uint64_t va
 		return -12;
 	}
 	use->quota = quota;
-	IOLockLock(state->lock);
+	IOLockLock(event->lock);
 	const int result = switch_gpu_event_resolve_locked(event, value, &use->token);
 	if (result == 2) {
 		switch_gpu_event_signal *chosen = nullptr;
@@ -416,7 +430,7 @@ extern "C" int switch_gpu_event_resolve_use(switch_gpu_event *event, uint64_t va
 		*out = use;
 		*token = use->token;
 	}
-	IOLockUnlock(state->lock);
+	IOLockUnlock(event->lock);
 	if (result != 2) {
 		IODelete(use, switch_gpu_event_use, 1);
 		switch_gpu_events_unreserve(quota);

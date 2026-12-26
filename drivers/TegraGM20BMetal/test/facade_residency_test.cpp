@@ -147,6 +147,7 @@ TEST(GM20BFacadeResidency, SurfaceDrawablesAreNotNamedWrittenAndTextureAccessFol
         return nullptr;
     };
 
+    (void)filled(queue, target, nil);  // drain one-time cached TIC L2 invalidation from texture creation
     const long namedBefore = counted(device, @"residency_named");
     const kernel_model::Job unindexed = filled(queue, target, drawableSet);
     EXPECT_EQ(counted(device, @"residency_named") - namedBefore, 0)

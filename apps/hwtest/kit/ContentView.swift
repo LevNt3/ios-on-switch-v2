@@ -21,15 +21,30 @@ public struct ContentView: View {
                 if stage.visible && !stage.fullScreen {
                     StageView(stage: stage).frame(height: 240)
                 }
-                List {
-                    RunHeader(suite: suite, list: suite.list)
-                    if suite.running {
-                        RunSections(list: suite.list)
-                    } else {
+                if suite.running {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            RunHeader(suite: suite, list: suite.list)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(
+                                    Color(uiColor: .secondarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 10)
+                                )
+                            RunSections(list: suite.list)
+                        }
+                        .padding(16)
+                        .transaction { $0.animation = nil }
+                    }
+                    .background(Color(uiColor: .systemGroupedBackground))
+                } else {
+                    List {
+                        RunHeader(suite: suite, list: suite.list)
                         bySubsystem
                     }
+                    .listStyle(.insetGrouped)
                 }
-                .listStyle(.insetGrouped)
             }
             .navigationTitle("Hardware tests")
             .toolbar {
@@ -144,24 +159,21 @@ struct TestRowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            badge.frame(width: 52)
+            RowBadge(running: row.running, verdict: row.record?.outcome.verdict).frame(width: 52)
             VStack(alignment: .leading, spacing: 3) {
-                Text(row.test.name).font(.body).lineLimit(compact ? 1 : nil)
-                Text(row.test.id + (row.test.interactive ? " · interactive" : ""))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(compact ? 1 : nil)
+                Text(row.test.name).font(.body).lineLimit(1)
+                Text(row.subtitle)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 if let outcome = row.record?.outcome {
-                    if !outcome.metrics.keys.isEmpty {
-                        Text(
-                            outcome.metrics.ordered.prefix(compact ? 8 : .max).map { "\($0.0)=\($0.1.logText)" }
-                                .joined(separator: "  ")
-                        )
-                        .font(.caption.monospaced()).lineLimit(compact ? 1 : nil)
+                    if !row.metricsSummary.isEmpty {
+                        Text(row.metricsSummary)
+                            .font(.caption.monospaced()).lineLimit(compact ? 1 : 2)
                     }
                     if !outcome.proof.isEmpty && !compact {
-                        Text("hw: " + outcome.proof).font(.caption).foregroundStyle(.teal)
+                        Text("hw: " + outcome.proof).font(.caption).foregroundStyle(.teal).lineLimit(2)
                     }
                     if !outcome.detail.isEmpty {
-                        Text(outcome.detail).font(.caption).lineLimit(compact ? 1 : nil).foregroundStyle(
+                        Text(outcome.detail).font(.caption).lineLimit(compact ? 1 : 2).foregroundStyle(
                             outcome.verdict == .fail ? .red : .secondary
                         )
                     }
@@ -171,11 +183,16 @@ struct TestRowView: View {
         .frame(height: compact ? Self.compactHeight : nil, alignment: .topLeading)
         .padding(.vertical, 2)
     }
+}
 
-    @ViewBuilder var badge: some View {
-        if row.running {
+struct RowBadge: View {
+    let running: Bool
+    let verdict: Verdict?
+
+    var body: some View {
+        if running {
             Text("RUN").font(.caption2.bold().monospaced()).foregroundStyle(.secondary)
-        } else if let verdict = row.record?.outcome.verdict {
+        } else if let verdict {
             Text(verdict.rawValue)
                 .font(.caption.bold().monospaced())
                 .padding(.horizontal, 6).padding(.vertical, 3)
@@ -186,7 +203,7 @@ struct TestRowView: View {
         }
     }
 
-    func color(_ verdict: Verdict) -> Color {
+    private func color(_ verdict: Verdict) -> Color {
         switch verdict {
         case .pass: return .green
         case .fail: return .red

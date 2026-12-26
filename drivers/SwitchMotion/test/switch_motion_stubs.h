@@ -4,158 +4,45 @@
 // wrongly (a detach from another provider, a timer fired that is not armed) panics: the scenario fails.
 #ifndef SWITCH_TEST_SWITCH_MOTION_STUBS_H
 #define SWITCH_TEST_SWITCH_MOTION_STUBS_H
-#include <cstdarg>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
-#include <stdexcept>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 
-using IOReturn = int;
-constexpr IOReturn kIOReturnSuccess = 0;
+#define SWITCH_TEST_UNCHECKED_LOCKS 1
+#define SWITCH_TEST_CUSTOM_LOCK_SLEEP 1
+#include "kits/SwitchTestStubs/SwitchTestLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestLog.h"
+#include "kits/SwitchTestStubs/SwitchTestOS.h"
+#include "kits/SwitchTestStubs/SwitchTestTime.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
 
-// Fake time in nanoseconds; nanoseconds_to_absolutetime is the identity.
-inline uint64_t gNow = 0;
+inline std::function<void()> gOnLockSleep;
+inline unsigned gLockWakeups = 0;
+inline unsigned gLockSleepTimeouts = 0;
 
-inline uint64_t mach_absolute_time()
+inline void IOLockWakeup(IOLock *, void *, bool)
 {
-    return gNow;
+    ++gLockWakeups;
 }
 
-inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs)
+inline int IOLockSleepDeadline(IOLock *lock, void *, uint64_t, uint32_t)
 {
-    *abs = ns;
-}
-
-inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
-{
-    *ns = abs;
-}
-
-inline void IODelay(unsigned us)
-{
-    gNow += us * 1000ull;
-}
-
-inline void IOSleep(unsigned ms)
-{
-    gNow += ms * 1000000ull;
-}
-
-// IOLog and os_log lines, in order, each prefixed with its channel.
-inline std::vector<std::string> gLog;
-
-inline void stubLog(const char *channel, const char *format, va_list ap)
-{
-    char line[1024];
-    vsnprintf(line, sizeof(line), format, ap);
-    std::string text = std::string(channel) + line;
-    if (!text.empty() && text.back() == '\n')
-        text.pop_back();
-    gLog.push_back(text);
-}
-
-__attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
-{
-    va_list ap;
-    va_start(ap, format);
-    stubLog("IOLog: ", format, ap);
-    va_end(ap);
-}
-
-__attribute__((format(printf, 1, 2))) inline void stubOsLog(const char *format, ...)
-{
-    va_list ap;
-    va_start(ap, format);
-    stubLog("os_log: ", format, ap);
-    va_end(ap);
-}
-
-#define OS_LOG_DEFAULT   nullptr
-#define os_log(log, ...) stubOsLog(__VA_ARGS__)
-
-struct Panic : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-[[noreturn]] __attribute__((format(printf, 1, 2))) inline void panic(const char *format, ...)
-{
-    char line[1024];
-    va_list ap;
-    va_start(ap, format);
-    vsnprintf(line, sizeof(line), format, ap);
-    va_end(ap);
-    throw Panic(line);
-}
-
-#define OSDeclareDefaultStructors(cls)
-#define OSDefineMetaClassAndStructors(cls, super)
-#define OSTypeAlloc(cls)        (new cls)
-#define OSDynamicCast(cls, obj) dynamic_cast<cls *>(obj)
-#define OSSafeReleaseNULL(obj) \
-    do {                       \
-        if (obj) {             \
-            (obj)->release();  \
-            (obj) = nullptr;   \
-        }                      \
-    } while (0)
-
-class OSObject {
-    mutable int refs = 1;
-
-public:
-    virtual ~OSObject() = default;
-
-    virtual void free()
-    {}
-
-    // const, as libkern's: a const pointer releases too
-    void retain() const
-    {
-        ++refs;
+    if (gOnLockSleep) {
+        const unsigned before = gLockWakeups;
+        auto cb = gOnLockSleep;
+        gOnLockSleep = nullptr;
+        IOLockUnlock(lock);
+        cb();
+        IOLockLock(lock);
+        if (gLockWakeups != before)
+            return THREAD_AWAKENED;
     }
-
-    void release() const
-    {
-        if (--refs == 0) {
-            const_cast<OSObject *>(this)->free();
-            delete this;
-        }
-    }
-};
-
-// SwitchMotion's debug-kernel registry counter (serializeProperties): just enough to compile and call.
-class OSSerialize : public OSObject {};
-
-class OSNumber : public OSObject {
-public:
-    uint64_t value = 0;
-
-    static OSNumber *withNumber(uint64_t number, unsigned)
-    {
-        auto *n = new OSNumber;
-        n->value = number;
-        return n;
-    }
-};
-
-class OSDictionary : public OSObject {
-public:
-    std::vector<std::pair<std::string, uint64_t>> numbers;
-
-    bool setObject(const char *key, const OSNumber *number)
-    {
-        numbers.emplace_back(key, number->value);
-        return true;
-    }
-
-    bool serialize(OSSerialize *) const
-    {
-        return true;
-    }
-};
+    ++gLockSleepTimeouts;
+    return THREAD_TIMED_OUT;
+}
 
 class IOService : public OSObject {
 public:
@@ -172,6 +59,9 @@ public:
     {
         return true;
     }
+
+    virtual void stop(IOService *)
+    {}
 
     void free() override
     {}
@@ -220,144 +110,6 @@ public:
     }
 };
 
-class IOEventSource : public OSObject {
-public:
-    OSObject *owner = nullptr;
-    bool enabled = true;
-
-    void enable()
-    {
-        enabled = true;
-    }
-
-    void disable()
-    {
-        enabled = false;
-    }
-};
-
-class IOWorkLoop : public OSObject {
-public:
-    typedef IOReturn (*Action)(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
-    static inline IOWorkLoop *last = nullptr;
-    static inline unsigned created = 0;
-
-    static IOWorkLoop *workLoop()
-    {
-        auto *wl = new IOWorkLoop;
-        last = wl;
-        ++created;
-        return wl;
-    }
-
-    IOReturn addEventSource(IOEventSource *)
-    {
-        return kIOReturnSuccess;
-    }
-
-    IOReturn removeEventSource(IOEventSource *)
-    {
-        return kIOReturnSuccess;
-    }
-
-    IOReturn runAction(Action action, OSObject *target, void *a0 = nullptr, void *a1 = nullptr, void *a2 = nullptr,
-                       void *a3 = nullptr)
-    {
-        return action(target, a0, a1, a2, a3);
-    }
-};
-
-class IOInterruptEventSource : public IOEventSource {
-public:
-    typedef void (*Action)(OSObject *owner, IOInterruptEventSource *sender, int count);
-    Action action = nullptr;
-    IOService *provider = nullptr;
-    static inline std::vector<IOInterruptEventSource *> all;
-
-    static IOInterruptEventSource *interruptEventSource(OSObject *owner, Action action, IOService *provider = nullptr,
-                                                        int = 0)
-    {
-        auto *source = new IOInterruptEventSource;
-        source->owner = owner;
-        source->action = action;
-        source->provider = provider;
-        all.push_back(source);
-        return source;
-    }
-
-    // The work loop runs the action at once (a disabled source's interrupt waits; none of these tests needs that).
-    virtual void interruptOccurred(void *, IOService *, int)
-    {
-        if (enabled && action)
-            action(owner, this, 1);
-    }
-};
-
-class IOFilterInterruptEventSource : public IOInterruptEventSource {
-public:
-    typedef bool (*Filter)(OSObject *owner, IOFilterInterruptEventSource *sender);
-    Filter filter = nullptr;
-    static inline uint64_t filterDelayNS = 0;
-
-    static IOFilterInterruptEventSource *filterInterruptEventSource(OSObject *owner, Action action, Filter filter,
-                                                                    IOService *provider = nullptr, int = 0)
-    {
-        auto *source = new IOFilterInterruptEventSource;
-        source->owner = owner;
-        source->action = action;
-        source->filter = filter;
-        source->provider = provider;
-        all.push_back(source);
-        return source;
-    }
-
-    void interruptOccurred(void *, IOService *, int) override
-    {
-        if (!enabled)
-            return;
-        if (filter && !filter(owner, this))
-            return;
-        gNow += filterDelayNS;
-        if (action)
-            action(owner, this, 1);
-    }
-};
-
-class IOTimerEventSource : public IOEventSource {
-public:
-    typedef void (*Action)(OSObject *owner, IOTimerEventSource *sender);
-    Action action = nullptr;
-    bool armed = false;
-    uint32_t ms = 0;
-    static inline IOTimerEventSource *last = nullptr;
-
-    static IOTimerEventSource *timerEventSource(OSObject *owner, Action action)
-    {
-        auto *source = new IOTimerEventSource;
-        source->owner = owner;
-        source->action = action;
-        last = source;
-        return source;
-    }
-
-    IOReturn setTimeoutMS(uint32_t timeout)
-    {
-        armed = true;
-        ms = timeout;
-        return kIOReturnSuccess;
-    }
-
-    void cancelTimeout()
-    {
-        armed = false;
-    }
-
-    void fire()
-    {
-        if (!armed)
-            throw Panic("timer fired while not armed");
-        armed = false;
-        action(owner, this);
-    }
-};
+#define SWITCH_TEST_AUTO_FIRE_US_TIMERS 1
+#include "kits/SwitchTestStubs/SwitchTestIOKit.h"
 #endif

@@ -142,10 +142,7 @@ enum X1SwitchDrainProbe {
         }
         let fired = ledger.cells.filter { !(ledger.tallies[$0]?["hazard"]?.clean ?? true) }
         finding.metrics.set("hazard_cells", fired.count)
-        let hazard = ledger.cells.compactMap { cell in
-            ledger.tallies[cell]?["hazard"].map { "\(cell):\($0.trials):\($0.mismatchedTrials)" }
-        }
-        finding.metrics.set("hazard_cells_trials", hazard.joined(separator: ","))
+        finding.metrics.set("hazard_cells_trials", ledger.cellSummary("hazard"))
         if fired.isEmpty {
             finding.verdict = .inconclusive
             finding.note = "the positive control never differed: no cell could see a race"
@@ -154,7 +151,7 @@ enum X1SwitchDrainProbe {
         finding.metrics.set(
             "tiled_cache", try GM20BProbe.facts(gpu.device, try gpu.texture(.bgra8Unorm, 8, 8))["tiled_cache"] ?? -1
         )
-        let control = ledger.cells.compactMap { ledger.tallies[$0]?["control"]?.mismatchedTrials }.reduce(0, +)
+        let control = ledger.totalMismatched("control")
         finding.metrics.set("control_mismatched_trials", control)
         if control > 0 {
             finding.verdict = .inconclusive

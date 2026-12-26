@@ -1,0 +1,95 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+load("//bazel/lint:defs.bzl", "lint_files")
+load(":defs.bzl", "switch_bt_fw_payload", "switch_bt_fw_test_image")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files([
+    "abi.h",
+])
+
+py_binary(
+    name = "payload_header",
+    srcs = ["payload_header.py"],
+    deps = ["//kits/SwitchElfPayload:elf_payload"],
+)
+
+py_library(
+    name = "payload_header_lib",
+    srcs = ["payload_header.py"],
+    deps = ["//kits/SwitchElfPayload:elf_payload"],
+)
+
+_ISLAND_SRCS = [
+    "main.c",
+    "guards.c",
+    "filter.c",
+    "coalesce.c",
+]
+
+_ISLAND_HDRS = [
+    "abi.h",
+    "coalesce.h",
+    "filter.h",
+    "guards.h",
+    "rom_symbols.h",
+]
+
+switch_bt_fw_payload(
+    name = "payload",
+    srcs = _ISLAND_SRCS,
+    hdrs = _ISLAND_HDRS,
+    header = "payload.h",
+    link_script = "island.ld",
+)
+
+filegroup(
+    name = "payload_elf",
+    srcs = [":payload"],
+    output_group = "elf",
+)
+
+filegroup(
+    name = "payload_binary",
+    srcs = [":payload"],
+    output_group = "binary",
+)
+
+py_test(
+    name = "fw_link_test",
+    srcs = ["fw_link_test.py"],
+    data = [
+        ":payload_binary",
+        ":payload_elf",
+    ],
+    deps = [":payload_header_lib"],
+)
+
+switch_bt_fw_test_image(
+    name = "fw_cpu",
+    srcs = _ISLAND_SRCS + [
+        "fw_test.c",
+        "fw_test_mocks.c",
+        "test_start.S",
+    ],
+    hdrs = _ISLAND_HDRS + ["fw_test.h"],
+    link_script = "fw_test.ld",
+)
+
+py_test(
+    name = "fw_cpu_test",
+    srcs = ["fw_cpu_test.py"],
+    data = [
+        ":fw_cpu",
+        "@qemu_arm//:qemu-system-arm",
+    ],
+    tags = ["no-sandbox"],
+    deps = [
+        ":payload_header_lib",
+        "@rules_python//python/runfiles",
+    ],
+)

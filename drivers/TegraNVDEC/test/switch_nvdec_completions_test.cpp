@@ -41,20 +41,27 @@ protected:
     {
         dcacheOps.clear();
         switch_test_lock_acquisitions = 0;
+        switch_test_active_locks = 0;
         switch_test_sent.clear();
         switch_test_released_ports.clear();
         switch_test_rights.clear();
         switch_test_on_release = nullptr;
+        switch_test_on_send = nullptr;
+        switch_test_on_sleep = nullptr;
         submit.entry_count = 2;
         submit.entries[0] = {NVC5B0_SET_IN_BUF_BASE_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, kHandle, 512};
         submit.entries[1] = {NVC5B0_SET_NVDEC_STATUS_OFFSET, TEGRA_NVDEC_ENTRY_RELOC, kHandle, kOffset};
+        ASSERT_TRUE(switch_nvdec_completions_start());
         completions = switch_nvdec_completions_create({switch_test_send, switch_test_refer});
         ASSERT_NE(completions, nullptr);
     }
 
     void TearDown() override
     {
+        switch_test_drain_worker();
         switch_nvdec_completions_release(completions);
+        switch_test_drain_worker();
+        switch_nvdec_completions_stop();
         EXPECT_EQ(backing.references, 1) << "every armed job gives its status buffer back";
         for (const auto &[port, rights] : switch_test_rights)
             EXPECT_EQ(rights, 0) << "port " << port << ": the connection's teardown leaves no right behind";
@@ -121,6 +128,9 @@ TEST_F(SwitchNVDECCompletionsTest, AJobsStatusReachesTheRegisteredPortWithItsFen
     EXPECT_EQ(backing.references, 2);
     status(0x2c, 0);
     completion.done(completion.context, 77, 0);
+    EXPECT_TRUE(switch_test_sent.empty()) << "IPC is offloaded off host1x's work loop";
+    EXPECT_EQ(backing.references, 2) << "backing release is offloaded off host1x's work loop";
+    switch_test_drain_worker();
     ASSERT_EQ(switch_test_sent.size(), 1u);
     EXPECT_EQ(switch_test_sent[0].port, kPort);
     EXPECT_EQ(switch_test_sent[0].result, kIOReturnSuccess);
@@ -133,6 +143,7 @@ TEST_F(SwitchNVDECCompletionsTest, AFailedJobCompletesWithAnError)
     ASSERT_EQ(listen(kPort), kIOReturnSuccess);
     const auto completion = arm();
     completion.done(completion.context, 78, -5);
+    switch_test_drain_worker();
     ASSERT_EQ(switch_test_sent.size(), 1u);
     EXPECT_EQ(switch_test_sent[0].result, kIOReturnIOError);
 }
@@ -147,6 +158,7 @@ TEST_F(SwitchNVDECCompletionsTest, AJobOutlivingItsConnectionSendsNothingAndFree
     completions = nullptr;
     EXPECT_EQ(switch_test_released_ports, std::vector<mach_port_t>{kPort});
     completion.done(completion.context, 79, 0);
+    switch_test_drain_worker();
     EXPECT_TRUE(switch_test_sent.empty());
 }
 
@@ -170,6 +182,7 @@ TEST_F(SwitchNVDECCompletionsTest, ARecordPerJobInFlightAndThenNoMore)
     EXPECT_EQ(refused.done, nullptr);
     for (const auto &completion : armed)
         completion.done(completion.context, 1, 0);
+    switch_test_drain_worker();
     EXPECT_EQ(switch_test_sent.size(), armed.size());
 }
 
@@ -182,6 +195,7 @@ TEST_F(SwitchNVDECCompletionsTest, ANewPortReplacesTheOldOne)
     EXPECT_EQ(switch_test_rights[kOtherPort], 1);
     const auto completion = arm();
     completion.done(completion.context, 80, 0);
+    switch_test_drain_worker();
     ASSERT_EQ(switch_test_sent.size(), 1u);
     EXPECT_EQ(switch_test_sent[0].port, kOtherPort);
 }
@@ -205,12 +219,15 @@ TEST_F(SwitchNVDECCompletionsTest, ThePortRegisteredAgainKeepsOneRight)
     EXPECT_EQ(switch_test_rights[kPort], 1);
     const auto completion = arm();
     completion.done(completion.context, 81, 0);
+    switch_test_drain_worker();
     ASSERT_EQ(switch_test_sent.size(), 1u);
     EXPECT_EQ(switch_test_sent[0].port, kPort);
     switch_nvdec_completions_close(completions);
     EXPECT_EQ(switch_test_rights[kPort], 0);
     switch_nvdec_completions_close(completions);
     EXPECT_EQ(switch_test_released_ports.size(), 3u) << "a second close releases nothing";
+    EXPECT_EQ(listen(kPort), kIOReturnNotOpen) << "closed completions refuse new port registrations";
+    EXPECT_EQ(switch_test_rights[kPort], 0);
 }
 
 // A refused registration takes nothing: the server releases the call's right, and the port kept stays.
@@ -224,6 +241,7 @@ TEST_F(SwitchNVDECCompletionsTest, ARefusedRegistrationLeavesItsRightToTheServer
     EXPECT_EQ(switch_test_rights[kPort], 1);
     const auto completion = arm();
     completion.done(completion.context, 82, -5);
+    switch_test_drain_worker();
     ASSERT_EQ(switch_test_sent.size(), 1u);
     EXPECT_EQ(switch_test_sent[0].port, kPort);
 }
@@ -236,12 +254,14 @@ TEST_F(SwitchNVDECCompletionsTest, ACancelledJobsCompletionDuringASwapGoesToTheP
     ASSERT_EQ(listen(kPort), kIOReturnSuccess);
     const auto before = arm(), during = arm();
     before.done(before.context, 83, -5);
+    switch_test_drain_worker();
     switch_test_on_release = [&](mach_port_t released) {
         EXPECT_EQ(released, kPort);
         during.done(during.context, 84, -5);
     };
     ASSERT_EQ(listen(kOtherPort), kIOReturnSuccess);
     switch_test_on_release = nullptr;
+    switch_test_drain_worker();
     ASSERT_EQ(switch_test_sent.size(), 2u);
     EXPECT_EQ(switch_test_sent[0].port, kPort);
     EXPECT_EQ(switch_test_sent[0].result, kIOReturnIOError);
@@ -261,6 +281,7 @@ TEST_F(SwitchNVDECCompletionsTest, ACancelledJobsCompletionDuringAReRegistration
     };
     ASSERT_EQ(listen(kPort), kIOReturnSuccess);
     switch_test_on_release = nullptr;
+    switch_test_drain_worker();
     ASSERT_EQ(switch_test_sent.size(), 1u);
     EXPECT_EQ(switch_test_sent[0].port, kPort);
     EXPECT_EQ(switch_test_rights[kPort], 1);
@@ -277,10 +298,11 @@ TEST_F(SwitchNVDECCompletionsTest, TeardownReleasesTheKeptRightBeforeTheLastComp
     completions = nullptr;
     EXPECT_EQ(switch_test_rights[kOtherPort], 0);
     completion.done(completion.context, 86, -5);
+    switch_test_drain_worker();
     EXPECT_TRUE(switch_test_sent.empty());
 }
 
-TEST_F(SwitchNVDECCompletionsTest, CompletionTakesSingleLockAndUsesPureInvalidateOnAlignedStatus)
+TEST_F(SwitchNVDECCompletionsTest, CompletionTakesWorkerLockOnlyOnLoopAndUsesPureInvalidateOnAlignedStatus)
 {
     switch_test_lock_acquisitions = 0;
     EXPECT_EQ(arm().done, nullptr);
@@ -294,8 +316,17 @@ TEST_F(SwitchNVDECCompletionsTest, CompletionTakesSingleLockAndUsesPureInvalidat
     switch_test_lock_acquisitions = 0;
     completion.done(completion.context, 90, 0);
     EXPECT_EQ(switch_test_lock_acquisitions, 1u);
+    EXPECT_TRUE(switch_test_sent.empty());
+    EXPECT_EQ(backing.references, 2);
     ASSERT_FALSE(dcacheOps.empty());
     for (const auto &op : dcacheOps)
         EXPECT_EQ(op, "ivac") << "status buffer must be invalidated with dc ivac, never dc civac";
+    switch_test_on_sleep = [] {
+        switch_test_drain_worker();
+    };
+    switch_nvdec_completions_drain();
+    switch_test_on_sleep = nullptr;
+    ASSERT_EQ(switch_test_sent.size(), 1u);
+    EXPECT_EQ(backing.references, 1);
 }
 }  // namespace

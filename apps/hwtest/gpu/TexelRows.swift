@@ -126,11 +126,7 @@ public enum TexelRows {
         bind: (MTLRenderCommandEncoder) -> Void
     ) async throws -> String {
         try await gpu.run(tolerateError: true) { commands in
-            let descriptor = MTLRenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = target
-            descriptor.colorAttachments[0].loadAction = load ? .load : .clear
-            descriptor.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: load ? .load : .clear))!
             var corners = GPU.quad(x0: x.0, y0: -1, x1: x.1, y1: 1, z: 0.5)
             encoder.setRenderPipelineState(state)
             encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

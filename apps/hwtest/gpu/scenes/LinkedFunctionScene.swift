@@ -32,15 +32,8 @@ struct LinkedFunctionScene: GPUScene {
             }
             let target = try gpu.texture(.rgba8Unorm, Self.size, Self.size)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-                encoder.setRenderPipelineState(pipeline)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
+                GPU.drawQuad(encoder, pipeline: pipeline)
                 encoder.endEncoding()
             }
             let got = try await gpu.read(target, bytesPerPixel: 4)

@@ -15,7 +15,7 @@ struct Extra {
     uint32_t offset, value, mask;
 };
 
-constexpr uint32_t kWincA = 0xa00, kWincB = 0xc00, kDcWinA = 0xb80, kDcWinB = 0xd80;
+constexpr uint32_t kWincA = 0xa00, kWincB = 0xc00, kWincC = 0xe00, kDcWinA = 0xb80, kDcWinB = 0xd80, kDcWinC = 0xf80;
 constexpr uint32_t kPaletteWords = 256, kCscWords = 8;
 constexpr uint32_t kCscYofWord = 0x111;  // WINC + 0x111 .. + 0x118: YOF, KYRGB, KUR, KVR, KUG, KVG, KUB, KVB
 constexpr unsigned kMaxExtras = 2 * kPaletteWords + 2 * kCscWords + 4;

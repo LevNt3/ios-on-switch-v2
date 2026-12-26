@@ -11,17 +11,19 @@ enum {
 };
 
 struct switch_a3_timer {
+    uint8_t lost, deferred, residual, fault;
+
     struct {
-        uint64_t requested_tsf, actual_tsf;
+        uint8_t armed;
         uint32_t session_generation, clock_generation;
         int32_t status;
-        uint8_t armed;
+        uint64_t requested_tsf, actual_tsf;
     } snapshot;
-    uint64_t observed_tsf;
+
     void *wlc, *queue, *timeout;
     switch_a3_timer_callback callback;
     void *context;
-    uint8_t lost, deferred, residual, fault;
+    uint64_t observed_tsf;
 };
 
 int switch_a3_timer_initialize_owned(struct switch_a3_timer *timer, void *wlc);

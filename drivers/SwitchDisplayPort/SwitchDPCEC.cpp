@@ -1,34 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "SwitchDisplayPortService.h"
-#include <kern/clock.h>
+
+namespace {
+constexpr uint32_t kCecReleaseTimeoutMs = 200;
+}  // namespace
 
 void SwitchDisplayPort::cecReset()
 {
-    cecTimer->cancelTimeout();
+    if (cecTimer)
+        cecTimer->cancelTimeout();
     cec = {};
     cecRestartPending = false;
-    if (cecReleasePending) {
-        cecReleasePending = false;
-        gate->commandWakeup(&cecReleasePending, false);
-    }
+    cecReleasePending = false;
 }
 
-void SwitchDisplayPort::cecRelease()
+void SwitchDisplayPort::beginCecRelease()
 {
+    if (stage == Stage::ReleasingCec)
+        return;
+    probePending = modePending = trainNextPending = irqPending = false;
     cecRestartPending = false;
     cecReleasePending = true;
     stepTimer->cancelTimeout();
-    scheduleAux();
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(200, kMillisecondScale, &deadline);
-    // Only the suspend or alt-mode caller sleeps; the event thread must finish AUX_DONE with the gate open.
-    while (cecReleasePending) {
-        if (gate->commandSleep(&cecReleasePending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
-            IOLog("SwitchDisplayPort: timed out waiting for dock CEC release\n");
-            cecReleasePending = false;
-            break;
-        }
+    if (auxPending && next != Next::Cec) {
+        auxDiscard = true;
+    } else if (auxRetrying && next != Next::Cec) {
+        auxTimer->cancelTimeout();
+        auxRetrying = false;
     }
+    stage = Stage::ReleasingCec;
+    wakeModeWaiters(true);
+    cecTimer->setTimeoutMS(kCecReleaseTimeoutMs);
+    scheduleAux();
+}
+
+void SwitchDisplayPort::finishCecRelease(bool timedOut)
+{
+    if (timedOut)
+        IOLog("SwitchDisplayPort: timed out waiting for dock CEC release\n");
+    cecReset();
+    beginPowerOff();
 }
 
 void SwitchDisplayPort::cecEdid()
@@ -46,6 +57,8 @@ void SwitchDisplayPort::cecComplete(bool ok)
     if (!ok && cec.phase == SWITCH_DP_CEC_STOP)
         IOLog("SwitchDisplayPort: dock CEC disable was not acknowledged\n");
     switch_dp_cec_complete(&cec, request.data, ok);
+    if (stage == Stage::ReleasingCec)
+        return;
     if (cec.phase == SWITCH_DP_CEC_WAIT && cec.wait_pending) {
         const uint32_t wire = cec.length * 24u;
         cecTimer->setTimeoutMS((wire > 50u ? wire : 50u) + 1010u);
@@ -58,6 +71,10 @@ void SwitchDisplayPort::cecComplete(bool ok)
 void SwitchDisplayPort::cecTimerFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchDisplayPort *>(owner);
+    if (self->stage == Stage::ReleasingCec) {
+        self->finishCecRelease(true);
+        return;
+    }
     if (self->cec.phase != SWITCH_DP_CEC_WAIT && self->cec.phase != SWITCH_DP_CEC_STATUS)
         return;
     self->cec.phase = SWITCH_DP_CEC_STATUS;
@@ -65,25 +82,48 @@ void SwitchDisplayPort::cecTimerFired(OSObject *owner, IOTimerEventSource *)
     self->scheduleAux();
 }
 
+bool SwitchDisplayPort::serviceCecRelease()
+{
+    if (stage == Stage::ReleasingCec) {
+        if (cec.phase != SWITCH_DP_CEC_STOP)
+            switch_dp_cec_release(&cec);
+        if (cec.phase == SWITCH_DP_CEC_OFF) {
+            finishCecRelease(false);
+            return true;
+        }
+        switch_dp_aux_request transaction = {};
+        uint32_t wait = 0;
+        if (switch_dp_cec_next(&cec, &transaction, &wait))
+            auxStart(transaction, Next::Cec);
+        else
+            finishCecRelease(false);
+        return true;
+    }
+    if (!cecReleasePending)
+        return false;
+    if (cec.phase != SWITCH_DP_CEC_STOP)
+        switch_dp_cec_release(&cec);
+    if (cec.phase == SWITCH_DP_CEC_OFF || stage == Stage::Off) {
+        cecReleasePending = false;
+        return false;
+    }
+    switch_dp_aux_request transaction = {};
+    uint32_t wait = 0;
+    if (switch_dp_cec_next(&cec, &transaction, &wait)) {
+        auxStart(transaction, Next::Cec);
+        return true;
+    }
+    cecReleasePending = false;
+    return false;
+}
+
 void SwitchDisplayPort::scheduleAux()
 {
     if (auxPending || auxRetrying)
         return;
-    if (cecReleasePending) {
-        if (cec.phase != SWITCH_DP_CEC_STOP)
-            switch_dp_cec_release(&cec);
-        if (cec.phase == SWITCH_DP_CEC_OFF || stage == Stage::Off) {
-            cecReleasePending = false;
-            gate->commandWakeup(&cecReleasePending, false);
-        } else {
-            switch_dp_aux_request transaction = {};
-            uint32_t wait = 0;
-            if (switch_dp_cec_next(&cec, &transaction, &wait))
-                auxStart(transaction, Next::Cec);
-            return;
-        }
-    }
-    if (sleeping || stage == Stage::Off)
+    if (serviceCecRelease())
+        return;
+    if (sleeping || stopping || stage == Stage::Off || stage == Stage::PoweringAux || stage == Stage::TearingDown)
         return;
     if (cecRestartPending) {
         cecRestartPending = false;
@@ -95,11 +135,17 @@ void SwitchDisplayPort::scheduleAux()
         auxNative(SWITCH_DP_AUX_NATIVE_READ, SWITCH_DPCD_REV, nullptr, sizeof(caps), Next::Caps);
         return;
     }
-    if (stage == Stage::Probing || stage == Stage::Training)
+    if (stage == Stage::Probing || stage == Stage::StartingLink || stage == Stage::Training ||
+        stage == Stage::Attaching)
         return;
+    if (trainNextPending) {
+        trainNextPending = false;
+        chooseAndTrain(true);
+        return;
+    }
     if (modePending) {
         modePending = false;
-        chooseAndTrain();
+        chooseAndTrain(false);
         return;
     }
     if (irqPending) {

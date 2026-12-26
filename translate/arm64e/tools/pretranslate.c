@@ -5,7 +5,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,26 +130,37 @@ static void report_slice(FILE *f, const struct a64x_slice *s, const struct a64x_
     if (r->status == A64X_PT_TRANSLATED)
         hex(f, r->cdhash_out);
     fprintf(f,
-            "\", \"sites\": %" PRIu64 ", \"shared_sites\": %" PRIu64 ", \"shared_copies\": %" PRIu64
-            ", \"stub_words\": %" PRIu64 ", \"spill_sites\": %" PRIu64 ", \"dead_checks\": %" PRIu64
-            ", \"hole_words\": %" PRIu64 ", \"tail_words\": %" PRIu64 ", \"island_words\": %" PRIu64
-            ", \"changed\": %" PRIu64 ", \"verified_sites\": %ld, \"fips_mac\": %s",
-            r->sites, r->shared_sites, r->shared_copies, r->stub_words, r->spill_sites, r->dead_checks, r->hole_words,
-            r->tail_words, r->island_words, r->changed, verified, r->fips_mac ? "true" : "false");
+            "\", \"sites\": %" PRIu64 ", \"inline_sites\": %" PRIu64 ", \"shared_sites\": %" PRIu64
+            ", \"shared_copies\": %" PRIu64 ", \"stub_words\": %" PRIu64 ", \"spill_sites\": %" PRIu64
+            ", \"dead_checks\": %" PRIu64 ", \"hole_words\": %" PRIu64 ", \"tail_words\": %" PRIu64
+            ", \"island_words\": %" PRIu64 ", \"changed\": %" PRIu64 ", \"opt_fns\": %" PRIu64
+            ", \"opt_inplace_fns\": %" PRIu64 ", \"opt_clone_fns\": %" PRIu64 ", \"opt_clone_words\": %" PRIu64
+            ", \"opt_inlined_sites\": %" PRIu64 ", \"opt_fp16_loops\": %" PRIu64 ", \"opt_pac_deleted\": %" PRIu64
+            ", \"opt_checks_deleted\": %" PRIu64 ", \"opt_callers_redirected\": %" PRIu64
+            ", \"verified_sites\": %ld, \"fips_mac\": %s",
+            r->sites, r->inline_sites, r->shared_sites, r->shared_copies, r->stub_words, r->spill_sites, r->dead_checks,
+            r->hole_words, r->tail_words, r->island_words, r->changed, r->opt_fns, r->opt_inplace_fns, r->opt_clone_fns,
+            r->opt_clone_words, r->opt_inlined_sites, r->opt_fp16_loops, r->opt_pac_deleted, r->opt_checks_deleted,
+            r->opt_callers_redirected, verified, r->fips_mac ? "true" : "false");
     counts(f, "rewrite1", r->stats.rewrite1);
     counts(f, "stubs", r->stats.stubs);
     counts(f, "left", r->stats.left);
     fprintf(f, "}");
 }
 
-/* `arm64e pretranslate [-r REPORT] [-e FILEOFF:STOCK:AT:PATCHED]... IN OUT`: every arm64 slice translated in place, verified, re-signed */
+/* `arm64e pretranslate [-N|--no-opt] [-r REPORT] [-e FILEOFF:STOCK:AT:PATCHED]... IN OUT`: every arm64 slice translated in place, verified, re-signed */
 int a64x_cmd_pretranslate(int argc, char **argv)
 {
     const char *report = NULL;
     struct a64x_pt_edit edits[MAX_EDITS];
     size_t nedits = 0;
+    bool optimize = true;
+    static const struct option long_opts[] = {
+        {"no-opt", no_argument, NULL, 'N'},
+        {NULL, 0, NULL, 0},
+    };
     int ch;
-    while ((ch = getopt(argc, argv, "r:e:")) != -1) {
+    while ((ch = getopt_long(argc, argv, "r:e:N", long_opts, NULL)) != -1) {
         if (ch == 'r') {
             report = optarg;
         } else if (ch == 'e') {
@@ -157,13 +170,16 @@ int a64x_cmd_pretranslate(int argc, char **argv)
                 return 2;
             }
             nedits++;
+        } else if (ch == 'N') {
+            optimize = false;
         } else {
             free_edits(edits, nedits);
             return 2;
         }
     }
     if (argc - optind != 2) {
-        fprintf(stderr, "usage: arm64e pretranslate [-r REPORT.json] [-e FILEOFF:STOCK:AT:PATCHED]... IN OUT\n");
+        fprintf(stderr,
+                "usage: arm64e pretranslate [-N|--no-opt] [-r REPORT.json] [-e FILEOFF:STOCK:AT:PATCHED]... IN OUT\n");
         free_edits(edits, nedits);
         return 2;
     }
@@ -205,6 +221,11 @@ int a64x_cmd_pretranslate(int argc, char **argv)
     int rc = 0, translated = 0;
     if (rf)
         fprintf(rf, "{\"slices\": [");
+    const struct a64x_pt_opts opts = {
+        .optimize = optimize,
+        .require_adhoc_cs = true,
+        .clone_budget_bytes = 0,
+    };
     for (int i = 0; i < n && !rc; i++) {
         char err[256];
         struct a64x_macho m;
@@ -212,7 +233,7 @@ int a64x_cmd_pretranslate(int argc, char **argv)
         struct a64x_pt_check v;
         long verified = 0;
         if (a64x_macho_parse(file + slices[i].offset, slices[i].size, &m, err, sizeof(err)) ||
-            a64x_pretranslate_edits(&m, out + slices[i].offset, edits, nedits, &r, err, sizeof(err))) {
+            a64x_pretranslate_edits_opts(&m, out + slices[i].offset, edits, nedits, &opts, &r, err, sizeof(err))) {
             fprintf(stderr, "%s: slice %d: %s\n", in, i, err);
             rc = 1;
             break;

@@ -16,20 +16,36 @@ namespace gm20b {
 inline void prereadPackBytes(const Pack &pack, uint64_t offset, uint64_t bytes, uint64_t page)
 {
     const uint64_t size = pack.size();
-    if (!bytes || offset >= size)
+    if (!bytes || !page || offset >= size)
         return;
     const uint64_t end = std::min(size, offset + bytes);
-    const volatile uint8_t *base = reinterpret_cast<const uint8_t *>(pack.header());
-    for (uint64_t at = offset / page * page; at < end; at += page)
-        static_cast<void>(base[std::max(at, offset)]);
+    uint64_t cur = offset;
+    while (cur < end) {
+        const Pack::Mapping *m = pack.mappingAtOffset(cur);
+        if (!m) {
+            cur = cur / page * page + page;
+            continue;
+        }
+        const uint64_t segEnd = std::min(end, m->fileOffset + m->bytes);
+        const volatile uint8_t *base = m->base;
+        for (uint64_t at = cur / page * page; at < segEnd; at += page)
+            static_cast<void>(base[std::max(at, cur) - m->fileOffset]);
+        cur = segEnd;
+    }
 }
 
 inline void prereadPackPointer(const Pack &pack, const void *at, uint64_t bytes, uint64_t page)
 {
-    if (!at)
+    if (!at || !bytes || !page)
         return;
-    const auto *base = reinterpret_cast<const uint8_t *>(pack.header());
-    prereadPackBytes(pack, uint64_t(static_cast<const uint8_t *>(at) - base), bytes, page);
+    const Pack::Mapping *m = pack.mappingContaining(at);
+    if (!m)
+        return;
+    const uint64_t rel = uint64_t(static_cast<const uint8_t *>(at) - m->base);
+    const uint64_t end = std::min(m->bytes, rel + bytes);
+    const volatile uint8_t *base = m->base;
+    for (uint64_t off = rel / page * page; off < end; off += page)
+        static_cast<void>(base[std::max(off, rel)]);
 }
 
 // Program `index`'s record, its far table of uniform buffers and the grains of its code (with the instruction
@@ -85,6 +101,13 @@ inline void prereadPackRecord(const Pack &pack, const PackPipeline &pp, uint64_t
     prereadPackRecordAlone(pack, pp, page);
     if (pp.strideTwin && pp.strideTwin <= pack.header()->pipelines)
         prereadPackRecordAlone(pack, pack.section<PackPipeline>(PackPipelines)[pp.strideTwin - 1], page);
+}
+
+inline void prereadPackKernel(const Pack &pack, const PackKernel &k, uint64_t page)
+{
+    prereadPackPointer(pack, &k, sizeof k, page);
+    prereadPackProgram(pack, k.program, page);
+    prereadPackPointer(pack, pack.spills(k), uint64_t(k.spillWords) * 4, page);
 }
 
 }  // namespace gm20b

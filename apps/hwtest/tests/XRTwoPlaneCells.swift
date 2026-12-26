@@ -5,13 +5,12 @@ import HWTestGPU
 import Metal
 
 /// gpu.gm20b.xr_two_plane's cells beyond the planes' own bytes, each against the CPU model (XRTwoPlaneModel): blended
-/// draws of the app's own state (made on the device, blended by the ROP in the stand-in, no interlock), Core Animation's
-/// source-over of its framebuffer fetch in the pack record's storage form and in its barrier form (probe_forms.h fetch=barrier), each within one code, a surface
-/// whose alpha rows miss a pitch target's 128 bytes, and samples through the texture's header pair
-/// (nvk_switch_xr_planes.h): nearest exact, linear within a half step of Metal's filter, and gathers of alpha and red.
+/// draws of the app's own state and Core Animation's untextured source-over fill (Pb3a8BsovXmw_A3Xhfx, blended by the
+/// ROP in the RGBA16Float stand-in, no interlock), each within one code, a surface whose alpha rows miss a pitch
+/// target's 128 bytes, and samples through the texture's header pair (nvk_switch_xr_planes.h): nearest exact, linear
+/// within a half step of Metal's filter, and gathers of alpha and red.
 final class XRTwoPlaneCells {
     let gpu: GPU
-    private var cachedFetchPipeline: MTLRenderPipelineState?
 
     init(gpu: GPU) { self.gpu = gpu }
 
@@ -69,8 +68,7 @@ final class XRTwoPlaneCells {
     }
 
     /// Core Animation's untextured source-over fill into 'b3a8' beside its memoryless colours 1 and 2, as this OS's
-    /// QuartzCore makes it (CACorpus): the pack's record fetches the 550 colour's stand-in and blends over it in the
-    /// program (its storage form, and its barrier twin)
+    /// QuartzCore makes it (CACorpus): its pack record blends in the 550 colour's RGBA16Float stand-in via the ROP.
     static let fetchLabel = "Pb3a8BsovXmw_A3Xhfx"
 
     static let fetches: [(x0: Float, y0: Float, x1: Float, y1: Float, color: SIMD4<Float16>)] = [
@@ -79,29 +77,21 @@ final class XRTwoPlaneCells {
         (0.1, -1, 0.5, 1, SIMD4(0, 0, 0, 0)),
     ]
 
-    /// The planes after the blended fills against the model (texels beyond one code, and exactly one off); `barrier`:
-    /// the pack record's barrier form. The device's interlocked draws and its barrier form's fetch draws (drawn whole or
-    /// a triangle run at a time).
-    func fetchWrong(barrier: Bool) async throws -> (wrong: Int, offByOne: Int, interlocked: Int, fetched: Int) {
+    /// The planes after Core Animation's blended fills against the model (texels beyond one code, and exactly one off),
+    /// and the device's interlocked and sequential fetch draw counts (both zero on the ROP stand-in path).
+    func caFillWrong() async throws -> (wrong: Int, offByOne: Int, interlocked: Int, fetched: Int) {
         let (width, height) = (XRTwoPlaneTest.width, XRTwoPlaneTest.height)
         guard let line = CACorpus.state(Self.fetchLabel) else {
             throw TestFailure("CACorpus has no \(Self.fetchLabel)")
         }
-        let pipeline: MTLRenderPipelineState
-        if let cached = cachedFetchPipeline {
-            pipeline = cached
-        } else {
-            let library = try gpu.device.makeLibrary(URL: CAState.library)
-            pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
-            cachedFetchPipeline = pipeline
-        }
+        let library = try gpu.device.makeLibrary(URL: CAState.library)
+        let pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
         let (buffer, texture) = try XRTwoPlaneTest.surfaceTexture(gpu)
         let scratch = try [1, 2].map {
             try gpu.texture(CACorpus.colorFormat(line, $0), width, height, usage: [.renderTarget], storage: .memoryless)
         }
         let before = GM20BFacade.counters(of: gpu.device)
         try await gpu.run { commands in
-            if barrier { try Self.forms(commands, "fetch=barrier") }
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = texture
             pass.colorAttachments[0].loadAction = .clear
@@ -154,14 +144,10 @@ final class XRTwoPlaneCells {
         let r = (6, 4, 50, 33), color = SIMD4<Float>(1.125, -0.25, 0.375, 0.625)
         XRTwoPlaneTest.paint(&want, r, XRTwoPlaneTest.texel(color), width: width)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(
-                red: Double(c.x), green: Double(c.y), blue: Double(c.z), alpha: Double(c.w)
-            )
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                clear: MTLClearColor(red: Double(c.x), green: Double(c.y), blue: Double(c.z), alpha: Double(c.w))
+            ))!
             encoder.setRenderPipelineState(draw)
             GPU.draw(encoder, corners: GPU.pixelQuad(r.0, r.1, r.2, r.3, width: width, height: height), color: color)
             encoder.endEncoding()
@@ -175,11 +161,7 @@ final class XRTwoPlaneCells {
         let (width, height) = (XRTwoPlaneTest.width, XRTwoPlaneTest.height)
         let du = shift / Float(width), dv = shift / Float(height)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             encoder.setRenderPipelineState(pipeline)
             var corners = GPU.fullScreen
             var uvs: [SIMD2<Float>] = [SIMD2(du, 1 + dv), SIMD2(1 + du, 1 + dv), SIMD2(du, dv), SIMD2(1 + du, dv)]
@@ -212,11 +194,7 @@ final class XRTwoPlaneCells {
         }
         let target = try gpu.texture(.rgba16Float, XRTwoPlaneTest.width, XRTwoPlaneTest.height)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             var corners = GPU.fullScreen
             var uvs: [SIMD2<Float>] = [SIMD2(0, 1), SIMD2(1, 1), SIMD2(0, 0), SIMD2(1, 0)]
             encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
@@ -287,16 +265,5 @@ final class XRTwoPlaneCells {
             }
         }
         return (wrong, paired)
-    }
-
-    /// probe_forms.h: the raw command buffer's barrier forms (debug builds' TegraGM20BMetalProbe.mm)
-    static func forms(_ commands: MTLCommandBuffer, _ forms: String) throws {
-        let selector = NSSelectorFromString("switchMetalProbeForms:")
-        guard let object = commands as? NSObject, object.responds(to: selector) else {
-            throw TestFailure("the facade has no switchMetalProbeForms: (a release plug-in)")
-        }
-        if let refusal = object.perform(selector, with: forms)?.takeUnretainedValue() as? String {
-            throw TestFailure(refusal)
-        }
     }
 }

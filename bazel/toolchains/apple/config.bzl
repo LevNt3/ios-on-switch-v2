@@ -13,21 +13,23 @@ linker's debug map timestamp-free). Links are the rules' own (they call the dyna
 arguments: third_party/mesa/bazel/link.bzl).
 """
 
+load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
 load("@rules_cc//cc:action_names.bzl", "ACTION_NAMES")
 load(
     "@rules_cc//cc:cc_toolchain_config_lib.bzl",
     "action_config",
-    "env_entry",
-    "env_set",
     "feature",
+    "feature_set",
     "flag_group",
     "flag_set",
     "tool",
-    "variable_with_value",
 )
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/toolchains:cc_toolchain_config_info.bzl", "CcToolchainConfigInfo")
 load("@xcode//:defs.bzl", "DEVELOPER_DIR", "IPHONEOS_SDK", "MACOSX_SDK", "XCODE_TOOLCHAIN")
+load("//bazel:profile.bzl", "PROFILE_ATTR", "switch_debug_define")
+load("//bazel/toolchains:common.bzl", "apple_env_set", "compile_io_and_archiver_features", "user_compile_flags_feature")
+load("//kernel/rules:layout.bzl", "compat_prefix_maps")
 
 # The triples: iOS 17 (iPadOS 17.7.11) and, for host twins of iOS code, this Xcode's macOS SDK's default deployment
 # target (what Xcode's clang picks with no -target, as meson's native builds ran it).
@@ -46,20 +48,25 @@ _ARCHIVE = [ACTION_NAMES.cpp_link_static_library]
 
 def _impl(ctx):
     platform = PLATFORMS[ctx.attr.platform]
-    env = env_set(
-        actions = _COMPILE + _LINK + _ARCHIVE,
-        env_entries = [
-            env_entry("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
-            env_entry("DEVELOPER_DIR", DEVELOPER_DIR),
-            env_entry("LC_ALL", "C"),
-            env_entry("LANG", "C"),
-            env_entry("TZ", "UTC"),
-            env_entry("ZERO_AR_DATE", "1"),
-        ],
-    )
+    is_release = ctx.attr._profile[BuildSettingInfo].value == "release"
+    path_root = ctx.attr._path_root[BuildSettingInfo].value
+    compat_macro, compat_debug = compat_prefix_maps(ctx.bin_dir.path)
+    ios_binary_flags = [
+        "-fno-math-errno",
+        "-fno-trapping-math",
+        switch_debug_define(ctx),
+        "-flto" if is_release else "-flto=thin",
+    ] + (["-DNDEBUG"] if is_release else []) + [
+        "-fdebug-compilation-dir=" + path_root,
+        "-fmacro-prefix-map=bazel-out/={}/bazel-out/".format(path_root),
+        "-fdebug-prefix-map=bazel-out/={}/bazel-out/".format(path_root),
+        "-fmacro-prefix-map=external/={}/external/".format(path_root),
+        "-fdebug-prefix-map=external/={}/external/".format(path_root),
+    ] + compat_macro + compat_debug
+
     features = [
         feature(name = "no_legacy_features", enabled = True),
-        feature(name = "apple_env", enabled = True, env_sets = [env]),
+        feature(name = "apple_env", enabled = True, env_sets = [apple_env_set(_COMPILE + _LINK + _ARCHIVE)]),
         feature(
             name = "apple_target",
             enabled = True,
@@ -68,62 +75,45 @@ def _impl(ctx):
                 flag_groups = [flag_group(flags = ["-target", platform.triple] + platform.cpu + ["-isysroot", platform.sdk])],
             )],
         ),
+        # Opt-in for ios_binary and its cc_library deps (off by default so Mesa's flags stay exact).
         feature(
-            name = "user_compile_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["%{user_compile_flags}"],
-                iterate_over = "user_compile_flags",
-                expand_if_available = "user_compile_flags",
-            )])],
+            name = "ios_binary_cc",
+            enabled = False,
+            flag_sets = [flag_set(
+                actions = _COMPILE,
+                flag_groups = [
+                    flag_group(flags = ios_binary_flags),
+                    flag_group(
+                        flags = ["-D%{preprocessor_defines}"],
+                        iterate_over = "preprocessor_defines",
+                        expand_if_available = "preprocessor_defines",
+                    ),
+                    flag_group(
+                        flags = ["-iquote", "%{quote_include_paths}"],
+                        iterate_over = "quote_include_paths",
+                        expand_if_available = "quote_include_paths",
+                    ),
+                    flag_group(
+                        flags = ["-I%{include_paths}"],
+                        iterate_over = "include_paths",
+                        expand_if_available = "include_paths",
+                    ),
+                    flag_group(
+                        flags = ["-isystem", "%{system_include_paths}"],
+                        iterate_over = "system_include_paths",
+                        expand_if_available = "system_include_paths",
+                    ),
+                ],
+            )],
         ),
         feature(
-            name = "dependency_file",
+            name = "ios_binary_default_opt",
             enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-MD", "-MF", "%{dependency_file}"],
-                expand_if_available = "dependency_file",
-            )])],
+            requires = [feature_set(features = ["ios_binary_cc"])],
+            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(flags = ["-O3"])])],
         ),
-        feature(
-            name = "compiler_input_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-c", "%{source_file}"],
-                expand_if_available = "source_file",
-            )])],
-        ),
-        feature(
-            name = "compiler_output_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-o", "%{output_file}"],
-                expand_if_available = "output_file",
-            )])],
-        ),
-        feature(
-            name = "archiver_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _ARCHIVE, flag_groups = [
-                flag_group(flags = ["rcs", "%{output_execpath}"], expand_if_available = "output_execpath"),
-                flag_group(
-                    iterate_over = "libraries_to_link",
-                    expand_if_available = "libraries_to_link",
-                    flag_groups = [
-                        flag_group(
-                            flags = ["%{libraries_to_link.name}"],
-                            expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file"),
-                        ),
-                        flag_group(
-                            flags = ["%{libraries_to_link.object_files}"],
-                            iterate_over = "libraries_to_link.object_files",
-                            expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file_group"),
-                        ),
-                    ],
-                ),
-            ])],
-        ),
-    ]
+        user_compile_flags_feature(_COMPILE),
+    ] + compile_io_and_archiver_features(_COMPILE)
 
     if ctx.attr.link_flags:
         features.append(feature(
@@ -163,9 +153,10 @@ def _impl(ctx):
 apple_cc_toolchain_config = rule(
     implementation = _impl,
     doc = "A user-space CcToolchainConfigInfo on Xcode's Apple clang: the target and SDK, no other flags of its own.",
-    attrs = {
+    attrs = PROFILE_ATTR | {
         "platform": attr.string(mandatory = True, values = PLATFORMS.keys()),
         "link_flags": attr.string_list(doc = "added to every link: the platform's own (//translate/arm64e:target.bzl)"),
+        "_path_root": attr.label(default = "//kernel/rules:path_root"),
     },
     provides = [CcToolchainConfigInfo],
 )

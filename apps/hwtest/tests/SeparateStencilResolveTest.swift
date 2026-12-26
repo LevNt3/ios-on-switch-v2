@@ -39,9 +39,7 @@ struct SeparateStencilResolveTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard gpu.device.supportsFamily(.apple5) else { return .skip("the device resolves no stencil (Apple5)") }
         let before = GM20BFacade.counters(of: gpu.device)
         var metrics = Metrics()
@@ -62,12 +60,7 @@ struct SeparateStencilResolveTest: HWTest {
                 }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(gpu, before: before, metrics: metrics, checks: checks)
     }
 
     /// The sample `filter` picks over `half` (0 left, 1 right)
@@ -113,14 +106,7 @@ struct SeparateStencilResolveTest: HWTest {
         guard let write = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
         let values = try gpu.buffer([SIMD4<Float>](repeating: SIMD4(1, 0, 0, 1), count: n * n))
         try await gpu.run { commands in
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = colour
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].storeAction = .dontCare
-            p.depthAttachment.texture = depth
-            p.depthAttachment.loadAction = .clear
-            p.depthAttachment.clearDepth = 1
-            p.depthAttachment.storeAction = .multisampleResolve
+            let p = GPU.pass(colour, store: .dontCare, depth: depth, depthStore: .multisampleResolve, clearDepth: 1)
             p.depthAttachment.resolveTexture = depthOut
             p.depthAttachment.depthResolveFilter = depthFilter
             p.stencilAttachment.texture = stencil
@@ -137,11 +123,10 @@ struct SeparateStencilResolveTest: HWTest {
                 e.setFragmentBytes(&at, length: 8, index: 1)
                 e.setStencilReferenceValue(UInt32(sample + 1))
                 for half in 0 ..< 2 {
-                    var corners = GPU.pixelQuad(
+                    let corners = GPU.pixelQuad(
                         half * n / 2, 0, (half + 1) * n / 2, n, width: n, height: n, z: depths[half][sample]
                     )
-                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(e, corners: corners)
                 }
             }
             e.endEncoding()

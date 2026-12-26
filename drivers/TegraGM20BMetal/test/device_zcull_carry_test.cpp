@@ -3,6 +3,7 @@
 // gm20b::Device over the kernel model with the X1's zcull layout: the storing job's STORE_ZCULL is a store only where a
 // pass loads the region, the next job loads it from the same slot, and a job submitted in between leaves it nothing.
 #include "device_forms.h"
+#include "../nvn_probes.h"
 #include "TegraGM20BZcullABI.h"
 
 namespace {
@@ -286,6 +287,129 @@ TEST_F(DeviceZcullCarry, APassThatRecordsNoRegionGivesItsSlotBack)
     const auto ms = submitted(first);
     EXPECT_EQ(values(ms, kLoadZcullMethod).size(), 1u) << "the sixth depth found a slot";
     EXPECT_EQ(values(ms, kStoreZcullMethod).size(), 1u);
+}
+
+TEST_F(DeviceZcullCarry, PersistentZcullSurvivesUnrelatedCbAndInvalidatesOnWriteOrDestroy)
+{
+    gm20b::Texture otherColour;
+    ASSERT_TRUE(dev.createTexture(32, 32, kRGBA8, otherColour, false, true));
+    // Frame 1: first load miss registers zeta as wanted for cross-CB persistence
+    ASSERT_FALSE(job({true}).empty());
+    ASSERT_FALSE(job({false}).empty());
+
+    // Frame 2: clear+store persists zeta across an unrelated color-only CB, then a third CB loads it
+    const auto stored = job({true});
+    ASSERT_FALSE(stored.empty());
+    EXPECT_EQ(values(stored, kStoreZcullMethod).size(), 1u);
+    const uint64_t storage = addressOf(stored, kStorageA);
+    ASSERT_NE(storage, 0u);
+
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        gm20b::PassDesc colorOnly;
+        colorOnly.color[0] = kept(otherColour, gm20b::ColorAttachment::Clear);
+        colorOnly.count = 1;
+        cb->render(colorOnly)->end();
+        uint32_t seqno = 0;
+        ASSERT_TRUE(cb->commit(seqno));
+    }
+
+    const auto loaded = job({false});
+    ASSERT_FALSE(loaded.empty());
+    EXPECT_EQ(values(loaded, kLoadZcullMethod).size(), 1u);
+    EXPECT_EQ(addressOf(loaded, kStorageA), storage);
+
+    // Destroying the depth texture retires its persistent zcull slot on the next begin()
+    gm20b::Texture transient;
+    ASSERT_TRUE(dev.createOwnedZeta(32, 32, kDepth32Float, 1, true, transient));
+    auto depthJob = [&](bool clears) {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        const size_t first = kernel_model::model.jobs.size();
+        gm20b::PassDesc p;
+        p.color[0] = kept(colour, gm20b::ColorAttachment::Load);
+        p.count = 1;
+        p.depthStencil = {&transient, clears, false, 1.0f, 0};
+        cb->render(p)->end();
+        uint32_t seqno = 0;
+        EXPECT_TRUE(cb->commit(seqno));
+        return submitted(first);
+    };
+    ASSERT_FALSE(depthJob(true).empty());
+    ASSERT_FALSE(depthJob(false).empty());
+    const auto persisted = depthJob(true);
+    EXPECT_EQ(values(persisted, kStoreZcullMethod).size(), 1u);
+    dev.destroyTexture(transient);
+    gm20b::CommandBuffer *afterFree = dev.begin();
+    ASSERT_NE(afterFree, nullptr);
+    afterFree->abandon();
+    dev.destroyTexture(otherColour);
+}
+
+#if SWITCH_METAL_DIAGNOSTICS
+TEST_F(DeviceZcullCarry, FragmentDepthProbeCountsKeptRuleAndSkipsBoundsOpen)
+{
+    gm20b::Pipeline *pl = state(0x2c01, "zdepth");
+    ASSERT_NE(pl, nullptr);
+    pl->fragmentDepth = true;
+    gm20b::DepthStencilDesc ds;
+    ds.depthCompare = 1;  // Less
+    ds.depthWrite = true;
+    const gm20b::DepthStencilState dsState(ds);
+    gm20b::PassDesc p = depthPass(true);
+    p.depthStencil.depthEnabled = true;
+
+    const auto drawWith = [&](uint32_t probeBits) {
+        dev.probeZcullKeep.store(probeBits, std::memory_order_relaxed);
+        return pass(p, [&](gm20b::RenderEncoder &e, const char **why) {
+            e.setPipeline(pl);
+            e.setDepthStencil(&dsState);
+            return e.draw(kTriangleStrip, 0, 4, 1, 0, why);
+        });
+    };
+
+    const uint64_t boundsBefore = dev.stats.nvnBoundsOpened.load();
+    const uint64_t keptBefore = dev.stats.zcullRulesKept.load();
+    ASSERT_FALSE(drawWith(0).empty());
+    EXPECT_EQ(dev.stats.nvnBoundsOpened.load() - boundsBefore, 1u);
+    EXPECT_EQ(dev.stats.zcullRulesKept.load() - keptBefore, 0u);
+
+    const uint64_t boundsProbe = dev.stats.nvnBoundsOpened.load();
+    const uint64_t keptProbe = dev.stats.zcullRulesKept.load();
+    const uint64_t invalProbe = dev.stats.zcullInvalidations.load();
+    ASSERT_FALSE(drawWith(gm20b::kZcullKeepFragmentDepth).empty());
+    EXPECT_EQ(dev.stats.nvnBoundsOpened.load() - boundsProbe, 0u);
+    EXPECT_EQ(dev.stats.zcullRulesKept.load() - keptProbe, 1u);
+    EXPECT_EQ(dev.stats.zcullInvalidations.load() - invalProbe, 0u);
+    dev.probeZcullKeep.store(0, std::memory_order_relaxed);
+}
+#endif
+
+TEST_F(DeviceZcullCarry, StoredFpZFormatIsPreservedOnLoadAndCarry)
+{
+    constexpr uint32_t kDirFormat = 0x0dbc;
+    // Same-CB clear (1.0 -> FP) -> store -> load must emit matching zFormat (kZcullFormatFp) on LOAD_ZCULL.
+    const auto sameCb = job({true, false});
+    ASSERT_FALSE(sameCb.empty());
+    const auto sameFormats = values(sameCb, kDirFormat);
+    ASSERT_EQ(sameFormats.size(), 2u);
+    EXPECT_EQ(sameFormats[0] >> 16, gm20b::kZcullFormatFp);
+    EXPECT_EQ(sameFormats[1] >> 16, gm20b::kZcullFormatFp);
+
+    // Carried across jobs (carryZcull -> resumeZcull) must also preserve kZcullFormatFp.
+    const auto stored = job({true}, nullptr, &commandBuffer, 1);
+    ASSERT_FALSE(stored.empty());
+    const auto storedFormats = values(stored, kDirFormat);
+    ASSERT_EQ(storedFormats.size(), 1u);
+    EXPECT_EQ(storedFormats[0] >> 16, gm20b::kZcullFormatFp);
+
+    const auto carried = job({false}, &commandBuffer);
+    ASSERT_FALSE(carried.empty());
+    EXPECT_EQ(values(carried, kLoadZcullMethod).size(), 1u);
+    const auto carriedFormats = values(carried, kDirFormat);
+    ASSERT_EQ(carriedFormats.size(), 1u);
+    EXPECT_EQ(carriedFormats[0] >> 16, gm20b::kZcullFormatFp);
 }
 
 }  // namespace

@@ -72,6 +72,7 @@ IOFilterInterruptEventSource *gSource;  // published by the attach thread once i
 switch_mc::Error gTaken;                // the filter's
 switch_mc::Runs gRuns;                  // the work loop's
 
+bool gStarted;
 IOSimpleLock *gLatestLock;
 switch_mc::Error gLatest;
 uint32_t gCount;
@@ -148,10 +149,11 @@ void occurred(OSObject *, IOInterruptEventSource *, int)
     }
 #endif
     const switch_mc::Error error = gTaken;
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gLatestLock);
+    IOSimpleLock *lock = __atomic_load_n(&gLatestLock, __ATOMIC_ACQUIRE);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
     gLatest = error;
     ++gCount;
-    IOSimpleLockUnlockEnableInterrupt(gLatestLock, state);
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
     switch_mc::Runs::Ended ended[switch_mc::Runs::kOpen];
     unsigned count = 0;
     const bool full = gRuns.error(error, ended, count);
@@ -236,12 +238,16 @@ void attach(void *, wait_result_t)
 
 extern "C" int tegra_mc_errors_start(void)
 {
+    if (__atomic_exchange_n(&gStarted, true, __ATOMIC_ACQ_REL))
+        return 0;
     gIo.mc = switch_mmio_map(kMcPA, 0x1000);
-    gLatestLock = IOSimpleLockAlloc();
+    // NOLINTNEXTLINE(misc-const-correctness): __atomic_store_n publishes it as gLatestLock
+    IOSimpleLock *lock = IOSimpleLockAlloc();
     gLoop = IOWorkLoop::workLoop();
     thread_t thread = nullptr;
-    if (!gIo.mc || !gLatestLock || !gLoop)
+    if (!gIo.mc || !lock || !gLoop)
         notAttached("no registers, lock or work loop");
+    __atomic_store_n(&gLatestLock, lock, __ATOMIC_RELEASE);
     if (kernel_thread_start(&attach, nullptr, &thread) != KERN_SUCCESS)
         notAttached("no thread to attach it");
     thread_deallocate(thread);
@@ -270,14 +276,15 @@ extern "C" void switch_mc_errors_detached(uint32_t asidReg)
 
 extern "C" uint32_t tegra_mc_error_latest(uint32_t *intstatus, uint32_t *status, uint32_t *address)
 {
-    if (!gLatestLock) {
+    IOSimpleLock *lock = __atomic_load_n(&gLatestLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
         *intstatus = *status = *address = 0;
         return 0;
     }
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gLatestLock);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(lock);
     const switch_mc::Error latest = gLatest;
     const uint32_t count = gCount;
-    IOSimpleLockUnlockEnableInterrupt(gLatestLock, state);
+    IOSimpleLockUnlockEnableInterrupt(lock, state);
     *intstatus = latest.intstatus;
     *status = latest.status;
     *address = latest.address;

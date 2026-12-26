@@ -23,49 +23,21 @@ enum {
 };
 
 typedef struct {
-    uint8_t *va[64];
-    uint64_t size[64];
+    FakeEngine engine;
     nvdec_h264_pic_s jobs[MAX_JOBS];
     unsigned job_count, refused;
     TegraNVDECSubmit first;
     uint64_t first_avail[TEGRA_NVDEC_MAX_ENTRIES];
     unsigned emitted[64], emits, decoded;
     uint8_t fields[64];
-    FakeEngine engine;
     unsigned pairJobsWrong;  // a frame whose first field's job is not the job before its second field's
 } Fake;
-
-static int fakeAlloc(void *ctx, uint64_t size, uint32_t *handle, void **va)
-{
-    Fake *f = ctx;
-    for (uint32_t h = 1; h < 64; h++) {
-        if (f->va[h])
-            continue;
-        f->va[h] = calloc(1, size);
-        f->size[h] = size;
-        fake_engine_allocated(&f->engine, h);
-        *handle = h;
-        *va = f->va[h];
-        return f->va[h] ? 0 : -1;
-    }
-    return -1;
-}
-
-static void fakeFree(void *ctx, uint32_t handle)
-{
-    Fake *f = ctx;
-    free(f->va[handle]);
-    f->va[handle] = NULL;
-}
 
 static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
 {
     Fake *f = ctx;
-    uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES] = {0};
-    for (uint32_t i = 0; i < s->entry_count; i++)
-        if (s->entries[i].kind == TEGRA_NVDEC_ENTRY_RELOC)
-            avail[i] = f->size[s->entries[i].value] - s->entries[i].offset;
-    const char *why = tegra_nvdec_check(s, avail);
+    uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES];
+    const char *why = fake_engine_check(&f->engine, s, avail);
     if (why || f->job_count == MAX_JOBS) {
         fprintf(stderr, "job %u refused: %s\n", f->job_count, why ? why : "too many");
         f->refused++;
@@ -78,12 +50,6 @@ static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
     }
     f->jobs[f->job_count++] = *p;
     *fence = fake_engine_submit(&f->engine, s);
-    return 0;
-}
-
-static int fakeWait(void *ctx, const TegraNVDECWait *w)
-{
-    fake_engine_wait(&((Fake *)ctx)->engine, w->fence);
     return 0;
 }
 
@@ -246,10 +212,10 @@ static int runCase(const FieldsCase *c, unsigned *pictures, unsigned *frames)
         return 1;
     Fake fake = {0};
     const H264Backend backend = {.ctx = &fake,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
+                                 .alloc = fake_engine_alloc_cb,
+                                 .free = fake_engine_free_cb,
                                  .submit = fakeSubmit,
-                                 .wait = fakeWait,
+                                 .wait = fake_engine_wait_cb,
                                  .decoded = fakeDecoded,
                                  .emit = fakeEmit,
                                  .discard = fakeDiscard,
@@ -489,10 +455,10 @@ int main(int argc, char **argv)
     FieldsStream stream;
     Fake fake = {0};
     const H264Backend backend = {.ctx = &fake,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
+                                 .alloc = fake_engine_alloc_cb,
+                                 .free = fake_engine_free_cb,
                                  .submit = fakeSubmit,
-                                 .wait = fakeWait,
+                                 .wait = fake_engine_wait_cb,
                                  .decoded = fakeDecoded,
                                  .emit = fakeEmit,
                                  .discard = fakeDiscard,

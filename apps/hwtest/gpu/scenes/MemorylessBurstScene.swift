@@ -31,11 +31,7 @@ struct MemorylessBurstScene: GPUScene {
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba16Float)
         let draw = { (scratch: MTLTexture) in
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = scratch
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .dontCare
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(scratch, store: .dontCare))!
                 encoder.setRenderPipelineState(pipeline)
                 GPU.draw(encoder, corners: GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: 0), color: SIMD4(1, 0.5, 0, 1))
                 encoder.endEncoding()
@@ -65,11 +61,7 @@ struct MemorylessBurstScene: GPUScene {
         let small = try gpu.texture(.bgra8Unorm, 16, 16)
         for _ in 0 ..< Self.settle {
             _ = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = small
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, small)
             }
         }
         let after = GM20BFacade.memory(of: gpu.device)

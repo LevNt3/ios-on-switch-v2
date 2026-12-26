@@ -9,41 +9,30 @@ load("//bazel/testing:defs.bzl", "host_library", "host_test")
 
 lint_files()
 
-host_library(
-    name = "emc",
-    srcs = [
-        "emc_model.c",
-        "//boot:loader/emc.c",
-    ],
-    hdrs = ["//boot:loader/emc.h"],
-    copts = ["-O1"],
-    defines = ["LOADER_EMC_HOST_TEST=1"],
-    deps = ["//bazel/testing:c_check"],
-)
-
-host_test(
-    name = "emc_test",
-    srcs = ["emc_test.cpp"],
-    deps = [":emc"],
-)
-
-host_library(
-    name = "seed",
-    srcs = [
-        "seed_model.c",
-        "//boot:loader/seed.c",
-    ],
-    hdrs = ["//boot:loader/seed.h"],
-    copts = ["-O1"],
-    defines = ["SWITCH_SEED_HOST_TEST=1"],
-    deps = ["//bazel/testing:c_check"],
-)
-
-host_test(
-    name = "seed_test",
-    srcs = ["seed_test.cpp"],
-    deps = [":seed"],
-)
+[
+    (
+        host_library(
+            name = name,
+            srcs = [
+                name + "_model.c",
+                "//boot:loader/" + name + ".c",
+            ],
+            hdrs = ["//boot:loader/" + name + ".h"],
+            copts = ["-O1"],
+            defines = [define],
+            deps = ["//bazel/testing:c_check"],
+        ),
+        host_test(
+            name = name + "_test",
+            srcs = [name + "_test.cpp"],
+            deps = [":" + name],
+        ),
+    )
+    for name, define in [
+        ("emc", "LOADER_EMC_HOST_TEST=1"),
+        ("seed", "SWITCH_SEED_HOST_TEST=1"),
+    ]
+]
 
 # copy.c as the host builds it: LOADER_COPY_HOST_TEST (plain-C copies, so ASan sees every access) and the empty
 # layout.h of host_include. Its page tables' ELF section (.copy_tables, which Mach-O cannot name) becomes `used`: the

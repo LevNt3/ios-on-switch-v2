@@ -12,6 +12,7 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
+load(":defs.bzl", "metal_abi_header")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -70,15 +71,13 @@ py_binary(
     srcs = ["gen.py"],
 )
 
-genrule(
+metal_abi_header(
     name = "header",
-    srcs = select(
-        {"//ipsw:" + table[len("kinds/"):-len(".json")]: [table] for table in glob(["kinds/*.json"])},
+    src = select(
+        {"//ipsw:" + table[len("kinds/"):-len(".json")]: table for table in glob(["kinds/*.json"])},
         no_match_error = "drivers/TegraGM20BMetal/abi has no table for this IPSW kind (bazel run :extract)",
     ),
-    outs = ["MetalABI.h"],
-    cmd = "$(execpath :gen) $(SRCS) $@",
-    tools = [":gen"],
+    out = "MetalABI.h",
 )
 
 cc_library(

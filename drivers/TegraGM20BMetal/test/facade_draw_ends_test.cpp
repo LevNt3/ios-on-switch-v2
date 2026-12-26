@@ -18,11 +18,6 @@ using namespace harness;
 constexpr uint8_t kControlWord = 5, kShadowWord = 5;
 constexpr uint32_t kStencilView = 0x6014921d;  // Stencil8's header word 0 (zeta.h)
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 bool logged(const char *reason)
 {
     return !switch_refusal_first(switch_refusal_key("gm20b", reason));

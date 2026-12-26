@@ -11,9 +11,11 @@ struct VicFilterWaiter {
     void *display;
     uint32_t generation;
     switch_gpu_backing_token producer;
+    switch_host1x_filter_handle handle;
 };
 
 static inline VicFilterWaiter vicFilterWaiters[2] = {};
+static inline SwitchDeferredFlipLog deferredWindowAFlipLog = {};
 
 // The GPU's callout is registered at each arm with that arm's generation as its context: a filter that read an older
 // registration claims only the older arm. (The GPU's filter reads the callout before its last check of the present it
@@ -34,21 +36,55 @@ template <class Self> static void vicFilterFlip(void *ctx)
             ->writeEarlyCompletionFlip(waiter->generation, SwitchCompletionFlip::kFromVicFilter);
 }
 
-// The copy thread, the VIC job's fence armed: host1x's syncpoint filter writes the armed flip once the job is done.
-// A job already done, or a waiter refused, leaves it to the fence's completion.
-void armCompletionFlipWaiter(const switch_gpu_backing_token &producer)
+void cancelCompletionFlipWaiter(uint32_t generation)
+{
+    if (!generation)
+        return;
+    auto &waiter = vicFilterWaiters[generation & 1];
+    if (__atomic_load_n(&waiter.generation, __ATOMIC_ACQUIRE) != generation)
+        return;
+    if (!__atomic_load_n(&waiter.handle, __ATOMIC_ACQUIRE))
+        return;
+    if (const switch_host1x_filter_handle h = __atomic_exchange_n(&waiter.handle, 0, __ATOMIC_ACQ_REL))
+        switch_host1x_filter_cancel(h);
+}
+
+void cancelAllCompletionFlipWaiters()
+{
+    for (auto &waiter : vicFilterWaiters) {
+        if (const switch_host1x_filter_handle h = __atomic_exchange_n(&waiter.handle, 0, __ATOMIC_ACQ_REL))
+            switch_host1x_filter_cancel(h);
+    }
+}
+
+// The copy thread, before arming the VIC job's fence: host1x's syncpoint filter writes the armed flip once the job is
+// done. A job already done, or a waiter refused, leaves it to the fence's completion.
+void armCompletionFlipWaiter(const switch_gpu_backing_token &producer, uint32_t expectedGeneration = 0)
 {
     const uint32_t word = completionFlip.now();
     if (SwitchFlipWord::stateOf(word) != SwitchFlipWord::kArmed)
         return;
     const uint32_t generation = SwitchFlipWord::generationOf(word);
+    if (expectedGeneration && generation != expectedGeneration)
+        return;
     auto &waiter = vicFilterWaiters[generation & 1];
-    waiter = {this, generation, producer};
+    if (const switch_host1x_filter_handle old = __atomic_exchange_n(&waiter.handle, 0, __ATOMIC_ACQ_REL))
+        switch_host1x_filter_cancel(old);
+    waiter.display = this;
+    waiter.producer = producer;
+    __atomic_store_n(&waiter.generation, generation, __ATOMIC_RELEASE);
     switch_host1x_filter_handle handle = 0;
     const int waiting = switch_host1x_filter_wait(producer.queue, static_cast<uint32_t>(producer.value),
                                                   &vicFilterFlip<decltype(this)>, &waiter, &handle);
-    if (waiting && SWITCH_FRAME_TIMELINE)
+    if (!waiting && handle) {
+        __atomic_store_n(&waiter.handle, handle, __ATOMIC_RELEASE);
+        const uint32_t after = completionFlip.now();
+        if (SwitchFlipWord::generationOf(after) != generation ||
+            SwitchFlipWord::stateOf(after) == SwitchFlipWord::kIdle)
+            cancelCompletionFlipWaiter(generation);
+    } else if (waiting && SWITCH_FRAME_TIMELINE) {
         noteFlipTotal(7, 1);
+    }
 }
 
 // The producer's primary interrupt filter (interrupts off): no lock, allocation or log.
@@ -67,9 +103,9 @@ void writeEarlyCompletionFlip(uint32_t armed, uint8_t by)
     }
 }
 
-// gpuComplete's first step: a flip its producer's filter already wrote is on screen. A kill the GPU driver dates back to
-// the producer's job can still fail its completion: its client's (GONE) leaves the frame shown with one line, and the
-// next flip's filter runs as usual; a lost one is the kernel's own failure.
+// gpuComplete's first step (may run in foreign primary IRQ context: never logs here): a flip its producer's filter
+// already wrote is on screen. A kill the GPU driver dates back to the producer's job can still fail its completion:
+// its client's (GONE) leaves the frame shown and defers one log line to the display work loop; a lost one panics.
 int completionFlipVerdict(int status)
 {
     status = mediaFlipVerdict(status);
@@ -80,8 +116,19 @@ int completionFlipVerdict(int status)
         panic("SwitchDisplay: window A was flipped to entry %d from its producer's interrupt filter, and the frame was "
               "then lost (%d)",
               entry, status);
-    IOLog("SwitchDisplay: window A was flipped to entry %d from its producer's interrupt filter, whose completion then "
-          "failed (%d): shown as done\n",
-          entry, status);
+    deferredWindowAFlipLog.entry = entry;
+    deferredWindowAFlipLog.status = status;
+    __atomic_store_n(&deferredWindowAFlipLog.pending, 1u, __ATOMIC_RELEASE);
     return 0;
+}
+
+void flushFlipVerdictLog()
+{
+    if (__builtin_expect(__atomic_load_n(&deferredWindowAFlipLog.pending, __ATOMIC_ACQUIRE) != 0u, 0) &&
+        __atomic_exchange_n(&deferredWindowAFlipLog.pending, 0u, __ATOMIC_ACQ_REL)) {
+        IOLog("SwitchDisplay: window A was flipped to entry %d from its producer's interrupt filter, whose completion "
+              "then failed (%d): shown as done\n",
+              deferredWindowAFlipLog.entry, deferredWindowAFlipLog.status);
+    }
+    flushMediaFlipVerdictLog();
 }

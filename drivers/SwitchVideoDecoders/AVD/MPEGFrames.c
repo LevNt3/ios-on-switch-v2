@@ -85,15 +85,6 @@ int mpeg_frames_append(MPEGFrames *f, const uint8_t *data, size_t size, bool res
     return 0;
 }
 
-void mpeg_frames_entry(TegraNVDECSubmit *s, uint16_t method, uint16_t kind, uint32_t value, uint32_t offset)
-{
-    TegraNVDECEntry *e = &s->entries[s->entry_count++];
-    e->method = method;
-    e->kind = kind;
-    e->value = value;
-    e->offset = offset;
-}
-
 void mpeg_frames_bind(MPEGFrames *f, TegraNVDECSubmit *s, int current, int past, int future)
 {
     mpeg_frames_entry(s, NVC5B0_SET_PICTURE_INDEX, TEGRA_NVDEC_ENTRY_VALUE, f->picture_index++, 0);

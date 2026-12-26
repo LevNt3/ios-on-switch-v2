@@ -32,7 +32,8 @@ uint32_t qosOf(Band band)
     return classes[unsigned(band)];
 }
 
-Pool::Pool(Hooks hooks, unsigned workers) : hooks_(std::move(hooks))
+Pool::Pool(Hooks hooks, unsigned workers, std::chrono::milliseconds idleDelay)
+    : hooks_(std::move(hooks)), idleDelay_(idleDelay)
 {
     if (hooks_.idle)
         idleWorker_ = std::thread([this] {
@@ -143,27 +144,28 @@ std::shared_ptr<Pool::Job> Pool::next()
                 return true;
         return false;
     };
-    bool liveActive = foregroundRunning_ > 0 || backgroundStarting_ > 0;
+    bool liveActive = foregroundRunning_ > 0 || backgroundStarting_ > 0 || nonForegroundRunning_ > replayStarting_;
     if (!liveActive) {
         for (const auto &[name, job] : jobs_)
-            if (!job->running && !job->replay) {
+            if (!job->replay) {
                 liveActive = true;
                 break;
             }
     }
+    const unsigned maxNonForeground = workers_.size() > kForeground ? unsigned(workers_.size() - kForeground) : 1u;
     std::shared_ptr<Job> best;
     bool bestBusy = false;
     for (const auto &[name, job] : jobs_) {
         if (job->running)
             continue;
         if (job->replay) {
-            if (liveActive || replayStarting_ >= kReplayStarts)
+            if (liveActive || replayStarting_ >= kReplayStarts || nonForegroundRunning_ >= maxNonForeground)
                 continue;
         } else if (job->band > Band::Background) {
             if (foregroundRunning_ >= kForeground)
                 continue;
         } else {
-            if (backgroundStarting_ >= kBackgroundStarts)
+            if (backgroundStarting_ >= kBackgroundStarts || nonForegroundRunning_ >= maxNonForeground)
                 continue;
         }
         const bool clientBusy = !job->replay && busy(job->client);
@@ -187,9 +189,14 @@ void Pool::releaseLane(Job &job)
         break;
     case Job::Lane::Background:
         backgroundStarting_--;
+        nonForegroundRunning_--;
         break;
     case Job::Lane::Replay:
         replayStarting_--;
+        nonForegroundRunning_--;
+        break;
+    case Job::Lane::Split:
+        nonForegroundRunning_--;
         break;
     case Job::Lane::None:
         break;
@@ -216,14 +223,17 @@ void Pool::workerLoop(unsigned slot)
         if (job->replay) {
             job->lane = Job::Lane::Replay;
             replayStarting_++;
+            nonForegroundRunning_++;
         } else if (job->band > Band::Background) {
             job->lane = Job::Lane::Foreground;
             foregroundRunning_++;
         } else {
             job->lane = Job::Lane::Background;
             backgroundStarting_++;
+            nonForegroundRunning_++;
         }
-        const Band band = job->band;
+        // Keep live client background work out of DarwinBG (priority 4) while preserving Lane::Background scheduling.
+        const Band runBand = (!job->replay && job->band == Band::Background) ? Band::Utility : job->band;
         std::vector<uint64_t> ids;
         if (hooks_.serve) {
             ids.reserve(job->waiters.size());
@@ -234,12 +244,15 @@ void Pool::workerLoop(unsigned slot)
         l.unlock();
         for (uint64_t id : ids)
             hooks_.serve(id, slot);
-        hooks_.setBand(band);
+        hooks_.setBand(runBand);
         const int32_t split = hooks_.run(*job->work, [&](int32_t result) {
+            // Raise replay workers out of DarwinBG before primary(), remember(), or finish() acquire shared locks.
+            if (runBand < Band::Utility)
+                hooks_.setBand(Band::Utility);
             primary(job, result);
         });
-        finish(job, split);
         hooks_.setBand(Band::Interactive);
+        finish(job, split);
         l.lock();
     }
 }
@@ -249,6 +262,7 @@ void Pool::primary(const std::shared_ptr<Job> &job, int32_t result)
     std::vector<Waiter> answered;
     std::vector<void *> raises;
     bool splitWaited = false;
+    bool wake = false;
     {
         std::lock_guard<std::mutex> l(lock_);
         job->primaryDone = true;
@@ -260,10 +274,17 @@ void Pool::primary(const std::shared_ptr<Job> &job, int32_t result)
         job->waiters.erase(split, job->waiters.end());
         splitWaited = !job->waiters.empty();
         raises.swap(job->raises);
-        releaseLane(*job);
+        // Hold non-foreground and non-split lanes until finish() so post-primary work cannot trap foreground workers.
+        if (splitWaited && job->lane == Job::Lane::Foreground) {
+            releaseLane(*job);
+            job->lane = Job::Lane::Split;
+            nonForegroundRunning_++;
+            wake = true;
+        }
         job->band = Band::Background;
     }
-    work_.notify_all();
+    if (wake)
+        work_.notify_all();
     for (const Waiter &w : answered)
         hooks_.complete(w, result);
     for (void *token : raises)
@@ -279,8 +300,7 @@ void Pool::finish(const std::shared_ptr<Job> &job, int32_t splitResult)
     int32_t primaryResult = splitResult;
     {
         std::lock_guard<std::mutex> l(lock_);
-        if (!job->primaryDone)
-            releaseLane(*job);
+        releaseLane(*job);
         primaryResult = job->primaryDone ? job->primaryResult : splitResult;
         answered.swap(job->waiters);
         raises.swap(job->raises);
@@ -315,6 +335,16 @@ void Pool::idleLoop()
         });
         if (stopping_)
             return;
+        const uint64_t targetEpoch = idleEpoch_;
+        if (idleDelay_.count() > 0) {
+            idleWork_.wait_for(l, idleDelay_, [&] {
+                return stopping_ || !jobs_.empty() || finishing_ > 0 || idleEpoch_ != targetEpoch;
+            });
+            if (stopping_)
+                return;
+            if (!jobs_.empty() || finishing_ > 0 || idleEpoch_ != targetEpoch)
+                continue;
+        }
         idleHandled_ = idleEpoch_;
         l.unlock();
         hooks_.setBand(Band::Background);

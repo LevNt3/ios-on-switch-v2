@@ -46,27 +46,51 @@ def _words(data, at, count):
     return [struct.unpack_from("<I", data, at + 4 * i)[0] for i in range(count)]
 
 
-def name(kc, fix, in_kernel, apple_starts, names, ours, oname, oaddr, our_starts):
-    """{Apple kernel address: name of ours} from the vectors; conflicting answers name nothing."""
-    desc_apple = {a: n for a, n in names.items() if n.startswith("_vnop_") and n.endswith("_desc")}
-    starts = set(apple_starts)
-    kernel_pairs, kext_pairs = [], []
-    for site, (target, _) in fix.items():
-        if target in desc_apple and site + 8 in fix:
-            function = fix[site + 8][0]
-            if function in starts:
-                (kernel_pairs if in_kernel(site) else kext_pairs).append((site, desc_apple[target], function))
+def _target(entry):
+    return entry[0] if isinstance(entry, tuple) else entry
+
+
+def our_vectors(ours, oname, our_starts):
+    """Extract [{desc_name: function_va}] from our kernel's __DATA* segments once."""
     desc_ours = {a: n for n, a in oname.items() if n.startswith("_vnop_") and n.endswith("_desc")}
     funcs = set(our_starts)
     our_pairs = []
     for seg in ours.segs:
         if not seg["name"].startswith("__DATA") or not seg["filesize"]:
             continue
-        for k in range(0, seg["filesize"] - 15, 8):
-            desc, function = struct.unpack_from("<QQ", ours.d, seg["off"] + k)
-            if desc in desc_ours and function in funcs:
-                our_pairs.append((seg["va"] + k, desc_ours[desc], function))
-    ours_vectors = _runs(our_pairs)
+        count = seg["filesize"] // 8
+        if count < 2:
+            continue
+        words = struct.unpack_from("<%dQ" % count, ours.d, seg["off"])
+        base_va = seg["va"]
+        for i in range(count - 1):
+            desc = words[i]
+            if desc in desc_ours:
+                function = words[i + 1]
+                if function in funcs:
+                    our_pairs.append((base_va + 8 * i, desc_ours[desc], function))
+    return _runs(our_pairs)
+
+
+def name(kc, fix, in_kernel, apple_starts, names, ours, oname, oaddr, our_starts,
+         *, ours_vectors=None, precomputed_pairs=None, body_cache=None):
+    """{Apple kernel address: name of ours} from the vectors; conflicting answers name nothing."""
+    desc_apple = {a: n for a, n in names.items() if n.startswith("_vnop_") and n.endswith("_desc")}
+    if precomputed_pairs is not None:
+        raw_kernel, raw_kext = precomputed_pairs
+        kernel_pairs = [(site, desc_apple[target], fn) for site, target, fn in raw_kernel if target in desc_apple]
+        kext_pairs = [(site, desc_apple[target], fn) for site, target, fn in raw_kext if target in desc_apple]
+    else:
+        starts = set(apple_starts)
+        kernel_pairs, kext_pairs = [], []
+        for site, entry in fix.items():
+            target = _target(entry)
+            if target in desc_apple and site + 8 in fix:
+                function = _target(fix[site + 8])
+                if function in starts:
+                    (kernel_pairs if in_kernel(site) else kext_pairs).append((site, desc_apple[target], function))
+    if ours_vectors is None:
+        ours_vectors = our_vectors(ours, oname, our_starts)
     answers = {}
     for vector in _runs(kernel_pairs):
         same = [v for v in ours_vectors if set(v) == set(vector)]
@@ -80,15 +104,25 @@ def name(kc, fix, in_kernel, apple_starts, names, ours, oname, oaddr, our_starts
             if oaddr.get(same[0][desc]):
                 answers.setdefault(function, set()).add(sorted(oaddr[same[0][desc]])[0])
 
+    apple_bodies, our_bodies = body_cache if body_cache is not None else ({}, {})
+
     def body_apple(a):
-        i = bisect.bisect_right(apple_starts, a)
-        end = apple_starts[i] if i < len(apple_starts) else a + 4
-        return _body(_words(kc.d, kc.va2off(a), (min(end, a + 256) - a) // 4))
+        cached = apple_bodies.get(a)
+        if cached is None:
+            i = bisect.bisect_right(apple_starts, a)
+            end = apple_starts[i] if i < len(apple_starts) else a + 4
+            cached = _body(_words(kc.d, kc.va2off(a), (min(end, a + 256) - a) // 4))
+            apple_bodies[a] = cached
+        return cached
 
     def body_ours(a):
-        i = bisect.bisect_right(our_starts, a)
-        end = our_starts[i] if i < len(our_starts) else a + 4
-        return _body(_words(ours.d, ours.va2off(a), (min(end, a + 256) - a) // 4))
+        cached = our_bodies.get(a)
+        if cached is None:
+            i = bisect.bisect_right(our_starts, a)
+            end = our_starts[i] if i < len(our_starts) else a + 4
+            cached = _body(_words(ours.d, ours.va2off(a), (min(end, a + 256) - a) // 4))
+            our_bodies[a] = cached
+        return cached
 
     for _, desc, function in kext_pairs:
         if not in_kernel(function) or function in names or function in answers:

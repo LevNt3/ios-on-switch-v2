@@ -4,7 +4,7 @@
 
 struct SwitchNativeScanout {
     SwitchNativeSurfaceView view = {};
-    switch_gpu_cpu_lease *lease = nullptr;
+    switch_gpu_snapshot_lease lease = {};
     switch_gpu_backing_info allocation = {};
     switch_gpu_backing_token promises[SWITCH_GPU_BACKING_PROMISES] = {};
     uint32_t promiseCount = 0;

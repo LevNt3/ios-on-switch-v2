@@ -138,7 +138,7 @@ static inline const char *tegra_nvenc_h265_controls(const TegraNVENCSubmit *s, c
 
     for (uint32_t i = 0; i < 4; i++) {  // NOLINT(modernize-loop-convert): C too (hevcnvenc_host.c)
         if (controls[i].offset < TEGRA_NVENC_H265_SETUP_HEADER || controls[i].offset % controls[i].align ||
-            controls[i].offset + controls[i].size > s->setup_bytes)
+            (uint64_t)controls[i].offset + controls[i].size > s->setup_bytes)
             return "control offset";
     }
     const nvenc_h265_slice_control_s *slice = (const nvenc_h265_slice_control_s *)(s->setup + pc->slice_control_offset);
@@ -177,7 +177,8 @@ static inline const char *tegra_nvenc_h265_buffers(const nvenc_h265_pic_control_
         return "ME predictor buffers";
     if (r->status < TEGRA_NVENC_STATUS_BYTES)
         return "status";
-    if ((r->control & (1u << 11)) && (pc->slice_stat_offset < 128 || pc->slice_stat_offset + 16 * 4 > r->status))
+    if ((r->control & (1u << 11)) &&
+        (pc->slice_stat_offset < 128 || (uint64_t)pc->slice_stat_offset + 16u * 4u > r->status))
         return "slice statistics";
     return NULL;  // NOLINT(modernize-use-nullptr): C too (ave_host.c)
 }
@@ -211,11 +212,14 @@ static inline const char *tegra_nvenc_check_h265(const TegraNVENCSubmit *s, cons
     const nvenc_h265_drv_pic_setup_s *p = (const nvenc_h265_drv_pic_setup_s *)s->setup;
     if (p->magic != 0xd0b70006u)
         return "magic";  // nvenc_drv.h NV_NVENC_5_0, which app 3 checks too
-    const uint32_t width = p->input_cfg.frame_width_minus1 + 1u;
-    const uint32_t height = p->input_cfg.frame_height_minus1 + 1u;
-    if (width < TEGRA_NVENC_MIN_DIMENSION || width > TEGRA_NVENC_MAX_DIMENSION || height < TEGRA_NVENC_MIN_DIMENSION ||
-        height > TEGRA_NVENC_MAX_DIMENSION || width % TEGRA_NVENC_H265_CTB || height % TEGRA_NVENC_H265_CTB)
+    const uint64_t width64 = (uint64_t)p->input_cfg.frame_width_minus1 + 1u;
+    const uint64_t height64 = (uint64_t)p->input_cfg.frame_height_minus1 + 1u;
+    if (width64 < TEGRA_NVENC_MIN_DIMENSION || width64 > TEGRA_NVENC_MAX_DIMENSION ||
+        height64 < TEGRA_NVENC_MIN_DIMENSION || height64 > TEGRA_NVENC_MAX_DIMENSION ||
+        width64 % TEGRA_NVENC_H265_CTB || height64 % TEGRA_NVENC_H265_CTB)
         return "dimensions";
+    const uint32_t width = (uint32_t)width64;
+    const uint32_t height = (uint32_t)height64;
     const uint32_t ctbs = (width / TEGRA_NVENC_H265_CTB) * (height / TEGRA_NVENC_H265_CTB);
     why = tegra_nvenc_h265_surface(&p->input_cfg, width, height, r.cur, r.curChroma, false);
     if (!why && (!p->outputpic_cfg.chroma_top_frm_offset || !p->refpic_cfg.chroma_top_frm_offset))

@@ -485,15 +485,41 @@ TEST(SwitchALSMath, DeadbandSuppressesSteadyReadingsAndReportsChanges)
     EXPECT_TRUE(shouldReport(false, 0, 0));
     EXPECT_TRUE(shouldReport(false, 100, 100));
     EXPECT_FALSE(shouldReport(true, 0, 0));
-    EXPECT_TRUE(shouldReport(true, 0, 1));
-    EXPECT_TRUE(shouldReport(true, 1, 0));
+    EXPECT_FALSE(shouldReport(true, 0, 1));
+    EXPECT_FALSE(shouldReport(true, 0, 3));
+    EXPECT_TRUE(shouldReport(true, 0, 4));
+    EXPECT_FALSE(shouldReport(true, 1, 0));
+    EXPECT_FALSE(shouldReport(true, 3, 0));
+    EXPECT_TRUE(shouldReport(true, 4, 0));
     EXPECT_FALSE(shouldReport(true, 15, 15));
-    EXPECT_TRUE(shouldReport(true, 15, 16));
+    EXPECT_FALSE(shouldReport(true, 15, 18));
+    EXPECT_TRUE(shouldReport(true, 15, 19));
     EXPECT_FALSE(shouldReport(true, 100, 100));
     EXPECT_FALSE(shouldReport(true, 100, 103));
     EXPECT_TRUE(shouldReport(true, 100, 104));
     EXPECT_FALSE(shouldReport(true, 100, 97));
     EXPECT_TRUE(shouldReport(true, 100, 96));
+}
+
+TEST(SwitchALSMath, AdaptiveBackoffScalesUpAndCapsAtOneSecond)
+{
+    using namespace switch_als;
+    uint32_t cur = kSampleUS;
+    for (unsigned s = 1; s < kSteadyBackoffSamples; ++s) {
+        cur = nextPollIntervalUS(kSampleUS, cur, s);
+        EXPECT_EQ(cur, kSampleUS);
+    }
+    cur = nextPollIntervalUS(kSampleUS, cur, kSteadyBackoffSamples);
+    EXPECT_EQ(cur, kSampleUS * 2);
+    cur = nextPollIntervalUS(kSampleUS, cur, kSteadyBackoffSamples + 1);
+    EXPECT_EQ(cur, kSampleUS * 2);
+    cur = nextPollIntervalUS(kSampleUS, cur, kSteadyBackoffSamples * 2);
+    EXPECT_EQ(cur, kSampleUS * 4);
+    cur = nextPollIntervalUS(kSampleUS, cur, kSteadyBackoffSamples * 3);
+    EXPECT_EQ(cur, kSampleUS * 8);
+    cur = nextPollIntervalUS(kSampleUS, cur, kSteadyBackoffSamples * 4);
+    EXPECT_EQ(cur, kSteadyMaxIntervalUS);
+    EXPECT_EQ(nextPollIntervalUS(kSampleUS, cur, 0), kSampleUS);
 }
 
 TEST(SwitchBacklightMath, PackedRequestAndRampDeadline)

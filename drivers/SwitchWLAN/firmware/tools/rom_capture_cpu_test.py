@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from drivers.SwitchWLAN.firmware.tools import rom_capture
-from drivers.SwitchWLAN.firmware.tools.a3_cpu_harness import switch_qemu
+from drivers.SwitchWLAN.firmware.tools.a3_cpu_harness import switch_qemu, switch_qmp_command, switch_read_bytes
 from drivers.SwitchWLAN.firmware.tools.arm_tools import switch_tool
 
 
@@ -63,29 +63,12 @@ class CopyCPU(unittest.TestCase):
                 qtest.makefile('rwb', buffering=0) as memory,
             ):
                 json.loads(control.readline())
-
-                def command(name: str) -> None:
-                    control.write(json.dumps({'execute': name}).encode() + b'\n')
-                    while True:
-                        reply = json.loads(control.readline())
-                        if 'error' in reply:
-                            raise RuntimeError(reply)
-                        if 'return' in reply:
-                            return
-
-                def read(address: int, size: int) -> bytes:
-                    memory.write(f'read {address:#x} {size}\n'.encode())
-                    reply = memory.readline().decode().split()
-                    if len(reply) != 2 or reply[0] != 'OK':
-                        raise RuntimeError(reply)
-                    return bytes.fromhex(reply[1][2:])
-
-                command('qmp_capabilities')
-                command('cont')
+                switch_qmp_command(control, 'qmp_capabilities')
+                switch_qmp_command(control, 'cont')
                 time.sleep(0.05)
-                command('stop')
-                header = struct.unpack('<6I', read(0x180100, 24))
-                data = read(0x181000, len(source) + 4)
+                switch_qmp_command(control, 'stop')
+                header = struct.unpack('<6I', switch_read_bytes(memory, 0x180100, 24))
+                data = switch_read_bytes(memory, 0x181000, len(source) + 4)
                 return header, data, source
 
     def test_actual_thumb_code_copies_and_publishes_after_the_last_word(self):

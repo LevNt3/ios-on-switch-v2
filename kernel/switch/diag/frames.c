@@ -46,14 +46,6 @@ static uint32_t report_pending;
 static uint64_t report_stamp;       /* mach: the oldest report no delivery followed yet */
 static uint64_t co_receivers_until; /* mach */
 
-static uint64_t abs_to_us(uint64_t abs)
-{
-    uint64_t ns;
-
-    absolutetime_to_nanoseconds(abs, &ns);
-    return ns / NSEC_PER_USEC;
-}
-
 static LCK_GRP_DECLARE(frames_grp, "switch_frames");
 static LCK_SPIN_DECLARE(frames_lock, &frames_grp);
 
@@ -68,7 +60,7 @@ void switch_frames_render_message(task_t sender, mach_msg_id_t id, bool own)
     if (id == SWITCH_LATENCY_COMMIT_ID) {
         switch_sched_watch_commit(abs);
     }
-    const uint64_t now = abs_to_us(abs);
+    const uint64_t now = switch_abs_to_us(abs);
     switch_task_name(sender, name, sizeof(name));
     lck_spin_lock(&frames_lock);
     for (int w = 0; w < WINDOWS; w++) {
@@ -103,7 +95,7 @@ void switch_frames_render_server_sent_to(int32_t pid, const char *name)
         lck_spin_unlock(&frames_lock);
         return;
     }
-    const uint64_t now = abs_to_us(abs);
+    const uint64_t now = switch_abs_to_us(abs);
     uint64_t window;
     uint64_t stamp;
     nanoseconds_to_absolutetime((uint64_t)CO_RECEIVERS_US * NSEC_PER_USEC, &window);
@@ -133,7 +125,7 @@ void switch_frames_touch(uint64_t stamp, bool down, unsigned int changes)
         touch_last_down = stamp;
     }
     for (int w = 0; w < WINDOWS; w++) {
-        switch_frames_note_report(&acc.delivery[w], abs_to_us(stamp));
+        switch_frames_note_report(&acc.delivery[w], switch_abs_to_us(stamp));
     }
     switch_latency_report(&latency, changes);
     if (os_atomic_load(&report_pending, relaxed) == 0) {
@@ -168,8 +160,8 @@ size_t switch_frames_line(bool interaction, char *out, size_t size)
 
 void switch_frames_present(uint64_t vsync, uint64_t submit, uint64_t latch)
 {
-    const uint64_t vsync_us = vsync != 0 ? abs_to_us(vsync) : 0, submit_us = abs_to_us(submit),
-                   latch_us = abs_to_us(latch);
+    const uint64_t vsync_us = vsync != 0 ? switch_abs_to_us(vsync) : 0, submit_us = switch_abs_to_us(submit),
+                   latch_us = switch_abs_to_us(latch);
 
     lck_spin_lock(&frames_lock);
     switch_latency_present(&latency, vsync_us, submit_us, latch_us);

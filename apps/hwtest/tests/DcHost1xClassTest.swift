@@ -1,4 +1,3 @@
-import Darwin
 import HWTestCore
 import HWTestKit
 import HWTestShared
@@ -21,33 +20,28 @@ public struct DcHost1xClassTest: HWTest {
     public init() {}
 
     public func run(_ context: TestContext) async throws -> Outcome {
-        var run: Int32 = 1
-        guard sysctlbyname(Self.sysctl, nil, nil, &run, MemoryLayout<Int32>.size) == 0 else {
-            let error = errno
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(error))
-            return .skip(KernelSysctl.unreadable(Self.sysctl, error), metrics)
+        KernelSysctl.triggered(Self.sysctl) { line in
+            let fields = Self.fields(line)
+            var metrics = KernelLine.metrics(
+                fields, keys: ["class70", "held", "dc_syncpt", "scratch", "scratch_cpu", "gate", "reason"]
+            )
+            for (key, label) in [
+                ("DMAGET", "dmaget"),
+                ("class", "cb_class"),
+                ("offset", "cb_offset"),
+                ("CBREAD", "cbread"),
+            ] {
+                if let value = fields[key] { metrics.set(label, value) }
+            }
+            return .judged(
+                [
+                    (
+                        "the probe ran and gave a verdict (class70 = routes, ignored, faults or partial)",
+                        Self.verdicts.contains(fields["class70"] ?? "")
+                    ),
+                ], metrics
+            )
         }
-        guard case .value(let line) = KernelSysctl.string(Self.sysctl) else {
-            return .skip(KernelSysctl.unreadable(Self.sysctl, errno), Metrics())
-        }
-        let fields = Self.fields(line)
-        var metrics = Metrics()
-        for key in ["class70", "held", "dc_syncpt", "scratch", "scratch_cpu", "gate", "reason"] {
-            if let value = fields[key] { metrics.set(key, value) }
-        }
-        let channel = [("DMAGET", "dmaget"), ("class", "cb_class"), ("offset", "cb_offset"), ("CBREAD", "cbread")]
-        for (key, label) in channel {
-            if let value = fields[key] { metrics.set(label, value) }
-        }
-        return .judged(
-            [
-                (
-                    "the probe ran and gave a verdict (class70 = routes, ignored, faults or partial)",
-                    Self.verdicts.contains(fields["class70"] ?? "")
-                ),
-            ], metrics
-        )
     }
 
     /// "key=value" tokens, and "NAME value" pairs of the channel's description.

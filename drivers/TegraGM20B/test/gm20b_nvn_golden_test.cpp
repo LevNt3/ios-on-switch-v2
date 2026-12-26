@@ -45,6 +45,6 @@ TEST(GM20BNvnGolden, TheGoldenContextTakesThemAfterSwCtxAndADebugKernelAloneLeav
 	const CodeText skipped =
 		Block(SourceText("../TegraGM20B.cpp"), "uint32_t switch_nvn_golden_skipped(void)");
 	EXPECT_TRUE(skipped.before("#if DEVELOPMENT || DEBUG",
-				   "PE_parse_boot_argn(\"switch-no-nvn-golden\""));
+				   "switch_boot_u32(\"switch-no-nvn-golden\""));
 }
 }  // namespace

@@ -24,7 +24,36 @@ struct cvb_table tegra210b01_cpu_cvb_tables[4] = {
 };
 
 static char fake_td;
-static const struct clk_ops dfll_out_ops;
+static unsigned long fake_dfll_rate;
+
+static int fake_dfll_prepare(struct clk_hw *hw)
+{
+	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, 0x000) = 2;
+	return 0;
+}
+
+static void fake_dfll_unprepare(struct clk_hw *hw)
+{
+	*tegra_dfll_fake_reg(TEGRA_DFLL_FAKE_DFLL, 0x000) = 0;
+}
+
+static int fake_dfll_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent_rate)
+{
+	fake_dfll_rate = rate;
+	return 0;
+}
+
+static unsigned long fake_dfll_recalc(struct clk_hw *hw, unsigned long parent_rate)
+{
+	return fake_dfll_rate;
+}
+
+static const struct clk_ops dfll_out_ops = {
+	.prepare = fake_dfll_prepare,
+	.unprepare = fake_dfll_unprepare,
+	.set_rate = fake_dfll_set_rate,
+	.recalc_rate = fake_dfll_recalc,
+};
 static const struct clk_init_data dfll_out_init = {.name = "dfllCPU_out", .ops = &dfll_out_ops};
 static struct clk_hw dfll_out_hw = {.init = &dfll_out_init};
 

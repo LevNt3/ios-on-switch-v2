@@ -3,10 +3,10 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <stdint.h>
 
-// A cached BO's buffer: a prepared descriptor and the kernel's cacheable address of its first byte. One the spare refill
-// made of 128 KiB units (SwitchGpuSpares.h switch_gpu_spare_layout) is their IOMultiMemoryDescriptor, which `map` puts
-// at one kernel address; a buffer of one descriptor has no `map`. The spare refill's (units, pages) are not zeroed: the
-// copy engine zeroes them before any is handed out.
+// A cached BO's buffer: a prepared descriptor and the kernel's cacheable address of its first byte. Both 128 KiB unit
+// spares and page spares back on a single SwitchFreshMemory descriptor whose kernel mapping is already populated, so
+// `map` is null on fresh spares. The spare refill's (units, pages) are not zeroed: the copy engine zeroes them before
+// any is handed out.
 struct SwitchGpuCachedBuffer {
 	IOMemoryDescriptor *memory;
 	IOMemoryMap *map;

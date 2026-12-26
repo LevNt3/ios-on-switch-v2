@@ -1,73 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The Switch OLED's ambient light sensor as iPadOS CoreBrightness's ALS.
+// The Switch OLED's ambient light sensor (ROHM BH1730FVC on I2C2 0x29) as iPadOS CoreBrightness's ALS.
 //
-// Hardware: ROHM BH1730FVC on I2C2 (0x7000C400) at 0x29 (its fixed address, datasheet "0101001"), behind the OLED panel.
-//   * The same part, bus and address on every model: Atmosphere i2c_bus_device_map.inc (I2c2 Bh1730 0x29, fast mode,
-//     interrupt 116 = SPI 84); switchroot L4T nx-platforms/tegra210-nx-sensor.dtsi i2c@7000c400 bh1730fvc@29, which
-//     tegra210b01-fric.dts (Aula) recalibrates for the OLED's window. Nothing else of ours is on I2C2 (TegraI2C.h).
-//     Driver: CTCaer/switch-l4t-kernel-4.9 drivers/iio/light/bh1730.c (GPL-2.0, Copyright (c) 2021 CTCaer); maths in
-//     SwitchALSMath.h. hekate bdk/input/als.c drives the same part.
-//   * Power (L4T tegra210b01-fric-power-tree.dtsi bh1730fvc@29): VCC = vdd_3v3 (MAX77620 GPIO3, FPS-sequenced, on
-//     whenever the console is; the SD card's supply), DVI, the I2C I/O reference (VIH 0.7 * DVI) = MAX77620 LDO6 at
-//     2.9 V, "Touch Panel, ALS", which SwitchTouch switches with the panel. Horizon enables a 2.9 V regulator for I2C2
-//     before using the bus (i2c_bus_accessor.cpp, 560 us), which can only be LDO6: the bus's pull-ups (inferred).
-//     So the sequence is L4T's (bh1730_power_ctrl: vdd, vid, 10 ms; then bh1730_power_on/init_config): SwitchTouch
-//     turns LDO6 on and tells this driver (switch_als_supply) at least 12 ms later (its own 1 + 1 + 10 ms); only then is
-//     I2C2 brought up (pinmux, drive, clock, controller, bus clear: TegraI2C) and the part identified, reset and set
-//     up, at the next sample. LDO6 off (screen dark, SC7) stops the sensor first. The datasheet's VCC power-on time
-//     (2 ms) passed long before: vdd_3v3 is up from power-on.
-//   * No interrupt line. The OLED DT node has no interrupts. The reference design's ALS_PROX_INT pad (PX3) is the
-//     VDD_5V3 enable output on Mariko boards (L4T tegra210-nx-power-fixed.dtsi v_vdd5v3 gpio X3, "Only enabled on
-//     Modin/Vali/Fric"; Atmosphere gpio_internal_pad_map_combination.inc DeviceCode_Vdd5V3En = Port_X_3), with its
-//     input buffer off (tegra210b01-fric-pinmux.dtsi; Atmosphere pinmux_initial_pad_config_aula.inc AlsProxInt 0x4),
-//     and Horizon has no GPIO for the sensor at all. L4T, Android, hekate and Horizon all read it on demand.
-//   * The clock: the sensor converts continuously on its own ADC clock (102.6 ms, 38 cycles, + 2 ms), and this work
-//     loop's timer takes the result every kSampleUS (SwitchALSMath.h) while it samples; the reading needs no frame
-//     sync, so the display's FRAME_END interrupt can stay masked while nothing else needs it. It is set up as soon as it
-//     may sample (the DC restarted for a wake, LDO6 on), so the first result is one sample period later, while the panel
-//     still wakes: CoreBrightness waits only 250 ms after display-on for a first sample and otherwise takes 450 lux
-//     (AABC::FirstALSSampleTimeout; a wake on 11-06 lit at 141 nits in a 3 lux room). Samples it takes for stale
-//     (stamped before its display-on) or gets with the display off cost nothing. When the panel goes dark or the
-//     console sleeps the timer stops, which is when CoreBrightness ignores ALS events anyway ("ALS event arrived when
-//     display OFF"). A sensor that does not
-//     answer for kErrorLimit samples, a supply that never comes, a part that is not a BH1730 and a HID path nobody
-//     takes each log one line and turn the sensor off for the boot.
-//   * Seen on hardware: every transfer to 0x29 NACKed with LDO6 on (POK), while TegraI2C's bus clears completed and the
-//     controller saw no ACK, so SDA was high to it and SCL ran. GPIO_IN of pins in SFIO mode then read SCL 0 SDA 0,
-//     which suggests it does not show them (unverified, TegraGPIO.h). So the give-up logs everything needed in one boot
-//     (probe()): the lines read as GPIO inputs next to SFIO-mode GPIO_IN of the working I2C1 and I2C3, the pads now
-//     and as the boot chain left them, the PMC's I/O rail power, voltage and deep power down, the controller's last
-//     failure (address or data NACK) and a scan of the bus.
-//
-// iPadOS side (21H461; CoreBrightness, libMobileGestalt and AccessibilitySettings disassembly):
-//   * MobileGestalt ambient-light-sensor (lo3szoQ4sLy7o3+ZD0GcAQ) is IOServiceGetMatchingService(IOPropertyMatch
-//     {PrimaryUsagePage 0xff00, PrimaryUsage 4}), which the light HID device below answers. Settings (AXDisplayController
-//     specifiers, AUTO_BRIGHTNESS) and CoreBrightness (DisplayCreateWithID, DisplaySetProperty: "ALS is not supported on
-//     this device -> ignore setting of DisplayBrightnessAuto") both gate on it. The answer is precacheable, so XNU drops
-//     MobileGestalt's cache when switch_als_published() changes from the last boot (kern_exec.c).
-//   * -[BLControl startHIDSystemClient] matches DeviceUsagePairs {0xff00, 0x0004}; AABC::registerService takes the
-//     service only when Built-In is true (SwitchHIDDevice sets it; IOHIDEventService copies it from the interface).
-//     Orientation, Placement, ALSSensorType and the integration times are optional (front ALS, defaults).
-//   * AABC::HandleALSEvent reads IOHIDEventGetFloatValue(event, 0xc0000) (kIOHIDEventFieldAmbientLightSensorLevel, lux)
-//     from kIOHIDEventTypeAmbientLightSensor (12) events; colour only when field 0xc0006 (colour space) is set.
-//   * CoreBrightness also sets ReportInterval, ALSIntegrationMode, IOHIDALSContinuousMode and IOHIDBacklightLevel on the
-//     service. IOHIDEventDriver forwards only ReportInterval (to the descriptor's Report Interval feature), which sets
-//     the sample period here (reportIntervalSet), never shorter than a whole conversion (kSampleUS).
-// The HID service is a SwitchHIDDevice (kSwitchHIDLight) and its IOHIDEventDriver. IOHIDEventDriver has no ambient light
-// element of its own, so the events are made here and handed to that driver's dispatchEvent (switch_hid_dispatch_event).
-//
-// IOHIDEvent is IOHIDFamily's class and has no binding here; its factories are statics, but setType is virtual and is
-// initWithType: an IOHIDEvent allocated through its metaclass and given setType(12) is the same object
-// ambientLightSensorEvent() returns. Slots in the 21H461 IOHIDFamily (vtable 0xfffffff005d07318 in our kernel): 16
-// getTimeStamp (ldr x0,[x0,#0x30]), 17 setTimeStamp (str x1,[x0,#0x30]), 18 getType (data->type), 19 setType (b
-// initWithType(this, type, 0)), 24 setIntegerValue(key, value, options); _data at +0x10.
+// All I2C2 transfers run asynchronously through TegraI2C's per-bus submission queue; first-time I2C2 init and
+// give-up diagnostics (I2C5 PMIC supply readout + debug I2C2 bus scan) run off this work loop on thread calls; and
+// cross-driver state updates (SwitchBacklight, SwitchTouch, SwitchSuspend) publish an atomic condition bitmask and
+// kick the work loop without blocking the caller.
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <kern/clock.h>
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#include <kern/sched_prim.h>
+#include <kern/thread_call.h>
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 #include <os/log.h>
 #endif
 #include <pexpert/pexpert.h>
@@ -78,7 +25,10 @@
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "SwitchALSMath.h"
 #include "SwitchBrightness.h"
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchRetainedService.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 #include "TegraPanel.h"
 #endif
 
@@ -87,8 +37,6 @@ using namespace switch_als;
 constexpr unsigned kBus = 2;
 constexpr uint8_t kSensor = 0x29;
 
-// BH1730FVC: a command byte 0x80 | register (auto-increment) or 0xe0 | special command (datasheet COMMAND; bh1730.c,
-// hekate als.h).
 enum : uint8_t {
     RegControl = 0x00,
     RegTiming = 0x01,
@@ -100,12 +48,17 @@ enum : uint8_t {
 constexpr uint8_t kCommand = 0x80, kSoftwareReset = 0xe4;
 constexpr uint8_t kPowerOn = 1u << 0, kAdcEnable = 1u << 1;
 
-constexpr unsigned kSupplyDeadlineMS = 20000;  // from start to SwitchTouch's first LDO6 (it powers up in ~60 ms)
-constexpr unsigned kErrorLimit = 20;           // samples in a row the sensor did not answer (about 2.3 s)
-constexpr unsigned kUnclaimedLimit = 300;      // samples with no IOHIDEventDriver on the HID device (about 35 s)
-constexpr uint64_t kOnDemandRefreshMS = 4000;  // refresh cached copyEvent reading before thermalmonitord's 5 s cadence
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
-constexpr unsigned kStatsSamples = 43;  // one log line per 5 s of samples
+constexpr uint32_t kCondLit = 1u << 0;
+constexpr uint32_t kCondSuspended = 1u << 1;
+constexpr uint32_t kCondSupply = 1u << 2;
+
+constexpr unsigned kSupplyDeadlineMS = 20000;
+constexpr uint32_t kDrainTimeoutMS = 500;
+constexpr unsigned kErrorLimit = 20;
+constexpr unsigned kUnclaimedLimit = 300;
+constexpr uint64_t kOnDemandRefreshMS = 4000;
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+constexpr unsigned kStatsSamples = 43;
 #endif
 
 constexpr unsigned kSetTimeStamp = 17, kSetType = 19, kSetIntegerValue = 24;
@@ -117,27 +70,56 @@ template <typename R, typename... A> R vcall(OSObject *object, unsigned slot, A.
                                                                                                             args...);
 }
 
-int writeRegister(uint8_t reg, uint8_t value)
-{
-    return tegra_i2c_write(kBus, kSensor, kCommand | reg, &value, 1);
-}
-
 uint64_t msSince(uint64_t then)
 {
     const uint64_t now = mach_absolute_time();
-    if (now <= then)
-        return 0;
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(now - then, &ns);
-    return ns / 1000000;
+    return now > then ? switch_abs_to_ms(now - then) : 0;
 }
 
-// For the line that turns the sensor off: its supplies as they are now (L4T tegra210b01-fric-power-tree.dtsi
-// bh1730fvc@29: als-vid = MAX77620 LDO6, als-vdd = vdd-3v3 = MAX77620 GPIO3 as an FPS output). LDO6_CFG 7:6 is the
-// power mode (3 = on) and 5:0 the voltage (42 = 2.9 V), LDO6_CFG2 bit 3 its power-OK, FPS_LDO6 7:6 its sequencer
-// source (3 = none); CNFG_GPIO3 bit 3 the output and bit 2 the input level (valid as an input only), AME_GPIO bit 3
-// set when GPIO3 is the FPS output, FPS_GPIO3 its source and slots (hekate max77620.h, Linux max77620.h).
-void describeSupplies(char *buffer, size_t size)
+struct DiagWait {
+    IOLock *lock;
+    bool done;
+    int status;
+};
+
+void diagI2cComplete(void *ctx, int status)
+{
+    auto *wait = static_cast<DiagWait *>(ctx);
+    IOLockLock(wait->lock);
+    wait->status = status;
+    wait->done = true;
+    IOLockWakeup(wait->lock, wait, false);
+    IOLockUnlock(wait->lock);
+}
+
+int diagSubmitI2c(unsigned bus, uint8_t addr, const void *tx, size_t txLen, void *rx, size_t rxLen, IOLock *lock)
+{
+    struct tegra_i2c_request req = {};
+    DiagWait wait = {lock, false, TEGRA_I2C_EIO};
+    req.addr = addr;
+    req.tx = tx;
+    req.txlen = txLen;
+    req.rx = rx;
+    req.rxlen = rxLen;
+    req.complete = &diagI2cComplete;
+    req.ctx = &wait;
+    const int err = tegra_i2c_submit_async(bus, &req);
+    if (err != TEGRA_I2C_OK)
+        return err;
+    IOLockLock(lock);
+    while (!wait.done)
+        IOLockSleep(lock, &wait, THREAD_UNINT);
+    const int status = wait.status;
+    IOLockUnlock(lock);
+    return status;
+}
+
+int diagReadReg(unsigned bus, uint8_t addr, uint8_t reg, void *rx, size_t len, IOLock *lock)
+{
+    return diagSubmitI2c(bus, addr, &reg, 1, rx, len, lock);
+}
+
+void describeSupplies(char *buffer, size_t size, IOLock *lock)
 {
     constexpr unsigned kPmicBus = 5;
     constexpr uint8_t kPmic = 0x3c;
@@ -146,20 +128,17 @@ void describeSupplies(char *buffer, size_t size)
     constexpr uint8_t kAmeGpio = 0x40;
     constexpr uint8_t kFpsLdo6 = 0x4c;
     constexpr uint8_t kFpsGpio3 = 0x56;
-    uint8_t ldo[2] = {};  // LDO6_CFG and LDO6_CFG2 (0x30): one read
-    uint8_t gpio3 = 0;
-    uint8_t ame = 0;
-    uint8_t fps = 0;
-    uint8_t fpsGpio3 = 0;
-    int err = tegra_i2c_read(kPmicBus, kPmic, kLdo6Cfg, ldo, sizeof(ldo));
+    uint8_t ldo[2] = {};
+    uint8_t gpio3 = 0, ame = 0, fps = 0, fpsGpio3 = 0;
+    int err = diagReadReg(kPmicBus, kPmic, kLdo6Cfg, ldo, sizeof(ldo), lock);
     if (!err)
-        err = tegra_i2c_read(kPmicBus, kPmic, kGpio3, &gpio3, 1);
+        err = diagReadReg(kPmicBus, kPmic, kGpio3, &gpio3, 1, lock);
     if (!err)
-        err = tegra_i2c_read(kPmicBus, kPmic, kAmeGpio, &ame, 1);
+        err = diagReadReg(kPmicBus, kPmic, kAmeGpio, &ame, 1, lock);
     if (!err)
-        err = tegra_i2c_read(kPmicBus, kPmic, kFpsLdo6, &fps, 1);
+        err = diagReadReg(kPmicBus, kPmic, kFpsLdo6, &fps, 1, lock);
     if (!err)
-        err = tegra_i2c_read(kPmicBus, kPmic, kFpsGpio3, &fpsGpio3, 1);
+        err = diagReadReg(kPmicBus, kPmic, kFpsGpio3, &fpsGpio3, 1, lock);
     snprintf(buffer, size,
              "LDO6_CFG %#x (mode %u, %u mV) LDO6_CFG2 %#x (POK %u) FPS_LDO6 %#x, GPIO3 %#x AME %#x FPS_GPIO3 %#x (PMIC "
              "read %d)",
@@ -168,15 +147,7 @@ void describeSupplies(char *buffer, size_t size)
 }
 
 #if DEVELOPMENT || DEBUG
-// The bus itself, for the probe line after a sensor that never answered (only this driver uses I2C2, from this work
-// loop, and TegraI2C has just recovered it from a NACK, so it is idle):
-//   * SCL (PJ2) and SDA (PJ3) read as GPIO inputs (tegra_gpio_sample: released throughout; 1 = pulled up), with the
-//     pins' CNF/OE/OUT/IN as found; next to them SFIO-mode GPIO_IN of the working, mostly idle I2C1 (PJ1, PJ0) and
-//     I2C3 (PF0, PF1) lines, which shows whether that register means anything for a pin in SFIO mode.
-//   * The PMC's I/O rails (pmc_t210.h, Linux tegra210_io_pads): NO_IOPOWER, PWR_DET_VAL (1 = 3.3 V; Horizon's boot
-//     sets GPIO, AUDIO_HV, SPI_HV and SDMMC3 to 1.8 V, boot_change_voltage.cpp), IO_DPD_STATUS and IO_DPD2_STATUS.
-//   * Who answers on I2C2: a one-byte read of every address 0x08-0x77.
-void describeBus(char *buffer, size_t size)
+void describeBus(char *buffer, size_t size, IOLock *lock, const bool *stopping, const uint32_t *quiesceCount)
 {
     unsigned sclConfig = 0;
     unsigned sdaConfig = 0;
@@ -185,15 +156,17 @@ void describeBus(char *buffer, size_t size)
     const int controls[4] = {tegra_gpio_read(TEGRA_GPIO(J, 1)), tegra_gpio_read(TEGRA_GPIO(J, 0)),
                              tegra_gpio_read(TEGRA_GPIO(F, 0)), tegra_gpio_read(TEGRA_GPIO(F, 1))};
     uint32_t pmc[4] = {};
-    const uint32_t offsets[4] = {0x44, 0xe4, 0x1bc, 0x1c4};  // NO_IOPOWER, PWR_DET_VAL, IO_DPD(2)_STATUS
+    const uint32_t offsets[4] = {0x44, 0xe4, 0x1bc, 0x1c4};
     for (unsigned i = 0; i < 4; ++i)
         pmc[i] = switch_pmc_read(offsets[i]);
     char acks[64] = "";
     size_t used = 0;
     unsigned found = 0;
     for (uint8_t addr = 0x08; addr <= 0x77; ++addr) {
+        if (__atomic_load_n(stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(quiesceCount, __ATOMIC_ACQUIRE) != 0u)
+            break;
         uint8_t byte = 0;
-        if (tegra_i2c_transfer(kBus, addr, nullptr, 0, &byte, 1) != TEGRA_I2C_OK)
+        if (diagSubmitI2c(kBus, addr, nullptr, 0, &byte, 1, lock) != TEGRA_I2C_OK)
             continue;
         if (found++ < 10)
             used += static_cast<size_t>(snprintf(acks + used, sizeof(acks) - used, " 0x%02x", addr));
@@ -220,22 +193,67 @@ class SwitchALS : public IOService {
         Broken,
     };
 
-    IOTimerEventSource *clock = nullptr;        // every sampleUS while active
-    IOTimerEventSource *supplyCheck = nullptr;  // kSupplyDeadlineMS for SwitchTouch's first LDO6
-    IOInterruptEventSource *kick = nullptr;     // ReportInterval updated on IOHIDEventDriver's thread
+    enum class IoOp : uint8_t {
+        None,
+        InitBus,
+        ReadId,
+        SoftReset,
+        WriteGain,
+        WriteTiming,
+        WriteControlOn,
+        ReadData,
+        WriteNextGain,
+        WritePowerDown,
+    };
+
+    IOTimerEventSource *clock = nullptr;
+    IOTimerEventSource *supplyCheck = nullptr;
+    IOInterruptEventSource *kick = nullptr;
     IOService *hid = nullptr;
+    IOLock *callbackLock = nullptr;
+    thread_call_t initCall = nullptr;
+    thread_call_t diagCall = nullptr;
 
     struct CachedSample {
-        uint32_t seq = 0;  // odd while updating on the work loop; even when consistent
+        uint32_t seq = 0;
         uint64_t timestamp = 0;
         uint32_t level = 0;
         uint32_t visible = 0;
         uint32_t ir = 0;
     };
 
-    // Written by reportIntervalSet / copyEvent (caller thread), consumed on this work loop.
+    // Written by callers off-workloop, consumed on this work loop.
+    uint32_t desiredConditions = kCondLit;
     uint32_t requestedSampleUS = 0;
+    uint32_t quiesceCount = 0;
+    bool intervalDirty = false;
     bool oneShotRequested = false;
+    bool stopping = false;
+
+    // Async I2C2 / init handoff.
+    struct tegra_i2c_request i2cReq = {};
+    uint8_t i2cBuf[4] = {};
+    uint8_t txVal = 0;
+    uint8_t partId = 0;
+    uint8_t pendingNextGain = 0;
+    IoOp ioOp = IoOp::None;
+    uint32_t ioDoneSeq = 0;
+    bool ioInFlight = false;
+    bool ioCompleted = false;
+    int ioStatus = TEGRA_I2C_OK;
+    bool busInitialized = false;
+    bool powerDownPending = false;
+    bool samplePending = false;
+    bool pendingOneShotFinish = false;
+    bool inKick = false;
+    bool kickAgain = false;
+
+    // Diagnostics handoff (off-workloop via diagCall).
+    int diagErr = 0;
+    unsigned diagErrors = 0;
+    uint64_t diagSupplyMs = 0;
+    bool diagIdentified = false;
+    bool diagScheduled = false;
 
     // Published on the work loop, read lock-free by copyEvent (client thread).
     CachedSample cached = {};
@@ -247,69 +265,143 @@ class SwitchALS : public IOService {
     unsigned gain = 2;  // 64x, as bh1730_init_config and hekate
     unsigned errors = 0, unclaimed = 0, skip = 0;
     bool lit = true, suspended = false, supply = false, identified = false;
-    bool supplied = false;  // LDO6 has come on at least once
-    uint64_t supplyAt = 0;  // when LDO6 last came on (switch_als_supply)
-    uint32_t sampleUS = 0;  // 0 until a client sets ReportInterval > 0
+    bool supplied = false;
+    uint64_t supplyAt = 0;
+    uint32_t sampleUS = 0;
+    uint32_t pollUS = 0;
+    unsigned steadyCount = 0;
     bool oneShot = false;
     unsigned oneShotSteps = 0;
     bool hasDispatched = false;
     uint32_t lastLevel = 0;
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
     unsigned samples = 0, luxMin = ~0u, luxMax = 0;
-    unsigned loggedLux = 0, loggedGain = ~0u;  // the last line's (noteStats); ~0u: none yet
+    unsigned loggedLux = 0, loggedGain = ~0u;
     int loggedPanel = -1;
 #endif
 
     static void ticked(OSObject *owner, IOTimerEventSource *sender);
-    static void intervalChanged(OSObject *owner, IOInterruptEventSource *sender, int count);
+    static void kickFired(OSObject *owner, IOInterruptEventSource *sender, int count);
     static void reportIntervalSet(void *context, const uint8_t *report, size_t length);
     static OSObject *copyEvent(void *context);
     static OSObject *makeEvent(uint32_t level, uint32_t visible, uint32_t ir, uint64_t timestamp,
                                const char **why = nullptr);
     static void supplyLate(OSObject *owner, IOTimerEventSource *sender);
+    static void i2cComplete(void *ctx, int status);
+    static void initWorker(thread_call_param_t arg, thread_call_param_t);
+    static void diagWorker(thread_call_param_t arg, thread_call_param_t);
+
+    void kickWorkLoop();
+    void drainKick();
+    void processKick();
+    bool quiescing() const;
+    void quiesceCondition(uint32_t bit, bool value);
     void armClock(IOTimerEventSource *sender, uint32_t intervalUS);
+    void rearmClock();
+
+    uint32_t effectiveSampleUS() const
+    {
+        return sampleUS ? sampleUS : kSampleUS;
+    }
+
+    void resetBackoff()
+    {
+        steadyCount = 0;
+        pollUS = effectiveSampleUS();
+    }
+
     void update();
     void giveUp();
-    int configure();
-    void sample();
+    void startBusInit();
+    void startRegRead(IoOp op, uint8_t reg, size_t len);
+    void startRegWrite(IoOp op, uint8_t cmdByte, const uint8_t *val, size_t len);
+    void startConfigure();
+    void startPowerDown();
+    void handleIoComplete(IoOp op, int status);
+    void handleConfigureStep(IoOp op, int status);
+    void handleSampleData(int status);
+    void handleNextGain(int status);
     void failed(int err);
     void recordSample(uint32_t level, uint32_t visible, uint32_t ir, uint64_t timestamp);
     bool readCachedSample(uint32_t &level, uint32_t &visible, uint32_t &ir, uint64_t &timestamp) const;
     void dispatch(uint32_t level, uint32_t visible, uint32_t ir, uint64_t timestamp);
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
     void noteStats(uint32_t level, uint32_t visible, uint32_t ir);
 #endif
-    void setCondition(bool SwitchALS::*condition, bool value);
+    void setCondition(uint32_t bit, bool value);
+    void teardownHidAndSources();
 
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
 
     void setLit(bool on)
     {
-        setCondition(&SwitchALS::lit, on);
+        setCondition(kCondLit, on);
     }
 
     void setSuspended(bool on)
     {
-        setCondition(&SwitchALS::suspended, on);
+        if (on)
+            quiesceCondition(kCondSuspended, true);
+        else
+            setCondition(kCondSuspended, false);
     }
 
     void setSupply(bool on)
     {
-        setCondition(&SwitchALS::supply, on);
+        if (on)
+            setCondition(kCondSupply, true);
+        else
+            quiesceCondition(kCondSupply, false);
     }
 
     bool published() const
     {
-        return hid != nullptr;
+        return __atomic_load_n(&hid, __ATOMIC_ACQUIRE) != nullptr;
     }
 };
 
 OSDefineMetaClassAndStructors(SwitchALS, IOService)
 
-    static SwitchALS *volatile gALS;
-static volatile bool gSupply;  // LDO6 as SwitchTouch last reported it, for a report that comes before start
+    namespace
+{
+    SwitchALS *gALS = nullptr;
+    IOSimpleLock *gAlsLock = nullptr;
+    IOLock *gAlsStartLock = nullptr;
+    bool gSupply = false;
+
+    IOSimpleLock *ensureAlsLock()
+    {
+        return switch_lazy_simple_lock(gAlsLock);
+    }
+
+    IOLock *ensureAlsStartLock()
+    {
+        return switch_lazy_lock(gAlsStartLock);
+    }
+
+    SwitchALS *retainALS()
+    {
+        return switch_retained_service_retain<SwitchALS, __ATOMIC_SEQ_CST>(gAlsLock, gALS);
+    }
+
+    void clearALS(SwitchALS * self)
+    {
+        switch_retained_service_clear<SwitchALS, __ATOMIC_SEQ_CST>(gAlsLock, gALS, self);
+    }
+}  // namespace
+
+void SwitchALS::kickWorkLoop()
+{
+    if (!callbackLock)
+        return;
+    IOLockLock(callbackLock);
+    if (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && kick)
+        kick->interruptOccurred(nullptr, nullptr, 0);
+    IOLockUnlock(callbackLock);
+}
 
 void SwitchALS::armClock(IOTimerEventSource *sender, uint32_t intervalUS)
 {
@@ -321,9 +413,128 @@ void SwitchALS::armClock(IOTimerEventSource *sender, uint32_t intervalUS)
     sender->setTimeout(kIOTimeOptionsWithLeeway, intervalAbs, leewayAbs);
 }
 
-// Work loop. The sensor samples while a client has asked for a nonzero ReportInterval (or an on-demand copyEvent
-// conversion is pending), the panel is lit (or waking), the console awake and LDO6 on; otherwise it is powered down
-// (RegControl = 0) and its timer is off.
+void SwitchALS::rearmClock()
+{
+    if ((state == State::Configuring || state == State::Running) && clock) {
+        const uint32_t interval = sampleUS && pollUS ? pollUS : effectiveSampleUS();
+        armClock(clock, interval);
+    }
+}
+
+bool SwitchALS::quiescing() const
+{
+    return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&quiesceCount, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void SwitchALS::i2cComplete(void *ctx, int status)
+{
+    auto *self = static_cast<SwitchALS *>(ctx);
+    if (self->callbackLock) {
+        IOLockLock(self->callbackLock);
+        __atomic_store_n(&self->ioStatus, status, __ATOMIC_RELEASE);
+        __atomic_store_n(&self->ioCompleted, true, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&self->ioDoneSeq, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(self->callbackLock, &self->ioDoneSeq, false);
+        if (!__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) && self->kick)
+            self->kick->interruptOccurred(nullptr, nullptr, 0);
+        IOLockUnlock(self->callbackLock);
+    }
+    self->release();
+}
+
+void SwitchALS::initWorker(thread_call_param_t arg, thread_call_param_t)
+{
+    auto *self = static_cast<SwitchALS *>(arg);
+    const int err = self->quiescing() ? TEGRA_I2C_ENOTREADY : tegra_i2c_init(kBus);
+    i2cComplete(self, err);
+}
+
+void SwitchALS::diagWorker(thread_call_param_t arg, thread_call_param_t)
+{
+    auto *self = static_cast<SwitchALS *>(arg);
+    IOLock *waitLock = IOLockAlloc();
+    if (waitLock && !self->quiescing()) {
+        char line[400] = "";
+        describeSupplies(line, sizeof(line), waitLock);
+        IOLog("SwitchALS: off: BH1730 on I2C2 0x29 %s: I2C error %d (%s) %u times in a row, LDO6 on for %llu ms; %s\n",
+              self->diagIdentified ? "stopped answering" : "never answered", self->diagErr,
+              self->diagErr == TEGRA_I2C_ENACK ? "no ACK" : "bus fault", self->diagErrors, self->diagSupplyMs, line);
+#if DEVELOPMENT || DEBUG
+        if (!self->quiescing()) {
+            tegra_i2c_describe(kBus, line, sizeof(line));
+            IOLog("SwitchALS: %s\n", line);
+            if (!self->diagIdentified && !self->quiescing()) {
+                describeBus(line, sizeof(line), waitLock, &self->stopping, &self->quiesceCount);
+                IOLog("SwitchALS: probe: %s\n", line);
+            }
+        }
+#endif
+    }
+    if (waitLock)
+        IOLockFree(waitLock);
+    self->release();
+}
+
+void SwitchALS::startBusInit()
+{
+    ioOp = IoOp::InitBus;
+    ioInFlight = true;
+    retain();
+    if (thread_call_enter(initCall))
+        release();
+}
+
+void SwitchALS::startRegRead(IoOp op, uint8_t reg, size_t len)
+{
+    ioOp = op;
+    ioInFlight = true;
+    retain();
+    const int err = tegra_i2c_read_async(kBus, &i2cReq, kSensor, kCommand | reg, i2cBuf, len, &i2cComplete, this);
+    if (err != TEGRA_I2C_OK) {
+        ioInFlight = false;
+        ioOp = IoOp::None;
+        release();
+        handleIoComplete(op, err);
+    }
+}
+
+void SwitchALS::startRegWrite(IoOp op, uint8_t cmdByte, const uint8_t *val, size_t len)
+{
+    ioOp = op;
+    ioInFlight = true;
+    retain();
+    const int err = tegra_i2c_write_async(kBus, &i2cReq, kSensor, cmdByte, val, len, &i2cComplete, this);
+    if (err != TEGRA_I2C_OK) {
+        ioInFlight = false;
+        ioOp = IoOp::None;
+        release();
+        handleIoComplete(op, err);
+    }
+}
+
+void SwitchALS::startPowerDown()
+{
+    powerDownPending = false;
+    txVal = 0;
+    startRegWrite(IoOp::WritePowerDown, kCommand | RegControl, &txVal, 1);
+}
+
+void SwitchALS::startConfigure()
+{
+    if (ioInFlight)
+        return;
+    if (!busInitialized) {
+        startBusInit();
+        return;
+    }
+    if (!identified) {
+        startRegRead(IoOp::ReadId, RegId, 1);
+        return;
+    }
+    txVal = static_cast<uint8_t>(gain);
+    startRegWrite(IoOp::WriteGain, kCommand | RegGain, &txVal, 1);
+}
+
 void SwitchALS::update()
 {
     if (state == State::Broken) {
@@ -346,81 +557,190 @@ void SwitchALS::update()
         const bool wasRunning = state == State::Running;
         state = State::Off;
         oneShot = false;
+        samplePending = false;
         __atomic_store_n(&oneShotRequested, false, __ATOMIC_RELEASE);
         hasDispatched = false;
+        resetBackoff();
         clock->cancelTimeout();
-        if (wasRunning)
-            (void)writeRegister(RegControl, 0);  // power down; a sensor that is gone shows on the next start
+        if (wasRunning) {
+            if (ioInFlight)
+                powerDownPending = true;
+            else
+                startPowerDown();
+        }
         return;
     }
     if (state != State::Off)
         return;
     errors = 0;
     hasDispatched = false;
+    resetBackoff();
+    powerDownPending = false;
     state = State::Configuring;
     clock->setTimeoutUS(kFirstSampleUS);
-    const int err = configure();
-    if (err) {
-        failed(err);  // the first tick tries again
-    } else {
-        state = State::Running;
-    }
+    startConfigure();
 }
 
-// Work loop. The ALS is not worth a boot: a part that is not a BH1730, a sensor that does not answer, a supply that
-// never comes and an event path nothing takes each log one line (the caller's) and leave the sensor off; a lost
-// display interrupt still panics.
 void SwitchALS::giveUp()
 {
     const bool wasRunning = state == State::Running;
     state = State::Broken;
     oneShot = false;
+    samplePending = false;
     __atomic_store_n(&oneShotRequested, false, __ATOMIC_RELEASE);
     __atomic_store_n(&copyReady, false, __ATOMIC_RELEASE);
     __atomic_store_n(&streaming, false, __ATOMIC_RELEASE);
     hasDispatched = false;
     clock->cancelTimeout();
-    if (wasRunning)
-        (void)writeRegister(RegControl, 0);
+    if (wasRunning) {
+        if (ioInFlight)
+            powerDownPending = true;
+        else
+            startPowerDown();
+    }
 }
 
-// First contact, once LDO6 has been on for at least 12 ms (switch_als_supply): I2C2 up (TegraI2C: pinmux, drive,
-// clock, controller, bus clear; idempotent), the part identified and reset (the datasheet's special command, one byte;
-// all registers to default, powered down), then gain, integration time and continuous conversion (bh1730_power_on and
-// bh1730_init_config, hekate als_power_on). Later contacts (after LDO6 or SC7) only set it up again. The sensor is
-// powered down until the last write (reset, LDO6 off, or update()'s power-down), so its first conversion is already
-// this configuration's. Nothing touches the hardware before this.
-int SwitchALS::configure()
+void SwitchALS::handleConfigureStep(IoOp op, int status)
 {
-    int err = 0;
-    if (!identified) {
-        uint8_t id = 0;
-        err = tegra_i2c_init(kBus);
-        if (err)
-            return err;
-        err = tegra_i2c_read(kBus, kSensor, kCommand | RegId, &id, 1);
-        if (err)
-            return err;
-        // BH1730FVC PART_ID: part number 0111 in bits 7:4.
-        if ((id >> 4) != 7) {
-            IOLog("SwitchALS: off: I2C2 0x29 is not a BH1730 (id %#x)\n", id);
-            state = State::Broken;
-            return -1;
+    if (status != TEGRA_I2C_OK) {
+        failed(status);
+        return;
+    }
+    switch (op) {
+    case IoOp::InitBus:
+        busInitialized = true;
+        startRegRead(IoOp::ReadId, RegId, 1);
+        return;
+    case IoOp::ReadId:
+        partId = i2cBuf[0];
+        if ((partId >> 4) != 7) {
+            IOLog("SwitchALS: off: I2C2 0x29 is not a BH1730 (id %#x)\n", partId);
+            giveUp();
+            return;
         }
-        err = tegra_i2c_write(kBus, kSensor, kSoftwareReset, nullptr, 0);
-        if (err)
-            return err;
+        startRegWrite(IoOp::SoftReset, kSoftwareReset, nullptr, 0);
+        return;
+    case IoOp::SoftReset:
         identified = true;
         IOLog("SwitchALS: started (BH1730 id %#x after %u failed tries, LDO6 on for %llu ms; a sample every %u us)\n",
-              id, errors, msSince(supplyAt), sampleUS);
+              partId, errors, msSince(supplyAt), effectiveSampleUS());
+        txVal = static_cast<uint8_t>(gain);
+        startRegWrite(IoOp::WriteGain, kCommand | RegGain, &txVal, 1);
+        return;
+    case IoOp::WriteGain:
+        txVal = static_cast<uint8_t>(256 - kCycles);
+        startRegWrite(IoOp::WriteTiming, kCommand | RegTiming, &txVal, 1);
+        return;
+    case IoOp::WriteTiming:
+        txVal = kPowerOn | kAdcEnable;
+        startRegWrite(IoOp::WriteControlOn, kCommand | RegControl, &txVal, 1);
+        return;
+    case IoOp::WriteControlOn:
+        skip = 0;
+        errors = 0;
+        state = State::Running;
+        if (samplePending) {
+            samplePending = false;
+            startRegRead(IoOp::ReadData, RegData0, 4);
+        }
+        return;
+    default:
+        return;
     }
-    err = writeRegister(RegGain, static_cast<uint8_t>(gain));
-    if (!err)
-        err = writeRegister(RegTiming, static_cast<uint8_t>(256 - kCycles));
-    if (!err)
-        err = writeRegister(RegControl, kPowerOn | kAdcEnable);
-    skip = 0;
-    return err;
+}
+
+void SwitchALS::handleSampleData(int status)
+{
+    if (status != TEGRA_I2C_OK) {
+        failed(status);
+        rearmClock();
+        return;
+    }
+    errors = 0;
+    if (skip) {
+        --skip;
+        rearmClock();
+        return;
+    }
+    const uint32_t visible = static_cast<uint32_t>(i2cBuf[1]) << 8 | i2cBuf[0];
+    const uint32_t ir = static_cast<uint32_t>(i2cBuf[3]) << 8 | i2cBuf[2];
+    bool valid = false;
+    if (!saturated(visible, ir) || gain == 0) {
+        valid = true;
+        const uint32_t level = lux(visible, ir, gain);
+        const uint64_t now = mach_absolute_time();
+        recordSample(level, visible, ir, now);
+        if (sampleUS > 0) {
+            if (shouldReport(hasDispatched, lastLevel, level)) {
+                dispatch(level, visible, ir, now);
+                resetBackoff();
+            } else {
+                ++steadyCount;
+                pollUS = nextPollIntervalUS(sampleUS, pollUS, steadyCount);
+            }
+        }
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
+        if (sampleUS > 0)
+            noteStats(level, visible, ir);
+#endif
+    }
+    if (state != State::Running)
+        return;
+    const unsigned next = nextGain(gain, visible, ir);
+    const bool finishOneShot = oneShot && sampleUS == 0 && (valid || ++oneShotSteps >= kGains);
+    if (next != gain) {
+        pendingNextGain = static_cast<uint8_t>(next);
+        pendingOneShotFinish = finishOneShot;
+        txVal = pendingNextGain;
+        startRegWrite(IoOp::WriteNextGain, kCommand | RegGain, &txVal, 1);
+        return;
+    }
+    if (finishOneShot) {
+        oneShot = false;
+        update();
+        return;
+    }
+    rearmClock();
+}
+
+void SwitchALS::handleNextGain(int status)
+{
+    if (status == TEGRA_I2C_OK) {
+        gain = pendingNextGain;
+        skip = 1;
+        resetBackoff();
+    }
+    const bool finishOneShot = pendingOneShotFinish;
+    pendingOneShotFinish = false;
+    if (finishOneShot && oneShot && sampleUS == 0) {
+        oneShot = false;
+        update();
+        return;
+    }
+    rearmClock();
+}
+
+void SwitchALS::handleIoComplete(IoOp op, int status)
+{
+    if (op == IoOp::WritePowerDown) {
+        if (state == State::Configuring)
+            startConfigure();
+        return;
+    }
+    if (state == State::Off || state == State::Broken) {
+        if (powerDownPending || (op == IoOp::WriteControlOn && status == TEGRA_I2C_OK))
+            startPowerDown();
+        return;
+    }
+    if (op == IoOp::ReadData) {
+        handleSampleData(status);
+        return;
+    }
+    if (op == IoOp::WriteNextGain) {
+        handleNextGain(status);
+        return;
+    }
+    handleConfigureStep(op, status);
 }
 
 OSObject *SwitchALS::makeEvent(uint32_t level, uint32_t visible, uint32_t ir, uint64_t timestamp, const char **why)
@@ -432,7 +752,6 @@ OSObject *SwitchALS::makeEvent(uint32_t level, uint32_t visible, uint32_t ir, ui
         return nullptr;
     }
     vcall<void, uint32_t>(event, kSetType, kAmbientLightType);
-    // initWithType allocates the event data; without it every accessor would dereference null.
     if (!*reinterpret_cast<void *const *>(reinterpret_cast<const uint8_t *>(event) + 0x10)) {
         event->release();
         if (why)
@@ -481,28 +800,27 @@ bool SwitchALS::readCachedSample(uint32_t &level, uint32_t &visible, uint32_t &i
     return false;
 }
 
-// Client thread (possibly holding IOHIDEventDriver's command gate): never wait or touch I2C directly.
 OSObject *SwitchALS::copyEvent(void *context)
 {
     auto *self = static_cast<SwitchALS *>(context);
-    if (!__atomic_load_n(&self->copyReady, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) || !__atomic_load_n(&self->copyReady, __ATOMIC_ACQUIRE))
         return nullptr;
-    uint32_t level = 0;
-    uint32_t visible = 0;
-    uint32_t ir = 0;
+    uint32_t level = 0, visible = 0, ir = 0;
     uint64_t stamp = 0;
     const bool have = self->readCachedSample(level, visible, ir, stamp);
     const bool isStreaming = __atomic_load_n(&self->streaming, __ATOMIC_RELAXED);
     const bool stale = !have || msSince(stamp) >= kOnDemandRefreshMS;
     if (!isStreaming && stale && !__atomic_load_n(&self->oneShotRequested, __ATOMIC_RELAXED)) {
         __atomic_store_n(&self->oneShotRequested, true, __ATOMIC_RELEASE);
-        self->kick->interruptOccurred(nullptr, nullptr, 0);
+        self->kickWorkLoop();
     }
     return have ? makeEvent(level, visible, ir, stamp) : nullptr;
 }
 
 void SwitchALS::dispatch(uint32_t level, uint32_t visible, uint32_t ir, uint64_t timestamp)
 {
+    if (!hid)
+        return;
     const char *why = nullptr;
     OSObject *event = makeEvent(level, visible, ir, timestamp, &why);
     if (!event) {
@@ -510,7 +828,6 @@ void SwitchALS::dispatch(uint32_t level, uint32_t visible, uint32_t ir, uint64_t
         giveUp();
         return;
     }
-    // kIOReturnNotReady until IOHIDEventDriver has started on the device; CoreBrightness never sees the sensor without it.
     const IOReturn status = switch_hid_dispatch_event(hid, event);
     event->release();
     if (status == kIOReturnSuccess) {
@@ -524,10 +841,7 @@ void SwitchALS::dispatch(uint32_t level, uint32_t visible, uint32_t ir, uint64_t
     }
 }
 
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
-// To the log only: what the sensor saw over the last 5 s, and the panel level it saw it at, only when that changed
-// since the last line (gain, panel level, or a reading more than an eighth, at least 2 lux, off the last line's
-// lux), so a lit screen in steady light writes no line every 5 s.
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
 void SwitchALS::noteStats(uint32_t level, uint32_t visible, uint32_t ir)
 {
     if (level < luxMin)
@@ -553,116 +867,111 @@ void SwitchALS::noteStats(uint32_t level, uint32_t visible, uint32_t ir)
 }
 #endif
 
-// Work loop: a transfer to the sensor failed. kErrorLimit in a row turn it off with one line on the supplies. Debug
-// kernels add one on the bus and the controller's last failure (TegraI2C) and, if it never answered, one on the lines,
-// the PMC's rails and whoever answers on I2C2 (describeBus, a read of every address). The sampling is stopped first, so
-// the probe runs on an idle bus.
 void SwitchALS::failed(int err)
 {
     if (state == State::Broken) {
-        giveUp();  // configure() logged why
+        giveUp();
         return;
     }
     if (++errors < kErrorLimit)
         return;
     giveUp();
-    char line[400];
-    describeSupplies(line, sizeof(line));
-    IOLog("SwitchALS: off: BH1730 on I2C2 0x29 %s: I2C error %d (%s) %u times in a row, LDO6 on for %llu ms; %s\n",
-          identified ? "stopped answering" : "never answered", err, err == TEGRA_I2C_ENACK ? "no ACK" : "bus fault",
-          errors, msSince(supplyAt), line);
-#if DEVELOPMENT || DEBUG
-    tegra_i2c_describe(kBus, line, sizeof(line));
-    IOLog("SwitchALS: %s\n", line);
-    if (identified)
+    if (diagScheduled || !diagCall || quiescing())
         return;
-    describeBus(line, sizeof(line));
-    IOLog("SwitchALS: probe: %s\n", line);
-#endif
+    diagScheduled = true;
+    diagErr = err;
+    diagErrors = errors;
+    diagSupplyMs = msSince(supplyAt);
+    diagIdentified = identified;
+    retain();
+    if (thread_call_enter(diagCall))
+        release();
 }
 
-// Work loop, every sampleUS while active. A sensor update() could not set up is set up here.
-void SwitchALS::sample()
-{
-    uint8_t data[4] = {};  // DATA0 (visible) and DATA1 (infrared), little endian, in one auto-increment read
-    const bool wasConfiguring = state == State::Configuring;
-    const int err =
-        wasConfiguring ? configure() : tegra_i2c_read(kBus, kSensor, kCommand | RegData0, data, sizeof(data));
-    if (err) {
-        failed(err);
-        return;
-    }
-    errors = 0;
-    if (wasConfiguring) {
-        state = State::Running;
-        return;
-    }
-    if (skip) {
-        --skip;
-        return;
-    }
-    const uint32_t visible = static_cast<uint32_t>(data[1]) << 8 | data[0];
-    const uint32_t ir = static_cast<uint32_t>(data[3]) << 8 | data[2];
-    bool valid = false;
-    if (!saturated(visible, ir) || gain == 0) {  // a clipped reading at a higher gain only steps the gain down
-        valid = true;
-        const uint32_t level = lux(visible, ir, gain);
-        const uint64_t now = mach_absolute_time();
-        recordSample(level, visible, ir, now);
-        if (sampleUS > 0 && shouldReport(hasDispatched, lastLevel, level))
-            dispatch(level, visible, ir, now);
-#if defined(SWITCH_STATS_POWER) && SWITCH_STATS_POWER
-        if (sampleUS > 0)
-            noteStats(level, visible, ir);
-#endif
-    }
-
-    const unsigned next = nextGain(gain, visible, ir);
-    if (next != gain && !writeRegister(RegGain, static_cast<uint8_t>(next))) {
-        gain = next;
-        skip = 1;  // the conversion in flight finishes at the old gain
-    }
-    if (oneShot && sampleUS == 0 && (valid || ++oneShotSteps >= kGains)) {
-        oneShot = false;
-        update();
-    }
-}
-
-void SwitchALS::ticked(OSObject *owner, IOTimerEventSource *sender)
+void SwitchALS::ticked(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchALS *>(owner);
     if (self->state != State::Configuring && self->state != State::Running)
         return;
-    self->armClock(sender, self->sampleUS ? self->sampleUS : kSampleUS);
-    self->sample();
+    if (self->ioInFlight) {
+        self->samplePending = true;
+        return;
+    }
+    if (self->state == State::Configuring) {
+        self->rearmClock();
+        self->startConfigure();
+        return;
+    }
+    self->startRegRead(IoOp::ReadData, RegData0, 4);
 }
 
-void SwitchALS::intervalChanged(OSObject *owner, IOInterruptEventSource *, int)
+void SwitchALS::processKick()
 {
-    auto *self = static_cast<SwitchALS *>(owner);
-    const uint32_t prev = self->sampleUS;
-    const uint32_t next = __atomic_load_n(&self->requestedSampleUS, __ATOMIC_ACQUIRE);
-    self->sampleUS = next;
-    if (next > 0)
-        self->hasDispatched = false;
-    if (next == 0 && __atomic_load_n(&self->oneShotRequested, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&self->oneShotRequested, false, __ATOMIC_RELAXED);
-        if (!self->oneShot && self->lit && !self->suspended && self->supply && self->state != State::Broken) {
-            self->oneShot = true;
-            self->oneShotSteps = 0;
+    if (__atomic_exchange_n(&ioCompleted, false, __ATOMIC_ACQ_REL)) {
+        const IoOp completedOp = ioOp;
+        ioOp = IoOp::None;
+        ioInFlight = false;
+        handleIoComplete(completedOp, __atomic_load_n(&ioStatus, __ATOMIC_ACQUIRE));
+    }
+    const uint32_t cond = __atomic_load_n(&desiredConditions, __ATOMIC_ACQUIRE);
+    const bool nextLit = (cond & kCondLit) != 0;
+    const bool nextSuspended = (cond & kCondSuspended) != 0;
+    const bool nextSupply = (cond & kCondSupply) != 0;
+    if (nextSupply && !supply) {
+        supplyAt = mach_absolute_time();
+        supplied = true;
+        if (supplyCheck)
+            supplyCheck->cancelTimeout();
+    }
+    lit = nextLit;
+    suspended = nextSuspended;
+    supply = nextSupply;
+
+    const uint32_t prev = sampleUS;
+    const uint32_t prevPoll = pollUS;
+    const bool intervalUpdated = __atomic_exchange_n(&intervalDirty, false, __ATOMIC_ACQ_REL);
+    const uint32_t next = __atomic_load_n(&requestedSampleUS, __ATOMIC_ACQUIRE);
+    sampleUS = next;
+    if (intervalUpdated && next > 0) {
+        hasDispatched = false;
+        resetBackoff();
+    }
+    if (next == 0 && __atomic_load_n(&oneShotRequested, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&oneShotRequested, false, __ATOMIC_RELAXED);
+        if (!oneShot && lit && !suspended && supply && state != State::Broken) {
+            oneShot = true;
+            oneShotSteps = 0;
         }
     }
-    self->update();
-    if ((self->state == State::Running || self->state == State::Configuring) && prev > 0 && next > 0 && next < prev)
-        self->armClock(self->clock, next);
+    update();
+    if (intervalUpdated && (state == State::Running || state == State::Configuring) && prev > 0 && next > 0 &&
+        (next < prev || next < prevPoll))
+        armClock(clock, next);
 }
 
-// The Report Interval feature (report 1: a 32-bit microsecond count), on IOHIDEventDriver's thread: 0 stops and powers
-// down the sensor; nonzero starts/re-paces on this work loop, clamped at kSampleUS (logged once).
+void SwitchALS::drainKick()
+{
+    if (inKick) {
+        kickAgain = true;
+        return;
+    }
+    inKick = true;
+    do {
+        kickAgain = false;
+        processKick();
+    } while (kickAgain);
+    inKick = false;
+}
+
+void SwitchALS::kickFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    static_cast<SwitchALS *>(owner)->drainKick();
+}
+
 void SwitchALS::reportIntervalSet(void *context, const uint8_t *report, size_t length)
 {
     auto *self = static_cast<SwitchALS *>(context);
-    if (length < 5)
+    if (__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) || length < 5)
         return;
     const uint32_t asked = static_cast<uint32_t>(report[1]) | static_cast<uint32_t>(report[2]) << 8 |
                            static_cast<uint32_t>(report[3]) << 16 | static_cast<uint32_t>(report[4]) << 24;
@@ -674,10 +983,10 @@ void SwitchALS::reportIntervalSet(void *context, const uint8_t *report, size_t l
         interval = kSampleUS;
     }
     __atomic_store_n(&self->requestedSampleUS, interval, __ATOMIC_RELEASE);
-    self->kick->interruptOccurred(nullptr, nullptr, 0);
+    __atomic_store_n(&self->intervalDirty, true, __ATOMIC_RELEASE);
+    self->kickWorkLoop();
 }
 
-// Work loop: SwitchTouch never turned LDO6 on (it did not start, or the panel never came up).
 void SwitchALS::supplyLate(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = static_cast<SwitchALS *>(owner);
@@ -689,115 +998,261 @@ void SwitchALS::supplyLate(OSObject *owner, IOTimerEventSource *)
     self->giveUp();
 }
 
-// Thread context: the panel goes dark or lights up (SwitchBacklight), the console sleeps or wakes (SwitchSuspend), or
-// LDO6 comes or goes (SwitchTouch).
-void SwitchALS::setCondition(bool SwitchALS::*condition, bool value)
+void SwitchALS::setCondition(uint32_t bit, bool value)
 {
-    struct Change {
-        bool SwitchALS::*condition;
-        bool value;
-    } change = {condition, value};
+    if (value)
+        __atomic_fetch_or(&desiredConditions, bit, __ATOMIC_ACQ_REL);
+    else
+        __atomic_fetch_and(&desiredConditions, ~bit, __ATOMIC_ACQ_REL);
+    kickWorkLoop();
+}
 
-    loop->runAction(
-        [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
-            auto *self = static_cast<SwitchALS *>(owner);
-            const auto *change = static_cast<const Change *>(arg);
-            if (change->condition == &SwitchALS::supply && change->value && !self->supply) {
-                self->supplyAt = mach_absolute_time();
-                self->supplied = true;
-                self->supplyCheck->cancelTimeout();
+void SwitchALS::quiesceCondition(uint32_t bit, bool value)
+{
+    __atomic_fetch_add(&quiesceCount, 1u, __ATOMIC_ACQ_REL);
+    if (value)
+        __atomic_fetch_or(&desiredConditions, bit, __ATOMIC_ACQ_REL);
+    else
+        __atomic_fetch_and(&desiredConditions, ~bit, __ATOMIC_ACQ_REL);
+
+    struct DrainStep {
+        uint32_t seenSeq = 0;
+        IoOp activeOp = IoOp::None;
+        bool cancelInit = false;
+        bool inFlight = false;
+    };
+
+    auto stepOnLoop = [this](DrainStep &step) {
+        if (!loop)
+            return;
+        loop->runAction(
+            [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchALS *>(owner);
+                auto *st = static_cast<DrainStep *>(arg);
+                if (st->cancelInit && self->ioInFlight && self->ioOp == IoOp::InitBus) {
+                    self->ioInFlight = false;
+                    self->ioOp = IoOp::None;
+                    self->powerDownPending = false;
+                }
+                st->seenSeq = __atomic_load_n(&self->ioDoneSeq, __ATOMIC_ACQUIRE);
+                self->drainKick();
+                st->inFlight = self->ioInFlight;
+                st->activeOp = self->ioOp;
+                return kIOReturnSuccess;
+            },
+            this, &step);
+    };
+
+    DrainStep step = {};
+    stepOnLoop(step);
+    const bool cancelledInit = initCall && thread_call_cancel_wait(initCall);
+    if (cancelledInit)
+        release();
+    if (diagCall && thread_call_cancel_wait(diagCall))
+        release();
+    if (cancelledInit) {
+        step.cancelInit = true;
+        stepOnLoop(step);
+        step.cancelInit = false;
+    }
+
+    uint64_t deadline = 0;
+    if (step.inFlight && loop && callbackLock)
+        clock_interval_to_deadline(kDrainTimeoutMS, kMillisecondScale, &deadline);
+    while (step.inFlight && loop && callbackLock) {
+        bool timedOut = false;
+        IOLockLock(callbackLock);
+        while (__atomic_load_n(&ioDoneSeq, __ATOMIC_ACQUIRE) == step.seenSeq) {
+            if (IOLockSleepDeadline(callbackLock, &ioDoneSeq, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
+                __atomic_load_n(&ioDoneSeq, __ATOMIC_ACQUIRE) == step.seenSeq) {
+                timedOut = true;
+                break;
             }
-            self->*change->condition = change->value;
-            self->update();
-            return kIOReturnSuccess;
-        },
-        this, &change);
+        }
+        IOLockUnlock(callbackLock);
+        stepOnLoop(step);
+        if (timedOut) {
+            if (step.inFlight)
+                IOLog("SwitchALS: timed out waiting for I2C2 transfer (op %u) to drain\n",
+                      static_cast<unsigned>(step.activeOp));
+            break;
+        }
+    }
+    __atomic_fetch_sub(&quiesceCount, 1u, __ATOMIC_ACQ_REL);
+}
+
+void SwitchALS::teardownHidAndSources()
+{
+    if (IOService *device = __atomic_exchange_n(&hid, static_cast<IOService *>(nullptr), __ATOMIC_ACQ_REL)) {
+        switch_hid_set_feature_handler(device, nullptr, nullptr);
+        switch_hid_set_light_copy_handler(device, nullptr, nullptr);
+        device->release();
+    }
+    if (callbackLock) {
+        IOLockLock(callbackLock);
+        __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&copyReady, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&streaming, false, __ATOMIC_RELEASE);
+        IOLockUnlock(callbackLock);
+    } else {
+        __atomic_store_n(&stopping, true, __ATOMIC_RELEASE);
+    }
+    if (initCall && thread_call_cancel_wait(initCall))
+        release();
+    if (diagCall && thread_call_cancel_wait(diagCall))
+        release();
+    if (clock) {
+        clock->cancelTimeout();
+        if (loop)
+            loop->removeEventSource(clock);
+        OSSafeReleaseNULL(clock);
+    }
+    if (supplyCheck) {
+        supplyCheck->cancelTimeout();
+        if (loop)
+            loop->removeEventSource(supplyCheck);
+        OSSafeReleaseNULL(supplyCheck);
+    }
+    if (kick) {
+        kick->disable();
+        if (loop)
+            loop->removeEventSource(kick);
+        OSSafeReleaseNULL(kick);
+    }
 }
 
 bool SwitchALS::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
+    callbackLock = IOLockAlloc();
+    initCall =
+        thread_call_allocate_with_options(initWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    diagCall =
+        thread_call_allocate_with_options(diagWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     loop = IOWorkLoop::workLoop();
     clock = IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityKernel, this, &SwitchALS::ticked);
     supplyCheck = IOTimerEventSource::timerEventSource(this, &SwitchALS::supplyLate);
-    kick = IOInterruptEventSource::interruptEventSource(this, &SwitchALS::intervalChanged);
-    if (!loop || !clock || !supplyCheck || !kick || loop->addEventSource(clock) != kIOReturnSuccess ||
-        loop->addEventSource(supplyCheck) != kIOReturnSuccess || loop->addEventSource(kick) != kIOReturnSuccess) {
+    kick = IOInterruptEventSource::interruptEventSource(this, &SwitchALS::kickFired);
+    if (!callbackLock || !initCall || !diagCall || !loop || !clock || !supplyCheck || !kick ||
+        loop->addEventSource(clock) != kIOReturnSuccess || loop->addEventSource(supplyCheck) != kIOReturnSuccess ||
+        loop->addEventSource(kick) != kIOReturnSuccess) {
         panic("SwitchALS: work loop setup failed");
     }
     kick->enable();
-    hid = switch_hid_create(kSwitchHIDLight, loop);
-    switch_hid_set_feature_handler(hid, &SwitchALS::reportIntervalSet, this);
-    switch_hid_set_light_copy_handler(hid, &SwitchALS::copyEvent, this);
+    IOService *device = switch_hid_create(kSwitchHIDLight, loop);
+    if (device) {
+        device->retain();
+        __atomic_store_n(&hid, device, __ATOMIC_RELEASE);
+        switch_hid_set_feature_handler(device, &SwitchALS::reportIntervalSet, this);
+        switch_hid_set_light_copy_handler(device, &SwitchALS::copyEvent, this);
+    }
     registerService();
     supplyCheck->setTimeoutMS(kSupplyDeadlineMS);
     setLit(switch_display_is_on());
     return true;
 }
 
+void SwitchALS::stop(IOService *provider)
+{
+    clearALS(this);
+    teardownHidAndSources();
+    IOService::stop(provider);
+}
+
 void SwitchALS::free()
 {
-    if (loop) {
-        if (clock)
-            loop->removeEventSource(clock);
-        if (supplyCheck)
-            loop->removeEventSource(supplyCheck);
-        if (kick)
-            loop->removeEventSource(kick);
+    clearALS(this);
+    teardownHidAndSources();
+    if (initCall) {
+        thread_call_free(initCall);
+        initCall = nullptr;
     }
-    OSSafeReleaseNULL(clock);
-    OSSafeReleaseNULL(supplyCheck);
-    OSSafeReleaseNULL(kick);
+    if (diagCall) {
+        thread_call_free(diagCall);
+        diagCall = nullptr;
+    }
     OSSafeReleaseNULL(loop);
+    if (callbackLock) {
+        IOLockFree(callbackLock);
+        callbackLock = nullptr;
+    }
     IOService::free();
 }
 
 extern "C" int switch_als_start(void)
 {
-    if (gALS)
+    if (__atomic_load_n(&gALS, __ATOMIC_SEQ_CST))
         return 0;
+    IOSimpleLock *alsLock = ensureAlsLock();
+    IOLock *startLock = ensureAlsStartLock();
+    if (!alsLock || !startLock)
+        return -1;
+    IOLockLock(startLock);
+    if (__atomic_load_n(&gALS, __ATOMIC_SEQ_CST)) {
+        IOLockUnlock(startLock);
+        return 0;
+    }
     IOService *resources = IOService::getResourceService();
     SwitchALS *candidate = OSTypeAlloc(SwitchALS);
     if (!resources || !candidate || !candidate->init() || !candidate->attach(resources) ||
         !candidate->start(resources)) {
         panic("SwitchALS: attach or start failed");
     }
+    candidate->retain();
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(alsLock);
     __atomic_store_n(&gALS, candidate, __ATOMIC_SEQ_CST);
-    // A report from SwitchTouch before gALS was set is in gSupply; one after it reaches setSupply itself (twice is
-    // harmless).
-    candidate->setSupply(__atomic_load_n(&gSupply, __ATOMIC_SEQ_CST));
-    candidate->release();  // the attachment keeps it
+    IOSimpleLockUnlockEnableInterrupt(alsLock, state);
+    IOLockUnlock(startLock);
+    if (__atomic_load_n(&gSupply, __ATOMIC_SEQ_CST))
+        candidate->setSupply(true);
+    candidate->release();
     return 0;
 }
 
 extern "C" bool switch_als_published(void)
 {
-    const SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_ACQUIRE);
-    return (als != nullptr) && als->published();
+    SwitchALS *als = retainALS();
+    if (!als)
+        return false;
+    const bool pub = als->published();
+    als->release();
+    return pub;
 }
 
 extern "C" void switch_als_set_active(bool active)
 {
-    if (SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_ACQUIRE))
-        als->setLit(active);
+    SwitchALS *als = retainALS();
+    if (!als)
+        return;
+    als->setLit(active);
+    als->release();
 }
 
 extern "C" void switch_als_supply(bool on)
 {
     __atomic_store_n(&gSupply, on, __ATOMIC_SEQ_CST);
-    if (SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_SEQ_CST))
-        als->setSupply(on);
+    SwitchALS *als = retainALS();
+    if (!als)
+        return;
+    als->setSupply(on);
+    als->release();
 }
 
 extern "C" void switch_als_suspend(void)
 {
-    if (SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_ACQUIRE))
-        als->setSuspended(true);
+    SwitchALS *als = retainALS();
+    if (!als)
+        return;
+    als->setSuspended(true);
+    als->release();
 }
 
 extern "C" void switch_als_resume(void)
 {
-    if (SwitchALS *als = __atomic_load_n(&gALS, __ATOMIC_ACQUIRE))
-        als->setSuspended(false);
+    SwitchALS *als = retainALS();
+    if (!als)
+        return;
+    als->setSuspended(false);
+    als->release();
 }

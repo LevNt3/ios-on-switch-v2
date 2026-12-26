@@ -26,6 +26,9 @@
 #include "TegraNVDEC.h"
 #include "nvidia/nvdec_drv.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineBufferTable.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineErrno.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineUserClient.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 
 #if SWITCH_NVDEC_PROBES
@@ -37,24 +40,6 @@ namespace {
 constexpr uint32_t kMaxBuffers = 64, kMaxConnections = 16;
 constexpr uint64_t kMaxBufferBytes = 64ULL << 20;
 volatile uint32_t gConnections;
-
-IOReturn ioreturn(int err)
-{
-    switch (err) {
-    case 0:
-        return kIOReturnSuccess;
-    case -12:
-        return kIOReturnNoMemory;
-    case -22:
-        return kIOReturnBadArgument;
-    case -60:
-        return kIOReturnTimeout;
-    case -19:
-        return kIOReturnNotReady;
-    default:
-        return kIOReturnError;
-    }
-}
 }  // namespace
 
 // NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage
@@ -63,50 +48,45 @@ class AppleD5500UserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleD5500UserClient)
 
         using Buffer = SwitchNVDECBuffer;
-
-    struct SnapshotEntry {
-        uint32_t handle;
-        TegraNVDECBlock block;
-    };
+    using BufferTable = SwitchEngineBufferTable<Buffer, TegraNVDECBlock, kMaxBuffers>;
+    using Snapshot = SwitchEngineSubmitSnapshot<TegraNVDECBlock, kMaxBuffers>;
 
     struct SubmitScratch {
         const TegraNVDECSubmit *submit;  // single-owner while submitting_ is true
-        SnapshotEntry blocks[kMaxBuffers];
-        uint32_t blockCount;
+        Snapshot snapshot;
     };
 
     IOLock *lock_ = nullptr;
     SwitchNVDECCompletions *completions_ = nullptr;
     SubmitScratch *scratch_ = nullptr;
-    Buffer buffers_[kMaxBuffers] = {};
+    BufferTable buffers_ = {};
     SwitchNVDECPark park_ = {};
 #if SWITCH_NVDEC_PROBES
     uint64_t recycles_ = 0, exports_ = 0, exportObjects_ = 0, exportSurfaces_ = 0;
     IOReturn bufferStats(uint32_t inSize, void *out, uint32_t *outSize) const;
 #endif
     alignas(8) uint8_t input_[sizeof(TegraNVDECPresent)] = {};
-    uint32_t nextHandle_ = 1, lastFence_ = 0, submitWaiters_ = 0;
+    uint32_t lastFence_ = 0, submitWaiters_ = 0;
     bool submitted_ = false, counted_ = false, submitting_ = false, closing_ = false;
 #if SWITCH_NVDEC_PROBES
     bool displayProbe_ = false;
     IOReturn armDisplayProbe(const void *in, uint32_t inSize, uint32_t *outSize);
 #endif
 
-    Buffer *find(uint32_t handle);
-    bool retainBlock(uint32_t handle, TegraNVDECBlock *out);
-    bool inActiveSubmitLocked(const switch_gpu_backing *backing) const;
-    void snapshotHandleLocked(uint32_t handle);
+    IOReturn retainBlock(uint32_t handle, TegraNVDECBlock *out);
     void snapshotSubmitLocked();
     static bool quiesceFence(bool submitted, uint32_t fence);
     bool quiesce() const;
     static void drop(Buffer *b, bool returnMemory);
     void dropAll(bool returnMemory);
+    IOReturn bufferAllocMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize);
+    IOReturn bufferRecycleMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize);
     IOReturn bufferFreeMethod(const void *in, uint32_t inSize, uint32_t *outSize);
     IOReturn submitMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize);
     IOReturn exportMethod(const void *in, uint32_t inSize, uint32_t *outSize);
     IOReturn presentMethod(const void *in, uint32_t inSize, uint32_t *outSize);
-    // Wait, BufferFree, Submit, Export, Present and the probe arm manage lock_ themselves; every other method runs
-    // under lock_.
+    // Wait, BufferAlloc, BufferRecycle, BufferFree, Submit, Export, Present and the probe arm manage lock_ themselves;
+    // every other method runs under lock_.
     IOReturn run(uint32_t method, const void *in, uint32_t inSize, void *out, uint32_t *outSize);
     static bool resolveSnapshot(void *context, uint32_t handle, TegraNVDECBlock *block);
 
@@ -142,113 +122,58 @@ public:
 
 OSDefineMetaClassAndStructors(AppleD5500UserClient, IOUserClient)
 
-    AppleD5500UserClient::Buffer *AppleD5500UserClient::find(uint32_t handle)
-{
-    for (uint32_t i = 0; handle && i < kMaxBuffers; i++) {
-        if (buffers_[i].handle == handle)
-            return &buffers_[i];
-    }
-    return nullptr;
-}
-
-bool AppleD5500UserClient::retainBlock(uint32_t handle, TegraNVDECBlock *out)
+    IOReturn AppleD5500UserClient::retainBlock(uint32_t handle, TegraNVDECBlock *out)
 {
     IOLockLock(lock_);
-    const Buffer *b = find(handle);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
+    }
+    const Buffer *b = buffers_.find(handle);
     const bool ok = b && b->block.backing;
     if (ok) {
         *out = b->block;
         switch_gpu_backing_retain(out->backing);
     }
     IOLockUnlock(lock_);
-    return ok;
-}
-
-bool AppleD5500UserClient::inActiveSubmitLocked(const switch_gpu_backing *backing) const
-{
-    for (uint32_t i = 0; i < scratch_->blockCount; ++i) {
-        if (scratch_->blocks[i].block.backing == backing)
-            return true;
-    }
-    return false;
-}
-
-void AppleD5500UserClient::snapshotHandleLocked(uint32_t handle)
-{
-    if (!handle)
-        return;
-    for (uint32_t i = 0; i < scratch_->blockCount; ++i) {
-        if (scratch_->blocks[i].handle == handle)
-            return;
-    }
-    const Buffer *b = find(handle);
-    if (!b || scratch_->blockCount >= kMaxBuffers)
-        return;
-    if (b->block.backing)
-        switch_gpu_backing_retain(b->block.backing);
-    scratch_->blocks[scratch_->blockCount++] = {handle, b->block};
+    return ok ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 void AppleD5500UserClient::snapshotSubmitLocked()
 {
-    scratch_->blockCount = 0;
-    const TegraNVDECSubmit *submit = scratch_->submit;
-    const uint32_t entries = submit->entry_count <= TEGRA_NVDEC_MAX_ENTRIES ? submit->entry_count : 0;
-    for (uint32_t i = 0; i < entries; ++i) {
-        if (submit->entries[i].kind == TEGRA_NVDEC_ENTRY_RELOC)
-            snapshotHandleLocked(submit->entries[i].value);
-    }
-    const uint32_t cleans = submit->clean_count <= TEGRA_NVDEC_MAX_RANGES ? submit->clean_count : 0;
-    for (uint32_t i = 0; i < cleans; ++i)
-        snapshotHandleLocked(submit->clean[i].handle);
+    switch_engine_snapshot_submit(scratch_->snapshot, buffers_, *scratch_->submit, TEGRA_NVDEC_MAX_ENTRIES,
+                                  TEGRA_NVDEC_ENTRY_RELOC, TEGRA_NVDEC_MAX_RANGES, switch_gpu_backing_retain);
 }
 
 bool AppleD5500UserClient::resolveSnapshot(void *context, uint32_t handle, TegraNVDECBlock *block)
 {
-    const auto *client = static_cast<const AppleD5500UserClient *>(context);
-    for (uint32_t i = 0; handle && i < client->scratch_->blockCount; ++i) {
-        if (client->scratch_->blocks[i].handle == handle) {
-            *block = client->scratch_->blocks[i].block;
-            return true;
-        }
-    }
-    return false;
+    return static_cast<const AppleD5500UserClient *>(context)->scratch_->snapshot.resolve(handle, block);
 }
 
 bool AppleD5500UserClient::quiesceFence(bool submitted, uint32_t fence)
 {
-    if (!submitted)
-        return true;
-    const int ret = tegra_nvdec_wait(fence);
-    return ret == 0 || ret == -5 || tegra_nvdec_wedged();
+    return switch_engine_quiesce_fence(submitted, fence, tegra_nvdec_wait, tegra_nvdec_wedged);
 }
 
 // The connection's jobs are done (or the engine is wedged: parked, it touches no memory until a later job powers it on).
 // A cancelled job (-5) is done too: its engine was reset with its memory client flushed before it failed.
 bool AppleD5500UserClient::quiesce() const
 {
-    if (!submitted_)
-        return true;
-    const int ret = tegra_nvdec_wait(lastFence_);
-    return ret == 0 || ret == -5 || tegra_nvdec_wedged();
+    return switch_engine_quiesce_fence(submitted_, lastFence_, tegra_nvdec_wait, tegra_nvdec_wedged);
 }
 
 // The client's mappings of the buffer are revoked before its pages can go to anyone else. A buffer a wedged job may
 // still write stays wired and mapped in NVDEC's address space for good.
 void AppleD5500UserClient::drop(Buffer *b, bool returnMemory)
 {
-    if (b->map) {
-        b->map->unmap();
-        b->map->release();
-    }
-    if (returnMemory)
-        tegra_nvdec_buffer_free(&b->block);
-    *b = {};
+    BufferTable::drop(b, returnMemory, tegra_nvdec_buffer_free);
 }
 
 IOReturn AppleD5500UserClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
 {
     (void)refCon;
+    if (isInactive())
+        return kIOReturnNotAttached;
     // A refused port's right is the MIG server's to destroy: it does so when this returns an error.
     if (type != SWITCH_NVDEC_COMPLETION_PORT || !completions_)
         return kIOReturnBadArgument;
@@ -258,10 +183,7 @@ IOReturn AppleD5500UserClient::registerNotificationPort(mach_port_t port, UInt32
 // The parked buffers too (SwitchNVDECPark.h).
 void AppleD5500UserClient::dropAll(bool returnMemory)
 {
-    for (Buffer &b : buffers_) {
-        if (b.handle)
-            drop(&b, returnMemory);
-    }
+    buffers_.dropAll(returnMemory, tegra_nvdec_buffer_free);
     switch_nvdec_park_drop(&park_, returnMemory);
 }
 
@@ -273,11 +195,7 @@ IOReturn AppleD5500UserClient::clientClose()
     closing_ = true;
     if (submitWaiters_)
         IOLockWakeup(lock_, &submitting_, false);
-    while (submitting_) {
-        ++submitWaiters_;
-        IOLockSleep(lock_, &submitting_, THREAD_UNINT);
-        --submitWaiters_;
-    }
+    switch_engine_wait_submitting_locked(lock_, submitting_, submitWaiters_);
     const bool submitted = submitted_;
     const uint32_t fence = lastFence_;
     IOLockUnlock(lock_);
@@ -330,6 +248,10 @@ IOReturn AppleD5500UserClient::armDisplayProbe(const void *in, uint32_t inSize, 
         return kIOReturnBadArgument;
     *outSize = 0;
     IOLockLock(lock_);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
+    }
     displayProbe_ = true;
     IOLockUnlock(lock_);
     return kIOReturnSuccess;
@@ -357,36 +279,99 @@ IOReturn AppleD5500UserClient::bufferStats(uint32_t inSize, void *out, uint32_t 
 }
 #endif
 
-IOReturn AppleD5500UserClient::bufferFreeMethod(const void *in, uint32_t inSize, uint32_t *outSize)
+IOReturn AppleD5500UserClient::bufferAllocMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize)
 {
-    if (inSize != sizeof(TegraNVDECBuffer))
+    return switch_engine_buffer_alloc_method<TegraNVDECBufferAlloc, TegraNVDECBufferReply, TegraNVDECBlock>(
+        lock_, closing_, buffers_, kMaxBufferBytes, current_task(), kIOMapAnywhere | kIOMapDefaultCache,
+        tegra_nvdec_buffer_alloc, tegra_nvdec_buffer_free, in, inSize, out, outSize);
+}
+
+IOReturn AppleD5500UserClient::bufferRecycleMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize)
+{
+    if (inSize != sizeof(TegraNVDECBuffer) || *outSize < sizeof(TegraNVDECBufferReply) || !out)
         return kIOReturnBadArgument;
-    *outSize = 0;
     TegraNVDECBuffer request;
     memcpy(&request, in, sizeof(request));
+    if (request.reserved)
+        return kIOReturnBadArgument;
+
     IOLockLock(lock_);
-    Buffer *b = find(request.handle);
-    while (b && submitting_ && b->block.backing && inActiveSubmitLocked(b->block.backing)) {
-        ++submitWaiters_;
-        IOLockSleep(lock_, &submitting_, THREAD_UNINT);
-        --submitWaiters_;
-        b = find(request.handle);
+    if (closing_) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotOpen;
     }
-    if (!b) {
+    Buffer *buffer = buffers_.find(request.handle);
+    if (!buffer || !buffer->block.backing || !buffer->map) {
         IOLockUnlock(lock_);
         return kIOReturnBadArgument;
     }
-    Buffer victim = *b;
-    *b = {};
-    uint32_t engines = 0, owners = 0;
-    const bool needsWait =
-        switch_gpu_backing_pending(victim.block.backing, SWITCH_GPU_BACKING_WRITE, &engines, &owners) ||
-        (engines & (1u << SWITCH_GPU_ENGINE_NVDEC)) != 0;
-    const bool submitted = submitted_;
-    const uint32_t fence = lastFence_;
+#if SWITCH_NVDEC_PROBES
+    ++recycles_;
+#endif
+    const int available = switch_nvdec_output_reusable(&buffer->block, nullptr);
+    if (available != -16) {
+        TegraNVDECBufferReply reply = {};
+        if (!available)
+            reply = {buffer->handle, 0, buffer->block.size, buffer->map->getAddress()};
+        IOLockUnlock(lock_);
+        if (!available) {
+            *static_cast<TegraNVDECBufferReply *>(out) = reply;
+            *outSize = sizeof(TegraNVDECBufferReply);
+        }
+        return switch_errno_to_ioreturn(available);
+    }
+    if (switch_nvdec_park_take(&park_, buffer, switch_nvdec_output_reusable)) {
+        const TegraNVDECBufferReply reply = {buffer->handle, 0, buffer->block.size, buffer->map->getAddress()};
+        IOLockUnlock(lock_);
+        *static_cast<TegraNVDECBufferReply *>(out) = reply;
+        *outSize = sizeof(TegraNVDECBufferReply);
+        return kIOReturnSuccess;
+    }
+    const uint64_t size = buffer->block.size;
     IOLockUnlock(lock_);
-    drop(&victim, !needsWait || quiesceFence(submitted, fence));
+
+    TegraNVDECBlock replacement = {};
+    const IOReturn allocated = switch_errno_to_ioreturn(tegra_nvdec_buffer_alloc(size, &replacement));
+    if (allocated)
+        return allocated;
+    IOMemoryMap *mapping =
+        replacement.pages.memory->createMappingInTask(current_task(), 0, kIOMapAnywhere | kIOMapDefaultCache);
+    if (!mapping) {
+        tegra_nvdec_buffer_free(&replacement);
+        return kIOReturnNoMemory;
+    }
+
+    IOLockLock(lock_);
+    buffer = closing_ ? nullptr : buffers_.find(request.handle);
+    if (!buffer || !buffer->block.backing || !buffer->map || buffer->block.size != size) {
+        const bool closing = closing_;
+        IOLockUnlock(lock_);
+        mapping->unmap();
+        mapping->release();
+        tegra_nvdec_buffer_free(&replacement);
+        return closing ? kIOReturnNotOpen : kIOReturnBadArgument;
+    }
+    const auto previous = *buffer;
+    *buffer = {previous.handle, replacement, mapping};
+    switch_nvdec_park_put(&park_, previous.block, previous.map);
+    const TegraNVDECBufferReply reply = {buffer->handle, 0, buffer->block.size, buffer->map->getAddress()};
+    IOLockUnlock(lock_);
+
+    *static_cast<TegraNVDECBufferReply *>(out) = reply;
+    *outSize = sizeof(TegraNVDECBufferReply);
     return kIOReturnSuccess;
+}
+
+IOReturn AppleD5500UserClient::bufferFreeMethod(const void *in, uint32_t inSize, uint32_t *outSize)
+{
+    return switch_engine_buffer_free_method<TegraNVDECBuffer, Buffer>(
+        lock_, closing_, submitting_, submitWaiters_, submitted_, lastFence_, buffers_, scratch_->snapshot,
+        [](const Buffer &victim) {
+            uint32_t engines = 0, owners = 0;
+            return switch_gpu_backing_pending(victim.block.backing, SWITCH_GPU_BACKING_WRITE, &engines, &owners) ||
+                   (engines & (1u << SWITCH_GPU_ENGINE_NVDEC)) != 0;
+        },
+        quiesceFence, drop, in, inSize, outSize);
 }
 
 IOReturn AppleD5500UserClient::submitMethod(const void *in, uint32_t inSize, void *out, uint32_t *outSize)
@@ -396,11 +381,7 @@ IOReturn AppleD5500UserClient::submitMethod(const void *in, uint32_t inSize, voi
     *outSize = sizeof(TegraNVDECFence);
     const TegraNVDECSubmit *submit = static_cast<const TegraNVDECSubmit *>(in);
     IOLockLock(lock_);
-    while (submitting_ && !closing_) {
-        ++submitWaiters_;
-        IOLockSleep(lock_, &submitting_, THREAD_UNINT);
-        --submitWaiters_;
-    }
+    switch_engine_wait_submitting_locked(lock_, submitting_, submitWaiters_, &closing_);
     if (closing_) {
         IOLockUnlock(lock_);
         return kIOReturnNotOpen;
@@ -424,7 +405,7 @@ IOReturn AppleD5500UserClient::submitMethod(const void *in, uint32_t inSize, voi
     SwitchNVDECCompletion completion = {};
     IOReturn ret = kIOReturnSuccess;
     if (const int armed = switch_nvdec_completions_arm(completions_, submit, resolveSnapshot, this, &completion)) {
-        ret = ioreturn(armed);
+        ret = switch_errno_to_ioreturn(armed);
     } else {
         if (submit->codec < 32 && (codecs & (1u << submit->codec)) && (!tenBit || (codecs & TEGRA_NVDEC_HEVC_MAIN10))) {
 #if SWITCH_NVDEC_PROBES
@@ -445,22 +426,17 @@ IOReturn AppleD5500UserClient::submitMethod(const void *in, uint32_t inSize, voi
             static volatile int logged;
             if (why && !__atomic_exchange_n(&logged, 1, __ATOMIC_SEQ_CST))
                 IOLog("TegraNVDEC: submit refused: %s\n", why);
-            ret = ioreturn(err);
+            ret = switch_errno_to_ioreturn(err);
         }
     }
 
     switch_gpu_backing *toRelease[kMaxBuffers];
-    uint32_t releaseCount = 0;
     IOLockLock(lock_);
     if (!ret) {
         submitted_ = true;
         lastFence_ = fence;
     }
-    for (uint32_t i = 0; i < scratch_->blockCount; ++i) {
-        if (scratch_->blocks[i].block.backing)
-            toRelease[releaseCount++] = scratch_->blocks[i].block.backing;
-    }
-    scratch_->blockCount = 0;
+    const uint32_t releaseCount = scratch_->snapshot.takeBackings(toRelease);
     scratch_->submit = nullptr;
     submitting_ = false;
     if (submitWaiters_)
@@ -484,7 +460,10 @@ IOReturn AppleD5500UserClient::exportMethod(const void *in, uint32_t inSize, uin
     TegraNVDECPresent request;
     memcpy(&request, in, sizeof(request));
     TegraNVDECBlock block = {};
-    const bool held = retainBlock(request.handle, &block);
+    const IOReturn retained = retainBlock(request.handle, &block);
+    if (retained == kIOReturnNotOpen)
+        return kIOReturnNotOpen;
+    const bool held = retained == kIOReturnSuccess;
     SwitchNVDECExportRefusal refusal = {"native export of a buffer the connection does not hold", 0, 0, 0};
     bool fresh = false, first = false;
     const int error =
@@ -508,7 +487,7 @@ IOReturn AppleD5500UserClient::exportMethod(const void *in, uint32_t inSize, uin
                          request.width, request.height, request.sample_bytes * 8, request.surface_id, error,
                          refusal.allocationBytes, refusal.descriptorBytes, refusal.baseOffset);
     }
-    return error == -95 ? kIOReturnUnsupported : ioreturn(error);
+    return switch_errno_to_ioreturn(error);
 }
 
 IOReturn AppleD5500UserClient::presentMethod(const void *in, uint32_t inSize, uint32_t *outSize)
@@ -519,23 +498,22 @@ IOReturn AppleD5500UserClient::presentMethod(const void *in, uint32_t inSize, ui
     TegraNVDECPresent request;
     memcpy(&request, in, sizeof(request));
     TegraNVDECBlock block = {};
-    const bool held = retainBlock(request.handle, &block);
+    const IOReturn retained = retainBlock(request.handle, &block);
+    if (retained == kIOReturnNotOpen)
+        return kIOReturnNotOpen;
+    const bool held = retained == kIOReturnSuccess;
     TegraVICPicture picture = {};
     const int checked = switch_nvdec_output_picture(held ? &block : nullptr, &request, &picture);
     if (checked) {
-        if (held) {
-            switch_dcache_invalidate(block.va, block.size);
+        if (held)
             switch_gpu_backing_release(block.backing);
-        }
-        return ioreturn(checked);
+        return switch_errno_to_ioreturn(checked);
     }
     const char *why = nullptr;
     const int error = tegra_vic_present(&picture, current_task(), &why);
-    if (error)
-        switch_dcache_invalidate(block.va, picture.bytes);
     switch_gpu_backing_release(block.backing);
     if (error)
-        return (error == -22 || error == -12) ? ioreturn(error) : kIOReturnUnsupported;
+        return (error == -22 || error == -12) ? switch_errno_to_ioreturn(error) : kIOReturnUnsupported;
     return kIOReturnSuccess;
 }
 
@@ -571,9 +549,14 @@ IOReturn AppleD5500UserClient::run(uint32_t method, const void *in, uint32_t inS
         // NOLINTNEXTLINE(clang-analyzer-core.NullDereference): input size checked above
         if (w->invalidate_count > TEGRA_NVDEC_MAX_RANGES)
             return kIOReturnBadArgument;
+        IOLockLock(lock_);
+        const bool closing = closing_;
+        IOLockUnlock(lock_);
+        if (closing)
+            return kIOReturnNotOpen;
         const int ret = tegra_nvdec_wait(w->fence);  // bounded by the kernel, whatever timeout_us says
         if (ret)
-            return ioreturn(ret);
+            return switch_errno_to_ioreturn(ret);
         if (!w->invalidate_count)
             return kIOReturnSuccess;
 
@@ -586,17 +569,21 @@ IOReturn AppleD5500UserClient::run(uint32_t method, const void *in, uint32_t inS
         uint32_t spanCount = 0;
         IOReturn result = kIOReturnSuccess;
         IOLockLock(lock_);
-        for (uint32_t i = 0; i < w->invalidate_count; i++) {
-            const TegraNVDECRange *r = &w->invalidate[i];
-            const Buffer *b = find(r->handle);
-            if (!b || !b->block.backing || static_cast<uint64_t>(r->offset) + r->length > b->block.size) {
-                result = kIOReturnBadArgument;
-                break;
+        if (closing_) {
+            result = kIOReturnNotOpen;
+        } else {
+            for (uint32_t i = 0; i < w->invalidate_count; i++) {
+                const TegraNVDECRange *r = &w->invalidate[i];
+                const Buffer *b = buffers_.find(r->handle);
+                if (!b || !b->block.backing || static_cast<uint64_t>(r->offset) + r->length > b->block.size) {
+                    result = kIOReturnBadArgument;
+                    break;
+                }
+                if (!r->length)
+                    continue;
+                switch_gpu_backing_retain(b->block.backing);
+                spans[spanCount++] = {b->block.backing, b->block.va + r->offset, r->length};
             }
-            if (!r->length)
-                continue;
-            switch_gpu_backing_retain(b->block.backing);
-            spans[spanCount++] = {b->block.backing, b->block.va + r->offset, r->length};
         }
         IOLockUnlock(lock_);
         if (!result && spanCount) {
@@ -625,52 +612,6 @@ IOReturn AppleD5500UserClient::run(uint32_t method, const void *in, uint32_t inS
         tegra_nvdec_memory_usage(&info->memory_limit, &info->memory_free);
         break;
     }
-    case TegraNVDECMethodBufferAlloc: {
-        // NOLINTNEXTLINE(clang-analyzer-core.NullDereference): input size checked above
-        const uint64_t size = static_cast<const TegraNVDECBufferAlloc *>(in)->size;
-        Buffer *slot = nullptr;
-        for (uint32_t i = 0; i < kMaxBuffers && !slot; i++) {
-            if (!buffers_[i].handle)
-                slot = &buffers_[i];
-        }
-        if (!slot || !size || size > kMaxBufferBytes) {
-            ret = slot ? kIOReturnBadArgument : kIOReturnNoResources;
-            break;
-        }
-        ret = ioreturn(tegra_nvdec_buffer_alloc(size, &slot->block));
-        if (ret)
-            break;
-        slot->map =
-            slot->block.pages.memory->createMappingInTask(current_task(), 0, kIOMapAnywhere | kIOMapDefaultCache);
-        if (!slot->map) {
-            tegra_nvdec_buffer_free(&slot->block);
-            *slot = {};
-            ret = kIOReturnNoMemory;
-            break;
-        }
-        slot->handle = nextHandle_++;
-        if (!nextHandle_)
-            nextHandle_ = 1;
-        TegraNVDECBufferReply *reply = static_cast<TegraNVDECBufferReply *>(out);
-        reply->handle = slot->handle;
-        reply->reserved = 0;
-        reply->size = slot->block.size;
-        reply->address = slot->map->getAddress();
-        break;
-    }
-    case SwitchNVDECMethodBufferRecycle: {
-        const auto *request = static_cast<const TegraNVDECBuffer *>(in);
-        auto *buffer = find(request->handle);
-#if SWITCH_NVDEC_PROBES
-        ++recycles_;
-#endif
-        ret = !buffer || request->reserved ? kIOReturnBadArgument
-                                           : ioreturn(switch_nvdec_output_recycle(buffer, current_task(), &park_));
-        if (!ret)
-            *static_cast<TegraNVDECBufferReply *>(out) = {buffer->handle, 0, buffer->block.size,
-                                                          buffer->map->getAddress()};
-        break;
-    }
     default:
         ret = kIOReturnUnsupported;
         break;
@@ -688,39 +629,48 @@ IOReturn AppleD5500UserClient::externalMethod(uint32_t selector, IOExternalMetho
                                               IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
 {
     (void)selector, (void)dispatch, (void)target, (void)reference;
-    if (!arguments || arguments->structureInputDescriptor || arguments->structureOutputDescriptor ||
-        arguments->scalarInputCount || arguments->scalarOutputCount || arguments->structureInputSize < 8)
-        return kIOReturnBadArgument;
-    const uint32_t *header = static_cast<const uint32_t *>(arguments->structureInput);
-    if (header[0] != TEGRA_NVDEC_TUNNEL_MAGIC)
-        return kIOReturnBadArgument;
-    if (header[1] == TEGRA_NVDEC_TUNNEL_PROBE)
+    if (isInactive())
+        return kIOReturnNotAttached;
+    bool isProbe = false;
+    SwitchEngineTunnelCall call = {};
+    if (const IOReturn parsed =
+            switch_engine_parse_tunnel(arguments, TEGRA_NVDEC_TUNNEL_MAGIC, TEGRA_NVDEC_TUNNEL_PROBE, &isProbe, &call))
+        return parsed;
+    if (isProbe)
         return kIOReturnSuccess;
-    const uint32_t method = header[1];
-    const uint32_t inSize = arguments->structureInputSize - 8;
-    uint32_t outSize = arguments->structureOutputSize;
+    const uint32_t method = call.method;
+    const uint32_t inSize = call.inSize;
+    uint32_t outSize = call.outSize;
     IOReturn ret;
     if (method == TegraNVDECMethodWait || method == kUnlockedProbe) {
         alignas(8) uint8_t record[sizeof(TegraNVDECWait)];
         if (inSize > sizeof(record))
             return kIOReturnBadArgument;
-        memcpy(record, header + 2, inSize);
-        ret = run(method, record, inSize, arguments->structureOutput, &outSize);
+        memcpy(record, call.in, inSize);
+        ret = run(method, record, inSize, call.out, &outSize);
+    } else if (method == TegraNVDECMethodBufferAlloc) {
+        ret = bufferAllocMethod(call.in, inSize, call.out, &outSize);
+    } else if (method == SwitchNVDECMethodBufferRecycle) {
+        ret = bufferRecycleMethod(call.in, inSize, call.out, &outSize);
     } else if (method == TegraNVDECMethodBufferFree) {
-        ret = bufferFreeMethod(header + 2, inSize, &outSize);
+        ret = bufferFreeMethod(call.in, inSize, &outSize);
     } else if (method == TegraNVDECMethodSubmit) {
-        ret = submitMethod(header + 2, inSize, arguments->structureOutput, &outSize);
+        ret = submitMethod(call.in, inSize, call.out, &outSize);
     } else if (method == SwitchNVDECMethodExport) {
-        ret = exportMethod(header + 2, inSize, &outSize);
+        ret = exportMethod(call.in, inSize, &outSize);
     } else if (method == TegraNVDECMethodPresent) {
-        ret = presentMethod(header + 2, inSize, &outSize);
+        ret = presentMethod(call.in, inSize, &outSize);
     } else {
         if (inSize > sizeof(input_))
             return kIOReturnBadArgument;
         IOLockLock(lock_);
-        if (inSize)
-            memcpy(input_, header + 2, inSize);
-        ret = run(method, inSize ? input_ : nullptr, inSize, arguments->structureOutput, &outSize);
+        if (closing_) {
+            ret = kIOReturnNotOpen;
+        } else {
+            if (inSize)
+                memcpy(input_, call.in, inSize);
+            ret = run(method, inSize ? input_ : nullptr, inSize, call.out, &outSize);
+        }
         IOLockUnlock(lock_);
     }
     arguments->structureOutputSize = ret ? 0 : outSize;
@@ -747,29 +697,12 @@ IOReturn TegraNVDEC::newUserClient(task_t task, void *securityID, UInt32 type, O
         return kIOReturnBadArgument;
     if (!tegra_nvdec_ready())
         return kIOReturnNotReady;
-    if (__atomic_add_fetch(&gConnections, 1, __ATOMIC_SEQ_CST) > kMaxConnections) {
-        __atomic_sub_fetch(&gConnections, 1, __ATOMIC_SEQ_CST);
-        return kIOReturnNoResources;
-    }
-    AppleD5500UserClient *client = OSTypeAlloc(AppleD5500UserClient);
-    if (!client || !client->initWithTask(task, securityID, type, properties)) {
-        if (client)
-            client->release();
-        __atomic_sub_fetch(&gConnections, 1, __ATOMIC_SEQ_CST);
-        return kIOReturnNoMemory;
-    }
-    client->countConnection();  // from here free() gives the slot back
-    if (!client->setUp() || !client->attach(this)) {
-        client->release();
-        return kIOReturnNoMemory;
-    }
-    if (!client->start(this)) {
-        client->detach(this);
-        client->release();
-        return kIOReturnError;
-    }
-    *handler = client;
-    return kIOReturnSuccess;
+    return switch_engine_new_user_client<AppleD5500UserClient>(
+        this, &gConnections, kMaxConnections, task, securityID, type, properties, handler,
+        [](AppleD5500UserClient *client) {
+            client->countConnection();  // from here free() gives the slot back
+            return client->setUp();
+        });
 }
 
 extern "C" int tegra_nvdec_publish(void)
@@ -791,18 +724,8 @@ extern "C" int tegra_nvdec_publish(void)
     service->setProperty(TEGRA_NVDEC_DECODES_HEVC, (codecs & (1u << TEGRA_NVDEC_CODEC_HEVC)) != 0);
     service->setProperty(TEGRA_NVDEC_DECODES_MPEG4, (codecs & (1u << TEGRA_NVDEC_CODEC_MPEG4)) != 0);
     service->setProperty(TEGRA_NVDEC_DECODES_MPEG2, (codecs & (1u << TEGRA_NVDEC_CODEC_MPEG12)) != 0);
-    if (!service->attach(resources)) {
-        service->release();
-        IOLog("TegraNVDEC: N3 FAIL could not attach the service\n");
+    if (!switch_engine_publish_service(service, resources, "TegraNVDEC", "N3"))
         return -12;
-    }
-    if (!service->start(resources)) {
-        service->detach(resources);
-        service->release();
-        IOLog("TegraNVDEC: N3 FAIL could not start the service\n");
-        return -12;
-    }
-    service->registerService();
     uint64_t limit = 0;
     uint64_t free = 0;
     tegra_nvdec_memory_usage(&limit, &free);

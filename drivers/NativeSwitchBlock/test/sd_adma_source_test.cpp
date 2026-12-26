@@ -1,7 +1,7 @@
 // Guards on NativeSwitchBlock.cpp's use of the ADMA2 tables (sd_adma_test.cpp tests the tables themselves; the
 // driver is not built for the host): every card command range-checked against its originating partition before it is
 // issued, ADMA2 never polled nor taken for SDMA, SDMA commands never past 256 KiB, the pipelined worker's ordering,
-// and read staging (r12-sdio, r14-sdcq).
+// WC descriptor tables, and per-segment read/write staging.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -61,17 +61,29 @@ TEST(SdAdmaSource, DriverGuards)
     EXPECT_THAT(complete, HasSubstr("INT_TRANSFER | (descriptors ? 0 : INT_DMA) | ERROR_SIGNALS"));
     EXPECT_THAT(complete, HasSubstr("if (!descriptors && (s & INT_DMA))"));
     EXPECT_LT(Index(complete, "return kStepAdmaError"), Index(complete, "resume += kSdmaBoundary"));
-    // The data path selects SDMA or ADMA2 for every command, and the bring-up's SDMA read selects SDMA.
-    EXPECT_THAT(issue, HasSubstr("(r8(HOST_CONTROL) & ~DMA_SELECT) | (descriptors ? DMA_ADMA2 : 0)"));
-    EXPECT_THAT(body("int NativeSwitchBlock::cardCommand("),
-                HasSubstr("w8(HOST_CONTROL, r8(HOST_CONTROL) & ~DMA_SELECT)"));
-    // ADMA2 commands up to 1 MiB both ways; the bounce path's SDMA commands stay at 256 KiB (never past a boundary).
-    EXPECT_THAT(source, HasSubstr("constexpr uint32_t kDirectWriteSectors = kBounceSectors;"));
+    // The data path selects SDMA or ADMA2 through the shadow hostControl register (no per-command r8(HOST_CONTROL)).
+    EXPECT_THAT(issue, HasSubstr("selectDma(descriptors != 0);"));
+    EXPECT_THAT(issue, Not(HasSubstr("r8(HOST_CONTROL)")));
+    EXPECT_THAT(emit, HasSubstr("selectDma(true);"));
+    EXPECT_THAT(emit, Not(HasSubstr("r8(HOST_CONTROL)")));
+    EXPECT_THAT(body("int NativeSwitchBlock::cardCommand("), HasSubstr("selectDma(false);"));
+    EXPECT_THAT(body("int NativeSwitchBlock::controlCommand("), HasSubstr("selectDma(false);"));
+    // ADMA2 commands up to 4 MiB both ways (2048 descriptors, 512 stages); SDMA bounce commands stay at 256 KiB.
+    EXPECT_THAT(source, HasSubstr("constexpr uint32_t kAdmaMaxSectors = 4 * 1024 * 1024 / kSector;"));
+    EXPECT_THAT(source, HasSubstr("constexpr uint32_t kDirectWriteSectors = kAdmaMaxSectors;"));
+    EXPECT_THAT(source, HasSubstr("constexpr uint32_t kAdmaDescriptors = 2048;"));
+    EXPECT_THAT(source, HasSubstr("constexpr uint32_t kStages = 512;"));
+    EXPECT_THAT(body("bool NativeSwitchBlock::setup()"), HasSubstr("maxSectors = kAdmaMaxSectors;"));
     EXPECT_THAT(body("Request *NativeSwitchBlock::pickLocked("),
                 HasSubstr("const uint32_t limit = first->write ? maxWriteSectors : maxSectors;"));
     EXPECT_THAT(body("bool NativeSwitchBlock::bounceChain("),
                 HasSubstr("sectors - done < kSafeSectors ? sectors - done : kSafeSectors"));
     EXPECT_THAT(body("SwitchAdmaRefusal NativeSwitchBlock::buildTable("), HasSubstr("table.limit = kAdmaDmaLimit;"));
+    // 16 KiB VM page stride when SWITCH_VM_16K_PAGES is active, else 4 KiB.
+    const std::string admaHeader = SourceText("../SwitchAdma.h");
+    EXPECT_THAT(admaHeader, HasSubstr("#if defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES"));
+    EXPECT_THAT(admaHeader, HasSubstr("constexpr uint32_t kAdmaPageShift = 14u;"));
+    EXPECT_THAT(admaHeader, HasSubstr("constexpr uint32_t kAdmaPageShift = 12u;"));
     // Cache maintenance is by line over the table's own ranges: no set/way or whole-cache operation.
     EXPECT_FALSE(Search(source, R"(dc\s+(c?isw|csw)|FlushPoC_Dcache\b|CleanPoC_Dcache\b)"));
 }
@@ -82,7 +94,8 @@ TEST(SdAdmaSource, PipelinedWorker)
     const std::string worker = body("void NativeSwitchBlock::worker(");
     EXPECT_LT(Index(worker, "pipe.takeDone()"), Index(worker, "finishSlowActive("));
     EXPECT_LT(Index(worker, "finishSlowActive("), Index(worker, "if (self->pipe.stashed)"));
-    EXPECT_LT(Index(worker, "pickLocked("), Index(worker, "prepareAndPublishSlot("));
+    EXPECT_LT(Index(worker, "pickReadLocked("), Index(worker, "prepareAndPublishSlot("));
+    EXPECT_LT(Index(worker, "pickLocked("), RIndex(worker, "prepareAndPublishSlot("));
     // prepareAndPublishSlot checks PA/LBA overlap BEFORE prepareDirect and never waits for the card.
     const std::string prep = body("void NativeSwitchBlock::prepareAndPublishSlot(");
     EXPECT_LT(Index(prep, "switchAdmaTablesOverlap("), Index(prep, "prepareDirect("));
@@ -129,12 +142,25 @@ TEST(SdAdmaSource, MinimalMaintenance)
     const std::string prepare = body("void NativeSwitchBlock::prepareDirect(");
     EXPECT_THAT(prepare,
                 HasSubstr("syncLines(SWITCH_DCACHE_CLEAN, slot.table, slot.tableUncached, slot.descUncached);"));
-    EXPECT_THAT(
-        prepare,
-        HasSubstr("syncLines(SWITCH_DCACHE_INVALIDATE, slot.table, slot.tableUncached, slot.descUncached, sinkPA,"));
-    EXPECT_THAT(body("void NativeSwitchBlock::finishDirect("),
+    EXPECT_THAT(prepare, HasSubstr("syncReadPreDmaLines(slot.table, slot.tableUncached, slot.descUncached, sinkPA,"));
+    const std::string preRead = body("static void syncReadPreDmaLines(");
+    EXPECT_THAT(preRead, HasSubstr("switch_dma_consume_clean_page(vmPage)"));
+    EXPECT_THAT(preRead, HasSubstr("switch_dcache_phys_lines(SWITCH_DCACHE_INVALIDATE,"));
+    const std::string finish = body("void NativeSwitchBlock::finishDirect(");
+    EXPECT_THAT(finish,
                 HasSubstr("syncLines(SWITCH_DCACHE_INVALIDATE, slot.table, slot.tableUncached, slot.descUncached,"));
+    EXPECT_LT(Index(finish, "switch_dcache_sync();"), Index(finish, "markFinishReadCleanPages("));
     EXPECT_EQ(Count(source, "prepareDirect("), 4u);  // declaration, definition, prepareAndPublishSlot, worker stashed
+    // WC descriptor tables skip dc cvac on the descriptor entries and drain via trailing switch_dcache_sync().
+    const std::string allocTable = body("bool NativeSwitchBlock::allocTableBuffer(");
+    EXPECT_THAT(allocTable, HasSubstr("kIOMapWriteCombineCache"));
+    EXPECT_THAT(allocTable, HasSubstr("allDmaPages(slot.tableMemory.pa, kAdmaTableBytes, DmaPage::kUncached)"));
+    EXPECT_THAT(allocTable, HasSubstr("slot.tableWriteCombined = true;"));
+    EXPECT_THAT(allocTable, HasSubstr("slot.tableWriteCombined = false;"));
+    EXPECT_THAT(prepare, HasSubstr("if (slot.tableWriteCombined) {"));
+    EXPECT_THAT(prepare, HasSubstr("memcpy(slot.tableMemory.va, slot.table.entries, tableBytes);"));
+    EXPECT_THAT(prepare, HasSubstr("switch_dcache_clean_lines(slot.table.entries, tableBytes);"));
+    EXPECT_LT(Index(prepare, "memcpy(slot.tableMemory.va,"), Index(prepare, "switch_dcache_sync();"));
     const std::string page = body("static DmaPage dmaPage(");
     EXPECT_THAT(page, HasSubstr("if (attributes == kWimgDefault)\n        return DmaPage::kCacheable;"));
     EXPECT_THAT(page, HasSubstr("(attributes & kWimgNotCacheable) != 0 ? DmaPage::kUncached : DmaPage::kRefused"));
@@ -142,14 +168,30 @@ TEST(SdAdmaSource, MinimalMaintenance)
     EXPECT_THAT(sync, HasSubstr("uncachedBits[i >> 6]"));
     EXPECT_THAT(sync, Not(HasSubstr("dmaPage(")));
     EXPECT_THAT(body("SwitchAdmaRefusal NativeSwitchBlock::buildTable("), HasSubstr("slot.tableUncached = false;"));
+    // Bounce paths also use direction-specific maintenance (clean for writes, invalidate for reads; no clean_invalidate).
+    for (const char *fn : {"int NativeSwitchBlock::transfer(", "int NativeSwitchBlock::retry(",
+                           "int NativeSwitchBlock::controlCommand(", "int NativeSwitchBlock::cardCommand("}) {
+        EXPECT_THAT(body(fn), Not(HasSubstr("switch_dcache_clean_invalidate_lines"))) << fn;
+    }
 }
 
-// r12-sdio: a read's refused segments alone go through the bounce buffer.
-TEST(SdAdmaSource, ReadStaging)
+// Per-segment staging handles both read and write chains while keeping bounce ownership single-slot.
+TEST(SdAdmaSource, ReadAndWriteStaging)
 {
-    // Reads only, when the stages have memory; writes keep the whole-chain bounce.
-    EXPECT_THAT(body("SwitchAdmaRefusal NativeSwitchBlock::buildTable("), HasSubstr("if (!write && slot.stages) {"));
-    // The staged segments are copied out after the read's invalidate.
+    const std::string table = body("SwitchAdmaRefusal NativeSwitchBlock::buildTable(");
+    EXPECT_THAT(table, HasSubstr("if (slot.stages) {"));
+    EXPECT_THAT(table, HasSubstr("staging.reset(&table, bouncePA, slot.stages, kStages, kBounceBytes);"));
+    // Write staging runs only after overlap clearance and before prepareDirect cleans bounce.
+    const std::string prep = body("void NativeSwitchBlock::prepareAndPublishSlot(");
+    EXPECT_LT(Index(prep, "canOverlap("), Index(prep, "stageWriteSlot(slot)"));
+    EXPECT_LT(Index(prep, "stageWriteSlot(slot)"), Index(prep, "prepareDirect("));
+    const std::string worker = body("void NativeSwitchBlock::worker(");
+    EXPECT_LT(Index(worker, "self->stageWriteSlot(*s)"), Index(worker, "self->prepareDirect("));
+    const std::string stageWrite = body("bool NativeSwitchBlock::stageWriteSlot(");
+    EXPECT_THAT(stageWrite, HasSubstr("if (!slot.batch.write || !slot.batch.staged)"));
+    EXPECT_THAT(stageWrite, HasSubstr("copyStaged(slot, false)"));
+    // Read staging copies segments out only after finishDirect invalidates bounce.
     const std::string done = body("void NativeSwitchBlock::completeSlot(");
-    EXPECT_LT(Index(done, "finishDirect("), Index(done, "copyStaged("));
+    EXPECT_THAT(done, HasSubstr("if (!b.write && !copyStaged(slot, true))"));
+    EXPECT_LT(Index(done, "finishDirect("), Index(done, "copyStaged(slot, true)"));
 }

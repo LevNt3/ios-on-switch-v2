@@ -23,7 +23,7 @@ Targets (all public):
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
-load(":xnu.bzl", "xnu_extract", "xnu_host_tool", "xnu_pass", "xnu_sdk")
+load(":xnu.bzl", "xnu_host_tool", "xnu_pass", "xnu_sdk", "xnu_symlink_file")
 
 # XNU's own files keep XNU's style: lint_files() in the vendored tree checks only our Starlark.
 XNU_FOREIGN = [
@@ -216,17 +216,22 @@ def xnu_package(
         **{name: "@{}//:all".format(repo) for name, repo in base.items()}
     )
 
-    # libdispatch's firehose library and the header it installs, where make's link and compiles find them.
-    xnu_extract(
-        name = "firehose",
-        src = firehose,
-        files = [
-            "usr/local/include/kernel/os/firehose_buffer_private.h",
-            "usr/local/lib/kernel/libfirehose_kernel.a",
-        ],
-        out_dir = "obj/sdkroot",
+    # libdispatch's firehose library and header staged separately via zero-spawn symlinks so XNU compiles never
+    # depend on libfirehose_kernel.a.
+    native.filegroup(name = "_firehose_header_src", srcs = [firehose], output_group = "header")
+    native.filegroup(name = "_firehose_lib_src", srcs = [firehose], output_group = "lib")
+    xnu_symlink_file(
+        name = "firehose_header",
+        src = ":_firehose_header_src",
+        out = "obj/sdkroot/usr/local/include/kernel/os/firehose_buffer_private.h",
     )
-    native.filegroup(name = "sdkroot_files", srcs = [":sdkroot", ":firehose"])
+    xnu_symlink_file(
+        name = "firehose_lib",
+        src = ":_firehose_lib_src",
+        out = "obj/sdkroot/usr/local/lib/kernel/libfirehose_kernel.a",
+    )
+    native.filegroup(name = "sdkroot_headers", srcs = [":sdkroot", ":firehose_header"])
+    native.filegroup(name = "sdkroot_files", srcs = [":sdkroot", ":firehose_header", ":firehose_lib"])
 
     groups = ["export_hdrs", "sdk_headers"]
     for comp in COMPONENTS:

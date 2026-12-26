@@ -22,23 +22,14 @@ struct PlainStructEncoderTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var wrong: [String] = []
-        do {
-            try await exercise(gpu, &metrics, &wrong)
-        } catch {
-            metrics.set("dispatch", "threw: \(String(describing: error).prefix(200))")
-            wrong.append("threw")
+        try await FacadeRun.checked { gpu, metrics, wrong in
+            do {
+                try await exercise(gpu, &metrics, &wrong)
+            } catch {
+                metrics.set("dispatch", "threw: \(String(describing: error).prefix(200))")
+                wrong.append("threw")
+            }
         }
-        let failed = FailedCounts.judged(
-            before: before, after: GM20BFacade.counters(of: gpu.device), own: gpu.paths, &metrics
-        )
-        if !failed.1 { wrong.append(failed.0) }
-        return wrong.isEmpty ? .pass(metrics) : .fail(wrong.joined(separator: ","), metrics)
     }
 
     func exercise(_ gpu: GPU, _ metrics: inout Metrics, _ wrong: inout [String]) async throws {

@@ -138,24 +138,19 @@ public enum FillShapeCases {
         let side = 16
         let texture = try gpu.texture(.rgba8Unorm, side, side, usage: [.renderTarget], samples: 4)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, texture, clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1))
         }
         guard let path = try await filled(gpu, texture, MTLClearColor(red: 1, green: 0, blue: 0, alpha: 1)) else {
             return nil
         }
         let one = try gpu.texture(.rgba8Unorm, side, side)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            pass.colorAttachments[0].resolveTexture = one
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                load: .load,
+                store: .multisampleResolve,
+                resolve: one
+            ))!.endEncoding()
         }
         let got = try await gpu.read(one, bytesPerPixel: 4)
         let blue = Array([[UInt8]](repeating: [0, 0, 255, 255], count: side * side).joined())
@@ -168,16 +163,12 @@ public enum FillShapeCases {
         let side = 16
         let texture = try gpu.texture(.depth32Float_stencil8, side, side, usage: [.renderTarget])
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.depthAttachment.texture = texture
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 0.5
-            pass.depthAttachment.storeAction = .store
-            pass.stencilAttachment.texture = texture
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.clearStencil = 0x5a
-            pass.stencilAttachment.storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                depth: texture,
+                clearDepth: 0.5,
+                stencil: texture,
+                clearStencil: 0x5a
+            ))!.endEncoding()
         }
         guard
             let path = try await filled(

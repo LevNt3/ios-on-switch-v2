@@ -6,6 +6,7 @@
 #pragma once
 #include <cstdint>
 #include "chip_facts.h"
+#include "gm20b_util.h"
 
 namespace gm20b {
 
@@ -36,12 +37,17 @@ struct FixedBlendAsk {
     uint8_t computedLayers = 0;    // shader-computed colours stacked over one pixel, where the sources are not 8-bit
 };
 
-// RGBA8Unorm and BGRA8Unorm (the fit's); RGBA16Float, BGRA8Unorm_sRGB and RGBA8Unorm_sRGB, each judged by its
-// gpu.gm20b.fixed_blend_formats arm. Never an extended-range format: the driver renders those through an unsigned-integer
-// target, its codes encoded in the program (xr.h), which the ROP cannot blend
+constexpr bool xrBlendFormat(uint16_t format)
+{
+    return format >= 550 && format <= 555;
+}
+
+// RGBA8Unorm, BGRA8Unorm, RGBA16Float, sRGB8 targets, and extended-range targets rendered through their RGBA16Float
+// stand-in (format_standin.h)
 constexpr bool fixedBlendFormat(uint16_t format)
 {
-    return format == 70 || format == 80 || format == 115 || format == 81 || format == 71;
+    return format == 70 || format == 80 || format == 542 || format == 115 || format == 81 || format == 71 ||
+           xrBlendFormat(format);
 }
 
 constexpr bool srgbBlendFormat(uint16_t format)
@@ -51,7 +57,7 @@ constexpr bool srgbBlendFormat(uint16_t format)
 
 constexpr bool floatBlendFormat(uint16_t format)
 {
-    return format == 115;
+    return format == 115 || xrBlendFormat(format);
 }
 
 // Non-sRGB 8-bit unorm sources stay within one code at any depth, and RGBA16Float blends in half-float (no 8-bit
@@ -86,10 +92,7 @@ struct IteratedAsk {
 
 constexpr uint64_t iteratedProgramName(std::string_view name)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (const char c : name)
-        h = (h ^ uint8_t(c)) * 0x100000001b3ull;
-    return h;
+    return fnv1aView(name);
 }
 
 // Whether the program's passes cost less than the interlocked storage form (chip_facts.h kIteratedProven)

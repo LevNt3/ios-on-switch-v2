@@ -53,12 +53,7 @@ enum MixedSamplesCases {
         func filled(_ mask: UInt32) async throws -> MTLTexture {
             let depth = try gpu.texture(.depth32Float, side, side, samples: 4)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = 0.25
-                pass.depthAttachment.storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: depth, clearDepth: 0.25))!
                 e.setRenderPipelineState(fill)
                 e.setDepthStencilState(always)
                 var corners = GPU.fullScreen
@@ -74,15 +69,12 @@ enum MixedSamplesCases {
         func mixedPass(_ colour: MTLTexture, _ depth: MTLTexture, raster: Int, triangle: Bool) async throws {
             let corners = triangle ? MixedSamplesCases.triangle.map { SIMD4($0.x, $0.y, 0.5, 1) } : GPU.fullScreen
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = colour
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .load
-                pass.depthAttachment.storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    colour,
+                    clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
+                    depth: depth,
+                    depthLoad: .load
+                ))!
                 e.setRenderPipelineState(mixed[raster]!)
                 e.setDepthStencilState(less)
                 var corners = corners
@@ -100,11 +92,7 @@ enum MixedSamplesCases {
         func samples(_ depth: MTLTexture) async throws -> [Float] {
             let out = try gpu.texture(.r32Float, side * 4, side)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = out
-                pass.colorAttachments[0].loadAction = .dontCare
-                pass.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(out, load: .dontCare))!
                 e.setRenderPipelineState(unpack)
                 var corners = GPU.fullScreen
                 var count = UInt32(4)

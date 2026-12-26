@@ -1,0 +1,45 @@
+# Host tests for kits/SwitchMediaClient.
+#
+#   bazel test //kits/SwitchMediaClient/test:all
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+
+lint_files()
+
+host_library(
+    name = "switch_media_client_lib",
+    srcs = [
+        "//kits/SwitchMediaClient:SwitchMediaClient.c",
+    ],
+    hdrs = [
+        "//kits/SwitchMediaClient:SwitchMediaClient.h",
+    ],
+)
+
+host_library(
+    name = "switch_media_listener_lib",
+    srcs = [
+        "//kits/SwitchMediaClient:SwitchMediaListener.c",
+        "//kits/SwitchRefusal:SwitchRefusal.c",
+        "//kits/SwitchRefusal:SwitchRefusal.h",
+    ],
+    hdrs = [
+        "//kits/SwitchMediaClient:SwitchMediaListener.h",
+    ],
+)
+
+host_test(
+    name = "switch_media_client_test",
+    srcs = ["switch_media_client_test.cpp"],
+    linkopts = [
+        "-framework",
+        "CoreFoundation",
+    ],
+    deps = [":switch_media_client_lib"],
+)
+
+host_test(
+    name = "switch_media_listener_test",
+    srcs = ["switch_media_listener_test.cpp"],
+    deps = [":switch_media_listener_lib"],
+)

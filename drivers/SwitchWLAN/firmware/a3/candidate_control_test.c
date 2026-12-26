@@ -5,6 +5,7 @@
 #include "timer.h"
 #include "tx.h"
 #include "excursion.h"
+#include "test_support.h"
 
 static uint32_t switch_wlc[384], switch_band[8], switch_pi;
 static uint64_t switch_now, switch_input[32];
@@ -25,33 +26,12 @@ static uint32_t switch_ack_reconciles;
 static switch_a3_excursion_callback switch_excursion_callback;
 static void *switch_excursion_context;
 static struct switch_a3_excursion_request switch_excursion_request;
-__attribute__((used)) volatile uint32_t switch_control_test_results[39];
-volatile uint32_t switch_control_test_done;
+SWITCH_A3_CONTROL_RESULTS(39);
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
+#define switch_copy switch_test_copy
 
-static void switch_copy(void *to, const void *from, uint32_t length)
-{
-    for (uint32_t index = 0; index < length; ++index)
-        ((uint8_t *)to)[index] = ((const uint8_t *)from)[index];
-}
-
-__attribute__((used)) void *memcpy(void *to, const void *from, size_t length)
-{
-    switch_copy(to, from, length);
-    return to;
-}
-
-__attribute__((used)) void *memset(void *to, int value, size_t length)
-{
-    for (size_t index = 0; index < length; ++index)
-        ((uint8_t *)to)[index] = (uint8_t)value;
-    return to;
-}
+SWITCH_A3_DEFINE_MEM_FUNCS()
+SWITCH_A3_DEFINE_TEST_HEAP(1024)
 
 int switch_a3_clock_read(void *wlc, uint64_t *tsf)
 {
@@ -323,6 +303,54 @@ int switch_a3_tx_configure(void *wlc, const struct switch_a3_configuration *conf
     return switch_tx_failure;
 }
 
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+static uint32_t switch_awdl_pauses;
+static const uint32_t switch_expected_features =
+    SWITCH_A3_FEATURE_REQUIRED | SWITCH_A3_FEATURE_FULLMAC_AWDL | SWITCH_A3_FEATURE_FULLMAC_DATA;
+
+void switch_a3_awdl_pause(void)
+{
+    ++switch_awdl_pauses;
+}
+
+void switch_a3_awdl_slot_enter(void *wlc, uint16_t chanspec, uint64_t until, uint32_t session, uint32_t epoch)
+{
+    (void)wlc;
+    (void)chanspec;
+    (void)until;
+    (void)session;
+    (void)epoch;
+}
+
+void switch_a3_awdl_slot_exit(void *wlc)
+{
+    (void)wlc;
+}
+
+void switch_a3_awdl_poll_load(void *wlc, uint64_t now)
+{
+    (void)wlc;
+    (void)now;
+}
+
+uint32_t switch_a3_awdl_home_poll_us(void)
+{
+    return 0u;
+}
+
+uint32_t switch_a3_awdl_excursion_cap_us(void)
+{
+    return 0u;
+}
+
+int switch_a3_awdl_is_data_active(void)
+{
+    return 1;
+}
+#else
+static const uint32_t switch_expected_features = SWITCH_A3_FEATURE_REQUIRED;
+#endif
+
 static void switch_reset(void)
 {
     switch_now = 10000;
@@ -340,6 +368,9 @@ static void switch_reset(void)
     switch_excursion_callback = 0;
     switch_excursion_context = 0;
     switch_notices = 0;
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+    switch_awdl_pauses = 0;
+#endif
     switch_binding_valid = 1;
     *((uint8_t *)switch_wlc + 25) = 1;
     switch_wlc[8] = (uint32_t)switch_band;
@@ -405,10 +436,13 @@ static uint32_t switch_test(uint32_t scenario)
     switch_reset();
     if (scenario == 0) {
         SWITCH_REQUIRE(switch_request(SWITCH_A3_START, 0, 1, 0, 0) == -25);
-        SWITCH_REQUIRE(switch_reply.features == SWITCH_A3_FEATURE_REQUIRED && !switch_reply.tx_credits &&
+        SWITCH_REQUIRE(switch_reply.features == switch_expected_features && !switch_reply.tx_credits &&
                        switch_reply.state_revision && !switch_reply.state_generation &&
                        switch_reply.legal_social_channels == SWITCH_A3_SOCIAL_6 &&
                        switch_reply.home_chanspec == 0x1006);
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+        SWITCH_REQUIRE((switch_reply.features & SWITCH_A3_FEATURE_FULLMAC_DATA) != 0);
+#endif
         return 0;
     }
     SWITCH_REQUIRE(!switch_configure());
@@ -468,7 +502,7 @@ static uint32_t switch_test(uint32_t scenario)
     }
     SWITCH_REQUIRE(!started && switch_reply.state == SWITCH_A3_RUNNING);
     SWITCH_REQUIRE(switch_ack && switch_rx && switch_tx && switch_reply.tx_credits == 5);
-    SWITCH_REQUIRE(switch_reply.features == SWITCH_A3_FEATURE_REQUIRED && switch_rx_generation == 10 &&
+    SWITCH_REQUIRE(switch_reply.features == switch_expected_features && switch_rx_generation == 10 &&
                    switch_tx_generation == 10);
     if (scenario == 16) {
         switch_tx_failure = -25;
@@ -573,8 +607,8 @@ static uint32_t switch_test_diagnostic(void)
     SWITCH_A3_DIAG(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_TX_NATIVE] = 73);
     SWITCH_REQUIRE(!switch_configure());
     struct switch_a3_control request = {
-        SWITCH_A3_CONTROL_MAGIC, SWITCH_A3_WIRE_VERSION, sizeof request, sizeof request,
-        91, 7, 1, 9, SWITCH_A3_GET_CLOCK,
+        SWITCH_A3_CONTROL_MAGIC, SWITCH_A3_WIRE_VERSION, sizeof request, sizeof request, 91, 7, 1, 9,
+        SWITCH_A3_GET_CLOCK,
     };
     uint64_t storage[48];
     uint8_t *output = (uint8_t *)storage;
@@ -589,7 +623,9 @@ static uint32_t switch_test_diagnostic(void)
         SWITCH_REQUIRE(!switch_a3_control_request(&request, sizeof request, output, length));
         const struct switch_a3_reply *reply = (const void *)output;
         SWITCH_REQUIRE(reply->total_bytes == base && reply->request_id == 91 &&
-                       reply->status == (variant == 4 ? -2 : variant == 5 ? -35 : 0));
+                       reply->status == (variant == 4   ? -2
+                                         : variant == 5 ? -35
+                                                        : 0));
         size_t written = base;
 #if DEVELOPMENT || DEBUG
         if (variant >= 2) {
@@ -607,8 +643,7 @@ static uint32_t switch_test_diagnostic(void)
     }
     switch_clock_failure = 0;
     SWITCH_REQUIRE(!switch_request(SWITCH_A3_CONFIGURE, 11, 1, &configuration, sizeof configuration));
-    SWITCH_A3_DIAG(
-        SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_TX_NATIVE] == 73));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_TX_NATIVE] == 73));
     return 0;
 }
 
@@ -668,10 +703,9 @@ static uint32_t switch_test_transaction(unsigned variant)
     const uint32_t arms = switch_timer_arms;
     SWITCH_REQUIRE(!switch_request(SWITCH_A3_INSTALL_SCHEDULE, 11, 1, &schedule, sizeof schedule));
     SWITCH_REQUIRE(switch_reply.state == SWITCH_A3_RUNNING && switch_reply.applied_generation == 11 &&
-                   switch_reply.state_generation == 11 && !switch_reply.fault_status &&
-                   switch_reply.clock_epoch == 1 && switch_ack && switch_rx && switch_tx &&
-                   switch_ack_configures == ack_calls && switch_tx_configures == 2 &&
-                   switch_rx_generation == 11 && switch_tx_generation == 11);
+                   switch_reply.state_generation == 11 && !switch_reply.fault_status && switch_reply.clock_epoch == 1 &&
+                   switch_ack && switch_rx && switch_tx && switch_ack_configures == ack_calls &&
+                   switch_tx_configures == 2 && switch_rx_generation == 11 && switch_tx_generation == 11);
     if (variant == 3)
         SWITCH_REQUIRE(switch_timer_arms == arms);
     return 0;
@@ -693,11 +727,10 @@ static uint32_t switch_test_fault_scope(void)
     switch_a3_control_timer_fault(-30, &timer, 0);
     SWITCH_REQUIRE(!switch_request(SWITCH_A3_GET_STATE, 0, 0, 0, 0));
     SWITCH_REQUIRE(switch_reply.clock_epoch == 1 && switch_reply.fault_status == -30);
-    SWITCH_A3_DIAG(
-        SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.sequence == 1 &&
-                       switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_TIMER_EARLY &&
-                       switch_a3_diagnostic.first_fault.observed_tsf == 10000 &&
-                       switch_a3_diagnostic.first_fault.actual_tsf == 10010));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.sequence == 1 &&
+                                  switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_TIMER_EARLY &&
+                                  switch_a3_diagnostic.first_fault.observed_tsf == 10000 &&
+                                  switch_a3_diagnostic.first_fault.actual_tsf == 10010));
     SWITCH_REQUIRE(!switch_request(SWITCH_A3_CONFIGURE, 11, 1, &configuration, sizeof configuration));
     timer.fault = SWITCH_A3_FAULT_CLOCK_BACKWARD;
     timer.snapshot.actual_tsf = 9999;
@@ -705,30 +738,27 @@ static uint32_t switch_test_fault_scope(void)
     SWITCH_REQUIRE(!switch_request(SWITCH_A3_GET_STATE, 0, 0, 0, 0));
     SWITCH_REQUIRE(switch_reply.clock_epoch == 2 && switch_reply.fault_status == -35);
     SWITCH_REQUIRE(!switch_request(SWITCH_A3_CONFIGURE, 12, 2, &configuration, sizeof configuration));
-    SWITCH_A3_DIAG(
-        SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.sequence == 1 &&
-                       switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_TIMER_EARLY &&
-                       switch_a3_diagnostic.latest_fault.sequence == 2 &&
-                       switch_a3_diagnostic.latest_fault.reason == SWITCH_A3_FAULT_CLOCK_BACKWARD &&
-                       switch_a3_diagnostic.latest_fault.session == 7 &&
-                       switch_a3_diagnostic.latest_fault.epoch == 1 &&
-                       switch_a3_diagnostic.latest_fault.config == 11));
-    SWITCH_A3_DIAG(
-        const uint64_t actual = 3;
-        switch_a3_control_record(SWITCH_A3_FAULT_NONE, INT32_MAX, 0, 0, 0, 0);
-        SWITCH_REQUIRE(switch_a3_diagnostic.latest_fault.sequence == 2);
-        switch_a3_diagnostic.latest_fault.sequence = UINT32_MAX;
-        switch_a3_control_record(SWITCH_A3_FAULT_RESOURCE, INT32_MAX, 0, 0, &actual, 4u | (5u << 16));
-        SWITCH_REQUIRE(switch_a3_diagnostic.latest_fault.sequence == 1 &&
-                       switch_a3_diagnostic.latest_fault.native_error == INT16_MAX &&
-                       switch_a3_diagnostic.latest_fault.actual_tsf == actual &&
-                       switch_a3_diagnostic.latest_fault.target_chanspec == 4 &&
-                       switch_a3_diagnostic.latest_fault.actual_chanspec == 5 &&
-                       switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_TIMER_EARLY &&
-                       switch_a3_diagnostic.first_fault.observed_tsf == 10000);
-        switch_a3_control_record(SWITCH_A3_FAULT_RESOURCE, INT32_MIN, 0, 0, &actual, 4u | (5u << 16));
-        SWITCH_REQUIRE(switch_a3_diagnostic.latest_fault.sequence == 2 &&
-                       switch_a3_diagnostic.latest_fault.native_error == INT16_MIN));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.sequence == 1 &&
+                                  switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_TIMER_EARLY &&
+                                  switch_a3_diagnostic.latest_fault.sequence == 2 &&
+                                  switch_a3_diagnostic.latest_fault.reason == SWITCH_A3_FAULT_CLOCK_BACKWARD &&
+                                  switch_a3_diagnostic.latest_fault.session == 7 &&
+                                  switch_a3_diagnostic.latest_fault.epoch == 1 &&
+                                  switch_a3_diagnostic.latest_fault.config == 11));
+    SWITCH_A3_DIAG(const uint64_t actual = 3; switch_a3_control_record(SWITCH_A3_FAULT_NONE, INT32_MAX, 0, 0, 0, 0);
+                   SWITCH_REQUIRE(switch_a3_diagnostic.latest_fault.sequence == 2);
+                   switch_a3_diagnostic.latest_fault.sequence = UINT32_MAX;
+                   switch_a3_control_record(SWITCH_A3_FAULT_RESOURCE, INT32_MAX, 0, 0, &actual, 4u | (5u << 16));
+                   SWITCH_REQUIRE(switch_a3_diagnostic.latest_fault.sequence == 1 &&
+                                  switch_a3_diagnostic.latest_fault.native_error == INT16_MAX &&
+                                  switch_a3_diagnostic.latest_fault.actual_tsf == actual &&
+                                  switch_a3_diagnostic.latest_fault.target_chanspec == 4 &&
+                                  switch_a3_diagnostic.latest_fault.actual_chanspec == 5 &&
+                                  switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_TIMER_EARLY &&
+                                  switch_a3_diagnostic.first_fault.observed_tsf == 10000);
+                   switch_a3_control_record(SWITCH_A3_FAULT_RESOURCE, INT32_MIN, 0, 0, &actual, 4u | (5u << 16));
+                   SWITCH_REQUIRE(switch_a3_diagnostic.latest_fault.sequence == 2 &&
+                                  switch_a3_diagnostic.latest_fault.native_error == INT16_MIN));
     return 0;
 }
 

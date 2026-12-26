@@ -112,14 +112,16 @@ enum CompressedZbcArms {
         var first: [UInt8] = []
         for round in 0 ..< rounds {
             _ = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(
-                    red: arm.clear[0], green: arm.clear[1], blue: arm.clear[2], alpha: arm.clear[3]
+                GPU.clear(
+                    commands,
+                    target,
+                    clear: MTLClearColor(
+                        red: arm.clear[0],
+                        green: arm.clear[1],
+                        blue: arm.clear[2],
+                        alpha: arm.clear[3]
+                    )
                 )
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
             }
             if round == 0 { first = try await gpu.read(target, bytesPerPixel: arm.texel.count) }
             try await CompressionSettled.settle(gpu.device)
@@ -143,16 +145,13 @@ enum CompressedZbcArms {
         var first: [UInt8] = []
         for round in 0 ..< rounds {
             _ = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = colour
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = Double(depth16)
-                pass.depthAttachment.storeAction = .dontCare
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    colour,
+                    clear: GPU.black,
+                    depth: depth,
+                    depthStore: .dontCare,
+                    clearDepth: Double(depth16)
+                ))!
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(equal)
                 GPU.draw(

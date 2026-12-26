@@ -38,12 +38,10 @@ struct FramebufferFetchScene: GPUScene {
                 let steps = mode >= 5 ? Self.stressSteps : Self.steps
                 let key = "\(format.rawValue.lowercased())_\(mode)"
                 let encode: (MTLCommandBuffer) -> Void = { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.125, green: 0.25, blue: 0.5, alpha: 1)
-                    pass.colorAttachments[0].storeAction = .store
-                    let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                    let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                        target,
+                        clear: MTLClearColor(red: 0.125, green: 0.25, blue: 0.5, alpha: 1)
+                    ))!
                     encoder.setRenderPipelineState(mode == 5 ? region : fetch)
                     var discard: UInt32 = mode == 3 ? 1 : 0
                     var rule = SIMD2<UInt32>(1, UInt32(Self.size / 2))

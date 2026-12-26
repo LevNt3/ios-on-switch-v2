@@ -51,8 +51,13 @@
         @"signal_jobs" : @(eventJobsSubmitted()),
         @"wait_jobs" : @(waitJobsSubmitted()),
         @"promise_waits" : @(promiseWaitsRetired()),
+#if SWITCH_METAL_DIAGNOSTICS
         @"cpu_signals" : @(gRM->stats.signalsAfterWork.load()),
         @"cpu_waits" : @(gRM->stats.waitsHeldOnCpu.load()),
+#else
+        @"cpu_signals" : @0,
+        @"cpu_waits" : @0,
+#endif
         @"jobs" : @(gRM->raw->jobsSubmitted()),
         @"released_signals" : @(gRM->raw->signalsReleased()),
         @"unflushed_signals" : @(gRM->raw->signalsUnflushed()),

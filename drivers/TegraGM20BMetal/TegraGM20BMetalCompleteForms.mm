@@ -102,7 +102,7 @@ void Completion::enqueueForms(const Ask &a, const CacheKey &k, std::array<FormAs
     });
 }
 
-void Completion::askForms(const Ask &a, const CacheKey &k, Pipeline *made, const RuntimeRecord &record)
+void Completion::askForms(const Ask &a, const CacheKey &k, Pipeline *made, const RuntimeRecord &record, bool askFull)
 {
     if (!made || !a.facade)
         return;
@@ -116,7 +116,9 @@ void Completion::askForms(const Ask &a, const CacheKey &k, Pipeline *made, const
             forms[count++] = {made, RequestForm::Barrier};
         }
     }
-    if ((fullFormAdds(record) || (record.strideTwin && fullFormAdds(*record.strideTwin))) &&
+    // Seeded native records are compiled with emittableMethods() rather than PackRules::of(pack), so a
+    // compiler-built RequestForm::Full has a different blob/extras layout and cannot attach to them.
+    if (askFull && (fullFormAdds(record) || (record.strideTwin && fullFormAdds(*record.strideTwin))) &&
         markForm(made, RequestForm::Full))
         forms[count++] = {made, RequestForm::Full};
     if (count)

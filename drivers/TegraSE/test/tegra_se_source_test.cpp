@@ -29,10 +29,15 @@ TEST(TegraSESource, BulkWorkGoesToTheEnginesUntilATimingRunMeasuresLower)
 {
     const std::string source = SourceText("../TegraSE.cpp");
     EXPECT_THAT(source, HasSubstr("constexpr size_t kBulk = 2u << 20;"));
-    EXPECT_THAT(source, HasSubstr("volatile size_t gCutover[ALGS] = {kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, "
-                                  "kBulk, kBulk, kBulk};"));
+    EXPECT_THAT(source, HasSubstr("constexpr size_t kSha512Cutover = 16u << 10;"));
+    EXPECT_THAT(source, HasSubstr("size_t gCutover[ALGS] = {kBulk, kBulk, kBulk, kSha512Cutover, kSha512Cutover, "
+                                  "kBulk, kBulk, kBulk, kBulk, kBulk};"));
     const std::string timing = Body(source, "void timing()\n");
-    EXPECT_THAT(timing, HasSubstr("gCutover[alg] = cutover[alg] && cutover[alg] < kBulk ? cutover[alg] : kBulk;"));
+    EXPECT_THAT(timing, HasSubstr("const size_t cut = cutover[alg] && cutover[alg] < kBulk ? cutover[alg] : kBulk;"));
+    EXPECT_THAT(timing, HasSubstr("__atomic_store_n(&gCutover[alg], cut, __ATOMIC_RELEASE);"));
+    const std::string bringUp = Body(source, "void seThread(void *, wait_result_t)\n");
+    EXPECT_THAT(bringUp, HasSubstr("(void)installDigestHooks();"));
+    EXPECT_LT(bringUp.find("prove();"), bringUp.find("(void)installDigestHooks();"));
 }
 
 // Proven before gReady lets callers in, in every kernel: from then on an operation may be writing a caller's pages.
@@ -41,7 +46,7 @@ TEST(TegraSESource, AnEngineIsProvenBeforeCallersPagesReachIt)
     const std::string source = SourceText("../TegraSE.cpp");
     EXPECT_THAT(Body(source, "bool run(Engine &e, uint32_t in, uint32_t out)\n"), Not(HasSubstr("e.proven = true")));
     const std::string bringUp = Body(source, "void seThread(void *, wait_result_t)\n");
-    const size_t proven = bringUp.find("    prove();\n    gReady = true;");
+    const size_t proven = bringUp.find("    prove();\n    __atomic_store_n(&gReady, true, __ATOMIC_RELEASE);");
     ASSERT_NE(proven, std::string::npos);
     EXPECT_LT(bringUp.find("rng(*got, seed)"), proven);
     EXPECT_EQ(Count(source, "prove();"), 1u);
@@ -81,7 +86,7 @@ TEST(TegraSESource, AnMccifOperationsPagesAreHeldOnlyWhileItRuns)
     ASSERT_NE(release, std::string::npos);
     EXPECT_LT(hold, start);
     EXPECT_LT(start, release);
-    const size_t engineOff = run.find("if (!e.up && started)\n        return ran;");
+    const size_t engineOff = run.find("if (!engineIsUp(e) && started)\n        return ran;");
     ASSERT_NE(engineOff, std::string::npos) << "an engine turned off mid-operation keeps its holds";
     EXPECT_LT(start, engineOff);
     EXPECT_LT(engineOff, release);
@@ -89,7 +94,10 @@ TEST(TegraSESource, AnMccifOperationsPagesAreHeldOnlyWhileItRuns)
     EXPECT_THAT(source, HasSubstr("if (!engineUp(e) || !confine(e, which)) {"));
     EXPECT_THAT(source, Not(HasSubstr("kSmmuAsid")));
     EXPECT_THAT(Body(source, "Engine *acquire()\n"), Not(HasSubstr("IOLockSleepDeadline")));
-    EXPECT_THAT(Body(source, "void forceOnly(const Engine *only)\n"), Not(HasSubstr("IOLockSleepDeadline")));
+    EXPECT_THAT(Body(source, "Engine *acquireFiltered(AcquireFilter filter)\n"), Not(HasSubstr("IOLockSleepDeadline")));
+    EXPECT_THAT(Body(source, "bool forceOnly(const Engine *only)\n"), Not(HasSubstr("IOLockSleepDeadline")));
+    EXPECT_THAT(Body(source, "bool forceOnly(const Engine *only)\n"),
+                HasSubstr("IOLockWakeup(q, &gQueueEvent, false);"));
     EXPECT_THAT(Body(source, "extern \"C\" int tegra_se_aes("), Not(HasSubstr("IOMalloc")));
 }
 
@@ -101,10 +109,35 @@ TEST(TegraSESource, DirectIrqUnlockedSmmuAndNoBootRamWaste)
     EXPECT_THAT(se, Not(HasSubstr("IOFilterInterruptEventSource")));
     EXPECT_THAT(se, Not(HasSubstr("__ATOMIC_SEQ_CST")));
     EXPECT_THAT(se, Not(HasSubstr("__sync_bool_compare_and_swap")));
+    EXPECT_THAT(se, Not(HasSubstr("gWhy")));
     EXPECT_THAT(Body(se, "bool drain(Engine &e)\n"), HasSubstr("IOSleep(1)"));
     EXPECT_THAT(Body(se, "bool engineUp(Engine &e)\n"), Not(HasSubstr("kBounceBytes")));
+    EXPECT_THAT(Body(se, "bool ensureBounce("), Not(HasSubstr("allocate(")));
+    EXPECT_THAT(Body(se, "ListBuild buildList("), Not(HasSubstr("switch_dcache_")));
+    EXPECT_THAT(Body(se, "bool stateLoadWorks("), Not(HasSubstr("gAlg")));
+    EXPECT_THAT(Body(se, "void interruptHandler("), HasSubstr("IOSimpleLockLockDisableInterrupt(e.irqLock)"));
+    EXPECT_THAT(Body(se, "bool start("), HasSubstr("IOSimpleLockLockDisableInterrupt(e.irqLock)"));
     EXPECT_THAT(Body(se, "void seThread(void *, wait_result_t)\n"), Not(HasSubstr("switch_digest_compress_hook")));
+    const std::string resume = Body(se, "extern \"C\" void tegra_se_resume(void)\n");
+    const size_t sourceWrite = resume.find("switch_car_write(kCarSourceSe");
+    const size_t resetDeassert = resume.find("switch_car_reset_deassert(kClockSe)");
+    ASSERT_NE(sourceWrite, std::string::npos);
+    ASSERT_NE(resetDeassert, std::string::npos);
+    EXPECT_LT(sourceWrite, resetDeassert);
     EXPECT_THAT(smmu, Not(HasSubstr("reserveTables")));
     EXPECT_THAT(smmu, Not(HasSubstr(".locked(")));
     EXPECT_THAT(smmu, HasSubstr(".unlocked("));
+}
+
+TEST(TegraSESource, RsaUsesInterruptRunPathAndClearsStateOnSleepAndOff)
+{
+    const std::string se = SourceText("../TegraSE.cpp");
+    const std::string rsa = SourceText("../TegraSERsa.cpp");
+    EXPECT_THAT(rsa, Not(HasSubstr("CRYPTO_CONFIG")));
+    EXPECT_THAT(rsa, Not(HasSubstr("OPERATION")));
+    EXPECT_THAT(rsa, Not(HasSubstr("IOMalloc")));
+    EXPECT_THAT(rsa, Not(HasSubstr("kalloc")));
+    EXPECT_THAT(rsa, HasSubstr("rsaRunOp("));
+    EXPECT_THAT(Body(se, "void wipeSlots(Engine &e)\n"), HasSubstr("tegra_se::rsaWipeEngine("));
+    EXPECT_THAT(Body(se, "extern \"C\" void tegra_se_resume(void)\n"), HasSubstr("tegra_se::rsaInvalidateCache("));
 }

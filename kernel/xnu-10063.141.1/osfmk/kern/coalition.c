@@ -1582,6 +1582,10 @@ task_coalition_adjust_game_mode_count(task_t task, int count, uint32_t *new_coun
 struct thread_group *
 task_coalition_get_thread_group(task_t task)
 {
+	struct thread_group *switch_tg = os_atomic_load(&task->switch_thread_group, acquire);
+	if (switch_tg != NULL) {
+		return switch_tg;
+	}
 	coalition_t coal = task->coalition[COALITION_TYPE_JETSAM];
 	/* return system thread group for non-jetsam coalitions */
 	if (coal == COALITION_NULL) {

@@ -490,4 +490,46 @@ TEST_F(SeedStore, OneWriterAtATime)
     EXPECT_FALSE(second.open(path, identity, kSlots, kData, error));
 }
 
+TEST_F(SeedStore, ShadowCompactionSwapsAtomicallyAndPreservesOldReaders)
+{
+    pack::StoreWriter writer;
+    openIn(writer, "boot A");
+    for (uint32_t n = 0; n < 20; ++n)
+        ASSERT_EQ(put(writer, n), pack::StoreWriter::Put::Added);
+    for (uint32_t n = 0; n < 10; ++n)
+        ASSERT_TRUE(writer.retire(nameOf(n).data()));
+
+    ReadOnly oldReader(path, identity);
+    ASSERT_TRUE(oldReader.reader.attached());
+
+    pack::StoreWriter shadow;
+    std::string error;
+    const std::string shadowPath = path + ".new";
+    ASSERT_TRUE(pack::buildCompactedShadow(writer, shadowPath, identity, kSlots, kData, shadow, error, UINT64_MAX,
+                                           UINT32_MAX, "boot A"))
+        << error;
+    // Replay a delta written after the shadow scan began, then atomically rename and swap.
+    ASSERT_EQ(put(writer, 25), pack::StoreWriter::Put::Added);
+    ASSERT_EQ(put(shadow, 25), pack::StoreWriter::Put::Added);
+    ASSERT_EQ(rename(shadowPath.c_str(), path.c_str()), 0);
+    writer.swap(shadow);
+    shadow.close();
+    ASSERT_TRUE(writer.persist());
+
+    EXPECT_EQ(writer.retired(), 0u);
+    EXPECT_EQ(writer.used(), 11u);
+    for (uint32_t n = 0; n < 10; ++n)
+        EXPECT_FALSE(holds(writer.reader(), n));
+    for (uint32_t n = 10; n < 20; ++n)
+        EXPECT_TRUE(holds(writer.reader(), n));
+    EXPECT_TRUE(holds(writer.reader(), 25));
+
+    // Old readers still see the old mapping intact, and new readers see the compacted store.
+    EXPECT_TRUE(holds(oldReader.reader, 10));
+    ReadOnly freshReader(path, identity);
+    ASSERT_TRUE(freshReader.reader.attached());
+    EXPECT_TRUE(holds(freshReader.reader, 10));
+    EXPECT_TRUE(holds(freshReader.reader, 25));
+}
+
 }  // namespace

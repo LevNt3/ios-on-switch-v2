@@ -225,6 +225,7 @@ pub fn texels(pf: PixelFormat) -> Option<BicubicTexels> {
         P::B5G6R5Unorm => (T::UNORM, RGB),
         P::RGBA8UnormSRGB
         | P::BGRA8UnormSRGB
+        | P::ARGB8UnormSRGB
         | P::RGB10A2Unorm
         | P::BGR10A2Unorm
         | P::A1BGR5Unorm

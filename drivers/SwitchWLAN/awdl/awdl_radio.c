@@ -20,7 +20,7 @@ void switch_awdl_radio_clock_request_complete(struct switch_awdl_radio_clock_req
 }
 
 uint64_t switch_awdl_radio_clock_tolerance_us(uint32_t previous_uncertainty_ns, uint32_t uncertainty_ns,
-                                             uint64_t elapsed_ns)
+                                              uint64_t elapsed_ns)
 {
     const uint64_t drift_ns = elapsed_ns / 1000000ULL * SWITCH_AWDL_CLOCK_DRIFT_PPM +
                               (elapsed_ns % 1000000ULL * SWITCH_AWDL_CLOCK_DRIFT_PPM + 999999ULL) / 1000000ULL;
@@ -83,8 +83,8 @@ int switch_awdl_radio_clock_update(struct switch_awdl_radio_clock *clock, uint64
     if (had_clock && !epoch_changed) {
         const uint64_t predicted = awdl_tsf_clock_now(&clock->affine, host_ns);
         const uint64_t error = tsf > predicted ? tsf - predicted : predicted - tsf;
-        const uint64_t tolerance = switch_awdl_radio_clock_tolerance_us(
-            clock->uncertainty_ns, uncertainty_ns, host_ns - clock->affine.host0_ns);
+        const uint64_t tolerance = switch_awdl_radio_clock_tolerance_us(clock->uncertainty_ns, uncertainty_ns,
+                                                                        host_ns - clock->affine.host0_ns);
         if (error > SWITCH_AWDL_CLOCK_JUMP_US && error > tolerance)
             return -1;
     }

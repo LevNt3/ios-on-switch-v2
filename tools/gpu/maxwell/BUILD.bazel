@@ -17,10 +17,13 @@
 # kernel (direct/directrun.mm, built on this Mac beside the shader tools' mock GM20B) and executes their programs here.
 #
 # opcodes.txt is yuzu's maxwell.inc, verbatim (GPL-2.0-or-later, its notice kept).
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
+load("//gpu:metal.bzl", "metal_library")
 load("//gpu/seed:defs.bzl", "sample_pipeline_pack")
 load(":direct/runner.bzl", "direct_runner")
 
@@ -264,32 +267,151 @@ py_test(
     ],
 )
 
-py_binary(
-    name = "direct_build",
-    srcs = ["direct/build.py"],
-    main = "direct/build.py",
+genrule(
+    name = "counter_metal",
+    srcs = ["//drivers/TegraGM20BMetal:counter_kernel.h"],
+    outs = ["counter.metal"],
+    cmd = """/usr/bin/awk '
+        /kResolveSource = R"\\(/ { sub(/.*kResolveSource = R"\\(/, ""); inside = 1 }
+        inside {
+            if (match($$0, /\\)";/)) {
+                printf "%s", substr($$0, 1, RSTART - 1)
+                found = 1
+                exit
+            }
+            print
+        }
+        END { if (!found) exit 1 }
+    ' $< > $@""",
+)
+
+metal_library(
+    name = "exec_metallib",
+    srcs = [
+        "direct/exec.metal",
+        ":counter_metal",
+    ],
+    out = "exec.metallib",
+    sdk = "iphoneos",
+)
+
+metal_library(
+    name = "linked_caller_metallib",
+    srcs = ["//drivers/TegraGM20BMetal:harness/linked/caller.metal"],
+    out = "linked-caller.metallib",
+    copts = ["-std=macos-metal2.3"],
+    sdk = "macosx",
+)
+
+metal_library(
+    name = "linked_callee_metallib",
+    srcs = ["//drivers/TegraGM20BMetal:harness/linked/callee.metal"],
+    out = "linked-callee.metallib",
+    copts = ["-std=macos-metal2.3"],
+    sdk = "macosx",
+)
+
+metal_library(
+    name = "neutral_metallib",
+    srcs = ["direct/neutral_compute.metal"],
+    out = "neutral.metallib",
+    copts = [
+        "-std=macos-metal2.3",
+        "-fno-fast-math",
+    ],
+    sdk = "macosx",
+)
+
+metal_library(
+    name = "grouped_pointer_metallib",
+    srcs = ["//drivers/TegraGM20BMetal/test:grouped_pointer.metal"],
+    out = "grouped-pointer.metallib",
+    copts = ["-std=macos-metal2.3"],
+    sdk = "macosx",
+)
+
+_DIRECT_RUNNER_COPTS = [
+    "-Wno-deprecated-declarations",
+    "-ffile-compilation-dir=/switch-ios",
+    "-Idrivers/TegraGM20BMetal/plugin",
+    "-Idrivers/TegraGM20B",
+    "-Idrivers/TegraGM20BMetal",
+    "-Ikits/SwitchRefusal",
+]
+
+_DIRECT_RUNNER_CXXOPTS = [
+    "-std=c++17",
+    "-O1",
+    "-UDEBUG",
+]
+
+_DIRECT_RUNNER_LINKOPTS = [
+    "-Wl,-rpath,@executable_path",
+    "-Wl,-S",
+    "-lobjc",
+    "-framework",
+    "CoreVideo",
+    "-framework",
+    "Foundation",
+    "-framework",
+    "IOKit",
+    "-framework",
+    "IOSurface",
+    "-framework",
+    "Metal",
+]
+
+objc_library(
+    name = "directrun_obj",
+    srcs = ["direct/directrun.mm"],
+    copts = _DIRECT_RUNNER_COPTS,
+    cxxopts = _DIRECT_RUNNER_CXXOPTS,
+    tags = ["no-lint"],
+    deps = ["//drivers/TegraGM20BMetal:direct_runtime_host"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "directrun",
+    linkopts = _DIRECT_RUNNER_LINKOPTS,
+    tags = ["no-lint"],
+    deps = [
+        ":directrun_obj",
+        "//drivers/TegraGM20BMetal:mock_iokit",
+    ],
+)
+
+objc_library(
+    name = "neutral_compute_obj",
+    srcs = ["direct/neutral_compute.mm"],
+    copts = _DIRECT_RUNNER_COPTS,
+    cxxopts = _DIRECT_RUNNER_CXXOPTS,
+    tags = ["no-lint"],
+    deps = ["//drivers/TegraGM20BMetal:direct_runtime_host"],
+    alwayslink = True,
+)
+
+cc_binary(
+    name = "neutral_compute",
+    linkopts = _DIRECT_RUNNER_LINKOPTS,
+    tags = ["no-lint"],
+    deps = [
+        ":neutral_compute_obj",
+        "//drivers/TegraGM20BMetal:mock_iokit",
+    ],
 )
 
 direct_runner(
     name = "direct_runner",
-    srcs = [
-        "direct/directrun.mm",
-        "direct/exec.metal",
-        "//drivers/TegraGM20BMetal:harness/linkcheck.mm",
-        "//drivers/TegraGM20BMetal:harness/linked/caller.metal",
-        "//drivers/TegraGM20BMetal:harness/linked/callee.metal",
-        "//drivers/TegraGM20BMetal/test:grouped_pointer.metal",
-        "direct/neutral_compute.metal",
-        "direct/neutral_compute.mm",
-        "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
-        "//drivers/TegraGM20B:TegraGM20BClockABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
-        "//drivers/TegraGM20BMetal:stack_key_sources",
-        "//kits/SwitchGM20B:class_headers",
-    ],
-    metal_abi = "//drivers/TegraGM20BMetal/abi:MetalABI.h",
-    tools = "//gpu/seed:local_tools",
-    translate = "//gpu:translate_host",
+    directrun = ":directrun",
+    exec_metallib = ":exec_metallib",
+    grouped_pointer_metallib = ":grouped_pointer_metallib",
+    linkcheck = "//drivers/TegraGM20BMetal:linkcheck",
+    linked_callee_metallib = ":linked_callee_metallib",
+    linked_caller_metallib = ":linked_caller_metallib",
+    mock_iokit = "//drivers/TegraGM20BMetal:libmock_iokit.dylib",
+    neutral_compute = ":neutral_compute",
+    neutral_metallib = ":neutral_metallib",
     visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
 )
 
@@ -356,11 +478,9 @@ py_test(
 
 sample_pipeline_pack(
     name = "hot_pack",
-    srcs = ["//drivers/TegraGM20BMetal:pack_generator"],
     corpus = select({"//ipsw:" + kind: "testdata/hot_%s.corpus" % kind for kind in ("21H461", "24B119")}),
     crawl = "//gpu/seed:crawl",
     device_libraries = "@gpu_device_data//:libraries",
-    generator = "//drivers/TegraGM20BMetal:pack/make_pack.py",
     tags = ["manual"],
     tools = "//gpu/seed:default_tools",
 )

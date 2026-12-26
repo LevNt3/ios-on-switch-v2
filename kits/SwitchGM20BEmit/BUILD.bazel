@@ -8,7 +8,7 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//kernel/rules:kernel.bzl", "kernel_headers")
 load("//kits/SwitchGM20B:defs.bzl", "SWITCH_GM20B_MESA_HEADERS")
-load(":defs.bzl", "EMIT_SOURCES", "MESA_MME_COPTS", "MESA_MME_HEADERS", "MESA_MME_SOURCES", "push_headers")
+load(":defs.bzl", "EMIT_SOURCES", "MESA_MME_COPTS", "MESA_MME_HEADERS", "MESA_MME_SOURCES", "gm20b_context_gen", "gm20b_macros_gen", "push_headers")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -31,23 +31,10 @@ py_binary(
     name = "kernel_safe_push_header",
     srcs = ["mesa/kernel_safe_push_header.py"],
     main = "mesa/kernel_safe_push_header.py",
+    deps = ["//third_party/mesa/src/nouveau/headers:class_parser_lib"],
 )
 
 push_headers(name = "push_headers")
-
-# The method names Mesa's MME simulator prints with (its nv_push_cl9097.c, class_parser.py's), for host tools only.
-genrule(
-    name = "nv_push_cl9097_dump",
-    srcs = ["//third_party/mesa/src/nouveau/headers:nvidia/classes/cl9097.h"],
-    outs = [
-        "mesa_gen/dump/nv_push_cl9097.c",
-        "mesa_gen/dump/nv_push_cl9097.h",
-    ],
-    cmd = "$(execpath //third_party/mesa/src/nouveau/headers:class_parser) --in-h $(execpath " +
-          "//third_party/mesa/src/nouveau/headers:nvidia/classes/cl9097.h) --out-h $(execpath " +
-          "mesa_gen/dump/nv_push_cl9097.h) --out-c $(execpath mesa_gen/dump/nv_push_cl9097.c)",
-    tools = ["//third_party/mesa/src/nouveau/headers:class_parser"],
-)
 
 # Kernel drivers: hdr_deps "kits/SwitchGM20BEmit" and "kits/SwitchGM20B", SWITCH_GM20B_EMIT_INCLUDES in their flags.
 kernel_headers(extra = SWITCH_GM20B_MESA_HEADERS + [
@@ -118,15 +105,13 @@ cc_binary(
         ":push_headers_mesa",
         "//kits/SwitchGM20B:SwitchGM20BTegra.h",
     ],
-    copts = MESA_MME_COPTS,
+    copts = MESA_MME_COPTS + ["-UNDEBUG"],
     tags = ["no-lint"],
 )
 
-genrule(
+gm20b_macros_gen(
     name = "macros",
-    outs = ["gen/SwitchGM20BMacros.h"],
-    cmd = "$(execpath :gen_macros) $@",
-    tools = [":gen_macros"],
+    out = "gen/SwitchGM20BMacros.h",
 )
 
 cc_library(
@@ -145,18 +130,16 @@ py_binary(
     main = "context/gen_context.py",
 )
 
-genrule(
+gm20b_context_gen(
     name = "context",
-    srcs = [
-        "context/context.tsv",
-        "context/macros.txt",
+    class_headers = [
         "//third_party/mesa/src/nouveau/headers:nvidia/classes/clb197.h",
         "//third_party/mesa/src/nouveau/headers:nvidia/classes/clb1c0.h",
     ],
-    outs = ["gen/SwitchGM20BContext.h"],
-    cmd = "$(execpath :gen_context) --table $(execpath context/context.tsv) --macros $(execpath context/macros.txt) " +
-          "--classes $$(dirname $(execpath //third_party/mesa/src/nouveau/headers:nvidia/classes/clb197.h)) --out $@",
-    tools = [":gen_context"],
+    classes_anchor = "//third_party/mesa/src/nouveau/headers:nvidia/classes/clb197.h",
+    macros = "context/macros.txt",
+    out = "gen/SwitchGM20BContext.h",
+    table = "context/context.tsv",
 )
 
 cc_library(

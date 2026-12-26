@@ -1,10 +1,8 @@
-import AVFoundation
-import Darwin
+import Foundation
 import HWTestCore
 import HWTestKit
 import HWTestShared
 import HWTestVideo
-import UIKit
 
 /// Detached video on the display's window B with the colour tags IOSurface's bulk attachments carry: the H.264 1080p
 /// clip (BT.709 matrix, Left or no siting: window B's own CSC) and the MPEG-1 720p clip (the decoder tags Center
@@ -23,11 +21,7 @@ struct PlaneTagsTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let (first, unread) = PlanesTest.totals()
         guard !first.isEmpty else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(
-                KernelSysctl.unreadable("kern.switch_planes_*", unread, flag: "--//bazel:stats_frame"), metrics
-            )
+            return KernelSysctl.skipOutcome("kern.switch_planes_*", unread, flag: "--//bazel:stats_frame")
         }
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
@@ -37,7 +31,7 @@ struct PlaneTagsTest: HWTest {
                 continue
             }
             let before = PlanesTest.totals().values
-            let finished = try await Self.play(context, clip)
+            let (finished, _) = try await PlayerView.playToEnd(context, clip: clip, clearAfter: true)
             let after = PlanesTest.totals().values
             let delta = { (name: String) in (after[name] ?? 0) - (before[name] ?? 0) }
             for name in ["flips", "latched", "dropped"] { metrics.set("plane_tags_\(arm.key)_\(name)", delta(name)) }
@@ -47,32 +41,5 @@ struct PlaneTagsTest: HWTest {
             if arm.codec == .h264 { checks.append(("h264: window B flipped (flips \(flips))", flips > 0)) }
         }
         return .judged(checks, metrics)
-    }
-
-    static func play(_ context: TestContext, _ clip: Clip) async throws -> Bool {
-        let asset = AVURLAsset(url: context.media.appendingPathComponent(clip.file))
-        let duration = try await asset.load(.duration)
-        let source = asset
-        let (item, player) = await MainActor.run { () -> (AVPlayerItem, AVPlayer) in
-            let item = AVPlayerItem(asset: source)
-            return (item, AVPlayer(playerItem: item))
-        }
-        await context.onStage { stage in
-            let view = PlayerView(frame: stage.bounds)
-            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            view.playerLayer.player = player
-            view.playerLayer.videoGravity = .resizeAspect
-            stage.addSubview(view)
-        }
-        let ended = Waiter<Bool>()
-        let observer = NotificationCenter.default.addObserver(
-            forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
-        ) { _ in ended.resume(true) }
-        defer { NotificationCenter.default.removeObserver(observer) }
-        await MainActor.run { player.play() }
-        let finished = await ended.wait(timeout: duration.seconds + 15)
-        await MainActor.run { player.pause() }
-        await context.clearStage()
-        return finished == true
     }
 }

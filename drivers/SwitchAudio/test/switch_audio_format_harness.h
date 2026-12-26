@@ -39,6 +39,7 @@
     uint32_t prefix##h_extern1_divider(uint32_t pllaout0_per_fs);                                                      \
     int32_t prefix##h_sfc_rate_index(uint32_t rate);                                                                   \
     int prefix##h_is_44k_family(uint32_t rate);                                                                        \
+    uint32_t prefix##h_scale_frames(uint32_t frames_at_48k, uint32_t rate);                                            \
     int32_t prefix##h_mvc_linear_db_q8(int32_t millidb);                                                               \
     uint32_t prefix##h_mbdrc_pack_thresh(uint8_t t0, uint8_t t1, uint8_t t2, uint8_t t3);                              \
     uint32_t prefix##h_mbdrc_fast_factor(uint16_t release_q15, uint16_t attack_q15);                                   \

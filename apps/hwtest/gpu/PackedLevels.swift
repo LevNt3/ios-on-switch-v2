@@ -73,12 +73,14 @@ public enum PackedLevels {
     ) async throws -> Reading {
         var r = Reading()
         guard let surface = surface() else { throw TestFailure("no 'p420' 32x16") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: c.format)!, width: c.width, height: c.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: c.format)!,
+            c.width,
+            c.height,
+            usage: [.shaderRead],
+            storage: .shared,
+            mipmaps: levels
         )
-        descriptor.mipmapLevelCount = levels
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: c.plane) else {
             return r
         }

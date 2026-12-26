@@ -109,4 +109,37 @@ TEST(XnuRecorderHooksSource, TheCaptureThreadNeverCompressesAndDropsAnAutomaticC
     EXPECT_NE(SourceText("../switch/recorder/store.c").find("deflate(&store.zs"), std::string::npos);
 }
 
+// Every sample carries its thread's instructions and cycles (tools/perf/ringcpi.py reads them). Both trees' kperf
+// logs them only under CONFIG_PERVASIVE_CPI, from recount's per-thread totals.
+TEST(XnuRecorderHooksSource, EverySampleCarriesTheThreadsInstructionsAndCycles)
+{
+    const std::string kperf = Between(SourceText("../switch/recorder/sample.c"), "bool switch_recorder_kperf(", "\n}\n");
+    EXPECT_NE(kperf.find("SAMPLER_TH_INSCYC"), std::string::npos);
+    for (const char *tree : kTrees) {
+        const std::string log = Between(SourceText(std::string("../") + tree + "/osfmk/kperf/thread_samplers.c"),
+                                        "kperf_thread_inscyc_log(struct kperf_context *context)", "\n}\n");
+        EXPECT_NE(log.find("#if CONFIG_PERVASIVE_CPI"), std::string::npos) << tree;
+        EXPECT_NE(log.find("BUF_DATA(PERF_TI_INSCYCDATA,"), std::string::npos) << tree;
+    }
+}
+
+// proc_get_thread_policy(TASK_POLICY_IOPOL) returns IOPOL_DEFAULT (0) for tier 0/none, which panics in
+// proc_iopol_to_tier() if handed back to proc_set_thread_policy(TASK_POLICY_IOPOL). The store call must
+// save and restore raw TASK_POLICY_IO and TASK_POLICY_PASSIVE_IO instead.
+TEST(XnuRecorderHooksSource, TheStoreCallRestoresRawIoTierInsteadOfIopol)
+{
+    const std::string store = SourceText("../switch/recorder/store.c");
+    const std::string call = Between(store, "static void store_call(", "\n#endif");
+    EXPECT_EQ(call.find("proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL)"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IO)"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_get_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO)"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_IO,"),
+              std::string::npos);
+    EXPECT_NE(call.find("proc_set_thread_policy(current_thread(), TASK_POLICY_INTERNAL, TASK_POLICY_PASSIVE_IO,"),
+              std::string::npos);
+}
+
 }  // namespace

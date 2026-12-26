@@ -49,8 +49,87 @@ void tgm_chan_set_level(struct tgm_chan *chan, unsigned int level, int critical)
 		switch_gpu_busy_level(&tgm_busy, chan->chid, 1);
 		tgm_sched_level(tgm_gpu.device, chan->chid, level);
 	}
-	if (compositor_timeslice_on())
-		chan->timeslice_due = high ? RAMFC_TIMESLICE_HIGH : RAMFC_TIMESLICE_DEFAULT;
+	if (compositor_timeslice_on()) {
+		__atomic_store_n(&chan->timeslice_due,
+				 high ? RAMFC_TIMESLICE_HIGH : RAMFC_TIMESLICE_DEFAULT,
+				 __ATOMIC_RELEASE);
+		tgm_chan_ramfc_kick(chan);
+	}
+}
+
+static DEFINE_MUTEX(ramfc_lock);
+static DEFINE_MUTEX(ramfc_work_init_lock);
+static void *ramfc_work;
+
+static void ramfc_due_work(void *arg)
+{
+	u32 rounds = 0;
+
+	(void)arg;
+	if (!gate_try())
+		return;
+	mutex_lock(&ramfc_lock);
+	while (rounds++ < 512) {
+		struct tgm_chan *chan = NULL;
+		struct tgm_chan *target = NULL;
+
+		mutex_lock(&tgm_live_lock);
+		list_for_each_entry(chan, &tgm_live_chans, live)
+		{
+			if ((READ_ONCE(chan->timeslice_due) || READ_ONCE(chan->acquire_due)) &&
+			    !READ_ONCE(chan->error) && !chan->isolating &&
+			    (s32)(tgm_chan_completed(chan) - chan->submitted) >= 0) {
+				target = chan;
+				break;
+			}
+		}
+		mutex_unlock(&tgm_live_lock);
+		if (!target)
+			break;
+		tgm_chan_ramfc_due(target);
+		if (READ_ONCE(target->timeslice_due) || READ_ONCE(target->acquire_due))
+			break;
+	}
+	mutex_unlock(&ramfc_lock);
+	gate_leave();
+}
+
+static void ramfc_schedule(void)
+{
+	void *work = __atomic_load_n(&ramfc_work, __ATOMIC_ACQUIRE);
+
+	if (!work) {
+		mutex_lock(&ramfc_work_init_lock);
+		work = ramfc_work;
+		if (!work) {
+			work = nvxnu_work_alloc(ramfc_due_work, NULL);
+			__atomic_store_n(&ramfc_work, work, __ATOMIC_RELEASE);
+		}
+		mutex_unlock(&ramfc_work_init_lock);
+	}
+	if (work)
+		nvxnu_work_schedule(work);
+}
+
+void tgm_chan_ramfc_kick(struct tgm_chan *chan)
+{
+	if ((READ_ONCE(chan->timeslice_due) || READ_ONCE(chan->acquire_due)) &&
+	    (s32)(tgm_chan_completed(chan) - chan->submitted) >= 0)
+		ramfc_schedule();
+}
+
+void tgm_chan_ramfc_drain(void)
+{
+	mutex_lock(&ramfc_lock);
+	mutex_unlock(&ramfc_lock);
+}
+
+void tgm_chan_ramfc_suspend(void)
+{
+	void *work = __atomic_load_n(&ramfc_work, __ATOMIC_ACQUIRE);
+
+	if (work)
+		nvxnu_work_cancel_wait(work);
 }
 
 struct ramfc_due {

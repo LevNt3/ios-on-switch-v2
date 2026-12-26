@@ -79,11 +79,12 @@ void Device::layImage(const fx::MipChain &c, const FormatInfo *f, uint8_t type, 
 }
 
 bool Device::createMipTexture(uint32_t width, uint32_t height, uint32_t format, uint32_t levels, Texture &t,
-                              const ArenaAt *at, uint32_t compressKind)
+                              const ArenaAt *at, uint32_t compressKind, bool storeViews)
 {
     TextureAsk ask;
     ask.kind = TextureAsk::Mips;
     ask.compressKind = compressKind;
+    ask.storeViews = storeViews;
     ask.width = width;
     ask.height = height;
     ask.levels = levels;
@@ -105,7 +106,6 @@ bool Device::createBlockTextureOver(void *bytes, uint64_t length, uint32_t width
     }
     const bool inPlace = blockImageInPlace(uintptr_t(bytes), layout);
     const uint32_t kind = inPlace ? TGM_LAYOUT_KIND : kPteKindPitch;
-    cleanToMemory(bytes, layout.bytes);
     Import *i = new Import;
     if (!k_.importPages(bytes, length, i->bo, 0, true) || !k_.bindImport(bytes, i->bo, kind)) {
         delete i;

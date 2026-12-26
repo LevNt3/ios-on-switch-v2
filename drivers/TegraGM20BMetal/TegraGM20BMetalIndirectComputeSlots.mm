@@ -128,8 +128,9 @@ gm20bPipelineVariant(SwitchMetalIndirectComputeBuffer *b, SwitchMetalComputeStat
                 v->missing[i] = unmade[i];
             continue;
         }
+        const bool maskEdge = c.perThread && (pipeline->_facts.flags & gm20b::kComputeFactsMaskGrid) != 0;
         const gm20b::ComputeDispatch shape =
-            gm20b::computeDispatch(c.grid, c.threads, c.perThread, pipeline->_threadLimit);
+            gm20b::computeDispatch(c.grid, c.threads, c.perThread, pipeline->_threadLimit, maskEdge);
         const uint64_t bytes = gm20bCommandBytes(*k, shape);
         const std::shared_ptr<SwitchMetalICBBlock> block =
             bytes <= UINT32_MAX ? blockIn(v->chunks, v->chunkUsed, uint32_t(bytes)) : nullptr;

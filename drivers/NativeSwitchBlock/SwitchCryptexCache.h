@@ -19,6 +19,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if !defined(KERNEL) || (((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && \
+                         defined(SWITCH_STATS_IO) && SWITCH_STATS_IO)
+#define SWITCH_CRYPTEX_CACHE_STATS 1
+#else
+#define SWITCH_CRYPTEX_CACHE_STATS 0
+#endif
+
 constexpr uint32_t kSwitchCacheBlock = 4096;
 constexpr uint32_t kSwitchWindowBlocks = 8;  // 32 KiB: one bit per block in a uint32_t
 constexpr uint32_t kSwitchWindowFullMask = kSwitchWindowBlocks >= 32 ? ~0u : (1u << kSwitchWindowBlocks) - 1u;
@@ -56,6 +63,12 @@ struct SwitchWindow {
     void *bytes, *memory;  // the caller's: the window's kSwitchWindowBytes and whatever owns them
 };
 
+struct SwitchCachePin {
+    SwitchWindow *window[kSwitchSpanWindows];
+    uint32_t need[kSwitchSpanWindows];
+    uint32_t windows;
+};
+
 // One request's hold on the cache, from plan() until release().
 struct SwitchCacheRequest {
     void *owner;                    // the caller's
@@ -75,6 +88,7 @@ struct SwitchCacheRead {
     uint32_t first, count;
 };
 
+#if SWITCH_CRYPTEX_CACHE_STATS
 struct SwitchCacheStats {
     uint64_t requests;     // taken by plan()
     uint64_t ready;        // of them, every block already held (no wait)
@@ -87,6 +101,7 @@ struct SwitchCacheStats {
     uint64_t evicted;      // windows reused while holding blocks never served
     uint64_t failed;       // reads that failed
 };
+#endif
 
 // The blocks [from, to) of a window as a mask (0 <= from <= to <= kSwitchWindowBlocks).
 inline uint32_t switchWindowMask(uint32_t from, uint32_t to)
@@ -119,7 +134,9 @@ public:
             table[i] = nullptr;
         oldest = newest = nullptr;
         liveCount = 0;
+#if SWITCH_CRYPTEX_CACHE_STATS
         st = {};
+#endif
         for (uint32_t i = 0; i < count; ++i) {
             SwitchWindow &w = windows[i];
             w.tag = kSwitchNoTag;
@@ -189,80 +206,34 @@ public:
                 ++r->waiting;
             }
         }
+#if SWITCH_CRYPTEX_CACHE_STATS
         ++st.requests;
         if (!r->waiting)
             ++st.ready;
+#endif
         return true;
     }
 
-    // Returns 0 on miss/in-progress, 1 if copied inline (outCopied set), 2 if pinned in `r` for unlocked copy+release.
+    // Returns 0 on miss/in-progress, 1 if copied inline (outCopied set), 2 if pinned in `p` for unlocked copy+release.
+    template <typename CopyFn>
+    int tryHit(SwitchCachePin *p, uint8_t image, uint64_t first, uint32_t blocks, uint64_t imageBlocks, bool inlineCopy,
+               CopyFn &&copyFn, bool *outCopied)
+    {
+        return tryHitInto(p, image, first, blocks, imageBlocks, inlineCopy, copyFn, outCopied);
+    }
+
     template <typename CopyFn>
     int tryHit(SwitchCacheRequest *r, uint8_t image, uint64_t first, uint32_t blocks, uint64_t imageBlocks,
                bool inlineCopy, CopyFn &&copyFn, bool *outCopied)
     {
-        *outCopied = false;
-        if (!blocks || first >= imageBlocks || blocks > imageBlocks - first)
-            return 0;
-        const uint64_t firstTag = first - first % kSwitchWindowBlocks;
-        const uint64_t last = first + blocks - 1;
-        const uint64_t lastTag = last - last % kSwitchWindowBlocks;
-        const uint32_t n = static_cast<uint32_t>((lastTag - firstTag) / kSwitchWindowBlocks + 1);
-        if (n > kSwitchSpanWindows)
-            return 0;
-        SwitchWindow *wins[kSwitchSpanWindows];
-        uint32_t needs[kSwitchSpanWindows];
-        for (uint32_t i = 0; i < n; ++i) {
-            const uint64_t tag = firstTag + static_cast<uint64_t>(i) * kSwitchWindowBlocks;
-            const uint64_t from = first > tag ? first : tag;
-            const uint64_t to = first + blocks < tag + kSwitchWindowBlocks ? first + blocks : tag + kSwitchWindowBlocks;
-            const uint32_t need = switchWindowMask(static_cast<uint32_t>(from - tag), static_cast<uint32_t>(to - tag));
-            SwitchWindow *w = lookup(image, tag);
-            if (!w || (need & ~w->valid) != 0u)
-                return 0;
-            wins[i] = w;
-            needs[i] = need;
+        const int hit = tryHitInto(r, image, first, blocks, imageBlocks, inlineCopy, copyFn, outCopied);
+        if (hit == 2) {
+            r->waiting = 0;
+            r->failed = false;
+            r->joined = false;
+            r->nextReady = nullptr;
         }
-        ++st.requests;
-        ++st.ready;
-        if (inlineCopy && n <= kSwitchAroundWindows) {
-            bool ok = true;
-            for (uint32_t i = 0; i < n; ++i) {
-                SwitchWindow *w = wins[i];
-                const uint64_t from = first > w->tag ? first : w->tag;
-                const uint64_t to =
-                    first + blocks < w->tag + kSwitchWindowBlocks ? first + blocks : w->tag + kSwitchWindowBlocks;
-                if (ok && !copyFn(w, from, to))
-                    ok = false;
-            }
-            for (uint32_t i = 0; i < n; ++i) {
-                SwitchWindow *w = wins[i];
-                if (ok) {
-                    const uint32_t fresh = needs[i] & w->valid & ~w->served;
-#if !defined(KERNEL) || SWITCH_STATS_IO
-                    st.served += switchBlockCount(fresh);
-                    st.aheadServed += switchBlockCount(fresh & w->ahead);
-#endif
-                    w->served |= fresh;
-                }
-                if (w->idle) {
-                    unlinkIdle(w);
-                    linkIdle(w, (w->valid & ~w->served) == 0u);
-                }
-            }
-            *outCopied = ok;
-            return 1;
-        }
-        r->windows = n;
-        r->waiting = 0;
-        r->failed = false;
-        r->joined = false;
-        r->nextReady = nullptr;
-        for (uint32_t i = 0; i < n; ++i) {
-            pin(wins[i]);
-            r->window[i] = wins[i];
-            r->need[i] = needs[i];
-        }
-        return 2;
+        return hit;
     }
 
     // Reads blocks [first, first + blocks) of image `image` ahead into windows, for the requests to come: those of them
@@ -316,7 +287,9 @@ public:
             w->valid |= m;
         } else {
             w->ahead &= ~m;  // read again later, perhaps for a request
+#if SWITCH_CRYPTEX_CACHE_STATS
             ++st.failed;
+#endif
         }
         SwitchCacheRequest *ready = nullptr;
         for (SwitchWait **link = &w->waits; *link;) {
@@ -344,21 +317,31 @@ public:
     }
 
     // The request is done with its windows (copied: its blocks were copied out).
+    void release(SwitchCachePin *p, bool copied)
+    {
+        releaseWindows(p->window, p->need, p->windows, copied);
+    }
+
     void release(SwitchCacheRequest *r, bool copied)
     {
-        for (uint32_t i = 0; i < r->windows; ++i) {
-            SwitchWindow *w = r->window[i];
-            if (copied) {
-                const uint32_t fresh = r->need[i] & w->valid & ~w->served;
-#if !defined(KERNEL) || SWITCH_STATS_IO
-                st.served += switchBlockCount(fresh);
-                st.aheadServed += switchBlockCount(fresh & w->ahead);
-#endif
-                w->served |= fresh;
-            }
-            unpin(w);
+        releaseWindows(r->window, r->need, r->windows, copied);
+    }
+
+    void evictImage(uint8_t image)
+    {
+        for (uint32_t i = 0; i < allCount; ++i) {
+            SwitchWindow &w = all[i];
+            if (w.retired || w.tag == kSwitchNoTag || w.image != image || w.users || w.reading)
+                continue;
+            if (w.idle)
+                unlinkIdle(&w);
+            unhash(&w);
+            w.tag = kSwitchNoTag;
+            w.image = 0;
+            w.valid = w.served = w.ahead = 0;
+            __atomic_store_n(&w.urgent, false, __ATOMIC_RELAXED);
+            linkIdle(&w, true);
         }
-        r->windows = 0;
     }
 
     // One idle window beyond `keep` live ones, taken out for the caller to free, or nullptr.
@@ -381,10 +364,12 @@ public:
         return liveCount;
     }
 
+#if SWITCH_CRYPTEX_CACHE_STATS
     const SwitchCacheStats &stats() const
     {
         return st;
     }
+#endif
 
     // The invariants, or nullptr (for the tests).
     const char *check() const
@@ -442,7 +427,89 @@ public:
 private:
     SwitchWindow *all = nullptr, **table = nullptr, *oldest = nullptr, *newest = nullptr;
     uint32_t allCount = 0, mask = 0, liveCount = 0;
+#if SWITCH_CRYPTEX_CACHE_STATS
     SwitchCacheStats st = {};
+#endif
+
+    template <typename Target, typename CopyFn>
+    int tryHitInto(Target *r, uint8_t image, uint64_t first, uint32_t blocks, uint64_t imageBlocks, bool inlineCopy,
+                   CopyFn &&copyFn, bool *outCopied)
+    {
+        *outCopied = false;
+        r->windows = 0;
+        if (!blocks || first >= imageBlocks || blocks > imageBlocks - first)
+            return 0;
+        const uint64_t firstTag = first - first % kSwitchWindowBlocks;
+        const uint64_t last = first + blocks - 1;
+        const uint64_t lastTag = last - last % kSwitchWindowBlocks;
+        const uint32_t n = static_cast<uint32_t>((lastTag - firstTag) / kSwitchWindowBlocks + 1);
+        if (n > kSwitchSpanWindows)
+            return 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t tag = firstTag + static_cast<uint64_t>(i) * kSwitchWindowBlocks;
+            const uint64_t from = first > tag ? first : tag;
+            const uint64_t to = first + blocks < tag + kSwitchWindowBlocks ? first + blocks : tag + kSwitchWindowBlocks;
+            const uint32_t need = switchWindowMask(static_cast<uint32_t>(from - tag), static_cast<uint32_t>(to - tag));
+            SwitchWindow *w = lookup(image, tag);
+            if (!w || (need & ~w->valid) != 0u)
+                return 0;
+            r->window[i] = w;
+            r->need[i] = need;
+        }
+#if SWITCH_CRYPTEX_CACHE_STATS
+        ++st.requests;
+        ++st.ready;
+#endif
+        if (inlineCopy && n <= kSwitchAroundWindows) {
+            bool ok = true;
+            for (uint32_t i = 0; i < n; ++i) {
+                SwitchWindow *w = r->window[i];
+                const uint64_t from = first > w->tag ? first : w->tag;
+                const uint64_t to =
+                    first + blocks < w->tag + kSwitchWindowBlocks ? first + blocks : w->tag + kSwitchWindowBlocks;
+                if (ok && !copyFn(w, from, to))
+                    ok = false;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                SwitchWindow *w = r->window[i];
+                if (ok) {
+                    const uint32_t fresh = r->need[i] & w->valid & ~w->served;
+#if SWITCH_CRYPTEX_CACHE_STATS
+                    st.served += switchBlockCount(fresh);
+                    st.aheadServed += switchBlockCount(fresh & w->ahead);
+#endif
+                    w->served |= fresh;
+                }
+                if (w->idle) {
+                    unlinkIdle(w);
+                    linkIdle(w, (w->valid & ~w->served) == 0u);
+                }
+            }
+            *outCopied = ok;
+            return 1;
+        }
+        r->windows = n;
+        for (uint32_t i = 0; i < n; ++i)
+            pin(r->window[i]);
+        return 2;
+    }
+
+    void releaseWindows(SwitchWindow *const *window, const uint32_t *need, uint32_t &windows, bool copied)
+    {
+        for (uint32_t i = 0; i < windows; ++i) {
+            SwitchWindow *w = window[i];
+            if (copied) {
+                const uint32_t fresh = need[i] & w->valid & ~w->served;
+#if SWITCH_CRYPTEX_CACHE_STATS
+                st.served += switchBlockCount(fresh);
+                st.aheadServed += switchBlockCount(fresh & w->ahead);
+#endif
+                w->served |= fresh;
+            }
+            unpin(w);
+        }
+        windows = 0;
+    }
 
     uint32_t bucket(uint8_t image, uint64_t tag) const
     {
@@ -536,8 +603,10 @@ private:
             return nullptr;
         unlinkIdle(w);
         if (w->tag != kSwitchNoTag) {
+#if SWITCH_CRYPTEX_CACHE_STATS
             if (w->valid & ~w->served)
                 ++st.evicted;
+#endif
             unhash(w);
         }
         w->tag = tag;
@@ -567,12 +636,16 @@ private:
             while (e < kSwitchWindowBlocks && (want & (1u << e)))
                 ++e;
             reads[n++] = {w, b, e - b};
+#if SWITCH_CRYPTEX_CACHE_STATS
             st.blocksRead += e - b;
             if (ahead)
                 st.aheadBlocks += e - b;
+#endif
             b = e;
         }
+#if SWITCH_CRYPTEX_CACHE_STATS
         st.reads += n;
+#endif
         return n;
     }
 
@@ -581,7 +654,9 @@ private:
         for (uint32_t i = 0; i < held; ++i)
             unpin(r->window[i]);
         r->windows = 0;
+#if SWITCH_CRYPTEX_CACHE_STATS
         ++st.refused;
+#endif
         return false;
     }
 };

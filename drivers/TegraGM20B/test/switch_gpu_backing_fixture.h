@@ -15,53 +15,10 @@
 #include "drivers/TegraGM20B/SwitchGpuBacking.h"
 #include "drivers/TegraGM20B/SwitchGpuNativeUse.h"
 
+#define SWITCH_BACKING_STUB_CUSTOM_CACHE 1
+#include "drivers/TegraGM20B/test/switch_gpu_backing_stubs.h"
+
 extern "C" {
-struct tgm_coh;
-
-tgm_coh *tgm_coh_find_pa(uint64_t)
-{
-	return nullptr;
-}
-
-void tgm_views_sweep(tgm_coh *)
-{
-}
-
-void tgm_views_deferred_lock(uint32_t, uint32_t)
-{
-}
-
-void tgm_coherency_put(tgm_coh *)
-{
-}
-
-int tegra_gm20b_surface_tiled(uint64_t)
-{
-	return 0;
-}
-
-int switch_gpu_surface_prepare(uint32_t id, void *, uint32_t, switch_gpu_backing **backing,
-			       switch_gpu_cpu_lease **owned, void **descriptor)
-{
-	*owned = nullptr;
-	*descriptor = nullptr;
-	*backing = switch_gpu_backing_find_surface(id);
-	return 0;
-}
-
-void switch_gpu_surface_finish(void *)
-{
-}
-
-uint32_t switch_gpu_surface_users(void *)
-{
-	return 0;
-}
-
-void switch_gpu_surface_descriptor_hold(void *, int)
-{
-}
-
 int switch_gpu_surface_lock_will(void *, uint32_t, uint32_t);
 void switch_gpu_surface_lock_did(void *, uint32_t, uint32_t);
 void switch_gpu_surface_lock_failed(void *, uint32_t, uint32_t);
@@ -92,7 +49,7 @@ struct Cache {
 std::vector<Cache> cache;
 std::function<void(uint64_t, uint64_t, int)> cache_callback;
 uint64_t next_page = 0x80000000;
-bool retirement_scheduled;
+bool &retirement_scheduled = gSwitchBackingRetirementScheduled;
 
 Key key(const switch_gpu_backing_token *token)
 {
@@ -181,7 +138,8 @@ switch_gpu_backing *backing(uint32_t count = 1)
 	return switch_gpu_backing_register(pages.data(), count, 0, nullptr, nullptr);
 }
 
-int publish(switch_gpu_backing *allocation, uint32_t access, switch_gpu_backing_token completion)
+[[maybe_unused]] int publish(switch_gpu_backing *allocation, uint32_t access,
+			     switch_gpu_backing_token completion)
 {
 	switch_gpu_backing_use use = {allocation, access, 0};
 	switch_gpu_backing_transaction transaction = {};
@@ -217,27 +175,6 @@ protected:
 	void TearDown() override;
 };
 }  // namespace
-
-extern "C" void switch_gpu_backing_retire(void);
-
-extern "C" int switch_gpu_backing_prepare_retirement(void)
-{
-	return 0;
-}
-
-extern "C" void switch_gpu_backing_schedule_retirement(void)
-{
-	retirement_scheduled = true;
-}
-
-extern "C" uint64_t switch_gpu_backing_time_ns(void)
-{
-	return 100;
-}
-
-extern "C" void switch_gpu_backing_arm_expiry(uint64_t)
-{
-}
 
 extern "C" void switch_gpu_backing_cache(const uint64_t *, uint32_t, uint64_t offset,
 					 uint64_t bytes, int invalidate)

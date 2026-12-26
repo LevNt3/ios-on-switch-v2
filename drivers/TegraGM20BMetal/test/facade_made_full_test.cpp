@@ -5,6 +5,8 @@
 // full record. A full form of another layout than the placed record attaches nothing, with an error line.
 #include "facade_full_form.h"
 #include "bazel/testing/fresh_process.h"
+#include "../TegraGM20BMetalRenderKey.h"
+#include "../../../kits/SwitchSeedPack/SwitchSeedPackWriter.h"
 
 #include <atomic>
 #include <chrono>
@@ -191,6 +193,81 @@ void aRecordOfAResidualUniformAsksItsFullForm()
               (std::vector<gm20b::RequestForm>{gm20b::RequestForm::Primary, gm20b::RequestForm::Full}));
 }
 
+void aSeededRecordAsksNoFullFormOfTheCompiler()
+{
+    RenderCompiler compiler;
+    compiler.shapes = [](const gm20b::CompileRequest &, gm20b::RuntimeRecord &record) {
+        residualUniform(record);
+        record.blob = {0x1a00, 0x1111};
+        record.pipeline.blobDwords = uint32_t(record.blob.size());
+    };
+    const std::string directory = dir() + "/seeded-full-" + std::to_string(getpid());
+    mkdir(directory.c_str(), 0700);
+    ASSERT_TRUE(compiler.serve(directory));
+    NSString *openWhy = nil;
+    id<MTLDevice> device = metal_device_open(writePack(packKey(MTLPixelFormatRGBA16Float)).c_str(), 0, 0, &openWhy);
+    ASSERT_TRUE(device != nil) << (openWhy ? openWhy.UTF8String : "");
+    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(writeMetallib().c_str())] error:nil];
+    ASSERT_TRUE(library != nil);
+    MTLRenderPipelineDescriptor *d = descriptor(library, MTLPixelFormatBGRA8Unorm);
+    const uint64_t stack = gRM->raw->pack().header()->stack;
+    gm20b::CacheKey key;
+    ASSERT_TRUE(gm20b::renderCacheKey(d, metal_pipeline_key(d).UTF8String, false, stack, key, gm20bFunctionSource));
+
+    gm20b::RuntimeRecord seeded;
+    seeded.keyString = key.key;
+    seeded.pipeline.keyHash = gm20b::Pack::fnv(key.key.data(), key.key.size());
+    seeded.pipeline.vertexSlot = 0xff;
+    seeded.pipeline.setBytes = 32;
+    seeded.pipeline.memoryEntries = 3;
+    gm20b::setEntryCount(seeded.pipeline, 2);
+    seeded.pipeline.entry[0] = {0, gm20b::EntryTexture, 1, 0, gm20b::SamplerSlot, 0, 0};
+    seeded.pipeline.entry[1] = {16, gm20b::EntryTexture, 2, 0, gm20b::SamplerSlot, 0, 0};
+    for (auto &range : seeded.pipeline.uniform)
+        range.entry = gm20b::kNoUniform;
+    residualUniform(seeded);
+    for (uint32_t stage = 0; stage < 2; stage++) {
+        auto &program = seeded.programs[stage];
+        program.image.assign(144, 0);
+        program.image[80] = uint8_t(stage + 1);
+        program.id = std::to_string(gm20b::Pack::fnv(program.image.data(), program.image.size()));
+        program.gprs = 8;
+        program.cbufTypes = {gm20b::CbufRoot, gm20b::CbufSet};
+    }
+    seeded.blob = {0x1a00, 0x1111, 0x1a04, 0x2222};
+    seeded.pipeline.blobDwords = uint32_t(seeded.blob.size());
+    seeded.splitTried = true;
+
+    const std::string seedDir = directory + "/seed";
+    mkdir(seedDir.c_str(), 0700);
+    std::string name;
+    for (int shift = 56; shift >= 0; shift -= 8)
+        name += char(key.name() >> shift);
+    uint8_t identity[switch_seed_pack::kIdentityBytes] = {};
+    memcpy(identity, &stack, sizeof stack);
+    char recName[32];
+    snprintf(recName, sizeof recName, "/rec-%016llx", static_cast<unsigned long long>(stack));
+    std::string err;
+    ASSERT_TRUE(switch_seed_pack::write(seedDir + recName, 8, identity,
+                                        {{name, 0, "", gm20b::encodeEntry(key, &seeded, "")}}, err))
+        << err;
+    const std::string cache = directory + "/cache";
+    mkdir(cache.c_str(), 0700);
+    metal_complete_states(cache.c_str(), seedDir.c_str());
+
+    testing::internal::CaptureStderr();
+    std::string why;
+    id<MTLRenderPipelineState> first = createdState(device, library, false, why);
+    ASSERT_NE(rawOf(first), nullptr) << why;
+    EXPECT_EQ(rawOf(first)->rec->blobDwords, 4u);
+    id<MTLRenderPipelineState> second = createdState(device, library, false, why);
+    ASSERT_EQ(rawOf(second), rawOf(first)) << why;
+    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    const std::string lines = testing::internal::GetCapturedStderr();
+    EXPECT_TRUE(forms(compiler).empty());
+    EXPECT_EQ(lines.find("is not attached"), std::string::npos) << lines;
+}
+
 }  // namespace
 
 TEST(GM20BFacadeMadeFull, ARecordWhoseSplitWasTriedAndOfNoResidualAsksNoFullForm)
@@ -206,6 +283,11 @@ TEST(GM20BFacadeMadeFull, ARecordWhoseSplitWasNotTriedAsksItsFullForm)
 TEST(GM20BFacadeMadeFull, ARecordOfAResidualUniformAsksItsFullForm)
 {
     switch_ios::test::ExpectPassesInFreshProcess(aRecordOfAResidualUniformAsksItsFullForm);
+}
+
+TEST(GM20BFacadeMadeFull, ASeededRecordAsksNoFullFormOfTheCompiler)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(aSeededRecordAsksNoFullFormOfTheCompiler);
 }
 
 TEST(GM20BFacadeMadeFull, AFullFormAfterPlacementGivesItsVariantsAndSplit)

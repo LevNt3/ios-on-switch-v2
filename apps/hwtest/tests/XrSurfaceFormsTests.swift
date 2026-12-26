@@ -17,7 +17,7 @@ struct XrNextPlaneTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await XrPlaneReads.nextPlane(gpu)
             let counts = [
                 ("xr_next_plane_texels_off", r.texelsOff), ("xr_next_plane_last_alpha_off", r.lastAlphaOff),
@@ -42,7 +42,7 @@ struct YcbcrAnySurfaceTest: HWTest {
     var timeout: TimeInterval { 45 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for scene in YcbcrAnySurface.scenes {
                 let off = try await YcbcrAnySurface.off(gpu, scene)
@@ -68,7 +68,7 @@ struct XrPlanesOff16Test: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var total = (gpu: 0, blit: 0, cpu: 0)
             for planar in [true, false] {
                 let r = try await XrPlaneReads.off16(gpu, planar: planar)
@@ -95,7 +95,7 @@ struct XrAlphaSinkTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await XrPlaneReads.alphaSink(gpu)
             metrics.set("xr_alpha_sink_status", r.status)
             guard r.status == "completed" else { return [("the store failed: \(r.status)", false)] }

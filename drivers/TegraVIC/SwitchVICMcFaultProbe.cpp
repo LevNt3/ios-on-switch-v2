@@ -3,7 +3,7 @@
 #include "SwitchVICMcFaultProbe.h"
 #include "SwitchVICKernelTest.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include <IOKit/IOLib.h>
 #include "../TegraSMMU/TegraSMMU.h"
 

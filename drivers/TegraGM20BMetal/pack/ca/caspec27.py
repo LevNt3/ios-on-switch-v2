@@ -9,7 +9,22 @@ reads its attachments (fc_has_attachment_<k> are always false) but takes fc_pers
 it too.
 """
 
-from caspec import BOOL, UCHAR, UCHAR2, UCHAR4, Const, _const, _Segment
+from caspec import (
+    _BOOL_FLAGS as _BASE_BOOL_FLAGS,
+    BOOL,
+    UCHAR,
+    UCHAR2,
+    Const,
+    Image as _BaseImage,
+    _apply_blend,
+    _const,
+    _decode_images,
+    _image_constants_base,
+    _Segment,
+    _shader_constants_prefix,
+    _shader_constants_tail,
+    vertex_attributes,
+)
 
 RGBA16_FLOAT, R32_FLOAT = 115, 55
 # fc_has_lod_bias: image functions with no LOD bias (create_function_constants' 0x420_00fffe00 mask)
@@ -33,11 +48,8 @@ VARIANT_FAMILIES = (
 )
 
 
-class Image:
-    def __init__(self) -> None:
-        self.I = self.C = self.F = self.N = self.q = 0
-        self.M = -1
-        self.O = [0] * 6
+def Image() -> _BaseImage:
+    return _BaseImage(6)
 
 
 class Spec:
@@ -85,11 +97,19 @@ def decode(tables: Tables27, name: str) -> Spec:
     def pipe_field(c: str, _j: int, v: int) -> None:
         setattr(s, 'P' if c == 'P' else 'pipeB', v)
 
+    pdec = {'P': dec['MTLPixelFormat'], 'B': dec['BlendFunction']}
+    at = _Segment(nt['pipeline'], pdec, pipe_field).read(name, 0, s.pflags.add)
+    _decode_fragment(tables, s, name, at)
+    return s
+
+
+def _decode_fragment(tables: Tables27, s: Spec, name: str, at: int) -> None:
+    """FragmentShader::Spec::decode_name: the fragment and image segments of `name` from `at`, into `s`."""
+    dec, nt = tables.dec, tables.t['name_tables']
+
     def frag_field(c: str, _j: int, v: int) -> None:
         setattr(s, 'fragB' if c == 'B' else c, v)
 
-    pdec = {'P': dec['MTLPixelFormat'], 'B': dec['BlendFunction']}
-    at = _Segment(nt['pipeline'], pdec, pipe_field).read(name, 0, s.pflags.add)
     fdec = {
         'T': dec['TextureFunction'],
         'B': dec['BlendFunction'],
@@ -97,24 +117,10 @@ def decode(tables: Tables27, name: str) -> Spec:
         'L': dec['VertexLayout'],
     }
     at = _Segment(nt['fragment'], fdec, frag_field).read(name, at, s.flags.add)
-    idec = {'I': dec['ImageFunction'], 'C': dec['CoordFunction'], 'F': dec['TextureFilter'], 'O': dec['Opcode']}
     s.decoded = min(2, tables.images(s.T))
-    for k in range(tables.images(s.T)):
-        img = s.images[k] if k < 2 else Image()
-
-        def image_field(c: str, j: int, v: int, img: Image = img) -> None:
-            if c == 'O':
-                img.O[j] = v
-            else:
-                setattr(img, c, v)
-
-        def image_flag(_letter: str, img: Image = img) -> None:
-            img.q = 1
-
-        at = _Segment(nt['image'], idec, image_field).read(name, at, image_flag)
+    _decode_images(name, at, tables.images(s.T), s.images, nt['image'], dec, Image)
     for img in s.images[s.decoded :]:
         img.M = 0  # an image no segment decoded keeps the spec's zeroed bytes
-    return s
 
 
 def vertex_function(tables: Tables27, s: Spec) -> tuple[str, list[Const]]:
@@ -148,49 +154,12 @@ def _reads_dest(tables: Tables27, s: Spec) -> int:
 
 def _shader_constants(tables: Tables27, s: Spec) -> list[Const]:
     t, g, flags, images = tables.t, s.flag('g'), tables.tfi_flags(s.T), s.images[: s.decoded]
-    noise = int(g or s.flag('n'))
-    lod = 1 if g else 0 if flags >> 5 & 1 else int(any(i.I not in NO_LOD_BIAS for i in images))
-    gamma = g or s.flag('e') or flags >> 7 & 1 or any(o in (11, 12) for i in images for o in i.O)
-    c = [
-        _const('fc_generic', BOOL, g),
-        _const('fc_vertex_layout', UCHAR, s.L),
-        _const('fc_framebuffer_fetch', BOOL, s.flag('f')),
-        _const('fc_attachment_count', UCHAR, s.A),
-        _const('fc_has_lod_bias', BOOL, lod),
-        _const('fc_has_noise_scale', BOOL, noise),
-        _const('fc_has_ycbcr_matrix', BOOL, g or any(tables.image_flags(i.I) >> 1 & 1 for i in images)),
-        _const('fc_has_gamma_luts', BOOL, bool(gamma)),
-        _const('fc_has_asg_77_weights', BOOL, g or any(t['texture_filter_info'][i.F] >> 1 & 1 for i in images)),
-        _const('fc_has_noise_tex', BOOL, noise),
-        _const('fc_has_color_params', BOOL, g or any(any(i.O) for i in images)),
-        _const('fc_has_lut_tex', BOOL, g or bool(flags >> 9 & 1)),
-        *(_const(f'fc_has_attachment_{k}', BOOL, 0) for k in range(3)),
-    ]
-    if g:
-        return c
-    return [
-        *c,
-        _const('fc_texture_function', UCHAR, s.T),
-        _const('fc_blend_function', UCHAR, s.fragB),
-        _const('fc_destination_function', UCHAR, s.D),
-        _const('fc_image_count', UCHAR, tables.images(s.T)),
-        _const('fc_dest_index', UCHAR, s.S),
-        _const('fc_dest_count', UCHAR, _reads_dest(tables, s)),
-        _const('fc_noise_width', UCHAR, 32 if s.flag('n') else 0),
-        *(_const(n, BOOL, s.flag(f)) for n, f in _BOOL_FLAGS),
-    ]
+    c = _shader_constants_prefix(t, s, images, flags, NO_LOD_BIAS, lambda idx: tables.image_flags(idx) >> 1 & 1)
+    c += [_const(f'fc_has_attachment_{k}', BOOL, 0) for k in range(3)]
+    return c if g else c + _shader_constants_tail(s, tables.images(s.T), _reads_dest(tables, s), _BOOL_FLAGS)
 
 
-_BOOL_FLAGS = (
-    ('fc_clamp_color', 'l'),
-    ('fc_extended_range', 'x'),
-    ('fc_unbounded_range', 'u'),
-    ('fc_debug_xr', 'r'),
-    ('fc_has_premultiply', 'p'),
-    ('fc_has_hdr_scale', 's'),
-    ('fc_has_edr_factor', 'e'),
-    ('fc_perspective', 'v'),
-)
+_BOOL_FLAGS = _BASE_BOOL_FLAGS + (('fc_perspective', 'v'),)
 
 
 def _has_image(tables: Tables27, s: Spec, k: int, plane: int) -> bool:
@@ -207,20 +176,8 @@ def _image_constants(tables: Tables27, s: Spec, k: int) -> list[Const]:
     t, g = tables.t, s.flag('g')
     here = k < s.decoded
     img = s.images[k] if here else Image()
-    c = []
-    if not g:
-        c += [
-            _const(f'fc_image_function{k}', UCHAR, img.I),
-            _const(f'fc_coord_function{k}', UCHAR, img.C),
-            _const(f'fc_plane_count{k}', UCHAR, t['image_plane_count'][img.I] if here else 0),
-            _const(f'fc_texcoord_count{k}', UCHAR, t['image_texcoord_count'][img.I] if here else 0),
-            _const(f'fc_memoryless_index{k}', UCHAR, img.M + 1),
-            _const(f'fc_filter{k}', UCHAR, img.F),
-            _const(f'fc_color_inputs{k}', UCHAR, img.N),
-            _const(f'fc_color_opcodes{k}', UCHAR4, sum((o & 0x1F) << 8 * j for j, o in enumerate(img.O[:4]))),
-            _const(f'fc_color_opcodes_ext{k}', UCHAR2, (img.O[4] & 0x1F) | (img.O[5] & 0x1F) << 8),
-            _const(f'fc_color_opaque{k}', BOOL, img.q),
-        ]
+    ext = (_const(f'fc_color_opcodes_ext{k}', UCHAR2, (img.O[4] & 0x1F) | (img.O[5] & 0x1F) << 8),)
+    c = [] if g else _image_constants_base(t, k, img, here, ext)
     ops = s.images[k].O
     c.append(_const(f'fc_has_color_trc{k}', BOOL, g or 7 in ops))
     c.append(_const(f'fc_has_color_cube{k}', BOOL, g or any(o in CUBE_OPCODES for o in ops)))
@@ -239,14 +196,7 @@ def fragment_function(tables: Tables27, s: Spec) -> tuple[str, list[Const]]:
 
 def _blend(tables: Tables27, s: Spec, a: list[int]) -> None:
     info = tables.bfi[s.pipeB]
-    op, src, dst = info[1] & 7, info[1] >> 3 & 0xF, info[2] & 0xF
-    a[2], a[8] = 1, op
-    if s.pipeB >= 24:
-        a[1], a[6], a[7] = 1, src, dst
-        return
-    a[3], a[4], a[5] = src, dst, op
-    a[6] = (1 if s.pipeB < 22 else 0) if s.pipeB > 18 else src
-    a[7] = (5 if s.pipeB < 22 else 1) if s.pipeB > 18 else dst
+    _apply_blend(s.pipeB, info[1] & 7, info[1] >> 3 & 0xF, info[2] & 0xF, a)
 
 
 def _function_targets(s: Spec, atts: list[list[int]]) -> None:
@@ -290,15 +240,6 @@ def color_attachments(tables: Tables27, s: Spec) -> tuple[list[list[int]], bool]
         return atts, True
     _function_targets(s, atts)
     return [a for a in atts if a[0]], False
-
-
-def vertex_attributes(tables: Tables27, s: Spec) -> list[tuple[int, int, int, int]]:
-    """Give the vertex descriptor's attributes (index, format, offset, stride); none for a generic state."""
-    if s.flag('g'):
-        return []
-    info = tables.t['vertex_layout_info'][s.L]
-    stride, count = info[0] & 0x3F, info[0] >> 6 & 7
-    return sorted((a & 7, a >> 3 & 0x1F, a >> 8 & 0x3F, stride) for a in info[1 : 1 + count])
 
 
 def variants(tables: Tables27, name: str) -> list[str]:

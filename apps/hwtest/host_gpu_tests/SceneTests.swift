@@ -9,18 +9,25 @@ import XCTest
 /// fails here before it ever reaches the Switch.
 final class SceneTests: XCTestCase {
     private func makeGPU(strictMath: Bool = false) throws -> GPU {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "")
-            + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "Scenes.metal", "FramebufferFetch.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
+        try HostFacts.makeGPU(
+            shaders: ["HWTest.metal", "Scenes.metal", "FramebufferFetch.metal"],
+            strictMath: strictMath
+        )
+    }
+
+    @discardableResult
+    private func assertScene(
+        _ id: String, strictMath: Bool = false, checks expectedChecks: Int? = nil, _ message: String = ""
+    ) async throws -> (GPU, SceneResult) {
+        let gpu = try makeGPU(strictMath: strictMath)
+        let scene = try XCTUnwrap(Scenes.all.first { $0.id == id })
+        let result = try await scene.run(gpu)
+        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
+        if let expectedChecks {
+            if message.isEmpty { XCTAssertEqual(result.checks.count, expectedChecks) }
+            else { XCTAssertEqual(result.checks.count, expectedChecks, message) }
         }
-        let options = MTLCompileOptions()
-        options.fastMathEnabled = !strictMath
-        let library = try device.makeLibrary(source: sources.joined(separator: "\n"), options: options)
-        return GPU(device: device, queue: queue, library: library)
+        return (gpu, result)
     }
 
     /// Scenes whose reference off the driver is Metal's safe math. gpu.sm53_probe's rounds each half op to half
@@ -39,105 +46,52 @@ final class SceneTests: XCTestCase {
         }
     }
 
-    func testKernelShadowOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.kernel_shadow" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
-
-    func testXRKernelStoreOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.xr_kernel_store" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
-
-    func testXRKernelReadOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.xr_kernel_read" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
+    func testKernelShadowOnThisMac() async throws { try await assertScene("gpu.gm20b.kernel_shadow") }
+    func testXRKernelStoreOnThisMac() async throws { try await assertScene("gpu.gm20b.xr_kernel_store") }
+    func testXRKernelReadOnThisMac() async throws { try await assertScene("gpu.gm20b.xr_kernel_read") }
 
     func testFramebufferFetchOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.framebuffer_fetch" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-        XCTAssertEqual(result.checks.count, 4 * 7 * 2 * 2, "4 formats, 7 modes, interlocked and default, 2 reads")
+        try await assertScene(
+            "gpu.gm20b.framebuffer_fetch", checks: 4 * 7 * 2 * 2, "4 formats, 7 modes, interlocked and default, 2 reads"
+        )
     }
 
     func testFramebufferFetchDepthOnThisMac() async throws {
-        let gpu = try makeGPU()
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.framebuffer_fetch_depth" })
-        let result = try await scene.run(gpu)
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
+        let (gpu, result) = try await assertScene("gpu.gm20b.framebuffer_fetch_depth")
         XCTAssertEqual(result.checks.count, [1, 2, 4, 8].filter(gpu.device.supportsTextureSampleCount).count * 6)
     }
 
     func testFetchBlendOrderOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.fetch_blend_order" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-        XCTAssertEqual(result.checks.count, 29)
+        try await assertScene("gpu.gm20b.fetch_blend_order", checks: 29)
     }
 
     func testMSAAResolveIntoLevelsSlicesAndPlanesOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.msaa.resolve" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-        XCTAssertEqual(result.checks.count, 2 * 2 * 23, "two formats, resolved and drawn, 23 subresources each")
+        try await assertScene(
+            "gpu.msaa.resolve",
+            checks: 2 * 2 * 23,
+            "two formats, resolved and drawn, 23 subresources each"
+        )
     }
 
     func testInterlockSpinOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.interlock_spin" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-        XCTAssertEqual(result.checks.count, 3 * 3 * 5, "plain, interlock and default arms, 3 layer counts, 5 runs")
+        try await assertScene(
+            "gpu.gm20b.interlock_spin", checks: 3 * 3 * 5, "plain, interlock and default arms, 3 layer counts, 5 runs"
+        )
     }
 
-    func testArchiveMissOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.archive_miss" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
+    func testArchiveMissOnThisMac() async throws { try await assertScene("gpu.gm20b.archive_miss") }
 
     func testStoredMSAAOnThisMac() async throws {
-        let gpu = try makeGPU()
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.stored_msaa" })
-        let result = try await scene.run(gpu)
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
+        let (gpu, result) = try await assertScene("gpu.gm20b.stored_msaa")
         let perCount = gpu.device.areProgrammableSamplePositionsSupported ? 20 : 19
         XCTAssertEqual(result.checks.count, [2, 4].filter(gpu.device.supportsTextureSampleCount).count * perCount)
     }
 
-    func testPassFusionOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.pass_fusion" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-        XCTAssertEqual(result.checks.count, 12)
-    }
-
-    func testSM53ProbeControlOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.sm53_probe" })
-        let result = try await scene.run(makeGPU(strictMath: true))
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
-
-    func testHalfArithmeticOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.compute.half_alu" })
-        let result = try await scene.run(makeGPU(strictMath: true))
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
-
-    func testSimdGroupOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.compute.simd_group" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
-
-    func testRasterOrderOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.gm20b.raster_order" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-    }
+    func testPassFusionOnThisMac() async throws { try await assertScene("gpu.gm20b.pass_fusion", checks: 12) }
+    func testSM53ProbeControlOnThisMac() async throws { try await assertScene("gpu.sm53_probe", strictMath: true) }
+    func testHalfArithmeticOnThisMac() async throws { try await assertScene("gpu.compute.half_alu", strictMath: true) }
+    func testSimdGroupOnThisMac() async throws { try await assertScene("gpu.compute.simd_group") }
+    func testRasterOrderOnThisMac() async throws { try await assertScene("gpu.gm20b.raster_order") }
 
     func testSM53CandidateSemantics() {
         XCTAssertEqual(SM53Reference.flushedHalf(Float16(bitPattern: 1)).bitPattern, 0)
@@ -154,10 +108,5 @@ final class SceneTests: XCTestCase {
         XCTAssertEqual(halfSubnormal[0].bitPattern, 0x8000_0000)
     }
 
-    func testPlacementHeapOnThisMac() async throws {
-        let scene = try XCTUnwrap(Scenes.all.first { $0.id == "gpu.heap.placement" })
-        let result = try await scene.run(makeGPU())
-        XCTAssertTrue(result.passed, result.reasons(limit: 8).joined(separator: "; "))
-        XCTAssertEqual(result.checks.count, 4)
-    }
+    func testPlacementHeapOnThisMac() async throws { try await assertScene("gpu.heap.placement", checks: 4) }
 }

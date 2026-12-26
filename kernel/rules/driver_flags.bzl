@@ -18,6 +18,8 @@ BLOCK_FLAGS = [
     "{tree}/diagnostics/switch",
     "-I",
     "{tree}/kits/VerifiedRoot/include",
+    "-I",
+    "{tree}/kernel/switch/include",
 ] + IPSW_KIND_FLAGS
 
 # TegraGM20B: the Tegra X1 GPU (vendored nouveau nvkm under an XNU shim, IOAcceleratorES + AGXDeviceUserClient). Apple

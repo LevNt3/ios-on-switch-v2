@@ -20,22 +20,17 @@ struct SurfaceSnapshotLayoutTest: HWTest {
     let subsystem = Subsystem.metal
 
     static let surfaces = 4
-    static let width = 1280, height = 720, rowBytes = 5120
+    static let width = 1280, height = 720
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else { return .skip("the default device is not the facade") }
+        let gpu = try FacadeRun.device()
         guard let kernel = GPUConnection() else { return .skip("no TegraGM20B connection") }
         let connection = try await TexturePeerLink.connection()
         var blockLinear = 0, pitch = 0, cpuWrong = 0, gob = 0, readMax = 0, rendered = 0
         var layouts: [String] = []
         var held: [IOSurface] = []
         for _ in 0 ..< Self.surfaces {
-            let properties: [IOSurfacePropertyKey: Any] = [
-                .width: Self.width, .height: Self.height, .bytesPerElement: 4, .bytesPerRow: Self.rowBytes,
-                .allocSize: Self.rowBytes * Self.height, .pixelFormat: UInt32(0x4247_5241),
-            ]
-            guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface not made") }
+            let surface = try GPU.makeBGRA8Surface(width: Self.width, height: Self.height)
             held.append(surface)
             let answer = await SurfaceCrossProcessTest.ask(connection) {
                 $0.renderSurface(surface, keep: true, reply: $1)

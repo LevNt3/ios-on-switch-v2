@@ -25,32 +25,14 @@ enum PacingTests {
 
     /// r45-render's (d): a full-screen layer animated over a blurred (still) backdrop.
     static let blurOver = PacingTest(
-        id: "pacing.blur_over", name: "Pacing: a full-screen layer animated over a blur", probeSize: 48
-    ) { stage, screen in
-        stage.addSubview(BackdropStripes(frame: screen))
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
-        blur.frame = screen
-        stage.addSubview(blur)
-        let veil = UIView(frame: screen)
-        stage.addSubview(veil)
-        return { frame in
-            veil.backgroundColor = UIColor(
-                hue: CGFloat(frame % 120) / 120, saturation: 0.7, brightness: 0.9, alpha: 0.35
-            )
-            veil.transform = CGAffineTransform(translationX: CGFloat(frame % 40) - 20, y: 0)
-        }
-    }
+        id: "pacing.blur_over", name: "Pacing: a full-screen layer animated over a blur", probeSize: 48,
+        build: UISceneTests.pacingEffectOver { UIBlurEffect(style: .regular) }
+    )
 
     static let blurUnder = PacingTest(
-        id: "pacing.blur_under", name: "Pacing: a backdrop moving under a full-screen blur", probeSize: 48
-    ) { stage, screen in
-        let stripes = BackdropStripes(frame: screen.insetBy(dx: -64, dy: 0))
-        stage.addSubview(stripes)
-        let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
-        blur.frame = screen
-        stage.addSubview(blur)
-        return { frame in stripes.transform = CGAffineTransform(translationX: CGFloat(frame % 32) * 2 - 32, y: 0) }
-    }
+        id: "pacing.blur_under", name: "Pacing: a backdrop moving under a full-screen blur", probeSize: 48,
+        build: UISceneTests.pacingEffectUnder { UIBlurEffect(style: .regular) }
+    )
 
     static let list = PacingTest(id: "pacing.list", name: "Pacing: a list scrolled every frame", probeSize: 48) {
         stage, screen in

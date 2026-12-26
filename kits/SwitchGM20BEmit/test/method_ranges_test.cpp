@@ -57,6 +57,8 @@ const Macro kMacros[] = {
     macro("fetch_draw", switch_gm20b_macro_fetch_draw),
     macro("fetch_draw_indexed", switch_gm20b_macro_fetch_draw_indexed),
     macro("band_draw", switch_gm20b_macro_band_draw),
+    macro("bind_set0", switch_gm20b_macro_bind_set0),
+    macro("bind_cbuf", switch_gm20b_macro_bind_cbuf),
 };
 
 std::vector<mme_fermi_inst> decode(const Macro &m)

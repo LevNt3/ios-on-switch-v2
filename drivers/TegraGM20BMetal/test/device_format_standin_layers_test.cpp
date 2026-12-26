@@ -56,7 +56,7 @@ TEST_F(DeviceFormatStandIn, ALayeredPassRendersEachLayerThroughItsStandIn)
 // past the last
 TEST_F(DeviceFormatStandIn, A3DLevelsPlanesAreTheStandInsLayers)
 {
-    addState(gm20b::formatLoadState(gm20b::kRgb9e5Float), 125);
+    addState(gm20b::formatLoadState(gm20b::kRgb9e5Float), 115);
     addState(gm20b::formatStoreState(gm20b::kRgb9e5Float), gm20b::formatStoreView(gm20b::kRgb9e5Float));
     gm20b::Texture t, part;
     ASSERT_TRUE(dev.createVolume(32, 12, 4, gm20b::kRgb9e5Float, true, t));

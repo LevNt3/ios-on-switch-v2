@@ -45,22 +45,24 @@ static void planeTotalsRegister()
     static const char *const names[kPlaneTotals] = {"switch_planes_flips",  "switch_planes_latched",
                                                     "switch_planes_maps",   "switch_planes_dropped",
                                                     "switch_planes_native", "switch_planes_remaps"};
-    for (unsigned i = 0; i < kPlaneTotals; ++i) {
-        if (planeTotalOids[i].oid_name)
-            continue;
-        switch_sysctl_oid(&planeTotalOids[i], &sysctl__kern_children, names[i],
-                          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, planeTotalSysctl, "I",
-                          "window B since boot: sets written, sets latched, slot mappings, detached layers not shown, "
-                          "placements of a decoder's own picture, mappings of an allocation dropped for room");
-        planeTotalOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&planeTotalOids[i]);
-    }
+    switch_sysctl_register_batch(
+        planeTotalOids, names, static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), planeTotalSysctl, "I",
+        "window B since boot: sets written, sets latched, slot mappings, detached layers not shown, "
+        "placements of a decoder's own picture, mappings of an allocation dropped for room");
+}
+
+static void planeTotalsUnregister()
+{
+    switch_sysctl_unregister_batch(planeTotalOids);
 }
 #else
 void planeTotalsClose() const
 {}
 
 static void planeTotalsRegister()
+{}
+
+static void planeTotalsUnregister()
 {}
 #endif
 

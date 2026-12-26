@@ -21,39 +21,30 @@ struct Bgra10XrSrgbEmptyPassTest: HWTest {
     static let written = [0, 200, 1000, 1000]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        var off = 0
-        for (key, load) in [("alpha_load", MTLLoadAction.load), ("alpha_dontcare", .dontCare)] {
+        try await FacadeRun.judged(
+            fitLogLimit: 720, fitLogKeeping: ["alpha_load", "alpha_dontcare", "failed_cbs"]
+        ) { gpu, metrics, checks in
+            var off = 0
+            for (key, load) in [("alpha_load", MTLLoadAction.load), ("alpha_dontcare", .dontCare)] {
+                do {
+                    let texels = try await Self.drawnNothing(gpu, load: load)
+                    let changed = texels.filter { $0 != Self.written }.count
+                    metrics.set(key, texels[0][3])
+                    off += changed
+                    checks.append(("\(key): every word kept", changed == 0))
+                } catch {
+                    checks.append(("\(key): \(GPU.describe(error))", false))
+                }
+            }
+            metrics.set("off", off)
             do {
-                let texels = try await Self.drawnNothing(gpu, load: load)
-                let changed = texels.filter { $0 != Self.written }.count
-                metrics.set(key, texels[0][3])
-                off += changed
-                checks.append(("\(key): every word kept", changed == 0))
+                let tiles = try await Self.touchedTile(gpu)
+                metrics.set("alpha_touched_tile", tiles.touched)
+                metrics.set("alpha_untouched_tile", tiles.untouched)
             } catch {
-                checks.append(("\(key): \(GPU.describe(error))", false))
+                metrics.set("touched_tile_error", GPU.describe(error))
             }
         }
-        metrics.set("off", off)
-        do {
-            let tiles = try await Self.touchedTile(gpu)
-            metrics.set("alpha_touched_tile", tiles.touched)
-            metrics.set("alpha_untouched_tile", tiles.untouched)
-        } catch {
-            metrics.set("touched_tile_error", GPU.describe(error))
-        }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["alpha_load", "alpha_dontcare", "failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func filled(
@@ -81,11 +72,7 @@ struct Bgra10XrSrgbEmptyPassTest: HWTest {
     static func drawnNothing(_ gpu: GPU, load: MTLLoadAction, side: Int = 8) async throws -> [[Int]] {
         let texture = try filled(gpu, side: side)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = load
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: load))!.endEncoding()
         }
         return codes(texture)
     }
@@ -99,11 +86,7 @@ struct Bgra10XrSrgbEmptyPassTest: HWTest {
         let texture = try filled(gpu, side: side, usage: usage)
         let state = try gpu.render(fragment: "solid_fragment", format: .bgra10_xr_srgb)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!
             encoder.setRenderPipelineState(state)
             GPU.draw(
                 encoder, corners: GPU.pixelQuad(4, 4, 12, 12, width: side, height: side),

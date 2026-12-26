@@ -20,11 +20,7 @@ extension NativeArgumentEncoderTest {
         heapDescriptor.storageMode = .shared
         heapDescriptor.size = count * 64 * 1024
         guard let heap = gpu.device.makeHeap(descriptor: heapDescriptor) else { return ("no_heap", [:]) }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false
-        )
-        descriptor.storageMode = .shared
-        descriptor.usage = [.shaderRead]
+        let descriptor = MTLTextureDescriptor.texture2D(.rgba8Unorm, 16, 16, usage: [.shaderRead], storage: .shared)
         let textures = (0 ..< count).compactMap { _ in heap.makeTexture(descriptor: descriptor) }
         guard textures.count == count else { return ("heap_full", [:]) }
         let colours: [(MTLTexture, [UInt8])] = [

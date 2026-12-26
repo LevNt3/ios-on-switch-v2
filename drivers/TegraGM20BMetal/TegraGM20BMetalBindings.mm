@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
+#import "TegraGM20BMetalStandIns.h"
 #include "bound_texture.h"
 #include "draw_check.h"
 #include "xr_pools.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 @implementation SwitchMetalRenderEncoder (Bindings)
 
@@ -27,7 +31,9 @@ __attribute__((noinline)) static uint8_t *bytesRoomSlow(SwitchMetalBytes &s, uin
     chunk = uint32_t(s.at);
     offset = s.used;
     s.used += padded;
-    const gm20b::Buffer &cur = s.chunks.own(s.at);
+    gm20b::Buffer &cur = s.chunks.own(s.at);
+    if (cur.hostVisible && !cur.gpuVolatile)
+        cur.markCpuDirty();
     s.curCpu = cur.cpu;
     s.curLen = uint32_t(std::min<uint64_t>(cur.length, UINT32_MAX));
     s.curOk = cur.va != 0;
@@ -59,11 +65,12 @@ __attribute__((noinline)) static void reportBytesOom(__unsafe_unretained SwitchM
     failCommandBuffer(cb, @"no GPU memory for setBytes", MTLCommandBufferErrorOutOfMemory);
 }
 
+constexpr NSUInteger kShadowedVertexBytes = 4096;  // covers Metal's 4 KiB setVertexBytes limit for CA geometry analysis
+
 void recordBytes(__unsafe_unretained SwitchMetalCommandBuffer *cb, Cmd m, const void *bytes, NSUInteger length,
                  bool shadow)
 {
-    constexpr NSUInteger kShadowed = 1024;  // a Core Animation draw's vertices and its transform
-    if (shadow && length <= kShadowed) {
+    if (shadow && length <= kShadowedVertexBytes) {
         m.shadow = uint32_t(cb->_shadow.size() + 1);
         cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
     }
@@ -77,57 +84,119 @@ void recordBytes(__unsafe_unretained SwitchMetalCommandBuffer *cb, Cmd m, const 
         reportBytesOom(cb, length);
     if (length)
         memcpy(to, bytes, length);
-    if (padded > length)
-        memset(to + length, 0, padded - length);
-    if (gm20b::Buffer &buf = cb->_bytes.chunks.own(chunk); !buf.gpuVolatile)
-        buf.markCpuDirty();
+    const uint32_t aligned = length ? (uint32_t(length) + 15u) & ~15u : 16u;
+    if (aligned > length)
+        memset(to + length, 0, aligned - length);
     m.a = offset;
     m.b = uint32_t(length);
     m.c = chunk;
     [cb recordBinding:m];
 }
 
-static void bindBytes(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage, const void *bytes, NSUInteger length,
-                      NSUInteger index)
+static inline void copyBytes16(uint8_t *__restrict dst, const void *__restrict src, uint32_t length)
+{
+    const auto *s = static_cast<const uint8_t *>(src);
+    if (__builtin_expect(length <= 256u && (length & 15u) == 0u && length != 0u, 1)) {
+#if defined(__aarch64__)
+        if (length == 64u) {
+            const uint8x16_t v0 = vld1q_u8(s);
+            const uint8x16_t v1 = vld1q_u8(s + 16);
+            const uint8x16_t v2 = vld1q_u8(s + 32);
+            const uint8x16_t v3 = vld1q_u8(s + 48);
+            vst1q_u8(dst, v0);
+            vst1q_u8(dst + 16, v1);
+            vst1q_u8(dst + 32, v2);
+            vst1q_u8(dst + 48, v3);
+            return;
+        }
+        if (length == 256u) {
+            for (uint32_t off = 0; off < 256u; off += 64u) {
+                const uint8x16_t v0 = vld1q_u8(s + off);
+                const uint8x16_t v1 = vld1q_u8(s + off + 16);
+                const uint8x16_t v2 = vld1q_u8(s + off + 32);
+                const uint8x16_t v3 = vld1q_u8(s + off + 48);
+                vst1q_u8(dst + off, v0);
+                vst1q_u8(dst + off + 16, v1);
+                vst1q_u8(dst + off + 32, v2);
+                vst1q_u8(dst + off + 48, v3);
+            }
+            return;
+        }
+        for (uint32_t off = 0; off < length; off += 16u)
+            vst1q_u8(dst + off, vld1q_u8(s + off));
+#else
+        for (uint32_t off = 0; off < length; off += 16u) {
+            uint64_t lo, hi;
+            memcpy(&lo, s + off, 8);
+            memcpy(&hi, s + off + 8, 8);
+            memcpy(dst + off, &lo, 8);
+            memcpy(dst + off + 8, &hi, 8);
+        }
+#endif
+        return;
+    }
+    if (length)
+        memcpy(dst, s, length);
+    const uint32_t rem = length & 15u;
+    if (rem != 0u || !length)
+        memset(dst + length, 0, 16u - rem);
+}
+
+static inline bool needsVertexShadow(__unsafe_unretained SwitchMetalRenderEncoder *e, NSUInteger index)
+{
+    const uint8_t mode = e->_shadowMode;
+    if (__builtin_expect(mode == 1, 1))
+        return false;
+    if (mode == 2)
+        return index <= 2 || (!e->_drew && index == e->_caVertexSlot);
+    if (e->_drew && index > 2)
+        return false;
+    return gGm20bAnyCaTransform.load(std::memory_order_relaxed);
+}
+
+template <int kStage>
+__attribute__((always_inline)) static inline void bindBytes(__unsafe_unretained SwitchMetalRenderEncoder *e,
+                                                            const void *bytes, NSUInteger length, NSUInteger index)
 {
     SWITCH_API(ApiBind);
-    if (stage >= 1 && stage <= 2 && index < 31)
-        e->_bufBound[stage - 1] &= ~(1u << index);
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
-    if (!cb->_commandLog && (stage == 1 || stage == 2) && index < 31) {
+    const bool shadow = kStage == 1 ? needsVertexShadow(e, index) : false;
+    if (__builtin_expect(!cb->_commandLog && index < 31, 1)) {
+        const uint32_t bit = 1u << index;
+        const bool wasBuffer = (e->_bufBound[kStage - 1] & bit) != 0;
+        if (__builtin_expect(wasBuffer, 0))
+            e->_bufBound[kStage - 1] &= ~bit;
         uint32_t shadowOff = 0;
-        constexpr NSUInteger kShadowed = 1024;
-        if (stage == 1 && (!e->_drew || index <= 2) && length <= kShadowed) {
-            shadowOff = uint32_t(cb->_shadow.size() + 1);
-            cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
+        if constexpr (kStage == 1) {
+            if (__builtin_expect(shadow && length <= kShadowedVertexBytes, 0)) {
+                shadowOff = uint32_t(cb->_shadow.size() + 1);
+                cb->_shadow.appendBytes(static_cast<const uint8_t *>(bytes), length);
+            }
         }
-        const uint32_t padded = std::max<uint32_t>((uint32_t(length) + 255) & ~255u, 256);
+        const uint32_t len32 = uint32_t(length);
+        const uint32_t padded = len32 ? ((len32 + 255u) & ~255u) : 256u;
         uint32_t chunk, offset;
         bool ok = false;
         uint8_t *to = bytesRoom(cb->_bytes, padded, chunk, offset, ok);
-        if (!ok)
+        if (__builtin_expect(!ok, 0))
             reportBytesOom(cb, length);
-        if (length)
-            memcpy(to, bytes, length);
-        if (padded > length)
-            memset(to + length, 0, padded - length);
-        if (gm20b::Buffer &buf = cb->_bytes.chunks.own(chunk); !buf.gpuVolatile)
-            buf.markCpuDirty();
-        cb->_plan.bindBytes(uint32_t(stage - 1), uint32_t(index), chunk, offset, uint32_t(length), shadowOff);
+        copyBytes16(to, bytes, len32);
+        cb->_plan.bindBytesFast<uint32_t(kStage - 1)>(uint32_t(index), chunk, offset, len32, shadowOff, wasBuffer);
         return;
     }
-    recordBytes(cb, cmd(OpBytes, uint8_t(stage), uint16_t(index)), bytes, length,
-                stage == 1 && (!e->_drew || index <= 2));
+    if (__builtin_expect(index < 31, 1))
+        e->_bufBound[kStage - 1] &= ~(1u << index);
+    recordBytes(cb, cmd(OpBytes, uint8_t(kStage), uint16_t(index)), bytes, length, shadow);
 }
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    bindBytes(self, 1, bytes, length, index);
+    bindBytes<1>(self, bytes, length, index);
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-    bindBytes(self, 2, bytes, length, index);
+    bindBytes<2>(self, bytes, length, index);
 }
 
 static inline void bindBuffer(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage,
@@ -135,25 +204,31 @@ static inline void bindBuffer(__unsafe_unretained SwitchMetalRenderEncoder *e, i
 {
     SWITCH_API(ApiBind);
     __unsafe_unretained SwitchMetalBuffer *x = gm20bAsBuffer(b);
-    if (b && !x)
-        return gm20bCallInvalid(e->_cb, PredCallBufForeign, uint64_t(stage) << 8 | index, b.length,
+    __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    if (__builtin_expect(b && !x, 0))
+        return gm20bCallInvalid(cb, PredCallBufForeign, uint64_t(stage) << 8 | index, b.length,
                                 "a buffer not made by this device");
-    if (stage >= 1 && stage <= 2 && index < 31) {
+    if (__builtin_expect((stage == 1 || stage == 2) && index < 31, 1)) {
         if (b)
             e->_bufBound[stage - 1] |= 1u << index;
         else
             e->_bufBound[stage - 1] &= ~(1u << index);
-        e->_eligibility++;
+        if (__builtin_expect(!cb->_commandLog, 1)) {
+            if (x)
+                gm20bRetainObject(cb, x);
+            cb->_plan.bindBuffer(uint32_t(stage - 1), uint32_t(index), (__bridge void *)b, offset);
+            return;
+        }
     }
-    setBinding(e->_cb, OpBuffer, stage, index, b, offset);
+    setBinding(cb, OpBuffer, stage, index, b, offset);
 }
 
-- (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)offset atIndex:(NSUInteger)index
+- (void)setVertexBuffer:(__unsafe_unretained id<MTLBuffer>)b offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     bindBuffer(self, 1, b, offset, index);
 }
 
-- (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)offset atIndex:(NSUInteger)index
+- (void)setFragmentBuffer:(__unsafe_unretained id<MTLBuffer>)b offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     bindBuffer(self, 2, b, offset, index);
 }
@@ -162,9 +237,12 @@ static inline void bindBufferOffset(__unsafe_unretained SwitchMetalRenderEncoder
                                     NSUInteger index)
 {
     SWITCH_API(ApiBind);
-    if (stage >= 1 && stage <= 2 && index < 31 && (e->_bufBound[stage - 1] & (1u << index)))
-        e->_eligibility++;
-    setBinding(e->_cb, OpBufferOffset, stage, index, nil, offset);
+    __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    if (__builtin_expect(!cb->_commandLog && (stage == 1 || stage == 2) && index < 31, 1)) {
+        cb->_plan.bindBufferOffset(uint32_t(stage - 1), uint32_t(index), offset);
+        return;
+    }
+    setBinding(cb, OpBufferOffset, stage, index, nil, offset);
 }
 
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -196,17 +274,26 @@ static gm20b::CheckedTexture checkedTexture(__unsafe_unretained SwitchMetalTextu
     return t ? gm20b::CheckedTexture{t->_raw.addressMap != 0, t->_raw.xrPlanes} : gm20b::CheckedTexture{};
 }
 
+static inline uint8_t textureBindSpecial(__unsafe_unretained SwitchMetalTexture *x)
+{
+    uint8_t state = x->_bindSpecial.load(std::memory_order_relaxed);
+    if (__builtin_expect(state != 0, 1))
+        return state;
+    const gm20b::Texture &raw = x->_raw;
+    const bool special = raw.rotation != 0 || raw.xrPlanes || gm20b::rawSrgbVariantFormat(raw.format) ||
+                         raw.addressMap != 0 || raw.sampled != nullptr || raw.texelRows != nullptr ||
+                         raw.standIn != nullptr || raw.nativePlane != ~0u || raw.converted();
+    state = special ? 2 : 1;
+    x->_bindSpecial.store(state, std::memory_order_relaxed);
+    return state;
+}
+
 bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage, __unsafe_unretained id<MTLTexture> t,
                       NSUInteger index)
 {
     SWITCH_API(ApiBind);
     __unsafe_unretained SwitchMetalTexture *x = gm20bAsTexture(t);
-    if (x && x->_gm20bOk && x->_raw.rotation)
-        SWITCH_REFUSE("gm20b", "tex.turned_bound",
-                      "a %ux%u plane of rotation %u bound as a texture argument, read as it lies (MTLTexture.h "
-                      "framebufferOnly: no texture argument)",
-                      x->_raw.width, x->_raw.height, unsigned(x->_raw.rotation));
-    if (t && !x) {
+    if (__builtin_expect(t && !x, 0)) {
         if (!predLogged(PredTexForeign))
             logPred(PredTexForeign, t.pixelFormat, 0,
                     [NSString stringWithFormat:@"class %s", class_getName(object_getClass(t))]);
@@ -216,6 +303,29 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         return false;
     }
     __unsafe_unretained SwitchMetalCommandBuffer *cb = e->_cb;
+    if (__builtin_expect((stage == 1 || stage == 2) && index < gm20b::kStageTextures && !cb->_commandLog &&
+                             !e->_hasTextureMasks && (!x || textureBindSpecial(x) == 1),
+                         1)) {
+        const gm20b::Pipeline *pl = e->_pipe ? e->_pipe->_raw : nullptr;
+        SwitchMetalRenderSlots &slots = cb->_renderSlots;
+        __unsafe_unretained SwitchMetalTexture *old = slots.tex[stage - 1][index];
+        if (__builtin_expect((!old || textureBindSpecial(old) == 1) && !(stage == 2 && pl && pl->writtenSlots), 1)) {
+            if (old == x && gm20b::hasSlot(slots.texTouched[stage - 1], uint32_t(index)))
+                return false;
+            slots.tex[stage - 1][index] = x;
+            gm20b::addSlot(slots.texTouched[stage - 1], uint32_t(index));
+            slots.touchedAny = 1;
+            if (x)
+                gm20bRetainTexture(cb, x);
+            cb->_plan.bindTexture(uint32_t(stage - 1), uint32_t(index), (__bridge void *)t);
+            return false;
+        }
+    }
+    if (x && x->_gm20bOk && x->_raw.rotation)
+        SWITCH_REFUSE("gm20b", "tex.turned_bound",
+                      "a %ux%u plane of rotation %u bound as a texture argument, read as it lies (MTLTexture.h "
+                      "framebufferOnly: no texture argument)",
+                      x->_raw.width, x->_raw.height, unsigned(x->_raw.rotation));
     bool formsChanged = false;
     if ((stage == 1 || stage == 2) && index < gm20b::kStageTextures) {
         const gm20b::Pipeline *pl = e->_pipe ? e->_pipe->_raw : nullptr;
@@ -223,28 +333,50 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
         __unsafe_unretained SwitchMetalTexture *old = slots.tex[stage - 1][index];
         const bool oldPlanes = old && old->_raw.xrPlanes && !old->_raw.memoryless;
         const bool nextPlanes = x && x->_raw.xrPlanes && !x->_raw.memoryless;
-        formsChanged = oldPlanes != nextPlanes;
+        const bool oldRawSrgb = old && gm20b::rawSrgbVariantFormat(old->_raw.format);
+        const bool nextRawSrgb = x && gm20b::rawSrgbVariantFormat(x->_raw.format);
+        formsChanged = oldPlanes != nextPlanes || oldRawSrgb != nextRawSrgb ||
+                       (oldRawSrgb && nextRawSrgb && old->_raw.format != x->_raw.format);
+        if (nextRawSrgb) {
+            gm20b::addSlot(e->_rawSrgbTextures[stage - 1], uint32_t(index));
+            e->_hasTextureMasks = true;
+        } else if (oldRawSrgb) {
+            gm20b::clearSlot(e->_rawSrgbTextures[stage - 1], uint32_t(index));
+        }
         if (old != x && (gm20b::hasSlot(e->_cubicTextures[stage - 1], uint32_t(index)) ||
                          (stage == 2 && pl && gm20b::writtenSlot(pl->writtenSlots, uint32_t(index)))))
             formsChanged |= (old ? old->_descriptor.pixelFormat : 0) != (x ? x->_descriptor.pixelFormat : 0);
-        if (formsChanged || gm20b::textureBindChecks(checkedTexture(old), checkedTexture(x), false, false))
+        if (formsChanged || gm20b::textureBindChecks(checkedTexture(old), checkedTexture(x), false, false)) {
             e->_eligibility++;
+            e->_drawReady = false;
+        }
         slots.tex[stage - 1][index] = x;
         gm20b::addSlot(slots.texTouched[stage - 1], uint32_t(index));
+        slots.touchedAny = 1;
     }
     if (x && (x->_raw.sampled || gm20b::xrPlanesPooled(x->_raw) || x->_raw.texelRows)) {
-        gm20bPipelineStop(cb, VetoShadows);
-        cb->_sampledShadows = true;
+        if (!__atomic_load_n(&x->_shadowCurrent, __ATOMIC_ACQUIRE))
+            gm20bPipelineStop(cb, VetoShadows);
+        cb->_sampledShadows.raise();
+        cb->_directIneligible = true;
     }
-    if (x && x->_raw.standIn) {
-        gm20bPipelineStop(cb, VetoShadows);
-        cb->_standIns = true;
+    // Two-plane RGB10A8_2P_XR10 textures sample their plane headers directly; TegraGM20BMetalCubic.mm records
+    // VetoShadows and _xrStandIns only when a draw falls back to the stand-in.
+    if (x && x->_raw.standIn && !x->_raw.xrPlanes) {
+        __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder(x);
+        if (!__atomic_load_n(&holder->_standInCurrent, __ATOMIC_ACQUIRE))
+            gm20bPipelineStop(cb, VetoShadows);
+        cb->_standIns.raise();
+        cb->_directIneligible = true;
     }
+    if (x && (x->_raw.nativePlane != ~0u || x->_raw.xrPlanes || x->_raw.converted() || x->_raw.rotation ||
+              gm20b::rawSrgbVariantFormat(x->_raw.format)))
+        cb->_directIneligible = true;
     if (x && x->_raw.xrPlanes)
         cb->_passes.own(e->_passAt).xrPlaneBinds = true;
     if (!cb->_commandLog && (stage == 1 || stage == 2)) {
-        if (t)
-            gm20bRetain(cb, t);
+        if (x)
+            gm20bRetainTexture(cb, x);
         cb->_plan.bindTexture(uint32_t(stage - 1), uint32_t(index), (__bridge void *)t);
         return formsChanged;
     }
@@ -252,13 +384,55 @@ bool gm20bBindTexture(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
     return formsChanged;
 }
 
-- (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)index
+- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t
+            atTextureIndex:(NSUInteger)ti
+              samplerState:(__unsafe_unretained id<MTLSamplerState>)s
+            atSamplerIndex:(NSUInteger)si
+{
+    const bool textureChanged = gm20bBindTexture(self, 2, t, ti);
+    bool samplerChanged = false;
+    __unsafe_unretained SwitchMetalCommandBuffer *cb = _cb;
+    const uint16_t bit = uint16_t(si < 16 ? 1u << si : 0);
+    if (__builtin_expect(!_ended && bit != 0 && s != nil, 1)) {
+        SwitchMetalRenderSlots &slots = cb->_renderSlots;
+        if (__builtin_expect((__bridge void *)s == (__bridge void *)slots.samp[1][si] && (_sampRecorded[1] & bit) != 0,
+                             1)) {
+            SWITCH_API(ApiBind);
+        } else if (__builtin_expect(!cb->_commandLog && !(_cubicMask[0] | _cubicMask[1]) && !_hasForms, 1)) {
+            __unsafe_unretained SwitchMetalSampler *r = gm20bAsSampler(s);
+            if (__builtin_expect(r != nil && r->_plainSampler, 1)) {
+                SWITCH_API(ApiBind);
+                const uint64_t epoch = cb->_plan.stateEpoch();
+                if (_sampEpoch != epoch) {
+                    _sampEpoch = epoch;
+                    _sampRecorded[0] = _sampRecorded[1] = 0;
+                }
+                slots.samp[1][si] = r;
+                slots.sampTouched[1] |= bit;
+                slots.touchedAny = 1;
+                _sampRecorded[1] |= bit;
+                gm20bRetainObject(cb, r);
+                cb->_plan.bindSampler(1u, uint32_t(si), (__bridge void *)s);
+            } else {
+                samplerChanged = gm20bBindSampler(self, 2, s, si);
+            }
+        } else {
+            samplerChanged = gm20bBindSampler(self, 2, s, si);
+        }
+    } else {
+        samplerChanged = gm20bBindSampler(self, 2, s, si);
+    }
+    if (__builtin_expect(textureChanged || samplerChanged, 0))
+        [self prepareDrawnRecord];
+}
+
+- (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)index
 {
     if (gm20bBindTexture(self, 2, t, index))
         [self prepareDrawnRecord];
 }
 
-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)index
+- (void)setVertexTexture:(__unsafe_unretained id<MTLTexture>)t atIndex:(NSUInteger)index
 {
     if (gm20bBindTexture(self, 1, t, index))
         [self prepareDrawnRecord];
@@ -319,25 +493,32 @@ bool gm20bBindSampler(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
                           MTLCommandBufferErrorInternal, PredCallSamplerForeign);
         return false;
     }
-    if (r && r->_raw.desc.border)
-        cb->_borderSamplers = true;
+    if (r && r->_raw.desc.border) {
+        cb->_borderSamplers.raise();
+        cb->_directIneligible = true;
+    }
+    if (r && r->_raw.desc.cubic)
+        cb->_directIneligible = true;
     bool formsChanged = false;
     if (tracked) {
         formsChanged = !sameCubicSampler(slots.samp[stage - 1][index], r) &&
                        ((e->_formSamplers[stage - 1] & bit) ||
                         !(e->_cubicMask[0] | e->_cubicMask[1] | e->_formSamplers[0] | e->_formSamplers[1]));
-        if (formsChanged)
+        if (formsChanged) {
             e->_eligibility++;
+            e->_drawReady = false;
+        }
         slots.samp[stage - 1][index] = r;
         slots.sampTouched[stage - 1] |= bit;
+        slots.touchedAny = 1;
         auto &mask = e->_cubicMask[stage - 1];
         mask = uint16_t(r && r->_raw.desc.cubic ? mask | bit : mask & ~bit);
         auto &recorded = e->_sampRecorded[stage - 1];
         recorded = uint16_t(r ? recorded | bit : recorded & ~bit);
     }
     if (!cb->_commandLog && (stage == 1 || stage == 2)) {
-        if (s)
-            gm20bRetain(cb, s);
+        if (r)
+            gm20bRetainObject(cb, r);
         cb->_plan.bindSampler(uint32_t(stage - 1), uint32_t(index), (__bridge void *)s);
         return formsChanged;
     }
@@ -345,13 +526,13 @@ bool gm20bBindSampler(__unsafe_unretained SwitchMetalRenderEncoder *e, int stage
     return formsChanged;
 }
 
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)index
+- (void)setFragmentSamplerState:(__unsafe_unretained id<MTLSamplerState>)s atIndex:(NSUInteger)index
 {
     if (gm20bBindSampler(self, 2, s, index))
         [self prepareDrawnRecord];
 }
 
-- (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)index
+- (void)setVertexSamplerState:(__unsafe_unretained id<MTLSamplerState>)s atIndex:(NSUInteger)index
 {
     if (gm20bBindSampler(self, 1, s, index))
         [self prepareDrawnRecord];
@@ -419,7 +600,7 @@ id<MTLSamplerState> clampedSampler(id<MTLSamplerState> s, float lodMin, float lo
     return made;
 }
 
-- (void)setVertexSamplerState:(id<MTLSamplerState>)s
+- (void)setVertexSamplerState:(__unsafe_unretained id<MTLSamplerState>)s
                   lodMinClamp:(float)lodMin
                   lodMaxClamp:(float)lodMax
                       atIndex:(NSUInteger)index
@@ -428,7 +609,7 @@ id<MTLSamplerState> clampedSampler(id<MTLSamplerState> s, float lodMin, float lo
         [self prepareDrawnRecord];
 }
 
-- (void)setFragmentSamplerState:(id<MTLSamplerState>)s
+- (void)setFragmentSamplerState:(__unsafe_unretained id<MTLSamplerState>)s
                     lodMinClamp:(float)lodMin
                     lodMaxClamp:(float)lodMax
                         atIndex:(NSUInteger)index

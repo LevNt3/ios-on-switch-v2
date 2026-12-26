@@ -15,38 +15,19 @@ struct NativeHiddenDepthTest: NativeObjectTest {
     static let yellow: SIMD4<Float> = [1, 1, 0, 1], magenta: SIMD4<Float> = [1, 0, 1, 1]
     static let cyan: SIMD4<Float> = [0, 1, 1, 1], white: SIMD4<Float> = [1, 1, 1, 1]
 
-    static func stencil(_ compare: MTLCompareFunction) -> MTLStencilDescriptor {
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = compare
-        return face
-    }
-
     func exercise(_ gpu: GPU, _ metrics: inout Metrics) async throws -> NativeWork {
         let size = 64
         let color = try gpu.texture(.rgba8Unorm, size, size)
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .rgba8Unorm)
-        let d = gpu.device
-        let lessWrites = try NativeDepthStencilTest.state(d, depth: .less, write: true)
-        let less = try NativeDepthStencilTest.state(d, depth: .less, write: false)
-        let never = try NativeDepthStencilTest.state(d, depth: .never, write: false)
-        let always = try NativeDepthStencilTest.state(d, depth: .always, write: false)
-        let notEqual = try NativeDepthStencilTest.state(
-            d, depth: .always, write: false, front: Self.stencil(.notEqual), back: Self.stencil(.notEqual)
-        )
-        let equal = try NativeDepthStencilTest.state(
-            d, depth: .always, write: false, front: Self.stencil(.equal), back: Self.stencil(.equal)
-        )
+        let lessWrites = try gpu.depthStencil(.less, write: true)
+        let less = try gpu.depthStencil(.less)
+        let never = try gpu.depthStencil(.never)
+        let always = try gpu.depthStencil(.always)
+        let notEqual = try gpu.stencilState(compare: .notEqual)
+        let equal = try gpu.stencilState(compare: .equal)
         var work = NativeWork(objects: [lessWrites, less, never, always, notEqual, equal])
-        func pass(_ load: MTLLoadAction) -> MTLRenderPassDescriptor {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = load
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            return pass
-        }
         let timing = try await gpu.run { commands in
-            let first = commands.makeRenderCommandEncoder(descriptor: pass(.clear))!
+            let first = commands.makeRenderCommandEncoder(descriptor: GPU.pass(color, load: .clear, clear: GPU.black))!
             first.setRenderPipelineState(pipeline)
             first.setDepthStencilState(lessWrites)
             GPU.draw(first, corners: GPU.quad(x0: -1, y0: -1, x1: 0, y1: 1, z: 0.5), color: Self.red)
@@ -57,7 +38,7 @@ struct NativeHiddenDepthTest: NativeObjectTest {
             first.setDepthStencilState(always)
             GPU.draw(first, corners: GPU.quad(x0: 0, y0: -1, x1: 1, y1: 0, z: 0.9), color: Self.yellow)
             first.endEncoding()
-            let second = commands.makeRenderCommandEncoder(descriptor: pass(.load))!
+            let second = commands.makeRenderCommandEncoder(descriptor: GPU.pass(color, load: .load, clear: GPU.black))!
             second.setRenderPipelineState(pipeline)
             second.setDepthStencilState(less)
             GPU.draw(second, corners: GPU.quad(x0: -1, y0: -1, x1: 0, y1: 1, z: 0.9), color: Self.magenta)

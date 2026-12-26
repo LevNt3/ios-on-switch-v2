@@ -18,11 +18,13 @@ enum ResolveArms {
         let tiled = try gpu.texture(.bgra8Unorm, width * 2, height * 2)
         let rowBytes = width * 2 * 4
         let linear = try gpu.buffer(rowBytes * height * 2)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width * 2, height: height * 2, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            width * 2,
+            height * 2,
+            usage: [.shaderRead, .renderTarget],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead, .renderTarget]
-        descriptor.storageMode = .shared
         guard let pitch = linear.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: rowBytes) else {
             metrics.set("arms", "no pitch-linear texture over a buffer")
             return
@@ -43,11 +45,7 @@ enum ResolveArms {
 
     static func fill(_ gpu: GPU, _ texture: MTLTexture) async throws {
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = ResolveCostTest.clear
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(texture, clear: ResolveCostTest.clear)
             commands.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
         }
     }
@@ -60,11 +58,7 @@ enum ResolveArms {
         var times: [Double] = []
         for _ in 0 ..< ResolveCostTest.runs {
             let timing = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .dontCare
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
                 if let pipeline, let source {
                     encoder.setRenderPipelineState(pipeline)
                     encoder.setFragmentTexture(source, index: 0)

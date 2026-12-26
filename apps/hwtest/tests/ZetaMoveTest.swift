@@ -45,9 +45,7 @@ struct ZetaMoveTest: HWTest {
     static func cellDepth(_ x: Int, _ y: Int) -> Float { 0.25 + 0.0625 * Float((x / cell + y / cell) % 9) }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard (gpu.device as? NSObject)?.responds(to: CompressionSettled.factsSelector) == true else {
             return .skip(GM20BFacade.missing("switchMetalProbeFacts:", on: gpu.device))
         }
@@ -162,15 +160,15 @@ struct ZetaMoveTest: HWTest {
     /// pixelFormatView usage, which keeps it off compressed memory: its own move would count in
     /// private_compressed_moves.
     static func pass(_ arm: Arm, _ colour: MTLTexture, _ depth: MTLTexture, load: Bool) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = colour
-        pass.colorAttachments[0].loadAction = load ? .clear : .dontCare
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        pass.colorAttachments[0].storeAction = load ? .store : .dontCare
-        pass.depthAttachment.texture = depth
-        pass.depthAttachment.loadAction = load ? .load : .clear
-        pass.depthAttachment.clearDepth = 1
-        pass.depthAttachment.storeAction = .store
+        let pass = GPU.pass(
+            colour,
+            load: load ? .clear : .dontCare,
+            store: load ? .store : .dontCare,
+            clear: GPU.black,
+            depth: depth,
+            depthLoad: load ? .load : .clear,
+            clearDepth: 1
+        )
         if arm.stencil {
             pass.stencilAttachment.texture = depth
             pass.stencilAttachment.loadAction = load ? .load : .clear

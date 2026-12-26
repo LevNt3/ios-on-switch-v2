@@ -410,18 +410,13 @@ def main(argv: list[str] | None = None) -> int:
         if not volume:
             raise host.HostError('no iPad Data volume {} on {}'.format(spec['volumes']['data']['uuid'], card.disk))
         out = Path(args.out or paths.state_dir() / 'device-logs' / time.strftime('boot-%m%d-%H%M'))
-        with cards.mounted(volume, log) as data:
+        with cards.mounted(volume, log, read_only=True) as data:
             what = Pull(not args.no_logarchive, not args.no_csstore, not args.no_launchd, paths.located(args.kcdata))
             pull(data, out, log, what)
             if args.harvest:
                 harvest(data, out, log, args.harvest_script and str(Path(args.harvest_script).parent), args.corpus)
         if not args.no_eject:
-            # As deploy does: the iPad volumes unmounted, then the whole card ejected.
-            container = host.container_on(target.identifier)
-            if container:
-                host.run('diskutil', 'unmountDisk', container['ContainerReference'], log=log, check=False)
-            host.run('diskutil', 'eject', card.disk, log=log)
-            log('ejected', card.disk)
+            cards.eject(card, target, log)
         return 0
     except cards.RefusedError as error:
         log('REFUSED:', error)

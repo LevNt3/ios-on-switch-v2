@@ -142,16 +142,27 @@ def pins(volume: str) -> None:
             print(f'{hashlib.sha256(data).hexdigest()}  {path}')
 
 
-def index(build: str, root: str, out: str, devices: list[str]) -> None:
+def index(build: str, root: str, out: str, devices: list[str], overlay_roots: list[str] | None = None) -> None:
     """Write names.json of the libraries at <root>/<device path>, as IPSW `build`'s Metal loads them.
 
     Every function name -> the device paths of those that have it, each list in the order of the paths' components.
     """
+    sources: dict[str, Path] = {}
+    for d in devices:
+        dev = '/' + d.lstrip('/')
+        sources[dev] = Path(root) / dev.lstrip('/')
+    for overlay in overlay_roots or ():
+        base = Path(overlay)
+        if base.is_dir():
+            for path in base.rglob('*'):
+                if path.is_file():
+                    dev = '/' + path.relative_to(base).as_posix()
+                    sources[dev] = path
     table = defaultdict(list)
-    for device in sorted(('/' + d.lstrip('/') for d in devices), key=lambda d: Path(d).parts):
-        found = names((Path(root) / device.lstrip('/')).read_bytes(), build)
+    for device in sorted(sources, key=lambda d: Path(d).parts):
+        found = names(sources[device].read_bytes(), build)
         if found is None:
-            sys.exit(f'{root}/{device} is not a Metal library')
+            sys.exit(f'{sources[device]} is not a Metal library')
         for name in set(found):
             table[name].append(device)
     Path(out).write_text(json.dumps(dict(sorted(table.items())), indent=0) + '\n')
@@ -281,8 +292,27 @@ def main() -> None:
     if verb == 'pins' and len(rest) == 1:
         pins(rest[0])
     elif verb == 'names' and len(rest) >= 4 and rest[0] == '--build' and rest[1] in AIR_SLICE_RULES:
-        build, root, out, devices = rest[1], rest[2], rest[3], rest[4:]
-        index(build, root, out, devices or [str(p.relative_to(root)) for p in Path(root).rglob('*') if p.is_file()])
+        build = rest[1]
+        overlays: list[str] = []
+        positional: list[str] = []
+        i = 2
+        while i < len(rest):
+            if rest[i] == '--overlay-root' and i + 1 < len(rest):
+                overlays.append(rest[i + 1])
+                i += 2
+            else:
+                positional.append(rest[i])
+                i += 1
+        if len(positional) < 2:
+            sys.exit(__doc__)
+        root, out, devices = positional[0], positional[1], positional[2:]
+        index(
+            build,
+            root,
+            out,
+            devices or [str(p.relative_to(root)) for p in Path(root).rglob('*') if p.is_file()],
+            overlays,
+        )
     elif verb == 'resolve' and len(rest) == 3:
         resolve(*rest)
     else:

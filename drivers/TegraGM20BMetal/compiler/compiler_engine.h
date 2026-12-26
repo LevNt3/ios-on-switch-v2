@@ -36,6 +36,8 @@ public:
     gm20b::Digest rules() const;
     // `p`'s record or refusal as the store keeps it (gm20b_cache.h's entry bytes); TegraGM20BCompilerABI.h's result
     int32_t compile(const Prepared &p, std::string &entry, std::string &why);
+    uint64_t raiseWorker(pthread_t caller, uint32_t qos);
+    void lowerWorker(uint64_t token);
 
 private:
     // What compiles, made at the first compile that needs it, so a compiler that serves its store alone has none. A

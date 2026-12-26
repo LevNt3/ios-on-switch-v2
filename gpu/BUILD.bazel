@@ -10,17 +10,25 @@
 # Inputs: m2v's translator (third_party/m2v: steelbrain/metal2vulkan 720ef1ce and our patches as commits), its crates.io
 # crates (@rust_crates, bazel/rust), Rust 1.98.0 (a pinned download), Xcode and NAK's stage compile.
 
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_static_library", "rust_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/rust:defs.bzl", "cargo_ids", "rust_artifact")
 load("//kits/SwitchGM20BEmit:defs.bzl", "EMIT_SOURCES")
-load("//translate/arm64e:target.bzl", "a64x_target_linkopts")
 load(":defs.bzl", "gpu_stage", "gpu_tree", "metal_bundle", "metal_plugin", "stack_key")
 
 package(default_visibility = ["//visibility:public"])
 
 lint_files()
+
+exports_files(["ca_prefs.json"])
+
+bool_flag(
+    name = "metal_probes",
+    build_setting_default = False,
+    scope = "target",
+)
 
 GM20B_METAL = "//drivers/TegraGM20BMetal"
 
@@ -134,9 +142,8 @@ stack_key(
     name = "stack_key",
     srcs = [
         GM20B_METAL + ":stack_key_sources",
-        GM20B_METAL + ":translate_rust",
     ],
-    bridge = ":translate",
+    bridge = ":translate_static",
     compile = COMPILE,
     include_markers = [
         GM20B_METAL + ":plugin/MetallibSlice.h",
@@ -170,6 +177,7 @@ PLUGIN_HDRS = [
     GM20B_METAL + ":plugin/MetallibEntries.h",
     GM20B_METAL + ":plugin/MetallibSlice.h",
     GM20B_METAL + ":plugin/QueuePriority.h",
+    GM20B_METAL + ":plugin/StackKey.h",
     GM20B_METAL + ":plugin/SwitchCompileReply.h",
     GM20B_METAL + ":plugin/SwitchFrameTimeline.h",
     METAL_ABI,
@@ -327,7 +335,6 @@ metal_plugin(
     compile = COMPILE,
     frameworks = PLUGIN_FRAMEWORKS,
     include_markers = PLUGIN_INCLUDE_MARKERS,
-    linkopts = a64x_target_linkopts(),
     stack = ":stack_key",
     translate = ":translate_ios",
 )

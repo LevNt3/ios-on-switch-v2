@@ -81,11 +81,13 @@ public enum X1MemoryProbes {
             let source = try gpu.buffer(offset + rowBytes * height)
             let bytes = source.contents().bindMemory(to: UInt8.self, capacity: offset + rowBytes * height)
             for i in 0 ..< (rowBytes * height) { bytes[offset + i] = UInt8((i * 37 + 11) & 255) }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
+            let descriptor = MTLTextureDescriptor.texture2D(
+                .rgba8Unorm,
+                width,
+                height,
+                usage: [.shaderRead],
+                storage: .shared
             )
-            descriptor.usage = [.shaderRead]
-            descriptor.storageMode = .shared
             guard let texture = source.makeTexture(descriptor: descriptor, offset: offset, bytesPerRow: rowBytes) else {
                 metrics.set(name + "_made", false)
                 continue

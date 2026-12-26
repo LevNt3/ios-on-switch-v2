@@ -28,63 +28,52 @@ struct StandInResolveTest: HWTest {
     var timeout: TimeInterval { 120 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        var far = 0
-        var samplesOff = 0, fragmentOff = 0, routesDiffer = 0, computeRefused = 0
-        for format in StandInResolveCases.formats {
-            for samples in StandInResolveCases.counts {
-                let key = "\(format.key)_x\(samples)"
-                guard let text = StandInResolveCases.apple[key],
-                      let apple = Data(base64Encoded: text, options: .ignoreUnknownCharacters)
-                else {
-                    checks.append(("\(key): an M4 Max's resolve", false))
-                    continue
-                }
-                do {
-                    let drawn = try await StandInResolveCases.resolved(gpu, format, samples: samples)
-                    let judged = StandInResolveCases.judged(format, drawn.resolved, apple: [UInt8](apple))
-                    metrics.set(key + "_off", judged.off)
-                    metrics.set(key + "_far", judged.far)
-                    metrics.set(key + "_max", judged.worst)
-                    far += judged.far
-                    checks.append(("\(key): every texel within one code of an M4 Max's resolve", judged.far == 0))
-                    do {
-                        let read = try await StandInResolveCases.samplesOff(gpu, format, drawn)
-                        read.record(key, &metrics)
-                        checks += read.checks(key)
-                        samplesOff += read.computeOff
-                        fragmentOff += read.fragmentOff
-                        routesDiffer += read.routesDiffer
-                        computeRefused += read.computeRefusal == nil ? 0 : 1
-                    } catch {
-                        checks.append(("\(key) samples: \(GPU.describe(error))", false))
-                    }
-                } catch {
-                    checks.append(("\(key): \(GPU.describe(error))", false))
-                }
-            }
-        }
-        metrics.set("far_total", far)
-        metrics.set("samples_off_total", samplesOff)
-        metrics.set("samples_off_fragment_total", fragmentOff)
-        metrics.set("routes_differ_total", routesDiffer)
-        metrics.set("compute_refused_total", computeRefused)
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
         let kept: Set = [
             "far_total", "samples_off_total", "samples_off_fragment_total", "routes_differ_total",
             "compute_refused_total", "paths", "failed_cbs", "f11_x2_first_differ", "f553_x2_first_differ",
             "f555_x2_first_differ",
         ]
-        metrics.fitLog(within: 720, keeping: kept)
-        return .judged(checks, metrics, proof: gpu.proof)
+        return try await FacadeRun.judged(fitLogLimit: 720, fitLogKeeping: kept) { gpu, metrics, checks in
+            var far = 0
+            var samplesOff = 0, fragmentOff = 0, routesDiffer = 0, computeRefused = 0
+            for format in StandInResolveCases.formats {
+                for samples in StandInResolveCases.counts {
+                    let key = "\(format.key)_x\(samples)"
+                    guard let text = StandInResolveCases.apple[key],
+                          let apple = Data(base64Encoded: text, options: .ignoreUnknownCharacters)
+                    else {
+                        checks.append(("\(key): an M4 Max's resolve", false))
+                        continue
+                    }
+                    do {
+                        let drawn = try await StandInResolveCases.resolved(gpu, format, samples: samples)
+                        let judged = StandInResolveCases.judged(format, drawn.resolved, apple: [UInt8](apple))
+                        metrics.set(key + "_off", judged.off)
+                        metrics.set(key + "_far", judged.far)
+                        metrics.set(key + "_max", judged.worst)
+                        far += judged.far
+                        checks.append(("\(key): every texel within one code of an M4 Max's resolve", judged.far == 0))
+                        do {
+                            let read = try await StandInResolveCases.samplesOff(gpu, format, drawn)
+                            read.record(key, &metrics)
+                            checks += read.checks(key)
+                            samplesOff += read.computeOff
+                            fragmentOff += read.fragmentOff
+                            routesDiffer += read.routesDiffer
+                            computeRefused += read.computeRefusal == nil ? 0 : 1
+                        } catch {
+                            checks.append(("\(key) samples: \(GPU.describe(error))", false))
+                        }
+                    } catch {
+                        checks.append(("\(key): \(GPU.describe(error))", false))
+                    }
+                }
+            }
+            metrics.set("far_total", far)
+            metrics.set("samples_off_total", samplesOff)
+            metrics.set("samples_off_fragment_total", fragmentOff)
+            metrics.set("routes_differ_total", routesDiffer)
+            metrics.set("compute_refused_total", computeRefused)
+        }
     }
 }

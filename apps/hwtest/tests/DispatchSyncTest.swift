@@ -41,6 +41,49 @@ final class SyncHierarchy: @unchecked Sendable {
         defer { lock.unlock() }
         return (syncs, asyncs, overlaps)
     }
+
+    func driveSilo(_ index: Int, iterations: Int, asyncEvery: Int) {
+        let silo = silos[index]
+        for step in 1 ... iterations {
+            silo.sync { block(sync: true) }
+            if step % asyncEvery == 0 {
+                shared.async { self.block(sync: false, spinMicroseconds: 20) }
+            }
+        }
+    }
+
+    func exercise(
+        rounds: Int, roundKey: String, workers: Int, workerKey: String, iterations: Int, asyncEvery: Int,
+        roundCheck: String, runRound: (SyncHierarchy) -> Bool
+    ) -> Outcome {
+        let start = Date()
+        var finished = 0
+        while finished < rounds, runRound(self) {
+            finished += 1
+        }
+        if finished == rounds { shared.sync {} }
+        let seconds = Date().timeIntervalSince(start)
+        let (syncs, asyncs, overlaps) = totals
+        let wantSyncs = rounds * workers * iterations
+        let wantAsyncs = rounds * workers * (iterations / asyncEvery)
+
+        var metrics = Metrics()
+        metrics.set(roundKey, rounds)
+        metrics.set(workerKey, workers)
+        metrics.set("syncs", syncs)
+        metrics.set("asyncs", asyncs)
+        metrics.set("overlaps", overlaps)
+        metrics.set("finished", finished)
+        metrics.set("us_per_sync", seconds * 1_000_000 / Double(max(syncs, 1)), digits: 1)
+        return .judged(
+            [
+                (roundCheck, finished == rounds),
+                ("every sync block ran exactly once (\(wantSyncs))", syncs == wantSyncs),
+                ("every async block ran exactly once (\(wantAsyncs))", asyncs == wantAsyncs),
+                ("no two blocks of the serial hierarchy ran at once (overlaps 0)", overlaps == 0),
+            ], metrics
+        )
+    }
 }
 
 /// locationd has crashed on iOS 27 at startup since 11-08 (boots 15 to 18): its cohort queue's drainer reaches a
@@ -56,33 +99,10 @@ struct DispatchSyncTest: HWTest {
     static let (generations, threads, iterations, asyncEvery) = (4, 8, 1_500, 8)
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let hierarchy = SyncHierarchy(silos: Self.threads)
-        let start = Date()
-        var finished = 0
-        while finished < Self.generations, Self.generation(hierarchy) {
-            finished += 1
-        }
-        if finished == Self.generations { hierarchy.shared.sync {} }
-        let seconds = Date().timeIntervalSince(start)
-        let (syncs, asyncs, overlaps) = hierarchy.totals
-        let wantSyncs = Self.generations * Self.threads * Self.iterations
-        let wantAsyncs = Self.generations * Self.threads * (Self.iterations / Self.asyncEvery)
-
-        var metrics = Metrics()
-        metrics.set("generations", Self.generations)
-        metrics.set("threads", Self.threads)
-        metrics.set("syncs", syncs)
-        metrics.set("asyncs", asyncs)
-        metrics.set("overlaps", overlaps)
-        metrics.set("finished", finished)
-        metrics.set("us_per_sync", seconds * 1_000_000 / Double(max(syncs, 1)), digits: 1)
-        return .judged(
-            [
-                ("every generation's threads finished, each within 60 s", finished == Self.generations),
-                ("every sync block ran exactly once (\(wantSyncs))", syncs == wantSyncs),
-                ("every async block ran exactly once (\(wantAsyncs))", asyncs == wantAsyncs),
-                ("no two blocks of the serial hierarchy ran at once (overlaps 0)", overlaps == 0),
-            ], metrics
+        SyncHierarchy(silos: Self.threads).exercise(
+            rounds: Self.generations, roundKey: "generations", workers: Self.threads, workerKey: "threads",
+            iterations: Self.iterations, asyncEvery: Self.asyncEvery,
+            roundCheck: "every generation's threads finished, each within 60 s", runRound: Self.generation
         )
     }
 
@@ -92,13 +112,7 @@ struct DispatchSyncTest: HWTest {
         for index in 0 ..< threads {
             group.enter()
             let thread = Thread {
-                let silo = hierarchy.silos[index]
-                for step in 1 ... iterations {
-                    silo.sync { hierarchy.block(sync: true) }
-                    if step % asyncEvery == 0 {
-                        hierarchy.shared.async { hierarchy.block(sync: false, spinMicroseconds: 20) }
-                    }
-                }
+                hierarchy.driveSilo(index, iterations: iterations, asyncEvery: asyncEvery)
                 group.leave()
             }
             thread.qualityOfService = .userInitiated

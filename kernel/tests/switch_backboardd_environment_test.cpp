@@ -70,14 +70,23 @@ TEST(BackboarddEnvironment, Ios17DisablesGenericShadersWithAndWithoutDetached)
 TEST(BackboarddEnvironment, EveryOtherProcessDisablesGenericShaders)
 {
     detach_ready = false;
-    const std::vector<std::string> ca = {"CA_DISABLE_GENERIC_SHADERS=1"};
-    const std::vector<std::string> bluetoothd = {"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000",
-                                                 "CA_DISABLE_GENERIC_SHADERS=1"};
-    for (const auto fn : {xnu17::native_switch_exec_environment, xnu27::native_switch_exec_environment}) {
-        EXPECT_EQ(envFor(fn, "/sbin/launchd"), ca);
-        EXPECT_EQ(envFor(fn, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"), ca);
-        EXPECT_EQ(envFor(fn, "/Applications/SwitchHWTest.app/SwitchHWTest"), ca);
-        EXPECT_EQ(envFor(fn, "/usr/sbin/bluetoothd"), bluetoothd);
+
+    struct Kind {
+        const char *const *(*fn)(const image_params *);
+        std::vector<std::string> ca;
+    };
+
+    const Kind kinds[] = {
+        {xnu17::native_switch_exec_environment, {"CA_DISABLE_GENERIC_SHADERS=1"}},
+        {xnu27::native_switch_exec_environment, {"CA_DISABLE_GENERIC_SHADERS=1"}},
+    };
+    for (const Kind &kind : kinds) {
+        std::vector<std::string> bluetoothd = {"BT_HCI_TRANSPORT=H4BC:POSIX:com.apple.uart.bluetooth,3000000"};
+        bluetoothd.insert(bluetoothd.end(), kind.ca.begin(), kind.ca.end());
+        EXPECT_EQ(envFor(kind.fn, "/sbin/launchd"), kind.ca);
+        EXPECT_EQ(envFor(kind.fn, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"), kind.ca);
+        EXPECT_EQ(envFor(kind.fn, "/Applications/SwitchHWTest.app/SwitchHWTest"), kind.ca);
+        EXPECT_EQ(envFor(kind.fn, "/usr/sbin/bluetoothd"), bluetoothd);
     }
 }
 

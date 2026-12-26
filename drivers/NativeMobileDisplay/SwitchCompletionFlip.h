@@ -13,6 +13,7 @@
 // kClaimed; each is read after the word that published it.
 #pragma once
 #include <stdint.h>
+#include "SwitchDisplayCde.h"
 
 // The claimers' and the gate's waits on kClaimed spin on this.
 inline void switch_flip_relax()
@@ -31,6 +32,14 @@ inline void switch_flip_read_fence()
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
 }
+
+struct SwitchDeferredFlipLog {
+    uint32_t pending = 0;
+    int entry = -1;
+    int status = 0;
+    int why = 0;
+    bool gpu = false;
+};
 
 // One flip's state word: kIdle .. kClaimed in the low byte, the arm's generation (never 0) above it.
 struct SwitchFlipWord {
@@ -80,11 +89,13 @@ struct SwitchFlipWord {
         return earlyState(state());
     }
 
-    // The word once no claimer is between its claim and its stores.
+    static constexpr uint32_t kMaxSettledSpins = 1u << 24;
+
+    // The word once no claimer is between its claim and its stores (bounded to prevent infinite spin).
     uint32_t settled() const
     {
         uint32_t w = now();
-        while (stateOf(w) == kClaimed) {
+        for (uint32_t spins = 0; stateOf(w) == kClaimed && spins < kMaxSettledSpins; ++spins) {
             switch_flip_relax();
             w = now();
         }
@@ -93,7 +104,7 @@ struct SwitchFlipWord {
 
     bool swap(uint32_t &from, uint8_t to)
     {
-        return __atomic_compare_exchange_n(&bits, &from, (from & ~0xffu) | to, false, __ATOMIC_SEQ_CST,
+        return __atomic_compare_exchange_n(&bits, &from, (from & ~0xffu) | to, false, __ATOMIC_ACQ_REL,
                                            __ATOMIC_ACQUIRE);
     }
 
@@ -107,7 +118,7 @@ struct SwitchFlipWord {
     // The claimer, its stores done.
     void claimed(uint8_t to)
     {
-        __atomic_store_n(&bits, (generationOf(__atomic_load_n(&bits, __ATOMIC_RELAXED)) << 8) | to, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&bits, (generationOf(__atomic_load_n(&bits, __ATOMIC_RELAXED)) << 8) | to, __ATOMIC_RELEASE);
     }
 
     // A producer's interrupt filter, its job certainly done, for the arm it was set up for.
@@ -166,7 +177,7 @@ struct SwitchFlipWord {
         for (;;) {
             uint32_t w = settled();
             const uint8_t state = stateOf(w);
-            if (state == kIdle || keep(state))
+            if (state == kIdle || state == kClaimed || keep(state))
                 return state;
             if (state == kWritten || state == kAdopted) {
                 __atomic_store_n(&bits, w & ~0xffu, __ATOMIC_RELEASE);
@@ -191,6 +202,7 @@ struct SwitchCompletionFlip : SwitchFlipWord {
         uint8_t writer = kFromCompletion;
         int entry = -1;
         uint32_t start = 0, kind = 0, stride = 0, hOffset = 0;
+        native_planes::CdeState cde = {};
         uint32_t generation = 0;
         bool layout = false;
         uint64_t requestedAt = 0;  // the display's frame ends when it was written
@@ -206,17 +218,20 @@ struct SwitchCompletionFlip : SwitchFlipWord {
     uint8_t writer = kFromCompletion;
     int entry = -1;
     uint32_t start = 0, kind = 0, stride = 0, hOffset = 0;
+    native_planes::CdeState cde = {};
     bool layout = false;
     uint64_t requestedAt = 0, writtenAt = 0, deliveredAt = 0;
 
     // The gate, the flip idle: the frame's entry, START_ADDR and layout, then the word.
-    void arm(int i, uint32_t address, uint32_t surfaceKind, uint32_t lineStride, uint32_t offset)
+    void arm(int i, uint32_t address, uint32_t surfaceKind, uint32_t lineStride, uint32_t offset,
+             const native_planes::CdeState &cdeState = {})
     {
         entry = i;
         start = address;
         kind = surfaceKind;
         stride = lineStride;
         hOffset = offset;
+        cde = cdeState;
         layout = true;
         writer = kFromCompletion;
         SwitchFlipWord::arm();
@@ -261,6 +276,7 @@ struct SwitchCompletionFlip : SwitchFlipWord {
         v.kind = kind;
         v.stride = stride;
         v.hOffset = hOffset;
+        v.cde = cde;
         v.generation = generation();
         v.layout = layout;
         v.requestedAt = requestedAt;

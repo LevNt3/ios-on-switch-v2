@@ -63,6 +63,10 @@ TEST(SemanticPlan, PassRasterGroupsSurviveBindingChangesAndSeparatePasses)
     scissor.c = uint64_t(40) << 32 | 30;
     plan.record(scissor, {});
     draw(plan);
+    Cmd cull = cmd(OpCull);
+    cull.a = 2;
+    plan.record(cull, {});
+    draw(plan);
     Cmd empty = cmd(OpDraw, 3);
     empty.b = 6;
     plan.record(empty, {});  // zero instances
@@ -76,7 +80,7 @@ TEST(SemanticPlan, PassRasterGroupsSurviveBindingChangesAndSeparatePasses)
     plan.forEachRasterGroup(0, [&](const auto &, uint32_t count) {
         counts.push_back(count);
     });
-    EXPECT_EQ(counts, (std::vector<uint32_t>{100, 1}));
+    EXPECT_EQ(counts, (std::vector<uint32_t>{101, 1}));
     counts.clear();
     plan.forEachRasterGroup(second, [&](const auto &, uint32_t count) {
         counts.push_back(count);

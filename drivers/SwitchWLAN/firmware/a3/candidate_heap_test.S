@@ -22,6 +22,10 @@ switch_heap_test_start:
 .thumb_func
 switch_a3_initialize:
     bx lr
+.global switch_a3_reclaim_init
+.thumb_func
+switch_a3_reclaim_init:
+    bx lr
 
 .section .heap_stub,"ax",%progbits
 .thumb_func

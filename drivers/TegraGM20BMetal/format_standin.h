@@ -60,8 +60,9 @@ constexpr uint32_t formatStandIn(uint32_t format)
     case kA1Bgr5Unorm:
     case kAbgr4Unorm:
     case kBgra4Unorm:
-    case kRgb9e5Float:
         return 125;  // RGBA32Float
+    case kRgb9e5Float:
+        return 115;  // RGBA16Float
     default:
         return 0;
     }

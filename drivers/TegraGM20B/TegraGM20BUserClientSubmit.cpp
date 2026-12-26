@@ -2,6 +2,18 @@
 // CPU access and job scratch.
 #include "TegraGM20BUserClientInternal.h"
 
+constexpr uint32_t kMaxFreeCpuLeases = 16;
+
+void AGXDeviceUserClient::drainCpuLeaseSlab()
+{
+	while (freeCpuLeases_) {
+		auto *lease = freeCpuLeases_;
+		freeCpuLeases_ = lease->next;
+		IODelete(lease, CpuLease, 1);
+	}
+	freeCpuLeaseCount_ = 0;
+}
+
 void AGXDeviceUserClient::releaseCpuLeases()
 {
 	while (cpuLeases_) {
@@ -11,6 +23,7 @@ void AGXDeviceUserClient::releaseCpuLeases()
 		switch_gpu_backing_release(lease->backing);
 		IODelete(lease, CpuLease, 1);
 	}
+	drainCpuLeaseSlab();
 }
 
 IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool release)
@@ -36,18 +49,39 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 			(*at)->access.bytes != in->bytes || (*at)->access.access != in->access))
 			at = &(*at)->next;
 		auto *lease = *at;
-		if (lease)
+		switch_gpu_backing *backing = nullptr;
+		SwitchGpuCpuSurface reservation = {};
+		if (lease) {
 			*at = lease->next;
-		// lock_ keeps the backing's set alive: its release and the connection's close destroy sets under it
-		if (lease && (in->access & TegraGM20BCpuWrite))
-			if (auto *set = switch_gpu_backing_set(lease->backing))
-				switch_gpu_set_host_written(set);
+			backing = lease->backing;
+			reservation = lease->reservation;
+			if (freeCpuLeaseCount_ < kMaxFreeCpuLeases) {
+				*lease = {};
+				lease->next = freeCpuLeases_;
+				freeCpuLeases_ = lease;
+				++freeCpuLeaseCount_;
+				lease = nullptr;
+			}
+		}
 		IOLockUnlock(lock_);
-		if (!lease)
+		if (!backing)
 			return kIOReturnBadArgument;
-		const int result = lease->reservation.release(lease->backing);
-		switch_gpu_backing_release(lease->backing);
-		IODelete(lease, CpuLease, 1);
+		const int result = reservation.release(backing);
+		if (!result) {
+			const int written = (in->access & TegraGM20BCpuWrite) != 0;
+			IOLockLock(lock_);
+			if (!submitGate_.closed()) {
+				for (auto *set : sets_) {
+					if (set &&
+					    switch_gpu_set_readmit(set, backing, written) != -2)
+						break;
+				}
+			}
+			IOLockUnlock(lock_);
+		}
+		switch_gpu_backing_release(backing);
+		if (lease)
+			IODelete(lease, CpuLease, 1);
 		return ioreturn(result);
 	}
 	const Bo *bo = findBo(in->handle);
@@ -57,7 +91,13 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 		IOLockUnlock(lock_);
 		return kIOReturnBadArgument;
 	}
-	auto *lease = IONew(CpuLease, 1);
+	CpuLease *lease = freeCpuLeases_;
+	if (lease) {
+		freeCpuLeases_ = lease->next;
+		--freeCpuLeaseCount_;
+	} else {
+		lease = IONew(CpuLease, 1);
+	}
 	if (!lease) {
 		IOLockUnlock(lock_);
 		return kIOReturnNoMemory;
@@ -87,11 +127,33 @@ IOReturn AGXDeviceUserClient::cpuAccess(const TegraGM20BAbiCpuAccess *in, bool r
 			lease->reservation.release(lease->backing);
 	}
 	if (result) {
+		IOLockLock(lock_);
+		if (!submitGate_.closed()) {
+			for (auto *set : sets_) {
+				if (set && switch_gpu_set_readmit(set, lease->backing, 0) != -2)
+					break;
+			}
+		}
+		IOLockUnlock(lock_);
 		switch_gpu_backing_release(lease->backing);
 		IODelete(lease, CpuLease, 1);
 	}
 	return ioreturn(result);
 }
+
+namespace
+{
+template <typename Scratch> void freeJobArrays(Scratch &job)
+{
+	IODelete(job.uses, switch_gpu_backing_use, job.capacity);
+	IODelete(job.writes, switch_gpu_backing_write_range, job.capacity);
+	IODelete(job.guards, switch_gpu_backing_guard, job.capacity);
+	IODelete(job.surfaces, SwitchGpuSurfaceRefresh, job.capacity);
+	IODelete(job.leases, switch_gpu_cpu_lease *, job.capacity);
+	IODelete(job.written, tgm_coh *, job.capacity);
+	IODelete(job.nativeWritten, void *, job.capacity);
+}
+}  // namespace
 
 bool AGXDeviceUserClient::reserveJob(JobScratch &job, uint32_t uses)
 {
@@ -112,38 +174,28 @@ bool AGXDeviceUserClient::reserveJob(JobScratch &job, uint32_t uses)
 			capacity *= 2;
 		if (capacity < uses)
 			return false;
-		auto *made = IONew(switch_gpu_backing_use, capacity);
-		auto *writes = IONew(switch_gpu_backing_write_range, capacity);
-		auto *guards = IONew(switch_gpu_backing_guard, capacity);
-		auto *surfaces = IONew(SwitchGpuSurfaceRefresh, capacity);
-		auto **leases = IONew(switch_gpu_cpu_lease *, capacity);
-		auto **written = IONew(tgm_coh *, capacity);
-		auto **nativeWritten = IONew(void *, capacity);
-		if (!made || !writes || !guards || !surfaces || !leases || !written ||
-		    !nativeWritten) {
-			IODelete(made, switch_gpu_backing_use, capacity);
-			IODelete(writes, switch_gpu_backing_write_range, capacity);
-			IODelete(guards, switch_gpu_backing_guard, capacity);
-			IODelete(surfaces, SwitchGpuSurfaceRefresh, capacity);
-			IODelete(leases, switch_gpu_cpu_lease *, capacity);
-			IODelete(written, tgm_coh *, capacity);
-			IODelete(nativeWritten, void *, capacity);
+		JobScratch grown = {};
+		grown.uses = IONew(switch_gpu_backing_use, capacity);
+		grown.writes = IONew(switch_gpu_backing_write_range, capacity);
+		grown.guards = IONew(switch_gpu_backing_guard, capacity);
+		grown.surfaces = IONew(SwitchGpuSurfaceRefresh, capacity);
+		grown.leases = IONew(switch_gpu_cpu_lease *, capacity);
+		grown.written = IONew(tgm_coh *, capacity);
+		grown.nativeWritten = IONew(void *, capacity);
+		grown.capacity = capacity;
+		if (!grown.uses || !grown.writes || !grown.guards || !grown.surfaces ||
+		    !grown.leases || !grown.written || !grown.nativeWritten) {
+			freeJobArrays(grown);
 			return false;
 		}
-		IODelete(job.uses, switch_gpu_backing_use, job.capacity);
-		IODelete(job.writes, switch_gpu_backing_write_range, job.capacity);
-		IODelete(job.guards, switch_gpu_backing_guard, job.capacity);
-		IODelete(job.surfaces, SwitchGpuSurfaceRefresh, job.capacity);
-		IODelete(job.leases, switch_gpu_cpu_lease *, job.capacity);
-		IODelete(job.written, tgm_coh *, job.capacity);
-		IODelete(job.nativeWritten, void *, job.capacity);
-		job.surfaces = surfaces;
-		job.leases = leases;
-		job.written = written;
-		job.nativeWritten = nativeWritten;
-		job.uses = made;
-		job.writes = writes;
-		job.guards = guards;
+		freeJobArrays(job);
+		job.surfaces = grown.surfaces;
+		job.leases = grown.leases;
+		job.written = grown.written;
+		job.nativeWritten = grown.nativeWritten;
+		job.uses = grown.uses;
+		job.writes = grown.writes;
+		job.guards = grown.guards;
 		job.capacity = capacity;
 	}
 	return true;
@@ -158,13 +210,7 @@ void AGXDeviceUserClient::freeJob(JobScratch &job)
 		job.events->clear();
 		IODelete(job.events, SwitchGpuEventJob, 1);
 	}
-	IODelete(job.uses, switch_gpu_backing_use, job.capacity);
-	IODelete(job.writes, switch_gpu_backing_write_range, job.capacity);
-	IODelete(job.guards, switch_gpu_backing_guard, job.capacity);
-	IODelete(job.surfaces, SwitchGpuSurfaceRefresh, job.capacity);
-	IODelete(job.leases, switch_gpu_cpu_lease *, job.capacity);
-	IODelete(job.written, tgm_coh *, job.capacity);
-	IODelete(job.nativeWritten, void *, job.capacity);
+	freeJobArrays(job);
 	job.useCache.release();
 	job = {};
 }

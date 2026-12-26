@@ -315,6 +315,8 @@ extern boolean_t vnode_pager_isSSD(
 	struct vnode *);
 extern uint32_t vnode_pager_decmpfs_chunk(
 	struct vnode *);
+extern boolean_t vnode_pager_is_rdonly(
+	struct vnode *);
 extern boolean_t vnode_pager_virtualdev(
 	struct vnode *);
 /* osfmk/kern/switch_kprof.c: a wait (or count) for the current process, kprof waits line. kind: 0 page-in, 1 read
@@ -411,6 +413,8 @@ extern kern_return_t vnode_pager_get_isSSD(
 	memory_object_t,
 	boolean_t *);
 extern uint32_t vnode_pager_get_decmpfs_chunk(
+	memory_object_t);
+extern boolean_t vnode_pager_get_is_rdonly(
 	memory_object_t);
 #if FBDP_DEBUG_OBJECT_NO_PAGER
 extern kern_return_t vnode_pager_get_forced_unmount(

@@ -16,7 +16,8 @@ local upstream = { grpc: { client: { address: host.upstreamStorageAddress } } };
   contentAddressableStorageServer: {
     contentAddressableStorage: {
       chunkStorage: upstream,
-      chunkMappingStorage: { chunkMappingValidating: { backend: upstream } },
+      // Upstream storage.jsonnet already validates chunk mappings once against its local stores.
+      chunkMappingStorage: upstream,
       cdcParameterCache: { cacheSize: 1000, cacheDuration: '60s', cacheReplacementPolicy: 'LEAST_RECENTLY_USED' },
     },
     getAuthorizer: allow,

@@ -1,12 +1,12 @@
 // TegraGM20BTexTrap.h: which GR traps are TEX exceptions alone, the TEX ESR's line and which repeats are logged; and that nouveau's
 // interrupt handler takes those as nvgpu does (reported, the ESR written back, no TRAP error and so no kill), every other
 // trap as before.
+#include "bazel/testing/source_text.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
 #include <string>
 
 #include "drivers/TegraGM20B/TegraGM20BTexTrap.h"
@@ -109,25 +109,13 @@ TEST(Gm20bTexTrap, AlternatingChannelsKeepTheirOwnCounts)
 	EXPECT_EQ(count, 1u);
 }
 
-std::string Text(const char *path)
-{
-	std::ifstream file(path, std::ios::binary);
-	std::stringstream text;
-	text << file.rdbuf();
-	return text.str();
-}
-
-std::string Body(const std::string &source, const std::string &head)
-{
-	const size_t at = source.find(head);
-	if (at == std::string::npos)
-		return "";
-	return source.substr(at, source.find("\n}\n", at) - at);
-}
+using switch_ios::test::Body;
+using switch_ios::test::Count;
+using switch_ios::test::SourceText;
 
 TEST(Gm20bTexTrap, NouveauReportsTexAloneWithoutATrapError)
 {
-	const std::string gr = Text(GF100_C);
+	const std::string gr = SourceText("../nouveau/nvkm/engine/gr/gf100.c");
 	const std::string intr = Body(gr, "gf100_gr_intr(struct nvkm_inth *inth)\n{");
 	const size_t tex = intr.find("if (!gf100_gr_trap_tex(gr, chid, name)) {");
 	const size_t trap = intr.find("nvkm_error(subdev, \"TRAP ch %d");
@@ -149,14 +137,17 @@ TEST(Gm20bTexTrap, NouveauReportsTexAloneWithoutATrapError)
 			       "false;"),
 		  handler.find("nvkm_wr32("))
 		<< "nothing is written for a trap that is not TEX alone";
-	EXPECT_NE(Text(GK20A_C).find("nvkm_wr32(device, 0x419d0c, 0x3);"), std::string::npos);
+	EXPECT_NE(SourceText("../nouveau/nvkm/engine/gr/gk20a.c")
+			  .find("nvkm_wr32(device, 0x419d0c, 0x3);"),
+		  std::string::npos);
 }
 
 // T-v2 kill_one and iterated_blend: each channel error gf100_gr_intr reports is handed to the kext before its
 // acknowledgement lets GR finish the faulting job, so the kill record names that job, not the ones after it.
 TEST(Gm20bGrFault, EveryChannelErrorIsChargedBeforeGrGoesOn)
 {
-	const std::string intr = Body(Text(GF100_C), "gf100_gr_intr(struct nvkm_inth *inth)\n{");
+	const std::string intr = Body(SourceText("../nouveau/nvkm/engine/gr/gf100.c"),
+				      "gf100_gr_intr(struct nvkm_inth *inth)\n{");
 	const char *handoff = "switch_gpu_gr_fault_stop(chan, chid);";
 	for (const char *ack : {"nvkm_wr32(device, 0x400100, 0x00000010);",
 				"nvkm_wr32(device, 0x400100, 0x00000020);",
@@ -174,20 +165,21 @@ TEST(Gm20bGrFault, EveryChannelErrorIsChargedBeforeGrGoesOn)
 	const size_t tex = intr.find("if (!gf100_gr_trap_tex(gr, chid, name)) {");
 	EXPECT_LT(tex, intr.rfind(handoff)) << "a TEX-only trap is no error";
 	EXPECT_LT(intr.rfind(handoff), intr.find("nvkm_wr32(device, 0x400500, 0x00010001);"));
-	const std::string fault = Body(Text(GPU_FAULT_C), "void tgm_gr_fault(int chid)\n{");
+	const std::string fault =
+		Body(SourceText("../gpu_fault.c"), "void tgm_gr_fault(int chid)\n{");
 	EXPECT_NE(fault.find("chan->fault_seqno = tgm_chan_completed(chan) + 1;"),
 		  std::string::npos);
 	EXPECT_NE(fault.find("tgm_fence_kill_record(chan->fence_cpu, chan->fault_seqno"),
 		  std::string::npos)
 		<< "recorded before the job's fence can pass it";
 	const std::string killed =
-		Body(Text(GPU_HANG_C), "int tgm_chan_killed(struct nvif_event *event");
+		Body(SourceText("../gpu_hang.c"), "int tgm_chan_killed(struct nvif_event *event");
 	EXPECT_NE(killed.find("first = tgm_kill_first(chan->faulted, chan->fault_seqno"),
 		  std::string::npos);
 	EXPECT_NE(killed.find("tgm_fence_kill_record(chan->fence_cpu, first, chan->submitted"),
 		  std::string::npos);
-	const std::string free =
-		Body(Text(GPU_CHAN_C), "static void chan_free(struct tgm_chan *chan)\n{");
+	const std::string free = Body(SourceText("../gpu_chan.c"),
+				      "static void chan_free(struct tgm_chan *chan)\n{");
 	EXPECT_LT(free.find("tgm_fault_unpublish(chan);"),
 		  free.find("nvif_object_dtor(&chan->user);"))
 		<< "out of the table before nvkm drops the channel";
@@ -200,23 +192,18 @@ TEST(Gm20bGrFault, EveryChannelErrorIsChargedBeforeGrGoesOn)
 TEST(Gm20bGrFault, FifoAccessIsBackOnAtTheInterruptsEndAndAfterEveryInit)
 {
 	const char *on = "nvkm_wr32(device, 0x400500, 0x00010001);";
-	const auto uses = [](const std::string &body) {
-		size_t n = 0;
-		for (size_t at = body.find("0x400500"); at != std::string::npos;
-		     at = body.find("0x400500", at + 1))
-			n++;
-		return n;
-	};
-	const std::string intr = Body(Text(GF100_C), "gf100_gr_intr(struct nvkm_inth *inth)\n{");
+	const std::string intr = Body(SourceText("../nouveau/nvkm/engine/gr/gf100.c"),
+				      "gf100_gr_intr(struct nvkm_inth *inth)\n{");
 	const size_t end = intr.find("return IRQ_HANDLED;");
 	ASSERT_NE(end, std::string::npos);
 	EXPECT_LT(intr.rfind("switch_gpu_gr_fault_stop(chan, chid);"), intr.find(on));
 	EXPECT_LT(intr.find(on), end);
-	EXPECT_EQ(uses(intr), 1u) << "no other write of GR's FIFO access";
-	const std::string init = Body(Text(GK20A_C), "gk20a_gr_init(struct gf100_gr *gr)\n{");
+	EXPECT_EQ(Count(intr, "0x400500"), 1u) << "no other write of GR's FIFO access";
+	const std::string init = Body(SourceText("../nouveau/nvkm/engine/gr/gk20a.c"),
+				      "gk20a_gr_init(struct gf100_gr *gr)\n{");
 	ASSERT_NE(init.find(on), std::string::npos)
 		<< "on unconditionally, a reset during recovery too";
-	EXPECT_EQ(uses(init), 1u);
+	EXPECT_EQ(Count(init, "0x400500"), 1u);
 	EXPECT_LT(init.find(on), init.find("return gf100_gr_init_ctxctl(gr);"));
 }
 
@@ -225,7 +212,8 @@ TEST(Gm20bGrFault, FifoAccessIsBackOnAtTheInterruptsEndAndAfterEveryInit)
 // PBDMA is on by the time recovery runs.
 TEST(Gm20bGrFault, TheStoppedChannelIsTheOneOnFecsCurrentContext)
 {
-	const std::string intr = Body(Text(GF100_C), "gf100_gr_intr(struct nvkm_inth *inth)\n{");
+	const std::string intr = Body(SourceText("../nouveau/nvkm/engine/gr/gf100.c"),
+				      "gf100_gr_intr(struct nvkm_inth *inth)\n{");
 	const size_t ctx = intr.find("u64 inst = nvkm_rd32(device, 0x409b00) & 0x0fffffff;");
 	const size_t lookup =
 		intr.find("chan = nvkm_chan_get_inst(&gr->base.engine, (u64)inst << 12, &flags);");
@@ -240,18 +228,19 @@ TEST(Gm20bGrFault, TheStoppedChannelIsTheOneOnFecsCurrentContext)
 // T-v2 19:26:17-20: the PBDMA kept killed channel 20's method across GR's reset and GR loaded that context for 3 s
 TEST(Gm20bGrFault, AKilledChannelsMethodIsDroppedAtEngReset)
 {
-	const std::string engine = Text(RECOVER_ENGINE_C);
+	const std::string engine = SourceText("../recover_engine.c");
 	const std::string ack = Body(engine, "static void eng_reset_ack(");
 	const size_t nop =
 		ack.find("nvkm_wr32(device, PBDMA_METHOD0(runq->id), PBDMA_METHOD_NOP);");
 	ASSERT_NE(nop, std::string::npos);
 	EXPECT_LT(ack.find("const bool dead = !chan_alive(runq->fifo, chid);"), nop);
 	EXPECT_LT(nop, ack.find("nvkm_wr32(device, PBDMA_INTR_0(runq->id), TGM_PBDMA_ENG_RESET);"));
-	EXPECT_NE(Body(Text(RECOVER_C),
+	EXPECT_NE(Body(SourceText("../recover.c"),
 		       "static bool runq_intr(struct nvkm_runq *runq, struct nvkm_runl *runl)\n{")
 			  .find("tgm_eng_reset_intr(device, runq);"),
 		  std::string::npos);
-	const std::string hang = Body(Text(GPU_HANG_C), "enum tgm_hang tgm_hang_recover(");
+	const std::string hang =
+		Body(SourceText("../gpu_hang.c"), "enum tgm_hang tgm_hang_recover(");
 	EXPECT_LT(hang.find("if (verdict == TGM_HANG_RESIDUE) {"),
 		  hang.find("if (b < 0 || chans[b]->isolating)"));
 	EXPECT_NE(hang.find("tgm_recover_residue(tgm_gpu.device, suspects[b])"), std::string::npos);
@@ -262,7 +251,7 @@ TEST(Gm20bGrFault, AKilledChannelsMethodIsDroppedAtEngReset)
 // hold, under the interrupt pass's lock, and acknowledged at the release, the PBDMA's live channel preempted first.
 TEST(Gm20bGrFault, EngResetIsAcknowledgedOnlyOnceTheEngineIsBack)
 {
-	const std::string engine = Text(RECOVER_ENGINE_C);
+	const std::string engine = SourceText("../recover_engine.c");
 	const std::string hold =
 		Body(engine, "void tgm_recover_reset_hold(struct nvkm_engine *engine)\n{");
 	EXPECT_LT(hold.find("spin_lock_irqsave(&device->intr.lock, flags);"),
@@ -283,7 +272,7 @@ TEST(Gm20bGrFault, EngResetIsAcknowledgedOnlyOnceTheEngineIsBack)
 		  reset.find("WARN_ON(nvkm_engine_reset(engn->engine));"));
 	EXPECT_LT(reset.find("WARN_ON(nvkm_engine_reset(engn->engine));"),
 		  reset.find("tgm_recover_reset_release(engn->engine);"));
-	EXPECT_EQ(Text(RECOVER_C).find("nvkm_engine_reset("), std::string::npos)
+	EXPECT_EQ(SourceText("../recover.c").find("nvkm_engine_reset("), std::string::npos)
 		<< "every engine reset of recover.c goes through tgm_engine_reset_locked";
 }
 
@@ -300,7 +289,7 @@ TEST(Gm20bGrFault, ALiveChannelLeftOnThePbdmaThroughAResetIsPreemptedNotKilled)
 		EXPECT_NE(b, std::string::npos) << then;
 		EXPECT_LT(a, b) << first << " before " << then;
 	};
-	const std::string engine = Text(RECOVER_ENGINE_C);
+	const std::string engine = SourceText("../recover_engine.c");
 	before(Body(engine, "static void hold_pbdmas("),
 	       "const int owed = tgm_reset_owed(was, preempt, (int)chid);", "rst.owed = owed;");
 	const std::string release =
@@ -310,9 +299,9 @@ TEST(Gm20bGrFault, ALiveChannelLeftOnThePbdmaThroughAResetIsPreemptedNotKilled)
 	       "owed = owed_preempt(device);");
 	before(release, "owed = owed_preempt(device);",
 	       "spin_unlock_irqrestore(&device->intr.lock, flags);");
-	before(Body(Text(RECOVER_C), "static void ctxsw_work(void *arg)\n{"),
+	before(Body(SourceText("../recover.c"), "static void ctxsw_work(void *arg)\n{"),
 	       "ctxsw.nvkm(ctxsw.fifo, stuck);", "tgm_recover_owed(device);");
-	before(Body(Text(GPU_HANG_C), "enum tgm_hang tgm_hang_recover("),
+	before(Body(SourceText("../gpu_hang.c"), "enum tgm_hang tgm_hang_recover("),
 	       "if (tgm_owed_recover_locked(late, who, seqno, waited_ns))",
 	       "resident = tgm_recover_suspects(");
 }
@@ -321,11 +310,13 @@ TEST(Gm20bGrFault, ALiveChannelLeftOnThePbdmaThroughAResetIsPreemptedNotKilled)
 // and a late wait behind one does the same instead of blaming the PBDMA's channel.
 TEST(Gm20bGrFault, AStuckLoadIsResetNeverKilled)
 {
-	const std::string work = Body(Text(RECOVER_C), "static void ctxsw_work(void *arg)\n{");
+	const std::string work =
+		Body(SourceText("../recover.c"), "static void ctxsw_work(void *arg)\n{");
 	EXPECT_LT(work.find("else if (tgm_engine_load_stuck(status))"),
 		  work.find("verdict = tgm_ctxsw_decide(id);"));
 	EXPECT_NE(work.find("\"stuck loading the context of live\");"), std::string::npos);
-	const std::string hang = Body(Text(GPU_HANG_C), "enum tgm_hang tgm_hang_recover(");
+	const std::string hang =
+		Body(SourceText("../gpu_hang.c"), "enum tgm_hang tgm_hang_recover(");
 	EXPECT_LT(hang.find("} else if (verdict == TGM_HANG_RELOAD) {"),
 		  hang.find("if (b < 0 || chans[b]->isolating)"));
 }
@@ -335,7 +326,7 @@ TEST(Gm20bGrFault, AStuckLoadIsResetNeverKilled)
 // kill nvkm is still doing is waited for.
 TEST(Gm20bGrFault, AClientsStallEndsInItsKillOrAnEngineResetNeverAPanic)
 {
-	const std::string hang = Text(GPU_HANG_C);
+	const std::string hang = SourceText("../gpu_hang.c");
 	const std::string decide = Body(
 		hang,
 		"enum tgm_ctxsw tgm_ctxsw_decide(int chid, const char *engine_name, int gr)\n{");
@@ -355,7 +346,7 @@ TEST(Gm20bGrFault, AClientsStallEndsInItsKillOrAnEngineResetNeverAPanic)
 		  std::string::npos);
 	const std::string contained = Body(hang, "int tgm_errors_contained(const char *errors)\n{");
 	EXPECT_NE(contained.find("if (!found)\n\t\t\tcontinue;"), std::string::npos);
-	const std::string ticks = Text(RECOVER_C);
+	const std::string ticks = SourceText("../recover.c");
 	const size_t redo = ticks.find("case TGM_CTXSW_REDO:");
 	ASSERT_NE(redo, std::string::npos);
 	EXPECT_LT(ticks.find("tgm_engine_reset_locked(", redo), ticks.find("break;", redo))

@@ -37,5 +37,8 @@ kernel_driver(
         "drivers/SwitchUSB",
         "drivers/TegraGPIO",
         "drivers/TegraI2C",
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
 )

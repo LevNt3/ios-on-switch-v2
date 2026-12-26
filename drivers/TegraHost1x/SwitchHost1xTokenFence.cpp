@@ -25,14 +25,21 @@ Join gJoins[kJoins];
 
 IOLock *lock()
 {
-    if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+    IOLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!cur) {
         IOLock *fresh = IOLockAlloc();
+        if (!fresh)
+            return nullptr;
         // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
         IOLock *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&gLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            cur = fresh;
+        } else {
             IOLockFree(fresh);
+            cur = expected;
+        }
     }
-    return gLock;
+    return cur;
 }
 
 // The engine's own record of the job (SwitchHost1xResults): 0 pending, 1 done, or its failure. Its hardware outcome is
@@ -98,8 +105,20 @@ extern "C" int switch_host1x_token_fence(const switch_gpu_backing_token *tokens,
     for (uint32_t i = 0; i < count; ++i) {
         const auto &token = tokens[i];
         join->tokens[i] = token;
+        const int reported = status(token);
+        if (reported < 0) {
+            if (!i) {
+                join->used = false;
+                IOLockUnlock(gLock);
+                return reported;
+            }
+            if (!join->status)
+                join->status = reported;
+            join->pending -= count - i;
+            break;
+        }
         const uint32_t threshold =
-            status(token) == 1 ? tegra_host1x_syncpt_read(token.queue) : static_cast<uint32_t>(token.value);
+            reported == 1 ? tegra_host1x_syncpt_read(token.queue) : static_cast<uint32_t>(token.value);
         switch_host1x_fence_init(&join->fences[i], token.queue, threshold, signaled);
         const int error = switch_host1x_fence_add(&join->fences[i], 0);
         if (!error)
@@ -109,7 +128,8 @@ extern "C" int switch_host1x_token_fence(const switch_gpu_backing_token *tokens,
             IOLockUnlock(gLock);
             return error;
         }
-        join->status = error;
+        if (!join->status)
+            join->status = error;
         join->pending -= count - i;
         break;
     }

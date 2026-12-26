@@ -33,42 +33,8 @@ constexpr uint32_t kMaxChannels = 8;
 using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = -2, kIOReturnNoMemory = -3,
 		   kIOReturnNotOpen = -4;
-constexpr int THREAD_UNINT = 0;
-
-struct IOLock {
-	std::mutex mutex;
-	std::condition_variable changed;
-	std::function<void()> sleeping;
-};
-
-void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.lock();
-}
-
-void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	lock->mutex.unlock();
-}
-
-bool IOLockTryLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-	return lock->mutex.try_lock();
-}
-
-void IOLockSleep(IOLock *lock, void *, int) __attribute__((no_thread_safety_analysis))
-{
-	if (lock->sleeping)
-		lock->sleeping();
-	std::unique_lock<std::mutex> held(lock->mutex, std::adopt_lock);
-	lock->changed.wait(held);
-	held.release();
-}
-
-void IOLockWakeup(IOLock *lock, void *, bool)
-{
-	lock->changed.notify_all();
-}
+#define GM20B_STUB_IOLOCK_HOOK 1
+#include "gm20b_test_stubs.h"
 
 #include "drivers/TegraGM20B/SwitchGpuSubmitGate.h"
 
@@ -290,6 +256,11 @@ int switch_gpu_vm_volatile_kind_ok(uint8_t, int)
 	return 1;
 }
 
+uint64_t switch_gpu_vm_mapped_range(const tgm_mem *, uint64_t, uint64_t, uint64_t range, uint8_t)
+{
+	return range;
+}
+
 int switch_gpu_vm_prepare(void *, uint64_t va, uint64_t range, tgm_mem *mem, uint64_t offset,
 			  uint8_t, switch_gpu_mapping **out)
 {
@@ -332,7 +303,15 @@ bool newWorkBlocked()
 	return bindWord && int32_t(*bindWord - bindTarget) < 0;
 }
 
-unsigned unmapFlushes = 0;
+std::atomic<unsigned> unmapFlushes{0};
+std::function<void()> onLtcFlush;
+
+void tgm_ltc_flush()
+{
+	++unmapFlushes;
+	if (onLtcFlush)
+		onLtcFlush();
+}
 
 int switch_gpu_mapping_needs_ltc_flush(const switch_gpu_mapping *mapping)
 {
@@ -441,7 +420,13 @@ public:
 		switch_gpu_backing_token snapshots[kMaxChannels];
 		uint8_t kind, vol;
 		uint32_t epoch;
+		uint32_t submitWaitMask;
+		uint64_t submitWaitGen;
 		bool unmapped;
+		bool unsealed;
+		bool needsL2Flush;
+		uint64_t mapFrom;
+		uint64_t mapEnd;
 	};
 
 	struct Binding {
@@ -539,6 +524,7 @@ public:
 	IOLock *submitLocks_[kMaxChannels] = {
 		&submitStorage[0], &submitStorage[1], &submitStorage[2], &submitStorage[3],
 		&submitStorage[4], &submitStorage[5], &submitStorage[6], &submitStorage[7]};
+	uint64_t submitActive_[kMaxChannels] = {};
 
 	RetiredBinding *retired_ = nullptr, **retiredTail_ = &retired_, *unmapping_ = nullptr;
 	IOLock unmapStorage;
@@ -556,7 +542,7 @@ public:
 	thread_call_t wakeCall_ = &wakeStorage;
 	uint32_t promisesKept_ = 0;
 	uint32_t retiredCount_ = 0, retireRemaining_ = 0, retirementPending_ = 0,
-		 retirementStopped_ = 0;
+		 submitRetireWaitMask_ = 0, retirementStopped_ = 0;
 	uint64_t retirementEpoch_ = 0, retireScanEpoch_ = 0, pool_bytes_ = 0, control_bytes_ = 0,
 		 smmu_compressible_bytes_ = 0;
 	uint64_t bindGen_ = 1, boGen_ = 1;
@@ -622,7 +608,10 @@ public:
 	static void retirementFence(void *);
 	static void retirementWork(thread_call_param_t, thread_call_param_t);
 	static void chanRetireWork(thread_call_param_t, thread_call_param_t);
-	bool bindingIdle(const RetiredBinding *) const;
+	void snapshotBindingSlotLocked(RetiredBinding *, uint32_t) const;
+	void sealRetiredLocked(uint64_t);
+	bool bindingIdle(RetiredBinding *);
+	void finishRetiredLocked(RetiredBinding *);
 	void retireBatch();
 	void retireChannels();
 	void takeRetiredOverlaps(uint64_t, uint64_t);
@@ -671,8 +660,8 @@ public:
 		bos_ = bo;
 		auto *mapping = new switch_gpu_mapping{id, va, bytes, buffer, 0, false, big};
 		installPtes(mapping);
-		auto *record =
-			new RetiredBinding{nullptr, va, bytes, bo, mapping, {}, 0, 0, 0, false};
+		auto *record = new RetiredBinding{nullptr, va, bytes, bo,    mapping, {},    0, 0,
+						  0,       0,  0,     false, false,   false, 0, 0};
 		const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, va);
 		memmove(&binds_[at + 1], &binds_[at], sizeof(Binding) * (nbinds_ - at));
 		binds_[at] = {va, bytes, bo, 0, record};
@@ -707,3 +696,38 @@ public:
 };
 
 #include "drivers/TegraGM20B/SwitchGpuClientRetirement.h"
+
+class ClientFixtureBase : public testing::Test
+{
+protected:
+	AGXDeviceUserClient client;
+	tgm_chan chan;
+
+	void SetUp() override
+	{
+		bindWord = nullptr;
+		bindTarget = 0;
+		onBindPublished = {};
+		gpuMemory = {};
+		unmapped.clear();
+		onUnmap = {};
+		onChanDel = {};
+		onCallEnter = {};
+		installError = 0;
+		unmapFlushes = 0;
+		onLtcFlush = {};
+		logs.clear();
+		client.chans_[0] = &chan;
+	}
+
+	void TearDown() override
+	{
+		onBindPublished = {};
+		onUnmap = {};
+		onLtcFlush = {};
+		onChanDel = {};
+		onCallEnter = {};
+		client.onRelease = {};
+		client.drainResources();
+	}
+};

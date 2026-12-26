@@ -25,13 +25,21 @@ public:
         return lock_ != nullptr;
     }
 
+    void stop()
+    {
+        if (lock_) {
+            IOLockFree(lock_);
+            lock_ = nullptr;
+        }
+    }
+
     // Under the engine lock, once the job is queued and before its fence is handed out.
     void record(uint32_t fence, const switch_gpu_backing_token *producers, uint32_t count)
     {
         Job job = {fence, 0, {}};
         for (uint32_t i = 0; i < count && job.count < kProducers; ++i)
             if (producers[i].engine == SWITCH_GPU_ENGINE_VIC || producers[i].engine == SWITCH_GPU_ENGINE_NVDEC ||
-                producers[i].engine == SWITCH_GPU_ENGINE_GM20B)
+                producers[i].engine == SWITCH_GPU_ENGINE_GM20B || producers[i].engine == SWITCH_GPU_ENGINE_PROMISE)
                 job.producers[job.count++] = producers[i];
         IOLockLock(lock_);
         jobs_[fence % kJobs] = job;

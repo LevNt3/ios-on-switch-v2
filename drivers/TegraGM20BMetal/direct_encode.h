@@ -232,25 +232,39 @@ inline bool computeQmd(const NvkStage &stage, uint32_t setBytes, uint32_t heapBy
     if (q.cbuf_count > SWITCH_GM20B_QMD_CBUFS)
         return false;
     for (uint32_t c = 0; c < stage.cbufCount; c++) {
-        switch (stage.cbufTypes[c]) {
+        switch (cbufKind(stage.cbufTypes[c])) {
         case 0:
             break;
         case CbufRoot:
+            if (stage.cbufTypes[c] != CbufRoot)
+                return false;
             q.cbuf_size[c] = aligned(kRootTableBytes);
             break;
         case CbufShaderData:
+            if (stage.cbufTypes[c] != CbufShaderData)
+                return false;
             q.cbuf_size[c] = stage.dataBytes ? aligned(stage.dataBytes) : 0;
             break;
         case CbufSet:
-            if (stage.cbufSets[c] != 0)
+            if (stage.cbufTypes[c] == CbufSet) {
+                if (stage.cbufSets[c] != 0)
+                    return false;
+                q.cbuf_size[c] = setBytes ? aligned(setBytes) : 0;
+            } else if (stage.cbufTypes[c] == kCbufHeapSet) {
+                if (stage.cbufSets[c] != 1 || !heapBytes)
+                    return false;
+                q.cbuf_size[c] = aligned(heapBytes);
+            } else {
                 return false;
-            q.cbuf_size[c] = setBytes ? aligned(setBytes) : 0;
+            }
             break;
-        case kCbufHeapSet:
-            if (stage.cbufSets[c] != 1 || !heapBytes)
+        case CbufUbo: {
+            const uint32_t offset = cbufUboOffset(stage.cbufTypes, nullptr, c);
+            if (stage.cbufSets[c] != 0 || offset + 16 > setBytes)
                 return false;
-            q.cbuf_size[c] = aligned(heapBytes);
+            q.cbuf_size[c] = setlayout::kCbufAlignment;
             break;
+        }
         default:
             return false;
         }

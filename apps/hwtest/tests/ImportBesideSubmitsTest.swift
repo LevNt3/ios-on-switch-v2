@@ -81,19 +81,18 @@ struct ImportBesideSubmitsTest: GPUPathTest {
     }
 
     static var sampled: MTLTextureDescriptor {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            width,
+            height,
+            usage: [.shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
         return descriptor
     }
 
     static func surface() -> IOSurface? {
-        IOSurface(properties: [
-            .width: width, .height: height, .bytesPerElement: 4, .bytesPerRow: rowBytes, .allocSize: rowBytes * height,
-            .pixelFormat: 0x4247_5241,
-        ])
+        try? GPU.makeBGRA8Surface(width: width, height: height, rowBytes: rowBytes)
     }
 
     static func nowMs() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 }

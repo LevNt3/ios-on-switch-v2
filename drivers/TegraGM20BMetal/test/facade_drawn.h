@@ -6,7 +6,9 @@
 #include "facade_harness.h"
 
 #import <IOSurface/IOSurface.h>
+#include <array>
 #include <atomic>
+#include <memory>
 #include <string>
 
 // A drawable that counts its presents of every kind
@@ -63,11 +65,6 @@ using namespace harness;
 
 constexpr MTLPixelFormat kPacked = MTLPixelFormatBGRA8Unorm;
 constexpr float kTriangle[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
-
-inline std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
 
 struct Opened {
     id<MTLDevice> device;
@@ -141,7 +138,11 @@ inline void drawInto(id<MTLCommandBuffer> cb, id<MTLTexture> t, id<MTLRenderPipe
 inline size_t jobsOfDrawn(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRenderPipelineState> state,
                           CountingDrawable *drawable)
 {
-    const size_t before = kernel_model::model.jobs.size();
+    const auto jobCount = [] {
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        return kernel_model::model.jobs.size();
+    };
+    const size_t before = jobCount();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     drawInto(cb, t, state);
     if (drawable)
@@ -149,7 +150,69 @@ inline size_t jobsOfDrawn(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRen
     [cb commit];
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);
-    return kernel_model::model.jobs.size() - before;
+    return jobCount() - before;
 }
+
+inline size_t warmChannel(id<MTLCommandQueue> queue, id<MTLTexture> t, id<MTLRenderPipelineState> state)
+{
+    const size_t jobs = jobsOfDrawn(queue, t, state, nil);
+    std::lock_guard<std::mutex> l(kernel_model::callLock);
+    kernel_model::model.promiseCalls.clear();
+    return jobs;
+}
+
+// Pauses the first `n` accepted SubmitJob calls after kernel_model::callLock is released so concurrent recording or
+// promise calls cannot deadlock behind a held SubmitJob, and stale-set retries are not double-counted.
+struct SubmitPauseGate {
+    struct Slot {
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0);
+        dispatch_semaphore_t release = dispatch_semaphore_create(0);
+        std::atomic<bool> released{false};
+    };
+
+    struct State {
+        size_t count = 0;
+        std::array<Slot, 2> slots;
+        std::atomic<size_t> next{0};
+    };
+
+    std::shared_ptr<State> state;
+
+    explicit SubmitPauseGate(size_t n) : state(std::make_shared<State>())
+    {
+        state->count = n;
+        std::shared_ptr<State> s = state;
+        std::lock_guard<std::mutex> l(kernel_model::callLock);
+        kernel_model::model.afterSubmitJob = [s] {
+            const size_t i = s->next.fetch_add(1, std::memory_order_acq_rel);
+            if (i < s->count) {
+                dispatch_semaphore_signal(s->slots[i].entered);
+                dispatch_semaphore_wait(s->slots[i].release, DISPATCH_TIME_FOREVER);
+            }
+        };
+    }
+
+    ~SubmitPauseGate()
+    {
+        {
+            std::lock_guard<std::mutex> l(kernel_model::callLock);
+            kernel_model::model.afterSubmitJob = nullptr;
+        }
+        for (size_t i = 0; i < state->count; ++i)
+            release(i);
+    }
+
+    bool waitEntered(size_t index, int seconds = 10)
+    {
+        return dispatch_semaphore_wait(state->slots[index].entered,
+                                       dispatch_time(DISPATCH_TIME_NOW, int64_t(seconds) * int64_t(NSEC_PER_SEC))) == 0;
+    }
+
+    void release(size_t index)
+    {
+        if (!state->slots[index].released.exchange(true, std::memory_order_acq_rel))
+            dispatch_semaphore_signal(state->slots[index].release);
+    }
+};
 
 }  // namespace drawn

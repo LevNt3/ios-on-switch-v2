@@ -121,6 +121,13 @@ vnode_pager_decmpfs_chunk(vnode_t vp)
 	return (os_atomic_load(&uip->ui_flags, relaxed) & UI_SWITCH_CHUNKED) ? 64 * 1024 : 0;
 }
 
+boolean_t
+vnode_pager_is_rdonly(vnode_t vp)
+{
+	return vp != NULLVP && vp->v_mount != NULL &&
+	       (vp->v_mount->mnt_flag & MNT_RDONLY) != 0;
+}
+
 #if FBDP_DEBUG_OBJECT_NO_PAGER
 bool
 vnode_pager_forced_unmount(vnode_t vp)
@@ -139,6 +146,8 @@ vnode_pager_forced_unmount(vnode_t vp)
 /* DKIOCSETTIER calls the device took and refused (kernel/switch/vm/prefetch.c's debug line) */
 uint64_t switch_reprio_delivered, switch_reprio_failed;
 #endif
+
+extern int switch_cryptex_reprioritize(dev_t dev, uint64_t offset_bytes, uint64_t length_bytes, uint8_t tier) __attribute__((weak));
 
 void
 vnode_pager_issue_reprioritize_io(struct vnode *devvp, uint64_t blkno, uint32_t len, int priority)
@@ -162,6 +171,18 @@ vnode_pager_issue_reprioritize_io(struct vnode *devvp, uint64_t blkno, uint32_t 
 	set_tier.extents = &extent;
 	set_tier.extentsCount = 1;
 	set_tier.tier = (uint8_t)priority;
+
+	if (switch_cryptex_reprioritize != NULL) {
+		int direct_err = switch_cryptex_reprioritize(vnode_specrdev(devvp), extent.offset, extent.length,
+		    (uint8_t)priority);
+		if (direct_err >= 0) {
+			error = direct_err;
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+			os_atomic_inc(error ? &switch_reprio_failed : &switch_reprio_delivered, relaxed);
+#endif
+			return;
+		}
+	}
 
 	error = VNOP_IOCTL(devvp, DKIOCSETTIER, (caddr_t)&set_tier, 0, vfs_context_kernel());
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO

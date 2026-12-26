@@ -131,6 +131,41 @@ bool Device::createYcbcrTexture(uint64_t surfaceId, void *base, uint64_t allocBy
     return true;
 }
 
+bool Device::createVicYcbcrTexture(uint64_t dstSurfaceId, void *dstBase, uint64_t dstAllocBytes, const void *dstSurface,
+                                   uint32_t dstPitch, const YcbcrPlan &plan, uint32_t width, uint32_t height,
+                                   Texture &t)
+{
+    if (!createSurfaceTexture(dstSurfaceId, dstBase, dstAllocBytes, dstSurface, 0, width, height, dstPitch, 70, t,
+                              false))
+        return false;
+    memcpy(t.shape, plan.shape, sizeof t.shape);
+    t.ycbcr = plan.output;
+    t.addressMap = plan.addressMap;
+    ycbcrImageHeader(t, plan.output, plan.shape[2]);
+    return true;
+}
+
+bool Device::replaceYcbcrImageWithGpu(uint64_t surfaceId, void *base, uint64_t allocBytes, const void *surface,
+                                      const YcbcrPlan &plan, uint32_t width, uint32_t height, Texture &t)
+{
+    Texture gpu;
+    if (!createYcbcrTexture(surfaceId, base, allocBytes, surface, plan, width, height, gpu))
+        return false;
+    const uint32_t keepTic = t.tic;
+    if (keepTic) {
+        std::lock_guard<gm20b::Mutex> l(lock_);
+        memcpy(tic_.cpu + 32 * keepTic, tic_.cpu + 32 * gpu.tic, 32);
+        freeTic(gpu.tic);
+        gpu.tic = keepTic;
+        noteTicWrite();
+    }
+    Texture old = t;
+    old.tic = 0;
+    destroyTexture(old);
+    t = gpu;
+    return true;
+}
+
 void Device::ycbcrImageHeader(Texture &t, uint8_t output, uint32_t packedCodes)
 {
     std::lock_guard<gm20b::Mutex> l(lock_);

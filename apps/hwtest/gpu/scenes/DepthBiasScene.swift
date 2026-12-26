@@ -29,15 +29,12 @@ struct DepthBiasScene: GPUScene {
             let color = try gpu.texture(.rgba8Unorm, Self.size, Self.size)
             let depth = try gpu.texture(.depth32Float, Self.size, Self.size, usage: [.renderTarget, .shaderRead])
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = color
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .dontCare
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = 1
-                pass.depthAttachment.storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    color,
+                    store: .dontCare,
+                    depth: depth,
+                    clearDepth: 1
+                ))!
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setDepthStencilState(state)
                 encoder.setDepthBias(bias, slopeScale: slope, clamp: clamp)

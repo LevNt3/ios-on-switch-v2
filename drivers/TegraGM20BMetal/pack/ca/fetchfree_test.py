@@ -40,6 +40,8 @@ class Forms27(unittest.TestCase):
 
     def test_a_clear_takes_the_rop_blend(self):
         self.assertEqual(self.form('PBGRAXmw_BclrA3Xhf'), (2, ''))
+        self.assertEqual(self.form('Pb3a8Xmw_BclrA3Xhfx'), (2, ''))
+        self.assertEqual(self.form('Pw30rXmw_BclrA3Xhfx'), (2, ''))
 
     def test_what_has_no_form(self):
         self.assertEqual(self.form('PBGRAXm_BbcmA2Xhf')[0], 0)  # reads a second attachment
@@ -63,8 +65,25 @@ class Forms27(unittest.TestCase):
     def test_an_unbounded_rgba16float_state_takes_its_program_where_one_is_written(self):
         self.assertEqual(self.form('PRGhAXm_TdgdBsbtA2Xhfu_Isrc'), (3, 'sbt.u'))
         self.assertEqual(self.form('PRGhAXm_TdgdBdivA2Xhfu_Isrc'), (3, 'div.u'), 'no saturate on a float target')
-        self.assertEqual(self.form('PRGhAXm_TdgdBmpyA2Xhfu_Isrc'), (0, 'no iterated program for mpy'))
+        self.assertEqual(self.form('PRGhAXm_TdgdBmpyA2Xhfu_Isrc'), (3, 'mpy'))
+        self.assertEqual(self.form('PRGhAXm_TdgdBpldA2Xhfu_Isrc'), (3, 'pld.f16'))
+        self.assertEqual(self.form('PRGhAXm_TdgdBadcA2Xhfu_Isrc'), (3, 'adc.f16'))
+        self.assertEqual(self.form('PRGhAXm_TdgdBvcmA2Xhfu_Isrc'), (3, 'vcm'))
+        self.assertEqual(self.form('PRGhAXm_TdgdBvdsA2Xhfu_Isrc'), (0, 'no iterated program for vds'))
         self.assertEqual(self.form('PRGhAXm_TdgdBaddA2Xhfu_Isrc'), (2, ''), 'the ROP clamps no float source')
+
+    def test_ios27_edr_vcm_extended_xr_and_adc_forms(self):
+        self.assertEqual(self.form('PBGRAXm_TimgBvcmA2Xhfe_Isrc'), (3, 'vcm'))
+        self.assertEqual(self.form('PBGRAXm_TimgBdsoA2Xhfe_Isrc'), (0, 'HDR scale or EDR factor'))
+        self.assertEqual(self.form('Pb3a8Xmw_BvcmA3Xhfcx'), (3, 'vcm'))
+        self.assertEqual(self.form('Pw30rXmw_BvcmA3Xhfcx'), (3, 'vcm'))
+        self.assertEqual(self.form('Pb3a8Xmw_TcimBdsoA3Xhfcx_Ialp'), (3, 'dso'))
+        self.assertEqual(self.form('Pw40aXmw_TcimBadcA3Xhfcx_Isup'), (3, 'adc.f16'))
+        self.assertEqual(self.form('PBGRAXm_TcimBadcA2Xhf_Isup'), (2, ''))
+        line = caspec.state_line(self.t, 'PBGRAXm_TcimBadcA2Xhf_Isup')
+        tag, why = fetchfree.tag(self.t, 'PBGRAXm_TcimBadcA2Xhf_Isup', line)
+        self.assertEqual(why, '')
+        self.assertIn(',c0=80:15:1:1:1:0:1:1:0', tag)
 
     def test_an_unbounded_form_takes_its_program_except_with_the_functions_beyond_the_bound(self):
         self.assertEqual(self.form('PBGRAXm_TimgBlltA2Xhfu_Isrc'), (3, 'llt.u'))

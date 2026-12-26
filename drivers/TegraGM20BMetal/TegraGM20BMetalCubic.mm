@@ -46,6 +46,37 @@ static void cubicBinds(__unsafe_unretained SwitchMetalRenderEncoder *encoder, co
     });
 }
 
+static void rawSrgbBinds(__unsafe_unretained SwitchMetalRenderEncoder *encoder, const gm20b::Pipeline &pl,
+                         gm20b::CubicBinds &b)
+{
+    SwitchMetalRenderSlots &slots = encoder->_cb->_renderSlots;
+    bool added = false;
+    for (uint32_t i = 0; i < pl.entries.size(); i++) {
+        const gm20b::PackEntry &e = pl.entries[i];
+        if ((e.kind != gm20b::EntryTexture && e.kind != gm20b::EntryTexture3d) || (e.stage != 1 && e.stage != 2) ||
+            e.slot >= gm20b::kStageTextures)
+            continue;
+        if (e.stage == 2 && gm20b::writtenSlot(pl.writtenSlots, e.slot))
+            continue;
+        if (!gm20b::hasSlot(encoder->_rawSrgbTextures[e.stage - 1], e.slot))
+            continue;
+        __unsafe_unretained SwitchMetalTexture *t = slots.tex[e.stage - 1][e.slot];
+        if (!t || !gm20b::rawSrgbVariantFormat(t->_raw.format))
+            continue;
+        if (std::none_of(b.textures.begin(), b.textures.end(), [&](const auto &c) {
+                return c.slot == e.slot && c.stage == e.stage;
+            })) {
+            b.textures.push_back({e.slot, t->_raw.format, e.stage});
+            added = true;
+        }
+    }
+    if (added) {
+        std::sort(b.textures.begin(), b.textures.end(), [](const auto &x, const auto &y) {
+            return x.stage != y.stage ? x.stage > y.stage : x.slot < y.slot;
+        });
+    }
+}
+
 void packedVariants(SwitchMetalPipeline *p, const gm20b::PackRun &run)
 {
     // p is unshared until gm20bPipelineShell returns it; a variant is placed when a draw first selects its name.
@@ -78,54 +109,6 @@ static gm20b::Variant<gm20b::Pipeline> *renderVariant(SwitchMetalPipeline *p, co
     return variant.get();
 }
 
-static void awaitSettled(const std::vector<gm20b::Variant<gm20b::Pipeline> *> &variants)
-{
-    if (variants.empty())
-        return;
-
-    struct State {
-        gm20b::ChangeWord changed;
-        std::atomic<uint32_t> waitGen{1};
-    };
-
-    auto shared = std::make_shared<State>();
-    for (gm20b::Variant<gm20b::Pipeline> *variant : variants) {
-        if (variant->observe([shared] {
-                shared->changed.changed();
-            }) == gm20b::Variant<gm20b::Pipeline>::State::Pending) {
-            variant->observeWait([shared] {
-                shared->waitGen.fetch_add(1, std::memory_order_acq_rel);
-                shared->changed.changed();
-            });
-        }
-    }
-    const auto allSettled = [&] {
-        for (gm20b::Variant<gm20b::Pipeline> *variant : variants)
-            if (variant->state() == gm20b::Variant<gm20b::Pipeline>::State::Pending)
-                return false;
-        return true;
-    };
-    uint32_t triedGen = 0;
-    while (!allSettled()) {
-        const uint32_t gen = shared->waitGen.load(std::memory_order_acquire);
-        if (gen != triedGen) {
-            bool retry = false;
-            for (gm20b::Variant<gm20b::Pipeline> *variant : variants) {
-                if (variant->state() == gm20b::Variant<gm20b::Pipeline>::State::Pending && variant->waitPending()) {
-                    retry = true;
-                    break;
-                }
-            }
-            if (!retry)
-                triedGen = gen;
-            continue;
-        }
-        shared->changed.waitOnce([&] {
-            return allSettled() || shared->waitGen.load(std::memory_order_acquire) != triedGen;
-        });
-    }
-}
-
 // The test classes drawnTests (shader_test_push.h) can give a draw of `pl` in a pass of the creation's depth and
 // stencil formats, whatever its depth/stencil state
 static std::vector<uint8_t> testClasses(const gm20b::Pipeline &pl, uint32_t depth, uint32_t stencil)
@@ -146,20 +129,16 @@ static std::vector<uint8_t> testClasses(const gm20b::Pipeline &pl, uint32_t dept
     return {};
 }
 
-// Every test class a draw can take: a packed state's are the pack's (directpack.mm makeState, which leaves out a
-// shader-side stencil's). Asked together and waited for as the state's own record was, so no draw of them waits on a
-// compile at its queue's head.
+// Kick off pre-warming of depth/stencil variants asynchronously; draws wait only if a variant is still pending.
 void gm20bMadeVariants(SwitchMetalPipeline *p, MTLRenderPipelineDescriptor *d)
 {
     const std::vector<uint8_t> classes =
         testClasses(*p->_raw, uint32_t(d.depthAttachmentPixelFormat), uint32_t(d.stencilAttachmentPixelFormat));
-    std::vector<gm20b::Variant<gm20b::Pipeline> *> made;
     gm20b::RenderVariant forms;
     for (const uint8_t tests : classes) {
         forms.fragmentTests = tests;
-        made.push_back(renderVariant(p, forms));
+        (void)renderVariant(p, forms);
     }
-    awaitSettled(made);
 }
 
 // The textures a draw of `pl` writes in other formats than its record's programs store (written_textures.h)
@@ -236,15 +215,21 @@ static gm20b::Variant<gm20b::Pipeline> *preparedVariant(__unsafe_unretained Swit
     gm20b::RenderVariant &forms = slots.forms;
     gm20b::Pipeline *base = !_cb->_encFailed && _pipe ? _pipe->_raw : nullptr;
     _formVariant = _sampledVariant = nullptr;
-    _sampledSlots = {};
+    if (_hasTextureMasks)
+        _sampledSlots = {};
     if (!base || !(_cubicMask[0] | _cubicMask[1])) {
         forms.cubic.samplers.clear();
         forms.cubic.textures.clear();
-        _cubicTextures[0] = {};
-        _cubicTextures[1] = {};
+        if (_hasTextureMasks) {
+            _cubicTextures[0] = {};
+            _cubicTextures[1] = {};
+        }
     } else {
+        _hasTextureMasks = true;
         cubicBinds(self, *base, forms.cubic);
     }
+    if (base && (gm20b::anySlot(_rawSrgbTextures[0]) || gm20b::anySlot(_rawSrgbTextures[1])))
+        rawSrgbBinds(self, *base, forms.cubic);
     forms.written.clear();
     forms.fragmentTests = 0;
     forms.xrSlots = 0;
@@ -269,14 +254,19 @@ static gm20b::Variant<gm20b::Pipeline> *preparedVariant(__unsafe_unretained Swit
         reboundTextures(*base, slots.tex[1], forms.written);
     if (!forms.cubic.empty() || forms.fragmentTests || !forms.written.empty())
         _formVariant = preparedVariant(self, forms);
-    if (pass.xrPlaneBinds)
+    if (pass.xrPlaneBinds) {
         _sampledSlots = xrSampledSlots(*base, slots.tex);
+        if (gm20b::anySlot(_sampledSlots[0]) || gm20b::anySlot(_sampledSlots[1]))
+            _hasTextureMasks = true;
+    }
     forms.xrSlots = gm20b::xrPairSlots(_sampledSlots[1]);
     if (forms.xrSlots)
         _sampledVariant = preparedVariant(self, forms);
     _hasForms = _formVariant != nullptr || _sampledVariant != nullptr || !forms.cubic.empty() ||
                 forms.fragmentTests != 0 || !forms.written.empty() || forms.xrSlots != 0 ||
                 gm20b::anySlot(_sampledSlots[0]) || gm20b::anySlot(_sampledSlots[1]);
+    if (_hasForms)
+        _cb->_directIneligible = true;
 }
 
 - (const gm20b::Pipeline *)drawnRecord

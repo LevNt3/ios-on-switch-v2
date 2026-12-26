@@ -11,6 +11,7 @@
 #include "../SwitchDisplayMemoryState.h"
 #include "../SwitchGpuMcLa.h"
 #include "../SwitchEMCGovernor.h"
+#include "../SwitchEMCMove.h"
 
 uint64_t mach_absolute_time()
 {
@@ -20,6 +21,29 @@ uint64_t mach_absolute_time()
 struct OSObject {};
 
 using IOReturn = int;
+using IOInterruptState = unsigned int;
+
+struct IOSimpleLock {
+    bool held = false;
+    unsigned locks = 0;
+};
+
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    if (!lock || lock->held)
+        throw std::runtime_error("simple lock recursion");
+    lock->held = true;
+    ++lock->locks;
+    return 1u;
+}
+
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState state)
+{
+    if (!lock || !lock->held || state != 1u)
+        throw std::runtime_error("simple lock unlock");
+    lock->held = false;
+}
+
 constexpr int kIOReturnSuccess = 0, kIOReturnError = -1;
 constexpr int OS_LOG_DEFAULT = 0;
 
@@ -86,16 +110,31 @@ public:
     Loop *loop = &object;
     Registers mcRegs;
     switch_display::MemoryState memoryState, memoryCommitted;
-    uint32_t memorySeq = 0;
-    bool memoryQualified = true, memoryDirty = false, fixed = false;
+    switch_display_memory_head memoryPendingHeads[2] = {};
+    IOSimpleLock memoryPendingLockStorage;
+    IOSimpleLock *memoryPendingLock = &memoryPendingLockStorage;
+    uint32_t memorySeq = 0, memoryPendingMask = 0;
+    bool memorySignalQueued = false;
+    bool memoryQualified = true, memoryDirty = false, memoryDirtyPublished = false, fixed = false;
     uint32_t memoryAppliedKhz = 0;
     unsigned carRate = 0;
-    uint32_t khz[3] = {204000, 1331200, 1600000};
-    unsigned count = 3, cur = 0, starts = 0, watermarks = 0;
-    uint64_t residency[3] = {}, since = 0, busyTotal = 0, busyMark = 0;
+    uint32_t khz[5] = {204000, 1331200, 1600000, 1866000, 2133000};
+    unsigned count = 3, cur = 0, curPublished = 0, starts = 0, stops = 0, watermarks = 0, memorySignals = 0;
+    uint64_t residency[5] = {}, since = 0, busyTotal = 0, busyMark = 0;
     unsigned moves = 0, refusals = 0;
-    bool governing = false, refusalLogged = false, planRefusalLogged = false, bpmpChangeLogged = false;
+    bool governing = false, refusalLogged = false, planRefusalLogged = false, bpmpChangeLogged = false, asleep = false,
+         thermalBoostAllowed = true;
     uint64_t floorBytes() const;
+
+    unsigned activeCount() const
+    {
+        return switch_emc_active_count(khz, count, thermalBoostAllowed);
+    }
+
+    unsigned topRow() const
+    {
+        return activeCount() - 1;
+    }
 
     void account(uint64_t now)
     {
@@ -105,6 +144,17 @@ public:
 
     unsigned memoryFloor(unsigned) const;
     void publishMemorySnapshot();
+    IOInterruptState lockMemoryPending();
+    void unlockMemoryPending(IOInterruptState);
+    int applyMemoryLocked(const switch_display_memory_head &);
+    void drainPendingMemory(unsigned skipHead = 2);
+
+    void signalMemory()
+    {
+        EXPECT_TRUE(memoryPendingLockStorage.held) << "memorySignal must be kicked while holding memoryPendingLock";
+        ++memorySignals;
+    }
+
     void uncoveredDisplayMemory(uint32_t, const char *);
 
     bool displayMemoryReady() const
@@ -120,10 +170,14 @@ public:
             switch_mc::programGpuMc(mcRegs, dramKhz);
     }
 
+    void noteRate() const
+    {}
+
     static IOReturn memoryAction(OSObject *, void *, void *, void *, void *);
     static IOReturn governAction(OSObject *, void *, void *, void *, void *);
+    static IOReturn pauseAction(OSObject *, void *, void *, void *, void *);
     unsigned reconcileRate(uint32_t, bool = false);
-    bool moveTo(unsigned, switch_emc_reason);
+    SwitchEMCMove moveTo(unsigned, switch_emc_reason);
     void logMove(unsigned, unsigned, unsigned, switch_emc_reason) const;
     bool logBpmpChange(unsigned, unsigned, uint32_t, uint32_t);
     int reserveMemory(const switch_display_memory_head &);
@@ -143,6 +197,11 @@ public:
     void startActmon()
     {
         ++starts;
+    }
+
+    void stopActmon()
+    {
+        ++stops;
     }
 };
 
@@ -375,6 +434,24 @@ TEST_F(MemoryAdapter, ResumeWhoseBpmpRefusesTheTopRateKeepsTheHeadAndTheNextMove
     EXPECT_TRUE(emc.governing);
 }
 
+TEST_F(MemoryAdapter, PausedForSc7SendsNoRateChangeUntilTheResume)
+{
+    ASSERT_EQ(emc.reserveMemory(request()), 0);
+    ASSERT_EQ(SwitchEMC::governAction(&emc, nullptr, nullptr, nullptr, nullptr), 0);
+    requestedRates.clear();
+    EXPECT_EQ(SwitchEMC::pauseAction(&emc, nullptr, nullptr, nullptr, nullptr), 0);
+    EXPECT_FALSE(emc.governing);
+    EXPECT_EQ(emc.stops, 1u);
+    EXPECT_EQ(emc.reserveMemory(request(2000000000)), kSwitchEMCAsleep);
+    EXPECT_FALSE(emc.moveTo(2, SWITCH_EMC_REASON_HINT));
+    EXPECT_TRUE(requestedRates.empty());
+    getRate = emc.khz[emc.cur];
+    EXPECT_EQ(SwitchEMC::governAction(&emc, &emc, nullptr, nullptr, nullptr), 0);
+    EXPECT_TRUE(emc.governing);
+    EXPECT_FALSE(requestedRates.empty());
+    EXPECT_EQ(emc.reserveMemory(request(2000000000)), 0);
+}
+
 TEST_F(MemoryAdapter, FailedResumeReadDoesNotUsePreviousRow)
 {
     getResult = -5;
@@ -487,4 +564,93 @@ TEST_F(MemoryAdapter, T210KeepsTheHeadsTheRestoredRateStillCarries)
     EXPECT_TRUE(emc.memoryState.owned[0]);
     EXPECT_EQ(emc.memoryAppliedKhz, 1331200u);
     EXPECT_TRUE(gErrors.empty());
+}
+
+TEST_F(MemoryAdapter, LoweringDemandTakesNonBlockingAsyncPathAndAppliesOnDrain)
+{
+    ASSERT_EQ(emc.reserveMemory(request(2000000000)), 0);
+    ASSERT_EQ(emc.cur, 1u);
+    emc.governing = true;
+    const unsigned actionsBefore = emc.object.actions;
+    const unsigned signalsBefore = emc.memorySignals;
+    const unsigned watermarksBefore = emc.watermarks;
+
+    ASSERT_EQ(emc.reserveMemory(request(312000000)), 0);
+    EXPECT_EQ(emc.object.actions, actionsBefore) << "floor-lowering retire must not block on loop->runAction";
+    EXPECT_EQ(emc.memorySignals, signalsBefore + 1u);
+
+    emc.drainPendingMemory();
+    EXPECT_TRUE(emc.memoryState.same(request(312000000)));
+    EXPECT_EQ(gDisplayBytes, 312000000u);
+    EXPECT_GT(emc.watermarks, watermarksBefore);
+}
+
+TEST_F(MemoryAdapter, SyncRaiseSupersedesPendingAsyncLower)
+{
+    const auto high = request(2000000000);
+    ASSERT_EQ(emc.reserveMemory(high), 0);
+    const unsigned actionsBefore = emc.object.actions;
+    ASSERT_EQ(emc.reserveMemory(request(312000000)), 0);
+    EXPECT_EQ(emc.object.actions, actionsBefore);
+    EXPECT_NE(emc.memoryPendingMask, 0u);
+
+    ASSERT_EQ(emc.reserveMemory(high), 0);
+    EXPECT_EQ(emc.object.actions, actionsBefore + 1u) << "pending lower forces sync confirmation of the newer request";
+    EXPECT_EQ(emc.memoryPendingMask, 0u);
+    emc.drainPendingMemory();
+    EXPECT_TRUE(emc.memoryState.same(high));
+    EXPECT_EQ(gDisplayBytes, 2000000000u);
+}
+
+TEST_F(MemoryAdapter, ReconcilesLiveBootRateBeforeApplyingFirstDisplayMemoryPlan)
+{
+    emc.cur = 2u;  // stale boot index claiming 1600 MHz while hardware is still at 204 MHz
+    getRate = 204000u;
+    ASSERT_EQ(emc.reserveMemory(request(2000000000)), 0);
+    ASSERT_EQ(requestedRates.size(), 1u);
+    EXPECT_EQ(requestedRates[0], 1331200u);
+    EXPECT_EQ(emc.cur, 1u);
+    EXPECT_EQ(emc.memoryAppliedKhz, 1331200u);
+}
+
+TEST_F(MemoryAdapter, ReconcilesHigherLiveBootRateWithoutUnnecessaryMove)
+{
+    emc.cur = 0u;  // stale boot index claiming 204 MHz while hardware is already at 1600 MHz
+    getRate = 1600000u;
+    ASSERT_EQ(emc.reserveMemory(request(312000000)), 0);
+    EXPECT_TRUE(requestedRates.empty());
+    EXPECT_EQ(emc.cur, 2u);
+    EXPECT_EQ(emc.memoryAppliedKhz, 1600000u);
+}
+
+TEST_F(MemoryAdapter, MultiProducerAsyncLowersSerializeSignalAndNeverLoseWakeup)
+{
+    auto head0High = request(1000000000);
+    auto head1High = request(1000000000);
+    head1High.head = 1;
+    ASSERT_EQ(emc.reserveMemory(head0High), 0);
+    ASSERT_EQ(emc.reserveMemory(head1High), 0);
+    emc.governing = true;
+    const unsigned signalsBefore = emc.memorySignals;
+    const unsigned locksBefore = emc.memoryPendingLockStorage.locks;
+
+    auto head0Low = request(312000000);
+    auto head1Low = request(312000000);
+    head1Low.head = 1;
+    ASSERT_EQ(emc.reserveMemory(head0Low), 0);
+    ASSERT_EQ(emc.reserveMemory(head1Low), 0);
+    EXPECT_EQ(emc.memorySignals, signalsBefore + 1u) << "coalesced producers kick memorySignal once under spinlock";
+    EXPECT_EQ(emc.memoryPendingMask, 0x3u);
+    EXPECT_GT(emc.memoryPendingLockStorage.locks, locksBefore);
+
+    emc.drainPendingMemory();
+    EXPECT_TRUE(emc.memoryState.same(head0Low));
+    EXPECT_TRUE(emc.memoryState.same(head1Low));
+    EXPECT_FALSE(emc.memorySignalQueued);
+
+    auto head0Lower = request(200000000);
+    ASSERT_EQ(emc.reserveMemory(head0Lower), 0);
+    EXPECT_EQ(emc.memorySignals, signalsBefore + 2u) << "post-drain update kicks memorySignal again";
+    emc.drainPendingMemory();
+    EXPECT_TRUE(emc.memoryState.same(head0Lower));
 }

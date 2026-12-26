@@ -33,11 +33,7 @@ struct SurfaceTarget {
         guard let surface = IOSurface(properties: properties) else {
             throw TestFailure("IOSurface \(format.rawValue) \(width)x\(height) row \(stride) not made")
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format.metal, width: width, height: height, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
+        let descriptor = MTLTextureDescriptor.texture2D(format.metal, width, height, usage: usage, storage: .shared)
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0
@@ -87,14 +83,11 @@ extension GPU {
         _ target: MTLTexture, clear: [Float], rect: UploadRect?, color: [Float], pipeline: MTLRenderPipelineState?
     ) throws -> MTLCommandBuffer {
         try commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(
-                red: Double(clear[0]), green: Double(clear[1]), blue: Double(clear[2]), alpha: Double(clear[3])
-            )
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                clear: MTLClearColor(red: Double(clear[0]), green: Double(clear[1]), blue: Double(clear[2]),
+                                     alpha: Double(clear[3]))
+            ))!
             if let rect, let pipeline {
                 encoder.setRenderPipelineState(pipeline)
                 GPU.draw(

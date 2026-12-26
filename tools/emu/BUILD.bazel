@@ -2,62 +2,17 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
+load(":defs.bzl", "regwrite_bin")
 
 package(default_visibility = ["//visibility:public"])
 
 lint_files()
 
 # hekate's last steps on core 0 (hekate.py REGISTERS follow it in memory), a flat image at its IRAM address.
-genrule(
+regwrite_bin(
     name = "regwrite",
-    srcs = [
-        "firmware/regwrite.S",
-        "@xcode//:xcode.env",
-    ],
-    outs = ["regwrite.bin"],
-    cmd = """
-export DEVELOPER_DIR="$$(/usr/bin/sed -n 's/^DEVELOPER_DIR=//p' $(execpath @xcode//:xcode.env))"
-/usr/bin/clang --target=aarch64-none-elf -c $(execpath firmware/regwrite.S) -o $(@D)/regwrite.o
-$(execpath @llvm//:bin/ld.lld) -Ttext=0x40010000 -e _start $(@D)/regwrite.o -o $(@D)/regwrite.elf
-$(execpath @llvm//:bin/llvm-objcopy) -O binary $(@D)/regwrite.elf $@
-""",
-    tags = ["requires-darwin"],
-    tools = [
-        "@llvm//:bin/ld.lld",
-        "@llvm//:bin/llvm-objcopy",
-    ],
-)
-
-py_library(
-    name = "emu_lib",
-    srcs = [
-        "cache.py",
-        "cachecheck.py",
-        "gpucheck.py",
-        "gpulog.py",
-        "hekate.py",
-        "hidcheck.py",
-        "machine.py",
-        "monitor.py",
-        "msgbuf.py",
-        "qemu.py",
-        "qtest.py",
-        "report.py",
-        "sdcard.py",
-        "usbcheck.py",
-        "usbdev.py",
-    ],
-    data = glob(
-        ["patches/*.patch"],
-        allow_empty = True,
-    ) + [
-        ":regwrite",
-        ":mesa_classes",
-    ],
-    deps = [
-        "//kits/SwitchGM20B:methods_lib",
-        "//tools/install:lib",
-    ],
+    src = "firmware/regwrite.S",
+    out = "regwrite.bin",
 )
 
 # What gpulog.py names the GPU's methods with: Mesa's class headers and its method array lengths, GM20B's MME arrays'
@@ -81,31 +36,160 @@ filegroup(
     ],
 )
 
-py_test(
-    name = "gpucheck_test",
-    srcs = ["gpucheck_test.py"],
-    deps = [":emu_lib"],
+py_library(
+    name = "cache_lib",
+    srcs = ["cache.py"],
 )
 
-py_test(
-    name = "gpulog_test",
-    srcs = ["gpulog_test.py"],
-    deps = [":emu_lib"],
+py_library(
+    name = "qemu_lib",
+    srcs = ["qemu.py"],
+    data = glob(
+        ["patches/*.patch"],
+        allow_empty = True,
+    ),
+    deps = [":cache_lib"],
 )
+
+py_library(
+    name = "qtest_lib",
+    srcs = ["qtest.py"],
+)
+
+py_library(
+    name = "monitor_lib",
+    srcs = ["monitor.py"],
+)
+
+py_library(
+    name = "usbdev_lib",
+    srcs = ["usbdev.py"],
+)
+
+py_library(
+    name = "hekate_lib",
+    srcs = ["hekate.py"],
+)
+
+py_library(
+    name = "machine_lib",
+    srcs = ["machine.py"],
+    data = [":regwrite"],
+    deps = [
+        ":hekate_lib",
+        ":usbdev_lib",
+    ],
+)
+
+py_library(
+    name = "sdcard_lib",
+    srcs = ["sdcard.py"],
+    deps = [
+        ":cache_lib",
+        "//tools/install:apfs_lib",
+    ],
+)
+
+py_library(
+    name = "gpulog_lib",
+    srcs = ["gpulog.py"],
+    data = [":mesa_classes"],
+    deps = ["//kits/SwitchGM20B:methods_lib"],
+)
+
+py_library(
+    name = "msgbuf_lib",
+    srcs = ["msgbuf.py"],
+    deps = [":monitor_lib"],
+)
+
+py_library(
+    name = "report_lib",
+    srcs = ["report.py"],
+    deps = [
+        ":gpulog_lib",
+        ":monitor_lib",
+        ":msgbuf_lib",
+    ],
+)
+
+py_library(
+    name = "cachecheck_lib",
+    srcs = ["cachecheck.py"],
+)
+
+py_library(
+    name = "gpucheck_lib",
+    srcs = ["gpucheck.py"],
+    deps = [":gpulog_lib"],
+)
+
+py_library(
+    name = "usbcheck_lib",
+    srcs = ["usbcheck.py"],
+    deps = [":usbdev_lib"],
+)
+
+py_library(
+    name = "hidcheck_lib",
+    srcs = ["hidcheck.py"],
+    deps = [
+        ":monitor_lib",
+        ":usbcheck_lib",
+    ],
+)
+
+_UNIT_TESTS = {
+    "cachecheck": [":cachecheck_lib"],
+    "gpucheck": [":gpucheck_lib"],
+    "gpulog": [":gpulog_lib"],
+    "hidcheck": [
+        ":hidcheck_lib",
+        ":usbcheck_lib",
+    ],
+    "msgbuf": [":msgbuf_lib"],
+    "report": [":report_lib"],
+    "sdcard": [":sdcard_lib"],
+    "usbcheck": [
+        ":usbcheck_lib",
+        ":usbdev_lib",
+    ],
+}
+
+[
+    py_test(
+        name = name + "_test",
+        srcs = [name + "_test.py"],
+        deps = deps,
+    )
+    for name, deps in _UNIT_TESTS.items()
+]
 
 # bazel run //tools/emu:build: the patched tegra_qemu, built once per Mac (README.md).
 py_binary(
     name = "build",
     srcs = ["build.py"],
-    deps = [":emu_lib"],
+    deps = [":qemu_lib"],
 )
 
 # bazel run //tools/emu:check -- --kind=ios17|ios27 [--until launchd|gpu]: boot to a milestone, nonzero on a panic, a
 # timeout or a failed GPU check.
+_CHECK_DEPS = [
+    ":boot_lib",
+    ":cachecheck_lib",
+    ":gpucheck_lib",
+    ":hidcheck_lib",
+    ":monitor_lib",
+    ":msgbuf_lib",
+    ":report_lib",
+    ":usbcheck_lib",
+    ":usbdev_lib",
+]
+
 py_binary(
     name = "check",
     srcs = ["check.py"],
-    deps = [":boot_lib"],
+    deps = _CHECK_DEPS,
 )
 
 py_test(
@@ -114,67 +198,45 @@ py_test(
         "check.py",
         "check_test.py",
     ],
-    deps = [":boot_lib"],
+    deps = _CHECK_DEPS,
 )
 
-# Display controller A and the SMMU of the patched tegra_qemu under qtest, run from the shared emulator build of the
-# current patches (bazel run //tools/emu:build makes it). A Mac that has never built tegra_qemu skips it.
-py_test(
-    name = "dc_test",
-    srcs = ["dc_test.py"],
-    tags = ["requires-darwin"],
-    deps = [":emu_lib"],
-)
+# Display controller A, SMMU, USB-C PD and XUSB bring-up under qtest from the shared emulator build
+# (bazel test --strategy=TestRunner=local //tools/emu:dc_test //tools/emu:usb_test).
+[
+    py_test(
+        name = name + "_test",
+        srcs = [name + "_test.py"],
+        tags = [
+            "local",
+            "manual",
+            "no-cache",
+            "requires-darwin",
+        ],
+        deps = [
+            ":qemu_lib",
+            ":qtest_lib",
+        ],
+    )
+    for name in [
+        "dc",
+        "usb",
+    ]
+]
 
-py_test(
-    name = "cachecheck_test",
-    srcs = ["cachecheck_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "hidcheck_test",
-    srcs = ["hidcheck_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "usbcheck_test",
-    srcs = ["usbcheck_test.py"],
-    deps = [":emu_lib"],
-)
-
-# The USB-C port's PD controller and charger, replaying the device's trace, and the XUSB host's bring-up, under qtest
-# from the shared emulator build of the current patches (or SWITCH_EMU_QEMU_CACHE's, passed with --test_env).
-py_test(
-    name = "usb_test",
-    srcs = ["usb_test.py"],
-    tags = ["requires-darwin"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "msgbuf_test",
-    srcs = ["msgbuf_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "report_test",
-    srcs = ["report_test.py"],
-    deps = [":emu_lib"],
-)
-
-py_test(
-    name = "sdcard_test",
-    srcs = ["sdcard_test.py"],
-    deps = [":emu_lib"],
-)
 # bazel run //tools/emu:boot -- --kind=ios17|ios27 [--sd IMAGE] [--seconds N] (README.md).
 py_library(
     name = "boot_lib",
     srcs = ["boot.py"],
-    deps = [":emu_lib"],
+    deps = [
+        ":machine_lib",
+        ":monitor_lib",
+        ":qemu_lib",
+        ":report_lib",
+        ":sdcard_lib",
+        ":usbdev_lib",
+        "//tools/install:stages_lib",
+    ],
 )
 
 py_test(
@@ -186,5 +248,5 @@ py_test(
 py_binary(
     name = "boot",
     srcs = ["boot.py"],
-    deps = [":emu_lib"],
+    deps = [":boot_lib"],
 )

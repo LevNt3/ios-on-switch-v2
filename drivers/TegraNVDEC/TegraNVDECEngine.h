@@ -7,6 +7,7 @@
 
 // The cancellation's thread call, at bring-up: false if it could not be allocated.
 bool switch_nvdec_cancel_start(uint32_t syncpt);
+void switch_nvdec_cancel_stop();
 
 // False once the idle gate or sleep has powered the engine off: its registers must not be read then.
 bool switch_nvdec_engine_powered();

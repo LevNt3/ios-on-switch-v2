@@ -2,7 +2,7 @@
 # Translated from the compile, archive and generator commands of the meson builds that reproduce main's NVK dylibs.
 
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "mesa_args", "mesa_cc_library", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "mesa_args", "mesa_cc_library", "mesa_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -29,6 +29,7 @@ filegroup(
 
 mesa_cc_library(
     name = "vulkan_wsi",
+    headers = "//third_party/mesa:headers_vk",
     c_args = mesa_args(
         "c",
         extra = [
@@ -59,19 +60,26 @@ mesa_cc_library(
     ],
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "wsi_common_entrypoints_h",
-    srcs = [
-        "//third_party/mesa/src:vulkan/registry/vk.xml",
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints.py",
-        "//third_party/mesa/src/vulkan/util:vk_extensions.py",
+    srcs = ["//third_party/mesa/src:vulkan/registry/vk.xml"],
+    args = [
+        "--xml",
+        "{in:vk.xml}",
+        "--proto",
+        "--weak",
+        "--out-h",
+        "{out:wsi_common_entrypoints.h}",
+        "--out-c",
+        "{out:wsi_common_entrypoints.c}",
+        "--prefix",
+        "wsi",
+        "--beta",
+        "true",
     ],
     outs = [
         "wsi_common_entrypoints.c",
         "wsi_common_entrypoints.h",
     ],
-    cmd = "$(execpath //third_party/mesa/src/vulkan/util:vk_entrypoints_gen) --xml $(execpath //third_party/mesa/src:vulkan/registry/vk.xml) --proto --weak --out-h $(execpath wsi_common_entrypoints.h) --out-c $(execpath wsi_common_entrypoints.c) --prefix wsi --beta true",
-    tools = [
-        "//third_party/mesa/src/vulkan/util:vk_entrypoints_gen",
-    ],
+    tool = "//third_party/mesa/src/vulkan/util:vk_entrypoints_gen",
 )

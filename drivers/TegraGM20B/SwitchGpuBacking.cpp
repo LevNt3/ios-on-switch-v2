@@ -7,7 +7,16 @@
 namespace
 {
 constexpr uint32_t kBuckets = 256;
-IOLock *registry;
+constexpr uint32_t kShards = 32;
+
+struct RegistryShards {
+	IOLock *retire;
+	IOLock *pa[kShards];
+	IOLock *surface[kShards];
+};
+
+RegistryShards *shards;
+uint32_t retirement_ready;
 switch_gpu_backing *buckets[kBuckets];
 switch_gpu_backing *surface_buckets[kBuckets];
 switch_gpu_backing *retiring, **retiring_tail = &retiring;
@@ -17,12 +26,14 @@ uint64_t completion_generation, scan_generation, armed_deadline;
 constexpr uint32_t kRetirementBatch = 64;
 constexpr uint32_t kRetireWatch = 32;
 constexpr uint64_t kRetirementTimeoutNs = 10000000000ULL;
+
 struct RetireWatch {
 	uint32_t seq;
 	uint32_t valid;
 	uint32_t count;
 	switch_gpu_backing_token tokens[kRetireWatch];
 } retire_watch;
+
 switch_gpu_backing_engine engines[SWITCH_GPU_ENGINE_COUNT];
 uint32_t engine_ready[SWITCH_GPU_ENGINE_COUNT];
 switch_gpu_backing_visibility visibility[SWITCH_GPU_ENGINE_COUNT];
@@ -32,18 +43,44 @@ switch_gpu_backing_semantics semantics[SWITCH_GPU_ENGINE_COUNT];
 uint32_t semantics_ready[SWITCH_GPU_ENGINE_COUNT];
 uint64_t next_id, next_generation;
 
-IOLock *registry_lock()
+void free_shards(RegistryShards *s)
 {
-	IOLock *lock = __atomic_load_n(&registry, __ATOMIC_ACQUIRE);
-	if (lock)
-		return lock;
-	IOLock *made = IOLockAlloc();
+	if (!s)
+		return;
+	if (s->retire)
+		IOLockFree(s->retire);
+	for (uint32_t i = 0; i < kShards; ++i) {
+		if (s->pa[i])
+			IOLockFree(s->pa[i]);
+		if (s->surface[i])
+			IOLockFree(s->surface[i]);
+	}
+	IODelete(s, RegistryShards, 1);
+}
+
+RegistryShards *registry_shards()
+{
+	RegistryShards *s = __atomic_load_n(&shards, __ATOMIC_ACQUIRE);
+	if (s)
+		return s;
+	RegistryShards *made = IONewZero(RegistryShards, 1);
 	if (!made)
 		return nullptr;
-	if (!__atomic_compare_exchange_n(&registry, &lock, made, false, __ATOMIC_RELEASE,
+	made->retire = IOLockAlloc();
+	bool ok = made->retire != nullptr;
+	for (uint32_t i = 0; ok && i < kShards; ++i) {
+		made->pa[i] = IOLockAlloc();
+		made->surface[i] = IOLockAlloc();
+		ok = made->pa[i] != nullptr && made->surface[i] != nullptr;
+	}
+	if (!ok) {
+		free_shards(made);
+		return nullptr;
+	}
+	if (!__atomic_compare_exchange_n(&shards, &s, made, false, __ATOMIC_RELEASE,
 					 __ATOMIC_ACQUIRE)) {
-		IOLockFree(made);
-		return lock;
+		free_shards(made);
+		return s;
 	}
 	return made;
 }
@@ -58,25 +95,48 @@ uint32_t surface_bucket(uint32_t surface_id)
 	return (surface_id ^ (surface_id >> 8) ^ (surface_id >> 16)) & (kBuckets - 1);
 }
 
-void surface_link_locked(switch_gpu_backing *backing)
+IOLock *pa_shard_lock(RegistryShards *s, uint64_t pa)
+{
+	return s->pa[bucket(pa) & (kShards - 1)];
+}
+
+bool try_retain(switch_gpu_backing *backing)
+{
+	uint32_t cur = __atomic_load_n(&backing->refs, __ATOMIC_ACQUIRE);
+	while (cur > 0u) {
+		if (__atomic_compare_exchange_n(&backing->refs, &cur, cur + 1u, true,
+						__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			return true;
+	}
+	return false;
+}
+
+void surface_link(RegistryShards *s, switch_gpu_backing *backing)
 {
 	if (!backing->surface_id)
 		return;
 	const uint32_t b = surface_bucket(backing->surface_id);
+	IOLock *lock = s->surface[b & (kShards - 1)];
+	IOLockLock(lock);
 	backing->surface_next = surface_buckets[b];
 	surface_buckets[b] = backing;
+	IOLockUnlock(lock);
 }
 
-void surface_unlink_locked(switch_gpu_backing *backing)
+void surface_unlink(RegistryShards *s, switch_gpu_backing *backing)
 {
 	if (!backing->surface_id)
 		return;
-	auto **entry = &surface_buckets[surface_bucket(backing->surface_id)];
+	const uint32_t b = surface_bucket(backing->surface_id);
+	IOLock *lock = s->surface[b & (kShards - 1)];
+	IOLockLock(lock);
+	auto **entry = &surface_buckets[b];
 	while (*entry && *entry != backing)
 		entry = &(*entry)->surface_next;
 	if (*entry)
 		*entry = backing->surface_next;
 	backing->surface_next = nullptr;
+	IOLockUnlock(lock);
 }
 
 switch_gpu_backing_pages *copy_pages(const uint64_t *pages, uint32_t count)
@@ -200,6 +260,10 @@ bool reached_locked(switch_gpu_backing *backing)
 	return member;
 }
 
+extern "C" __attribute__((weak)) void switch_gpu_cde_forget_backing(switch_gpu_backing *)
+{
+}
+
 // A retired backing's GPU side, its memory included. Its owner (the pinned pages) goes in release_pages, only after the
 // batch's L2 flush and SMMU unmaps (switch_gpu_backing_release_retired): neither may write back into or map a page that
 // went back to the VM.
@@ -208,11 +272,14 @@ void release_gpu_side(switch_gpu_backing *backing)
 	switch_gpu_backing_forget_mapped(backing);
 	switch_gpu_backing_writer_free_locked(backing);
 	if (backing->host_acquire.engine)
-		switch_gpu_backing_drop_token(backing->host_acquire);
+		switch_gpu_backing_drop_held(backing->host_acquire, backing->host_acquire_handle);
 	for (uint32_t i = 0; i < backing->access_count; ++i)
-		switch_gpu_backing_drop_token(backing->accesses[i].token);
+		switch_gpu_backing_drop_held(backing->accesses[i].token,
+					     backing->accesses[i].handle);
 	IODelete(backing->accesses, switch_gpu_backing_access, backing->access_capacity);
 	IODelete(backing->cpu_current, uint64_t, backing->cpu_current_pages);
+	if (switch_gpu_cde_forget_backing)
+		switch_gpu_cde_forget_backing(backing);
 	if (backing->gpu_memory)
 		backing->release_gpu_memory(backing->gpu_memory);
 }
@@ -223,6 +290,8 @@ void release_pages(switch_gpu_backing *backing)
 		backing->release_owner(backing->owner);
 	free_pages(backing->pages);
 	IOLockFree(backing->lock);
+	if (backing->spare_lease)
+		IODelete(backing->spare_lease, switch_gpu_cpu_lease, 1);
 	IODelete(backing, switch_gpu_backing, 1);
 }
 }  // namespace
@@ -234,10 +303,24 @@ extern "C" switch_gpu_backing *switch_gpu_backing_register(const uint64_t *pages
 	if ((owner != nullptr) != (release_owner != nullptr))
 		return nullptr;
 	auto *copy = copy_pages(pages, count);
-	IOLock *lock = registry_lock();
-	if (!copy || !lock) {
+	RegistryShards *s = registry_shards();
+	if (!copy || !s) {
 		free_pages(copy);
 		return nullptr;
+	}
+	if (!__atomic_load_n(&retirement_ready, __ATOMIC_ACQUIRE)) {
+		IOLockLock(s->retire);
+		int prep = 0;
+		if (!__atomic_load_n(&retirement_ready, __ATOMIC_RELAXED)) {
+			prep = switch_gpu_backing_prepare_retirement();
+			if (!prep)
+				__atomic_store_n(&retirement_ready, 1u, __ATOMIC_RELEASE);
+		}
+		IOLockUnlock(s->retire);
+		if (prep) {
+			free_pages(copy);
+			return nullptr;
+		}
 	}
 	auto *made = IONew(switch_gpu_backing, 1);
 	if (!made) {
@@ -251,23 +334,23 @@ extern "C" switch_gpu_backing *switch_gpu_backing_register(const uint64_t *pages
 		IODelete(made, switch_gpu_backing, 1);
 		return nullptr;
 	}
-	IOLockLock(lock);
-	if (switch_gpu_backing_prepare_retirement()) {
-		IOLockUnlock(lock);
-		free_pages(copy);
-		IOLockFree(made->lock);
-		IODelete(made, switch_gpu_backing, 1);
-		return nullptr;
+	const uint32_t b = bucket(pages[0]);
+	IOLock *paLock = s->pa[b & (kShards - 1)];
+	IOLockLock(paLock);
+	switch_gpu_backing *found = nullptr;
+	for (switch_gpu_backing *at = buckets[b]; at; at = at->next) {
+		if (at->pages->addresses[0] == pages[0] && try_retain(at)) {
+			found = at;
+			break;
+		}
 	}
-	switch_gpu_backing *found = buckets[bucket(pages[0])];
-	while (found && found->pages->addresses[0] != pages[0])
-		found = found->next;
 	if (found) {
 		const bool claimed = switch_gpu_backing_enter(found);
 		if (collision(found, pages, count, surface_id, owner) !=
 		    SWITCH_GPU_BACKING_SHARES) {
 			switch_gpu_backing_leave(found, claimed);
-			IOLockUnlock(lock);
+			IOLockUnlock(paLock);
+			switch_gpu_backing_release(found);
 			free_pages(copy);
 			IOLockFree(made->lock);
 			IODelete(made, switch_gpu_backing, 1);
@@ -281,13 +364,15 @@ extern "C" switch_gpu_backing *switch_gpu_backing_register(const uint64_t *pages
 			copy->older = found->pages;
 			found->pages = copy;
 			copy = nullptr;
-			found->generation = ++next_generation;
+			found->generation =
+				__atomic_add_fetch(&next_generation, 1u, __ATOMIC_RELAXED);
 			const bool cpu_current = found->cpu_current_content == found->content;
 			++found->content;
 			if (cpu_current)
 				found->cpu_current_content = found->content;
 			++found->host_epoch;
-			found->dirty |= SWITCH_GPU_BACKING_CPU_DIRTY;
+			__atomic_fetch_or(&found->dirty, SWITCH_GPU_BACKING_CPU_DIRTY,
+					  __ATOMIC_RELEASE);
 			found->initial_clean = false;
 			old_owner = found->owner;
 			old_release = found->release_owner;
@@ -300,17 +385,16 @@ extern "C" switch_gpu_backing *switch_gpu_backing_register(const uint64_t *pages
 			owner = nullptr;
 		}
 		if (surface_id && found->surface_id != surface_id) {
-			surface_unlink_locked(found);
+			surface_unlink(s, found);
 			found->surface_id = surface_id;
-			surface_link_locked(found);
+			surface_link(s, found);
 		}
 		// A retiring backing found again is its pages handed out anew, not shared.
-		if (!found->retiring)
+		if (!__atomic_load_n(&found->retiring, __ATOMIC_ACQUIRE))
 			__atomic_store_n(&found->shared, true, __ATOMIC_RELEASE);
-		++found->refs;
 		const bool member = found->set != nullptr;
 		switch_gpu_backing_leave(found, claimed);
-		IOLockUnlock(lock);
+		IOLockUnlock(paLock);
 		if (member)
 			switch_gpu_set_reached(found, SWITCH_GPU_SET_CAUSE_SHARED);
 		if (old_owner && old_release)
@@ -322,8 +406,8 @@ extern "C" switch_gpu_backing *switch_gpu_backing_register(const uint64_t *pages
 		IODelete(made, switch_gpu_backing, 1);
 		return found;
 	}
-	made->id = ++next_id;
-	made->generation = ++next_generation;
+	made->id = __atomic_add_fetch(&next_id, 1u, __ATOMIC_RELAXED);
+	made->generation = __atomic_add_fetch(&next_generation, 1u, __ATOMIC_RELAXED);
 	made->refs = 1;
 	made->pages = copy;
 	made->surface_id = surface_id;
@@ -331,10 +415,10 @@ extern "C" switch_gpu_backing *switch_gpu_backing_register(const uint64_t *pages
 	made->release_owner = release_owner;
 	made->dirty = SWITCH_GPU_BACKING_CPU_DIRTY;
 	made->host_epoch = 1;
-	made->next = buckets[bucket(pages[0])];
-	buckets[bucket(pages[0])] = made;
-	surface_link_locked(made);
-	IOLockUnlock(lock);
+	made->next = buckets[b];
+	buckets[b] = made;
+	surface_link(s, made);
+	IOLockUnlock(paLock);
 	return made;
 }
 
@@ -343,12 +427,15 @@ switch_gpu_backing_collision_at(const uint64_t *pages, uint32_t count, uint32_t 
 				const void *owner, switch_gpu_backing_found *out)
 {
 	*out = {};
-	IOLock *lock = registry_lock();
-	if (!count || !lock)
+	RegistryShards *s = registry_shards();
+	if (!count || !s)
 		return SWITCH_GPU_BACKING_SHARES;
-	IOLockLock(lock);
-	switch_gpu_backing *found = buckets[bucket(pages[0])];
-	while (found && found->pages->addresses[0] != pages[0])
+	const uint32_t b = bucket(pages[0]);
+	IOLock *paLock = s->pa[b & (kShards - 1)];
+	IOLockLock(paLock);
+	switch_gpu_backing *found = buckets[b];
+	while (found && (found->pages->addresses[0] != pages[0] ||
+			 __atomic_load_n(&found->refs, __ATOMIC_ACQUIRE) == 0u))
 		found = found->next;
 	switch_gpu_backing_collision why = SWITCH_GPU_BACKING_SHARES;
 	if (found) {
@@ -367,22 +454,26 @@ switch_gpu_backing_collision_at(const uint64_t *pages, uint32_t count, uint32_t 
 				found->owner != nullptr};
 		switch_gpu_backing_leave(found, claimed);
 	}
-	IOLockUnlock(lock);
+	IOLockUnlock(paLock);
 	return why;
 }
 
 extern "C" switch_gpu_backing *switch_gpu_backing_find_pa(uint64_t first_page)
 {
-	IOLock *lock = registry_lock();
-	if (!lock)
+	RegistryShards *s = registry_shards();
+	if (!s)
 		return nullptr;
-	IOLockLock(lock);
-	auto *found = buckets[bucket(first_page)];
-	while (found && found->pages->addresses[0] != first_page)
-		found = found->next;
-	if (found)
-		++found->refs;
-	IOLockUnlock(lock);
+	const uint32_t b = bucket(first_page);
+	IOLock *paLock = s->pa[b & (kShards - 1)];
+	IOLockLock(paLock);
+	switch_gpu_backing *found = nullptr;
+	for (auto *at = buckets[b]; at; at = at->next) {
+		if (at->pages->addresses[0] == first_page && try_retain(at)) {
+			found = at;
+			break;
+		}
+	}
+	IOLockUnlock(paLock);
 	if (found && reached_locked(found))
 		switch_gpu_set_reached(found, SWITCH_GPU_SET_CAUSE_SHARED);
 	return found;
@@ -390,18 +481,28 @@ extern "C" switch_gpu_backing *switch_gpu_backing_find_pa(uint64_t first_page)
 
 extern "C" switch_gpu_backing *switch_gpu_backing_find_surface(uint32_t surface_id)
 {
-	IOLock *lock = registry_lock();
-	if (!surface_id || !lock)
+	RegistryShards *s = registry_shards();
+	if (!surface_id || !s)
 		return nullptr;
-	IOLockLock(lock);
+	const uint32_t b = surface_bucket(surface_id);
+	IOLock *surfLock = s->surface[b & (kShards - 1)];
+	IOLockLock(surfLock);
 	switch_gpu_backing *found = nullptr;
-	for (auto *at = surface_buckets[surface_bucket(surface_id)]; at; at = at->surface_next)
-		if (at->surface_id == surface_id &&
-		    (!found || at->pages->count > found->pages->count))
-			found = at;
-	if (found)
-		++found->refs;
-	IOLockUnlock(lock);
+	for (;;) {
+		switch_gpu_backing *best = nullptr;
+		for (auto *at = surface_buckets[b]; at; at = at->surface_next)
+			if (at->surface_id == surface_id &&
+			    __atomic_load_n(&at->refs, __ATOMIC_ACQUIRE) > 0u &&
+			    (!best || at->pages->count > best->pages->count))
+				best = at;
+		if (!best)
+			break;
+		if (try_retain(best)) {
+			found = best;
+			break;
+		}
+	}
+	IOLockUnlock(surfLock);
 	if (found && reached_locked(found))
 		switch_gpu_set_reached(found, SWITCH_GPU_SET_CAUSE_SHARED);
 	return found;
@@ -411,9 +512,7 @@ extern "C" void switch_gpu_backing_retain(switch_gpu_backing *backing)
 {
 	if (!backing)
 		return;
-	IOLockLock(registry);
-	++backing->refs;
-	IOLockUnlock(registry);
+	__atomic_add_fetch(&backing->refs, 1u, __ATOMIC_RELAXED);
 }
 
 extern "C" void switch_gpu_backing_scanout(switch_gpu_backing *backing, int add)
@@ -435,11 +534,24 @@ extern "C" void switch_gpu_backing_release(switch_gpu_backing *backing)
 {
 	if (!backing)
 		return;
-	IOLockLock(registry);
-	const bool last = --backing->refs == 0;
-	if (last) {
-		backing->refs = 1;
-		backing->retiring = true;
+	uint32_t cur = __atomic_load_n(&backing->refs, __ATOMIC_ACQUIRE);
+	while (cur > 1u) {
+		if (__atomic_compare_exchange_n(&backing->refs, &cur, cur - 1u, true,
+						__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			return;
+	}
+	RegistryShards *s = __atomic_load_n(&shards, __ATOMIC_ACQUIRE);
+	IOLockLock(s->retire);
+	bool last = false;
+	cur = __atomic_load_n(&backing->refs, __ATOMIC_ACQUIRE);
+	for (;;) {
+		if (cur > 1u) {
+			if (__atomic_compare_exchange_n(&backing->refs, &cur, cur - 1u, true,
+							__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+				break;
+			continue;
+		}
+		__atomic_store_n(&backing->retiring, true, __ATOMIC_RELEASE);
 		retire_append(backing);
 		expiry_append(backing);
 		++retirement_count;
@@ -447,8 +559,10 @@ extern "C" void switch_gpu_backing_release(switch_gpu_backing *backing)
 		__atomic_add_fetch(&completion_generation, 1u, __ATOMIC_RELEASE);
 		__atomic_store_n(&retirement_pending, 1u, __ATOMIC_RELEASE);
 		arm_expiry_locked();
+		last = true;
+		break;
 	}
-	IOLockUnlock(registry);
+	IOLockUnlock(s->retire);
 	if (last)
 		switch_gpu_backing_schedule_retirement();
 }
@@ -515,13 +629,14 @@ extern "C" void switch_gpu_backing_retire(void)
 		switch_gpu_copy_retire();
 	if (switch_gpu_memory_retire_parked)
 		switch_gpu_memory_retire_parked();
-	if (!registry)
+	RegistryShards *s = __atomic_load_n(&shards, __ATOMIC_ACQUIRE);
+	if (!s)
 		return;
 	switch_gpu_backing *ready = nullptr;
 	switch_gpu_backing_token watched[kRetireWatch];
 	uint32_t watched_count = 0;
 	bool watch_overflow = false;
-	IOLockLock(registry);
+	IOLockLock(s->retire);
 	__atomic_store_n(&retire_watch.valid, 0u, __ATOMIC_RELEASE);
 	const bool full_pass_start = scan_remaining == 0;
 	if (!scan_remaining) {
@@ -534,7 +649,9 @@ extern "C" void switch_gpu_backing_retire(void)
 		--scan_remaining;
 		const bool claimed = switch_gpu_backing_enter(backing);
 		switch_gpu_backing_token blocker = {};
-		for (uint32_t i = 0; backing->refs == 1 && i < backing->access_count; ++i) {
+		for (uint32_t i = 0; __atomic_load_n(&backing->refs, __ATOMIC_ACQUIRE) == 1u &&
+				     i < backing->access_count;
+		     ++i) {
 			if (switch_gpu_backing_token_status(&backing->accesses[i].token) == 0) {
 				blocker = backing->accesses[i].token;
 				break;
@@ -564,18 +681,13 @@ extern "C" void switch_gpu_backing_retire(void)
 		}
 		--retirement_count;
 		expiry_remove(backing);
-		backing->retiring = false;
-		if (!--backing->refs) {
-			auto **entry = &buckets[bucket(backing->pages->addresses[0])];
-			while (*entry && *entry != backing)
-				entry = &(*entry)->next;
-			if (*entry)
-				*entry = backing->next;
-			surface_unlink_locked(backing);
+		__atomic_store_n(&backing->retiring, false, __ATOMIC_RELEASE);
+		const bool dead = __atomic_sub_fetch(&backing->refs, 1u, __ATOMIC_ACQ_REL) == 0u;
+		switch_gpu_backing_leave(backing, claimed);
+		if (dead) {
 			backing->retiring_next = ready;
 			ready = backing;
 		}
-		switch_gpu_backing_leave(backing, claimed);
 	}
 	__atomic_store_n(&retirement_pending, retiring != nullptr, __ATOMIC_RELEASE);
 	const bool again = retiring && (scan_remaining ||
@@ -592,7 +704,19 @@ extern "C" void switch_gpu_backing_retire(void)
 		__atomic_store_n(&retire_watch.valid, 1u, __ATOMIC_RELEASE);
 	}
 	arm_expiry_locked();
-	IOLockUnlock(registry);
+	IOLockUnlock(s->retire);
+	for (auto *backing = ready; backing; backing = backing->retiring_next) {
+		const uint32_t b = bucket(backing->pages->addresses[0]);
+		IOLock *paLock = s->pa[b & (kShards - 1)];
+		IOLockLock(paLock);
+		auto **entry = &buckets[b];
+		while (*entry && *entry != backing)
+			entry = &(*entry)->next;
+		if (*entry)
+			*entry = backing->next;
+		IOLockUnlock(paLock);
+		surface_unlink(s, backing);
+	}
 	const bool batch = ready && switch_gpu_memory_retire_begin && switch_gpu_memory_retire_end;
 	if (batch)
 		switch_gpu_memory_retire_begin();
@@ -606,11 +730,12 @@ extern "C" void switch_gpu_backing_retire(void)
 
 extern "C" void switch_gpu_backing_expire(void)
 {
-	if (!registry)
+	RegistryShards *s = __atomic_load_n(&shards, __ATOMIC_ACQUIRE);
+	if (!s)
 		return;
 	switch_gpu_backing_token expired = {};
 	const uint64_t now = switch_gpu_backing_time_ns();
-	IOLockLock(registry);
+	IOLockLock(s->retire);
 	armed_deadline = 0;
 	for (uint32_t scanned = 0; expiry_first && !expired.engine && scanned < kRetirementBatch;
 	     ++scanned) {
@@ -620,7 +745,9 @@ extern "C" void switch_gpu_backing_expire(void)
 		const bool claimed = switch_gpu_backing_enter(backing);
 		expiry_remove(backing);
 		expiry_append(backing);
-		for (uint32_t i = 0; backing->refs == 1 && i < backing->access_count; ++i) {
+		for (uint32_t i = 0; __atomic_load_n(&backing->refs, __ATOMIC_ACQUIRE) == 1u &&
+				     i < backing->access_count;
+		     ++i) {
 			const auto &token = backing->accesses[i].token;
 			if (switch_gpu_backing_token_status(&token) != 0)
 				continue;
@@ -632,7 +759,7 @@ extern "C" void switch_gpu_backing_expire(void)
 		switch_gpu_backing_leave(backing, claimed);
 	}
 	arm_expiry_locked();
-	IOLockUnlock(registry);
+	IOLockUnlock(s->retire);
 	// Recovery may sleep; its separate call never delays reclamation on other engines.
 	if (expired.engine) {
 		(void)switch_gpu_backing_token_wait(&expired);
@@ -654,7 +781,7 @@ extern "C" void switch_gpu_backing_describe(switch_gpu_backing *backing,
 		 backing->pages->count,
 		 backing->surface_id,
 		 backing->cpu_readers + backing->cpu_writers,
-		 backing->dirty,
+		 __atomic_load_n(&backing->dirty, __ATOMIC_RELAXED),
 		 backing->layout};
 	switch_gpu_backing_leave(backing, claimed);
 }
@@ -711,16 +838,16 @@ extern "C" int switch_gpu_backing_register_engine(uint32_t engine,
 	    !operations->wait || !operations->retain_token || !operations->release_token ||
 	    (operations->value_bits != 32 && operations->value_bits != 64))
 		return -22;
-	IOLock *lock = registry_lock();
-	if (!lock)
+	RegistryShards *s = registry_shards();
+	if (!s)
 		return -12;
-	IOLockLock(lock);
+	IOLockLock(s->retire);
 	const int result = engine_ready[engine] ? -16 : 0;
 	if (!result) {
 		engines[engine] = *operations;
 		__atomic_store_n(&engine_ready[engine], 1u, __ATOMIC_RELEASE);
 	}
-	IOLockUnlock(lock);
+	IOLockUnlock(s->retire);
 	return result;
 }
 
@@ -777,16 +904,16 @@ switch_gpu_backing_register_visibility(uint32_t engine,
 	if (!engine || engine >= SWITCH_GPU_ENGINE_COUNT || !operations || !operations->status ||
 	    !operations->wait)
 		return -22;
-	IOLock *lock = registry_lock();
-	if (!lock)
+	RegistryShards *s = registry_shards();
+	if (!s)
 		return -12;
-	IOLockLock(lock);
+	IOLockLock(s->retire);
 	const int result = visibility_ready[engine] ? -16 : 0;
 	if (!result) {
 		visibility[engine] = *operations;
 		__atomic_store_n(&visibility_ready[engine], 1u, __ATOMIC_RELEASE);
 	}
-	IOLockUnlock(lock);
+	IOLockUnlock(s->retire);
 	return result;
 }
 
@@ -813,16 +940,16 @@ extern "C" int switch_gpu_backing_register_semantics(uint32_t engine,
 	if (!engine || engine >= SWITCH_GPU_ENGINE_COUNT || !operations || !operations->snapshot ||
 	    !operations->physical_status || !operations->pending)
 		return -22;
-	IOLock *lock = registry_lock();
-	if (!lock)
+	RegistryShards *s = registry_shards();
+	if (!s)
 		return -12;
-	IOLockLock(lock);
+	IOLockLock(s->retire);
 	const int result = semantics_ready[engine] ? -16 : 0;
 	if (!result) {
 		semantics[engine] = *operations;
 		__atomic_store_n(&semantics_ready[engine], 1u, __ATOMIC_RELEASE);
 	}
-	IOLockUnlock(lock);
+	IOLockUnlock(s->retire);
 	return result;
 }
 
@@ -861,12 +988,14 @@ extern "C" int switch_gpu_backing_parkable(switch_gpu_backing *backing)
 {
 	if (!backing)
 		return -95;
-	IOLock *lock = registry_lock();
-	if (!lock)
+	RegistryShards *s = registry_shards();
+	if (!s)
 		return -16;
+	IOLock *lock = pa_shard_lock(s, backing->pages->addresses[0]);
 	IOLockLock(lock);
 	const bool claimed = switch_gpu_backing_enter(backing);
 	switch_gpu_backing_prune_locked(backing);
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
 	bool pending = backing->host_acquire.engine != 0u;
 	for (uint32_t i = 0; i < backing->access_count && !pending; ++i)
 		pending = switch_gpu_backing_access_status(backing->accesses[i]) == 0;

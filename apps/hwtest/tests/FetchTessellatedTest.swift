@@ -38,9 +38,7 @@ struct FetchTessellatedTest: HWTest {
     )
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let scene = try await Cases.Scene(gpu)
         let before = GM20BFacade.counters(of: gpu.device)
         var metrics = Metrics()
@@ -53,11 +51,10 @@ struct FetchTessellatedTest: HWTest {
             }
         }
         metrics.set("readback_paths", gpu.paths.isEmpty ? "-" : String(gpu.paths.text.prefix(80)))
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: Self.kept)
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics, checks: checks,
+            checkRaw: false, pathsKey: nil, fitLogLimit: 720, fitLogKeeping: Self.kept
+        )
     }
 
     static func judge(

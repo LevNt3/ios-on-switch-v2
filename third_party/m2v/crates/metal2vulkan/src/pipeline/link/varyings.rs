@@ -133,6 +133,7 @@ fn check_roles(stage: Stage, io: &StageIo) -> Result<(), Error> {
                         } | IoRole::ViewportIndex
                             | IoRole::RenderTargetArrayIndex
                             | IoRole::WindowDepth
+                            | IoRole::AmplificationId
                     )
                 })
         }
@@ -147,6 +148,7 @@ fn check_roles(stage: Stage, io: &StageIo) -> Result<(), Error> {
                         } | IoRole::ViewportIndex
                             | IoRole::RenderTargetArrayIndex
                             | IoRole::WindowDepth
+                            | IoRole::AmplificationId
                     )
                 })
                 && io
@@ -406,8 +408,10 @@ fn varyings<'a>(
 ) -> Result<Vec<Varying<'a>>, Error> {
     let interpolation = |x: &crate::pipeline::stage_io::IoVariable| match &x.role {
         IoRole::Varying { interpolation, .. } => *interpolation,
-        // A fragment input: a raw index is read flat.
-        IoRole::ViewportIndex | IoRole::RenderTargetArrayIndex => Some(Interpolation::Flat),
+        // A fragment input: a raw index or instanced amplification id is read flat.
+        IoRole::ViewportIndex | IoRole::RenderTargetArrayIndex | IoRole::AmplificationId => {
+            Some(Interpolation::Flat)
+        }
         // The window depth is read without perspective, at the centre and at a sample.
         IoRole::WindowDepth => Some(Interpolation::Smooth {
             sampling: crate::pipeline::stage_io::Sampling::Center,

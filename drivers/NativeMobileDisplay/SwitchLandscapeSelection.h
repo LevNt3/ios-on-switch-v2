@@ -8,7 +8,7 @@
 
 bool planeLandscapeCandidate(const native_planes::Roles &roles) const
 {
-    return switch_display_traits().columnScanYuv && roles.plane >= 0 && roles.second < 0 &&
+    return switch_display_traits().columnScanYuv && roles.uiDepth == 0u && roles.plane >= 0 && roles.second < 0 &&
            native_planes::isYuv(planeLayers[roles.plane].layer.kind) && landscapeReady() && !planeRecovering &&
            !scanoutStopped && !hwSuspended;
 }

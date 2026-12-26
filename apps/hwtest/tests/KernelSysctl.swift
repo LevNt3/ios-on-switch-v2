@@ -1,4 +1,5 @@
 import Darwin
+import HWTestCore
 
 /// A kernel sysctl the app reads, or why it could not: the sandbox denies the app's reads of some kern.* names (EPERM),
 /// which is not the same finding as a kernel that lacks them (ENOENT).
@@ -55,5 +56,59 @@ public enum KernelSysctl {
             return "the kernel has no \(names) (ENOENT: a release kernel)"
         }
         return "\(names) unreadable (errno \(error))"
+    }
+
+    public static func totals(_ names: [String], key: (String) -> String) -> (values: [String: Int], unread: Int32) {
+        var values: [String: Int] = [:]
+        var unread: Int32 = 0
+        for name in names {
+            switch integer(key(name), as: Int32.self) {
+            case .value(let value): values[name] = Int(value)
+            case .failed(let error): if unread == 0 { unread = error }
+            }
+        }
+        return (values, unread)
+    }
+
+    public static func trigger(_ name: String, value: Int32 = 1) -> Read<String> {
+        var input = value
+        guard sysctlbyname(name, nil, nil, &input, MemoryLayout<Int32>.size) == 0 else {
+            return .failed(errno)
+        }
+        return string(name)
+    }
+
+    public static func triggered(
+        _ name: String, value: Int32 = 1, flag: String? = nil, _ judge: (String) -> Outcome
+    ) -> Outcome {
+        switch trigger(name, value: value) {
+        case .value(let line): return judge(line)
+        case .failed(let error): return skipOutcome(name, error, flag: flag)
+        }
+    }
+
+    public static func skipOutcome(
+        _ names: String, _ unread: Int32, flag: String? = nil, metrics: Metrics = Metrics()
+    ) -> Outcome {
+        var metrics = metrics
+        metrics.set("sysctl", code(unread))
+        return .skip(unreadable(names, unread, flag: flag), metrics)
+    }
+
+    public static let suspendStatus = "kern.switch_suspend_status"
+
+    public static func withSuspendStatus(_ body: (PowerSuspendStatus) async throws -> Outcome) async throws -> Outcome {
+        let read = string(suspendStatus)
+        guard case .value(let line) = read else {
+            return skipOutcome(suspendStatus, read.error)
+        }
+        guard let status = PowerSuspendStatus.parse(line) else {
+            return .fail("unparseable \(suspendStatus): \(line)")
+        }
+        return try await body(status)
+    }
+
+    public static func statsSkip(_ what: String, flag: String) -> String {
+        isReleaseKernel() ? "no \(what): a release kernel" : "no \(what) (build with \(flag))"
     }
 }

@@ -10,15 +10,9 @@ import unittest
 from pathlib import Path
 
 from tools.deploy import app_journal, system_apps
-from tools.install import bootstrap_migration, card as cards
+from tools.install import bootstrap_migration, card as cards, host
 
-
-class Log:
-    def __init__(self) -> None:
-        self.lines = []
-
-    def __call__(self, *parts: object) -> None:
-        self.lines.append(' '.join(map(str, parts)))
+Log = host.MemoryLog
 
 
 def bundle(app: Path, bundle_id: str, executable: bytes | None = b'arm64e') -> Path:

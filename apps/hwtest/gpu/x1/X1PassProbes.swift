@@ -19,10 +19,7 @@ public enum X1PassProbes {
         for passIndex in 0 ..< 2 {
             paths.append(
                 try await gpu.run { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].storeAction = .store
+                    let pass = GPU.pass(target)
                     pass.visibilityResultBuffer = results
                     let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
                     encoder.setRenderPipelineState(state)

@@ -132,6 +132,13 @@ inline void nvxnu_work_cancel(void *)
 	fake::call.pending = false;
 }
 
+inline int nvxnu_work_cancel_wait(void *w)
+{
+	const int was = fake::call.pending ? 1 : 0;
+	nvxnu_work_cancel(w);
+	return was;
+}
+
 // XNU's simple lock: preemption and interrupts off while it is held
 struct spinlock_t {
 	int held;

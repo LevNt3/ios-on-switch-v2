@@ -135,6 +135,39 @@ def _fetch_tier(tables: caspec.Tables, fragments: list[tuple[str, str]]) -> list
     return names
 
 
+def _manifest_tier(tables: caspec.Tables, cif10: bool | None) -> list[str]:
+    return [
+        form
+        for m in tables.t['manifest']
+        if m[0][0] == 'P'
+        for form in dict.fromkeys([m[0], *deepcolour.asked(tables, m[0], cif10)])
+    ]
+
+
+def _tier_makers(tables: caspec.Tables, corpus: list[str], cif10: bool | None) -> dict[str, object]:
+    manifest = _manifest_tier(tables, cif10)
+    variants = _variant_tier(tables, list(corpus) + manifest)
+    fragments = _fragments(tables, list(corpus) + manifest + variants)
+    demanded = _demand_tier(tables)
+    return {
+        'corpus': lambda: list(corpus),
+        'demand': lambda: demanded,
+        'manifest': lambda: manifest,
+        'variants': lambda: variants,
+        'blend': lambda: _blend_tier(tables, fragments),
+        'fetch': lambda: _fetch_tier(tables, fragments),
+        # Demanded seeds precede corpus so harvesting an existing closure state preserves closure order.
+        'closure': lambda: _closure_tier(tables, demanded + list(corpus), demanded),
+    }
+
+
+def _dedup_tiers(
+    made: dict[str, object], tiers: tuple[str, ...], initial: set[str] | None = None
+) -> list[tuple[str, list[str]]]:
+    seen = set(initial) if initial else set()
+    return [(tier, [n for n in made[tier]() if not (n in seen or seen.add(n))]) for tier in tiers]
+
+
 def labels(
     tables: caspec.Tables, corpus: list[str], tiers: tuple[str, ...] = TIERS, cif10: bool | None = None
 ) -> dict[str, list[str]]:
@@ -144,30 +177,23 @@ def labels(
     in as Apple names it and as the device's QuartzCore does (deepcolour.asked), so the tiers made of them hold the
     device's too.
     """
-    manifest = [
-        form
-        for m in tables.t['manifest']
-        if m[0][0] == 'P'
-        for form in dict.fromkeys([m[0], *deepcolour.asked(tables, m[0], cif10)])
-    ]
-    variants = _variant_tier(tables, list(corpus) + manifest)
-    fragments = _fragments(tables, list(corpus) + manifest + variants)
-    demanded = _demand_tier(tables)
-    made = {
-        'corpus': lambda: list(corpus),
-        'demand': lambda: demanded,
-        'manifest': lambda: manifest,
-        'variants': lambda: variants,
-        'blend': lambda: _blend_tier(tables, fragments),
-        'fetch': lambda: _fetch_tier(tables, fragments),
-        'closure': lambda: _closure_tier(tables, list(corpus) + demanded, demanded),
+    made = _tier_makers(tables, corpus, cif10)
+    ordered = tuple(tier for tier in TIERS if tier in tiers)
+    return dict(_dedup_tiers(made, ordered))
+
+
+def label_groups(
+    tables: caspec.Tables, corpus: list[str], cif10: bool | None = None
+) -> dict[str, list[tuple[str, list[str]]]]:
+    """Give cache-isolated CA tier groups: manifest, hot (corpus/demand/variants), and closure."""
+    made = _tier_makers(tables, corpus, cif10)
+    manifest = _dedup_tiers(made, ('manifest',))
+    manifest_names = set(manifest[0][1])
+    return {
+        'quartzcore_manifest': manifest,
+        'quartzcore_hot': _dedup_tiers(made, ('corpus', 'demand', 'variants')),
+        'quartzcore': _dedup_tiers(made, ('blend', 'fetch', 'closure'), initial=manifest_names),
     }
-    seen: set[str] = set()
-    out: dict[str, list[str]] = {}
-    for tier in TIERS:
-        if tier in tiers:
-            out[tier] = [n for n in made[tier]() if not (n in seen or seen.add(n))]
-    return out
 
 
 def _demand_tier(tables: caspec.Tables) -> list[str]:

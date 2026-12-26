@@ -50,8 +50,8 @@ enum Act {
 };
 
 // BM92T36 bits (bm92txx.c).
-constexpr uint16_t SRC_FAULT = 1 << 1, PLUGPULL = 1 << 3, PR_SWAP = 1 << 4, VDM_RECEIVED = 1 << 11,
-                   CONTRACT = 1 << 12, SRC_PLUGIN = 1 << 13;
+constexpr uint16_t SRC_FAULT = 1 << 1, PLUGPULL = 1 << 3, PR_SWAP = 1 << 4, VDM_RECEIVED = 1 << 11, CONTRACT = 1 << 12,
+                   SRC_PLUGIN = 1 << 13;
 constexpr unsigned SPDSRC2 = 1u << 3, INSERT = 1u << 7, VSAFE = 1u << 10, CSIDE = 1u << 11, SRC_MODE = 1u << 12,
                    SPDSNK = 1u << 14, SPDSRC1 = 1u << 15;
 constexpr unsigned DFP = 2u << 8, UFP = 1u << 8;
@@ -169,7 +169,8 @@ struct Port {
     int setBoost(bool on)
     {
         events.emplace_back("boost", on);
-        const int result = !on || (boostResult == -2 && vbusRail && switches && pd_vbus_ours(status1)) ? 0 : boostResult;
+        const int result =
+            !on || (boostResult == -2 && vbusRail && switches && pd_vbus_ours(status1)) ? 0 : boostResult;
         if (!result)
             boost = on;
         return result;
@@ -286,8 +287,7 @@ TEST(SwitchUsbHostPowerRole, OutputsPerPhase)
         EXPECT_EQ(pd_vbus_rail_on(phase) != 0, phase == WAIT_SOURCE || phase == SOURCE) << phase;
         EXPECT_EQ(pd_boost_on(phase) != 0, phase == WAIT_SOURCE || phase == SOURCE) << phase;
         EXPECT_EQ(pd_vconn_on(phase, 0, 0) != 0, phase == WAIT_SOURCE || phase == SOURCE) << phase;
-        EXPECT_EQ(pd_vconn_on(phase, INSERT, VCONN_ON) != 0,
-                  phase == WAIT_SOURCE || phase == SOURCE || phase == SINK)
+        EXPECT_EQ(pd_vconn_on(phase, INSERT, VCONN_ON) != 0, phase == WAIT_SOURCE || phase == SOURCE || phase == SINK)
             << phase;
         EXPECT_FALSE(pd_vconn_on(SINK, 0, VCONN_ON));
         EXPECT_FALSE(pd_vconn_on(SINK, INSERT, 0));
@@ -321,11 +321,9 @@ TEST(SwitchUsbHostPowerRole, KeyboardThroughAnAdapter)
         port.events.clear();
         port.alert(R7W_DETACH_SOURCING);
         EXPECT_EQ(port.phase, EMPTY);
-        EXPECT_EQ(port.events, (std::vector<Event>{{"switches", false},
-                                                   {"boost", false},
-                                                   {"vconn", false},
-                                                   {"vbus", false},
-                                                   {"switches", true}}));
+        EXPECT_EQ(port.events,
+                  (std::vector<Event>{
+                      {"switches", false}, {"boost", false}, {"vconn", false}, {"vbus", false}, {"switches", true}}));
         EXPECT_TRUE(port.switches);
         EXPECT_FALSE(port.vbusRail || port.vconn || port.boost);
         ASSERT_FALSE(port.lines.empty());
@@ -441,11 +439,9 @@ TEST(SwitchUsbHostPowerRole, WaitSourceTimeoutReleasesBoostAndRails)
     EXPECT_EQ(port.phase, EMPTY);
     EXPECT_FALSE(port.boost || port.vbusRail || port.vconn || port.window);
     EXPECT_TRUE(port.switches);
-    EXPECT_EQ(port.events, (std::vector<Event>{{"switches", false},
-                                               {"boost", false},
-                                               {"vconn", false},
-                                               {"vbus", false},
-                                               {"switches", true}}));
+    EXPECT_EQ(port.events,
+              (std::vector<Event>{
+                  {"switches", false}, {"boost", false}, {"vconn", false}, {"vbus", false}, {"switches", true}}));
 }
 
 TEST(SwitchUsbHostPowerRole, WaitSourcePowerIsReleasedOnRoleChangeDetachAndStop)
@@ -687,9 +683,16 @@ TEST(SwitchUsbHostPowerRole, FuzzedWalk)
                                           {SRC_MODE | VSAFE | DFP | INSERT, OTG_INSERT},
                                           {SRC_MODE | DFP | INSERT, 0},
                                           {INSERT | UFP, 0}};
-    const std::vector<uint16_t> alerts = {0,           PLUGPULL,   PLUGPULL,          PR_SWAP,
-                                          VDM_RECEIVED, CONTRACT,  SRC_FAULT,         SRC_PLUGIN,
-                                          PLUGPULL | CONTRACT,     PLUGPULL | SRC_PLUGIN};
+    const std::vector<uint16_t> alerts = {0,
+                                          PLUGPULL,
+                                          PLUGPULL,
+                                          PR_SWAP,
+                                          VDM_RECEIVED,
+                                          CONTRACT,
+                                          SRC_FAULT,
+                                          SRC_PLUGIN,
+                                          PLUGPULL | CONTRACT,
+                                          PLUGPULL | SRC_PLUGIN};
     for (const bool allow : {true, false}) {
         for (const int boost : {0, -1, -2}) {
             SCOPED_TRACE(std::string(allow ? "host mode" : "no host mode") + ", boost " + std::to_string(boost));
@@ -853,6 +856,37 @@ TEST_F(SwitchUsbHostRole, ChargerDetectAndOc)
     EXPECT_EQ(oc_map_host(0xffff), 0xffffu);
 }
 
+TEST(SwitchUsbHostShadow, RejectsUnalignedAndCrossSet64BitAccess)
+{
+    constexpr uint64_t kCap = 0x100000ULL;
+    constexpr uint32_t kRuntime = 0x1000u;
+    constexpr uint64_t kSet0 = kCap + kRuntime + 0x20u;
+    constexpr uint64_t kSet1 = kSet0 + 32u;
+    constexpr uint64_t kSet2 = kSet0 + 64u;
+    uint32_t set = 0;
+    uint32_t word = 0;
+
+    // Hardware interrupter 0 and out-of-range interrupter 3 are never shadowed.
+    EXPECT_EQ(shadow_slot(kSet0, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 0);
+    EXPECT_EQ(shadow_slot(kSet0 + 96u, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 0);
+
+    // 32-bit at +28 (last dword of set 2) is in bounds; 64-bit at +28 would cross past shadow[2][7] and is rejected.
+    EXPECT_EQ(shadow_slot(kSet2 + 28u, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 1);
+    EXPECT_EQ(set, 2u);
+    EXPECT_EQ(word, 7u);
+    EXPECT_EQ(shadow_slot(kSet2 + 28u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 0);
+    EXPECT_EQ(shadow_slot(kSet1 + 28u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 0);
+
+    // 64-bit at +24 (ERDP) fits within the 32-byte set.
+    EXPECT_EQ(shadow_slot(kSet2 + 24u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 1);
+    EXPECT_EQ(set, 2u);
+    EXPECT_EQ(word, 6u);
+
+    // Unaligned accesses are rejected.
+    EXPECT_EQ(shadow_slot(kSet1 + 2u, kCap, kRuntime, 1u, 3u, 4u, &set, &word), 0);
+    EXPECT_EQ(shadow_slot(kSet1 + 6u, kCap, kRuntime, 1u, 3u, 8u, &set, &word), 0);
+}
+
 }  // namespace
 
 // bm92t_system_reset_auto(false): only a plugged controller, and only one left as DFP, in DisplayPort mode or after a
@@ -886,4 +920,24 @@ TEST(SwitchPdPolicy, FaultResetsAsBm92txx)
     EXPECT_TRUE(pd_hard_reset(kSrcFault, kInsert));
     EXPECT_FALSE(pd_hard_reset(kSrcFault, kInsert | kFault));
     EXPECT_FALSE(pd_hard_reset(kPlugPull, kInsert));
+}
+
+TEST(SwitchPdPolicy, Sc7AlertWakeArmedAndReleased)
+{
+    EXPECT_TRUE(pd_alert_wake(0));
+    EXPECT_FALSE(pd_alert_wake(1));
+    for (int stuck = 0; stuck < 2; ++stuck) {
+        for (int reset = 0; reset < 2; ++reset) {
+            for (int contract = 0; contract < 2; ++contract) {
+                const bool armed = pd_alert_wake(stuck) != 0;
+                const bool read = pd_resume_reads_alert(1, contract, stuck, reset) != 0;
+                if (armed) {
+                    EXPECT_TRUE(read || reset) << "a low line after the wake stays low: stuck " << stuck << " reset "
+                                               << reset << " contract " << contract;
+                }
+                EXPECT_EQ(pd_resume_reads_alert(0, contract, stuck, reset) != 0,
+                          contract != 0 && stuck == 0 && reset == 0);
+            }
+        }
+    }
 }

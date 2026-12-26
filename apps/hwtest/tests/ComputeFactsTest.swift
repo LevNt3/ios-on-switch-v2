@@ -38,9 +38,7 @@ struct ComputeFactsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         guard let function = gpu.library.makeFunction(name: "icb_fold") else { throw TestFailure("no icb_fold") }
         let descriptor = MTLComputePipelineDescriptor()
@@ -82,9 +80,11 @@ struct ComputeFactsTest: HWTest {
             before: before, after: GM20BFacade.counters(of: gpu.device), own: gpu.paths, &metrics
         )
         var wrong: [String] = []
-        if state.maxTotalThreadsPerThreadgroup < 1 || state.maxTotalThreadsPerThreadgroup > 192 { wrong.append("max") }
+        if state.maxTotalThreadsPerThreadgroup < 1 || state
+            .maxTotalThreadsPerThreadgroup > 192 { wrong.append("max") }
         if state.threadExecutionWidth != 32 { wrong.append("width") }
-        if staged.maxTotalThreadsPerThreadgroup < 1 || staged.threadExecutionWidth != 32 { wrong.append("stage_input") }
+        if staged.maxTotalThreadsPerThreadgroup < 1 || staged
+            .threadExecutionWidth != 32 { wrong.append("stage_input") }
         if off > 0 { wrong.append("words") }
         if path != "gm20b" { wrong.append("path") }
         if !failed.1 { wrong.append(failed.0) }

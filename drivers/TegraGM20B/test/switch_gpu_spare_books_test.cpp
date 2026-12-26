@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <vector>
 
-#include "drivers/TegraGM20B/SwitchGpuSpareRecord.h"
+#include "drivers/TegraGM20B/SwitchGpuSpareBooks.h"
 
 namespace
 {
@@ -175,9 +175,10 @@ TEST(SpareBooks, EveryWarmClassIsReadyFromBootUnderTheCap)
 	Pool p;
 	p.refill();
 	for (const switch_gpu_spare_warm &w : SWITCH_GPU_SPARE_WARM)
-		EXPECT_EQ(p.b.ready[classOf(w.bytes)], w.ready) << (w.bytes >> 10) << " KiB";
+		EXPECT_EQ(p.b.ready[slotOf(w.bytes, w.kind)], w.ready) << (w.bytes >> 10) << " KiB";
 	EXPECT_EQ(p.b.held, switch_gpu_spare_warm_bytes());
-	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 0u) << "the warm table is all cached";
+	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 24 * kMiB)
+		<< "the warm table holds one 24 MiB WC spare for system coherent fallbacks";
 	EXPECT_LE(p.peak, kCap);
 }
 
@@ -287,8 +288,8 @@ TEST(SpareBooks, AFullPoolKeepsTheCompositorsChurnedTargets)
 	EXPECT_EQ(churn(true), 1u);
 }
 
-// backboardd's 17,280 KiB BOs ask the 20 MiB class, which has no depth until a miss; the 24 MiB class's spares serve
-// them. A take that kicked the refill only for the asked class left the class it took from short until a miss.
+// A smaller class with no depth (2 MiB) takes from the warm 4 MiB class above it. A take that kicked the refill
+// only for the asked class left the class it took from short until a miss.
 TEST(SpareBooks, ATakeFromALargerClassRefillsThatClass)
 {
 	const auto burst = [](bool kickAskedOnly) {
@@ -296,7 +297,7 @@ TEST(SpareBooks, ATakeFromALargerClassRefillsThatClass)
 		p.kickAskedOnly = kickAskedOnly;
 		p.refill();
 		for (int i = 0; i < 3; ++i) {
-			p.take(17280 * kKiB, true);
+			p.take(2 * kMiB, true);
 			p.settle();
 		}
 		return p.misses;
@@ -333,16 +334,17 @@ TEST(SpareBooks, AFreedBoOfAClassNobodyKeepsGoesBackWhenThePoolIsFull)
 		++p.b.ready[classOf(4 * kMiB)];
 	}
 	const uint64_t before = p.readyBytes();
-	p.free(12 * kMiB);
-	EXPECT_EQ(p.b.ready[classOf(12 * kMiB)], 0);
+	p.free(32 * kMiB);
+	EXPECT_EQ(p.b.ready[classOf(32 * kMiB)], 0);
 	EXPECT_EQ(p.readyBytes(), before);
 	EXPECT_LE(p.b.held, kCap);
 }
 
-TEST(SpareBooks, ASpareServesItsOwnClassAndTheFourAboveIt)
+TEST(SpareBooks, ASpareServesItsOwnClassAndUpToTwiceItsSize)
 {
 	Pool p;
 	p.refill();
+	EXPECT_EQ(switch_gpu_spare_books_take(p.b, classOf(2 * kMiB), true), classOf(4 * kMiB));
 	EXPECT_EQ(switch_gpu_spare_books_take(p.b, classOf(17280 * kKiB), true),
 		  classOf(24 * kMiB));
 	EXPECT_EQ(switch_gpu_spare_books_take(p.b, classOf(300 * kKiB), false),
@@ -357,8 +359,9 @@ TEST(SpareBooks, TheTwoKindsNeverServeEachOther)
 	p.refill();
 	const uint32_t cached = slotOf(4 * kMiB, SWITCH_GPU_SPARE_CACHED);
 	const uint32_t wc = slotOf(4 * kMiB, SWITCH_GPU_SPARE_WC);
+	const uint16_t cachedBefore = p.b.ready[cached];
 	EXPECT_FALSE(p.take(4 * kMiB, true, SWITCH_GPU_SPARE_WC));
-	EXPECT_EQ(p.b.ready[cached], 2);
+	EXPECT_EQ(p.b.ready[cached], cachedBefore);
 	p.free(4 * kMiB, SWITCH_GPU_SPARE_WC);
 	EXPECT_EQ(p.b.ready[wc], 1);
 	EXPECT_TRUE(p.take(4 * kMiB, true));
@@ -395,53 +398,55 @@ TEST(SpareBooks, BothKindsShareTheCap)
 {
 	Pool p;
 	p.refill();
+	EXPECT_TRUE(p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC));
 	EXPECT_FALSE(p.take(16 * kMiB, false, SWITCH_GPU_SPARE_WC));
-	EXPECT_FALSE(p.take(20 * kMiB, false, SWITCH_GPU_SPARE_WC));
 	p.settle();
 	EXPECT_LE(p.peak, kCap);
-	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 36 * kMiB);
-	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_CACHED) + 36 * kMiB, p.b.held);
+	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_WC), 40 * kMiB);
+	EXPECT_EQ(p.readyBytes(SWITCH_GPU_SPARE_CACHED) + 40 * kMiB, p.b.held);
 	EXPECT_EQ(p.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED)], 2)
 		<< "the compositor's reserve is not ours to give";
 }
 
 // A class asked since takes the room of the ones asked before it, the least recently asked first: here a
-// write-combined spare nobody asked for (a freed system BO's) before the 20 MiB one asked earlier
+// write-combined spare nobody asked for (a freed system BO's) before the 8 MiB one asked earlier
 TEST(SpareBooks, AClassAskedLaterTakesTheRoomOfTheLeastRecentlyAsked)
 {
 	Pool p;
 	p.refill();
-	EXPECT_FALSE(p.take(20 * kMiB, false, SWITCH_GPU_SPARE_WC));
+	EXPECT_FALSE(p.take(8 * kMiB, false, SWITCH_GPU_SPARE_WC));
 	p.settle();
-	EXPECT_EQ(p.b.ready[slotOf(20 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
+	EXPECT_EQ(p.b.ready[slotOf(8 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
 	EXPECT_TRUE(p.take(16 * kMiB, true));
 	EXPECT_TRUE(p.take(16 * kMiB, true));
-	p.free(24 * kMiB, SWITCH_GPU_SPARE_WC);
-	EXPECT_EQ(p.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1) << "kept while it fits";
+	p.free(16 * kMiB, SWITCH_GPU_SPARE_WC);
+	EXPECT_EQ(p.b.ready[slotOf(16 * kMiB, SWITCH_GPU_SPARE_WC)], 1) << "kept while it fits";
 	p.settle();
 	EXPECT_EQ(p.b.ready[slotOf(16 * kMiB, SWITCH_GPU_SPARE_CACHED)], 2);
-	EXPECT_EQ(p.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 0);
-	EXPECT_EQ(p.b.ready[slotOf(20 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
+	EXPECT_EQ(p.b.ready[slotOf(16 * kMiB, SWITCH_GPU_SPARE_WC)], 0);
+	EXPECT_EQ(p.b.ready[slotOf(8 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
 	EXPECT_LE(p.peak, kCap);
 }
 
-// gpu.path.fresh_spare: a 24 MiB Shared buffer, a system BO (the GPU pool refused it as past the client's share), made,
-// freed and made again. Beside the full warm table (96.5 MiB of the 120 MiB cap) a 24 MiB write-combined spare needs
-// 120.5 MiB: its refill takes the room of one warm 4 MiB spare nobody asked for, the smallest that covers the 512 KiB,
-// so the second ask hits.
-TEST(SpareBooks, FreshSpareTakesTheRoomOfAWarmClassNobodyAsked)
+// gpu.path.fresh_spare: a 24 MiB Shared buffer from system memory hits the warm 24 MiB WC spare from boot, while a
+// newly demanded class (8 MiB WC) takes the room of a warm class nobody asked for.
+TEST(SpareBooks, FreshSpareHitsWarmWcFromBootAndNewDemandEvictsUnusedWarm)
 {
 	Pool p;
 	p.refill();
 	for (int round = 0; round < 2; ++round) {
-		p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC);
+		EXPECT_TRUE(p.take(24 * kMiB, false, SWITCH_GPU_SPARE_WC));
 		p.settle();
 		p.free(24 * kMiB, SWITCH_GPU_SPARE_WC);
 		p.settle();
 	}
 	EXPECT_LE(p.peak, kCap);
-	EXPECT_EQ(p.misses, 1u);
-	EXPECT_EQ(p.evicted[slotOf(4 * kMiB, SWITCH_GPU_SPARE_CACHED)], 1u);
+	EXPECT_EQ(p.misses, 0u);
+	EXPECT_FALSE(p.take(8 * kMiB, false, SWITCH_GPU_SPARE_WC));
+	p.settle();
+	EXPECT_LE(p.peak, kCap);
+	EXPECT_EQ(p.b.ready[slotOf(8 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
+	EXPECT_EQ(p.evicted[slotOf(8 * kMiB, SWITCH_GPU_SPARE_CACHED)], 1u);
 	EXPECT_EQ(p.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED)], 2);
 }
 
@@ -451,7 +456,7 @@ TEST(SpareBooks, AnOlderAskNeverTakesTheRoomOfANewerOne)
 {
 	switch_gpu_spare_books b{};
 	switch_gpu_spare_books_init(b);
-	const uint32_t older = slotOf(20 * kMiB, SWITCH_GPU_SPARE_WC);
+	const uint32_t older = slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC);
 	const uint32_t newer = slotOf(16 * kMiB, SWITCH_GPU_SPARE_WC);
 	b.used[older] = 5;
 	b.used[newer] = 9;
@@ -460,11 +465,11 @@ TEST(SpareBooks, AnOlderAskNeverTakesTheRoomOfANewerOne)
 	b.held = 7 * 16 * kMiB;
 	EXPECT_EQ(switch_gpu_spare_books_evictable(b, older, newer), 0);
 	EXPECT_EQ(switch_gpu_spare_books_evict(b, older, 12 * kMiB), SWITCH_GPU_SPARE_NONE);
-	EXPECT_FALSE(switch_gpu_spare_books_fit(b, older, 20 * kMiB, kCap));
+	EXPECT_FALSE(switch_gpu_spare_books_fit(b, older, 24 * kMiB, kCap));
 	EXPECT_NE(switch_gpu_spare_books_refill(b, kCap), older);
 	b.ready[newer] = 6;
 	b.ready[older] = 1;
-	b.held = 6 * 16 * kMiB + 20 * kMiB;
+	b.held = 6 * 16 * kMiB + 24 * kMiB;
 	EXPECT_EQ(switch_gpu_spare_books_evict(b, newer, 12 * kMiB), older)
 		<< "the newer ask takes the older one's room";
 }
@@ -517,36 +522,26 @@ TEST(SpareBooks, TheReplayedDemandPerClass)
 	replayDemand(twice);
 	replayDemand(twice);
 	printDemand("replayed demand, two passes in one boot:", twice);
-	EXPECT_EQ(twice.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1u)
-		<< "the second pass's write-combined ask finds the spare its first miss taught";
+	EXPECT_EQ(twice.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 2u)
+		<< "both passes' write-combined asks hit the warm 24 MiB WC spare";
 	EXPECT_LE(p.peak, kCap);
-	EXPECT_EQ(p.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 0u)
-		<< "a class's first ask of a boot misses without a record";
-	EXPECT_EQ(p.served[slotOf(20 * kMiB, SWITCH_GPU_SPARE_CACHED)], 10u);
+	EXPECT_EQ(p.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1u)
+		<< "the warm 24 MiB WC spare serves the first ask from boot";
+	EXPECT_EQ(p.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED)], 13u);
 }
 
-// The next boot, seeded from this one's record: fresh_spare's write-combined class is ready from boot, and the warm
-// 24 MiB pair an app's launch target and the compositor share stays, since this boot asked it (a seed of the
-// write-combined class alone left the pair one short and the launch target's first ask hit the compositor's reserve)
-TEST(SpareBooks, ASeededBootServesFreshSpareAndKeepsTheLaunchTargetsPair)
+TEST(SpareBooks, ReservedWarmClassRefillsBeforeOtherWarmClassesAndNeverEvicts)
 {
-	Pool first;
-	first.refill();
-	replayDemand(first);
-	std::vector<uint8_t> record(SWITCH_GPU_SPARE_RECORD_BYTES);
-	record.resize(switch_gpu_spare_record_encode(first.b, record.data()));
-	Pool next;
-	ASSERT_GT(
-		switch_gpu_spare_record_seed(next.b, record.data(), uint32_t(record.size()), kCap),
-		0u);
-	next.refill();
-	EXPECT_EQ(next.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1);
-	EXPECT_EQ(next.b.ready[slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED)], 2);
-	EXPECT_LE(next.peak, kCap);
-	replayDemand(next);
-	printDemand("replayed demand, the boot after (seeded):", next);
-	EXPECT_EQ(next.served[slotOf(24 * kMiB, SWITCH_GPU_SPARE_WC)], 1u);
-	EXPECT_EQ(next.misses, 0u);
+	Pool p;
+	const uint32_t reserved24 = slotOf(24 * kMiB, SWITCH_GPU_SPARE_CACHED);
+	const uint32_t first = switch_gpu_spare_books_refill(p.b, kCap);
+	EXPECT_EQ(first, reserved24);
+	p.refill();
+	EXPECT_EQ(p.b.ready[reserved24], 2);
+	EXPECT_FALSE(p.take(32 * kMiB, false, SWITCH_GPU_SPARE_WC));
+	p.settle();
+	EXPECT_EQ(p.b.ready[reserved24], 2);
+	EXPECT_EQ(p.evicted[reserved24], 0u);
 }
 
 }  // namespace

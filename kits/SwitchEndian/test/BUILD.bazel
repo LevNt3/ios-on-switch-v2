@@ -1,0 +1,14 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+lint_files()
+
+host_test(
+    name = "switch_endian_test",
+    srcs = [
+        "switch_endian_test.cpp",
+        "//kits/SwitchEndian:SwitchEndian.h",
+        "//kits/SwitchEndian:SwitchHash.h",
+        "//kits/SwitchEndian:SwitchHex.h",
+    ],
+)

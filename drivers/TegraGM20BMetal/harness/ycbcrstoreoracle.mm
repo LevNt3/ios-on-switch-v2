@@ -16,7 +16,6 @@
 #include <random>
 #include <vector>
 
-#include "pack_source.h"
 #include "ycbcr_oracle.h"
 
 namespace {
@@ -142,22 +141,9 @@ int main(int argc, char **argv)
             return 2;
         }
         Gpu g;
-        g.dev = MTLCreateSystemDefaultDevice();
-        g.q = [g.dev newCommandQueue];
-        NSError *e = nil;
-        g.lib = [g.dev newLibraryWithSource:kValues options:nil error:&e];
-        NSString *dir = @(argv[1]);
-        NSString *src = packSource(dir, @"ycbcr_store.metal");
-        MTLCompileOptions *exact = [MTLCompileOptions new];
-        exact.mathMode = MTLMathModeSafe;
-        g.store = src ? [g.dev newLibraryWithSource:src options:exact error:&e] : nil;
-        if (!g.lib || !g.store) {
-            fprintf(stderr, "libraries: %s\n", e.localizedDescription.UTF8String);
-            return 1;
-        }
         uint16_t encode[gm20b::kYcbcrSrgbSteps + 1];
-        gm20b::ycbcrSrgbEncodeTable(kKnots, encode);
-        g.encode = [g.dev newBufferWithBytes:encode length:sizeof encode options:MTLResourceStorageModeShared];
+        if (!g.init(kValues, @(argv[1]), encode))
+            return 1;
         std::vector<Config> configs = {{540, '420v', nullptr}, {540, '420f', nullptr}, {541, '422v', nullptr},
                                        {541, '422f', nullptr}, {543, 'x420', nullptr}, {543, 'xf20', nullptr},
                                        {544, 'x422', nullptr}, {544, 'xf22', nullptr}};
@@ -179,12 +165,7 @@ int main(int argc, char **argv)
         uint32_t passes = 0, bad = 0, routeBad = 0;
         for (const Config &c : configs) {
             Surface s = makeSurface(c);
-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(c.format)
-                                                                                         width:W
-                                                                                        height:H
-                                                                                     mipmapped:NO];
-            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-            id<MTLTexture> t = s.s ? [g.dev newTextureWithDescriptor:d iosurface:s.s plane:0] : nil;
+            id<MTLTexture> t = g.surfaceTarget(c, s.s);
             id<MTLRenderPipelineState> floats = g.state(g.lib, @"strip", @"floats", MTLPixelFormat(c.format)),
                                        halves = g.state(g.lib, @"strip", @"halves", MTLPixelFormat(c.format));
             const char fc[5] = {char(c.fourcc >> 24), char(c.fourcc >> 16), char(c.fourcc >> 8), char(c.fourcc), 0};

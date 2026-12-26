@@ -1,0 +1,72 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBCXX = "/usr/lib/libc++.1.dylib"
+
+_LIBCXXABI = "/usr/lib/libc++abi.dylib"
+
+a64x_dsc_splice(
+    name = "libcxx",
+    srcs = ["libcxx_fast.S"],
+    hdrs = ["//translate/arm64e/native:pthread_mutex_fast.h"],
+    entries = [
+        _LIBCXX + " __ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc 0 d503237f _switch_cxx_string_push_back",
+        _LIBCXX + " __ZNSt3__113__hash_memoryEPKvm 0 d503237f _switch_cxx_hash_memory",
+        _LIBCXX + " __ZNSt3__115recursive_mutex4lockEv 0 d503237f _switch_cxx_rmutex_lock",
+        _LIBCXX + " __ZNSt3__115recursive_mutex6unlockEv 0 d503237f _switch_cxx_rmutex_unlock",
+        _LIBCXX + " __ZNSt3__115recursive_mutex8try_lockEv 0 d503237f _switch_cxx_rmutex_try_lock",
+        _LIBCXX + " __ZNSt3__119__shared_weak_count10__add_weakEv 0 91004008 _switch_cxx_add_weak",
+        _LIBCXX + " __ZNSt3__119__shared_weak_count12__add_sharedEv 0 91002008 _switch_cxx_add_shared",
+        _LIBCXX + " __ZNSt3__119__shared_weak_count14__release_weakEv 0 91004008 _switch_cxx_release_weak",
+        _LIBCXX + " __ZNSt3__119__shared_weak_count16__release_sharedEv 0 d503237f _switch_cxx_release_shared",
+        _LIBCXX + " __ZNSt3__119__shared_weak_count4lockEv 0 91002008 _switch_cxx_weak_lock",
+        _LIBCXX + " __ZNSt3__15mutex4lockEv 0 d503237f _switch_cxx_mutex_lock",
+        _LIBCXX + " __ZNSt3__15mutex6unlockEv 0 d503237f _switch_cxx_mutex_unlock",
+        _LIBCXX + " __ZNSt3__15mutex8try_lockEv 0 d503237f _switch_cxx_mutex_try_lock",
+    ],
+    imports = [
+        "_dsc_cxx_cityhash64 " + _LIBCXX + " - 197bba4e4 f100805f 0",
+        "_dsc_cxx_mutex_lock_slow " + _LIBCXX + " __ZNSt3__15mutex4lockEv 0 d503237f 4",
+        "_dsc_cxx_mutex_try_lock_slow " + _LIBCXX + " __ZNSt3__15mutex8try_lockEv 0 d503237f 4",
+        "_dsc_cxx_rmutex_err_str " + _LIBCXX + " - 197c21f21 0 0",
+        "_dsc_cxx_string_push_back_slow " + _LIBCXX + " __ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc 0 d503237f 4",
+        "_dsc_cxx_stub_pm_lock " + _LIBCXX + " - 198111f80 d024f251 0",
+        "_dsc_cxx_stub_pm_trylock " + _LIBCXX + " - 1981357b0 90f42070 0",
+        "_dsc_cxx_stub_pm_unlock " + _LIBCXX + " - 198111f90 d024f251 0",
+        "_dsc_cxx_throw_system_error " + _LIBCXX + " - 197bc3f94 d503237f 0",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "libcxxabi",
+    srcs = ["libcxxabi_fast.S"],
+    entries = [
+        _LIBCXXABI + " ___cxa_decrement_exception_refcount 0 d503237f _switch_cxa_dec_exc_refcount",
+        _LIBCXXABI + " ___cxa_guard_abort 0 d503237f _switch_cxa_guard_abort",
+        _LIBCXXABI + " ___cxa_guard_acquire 0 d503237f _switch_cxa_guard_acquire",
+        _LIBCXXABI + " ___cxa_guard_release 0 d503237f _switch_cxa_guard_release",
+        _LIBCXXABI + " ___cxa_increment_exception_refcount 0 b4000080 _switch_cxa_inc_exc_refcount",
+    ],
+    imports = [
+        "_dsc_abi_free_exc " + _LIBCXXABI + " - 2c770ca24 b0098a88 0",
+        "_dsc_abi_pc_broadcast " + _LIBCXXABI + " - 2c80e0db0 90052351 0",
+        "_dsc_abi_pm_lock " + _LIBCXXABI + " - 2c80cd5d0 f00523d1 0",
+        "_dsc_abi_pm_unlock " + _LIBCXXABI + " - 2c80cd5e0 f00523d1 0",
+        "_dsc_cxa_guard_acquire_slow " + _LIBCXXABI + " ___cxa_guard_acquire 0 d503237f 4",
+        "_dsc_cxa_guard_cv " + _LIBCXXABI + " - 2daeac040 0 0",
+        "_dsc_cxa_guard_mutex " + _LIBCXXABI + " - 2daeac070 0 0",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "cxx_test",
+    srcs = ["cxx_test.cpp"],
+    data = [
+        ":libcxx",
+        ":libcxxabi",
+    ],
+)

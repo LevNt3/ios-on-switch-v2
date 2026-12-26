@@ -31,11 +31,6 @@ uint64_t flag(id<MTLDevice> device, const char *selector)
     return ((BOOL (*)(id, SEL))objc_msgSend)(device, sel_registerName(selector));
 }
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 void expectRaw(id<MTLDevice> device, id<MTLCommandBuffer> cb)
 {
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << text(cb.error);

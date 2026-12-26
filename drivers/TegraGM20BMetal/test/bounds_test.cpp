@@ -647,4 +647,160 @@ TEST(GM20BRegion, MeetsTilesGroupsSameTileWritesAndElidesDisjointTiles)
     EXPECT_FALSE(written.meetsTiles(outDisjoint));
 }
 
+TEST(GM20BRegion, NonOverlappingQuadsAcceptsDisjointMultiQuadBatchesAndRestartStrips)
+{
+    std::vector<float> v = positions({
+        {10, 10},
+        {90, 10},
+        {10, 90},
+        {90, 90},  // quad 0
+        {120, 10},
+        {200, 10},
+        {120, 90},
+        {200, 90},  // quad 1 (disjoint)
+        {50, 50},
+        {150, 50},
+        {50, 150},
+        {150, 150},  // quad 2 (overlaps quad 0 and quad 1)
+    });
+    std::vector<float> dummy;
+    gm20b::DrawGeometry g = quad(dummy, 0, 0, 10, 10);
+    g.positions.base = reinterpret_cast<const uint8_t *>(v.data());
+    g.positionBytes = v.size() * sizeof(float);
+
+    const uint16_t twoDisjointList[12] = {0, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6};
+    g.indices = reinterpret_cast<const uint8_t *>(twoDisjointList);
+    g.indexSize = 2;
+    g.count = 12;
+    g.strip = false;
+    gm20b::WrittenRegion::Analysis disjointList(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(disjointList, true));
+
+    const uint16_t twoOverlappingList[12] = {0, 1, 2, 1, 3, 2, 8, 9, 10, 9, 11, 10};
+    g.indices = reinterpret_cast<const uint8_t *>(twoOverlappingList);
+    gm20b::WrittenRegion::Analysis overlapList(g);
+    EXPECT_FALSE(gm20b::WrittenRegion::nonOverlappingQuads(overlapList, true));
+
+    const uint16_t restartStrips[9] = {0, 1, 2, 3, 0xffff, 4, 5, 6, 7};
+    g.indices = reinterpret_cast<const uint8_t *>(restartStrips);
+    g.count = 9;
+    g.strip = true;
+    gm20b::WrittenRegion::Analysis disjointStrips(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(disjointStrips, false));
+
+    const uint16_t indexedQuadStrip[4] = {0, 1, 2, 3};
+    g.indices = reinterpret_cast<const uint8_t *>(indexedQuadStrip);
+    g.count = 4;
+    gm20b::WrittenRegion::Analysis singleIndexedStrip(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(singleIndexedStrip, false));
+}
+
+TEST(GM20BRegion, NonOverlappingQuadsAcceptsPlanarMeshesAndRejectsSelfOverlap)
+{
+    // 3x3 9-patch grid (18 triangles) sharing edges and vertices across adjacent cells.
+    std::vector<Corner> gridPts;
+    const float xs[4] = {10, 40, 200, 230};
+    const float ys[4] = {20, 50, 170, 200};
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            gridPts.push_back({xs[c], ys[r]});
+    std::vector<float> gridMem = positions(gridPts);
+    std::vector<uint16_t> gridIdx;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const uint16_t v00 = uint16_t(r * 4 + c);
+            const uint16_t v10 = uint16_t(v00 + 1);
+            const uint16_t v01 = uint16_t(v00 + 4);
+            const uint16_t v11 = uint16_t(v01 + 1);
+            gridIdx.insert(gridIdx.end(), {v00, v10, v11, v00, v11, v01});
+        }
+    }
+    std::vector<float> dummy;
+    gm20b::DrawGeometry g = quad(dummy, 0, 0, 10, 10);
+    g.positions.base = reinterpret_cast<const uint8_t *>(gridMem.data());
+    g.positionBytes = gridMem.size() * sizeof(float);
+    g.indices = reinterpret_cast<const uint8_t *>(gridIdx.data());
+    g.indexSize = 2;
+    g.count = uint32_t(gridIdx.size());
+    g.strip = false;
+    gm20b::WrittenRegion::Analysis ninePatch(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(ninePatch, true));
+
+    // Odd triangle count (9-triangle convex rounded-rect polygon strip of 11 vertices).
+    std::vector<float> polyMem = positions({
+        {40, 20},
+        {160, 20},
+        {20, 40},
+        {180, 40},
+        {20, 140},
+        {180, 140},
+        {40, 160},
+        {160, 160},
+        {70, 175},
+        {130, 175},
+        {100, 185},
+    });
+    g.positions.base = reinterpret_cast<const uint8_t *>(polyMem.data());
+    g.positionBytes = polyMem.size() * sizeof(float);
+    g.indices = nullptr;
+    g.indexSize = 0;
+    g.count = 11;
+    g.strip = true;
+    gm20b::WrittenRegion::Analysis polyStrip(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(polyStrip, false));
+
+    // Degenerate-stitched strip joining two disjoint quads (10 vertices -> 2 quads + 4 zero-area stitches).
+    std::vector<float> stitchMem = positions({
+        {10, 10},
+        {90, 10},
+        {10, 90},
+        {90, 90},
+        {90, 90},
+        {120, 10},
+        {120, 10},
+        {200, 10},
+        {120, 90},
+        {200, 90},
+    });
+    g.positions.base = reinterpret_cast<const uint8_t *>(stitchMem.data());
+    g.positionBytes = stitchMem.size() * sizeof(float);
+    g.count = 10;
+    gm20b::WrittenRegion::Analysis stitched(g);
+    EXPECT_TRUE(gm20b::WrittenRegion::nonOverlappingQuads(stitched, false));
+
+    // Self-overlapping strip foldback must still be rejected.
+    std::vector<float> foldBack = positions({
+        {10, 10},
+        {90, 10},
+        {10, 90},
+        {90, 90},
+        {30, 50},
+        {90, 120},
+    });
+    g.positions.base = reinterpret_cast<const uint8_t *>(foldBack.data());
+    g.positionBytes = foldBack.size() * sizeof(float);
+    g.count = 6;
+    gm20b::WrittenRegion::Analysis foldedStrip(g);
+    EXPECT_FALSE(gm20b::WrittenRegion::nonOverlappingQuads(foldedStrip, false));
+}
+
+TEST(GM20BRegion, RopLayersTrackDisjointRectanglesIndependently)
+{
+    gm20b::WrittenRegion written;
+    const gm20b::PixelBox left = {0, 0, 100, 100};
+    const gm20b::PixelBox right = {200, 0, 300, 100};
+    const gm20b::PixelBox overlapLeft = {50, 50, 150, 150};
+    written.addRopLayer(0, left);
+    written.addRopLayer(0, left);
+    EXPECT_EQ(written.ropLayersAt(0, left), 2u);
+    EXPECT_EQ(written.ropLayersAt(0, right), 0u);
+    EXPECT_EQ(written.ropLayersAt(0, overlapLeft), 2u);
+    written.addRopLayer(0, right);
+    EXPECT_EQ(written.ropLayersAt(0, right), 1u);
+    written.clear();
+    EXPECT_EQ(written.ropLayersAt(0, left), 2u) << "fetch barrier clears written boxes, not ROP layers";
+    written.clearRopLayers();
+    EXPECT_EQ(written.ropLayersAt(0, left), 0u);
+}
+
 }  // namespace

@@ -8,7 +8,9 @@ extern "C" {
 
 enum {
 	SWITCH_GPU_BACKING_MEMORY_FIXED = 1u << 0,
-	SWITCH_GPU_BACKING_MEMORY_SMMU = 1u << 1
+	SWITCH_GPU_BACKING_MEMORY_SMMU = 1u << 1,
+	SWITCH_GPU_BACKING_HINT64_BYTES = 64u << 10,
+	SWITCH_GPU_BACKING_HINT64_PAGES = SWITCH_GPU_BACKING_HINT64_BYTES / 4096u
 };
 
 typedef int (*switch_gpu_backing_create_fn)(const uint64_t *, uint32_t, void **, uint32_t *);
@@ -32,6 +34,9 @@ int switch_gpu_backing_memory_existing_or_direct(struct switch_gpu_backing *back
 						 void **object);
 
 void switch_gpu_backing_mark_direct_pa(struct switch_gpu_backing *backing);
+
+uint32_t switch_gpu_backing_hint64_blocks(const uint64_t *pages, uint32_t page_count);
+bool switch_gpu_backing_is_hint64_aligned(struct switch_gpu_backing *backing);
 
 #ifdef __cplusplus
 }

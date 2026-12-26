@@ -341,23 +341,35 @@ inline uint32_t switchSdPowerWriteAddress(const SwitchSdExtFunction &power, uint
     return 0;
 }
 
-// Performance Enhancement register set (Table 5-30), from its first byte. Byte 6 "CQ Support and Depth": 00h none,
-// 01h-1Fh depth 2-32, 20h-FFh reserved (read as none). The second 256 bytes are the host's: 257 FX_EVENT enable, 258
-// maintenance enables, 260 Cache Enable (bit 0), 261 Flush Cache (bit 0: the host sets it, the card clears it when the
-// flush is done, busy on DAT0 meanwhile, at most 1 s: 4.17), 262 CQ control (read for identification only).
-constexpr uint32_t kSdPerfCqSupport = 6, kSdPerfCacheControl = 260, kSdPerfFlushControl = 261, kSdPerfCqControl = 262;
+// Performance Enhancement register set (Table 5-30), from its first byte: byte 1 FX_EVENT support (bit 0), byte 2
+// maintenance support (bit 0 card-initiated, bit 1 host-initiated), byte 3 card maintenance urgency (bits [1:0]),
+// byte 4 cache support (bit 0), byte 6 "CQ Support and Depth" (00h none, 01h-1Fh depth 2-32, 20h-FFh reserved).
+// Host control bytes: 257 FX_EVENT enable (bit 0), 258 maintenance enables (bit 0 card, bit 1 host), 259 start
+// host-initiated maintenance (bit 0: host sets 1 to start, card clears 0 when done, 0 to break), 260 Cache Enable
+// (bit 0), 261 Flush Cache (bit 0: host sets 1, card clears 0 when done, busy on DAT0 meanwhile, at most 1 s: 4.17),
+// 262 CQ control (read for identification only).
+constexpr uint32_t kSdPerfMaintUrgency = 3, kSdPerfCqSupport = 6;
+constexpr uint32_t kSdPerfFxEnable = 257, kSdPerfMaintControl = 258, kSdPerfHostMaintStart = 259;
+constexpr uint32_t kSdPerfCacheControl = 260, kSdPerfFlushControl = 261, kSdPerfCqControl = 262;
 constexpr uint32_t kSdPerfLength = kSdPerfCqControl + 1;
+constexpr uint8_t kSdFxEventEnable = 1u << 0;
+constexpr uint8_t kSdCardMaintEnable = 1u << 0, kSdHostMaintEnable = 1u << 1;
+constexpr uint8_t kSdMaintEnableMask = kSdCardMaintEnable | kSdHostMaintEnable;
+constexpr uint8_t kSdHostMaintStart = 1u << 0;
+constexpr uint8_t kSdMaintUrgencyMask = 0x03u;
 constexpr uint8_t kSdCacheEnable = 1, kSdFlushCache = 1;
 constexpr uint64_t kSdFlushCacheLimitNs = 1500000000ULL;
 constexpr uint32_t kSdFlushCacheSleepMs = 1;
+constexpr uint32_t kSdR1FxEvent = 1u << 6;
 constexpr uint32_t kSdR1Errors = 0xfdf90008u;
 
 struct SwitchSdPerf {
     uint8_t revision;
     bool fxEvent, cardMaintenance, hostMaintenance, cache;
-    uint8_t cqDepth;                                              // 0 none, else 2..32
-    uint8_t taskErrors;                                           // bytes 8-15 nonzero
-    uint8_t fxEnable, maintenanceEnable, cacheEnable, cqControl;  // bytes 257, 258, 260, 262 as read
+    uint8_t maintUrgency;                                                         // byte 3 bits [1:0]
+    uint8_t cqDepth;                                                              // 0 none, else 2..32
+    uint8_t taskErrors;                                                           // bytes 8-15 nonzero
+    uint8_t fxEnable, maintenanceEnable, hostMaintStart, cacheEnable, cqControl;  // bytes 257..260, 262 as read
 };
 
 inline SwitchSdPerf switchSdParsePerf(const uint8_t *reg)
@@ -367,13 +379,15 @@ inline SwitchSdPerf switchSdParsePerf(const uint8_t *reg)
     p.fxEvent = ((reg[1] & 1) != 0);
     p.cardMaintenance = ((reg[2] & 1) != 0);
     p.hostMaintenance = (reg[2] & 2) != 0;
+    p.maintUrgency = static_cast<uint8_t>(reg[kSdPerfMaintUrgency] & kSdMaintUrgencyMask);
     p.cache = ((reg[4] & 1) != 0);
     p.cqDepth =
         static_cast<uint8_t>(reg[kSdPerfCqSupport] && reg[kSdPerfCqSupport] <= 0x1f ? reg[kSdPerfCqSupport] + 1 : 0);
     for (unsigned i = 8; i < 16; ++i)
         p.taskErrors |= reg[i];
-    p.fxEnable = reg[257];
-    p.maintenanceEnable = reg[258];
+    p.fxEnable = reg[kSdPerfFxEnable];
+    p.maintenanceEnable = reg[kSdPerfMaintControl];
+    p.hostMaintStart = reg[kSdPerfHostMaintStart];
     p.cacheEnable = reg[kSdPerfCacheControl];
     p.cqControl = reg[kSdPerfCqControl];
     return p;
@@ -385,16 +399,238 @@ inline bool switchSdPerfFits(const SwitchSdExtFunction &perf)
     return perf.found && switchSdExtRange(perf.address, kSdPerfLength);
 }
 
-// Permitted Performance Enhancement writes: Cache Enable (byte 260 = 00h or 01h) and Flush Cache (byte 261 = 01h).
+// Permitted Performance Enhancement writes: FX_EVENT enable (byte 257 = 00h/01h), Maintenance enables (byte 258 = mask
+// of card/host enable), Start Host-Initiated Maintenance (byte 259 = 00h/01h), Cache Enable (byte 260 = 00h/01h), and
+// Flush Cache (byte 261 = 01h).
 inline uint32_t switchSdPerfWriteAddress(const SwitchSdExtFunction &perf, uint32_t byte, uint8_t value)
 {
     if (!switchSdPerfFits(perf))
         return 0;
+    if (byte == kSdPerfFxEnable && (value == 0 || value == kSdFxEventEnable))
+        return perf.address + kSdPerfFxEnable;
+    if (byte == kSdPerfMaintControl && (value & kSdMaintEnableMask) == value)
+        return perf.address + kSdPerfMaintControl;
+    if (byte == kSdPerfHostMaintStart && (value == 0 || value == kSdHostMaintStart))
+        return perf.address + kSdPerfHostMaintStart;
     if (byte == kSdPerfFlushControl && value == kSdFlushCache)
         return perf.address + kSdPerfFlushControl;
     if (byte == kSdPerfCacheControl && (value == 0 || value == kSdCacheEnable))
         return perf.address + kSdPerfCacheControl;
     return 0;
+}
+
+enum class SwitchSdFxEventStep : uint8_t {
+    kSkipped,
+    kDone,
+    kBadAddress,
+    kEnableFailed,
+    kReadBackFailed,
+    kNotEnabled,
+};
+
+struct SwitchSdFxEvent {
+    SwitchSdFxEventStep step;
+    int error;
+    uint32_t r1;
+    uint8_t fxEnable;
+};
+
+// SD 6.00 5.8.2 Table 5-30: enable FX_EVENT (byte 257 bit 0 = 1) and verify via read-back.
+template <typename Bus>
+inline SwitchSdFxEvent switchSdEnableFxEvent(bool havePerf, const SwitchSdExtFunction &perfFunc,
+                                             const SwitchSdPerf &perf, Bus &bus)
+{
+    if (!havePerf || !perf.fxEvent)
+        return {SwitchSdFxEventStep::kSkipped, 0, 0, perf.fxEnable};
+    const uint32_t fxAddress = switchSdPerfWriteAddress(perfFunc, kSdPerfFxEnable, kSdFxEventEnable);
+    if (!fxAddress || !switchSdExtRange(fxAddress, 1))
+        return {SwitchSdFxEventStep::kBadAddress, 0, 0, perf.fxEnable};
+    uint32_t r1 = 0;
+    if (const int err = bus.writeByte(perfFunc.fno, fxAddress, kSdFxEventEnable, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdFxEventStep::kEnableFailed, err, r1, perf.fxEnable};
+    uint8_t readBack = 0;
+    r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, fxAddress, 1, &readBack, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdFxEventStep::kReadBackFailed, err, r1, perf.fxEnable};
+    if (!(readBack & kSdFxEventEnable))
+        return {SwitchSdFxEventStep::kNotEnabled, 0, 0, readBack};
+    return {SwitchSdFxEventStep::kDone, 0, 0, readBack};
+}
+
+enum class SwitchSdMaintOnStep : uint8_t {
+    kSkipped,
+    kDone,
+    kBadAddress,
+    kEnableFailed,
+    kReadBackFailed,
+    kNotEnabled,
+};
+
+struct SwitchSdMaintOn {
+    SwitchSdMaintOnStep step;
+    int error;
+    uint32_t r1;
+    uint8_t maintenanceEnable;
+};
+
+template <typename Bus>
+inline SwitchSdMaintOn switchSdEnableMaintBit(bool havePerf, uint8_t bit, const SwitchSdExtFunction &perfFunc,
+                                              const SwitchSdPerf &perf, Bus &bus)
+{
+    const bool supported = (bit == kSdCardMaintEnable) ? perf.cardMaintenance : perf.hostMaintenance;
+    if (!havePerf || !supported)
+        return {SwitchSdMaintOnStep::kSkipped, 0, 0, perf.maintenanceEnable};
+    const uint8_t supportedMask = static_cast<uint8_t>((perf.cardMaintenance ? kSdCardMaintEnable : 0u) |
+                                                       (perf.hostMaintenance ? kSdHostMaintEnable : 0u));
+    const uint8_t value = static_cast<uint8_t>((perf.maintenanceEnable & supportedMask) | bit);
+    const uint32_t maintAddress = switchSdPerfWriteAddress(perfFunc, kSdPerfMaintControl, value);
+    if (!maintAddress || !switchSdExtRange(maintAddress, 1))
+        return {SwitchSdMaintOnStep::kBadAddress, 0, 0, perf.maintenanceEnable};
+    uint32_t r1 = 0;
+    if (const int err = bus.writeByte(perfFunc.fno, maintAddress, value, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdMaintOnStep::kEnableFailed, err, r1, perf.maintenanceEnable};
+    uint8_t readBack = 0;
+    r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, maintAddress, 1, &readBack, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdMaintOnStep::kReadBackFailed, err, r1, perf.maintenanceEnable};
+    if (!(readBack & bit))
+        return {SwitchSdMaintOnStep::kNotEnabled, 0, 0, readBack};
+    return {SwitchSdMaintOnStep::kDone, 0, 0, readBack};
+}
+
+// SD 6.00 5.8.2 Table 5-30: enable Card-Initiated Maintenance (byte 258 bit 0 = 1) and verify via read-back.
+template <typename Bus>
+inline SwitchSdMaintOn switchSdEnableCardMaintenance(bool havePerf, const SwitchSdExtFunction &perfFunc,
+                                                     const SwitchSdPerf &perf, Bus &bus)
+{
+    return switchSdEnableMaintBit(havePerf, kSdCardMaintEnable, perfFunc, perf, bus);
+}
+
+// SD 6.00 5.8.2 Table 5-30: enable Host-Initiated Maintenance (byte 258 bit 1 = 1) and verify via read-back.
+template <typename Bus>
+inline SwitchSdMaintOn switchSdEnableHostMaintenance(bool havePerf, const SwitchSdExtFunction &perfFunc,
+                                                     const SwitchSdPerf &perf, Bus &bus)
+{
+    return switchSdEnableMaintBit(havePerf, kSdHostMaintEnable, perfFunc, perf, bus);
+}
+
+enum class SwitchSdHostMaintStep : uint8_t {
+    kSkipped,
+    kDone,
+    kBadAddress,
+    kEnableFailed,
+    kNotEnabled,
+    kStartFailed,
+    kReadBackFailed,
+    kStillPending,
+};
+
+struct SwitchSdHostMaint {
+    SwitchSdHostMaintStep step;
+    int error;
+    uint32_t r1;
+    uint8_t maintenanceEnable;
+    uint8_t hostMaintStart;
+};
+
+template <typename Bus>
+inline SwitchSdHostMaint switchSdPollHostMaintenance(const SwitchSdExtFunction &perfFunc, Bus &bus)
+{
+    const uint32_t startAddress = switchSdPerfWriteAddress(perfFunc, kSdPerfHostMaintStart, kSdHostMaintStart);
+    if (!startAddress || !switchSdExtRange(startAddress, 1))
+        return {SwitchSdHostMaintStep::kBadAddress, 0, 0, 0, 0};
+    uint8_t status = 0;
+    uint32_t r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, startAddress, 1, &status, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdHostMaintStep::kReadBackFailed, err, r1, 0, 0};
+    if (!(status & kSdHostMaintStart))
+        return {SwitchSdHostMaintStep::kDone, 0, 0, 0, status};
+    return {SwitchSdHostMaintStep::kStillPending, 0, 0, 0, status};
+}
+
+template <typename Bus>
+inline SwitchSdHostMaint switchSdEnsureHostMaintEnabled(uint32_t enableAddress, const SwitchSdExtFunction &perfFunc,
+                                                        const SwitchSdPerf &perf, Bus &bus, uint8_t *outEnable)
+{
+    uint8_t current = 0;
+    uint32_t r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, enableAddress, 1, &current, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdHostMaintStep::kReadBackFailed, err, r1, perf.maintenanceEnable, 0};
+    if (current & kSdHostMaintEnable) {
+        *outEnable = current;
+        return {SwitchSdHostMaintStep::kDone, 0, 0, current, 0};
+    }
+    const uint8_t keepCard = (perf.cardMaintenance && (current & kSdCardMaintEnable)) ? kSdCardMaintEnable : 0u;
+    const uint8_t next = static_cast<uint8_t>(keepCard | kSdHostMaintEnable);
+    r1 = 0;
+    if (const int err = bus.writeByte(perfFunc.fno, enableAddress, next, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdHostMaintStep::kEnableFailed, err, r1, current, 0};
+    r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, enableAddress, 1, &current, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdHostMaintStep::kReadBackFailed, err, r1, perf.maintenanceEnable, 0};
+    if (!(current & kSdHostMaintEnable))
+        return {SwitchSdHostMaintStep::kNotEnabled, 0, 0, current, 0};
+    *outEnable = current;
+    return {SwitchSdHostMaintStep::kDone, 0, 0, current, 0};
+}
+
+// SD 6.00 5.8.2 Table 5-30: ensure Host-Initiated Maintenance Enable (byte 258 bit 1 = 1), then set Start
+// Host-Initiated Maintenance (byte 259 bit 0 = 1) and poll byte 259 once via CMD48.
+template <typename Bus>
+inline SwitchSdHostMaint switchSdStartHostMaintenance(bool havePerf, const SwitchSdExtFunction &perfFunc,
+                                                      const SwitchSdPerf &perf, Bus &bus)
+{
+    if (!havePerf || !perf.hostMaintenance)
+        return {SwitchSdHostMaintStep::kSkipped, 0, 0, perf.maintenanceEnable, 0};
+    const uint32_t enableAddress = switchSdPerfWriteAddress(perfFunc, kSdPerfMaintControl, kSdHostMaintEnable);
+    const uint32_t startAddress = switchSdPerfWriteAddress(perfFunc, kSdPerfHostMaintStart, kSdHostMaintStart);
+    if (!enableAddress || !startAddress || !switchSdExtRange(enableAddress, 2))
+        return {SwitchSdHostMaintStep::kBadAddress, 0, 0, perf.maintenanceEnable, 0};
+    uint8_t maintEnable = perf.maintenanceEnable;
+    if (!(maintEnable & kSdHostMaintEnable)) {
+        const SwitchSdHostMaint enabled =
+            switchSdEnsureHostMaintEnabled(enableAddress, perfFunc, perf, bus, &maintEnable);
+        if (enabled.step != SwitchSdHostMaintStep::kDone)
+            return enabled;
+    }
+    uint32_t r1 = 0;
+    if (const int err = bus.writeByte(perfFunc.fno, startAddress, kSdHostMaintStart, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdHostMaintStep::kStartFailed, err, r1, maintEnable, 0};
+    SwitchSdHostMaint res = switchSdPollHostMaintenance(perfFunc, bus);
+    res.maintenanceEnable = maintEnable;
+    return res;
+}
+
+enum class SwitchSdMaintUrgencyStep : uint8_t {
+    kSkipped,
+    kDone,
+    kBadAddress,
+    kReadFailed,
+};
+
+struct SwitchSdMaintUrgency {
+    SwitchSdMaintUrgencyStep step;
+    int error;
+    uint32_t r1;
+    uint8_t urgency;  // byte 3 bits [1:0]: 0 none, 1 low, 2 medium, 3 high
+};
+
+// SD 6.00 5.8.2 Table 5-30: read Card Maintenance Urgency (byte 3 bits [1:0]).
+template <typename Bus>
+inline SwitchSdMaintUrgency switchSdReadMaintUrgency(bool havePerf, const SwitchSdExtFunction &perfFunc,
+                                                     const SwitchSdPerf &perf, Bus &bus)
+{
+    if (!havePerf || !perf.hostMaintenance)
+        return {SwitchSdMaintUrgencyStep::kSkipped, 0, 0, 0};
+    if (!switchSdPerfFits(perfFunc) || !switchSdExtRange(perfFunc.address + kSdPerfMaintUrgency, 1))
+        return {SwitchSdMaintUrgencyStep::kBadAddress, 0, 0, 0};
+    uint8_t raw = 0;
+    uint32_t r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, perfFunc.address + kSdPerfMaintUrgency, 1, &raw, &r1);
+        err || (r1 & kSdR1Errors)) {
+        return {SwitchSdMaintUrgencyStep::kReadFailed, err, r1, 0};
+    }
+    return {SwitchSdMaintUrgencyStep::kDone, 0, 0, static_cast<uint8_t>(raw & kSdMaintUrgencyMask)};
 }
 
 enum class SwitchSdCacheOnStep : uint8_t {
@@ -451,10 +687,25 @@ struct SwitchSdFlush {
     uint8_t flushCache;
 };
 
+template <typename Bus> inline SwitchSdFlush switchSdFlushPoll(const SwitchSdExtFunction &perfFunc, Bus &bus)
+{
+    const uint32_t flushAddress = switchSdPerfWriteAddress(perfFunc, kSdPerfFlushControl, kSdFlushCache);
+    if (!flushAddress || !switchSdExtRange(flushAddress, 1))
+        return {SwitchSdFlushStep::kBadAddress, 0, 0, 0};
+    uint8_t status = 0;
+    uint32_t r1 = 0;
+    if (const int err = bus.readBytes(perfFunc.fno, flushAddress, 1, &status, &r1); err || (r1 & kSdR1Errors))
+        return {SwitchSdFlushStep::kReadBackFailed, err, r1, 0};
+    if (!(status & kSdFlushCache))
+        return {SwitchSdFlushStep::kDone, 0, 0, status};
+    return {SwitchSdFlushStep::kStillPending, 0, 0, status};
+}
+
 // SD 6.00 4.17 / 5.7.2.2 / Table 5-30: set Flush Cache (byte 261 bit 0 = 1), wait for CMD49 DAT0 busy end, then
-// confirm bit 0 cleared via CMD48 (required by spec: cards may release DAT0 before flushing asynchronously).
+// check bit 0 once via CMD48. Returns kDone immediately on cards that clear bit 0 before releasing DAT0, or
+// kStillPending when the card flushes asynchronously.
 template <typename Bus>
-inline SwitchSdFlush switchSdFlushCache(bool havePerf, const SwitchSdExtFunction &perfFunc, Bus &bus)
+inline SwitchSdFlush switchSdFlushStart(bool havePerf, const SwitchSdExtFunction &perfFunc, Bus &bus)
 {
     if (!havePerf)
         return {SwitchSdFlushStep::kSkipped, 0, 0, 0};
@@ -464,21 +715,27 @@ inline SwitchSdFlush switchSdFlushCache(bool havePerf, const SwitchSdExtFunction
     uint32_t r1 = 0;
     if (const int err = bus.writeByte(perfFunc.fno, flushAddress, kSdFlushCache, &r1); err || (r1 & kSdR1Errors))
         return {SwitchSdFlushStep::kFlushFailed, err, r1, 0};
+    return switchSdFlushPoll(perfFunc, bus);
+}
+
+template <typename Bus>
+inline SwitchSdFlush switchSdFlushCache(bool havePerf, const SwitchSdExtFunction &perfFunc, Bus &bus)
+{
+    SwitchSdFlush flush = switchSdFlushStart(havePerf, perfFunc, bus);
+    if (flush.step != SwitchSdFlushStep::kStillPending)
+        return flush;
     const uint64_t busyEndedNs = bus.nowNs();
     uint32_t waitMs = kSdFlushCacheSleepMs;
     for (;;) {
-        uint8_t status = 0;
-        r1 = 0;
-        if (const int err = bus.readBytes(perfFunc.fno, flushAddress, 1, &status, &r1); err || (r1 & kSdR1Errors))
-            return {SwitchSdFlushStep::kReadBackFailed, err, r1, 0};
-        if (!(status & kSdFlushCache))
-            return {SwitchSdFlushStep::kDone, 0, 0, status};
         const uint64_t now = bus.nowNs();
         if (now >= busyEndedNs && now - busyEndedNs >= kSdFlushCacheLimitNs)
-            return {SwitchSdFlushStep::kStillPending, 0, 0, status};
+            return flush;
         bus.sleepMs(waitMs);
         if (waitMs < 16u)
             waitMs *= 2u;
+        flush = switchSdFlushPoll(perfFunc, bus);
+        if (flush.step != SwitchSdFlushStep::kStillPending)
+            return flush;
     }
 }
 

@@ -152,12 +152,13 @@ uint32_t gClockKHz = SWITCH_ENGINE_PLLP_KHZ;
 bool gUp, gAttached = true;
 TegraVICBuffer gConfig, gFilter;
 
-const char *falconState()
+const char *falconState(char *text, size_t size)
 {
-    static char text[160];
-    if (gUp && !gGate.powered())
-        return "falcon powered off (idle)";
-    return switch_falcon_state(gVic, text, sizeof(text));
+    if (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE) && !gGate.powered()) {
+        snprintf(text, size, "falcon powered off (idle)");
+        return text;
+    }
+    return switch_falcon_state(gVic, text, size);
 }
 
 // One physically contiguous buffer below 4 GiB, zeroed and clean in the caches.
@@ -220,12 +221,12 @@ bool smmuSetUp()
 }
 
 // Programs the ASID's directory and points the swgroup at it (also after SC7, which resets the MC).
-bool smmuAttach()
+bool smmuAttach(char *line, size_t size)
 {
     char why[160];
     if (tegra_smmu_attach(kAsid, gDomain.ptb(), TEGRA_SMMU_VIC_ASID, TEGRA_SMMU_TRANSLATION_ENABLE_3, TRANSLATION_VIC,
                           why, sizeof(why))) {
-        snprintf(gLine, sizeof(gLine), "V1 FAIL vic swgroup: %s", why);
+        snprintf(line, size, "V1 FAIL vic swgroup: %s", why);
         return false;
     }
     return true;
@@ -278,36 +279,25 @@ void mbistWorkaround()
     IODelay(1);
 }
 
-bool powerUp(bool *wasOn)
+bool powerUp(bool *wasOn, char *line, size_t size)
 {
     const uint32_t source = switch_engine_clock_source(SWITCH_ENGINE_BUS_C2, &gClockKHz);
-    switch_car_write(CLK_SOURCE_VIC, switch_engine_vic_source(source) | VIC_DIV_1);
-    IODelay(2);
-    if (!switch_engine_power_up(kPower, wasOn)) {
-        snprintf(gLine, sizeof(gLine),
-                 "V1 FAIL partition %u did not come up (PWRGATE_TOGGLE %#x STATUS %#x REMOVE_CLAMPING_CMD %#x "
-                 "CLAMP_STATUS %#x CLK_OUT_ENB_X %#x RST_DEVICES_X %#x)",
-                 kPartition, switch_pmc_read(PWRGATE_TOGGLE), switch_pmc_read(PWRGATE_STATUS),
-                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
-                 switch_pmc_read(switch_engine_power::kPmcClampStatus), switch_car_read(CLK_OUT_ENB_X),
-                 switch_car_read(RST_DEVICES_X));
-        return false;
-    }
-    return true;
+    return switch_engine_power_up_stage(kPower, wasOn, CLK_SOURCE_VIC, switch_engine_vic_source(source) | VIC_DIV_1,
+                                        gVic, nullptr, 0, "V1", CLK_OUT_ENB_X, RST_DEVICES_X, "X", line, size);
 }
 
 // vic_boot's clock gating, then falcon_boot minus its final idle poll: that the firmware runs is shown by V2's OP_DONE
 // increment instead. The falcon fetches through VIC's SMMU domain, where the firmware sits 1:1.
-bool bootFalcon()
+bool bootFalcon(char *line, size_t size)
 {
     switch_mmio_write32(gVic, MISC_PRI_VIC_CG, VIC_CG_BOOT);
     switch (switch_falcon_load(gVic, gFirmware.pa, &gImage)) {
     case SWITCH_FALCON_SCRUBBING:
-        snprintf(gLine, sizeof(gLine), "V1 FAIL IMEM/DMEM scrubbing did not end (DMACTL %#x)",
+        snprintf(line, size, "V1 FAIL IMEM/DMEM scrubbing did not end (DMACTL %#x)",
                  switch_mmio_read32(gVic, SWITCH_FALCON_DMACTL));
         return false;
     case SWITCH_FALCON_DMA:
-        snprintf(gLine, sizeof(gLine), "V1 FAIL firmware DMA did not finish (DMATRFCMD %#x)",
+        snprintf(line, size, "V1 FAIL firmware DMA did not finish (DMATRFCMD %#x)",
                  switch_mmio_read32(gVic, SWITCH_FALCON_DMATRFCMD));
         return false;
     case SWITCH_FALCON_OK:
@@ -346,8 +336,8 @@ int answer(uint32_t id, uint32_t from, const char **stage)
     return ret;
 }
 
-// V2 again on the job syncpoint, after a power-on or a reset: one line in gLine when the falcon does not answer.
-bool proven()
+// V2 again on the job syncpoint, after a power-on or a reset: one line in `line` when the falcon does not answer.
+bool proven(char *line, size_t size)
 {
     const uint32_t from = tegra_host1x_syncpt_read(gSyncpt);
     const char *stage = nullptr;
@@ -355,7 +345,7 @@ bool proven()
     if (!ret)
         return true;
     char state[160];
-    snprintf(gLine, sizeof(gLine), "%s did not answer (%d, syncpoint %u %u->%u); %s", stage, ret, gSyncpt, from,
+    snprintf(line, size, "%s did not answer (%d, syncpoint %u %u->%u); %s", stage, ret, gSyncpt, from,
              tegra_host1x_syncpt_read(gSyncpt), switch_falcon_state(gVic, state, sizeof(state)));
     return false;
 }
@@ -418,6 +408,43 @@ void giveBack()
     switch_dma_free(&gFirmwareDma);
     switch_dma_free(&gArenaDma);
     switch_dma_free(&gTablesDma);
+    gFirmware = {};
+    gArena = {};
+    gTables = {};
+    gConfig = {};
+    gFilter = {};
+    gTailPage = {};
+    gArenaUsed = 0;
+}
+
+void cleanupBringUp(bool parked, uint32_t syncpt, bool errorsStarted, bool jobsStarted, bool cancelStarted,
+                    bool gateStarted)
+{
+    if (gateStarted)
+        gGate.stop();
+    if (cancelStarted)
+        switch_vic_cancel_stop();
+    if (jobsStarted)
+        switch_vic_jobs_stop();
+    if (gPowerLock) {
+        IOLockFree(gPowerLock);
+        gPowerLock = nullptr;
+    }
+    if (errorsStarted)
+        gErrors.stop();
+    if (syncpt) {
+        tegra_host1x_syncpt_free(syncpt);
+        gSyncpt = 0;
+    }
+    if (parked)
+        park();
+    giveBack();
+    if (gMappingLock) {
+        IOLockFree(gMappingLock);
+        gMappingLock = nullptr;
+    }
+    gVic = nullptr;
+    gMc = nullptr;
 }
 
 void bringUp(void *, wait_result_t)
@@ -431,13 +458,14 @@ void bringUp(void *, wait_result_t)
     gMappingLock = IOLockAlloc();
     if (!gVic || !gMc || !gMappingLock || !switch_vic_mapping_start()) {
         IOLog("TegraVIC: V0 FAIL no mapping\n");
+        cleanupBringUp(false, 0, false, false, false, false);
         return;
     }
     gLine[0] = 0;
     const uint64_t began = switch_now_us();
     if (!allocate()) {
         IOLog("TegraVIC: %s\n", gLine[0] ? gLine : "V0 FAIL no configuration slot in the arena");
-        giveBack();
+        cleanupBringUp(false, 0, false, false, false, false);
         return;
     }
     IOLog("TegraVIC: V0 ok firmware %u bytes at %#llx (FCE %#x+%#x), arena %llu KiB at %#llx, %u page tables, in %llu "
@@ -445,10 +473,10 @@ void bringUp(void *, wait_result_t)
           gImage.size, gFirmware.pa, gImage.fce_data, gFceSize, kArenaBytes >> 10, gArena.pa, kTables,
           switch_now_us() - began);
     bool wasOn = false;
-    if (!smmuSetUp() || !smmuAttach() || !powerUp(&wasOn) || !bootFalcon()) {
+    if (!smmuSetUp() || !smmuAttach(gLine, sizeof(gLine)) || !powerUp(&wasOn, gLine, sizeof(gLine)) ||
+        !bootFalcon(gLine, sizeof(gLine))) {
         IOLog("TegraVIC: %s\n", gLine[0] ? gLine : "V1 FAIL");
-        park();
-        giveBack();
+        cleanupBringUp(true, 0, false, false, false, false);
         return;
     }
     IOLog("TegraVIC: V1 ok ASID %u (directory %#llx), partition %u %s, %u kHz, falcon started (OS code %#x+%#x data "
@@ -458,8 +486,7 @@ void bringUp(void *, wait_result_t)
     uint32_t id = 0;
     if (tegra_host1x_syncpt_alloc(&id)) {
         IOLog("TegraVIC: V2 FAIL no syncpoint left\n");
-        park();
-        giveBack();
+        cleanupBringUp(true, 0, false, false, false, false);
         return;
     }
     const uint32_t from = tegra_host1x_syncpt_read(id);
@@ -467,37 +494,38 @@ void bringUp(void *, wait_result_t)
     const uint64_t start = switch_now_us();
     const int ret = answer(id, from, &stage);
     if (ret) {
-        char host[200];
+        const bool submitted = stage && strcmp(stage, "submit") != 0;
+        char host[200], state[160];
         tegra_host1x_describe_channel(TEGRA_HOST1X_CHANNEL_VIC, host, sizeof(host));
         IOLog("TegraVIC: V2 FAIL %s %s syncpoint %u (%u->%u, %d); %s; %s\n", stage,
               ret == TEGRA_HOST1X_ELOST ? "incremented, but no interrupt came for" : "did not increment", id, from,
-              tegra_host1x_syncpt_read(id), ret, falconState(), host);
-        park();
-        giveBack();
+              tegra_host1x_syncpt_read(id), ret, falconState(state, sizeof(state)), host);
+        cleanupBringUp(true, submitted ? 0 : id, false, false, false, false);
         return;
     }
+    char state[160];
     IOLog(
         "TegraVIC: V2 ok host interface and falcon (FCE %u bytes) incremented syncpoint %u %u->%u by interrupt in %llu "
         "us; %s\n",
-        gFceSize, id, from, tegra_host1x_syncpt_read(id), switch_now_us() - start, falconState());
+        gFceSize, id, from, tegra_host1x_syncpt_read(id), switch_now_us() - start, falconState(state, sizeof(state)));
     gSyncpt = id;
     if (!gErrors.start("TegraVIC", kErrorIntid, gVic, falconFailed)) {
         IOLog("TegraVIC: V2 FAIL no falcon error interrupt (INTID %u)\n", kErrorIntid);
-        park();
-        giveBack();
+        cleanupBringUp(true, id, false, false, false, false);
         return;
     }
     gErrors.on();
     gPowerLock = IOLockAlloc();
-    if (!gPowerLock || !switch_vic_jobs_start(gConfig, id, tegra_host1x_syncpt_read(id)) ||
-        !switch_vic_cancel_start(id) || !gGate.start({"TegraVIC", nullptr, gateOn, gateOff}, gPowerLock)) {
+    bool jobsStarted = false, cancelStarted = false, gateStarted = false;
+    if (!gPowerLock || !(jobsStarted = switch_vic_jobs_start(gConfig, id, tegra_host1x_syncpt_read(id))) ||
+        !(cancelStarted = switch_vic_cancel_start(id)) ||
+        !(gateStarted = gGate.start({"TegraVIC", nullptr, gateOn, gateOff}))) {
         IOLog("TegraVIC: V2 FAIL no completion worker or idle timer\n");
-        park();
-        giveBack();
+        cleanupBringUp(true, id, true, jobsStarted, cancelStarted, gateStarted);
         return;
     }
-    gUp = true;
-    tegra_host1x_set_sleep_client(engineSuspend, engineResume);
+    __atomic_store_n(&gUp, true, __ATOMIC_RELEASE);
+    tegra_host1x_set_sleep_client(TEGRA_HOST1X_SLEEP_VIC, engineSuspend, engineResume);
     tegra_host1x_set_strict();
     tegra_vic_publish();  // a FAIL line is its own; the engine stays up, unused
 }
@@ -505,11 +533,13 @@ void bringUp(void *, wait_result_t)
 
 extern "C" void tegra_vic_describe(char *buffer, size_t size)
 {
-#if TEGRA_VIC_STATS
+    char state[160];
+#if TEGRA_VIC_PROBES
     const char *probe = switch_vic_probe_running();
-    snprintf(buffer, size, "%s%s%s", probe, probe[0] ? "; " : "", gVic ? falconState() : "VIC not mapped");
+    snprintf(buffer, size, "%s%s%s", probe, probe[0] ? "; " : "",
+             gVic ? falconState(state, sizeof(state)) : "VIC not mapped");
 #else
-    snprintf(buffer, size, "%s", gVic ? falconState() : "VIC not mapped");
+    snprintf(buffer, size, "%s", gVic ? falconState(state, sizeof(state)) : "VIC not mapped");
 #endif
 }
 
@@ -594,17 +624,24 @@ namespace {
 int gateOn(void *)
 {
     bool wasOn = false;
+    char line[sizeof(gLine)] = {};
+    IOLockLock(gPowerLock);
     gLine[0] = 0;
     if (!gAttached)
-        gAttached = smmuAttach();
-    const bool answered = gAttached && powerUp(&wasOn) && switch_vic_engine_boot();
+        gAttached = smmuAttach(line, sizeof(line));
+    const bool powered = gAttached && powerUp(&wasOn, line, sizeof(line));
+    IOLockUnlock(gPowerLock);
+    const bool answered = powered && switch_vic_engine_boot();
     if (!answered) {
-        IOLog("TegraVIC: power-on FAIL %s; this job fails, the next one powers VIC on again\n",
-              gLine[0] ? gLine : "V1");
+        IOLockLock(gPowerLock);
+        if (!line[0] && gLine[0])
+            memcpy(line, gLine, sizeof(line));
         gErrors.off();
         switch_car_reset_assert(kClock);
         IODelay(2);
         switch_car_clock_disable(kClock);
+        IOLockUnlock(gPowerLock);
+        IOLog("TegraVIC: power-on FAIL %s; this job fails, the next one powers VIC on again\n", line[0] ? line : "V1");
     }
     switch_vic_jobs_resume(answered, tegra_host1x_syncpt_read(gSyncpt));
     return answered ? 0 : -19;
@@ -614,38 +651,55 @@ int gateOff(void *, bool drain)
 {
     if (!switch_vic_jobs_park(drain))
         return SWITCH_ENGINE_GATE_BUSY;
+    IOLockLock(gPowerLock);
     gErrors.off();
+    IOLockUnlock(gPowerLock);
     return switch_engine_power_down(kPower) ? SWITCH_ENGINE_GATE_OFF : -5;
 }
 
-// Sleep (SC7), through TegraHost1x's sleep clients. Suspend powers the engine off once its queued jobs are done and a
-// cancellation under way has released their fences (it waits for the gate lock suspend holds), and drops the swgroup
-// to bypass before host1x saves its syncpoints; new jobs wait for resume. Resume, after host1x is back, programs the
-// SMMU domain again (SC7 resets the MC); the engine is powered on by its next job.
+// Sleep (SC7), through TegraHost1x's sleep clients. Park and drain the job queue and completion worker BEFORE taking
+// the idle gate's lock so an active cancellation cannot deadlock against suspend.
 void engineSuspend()
 {
-    gGate.suspend();
+    switch_vic_jobs_park(true);
     switch_vic_jobs_settle();
+    switch_vic_jobs_drain_completions();
+    gGate.drainAndSuspend();
+    IOLockLock(gPowerLock);
     smmuDetach();
     gAttached = false;
+    IOLockUnlock(gPowerLock);
 }
 
 void engineResume()
 {
-    gLine[0] = 0;
-    const bool attached = smmuAttach();
+    char line[sizeof(gLine)] = {};
+    IOLockLock(gPowerLock);
+    const bool attached = smmuAttach(line, sizeof(line));
     gAttached = attached;
+    IOLockUnlock(gPowerLock);
     if (!attached) {
-        IOLog("TegraVIC: resume FAIL %s; the next job tries again\n", gLine);
+        IOLog("TegraVIC: resume FAIL %s; the next job tries again\n", line);
         switch_vic_jobs_resume(false, tegra_host1x_syncpt_read(gSyncpt));
     }
     gGate.resume();
+    switch_vic_jobs_unsuspend();
 }
 }  // namespace
 
 IOLock *switch_vic_power_lock()
 {
     return gPowerLock;
+}
+
+bool switch_vic_power_hold()
+{
+    return gGate.holdIfPowered();
+}
+
+void switch_vic_power_release()
+{
+    gGate.release();
 }
 
 bool switch_vic_engine_powered()
@@ -674,20 +728,33 @@ bool switch_vic_engine_reset(bool *drained)
     gErrors.lostCheckStart();
     *drained = switch_engine_power::flush(kPower);
     gErrors.lostCheckEnd();
+    char line[sizeof(gLine)] = {};
+    IOLockLock(gPowerLock);
     gErrors.off();
     switch_falcon_error_clear(gVic);
     switch_car_reset_assert(kClock);
     IODelay(10);
     bool wasOn = false;
-    gLine[0] = 0;
-    return powerUp(&wasOn);
+    const bool up = powerUp(&wasOn, line, sizeof(line));
+    if (up)
+        gLine[0] = 0;
+    else
+        memcpy(gLine, line, sizeof(gLine));
+    IOLockUnlock(gPowerLock);
+    return up;
 }
 
 bool switch_vic_engine_boot()
 {
-    const bool booted = bootFalcon() && proven();
-    if (booted)
+    char line[sizeof(gLine)] = {};
+    const bool booted = bootFalcon(line, sizeof(line)) && proven(line, sizeof(line));
+    if (booted) {
         gErrors.on();
+    } else if (line[0]) {
+        IOLockLock(gPowerLock);
+        memcpy(gLine, line, sizeof(gLine));
+        IOLockUnlock(gPowerLock);
+    }
     return booted;
 }
 
@@ -724,13 +791,5 @@ extern "C" void switch_vic_power_lost(void)
 extern "C" int tegra_vic_probe(void)
 {
     static volatile int started;
-    if (__atomic_exchange_n(&started, 1, __ATOMIC_SEQ_CST))
-        return 0;
-    thread_t thread = nullptr;
-    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
-        IOLog("TegraVIC: could not start the bring-up thread\n");
-        return -1;
-    }
-    thread_deallocate(thread);
-    return 0;
+    return switch_engine_probe_start(&started, bringUp, "TegraVIC");
 }

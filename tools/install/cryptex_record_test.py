@@ -8,16 +8,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.install import cryptex_record, populate
+from tools.install import cryptex_record, host, populate
 
 SHA = 'ab' * 32
-
-
-class Log:
-    def __call__(self, *parts: object) -> None:
-        pass
-
-    quiet = __call__
+Log = host.MemoryLog
 
 
 class CryptexRecordTest(unittest.TestCase):

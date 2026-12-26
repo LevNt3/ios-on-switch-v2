@@ -107,16 +107,16 @@ static void bpmp_return_data(const struct mail_ops *ops,
 	struct mb_data *p;
 	int flags;
 
-	if (sz > MSG_DATA_MIN_SZ) {
-		WARN_ON(1);
+	if (sz < 0 || sz > MSG_DATA_MIN_SZ) {
 		return;
 	}
 
 	p = channel_area[ch].ob;
-	p->code = code;
-	memcpy(p->data, data, sz);
+	writel_relaxed((u32)code, &p->code);
+	if (data && sz > 0)
+		memcpy_toio(p->data, data, (size_t)sz);
 
-	flags = channel_area[ch].ib->flags;
+	flags = (int)readl(&channel_area[ch].ib->flags);
 	bpmp_ack_master(ch, flags);
 	if (flags & RING_DOORBELL)
 		bpmp_ring_doorbell(ch);
@@ -171,13 +171,15 @@ static int bpmp_connect(const struct channel_cfg *cfg,
 	if (!atomics)
 		return -ENODEV;
 
-	arb_sema = of_iomap(of_node, 1);
-	if (!arb_sema)
+	void __iomem *sema = of_iomap(of_node, 1);
+	if (!sema)
 		return -ENODEV;
 
 	/* handshake */
-	if (!readl(arb_sema + STA_OFFSET))
+	if (!readl(sema + STA_OFFSET))
 		return -ENODEV;
+
+	__atomic_store_n(&arb_sema, sema, __ATOMIC_RELEASE);
 
 	chmask = cfg->channel_mask;
 
@@ -203,7 +205,9 @@ static int bpmp_connect(const struct channel_cfg *cfg,
 /* SWITCH: the semaphore's whole status word, for the sleep path (TegraBPMP.h tegra_bpmp_semaphore). */
 u32 tegra_bpmp_semaphore(void)
 {
-	return arb_sema ? __raw_readl(arb_sema + STA_OFFSET) : 0;
+	void __iomem *sema = __atomic_load_n(&arb_sema, __ATOMIC_ACQUIRE);
+
+	return sema ? __raw_readl(sema + STA_OFFSET) : 0;
 }
 
 const struct mail_ops t210_mail_ops = {

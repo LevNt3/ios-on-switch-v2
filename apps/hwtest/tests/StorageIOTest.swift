@@ -28,9 +28,7 @@ struct StorageIOTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let read = KernelSysctl.string(Self.sysctl)
         guard case .value(let boot) = read, boot != "down" else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(read.error))
-            return .skip(KernelSysctl.unreadable(Self.sysctl, read.error, flag: "--//bazel:stats_io"), metrics)
+            return KernelSysctl.skipOutcome(Self.sysctl, read.error, flag: "--//bazel:stats_io")
         }
         let url = Disk.file("io.bin")
         defer { try? FileManager.default.removeItem(at: url) }

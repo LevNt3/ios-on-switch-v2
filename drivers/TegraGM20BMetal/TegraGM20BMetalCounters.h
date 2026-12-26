@@ -14,6 +14,12 @@
 }
 @end
 
+@interface SwitchMetalDevice (Counters)
+- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithLength:(NSUInteger)length
+                                                         label:(NSString *)label
+                                                         error:(NSError **)error;
+@end
+
 // mach_absolute_time in nanoseconds, the domain of every sample
 uint64_t gm20bHostNanoseconds();
 
@@ -50,13 +56,41 @@ public:
     explicit SwitchMetalCounterEmit(gm20b::CommandBuffer &rc) : rc_(rc)
     {}
 
-    bool at(size_t position) const;
-    void started(size_t position, gm20b::RenderEncoder &e);
-    void started(size_t position, gm20b::ComputeEncoder &e);
-    void started(size_t position, gm20b::BlitEncoder &e);
-    void ended(size_t position);
+    bool at(size_t position) const
+    {
+        return __builtin_expect(first_ != last_, 0) && atSlow(position);
+    }
+
+    void started(size_t position, gm20b::RenderEncoder &e)
+    {
+        if (__builtin_expect(first_ != last_, 0))
+            startedSlow(position, e);
+    }
+
+    void started(size_t position, gm20b::ComputeEncoder &e)
+    {
+        if (__builtin_expect(first_ != last_, 0))
+            startedSlow(position, e);
+    }
+
+    void started(size_t position, gm20b::BlitEncoder &e)
+    {
+        if (__builtin_expect(first_ != last_, 0))
+            startedSlow(position, e);
+    }
+
+    void ended(size_t position)
+    {
+        if (__builtin_expect(first_ != last_, 0))
+            endedSlow(position);
+    }
 
 private:
+    bool atSlow(size_t position) const;
+    void startedSlow(size_t position, gm20b::RenderEncoder &e);
+    void startedSlow(size_t position, gm20b::ComputeEncoder &e);
+    void startedSlow(size_t position, gm20b::BlitEncoder &e);
+    void endedSlow(size_t position);
     const SwitchMetalCounterMark *begin(size_t position) const;
     const SwitchMetalCounterMark *end(size_t position) const;
     uint64_t take(const SwitchMetalCounterMark &m);

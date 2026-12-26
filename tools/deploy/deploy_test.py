@@ -16,18 +16,10 @@ from pathlib import Path
 from unittest import mock
 
 from tools.deploy import deploy, deployed, joycon_pairing, poster_snapshots, pull_logs, ssh_keys, system_apps
-from tools.install import bootstrap, bootstrap_migration, card as cards, renamed
+from tools.install import bootstrap, bootstrap_migration, card as cards, host, renamed
 from tools.trustcache.trustcache import trust_module
 
-
-class Log:
-    def __init__(self) -> None:
-        self.lines = []
-
-    def __call__(self, *parts: object) -> None:
-        self.lines.append(' '.join(map(str, parts)))
-
-    quiet = __call__
+Log = host.MemoryLog
 
 
 def package(root: Path, generation: int = 0):
@@ -97,9 +89,21 @@ class SyncTest(unittest.TestCase):
         ):
             self.assertEqual(files[untouched], b'x')
         self.assertNotIn('switchroot/ios/._old.bin', files)
+        self.assertEqual(files[cards.NEVER_INDEX], b'')
         self.assertEqual(cards.sync_boot_entry(self.fat, self.root / 'pkg0', log), ([], []))
         changed, _ = cards.sync_boot_entry(self.fat, self.root / 'pkg1', log)
         self.assertEqual(changed, ['switchroot/ios/bl33.bin'])
+
+    def test_the_never_index_mark_is_added_once_and_never_rewritten(self):
+        cards.sync_boot_entry(self.fat, self.root / 'pkg0', Log(), dry_run=True)
+        self.assertFalse((self.fat / cards.NEVER_INDEX).exists())
+        (self.fat / cards.NEVER_INDEX).write_bytes(b'the owner made this one')
+        cards.sync_boot_entry(self.fat, self.root / 'pkg0', Log())
+        self.assertEqual((self.fat / cards.NEVER_INDEX).read_bytes(), b'the owner made this one')
+        self.assertFalse(cards.mark_never_indexed(self.fat))
+        (self.fat / cards.NEVER_INDEX).unlink()
+        self.assertTrue(cards.mark_never_indexed(self.fat))
+        self.assertEqual((self.fat / cards.NEVER_INDEX).read_bytes(), b'')
 
     def test_the_icons_former_name_goes_and_other_icons_stay(self):
         for relative in ('bootloader/res/icon_ios.bmp', 'bootloader/res/icon_android_hue.bmp'):

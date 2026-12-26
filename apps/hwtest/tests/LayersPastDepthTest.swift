@@ -28,9 +28,7 @@ struct LayersPastDepthTest: HWTest {
     static let pastLayers = ["d32f": "110001", "d16": "011010", "d32fs8": "110001"]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         return await Self.outcome(gpu)
     }
 
@@ -131,12 +129,9 @@ struct LayersPastDepthTest: HWTest {
         } catch {
             metrics.set("dontcare_gpu_ms", "error_" + GPU.describe(error).prefix(80))
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: kept.union(["dontcare_gpu_ms", "dontcare_clear_gpu_ms"]))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics, checks: checks, fitLogLimit: 720,
+            fitLogKeeping: kept.union(["dontcare_gpu_ms", "dontcare_clear_gpu_ms"])
+        )
     }
 }

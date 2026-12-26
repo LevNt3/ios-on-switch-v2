@@ -97,11 +97,21 @@ TEST_F(NVENCInputs, ANativePicturesFailedProducerFailsTheEncode)
 TEST_F(NVENCInputs, OnlyTheEnginesThatWroteTheInputAreAsked)
 {
     const switch_gpu_backing_token nvenc = {499, 1, SWITCH_GPU_ENGINE_NVENC, 170};
-    const switch_gpu_backing_token promise = {7, 1, SWITCH_GPU_ENGINE_PROMISE, 4};
-    const switch_gpu_backing_token producers[] = {promise, nvenc, {}};
-    gPhysical[key(promise)] = gPhysical[key(nvenc)] = -5;
+    const switch_gpu_backing_token display = {7, 1, SWITCH_GPU_ENGINE_DISPLAY, 4};
+    const switch_gpu_backing_token producers[] = {display, nvenc, {}};
+    gPhysical[key(display)] = gPhysical[key(nvenc)] = -5;
     inputs.record(502, producers, 3);
-    EXPECT_EQ(inputs.failure(502), 0) << "NVENC's own last job is no producer, a promise is its writer's job's";
+    EXPECT_EQ(inputs.failure(502), 0) << "NVENC's own last job and display reads are not input producers";
+}
+
+TEST_F(NVENCInputs, AWriterPromiseTheJobWaitedForIsAProducer)
+{
+    const switch_gpu_backing_token promise = {7, 1, SWITCH_GPU_ENGINE_PROMISE, 4};
+    inputs.record(508, &promise, 1);
+    gPhysical[key(promise)] = 0;
+    EXPECT_FALSE(inputs.ready(507, 508));
+    gPhysical[key(promise)] = -5;
+    EXPECT_EQ(inputs.failure(508), -5);
 }
 
 // A native picture the GPU rendered, read behind the GPU-to-host1x bridge: the render failing fails the encode, and a

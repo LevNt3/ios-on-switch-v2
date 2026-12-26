@@ -169,8 +169,8 @@ inline bool sameComposite(const CompositeKey &a, const CompositeKey &b)
 
 // The overlays' fetch as a set admission refused it: equal demands are refused again without asking the EMC.
 struct CompositeDemand {
-    bool on[2];
-    uint32_t position[2], size[2], prescaled[2], colorDepth[2];
+    bool on[2], rotated[2];
+    uint32_t position[2], size[2], prescaled[2], colorDepth[2], surfaceKind[2];
 };
 
 inline CompositeDemand compositeDemand(const Overlay wanted[2])
@@ -180,10 +180,12 @@ inline CompositeDemand compositeDemand(const Overlay wanted[2])
         d.on[i] = wanted[i].on;
         if (!d.on[i])
             continue;
+        d.rotated[i] = (wanted[i].image.options & native_planes::kScanColumn) != 0;
         d.position[i] = wanted[i].image.position;
         d.size[i] = wanted[i].image.size;
         d.prescaled[i] = wanted[i].image.prescaled;
         d.colorDepth[i] = wanted[i].image.colorDepth;
+        d.surfaceKind[i] = wanted[i].image.surfaceKind;
     }
     return d;
 }
@@ -191,8 +193,10 @@ inline CompositeDemand compositeDemand(const Overlay wanted[2])
 inline bool sameDemand(const CompositeDemand &a, const CompositeDemand &b)
 {
     for (unsigned i = 0; i < 2; ++i)
-        if (a.on[i] != b.on[i] || (a.on[i] && (a.position[i] != b.position[i] || a.size[i] != b.size[i] ||
-                                               a.prescaled[i] != b.prescaled[i] || a.colorDepth[i] != b.colorDepth[i])))
+        if (a.on[i] != b.on[i] ||
+            (a.on[i] && (a.rotated[i] != b.rotated[i] || a.position[i] != b.position[i] || a.size[i] != b.size[i] ||
+                         a.prescaled[i] != b.prescaled[i] || a.colorDepth[i] != b.colorDepth[i] ||
+                         a.surfaceKind[i] != b.surfaceKind[i])))
             return false;
     return true;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The illegal-opcode probe, debug kernels only (TegraVIC's selector 6, SwitchVICKernelTest.h, magic 'HIOP'): whether
-// host1x's general interrupt delivers, and whether a channel stopped on an illegal opcode comes back. On spare channel
-// 13, which no queue uses:
+// host1x's general interrupt delivers, and whether a channel stopped on an illegal opcode comes back. On probe channel
+// 6 (TEGRA_HOST1X_CHANNEL_VIC_THIRD), which no production queue uses:
 //   1. opcode 15, which no host1x version decodes (Linux hw/debug_hw.c knows 0 to 14), with the channel's error
 //      expected (SwitchHost1xErrors.cpp): the interrupt wakes the probe instead of failing jobs. Latched and not
 //      delivered in 100 ms is a panic; neither latched nor delivered means opcode 15 is not illegal on this unit;
@@ -12,7 +12,7 @@
 #include <stdint.h>
 
 #define SWITCH_HOST1X_ERROR_PROBE_MAGIC   0x48494f50u  // 'HIOP'
-#define SWITCH_HOST1X_ERROR_PROBE_CHANNEL 13u
+#define SWITCH_HOST1X_ERROR_PROBE_CHANNEL 6u
 #define SWITCH_HOST1X_ERROR_PROBE_OPCODE  15u
 
 // The general interrupt's registers (TRM 14.9.2, 14.9.5, 14.9.7, 14.9.8).

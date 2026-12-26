@@ -71,7 +71,7 @@ static inline bool switch_falcon_parse(const uint8_t *fw, size_t length, switch_
     image->fce_header = switch_falcon_le32(fw + 24);
     image->fce_data = switch_falcon_le32(fw + 28);
     if (image->size > length || os > image->size || image->size - os < 20 || image->bin_data > image->size ||
-        image->bin_size > image->size - image->bin_data)
+        (image->bin_data & 0xffu) != 0 || image->bin_size > image->size - image->bin_data)
         return false;
     image->code = switch_falcon_le32(fw + os);
     image->code_size = switch_falcon_le32(fw + os + 4);

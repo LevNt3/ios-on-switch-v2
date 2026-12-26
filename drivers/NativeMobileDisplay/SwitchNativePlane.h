@@ -67,8 +67,8 @@ inline bool switch_native_plane_offset_image(const native_planes::Layer &l, uint
     image.size = y.size << 16 | x.size;
     image.prescaled = y.count << 16 | x.count;
     image.dda = y.inc << 16 | x.inc;
-    image.hInitial = x.initial;
-    image.vInitial = y.initial;
+    image.hInitial = static_cast<uint16_t>(x.initial);
+    image.vInitial = static_cast<uint16_t>(y.initial);
     image.hOffset = x.first;
     image.vOffset = uint16_t(y.first);
     const bool scaledX = x.inc != 4096 || x.initial;

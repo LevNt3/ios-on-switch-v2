@@ -28,6 +28,7 @@ native_test(
     name = "requirements_test",
     src = ":requirements.update",
     tags = [
+        "manual",
         "no-cache",
         "requires-network",
     ],

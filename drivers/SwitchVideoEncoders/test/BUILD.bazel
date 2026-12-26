@@ -41,18 +41,25 @@ FRAMEWORKS = [
     "IOSurface",
 ]
 
+AVE = "//drivers/SwitchVideoEncoders:AVE/"
+
+HEVC_DEC_HDRS = [
+    "//drivers/SwitchVideoDecoders:AVD/AVDBits.h",
+    "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.h",
+]
+
 # The plug-in's H.264 bitstream and NVENC setup code, and AVD's H.264 syntax (the SPS/PPS/avcC parse-back).
 host_library(
     name = "h264_nvenc",
     srcs = [
+        AVE + "H264NVENC.c",
         "//drivers/SwitchVideoDecoders:AVD/H264Syntax.c",
-        "//drivers/SwitchVideoEncoders:AVE/H264NVENC.c",
         "//drivers/TegraNVENC:nvidia/clc5b7.h",
         "//drivers/TegraNVENC:nvidia/nvenc_drv.h",
     ],
     hdrs = [
+        AVE + "H264NVENC.h",
         "//drivers/SwitchVideoDecoders:AVD/H264Syntax.h",
-        "//drivers/SwitchVideoEncoders:AVE/H264NVENC.h",
         "//drivers/TegraNVENC:TegraNVENCABI.h",
         "//drivers/TegraNVENC:TegraNVENCCheck.h",
         "//drivers/TegraNVENC:TegraNVENCCheckCommon.h",
@@ -74,156 +81,110 @@ host_library(
         "ReorderCheck.h",
         "TileCheck.c",
         "TileCheck.h",
-        "//drivers/SwitchVideoEncoders:AVE/AVEEmitter.c",
-        "//drivers/SwitchVideoEncoders:AVE/AVEEmitter.h",
-        "//drivers/SwitchVideoEncoders:AVE/AVEEncoder.h",
-        "//drivers/SwitchVideoEncoders:AVE/AVEInput.c",
-        "//drivers/SwitchVideoEncoders:AVE/AVELayoutProbe.c",
-        "//drivers/SwitchVideoEncoders:AVE/AVEReorder.c",
-        "//drivers/SwitchVideoEncoders:AVE/AVEReorder.h",
-        "//drivers/SwitchVideoEncoders:AVE/AVETiles.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.h",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCNVENC.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCNVENC.h",
-        "//drivers/SwitchVideoEncoders:AVE/NVENCClient.h",
-        "//drivers/SwitchVideoEncoders:AVE/RateControl.h",
-        "//drivers/SwitchVideoEncoders:AVE/VTEncoderSPI.h",
         "//drivers/SwitchVideoDecoders:AVD/VTDecoderSPI.h",
         "//kits/SwitchRefusal:SwitchRefusal.c",
         "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
+    ] + [AVE + n for n in [
+        "AVEEmitter.c",
+        "AVEEmitter.h",
+        "AVEEncoder.h",
+        "AVEInput.c",
+        "AVELayoutProbe.c",
+        "AVEReorder.c",
+        "AVEReorder.h",
+        "AVETiles.c",
+        "HEVCEncSyntax.c",
+        "HEVCEncSyntax.h",
+        "HEVCNVENC.c",
+        "HEVCNVENC.h",
+        "NVENCClient.h",
+        "RateControl.h",
+        "VTEncoderSPI.h",
+    ]],
     copts = ["-O1"],
     defines = ["main=ave_host_main"],
     linkopts = FRAMEWORKS,
-    textual_hdrs = ["//drivers/SwitchVideoEncoders:AVE/AVEEncoder.c"],
+    textual_hdrs = [AVE + "AVEEncoder.c"],
     deps = [":h264_nvenc"],
 )
 
-# H264NVENC.c's setups at sizes that are not whole macroblocks, against the kernel's checker.
-host_library(
-    name = "h264nvenc_host",
-    srcs = ["h264nvenc_host.c"],
+[host_library(
+    name = name,
+    srcs = [name + ".c"] + extra_srcs,
+    hdrs = hdrs,
     copts = ["-O1"],
-    defines = ["main=h264nvenc_host_main"],
+    defines = ["main=" + name + "_main"],
+    linkopts = linkopts,
     deps = [":h264_nvenc"],
-)
+) for name, extra_srcs, hdrs, linkopts in [
+    ("h264nvenc_host", [], [], []),
+    ("nvenclatch_host", [], [], []),
+    (
+        "nvencdirect_host",
+        [
+            AVE + "HEVCEncSyntax.c",
+            AVE + "HEVCNVENC.c",
+            "//drivers/TegraGM20B:SwitchGpuBacking.h",
+            "//drivers/TegraNVENC:TegraNVENCDirectPlan.h",
+        ],
+        [
+            AVE + "HEVCEncSyntax.h",
+            AVE + "HEVCNVENC.h",
+        ],
+        [],
+    ),
+    (
+        "hevcenc_host",
+        [
+            "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.c",
+            AVE + "HEVCEncSyntax.c",
+        ],
+        HEVC_DEC_HDRS + [AVE + "HEVCEncSyntax.h"],
+        FRAMEWORKS,
+    ),
+    (
+        "hevcnvenc_host",
+        [
+            "hevcnvenc_goldens.h",
+            "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.c",
+            AVE + "HEVCEncSyntax.c",
+            AVE + "HEVCNVENC.c",
+        ],
+        HEVC_DEC_HDRS + [
+            AVE + "HEVCEncSyntax.h",
+            AVE + "HEVCNVENC.h",
+        ],
+        [],
+    ),
+]]
 
-# What the kernel writes in the latched methods a job leaves out (tegra_nvenc_latch).
-host_library(
-    name = "nvenclatch_host",
-    srcs = ["nvenclatch_host.c"],
-    copts = ["-O1"],
-    defines = ["main=nvenclatch_host_main"],
-    deps = [":h264_nvenc"],
-)
-
-# A native NVDEC picture as NVENC's input in place (TegraNVENCDirectPlan.h), through the kernel's checker.
-host_library(
-    name = "nvencdirect_host",
-    srcs = [
-        "nvencdirect_host.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCNVENC.c",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraNVENC:TegraNVENCDirectPlan.h",
-    ],
-    hdrs = [
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.h",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCNVENC.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=nvencdirect_host_main"],
-    deps = [":h264_nvenc"],
-)
-
-# The HEVC parameter set and slice header writer, parsed back with AVD's HEVC syntax.
-host_library(
-    name = "hevcenc_host",
-    srcs = [
-        "hevcenc_host.c",
-        "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.c",
-    ],
-    hdrs = [
-        "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.h",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=hevcenc_host_main"],
-    linkopts = FRAMEWORKS,
-    deps = [":h264_nvenc"],
-)
-
-# HEVCNVENC.c's IDR and P setups against NVIDIA's T210 driver's, the kernel's H.265 checker, and the parameter sets
-# agreeing with the setup.
-host_library(
-    name = "hevcnvenc_host",
-    srcs = [
-        "hevcnvenc_goldens.h",
-        "hevcnvenc_host.c",
-        "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.c",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCNVENC.c",
-    ],
-    hdrs = [
-        "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.h",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCEncSyntax.h",
-        "//drivers/SwitchVideoEncoders:AVE/HEVCNVENC.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=hevcnvenc_host_main"],
-    deps = [":h264_nvenc"],
-)
-
-host_test(
-    name = "h264nvenc_host_test",
-    srcs = ["h264nvenc_host_test.cpp"],
-    deps = [":h264nvenc_host"],
-)
-
-host_test(
-    name = "nvencdirect_host_test",
-    srcs = ["nvencdirect_host_test.cpp"],
-    deps = [":nvencdirect_host"],
-)
-
-host_test(
-    name = "nvenclatch_host_test",
-    srcs = ["nvenclatch_host_test.cpp"],
-    deps = [":nvenclatch_host"],
-)
-
-host_test(
-    name = "hevcnvenc_host_test",
-    srcs = ["hevcnvenc_host_test.cpp"],
-    deps = [":hevcnvenc_host"],
-)
-
-host_test(
-    name = "hevcenc_host_test",
-    srcs = ["hevcenc_host_test.cpp"],
-    deps = [":hevcenc_host"],
-)
-
-host_test(
-    name = "ave_host_test",
-    srcs = ["ave_host_test.cpp"],
-    deps = [":ave_host"],
-)
+[host_test(
+    name = host + "_test",
+    srcs = [host + "_test.cpp"],
+    deps = [":" + host],
+) for host in [
+    "ave_host",
+    "h264nvenc_host",
+    "hevcenc_host",
+    "hevcnvenc_host",
+    "nvencdirect_host",
+    "nvenclatch_host",
+]]
 
 host_library(
     name = "nvenc_listener",
     srcs = [
-        "//drivers/SwitchVideoEncoders:AVE/NVENCClient.h",
-        "//drivers/SwitchVideoEncoders:AVE/NVENCListener.c",
+        AVE + "NVENCClient.h",
+        AVE + "NVENCListener.c",
         "//drivers/TegraNVENC:nvidia/clc5b7.h",
         "//drivers/TegraNVENC:nvidia/nvenc_drv.h",
+        "//kits/SwitchMediaClient:SwitchMediaListener.c",
+        "//kits/SwitchMediaClient:SwitchMediaListener.h",
         "//kits/SwitchRefusal:SwitchRefusal.c",
         "//kits/SwitchRefusal:SwitchRefusal.h",
     ],
     hdrs = [
-        "//drivers/SwitchVideoEncoders:AVE/NVENCListener.h",
+        AVE + "NVENCListener.h",
         "//drivers/TegraNVENC:TegraNVENCABI.h",
     ],
 )
@@ -240,8 +201,12 @@ host_test(
     name = "ave_service_wait_source_test",
     srcs = ["ave_service_wait_source_test.cpp"],
     data = [
-        "//drivers/SwitchVideoEncoders:AVE/AVEEncoder.c",
-        "//drivers/SwitchVideoEncoders:AVE/NVENCClient.c",
+        AVE + "AVEEmitter.c",
+        AVE + "AVEEncoder.c",
+        AVE + "NVENCClient.c",
+        AVE + "NVENCListener.c",
         "//drivers/TegraNVENC:TegraNVENC.cpp",
+        "//kits/SwitchMediaClient:SwitchMediaClient.c",
+        "//kits/SwitchMediaClient:SwitchMediaListener.c",
     ],
 )

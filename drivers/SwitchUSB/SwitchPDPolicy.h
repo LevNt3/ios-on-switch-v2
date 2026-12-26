@@ -21,25 +21,26 @@
 #include <stdint.h>
 
 // BM92T36 bits (CTCaer switch-l4t-kernel-4.9 drivers/misc/bm92txx.c).
-#define SWITCH_PD_ALERT_SRC_FAULT    (1u << 1)
-#define SWITCH_PD_ALERT_PLUGPULL     (1u << 3)
-#define SWITCH_PD_ALERT_PR_SWAP      (1u << 4)
-#define SWITCH_PD_ALERT_CONTRACT     (1u << 12)
-#define SWITCH_PD_ALERT_SRC_PLUGIN   (1u << 13)
-#define SWITCH_PD_STATUS1_FAULT_MASK (3u << 0)
-#define SWITCH_PD_STATUS1_SPDSRC2    (1u << 3)  // VBUS switch 2 on
-#define SWITCH_PD_STATUS1_INSERT     (1u << 7)
-#define SWITCH_PD_STATUS1_DR_SHIFT   8
-#define SWITCH_PD_STATUS1_VSAFE      (1u << 10)  // VBUS at vSafe5V or a contract
-#define SWITCH_PD_STATUS1_SRC_MODE   (1u << 12)  // we are the source (the partner presents Rd)
-#define SWITCH_PD_STATUS1_SPDSNK     (1u << 14)
-#define SWITCH_PD_STATUS1_SPDSRC1    (1u << 15)  // VBUS switch 1 on
-#define SWITCH_PD_STATUS2_VCONN_ON   (1u << 9)
-#define SWITCH_PD_STATUS2_OTG_INSERT (1u << 13)
-#define SWITCH_PD_DATA_ROLE_DFP      2u
-#define SWITCH_PD_ALERT_SNK_FAULT    (1u << 0)
-#define SWITCH_PD_STATUS1_LASTCMD    (7u << 4)  // the last command's result: 0 complete
-#define SWITCH_PD_DP_STATUS_DP_EN    (1u << 15)
+#define SWITCH_PD_ALERT_SRC_FAULT     (1u << 1)
+#define SWITCH_PD_ALERT_PLUGPULL      (1u << 3)
+#define SWITCH_PD_ALERT_PR_SWAP       (1u << 4)
+#define SWITCH_PD_ALERT_CONTRACT      (1u << 12)
+#define SWITCH_PD_ALERT_SRC_PLUGIN    (1u << 13)
+#define SWITCH_PD_STATUS1_FAULT_MASK  (3u << 0)
+#define SWITCH_PD_STATUS1_SPDSRC2     (1u << 3)  // VBUS switch 2 on
+#define SWITCH_PD_STATUS1_INSERT      (1u << 7)
+#define SWITCH_PD_STATUS1_DR_SHIFT    8
+#define SWITCH_PD_STATUS1_VSAFE       (1u << 10)  // VBUS at vSafe5V or a contract
+#define SWITCH_PD_STATUS1_SRC_MODE    (1u << 12)  // we are the source (the partner presents Rd)
+#define SWITCH_PD_STATUS1_SPDSNK      (1u << 14)
+#define SWITCH_PD_STATUS1_SPDSRC1     (1u << 15)  // VBUS switch 1 on
+#define SWITCH_PD_STATUS2_VCONN_ON    (1u << 9)
+#define SWITCH_PD_STATUS2_OTG_INSERT  (1u << 13)
+#define SWITCH_PD_DATA_ROLE_DFP       2u
+#define SWITCH_PD_ALERT_SNK_FAULT     (1u << 0)
+#define SWITCH_PD_STATUS1_LASTCMD     (7u << 4)  // the last command's result: 0 complete
+#define SWITCH_PD_DP_STATUS_DP_EN     (1u << 15)
+#define SWITCH_PD_DP_STATUS_SIGNAL_ON (1u << 7)  // bm92txx.c: "TV/Monitor connected" (the HPD it drives)
 
 enum switch_pd_phase {
     SWITCH_PD_EMPTY,        // nothing on the port; source switches on only with host mode, rails off
@@ -279,6 +280,43 @@ static inline bool switch_pd_reset_on_fault(uint16_t alert, uint16_t status1)
 static inline bool switch_pd_hard_reset(uint16_t alert, uint16_t status1)
 {
     return (alert & SWITCH_PD_ALERT_SRC_FAULT) && !switch_pd_internal_fault(status1);
+}
+
+// SC7, for a running SwitchPD: the ALERT (PMC wake 14, level low) is armed whatever the line reads, so an ALERT raised
+// during sleep entry, still low when the PMC is armed, wakes that sleep at once. Not while the line is masked as stuck.
+// A controller reset's window holds it low and masked for up to 133 ms: a sleep entered inside it wakes at once (a
+// dark wake, switch_pd_wake_reason) and the window releases the line after that wake, where leaving it unarmed would
+// lose a charger or dock plugged in for the whole sleep.
+static inline bool switch_pd_alert_wake(bool stuck)
+{
+    return !stuck;
+}
+
+// SC7 exit, on SwitchPD's loop: whether it reads ALERT_STATUS itself. A line held low through SC7 should interrupt
+// again once TegraGPIO's resume clears and re-enables the pin, as a level pin does after every action; this read does
+// not depend on that and is idempotent beside alertFired's on the same loop. It costs three transfers (ALERT_STATUS,
+// STATUS1, STATUS2) on a wake that finds the line low, and on every wake with an explicit contract. A pending reset's
+// window reads it instead.
+static inline bool switch_pd_resume_reads_alert(bool alert_low, bool explicit_contract, bool stuck, bool reset_pending)
+{
+    return !stuck && !reset_pending && (alert_low || explicit_contract);
+}
+
+// SC7 exit after the ALERT woke it (PMC 14), from STATUS1 and DP_STATUS at sleep entry and now (neither clears on read;
+// ALERT_STATUS, which does, stays alertFired's). A partner that now gives power and did not before (a charger, the
+// dock, a powered display) is "usb-c"; a configured DisplayPort session whose sink signal came on (the TV turned on) is
+// "usb-c-display"; both are full wakes (SwitchSc7Wake.h). Anything else is "usb-c-event", a dark wake: an unplug, a
+// contract change, an Attention VDM, the sink signal going off. A sink cannot arrive on an empty port asleep: it is
+// sink-only then (SwitchPD.cpp systemSleep).
+static inline const char *switch_pd_wake_reason_for(uint16_t status1_before, uint16_t dp_before, uint16_t status1_now,
+                                                    uint16_t dp_now)
+{
+    if (switch_pd_partner_sources(status1_now) && !switch_pd_partner_sources(status1_before))
+        return "usb-c";
+    const bool session = (dp_before & SWITCH_PD_DP_STATUS_DP_EN) != 0u && (dp_now & SWITCH_PD_DP_STATUS_DP_EN) != 0u;
+    if (session && (dp_now & SWITCH_PD_DP_STATUS_SIGNAL_ON) != 0u && (dp_before & SWITCH_PD_DP_STATUS_SIGNAL_ON) == 0u)
+        return "usb-c-display";
+    return "usb-c-event";
 }
 
 // NOLINTEND(modernize-use-nullptr)

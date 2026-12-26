@@ -72,11 +72,13 @@ enum X1CleanL2Probe {
         guard let buffer = gpu.device.makeBuffer(length: bytesPerRow * height, options: .storageModePrivate) else {
             throw TestFailure("no private buffer")
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            width,
+            height,
+            usage: [.renderTarget],
+            storage: .private
         )
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget]
         guard let target = buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: bytesPerRow) else {
             throw TestFailure("no pitch-linear target over the private buffer")
         }
@@ -88,11 +90,7 @@ enum X1CleanL2Probe {
                 let value = UInt8(truncatingIfNeeded: 1 + trial * 2 + (clean ? 0 : 1))
                 let at = GM20BProbeSyncpoints.read(connection)?.values[0] ?? 0
                 try await gpu.run { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .dontCare
-                    pass.colorAttachments[0].storeAction = .store
-                    let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                    let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
                     encoder.setRenderPipelineState(state)
                     var corners = GPU.fullScreen
                     encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

@@ -19,11 +19,6 @@ using namespace harness;
 
 constexpr MTLPixelFormat kPacked = MTLPixelFormatBGRA8Unorm;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 MTLTextureDescriptor *turned(NSUInteger width, NSUInteger height, NSUInteger rotation)
 {
     MTLTextureDescriptor *d =

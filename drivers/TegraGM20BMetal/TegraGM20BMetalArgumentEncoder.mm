@@ -7,6 +7,9 @@
 #import "TegraGM20BMetalFunctionTags.h"
 #import "TegraGM20BMetalInternal.h"
 #include "argument_encoder.h"
+#include "lock.h"
+#import <objc/runtime.h>
+#include <unordered_map>
 
 // MTLDataTypeDepthStencilState (iOS 26): spelled as its value, so the iOS 17 build names no constant its SDK floor lacks
 static constexpr NSUInteger kDataTypeDepthStencilState = 139;
@@ -206,6 +209,66 @@ static bool refused(const char *call, gm20b::ArgumentRefusal why, NSUInteger ind
     return true;
 }
 
+// Encoded texture and sampler handles reference heapTables_ slots that dealloc zeroes; keep them alive for the
+// lifetime of the argument buffer offset they occupy, matching inline hardware descriptors on Apple GPUs.
+@interface SwitchMetalEncodedHandles : NSObject {
+    gm20b::Mutex _lock;
+    std::unordered_map<uint64_t, id> _handles;
+}
+@end
+
+@implementation SwitchMetalEncodedHandles
+
+- (void)setObject:(id)object atOffset:(uint64_t)offset
+{
+    id displaced = nil;
+    {
+        std::lock_guard<gm20b::Mutex> g(_lock);
+        auto it = _handles.find(offset);
+        if (it != _handles.end()) {
+            displaced = it->second;
+            if (object)
+                it->second = object;
+            else
+                _handles.erase(it);
+        } else if (object) {
+            _handles.emplace(offset, object);
+        }
+    }
+    (void)displaced;
+}
+
+@end
+
+static char kEncodedHandlesKey;
+static gm20b::Mutex gEncodedHandlesAttachLock;
+
+static SwitchMetalEncodedHandles *encodedHandlesForBuffer(id<MTLBuffer> buffer, bool create)
+{
+    if (!buffer)
+        return nil;
+    SwitchMetalEncodedHandles *handles = objc_getAssociatedObject(buffer, &kEncodedHandlesKey);
+    if (handles || !create)
+        return handles;
+    std::lock_guard<gm20b::Mutex> g(gEncodedHandlesAttachLock);
+    handles = objc_getAssociatedObject(buffer, &kEncodedHandlesKey);
+    if (!handles) {
+        handles = [SwitchMetalEncodedHandles new];
+        objc_setAssociatedObject(buffer, &kEncodedHandlesKey, handles, OBJC_ASSOCIATION_RETAIN);
+    }
+    return handles;
+}
+
+static void recordEncodedHandle(id<MTLBuffer> buffer, uint64_t offset, id object, gm20b::ArgumentKind kind)
+{
+    if (!buffer)
+        return;
+    const bool retains = object && (kind == gm20b::ArgumentKind::Texture || kind == gm20b::ArgumentKind::Sampler) &&
+                         cpuBufferOfResource(object) != (SwitchMetalBuffer *)buffer;
+    if (SwitchMetalEncodedHandles *handles = encodedHandlesForBuffer(buffer, retains))
+        [handles setObject:(retains ? object : nil) atOffset:offset];
+}
+
 @interface SwitchMetalArgumentEncoder : SwitchMetalObject <MTLArgumentEncoder> {
 @public
     gm20b::ArgumentEncoder _encoder;
@@ -246,8 +309,15 @@ static bool refused(const char *call, gm20b::ArgumentRefusal why, NSUInteger ind
 
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    refused("setBuffer",
-            _encoder.writeBuffer(buffer ? buffer.gpuAddress : 0, buffer ? buffer.length : 0, offset, index), index);
+    uint64_t writtenOffset = 0;
+    if (!refused("setBuffer",
+                 _encoder.writeBuffer(buffer ? buffer.gpuAddress : 0, buffer ? buffer.length : 0, offset, index,
+                                      &writtenOffset),
+                 index) &&
+        _buffer) {
+        recordEncodedHandle(_buffer, writtenOffset, nil, gm20b::ArgumentKind::Buffer);
+        ((SwitchMetalBuffer *)_buffer)->_raw.markCpuDirty();
+    }
 }
 
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained[])buffers
@@ -267,7 +337,11 @@ static bool refused(const char *call, gm20b::ArgumentRefusal why, NSUInteger ind
 
 - (void)object:(id)object index:(NSUInteger)index kind:(gm20b::ArgumentKind)kind call:(const char *)call
 {
-    refused(call, _encoder.write(resourceWord(object), index, kind), index);
+    uint64_t writtenOffset = 0;
+    if (!refused(call, _encoder.write(resourceWord(object), index, kind, &writtenOffset), index) && _buffer) {
+        recordEncodedHandle(_buffer, writtenOffset, object, kind);
+        ((SwitchMetalBuffer *)_buffer)->_raw.markCpuDirty();
+    }
 }
 
 - (void)objects:(const id __unsafe_unretained[])objects
@@ -380,8 +454,12 @@ static bool refused(const char *call, gm20b::ArgumentRefusal why, NSUInteger ind
 - (void *)constantDataAtIndex:(NSUInteger)index
 {
     gm20b::ArgumentRefusal why;
-    void *at = _encoder.constantData(index, why);
-    refused("constantDataAtIndex", why, index);
+    uint64_t writtenOffset = 0;
+    void *at = _encoder.constantData(index, why, &writtenOffset);
+    if (!refused("constantDataAtIndex", why, index) && at && _buffer) {
+        recordEncodedHandle(_buffer, writtenOffset, nil, gm20b::ArgumentKind::Constant);
+        ((SwitchMetalBuffer *)_buffer)->_raw.markCpuDirty();
+    }
     return at;
 }
 

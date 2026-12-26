@@ -55,27 +55,52 @@ void kickAtIdleFrameEnd()
 // than 3 failed can_update calls in a row (display+0x75b8, 0x184321c40-0x184321c5c and 0x184321cec-0x184321cf4):
 // they name swaps 4 or more frames late.
 // NOLINTNEXTLINE(misc-no-recursion): kickSwapQueue's kicking flag stops re-entry; a nested kick only loops
+void observeLatchedSeq(uint64_t seq, uint64_t shownAt)
+{
+    if (latchRetire && seq)
+        scanoutRetirement.observe(seq, shownAt);
+}
+
 void retireThrough(uint64_t seq, uint64_t shownAt)
 {
+    switch_display::RetiredFrame ready[switch_display::Retirement::kMaxPending];
+    unsigned count = 0;
     if (latchRetire) {
         scanoutRetirement.observe(seq, shownAt);
-        const auto ready = scanoutRetirement.take(oldestPendingFrame());
-        if (!ready.sequence)
+        count = scanoutRetirement.takeAll(oldestPendingFrame(), ready);
+        if (!count)
             return;
-        seq = ready.sequence;
-        shownAt = ready.shownAt;
+        seq = ready[count - 1].sequence;
+        shownAt = ready[count - 1].shownAt;
     }
-    frameShown(seq, shownAt);
-    if (!latchRetire || !seq)
-        return;
+    if (latchRetire) {
+        for (unsigned i = 0; i < count; ++i)
+            recordFrameShown(ready[i].sequence, ready[i].shownAt);
+    } else {
+        recordFrameShown(seq, shownAt);
+    }
     bool retired = false;
-    for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
-        const uint64_t at = seqOf(head);
-        if (!at || at > seq || (gpuScanout && head == gpuRequest))
-            break;
-        if (!retireSwap(head, true))
-            break;
-        retired = true;
+    if (latchRetire && seq) {
+        unsigned ri = 0;
+        for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
+            const uint64_t at = seqOf(head);
+            if (!at || at > seq || (gpuScanout && head == gpuRequest))
+                break;
+            while (ri + 1 < count && ready[ri].sequence < at)
+                ++ri;
+            const uint64_t retireAt = ri < count ? ready[ri].shownAt : shownAt;
+            if (!retireSwap(head, true, retireAt))
+                break;
+            retired = true;
+        }
+    }
+    // Queue frame-info notifications after retireSwap sends relbuf info: Core Animation drains both on one thread and
+    // sleeps inside frame_info until Presentation_time, which otherwise holds relbuf past wait_for_relbuf_info.
+    if (latchRetire) {
+        for (unsigned i = 0; i < count; ++i)
+            frameShown(ready[i].sequence, ready[i].shownAt);
+    } else {
+        frameShown(seq, shownAt);
     }
     if (retired)
         kickSwapQueue();

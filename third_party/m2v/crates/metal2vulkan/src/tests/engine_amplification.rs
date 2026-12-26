@@ -713,9 +713,12 @@ fn a_variant_draws_each_amplification_with_its_push_fields() {
                     "{what}"
                 );
                 assert!(
-                    p.dependencies
-                        .iter()
-                        .any(|d| d.fact == RuntimeFact::AmplificationDraws { layered, viewports }),
+                    p.dependencies.iter().any(|d| d.fact
+                        == RuntimeFact::AmplificationDraws {
+                            layered,
+                            viewports,
+                            instanced: false,
+                        }),
                     "{what}"
                 );
                 assert_eq!(p.graphics.declares_layer, layered, "{what}");
@@ -1008,4 +1011,151 @@ fn multiview_draws_keep_their_instances_within_the_limit() {
             .expect("indirect")
             .indirect_needs_arguments
     );
+}
+
+#[test]
+fn instanced_amplification_folds_two_amplifications_into_one_draw() {
+    let Some(bc) = fixture() else { return };
+    let budget = Budget::standard();
+    let dev = device("moltenvk-m3");
+    let d = render(&bc, "amp_vertex", Some("amp_fragment"), 2);
+    let base = dev.compile_render_pipeline(&d, &budget).expect("base");
+
+    let mut state = amplified_in(2, &[(1, 2), (0, 5)], 8);
+    state.vertex_amplification.instanced = true;
+    let plan = base.plan(&dev, &state.shape()).expect("plan");
+    let draws = AmplificationDraws::instanced(true, true);
+    assert_eq!(plan.variant.amplification_draws, Some(draws));
+
+    let p = dev
+        .compile_render_variant(&d, &plan.variant, &budget)
+        .expect("instanced variant");
+    for m in &p.stages {
+        check_words_valid(&m.spirv, &p.requirements, dev.profile())
+            .unwrap_or_else(|e| panic!("{:?}: L3: {e}", m.stage));
+    }
+    assert!(p.dependencies.iter().any(|dep| {
+        dep.fact
+            == RuntimeFact::AmplificationDraws {
+                layered: true,
+                viewports: true,
+                instanced: true,
+            }
+    }));
+
+    let plan = p.plan(&dev, &state.shape()).expect("compiled plan");
+    assert_eq!(plan.variant.amplification_draws, Some(draws));
+    let draw = DrawCall::Primitives {
+        vertex_start: 0,
+        vertex_count: 3,
+        instance_count: 3,
+        base_instance: 4,
+    };
+    let cmds = plan.instantiate_draw(&state, &draw).expect("instantiate");
+    assert!(
+        cmds.amplifications.is_empty(),
+        "single-instanced amplification emits one draw with no per-amp push writes"
+    );
+    assert_eq!(
+        cmds.draw,
+        crate::vk::DrawCommand::Draw {
+            vertex_count: 3,
+            instance_count: 6,
+            first_vertex: 0,
+            first_instance: 4,
+        }
+    );
+    let mut saw_layers = false;
+    let mut saw_viewports = false;
+    let mut saw_count = false;
+    for pl in &p.interface.push {
+        if pl.stage != Stage::Vertex {
+            continue;
+        }
+        for f in &pl.fields {
+            let PushLoc::Push { offset } = f.loc else {
+                continue;
+            };
+            match f.field {
+                PushField::AmplificationLayerOffsets => {
+                    saw_layers = true;
+                    assert_eq!(pushed_word(&cmds.push_constants, offset), Some(2));
+                    assert_eq!(pushed_word(&cmds.push_constants, offset + 4), Some(5));
+                }
+                PushField::AmplificationViewportOffsets => {
+                    saw_viewports = true;
+                    assert_eq!(pushed_word(&cmds.push_constants, offset), Some(1));
+                    assert_eq!(pushed_word(&cmds.push_constants, offset + 4), Some(0));
+                }
+                PushField::AmplificationCount => {
+                    saw_count = true;
+                    assert_eq!(pushed_word(&cmds.push_constants, offset), Some(2));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_layers && saw_viewports && saw_count);
+
+    // Executing the instanced vertex shader on the CPU interpreter across 2 hardware instances
+    // produces amp_id = 0 and amp_id = 1 in a single draw.
+    let mut inputs = LoweringInputs::new();
+    inputs.amplification_draws = Some(AmplificationDraws::instanced(true, true));
+    let (vplan, m) =
+        typed_module_with(&bc, "amp_vertex_store", dev.profile(), &inputs).expect("module");
+    let (vertices, count) = (3u32, 2u32);
+    let mut push = vec![0u8; vplan.push.push_range.map_or(0, |(_, end)| end as usize)];
+    for f in &vplan.push.fields {
+        let PushLoc::Push { offset } = f.loc else {
+            panic!("unexpected push field {:?} at {:?}", f.field, f.loc);
+        };
+        let off = offset as usize;
+        match f.field {
+            PushField::AmplificationCount => {
+                push[off..off + 4].copy_from_slice(&count.to_le_bytes());
+            }
+            PushField::AmplificationLayerOffsets => {
+                push[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                push[off + 4..off + 8].copy_from_slice(&1u32.to_le_bytes());
+            }
+            PushField::AmplificationViewportOffsets => {
+                push[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                push[off + 4..off + 8].copy_from_slice(&1u32.to_le_bytes());
+            }
+            PushField::RenderTargetArrayLength => {
+                push[off..off + 4].copy_from_slice(&4u32.to_le_bytes());
+            }
+            PushField::ViewportCount => {
+                push[off..off + 4].copy_from_slice(&2u32.to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+    let res = Resources {
+        buffers: vec![Buffer {
+            slot: Some(ResourceSlot {
+                stage: Stage::Vertex,
+                kind: ResourceKind::Buffer,
+                index: 0,
+            }),
+            address: None,
+            bytes: vec![0u8; 32 * 4],
+        }],
+        push,
+        spec: BTreeMap::new(),
+    };
+    let cfg = Config {
+        workgroups: [vertices, count, 1],
+        subgroup: SubgroupSize::W32,
+        order: Order::Forward,
+        ..Config::default()
+    };
+    let out = run(&m, &cfg, res).expect("run").buffers[0].clone();
+    let mut want = vec![0u32; 32];
+    for v in 0..vertices {
+        for a in 0..count {
+            want[(v * 8 + a) as usize] = (count << 16) | (a + 1);
+        }
+    }
+    assert_eq!(words(&out), want);
 }

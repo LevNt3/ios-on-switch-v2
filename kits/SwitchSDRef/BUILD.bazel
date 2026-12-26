@@ -1,0 +1,24 @@
+# Same-boot SD reference page validation, shared by boot/loader, diagnostics/switch, and NativeSwitchBlock.
+#
+#   bazel test //boot/storage/test:sd_reference_test
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:kernel.bzl", "kernel_headers")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+)
+
+kernel_headers()

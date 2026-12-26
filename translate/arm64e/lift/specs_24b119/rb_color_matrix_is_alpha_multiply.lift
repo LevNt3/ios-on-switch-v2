@@ -1,0 +1,14 @@
+name switch_lift_rb_color_matrix_is_alpha_multiply
+dylib /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox
+symbol __ZNK2RB11ColorMatrix17is_alpha_multiplyEb
+va 0x1b3b2ab5c
+abi i32 ptr:x0 i32:x1
+fp16 exact
+words
+fd400000 0ef8d800 2e205800 2e70a800 1e260008 370001a8 fd400400 0ef8d800
+2e205800 2e70a800 1e260008 370000e8 fd400800 0ef8d800 2e205800 2e70a800
+1e260008 36000088 52800008 12000100 d65f03c0 36000101 fd401000 0ef8d800
+2e205800 2e70a800 1e260008 52000108 17fffff7 52800008 fd400c00 1ee02008
+54fffe61 5e060401 1ee02028 54fffe01 5e0a0400 1ee02008 54fffda1 7d404c00
+1ee02008 1a9f17e8 17ffffe9
+end

@@ -21,7 +21,7 @@
 // the original nor the updated IV is used or changed), chained into CMAC in software (AKSCmac.h), only over the fixed label below,
 // so EL1 gains no oracle on the key. It logs 4 bytes of SHA-256 of each MAC, never key material. Each operation is a bounded
 // register handshake of a few microseconds, started only after the security, per-key and access registers allow it and the
-// engine has taken our configuration; one that then does not finish panics. Anything else is logged and ends the probe.
+// engine has taken our configuration; any timeout or error is logged and ends the probe.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -56,6 +56,7 @@ constexpr uint32_t kAhbMemWrqueMstId = 0x0fc;
 enum : uint32_t {
     kSecurity = 0x000,
     kOperation = 0x008,
+    kIntEnable = 0x00c,
     kIntStatus = 0x010,
     kConfig = 0x014,
     kInList = 0x018,
@@ -147,16 +148,21 @@ void releaseDma(Dma *dma)
     switch_dma_free(&dma->buffer);
 }
 
-// Waits for `done` within the operation's deadline; a handshake that never finishes is the one-line panic.
-template <typename Done> void waitFor(const Block &b, uint64_t deadline, const char *what, Done done)
+template <typename Done> bool waitFor(Block &b, uint64_t deadline, const char *what, Done done)
 {
     while (!done()) {
         if (mach_absolute_time() > deadline && !done()) {
-            panic("AppleKeyStore: Security Engine %s slot %u: %s not within %u ms (INT_STATUS %#x STATUS %#x "
-                  "ERR_STATUS %#x)",
-                  b.se->name, b.slot, what, kOpTimeoutMs, b.se->r(kIntStatus), b.se->r(kStatus), b.se->r(kErrStatus));
+            const uint32_t intStatus = b.se->r(kIntStatus);
+            const uint32_t errStatus = b.se->r(kErrStatus);
+            b.error = errStatus ? errStatus : intStatus;
+            b.refusal = what;
+            IOLog("AppleKeyStore: Security Engine %s slot %u: %s not within %u ms (INT_STATUS %#x STATUS %#x "
+                  "ERR_STATUS %#x)\n",
+                  b.se->name, b.slot, what, kOpTimeoutMs, intStatus, b.se->r(kStatus), errStatus);
+            return false;
         }
     }
+    return true;
 }
 
 // aks::BlockEncrypt: one AES-128 ECB block under the slot, polled (the one-shot boot handshake).
@@ -199,25 +205,29 @@ bool ecbBlock(void *context, const uint8_t in[16], uint8_t out[16])
     se.w(kOperation, kOpStart);
     uint64_t deadline = 0;
     clock_interval_to_deadline(kOpTimeoutMs, kMillisecondScale, &deadline);
-    waitFor(b, deadline, "operation end", [&] {
+    bool ok = waitFor(b, deadline, "operation timeout", [&] {
         return (se.r(kIntStatus) & (kIntOpDone | kIntError)) || se.r(kErrStatus);
     });
-    // T210B01: the output is in memory once the engine is idle, its memory interface quiet and the AHB write queue drained (L4T
-    // tegra_se_start_operation ahb_ack, hekate _se_op_wait).
-    waitFor(b, deadline, "memory drain", [&] {
-        return !(se.r(kStatus) & (kStatusStateMask | kStatusMemBusy)) &&
-               !(switch_mmio_read32(b.ahb, kAhbMemWrqueMstId) & se.ahbMaster);
-    });
+    if (ok) {
+        // T210B01: the output is in memory once the engine is idle, its memory interface quiet and the AHB write queue drained (L4T
+        // tegra_se_start_operation ahb_ack, hekate _se_op_wait).
+        ok = waitFor(b, deadline, "memory drain timeout", [&] {
+            return !(se.r(kStatus) & (kStatusStateMask | kStatusMemBusy)) &&
+                   !(switch_mmio_read32(b.ahb, kAhbMemWrqueMstId) & se.ahbMaster);
+        });
+    }
     const uint32_t interrupt = se.r(kIntStatus);
     const uint32_t error = se.r(kErrStatus);
     se.w(kIntStatus, interrupt);
     se.w(kErrStatus, error);
-    const bool ok = (error == 0u) && ((interrupt & kIntError) == 0u) && ((interrupt & kIntOpDone) != 0u);
     if (ok) {
-        switch_dcache_clean_invalidate(dma.va + kDmaOut, 16);
-        memcpy(out, dma.va + kDmaOut, 16);
-    } else {
-        b.error = error ? error : interrupt;
+        ok = (error == 0u) && ((interrupt & kIntError) == 0u) && ((interrupt & kIntOpDone) != 0u);
+        if (ok) {
+            switch_dcache_clean_invalidate(dma.va + kDmaOut, 16);
+            memcpy(out, dma.va + kDmaOut, 16);
+        } else {
+            b.error = error ? error : interrupt;
+        }
     }
     memset(dma.va + kDmaIn, 0, 16);
     memset(dma.va + kDmaOut, 0, 16);
@@ -295,15 +305,42 @@ void describe(char *line, size_t size, const char *name, const Result &r, const 
              static_cast<int>(r.stable), static_cast<int>(memcmp(r.mac, zero, 16) != 0),
              static_cast<int>(memcmp(r.mac, zeroKey, 16) == 0));
 }
+
+struct ProbeClaim {
+    const Engine &se;
+    uint32_t id;
+    uint32_t savedIntEnable = 0;
+    bool claimed = false;
+
+    ProbeClaim(const Engine &engine, uint32_t engineId) : se(engine), id(engineId)
+    {
+        claimed = tegra_se_claim(id, TEGRA_SE_OWNER_AKS_PROBE, 1000);
+        if (!claimed)
+            return;
+        savedIntEnable = se.r(kIntEnable);
+        se.w(kIntEnable, 0);
+        (void)se.r(kIntEnable);
+        se.w(kIntStatus, se.r(kIntStatus));
+    }
+
+    ~ProbeClaim()
+    {
+        if (!claimed)
+            return;
+        se.w(kIntStatus, se.r(kIntStatus));
+        se.w(kIntEnable, savedIntEnable);
+        (void)se.r(kIntEnable);
+        tegra_se_release(id, TEGRA_SE_OWNER_AKS_PROBE);
+    }
+};
 }  // namespace
 
-// From native_aks_device_key_start, once per boot; changes nothing the device key uses.
+// Dispatched asynchronously off AppleKeyStore::start, once per boot; changes nothing the device key uses.
 extern "C" void native_aks_se_probe(void)
 {
     static bool probed;
-    if (probed)
+    if (__atomic_exchange_n(&probed, true, __ATOMIC_ACQ_REL))
         return;
-    probed = true;
 
     IOMemoryMap *carMap = nullptr;
     IOMemoryMap *ahbMap = nullptr;
@@ -357,18 +394,21 @@ extern "C" void native_aks_se_probe(void)
             goto out;
         }
         // SE1 and SE2 are TegraSE's AES/SHA engines too (drivers/TegraSE): one owner at a time.
-        if (tegra_se_claim(1, TEGRA_SE_OWNER_AKS_PROBE, 1000)) {
-            probeSlot(se1, dma, ahb, 14, r14);
-            probeSlot(se1, dma, ahb, 15, r15);
-            tegra_se_release(1, TEGRA_SE_OWNER_AKS_PROBE);
-        } else {
-            r14.refusal = r15.refusal = "SE1 held by TegraSE";
+        {
+            const ProbeClaim claim(se1, 1);
+            if (claim.claimed) {
+                probeSlot(se1, dma, ahb, 14, r14);
+                probeSlot(se1, dma, ahb, 15, r15);
+            } else {
+                r14.refusal = r15.refusal = "SE1 held by TegraSE";
+            }
         }
-        if (tegra_se_claim(2, TEGRA_SE_OWNER_AKS_PROBE, 1000)) {
-            probeSlot(se2, dma, ahb, 14, r2);
-            tegra_se_release(2, TEGRA_SE_OWNER_AKS_PROBE);
-        } else {
-            r2.refusal = "SE2 held by TegraSE";
+        {
+            const ProbeClaim claim(se2, 2);
+            if (claim.claimed)
+                probeSlot(se2, dma, ahb, 14, r2);
+            else
+                r2.refusal = "SE2 held by TegraSE";
         }
 
         // What an empty (all-zero) slot would give, so a slot the boot ROM never loaded is told from a real key.

@@ -10,6 +10,24 @@
 #include <IOKit/IOWorkLoop.h>
 
 class SwitchHDA {
+    struct BusyGuard {
+        SwitchHDA *self;
+
+        explicit BusyGuard(SwitchHDA *hda) : self(hda)
+        {
+            while (self->busy)
+                self->gate->commandSleep(&self->busy, THREAD_UNINT);
+            self->busy = true;
+        }
+
+        ~BusyGuard()
+        {
+            self->busy = false;
+            if (self->gate)
+                self->gate->commandWakeup(&self->busy, false);
+        }
+    };
+
     volatile uint8_t *registers = nullptr;
     IOWorkLoop *workLoop = nullptr;
     IOCommandGate *gate = nullptr;
@@ -29,7 +47,7 @@ class SwitchHDA {
     uint32_t waitToken = 0;
     uint64_t hostHz = 0;
     bool pending = false, responseValid = false, ready = false, attached = false, mapped = false, prepared = false,
-         powered = false, starting = false, powerOffPending = false;
+         powered = false, busy = false, powerOffPending = false;
     bool ringEmpty = true;
     uint32_t read(uint32_t offset) const;
     void write(uint32_t offset, uint32_t value);
@@ -52,6 +70,7 @@ public:
     bool initialize(IOWorkLoop *loop, IOCommandGate *commandGate, IOTimerEventSource *offTimer,
                     SwitchAudioControl *page, uint64_t hostHz);
     bool prepare(IOBufferMemoryDescriptor *ring);
+    void releaseHardware();
     void release();
     void interrupt();
     void powerOffTimerFired();

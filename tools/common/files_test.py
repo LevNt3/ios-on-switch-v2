@@ -59,6 +59,19 @@ class Replacing(unittest.TestCase):
         self.assertNotEqual((self.root / 'plain').stat().st_mtime, 1_000_000)
         self.assertEqual((self.root / 'timed').stat().st_mtime, 1_000_000)
 
+    def test_remove_and_read_plist(self):
+        tree = self.root / 'tree'
+        tree.mkdir()
+        (tree / 'a').write_text('x')
+        files.remove(tree)
+        self.assertFalse(tree.exists())
+        files.remove(self.target)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(files.read_plist(self.root / 'missing.plist'), {})
+        bad = self.root / 'bad.plist'
+        bad.write_text('not a plist')
+        self.assertEqual(files.read_plist(bad), {})
+
 
 if __name__ == '__main__':
     unittest.main()

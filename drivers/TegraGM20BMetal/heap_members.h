@@ -5,9 +5,11 @@
 // holds when they are submitted.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <vector>
+#include "lock.h"
 
 namespace gm20b {
 
@@ -34,18 +36,44 @@ public:
         return hostVisible_;
     }
 
+    void markCpuDirty() const
+    {
+        cpuDirtyGen_.fetch_add(1, std::memory_order_release);
+    }
+
+    uint64_t cpuDirtyGen() const
+    {
+        return cpuDirtyGen_.load(std::memory_order_acquire);
+    }
+
+    bool cpuDirty(uint64_t &gen) const
+    {
+        gen = cpuDirtyGen_.load(std::memory_order_acquire);
+        return gen != cpuSeenGen_.load(std::memory_order_acquire);
+    }
+
+    void markCpuSeen(uint64_t gen) const
+    {
+        uint64_t seen = cpuSeenGen_.load(std::memory_order_relaxed);
+        while (seen < gen &&
+               !cpuSeenGen_.compare_exchange_weak(seen, gen, std::memory_order_release, std::memory_order_relaxed)) {
+        }
+    }
+
     void add(const HeapMember &m)
     {
         if (!m.va || !m.bytes)
             return;
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         members_.push_back(m);
         generation_++;
+        if (m.hostVisible)
+            cpuDirtyGen_.fetch_add(1, std::memory_order_release);
     }
 
     void remove(uint64_t va)
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         const auto at = std::find_if(members_.begin(), members_.end(), [&](const HeapMember &m) {
             return m.va == va;
         });
@@ -59,29 +87,31 @@ public:
     // `each` over the members made outside the arena, as they are now
     template <typename F> void each(F &&each) const
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         for (const HeapMember &m : members_)
             each(m);
     }
 
     uint64_t generation() const
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         return generation_;
     }
 
     size_t outside() const
     {
-        std::lock_guard<std::mutex> l(lock_);
+        std::lock_guard<gm20b::UnfairMutex> l(lock_);
         return members_.size();
     }
 
 private:
     const uint32_t arena_;
     const bool hostVisible_;
-    mutable std::mutex lock_;
+    mutable gm20b::UnfairMutex lock_;
     std::vector<HeapMember> members_;
     uint64_t generation_ = 0;
+    mutable std::atomic<uint64_t> cpuDirtyGen_{1};
+    mutable std::atomic<uint64_t> cpuSeenGen_{0};
 };
 
 }  // namespace gm20b

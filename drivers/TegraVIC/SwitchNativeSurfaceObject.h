@@ -15,7 +15,7 @@ OSDeclareDefaultStructors(SwitchNativeSurface) public : bool initialize()
     }
 
     switch_gpu_backing *native = nullptr;
-    switch_gpu_cpu_lease *readLease = nullptr;
+    switch_gpu_snapshot_lease readLease = {};
     switch_gpu_backing_token producer = {};
     TegraVICPicture picture = {};
     TegraVICSurfaceDesc pitch = {};

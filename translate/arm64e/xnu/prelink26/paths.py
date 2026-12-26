@@ -5,16 +5,18 @@ CLI."""
 import json
 import os
 
-WORK = os.environ["PRELINK_WORK"]
+WORK = os.environ.get("PRELINK_WORK", "")
 KERNELCACHE = os.environ.get("PRELINK_KERNELCACHE", "")
 OURS = os.environ.get("PRELINK_OURS", "")
 KERNELCACHE_17 = os.environ.get("PRELINK_KERNELCACHE_17", "")
 ARM64E = os.environ.get("PRELINK_ARM64E", "")
+CLANG = os.environ.get("PRELINK_CLANG", "")
+MACOSX_SDK = os.environ.get("PRELINK_MACOSX_SDK", "")
 SLIDE = int(os.environ["PRELINK_SLIDE"], 0) if os.environ.get("PRELINK_SLIDE") else None
 
 
 def work(name):
-    return os.path.join(WORK, name)
+    return os.path.join(os.environ.get("PRELINK_WORK", WORK), name)
 
 
 def prelink_lists():

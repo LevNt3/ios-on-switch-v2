@@ -3,14 +3,14 @@
 // boot, how bluetoothd's LE scanning and advert filtering commands meet this controller. Every line starts
 // "SwitchBluetooth: probe ":
 // - cmd: each such command bluetoothd issues (opcode/sub-operation, length, first parameters) and what the driver did
-//   with it: forwarded unchanged, forwarded rewritten (the bytes sent), answered here (the status it answered), or
-//   dropped. A status line with no cmd line before it is a command that went out unchanged without passing
-//   clientCommand (it arrived split across sends).
+//   with it: forwarded unchanged, forwarded rewritten (the bytes sent) or answered here (the status it answered). A
+//   status line with no cmd line before it is a command that went out unchanged without passing clientCommand (it
+//   arrived split across sends).
 // - status: the controller's Command Complete or Status for each one forwarded, with its return parameters.
 // - inject: each APCF command programLeFilter sends of its own, with the controller's status.
 // - caps: the 0xFD53 reply at bring-up.
 // - rule: each distinct 0xFCE9 matching rule once, as bluetoothd sent it, with the type and RSSI floor that
-//   switch_le_filter_take reads at its fixed offsets.
+//   switch_le_filter_take reads at this build's offsets (SWITCH_LE_RULE_TYPE, SWITCH_LE_RULE_RSSI).
 #pragma once
 #include <IOKit/IOLib.h>
 #include <os/log.h>
@@ -20,11 +20,9 @@
 #include "SwitchBluetoothLeFilter.h"
 #include "SwitchCoex.h"
 
-#define SWITCH_BT_PROBE_SHORT     24u  // parameter bytes on a cmd or status line
-#define SWITCH_BT_PROBE_LONG      64u  // on a rule or caps line
-#define SWITCH_BT_PROBE_RULES     32u  // distinct rules logged a boot
-#define SWITCH_BT_PROBE_RULE_TYPE 52u  // switch_le_filter_take's rule layout: Apple continuity type, then RSSI floor
-#define SWITCH_BT_PROBE_RULE_RSSI 53u
+#define SWITCH_BT_PROBE_SHORT 24u  // parameter bytes on a cmd or status line
+#define SWITCH_BT_PROBE_LONG  64u  // on a rule or caps line
+#define SWITCH_BT_PROBE_RULES 32u  // distinct rules logged a boot
 
 enum : uint16_t {
     SWITCH_BT_PROBE_OP_LE_SET_EVENT_MASK = 0x2001,
@@ -98,13 +96,13 @@ inline void switch_bt_probe_rule(switch_bt_probe *probe, const uint8_t *params, 
     probe->rules[probe->ruleCount++] = hash;
     char bytes[2 * SWITCH_BT_PROBE_LONG + 1];
     switch_bt_probe_hex(bytes, sizeof(bytes), params, length < SWITCH_BT_PROBE_LONG ? length : SWITCH_BT_PROBE_LONG);
-    if (length <= SWITCH_BT_PROBE_RULE_RSSI) {
+    if (length < SWITCH_LE_RULE_LENGTH) {
         os_log(OS_LOG_DEFAULT, "SwitchBluetooth: probe rule fce9/%02x len %u short [%s]", params[0], length, bytes);
         return;
     }
-    os_log(OS_LOG_DEFAULT, "SwitchBluetooth: probe rule fce9/%02x len %u type@%u 0x%02x rssi@%u %d [%s]", params[0],
-           length, SWITCH_BT_PROBE_RULE_TYPE, params[SWITCH_BT_PROBE_RULE_TYPE], SWITCH_BT_PROBE_RULE_RSSI,
-           static_cast<int8_t>(params[SWITCH_BT_PROBE_RULE_RSSI]), bytes);
+    os_log(OS_LOG_DEFAULT, "SwitchBluetooth: probe rule fce9/%02x len %u type@%d 0x%02x rssi@%d %d [%s]", params[0],
+           length, SWITCH_LE_RULE_TYPE, params[SWITCH_LE_RULE_TYPE], SWITCH_LE_RULE_RSSI,
+           static_cast<int8_t>(params[SWITCH_LE_RULE_RSSI]), bytes);
 }
 
 // Client thread, before the driver looks at the command: the copy the later lines describe it by.
@@ -148,17 +146,6 @@ inline void switch_bt_probe_answered(const switch_bt_probe_command *c, const uin
     }
     os_log(OS_LOG_DEFAULT, "SwitchBluetooth: probe cmd %s len %u [%s] -> answered here, status 0x%02x", name, c->length,
            bytes, event[6]);
-}
-
-inline void switch_bt_probe_dropped(const switch_bt_probe_command *c)
-{
-    if (!c->wanted)
-        return;
-    char name[8];
-    char bytes[2 * SWITCH_BT_PROBE_SHORT + 1];
-    switch_bt_probe_describe(c, name, sizeof(name), bytes, sizeof(bytes));
-    os_log(OS_LOG_DEFAULT, "SwitchBluetooth: probe cmd %s len %u [%s] -> dropped, no room to answer (ENOBUFS)", name,
-           c->length, bytes);
 }
 
 // params: what goes to the controller.

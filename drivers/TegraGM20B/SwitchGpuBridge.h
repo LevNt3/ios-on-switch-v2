@@ -74,6 +74,7 @@ int switch_gpu_bridge_wait_external(const struct switch_gpu_backing_token *token
  * notify's status: the retained producers' failure even if recovery released their abandoned hardware semaphores. */
 int switch_gpu_bridge_fence(const struct switch_gpu_backing_token *tokens, uint32_t count,
 			    void (*completed)(void *, int), void *context);
+void switch_gpu_bridge_suspend(void);
 #ifdef __cplusplus
 }
 #endif

@@ -338,4 +338,37 @@ TEST_F(DeviceDepthClamp, AStateThatSetsNoClipControlCannotClamp)
     EXPECT_EQ(refused.id, gm20b::RefClipControl);
 }
 
+TEST_F(DeviceDepthClamp, SkippedBindStatePreservesClampRangeHeldAndSegmentSkips)
+{
+    std::vector<uint32_t> blob = {0x1a00, 0x1111, kClipControl, kClip};
+    for (uint32_t m = 0x1a04; m < 0x1a20; m += 4)
+        blob.insert(blob.end(), {m, 0});
+    blob.insert(blob.end(), {kClipMinZ, kMinusInf, kClipMaxZ, kPlusInf});
+    gm20b::Pipeline *naming = state(blob);
+    ASSERT_NE(naming, nullptr);
+    ASSERT_TRUE(naming->segment);
+    ASSERT_TRUE(naming->namesViewportClipRange);
+
+    const size_t first = kernel_model::model.jobs.size();
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    gm20b::PassDesc p;
+    p.color[0].texture = &target;
+    p.count = 1;
+    p.metalDraws = true;
+    gm20b::RenderEncoder *e = cb->render(p);
+    ASSERT_NE(e, nullptr);
+    e->setPipeline(naming);
+    const char *why = nullptr;
+    ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &why)) << why;
+    ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &why)) << why;
+    ASSERT_TRUE(e->draw(kTriangle, 0, 3, 1, 0, &why)) << why;
+    e->end();
+    EXPECT_EQ(gm20b::DeviceHarness::segmentBinds(*cb), 1u);
+    uint32_t seqno = 0;
+    ASSERT_TRUE(cb->commit(seqno));
+    EXPECT_EQ(writes(first, kClipMinZ), (std::vector<uint32_t>{kMinusInf, kZero}));
+    EXPECT_EQ(writes(first, kClipMaxZ), (std::vector<uint32_t>{kPlusInf, kOne}));
+}
+
 }  // namespace

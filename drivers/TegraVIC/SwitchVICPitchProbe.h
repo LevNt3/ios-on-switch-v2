@@ -11,6 +11,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "SwitchVICProbeCommon.h"
 
 #define SWITCH_VIC_PITCH_PROBE_MAGIC 0x56504954u  // 'VPIT'
 #define SWITCH_VIC_PITCH_PROBE_CASES 9u
@@ -98,14 +99,9 @@ inline bool clean(const SwitchVICPitchResult &r)
 
 inline void summarise(SwitchVICPitchProbeReply *reply)
 {
-    reply->controlsClean = 1;
-    reply->cleanCases = 0;
-    for (uint32_t i = 0; i < reply->count; i++) {
-        if (clean(reply->results[i]))
-            reply->cleanCases |= 1u << i;
-        else if (i >= kFirstControl)
-            reply->controlsClean = 0;
-    }
+    const uint32_t mask =
+        reply->count > kFirstControl ? ((1u << reply->count) - 1u) & ~((1u << kFirstControl) - 1u) : 0u;
+    switch_vic_probe_summarise(reply, mask, clean);
 }
 
 }  // namespace switch_vic_pitch_probe

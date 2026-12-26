@@ -22,6 +22,7 @@ struct ColumnScanState {
 
 static ColumnScanState columnScan;
 static struct sysctl_oid columnScanOid;
+static inline bool columnScanRegistered = false;
 static constexpr uint32_t kWinc = 0x500, kWinbufStartAddrU = 0x800 + native_planes::kStartAddrU,
                           kWinbufStartAddrHiU = 0x800 + native_planes::kStartAddrHiU;
 
@@ -45,22 +46,18 @@ static int columnScanSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
 
 static void columnScanRegister()
 {
-    if (columnScanOid.oid_name)
+    if (columnScanRegistered)
         return;
     switch_sysctl_oid(&columnScanOid, &sysctl__debug_children, "switch_display_column_scan",
                       CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, columnScanSysctl, "I",
                       "window A column-scans a 4K NV12 test frame for 30 frames: its block height, log2 GOBs");
     sysctl_register_oid(&columnScanOid);
+    columnScanRegistered = true;
 }
 
-template <typename Body> void columnScanOnLoop(Body body)
+template <typename Body> void columnScanOnLoop(Body &&body)
 {
-    getWorkLoop()->runAction(
-        [](OSObject *, void *b, void *, void *, void *) -> IOReturn {
-            (*static_cast<Body *>(b))();
-            return kIOReturnSuccess;
-        },
-        this, &body);
+    switch_run_on_workloop(getWorkLoop(), this, body);
 }
 
 // From the sysctl's thread. The run is claimed (kPreparing) before the surfaces are touched: no run reads them then.
@@ -109,17 +106,82 @@ static int columnScanPrepare(uint8_t yLog2)
     if (!s.referenceFilled) {
         uint8_t *frame = static_cast<uint8_t *>(s.reference->getBytesNoCopy());
         native_column_scan::fillReference(frame);
-        switch_dcache_clean_invalidate(frame, native_column_scan::kReferenceBytes);
+        switch_dcache_clean(frame, native_column_scan::kReferenceBytes);
         s.referenceFilled = true;
     }
     if (!s.surfaceFilled || s.filledYLog2 != yLog2) {
         uint8_t *surface = static_cast<uint8_t *>(s.surface->getBytesNoCopy());
         native_column_scan::fillSurface(surface, yLog2);
-        switch_dcache_clean_invalidate(surface, native_column_scan::kSurfaceBytes);
+        switch_dcache_clean(surface, native_column_scan::kSurfaceBytes);
         s.surfaceFilled = true;
         s.filledYLog2 = yLog2;
     }
     return 0;
+}
+
+const char *displayExperimentPrecondition(const char *noPlanesWhy) const
+{
+    if (!SWITCH_PORTRAIT_NATIVE || !rotated || !rotationLatched)
+        return "window A does not scan the UI's block-linear frames yet";
+    if (!directAttached)
+        return "window A does not read through the SMMU (direct scanout is off)";
+    if (!planesOn)
+        return noPlanesWhy;
+    if (hwSuspended || scanoutStopped)
+        return "the display is off";
+    return nullptr;
+}
+
+template <typename Read> void readWindowActive(uint32_t select, Read read)
+{
+    const uint32_t access = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
+    dc[kDcStateAccess] = access | kReadMuxActive;
+    dc[kDcWindowHeader] = select;
+    read();
+    dc[kDcWindowHeader] = kWindowASelect;
+    dc[kDcStateAccess] = access;
+}
+
+template <typename Win> void writeProbeWindowAFields(const Win &w, uint32_t start, uint32_t startU, bool clearByteSwap)
+{
+    dc[kWinColorDepth] = w.depth;
+    if (clearByteSwap)
+        dc[0x700 + native_planes::kByteSwap] = 0;
+    dc[kWinPosition] = w.position;
+    dc[kWinSize] = w.size;
+    dc[kWinPrescaled] = w.prescaled;
+    dc[kWinHInitialDda] = w.hInitial;
+    dc[kWinVInitialDda] = w.vInitial;
+    dc[kWinDdaIncrement] = w.dda;
+    dc[kWinLineStride] = w.lineStride;
+    dc[kWinbufSurfaceKind] = w.kind;
+    dc[kWinbufStartAddr] = start;
+    dc[kWinbufStartAddrHi] = 0;
+    dc[kWinbufStartAddrU] = startU;
+    dc[kWinbufStartAddrHiU] = 0;
+    dc[kWinbufHOffset] = w.hOffset;
+    dc[kWinbufVOffset] = w.vOffset;
+    dc[kWinOptions] = w.options;
+}
+
+void writeWindowUnshadowed(uint32_t winc, const uint32_t *csc, const uint32_t *hTaps, const uint32_t *vTaps)
+{
+    for (unsigned i = 0; i < 8; ++i)
+        dc[winc + native_planes::kCscYof + i] = csc[i];
+    for (unsigned i = 0; i < 16; ++i) {
+        dc[winc + native_planes::kHFilter0 + i] = hTaps[i];
+        dc[winc + native_planes::kVFilter0 + i] = vTaps[i];
+    }
+}
+
+void readWindowUnshadowed(uint32_t winc, uint32_t *csc, uint32_t *hTaps, uint32_t *vTaps)
+{
+    for (unsigned i = 0; i < 8; ++i)
+        csc[i] = dc[winc + native_planes::kCscYof + i];
+    for (unsigned i = 0; i < 16; ++i) {
+        hTaps[i] = dc[winc + native_planes::kHFilter0 + i];
+        vTaps[i] = dc[winc + native_planes::kVFilter0 + i];
+    }
 }
 
 // Under the gate: what the run needs that waiting cannot bring, then both surfaces into plane slots (window A reads
@@ -127,16 +189,7 @@ static int columnScanPrepare(uint8_t yLog2)
 int columnScanPost(uint8_t yLog2)
 {
     ColumnScanState &s = columnScan;
-    const char *why = nullptr;
-    if (!SWITCH_PORTRAIT_NATIVE || !rotated || !rotationLatched) {
-        why = "window A does not scan the UI's block-linear frames yet";
-    } else if (!directAttached) {
-        why = "window A does not read through the SMMU (direct scanout is off)";
-    } else if (!planesOn) {
-        why = "planes are off: no IOVA slot to map the surfaces into";
-    } else if (hwSuspended || scanoutStopped) {
-        why = "the display is off";
-    }
+    const char *why = displayExperimentPrecondition("planes are off: no IOVA slot to map the surfaces into");
     if (!why) {
         s.surfaceSlot = planeSlotFor(s.surface, 0, native_column_scan::kSurfaceBytes, false);
         s.referenceSlot = planeSlotFor(s.reference, 0, native_column_scan::kReferenceBytes, false);
@@ -185,25 +238,23 @@ const char *columnScanInFlight()
 
 native_column_scan::Window columnScanActive()
 {
-    const uint32_t access = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
-    dc[kDcStateAccess] = access | kReadMuxActive;
-    dc[kDcWindowHeader] = kWindowASelect;
     native_column_scan::Window w;
-    w.options = dc[kWinOptions];
-    w.depth = dc[kWinColorDepth];
-    w.position = dc[kWinPosition];
-    w.size = dc[kWinSize];
-    w.prescaled = dc[kWinPrescaled];
-    w.hInitial = dc[kWinHInitialDda];
-    w.vInitial = dc[kWinVInitialDda];
-    w.dda = dc[kWinDdaIncrement];
-    w.lineStride = dc[kWinLineStride];
-    w.kind = dc[kWinbufSurfaceKind];
-    w.start = dc[kWinbufStartAddr];
-    w.startU = dc[kWinbufStartAddrU];
-    w.hOffset = dc[kWinbufHOffset];
-    w.vOffset = dc[kWinbufVOffset];
-    dc[kDcStateAccess] = access;
+    readWindowActive(kWindowASelect, [&] {
+        w.options = dc[kWinOptions];
+        w.depth = dc[kWinColorDepth];
+        w.position = dc[kWinPosition];
+        w.size = dc[kWinSize];
+        w.prescaled = dc[kWinPrescaled];
+        w.hInitial = dc[kWinHInitialDda];
+        w.vInitial = dc[kWinVInitialDda];
+        w.dda = dc[kWinDdaIncrement];
+        w.lineStride = dc[kWinLineStride];
+        w.kind = dc[kWinbufSurfaceKind];
+        w.start = dc[kWinbufStartAddr];
+        w.startU = dc[kWinbufStartAddrU];
+        w.hOffset = dc[kWinbufHOffset];
+        w.vOffset = dc[kWinbufVOffset];
+    });
     return w;
 }
 
@@ -211,34 +262,26 @@ native_column_scan::Window columnScanActive()
 void columnScanSave()
 {
     ColumnScanState &s = columnScan;
-    const uint32_t access = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
-    dc[kDcStateAccess] = access | kReadMuxActive;
-    dc[kDcWindowHeader] = kWindowASelect;
-    for (size_t i = 0; i < sizeof(kWindowAState) / sizeof(kWindowAState[0]); ++i)
-        s.savedWindow[i] = dc[kWindowAState[i]];
-    s.savedStartU = dc[kWinbufStartAddrU];
-    s.savedStartHiU = dc[kWinbufStartAddrHiU];
-    dc[kDcStateAccess] = access;
+    readWindowActive(kWindowASelect, [&] {
+        for (size_t i = 0; i < sizeof(kWindowAState) / sizeof(kWindowAState[0]); ++i)
+            s.savedWindow[i] = dc[kWindowAState[i]];
+        s.savedStartU = dc[kWinbufStartAddrU];
+        s.savedStartHiU = dc[kWinbufStartAddrHiU];
+    });
     s.savedCrcControl = dc[kDcCrcControl];
-    for (unsigned i = 0; i < 8; ++i)
-        s.savedCsc[i] = dc[kWinc + native_planes::kCscYof + i];
-    for (unsigned i = 0; i < 16; ++i) {
-        s.savedHTaps[i] = dc[kWinc + native_planes::kHFilter0 + i];
-        s.savedVTaps[i] = dc[kWinc + native_planes::kVFilter0 + i];
-    }
+    readWindowUnshadowed(kWinc, s.savedCsc, s.savedHTaps, s.savedVTaps);
     s.saved = true;
 }
 
 bool columnScanRestoredOk()
 {
     const ColumnScanState &s = columnScan;
-    const uint32_t access = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
-    dc[kDcStateAccess] = access | kReadMuxActive;
-    dc[kDcWindowHeader] = kWindowASelect;
-    bool same = dc[kWinbufStartAddrU] == s.savedStartU && dc[kWinbufStartAddrHiU] == s.savedStartHiU;
-    for (size_t i = 0; i < sizeof(kWindowAState) / sizeof(kWindowAState[0]); ++i)
-        same = same && dc[kWindowAState[i]] == s.savedWindow[i];
-    dc[kDcStateAccess] = access;
+    bool same = true;
+    readWindowActive(kWindowASelect, [&] {
+        same = dc[kWinbufStartAddrU] == s.savedStartU && dc[kWinbufStartAddrHiU] == s.savedStartHiU;
+        for (size_t i = 0; i < sizeof(kWindowAState) / sizeof(kWindowAState[0]); ++i)
+            same = same && dc[kWindowAState[i]] == s.savedWindow[i];
+    });
     return same;
 }
 
@@ -248,22 +291,7 @@ void columnScanShow(const native_column_scan::Window &w)
     withdrawCompletionFlip();
     dc[kDcStateAccess] = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
     dc[kDcWindowHeader] = kWindowASelect;
-    dc[kWinColorDepth] = w.depth;
-    dc[kWinPosition] = w.position;
-    dc[kWinSize] = w.size;
-    dc[kWinPrescaled] = w.prescaled;
-    dc[kWinHInitialDda] = w.hInitial;
-    dc[kWinVInitialDda] = w.vInitial;
-    dc[kWinDdaIncrement] = w.dda;
-    dc[kWinLineStride] = w.lineStride;
-    dc[kWinbufSurfaceKind] = w.kind;
-    dc[kWinbufStartAddr] = w.start;
-    dc[kWinbufStartAddrHi] = 0;
-    dc[kWinbufStartAddrU] = w.startU;
-    dc[kWinbufStartAddrHiU] = 0;
-    dc[kWinbufHOffset] = w.hOffset;
-    dc[kWinbufVOffset] = w.vOffset;
-    dc[kWinOptions] = w.options;
+    writeProbeWindowAFields(w, w.start, w.startU, false);
     dc[kDcCrcControl] = kCrcOn;
     columnScanRequest();
 }
@@ -292,12 +320,7 @@ void columnScanRestoreWindow()
 // The CSC and filter taps are not shadowed: written only while window A scans RGB unfiltered.
 void columnScanWriteUnshadowed(const uint32_t *csc, const uint32_t *hTaps, const uint32_t *vTaps)
 {
-    for (unsigned i = 0; i < 8; ++i)
-        dc[kWinc + native_planes::kCscYof + i] = csc[i];
-    for (unsigned i = 0; i < 16; ++i) {
-        dc[kWinc + native_planes::kHFilter0 + i] = hTaps[i];
-        dc[kWinc + native_planes::kVFilter0 + i] = vTaps[i];
-    }
+    writeWindowUnshadowed(kWinc, csc, hTaps, vTaps);
 }
 
 void columnScanPerform(native_column_scan::Run::Action action)
@@ -434,6 +457,19 @@ void columnScanAbort(const char *reason)
         columnScanRestoreWindow();
     columnScanFinish();
 }
+
+void columnScanCleanup()
+{
+    columnScanAbort("the display stopped");
+    if (columnScanRegistered) {
+        sysctl_unregister_oid(&columnScanOid);
+        columnScanRegistered = false;
+    }
+    OSSafeReleaseNULL(columnScan.surface);
+    OSSafeReleaseNULL(columnScan.reference);
+    columnScan.surfaceFilled = false;
+    columnScan.referenceFilled = false;
+}
 #else
 static bool columnScanBusy()
 {
@@ -447,5 +483,8 @@ void columnScanFrameEnd()
 {}
 
 void columnScanAbort(const char *)
+{}
+
+void columnScanCleanup()
 {}
 #endif

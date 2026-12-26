@@ -89,7 +89,7 @@ template <class Vector, class Run, class Mask> void runVector(Vector &vector, Ru
 template <class Mask> void maskFromThread(Mask mask)
 {
     mask();
-    SWITCH_GIC_BARRIER("dsb sy");
+    SWITCH_GIC_BARRIER("dsb oshst");
 }
 
 // A line unmasked (XNU's enableInterrupt, whose own DSB has already ordered the driver's device clear before it).

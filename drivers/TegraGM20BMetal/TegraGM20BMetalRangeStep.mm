@@ -36,8 +36,12 @@ void SwitchMetalRangeEncode::refresh(size_t pass)
                 // what the pass writes of it lands in its planes' rows: their pools go stale
                 const bool held =
                     (use.access & gm20b::ResourceUse::Write) ? fresh_.erase(t) != 0 : !fresh_.insert(t).second;
-                if (!held)
+                if (!held) {
+                    const auto savedSeg = rc_->heldSegment();
                     gm20b::fillXrPools(*rc_, t->_raw);
+                    rc_->restoreHeldSegment(savedSeg);
+                    fusedAt_ = SIZE_MAX;
+                }
                 return;
             }
             const gm20b::Texture &x = t->_raw;
@@ -49,9 +53,12 @@ void SwitchMetalRangeEncode::refresh(size_t pass)
                 return;
             if (x.texelRows)
                 standInFresh_.erase(t);
+            const auto savedSeg = rc_->heldSegment();
             gm20b::BlitEncoder *b = rc_->blit();
             gm20bMoveShadowImage(*b, x, true);
             b->end();
+            rc_->restoreHeldSegment(savedSeg);
+            fusedAt_ = SIZE_MAX;
         });
 }
 
@@ -120,6 +127,8 @@ bool SwitchMetalRangeEncode::drawStandIns(const std::vector<__unsafe_unretained 
         conv->end();
         return true;
     };
+    if (!stale.empty())
+        fusedAt_ = SIZE_MAX;
     for (__unsafe_unretained SwitchMetalTexture *t : stale) {
         codes_.push_back(gm20bStandInCodes(t));
         gm20b::Texture x = codes_.back();
@@ -127,9 +136,11 @@ bool SwitchMetalRangeEncode::drawStandIns(const std::vector<__unsafe_unretained 
         own.standIn = nullptr;
         useTexture(rc_, t, false);
         if (gm20b::srgbPair(x.format)) {  // RG8Unorm_sRGB: its bytes widened by the copy engine (srgb_pair.h)
+            const auto savedSeg = rc_->heldSegment();
             gm20b::BlitEncoder *b = rc_->blit();
             const bool widened = b->widenSrgbPair(x);
             b->end();
+            rc_->restoreHeldSegment(savedSeg);
             if (!widened) {
                 constexpr const char *kUnlike = "an RG8Unorm_sRGB texture whose stand-in is not of its texels";
                 standInFails(cb_, ahead_, kUnlike, MTLCommandBufferErrorInternal);
@@ -215,12 +226,129 @@ static void visibilityFails(SwitchMetalCommandBuffer *cb, const Cmd &c, const ch
     failCommandBuffer(cb, @(why), MTLCommandBufferErrorOutOfMemory);
 }
 
-bool SwitchMetalRangeEncode::command(size_t at)
+bool SwitchMetalRangeEncode::openComputeEncoder(size_t at, bool serial, bool own)
+{
+    if (!computeUnit_ || serialCompute_ != serial) {
+        rc_->endPredicationUnit();
+        unitWithheld_ = own && cb_->_predicates.recorded() && gm20bComputeUnitWithheld(cb_, at, serial);
+    }
+    computeUnit_ = true;
+    beginKernelShadows(at);
+    if (__builtin_expect(standIns_, 0) && !standIns(at))
+        return false;
+    ce_.open(*rc_, *d_);
+    ceActive_ = true;
+    serialCompute_ = serial;
+    ce_.setSerial(serialCompute_);
+    counters_->started(at, ce_);
+    return true;
+}
+
+bool SwitchMetalRangeEncode::encodeDispatch(size_t at, bool own)
+{
+    if (__builtin_expect(unitWithheld_, 0))
+        return true;
+    SWITCH_METAL_ENCODE_SPAN(Compute);
+    SwitchMetalCommandBuffer *cb = cb_;
+    const auto &dispatch = own ? cb->_plan.ownDispatch(at) : cb->_plan.dispatch(at);
+    const auto *kernels = static_cast<const gm20b::ComputeKernelSet<gm20b::ComputeState> *>(dispatch.kernel);
+    const auto computeRefused = [&](SwitchMetalPred p, const char *w, uint64_t a) {
+        if (!ahead_)
+            gm20bComputeFails(cb, ce_.failure(), p, a, w);
+        return fail(p, w, a);
+    };
+    if (!beforeKernelDispatch(at, dispatch))
+        return false;
+    encodePlannedKernelState(cb, dispatch.state, *rc_, &ce_, stateCursor_, own, &namedBytesChunk_);
+    const auto &regions = dispatch.regions;
+    ce_.setStageInRegion(dispatch.stageIn);
+    ce_.setStageInRegionIndirect(dispatch.stageInBuffer ? &((__bridge SwitchMetalBuffer *)dispatch.stageInBuffer)->_raw
+                                                        : nullptr,
+                                 dispatch.stageInOffset);
+    // the recording fails a dispatch of no region plan (TegraGM20BMetalCompute.mm), and readiness resolves its kernels
+    if (__builtin_expect(!kernels || kernels->count != regions.count, 0)) {
+        constexpr const char *incomplete =
+            "a dispatch whose kernels are not its region plan's: the driver's error, MTLCommandBufferErrorInternal";
+        if (!ahead_)
+            failCommandBuffer(cb, @(incomplete));
+        return fail(PredCompute, incomplete, OpDispatch, 0, incomplete);
+    }
+    if (__builtin_expect(tryBackdropComputeFastPath(at, dispatch, kernels, own), 0))
+        return true;
+    {
+        const auto &state = own ? cb->_plan.kernelStates.own(dispatch.state) : cb->_plan.kernelStates[dispatch.state];
+        const auto &texEntry = cb->_plan.kernelTextures.entriesData(own)[state.textures];
+        const auto *texChunks = cb->_plan.kernelTextures.chunksData(own);
+        uint32_t writeMask = 0;
+        bool hasTable = dispatch.arguments != nullptr;
+        for (uint8_t region = 0; region < kernels->count; ++region) {
+            const gm20b::ComputeState *ks = kernels->jobs[region] ? kernels->jobs[region]->value() : nullptr;
+            if (!ks)
+                continue;
+            writeMask |= ks->texWriteMask;
+            hasTable |= ks->hasTableEntry;
+        }
+        for (uint32_t wm = writeMask; wm; wm &= wm - 1) {
+            const uint32_t slot = uint32_t(__builtin_ctz(wm));
+            if (slot < gm20b::kKernelTextures && gm20b::hasSlot(texEntry.bound, slot)) {
+                void *obj = texChunks[texEntry.header[slot / 8]][slot % 8];
+                if (obj)
+                    noteRealOwnerWrite(gm20bStorageOwner((__bridge SwitchMetalTexture *)obj), at);
+            }
+        }
+        if (__builtin_expect(hasTable, 0))
+            noteRealOpTextureWrites(at, own);
+    }
+    if (__builtin_expect(dispatch.arguments != nullptr, 0)) {
+        ce_.setState(kernels->jobs[0]->value());
+        if (const char *w = nullptr; !ce_.dispatchIndirect(&((__bridge SwitchMetalBuffer *)dispatch.arguments)->_raw,
+                                                           dispatch.argumentsOffset, regions.nominal, &w))
+            return computeRefused(PredCompute, w, OpDispatch);
+    } else {
+        for (uint8_t region = 0; region < regions.count; ++region) {
+            ce_.setState(kernels->jobs[region]->value());
+            if (const char *w = nullptr; !ce_.dispatchRegion(regions.regions[region], regions.grid, regions.nominal,
+                                                             !region, region + 1 == regions.count, &w))
+                return computeRefused(PredCompute, w, OpDispatch);
+        }
+    }
+    afterKernelDispatch();
+    if (__builtin_expect(standIns_ && !standInFresh_.empty(), 0)) {
+        const auto &state = own ? cb->_plan.kernelStates.own(dispatch.state) : cb->_plan.kernelStates[dispatch.state];
+        const auto &textures = cb->_plan.kernelTextures[state.textures].objects;
+        for (uint8_t region = 0; region < kernels->count; ++region) {
+            const auto &record = *kernels->jobs[region]->value()->rec;
+            for (uint32_t i = 0; i < record.entries; ++i)
+                if ((gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexture ||
+                     gm20b::kernelEntryKind(record.entry[i]) == gm20b::KernelTexturePlane) &&
+                    gm20b::kernelTextureSlot(record.entry[i]) < 31 && gm20b::kernelEntryWrites(record, i))
+                    standInFresh_.erase(
+                        (__bridge SwitchMetalTexture *)textures[gm20b::kernelTextureSlot(record.entry[i])]);
+        }
+    }
+    return true;
+}
+
+bool SwitchMetalRangeEncode::command(size_t at, const SwitchMetalPlanOperation &op)
 {
     SwitchMetalCommandBuffer *cb = cb_;
     gm20b::CommandBuffer *rc = rc_;
     const bool own = !ahead_;
-    const SwitchMetalPlanOperation op = own ? cb->_plan.ownOperation(at) : cb->_plan.operation(at);
+    if (op.op == OpDrawIndexed && at != from_) {
+        const SwitchMetalPlanDraw &draw = cb->_plan.drawAt(op.payload, own);
+        {
+            SWITCH_METAL_ENCODE_SPAN(State);
+            encodePlannedDrawState(cb, draw.state, *rc, re_, stateCursor_, own, &namedBytesChunk_);
+        }
+        __unsafe_unretained SwitchMetalBuffer *indices = (__bridge SwitchMetalBuffer *)draw.indices;
+        if (__builtin_expect(indices != nil && (indices->_raw.volatileState || indices->_raw.purged), 0))
+            useBuffer(rc, indices, false);
+        if (!re_->drawIndexed(draw.primitive, draw.count, draw.indexType == MTLIndexTypeUInt16 ? 2 : 4,
+                              indices ? &indices->_raw : nullptr, draw.indexOffset, draw.instances, draw.baseVertex,
+                              draw.baseInstance, why_))
+            return refused();
+        return true;
+    }
     if (op.op == OpDraw && at != from_) {
         const SwitchMetalPlanDraw &draw = cb->_plan.drawAt(op.payload, own);
         {
@@ -236,7 +364,9 @@ bool SwitchMetalRangeEncode::command(size_t at)
         return endEncoder(at);
     }
     if (op.op == OpRender && at != from_) {
-        if (!gm20bContinuesPass(cb, at)) {
+        const auto &header = own ? cb->_plan.ownBegin(at) : cb->_plan.begin(at);
+        const SwitchMetalPass &pass = own ? cb->_passes.own(header.pass) : cb->_passes[header.pass];
+        if (!pass.continues) {
             encoder_ = at;
 #if SWITCH_METAL_DIAGNOSTICS
             traceFreshUses(cb, at);
@@ -245,6 +375,17 @@ bool SwitchMetalRangeEncode::command(size_t at)
         stateCursor_.reset();
         return beginPass(at);
     }
+    if (op.op == OpDispatch && at != from_)
+        return encodeDispatch(at, own);
+    if (op.op == OpCompute && at != from_) {
+        encoder_ = at;
+#if SWITCH_METAL_DIAGNOSTICS
+        traceFreshUses(cb, at);
+#endif
+        stateCursor_.reset();
+        const auto &header = own ? cb->_plan.ownBegin(at) : cb->_plan.begin(at);
+        return openComputeEncoder(at, header.dispatchType == MTLDispatchTypeSerial, own);
+    }
     const Cmd c = cb->_plan.legacy(at);
     // a compute command the encode refused fails its command buffer as its encoder names it (gm20b::ComputeFailure);
     // predication records the recording found misused are the client's
@@ -252,140 +393,56 @@ bool SwitchMetalRangeEncode::command(size_t at)
         if (!ahead_)
             gm20bComputeFails(cb,
                               p == PredComputePredicate && cb->_predicates.misused() ? gm20b::ComputeFailure::Invalid
-                                                                                     : ce_->failure(),
+                                                                                     : ce_.failure(),
                               p, a, w);
         return fail(p, w, a);
     };
+    // The predication records are the recording thread's until the commit (`own`), and what is encoded ahead of a
+    // command buffer that records one is thrown away (its record vetoes the encode ahead whole)
     if (at == from_)  // a range begun inside a compute encoder (open) is inside that encoder's unit
-        unitWithheld_ = computeUnit_ && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, serialCompute_);
+        unitWithheld_ =
+            computeUnit_ && own && cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, serialCompute_);
     if ((c.op == OpRender && !gm20bContinuesPass(cb, at)) || c.op == OpCompute || c.op == OpBlit) {
         encoder_ = at;
 #if SWITCH_METAL_DIAGNOSTICS
         traceFreshUses(cb, at);
 #endif
     }
-    if (c.op == OpDispatch && unitWithheld_)
-        return true;
-    if (c.op == OpDispatch) {
-        SWITCH_METAL_ENCODE_SPAN(Compute);
-        const auto &dispatch = cb->_plan.dispatch(at);
-        const auto *kernels = static_cast<const gm20b::ComputeKernelSet<gm20b::ComputeState> *>(dispatch.kernel);
-        const auto &state = cb->_plan.kernelStates[dispatch.state];
-        const auto &textures = cb->_plan.kernelTextures[state.textures].objects;
-        dispatchUses_.clear();
-        if (dispatch.surfaceSlots && !encoderShadows_) {  // a range begun inside its encoder
-            ce_->end();
-            ce_.reset();
-            beginKernelShadows(dispatch.encoderBegin);
-            ce_.emplace(*rc, *d_);
-            ce_->setSerial(serialCompute_);
-            stateCursor_.reset();
-        }
-        if (encoderTracked_) {
-            kernelUses(cb, at, dispatchUses_);
-            localShadows(dispatchUses_);
-        }
-        if (const auto &steps = kernelShadows_.before(dispatchUses_.data(), dispatchUses_.size()); !steps.empty()) {
-            ce_->end();
-            ce_.reset();
-            shadowCopies(steps.copyBack, steps.fill);
-            if (!steps.redraw.empty()) {
-                std::vector<__unsafe_unretained SwitchMetalTexture *> redrawn;
-                for (const void *o : steps.redraw) {
-                    __unsafe_unretained SwitchMetalTexture *holder =
-                        gm20bStandInHolder((__bridge SwitchMetalTexture *)o);
-                    standInFresh_.erase(holder);
-                    if (std::find(redrawn.begin(), redrawn.end(), holder) == redrawn.end())
-                        redrawn.push_back(holder);
-                }
-                if (!drawStandIns(redrawn))
-                    return false;
-            }
-            ce_.emplace(*rc, *d_);
-            ce_->setSerial(serialCompute_);
-            stateCursor_.reset();
-        }
-        encodePlannedState(cb, at, *rc, re_, &*ce_, stateCursor_, own, &namedBytesChunk_);
-        const auto &regions = dispatch.regions;
-        ce_->setStageInRegion(dispatch.stageIn);
-        ce_->setStageInRegionIndirect(
-            dispatch.stageInBuffer ? &((__bridge SwitchMetalBuffer *)dispatch.stageInBuffer)->_raw : nullptr,
-            dispatch.stageInOffset);
-        // the recording fails a dispatch of no region plan (TegraGM20BMetalCompute.mm), and readiness resolves its kernels
-        if (!kernels || kernels->count != regions.count) {
-            constexpr const char *incomplete =
-                "a dispatch whose kernels are not its region plan's: the driver's error, MTLCommandBufferErrorInternal";
-            if (!ahead_)
-                failCommandBuffer(cb, @(incomplete));
-            return fail(PredCompute, incomplete, c.op, 0, incomplete);
-        }
-        if (dispatch.arguments) {
-            ce_->setState(kernels->jobs[0]->value());
-            if (const char *w = nullptr;
-                !ce_->dispatchIndirect(&((__bridge SwitchMetalBuffer *)dispatch.arguments)->_raw,
-                                       dispatch.argumentsOffset, regions.nominal, &w))
-                return computeRefused(PredCompute, w, c.op);
-        }
-        for (uint8_t region = 0; region < regions.count && !dispatch.arguments; ++region) {
-            ce_->setState(kernels->jobs[region]->value());
-            if (const char *w = nullptr; !ce_->dispatchRegion(regions.regions[region], regions.grid, regions.nominal,
-                                                              !region, region + 1 == regions.count, &w))
-                return computeRefused(PredCompute, w, c.op);
-        }
-        kernelShadows_.after(dispatchUses_.data(), dispatchUses_.size());
-        if (standIns_ && !standInFresh_.empty())
-            for (uint8_t region = 0; region < kernels->count; ++region) {
-                const auto &record = *kernels->jobs[region]->value()->rec;
-                for (uint32_t i = 0; i < record.entries; ++i)
-                    if ((record.entry[i].kind == gm20b::KernelTexture ||
-                         record.entry[i].kind == gm20b::KernelTexturePlane) &&
-                        gm20b::kernelTextureSlot(record.entry[i]) < 31 && gm20b::kernelEntryWrites(record, i))
-                        standInFresh_.erase(
-                            (__bridge SwitchMetalTexture *)textures[gm20b::kernelTextureSlot(record.entry[i])]);
-            }
-        return true;
-    }
+    if (c.op == OpDispatch)
+        return encodeDispatch(at, own);
     {
         SWITCH_METAL_ENCODE_SPAN(State);
-        encodePlannedState(cb, at, *rc, re_, ce_ ? &*ce_ : nullptr, stateCursor_, own, &namedBytesChunk_);
+        encodePlannedState(cb, at, *rc, re_, ceActive_ ? &ce_ : nullptr, stateCursor_, own, &namedBytesChunk_);
     }
     if (isKernelCommand(c.op)) {
         SWITCH_METAL_ENCODE_SPAN(Compute);
         if (unitWithheld_ && (c.op == OpExecuteKernels || c.op == OpPredicate))
             return true;
-        if (const char *w = nullptr; !encodeKernel(*ce_, *rc, cb, c, at, &w))
+        if (const char *w = nullptr; !encodeKernel(ce_, *rc, cb, c, at, &w))
             return computeRefused(c.op == OpPredicate        ? PredComputePredicate
                                   : c.op == OpExecuteKernels ? PredComputeKernel
                                                              : PredCompute,
                                   w, c.op);
+        if (c.op == OpExecuteKernels)
+            noteRealOpTextureWrites(at, own);
         return true;
     }
     switch (c.op) {
     case OpCompute:
-        if (!computeUnit_ || serialCompute_ != (c.a == MTLDispatchTypeSerial)) {
-            rc->endPredicationUnit();
-            unitWithheld_ =
-                cb->_predicates.recorded() && gm20bComputeUnitWithheld(cb, at, c.a == MTLDispatchTypeSerial);
-        }
-        computeUnit_ = true;
-        beginKernelShadows(at);
-        if (standIns_ && !standIns(at))
-            return false;
-        ce_.emplace(*rc, *d_);
-        serialCompute_ = c.a == MTLDispatchTypeSerial;
-        ce_->setSerial(serialCompute_);
-        counters_->started(at, *ce_);
-        break;
+        return openComputeEncoder(at, c.a == MTLDispatchTypeSerial, own);
     case OpRender:
         return beginPass(at);
     case OpBlit:
         computeUnit_ = false;
         rc->endPredicationUnit();
+        noteRealEncoderTextureWrites(at, own ? cb->_plan.ownBegin(at).end : cb->_plan.begin(at).end);
         be_ = rc->blit();
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-        for (const auto &o : cb->_probeOps)
-            if (o.at == at)
-                be_->probe(o.op, o.read ? &o.read->_raw : nullptr, o.written->_raw);
+        // the recording thread's until the commit, and a probe vetoes the encode ahead whole (VetoProbes)
+        if (own)
+            for (const auto &o : cb->_probeOps)
+                if (o.at == at)
+                    be_->probe(o.op, o.read ? &o.read->_raw : nullptr, o.written->_raw);
 #endif
         counters_->started(at, *be_);
         break;
@@ -492,7 +549,7 @@ bool SwitchMetalRangeEncode::command(size_t at)
         break;
     }
     case OpSignalEvent:
-        if (!isInlineSignal(cb, at))
+        if (!ahead_ && !isInlineSignal(cb, at))
             break;
         computeUnit_ = false;
         rc->endPredicationUnit();

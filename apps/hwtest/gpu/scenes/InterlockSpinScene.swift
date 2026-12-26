@@ -45,10 +45,7 @@ struct InterlockSpinScene: GPUScene {
             for (arm, pipeline) in zip(Self.arms, pipelines) {
                 let label = "\(arm.name)_\(layers)"
                 let draw = { (commands: MTLCommandBuffer) in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].storeAction = .store
+                    let pass = GPU.pass(target)
                     let clear = FetchBlendState.clear
                     pass.colorAttachments[0].clearColor = MTLClearColor(
                         red: Double(clear.x) / Double(scale), green: Double(clear.y) / Double(scale),

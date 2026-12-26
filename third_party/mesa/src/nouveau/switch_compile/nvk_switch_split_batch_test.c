@@ -255,6 +255,336 @@ test_local_array(unsigned index, bool branch, unsigned replacement)
    ralloc_free(b.shader);
 }
 
+static void
+test_far_ubo_and_uniform_if_phi(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "split-if-phi");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *sel = nir_ldc_nv(&b, 1, 32, zero, zero, .base = PUSH_START, .align_mul = 4);
+   nir_def *ubo_a = nir_ldc_nv(&b, 1, 32, nir_imm_int(&b, 1), zero, .base = 0, .align_mul = 4);
+   nir_def *ubo_b = nir_ldc_nv(&b, 1, 32, nir_imm_int(&b, 1), zero, .base = 4, .align_mul = 4);
+
+   nir_push_if(&b, nir_ine_imm(&b, sel, 0));
+   nir_def *then_v = nir_iadd_imm(&b, ubo_a, 10);
+   nir_push_else(&b, NULL);
+   nir_def *else_v = nir_iadd_imm(&b, ubo_b, 20);
+   nir_pop_if(&b, NULL);
+   nir_def *merged = nir_if_phi(&b, then_v, else_v);
+
+   nir_def *pixel = nir_load_frag_coord(&b);
+   nir_def *out = nir_iadd(&b, merged, nir_f2u32(&b, nir_channel(&b, pixel, 0)));
+   nir_store_output(&b, out, zero, .write_mask = 1);
+   nir_validate_shader(b.shader, "before uniform if split");
+
+   struct nvk_cbuf_map map = {.cbuf_count = 2};
+   map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   map.cbufs[1].type = NVK_CBUF_TYPE_UBO_DESC;
+   map.cbufs[1].desc_set = 0;
+   map.cbufs[1].desc_offset = 0x400; /* far set-0 UBO */
+
+   struct switch_nvk_split_nir split_out;
+   if (!switch_nvk_split_nir(b.shader, &map, &split_out)) {
+      fprintf(stderr, "far set-0 UBO + uniform if/phi failed to split\n");
+      abort();
+   }
+
+   /* The dead per-draw if must be gone from the rewritten fragment shader. */
+   nir_function_impl *fs_impl = nir_shader_get_entrypoint(split_out.fs);
+   foreach_list_typed(nir_cf_node, node, node, &fs_impl->body) {
+      if (node->type == nir_cf_node_if) {
+         fprintf(stderr, "dead per-draw if remained in split fragment shader\n");
+         abort();
+      }
+   }
+
+   /* Fold the generated prologue on both branches. */
+   struct model m = {0};
+   put(m.header, RECORD_VA, 8);
+   put(m.header + 8, 2, 4);
+   put(m.header + 12, SWITCH_SPLIT_BATCH_RECORD_BYTES, 4);
+   for (unsigned row = 0; row < 2; row++) {
+      m.size[row] = 16;
+      put(m.records[row], row, 4); /* sel = 0 on row 0, sel = 1 on row 1 */
+      put(m.records[row] + SWITCH_SPLIT_FRONTIER_ADDRESS, FRONTIER_VA + 256 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 16, SOURCE_VA + 0x1000 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 24, m.size[row], 4);
+      put(m.input[row] + 0, 100 + row, 4); /* ubo_a */
+      put(m.input[row] + 4, 200 + row, 4); /* ubo_b */
+   }
+   run(split_out.prologue, &m, 0);
+   run(split_out.prologue, &m, 1);
+
+   uint32_t got0 = 0, got1 = 0;
+   for (unsigned i = 0; i < 4; i++) {
+      got0 |= (uint32_t)m.output[0][i] << (8 * i);
+      got1 |= (uint32_t)m.output[1][i] << (8 * i);
+   }
+   if (got0 != 220 || got1 != 111) {
+      fprintf(stderr, "uniform if/phi folded wrong outputs: got (%u, %u), want (220, 111)\n",
+              got0, got1);
+      abort();
+   }
+
+   ralloc_free(split_out.fs);
+   ralloc_free(split_out.prologue);
+   ralloc_free(b.shader);
+}
+
+static void
+test_const_ubo_coalesce_and_tails(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options,
+                                                  "const-ubo-coalesce");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *one = nir_imm_int(&b, 1);
+
+   /* Multiple constant-offset loads inside chunk [0..16) and [16..32), plus
+    * a push word, testing 16/32/64-bit slicing and descriptor caching.
+    */
+   nir_def *u0 = nir_ldc_nv(&b, 1, 32, one, zero, .base = 0, .align_mul = 4);
+   nir_def *u1 = nir_ldc_nv(&b, 1, 32, one, zero, .base = 4, .align_mul = 4);
+   nir_def *u2 = nir_ldc_nv(&b, 1, 16, one, zero, .base = 8, .align_mul = 2);
+   nir_def *u3 = nir_ldc_nv(&b, 1, 16, one, zero, .base = 10, .align_mul = 2);
+   nir_def *u4 = nir_ldc_nv(&b, 1, 32, one, zero, .base = 12, .align_mul = 4);
+   nir_def *u5 = nir_ldc_nv(&b, 1, 64, one, zero, .base = 16, .align_mul = 8);
+   nir_def *u6 = nir_ldc_nv(&b, 1, 32, one, zero, .base = 24, .align_mul = 4);
+   nir_def *push = nir_ldc_nv(&b, 1, 32, zero, zero, .base = PUSH_START, .align_mul = 4);
+
+   nir_def *pack16 = nir_ior(&b, nir_u2u32(&b, u2), nir_ishl_imm(&b, nir_u2u32(&b, u3), 16));
+   nir_store_output(&b, u0, zero, .write_mask = 1);
+   nir_store_output(&b, u1, zero, .write_mask = 1);
+   nir_store_output(&b, pack16, zero, .write_mask = 1);
+   nir_store_output(&b, u4, zero, .write_mask = 1);
+   nir_store_output(&b, u5, zero, .write_mask = 1);
+   nir_store_output(&b, u6, zero, .write_mask = 1);
+   nir_store_output(&b, push, zero, .write_mask = 1);
+   nir_index_ssa_defs(b.impl);
+
+   struct nvk_cbuf_map map = {.cbuf_count = 2};
+   map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   map.cbufs[1].type = NVK_CBUF_TYPE_UBO_DESC;
+   struct switch_nvk_split_layout layout = {0};
+   struct split s = {.fs = b.shader, .impl = b.impl, .map = &map, .layout = &layout};
+   s.computed = rzalloc_array(b.shader, BITSET_WORD, BITSET_WORDS(b.impl->ssa_alloc));
+   s.frontier = rzalloc_array(b.shader, BITSET_WORD, BITSET_WORDS(b.impl->ssa_alloc));
+   s.slot = rzalloc_array(b.shader, uint32_t, b.impl->ssa_alloc);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def)
+            BITSET_SET(s.computed, def->index);
+      }
+   }
+   nir_def *values[] = {u0, u1, pack16, u4, u5, u6, push};
+   const unsigned slots[] = {0, 4, 8, 12, 16, 24, 28};
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
+      BITSET_SET(s.frontier, values[i]->index);
+      s.slot[values[i]->index] = slots[i];
+   }
+   if (!switch_split_lay_out_cbufs(&s))
+      abort();
+   nir_shader *pro = switch_split_build_prologue(&s);
+   ralloc_free(b.shader);
+
+   /* Structural check: 1 frontier load + 1 cached UBO descriptor + 1 push +
+    * 2 coalesced 16B chunk loads + 4 flat tail loads = 9 global loads total,
+    * and 0 loops (no per-load byte loop or 21-branch cascade).
+    */
+   unsigned global_loads = 0;
+   unsigned loops = 0;
+   nir_function_impl *pro_impl = nir_shader_get_entrypoint(pro);
+   nir_foreach_block(block, pro_impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_load_global ||
+                op == nir_intrinsic_load_global_constant)
+               global_loads++;
+         }
+      }
+   }
+   foreach_list_typed(nir_cf_node, node, node, &pro_impl->body) {
+      if (node->type == nir_cf_node_loop)
+         loops++;
+   }
+   if (global_loads > 10 || loops != 0) {
+      fprintf(stderr, "const UBO prologue bloated: %u global loads, %u loops\n",
+              global_loads, loops);
+      abort();
+   }
+
+   /* Exhaustively verify every UBO byte size 0..32 (all 16 tail remainders). */
+   struct model m = {0};
+   put(m.header, RECORD_VA, 8);
+   put(m.header + 8, RECORDS, 4);
+   put(m.header + 12, SWITCH_SPLIT_BATCH_RECORD_BYTES, 4);
+   for (unsigned row = 0; row < RECORDS; ++row) {
+      m.size[row] = row; /* 0..32 inclusive */
+      put(m.records[row], 0x55aa0000u | row, 4);
+      put(m.records[row] + SWITCH_SPLIT_FRONTIER_ADDRESS, FRONTIER_VA + 256 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 16, SOURCE_VA + 0x1000 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 24, m.size[row], 4);
+      for (unsigned byte = 0; byte < 64; ++byte)
+         m.input[row][byte] = (uint8_t)(row * 17 + byte * 5 + 1);
+   }
+   for (unsigned lane = 0; lane < RECORDS; ++lane)
+      run(pro, &m, lane);
+   for (unsigned row = 0; row < RECORDS; ++row) {
+      for (unsigned byte = 0; byte < 28; ++byte) {
+         uint8_t want = byte < m.size[row] ? m.input[row][byte] : 0;
+         if (m.output[row][byte] != want) {
+            fprintf(stderr, "const UBO size=%u byte=%u got=%02x want=%02x\n",
+                    row, byte, m.output[row][byte], want);
+            abort();
+         }
+      }
+      uint32_t want_push = 0x55aa0000u | row;
+      for (unsigned byte = 0; byte < 4; ++byte) {
+         if (m.output[row][28 + byte] != ((want_push >> (8 * byte)) & 0xff))
+            abort();
+      }
+   }
+   ralloc_free(pro);
+}
+
+static void
+count_cf(struct exec_list *list, unsigned *ifs, unsigned *loops)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         (*ifs)++;
+         nir_if *nif = nir_cf_node_as_if(node);
+         count_cf(&nif->then_list, ifs, loops);
+         count_cf(&nif->else_list, ifs, loops);
+      } else if (node->type == nir_cf_node_loop) {
+         (*loops)++;
+         count_cf(&nir_cf_node_as_loop(node)->body, ifs, loops);
+      }
+   }
+}
+
+static void
+test_dynamic_aligned_ubo_branch_free(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &options, "dyn-aligned-ubo");
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *dyn_base = nir_iand_imm(
+      &b, nir_ldc_nv(&b, 1, 32, zero, zero, .base = PUSH_START, .align_mul = 4), ~7u);
+
+   /* Six aligned dynamic loads sharing dyn_base (matching CA Glass UBO pattern). */
+   nir_def *u0 = nir_ldc_nv(&b, 1, 32, nir_imm_int(&b, 1), dyn_base, .base = 0, .align_mul = 8);
+   nir_def *u1 = nir_ldc_nv(&b, 1, 32, nir_imm_int(&b, 1), nir_iadd_imm(&b, dyn_base, 4), .base = 0, .align_mul = 4);
+   nir_def *u2 = nir_ldc_nv(&b, 1, 64, nir_imm_int(&b, 1), dyn_base, .base = 8, .align_mul = 8);
+   nir_def *u3 = nir_ldc_nv(&b, 2, 32, nir_imm_int(&b, 1), dyn_base, .base = 16, .align_mul = 4);
+   nir_def *u4 = nir_ldc_nv(&b, 1, 16, nir_imm_int(&b, 1), dyn_base, .base = 24, .align_mul = 2);
+   nir_def *u5 = nir_ldc_nv(&b, 1, 8, nir_imm_int(&b, 1), dyn_base, .base = 26, .align_mul = 1);
+   nir_def *packed4 = nir_ior(&b, nir_u2u32(&b, u4), nir_ishl_imm(&b, nir_u2u32(&b, u5), 16));
+
+   nir_store_output(&b, u0, zero, .write_mask = 1);
+   nir_store_output(&b, u1, zero, .write_mask = 1);
+   nir_store_output(&b, u2, zero, .write_mask = 1);
+   nir_store_output(&b, u3, zero, .write_mask = 3);
+   nir_store_output(&b, packed4, zero, .write_mask = 1);
+   nir_index_ssa_defs(b.impl);
+
+   struct nvk_cbuf_map map = {.cbuf_count = 2};
+   map.cbufs[0].type = NVK_CBUF_TYPE_ROOT_DESC;
+   map.cbufs[1].type = NVK_CBUF_TYPE_UBO_DESC;
+   struct switch_nvk_split_layout layout = {0};
+   struct split s = {.fs = b.shader, .impl = b.impl, .map = &map, .layout = &layout};
+   s.computed = rzalloc_array(b.shader, BITSET_WORD, BITSET_WORDS(b.impl->ssa_alloc));
+   s.frontier = rzalloc_array(b.shader, BITSET_WORD, BITSET_WORDS(b.impl->ssa_alloc));
+   s.slot = rzalloc_array(b.shader, uint32_t, b.impl->ssa_alloc);
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def)
+            BITSET_SET(s.computed, def->index);
+      }
+   }
+   nir_def *values[] = {u0, u1, u2, u3, packed4};
+   const unsigned slots[] = {0, 4, 8, 16, 24};
+   for (unsigned i = 0; i < ARRAY_SIZE(values); ++i) {
+      BITSET_SET(s.frontier, values[i]->index);
+      s.slot[values[i]->index] = slots[i];
+   }
+   if (!switch_split_lay_out_cbufs(&s))
+      abort();
+   nir_shader *pro = switch_split_build_prologue(&s);
+   ralloc_free(b.shader);
+
+   unsigned ifs = 0, loops = 0;
+   count_cf(&nir_shader_get_entrypoint(pro)->body, &ifs, &loops);
+   /* Only 2 ifs allowed: active-lane guard + once-per-UBO tail16 guard. */
+   if (loops != 0 || ifs > 2) {
+      fprintf(stderr, "dynamic aligned UBO prologue not branch-free: %u ifs, %u loops\n",
+              ifs, loops);
+      abort();
+   }
+
+   struct model m = {0};
+   put(m.header, RECORD_VA, 8);
+   put(m.header + 8, RECORDS, 4);
+   put(m.header + 12, SWITCH_SPLIT_BATCH_RECORD_BYTES, 4);
+   for (unsigned row = 0; row < RECORDS; ++row) {
+      m.size[row] = row; /* 0..32 inclusive */
+      m.offset[row] = ((row / 3) % 4) * 8;
+      put(m.records[row], m.offset[row], 4);
+      put(m.records[row] + SWITCH_SPLIT_FRONTIER_ADDRESS, FRONTIER_VA + 256 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 16, SOURCE_VA + 0x1000 * row, 8);
+      put(m.records[row] + SWITCH_SPLIT_BATCH_BUFFERS + 24, m.size[row], 4);
+      for (unsigned byte = 0; byte < 64; ++byte)
+         m.input[row][byte] = (uint8_t)(row * 23 + byte * 7 + 3);
+   }
+   for (unsigned lane = 0; lane < RECORDS; ++lane)
+      run(pro, &m, lane);
+   for (unsigned row = 0; row < RECORDS; ++row) {
+      for (unsigned byte = 0; byte < 27; ++byte) {
+         unsigned at = m.offset[row] + byte;
+         uint8_t want = at < m.size[row] ? m.input[row][at] : 0;
+         if (m.output[row][byte] != want) {
+            fprintf(stderr, "dyn aligned UBO row=%u size=%u off=%u byte=%u got=%02x want=%02x\n",
+                    row, m.size[row], m.offset[row], byte, m.output[row][byte], want);
+            abort();
+         }
+      }
+      if (m.output[row][27] != 0)
+         abort();
+   }
+   ralloc_free(pro);
+}
+
+static void
+test_occupancy_wins(void)
+{
+   /* Same 8-GPR occupancy bucket (28 vs 30 GPRs -> both 64 warps/SM on GM20B) wins. */
+   struct nak_shader_info whole = {.num_instrs = 100, .num_static_cycles = 200, .num_gprs = 28};
+   struct nak_shader_info part = {.num_instrs = 80, .num_static_cycles = 180, .num_gprs = 30};
+   if (!switch_split_wins(&whole, &part)) {
+      fprintf(stderr, "same-occupancy GPR increase was rejected\n");
+      abort();
+   }
+
+   /* Crossing an occupancy cliff (32 -> 40 GPRs: 64 -> 48 warps/SM) without big cycle win loses. */
+   struct nak_shader_info cliff_whole = {.num_instrs = 100, .num_static_cycles = 200, .num_gprs = 32};
+   struct nak_shader_info cliff_part = {.num_instrs = 90, .num_static_cycles = 180, .num_gprs = 40};
+   if (switch_split_wins(&cliff_whole, &cliff_part)) {
+      fprintf(stderr, "occupancy-losing split without sufficient cycle savings should not win\n");
+      abort();
+   }
+
+   /* Crossing an occupancy cliff WITH large cycle win (>10% occupancy-adjusted) wins. */
+   cliff_part.num_static_cycles = 120;
+   if (!switch_split_wins(&cliff_whole, &cliff_part)) {
+      fprintf(stderr, "high-cycle-saving split should win despite lower occupancy\n");
+      abort();
+   }
+}
+
 int
 main(void)
 {
@@ -266,7 +596,11 @@ main(void)
          test_local_array(index, branch, 7);
          test_local_array(index, branch, 113);
       }
+   test_far_ubo_and_uniform_if_phi();
+   test_const_ubo_coalesce_and_tails();
+   test_dynamic_aligned_ubo_branch_free();
+   test_occupancy_wins();
    glsl_type_singleton_decref();
-   puts("33 batched NIR records, 31 inactive lanes, bounded partial and unaligned reads passed");
+   puts("33 batched NIR records, 31 inactive lanes, far UBO, uniform if/phi, occupancy wins passed");
    return 0;
 }

@@ -75,9 +75,7 @@ struct ReachShapesTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
         let (w, h) = (Self.width, Self.height)
         var made: CVPixelBuffer?
@@ -87,10 +85,12 @@ struct ReachShapesTest: HWTest {
               let buffer = made, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
         else { throw TestFailure("no '420f' surface") }
         IOSurfaceSetValue(surface, "IOSurfaceYCbCrMatrix" as CFString, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: Self.surface.format)!, width: w, height: h, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: Self.surface.format)!,
+            w,
+            h,
+            usage: [.renderTarget, .shaderRead]
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
         guard let target = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no format 500 texture")
         }
@@ -103,7 +103,12 @@ struct ReachShapesTest: HWTest {
             do {
                 let planes = YcbcrLoadTest.fill(buffer, rows, seed: UInt64(index) * 977 + 5)
                 let (path, stored) = try await draw(shape, library, gpu, into: target)
-                let (reached, untouched) = Self.changed(shape.reached, rows, planes, YcbcrLoadTest.read(buffer, rows))
+                let (reached, untouched) = Self.changed(
+                    shape.reached,
+                    rows,
+                    planes,
+                    YcbcrLoadTest.read(buffer, rows)
+                )
                 metrics.set("reached_changed_\(key)", reached)
                 metrics.set("untouched_changed_\(key)", untouched)
                 metrics.set("path_\(key)", String(path.prefix(60)))
@@ -116,10 +121,7 @@ struct ReachShapesTest: HWTest {
                 checks.append(("\(key): \(GPU.describe(error))", false))
             }
         }
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(gpu, before: before, metrics: metrics, checks: checks, checkRaw: false, pathsKey: nil)
     }
 
     /// Encodes the case's pass into `target`; its command buffer's path and, for no_raster, the buffer words stored
@@ -146,11 +148,7 @@ struct ReachShapesTest: HWTest {
         var box = SIMD4<Float>(patch[0].x, patch[0].y, patch[3].x, patch[3].y)
         let commands = try indirect(shape, gpu)
         let path = try await gpu.run(tolerateError: true) { buffer in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = buffer.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = buffer.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load))!
             encoder.setRenderPipelineState(state)
             encoder.setVertexBuffer(vertices, offset: 0, index: 0)
             switch shape {

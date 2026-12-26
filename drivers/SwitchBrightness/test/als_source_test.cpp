@@ -131,7 +131,7 @@ TEST(SwitchALSSource, Bh1730Commands)
         als,
         HasSubstr(
             "RegControl = 0x00,\n    RegTiming = 0x01,\n    RegGain = 0x07,\n    RegId = 0x12,\n    RegData0 = 0x14"));
-    EXPECT_THAT(als, HasSubstr("tegra_i2c_write(kBus, kSensor, kSoftwareReset, nullptr, 0)"))
+    EXPECT_THAT(als, HasSubstr("startRegWrite(IoOp::SoftReset, kSoftwareReset, nullptr, 0)"))
         << "special command alone";
 }
 
@@ -152,13 +152,14 @@ TEST(SwitchALSSource, WakeSamplesFromTheDcRestart)
 
     const std::string sensor = SourceText("../SwitchALS.cpp");
     const std::string update = Body(sensor, "void SwitchALS::update()");
-    EXPECT_THAT(update, HasSubstr("const int err = configure();"));
-    EXPECT_LT(update.find("clock->setTimeoutUS(kFirstSampleUS);"), update.find("const int err = configure();"))
+    EXPECT_THAT(update, HasSubstr("startConfigure();"));
+    EXPECT_LT(update.find("clock->setTimeoutUS(kFirstSampleUS);"), update.find("startConfigure();"))
         << "the first sample's period counts from the set-up";
     EXPECT_THAT(update, HasSubstr("clock->cancelTimeout();"));
-    const std::string configure = Body(sensor, "int SwitchALS::configure()");
+    const std::string configure = Body(sensor, "void SwitchALS::handleConfigureStep(");
     EXPECT_THAT(configure, HasSubstr("skip = 0;"));
-    EXPECT_LT(configure.find("RegTiming"), configure.find("RegControl, kPowerOn | kAdcEnable"))
+    EXPECT_THAT(configure, HasSubstr("effectiveSampleUS()"));
+    EXPECT_LT(configure.find("RegTiming"), configure.find("RegControl"))
         << "the conversion starts with this configuration";
 }
 
@@ -205,13 +206,13 @@ TEST(SwitchALSSource, WhatCoreBrightnessReads)
 TEST(SwitchALSSource, ReportIntervalPacesTheSamples)
 {
     const std::string als = SourceText("../SwitchALS.cpp");
-    EXPECT_THAT(als, HasSubstr("switch_hid_set_feature_handler(hid, &SwitchALS::reportIntervalSet, this);"));
+    EXPECT_THAT(als, HasSubstr("switch_hid_set_feature_handler(device, &SwitchALS::reportIntervalSet, this);"));
     EXPECT_THAT(als, HasSubstr("uint32_t sampleUS = 0;"));
     EXPECT_THAT(als, HasSubstr("sender->setTimeout(kIOTimeOptionsWithLeeway, intervalAbs, leewayAbs);"));
     EXPECT_THAT(als, HasSubstr("leewayUS(intervalUS)"));
     EXPECT_THAT(als, HasSubstr("shouldReport(hasDispatched, lastLevel, level)"));
-    EXPECT_THAT(als, HasSubstr("writeRegister(RegControl, 0)"));
-    EXPECT_THAT(als, HasSubstr("self->kick->interruptOccurred(nullptr, nullptr, 0);"));
+    EXPECT_THAT(als, HasSubstr("startRegWrite(IoOp::WritePowerDown, kCommand | RegControl, &txVal, 1);"));
+    EXPECT_THAT(als, HasSubstr("kick->interruptOccurred(nullptr, nullptr, 0);"));
     EXPECT_THAT(Body(als, "void SwitchALS::ticked("), testing::Not(HasSubstr("__atomic_")));
     const std::string hid = SourceText("../../SwitchTouch/SwitchHIDDevice.cpp");
     EXPECT_THAT(hid, HasSubstr("switch_refusal_k(switch_refusal_key_with(switch_refusal_key(\"hid\", \"set-report\")"));
@@ -220,10 +221,10 @@ TEST(SwitchALSSource, ReportIntervalPacesTheSamples)
 TEST(SwitchALSSource, CopyEventHandlerIsNonBlockingAndWired)
 {
     const std::string als = SourceText("../SwitchALS.cpp");
-    EXPECT_THAT(als, HasSubstr("switch_hid_set_light_copy_handler(hid, &SwitchALS::copyEvent, this);"));
+    EXPECT_THAT(als, HasSubstr("switch_hid_set_light_copy_handler(device, &SwitchALS::copyEvent, this);"));
     const std::string copy = Body(als, "OSObject *SwitchALS::copyEvent(");
     ASSERT_FALSE(copy.empty());
-    for (const char *forbidden : {"tegra_i2c_", "writeRegister", "IOSleep", "IODelay", "runAction"})
+    for (const char *forbidden : {"tegra_i2c_", "IOSleep", "IODelay", "runAction"})
         EXPECT_THAT(copy, testing::Not(HasSubstr(forbidden))) << forbidden;
 }
 
@@ -241,8 +242,8 @@ TEST(SwitchALSSource, SharesWorkLoopWithHidDevice)
 
     const std::string interval = Body(als, "void SwitchALS::reportIntervalSet(");
     ASSERT_FALSE(interval.empty());
-    EXPECT_THAT(interval, HasSubstr("self->kick->interruptOccurred("));
-    for (const char *forbidden : {"tegra_i2c_", "writeRegister", "IOSleep", "IODelay", "runAction"})
+    EXPECT_THAT(interval, HasSubstr("self->kickWorkLoop();"));
+    for (const char *forbidden : {"tegra_i2c_", "IOSleep", "IODelay", "runAction"})
         EXPECT_THAT(interval, testing::Not(HasSubstr(forbidden))) << forbidden;
 }
 
@@ -292,4 +293,68 @@ TEST(SwitchALSSource, DisplayCreateWithIDHasWhatItNeedsBeforeBacklightControl)
         start, std::regex(R"re(if \(OSDynamicCast\(OSDictionary, getProperty\("IODisplayParameters"\)\)\) \{\s*)re"
                           R"re(setProperty\("backlight-control", kOSBooleanTrue\);)re")));
     EXPECT_THAT(start, HasSubstr("OSData::withBytes(kMarketingTable, sizeof(kMarketingTable))"));
+}
+
+TEST(SwitchALSSource, AsyncNonBlockingRemediationAndLifecycleHygiene)
+{
+    const std::string als = SourceText("../SwitchALS.cpp");
+    EXPECT_THAT(als, testing::Not(HasSubstr("tegra_i2c_read(")));
+    EXPECT_THAT(als, testing::Not(HasSubstr("tegra_i2c_write(")));
+    EXPECT_THAT(als, testing::Not(HasSubstr("tegra_i2c_transfer(")));
+    EXPECT_THAT(als, HasSubstr("tegra_i2c_read_async("));
+    EXPECT_THAT(als, HasSubstr("tegra_i2c_write_async("));
+    EXPECT_THAT(als, HasSubstr("tegra_i2c_submit_async("));
+    const std::string setCond = Body(als, "void SwitchALS::setCondition(");
+    EXPECT_THAT(setCond, testing::Not(HasSubstr("runAction")));
+    EXPECT_THAT(setCond, HasSubstr("desiredConditions"));
+    EXPECT_THAT(setCond, HasSubstr("kickWorkLoop()"));
+    EXPECT_THAT(als, HasSubstr("void SwitchALS::stop(IOService *provider)"));
+    EXPECT_THAT(Body(als, "void SwitchALS::stop(IOService *provider)"), HasSubstr("clearALS(this);"));
+    EXPECT_THAT(Body(als, "void SwitchALS::teardownHidAndSources()"),
+                HasSubstr("switch_hid_set_feature_handler(device, nullptr, nullptr);"));
+    EXPECT_THAT(Body(als, "void SwitchALS::teardownHidAndSources()"),
+                HasSubstr("switch_hid_set_light_copy_handler(device, nullptr, nullptr);"));
+
+    const std::string backlight = SourceText("../SwitchBacklight.cpp");
+    EXPECT_THAT(backlight, HasSubstr("tegra_panel_set_brightness_async("));
+    EXPECT_THAT(backlight, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
+    EXPECT_THAT(backlight, HasSubstr("kPublishIntervalNS"));
+    EXPECT_THAT(backlight, HasSubstr("publishTimer"));
+    EXPECT_THAT(backlight, HasSubstr("void SwitchBacklight::stop(IOService *provider)"));
+    EXPECT_THAT(Body(backlight, "void SwitchBacklight::stop(IOService *provider)"), HasSubstr("clearBacklight(this);"));
+    EXPECT_THAT(Body(backlight, "void SwitchBacklight::free()"), HasSubstr("clearBacklight(this);"));
+}
+
+TEST(SwitchALSSource, BacklightAndAlsSynchronousSuspendShutdownDrain)
+{
+    const std::string backlight = SourceText("../SwitchBacklight.cpp");
+    const std::string powerWorker = Body(backlight, "void SwitchBacklight::powerWorker(");
+    EXPECT_THAT(powerWorker, HasSubstr("self->stopping"));
+    EXPECT_THAT(powerWorker, HasSubstr("self->shuttingDown"));
+    EXPECT_THAT(powerWorker, HasSubstr("self->suspended"));
+
+    const std::string suspend = Body(backlight, "void SwitchBacklight::suspend()");
+    const size_t suspendLoop = suspend.find("loop->runAction(");
+    const size_t suspendDrain = suspend.find("drainPowerWorker()");
+    ASSERT_NE(suspendLoop, std::string::npos);
+    ASSERT_NE(suspendDrain, std::string::npos);
+    EXPECT_LT(suspendLoop, suspendDrain);
+    EXPECT_THAT(suspend, HasSubstr("self->suspended, true"));
+
+    const std::string shutdown = Body(backlight, "bool SwitchBacklight::shutdown()");
+    const size_t shutdownLoop = shutdown.find("loop->runAction(");
+    const size_t shutdownDrain = shutdown.find("drainPowerWorker()");
+    ASSERT_NE(shutdownLoop, std::string::npos);
+    ASSERT_NE(shutdownDrain, std::string::npos);
+    EXPECT_LT(shutdownLoop, shutdownDrain);
+    EXPECT_THAT(shutdown, HasSubstr("self->shuttingDown, true"));
+
+    const std::string als = SourceText("../SwitchALS.cpp");
+    const std::string quiesce = Body(als, "void SwitchALS::quiesceCondition(");
+    EXPECT_THAT(quiesce, HasSubstr("loop->runAction("));
+    EXPECT_THAT(quiesce, HasSubstr("thread_call_cancel_wait(initCall)"));
+    EXPECT_THAT(quiesce, HasSubstr("thread_call_cancel_wait(diagCall)"));
+    EXPECT_THAT(quiesce, HasSubstr("IOLockSleepDeadline("));
+    EXPECT_THAT(Body(als, "void setSuspended(bool on)"), HasSubstr("quiesceCondition(kCondSuspended, true)"));
+    EXPECT_THAT(Body(als, "void setSupply(bool on)"), HasSubstr("quiesceCondition(kCondSupply, false)"));
 }

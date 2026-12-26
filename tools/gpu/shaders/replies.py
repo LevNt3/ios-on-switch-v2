@@ -53,8 +53,9 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _identity(root: Path, path: Path) -> dict:
-    record = json.loads(path.read_text(), object_pairs_hook=_unique_fields)
+def _identity(root: Path, path: Path) -> tuple[dict, str]:
+    raw = path.read_bytes()
+    record = json.loads(raw.decode(), object_pairs_hook=_unique_fields)
     # schema 2: the device's, with no digests (the host hashes the files itself)
     if not isinstance(record, dict) or type(record.get('schema')) is not int or record['schema'] not in (1, 2):
         raise ValueError('unsupported provenance schema')
@@ -70,10 +71,10 @@ def _identity(root: Path, path: Path) -> dict:
         raise ValueError('invalid compiler UUID')
     if type(kind) is not int or not 0 <= kind <= 0xFFFFFFFF:
         raise ValueError('invalid request type')
-    return record
+    return record, sha(raw)
 
 
-def _request(root: Path, record: dict) -> Path:
+def _request(root: Path, record: dict) -> tuple[Path, str]:
     length = record.get('requestBytes')
     if type(length) is not int or not 0 <= length <= REQUEST_LIMIT:
         raise ValueError('request size exceeds capture bound')
@@ -81,17 +82,18 @@ def _request(root: Path, record: dict) -> Path:
     if request_path.stat().st_size != length:
         raise ValueError('request length does not match provenance')
     request = request_path.read_bytes()
-    if record['schema'] == 1 and sha(request) != record.get('requestSHA256'):
+    request_digest = sha(request)
+    if record['schema'] == 1 and request_digest != record.get('requestSHA256'):
         raise ValueError('request hash does not match provenance')
     key = sha(bytes.fromhex(record['compilerUUID']) + struct.pack('<I', record['requestType']) + request)
     if record['reply'] != key + '.reply':
         raise ValueError('request and compiler do not reproduce reply key')
-    return request_path
+    return request_path, request_digest
 
 
-def _record(root: Path, path: Path, entries: dict) -> tuple[dict, Path]:
-    record = _identity(root, path)
-    request_path = _request(root, record)
+def _record(root: Path, path: Path, entries: dict) -> tuple[dict, str, Path, str]:
+    record, record_digest = _identity(root, path)
+    request_path, request_digest = _request(root, record)
     reply = entries.get(record['reply'])
     if not reply:
         raise ValueError('reply hash does not match provenance')
@@ -101,7 +103,7 @@ def _record(root: Path, path: Path, entries: dict) -> tuple[dict, Path]:
         raise ValueError('output library hash does not match reply')
     if record['schema'] == 2 and any(k in record for k in ('requestSHA256', 'replySHA256', 'metallibSHA256')):
         raise ValueError('a device provenance record states a digest')
-    return record, request_path
+    return record, record_digest, request_path, request_digest
 
 
 def _entries(root: Path, paths: list[Path]) -> tuple[dict, dict, list]:
@@ -114,8 +116,9 @@ def _entries(root: Path, paths: list[Path]) -> tuple[dict, dict, list]:
         if not NAME.fullmatch(path.name) or output is None:
             refused.append({'path': path.name, 'reason': 'invalid reply name or envelope'})
             continue
-        files[path.name] = sha(data)
-        entries[path.name] = {'sha256': sha(data), 'metallibSHA256': sha(output), 'provenance': []}
+        digest = sha(data)
+        files[path.name] = digest
+        entries[path.name] = {'sha256': digest, 'metallibSHA256': sha(output), 'provenance': []}
     return files, entries, refused
 
 
@@ -126,10 +129,10 @@ def _provenance(root: Path, paths: list[Path], files: dict, entries: dict) -> li
         if not relative.startswith('provenance/') or TEMPORARY_NAME.fullmatch(path.name):
             continue
         try:
-            record, request_path = _record(root, path, entries)
+            record, record_digest, request_path, request_digest = _record(root, path, entries)
             entries[record['reply']]['provenance'].append(record)
-            files[relative] = sha(path.read_bytes())
-            files[request_path.name] = sha(request_path.read_bytes())
+            files[relative] = record_digest
+            files[request_path.name] = request_digest
         except (OSError, ValueError, TypeError, KeyError) as error:
             refused.append({'path': relative, 'reason': str(error)})
     return refused
@@ -172,11 +175,12 @@ def _pending(root: Path, paths: list[Path], files: dict) -> tuple[list, list]:
                 refused.append({'path': relative, 'reason': 'pending capture exceeds size bound'})
                 continue
             data = path.read_bytes()
-            files[relative] = sha(data)
+            digest = sha(data)
+            files[relative] = digest
             pending.append(
                 {
                     'path': relative,
-                    'sha256': sha(data),
+                    'sha256': digest,
                     'bytes': len(data),
                     'kind': 'uncommitted-request' if request else 'interrupted-write',
                 }
@@ -241,4 +245,13 @@ def copy_inventory(source: Path, target: Path, report: dict) -> int:
 def verify(root: Path, expected: dict) -> None:
     actual = inventory(root, strict=True)
     if actual['files'] != expected['files']:
+        raise ValueError('installed compiler replies differ from the input inventory')
+
+
+def verify_files(root: Path, expected: dict) -> None:
+    """Single-pass file-set and SHA-256 verification against a previously validated inventory."""
+    expected_files = expected['files']
+    paths = sorted(p for p in root.rglob('*') if p.is_file()) if root.is_dir() else []
+    actual_files = {p.relative_to(root).as_posix(): sha(p.read_bytes()) for p in paths}
+    if actual_files != expected_files:
         raise ValueError('installed compiler replies differ from the input inventory')

@@ -10,15 +10,7 @@ enum LayersPastCases {
     static let clear: [UInt8] = [0, 0, 0, 0]
 
     static func array(_ gpu: GPU, _ format: MTLPixelFormat, layers: Int) throws -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: side, height: side, mipmapped: false
-        )
-        d.textureType = .type2DArray
-        d.arrayLength = layers
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .private
-        guard let t = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no \(format.rawValue) array") }
-        return t
+        try gpu.texture(format, side, side, arrayLength: layers)
     }
 
     /// r5_layer_vertex's colour of layer `l` as RGBA8Unorm
@@ -30,14 +22,7 @@ enum LayersPastCases {
         let out = try gpu.buffer(image * texture.arrayLength)
         try await gpu.run { commands in
             let blit = commands.makeBlitCommandEncoder()!
-            for slice in 0 ..< texture.arrayLength {
-                blit.copy(
-                    from: texture, sourceSlice: slice, sourceLevel: 0, sourceOrigin: MTLOrigin(),
-                    sourceSize: MTLSize(width: side, height: side, depth: 1), to: out,
-                    destinationOffset: slice * image, destinationBytesPerRow: side * bytesPerPixel,
-                    destinationBytesPerImage: image
-                )
-            }
+            blit.copySlices(texture, to: out, bytesPerPixel: bytesPerPixel)
             blit.endEncoding()
         }
         let bytes = UnsafeRawBufferPointer(start: out.contents(), count: image * texture.arrayLength)
@@ -89,10 +74,7 @@ enum LayersPastCases {
             $0.colorAttachments[1].pixelFormat = .rgba8Unorm
             $0.inputPrimitiveTopology = .triangle
         }
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .less
-        d.isDepthWriteEnabled = true
-        guard let less = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        let less = try gpu.depthStencil(.less, write: true)
         try await gpu.run { commands in
             let pass = MTLRenderPassDescriptor()
             for (j, target) in [c0, c1].enumerated() {

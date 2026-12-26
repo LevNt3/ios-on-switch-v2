@@ -35,7 +35,7 @@ public enum AlphaVideo {
             guard set == noErr else { throw VideoError.status("VTSessionSetProperty \(key)", set) }
         }
         let pool = try PatternPixels.pool(width: AlphaClip.width, height: AlphaClip.height, format: format)
-        let collector = DecodeOrder()
+        let collector = Compressor.Collector(label: "alpha encoder")
         let start = CFAbsoluteTimeGetCurrent()
         for frame in 0 ..< AlphaClip.frames {
             var input: CVPixelBuffer?
@@ -52,7 +52,7 @@ public enum AlphaVideo {
         }
         let flushed = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         guard flushed == noErr else { throw VideoError.status("VTCompressionSessionCompleteFrames", flushed) }
-        let samples = try collector.samples(expected: AlphaClip.frames)
+        let samples = try collector.result(expected: AlphaClip.frames)
         guard let description = CMSampleBufferGetFormatDescription(samples[0]) else {
             throw VideoError.message("the alpha encoder's first sample has no format description")
         }
@@ -180,33 +180,6 @@ public enum AlphaVideo {
                             + (alpha.map { String(format: "%.1f", $0) } ?? "no alpha plane")
                     } ?? "frame \(frame): decoder status \(status)"
             }
-        }
-    }
-
-    /// The encoder's samples as it hands them over: decode order, which the file keeps.
-    final class DecodeOrder: @unchecked Sendable {
-        private let lock = NSLock()
-        private var received: [CMSampleBuffer] = []
-        private var failure: OSStatus = noErr
-
-        func add(_ status: OSStatus, _ sample: CMSampleBuffer?) {
-            lock.lock()
-            defer { lock.unlock() }
-            if status != noErr {
-                failure = status
-            } else if let sample {
-                received.append(sample)
-            }
-        }
-
-        func samples(expected: Int) throws -> [CMSampleBuffer] {
-            lock.lock()
-            defer { lock.unlock() }
-            guard failure == noErr else { throw VideoError.status("alpha encoder output", failure) }
-            guard received.count == expected else {
-                throw VideoError.message("the alpha encoder returned \(received.count) of \(expected) frames")
-            }
-            return received
         }
     }
 

@@ -419,6 +419,39 @@ static inline uint64_t tgm_unheld_ns(uint64_t now, uint64_t since, uint64_t held
 	return elapsed > held ? elapsed - held : 0;
 }
 
+/* Single-owner pending high-priority preempt state per runlist (0 = idle, else victim + 1). */
+struct tgm_preempt_state {
+	uint32_t pending;
+};
+
+static inline void tgm_preempt_state_init(struct tgm_preempt_state *s)
+{
+	__atomic_store_n(&s->pending, 0u, __ATOMIC_RELAXED);
+}
+
+static inline int tgm_preempt_state_request(struct tgm_preempt_state *s, int victim)
+{
+	if (victim < 0)
+		return 0;
+	return __atomic_exchange_n(&s->pending, (uint32_t)victim + 1u, __ATOMIC_ACQ_REL) == 0u;
+}
+
+static inline void tgm_preempt_state_clear(struct tgm_preempt_state *s)
+{
+	__atomic_store_n(&s->pending, 0u, __ATOMIC_RELEASE);
+}
+
+static inline int tgm_preempt_state_take(struct tgm_preempt_state *s)
+{
+	const uint32_t encoded = __atomic_exchange_n(&s->pending, 0u, __ATOMIC_ACQ_REL);
+	return encoded ? (int)(encoded - 1u) : -1;
+}
+
+static inline int tgm_preempt_state_pending(const struct tgm_preempt_state *s)
+{
+	return __atomic_load_n(&s->pending, __ATOMIC_ACQUIRE) != 0u;
+}
+
 #ifdef __cplusplus
 }
 #endif

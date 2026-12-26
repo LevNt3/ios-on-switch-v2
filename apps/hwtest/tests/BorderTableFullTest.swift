@@ -35,17 +35,11 @@ struct BorderTableFullTest: HWTest {
         into target: MTLTexture
     ) throws -> MTLCommandBuffer {
         let buffer = try gpu.commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(texture, index: 0)
             encoder.setFragmentSamplerState(sampler, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         buffer.waitUntilCompleted()
@@ -53,9 +47,7 @@ struct BorderTableFullTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let red = try gpu.texture(.r8Unorm, 4, 4, usage: [.shaderRead])
         try await gpu.upload([UInt8](repeating: Self.texel, count: 16), to: red, bytesPerRow: 4)
         let state = try gpu.render(fragment: "opaque_border_fragment", format: .rgba8Unorm)
@@ -106,13 +98,9 @@ struct BorderTableFullTest: HWTest {
         }.count
         metrics.set("freed_wrong", wrong)
         checks.append(("the texture and its border read Metal's texels", wrong == 0))
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(
-            FailedCounts.judged(
-                before: before, after: counted, expecting: ["call.sampler": 1], own: gpu.paths, &metrics
-            )
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics, checks: checks,
+            checkRaw: false, pathsKey: nil, expecting: ["call.sampler": 1]
         )
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

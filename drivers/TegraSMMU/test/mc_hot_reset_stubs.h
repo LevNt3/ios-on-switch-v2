@@ -12,6 +12,8 @@
 typedef uintptr_t vm_offset_t;
 
 #ifdef __cplusplus
+typedef bool IOInterruptState;
+
 struct IOSimpleLock {
     bool held;
 };
@@ -20,6 +22,8 @@ IOSimpleLock *IOSimpleLockAlloc();
 void IOSimpleLockFree(IOSimpleLock *lock);
 void IOSimpleLockLock(IOSimpleLock *lock);
 void IOSimpleLockUnlock(IOSimpleLock *lock);
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock);
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState state);
 
 inline void IODelay(unsigned)
 {}

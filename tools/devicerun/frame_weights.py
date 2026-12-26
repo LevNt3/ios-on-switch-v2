@@ -30,7 +30,7 @@ DRAW = re.compile(
     r'(?P<kind>[di])(?P<state>\d+|-):(?P<pass>\d+|-):(?P<topology>\d+|-):(?P<vertices>\d+)x(?P<instances>\d+):'
     r'(?P<box>\d+):(?P<invocations>\d+|-):(?P<ns>\d+)$'
 )
-OTHER = re.compile(r'(?P<kind>[sbpt]):(?P<pass>\d+|-):(?P<invocations>\d+|-):(?P<ns>\d+)$')
+OTHER = re.compile(r'(?P<kind>[sbptkc]):(?P<pass>\d+|-):(?P<invocations>\d+|-):(?P<ns>\d+)$')
 STATE = re.compile(
     r'state (?P<index>\d+) (?P<key>[0-9a-f]{16}) (?P<form>\S+) fs(?P<fs>\d+) vs(?P<vs>\d+) r(?P<gprs>\d+) '
     r'x(?P<passes>\d+) (?P<name>.+)$'
@@ -48,7 +48,7 @@ INSTRUCTIONS_PER_NS = 256 * 0.768
 INSTRUCTIONS_PER_WORD = 3 / 4
 PTIMER_NS = 625 / 384  # a PTIMER unit (stamps.h)
 HUGE_GPRS, HUGE_INSTRUCTIONS, OCCUPANCY_GPRS, NORMAL_GPRS = 64, 4000, 96, 32
-KIND_NAMES = {'s': 'start', 'b': 'before passes', 'p': 'prologues', 't': 'tails'}
+KIND_NAMES = {'s': 'start', 'b': 'before passes', 'p': 'prologues', 'k': 'blits', 'c': 'compute', 't': 'tails'}
 
 
 @dataclass

@@ -45,7 +45,7 @@ protected:
         dp = std::make_unique<Display>();
         kernel.reset(dp.get());
         for (unsigned k = 0; k < Display::kSlots; ++k) {
-            dp->reads[k].lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+            dp->reads[k].lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
             dp->reads[k].view.native = &backings[k];
             dp->reads[k].view.producer = {10 + k, 1, SWITCH_GPU_ENGINE_GM20B, 9};
             dp->slots[k].used = 1;

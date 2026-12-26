@@ -368,4 +368,30 @@ TEST_F(Backing, EveryPartyTakesTheLocksInOneOrder)
 	ioLockOrder().recording = false;
 	EXPECT_TRUE(ioLockOrderCycle().empty());
 }
+
+TEST_F(Backing, PrecleanClearsCpuDirtyWhilePreservingHostWrittenGpuInvalidate)
+{
+	auto *a = backing(4);
+	ASSERT_TRUE(dirty(a) & SWITCH_GPU_BACKING_CPU_DIRTY);
+
+	switch_gpu_backing_use use = {a, kRead, 0};
+	cache.clear();
+	EXPECT_EQ(switch_gpu_backing_preclean_needed(&use, 1), 1);
+	switch_gpu_backing_preclean(&use, 1);
+	EXPECT_EQ(cache.size(), 1u);
+	EXPECT_EQ(switch_gpu_backing_preclean_needed(&use, 1), 0);
+	EXPECT_FALSE(dirty(a) & SWITCH_GPU_BACKING_CPU_DIRTY);
+
+	cache.clear();
+	switch_gpu_backing_transaction transaction = {};
+	const auto completion = token(9, 1);
+	ASSERT_EQ(switch_gpu_backing_begin_held(&use, 1, nullptr, 0, nullptr, 0, &completion,
+						&transaction),
+		  0);
+	EXPECT_EQ(cache.size(), 0u);
+	EXPECT_EQ(transaction.host_written, 1);
+	switch_gpu_backing_publish(&transaction);
+	switch_gpu_backing_finish(&transaction);
+	switch_gpu_backing_release(a);
+}
 }  // namespace

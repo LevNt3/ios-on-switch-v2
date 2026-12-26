@@ -33,6 +33,7 @@ host_shims(
     name = "kernel",
     headers = [
         "arm/cpu_data_internal.h",
+        "arm/cpu_internal.h",
         "arm/rtclock.h",
         "arm64/switch_smp.h",
         "kern/clock.h",
@@ -50,6 +51,12 @@ IDLE_HEADERS = [
 ]
 
 host_library(
+    name = "idle_test_runtime",
+    hdrs = ["switch_idle_test_runtime.h"],
+    visibility = ["//kernel/tests:__pkg__"],
+)
+
+host_library(
     name = "idle",
     srcs = ["//kernel/switch:idle/idle.c"] + IDLE_HEADERS,
     copts = ["-Ikernel/switch/include"],
@@ -63,7 +70,52 @@ host_test(
     copts = ["-Ikernel/switch/include"],
     deps = [
         ":idle",
+        ":idle_test_runtime",
         ":kernel",
+    ],
+)
+
+host_shims(
+    name = "kernel_recorder",
+    headers = [
+        "arm/cpu_data_internal.h",
+        "arm/cpu_internal.h",
+        "arm/rtclock.h",
+        "arm64/switch_smp.h",
+        "kern/clock.h",
+        "kern/thread_call.h",
+        "os/atomic_private.h",
+        "os/log.h",
+        "sys/kdebug.h",
+    ],
+    stubs = "switch_idle_recorder_stubs.h",
+    deps = [":kernel"],
+)
+
+RECORDER_HEADERS = IDLE_HEADERS + [
+    "//kernel/switch:include/switch/recorder.h",
+    "//kernel/switch:include/switch/recorder_clock.h",
+]
+
+host_library(
+    name = "idle_recorder",
+    srcs = ["//kernel/switch:idle/idle.c"] + RECORDER_HEADERS,
+    copts = ["-Ikernel/switch/include"],
+    defines = [
+        "DEVELOPMENT=1",
+        "SWITCH_RECORDER=1",
+    ],
+    deps = [":kernel_recorder"],
+)
+
+host_test(
+    name = "switch_idle_recorder_test",
+    srcs = ["switch_idle_recorder_test.cpp"] + RECORDER_HEADERS,
+    copts = ["-Ikernel/switch/include"],
+    deps = [
+        ":idle_recorder",
+        ":idle_test_runtime",
+        ":kernel_recorder",
     ],
 )
 
@@ -73,6 +125,17 @@ host_test(
     copts = ["-Ikernel/switch/include"],
     deps = [
         ":idle",
+        ":kernel",
+    ],
+)
+
+host_test(
+    name = "switch_idle_gpu_active_test",
+    srcs = ["switch_idle_gpu_active_test.cpp"] + IDLE_HEADERS,
+    copts = ["-Ikernel/switch/include"],
+    deps = [
+        ":idle",
+        ":idle_test_runtime",
         ":kernel",
     ],
 )

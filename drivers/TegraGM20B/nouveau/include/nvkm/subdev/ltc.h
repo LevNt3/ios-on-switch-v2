@@ -17,7 +17,11 @@ struct nvkm_ltc {
 	struct mutex mutex; /* serialises CBC operations */
 	u32 num_tags;
 	u32 tag_base;
+	u64 cbc_pa;
+	u64 cbc_bytes;
+	u32 cbc_param;
 	struct nvkm_memory *tag_ram;
+	bool tags_cleared_once;
 
 	int zbc_color_min;
 	int zbc_color_max;
@@ -35,6 +39,7 @@ int nvkm_ltc_zbc_depth_get(struct nvkm_ltc *, int index, const u32);
 int nvkm_ltc_zbc_stencil_get(struct nvkm_ltc *, int index, const u32);
 
 void nvkm_ltc_invalidate(struct nvkm_ltc *);
+void nvkm_ltc_invalidate_only(struct nvkm_ltc *);
 void nvkm_ltc_flush(struct nvkm_ltc *);
 
 int gf100_ltc_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_ltc **);

@@ -125,6 +125,17 @@ void IOSimpleLockUnlock(IOSimpleLock *lock)
     lock->held = false;
 }
 
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    IOSimpleLockLock(lock);
+    return true;
+}
+
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
+{
+    IOSimpleLockUnlock(lock);
+}
+
 extern "C" {
 uint32_t switch_mmio_model_read32(uintptr_t address)
 {
@@ -136,26 +147,6 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
     if (gFrozen.contains(address))
         return;
     gRegisters[address] = value & ~gStuckClear[address];
-}
-
-uint16_t switch_mmio_model_read16(uintptr_t address)
-{
-    return static_cast<uint16_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write16(uintptr_t address, uint16_t value)
-{
-    switch_mmio_model_write32(address, value);
-}
-
-uint8_t switch_mmio_model_read8(uintptr_t address)
-{
-    return static_cast<uint8_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write8(uintptr_t address, uint8_t value)
-{
-    switch_mmio_model_write32(address, value);
 }
 
 void IOLog(const char *format, ...)

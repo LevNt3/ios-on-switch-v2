@@ -64,7 +64,7 @@ TEST(GM20BSubmitLocksSource, AJobsRecordsGoUpBeforeItsKick)
 	EXPECT_TRUE(body.before("chan->chan.defer_kick = true;",
 				"backing_waits(chan, dependencies, dependency_count, unsettled)"));
 	EXPECT_TRUE(body.afterLast("backing_waits(chan, dependencies, dependency_count, unsettled)")
-			    .before("PUSH_KICK(&chan->chan.push);",
+			    .before("gm20b_push_kick(&chan->chan);",
 				    "switch_gpu_backing_publish(owned);"));
 	const CodeText published = body.afterLast("switch_gpu_backing_publish(owned);");
 	EXPECT_FALSE(published.has("goto rollback;"));
@@ -86,19 +86,18 @@ TEST(GM20BSubmitLocksSource, TheSleepGateCountsOnTheCallersCpu)
 	      "static inline int tgm_gate_leave(", "static inline void tgm_gate_count("}) {
 		const CodeText body = Block(gate, step);
 		for (const char *shared :
-		     {"_fetch", "fetch_", "compare_exchange", "__atomic_exchange", "mutex", "lock"})
+		     {"compare_exchange", "__atomic_exchange", "mutex", "lock"})
 			EXPECT_FALSE(body.has(shared)) << step;
 	}
+	EXPECT_TRUE(Block(gate, "static inline void tgm_gate_count(").has("__atomic_fetch_add("));
 	const std::string inl = unit("gpu_inline.h");
 	const CodeText enter = Block(inl, "static inline enum tgm_gate_entry gate_try_enter(void)");
 	const CodeText leave = Block(inl, "static inline void gate_leave(void)");
-	EXPECT_TRUE(enter.before("_disable_preemption();",
-				 "tgm_gate_try_enter(&tgm_sc7_gate, (unsigned int)cpu_number());"));
-	EXPECT_TRUE(enter.before("tgm_gate_try_enter(", "_enable_preemption();"));
-	EXPECT_TRUE(leave.before("_disable_preemption();",
-				 "tgm_gate_leave(&tgm_sc7_gate, (unsigned int)cpu_number());"));
-	EXPECT_TRUE(leave.before("tgm_gate_leave(", "_enable_preemption();"));
-	EXPECT_TRUE(leave.before("_enable_preemption();", "gate_wake_closer();"));
+	EXPECT_FALSE(enter.has("_disable_preemption()"));
+	EXPECT_FALSE(leave.has("_disable_preemption()"));
+	EXPECT_TRUE(enter.has("tgm_gate_try_enter(&tgm_sc7_gate, (unsigned int)cpu_number());"));
+	EXPECT_TRUE(leave.before("tgm_gate_leave(&tgm_sc7_gate, (unsigned int)cpu_number())",
+				 "gate_wake_closer();"));
 	EXPECT_EQ(CodeText(inl + unit("gpu_bringup.c")).count("tgm_gate_try_enter("), 1u);
 	EXPECT_TRUE(Block(unit("gpu_bringup.c"), "void tgm_gate_enter(void)")
 			    .has("while ((entry = gate_try_enter()) != TGM_GATE_IN)"));
@@ -135,8 +134,7 @@ TEST(GM20BSubmitLocksSource, MethodsRunWithoutIOKitsReadLock)
 	const std::string gate = unit("SwitchGpuMethodGate.h");
 	for (const char *step : {"bool enter(IOLock *lock)", "void leave(IOLock *lock)"}) {
 		const CodeText body = Block(gate, step);
-		EXPECT_TRUE(body.before("_disable_preemption();", "cpu_number()")) << step;
-		EXPECT_TRUE(body.before("cpu_number()", "_enable_preemption();")) << step;
-		EXPECT_FALSE(body.has("_fetch")) << step;
+		EXPECT_FALSE(body.has("_disable_preemption()")) << step;
+		EXPECT_TRUE(body.has("cpu_number()")) << step;
 	}
 }

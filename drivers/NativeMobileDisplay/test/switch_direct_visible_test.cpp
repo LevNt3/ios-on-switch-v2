@@ -118,6 +118,13 @@ struct NativeLegacyDisplay {
             slots[k].read = &reads[k];
     }
 
+    bool cdeReady = true;
+
+    bool directSlotCdeReady(int) const
+    {
+        return cdeReady;
+    }
+
     uint64_t planeNextAlsoWritten() const
     {
         return alsoWritten;
@@ -172,7 +179,7 @@ protected:
     {
         visible = 1;
         promiseVisible = 1;
-        display.reads[1].lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+        display.reads[1].lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
         display.reads[1].view.native = &backing;
         display.reads[1].view.producer = {7, 1, SWITCH_GPU_ENGINE_GM20B, 3};
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
@@ -238,7 +245,7 @@ TEST_F(DirectVisible, NoEngineWriterFlipsAndNoLeaseDoesNot)
     display.reads[1].view.producer = {};
     visible = 0;
     EXPECT_TRUE(display.presentDirectVisible(&request, NativeLegacyDisplay::kSlot0 + 1, 1280, 720, 5));
-    display.reads[1].lease = nullptr;
+    display.reads[1].lease = {};
     EXPECT_FALSE(display.presentDirectVisible(&request, NativeLegacyDisplay::kSlot0 + 1, 1280, 720, 5));
 }
 
@@ -332,12 +339,16 @@ TEST(DirectVisibleSource, TheOfferTriesItOnceTheSlotIsMappedAndSlotsHoldTheirBac
     const CodeText offer = Block(display, "bool offerDirect(");
     EXPECT_TRUE(offer.before("if (entry == kNoBuffer)", "presentDirectVisible(request, entry, width"));
     EXPECT_TRUE(offer.before("presentDirectVisible(request, entry, width", "offerWithCompletionFlip(copy, entry)"));
-    EXPECT_TRUE(offer.has("copy.flags = TEGRA_SCANOUT_COPY_FENCE_ONLY | producerWatch(entry) | (tiled ? "
-                          "TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u);"))
-        << "a tiled slot's present names its blocks: mapped as pitch, ui.glass_live's read-back copied scrambled rows";
-    EXPECT_TRUE(offer.has("copy.sourceBlockHeightLog2 = tiled ? kScanBlockLog2 : 0u;"));
+    EXPECT_TRUE(offer.has("const bool slotTiled = directSlot.tiled;"));
+    EXPECT_TRUE(offer.has("const uint32_t cdeFlag = directSlot.compressed ? kScanCdeMode : 0u;"));
+    EXPECT_TRUE(offer.has("copy.flags = TEGRA_SCANOUT_COPY_FENCE_ONLY | producerWatch(entry) | cdeFlag | "
+                          "(slotTiled ? TEGRA_SCANOUT_COPY_SOURCE_BLOCK : 0u);"))
+        << "a tiled slot's present names its blocks and CDE mode";
+    EXPECT_TRUE(offer.has("copy.sourceBlockHeightLog2 = slotTiled ? kScanBlockLog2 : 0u;"));
     const std::string slots = SourceText("../SwitchDirectSlots.h");
-    EXPECT_TRUE(Block(slots, "void dropSlot(unsigned k)").has("releaseScanoutBacking(k);"));
+    EXPECT_TRUE(Block(slots, "void dropSlotInternal(unsigned k, bool publish)")
+                    .before("cleanDomainGranules();", "releaseEvictedDirectSlot(evicted);"));
+    EXPECT_TRUE(Block(slots, "void dropSlot(unsigned k)").has("dropSlotInternal(k, true);"));
     EXPECT_TRUE(CodeText(slots).has("*slot.read = snapshot; holdScanoutBacking(static_cast<unsigned>(victim));"));
 }
 }  // namespace

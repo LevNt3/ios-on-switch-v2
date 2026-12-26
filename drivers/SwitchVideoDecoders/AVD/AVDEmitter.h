@@ -19,7 +19,7 @@ typedef struct Output {
     // Its own NVDEC job (0: none), a field pair's first field's (0: none), and the newest job of the session when it
     // was made.
     uint32_t job, firstFieldJob, due;
-    bool jobDone, firstFieldDone, dueDone;
+    bool jobDone, firstFieldDone, dueDone, dropped;
     uint64_t began, sequence;  // its DecodeFrame's start (mach time); its place in the emission order
     struct Output *next, *liveNext, *livePrevious;
 } Output;
@@ -36,6 +36,7 @@ void avd_emitter_completed(void *emitter, uint32_t fence, int result, uint32_t e
 
 // Decoding, under the decoder's lock.
 void avd_emitter_set_session(AVDEmitter *e, VTVideoDecoderSession session);
+void avd_emitter_set_tile_session(AVDEmitter *e, VTTileDecoderSession session);
 void avd_emitter_frame_began(AVDEmitter *e, uint64_t now);
 void avd_emitter_submitted(AVDEmitter *e, uint32_t fence, const TegraNVDECSubmit *submit, bool waitedForRoom);
 Output *avd_emitter_output(AVDEmitter *e, VTVideoDecoderFrame frame, uint32_t job, uint32_t firstFieldJob);

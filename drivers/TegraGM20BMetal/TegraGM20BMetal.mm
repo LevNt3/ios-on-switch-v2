@@ -11,10 +11,12 @@
 // frame's work is submitted.
 #include "lock.h"
 #import "TegraGM20BMetalIndirect.h"
-#import "TegraGM20BMetalPassCache.h"
 #include "heap_fit.h"
 #include "limits_fill.h"
+#include "object_pool.h"
 
+#include <algorithm>
+#include <functional>
 #include <malloc/malloc.h>
 
 #if SWITCH_FRAME_TIMELINE
@@ -76,6 +78,89 @@ Class gSwitchMetalPipelineClass;
 Class gSwitchMetalDepthStencilClass;
 Class gSwitchMetalHeapClass;
 Class gSwitchMetalComputeStateClass;
+Class gSwitchMetalCommandBufferClass;
+Class gSwitchMetalRenderEncoderClass;
+Class gSwitchMetalComputeEncoderClass;
+
+namespace {
+
+gm20b::UnfairMutex gStampSlotLock;
+std::vector<uint32_t> &gFreeStampSlots = *new std::vector<uint32_t>;
+uint32_t gNextStampSlot = 0;
+
+struct ThreadStampSlotCache {
+    static constexpr uint32_t kCap = 16;
+    uint32_t slots[kCap] = {};
+    uint32_t count = 0;
+
+    ~ThreadStampSlotCache()
+    {
+        if (!count)
+            return;
+        std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
+        for (uint32_t i = 0; i < count; ++i) {
+            gFreeStampSlots.push_back(slots[i]);
+            std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+        }
+        count = 0;
+    }
+};
+
+ThreadStampSlotCache &threadStampSlots()
+{
+    static thread_local ThreadStampSlotCache cache;
+    return cache;
+}
+
+}  // namespace
+
+uint32_t gm20bAssignStampSlot(__unsafe_unretained SwitchMetalObject *object)
+{
+    ThreadStampSlotCache &tc = threadStampSlots();
+    if (tc.count) {
+        const uint32_t candidate = tc.slots[--tc.count];
+        uint32_t expected = 0;
+        if (object->_stampSlot.compare_exchange_strong(expected, candidate, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire))
+            return candidate;
+        tc.slots[tc.count++] = candidate;
+        return expected;
+    }
+    std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
+    if (const uint32_t existing = object->_stampSlot.load(std::memory_order_acquire))
+        return existing;
+    uint32_t slot = 0;
+    if (!gFreeStampSlots.empty()) {
+        std::pop_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+        slot = gFreeStampSlots.back();
+        gFreeStampSlots.pop_back();
+    } else {
+        slot = ++gNextStampSlot;
+    }
+    uint32_t expected = 0;
+    if (!object->_stampSlot.compare_exchange_strong(expected, slot, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+        gFreeStampSlots.push_back(slot);
+        std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+        return expected;
+    }
+    return slot;
+}
+
+void gm20bReleaseStampSlot(uint32_t slot)
+{
+    constexpr uint32_t kThreadCacheMaxSlot = 256u;
+    if (slot < kThreadCacheMaxSlot) {
+        ThreadStampSlotCache &tc = threadStampSlots();
+        if (tc.count < ThreadStampSlotCache::kCap) {
+            tc.slots[tc.count++] = slot;
+            return;
+        }
+    }
+    std::lock_guard<gm20b::UnfairMutex> l(gStampSlotLock);
+    gFreeStampSlots.push_back(slot);
+    std::push_heap(gFreeStampSlots.begin(), gFreeStampSlots.end(), std::greater<uint32_t>{});
+}
 
 @implementation SwitchMetalObject
 
@@ -89,6 +174,16 @@ Class gSwitchMetalComputeStateClass;
     gSwitchMetalDepthStencilClass = [SwitchMetalDepthStencil class];
     gSwitchMetalHeapClass = [SwitchMetalHeap class];
     gSwitchMetalComputeStateClass = objc_getClass("SwitchMetalComputeState");
+    gSwitchMetalCommandBufferClass = [SwitchMetalCommandBuffer class];
+    gSwitchMetalRenderEncoderClass = [SwitchMetalRenderEncoder class];
+    gSwitchMetalComputeEncoderClass = [SwitchMetalComputeEncoder class];
+}
+
+- (void)dealloc
+{
+    const uint32_t slot = _stampSlot.load(std::memory_order_relaxed);
+    if (slot)
+        gm20bReleaseStampSlot(slot);
 }
 
 - (id<MTLDevice>)device
@@ -112,8 +207,141 @@ Class gSwitchMetalComputeStateClass;
 
 @end
 
+namespace {
+
+constexpr size_t kResourceFenceSlots = 1024;
+std::array<std::atomic<uint64_t>, kResourceFenceSlots> gResourceWriterFence{};
+
+inline size_t resourceFenceSlot(uint64_t key)
+{
+    return size_t((key * 0x9e3779b97f4a7c15ull) >> 54) & (kResourceFenceSlots - 1);
+}
+
+inline uint64_t packWriterFence(uint64_t generation, uint32_t seqno)
+{
+    return (uint64_t(uint32_t(generation)) << 32) | seqno;
+}
+
+inline bool packedFenceNewer(uint64_t a, uint64_t b)
+{
+    if (!b)
+        return a != 0;
+    const uint32_t genA = uint32_t(a >> 32), genB = uint32_t(b >> 32);
+    if (genA != genB)
+        return int32_t(genA - genB) > 0;
+    return int32_t(uint32_t(a) - uint32_t(b)) > 0;
+}
+
+void noteWriterFenceKey(uint64_t key, uint64_t packed)
+{
+    if (!key || !packed)
+        return;
+    std::atomic<uint64_t> &slot = gResourceWriterFence[resourceFenceSlot(key)];
+    uint64_t cur = slot.load(std::memory_order_relaxed);
+    while (packedFenceNewer(packed, cur)) {
+        if (slot.compare_exchange_weak(cur, packed, std::memory_order_release, std::memory_order_relaxed))
+            break;
+    }
+}
+
+uint64_t readWriterFenceKey(uint64_t key)
+{
+    return key ? gResourceWriterFence[resourceFenceSlot(key)].load(std::memory_order_acquire) : 0;
+}
+
+uint64_t heapFenceKey(__unsafe_unretained SwitchMetalHeap *h)
+{
+    if (!h)
+        return 0;
+    return h->_arena ? (0x4000000000000000ull | uint64_t(h->_arena)) : (0x4000000000000000ull | uintptr_t(h));
+}
+
+uint64_t surfaceFenceKey(const gm20b::Import *import)
+{
+    return (import && import->id) ? (0x8000000000000000ull | import->id) : 0;
+}
+
+}  // namespace
+
+static void noteWrittenObject(__unsafe_unretained id obj, uint64_t packed)
+{
+    if (!obj)
+        return;
+    if (SwitchMetalTexture *t = gm20bAsTexture(obj)) {
+        noteWriterFenceKey(t->_identity, packed);
+        if (t->_levelsOwner && t->_levelsOwner != t)
+            noteWriterFenceKey(t->_levelsOwner->_identity, packed);
+        if (t->_parent)
+            noteWriterFenceKey(t->_parent->_identity, packed);
+        if (t->_buffer) {
+            noteWriterFenceKey(t->_buffer->_identity, packed);
+            noteWriterFenceKey(heapFenceKey(t->_buffer->_heap), packed);
+            noteWriterFenceKey(surfaceFenceKey(t->_buffer->_raw.import), packed);
+        }
+        if (t->_heap)
+            noteWriterFenceKey(heapFenceKey(t->_heap), packed);
+        noteWriterFenceKey(surfaceFenceKey(t->_raw.import), packed);
+    } else if (SwitchMetalBuffer *b = gm20bAsBuffer(obj)) {
+        noteWriterFenceKey(b->_identity, packed);
+        if (b->_heap)
+            noteWriterFenceKey(heapFenceKey(b->_heap), packed);
+        noteWriterFenceKey(surfaceFenceKey(b->_raw.import), packed);
+    } else if ([obj isKindOfClass:[SwitchMetalHeap class]]) {
+        noteWriterFenceKey(heapFenceKey((SwitchMetalHeap *)obj), packed);
+    } else if ([obj isKindOfClass:[SwitchMetalObject class]]) {
+        noteWriterFenceKey(((SwitchMetalObject *)obj)->_identity, packed);
+    }
+}
+
+void gm20bNoteResourceWriters(SwitchMetalCommandBuffer *cb, size_t from, size_t to, uint32_t seqno, uint64_t generation)
+{
+    if (!seqno)
+        return;
+    const uint64_t packed = packWriterFence(generation, seqno);
+    __unsafe_unretained SwitchMetalHeap *lastHeap = nil;
+    cb->_plan.forEachWritten(from, to, [&](void *object) {
+        if (!object)
+            return;
+        __unsafe_unretained id obj = (__bridge id)object;
+        if (SwitchMetalTexture *t = gm20bAsTexture(obj)) {
+            noteWriterFenceKey(t->_identity, packed);
+            if (__builtin_expect(t->_levelsOwner != nil && t->_levelsOwner != t, 0))
+                noteWriterFenceKey(t->_levelsOwner->_identity, packed);
+            if (__builtin_expect(t->_parent != nil, 0))
+                noteWriterFenceKey(t->_parent->_identity, packed);
+            if (__builtin_expect(t->_buffer != nil, 0)) {
+                noteWriterFenceKey(t->_buffer->_identity, packed);
+                if (t->_buffer->_heap && t->_buffer->_heap != lastHeap) {
+                    noteWriterFenceKey(heapFenceKey(t->_buffer->_heap), packed);
+                    lastHeap = t->_buffer->_heap;
+                }
+                noteWriterFenceKey(surfaceFenceKey(t->_buffer->_raw.import), packed);
+            }
+            if (t->_heap && t->_heap != lastHeap) {
+                noteWriterFenceKey(heapFenceKey(t->_heap), packed);
+                lastHeap = t->_heap;
+            }
+            if (__builtin_expect(t->_raw.import != nullptr, 0))
+                noteWriterFenceKey(surfaceFenceKey(t->_raw.import), packed);
+            return;
+        }
+        noteWrittenObject(obj, packed);
+    });
+}
+
+void gm20bNoteRetirementWriters(const gm20b::RetirementWrites &writes, uint32_t seqno, uint64_t generation)
+{
+    if (!seqno)
+        return;
+    const uint64_t packed = packWriterFence(generation, seqno);
+    for (void *object : writes.buffers)
+        noteWrittenObject((__bridge id)object, packed);
+    for (void *object : writes.textures)
+        noteWrittenObject((__bridge id)object, packed);
+}
+
 // Resource calls Core Animation makes on every texture and buffer. Ownership is accounting only: no content is protected on
-// this device; waitUntilComplete waits for the raw work submitted so far (the kernel's fence interrupt).
+// this device; waitUntilComplete waits for the last submitted GPU job that wrote this resource (or its backing).
 @interface SwitchMetalObject (Resource)
 @end
 @implementation SwitchMetalObject (Resource)
@@ -131,8 +359,50 @@ Class gSwitchMetalComputeStateClass;
 
 - (void)waitUntilComplete
 {
-    if (gRM && gRM->raw)
+    if (!gRM || !gRM->raw)
+        return;
+    uint64_t latest = 0;
+    auto consider = [&](uint64_t key) {
+        const uint64_t v = readWriterFenceKey(key);
+        if (packedFenceNewer(v, latest))
+            latest = v;
+    };
+    bool tracked = false;
+    if (SwitchMetalTexture *t = gm20bAsTexture(self)) {
+        tracked = true;
+        consider(t->_identity);
+        if (t->_levelsOwner && t->_levelsOwner != t)
+            consider(t->_levelsOwner->_identity);
+        if (t->_parent)
+            consider(t->_parent->_identity);
+        if (t->_buffer) {
+            consider(t->_buffer->_identity);
+            consider(heapFenceKey(t->_buffer->_heap));
+            consider(surfaceFenceKey(t->_buffer->_raw.import));
+        }
+        if (t->_heap)
+            consider(heapFenceKey(t->_heap));
+        consider(surfaceFenceKey(t->_raw.import));
+    } else if (SwitchMetalBuffer *b = gm20bAsBuffer(self)) {
+        tracked = true;
+        consider(b->_identity);
+        if (b->_heap)
+            consider(heapFenceKey(b->_heap));
+        consider(surfaceFenceKey(b->_raw.import));
+    } else if ([self isKindOfClass:[SwitchMetalHeap class]]) {
+        tracked = true;
+        consider(heapFenceKey((SwitchMetalHeap *)self));
+    }
+    if (!tracked) {
         gRM->raw->wait(gRM->raw->submitted());
+        return;
+    }
+    if (!latest)
+        return;
+    const uint64_t curGen = gRM->raw->channelGeneration();
+    if (uint32_t(latest >> 32) != uint32_t(curGen))
+        return;
+    gRM->raw->wait(uint32_t(latest), curGen);
 }
 
 @end
@@ -140,7 +410,7 @@ Class gSwitchMetalComputeStateClass;
 // metal_prepare's thread and what it made (taken once, by metal_device_open; one that did not open is prepared
 // again by the plugin's next open)
 static struct {
-    gm20b::Mutex lock;
+    gm20b::UnfairMutex lock;
     std::thread thread;
     std::string path, err;
     uint64_t stack = 0;
@@ -183,7 +453,7 @@ static gm20b::Device *openDevice(const char *packPath, uint64_t stack, gm20b::De
 
 void metal_prepare(const char *packPath, uint64_t stack)
 {
-    std::lock_guard<gm20b::Mutex> l(gPrepared.lock);
+    std::lock_guard<gm20b::UnfairMutex> l(gPrepared.lock);
     if (gPrepared.started)
         return;
     gPrepared.started = true;
@@ -202,7 +472,7 @@ void metal_prepare(const char *packPath, uint64_t stack)
         gm20b::Device *dev =
             openDevice(gPrepared.path.c_str(), gPrepared.stack, gm20b::Device::Role::RenderServer, err, failure);
 #endif
-        std::lock_guard<gm20b::Mutex> m(gPrepared.lock);
+        std::lock_guard<gm20b::UnfairMutex> m(gPrepared.lock);
         gPrepared.dev = dev;
         gPrepared.err = err;
         gPrepared.failure = failure;
@@ -216,7 +486,7 @@ void metal_prepare(const char *packPath, uint64_t stack)
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
 void metal_prepare_split(uint64_t *open_ns, uint64_t *warm_ns, uint64_t *waited_ns)
 {
-    std::lock_guard<gm20b::Mutex> l(gPrepared.lock);
+    std::lock_guard<gm20b::UnfairMutex> l(gPrepared.lock);
     *open_ns = gPrepared.openNs;
     *warm_ns = gPrepared.warmNs;
     *waited_ns = gPrepared.waitedNs;
@@ -322,12 +592,13 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
         return gRM->device;  // one per process
     gm20bPoolEncoders();
     gm20bPoolCommandBuffers();
+    gm20bPoolTextures();
     gm20b::Device *dev = nullptr;
     std::string err;
     gm20b::OpenFailure failure = gm20b::OpenFailure::Structural;
     bool prepared = false;
     {
-        std::unique_lock<gm20b::Mutex> m(gPrepared.lock);
+        std::unique_lock<gm20b::UnfairMutex> m(gPrepared.lock);
         if (gPrepared.started && gPrepared.thread.joinable()) {
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
             const uint64_t joining = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -396,12 +667,14 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     r->handlers = followingSerialQueue("com.brunostjohn.switch.gm20b.handlers");
     r->listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:r->handlers];
     gRawRelease.start(
-        [](void *) {
-            gm20bReleaseAhead(gRM->raw->hasBoundVolatileArena());
-            const SwitchMetalPassTrim passes = gm20bPassTrim();
+        [](void *, GpuMemoryRelease::Pressure pressure) {
+            const bool renderServer = gRM->raw->role() == gm20b::Device::Role::RenderServer;
+            const bool light = pressure == GpuMemoryRelease::Pressure::Mild && renderServer;
+            const bool busy = gRM->committed.load(std::memory_order_acquire) != 0;
+            gm20bReleaseAhead(!light && gRM->raw->hasBoundVolatileArena());
             // freed Shared spans zeroed and back in their chunks first, so an idle chunk they were in can park: the
             // submit worker submits their job, and this thread waits for it, not the worker
-            if (gRM->raw->scrubDue()) {
+            if ((!light || !busy) && gRM->raw->scrubDue()) {
                 uint32_t seqno = 0;
                 uint64_t generation = 0;
                 if (gm20bExcludingSubmissions([&] {
@@ -409,27 +682,40 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
                     }))
                     gRM->raw->scrubWait(seqno, generation);
             }
-            const gm20b::Device::Trimmed kept = gRM->raw->trim();
-            gRM->raw->kernelSparesGiveBack();
-#if SWITCH_METAL_STATS
+            gm20bReleaseHeapPools(light);
+            const gm20b::Device::Trimmed kept = gRM->raw->trim(!light);
+            if (!light) {
+                if (!renderServer && gRM->committed.load(std::memory_order_acquire) == 0)
+                    gm20bExcludingSubmissions([] {
+                        gRM->raw->shrinkIdleRings();
+                        return true;
+                    });
+                gRM->raw->kernelSparesGiveBack();
+            }
+#if SWITCH_METAL_DIAGNOSTICS
             gm20b::Device::PurgeStats purge;
             gRM->raw->purgeArenas(gRM->committed, &purge);
 #else
             gRM->raw->purgeArenas(gRM->committed);
 #endif
             gRM->raw->trimArenas(gRM->committed);
-            releaseRecordings();
-            gm20bTrimCompiledLibraries();
-            if (gRM->completion)
-                gRM->completion->trim();
+            if (!light) {
+                releaseRecordings(!renderServer);
+                if (!renderServer)
+                    gm20bDrainObjectPools();
+                gm20bTrimCompiledLibraries();
+                if (gRM->completion)
+                    gRM->completion->trim();
+            }
             // A daemon over its inactive jetsam limit is killed when it goes inactive, without a pressure notification that
             // would have made malloc give back the dirty pages its zones keep free (a compile's working memory)
-            const size_t relieved = malloc_zone_pressure_relief(nullptr, 0);
-#if SWITCH_METAL_STATS
-            logGivenBack(relieved, passes, kept, purge);
+            const size_t relieved = (!light || !busy) ? malloc_zone_pressure_relief(nullptr, 0) : 0;
+#if SWITCH_METAL_DIAGNOSTICS
+            static constexpr const char *kWhy[] = {"mild pressure", "critical pressure or its limit",
+                                                   "the background", "asked"};
+            logGivenBack(kWhy[uint8_t(pressure)], relieved, kept, purge);
 #else
             (void)relieved;
-            (void)passes;
             (void)kept;
 #endif
         },
@@ -437,7 +723,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     const bool renderServer = dev->role() == gm20b::Device::Role::RenderServer;
     if (!renderServer)
         observeBackground();
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     {  // the stall line's timer (gm20bStallTick): one a process, on a serial queue of its own, which alone runs the tick
         // and so owns its state. Nothing the render server's other threads hold delays it; another process's rides the
         // wakeups it takes anyway. On a global queue a source's ticks are kept apart only inside libdispatch, where
@@ -460,6 +746,7 @@ id<MTLDevice> metal_device_open(const char *packPath, uint64_t stack, uint64_t r
     watchFetchBarrierWay(dev);
     watchDebugSwitches(dev);
     watchFrameWeights(dev);
+    watchCompositorPassLog();
 #endif
     // what both threads hold up is the frame: they follow its committing threads (follow.h)
     std::thread([] {

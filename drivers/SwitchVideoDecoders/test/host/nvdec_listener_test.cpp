@@ -14,6 +14,8 @@ extern "C" {
 
 namespace {
 mach_port_t gRegistered = MACH_PORT_NULL;
+mach_port_t gLastPort = MACH_PORT_NULL;
+kern_return_t gRegisterResult = KERN_SUCCESS;
 
 struct Heard {
     uint32_t fence;
@@ -67,8 +69,10 @@ void send(IOReturn result, uint32_t fence, uint32_t error)
 extern "C" kern_return_t IOConnectSetNotificationPort(io_connect_t, uint32_t type, mach_port_t port, uintptr_t)
 {
     EXPECT_EQ(type, uint32_t(SWITCH_NVDEC_COMPLETION_PORT));
-    gRegistered = port;
-    return KERN_SUCCESS;
+    gLastPort = port;
+    if (gRegisterResult == KERN_SUCCESS)
+        gRegistered = port;
+    return gRegisterResult;
 }
 
 extern "C" kern_return_t nvdec_tunnel(io_connect_t, uint32_t, uint32_t, const void *, size_t, void *, size_t)
@@ -81,6 +85,10 @@ extern "C" kern_return_t nvdec_tunnel(io_connect_t, uint32_t, uint32_t, const vo
 // plug-in's emitter turns into the frame's error; the job after it is answered as decoded.
 TEST(NVDECListener, AFailedJobsCompletionAnswersItsPictureWithAFailure)
 {
+    gRegistered = MACH_PORT_NULL;
+    gLastPort = MACH_PORT_NULL;
+    gRegisterResult = KERN_SUCCESS;
+    gHeard.clear();
     dispatch_queue_t queue = dispatch_queue_create("com.brunostjohn.switch.avd.listener-test", DISPATCH_QUEUE_SERIAL);
     gAnswered = dispatch_semaphore_create(0);
     NVDECListener *listener = nvdec_listener_start(1, 0, queue, done, nullptr);
@@ -99,5 +107,24 @@ TEST(NVDECListener, AFailedJobsCompletionAnswersItsPictureWithAFailure)
     EXPECT_EQ(gHeard[1].result, 0);
     EXPECT_EQ(gHeard[1].error, 0x2cu);
     dispatch_release(gAnswered);
+    dispatch_release(queue);
+}
+
+TEST(NVDECListener, RefusedPortDestroysReceiveRightImmediately)
+{
+    gRegistered = MACH_PORT_NULL;
+    gLastPort = MACH_PORT_NULL;
+    gRegisterResult = kIOReturnNotPermitted;
+    gHeard.clear();
+    dispatch_queue_t queue =
+        dispatch_queue_create("com.brunostjohn.switch.avd.listener-refused-test", DISPATCH_QUEUE_SERIAL);
+    NVDECListener *listener = nvdec_listener_start(1, 0, queue, done, nullptr);
+    ASSERT_NE(listener, nullptr);
+    EXPECT_FALSE(nvdec_listener_on_port(listener));
+    ASSERT_NE(gLastPort, MACH_PORT_NULL);
+    mach_port_type_t type = 0;
+    EXPECT_EQ(mach_port_type(mach_task_self(), gLastPort, &type), KERN_INVALID_NAME)
+        << "failed listener setup must destroy its receive right immediately";
+    nvdec_listener_stop(listener);
     dispatch_release(queue);
 }

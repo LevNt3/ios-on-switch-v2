@@ -9,7 +9,6 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
-#include <thread>
 
 namespace {
 
@@ -43,13 +42,13 @@ void aFullFormNoCompilerTookIsAskedAgainAtTheStatesNextCreation()
     id<MTLRenderPipelineState> first = createdState(device, library, false, why);
     gm20b::Pipeline *pl = rawOf(first);
     ASSERT_NE(pl, nullptr) << why;
-    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     EXPECT_EQ(forms(compiler), (Forms{kPrimary, kFull, kFull}));
     EXPECT_EQ(tableOf(pl), nullptr);
     taking->store(true);
     id<MTLRenderPipelineState> second = createdState(device, library, false, why);
     ASSERT_EQ(rawOf(second), pl) << why;
-    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     EXPECT_EQ(forms(compiler), (Forms{kPrimary, kFull, kFull, kFull}));
     EXPECT_NE(tableOf(pl), nullptr);
     EXPECT_NE(splitOf(pl), nullptr);
@@ -71,19 +70,19 @@ void aFullFormIsAskedAgainWhereItsFirstAnswerLeftNoRecord()
     std::string why;
     gm20b::Pipeline *pl = madeFull(compiler, "missed", device, state, why);
     ASSERT_NE(pl, nullptr) << why;
-    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     EXPECT_EQ(forms(compiler), (Forms{kPrimary, kPrimary, kFull, kFull}));
     EXPECT_NE(tableOf(pl), nullptr);
     EXPECT_NE(splitOf(pl), nullptr);
 }
 
+// The state's creation entered its twin's ask in the forms the device settles (enqueueForms, on the creating thread),
+// and each answer enters what it asks next before it leaves: settled, the twin is placed or never will be
 gm20b::Pipeline *twinOf(gm20b::Pipeline *pl)
 {
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    gm20b::Pipeline *twin = nullptr;
-    while (!(twin = __atomic_load_n(&pl->barrierTwin, __ATOMIC_ACQUIRE)) && std::chrono::steady_clock::now() < until)
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    return twin;
+    if (!gRM->completion->settleTwins(kHangGuardNs))
+        return nullptr;
+    return __atomic_load_n(&pl->barrierTwin, __ATOMIC_ACQUIRE);
 }
 
 void aBarrierTwinGetsItsFullFormOncePlaced()
@@ -106,7 +105,7 @@ void aBarrierTwinGetsItsFullFormOncePlaced()
     ASSERT_EQ(pl->storageBits, 1);
     gm20b::Pipeline *twin = twinOf(pl);
     ASSERT_NE(twin, nullptr);
-    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     EXPECT_EQ(forms(compiler), (Forms{kPrimary, kBarrier, kBarrierFull}));
     ASSERT_NE(tableOf(twin), nullptr);
     EXPECT_NE(gRM->raw->variant(*twin, gm20b::AssumeUniformAligned), twin);
@@ -139,14 +138,14 @@ void aBarrierTwinsFullFormNoCompilerTookIsAskedAgainAtTheStatesNextCreation()
     ASSERT_NE(pl, nullptr) << why;
     gm20b::Pipeline *twin = twinOf(pl);
     ASSERT_NE(twin, nullptr);
-    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     EXPECT_EQ(forms(compiler), (Forms{kPrimary, kBarrier, kBarrierFull, kBarrierFull}));
     EXPECT_EQ(tableOf(twin), nullptr);
     EXPECT_EQ(splitOf(twin), nullptr);
     taking->store(true);
     id<MTLRenderPipelineState> second = createdState(device, library, true, why);
     ASSERT_EQ(rawOf(second), pl) << why;
-    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     EXPECT_EQ(forms(compiler), (Forms{kPrimary, kBarrier, kBarrierFull, kBarrierFull, kBarrierFull}));
     EXPECT_NE(tableOf(twin), nullptr);
     EXPECT_NE(splitOf(twin), nullptr);
@@ -165,7 +164,7 @@ void aSecondCreationReadsTheFullRecordFiledUnderItsPlainContent()
     std::string why;
     id<MTLRenderPipelineState> first = createdState(device, library, false, why);
     ASSERT_NE(rawOf(first), nullptr) << why;
-    ASSERT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     ASSERT_EQ(forms(compiler), (Forms{kPrimary, kFull}));
     compiler.retireFullForms();
     gRM->completion.reset();
@@ -195,7 +194,7 @@ void aSecondCreationReadsTheFullRecordFiledUnderItsPlainContent()
     ASSERT_NE(pl2, nullptr) << why;
     EXPECT_NE(tableOf(pl2), nullptr);
     EXPECT_NE(splitOf(pl2), nullptr);
-    ASSERT_TRUE(second.settleTwins(uint64_t(5) * NSEC_PER_SEC));
+    ASSERT_TRUE(second.settleTwins(kHangGuardNs));
     EXPECT_EQ(forms(compiler), (Forms{kPrimary, kFull}));
 }
 

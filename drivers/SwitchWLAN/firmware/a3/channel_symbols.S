@@ -15,3 +15,5 @@
 .thumb_set switch_a3_channel_valid, 0x5034d
 .global switch_a3_channel_restricted
 .thumb_set switch_a3_channel_restricted, 0x4fe39
+.global switch_a3_chanim_close_original
+.thumb_set switch_a3_chanim_close_original, 0x1b157d

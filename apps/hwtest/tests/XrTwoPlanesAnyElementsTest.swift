@@ -21,29 +21,22 @@ struct XrTwoPlanesAnyElementsTest: HWTest {
     static let planes = [(4, 2), (8, 1), (4, 4)]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for (b0, b1) in Self.planes {
-            let key = "words_\(b0)_\(b1)"
-            do {
-                let matched = try await Self.matched(gpu, b0, b1)
-                metrics.set(key + "_matched", matched)
-                checks.append(("\(b0)+\(b1): every texel by the two-plane rule", matched == Self.width * Self.height))
-            } catch {
-                metrics.set(key + "_failed", GPU.describe(error))
-                checks.append(("\(b0)+\(b1): \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for (b0, b1) in Self.planes {
+                let key = "words_\(b0)_\(b1)"
+                do {
+                    let matched = try await Self.matched(gpu, b0, b1)
+                    metrics.set(key + "_matched", matched)
+                    checks.append((
+                        "\(b0)+\(b1): every texel by the two-plane rule",
+                        matched == Self.width * Self.height
+                    ))
+                } catch {
+                    metrics.set(key + "_failed", GPU.describe(error))
+                    checks.append(("\(b0)+\(b1): \(GPU.describe(error))", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func surface(_ b0: Int, _ b1: Int) throws -> IOSurfaceRef {
@@ -70,11 +63,13 @@ struct XrTwoPlanesAnyElementsTest: HWTest {
     /// Texels whose sample is the two-plane rule's value of the surface's bytes
     static func matched(_ gpu: GPU, _ b0: Int, _ b1: Int) async throws -> Int {
         let surface = try surface(b0, b1)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: XRTwoPlaneTest.format, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            XRTwoPlaneTest.format,
+            width,
+            height,
+            usage: [.shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no 550 texture over the \(b0)+\(b1) surface")
         }

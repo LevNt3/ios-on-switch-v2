@@ -39,7 +39,14 @@ void tgm_present_redo_work(void *unused)
 	(void)unused;
 	if (!__atomic_load_n(&tgm_present.redoing, __ATOMIC_ACQUIRE))
 		return;
+	if (!gate_try())
+		return;
 	mutex_lock(&tgm_present.lock);
+	if (!__atomic_load_n(&tgm_present.redoing, __ATOMIC_ACQUIRE)) {
+		mutex_unlock(&tgm_present.lock);
+		gate_leave();
+		return;
+	}
 #if TGM_DEBUG_PROBES
 	again = (u32)tgm_copy_reset_again_take();
 #endif
@@ -55,6 +62,7 @@ void tgm_present_redo_work(void *unused)
 	}
 	if (ret) {
 		mutex_unlock(&tgm_present.lock);
+		gate_leave();
 		if (ret == -ETIMEDOUT)
 			nvxnu_work_schedule(tgm_present.redo_work);
 		return;
@@ -77,6 +85,7 @@ void tgm_present_redo_work(void *unused)
 	tgm_copy_reset_redone();
 #endif
 	mutex_unlock(&tgm_present.lock);
+	gate_leave();
 }
 
 void tgm_present_redo_kick(void)

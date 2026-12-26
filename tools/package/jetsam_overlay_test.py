@@ -21,7 +21,9 @@ MANIFEST = Path('overlay/manifest.json')
 COMPILER_LABEL = 'com.brunostjohn.switch.shadercompiler'
 BOOTSTRAP_LABEL = 'com.brunostjohn.switch.bootstrap'
 APPREG_LABELS = {'com.brunostjohn.switch.appregd', 'com.brunostjohn.switch.bootstrap-apps'}
+AOTD_LABEL = 'com.brunostjohn.switch.aotd'
 PEER_LABEL = 'com.brunostjohn.switch.texpeer'
+SAPD_LABEL = 'com.brunostjohn.switch.sapd'
 
 
 def override(path: Path) -> dict:
@@ -39,8 +41,15 @@ class ProfileTest(unittest.TestCase):
         for label in APPREG_LABELS:
             self.assertEqual(self.override[label], {'ActiveSoftMemoryLimit': 32, 'InactiveHardMemoryLimit': 32})
 
+    def test_sapd_has_room_for_corefp(self):
+        self.assertEqual(self.override[SAPD_LABEL], {'ActiveSoftMemoryLimit': 64, 'InactiveHardMemoryLimit': 64})
+
     def test_the_texture_peer_has_its_override_only_with_hwtest(self):
-        labels = {COMPILER_LABEL, BOOTSTRAP_LABEL} | APPREG_LABELS | ({PEER_LABEL} if HWTEST else set())
+        labels = (
+            {COMPILER_LABEL, BOOTSTRAP_LABEL, AOTD_LABEL, SAPD_LABEL}
+            | APPREG_LABELS
+            | ({PEER_LABEL} if HWTEST else set())
+        )
         self.assertEqual(set(self.override), labels)
         if HWTEST:
             self.assertEqual(self.override[PEER_LABEL], {'ActiveSoftMemoryLimit': 40, 'InactiveHardMemoryLimit': 40})

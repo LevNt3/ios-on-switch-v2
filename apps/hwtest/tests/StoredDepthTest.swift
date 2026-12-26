@@ -62,9 +62,7 @@ struct StoredDepthTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         for c in Self.cases {
@@ -119,10 +117,7 @@ struct StoredDepthTest: HWTest {
         }
         ran.paths.append(
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = colour
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .dontCare
+                let pass = GPU.pass(colour, store: .dontCare)
                 if c.depth {
                     pass.depthAttachment.texture = texture
                     pass.depthAttachment.slice = c.slice
@@ -220,11 +215,7 @@ struct StoredDepthTest: HWTest {
         let pipeline = try gpu.render(fragment: "stored_depth_read_fragment", format: .r32Float)
         ran.paths.append(
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = out
-                pass.colorAttachments[0].loadAction = .dontCare
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(out, load: .dontCare))!
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setFragmentTexture(texture, index: 0)
                 GPU.draw(encoder, corners: GPU.fullScreen, color: SIMD4(0, 0, 0, 1))

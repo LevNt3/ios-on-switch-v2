@@ -197,4 +197,64 @@ TEST(DecodeTexels, OwnFormsAreAnotherAstcFormOfOneFootprint)
     EXPECT_TRUE(gm20b::keepsBlocks(185) && gm20b::keepsBlocks(203) && gm20b::keepsBlocks(236));
 }
 
+TEST(DecodeTexels, AstcBlockDecodeMatchesTexelDecodeOnEveryVector)
+{
+    for (const AstcVector &v : kAstcVectors) {
+        const Words4 b = {v.words[0], v.words[1], v.words[2], v.words[3]};
+        const int form = formOf(v.format);
+        const AstcBlock blk = astcPrepareBlock(b, int(v.blockW), int(v.blockH), form);
+        const Texel ref = astcTexel(b, int(v.blockW), int(v.blockH), int(v.x), int(v.y), form);
+        const Texel got = astcBlockTexel(blk, int(v.x), int(v.y), form);
+        EXPECT_EQ(got.r, ref.r) << v.format << " " << v.exercises;
+        EXPECT_EQ(got.g, ref.g) << v.format << " " << v.exercises;
+        EXPECT_EQ(got.b, ref.b) << v.format << " " << v.exercises;
+        EXPECT_EQ(got.a, ref.a) << v.format << " " << v.exercises;
+    }
+}
+
+struct Tile10 {
+    const Words2 *blocks;
+};
+
+Words2 blockAt(Tile10 t, int x, int y)
+{
+    return t.blocks[y * 10 + x];
+}
+
+TEST(DecodeTexels, PvrtcTileDecodeMatchesTexelDecodeOnEveryVector)
+{
+    for (const PvrtcVector &v : kPvrtcVectors) {
+        const bool twoBpp = (v.format - 160) / 2 % 2 == 0;
+        const uint32_t bw = twoBpp ? 8 : 4, bh = 4;
+        const uint32_t blocksX = gm20b::decodedBlocks(v.side, bw), blocksY = gm20b::decodedBlocks(v.side, bh);
+        const Morton m = {v.blocks, blocksX, blocksY};
+        const uint32_t groupsX = (blocksX + 7) / 8, groupsY = (blocksY + 7) / 8;
+        for (uint32_t gy = 0; gy < groupsY; ++gy)
+            for (uint32_t gx = 0; gx < groupsX; ++gx) {
+                const int baseX = int(gx * 8) - 1, baseY = int(gy * 8) - 1;
+                Words2 shared[100];
+                for (int ty = 0; ty < 10; ++ty)
+                    for (int tx = 0; tx < 10; ++tx)
+                        shared[ty * 10 + tx] = pvrtcBlock(m, baseX + tx, baseY + ty, int(blocksX), int(blocksY));
+                const Tile10 tile = {shared};
+                for (uint32_t ty = 0; ty < 8; ++ty)
+                    for (uint32_t tx = 0; tx < 8; ++tx) {
+                        const uint32_t ox = (gx * 8 + tx) * bw, oy = (gy * 8 + ty) * bh;
+                        if (ox >= v.side || oy >= v.side)
+                            continue;
+                        for (uint32_t ly = 0; ly < bh && oy + ly < v.side; ++ly)
+                            for (uint32_t lx = 0; lx < bw && ox + lx < v.side; ++lx) {
+                                const Texel ref =
+                                    pvrtcTexel(m, int(ox + lx), int(oy + ly), int(blocksX), int(blocksY), twoBpp);
+                                const Texel got =
+                                    pvrtcTexelFromTile(tile, baseX, baseY, int(ox + lx), int(oy + ly), twoBpp);
+                                EXPECT_TRUE(got.r == ref.r && got.g == ref.g && got.b == ref.b && got.a == ref.a)
+                                    << "format " << v.format << " side " << v.side << " texel " << (ox + lx) << ","
+                                    << (oy + ly);
+                            }
+                    }
+            }
+    }
+}
+
 }  // namespace

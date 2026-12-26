@@ -44,6 +44,7 @@ struct LayoutEntry {
     uint16_t writtenFormat = 0;
     bool smpCompare = false;    // a sampler slot the state samples by comparison
     bool texArrayView = false;  // VK_IMAGE_VIEW_TYPE_2D_ARRAY (m2v cube_as_array)
+    bool texRawUnorm = false;   // linear UNORM raw view of an sRGB texture (m2v RawTexture / sampler.raw)
     bool headerKnown = false;   // a constexpr sampler's header
     int8_t tessBuffer = -1;     // a tessellation state's control-stage buffer (PackTessBuffer)
     std::array<uint32_t, 8> header = {};
@@ -75,6 +76,7 @@ struct RecordParts {
     uint8_t pulledStride[kPulledStrides][2] = {};        // PackPipeline's
     uint8_t vertexStreams[kPackVertexStreams - 1] = {};  // PackPipeline's
     uint8_t amplificationMax = 0, amplificationIdWord = 0, amplificationCountWord = 0;
+    bool amplificationInstanced = false;
     uint8_t arrayLengthWord = 0, viewportCountWord = 0;
     std::map<uint32_t, uint32_t> regs;  // the 3D registers at the state's draw
     std::map<uint32_t, uint32_t> push;  // the root words [0x700, 0x780) the draw writes

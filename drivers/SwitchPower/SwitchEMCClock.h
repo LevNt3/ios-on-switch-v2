@@ -11,11 +11,13 @@ unsigned SwitchEMC::reconcileRate(uint32_t observed, bool quiesced)
     const unsigned row = switch_emc_row(khz, count, observed);
     if (row < count && !quiesced)
         return row;
+    const unsigned target = topRow();
     memoryDirty = true;
-    if (!programMemory(quiesced ? khz[count - 1] : observed, khz[count - 1], true))
+    __atomic_store_n(&memoryDirtyPublished, true, __ATOMIC_RELEASE);
+    if (!programMemory(quiesced ? khz[target] : observed, khz[target], true))
         uncoveredDisplayMemory(observed, "the move to the top rate");
     unsigned restored = observed;
-    const int refused = row != count - 1 ? tegra_bpmp_emc_set(khz[count - 1], &restored) : 0;
+    const int refused = row != target ? tegra_bpmp_emc_set(khz[target], &restored) : 0;
     const unsigned now = switch_emc_row(khz, count, restored);
     if (refused || now >= count) {
         const uint32_t running = refused ? observed : restored;
@@ -30,8 +32,15 @@ unsigned SwitchEMC::reconcileRate(uint32_t observed, bool quiesced)
     return now;
 }
 
-bool SwitchEMC::moveTo(unsigned asked, switch_emc_reason reason)
+SwitchEMCMove SwitchEMC::moveTo(unsigned asked, switch_emc_reason reason)
 {
+    if (asleep) {
+        os_log_error(OS_LOG_DEFAULT, "SwitchEMC: a move to %u kHz asked while paused for sleep; staying at %u kHz",
+                     asked < count ? khz[asked] : 0, khz[cur]);
+        return {SwitchEMCMove::kAsleep};
+    }
+    if (reason != SWITCH_EMC_REASON_DISPLAY_MEMORY)
+        drainPendingMemory();
     unsigned index = asked;
     const unsigned floor = switch_display::row(khz, count, __atomic_load_n(&gDisplayBytes, __ATOMIC_ACQUIRE));
     if (floor >= count)
@@ -49,10 +58,10 @@ bool SwitchEMC::moveTo(unsigned asked, switch_emc_reason reason)
                          index < count ? khz[index] : 0, khz[cur]);
         }
         planRefusalLogged = true;
-        return false;
+        return {SwitchEMCMove::kNotReached};
     }
     if (index == cur)
-        return true;
+        return {SwitchEMCMove::kMoved};
     unsigned now = 0;
 #if SWITCH_STATS_POWER
     const bool watch = !bpmpChangeLogged && __atomic_load_n(&memoryQualified, __ATOMIC_ACQUIRE);
@@ -70,7 +79,7 @@ bool SwitchEMC::moveTo(unsigned asked, switch_emc_reason reason)
         }
         refusalLogged = true;
         (void)programMemory(khz[cur], khz[cur], true);
-        return false;
+        return {SwitchEMCMove::kNotReached};
     }
 #if SWITCH_STATS_POWER
     if (watch)
@@ -83,10 +92,12 @@ bool SwitchEMC::moveTo(unsigned asked, switch_emc_reason reason)
     logMove(cur, actual, asked, reason);
 #endif
     cur = actual;
+    __atomic_store_n(&curPublished, cur, __ATOMIC_RELEASE);
+    noteRate();
     if (!programMemory(khz[cur], khz[cur], true))
         uncoveredDisplayMemory(khz[cur], "the rate the BPMP set");
     programGpuMc(khz[cur]);
-    return cur >= index;
+    return {cur >= index ? SwitchEMCMove::kMoved : SwitchEMCMove::kNotReached};
 }
 
 #if SWITCH_STATS_POWER
@@ -119,6 +130,12 @@ bool SwitchEMC::logBpmpChange(unsigned asked, unsigned set, uint32_t laBefore, u
 IOReturn SwitchEMC::governAction(OSObject *owner, void *resume, void *, void *, void *)
 {
     auto *self = static_cast<SwitchEMC *>(owner);
+    if (resume) {
+        self->asleep = false;
+        if (__atomic_load_n(&self->memoryQualified, __ATOMIC_ACQUIRE))
+            switch_mc::initClientMcPtsa(self->mcRegs);
+    }
+    self->drainPendingMemory();
     unsigned now = 0;
     if (self->fixed)
         return self->holdFixedRate();
@@ -130,15 +147,33 @@ IOReturn SwitchEMC::governAction(OSObject *owner, void *resume, void *, void *, 
         now = 0;
     }
     self->cur = self->reconcileRate(now, resume != nullptr);
+    __atomic_store_n(&self->curPublished, self->cur, __ATOMIC_RELEASE);
+    self->noteRate();
 #if SWITCH_STATS_POWER
     self->since = mach_absolute_time();
     self->busyMark = __atomic_load_n(&self->busyTotal, __ATOMIC_RELAXED);
 #endif
     self->memoryDirty = true;
-    if (!self->moveTo(self->cur, SWITCH_EMC_REASON_GOVERN))
+    __atomic_store_n(&self->memoryDirtyPublished, true, __ATOMIC_RELEASE);
+    const unsigned target = self->cur > self->topRow() ? self->topRow() : self->cur;
+    if (!self->moveTo(target, SWITCH_EMC_REASON_GOVERN))
         return kIOReturnError;
     self->programGpuMc(self->khz[self->cur]);
     self->governing = true;
     self->startActmon();
+    return kIOReturnSuccess;
+}
+
+IOReturn SwitchEMC::pauseAction(OSObject *owner, void *, void *, void *, void *)
+{
+    auto *self = static_cast<SwitchEMC *>(owner);
+    self->asleep = true;
+    if (!self->governing)
+        return kIOReturnSuccess;
+    self->stopActmon();
+#if SWITCH_STATS_POWER
+    self->account(mach_absolute_time());
+#endif
+    self->governing = false;
     return kIOReturnSuccess;
 }

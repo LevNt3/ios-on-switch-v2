@@ -1,722 +1,25 @@
-# drivers/NativeMobileDisplay on the host:
-#   switch_interaction_test             SwitchInteraction.h: the presents of a touch interaction window, its line
-#   switch_slow_present_test            SwitchSlowPresent.h: the cause a present two or more periods late is charged to
-#   switch_frame_end_holder_test        SwitchFrameEndHolder.h: what kept FRAME_END routed, and which of it is debug-only
-#   switch_frame_stall_test             SwitchFrameStall.h: the frame ends at which the screen stopped mid-animation
-#   switch_sbim_test                    SwitchSBIM.h: libEDR's enableSBIM dictionaries (iOS 27), as
-#                                       AppleMobileDispH12P answers them for a display without SBIM statistics
-#   switch_frame_info_test              SwitchFrameInfo.h: the frame-info keys, each present's entry decoded as
-#                                       IOMobileFramebuffer.framework decodes it, the client and pending-swap tables
-#                                       (iOS 17's J120 keys; switch_frame_info_24B119_test: iOS 27's J181 keys)
-#   display_probe_test                  DisplaySmmuProbe.h against a model of DC A, its CRC unit and the SMMU: passing
-#                                       on a working unit and failing at its own stage, undone, for each fault
-#   request_state_test                  NativeLegacyRequest.h: which swaps the legacy backend shows itself, the fill,
-#                                       the frame scans and colour counts, IOSurface bounds, the bounded row copy
-#   native_legacy_display_source_test   how NativeLegacyDisplay.cpp drives the ring, direct scanout, the vsync and the
-#                                       probe, and hangs its panic restore on SwitchDiag's hook (the driver itself
-#                                       is not built for the host); iOS 17's IOMobileFramebufferLegacy table keeps its
-#                                       values
-#   display_planes_test                 NativePlanes.h (r18-planes): every swap Core Animation can build from the
-#                                       published limits accepted (200000 swaps), the refusals, window B's registers
-#                                       against drm/tegra's formulas, the CSC table, the layer roles, PlaneLatch
-#                                       against a model of DC A with the ARM copy
-#   tegra_display_color_test            TegraDisplayColorMath.h against a model of DC A's CMU: the sRGB tables, bit-exact
-#                                       passthrough, and what each IOMobileFramebuffer colour input programs
-#   tegra_display_color_sequence_test   TegraDisplayColorSequence.h against a raster model of DC A: no CMU word changes
-#                                       under the scan, late filters defer, DC A ends on the last tables
-#   display_blend_test                  the blend registers window A and B get while a layer is detached, decoded
-#                                       with the gen2 blender's factor fields: the UI premultiplied over the layer over
-#                                       black, Core Animation's own composite, within half a step at every 8-bit alpha
-#   display_column_scan_test            NativeColumnScan.h: window A's column-scan registers against a fetch model held
-#                                       to the landscape UI's hardware rotation; the 4K test surface and the reference
-#                                       frame showing the same panel; the run's decisions for a pass and each failure
-#   display_window_probe_test           DisplayWindowProbe.h: each window probe's claim steps show their reference's
-#                                       panel pixel for pixel through a fetch model of windows A and B (also with
-#                                       chroma interpolated at the crops' edges), its control another; the run's
-#                                       decisions for a pass and each failure, and the reply HW Test reads
-#   switch_landscape_test               SwitchLandscape.h: window A's column scan of a decoder's picture shows each
-#                                       IOSurfaceAccelerator quarter turn as TegraVIC lands it, pixel for pixel at 1:1
-#                                       through a fetch model, inside the source rectangle scaled
-#   switch_landscape_display_test       SwitchLandscapeDisplay.h against DC A's register file: a change of mode held
-#                                       for a quiet frame end, then the UI and the video moved in one request for all
-#                                       three windows, the latch checked on the UI window, the exits that cannot wait
-#   display_plane_fence_test            NativePlaneFence.h: window B never writes a surface the GPU renders before its
-#                                       writers' work is done, nor later than the present that orders it, against a
-#                                       model of the GPU present
-#   display_planes_block_test           NativePlanes.h's window B on a GPU block-linear surface: every byte the window
-#                                       fetches from its START, H/V_OFFSET and BLOCK_HEIGHT is the surface pixel's own
-#                                       (TegraGM20BLayout.h), inside the bytes mapped for it
-#   switch_completion_flip_test         SwitchCompletionFlipDisplay.h: a direct frame's completion, or earlier its
-#                                       producer's interrupt filter, writes window A itself, and the ring sees each
-#                                       latch at the first frame end after it, in any order of filter, completion,
-#                                       pass, boundary, frame end and SC7
-#   switch_completion_flip_proof_test   the same on a unit whose window A WINBUF aperture refuses the stores: one
-#                                       line, completion flips off, the frame flips from the gate, no latch misread
-#   switch_dc_host1x_class_probe_test   SwitchDcHost1xClassProbe.h is debug-only and its class 0x70 stream uses opcodes
-#                                       T210 has, through host1x's job API on the display's own channel
-#   switch_host1x_flip_run_test         SwitchHost1xFlipRun.h: window A flipped by streams held behind a producer's
-#                                       syncpoint; a failed producer, a stuck channel, a refused or missing latch and a
-#                                       stopping display each end with the stream torn down before the gate writes
-#   switch_host1x_flip_display_test     SwitchHost1xFlipDisplay.h is debug-only, on the display's channel, and nothing
-#                                       else writes window A or a request while it runs
-#   switch_media_completion_flip_test   SwitchMediaCompletionFlipDisplay.h: a media plane set staged at its offer and
-#                                       written by its producers' completion or host1x's filter; never taken before
-#                                       its request, never a surface scanned before its producer finished, whatever
-#                                       the order
-#   switch_media_completion_flip_filter_test  host1x's filter writes the set first: the completion writes nothing, a
-#                                       frame end, gate writer or SC7 between adopts it, a stale waiter claims nothing
-#   switch_scanout_attach_test          SwitchScanoutAttach.h: a window firmware left on is turned off and the scanout
-#                                       domain attaches at the first frame end that reads it off, never before
-#   switch_completion_flip_filter_test  the producers' interrupt filters write the flip first: their completion writes
-#                                       nothing, a frame end or SC7 between adopts it, a stale waiter claims nothing
-#   switch_page_return_test             Core Animation's three pages scanned in place or copied: no page goes back
-#                                       while window A scans, asks for, holds or may latch it, or its copy still reads
-#                                       it, in any order of offers, flips from the kick, filters, completions, passes,
-#                                       boundaries, frame ends and SC7; the debug kernels' check sees the same hand-backs
-#   switch_scan_return_test             SwitchScanReturn.h, and where the display checks it; the read-back forgets the
-#                                       frame before when window A shows one no offer carried
-#   display_planes_source_test         the driver and XNU follow those rules (validateSwap, the kick, one
-#                                       STATE_CONTROL pair, retire at the latch, the panic hook, the published limits,
-#                                       backboardd's CA_DISABLE_DETACHED gate), and the plane accessors are TegraVIC's
-#   tegra_display_color_publish_test    TegraDisplayColorPublish.h's writers on their own threads (and _tsan_test)
-#   switch_completion_flip_claim_test   SwitchCompletionFlip.h's claim word on three threads (and _tsan_test)
-#   switch_verdict_ring_test            SwitchVerdictRing.h: validateSwap's verdicts to the gate (and _tsan_test)
-#   switch_display_period_test          one display period counted: locks, atomic RMWs, hand-offs and work-loop passes
-#                                       of the DC A filter, the frame-end action, the kick, a direct or completion flip
-#
-#   bazel test //drivers/NativeMobileDisplay/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
+load("//bazel/testing:defs.bzl", "host_library", "host_shims")
+load(
+    ":defs.bzl",
+    "BANDWIDTH_HDRS",
+    "COLOR_HDRS",
+    "COMPLETION_FLIP_HDRS",
+    "COMPOSITION_HDRS",
+    "MEDIA_COMPLETION_FLIP_DATA",
+    "MEDIA_COMPLETION_FLIP_HDRS",
+    "NATIVE_SCANOUT_HARNESS_HDRS",
+    "OVERLAY_HDRS",
+    "PLANES_HDRS",
+    "PLANE_CONVERSION_HDRS",
+    "VIC_SCANOUT_HDRS",
+    "WINDOW_PROBE_HDRS",
+    "display_hdrs",
+    "display_header_tests",
+    "display_test",
+)
 
 lint_files()
-
-host_test(
-    name = "switch_interaction_test",
-    srcs = [
-        "switch_interaction_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchInteraction.h",
-        "//drivers/NativeMobileDisplay:SwitchSlowPresent.h",
-    ],
-)
-
-host_test(
-    name = "switch_frame_end_holder_test",
-    srcs = [
-        "switch_frame_end_holder_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndHolder.h",
-    ],
-    data = ["//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp"],
-)
-
-host_test(
-    name = "switch_slow_present_test",
-    srcs = [
-        "switch_slow_present_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchSlowPresent.h",
-    ],
-)
-
-host_test(
-    name = "switch_sbim_test",
-    srcs = [
-        "switch_sbim_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchSBIM.h",
-    ],
-    linkopts = ["-framework CoreFoundation"],
-)
-
-host_test(
-    name = "switch_swap_zero_layer_test",
-    srcs = [
-        "switch_swap_zero_layer_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchSwapZeroLayer.h",
-    ],
-)
-
-host_test(
-    name = "switch_frame_stall_test",
-    srcs = [
-        "switch_frame_stall_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchFrameStall.h",
-    ],
-)
-
-host_test(
-    name = "switch_frame_info_test",
-    srcs = [
-        "switch_frame_info_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchFrameInfo.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameTickets.h",
-        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_FRAME=1",
-        "SWITCH_IPSW_BUILD=\\\"21H461\\\"",
-        "SWITCH_IPSW_DEVICE_J120AP=1",
-    ],
-)
-
-host_test(
-    name = "switch_frame_info_24B119_test",
-    srcs = [
-        "switch_frame_info_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchFrameInfo.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameTickets.h",
-        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_FRAME=1",
-        "SWITCH_IPSW_BUILD=\\\"24B119\\\"",
-        "SWITCH_IPSW_DEVICE_J181AP=1",
-    ],
-)
-
-host_test(
-    name = "switch_frame_tickets_test",
-    srcs = [
-        "switch_frame_tickets_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchFrameTickets.h",
-        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
-    ],
-    defines = [
-        "DEVELOPMENT=1",
-        "SWITCH_STATS_FRAME=1",
-    ],
-)
-
-host_test(
-    name = "switch_frame_tickets_release_test",
-    srcs = [
-        "switch_frame_tickets_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchFrameTickets.h",
-        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
-    ],
-    copts = [
-        "-UDEVELOPMENT",
-        "-DDEVELOPMENT=0",
-        "-UDEBUG",
-        "-DDEBUG=0",
-        "-DSWITCH_STATS_FRAME=0",
-    ],
-)
-
-host_test(
-    name = "display_probe_test",
-    srcs = [
-        "display_probe_test.cpp",
-        "//drivers/NativeMobileDisplay:DisplaySmmuProbe.h",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-    ],
-    copts = ["-Wno-unused-parameter"],
-)
-
-host_test(
-    name = "request_state_test",
-    srcs = [
-        "request_state_test.cpp",
-        "//drivers/NativeMobileDisplay:NativeLegacyRequest.h",
-    ],
-)
-
-# SwitchWindowAperture.h (display.completion_flip winbuf_alias): window A's direct apertures written and read back both
-# ways against a model of DC A that aliases them and one that does not, every word and the access state put back.
-host_test(
-    name = "switch_window_aperture_test",
-    srcs = [
-        "switch_window_aperture_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchWindowAperture.h",
-    ],
-)
-
-# TegraMipiCal.h (TegraDisplayPower.cpp's SC7 resume): one calibration waited for by its status bits against a model of
-# MIPI_CAL, bounded at 10 ms, never started twice.
-host_test(
-    name = "tegra_mipi_cal_test",
-    srcs = [
-        "tegra_mipi_cal_test.cpp",
-        "//drivers/NativeMobileDisplay:TegraMipiCal.h",
-    ],
-)
-
-host_test(
-    name = "tegra_display_color_test",
-    srcs = [
-        "tegra_display_color_test.cpp",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorMath.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorTables.h",
-    ],
-)
-
-host_test(
-    name = "tegra_display_color_sequence_test",
-    srcs = [
-        "tegra_display_color_sequence_test.cpp",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorMath.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorSequence.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorTables.h",
-    ],
-)
-
-# TegraDisplayColorPublish.h: the setters, the filter and the action on their own threads against DC A's CMU: no
-# snapshot reused under the filter, no enable under a whole-table write, no LUT word under the scan, every hold released.
-host_test(
-    name = "tegra_display_color_publish_test",
-    srcs = [
-        "tegra_display_color_publish_test.cpp",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorMath.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorPublish.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorSequence.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorTables.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayPalette.h",
-    ],
-)
-
-# The same under ThreadSanitizer.
-host_test(
-    name = "tegra_display_color_publish_tsan_test",
-    srcs = [
-        "tegra_display_color_publish_test.cpp",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorMath.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorPublish.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorSequence.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorTables.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayPalette.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "native_legacy_display_source_test",
-    srcs = ["native_legacy_display_source_test.cpp"],
-    data = [
-        "//drivers/SwitchBrightness:TegraPanel.cpp",
-        "//drivers/NativeMobileDisplay:SwitchScanoutHalt.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayPower.cpp",
-        "//kits/qemu:LegacyDisplayProbe.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutRetirement.h",
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-        "//diagnostics/switch:SwitchDiag.c",
-        "//diagnostics/switch:SwitchPanicSave.c",
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayResume.h",
-        "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
-        "//drivers/NativeMobileDisplay:SwitchRetireDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutSetup.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeSelection.h",
-        "//kits/SwitchABI:kinds/21H461/IOMobileFramebufferLegacy.json",
-        "//kits/SwitchABI:kinds/24B119/IOMobileFramebufferLegacy.json",
-    ],
-)
-
-host_test(
-    name = "display_planes_test",
-    srcs = [
-        "display_planes_test.cpp",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = [
-        "-O1",
-        "-Wno-unused-parameter",
-    ],
-)
-
-host_test(
-    name = "turned_conversion_vic_test",
-    srcs = [
-        "turned_conversion_vic_test.cpp",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC/test:TegraVICProbe.h",
-        "//drivers/TegraVIC/test:vic_model.h",
-        "//drivers/TegraVIC/test:vic_model_color.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "display_plane_fence_test",
-    srcs = [
-        "display_plane_fence_test.cpp",
-        "//drivers/NativeMobileDisplay:NativePlaneFence.h",
-    ],
-)
-
-host_test(
-    name = "tegra_display_palette_test",
-    srcs = [
-        "tegra_display_palette_test.cpp",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorMath.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorTables.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayPalette.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_window_caps_test",
-    srcs = [
-        "switch_window_caps_test.cpp",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = ["-O1"],
-)
-
-host_test(
-    name = "display_planes_block_test",
-    srcs = [
-        "display_planes_block_test.cpp",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = ["-O1"],
-)
-
-host_test(
-    name = "display_blend_test",
-    srcs = [
-        "display_blend_test.cpp",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativePlanesDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-    ],
-)
-
-host_test(
-    name = "display_planes_source_test",
-    srcs = ["display_planes_source_test.cpp"],
-    data = [
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndDisplay.h",
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
-        "//drivers/NativeMobileDisplay:NativePlaneFenceDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneFenceAdmission.h",
-        "//drivers/NativeMobileDisplay:SwitchCopiedPlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlaneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTotals.h",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-        "//kits/SwitchABI:interface/IOSurface.json",
-    ],
-    defines = [
-        'XNU_KERN_EXEC=\\"$(rootpath //kernel/xnu-10063.141.1/bsd:kern/kern_exec.c)\\"',
-        'XNU27_KERN_EXEC=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:kern/kern_exec.c)\\"',
-    ],
-)
-
-host_test(
-    name = "display_window_probe_test",
-    srcs = [
-        "display_window_probe_test.cpp",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowFormatProbes.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbe.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeExtras.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeABI.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeRun.h",
-        "//drivers/NativeMobileDisplay:NativeColumnScan.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = ["-O1"],
-)
-
-host_test(
-    name = "display_window_format_probe_test",
-    srcs = [
-        "display_window_format_probe_test.cpp",
-        "//drivers/NativeMobileDisplay:DisplayWindowFormatProbes.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbe.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeABI.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeExtras.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeRun.h",
-        "//drivers/NativeMobileDisplay:NativeColumnScan.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = ["-O1"],
-    data = ["//drivers/NativeMobileDisplay:DisplayWindowProbeDisplay.h"],
-)
-
-host_test(
-    name = "switch_landscape_test",
-    srcs = [
-        "switch_landscape_test.cpp",
-        "//drivers/TegraVIC/test:TegraVICProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/NativeMobileDisplay:NativeColumnScan.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscape.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlane.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-    copts = ["-O1"],
-)
-
-host_test(
-    name = "display_column_scan_test",
-    srcs = [
-        "display_column_scan_test.cpp",
-        "//drivers/NativeMobileDisplay:NativeColumnScan.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = ["-O1"],
-)
-
-host_test(
-    name = "switch_scanout_start_test",
-    srcs = [
-        "switch_scanout_start_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-    ],
-)
-
-host_test(
-    name = "switch_completion_flip_test",
-    srcs = [
-        "switch_completion_flip_harness.h",
-        "switch_completion_flip_test.cpp",
-        "switch_completion_flip_walk.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipFilter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutAddress.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-        "display_filter_context.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeDisplay.h",
-        "//drivers/NativeMobileDisplay:NativeColumnScanDisplay.h",
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPaletteDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchVICScanoutDisplay.h",
-    ],
-)
-
-host_test(
-    name = "switch_page_return_test",
-    srcs = [
-        "switch_completion_flip_harness.h",
-        "switch_completion_flip_walk.h",
-        "switch_page_return_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchScanReturn.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipFilter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutAddress.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-        "display_filter_context.h",
-    ],
-)
-
-host_test(
-    name = "switch_scan_return_test",
-    srcs = [
-        "switch_scan_return_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchColourBlank.h",
-        "//drivers/NativeMobileDisplay:SwitchScanReturn.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchScanReturnDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDirectVisibleDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchReadbackShownDisplay.h",
-        "//drivers/TegraGM20B:TegraGM20BReadback.cpp",
-        "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
-    ],
-)
-
-host_test(
-    name = "switch_completion_flip_filter_test",
-    srcs = [
-        "switch_completion_flip_filter_test.cpp",
-        "switch_completion_flip_harness.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipFilter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutAddress.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-        "display_filter_context.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipFilter.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchVICScanoutDisplay.h",
-    ],
-)
-
-# SwitchCompletionFlip.h's word with a filter, the completion and the gate on their own threads: one write per arm,
-# none after a withdraw, none by a stale claimer.
-host_test(
-    name = "switch_completion_flip_claim_test",
-    srcs = [
-        "switch_completion_flip_claim_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-    ],
-)
-
-# The same under ThreadSanitizer.
-host_test(
-    name = "switch_completion_flip_claim_tsan_test",
-    srcs = [
-        "switch_completion_flip_claim_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
-    name = "switch_completion_flip_proof_test",
-    srcs = [
-        "switch_completion_flip_harness.h",
-        "switch_completion_flip_proof_test.cpp",
-        "switch_completion_flip_walk.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipFilter.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutAddress.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-        "display_filter_context.h",
-    ],
-)
-
-host_test(
-    name = "switch_native_plane_test",
-    srcs = [
-        "switch_native_plane_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlane.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
 
 host_shims(
     name = "native_scanout_kernel",
@@ -727,806 +30,12 @@ host_shims(
     stubs = "switch_native_scanout_stubs.h",
 )
 
-host_test(
-    name = "switch_native_scanout_mapping_test",
-    srcs = [
-        "switch_native_scanout_mapping_test.cpp",
-        "switch_native_scanout_harness.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlaneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlot.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlane.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraSMMU:TegraSMMUSpace.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-# Window B's slots placed in its IOVA space (SwitchPlaneSlots.h): a decoder's pool mapped once, room made from idle
-# mappings only, freed allocations' slots dropped at the next latch.
-host_test(
-    name = "switch_plane_space_test",
-    srcs = [
-        "switch_plane_space_test.cpp",
-        "switch_native_scanout_harness.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlaneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlot.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlane.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraSMMU:TegraSMMUSpace.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-# The same under ThreadSanitizer: the retirement thread queues forgotten allocations while the gate drains them.
-host_test(
-    name = "switch_plane_space_tsan_test",
-    srcs = [
-        "switch_plane_space_test.cpp",
-        "switch_native_scanout_harness.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlaneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlot.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlane.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraSMMU:TegraSMMUSpace.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "switch_direct_slots_test",
-    srcs = [
-        "switch_direct_slots_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICPresent.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "switch_display_admission_test",
-    srcs = [
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "switch_display_admission_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-    ],
-)
-
-host_test(
-    name = "switch_source_wait_test",
-    srcs = [
-        "switch_source_wait_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchUnshownSource.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/NativeMobileDisplay:SwitchSourceWaitDisplay.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-# SwitchSourceReadyDisplay.h: a surface a writer holds at its offer is waited for on a GPU ready watch, not a thread.
-host_test(
-    name = "switch_source_ready_test",
-    srcs = [
-        "switch_source_ready_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchSourceReadyDisplay.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "switch_composition_test",
-    srcs = [
-        "switch_composition_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_composition_registers_test",
-    srcs = [
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "switch_composition_registers_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchCompositionRegisters.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_display_retirement_test",
-    srcs = [
-        "switch_display_retirement_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayRetirement.h",
-        "//drivers/NativeMobileDisplay:SwitchRetireDisplay.h",
-    ],
-)
-
-host_test(
-    name = "switch_plane_conversion_test",
-    srcs = [
-        "switch_plane_conversion_harness.h",
-        "switch_plane_conversion_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchUnshownSource.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneConversionDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutBuffer.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICScanoutConvert.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "switch_plane_conversion_size_test",
-    srcs = [
-        "switch_plane_conversion_harness.h",
-        "switch_plane_conversion_size_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchUnshownSource.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneConversionDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutBuffer.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICScanoutConvert.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "switch_plane_fence_admission_test",
-    srcs = [
-        "switch_plane_fence_admission_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchPlaneFenceAdmission.h",
-        "//drivers/NativeMobileDisplay:SwitchCopiedPlanes.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-)
-
-host_test(
-    name = "switch_overlay_registers_test",
-    srcs = [
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeState.h",
-        "switch_overlay_registers_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchPlanesResume.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneAdmissionDrop.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/NativeMobileDisplay:SwitchCompositionRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_landscape_display_test",
-    srcs = [
-        "switch_landscape_display_test.cpp",
-        "//drivers/NativeMobileDisplay:NativeColumnScan.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/NativeMobileDisplay:SwitchCompositionRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscape.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeState.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "//drivers/NativeMobileDisplay:SwitchNativePlane.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneAdmissionDrop.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-)
-
-host_test(
-    name = "switch_dc_host1x_class_probe_test",
-    srcs = [
-        "switch_dc_host1x_class_probe_test.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDcHost1xClassProbe.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-    ],
-)
-
-host_test(
-    name = "switch_host1x_flip_run_test",
-    srcs = [
-        "switch_host1x_flip_run_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchHost1xFlipRun.h",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-    ],
-)
-
-host_test(
-    name = "switch_host1x_flip_display_test",
-    srcs = ["switch_host1x_flip_display_test.cpp"],
-    data = [
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeDisplay.h",
-        "//drivers/NativeMobileDisplay:NativeColumnScanDisplay.h",
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDcHost1xClassProbe.h",
-        "//drivers/NativeMobileDisplay:SwitchHost1xFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-    ],
-)
-
-host_test(
-    name = "switch_media_completion_flip_test",
-    srcs = [
-        "display_filter_context.h",
-        "switch_media_completion_flip_harness.h",
-        "switch_media_completion_flip_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeState.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompositionRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayRetirement.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-        "//drivers/NativeMobileDisplay:SwitchHostMediaFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneAdmissionDrop.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-        "//drivers/NativeMobileDisplay:SwitchPlanesResume.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:NativePlaneFenceDisplay.h",
-        "//drivers/NativeMobileDisplay:NativePlanesDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaPlaneFence.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-    ],
-)
-
-host_test(
-    name = "switch_gpu_plane_stream_flip_test",
-    srcs = [
-        "display_filter_context.h",
-        "switch_media_completion_flip_harness.h",
-        "switch_gpu_plane_stream_flip_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeState.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompositionRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayRetirement.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-        "//drivers/NativeMobileDisplay:SwitchHostMediaFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneAdmissionDrop.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-        "//drivers/NativeMobileDisplay:SwitchPlanesResume.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:DisplayWindowProbeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:NativePlaneFenceDisplay.h",
-        "//drivers/NativeMobileDisplay:NativePlanesDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaPlaneFence.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-    ],
-)
-
-host_test(
-    name = "switch_media_completion_flip_filter_test",
-    srcs = [
-        "display_filter_context.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeState.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "switch_media_completion_flip_harness.h",
-        "switch_media_completion_flip_filter_test.cpp",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompositionRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayRetirement.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/NativeMobileDisplay:SwitchMediaCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-        "//drivers/NativeMobileDisplay:SwitchHostMediaFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneAdmissionDrop.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-        "//drivers/NativeMobileDisplay:SwitchPlanesResume.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraHost1x:SwitchHost1xDisplay.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-)
-
-host_test(
-    name = "switch_plane_composite_test",
-    srcs = [
-        "switch_plane_composite_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeState.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneComposite.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneCompositeDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutBuffer.h",
-        "//drivers/NativeMobileDisplay:SwitchPlanesResume.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneAdmissionDrop.h",
-        "//drivers/NativeMobileDisplay:SwitchOverlayRecovery.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayBandwidthDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/NativeMobileDisplay:SwitchCompositionRegisters.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICScanoutCompose.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICCompose.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-    ],
-    defines = ["DEVELOPMENT=1"],
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "switch_plane_selection_test",
-    srcs = [
-        "//drivers/NativeMobileDisplay:SwitchLandscapeWindows.h",
-        "switch_plane_selection_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSelection.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_copied_planes_test",
-    srcs = [
-        "switch_copied_planes_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCopiedPlanes.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayComposition.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_scanout_retirement_test",
-    srcs = [
-        "switch_scanout_retirement_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchScanoutRetirement.h",
-        "//drivers/NativeMobileDisplay:NativePlanes.h",
-        "//drivers/NativeMobileDisplay:NativePlanesTurn.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowCaps.h",
-        "//drivers/NativeMobileDisplay:SwitchWindowFormatImage.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-    ],
-)
-
-host_test(
-    name = "switch_underflow_accounting_test",
-    srcs = [
-        "switch_underflow_accounting_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchUnderflowAccounting.h",
-        "//drivers/NativeMobileDisplay:SwitchUnderflowDisplay.h",
-    ],
-)
-
-host_test(
-    name = "switch_display_memory_envelope_test",
-    srcs = [
-        "switch_display_memory_envelope_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryEnvelope.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryTiming.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-    ],
-)
-
-host_test(
-    name = "switch_display_resume_test",
-    srcs = [
-        "switch_display_resume_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayResume.h",
-        "//drivers/NativeMobileDisplay:SwitchDisplayMemoryTiming.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-    ],
-)
-
-# SwitchGpuPlaneStream.h: GPU-rendered window B/C sets flip by display stream over the GPU-to-host1x bridge.
-host_test(
-    name = "switch_gpu_plane_stream_test",
-    srcs = [
-        "switch_gpu_plane_stream_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchGpuPlaneStream.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-)
-
-# SwitchMediaPlaneFence.h: video planes armed on VIC's and NVDEC's syncpoints, the GPU's left on the bridge.
-host_test(
-    name = "switch_media_plane_fence_test",
-    srcs = [
-        "switch_media_plane_fence_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchMediaPlaneFence.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:NativePlaneFenceDisplay.h",
-    ],
-)
-
-# SwitchVICScanoutDisplay.h: a frame the GPU's copy engine declines is placed by VIC in window A's blocks and flips
-# from VIC's syncpoint; the CPU copies only while VIC is not up.
-host_test(
-    name = "switch_vic_scanout_test",
-    srcs = [
-        "switch_vic_scanout_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchUnshownSource.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/NativeMobileDisplay:SwitchVICScanoutDisplay.h",
-        "//drivers/TegraVIC:SwitchVICScanoutConvert.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-    data = ["//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp"],
-    deps = [":native_scanout_kernel"],
-)
-
-# SwitchPlaneSurfaceUseDisplay.h: window B holds an IOSurface use count on what it scans, from the latch until the
-# lease goes; three pool buffers going round leave only the one shown in use.
 host_shims(
     name = "surface_use_kernel",
     headers = ["OriginalIOSurface.h"],
     stubs = "switch_surface_use_stubs.h",
 )
 
-host_test(
-    name = "switch_plane_surface_use_test",
-    srcs = [
-        "switch_plane_surface_use_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSurfaceUseDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchSurfaceUse.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchNativePlaneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchPlaneSlots.h",
-    ],
-    deps = [":surface_use_kernel"],
-)
-
-# IOMFBDisplayRefresh: the hardware start has the family publish it, flag first, under the gate; both kinds bind it.
-host_test(
-    name = "switch_refresh_properties_test",
-    srcs = ["switch_refresh_properties_test.cpp"],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//kits/SwitchABI:interface/IOMobileFramebufferLegacy.json",
-        "//kits/SwitchABI:kinds/21H461/IOMobileFramebufferLegacy.json",
-        "//kits/SwitchABI:kinds/24B119/IOMobileFramebufferLegacy.json",
-    ],
-)
-
-# SwitchTimedPresent.h: a swap flips at the frame end before its requested presentation; the next vblank's as before.
-host_test(
-    name = "switch_timed_present_test",
-    srcs = [
-        "switch_timed_present_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchTimedPresent.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchRetireDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchTimedPresentDisplay.h",
-    ],
-)
-
-# SwitchConsoleReleaseDisplay.h: the compositor's current frame goes to the screen when the migration's console hold drops.
-host_test(
-    name = "switch_console_release_test",
-    srcs = [
-        "switch_console_release_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchConsoleReleaseDisplay.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchConsoleRelease.h",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-    ],
-)
-
-# SwitchDirectVisibleDisplay.h: a direct frame already in DRAM flips from the kick, with no present job.
-host_test(
-    name = "switch_direct_visible_test",
-    srcs = [
-        "switch_direct_visible_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDirectVisibleDisplay.h",
-        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-    ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDirectSlots.h",
-    ],
-    deps = [":native_scanout_kernel"],
-)
-
-host_test(
-    name = "switch_scanout_attach_test",
-    srcs = [
-        "switch_scanout_attach_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchScanoutAttach.h",
-    ],
-)
-
-# One display period, counted by lock, atomic read-modify-write, hand-off and work-loop pass: the DC A filter and the
-# frame-end action, the kick, a direct flip or a fence-only completion; TegraDisplayColor.cpp as the kernel builds it.
 host_shims(
     name = "colour_kernel",
     headers = [
@@ -1541,85 +50,762 @@ host_library(
     name = "display_colour_unit",
     srcs = [
         "display_filter_context.h",
-        "//drivers/NativeMobileDisplay:EDRDisplayFactor.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColor.cpp",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorMath.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorPublish.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorSequence.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayColorTables.h",
-        "//drivers/NativeMobileDisplay:TegraDisplayPalette.h",
         "//kits/SwitchMMIO:SwitchMMIO.h",
         "//kits/SwitchMMIO:SwitchMMIOWords.h",
-    ],
+    ] + COLOR_HDRS + display_hdrs([
+        "EDRDisplayFactor.h",
+        "TegraDisplayColor.cpp",
+        "TegraDisplayColorPublish.h",
+        "TegraDisplayColorSequence.h",
+        "TegraDisplayPalette.h",
+    ]),
     hdrs = ["//drivers/NativeMobileDisplay:TegraDisplayColor.h"],
     defines = ["SWITCH_MMIO_HOST_MODEL"],
     deps = [":colour_kernel"],
 )
 
-host_test(
-    name = "switch_display_period_test",
-    srcs = [
-        "display_filter_context.h",
-        "switch_completion_flip_harness.h",
-        "switch_display_period_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipFilter.h",
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFrameEndDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutAddress.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchSuspendRetire.h",
+display_header_tests({
+    "display_plane_fence_test": ["NativePlaneFence.h"],
+    "request_state_test": ["NativeLegacyRequest.h"],
+    "switch_display_retirement_test": [
+        "SwitchDisplayRetirement.h",
+        "SwitchRetireDisplay.h",
+    ],
+    "switch_frame_miss_test": ["SwitchFrameMiss.h"],
+    "switch_frame_stall_test": ["SwitchFrameStall.h"],
+    "switch_interaction_test": [
+        "SwitchInteraction.h",
+        "SwitchSlowPresent.h",
+    ],
+    "switch_power_client_test": ["SwitchPowerClient.h"],
+    "switch_recorder_pacing_test": ["SwitchRecorderPacing.h"],
+    "switch_scanout_attach_test": ["SwitchScanoutAttach.h"],
+    "switch_slow_present_test": ["SwitchSlowPresent.h"],
+    "switch_swap_zero_layer_test": ["SwitchSwapZeroLayer.h"],
+    "switch_underflow_accounting_test": [
+        "SwitchUnderflowAccounting.h",
+        "SwitchUnderflowDisplay.h",
+    ],
+    "switch_window_aperture_test": ["SwitchWindowAperture.h"],
+    "tegra_mipi_cal_test": ["TegraMipiCal.h"],
+})
+
+display_test(
+    name = "switch_frame_end_holder_test",
+    hdrs = ["SwitchFrameEndHolder.h"],
+    local_data = ["NativeLegacyDisplay.cpp"],
+)
+
+display_test(
+    name = "switch_frame_timeline_recorder_test",
+    data = ["//drivers/SwitchTouch:SwitchTouch.cpp"],
+    defines = [
+        "DEVELOPMENT=1",
+        "SWITCH_RECORDER=1",
+    ],
+    extra_srcs = ["//drivers/TegraDisplayFlip:SwitchFrameTimeline.h"],
+    local_data = ["NativeLegacyDisplay.cpp"],
+)
+
+display_test(
+    name = "switch_sbim_test",
+    hdrs = ["SwitchSBIM.h"],
+    linkopts = ["-framework CoreFoundation"],
+)
+
+display_test(
+    name = "switch_kind_check_test",
+    data = ["//drivers/NativeMobileDisplay:all_files"],
+)
+
+display_test(
+    name = "switch_relbuf_info_test",
+    hdrs = ["SwitchRelbufInfo.h"],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchCompletionFlipDisplay.h",
+        "SwitchRetireDisplay.h",
+    ],
+)
+
+display_test(
+    name = "switch_async_present_test",
+    hdrs = [
+        "SwitchAsyncPresent.h",
+        "SwitchDirectSlotOwner.h",
+    ],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchAsyncPresentDisplay.h",
+        "SwitchLandscapeRunDisplay.h",
+    ],
+    tsan = True,
+)
+
+[display_test(
+    name = name,
+    src = "switch_frame_info_test.cpp",
+    hdrs = [
+        "SwitchFrameInfo.h",
+        "SwitchFrameTickets.h",
+    ],
+    defines = [
+        "DEVELOPMENT=1",
+        "SWITCH_STATS_FRAME=1",
+        'SWITCH_IPSW_BUILD=\\"%s\\"' % build,
+        device_flag,
+    ],
+    extra_srcs = ["//drivers/TegraDisplayFlip:SwitchFrameTimeline.h"],
+) for name, build, device_flag in [
+    ("switch_frame_info_test", "21H461", "SWITCH_IPSW_DEVICE_J120AP=1"),
+    ("switch_frame_info_24B119_test", "24B119", "SWITCH_IPSW_DEVICE_J181AP=1"),
+]]
+
+display_test(
+    name = "switch_frame_tickets_test",
+    hdrs = ["SwitchFrameTickets.h"],
+    defines = [
+        "DEVELOPMENT=1",
+        "SWITCH_STATS_FRAME=1",
+    ],
+    extra_srcs = ["//drivers/TegraDisplayFlip:SwitchFrameTimeline.h"],
+)
+
+display_test(
+    name = "switch_frame_tickets_release_test",
+    src = "switch_frame_tickets_test.cpp",
+    hdrs = ["SwitchFrameTickets.h"],
+    copts = [
+        "-UDEVELOPMENT",
+        "-DDEVELOPMENT=0",
+        "-UDEBUG",
+        "-DDEBUG=0",
+        "-DSWITCH_STATS_FRAME=0",
+    ],
+    extra_srcs = ["//drivers/TegraDisplayFlip:SwitchFrameTimeline.h"],
+)
+
+display_test(
+    name = "display_probe_test",
+    hdrs = ["DisplaySmmuProbe.h"],
+    copts = ["-Wno-unused-parameter"],
+    extra_srcs = ["//drivers/TegraSMMU:TegraSMMUDomain.h"],
+)
+
+display_test(
+    name = "tegra_display_color_test",
+    srcs = COLOR_HDRS,
+)
+
+display_test(
+    name = "tegra_display_color_sequence_test",
+    srcs = COLOR_HDRS,
+    hdrs = ["TegraDisplayColorSequence.h"],
+)
+
+display_test(
+    name = "tegra_display_color_publish_test",
+    srcs = COLOR_HDRS,
+    hdrs = [
+        "TegraDisplayColorPublish.h",
+        "TegraDisplayColorSequence.h",
+        "TegraDisplayPalette.h",
+    ],
+    tsan = True,
+)
+
+display_test(
+    name = "native_legacy_display_source_test",
+    data = [
+        "//diagnostics/switch:SwitchDiag.c",
+        "//diagnostics/switch:SwitchPanicSave.c",
+        "//drivers/SwitchBrightness:TegraPanel.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
+        "//kits/SwitchABI:kinds/21H461/IOMobileFramebufferLegacy.json",
+        "//kits/SwitchABI:kinds/24B119/IOMobileFramebufferLegacy.json",
+        "//kits/qemu:LegacyDisplayProbe.cpp",
+    ],
+    local_data = [
+        "NativeGOPPresenter.cpp",
+        "NativeLegacyDisplay.cpp",
+        "SwitchAsyncPresentDisplay.h",
+        "SwitchCompletionFlipDisplay.h",
+        "SwitchDcHost1xClassProbe.h",
+        "SwitchDirectSlots.h",
+        "SwitchDisplayResume.h",
+        "SwitchFlipDeadlineDisplay.h",
+        "SwitchFrameEndDisplay.h",
+        "SwitchGpuDoneDisplay.h",
+        "SwitchHeldHeadDisplay.h",
+        "SwitchLandscapeSelection.h",
+        "SwitchOverlayRegisters.h",
+        "SwitchPlaneSelection.h",
+        "SwitchPlaneSlots.h",
+        "SwitchPlanesResume.h",
+        "SwitchRetireDisplay.h",
+        "SwitchScanoutHalt.h",
+        "SwitchScanoutRetirement.h",
+        "SwitchScanoutSetup.h",
+        "SwitchScanoutStart.h",
+        "TegraDisplayColor.cpp",
+        "TegraDisplayPower.cpp",
+        "TegraDisplayPower.h",
+    ],
+)
+
+display_test(
+    name = "display_planes_test",
+    srcs = PLANES_HDRS,
+    copts = [
+        "-O1",
+        "-Wno-unused-parameter",
+    ],
+)
+
+display_test(
+    name = "turned_conversion_vic_test",
+    srcs = PLANES_HDRS,
+    extra_srcs = [
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraVIC:SwitchNativeSurface.h",
+        "//drivers/TegraVIC:SwitchNativeVICImage.h",
+        "//drivers/TegraVIC:SwitchVICPicture.h",
+        "//drivers/TegraVIC:TegraVICColor.h",
+        "//drivers/TegraVIC:TegraVICConfig.h",
+        "//drivers/TegraVIC:TegraVICFormats.h",
+        "//drivers/TegraVIC:TegraVICRequest.h",
+        "//drivers/TegraVIC:TegraVICSurface.h",
+        "//drivers/TegraVIC/test:TegraVICProbe.h",
+        "//drivers/TegraVIC/test:vic_model.h",
+        "//drivers/TegraVIC/test:vic_model_color.h",
+    ],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "tegra_display_palette_test",
+    srcs = PLANES_HDRS + COLOR_HDRS,
+    hdrs = ["TegraDisplayPalette.h"],
+)
+
+[display_test(
+    name = name,
+    srcs = PLANES_HDRS,
+    copts = ["-O1"],
+) for name in [
+    "switch_window_caps_test",
+    "display_planes_block_test",
+]]
+
+display_test(
+    name = "display_blend_test",
+    srcs = PLANES_HDRS,
+    local_data = [
+        "NativePlanesDisplay.h",
+        "SwitchOverlayRegisters.h",
+        "SwitchPlaneSelection.h",
+    ],
+)
+
+display_test(
+    name = "display_planes_source_test",
+    data = [
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+        "//kits/SwitchABI:interface/IOSurface.json",
+    ],
+    defines = [
+        'XNU_KERN_EXEC=\\"$(rootpath //kernel/xnu-10063.141.1/bsd:kern/kern_exec.c)\\"',
+        'XNU27_KERN_EXEC=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:kern/kern_exec.c)\\"',
+    ],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "NativePlaneFenceDisplay.h",
+        "NativePlanesDisplay.h",
+        "NativePlanesTotals.h",
+        "SwitchCopiedPlanes.h",
+        "SwitchDirectSlots.h",
+        "SwitchFlipDeadlineDisplay.h",
+        "SwitchFrameEndDisplay.h",
+        "SwitchNativePlaneDisplay.h",
+        "SwitchOverlayRegisters.h",
+        "SwitchPlaneFenceAdmission.h",
+        "SwitchPlaneSelection.h",
+        "SwitchPlaneSlots.h",
+        "SwitchScanoutStart.h",
+    ],
+)
+
+display_test(
+    name = "display_window_probe_test",
+    srcs = WINDOW_PROBE_HDRS,
+    copts = ["-O1"],
+    extra_srcs = ["//drivers/SwitchPower:SwitchDisplayMemory.h"],
+)
+
+display_test(
+    name = "display_window_format_probe_test",
+    srcs = WINDOW_PROBE_HDRS,
+    copts = ["-O1"],
+    local_data = ["DisplayWindowProbeDisplay.h"],
+)
+
+display_test(
+    name = "switch_landscape_test",
+    srcs = PLANES_HDRS,
+    hdrs = [
+        "NativeColumnScan.h",
+        "SwitchDisplayTraits.h",
+        "SwitchLandscape.h",
+        "SwitchNativePlane.h",
+    ],
+    copts = ["-O1"],
+    extra_srcs = [
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraVIC:TegraVICColor.h",
+        "//drivers/TegraVIC:TegraVICConfig.h",
+        "//drivers/TegraVIC:TegraVICFormats.h",
+        "//drivers/TegraVIC/test:TegraVICProbe.h",
+    ],
+)
+
+display_test(
+    name = "display_column_scan_test",
+    srcs = PLANES_HDRS,
+    hdrs = ["NativeColumnScan.h"],
+    copts = ["-O1"],
+)
+
+display_test(
+    name = "switch_scanout_start_test",
+    srcs = PLANES_HDRS,
+    hdrs = [
+        "SwitchDirectSlots.h",
+        "SwitchScanoutStart.h",
+    ],
+    extra_srcs = ["//drivers/TegraDisplayFlip:TegraScanoutRing.h"],
+)
+
+display_test(
+    name = "switch_completion_flip_test",
+    srcs = COMPLETION_FLIP_HDRS + ["switch_completion_flip_walk.h"],
+    local_data = [
+        "DisplayWindowProbeDisplay.h",
+        "NativeColumnScanDisplay.h",
+        "NativeLegacyDisplay.cpp",
+        "SwitchCompletionFlipDisplay.h",
+        "SwitchGpuDoneDisplay.h",
+        "SwitchLandscapeDisplay.h",
+        "SwitchOverlayRegisters.h",
+        "SwitchPaletteDisplay.h",
+        "SwitchScanoutStart.h",
+        "SwitchVICScanoutDisplay.h",
+    ],
+)
+
+display_test(
+    name = "switch_page_return_test",
+    srcs = COMPLETION_FLIP_HDRS + ["switch_completion_flip_walk.h"],
+    hdrs = ["SwitchScanReturn.h"],
+)
+
+display_test(
+    name = "switch_scan_return_test",
+    hdrs = [
+        "SwitchColourBlank.h",
+        "SwitchScanReturn.h",
+    ],
+    data = [
+        "//drivers/TegraGM20B:TegraGM20BReadback.cpp",
+        "//drivers/TegraGM20B:TegraGM20BUserClientPresent.cpp",
+    ],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchDirectVisibleDisplay.h",
+        "SwitchReadbackShownDisplay.h",
+        "SwitchScanReturnDisplay.h",
+    ],
+)
+
+display_test(
+    name = "switch_completion_flip_filter_test",
+    srcs = COMPLETION_FLIP_HDRS,
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchCompletionFlip.h",
+        "SwitchCompletionFlipDisplay.h",
+        "SwitchCompletionFlipFilter.h",
+        "SwitchGpuDoneDisplay.h",
+        "SwitchGpuPlaneStream.h",
+        "SwitchMediaCompletionFlipDisplay.h",
+        "SwitchVICScanoutDisplay.h",
+    ],
+)
+
+display_test(
+    name = "switch_completion_flip_claim_test",
+    srcs = PLANES_HDRS,
+    hdrs = ["SwitchCompletionFlip.h"],
+    tsan = True,
+)
+
+display_test(
+    name = "switch_completion_flip_proof_test",
+    srcs = COMPLETION_FLIP_HDRS + ["switch_completion_flip_walk.h"],
+)
+
+display_test(
+    name = "switch_native_plane_test",
+    srcs = PLANES_HDRS,
+    hdrs = [
+        "SwitchDisplayTraits.h",
+        "SwitchNativePlane.h",
+    ],
+    extra_srcs = ["//drivers/TegraGM20B:SwitchGpuBacking.h"],
+)
+
+display_test(
+    name = "switch_native_scanout_mapping_test",
+    srcs = NATIVE_SCANOUT_HARNESS_HDRS,
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_plane_space_test",
+    srcs = NATIVE_SCANOUT_HARNESS_HDRS,
+    tsan = True,
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_direct_slots_test",
+    srcs = PLANES_HDRS + VIC_SCANOUT_HDRS,
+    hdrs = [
+        "SwitchAsyncPresent.h",
+        "SwitchDirectSlotOwner.h",
+        "SwitchDirectSlots.h",
+        "SwitchDisplayCde.cpp",
+    ],
+    extra_srcs = [
         "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
         "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraHost1x:SwitchHost1xFence.h",
+        "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        "//drivers/TegraVIC:TegraVICPresent.h",
     ],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_display_admission_test",
+    srcs = BANDWIDTH_HDRS,
+)
+
+display_test(
+    name = "switch_source_wait_test",
+    srcs = VIC_SCANOUT_HDRS,
+    hdrs = [
+        "SwitchSourceWaitDisplay.h",
+        "SwitchUnshownSource.h",
+    ],
+    extra_srcs = ["//drivers/TegraDisplayFlip:TegraScanoutCopy.h"],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_source_ready_test",
+    srcs = VIC_SCANOUT_HDRS,
+    hdrs = ["SwitchSourceReadyDisplay.h"],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_composition_test",
+    srcs = COMPOSITION_HDRS,
+)
+
+display_test(
+    name = "switch_composition_registers_test",
+    srcs = COMPOSITION_HDRS,
+    hdrs = [
+        "SwitchCompositionRegisters.h",
+        "SwitchLandscapeWindows.h",
+    ],
+)
+
+[display_test(
+    name = name,
+    srcs = PLANE_CONVERSION_HDRS,
+    deps = [":native_scanout_kernel"],
+) for name in [
+    "switch_plane_conversion_test",
+    "switch_plane_conversion_size_test",
+]]
+
+display_test(
+    name = "switch_plane_fence_admission_test",
+    hdrs = [
+        "SwitchCopiedPlanes.h",
+        "SwitchPlaneFenceAdmission.h",
+    ],
+    extra_srcs = ["//drivers/TegraGM20B:SwitchGpuBacking.h"],
+)
+
+display_test(
+    name = "switch_overlay_registers_test",
+    srcs = OVERLAY_HDRS,
+    hdrs = [
+        "SwitchPlaneSelection.h",
+        "SwitchPlanesResume.h",
+    ],
+)
+
+display_test(
+    name = "switch_landscape_display_test",
+    srcs = OVERLAY_HDRS,
+    hdrs = [
+        "NativeColumnScan.h",
+        "SwitchDisplayTraits.h",
+        "SwitchLandscape.h",
+        "SwitchLandscapeDisplay.h",
+        "SwitchNativePlane.h",
+    ],
+    extra_srcs = ["//drivers/TegraGM20B:SwitchGpuBacking.h"],
+)
+
+display_test(
+    name = "switch_dc_host1x_class_probe_test",
+    extra_srcs = ["//drivers/TegraHost1x:TegraHost1x.h"],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchDcHost1xClassProbe.h",
+        "SwitchMediaCompletionFlipDisplay.h",
+    ],
+)
+
+display_test(
+    name = "switch_host1x_flip_run_test",
+    hdrs = ["SwitchHost1xFlipRun.h"],
+    extra_srcs = ["//drivers/TegraHost1x:TegraHost1x.h"],
+)
+
+display_test(
+    name = "switch_host1x_flip_display_test",
+    local_data = [
+        "DisplayWindowProbeDisplay.h",
+        "NativeColumnScanDisplay.h",
+        "NativeLegacyDisplay.cpp",
+        "SwitchCompletionFlipDisplay.h",
+        "SwitchDcHost1xClassProbe.h",
+        "SwitchGpuPlaneStream.h",
+        "SwitchHost1xFlipDisplay.h",
+        "SwitchLandscapeDisplay.h",
+        "SwitchMediaCompletionFlipDisplay.h",
+    ],
+)
+
+[display_test(
+    name = name,
+    srcs = MEDIA_COMPLETION_FLIP_HDRS,
+    data = MEDIA_COMPLETION_FLIP_DATA,
+) for name in [
+    "switch_media_completion_flip_test",
+    "switch_gpu_plane_stream_flip_test",
+]]
+
+display_test(
+    name = "switch_media_completion_flip_filter_test",
+    srcs = MEDIA_COMPLETION_FLIP_HDRS,
+)
+
+display_test(
+    name = "switch_plane_composite_test",
+    srcs = OVERLAY_HDRS + VIC_SCANOUT_HDRS,
+    hdrs = [
+        "SwitchPlaneComposite.h",
+        "SwitchPlaneCompositeDisplay.h",
+        "SwitchPlanesResume.h",
+        "SwitchScanoutBuffer.h",
+    ],
+    defines = ["DEVELOPMENT=1"],
+    extra_srcs = [
+        "//drivers/TegraVIC:SwitchNativeVICImage.h",
+        "//drivers/TegraVIC:SwitchVICScanoutCompose.h",
+        "//drivers/TegraVIC:TegraVICCompose.h",
+    ],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_plane_selection_test",
+    srcs = COMPOSITION_HDRS,
+    hdrs = [
+        "SwitchLandscapeWindows.h",
+        "SwitchPlaneSelection.h",
+    ],
+    extra_srcs = ["//drivers/TegraGM20B:SwitchGpuBacking.h"],
+)
+
+display_test(
+    name = "switch_copied_planes_test",
+    srcs = COMPOSITION_HDRS,
+    hdrs = ["SwitchCopiedPlanes.h"],
+)
+
+display_test(
+    name = "switch_scanout_retirement_test",
+    srcs = PLANES_HDRS,
+    hdrs = ["SwitchScanoutRetirement.h"],
+)
+
+display_test(
+    name = "switch_display_memory_envelope_test",
+    hdrs = [
+        "SwitchDisplayMemoryEnvelope.h",
+        "SwitchDisplayMemoryTiming.h",
+    ],
+    extra_srcs = ["//drivers/SwitchPower:SwitchDisplayMemory.h"],
+)
+
+display_test(
+    name = "switch_display_resume_test",
+    srcs = PLANES_HDRS,
+    hdrs = [
+        "SwitchDisplayMemoryTiming.h",
+        "SwitchDisplayResume.h",
+    ],
+    extra_srcs = [
+        "//drivers/SwitchPower:SwitchDisplayMemory.h",
+        "//drivers/TegraSMMU:TegraSMMU.h",
+    ],
+)
+
+display_test(
+    name = "switch_gpu_plane_stream_test",
+    hdrs = ["SwitchGpuPlaneStream.h"],
+    extra_srcs = ["//drivers/TegraGM20B:SwitchGpuBacking.h"],
+)
+
+display_test(
+    name = "switch_media_plane_fence_test",
+    hdrs = ["SwitchMediaPlaneFence.h"],
+    extra_srcs = ["//drivers/TegraGM20B:SwitchGpuBacking.h"],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "NativePlaneFenceDisplay.h",
+    ],
+)
+
+display_test(
+    name = "switch_vic_scanout_test",
+    srcs = VIC_SCANOUT_HDRS,
+    hdrs = [
+        "SwitchUnshownSource.h",
+        "SwitchVICScanoutDisplay.h",
+    ],
+    extra_srcs = [
+        "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
+        "//drivers/TegraVIC:SwitchVICScanoutConvert.h",
+    ],
+    local_data = ["NativeLegacyDisplay.cpp"],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_plane_surface_use_test",
+    hdrs = [
+        "SwitchPlaneSurfaceUseDisplay.h",
+        "SwitchSurfaceUse.h",
+    ],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchNativePlaneDisplay.h",
+        "SwitchPlaneSlots.h",
+    ],
+    deps = [":surface_use_kernel"],
+)
+
+display_test(
+    name = "switch_refresh_properties_test",
+    data = [
+        "//kits/SwitchABI:interface/IOMobileFramebufferLegacy.json",
+        "//kits/SwitchABI:kinds/21H461/IOMobileFramebufferLegacy.json",
+        "//kits/SwitchABI:kinds/24B119/IOMobileFramebufferLegacy.json",
+    ],
+    local_data = ["NativeLegacyDisplay.cpp"],
+)
+
+display_test(
+    name = "switch_timed_present_test",
+    hdrs = ["SwitchTimedPresent.h"],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchFrameEndDisplay.h",
+        "SwitchRetireDisplay.h",
+        "SwitchTimedPresentDisplay.h",
+    ],
+)
+
+display_test(
+    name = "switch_console_release_test",
+    hdrs = ["SwitchConsoleReleaseDisplay.h"],
+    data = [
+        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+    ],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchConsoleRelease.h",
+    ],
+)
+
+display_test(
+    name = "switch_direct_visible_test",
+    srcs = VIC_SCANOUT_HDRS,
+    hdrs = ["SwitchDirectVisibleDisplay.h"],
+    extra_srcs = ["//drivers/TegraDisplayFlip:TegraScanoutCopy.h"],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchDirectSlots.h",
+    ],
+    deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_display_period_test",
+    srcs = COMPLETION_FLIP_HDRS,
     defines = ["SWITCH_MMIO_HOST_MODEL"],
     deps = [":display_colour_unit"],
 )
 
-# SwitchVerdictRing.h: validateSwap's verdicts from any client thread to the display's gate, every one once and whole, in
-# each publisher's order; a full ring refuses the newest.
-host_test(
+display_test(
     name = "switch_verdict_ring_test",
-    srcs = [
-        "switch_verdict_ring_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchVerdictRing.h",
-    ],
+    hdrs = ["SwitchVerdictRing.h"],
+    tsan = True,
 )
 
-# The same under ThreadSanitizer.
-host_test(
-    name = "switch_verdict_ring_tsan_test",
-    srcs = [
-        "switch_verdict_ring_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchVerdictRing.h",
-    ],
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
-)
-
-host_test(
+display_test(
     name = "switch_display_promise_test",
-    srcs = [
+    srcs = PLANES_HDRS + VIC_SCANOUT_HDRS + [
+        "display_window_a_base.h",
         "switch_display_promise_harness.h",
         "switch_display_promise_kernel.h",
-        "switch_display_promise_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlip.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchCompletionFlipFilter.h",
-        "//drivers/NativeMobileDisplay:SwitchDirectVisibleDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchFlipDeadlineDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchGpuDoneDisplay.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutAddress.h",
-        "//drivers/NativeMobileDisplay:SwitchScanoutStart.h",
-        "//drivers/NativeMobileDisplay:SwitchUnshownSource.h",
+    ],
+    hdrs = [
+        "SwitchCompletionFlip.h",
+        "SwitchCompletionFlipDisplay.h",
+        "SwitchCompletionFlipFilter.h",
+        "SwitchDirectVisibleDisplay.h",
+        "SwitchFlipDeadlineDisplay.h",
+        "SwitchGpuDoneDisplay.h",
+        "SwitchScanoutAddress.h",
+        "SwitchScanoutStart.h",
+        "SwitchSwapStage.h",
+        "SwitchUnshownSource.h",
+    ],
+    extra_srcs = [
+        "//drivers/TegraDisplayFlip:SwitchFrameTimeline.h",
         "//drivers/TegraDisplayFlip:TegraScanoutCopy.h",
         "//drivers/TegraDisplayFlip:TegraScanoutRing.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
         "//drivers/TegraGM20B:SwitchGpuPresentWatch.h",
         "//drivers/TegraGM20B:SwitchGpuPromiseGiveUp.h",
         "//drivers/TegraGM20B:SwitchGpuWriterPromise.h",
@@ -1627,18 +813,30 @@ host_test(
         "//drivers/TegraGM20B:TegraGM20BFencePageABI.h",
         "//drivers/TegraGM20B:TegraGM20BJobABI.h",
         "//drivers/TegraHost1x:SwitchHost1xFence.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
     ],
-    data = [
-        "//drivers/NativeMobileDisplay:NativeLegacyDisplay.cpp",
-    ],
+    local_data = ["NativeLegacyDisplay.cpp"],
     deps = [":native_scanout_kernel"],
+)
+
+display_test(
+    name = "switch_display_bandwidth_async_test",
+    srcs = BANDWIDTH_HDRS,
+    defines = ["SWITCH_DISPLAY_ASYNC_EMC=1"],
+)
+
+display_test(
+    name = "switch_display_cde_test",
+    srcs = COMPOSITION_HDRS,
+    hdrs = [
+        "SwitchDisplayCde.cpp",
+        "SwitchDisplayCde.h",
+        "SwitchLandscapeWindows.h",
+    ],
+    extra_srcs = ["//drivers/SwitchPower:SwitchDisplayMemory.h"],
+    local_data = [
+        "NativeLegacyDisplay.cpp",
+        "SwitchDisplayResume.h",
+        "SwitchLandscapeDisplay.h",
+        "SwitchOverlayRegisters.h",
+    ],
 )

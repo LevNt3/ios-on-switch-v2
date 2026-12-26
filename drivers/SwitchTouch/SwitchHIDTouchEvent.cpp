@@ -39,6 +39,7 @@ constexpr size_t kOrientationTypeOffset = 0x58;
 enum : uint32_t {
     kEventTypeDigitizer = 11,
     kOptionIsAbsolute = 0x1,
+    kOptionIsDisplayIntegrated = 0x00080000,
     kTransducerFinger = 2,
     kIdentityFinger = 2,
     kOrientationQuality = 2,
@@ -84,7 +85,7 @@ OSObject *allocDigitizerEvent(uint64_t timestamp, uint32_t index, int32_t fx, in
 
     vcall<void, uint64_t>(event, kSlotSetTimeStamp, timestamp);
     *reinterpret_cast<uint32_t *>(base + kEventOptionsOffset) |= kOptionIsAbsolute;
-    *reinterpret_cast<uint32_t *>(data + kDataOptionsOffset) |= kOptionIsAbsolute;
+    *reinterpret_cast<uint32_t *>(data + kDataOptionsOffset) |= kOptionIsAbsolute | kOptionIsDisplayIntegrated;
     *reinterpret_cast<uint32_t *>(data + kOrientationTypeOffset) = kOrientationQuality;
 
     vcall<void, uint32_t, int32_t, IOOptionBits>(event, kSlotSetInteger, kFieldType, kTransducerFinger, 0);
@@ -103,7 +104,7 @@ OSObject *allocDigitizerEvent(uint64_t timestamp, uint32_t index, int32_t fx, in
     return event;
 }
 
-bool verifyEvent(OSObject *event, uint32_t index, int32_t fx, uint32_t mask, bool collection)
+bool verifyEvent(OSObject *event, uint32_t index, int32_t fx, int32_t fy, uint32_t mask, bool collection)
 {
     const uint32_t type = vcall<uint32_t>(event, kSlotGetType);
     const int32_t gotIndex = vcall<int32_t, uint32_t, IOOptionBits>(event, kSlotGetInteger, kFieldIndex, 0);
@@ -111,9 +112,10 @@ bool verifyEvent(OSObject *event, uint32_t index, int32_t fx, uint32_t mask, boo
     const int32_t gotMask = vcall<int32_t, uint32_t, IOOptionBits>(event, kSlotGetInteger, kFieldEventMask, 0);
     const int32_t gotCol = vcall<int32_t, uint32_t, IOOptionBits>(event, kSlotGetInteger, kFieldCollection, 0);
     const int32_t gotX = vcall<int32_t, uint32_t, IOOptionBits>(event, kSlotGetFixed, kFieldX, 0);
+    const int32_t gotY = vcall<int32_t, uint32_t, IOOptionBits>(event, kSlotGetFixed, kFieldY, 0);
     const int32_t gotRadius = vcall<int32_t, uint32_t, IOOptionBits>(event, kSlotGetFixed, kFieldMajorRadius, 0);
     return type == kEventTypeDigitizer && gotIndex == static_cast<int32_t>(index) && gotIdentity == kIdentityFinger &&
-           gotMask == static_cast<int32_t>(mask) && gotCol == (collection ? 1 : 0) && gotX == fx &&
+           gotMask == static_cast<int32_t>(mask) && gotCol == (collection ? 1 : 0) && gotX == fx && gotY == fy &&
            gotRadius == kFingerRadiusFixed;
 }
 }  // namespace
@@ -140,7 +142,7 @@ OSObject *switch_hid_touch_build_event(const SwitchTouchReport &report, uint32_t
             collection->release();
             return nullptr;
         }
-        if (!state.verified && i == 0 && !verifyEvent(child, f.index, f.fx, f.eventMask, false)) {
+        if (!state.verified && i == 0 && !verifyEvent(child, f.index, f.fx, f.fy, f.eventMask, false)) {
             IOLog("SwitchHID: direct touch events off: finger IOHIDEvent readback mismatch\n");
             state.broken = true;
             child->release();
@@ -152,7 +154,7 @@ OSObject *switch_hid_touch_build_event(const SwitchTouchReport &report, uint32_t
     }
 
     if (!state.verified) {
-        if (!verifyEvent(collection, 0, plan.centroidX, plan.collectionMask, true)) {
+        if (!verifyEvent(collection, 0, plan.centroidX, plan.centroidY, plan.collectionMask, true)) {
             IOLog("SwitchHID: direct touch events off: collection IOHIDEvent readback mismatch\n");
             state.broken = true;
             collection->release();

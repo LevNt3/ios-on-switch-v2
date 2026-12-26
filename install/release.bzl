@@ -18,6 +18,7 @@ ASSETS = {
 _GROUPS = {
     "sd": "sd/**",
     "inputs": "inputs/**",
+    "gpu": "inputs/gpu/**",
     "host_tools": "host_tools/**",
     "shader_tools": "host_tools/shader/**",
 }
@@ -85,6 +86,7 @@ def _release_impl(rctx):
             fail("release {}: SHA256SUMS lists no {}".format(version, name))
         rctx.download_and_extract(url = base + "/" + name, sha256 = sums[name], output = directory, type = suffix.rpartition(".")[2])
     rctx.file("BUILD.bazel", _BUILD)
+    return rctx.repo_metadata(reproducible = not local)
 
 switch_release = repository_rule(
     implementation = _release_impl,
@@ -97,5 +99,6 @@ def _release_extension_impl(mctx):
         if module.is_root:
             version = module.version
     switch_release(name = "switch_release", version = version)
+    return mctx.extension_metadata(reproducible = True)
 
 release = module_extension(implementation = _release_extension_impl)

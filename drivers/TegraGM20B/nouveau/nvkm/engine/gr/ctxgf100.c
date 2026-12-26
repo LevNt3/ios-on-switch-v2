@@ -24,6 +24,7 @@
 #include "ctxgf100.h"
 
 #include <subdev/fb.h>
+#include <subdev/instmem.h>
 #include <subdev/mc.h>
 #include <subdev/timer.h>
 #include <engine/fifo.h>
@@ -1440,6 +1441,7 @@ gf100_grctx_generate(struct gf100_gr *gr, struct gf100_gr_chan *chan, struct nvk
 	struct nvkm_device *device = subdev->device;
 	struct nvkm_memory *data = NULL;
 	struct nvkm_vma *ctx = NULL;
+	unsigned batch_depth = nvkm_instobj_batch_pause(device);
 	int ret, i;
 	u64 addr;
 
@@ -1554,6 +1556,7 @@ done_inst:
 done:
 	nvkm_vmm_put(chan->vmm, &ctx);
 	nvkm_memory_unref(&data);
+	nvkm_instobj_batch_resume(device, batch_depth);
 	return ret;
 }
 

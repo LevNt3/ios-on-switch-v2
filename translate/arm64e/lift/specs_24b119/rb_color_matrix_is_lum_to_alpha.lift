@@ -1,0 +1,12 @@
+name switch_lift_rb_color_matrix_is_lum_to_alpha
+dylib /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox
+symbol __ZNK2RB11ColorMatrix21is_luminance_to_alphaEv
+va 0x1b3c0afa0
+abi i32 ptr:x0
+fp16 exact
+rodata 0x1b3c350f0 8 000000000000ce32000000000000b9390000000000009f2c
+words
+6d400400 6d410c02 fd401004 f0000148 fd407905 0e452400 2e205800 f0000148
+fd407d05 0e452421 0ee11c00 f0000148 fd408101 0e412441 0ee11c00 0ef8d861
+0ee11c00 0ef8d881 0ee11c00 2e70a800 1e260008 52800029 0a280120 d65f03c0
+end

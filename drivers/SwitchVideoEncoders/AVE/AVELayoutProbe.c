@@ -96,6 +96,7 @@ CFDictionaryRef ave_copy_layout_probe(Encoder *e)
 {
     pthread_mutex_lock(&e->lock);
     ave_begin_encode(e);
+    ave_flush_frames(e);
     CVPixelBufferRef image = e->probeSource;
     if (!e->configured || e->codec != kCMVideoCodecType_H264 || e->config.reorder || !image) {
         ave_end_encode(e);

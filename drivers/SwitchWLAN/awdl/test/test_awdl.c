@@ -5,10 +5,9 @@
 // are on that channel when it goes out.
 #include "../awdl.h"
 #include "../awdl_apple80211.h"
+#include "../awdl_radio.h"
+#include "awdl_test_common.h"
 #include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 int test_failures;
 #define failures test_failures
@@ -18,28 +17,11 @@ void test_sched_main(void);   // test_sched.c
 void test_radio_main(void);
 void test_services_main(void);  // test_services.c
 void test_election_main(void);  // test_election.c
-#define CHECK(x)                                                         \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            failures++;                                                  \
-        }                                                                \
-    } while (0)
+#define CHECK AWDL_CHECK
 
 static void hex(const char *s, uint8_t *out, size_t *n)
 {
-    size_t k = 0;
-    for (; s[0] && s[1];) {
-        if (s[0] == ' ') {
-            s++;
-            continue;
-        }
-        unsigned v;
-        sscanf(s, "%2x", &v);
-        out[k++] = (uint8_t)v;
-        s += 2;
-    }
-    *n = k;
+    *n = awdl_test_unhex(s, out, 4096);
 }
 
 // ---- the simulated air -------------------------------------------------------------------------------------------------
@@ -908,7 +890,8 @@ static void test_peer_service_clear(void)
     CHECK(!f.enabled && !awdl_core_running(f.core));
     for (unsigned i = 19; i <= 21; i += 2) {
         len = i;
-        CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, &val, data, &len, sizeof data, 0) == EINVAL);
+        CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_SERVICE_REQUEST, &val, data, &len, sizeof data, 0) ==
+              EINVAL);
     }
     len = 20;
     data[0] = 2;
@@ -944,9 +927,11 @@ static void test_service_action_event(void)
     sim_reset(1);
     sim_node(0, 0x0a, 200, 0, 0);
     uint8_t frame[64] = {
-        [0] = 0xd0, [4] = 0xff, [5] = 0xff, [6] = 0xff, [7] = 0xff, [8] = 0xff, [9] = 0xff,
-        [10] = 0x02, [15] = 0xab, [24] = 0x7f, [26] = 0x17, [27] = 0xf2, [28] = 0x08,
-        [29] = 0x10, [30] = 3, [40] = AWDL_TLV_SERVICE_REQUEST, [41] = 5, [47] = 0x01,
+        [0] = 0xd0,  [4] = 0xff,  [5] = 0xff,  [6] = 0xff,
+        [7] = 0xff,  [8] = 0xff,  [9] = 0xff,  [10] = 0x02,
+        [15] = 0xab, [24] = 0x7f, [26] = 0x17, [27] = 0xf2,
+        [28] = 0x08, [29] = 0x10, [30] = 3,    [40] = AWDL_TLV_SERVICE_REQUEST,
+        [41] = 5,    [47] = 0x01,
     };
     memcpy(frame + 16, awdl_bssid, 6);
     const struct awdl_rx_meta meta = {0x0807060504030201ull, 5220, -58};
@@ -964,9 +949,9 @@ static void test_service_action_event(void)
     CHECK(switch_a80211_awdl_action_rx(event, sizeof event - 1, frame, length, &meta) == 0);
     CHECK(switch_a80211_awdl_action_rx(event, sizeof event, frame, length, &meta) == sizeof event);
     const uint8_t fields[72] = {
-        [0] = 2, [5] = 0xab, [6] = 0x00, [7] = 0x25, [9] = 0xff, [10] = 0x94, [11] = 0x73,
-        [12] = 1, [16] = 44, [20] = 0x12, [44] = 0xc6, [45] = 0xff, [46] = 0xff, [47] = 0xff,
-        [56] = 1, [57] = 2, [58] = 3, [59] = 4, [60] = 5, [61] = 6, [62] = 7, [63] = 8,
+        [0] = 2,   [5] = 0xab,  [6] = 0x00,  [7] = 0x25,  [9] = 0xff,  [10] = 0x94, [11] = 0x73, [12] = 1,
+        [16] = 44, [20] = 0x12, [44] = 0xc6, [45] = 0xff, [46] = 0xff, [47] = 0xff, [56] = 1,    [57] = 2,
+        [58] = 3,  [59] = 4,    [60] = 5,    [61] = 6,    [62] = 7,    [63] = 8,
     };
     CHECK(memcmp(event, fields, sizeof fields) == 0);
     CHECK(memcmp(event + sizeof fields, frame + 24, length - 24) == 0);
@@ -998,9 +983,9 @@ static void test_airdrop_srv_on_scheduled_mif(void)
 
     // The D2D key ends with the big-endian SRV type and compression version.
     static const uint8_t response[] = {
-        2, 51, 0, 27, 0, 12, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b',
-        8, '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c, 0, 33, 1, 18, 0, 0, 0,
-        0, 0, 0, 0, 0x22, 0x42, 4, 'p', 'e', 'e', 'r', 5, 'l', 'o', 'c', 'a', 'l', 0,
+        2, 51,  0,   27,  0,    12,   '0', '1', '2', '3',  '4',  '5', '6', '7', '8', '9', 'a', 'b',
+        8, '_', 'a', 'i', 'r',  'd',  'r', 'o', 'p', 0xc0, 0x0c, 0,   33,  1,   18,  0,   0,   0,
+        0, 0,   0,   0,   0x22, 0x42, 4,   'p', 'e', 'e',  'r',  5,   'l', 'o', 'c', 'a', 'l', 0,
     };
     const int result = switch_test_peer_service(&f, response, sizeof response, 0);
 #if defined(SWITCH_IPSW_KIND_24B119)
@@ -1022,11 +1007,10 @@ static void test_airdrop_srv_on_scheduled_mif(void)
         CHECK(frame->from == 0 && frame->freq == 5745);
         CHECK(af.present & awdl_tlv_bit(AWDL_TLV_SERVICE_RESPONSE));
         static const uint8_t on_air[] = {
-            2, 35, 0, 16, 0, 12, '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 0xc0, 0x07,
-            33, 13, 0, 0, 0, 0, 0, 0, 0, 0x22, 0x42, 4, 'p', 'e', 'e', 'r', 0xc0, 0x0c,
+            2,    35, 0,  16, 0, 12, '0', '1', '2', '3', '4',  '5',  '6', '7', '8', '9', 'a', 'b',  0xc0,
+            0x07, 33, 13, 0,  0, 0,  0,   0,   0,   0,   0x22, 0x42, 4,   'p', 'e', 'e', 'r', 0xc0, 0x0c,
         };
-        CHECK(frame->len >= sizeof on_air &&
-              !memcmp(frame->data + frame->len - sizeof on_air, on_air, sizeof on_air));
+        CHECK(frame->len >= sizeof on_air && !memcmp(frame->data + frame->len - sizeof on_air, on_air, sizeof on_air));
         const struct awdl_rx_meta meta = {deadline, frame->freq, -48};
         CHECK(awdl_core_rx(nodes[1].core, frame->data, frame->len, &meta) == 1);
         const struct awdl_peer *peer = awdl_core_find(nodes[1].core, af.src);
@@ -1040,6 +1024,25 @@ static void test_airdrop_srv_on_scheduled_mif(void)
         }
     }
     CHECK(mifs == 1);
+    uint8_t arpa[80], bloom[32], svcs[64];
+    size_t arpa_len = 0;
+    uint8_t has_bloom = 0;
+    uint16_t sui = 0;
+    const size_t full =
+        switch_awdl_core_pack_fullmac(f.core, arpa, sizeof arpa, &arpa_len, bloom, &has_bloom, svcs, sizeof svcs, &sui);
+    CHECK(has_bloom == 1 && full == 38);
+    uint8_t small[16];
+    CHECK(switch_awdl_core_pack_fullmac(f.core, NULL, 0, NULL, NULL, NULL, small, sizeof small, NULL) == 0);
+    // A second record that would exceed the cap must not drop the first complete record.
+    static const uint8_t txt[] = {
+        2,   42,  0,   27, 0,   12,  '0', '1', '2', '3', '4', '5', '6',  '7',  '8',
+        '9', 'a', 'b', 8,  '_', 'a', 'i', 'r', 'd', 'r', 'o', 'p', 0xc0, 0x0c, 0,
+        16,  1,   9,   0,  0,   0,   8,   'f', 'l', 'a', 'g', 's', '=',  '1',  '0',
+    };
+    CHECK(switch_test_peer_service(&f, txt, sizeof txt, 0) == 0);
+    const size_t partial =
+        switch_awdl_core_pack_fullmac(f.core, arpa, sizeof arpa, &arpa_len, bloom, &has_bloom, svcs, 48, &sui);
+    CHECK(partial == 38);
 #else
     CHECK(result == EOPNOTSUPP && !f.enabled && !awdl_core_running(f.core));
     CHECK(nair == 0);
@@ -1077,12 +1080,14 @@ static void test_discovery_demand(void)
     struct a80211_awdl_peer_traffic_registration traffic = {.version = 1, .active = 1};
     uint32_t len = sizeof traffic;
     int32_t val = 0;
-    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len,
-                              sizeof traffic, 0) == 0 && started == 3);
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len, sizeof traffic,
+                              0) == 0 &&
+          started == 3);
     CHECK(switch_test_peer_service(&f, browse, sizeof browse, 1) == 0 && f.enabled && stopped == 1);
     traffic.active = 0;
-    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len,
-                              sizeof traffic, 0) == 0 && !f.enabled && stopped == 2);
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len, sizeof traffic,
+                              0) == 0 &&
+          !f.enabled && stopped == 2);
 
     struct switch_a80211_virtual_if_state state = {0, A80211_VIF_ROLE_AWDL, {1, 0, 0}};
     len = sizeof state;
@@ -1114,8 +1119,9 @@ static void test_parent_state_feedback(void)
     uint32_t len = sizeof traffic;
     int32_t val = 0;
     switch_awdl_core_radio_ready(f.core, 0);
-    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len,
-                              sizeof traffic, 0) == 0 && f.enabled && started == 1);
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len, sizeof traffic,
+                              0) == 0 &&
+          f.enabled && started == 1);
     struct a80211_awdl_sync_enabled sync;
     len = 0;
     CHECK(a80211_awdl_request(&f, 0, A80211_IOC_AWDL_SYNC_ENABLED, &val, &sync, &len, sizeof sync, 0) == 0 &&
@@ -1132,8 +1138,9 @@ static void test_parent_state_feedback(void)
     CHECK(switch_a80211_awdl_resume(&f, 0) == 0 && awdl_core_running(f.core) && started == 2);
     traffic.active = 0;
     len = sizeof traffic;
-    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len,
-                              sizeof traffic, 0) == 0 && !f.enabled && stopped == 1);
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &traffic, &len, sizeof traffic,
+                              0) == 0 &&
+          !f.enabled && stopped == 1);
 }
 #endif
 
@@ -1235,6 +1242,187 @@ static void test_facade_committed_activation(void)
     awdl_core_stop(f.core);
 }
 
+static void test_wildcard_traffic_registration_coex(void)
+{
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t addr[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0a};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, addr);
+    cfg.backend = AWDL_BACKEND_SOFT;
+    const struct awdl_host h = {NULL, sim_tx, NULL, NULL, NULL, NULL};
+    CHECK(awdl_core_init(core, &h, &cfg) == 0);
+
+    struct a80211_awdl f;
+    const uint8_t caps[12] = {0};
+    const struct a80211_awdl_ops ops = {NULL, f_start, f_stop, NULL, NULL, NULL};
+    a80211_awdl_init(&f, core, &ops, "awdl0", "en0", caps);
+    awdl_core_start(f.core, 1000);
+    awdl_core_set_infra(f.core, 2437, 1000);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 2);
+
+    struct a80211_awdl_peer_traffic_registration wildcard = {.version = 1, .active = 1};
+    uint32_t len = sizeof wildcard;
+    int32_t val = 0;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &wildcard, &len, sizeof wildcard,
+                              2000) == 0);
+    CHECK(f.traffic_registrations == 1 && f.peer_traffic_registrations == 0);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 2);
+
+    struct a80211_awdl_peer_traffic_registration peer = {.version = 1, .active = 1, .address = {2, 1, 2, 3, 4, 5}};
+    len = sizeof peer;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &peer, &len, sizeof peer, 3000) ==
+          0);
+    CHECK(f.traffic_registrations == 2 && f.peer_traffic_registrations == 1);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 7);
+
+    peer.active = 0;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &peer, &len, sizeof peer, 4000) ==
+          0);
+    CHECK(f.traffic_registrations == 1 && f.peer_traffic_registrations == 0);
+    CHECK(awdl_slots_away(awdl_core_sequence(f.core), 2437) == 2);
+
+    wildcard.active = 0;
+    CHECK(a80211_awdl_request(&f, 1, A80211_IOC_AWDL_PEER_TRAFFIC_REGISTRATION, &val, &wildcard, &len, sizeof wildcard,
+                              5000) == 0);
+    CHECK(f.traffic_registrations == 0 && f.peer_traffic_registrations == 0);
+    awdl_core_stop(f.core);
+    free(core);
+}
+
+struct offload_tx_rec {
+    unsigned count;
+    uint16_t tokens[8];
+    uint8_t fc1[8];
+};
+
+static int offload_rec_tx(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay, int no_ack)
+{
+    (void)freq;
+    (void)stay;
+    (void)no_ack;
+    struct offload_tx_rec *r = (struct offload_tx_rec *)ctx;
+    uint16_t tok = 0;
+    if (r->count < 8 && switch_awdl_data_token(frame, len, &tok)) {
+        r->tokens[r->count] = tok;
+        r->fc1[r->count] = frame[1];
+        ++r->count;
+    }
+    return 0;
+}
+
+static void test_offload_unacked_retry_and_fifo(void)
+{
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t us[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0a};
+    const uint8_t peer[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0b};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, us);
+    cfg.offload_af = 1;
+    struct offload_tx_rec rec = {0};
+    const struct awdl_host h = {&rec, offload_rec_tx, NULL, NULL, NULL, NULL};
+    CHECK(awdl_core_init(core, &h, &cfg) == 0);
+    awdl_core_start(core, 1000);
+    switch_awdl_core_fw_peer(core, peer, 1, -45, 0x34, 2, "mac", 1000);
+
+    uint8_t eth[64] = {0};
+    memcpy(eth, peer, 6);
+    memcpy(eth + 6, us, 6);
+    eth[12] = 0x86;
+    eth[13] = 0xdd;
+    CHECK(awdl_core_output(core, eth, sizeof eth, 2000) == 0);
+    CHECK(rec.count == 1 && (rec.fc1[0] & 0x08) == 0);
+
+    /* Up to 3 retries on UNACKED, each with 802.11 Retry bit set; 4th UNACKED retires the frame. */
+    const uint16_t tok0 = rec.tokens[0];
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        switch_awdl_core_tx_done(core, tok0, SWITCH_AWDL_TX_UNACKED, 0, 2000 + attempt * 1000);
+        switch_awdl_core_tx_ready(core, 2000 + attempt * 1000);
+        CHECK(rec.count == 1 + attempt);
+        CHECK(rec.tokens[attempt] == tok0 && (rec.fc1[attempt] & 0x08) == 0x08);
+    }
+    switch_awdl_core_tx_done(core, tok0, SWITCH_AWDL_TX_UNACKED, 0, 6000);
+    switch_awdl_core_tx_ready(core, 6000);
+    CHECK(rec.count == 4);
+
+    /* FIFO order preserved when an earlier frame expires into retry_after backoff. */
+    rec.count = 0;
+    CHECK(awdl_core_output(core, eth, sizeof eth, 10000) == 0);
+    CHECK(awdl_core_output(core, eth, sizeof eth, 10100) == 0);
+    CHECK(rec.count == 2);
+    const uint16_t first_tok = rec.tokens[0];
+    const uint16_t second_tok = rec.tokens[1];
+    switch_awdl_core_tx_done(core, first_tok, SWITCH_AWDL_TX_EXPIRED, 0, 10200);
+    switch_awdl_core_tx_done(core, second_tok, SWITCH_AWDL_TX_ACKED, 0, 10200);
+    CHECK(awdl_core_output(core, eth, sizeof eth, 10300) == 0);
+    /* Third frame must NOT jump ahead of backed-off first_tok before retry_after (10200 + 16384). */
+    CHECK(rec.count == 2);
+    awdl_core_timer(core, 10200 + 16384);
+    CHECK(rec.count == 4 && rec.tokens[2] == first_tok && rec.tokens[3] != first_tok);
+
+    awdl_core_stop(core);
+    free(core);
+}
+
+struct offload_data_rec {
+    unsigned tx_calls;
+    unsigned deliver_calls;
+};
+
+static int offload_data_tx(void *ctx, const uint8_t *frame, size_t len, uint16_t freq, uint64_t stay, int no_ack)
+{
+    (void)frame;
+    (void)len;
+    (void)freq;
+    (void)stay;
+    (void)no_ack;
+    ++((struct offload_data_rec *)ctx)->tx_calls;
+    return 0;
+}
+
+static void offload_data_deliver(void *ctx, const uint8_t *eth, size_t len)
+{
+    (void)eth;
+    (void)len;
+    ++((struct offload_data_rec *)ctx)->deliver_calls;
+}
+
+static void test_offload_data_bypasses_txq_and_decap(void)
+{
+    struct awdl_core *core = (struct awdl_core *)calloc(1, awdl_core_size());
+    const uint8_t us[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0a};
+    const uint8_t peer[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x0b};
+    struct awdl_config cfg;
+    awdl_config_default(&cfg, us);
+    cfg.offload_af = 1;
+    cfg.offload_data = 1;
+    struct offload_data_rec rec = {0};
+    const struct awdl_host h = {&rec, offload_data_tx, NULL, NULL, offload_data_deliver, NULL};
+    CHECK(awdl_core_init(core, &h, &cfg) == 0);
+    awdl_core_start(core, 1000);
+    switch_awdl_core_fw_peer(core, peer, 1, -45, 0x34, 2, "mac", 1000);
+
+    uint8_t eth[64] = {0};
+    memcpy(eth, peer, 6);
+    memcpy(eth + 6, us, 6);
+    eth[12] = 0x86;
+    eth[13] = 0xdd;
+    CHECK(awdl_core_output(core, eth, sizeof eth, 2000) < 0);
+    CHECK(rec.tx_calls == 0);
+    switch_awdl_core_tx_ready(core, 3000);
+    CHECK(awdl_core_timer(core, 4000) == UINT64_MAX);
+    CHECK(rec.tx_calls == 0);
+
+    uint8_t enc[AWDL_MAX_FRAME];
+    const size_t enc_len = awdl_data_encap(eth, sizeof eth, peer, 1, enc, sizeof enc);
+    CHECK(enc_len > 0);
+    const struct awdl_rx_meta rxm = {5000, 5745, -45};
+    CHECK(awdl_core_rx(core, enc, enc_len, &rxm) == 0);
+    CHECK(rec.deliver_calls == 0);
+
+    awdl_core_stop(core);
+    free(core);
+}
+
 int main(int argc, char **argv)
 {
     verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -1247,6 +1435,9 @@ int main(int argc, char **argv)
     test_tsf_clock();
     test_ring();
     test_facade();
+    test_wildcard_traffic_registration_coex();
+    test_offload_unacked_retry_and_fifo();
+    test_offload_data_bypasses_txq_and_decap();
     test_virtual_interface_state();
     test_peer_service_clear();
     test_airdrop_srv_on_scheduled_mif();

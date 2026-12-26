@@ -110,7 +110,7 @@ TEST(GM20BResidual, WordsAreNamedByTheirValueOnce)
 gm20b::PackKernelEntry kernelBuffer(int word, uint32_t windowBytes = 0)
 {
     gm20b::PackKernelEntry e = {};
-    e.kind = gm20b::KernelBuffer;
+    e.kindLevel = gm20b::KernelBuffer;
     e.window = windowBytes | uint32_t(word + 1) << 24;
     return e;
 }

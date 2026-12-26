@@ -27,10 +27,7 @@ struct FormatTargetTest: HWTest {
     static let (width, height) = (64, 32)
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         for format in Self.formats {
@@ -85,12 +82,11 @@ struct FormatTargetTest: HWTest {
         let drawnWidth = kind == "load" ? 24 : w
         var width = UInt32(w)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = kind == "load" ? .load : .clear
-            pass.colorAttachments[0].clearColor = clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                load: kind == "load" ? .load : .clear,
+                clear: clear
+            ))!
             if !buffers.isEmpty {
                 encoder.setRenderPipelineState(state)
                 var corners = GPU.quad(x0: -1, y0: -1, x1: Float(2 * drawnWidth) / Float(w) - 1, y1: 1, z: 0.5)
@@ -137,11 +133,14 @@ struct FormatTargetTest: HWTest {
     func mips(_ gpu: GPU, _ format: UInt, _ pixelFormat: MTLPixelFormat) async throws -> Int {
         let (w, h) = (Self.width, Self.height)
         let bytes = format == 11 ? 1 : format == 93 ? 4 : 2
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pixelFormat, width: w, height: h, mipmapped: true
+        let descriptor = MTLTextureDescriptor.texture2D(
+            pixelFormat,
+            w,
+            h,
+            mipmapped: true,
+            usage: [.shaderRead, .renderTarget],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead, .renderTarget]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor) else { throw TestFailure("no texture") }
         let top = Self.loadedWords(format, w * h)
         top.withUnsafeBytes {

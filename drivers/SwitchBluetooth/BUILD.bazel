@@ -27,20 +27,33 @@ filegroup(
 )
 
 # This package's headers (kernel_headers): what other drivers' hdr_deps name.
-kernel_headers()
+kernel_headers(extra = [
+    "//drivers/SwitchBluetooth/firmware:abi.h",
+    "//drivers/SwitchBluetooth/firmware:payload",
+])
 
 kernel_driver(
     name = "SwitchBluetooth",
-    srcs = ["SwitchBluetooth.cpp"],
-    copts = IPSW_KIND_FLAGS,
+    srcs = [
+        "SwitchBluetooth.cpp",
+    ],
+    copts = [
+        "-iquote",
+        "$(GENDIR)/drivers/SwitchBluetooth",
+    ] + IPSW_KIND_FLAGS,
     hdr_deps = [
         "drivers/ArmGIC",
         "drivers/SwitchSuspend",
         "drivers/TegraAPBDMA",
+        "drivers/TegraGPIO",
+        "kits/SwitchBootArgs",
         "kits/SwitchDMA",
         "kits/SwitchDT",
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
+        "kits/SwitchTime",
     ],
 )
 

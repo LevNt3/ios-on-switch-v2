@@ -2,6 +2,7 @@
 // gm20b::Kernel's job interface: SubmitJob and the resource set it names (drivers/TegraGM20B/TegraGM20BJobABI.h).
 #include "lock.h"
 #include "kernel.h"
+#include "TegraGM20BCdeABI.h"
 #include "TegraGM20BJobABI.h"
 #include "TegraGM20BSchedABI.h"
 #include "TegraGM20BVolatileABI.h"
@@ -47,7 +48,26 @@ uint32_t releasedSignals(const JobEvents &events)
 
 // the submitting thread's last job: asked quiet, kept loud by the kernel (TegraGM20BExecReplyLoud)
 thread_local bool tKeptLoud;
+
+struct ThreadJobZbc {
+    bool enabled = false;
+    const TegraGM20BAbiJobZbcEntry *entries = nullptr;
+    uint32_t count = 0;
+};
+
+thread_local ThreadJobZbc tJobZbc;
 }  // namespace
+
+ScopedJobZbc::ScopedJobZbc(bool enabled, const TegraGM20BAbiJobZbcEntry *entries, uint32_t count)
+    : prevEnabled_(tJobZbc.enabled), prevEntries_(tJobZbc.entries), prevCount_(tJobZbc.count)
+{
+    tJobZbc = {enabled, entries, count};
+}
+
+ScopedJobZbc::~ScopedJobZbc()
+{
+    tJobZbc = {prevEnabled_, prevEntries_, prevCount_};
+}
 
 bool jobKeptLoud()
 {
@@ -58,7 +78,12 @@ bool Kernel::submitJob(const KernelJob &job, uint32_t &seqno, int *result)
 {
     if (result)
         *result = KERN_SUCCESS;
-    if (!fits(job, maxFences())) {
+    const bool useExplicitZbc = job.hasZbc;
+    const bool hasZbc =
+        useExplicitZbc ? true : (supportsJobZbc() && job.pushCount != 0 && tJobZbc.enabled);
+    const TegraGM20BAbiJobZbcEntry *zbcEntries = useExplicitZbc ? job.zbc : (hasZbc ? tJobZbc.entries : nullptr);
+    const uint32_t zbcCount = useExplicitZbc ? job.zbcCount : (hasZbc ? tJobZbc.count : 0u);
+    if (!fits(job, maxFences()) || zbcCount > TegraGM20BMaxJobZbc || (zbcCount && !zbcEntries)) {
         if (result)
             *result = kIOReturnBadArgument;
         setError("The kernel cannot represent this job");
@@ -75,7 +100,10 @@ bool Kernel::submitJob(const KernelJob &job, uint32_t &seqno, int *result)
                : 0;
     const size_t admissionBytes = job.admission ? sizeof(TegraGM20BAbiSubmitAdmission) : 0;
     const size_t promiseBytes = job.promiseCount ? sizeof(TegraGM20BAbiJobPromises) : 0;
-    const size_t bytes = sizeof(TegraGM20BAbiJob) + pushBytes + useBytes + admissionBytes + promiseBytes + eventBytes;
+    const size_t zbcBytes =
+        hasZbc ? sizeof(TegraGM20BAbiJobZbcHeader) + zbcCount * sizeof(TegraGM20BAbiJobZbcEntry) : 0;
+    const size_t bytes =
+        sizeof(TegraGM20BAbiJob) + pushBytes + useBytes + admissionBytes + promiseBytes + eventBytes + zbcBytes;
     // Reused per submitting thread: a steady stream of jobs allocates nothing.
     thread_local std::vector<uint64_t> storage;
     storage.resize((bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
@@ -89,7 +117,8 @@ bool Kernel::submitJob(const KernelJob &job, uint32_t &seqno, int *result)
         visibilityFlags | (job.hostWritten ? uint32_t(TegraGM20BJobHostWritten) : 0u) |
         (events ? uint32_t(TegraGM20BJobHasEvents) : 0u) | (released ? uint32_t(TegraGM20BJobEventReleases) : 0u) |
         (job.quiet ? uint32_t(TegraGM20BJobQuiet) : 0u) | (job.sameUses ? uint32_t(TegraGM20BJobSameUses) : 0u) |
-        (job.promiseCount ? uint32_t(TegraGM20BJobFulfills) : 0u) | job.admissionFlags;
+        (job.promiseCount ? uint32_t(TegraGM20BJobFulfills) : 0u) | (hasZbc ? uint32_t(TegraGM20BJobHasZbc) : 0u) |
+        job.admissionFlags;
     const TegraGM20BAbiJob header = {job.channel, job.pushCount, job.set, job.generation, job.useCount, flags};
     memcpy(at, &header, sizeof header);
     at += sizeof header;
@@ -120,14 +149,24 @@ bool Kernel::submitJob(const KernelJob &job, uint32_t &seqno, int *result)
         if (job.events.signalCount)
             memcpy(at, job.events.signals, job.events.signalCount * sizeof(TegraGM20BAbiEventUse));
         at += job.events.signalCount * sizeof(TegraGM20BAbiEventUse);
-        for (uint32_t i = 0; released && i < job.events.signalCount; ++i) {
-            const uint32_t payload = job.events.releases[i];
-            const TegraGM20BAbiSignalRelease record{payload, payload ? uint32_t(TegraGM20BSignalReleased) : 0u};
-            memcpy(at + i * sizeof record, &record, sizeof record);
+        if (released) {
+            for (uint32_t i = 0; i < job.events.signalCount; ++i) {
+                const uint32_t payload = job.events.releases[i];
+                const TegraGM20BAbiSignalRelease record{payload, payload ? uint32_t(TegraGM20BSignalReleased) : 0u};
+                memcpy(at + i * sizeof record, &record, sizeof record);
+            }
+            at += job.events.signalCount * sizeof(TegraGM20BAbiSignalRelease);
         }
     }
+    if (hasZbc) {
+        const TegraGM20BAbiJobZbcHeader zbcHeader = {zbcCount, 0};
+        memcpy(at, &zbcHeader, sizeof zbcHeader);
+        at += sizeof zbcHeader;
+        if (zbcCount)
+            memcpy(at, zbcEntries, zbcCount * sizeof(TegraGM20BAbiJobZbcEntry));
+    }
     const TegraGM20BAbiSubmitAddress address = {uint64_t(reinterpret_cast<uintptr_t>(storage.data())), uint32_t(bytes),
-                                                0};
+                                                job.channel};
     TegraGM20BAbiExecReply reply = {};
     const uint32_t made = opened();
     const int kr = call(TegraGM20BMethodSubmitJob, &address, sizeof address, &reply, sizeof reply);

@@ -47,6 +47,8 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
     private let frames = PresentedFrames()
     private var link: CADisplayLink?
     private var metalLink: CAMetalDisplayLink?
+    private var primed: Bool
+    private var primeStarted: CFTimeInterval = 0
     private var started: CFTimeInterval = 0
     private var tick = 0
     private(set) var drawableSize = CGSize.zero
@@ -61,6 +63,9 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
         self.seconds = seconds
         self.done = done
         self.paths = paths
+        // QuartzCore 24B119 finishes drawables on a brand-new CAMetalLayer with presentedTime=0 until the render server
+        // has displayed and reported a first frame; prime judged phases until that first report arrives.
+        primed = !(mode == .linkTarget || mode == .metalLink)
     }
 
     var results: [PresentTimeVerdict.Frame] { frames.all }
@@ -68,9 +73,47 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
     /// Resumed once every drawable recorded so far has had its presented handler.
     func everyPresented() -> Waiter<Bool> { frames.everyPresented() }
 
+    /// UIKit's drawHierarchy(in:afterScreenUpdates:true) pauses and resumes the UIWindow layer via _stopWindowTime,
+    /// permanently shifting UIWindow.layer.timeOffset backward by the snapshot duration. QuartzCore samples a plain
+    /// CAMetalLayer's CAImageQueue in layer-local time while CAMetalDrawable.presentAtTime: inserts host time verbatim;
+    /// cancel the inherited window timeOffset once the full-screen stage has mounted.
+    func alignToHostTime() async -> Double {
+        let screen = UIScreen.main.bounds
+        for _ in 0 ..< 25 {
+            if let offsetMs = applyHostTimeOffset(requireFullScreen: screen) { return offsetMs }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return applyHostTimeOffset(requireFullScreen: nil) ?? 0
+    }
+
+    private func applyHostTimeOffset(requireFullScreen: CGRect?) -> Double? {
+        CATransaction.flush()
+        guard let superlayer = layer.superlayer, let view = superlayer.delegate as? UIView, view.window != nil else {
+            return nil
+        }
+        if let screen = requireFullScreen,
+           view.bounds.width < screen.width - 1 || view.bounds.height < screen.height - 1
+        {
+            return nil
+        }
+        let now = CACurrentMediaTime()
+        let stageNow = superlayer.convertTime(now, from: nil)
+        let stageNext = superlayer.convertTime(now + 1, from: nil)
+        guard stageNext - stageNow > 0.5 else { return nil }
+        let offset = stageNow - now
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.frame = view.bounds
+        layer.timeOffset = -offset
+        CATransaction.commit()
+        CATransaction.flush()
+        return offset * 1000
+    }
+
     func start() {
         let rate = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
         started = CACurrentMediaTime()
+        primeStarted = started
         if mode == .metalLink {
             let link = CAMetalDisplayLink(metalLayer: layer)
             link.delegate = self
@@ -86,6 +129,19 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
     }
 
     @objc private func step(_ link: CADisplayLink) {
+        if !primed {
+            if link.timestamp - primeStarted >= 0.5 {
+                primed = true
+                started = link.timestamp
+                tick = 0
+            } else {
+                tick += 1
+                if tick % 4 == 1, let drawable = layer.nextDrawable() {
+                    prime(drawable)
+                }
+                return
+            }
+        }
         tick += 1
         let warming = mode == .warm && link.timestamp - started < 0.5
         if tick % 4 == 0, let drawable = layer.nextDrawable() {
@@ -112,6 +168,19 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
 
     nonisolated func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
         MainActor.assumeIsolated {
+            if !primed {
+                if CACurrentMediaTime() - primeStarted >= 0.5 {
+                    primed = true
+                    started = CACurrentMediaTime()
+                    tick = 0
+                } else {
+                    tick += 1
+                    if tick % 4 == 1 {
+                        prime(update.drawable)
+                    }
+                    return
+                }
+            }
             tick += 1
             if tick % 4 == 0 {
                 present(update.drawable, target: update.targetPresentationTimestamp)
@@ -122,6 +191,27 @@ final class PresentAtTimeRun: NSObject, CAMetalDisplayLinkDelegate {
                 done.resume(true)
             }
         }
+    }
+
+    private func prime(_ drawable: CAMetalDrawable) {
+        guard let queue, let commands = queue.makeCommandBuffer() else { return }
+        drawableSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+        let pass = GPU.pass(drawable.texture, clear: MTLClearColor(red: 0.2, green: 0.2, blue: 0.4, alpha: 1))
+        commands.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
+        drawable.addPresentedHandler { [weak self] presented in
+            guard presented.presentedTime > 0 else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, !self.primed else { return }
+                    self.primed = true
+                    self.started = CACurrentMediaTime()
+                    self.tick = 0
+                }
+            }
+        }
+        commands.present(drawable)
+        paths.watch(commands)
+        commands.commit()
     }
 
     /// Clears the drawable and presents it at `target` (0: plainly), recording what Metal reports for it.

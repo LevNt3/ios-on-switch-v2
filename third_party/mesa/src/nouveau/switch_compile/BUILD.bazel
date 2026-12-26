@@ -79,6 +79,7 @@ SWITCH_COMPILE_C_ARGS = mesa_args(
 
 mesa_cc_library(
     name = "switch_compile",
+    headers = "//third_party/mesa:headers_switch_compile",
     c_args = SWITCH_COMPILE_C_ARGS,
     sources = [
         "nvk_switch_offline.c",
@@ -191,10 +192,12 @@ py_test(
 mesa_cc_library(
     name = "split_batch_test_objects",
     testonly = True,
+    headers = "//third_party/mesa:headers_switch_compile",
     c_args = SWITCH_COMPILE_C_ARGS,
     sources = [
         "nvk_switch_split_batch_test.c",
         "nvk_switch_split_fold.c",
+        "nvk_switch_split_nir.c",
         "nvk_switch_split_prologue.c",
     ],
 )
@@ -235,6 +238,7 @@ py_test(
 mesa_cc_library(
     name = "turn_test_objects",
     testonly = True,
+    headers = "//third_party/mesa:headers_switch_compile",
     c_args = SWITCH_COMPILE_C_ARGS,
     sources = [
         "nvk_switch_turn.c",
@@ -278,6 +282,7 @@ py_test(
 mesa_cc_library(
     name = "xr_planes_test_objects",
     testonly = True,
+    headers = "//third_party/mesa:headers_switch_compile",
     c_args = SWITCH_COMPILE_C_ARGS,
     sources = [
         "nvk_switch_xr_planes.c",

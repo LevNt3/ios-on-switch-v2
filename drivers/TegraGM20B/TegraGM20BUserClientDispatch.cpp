@@ -6,12 +6,13 @@
 #include "TegraGM20BZcullABI.h"
 #include "../TegraHost1x/TegraHost1x.h"
 
-static IOReturn zbcAdd(const TegraGM20BAbiZbc *in, TegraGM20BAbiZbcReply *out)
+IOReturn AGXDeviceUserClient::zbcAdd(const TegraGM20BAbiZbc *in, TegraGM20BAbiZbcReply *out) const
 {
 	if (in->type != TegraGM20BZbcColor && in->type != TegraGM20BZbcDepth)
 		return kIOReturnBadArgument;
-	const int index = tgm_zbc_add(static_cast<int>(in->type == TegraGM20BZbcDepth), in->format,
-				      in->ds, in->l2);
+	const bool critical = __atomic_load_n(&critical_, __ATOMIC_RELAXED);
+	const int index = tgm_zbc_add_ex(static_cast<int>(in->type == TegraGM20BZbcDepth),
+					 in->format, in->ds, in->l2, critical ? 1 : 0, zbcOwnerId_);
 	if (index < 0)
 		return ioreturn(index);
 	out->index = static_cast<uint32_t>(index);
@@ -392,6 +393,8 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const void *in, uint32_t inSi
 	if (method == TegraGM20BMethodResourceSetCreate)
 		return resourceSetCreate(static_cast<const TegraGM20BAbiResourceSetCreate *>(in),
 					 static_cast<TegraGM20BAbiResourceSetCreateReply *>(out));
+	if (method == TegraGM20BMethodResourceSetRelease)
+		return resourceSetRelease(static_cast<const TegraGM20BAbiResourceSetRelease *>(in));
 	if (method == TegraGM20BMethodWriterPromise) {
 		if (static_cast<const TegraGM20BAbiWriterPromise *>(in)->op == TegraGM20BPromiseArm)
 			return armPromises(static_cast<const TegraGM20BAbiWriterPromise *>(in));
@@ -518,13 +521,9 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const void *in, uint32_t inSi
 		else if (op == TegraGM20BPathsOpRefusals)
 			snprintf(reply->line, sizeof(reply->line), "lines=%u",
 				 __atomic_load_n(&refusalLines_, __ATOMIC_RELAXED));
-		else if (op == TegraGM20BPathsOpTargetPeaks) {
-#if TGM_PROF
-			tgm_target_peaks_line(reply->line, sizeof(reply->line));
-#else
+		else if (op == TegraGM20BPathsOpTargetPeaks)
 			return kIOReturnUnsupported;
-#endif
-		} else if (op == TegraGM20BPathsOpProbeSyncpts) {
+		else if (op == TegraGM20BPathsOpProbeSyncpts) {
 			if (!switch_gpu_task_entitled(task_, SWITCH_GPU_PROBES_ENTITLEMENT))
 				return kIOReturnNotPrivileged;
 			probeSyncptsLine(reply->line, sizeof(reply->line));
@@ -607,9 +606,6 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const void *in, uint32_t inSi
 	case TegraGM20BMethodSurfaceLayout:
 		ret = surfaceLayout(static_cast<const TegraGM20BAbiSurfaceLayout *>(in),
 				    static_cast<TegraGM20BAbiSurfaceLayoutReply *>(out));
-		break;
-	case TegraGM20BMethodResourceSetRelease:
-		ret = resourceSetRelease(static_cast<const TegraGM20BAbiResourceSetRelease *>(in));
 		break;
 #if TGM_DEBUG_PROBES
 	case TegraGM20BMethodGrPreempt: {

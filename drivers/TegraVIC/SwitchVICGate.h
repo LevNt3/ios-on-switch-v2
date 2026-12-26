@@ -5,7 +5,7 @@
 #pragma once
 #include "TegraVIC.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include <IOKit/IOUserClient.h>
 
 // client: the TegraVIC connection asking; only it releases the gate it armed.

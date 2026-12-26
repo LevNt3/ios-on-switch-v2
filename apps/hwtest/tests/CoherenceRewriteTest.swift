@@ -24,18 +24,16 @@ struct CoherenceRewriteTest: HWTest {
     static let added: [UInt8] = [3, 2, 1, 4]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
-        let blend = try gpu.render(vertex: "coherence_vertex", fragment: "coherence_fragment", format: .bgra8Unorm) {
-            let colour = $0.colorAttachments[0]!
-            colour.isBlendingEnabled = true
-            colour.sourceRGBBlendFactor = .one
-            colour.destinationRGBBlendFactor = .one
-            colour.sourceAlphaBlendFactor = .one
-            colour.destinationAlphaBlendFactor = .one
-        }
+        let gpu = try FacadeRun.device()
+        let blend = try gpu
+            .render(vertex: "coherence_vertex", fragment: "coherence_fragment", format: .bgra8Unorm) {
+                let colour = $0.colorAttachments[0]!
+                colour.isBlendingEnabled = true
+                colour.sourceRGBBlendFactor = .one
+                colour.destinationRGBBlendFactor = .one
+                colour.sourceAlphaBlendFactor = .one
+                colour.destinationAlphaBlendFactor = .one
+            }
         var tallies: [CoherenceTally] = []
         var cpu = [UInt8](repeating: 0, count: Self.side * Self.side * 4)
         var readBuf = [UInt8](repeating: 0, count: Self.side * Self.side * 4)
@@ -70,26 +68,23 @@ struct CoherenceRewriteTest: HWTest {
         let texture = try arm.texture()
         let written = gpuBytes(round)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(
-                red: Double(written[2]) / 255, green: Double(written[1]) / 255, blue: Double(written[0]) / 255,
-                alpha: Double(written[3]) / 255
+            GPU.clear(
+                commands,
+                texture,
+                clear: MTLClearColor(
+                    red: Double(written[2]) / 255,
+                    green: Double(written[1]) / 255,
+                    blue: Double(written[0]) / 255,
+                    alpha: Double(written[3]) / 255
+                )
             )
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
         }
         try arm.read(texture, &readBuf)
         tally.cpuStale += CoherenceTally.differing(readBuf, from: written)
         fillCpuBytes(&cpu, round: round)
         try arm.write(texture, cpu)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!
             encoder.setRenderPipelineState(blend)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             encoder.endEncoding()
@@ -143,11 +138,13 @@ struct CoherenceRewriteTest: HWTest {
         )
 
         let buffer = try gpu.buffer(side * rowBytes)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let bufferTexture = buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: rowBytes) else {
             throw TestFailure("makeTexture(descriptor:offset:bytesPerRow:) returned nil")
         }

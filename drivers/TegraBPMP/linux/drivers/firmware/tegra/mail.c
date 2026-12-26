@@ -33,10 +33,14 @@ static DEFINE_SPINLOCK(lock);
 static const struct channel_cfg *channel_cfg;
 static const struct mail_ops *mail_ops;
 
+static inline const struct mail_ops *bpmp_mail_ops(void)
+{
+	return __atomic_load_n(&mail_ops, __ATOMIC_ACQUIRE);
+}
+
 uint32_t tegra_bpmp_mail_readl(int ch, int offset)
 {
-	u32 *data = (u32 *)(channel_area[ch].ib->data + offset);
-	return *data;
+	return readl(channel_area[ch].ib->data + offset);
 }
 EXPORT_SYMBOL(tegra_bpmp_mail_readl);
 
@@ -62,8 +66,10 @@ EXPORT_SYMBOL(tegra_bpmp_read_data);
 
 void tegra_bpmp_mail_return_data(int ch, int code, void *data, int sz)
 {
-	if (mail_ops && mail_ops->return_data)
-		mail_ops->return_data(mail_ops, ch, code, data, sz);
+	const struct mail_ops *ops = bpmp_mail_ops();
+
+	if (ops && ops->return_data)
+		ops->return_data(ops, ch, code, data, sz);
 }
 EXPORT_SYMBOL(tegra_bpmp_mail_return_data);
 
@@ -90,84 +96,81 @@ static struct completion *bpmp_completion_obj(int ch)
 	return completion + i;
 }
 
-static void bpmp_signal_thread(int ch)
-{
-	struct mb_data *p = channel_area[ch].ob;
-	struct completion *w;
-	unsigned int m = 1u << ch;
-
-	if (!(p->flags & RING_DOORBELL))
-		return;
-
-	if (to_reclaim && m) {
-		mail_ops->free_master(mail_ops, ch);
-		to_reclaim &= ~m;
-		tch_free |= m;
-		WARN_ON(tch_sem.count >= channel_cfg->thread_ch_cnt);
-		up(&tch_sem);
-		return;
-	}
-
-	w = bpmp_completion_obj(ch);
-	if (!w) {
-		WARN_ON(1);
-		return;
-	}
-
-	complete(w);
-}
-
 void bpmp_handle_irq(unsigned int chidx)
 {
+	const struct mail_ops *ops = bpmp_mail_ops();
+	struct completion *to_wake[NR_MAX_CHANNELS];
+	unsigned int wake_cnt = 0;
+	unsigned int reclaimed = 0;
 	unsigned int m;
+	unsigned long flags;
 	int ch;
 	int i;
 
-	if (!mail_ops)
+	if (!ops)
 		return;
 
-	if (WARN_ON_ONCE(chidx >= channel_cfg->ib_ch_cnt))
+	if (chidx >= channel_cfg->ib_ch_cnt)
 		return;
 
 	ch = channel_cfg->ib_ch_0 + chidx;
 
-	if (mail_ops->slave_signalled(mail_ops, ch))
-		bpmp_handle_mail(channel_area[ch].ib->code, ch);
+	if (ops->slave_signalled(ops, ch))
+		bpmp_handle_mail((int)readl(&channel_area[ch].ib->code), ch);
 
-	spin_lock(&lock);
+	spin_lock_irqsave(&lock, flags);
 
 	for (i = 0; i < channel_cfg->thread_ch_cnt && to_complete; i++) {
 		ch = channel_cfg->thread_ch_0 + i;
 		m = 1u << ch;
-		if (mail_ops->master_acked(mail_ops, ch) && (to_complete & m)) {
+		if (ops->master_acked(ops, ch) && (to_complete & m)) {
+			struct mb_data *p = channel_area[ch].ob;
+
 			to_complete &= ~m;
-			bpmp_signal_thread(ch);
+			if (!(readl(&p->flags) & RING_DOORBELL))
+				continue;
+			if (to_reclaim & m) {
+				ops->free_master(ops, ch);
+				to_reclaim &= ~m;
+				tch_free |= m;
+				reclaimed++;
+			} else {
+				struct completion *w = bpmp_completion_obj(ch);
+
+				if (w && wake_cnt < ARRAY_SIZE(to_wake))
+					to_wake[wake_cnt++] = w;
+			}
 		}
 	}
 
-	spin_unlock(&lock);
+	spin_unlock_irqrestore(&lock, flags);
+
+	while (reclaimed--)
+		up(&tch_sem);
+	for (i = 0; i < wake_cnt; i++)
+		complete(to_wake[i]);
 }
 
 /* SWITCH: the per-CPU atomic channels' send (tegra_bpmp_send_receive_atomic, for callers with interrupts off) is not
  * built: it polls the channel for the BPMP's ack, and nothing here sends with interrupts off. Every request takes a
  * thread channel, whose answer raises the doorbell interrupt (bpmp_trywait). */
-static void __bpmp_write_ch(int ch, int mrq, int flags, void *data, int sz)
+static void __bpmp_write_ch(const struct mail_ops *ops, int ch, int mrq, int flags, void *data, int sz)
 {
 	struct mb_data *p = channel_area[ch].ob;
 	void __iomem *addr;
 
-	p->code = mrq;
-	p->flags = flags;
+	writel_relaxed((u32)mrq, &p->code);
+	writel_relaxed((u32)flags, &p->flags);
 
 	if (data) {
 		addr = (void __iomem *)p->data;
 		memcpy_toio(addr, data, sz);
 	}
 
-	mail_ops->signal_slave(mail_ops, ch);
+	ops->signal_slave(ops, ch);
 }
 
-static int bpmp_write_threaded_ch(int *ch, int mrq, void *data, int sz)
+static int bpmp_write_threaded_ch(const struct mail_ops *ops, int *ch, int mrq, void *data, int sz)
 {
 	unsigned long flags;
 	unsigned int m;
@@ -175,27 +178,34 @@ static int bpmp_write_threaded_ch(int *ch, int mrq, void *data, int sz)
 
 	spin_lock_irqsave(&lock, flags);
 
+	if (!tch_free) {
+		spin_unlock_irqrestore(&lock, flags);
+		return -EBUSY;
+	}
+
 	*ch = __ffs(tch_free);
 
-	ret = mail_ops->master_free(mail_ops, *ch) ? 0 : -EFAULT;
+	ret = ops->master_free(ops, *ch) ? 0 : -EFAULT;
 
-	if (ret) {
-		pr_err("bpmp: channel %d is not free to write\n", *ch);
-	} else {
+	if (!ret) {
 		m = 1u << *ch;
 		tch_free &= ~m;
-		__bpmp_write_ch(*ch, mrq, DO_ACK | RING_DOORBELL, data, sz);
+		__bpmp_write_ch(ops, *ch, mrq, DO_ACK | RING_DOORBELL, data, sz);
 		to_complete |= m;
 	}
 
 	spin_unlock_irqrestore(&lock, flags);
 
+	if (ret)
+		pr_err("bpmp: channel %d is not free to write\n", *ch);
+
 	return ret;
 }
 
-static int __bpmp_read_ch(int ch, void *data, int sz)
+static int __bpmp_read_ch(const struct mail_ops *ops, int ch, void *data, int sz)
 {
 	struct mb_data *p = channel_area[ch].ib;
+	const int code = (int)readl(&p->code);
 	void __iomem *addr;
 
 	if (data) {
@@ -203,18 +213,18 @@ static int __bpmp_read_ch(int ch, void *data, int sz)
 		memcpy_fromio(data, addr, sz);
 	}
 
-	mail_ops->free_master(mail_ops, ch);
+	ops->free_master(ops, ch);
 
-	return p->code;
+	return code;
 }
 
-static int bpmp_read_ch(int ch, void *data, int sz)
+static int bpmp_read_ch(const struct mail_ops *ops, int ch, void *data, int sz)
 {
 	unsigned long flags;
 	int r;
 
 	spin_lock_irqsave(&lock, flags);
-	r = __bpmp_read_ch(ch, data, sz);
+	r = __bpmp_read_ch(ops, ch, data, sz);
 	tch_free |= (1u << ch);
 	spin_unlock_irqrestore(&lock, flags);
 
@@ -258,7 +268,7 @@ static void bpmp_dump_req(int ch)
 	pr_err("ch %d mrq %d data <%s>\n", ch, d.code, fmt);
 }
 
-static int bpmp_trywait(int ch, int mrq, void *ob_data, int ob_sz)
+static int bpmp_trywait(const struct mail_ops *ops, int ch, int mrq, void *ob_data, int ob_sz)
 {
 	char fmt[MSG_DATA_MIN_SZ * 5] = "";
 	struct completion *w;
@@ -280,7 +290,7 @@ static int bpmp_trywait(int ch, int mrq, void *ob_data, int ob_sz)
 
 	spin_lock_irqsave(&lock, flags);
 
-	if (mail_ops->master_acked(mail_ops, ch)) {
+	if (ops->master_acked(ops, ch)) {
 		spin_unlock_irqrestore(&lock, flags);
 		/* SWITCH: the BPMP answered but its doorbell never reached the CPU. That is a lost
 		 * interrupt, which this port does not paper over (no polled mode): panic with the
@@ -304,6 +314,7 @@ static int bpmp_trywait(int ch, int mrq, void *ob_data, int ob_sz)
 int tegra_bpmp_send_receive(int mrq, void *ob_data, int ob_sz,
 		void *ib_data, int ib_sz)
 {
+	const struct mail_ops *ops;
 	int ch;
 	int r;
 
@@ -313,7 +324,8 @@ int tegra_bpmp_send_receive(int mrq, void *ob_data, int ob_sz,
 	if (!bpmp_valid_txfer(ob_data, ob_sz, ib_data, ib_sz))
 		return -EINVAL;
 
-	if (!mail_ops)
+	ops = bpmp_mail_ops();
+	if (!ops)
 		return -ENODEV;
 
 	r = down_timeout(&tch_sem, usecs_to_jiffies(THREAD_CH_TIMEOUT));
@@ -324,18 +336,18 @@ int tegra_bpmp_send_receive(int mrq, void *ob_data, int ob_sz,
 		return r;
 	}
 
-	r = bpmp_write_threaded_ch(&ch, mrq, ob_data, ob_sz);
+	r = bpmp_write_threaded_ch(ops, &ch, mrq, ob_data, ob_sz);
 	if (r)
 		goto out;
 
-	if (mail_ops->ring_doorbell)
-		mail_ops->ring_doorbell(ch);
+	if (ops->ring_doorbell)
+		ops->ring_doorbell(ch);
 
-	r = bpmp_trywait(ch, mrq, ob_data, ob_sz);
+	r = bpmp_trywait(ops, ch, mrq, ob_data, ob_sz);
 	if (r)
 		return r;
 
-	r = bpmp_read_ch(ch, ib_data, ib_sz);
+	r = bpmp_read_ch(ops, ch, ib_data, ib_sz);
 
 out:
 	up(&tch_sem);
@@ -346,32 +358,42 @@ EXPORT_SYMBOL(tegra_bpmp_send_receive);
 
 int tegra_bpmp_running(void)
 {
-	return mail_ops ? 1 : 0;
+	return bpmp_mail_ops() ? 1 : 0;
 }
 EXPORT_SYMBOL(tegra_bpmp_running);
 
 void tegra_bpmp_resume(void)
 {
-	if (mail_ops->resume)
-		mail_ops->resume();
+	const struct mail_ops *ops = bpmp_mail_ops();
+
+	if (ops && ops->resume)
+		ops->resume();
 }
 
 int tegra_bpmp_suspend(void)
 {
-	if (to_complete) {
+	const struct mail_ops *ops = bpmp_mail_ops();
+	unsigned long flags;
+	unsigned int pending;
+
+	spin_lock_irqsave(&lock, flags);
+	pending = to_complete;
+	spin_unlock_irqrestore(&lock, flags);
+
+	if (pending) {
 		unsigned int i;
 		pr_err("%s() channels waiting (to_complete 0x%x)\n",
-				__func__, to_complete);
+				__func__, pending);
 		for (i = 0; i < 32; ++i) {
-			if (to_complete & (1 << i)) {
+			if (pending & (1u << i)) {
 				bpmp_dump_req(i);
 			}
 		}
 		return -EBUSY;
 	}
 
-	if (mail_ops->suspend)
-		mail_ops->suspend();
+	if (ops && ops->suspend)
+		ops->suspend();
 
 	return 0;
 }
@@ -413,19 +435,19 @@ int bpmp_mail_init(const struct channel_cfg *cfg, const struct mail_ops *ops,
 	r = ops->init_irq ? ops->init_irq(cfg->ib_ch_cnt) : 0;
 	if (r) {
 		pr_err("bpmp: irq init failed (%d)\n", r);
-		return r;
+		goto err_free_completion;
 	}
 
 	r = bpmp_mailman_init();
 	if (r) {
 		pr_err("bpmp: mailman init failed (%d)\n", r);
-		return r;
+		goto err_free_completion;
 	}
 
 	r = ops->connect(cfg, ops, of_node);
 	if (r) {
 		pr_err("bpmp: connect failed (%d)\n", r);
-		return r;
+		goto err_free_completion;
 	}
 
 	if (!tegra_platform_is_silicon())
@@ -433,9 +455,14 @@ int bpmp_mail_init(const struct channel_cfg *cfg, const struct mail_ops *ops,
 
 	channel_cfg = cfg;
 
-	mail_ops = ops;
+	__atomic_store_n(&mail_ops, ops, __ATOMIC_RELEASE);
 
 	pr_info("bpmp: mail init ok\n");
 
 	return 0;
+
+err_free_completion:
+	kfree(completion);
+	completion = NULL;
+	return r;
 }

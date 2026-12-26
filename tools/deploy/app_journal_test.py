@@ -7,17 +7,11 @@ from pathlib import Path
 
 from tools.deploy import app_journal
 from tools.deploy.registration import App
+from tools.install import host
 
 HWTEST = App('com.brunostjohn.switch.hwtest', 'a')
 HWTEST27E = App('com.brunostjohn.switch.hwtest27e', 'b')
-
-
-class Log:
-    def __init__(self) -> None:
-        self.lines = []
-
-    def __call__(self, *parts: object) -> None:
-        self.lines.append(' '.join(map(str, parts)))
+Log = host.MemoryLog
 
 
 def identifiers(entries: dict) -> dict:

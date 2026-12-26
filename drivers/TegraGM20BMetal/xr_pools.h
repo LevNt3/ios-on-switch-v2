@@ -140,4 +140,16 @@ inline void fillXrPools(CommandBuffer &rc, const Texture &t)
     b->end();
 }
 
+struct XrPadView {
+    Buffer buf;
+    uint64_t alphaOffset = 0;
+    uint64_t wordBytes = 0;
+    uint64_t alphaBytes = 0;
+    bool needsZero = false;
+};
+
+bool findXrPad(const Device &dev, uint64_t va, XrPadView &out);
+bool acquireXrPad(Device &dev, uint64_t va, uint64_t wordBytes, uint64_t alphaBytes, XrPadView &out);
+void destroyXrPad(Device &dev, uint64_t va);
+
 }  // namespace gm20b

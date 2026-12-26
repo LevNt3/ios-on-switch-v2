@@ -7,6 +7,7 @@
 #include "job_methods.h"
 #include "../compute.h"
 #include "../gpu.h"
+#include "../record.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -103,6 +104,22 @@ struct DeviceHarness {
         return l.owns_lock();
     }
 
+    // Whether the pool has asked its grower for a chunk ahead it has not finished
+    static bool growAsked(Device &d)
+    {
+        std::lock_guard<gm20b::Mutex> l(d.lock_);
+        return d.growing_ || !d.tiledWanted_.empty();
+    }
+
+    // Whether the pool's grower finished what it was asked for within `bound`
+    template <class Duration> static bool grown(Device &d, Duration bound)
+    {
+        std::unique_lock<gm20b::Mutex> l(d.lock_);
+        return d.grown_.wait_for(l, bound, [&] {
+            return !d.growing_ && d.tiledWanted_.empty();
+        });
+    }
+
     // A lease's hold on an arena (alias.cpp: a CPU access, or a placement made aliasable)
     static void holdArena(Device &d, uint32_t arena, bool hold)
     {
@@ -178,6 +195,12 @@ struct DeviceHarness {
         return d.comp_.ready.size();
     }
 
+    static uint32_t compPoolChunks(Device &d, uint32_t kind = 0)
+    {
+        std::lock_guard<gm20b::Mutex> l(d.lock_);
+        return d.compPool_.liveChunkCount(kind);
+    }
+
     // Plain private textures wanting compressed memory (private_comp.h)
     static size_t wanting(Device &d)
     {
@@ -221,13 +244,19 @@ struct DeviceHarness {
     // Where the encoder's last upload of stage `k`'s argument table lies (spill_table.h), 0: none
     static uint64_t spillTable(const RenderEncoder &e, uint32_t k)
     {
-        return e.spillUploads_[k].va();
+        return e.spillUploads_ ? (*e.spillUploads_)[k].va() : 0;
+    }
+
+    // Where a compute encoder's next method goes
+    static const uint32_t *pushed(const ComputeEncoder &e)
+    {
+        return e.p_.at;
     }
 
     // The set-0 words a compute encoder made for its last dispatch, null: none
     static const uint32_t *kernelSet(const ComputeEncoder &e)
     {
-        return e.descriptorWords_.empty() ? nullptr : e.descriptorWords_.data();
+        return e.descriptorBytes_ ? e.descriptorData_ : nullptr;
     }
 
     // The sampler header the device wrote at index `tsc`
@@ -255,6 +284,57 @@ inline std::string emptyPack()
     fwrite(file.data(), 1, file.size(), f);
     fclose(f);
     return path;
+}
+
+inline gm20b::CapturedProgram capturedProgram(const char *id, uint8_t mark = 0, std::vector<uint8_t> cbufs = {},
+                                              uint32_t codeBytes = 64)
+{
+    gm20b::CapturedProgram p;
+    p.image.assign(80 + codeBytes, 0);
+    if (mark)
+        p.image[80] = mark;
+    p.id = id;
+    p.gprs = 8;
+    p.cbufTypes = std::move(cbufs);
+    return p;
+}
+
+inline gm20b::RuntimeRecord plainRecord(uint64_t key, const char *keyString = "samples=1 c0=70 ds=0/0 ")
+{
+    gm20b::RuntimeRecord r;
+    r.keyString = keyString;
+    r.programs[0] = capturedProgram("vs");
+    r.programs[1] = capturedProgram("fs");
+    r.pipeline.keyHash = key;
+    r.blob = {0x1a00, 0x1111};
+    return r;
+}
+
+struct CopyFillEvent {
+    uint64_t va = 0;
+    uint32_t constA = 0;
+};
+
+inline std::vector<CopyFillEvent> copyFills(size_t firstJob)
+{
+    constexpr uint32_t kSubcCopy = 4, kOutUpper = 0x0408, kOutLower = 0x040c, kRemapConstA = 0x0700,
+                       kLaunchDma = 0x0300;
+    std::vector<CopyFillEvent> out;
+    uint64_t va = 0;
+    uint32_t constA = 0;
+    kernel_model::forEachJobMethod(firstJob, [&](uint32_t subc, uint32_t m, uint32_t v) {
+        if (subc != kSubcCopy)
+            return;
+        if (m == kOutUpper)
+            va = uint64_t(v) << 32 | (va & 0xffffffffu);
+        else if (m == kOutLower)
+            va = (va & ~0xffffffffull) | v;
+        else if (m == kRemapConstA)
+            constA = v;
+        else if (m == kLaunchDma && (v & 3) != 0 && (v & (1u << 10)))
+            out.push_back({va, constA});
+    });
+    return out;
 }
 
 class DeviceTest : public testing::Test {

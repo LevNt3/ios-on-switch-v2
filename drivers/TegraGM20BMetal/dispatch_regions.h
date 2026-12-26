@@ -20,44 +20,112 @@ struct ComputeDispatch {
     std::array<ComputeRegion, 8> regions{};
     uint8_t count = 0, axis = 0;
     bool multi = false;
+    bool masked = false;
 };
 
+inline void copyComputeDispatch(ComputeDispatch &dst, const ComputeDispatch &src)
+{
+    dst.reason = src.reason;
+    dst.groups = src.groups;
+    dst.grid = src.grid;
+    dst.nominal = src.nominal;
+    dst.count = src.count;
+    dst.axis = src.axis;
+    dst.multi = src.multi;
+    dst.masked = src.masked;
+    for (uint8_t i = 0; i < src.count; ++i)
+        dst.regions[i] = src.regions[i];
+}
+
 inline ComputeDispatch computeDispatch(std::array<uint64_t, 3> grid, const std::array<uint32_t, 3> &threads,
-                                       bool perThread, uint32_t maxThreads = 1024)
+                                       bool perThread, uint32_t maxThreads = 1024, bool maskEdge = false)
 {
     ComputeDispatch out;
     out.nominal = threads;
-    uint64_t localThreads = 1;
+    const uint32_t t0 = threads[0], t1 = threads[1], t2 = threads[2];
+    if (__builtin_expect(!t0 || t0 > 1024 || t0 > maxThreads, 0)) {
+        out.reason = ComputeDispatch::Edge;
+        out.axis = 0;
+        return out;
+    }
+    const uint64_t lt01 = uint64_t(t0) * t1;
+    if (__builtin_expect(!t1 || t1 > 1024 || lt01 > 1024 || lt01 > maxThreads, 0)) {
+        out.reason = ComputeDispatch::Edge;
+        out.axis = 1;
+        return out;
+    }
+    const uint64_t lt012 = lt01 * t2;
+    if (__builtin_expect(!t2 || t2 > 1024 || lt012 > 1024 || lt012 > maxThreads, 0)) {
+        out.reason = ComputeDispatch::Edge;
+        out.axis = 2;
+        return out;
+    }
+    if (__builtin_expect(!perThread, 1)) {
+        for (uint8_t i = 0; i < 3; ++i) {
+            const uint64_t g = grid[i];
+            if (__builtin_expect(g > UINT32_MAX, 0)) {
+                out.reason = ComputeDispatch::Range;
+                return out;
+            }
+            const uint64_t total = g * uint64_t(threads[i]);
+            if (__builtin_expect(total > UINT32_MAX, 0)) {
+                out.reason = ComputeDispatch::Range;
+                return out;
+            }
+            out.grid[i] = uint32_t(total);
+            out.groups[i] = g;
+        }
+        if (__builtin_expect(!out.grid[0] || !out.grid[1] || !out.grid[2], 0))
+            return out;
+        out.regions[0] = {
+            threads,
+            {uint32_t(grid[0]), uint32_t(grid[1]), uint32_t(grid[2])},
+            {0, 0, 0},
+        };
+        out.count = 1;
+        return out;
+    }
     std::array<uint32_t, 3> full{}, edge{};
     for (uint8_t i = 0; i < 3; ++i) {
-        if (!threads[i] || threads[i] > 1024) {
-            out.reason = ComputeDispatch::Edge;
-            out.axis = i;
-            return out;
-        }
-        localThreads *= threads[i];
-        if (localThreads > 1024 || localThreads > maxThreads) {
-            out.reason = ComputeDispatch::Edge;
-            out.axis = i;
-            return out;
-        }
-        if (grid[i] > UINT32_MAX) {
+        const uint64_t total = grid[i];
+        if (__builtin_expect(total > UINT32_MAX, 0)) {
             out.reason = ComputeDispatch::Range;
             return out;
         }
-        const uint64_t total = perThread ? grid[i] : grid[i] * uint64_t(threads[i]);
-        if (total > UINT32_MAX) {
-            out.reason = ComputeDispatch::Range;
-            return out;
+        const uint32_t tot32 = uint32_t(total);
+        out.grid[i] = tot32;
+        const uint32_t ti = threads[i];
+        if (ti == 1) {
+            full[i] = tot32;
+            edge[i] = 0;
+        } else if ((ti & (ti - 1)) == 0) {
+            const uint32_t shift = uint32_t(__builtin_ctz(ti));
+            full[i] = tot32 >> shift;
+            edge[i] = tot32 & (ti - 1);
+        } else {
+            full[i] = tot32 / ti;
+            edge[i] = tot32 - full[i] * ti;
         }
-        out.grid[i] = uint32_t(total);
-        full[i] = uint32_t(total / threads[i]);
-        edge[i] = uint32_t(total % threads[i]);
-        out.groups[i] = full[i] + (edge[i] != 0);
+        out.groups[i] = uint64_t(full[i]) + (edge[i] != 0);
         out.multi |= edge[i] != 0;
     }
-    if (out.reason != ComputeDispatch::Ready || !out.grid[0] || !out.grid[1] || !out.grid[2])
+    if (__builtin_expect(!out.grid[0] || !out.grid[1] || !out.grid[2], 0))
         return out;
+    if (!out.multi) {
+        out.regions[0] = {threads, full, {0, 0, 0}};
+        out.count = 1;
+        return out;
+    }
+    if (maskEdge) {
+        out.masked = true;
+        out.regions[0] = {
+            threads,
+            {uint32_t(out.groups[0]), uint32_t(out.groups[1]), uint32_t(out.groups[2])},
+            {0, 0, 0},
+        };
+        out.count = 1;
+        return out;
+    }
     for (uint8_t mask = 0; mask < 8; ++mask) {
         ComputeRegion region;
         bool live = true;

@@ -11,8 +11,8 @@ extern "C" void tgm_spare_counts(uint64_t *kept_bytes, uint64_t *ready,
 	uint64_t n = 0;
 	if (p) {
 		IOLockLock(p->lock);
-		for (const uint16_t ready : p->books.ready)
-			n += ready;
+		for (const uint16_t count : p->books.ready)
+			n += count;
 		*kept_bytes = p->books.held;
 		*pool_zeroing_bytes = p->poolZeroing;
 		IOLockUnlock(p->lock);

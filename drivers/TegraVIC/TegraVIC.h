@@ -14,12 +14,18 @@
 
 class IOMemoryDescriptor;
 
-// The periodic job and present lines and the probes (SwitchVICKernelTest.h): debug kernels only, so a release kernel
-// has none of their code or strings.
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+// Periodic job and present stats lines: opt-in only via SWITCH_STATS_IO on debug kernels.
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define TEGRA_VIC_STATS 1
 #else
 #define TEGRA_VIC_STATS 0
+#endif
+
+// Kernel test probes (SwitchVICKernelTest.h, selector 6): debug kernels only, absent in release.
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+#define TEGRA_VIC_PROBES 1
+#else
+#define TEGRA_VIC_PROBES 0
 #endif
 
 // A physically contiguous kernel buffer below 4 GiB, mapped 1:1 in VIC's address space (IOVA = PA).
@@ -82,7 +88,7 @@ struct SwitchVICPowerUse {
     const int error;
 };
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 struct IOExternalMethodArguments;
 struct task;
 int switch_vic_kernel_test_call(const IOExternalMethodArguments *arguments);  // an IOReturn

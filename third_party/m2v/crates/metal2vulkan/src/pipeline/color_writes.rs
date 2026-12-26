@@ -89,11 +89,14 @@ pub(crate) fn color_writes(
 /// and the module notes the conversion once, which lane 0 alone determines.
 pub(crate) fn read_rules(rules: [Option<ChannelWrite>; 4]) -> [Option<ChannelWrite>; 4] {
     let device = |r: &Option<ChannelWrite>| matches!(r, None | Some(ChannelWrite::Device));
-    match rules {
-        [Some(ChannelWrite::Device), ref rest @ ..] if rest.iter().all(device) => {
-            [Some(ChannelWrite::Device), None, None, None]
-        }
-        _ => rules,
+    if rules
+        .iter()
+        .any(|r| matches!(r, Some(ChannelWrite::Device)))
+        && rules.iter().all(device)
+    {
+        [Some(ChannelWrite::Device), None, None, None]
+    } else {
+        rules
     }
 }
 
@@ -807,9 +810,32 @@ fn attachment_write(
         }
         WriteConversion::Rules(rules) => rules,
     };
-    for rule in rules.iter_mut().flatten() {
+    let bits = [
+        metal::ColorWriteMask::RED,
+        metal::ColorWriteMask::GREEN,
+        metal::ColorWriteMask::BLUE,
+        metal::ColorWriteMask::ALPHA,
+    ];
+    for (i, (slot, bit)) in rules.iter_mut().zip(bits).enumerate() {
+        let Some(rule) = slot else { continue };
+        let channel_min = c.blending_enabled
+            && (if i < 3 {
+                c.rgb_blend_operation
+            } else {
+                c.alpha_blend_operation
+            }) == metal::BlendOperation::Min;
+        // For unorm `Min`, rounding the source to Metal's code commutes with `min` against a
+        // stored code and `StoreCode` preserves NaN (`Max` stays device-converted so ROP probes
+        // can still observe raw hardware rounding).
         match rule {
-            _ if !replaced => *rule = ChannelWrite::Device,
+            ChannelWrite::Unorm { .. } if channel_min && c.write_mask.contains(bit) => {}
+            _ if !replaced => {
+                *slot = if c.write_mask.contains(bit) {
+                    Some(ChannelWrite::Device)
+                } else {
+                    None
+                };
+            }
             ChannelWrite::Snorm { blended, .. } => *blended = c.blending_enabled,
             _ => {}
         }
@@ -817,7 +843,7 @@ fn attachment_write(
     if coverage_alpha && rules[3].is_some() {
         rules[3] = Some(ChannelWrite::Device);
     }
-    Some(rules)
+    rules.iter().any(Option::is_some).then_some(rules)
 }
 
 /// Whether the pipeline's attachment `c` blends the fragment function's output: its blend is
@@ -830,20 +856,28 @@ pub(crate) fn blends_output(c: &ColorAttachmentState) -> bool {
     c.blend.is_some() && !c.write_mask.is_empty()
 }
 
-/// Whether `c`'s blend stores the source as it is: factors one and zero, added, for color and
-/// alpha.
-pub(crate) fn replaces(c: &ColorAttachmentDescriptor) -> bool {
+fn rgb_replaces(c: &ColorAttachmentDescriptor) -> bool {
     use metal::{BlendFactor as F, BlendOperation as O};
     (
         c.source_rgb_blend_factor,
         c.destination_rgb_blend_factor,
         c.rgb_blend_operation,
     ) == (F::One, F::Zero, O::Add)
-        && (
-            c.source_alpha_blend_factor,
-            c.destination_alpha_blend_factor,
-            c.alpha_blend_operation,
-        ) == (F::One, F::Zero, O::Add)
+}
+
+fn alpha_replaces(c: &ColorAttachmentDescriptor) -> bool {
+    use metal::{BlendFactor as F, BlendOperation as O};
+    (
+        c.source_alpha_blend_factor,
+        c.destination_alpha_blend_factor,
+        c.alpha_blend_operation,
+    ) == (F::One, F::Zero, O::Add)
+}
+
+/// Whether `c`'s blend stores the source as it is: factors one and zero, added, for color and
+/// alpha.
+pub(crate) fn replaces(c: &ColorAttachmentDescriptor) -> bool {
+    rgb_replaces(c) && alpha_replaces(c)
 }
 
 #[cfg(test)]

@@ -41,15 +41,6 @@
 #include "TegraGM20BMetalObjects.h"
 #include "retirement.h"
 
-extern Class gSwitchMetalBufferClass;
-extern Class gSwitchMetalTextureClass;
-extern Class gSwitchMetalNoCopyTextureClass;
-extern Class gSwitchMetalSamplerClass;
-extern Class gSwitchMetalPipelineClass;
-extern Class gSwitchMetalDepthStencilClass;
-extern Class gSwitchMetalHeapClass;
-extern Class gSwitchMetalComputeStateClass;
-
 static inline void *gm20bAsClassPtr(__unsafe_unretained id object, Class cls)
 {
     return object && object_getClass(object) == cls ? (__bridge void *)object : nullptr;
@@ -64,12 +55,13 @@ static inline void *gm20bAsTexturePtr(__unsafe_unretained id object)
                                                                                       : nullptr;
 }
 
-#define gm20bAsBuffer(object)       ((__bridge SwitchMetalBuffer *)gm20bAsClassPtr((object), gSwitchMetalBufferClass))
-#define gm20bAsTexture(object)      ((__bridge SwitchMetalTexture *)gm20bAsTexturePtr((object)))
-#define gm20bAsSampler(object)      ((__bridge SwitchMetalSampler *)gm20bAsClassPtr((object), gSwitchMetalSamplerClass))
-#define gm20bAsPipeline(object)     ((__bridge SwitchMetalPipeline *)gm20bAsClassPtr((object), gSwitchMetalPipelineClass))
-#define gm20bAsDepthStencil(object) ((__bridge SwitchMetalDepthStencil *)gm20bAsClassPtr((object), gSwitchMetalDepthStencilClass))
-#define gm20bAsHeap(object)         ((__bridge SwitchMetalHeap *)gm20bAsClassPtr((object), gSwitchMetalHeapClass))
+#define gm20bAsBuffer(object)   ((__bridge SwitchMetalBuffer *)gm20bAsClassPtr((object), gSwitchMetalBufferClass))
+#define gm20bAsTexture(object)  ((__bridge SwitchMetalTexture *)gm20bAsTexturePtr((object)))
+#define gm20bAsSampler(object)  ((__bridge SwitchMetalSampler *)gm20bAsClassPtr((object), gSwitchMetalSamplerClass))
+#define gm20bAsPipeline(object) ((__bridge SwitchMetalPipeline *)gm20bAsClassPtr((object), gSwitchMetalPipelineClass))
+#define gm20bAsDepthStencil(object) \
+    ((__bridge SwitchMetalDepthStencil *)gm20bAsClassPtr((object), gSwitchMetalDepthStencilClass))
+#define gm20bAsHeap(object) ((__bridge SwitchMetalHeap *)gm20bAsClassPtr((object), gSwitchMetalHeapClass))
 
 // Buffer-backed texture views share the caller's cached CPU pointer with their parent buffer.
 static inline SwitchMetalBuffer *cpuBufferOfResource(id object)
@@ -99,6 +91,8 @@ void gm20bHeapForgetSampler(SwitchMetalSampler *s);
 // A resource a heap made outside its arena (TegraGM20BMetalHeap.mm): a member of what a job names of the heap until it goes
 void gm20bHeapHold(SwitchMetalHeap *heap, const gm20b::HeapMember &member);
 void gm20bHeapForget(SwitchMetalHeap *heap, uint64_t va);
+void gm20bReleaseHeapPools(bool light);
+bool gm20bRecycleHeapTexture(SwitchMetalTexture *t);
 // newArgumentEncoderWithBufferIndex: of a function (TegraGM20BMetalArgumentEncoder.mm): nil where Metal makes no encoder
 id<MTLArgumentEncoder> gm20bFunctionArgumentEncoder(SwitchMetalFunction *function, NSUInteger index);
 double hostSeconds();
@@ -183,6 +177,53 @@ struct SwitchMetalRawRetirement {
     uint32_t loopStamp = 0;
     uint32_t loopFrom = 0, loopTo = 0;
     uint64_t frameDue = 0;  // left quiet for its frame's loud end, due by then (completion_source.h completionLook)
+    uint32_t stamp = 0;
+    bool prefix = false;  // pre-commit prefix job: owns its own gRM->committed reference until retired
+};
+
+struct SwitchMetalStampEnvelopes {
+    struct Entry {
+        const void *cb = nullptr;
+        gm20b::StampEnvelope envelope;
+    };
+
+    gm20b::UnfairMutex lock;
+    std::vector<Entry> entries;
+    std::atomic<uint32_t> count{0};
+
+    void record(const void *cb, const gm20b::StampRange &range)
+    {
+        if (!range.stamp)
+            return;
+        std::lock_guard<gm20b::UnfairMutex> l(lock);
+        for (Entry &e : entries) {
+            if (e.cb == cb) {
+                e.envelope.record(range);
+                return;
+            }
+        }
+        Entry added{cb, {}};
+        added.envelope.record(range);
+        entries.push_back(added);
+        count.store(uint32_t(entries.size()), std::memory_order_release);
+    }
+
+    bool take(const void *cb, gm20b::StampEnvelope &out)
+    {
+        if (!count.load(std::memory_order_acquire))
+            return false;
+        std::lock_guard<gm20b::UnfairMutex> l(lock);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].cb == cb) {
+                out = entries[i].envelope;
+                entries[i] = entries.back();
+                entries.pop_back();
+                count.store(uint32_t(entries.size()), std::memory_order_release);
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 // A move of a texture's memory another thread hands the submit worker (gm20bExcludingSubmissions): `work`, run between the
@@ -214,30 +255,39 @@ struct GM20BState {
     std::shared_ptr<gm20b::SharedEvents> sharedEvents;
     std::atomic<bool> eventWords{true};  // the kernel has TegraGM20BJobABI.h method 40 (kernel events' words)
     uint64_t registryID = 0;
-    id device;  // the device object
-    // The submit worker's own: every command buffer's place in its queue's order (TegraGM20BMetalSchedule.mm). Other threads
-    // change it through `schedule`, the changes the worker applies before it takes the next command buffer.
-    gm20b::HandoffQueue<SwitchMetalScheduleChange> schedule;
-    gm20b::SubmitQueue<void *, SwitchMetalCommandBuffer *> waiting;
+    id device;                                      // the device object
+    MTLSharedEventListener *listener;               // the CPU-ordered remainder's event waits
+    dispatch_queue_t handlers;                      // where scheduled handlers run (in order, never inside commit)
+    std::unique_ptr<gm20b::Completion> completion;  // the states the pack lacks (metal_complete_states)
+    std::atomic<uint32_t> submitThread{0};          // mach thread port name of submitLoop, for OwnedWord PI
+
+    // Producer-written hot fields (app/compositor commit threads).
+    alignas(64) gm20b::HandoffQueue<SwitchMetalScheduleChange> schedule;
+    std::atomic<uint32_t> committed{0};  // command buffers committed and not finished (the arenas' purge)
+
+    // submitLoop-owned hot fields.
+    alignas(64) gm20b::SubmitQueue<void *, SwitchMetalCommandBuffer *> waiting;
     std::atomic<uint32_t> waitingCommitted{0};  // waiting.committed() as the worker last saw it (the stall line's)
-    gm20b::UnfairMutex eventValues;
-    gm20b::EventTimeline events;
-    MTLSharedEventListener *listener;  // the CPU-ordered remainder's event waits
     // immutable range fences, the submit worker's to the completion thread; later submissions never change an earlier wait
     gm20b::HandoffQueue<SwitchMetalRawRetirement> inflight;
-    // the submit thread will put a job that interrupts behind the quiet ranges in flight (stored before each hand-off);
-    // threads in waitUntilCompleted. A change of either wakes the completion thread (inflight.wake()).
+    // the submit thread will put a job that interrupts behind the quiet ranges in flight (stored before each hand-off)
     std::atomic<bool> submitPromised{false};
-    std::atomic<uint32_t> completionWaiters{0};
-    dispatch_queue_t handlers;           // where scheduled handlers run (in order, never inside commit)
-    gm20b::ProgressGate progress;        // whether a completion wakes the submit worker (progress_gate.h)
-    std::atomic<uint32_t> committed{0};  // command buffers committed and not finished (the arenas' purge)
     // the submit worker is about to wait or waits for a change: a command buffer's hand-offs after its first wake it only
     // then (gm20bPublishEncoder; with its _published, a store then a load on each side, both sequentially consistent)
     std::atomic<bool> submitAsleep{false};
-    std::atomic<uint32_t> submitThread{0};  // mach thread port name of submitLoop, for OwnedWord priority inheritance
-    Stats stats;
-    std::unique_ptr<gm20b::Completion> completion;  // the states the pack lacks (metal_complete_states)
+    // 0: idle, 1: submitLoop (submission, move, or open encode-ahead), 2: calling-thread direct encode.
+    alignas(64) std::atomic<uint32_t> deviceOwner{0};
+    gm20b::ChangeWord deviceOwnerChanges;
+    std::atomic<uint32_t> uncommittedCBs{0};
+
+    // completionLoop-owned / shared completion hot fields.
+    alignas(64) std::atomic<uint32_t> completionWaiters{0};
+    gm20b::ProgressGate progress;  // whether a completion wakes the submit worker (progress_gate.h)
+    gm20b::UnfairMutex eventValues;
+    gm20b::EventTimeline events;
+    SwitchMetalStampEnvelopes stampEnvelopes;
+
+    alignas(64) Stats stats;
 };
 
 extern GM20BState *gRM;
@@ -268,6 +318,7 @@ id<MTLTexture> swizzled(id<MTLTexture> t, MTLTextureSwizzleChannels s);
 void visibilityError(SwitchMetalCommandBuffer *cb, uint64_t mode, uint64_t offset, const char *why);
 void eventError(SwitchMetalCommandBuffer *cb, bool signal, const char *why);
 bool keepExtendedRange(MTLTextureDescriptor *d, gm20b::Texture &t, bool overBuffer);
+bool keepExtendedRange(const SwitchMetalTexDesc &desc, gm20b::Texture &t, bool overBuffer);
 // The header type (gm20b::fx::kTex*) of a texture or view of `type`; -1: one the driver makes none of
 int viewHeaderType(MTLTextureType type);
 
@@ -295,6 +346,8 @@ SwitchMetalLibrary *readLibrary(id device, NSString *path, NSData *bytes);
 // gm20b::FunctionSource for the facade's functions (TegraGM20BMetalRenderKey.h): the AIR slice its library read
 bool gm20bFunctionSource(id<MTLFunction> function, const void **bytes, size_t *length, NSString **name);
 std::string libraryName(SwitchMetalFunction *f);
+std::string gm20bArchiveConstants(SwitchMetalFunction *f);
+std::string gm20bArchivePipelineKey(MTLRenderPipelineDescriptor *d);
 
 // The device SPI the device answers (TegraGM20BMetalDevice.mm, TegraGM20BMetalDeviceAnswers.mm)
 @protocol SwitchMetalDeviceSPI
@@ -342,7 +395,8 @@ bool encodePatches(gm20b::RenderEncoder *re, gm20b::CommandBuffer *rc, const Swi
 // false where that had no memory, header or pack state (*why); `be` the blit encoder encoding goes on with
 class SwitchMetalStandInFresh;
 bool encodeBlit(SwitchMetalCommandBuffer *cb, const Cmd &c, gm20b::CommandBuffer *rc, gm20b::BlitEncoder *&be,
-                std::set<SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh, const char **why);
+                std::set<__unsafe_unretained SwitchMetalTexture *> &fresh, SwitchMetalStandInFresh &standInFresh,
+                const char **why);
 // Levels first + 1 .. last of a chain by a pass of the pack's mip state a level (mip.h); false where the pack has none or a
 // pass is refused (*why)
 bool mipPasses(gm20b::CommandBuffer *rc, SwitchMetalTexture *t, uint32_t first, uint32_t last, const char **why);
@@ -370,10 +424,14 @@ bool cpuXrWords(SwitchMetalTexture *t, MTLRegion r, NSUInteger level, NSUInteger
 
 // TegraGM20BMetalDevice.mm
 const char *ycbcrPlan(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, gm20b::YcbcrPlan &out);
+bool gm20bVicAvailable();
+bool gm20bVicConvertSurface(SwitchMetalTexture *t, SwitchMetalSharedEventWait &waitOut);
+bool gm20bVicFallbackToGpu(SwitchMetalTexture *t);
 
 // TegraGM20BMetalUnsupported.mm: why the device has no form of a state of `d` (null: it has), and that refusal as a creation answers
 // it (nil, its error)
 const char *gm20bUnsupportedRenderState(MTLRenderPipelineDescriptor *d);
+const char *gm20bUnsupportedRenderState(uint64_t patchType, uint64_t maxTessFactor, uint64_t maxAmp);
 id gm20bRefuseUnsupported(const char *why, NSError **error);
 
 // TegraGM20BMetalStates.mm: the state of `d` as the pack and the archives it lists answer, nil where it is Metal's binary archive
@@ -401,7 +459,8 @@ NSError *gm20bCreationError(const std::string &failure);
 // format_standin.h's formats; 0: none), whose state standInTargetState makes. A loaded target's pass at colour `j` renders into `loaded`, a stand-in of the command buffer's that a pass of the load state
 // filled first (0, or as storeYcbcrPlanes')
 void makeYcbcrTarget(gm20b::Texture &t, uint32_t pixelFormat, const gm20b::YcbcrStoreShape &store);
-const char *ycbcrTargetPassRefusal(const gm20b::Texture &t, MTLRenderPassColorAttachmentDescriptor *a);
+const char *ycbcrTargetPassRefusal(const gm20b::Texture &t, MTLLoadAction loadAction, uint32_t pixelFormat);
+extern std::atomic<bool> gGm20bAnyCaTransform;
 int storeYcbcrPlanes(gm20b::CommandBuffer *rc, const gm20b::Texture &t, const gm20b::Texture &standIn, const char **why,
                      const gm20b::PassReach *loaded = nullptr);
 int loadYcbcrStandIn(gm20b::CommandBuffer *rc, const gm20b::Texture &t, uint32_t j, gm20b::Texture *&loaded,
@@ -424,8 +483,8 @@ void gm20bAlphaOneBlend(MTLRenderPipelineColorAttachmentDescriptor *a);
 
 // TegraGM20BMetalParallel.mm: the command at `at` is a pass that continues the one before it (a parallel encoder's sub-encoder after
 // its first); the pass at `begin` is one of such a group (pass fusion's body checks see one pass of it, not the group)
-bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at);
-bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin);
+bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at, size_t limit = SIZE_MAX);
+bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin, size_t limit = SIZE_MAX);
 // TegraGM20BMetalParallel.mm: `cb` is the recorder of a sub-encoder whose parallel encoder ended, the draw being recorded
 // skipped and counted; false: it is not
 bool gm20bDrawAfterParallelEnd(SwitchMetalCommandBuffer *cb);
@@ -446,6 +505,14 @@ enum class SwitchMetalEncoded {
 };
 SwitchMetalEncoded encodeRaw(SwitchMetalCommandBuffer *cb, size_t from, size_t to, const char **why);
 
+enum class SwitchMetalDirectResult : uint8_t {
+    Submitted,
+    Fallback,
+    Failed
+};
+SwitchMetalDirectResult encodeDirectRender(SwitchMetalCommandBuffer *cb, gm20b::RetirementWrites &writes,
+                                           gm20b::CpuCompletion &cpu, uint32_t &encoderCount, const char **why);
+
 // TegraGM20BMetalEvents.mm
 extern gm20b::UnfairMutex gHoldersLock;
 extern std::set<SwitchMetalCommandBuffer *> gHolders;
@@ -462,6 +529,14 @@ extern std::map<SwitchMetalCommandBuffer *, SwitchMetalEventWaitNote> gEventWait
 bool waitsForEvent(SwitchMetalCommandBuffer *cb);
 void armEventWaits(SwitchMetalCommandBuffer *cb);
 gm20b::EventReadiness eventReadiness(SwitchMetalCommandBuffer *cb, gm20b::EventDeadline::Time &nextWake);
+// The wait at tape position `at` is for a value its event holds: nothing waits there. Only of an event the device made
+// or imported, whose value never goes back (it makes and takes none that supports rollback, SwitchSharedEvent.mm), so
+// a wait reached once stays so; a wait for any other object's value is eventReadiness's to judge at its turn.
+bool gm20bWaitReached(SwitchMetalCommandBuffer *cb, size_t at);
+// The submit worker's, at a committed command buffer's turn: each wait left to it that is reached goes out of its ranges,
+// its command taken into the raw range beside it, so it splits no work into jobs and holds no early schedule. The head's
+// wait once armed is eventReadiness's to pass.
+void gm20bFoldReachedWaits(SwitchMetalCommandBuffer *cb);
 // A value a submitted command buffer's signal reaches once its work completes (event_timeline.h)
 bool promisedEvent(void *event, uint64_t value);
 std::vector<SwitchMetalNativeEventSignal> publishRawEventSignals(SwitchMetalCommandBuffer *cb);
@@ -476,11 +551,18 @@ void publishSharedEvents(SwitchMetalCommandBuffer *cb);
 // A kernel event's word for a mid-job release of `value` on the raw channel (submit thread, while a range is encoded): false
 // where the signal goes at its job's end
 bool sharedEventWord(id event, uint64_t value, uint64_t inlineStamp, uint64_t &address, uint32_t &payload);
-// TegraGM20BMetalInlineSignals.mm: a signal of a kernel event between two native ranges joins them (planSegments); at encode, its
-// release into the event's word after the work before it
-void inlineSignals(SwitchMetalCommandBuffer *cb);
+// TegraGM20BMetalInlineSignals.mm: a signal of a kernel event between two native ranges joins them; at encode, its
+// release into the event's word after the work before it. The commit's, of all its ranges (planSegments); then the
+// submit worker's, of the ranges from `first` on that a folded wait left beside a signal, added to the commit's
+void inlineSignals(SwitchMetalCommandBuffer *cb, size_t first = 0);
 void beginInlineSignals(SwitchMetalCommandBuffer *cb);
 bool isInlineSignal(SwitchMetalCommandBuffer *cb, size_t at);
+// The submit worker's, encoding ahead of the commit: whether it goes on across the event at `at`. One rule for a wait
+// and a signal, judged of the whole run of events the event stands in: an encoder's end before the run (or, for waits
+// alone, the tape's start), an encoder that begins before `ended` after it, every wait reached and every signal a
+// leased kernel event's. That is what the commit's turn makes one range of (gm20bFoldReachedWaits, inlineSignals); a
+// command recorded on an ended encoder after the run begins no encoder, so the worker stops ahead of the run.
+bool gm20bEventsCrossAhead(SwitchMetalCommandBuffer *cb, size_t at, size_t ended);
 bool releaseInlineSignal(SwitchMetalCommandBuffer *cb, size_t at, gm20b::CommandBuffer *commands);
 void enqueueBuffer(SwitchMetalCommandBuffer *cb);
 
@@ -550,7 +632,7 @@ void gm20bMoveWanting();
 // TegraGM20BMetalCompiledLibraries.mm: drop cached front-end function specializations on memory pressure
 void gm20bTrimCompiledLibraries();
 // TegraGM20BMetalCommandBuffer.mm: the kept recordings and setBytes chunks past what steady frames take, given back
-void releaseRecordings();
+void releaseRecordings(bool dropAll = false);
 void gm20bTakeRecording(SwitchMetalCommandBuffer *cb);
 void gm20bRecordingDone(SwitchMetalCommandBuffer *cb);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -568,10 +650,29 @@ void gm20bBytesDone(SwitchMetalCommandBuffer *cb);
 // had no memory for it). One taken that leaves none kept has the next made off the recording thread.
 constexpr uint32_t kRMBytesChunk = 64 << 10;  // a Core Animation frame's setBytes (~55 KB of 256-byte copies)
 bool gm20bTakeBytesChunk(uint64_t length, gm20b::Buffer &chunk);
+enum class SwitchMetalGrowStage : uint8_t {
+    Begins,
+    Made,  // its chunk made, not yet in the pool
+    Ends,
+};
+#if SWITCH_METAL_DIAGNOSTICS
+// A test's look at the setBytes pool's grow ahead, on the grow's thread at each stage
+extern std::atomic<void (*)(SwitchMetalGrowStage)> gm20bBytesGrowProbe;
+#endif
 // TegraGM20BMetalEncoder.mm: render, blit and compute encoders built on the storage of those before (object_pool.h), from
 // before the device's first command buffer
 void gm20bPoolEncoders();
 void gm20bPoolCommandBuffers();
+void gm20bPoolTextures();
+SwitchMetalTexture *gm20bNewTextureObject();
+
+static inline void gm20bInitTextureDesc(__unsafe_unretained SwitchMetalTexture *t,
+                                        __unsafe_unretained MTLTextureDescriptor *d)
+{
+    gm20bReadTexDesc(d, t->_props);
+    t->_descriptor = [d copy];
+}
+
 // cb's state changed: its waiters woken, with no lock
 void gm20bChanged(SwitchMetalCommandBuffer *cb);
 void gm20bSetCompileWaits(SwitchMetalCommandBuffer *cb, std::vector<std::function<bool()>> waits);
@@ -579,11 +680,12 @@ void gm20bClearCompileWaits(SwitchMetalCommandBuffer *cb);
 void gm20bNoteCompileWaitReady(SwitchMetalCommandBuffer *cb);
 // its scheduled or completed handlers (`list`) taken, once its sent flag was exchanged: under its lock only where `added`
 // says one was added
-NSArray *gm20bTakeHandlers(SwitchMetalCommandBuffer *cb, NSMutableArray *__strong &list, std::atomic<bool> &added);
+std::vector<MTLCommandBufferHandler>
+gm20bTakeHandlers(SwitchMetalCommandBuffer *cb, std::vector<MTLCommandBufferHandler> &list, std::atomic<bool> &added);
 
 // TegraGM20BMetalFinish.mm
 extern GpuMemoryRelease &gRawRelease;
-void scheduled(SwitchMetalCommandBuffer *cb);
+void scheduled(SwitchMetalCommandBuffer *cb, bool inlinePresents = false);
 dispatch_queue_t followingRootQueue();
 dispatch_queue_t followingSerialQueue(const char *label);
 void finish(SwitchMetalCommandBuffer *cb, NSError *error);
@@ -595,15 +697,19 @@ void gm20bRangeHandedOff(SwitchMetalCommandBuffer *cb);
 void segmentCompleted(SwitchMetalCommandBuffer *cb, NSError *error, const gm20b::RetirementWrites &writes,
                       uint32_t dependencies, const std::vector<SwitchMetalNativeEventSignal> &signals = {},
                       const std::vector<gm20b::EventTimeline::Promise> &waits = {},
-                      const gm20b::CpuCompletion *cpu = nullptr);
+                      const gm20b::CpuCompletion *cpu = nullptr, const gm20b::StampRange *stampRange = nullptr);
 void retireRawRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
+void retirePrefixRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
+void retireDirectRange(SwitchMetalCommandBuffer *cb, const gm20b::RetirementWrites *writes, gm20b::CpuCompletion &&cpu);
 const gm20b::RetirementWrites *captureWrittenRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 void markWrittenRange(SwitchMetalCommandBuffer *cb, size_t from, size_t to);
 void completionLoop();
 
 // TegraGM20BMetalSurfaceWrites.mm
 SurfaceWriteCount *holdSurfaceWrites(IOSurfaceRef s);  // a texture over `s` made: its surface's count, held
+SurfaceWriteCount *holdSurfaceWritesId(uint32_t surfaceId);
 void releaseSurfaceWrites(IOSurfaceRef s, SurfaceWriteCount *count);
+void releaseSurfaceWritesId(uint32_t surfaceId, SurfaceWriteCount *count);
 void surfaceConverted(SurfaceWriteCount *count, bool made);  // a planar or YCbCr texture over its surface made, or gone
 uint64_t surfaceWrites(const SurfaceWriteCount *count);
 void noteSurfaceWrite(SurfaceWriteCount *count);
@@ -628,23 +734,61 @@ bool laidOutSurface(MTLTextureDescriptor *d, IOSurfaceRef s, NSUInteger plane, g
 void queuePriorityAdd(SwitchMetalQueue *queue);
 void queuePriorityRemove(SwitchMetalQueue *queue);
 
+inline bool gm20bSetIOSurfacePurgeable(IOSurfaceRef surface, gm20b::Import *import, MTLPurgeableState state,
+                                       MTLPurgeableState &outOld)
+{
+    const uint32_t ioState = state == MTLPurgeableStateVolatile      ? kIOSurfacePurgeableVolatile
+                             : state == MTLPurgeableStateEmpty       ? kIOSurfacePurgeableEmpty
+                             : state == MTLPurgeableStateKeepCurrent ? kIOSurfacePurgeableKeepCurrent
+                                                                     : kIOSurfacePurgeableNonVolatile;
+    uint32_t oldIo = kIOSurfacePurgeableNonVolatile;
+    if (import && state != MTLPurgeableStateKeepCurrent)
+        import->noKeep.store(state != MTLPurgeableStateNonVolatile, std::memory_order_relaxed);
+    if (IOSurfaceSetPurgeable(surface, ioState, &oldIo) != KERN_SUCCESS)
+        return false;
+    outOld = oldIo == kIOSurfacePurgeableVolatile ? MTLPurgeableStateVolatile
+             : oldIo == kIOSurfacePurgeableEmpty  ? MTLPurgeableStateEmpty
+                                                  : MTLPurgeableStateNonVolatile;
+    return true;
+}
+
+inline void gm20bSyncPurgeableFromRaw(MTLPurgeableState &cached, MTLPurgeableState requested, bool purged,
+                                      bool volatileState)
+{
+    if (requested != MTLPurgeableStateKeepCurrent)
+        cached = purged          ? MTLPurgeableStateEmpty
+                 : volatileState ? MTLPurgeableStateVolatile
+                                 : MTLPurgeableStateNonVolatile;
+}
+
+inline MTLPurgeableState gm20bSetPurgeableFallback(MTLPurgeableState &cached, MTLPurgeableState state)
+{
+    const MTLPurgeableState old = cached ? cached : MTLPurgeableStateNonVolatile;
+    if (state != MTLPurgeableStateKeepCurrent)
+        cached = state == MTLPurgeableStateEmpty ? MTLPurgeableStateVolatile : state;
+    return old;
+}
+
 // TegraGM20BMetalSubmit.mm
 void commitBuffer(SwitchMetalCommandBuffer *cb);
 void submitLoop();
-bool admitComputeDispatch(SwitchMetalCommandBuffer *cb, size_t at,
-                          const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, const char **why);
+bool admitComputeDispatch(__unsafe_unretained SwitchMetalCommandBuffer *cb, size_t at,
+                          const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, const char **why,
+                          bool alreadyReady = false);
 // 1 ready, 0 still being made, -1 refused (`why`), -2 failed to compile
 int computeReadiness(SwitchMetalCommandBuffer *cb, const SwitchMetalSegment &range, const char **why,
                      std::vector<std::function<bool()>> &compileWaits);
 // TegraGM20BMetalComputeAdmission.mm: an admitted dispatch's textures and buffers, and the encoder's resources it may reach
 void kernelUses(SwitchMetalCommandBuffer *cb, size_t at, std::vector<gm20b::KernelUse> &uses);
 
-// TegraGM20BMetalFootprint.mm: the idle give-back's line, `relieved` the bytes malloc gave back, `passes` and `kept` what the
-// passes' copies and the kept surface imports held until then
-#if SWITCH_METAL_STATS
-struct SwitchMetalPassTrim;
-void logGivenBack(size_t relieved, const SwitchMetalPassTrim &passes, const gm20b::Device::Trimmed &kept,
+// TegraGM20BMetalFootprint.mm: the give-back's line, one per release (memory pressure, the going-clean warning, the
+// background), `why` its cause, `relieved` the bytes malloc gave back, `kept` what the kept surface imports held until
+// then
+#if SWITCH_METAL_DIAGNOSTICS
+void logGivenBack(const char *why, size_t relieved, const gm20b::Device::Trimmed &kept,
                   const gm20b::Device::PurgeStats &purge);
+#endif
+#if SWITCH_METAL_STATS
 // The memory line, on the stall line's tick (its queue owns the line's state): what the device holds by kind beside the
 // process's footprint and its limit, whenever either moved since the last
 void gm20bMemoryTick();
@@ -658,4 +802,37 @@ void watchDebugSwitches(gm20b::Device *dev);
 void splitCaptureCommitted(gm20b::CommandBuffer &rc);
 // TegraGM20BMetalDrawTimes.mm
 void watchFrameWeights(gm20b::Device *dev);
+// TegraGM20BMetalPassLog.mm
+void watchCompositorPassLog();
+#endif
+#if SWITCH_METAL_DIAGNOSTICS
+// A capture of Core Animation's passes is open (TegraGM20BMetalPassLog.mm): for its quarter of a second the driver
+// keeps, among QuartzCore's lines, each mipmapped texture a kernel may store as it is made, each dispatch over one,
+// and at each raw submission how many textures and buffers wait for their first use and how many it named
+// (ca_pass_log.h). Outside a capture each site reads this flag and does nothing else.
+extern std::atomic<bool> gm20bCAPassLogOpen;
+void gm20bCAPassTexture(MTLTextureDescriptor *d);
+void gm20bCAPassDispatch(NSString *kernel, MTLTextureDescriptor *source, MTLTextureDescriptor *pyramid);
+void gm20bCAPassFresh(size_t waiting, size_t named);
+// The lines the open capture holds so far (a test's reading of what the sites above kept)
+std::vector<std::string> gm20bCAPassKept();
+
+inline bool gm20bCAPassCapture()
+{
+    return gm20bCAPassLogOpen.load(std::memory_order_relaxed);
+}
+#else
+constexpr bool gm20bCAPassCapture()
+{
+    return false;
+}
+
+inline void gm20bCAPassTexture(MTLTextureDescriptor *)
+{}
+
+inline void gm20bCAPassDispatch(NSString *, MTLTextureDescriptor *, MTLTextureDescriptor *)
+{}
+
+inline void gm20bCAPassFresh(size_t, size_t)
+{}
 #endif

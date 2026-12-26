@@ -6,6 +6,9 @@ __pycache__/
 # Inputs too large or not ours to track: third-party clones, firmware bundles, disk images, photos
 vendor/
 bundles/
+drivers/SwitchFairPlay/cache/
+drivers/SwitchFairPlay/anisette.json
+drivers/SwitchFairPlay/modern/internal/store/profile/data_generated.go
 *.ipsw
 *.apfs
 *.raw

@@ -1,0 +1,20 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library")
+
+exports_files(["main.go"])
+
+go_library(
+    name = "fetch-assets_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/londek/ipadecrypt/cmd/fetch-assets",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//drivers/SwitchFairPlay/modern/internal/sap/assets",
+        "//drivers/SwitchFairPlay/modern/internal/store/profilegen",
+    ],
+)
+
+go_binary(
+    name = "fetch-assets",
+    embed = [":fetch-assets_lib"],
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+)

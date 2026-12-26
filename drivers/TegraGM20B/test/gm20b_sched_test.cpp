@@ -929,3 +929,24 @@ TEST(HangBlame, AChannelParkedOnSyncpointWaitIsNotResidentOrKilled)
 	EXPECT_EQ(k.verdict(blame), TGM_HANG_PROGRESSING);
 	EXPECT_EQ(blame, -1);
 }
+
+TEST(PreemptState, RequestsArmOnceUpdateVictimAndDrainCleanly)
+{
+	tgm_preempt_state s;
+	tgm_preempt_state_init(&s);
+	EXPECT_EQ(tgm_preempt_state_pending(&s), 0);
+	EXPECT_EQ(tgm_preempt_state_take(&s), -1);
+	EXPECT_EQ(tgm_preempt_state_request(&s, -1), 0);
+	EXPECT_EQ(tgm_preempt_state_request(&s, 7), 1);
+	EXPECT_EQ(tgm_preempt_state_pending(&s), 1);
+	EXPECT_EQ(tgm_preempt_state_request(&s, 9), 0);
+	EXPECT_EQ(tgm_preempt_state_take(&s), 9);
+	EXPECT_EQ(tgm_preempt_state_pending(&s), 0);
+	EXPECT_EQ(tgm_preempt_state_take(&s), -1);
+	EXPECT_EQ(tgm_preempt_state_request(&s, 0), 1);
+	EXPECT_EQ(tgm_preempt_state_take(&s), 0);
+	EXPECT_EQ(tgm_preempt_state_request(&s, 5), 1);
+	tgm_preempt_state_clear(&s);
+	EXPECT_EQ(tgm_preempt_state_pending(&s), 0);
+	EXPECT_EQ(tgm_preempt_state_take(&s), -1);
+}

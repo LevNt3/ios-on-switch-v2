@@ -25,10 +25,7 @@ struct PackedPlaneTargetTest: HWTest {
 
         var plane: Int { Int(format) - 588 }
         var channels: Int { plane + 1 }
-        var label: String {
-            let code = String(bytes: withUnsafeBytes(of: fourcc.bigEndian) { Array($0) }, encoding: .ascii) ?? "?"
-            return "\(format) over '\(code)' plane \(plane)"
-        }
+        var label: String { YcbcrTargetTest.fourccLabel(format, fourcc, suffix: " plane \(plane)") }
     }
 
     static let views: [View] = [
@@ -72,35 +69,20 @@ struct PackedPlaneTargetTest: HWTest {
     }
 
     func exercise(_ gpu: GPU, _ view: View) async throws -> (Found, String?) {
-        var made: CVPixelBuffer?
-        let attributes =
-            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
-        guard
-            CVPixelBufferCreate(
-                nil, YcbcrTargetTest.width, YcbcrTargetTest.height, view.fourcc, attributes, &made
-            ) == kCVReturnSuccess,
-            let buffer = made, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
-            let format = MTLPixelFormat(rawValue: view.format)
-        else { return (Found(), "no surface") }
-        let (w, h) = (
-            CVPixelBufferGetWidthOfPlane(buffer, view.plane), CVPixelBufferGetHeightOfPlane(buffer, view.plane)
-        )
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: view.plane) else {
-            return (Found(), "no texture")
-        }
+        guard let (buffer, texture) = YcbcrTargetTest.surfaceTexture(
+            gpu, fourcc: view.fourcc, format: view.format,
+            width: YcbcrTargetTest.width, height: YcbcrTargetTest.height,
+            plane: view.plane, planeSize: true
+        ), let format = MTLPixelFormat(rawValue: view.format)
+        else { return (Found(), "no surface or texture") }
+        let (w, h) = (texture.width, texture.height)
         let floats = try gpu.render(fragment: "texel_values", format: format)
         let halves = try gpu.render(fragment: "texel_halves", format: format)
         let reader = try gpu.render(fragment: "texel_read", format: .rgba32Float)
         let values = YcbcrTargetTest.values(w * h)
-        let halved = values.map { SIMD4<Float>(Float(Float16($0.x)), Float(Float16($0.y)), Float(Float16($0.z)), 1) }
-        let k = YcbcrTargetTest.clear
-        let clear = SIMD4<Float>(Float(k.red), Float(k.green), Float(k.blue), 1)
+        let clear = YcbcrTargetTest.clearFloat4
         let passes: [(MTLRenderPipelineState?, [SIMD4<Float>], YcbcrStore.Source)] = [
-            (nil, Array(repeating: clear, count: w * h), .clear), (halves, halved, .drawnHalf),
+            (nil, Array(repeating: clear, count: w * h), .clear), (halves, YcbcrTargetTest.halved(values), .drawnHalf),
             (floats, values, .drawnFloat),
         ]
         var found = Found()
@@ -131,27 +113,11 @@ struct PackedPlaneTargetTest: HWTest {
     /// into `first`.
     static func mismatches(
         _ buffer: CVPixelBuffer, _ plane: Int, _ codes: [UInt16], rows: Int, _ first: inout String
-    )
-        -> Int
-    {
+    ) -> Int {
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { return codes.count }
-        let pitch = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane), perRow = codes.count / rows
-        var wrong = 0
-        var words: [String] = []
-        for y in 0 ..< rows {
-            for x in 0 ..< ((perRow + 2) / 3) {
-                var want: UInt32 = 0
-                for i in 0 ..< 3 where 3 * x + i < perRow {
-                    want |= UInt32(codes[y * perRow + 3 * x + i]) << (10 * i)
-                }
-                let stored = base.loadUnaligned(fromByteOffset: y * pitch + 4 * x, as: UInt32.self)
-                wrong += stored == want ? 0 : 1
-                if y == 0 && x < 3 { words.append(String(stored, radix: 16)) }
-            }
-        }
-        first = words.joined(separator: ",")
-        return wrong
+        let result = YcbcrPackedTargetTest.packedPlaneMismatches(buffer, plane: plane, codes: codes, rows: rows)
+        first = result.first.joined(separator: ",")
+        return result.wrong
     }
 }

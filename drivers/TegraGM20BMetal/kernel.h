@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include "TegraGM20BABI.h"
+#include "TegraGM20BCdeABI.h"
 #include "TegraGM20BLayout.h"
 #include "surfaces.h"
 #include "shared_events.h"
@@ -73,6 +74,22 @@ struct KernelJob {
     const uint32_t *promises = nullptr;
     uint32_t promiseCount = 0;
     bool sameUses = false;
+    const TegraGM20BAbiJobZbcEntry *zbc = nullptr;
+    uint32_t zbcCount = 0;
+    bool hasZbc = false;
+};
+
+class ScopedJobZbc {
+public:
+    ScopedJobZbc(bool enabled, const TegraGM20BAbiJobZbcEntry *entries, uint32_t count);
+    ~ScopedJobZbc();
+    ScopedJobZbc(const ScopedJobZbc &) = delete;
+    ScopedJobZbc &operator=(const ScopedJobZbc &) = delete;
+
+private:
+    bool prevEnabled_ = false;
+    const TegraGM20BAbiJobZbcEntry *prevEntries_ = nullptr;
+    uint32_t prevCount_ = 0;
 };
 
 class Kernel;
@@ -130,7 +147,8 @@ public:
 
     bool allocControl(uint64_t bytes, Bo &bo, ControlUse use)
     {
-        return alloc(bytes, true, bo, 0, 0x10000, controlMapping(use) == ControlMapping::Volatile, true);
+        return alloc(bytes, true, bo, 0, 0x10000, controlMapping(use) == ControlMapping::Volatile, true,
+                     controlCpuMapped(use));
     }
 
     // Wires [addr, addr + bytes) of this task (whole pages) and binds them; bo.va/bo.cpu name addr itself.
@@ -185,6 +203,11 @@ public:
         return (info_.flags & TegraGM20BInfoPackImage) != 0;
     }
 
+    bool supportsPackCpuWire() const
+    {
+        return packCpuWire_;
+    }
+
     bool supportsBoPark() const
     {
         return (info_.flags & TegraGM20BInfoBoPark) != 0;
@@ -193,6 +216,11 @@ public:
     bool supportsSameUses() const
     {
         return sameUses_;
+    }
+
+    bool supportsJobZbc() const
+    {
+        return (info_.flags & TegraGM20BInfoJobZbc) != 0;
     }
 
     int park(uint64_t handle, bool guardNone);
@@ -205,6 +233,8 @@ public:
 
     int packImageMap(const TegraGM20BAbiPackCpuRange *cpuRanges, uint32_t cpuRangeCount,
                      TegraGM20BAbiPackImageMapReply &reply);
+    int packImageWireCpu(const TegraGM20BAbiPackCpuRange *cpuRanges, uint32_t cpuRangeCount,
+                         TegraGM20BAbiPackImageMapReply &reply);
 
     // One VmBind: `bo` whole at `va`, a reservation's granule, and [va + bo.bytes, va + bytes) sparse (whole pages). BoFree
     // unbinds only the BO's own binding: unbind [va, va + bytes) before releasing the reservation
@@ -396,6 +426,7 @@ private:
     bool tunnel_ = false;
     bool volatileWrites_ = false;
     bool sameUses_ = false;
+    bool packCpuWire_ = false;
     FreeObserver *freeObserver_ = nullptr;
     // A SurfaceWrites failed: imports stop saying the GPU only samples them.
     std::atomic<bool> importsWritten_{false};

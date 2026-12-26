@@ -114,7 +114,8 @@ OSStatus avd_start_tile_session(VTVideoDecoderRef ref, VTTileDecoderSession sess
 OSStatus avd_decode_tile(VTVideoDecoderRef ref, int64_t frameID, CMSampleBufferRef sample, VTInt32Point tile,
                          VTInt32Size size, CVPixelBufferRef canvas, VTInt32Point offset, VTDecodeFrameFlags flags,
                          VTDecodeInfoFlags *info);
-// A decoded tile picture into its canvas, and its answer once its job is done (both on the decoding thread, inside
+OSStatus avd_finish_delayed_tiles(VTVideoDecoderRef ref);
+// A decoded tile picture placed into its canvas and queued onto the emitter (on the decoding thread, inside
 // avd_decode_tile).
 void *avd_tile_decoded(Decoder *d, const H264Picture *picture);
 void avd_tile_emit(Decoder *d, Output *out);

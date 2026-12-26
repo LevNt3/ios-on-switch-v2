@@ -36,9 +36,7 @@ struct CompletionFlipTest: HWTest {
         let (before, unread) = Self.totals()
         let promisesBefore = try? PromiseTotals.read()
         guard !before.isEmpty else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(KernelSysctl.unreadable("kern.switch_flips_*", unread, flag: "--//bazel:stats_frame"), metrics)
+            return KernelSysctl.skipOutcome("kern.switch_flips_*", unread, flag: "--//bazel:stats_frame")
         }
         let done = Waiter<Bool>()
         let recorder = await context.onStage(fullScreen: true) { stage -> PacingRecorder in
@@ -108,16 +106,7 @@ struct CompletionFlipTest: HWTest {
         return DisplayWindowApertureReply(bytes)
     }
 
-    /// kern.switch_flips_* by name, and the errno of the first that could not be read.
     static func totals() -> (values: [String: Int], unread: Int32) {
-        var values: [String: Int] = [:]
-        var unread: Int32 = 0
-        for name in counters {
-            switch KernelSysctl.integer("kern.switch_flips_" + name, as: Int32.self) {
-            case .value(let value): values[name] = Int(value)
-            case .failed(let error): if unread == 0 { unread = error }
-            }
-        }
-        return (values, unread)
+        KernelSysctl.totals(counters) { "kern.switch_flips_" + $0 }
     }
 }

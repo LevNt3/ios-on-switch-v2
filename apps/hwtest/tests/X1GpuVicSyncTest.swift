@@ -46,11 +46,7 @@ struct X1GpuVicSyncTest: HWTest {
         let counted = Self.promiseCounts(connection)
         let began = DispatchTime.now()
         let draw = try gpu.commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             var seeded: (UInt32, UInt32, Float, UInt32) = (0, Self.spin, 0, 0)
@@ -96,19 +92,29 @@ struct X1GpuVicSyncTest: HWTest {
         return nil
     }
 
-    /// RGBA codes of a sampled texel
-    static func codes(_ t: SIMD4<Float>) -> [Int] { (0 ..< 4).map { Int((t[$0] * 255).rounded()) } }
-
-    static func near(_ a: [Int], _ b: [Int]) -> Bool { zip(a, b).allSatisfy { abs($0 - $1) <= 2 } }
-
     static func classify(_ texels: [SIMD4<Float>]) -> (stale: Int, unwritten: Int, torn: Int) {
-        let want = (0 ..< 4).map { Int((drawn[$0] * 255).rounded()) }
-        let rgba = { (bgra: [UInt8]) in [Int(bgra[2]), Int(bgra[1]), Int(bgra[0]), Int(bgra[3])] }
+        let scale = SIMD4<Float>(repeating: 255)
+        let lo = SIMD4<Float>(repeating: -2)
+        let hi = SIMD4<Float>(repeating: 2)
+        let want = (drawn * scale).rounded(.toNearestOrAwayFromZero)
+        let staleRgba = SIMD4<Float>(Float(stale[2]), Float(stale[1]), Float(stale[0]), Float(stale[3]))
+        let unwrittenRgba = SIMD4<Float>(
+            Float(unwritten[2]),
+            Float(unwritten[1]),
+            Float(unwritten[0]),
+            Float(unwritten[3])
+        )
+        let near = { (a: SIMD4<Float>, b: SIMD4<Float>) -> Bool in
+            let d = a - b
+            return all((d .>= lo) .& (d .<= hi))
+        }
         var reading = (stale: 0, unwritten: 0, torn: 0)
-        for t in texels.map(codes) where !near(t, want) {
-            if near(t, rgba(stale)) {
+        for t in texels {
+            let c = (t * scale).rounded(.toNearestOrAwayFromZero)
+            if near(c, want) { continue }
+            if near(c, staleRgba) {
                 reading.stale += 1
-            } else if near(t, rgba(unwritten)) {
+            } else if near(c, unwrittenRgba) {
                 reading.unwritten += 1
             } else {
                 reading.torn += 1
@@ -125,8 +131,8 @@ struct X1GpuVicSyncTest: HWTest {
             == kCVReturnSuccess, let buffer = made
         else { throw TestFailure("no \(width)x\(height) BGRA pixel buffer") }
         CVPixelBufferLockBaseAddress(buffer, [])
-        let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
-        for i in 0 ..< (CVPixelBufferGetBytesPerRow(buffer) * height) { base[i] = fill[i % 4] }
+        var pattern = (fill[0], fill[1], fill[2], fill[3])
+        memset_pattern4(CVPixelBufferGetBaseAddress(buffer)!, &pattern, CVPixelBufferGetBytesPerRow(buffer) * height)
         CVPixelBufferUnlockBaseAddress(buffer, [])
         return buffer
     }
@@ -135,12 +141,13 @@ struct X1GpuVicSyncTest: HWTest {
         guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else {
             throw TestFailure("a pixel buffer without an IOSurface")
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
-            mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            CVPixelBufferGetWidth(buffer),
+            CVPixelBufferGetHeight(buffer),
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture over the BGRA surface")
         }

@@ -12,6 +12,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "SwitchVICProbeCommon.h"
 #include "TegraVICConfig.h"
 
 #define SWITCH_VIC_LAYOUT_PROBE_MAGIC 0x56424c4bu  // 'VBLK'
@@ -247,14 +248,7 @@ inline bool clean(const SwitchVICLayoutResult &r)
 
 inline void summarise(SwitchVICLayoutProbeReply *reply)
 {
-    reply->controlsClean = reply->count >= kControls;
-    reply->cleanCases = 0;
-    for (uint32_t i = 0; i < reply->count; i++) {
-        if (clean(reply->results[i]))
-            reply->cleanCases |= 1u << i;
-        else if (i < kControls)
-            reply->controlsClean = 0;
-    }
+    switch_vic_probe_summarise(reply, (1u << kControls) - 1u, clean);
 }
 
 }  // namespace switch_vic_layout_probe

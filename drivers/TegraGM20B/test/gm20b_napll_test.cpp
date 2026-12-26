@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
+#include "bazel/testing/source_text.h"
+
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <fstream>
 #include <map>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -164,14 +164,6 @@ uint32_t encodeCalibFuse(uint32_t rev, uint32_t slope_mv, uint32_t slope_uv_frac
 	const uint32_t mid = (slope_uv_frac & 0x3ffu) << 14;
 	const uint32_t lo = ((offs_mv & 0x3ffu) << 4) | (offs_100uv & 0xfu);
 	return hi | mid | lo;
-}
-
-std::string readText(const char *path)
-{
-	std::ifstream file(path, std::ios::binary);
-	std::stringstream text;
-	text << file.rdbuf();
-	return text.str();
 }
 
 TEST(Gm20bNapll, ChipsetTablesMatchL4tB1AndC1)
@@ -434,7 +426,8 @@ TEST(Gm20bNapll, RunningCheckHandlesBothFixedAndNapllModes)
 
 TEST(Gm20bNapll, GpuClockAndSleepWireNapllLifecycle)
 {
-	const std::string clock = readText(GPU_CLOCK_C);
+	using switch_ios::test::SourceText;
+	const std::string clock = SourceText("../gpu_clock.c");
 	EXPECT_NE(clock.find("GPU_NAPLL_TARGET_KHZ 921600u"), std::string::npos);
 	EXPECT_NE(clock.find("chipset == TGM_CHIPSET_GM20B_C1"), std::string::npos);
 	EXPECT_NE(clock.find("if (!ret && uv != ceil_uv)"), std::string::npos);
@@ -443,7 +436,7 @@ TEST(Gm20bNapll, GpuClockAndSleepWireNapllLifecycle)
 	EXPECT_NE(clock.find("tgm_napll_cfg_running("), std::string::npos);
 	EXPECT_NE(clock.find("tgm_clk_suspend("), std::string::npos);
 
-	const std::string power = readText(GPU_POWER_C);
+	const std::string power = SourceText("../gpu_power.c");
 	const size_t susp = power.find("tgm_clk_suspend(device);");
 	const size_t fini = power.find("nvkm_device_fini(device, NVKM_SUSPEND)");
 	ASSERT_NE(susp, std::string::npos);

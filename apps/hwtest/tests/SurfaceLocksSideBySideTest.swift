@@ -190,12 +190,10 @@ struct SurfaceLocksSideBySideTest: GPUPathTest {
         _ commands: MTLCommandBuffer, _ target: MTLTexture, _ pipeline: MTLRenderPipelineState, _ colour: [Float],
         draws: Int
     ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
+        ))!
         encoder.setRenderPipelineState(pipeline)
         var corners = GPU.pixelQuad(0, 0, side, side, width: side, height: side)
         encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
@@ -206,11 +204,7 @@ struct SurfaceLocksSideBySideTest: GPUPathTest {
     }
 
     static func target(_ gpu: GPU, pitch: Bool) throws -> Target {
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: side, .height: side, .bytesPerElement: 4, .bytesPerRow: side * 4, .allocSize: side * side * 4,
-            .pixelFormat: 0x4247_5241,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface not made") }
+        let surface = try GPU.makeBGRA8Surface(width: side, height: side)
         if pitch {
             surface.lock(options: [], seed: nil)
             surface.unlock(options: [], seed: nil)
@@ -222,11 +216,7 @@ struct SurfaceLocksSideBySideTest: GPUPathTest {
     }
 
     static func texture(_ gpu: GPU, _ surface: IOSurface, _ usage: MTLTextureUsage) throws -> MTLTexture {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
+        let descriptor = MTLTextureDescriptor.texture2D(.bgra8Unorm, side, side, usage: usage, storage: .shared)
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture over the IOSurface")
         }

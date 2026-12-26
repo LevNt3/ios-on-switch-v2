@@ -11,7 +11,6 @@
 @public
     std::vector<SwitchMetalSubCommand> _log;
     __weak SwitchMetalRenderEncoder *_encoder;
-    MTLRenderPassDescriptor *_pass;  // its encoder's copy of the pass, which its OpRender names
 }
 @end
 
@@ -22,27 +21,20 @@
 // facts load as the parallel pass at the first and store as it at each
 static void seam(SwitchMetalSubRecorder *s, MTLRenderPassDescriptor *parallel, size_t at, size_t count)
 {
+    (void)count;
     SwitchMetalPass &pass = s->_passes[0];
-    MTLRenderPassDescriptor *own = s->_pass;
     for (unsigned j = 0; j < 8; j++) {
         if (!pass.color[j].texture)
             continue;
         const MTLLoadAction load = parallel.colorAttachments[j].loadAction;
         const MTLStoreAction store = parallel.colorAttachments[j].storeAction;
-        own.colorAttachments[j].loadAction = MTLLoadAction(gm20b::seamLoad(uint8_t(load), at));
-        own.colorAttachments[j].storeAction = MTLStoreAction(gm20b::seamStore(uint8_t(store), at, count));
         pass.color[j].load = MTLLoadAction(gm20b::seamLoad(uint8_t(load), at));
         pass.color[j].store = store;
     }
-    MTLRenderPassAttachmentDescriptor *aspects[2][2] = {{own.depthAttachment, parallel.depthAttachment},
-                                                        {own.stencilAttachment, parallel.stencilAttachment}};
-    for (auto &[mine, theirs] : aspects)
-        if (mine.texture) {
-            mine.loadAction = MTLLoadAction(gm20b::seamLoad(uint8_t(theirs.loadAction), at));
-            mine.storeAction = MTLStoreAction(gm20b::seamStore(uint8_t(theirs.storeAction), at, count));
-        }
-    pass.depthLoad = own.depthAttachment.loadAction;
-    pass.stencilLoad = own.stencilAttachment.loadAction;
+    if (pass.zeta[0].texture)
+        pass.depthLoad = MTLLoadAction(gm20b::seamLoad(uint8_t(parallel.depthAttachment.loadAction), at));
+    if (pass.zeta[1].texture)
+        pass.stencilLoad = MTLLoadAction(gm20b::seamLoad(uint8_t(parallel.stencilAttachment.loadAction), at));
     pass.continues = at > 0;
 }
 
@@ -55,7 +47,8 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
         gm20bUseResidencySet(cb, set);
     const size_t chunkBase = cb->_bytes.chunks.size(), passBase = cb->_passes.size(), shadowBase = cb->_shadow.size();
     cb->_shadow.append(s->_shadow.ownData(), s->_shadow.ownData() + s->_shadow.size());
-    cb->_borderSamplers |= s->_borderSamplers;
+    if (s->_borderSamplers)
+        cb->_borderSamplers.raise();
     if (!s->_bytes.chunks.empty()) {
         cb->_bytes.chunks.append(s->_bytes.chunks.ownData(), s->_bytes.chunks.ownData() + s->_bytes.chunks.size());
         cb->_bytes.at = cb->_bytes.chunks.size();  // a later setBytes takes a chunk of its own: these are full
@@ -64,8 +57,10 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
         s->_bytes = {};
     }
     cb->_passes.append(s->_passes.ownData(), s->_passes.ownData() + s->_passes.size());
-    cb->_sampledShadows |= s->_sampledShadows;
-    cb->_standIns |= s->_standIns;
+    if (s->_sampledShadows)
+        cb->_sampledShadows.raise();
+    if (s->_standIns)
+        cb->_standIns.raise();
     if (!cb->_pred0 && s->_pred0) {
         cb->_pred0 = s->_pred0;
         cb->_predA = s->_predA;
@@ -102,9 +97,7 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
     s->_queue = _cb->_queue;
     s->_status.store(MTLCommandBufferStatusNotEnqueued, std::memory_order_relaxed);
     SwitchMetalRenderEncoder *e = (SwitchMetalRenderEncoder *)[s renderCommandEncoderWithDescriptor:_descriptor];
-    gm20bOwnPass(e);  // its seam changes its pass's loads and stores
     s->_encoder = e;
-    s->_pass = e->_pass;
     _subs.push_back(s);
     return e;
 }
@@ -195,15 +188,15 @@ static void splice(SwitchMetalCommandBuffer *cb, SwitchMetalSubRecorder *s)
 
 @end
 
-bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at)
+bool gm20bContinuesPass(SwitchMetalCommandBuffer *cb, size_t at, size_t limit)
 {
-    return at < cb->_plan.size() && cb->_plan.operation(at).op == OpRender &&
+    return at < limit && at < cb->_plan.size() && cb->_plan.operation(at).op == OpRender &&
            cb->_passes[cb->_plan.legacy(at).x].continues;
 }
 
-bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin)
+bool gm20bGroupedPass(SwitchMetalCommandBuffer *cb, size_t begin, size_t limit)
 {
-    return gm20bContinuesPass(cb, begin) || gm20bContinuesPass(cb, cb->_plan.encoderEnd(begin));
+    return gm20bContinuesPass(cb, begin, limit) || gm20bContinuesPass(cb, cb->_plan.encoderEnd(begin), limit);
 }
 
 // A draw on a sub-encoder after its parallel encoder ended is Metal's validation error, which an M4 Max with validation

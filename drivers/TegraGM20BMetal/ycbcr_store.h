@@ -13,11 +13,11 @@
 
 namespace gm20b {
 
-// The format a pass of the driver renders such an attachment's texels into, its pipelines made for it in the attachment's
-// place: RGBA32Float, the fragment's floats as they are, which the store states read as halves rounded as Metal holds them. An
-// RGBA16Float target would hold them rounded toward zero on the GM20B (HW Test metal.rgba16f_rounding: 0.5 - 2^-13 stored as
-// 0x37ff). A pass's stand-in is a memoryless attachment: its backing is the pass's, read by the store passes after it.
+// 8-bit YCbCr targets keep RGBA32Float (125) because Metal holds drawn floats rounded to nearest-even half while GM20B's
+// RGBA16Float ROP rounds toward zero; 10-bit YCbCr targets hold drawn floats toward zero (ycbcr_store_rule.h), matching
+// GM20B's RGBA16Float (115) ROP bit-for-bit.
 constexpr uint32_t kYcbcrTargetStandIn = 125;
+constexpr uint32_t kYcbcr10TargetStandIn = 115;
 
 // The fragment buffer slot the _srgb store states read pack/srgb_encode.h from (Device::srgbEncodeTable)
 constexpr uint32_t kSrgbEncodeSlot = 1;
@@ -29,9 +29,14 @@ inline uint32_t packedPlaneChannels(uint32_t pixelFormat)
     return pixelFormat == 588 ? 1 : pixelFormat == 589 ? 2 : 0;
 }
 
-// The format a pass renders an attachment of `pixelFormat` into, its pipelines made for it: the YCbCr formats' stand-in, or
-// a packed plane's R32Float or RG32Float. A fragment function returns no fewer components than its attachment's format has
-// (Metal's pipeline error, which m2v refuses), and R10Unorm_PACKED's and RG10Unorm_PACKED's return one or two.
+inline bool ycbcrTenBitFormat(uint32_t pixelFormat)
+{
+    return (pixelFormat >= 504 && pixelFormat <= 510) || (pixelFormat >= 524 && pixelFormat <= 530) ||
+           (pixelFormat >= 543 && pixelFormat <= 548);
+}
+
+// The format a pass renders an attachment of `pixelFormat` into, its pipelines made for it: RGBA16Float for 10-bit YCbCr,
+// RGBA32Float for 8-bit YCbCr, or a packed plane's R32Float or RG32Float.
 inline uint32_t ycbcrStandInFormat(uint32_t pixelFormat)
 {
     switch (packedPlaneChannels(pixelFormat)) {
@@ -40,7 +45,7 @@ inline uint32_t ycbcrStandInFormat(uint32_t pixelFormat)
     case 2:
         return 105;  // RG32Float
     default:
-        return kYcbcrTargetStandIn;
+        return ycbcrTenBitFormat(pixelFormat) ? kYcbcr10TargetStandIn : kYcbcrTargetStandIn;
     }
 }
 

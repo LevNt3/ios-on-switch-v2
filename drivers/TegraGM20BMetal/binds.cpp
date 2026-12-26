@@ -18,12 +18,12 @@ void RenderEncoder::setBytes(int stage, uint32_t slot, const void *bytes, uint32
     uint64_t va;
     const uint32_t chunk = (length + kUboChunk - 1) & ~(kUboChunk - 1);
     uint8_t *m = dev_->alloc(dev_->upload_, chunk ? chunk : kUboChunk, kUboChunk, va);
-    memcpy(m, bytes, length);
-    memset(m + length, 0, (chunk ? chunk : kUboChunk) - length);
-    bufs_[stage][slot] = {va, length, nullptr, 0,
-                          m};  // m2v binds the Metal length (its upload chunks are 256-byte aligned)
-    bufs_[stage][slot].resourceVa = dev_->upload_.bo.va;
-    bufs_[stage][slot].named = true;
+    if (length)
+        memcpy(m, bytes, length);
+    const uint32_t aligned = length ? (length + 15u) & ~15u : 16u;
+    if (aligned > length)
+        memset(m + length, 0, aligned - length);
+    bufs_[stage - 1][slot] = {va, nullptr, 0, m, dev_->upload_.bo.va, length, true};
     bufferMoved(stage, slot);
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.uploadBytes += chunk);
 }
@@ -33,11 +33,11 @@ void RenderEncoder::setBytesAt(int stage, uint32_t slot, uint64_t va, uint32_t l
 {
     if (slot >= 31 || stage < 1 || stage > 2)
         return;
-    const Bound &old = bufs_[stage][slot];
+    const Bound &old = bufs_[stage - 1][slot];
     const uint64_t resourceVa = allocation ? allocation->va : va;
     if (old.va == va && old.size == length && !old.buffer && old.cpu == cpu && old.resourceVa == resourceVa)
         return;
-    bufs_[stage][slot] = {va, length, nullptr, 0, cpu, resourceVa, allocation != nullptr};
+    bufs_[stage - 1][slot] = {va, nullptr, 0, cpu, resourceVa, length, allocation != nullptr};
     if (allocation) {
         cb_->use(*allocation, false);
         if (allocation->hostVisible && !allocation->wc)
@@ -50,47 +50,46 @@ void RenderEncoder::setBuffer(int stage, uint32_t slot, const Buffer *b, uint64_
 {
     if (slot >= 31 || stage < 1 || stage > 2)
         return;
-    const Bound next =
-        b ? Bound{b->va + offset, uint32_t(std::min<uint64_t>(b->length - std::min(offset, b->length), 0xffffffffu)), b,
-                  offset, b->cpu && offset < b->length ? b->cpu + offset : nullptr}
-          : Bound{};
-    const Bound &old = bufs_[stage][slot];
+    const Bound next = b ? Bound{b->va + offset,
+                                 b,
+                                 offset,
+                                 b->cpu && offset < b->length ? b->cpu + offset : nullptr,
+                                 0,
+                                 uint32_t(std::min<uint64_t>(b->length - std::min(offset, b->length), 0xffffffffu)),
+                                 false}
+                         : Bound{};
+    const Bound &old = bufs_[stage - 1][slot];
     if (old.va == next.va && old.size == next.size && old.buffer == next.buffer && old.offset == next.offset &&
         old.cpu == next.cpu)
         return;
-    bufs_[stage][slot] = next;
+    bufs_[stage - 1][slot] = next;
     bufferMoved(stage, slot);
 }
 
 void RenderEncoder::setBufferOffset(int stage, uint32_t slot, uint64_t offset)
 {
-    if (slot >= 31 || stage < 1 || stage > 2 || !bufs_[stage][slot].buffer)
+    if (slot >= 31 || stage < 1 || stage > 2 || !bufs_[stage - 1][slot].buffer)
         return;
-    setBuffer(stage, slot, bufs_[stage][slot].buffer, offset);
+    setBuffer(stage, slot, bufs_[stage - 1][slot].buffer, offset);
 }
 
-void RenderEncoder::setScissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+void RenderEncoder::setScissorReachSlow(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
-    if (reachStep_) {
-        reachScissor_[0] = x, reachScissor_[1] = y, reachScissor_[2] = w, reachScissor_[3] = h;
-        const double *v = reachViewport_;
-        if (scissorOutsideViewport(x, y, w, h, v[0], v[1], v[2], v[3]))
-            w = h = 0;
-        const Rect r = reachScissor(x, y, w, h, reachW_, reachH_, reachStep_);
-        x = r.x0, y = r.y0, w = r.x1 - r.x0, h = r.y1 - r.y0;
-    }
-    // a rectangle past the render area is clipped to it, as plain Metal clips it (m2v render_state.rs `set_scissors`)
+    reachScissor_[0] = x, reachScissor_[1] = y, reachScissor_[2] = w, reachScissor_[3] = h;
+    const double *v = reachViewport_;
+    if (scissorOutsideViewport(x, y, w, h, v[0], v[1], v[2], v[3]))
+        w = h = 0;
+    const Rect r = reachScissor(x, y, w, h, reachW_, reachH_, reachStep_);
+    x = r.x0, y = r.y0, w = r.x1 - r.x0, h = r.y1 - r.y0;
     const uint32_t x0 = std::min(x, areaW_), y0 = std::min(y, areaH_);
     w = uint32_t(std::min<uint64_t>(uint64_t(x) + w, areaW_)) - x0;
     h = uint32_t(std::min<uint64_t>(uint64_t(y) + h, areaH_)) - y0;
-    x = x0;
-    y = y0;
-    sc_[0] = x;
-    sc_[1] = y;
+    sc_[0] = x0;
+    sc_[1] = y0;
     sc_[2] = w;
     sc_[3] = h;
-    scissor_[0] = (x + w) << 16 | x;
-    scissor_[1] = (y + h) << 16 | y;
+    scissor_[0] = (x0 + w) << 16 | x0;
+    scissor_[1] = (y0 + h) << 16 | y0;
     scissorDirty_ = true;
     views_.scissors = 1;
 }
@@ -130,6 +129,9 @@ void RenderEncoder::setViewport(double x, double y, double w, double h, double z
         setScissor(c[0], c[1], c[2], c[3]);
     }
     viewportDirty_ = true;
+    defaultViewport_ = !reachStep_ && x == 0.0 && y == 0.0 && w == double(areaW_) && h == double(areaH_) &&
+                       znear == 0.0 && zfar == 1.0;
+    defaultViewportWordsReady_ = true;
     views_.viewports = 1;
 }
 
@@ -137,9 +139,12 @@ void RenderEncoder::setViewports(const double (*viewports)[6], uint32_t count)
 {
     count = std::clamp(count, 1u, kMaxViewports);
     setViewport(viewports[0][0], viewports[0][1], viewports[0][2], viewports[0][3], viewports[0][4], viewports[0][5]);
-    for (uint32_t j = 1; j < count; j++) {
-        viewportWords(viewports[j], views_.viewport[j]);
-        std::copy_n(viewports[j], 4, views_.vp[j]);
+    if (count > 1) {
+        ViewportArray::Extra &extra = views_.ensure();
+        for (uint32_t j = 1; j < count; j++) {
+            viewportWords(viewports[j], extra.viewport[j]);
+            std::copy_n(viewports[j], 4, extra.vp[j]);
+        }
     }
     views_.dirtyViewports |= ((1u << count) - 1) & ~1u;
     views_.viewports = count;
@@ -149,8 +154,11 @@ void RenderEncoder::setScissors(const uint32_t (*rects)[4], uint32_t count)
 {
     count = std::clamp(count, 1u, kMaxViewports);
     setScissor(rects[0][0], rects[0][1], rects[0][2], rects[0][3]);
-    for (uint32_t j = 1; j < count; j++)
-        views_.scissor[j] = scissorBox(rects[j], areaW_, areaH_);
+    if (count > 1) {
+        ViewportArray::Extra &extra = views_.ensure();
+        for (uint32_t j = 1; j < count; j++)
+            extra.scissor[j] = scissorBox(rects[j], areaW_, areaH_);
+    }
     views_.dirtyScissors |= ((1u << count) - 1) & ~1u;
     views_.scissors = count;
 }
@@ -161,6 +169,7 @@ void RenderEncoder::setBlendColor(const float rgba[4])
     memcpy(v, rgba, sizeof v);
     if (memcmp(v, blendColor_, sizeof v)) {
         memcpy(blendColor_, v, sizeof v);
+        coldDirty_ |= kColdBlend;
         blendColorDirty_ = true;
         spillDirty_ = true;
     }
@@ -172,6 +181,7 @@ void RenderEncoder::setDepthStencil(const DepthStencilState *s)
         return;  // a reach target has no depth or stencil
     dsState_ = s ? s : &DepthStencilState::metalDefault();
     ds_ = dsState_->desc();
+    coldDirty_ |= kColdDs;
     compatible_ = nullptr;
     dsDirty_ = true;
     spillDirty_ = true;
@@ -181,6 +191,7 @@ void RenderEncoder::setStencilReference(uint32_t front, uint32_t back)
 {
     stencilRef_[0] = front;
     stencilRef_[1] = back;
+    coldDirty_ |= kColdDs;
     dsDirty_ = true;
     spillDirty_ = true;
 }
@@ -188,6 +199,12 @@ void RenderEncoder::setStencilReference(uint32_t front, uint32_t back)
 void RenderEncoder::setDepthBias(float constant, float slope, float clamp)
 {
     depthBias_ = depthBiasFactors(constant, slope, clamp);
+    coldDirty_ |= kColdDepthBias;
+}
+
+const Texture *RenderEncoder::resolveNativeTexture(const Texture *texture)
+{
+    return cb_->readTexture(texture);
 }
 
 }  // namespace gm20b

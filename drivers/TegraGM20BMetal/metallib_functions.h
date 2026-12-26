@@ -3,9 +3,13 @@
 // a library and its functions need no m2v object until something only m2v answers is asked of them.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "MetallibEntries.h"
 #include "MetallibSlice.h"
@@ -43,6 +47,8 @@ struct MetallibFunctions {
     bool listed = false;                              // its whole function list read, which may name none
     std::unordered_map<std::string, uint32_t> types;  // each listed function's metalFunctionType (0: m2v answers it)
     std::unordered_map<std::string, uint8_t> tess;    // each patch function's TESS tag (MetallibEntries.h decodeTess)
+    std::unordered_map<std::string, std::pair<size_t, size_t>> bitcode;  // slice offset and byte length per function
+    std::map<std::string, std::array<uint8_t, 32>> airHashes;
     // In list order, as Metal's functionNames and externFunctionNames answer them (MetallibEntries.h kMetallibExternType)
     std::vector<std::string> names, externs;
 
@@ -53,20 +59,37 @@ struct MetallibFunctions {
         *this = {};
         if (!switch_metal::airSlice(file, length, at, size))
             return false;
-        const bool whole =
-            switch_metal::forEachMetallibEntry(file + at, size, [&](const switch_metal::MetallibEntry &e) {
-                types[e.name] = e.type ? metalFunctionType(*e.type) : 0;
-                if (e.tess)
-                    tess[e.name] = *e.tess;
-                (e.type == switch_metal::kMetallibExternType ? externs : names).push_back(e.name);
-                return true;
-            });
+        const uint8_t *air = file + at;
+        uint64_t bitcodeAt = 0, bitcodeBytes = 0;
+        bool bitcodeSectionOk = false;
+        if (size >= switch_metal::kMetallibHeaderBytes) {
+            memcpy(&bitcodeAt, air + 72, 8);
+            memcpy(&bitcodeBytes, air + 80, 8);
+            bitcodeSectionOk = bitcodeAt <= size && bitcodeBytes <= size - bitcodeAt;
+        }
+        bool allHashed = true;
+        const bool whole = switch_metal::forEachMetallibEntry(air, size, [&](const switch_metal::MetallibEntry &e) {
+            types[e.name] = e.type ? metalFunctionType(*e.type) : 0;
+            if (e.tess)
+                tess[e.name] = *e.tess;
+            if (bitcodeSectionOk && e.placed && e.bitcodeBytes && e.bitcodeOffset <= bitcodeBytes &&
+                e.bitcodeBytes <= bitcodeBytes - e.bitcodeOffset)
+                bitcode[e.name] = {size_t(bitcodeAt + e.bitcodeOffset), size_t(e.bitcodeBytes)};
+            if (!e.name.empty() && e.hash)
+                airHashes[e.name] = *e.hash;
+            else
+                allHashed = false;
+            (e.type == switch_metal::kMetallibExternType ? externs : names).push_back(e.name);
+            return true;
+        });
         if (!whole) {
             *this = {};
             return false;
         }
+        if (!allHashed)
+            airHashes.clear();
         listed = true;
-        slice = file + at;
+        slice = air;
         sliceBytes = size;
         return true;
     }

@@ -19,6 +19,18 @@ enum Disk {
     static func file(_ name: String) -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent(name)
     }
+
+    static func prepareFile(_ url: URL, size: Int, seed: Int) throws {
+        let block = block(1 << 20, seed: seed)
+        let fd = try open(url, write: true)
+        defer { close(fd) }
+        for offset in stride(from: 0, to: size, by: 1 << 20) {
+            let chunk = min(1 << 20, size - offset)
+            let wrote = block.withUnsafeBytes { pwrite(fd, $0.baseAddress, chunk, off_t(offset)) }
+            guard wrote == chunk else { throw TestFailure("short prepare write at \(offset)") }
+        }
+        fsync(fd)
+    }
 }
 
 struct SequentialStorageTest: HWTest {

@@ -139,10 +139,7 @@ extension GPUPathTest {
     public var bit: Int? { nil }
 
     public func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let connection = GPUConnection()
         var metrics = Metrics()
         let before: GPUPaths?
@@ -183,7 +180,8 @@ extension GPUPathTest {
             for counter in counters {
                 let taken = after.taken(counter, since: before)
                 metrics.set(counter, taken)
-                if taken <= 0 && !skippedCounters.contains(counter) { failures.append("no \(counter) while it ran") }
+                if taken <= 0 && !skippedCounters
+                    .contains(counter) { failures.append("no \(counter) while it ran") }
             }
         }
         metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)

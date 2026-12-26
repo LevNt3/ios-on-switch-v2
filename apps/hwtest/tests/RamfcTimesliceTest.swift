@@ -1,4 +1,3 @@
-import Darwin
 import HWTestCommon
 import HWTestCore
 import HWTestKit
@@ -17,38 +16,29 @@ struct RamfcTimesliceTest: HWTest {
     static let sysctl = "debug.switch_gpu_ramfc"
 
     func run(_ context: TestContext) async throws -> Outcome {
-        var run: Int32 = 1
-        guard sysctlbyname(Self.sysctl, nil, nil, &run, MemoryLayout<Int32>.size) == 0 else {
-            let error = errno
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(error))
-            return .skip(KernelSysctl.unreadable(Self.sysctl, error), metrics)
+        KernelSysctl.triggered(Self.sysctl) { line in
+            let fields = DcHost1xClassTest.fields(line)
+            let metrics = KernelLine.metrics(
+                fields,
+                keys: [
+                    "channels", "checked", "high", "mismatched", "first_chid", "first_ramfc", "first_expected",
+                    "flip_chid", "flip_from", "flip_to", "flip_read", "back_read", "flip_ret",
+                ]
+            )
+            return .judged(
+                [
+                    ("the probe channel's change and change back both ran (flip_ret = 0)", fields["flip_ret"] == "0"),
+                    (
+                        "the changed timeslice held through a job (flip_read = flip_to)",
+                        fields["flip_read"] != nil && fields["flip_read"] == fields["flip_to"]
+                    ),
+                    (
+                        "the timeslice changed back held through a job (back_read = flip_from)",
+                        fields["back_read"] != nil && fields["back_read"] == fields["flip_from"]
+                    ),
+                    ("every checked client channel reads its last write (mismatched = 0)", fields["mismatched"] == "0"),
+                ], metrics
+            )
         }
-        guard case .value(let line) = KernelSysctl.string(Self.sysctl) else {
-            return .skip(KernelSysctl.unreadable(Self.sysctl, errno), Metrics())
-        }
-        let fields = DcHost1xClassTest.fields(line)
-        var metrics = Metrics()
-        let keys = [
-            "channels", "checked", "high", "mismatched", "first_chid", "first_ramfc", "first_expected", "flip_chid",
-            "flip_from", "flip_to", "flip_read", "back_read", "flip_ret",
-        ]
-        for key in keys {
-            if let value = fields[key] { metrics.set(key, value) }
-        }
-        return .judged(
-            [
-                ("the probe channel's change and change back both ran (flip_ret = 0)", fields["flip_ret"] == "0"),
-                (
-                    "the changed timeslice held through a job (flip_read = flip_to)",
-                    fields["flip_read"] != nil && fields["flip_read"] == fields["flip_to"]
-                ),
-                (
-                    "the timeslice changed back held through a job (back_read = flip_from)",
-                    fields["back_read"] != nil && fields["back_read"] == fields["flip_from"]
-                ),
-                ("every checked client channel reads its last write (mismatched = 0)", fields["mismatched"] == "0"),
-            ], metrics
-        )
     }
 }

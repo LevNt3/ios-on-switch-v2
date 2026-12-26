@@ -44,11 +44,29 @@
 #include "surfaces.h"
 #include "tiled_cache.h"
 #include "turn_copy.h"
-#include "use_memo.h"
 #include "zcull_planes.h"
 #include "zeta.h"
 
 namespace gm20b {
+
+struct CommandBufferScratch {
+    DirtyRanges dirty;
+    SurfaceList surfaces;
+    ZcullPlanes zcullPlanes;
+    PassChain chain;
+    GeometrySnapshotPool geometryPool;
+    RenderEncoder render;
+    BlitEncoder blit;
+    SplitPassPlan splitPlan;
+    size_t splitPlanScannedTo = 0;
+    SplitBatchPlanner splitBatches;
+    SplitReuse splitReuse;
+    BufferWrites bufferWrites;
+    BufferWrites textureWrites;
+    uint32_t zcullSlotZFormat[4] = {~0u, ~0u, ~0u, ~0u};
+    HeldSegment heldSegmentAtBegin;
+    uint32_t scrubBlits = 0;
+};
 
 class CommandBuffer {
 public:
@@ -116,6 +134,7 @@ public:
     // at 2:1, nothing recorded
     bool resolveTwod(const Texture &multisampled, const Texture &into, bool exact = false, bool keepSamples = false,
                      uint32_t width = 0, uint32_t height = 0);
+    bool downsampleGlassBackdrop(const Texture &src, const Texture &dst, const GlassScaleDecision &decision);
     // `resolved`, a one-sample image of `multisampled`'s format, into each sample of it over the render area by the 2D
     // engine (BlitEncoder::spreadTwod); false: a format the 2D engine takes none of, nothing recorded
     bool spreadSamples(const Texture &resolved, const Texture &multisampled, uint32_t width, uint32_t height);
@@ -126,7 +145,7 @@ public:
     // `invalidate`: also dropped from the CPU's caches (memory the GPU writes, so no dirty line lands on it later).
     void clean(const void *cpu, uint64_t bytes, bool invalidate = false)
     {
-        dirty_.add(cpu, bytes, invalidate);
+        scratch_->dirty.add(cpu, bytes, invalidate);
     }
 
     // Bounded legal draw/dispatch batches, in channel order, without CPU waits between their Execs.
@@ -168,9 +187,25 @@ public:
     void requirePitch(const Import *source, bool writes);
     // An import required pitch after a texture over it was read through its native image
     bool pitchAfterNativeRead() const;
+
+    bool hasNativeReads() const
+    {
+        return !pitchImports_.empty() && (!nativeReads_.empty() || !nativeWrites_.empty());
+    }
+
     bool nativeReadsCurrent() const;
     void invalidateNativeReads();
     void releaseNativeReads();
+
+    void noteVolatileShaderInput()
+    {
+        volatileShaderInput_ = true;
+    }
+
+    void noteVolatileTexInput()
+    {
+        volatileTexInput_ = true;
+    }
 
     void internalCompletion()
     {
@@ -234,6 +269,16 @@ public:
     // a multisampled attachment's resolve by the 2D engine (probe_ops.h); false: none for its format or grid
     bool probeResolve(const Texture &multisampled, const Texture &into);
 #endif
+    HeldSegment heldSegment() const
+    {
+        return heldSegment_;
+    }
+
+    void restoreHeldSegment(const HeldSegment &held)
+    {
+        heldSegment_ = held;
+    }
+
     // Nothing of it is on the GPU any more: the rings get back what it took, the root table's shadow what it was. A carry
     // it resumed is lost (counted in zcull_carries_lost) and ends.
     void abandon();
@@ -246,7 +291,7 @@ public:
     void use(const Import *i, bool write)
     {
         if (i)
-            surfaces_.add(i->bo.handle, write);
+            scratch_->surfaces.add(i->bo.handle, write);
     }
 
     // Actual GPU addresses resolve through this connection's binding table in the addressed job ABI.
@@ -265,10 +310,46 @@ public:
 
     bool useMember(uint64_t va, uint64_t bytes, bool write, bool hostWritten);
     void useStorage(uint64_t va, uint64_t bytes, bool write, bool hostWritten, const ArenaStorage *arena);
+
     // `noted`: a write the command buffer's later reads must see (bufferWrites_); false where the GPU may write the
     // memory but no program of the draw does
-    void use(const Buffer &buffer, bool write, bool noted = true);
-    void use(const Texture &texture, bool write);
+    void use(const Buffer &buffer, bool write, bool noted = true)
+    {
+        if (__builtin_expect(!write && named_.alreadyRead(&buffer, buffer.va, buffer.length, buffer.import) &&
+                                 (!buffer.span.storage || !buffer.span.storage->multiKindGen),
+                             1)) {
+            SWITCH_METAL_ENCODE_COUNT(Uses);
+            return;
+        }
+        useBufferSlow(buffer, write, noted);
+    }
+
+    void use(const Texture &texture, bool write)
+    {
+        const auto range = texture.storageRange();
+        if (__builtin_expect(!write, 1)) {
+            if (__builtin_expect(named_.alreadyRead(&texture, texture.va, range.bytes, texture.import) &&
+                                     (!range.arena || !range.arena->multiKindGen),
+                                 1)) {
+                SWITCH_METAL_ENCODE_COUNT(Uses);
+                return;
+            }
+        } else if (__builtin_expect(named_.alreadyWritten(&texture, texture.va, range.bytes, texture.import) &&
+                                        !texture.import && !texture.callerPages && !range.hostVisible &&
+                                        (!range.arena || !range.arena->multiKindGen),
+                                    1)) {
+            if (!namingResources_) {
+                texture.noteWrite();
+                if (__builtin_expect(!scratch_->zcullPlanes.regions().empty(), 0))
+                    scratch_->zcullPlanes.wrote(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+                if (range.va || texture.va)
+                    scratch_->textureWrites.note(range.va ? range.va : texture.va, range.bytes ? range.bytes : 1);
+            }
+            SWITCH_METAL_ENCODE_COUNT(Uses);
+            return;
+        }
+        useTextureSlow(texture, write);
+    }
 
     // The range encode naming a range's resources ahead of its commands (the whole range at once, or an encoder as an
     // encode ahead enters it): no write in command order, so no depth's stored zcull region goes stale by it. The
@@ -281,7 +362,7 @@ public:
     // The depths' regions its passes stored so far (zcull_planes.h)
     const std::vector<ZcullStored> &zcullRegions() const
     {
-        return zcullPlanes_.regions();
+        return scratch_->zcullPlanes.regions();
     }
 
     // At its commit, the regions bit i of `kept` names (zcullRegions()' order) are stored and parked for the range of the
@@ -317,7 +398,10 @@ private:
     PushBatches segments_;
     BatchWork batchWork_;
     uint64_t batchLimit() const;
-    DirtyRanges dirty_;
+    std::unique_ptr<CommandBufferScratch> scratch_;
+    uint64_t zcullChannelGen_ = 0;
+    uint8_t zcullRegionCommitted_ = 0;
+    uint32_t zcullSlotZFormatCommitted_[4] = {~0u, ~0u, ~0u, ~0u};
     std::vector<Texture *> backings_;  // memoryless backings it uses
 
     struct HeapUse {
@@ -327,8 +411,6 @@ private:
 
     std::vector<HeapUse> heaps_;                        // useHeap's, each kept alive by the facade's command buffer
     void nameHeaps(std::unique_lock<gm20b::Mutex> &l);  // lock_ held
-    SurfaceList surfaces_;
-    ZcullPlanes zcullPlanes_;  // the depths' regions this command buffer's passes stored (zcull_planes.h)
     uint64_t zcullOwner_ = 0;  // the slots' owner (zcull_slots.h): its begin()'s, or the job whose regions it resumed
     const void *zcullTo_ = nullptr;
     uint64_t zcullFrom_ = 0;
@@ -343,11 +425,33 @@ private:
     std::vector<SetUse> memberUses_;
     uint32_t memberRemovals_ = 0;
     bool memberHostWritten_ = false;
+
     struct DirtyBuffer {
         const Buffer *buffer;
         uint64_t gen;
     };
+
+    struct DirtyTexture {
+        uint64_t id;
+        uint64_t gen;
+    };
+
+    struct DirtyImport {
+        const Import *import;
+        uint64_t gen;
+        uint32_t seed;
+        bool updateSeed;
+    };
+
+    struct DirtyHeap {
+        const HeapMembers *heap;
+        uint64_t gen;
+    };
+
     std::vector<DirtyBuffer> dirtyBuffers_;
+    std::vector<DirtyTexture> dirtyTextures_;
+    std::vector<DirtyImport> dirtyImports_;
+    std::vector<DirtyHeap> dirtyHeaps_;
     bool arenaKindInvalidate_ = false;
     bool pendingKindSwitch_ = false;
     uint32_t kindSwitchGen_ = 0;
@@ -357,8 +461,23 @@ private:
     bool passBufferWrites_ = false;
     bool prevBufferWrites_ = false;
     bool passShaderFlushed_ = false;
+    bool pendingShaderFlush_ = false;
     bool computeReleased_ = false;
     bool tiledCacheDirty_ = false;
+    uint64_t geometryRevision_ = 0;
+    uint64_t entryChannelGen_ = 0;
+    bool entryNeedsShaderData_ = true;
+    bool entryNeedsTexData_ = true;
+    uint64_t computeTicInvalidated_ = 0, computeTscInvalidated_ = 0, computeHeaderGen_ = 0;
+    uint64_t computeTicBefore_ = 0, computeTscBefore_ = 0, computeHeaderGenBefore_ = 0;
+    bool computeHeaderUpdated_ = false;
+#if !SWITCH_METAL_DIAGNOSTICS
+    BandRate *releaseRate_ = nullptr;
+    uint64_t releaseUnits_ = 0;
+    uint32_t releaseBands_ = 0;
+    uint64_t releaseOtherKnownNs_ = 0;
+    bool releaseAmbiguous_ = false;
+#endif
     std::map<uint64_t, KindRanges> cbArenaKinds_;
     std::map<uint64_t, uint64_t> cbCrossSeen_;
     bool hasEncodedWork() const;
@@ -378,17 +497,94 @@ private:
         noteArenaKindSlow(arena);
     }
 
+    RenderEncoder *finishRenderBegin(RenderEncoder &e, bool hasStoredDontCare, bool hasStoredClear, bool hasNarrowable);
+
+    class UseStampTracker {
+    public:
+        UseStampTracker()
+        {
+            clear();
+        }
+
+        void clear()
+        {
+            static std::atomic<uint64_t> next{1};
+            epoch_ = next.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        bool alreadyRead(const Buffer *buffer, uint64_t va, uint64_t bytes, const void *import) const
+        {
+            return buffer->useEpoch == epoch_ && (buffer->useAccess & 1u) != 0 && buffer->useVa == va &&
+                   buffer->useBytes == bytes && buffer->useImport == import;
+        }
+
+        bool alreadyRead(const Texture *texture, uint64_t va, uint64_t bytes, const void *import) const
+        {
+            const UseStamp &s = texture->useStamp;
+            return s.epoch == epoch_ && (s.access & 1u) != 0 && s.va == va && s.bytes == bytes && s.import == import;
+        }
+
+        bool alreadyWritten(const Texture *texture, uint64_t va, uint64_t bytes, const void *import) const
+        {
+            const UseStamp &s = texture->useStamp;
+            return s.epoch == epoch_ && (s.access & 2u) != 0 && s.va == va && s.bytes == bytes && s.import == import;
+        }
+
+        bool named(const Buffer *buffer, uint64_t va, uint64_t bytes, const void *import, bool write) const
+        {
+            const uint8_t bit = write ? 2u : 1u;
+            if (buffer->useEpoch == epoch_ && buffer->useVa == va && buffer->useBytes == bytes &&
+                buffer->useImport == import) {
+                if (buffer->useAccess & bit)
+                    return true;
+                buffer->useAccess |= bit;
+                return false;
+            }
+            buffer->useEpoch = epoch_;
+            buffer->useVa = va;
+            buffer->useBytes = bytes;
+            buffer->useImport = import;
+            buffer->useAccess = bit;
+            return false;
+        }
+
+        bool named(const Texture *texture, uint64_t va, uint64_t bytes, const void *import, bool write) const
+        {
+            const uint8_t bit = write ? 2u : 1u;
+            const UseStamp &s = texture->useStamp;
+            if (s.epoch == epoch_ && s.va == va && s.bytes == bytes && s.import == import) {
+                if (s.access & bit)
+                    return true;
+                s.access |= bit;
+                return false;
+            }
+            s.epoch = epoch_;
+            s.va = va;
+            s.bytes = bytes;
+            s.import = import;
+            s.access = bit;
+            return false;
+        }
+
+    private:
+        uint64_t epoch_ = 0;
+    };
+
+    void useBufferSlow(const Buffer &buffer, bool write, bool noted);
+    void useTextureSlow(const Texture &texture, bool write);
     void noteArenaKindSlow(const ArenaStorage *arena);
-    UseMemo named_;  // (use_memo.h)
+    UseStampTracker named_;
     JobVisibility visibility_ = JobVisibility::Legacy;
     bool externalWrites_ = false;
     bool volatileWrites_ = false;
+    bool volatileShaderInput_ = false;
+    bool volatileTexInput_ = false;
+    uint8_t zcullRegion_ = 0;  // 0: unknown, 1: off (0x3f), 2: active (0)
     // the Shared spans its front fills (Device::scrubInto); its closing job, the one that ends Volatile or External,
     // is the one they wait for
     std::vector<Scrub> scrubs_;
     EventPublication publication_;
     BarrierEngine lastEngine_ = BarrierEngine::None;  // the engine of the work encoded last (barrier_forms.h)
-    PassChain chain_;                                 // the passes since the last drain (pass_hazard.h)
 
     // the forms a probe forced (probe_forms.h), else the rules'
     BarrierForms barrierForms() const
@@ -406,16 +602,22 @@ private:
     bool splitCapturing_ = false;  // the device's capture was armed at begin(): its draws may take a record
     std::vector<SplitCaptureRecord> splitCaptures_;
 
+#if SWITCH_METAL_DIAGNOSTICS
     // the encode's per-draw and per-bind counts, kept plainly and added to the device's at the next begin(): an atomic
     // add per draw for each was a measurable share of a debug build's draw
     struct DrawCounts {
-        uint64_t uploadBytes = 0, segmentBinds = 0, segmentWords = 0, segmentSkips = 0, segmentCopies = 0,
-                 blendKillBinds = 0, interlockDraws = 0, interlocked = 0, interlockedBlends = 0, twinRule = 0,
-                 rasterOrderedDraws = 0, amplifiedDraws = 0, guestHoleWrites = 0;
+        uint64_t uploadBytes = 0, pushBytes = 0, segmentBinds = 0, segmentWords = 0, segmentSkips = 0,
+                 segmentCopies = 0, blendKillBinds = 0, interlockDraws = 0, interlocked = 0, interlockedBlends = 0,
+                 twinRule = 0, rasterOrderedDraws = 0, amplifiedDraws = 0, guestHoleWrites = 0, fetchBarriers = 0,
+                 fetchBarriersElided = 0, storageBarriers = 0, fetchBarriersAnyColor = 0, fetchBarriersInterlocked = 0,
+                 pricedStatic = 0, pricedLearned = 0, unpricedLarge = 0, clears = 0, clearsElided = 0,
+                 clearsNarrowed = 0, clearPixelsLeft = 0, fusedPasses = 0, mixedCovering = 0, mixedStageOff = 0,
+                 xrPairBinds = 0, zcullInvalidations = 0, nvnBoundsOpened = 0, bandedDraws = 0, bands = 0;
         uint64_t splitTwins = 0, splitWhole[size_t(SplitWhole::Count)] = {};
     } counts_;
 
     void foldCounts();
+#endif
     ProbeForms forms_;
     ProbeTaken taken_;
     // passes it opened with PIXEL_SHADER_BARRIER, added to Stats::passPixelOpenings at its commit (an abandoned encode
@@ -435,19 +637,18 @@ private:
     std::vector<NativeSurface *> nativeSurfaces_;
     std::vector<const Import *> pitchImports_;
     GeometryBudget geometryBudget_;
-    GeometrySnapshotPool geometryPool_;
-    RenderEncoder render_;
-    BlitEncoder blit_;
     uint64_t pushStart_ = 0, uploadStart_ = 0;
     uint32_t rootPush_[32] = {};
     uint32_t tiledCacheSize_ = kTiledCacheDefaultSize;
-    uint32_t restart_ = 0;                  // SET_DA_PRIMITIVE_RESTART_INDEX as the GPU will hold it
-    uint32_t rtLayer_ = ~0u;                // and SET_RT_LAYER (~0: not known)
-    uint32_t alphaHeld_ = ~0u;              // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
-    uint32_t sampleMaskHeld_ = ~0u;         // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
+    uint32_t restart_ = 0;           // SET_DA_PRIMITIVE_RESTART_INDEX as the GPU will hold it
+    uint32_t rtLayer_ = ~0u;         // and SET_RT_LAYER (~0: not known)
+    uint32_t alphaHeld_ = ~0u;       // and SET_ANTI_ALIAS_ALPHA_CONTROL (~0: not known)
+    uint32_t sampleMaskHeld_ = ~0u;  // and SET_SAMPLE_MASK_X0_Y0..X1_Y1 (~0: not known)
     bool clampRangeHeld_ = false;
+    bool dsDefaultOff_ = false;
     uint32_t clampRange_[2] = {};
-    DepthStencilRegs ds_;                   // and its depth/stencil registers
+    DepthStencilRegs ds_;  // and its depth/stencil registers
+    RasterHeld rasterHeld_;
     const Pipeline *extrasLive_ = nullptr;  // and the state whose extras it holds (Pipeline::restore)
     HeldSegment heldSegment_;               // and the state segment its registers hold
     uint32_t segmentBinds_ = 0;             // its own (segmentBindBudget)
@@ -457,20 +658,17 @@ private:
     uint32_t *shaderInvalidate_ = nullptr;
     uint32_t *samplerInvalidate_ = nullptr;
     uint32_t *headerInvalidate_ = nullptr;
+    uint32_t *texDataInvalidate_ = nullptr;
     uint32_t prologueDwords_ = 0;
     // the split draws' prologues (RenderEncoder::launchSplit), launched in one compute segment after the submission prologue
     std::vector<SplitLaunch> splits_;
     std::vector<SplitBatchRecord> splitRecords_;
-    SplitBatchPlanner splitBatches_;
-    SplitReuse splitReuse_;
-    // GPU work encoded before may have written a buffer: a prologue, run ahead of it, reads only what the CPU wrote
-    BufferWrites bufferWrites_;
-    BufferWrites
-        textureWrites_;  // the written textures' memory, which a buffer can share (an indirect draw's arguments)
     void segment(uint32_t *from, uint32_t *to);
     // An encoder's words from `start` as segments of the unit's open loops (loop_copies.h), or plain ones
     LoopStream loopStream(Push &p, uint32_t *&start);
     void launchPrologues();
 };
+
+static_assert(sizeof(CommandBuffer) <= 4096, "CommandBuffer working set must fit within 4 KiB");
 
 }  // namespace gm20b

@@ -75,47 +75,20 @@ struct PromiseVICPathTest: GPUPathTest {
         defer { VTPixelTransferSessionInvalidate(session) }
 
         let (handle, promise) = try PromiseCancelPathTest.promise(unsafeBitCast(backing, to: IOSurface.self), maker)
-        defer {
-            _ = maker.call(
-                PromiseCancelPathTest.boFree, GPUConnection.words(PromiseCancelPathTest.halves(handle)), outputSize: 0
-            )
-        }
+        defer { PromiseCancelPathTest.free(handle, maker) }
         let start = DispatchTime.now()
-        let cancel = TransferCancel()
-        DispatchQueue.global().asyncAfter(deadline: start + Self.parkMs / 1000) {
-            cancel.at = DispatchTime.now()
-            let words = GPUConnection.words([0, 0, PromiseCancelPathTest.promiseCancel, 0, promise, 0])
-            cancel.result = maker.call(PromiseCancelPathTest.writerPromise, words, outputSize: 8).0
-            cancel.done.signal()
-        }
+        let cancel = PromiseDelayedCancel(maker, promise: promise, deadline: start + Self.parkMs / 1000)
         let status = VTPixelTransferSessionTransferImage(session, from: source, to: destination)
         let ended = DispatchTime.now()
-        cancel.done.wait()
-        let tookMs = Double(ended.uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
-        let afterMs = Double(Int64(ended.uptimeNanoseconds) - Int64(cancel.at.uptimeNanoseconds)) / 1e6
+        cancel.wait()
         let wrong = Self.wrongLuma(destination)
-        metrics.set("took_ms", String(format: "%.1f", tookMs))
-        metrics.set("after_cancel_ms", String(format: "%.1f", afterMs))
+        var failures = PromiseCancelPathTest.judgeParkAndCancel(
+            what: "transfer returned", start: start, ended: ended, cancel: cancel,
+            parkMs: Self.parkMs, goesOnMs: Self.goesOnMs, metrics: &metrics
+        )
         metrics.set("wrong_luma", wrong)
-        var failures: [String] = []
         if status != noErr { failures.append("VTPixelTransferSessionTransferImage: \(status)") }
-        if cancel.result != KERN_SUCCESS {
-            failures.append("the cancel was refused: \(GPUConnection.hex(cancel.result))")
-        }
-        if tookMs < Self.parkMs * 0.8 {
-            failures.append(String(format: "the transfer returned %.1f ms in: it never waited for the promise", tookMs))
-        }
-        if afterMs > Self.goesOnMs {
-            failures.append(
-                String(format: "the transfer returned %.1f ms after the cancel (at most %.0f)", afterMs, Self.goesOnMs)
-            )
-        }
         if wrong != 0 { failures.append("\(wrong) scaled luma samples are off the surface's fill \(Self.luma)") }
         return failures
     }
-}
-
-private final class TransferCancel: @unchecked Sendable {
-    var at = DispatchTime.now(), result = KERN_SUCCESS
-    let done = DispatchSemaphore(value: 0)
 }

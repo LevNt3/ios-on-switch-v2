@@ -105,12 +105,13 @@ TEST_F(GM20BTransfer, AnUploadDoesNotWaitForAnotherThreadsReadback)
     EXPECT_EQ(target, bytes);
 }
 
-// Four uploads fill the slots, none complete: the fifth waits for slot 0's copy, held; the sixth, on another thread, waits
-// only for slot 1's (the GPU runs them in order)
+// kInitialSlots uploads fill the slots, none complete: the next waits for slot 0's copy, held; the one after, on
+// another thread, waits only for slot 1's (the GPU runs them in order)
 TEST_F(GM20BTransfer, AnUploadIntoAReusedSlotDoesNotWaitForAnotherThreadsWait)
 {
+    constexpr uint32_t kSlots = uint32_t(gm20b::TextureTransfers::kInitialSlots);
     std::vector<uint8_t> first(16, 0), second(16, 0), filler(16, 0), bytes(16, 0x44), others(16, 0x67);
-    for (uint32_t i = 0; i < 4; ++i)
+    for (uint32_t i = 0; i < kSlots; ++i)
         ASSERT_TRUE(copy({{at(filler), 16}, 4, 1, 1, 4}, bytes.data(), 16, true));
     HeldWaits held(gpu, 1);
     bool firstDone = false;
@@ -126,7 +127,7 @@ TEST_F(GM20BTransfer, AnUploadIntoAReusedSlotDoesNotWaitForAnotherThreadsWait)
     EXPECT_TRUE(uploaded) << "the upload waited for the other thread's WaitFence";
     EXPECT_TRUE(upload.get());
     EXPECT_TRUE(firstDone);
-    EXPECT_EQ(gpu.allocations, 4u);
+    EXPECT_EQ(gpu.allocations, kSlots);
     EXPECT_EQ(gpu.waits, 2u);
     gpu.complete(gpu.sequence);
     EXPECT_EQ(first, bytes);
@@ -137,6 +138,7 @@ TEST_F(GM20BTransfer, AnUploadIntoAReusedSlotDoesNotWaitForAnotherThreadsWait)
 // whose staging it has still to read
 TEST_F(GM20BTransfer, ACopyNeverTakesTheSlotOfAnotherThreadsReadback)
 {
+    constexpr uint32_t kSlots = uint32_t(gm20b::TextureTransfers::kInitialSlots);
     std::vector<uint8_t> source(16, 0x3a), read(16, 0), target(16, 0), bytes(16, 0x52);
     HeldWaits held(gpu, 1);
     bool readBack = false;
@@ -146,7 +148,7 @@ TEST_F(GM20BTransfer, ACopyNeverTakesTheSlotOfAnotherThreadsReadback)
     ASSERT_TRUE(held.reached());
     auto uploads = std::async(std::launch::async, [&] {
         bool all = true;
-        for (uint32_t i = 0; i < 4; ++i)
+        for (uint32_t i = 0; i < kSlots; ++i)
             all &= copy({{at(target), 16}, 4, 1, 1, 4}, bytes.data(), 16, true);
         return all;
     });
@@ -160,13 +162,14 @@ TEST_F(GM20BTransfer, ACopyNeverTakesTheSlotOfAnotherThreadsReadback)
     EXPECT_EQ(target, bytes);
 }
 
-// Four readbacks hold every slot while they wait: a fifth copy takes a slot of its own and does not wait
+// kInitialSlots readbacks hold every slot while they wait: the next copy takes a slot of its own and does not wait
 TEST_F(GM20BTransfer, WhenEverySlotIsHeldACopyTakesANewOne)
 {
-    std::array<std::vector<uint8_t>, 4> sources, reads;
-    std::array<bool, 4> readBack{};
-    HeldWaits held(gpu, 4);
-    for (uint32_t i = 0; i < 4; ++i) {
+    constexpr uint32_t kSlots = uint32_t(gm20b::TextureTransfers::kInitialSlots);
+    std::array<std::vector<uint8_t>, kSlots> sources, reads;
+    std::array<bool, kSlots> readBack{};
+    HeldWaits held(gpu, kSlots);
+    for (uint32_t i = 0; i < kSlots; ++i) {
         sources[i].assign(16, uint8_t(0x10 + i));
         reads[i].assign(16, 0);
         held.start([&, i] {
@@ -182,8 +185,9 @@ TEST_F(GM20BTransfer, WhenEverySlotIsHeldACopyTakesANewOne)
     held.join();
     EXPECT_TRUE(uploaded) << "the copy waited for a held slot";
     EXPECT_TRUE(upload.get());
-    EXPECT_EQ(gpu.allocations, 5u);
-    for (uint32_t i = 0; i < 4; ++i) {
+    // kSlots held readbacks each allocate a WC command BO and a cached readback BO; the next upload allocates its WC BO.
+    EXPECT_EQ(gpu.allocations, kSlots * 2u + 1u);
+    for (uint32_t i = 0; i < kSlots; ++i) {
         EXPECT_TRUE(readBack[i]);
         EXPECT_EQ(reads[i], sources[i]);
     }

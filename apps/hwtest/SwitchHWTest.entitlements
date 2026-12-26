@@ -67,9 +67,13 @@
 		<string>kern.switch_display_refresh_max_mach</string>
 		<string>kern.switch_display_refresh_step</string>
 		<string>kern.switch_display_refresh_step_mach</string>
+		<string>kern.switch_display_cde_flips</string>
+		<string>kern.switch_display_cde_pm</string>
 		<string>kern.switch_audio</string>
 		<string>kern.switch_joycon</string>
 		<string>kern.switch_soctherm</string>
+		<string>kern.switch_suspend_status</string>
+		<string>kern.switch_power_policy</string>
 		<string>kern.switch_sd</string>
 		<string>kern.switch_gpu_paths</string>
 		<string>kern.switch_gpu_promises</string>

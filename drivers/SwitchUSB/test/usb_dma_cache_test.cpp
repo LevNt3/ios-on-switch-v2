@@ -62,6 +62,11 @@ struct Line {
     {
         if (op == UsbDmaCacheOp::None)
             return;
+        if (op == UsbDmaCacheOp::Invalidate) {
+            cached = false;
+            dirty = false;
+            return;
+        }
         writeBack();
         if (op == UsbDmaCacheOp::CleanAndInvalidate)
             cached = false;
@@ -296,7 +301,7 @@ TEST(UsbDmaCache, ASubRangeOverCacheableMemoryIsMaintained)
     ASSERT_TRUE(usbDmaCacheable(kIn | kOptionWriteCombine | kThreadSafe));
     const UsbDmaPlan plan = usbDmaPlan(usbDmaCacheable(kIn | kOptionWriteCombine | kThreadSafe), true, true);
     EXPECT_EQ(plan.atMap, UsbDmaCacheOp::CleanAndInvalidate);
-    EXPECT_EQ(plan.atUnmap, UsbDmaCacheOp::CleanAndInvalidate);
+    EXPECT_EQ(plan.atUnmap, UsbDmaCacheOp::Invalidate);
 
     constexpr uint32_t kWriteCombinedBuffer = 4u << kUsbDmaBufferCacheShift;
     EXPECT_FALSE(usbDmaCacheable(kIn | kWriteCombinedBuffer));

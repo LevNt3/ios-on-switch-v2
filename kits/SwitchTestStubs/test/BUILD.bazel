@@ -1,0 +1,10 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+lint_files()
+
+host_test(
+    name = "switch_test_stubs_test",
+    srcs = ["switch_test_stubs_test.cpp"],
+    deps = ["//kits/SwitchTestStubs"],
+)

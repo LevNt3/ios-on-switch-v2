@@ -59,6 +59,7 @@ switch_gpu_timeline *find(const switch_gpu_backing_token *token);
 bool failed_locked(const switch_gpu_timeline *timeline, uint32_t value);
 int status_locked(const switch_gpu_timeline *timeline, uint32_t value, bool external);
 void put_locked(switch_gpu_timeline *timeline);
+void put_n_locked(switch_gpu_timeline *timeline, uint32_t count);
 
 // Syncpoints of timelines whose last reference went (put_locked), for the bridge to hand to new ones
 // (switch_gpu_timeline_syncpt_reclaim), each with the value its channel's increments promised. The timeline closes after
@@ -86,3 +87,5 @@ int switch_gpu_timeline_retain_refs(const switch_gpu_backing_token *token, uint3
 				    const void **handle);
 void switch_gpu_timeline_release_refs(const switch_gpu_backing_token *token, uint32_t count);
 int switch_gpu_timeline_held_status(const void *handle, const switch_gpu_backing_token *token);
+void switch_gpu_timeline_retain_handle(const void *handle, uint32_t count);
+void switch_gpu_timeline_release_handle(const void *handle, uint32_t count);

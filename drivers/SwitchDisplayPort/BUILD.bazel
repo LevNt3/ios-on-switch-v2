@@ -28,6 +28,7 @@ kernel_driver(
     hdr_deps = [
         "drivers/SwitchUSB",
         "drivers/TegraI2C",
+        "kits/SwitchLock",
     ],
 )
 
@@ -66,6 +67,8 @@ kernel_driver(
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchMMIO",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
     late = ["SwitchExternalScreen.cpp"],
 )

@@ -175,6 +175,53 @@ void shaderDepthTestAfterAClearOfItsDepth32Float()
     EXPECT_EQ(fusedPasses(device) - before, 1) << "the shader-tested Depth32Float pass was not fused into the clear's";
 }
 
+void fourPassClearOrdinaryOrdinaryStorageFetchFusesThree()
+{
+    RenderCompiler compiler;
+    compiler.shapes = [](const gm20b::CompileRequest &request, gm20b::RuntimeRecord &record) {
+        if (request.key.find("samples=1 c0=70") != std::string::npos)
+            storageForm(request, record);
+    };
+    id<MTLDevice> device = nil;
+    id<MTLLibrary> library =
+        served(compiler, "fused-storage-four", writePack(packKey(MTLPixelFormatBGRA8Unorm)), device);
+    ASSERT_TRUE(library != nil);
+    id<MTLRenderPipelineState> plain =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatBGRA8Unorm) error:nil];
+    id<MTLRenderPipelineState> fetch =
+        [device newRenderPipelineStateWithDescriptor:descriptor(library, MTLPixelFormatRGBA8Unorm) error:nil];
+    ASSERT_TRUE(plain != nil && fetch != nil);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                 width:32
+                                                                                height:32
+                                                                             mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> target = [device newTextureWithDescriptor:d];
+    ASSERT_TRUE(target != nil);
+    const long long before = fusedPasses(device);
+    id<MTLCommandBuffer> commands = [[device newCommandQueue] commandBuffer];
+    [[commands renderCommandEncoderWithDescriptor:pass(target, MTLLoadActionClear)] endEncoding];
+    for (int i = 0; i < 2; i++) {
+        id<MTLRenderCommandEncoder> encoder =
+            [commands renderCommandEncoderWithDescriptor:pass(target, MTLLoadActionLoad)];
+        [encoder setRenderPipelineState:plain];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:1];
+        [encoder endEncoding];
+    }
+    {
+        id<MTLRenderCommandEncoder> encoder =
+            [commands renderCommandEncoderWithDescriptor:pass(target, MTLLoadActionLoad)];
+        [encoder setRenderPipelineState:fetch];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:1];
+        [encoder endEncoding];
+    }
+    [commands commit];
+    [commands waitUntilCompleted];
+    EXPECT_EQ(commands.status, MTLCommandBufferStatusCompleted) << commands.error.description.UTF8String;
+    EXPECT_EQ(fusedPasses(device) - before, 3);
+}
+
 }  // namespace
 
 TEST(GM20BFacadeFusedStorage, ALayeredFetchIntoALinearTextureAfterItsClearIsRaws)
@@ -190,4 +237,9 @@ TEST(GM20BFacadeFusedStorage, AStorageFetchIntoAPrivateTextureFusesWithItsClear)
 TEST(GM20BFacadeFusedStorage, AStorageFormTestingADepth32FloatInItsShaderFusesWithItsClear)
 {
     switch_ios::test::ExpectPassesInFreshProcess(shaderDepthTestAfterAClearOfItsDepth32Float);
+}
+
+TEST(GM20BFacadeFusedStorage, TrailingStorageFetchFusesIntoPrecedingClearAndOrdinaryPasses)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(fourPassClearOrdinaryOrdinaryStorageFetchFusesThree);
 }

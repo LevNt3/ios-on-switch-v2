@@ -54,9 +54,7 @@ struct NativeBlockTexturesTest: NativeObjectTest {
     static let etcBlock: [UInt8] = [0x88, 0x88, 0x88, 0, 0, 0, 0, 0]
 
     static func decodeWrong(_ gpu: GPU, paths: inout [String]) async throws -> Int {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .etc2_rgb8, width: 4, height: 4, mipmapped: false)
-        d.usage = .shaderRead
-        d.storageMode = .shared
+        let d = MTLTextureDescriptor.texture2D(.etc2_rgb8, 4, 4, usage: .shaderRead, storage: .shared)
         guard let t = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no ETC2 RGB8 texture") }
         Self.etcBlock.withUnsafeBytes {
             t.replace(

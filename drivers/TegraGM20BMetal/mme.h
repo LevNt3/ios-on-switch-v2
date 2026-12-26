@@ -42,10 +42,11 @@ static_assert(countedAsDraw(kIndirect) && countedAsDraw(kIndexedIndirect), "and 
 static_assert(!countedAsDraw(kMatrix) && !countedAsDraw(kIcbRange) && !countedAsDraw(kIcbDraw) &&
                   !countedAsDraw(kIcbDrawIndexed) && !countedAsDraw(kIcbGate) && !countedAsDraw(kIcbBind) &&
                   !countedAsDraw(kIcbPatches) && !countedAsDraw(kAmplify) && !countedAsDraw(kAmplifyIndexed) &&
-                  !countedAsDraw(kClearLayers) && !countedAsDraw(kFetchDraw) && !countedAsDraw(kFetchDrawIndexed),
+                  !countedAsDraw(kClearLayers) && !countedAsDraw(kFetchDraw) && !countedAsDraw(kFetchDrawIndexed) &&
+                  !countedAsDraw(SWITCH_GM20B_MACRO_BIND_SET0) && !countedAsDraw(SWITCH_GM20B_MACRO_BIND_CBUF),
               "no other macro sits in the draw range; the push scan's metalMacro() counts ICB, patch, amplify and "
               "layered-clear calls by slot");
-static_assert(kFetchDrawIndexed < SWITCH_GM20B_MACRO_METAL_END &&
+static_assert(SWITCH_GM20B_MACRO_BIND_CBUF < SWITCH_GM20B_MACRO_METAL_END &&
                   SWITCH_GM20B_MACRO_METAL_END <= SWITCH_GM20B_MACRO_SLOTS,
               "every raw slot is one CALL_MME_MACRO takes");
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
@@ -98,7 +99,9 @@ constexpr Program kDrawProgram = program(switch_gm20b_macro_draw),
                   kAmplifyIndexedProgram = program(switch_gm20b_macro_amplify_indexed),
                   kClearLayersProgram = program(switch_gm20b_macro_clear_layers),
                   kFetchDrawProgram = program(switch_gm20b_macro_fetch_draw),
-                  kFetchDrawIndexedProgram = program(switch_gm20b_macro_fetch_draw_indexed);
+                  kFetchDrawIndexedProgram = program(switch_gm20b_macro_fetch_draw_indexed),
+                  kBindSet0Program = program(switch_gm20b_macro_bind_set0),
+                  kBindCbufProgram = program(switch_gm20b_macro_bind_cbuf);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
 constexpr Program kBandDrawProgram = program(switch_gm20b_macro_band_draw);
 constexpr size_t kBandDrawProgramWords = std::size(switch_gm20b_macro_band_draw);
@@ -116,11 +119,12 @@ constexpr size_t kProgramWords =
     std::size(switch_gm20b_macro_icb_gate) + std::size(switch_gm20b_macro_icb_bind) +
     std::size(switch_gm20b_macro_icb_patches) + std::size(switch_gm20b_macro_amplify) +
     std::size(switch_gm20b_macro_amplify_indexed) + std::size(switch_gm20b_macro_clear_layers) +
-    std::size(switch_gm20b_macro_fetch_draw) + std::size(switch_gm20b_macro_fetch_draw_indexed) + kBandDrawProgramWords;
+    std::size(switch_gm20b_macro_fetch_draw) + std::size(switch_gm20b_macro_fetch_draw_indexed) +
+    std::size(switch_gm20b_macro_bind_set0) + std::size(switch_gm20b_macro_bind_cbuf) + kBandDrawProgramWords;
 static_assert(kProgramWords <= SWITCH_GM20B_MACRO_CODE_WORDS, "install() loads every program from code word 0");
 // each program's 5 load words, the zero page's 2, the root address's 3
-constexpr size_t kContextWords = (18 + kBandDrawPrograms) * 5 + kProgramWords + 2 + 3;
-constexpr size_t kCallWords = 4, kParamsCallWords = 6;
+constexpr size_t kContextWords = (20 + kBandDrawPrograms) * 5 + kProgramWords + 2 + 3;
+constexpr size_t kCallWords = 4, kParamsCallWords = 6, kBindSet0CallWords = 4, kBindCbufCallWords = 4;
 
 // Every program from code word 0, over NVK's, then the zero page's address (256-byte aligned below 2^40, >> 8) into the
 // scratch word the bind macro reads it from, and the root table's address into the scratch words the patch macro
@@ -152,11 +156,48 @@ inline void install(Push &push, uint64_t root, uint64_t zero)
     load(kClearLayers, kClearLayersProgram.words, kClearLayersProgram.size);
     load(kFetchDraw, kFetchDrawProgram.words, kFetchDrawProgram.size);
     load(kFetchDrawIndexed, kFetchDrawIndexedProgram.words, kFetchDrawIndexedProgram.size);
+    load(SWITCH_GM20B_MACRO_BIND_SET0, kBindSet0Program.words, kBindSet0Program.size);
+    load(SWITCH_GM20B_MACRO_BIND_CBUF, kBindCbufProgram.words, kBindCbufProgram.size);
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     load(kBandDraw, kBandDrawProgram.words, kBandDrawProgram.size);
 #endif
     push.inc(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_ZERO_PAGE), {uint32_t(zero >> 8)});
     push.inc(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_ROOT_HI), {uint32_t(root >> 32), uint32_t(root)});
+}
+
+constexpr uint32_t packBindSet0(uint32_t setBytes, const uint8_t (&slots)[4], bool reselectRoot)
+{
+    return ((setBytes >> 8) & ((1u << SWITCH_GM20B_BIND_BLOCKS_BITS) - 1u)) |
+           (uint32_t(slots[0] & 0x1fu) << SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT) |
+           (uint32_t(slots[1] & 0x1fu) << (SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT + SWITCH_GM20B_BIND_SLOT_BITS)) |
+           (uint32_t(slots[2] & 0x1fu) << (SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT + 2 * SWITCH_GM20B_BIND_SLOT_BITS)) |
+           (uint32_t(slots[3] & 0x1fu) << (SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT + 3 * SWITCH_GM20B_BIND_SLOT_BITS)) |
+           (reselectRoot ? (1u << SWITCH_GM20B_BIND_SET0_RESELECT_BIT) : 0u);
+}
+
+inline void bindSet0(Push &push, uint64_t setVa, uint32_t setBytes, const uint8_t (&slots)[4], bool reselectRoot)
+{
+    *push.at++ = Push::hdr(5, SUBC_3D, kMacroCall + 8 * SWITCH_GM20B_MACRO_BIND_SET0, 3);
+    *push.at++ = uint32_t(setVa);
+    *push.at++ = uint32_t(setVa >> 32);
+    *push.at++ = packBindSet0(setBytes, slots, reselectRoot);
+}
+
+constexpr uint32_t packBindCbuf(uint32_t bindBytes, uint32_t group, uint32_t slot, bool reselectRoot)
+{
+    return ((bindBytes >> 8) & ((1u << SWITCH_GM20B_BIND_BLOCKS_BITS) - 1u)) |
+           ((slot & 0x1fu) << SWITCH_GM20B_BIND_CBUF_SLOT_SHIFT) |
+           ((group & 0x7u) << SWITCH_GM20B_BIND_CBUF_GROUP_SHIFT) |
+           (reselectRoot ? (1u << SWITCH_GM20B_BIND_CBUF_RESELECT_BIT) : 0u);
+}
+
+inline void bindCbuf(Push &push, uint32_t vaLo, uint32_t vaHi, uint32_t bindBytes, uint32_t group, uint32_t slot,
+                     bool reselectRoot)
+{
+    *push.at++ = Push::hdr(5, SUBC_3D, kMacroCall + 8 * SWITCH_GM20B_MACRO_BIND_CBUF, 3);
+    *push.at++ = vaLo;
+    *push.at++ = vaHi;
+    *push.at++ = packBindCbuf(bindBytes, group, slot, reselectRoot);
 }
 
 // The colour matrix macro's call: its arguments are the next GPFIFO entry's words (the uniform's)
@@ -331,9 +372,15 @@ inline void fetchCommands(Push &push, bool on)
 {
     if (on)
         push.inc(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_BEGIN),
-                 {kFetchBeginFirst, kFetchBeginNext, kFetchBeginContinued, 1});
+                 {kFetchBeginFirst, kFetchBeginNext, kFetchBeginContinued, SWITCH_GM20B_FETCH_ICB_ORDERED});
     else
-        push.m(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_ICB), 0);
+        push.m(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_ICB), SWITCH_GM20B_FETCH_ICB_NONE);
+}
+
+inline void icbAmpInstanced(Push &push, bool on)
+{
+    push.m(NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_FETCH_ICB),
+           on ? SWITCH_GM20B_FETCH_ICB_AMP_INSTANCED : SWITCH_GM20B_FETCH_ICB_NONE);
 }
 
 // A fetch macro's call: its words, the call's data or the GPFIFO continuation the caller appends

@@ -7,8 +7,9 @@
 // kalloc_type class may have.
 
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
-static constexpr uint32_t kWindowBSelect = 1u << 5;
-// Window B's DC_WIN and DC_WINBUF words the probe writes (NativePlanes.h's block-relative numbers), WIN_OPTIONS last.
+static constexpr uint32_t kWindowBSelect = 1u << 5, kWindowCSelect = 1u << 6;
+static constexpr uint32_t kWinbufCBase = 0xfc0;
+// Windows B and C DC_WIN and DC_WINBUF words the probe writes (NativePlanes.h's block-relative numbers), WIN_OPTIONS last.
 static constexpr uint32_t kOverlayWindowState[] = {
     native_planes::kByteSwap,   native_planes::kColorDepth,   native_planes::kPosition,    native_planes::kSize,
     native_planes::kPrescaled,  native_planes::kHInitialDda,  native_planes::kVInitialDda, native_planes::kDdaIncrement,
@@ -32,7 +33,8 @@ struct WindowProbeState {
     char why[64] = {};
     uint32_t savedA[kWindowAWords] = {}, savedAU = 0, savedAHiU = 0, savedASwap = 0;
     uint32_t savedB[kOverlayWords] = {}, savedBBuffer[kOverlayBufferWords] = {};
-    uint32_t savedCrcControl = 0, savedCsc[2][8] = {}, savedHTaps[2][16] = {}, savedVTaps[2][16] = {};
+    uint32_t savedC[kOverlayWords] = {}, savedCBuffer[kOverlayBufferWords] = {};
+    uint32_t savedCrcControl = 0, savedCsc[3][8] = {}, savedHTaps[3][16] = {}, savedVTaps[3][16] = {};
     display_window_probe::ExtraRegisters extras;
 };
 
@@ -49,14 +51,9 @@ static bool windowProbeHolds()
     return windowProbe.run.busy();
 }
 
-template <typename Body> void windowProbeOnLoop(Body body)
+template <typename Body> void windowProbeOnLoop(Body &&body)
 {
-    getWorkLoop()->runAction(
-        [](OSObject *, void *b, void *, void *, void *) -> IOReturn {
-            (*static_cast<Body *>(b))();
-            return kIOReturnSuccess;
-        },
-        this, &body);
+    switch_run_on_workloop(getWorkLoop(), this, body);
 }
 
 // From TegraVIC's user-client thread.
@@ -121,7 +118,7 @@ static int windowProbePrepare(const display_window_probe::Plan &plan, const char
     auto *bytes = static_cast<uint8_t *>(s.buffer->getBytesNoCopy());
     for (unsigned i = 0; i < plan.surfaces; ++i)
         display_window_probe::fill(bytes, plan.surface[i]);
-    switch_dcache_clean_invalidate(bytes, plan.bytes);
+    switch_dcache_clean(bytes, plan.bytes);
     return 0;
 }
 
@@ -129,17 +126,9 @@ static int windowProbePrepare(const display_window_probe::Plan &plan, const char
 int windowProbePost(const display_window_probe::Plan &plan, const char *&why)
 {
     WindowProbeState &s = windowProbe;
-    if (!SWITCH_PORTRAIT_NATIVE || !rotated || !rotationLatched) {
-        why = "window A does not scan the UI's block-linear frames yet";
-    } else if (!directAttached) {
-        why = "window A does not read through the SMMU (direct scanout is off)";
-    } else if (!planesOn) {
-        why = "planes are off: no IOVA slot to map the pictures into";
-    } else if (hwSuspended || scanoutStopped) {
-        why = "the display is off";
-    } else if ((s.slot = planeSlotFor(s.buffer, 0, plan.bytes, false)) < 0) {
+    why = displayExperimentPrecondition("planes are off: no IOVA slot to map the pictures into");
+    if (!why && (s.slot = planeSlotFor(s.buffer, 0, plan.bytes, false)) < 0)
         why = "no free plane slot";
-    }
     if (why) {
         IOLog("SwitchDisplay: window probe %s not run: %s\n", display_window_probe::probeName(plan.probe), why);
         return EAGAIN;
@@ -147,13 +136,16 @@ int windowProbePost(const display_window_probe::Plan &plan, const char *&why)
     s.plan = plan;
     s.busyReason = nullptr;
     mediaFlipFromGate();
-    native_planes::Image heaviest;
+    native_planes::Image heaviestB, heaviestC;
     PlaneSet set = {};
-    set.window[0].on = display_window_probe::heaviestOverlay(plan.step, plan.steps, heaviest);
-    set.window[0].image = heaviest;
-    s.reserved = set.window[0].on && planeReserveBandwidth(set);
-    if (set.window[0].on && !s.reserved)
-        IOLog("SwitchDisplay: window probe %s: window B's memory not reserved, the run goes on (an underflow is not "
+    set.window[0].on = display_window_probe::heaviestOverlay(plan.step, plan.steps, heaviestB, false);
+    set.window[0].image = heaviestB;
+    set.window[1].on = display_window_probe::heaviestOverlay(plan.step, plan.steps, heaviestC, true);
+    set.window[1].image = heaviestC;
+    const bool anyOverlay = set.window[0].on || set.window[1].on;
+    s.reserved = anyOverlay && planeReserveBandwidth(set);
+    if (anyOverlay && !s.reserved)
+        IOLog("SwitchDisplay: window probe %s: overlay memory not reserved, the run goes on (an underflow is not "
               "a verdict)\n",
               display_window_probe::probeName(plan.probe));
     s.run.begin(plan.steps);
@@ -170,66 +162,74 @@ uint32_t windowProbeIova(uint64_t offset) const
     return static_cast<uint32_t>(planeSlotIova(windowProbe.slot) + offset);
 }
 
-// Reads one window's active copy through WINDOW_HEADER (A: kWindowASelect, B: kWindowBSelect).
-template <typename Read> void windowProbeActive(uint32_t select, Read read)
+void windowProbeSaveOverlay(uint32_t select, uint32_t (&savedWin)[kOverlayWords],
+                            uint32_t (&savedBuf)[kOverlayBufferWords])
 {
-    const uint32_t access = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
-    dc[kDcStateAccess] = access | kReadMuxActive;
-    dc[kDcWindowHeader] = select;
-    read();
-    dc[kDcWindowHeader] = kWindowASelect;
-    dc[kDcStateAccess] = access;
+    readWindowActive(select, [&] {
+        for (size_t i = 0; i < kOverlayWords; ++i)
+            savedWin[i] = dc[0x700 + kOverlayWindowState[i]];
+        for (size_t i = 0; i < kOverlayBufferWords; ++i)
+            savedBuf[i] = dc[0x800 + kOverlayBufferState[i]];
+    });
+}
+
+void windowProbeRestoreOverlay(uint32_t winBase, uint32_t bufBase, const uint32_t (&savedWin)[kOverlayWords],
+                               const uint32_t (&savedBuf)[kOverlayBufferWords])
+{
+    for (size_t i = 0; i < kOverlayBufferWords; ++i)
+        dc[bufBase + kOverlayBufferState[i]] = savedBuf[i];
+    for (size_t i = 0; i < kOverlayWords; ++i)
+        dc[winBase + kOverlayWindowState[i]] = savedWin[i];
+}
+
+bool windowProbeOverlayRestoredOk(uint32_t select, const uint32_t (&savedWin)[kOverlayWords],
+                                  const uint32_t (&savedBuf)[kOverlayBufferWords])
+{
+    bool same = true;
+    readWindowActive(select, [&] {
+        for (size_t i = 0; i < kOverlayWords; ++i)
+            same = same && dc[0x700 + kOverlayWindowState[i]] == savedWin[i];
+        for (size_t i = 0; i < kOverlayBufferWords; ++i)
+            same = same && dc[0x800 + kOverlayBufferState[i]] == savedBuf[i];
+    });
+    return same;
 }
 
 void windowProbeSave()
 {
     WindowProbeState &s = windowProbe;
-    windowProbeActive(kWindowASelect, [&] {
+    readWindowActive(kWindowASelect, [&] {
         for (size_t i = 0; i < kWindowAWords; ++i)
             s.savedA[i] = dc[kWindowAState[i]];
         s.savedAU = dc[kWinbufStartAddrU];
         s.savedAHiU = dc[kWinbufStartAddrHiU];
         s.savedASwap = dc[kWinByteSwap];
     });
-    windowProbeActive(kWindowBSelect, [&] {
-        for (size_t i = 0; i < kOverlayWords; ++i)
-            s.savedB[i] = dc[0x700 + kOverlayWindowState[i]];
-        for (size_t i = 0; i < kOverlayBufferWords; ++i)
-            s.savedBBuffer[i] = dc[0x800 + kOverlayBufferState[i]];
-    });
+    windowProbeSaveOverlay(kWindowBSelect, s.savedB, s.savedBBuffer);
+    windowProbeSaveOverlay(kWindowCSelect, s.savedC, s.savedCBuffer);
     s.savedCrcControl = dc[kDcCrcControl];
-    const uint32_t winc[2] = {kWinc, switch_landscape::controlBase(switch_landscape::kB)};
-    for (unsigned w = 0; w < 2; ++w) {
-        for (unsigned i = 0; i < 8; ++i)
-            s.savedCsc[w][i] = dc[winc[w] + native_planes::kCscYof + i];
-        for (unsigned i = 0; i < 16; ++i) {
-            s.savedHTaps[w][i] = dc[winc[w] + native_planes::kHFilter0 + i];
-            s.savedVTaps[w][i] = dc[winc[w] + native_planes::kVFilter0 + i];
-        }
-    }
+    const uint32_t winc[3] = {kWinc, switch_landscape::controlBase(switch_landscape::kB),
+                              switch_landscape::controlBase(switch_landscape::kC)};
+    for (unsigned w = 0; w < 3; ++w)
+        readWindowUnshadowed(winc[w], s.savedCsc[w], s.savedHTaps[w], s.savedVTaps[w]);
     s.saved = true;
 }
 
-// The CSC and filter taps have one copy, read live: written only while window A scans RGB and window B is off.
+// The CSC and filter taps have one copy, read live: written only while window A scans RGB and overlays are off.
 void windowProbeWriteUnshadowed(const uint32_t (*csc)[8], const uint32_t (*hTaps)[16], const uint32_t (*vTaps)[16])
 {
-    const uint32_t winc[2] = {kWinc, switch_landscape::controlBase(switch_landscape::kB)};
-    for (unsigned w = 0; w < 2; ++w) {
-        for (unsigned i = 0; i < 8; ++i)
-            dc[winc[w] + native_planes::kCscYof + i] = csc[w][i];
-        for (unsigned i = 0; i < 16; ++i) {
-            dc[winc[w] + native_planes::kHFilter0 + i] = hTaps[w][i];
-            dc[winc[w] + native_planes::kVFilter0 + i] = vTaps[w][i];
-        }
-    }
+    const uint32_t winc[3] = {kWinc, switch_landscape::controlBase(switch_landscape::kB),
+                              switch_landscape::controlBase(switch_landscape::kC)};
+    for (unsigned w = 0; w < 3; ++w)
+        writeWindowUnshadowed(winc[w], csc[w], hTaps[w], vTaps[w]);
 }
 
 void windowProbeWriteProbeUnshadowed()
 {
-    uint32_t csc[2][8];
-    uint32_t hTaps[2][16];
-    uint32_t vTaps[2][16];
-    for (unsigned w = 0; w < 2; ++w) {
+    uint32_t csc[3][8];
+    uint32_t hTaps[3][16];
+    uint32_t vTaps[3][16];
+    for (unsigned w = 0; w < 3; ++w) {
         memcpy(csc[w], native_planes::kCsc[native_planes::kBt709][1], sizeof(csc[w]));
         memcpy(hTaps[w], native_planes::kHFilterTaps, sizeof(hTaps[w]));
         for (unsigned i = 0; i < 16; ++i)
@@ -246,30 +246,14 @@ void windowProbeWriteA(const display_window_probe::Window &w)
         dc[kWinOptions] = 0;
         return;
     }
-    dc[kWinColorDepth] = w.depth;
-    dc[kWinByteSwap] = 0;
-    dc[kWinPosition] = w.position;
-    dc[kWinSize] = w.size;
-    dc[kWinPrescaled] = w.prescaled;
-    dc[kWinHInitialDda] = w.hInitial;
-    dc[kWinVInitialDda] = w.vInitial;
-    dc[kWinDdaIncrement] = w.dda;
-    dc[kWinLineStride] = w.lineStride;
-    dc[kWinbufSurfaceKind] = w.kind;
-    dc[kWinbufStartAddr] = windowProbeIova(w.start);
-    dc[kWinbufStartAddrHi] = 0;
-    dc[kWinbufStartAddrU] = w.startU ? windowProbeIova(w.startU) : 0;
-    dc[kWinbufStartAddrHiU] = 0;
-    dc[kWinbufHOffset] = w.hOffset;
-    dc[kWinbufVOffset] = w.vOffset;
-    dc[kWinOptions] = w.options;
+    writeProbeWindowAFields(w, windowProbeIova(w.start), w.startU ? windowProbeIova(w.startU) : 0, true);
 }
 
-void windowProbeWriteB(const display_window_probe::Window &w)
+void windowProbeWriteOverlay(uint32_t winBase, uint32_t bufBase, const display_window_probe::Window &w)
 {
     using namespace native_planes;
-    const SwitchMMIOWords win = dc + kWinBBase;
-    const SwitchMMIOWords buf = dc + kWinbufBBase;
+    const SwitchMMIOWords win = dc + winBase;
+    const SwitchMMIOWords buf = dc + bufBase;
     if (!w.on()) {
         win[kOptions] = 0;
         return;
@@ -302,8 +286,8 @@ void windowProbeWriteB(const display_window_probe::Window &w)
 void windowProbeRequest()
 {
     __asm__ volatile("dsb sy" ::: "memory");
-    dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate | kWinBUpdate;
-    dc[kDcStateControl] = kGeneralActReq | kWinAActReq | kWinBActReq;
+    dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate | kWinBUpdate | kWinCUpdate;
+    dc[kDcStateControl] = kGeneralActReq | kWinAActReq | kWinBActReq | kWinCActReq;
 }
 
 void windowProbeShow(const display_window_probe::Step &step)
@@ -311,7 +295,8 @@ void windowProbeShow(const display_window_probe::Step &step)
     withdrawCompletionFlip();
     mediaFlipFromGate();
     windowProbeWriteA(step.a);
-    windowProbeWriteB(step.b);
+    windowProbeWriteOverlay(kWinBBase, kWinbufBBase, step.b);
+    windowProbeWriteOverlay(kWinCBase, kWinbufCBase, step.c);
     windowProbe.extras.apply(dc, step.extra, step.extras);
     dc[kDcCrcControl] = kCrcOn;
     windowProbeRequest();
@@ -330,20 +315,19 @@ void windowProbeRestoreWindows()
     dc[kWinByteSwap] = s.savedASwap;
     for (size_t i = 0; i < kWindowAWords; ++i)
         dc[kWindowAState[i]] = s.savedA[i];
-    for (size_t i = 0; i < kOverlayBufferWords; ++i)
-        dc[kWinbufBBase + kOverlayBufferState[i]] = s.savedBBuffer[i];
-    for (size_t i = 0; i < kOverlayWords; ++i)
-        dc[kWinBBase + kOverlayWindowState[i]] = s.savedB[i];
+    windowProbeRestoreOverlay(kWinBBase, kWinbufBBase, s.savedB, s.savedBBuffer);
+    windowProbeRestoreOverlay(kWinCBase, kWinbufCBase, s.savedC, s.savedCBuffer);
     dc[kDcCrcControl] = s.savedCrcControl;
     windowProbeRequest();
 }
 
-// Window A's and B's active copies are the step's registers (an off window: only WIN_ENABLE clear).
-bool windowProbeShows(const display_window_probe::Window &a, const display_window_probe::Window &b)
+// Windows A, B and C active copies are the step's registers (an off window: only WIN_ENABLE clear).
+bool windowProbeShows(const display_window_probe::Window &a, const display_window_probe::Window &b,
+                      const display_window_probe::Window &c)
 {
     bool same = true;
     const auto check = [&](uint32_t select, const display_window_probe::Window &w) {
-        windowProbeActive(select, [&] {
+        readWindowActive(select, [&] {
             const uint32_t options = dc[kWinOptions];
             if (!w.on()) {
                 same = same && (options & kWinEnable) == 0;
@@ -359,6 +343,7 @@ bool windowProbeShows(const display_window_probe::Window &a, const display_windo
     };
     check(kWindowASelect, a);
     check(kWindowBSelect, b);
+    check(kWindowCSelect, c);
     return same;
 }
 
@@ -366,19 +351,14 @@ bool windowProbeRestoredOk()
 {
     const WindowProbeState &s = windowProbe;
     bool same = true;
-    windowProbeActive(kWindowASelect, [&] {
+    readWindowActive(kWindowASelect, [&] {
         same = dc[kWinbufStartAddrU] == s.savedAU && dc[kWinbufStartAddrHiU] == s.savedAHiU &&
                dc[kWinByteSwap] == s.savedASwap;
         for (size_t i = 0; i < kWindowAWords; ++i)
             same = same && dc[kWindowAState[i]] == s.savedA[i];
     });
-    windowProbeActive(kWindowBSelect, [&] {
-        for (size_t i = 0; i < kOverlayWords; ++i)
-            same = same && dc[0x700 + kOverlayWindowState[i]] == s.savedB[i];
-        for (size_t i = 0; i < kOverlayBufferWords; ++i)
-            same = same && dc[0x800 + kOverlayBufferState[i]] == s.savedBBuffer[i];
-    });
-    return same;
+    return same && windowProbeOverlayRestoredOk(kWindowBSelect, s.savedB, s.savedBBuffer) &&
+           windowProbeOverlayRestoredOk(kWindowCSelect, s.savedC, s.savedCBuffer);
 }
 
 void windowProbePerform(display_window_probe::Run::Action action)
@@ -415,20 +395,21 @@ void windowProbeFrameEnd()
         return;
     using Run = display_window_probe::Run;
     const Run::Stage stage = s.run.stage;
-    const uint32_t underflow = s.run.windowsChanged() ? dc[kDcIntStatus] & (kWinAUnderflowInt | kWinBUnderflowInt) : 0;
+    const uint32_t underflow =
+        s.run.windowsChanged() ? dc[kDcIntStatus] & (kWinAUnderflowInt | kWinBUnderflowInt | kWinCUnderflowInt) : 0;
     if (underflow)
         dc[kDcIntStatus] = underflow;
     bool asWritten = true;
     if (stage == Run::kSettle || stage == Run::kHold) {
         const display_window_probe::Step &step = s.plan.step[s.run.step];
-        asWritten = windowProbeShows(step.a, step.b);
+        asWritten = windowProbeShows(step.a, step.b, step.c);
     } else if (stage == Run::kRestoreLatch) {
         asWritten = windowProbeRestoredOk();
     }
     if (stage == Run::kWaiting)
         s.busyReason = columnScanInFlight();
     const uint32_t crc = dc[kDcCrcLatched];
-    const bool requestOut = (dc[kDcStateControl] & (kGeneralActReq | kWinAActReq | kWinBActReq)) != 0u;
+    const bool requestOut = (dc[kDcStateControl] & (kGeneralActReq | kWinAActReq | kWinBActReq | kWinCActReq)) != 0u;
     const Run::Action action = s.run.frameEnd(s.busyReason == nullptr, requestOut, crc, underflow != 0u, asWritten);
     windowProbePerform(action);
     if (action == Run::kFinish && kickDeferred) {  // the swaps held since the request go
@@ -496,6 +477,12 @@ void windowProbeAbort(const char *reason)
         windowProbeRestoreWindows();
     windowProbeFinish();
 }
+
+void windowProbeCleanup()
+{
+    windowProbeAbort("the display stopped");
+    OSSafeReleaseNULL(windowProbe.buffer);
+}
 #else
 static bool windowProbeBusy()
 {
@@ -511,5 +498,8 @@ void windowProbeFrameEnd()
 {}
 
 void windowProbeAbort(const char *)
+{}
+
+void windowProbeCleanup()
 {}
 #endif

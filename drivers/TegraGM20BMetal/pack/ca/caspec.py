@@ -51,10 +51,10 @@ class Tables:
 
 
 class Image:
-    def __init__(self) -> None:
+    def __init__(self, opcodes: int = 4) -> None:
         self.I = self.C = self.F = self.N = self.q = 0
         self.M = -1
-        self.O = [0, 0, 0, 0]
+        self.O = [0] * opcodes
 
 
 class Spec:
@@ -140,21 +140,77 @@ def decode(tables: Tables, name: str) -> Spec:
         'L': dec['VertexLayout'],
     }
     at = _Segment(nt['fragment'], fdec, frag_field).read(name, at, frag_flag)
-    idec = {'I': dec['ImageFunction'], 'C': dec['CoordFunction'], 'F': dec['TextureFilter'], 'O': dec['Opcode']}
-    for k in range(tables.images(s.T)):
-        img = s.images[k] if k < 2 else Image()
+    _decode_images(name, at, tables.images(s.T), s.images, nt['image'], dec, Image)
+    return s
 
-        def image_field(c: str, j: int, v: int, img: Image = img) -> None:
+
+def _decode_images(name: str, at: int, count: int, images: list, nt_image, dec: dict, make_image) -> int:
+    idec = {'I': dec['ImageFunction'], 'C': dec['CoordFunction'], 'F': dec['TextureFilter'], 'O': dec['Opcode']}
+    for k in range(count):
+        img = images[k] if k < 2 else make_image()
+
+        def image_field(c: str, j: int, v: int, img=img) -> None:
             if c == 'O':
                 img.O[j] = v
             else:
                 setattr(img, c, v)
 
-        def image_flag(_letter: str, img: Image = img) -> None:
+        def image_flag(_letter: str, img=img) -> None:
             img.q = 1
 
-        at = _Segment(nt['image'], idec, image_field).read(name, at, image_flag)
-    return s
+        at = _Segment(nt_image, idec, image_field).read(name, at, image_flag)
+    return at
+
+
+def _shader_constants_prefix(t: dict, s, images: list, flags: int, no_lod_bias, ycbcr_flag) -> list[Const]:
+    g = s.flag('g')
+    noise = int(g or s.flag('n'))
+    lod = 1 if g else 0 if flags >> 5 & 1 else int(any(i.I not in no_lod_bias for i in images))
+    gamma = g or s.flag('e') or flags >> 7 & 1 or any(o in (11, 12) for i in images for o in i.O)
+    tfilt = t['texture_filter_info']
+    return [
+        _const('fc_generic', BOOL, g),
+        _const('fc_vertex_layout', UCHAR, s.L),
+        _const('fc_framebuffer_fetch', BOOL, s.flag('f')),
+        _const('fc_attachment_count', UCHAR, s.A),
+        _const('fc_has_lod_bias', BOOL, lod),
+        _const('fc_has_noise_scale', BOOL, noise),
+        _const('fc_has_ycbcr_matrix', BOOL, g or any(ycbcr_flag(i.I) for i in images)),
+        _const('fc_has_gamma_luts', BOOL, bool(gamma)),
+        _const('fc_has_asg_77_weights', BOOL, g or any(tfilt[i.F] >> 1 & 1 for i in images)),
+        _const('fc_has_noise_tex', BOOL, noise),
+        _const('fc_has_color_params', BOOL, g or any(any(i.O) for i in images)),
+        _const('fc_has_lut_tex', BOOL, g or bool(flags >> 9 & 1)),
+    ]
+
+
+def _shader_constants_tail(s, image_count: int, reads: int, bool_flags) -> list[Const]:
+    return [
+        _const('fc_texture_function', UCHAR, s.T),
+        _const('fc_blend_function', UCHAR, s.fragB),
+        _const('fc_destination_function', UCHAR, s.D),
+        _const('fc_image_count', UCHAR, image_count),
+        _const('fc_dest_index', UCHAR, s.S),
+        _const('fc_dest_count', UCHAR, reads),
+        _const('fc_noise_width', UCHAR, 32 if s.flag('n') else 0),
+        *(_const(n, BOOL, s.flag(f)) for n, f in bool_flags),
+    ]
+
+
+def _image_constants_base(t: dict, k: int, img, here: bool, extra_opcodes: list[Const] = ()) -> list[Const]:
+    ops = sum((o & 0x1F) << 8 * j for j, o in enumerate(img.O[:4]))
+    return [
+        _const(f'fc_image_function{k}', UCHAR, img.I),
+        _const(f'fc_coord_function{k}', UCHAR, img.C),
+        _const(f'fc_plane_count{k}', UCHAR, t['image_plane_count'][img.I] if here else 0),
+        _const(f'fc_texcoord_count{k}', UCHAR, t['image_texcoord_count'][img.I] if here else 0),
+        _const(f'fc_memoryless_index{k}', UCHAR, img.M + 1),
+        _const(f'fc_filter{k}', UCHAR, img.F),
+        _const(f'fc_color_inputs{k}', UCHAR, img.N),
+        _const(f'fc_color_opcodes{k}', UCHAR4, ops),
+        *extra_opcodes,
+        _const(f'fc_color_opaque{k}', BOOL, img.q),
+    ]
 
 
 def _const(name: str, dtype: int, value: int) -> Const:
@@ -195,41 +251,13 @@ def _reads_dest(tables: Tables, s: Spec, images: list[Image]) -> int:
 def _shader_constants(tables: Tables, s: Spec, images: list[Image]) -> list[Const]:
     """Give the constants create_fragment_shader sets before the per-image ones."""
     t, g, flags = tables.t, s.flag('g'), tables.tfi_flags(s.T)
-    ifi, tfilt = t['image_function_info'], t['texture_filter_info']
-    noise = int(g or s.flag('n'))
-    lod = 1 if g else 0 if flags >> 5 & 1 else int(any(i.I not in NO_LOD_BIAS for i in images))
-    gamma = g or s.flag('e') or flags >> 7 & 1 or any(o in (11, 12) for i in images for o in i.O)
-    c = [
-        _const('fc_generic', BOOL, g),
-        _const('fc_vertex_layout', UCHAR, s.L),
-        _const('fc_framebuffer_fetch', BOOL, s.flag('f')),
-        _const('fc_attachment_count', UCHAR, s.A),
-        _const('fc_has_lod_bias', BOOL, lod),
-        _const('fc_has_noise_scale', BOOL, noise),
-        _const('fc_has_ycbcr_matrix', BOOL, g or any(ifi[i.I] >> 1 & 1 for i in images)),
-        _const('fc_has_gamma_luts', BOOL, bool(gamma)),
-        _const('fc_has_asg_77_weights', BOOL, g or any(tfilt[i.F] >> 1 & 1 for i in images)),
-        _const('fc_has_noise_tex', BOOL, noise),
-        _const('fc_has_color_params', BOOL, g or any(any(i.O) for i in images)),
-        _const('fc_has_lut_tex', BOOL, g or bool(flags >> 9 & 1)),
-    ]
+    ifi = t['image_function_info']
+    c = _shader_constants_prefix(t, s, images, flags, NO_LOD_BIAS, lambda idx: ifi[idx] >> 1 & 1)
     reads = _reads_dest(tables, s, images)
     for k in range(3):
         has = 0 if s.flag('f') else int(k < s.A) if g else int(s.S <= k < s.S + reads)
         c.append(_const(f'fc_has_attachment_{k}', BOOL, has))
-    if g:
-        return c
-    return [
-        *c,
-        _const('fc_texture_function', UCHAR, s.T),
-        _const('fc_blend_function', UCHAR, s.fragB),
-        _const('fc_destination_function', UCHAR, s.D),
-        _const('fc_image_count', UCHAR, len(images)),
-        _const('fc_dest_index', UCHAR, s.S),
-        _const('fc_dest_count', UCHAR, reads),
-        _const('fc_noise_width', UCHAR, 32 if s.flag('n') else 0),
-        *(_const(n, BOOL, s.flag(f)) for n, f in _BOOL_FLAGS),
-    ]
+    return c if g else c + _shader_constants_tail(s, len(images), reads, _BOOL_FLAGS)
 
 
 _BOOL_FLAGS = (
@@ -246,21 +274,7 @@ _BOOL_FLAGS = (
 def _image_constants(tables: Tables, s: Spec, k: int, count: int) -> list[Const]:
     t, g = tables.t, s.flag('g')
     img = s.images[k] if k < count else Image()
-    c = []
-    if not g:
-        here = k < count
-        ops = sum((o & 0x1F) << 8 * j for j, o in enumerate(img.O))
-        c += [
-            _const(f'fc_image_function{k}', UCHAR, img.I),
-            _const(f'fc_coord_function{k}', UCHAR, img.C),
-            _const(f'fc_plane_count{k}', UCHAR, t['image_plane_count'][img.I] if here else 0),
-            _const(f'fc_texcoord_count{k}', UCHAR, t['image_texcoord_count'][img.I] if here else 0),
-            _const(f'fc_memoryless_index{k}', UCHAR, img.M + 1),
-            _const(f'fc_filter{k}', UCHAR, img.F),
-            _const(f'fc_color_inputs{k}', UCHAR, img.N),
-            _const(f'fc_color_opcodes{k}', UCHAR4, ops),
-            _const(f'fc_color_opaque{k}', BOOL, img.q),
-        ]
+    c = [] if g else _image_constants_base(t, k, img, k < count)
     c.append(_const(f'fc_has_color_trc{k}', BOOL, g or 7 in img.O))
     c.append(_const(f'fc_has_color_cube{k}', BOOL, g or any(o in (8, 9, 10) for o in img.O)))
     for j, letter in enumerate('ABC'):
@@ -296,16 +310,19 @@ def _attachment_format(s: Spec, i: int) -> int:
     return NON_SRGB.get(fmt, fmt)
 
 
-def _blend(tables: Tables, s: Spec, a: list[int]) -> None:
-    info = tables.t['blend_function_info'][s.pipeB]
-    op, src, dst = info >> 5 & 7, info >> 8 & 0xF, info >> 12
+def _apply_blend(pipe_b: int, op: int, src: int, dst: int, a: list[int]) -> None:
     a[2], a[8] = 1, op
-    if s.pipeB >= 24:
+    if pipe_b >= 24:
         a[1], a[6], a[7] = 1, src, dst
         return
     a[3], a[4], a[5] = src, dst, op
-    a[6] = (1 if s.pipeB < 22 else 0) if s.pipeB > 18 else src
-    a[7] = (5 if s.pipeB <= 21 else 1) if s.pipeB > 18 else dst
+    a[6] = (1 if pipe_b < 22 else 0) if pipe_b > 18 else src
+    a[7] = (5 if pipe_b < 22 else 1) if pipe_b > 18 else dst
+
+
+def _blend(tables: Tables, s: Spec, a: list[int]) -> None:
+    info = tables.t['blend_function_info'][s.pipeB]
+    _apply_blend(s.pipeB, info >> 5 & 7, info >> 8 & 0xF, info >> 12, a)
 
 
 def _function_targets(s: Spec, atts: list[list[int]]) -> bool:

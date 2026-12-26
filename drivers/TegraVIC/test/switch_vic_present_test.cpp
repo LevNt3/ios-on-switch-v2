@@ -9,10 +9,7 @@
 #define IONewZero(type, count)         static_cast<type *>(std::calloc(count, sizeof(type)))
 #define IODelete(pointer, type, count) std::free(pointer)
 #include "../TegraVICPresent.cpp"
-
-struct SwitchVICMapping {
-    uint64_t address;
-};
+#include "switch_vic_test_common.h"
 
 namespace {
 OSObject surfaceObject;
@@ -33,21 +30,6 @@ uint32_t describedPages = 1024;
 extern "C" bool tegra_vic_ready()
 {
     return true;
-}
-
-extern "C" const TegraVICTraits *tegra_vic_traits()
-{
-    return &kTegraVICTraits;
-}
-
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
 }
 
 extern "C" void switch_refusal(const char *, const char *, const char *, ...)
@@ -151,11 +133,6 @@ void switch_vic_mapping_release(SwitchVICMapping *mapping)
         --mappings;
         delete mapping;
     }
-}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *mapping)
-{
-    return mapping->address;
 }
 
 int switch_vic_submit_batch(const TegraVICJob *jobs, uint32_t count, const TegraVICAcquire *acquire,

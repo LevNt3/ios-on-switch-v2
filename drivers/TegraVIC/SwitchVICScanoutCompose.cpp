@@ -3,6 +3,7 @@
 #include "SwitchVICScanoutCompose.h"
 #include "SwitchVICMapping.h"
 #include "SwitchVICJobs.h"
+#include "SwitchVICSlotPool.h"
 
 namespace {
 struct Composite {
@@ -11,13 +12,15 @@ struct Composite {
     TegraVICJob job;
 };
 
+SwitchVICSlotPool<Composite, 8> gComposePool;
+
 void release(Composite *work)
 {
     if (__atomic_sub_fetch(&work->references, 1, __ATOMIC_ACQ_REL))
         return;
     for (auto *mapping : work->mapping)
         switch_vic_mapping_release(mapping);
-    IODelete(work, Composite, 1);
+    gComposePool.release(work);
 }
 
 void completed(void *context, int)
@@ -29,7 +32,8 @@ bool sourceValid(const SwitchVICComposeSource &s, switch_gpu_backing *destinatio
 {
     const auto *scanout = s.scanout;
     if (!scanout || !scanout->lease || !scanout->view.native || !s.image.format || !s.image.format->planes ||
-        s.image.format->planes > 2 || scanout->view.native == destination || scanout->view.logical == destination)
+        s.image.format->planes > TEGRA_VIC_MAX_PLANES || scanout->view.native == destination ||
+        scanout->view.logical == destination)
         return false;
     const uint64_t bytes = uint64_t(scanout->allocation.page_count) << 12;
     for (uint32_t p = 0; p < s.image.format->planes; ++p)
@@ -74,7 +78,7 @@ int switch_vic_scanout_compose(const SwitchVICComposeSource *sources, uint32_t c
     switch_gpu_backing_describe(destination, &info);
     if (layout.span[0] > (uint64_t(info.page_count) << 12))
         return -22;
-    auto *work = IONewZero(Composite, 1);
+    auto *work = gComposePool.acquire();
     if (!work)
         return -12;
     work->references = 1;

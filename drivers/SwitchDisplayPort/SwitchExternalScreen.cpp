@@ -13,9 +13,11 @@
 #include "../NativeMobileDisplay/NativeLegacyRequest.h"
 #include "../NativeMobileDisplay/SwitchSurfaceUse.h"
 #include "../TegraDisplayFlip/TegraScanoutCopy.h"
+#include "../TegraGM20B/TegraGM20BGpu.h"
 #include "../TegraGM20B/TegraGM20BLayout.h"
 #include "../TegraSMMU/TegraSMMU.h"
 #include "../../kits/SwitchDMA/SwitchDcache.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *);
@@ -37,37 +39,153 @@ void setIdentityMatrix(int64_t matrix[9])
 uint64_t periodTicks(uint64_t period)
 {
     const uint64_t ns = (period >> 32) * 1000000000u + ((uint64_t(uint32_t(period)) * 1000000000u) >> 32);
-    uint64_t ticks;
-    nanoseconds_to_absolutetime(ns, &ticks);
-    return ticks;
+    return switch_abs_from_ns(ns);
 }
 
+IOService *createPlatformNub()
+{
+    auto *node = IORegistryEntry::fromPath("/arm-io/display-external", gIODTPlane);
+    auto *nub = OSTypeAlloc(IOPlatformDevice);
+    auto *platform = IOService::getPlatform();
+    const bool inited = node && nub && platform && nub->init(node, gIODTPlane);
+    OSSafeReleaseNULL(node);
+    if (!inited) {
+        OSSafeReleaseNULL(nub);
+        return nullptr;
+    }
+    if (!nub->attach(platform)) {
+        OSSafeReleaseNULL(nub);
+        return nullptr;
+    }
+    if (!nub->start(platform)) {
+        nub->detach(platform);
+        OSSafeReleaseNULL(nub);
+        return nullptr;
+    }
+    return nub;
+}
+
+void teardownPlatformNub(IOService *&nub)
+{
+    if (!nub)
+        return;
+    if (IOService *platform = IOService::getPlatform()) {
+        nub->stop(platform);
+        nub->detach(platform);
+    }
+    OSSafeReleaseNULL(nub);
+}
+
+}  // namespace
+
+void SwitchExternalScreen::setConnected(bool value)
+{
+    __atomic_store_n(&connected, value, __ATOMIC_RELEASE);
+}
+
+bool SwitchExternalScreen::isConnected() const
+{
+    return __atomic_load_n(&connected, __ATOMIC_ACQUIRE);
+}
+
+void SwitchExternalScreen::publishRefresh(uint64_t period, uint64_t ticks)
+{
+    const uint32_t seq = __atomic_load_n(&refreshSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&refreshSeq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&refreshPeriod, period, __ATOMIC_RELAXED);
+    __atomic_store_n(&interval, ticks, __ATOMIC_RELAXED);
+    __atomic_store_n(&refreshSeq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+void SwitchExternalScreen::readRefresh(uint64_t &period, uint64_t &ticks) const
+{
+    for (;;) {
+        const uint32_t s1 = __atomic_load_n(&refreshSeq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u)
+            continue;
+        const uint64_t p = __atomic_load_n(&refreshPeriod, __ATOMIC_RELAXED);
+        const uint64_t iv = __atomic_load_n(&interval, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&refreshSeq, __ATOMIC_RELAXED) == s1) {
+            period = p;
+            ticks = iv;
+            return;
+        }
+    }
+}
+
+void SwitchExternalScreen::detachSmmu()
+{
+    if (!mapped)
+        return;
+    tegra_smmu_detach(TEGRA_SMMU_ASID_DISPLAY_B, TEGRA_SMMU_DCB_ASID);
+    mapped = false;
 }
 
 void SwitchExternalScreen::releaseEventSources()
 {
-    __atomic_store_n(&fenceStopping, true, __ATOMIC_RELEASE);
+    if (callbackLock) {
+        IOLockLock(callbackLock);
+        __atomic_store_n(&fenceStopping, true, __ATOMIC_RELEASE);
+        IOLockUnlock(callbackLock);
+    } else {
+        __atomic_store_n(&fenceStopping, true, __ATOMIC_RELEASE);
+    }
     if (fenceCall) {
         if (thread_call_cancel_wait(fenceCall))
             release();
         thread_call_free(fenceCall);
         fenceCall = nullptr;
     }
-    if (loop) {
-        if (readySource)
+    if (readySource) {
+        readySource->disable();
+        if (loop)
             loop->removeEventSource(readySource);
-        if (completion)
-            loop->removeEventSource(completion);
+        OSSafeReleaseNULL(readySource);
     }
-    OSSafeReleaseNULL(readySource);
-    OSSafeReleaseNULL(completion);
-    loop = nullptr;
+    if (powerSource) {
+        powerSource->disable();
+        if (loop)
+            loop->removeEventSource(powerSource);
+        OSSafeReleaseNULL(powerSource);
+    }
+    if (completion) {
+        completion->disable();
+        if (loop)
+            loop->removeEventSource(completion);
+        OSSafeReleaseNULL(completion);
+    }
+}
+
+void SwitchExternalScreen::clearTransport()
+{
+    transport = nullptr;
 }
 
 void SwitchExternalScreen::stop(IOService *provider)
 {
-    if (connected) {
-        connected = false;
+    if (callbackLock) {
+        IOLockLock(callbackLock);
+        __atomic_store_n(&fenceStopping, true, __ATOMIC_RELEASE);
+        IOLockUnlock(callbackLock);
+    } else {
+        __atomic_store_n(&fenceStopping, true, __ATOMIC_RELEASE);
+    }
+    if (loop) {
+        loop->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                auto *self = static_cast<SwitchExternalScreen *>(owner);
+                self->transport = nullptr;
+                switch_gpu_ready_cancel(&self->ready);
+                self->quiesceFence();
+                self->drainSwapQueue();
+                return kIOReturnSuccess;
+            },
+            this);
+    }
+    if (isConnected()) {
+        setConnected(false);
         tegra_gm20b_set_external_scanout(0);
     }
     if (logicalPM) {
@@ -76,12 +194,14 @@ void SwitchExternalScreen::stop(IOService *provider)
     }
     releaseEventSources();
     IOMobileFramebufferLegacy::stop(provider);
+    teardownPlatformNub(platformNub);
 }
 
 void SwitchExternalScreen::free()
 {
-    if (connected) {
-        connected = false;
+    switch_gpu_ready_cancel(&ready);
+    if (isConnected()) {
+        setConnected(false);
         tegra_gm20b_set_external_scanout(0);
     }
     if (logicalPM) {
@@ -89,6 +209,12 @@ void SwitchExternalScreen::free()
         logicalPM = false;
     }
     releaseEventSources();
+    OSSafeReleaseNULL(platformNub);
+    OSSafeReleaseNULL(loop);
+    if (callbackLock) {
+        IOLockFree(callbackLock);
+        callbackLock = nullptr;
+    }
     if (colorLock) {
         IOLockFree(colorLock);
         colorLock = nullptr;
@@ -96,7 +222,7 @@ void SwitchExternalScreen::free()
     clearLayerState();
     if (slots) {
         for (unsigned i = 0; i < kSlots; ++i)
-            releaseSlot(i);
+            releaseSlot(i, false);
         IODelete(slots, Slot, kSlots);
         slots = nullptr;
     }
@@ -104,8 +230,9 @@ void SwitchExternalScreen::free()
         IODelete(validatedCache, ValidatedCacheEntry, kValidatedCache);
         validatedCache = nullptr;
     }
-    if (!mapped)
-        switch_dma_free(&tables);
+    detachSmmu();
+    switch_dma_free(&tables);
+    tables = {};
     IOMobileFramebufferLegacy::free();
 }
 
@@ -121,18 +248,25 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
     // for a run this long, and every swap would then search for it again.
     if (!switch_dma_alloc(&tables, kTablePages * 4096u) || !domain.init(tables.va, tables.pa, kTablePages) ||
         !domain.reserve(kSlotBase, kSlots * kSlotSpan)) {
+        switch_dma_free(&tables);
+        tables = {};
         IOLog("SwitchDisplayPort: external scanout: no %u KiB contiguous below 4 GiB for DC B's SMMU tables\n",
               kTablePages * 4u);
         return false;
     }
     transport = port;
     loop = workLoop;
+    loop->retain();
     setIdentityMatrix(harmonyMatrix);
     setIdentityMatrix(accessibilityMatrix);
     colorLock = IOLockAlloc();
+    callbackLock = IOLockAlloc();
     completion = IOInterruptEventSource::interruptEventSource(this, &completionFired);
     readySource = IOInterruptEventSource::interruptEventSource(this, &readyFired);
+    powerSource = IOInterruptEventSource::interruptEventSource(this, &powerFired);
     fenceStopping = false;
+    fenceQuiescing = false;
+    completionPending = false;
     fenceCall = thread_call_allocate_with_options(
         [](thread_call_param_t owner, thread_call_param_t) {
             auto *self = static_cast<SwitchExternalScreen *>(owner);
@@ -140,19 +274,14 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
             self->release();
         },
         this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
-    if (!colorLock || !completion || !readySource || !fenceCall ||
-        loop->addEventSource(completion) != kIOReturnSuccess || loop->addEventSource(readySource) != kIOReturnSuccess) {
+    if (!colorLock || !callbackLock || !completion || !readySource || !powerSource || !fenceCall ||
+        loop->addEventSource(completion) != kIOReturnSuccess || loop->addEventSource(readySource) != kIOReturnSuccess ||
+        loop->addEventSource(powerSource) != kIOReturnSuccess) {
         releaseEventSources();
         return false;
     }
-    auto *node = IORegistryEntry::fromPath("/arm-io/display-external", gIODTPlane);
-    auto *nub = OSTypeAlloc(IOPlatformDevice);
-    auto *platform = IOService::getPlatform();
-    const bool nubReady = node && nub && platform && nub->init(node, gIODTPlane) && nub->attach(platform) &&
-                          nub->start(platform);
-    OSSafeReleaseNULL(node);
-    if (!nubReady) {
-        OSSafeReleaseNULL(nub);
+    IOService *nub = createPlatformNub();
+    if (!nub) {
         releaseEventSources();
         return false;
     }
@@ -161,9 +290,11 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
     setProperty("IOMFBDisplayExternal", kOSBooleanTrue);
     setInternalDisplay(false);
     publishScanoutLimits();
-    if (!attach(nub) || !IOMobileFramebufferLegacy::start(nub)) {
-        IOService::detach(nub);
-        OSSafeReleaseNULL(nub);
+    const bool attachedSelf = attach(nub);
+    if (!attachedSelf || !IOMobileFramebufferLegacy::start(nub)) {
+        if (attachedSelf)
+            IOService::detach(nub);
+        teardownPlatformNub(nub);
         releaseEventSources();
         return false;
     }
@@ -175,7 +306,7 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
     if (!logicalPM) {
         IOMobileFramebufferLegacy::stop(nub);
         IOService::detach(nub);
-        OSSafeReleaseNULL(nub);
+        teardownPlatformNub(nub);
         releaseEventSources();
         return false;
     }
@@ -188,41 +319,100 @@ bool SwitchExternalScreen::begin(SwitchDisplayPort *port, IOWorkLoop *workLoop)
         logicalPM = false;
         IOMobileFramebufferLegacy::stop(nub);
         IOService::detach(nub);
-        OSSafeReleaseNULL(nub);
+        teardownPlatformNub(nub);
         releaseEventSources();
         return false;
     }
-    OSSafeReleaseNULL(nub);
+    platformNub = nub;
     return true;
 }
 
+// Never call loop->runAction() here: IOPM calls setPowerState() under the PM lock, which would AB-BA deadlock with
+// work-loop threads waiting on IOPM transitions (e.g. PMstop / begin).
 IOReturn SwitchExternalScreen::setPowerState(unsigned long ordinal, IOService *whatDevice)
 {
     if (ordinal > 1)
         return kIOReturnUnsupported;
     const IOReturn status = IOMobileFramebufferLegacy::setPowerState(ordinal, whatDevice);
-    if (whatDevice != nullptr && status >= 0 && loop != nullptr) {
-        loop->runAction(
-            [](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
-                auto *self = static_cast<SwitchExternalScreen *>(owner);
-                const auto state = reinterpret_cast<uintptr_t>(argument);
-                if (state == 0) {
-                    self->drainSwapQueue();
-                } else if (self->dcb != nullptr) {
-                    struct { uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11]; }
-                        power = {1, 0, 0, 1, 1, {}};
-                    self->setDisplayPowerState(&power, false);
-                    self->kickSwapQueue();
-                }
-                return kIOReturnSuccess;
-            },
-            this, reinterpret_cast<void *>(static_cast<uintptr_t>(ordinal)));
+    if (whatDevice != nullptr && status >= 0 && callbackLock != nullptr) {
+        IOLockLock(callbackLock);
+        if (!__atomic_load_n(&fenceStopping, __ATOMIC_ACQUIRE) && powerSource != nullptr) {
+            __atomic_store_n(&pendingPowerState, ordinal == 0 ? 1u : 2u, __ATOMIC_RELEASE);
+            powerSource->interruptOccurred(nullptr, nullptr, 0);
+        }
+        IOLockUnlock(callbackLock);
     }
     return status;
 }
 
+void SwitchExternalScreen::powerFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *self = static_cast<SwitchExternalScreen *>(owner);
+    const uint32_t state = __atomic_exchange_n(&self->pendingPowerState, 0u, __ATOMIC_ACQ_REL);
+    if (state == 1u) {
+        self->quiesceFence();
+        self->drainSwapQueue();
+    } else if (state == 2u && self->dcb != nullptr) {
+        struct {
+            uint32_t skipRequested, requested, skipPowered, powered;
+            uint8_t changed;
+            uint8_t pad[11];
+        } power = {1, 0, 0, 1, 1, {}};
+
+        self->setDisplayPowerState(&power, false);
+        self->kickSwapQueue();
+    }
+}
+
+void SwitchExternalScreen::quiesceFence()
+{
+    switch_gpu_ready_cancel(&ready);
+    if (callbackLock) {
+        IOLockLock(callbackLock);
+        __atomic_store_n(&fenceQuiescing, true, __ATOMIC_RELEASE);
+        IOLockUnlock(callbackLock);
+    } else {
+        __atomic_store_n(&fenceQuiescing, true, __ATOMIC_RELEASE);
+    }
+    if (fenceCall && thread_call_cancel_wait(fenceCall))
+        release();
+    if (callbackLock) {
+        IOLockLock(callbackLock);
+        staleExternalFences = externalFences;
+        __atomic_store_n(&completionPending, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&fenceQuiescing, false, __ATOMIC_RELEASE);
+        IOLockUnlock(callbackLock);
+    } else {
+        __atomic_store_n(&completionPending, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&fenceQuiescing, false, __ATOMIC_RELEASE);
+    }
+    if (gpuPending) {
+        gpuPending = false;
+        ++linkGeneration;
+        const bool gone = !connected;
+        for (unsigned w = 0; w < kWindows; ++w) {
+            const int k = drawing[w];
+            drawing[w] = -1;
+            if (k < 0 || slotShown(k))
+                continue;
+            if (gone)
+                releaseSlot(static_cast<unsigned>(k));
+            else
+                releaseRead(static_cast<unsigned>(k));
+        }
+        if (pending) {
+            retire(pending, false);
+            pending = nullptr;
+        }
+    }
+}
+
 namespace {
-struct Limit { const char *key; uint64_t value; };
+struct Limit {
+    const char *key;
+    uint64_t value;
+};
+
 bool publishLimits(IOService *screen, const char *name, const Limit *limits, unsigned count, unsigned bits)
 {
     auto *dictionary = OSDictionary::withCapacity(count);
@@ -273,9 +463,12 @@ bool SwitchExternalScreen::publishSourceLimits(uint32_t clockHz)
 {
     const Limit source[] = {{"MaxSrcRectWidth", SWITCH_DP_MAX_WIDTH},
                             {"MaxSrcRectTotal", uint64_t{SWITCH_DP_MAX_WIDTH} * SWITCH_DP_MAX_HEIGHT},
-                            {"MaxSrcBufferWidth", SWITCH_DP_MAX_WIDTH}, {"MaxSrcBufferHeight", SWITCH_DP_MAX_HEIGHT},
-                            {"MaxVideoSrcDownscalingWidth", SWITCH_DP_MAX_WIDTH}, {"VideoClock", clockHz},
-                            {"PixelClock", clockHz}, {"IOMFBCompressionSupport", 0}};
+                            {"MaxSrcBufferWidth", SWITCH_DP_MAX_WIDTH},
+                            {"MaxSrcBufferHeight", SWITCH_DP_MAX_HEIGHT},
+                            {"MaxVideoSrcDownscalingWidth", SWITCH_DP_MAX_WIDTH},
+                            {"VideoClock", clockHz},
+                            {"PixelClock", clockHz},
+                            {"IOMFBCompressionSupport", 0}};
     return publishLimits(this, "IOMFBMaxSrcPixels", source, 8, 64);
 }
 
@@ -350,12 +543,12 @@ bool SwitchExternalScreen::publish(const struct switch_dp_mode_list &list, const
     const bool published = uuid && publishModes(uuid) && setProperty("EDID", const_cast<uint8_t *>(edid), bytes);
     OSSafeReleaseNULL(uuid);
     if (!published) {
-        connected = false;
+        setConnected(false);
         publishActiveGeometry();
         clearSinkProperties();
         return false;
     }
-    connected = true;
+    setConnected(true);
     publishActiveGeometry();
     unsigned best = 0;
     for (unsigned i = 0; i < modes.count; ++i)
@@ -364,8 +557,8 @@ bool SwitchExternalScreen::publish(const struct switch_dp_mode_list &list, const
             break;
         }
     if (modes.count) {
-        refreshPeriod = switch_dp_refresh_period(&modes.modes[best]);
-        interval = periodTicks(refreshPeriod);
+        const uint64_t period = switch_dp_refresh_period(&modes.modes[best]);
+        publishRefresh(period, periodTicks(period));
         if (!native_legacy_set_display_refresh_properties(this))
             IOLog("SwitchDisplayPort: could not publish the preferred refresh interval\n");
     }
@@ -391,24 +584,31 @@ void SwitchExternalScreen::linkUp(const struct switch_dp_mode &timing, TegraDisp
                 releaseSlot(i);
         clearLayerState();
     }
-    unshownErrors = 0;
+    __atomic_store_n(&unshownErrors, 0u, __ATOMIC_RELEASE);
 #if DEVELOPMENT || DEBUG
     __atomic_store_n(&diagValidateRejects, 0u, __ATOMIC_RELAXED);
     diagScanoutFailures = 0;
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_DISPLAY) && SWITCH_STATS_DISPLAY
     diagShapeLogs = 0;
     diagShape = 0;
 #endif
+#endif
     mode = timing;
-    dcb = controller;
+    __atomic_store_n(&dcb, controller, __ATOMIC_RELEASE);
     setDisplayWidth(mode.hactive);
     setDisplayHeight(mode.vactive);
-    refreshPeriod = switch_dp_refresh_period(&mode);
-    interval = periodTicks(refreshPeriod);
+    const uint64_t period = switch_dp_refresh_period(&mode);
+    publishRefresh(period, periodTicks(period));
     if (!native_legacy_set_display_refresh_properties(this))
         IOLog("SwitchDisplayPort: could not publish the selected refresh interval\n");
     dcb->frameInterrupt(true);
-    struct { uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11]; }
-        power = {1, 0, 0, 1, 1, {}};
+
+    struct {
+        uint32_t skipRequested, requested, skipPowered, powered;
+        uint8_t changed;
+        uint8_t pad[11];
+    } power = {1, 0, 0, 1, 1, {}};
+
     setDisplayPowerState(&power, false);
     kickSwapQueue();
 }
@@ -417,7 +617,7 @@ void SwitchExternalScreen::linkDown()
 {
     if (!dcb)
         return;
-    dcb = nullptr;
+    __atomic_store_n(&dcb, nullptr, __ATOMIC_RELEASE);
     ++linkGeneration;
     switch_gpu_ready_cancel(&ready);
     latched = false;
@@ -432,8 +632,13 @@ void SwitchExternalScreen::linkDown()
         retire(pending, false);
         pending = nullptr;
     }
-    struct { uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11]; }
-        power = {1, 0, 0, 0, 1, {}};
+
+    struct {
+        uint32_t skipRequested, requested, skipPowered, powered;
+        uint8_t changed;
+        uint8_t pad[11];
+    } power = {1, 0, 0, 0, 1, {}};
+
     setDisplayPowerState(&power, false);
 }
 
@@ -445,13 +650,12 @@ void SwitchExternalScreen::detach()
         if (!gpuPending || !slotShown(static_cast<int>(i)))
             releaseSlot(i);
     clearLayerState();
-    const bool wasConnected = connected;
+    const bool wasConnected = isConnected();
     ++selectionGeneration;
-    connected = false;
+    setConnected(false);
     selectedMode = -1;
     device = 0;
-    refreshPeriod = 0;
-    interval = 0;
+    publishRefresh(0, 0);
     setDisplayWidth(0);
     setDisplayHeight(0);
     publishActiveGeometry();
@@ -485,13 +689,16 @@ void SwitchExternalScreen::clearSinkProperties()
 
 bool SwitchExternalScreen::getRefreshAttributes(uint64_t *periods, uint32_t internal)
 {
-    if (!refreshPeriod)
+    uint64_t period = 0;
+    uint64_t ticks = 0;
+    readRefresh(period, ticks);
+    if (!period)
         return IOMobileFramebufferLegacy::getRefreshAttributes(periods, internal);
-    constexpr uint64_t externalLongest = (1ull << 32) / 24;
-    periods[0] = refreshPeriod;
-    periods[1] = interval;
-    periods[2] = internal || refreshPeriod >= externalLongest ? refreshPeriod : externalLongest;
-    periods[3] = periods[2] == refreshPeriod ? interval : periodTicks(externalLongest);
+    constexpr uint64_t externalLongest = (1ULL << 32) / 24;
+    periods[0] = period;
+    periods[1] = ticks;
+    periods[2] = internal || period >= externalLongest ? period : externalLongest;
+    periods[3] = periods[2] == period ? ticks : periodTicks(externalLongest);
     periods[4] = periods[5] = 0;
     return true;
 }
@@ -508,7 +715,7 @@ IOReturn SwitchExternalScreen::getDigitalOutState(uint32_t *state)
 {
     if (!state)
         return kIOReturnBadArgument;
-    *state = connected ? 1 : 0;
+    *state = isConnected() ? 1 : 0;
     return kIOReturnSuccess;
 }
 
@@ -580,53 +787,91 @@ IOReturn SwitchExternalScreen::setDigitalOutMode(uint32_t color, uint32_t timing
 
 IOReturn SwitchExternalScreen::selectOutput(bool timing, uint32_t value)
 {
-    struct Selection { bool timing; uint32_t value; } selection = {timing, value};
-    return loop->runAction([](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
-        auto *self = static_cast<SwitchExternalScreen *>(owner);
-        const auto &s = *static_cast<Selection *>(argument);
-        if (s.timing && (!self->connected || s.value >= self->modes.count))
-            return kIOReturnUnsupported;
-        const int index = s.timing ? static_cast<int>(s.value) : self->selectedMode;
-        const uint32_t device = s.timing ? self->device : s.value;
-        if (device == 2 && !self->connected)
-            return kIOReturnNotReady;
-        const int prevMode = self->selectedMode;
-        const uint32_t prevDevice = self->device;
-        uint32_t prevWidth = 0, prevHeight = 0;
-        self->getDisplayDimensions(&prevWidth, &prevHeight);
-        const uint64_t selGen = ++self->selectionGeneration;
-        self->selectedMode = index;
-        self->device = device;
-        if (device == 2 && index >= 0) {
-            self->setDisplayWidth(self->modes.modes[index].hactive);
-            self->setDisplayHeight(self->modes.modes[index].vactive);
-        }
-        self->publishActiveGeometry();
-        const auto result = index < 0 && device == 2
-                                ? kIOReturnSuccess
-                                : self->transport->selectMode(index, device == 2);
-        if (result == kIOReturnSuccess) {
-            if (self->selectionGeneration == selGen) {
-                if (device != 2)
-                    self->drainSwapQueue();
+    if (!loop)
+        return kIOReturnNotReady;
+
+    struct Selection {
+        bool timing;
+        uint32_t value;
+        bool needTransport;
+        int index;
+        uint32_t device;
+        int prevMode;
+        uint32_t prevDevice;
+        uint32_t prevWidth;
+        uint32_t prevHeight;
+        uint64_t selGen;
+        SwitchDisplayPort *port;
+        IOReturn result;
+    } selection = {timing, value, false, -1, 0, -1, 0, 0, 0, 0, nullptr, kIOReturnSuccess};
+
+    const IOReturn prepared = loop->runAction(
+        [](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchExternalScreen *>(owner);
+            auto &s = *static_cast<Selection *>(argument);
+            if (!self->transport || __atomic_load_n(&self->fenceStopping, __ATOMIC_ACQUIRE))
+                return kIOReturnNotReady;
+            if (s.timing && (!self->connected || s.value >= self->modes.count))
+                return kIOReturnUnsupported;
+            s.index = s.timing ? static_cast<int>(s.value) : self->selectedMode;
+            s.device = s.timing ? self->device : s.value;
+            if (s.device == 2 && !self->connected)
+                return kIOReturnNotReady;
+            s.prevMode = self->selectedMode;
+            s.prevDevice = self->device;
+            self->getDisplayDimensions(&s.prevWidth, &s.prevHeight);
+            s.selGen = ++self->selectionGeneration;
+            self->selectedMode = s.index;
+            self->device = s.device;
+            if (s.device == 2 && s.index >= 0) {
+                self->setDisplayWidth(self->modes.modes[s.index].hactive);
+                self->setDisplayHeight(self->modes.modes[s.index].vactive);
             }
-        } else if (self->selectionGeneration == selGen) {
-            self->device = prevDevice;
+            self->publishActiveGeometry();
+            s.needTransport = !(s.index < 0 && s.device == 2);
+            if (s.needTransport) {
+                s.port = self->transport;
+                s.port->retain();
+            }
+            return kIOReturnSuccess;
+        },
+        this, &selection);
+    if (prepared != kIOReturnSuccess)
+        return prepared;
+
+    // Wait for link training off the work-loop gate so vsync, swaps and interrupts keep running.
+    selection.result =
+        selection.port ? selection.port->selectMode(selection.index, selection.device == 2) : kIOReturnSuccess;
+    OSSafeReleaseNULL(selection.port);
+
+    loop->runAction(
+        [](OSObject *owner, void *argument, void *, void *, void *) -> IOReturn {
+            auto *self = static_cast<SwitchExternalScreen *>(owner);
+            const auto &s = *static_cast<const Selection *>(argument);
+            if (self->selectionGeneration != s.selGen)
+                return kIOReturnSuccess;
+            if (s.result == kIOReturnSuccess) {
+                if (s.device != 2)
+                    self->drainSwapQueue();
+                return kIOReturnSuccess;
+            }
+            self->device = s.prevDevice;
             if (!self->dcb) {
                 self->selectedMode = -1;
                 self->setDisplayWidth(0);
                 self->setDisplayHeight(0);
             } else {
-                self->selectedMode = prevMode;
-                self->setDisplayWidth(prevWidth);
-                self->setDisplayHeight(prevHeight);
+                self->selectedMode = s.prevMode;
+                self->setDisplayWidth(s.prevWidth);
+                self->setDisplayHeight(s.prevHeight);
             }
             self->publishActiveGeometry();
             if (!self->dcb)
                 self->drainSwapQueue();
-        }
-        return result;
-    }, this, &selection);
+            return kIOReturnSuccess;
+        },
+        this, &selection);
+    return selection.result;
 }
 
 // Refuses only what the published limits keep out (Core Animation sends a refused swap again every frame): a layer no
@@ -676,6 +921,7 @@ bool SwitchExternalScreen::validateSwap(const OriginalLegacySwapRequest *request
         uint32_t id = 0;
         memcpy(&id, bytes + swapId, sizeof(id));
         cacheValidatedLayers(request, id, updated, hasSurface, surfaces, layers);
+        tegra_gm20b_external_swap();
         return true;
     }
 #if DEVELOPMENT || DEBUG
@@ -720,16 +966,41 @@ IOReturn SwitchExternalScreen::supportedFrameInfo(uint32_t, uint32_t *count, cha
 
 void SwitchExternalScreen::retryWhenReady()
 {
-    if (!ready && switch_gpu_ready_observe(readyQuery, [](void *, int) {}, this, &ready))
+    if (ready)
+        return;
+    retain();
+    if (switch_gpu_ready_observe(readyQuery, readyComplete, this, &ready)) {
+        release();
         dropFrame(pendingSwapRequest());
+    }
+}
+
+void SwitchExternalScreen::readyComplete(void *context, int)
+{
+    static_cast<SwitchExternalScreen *>(context)->release();
 }
 
 int SwitchExternalScreen::readyQuery(void *owner)
 {
     auto *self = static_cast<SwitchExternalScreen *>(owner);
-    return self->loop->runAction(
-        [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-            auto *screen = static_cast<SwitchExternalScreen *>(owner);
+    IOWorkLoop *wl = nullptr;
+    if (self->callbackLock) {
+        IOLockLock(self->callbackLock);
+        if (!__atomic_load_n(&self->fenceStopping, __ATOMIC_ACQUIRE) && self->loop) {
+            wl = self->loop;
+            wl->retain();
+        }
+        IOLockUnlock(self->callbackLock);
+    }
+    if (!wl)
+        return 1;
+    const IOReturn result = wl->runAction(
+        [](OSObject *target, void *, void *, void *, void *) -> IOReturn {
+            auto *screen = static_cast<SwitchExternalScreen *>(target);
+            if (__atomic_load_n(&screen->fenceStopping, __ATOMIC_ACQUIRE)) {
+                switch_gpu_ready_cancel(&screen->ready);
+                return 1;
+            }
             const auto *request = screen->pendingSwapRequest();
             if (screen->dcb && request) {
                 screen->kickSwapQueue();
@@ -739,7 +1010,10 @@ int SwitchExternalScreen::readyQuery(void *owner)
             // Disarm on the display loop. A delayed GPU callback could otherwise cancel a new attachment's watch.
             switch_gpu_ready_cancel(&screen->ready);
             return 1;
-        }, self);
+        },
+        self);
+    wl->release();
+    return result;
 }
 
 void SwitchExternalScreen::readyFired(OSObject *owner, IOInterruptEventSource *, int)

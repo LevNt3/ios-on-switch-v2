@@ -25,7 +25,11 @@ struct SwitchWLANAwdlPresence {
         return installedRoute && published && installed.same(desired);
     }
 
-    enum class Change { None, Add, Remove };
+    enum class Change {
+        None,
+        Add,
+        Remove
+    };
 
     Change change(const SwitchWLANPeerIdentity *desired) const
     {

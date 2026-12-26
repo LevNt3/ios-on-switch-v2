@@ -146,6 +146,51 @@ TEST(XnuSchedBusy, NothingIsCountedBeforeTheFirstRunLoopWait)
     EXPECT_FALSE(t.b.open);
 }
 
+// backboardd's start (HID system open, window server) runs 21 s before its first run-loop wait; chronod's display
+// query times out inside it. Split from exec, it says where those seconds went.
+TEST(XnuSchedBusy, AStartFromExecIsOneStretchUntilTheFirstRunLoopWait)
+{
+    Thread t;
+    switch_busy_exec(&t.b, 100);
+    t.run(130, 110);
+    t.leave(300, 170, true, false, 0x1c);
+    t.run(900, 880);
+    t.leave(950, 220, false, false);
+    t.run(990, 950);
+    EXPECT_EQ(t.ended, 0);
+    t.leave(1200, 430, true, true);
+    ASSERT_EQ(t.ended, 1);
+    EXPECT_TRUE(t.done.launch);
+    EXPECT_EQ(t.done.woke, 100u);
+    EXPECT_EQ(t.done.end, 1200u);
+    EXPECT_EQ(t.done.cpu, 430u) << "all its CPU time since exec";
+    EXPECT_EQ(t.done.blocked, 580u);
+    EXPECT_EQ(t.done.hint_ticks[0x1c], 580u);
+    EXPECT_EQ(t.done.runnable, 20u + 20u + 40u) << "first dispatch, the wake and the preemption";
+    EXPECT_EQ(t.done.preemptions, 1u);
+
+    t.run(1500, 1490);
+    t.leave(1800, 730, true, true);
+    ASSERT_EQ(t.ended, 2);
+    EXPECT_FALSE(t.done.launch) << "the stretches after it are the run loop's";
+    EXPECT_EQ(t.done.woke, 1490u);
+}
+
+TEST(XnuSchedBusy, AStartTooShortToReportIsNotCarriedIntoTheNextStretch)
+{
+    Thread t;
+    switch_busy_exec(&t.b, 100);
+    t.run(110, 100);
+    t.leave(150, 40, true, true);
+    EXPECT_EQ(t.ended, 0);
+    EXPECT_FALSE(t.b.open);
+    t.run(300, 300);
+    t.leave(450, 190, true, true);
+    ASSERT_EQ(t.ended, 1);
+    EXPECT_FALSE(t.done.launch);
+    EXPECT_EQ(t.done.woke, 300u);
+}
+
 TEST(XnuSchedBusy, ANullEpisodeStillReportsEndedAndClosesTheStretch)
 {
     switch_busy b = {};
@@ -314,6 +359,16 @@ TEST(XnuSchedBusySource, NothingUnderTheThreadLockLocksSleepsAllocatesOrLogs)
     for (const char *call : {"lock(", "lck_", "alloc", "kfree", "os_log", "printf", "thread_call", "IOLock", "IOSleep",
                              "assert_wait", "thread_block", "copyin", "msleep", "zalloc"})
         EXPECT_THAT(hot, Not(HasSubstr(call))) << call;
+}
+
+TEST(XnuSchedBusySource, ExecOpensTheStartAndTheRecorderDoesNotCaptureIt)
+{
+    const std::string source = switch_ios::test::SourceText("../switch/sched/busy.c");
+    EXPECT_THAT(switch_ios::test::Body(source, "\nvoid switch_sched_busy_exec(thread_t thread)"),
+                HasSubstr("switch_busy_exec(&s->state, mach_absolute_time());"));
+    EXPECT_THAT(switch_ios::test::Body(source, "\nbool switch_sched_busy_open(thread_t thread, uint64_t *woke)"),
+                HasSubstr("|| s->state.e.launch"));
+    EXPECT_THAT(source, HasSubstr("e.launch ? \"exec\" : \"run loop's wake\""));
 }
 
 TEST(XnuSchedBusySource, ReleaseKernelsCompileItToNothing)

@@ -96,10 +96,12 @@ public enum YcbcrTurnedLoad {
             )
         else { throw TestFailure("no '420v' 128x64") }
         var reading = Reading()
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 500)!, width: c.frameWidth, height: c.frameHeight, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 500)!,
+            c.frameWidth,
+            c.frameHeight,
+            usage: [.renderTarget, .shaderRead]
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
         guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else {
             throw TestFailure("MTLTextureDescriptor answers no setRotation:")
         }
@@ -144,11 +146,7 @@ public enum YcbcrTurnedLoad {
             1 - Float(c.rect.y1) / h * 2
         )
         return try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!
             encoder.setRenderPipelineState(pipeline)
             encoder.setVertexBytes(&rect, length: 16, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)

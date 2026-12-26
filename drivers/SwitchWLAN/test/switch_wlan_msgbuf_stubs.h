@@ -1,45 +1,30 @@
 // Host stand-ins for what drivers/SwitchWLAN/SwitchWLANMsgbuf.cpp takes from the kernel (IOLib, the DMA area's
-// IOBufferMemoryDescriptor, panic), for switch_wlan_msgbuf_test.cpp. BUILD.bazel points <IOKit/IOLib.h> and
-// <IOKit/IOBufferMemoryDescriptor.h> here (host_shims). The DMA area is host memory given a fake 32-bit
-// physical address; every register access of the driver's Mmio goes to the harness's counter (SWLAN_MMIO_TRACE).
+// IOBufferMemoryDescriptor, panic), for switch_wlan_msgbuf_test.cpp.
 #ifndef SWITCH_TEST_SWITCH_WLAN_MSGBUF_STUBS_H
 #define SWITCH_TEST_SWITCH_WLAN_MSGBUF_STUBS_H
-#include <cstdarg>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <stdexcept>
-#include <string>
-#include <vector>
+#define SWITCH_WLAN_MSGBUF_HOST_TEST 1
 
-using vm_offset_t = uintptr_t;
-using vm_size_t = size_t;
-using IOByteCount = uint64_t;
-using IOOptionBits = uint32_t;
-using IOPhysicalAddress = uint64_t;
-using addr64_t = uint64_t;
-constexpr IOOptionBits kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10, kIOMemoryMapperNone = 0x800;
+#include <stdexcept>
+#include "drivers/SwitchWLAN/test/switch_wlan_common_stubs.h"
+
+constexpr IOOptionBits kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 0x10;
 inline void *kernel_task = nullptr;
 
 // The driver's register accesses: the harness counts them per block (the chip's RAM is the only Mmio Msgbuf uses).
 void swlan_test_mmio(const void *mmio, char kind, uint32_t offset);
 #define SWLAN_MMIO_TRACE(mmio, kind, offset) swlan_test_mmio(mmio, kind, offset)
+// Host tests run at EL0 where ARM64 DC IVAC traps; cache maintenance is a no-op on coherent host memory.
+#define SWITCH_DCACHE_OP(op, address) ((void)(address))
+#define SWITCH_DCACHE_BARRIER()       __asm__ volatile("" ::: "memory")
 
 inline std::vector<std::string> gLog;
 
 __attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
 {
-    char line[1024];
     va_list ap;
     va_start(ap, format);
-    vsnprintf(line, sizeof(line), format, ap);
+    swlan_test_append_log(gLog, format, ap, true);
     va_end(ap);
-    std::string text = line;
-    if (!text.empty() && text.back() == '\n')
-        text.pop_back();
-    gLog.push_back(text);
 }
 
 struct Panic : std::runtime_error {
@@ -69,7 +54,6 @@ inline void IOSleep(unsigned ms)
 }
 
 // kits/SwitchMMIO's bounded wait: a clock that advances a microsecond per look.
-#define NSEC_PER_USEC 1000u
 inline uint64_t gClockNs = 0;
 
 extern "C" inline uint64_t mach_absolute_time()
@@ -82,21 +66,6 @@ extern "C" inline void clock_interval_to_deadline(uint32_t interval, uint32_t sc
     *deadline = gClockNs + static_cast<uint64_t>(interval) * scale;
 }
 
-inline void bzero(void *p, size_t n)
-{
-    memset(p, 0, n);
-}
-
-inline void *IOMallocZeroData(size_t n)
-{
-    return calloc(1, n);
-}
-
-inline void IOFree(void *p, size_t)
-{
-    free(p);
-}
-
 extern "C" inline vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t)
 {
     return pa;
@@ -107,7 +76,6 @@ extern "C" inline vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t)
 inline size_t gFailAllocationsFrom = 0;
 inline uint8_t *gAreaBytes = nullptr;
 inline size_t gAreaLength = 0;
-// The DMA area's fake physical address: below 4 GiB, page aligned.
 constexpr uint64_t kFakeAreaPA = 0x9A000000;
 
 class IOBufferMemoryDescriptor {
@@ -149,12 +117,5 @@ private:
     void *bytes_ = nullptr;
     size_t length_ = 0;
 };
-
-#define OSSafeReleaseNULL(p) \
-    do {                     \
-        if (p)               \
-            (p)->release();  \
-        (p) = nullptr;       \
-    } while (0)
 
 #endif

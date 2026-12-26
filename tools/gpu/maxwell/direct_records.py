@@ -15,12 +15,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from tools.gpu.maxwell import isa
+from tools.gpu.maxwell import floats, isa
 from tools.gpu.maxwell.execute import run_lane
 from tools.gpu.maxwell.stage import Memory, Stage
 
 ROOT_BYTES, ROOT_SETS, ROOT_PUSH = 0x800, 0x38, 0x700
-CBUF_ROOT, CBUF_SHADER_DATA, CBUF_SET = 1, 2, 3
+CBUF_ROOT, CBUF_SHADER_DATA, CBUF_SET, CBUF_UBO = 1, 2, 3, 5
 ENTRY_UBO, ENTRY_FETCH, ENTRY_DEPTH_TEST, ENTRY_STENCIL_TEST, ENTRY_TESS_BUFFER = 1, 3, 6, 7, 11
 KERNEL_BUFFER = 0
 SET_ADDRESS = 0xF0_0000_0000
@@ -46,12 +46,8 @@ def load(runner: Path) -> dict:
     return json.loads(out.read_text())
 
 
-def f32(x: float) -> int:
-    return struct.unpack('<I', struct.pack('<f', x))[0]
-
-
-def value(word: int) -> float:
-    return struct.unpack('<f', struct.pack('<I', word))[0]
+f32 = floats.f32_bits
+value = floats.f32_value
 
 
 def floats(*xs: float) -> bytes:
@@ -200,14 +196,23 @@ def record_push(record: dict) -> dict[int, int]:
     return {i: record['push_words'][i] for i in range(32) if record['push_mask'] >> i & 1}
 
 
-def banks(program: dict, root: bytes, set0: bytes) -> dict[int, bytes]:
+def banks(program: dict, root: bytes, set0: bytes, memory: Memory | None = None) -> dict[int, bytes]:
     data = bytes.fromhex(program['data'])
     kinds = {CBUF_ROOT: root, CBUF_SHADER_DATA: data, CBUF_SET: set0}
-    return {bank: kinds[kind] for bank, kind in enumerate(program['cbufs']) if kind in kinds}
+    out = {}
+    for bank, kind in enumerate(program['cbufs']):
+        if kind in kinds:
+            out[bank] = kinds[kind]
+        elif (kind & 7) == CBUF_UBO and memory is not None:
+            offset = (kind >> 3) * 16
+            lo, hi, size = struct.unpack_from('<III', set0, offset)
+            if size:
+                out[bank] = memory.read((hi << 32) | lo, size)
+    return out
 
 
 def stage(program: dict, binding: Binding, attribute: object, system: dict) -> Stage:
-    return Stage(banks(program, binding.root, binding.set0), binding.memory, attribute, system)
+    return Stage(banks(program, binding.root, binding.set0, binding.memory), binding.memory, attribute, system)
 
 
 def execute(program: dict, environment: Stage, header: bool = True) -> Stage:

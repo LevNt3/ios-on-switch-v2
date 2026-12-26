@@ -8,23 +8,21 @@
 #include <cstdio>
 #include <string>
 #include <vector>
-#include "drivers/TegraGM20B/test/gm20b_hold_stubs.h"
-extern "C" {
-#include "drivers/TegraGM20B/TegraGM20BSched.h"
-}
 #include "drivers/TegraGM20B/TegraGM20BHost.h"
-#include "drivers/TegraGM20B/TegraGM20BSchedPolicy.h"
-
-extern "C" void tegra_gm20b_compositor_vsync(uint64_t stamp, uint32_t lead_us, uint64_t interval);
-
-extern "C" {
-struct switch_gpu_busy tgm_busy;
-}
+#include "drivers/TegraGM20B/test/gm20b_period_harness.h"
 
 namespace
 {
-constexpr u64 kMs = 1000000, kPeriod = 16666667, kLatency = 5 * kMs, kStatusReads = 3;
-constexpr unsigned kChids = 512, kApps[] = {11, 12, 13};
+using gm20b_period::chans;
+using gm20b_period::device;
+using gm20b_period::kChids;
+using gm20b_period::kLatency;
+using gm20b_period::kMs;
+using gm20b_period::kPeriod;
+using gm20b_period::stopped;
+
+constexpr u64 kStatusReads = 3;
+constexpr unsigned kApps[] = {11, 12, 13};
 
 struct Counts {
 	unsigned driverLocks;  // dl.lock, hold.lock
@@ -43,7 +41,6 @@ int resident = TGM_VICTIM_NONE;
 bool gateBusy;
 unsigned spinDepth, gateDepth;
 u32 seqs[kChids];
-int stopped[kChids];
 
 struct Work {
 	void (*fn)(void *);
@@ -53,15 +50,6 @@ struct Work {
 };
 
 std::vector<Work *> works;
-
-nvkm_device device;
-nvkm_fifo fifo;
-nvkm_runl runl;
-nvkm_chid chids;
-nvkm_timer timer;
-nvkm_chan_func chanFunc;
-nvkm_cgrp cgrps[kChids];
-nvkm_chan chans[kChids];
 bool present[kChids];
 
 bool isChanLock(const spinlock_t *l)
@@ -241,34 +229,10 @@ int atomic_dec_and_test(atomic_t *v)
 	return --*v == 0;
 }
 
-int proc_selfpid(void)
-{
-	return 1;
-}
-
 nvkm_chan *nvkm_runl_chan_get_chid(nvkm_runl *, int id, unsigned long *)
 {
 	c.chidLocks += 2;
 	return id >= 0 && (unsigned)id < kChids && present[id] ? &chans[id] : nullptr;
-}
-
-void nvkm_chan_put(nvkm_chan **chan, unsigned long)
-{
-	*chan = nullptr;
-}
-
-u32 nvkm_rd32(nvkm_device *, u32)
-{
-	return 0;
-}
-
-void nvkm_wr32(nvkm_device *, u32, u32)
-{
-}
-
-u64 nvkm_timer_read(nvkm_timer *)
-{
-	return now;
 }
 
 int tgm_sched_resident(nvkm_device *)
@@ -280,20 +244,6 @@ int tgm_sched_resident(nvkm_device *)
 u64 nvxnu_nanotime(void)
 {
 	return now;
-}
-
-u64 nvxnu_abstime_to_ns(u64 t)
-{
-	return t;
-}
-
-void nvxnu_log(const char *, ...)
-{
-}
-
-void nvxnu_panic(const char *, ...)
-{
-	ADD_FAILURE() << "panic";
 }
 
 void *nvxnu_work_alloc(void (*fn)(void *), void *arg)
@@ -356,15 +306,7 @@ class DisplayPeriod : public ::testing::Test
 protected:
 	static void SetUpTestSuite()
 	{
-		INIT_LIST_HEAD(&fifo.runls);
-		list_add_tail(&runl.head, &fifo.runls);
-		chids.nr = kChids;
-		runl.chid = &chids;
-		runl.fifo = &fifo;
-		device.fifo = &fifo;
-		device.timer = &timer;
-		chanFunc.stop = chanStop;
-		chanFunc.start = chanStart;
+		gm20b_period::initDevice(chanStop, chanStart);
 		now = 1000 * kMs;
 		tgm_hold_init();
 		tgm_deadline_init(&device);
@@ -373,13 +315,8 @@ protected:
 			tgm_deadline_clock(now + 200 * kMs, now + 200 * kMs);
 		});
 		for (unsigned chid : kApps) {
-			cgrps[chid].runl = &runl;
-			chans[chid].id = (int)chid;
-			chans[chid].cgrp = &cgrps[chid];
-			chans[chid].func = &chanFunc;
+			gm20b_period::initAppChannel(chid);
 			present[chid] = true;
-			switch_gpu_busy_open(&tgm_busy, chid, 0);
-			switch_gpu_busy_level(&tgm_busy, chid, 1);
 			tgm_hold_track(&device, chid, 1);
 		}
 	}

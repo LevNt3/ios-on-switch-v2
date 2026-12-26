@@ -63,6 +63,7 @@
 #define PLLP_OUT5_DIV_SHIFT 24
 #define PLLP_OUT5_RSTN (1u << 16)
 #define PLLP_OUT5_CLKEN (1u << 17)
+#define PLLP_OUT5_OVR (1u << 18)
 #define PLLP_RATE 408000000UL
 #define OSC_RATE 38400000UL /* T210 pll_ref, the GPCPLL reference */
 
@@ -330,7 +331,8 @@ int tegra_gm20b_clk_set_rate(int id, unsigned long rate)
 	if (div > 0xff)
 		div = 0xff;
 	v = switch_mmio_read32(car, PLLP_OUTC) & ~(0xffu << PLLP_OUT5_DIV_SHIFT);
-	switch_mmio_write32_flush(car, PLLP_OUTC, v | (div << PLLP_OUT5_DIV_SHIFT));
+	/* L4T clk-divider.c TEGRA_DIVIDER_FIXED: bit 18 (OUT5_OVR) switches PLLP_OUT5 from POR fixed mode to SW control */
+	switch_mmio_write32_flush(car, PLLP_OUTC, v | (div << PLLP_OUT5_DIV_SHIFT) | PLLP_OUT5_OVR);
 	return 0;
 }
 
@@ -362,6 +364,7 @@ int tegra_gm20b_rail_ungate(void)
 		return ret;
 	switch_mmio_write32_flush(car, CLK_ENB_X_SET, X_GPU | X_PLLG_REF);
 	pwr_clock(1);
+	switch_car_fuse_readable();
 	nvxnu_udelay(10);
 	switch_mmio_write32_flush(pmc, PMC_GPU_RG_CNTRL, 1);
 	switch_mmio_write32_flush(pmc, PMC_GPU_RG_CNTRL, 0);
@@ -371,7 +374,11 @@ int tegra_gm20b_rail_ungate(void)
 	switch_mmio_write32_flush(car, CLK_ENB_X_CLR, X_GPU);
 	switch_mmio_write32_flush(car, RST_DEV_X_CLR, X_GPU);
 	switch_mmio_write32_flush(car, CLK_ENB_X_SET, X_GPU);
-	tegra_mc_hot_reset(MC_HOTRESET_CTRL_1, MC_HOTRESET_GPU, false);
+	/* nvgpu gm20b_tegra_unrailgate: flush and unflush MC after boot, railgate, or SC7 */
+	(void)tegra_gm20b_mc_flush(1);
+	nvxnu_udelay(10);
+	(void)tegra_gm20b_mc_flush(0);
+	nvxnu_udelay(10);
 	return 0;
 }
 

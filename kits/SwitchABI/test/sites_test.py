@@ -62,6 +62,47 @@ class SitesTest(unittest.TestCase):
                 self.assertTrue(found, path)
                 self.assertTrue(all(s.original != s.replacement for s in found), path)
 
+    def test_branch_to_site_loads_and_encodes_branch(self):
+        path = Path(tempfile.mkdtemp()) / 'com.example.apfs.json'
+        path.write_text(
+            json.dumps(
+                {
+                    'kind': '24B119',
+                    'bundle': 'com.example.apfs',
+                    'sites': [
+                        {
+                            'at': '0x1000',
+                            'from': '92407c43',
+                            'branch_to': '_switch_apfs_fletcher64_raw',
+                            'why': 'splice',
+                        }
+                    ],
+                }
+            )
+        )
+        found = sites.load(path, '24B119')
+        self.assertEqual(len(found), 1)
+        self.assertIsNone(found[0].replacement)
+        self.assertEqual(found[0].branch_to, '_switch_apfs_fletcher64_raw')
+        self.assertEqual(sites.encode_branch(0xFFFFFFF005000000, 0xFFFFFFF007000000), 0x14800000)
+        with self.assertRaises(SystemExit):
+            sites.encode_branch(0x1000, 0x1002)
+        with self.assertRaises(SystemExit):
+            sites.encode_branch(0x1000, 0x1000 + (1 << 27))
+        rec = sites.record(found, 0x2000)
+        self.assertEqual(rec[0]['branch_to'], '_switch_apfs_fletcher64_raw')
+        self.assertNotIn('to', rec[0])
+
+    def test_site_requiring_exact_one_of_to_or_branch_to(self):
+        for entry in (
+            {'at': '0x1000', 'from': '92407c43', 'why': 'neither'},
+            {'at': '0x1000', 'from': '92407c43', 'to': 'd503201f', 'branch_to': '_foo', 'why': 'both'},
+        ):
+            path = Path(tempfile.mkdtemp()) / 'bad.json'
+            path.write_text(json.dumps({'kind': '24B119', 'bundle': 'com.example.kext', 'sites': [entry]}))
+            with self.assertRaises(SystemExit):
+                sites.load(path, '24B119')
+
 
 class FamilyCommandTest(unittest.TestCase):
     def run_requests(self, word: int, overlapping: bool) -> tuple[int, int, int]:

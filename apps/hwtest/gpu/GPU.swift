@@ -87,15 +87,10 @@ public final class GPU: @unchecked Sendable {
         depth: MTLPixelFormat = .invalid, stencil: MTLPixelFormat = .invalid,
         configure: (MTLRenderPipelineDescriptor) -> Void = { _ in }
     ) throws -> MTLRenderPipelineState {
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: vertex)
-        descriptor.fragmentFunction = library.makeFunction(name: fragment)
-        descriptor.colorAttachments[0].pixelFormat = format
-        descriptor.rasterSampleCount = samples
-        descriptor.depthAttachmentPixelFormat = depth
-        descriptor.stencilAttachmentPixelFormat = stencil
-        configure(descriptor)
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+        try render(
+            library: library, vertex: vertex, fragment: fragment, format: format,
+            samples: samples, depth: depth, stencil: stencil, configure: configure
+        )
     }
 
     /// Encodes, commits and waits for one command buffer; throws its error if the GPU reports one (`tolerateError`
@@ -187,17 +182,12 @@ public final class GPU: @unchecked Sendable {
 
     public func texture(
         _ format: MTLPixelFormat, _ width: Int, _ height: Int, usage: MTLTextureUsage = [.renderTarget, .shaderRead],
-        samples: Int = 1, storage: MTLStorageMode = .private, mipmaps: Int = 1
+        samples: Int = 1, storage: MTLStorageMode = .private, mipmaps: Int = 1, arrayLength: Int = 1
     ) throws -> MTLTexture {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: width, height: height, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = storage
-        descriptor.sampleCount = samples
-        descriptor.mipmapLevelCount = mipmaps
-        if samples > 1 { descriptor.textureType = .type2DMultisample }
-        guard let texture = device.makeTexture(descriptor: descriptor) else {
+        guard let texture = device.makeTexture2D(
+            format, width, height, usage: usage, storage: storage, samples: samples, mipmaps: mipmaps,
+            arrayLength: arrayLength
+        ) else {
             throw TestFailure("makeTexture(\(format.rawValue) \(width)x\(height)) returned nil")
         }
         return texture
@@ -215,21 +205,10 @@ public final class GPU: @unchecked Sendable {
         let out = try buffer(rowBytes * height)
         try await run { commands in
             let blit = commands.makeBlitCommandEncoder()!
-            let size = MTLSize(width: width, height: height, depth: 1)
-            let origin = MTLOrigin(x: 0, y: 0, z: plane)
-            // m2v's blit encoder has only the form without options: the other is answered zero and copies nothing
-            if options.isEmpty {
-                blit.copy(
-                    from: texture, sourceSlice: slice, sourceLevel: level, sourceOrigin: origin, sourceSize: size,
-                    to: out, destinationOffset: 0, destinationBytesPerRow: rowBytes, destinationBytesPerImage: 0
-                )
-            } else {
-                blit.copy(
-                    from: texture, sourceSlice: slice, sourceLevel: level, sourceOrigin: origin, sourceSize: size,
-                    to: out, destinationOffset: 0, destinationBytesPerRow: rowBytes, destinationBytesPerImage: 0,
-                    options: options
-                )
-            }
+            blit.copyTexture(
+                texture, to: out, bytesPerPixel: bytesPerPixel, slice: slice, level: level, plane: plane,
+                options: options
+            )
             blit.endEncoding()
         }
         return [UInt8](UnsafeRawBufferPointer(start: out.contents(), count: rowBytes * height))

@@ -32,11 +32,7 @@ extension TexelFormat {
     /// Whether `device` makes a texture of this format with `usage` (the extended-range formats are Apple-family
     /// only; the Switch's m2v device answers for itself).
     public func supported(on device: MTLDevice, usage: MTLTextureUsage) -> Bool {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: metal, width: 8, height: 8, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = .private
+        let descriptor = MTLTextureDescriptor.texture2D(metal, 8, 8, usage: usage, storage: .private)
         return device.makeTexture(descriptor: descriptor) != nil
     }
 }

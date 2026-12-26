@@ -54,7 +54,7 @@ IOLock *lock;
 Lease *leases, *free_leases;
 uint32_t lease_count;  // leases' length, read without the lock by switch_gpu_surface_sweep
 Pending *pending, *free_pending;
-Association *associations;
+Association *associations, *free_associations;
 ClientWatch *watches;
 #ifdef KERNEL
 thread_call_t sweep_call;
@@ -241,7 +241,11 @@ extern "C" int switch_gpu_surface_adopt(void *descriptor, switch_gpu_backing *ba
 	auto *entry = association(descriptor);
 	int result = entry && entry->backing != backing ? -95 : 0;
 	if (!result && !entry && switch_gpu_surface_users(descriptor)) {
-		entry = IONew(Association, 1);
+		entry = free_associations;
+		if (entry)
+			free_associations = entry->next;
+		else
+			entry = IONew(Association, 1);
 		if (!entry) {
 			result = -12;
 		} else {
@@ -281,16 +285,17 @@ extern "C" void switch_gpu_surface_idle(void *descriptor)
 	auto **at = &associations;
 	while (*at && (*at)->descriptor != descriptor)
 		at = &(*at)->next;
-	auto *removed = *at;
-	if (removed && !switch_gpu_surface_users(descriptor))
-		*at = removed->next;
-	else
-		removed = nullptr;
+	Association removed = {};
+	if (auto *entry = *at; entry && !switch_gpu_surface_users(descriptor)) {
+		removed = *entry;
+		*at = entry->next;
+		entry->next = free_associations;
+		free_associations = entry;
+	}
 	IOLockUnlock(lock);
-	if (removed) {
-		switch_gpu_backing_release(removed->backing);
-		switch_gpu_surface_descriptor_hold(removed->descriptor, false);
-		IODelete(removed, Association, 1);
+	if (removed.descriptor) {
+		switch_gpu_backing_release(removed.backing);
+		switch_gpu_surface_descriptor_hold(removed.descriptor, false);
 	}
 }
 

@@ -39,6 +39,7 @@ void writeDispatch(Writer &w, const KernelRequest &k)
     w.value(uint8_t(k.regionMode));
     w.bytes(k.threads, sizeof k.threads);
     w.bytes(k.memory, sizeof k.memory);
+    w.bytes(k.imageblock, sizeof k.imageblock);
     w.list(k.textures);
     w.list(k.samplers);
 }
@@ -53,9 +54,10 @@ void readKernel(Reader &r, KernelRequest &k)
 {
     k.maxThreads = r.value<uint32_t>();
     k.multipleOfWidth = r.value<uint8_t>() != 0;
-    k.regionMode = r.value<uint8_t>() != 0;
+    k.regionMode = r.value<uint8_t>();
     r.bytes(k.threads, sizeof k.threads);
     r.bytes(k.memory, sizeof k.memory);
+    r.bytes(k.imageblock, sizeof k.imageblock);
     k.textures = r.list<NmbDirectBoundTexture>();
     k.samplers = r.list<NmbDirectBoundSampler>();
     readWhole(r, k.stageIn);
@@ -155,7 +157,8 @@ bool sane(const CompileRequest &r)
                         functionAttributes(r) || bufferEncoders(r);
     if (r.stages.empty() || ((functionAttributes(r) || bufferEncoders(r)) && r.stages.size() != 1) ||
         r.stages.size() > kRequestStageLimit || r.libraries.empty() || r.libraries.size() > kRequestLibraryLimit ||
-        r.kernel.textures.size() > kRequestBindLimit || r.kernel.samplers.size() > kRequestBindLimit || r.key.empty() ||
+        r.kernel.textures.size() > kRequestBindLimit || r.kernel.samplers.size() > kRequestBindLimit ||
+        r.kernel.regionMode > 2 || r.key.empty() ||
         ((kernel || r.kind == RequestKind::Reflection) && r.form != RequestForm::Primary))
         return false;
     for (size_t i = 0; i < r.stages.size(); ++i)
@@ -188,6 +191,7 @@ NmbDirectDispatch KernelRequest::dispatch() const
     d.samplers = samplers.data();
     d.samplerCount = uint32_t(samplers.size());
     d.regionMode = regionMode;
+    memcpy(d.imageblock, imageblock, sizeof d.imageblock);
     return d;
 }
 

@@ -7,11 +7,12 @@
 
 namespace {
 struct OSObject {
-    OSObject *metaCast(const char *)
-    {
-        return this;
-    }
 } surfaces[4];
+
+bool switch_is_iosurface(const OSObject *object)
+{
+    return object != nullptr;
+}
 
 struct OriginalLegacySwapRequest {
     uint32_t updated = 0, ready = 0;

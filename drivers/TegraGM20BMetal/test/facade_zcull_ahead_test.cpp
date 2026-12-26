@@ -91,17 +91,17 @@ Moved aheadPair(void (^between)(id<MTLCommandBuffer>, id<MTLTexture>), bool apar
     depthPass(cb, into[0], depth, true);
     if (between)
         between(cb, depth);
-    if (apart)
+    if (apart) {
         for (int p = 0; p < kShape.passes; p++)
             scale_frames::pass(cb, openedWithZcull().state, into, kShape, p, 1);
-    else
+        EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
         depthPass(cb, into[0], depth, false);
-    EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
-    if (apart)
+    } else {
         depthPass(cb, into[0], depth, false);
-    else
         for (int p = 0; p < kShape.passes; p++)
             scale_frames::pass(cb, openedWithZcull().state, into, kShape, p, 1);
+        EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
+    }
     [cb commit];
     [cb waitUntilCompleted];
     NSDictionary *p = ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, sel_registerName("switchMetalPipelined"));
@@ -188,8 +188,7 @@ TEST(GM20BFacadeZcullAhead, AStopBetweenTheStoreAndTheLoadCarriesTheRegionIntoTh
     EXPECT_EQ(m.carried, 1);
 }
 
-// A compute encoder between the store and the load halts the encode ahead before it (VetoOps): the same carry, past a
-// depth prepass, a compute pass and the main pass that loads the depth
+// A compute encoder between the store and the load encodes ahead cleanly and carries the region across it.
 TEST(GM20BFacadeZcullAhead, AComputeEncoderBetweenTheStoreAndTheLoadCarriesTheRegion)
 {
     ASSERT_TRUE(openedWithZcull().device != nil);
@@ -199,9 +198,9 @@ TEST(GM20BFacadeZcullAhead, AComputeEncoderBetweenTheStoreAndTheLoadCarriesTheRe
         },
         true);
     EXPECT_EQ(m.status, MTLCommandBufferStatusCompleted);
-    EXPECT_NE(m.stopped & uint32_t(VetoOps), 0u);
+    EXPECT_EQ(m.stopped, 0u);
     EXPECT_EQ(m.givenBack, 0u);
-    EXPECT_GE(m.pipelined, kShape.passes + 1);
+    EXPECT_GE(m.pipelined, kShape.passes + 2);
     EXPECT_EQ(m.passes, 2);
     EXPECT_EQ(m.loads, 1);
     EXPECT_EQ(m.carried, 1);
@@ -232,9 +231,7 @@ TEST(GM20BFacadeZcullAhead, AChunkCutBetweenTheStoreAndTheLoadCarriesTheRegion)
     EXPECT_EQ(counter(@"zcull_carried") - carried, 1) << "the load in a job of its own";
 }
 
-// HW Test gpu.gm20b.zcull's `carried` arm as it records: a compute encoder first, the depth stored, ten clear-only passes
-// of one 8x8 target, the depth loaded; encoded at the commit, the range is cut between them and the region carried
-TEST(GM20BFacadeZcullAhead, TheCarriedArmsShapeCarriesTheRegion)
+void runCarriedArm(bool waitBeforeLoad, const char *note)
 {
     ASSERT_TRUE(openedWithZcull().device != nil);
     id<MTLCommandQueue> queue = [openedWithZcull().device newCommandQueue];
@@ -259,12 +256,21 @@ TEST(GM20BFacadeZcullAhead, TheCarriedArmsShapeCarriesTheRegion)
         clear.colorAttachments[0].storeAction = MTLStoreActionStore;
         [[cb renderCommandEncoderWithDescriptor:clear] endEncoding];
     }
+    if (waitBeforeLoad)
+        EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
     depthPass(cb, colour, depth, false);
     [cb commit];
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
     EXPECT_EQ(counter(@"zcull_loads") - loads, 1);
-    EXPECT_EQ(counter(@"zcull_carried") - carried, 1) << "the load in a job of its own";
+    EXPECT_EQ(counter(@"zcull_carried") - carried, 1) << note;
+}
+
+// HW Test gpu.gm20b.zcull's `carried` arm as it records: a compute encoder first, the depth stored, ten clear-only passes
+// of one 8x8 target, the depth loaded; encoded at the commit, the range is cut between them and the region carried
+TEST(GM20BFacadeZcullAhead, TheCarriedArmsShapeCarriesTheRegion)
+{
+    runCarriedArm(false, "the load in a job of its own");
 }
 
 // The loading pass right after the storing one, both encoded ahead: fused into one pass that keeps its region (HW Test
@@ -278,6 +284,14 @@ TEST(GM20BFacadeZcullAhead, AnAdjacentLoadingPassEncodedAheadKeepsTheRegion)
     EXPECT_GE(m.fused, 1) << "the facade fuses the pair";
     EXPECT_EQ(m.passes, 1) << "one pass, its region kept across the fused draws";
     EXPECT_EQ(m.loads, 0);
+}
+
+// Reproduces the encode-ahead timing of ZcullArms.swift's `carried` arm: the worker steps through the filler clear-only
+// passes ahead of the commit while the last clear sits at the step boundary; keeping clear-only coalescing inside the
+// step leaves betweenEncoders() true so gm20bPipelineSplit splits the CB and carries the zcull region.
+TEST(GM20BFacadeZcullAhead, CarriedArmsWithWaitAheadSplitsBetweenClearsAndCarriesRegion)
+{
+    runCarriedArm(true, "the load must split into a carried job");
 }
 
 }  // namespace

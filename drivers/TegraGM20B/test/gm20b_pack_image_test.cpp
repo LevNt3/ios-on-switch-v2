@@ -429,6 +429,8 @@ TEST_F(PackImageTest, PackImageMapDoesNotMapKernelMemoryIntoClientTasks)
 					 "\nvoid AGXDeviceUserClient::releaseMappings()");
 	EXPECT_THAT(body, Not(HasSubstr("createMappingInTask")));
 	EXPECT_THAT(body, HasSubstr("out->cpu_address = 0;"));
+	EXPECT_THAT(body, HasSubstr("TegraGM20BPackMapWireCpuOnly"));
+	EXPECT_THAT(uc, HasSubstr("TegraGM20BInfoPackCpuWire"));
 }
 
 TEST_F(PackImageTest, CpuWireBudgetIsEnforcedSystemWideAcrossClients)

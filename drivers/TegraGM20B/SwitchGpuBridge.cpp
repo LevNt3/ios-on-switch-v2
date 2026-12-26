@@ -489,14 +489,9 @@ extern "C" int switch_gpu_bridge_fence(const switch_gpu_backing_token *tokens, u
 	const int error = submitBridge(tokens, count, &bridge, false);
 	if (error)
 		return error;
-	IOLockLock(queue.lock);
-	bridge->completed = callback;
-	bridge->context = context;
-	++bridge->refs;
-	thread_call_enter(queue.retirement);
-	IOLockUnlock(queue.lock);
+	const int notifyError = switch_gpu_bridge_notify(bridge, callback, context);
 	switch_gpu_bridge_release(&bridge);
-	return 0;
+	return notifyError;
 }
 
 extern "C" int switch_gpu_bridge_wait_external(const switch_gpu_backing_token *token)

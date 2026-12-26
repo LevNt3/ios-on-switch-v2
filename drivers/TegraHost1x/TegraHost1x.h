@@ -7,6 +7,7 @@
 // boot chain leaves it clocked for the display (hekate clock_enable_host1x, di.c), so it is adopted, never reset.
 #ifndef TEGRA_HOST1X_H
 #define TEGRA_HOST1X_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -237,15 +238,31 @@ void tegra_host1x_module_teardown(uint32_t module);
 void tegra_host1x_suspend(void);
 void tegra_host1x_resume(void);
 
-// The exports the sleep agent (drivers/SwitchSuspend) calls: the registered clients' quiesce then host1x's suspend,
-// and host1x's resume then the clients' reload. With nothing registered (NVDEC off) they are host1x alone, which is a
-// no-op unless host1x is up. TegraNVDEC, TegraNVENC, TegraVIC and TegraNVJPG register once their engines run (four at
-// most; a fifth is refused with a log line and its engine is then not reloaded after SC7). Clients quiesce in the
-// reverse order of registration and reload in order, so an engine that registers after NVDEC (NVJPG, whose MBIST
-// workaround runs on NVDEC's clock) finds NVDEC already back.
-void tegra_host1x_set_sleep_client(void (*suspend)(), void (*resume)());
+// Fixed media engine sleep DAG: NVJPG -> NVENC -> NVDEC -> VIC on suspend, reverse on resume.
+// Each engine registers into its own slot so bring-up thread timing cannot reorder suspend/resume.
+enum tegra_host1x_sleep_engine {
+    TEGRA_HOST1X_SLEEP_VIC = 0,
+    TEGRA_HOST1X_SLEEP_NVDEC = 1,
+    TEGRA_HOST1X_SLEEP_NVENC = 2,
+    TEGRA_HOST1X_SLEEP_NVJPG = 3,
+    TEGRA_HOST1X_SLEEP_ENGINE_COUNT = 4,
+};
+
+void tegra_host1x_set_sleep_client(enum tegra_host1x_sleep_engine engine, void (*suspend)(), void (*resume)());
+void tegra_media_suspend(void);
+void tegra_media_resume(void);
 void tegra_nvdec_suspend(void);
 void tegra_nvdec_resume(void);
+
+// Shared PMC partition 26 (NVJPG) owner coordination between NVDEC and NVJPG.
+// Callers serialize partition transitions under tegra_nvdec_power_lock().
+enum tegra_nvjpg_partition_owner {
+    TEGRA_NVJPG_OWNER_NVDEC = 1u << 0,
+    TEGRA_NVJPG_OWNER_NVJPG = 1u << 1,
+};
+
+void tegra_nvjpg_partition_acquire(uint32_t owner);
+bool tegra_nvjpg_partition_release(uint32_t owner);
 
 // A channel's state for a failure line: DMAGET, DMAPUT, CBSTAT (class and offset), CBREAD (last word).
 void tegra_host1x_describe_channel(uint32_t channel, char *buffer, size_t size);

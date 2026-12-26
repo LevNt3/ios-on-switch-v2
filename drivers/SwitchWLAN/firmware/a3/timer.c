@@ -97,8 +97,7 @@ static void switch_a3_timer_expired(void *argument)
             timer->residual = 1;
             timer->observed_tsf = timer->snapshot.actual_tsf;
             timer->snapshot.armed = 1;
-            if (switch_a3_timeout_arm(timer->timeout,
-                                      (uint32_t)(timer->snapshot.requested_tsf - timer->observed_tsf),
+            if (switch_a3_timeout_arm(timer->timeout, (uint32_t)(timer->snapshot.requested_tsf - timer->observed_tsf),
                                       switch_a3_timer_expired, timer))
                 return;
             timer->snapshot.armed = 0;
@@ -194,8 +193,8 @@ int switch_a3_timer_arm(void *wlc, uint64_t deadline, uint32_t session, uint32_t
 {
     if (!callback)
         return -2;
-    const int status = switch_a3_timer_arm_owned(&switch_a3_timer, wlc, deadline, session, epoch,
-                                                switch_a3_timer_legacy_expired, 0);
+    const int status =
+        switch_a3_timer_arm_owned(&switch_a3_timer, wlc, deadline, session, epoch, switch_a3_timer_legacy_expired, 0);
     if (!status) {
         switch_a3_legacy_callback = callback;
         switch_a3_legacy_context = context;

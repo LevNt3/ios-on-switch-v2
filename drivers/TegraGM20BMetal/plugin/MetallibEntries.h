@@ -2,6 +2,7 @@
 // A metallib's function list. Header: the list's offset at 24, the bitcode section's offset and size at 72 and 80. The list is a
 // u32 count, then per entry a u32 size (counting itself) and tags (a fourcc, a u16 length and the bytes) up to ENDT.
 #pragma once
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -25,6 +26,7 @@ struct MetallibEntry {
     uint64_t bitcodeBytes = 0;    // MDSZ
     bool placed = false;          // both OFFT and MDSZ are there
     std::optional<uint8_t> tess;  // TESS: a post-tessellation vertex function's patch (decodeTess)
+    std::optional<std::array<uint8_t, 32>> hash;
 };
 
 // Each entry, in order, until `visit` answers false. False when the metallib is malformed or there are no bytes.
@@ -69,6 +71,10 @@ template <class Visit> bool forEachMetallibEntry(const uint8_t *file, size_t len
             } else if (!memcmp(file + t, "OFFT", 4) && n >= 24) {
                 memcpy(&entry.bitcodeOffset, v + 16, 8);
                 offset = true;
+            } else if (!memcmp(file + t, "HASH", 4) && n == 32) {
+                std::array<uint8_t, 32> digest;
+                memcpy(digest.data(), v, digest.size());
+                entry.hash = digest;
             }
             t += 6 + n;
         }

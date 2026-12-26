@@ -75,7 +75,7 @@ inline Answer supported(uint32_t index, uint32_t *count, char *key, uint32_t *fl
 
 inline uint64_t continuousTime(uint64_t absolute, uint64_t nowAbsolute, uint64_t nowContinuous)
 {
-    return absolute + (nowContinuous - nowAbsolute);
+    return nowContinuous > nowAbsolute ? absolute + (nowContinuous - nowAbsolute) : absolute;
 }
 
 // What a present hands every client through the family (frameInfo_notify passes it unchanged to sendFrameInfo); times
@@ -119,7 +119,7 @@ inline unsigned entry(uint32_t mask, const Frame &frame, uint64_t &lastPresented
 // display's work-loop gate: the family's registration, ChangeFrameInfo and frameInfo_notify all run gated.
 class Clients {
 public:
-    static constexpr unsigned kMax = 8;
+    static constexpr unsigned kMax = 32;
 
     struct Entry {
         const void *record;
@@ -201,6 +201,18 @@ public:
                 slot = &s;
         }
         *slot = {seq, swapId, requested, timed};
+    }
+
+    void cancel(uint64_t seq)
+    {
+        if (!seq)
+            return;
+        for (Swap &s : swaps) {
+            if (s.seq == seq) {
+                s = {};
+                return;
+            }
+        }
     }
 
     bool shown(uint64_t seq, uint64_t presented, Frame &frame, uint64_t early = 0)

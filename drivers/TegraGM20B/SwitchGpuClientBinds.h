@@ -2,6 +2,19 @@
 // A connection's binds: cuts, maps, the bind epoch, and the fault lines that name a binding.
 #pragma once
 
+// A padded compressed binding's PTEs reach to the 64 KiB granule past b.va + b.range; overlap
+// and retirement checks use that full mapped end while logical binding bounds stay b.range.
+template <typename B> static inline uint64_t switch_gpu_binding_mapped_end(const B &b)
+{
+	uint64_t from = 0, bytes = 0;
+	const uint64_t logicalEnd = b.va + b.range;
+	if (b.retirement && b.retirement->mapping &&
+	    !switch_gpu_mapping_span(b.retirement->mapping, &from, &bytes) &&
+	    from + bytes > logicalEnd)
+		return from + bytes;
+	return logicalEnd;
+}
+
 // lock_ held; spare: two records, taken as a binding cut at an edge needs one for what stays on each side, and room for
 // two more bindings. [va, va + range) leaves every binding: what a binding keeps below and above it stays bound with its
 // PTEs, and its part in the range retires after the GPU work that may use it (now: no such work is queued, so its PTEs
@@ -12,9 +25,12 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 					  RetiredBinding **spare)
 {
 	const uint64_t end = va + range;
-	for (uint32_t i = 0; i < nbinds_;) {
+	for (uint32_t i = switch_gpu_binding_first_overlap(binds_, nbinds_, va,
+							   switch_gpu_binding_mapped_end<Binding>);
+	     i < nbinds_ && binds_[i].va < end;) {
 		const Binding b = binds_[i];
-		if (b.va >= end || va >= b.va + b.range) {
+		const uint64_t bEnd = switch_gpu_binding_mapped_end(b);
+		if (va >= bEnd) {
 			++i;
 			continue;
 		}
@@ -38,8 +54,9 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 				return nullptr;
 			auto *kept = *spare;
 			*spare++ = nullptr;
-			*kept = {nullptr, from,         bytes,       b.bo, part,
-				 {},      record->kind, record->vol, 0,    false};
+			*kept = {nullptr,      from,        bytes, b.bo, part, {},
+				 record->kind, record->vol, 0,     0,    0,    false,
+				 false,        false,       0,     0};
 			if (b.bo)
 				++b.bo->bindings;
 			const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, from);
@@ -60,6 +77,9 @@ IOReturn AGXDeviceUserClient::cutOverlaps(uint64_t va, uint64_t range, bool now,
 		retire(record);
 		// Pure unmaps defer L2 flush and TLB invalidation to retireBatch off lock_ and submitGate_.
 		if (now && replace) {
+			if (switch_gpu_mapping_needs_ltc_flush(record->mapping))
+				record->needsL2Flush = true;
+			switch_gpu_mapping_mark_l2_flushed(record->mapping);
 			switch_gpu_vm_unmap(vm_, &record->mapping);
 			switch_gpu_mapping *const parts[] = {below, above};
 			for (auto *part : parts)
@@ -85,9 +105,14 @@ IOReturn AGXDeviceUserClient::mapRange(const TegraGM20BAbiBindOp &op, Bo *bo,
 {
 	const uint8_t kind = bo ? uint8_t(op.kind) : 0, vol = op.op == TegraGM20BBindMapVolatile;
 	const uint64_t offset = bo ? op.bo_offset : 0;
+	const uint64_t mappedRange =
+		bo && bo->mem
+			? switch_gpu_vm_mapped_range(bo->mem, op.va, op.bo_offset, op.range, kind)
+			: op.range;
+	const uint64_t retireRange = mappedRange > op.range ? mappedRange : op.range;
 	switch_gpu_mapping *mapping = nullptr;
 	if (!queued)
-		takeRetiredOverlaps(op.va, op.range);
+		takeRetiredOverlaps(op.va, retireRange);
 	const int err =
 		!bo ? switch_gpu_vm_sparse(vm_, op.va, op.range, int(!queued), &mapping)
 		: !switch_gpu_vm_volatile_kind_ok(kind, vol) ? -22
@@ -100,7 +125,8 @@ IOReturn AGXDeviceUserClient::mapRange(const TegraGM20BAbiBindOp &op, Bo *bo,
 		IODelete(record, RetiredBinding, 1);
 		return ioreturn(err);
 	}
-	*record = {nullptr, op.va, op.range, bo, mapping, {}, kind, vol, 0, false};
+	*record = {nullptr, op.va, op.range, bo,    mapping, {},    kind, vol,
+		   0,       0,     0,        false, false,   false, 0,    0};
 	if (bo)
 		++bo->bindings;
 	const uint32_t at = switch_gpu_binding_upper(binds_, nbinds_, op.va);
@@ -133,9 +159,9 @@ bool AGXDeviceUserClient::bindingIs(const Binding &binding, const TegraGM20BAbiB
 // retireBatch is unmapping lose their mappings under unmapLock_ alone, so they are read under it.
 bool AGXDeviceUserClient::workQueued(uint64_t va, uint64_t range) const
 {
-	bool held = false;
-	for (uint32_t i = 0; i < nbinds_ && !held; ++i)
-		held = binds_[i].va < va + range && va < binds_[i].va + binds_[i].range;
+	const uint32_t first = switch_gpu_binding_first_overlap(
+		binds_, nbinds_, va, switch_gpu_binding_mapped_end<Binding>);
+	bool held = range != 0 && first < nbinds_ && binds_[first].va < va + range;
 	const auto holds = [&](const RetiredBinding *list) {
 		for (const auto *record = list; record; record = record->next) {
 			uint64_t from = 0, bytes = 0;
@@ -148,13 +174,23 @@ bool AGXDeviceUserClient::workQueued(uint64_t va, uint64_t range) const
 	};
 	held = held || holds(retired_);
 	if (!held && unmapping_) {
-		IOLockLock(unmapLock_);
-		held = holds(unmapping_);
-		IOLockUnlock(unmapLock_);
+		bool mayOverlap = false;
+		for (const auto *record = unmapping_; record; record = record->next)
+			if (record->mapFrom < va + range && va < record->mapEnd) {
+				mayOverlap = true;
+				break;
+			}
+		if (mayOverlap) {
+			IOLockLock(unmapLock_);
+			held = holds(unmapping_);
+			IOLockUnlock(unmapLock_);
+		}
 	}
 	if (!held)
 		return false;
 	for (uint32_t slot = 0; slot < kMaxChannels; ++slot) {
+		if (__atomic_load_n(&submitActive_[slot], __ATOMIC_ACQUIRE) & 1u)
+			return true;
 		if (retiringChans_[slot].active)
 			return true;
 		if (chans_[slot] && !tgm_chan_error(chans_[slot]) &&
@@ -191,12 +227,13 @@ void AGXDeviceUserClient::installPendingBinds()
 		auto *mapping = b.retirement->mapping;
 		if (!switch_gpu_mapping_pending(mapping))
 			continue;
-		// by its PTEs' span: a cut 128 KiB page's PTE reaches past the record's own range
+		// by its PTEs' span: a cut 128 KiB page's or padded compressed bind's PTE reaches past range
+		const uint64_t bEnd = switch_gpu_binding_mapped_end(b);
 		const auto holds = [&](const RetiredBinding *record) {
 			uint64_t from = 0, bytes = 0;
 			return switch_gpu_mapping_installed(record->mapping) &&
 			       !switch_gpu_mapping_span(record->mapping, &from, &bytes) &&
-			       from < b.va + b.range && b.va < from + bytes;
+			       from < bEnd && b.va < from + bytes;
 		};
 		bool held = false;
 		const RetiredBinding *const lists[] = {retired_, unmapping_};
@@ -228,7 +265,7 @@ void AGXDeviceUserClient::installPendingBinds()
 		return;
 	bindDone_ = done;
 	__atomic_store_n(fence_va_ + kBindEpochWord, bindDone_, __ATOMIC_RELEASE);
-	__asm__ volatile("dsb sy" ::: "memory");
+	__asm__ volatile("dsb oshst" ::: "memory");
 }
 
 // lock_ held. A channel killed for an MMU fault gets one line naming the binding over its fault address, after the kill's
@@ -261,7 +298,7 @@ void AGXDeviceUserClient::logFaultBindings()
 	}
 }
 
-#if TGM_DEBUG_PROBES
+#if defined(SWITCH_GPU_FAULT_HISTORY) && SWITCH_GPU_FAULT_HISTORY
 static_assert(kMaxChannels == TGM_BIND_CHANNELS, "a note keeps each slot's submitted seqno");
 
 void AGXDeviceUserClient::noteBind(uint8_t op, uint64_t va, uint64_t range, const Bo *bo,

@@ -219,6 +219,10 @@ pub fn translate(
     let samplers = vertex_samplers(&base);
     let draw = crate::direct_tess::probe_draw(base.graphics.tessellation.as_ref());
     let patches = base.graphics.tessellation.is_some();
+    let instanced_amp = amplification > 1
+        && amplification <= 2
+        && base.graphics.input_attachments.is_empty()
+        && base.graphics.storage_attachments.is_empty();
     let chooses = chooses_layer(&base);
     let mut variants = vec![(VariantKey::new(), base)];
     let probe = |variants: &mut Vec<(VariantKey, RenderPipeline)>, layers: u32| -> Result<Vec<Run>, String> {
@@ -236,6 +240,7 @@ pub fn translate(
                     &addressed,
                     patches,
                     amplification,
+                    instanced_amp,
                     layers,
                 );
                 match settle(compile, descriptor, variants, state, &draw, &budget) {

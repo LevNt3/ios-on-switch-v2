@@ -539,4 +539,17 @@ TEST(PresentFilterSource, TheWatchAttachesBeforeItsArmAndEachClaimDetachesFirst)
 	EXPECT_EQ(start.find("IOInterruptEventSource::interruptEventSource("), std::string::npos)
 		<< "a line with no filter";
 }
+
+TEST(PresentFilterSource, FenceOnlyPresentSkipsTlbInvalidateAndTargetMapsGpuOrdered)
+{
+	using switch_ios::test::Block;
+	using switch_ios::test::SourceText;
+	const std::string present = SourceText("../gpu_present.c");
+	const auto copy = Block(present, "static int present_copy(");
+	EXPECT_TRUE(copy.before("if (dst_va || nreads) {",
+				"const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);"));
+	const auto map = Block(present, "int tgm_present_map(");
+	EXPECT_TRUE(
+		map.has("tgm_vm_map_raw(tgm_present.vm, va, bytes, mem, 0, kind, 0, 1, 1, NULL)"));
+}
 }  // namespace

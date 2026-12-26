@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // See render_encoder.h (RenderEncoder's draws).
 #include "lock.h"
+#include "ca_catch_all.h"
+#include "clear_box.h"
 #include "icb.h"
 #include "gpu.h"
 #include "kit.h"
@@ -22,6 +24,28 @@ namespace gm20b {
 namespace {
 // An instance of a draw: BEGIN with INSTANCE_ID SUBSEQUENT (two words), the first vertex or index and the count (three), END
 constexpr uint32_t kInstanceWords = 6;
+
+struct DrawFormHint {
+    PixelBox ropBox;
+    bool hasRopBox = false;
+    bool disjointQuads = false;
+};
+
+thread_local const DrawFormHint *gDrawFormHint = nullptr;
+
+struct ScopedDrawFormHint {
+    const DrawFormHint *prev;
+
+    explicit ScopedDrawFormHint(const DrawFormHint &hint) : prev(gDrawFormHint)
+    {
+        gDrawFormHint = &hint;
+    }
+
+    ~ScopedDrawFormHint()
+    {
+        gDrawFormHint = prev;
+    }
+};
 
 // A split draw's samples 1-3 (mixed_samples.h splitsSamples): `again` drawn under their sample mask, colour writes off,
 // and the pixel stage off for MixedDraw::Split. `p` is the encoder's body, which `reserve` replaces when it runs short.
@@ -61,6 +85,14 @@ void RenderEncoder::reserve()
         dev_->push_.head = uint64_t(reinterpret_cast<uint8_t *>(p_.at) - dev_->push_.bo.cpu);
     uint64_t va;
     const uint32_t room = 1 << 14;
+    if (!bodyStart_ && !inlinePrologueBase_ && bodies_.empty()) {
+        uint32_t *base =
+            reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, (room + kInlinePrologueWords) * 4, 256, va));
+        inlinePrologueBase_ = base;
+        bodyStart_ = base + kInlinePrologueWords;
+        p_ = Push{bodyStart_, bodyStart_ + room};
+        return;
+    }
     bodyStart_ = reinterpret_cast<uint32_t *>(dev_->alloc(dev_->push_, room * 4, 256, va));
     p_ = Push{bodyStart_, bodyStart_ + room};
 }
@@ -97,14 +129,24 @@ void RenderEncoder::cutBatch()
 
 bool RenderEncoder::drawnWhole(const Pipeline &pl) const
 {
-    return amplifies() || (pl.viewportIndex && views_.viewports > 1);
+    if (pl.viewportIndex && views_.viewports > 1)
+        return true;
+    if (!amplifies())
+        return false;
+    return !instancedAmplification(pl) || (pl.rec->amplificationViewportWord && views_.viewports > 1);
 }
 
 void RenderEncoder::wholeDraw(const Pipeline &pl, bool indexed, uint32_t first, uint32_t count, uint32_t instances,
                               uint32_t baseVertex, uint32_t baseInstance)
 {
-    SWITCH_METAL_DIAGNOSTIC(if (drawUnits(instances) >= kMeasureUnits) dev_->stats.unpricedLarge++);
+    SWITCH_METAL_DIAGNOSTIC(if (drawUnits(instances) >= kMeasureUnits) cb_->counts_.unpricedLarge++);
     if (amplifies()) {
+        if (instancedAmplification(pl)) {
+            if (p_.room() < kInstanceWords)
+                reserve();
+            mme::draw(p_, params_, indexed, first, count, instances * amplifications_, baseVertex, baseInstance);
+            return;
+        }
         amplifyCall(pl, indexed, first, count, instances, baseVertex, baseInstance);
         return;
     }
@@ -122,7 +164,7 @@ void RenderEncoder::barrier()
     kit(p_, switch_gm20b_pass_barrier, tiledCache(dev_->k_.info()));
     attachmentWrites_ = {};
     written_.clear();
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     anyWritten_ = false;
     ropWritten_ = storageWritten_ = 0;
 #endif
@@ -136,21 +178,59 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
             return draw(primitive, first, count, instances, baseInstance, why);
         });
     SWITCH_METAL_ENCODE_SPAN(Draw);
-    Pipeline *pl = formFor(pipeline_, {primitive, count, instances, false, false});
+    Pipeline *pl = pipeline_;
     if (!pl)
         return true;  // m2v drops a draw without a pipeline (parity 0006) the same way
-    called_ = true;
-    readBits_ |= pl->fetchBits;
-    if (!count || !instances)
-        return true;
-    const bool ordered = orderedFetch(*pl, {primitive, count, instances, false, false});
-    if (ordered && primitive == icb::kPatchPrimitive) {
-        refuseFetch(*pl, FetchRefusal::Geometry, primitive, count, instances, why);
-        return false;
+    bool ordered = false;
+    PrecomputedDrawGeometry pre;
+    if (__builtin_expect((pl->fetchBits | pl->storageBits) != 0, 0)) {
+        DrawFormHint hint;
+        if (count && instances) {
+            uint32_t x[2], y[2];
+            viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+            const PixelBox limit = {x[0], y[0], x[1], y[1]};
+            hint.ropBox = limit;
+            hint.hasRopBox = true;
+            pre.vp0Limit = limit;
+            pre.hasVp0Limit = true;
+            const bool wantDisjoint = pl->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
+                                      count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
+            const bool wantTightBox = pl->caTransform && __atomic_load_n(&pl->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+            if (wantDisjoint || wantTightBox) {
+                const DrawGeometry g = geometry(*pl, primitive, first, count, limit);
+                if (g.bounded) {
+                    pre.geomPipe = pl;
+                    pre.analysis.emplace(geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_,
+                                                                 &cb_->scratch_->geometryPool));
+                    hint.ropBox = pre.analysis->cachedBox();
+                    if (wantDisjoint)
+                        hint.disjointQuads = WrittenRegion::nonOverlappingQuads(*pre.analysis, primitive == 3);
+                }
+            }
+        }
+        {
+            const ScopedDrawFormHint scoped(hint);
+            pl = formFor(pl, {primitive, count, instances, false, false});
+        }
+        if (!pl)
+            return true;
+        called_ = true;
+        readBits_ |= pl->fetchBits;
+        if (!count || !instances)
+            return true;
+        ordered = orderedFetch(*pl, {primitive, count, instances, false, false});
+        if (ordered && primitive == icb::kPatchPrimitive) {
+            refuseFetch(*pl, FetchRefusal::Geometry, primitive, count, instances, why);
+            return false;
+        }
+    } else {
+        called_ = true;
+        if (!count || !instances)
+            return true;
     }
-    if (!prepare(pl, primitive, first, first, count, false, why))
+    if (!prepare(pl, primitive, first, first, count, false, why, pre.hasVp0Limit ? &pre : nullptr))
         return skippedDraw();
-    const MixedDraw mixed = mixedForm(*emitted_);
+    const MixedDraw mixed = __builtin_expect(rasterSamples_ <= samples_, 1) ? MixedDraw::Whole : mixedForm(*emitted_);
     const bool split = splitsSamples(mixed);
     const uint32_t drawnInstances = amplifies() ? instances * amplifications_ : instances;
     // samples 1-3 write no colour: no fetch of a colour they wrote to order, so the plain draw
@@ -178,7 +258,7 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
         cb_->draws++;
         return true;
     }
-    cb_->draws += amplifies() ? amplifications_ : 1;
+    cb_->draws += (amplifies() && !instancedAmplification(*pl)) ? amplifications_ : 1;
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.amplifiedDraws += amplifies());
 #if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
     if (instances == 1 && dev_->probeArmed.load(std::memory_order_relaxed))
@@ -199,11 +279,16 @@ bool RenderEncoder::draw(uint32_t primitive, uint32_t first, uint32_t count, uin
             return true;
         }
 #endif
-    if (drawnWhole(*pl)) {
+    if (dev_->compositorClass() && !amplifies() && !(pl->viewportIndex && views_.viewports > 1)) {
+        if (p_.room() < kInstanceWords)
+            reserve();
+        mme::draw(p_, params_, false, first, count, instances, first, baseInstance);
+        finishDraw(count, drawnInstances);
+    } else if (drawnWhole(*pl)) {
         wholeDraw(*pl, false, first, count, instances, first, baseInstance);
         finishDraw(count, drawnInstances);
     } else {
-        emitDraw(false, first, count, instances, first, baseInstance);
+        emitDraw(false, first, count, drawnInstances, first, baseInstance);
     }
     if (split)
         laterSamples();
@@ -236,11 +321,12 @@ void RenderEncoder::fetchDraw(uint32_t primitive, bool indexed, uint32_t first, 
     mme::fetchShape(p_, primitive);
     mme::fetchDraw(p_, params_, indexed, first, count, instances, root, baseInstance);
     finishDraw(count, instances);
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
-    dev_->stats.fetch.sequential++;
-    dev_->stats.fetch.sequentialTriangles += uint64_t(primitives(primitive, count)) * instances;
+#if SWITCH_METAL_DIAGNOSTICS
+    dev_->stats.fetch.sequential.fetch_add(1, std::memory_order_relaxed);
+    dev_->stats.fetch.sequentialTriangles.fetch_add(uint64_t(primitives(primitive, count)) * instances,
+                                                    std::memory_order_relaxed);
     if (drawUnits(instances) >= kMeasureUnits)
-        dev_->stats.unpricedLarge++;
+        cb_->counts_.unpricedLarge++;
 #endif
 }
 
@@ -248,9 +334,8 @@ StorageFallback RenderEncoder::storageFallback(const Pipeline &pl, const Pipelin
 {
     if (!pl.storageBits)
         return StorageFallback::None;
-    if (barrierTwin &&
-        fetchesOnlyUnwritten(pl.fetchBits, pl.writeBits, pl.storageWriteBits, barrierTwin->fetchBits,
-                             barrierTwin->writeBits))
+    if (barrierTwin && fetchesOnlyUnwritten(pl.fetchBits, pl.writeBits, pl.storageWriteBits, barrierTwin->fetchBits,
+                                            barrierTwin->writeBits))
         return StorageFallback::ReadOnly;
     StorageFallback reason = StorageFallback::None;
     for (uint32_t slot = 0; slot < 8 && reason == StorageFallback::None; slot++)
@@ -279,9 +364,16 @@ Pipeline *RenderEncoder::fetchFreeFor(const Pipeline &pl, [[maybe_unused]] Stora
         t = shadowOf_[f.colour];  // the texture the client holds, not the pool image the pass renders it through
     if (!t)
         return nullptr;
+    const PixelBox ropBox = [&]() -> PixelBox {
+        if (gDrawFormHint && gDrawFormHint->hasRopBox)
+            return gDrawFormHint->ropBox;
+        uint32_t x[2], y[2];
+        viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+        return {x[0], y[0], x[1], y[1]};
+    }();
     const uint64_t blended = __atomic_load_n(&t->ropBlendSerial, __ATOMIC_RELAXED);
-    FetchFreeDraw draw = {t->format, t->storage.hostVisible && !t->import, ropLayers_[f.colour]};
-    draw.eightBitSources = !f.samplesPast32 && eightBitSamples(f.sampledSlots, textures_[1]);
+    FetchFreeDraw draw = {t->format, t->storage.hostVisible && !t->import, written_.ropLayersAt(f.colour, ropBox)};
+    draw.eightBitSources = eightBitSamples(f.sampledSlots, textures_[1]);
     draw.accumulates = pass_.color[f.colour].load == ColorAttachment::Load && !(covered_ >> f.colour & 1) && blended &&
                        blended != cb_->serial;
     uint8_t forced = 0;
@@ -295,9 +387,8 @@ Pipeline *RenderEncoder::fetchFreeFor(const Pipeline &pl, [[maybe_unused]] Stora
     if (!fetchFreeTaken(f, draw, forced))
         return nullptr;
     SWITCH_METAL_DIAGNOSTIC(if (route) route->free = FreeMiss::None);
-    if (f.rung == FetchBlend && fixedBlendCountsLayer(uint16_t(t->format), draw.eightBitSources) &&
-        ropLayers_[f.colour] < 255)
-        ropLayers_[f.colour]++;
+    if (f.rung == FetchBlend && fixedBlendCountsLayer(uint16_t(t->format), draw.eightBitSources))
+        written_.addRopLayer(f.colour, ropBox);
     if (f.rung == FetchBlend)
         __atomic_store_n(&t->ropBlendSerial, cb_->serial, __ATOMIC_RELAXED);
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetch.fetchFree[f.rung == FetchBlend ? 0 : 1]++);
@@ -315,7 +406,7 @@ Pipeline *RenderEncoder::formFor(Pipeline *pl, const FetchDraw &shape)
     forced = probeFetchRung_;
     if (forced == kProbeBlendTwinTriangles || forced == kProbeBlendTwinWhole)
         if (Pipeline *twin = blendTwin ? blendTwin : barrierTwin) {
-            dev_->stats.fetch.blendTwin++;
+            SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetch.blendTwin++);
             return twin;
         }
 #endif
@@ -342,7 +433,14 @@ Pipeline *RenderEncoder::formFor(Pipeline *pl, const FetchDraw &shape)
     const StorageFallback reason = storageFallback(*pl, barrierTwin);
     if (reason == StorageFallback::None) {
         Pipeline *twin = blendTwin ? blendTwin : barrierTwin;
-        if (forced || !twin || !twinTaken({shape, twin->primitiveId, uint64_t(areaW_) * areaH_, amplifications_ > 1})) {
+        const bool disjointQuads = gDrawFormHint && gDrawFormHint->disjointQuads;
+        const uint64_t areaPixels = uint64_t(areaW_) * areaH_;
+        const bool preferTwin =
+            twin && (twinTaken({shape, twin->primitiveId, areaPixels, amplifications_ > 1, disjointQuads}) ||
+                     (__atomic_load_n(&pl->genericState, __ATOMIC_RELAXED) &&
+                      caCatchAllPreferTwin({shape, twin->primitiveId, amplifications_ > 1, disjointQuads,
+                                            caHasBoundColorCube3d(textures_[1], fx::kTexThreeD), areaPixels})));
+        if (forced || !preferTwin) {
 #if SWITCH_METAL_STATS
             route.key = pl->rec ? pl->rec->keyHash : 0;
             route.twin = !twin ? TwinMiss::NoTwin : forced ? TwinMiss::Probe : TwinMiss::Shape;
@@ -355,7 +453,7 @@ Pipeline *RenderEncoder::formFor(Pipeline *pl, const FetchDraw &shape)
         SWITCH_METAL_DIAGNOSTIC(cb_->counts_.twinRule++);
         return twin;
     }
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     const StorageFallback counted = barrierTwin ? reason : StorageFallback::NoTwin;
     dev_->stats.fetch.storageFallback[size_t(counted)]++;
     dev_->stats.fetch.fallbackKeys.note(pl->rec->keyHash);
@@ -368,7 +466,7 @@ void RenderEncoder::refuseFetch(const Pipeline &pl, FetchRefusal refusal, uint32
 {
     *why = fetchRefusalWhy(refusal);
     cb_->refusal = {RefGeometry, primitive, count, instances};
-#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+#if SWITCH_METAL_DIAGNOSTICS
     dev_->stats.fetch.refusedAtEncode[size_t(refusal)]++;
     dev_->stats.fetch.encodeKeys.note(pl.rec ? pl.rec->keyHash : 0);
 #else
@@ -389,14 +487,16 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
             return drawIndexed(primitive, count, indexSize, ib, offset, instances, baseVertex, baseInstance, why);
         });
     SWITCH_METAL_ENCODE_SPAN(Draw);
-    Pipeline *pl = formFor(pipeline_, {primitive, count, instances, false, true});
-    if (!pl)
+    if (!pipeline_)
         return true;
     called_ = true;
-    readBits_ |= pl->fetchBits;
-    if (!count || !instances)
+    if (!count || !instances) {
+        Pipeline *pl = formFor(pipeline_, {primitive, count, instances, false, true});
+        readBits_ |= pl->fetchBits;
         return true;
+    }
     if (!ib || (indexSize != 2 && indexSize != 4)) {
+        readBits_ |= pipeline_->fetchBits;
         cb_->skipped = {RefIndexedRange, uint32_t(offset), indexSize, 0};
         cb_->skips++;
         return true;
@@ -408,7 +508,7 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
     const uint64_t fetchEnd = offset < ib->length ? (ib->length + 3) & ~uint64_t(3) : ib->length,
                    inside = fetchEnd > offset ? (fetchEnd - offset) / indexSize : 0;
     Buffer zero;
-    zero.hostVisible = false;
+    bool isZero = false;
     drawIndexCpuSafe_ = false;
     // the index fetch's last byte: the draw's last index where the buffer holds every one, else the buffer's fetch end,
     // the hardware reading index 0 past it (caps row 3D-B11); a draw of no index the buffer holds reads the zero page under
@@ -421,44 +521,84 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
 #else
     constexpr uint32_t probedLimit = 0;
 #endif
-    if (probedLimit) {
+    if (__builtin_expect(probedLimit != 0, 0)) {
         indexLimit = probedLimit;
-    } else if (count > inside && !inside) {
-        zero.va = dev_->zero_.va;
-        zero.cpu = dev_->zero_.cpu;
-        zero.length = dev_->zero_.bytes;
-        ib = &zero;
-        indexLimit = std::min<uint64_t>(indexLimit, dev_->zero_.bytes);
-        drawIndexCpuSafe_ = uint64_t(count) * indexSize <= dev_->zero_.bytes;
-        offset = 0;
-    } else if (count > inside) {
-        indexLimit = fetchEnd - offset;
+    } else if (__builtin_expect(count > inside, 0)) {
+        if (!inside) {
+            zero.hostVisible = false;
+            zero.va = dev_->zero_.va;
+            zero.cpu = dev_->zero_.cpu;
+            zero.length = dev_->zero_.bytes;
+            ib = &zero;
+            isZero = true;
+            indexLimit = std::min<uint64_t>(indexLimit, dev_->zero_.bytes);
+            drawIndexCpuSafe_ = uint64_t(count) * indexSize <= dev_->zero_.bytes;
+            offset = 0;
+        } else {
+            indexLimit = fetchEnd - offset;
+        }
     }
-    cb_->use(*ib, false);
-    // Never scan potentially GPU-produced indices to choose a CPU cache range. Cached vertex bindings are
-    // cleaned conservatively below; WC vertices need no clean.
+    const uint64_t va = ib->va + offset, last = va + indexLimit - 1;
+    const bool sameIb = !isZero && ib == ibBuf_ && va == ibVa_ && last == ibEnd_ && indexSize == ibSize_;
     const uint8_t *at = ib->cpu + offset;
-    if (ib->hostVisible && !ib->wc)
-        cb_->clean(at, std::min<uint64_t>(indexLimit, uint64_t(count) * indexSize));
+    if (!sameIb) {
+        cb_->use(*ib, false);
+        if (ib->gpuVolatile)
+            cb_->noteVolatileShaderInput();
+        // Never scan potentially GPU-produced indices to choose a CPU cache range. Cached vertex bindings are
+        // cleaned conservatively below; WC vertices need no clean.
+        if (ib->hostVisible && !ib->wc)
+            cb_->clean(at, std::min<uint64_t>(indexLimit, uint64_t(count) * indexSize));
+    }
     drawIndices_ = at;
     drawIndexSize_ = indexSize;
     drawIndexCount_ = count;
-    const bool ordered = orderedFetch(*pl, {primitive, count, instances, false, true});
+    Pipeline *pl = pipeline_;
+    bool ordered = false;
+    if (__builtin_expect((pl->fetchBits | pl->storageBits) != 0, 0)) {
+        DrawFormHint hint;
+        uint32_t x[2], y[2];
+        viewportPixels(vp_, {sc_[0], sc_[1], sc_[0] + sc_[2], sc_[1] + sc_[3]}, areaW_, areaH_, x, y);
+        const PixelBox limit = {x[0], y[0], x[1], y[1]};
+        hint.ropBox = limit;
+        hint.hasRopBox = true;
+        const bool wantDisjoint = pl->storageBits && instances == 1 && (primitive == 3 || primitive == 4) &&
+                                  count >= (primitive == 3 ? 6u : 4u) && count <= WrittenRegion::kMaxVertices;
+        const bool wantTightBox = pl->caTransform && __atomic_load_n(&pl->fetchFree, __ATOMIC_ACQUIRE) != nullptr;
+        if (wantDisjoint || wantTightBox) {
+            const DrawGeometry g = geometry(*pl, primitive, baseVertex, count, limit);
+            if (g.bounded) {
+                WrittenRegion::Analysis analysis =
+                    geometryCache_.analysis(g, bindingRevision_, cb_->geometryBudget_, &cb_->scratch_->geometryPool);
+                hint.ropBox = analysis.cachedBox();
+                if (wantDisjoint)
+                    hint.disjointQuads = WrittenRegion::nonOverlappingQuads(analysis, primitive == 3);
+            }
+        }
+        {
+            const ScopedDrawFormHint scoped(hint);
+            pl = formFor(pl, {primitive, count, instances, false, true});
+        }
+        readBits_ |= pl->fetchBits;
+        ordered = orderedFetch(*pl, {primitive, count, instances, false, true});
+    }
     const bool prepared = prepare(pl, primitive, baseVertex, 0, 0, true, why);
     drawIndices_ = nullptr;
     if (!prepared)
         return skippedDraw();
-    const uint64_t va = ib->va + offset, last = va + indexLimit - 1;
-    if (va != ibVa_ || last != ibEnd_ || indexSize != ibSize_) {
-        p_.inc(INDEX_BUFFER_A, {uint32_t(va >> 32), uint32_t(va), uint32_t(last >> 32), uint32_t(last)});
-        p_.m(DA_PRIMITIVE_RESTART_INDEX, indexSize == 2 ? 0xffffu : 0xffffffffu);
-        cb_->restart_ = indexSize == 2 ? 0xffffu : 0xffffffffu;
-        p_.m(INDEX_BUFFER_E, indexSize == 2 ? 1 : 2);  // INDEX_SIZE TWO_BYTES / FOUR_BYTES
-        ibVa_ = va;
-        ibEnd_ = last;
-        ibSize_ = indexSize;
+    if (!sameIb) {
+        if (va != ibVa_ || last != ibEnd_ || indexSize != ibSize_) {
+            p_.inc(INDEX_BUFFER_A, {uint32_t(va >> 32), uint32_t(va), uint32_t(last >> 32), uint32_t(last)});
+            p_.m(DA_PRIMITIVE_RESTART_INDEX, indexSize == 2 ? 0xffffu : 0xffffffffu);
+            cb_->restart_ = indexSize == 2 ? 0xffffu : 0xffffffffu;
+            p_.m(INDEX_BUFFER_E, indexSize == 2 ? 1 : 2);  // INDEX_SIZE TWO_BYTES / FOUR_BYTES
+            ibVa_ = va;
+            ibEnd_ = last;
+            ibSize_ = indexSize;
+        }
+        ibBuf_ = isZero ? nullptr : ib;
     }
-    const MixedDraw mixed = mixedForm(*emitted_);
+    const MixedDraw mixed = __builtin_expect(rasterSamples_ <= samples_, 1) ? MixedDraw::Whole : mixedForm(*emitted_);
     const bool split = splitsSamples(mixed);
     const uint32_t drawnInstances = amplifies() ? instances * amplifications_ : instances;
     const auto laterSamples = [&] {
@@ -485,15 +625,20 @@ bool RenderEncoder::drawIndexed(uint32_t primitive, uint32_t count, uint32_t ind
         cb_->draws++;
         return true;
     }
-    if (drawnWhole(*pl)) {
+    if (dev_->compositorClass() && !amplifies() && !(pl->viewportIndex && views_.viewports > 1)) {
+        if (p_.room() < kInstanceWords)
+            reserve();
+        mme::draw(p_, params_, true, 0, count, instances, uint32_t(baseVertex), baseInstance);
+        finishDraw(count, drawnInstances);
+    } else if (drawnWhole(*pl)) {
         wholeDraw(*pl, true, 0, count, instances, uint32_t(baseVertex), baseInstance);
         finishDraw(count, drawnInstances);
     } else {
-        emitDraw(true, 0, count, instances, uint32_t(baseVertex), baseInstance);
+        emitDraw(true, 0, count, drawnInstances, uint32_t(baseVertex), baseInstance);
     }
     if (split)
         laterSamples();
-    cb_->draws += amplifies() ? amplifications_ : 1;
+    cb_->draws += (amplifies() && !instancedAmplification(*pl)) ? amplifications_ : 1;
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.amplifiedDraws += amplifies());
     return true;
 }
@@ -533,6 +678,8 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
         return skippedDraw();
     if (inside) {
         cb_->use(*arguments, false);
+        if (arguments->gpuVolatile)
+            cb_->noteVolatileShaderInput();
         if (arguments->hostVisible && !arguments->wc && arguments->cpu)
             cb_->clean(arguments->cpu + offset, inside * 4);
     }
@@ -541,10 +688,9 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
     // Work earlier in this command buffer that wrote the arguments must be done and out of the shader caches before the
     // command fetcher reads them; NO_PREFETCH on the argument entry prevents early fetch. Earlier command buffers' work
     // ended in its job's wait-for-idle fence release, which the host passes before this job's entries.
-    const bool drain = cb_->bufferWrites_.meets(arguments->va + offset, bytes) ||
-                       cb_->textureWrites_.meets(arguments->va + offset, bytes);
+    const bool drain = cb_->scratch_->bufferWrites.meets(arguments->va + offset, bytes) ||
+                       cb_->scratch_->textureWrites.meets(arguments->va + offset, bytes);
     if (drain) {
-        p_.m(WAIT_FOR_IDLE, 0);
         p_.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateConstant);
         p_.m(0x0050, 0);  // NV906F_SET_REFERENCE: pre-Turing MME command-fetch visibility (NVK indirect-read barrier)
     }
@@ -590,7 +736,7 @@ bool RenderEncoder::indirect(uint32_t primitive, bool indexed, const Buffer *arg
                 argumentWords();
             });
     params_.unknown = true;
-    cb_->draws += amplifies() ? amplifications_ : 1;
+    cb_->draws += (amplifies() && !instancedAmplification(pl)) ? amplifications_ : 1;
     SWITCH_METAL_DIAGNOSTIC(cb_->counts_.amplifiedDraws += amplifies());
     finishDraw(0, 0, true);
     return true;
@@ -674,18 +820,21 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
     if (patches && !icbPatchLayout(why))
         return false;
     cb_->use(*x.slots, false);
+    if (x.slots->gpuVolatile)
+        cb_->noteVolatileShaderInput();
     if (x.slots->hostVisible && !x.slots->wc && x.slots->cpu)
         cb_->clean(x.slots->cpu + offset, bytes);
     for (size_t i = 0; i < x.bufferCount; i++) {
         const Buffer &b = *x.buffers[i];
         cb_->use(b, false);
+        if (b.gpuVolatile)
+            cb_->noteVolatileShaderInput();
         if (b.hostVisible && !b.wc && b.cpu)
             cb_->clean(b.cpu, b.length);
     }
     if (p_.room() < 16)
         reserve();
     if (x.written || x.range) {
-        p_.m(WAIT_FOR_IDLE, 0);
         p_.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateConstant);
         p_.m(0x0050, 0);  // NV906F_SET_REFERENCE, as indirect(): the fetches wait for the writes before them
     }
@@ -700,15 +849,21 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
     } else {
         mme::icbRange(p_, x.first, x.count);
     }
+    const bool instancedAmp = !ordered && !patches && instancedAmplification(*emitted_) && amplifications_ == 2;
     if (ordered) {
         if (p_.room() < mme::kFetchCommandsWords)
             reserve();
         mme::fetchCommands(p_, true);
         SWITCH_METAL_DIAGNOSTIC(dev_->stats.fetch.sequential++);
+    } else if (instancedAmp) {
+        if (p_.room() < 4)
+            reserve();
+        mme::icbAmpInstanced(p_, true);
     }
     const auto commands = [&] {
-        for (uint32_t a = 0; a < amplifications_; a++) {
-            if (amplifications_ > 1)
+        const uint32_t passes = instancedAmp ? 1u : amplifications_;
+        for (uint32_t a = 0; a < passes; a++) {
+            if (passes > 1)
                 icbAmplification(a);
             if (p_.at > bodyStart_)
                 bodies_.push_back({bodyStart_, p_.at});
@@ -729,12 +884,17 @@ bool RenderEncoder::executeSlots(const IcbExecute &x, const char **why)
                 reserve();
             },
             cb_->sampleMaskHeld_, compatibleRasterMask_, emitted_->ctWrite, std::min(pass_.count, 8u), mixed, commands);
+    if (instancedAmp) {
+        if (p_.room() < 4)
+            reserve();
+        mme::icbAmpInstanced(p_, false);
+    }
     if (patches)
         icbPatchesDone();
     // the commands set the polygon offset of their own kinds (icb::polygonOffset)
-    p_.m(NVB197_SET_POLY_OFFSET_POINT, rasterHeld_.bias);
-    p_.m(NVB197_SET_POLY_OFFSET_LINE, rasterHeld_.bias);
-    p_.m(NVB197_SET_POLY_OFFSET_FILL, rasterHeld_.bias);
+    p_.m(NVB197_SET_POLY_OFFSET_POINT, cb_->rasterHeld_.bias);
+    p_.m(NVB197_SET_POLY_OFFSET_LINE, cb_->rasterHeld_.bias);
+    p_.m(NVB197_SET_POLY_OFFSET_FILL, cb_->rasterHeld_.bias);
     topology_ = restart_ = ~0u;
     cb_->alphaHeld_ = kAlphaControlUnknown;
     cb_->sampleMaskHeld_ = kSampleMaskUnknown;

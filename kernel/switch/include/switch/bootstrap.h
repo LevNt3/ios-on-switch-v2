@@ -12,6 +12,7 @@ struct cs_blob;
 struct _vm_map;
 struct _posix_spawn_persona_info;
 struct image_params;
+struct attrlist;
 
 __BEGIN_DECLS
 void switch_bootstrap_capture(void);
@@ -20,6 +21,11 @@ bool switch_bootstrap_on_data(struct vnode *vp);
 struct mount *switch_bootstrap_data_mount(void);
 bool switch_bootstrap_member(struct vnode *vp, bool directory);
 bool switch_bootstrap_image(struct vnode *vp);
+bool switch_bootstrap_image_cached(struct vnode *vp);
+uint8_t switch_bootstrap_cached_state(struct vnode *vp, bool want_app);
+void switch_bootstrap_note_vnode_change(struct vnode *vp);
+void switch_bootstrap_note_setattrlist(struct vnode *vp, const struct attrlist *alist);
+void switch_bootstrap_note_rename(struct vnode *fvp, struct vnode *tvp);
 int switch_bootstrap_signature(struct vnode *vp, struct cs_blob *blob, unsigned int *flags, bool *admitted);
 int switch_bootstrap_validate(struct vnode *vp);
 bool switch_bootstrap_signed(struct vnode *vp);

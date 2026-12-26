@@ -156,7 +156,7 @@ bool nmb_compute_pipeline_offline(const NmbOfflineComputePipelineDescriptor *des
 bool nmb_offline_compute_pipeline_compiles(const NmbOfflineComputePipelineDescriptor *descriptor);
 // The answers the runtime's compute prepare gives `descriptor`'s state (its native compute artifact's metal_info), into
 // `facts`: maxTotalThreadsPerThreadgroup, threadExecutionWidth, staticThreadgroupMemoryLength (false with nmb_last_error)
-bool nmb_offline_compute_pipeline_facts(const NmbOfflineComputePipelineDescriptor *descriptor, uint32_t facts[3]);
+bool nmb_offline_compute_pipeline_facts(const NmbOfflineComputePipelineDescriptor *descriptor, uint32_t facts[4]);
 
 // The address map (Texture::addressMap) a kernel's compile takes for a texture of MTLPixelFormat `pixelFormat` whose
 // dispatch states none: the driver's map of such a texture under every YCbCr matrix but P3

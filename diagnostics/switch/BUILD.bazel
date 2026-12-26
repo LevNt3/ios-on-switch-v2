@@ -48,8 +48,12 @@ _C_COPTS = [
 _HDR_DEPS = [
     "drivers/NativeSwitchBlock",
     "drivers/SwitchSuspend",
+    "kits/SwitchCRC",
     "kits/SwitchDMA",
+    "kits/SwitchEndian",
+    "kits/SwitchFont",
     "kits/SwitchMMIO",
+    "kits/SwitchSDRef",
     "kits/SwitchTime",
     "kits/VerifiedRoot",
 ]
@@ -65,7 +69,7 @@ kernel_driver(
         "SwitchRootBoot.c",
         "SwitchSdHandoff.c",
         "storage/partition.c",
-        "storage/sd_reference.c",
+        "//kits/SwitchSDRef:sd_reference.c",
     ],
     c_copts = _C_COPTS,
     hdr_deps = _HDR_DEPS,

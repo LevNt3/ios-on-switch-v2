@@ -15,9 +15,7 @@ struct DepthArraySampleTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let d = MTLTextureDescriptor()
         d.pixelFormat = .depth32Float
         d.textureType = .type2DArray
@@ -45,16 +43,10 @@ struct DepthArraySampleTest: HWTest {
         let target = try gpu.texture(.r32Float, 3, 1)
         let state = try gpu.render(fragment: "view_read_depth_layers", format: .r32Float)
         let path = try await gpu.run { commands in
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = target
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: p)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             e.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             e.setFragmentTexture(depths, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(e)
             e.endEncoding()
         }.path
         let bytes = try await gpu.read(target, bytesPerPixel: 4)

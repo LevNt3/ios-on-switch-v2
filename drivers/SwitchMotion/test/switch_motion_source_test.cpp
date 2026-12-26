@@ -109,7 +109,8 @@ TEST(SwitchMotionSource, DeviceMotionTakesTheFastPath)
     EXPECT_THAT(fast, HasSubstr("#if SWITCH_IPSW_KIND_24B119 || SWITCH_IPSW_KIND_21H461"));
     EXPECT_THAT(fast, HasSubstr("gIOFirstPublishNotification"));
     EXPECT_THAT(fast, Not(HasSubstr("IOSimpleLock")));
-    EXPECT_THAT(fast, Not(HasSubstr("__atomic_fetch_add")));
+    EXPECT_THAT(fast, HasSubstr("IOLockLock(latestLock)"));
+    EXPECT_THAT(fast, HasSubstr("ensureInstallLock()"));
     const std::string create =
         Body(SourceText("../../SwitchTouch/SwitchHIDDevice.cpp"), "IOService *switch_hid_create(");
     EXPECT_LT(create.find("switch_hid_fastpath_watch(device)"), create.find("device->start(resources)"));
@@ -119,8 +120,12 @@ TEST(SwitchMotionSource, PrimaryIrqFilterAndPackedConfig)
 {
     const std::string motion = SourceText("../SwitchMotion.cpp");
     EXPECT_THAT(motion, HasSubstr("IOFilterInterruptEventSource::filterInterruptEventSource("));
+    EXPECT_THAT(motion, HasSubstr("kStepDownHoldoffMS = 2000;"));
     EXPECT_THAT(motion, Not(HasSubstr("__atomic_fetch_add(&motionReports")));
     EXPECT_THAT(Body(motion, "void SwitchMotion::post("), Not(HasSubstr("__atomic_load_n")));
+    const std::string apply = Body(motion, "void SwitchMotion::apply(");
+    ASSERT_FALSE(apply.empty());
+    EXPECT_THAT(apply, HasSubstr("#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO"));
 }
 
 // The event system has the event before a copy can answer it; an open asking for the AOP's always-on history, which
@@ -130,12 +135,12 @@ TEST(SwitchMotionSource, TheFastPathAnswersOnlyWhatWasDispatched)
 {
     const std::string fast = SourceText("../../SwitchTouch/SwitchHIDFastPath.cpp");
     const std::string dispatch = Body(fast, "void dispatch(");
-    EXPECT_LT(dispatch.find("(originalDispatch)(driver, event, options)"), dispatch.find("keep(event)"));
+    EXPECT_LT(dispatch.find("(orig)(driver, event, options)"), dispatch.find("keep(event)"));
     EXPECT_THAT(Body(fast, "bool openForClient("), HasSubstr("getObject(\"aonBuffer\")"));
     EXPECT_THAT(Body(fast, "bool published("), Not(HasSubstr("installed")));
     const std::string install = Body(fast, "bool install(");
     ASSERT_NE(install.find("keep(nullptr)"), std::string::npos);
-    EXPECT_LT(install.find("keep(nullptr)"), install.find("= table;"));
+    EXPECT_LT(install.find("keep(nullptr)"), install.find("__atomic_store_n(reinterpret_cast<uintptr_t **>(driver)"));
 }
 
 // J181's Motion & Fitness gate (SwitchHIDMotionAccess.cpp), on 24B119 only: the accelerometer, gyroscope and device
@@ -177,10 +182,46 @@ TEST(SwitchMotionSource, SharedWorkLoopAcrossMotionHidDevices)
     ASSERT_NE(loopAt, std::string::npos);
     EXPECT_EQ(Count(start, "switch_hid_create("), 3u);
     for (const char *call :
-         {"switch_hid_create(s == Accel ? kSwitchHIDAccelerometer : kSwitchHIDGyro, loop)",
-          "switch_hid_create(kSwitchHIDDeviceMotion, loop)", "switch_hid_create(kSwitchHIDOrientation, loop)"}) {
+         {"switch_hid_create(s == Accel ? kSwitchHIDAccelerometer : kSwitchHIDGyro, loop,",
+          "switch_hid_create(kSwitchHIDDeviceMotion, loop, &SwitchMotion::featureReceived, &channels[DeviceMotion])",
+          "switch_hid_create(kSwitchHIDOrientation, loop)"}) {
         const size_t at = start.find(call);
         ASSERT_NE(at, std::string::npos) << call;
         EXPECT_GT(at, loopAt) << call;
     }
+    EXPECT_THAT(start, Not(HasSubstr("switch_hid_set_feature_handler(")));
+}
+
+TEST(SwitchMotionSource, AsyncSpiProgramTimerAndLifecycleGuards)
+{
+    const std::string motion = SourceText("../SwitchMotion.cpp");
+    EXPECT_THAT(motion, HasSubstr("tegra_spi_submit_async("));
+    EXPECT_THAT(motion, Not(HasSubstr("IODelay(200)")));
+    EXPECT_THAT(motion, Not(HasSubstr("IODelay(10)")));
+    EXPECT_THAT(motion, HasSubstr("void SwitchMotion::stop("));
+    EXPECT_THAT(motion, HasSubstr("#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO"));
+    EXPECT_THAT(motion, Not(HasSubstr("#if SWITCH_STATS_IO")));
+    EXPECT_THAT(motion, HasSubstr("programTimer->setTimeoutUS("));
+    const std::string client = SourceText("../SwitchOrientationClient.cpp");
+    const std::string ext = Between(client, "    IOReturn externalMethod(", "\n    }\n");
+    ASSERT_FALSE(ext.empty());
+    EXPECT_THAT(ext, HasSubstr("if (isInactive())"));
+    const std::string cmd = Between(client, "    static IOReturn command(", "\n    }\n");
+    ASSERT_FALSE(cmd.empty());
+    EXPECT_THAT(cmd, HasSubstr("!args->scalarInput"));
+}
+
+TEST(SwitchMotionSource, GiveUpDuringSuspendCompletesWaitAndAvoidsPostSuspendSpi)
+{
+    const std::string motion = SourceText("../SwitchMotion.cpp");
+    const std::string giveUp = Body(motion, "void SwitchMotion::giveUp()");
+    ASSERT_FALSE(giveUp.empty());
+    EXPECT_THAT(giveUp, HasSubstr("if (suspended)"));
+    EXPECT_THAT(giveUp, HasSubstr("if (suspending)"));
+    EXPECT_THAT(giveUp, HasSubstr("finishAsyncIdle();"));
+    EXPECT_LT(giveUp.find("if (suspended)"), giveUp.find("startSeq(SeqDone::ApplyOff)"));
+    EXPECT_LT(giveUp.find("if (suspending)"), giveUp.find("startSeq(SeqDone::ApplyOff)"));
+    const std::string idle = Body(motion, "void SwitchMotion::finishAsyncIdle()");
+    ASSERT_FALSE(idle.empty());
+    EXPECT_THAT(idle, HasSubstr("if (!busError && !suspended && !suspending)"));
 }

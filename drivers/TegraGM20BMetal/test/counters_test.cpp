@@ -242,6 +242,18 @@ TEST(GM20BCounters, TheKernelsWordArithmeticIsTheCpusResolve)
     EXPECT_EQ(resolvedInWords(Record{kPayload, 0, 0}, one), kErrorValue);
 }
 
+TEST(GM20BCounters, ReciprocalDivisionAndRingModuloAreExact)
+{
+    for (uint32_t x : {0u, 1u, 127u, 128u, 383u, 384u, 385u, 767u, 768u, 25'165'822u, 25'165'823u, 0xffffffffu})
+        EXPECT_EQ(div384(x), x / 384u) << x;
+    for (uint32_t x : {0u, 1u, 61u, 62u, 63u, 64u, 125u, 126u, 127u, 1'000'000u, 0x7fffffffu, 0xfffffffeu, 0xffffffffu})
+        EXPECT_EQ(mod63(x), x % 63u) << x;
+    for (uint32_t x = 0; x < 4096u; x++) {
+        EXPECT_EQ(div384(x), x / 384u) << x;
+        EXPECT_EQ(mod63(x), x % 63u) << x;
+    }
+}
+
 // What the GPU does with a report: its payload and PTIMER at the report's address, the record a sample is resolved from
 Record released(const uint32_t *words, size_t addressWord, uint64_t units)
 {
@@ -321,6 +333,75 @@ TEST(GM20BCounters, StartsAreTheEncodersFirstBoundaries)
         EXPECT_TRUE(isStart(p));
     for (const Point p : {Point::VertexEnd, Point::FragmentEnd, Point::ComputeEnd, Point::BlitEnd})
         EXPECT_FALSE(isStart(p));
+}
+
+TEST(GM20BCounters, LiveStampAnchorCalibrationMatchesCounterResolveAcrossPowerUps)
+{
+    std::mt19937_64 random(0x57a0);
+    PoweredGpu gpu;
+    uint64_t now = 5'000'000'000ull;
+
+    struct Sample {
+        uint64_t units;
+        uint32_t cycle;
+    };
+
+    std::vector<Sample> samples;
+    for (uint32_t cycle = 0; cycle < 90; ++cycle) {
+        gpu.wake(now);
+        const uint64_t up = 2'000'000 + random() % 1'000'000'000;
+        for (int i = 0; i < 8; ++i)
+            samples.push_back({gpu.ptimer(now + random() % up), cycle});
+        now += up;
+        gpu.sleep(now);
+        now += 10'000 + random() % 10'000'000'000ull;
+    }
+    for (const Sample &s : samples) {
+        const uint64_t expected = resolved(Record{kPayload, 0, s.units}, gpu.anchors);
+        const gm20b::ClockCalibration cal = gm20b::lookupClockAnchor(gpu.anchors, s.units);
+        uint64_t actual = 0;
+        const bool ok = gm20b::calibratedNanoseconds(cal, s.units, actual);
+        if (expected == kErrorValue) {
+            EXPECT_FALSE(ok) << "cycle " << s.cycle;
+        } else {
+            ASSERT_TRUE(ok) << "cycle " << s.cycle;
+            EXPECT_EQ(actual, expected) << "cycle " << s.cycle;
+        }
+    }
+}
+
+TEST(GM20BCounters, MultiRangeStampEnvelopeAgreesWithCounterSamplesAcrossPowerCycle)
+{
+    PoweredGpu gpu;
+    gpu.wake(10'000'000'000ull);
+    const uint64_t r0StartU = gpu.ptimer(10'002'000'000ull);
+    const uint64_t r0EndU = gpu.ptimer(10'004'500'000ull);
+    const uint64_t sampleFirst = resolved(Record{kPayload, 0, gpu.ptimer(10'002'200'000ull)}, gpu.anchors);
+    gpu.sleep(10'005'000'000ull);
+
+    gpu.wake(10'015'000'000ull);
+    const uint64_t r1StartU = gpu.ptimer(10'016'000'000ull);
+    const uint64_t sampleLast = resolved(Record{kPayload, 0, gpu.ptimer(10'018'800'000ull)}, gpu.anchors);
+    const uint64_t r1EndU = gpu.ptimer(10'019'000'000ull);
+
+    gm20b::StampRange r0{1, 1, {r0StartU, r0EndU}, 0, 0, true, false};
+    ASSERT_TRUE(gm20b::calibrateStampUnits(&gpu.anchors, r0.units, r0.startNs, r0.endNs));
+    r0.calibrated = true;
+
+    gm20b::StampRange r1{2, 1, {r1StartU, r1EndU}, 0, 0, true, false};
+    ASSERT_TRUE(gm20b::calibrateStampUnits(&gpu.anchors, r1.units, r1.startNs, r1.endNs));
+    r1.calibrated = true;
+
+    gm20b::StampEnvelope env;
+    env.record(r0);
+    env.record(r1);
+    const gm20b::ResolvedCommandBufferTimes res = gm20b::resolveCommandBufferTimes(10.000, 10.001, 10.040, env);
+    EXPECT_TRUE(res.stamped);
+    EXPECT_TRUE(res.calibrated);
+    EXPECT_LE(uint64_t(res.times.gpuStart * 1e9), sampleFirst);
+    EXPECT_GE(uint64_t(res.times.gpuEnd * 1e9), sampleLast);
+    EXPECT_NEAR(res.times.gpuStart, 10.002, 1e-6);
+    EXPECT_NEAR(res.times.gpuEnd, 10.019, 1e-6);
 }
 
 }  // namespace

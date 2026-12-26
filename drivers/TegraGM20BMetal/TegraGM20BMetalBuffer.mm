@@ -40,9 +40,15 @@
 {
     if (!_raw.hostVisible)
         return nullptr;
+    if ((_raw.volatileState || _raw.purged) && gRM && !gRM->raw->ensureBufferResident(_raw))
+        return nullptr;
     if (![self invalidateForCpu])
         return nullptr;
     _raw.markCpuDirty();
+    if (_raw.import)
+        _raw.import->markCpuDirty();
+    if (_heap && _heap->_members)
+        _heap->_members->markCpuDirty();
     return _raw.cpu;
 }
 
@@ -90,18 +96,37 @@
 {
     (void)range;  // the draws that read it clean what they read (command_buffer.h CommandBuffer::clean)
     _raw.markCpuDirty();
+    if (_raw.import)
+        _raw.import->markCpuDirty();
+    if (_heap && _heap->_members)
+        _heap->_members->markCpuDirty();
 }
 
-// A buffer of its own keeps its pages while it lives: Volatile and Empty keep the contents (a later NonVolatile answers what
-// was asked before, never Empty), which is what a caller that refills on Empty needs. A heap's buffer is its heap's (SwitchMetalHeap).
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
     if (_heap)
         return [(id<MTLHeap>)_heap setPurgeableState:MTLPurgeableStateKeepCurrent];
-    const MTLPurgeableState old = _purgeable ? _purgeable : MTLPurgeableStateNonVolatile;
-    if (state != MTLPurgeableStateKeepCurrent)
-        _purgeable = state == MTLPurgeableStateEmpty ? MTLPurgeableStateVolatile : state;
-    return old;
+    if (_raw.import && _raw.import->id && _raw.import->owner &&
+        CFGetTypeID(_raw.import->owner) == IOSurfaceGetTypeID()) {
+        MTLPurgeableState oldState = MTLPurgeableStateNonVolatile;
+        if (gm20bSetIOSurfacePurgeable(static_cast<IOSurfaceRef>(const_cast<void *>(_raw.import->owner)), _raw.import,
+                                       state, oldState)) {
+            if (state != MTLPurgeableStateKeepCurrent)
+                _purgeable = state;
+            return oldState;
+        }
+    }
+    if (gRM && !_raw.arena && !_raw.import && _raw.span.valid()) {
+        const auto prev = gRM->raw->setBufferPurgeable(_raw, gm20b::Device::PurgeState(state), false);
+        gm20bSyncPurgeableFromRaw(_purgeable, state, _raw.purged, _raw.volatileState);
+        return MTLPurgeableState(prev);
+    }
+    return gm20bSetPurgeableFallback(_purgeable, state);
+}
+
+- (BOOL)isPurgeable
+{
+    return [self setPurgeableState:MTLPurgeableStateKeepCurrent] != MTLPurgeableStateNonVolatile;
 }
 
 - (id<MTLHeap>)heap
@@ -161,9 +186,9 @@
         return nil;
     }
     const bool linearArray = linear && d.textureType == MTLTextureType2DArray;
-    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    SwitchMetalTexture *t = gm20bNewTextureObject();
     t->_device = _device;
-    t->_descriptor = [d copy];
+    gm20bInitTextureDesc(t, d);
     t->_kind = SwitchMetalTextureBuffer;
     t->_buffer = self;
     t->_offset = offset;

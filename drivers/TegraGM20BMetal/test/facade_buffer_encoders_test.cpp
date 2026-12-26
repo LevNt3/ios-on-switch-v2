@@ -97,11 +97,6 @@ struct EncodersCompiler {
     kernel_model::HooksCleared cleared;
 };
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 id<MTLLibrary> argsLibrary(id<MTLDevice> device)
 {
     const char *path = getenv("SWITCH_FUNCTION_ARGUMENTS_PROBE");

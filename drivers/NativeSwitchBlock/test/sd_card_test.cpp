@@ -224,7 +224,19 @@ static void extension()
     REQUIRE(switchSdPerfFits(shifted));
     REQUIRE(switchSdPerfWriteAddress(shifted, kSdPerfCacheControl, 0) == 3 * 512 + 509);
     REQUIRE(!switchSdPerfFits(SwitchSdExtFunction{}));
-    // Cache Enable (byte 260 = 00h or 01h) and Flush Cache (byte 261 = 01h) are permitted.
+    // FX_EVENT enable (257), Maintenance enables (258), Start Host Maintenance (259), Cache Enable (260), and Flush
+    // Cache (261) are permitted within their defined bits; CQ control and reserved bytes/bits stay rejected.
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfFxEnable, 0) == 3 * 512 + 257);
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfFxEnable, kSdFxEventEnable) == 3 * 512 + 257);
+    REQUIRE(!switchSdPerfWriteAddress(g.perf, kSdPerfFxEnable, 2));
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfMaintControl, 0) == 3 * 512 + 258);
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfMaintControl, kSdCardMaintEnable) == 3 * 512 + 258);
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfMaintControl, kSdHostMaintEnable) == 3 * 512 + 258);
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfMaintControl, kSdMaintEnableMask) == 3 * 512 + 258);
+    REQUIRE(!switchSdPerfWriteAddress(g.perf, kSdPerfMaintControl, 4));
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfHostMaintStart, 0) == 3 * 512 + 259);
+    REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfHostMaintStart, kSdHostMaintStart) == 3 * 512 + 259);
+    REQUIRE(!switchSdPerfWriteAddress(g.perf, kSdPerfHostMaintStart, 2));
     REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfCacheControl, 0) == 3 * 512 + 260);
     REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfCacheControl, kSdCacheEnable) == 3 * 512 + 260);
     REQUIRE(switchSdPerfWriteAddress(g.perf, kSdPerfFlushControl, kSdFlushCache) == 3 * 512 + 261);
@@ -232,7 +244,7 @@ static void extension()
     REQUIRE(!switchSdPerfWriteAddress(g.perf, kSdPerfCqControl, 0));     // command queue is absent
     REQUIRE(!switchSdPerfWriteAddress(g.perf, kSdPerfCqControl, 3));
     REQUIRE(!switchSdPerfWriteAddress(g.perf, kSdPerfCacheControl, 2));
-    REQUIRE(!switchSdPerfWriteAddress(g.perf, 257, 1) && !switchSdPerfWriteAddress(g.perf, 258, 0));
+    REQUIRE(!switchSdPerfWriteAddress(g.perf, 256, 0) && !switchSdPerfWriteAddress(g.perf, kSdPerfMaintUrgency, 1));
     REQUIRE(!switchSdPerfWriteAddress(SwitchSdExtFunction{}, kSdPerfCacheControl, 0));
     REQUIRE(switchSdExtArgument(2, 3 * 512 + 261, 1) == (2u << 27 | (3u * 512 + 261) << 9));
     REQUIRE(!(switchSdExtArgument(2, 3 * 512 + 260, 2) & (1u << 31 | 1u << 26)));  // MIO 0 (memory), MW 0
@@ -283,12 +295,17 @@ static void extension()
     std::vector<uint8_t> perf(512, 0);
     perf[1] = 1;
     perf[2] = 3;
+    perf[kSdPerfMaintUrgency] = 0xfe;
     perf[4] = 1;
     perf[6] = 0x1f;
+    perf[kSdPerfFxEnable] = kSdFxEventEnable;
+    perf[kSdPerfMaintControl] = kSdMaintEnableMask;
+    perf[kSdPerfHostMaintStart] = kSdHostMaintStart;
     perf[260] = 1;
     perf[262] = 0x03;
     SwitchSdPerf f = switchSdParsePerf(perf.data());
-    REQUIRE(f.fxEvent && f.cardMaintenance && f.hostMaintenance && f.cache && f.cqDepth == 32 && f.cacheEnable == 1 &&
+    REQUIRE(f.fxEvent && f.cardMaintenance && f.hostMaintenance && f.maintUrgency == 2 && f.cache && f.cqDepth == 32 &&
+            f.fxEnable == 1 && f.maintenanceEnable == 3 && f.hostMaintStart == 1 && f.cacheEnable == 1 &&
             f.cqControl == 3 && !f.taskErrors);
     perf[6] = 0x20;  // reserved: no queue
     REQUIRE(switchSdParsePerf(perf.data()).cqDepth == 0);
@@ -938,6 +955,19 @@ TEST(SdCard, EnableAndFlushCache)
         crosses.address = 3 * 512 + 250;
         EXPECT_EQ(switchSdFlushCache(true, crosses, bus).step, SwitchSdFlushStep::kBadAddress);
     }
+
+    // Split async flush primitives (switchSdFlushStart + switchSdFlushPoll) return kStillPending without sleeping.
+    {
+        FakeCacheBus bus;
+        bus.clearAfterSleeps = 2;
+        const SwitchSdFlush started = switchSdFlushStart(true, perfFunc, bus);
+        EXPECT_EQ(started.step, SwitchSdFlushStep::kStillPending);
+        EXPECT_EQ(bus.sleeps, 0u);
+        EXPECT_EQ(switchSdFlushPoll(perfFunc, bus).step, SwitchSdFlushStep::kStillPending);
+        bus.flushByte = 0;
+        EXPECT_EQ(switchSdFlushPoll(perfFunc, bus).step, SwitchSdFlushStep::kDone);
+        EXPECT_EQ(bus.sleeps, 0u);
+    }
 }
 
 TEST(SdCard, ManualTapWindow)
@@ -994,5 +1024,393 @@ TEST(SdCard, ManualTapWindow)
         EXPECT_TRUE(w.ok);
         EXPECT_EQ(w.window, 128u);
         EXPECT_EQ(w.tap, 63u);
+    }
+}
+
+namespace {
+
+struct FakePerfOp {
+    bool write;
+    uint8_t fno;
+    uint32_t address;
+    uint32_t length;
+    uint8_t value;
+};
+
+struct FakePerfBus {
+    uint32_t base = 3 * 512;
+    uint8_t urgencyByte = 0;
+    uint8_t fxByte = 0;
+    uint8_t maintByte = 0;
+    uint8_t hostStartByte = 0;
+    bool rejectFx = false;
+    bool rejectMaint = false;
+    bool keepHostStartPending = false;
+    int failAt = 0;
+    int failError = 0;
+    uint32_t failR1 = 0;
+    std::vector<FakePerfOp> ops;
+
+    int writeByte(uint8_t fno, uint32_t address, uint8_t value, uint32_t *r1)
+    {
+        ops.push_back({true, fno, address, 1, value});
+        *r1 = 0;
+        if (static_cast<int>(ops.size()) == failAt) {
+            *r1 = failR1;
+            return failError;
+        }
+        if (address == base + kSdPerfFxEnable) {
+            fxByte = rejectFx ? 0 : value;
+        } else if (address == base + kSdPerfMaintControl) {
+            maintByte = rejectMaint ? 0 : value;
+        } else if (address == base + kSdPerfHostMaintStart) {
+            hostStartByte = (value & kSdHostMaintStart) ? (keepHostStartPending ? kSdHostMaintStart : 0) : 0;
+        }
+        return 0;
+    }
+
+    int readBytes(uint8_t fno, uint32_t address, uint32_t length, uint8_t *out, uint32_t *r1)
+    {
+        ops.push_back({false, fno, address, length, 0});
+        *r1 = 0;
+        if (static_cast<int>(ops.size()) == failAt) {
+            *r1 = failR1;
+            return failError;
+        }
+        if (length == 1) {
+            if (address == base + kSdPerfMaintUrgency) {
+                out[0] = urgencyByte;
+            } else if (address == base + kSdPerfFxEnable) {
+                out[0] = fxByte;
+            } else if (address == base + kSdPerfMaintControl) {
+                out[0] = maintByte;
+            } else if (address == base + kSdPerfHostMaintStart) {
+                out[0] = hostStartByte;
+            }
+        }
+        return 0;
+    }
+};
+
+}  // namespace
+
+TEST(SdCard, EnableFxEvent)
+{
+    EXPECT_EQ(kSdR1FxEvent, 1u << 6);
+    EXPECT_EQ(kSdR1FxEvent & kSdR1Errors, 0u);
+
+    const SwitchSdExtFunction perfFunc{true, 2, 3 * 512};
+    SwitchSdPerf perf = {};
+    perf.fxEvent = true;
+
+    // Skipped without performance register set or FX_EVENT support.
+    {
+        FakePerfBus bus;
+        EXPECT_EQ(switchSdEnableFxEvent(false, perfFunc, perf, bus).step, SwitchSdFxEventStep::kSkipped);
+        EXPECT_TRUE(bus.ops.empty());
+        perf.fxEvent = false;
+        EXPECT_EQ(switchSdEnableFxEvent(true, perfFunc, perf, bus).step, SwitchSdFxEventStep::kSkipped);
+        EXPECT_TRUE(bus.ops.empty());
+        perf.fxEvent = true;
+    }
+
+    // Invalid or page-crossing performance set sends zero commands.
+    {
+        FakePerfBus bus;
+        SwitchSdExtFunction crosses = perfFunc;
+        crosses.address = 3 * 512 + 250;
+        EXPECT_EQ(switchSdEnableFxEvent(true, crosses, perf, bus).step, SwitchSdFxEventStep::kBadAddress);
+        EXPECT_EQ(switchSdEnableFxEvent(true, SwitchSdExtFunction{}, perf, bus).step, SwitchSdFxEventStep::kBadAddress);
+        EXPECT_TRUE(bus.ops.empty());
+    }
+
+    // Happy path (including base address 0 where byte 257 is non-zero).
+    {
+        FakePerfBus bus;
+        const SwitchSdFxEvent r = switchSdEnableFxEvent(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdFxEventStep::kDone);
+        EXPECT_EQ(r.fxEnable, kSdFxEventEnable);
+        ASSERT_EQ(bus.ops.size(), 2u);
+        EXPECT_TRUE(bus.ops[0].write);
+        EXPECT_EQ(bus.ops[0].fno, 2u);
+        EXPECT_EQ(bus.ops[0].address, 3u * 512 + kSdPerfFxEnable);
+        EXPECT_EQ(bus.ops[0].value, kSdFxEventEnable);
+        EXPECT_FALSE(bus.ops[1].write);
+        EXPECT_EQ(bus.ops[1].address, 3u * 512 + kSdPerfFxEnable);
+    }
+    {
+        const SwitchSdExtFunction atZero{true, 2, 0};
+        FakePerfBus bus;
+        bus.base = 0;
+        const SwitchSdFxEvent r = switchSdEnableFxEvent(true, atZero, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdFxEventStep::kDone);
+        ASSERT_EQ(bus.ops.size(), 2u);
+        EXPECT_EQ(bus.ops[0].address, kSdPerfFxEnable);
+    }
+
+    // Read-back mismatch and bus/R1 error paths.
+    {
+        FakePerfBus bus;
+        bus.rejectFx = true;
+        const SwitchSdFxEvent r = switchSdEnableFxEvent(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdFxEventStep::kNotEnabled);
+        EXPECT_EQ(r.fxEnable, 0u);
+    }
+    {
+        FakePerfBus bus;
+        bus.failAt = 1;
+        bus.failError = 4;
+        const SwitchSdFxEvent r = switchSdEnableFxEvent(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdFxEventStep::kEnableFailed);
+        EXPECT_EQ(r.error, 4);
+        EXPECT_EQ(bus.ops.size(), 1u);
+    }
+    {
+        FakePerfBus bus;
+        bus.failAt = 2;
+        bus.failR1 = 1u << 19;
+        const SwitchSdFxEvent r = switchSdEnableFxEvent(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdFxEventStep::kReadBackFailed);
+        EXPECT_EQ(r.r1, 1u << 19);
+        EXPECT_EQ(bus.ops.size(), 2u);
+    }
+}
+
+TEST(SdCard, EnableCardAndHostMaintenance)
+{
+    const SwitchSdExtFunction perfFunc{true, 2, 3 * 512};
+    SwitchSdPerf perf = {};
+    perf.cardMaintenance = true;
+    perf.hostMaintenance = true;
+
+    // Skipped when unread or unsupported.
+    {
+        FakePerfBus bus;
+        EXPECT_EQ(switchSdEnableCardMaintenance(false, perfFunc, perf, bus).step, SwitchSdMaintOnStep::kSkipped);
+        EXPECT_EQ(switchSdEnableHostMaintenance(false, perfFunc, perf, bus).step, SwitchSdMaintOnStep::kSkipped);
+        perf.cardMaintenance = false;
+        EXPECT_EQ(switchSdEnableCardMaintenance(true, perfFunc, perf, bus).step, SwitchSdMaintOnStep::kSkipped);
+        perf.cardMaintenance = true;
+        perf.hostMaintenance = false;
+        EXPECT_EQ(switchSdEnableHostMaintenance(true, perfFunc, perf, bus).step, SwitchSdMaintOnStep::kSkipped);
+        EXPECT_TRUE(bus.ops.empty());
+        perf.hostMaintenance = true;
+    }
+
+    // Bad address sends zero commands.
+    {
+        FakePerfBus bus;
+        SwitchSdExtFunction crosses = perfFunc;
+        crosses.address = 3 * 512 + 250;
+        EXPECT_EQ(switchSdEnableCardMaintenance(true, crosses, perf, bus).step, SwitchSdMaintOnStep::kBadAddress);
+        EXPECT_EQ(switchSdEnableHostMaintenance(true, SwitchSdExtFunction{}, perf, bus).step,
+                  SwitchSdMaintOnStep::kBadAddress);
+        EXPECT_TRUE(bus.ops.empty());
+    }
+
+    // Card maintenance happy path, plus preserving supported host enable while stripping unsupported bits.
+    {
+        FakePerfBus bus;
+        const SwitchSdMaintOn r = switchSdEnableCardMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdMaintOnStep::kDone);
+        EXPECT_EQ(r.maintenanceEnable, kSdCardMaintEnable);
+        ASSERT_EQ(bus.ops.size(), 2u);
+        EXPECT_TRUE(bus.ops[0].write);
+        EXPECT_EQ(bus.ops[0].address, 3u * 512 + kSdPerfMaintControl);
+        EXPECT_EQ(bus.ops[0].value, kSdCardMaintEnable);
+    }
+    {
+        FakePerfBus bus;
+        perf.maintenanceEnable = kSdHostMaintEnable | 0x80u;
+        const SwitchSdMaintOn r = switchSdEnableCardMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdMaintOnStep::kDone);
+        EXPECT_EQ(r.maintenanceEnable, kSdMaintEnableMask);
+        EXPECT_EQ(bus.ops[0].value, kSdMaintEnableMask);
+        perf.hostMaintenance = false;
+        FakePerfBus bus2;
+        const SwitchSdMaintOn r2 = switchSdEnableCardMaintenance(true, perfFunc, perf, bus2);
+        EXPECT_EQ(r2.step, SwitchSdMaintOnStep::kDone);
+        EXPECT_EQ(bus2.ops[0].value, kSdCardMaintEnable);
+        perf.hostMaintenance = true;
+        perf.maintenanceEnable = 0;
+    }
+
+    // Host maintenance enable preserves card maintenance when set; rejects and errors propagate.
+    {
+        FakePerfBus bus;
+        perf.maintenanceEnable = kSdCardMaintEnable;
+        const SwitchSdMaintOn r = switchSdEnableHostMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdMaintOnStep::kDone);
+        EXPECT_EQ(r.maintenanceEnable, kSdMaintEnableMask);
+        EXPECT_EQ(bus.ops[0].value, kSdMaintEnableMask);
+        perf.maintenanceEnable = 0;
+    }
+    {
+        FakePerfBus bus;
+        bus.rejectMaint = true;
+        EXPECT_EQ(switchSdEnableCardMaintenance(true, perfFunc, perf, bus).step, SwitchSdMaintOnStep::kNotEnabled);
+    }
+    {
+        FakePerfBus bus;
+        bus.failAt = 1;
+        bus.failError = 5;
+        const SwitchSdMaintOn r = switchSdEnableCardMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdMaintOnStep::kEnableFailed);
+        EXPECT_EQ(r.error, 5);
+        EXPECT_EQ(bus.ops.size(), 1u);
+    }
+    {
+        FakePerfBus bus;
+        bus.failAt = 2;
+        bus.failR1 = 1u << 22;
+        const SwitchSdMaintOn r = switchSdEnableCardMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdMaintOnStep::kReadBackFailed);
+        EXPECT_EQ(r.r1, 1u << 22);
+    }
+}
+
+TEST(SdCard, StartAndPollHostMaintenance)
+{
+    const SwitchSdExtFunction perfFunc{true, 2, 3 * 512};
+    SwitchSdPerf perf = {};
+    perf.cardMaintenance = true;
+    perf.hostMaintenance = true;
+
+    // Skipped and bad address.
+    {
+        FakePerfBus bus;
+        EXPECT_EQ(switchSdStartHostMaintenance(false, perfFunc, perf, bus).step, SwitchSdHostMaintStep::kSkipped);
+        perf.hostMaintenance = false;
+        EXPECT_EQ(switchSdStartHostMaintenance(true, perfFunc, perf, bus).step, SwitchSdHostMaintStep::kSkipped);
+        perf.hostMaintenance = true;
+        SwitchSdExtFunction crosses = perfFunc;
+        crosses.address = 3 * 512 + 250;
+        EXPECT_EQ(switchSdStartHostMaintenance(true, crosses, perf, bus).step, SwitchSdHostMaintStep::kBadAddress);
+        EXPECT_EQ(switchSdPollHostMaintenance(crosses, bus).step, SwitchSdHostMaintStep::kBadAddress);
+        EXPECT_TRUE(bus.ops.empty());
+    }
+
+    // Fast path when host maintenance is already enabled in perf.maintenanceEnable: 2 ops (write 259, poll 259).
+    {
+        FakePerfBus bus;
+        perf.maintenanceEnable = kSdHostMaintEnable;
+        const SwitchSdHostMaint r = switchSdStartHostMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdHostMaintStep::kDone);
+        EXPECT_EQ(r.maintenanceEnable, kSdHostMaintEnable);
+        EXPECT_EQ(r.hostMaintStart, 0u);
+        ASSERT_EQ(bus.ops.size(), 2u);
+        EXPECT_TRUE(bus.ops[0].write);
+        EXPECT_EQ(bus.ops[0].address, 3u * 512 + kSdPerfHostMaintStart);
+        EXPECT_EQ(bus.ops[0].value, kSdHostMaintStart);
+        EXPECT_FALSE(bus.ops[1].write);
+        EXPECT_EQ(bus.ops[1].address, 3u * 512 + kSdPerfHostMaintStart);
+        perf.maintenanceEnable = 0;
+    }
+
+    // Auto-enable path preserves card maintenance bit on byte 258, then starts byte 259 async and polls to completion.
+    {
+        FakePerfBus bus;
+        bus.maintByte = kSdCardMaintEnable;
+        bus.keepHostStartPending = true;
+        const SwitchSdHostMaint started = switchSdStartHostMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(started.step, SwitchSdHostMaintStep::kStillPending);
+        EXPECT_EQ(started.maintenanceEnable, kSdMaintEnableMask);
+        EXPECT_EQ(started.hostMaintStart, kSdHostMaintStart);
+        ASSERT_EQ(bus.ops.size(), 5u);
+        EXPECT_FALSE(bus.ops[0].write);
+        EXPECT_EQ(bus.ops[0].address, 3u * 512 + kSdPerfMaintControl);
+        EXPECT_TRUE(bus.ops[1].write);
+        EXPECT_EQ(bus.ops[1].value, kSdMaintEnableMask);
+        EXPECT_FALSE(bus.ops[2].write);
+        EXPECT_TRUE(bus.ops[3].write);
+        EXPECT_EQ(bus.ops[3].address, 3u * 512 + kSdPerfHostMaintStart);
+        EXPECT_EQ(bus.ops[3].value, kSdHostMaintStart);
+        EXPECT_FALSE(bus.ops[4].write);
+        EXPECT_EQ(bus.ops[4].address, 3u * 512 + kSdPerfHostMaintStart);
+
+        EXPECT_EQ(switchSdPollHostMaintenance(perfFunc, bus).step, SwitchSdHostMaintStep::kStillPending);
+        bus.hostStartByte = 0;
+        const SwitchSdHostMaint done = switchSdPollHostMaintenance(perfFunc, bus);
+        EXPECT_EQ(done.step, SwitchSdHostMaintStep::kDone);
+        EXPECT_EQ(done.hostMaintStart, 0u);
+    }
+
+    // If card already has byte 258 bit 1 set on hardware, skips rewriting byte 258.
+    {
+        FakePerfBus bus;
+        bus.maintByte = kSdMaintEnableMask;
+        const SwitchSdHostMaint r = switchSdStartHostMaintenance(true, perfFunc, perf, bus);
+        EXPECT_EQ(r.step, SwitchSdHostMaintStep::kDone);
+        EXPECT_EQ(r.maintenanceEnable, kSdMaintEnableMask);
+        ASSERT_EQ(bus.ops.size(), 3u);
+        EXPECT_FALSE(bus.ops[0].write);
+        EXPECT_TRUE(bus.ops[1].write);
+        EXPECT_EQ(bus.ops[1].address, 3u * 512 + kSdPerfHostMaintStart);
+    }
+
+    // Enable rejection and write/read errors stop immediately.
+    {
+        FakePerfBus bus;
+        bus.rejectMaint = true;
+        EXPECT_EQ(switchSdStartHostMaintenance(true, perfFunc, perf, bus).step, SwitchSdHostMaintStep::kNotEnabled);
+        EXPECT_EQ(bus.ops.size(), 3u);
+    }
+    {
+        FakePerfBus bus;
+        bus.failAt = 2;
+        bus.failError = 7;
+        EXPECT_EQ(switchSdStartHostMaintenance(true, perfFunc, perf, bus).step, SwitchSdHostMaintStep::kEnableFailed);
+        EXPECT_EQ(bus.ops.size(), 2u);
+    }
+    {
+        FakePerfBus bus;
+        perf.maintenanceEnable = kSdHostMaintEnable;
+        bus.failAt = 1;
+        bus.failR1 = 1u << 19;
+        EXPECT_EQ(switchSdStartHostMaintenance(true, perfFunc, perf, bus).step, SwitchSdHostMaintStep::kStartFailed);
+        EXPECT_EQ(bus.ops.size(), 1u);
+        FakePerfBus bus2;
+        bus2.failAt = 2;
+        bus2.failError = 3;
+        EXPECT_EQ(switchSdStartHostMaintenance(true, perfFunc, perf, bus2).step,
+                  SwitchSdHostMaintStep::kReadBackFailed);
+        perf.maintenanceEnable = 0;
+    }
+}
+
+TEST(SdCard, ReadMaintenanceUrgency)
+{
+    const SwitchSdExtFunction perfFunc{true, 2, 3 * 512};
+    SwitchSdPerf perf = {};
+    perf.hostMaintenance = true;
+
+    {
+        FakePerfBus bus;
+        EXPECT_EQ(switchSdReadMaintUrgency(false, perfFunc, perf, bus).step, SwitchSdMaintUrgencyStep::kSkipped);
+        perf.hostMaintenance = false;
+        EXPECT_EQ(switchSdReadMaintUrgency(true, perfFunc, perf, bus).step, SwitchSdMaintUrgencyStep::kSkipped);
+        perf.hostMaintenance = true;
+        SwitchSdExtFunction crosses = perfFunc;
+        crosses.address = 3 * 512 + 250;
+        EXPECT_EQ(switchSdReadMaintUrgency(true, crosses, perf, bus).step, SwitchSdMaintUrgencyStep::kBadAddress);
+        EXPECT_TRUE(bus.ops.empty());
+    }
+    {
+        FakePerfBus bus;
+        bus.urgencyByte = 0xfau;
+        const SwitchSdMaintUrgency u = switchSdReadMaintUrgency(true, perfFunc, perf, bus);
+        EXPECT_EQ(u.step, SwitchSdMaintUrgencyStep::kDone);
+        EXPECT_EQ(u.urgency, 2u);
+        ASSERT_EQ(bus.ops.size(), 1u);
+        EXPECT_FALSE(bus.ops[0].write);
+        EXPECT_EQ(bus.ops[0].address, 3u * 512 + kSdPerfMaintUrgency);
+    }
+    {
+        FakePerfBus bus;
+        bus.failAt = 1;
+        bus.failR1 = 1u << 19;
+        const SwitchSdMaintUrgency u = switchSdReadMaintUrgency(true, perfFunc, perf, bus);
+        EXPECT_EQ(u.step, SwitchSdMaintUrgencyStep::kReadFailed);
+        EXPECT_EQ(u.r1, 1u << 19);
     }
 }

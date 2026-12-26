@@ -65,11 +65,13 @@ public enum YcbcrTurnedOverlapOrder {
     public static func observe(_ gpu: GPU, turn: Int) async throws -> Reading {
         guard let surface = surface() else { throw TestFailure("no '420v' of rows 16") }
         let size = frameSize(turn)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 540)!, width: size.width, height: size.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 540)!,
+            size.width,
+            size.height,
+            usage: [.renderTarget],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget]
-        descriptor.storageMode = .shared
         if turn != 0 {
             guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else { return Reading() }
             descriptor.setValue(NSNumber(value: turn), forKey: "rotation")
@@ -80,15 +82,8 @@ public enum YcbcrTurnedOverlapOrder {
         }
         let state = try gpu.render(fragment: "overlap_codes", format: texture.pixelFormat)
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-            var corners = GPU.fullScreen
-            encoder.setRenderPipelineState(state)
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .dontCare))!
+            GPU.drawQuad(encoder, pipeline: state)
             encoder.endEncoding()
         }
         var reading = Reading(made: true, path: timing.facadePath)

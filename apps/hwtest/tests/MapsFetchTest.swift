@@ -110,13 +110,12 @@ struct MapsFetchTest: HWTest {
         let resolved = try samples > 1 ? gpu.texture(.bgra8Unorm, 64, 64) : target
         // the probe channel's 4 keeps the storage form, which rule fetch.twin would trade for the barrier twin here
         let draw = { (commands: MTLCommandBuffer) in
-            let descriptor = MTLRenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = target
-            descriptor.colorAttachments[0].resolveTexture = samples > 1 ? resolved : nil
-            descriptor.colorAttachments[0].loadAction = .clear
-            descriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            descriptor.colorAttachments[0].storeAction = samples > 1 ? .multisampleResolve : .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                store: samples > 1 ? .multisampleResolve : .store,
+                clear: GPU.black,
+                resolve: samples > 1 ? resolved : nil
+            ))!
             encoder.setRenderPipelineState(pipeline)
             var step = SIMD4<Float>(1.0 / 255, 1.0 / 255, 1.0 / 255, 1)
             encoder.setFragmentBytes(&step, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
@@ -177,13 +176,12 @@ struct MapsFetchTest: HWTest {
         var checks: [(String, Bool)] = []
         let pass = { (arm: Arm?, draws: Int, resolve: Bool) -> (MTLCommandBuffer) -> Void in
             { commands in
-                let descriptor = MTLRenderPassDescriptor()
-                descriptor.colorAttachments[0].texture = target
-                descriptor.colorAttachments[0].resolveTexture = resolve ? resolved : nil
-                descriptor.colorAttachments[0].loadAction = .clear
-                descriptor.colorAttachments[0].clearColor = Self.clear
-                descriptor.colorAttachments[0].storeAction = resolve ? .multisampleResolve : .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target,
+                    store: resolve ? .multisampleResolve : .store,
+                    clear: Self.clear,
+                    resolve: resolve ? resolved : nil
+                ))!
                 if let arm {
                     encoder.setRenderPipelineState(arm.pipeline)
                     var style = Style()

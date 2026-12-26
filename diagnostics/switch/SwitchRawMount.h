@@ -10,23 +10,19 @@
 #define SWITCH_RAW_DATA_UUID    "D1B1D053-D0A6-496C-8625-A947A3DA863E"
 #define SWITCH_RAW_PREBOOT_UUID "4AA4A761-5138-439D-9A30-D4138F6887FA"
 extern int switch_raw_volume_status(const char *, dev_t *, char *, size_t, uint64_t *);
+extern int switch_raw_volume_wait(const char *, dev_t *, char *, size_t, uint64_t *, uint32_t);
 extern int native_owner_publish_raw_boot_manifest(dev_t, const char *, dev_t, const char *);
 extern volatile int native_owner_boot_manifest_status; /* IOKitBSDInit.cpp: why the last publish failed, 1 to 4 */
 
 static int native_switch_raw_wait(const char *uuid, dev_t *device, char path[64])
 {
-    for (unsigned attempt = 0;; ++attempt) {
-        uint64_t bytes = 0;
-        int status = switch_raw_volume_status(uuid, device, path, 64, &bytes);
-        if (status == SWITCH_BLOCK_OK)
-            return bytes ? 0 : EINVAL;
-        if (status != SWITCH_BLOCK_NOT_READY)
-            return status == SWITCH_BLOCK_NOMEM ? ENOMEM : status == SWITCH_BLOCK_IO ? EIO : EINVAL;
-        if (attempt == 100)
-            return ETIMEDOUT;
-        struct timespec interval = {.tv_sec = 0, .tv_nsec = 100000000};
-        (void)msleep((void *)&native_owner_cache_stage, NULL, PWAIT, "switchRaw", &interval);
-    }
+    uint64_t bytes = 0;
+    int status = switch_raw_volume_wait(uuid, device, path, 64, &bytes, 10000);
+    if (status == SWITCH_BLOCK_OK)
+        return bytes ? 0 : EINVAL;
+    if (status == SWITCH_BLOCK_NOT_READY)
+        return ETIMEDOUT;
+    return status == SWITCH_BLOCK_NOMEM ? ENOMEM : status == SWITCH_BLOCK_IO ? EIO : EINVAL;
 }
 
 static int native_switch_raw_mount(proc_t p, user_addr_t scratch, const char *path, const char *device_path,

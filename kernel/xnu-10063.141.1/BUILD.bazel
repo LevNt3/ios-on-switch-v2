@@ -22,13 +22,21 @@ package(default_visibility = ["//visibility:public"])
 
 xnu_lint_files()
 
+filegroup(
+    name = "sdk_extra_headers",
+    srcs = [
+        "//diagnostics/switch:headers",
+        "//kernel/switch:headers",
+    ],
+)
+
 xnu_package(
     build = {
         "debug": BUILD_DEVELOPMENT,
         "release": BUILD_RELEASE,
     },
     darwin = "23.6.0",
-    extra_headers = "//diagnostics/switch:headers",
+    extra_headers = ":sdk_extra_headers",
     firehose = "//kernel:fakeroot",
     installhdrs = INSTALLHDRS,
     ios_min = "17.0",

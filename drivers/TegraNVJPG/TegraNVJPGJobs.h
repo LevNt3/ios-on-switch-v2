@@ -6,6 +6,7 @@
 #include <IOKit/IOUserClient.h>
 #include "../TegraVIC/TegraVICSurface.h"
 #include "TegraNVJPG.h"
+#include "TegraNVJPGEncode.h"
 #include "TegraNVJPGMapping.h"
 #include "TegraNVJPGRepack.h"
 #include "TegraNVJPGRequest.h"
@@ -16,12 +17,17 @@ namespace tegra_nvjpg {
 struct Job {
     Job *next;
     AppleJPEGDriverUserClient *client;  // retained by async jobs until their completion is sent
+    TegraVICSurface src;                // encode only: uncompressed source surface
     TegraVICSurface dst;
+    switch_gpu_backing *srcBacking;  // encode only: source surface backing
+    uint64_t srcReadBytes;           // encode only: active CPU read lease byte extent
     switch_gpu_backing *backing;
     SwitchNVJPGScan *scan;  // the scan's copy, the job's alone until the engine has read it
     TegraNVJPGPlan plan;
+    TegraNVJPGEncodePlan encodePlan;
     TegraNVJPGJob engine;
     uint64_t cpuUs;
+    bool encode;
     bool async;
     OSAsyncReference64 ref;
     uint64_t context;
@@ -40,8 +46,10 @@ struct Job {
         Repacking
     } phase;
     bool woken, engineEnded, repacked;
-    void *hold;                         // the destination's layout, held until the decode has ended (routeJob)
-    const SwitchNVJPGMapping *mapping;  // a direct decode's destination pages, as NVJPG writes them
+    void *hold;                            // the destination's layout, held until the decode has ended (routeJob)
+    switch_gpu_cpu_lease *directLease;     // exclusive destination write lease for direct decodes/encodes
+    const SwitchNVJPGMapping *srcMapping;  // encode only: source pixel pages in NVJPG SMMU
+    const SwitchNVJPGMapping *mapping;     // a direct decode's or encode's destination pages, as NVJPG writes them
     TegraNVJPGRepackRun repack;
     int engineResult;
     nvjpg_dec_status engineStatus;
@@ -63,10 +71,13 @@ extern IOLock *gQueueLock;
 // `why` is a literal: it is the refusal's key as well as its text. `format`: the TEGRA_NVJPG_OUT_* asked for, or
 // TEGRA_NVJPG_OUT_COUNT.
 void refused(const char *why, uint32_t format);
+void encodeRefused(const char *why);
 TegraNVJPGSurface surfaceDesc(const TegraVICSurfaceDesc &v);
-Job *allocJob();
-// A free scan slot for a scan of `bytes`, waited for when every slot holds a queued decode
-SwitchNVJPGScan *takeScan(uint64_t bytes);
+Job *allocJob(uint64_t scanBytes = 0, bool nonBlocking = false, bool *scanFull = nullptr);
+// A free scan slot for a scan of `bytes`; returns nullptr immediately when `nonBlocking` and all slots are busy.
+SwitchNVJPGScan *takeScan(uint64_t bytes, bool nonBlocking = false);
+void trimScans(uint64_t budgetBytes, uint64_t reserveBytes = 0);
+void idleReclaim();
 void dropJob(Job *job);
 void queueJob(Job *job);
 // Returns true if completed inline; false if queued for engineThread (caller waits on job->done).

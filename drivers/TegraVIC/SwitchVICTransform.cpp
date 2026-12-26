@@ -3,6 +3,7 @@
 #include "SwitchVICTransform.h"
 #include "SwitchVICMapping.h"
 #include "SwitchVICJobs.h"
+#include "SwitchVICSlotPool.h"
 #include "SwitchVICSurfaceAccess.h"
 #include "SwitchVICTiledDst.h"
 #include "SwitchNativeVICImage.h"
@@ -20,6 +21,8 @@ struct SwitchVICTransform {
     void *context = nullptr;
 };
 
+SwitchVICSlotPool<SwitchVICTransform, 32> gTransformPool;
+
 void release(SwitchVICTransform *work)
 {
     if (__atomic_sub_fetch(&work->refs, 1, __ATOMIC_ACQ_REL))
@@ -29,7 +32,7 @@ void release(SwitchVICTransform *work)
         switch_vic_surface_release_access(&work->access[i]);
     }
     switch_native_surface_release(&work->native);
-    IODelete(work, SwitchVICTransform, 1);
+    gTransformPool.release(work);
 }
 
 void completed(void *context, int status)
@@ -73,7 +76,7 @@ int switch_vic_transform(const TegraVICSurface *source, const TegraVICSurface *d
         return -22;
     if (plan->readsSource && source->memory == destination->memory)
         return 0;
-    auto *work = IONewZero(SwitchVICTransform, 1);
+    auto *work = gTransformPool.acquire();
     if (!work)
         return -12;
     work->refs = 1;

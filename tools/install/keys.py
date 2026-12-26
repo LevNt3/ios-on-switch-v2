@@ -18,7 +18,7 @@ from pathlib import Path
 
 from tools.common import hashing
 
-VERSIONS = {'compose': 1, 'populate': 3, 'pack': 1, 'head': 1}
+VERSIONS = {'compose': 1, 'populate': 5, 'pack': 1, 'head': 1}
 STAGES = ('compose', 'populate', 'pack', 'head')
 
 

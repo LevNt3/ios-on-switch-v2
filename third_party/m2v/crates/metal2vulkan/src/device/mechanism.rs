@@ -178,6 +178,8 @@ pub fn mechanism(fact: &RuntimeFact, profile: &DeviceProfile) -> Mechanism {
         RuntimeFact::ViewportCompensation { .. } => Mechanism::Variant,
         // A pipeline compiled under the folded-groups variant; its plans state it.
         RuntimeFact::FoldedGroups => Mechanism::Variant,
+        // A pipeline compiled under the masked-grid variant; its plans state it.
+        RuntimeFact::MaskGrid => Mechanism::Variant,
         // The function marks the `ExecutionStatus` buffer its `ExecutionStatus` fact binds; the
         // consumer reads the bit after the command buffer.
         RuntimeFact::AbsentArgumentRead { .. } => Mechanism::None,

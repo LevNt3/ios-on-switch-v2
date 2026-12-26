@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include <vm/switch_ui_scale_sites.h>
+#include <switch/ui_scale_sites.h>
 
 #include "xnu_ui_scale_page_harness.h"
 
@@ -143,5 +143,77 @@ TEST(XnuUiScalePage, AChunkThatDoesNotHoldTheEditsIsCopiedAsRead)
         const std::vector<uint8_t> src = StockChunk(*site);
         EXPECT_EQ(Page(tree, *site, src, ChunkStart(*site) + kChunk), src);
         EXPECT_EQ(xnu_ui_scale_page_log_lines(), 0u);
+    }
+}
+
+namespace {
+std::vector<uint8_t> StockChunkAt(const switch_us_site &site, uint64_t chunk_start)
+{
+    std::vector<uint8_t> chunk(kChunk);
+    for (size_t i = 0; i < kChunk; i++)
+        chunk[i] = static_cast<uint8_t>(i * 11 + 5);
+    for (unsigned e = 0; e < site.edits; e++) {
+        const switch_us_edit &edit = site.edit[e];
+        if (edit.fileoff >= chunk_start && edit.fileoff + edit.length <= chunk_start + kChunk) {
+            memcpy(&chunk[edit.fileoff - chunk_start], edit.stock, edit.length);
+        }
+    }
+    return chunk;
+}
+}  // namespace
+
+TEST(XnuUiScalePage, MultiChunkSiteAppliesEachChunkIndependentlyAndLogsOnce)
+{
+    const switch_us_site *site = xnu_ui_scale_page_site("CoreUI", "PDF vector image row bytes and mutable asset scale");
+    ASSERT_NE(site, nullptr);
+    ASSERT_EQ(site->edits, 3u);
+    EXPECT_EQ(site->chunk_offset, 0u);
+    EXPECT_EQ(switch_us_site_chunk_end(site), 2 * kChunk);
+
+    for (const Tree &tree : kTrees) {
+        SCOPED_TRACE(tree.name);
+        xnu_ui_scale_page_reset();
+        for (uint64_t off : {uint64_t{0}, uint64_t{kChunk}}) {
+            const uint64_t chunk_start = site->page_fileoff + off;
+            const std::vector<uint8_t> src = StockChunkAt(*site, chunk_start);
+            std::vector<uint8_t> want = src;
+            for (unsigned e = 0; e < site->edits; e++) {
+                const switch_us_edit &edit = site->edit[e];
+                if (edit.fileoff >= chunk_start && edit.fileoff + edit.length <= chunk_start + kChunk) {
+                    memcpy(&want[edit.fileoff - chunk_start + edit.at], edit.patched, edit.size);
+                }
+            }
+            EXPECT_NE(want, src);
+            EXPECT_EQ(Page(tree, *site, src, chunk_start), want);
+        }
+        EXPECT_EQ(xnu_ui_scale_page_log_lines(), 1u);
+
+        const uint64_t tail_start = site->page_fileoff + 2 * kChunk;
+        const std::vector<uint8_t> tail = StockChunkAt(*site, tail_start);
+        EXPECT_EQ(Page(tree, *site, tail, tail_start), tail);
+        EXPECT_EQ(xnu_ui_scale_page_log_lines(), 1u);
+    }
+}
+
+TEST(XnuUiScalePage, MultiChunkSiteRefusalLogsEvenAfterEarlierChunkApplied)
+{
+    const switch_us_site *site = xnu_ui_scale_page_site("CoreUI", "PDF vector image row bytes and mutable asset scale");
+    ASSERT_NE(site, nullptr);
+
+    for (const Tree &tree : kTrees) {
+        SCOPED_TRACE(tree.name);
+        xnu_ui_scale_page_reset();
+        const uint64_t c0 = site->page_fileoff;
+        const uint64_t c1 = site->page_fileoff + kChunk;
+        const std::vector<uint8_t> src0 = StockChunkAt(*site, c0);
+        EXPECT_NE(Page(tree, *site, src0, c0), src0);
+        EXPECT_EQ(xnu_ui_scale_page_log_lines(), 1u);
+
+        std::vector<uint8_t> src1 = StockChunkAt(*site, c1);
+        src1[site->edit[2].fileoff - c1] ^= 0x01;
+        EXPECT_EQ(Page(tree, *site, src1, c1), src1);
+        EXPECT_EQ(xnu_ui_scale_page_log_lines(), 2u);
+        EXPECT_EQ(Page(tree, *site, src1, c1), src1);
+        EXPECT_EQ(xnu_ui_scale_page_log_lines(), 2u);
     }
 }

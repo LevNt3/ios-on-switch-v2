@@ -96,6 +96,16 @@ public:
             ticket->take = sequence;
     }
 
+    void untake(const void *request, uint64_t sequence)
+    {
+        if (auto *ticket = find(request)) {
+            if (ticket->take == sequence) {
+                ticket->take = 0;
+                ticket->gpu = 0;
+            }
+        }
+    }
+
     void gpu(uint64_t sequence, uint64_t gpuSequence)
     {
         if (auto *ticket = byTake(sequence))
@@ -155,6 +165,9 @@ private:
     }
 
     void take(const void *, uint64_t)
+    {}
+
+    void untake(const void *, uint64_t)
     {}
 
     void gpu(uint64_t, uint64_t)

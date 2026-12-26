@@ -23,7 +23,7 @@ enum switch_a3_fault_reason {
     SWITCH_A3_FAULT_RESOURCE
 };
 
-#define SWITCH_A3_TIMER_DELIVERY_FAILED (-30)
+#define SWITCH_A3_TIMER_DELIVERY_FAILED   (-30)
 #define SWITCH_A3_CHANNEL_CONTEXT_CHANGED (-25)
 
 #endif

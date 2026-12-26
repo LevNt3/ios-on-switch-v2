@@ -8,12 +8,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <filesystem>
-#include <fstream>
-#include <regex>
-#include <string>
-#include <vector>
-
 #include "bazel/testing/source_text.h"
 
 namespace {
@@ -55,33 +49,11 @@ TEST_F(PadsOwner, AnSdVoltageChangeKeepsTheGpioRailsSetting)
 // Every driver names these registers only to read them or to hand a change to switch_pmc_rmw.
 TEST(PadsOwnerSource, OnlyTheKitWritesTheRailWords)
 {
-    const std::regex call(R"((write32\w*|rmw32|\bw32|\.modify|pmcWrite|switch_pmc_write)\s*\()");
-    const std::regex named(R"(NO_IOPOWER|PWR_DET|NoIoPower|PwrDet)");
-    std::vector<std::string> writers;
-    for (const char *tree : {"../../../drivers/", "../../"}) {
-        const std::filesystem::path root = switch_ios::test::PackagePath(tree);
-        for (const auto &entry : std::filesystem::recursive_directory_iterator(root)) {
-            const std::string name = entry.path().generic_string();
-            const std::string ext = entry.path().extension().string();
-            if ((ext != ".c" && ext != ".cpp" && ext != ".h") || name.find("/test/") != std::string::npos ||
-                name.ends_with("kits/SwitchCAR/SwitchCAR.cpp"))
-                continue;
-            std::ifstream file(entry.path(), std::ios::binary);
-            std::string line;
-            for (unsigned number = 1; std::getline(file, line); ++number) {
-                if (line.find("IOPOWER") == std::string::npos && line.find("PWR_DET") == std::string::npos &&
-                    line.find("IoPower") == std::string::npos && line.find("PwrDet") == std::string::npos)
-                    continue;
-                if (std::regex_search(line, call) && std::regex_search(line, named)) {
-                    std::string &site = writers.emplace_back(name);
-                    site += ':';
-                    site += std::to_string(number);
-                    site += ": ";
-                    site += line;
-                }
-            }
-        }
-    }
+    const auto writers =
+        findWriters({switch_ios::test::PackagePath("../../../drivers/"), switch_ios::test::PackagePath("../../")},
+                    {"IOPOWER", "PWR_DET", "IoPower", "PwrDet"},
+                    R"((write32\w*|rmw32|\bw32|\.modify|pmcWrite|switch_pmc_write)\s*\()",
+                    R"(NO_IOPOWER|PWR_DET|NoIoPower|PwrDet)", "kits/SwitchCAR/SwitchCAR.cpp");
     EXPECT_THAT(writers, testing::IsEmpty());
 }
 }  // namespace

@@ -5,6 +5,7 @@
  */
 #ifndef TEGRA_GM20B_GPU_H
 #define TEGRA_GM20B_GPU_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
@@ -42,6 +43,8 @@ void tgm_wake(void);
 int tgm_rail_down(void);
 void tgm_rail_up(void);
 int tgm_railed(void);
+int tgm_shutting_down(void);
+int tgm_gpu_awake_idle_for_bg(void);
 int tgm_rail_sc7_hold(void);
 void tgm_rail_sc7_release(void);
 void tgm_rail_idle(void);
@@ -56,6 +59,18 @@ void tgm_journal_impl(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 	do {                                           \
 		if (TGM_DEBUG_PROBES)                  \
 			tgm_journal_impl(__VA_ARGS__); \
+	} while (0)
+void tgm_journal_flush_impl(void);
+#define tgm_journal_flush()                       \
+	do {                                      \
+		if (TGM_DEBUG_PROBES)             \
+			tgm_journal_flush_impl(); \
+	} while (0)
+void tgm_trail_impl(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#define tgm_trail(...)                               \
+	do {                                         \
+		if (TGM_DEBUG_PROBES)                \
+			tgm_trail_impl(__VA_ARGS__); \
 	} while (0)
 int tgm_stage(void);
 void tgm_get_info(struct tgm_info *info);
@@ -110,6 +125,18 @@ int tgm_mem_new_smmu_big(struct tgm_vm *vm, const uint64_t *pas, uint32_t npages
 			 struct tgm_mem **pmem);
 int tgm_mem_can_compress(const struct tgm_mem *mem);
 int tgm_mem_is_smmu(const struct tgm_mem *mem);
+struct tgm_cbc_info {
+	uint64_t pa;
+	uint64_t bytes;
+	uint32_t tag_base;
+	uint32_t num_tags;
+	uint32_t ltc_nr;
+	uint32_t lts_nr;
+	uint32_t param;
+};
+int tgm_cbc_info(struct tgm_cbc_info *out);
+int tgm_mem_comptags(struct tgm_mem *mem, uint32_t *offset, uint32_t *lines,
+		     uint64_t *pre_smmu_base, bool *contiguous);
 struct switch_gpu_backing;
 int switch_gpu_backing_tgm_mem_direct(struct switch_gpu_backing *backing, uint32_t count,
 				      struct tgm_mem **out);
@@ -142,6 +169,9 @@ extern uint64_t tgm_retire_gpu_flushes;
  * taken, -11 when the ring has no room, and nothing is queued; a later retirement pass asks again (a holder's unlock or
  * a job's fence schedules one). */
 int switch_gpu_copy_l2_flush(void (*fn)(void *arg, int status), void *arg);
+int switch_gpu_copy_l2_tlb_flush(void (*fn)(void *arg, int status), void *arg);
+int switch_gpu_copy_l2_flush_queued(void (*fn)(void *arg, int status), void *arg, int tlb_all);
+void tgm_ltc_flush(void);
 /* User range [TGM_USER_VA_START, TGM_KERNEL_VA): raw binds. read_only: the GPU may only read the range (a write is an
  * MMU fault). tgm_vm_map and tgm_vm_unmap invalidate the L2 and the TLB before they return; tgm_vm_map_ordered (a
  * claimed space's) leaves both to the next submission of each of its channels (TegraGM20BTlb.h). A compressible kind
@@ -163,6 +193,11 @@ int switch_gpu_vm_map_volatile(struct tgm_vm *vm, uint64_t va, uint64_t range, s
 			       struct switch_gpu_mapping **mapping);
 /* Whether a map of `kind` may be volatile: every map path (now, prepared, installed) refuses a compressed one. */
 int switch_gpu_vm_volatile_kind_ok(uint8_t kind, int vol);
+/* Actual PTE byte span for a map of (mem, va, offset, range, kind): equals range for uncompressed or exact
+ * 64 KiB-aligned compressed binds, rounds whole-tail binds of tail-padded SMMU compressible memory up to the
+ * padded 64 KiB granule, and returns 0 when invalid. */
+uint64_t switch_gpu_vm_mapped_range(const struct tgm_mem *mem, uint64_t va, uint64_t offset,
+				    uint64_t range, uint8_t kind);
 int switch_gpu_mapping_needs_ltc_flush(const struct switch_gpu_mapping *mapping);
 void switch_gpu_mapping_mark_l2_clean(struct switch_gpu_mapping *mapping);
 void switch_gpu_mapping_mark_l2_flushed(struct switch_gpu_mapping *mapping);
@@ -196,6 +231,7 @@ int switch_gpu_mapping_installed(const struct switch_gpu_mapping *mapping);
  * word at va until it reaches target, then invalidates the TLB (switch_gpu bind epoch, SwitchGpuClientRetirement.h). */
 void tgm_vm_bind_wait(struct tgm_vm *vm, uint64_t va, const volatile uint32_t *cpu,
 		      uint32_t target);
+void switch_gpu_chan_bind_cap(struct tgm_chan *chan, uint32_t epoch);
 /* The VA range from a mapping's first entry to the end of its last. */
 int switch_gpu_mapping_span(const struct switch_gpu_mapping *mapping, uint64_t *va,
 			    uint64_t *bytes);
@@ -204,6 +240,9 @@ void switch_gpu_mapping_describe(const struct switch_gpu_mapping *mapping, char 
 /* A zero-bandwidth-clear entry (ds, l2 as TegraGM20BAbiZbc has them): its table index, or -EINVAL (format), -ENOSPC
  * (table full), -ENODEV (no compression). */
 int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4]);
+int tgm_zbc_add_ex(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4],
+		   int critical, int32_t owner_pid);
+void tgm_zbc_release_owner(int32_t owner_pid);
 /* The ZBC tables' occupancy and entries as TegraGM20BPathsOpZbc's line (debug kernels). */
 void tgm_zbc_line(char *line, size_t size);
 /* Zcull's layout (TegraGM20BZcullABI.h method 'ZC'), or -EOPNOTSUPP where the GPU reported no zcull RAM. */
@@ -270,6 +309,7 @@ void switch_gpu_chan_job_token(struct tgm_chan *chan, uint32_t fences,
 			       struct switch_gpu_backing_token *token);
 /* Enter before taking backing locks; leave after commit/abort. Room waits require those locks released. */
 void switch_gpu_chan_submit_enter(struct tgm_chan *chan);
+int switch_gpu_chan_submit_try_enter(struct tgm_chan *chan);
 void switch_gpu_chan_submit_leave(void);
 int switch_gpu_chan_wait_submission_room(struct tgm_chan *chan, const struct tgm_push *push,
 					 uint32_t count, uint32_t dependency_count,
@@ -290,6 +330,8 @@ enum {
 	SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY = 1u << 5,
 	/* explicit L2 write-back before invalidate (retirement flush), without a TLB drain */
 	SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE = 1u << 6,
+	/* full L2 drain + PDB_ALL TLB invalidate (async PT quarantine release) */
+	SWITCH_GPU_SUBMIT_TLB_INVAL_ALL = 1u << 7,
 };
 
 int switch_gpu_chan_exec_visibility(struct tgm_chan *chan, const struct tgm_push *push,
@@ -504,6 +546,8 @@ enum tgm_fence_kernel_channel {
 	TGM_FENCE_KERNEL_PACK,
 	/* no channel: the word the GPU bridge's jobs acquire (SwitchGpuBridgeGate.cpp) */
 	TGM_FENCE_KERNEL_BRIDGE_GATE,
+	TGM_FENCE_KERNEL_VM_COMPRESS,
+	TGM_FENCE_KERNEL_CDE,
 	TGM_FENCE_KERNEL_CHANNELS,
 };
 
@@ -568,6 +612,12 @@ void tgm_present_filter(void);
 /* Clean+invalidate the CPU caches over pages of ordinary RAM (by physical address), so the GPU, which does not snoop
  * them, reads what the CPU wrote and no dirty line is later written back over what the GPU wrote. */
 void tgm_cpu_clean_pages(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_inval_pages(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_clean_inval_pages(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_clean_pages_lines(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_inval_pages_lines(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_clean_inval_pages_lines(const uint64_t *pas, uint32_t npages);
+void tgm_cpu_cache_sync(void);
 
 /* Host-import coherency registry (TegraGM20BCoherency.cpp), kept coherent at every process's IOSurfaceLock/Unlock of
  * an imported surface (tegra_gm20b_iosurface_trap). add at import, with the first page, the IOSurface ID (0: not an
@@ -704,10 +754,12 @@ void tgm_coherency_tiled_bind(struct tgm_coh *c, int add);
 #define TGM_STATS 0
 #endif
 
-#if TGM_DEBUG_PROBES && defined(SWITCH_PROF_GPU) && SWITCH_PROF_GPU
-#define TGM_PROF 1
+/* Each job's start and end stamps (gpu_fenced.h): the statistics time jobs by them, and the flight recorder's job ring
+ * (SwitchGpuJobRing.h) logs them without the rest of TGM_STATS. */
+#if TGM_STATS || (TGM_DEBUG_PROBES && defined(SWITCH_RECORDER) && SWITCH_RECORDER)
+#define TGM_JOB_STAMPS 1
 #else
-#define TGM_PROF 0
+#define TGM_JOB_STAMPS 0
 #endif
 
 /* Debug kernels: copies a present runs after its frame's copy and before its fence (TegraGM20BReadback.cpp), each into a
@@ -851,8 +903,6 @@ void tgm_spare_counts(uint64_t *kept_bytes, uint64_t *ready, uint64_t *pool_zero
  * it, and the window's such cleans with their lock holders */
 void switch_gpu_concurrent_clean_note(uint32_t surface, uint64_t bytes);
 unsigned long switch_gpu_concurrent_clean_line(char *out, unsigned long size);
-/* debug kernels: the classes this boot's spare demand record seeded, appended to `line` */
-void tgm_spare_seeds_line(char *line, unsigned long size);
 /* Where the pool is (TegraGM20BUserClient.cpp, for the stats2 line): pool BOs of clients other than the compositor, pool
  * pages freed but still behind their view's release (orphans: a task still maps the view, or an import of it is live),
  * every client's compressible BOs with their count, and coherent BOs served from system memory instead
@@ -982,6 +1032,7 @@ enum {
 /* drivers/SwitchPower (gpu_clock.c "idle clock"): switch_perf_hint's touch/missed-frame/launch hints (any context; back to
  * the run rate at once if idle), and the CPU governor's tick (scheduler context: loads, at most one work item). */
 void tegra_gm20b_perf_hint(unsigned int hint);
+void tegra_gm20b_external_swap(void);
 /* A continuous-nanosecond service boundary, clamped to the next 20 ms. */
 void tegra_gm20b_perf_deadline_ns(uint64_t until);
 void tegra_gm20b_idle_tick(void);

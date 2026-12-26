@@ -2,6 +2,7 @@
 #include "kernel_model.h"
 #include "../resource_set.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -128,6 +129,81 @@ TEST_F(ResourceSetTest, AnAlwaysUsedBoOutsideIsAUseOfEveryJob)
         EXPECT_TRUE(used(root.handle, kWrite));
     }
     EXPECT_EQ(view.outside.size(), 1u);
+}
+
+TEST_F(ResourceSetTest, ACpuLeasedMemberIsReadmittedOnRenewAfterLeaseEnds)
+{
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&ring, kWrite}, {&tickets, kWrite}}));
+    ASSERT_TRUE(kernel.cpuAccess(ring, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    EXPECT_FALSE(view.holds(ring));
+    EXPECT_TRUE(view.holds(root));
+    EXPECT_TRUE(view.holds(tickets));
+
+    ASSERT_TRUE(kernel.cpuAccess(ring, 0, 0x1000, TegraGM20BCpuRead, false));
+    // Trigger a generation end so renew() runs again after ring's CPU lease ended.
+    ASSERT_TRUE(kernel.cpuAccess(tickets, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    EXPECT_TRUE(view.holds(ring)) << "previously CPU-leased member was not re-admitted after its lease ended";
+    EXPECT_FALSE(view.holds(tickets));
+}
+
+TEST_F(ResourceSetTest, ReadmittedMemberInSurfaceListIsPromotedAndStrippedFromUses)
+{
+    gm20b::Bo chunk;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, chunk));
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&chunk, kRead}, {&tickets, kWrite}}));
+    // CPU-lease chunk out of the set while the command buffer records an address use for it.
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    ASSERT_FALSE(view.holds(chunk));
+
+    gm20b::SurfaceList uses;
+    uses.addAddress(chunk.va + 0x100, 0x200, true, TegraGM20BSurfaceRange | TegraGM20BSurfaceHostWritten);
+
+    // End the CPU lease and trigger a renewal so chunk is re-admitted before (or during) submitInSet.
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, false));
+    ASSERT_TRUE(kernel.cpuAccess(tickets, 0, 0x1000, TegraGM20BCpuRead, true));
+
+    gm20b::KernelJob j;
+    j.channel = channel;
+    uint32_t seqno = 0;
+    int kr = KERN_SUCCESS;
+    ASSERT_TRUE(gm20b::submitInSet(kernel, set, view, true, j, seqno, &kr, &uses));
+    EXPECT_EQ(kr, KERN_SUCCESS);
+    EXPECT_TRUE(view.holds(chunk));
+    EXPECT_TRUE(uses.uses().empty()) << "re-admitted member must be stripped from shared uses";
+    EXPECT_TRUE(used(chunk.handle, kWrite)) << "re-admitted read member must be promoted for write use";
+    EXPECT_TRUE(lastJob().hostWritten) << "host-written flag on stripped member use must reach the job";
+}
+
+TEST_F(ResourceSetTest, ReadmittedMemberInUnnamedTransferStillNamesSet)
+{
+    gm20b::Bo chunk;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, chunk));
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&chunk, kWrite}}));
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    ASSERT_TRUE(kernel.cpuAccess(chunk, 0, 0x1000, TegraGM20BCpuRead, false));
+
+    gm20b::SurfaceList uses;
+    uses.add(chunk.handle, false);
+    // Force re-admission before an unnamed transfer submits with chunk in `uses`.
+    ASSERT_TRUE(set.add(kernel, tickets, kRead));
+
+    const unsigned setJobsBefore = model.setJobs;
+    gm20b::KernelJob j;
+    j.channel = channel;
+    uint32_t seqno = 0;
+    int kr = KERN_SUCCESS;
+    ASSERT_TRUE(gm20b::submitInSet(kernel, set, view, false, j, seqno, &kr, &uses));
+    EXPECT_EQ(kr, KERN_SUCCESS);
+    EXPECT_TRUE(uses.uses().empty());
+    EXPECT_EQ(model.setJobs, setJobsBefore + 1u);
+    EXPECT_TRUE(used(chunk.handle, kWrite));
 }
 
 // A freed member leaves the view before its VA can go to another BO, and the set is made again without it, so the next job
@@ -437,61 +513,7 @@ TEST_F(ResourceSetTest, SameUsesMissAndStaleSetBothRecoverTransparently)
     EXPECT_EQ(model.sameUseHits, 2u);
 }
 
-class SetIoctlGate {
-public:
-    explicit SetIoctlGate(uint32_t method) : method_(method)
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        active_ = this;
-        kernel_model::arriving.store(&arrive, std::memory_order_release);
-    }
-
-    ~SetIoctlGate()
-    {
-        release();
-        kernel_model::arriving.store(nullptr, std::memory_order_release);
-        std::lock_guard<std::mutex> l(mu_);
-        if (active_ == this)
-            active_ = nullptr;
-    }
-
-    bool waitHeld()
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
-            return held_;
-        });
-    }
-
-    void release()
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        released_ = true;
-        cv_.notify_all();
-    }
-
-private:
-    static int arrive(uint32_t method, const void *)
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        SetIoctlGate *g = active_;
-        if (!g || method != g->method_ || g->matched_)
-            return KERN_SUCCESS;
-        g->matched_ = true;
-        g->held_ = true;
-        g->cv_.notify_all();
-        g->cv_.wait(l, [&] {
-            return g->released_;
-        });
-        return KERN_SUCCESS;
-    }
-
-    uint32_t method_ = 0;
-    bool matched_ = false, held_ = false, released_ = false;
-    std::condition_variable cv_;
-    static inline std::mutex mu_;
-    static inline SetIoctlGate *active_ = nullptr;
-};
+using SetIoctlGate = kernel_model::IoctlGate;
 
 TEST_F(ResourceSetTest, ViewLeavingAndAddLaterDoNotBlockDuringResourceSetIoctls)
 {
@@ -513,7 +535,8 @@ TEST_F(ResourceSetTest, ViewLeavingAndAddLaterDoNotBlockDuringResourceSetIoctls)
         set.view(snap);
         EXPECT_TRUE(snap.holds(root));
         EXPECT_TRUE(snap.holds(extraA));
-        EXPECT_FALSE(snap.holds(extraB)) << "uncommitted BO must not appear in SetView before ResourceSetCreate commits";
+        EXPECT_FALSE(snap.holds(extraB))
+            << "uncommitted BO must not appear in SetView before ResourceSetCreate commits";
 
         set.addLater({{&deferredBo, kRead}});
 
@@ -602,6 +625,122 @@ TEST_F(ResourceSetTest, ConcurrentAddFreeViewAndRenewUnderTSan)
     EXPECT_TRUE(view.holds(tickets));
     EXPECT_TRUE(view.holds(ring));
     ASSERT_TRUE(job());
+}
+
+TEST_F(ResourceSetTest, LeavingAnExcludedMemberRemovesItAndReturnsTrue)
+{
+    gm20b::Bo leased;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, leased));
+    ASSERT_TRUE(set.add(kernel, {{&root, kWrite}, {&leased, kRead}}));
+    ASSERT_TRUE(kernel.cpuAccess(leased, 0, 0x1000, TegraGM20BCpuRead, true));
+    ASSERT_TRUE(job());
+    set.view(view);
+    EXPECT_FALSE(view.holds(leased));
+
+    EXPECT_TRUE(set.leaving(leased.handle));
+    EXPECT_FALSE(set.leaving(leased.handle));
+    ASSERT_TRUE(kernel.cpuAccess(leased, 0, 0x1000, TegraGM20BCpuRead, false));
+    model.freeBo(leased.handle);
+
+    set.left(kernel);
+    EXPECT_EQ(set.counts().refusals, 0u);
+    ASSERT_TRUE(job());
+}
+
+TEST_F(ResourceSetTest, LeavingCandidateDuringSucceedingCreateResyncsWithoutFreedBo)
+{
+    gm20b::Bo candidate, extra;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, candidate));
+    ASSERT_TRUE(kernel.alloc(0x10000, true, extra));
+    ASSERT_TRUE(set.add(kernel, root, kWrite));
+
+    {
+        SetIoctlGate createGate(TegraGM20BMethodResourceSetCreate);
+        set.addLater({{&candidate, kRead}, {&extra, kRead}});
+        std::thread adder([&] {
+            set.addPending(kernel);
+        });
+        ASSERT_TRUE(createGate.waitHeld());
+
+        // The candidate is in addPending's local batch (not yet in members_), so leaving() returns false while
+        // recording it in leftDuringSync_. Release the gate without freeing in kernel_model so ResourceSetCreate
+        // succeeds first, then verify syncLocked immediately re-syncs without candidate.
+        EXPECT_FALSE(set.leaving(candidate.handle));
+
+        createGate.release();
+        adder.join();
+    }
+
+    set.view(view);
+    EXPECT_TRUE(view.holds(root));
+    EXPECT_TRUE(view.holds(extra));
+    EXPECT_FALSE(view.named(candidate.handle));
+    ASSERT_NE(view.set, 0u);
+    const auto &kernelMembers = model.sets[view.set - 1].members;
+    const auto hasKernelMember = [&](uint64_t handle) {
+        return std::any_of(kernelMembers.begin(), kernelMembers.end(), [&](const TegraGM20BAbiSurfaceUse &u) {
+            return u.handle == handle;
+        });
+    };
+    EXPECT_FALSE(hasKernelMember(candidate.handle))
+        << "BO freed during a succeeding ResourceSetCreate stayed registered in the kernel set";
+    EXPECT_TRUE(hasKernelMember(extra.handle));
+    EXPECT_EQ(set.counts().refusals, 0u);
+    model.freeBo(candidate.handle);
+    ASSERT_TRUE(job());
+}
+
+TEST_F(ResourceSetTest, LeftReleasesEmptyKernelSetWhenLastMemberLeaves)
+{
+    gm20b::Bo sole;
+    ASSERT_TRUE(kernel.alloc(0x10000, true, sole));
+    ASSERT_TRUE(set.add(kernel, sole, kWrite));
+    set.view(view);
+    ASSERT_NE(view.set, 0u);
+    const uint32_t setId = view.set;
+    EXPECT_TRUE(model.sets[setId - 1].live);
+
+    kernel.free(sole);
+    set.view(view);
+    EXPECT_EQ(view.set, 0u);
+    EXPECT_FALSE(model.sets[setId - 1].live) << "empty resource set remained live in the kernel after last BO freed";
+}
+
+TEST_F(ResourceSetTest, AddAliasOfRegisteredBoSkipsKernelCreateAndKeepsGeneration)
+{
+    gm20b::Bo tiled;
+    ASSERT_TRUE(kernel.alloc(0x10000, false, tiled));
+    ASSERT_TRUE(set.add(kernel, tiled, kWrite));
+    set.view(view);
+    ASSERT_NE(view.set, 0u);
+    const uint32_t genBefore = model.sets[view.set - 1].generation;
+    const uint32_t verBefore = view.version;
+
+    gm20b::Bo pitchAlias = tiled;
+    pitchAlias.va = pitchAlias.vaBase = tiled.va + 0x200000;
+    model.refuseSets = 1;
+    ASSERT_TRUE(set.addAlias(kernel, pitchAlias, kWrite));
+    EXPECT_EQ(model.refuseSets, 1u) << "addAlias issued an unnecessary ResourceSetCreate";
+    EXPECT_EQ(model.sets[view.set - 1].generation, genBefore);
+    set.view(view);
+    EXPECT_NE(view.version, verBefore);
+    EXPECT_TRUE(view.holds(tiled));
+    EXPECT_TRUE(view.holds(pitchAlias));
+    model.refuseSets = 0;
+
+    gm20b::Bo deferred;
+    ASSERT_TRUE(kernel.alloc(0x10000, false, deferred));
+    set.addLater({{&deferred, kWrite}});
+    gm20b::Bo deferredAlias = deferred;
+    deferredAlias.va = deferredAlias.vaBase = deferred.va + 0x300000;
+    model.refuseSets = 1;
+    ASSERT_TRUE(set.addAlias(kernel, deferredAlias, kWrite));
+    EXPECT_EQ(model.refuseSets, 1u) << "addAlias of a pending BO issued an immediate ResourceSetCreate";
+    model.refuseSets = 0;
+    set.addPending(kernel);
+    set.view(view);
+    EXPECT_TRUE(view.holds(deferred));
+    EXPECT_TRUE(view.holds(deferredAlias));
 }
 
 }  // namespace

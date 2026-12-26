@@ -11,9 +11,9 @@
 // a page of their 4 MiB is held and kept.
 //
 // Holds and releases only write memory; commit() publishes them: the table bytes cleaned to memory (the SMMU does not
-// snoop the CPU's caches), then the SMMU's stale copies flushed, every table of the commit under one MC lock and one
-// read-back (one directory change flushes that ASID whole). The device may use a held page only after the commit, and
-// a released page may go back to the VM only after it.
+// snoop the CPU's caches), then the SMMU's stale copies flushed, every table (and dirty directory group) of the commit
+// under one MC lock and one read-back; only overflow collapses to flushAsid. The device may use a held page only after
+// the commit, and a released page may go back to the VM only after it.
 //
 // What is flushed: the SMMU caches page entries a group of 16 at a time, the PTC by the group's 64-byte memory atom and
 // the TLB by a line of 16 entries (T210 TRM 18.6.3.3, 18.11.1.10), and fills either only on a client's access. A client
@@ -41,6 +41,8 @@ struct TegraSMMUIdentityTable {
     uint64_t published;  // held at the last commit: the groups the PTC or TLB may hold
     uint64_t touched;    // groups written since the last commit
     uint8_t valid[64];   // held entries per group
+    uint16_t validPages;
+    bool section;  // directory entry promoted to a 4 MiB section (kNext == 0)
 };
 
 template <class Env> struct TegraSMMUIdentityCore {
@@ -48,12 +50,14 @@ template <class Env> struct TegraSMMUIdentityCore {
     static constexpr uint64_t kSpan = TegraSMMUDomain::kSpan;
     static constexpr uint32_t kTables = static_cast<uint32_t>((kRamEnd - kRamBase) / kSpan);
     static constexpr uint32_t kEntries = TegraSMMUDomain::kEntries, kMaxUsers = UINT16_MAX;
-    static constexpr uint32_t kGroup = 16, kTablesAtOnce = 8;
+    static constexpr uint32_t kGroup = 16, kTablesAtOnce = 8,
+                              kFlushCollapseGroups = SWITCH_SMMU_FLUSH_COLLAPSE_LINES / 2u;
 
     struct Half {
         uint32_t asid;
         uint32_t *directory;
         uint64_t directoryPa;
+        uint64_t dirGroups;
         bool directoryDirty;
     };
 
@@ -61,6 +65,9 @@ template <class Env> struct TegraSMMUIdentityCore {
     Half halves[2] = {};
     TegraSMMUIdentityTable *tables[kTables] = {};
     TegraSMMUIdentityTable *dirty = nullptr;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+    uint32_t activeSections = 0;
+#endif
 
     // Directories: two zeroed 4 KiB pages below 4 GiB, low's for PA below 4 GiB, high's for the rest.
     bool init(Env *e, uint32_t asidLow, uint32_t *low, uint64_t lowPa, uint32_t asidHigh, uint32_t *high,
@@ -70,8 +77,11 @@ template <class Env> struct TegraSMMUIdentityCore {
             highPa >= TegraSMMUDomain::kLimit)
             return false;
         env = e;
-        halves[0] = {asidLow, low, lowPa, false};
-        halves[1] = {asidHigh, high, highPa, false};
+        halves[0] = {asidLow, low, lowPa, 0, false};
+        halves[1] = {asidHigh, high, highPa, 0, false};
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+        activeSections = 0;
+#endif
         return true;
     }
 
@@ -89,6 +99,16 @@ template <class Env> struct TegraSMMUIdentityCore {
     static bool inRam(uint64_t pa, uint64_t bytes)
     {
         return bytes != 0 && pa >= kRamBase && pa < kRamEnd && bytes <= kRamEnd - pa;
+    }
+
+    bool hasTable(uint64_t pa) const
+    {
+        return inRam(pa, 1) && tables[(pa - kRamBase) / kSpan] != nullptr;
+    }
+
+    bool ensureTable(uint64_t pa)
+    {
+        return inRam(pa, 1) && table(pa, true) != nullptr;
     }
 
     // Every table of RAM below `limit`, made now, so no hold there allocates: for a holder whose path must not wait for
@@ -120,9 +140,7 @@ template <class Env> struct TegraSMMUIdentityCore {
                 if (t->users[e] == kMaxUsers)
                     return undo(first, at, false);
                 if (t->users[e]++ == 0)
-                    write(t, e,
-                          static_cast<uint32_t>(at >> 12) | TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
-                              TegraSMMUDomain::kNonSecure);
+                    write(t, e, TegraSMMUDomain::entry(at, true));
             }
         }
         return true;
@@ -166,8 +184,11 @@ template <class Env> struct TegraSMMUIdentityCore {
             return UINT64_MAX;
         const Half &h = halves[pa >> 32];
         const uint32_t pde = h.directory[(pa >> 22) & (kEntries - 1)];
-        if (!(pde & TegraSMMUDomain::kNext))
-            return UINT64_MAX;
+        if (!(pde & TegraSMMUDomain::kNext)) {
+            return (pde & TegraSMMUDomain::kRead)
+                       ? (static_cast<uint64_t>(pde & TegraSMMUDomain::kPfnMask) << 12) + (pa & (kSpan - 1))
+                       : UINT64_MAX;
+        }
         const TegraSMMUIdentityTable *t = tables[(pa - kRamBase) / kSpan];
         if (!t || (static_cast<uint64_t>(pde & TegraSMMUDomain::kPfnMask) << 12) != t->pa)
             return UINT64_MAX;
@@ -181,14 +202,30 @@ template <class Env> struct TegraSMMUIdentityCore {
     void commit()
     {
         for (uint32_t i = 0; i < 2; ++i) {
-            if (halves[i].directoryDirty)
-                env->clean(halves[i].directory, kPage);
+            for (uint64_t groups = halves[i].dirGroups; groups;) {
+                const uint32_t first = static_cast<uint32_t>(__builtin_ctzll(groups));
+                const uint64_t shifted = groups >> first;
+                const uint32_t run = shifted == ~0ULL ? 64u - first : static_cast<uint32_t>(__builtin_ctzll(~shifted));
+                env->clean(halves[i].directory + static_cast<size_t>(first) * kGroup,
+                           static_cast<size_t>(run) * kGroup * sizeof(uint32_t));
+                if (first + run >= 64u)
+                    break;
+                groups &= ~(((1ULL << run) - 1ULL) << first);
+            }
         }
-        for (TegraSMMUIdentityTable *t = dirty; t; t = t->nextDirty)
+        uint32_t staleGroups[2] = {static_cast<uint32_t>(__builtin_popcountll(halves[0].dirGroups)),
+                                   static_cast<uint32_t>(__builtin_popcountll(halves[1].dirGroups))};
+        for (TegraSMMUIdentityTable *t = dirty; t; t = t->nextDirty) {
             env->clean(t->entries + t->dirtyLow, (t->dirtyHigh - t->dirtyLow) * sizeof(uint32_t));
+            const uint32_t i = static_cast<uint32_t>(t->base >> 32);
+            const uint64_t groups = t->touched & t->published;
+            if (groups)
+                staleGroups[i] += static_cast<uint32_t>(__builtin_popcountll(groups));
+        }
         env->sync();
+        const bool fullFlush[2] = {staleGroups[0] > kFlushCollapseGroups, staleGroups[1] > kFlushCollapseGroups};
         for (uint32_t i = 0; i < 2; ++i) {
-            if (halves[i].directoryDirty)
+            if (fullFlush[i])
                 env->flushAsid(halves[i].asid);
         }
         switch_smmu_table_flush stale[2][kTablesAtOnce];
@@ -197,7 +234,7 @@ template <class Env> struct TegraSMMUIdentityCore {
             dirty = t->nextDirty;
             const uint32_t i = static_cast<uint32_t>(t->base >> 32);
             const uint64_t groups = t->touched & t->published;
-            if (groups && !halves[i].directoryDirty) {
+            if (groups && !fullFlush[i]) {
                 stale[i][count[i]++] = {t->pa, groups, static_cast<uint32_t>(t->base)};
                 if (count[i] == kTablesAtOnce) {
                     env->flush(halves[i].asid, stale[i], count[i]);
@@ -211,13 +248,23 @@ template <class Env> struct TegraSMMUIdentityCore {
             t->dirtyHigh = 0;
         }
         for (uint32_t i = 0; i < 2; ++i) {
+            if (!fullFlush[i] && halves[i].dirGroups)
+                stale[i][count[i]++] = {halves[i].directoryPa, halves[i].dirGroups, SWITCH_SMMU_FLUSH_ASID_TLB};
             if (count[i])
                 env->flush(halves[i].asid, stale[i], count[i]);
+            halves[i].dirGroups = 0;
+            halves[i].directoryDirty = false;
         }
-        halves[0].directoryDirty = halves[1].directoryDirty = false;
     }
 
 private:
+    static void writePde(Half &h, uint32_t pdeIdx, uint32_t value)
+    {
+        h.directory[pdeIdx] = value;
+        h.dirGroups |= 1ULL << (pdeIdx / kGroup);
+        h.directoryDirty = true;
+    }
+
     static uint32_t entryOf(uint64_t pa)
     {
         return static_cast<uint32_t>(pa >> 12) & (kEntries - 1);
@@ -243,7 +290,7 @@ private:
         if (slot || !create)
             return slot;
         TegraSMMUIdentityTable *made = env->makeTable();
-        if (!made)
+        if (!made || !TegraSMMUDomain::validPa(made->pa) || made->pa >= TegraSMMUDomain::kLimit)
             return nullptr;
         made->base = pa & ~(kSpan - 1);
         made->dirtyLow = kEntries;
@@ -252,11 +299,12 @@ private:
         made->held = made->published = made->touched = 0;
         for (uint8_t &v : made->valid)
             v = 0;
+        made->validPages = 0;
+        made->section = false;
         Half &h = halves[pa >> 32];
-        h.directory[(pa >> 22) & (kEntries - 1)] = static_cast<uint32_t>(made->pa >> 12) | TegraSMMUDomain::kRead |
-                                                   TegraSMMUDomain::kWrite | TegraSMMUDomain::kNonSecure |
-                                                   TegraSMMUDomain::kNext;
-        h.directoryDirty = true;
+        writePde(h, static_cast<uint32_t>((pa >> 22) & (kEntries - 1)),
+                 static_cast<uint32_t>(made->pa >> 12) | TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
+                     TegraSMMUDomain::kNonSecure | TegraSMMUDomain::kNext);
         slot = made;
         return made;
     }
@@ -268,9 +316,32 @@ private:
         const uint64_t group = 1ULL << g;
         if (value) {
             ++t->valid[g];
+            ++t->validPages;
             t->held |= group;
-        } else if (--t->valid[g] == 0) {
-            t->held &= ~group;
+            if (t->validPages == kEntries && !t->section) {
+                Half &h = halves[t->base >> 32];
+                writePde(h, static_cast<uint32_t>((t->base >> 22) & (kEntries - 1)),
+                         TegraSMMUDomain::entry(t->base, true));
+                t->section = true;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+                ++activeSections;
+#endif
+            }
+        } else {
+            --t->validPages;
+            if (--t->valid[g] == 0)
+                t->held &= ~group;
+            if (t->section) {
+                Half &h = halves[t->base >> 32];
+                writePde(h, static_cast<uint32_t>((t->base >> 22) & (kEntries - 1)),
+                         static_cast<uint32_t>(t->pa >> 12) | TegraSMMUDomain::kRead | TegraSMMUDomain::kWrite |
+                             TegraSMMUDomain::kNonSecure | TegraSMMUDomain::kNext);
+                t->section = false;
+#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+                if (activeSections)
+                    --activeSections;
+#endif
+            }
         }
         t->touched |= group;
         if (t->dirtyLow >= t->dirtyHigh) {

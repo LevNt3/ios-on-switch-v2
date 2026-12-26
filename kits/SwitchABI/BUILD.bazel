@@ -67,6 +67,7 @@ py_binary(
         "interface/*.json",
         "kinds/*/*.json",
     ]),
+    tags = ["manual"],
     deps = [
         "//tools/common:macho",
         "//translate/arm64e:prelink26",
@@ -97,6 +98,7 @@ py_binary(
         "kinds/*/*.json",
     ]),
     main = "extract.py",
+    tags = ["manual"],
     deps = [
         "//tools/common:macho",
         "//translate/arm64e:prelink26",

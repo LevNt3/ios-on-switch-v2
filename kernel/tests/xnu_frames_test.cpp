@@ -5,12 +5,12 @@
 
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
 
 #include "diag/frames.h"
+#include "kernel/tests/test_text.h"
 
+using switch_ios::test::ReadRunfile;
 using testing::HasSubstr;
 
 namespace {
@@ -31,14 +31,6 @@ void commit(switch_frames_cadence &c, int pid, const char *name, uint64_t at, un
 {
     for (unsigned i = 0; i < contexts; i++)
         switch_frames_note_message(&c, pid, name, at + i * 150, kPeriod);
-}
-
-std::string source(const char *path)
-{
-    std::ifstream file(path, std::ios::binary);
-    std::stringstream text;
-    text << file.rdbuf();
-    return text.str();
 }
 
 }  // namespace
@@ -137,7 +129,7 @@ TEST(Frames, LinesAreCutAndTerminated)
 TEST(FramesSource, BothTreesCaptureUnderThePortLockAndRecordAfterUnlock)
 {
     for (const char *path : {IPC_KMSG_10063, IPC_KMSG_12377}) {
-        const std::string s = source(path);
+        const std::string s = ReadRunfile(path);
         EXPECT_THAT(s, HasSubstr("#include <switch/frames.h>"));
         EXPECT_THAT(
             s, HasSubstr("\tlck_spin_unlock(&switch_render_senders_lock);\n\tswitch_frames_render_message(task, id, "

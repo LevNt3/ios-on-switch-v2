@@ -19,7 +19,7 @@ struct PlanesPlaneOneRowsTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             try await PlaneCopiesRun.judged(gpu, PlaneCopies.sameFormat, prefix: "planes_plane1", &metrics)
         }
     }
@@ -42,7 +42,7 @@ struct PlanesAcrossFormatsTest: HWTest {
     static let line = "between textures of two pixel formats, one held through planes: its bytes copied"
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let before = GM20BFacade.counters(of: gpu.device)
             var checks = try await PlaneCopiesRun.judged(
                 gpu, PlaneCopies.acrossFormats, prefix: "planes_across", &metrics

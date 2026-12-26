@@ -53,55 +53,78 @@ struct RailTest: HWTest {
         var count = 0
     }
 
-    func run(_ context: TestContext) async throws -> Outcome {
-        let first = Self.read()
-        guard case .value(let before) = first else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(first.error))
-            return .skip(KernelSysctl.unreadable("kern.switch_joycon", first.error), metrics)
+    struct Window {
+        let rails: [String]
+        let before: [String: Rail]
+        let after: [String: Rail]
+        let elapsed: TimeInterval
+        let disconnected: Int
+    }
+
+    static func sampleWindow(
+        settle: Double = 0, seconds: Double, judge: (Window) -> Outcome
+    ) async throws -> Outcome {
+        let first = read()
+        guard case .value(let initial) = first else {
+            return KernelSysctl.skipOutcome("kern.switch_joycon", first.error)
+        }
+        let before: [String: Rail]
+        if settle > 0 {
+            try await Task.sleep(nanoseconds: UInt64(settle * 1e9))
+            guard case .value(let settled) = read() else {
+                return .fail("kern.switch_joycon went away during the test")
+            }
+            before = settled
+        } else {
+            before = initial
         }
         let disconnects = Disconnects()
         let observer = NotificationCenter.default.addObserver(
             forName: .GCControllerDidDisconnect, object: nil, queue: .main
         ) { _ in disconnects.count += 1 }
         let start = Date()
-        try await Task.sleep(nanoseconds: UInt64(Self.seconds * 1e9))
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
         let elapsed = Date().timeIntervalSince(start)
         NotificationCenter.default.removeObserver(observer)
         let disconnected = await MainActor.run { disconnects.count }
-        guard case .value(let after) = Self.read() else {
+        guard case .value(let after) = read() else {
             return .fail("kern.switch_joycon went away during the test")
         }
         let rails = after.keys.sorted().filter { after[$0]?.running == true && before[$0]?.running == true }
         guard !rails.isEmpty else { return .skip("no Joy-Con running on a rail for the whole window") }
+        return judge(Window(rails: rails, before: before, after: after, elapsed: elapsed, disconnected: disconnected))
+    }
 
-        var metrics = Metrics()
-        metrics.set("rails", rails.joined(separator: ","))
-        metrics.set("disconnects", disconnected)
-        var answered = true, dropped = 0, resets = 0, dmaOn = true
-        for letter in rails {
-            guard let now = after[letter], let then = before[letter] else { continue }
-            let rail = letter.lowercased()
-            let replies = now.delta("replies", since: then), requests = now.delta("requests", since: then)
-            metrics.set("\(rail)_replies_hz", Double(replies) / elapsed, digits: 1)
-            metrics.set("\(rail)_requests_hz", Double(requests) / elapsed, digits: 1)
-            for name in ["late", "tails", "errors", "breaks", "overflows", "dropped"] + Self.resets {
-                metrics.set("\(rail)_\(name)", now.delta(name, since: then))
+    func run(_ context: TestContext) async throws -> Outcome {
+        try await Self.sampleWindow(seconds: Self.seconds) { w in
+            var metrics = Metrics()
+            metrics.set("rails", w.rails.joined(separator: ","))
+            metrics.set("disconnects", w.disconnected)
+            var answered = true, dropped = 0, resets = 0, dmaOn = true
+            for letter in w.rails {
+                guard let now = w.after[letter], let then = w.before[letter] else { continue }
+                let rail = letter.lowercased()
+                let replies = now.delta("replies", since: then), requests = now.delta("requests", since: then)
+                metrics.set("\(rail)_replies_hz", Double(replies) / w.elapsed, digits: 1)
+                metrics.set("\(rail)_requests_hz", Double(requests) / w.elapsed, digits: 1)
+                for name in ["late", "tails", "errors", "breaks", "overflows", "dropped"] + Self.resets {
+                    metrics.set("\(rail)_\(name)", now.delta(name, since: then))
+                }
+                answered = answered && requests > 0 && Double(replies) >= 0.9 * Double(requests)
+                dropped += now.delta("dropped", since: then) + now.delta("overflows", since: then)
+                resets += Self.resets.map { now.delta($0, since: then) }.reduce(0, +)
+                dmaOn = dmaOn && now.dma
             }
-            answered = answered && requests > 0 && Double(replies) >= 0.9 * Double(requests)
-            dropped += now.delta("dropped", since: then) + now.delta("overflows", since: then)
-            resets += Self.resets.map { now.delta($0, since: then) }.reduce(0, +)
-            dmaOn = dmaOn && now.dma
+            return .judged(
+                [
+                    ("each rail answered at least 90% of its requests", answered),
+                    ("no rail packet dropped or overflowed", dropped == 0),
+                    ("no Joy-Con fell silent or was published again", resets == 0),
+                    ("RX DMA stayed on", dmaOn),
+                    ("no game controller disconnected", w.disconnected == 0),
+                ],
+                metrics
+            )
         }
-        return .judged(
-            [
-                ("each rail answered at least 90% of its requests", answered),
-                ("no rail packet dropped or overflowed", dropped == 0),
-                ("no Joy-Con fell silent or was published again", resets == 0),
-                ("RX DMA stayed on", dmaOn),
-                ("no game controller disconnected", disconnected == 0),
-            ],
-            metrics
-        )
     }
 }

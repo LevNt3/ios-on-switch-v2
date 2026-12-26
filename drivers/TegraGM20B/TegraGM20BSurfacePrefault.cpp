@@ -126,6 +126,7 @@ bool clean(IOMemoryDescriptor *memory)
 {
 	uint64_t pages[64];
 	uint32_t n = 0;
+	bool any = false;
 	const uint64_t bytes = memory->getLength();
 	for (uint64_t off = 0; off < bytes;) {
 		IOByteCount len = 0;
@@ -135,14 +136,19 @@ bool clean(IOMemoryDescriptor *memory)
 		for (uint64_t at = 0; at + 4096 <= len && off + at < bytes; at += 4096) {
 			pages[n++] = pa + at;
 			if (n == 64) {
-				tgm_cpu_clean_pages(pages, n);
+				tgm_cpu_clean_inval_pages_lines(pages, n);
+				any = true;
 				n = 0;
 			}
 		}
 		off += len & ~0xfffULL;
 	}
-	if (n)
-		tgm_cpu_clean_pages(pages, n);
+	if (n) {
+		tgm_cpu_clean_inval_pages_lines(pages, n);
+		any = true;
+	}
+	if (any)
+		tgm_cpu_cache_sync();
 	return true;
 }
 

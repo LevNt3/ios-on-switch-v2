@@ -204,7 +204,7 @@ void checkRun(const MipChain &c, uint32_t first, uint32_t last, uint32_t firstLa
     EXPECT_TRUE(sim.endsSampleable);
     EXPECT_EQ(sim.launches, (last - first) * layers);
     EXPECT_EQ(sim.texInvalidates2d, last - first);
-    EXPECT_EQ(sim.waits2d, last > first ? last - first - 1 : 0u);
+    EXPECT_EQ(sim.waits2d, 0u);
     for (uint32_t layer = 0; layer < c.layers; layer++)
         for (uint32_t l = 0; l < c.levels; l++) {
             const std::vector<uint8_t> got = level(mem, c, layer, l);
@@ -268,6 +268,32 @@ TEST(MipRoute, AViewRoutesOnlyItsLevelInterval)
     EXPECT_EQ(selected[1].engine, MipEngine::TwoD);
     EXPECT_EQ(selected[1].first, 4u);
     EXPECT_EQ(selected[1].last, 6u);
+}
+
+TEST(MipRoute, SpdBatchCountBatchesConsecutiveEvenHalvingsUpToFive)
+{
+    const MipChain c512 = chain(512, 512);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(c512, 0, c512.levels - 1), gm20b::kMipSpdMaxLevels);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(c512, 5, c512.levels - 1), 4u);
+
+    // 776x24: 776->388->194->97 (3 even steps), then 97->48 (odd width: 0), then 48x3->24x1 (odd height: 0).
+    const MipChain strip = chain(776, 24);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(strip, 0, strip.levels - 1), 3u);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(strip, 3, strip.levels - 1), 0u);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(strip, 4, strip.levels - 1), 0u);
+
+    // 32x32 -> 1x1: all 5 levels in one SPD dispatch.
+    const MipChain c32 = chain(32, 32);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(c32, 0, c32.levels - 1), 5u);
+
+    // Non-square power-of-two stops once shorter axis reaches 1.
+    const MipChain rect = chain(64, 8);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(rect, 0, rect.levels - 1), 3u);
+    EXPECT_EQ(gm20b::mipSpdBatchCount(rect, 3, rect.levels - 1), 0u);
+
+    for (uint32_t fmt : {70u, 71u, 80u, 81u, 115u, 125u, 12u, 72u, 112u})
+        EXPECT_NE(gm20b::mipSpdKernel(fmt), nullptr) << fmt;
+    EXPECT_EQ(gm20b::mipSpdKernel(90u), nullptr);
 }
 
 }  // namespace

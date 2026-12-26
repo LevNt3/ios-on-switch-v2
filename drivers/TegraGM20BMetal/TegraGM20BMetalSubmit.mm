@@ -7,6 +7,9 @@
 #include "completion_source.h"
 #import "TegraGM20BMetalPipeline.h"
 
+extern void gm20bNoteResourceWriters(SwitchMetalCommandBuffer *cb, size_t from, size_t to, uint32_t seqno,
+                                     uint64_t generation);
+
 // `cb` failed for `reason`, finished: what a submission that cannot go on returns
 static bool failSubmission(SwitchMetalCommandBuffer *cb, NSString *reason)
 {
@@ -125,6 +128,7 @@ void planSegments(SwitchMetalCommandBuffer *cb)
 {
     cb->_segs.clear();
     cb->_segNext = 0;
+    cb->_inlineSignals.clear();
     cb->_gpuPrefixEligible = true;
     [cb closeEncoder];
     static thread_local gm20b::ExecutionPlan plan;  // its capacity kept for the committing thread's next command buffer
@@ -154,7 +158,8 @@ void planSegments(SwitchMetalCommandBuffer *cb)
         }
     }
     // with room for the split at the encode ahead's end (gm20bPipelineSplit), which the worker makes without allocating
-    cb->_segs.reserve(plan.ranges().size() + 2);
+    const size_t splitRoom = gRM->raw->role() == gm20b::Device::Role::RenderServer ? 9u : 4u;
+    cb->_segs.reserve(std::max(plan.ranges().size() + 2, splitRoom));
     // the ranges are prepared by the submit worker at their turn (submitLoop), which owns the plan from the commit on
     for (const auto &range : plan.ranges()) {
         const bool native = range.kind == gm20b::ExecutionKind::native;
@@ -166,7 +171,7 @@ void planSegments(SwitchMetalCommandBuffer *cb)
         }
     }
     // A loop's record is read where the range after its range starts: the last range that lays loops gets an empty one
-    if (!cb->_segs.empty() && !cb->_segs.back().event &&
+    if (cb->_predicates.loops() && !cb->_segs.empty() && !cb->_segs.back().event &&
         gm20b::laysLoops(loopTape(cb), cb->_segs.back().from, cb->_segs.back().to)) {
         SwitchMetalSegment after{cb->_segs.back().to, cb->_segs.back().to};
         after.held = true;
@@ -305,12 +310,9 @@ bool submitRange(SwitchMetalCommandBuffer *cb, bool followed)
         cb->_rangeHeld = gm20b::frameHeld(end);
         SwitchMetalEncoded encoded = SwitchMetalEncoded::stopped;
         @autoreleasepool {
-            const bool deferMoves = !range.from && gm20bPipelineHasOpenAhead(cb);
-            if (!deferMoves)
-                gm20bMoveWanting();
+            gm20bMoveWanting();
             encoded = encodeRaw(cb, range.from, range.to, &why);
-            if (deferMoves)
-                gm20bMoveWanting();
+            gm20bMoveWanting();
         }
 #if SWITCH_FRAME_TIMELINE
         cb->_frame.mark(switch_frame::EncodeEnd);
@@ -353,6 +355,7 @@ bool submitRange(SwitchMetalCommandBuffer *cb, bool followed)
 #endif
         {
             SWITCH_METAL_ENCODE_SPAN(Retire);
+            gm20bNoteResourceWriters(cb, range.from, range.to, cb->_seqno, cb->_channelGeneration);
             // Core Animation's waitUntilScheduled returns before the retirement's bookkeeping: a waitUntilCompleted that
             // follows finds its range in flight or wakes the completion thread for it (retireRawRange)
             if (last) {

@@ -29,19 +29,9 @@ extension X1TwodProbes {
             for point in [true, false] {
                 let name = "\(ratio)_\(point ? "point" : "linear")"
                 journal.starting(name)
-                let written = try gpu.texture(bgra.pixelFormat, to, to, usage: [.renderTarget, .shaderRead])
-                let du = (UInt64(from) << 32) / UInt64(to)
-                let batch = try await gpu.run(forms: "") { commands in
-                    let blit = commands.makeBlitCommandEncoder()!
-                    try GM20BProbe.engine(
-                        commands,
-                        [
-                            "kind": "scale", "read": src, "written": written, "du": du, "dv": du, "sx": du / 2,
-                            "sy": du / 2, "bilinear": point ? 0 : 1, "corner": 1,
-                        ]
-                    )
-                    blit.endEncoding()
-                }
+                let (written, batch, du) = try await runScale(
+                    gpu, src: src, format: bgra.pixelFormat, from: from, to: to, point: point
+                )
                 paths.append(batch.path)
                 guard batch.path == "gm20b" else {
                     cells.append("\(name):\(batch.path)")

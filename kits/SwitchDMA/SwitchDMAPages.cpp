@@ -9,15 +9,20 @@ bool switch_dma_page_list(IOMemoryDescriptor *memory, uint64_t offset, uint64_t 
                           uint32_t *count)
 {
     *count = 0;
+    if (!memory || !bytes || bytes > UINT64_MAX - offset || offset + bytes > UINT64_MAX - SWITCH_HW_PAGE_MASK)
+        return false;
     const uint64_t first = offset & ~SWITCH_HW_PAGE_MASK;
-    const uint64_t whole = (offset + bytes + SWITCH_HW_PAGE_MASK) & ~SWITCH_HW_PAGE_MASK;
-    if (!memory || !bytes || (whole - first) / SWITCH_HW_PAGE_SIZE > max)
+    const uint64_t end = offset + bytes;
+    const uint64_t whole = (end + SWITCH_HW_PAGE_MASK) & ~SWITCH_HW_PAGE_MASK;
+    if ((whole - first) / SWITCH_HW_PAGE_SIZE > max)
         return false;
     uint32_t n = 0;
     for (offset = first; offset < whole;) {
         IOByteCount length = 0;
         const addr64_t pa = memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
         if (!pa || !length || (pa & SWITCH_HW_PAGE_MASK))
+            return false;
+        if ((length & SWITCH_HW_PAGE_MASK) && length < end - offset)
             return false;
         for (uint64_t at = 0; at < length && offset < whole; at += SWITCH_HW_PAGE_SIZE, offset += SWITCH_HW_PAGE_SIZE)
             pages[n++] = pa + at;
@@ -31,8 +36,10 @@ bool switch_dma_page_list(IOMemoryDescriptor *memory, uint64_t offset, uint64_t 
 bool switch_dma_pages_alloc(switch_dma_pages *out, size_t size, IOOptionBits extraOptions)
 {
     *out = {};
+    if (!size || static_cast<uint64_t>(size) > UINT64_MAX - SWITCH_HW_PAGE_MASK)
+        return false;
     const uint64_t whole = (static_cast<uint64_t>(size) + SWITCH_HW_PAGE_MASK) & ~SWITCH_HW_PAGE_MASK;
-    if (!size || whole / SWITCH_HW_PAGE_SIZE > UINT32_MAX)
+    if (whole / SWITCH_HW_PAGE_SIZE > UINT32_MAX)
         return false;
     const IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut) | extraOptions;
     IOBufferMemoryDescriptor *memory =
@@ -54,13 +61,15 @@ bool switch_dma_pages_alloc(switch_dma_pages *out, size_t size, IOOptionBits ext
         memory->release();
         return false;
     }
-    bzero(va, whole);
+    const size_t capacity = memory->getCapacity();
+    const size_t clearBytes = capacity > whole ? capacity : static_cast<size_t>(whole);
+    bzero(va, clearBytes);
     const IOOptionBits cacheMode = extraOptions & static_cast<IOOptionBits>(kIOMapCacheMask);
     if (cacheMode == static_cast<IOOptionBits>(kIOMapWriteCombineCache) ||
         cacheMode == static_cast<IOOptionBits>(kIOMapInhibitCache)) {
         switch_dma_publish();
     } else {
-        switch_dcache_clean_invalidate(va, whole);
+        switch_dcache_clean_invalidate(va, clearBytes);
     }
     *out = {memory, va, pages, count, static_cast<size_t>(whole)};
     return true;

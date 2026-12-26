@@ -1,8 +1,7 @@
 # The Mesa build's own pieces (defs.bzl): the platform settings its BUILD files select on (the host twin builds for
 # //bazel/platforms:macos_user_arm64), and the tools its generators run (bindgen, cbindgen, rustfmt, libclang).
-load("@xcode//:defs.bzl", "IPHONEOS_SDK", "MACOSX_SDK")
 load("//bazel/lint:defs.bzl", "lint_files")
-load(":defs.bzl", "cargo_tool", "mesa_make_variables")
+load(":defs.bzl", "cargo_tool")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -44,14 +43,5 @@ alias(
 
 alias(
     name = "libclang",
-    actual = "@nvk_libclang//:all",
-)
-
-# bindgen's clang target and SDK (BINDGEN_EXTRA_CLANG_ARGS) as main's dylibs were built with, for $(BINDGEN_CLANG_ARGS).
-mesa_make_variables(
-    name = "bindgen_vars",
-    variables = select({
-        ":ios": {"BINDGEN_CLANG_ARGS": "--target=arm64-apple-ios17.0 -isysroot " + IPHONEOS_SDK},
-        "//conditions:default": {"BINDGEN_CLANG_ARGS": "--target=arm64-apple-macosx14.0 -isysroot " + MACOSX_SDK},
-    }),
+    actual = "@llvm//:libclang",
 )

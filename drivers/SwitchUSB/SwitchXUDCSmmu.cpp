@@ -18,8 +18,12 @@ void SwitchXUDC::smmuBegin()
     char why[160] = "";
     UsbRam ram = {};
     if (!UsbSmmuSpace::ram(&ram, why, sizeof(why)) ||
-        !smmu.init(TEGRA_SMMU_ASID_XUSB_DEV, UsbStaticMap::device(ram), why, sizeof(why)) ||
-        !smmu.attach(TEGRA_SMMU_XUSB_DEV_ASID, TEGRA_SMMU_TRANSLATION_ENABLE_2, kTranslationBits, why, sizeof(why))) {
+        !smmu.init(TEGRA_SMMU_ASID_XUSB_DEV, UsbStaticMap::device(ram), why, sizeof(why))) {
+        IOLog("SwitchUSB: device DMA by physical address, high and broken buffers bounced (SMMU off: %s)\n", why);
+        return;
+    }
+    if (!smmu.attach(TEGRA_SMMU_XUSB_DEV_ASID, TEGRA_SMMU_TRANSLATION_ENABLE_2, kTranslationBits, why, sizeof(why))) {
+        smmu.destroy();
         IOLog("SwitchUSB: device DMA by physical address, high and broken buffers bounced (SMMU off: %s)\n", why);
         return;
     }
@@ -50,17 +54,20 @@ const Run *SwitchXUDC::viewOf(const Request &r, uint32_t runCount, uint32_t *cou
 }
 
 // The request's pages into the window (XudcIova.h runPages), when it has room.
-bool SwitchXUDC::remap(Request &r, uint32_t runCount)
+bool SwitchXUDC::remap(Request &r, uint32_t runCount, bool writable)
 {
     const uint32_t pages = runPages(scratchRuns, runCount, [](uint32_t, uint64_t) {});
     // All SwitchXUDC callers run on its single IOWorkLoop.
-    const int64_t index = smmu.mapUnlocked(pages, kIovaAlignPages, [this, runCount](auto mapPage) {
-        bool ok = true;
-        runPages(scratchRuns, runCount, [&ok, &mapPage](uint32_t i, uint64_t pa) {
-            ok = ok && mapPage(i, pa);
-        });
-        return ok;
-    });
+    const int64_t index = smmu.mapUnlocked(
+        pages, kIovaAlignPages,
+        [this, runCount](auto mapPage) {
+            bool ok = true;
+            runPages(scratchRuns, runCount, [&ok, &mapPage](uint32_t i, uint64_t pa) {
+                ok = ok && mapPage(i, pa);
+            });
+            return ok;
+        },
+        writable);
     if (index < 0)
         return false;
     r.iovaIndex = static_cast<uint32_t>(index);

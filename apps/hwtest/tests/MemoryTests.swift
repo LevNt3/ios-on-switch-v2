@@ -19,15 +19,17 @@ struct MemoryTest: HWTest {
             }
         }
         guard status == KERN_SUCCESS else { return .fail("host_statistics64: \(status)") }
-        let megabytes = { (pages: UInt32) in Int(UInt64(pages) * UInt64(vm_kernel_page_size) >> 20) }
+        let megabytes = { (pages: UInt32) in Int((UInt64(pages) * UInt64(vm_kernel_page_size)) >> 20) }
         let headroom = Int(os_proc_available_memory() >> 20)
         let level = DeviceInfo.sysctlInt("kern.memorystatus_level")
+        let active = megabytes(stats.active_count)
+        let wired = megabytes(stats.wire_count)
         var metrics = Metrics()
         metrics.set("total_mb", Int(ProcessInfo.processInfo.physicalMemory >> 20))
         metrics.set("free_mb", megabytes(stats.free_count))
-        metrics.set("active_mb", megabytes(stats.active_count))
+        metrics.set("active_mb", active)
         metrics.set("inactive_mb", megabytes(stats.inactive_count))
-        metrics.set("wired_mb", megabytes(stats.wire_count))
+        metrics.set("wired_mb", wired)
         metrics.set("compressed_mb", megabytes(stats.compressor_page_count))
         metrics.set("purgeable_mb", megabytes(stats.purgeable_count))
         metrics.set("pageouts", Int(stats.pageouts))
@@ -39,6 +41,7 @@ struct MemoryTest: HWTest {
             [
                 ("jetsam's free-memory level above 10%", level > 10),
                 ("the app may take 256 MB more", headroom >= 256),
+                ("wired and active memory counts are positive", wired > 0 && active > 0),
             ], metrics
         )
     }

@@ -36,6 +36,8 @@ class Manifest(unittest.TestCase):
         self.assertIn(development.WRAPPER.removeprefix('/'), files)
         threads = files[development.THREADS.removeprefix('/')][1]
         signing.check_signature(threads, macho.macho(threads), 'com.brunostjohn.switch.threads')
+        ctl = files[development.CTL.removeprefix('/')][1]
+        signing.check_signature(ctl, macho.macho(ctl), 'com.brunostjohn.switch.ctl')
 
 
 if __name__ == '__main__':

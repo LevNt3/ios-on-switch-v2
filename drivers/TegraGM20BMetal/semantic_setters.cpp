@@ -18,30 +18,40 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
     case OpKernelBuffer:
     case OpBytes:
     case OpKernelBytes:
-        if (stage < 3 && c.index < 31)
+        if (stage < 3 && c.index < 31) {
             changed = buffers[stage].update(c.index, [&](auto &bindings) {
                 gm20b::BufferBinding value;
                 value.source = c.op == OpBytes || c.op == OpKernelBytes ? gm20b::BufferBinding::Source::Bytes
                                                                         : gm20b::BufferBinding::Source::Buffer;
-                value.object = c.obj;
-                value.offset = value.source == gm20b::BufferBinding::Source::Bytes ? c.a : c.c;
-                value.chunk = static_cast<uint32_t>(c.c);
+                if (value.source == gm20b::BufferBinding::Source::Buffer) {
+                    value.object = c.obj;
+                    value.offset = c.c;
+                } else {
+                    value.offset = c.a;
+                    value.chunk = static_cast<uint32_t>(c.c);
+                    value.shadow = c.shadow;
+                }
                 value.length = c.b;
                 value.stride = bindStride(c);
-                if (value.source == gm20b::BufferBinding::Source::Buffer)
-                    value.chunk = 0;
-                else
-                    value.shadow = c.shadow;
                 const auto resource = [](const auto &binding) {
                     return binding.source == gm20b::BufferBinding::Source::Buffer ? binding.object : nullptr;
                 };
                 resourcesChanged = resource(bindings[c.index]) != resource(value);
                 return gm20b::assignState(bindings[c.index], value);
             });
+            if (changed) {
+                const uint16_t bit = stage == 0 ? kTabBuf0 : stage == 1 ? kTabBuf1 : kTabBuf2;
+                touchedTables_ |= bit;
+                if (stage < 2)
+                    renderDirty_ |= uint8_t(bit);
+                else
+                    kernelDirty_ |= uint8_t(bit >> 7);
+            }
+        }
         break;
     case OpKernelClockAnchors:
-        if (stage < 3 && c.index < 31)
-            changed = buffers[stage].update([&](auto &bindings) {
+        if (stage < 3 && c.index < 31) {
+            changed = buffers[stage].update(c.index, [&](auto &bindings) {
                 gm20b::BufferBinding value;
                 value.source = gm20b::BufferBinding::Source::ClockAnchors;
                 value.offset = c.c;
@@ -50,10 +60,19 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                     bindings[c.index].source == gm20b::BufferBinding::Source::Buffer && bindings[c.index].object;
                 return gm20b::assignState(bindings[c.index], value);
             });
+            if (changed) {
+                const uint16_t bit = stage == 0 ? kTabBuf0 : stage == 1 ? kTabBuf1 : kTabBuf2;
+                touchedTables_ |= bit;
+                if (stage < 2)
+                    renderDirty_ |= uint8_t(bit);
+                else
+                    kernelDirty_ |= uint8_t(bit >> 7);
+            }
+        }
         break;
     case OpBufferOffset:
     case OpKernelBufferOffset:
-        if (stage < 3 && c.index < 31)
+        if (stage < 3 && c.index < 31) {
             changed = buffers[stage].update(c.index, [&](auto &bindings) {
                 bool changed = gm20b::assignState(bindings[c.index].offset, c.c);
                 changed |= gm20b::assignState(bindings[c.index].stride, bindStride(c));
@@ -63,6 +82,15 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                 }
                 return changed;
             });
+            if (changed) {
+                const uint16_t bit = stage == 0 ? kTabBuf0 : stage == 1 ? kTabBuf1 : kTabBuf2;
+                touchedTables_ |= bit;
+                if (stage < 2)
+                    renderDirty_ |= uint8_t(bit);
+                else
+                    kernelDirty_ |= uint8_t(bit >> 7);
+            }
+        }
         break;
     case OpTexture:
     case OpKernelTexture:
@@ -70,12 +98,28 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
             changed = textures[stage].bind(c.index, c.obj);
         else if (stage == 2)
             changed = kernelTextures.bind(c.index, c.obj);
+        if (changed) {
+            const uint16_t bit = stage == 0 ? kTabTex0 : stage == 1 ? kTabTex1 : kTabKTex;
+            touchedTables_ |= bit;
+            if (stage < 2)
+                renderDirty_ |= uint8_t(bit);
+            else
+                kernelDirty_ |= uint8_t(bit >> 7);
+        }
         resourcesChanged = changed;
         break;
     case OpSampler:
     case OpKernelSampler:
         if (stage < 3)
             changed = samplers[stage].bind(c.index, c.obj);
+        if (changed) {
+            const uint16_t bit = stage == 0 ? kTabSamp0 : stage == 1 ? kTabSamp1 : kTabSamp2;
+            touchedTables_ |= bit;
+            if (stage < 2)
+                renderDirty_ |= uint8_t(bit);
+            else
+                kernelDirty_ |= uint8_t(bit >> 7);
+        }
         resourcesChanged = changed;
         break;
     case OpKernelState:
@@ -86,9 +130,13 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
             state.pipeline = c.obj;
             return true;
         });
+        if (changed) {
+            touchedTables_ |= kTabKernel;
+            kernelDirty_ |= uint8_t(kTabKernel >> 7);
+        }
         break;
     case OpKernelMemory:
-        if (c.index < 31)
+        if (c.index < 31) {
             changed = kernel.update([&](auto &state) {
                 const uint32_t bit = 1u << c.index;
                 if ((state.memorySet & bit) && state.memory[c.index] == c.a)
@@ -97,10 +145,43 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
                 state.memory[c.index] = c.a;
                 return true;
             });
+            if (changed) {
+                touchedTables_ |= kTabKernel;
+                kernelDirty_ |= uint8_t(kTabKernel >> 7);
+            }
+        }
         break;
+    case OpScissor: {
+        const uint16_t count = std::max<uint16_t>(c.index, 1);
+        const uint32_t sx = c.a, sy = c.b, sw = uint32_t(c.c >> 32), sh = uint32_t(c.c);
+        if (count == 1 && (sx | sy | sw | sh) <= 0xFFFFu) {
+            const std::array<uint16_t, 4> value{uint16_t(sx), uint16_t(sy), uint16_t(sw), uint16_t(sh)};
+            if (currentScissorMode_ == 1 && currentScissor_ == value)
+                break;
+            if (currentScissorMode_ == 2) {
+                if (raster.update([&](gm20b::RasterState &state) {
+                        if (!(state.set & gm20b::RasterState::Scissor))
+                            return false;
+                        state.set &= ~gm20b::RasterState::Scissor;
+                        state.scissor = {};
+                        state.scissors = 1;
+                        state.scissorsAt = 0;
+                        return true;
+                    })) {
+                    touchedTables_ |= kTabRaster;
+                    renderDirty_ |= uint8_t(kTabRaster);
+                }
+            }
+            currentScissor_ = value;
+            currentScissorMode_ = 1;
+            changed = true;
+            break;
+        }
+        currentScissorMode_ = 2;
+        [[fallthrough]];
+    }
     case OpPipeline:
     case OpDepthStencil:
-    case OpScissor:
     case OpViewport:
     case OpCull:
     case OpWinding:
@@ -213,6 +294,10 @@ bool SwitchMetalCommandPlan::setter(const Cmd &c, const uint64_t *extra)
             state.set |= bit;
             return difference;
         });
+        if (changed) {
+            touchedTables_ |= kTabRaster;
+            renderDirty_ |= uint8_t(kTabRaster);
+        }
         break;
     default:
         return false;

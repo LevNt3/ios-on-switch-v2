@@ -25,24 +25,11 @@ extension RotatedCells {
     /// 1's (x, H - 1 - y); the target's where it is of rotation 4, the plain texture of besideR4's second plane always
     func transposedLoad(_ cell: RotatedCell, into reference: MTLTexture) async throws {
         if let tiles = reachedTiles(cell) {
-            try await transpose(reference, tiles, tilesX)
+            try await loadTurned(reference, turn: 4, area: (reference.width, reference.height), reached: tiles)
         }
         if cell == .besideR4, let second = beside.plainSecond {
-            try await transpose(second, [1], (second.width + 31) / 32)
+            try await loadTurned(second, turn: 4, area: (second.width, second.height), reached: [1])
         }
-    }
-
-    private func transpose(_ texture: MTLTexture, _ tiles: Set<Int>, _ perRow: Int) async throws {
-        let w = texture.width, h = texture.height
-        let first = try await gpu.read(texture, bytesPerPixel: 4)
-        var loaded = first
-        for y in 0 ..< h {
-            for x in 0 ..< w where tiles.contains((y / 32) * perRow + x / 32) {
-                let to = (y * w + x) * 4, from = ((h - 1 - y) * w + x) * 4
-                loaded[to ..< (to + 4)] = first[from ..< (from + 4)]
-            }
-        }
-        try await gpu.upload(loaded, to: texture, bytesPerRow: w * 4)
     }
 
     /// Tiles (1, 0) and (2, 1): a rectangle inside the first, a full-frame draw scissored into the second, and draws that
@@ -85,24 +72,7 @@ extension RotatedCells {
     /// A second plane of rotation 4 and a larger frame beside the target (in the plain run, a texture of that frame), cleared
     /// and drawn; besideR4Load then loads both
     func besideR4(_ commands: MTLCommandBuffer, _ target: MTLTexture) {
-        let w = width + 32, h = height + 16
-        let second: MTLTexture
-        if beside.turnedRun {
-            let cells = RotatedCells(gpu: gpu, states: states, turn: 4, width: w, height: h, aligned: aligned)
-            guard let plane = try? cells.makePlane() else { return }
-            fillSurface(plane, 0x5a)
-            beside.second = (plane, cells)
-            second = plane.texture
-        } else {
-            guard let texture = try? gpu.texture(.bgra8Unorm, w, h, storage: .shared) else { return }
-            let bytes = [UInt8](repeating: 0x5a, count: w * h * 4)
-            texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: bytes, bytesPerRow: w * 4)
-            beside.plainSecond = texture
-            second = texture
-        }
-        pair(commands, target, second, load: .clear) { e in
-            shapes(e, rect(4, 2, 60, 40), [1, 0, 0, 1], states.pair)
-        }
+        secondCleared(commands, target, larger: true, turn: 4)
     }
 
     /// Both loaded, a rectangle reaching tile (1, 0) alone: the second plane's stand-in takes that tile transposed, the rest

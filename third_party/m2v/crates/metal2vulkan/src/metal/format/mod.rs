@@ -2489,7 +2489,10 @@ fn held_storage_choice(
     let storage = |f: vk::Format| profile.supports_format(f, usage);
     let formatless = |f: vk::Format| accessed_without_format(f, use_, profile);
     let declarable = |f: vk::Format| formatless(f) || spirv_image_format(f).is_some();
-    let rotated = candidates[0].emulation == FormatEmulation::RotatedView;
+    let rotated = matches!(
+        candidates[0].emulation,
+        FormatEmulation::RotatedView | FormatEmulation::RotatedRawSrgb
+    );
     let alias = match pf {
         PixelFormat::BGRA8Unorm => Some((F::R8G8B8A8_UNORM, StorageImageClass::SwizzleBgra)),
         // `A2R10G10B10`'s fields are `A2B10G10R10`'s with red and blue exchanged.
@@ -2497,6 +2500,9 @@ fn held_storage_choice(
             Some((F::A2B10G10R10_UNORM_PACK32, StorageImageClass::SwizzleBgra))
         }
         PixelFormat::ARGB8Unorm => Some((F::R8G8B8A8_UNORM, StorageImageClass::RotateArgb)),
+        PixelFormat::ARGB8UnormSRGB => {
+            Some((F::R8G8B8A8_UNORM, StorageImageClass::SrgbEncodeRotateArgb))
+        }
         PixelFormat::RGBA8UnormSRGB => Some((F::R8G8B8A8_UNORM, StorageImageClass::SrgbEncode)),
         PixelFormat::RGBX8UnormSRGB => Some((F::R8G8B8A8_UNORM, StorageImageClass::SrgbEncode)),
         // bgra8 sRGB needs both conversions unless its own UNORM twin is declarable.

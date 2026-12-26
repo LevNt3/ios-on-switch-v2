@@ -7,6 +7,7 @@
 #include <kern/clock.h>
 #include <kern/task.h>
 #include "../SwitchTime/SwitchTime.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr uint64_t kPage = 4096, kGrain = 64 << 10;
@@ -17,6 +18,11 @@ uint64_t gKeptBytes, gHandouts;
 #if DEVELOPMENT || DEBUG
 uint64_t gHeld, gPeak;
 #endif
+
+IOLock *lock()
+{
+    return switch_lazy_lock(gLock);
+}
 
 // The one place a scratch's memory is charged: to `owner`'s graphics footprint. On a thread of a task without
 // com.apple.private.memory.ownership_transfer XNU lets the memory be charged to that task alone
@@ -30,14 +36,43 @@ IOReturn charge(IOBufferMemoryDescriptor *memory, task_t owner)
     return memory->setOwnership(current_task(), kIOMemoryLedgerTagGraphics, 0);
 }
 
-void destroy(switch_scratch *s)
+bool fillPhysicalPages(switch_scratch *s)
+{
+    for (uint32_t i = 0; i < s->npages; i++) {
+        const uint64_t pa =
+            s->memory->getPhysicalSegment(static_cast<uint64_t>(i) * kPage, nullptr, kIOMemoryMapperNone);
+        if (!pa)
+            return false;
+        s->pas[i] = pa;
+    }
+    return true;
+}
+
+void destroy(switch_scratch *s, bool prepared)
 {
     if (s->releaseDeviceBacking)
         s->releaseDeviceBacking(s->deviceBacking);
-    s->memory->complete();
+    if (prepared)
+        s->memory->complete();
     s->memory->release();
     IODelete(s->pas, uint64_t, s->npages);
     IODelete(s, switch_scratch, 1);
+}
+
+bool revive(switch_scratch *s, bool *intact)
+{
+    IOOptionBits was = 0;
+    if (s->memory->setPurgeable(kIOMemoryPurgeableNonVolatile, &was) != kIOReturnSuccess)
+        return false;
+    if (s->memory->prepare() != kIOReturnSuccess)
+        return false;
+    if (!fillPhysicalPages(s)) {
+        s->memory->complete();
+        return false;
+    }
+    if (intact)
+        *intact = was != kIOMemoryPurgeableEmpty;
+    return true;
 }
 
 switch_scratch *create(uint64_t bytes)
@@ -64,8 +99,10 @@ switch_scratch *create(uint64_t bytes)
         return nullptr;
     }
     s->bytes = bytes;
-    for (uint32_t i = 0; i < s->npages; i++)
-        s->pas[i] = s->memory->getPhysicalSegment(static_cast<uint64_t>(i) * kPage, nullptr, kIOMemoryMapperNone);
+    if (!fillPhysicalPages(s)) {
+        destroy(s, true);
+        return nullptr;
+    }
     return s;
 }
 
@@ -75,7 +112,7 @@ switch_scratch *trim(uint64_t now)
     switch_scratch *drop = nullptr;
     for (switch_scratch **p = &gKept; *p;) {
         switch_scratch *s = *p;
-        if (now - s->idleSince > kSwitchScratchIdleNs || gKeptBytes > kSwitchScratchKeepBytes) {
+        if (now > s->idleSince && now - s->idleSince > kSwitchScratchIdleNs) {
             *p = s->next;
             gKeptBytes -= s->bytes;
             s->next = drop;
@@ -83,6 +120,16 @@ switch_scratch *trim(uint64_t now)
             continue;
         }
         p = &s->next;
+    }
+    while (gKeptBytes > kSwitchScratchKeepBytes && gKept) {
+        switch_scratch **tail = &gKept;
+        while ((*tail)->next)
+            tail = &(*tail)->next;
+        switch_scratch *oldest = *tail;
+        *tail = nullptr;
+        gKeptBytes -= oldest->bytes;
+        oldest->next = drop;
+        drop = oldest;
     }
     return drop;
 }
@@ -93,15 +140,10 @@ switch_scratch *switch_scratch_get(uint64_t bytes, task_t owner)
     bytes = (bytes + kGrain - 1) & ~(kGrain - 1);
     if (!bytes)
         return nullptr;
-    if (!gLock) {
-        IOLock *fresh = IOLockAlloc();
-        IOLock *expected = nullptr;  // NOLINT(misc-const-correctness): __atomic_compare_exchange_n writes it
-        if (!__atomic_compare_exchange_n(&gLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            IOLockFree(fresh);
-        if (!gLock)
-            return nullptr;
-    }
-    IOLockLock(gLock);
+    IOLock *l = lock();
+    if (!l)
+        return nullptr;
+    IOLockLock(l);
     switch_scratch *found = nullptr;
     for (switch_scratch **p = &gKept; *p; p = &(*p)->next) {
         if ((*p)->bytes >= bytes && (*p)->bytes <= 2 * bytes) {
@@ -116,25 +158,33 @@ switch_scratch *switch_scratch_get(uint64_t bytes, task_t owner)
         }
     }
     switch_scratch *drop = trim(switch_now_ns());
-    IOLockUnlock(gLock);
+    IOLockUnlock(l);
     while (drop) {
         switch_scratch *next = drop->next;
-        destroy(drop);
+        destroy(drop, false);
         drop = next;
     }
     if (found) {
         found->next = nullptr;
-        IOOptionBits was = 0;
-        found->memory->setPurgeable(kIOMemoryPurgeableNonVolatile, &was);
-    } else {
+        if (!revive(found, nullptr)) {
+#if DEVELOPMENT || DEBUG
+            IOLockLock(l);
+            gHeld -= found->bytes;
+            IOLockUnlock(l);
+#endif
+            destroy(found, false);
+            found = nullptr;
+        }
+    }
+    if (!found) {
         found = create(bytes);
         if (!found)
             return nullptr;
 #if DEVELOPMENT || DEBUG
-        IOLockLock(gLock);
+        IOLockLock(l);
         gHeld += found->bytes;
         gPeak = gHeld > gPeak ? gHeld : gPeak;
-        IOLockUnlock(gLock);
+        IOLockUnlock(l);
 #endif
     }
     charge(found->memory, owner);
@@ -145,10 +195,11 @@ switch_scratch *switch_scratch_get(uint64_t bytes, task_t owner)
 switch_scratch *switch_scratch_reclaim(switch_scratch *s, uint64_t handout, task_t owner, bool *intact)
 {
     *intact = false;
-    if (!s || !gLock)
+    IOLock *l = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!s || !l)
         return nullptr;
     bool kept = false;
-    IOLockLock(gLock);
+    IOLockLock(l);
     for (switch_scratch **p = &gKept; *p; p = &(*p)->next) {
         if (*p == s && s->handout == handout) {
             *p = s->next;
@@ -161,13 +212,19 @@ switch_scratch *switch_scratch_reclaim(switch_scratch *s, uint64_t handout, task
             break;
         }
     }
-    IOLockUnlock(gLock);
+    IOLockUnlock(l);
     if (!kept)
         return nullptr;
     s->next = nullptr;
-    IOOptionBits was = 0;
-    s->memory->setPurgeable(kIOMemoryPurgeableNonVolatile, &was);
-    *intact = was != kIOMemoryPurgeableEmpty;
+    if (!revive(s, intact)) {
+#if DEVELOPMENT || DEBUG
+        IOLockLock(l);
+        gHeld -= s->bytes;
+        IOLockUnlock(l);
+#endif
+        destroy(s, false);
+        return nullptr;
+    }
     charge(s->memory, owner);
     s->handout = __atomic_add_fetch(&gHandouts, 1, __ATOMIC_RELAXED);
     return s;
@@ -178,9 +235,11 @@ void switch_scratch_put(switch_scratch *s)
     if (!s)
         return;
     charge(s->memory, kernel_task);
+    s->memory->complete();
     IOOptionBits was = 0;
-    s->memory->setPurgeable(kIOMemoryPurgeableVolatile, &was);
-    IOLockLock(gLock);
+    (void)s->memory->setPurgeable(kIOMemoryPurgeableVolatile, &was);
+    IOLock *l = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    IOLockLock(l);
 #if DEVELOPMENT || DEBUG
     gHeld -= s->bytes;
 #endif
@@ -189,10 +248,10 @@ void switch_scratch_put(switch_scratch *s)
     gKept = s;
     gKeptBytes += s->bytes;
     switch_scratch *drop = trim(s->idleSince);
-    IOLockUnlock(gLock);
+    IOLockUnlock(l);
     while (drop) {
         switch_scratch *next = drop->next;
-        destroy(drop);
+        destroy(drop, false);
         drop = next;
     }
 }
@@ -202,22 +261,24 @@ void switch_scratch_discard(switch_scratch *s)
     if (!s)
         return;
 #if DEVELOPMENT || DEBUG
-    IOLockLock(gLock);
+    IOLock *l = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    IOLockLock(l);
     gHeld -= s->bytes;
-    IOLockUnlock(gLock);
+    IOLockUnlock(l);
 #endif
-    destroy(s);
+    destroy(s, true);
 }
 
 void switch_scratch_stats(uint64_t *held, uint64_t *peak)
 {
     *held = *peak = 0;
 #if DEVELOPMENT || DEBUG
-    if (!gLock)
+    IOLock *l = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!l)
         return;
-    IOLockLock(gLock);
+    IOLockLock(l);
     *held = gHeld;
     *peak = gPeak;
-    IOLockUnlock(gLock);
+    IOLockUnlock(l);
 #endif
 }

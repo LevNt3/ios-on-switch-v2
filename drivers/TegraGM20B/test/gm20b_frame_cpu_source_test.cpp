@@ -51,6 +51,44 @@ TEST(GM20BFrameCpuSource, GpuTracepointsAndTheReadsBehindThemAreDebugOnly)
 	EXPECT_GE(calls, 6);
 }
 
+// A --//kernel:recorder kernel without --//bazel:stats_gpu stamps every channel's start and end and logs them into the
+// job ring at the interrupt pass, while nothing else of the statistics runs. High user channels always push start and
+// end stamps via chan_stamps_on(chan), and high_fenced reads them unconditionally so release, default debug, recorder,
+// and stats builds all run the same compositor deadline and hold scheduling.
+TEST(GM20BFrameCpuSource, TheRecorderAloneStampsJobsAndRingsThem)
+{
+	EXPECT_NE(unit("TegraGM20BGpu.h")
+			  .find("#if TGM_STATS || (TGM_DEBUG_PROBES && defined(SWITCH_RECORDER) && "
+				"SWITCH_RECORDER)\n#define TGM_JOB_STAMPS 1"),
+		  std::string::npos);
+	EXPECT_TRUE(Block(unit("gpu_inline.h"), "static inline int chan_stamps_on(")
+			    .has("return stamps_on() || (chan->high && !chan->kernel);"));
+	const std::string exec = unit("gpu_exec.c");
+	EXPECT_NE(exec.find("if (chan_stamps_on(chan)) {\n\t\tconst u64 end_va = chan_stamps_va("),
+		  std::string::npos);
+	EXPECT_NE(exec.find("if (stamps_on())\n\t\tpush_stamp(push, chan_stamps_va(chan, seqno)"),
+		  std::string::npos);
+	EXPECT_NE(exec.find("if (chan_stamps_on(chan)) {\n\t\tpush_stamp(&chan->chan.push,"),
+		  std::string::npos);
+	EXPECT_NE(exec.find("waits = chan->chan.push.cur != acquires_bgn;"), std::string::npos);
+	EXPECT_NE(unit("SwitchGpuChannelCompletion.h")
+			  .find("if (stamps_on())\n\t\tstats_fences(chan);"),
+		  std::string::npos);
+	const std::string fenced = unit("gpu_fenced.h");
+	const size_t ring = fenced.find("#elif TGM_JOB_STAMPS");
+	ASSERT_NE(ring, std::string::npos);
+	EXPECT_NE(fenced.find("switch_gpu_job_ring(chan, s + 1,", ring), std::string::npos);
+	const CodeText high = Block(fenced, "static inline void high_fenced(");
+	EXPECT_FALSE(high.has("stats_on("));
+	EXPECT_TRUE(high.has("end_pt = !chan->kernel && last->end.payload == done ? last->end.ns : "
+			     "now_pt;"));
+	EXPECT_TRUE(high.has("if (!chan->kernel && n && st->start.payload == from + 1)"));
+	// A channel in a reused slot starts its stamp reads at its own first job.
+	EXPECT_NE(
+		unit("gpu_chan.c").find("#if TGM_JOB_STAMPS\n\tchan->stat_done = chan->submitted;"),
+		std::string::npos);
+}
+
 // A pass wakes a thread on the global word only while one sleeps there, and moves a sequence it alone writes.
 TEST(GM20BFrameCpuSource, ThePassWakesTheGlobalWordOnlyForASleeper)
 {
@@ -175,4 +213,23 @@ TEST(GM20BFrameCpuSource, ThePassTakesNoRmwOfItsOwn)
 		      "void gpuInterrupt(OSObject *, IOInterruptEventSource *source, int)");
 	EXPECT_FALSE(pass.has("__atomic_fetch_add"));
 	EXPECT_FALSE(pass.has("__atomic_exchange_n"));
+}
+
+// GPU kicks, quiet wakes, rail wakes, and fence waits signal SwitchIdle so the frame core stays in WFI while a
+// nonstall fence IRQ is imminent.
+TEST(GM20BFrameCpuSource, GpuKicksRailWakeAndFenceWaitsSignalSwitchIdle)
+{
+	EXPECT_TRUE(Block(unit("gpu_exec.c"), "static u32 chan_fence_job(")
+			    .before("switch_idle_note_gpu_kick();", "chan_doorbell(chan);"));
+	EXPECT_TRUE(
+		Block(unit("gpu_quiet.c"), "void tgm_chan_wake_push(")
+			.before("switch_idle_note_gpu_kick();", "gm20b_push_kick(&chan->chan);"));
+	EXPECT_TRUE(Block(unit("gpu_power.c"), "void tgm_rail_up_locked(const void *site)")
+			    .before("switch_idle_note_gpu_kick();", "gate_open();"));
+	EXPECT_TRUE(Block(unit("gpu_power.c"), "void tgm_wake(void)")
+			    .before("switch_idle_note_gpu_kick();", "wake_fence();"));
+	const CodeText idle =
+		Block(unit("shim/xnu_glue.cpp"), "extern \"C\" int nvxnu_wword_idle(");
+	EXPECT_TRUE(idle.before("switch_idle_note_gpu_wait(true);", "idleOn("));
+	EXPECT_TRUE(idle.before("idleOn(", "switch_idle_note_gpu_wait(false);"));
 }

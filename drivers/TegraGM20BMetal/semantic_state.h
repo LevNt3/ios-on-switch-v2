@@ -15,6 +15,22 @@ namespace gm20b {
 
 constexpr uint32_t kNoSnapshot = std::numeric_limits<uint32_t>::max();
 
+struct RasterState;
+struct KernelState;
+
+template <typename T> struct StateSnapshotDedup {
+    uint32_t find(const T &) const
+    {
+        return kNoSnapshot;
+    }
+
+    void remember(const T &, uint32_t)
+    {}
+
+    void clear()
+    {}
+};
+
 template <typename T> class StateSnapshots {
     T current_{};
     uint64_t generation_ = 0;
@@ -24,6 +40,7 @@ template <typename T> class StateSnapshots {
     GrowList<uint32_t> changed_;  // each value's slots that may differ from the value before it
     uint32_t pending_ = ~0u;      // the slots edited since the last capture
     bool dirty_ = false;
+    StateSnapshotDedup<T> dedup_;
 
 public:
     const T &current() const
@@ -86,9 +103,15 @@ public:
     uint32_t capture()
     {
         if (captured_ != generation_) {
-            index_ = static_cast<uint32_t>(values_.size());
-            values_.push_back(current_);
-            changed_.push_back(pending_);
+            const uint32_t hit = dedup_.find(current_);
+            if (__builtin_expect(hit != kNoSnapshot, 1)) {
+                index_ = hit;
+            } else {
+                index_ = static_cast<uint32_t>(values_.size());
+                values_.push_back(current_);
+                changed_.push_back(pending_);
+                dedup_.remember(current_, index_);
+            }
             pending_ = 0;
             captured_ = generation_;
         }
@@ -106,16 +129,22 @@ public:
     {
         if (!dirty_)
             return;
-        current_ = {};
+        resetValue(current_);
         ++generation_;
         pending_ = ~0u;
         dirty_ = false;
+    }
+
+    static void resetValue(T &value)
+    {
+        value = {};
     }
 
     void clear()
     {
         values_.clear();
         changed_.clear();
+        dedup_.clear();
         pending_ = ~0u;
         if (generation_ || dirty_)
             current_ = {};
@@ -151,20 +180,32 @@ struct BufferBinding {
         Offset,
         ClockAnchors  // offset: the kernel's clock anchor table's GPU address (OpKernelClockAnchors)
     };
-    void *object = nullptr;
     uint64_t offset = 0;
-    uint32_t chunk = 0;
+
+    union {
+        void *object = nullptr;
+
+        struct {
+            uint32_t chunk;
+            uint32_t
+                shadow;  // setBytes: its bytes' cached copy in the recording, + 1 (SwitchMetalCommandBuffer::_shadow); 0: none
+        };
+    };
+
     uint32_t length = 0;
     uint32_t stride =
         kStaticStride;  // the stride forms' attributeStride (setVertexBuffer:offset:attributeStride:atIndex:)
     Source source = Source::Unset;
-    uint32_t shadow =
-        0;  // setBytes: its bytes' cached copy in the recording, + 1 (SwitchMetalCommandBuffer::_shadow); 0: none
 
     bool operator==(const BufferBinding &b) const
     {
-        return object == b.object && offset == b.offset && chunk == b.chunk && length == b.length &&
-               stride == b.stride && source == b.source && shadow == b.shadow;
+        if (offset != b.offset || source != b.source || length != b.length || stride != b.stride)
+            return false;
+        if (source == Source::Bytes)
+            return chunk == b.chunk && shadow == b.shadow;
+        if (source == Source::Buffer)
+            return object == b.object;
+        return true;
     }
 
     bool operator!=(const BufferBinding &b) const
@@ -172,6 +213,8 @@ struct BufferBinding {
         return !(*this == b);
     }
 };
+
+static_assert(sizeof(BufferBinding) == 32, "BufferBinding packs four per 128-byte chunk");
 
 using BufferBindings = std::array<BufferBinding, 31>;
 using BufferSnapshots = SlotSnapshots<BufferBinding, 31>;
@@ -217,6 +260,62 @@ struct RasterState {
     std::array<uint32_t, 17> amplification{1};
 };
 
+template <> struct StateSnapshotDedup<RasterState> {
+    struct Entry {
+        void *pipeline = nullptr;
+        void *nativePipeline = nullptr;
+        void *nativeVariant = nullptr;
+        uint32_t index = kNoSnapshot;
+    };
+
+    static constexpr uint32_t kCap = 12;
+    Entry entries[kCap]{};
+    uint32_t count = 0;
+    uint32_t next = 0;
+    uint32_t emptyIndex = kNoSnapshot;
+
+    uint32_t find(const RasterState &s) const
+    {
+        if (__builtin_expect(s.set == RasterState::Pipeline, 1)) {
+            for (uint32_t i = 0; i < count; ++i)
+                if (entries[i].pipeline == s.pipeline && entries[i].nativePipeline == s.nativePipeline &&
+                    entries[i].nativeVariant == s.nativeVariant)
+                    return entries[i].index;
+            return kNoSnapshot;
+        }
+        return s.set == 0 ? emptyIndex : kNoSnapshot;
+    }
+
+    void remember(const RasterState &s, uint32_t index)
+    {
+        if (s.set == RasterState::Pipeline) {
+            const uint32_t slot = count < kCap ? count++ : (next++ % kCap);
+            entries[slot] = {s.pipeline, s.nativePipeline, s.nativeVariant, index};
+        } else if (s.set == 0) {
+            emptyIndex = index;
+        }
+    }
+
+    void clear()
+    {
+        count = 0;
+        next = 0;
+        emptyIndex = kNoSnapshot;
+    }
+};
+
+template <> inline void StateSnapshots<RasterState>::resetValue(RasterState &value)
+{
+    if (__builtin_expect(value.set == RasterState::Pipeline, 1)) {
+        value.set = 0;
+        value.pipeline = nullptr;
+        value.nativePipeline = nullptr;
+        value.nativeVariant = nullptr;
+        return;
+    }
+    value = {};
+}
+
 static_assert(
     [] {
         constexpr uint32_t fields[] = {
@@ -242,6 +341,53 @@ struct KernelState {
     uint32_t memorySet = 0;
 };
 
+template <> struct StateSnapshotDedup<KernelState> {
+    struct Entry {
+        void *pipeline = nullptr;
+        bool pipelineSet = false;
+        uint32_t index = kNoSnapshot;
+    };
+
+    static constexpr uint32_t kCap = 8;
+    Entry entries[kCap]{};
+    uint32_t count = 0;
+    uint32_t next = 0;
+
+    uint32_t find(const KernelState &s) const
+    {
+        if (__builtin_expect(s.memorySet == 0, 1)) {
+            for (uint32_t i = 0; i < count; ++i)
+                if (entries[i].pipeline == s.pipeline && entries[i].pipelineSet == s.pipelineSet)
+                    return entries[i].index;
+        }
+        return kNoSnapshot;
+    }
+
+    void remember(const KernelState &s, uint32_t index)
+    {
+        if (s.memorySet == 0) {
+            const uint32_t slot = count < kCap ? count++ : (next++ % kCap);
+            entries[slot] = {s.pipeline, s.pipelineSet, index};
+        }
+    }
+
+    void clear()
+    {
+        count = 0;
+        next = 0;
+    }
+};
+
+template <> inline void StateSnapshots<KernelState>::resetValue(KernelState &value)
+{
+    if (__builtin_expect(value.memorySet == 0, 1)) {
+        value.pipeline = nullptr;
+        value.pipelineSet = false;
+        return;
+    }
+    value = {};
+}
+
 struct RenderStateRef {
     uint64_t epoch = 0;
     uint64_t resourceRevision = 0;
@@ -250,6 +396,8 @@ struct RenderStateRef {
     uint32_t samplers[2]{};
     uint32_t raster = 0;
     uint32_t uses = 0;
+    std::array<uint16_t, 4> scissor{};
+    uint8_t scissorMode = 0;
     bool usesFinal = false;
 };
 
@@ -269,6 +417,7 @@ struct ResourceUse {
 
     void *object = nullptr;
     uint8_t access = 0;
+    uint32_t slot = 0;
 };
 
 struct StateCursor {

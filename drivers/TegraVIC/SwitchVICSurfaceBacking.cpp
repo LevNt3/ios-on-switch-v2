@@ -46,14 +46,26 @@ bool initialize()
     return true;
 }
 
-void evict(CachedSurface &item)
+struct EvictedSurface {
+    switch_gpu_backing *backing;
+    OSObject *surface;
+};
+
+void detachEntry(CachedSurface &item, EvictedSurface *out, uint32_t &count)
 {
     if (!item.surface)
         return;
     gBytes -= (item.length + 4095) & ~4095ULL;
-    switch_gpu_backing_release(item.backing);
-    item.surface->release();
+    out[count++] = {item.backing, item.surface};
     item = {};
+}
+
+void releaseEvicted(const EvictedSurface *evicted, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        switch_gpu_backing_release(evicted[i].backing);
+        evicted[i].surface->release();
+    }
 }
 
 CachedSurface *oldest()
@@ -148,6 +160,8 @@ switch_gpu_backing *switch_vic_surface_backing(const TegraVICSurface *surface)
     }
     if (length > kSurfaceCacheBytes)
         return adopt(surface, backing);
+    EvictedSurface evicted[kSurfaceCacheCount + 1];
+    uint32_t evictedCount = 0;
     IOLockLock(gLock);
     noteLock();
     auto *existing = cached(surface, length);
@@ -160,16 +174,17 @@ switch_gpu_backing *switch_vic_surface_backing(const TegraVICSurface *surface)
             }
             if (!victim)
                 break;
-            evict(*victim);
+            detachEntry(*victim, evicted, evictedCount);
         }
         auto *slot = oldest();
-        evict(*slot);
+        detachEntry(*slot, evicted, evictedCount);
         switch_gpu_backing_retain(backing);
         surface->surface->retain();
         *slot = {surface->surface, surface->memory, backing, surface->baseOffset, length, ++gClock};
         gBytes += (length + 4095) & ~4095ULL;
     }
     IOLockUnlock(gLock);
+    releaseEvicted(evicted, evictedCount);
     if (existing) {
         switch_gpu_backing_release(backing);
         backing = existing;

@@ -3,6 +3,7 @@
 #include <IOKit/IOLocks.h>
 #include <kern/thread.h>
 #include "SwitchVICEvents.h"
+#include "SwitchVICSlotPool.h"
 
 struct SwitchVICEvents {
     uint32_t refs, state, tokenCount;
@@ -29,6 +30,7 @@ constexpr uint32_t kNotifying = 1u << 4;
 constexpr uint32_t kDetachWaiting = 1u << 5;
 
 IOLock *gDetachLock;
+SwitchVICSlotPool<SwitchVICEvents, 64> gEventsPool;
 
 // Shared sleep lock used only when detach() races with an in-progress ready() callback.
 IOLock *detachLock()
@@ -37,6 +39,8 @@ IOLock *detachLock()
     if (lock)
         return lock;
     IOLock *fresh = IOLockAlloc();
+    if (!fresh)
+        return nullptr;
     IOLock *expected = nullptr;
     if (!__atomic_compare_exchange_n(&gDetachLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         IOLockFree(fresh);
@@ -58,7 +62,7 @@ void drop(SwitchVICEvents *work)
         switch_gpu_event_waits_release(&work->batch);
     else
         switch_gpu_event_waits_abort(&work->batch);
-    IODelete(work, SwitchVICEvents, 1);
+    gEventsPool.release(work);
 }
 
 void transitionAndNotify(SwitchVICEvents *work, uint32_t clearBit)
@@ -79,10 +83,11 @@ void transitionAndNotify(SwitchVICEvents *work, uint32_t clearBit)
     work->ready(work->context, status);
     const uint32_t prev = __atomic_fetch_and(&work->state, ~kNotifying, __ATOMIC_ACQ_REL);
     if (prev & kDetachWaiting) {
-        IOLock *lock = detachLock();
-        IOLockLock(lock);
-        IOLockWakeup(lock, &work->state, false);
-        IOLockUnlock(lock);
+        if (IOLock *lock = detachLock()) {
+            IOLockLock(lock);
+            IOLockWakeup(lock, &work->state, false);
+            IOLockUnlock(lock);
+        }
     }
 }
 
@@ -104,7 +109,9 @@ int switch_vic_events_create(void *task, const TegraVICRequest &request, void (*
         return 0;
     if (!ready)
         return -22;
-    auto *work = IONewZero(SwitchVICEvents, 1);
+    if (!detachLock())
+        return -12;
+    auto *work = gEventsPool.acquire();
     if (!work)
         return -12;
     work->refs = 1;
@@ -167,11 +174,18 @@ static void detach(SwitchVICEvents *work)
             next |= kDetachWaiting;
         if (__atomic_compare_exchange_n(&work->state, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             if (cur & kNotifying) {
-                IOLock *lock = detachLock();
-                IOLockLock(lock);
-                while (__atomic_load_n(&work->state, __ATOMIC_ACQUIRE) & kNotifying)
-                    IOLockSleep(lock, &work->state, THREAD_UNINT);
-                IOLockUnlock(lock);
+                if (IOLock *lock = detachLock()) {
+                    IOLockLock(lock);
+                    while (__atomic_load_n(&work->state, __ATOMIC_ACQUIRE) & kNotifying)
+                        IOLockSleep(lock, &work->state, THREAD_UNINT);
+                    IOLockUnlock(lock);
+                } else {
+                    while (__atomic_load_n(&work->state, __ATOMIC_ACQUIRE) & kNotifying) {
+#if defined(__aarch64__)
+                        __asm__ volatile("yield" ::: "memory");
+#endif
+                    }
+                }
             }
             break;
         }
@@ -284,7 +298,7 @@ int switch_vic_events_stage(SwitchVICEvents *source, SwitchVICEvents **out)
     *out = nullptr;
     if (!source)
         return 0;
-    auto *work = IONewZero(SwitchVICEvents, 1);
+    auto *work = gEventsPool.acquire();
     if (!work)
         return -12;
     work->refs = 1;

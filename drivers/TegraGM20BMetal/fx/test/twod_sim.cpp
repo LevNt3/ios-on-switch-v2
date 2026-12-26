@@ -106,13 +106,9 @@ void Sim::method(uint32_t subc, uint32_t mthd, uint32_t data)
         waits2d++;
         for (Range &r : pending_)
             r.waited = true;
-    } else if (mthd == 0x0240) {  // TWOD_INVALIDATE_TEXTURE_DATA_CACHE: drops what a wait made visible
+    } else if (mthd == 0x0240) {  // TWOD_INVALIDATE_TEXTURE_DATA_CACHE: 2D pipeline orders prior 2D writes
         texInvalidates2d++;
-        pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
-                                      [](const Range &r) {
-                                          return r.waited;
-                                      }),
-                       pending_.end());
+        pending_.clear();
     } else if (mthd == 0x08dc) {  // the launch
         if (!launch())
             failed_ = true;

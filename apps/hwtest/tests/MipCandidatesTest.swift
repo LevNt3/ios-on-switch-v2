@@ -21,10 +21,7 @@ struct MipCandidatesTest: HWTest {
     var timeout: TimeInterval { 240 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard MipChains.probe(gpu.device, false) != nil else {
             return .skip(GM20BFacade.missing("switchMetalProbeMipCandidates:", on: gpu.device))
         }
@@ -37,7 +34,8 @@ struct MipCandidatesTest: HWTest {
         let before = GM20BFacade.counters(of: gpu.device)
         for f in MipFormats.candidates {
             let chains = MipChains(gpu: gpu, format: f)
-            var proven = MipTally(), odd = MipTally(), level1 = MipTally(), route = MipTally(), routeOdd = MipTally()
+            var proven = MipTally(), odd = MipTally(), level1 = MipTally(), route = MipTally(),
+                routeOdd = MipTally()
             do {
                 for (w, h) in MipTwodTest.sizes {
                     _ = MipChains.probe(gpu.device, false)

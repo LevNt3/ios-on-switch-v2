@@ -9,7 +9,7 @@ namespace {
 switch_gpu_backing_semantics adapter;
 std::vector<switch_gpu_event_waits *> retired;
 
-void recordRetired(switch_gpu_event_waits *batch)
+void recordRetired(uint32_t, switch_gpu_event_waits *batch)
 {
     retired.push_back(batch);
 }
@@ -47,11 +47,11 @@ TEST_F(Events, AProducersFailureEndsTheDecodesWaitAcrossHardwareCompletedConsume
     ASSERT_EQ(switch_gpu_event_waits_prepare_tokens(&first, 1, &c), 0);
     ASSERT_EQ(switch_gpu_event_waits_bind(c, &dependent), 0);
     SwitchNVDECSemantic *node = nullptr;
-    ASSERT_EQ(switch_nvdec_semantics_bind(a, &first, &node), 0);
+    ASSERT_EQ(switch_nvdec_semantics_bind(a, &first, 0, &node), 0);
     commit(a);
-    ASSERT_EQ(switch_nvdec_semantics_bind(b, &independent, &node), 0);
+    ASSERT_EQ(switch_nvdec_semantics_bind(b, &independent, 1, &node), 0);
     commit(b);
-    ASSERT_EQ(switch_nvdec_semantics_bind(c, &dependent, &node), 0);
+    ASSERT_EQ(switch_nvdec_semantics_bind(c, &dependent, 2, &node), 0);
     commit(c);
     Results::physical(ra, 1);
     Results::physical(rb, 1);
@@ -103,7 +103,7 @@ TEST_F(Events, ACancelledDecodesSemanticOutcomeIsItsRecordedFailure)
     tokens[key(decode)] = {};
     auto *own = batch(nullptr, decode);
     SwitchNVDECSemantic *node = nullptr;
-    ASSERT_EQ(switch_nvdec_semantics_bind(own, &decode, &node), 0);
+    ASSERT_EQ(switch_nvdec_semantics_bind(own, &decode, 0, &node), 0);
     commit(own);
     switch_nvdec_semantics_physical(0);
     pump();

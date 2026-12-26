@@ -59,11 +59,7 @@ struct FrameWeightsTest: HWTest {
             let covering: [SIMD4<Float>] = [SIMD4(-1, -1, 0.5, 1), SIMD4(3, -1, 0.5, 1), SIMD4(-1, 3, 0.5, 1)]
             let point = [SIMD4<Float>](repeating: SIMD4(0, 0, 0.5, 1), count: 3)
             return try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 var colour = SIMD4<Float>(0.25, 0.5, 0.75, 1)
                 encoder.setFragmentBytes(&colour, length: 16, index: 0)
                 for _ in 0 ..< 4 {

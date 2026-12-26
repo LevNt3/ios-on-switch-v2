@@ -77,3 +77,39 @@ fn a_blended_32_bit_float_channel_is_the_devices() {
         "no committed profile blends on the device"
     );
 }
+
+#[test]
+fn unorm_min_blend_rounds_while_max_stays_device() {
+    use crate::metal::{BlendOperation, ColorWriteMask};
+    let mut glow = ColorAttachmentDescriptor::new(PixelFormat::BGRA8UnormSRGB);
+    glow.write_mask = ColorWriteMask::ALPHA;
+    glow.blending_enabled = true;
+    glow.alpha_blend_operation = BlendOperation::Min;
+    assert_eq!(
+        attachment_write(&glow, false),
+        Some([None, None, None, Some(ChannelWrite::Unorm { bits: 8 })])
+    );
+    assert_eq!(
+        rule_word(&attachment_write(&glow, false).unwrap()),
+        Some(UNORM8_CODE << (RULE_BITS * 3))
+    );
+
+    let mut max_probe = ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm);
+    max_probe.blending_enabled = true;
+    max_probe.rgb_blend_operation = BlendOperation::Max;
+    max_probe.alpha_blend_operation = BlendOperation::Max;
+    assert_eq!(
+        attachment_write(&max_probe, false),
+        Some([Some(ChannelWrite::Device); 4])
+    );
+
+    let mut alpha_only_over = ColorAttachmentDescriptor::new(PixelFormat::BGRA8Unorm);
+    alpha_only_over.write_mask = ColorWriteMask::ALPHA;
+    alpha_only_over.blending_enabled = true;
+    alpha_only_over.source_alpha_blend_factor = BlendFactor::SourceAlpha;
+    alpha_only_over.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
+    assert_eq!(
+        read_rules(attachment_write(&alpha_only_over, false).unwrap()),
+        [Some(ChannelWrite::Device), None, None, None]
+    );
+}

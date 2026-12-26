@@ -107,19 +107,32 @@ static void scrub_deadline(void *arg)
 {
 	/* the last time a recovery or progress restarted the wait (one work item: no race) */
 	static u64 recovered;
-	u32 tail = __atomic_load_n(&tgm_scrub.tail, __ATOMIC_ACQUIRE);
-	u32 head = __atomic_load_n(&tgm_scrub.head, __ATOMIC_ACQUIRE);
-	u32 slot = tail % SCRUB_JOBS;
+	u32 tail = 0;
+	u32 head = 0;
+	u32 slot = 0;
 	enum tgm_hang verdict = TGM_HANG_STUCK;
 	u64 age = 0;
 	char state[TGM_HANG_LINE];
 
 	(void)arg;
-	if (tail == head)
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off() ||
+	    !gate_try())
 		return;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off()) {
+		gate_leave();
+		return;
+	}
+	tail = __atomic_load_n(&tgm_scrub.tail, __ATOMIC_ACQUIRE);
+	head = __atomic_load_n(&tgm_scrub.head, __ATOMIC_ACQUIRE);
+	slot = tail % SCRUB_JOBS;
+	if (tail == head) {
+		gate_leave();
+		return;
+	}
 	age = nvxnu_nanotime() - max(tgm_scrub.job[slot].queued, recovered);
 	if (age < SCRUB_NS) {
 		nvxnu_work_schedule_after(tgm_scrub.deadline, SCRUB_NS - age);
+		gate_leave();
 		return;
 	}
 	age = nvxnu_nanotime() - tgm_scrub.job[slot].queued;
@@ -135,12 +148,21 @@ static void scrub_deadline(void *arg)
 	if (verdict != TGM_HANG_STUCK) {
 		recovered = nvxnu_nanotime();
 		nvxnu_work_schedule_after(tgm_scrub.deadline, SCRUB_NS);
+		gate_leave();
 		return;
 	}
 	tgm_chan_describe(tgm_scrub.chan, state, sizeof(state));
 	nvxnu_panic("tegra-gm20b: pool scrub of %llu KiB at %#llx not done %llu ms after it was "
 		    "queued: scrub %s",
 		    tgm_scrub.job[slot].bytes >> 10, tgm_scrub.job[slot].pa, age / 1000000, state);
+}
+
+void tgm_scrub_suspend(void)
+{
+	if (tgm_scrub.work)
+		nvxnu_work_cancel_wait(tgm_scrub.work);
+	if (tgm_scrub.deadline)
+		nvxnu_work_cancel_wait(tgm_scrub.deadline);
 }
 
 /* After M3: the scrubber's address space (the whole pool mapped once), fence page and channel; then the boot scrub. One

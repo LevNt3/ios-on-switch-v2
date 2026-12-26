@@ -1,0 +1,30 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_shims", "host_test")
+
+lint_files()
+
+host_shims(
+    name = "kernel",
+    headers = [
+        "IOKit/IOEventSource.h",
+        "IOKit/IOLocks.h",
+        "kern/clock.h",
+        "kern/sched_prim.h",
+    ],
+    stubs = "switch_lock_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+host_test(
+    name = "switch_lock_test",
+    srcs = [
+        "switch_lock_test.cpp",
+        "//kits/SwitchLock:SwitchBusQueue.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchLock:SwitchLazySimpleLock.h",
+        "//kits/SwitchLock:SwitchRetainedService.h",
+        "//kits/SwitchLock:SwitchWorkSignal.cpp",
+        "//kits/SwitchLock:SwitchWorkSignal.h",
+    ],
+    deps = [":kernel"],
+)

@@ -116,3 +116,58 @@ TEST(SmmuSpace, RespectsReserveBytesWithoutStarvingUnreservedAllocations)
     ASSERT_TRUE(s.space.release(a, 3 * kGranule));
     EXPECT_EQ(s.space.bytesFree(), 8 * kGranule);
 }
+
+TEST(SmmuSpace, AlignsSectionEligibleRequestsToFourMiBWithoutWastingLowerFreeGranules)
+{
+    constexpr uint64_t kSection = TegraSMMUSpace::kSection;
+    Space s(24ULL << 20);
+    const uint64_t small0 = s.space.alloc(kGranule);
+    ASSERT_EQ(small0, kBase);
+
+    const uint64_t sec0 = s.space.alloc(kSection, 0, kSection);
+    ASSERT_EQ(sec0, kBase + kSection);
+    EXPECT_EQ(sec0 % kSection, 0u);
+
+    // Lower unaligned free granules below sec0 stay reusable for normal 64 KiB allocations.
+    const uint64_t small1 = s.space.alloc(kGranule);
+    EXPECT_EQ(small1, kBase + kGranule);
+
+    const uint64_t sec12M = s.space.alloc(3 * kSection, 0, kSection);
+    ASSERT_EQ(sec12M, kBase + 2 * kSection);
+    EXPECT_EQ(sec12M % kSection, 0u);
+
+    EXPECT_EQ(s.space.alloc(kSection, 0, 0), 0u);
+    EXPECT_EQ(s.space.alloc(kSection, 0, kGranule / 2), 0u);
+    EXPECT_EQ(s.space.alloc(kSection, 0, 3 * kGranule), 0u);
+
+    ASSERT_TRUE(s.space.release(sec12M, 3 * kSection));
+    ASSERT_TRUE(s.space.release(sec0, kSection));
+    ASSERT_TRUE(s.space.release(small1, kGranule));
+    ASSERT_TRUE(s.space.release(small0, kGranule));
+    EXPECT_EQ(s.space.bytesFree(), 24ULL << 20);
+}
+
+TEST(SmmuSpace, AlignsFourMiBRequestsInsideUnalignedWindowBaseAndFallsBackWhenFragmented)
+{
+    constexpr uint64_t kSection = TegraSMMUSpace::kSection;
+    std::vector<uint32_t> bitmap(TegraSMMUSpace::bitmapWords(12ULL << 20), 0xffffffffu);
+    TegraSMMUSpace space;
+    ASSERT_TRUE(space.init(kBase + kGranule, 12ULL << 20, bitmap.data(), static_cast<uint32_t>(bitmap.size())));
+    const uint64_t aligned = space.alloc(kSection, 0, kSection);
+    EXPECT_EQ(aligned, kBase + kSection);
+    ASSERT_TRUE(space.release(aligned, kSection));
+
+    // Fragment an 8 MiB window so 4 MiB is contiguous across the boundary, but neither 4 MiB-aligned slot is free.
+    Space frag(2 * kSection);
+    const uint64_t pinLow = frag.space.alloc(kGranule);
+    ASSERT_EQ(pinLow, kBase);
+    const uint64_t middle = frag.space.alloc(2 * kSection - 2 * kGranule);
+    ASSERT_EQ(middle, kBase + kGranule);
+    const uint64_t pinHigh = frag.space.alloc(kGranule);
+    ASSERT_EQ(pinHigh, kBase + 2 * kSection - kGranule);
+    ASSERT_TRUE(frag.space.release(middle, 2 * kSection - 2 * kGranule));
+
+    EXPECT_EQ(frag.space.alloc(kSection, 0, kSection), 0u);
+    const uint64_t fallback = frag.space.alloc(kSection);
+    EXPECT_EQ(fallback, kBase + kGranule);
+}

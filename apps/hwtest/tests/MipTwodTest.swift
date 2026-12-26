@@ -31,10 +31,7 @@ struct MipTwodTest: HWTest {
     static let sizes = [(512, 512), (776, 24), (255, 129)]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         var detail = Metrics()
         var wrong: [String] = []
         var paths: Set<String> = [], paths3d: Set<String> = []

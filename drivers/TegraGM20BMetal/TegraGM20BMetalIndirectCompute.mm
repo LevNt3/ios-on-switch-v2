@@ -181,9 +181,9 @@
     const uint32_t bytes = uint32_t((length + 15) & ~NSUInteger(15));
     [self edit:^(SwitchMetalICBDispatch &c) {
         gm20b::ComputeSpecialization s;
-        s.memory = c.memory;
+        s.memory.assign(c.memory.begin(), c.memory.end());
         s.bindMemory(uint32_t(index), bytes);
-        c.memory = s.memory;
+        c.memory.assign(s.memory.begin(), s.memory.end());
     }];
 }
 

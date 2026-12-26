@@ -155,6 +155,7 @@
 #include <switch/identity.h>
 #include <switch/fsctl_diag.h>
 #include <switch/protection.h>
+#include <switch/fsync_policy.h>
 
 #if CONFIG_FSE
 #define GET_PATH(x) \
@@ -9108,7 +9109,7 @@ fsync_common(proc_t p, struct fsync_args *uap, int flags)
 
 	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
 
-	error = VNOP_FSYNC(vp, flags, ctx);
+	error = switch_vfs_fsync_coalesced(vp, flags, ctx);
 
 #if NAMEDRSRCFORK
 	/* Sync resource fork shadow file if necessary. */
@@ -13819,6 +13820,9 @@ unlock:
 		case FSIOC_DIRLSEEK:
 			error = EINVAL;
 			goto outdrop;
+		}
+		if (switch_protection_fsctl(vp, cmd, data, &error)) {
+			break;
 		}
 		/* Invoke the filesystem-specific code */
 		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);

@@ -47,8 +47,8 @@ TEST(PassHazard, PlainColorTargetReadAndWriteAreHeldAcrossFormatsLayoutsAndSizes
     constexpr uint32_t kFormats[] = {10, 70, 71, 80, 81, 90, 115};
     for (uint32_t fmt : kFormats) {
         for (HazardLayout layout : {HazardLayout::BlockLinear, HazardLayout::Pitch, HazardLayout::Compressed}) {
-            for (const auto [w, h] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
-                     {64, 64}, {180, 180}, {320, 180}, {1280, 720}}) {
+            for (const auto [w, h] :
+                 std::initializer_list<std::pair<uint32_t, uint32_t>>{{64, 64}, {180, 180}, {320, 180}, {1280, 720}}) {
                 const HazardImage t = image(0x10000, fmt, w, h, layout);
                 PassUses readSame = pass(w, h);
                 readSame.write(image(0x800000, fmt, w, h, layout));
@@ -97,7 +97,7 @@ TEST(PassHazard, CrossStageAndNonPlainDependenciesKeepTheDrain)
     EXPECT_FALSE(gm20b::pixelBarrierHolds(unknown, pass(64, 64)));
 }
 
-TEST(PassHazard, ATargetAnEarlierPassSampledKeepsTheDrain)
+TEST(PassHazard, PlainFragmentSampledTargetUsesPixelBarrierOnWarWhileVertexAndExplicitDrain)
 {
     const HazardImage t = image(0x10000, gm20b::kHazardBgra8, 64, 64), u = image(0x20000, gm20b::kHazardBgra8, 64, 64);
     PassUses a = pass(64, 64);
@@ -107,7 +107,38 @@ TEST(PassHazard, ATargetAnEarlierPassSampledKeepsTheDrain)
     gm20b::advanceChain(chain, a, true);
     PassUses b = pass(64, 64);
     b.write(t);
-    EXPECT_FALSE(gm20b::pixelBarrierHolds(chain, b));
+    EXPECT_EQ(gm20b::drainCause(chain, b), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(chain, b));
+    EXPECT_FALSE(gm20b::passesIndependent(chain, b));
+
+    PassUses vsRead = pass(64, 64);
+    vsRead.vertexSamples = true;
+    vsRead.write(u);
+    vsRead.sample(t, false);
+    PassChain vsChain;
+    gm20b::advanceChain(vsChain, vsRead, true);
+    EXPECT_EQ(gm20b::drainCause(vsChain, b), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(vsChain, b));
+
+    PassUses explicitRead = pass(64, 64);
+    explicitRead.write(u);
+    explicitRead.sample(t, true);
+    PassChain explicitChain;
+    gm20b::advanceChain(explicitChain, explicitRead, true);
+    EXPECT_EQ(gm20b::drainCause(explicitChain, b), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(explicitChain, b));
+
+    HazardImage nonPlain = t;
+    nonPlain.plain = false;
+    PassUses npRead = pass(64, 64);
+    npRead.write(u);
+    npRead.sample(nonPlain, false);
+    PassChain npChain;
+    gm20b::advanceChain(npChain, npRead, true);
+    PassUses npWrite = pass(64, 64);
+    npWrite.write(nonPlain);
+    EXPECT_EQ(gm20b::drainCause(npChain, npWrite), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(npChain, npWrite));
 }
 
 TEST(PassHazard, TheChainHoldsEveryPassSinceTheDrain)
@@ -303,6 +334,265 @@ TEST(PassHazard, VolatilePitchTextureIsExcludedFromPlainAndPixelBarrier)
     volLevel.sample(volImg, false);
     EXPECT_FALSE(gm20b::pixelBarrierHolds(after(volImg), volLevel));
     EXPECT_EQ(gm20b::drainCause(after(volImg), volLevel), gm20b::DrainCause::Read);
+}
+
+TEST(PassHazard, DisjointDepthImagesStayIndependentWhileOverlappingDepthDrains)
+{
+    const HazardImage colorA = image(0x10000, gm20b::kHazardBgra8, 320, 180),
+                      colorB = image(0x900000, gm20b::kHazardBgra8, 320, 180),
+                      depthA = image(0x2000000, gm20b::kHazardBgra8, 320, 180),
+                      depthB = image(0x3000000, gm20b::kHazardBgra8, 320, 180);
+    PassUses first = pass(320, 180);
+    first.write(colorA);
+    first.depthStencil = true;
+    first.depth = depthA;
+    PassChain chain;
+    gm20b::advanceChain(chain, first, true);
+
+    PassUses disjoint = pass(320, 180);
+    disjoint.write(colorB);
+    disjoint.depthStencil = true;
+    disjoint.depth = depthB;
+    EXPECT_EQ(gm20b::drainCause(chain, disjoint), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::passesIndependent(chain, disjoint));
+
+    PassUses sameDepth = pass(320, 180);
+    sameDepth.write(colorB);
+    sameDepth.depthStencil = true;
+    sameDepth.depth = depthA;
+    EXPECT_EQ(gm20b::drainCause(chain, sameDepth), gm20b::DrainCause::Depth);
+    EXPECT_FALSE(gm20b::passesIndependent(chain, sameDepth));
+}
+
+TEST(PassHazard, BlockLinearMipChainUsesPixelBarrierAcrossDisjointLevelsAndDrainsOnWar)
+{
+    struct MockLevel {
+        uint64_t offset = 0;
+    };
+
+    struct MockTexture {
+        struct Import {
+            uint64_t base = 0, bytes = 0;
+        };
+
+        struct Chain {
+            struct {
+                uint64_t bytes = 0;
+                uint32_t levels = 4, layers = 1;
+                MockLevel level[4] = {{0x00000}, {0x80000}, {0xc0000}, {0xe0000}};
+            } layout;
+        };
+
+        struct {
+            uint64_t bytes = 0;
+        } span;
+
+        struct {
+            bool gpuVolatile = false;
+        } storage;
+
+        uint64_t va = 0, layerBytes = 0;
+        uint32_t format = 0, width = 0, height = 0, pitch = 0, depth = 1, layers = 1;
+        uint8_t samples = 1;
+        bool comptags = false, blockLinear = false, memoryless = false, zeta = false, planar = false;
+        const Import *import = nullptr;
+        const Chain *chain = nullptr;
+    };
+
+    MockTexture::Chain chainLayout;
+    chainLayout.layout.bytes = 0x100000;
+
+    MockTexture mip;
+    mip.va = 0x10000;
+    mip.format = gm20b::kHazardRgba16f;
+    mip.width = 320;
+    mip.height = 180;
+    mip.pitch = 320 * 8;
+    mip.blockLinear = true;
+    mip.chain = &chainLayout;
+
+    const HazardImage wholeMip = gm20b::hazardImage(mip);
+    EXPECT_TRUE(wholeMip.plain);
+    EXPECT_EQ(wholeMip.bytes, 0x100000u);
+
+    MockTexture pitchMip = mip;
+    pitchMip.blockLinear = false;
+    EXPECT_FALSE(gm20b::hazardImage(pitchMip).plain);
+
+    MockTexture volMip = mip;
+    volMip.storage.gpuVolatile = true;
+    EXPECT_FALSE(gm20b::hazardImage(volMip).plain);
+
+    MockTexture msaaMip = mip;
+    msaaMip.samples = 4;
+    EXPECT_FALSE(gm20b::hazardImage(msaaMip).plain);
+
+    MockTexture layeredMip = mip;
+    layeredMip.layers = 2;
+    EXPECT_FALSE(gm20b::hazardImage(layeredMip).plain);
+
+    MockTexture zetaMip = mip;
+    zetaMip.zeta = true;
+    EXPECT_FALSE(gm20b::hazardImage(zetaMip).plain);
+
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 0, 1), 0x80000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 1, 1), 0x40000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 2, 1), 0x20000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 3, 1), 0x20000u);
+    EXPECT_EQ(gm20b::mipLevelRangeBytes(chainLayout.layout, 1, 2), 0x60000u);
+
+    auto levelImg = [&](uint32_t level) {
+        HazardImage img = wholeMip;
+        img.va = mip.va + chainLayout.layout.level[level].offset;
+        img.bytes = gm20b::mipLevelRangeBytes(chainLayout.layout, level, 1);
+        return img;
+    };
+
+    PassChain pc;
+    PassUses p0 = pass(320, 180);
+    p0.write(levelImg(0));
+    gm20b::advanceChain(pc, p0, true);
+
+    for (uint32_t l = 1; l < 4; ++l) {
+        PassUses pl = pass(320 >> l, 180 >> l);
+        pl.write(levelImg(l));
+        pl.sample(levelImg(l - 1), false);
+        EXPECT_EQ(gm20b::drainCause(pc, pl), gm20b::DrainCause::None) << "level " << l;
+        EXPECT_TRUE(gm20b::pixelBarrierHolds(pc, pl)) << "level " << l;
+        gm20b::advanceChain(pc, pl, false);
+    }
+
+    PassUses composite = pass(1280, 720);
+    composite.write(image(0x900000, gm20b::kHazardBgra8, 1280, 720));
+    composite.sample(wholeMip, false);
+    EXPECT_EQ(gm20b::drainCause(pc, composite), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(pc, composite));
+    gm20b::advanceChain(pc, composite, false);
+
+    PassUses overwriteL0 = pass(320, 180);
+    overwriteL0.write(levelImg(0));
+    EXPECT_EQ(gm20b::drainCause(pc, overwriteL0), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(pc, overwriteL0));
+    EXPECT_FALSE(gm20b::passesIndependent(pc, overwriteL0));
+
+    PassUses vsComposite = pass(1280, 720);
+    vsComposite.vertexSamples = true;
+    vsComposite.write(image(0x900000, gm20b::kHazardBgra8, 1280, 720));
+    vsComposite.sample(wholeMip, false);
+    PassChain vsPc;
+    gm20b::advanceChain(vsPc, vsComposite, true);
+    EXPECT_EQ(gm20b::drainCause(vsPc, overwriteL0), gm20b::DrainCause::WriteSampled);
+    EXPECT_FALSE(gm20b::pixelBarrierHolds(vsPc, overwriteL0));
+}
+
+TEST(PassHazard, VariableBlurMipPyramidPingPongAndWideCompositeStayOnPixelBarrier)
+{
+    const HazardImage wholeMip = image(0x100000, gm20b::kHazardRgba16f, 320, 180);
+    PassChain pyramid;
+    for (uint32_t l = 0; l < 5; ++l) {
+        HazardImage level = wholeMip;
+        level.va = wholeMip.va + uint64_t(l) * 0x10000;
+        level.bytes = 0x10000;
+        PassUses p = pass(std::max(320u >> l, 1u), std::max(180u >> l, 1u));
+        p.write(level);
+        if (l > 0)
+            p.sample(wholeMip, false);
+        if (l > 0) {
+            EXPECT_EQ(gm20b::drainCause(pyramid, p), gm20b::DrainCause::None) << "level " << l;
+            EXPECT_TRUE(gm20b::pixelBarrierHolds(pyramid, p)) << "level " << l;
+        }
+        gm20b::advanceChain(pyramid, p, l == 0);
+    }
+
+    const HazardImage ping = image(0x1000000, gm20b::kHazardRgba16f, 320, 180),
+                      pong = image(0x2000000, gm20b::kHazardRgba16f, 320, 180);
+    PassChain blur;
+    for (uint32_t step = 0; step < 8; ++step) {
+        PassUses p = pass(320, 180);
+        p.write((step & 1) ? pong : ping);
+        if (step > 0) {
+            p.sample((step & 1) ? ping : pong, false);
+            EXPECT_EQ(gm20b::drainCause(blur, p), gm20b::DrainCause::None) << "ping-pong " << step;
+            EXPECT_TRUE(gm20b::pixelBarrierHolds(blur, p)) << "ping-pong " << step;
+            EXPECT_FALSE(gm20b::passesIndependent(blur, p)) << "ping-pong " << step;
+        }
+        gm20b::advanceChain(blur, p, step == 0);
+    }
+
+    PassUses wide = pass(1280, 720);
+    wide.write(image(0x8000000, gm20b::kHazardBgra8, 1280, 720));
+    for (uint32_t i = 0; i < 32; ++i)
+        wide.sample(image(0x4000000 + uint64_t(i) * 0x10000, gm20b::kHazardBgra8, 64, 64), false);
+    EXPECT_TRUE(wide.known);
+    EXPECT_EQ(wide.sampledCount, 32u);
+    EXPECT_EQ(gm20b::drainCause(blur, wide), gm20b::DrainCause::None);
+    EXPECT_TRUE(gm20b::pixelBarrierHolds(blur, wide));
+}
+
+TEST(PassHazard, SinglePassBarrierResultMatchesIndependentAndDrain)
+{
+    const auto expected = [](const PassChain &chain, const PassUses &next) {
+        if (gm20b::passesIndependent(chain, next))
+            return gm20b::PassBarrier::Independent;
+        return gm20b::pixelBarrierHolds(chain, next) ? gm20b::PassBarrier::PixelOrdered : gm20b::PassBarrier::Drain;
+    };
+
+    const HazardImage a = image(0x10000, gm20b::kHazardBgra8, 320, 180),
+                      b = image(0x200000, gm20b::kHazardBgra8, 320, 180),
+                      c = image(0x400000, gm20b::kHazardBgra8, 320, 180),
+                      scratch = image(0x800000, gm20b::kHazardBgra8, 320, 180),
+                      depth = image(0x1000000, gm20b::kHazardBgra8, 320, 180);
+    HazardImage nonPlain = a;
+    nonPlain.plain = false;
+
+    PassUses p0 = pass(320, 180);
+    p0.write(a);
+    p0.scratchWrite(scratch);
+    p0.depthStencil = true;
+    p0.depth = depth;
+    PassChain chain;
+    gm20b::advanceChain(chain, p0, true);
+
+    PassUses indep = pass(320, 180);
+    indep.write(b);
+    indep.sample(c, false);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, indep), gm20b::PassBarrier::Independent);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, indep), expected(chain, indep));
+
+    PassUses sharedScratch = pass(320, 180);
+    sharedScratch.write(b);
+    sharedScratch.scratchWrite(scratch);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sharedScratch), gm20b::PassBarrier::PixelOrdered);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sharedScratch), expected(chain, sharedScratch));
+
+    PassUses rawRead = pass(320, 180);
+    rawRead.write(b);
+    rawRead.sample(a, false);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, rawRead), gm20b::PassBarrier::PixelOrdered);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, rawRead), expected(chain, rawRead));
+
+    PassUses vertexRead = rawRead;
+    vertexRead.vertexSamples = true;
+    EXPECT_EQ(gm20b::passBarrierResult(chain, vertexRead), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, vertexRead), expected(chain, vertexRead));
+
+    PassUses nonPlainWrite = pass(320, 180);
+    nonPlainWrite.write(nonPlain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, nonPlainWrite), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, nonPlainWrite), expected(chain, nonPlainWrite));
+
+    PassUses sameDepth = pass(320, 180);
+    sameDepth.write(b);
+    sameDepth.depthStencil = true;
+    sameDepth.depth = depth;
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sameDepth), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, sameDepth), expected(chain, sameDepth));
+
+    PassUses scratchOverReal = pass(320, 180);
+    scratchOverReal.write(b);
+    scratchOverReal.scratchWrite(a);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, scratchOverReal), gm20b::PassBarrier::Drain);
+    EXPECT_EQ(gm20b::passBarrierResult(chain, scratchOverReal), expected(chain, scratchOverReal));
 }
 
 }  // namespace

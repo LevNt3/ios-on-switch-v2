@@ -48,44 +48,123 @@ py_library(
 )
 
 py_library(
-    name = "lib",
+    name = "primitives",
+    srcs = [
+        "blend_models.py",
+        "formula.py",
+        "gr_errors.py",
+        "known.py",
+        "resolve_verdict.py",
+        "texels.py",
+        "transport.py",
+    ],
+    data = ["gr_class_errors.txt"],
+    deps = [":protocol"],
+)
+
+py_library(
+    name = "core_loop",
+    srcs = [
+        "golden.py",
+        "loop.py",
+    ],
+    deps = [
+        ":primitives",
+        ":protocol",
+    ],
+)
+
+py_library(
+    name = "sampling_lib",
+    srcs = ["sampling.py"],
+    deps = [
+        ":protocol",
+        "//tools/benchloop/sm53:encode",
+        "//tools/benchloop/sm53:program",
+        "//tools/benchloop/sm53:sph",
+    ],
+)
+
+py_library(
+    name = "twod_lib",
+    srcs = ["twod.py"],
+    deps = [
+        ":columns",
+        ":primitives",
+        ":protocol",
+        ":sampling_lib",
+    ],
+)
+
+py_library(
+    name = "blend_lib",
     srcs = [
         "blend.py",
-        "blend_models.py",
-        "capture.py",
+        "floatadd.py",
+        "rop.py",
+    ],
+    deps = [
+        ":columns",
+        ":primitives",
+        ":protocol",
+    ],
+)
+
+py_library(
+    name = "sweeps_lib",
+    srcs = [
         "cbufsize.py",
-        "doctor.py",
+        "interlock_section.py",
+        "qmdchain.py",
+        "resolve_ties.py",
+        "sweeps.py",
+        "units.py",
+    ],
+    deps = [
+        ":blend_lib",
+        ":columns",
+        ":primitives",
+        ":protocol",
+        ":twod_lib",
+        "//tools/benchloop/sm53:encode",
+        "//tools/benchloop/sm53:interlock",
+        "//tools/benchloop/sm53:latency",
+        "//tools/benchloop/sm53:program",
+        "//tools/benchloop/sm53:sph",
+    ],
+)
+
+py_library(
+    name = "sim_lib",
+    srcs = [
         "fakeblend.py",
         "fakedevice.py",
         "fakegpu.py",
-        "families.py",
-        "floatadd.py",
-        "formula.py",
-        "generators.py",
-        "golden.py",
-        "gr_errors.py",
-        "interlock_section.py",
-        "known.py",
-        "loop.py",
-        "nakbatches.py",
-        "qmdchain.py",
-        "report.py",
-        "resolve_ties.py",
-        "resolve_verdict.py",
-        "rop.py",
-        "sampling.py",
         "session.py",
-        "store2fma.py",
-        "sweeps.py",
-        "texels.py",
-        "transport.py",
-        "twod.py",
-        "units.py",
     ],
-    data = ["gr_class_errors.txt"],
     deps = [
-        ":columns",
+        ":blend_lib",
+        ":core_loop",
+        ":primitives",
         ":protocol",
+        ":twod_lib",
+        "//tools/benchloop/sm53:program",
+        "//tools/benchloop/sm53:sph",
+    ],
+)
+
+py_library(
+    name = "batch_gen_lib",
+    srcs = [
+        "doctor.py",
+        "generators.py",
+    ],
+    deps = [
+        ":core_loop",
+        ":primitives",
+        ":protocol",
+        ":sim_lib",
+        ":sweeps_lib",
         "//tools/benchloop/sm53:encode",
         "//tools/benchloop/sm53:families",
         "//tools/benchloop/sm53:fit",
@@ -94,7 +173,48 @@ py_library(
         "//tools/benchloop/sm53:program",
         "//tools/benchloop/sm53:sph",
         "//tools/benchloop/sm53:timing_sim",
-        "//tools/gpu/maxwell:interp",
+    ],
+)
+
+py_library(
+    name = "analysis_lib",
+    srcs = [
+        "capture.py",
+        "families.py",
+        "nakbatches.py",
+        "report.py",
+        "store2fma.py",
+    ],
+    deps = [
+        ":blend_lib",
+        ":primitives",
+        ":protocol",
+        ":sweeps_lib",
+        "//tools/benchloop/sm53:encode",
+        "//tools/benchloop/sm53:families",
+        "//tools/benchloop/sm53:fit",
+        "//tools/benchloop/sm53:interlock",
+        "//tools/benchloop/sm53:latency",
+        "//tools/benchloop/sm53:program",
+        "//tools/benchloop/sm53:sph",
+        "//tools/benchloop/sm53:timing_sim",
+    ],
+)
+
+py_library(
+    name = "lib",
+    deps = [
+        ":analysis_lib",
+        ":batch_gen_lib",
+        ":blend_lib",
+        ":columns",
+        ":core_loop",
+        ":primitives",
+        ":protocol",
+        ":sampling_lib",
+        ":sim_lib",
+        ":sweeps_lib",
+        ":twod_lib",
     ],
 )
 
@@ -110,20 +230,23 @@ py_binary(
 py_binary(
     name = "capture",
     srcs = ["capture.py"],
-    deps = [":lib"],
+    deps = [
+        ":analysis_lib",
+        ":protocol",
+    ],
 )
 
 # bazel run //tools/benchloop:nakbatches -- "$PWD/tools/benchloop/batches" rewrites the NAK question batches
 py_binary(
     name = "nakbatches",
     srcs = ["nakbatches.py"],
-    deps = [":lib"],
+    deps = [":analysis_lib"],
 )
 
 py_binary(
     name = "emit_batches",
     srcs = ["emit_batches.py"],
-    deps = [":lib"],
+    deps = [":batch_gen_lib"],
 )
 
 # Every generated command's batches, for the app's decoder to hold to (apps/hwtest:core_test)
@@ -140,64 +263,129 @@ py_test(
     name = "resolve_ties_test",
     size = "medium",
     srcs = ["resolve_ties_test.py"],
-    deps = [":lib"],
+    deps = [":sweeps_lib"],
 )
 
-# The app's side of the format: its decoder's limits (Swift), its GPU side's method ranges (C++), its known program
-APP_SOURCES = [
-    "//apps/hwtest:bench/bench_known.h",
-    "//apps/hwtest:bench/bench_records.cpp",
-    "//apps/hwtest:test_sources",
-]
+_TEST_SPECS = {
+    "agreement_test": (
+        [":protocol"],
+        [
+            "//apps/hwtest:bench/bench_records.cpp",
+            "//apps/hwtest:core/BenchProtocol.swift",
+        ],
+    ),
+    "blend_models_test": ([":primitives"], []),
+    "blend_test": (
+        [
+            ":analysis_lib",
+            ":blend_lib",
+            ":sim_lib",
+        ],
+        ["testdata/multiply_example.json"],
+    ),
+    "capture_test": (
+        [":analysis_lib"],
+        [
+            "testdata/split_capture.log",
+            "testdata/split_capture_batch.json",
+        ],
+    ),
+    "cbufsize_test": ([":sweeps_lib"], []),
+    "families_test": (
+        [
+            ":analysis_lib",
+            ":batch_gen_lib",
+        ],
+        glob(["batches/*.json"]),
+    ),
+    "floatadd_test": ([":blend_lib"], []),
+    "golden_test": ([":core_loop"], ["testdata/golden_batch.json"]),
+    "gr_errors_test": ([":batch_gen_lib"], []),
+    "ibprogram_test": ([":protocol"], []),
+    "interlock_section_test": (
+        [
+            ":analysis_lib",
+            ":batch_gen_lib",
+        ],
+        [],
+    ),
+    "known_test": ([":primitives"], ["//apps/hwtest:bench/bench_known.h"]),
+    "loop_test": (
+        [
+            ":analysis_lib",
+            ":batch_gen_lib",
+        ],
+        [],
+    ),
+    "pack_test": ([":protocol"], []),
+    "protocol_test": ([":twod_lib"], []),
+    "qmdchain_test": ([":sweeps_lib"], []),
+    "rop_test": (
+        [
+            ":analysis_lib",
+            ":sim_lib",
+        ],
+        [],
+    ),
+    "sampling_test": ([":sampling_lib"], []),
+    "store2fma_test": (
+        [
+            ":analysis_lib",
+            ":blend_lib",
+        ],
+        [],
+    ),
+    "sweeps_test": (
+        [
+            ":analysis_lib",
+            ":sim_lib",
+        ],
+        [],
+    ),
+    "ticket_test": (
+        [
+            ":protocol",
+            "//tools/benchloop/sm53:encode",
+            "//tools/benchloop/sm53:sph",
+        ],
+        [],
+    ),
+    "transport_test": ([":core_loop"], []),
+    "twod_test": (
+        [
+            ":analysis_lib",
+            ":sim_lib",
+        ],
+        [],
+    ),
+    "units_test": (
+        [
+            ":analysis_lib",
+            ":sim_lib",
+        ],
+        [],
+    ),
+}
 
 [
     py_test(
         name = name,
         size = "medium" if name in ("families_test", "store2fma_test") else "small",
         srcs = [name + ".py"],
-        data = APP_SOURCES + glob([
-            "testdata/*",
-            "batches/*.json",
-        ]),
-        deps = [
-            ":lib",
+        data = data,
+        deps = deps + [
             "//tools/gpu/maxwell:interp",
             "//tools/gpu/maxwell:isa",
         ],
     )
-    for name in [
-        "agreement_test",
-        "blend_models_test",
-        "blend_test",
-        "capture_test",
-        "cbufsize_test",
-        "families_test",
-        "floatadd_test",
-        "golden_test",
-        "gr_errors_test",
-        "ibprogram_test",
-        "interlock_section_test",
-        "known_test",
-        "loop_test",
-        "pack_test",
-        "protocol_test",
-        "qmdchain_test",
-        "rop_test",
-        "sampling_test",
-        "store2fma_test",
-        "sweeps_test",
-        "ticket_test",
-        "transport_test",
-        "twod_test",
-        "units_test",
-    ]
+    for name, (deps, data) in _TEST_SPECS.items()
 ]
 
 # bazel run //tools/benchloop:rung3 -- <dir>: fetch rung 3's iterated blend programs as bench tables (rung3.py)
 py_library(
     name = "rung3_lib",
     srcs = ["rung3.py"],
-    deps = ["//drivers/TegraGM20BMetal:pack"],
+    deps = ["//drivers/TegraGM20BMetal:pack_iterated"],
 )
 
 py_binary(
@@ -214,7 +402,7 @@ py_test(
     data = ["//kits/SwitchGM20BEmit:mme/switch_gm20b_macros.c"],
     deps = [
         ":protocol",
-        "//drivers/TegraGM20BMetal:pack",
+        "//drivers/TegraGM20BMetal:pack_iterated",
     ],
 )
 
@@ -223,7 +411,7 @@ py_test(
     size = "small",
     srcs = ["rung3_test.py"],
     deps = [
-        ":lib",
+        ":blend_lib",
         ":rung3_lib",
     ],
 )

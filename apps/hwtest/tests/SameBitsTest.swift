@@ -30,9 +30,7 @@ struct SameBitsTest: HWTest {
         ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         return await Self.outcome(gpu)
     }
 
@@ -80,11 +78,6 @@ struct SameBitsTest: HWTest {
         } catch {
             checks.append(("same_bits_rgba8_depth_load: \(GPU.describe(error))", false))
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(gpu, before: before, metrics: metrics, checks: checks)
     }
 }

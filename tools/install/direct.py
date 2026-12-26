@@ -223,6 +223,7 @@ class Direct:
                 data = (out / relative).read_bytes()
                 if not ((root / relative).is_file() and (root / relative).read_bytes() == data):
                     replace(root / relative, data)
+            cards.mark_never_indexed(root)
             host.run('sync')
         self.log(f'FAT: {len(boot)} boot files into {cards.BOOT_ENTRY}/, {", ".join(shared)}')
 

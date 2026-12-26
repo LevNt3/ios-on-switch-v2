@@ -1,0 +1,31 @@
+# Kernel lazy-initialized IOLock/IOSimpleLock helpers, retained singleton service holders, and lock-free IOWorkLoop
+# coalescing signals (SwitchWorkSignal).
+#
+#   bazel test //kits/SwitchLock/test:all
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:kernel.bzl", "kernel_driver", "kernel_headers")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+)
+
+kernel_headers()
+
+kernel_driver(
+    name = "SwitchLock",
+    srcs = ["SwitchWorkSignal.cpp"],
+    hdr_deps = [],
+)

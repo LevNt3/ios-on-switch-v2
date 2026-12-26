@@ -22,6 +22,7 @@ struct Host1xFlipState {
 static Host1xFlipState host1xFlip;
 static inline uint32_t host1xFlipsLatched = 0;
 static inline struct sysctl_oid host1xFlipOid = {}, host1xFlipsOid = {};
+static inline bool host1xFlipRegistered = false;
 static constexpr uint32_t kHost1xFlipChannel = TEGRA_HOST1X_CHANNEL_DISPLAY;
 
 static bool host1xFlipBusy()
@@ -48,15 +49,9 @@ static int host1xFlipSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
-static int host1xFlipsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-    const int value = static_cast<int>(__atomic_load_n(&host1xFlipsLatched, __ATOMIC_RELAXED));
-    return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
 static void host1xFlipRegister()
 {
-    if (host1xFlipOid.oid_name)
+    if (host1xFlipRegistered)
         return;
     switch_sysctl_oid(&host1xFlipOid, &sysctl__debug_children, "switch_display_host1x_flip",
                       static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED),
@@ -65,19 +60,16 @@ static void host1xFlipRegister()
                       "flip's producer fails); read: the run");
     sysctl_register_oid(&host1xFlipOid);
     switch_sysctl_oid(&host1xFlipsOid, &sysctl__kern_children, "switch_flips_host1x",
-                      static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), host1xFlipsSysctl, "I",
+                      static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), switch_sysctl_u32, "I",
                       "window A flips since boot that host1x wrote and window A latched as written");
+    host1xFlipsOid.oid_arg1 = &host1xFlipsLatched;
     sysctl_register_oid(&host1xFlipsOid);
+    host1xFlipRegistered = true;
 }
 
-template <typename Body> void host1xFlipOnLoop(Body body)
+template <typename Body> void host1xFlipOnLoop(Body &&body)
 {
-    getWorkLoop()->runAction(
-        [](OSObject *, void *b, void *, void *, void *) -> IOReturn {
-            (*static_cast<Body *>(b))();
-            return kIOReturnSuccess;
-        },
-        this, &body);
+    switch_run_on_workloop(getWorkLoop(), this, body);
 }
 
 void host1xFlipLine(char *line, size_t size)
@@ -430,6 +422,16 @@ void host1xFlipAbort(const char *reason)
     Host1xFlipIo io{this};
     host1xFlip.run.abort(io, reason);
 }
+
+void host1xFlipCleanup()
+{
+    host1xFlipAbort("the display stopped");
+    if (host1xFlipRegistered) {
+        sysctl_unregister_oid(&host1xFlipOid);
+        sysctl_unregister_oid(&host1xFlipsOid);
+        host1xFlipRegistered = false;
+    }
+}
 #else
 static bool host1xFlipBusy()
 {
@@ -443,5 +445,8 @@ void host1xFlipFrameEnd()
 {}
 
 void host1xFlipAbort(const char *)
+{}
+
+void host1xFlipCleanup()
 {}
 #endif

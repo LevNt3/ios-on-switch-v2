@@ -915,6 +915,107 @@ fn coherent_resources_are_the_shared_ones_and_never_under_the_vulkan_model() {
 }
 
 #[test]
+fn coherent_written_resources_skips_read_only_buffers_and_images() {
+    let texture = |index| ResourceSlot {
+        stage: Stage::Fragment,
+        kind: ResourceKind::Texture,
+        index,
+    };
+    let image = |t: &mut T, usage, format| {
+        let u = t.u32();
+        t.ty(Type::Image(ImageType {
+            sampled_type: u,
+            dim: Dim::D2,
+            depth: false,
+            arrayed: false,
+            multisampled: false,
+            usage,
+            format,
+        }))
+    };
+    let mut t = T::new();
+    t.b.coherent_written_resources();
+    let u32_ = t.u32();
+    let uvec4 = t.b.ty(Type::Vector { elem: u32_, len: 4 }).expect("uvec4");
+    let uvec2 = t.b.ty(Type::Vector { elem: u32_, len: 2 }).expect("uvec2");
+    let storage = image(&mut t, ImageUsage::Storage, crate::spv::ImageFormat::R32ui);
+    let block = t.laid(LayoutRule::Std430, true, &[u32_]);
+
+    let ro_ssbo =
+        t.b.resource(slot(0), StorageClass::StorageBuffer, block)
+            .expect("ro_ssbo");
+    let rw_ssbo =
+        t.b.resource(slot(1), StorageClass::StorageBuffer, block)
+            .expect("rw_ssbo");
+    let ro_img =
+        t.b.resource(texture(0), StorageClass::UniformConstant, storage)
+            .expect("ro_img");
+    let rw_img =
+        t.b.resource(texture(1), StorageClass::UniformConstant, storage)
+            .expect("rw_img");
+    let color_att = t
+        .b
+        .resource(
+            ResourceSlot {
+                stage: Stage::Fragment,
+                kind: ResourceKind::TileAttachment(0),
+                index: 0,
+            },
+            StorageClass::UniformConstant,
+            storage,
+        )
+        .expect("color_att");
+
+    let void = t.void();
+    let zero_c = t.b.constant(Constant::Scalar {
+        ty: u32_,
+        bits: ConstBits(0),
+    })
+    .expect("zero");
+    let coord_c = t.b.constant(Constant::Composite {
+        ty: uvec2,
+        parts: [zero_c, zero_c].into(),
+    })
+    .expect("coord");
+    let texel_c = t.b.constant(Constant::Composite {
+        ty: uvec4,
+        parts: [zero_c, zero_c, zero_c, zero_c].into(),
+    })
+    .expect("texel");
+
+    let mut fb = t.b.function(void).expect("fn");
+    let zero = fb.module().const_value(zero_c).expect("z");
+    let coord = fb.module().const_value(coord_c).expect("coord");
+    let texel = fb.module().const_value(texel_c).expect("texel");
+    let ro_ptr = fb.module().global_value(ro_ssbo).expect("ro_ptr");
+    let ro_field = fb.access_chain(ro_ptr, &[zero]).expect("ro_field");
+    let loaded = fb.load(ro_field, MemAccess::default()).expect("load");
+    let rw_ptr = fb.module().global_value(rw_ssbo).expect("rw_ptr");
+    let rw_field = fb.access_chain(rw_ptr, &[zero]).expect("rw_field");
+    fb.store(rw_field, loaded, MemAccess::default()).expect("store");
+    let rw_img_ptr = fb.module().global_value(rw_img).expect("rw_img_ptr");
+    let rw_img_val = fb.load(rw_img_ptr, MemAccess::default()).expect("rw_img");
+    fb.write(
+        rw_img_val,
+        coord,
+        texel,
+        &crate::spirv::ir::ImageOperands::default(),
+        crate::spirv::ir::TexelMemory::default(),
+    )
+    .expect("write");
+    fb.ret(None).expect("ret");
+    let id = fb.finish().expect("finish");
+    t.b.entry(ExecModel::Fragment, id, vec![]).expect("entry");
+    let m = t.b.finalize().expect("finalize");
+
+    assert!(!m.coherent.contains(&ro_ssbo));
+    assert!(!m.coherent.contains(&ro_img));
+    assert!(m.coherent.contains(&rw_ssbo));
+    assert!(m.coherent.contains(&rw_img));
+    assert!(m.coherent.contains(&color_att));
+}
+
+#[test]
 fn push_members_are_placed_in_order_and_sealed() {
     let mut t = T::new();
     let u = t.u32();

@@ -51,18 +51,40 @@ TEST(SwitchGpuSmmu, SmallAndAlreadyAlignedContiguousRangesBypassSmmu)
 	const auto aligned128 = contiguous(0x100000000ULL, 32);
 	EXPECT_FALSE(switch_gpu_smmu_should_map(aligned128.data(), uint32_t(aligned128.size())));
 
+	const uint32_t maxPages = uint32_t(SWITCH_GPU_SMMU_MAX_WINDOW_BYTES >> 12);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(0), 0u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(1), 16u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(15), 16u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(16), 16u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(17), 32u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(90), 96u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(135), 144u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(900), 912u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(maxPages), maxPages);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(maxPages + 1u), 0u);
+	EXPECT_EQ(switch_gpu_smmu_padded_pages(UINT32_MAX), 0u);
+	EXPECT_FALSE(switch_gpu_smmu_should_map(aligned64.data(), maxPages + 1u));
+}
+
+TEST(SwitchGpuSmmu, Non64KMultipleRangesAtLeast64KUseSmmuForTailPadding)
+{
+	// Even physically contiguous aligned non-64 KiB multiples must go through the SMMU so the
+	// padded 64 KiB tail maps onto the shared sink page rather than neighbor DRAM.
 	const auto alignedWithTail = contiguous(0x80000000ULL, 35);
-	EXPECT_FALSE(switch_gpu_smmu_should_map(alignedWithTail.data(),
-						uint32_t(alignedWithTail.size())));
+	EXPECT_TRUE(switch_gpu_smmu_should_map(alignedWithTail.data(),
+					       uint32_t(alignedWithTail.size())));
+
+	const auto alignedPanel = contiguous(0x80000000ULL, 900);
+	EXPECT_TRUE(switch_gpu_smmu_should_map(alignedPanel.data(), uint32_t(alignedPanel.size())));
 
 	auto scatteredTail = contiguous(0x80000000ULL, 17);
 	scatteredTail[3] += 0x4000;
-	EXPECT_FALSE(
+	EXPECT_TRUE(
 		switch_gpu_smmu_should_map(scatteredTail.data(), uint32_t(scatteredTail.size())));
 
 	auto scatteredPanel = contiguous(0x80001000ULL, 900);
 	scatteredPanel[10] += 0x8000;
-	EXPECT_FALSE(
+	EXPECT_TRUE(
 		switch_gpu_smmu_should_map(scatteredPanel.data(), uint32_t(scatteredPanel.size())));
 }
 

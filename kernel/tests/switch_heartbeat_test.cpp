@@ -147,6 +147,9 @@ TEST(SwitchHeartbeatSource, ThePowerTrailHoldsItFromThePowerStepToTheWake)
     EXPECT_LT(arm, release);
     const std::string heartbeat = switch_ios::test::SourceText("../switch/diag/heartbeat.c");
     EXPECT_THAT(heartbeat, HasSubstr("kdp_register_callout(switch_heartbeat_debugger, NULL);"));
+    EXPECT_THAT(heartbeat, HasSubstr("static SIMPLE_LOCK_DECLARE(switch_heartbeat_lock, 0);"));
+    EXPECT_THAT(heartbeat, HasSubstr("switch_heartbeat_lock_enter();"));
+    EXPECT_THAT(heartbeat, HasSubstr("simple_lock_try(&switch_heartbeat_lock, LCK_GRP_NULL)"));
 }
 
 TEST(SwitchHeartbeatSource, ItsPanicsAreWatchdogPanicsThatNameTheirClass)

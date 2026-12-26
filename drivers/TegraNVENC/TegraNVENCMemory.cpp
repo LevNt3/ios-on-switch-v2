@@ -11,6 +11,8 @@
 #include "../TegraGM20B/SwitchGpuBacking.h"
 #include "../TegraGM20B/SwitchGpuBackingMaps.h"
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
+#include "../../kits/SwitchDMA/SwitchSlab4M.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineBufferPool.h"
 
 namespace {
 constexpr uint64_t kWindowBase = 1ULL << 30, kWindowBytes = 1ULL << 30;
@@ -24,12 +26,7 @@ const TegraSMMUSwgroup kGroups[] = {
 };
 
 TegraSMMUEngine gSpace;
-uint64_t gWired;  // atomic: bytes of every live buffer
-
-struct Allocation {
-    switch_dma_pages pages;
-    uint64_t iova, bytes;
-};
+SwitchEngineBufferPool<TegraSMMUEngine, switch_dma_pages> gPool{&gSpace, kWiredLimit, 0};
 
 struct NVENCSpace {
     static uint64_t map(const uint64_t *pages, uint32_t count, bool writable)
@@ -53,13 +50,11 @@ void forgetNative(uint64_t allocation)
     gNative.forget(allocation);
 }
 
-void releaseAllocation(void *context)
+bool allocPages(switch_dma_pages *out, size_t bytes)
 {
-    auto *allocation = static_cast<Allocation *>(context);
-    gSpace.unmap(allocation->iova, allocation->pages.count);
-    switch_dma_pages_free(&allocation->pages);
-    __atomic_sub_fetch(&gWired, allocation->bytes, __ATOMIC_RELAXED);
-    IODelete(allocation, Allocation, 1);
+    return bytes >= kSwitchSlab4MBytes
+               ? switch_slab4m_alloc_pages(out, bytes, kSwitchSlab4M34Bit, kIOMemoryKernelUserShared, true)
+               : switch_dma_pages_alloc(out, bytes, kIOMemoryKernelUserShared);
 }
 }  // namespace
 
@@ -107,52 +102,13 @@ extern "C" void tegra_nvenc_memory_release(void)
 
 extern "C" int tegra_nvenc_buffer_alloc(uint64_t size, TegraNVENCBlock *block)
 {
-    *block = {};
-    const uint64_t bytes = TegraSMMUSpace::round(size);
-    if (!size || !gSpace.lock)
-        return -12;
-    if (__atomic_add_fetch(&gWired, bytes, __ATOMIC_RELAXED) > kWiredLimit) {
-        __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        return -12;
-    }
-    if (!switch_dma_pages_alloc(&block->pages, (size_t)bytes, kIOMemoryKernelUserShared)) {
-        __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        return -12;
-    }
-    block->iova = gSpace.map(block->pages.pages, block->pages.count, true);
-    if (!block->iova) {
-        switch_dma_pages_free(&block->pages);
-        __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        return -12;
-    }
-    block->size = bytes;
-    block->va = block->pages.va;
-    auto *allocation = IONew(Allocation, 1);
-    if (allocation) {
-        *allocation = {block->pages, block->iova, bytes};
-        block->backing =
-            switch_gpu_backing_register(block->pages.pages, block->pages.count, 0, allocation, releaseAllocation);
-    }
-    if (!block->backing) {
-        if (allocation) {
-            releaseAllocation(allocation);
-        } else {
-            gSpace.unmap(block->iova, block->pages.count);
-            switch_dma_pages_free(&block->pages);
-            __atomic_sub_fetch(&gWired, bytes, __ATOMIC_RELAXED);
-        }
-        *block = {};
-        return -12;
-    }
-    return 0;
+    return gPool.alloc(size, block, &TegraSMMUSpace::round, allocPages, &switch_dma_pages_free,
+                       &switch_gpu_backing_register);
 }
 
 extern "C" void tegra_nvenc_buffer_free(TegraNVENCBlock *block)
 {
-    if (!block->iova)
-        return;
-    switch_gpu_backing_release(block->backing);
-    *block = {};
+    gPool.free(block, &switch_gpu_backing_release);
 }
 
 extern "C" void *tegra_nvenc_native_map(switch_gpu_backing *backing, uint64_t *iova, uint64_t *bytes)
@@ -172,7 +128,5 @@ extern "C" void tegra_nvenc_native_unmap(void *handle)
 
 extern "C" void tegra_nvenc_memory_usage(uint64_t *limit, uint64_t *free)
 {
-    const uint64_t wired = __atomic_load_n(&gWired, __ATOMIC_RELAXED);
-    *limit = kWiredLimit;
-    *free = wired < kWiredLimit ? kWiredLimit - wired : 0;
+    gPool.usage(limit, free);
 }

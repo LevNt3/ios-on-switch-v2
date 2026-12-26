@@ -223,4 +223,7 @@ pub struct KernelFacts {
     /// threadgroup memory, no barrier, no fence or atomic of threadgroup or simdgroup scope, no
     /// simdgroup or quad function, and no builtin of the partition.
     pub partition_oblivious: bool,
+    /// The kernel can run non-uniform `dispatchThreads:` edges in whole nominal threadgroups with
+    /// out-of-grid threads masked (`LoweringInputs::mask_grid`).
+    pub edge_maskable: bool,
 }

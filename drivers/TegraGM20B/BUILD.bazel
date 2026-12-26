@@ -27,6 +27,11 @@ filegroup(
 )
 
 filegroup(
+    name = "driver_headers",
+    srcs = glob(["*.h"]),
+)
+
+filegroup(
     name = "all_files",
     srcs = glob(
         ["**"],
@@ -57,6 +62,7 @@ kernel_driver(
 kernel_driver(
     name = "TegraGM20B_emit",
     srcs = [
+        "SwitchGpuVmCompressEmit.c",
         "TegraGM20BCopyEmit.c",
         "//kits/SwitchGM20BEmit:SwitchGM20BEmitBarrier.c",
         "//kits/SwitchGM20BEmit:mesa/nouveau_copy_rect.c",
@@ -128,13 +134,11 @@ kernel_driver(
         "TegraGM20BUserClientPool.cpp",
         "TegraGM20BUserClientSpares.cpp",
         "TegraGM20BUserClientSpareStats.cpp",
-        "TegraGM20BUserClientSpareRecord.cpp",
         "TegraGM20BUserClientBo.cpp",
         "TegraGM20BUserClientPark.cpp",
         "SwitchGpuParkedPool.cpp",
         "TegraGM20BUserClientImport.cpp",
         "TegraGM20BUserClientChannel.cpp",
-        "TegraGM20BPushScanRun.cpp",
         "TegraGM20BUserClientSubmit.cpp",
         "TegraGM20BUserClientDispatch.cpp",
         "TegraGM20BUserClientPresent.cpp",
@@ -176,6 +180,9 @@ kernel_driver(
         "TegraGM20BRelayout.cpp",
         "SwitchGpuRelayoutCache.cpp",
         "SwitchGpuCachedZero.cpp",
+        "SwitchGpuPageScrubber.cpp",
+        "SwitchGpuVmCompress.cpp",
+        "SwitchGpuCde.cpp",
         "SwitchGpuCachedBuffer.cpp",
         "SwitchGpuPackImage.cpp",
         "SwitchGpuPackTransfer.cpp",
@@ -215,6 +222,7 @@ kernel_driver(
         "//kernel/switch:include/switch/fresh_memory.h",
         "//kernel/switch:include/switch/memory_attachment.h",
         "//kernel/switch:include/switch/park_mapping.h",
+        "//kernel/switch:include/switch/recorder_clock.h",
         "//kernel/switch:include/switch/stall.h",
         "//kernel/switch:include/switch/tiled_fault.h",
         "//kernel/switch:include/switch/user_turnstile.h",
@@ -234,21 +242,25 @@ kernel_driver(
         "{tree}/kernel/switch/include",
     ] + IPSW_KIND_FLAGS,
     hdr_deps = [
+        "diagnostics/switch",
         "drivers/ArmGIC",
         "drivers/SwitchSuspend",
         "drivers/TegraDisplayFlip",
         "drivers/TegraI2C",
         "drivers/TegraHost1x",
         "drivers/TegraSMMU",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchGM20BEmit",
         "kits/SwitchIdle",
         "kits/SwitchLinux",
+        "kits/SwitchLock",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
         "kits/SwitchScratch",
         "kits/SwitchSysctl",
+        "kits/SwitchTime",
     ],
     late = ["TegraGM20BAccelerator.cpp"],
     object_names = "path",

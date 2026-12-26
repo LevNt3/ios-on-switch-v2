@@ -23,6 +23,10 @@ inline gm20b::ProbeTextures probeTextures(const std::string &line, bool ours)
         return {MTLPixelFormatDepth32Float, 4};
     if (ours && line.find("| f stencil_bits_ms_") != std::string::npos)
         return {MTLPixelFormatR32Uint, 4};
+    if (ours && line.find("| v resolve_vert | f resolve_rgba8_srgb_4x_rop_frag") != std::string::npos)
+        return {MTLPixelFormatRGBA8Unorm_sRGB, 4};
+    if (ours && line.find("| v resolve_vert | f resolve_bgra8_srgb_4x_rop_frag") != std::string::npos)
+        return {MTLPixelFormatBGRA8Unorm_sRGB, 4};
     if (ours && line.find("| v resolve_vert | f resolve_") != std::string::npos)
         return {MTLPixelFormatBGRA8Unorm, 4};
     const std::pair<const char *, gm20b::ProbeTextures> sets[] = {
@@ -33,7 +37,7 @@ inline gm20b::ProbeTextures probeTextures(const std::string &line, bool ours)
         {"f xr_planes_frag", {MTLPixelFormatRG32Uint, 1}},
         {"f xr_planes_srgb_frag", {MTLPixelFormatRG32Uint, 1}},
         {"f xr_two_planes_frag", {MTLPixelFormatR32Uint, 1}},
-        {"f two_plane_store", {MTLPixelFormatRGBA16Float, 1}},
+        {"f two_plane_store", {MTLPixelFormatRGBA8Unorm, 1}},
         {"f xr_two_planes_srgb_frag", {MTLPixelFormatR32Uint, 1}},
         {"f ycbcr_store_", {MTLPixelFormatRGBA32Float, 1}},
         {"f ycbcr_packed_", {MTLPixelFormatR32Uint, 1}},
@@ -80,6 +84,7 @@ void eachState(id<MTLDevice> dev, id<MTLLibrary> qc, id<MTLLibrary> own, id<MTLL
         }
         s.library = library;
         s.framework = name;
+        s.libraryPath = path;
         gm20b::CacheKey airKeyed;
         if (framework && name.empty()) {
             const std::string cubic = s.cubic.empty() ? std::string() : s.cubic.key();

@@ -48,12 +48,11 @@ public final class PromiseMakerCancel: @unchecked Sendable {
     }
 
     public func cancel() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard made == nil else { return }
-        made = DispatchTime.now()
-        let words = GPUConnection.words([0, 0, PromiseCancelPathTest.promiseCancel, 0, promise, 0])
-        answer = maker.call(PromiseCancelPathTest.writerPromise, words, outputSize: 8).0
+        lock.withLock {
+            guard made == nil else { return }
+            made = DispatchTime.now()
+            answer = PromiseCancelPathTest.cancel(promise, maker)
+        }
     }
 
     public var at: DispatchTime? {
@@ -98,45 +97,19 @@ public struct PromiseUnkeptPathTest: GPUPathTest {
     public init() {}
 
     public func exercise(_ gpu: GPU, _ context: TestContext, _ metrics: inout Metrics) async throws -> [String] {
-        let rowBytes = Self.size * 4
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: Self.size, .height: Self.size, .bytesPerElement: 4, .bytesPerRow: rowBytes,
-            .allocSize: rowBytes * Self.size, .pixelFormat: 0x4247_5241,
-        ]
-        guard let surface = IOSurface(properties: properties), let maker = GPUConnection() else {
-            throw TestFailure("no IOSurface or TegraGM20B connection")
-        }
-        surface.lock(options: [], seed: nil)
-        for at in stride(from: 0, to: rowBytes * Self.size, by: 4) {
-            (surface.baseAddress + at).copyMemory(from: Self.fill, byteCount: 4)
-        }
-        surface.unlock(options: [], seed: nil)
+        let surface = try GPU.makeBGRA8Surface(width: Self.size, height: Self.size, fill: Self.fill)
+        guard let maker = GPUConnection() else { throw TestFailure("no TegraGM20B connection") }
         var failures: [String] = []
 
         let raw = PathParts.ownRouteRaw(gpu, part: "copy and CPU lock", counters: ["promise_waits"], &metrics)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.size, height: Self.size, mipmapped: false
+        let (source, copied) = try PromiseCancelPathTest.makeSurfaceCopyTargets(gpu, surface: surface, size: Self.size)
+        let commands = try PromiseCancelPathTest.makeSurfaceCopyCommand(
+            gpu, source: source, copied: copied, size: Self.size
         )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
-        guard let source = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0),
-              let copied = gpu.device.makeBuffer(length: rowBytes * Self.size, options: .storageModeShared),
-              let commands = gpu.queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder()
-        else { throw TestFailure("no surface texture, buffer or command buffer") }
-        blit.copy(
-            from: source, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-            sourceSize: MTLSize(width: Self.size, height: Self.size, depth: 1), to: copied, destinationOffset: 0,
-            destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * Self.size
-        )
-        blit.endEncoding()
 
         let start = try PromiseTotals.read()
         let (handle, promise) = try PromiseCancelPathTest.promise(surface, maker)
-        defer {
-            _ = maker.call(
-                PromiseCancelPathTest.boFree, GPUConnection.words(PromiseCancelPathTest.halves(handle)), outputSize: 0
-            )
-        }
+        defer { PromiseCancelPathTest.free(handle, maker) }
         let shown = await context.onStage { stage -> UIView in
             let view = UIView(frame: CGRect(x: 0, y: 0, width: 96, height: 96))
             view.layer.contents = surface

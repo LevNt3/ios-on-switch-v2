@@ -140,7 +140,30 @@ void vicTablesUnchanged()
     Buffer now(1 + OldVic::kWindows * OldVic::kWindowTables + OldVic::kIdentityTables, 0xe1000000);
     const bool a = old.setUp(0x90000000, 0x14000, 0xa0000000, 20ULL << 20);
     const bool b = newVic(now, 0x90000000, 0x14000, 0xa0000000, 20ULL << 20);
-    CHECK(!a && !b, "a set-up past the identity tables must fail both ways (old %d new %d)", a, b);
+    CHECK(!a && b, "aligned 20 MiB arena now promotes to five 4 MiB sections without exhausting tables (old %d new %d)",
+          a, b);
+    for (uint32_t s = 0; s < 5; ++s) {
+        const uint32_t pde = now.va()[(0xa0000000u >> 22) + s];
+        CHECK((pde & NEXT) == 0u && (pde & R) != 0u, "section %u PDE %#x", s, pde);
+    }
+
+    // Five disjoint sub-4 MiB identity mappings still exceed kIdentityTables (4) in both implementations.
+    OldVic oldFrag(0xe1000000);
+    Buffer nowFrag(1 + OldVic::kWindows * OldVic::kWindowTables + OldVic::kIdentityTables, 0xe1000000);
+    TegraSMMUDomain fragDomain;
+    CHECK(fragDomain.init(nowFrag.va(), nowFrag.pa, static_cast<uint32_t>(nowFrag.words.size() / 1024)), "frag init");
+    CHECK(oldFrag.setUp(0x90000000, 0x14000, 0xa0000000, 0x10000), "old frag base");
+    for (uint32_t w = 0; w < OldVic::kWindows; ++w)
+        CHECK(fragDomain.reserve(OldVic::kWindowBase + w * OldVic::kWindowBytes, OldVic::kWindowBytes), "frag reserve");
+    CHECK(fragDomain.identity(0x90000000, 0x14000, false) && fragDomain.identity(0xa0000000, 0x10000, true),
+          "new frag base");
+    bool oldOk = true, newOk = true;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint64_t addr = 0xb0000000ULL + static_cast<uint64_t>(i) * (4ULL << 20);
+        oldOk = oldOk && oldFrag.identity(addr, 0x10000, true);
+        newOk = newOk && fragDomain.identity(addr, 0x10000, true);
+    }
+    CHECK(!oldOk && !newOk, "fragmented set-up past identity tables must fail both ways (old %d new %d)", oldOk, newOk);
 }
 
 void basics()
@@ -331,4 +354,310 @@ TEST(TegraSMMUDomain, TracksDisjointDirtyRangesAndOverflowsCleanly)
     ASSERT_TRUE(d.takeChanges(&c));
     EXPECT_TRUE(c.overflow);
     EXPECT_LT(c.dirtyLow, c.dirtyHigh);
+}
+
+TEST(TegraSMMUDomain, ContiguousFourMiBMapPromotesToSectionAndUnmapsCleanly)
+{
+    Buffer b(4, 0xe8000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 4));
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+    ASSERT_TRUE(d.map(0x0040'0000ULL, pages.data(), 1024, true));
+    EXPECT_EQ(d.used, 1u) << "4 MiB contiguous span consumes no L2 page table";
+    EXPECT_EQ(b.words[1] & NEXT, 0u);
+    EXPECT_EQ(d.translate(0x0040'1234ULL), 0x1'0040'1234ULL);
+    EXPECT_EQ(d.translate(0x007f'fffcULL), 0x1'007f'fffcULL);
+
+    d.unmap(0x0040'1000ULL, 1);
+    EXPECT_EQ(d.used, 2u) << "partial unmap splits section into L2 page table";
+    EXPECT_EQ(b.words[1] & NEXT, NEXT);
+    EXPECT_EQ(d.translate(0x0040'1000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x0040'0000ULL), 0x1'0040'0000ULL);
+    EXPECT_EQ(d.translate(0x0040'2000ULL), 0x1'0040'2000ULL);
+
+    ASSERT_TRUE(d.map(0x0080'0000ULL, pages.data(), 1024, false));
+    EXPECT_EQ(d.used, 2u);
+    d.unmap(0x0080'0000ULL, 1024);
+    EXPECT_EQ(d.used, 2u) << "full 4 MiB section unmap clears PDE without allocating a table";
+    EXPECT_EQ(b.words[2], 0u);
+    EXPECT_EQ(d.translate(0x0080'0000ULL), UINT64_MAX);
+}
+
+TEST(TegraSMMUDomain, DynamicSectionReservesSplitCapacitySoPartialUnmapNeverFails)
+{
+    Buffer b(2, 0xe9000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 2));
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+
+    ASSERT_TRUE(d.map(0x0040'0000ULL, pages.data(), 1024, true));
+    EXPECT_EQ(d.used, 1u);
+    EXPECT_EQ(d.reservedForSplit, 1u);
+
+    const uint64_t extra = 0x8100'0000ULL;
+    EXPECT_FALSE(d.map(0x0080'0000ULL, &extra, 1, true));
+    EXPECT_FALSE(d.reserve(0x0080'0000ULL, 4096));
+    EXPECT_EQ(d.translate(0x0080'0000ULL), UINT64_MAX);
+
+    d.unmap(0x0040'2000ULL, 1);
+    EXPECT_EQ(d.used, 2u);
+    EXPECT_EQ(d.reservedForSplit, 0u);
+    EXPECT_EQ(d.translate(0x0040'2000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x0040'1000ULL), 0x1'0040'1000ULL);
+    EXPECT_EQ(d.translate(0x0040'3000ULL), 0x1'0040'3000ULL);
+}
+
+TEST(TegraSMMUDomain, FullSectionUnmapReleasesReservedSplitCapacity)
+{
+    Buffer b(2, 0xea000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 2));
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+
+    ASSERT_TRUE(d.map(0x0040'0000ULL, pages.data(), 1024, true));
+    EXPECT_EQ(d.reservedForSplit, 1u);
+    d.unmap(0x0040'0000ULL, 1024);
+    EXPECT_EQ(d.used, 1u);
+    EXPECT_EQ(d.reservedForSplit, 0u);
+
+    const uint64_t extra = 0x8100'0000ULL;
+    ASSERT_TRUE(d.map(0x0080'0000ULL, &extra, 1, true));
+    EXPECT_EQ(d.translate(0x0080'0000ULL), extra);
+}
+
+TEST(TegraSMMUDomain, PartialMapFailureLeavesNothingMapped)
+{
+    Buffer b(2, 0xeb000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 2));
+    const uint64_t pages[4] = {0x8100'0000ULL, 0x8100'1000ULL, 0x8100'2000ULL, 0x8100'3000ULL};
+    EXPECT_FALSE(d.map(0x007f'e000ULL, pages, 4, true));
+    for (uint32_t i = 0; i < 4; ++i)
+        EXPECT_EQ(d.translate(0x007f'e000ULL + static_cast<uint64_t>(i) * 4096ULL), UINT64_MAX);
+    EXPECT_EQ(d.used, 1u);
+    EXPECT_EQ(d.reservedForSplit, 0u);
+
+    ASSERT_TRUE(d.section(0x00c0'0000ULL, 0x1'00c0'0000ULL, true));
+    EXPECT_FALSE(d.map(0x00bf'e000ULL, pages, 4, true));
+    EXPECT_EQ(d.translate(0x00bf'e000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x00bf'f000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x00c0'0000ULL), 0x1'00c0'0000ULL);
+    EXPECT_EQ(d.used, 1u);
+}
+
+TEST(TegraSMMUDomain, ReservedEmptyTablePromotesToFourMiBSectionAndRestoresOnFullUnmap)
+{
+    Buffer b(1 + 4, 0xec000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 5));
+    ASSERT_TRUE(d.reserve(0x1000'0000ULL, 16ULL << 20));
+    EXPECT_EQ(d.used, 5u);
+    TegraSMMUDomain::Changes c{};
+    ASSERT_TRUE(d.takeChanges(&c));
+
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+
+    ASSERT_TRUE(d.map(0x1000'0000ULL, pages.data(), 1024, true));
+    const uint32_t pdi = 0x1000'0000u >> 22;
+    EXPECT_EQ(b.words[pdi] & NEXT, 0u) << "reserved empty L2 table must promote to 4 MiB section";
+    EXPECT_EQ(b.words[pdi], TegraSMMUDomain::entry(0x1'0040'0000ULL, true));
+    EXPECT_EQ(d.savedTable[pdi], 1u);
+    EXPECT_EQ(d.used, 5u);
+    EXPECT_EQ(d.translate(0x1000'0000ULL), 0x1'0040'0000ULL);
+    EXPECT_EQ(d.translate(0x103f'f123ULL), 0x1'007f'f123ULL);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+
+    d.unmap(0x1000'0000ULL, 1024);
+    EXPECT_EQ(b.words[pdi] & NEXT, NEXT) << "full unmap restores saved empty L2 table";
+    EXPECT_EQ(d.savedTable[pdi], 0u);
+    EXPECT_EQ(d.translate(0x1000'0000ULL), UINT64_MAX);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+
+    // Restored L2 table works for 4 KiB maps without directory change, and re-promotes once emptied.
+    const uint64_t single = 0x8100'0000ULL;
+    ASSERT_TRUE(d.map(0x1000'0000ULL, &single, 1, true));
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_FALSE(c.directory);
+    EXPECT_EQ(d.translate(0x1000'0000ULL), single);
+
+    d.unmap(0x1000'0000ULL, 1);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_FALSE(c.directory);
+
+    ASSERT_TRUE(d.map(0x1000'0000ULL, pages.data(), 1024, false));
+    EXPECT_EQ(b.words[pdi] & NEXT, 0u) << "emptied L2 table promotes to section again";
+    EXPECT_EQ(d.savedTable[pdi], 1u);
+}
+
+TEST(TegraSMMUDomain, PromotedReservedSectionSplitsInPlaceWithoutExtraTables)
+{
+    Buffer b(2, 0xed000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 2));
+    ASSERT_TRUE(d.reserve(0x1000'0000ULL, 4ULL << 20));
+    ASSERT_EQ(d.used, d.pages);
+    TegraSMMUDomain::Changes c{};
+    ASSERT_TRUE(d.takeChanges(&c));
+
+    std::vector<uint64_t> pages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        pages[i] = 0x1'0080'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+    ASSERT_TRUE(d.map(0x1000'0000ULL, pages.data(), 1024, true));
+    const uint32_t pdi = 0x1000'0000u >> 22;
+    ASSERT_EQ(b.words[pdi] & NEXT, 0u);
+    ASSERT_TRUE(d.takeChanges(&c));
+
+    d.unmap(0x1000'2000ULL, 1);
+    EXPECT_EQ(b.words[pdi] & NEXT, NEXT) << "partial unmap reclaims saved table without extra allocation";
+    EXPECT_EQ(d.savedTable[pdi], 0u);
+    EXPECT_EQ(d.used, 2u);
+    EXPECT_EQ(d.translate(0x1000'2000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x1000'1000ULL), 0x1'0080'1000ULL);
+    EXPECT_EQ(d.translate(0x1000'3000ULL), 0x1'0080'3000ULL);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_LE(c.dirtyLow, reinterpret_cast<uintptr_t>(&b.words[pdi]));
+    EXPECT_GE(c.dirtyHigh, reinterpret_cast<uintptr_t>(d.table(1) + 1024));
+
+    d.unmap(0x1000'0000ULL, 1024);
+    ASSERT_TRUE(d.map(0x1000'0000ULL, pages.data(), 1024, true));
+    EXPECT_EQ(b.words[pdi] & NEXT, 0u);
+}
+
+TEST(TegraSMMUDomain, IdentityPromotesAlignedFourMiBSpansAndHandlesPartialHeadTail)
+{
+    Buffer b(4, 0xee000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 4));
+    TegraSMMUDomain::Changes c{};
+    ASSERT_TRUE(d.takeChanges(&c));
+
+    // Starts 4 KiB into a 4 MiB span, spans two full 4 MiB sections in the middle, ends 4 KiB into the 4th span.
+    ASSERT_TRUE(d.identity(0x8800'1000ULL, 12ULL << 20, true));
+    EXPECT_EQ(d.used, 3u) << "only head and tail partial spans allocate L2 tables";
+    EXPECT_EQ(b.words[0x8800'0000u >> 22] & NEXT, NEXT);
+    EXPECT_EQ(b.words[0x8840'0000u >> 22] & NEXT, 0u);
+    EXPECT_EQ(b.words[0x8880'0000u >> 22] & NEXT, 0u);
+    EXPECT_EQ(b.words[0x88c0'0000u >> 22] & NEXT, NEXT);
+    EXPECT_EQ(d.translate(0x8800'0000ULL), UINT64_MAX);
+    EXPECT_EQ(d.translate(0x8800'1000ULL), 0x8800'1000ULL);
+    EXPECT_EQ(d.translate(0x8852'3456ULL), 0x8852'3456ULL);
+    EXPECT_EQ(d.translate(0x88bf'fffcULL), 0x88bf'fffcULL);
+    EXPECT_EQ(d.translate(0x88c0'0ffcULL), 0x88c0'0ffcULL);
+    EXPECT_EQ(d.translate(0x88c0'1000ULL), UINT64_MAX);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+
+    // Last 4 MiB below 4 GiB promotes cleanly without overflow.
+    ASSERT_TRUE(d.identity(0xffc0'0000ULL, 4ULL << 20, false));
+    EXPECT_EQ(b.words[1023] & NEXT, 0u);
+    EXPECT_EQ(d.translate(0xffff'fffcULL), 0xffff'fffcULL);
+
+    // Sub-4 MiB permission upgrade inside an existing RO identity section splits cleanly using the last free table.
+    ASSERT_TRUE(d.identity(0xffc0'2000ULL, 4096, true));
+    EXPECT_EQ(d.used, 4u);
+    EXPECT_EQ(b.words[1023] & NEXT, NEXT);
+    EXPECT_EQ(*d.pte(0xffc0'2000ULL, false) & W, W);
+    EXPECT_EQ(*d.pte(0xffc0'1000ULL, false) & W, 0u);
+
+    // Non-identity section must never be clobbered by identity().
+    ASSERT_TRUE(d.section(0x1000'0000ULL, 0x9000'0000ULL, true));
+    EXPECT_FALSE(d.identity(0x1000'0000ULL, 4ULL << 20, true));
+    EXPECT_EQ(d.translate(0x1000'0000ULL), 0x9000'0000ULL);
+}
+
+TEST(TegraSMMUDomain, Enforces34BitPaAnd22BitPfnBounds)
+{
+    EXPECT_EQ(TegraSMMUDomain::entry(0x3'ffff'f000ULL, true), 0x3fffffu | R | W | NS);
+    EXPECT_EQ(TegraSMMUDomain::entry(0x4'0000'0000ULL, true), 0u) << "past 34-bit PA must not truncate";
+    EXPECT_EQ(TegraSMMUDomain::entry(0x100'0000'0000ULL, true), 0u) << "high PA bits must not forge kNext";
+    EXPECT_EQ(TegraSMMUDomain::entry(0x8000'0100ULL, true), 0u) << "unaligned PA must be rejected";
+
+    Buffer b(4, 0xef000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 4));
+    EXPECT_FALSE(d.section(0x0040'0000ULL, 0x4'0000'0000ULL, true));
+    EXPECT_FALSE(d.section(0x0040'0000ULL, 0x100'0000'0000ULL, true));
+    EXPECT_EQ(b.words[1], 0u);
+
+    ASSERT_TRUE(d.section(0x0040'0000ULL, 0x3'ffc0'0000ULL, true));
+    EXPECT_EQ(d.translate(0x0040'1234ULL), 0x3'ffc0'1234ULL);
+
+    const uint64_t badPages[4] = {0x8000'0000ULL, 0x8000'1000ULL, 0x4'0000'0000ULL, 0x8000'3000ULL};
+    EXPECT_FALSE(d.map(0x0080'0000ULL, badPages, 4, true));
+    EXPECT_EQ(d.translate(0x0080'0000ULL), UINT64_MAX);
+    EXPECT_EQ(d.used, 1u);
+
+    const uint64_t unalignedPages[2] = {0x8000'0000ULL, 0x8000'1200ULL};
+    EXPECT_FALSE(d.map(0x0080'0000ULL, unalignedPages, 2, true));
+    EXPECT_EQ(d.translate(0x0080'0000ULL), UINT64_MAX);
+
+    EXPECT_FALSE(d.identity(0x1'0000'0000ULL, 4096, true));
+    EXPECT_FALSE(d.identity(0xffe0'0000ULL, 4ULL << 20, true));
+}
+
+TEST(TegraSMMUDomain, TracksDirtyDirectoryGroupsAndRangesWithoutSweepingUntouchedTables)
+{
+    Buffer b(1 + 32 + 2, 0xf0000000);
+    TegraSMMUDomain d;
+    ASSERT_TRUE(d.init(b.va(), b.pa, 1 + 32 + 2));
+    ASSERT_TRUE(d.reserve(0x1000'0000ULL, 128ULL << 20));
+    TegraSMMUDomain::Changes c{};
+    ASSERT_TRUE(d.takeChanges(&c));
+
+    const uint64_t page = 0x8100'0000ULL;
+    ASSERT_TRUE(d.map(0x4000'0000ULL, &page, 1, true));
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirVa, reinterpret_cast<uintptr_t>(b.va()));
+    EXPECT_EQ(c.dirPa, b.pa);
+    EXPECT_EQ(c.dirGroups, 1ULL << (256u / 16u));
+    ASSERT_EQ(c.count, 1u);
+    EXPECT_EQ(c.ranges[0].low, reinterpret_cast<uintptr_t>(d.table(33)));
+    EXPECT_EQ(c.ranges[0].high, reinterpret_cast<uintptr_t>(d.table(33) + TegraSMMUDomain::kEntries));
+    EXPECT_EQ(c.ranges[0].pa, d.tablePa(33));
+
+    std::vector<uint64_t> sectionPages(1024);
+    for (uint32_t i = 0; i < 1024; ++i)
+        sectionPages[i] = 0x1'0040'0000ULL + static_cast<uint64_t>(i) * 4096ULL;
+    const uint64_t highIova = 0x17c0'0000ULL;
+    const uint32_t highPdi = static_cast<uint32_t>(highIova >> 22);
+    ASSERT_TRUE(d.map(highIova, sectionPages.data(), 1024, true));
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirGroups, 1ULL << (highPdi / 16u));
+    EXPECT_EQ(c.count, 0u);
+
+    d.unmap(highIova + 4096ULL, 1);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirGroups, 1ULL << (highPdi / 16u));
+    ASSERT_EQ(c.count, 1u);
+    EXPECT_EQ(c.ranges[0].low, reinterpret_cast<uintptr_t>(d.table(32)));
+    EXPECT_EQ(c.ranges[0].high, reinterpret_cast<uintptr_t>(d.table(32) + TegraSMMUDomain::kEntries));
+    EXPECT_EQ(c.ranges[0].pa, d.tablePa(32));
+
+    d.unmap(highIova, 1024);
+    ASSERT_TRUE(d.takeChanges(&c));
+    ASSERT_TRUE(d.map(highIova, sectionPages.data(), 1024, true));
+    ASSERT_TRUE(d.takeChanges(&c));
+    d.unmap(highIova, 1024);
+    ASSERT_TRUE(d.takeChanges(&c));
+    EXPECT_TRUE(c.directory);
+    EXPECT_FALSE(c.overflow);
+    EXPECT_EQ(c.dirGroups, 1ULL << (highPdi / 16u));
+    EXPECT_EQ(c.count, 0u);
 }

@@ -66,18 +66,12 @@ public enum XrPlanesRows {
         return surface
     }
 
-    /// Texels more than one half step off, and texels not the nearest halves; -1 where the draw failed
-    static func drawn(_ gpu: GPU, _ texture: MTLTexture, _ words: (Int, Int) -> UInt32, _ reading: inout Reading)
-        async throws -> (off: Int, inexact: Int)
-    {
+    static func readTexels(_ gpu: GPU, _ texture: MTLTexture,
+                           size: Int) async throws -> (timing: GPU.Timing, bytes: [UInt8]?) {
         let target = try gpu.texture(.rgba16Float, size, size)
         let state = try gpu.render(fragment: "read_texel_fragment", format: .rgba16Float)
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             var corners = GPU.fullScreen
             encoder.setRenderPipelineState(state)
             encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
@@ -85,9 +79,23 @@ public enum XrPlanesRows {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
         }
+        guard !timing.path.hasPrefix("error:") else { return (timing, nil) }
+        return (timing, try await gpu.read(target, bytesPerPixel: 8))
+    }
+
+    static func halfDiffExceedsOne(_ got: SIMD4<Float16>, _ want: SIMD4<Float16>) -> Bool {
+        (0 ..< 4).contains {
+            abs(Int(Int16(bitPattern: got[$0].bitPattern)) - Int(Int16(bitPattern: want[$0].bitPattern))) > 1
+        }
+    }
+
+    /// Texels more than one half step off, and texels not the nearest halves; -1 where the draw failed
+    static func drawn(_ gpu: GPU, _ texture: MTLTexture, _ words: (Int, Int) -> UInt32, _ reading: inout Reading)
+        async throws -> (off: Int, inexact: Int)
+    {
+        let (timing, bytes) = try await readTexels(gpu, texture, size: size)
         reading.paths.append(timing.facadePath)
-        guard !timing.path.hasPrefix("error:") else { return (-1, -1) }
-        let bytes = try await gpu.read(target, bytesPerPixel: 8)
+        guard let bytes else { return (-1, -1) }
         var counts = (off: 0, inexact: 0)
         for y in 0 ..< size {
             for x in 0 ..< size {
@@ -97,10 +105,7 @@ public enum XrPlanesRows {
                 )
                 guard got != want else { continue }
                 counts.inexact += 1
-                let steps = (0 ..< 4)
-                    .map {
-                        abs(Int(Int16(bitPattern: got[$0].bitPattern)) - Int(Int16(bitPattern: want[$0].bitPattern))) }
-                guard steps.contains(where: { $0 > 1 }) else { continue }
+                guard halfDiffExceedsOne(got, want) else { continue }
                 counts.off += 1
                 if reading.first == "-" { reading.first = "\(x),\(y):\(got)_not_\(want)" }
             }
@@ -111,11 +116,13 @@ public enum XrPlanesRows {
     public static func observe(_ gpu: GPU) async throws -> Reading {
         var reading = Reading()
         guard let surface = surface() else { throw TestFailure("no 'b3a8' surface") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 550)!, width: size, height: size, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 550)!,
+            size,
+            size,
+            usage: [.shaderRead, .shaderWrite],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead, .shaderWrite]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0)
         else { return reading }
         reading.made = true

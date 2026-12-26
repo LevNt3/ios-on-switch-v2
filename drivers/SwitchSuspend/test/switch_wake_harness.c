@@ -3,12 +3,15 @@
 // exported C functions (C11, -Wconversion -Wsign-conversion), driven by switch_wake_test.cpp.
 #include <stdint.h>
 #include <string.h>
+#include "../SwitchSc7Wake.h"
 #include "../SwitchWakeSources.h"
+#include "../../SwitchUSB/SwitchPDPolicy.h"
 #include "switch_wake_harness.h"
 
 static struct switch_bt_buttons buttons;
 static struct switch_wake_guard guard;
 static struct switch_power_ring ring;
+static bool externalOwed;
 
 int wake_bt_buttons(const uint8_t *acl, size_t length, uint16_t *handle, uint8_t *report)
 {
@@ -109,25 +112,76 @@ void pmc_registers(uint64_t events, uint32_t out[6])
     switch_wake_pmc_registers(events, out, out + 2, out + 4);
 }
 
-uint64_t pmc_armed(int usbHigh, int gaugeHigh)
+uint64_t pmc_armed(int usbWake, int gaugeHigh)
 {
-    return switch_wake_pmc_armed(usbHigh != 0, gaugeHigh != 0, false, false, false);
+    const struct switch_wake_arming a = {usbWake != 0, gaugeHigh != 0, false, false, false, false, false};
+    return switch_wake_pmc_armed(&a);
 }
 
-uint64_t pmc_armed_radios(int usbHigh, int gaugeHigh, int btWake, int wifiWake)
+uint64_t pmc_armed_radios(int usbWake, int gaugeHigh, int btWake, int wifiWake)
 {
-    return switch_wake_pmc_armed(usbHigh != 0, gaugeHigh != 0, btWake != 0, wifiWake != 0, false);
+    const struct switch_wake_arming a = {usbWake != 0, gaugeHigh != 0, btWake != 0, wifiWake != 0, false, false, false};
+    return switch_wake_pmc_armed(&a);
 }
 
-uint64_t pmc_armed_usb_device(int usbHigh, int usbDevice)
+uint64_t pmc_armed_usb_device(int usbWake, int usbDevice)
 {
-    return switch_wake_pmc_armed(usbHigh != 0, false, false, false, usbDevice != 0);
+    const struct switch_wake_arming a = {usbWake != 0, false, false, false, usbDevice != 0, false, false};
+    return switch_wake_pmc_armed(&a);
+}
+
+uint64_t pmc_armed_usb_ss(int usbWake, int usbSs)
+{
+    const struct switch_wake_arming a = {usbWake != 0, false, false, false, false, usbSs != 0, false};
+    return switch_wake_pmc_armed(&a);
+}
+
+uint64_t pmc_armed_joycon(int usbWake, int joyconRail)
+{
+    const struct switch_wake_arming a = {usbWake != 0, false, false, false, false, false, joyconRail != 0};
+    return switch_wake_pmc_armed(&a);
+}
+
+uint64_t pmc_armed_all(void)
+{
+    const struct switch_wake_arming a = {true, true, true, true, true, true, true};
+    return switch_wake_pmc_armed(&a);
 }
 
 const char *pmc_reason(uint32_t status0, uint32_t status1, uint64_t armed)
 {
     const uint32_t status[2] = {status0, status1};
     return switch_wake_pmc_reason(status, armed);
+}
+
+int wake_is_dark(const char *reason, unsigned rtcKind)
+{
+    return switch_wake_is_dark(reason, rtcKind) ? 1 : 0;
+}
+
+int wake_rtc_overrides(const char *pmcReason, int powerKeyPending)
+{
+    return switch_wake_rtc_overrides(pmcReason, powerKeyPending != 0) ? 1 : 0;
+}
+
+const char *wake_type(const char *reason, unsigned rtcKind, int criticalBattery)
+{
+    return switch_wake_type(reason, rtcKind, criticalBattery != 0);
+}
+
+int wake_full_in_lpw(const char *reason, unsigned rtcKind)
+{
+    return switch_wake_full_in_lpw(reason, rtcKind) ? 1 : 0;
+}
+
+int wake_clicks_home(const char *reason)
+{
+    return switch_wake_clicks_home(reason) ? 1 : 0;
+}
+
+const char *pd_wake_reason(uint16_t status1Before, uint16_t dpBefore, uint16_t status1Now, uint16_t dpNow)
+{
+    return switch_pd_wake_reason_for(status1Before, dpBefore, status1Now, dpNow);
 }
 
 const char *source_name(unsigned source)
@@ -180,4 +234,22 @@ int bt_reconnect_take(uint64_t now, int fresh, int dark)
 int bt_reconnect_open_now(void)
 {
     return reconnectUntil != 0;
+}
+
+void external_reset(void)
+{
+    externalOwed = false;
+}
+
+unsigned external_wake(int dark, int displayUp)
+{
+    unsigned resumes = switch_external_resume_before_display(dark != 0) ? 1u : 0u;
+    if (switch_external_resume_after_display(&externalOwed, dark != 0, displayUp != 0))
+        ++resumes;
+    return resumes;
+}
+
+int external_lighting(void)
+{
+    return switch_external_resume_on_lighting(&externalOwed) ? 1 : 0;
 }

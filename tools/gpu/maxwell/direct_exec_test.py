@@ -265,11 +265,17 @@ class Amplification(Records):
     def test_each_amplifications_vertices(self):
         record = self.state(self.NAME)
         amplification_max, id_word, count_word = record['amplification']
+        instanced = record.get('amplification_instanced', False)
         layer_word, viewport_word = record['amplification_offsets']
         length_word, count_word_of_viewports = record['pass_words']
         self.assertEqual(amplification_max, self.COUNT)
-        self.assertGreater(id_word, 0)
-        self.assertEqual(count_word, 0)
+        if instanced:
+            self.assertEqual(id_word, 0)
+            self.assertGreater(count_word, 0)
+            self.assertEqual(self.COUNT, 2)
+        else:
+            self.assertGreater(id_word, 0)
+            self.assertEqual(count_word, 0)
         for word in (layer_word, viewport_word, length_word, count_word_of_viewports):
             self.assertGreater(word, 0)
         program = record['programs'][0]
@@ -278,13 +284,21 @@ class Amplification(Records):
             binding = dr.Binding()
             binding.bind((1, 0), dr.floats(*[c for p in self.POINTS for c in p]))
             push = dr.record_push(record)
-            push[id_word - 1] = amplification
             layer, layers, viewport, viewports = mappings[amplification]
-            push[layer_word - 1], push[length_word - 1] = layer, layers
-            push[viewport_word - 1], push[count_word_of_viewports - 1] = viewport, viewports
+            push[length_word - 1], push[count_word_of_viewports - 1] = layers, viewports
+            if instanced:
+                push[count_word - 1] = self.COUNT
+                push[layer_word - 1] = mappings[0][0]
+                push[layer_word] = mappings[1][0]
+                push[viewport_word - 1] = mappings[0][2]
+                push[viewport_word] = mappings[1][2]
+            else:
+                push[id_word - 1] = amplification
+                push[layer_word - 1] = layer
+                push[viewport_word - 1] = viewport
             binding.tables(dr.root_table(push, record['set_bytes']), dr.render_set(record, binding))
             for vid, point in enumerate(self.POINTS):
-                words = {ATTR_VERTEX_ID: vid, ATTR_INSTANCE_ID: 0}
+                words = {ATTR_VERTEX_ID: vid, ATTR_INSTANCE_ID: amplification if instanced else 0}
                 environment = dr.stage(program, binding, attributes(words), {})
                 dr.execute(program, environment)
                 expected = [point[0] + 0.5 * amplification, *point[1:]]

@@ -8,9 +8,9 @@
 //   unregister  21H461 has no built-in removal of its own (its migration rebuilds the database); its uninstall
 //               unregisters the bundle identifier with unregistrationOperation 3. 24B119 removes an app on the root by
 //               URL (unregisterBundleOnRootAtURL: -> unregisterBuiltinApplicationAtURL:).
-// Each LaunchServices call is retried while lsd's connection is interrupted or invalid, at most 5 times a second apart
-// (installd's MIRetrySynchronousIPC). lsd accepts these operations only from a client holding
-// com.apple.private.coreservices.can-register-install-results (-[_LSDModifyClient
+// Each LaunchServices call is retried while lsd's connection is interrupted or invalid, at most 15 times a second apart
+// (extending installd's MIRetrySynchronousIPC for slow boot restarts). lsd accepts these operations only from a client
+// holding com.apple.private.coreservices.can-register-install-results (-[_LSDModifyClient
 // clientIsEntitledForPostInstallationOperations], 24B119's clientIsEntitledForEmbeddedRegistrationOperations).
 #import "app_registration.h"
 #import "package_records.h"
@@ -78,7 +78,7 @@
 @end
 
 static const unsigned kMobileUser = 501;
-static const unsigned kIPCAttempts = 5;
+static const unsigned kIPCAttempts = 15;
 
 static Class<SwitchLSApplicationWorkspace> workspaceClass;
 static Class<SwitchLSApplicationProxy> proxyClass;
@@ -160,15 +160,25 @@ static id requestContext(void)
     return context;
 }
 
+BOOL switch_app_registration_is_transient_error(NSError *error)
+{
+    for (unsigned depth = 0; error && depth < 4; ++depth) {
+        if ([error.domain isEqualToString:NSCocoaErrorDomain] &&
+            (error.code == NSXPCConnectionInterrupted || error.code == NSXPCConnectionInvalid))
+            return YES;
+        id underlying = error.userInfo[NSUnderlyingErrorKey];
+        error = [underlying isKindOfClass:NSError.class] ? underlying : nil;
+    }
+    return NO;
+}
+
 static BOOL retrying(BOOL (^call)(NSError **), NSError **error)
 {
     for (unsigned attempt = 1;; ++attempt) {
         NSError *last = nil;
         if (call(&last))
             return YES;
-        const BOOL dropped = [last.domain isEqualToString:NSCocoaErrorDomain] &&
-                             (last.code == NSXPCConnectionInterrupted || last.code == NSXPCConnectionInvalid);
-        if (!dropped || attempt == kIPCAttempts) {
+        if (!switch_app_registration_is_transient_error(last) || attempt == kIPCAttempts) {
             if (error)
                 *error = last;
             return NO;

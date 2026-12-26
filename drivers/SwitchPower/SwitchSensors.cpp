@@ -32,6 +32,7 @@
 // thermalmonitord can never end in a watchdog panic. "Read" means the hook returned an event to a client's copyEvent
 // for that sensor: hooked alone does not prove that thermalmonitord's reads reach the hook.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
@@ -43,6 +44,9 @@
 #include "SwitchSocTherm.h"
 #include "../../kits/SwitchCAR/SwitchCAR.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 
 #ifndef SWITCH_IPSW_BUILD
 #error "SwitchSensors.h takes the thermal model of the IPSW kind's iPad: build with driver_flags.bzl's IPSW_KIND_FLAGS"
@@ -92,9 +96,11 @@ static_assert(kHookQuietMS < 41000, "IOService::waitQuiet reports (and may panic
 volatile uint8_t *gSocTherm;                     // mapped and brought up: the tsensors can be read
 volatile uint8_t *gCar, *gFuse, *gSocThermRegs;  // mapped once, reused by the bring-up after SC7
 IOService *gDevices[SWITCH_SENSOR_COUNT];
-bool gStarted, gVerdictLogged;
+bool gStarted, gVerdictLogged, gSocThermEverUp, gSocThermSuspended;
 IOLock *gLock;
+IOSimpleLock *gSocThermLock;
 uint32_t gEvent;       // what switch_sensors_wait_ready sleeps on
+uint64_t gNoteSeq;     // monotonic wakeup counter under gLock
 uint32_t gSourceDown;  // atomic: bit per source that failed its last read after the sensors were ready
 uint64_t gServed;      // atomic: bit per sensor whose hook has returned an event to a client
 const uint64_t kReadMask = switch_sensors_read_mask();
@@ -103,21 +109,16 @@ const char *const kSourceNames[SWITCH_SRC_COUNT] = {
     "SOC_THERM cpu0", "SOC_THERM cpu1",   "SOC_THERM cpu2", "SOC_THERM cpu3",   "SOC_THERM gpu",
     "SOC_THERM pllx", "TMP451 SoC diode", "TMP451 PCB",     "MAX17050 battery", "tcal"};
 
+IOSimpleLock *socThermLock()
+{
+    return switch_lazy_simple_lock(gSocThermLock);
+}
+
 // The lock switch_sensors_wait_ready sleeps under: created by whichever comes first, the start or the watchdog's wait
 // (watchdogd can open the IOWatchdog before the board thread gets here; not started is then just not ready yet).
 IOLock *sensorsLock()
 {
-    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-    if (lock)
-        return lock;
-    IOLock *fresh = IOLockAlloc();
-    IOLock *none = nullptr;
-    if (!fresh)
-        return nullptr;
-    if (__atomic_compare_exchange_n(&gLock, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return none;
+    return switch_lazy_lock(gLock);
 }
 
 // SOC_THERM bring-up. SC7 resets the block and its clocks, so this runs again at wake. False (one line) if a part is
@@ -150,6 +151,12 @@ bool socThermStart()
         }
     }
     // Clocks under reset, as L4T's soctherm_clk_enable (rates from its clock init table), then out of reset.
+    if (IOSimpleLock *mmioLock = socThermLock()) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(mmioLock);
+        gSocThermSuspended = true;
+        __atomic_store_n(&gSocTherm, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
+        IOSimpleLockUnlockEnableInterrupt(mmioLock, state);
+    }
     switch_mmio_write32(car, RST_DEV_U_SET, kSocThermBit);
     switch_mmio_write32(car, CLK_SOURCE_SOC_THERM, kSocThermSource);
     switch_mmio_write32(car, CLK_SOURCE_TSENSOR, kTsensorSource);
@@ -184,7 +191,15 @@ bool socThermStart()
     hotspot |= kHotspotCpu << kHotspotCpuShift | kHotspotGpu << kHotspotGpuShift;
     switch_mmio_write32(regs, HOTSPOT_OFF, hotspot);
     (void)switch_mmio_read32(regs, HOTSPOT_OFF);
-    __atomic_store_n(&gSocTherm, regs, __ATOMIC_RELEASE);
+    if (IOSimpleLock *mmioLock = socThermLock()) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(mmioLock);
+        gSocThermSuspended = false;
+        __atomic_store_n(&gSocTherm, regs, __ATOMIC_RELEASE);
+        IOSimpleLockUnlockEnableInterrupt(mmioLock, state);
+    } else {
+        __atomic_store_n(&gSocTherm, regs, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gSocThermEverUp, true, __ATOMIC_RELEASE);
     switch_soctherm_armed(regs);
     IOLog(
         "SwitchSensors: SOC_THERM up (fuse common %#x; CONFIG2 cpu0 %#x cpu1 %#x cpu2 %#x cpu3 %#x gpu %#x pllx %#x)\n",
@@ -206,11 +221,16 @@ bool read(switch_sensor_source source, int32_t *milliC, uint64_t *at)
     case SWITCH_SRC_SOC_CPU3:
     case SWITCH_SRC_SOC_GPU:
     case SWITCH_SRC_SOC_PLLX: {
-        volatile uint8_t *regs = __atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE);  // nullptr during the wake bring-up
-        if (!regs)
+        IOSimpleLock *mmioLock = socThermLock();
+        if (!mmioLock)
             return false;
-        const uint32_t status = switch_mmio_read32(regs, switch_tsensors[source].base + STATUS1);
-        if (!(status & kTempValid))
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(mmioLock);
+        volatile uint8_t *regs = __atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE);
+        uint32_t status = 0;
+        if (regs && !gSocThermSuspended)
+            status = switch_mmio_read32(regs, switch_tsensors[source].base + STATUS1);
+        IOSimpleLockUnlockEnableInterrupt(mmioLock, state);
+        if (!regs || !(status & kTempValid))
             return false;
         *milliC = switch_soctherm_millic(status & 0xffffu);
         *at = mach_absolute_time();
@@ -296,9 +316,7 @@ void hookPass(thread_call_param_t, thread_call_param_t)
             continue;
         }
         const uint64_t now = mach_absolute_time();
-        uint64_t leftNS = 0;
-        if (deadline > now)
-            absolutetime_to_nanoseconds(deadline - now, &leftNS);
+        const uint64_t leftNS = deadline > now ? switch_abs_to_ns(deadline - now) : 0;
         if (device->waitQuiet(leftNS) != kIOReturnSuccess)
             ++unquiet;
         ++kinds[switch_hid_temperature_hook(device)];
@@ -370,6 +388,7 @@ extern "C" void switch_sensors_note(void)
     if (!lock)
         return;
     IOLockLock(lock);
+    ++gNoteSeq;
     IOLockWakeup(lock, &gEvent, false);
     IOLockUnlock(lock);
 }
@@ -384,14 +403,22 @@ extern "C" int switch_sensors_wait_ready(unsigned int wait_ms, char *why, unsign
     }
     uint64_t deadline = 0;
     clock_interval_to_deadline(wait_ms, kMillisecondScale, &deadline);
-    IOLockLock(lock);
-    bool ok = ready(missing, sizeof(missing));
-    while (!ok && mach_absolute_time() < deadline) {
-        // Woken by a source that changed (switch_sensors_note), or at the deadline.
-        IOLockSleepDeadline(lock, &gEvent, deadline, THREAD_UNINT);
+    bool ok = false;
+    for (;;) {
+        IOLockLock(lock);
+        const uint64_t seq = gNoteSeq;
+        IOLockUnlock(lock);
+
+        // Run HID hooking and OSObject probe allocation outside gLock to prevent ABBA with answer()'s HID gate.
         ok = ready(missing, sizeof(missing));
+        if (ok || mach_absolute_time() >= deadline)
+            break;
+
+        IOLockLock(lock);
+        if (gNoteSeq == seq && mach_absolute_time() < deadline)
+            IOLockSleepDeadline(lock, &gEvent, deadline, THREAD_UNINT);
+        IOLockUnlock(lock);
     }
-    IOLockUnlock(lock);
     snprintf(why, len, "%s", missing);
     int32_t v[SWITCH_SRC_COUNT] = {};
     uint32_t down = 0;
@@ -419,13 +446,13 @@ extern "C" int switch_sensors_wait_ready(unsigned int wait_ms, char *why, unsign
 
 extern "C" int switch_sensors_start(void)
 {
-    if (gStarted)
+    if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
         return 0;
-    gStarted = true;
-    if (!sensorsLock()) {
+    if (!sensorsLock() || !socThermLock()) {
         IOLog("SwitchSensors: no lock\n");
         return -1;
     }
+    __atomic_store_n(&gStarted, true, __ATOMIC_RELEASE);
     (void)socThermStart();  // without it the six SOC_THERM sources fail their reads (one line said why)
     unsigned published = 0;
     for (unsigned i = 0; i < SWITCH_SENSOR_COUNT; ++i) {
@@ -439,6 +466,7 @@ extern "C" int switch_sensors_start(void)
     }
     switch_sensors_note();  // a waiting watchdogd re-checks now that the services exist
     (void)switch_virtual_temps_start();
+    (void)switch_cltm_bridge_start();
     if (published != SWITCH_SENSOR_COUNT)
         IOLog("SwitchSensors: %u of %u thermalmonitord sensors published\n", published, SWITCH_SENSOR_COUNT);
     if (!published)
@@ -454,11 +482,39 @@ extern "C" int switch_sensors_start(void)
     return 0;
 }
 
+extern "C" void switch_sensors_suspend(void)
+{
+    if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gSocThermEverUp, __ATOMIC_ACQUIRE))
+        return;
+    if (IOSimpleLock *mmioLock = socThermLock()) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(mmioLock);
+        gSocThermSuspended = true;
+        __atomic_store_n(&gSocTherm, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
+        IOSimpleLockUnlockEnableInterrupt(mmioLock, state);
+    } else {
+        __atomic_store_n(&gSocTherm, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
+    }
+    switch_soctherm_armed(nullptr);
+}
+
 extern "C" void switch_sensors_resume(void)
 {
-    if (!gStarted || !__atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE))
+    if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) || !__atomic_load_n(&gSocThermEverUp, __ATOMIC_ACQUIRE))
         return;
-    __atomic_store_n(&gSocTherm, (volatile uint8_t *)nullptr, __ATOMIC_RELEASE);  // reads fail until reprogrammed
+    if (IOSimpleLock *mmioLock = socThermLock()) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(mmioLock);
+        gSocThermSuspended = true;
+        __atomic_store_n(&gSocTherm, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
+        IOSimpleLockUnlockEnableInterrupt(mmioLock, state);
+    } else {
+        __atomic_store_n(&gSocTherm, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
+    }
     switch_soctherm_armed(nullptr);
-    (void)socThermStart();
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (socThermStart())
+            return;
+        if (attempt + 1 < 3)
+            IOSleep(5);
+    }
+    IOLog("SwitchSensors: SOC_THERM did not come back after SC7 (3 attempts)\n");
 }

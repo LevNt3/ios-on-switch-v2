@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 #include <gtest/gtest.h>
+#include <IOKit/IOLocks.h>
+#include "bazel/testing/fresh_process.h"
 #include "drivers/TegraGM20B/TegraGM20BGpu.h"
 #include "drivers/TegraGM20B/TegraGM20BLayoutAsk.h"
 #include "drivers/TegraGM20B/TegraGM20BTiled.h"
@@ -47,6 +49,16 @@ extern "C" void tgm_cpu_clean_pages(const uint64_t *pas, uint32_t npages)
 	cleanCalls().emplace_back(pas, pas + npages);
 	for (uint32_t i = 0; i < npages; i++)
 		gCpuLines.erase(pas[i]);
+}
+
+extern "C" void tgm_cpu_inval_pages(const uint64_t *pas, uint32_t npages)
+{
+	tgm_cpu_clean_pages(pas, npages);
+}
+
+extern "C" void tgm_cpu_clean_inval_pages(const uint64_t *pas, uint32_t npages)
+{
+	tgm_cpu_clean_pages(pas, npages);
 }
 
 FakeGpu gGpu;
@@ -273,7 +285,12 @@ extern "C" int tgm_cpu_view_at(void *task, struct tgm_coh *c, uint64_t fault_va,
 			const uint64_t base = (fault_va & ~0xfffULL) - (page_offset & ~0xfffULL);
 			if (base != v.address)
 				return 0;
-			*out = {nullptr, task, v.address, v.length, v.offset, v.options,
+			*out = {nullptr,
+				task,
+				v.address,
+				v.length,
+				v.offset,
+				v.options,
 				ViewModel::surface(id)};
 			return 1;
 		}
@@ -586,8 +603,10 @@ TEST_F(Coherency, TheDisplaysHoldKeepsTheLayoutPastTheLastImport)
 	EXPECT_EQ(tegra_gm20b_surface_hold(p[0], &tiled), nullptr);
 	EXPECT_EQ(tiled, 0);
 	tgm_coh *c = add(p[0], 34, p.data(), 5, 1);
-	EXPECT_EQ(tegra_gm20b_surface_hold(p[0], &tiled),
-		  nullptr);  // undecided: nothing to hold yet
+	void *earlyHold = tegra_gm20b_surface_hold(p[0], &tiled);
+	ASSERT_NE(earlyHold, nullptr);
+	EXPECT_EQ(tiled, 0);
+	tegra_gm20b_surface_unhold(earlyHold);
 	ASSERT_EQ(tgm_coherency_layout(c, kW, kH, kBpp, kRow, 1), 1);
 	void *hold = tegra_gm20b_surface_hold(p[0], &tiled);
 	ASSERT_NE(hold, nullptr);
@@ -600,6 +619,21 @@ TEST_F(Coherency, TheDisplaysHoldKeepsTheLayoutPastTheLastImport)
 	ASSERT_EQ(gMoves.size(), moves + 1);
 	EXPECT_EQ(gMoves.back().op, TGM_RELAYOUT_UNTILE_IN_PLACE);
 	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+}
+
+TEST_F(Coherency, DisplaysHoldOnUndecidedSurfaceBlocksInPlaceTiling)
+{
+	const auto p = pages(0x85380000, 5);
+	int tiled = -1;
+	tgm_coh *c = add(p[0], 35, p.data(), 5, 1);
+	void *hold = tegra_gm20b_surface_hold(p[0], &tiled);
+	ASSERT_NE(hold, nullptr);
+	EXPECT_EQ(tiled, 0);
+	EXPECT_EQ(tgm_coherency_layout(c, kW, kH, kBpp, kRow, 1), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+	EXPECT_TRUE(gMoves.empty());
+	tegra_gm20b_surface_unhold(hold);
+	tgm_coherency_put(c);
 }
 
 TEST_F(Coherency, TilingFollowsTheSurfacesWritersOnTheGpu)
@@ -882,7 +916,8 @@ TEST_F(Coherency, AKilledWritersChannelCountsAsComplete)
 	tgm_coherency_put(c);
 }
 
-// A later submission of the same channel takes its writer's slot; more channels than slots make a lock wait for all.
+// A later submission of the same channel takes its writer's slot; >8 concurrent writer channels spill into overflow
+// chunks and wait per channel without falling back to a global waitAll.
 TEST_F(Coherency, WritersPerChannelAndTooManyChannels)
 {
 	const auto p = pages(0x9e000000, 2);
@@ -893,14 +928,16 @@ TEST_F(Coherency, WritersPerChannelAndTooManyChannels)
 	EXPECT_EQ(tegra_gm20b_iosurface_lock_will(75, 0), 0);
 	ASSERT_EQ(gGpu.waits.size(), 1u);
 	EXPECT_EQ(gGpu.waits[0].second, 3u);
-	for (uint32_t uid = 10; uid < 16; uid++) {
+	gGpu.waits.clear();
+	for (uint32_t uid = 10; uid < 22; uid++) {
 		gGpu.completed[uid] = 0;
 		tgm_coherency_wrote(c, uid, 1);
 	}
 	gGpu.allDone = false;
 	EXPECT_NE(tegra_gm20b_iosurface_lock_will(75, kAvoidSync), 0);
 	EXPECT_EQ(tegra_gm20b_iosurface_lock_will(75, 0), 0);
-	EXPECT_EQ(gGpu.waitAll, 1);
+	EXPECT_EQ(gGpu.waitAll, 0);
+	EXPECT_EQ(gGpu.waits.size(), 12u);
 	tgm_coherency_put(c);
 }
 
@@ -917,6 +954,32 @@ TEST_F(Coherency, CompressedNonScanoutSurfaceKeepsKindAndRefusesCpuFallback)
 	EXPECT_EQ(tegra_gm20b_surface_compressed(p[0]), 1);
 	tgm_layout layout = {};
 	EXPECT_EQ(tegra_gm20b_surface_layout(p[0], &layout), 1);
+	{
+		int tiled = 0, compressed = 0;
+		tgm_layout fused = {};
+		void *hold = tegra_gm20b_surface_hold_info(p[0], &tiled, &fused, &compressed);
+		ASSERT_NE(hold, nullptr);
+		EXPECT_EQ(tiled, 1);
+		EXPECT_EQ(compressed, 1);
+		EXPECT_EQ(fused.width, 128u);
+		EXPECT_EQ(fused.height, 128u);
+		EXPECT_EQ(fused.row_bytes, layout.row_bytes);
+		EXPECT_EQ(fused.y_log2, layout.y_log2);
+		tgm_layout heldLayout = {};
+		int heldCompressed = 0;
+		const uint64_t locksBefore = ioLockTakes().load();
+		EXPECT_EQ(tegra_gm20b_surface_held_info(hold, &heldLayout, &heldCompressed), 1);
+		EXPECT_EQ(ioLockTakes().load(), locksBefore);
+		EXPECT_EQ(heldCompressed, 1);
+		EXPECT_EQ(heldLayout.y_log2, layout.y_log2);
+		tgm_layout queryLayout = {};
+		int queryCompressed = 0;
+		EXPECT_EQ(tegra_gm20b_surface_query(p[0], &queryLayout, &queryCompressed), 1);
+		EXPECT_EQ(ioLockTakes().load(), locksBefore + 1u);
+		EXPECT_EQ(queryCompressed, 1);
+		EXPECT_EQ(queryLayout.y_log2, layout.y_log2);
+		tegra_gm20b_surface_unhold(hold);
+	}
 
 	gMoveFails = true;
 	gCpuMoves = 0;
@@ -954,8 +1017,9 @@ TEST_F(Coherency, ScannedOrNoSmmuSurfaceRefusesCompression)
 	gBackingScanned = 1;
 	EXPECT_EQ(tgm_coherency_layout_fitted(scanned, 128, 128, 4, 512,
 					      TGM_LAYOUT_ASK_WRITES | TGM_LAYOUT_ASK_COMPRESS),
-		  1);
-	EXPECT_EQ(tegra_gm20b_surface_kind(a[0]), TGM_LAYOUT_KIND);
+		  0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(a[0]));
+	EXPECT_EQ(tegra_gm20b_surface_kind(a[0]), 0u);
 	EXPECT_EQ(tegra_gm20b_surface_compressed(a[0]), 0);
 	gBackingScanned = 0;
 	tgm_coherency_put(scanned);
@@ -971,4 +1035,193 @@ TEST_F(Coherency, ScannedOrNoSmmuSurfaceRefusesCompression)
 	EXPECT_EQ(tegra_gm20b_surface_compressed(b[0]), 0);
 	gSmmuReady = 1;
 	tgm_coherency_put(noSmmu);
+}
+
+TEST_F(Coherency, TiledInteriorPageLookupIsIndexedAndClearedOnUntile)
+{
+	const auto p = pages(0x9fc00000, 16);
+	tgm_coh *c = add(p[0], 80, p.data(), 16, 1);
+	uint64_t offset = 0;
+	EXPECT_EQ(tgm_coh_find_tiled_pa(p[7], &offset), nullptr);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	tgm_coh *hit = tgm_coh_find_tiled_pa(p[7], &offset);
+	ASSERT_EQ(hit, c);
+	EXPECT_EQ(offset, 7u * 4096u);
+	tgm_coherency_put(hit);
+	EXPECT_EQ(tgm_tiled_untile(c), 0);
+	EXPECT_EQ(tgm_coh_find_tiled_pa(p[7], &offset), nullptr);
+	tgm_coherency_put(c);
+}
+
+TEST_F(Coherency, FrequentCpuMovesForbidRetilingAndUntileOnRelease)
+{
+	const auto p = pages(0x9fe00000, 16);
+	tgm_coh *c = add(p[0], 8101, p.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	void *client = reinterpret_cast<void *>(0x1010);
+	void *task = reinterpret_cast<void *>(0x2010);
+	gViews.mappings[{client, 8101}] = {client, task, 0x200000, 16 * 4096, 0, 0, nullptr};
+	for (int i = 0; i < 3; ++i) {
+		tgm_coherency_wrote(c, 1, uint32_t(i + 1));
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8101, 0), 0);
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, 8101, 0), 0);
+	}
+	tgm_coherency_put(c);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+	tgm_coh *re = add(p[0], 8101, p.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(re, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p[0]));
+	tgm_coherency_put(re);
+}
+
+TEST_F(Coherency, UntileRequestedUntilesOnNextCpuLockOrUnlockTransition)
+{
+	const auto p1 = pages(0x9ff00000, 16);
+	tgm_coh *c1 = add(p1[0], 8102, p1.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c1, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	void *client = reinterpret_cast<void *>(0x1012);
+	void *task = reinterpret_cast<void *>(0x2012);
+	gViews.mappings[{client, 8102}] = {client, task, 0x220000, 16 * 4096, 0, 0, nullptr};
+	for (int i = 0; i < 2; ++i) {
+		tgm_coherency_wrote(c1, 1, uint32_t(i + 1));
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8102, 0), 0);
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, 8102, 0), 0);
+	}
+	tgm_coherency_wrote(c1, 1, 3);
+	ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8102, 0), 0);
+	// Last GPU import drops while the CPU lock holds the surface; unlock untiles immediately.
+	tgm_coherency_put(c1);
+	ASSERT_TRUE(tegra_gm20b_surface_tiled(p1[0]));
+	ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, 8102, 0), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p1[0]));
+
+	// A surface parked after a failed untile untiles on the very next CPU lock without remapping a scratch.
+	const auto p2 = pages(0x9ff80000, 16);
+	tgm_coh *c2 = add(p2[0], 8103, p2.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(c2, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	gViews.mappings[{client, 8103}] = {client, task, 0x240000, 16 * 4096, 0, 0, nullptr};
+	gMoveFails = true;
+	tgm_coherency_put(c2);
+	gMoveFails = false;
+	ASSERT_TRUE(tegra_gm20b_surface_tiled(p2[0]));
+	const int remapsBefore = gViews.remaps;
+	ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, 8103, 0), 0);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(p2[0]));
+	EXPECT_EQ(gViews.remaps, remapsBefore);
+}
+
+TEST_F(Coherency, NoTileLruRetainsHotSurfaceAcrossMoreThan64Ids)
+{
+	constexpr uint32_t kHotId = 9000;
+	tgm_tiled_forbid_surface(kHotId);
+	const auto hotPages = pages(0xa0000000, 16);
+	for (uint32_t i = 0; i < 200; ++i) {
+		tgm_tiled_forbid_surface(9100 + i);
+		if ((i % 32u) == 0u) {
+			tgm_coh *probe = add(hotPages[0], kHotId, hotPages.data(), 16, 1);
+			EXPECT_EQ(tgm_coherency_layout_fitted(probe, 128, 128, 4, 512,
+							      TGM_LAYOUT_ASK_WRITES),
+				  0);
+			tgm_coherency_put(probe);
+		}
+	}
+	for (uint32_t i = 200; i < 300; ++i)
+		tgm_tiled_forbid_surface(9100 + i);
+	tgm_coh *hot = add(hotPages[0], kHotId, hotPages.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(hot, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 0);
+	tgm_coherency_put(hot);
+	const auto coldPages = pages(0xa0080000, 16);
+	tgm_coh *cold = add(coldPages[0], 9100, coldPages.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(cold, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 1);
+	tgm_coherency_put(cold);
+}
+
+TEST_F(Coherency, RecycledSurfaceIdWithNewBackingPagesIsAllowedToTile)
+{
+	constexpr uint32_t kRecycledId = 8105;
+	const auto oldPages = pages(0xa0100000, 16);
+	tgm_coh *oldSurface = add(oldPages[0], kRecycledId, oldPages.data(), 16, 1);
+	ASSERT_EQ(tgm_coherency_layout_fitted(oldSurface, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		  1);
+	void *client = reinterpret_cast<void *>(0x1014);
+	void *task = reinterpret_cast<void *>(0x2014);
+	gViews.mappings[{client, kRecycledId}] = {client, task, 0x260000, 16 * 4096, 0, 0, nullptr};
+	for (int i = 0; i < 3; ++i) {
+		tgm_coherency_wrote(oldSurface, 1, uint32_t(i + 1));
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kLock, kRecycledId, 0), 0);
+		ASSERT_EQ(tegra_gm20b_iosurface_view(client, kUnlock, kRecycledId, 0), 0);
+	}
+	tgm_coherency_put(oldSurface);
+	EXPECT_FALSE(tegra_gm20b_surface_tiled(oldPages[0]));
+
+	const auto newPages = pages(0xa0200000, 16);
+	tgm_coh *recycled = add(newPages[0], kRecycledId, newPages.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(recycled, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		  1);
+	EXPECT_TRUE(tegra_gm20b_surface_tiled(newPages[0]));
+	tgm_coherency_put(recycled);
+}
+
+TEST_F(Coherency, SurfaceForbiddenMissSkipsPageWalkAndLockOnEmptyTable)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		ASSERT_EQ(tgm_coherency_init(), 0);
+		constexpr uint32_t kLargePages = 4096;
+		const auto largeA = pages(0xb0000000, kLargePages);
+		tgm_coh *cA = add(largeA[0], 8201, largeA.data(), kLargePages, 1);
+		ASSERT_NE(cA, nullptr);
+		EXPECT_EQ(
+			tgm_coherency_layout_fitted(cA, 2048, 2048, 4, 8192, TGM_LAYOUT_ASK_WRITES),
+			1);
+		tgm_coherency_put(cA);
+
+		// Populating another ID (including in the same set: 8202 + 32 = 8234) still lets unrelated large
+		// surfaces tile cleanly.
+		tgm_tiled_forbid_surface(8234);
+		tgm_tiled_forbid_surface(8203);
+		const auto largeB = pages(0xb2000000, kLargePages);
+		tgm_coh *cB = add(largeB[0], 8202, largeB.data(), kLargePages, 1);
+		ASSERT_NE(cB, nullptr);
+		EXPECT_EQ(
+			tgm_coherency_layout_fitted(cB, 2048, 2048, 4, 8192, TGM_LAYOUT_ASK_WRITES),
+			1);
+		tgm_coherency_put(cB);
+	});
+}
+
+TEST_F(Coherency, RecycledSurfaceIdSharingFirstPageButDifferentLastOrMidPageAllowsTiling)
+{
+	constexpr uint32_t kIdLast = 8106;
+	const auto origLast = pages(0xa0400000, 16);
+	tgm_coh *origA = add(origLast[0], kIdLast, origLast.data(), 16, 1);
+	tgm_tiled_forbid_entry(origA);
+	tgm_coherency_put(origA);
+
+	// Same backing stays forbidden.
+	tgm_coh *sameA = add(origLast[0], kIdLast, origLast.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(sameA, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES), 0);
+	tgm_coherency_put(sameA);
+
+	// Same first and mid pages, different last page: treated as a recycled backing and allowed to tile.
+	auto diffLast = origLast;
+	diffLast[15] = 0xa0500000;
+	tgm_coh *recycledLast = add(diffLast[0], kIdLast, diffLast.data(), 16, 1);
+	EXPECT_EQ(
+		tgm_coherency_layout_fitted(recycledLast, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		1);
+	tgm_coherency_put(recycledLast);
+
+	// Same first and last pages, different mid page: also allowed to tile.
+	constexpr uint32_t kIdMid = 8107;
+	const auto origMid = pages(0xa0600000, 16);
+	tgm_coh *origB = add(origMid[0], kIdMid, origMid.data(), 16, 1);
+	tgm_tiled_forbid_entry(origB);
+	tgm_coherency_put(origB);
+
+	auto diffMid = origMid;
+	diffMid[8] = 0xa0700000;
+	tgm_coh *recycledMid = add(diffMid[0], kIdMid, diffMid.data(), 16, 1);
+	EXPECT_EQ(tgm_coherency_layout_fitted(recycledMid, 128, 128, 4, 512, TGM_LAYOUT_ASK_WRITES),
+		  1);
+	tgm_coherency_put(recycledMid);
 }

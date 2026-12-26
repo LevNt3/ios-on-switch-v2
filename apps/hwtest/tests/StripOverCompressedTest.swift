@@ -27,9 +27,7 @@ struct StripOverCompressedTest: HWTest {
     static let width = 232, height = 88
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let facade = gpu.device as? NSObject
         let debug = facade?.responds(to: Self.factsSelector) == true
         let state = try gpu.render(fragment: "rule_fetch_fragment", format: .bgra8Unorm)
@@ -53,35 +51,14 @@ struct StripOverCompressedTest: HWTest {
                     try gpu.texture(.bgra8Unorm, Self.width, Self.height)
                 }
             }
-            metrics.set("\(arm)_compressed_before", comptags(facade, target))
+            metrics.set("\(arm)_compressed_before", StorageCompressedTest.comptags(facade, target))
             let before = GM20BFacade.counters(of: gpu.device)["fetch_fallback.compressed"] ?? 0
-            let path = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-                e.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                for layer in 0 ..< 4 {
-                    var which = SIMD2<UInt32>(UInt32(layer), 1)
-                    e.setFragmentBytes(&which, length: 8, index: 0)
-                    if arm == "control" {
-                        e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    } else {
-                        e.drawIndexedPrimitives(
-                            type: .triangleStrip, indexCount: 4, indexType: .uint16, indexBuffer: strip,
-                            indexBufferOffset: 0
-                        )
-                    }
-                }
-                e.endEncoding()
-            }.path
+            let path = try await StorageCompressedTest.drawFetchLayers(
+                gpu, target: target, state: state, indexBuffer: arm == "control" ? nil : strip
+            )
             let fallbacks = (GM20BFacade.counters(of: gpu.device)["fetch_fallback.compressed"] ?? 0) - before
             metrics.set("\(arm)_path", path)
-            metrics.set("\(arm)_compressed_after", comptags(facade, target))
+            metrics.set("\(arm)_compressed_after", StorageCompressedTest.comptags(facade, target))
             metrics.set("\(arm)_compressed_fallbacks", fallbacks)
             if path != "gm20b" { wrong.append("\(arm)_path") }
             bytes[arm] = try await gpu.read(target, bytesPerPixel: 4)
@@ -96,16 +73,11 @@ struct StripOverCompressedTest: HWTest {
         }
         if debug {
             for arm in ["control", "indexed"] {
-                if metrics["\(arm)_compressed_before"] != .integer(1) { wrong.append("\(arm)_target_not_compressed") }
+                if metrics["\(arm)_compressed_before"] !=
+                    .integer(1) { wrong.append("\(arm)_target_not_compressed") }
                 if metrics["\(arm)_compressed_after"] != .integer(1) { wrong.append("\(arm)_target_moved_plain") }
             }
         }
         return wrong.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(wrong.joined(separator: ","), metrics)
-    }
-
-    func comptags(_ facade: NSObject?, _ texture: MTLTexture) -> Int {
-        guard let facade, facade.responds(to: Self.factsSelector) else { return 0 }
-        let line = facade.perform(Self.factsSelector, with: texture)?.takeUnretainedValue() as? String ?? ""
-        return line.contains("comptags=1") ? 1 : 0
     }
 }

@@ -51,7 +51,7 @@ constexpr uint32_t kToggleUs = 5000, kDpdUs = 250, kSequenceStepUs = 10, kClampU
 constexpr uint32_t kSlowestSclkKHz = 38400;  // CLK_M: SCLK runs from it or from a faster source
 
 volatile uint8_t *gCar, *gPmc, *gApbMisc;
-IOLock *gLock, *gMapLock;
+IOLock *gLock, *gPowerGateLock, *gDpdLock, *gMapLock;
 
 IOLock *lockOnce(IOLock **slot)
 {
@@ -59,10 +59,15 @@ IOLock *lockOnce(IOLock **slot)
     if (__builtin_expect(value != nullptr, 1))
         return value;
     IOLock *made = IOLockAlloc();
+    if (!made) {
+        value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        if (value)
+            return value;
+        panic("SwitchCAR: no memory for lock");
+    }
     if (__atomic_compare_exchange_n(slot, &value, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return made;
-    if (made)
-        IOLockFree(made);
+    IOLockFree(made);
     return value;
 }
 
@@ -71,9 +76,19 @@ IOLock *lock()
     return lockOnce(&gLock);
 }
 
+IOLock *powerGateLock()
+{
+    return lockOnce(&gPowerGateLock);
+}
+
+IOLock *dpdLock()
+{
+    return lockOnce(&gDpdLock);
+}
+
 template <typename Make> volatile uint8_t *mapOnce(volatile uint8_t **slot, Make make)
 {
-    volatile uint8_t *value = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    volatile uint8_t *value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (__builtin_expect(value != nullptr, 1))
         return value;
     IOLock *guard = lockOnce(&gMapLock);
@@ -96,9 +111,11 @@ volatile uint8_t *car()
 
 volatile uint8_t *pmc()
 {
-    return mapOnce(&gPmc, [] {
-        return switch_mmio_map(SWITCH_PMC_PA & ~0xfffULL, 0x1000) + 0x400;
-    });
+    return mapOnce(
+        &gPmc, []()->volatile uint8_t * {
+            volatile uint8_t *base = switch_mmio_map(SWITCH_PMC_PA & ~0xfffULL, 0x1000);
+            return base ? base + 0x400 : nullptr;
+        });
 }
 
 volatile uint8_t *apbMisc()
@@ -120,22 +137,22 @@ uint32_t bitOf(unsigned id)
     return 1u << (id % 32);
 }
 
-bool toggleLocked(unsigned partition, bool on)
-{
-    volatile uint8_t *p = pmc();
-    if ((((switch_mmio_read32(p, PWRGATE_STATUS) >> partition) & 1) != 0) == on)
-        return true;
-    if (!switch_mmio_wait32(p, PWRGATE_TOGGLE, kToggleStart, 0, kToggleUs))
-        return false;
-    switch_mmio_write32(p, PWRGATE_TOGGLE, partition | kToggleStart);
-    return switch_mmio_wait32(p, PWRGATE_STATUS, 1u << partition, on ? 1u << partition : 0, kToggleUs);
-}
-
 bool toggle(unsigned partition, bool on)
 {
-    IOLockLock(lock());
-    const bool done = toggleLocked(partition, on);
-    IOLockUnlock(lock());
+    volatile uint8_t *p = pmc();
+    IOLock *pgLock = powerGateLock();
+    IOLockLock(pgLock);
+    if ((((switch_mmio_read32(p, PWRGATE_STATUS) >> partition) & 1) != 0) == on) {
+        IOLockUnlock(pgLock);
+        return true;
+    }
+    if (!switch_mmio_wait32(p, PWRGATE_TOGGLE, kToggleStart, 0, kToggleUs)) {
+        IOLockUnlock(pgLock);
+        return false;
+    }
+    switch_mmio_write32(p, PWRGATE_TOGGLE, partition | kToggleStart);
+    const bool done = switch_mmio_wait32(p, PWRGATE_STATUS, 1u << partition, on ? 1u << partition : 0, kToggleUs);
+    IOLockUnlock(pgLock);
     return done;
 }
 
@@ -168,14 +185,15 @@ bool pad(unsigned dpd, uint32_t code)
     const bool second = dpd >= 32;
     const uint32_t mask = 1u << (dpd % 32);
     volatile uint8_t *p = pmc();
-    IOLockLock(lock());
+    IOLock *guard = dpdLock();
+    IOLockLock(guard);
     switch_mmio_write32(p, DPD_SAMPLE, 1);
     switch_mmio_write32(p, second ? IO_DPD2_REQ : IO_DPD_REQ, code | mask);
     IODelay(dpdSettleUs(p));
     const bool done =
         switch_mmio_wait32(p, second ? IO_DPD2_STATUS : IO_DPD_STATUS, mask, code == kDpdCodeOn ? mask : 0, kDpdUs);
     switch_mmio_write32(p, DPD_SAMPLE, 0);
-    IOLockUnlock(lock());
+    IOLockUnlock(guard);
     return done;
 }
 }  // namespace
@@ -280,14 +298,17 @@ bool switch_pmc_power_up(unsigned partition, unsigned clock_id, unsigned reset_i
     switch_car_clock_enable(clock_id);
     switch_car_reset_assert(reset_id);
     IODelay(kSequenceStepUs);
-    const bool unclamped = switch_pmc_unclamp(partition);
+    if (!switch_pmc_unclamp(partition)) {
+        (void)switch_pmc_power_down(partition, clock_id, reset_id);
+        return false;
+    }
     IODelay(kSequenceStepUs);
     switch_car_reset_deassert(reset_id);
     IODelay(kSequenceStepUs);
     if (client)
         client->hot_reset(client->ctrl, client->bit, false);
     IODelay(kSequenceStepUs);
-    return unclamped;
+    return true;
 }
 
 bool switch_pmc_power_down(unsigned partition, unsigned clock_id, unsigned reset_id)

@@ -1,148 +1,62 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Switch OLED Wi-Fi radio: the BCM4356A3 FullMAC chip on Tegra PCIe root port 1, its firmware booted from the
-// kernel image, driven over Broadcom's msgbuf rings with the chip's MSI, and a station on top: scans, joins of open
-// and WPA2-Personal networks (our own supplicant, SwitchWLANWpa.cpp), the data path to en0 (SwitchWLANNet.cpp),
-// and a watchdog that brings the chip back when it resets itself.
-//
-// Boot-arg switch-no-wlan turns it off (switch_wlan_publish returns at once), to tell a radio that misbehaves from the
-// rest of the boot. One worker thread owns the chip: bring-up
-// (UPHY calibration, link training and the firmware's start take seconds), then every request from the network
-// side (they only queue work here), joins and their key handshakes, the watchdog and recoveries. The work loop
-// takes the MSI: completions, firmware events and received frames. Milestone lines:
-//   SwitchWLAN: PCIe link up on port 1 (Gen1 x1): 14e4:43ec, BAR0 ... BAR2 ...
-//   SwitchWLAN: firmware: wl0: ... version 7.35.252.108 ... / radio up, MAC ... / en0 ready
-//   SwitchWLAN: joining '<ssid>' (WPA2) ... / joined '<ssid>' on channel C, -R dBm / link lost (reason N)
-// A failed bring-up stage prints "SwitchWLAN: stopped at <stage>: <why>" and leaves the radio idle; the boot goes on.
-// Interrupt rules (drivers/ArmGIC/SwitchInterrupts.h): no polled mode. The MSI line that cannot be attached, or
-// a chip interrupt latched but never delivered, panics with one line naming the registers and the GIC state. The
-// watchdog is not a polling fallback: once a second it looks at what no interrupt reports (the firmware's crash
-// flags, a bus reading all ones, the chip's memory decoding turned off by a self-reset, all seen by nxk on Erista).
-//
-// Sources: MyEcoria/nxk user/wlan (MIT OR Apache-2.0) main.rs (bring-up, `check`, `lost`, `recover`) and wl.rs
-// (`init`, `scan`, `join`, `apply`, `add_key`, `disconnect`, `link`); Linux brcmfmac (CTCaer switch-l4t-kernel-4.9)
-// fwil_types.h/cfg80211.c for the commands and layouts.
-#include <IOKit/IOCommandGate.h>
-#include <os/log.h>
+#include "SwitchWLANCore.h"
 #include <IOKit/IODeviceTreeSupport.h>
-#include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
-#include <IOKit/IOService.h>
-#include <IOKit/IOWorkLoop.h>
-#include <kern/clock.h>
-#include <kern/thread.h>
-#include <pexpert/pexpert.h>
 #include <sys/errno.h>
-#include <sys/random.h>
 #include "../ArmGIC/SwitchInterrupts.h"
-#include "../SwitchBluetooth/SwitchCoex.h"
-#include "SwitchWLANAwdlRadio.h"
-#include "SwitchWLANCoex.h"
-#include "SwitchWLANCrypto.h"
-#include "SwitchWLANLink.h"
-#include "SwitchWLANNet.h"
-#include "SwitchWLANPrivate.h"
-#include "SwitchWLANStation.h"
-#include "SwitchWLANTrace.h"
-#include "SwitchWLANWpa.h"
-#include "SwitchWLANKeyState.h"
-#include "SwitchWLANStationChange.h"
-#include "SwitchWLANRecovery.h"
 #include "../SwitchSuspend/SwitchWake.h"
-#include "SwitchWLANAwdlSoft.h"
-#include "SwitchWLANA3Radio.h"
-#include "SwitchWLANA3Wire.h"
-#include "SwitchWLANA3TxProbe.h"
-#include "SwitchWLANProbeHooks.h"
-#include "awdl/awdl_bcm.h"
-#if DEVELOPMENT || DEBUG
-#include "SwitchWLANA3.h"
-#include "firmware/a3/abi.h"
-#include "firmware/a3/image.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
+#include "../../kits/SwitchMath/SwitchMath.h"
+#include "SwitchWLANNet.h"
+#include "firmware/a3/wire.h"
+
+using namespace swlan::core;
+
+OSDefineMetaClassAndStructors(SwitchWLAN, IOService);
+
+SwitchWLAN *gSwitchWlanDriver;
+uint32_t gSwitchWlanInfraFreq;
+uint8_t gSwitchWlanAwdlActive;
+bcm_awdl_probe gSwitchWlanAwdlProbe;
+
+extern "C" __attribute__((weak)) void switch_wlan_awdl_set_wake(bool, uint8_t, uint8_t)
+{}
+
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+// NOLINTNEXTLINE(misc-const-correctness,readability-non-const-parameter): strong definition writes buf
+extern "C" __attribute__((weak)) int switch_wlan_awdl_stat(char *buf, size_t size)
+{
+    (void)buf;
+    (void)size;
+    return 0;
+}
 #endif
 
-// firmware.S
-extern "C" const uint8_t switch_wlan_fw_image[], switch_wlan_fw_nvram[];
-extern "C" const uint64_t switch_wlan_fw_image_size, switch_wlan_fw_nvram_size;
+// NOLINTNEXTLINE(misc-const-correctness): strong definition in SwitchBluetooth.cpp fills state
+extern "C" __attribute__((weak)) bool switch_bluetooth_coex(struct switch_coex_bt *state, char *links, size_t size)
+{
+    (void)state;
+    if (size)
+        links[0] = 0;
+    return false;
+}
 
-namespace {
+extern "C" __attribute__((weak)) void switch_bluetooth_awdl_changed(void)
+{}
 
-// Tegra210 PCIe "msi" interrupt: GIC SPI 99, level high (Linux tegra210.dtsi pcie@1003000; the OLED DTB).
-constexpr uint32_t kMsiIntid = 131;
-constexpr uint32_t kIoctlTimeoutMs = 2000, kScanTimeoutMs = 15000, kJoinTimeoutMs = 20000, kRecheckMs = 50;
-#if DEVELOPMENT || DEBUG
-constexpr bool kTxReadBack = true;  // a DNS query's transmit buffer read back once a second (logProbe)
-#else
-constexpr bool kTxReadBack = false;
-#endif
-constexpr uint32_t kWatchdogMs = 1000, kRssiRefreshMs = 10000, kTxWaitMs = 1000, kFlowWaitMs = 1000, kStatsMs = 5000;
-// r16-idle: the worker's tick and the chip watchdog with it, once the chip is up and no scan runs: what MSIs tell
-// (firmware halt, the bus gone) wakes the worker at once, so this only bounds how late a silent self-reset is seen.
-// A window with only an idle trickle in it is logged once a minute (kStatsQuietMs, logStats).
-constexpr uint32_t kIdleTickMs = 5000;
-#if DEVELOPMENT || DEBUG
-constexpr uint32_t kStatsQuietMs = 60000, kStatsTrickleFrames = 100;
-#endif
-constexpr uint32_t kRetryFirstMs = 2000, kRetryMaxMs = 60000;
+namespace swlan::core {
 
-// The scan table's clock. 24B119 turns a network's age into a timestamp on the clock that counts sleep
-// (SwitchWLANScan.h), so a network seen before a sleep has to age through it.
 uint64_t scanNowNs()
 {
 #ifdef SWITCH_IPSW_KIND_24B119
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
-    return ns;
+    return switch_abs_to_ns(mach_continuous_time());
 #else
     return swlan::nowNs();
 #endif
 }
 
-// Firmware commands (brcmfmac fwil_types.h / nxk wl.rs).
-constexpr uint32_t WLC_GET_VERSION = 1, WLC_UP = 2, WLC_DOWN = 3, WLC_GET_RATE = 12, WLC_SET_INFRA = 20, WLC_SCAN = 50;
-constexpr uint32_t WLC_DISASSOC = 52, WLC_GET_PM = 85;
-constexpr uint32_t WLC_SET_PM = 86;
-constexpr uint32_t WLC_GET_RSSI = 127, WLC_GET_BSS_INFO = 136, WLC_GET_VAR = 262, WLC_SET_VAR = 263;
-
-// Firmware events (brcmfmac fweh.h).
-enum : uint32_t {
-    E_SET_SSID = 0,
-    E_JOIN = 1,
-    E_AUTH = 3,
-    E_DEAUTH = 5,
-    E_DEAUTH_IND = 6,
-    E_ASSOC = 7,
-    E_DISASSOC = 11,
-    E_DISASSOC_IND = 12,
-    E_LINK = 16,
-    E_EAPOL_MSG = 25,
-    E_IF = 54,
-    E_ESCAN_RESULT = 69,
-};
-
-constexpr uint32_t kEventsWanted[] = {E_SET_SSID, E_JOIN,         E_AUTH, E_DEAUTH,    E_DEAUTH_IND, E_ASSOC,
-                                      E_DISASSOC, E_DISASSOC_IND, E_LINK, E_EAPOL_MSG, E_IF,         E_ESCAN_RESULT};
-// The firmware's own AWDL (drivers/SwitchWLAN/awdl/awdl_bcm.h): ACTION_FRAME_RX (75, the AWDL interface's received
-// AWDL action frames, as the brcmfmac AWDL series reads them), AW, role, generic (96-98), then WHD's 111-120 (frames,
-// status, AW start/end/extension, peer cache). Asked for only while AWDL is open.
-constexpr uint32_t E_ACTION_FRAME_RX = 75;
-
-bool isAwdlEvent(uint32_t type)
-{
-    return (type >= 96 && type <= 98) || (type >= 111 && type <= 120) || type == BCM_E_ACTION_FRAME_COMPLETE ||
-           type == BCM_E_ACTION_FRAME_OFF_CHAN_COMPLETE;
-}
-
-constexpr uint32_t kStatusPartial = 8, kLinkUp = 1;
-constexpr uint32_t kWpa2AuthPsk = 0x80, kAesEnabled = 4, kReasonLeaving = 3;
-// brcmf_wsec_key_le (164 bytes): index, len, data[32], ..., algo @112, flags @116, iv_initialized @132,
-// rxiv {hi u32, lo u16} @140, ea @156.
-constexpr size_t kKeySize = 164, kKeyAlgo = 112, kKeyFlags = 116, kKeyIvInit = 132, kKeyRxIv = 140, kKeyEa = 156;
-constexpr uint32_t kAlgoAesCcm = 4, kPrimaryKey = 1u << 1;
-constexpr uint16_t kEthPLinkCtl = 0x886C;
-
-// Printable SSID for a log line.
 void printable(const uint8_t *in, size_t length, char *out)
 {
     size_t i = 0;
@@ -158,16 +72,20 @@ uint32_t channelToMhz(uint32_t channel)
     return channel <= 14 ? 2407 + 5 * channel : 5000 + 5 * channel;
 }
 
-void randomBytes(uint8_t *out, size_t length)
+uint8_t mhzToChannel(uint32_t mhz)
 {
-    read_random(out, static_cast<u_int>(length));
+    if (mhz == 2484)
+        return 14;
+    if (mhz >= 2412 && mhz <= 2472 && !((mhz - 2407) % 5))
+        return static_cast<uint8_t>((mhz - 2407) / 5);
+    if (mhz >= 5180 && mhz <= 5885 && !((mhz - 5000) % 5))
+        return static_cast<uint8_t>((mhz - 5000) / 5);
+    return 0;
 }
 
 int8_t clampDbm(int32_t dbm)
 {
-    if (dbm < -128)
-        return -128;
-    return static_cast<int8_t>(dbm > 0 ? 0 : dbm);
+    return static_cast<int8_t>(switch_clamp_i64(dbm, -128, 0));
 }
 
 const char *linkDownCause(uint32_t type)
@@ -186,10 +104,6 @@ const char *linkDownCause(uint32_t type)
     }
 }
 
-// One brcmf_bss_info_le (nxk parse_bss), as escan results and WLC_GET_BSS_INFO give them: its own length, then the
-// BSSID, beacon interval, capabilities, SSID, channel (the control channel, else the chanspec's), the width its
-// chanspec (in the firmware's `iotype` layout) says, RSSI and the information elements. False if the record does not
-// fit in `room` bytes.
 bool parseBss(const uint8_t *b, size_t room, swlan_bss &s, int iotype)
 {
     if (room < 124)
@@ -214,489 +128,657 @@ bool parseBss(const uint8_t *b, size_t room, swlan_bss &s, int iotype)
     s.signal_dbm = clampDbm(rssi);
     const uint32_t ieOffset = swlan::le16(b + 116);
     const uint32_t ieLength = swlan::le32(b + 120);
-    if (ieOffset + ieLength <= length) {
-        s.ie_len = static_cast<uint16_t>(ieLength < sizeof(s.ie) ? ieLength : sizeof(s.ie));
-        memcpy(s.ie, b + ieOffset, s.ie_len);
-    }
+    if (ieOffset + ieLength <= length)
+        s.ie_len = swlan::sec::copyCompleteIes(s.ie, sizeof(s.ie), b + ieOffset, ieLength);
     return true;
 }
 
-uint64_t deadlineIn(uint32_t ms)
+bool isAwdlEvent(uint32_t type)
 {
-    uint64_t deadline = 0;
-    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-    return deadline;
+    return (type >= 96 && type <= 98) || (type >= 111 && type <= 120) || type == BCM_E_ACTION_FRAME_COMPLETE ||
+           type == BCM_E_ACTION_FRAME_OFF_CHAN_COMPLETE;
+}
+
+}  // namespace swlan::core
+
+namespace {
+
+struct TimerSpec {
+    IOTimerEventSource *SwitchWLAN::*slot;
+    IOTimerEventSource::Action action;
+};
+
+constexpr TimerSpec kTimers[] = {
+    {&SwitchWLAN::stepTimer_, &SwitchWLAN::onStepTimer},
+    {&SwitchWLAN::ioctlTimer_, &SwitchWLAN::onIoctlTimer},
+    {&SwitchWLAN::landingTimer_, &SwitchWLAN::onLandingTimer},
+    {&SwitchWLAN::coalesceTimer_, &SwitchWLAN::onCoalesceTimer},
+    {&SwitchWLAN::watchdogTimer_, &SwitchWLAN::onWatchdogTimer},
+    {&SwitchWLAN::statsTimer_, &SwitchWLAN::onStatsTimer},
+    {&SwitchWLAN::scanTimer_, &SwitchWLAN::onScanTimer},
+    {&SwitchWLAN::joinTimer_, &SwitchWLAN::onJoinTimer},
+    {&SwitchWLAN::a3ExpiryTimer_, &SwitchWLAN::onA3ExpiryTimer},
+    {&SwitchWLAN::awdlTimer_, &SwitchWLAN::onAwdlTimer},
+};
+
+template <typename T> void freeBuf(T *&p, size_t bytes)
+{
+    if (p) {
+        IOFree(p, bytes);
+        p = nullptr;
+    }
 }
 
 }  // namespace
-
-// NOLINTNEXTLINE(misc-use-internal-linkage): OSDefineMetaClassAndStructors needs the class's external linkage (its kalloc type view)
-class SwitchWLAN : public IOService {
-    // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
-OSDeclareDefaultStructors(SwitchWLAN)
-
-    public : bool start(IOService *provider) override;
-
-    // System sleep (switch_wlan_suspend / switch_wlan_resume), SwitchSuspend's thread.
-    void systemSleep();
-    void systemWake();
-
-    // The station interface (SwitchWLANStation.h), any thread: each takes the gate briefly.
-    void setEvents(const swlan_events *events);
-    int requestScan(const uint8_t *ssid, size_t length);
-    int bssCount();
-    int bssGet(int index, swlan_bss *out);
-    int currentBss(swlan_bss *out);
-    int requestJoin(const uint8_t *ssid, size_t ssidLength, const uint8_t *bssid, const uint8_t *key, size_t keyLength,
-                    bool keyIsPmk);
-    void requestLeave();
-    int requestPower(bool on);
-    int transmit(const uint8_t *frame, size_t length);
-    unsigned txRoom();
-    unsigned transmitFrames(swlan_tx_fill_fn fill, void *context, unsigned max);
-    void status(swlan_status *out);
-    void counters(char *text, size_t size);
-
-    void setMac(const uint8_t mac[6])
-    {
-        memcpy(mac_, mac, 6);
-    }
-
-    void btState(uint32_t flags, bool power);
-    void btLinks(unsigned links);
-    void multicast(const uint8_t (*groups)[6], unsigned count, bool all);
-
-    // The firmware's own AWDL for SwitchWLANAwdl.cpp (SwitchWLANAwdlRadio.h §6). Open/close and the iovars wait for
-    // the firmware: thread context only, never the work loop. The callbacks are only stored here; the work loop calls
-    // them with the gate held (the stack never calls back into a gated call while holding its own lock).
-    int awdlOpen(const swlan_awdl_caps **caps);
-    int awdlQuery(const swlan_awdl_caps **caps);
-    void awdlClose();
-    int awdlVar(bool set, uint8_t ifidx, const char *name, const void *in, size_t inLength, void *out, size_t outLength,
-                size_t *returned);
-    int awdlTransmit(const uint8_t *eth, size_t length);
-    int awdlRawTransmit(const uint8_t *frame, size_t length);
-    int awdlTransportIdle();
-#if DEVELOPMENT || DEBUG
-    int awdlProbeClaim(uint32_t session, uint32_t epoch);
-    int awdlProbeTransmit(const uint8_t *frame, size_t length);
-    int awdlProbeCleanup(uint32_t session, uint32_t epoch, unsigned flags, switch_wlan_a3_probe_ownership *ownership);
-#endif
-    void awdlNotify(const swlan_awdl_event *event);
-    int awdlIoctlSet(uint32_t cmd, const void *buf, size_t length);  // the soft backend's actframe and monitor mode
-
-    int awdlD11n() const
-    {
-        return iotype_ == SWLAN_IOTYPE_D11N ? 1 : 0;
-    }
-
-    void awdlCallbacks(swlan_fw_event_fn events, void *eventsContext, swlan_eth_rx_fn rx, void *rxContext,
-                       swlan_evt_fn loss, void *lossContext);
-
-private:
-    struct JoinParams {
-        uint8_t ssid[32];
-        size_t ssidLength;
-        uint8_t bssid[6];
-        bool hasBssid, hasKey, keyIsPmk;
-        uint8_t key[64];
-        size_t keyLength;
-    };
-
-    struct FwEvent {
-        uint32_t type, status, reason, flags;
-        uint8_t addr[6];
-    };
-
-    struct EapolFrame {
-        uint16_t length;
-        uint8_t frame[512];
-    };
-
-    IOWorkLoop *loop_ = nullptr;
-    IOCommandGate *gate_ = nullptr;
-    bool ioctlBusy_ = false;
-    IOInterruptEventSource *msi_ = nullptr;
-    bool msiEnabled_ = false;
-    swlan::TegraPcie pcie_;
-    swlan::TegraPcie::Endpoint ep_ = {};
-    swlan::Chip chip_;
-    swlan::Msgbuf mb_;
-    // Chip state: up_ while the rings are served; gone_/halted_ as the MSI path found it.
-    bool up_ = false, gone_ = false, halted_ = false, netStarted_ = false;
-    swlan::SwitchRadioRecovery recovery_;
-    uint8_t mac_[6] = {};
-    uint64_t interrupts_ = 0;
-    char why_[512] = {};
-    const swlan_events *events_ = nullptr;
-
-    // Under the gate: work for the worker, requests, station state, scan results, firmware events and EAPOL frames
-    // from the work loop.
-    bool work_ = false;
-    bool scanRequested_ = false, joinRequested_ = false, leaveRequested_ = false, powerRequested_ = false;
-    bool powerOn_ = true;
-    uint8_t scanSsid_[32] = {};
-    size_t scanSsidLength_ = 0;
-    JoinParams join_ = {}, last_ = {};
-    bool haveLast_ = false;
-    swlan_status status_ = {};
-    bool scanning_ = false, scanDone_ = false;
-    uint32_t scanStatus_ = 0;
-    // The escan's sync id, which the firmware copies into its results, and that of the last scan given up (abortScan).
-    uint16_t scanSync_ = 0x5357, abortedSync_ = 0;
-    // The scan table, the joined access point and the EAPOL queue live outside the object (an IOService is
-    // kalloc_type'd, 16 KiB at most). A busy place has more than 32 networks in range (wifid listed 37 on r3v).
-    static constexpr unsigned kBssMax = 64, kEapolMax = 8;
-    swlan_bss *bss_ = nullptr, *current_ = nullptr;
-    uint64_t *bssSeenNs_ = nullptr;
-    unsigned bssCount_ = 0;
-    FwEvent fwEvents_[16] = {};
-    unsigned fwHead_ = 0, fwCount_ = 0;
-    EapolFrame *eapol_ = nullptr;
-    unsigned eapolHead_ = 0, eapolCount_ = 0;
-    uint32_t eapolDropped_ = 0, rxToStack_ = 0, losses_ = 0, recoveries_ = 0;
-    uint32_t rxGroup_ = 0, rxUnicast_ = 0;  // frames to en0 by destination: group (multicast, broadcast) or ours
-    uint64_t rxBytes_ = 0, txBytes_ = 0;    // bytes to and from en0, for the stats line's throughput
-    int iotype_ = SWLAN_IOTYPE_D11AC;       // the firmware's chanspec layout (WLC_GET_VERSION)
-    swlan_peer peer_ = {};                  // the joined access point's HT/VHT/HE, from its full beacon elements
-    // Coexistence ("Coexistence" section): what wifid says Bluetooth is doing (SWLAN_BT_*), and its power.
-    uint32_t btFlags_ = 0;
-    bool btPower_ = true, btChanged_ = false;
-    unsigned btLinks_ = 0;  // SwitchBluetooth's links (switch_wlan_bt_links)
-    // en0's multicast filter (switch_wlan_multicast); mcastChanged_: not yet given to the firmware.
-    uint8_t mcast_[SWLAN_MCAST_MAX][6] = {};
-    unsigned mcastCount_ = 0;
-    bool mcastAll_ = false, mcastChanged_ = false;
-    void multicastApply();
-
-    // AWDL: the firmware's cap list has "awdl"; open (event mask on, frames and events routed); the AWDL
-    // interface's firmware index from its WLC_E_IF (-1 until then).
-    bool capAwdl_ = false, capRead_ = false, awdlOpen_ = false;
-#if DEVELOPMENT || DEBUG
-    switch_wlan_a3_probe_lease awdlProbeLease_;
-#endif
-    int awdlIfidx_ = -1, awdlBssidx_ = -1;  // from its WLC_E_IF add (wl_event_data_if_t ifidx, bssidx)
-    bool awdlStrayFrameSaid_ = false;
-    uint32_t awdlRxDropped_ = 0, awdlEventsIn_ = 0;
-    swlan_fw_event_fn awdlEventFn_ = nullptr;
-    void *awdlEventCtx_ = nullptr;
-    swlan_eth_rx_fn awdlRxFn_ = nullptr;
-    void *awdlRxCtx_ = nullptr;
-    swlan_evt_fn awdlLossFn_ = nullptr;
-    void *awdlLossCtx_ = nullptr;
-    bool setEventMask(bool awdl);
-    void setMpc(bool enabled);
-    void awdlEvent(const swlan::Event &event);
-    // Once a boot, after the first bring-up: GET of every AWDL variable either firmware generation uses, one os_log
-    // line each (status, bytes), so one boot settles which AWDL API this firmware's table has (gAwdlProbe).
-    void awdlProbe();
-    void monitorProbe();
-#if DEVELOPMENT || DEBUG
-    static bool probeRead(const uint32_t *addresses, uint32_t *values, unsigned count);
-#endif
-
-    // Worker only.
-    swlan::wpa::Supplicant sup_;
-    swlan::wpa::InstalledKeys installedKeys_;
-    swlan::StationChanges stationChanges_{[]() {
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-        switch_wlan_awdl_station_change();
-#endif
-        return switch_wlan_a3_radio_station_prepare();
-    }, switch_wlan_a3_radio_station_resume};
-    bool scanStationHeld_ = false;
-
-    bool secured_ = false;
-    uint64_t nextRssiNs_ = 0, scanEndNs_ = 0, nextStatsNs_ = 0;
-    uint64_t statsSinceNs_ = 0;  // the start of the window logStats is counting (lastCounts_)
-
-    // The data path's counters at the last stats line (logStats).
-    struct Counts {
-        uint32_t rx, tx, done, refused, failed, rxGroup, rxUnicast;
-        uint64_t msis, rxBytes, txBytes;
-        swlan_net_counters net;
-        swlan::DataCounters data;
-        swlan_trace_counts trace;
-    } lastCounts_ = {};
-
-    void snapshot(Counts &c);
-    void logStats();
-    void logProbe(const Counts &now, const Counts &was, uint32_t windowMs);
-    // Release kernels: the link rates logStats keeps current in debug ones, without the line.
-    void refreshRates();
-    uint32_t ratesFrames_ = 0;
-    // The firmware's "counters" block now and at the last stats line (worker only; too large for its stack).
-    uint8_t fwCounters_[1536] = {}, fwCountersNow_[1536] = {};
-    size_t fwCountersLength_ = 0;
-    bool fwCountersRefused_ = false, pmReadRefused_ = false, sleepRetReadRefused_ = false;
-    // Under the gate: the bytes of the transmit buffer read back next (one DNS query a second at most).
-    uint8_t txWritten_[96] = {};
-    uint64_t nextReadBackNs_ = 0;
-    // The access point's counters (sta_info) and the firmware's time in power save (pm_dur, ms) at the last stats
-    // line; an iovar the firmware refused once is not asked again.
-    swlan_sta staLast_ = {};
-    uint32_t pmDurLast_ = 0;
-    bool staRefused_ = false, pmDurRefused_ = false, pmDurHave_ = false, btcStatusRefused_ = false;
-    // The firmware's A-MPDU counters (its "dump ampdu" text) at the last stats line, for MPDUs per A-MPDU each way;
-    // a firmware without that dump, or one whose text has no counters, gets one line and is not asked again.
-    uint32_t ampdu_[4] = {};  // txampdu, txmpdu, rxampdu, rxmpdu
-    bool ampduHave_ = false, ampduRefused_ = false;
-    void ampduWindow(char *out, size_t size);
-    bool varInt(const char *name, uint32_t &value);
-    bool varIntWith(const char *name, uint32_t param, uint32_t &value);
-    void logLink();
-    // The power-save mode the station runs (coexApply) and whether the firmware took HOS's sleep return this join.
-    uint32_t pm_ = 0;
-    bool sleepRetSet_ = false, sleepRetRefused_ = false;
-    // The coexistence mode (coexMode): the firmware's own at bring-up (its idle mode), the one we last set, refusals.
-    uint32_t btcIdleMode_ = SWLAN_BTC_HYBRID, btcMode_ = 0;
-    bool btcModeRefused_ = false;
-    // The dynamic coexistence profile the firmware held at bring-up (btc_dynctl, the NVRAM's), and the flags of the
-    // one it holds now.
-    uint8_t btcProfile_[50] = {};
-    bool btcProfileHave_ = false, btcProfileRefused_ = false;
-    int btcProfileFlags_ = -1;
-    void coexProfile(unsigned links);
-    bool readSta(swlan_sta &out);
-    void coexBringUp();
-    void coexJoined();
-    void coexApply();
-    void coexConfigure();
-    void coexMode();
-
-    template <typename F> void locked(F f)
-    {
-        gate_->runAction(
-            [](OSObject *, void *argument, void *, void *, void *) -> IOReturn {
-                (*static_cast<F *>(argument))();
-                return kIOReturnSuccess;
-            },
-            &f);
-    }
-
-    void kick()
-    {
-        work_ = true;
-        gate_->commandWakeup(&work_);
-    }  // gate held
-
-    void waitWork(uint32_t ms);
-
-    static void thread(void *argument, wait_result_t);
-    void run();
-    bool bringUp();
-    bool bootChip(const char **stage);
-    void stop(const char *stage);
-    void disableMsi();
-    void attachInterrupt();
-    static void msiFired(OSObject *owner, IOInterruptEventSource *sender, int count);
-    static void onEvent(void *context, const swlan::Event &event);
-    static void onFrame(void *context, const uint8_t *frame, size_t length, uint8_t ifidx, uint8_t kind);
-    void escanResult(const swlan::Event &event);
-    void keepBss(const swlan_bss &bss, uint64_t now);
-    void pushEapol(const uint8_t *frame, size_t length);
-
-    struct Call {
-        uint32_t cmd;
-        const uint8_t *data;
-        size_t length, outLength;
-        uint8_t *out;
-        size_t *outReturned;
-        bool ok;
-        uint8_t ifidx;     // the firmware interface (msgbuf ioctl ifidx)
-        int16_t fwStatus;  // the firmware's BCME code when it answered with an error, 0 otherwise
-    };
-
-    static IOReturn ioctlGated(OSObject *owner, void *argument, void *, void *, void *);
-    static IOReturn ioctlLocked(OSObject *owner, void *argument, void *, void *, void *);
-    bool ioctl(uint32_t cmd, const uint8_t *data, size_t length, size_t outLength, uint8_t *out, size_t *outReturned);
-    // The same on firmware interface `ifidx`; *fwStatus gets the firmware's BCME code when it refused (0 when the
-    // request did not reach it or succeeded).
-    bool ioctlOn(uint8_t ifidx, uint32_t cmd, const uint8_t *data, size_t length, size_t outLength, uint8_t *out,
-                 size_t *outReturned, int16_t *fwStatus);
-    bool getVar(const char *name, uint8_t *out, size_t outLength, size_t *returned);
-    bool getVarWith(const char *name, const void *param, size_t paramLength, uint8_t *out, size_t outLength,
-                    size_t *returned);
-    bool setVar(const char *name, const void *value, size_t length);
-    bool cmdInt(uint32_t cmd, uint32_t value);
-    bool radioInit();
-
-    bool startScan(const uint8_t *ssid, size_t ssidLength);
-    void abortScan(bool timedOut = true);
-    void finishScan();
-    bool scanAndWait(const uint8_t *ssid, size_t ssidLength);
-    bool readJoinedBss(swlan_bss &out);
-    void join(const JoinParams &params);
-    int joinOnce(const JoinParams &params, char *ssidText);
-    bool ensureFlow(const uint8_t destination[6]);
-    uint32_t sendFrame(const uint8_t *frame, size_t length);
-    bool waitSent(uint32_t id);
-    bool addKey(uint32_t index, const uint8_t key[16], const uint8_t *peer, const uint8_t *rsc);
-    bool handleEapol(const uint8_t *frame, size_t length);
-    void leave();
-    void linkDown(const FwEvent &event);
-    bool popEvent(FwEvent &event);
-    bool popEapol(EapolFrame &frame);
-    void watchdog();
-    void lost(const char *why);
-    bool recover(bool afterSleep = false);
-    void parkForSleep();
-
-    // Under the gate: the worker's part in system sleep (kAwake; kSleepAsked by systemSleep; kParked while the worker
-    // waits for the wake; kWakeAsked by systemWake) and whether the worker loop runs at all.
-    enum : uint8_t {
-        kAwake,
-        kSleepAsked,
-        kParked,
-        kWakeAsked
-    };
-
-    uint8_t sleep_ = kAwake;
-    bool workerRunning_ = false;
-    bool sleptRecover_ = false;  // worker thread: the next recovery follows SC7
-    void setState(uint32_t state);
-};
-
-OSDefineMetaClassAndStructors(SwitchWLAN, IOService)
-
-    namespace
-{
-    SwitchWLAN *gDriver;
-    // The infra channel (MHz) while associated, 0 otherwise: read lock-free by SwitchWLANAwdl.cpp, whose schedule puts
-    // AWDL's free slots on the access point's channel (no mchan on this firmware: AWDL and the station share the
-    // one radio by time).
-    uint32_t gInfraFreq;
-    uint8_t gAwdlActive;
-    // What the firmware's iovar table answered to the AWDL probe (awdlProbe, once a boot).
-    bcm_awdl_probe gAwdlProbe;
-}
-
-#if (DEVELOPMENT || DEBUG) && defined(SWITCH_IPSW_KIND_24B119)
-extern "C" __attribute__((weak)) void switch_wlan_awdl_station_change(void) {}
-#endif
-
-#if DEVELOPMENT || DEBUG
-// A short AWDL suffix for the stats line, written by SwitchWLANAwdl.cpp (empty when AWDL is off); weak so the driver
-// links without the AWDL unit.
-// NOLINTNEXTLINE(misc-const-correctness,readability-non-const-parameter): the strong definition writes buf
-extern "C" __attribute__((weak)) int switch_wlan_awdl_stat(char *buf, size_t size)
-{
-    (void)buf;
-    (void)size;
-    return 0;
-}
-#endif
-
-// SwitchBluetooth's coexistence snapshot (SwitchCoex.h); weak so the driver links without the Bluetooth unit.
-// NOLINTNEXTLINE(misc-const-correctness): the strong definition (SwitchBluetooth.cpp) fills state
-extern "C" __attribute__((weak)) bool switch_bluetooth_coex(struct switch_coex_bt *state, char *links, size_t size)
-{
-    (void)state;
-    if (size)
-        links[0] = 0;
-    return false;
-}
-
-extern "C" __attribute__((weak)) void switch_bluetooth_awdl_changed(void)
-{}
 
 bool SwitchWLAN::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
+    __atomic_store_n(&stopping_, 0u, __ATOMIC_RELEASE);
     bss_ = static_cast<swlan_bss *>(IOMallocZero(kBssMax * sizeof(swlan_bss)));
     current_ = static_cast<swlan_bss *>(IOMallocZero(sizeof(swlan_bss)));
     bssSeenNs_ = static_cast<uint64_t *>(IOMallocZero(kBssMax * sizeof(uint64_t)));
-    eapol_ = static_cast<EapolFrame *>(IOMallocZero(kEapolMax * sizeof(EapolFrame)));
-    if (!bss_ || !current_ || !bssSeenNs_ || !eapol_) {
-        IOLog("SwitchWLAN: no memory for the scan table\n");
+    ioctlQueue_ = static_cast<IoctlSlot *>(IOMallocZero(kIoctlQueueCap * sizeof(IoctlSlot)));
+    joinFsm_ = static_cast<JoinFsm *>(IOMallocZero(sizeof(JoinFsm)));
+    wowFsm_ = static_cast<WowFsm *>(IOMallocZero(sizeof(WowFsm)));
+    nvramBuf_ = static_cast<uint8_t *>(IOMallocZero(4096));
+    if (!bss_ || !current_ || !bssSeenNs_ || !ioctlQueue_ || !joinFsm_ || !wowFsm_ || !nvramBuf_) {
+        IOLog("SwitchWLAN: no memory for driver state\n");
+        releaseResources();
         return false;
     }
+    bootPublishCall_ = thread_call_allocate_with_options(&SwitchWLAN::onBootPublish, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                         THREAD_CALL_OPTIONS_ONCE);
     loop_ = IOWorkLoop::workLoop();
     gate_ = loop_ ? IOCommandGate::commandGate(this) : nullptr;
-    if (!gate_ || loop_->addEventSource(gate_) != kIOReturnSuccess) {
+    signal_ = loop_ ? SwitchWorkSignal::withHandler(this, &SwitchWLAN::onSignal, this) : nullptr;
+    bool ok = bootPublishCall_ && gate_ && signal_ && loop_->addEventSource(gate_) == kIOReturnSuccess &&
+              loop_->addEventSource(signal_) == kIOReturnSuccess;
+    for (const TimerSpec &t : kTimers) {
+        IOTimerEventSource *es = loop_ ? IOTimerEventSource::timerEventSource(this, t.action) : nullptr;
+        this->*t.slot = es;
+        ok = ok && es && loop_->addEventSource(es) == kIOReturnSuccess;
+    }
+    if (!ok) {
         IOLog("SwitchWLAN: work loop setup failed\n");
+        detachEventSources();
+        releaseResources();
         return false;
     }
     status_.state = SWLAN_STA_OFF;
     status_.power = 1;
     memcpy(status_.mac, mac_, 6);
-    thread_t thread = THREAD_NULL;
-    if (kernel_thread_start(&SwitchWLAN::thread, this, &thread) != KERN_SUCCESS) {
-        IOLog("SwitchWLAN: worker thread failed to start\n");
-        return false;
-    }
-    thread_deallocate(thread);
+    memcpy(status_.perm_mac, permMac_, 6);
+    bootPhase_ = BootPhase::kPcie;
+    signal_->trigger(kSigDispatch);
     return true;
 }
 
-void SwitchWLAN::thread(void *argument, wait_result_t)
+void SwitchWLAN::cancelAllTimersLocked()
 {
-    static_cast<SwitchWLAN *>(argument)->run();
-    // Returning ends the thread (Call_continuation branches to thread_terminate).
+    statsTimerArmed_ = false;
+    for (const TimerSpec &t : kTimers) {
+        if (IOTimerEventSource *es = this->*t.slot)
+            es->cancelTimeout();
+    }
 }
 
-void SwitchWLAN::stop(const char *stage)
+void SwitchWLAN::detachEventSources()
 {
-    IOLog("SwitchWLAN: stopped at %s: %s\n", stage, why_);
+    if (!loop_)
+        return;
+    const auto detach = [&](IOEventSource *es) {
+        if (es && es->getWorkLoop() == loop_)
+            loop_->removeEventSource(es);
+    };
+    detach(msi_);
+    detach(signal_);
+    for (const TimerSpec &t : kTimers)
+        detach(this->*t.slot);
+    detach(gate_);
 }
 
-void SwitchWLAN::waitWork(uint32_t ms)
+void SwitchWLAN::releaseResources()
 {
-    locked([&] {
-        const uint64_t deadline = deadlineIn(ms);
-        while (!work_ && gate_->commandSleep(&work_, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+    if (bootPublishCall_) {
+        thread_call_cancel_wait(bootPublishCall_);
+        thread_call_free(bootPublishCall_);
+        bootPublishCall_ = nullptr;
+    }
+    OSSafeReleaseNULL(msi_);
+    OSSafeReleaseNULL(signal_);
+    for (const TimerSpec &t : kTimers)
+        OSSafeReleaseNULL(this->*t.slot);
+    OSSafeReleaseNULL(gate_);
+    OSSafeReleaseNULL(loop_);
+    mb_.detach();
+    chip_.cancelBoot();
+    if (activeIoctl_.heapReq) {
+        IOFreeData(activeIoctl_.heapReq, activeIoctl_.reqLen);
+        activeIoctl_.heapReq = nullptr;
+    }
+    if (ioctlQueue_) {
+        for (unsigned i = 0; i < kIoctlQueueCap; ++i) {
+            if (ioctlQueue_[i].heapReq) {
+                IOFreeData(ioctlQueue_[i].heapReq, ioctlQueue_[i].reqLen);
+                ioctlQueue_[i].heapReq = nullptr;
+            }
         }
-        work_ = false;
-    });
+        freeBuf(ioctlQueue_, kIoctlQueueCap * sizeof(IoctlSlot));
+    }
+    ioctlHead_ = 0;
+    ioctlCount_ = 0;
+    ioctlInFlight_ = false;
+    freeBuf(bss_, kBssMax * sizeof(swlan_bss));
+    freeBuf(current_, sizeof(swlan_bss));
+    freeBuf(bssSeenNs_, kBssMax * sizeof(uint64_t));
+    freeBuf(joinFsm_, sizeof(JoinFsm));
+    freeBuf(wowFsm_, sizeof(WowFsm));
+    freeBuf(nvramBuf_, 4096);
 }
 
-void SwitchWLAN::setState(uint32_t state)
+void SwitchWLAN::stop(IOService *provider)
 {
-    locked([&] {
-        status_.state = state;
-    });
+    __atomic_store_n(&stopping_, 1u, __ATOMIC_RELEASE);
+    SwitchWLAN *expected = this;
+    __atomic_compare_exchange_n(&gSwitchWlanDriver, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (loop_ && gate_ && gate_->getWorkLoop() == loop_) {
+        locked([&] {
+            bootPublishPending_ = false;
+            up_ = false;
+            bootPhase_ = BootPhase::kIdle;
+            syncTxAccept();
+            disableMsi();
+            cancelAllTimersLocked();
+            failAllIoctls();
+            sleepDone_ = true;
+            gate_->commandWakeup(&sleepDone_);
+        });
+    } else {
+        disableMsi();
+        cancelAllTimersLocked();
+    }
+    // Wait outside locked() so an in-flight onBootPublish() calling switch_wlan_set_events() cannot deadlock.
+    if (bootPublishCall_)
+        thread_call_cancel_wait(bootPublishCall_);
+    detachEventSources();
+    IOService::stop(provider);
 }
 
-// ---- the MSI and what the work loop takes from the firmware ------------------------------------------------------
+void SwitchWLAN::free()
+{
+    __atomic_store_n(&stopping_, 1u, __ATOMIC_RELEASE);
+    SwitchWLAN *expected = this;
+    __atomic_compare_exchange_n(&gSwitchWlanDriver, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    detachEventSources();
+    releaseResources();
+    IOService::free();
+}
 
-// The chip's MSI, level-high SPI 99, masked at the GIC while this runs. AFI vector latch cleared first, then the
-// chip's mailbox (Msgbuf::service drops the chip's mask meanwhile, so anything new makes a fresh MSI).
-void SwitchWLAN::msiFired(OSObject *owner, IOInterruptEventSource *, int)
+void SwitchWLAN::onBootPublish(thread_call_param_t owner, thread_call_param_t)
+{
+    auto *self = static_cast<SwitchWLAN *>(owner);
+    if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE))
+        return;
+    uint8_t mac[6] = {};
+    IOWorkLoop *loop = nullptr;
+    uint64_t msis = 0;
+    bool awdlReady = false;
+    bool run = false;
+    self->locked([&] {
+        if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE) || !self->bootPublishPending_)
+            return;
+        self->bootPublishPending_ = false;
+        memcpy(mac, self->bootPublishMac_, sizeof(mac));
+        loop = self->loop_;
+        msis = self->bootPublishMsis_;
+        awdlReady = self->bootPublishAwdlReady_;
+        run = loop != nullptr;
+    });
+    if (!run || __atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE))
+        return;
+    switch_wlan_net_start(self, loop, mac);
+    if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE))
+        return;
+    if (awdlReady)
+        switch_wlan_awdl_capable();
+    IOLog("SwitchWLAN: en0 ready, %u MSIs so far\n", static_cast<unsigned>(msis));
+}
+
+void SwitchWLAN::setStateLocked(uint32_t state)
+{
+    status_.state = state;
+    if (state < SWLAN_STA_ASSOC) {
+        status_.phy_mode = 0;
+        linkBestKbps_ = 0;
+    }
+    syncTxAccept();
+}
+
+void SwitchWLAN::onSignal(void *context, uint32_t bits)
+{
+    auto *self = static_cast<SwitchWLAN *>(context);
+    if (__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE))
+        return;
+    if (bits & kSigDispatch)
+        self->dispatch();
+    if (self->sleepPhase_ != SleepPhase::kAwake)
+        return;
+    if (bits & kSigA3Work)
+        switch_wlan_a3_radio_work();
+    if ((bits & kSigAwdlWork) && self->awdlWorkFn_)
+        self->awdlWorkFn_(self->awdlHandlerCtx_);
+}
+
+bool SwitchWLAN::ioctlAsync(uint8_t ifidx, uint32_t cmd, const void *data, size_t length, size_t outLength,
+                            IoctlDoneFn done, void *ctx)
+{
+    const bool sleepAllowed =
+        sleepPhase_ == SleepPhase::kAwake ||
+        (sleepIoctlDepth_ > 0u && (sleepPhase_ == SleepPhase::kArmWow || sleepPhase_ == SleepPhase::kArmWowD3 ||
+                                   sleepPhase_ == SleepPhase::kResumeIovars));
+    if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) || !sleepAllowed || !recovery_.canSubmit(up_, gone_, halted_) ||
+        ioctlCount_ >= kIoctlQueueCap || length > 1518) {
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) {
+            snprintf(why_, sizeof(why_), "driver stopping");
+        } else if (!sleepAllowed) {
+            snprintf(why_, sizeof(why_), "chip sleeping");
+        } else if (!recovery_.canSubmit(up_, gone_, halted_)) {
+            const char *state = halted_ ? "firmware halted" : recovery_.requested() ? "recovery pending" : "not up";
+            if (gone_)
+                state = "gone from the bus";
+            snprintf(why_, sizeof(why_), "chip %s", state);
+        } else {
+            snprintf(why_, sizeof(why_), "ioctl queue full (%u) or oversize (%zu)", ioctlCount_, length);
+        }
+        if (done) {
+            const uint64_t now = swlan::nowNs();
+            done(this, false, 0, nullptr, 0, now, now, ctx);
+        }
+        return false;
+    }
+    IoctlSlot &slot = ioctlQueue_[(ioctlHead_ + ioctlCount_) % kIoctlQueueCap];
+    slot = {};
+    slot.cmd = cmd;
+    slot.ifidx = ifidx;
+    slot.reqLen = length;
+    slot.outLen = outLength;
+    slot.done = done;
+    slot.ctx = ctx;
+    if (length) {
+        if (length <= kIoctlInlineMax) {
+            memcpy(slot.inlineReq, data, length);
+        } else {
+            slot.heapReq = static_cast<uint8_t *>(IOMallocData(length));
+            if (!slot.heapReq) {
+                snprintf(why_, sizeof(why_), "no memory for %zu-byte ioctl", length);
+                if (done) {
+                    const uint64_t now = swlan::nowNs();
+                    done(this, false, 0, nullptr, 0, now, now, ctx);
+                }
+                return false;
+            }
+            memcpy(slot.heapReq, data, length);
+        }
+    }
+    ++ioctlCount_;
+    if (!ioctlInFlight_ && !ioctlPumping_)
+        pumpIoctl();
+    return true;
+}
+
+bool SwitchWLAN::varAsync(uint8_t ifidx, uint32_t cmd, const char *name, const void *value, size_t length,
+                          size_t outLength, IoctlDoneFn done, void *ctx)
+{
+    uint8_t request[1518];
+    const size_t nameLength = strlen(name) + 1;
+    if (nameLength + length > sizeof(request)) {
+        if (done) {
+            const uint64_t now = swlan::nowNs();
+            done(this, false, 0, nullptr, 0, now, now, ctx);
+        }
+        return false;
+    }
+    memcpy(request, name, nameLength);
+    if (length && value)
+        memcpy(request + nameLength, value, length);
+    return ioctlAsync(ifidx, cmd, request, nameLength + length, outLength, done, ctx);
+}
+
+bool SwitchWLAN::setVarAsync(const char *name, const void *value, size_t length, IoctlDoneFn done, void *ctx)
+{
+    return varAsync(0, WLC_SET_VAR, name, value, length, 0, done, ctx);
+}
+
+bool SwitchWLAN::setVarU32Async(const char *name, uint32_t value, IoctlDoneFn done, void *ctx)
+{
+    uint8_t le[4];
+    swlan::put32(le, value);
+    return varAsync(0, WLC_SET_VAR, name, le, sizeof(le), 0, done, ctx);
+}
+
+bool SwitchWLAN::getVarAsync(const char *name, size_t outLength, IoctlDoneFn done, void *ctx)
+{
+    return ioctlAsync(0, WLC_GET_VAR, name, strlen(name) + 1, outLength, done, ctx);
+}
+
+bool SwitchWLAN::getVarWithAsync(const char *name, const void *param, size_t paramLength, size_t outLength,
+                                 IoctlDoneFn done, void *ctx)
+{
+    return varAsync(0, WLC_GET_VAR, name, param, paramLength, outLength, done, ctx);
+}
+
+bool SwitchWLAN::getVarU32Async(const char *name, uint32_t param, size_t outLength, IoctlDoneFn done, void *ctx)
+{
+    uint8_t le[4];
+    swlan::put32(le, param);
+    return varAsync(0, WLC_GET_VAR, name, le, sizeof(le), outLength, done, ctx);
+}
+
+bool SwitchWLAN::cmdIntAsync(uint32_t cmd, uint32_t value, IoctlDoneFn done, void *ctx)
+{
+    uint8_t le[4];
+    swlan::put32(le, value);
+    return ioctlAsync(0, cmd, le, sizeof(le), 0, done, ctx);
+}
+
+void SwitchWLAN::pumpIoctl()
+{
+    if (ioctlPumping_)
+        return;
+    ioctlPumping_ = true;
+    while (!ioctlInFlight_ && ioctlCount_) {
+        if (__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) || sleepPhase_ == SleepPhase::kParked ||
+            sleepPhase_ == SleepPhase::kResumePcie || !recovery_.canSubmit(up_, gone_, halted_)) {
+            ioctlPumping_ = false;
+            failAllIoctls();
+            return;
+        }
+        activeIoctl_ = ioctlQueue_[ioctlHead_];
+        ioctlQueue_[ioctlHead_] = {};
+        ioctlHead_ = (ioctlHead_ + 1) % kIoctlQueueCap;
+        --ioctlCount_;
+        const uint8_t *req = activeIoctl_.heapReq ? activeIoctl_.heapReq : activeIoctl_.inlineReq;
+        exitCoalesceLocked(true);
+        activeIoctl_.submittedNs = swlan::nowNs();
+        const bool ok = mb_.ioctlSubmit(activeIoctl_.cmd, activeIoctl_.ifidx, activeIoctl_.reqLen ? req : nullptr,
+                                        activeIoctl_.reqLen, activeIoctl_.outLen, why_, sizeof(why_));
+        if (activeIoctl_.heapReq) {
+            IOFreeData(activeIoctl_.heapReq, activeIoctl_.reqLen);
+            activeIoctl_.heapReq = nullptr;
+        }
+        if (!ok) {
+            IoctlDoneFn cb = activeIoctl_.done;
+            void *cbCtx = activeIoctl_.ctx;
+            const uint64_t before = activeIoctl_.submittedNs;
+            activeIoctl_ = {};
+            if (cb)
+                cb(this, false, 0, nullptr, 0, before, swlan::nowNs(), cbCtx);
+            continue;
+        }
+        ioctlInFlight_ = true;
+        ioctlRecheck_ = false;
+        ioctlTimer_->setTimeoutMS(kIoctlTimeoutMs);
+    }
+    ioctlPumping_ = false;
+}
+
+void SwitchWLAN::completeIoctlFromMsi()
+{
+    if (!ioctlInFlight_ || !mb_.replyReady())
+        return;
+    ioctlTimer_->cancelTimeout();
+    ioctlInFlight_ = false;
+    ioctlRecheck_ = false;
+    const IoctlSlot completed = activeIoctl_;
+    activeIoctl_ = {};
+    const uint64_t afterNs = swlan::nowNs();
+    const int16_t fwStatus = mb_.replyStatus();
+    const size_t rawLen = mb_.replyLength();
+    const size_t replyLen = rawLen < completed.outLen ? rawLen : completed.outLen;
+    const uint8_t *replyData = replyLen ? mb_.replyData() : nullptr;
+    mb_.consumeReply();
+    const bool ok = fwStatus == 0;
+    if (!ok)
+        snprintf(why_, sizeof(why_), "ioctl %u: firmware error %d", completed.cmd, fwStatus);
+    ioctlPumping_ = true;
+    if (completed.done)
+        completed.done(this, ok, fwStatus, ok ? replyData : nullptr, ok ? replyLen : 0, completed.submittedNs, afterNs,
+                       completed.ctx);
+    ioctlPumping_ = false;
+    pumpIoctl();
+}
+
+void SwitchWLAN::failAllIoctls()
+{
+    ioctlTimer_->cancelTimeout();
+    const bool wasPumping = ioctlPumping_;
+    ioctlPumping_ = true;
+    if (ioctlInFlight_) {
+        ioctlInFlight_ = false;
+        ioctlRecheck_ = false;
+        const IoctlSlot aborted = activeIoctl_;
+        activeIoctl_ = {};
+        if (aborted.done)
+            aborted.done(this, false, 0, nullptr, 0, aborted.submittedNs, swlan::nowNs(), aborted.ctx);
+    }
+    while (ioctlCount_) {
+        IoctlSlot slot = ioctlQueue_[ioctlHead_];
+        ioctlQueue_[ioctlHead_] = {};
+        ioctlHead_ = (ioctlHead_ + 1) % kIoctlQueueCap;
+        --ioctlCount_;
+        if (slot.heapReq) {
+            IOFreeData(slot.heapReq, slot.reqLen);
+            slot.heapReq = nullptr;
+        }
+        if (slot.done) {
+            const uint64_t now = swlan::nowNs();
+            slot.done(this, false, 0, nullptr, 0, now, now, slot.ctx);
+        }
+    }
+    ioctlPumping_ = wasPumping;
+}
+
+void SwitchWLAN::onIoctlTimer(OSObject *owner, IOTimerEventSource *)
 {
     auto *self = OSDynamicCast(SwitchWLAN, owner);
-    if (!self)
+    if (!self || !self->ioctlInFlight_ || self->sleepPhase_ == SleepPhase::kParked ||
+        __atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE))
         return;
-    self->pcie_.msiTake();
-    ++self->interrupts_;
-    if (!self->recovery_.canService(self->up_, self->gone_, self->halted_))
+    if (self->mb_.replyReady()) {
+        self->completeIoctlFromMsi();
         return;
-    bool halted = false;
-    const uint32_t status = self->mb_.service(&halted);
-    switch_wlan_a3_radio_dma_ready();
-#if DEVELOPMENT || DEBUG
-    switch_wlan_a3_tx_probe_dma(self->mb_.awdlOutstanding(), self->mb_.awdlClosed());
-#endif
-    if (status == 0xFFFFFFFF) {
-        self->gone_ = true;
-        self->kick();
-    } else if (halted) {
-        self->halted_ = true;
-        self->kick();
     }
-    // The interrupt's frames to the stack in one go, and en0's queue started again once completions freed a batch of
-    // transmit buffers it ran out of.
+    uint32_t mailboxInt = 0, mailboxMask = 0;
+    const bool mailboxAvailable = self->recovery_.canService(self->up_, self->gone_, self->halted_);
+    if (mailboxAvailable && (self->mb_.chipSignalling(&mailboxInt, &mailboxMask) || self->pcie_.msiPending())) {
+        if (!self->ioctlRecheck_) {
+            self->ioctlRecheck_ = true;
+            self->ioctlTimer_->setTimeoutMS(kRecheckMs);
+            return;
+        }
+        char gic[160];
+        char state[200];
+        switch_interrupt_describe(kMsiIntid, gic, sizeof(gic));
+        self->pcie_.describe(state, sizeof(state));
+        panic("SwitchWLAN: chip interrupt not delivered: mailbox int %08x mask %08x, %u MSIs so far; %s; GIC %s",
+              mailboxInt, mailboxMask, static_cast<unsigned>(self->interrupts_), state, gic);
+    }
+    char console[200];
+    char mailbox[96];
+    if (mailboxAvailable) {
+        snprintf(mailbox, sizeof mailbox, "int %08x mask %08x", mailboxInt, mailboxMask);
+        self->chip_.consoleTail(console, sizeof(console));
+    } else {
+        snprintf(mailbox, sizeof mailbox, "unavailable (chip %s)",
+                 self->gone_     ? "gone"
+                 : self->halted_ ? "halted"
+                                 : "not up");
+        snprintf(console, sizeof console, "unavailable");
+    }
+    snprintf(self->why_, sizeof(self->why_), "no answer to ioctl %u after %llu ms (mailbox %s, %u MSIs); console: %s",
+             self->activeIoctl_.cmd,
+             static_cast<unsigned long long>((swlan::nowNs() - self->activeIoctl_.submittedNs) / 1000000), mailbox,
+             static_cast<unsigned>(self->interrupts_), console);
+    self->recovery_.request();
+    self->failAllIoctls();
+    self->triggerDispatch();
+}
+
+void SwitchWLAN::msiAckThunk(void *context)
+{
+    static_cast<SwitchWLAN *>(context)->pcie_.msiTake();
+}
+
+void SwitchWLAN::exitCoalesceLocked(bool rearm)
+{
+    const bool was = msiCoalescing_;
+    msiCoalescing_ = false;
+    burstFrames_ = 0;
+    burstWindowNs_ = 0;
+    if (coalesceTimer_)
+        coalesceTimer_->cancelTimeout();
+    if (was && rearm && recovery_.canService(up_, gone_, halted_))
+        mb_.rearmInterrupts();
+}
+
+void SwitchWLAN::failChipLocked(bool gone)
+{
+    if (gone)
+        gone_ = true;
+    else
+        halted_ = true;
+    syncTxAccept();
+    failAllIoctls();
+    triggerDispatch();
+}
+
+void SwitchWLAN::serviceInterrupt(bool fromMsi)
+{
+    if (fromMsi) {
+        ++interrupts_;
+        if (sleepPhase_ == SleepPhase::kParked || __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) ||
+            !recovery_.canService(up_, gone_, halted_)) {
+            if (sleepPhase_ != SleepPhase::kParked)
+                pcie_.msiTake();
+            return;
+        }
+    } else if (!msiCoalescing_ || sleepPhase_ == SleepPhase::kParked || __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) ||
+               !recovery_.canService(up_, gone_, halted_)) {
+        msiCoalescing_ = false;
+        return;
+    }
+    if (msiCoalescing_) {
+        coalesceTimer_->cancelTimeout();
+        msiCoalescing_ = false;
+    }
+    const swlan::Msgbuf::Flow prevFlow = mb_.flow();
+    const swlan::Msgbuf::DsState prevDs = mb_.dsState();
+    bool halted = false;
+    const uint32_t status = mb_.service(&halted, false, fromMsi ? &SwitchWLAN::msiAckThunk : nullptr, this);
+    if (mb_.landingPending())
+        landingTimer_->setTimeoutUS(50);
+    switch_wlan_a3_radio_dma_ready();
+    if (status == 0xFFFFFFFF) {
+        failChipLocked(true);
+    } else if (halted) {
+        failChipLocked(false);
+    } else {
+        if (mb_.replyReady()) {
+            completeIoctlFromMsi();
+            if (sleepPhase_ == SleepPhase::kParked)
+                return;
+        }
+        if (mb_.flow() != prevFlow)
+            onFlowStateChanged();
+        if (prevDs != swlan::Msgbuf::DS_D3_ACKED && mb_.dsState() == swlan::Msgbuf::DS_D3_ACKED) {
+            onWowD3Acked();
+            if (sleepPhase_ == SleepPhase::kParked)
+                return;
+        }
+    }
+    if (const swlan_events *events = events_) {
+        if (mb_.txResume() && events->tx_ready)
+            events->tx_ready();
+    }
+    if (status != 0xFFFFFFFF && !halted && mb_.awdlTxResume())
+        switch_wlan_a3_radio_tx_wake();
+    if (status == 0xFFFFFFFF || halted || mb_.dsState() == swlan::Msgbuf::DS_D3_ACKED)
+        return;
+
+    const uint64_t now = swlan::nowNs();
+    const uint32_t drained = mb_.lastDrainFrames();
+    if (!fromMsi && drained < 3u) {
+        burstWindowNs_ = now;
+        burstFrames_ = drained;
+    } else if (!burstWindowNs_ || now - burstWindowNs_ >= 1000000ULL) {
+        burstWindowNs_ = now;
+        burstFrames_ = drained;
+    } else {
+        burstFrames_ += drained;
+    }
+    uint32_t holdoffUs = 0;
+    if (recovery_.canService(up_, gone_, halted_) && !mb_.ioctlPending() && !mb_.landingPending() &&
+        mb_.dsState() == swlan::Msgbuf::DS_AWAKE) {
+        if (drained >= 12u || burstFrames_ >= 12u)
+            holdoffUs = 750u;
+        else if (drained >= 3u || burstFrames_ >= 4u)
+            holdoffUs = 400u;
+    }
+    if (holdoffUs) {
+        msiCoalescing_ = true;
+        coalesceTimer_->setTimeoutUS(holdoffUs);
+    } else {
+        mb_.rearmInterrupts();
+    }
+}
+
+void SwitchWLAN::msiFired(OSObject *owner, IOInterruptEventSource *, int)
+{
+    if (auto *self = OSDynamicCast(SwitchWLAN, owner))
+        self->serviceInterrupt(true);
+}
+
+void SwitchWLAN::onCoalesceTimer(OSObject *owner, IOTimerEventSource *)
+{
+    if (auto *self = OSDynamicCast(SwitchWLAN, owner))
+        self->serviceInterrupt(false);
+}
+
+void SwitchWLAN::onLandingTimer(OSObject *owner, IOTimerEventSource *)
+{
+    auto *self = OSDynamicCast(SwitchWLAN, owner);
+    if (!self || self->sleepPhase_ == SleepPhase::kParked || __atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE) ||
+        !self->recovery_.canService(self->up_, self->gone_, self->halted_))
+        return;
+    const swlan::Msgbuf::Flow prevFlow = self->mb_.flow();
+    self->mb_.drainPending();
+    if (self->mb_.busLost()) {
+        self->failChipLocked(true);
+        return;
+    }
+    if (self->mb_.landingPending())
+        self->landingTimer_->setTimeoutUS(50);
+    switch_wlan_a3_radio_dma_ready();
+    if (self->mb_.replyReady()) {
+        self->completeIoctlFromMsi();
+        if (self->sleepPhase_ == SleepPhase::kParked)
+            return;
+    }
+    if (self->mb_.flow() != prevFlow)
+        self->onFlowStateChanged();
     if (const swlan_events *events = self->events_) {
-        if (events->rx_flush)
-            events->rx_flush();
         if (self->mb_.txResume() && events->tx_ready)
             events->tx_ready();
     }
-    self->gate_->commandWakeup(&self->mb_);
+    if (self->mb_.awdlTxResume())
+        switch_wlan_a3_radio_tx_wake();
 }
 
 void SwitchWLAN::disableMsi()
 {
+    exitCoalesceLocked(false);
     if (msi_ && msiEnabled_) {
         msi_->disable();
         msiEnabled_ = false;
@@ -710,7 +792,7 @@ void SwitchWLAN::attachInterrupt()
             msi_->enable();
             msiEnabled_ = true;
         }
-        return;  // one owner per INTID: kept across chip recoveries
+        return;
     }
     IOService *nub = switch_interrupt_nub(kMsiIntid, false);
     msi_ = nub ? IOInterruptEventSource::interruptEventSource(this, &SwitchWLAN::msiFired, nub, 0) : nullptr;
@@ -723,18 +805,12 @@ void SwitchWLAN::attachInterrupt()
     msiEnabled_ = true;
 }
 
-// Work loop. Scan results into the table; the events a join or a joined station follows, and EAPOL frames, to the
-// worker.
 void SwitchWLAN::onEvent(void *context, const swlan::Event &event)
 {
     auto *self = static_cast<SwitchWLAN *>(context);
-    // WLC_E_IF about any interface but the station's (in the header or in wl_event_data_if_t's ifidx/bssidx)
     const bool otherIf =
         event.type == E_IF && ((event.ifidx != 0u) || (event.bsscfgidx != 0u) ||
                                (event.length >= 5 && ((event.data[0] != 0u) || (event.data[3] != 0u))));
-    // received action frames on the AWDL interface (brcmfmac finds the interface by the header's bsscfgidx, we take
-    // either field), or any whose body is an AWDL action frame (en0 uses no action frames): the first of those not
-    // on the AWDL interface's indices names the fields this firmware fills, once
     bool awdlFrame = false;
     if (event.type == E_ACTION_FRAME_RX && self->awdlOpen_) {
         const bool onAwdl = ((event.ifidx != 0u) && event.ifidx == self->awdlIfidx_) ||
@@ -759,18 +835,17 @@ void SwitchWLAN::onEvent(void *context, const swlan::Event &event)
     case E_ESCAN_RESULT:
         self->escanResult(event);
         break;
-    case E_EAPOL_MSG: {
-        // The EAPOL PDU alone: as the Ethernet frame the supplicant takes (sender, then the PAE ethertype).
-        uint8_t frame[512] = {};
-        const size_t n = event.length < sizeof(frame) - 14 ? event.length : sizeof(frame) - 14;
-        memcpy(frame, self->mac_, 6);
-        memcpy(frame + 6, event.addr, 6);
-        frame[12] = swlan::wpa::kEthPae >> 8;
-        frame[13] = swlan::wpa::kEthPae & 0xFF;
-        memcpy(frame + 14, event.data, n);
-        self->pushEapol(frame, 14 + n);
+    case E_RSSI:
+        if (event.length >= 4) {
+            const int32_t rssi = static_cast<int32_t>(swlan::be32(event.data));
+            const int8_t clamped = clampDbm(rssi);
+            self->status_.signal_dbm = clamped;
+            if (self->current_)
+                self->current_->signal_dbm = clamped;
+            if (self->status_.state == SWLAN_STA_UP)
+                switch_wlan_net_lqm(clamped);
+        }
         break;
-    }
     case E_SET_SSID:
     case E_JOIN:
     case E_AUTH:
@@ -779,16 +854,16 @@ void SwitchWLAN::onEvent(void *context, const swlan::Event &event)
     case E_ASSOC:
     case E_DISASSOC:
     case E_DISASSOC_IND:
-    case E_LINK: {
-        FwEvent &e = self->fwEvents_[(self->fwHead_ + self->fwCount_) % 16];
-        if (self->fwCount_ == 16) {
-            self->fwHead_ = (self->fwHead_ + 1) % 16;  // oldest dropped
-        } else {
-            ++self->fwCount_;
-        }
-        e = {event.type, event.status, event.reason, event.flags, {}};
+    case E_LINK:
+    case E_ROAM:
+    case E_PSK_SUP: {
+        FwEvent e = {event.type, event.status, event.reason, event.flags, {}, false, {}};
         memcpy(e.addr, event.addr, 6);
-        self->kick();
+        if (event.type == E_PSK_SUP && event.length >= sizeof(switch_a3_sup_event)) {
+            memcpy(&e.sup, event.data, sizeof(switch_a3_sup_event));
+            e.hasSup = e.sup.magic == SWITCH_A3_SUP_EVENT_MAGIC;
+        }
+        self->handleLinkEvent(e);
         break;
     }
     default:
@@ -796,39 +871,16 @@ void SwitchWLAN::onEvent(void *context, const swlan::Event &event)
     }
 }
 
-void SwitchWLAN::pushEapol(const uint8_t *frame, size_t length)
-{
-    if (length > sizeof(eapol_[0].frame))
-        return;
-    if (eapolCount_ == kEapolMax) {
-        ++eapolDropped_;
-        return;
-    }
-    EapolFrame &f = eapol_[(eapolHead_ + eapolCount_++) % kEapolMax];
-    f.length = static_cast<uint16_t>(length);
-    memcpy(f.frame, frame, length);
-    kick();
-}
-
-// Work loop: a received frame. EAPOL to the supplicant, the rest to en0 once joined (a station has no carrier
-// before that).
 void SwitchWLAN::onFrame(void *context, const uint8_t *frame, size_t length, uint8_t ifidx, uint8_t kind)
 {
     auto *self = static_cast<SwitchWLAN *>(context);
-    if (kind == BCM_MSGBUF_RX_FRAME_802_11) {  // monitor mode's: only the soft AWDL backend asks for it
-#if DEVELOPMENT || DEBUG
-        switch_wlan_a3_tx_probe_observe(frame, length);
-#endif
+    if (kind == BCM_MSGBUF_RX_FRAME_802_11) {
         if (switch_wlan_a3_radio_frame(frame, length))
             return;
-        if (self->awdlOpen_) {
-            switch_wlan_soft_frame(frame, length);
-        } else {
-            ++self->awdlRxDropped_;
-        }
+        ++self->awdlRxDropped_;
         return;
     }
-    if (ifidx) {  // another firmware interface: AWDL's, while it is open
+    if (ifidx) {
         if (self->awdlOpen_ && self->awdlRxFn_ && static_cast<int>(ifidx) == self->awdlIfidx_) {
             self->awdlRxFn_(self->awdlRxCtx_, frame, length);
         } else {
@@ -836,12 +888,8 @@ void SwitchWLAN::onFrame(void *context, const uint8_t *frame, size_t length, uin
         }
         return;
     }
-    if (swlan::wpa::isEapol(frame, length)) {
-        self->pushEapol(frame, length);
+    if (swlan::sec::isEapol(frame, length) || switch_be16(frame + 12) == kEthPLinkCtl)
         return;
-    }
-    if (((static_cast<unsigned>(frame[12]) << 8) | frame[13]) == kEthPLinkCtl)
-        return;  // firmware event frames take the event path
     if (self->status_.state == SWLAN_STA_UP && self->events_ && self->events_->rx) {
         ++self->rxToStack_;
         ++(frame[0] & 1 ? self->rxGroup_ : self->rxUnicast_);
@@ -850,9 +898,39 @@ void SwitchWLAN::onFrame(void *context, const uint8_t *frame, size_t length, uin
     }
 }
 
-// brcmf_escan_result_le: buflen, version, sync id, BSS count, then brcmf_bss_info_le records. A late record of a
-// scan given up (abortScan, its final "aborted" one above all) would end the current scan early and empty: dropped
-// by its sync id.
+bool SwitchWLAN::onFrameLoan(void *context, uint8_t *base, uint32_t offset, size_t length, size_t bufferSize,
+                             uint32_t id, uint8_t ifidx, uint8_t kind, swlan::Msgbuf::RxReleaseFn release,
+                             void *releaseContext)
+{
+    if (kind == BCM_MSGBUF_RX_FRAME_802_11)
+        return switch_wlan_a3_radio_rx_eth_loan(base, offset, length, bufferSize, id, release, releaseContext);
+    auto *self = static_cast<SwitchWLAN *>(context);
+    if (ifidx != 0)
+        return false;
+    const uint8_t *frame = base + offset;
+    if (swlan::sec::isEapol(frame, length) || switch_be16(frame + 12) == kEthPLinkCtl)
+        return false;
+    if (self->status_.state != SWLAN_STA_UP || !self->events_ || !self->events_->rx_loan)
+        return false;
+    if (!self->events_->rx_loan(base, offset, length, bufferSize, id, release, releaseContext))
+        return false;
+    ++self->rxToStack_;
+    ++(frame[0] & 1 ? self->rxGroup_ : self->rxUnicast_);
+    self->rxBytes_ += length;
+    return true;
+}
+
+void SwitchWLAN::onRxFlush(void *context)
+{
+    auto *self = static_cast<SwitchWLAN *>(context);
+    if (!self->statsTimerArmed_ && self->status_.state == SWLAN_STA_UP)
+        self->armStatsTimerLocked();
+    if (const swlan_events *events = self->events_) {
+        if (events->rx_flush)
+            events->rx_flush();
+    }
+}
+
 void SwitchWLAN::escanResult(const swlan::Event &event)
 {
     const uint8_t *data = event.data;
@@ -873,12 +951,11 @@ void SwitchWLAN::escanResult(const swlan::Event &event)
     if (event.status != kStatusPartial) {
         scanStatus_ = event.status;
         scanDone_ = true;
-        kick();
+        if (scanning_)
+            finishScan();
     }
 }
 
-// Into the scan table (gate held). A network seen again keeps its strongest record, or a fresh one after a second;
-// a new one takes a free slot, or the weakest network's once the table is full (when it is stronger).
 void SwitchWLAN::keepBss(const swlan_bss &s, uint64_t now)
 {
     unsigned k = 0;
@@ -901,378 +978,420 @@ void SwitchWLAN::keepBss(const swlan_bss &s, uint64_t now)
     bssSeenNs_[k] = now;
 }
 
-// ---- firmware commands -------------------------------------------------------------------------------------------
-
-// One ioctl under the gate: posted, then the gate released while the MSI path delivers the answer. A timeout
-// with the chip still signalling (or the AFI's MSI latch set) after a short grace period means the interrupt
-// never reached the CPU: panic. A timeout with nothing pending is the firmware's silence: reported, not fatal.
-IOReturn SwitchWLAN::ioctlGated(OSObject *owner, void *argument, void *, void *, void *)
+bool SwitchWLAN::handleBootStep(swlan::StepStatus s, uint32_t waitMs, const char *stage)
 {
-    auto *self = static_cast<SwitchWLAN *>(owner);
-    // commandSleep drops the gate while the firmware owns the shared ioctl buffers.
-    while (self->ioctlBusy_)
-        self->gate_->commandSleep(&self->ioctlBusy_, THREAD_UNINT);
-    self->ioctlBusy_ = true;
-    const IOReturn result = ioctlLocked(owner, argument, nullptr, nullptr, nullptr);
-    self->ioctlBusy_ = false;
-    self->gate_->commandWakeup(&self->ioctlBusy_);
-    return result;
-}
-
-IOReturn SwitchWLAN::ioctlLocked(OSObject *owner, void *argument, void *, void *, void *)
-{
-    auto *self = static_cast<SwitchWLAN *>(owner);
-    auto *call = static_cast<Call *>(argument);
-    call->ok = false;
-    if (!self->recovery_.canSubmit(self->up_, self->gone_, self->halted_)) {
-        const char *state = self->halted_                 ? "firmware halted"
-                            : self->recovery_.requested() ? "recovery pending"
-                                                          : "not up";
-        if (self->gone_)
-            state = "gone from the bus";
-        snprintf(self->why_, sizeof(self->why_), "chip %s", state);
-        return kIOReturnNotReady;
-    }
-#if DEVELOPMENT || DEBUG
-    constexpr char probeIovar[] = SWITCH_A3_CONTROL_IOVAR;
-    if (call->cmd == WLC_GET_VAR && call->length >= sizeof probeIovar + sizeof(switch_a3_control) &&
-        !memcmp(call->data, probeIovar, sizeof probeIovar)) {
-        switch_a3_control request = {};
-        memcpy(&request, call->data + sizeof probeIovar, sizeof request);
-        if ((request.request_id & 0xf0000000u) == 0x90000000u) {
-            swlan_awdl_state state = {};
-            switch_wlan_a3_radio_state(&state);
-            const switch_wlan_a3_probe_driver_state radio = {state.generation, state.clock.epoch, self->up_,
-                                                             self->powerOn_,   self->gone_,       self->halted_,
-                                                             self->awdlOpen_};
-            if (!switch_wlan_a3_probe_control_allowed(self->awdlProbeLease_, radio, request)) {
-                snprintf(self->why_, sizeof self->why_, "stale A3 qualification lease");
-                return kIOReturnNotReady;
-            }
-        }
-    }
-#endif
-    if (!self->mb_.ioctlSubmit(call->cmd, call->ifidx, call->data, call->length, call->outLength, self->why_,
-                               sizeof(self->why_)))
-        return kIOReturnNoResources;
-    const uint64_t started = swlan::nowNs();
-    uint64_t deadline = deadlineIn(kIoctlTimeoutMs);
-    while (!self->mb_.replyReady() && !self->gone_ && !self->halted_) {
-        if (self->gate_->commandSleep(&self->mb_, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
-            break;
-    }
-    if (!self->mb_.replyReady()) {
-        uint32_t mailboxInt = 0;
-        uint32_t mailboxMask = 0;
-        bool mailboxAvailable = self->recovery_.canService(self->up_, self->gone_, self->halted_);
-        if (mailboxAvailable && (self->mb_.chipSignalling(&mailboxInt, &mailboxMask) || self->pcie_.msiPending())) {
-            deadline = deadlineIn(kRecheckMs);
-            while (!self->mb_.replyReady() && self->recovery_.canService(self->up_, self->gone_, self->halted_) &&
-                   self->gate_->commandSleep(&self->mb_, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
-            }
-            mailboxAvailable = self->recovery_.canService(self->up_, self->gone_, self->halted_);
-            if (!self->mb_.replyReady() && mailboxAvailable &&
-                (self->mb_.chipSignalling(&mailboxInt, &mailboxMask) || self->pcie_.msiPending())) {
-                char gic[160];
-                char state[200];
-                switch_interrupt_describe(kMsiIntid, gic, sizeof(gic));
-                self->pcie_.describe(state, sizeof(state));
-                panic(
-                    "SwitchWLAN: chip interrupt not delivered: mailbox int %08x mask %08x, %u MSIs so far; %s; GIC %s",
-                    mailboxInt, mailboxMask, static_cast<unsigned>(self->interrupts_), state, gic);
-            }
-        }
-        if (!self->mb_.replyReady()) {
-            char console[200];
-            char mailbox[96];
-            if (mailboxAvailable) {
-                snprintf(mailbox, sizeof mailbox, "int %08x mask %08x", mailboxInt, mailboxMask);
-                self->chip_.consoleTail(console, sizeof(console));
-            } else {
-                snprintf(mailbox, sizeof mailbox, "unavailable (chip %s)",
-                         self->gone_     ? "gone"
-                         : self->halted_ ? "halted"
-                                         : "not up");
-                snprintf(console, sizeof console, "unavailable");
-            }
-            snprintf(self->why_, sizeof(self->why_),
-                     "no answer to ioctl %u after %llu ms (mailbox %s, %u "
-                     "MSIs); console: %s",
-                     call->cmd, static_cast<unsigned long long>((swlan::nowNs() - started) / 1000000), mailbox,
-                     static_cast<unsigned>(self->interrupts_), console);
-            // A timeout does not return DMA ownership; reset the chip before another ioctl can reuse the buffer.
-            self->recovery_.request();
-            self->kick();
-            return kIOReturnTimeout;
-        }
-    }
-    if (self->mb_.replyStatus()) {
-        call->fwStatus = self->mb_.replyStatus();
-        snprintf(self->why_, sizeof(self->why_), "ioctl %u: firmware error %d", call->cmd, self->mb_.replyStatus());
-        return kIOReturnError;
-    }
-    if (call->out) {
-        const size_t n = self->mb_.replyLength() < call->outLength ? self->mb_.replyLength() : call->outLength;
-        memcpy(call->out, self->mb_.replyData(), n);
-        if (call->outReturned)
-            *call->outReturned = n;
-    }
-    call->ok = true;
-    return kIOReturnSuccess;
-}
-
-bool SwitchWLAN::ioctl(uint32_t cmd, const uint8_t *data, size_t length, size_t outLength, uint8_t *out,
-                       size_t *outReturned)
-{
-    return ioctlOn(0, cmd, data, length, outLength, out, outReturned, nullptr);
-}
-
-bool SwitchWLAN::ioctlOn(uint8_t ifidx, uint32_t cmd, const uint8_t *data, size_t length, size_t outLength,
-                         uint8_t *out, size_t *outReturned, int16_t *fwStatus)
-{
-    if (outReturned)
-        *outReturned = 0;
-    if (fwStatus)
-        *fwStatus = 0;
-    if (loop_->onThread())
+    if (s == swlan::StepStatus::kWaitMs) {
+        stepTimer_->setTimeoutMS(waitMs);
         return false;
-    Call call = {cmd, data, length, outLength, out, outReturned, false, ifidx, 0};
-    gate_->runAction(&SwitchWLAN::ioctlGated, &call);
-    if (fwStatus)
-        *fwStatus = call.ok ? 0 : call.fwStatus;
-    return call.ok;
-}
-
-// brcmf_fil_iovar_data_get / _set: the variable's name, NUL, then the value.
-bool SwitchWLAN::getVar(const char *name, uint8_t *out, size_t outLength, size_t *returned)
-{
-    return ioctl(WLC_GET_VAR, reinterpret_cast<const uint8_t *>(name), strlen(name) + 1, outLength, out, returned);
-}
-
-// The same with a parameter after the name (brcmf_fil_bsscfg_data_get's buffer: sta_info takes the station's address).
-bool SwitchWLAN::getVarWith(const char *name, const void *param, size_t paramLength, uint8_t *out, size_t outLength,
-                            size_t *returned)
-{
-    uint8_t request[64];
-    const size_t nameLength = strlen(name) + 1;
-    if (nameLength + paramLength > sizeof(request))
-        return false;
-    memcpy(request, name, nameLength);
-    memcpy(request + nameLength, param, paramLength);
-    return ioctl(WLC_GET_VAR, request, nameLength + paramLength, outLength, out, returned);
-}
-
-bool SwitchWLAN::setVar(const char *name, const void *value, size_t length)
-{
-    uint8_t request[256];
-    const size_t nameLength = strlen(name) + 1;
-    if (nameLength + length > sizeof(request))
-        return false;
-    memcpy(request, name, nameLength);
-    if (length)
-        memcpy(request + nameLength, value, length);
-    return ioctl(WLC_SET_VAR, request, nameLength + length, 0, nullptr, nullptr);
-}
-
-bool SwitchWLAN::cmdInt(uint32_t cmd, uint32_t value)
-{
-    uint8_t le[4];
-    swlan::put32(le, value);
-    return ioctl(cmd, le, sizeof(le), 0, nullptr, nullptr);
-}
-
-void SwitchWLAN::setMpc(bool enabled)
-{
-    const uint8_t value[4] = {static_cast<uint8_t>(enabled ? 1 : 0), 0, 0, 0};
-    if (!setVar("mpc", value, sizeof(value)))
-        IOLog("SwitchWLAN: mpc %u refused: %s\n", enabled ? 1u : 0u, why_);
-}
-
-// nxk wl.rs `init` (brcmf_c_preinit_dcmds, brcmf_config_dongle): our address, the events handled, station mode,
-// no power saving, no firmware roaming (it would start a key handshake with another access point behind the
-// supplicant's back; wifid decides on roams), en0's multicast groups (multicastApply), brcmf's join preference
-// (brcmf_c_set_joinpref_default: by RSSI, 5 GHz counted 8 dB better; the firmware picks the access point when wifid
-// names none, and without it r4a sat on 2.4 GHz at -45 dBm next to the same network's 5 GHz at -44, sharing the air
-// with Bluetooth), interface up; then the regulatory domain.
-bool SwitchWLAN::radioInit()
-{
-    const uint8_t on[4] = {1, 0, 0, 0};
-    // brcmf_join_pref_params {type, length, RSSI gain, band}: RSSI_DELTA (4) +8 dB on WLC_BAND_5G (1), then RSSI (1)
-    const uint8_t joinPref[8] = {4, 2, 8, 1, 1, 2, 0, 0};
-    bool awdl = false;
-    locked([&] {
-        awdl = awdlOpen_;
-    });  // after a recovery an open AWDL keeps its events
-    if (!setVar("cur_etheraddr", mac_, 6) || !setEventMask(awdl) || !cmdInt(WLC_SET_INFRA, 1) || !cmdInt(WLC_SET_PM, 0))
-        return false;
-    if (awdl)
-        setMpc(false);
-    if (!setVar("roam_off", on, sizeof(on)))
-        IOLog("SwitchWLAN: roam_off refused: %s\n", why_);
-    multicastApply();
-    if (!setVar("join_pref", joinPref, sizeof(joinPref)))
-        IOLog("SwitchWLAN: join_pref refused: %s\n", why_);
-    if (!cmdInt(WLC_UP, 1))
-        return false;
-    coexBringUp();
-    coexConfigure();
-    uint8_t country[12] = {};
-    size_t n = 0;
-    char abbrev[5] = "?";
-    char code[5] = "?";
-    if (getVar("country", country, sizeof(country), &n) && n >= 12) {
-        memcpy(abbrev, country, 4);
-        abbrev[4] = 0;
-        memcpy(code, country + 8, 4);
-        code[4] = 0;
     }
-    IOLog("SwitchWLAN: radio up, MAC %02x:%02x:%02x:%02x:%02x:%02x, country %s/%d (%s)\n", mac_[0], mac_[1], mac_[2],
-          mac_[3], mac_[4], mac_[5], abbrev, static_cast<int>(swlan::le32(country + 4)), code);
-#if DEVELOPMENT || DEBUG
-    switch_a3_caps a3 = {};
-    size_t a3Length = 0;
-    if (getVar(SWITCH_A3_CAPS_IOVAR, reinterpret_cast<uint8_t *>(&a3), sizeof a3, &a3Length) && a3Length == sizeof a3) {
-        switch_wlan_a3_radio_attach(&a3, mac_, awdlD11n(), mb_.awdlFirstRing(), mb_.awdlRingCount());
-        IOLog("SwitchWLAN: A3 backend: status %u, registration %d, features %#x\n", a3.status, a3.register_status,
-              a3.features);
-    }
-    switch_wlan_probe_attached(probeRead);
-#endif
-    if (capAwdl_ && !switch_wlan_a3_radio_present())
-        awdlProbe();
-    locked([&] {
-        status_.state = powerOn_ ? SWLAN_STA_IDLE : SWLAN_STA_OFF;
-        status_.power = powerOn_;
-    });
-    if (!powerOn_) {
-        switch_wlan_a3_radio_power(false);
-        cmdInt(WLC_DOWN, 1);
+    if (s == swlan::StepStatus::kFailed) {
+        bootFail(stage);
+        return false;
     }
     return true;
 }
 
-// ---- bring-up, watchdog, recovery --------------------------------------------------------------------------------
-
-// Chip identity, firmware download and start, rings, MSI: shared by the first bring-up and every recovery.
-bool SwitchWLAN::bootChip(const char **stage)
+void SwitchWLAN::startBringUp()
 {
-    *stage = "chip";
-    if (!chip_.attach(&pcie_, ep_.bar0, ep_.bar2, why_, sizeof(why_)))
-        return false;
-    static uint8_t nvram[4096];
-    const size_t nvramLength =
-        swlan::nvramConvert(switch_wlan_fw_nvram, switch_wlan_fw_nvram_size, nvram, sizeof(nvram));
-    *stage = "firmware";
-    if (!nvramLength) {
-        snprintf(why_, sizeof(why_), "NVRAM (%llu bytes of text) does not convert", switch_wlan_fw_nvram_size);
-        return false;
+    IOLog("SwitchWLAN: starting, bringing up PCIe port 1\n");
+    bootIsRecovery_ = false;
+    bootAfterSleep_ = false;
+    bootPhase_ = BootPhase::kPcie;
+    bootEp_ = {};
+    uint32_t waitMs = 0;
+    if (handleBootStep(pcie_.startBringUp(bootEp_, why_, sizeof(why_), waitMs), waitMs, "PCIe"))
+        stepBoot();
+}
+
+void SwitchWLAN::startRecover(bool afterSleep)
+{
+    up_ = false;
+    syncTxAccept();
+    failAllIoctls();
+    disableMsi();
+    bootIsRecovery_ = true;
+    bootAfterSleep_ = afterSleep;
+    bootPhase_ = BootPhase::kPcie;
+    bootEp_ = {};
+    uint32_t waitMs = 0;
+    const auto s = afterSleep ? pcie_.startBringUp(bootEp_, why_, sizeof(why_), waitMs)
+                              : pcie_.startRestart(bootEp_, why_, sizeof(why_), waitMs);
+    if (handleBootStep(s, waitMs, "PCIe"))
+        stepBoot();
+}
+
+void SwitchWLAN::bootFail(const char *stage)
+{
+    stepTimer_->cancelTimeout();
+    failAllIoctls();
+    if (!bootIsRecovery_) {
+        bootPhase_ = BootPhase::kIdle;
+        IOLog("SwitchWLAN: stopped at %s: %s\n", stage, why_);
+        return;
     }
-    if (!chip_.boot(switch_wlan_fw_image, switch_wlan_fw_image_size, nvram, nvramLength, why_, sizeof(why_)))
-        return false;
-    *stage = "rings";
-    if (!mb_.attach(&chip_, &SwitchWLAN::onEvent, &SwitchWLAN::onFrame, this, why_, sizeof(why_)))
-        return false;
+    disableMsi();
+    if (bootAfterSleep_)
+        sleptRecover_ = true;
+    IOLog("SwitchWLAN: recovery failed (%s): %s; next try in %u s\n", stage, why_, retryBackoffMs_ / 1000);
+    bootPhase_ = BootPhase::kRecoverWait;
+    stepTimer_->setTimeoutMS(retryBackoffMs_);
+    retryBackoffMs_ = retryBackoffMs_ * 2 > kRetryMaxMs ? kRetryMaxMs : retryBackoffMs_ * 2;
+}
+
+void SwitchWLAN::stepBoot()
+{
+    if (sleepPhase_ != SleepPhase::kAwake)
+        return;
+    if (bootPhase_ == BootPhase::kRecoverWait) {
+        const bool afterSleep = sleptRecover_;
+        sleptRecover_ = false;
+        startRecover(afterSleep);
+        return;
+    }
+    if (bootPhase_ == BootPhase::kPcie) {
+        uint32_t waitMs = 0;
+        if (bootEp_.vendor == 0 && !handleBootStep(pcie_.step(bootEp_, why_, sizeof(why_), waitMs), waitMs, "PCIe"))
+            return;
+        if (!bootIsRecovery_) {
+            IOLog("SwitchWLAN: PCIe link up on port 1 (Gen%u x%u, MPS %u MRRS %u%s%s): %04x:%04x, BAR0 %#x BAR2 %#x\n",
+                  bootEp_.linkSpeed, bootEp_.linkWidth, bootEp_.mpsBytes, bootEp_.mrrsBytes,
+                  bootEp_.relaxedOrdering ? " RO" : "", bootEp_.extTag ? " ExtTag" : "", bootEp_.vendor, bootEp_.device,
+                  bootEp_.bar0, bootEp_.bar2);
+            if (bootEp_.vendor != 0x14E4 || bootEp_.device != 0x43EC) {
+                snprintf(why_, sizeof(why_), "endpoint %04x:%04x is not the BCM4356 (14e4:43ec)", bootEp_.vendor,
+                         bootEp_.device);
+                bootFail("PCIe");
+                return;
+            }
+            ep_ = bootEp_;
+        } else if (bootEp_.bar0 != ep_.bar0 || bootEp_.bar2 != ep_.bar2) {
+            snprintf(why_, sizeof(why_), "BARs moved to %#x and %#x", bootEp_.bar0, bootEp_.bar2);
+            bootFail("PCIe");
+            return;
+        }
+        if (!chip_.attach(&pcie_, ep_.bar0, ep_.bar2, why_, sizeof(why_))) {
+            bootFail("chip");
+            return;
+        }
+        nvramLen_ = swlan::nvramConvert(switch_wlan_fw_nvram, switch_wlan_fw_nvram_size, nvramBuf_, 4096);
+        if (!nvramLen_) {
+            snprintf(why_, sizeof(why_), "NVRAM (%llu bytes of text) does not convert", switch_wlan_fw_nvram_size);
+            bootFail("firmware");
+            return;
+        }
+        bootPhase_ = BootPhase::kChipBoot;
+        if (handleBootStep(chip_.startBoot(switch_wlan_fw_image, switch_wlan_fw_image_size, nvramBuf_, nvramLen_, why_,
+                                           sizeof(why_), waitMs),
+                           waitMs, "firmware"))
+            bootAttachRingsAndMsi();
+        return;
+    }
+    if (bootPhase_ == BootPhase::kChipBoot) {
+        uint32_t waitMs = 0;
+        if (handleBootStep(chip_.stepBoot(why_, sizeof(why_), waitMs), waitMs, "firmware"))
+            bootAttachRingsAndMsi();
+    }
+}
+
+void SwitchWLAN::bootAttachRingsAndMsi()
+{
+    mb_.setRxLoanHandler(&SwitchWLAN::onFrameLoan);
+    mb_.setRxFlushHandler(&SwitchWLAN::onRxFlush);
+    if (!mb_.attach(&chip_, &SwitchWLAN::onEvent, &SwitchWLAN::onFrame, this, why_, sizeof(why_))) {
+        bootFail("rings");
+        return;
+    }
     char layout[200];
     mb_.describe(layout, sizeof(layout));
     IOLog("SwitchWLAN: msgbuf: %s\n", layout);
-    *stage = "MSI";
-    if (!pcie_.msiEnable(mb_.msiPA(), why_, sizeof(why_)))
-        return false;
+    if (!pcie_.msiEnable(mb_.msiPA(), why_, sizeof(why_))) {
+        bootFail("MSI");
+        return;
+    }
     attachInterrupt();
-    locked([&] {
-        gone_ = halted_ = false;
-        recovery_.reset();
-        up_ = true;
-        mb_.enableInterrupts();
-    });
-    *stage = "ioctl ver";
-    uint8_t ver[256] = {};
-    size_t n = 0;
-    if (!getVar("ver", ver, sizeof(ver) - 1, &n))
-        return false;
-    for (size_t i = 0; i < n; ++i) {
-        if (!ver[i] || ver[i] == '\n') {
-            ver[i] = 0;
-            break;
-        }
-        if (ver[i] < 0x20 || ver[i] >= 0x7F)
-            ver[i] = '?';
-    }
-    IOLog("SwitchWLAN: firmware: %s (%llu MSIs so far)\n", reinterpret_cast<const char *>(ver),
-          static_cast<unsigned long long>(interrupts_));
-    // The chanspec layout (brcmf_cfg80211_attach's BRCMF_C_GET_VERSION): d11ac unless the firmware says d11n.
-    uint8_t io[4] = {};
-    size_t ioLength = 0;
-    if (ioctl(WLC_GET_VERSION, nullptr, 0, sizeof(io), io, &ioLength) && ioLength >= 4)
-        iotype_ = swlan::le32(io) == SWLAN_IOTYPE_D11N ? SWLAN_IOTYPE_D11N : SWLAN_IOTYPE_D11AC;
-    // This image appends "awdl" to cap unconditionally; the creation API must establish usable native support.
-    uint8_t cap[768] = {};
-    size_t capLength = 0;
-    if (getVar("cap", cap, sizeof(cap) - 1, &capLength)) {
-        for (size_t i = 0; i < capLength; ++i) {
-            if (!cap[i])
-                break;
-            if (cap[i] < 0x20 || cap[i] >= 0x7F)
-                cap[i] = ' ';
-        }
-        IOLog("SwitchWLAN: firmware capabilities: %s\n", reinterpret_cast<const char *>(cap));
-        // the firmware's own AWDL (r7p8: present on 7.35.252.108); its iovars are probed after the bring-up
-        capAwdl_ = false;
-        for (size_t i = 0; i + 4 <= capLength && cap[i]; ++i) {
-            if (!memcmp(cap + i, "awdl", 4) && (i == 0 || cap[i - 1] == ' ') && (cap[i + 4] == ' ' || !cap[i + 4]))
-                capAwdl_ = true;
-        }
-        __atomic_store_n(&capRead_, true, __ATOMIC_RELEASE);
-    } else {
-        IOLog("SwitchWLAN: firmware capabilities not read: %s\n", why_);
-    }
-    *stage = "radio setup";
-    return radioInit();
+    gone_ = halted_ = false;
+    recovery_.reset();
+    up_ = true;
+    mb_.enableInterrupts();
+    bootPhase_ = BootPhase::kVer;
+    getVarAsync(
+        "ver", 255, [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *reply, size_t n, uint64_t, uint64_t, void *) {
+            if (self->bootPhase_ != BootPhase::kVer)
+                return;
+            if (!ok) {
+                self->bootFail("ioctl ver");
+                return;
+            }
+            char ver[256] = {};
+            const size_t len = n < sizeof(ver) - 1 ? n : sizeof(ver) - 1;
+            for (size_t i = 0; i < len; ++i) {
+                if (!reply[i] || reply[i] == '\n')
+                    break;
+                ver[i] = (reply[i] >= 0x20 && reply[i] < 0x7F) ? static_cast<char>(reply[i]) : '?';
+            }
+            IOLog("SwitchWLAN: firmware: %s (%llu MSIs so far)\n", ver,
+                  static_cast<unsigned long long>(self->interrupts_));
+            self->bootPhase_ = BootPhase::kVersion;
+            self->ioctlAsync(
+                0, WLC_GET_VERSION, nullptr, 0, 4,
+                [](SwitchWLAN *s, bool okV, int16_t, const uint8_t *r, size_t rn, uint64_t, uint64_t, void *) {
+                    if (s->bootPhase_ != BootPhase::kVersion)
+                        return;
+                    if (okV && rn >= 4)
+                        s->iotype_ = swlan::le32(r) == SWLAN_IOTYPE_D11N ? SWLAN_IOTYPE_D11N : SWLAN_IOTYPE_D11AC;
+                    s->capEn0Offload_ = false;
+                    s->en0OffloadRefused_ = false;
+                    s->en0WowMode_ = false;
+                    s->bootPhase_ = BootPhase::kCap;
+                    s->getVarAsync(
+                        "cap", 767,
+                        [](SwitchWLAN *w, bool okC, int16_t, const uint8_t *cr, size_t cn, uint64_t, uint64_t, void *) {
+                            if (w->bootPhase_ != BootPhase::kCap)
+                                return;
+                            if (okC) {
+                                char cap[768] = {};
+                                const size_t clen = cn < sizeof(cap) - 1 ? cn : sizeof(cap) - 1;
+                                for (size_t i = 0; i < clen; ++i) {
+                                    if (!cr[i])
+                                        break;
+                                    cap[i] = (cr[i] >= 0x20 && cr[i] < 0x7F) ? static_cast<char>(cr[i]) : ' ';
+                                }
+                                IOLog("SwitchWLAN: firmware capabilities: %s\n", cap);
+                                w->capAwdl_ = swlan_cap_has(cr, cn, "awdl");
+                                __atomic_store_n(&w->capRead_, true, __ATOMIC_RELEASE);
+                            } else {
+                                IOLog("SwitchWLAN: firmware capabilities not read: %s\n", w->why_);
+                            }
+                            w->startRadioInit();
+                        });
+                });
+        });
 }
 
-bool SwitchWLAN::bringUp()
+void SwitchWLAN::startRadioInit()
 {
-    IOLog("SwitchWLAN: starting, bringing up PCIe port 1\n");
-    if (!pcie_.bringUp(ep_, why_, sizeof(why_))) {
-        stop("PCIe");
-        return false;
-    }
-    IOLog("SwitchWLAN: PCIe link up on port 1 (Gen%u x%u): %04x:%04x, BAR0 %#x BAR2 %#x\n", ep_.linkSpeed,
-          ep_.linkWidth, ep_.vendor, ep_.device, ep_.bar0, ep_.bar2);
-    if (ep_.vendor != 0x14E4 || ep_.device != 0x43EC) {
-        snprintf(why_, sizeof(why_), "endpoint %04x:%04x is not the BCM4356 (14e4:43ec)", ep_.vendor, ep_.device);
-        stop("PCIe");
-        return false;
-    }
-    const char *stage = "chip";
-    if (!bootChip(&stage)) {
-        stop(stage);
-        return false;
-    }
-    IOLog("SwitchWLAN: BCM%x rev %u, %u cores, RAM %u KiB at %#x\n", chip_.id(), chip_.rev(), chip_.coreCount(),
-          chip_.ramSize() / 1024, chip_.ramBase());
-    return true;
+    bootPhase_ = BootPhase::kRadioInit;
+    radioInitBasicOk_ = true;
+    const auto trackRequired = [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t,
+                                  void *) {
+        if (!ok)
+            self->radioInitBasicOk_ = false;
+    };
+    const uint8_t joinPref[8] = {4, 2, 8, 1, 1, 2, 0, 0};
+    radioTuneMask_ = 0;
+    const auto trackTune = [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t,
+                              void *arg) {
+        if (ok)
+            self->radioTuneMask_ |= static_cast<uint8_t>(reinterpret_cast<uintptr_t>(arg));
+    };
+
+    struct {
+        uint32_t rate_limit_msec;
+        uint8_t num_levels;
+        int8_t levels[8];
+        uint8_t pad[3];
+    } rssiEvt = {1000, 4, {-85, -75, -65, -55, 0, 0, 0, 0}, {0, 0, 0}};
+
+    setVarAsync("cur_etheraddr", mac_, 6, trackRequired);
+    setEventMaskAsync(awdlOpen_, trackRequired);
+    cmdIntAsync(WLC_SET_INFRA, 1, trackRequired);
+    cmdIntAsync(WLC_SET_PM, 0,
+                [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                    if (self->bootPhase_ != BootPhase::kRadioInit)
+                        return;
+                    if (!ok || !self->radioInitBasicOk_) {
+                        self->bootFail("radio setup");
+                        return;
+                    }
+                    memcpy(self->chipMac_, self->mac_, 6);
+                });
+    if (awdlActive_)
+        setMpcAsync(false);
+    setVarU32Async("roam_off", 1u);
+    setVarAsync("rssi_event", &rssiEvt, sizeof(rssiEvt));
+    multicastApplyAsync();
+    arpOffloadInitAsync();
+    pktFilterInitAsync();
+    setVarAsync("join_pref", joinPref, sizeof(joinPref));
+    setVarU32Async("wme_apsd", 0u, trackTune, reinterpret_cast<void *>(uintptr_t{1u << 0}));
+    setVarU32Async("ampdu_rx_factor", 3u, trackTune, reinterpret_cast<void *>(uintptr_t{1u << 1}));
+    srBootOk_ = false;
+    srRefused_ = false;
+#if DEVELOPMENT || DEBUG
+    wowSrState_ = -1;
+#endif
+    setVarU32Async("sr_enable", 1u,
+                   [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                       self->srBootOk_ = ok;
+                       if (!ok) {
+                           self->srRefused_ = true;
+                           IOLog("SwitchWLAN: sr_enable=1 before WLC_UP refused: %s\n", self->why_);
+                       }
+                   });
+    cmdIntAsync(WLC_UP, 1, [](SwitchWLAN *self, bool ok, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+        if (self->bootPhase_ != BootPhase::kRadioInit)
+            return;
+        if (!ok) {
+            self->bootFail("radio setup");
+            return;
+        }
+        const uint8_t m = self->radioTuneMask_;
+        IOLog("SwitchWLAN: radio tuning: wme_apsd=0(%s) ampdu_rx_factor=3(%s) sr_enable=1(%s)\n",
+              (m & (1u << 0)) ? "ok" : "no", (m & (1u << 1)) ? "ok" : "no", self->srBootOk_ ? "ok" : "no");
+        self->bcnLiInitAsync();
+        self->setVarU32Async(
+            "rxchain_pwrsave_enable", 1u,
+            [](SwitchWLAN *s, bool okRx, int16_t, const uint8_t *, size_t, uint64_t, uint64_t, void *) {
+                if (!okRx)
+                    IOLog("SwitchWLAN: rxchain_pwrsave_enable=1 refused: %s\n", s->why_);
+            });
+#if DEVELOPMENT || DEBUG
+        self->coexBringUpAsync();
+        self->getVarAsync(
+            "sr_enable", 4,
+            [](SwitchWLAN *s, bool okSr, int16_t, const uint8_t *r, size_t n, uint64_t, uint64_t, void *) {
+                const int sr = okSr && r && n >= 4 ? static_cast<int>(swlan::le32(r)) : -1;
+                s->wowSrState_ = sr;
+                os_log(OS_LOG_DEFAULT, "SwitchWLAN: sr_enable=%d (pre-up=%u)", sr, s->srBootOk_ ? 1u : 0u);
+            });
+#endif
+        self->coexConfigureAsync();
+        self->bootPhase_ = BootPhase::kCountry;
+        self->getVarAsync(
+            "country", 12,
+            [](SwitchWLAN *s, bool okC, int16_t, const uint8_t *r, size_t rn, uint64_t, uint64_t, void *) {
+                if (s->bootPhase_ != BootPhase::kCountry)
+                    return;
+                char abbrev[5] = "?";
+                char code[5] = "?";
+                int rev = 0;
+                if (okC && rn >= 12) {
+                    memcpy(abbrev, r, 4);
+                    abbrev[4] = 0;
+                    rev = static_cast<int>(swlan::le32(r + 4));
+                    memcpy(code, r + 8, 4);
+                    code[4] = 0;
+                }
+                IOLog("SwitchWLAN: radio up, MAC %02x:%02x:%02x:%02x:%02x:%02x, country %s/%d (%s)\n", s->mac_[0],
+                      s->mac_[1], s->mac_[2], s->mac_[3], s->mac_[4], s->mac_[5], abbrev, rev, code);
+                s->bootPhase_ = BootPhase::kA3Caps;
+                s->getVarAsync(
+                    SWITCH_A3_CAPS_IOVAR, sizeof(switch_a3_caps),
+                    [](SwitchWLAN *w, bool okA, int16_t, const uint8_t *ar, size_t an, uint64_t, uint64_t, void *) {
+                        if (w->bootPhase_ != BootPhase::kA3Caps)
+                            return;
+                        if (okA && an == sizeof(switch_a3_caps)) {
+                            switch_a3_caps a3 = {};
+                            memcpy(&a3, ar, sizeof(a3));
+                            switch_wlan_a3_radio_attach(&a3, w->permMac_, w->awdlD11n(), w->mb_.awdlFirstRing(),
+                                                        w->mb_.awdlRingCount());
+                            if (w->awdlOpen_ && switch_wlan_a3_radio_present() && w->up_ && w->mb_.awdlAvailable()) {
+                                static const uint8_t kMarkerDa[6] = SWITCH_A3_TX_MARKER_BYTES;
+                                (void)w->mb_.awdlOpenMarkerFlow(0, kMarkerDa, w->permMac_);
+                            }
+                            w->capEn0Offload_ = a3.magic == SWITCH_A3_CAPS_MAGIC &&
+                                                a3.version == SWITCH_A3_CAPS_VERSION && a3.size == sizeof(a3) &&
+                                                a3.status == SWITCH_A3_ATTACHED && a3.register_status == 0 &&
+                                                (a3.features & SWITCH_A3_FEATURE_EN0_OFFLOAD) != 0u;
+                            IOLog("SwitchWLAN: A3 backend: status %u, registration %d, features %#x\n", a3.status,
+                                  a3.register_status, a3.features);
+                            if (w->capEn0Offload_)
+                                w->en0OffloadApplyAsync();
+                        }
+                        if (w->capAwdl_ && !switch_wlan_a3_radio_present()) {
+                            w->bootPhase_ = BootPhase::kAwdlProbe;
+                            w->startAwdlProbeAsync();
+                            return;
+                        }
+                        w->finishBootSuccess();
+                    });
+            });
+    });
 }
 
-// Once a second while the chip runs: what no interrupt tells (nxk `check`).
+void SwitchWLAN::finishBootSuccess()
+{
+    bootPhase_ = BootPhase::kIdle;
+    retryBackoffMs_ = kRetryFirstMs;
+    status_.state = powerOn_ ? SWLAN_STA_IDLE : SWLAN_STA_OFF;
+    status_.power = powerOn_;
+    if (!powerOn_) {
+        switch_wlan_a3_radio_power(false);
+        cmdIntAsync(WLC_DOWN, 1);
+    }
+    if (!bootIsRecovery_) {
+        IOLog("SwitchWLAN: BCM%x rev %u, %u cores, RAM %u KiB at %#x\n", chip_.id(), chip_.rev(), chip_.coreCount(),
+              chip_.ramSize() / 1024, chip_.ramBase());
+        bootReadyOnce_ = true;
+        if (!netStarted_ && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) && bootPublishCall_) {
+            memcpy(bootPublishMac_, permMac_, sizeof(bootPublishMac_));
+            bootPublishMsis_ = interrupts_;
+            bootPublishAwdlReady_ = switch_wlan_a3_radio_present() || __atomic_load_n(&capRead_, __ATOMIC_ACQUIRE);
+            bootPublishPending_ = true;
+            netStarted_ = true;
+            thread_call_enter(bootPublishCall_);
+        }
+    } else {
+        ++recoveries_;
+        IOLog("SwitchWLAN: chip back after loss %u\n", losses_);
+        if (haveLast_ && powerOn_ && !joinRequested_) {
+            joinReq_ = last_;
+            joinRequested_ = true;
+        }
+    }
+    armWatchdog();
+    triggerDispatch();
+}
+
+uint32_t SwitchWLAN::watchdogIntervalMs(bool hadTraffic) const
+{
+    if (scanning_ || scanRequested_ || joinFsm_->phase != JoinFsm::Phase::kIdle)
+        return kWatchdogMs;
+    if (hadTraffic || ioctlInFlight_ || ioctlCount_ > 0 || macOp_.phase != MacOpPhase::kIdle || leaveInProgress_ ||
+        powerInProgress_)
+        return kActiveWatchdogMs;
+    return kIdleWatchdogMs;
+}
+
+void SwitchWLAN::armWatchdog()
+{
+    if (!up_ || sleepPhase_ != SleepPhase::kAwake || __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) {
+        if (watchdogTimer_)
+            watchdogTimer_->cancelTimeout();
+        return;
+    }
+    const uint32_t frames = mb_.framesReceived() + mb_.framesSent();
+    watchdogTimer_->setTimeoutMS(watchdogIntervalMs(frames != watchdogFrames_));
+}
+
+void SwitchWLAN::onWatchdogTimer(OSObject *owner, IOTimerEventSource *)
+{
+    auto *self = OSDynamicCast(SwitchWLAN, owner);
+    if (!self)
+        return;
+    self->watchdog();
+    if (self->up_ && self->sleepPhase_ == SleepPhase::kAwake && !__atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE)) {
+        const uint32_t frames = self->mb_.framesReceived() + self->mb_.framesSent();
+        const bool hadTraffic = frames != self->watchdogFrames_;
+        self->watchdogFrames_ = frames;
+        self->watchdogTimer_->setTimeoutMS(self->watchdogIntervalMs(hadTraffic));
+    }
+}
+
 void SwitchWLAN::watchdog()
 {
+    if (!up_ || sleepPhase_ != SleepPhase::kAwake)
+        return;
     char why[400] = {};
-    locked([&] {
-        if (!up_)
-            return;
-        if (recovery_.requested()) {
-            while (!recovery_.canReset(ioctlBusy_))
-                gate_->commandSleep(&ioctlBusy_, THREAD_UNINT);
-            if (!up_)
-                return;
-            snprintf(why, sizeof why, "host requested radio recovery");
+    if (recovery_.requested()) {
+        if (!recovery_.canReset(ioctlInFlight_)) {
+            triggerDispatch();
             return;
         }
-        if (gone_) {
-            snprintf(why, sizeof(why), "chip reads all ones (interrupt)");
-            return;
-        }
+        snprintf(why, sizeof(why), "host requested radio recovery");
+    } else if (gone_) {
+        snprintf(why, sizeof(why), "chip reads all ones (interrupt)");
+    } else {
         const uint32_t flags = chip_.liveFlags();
         if (flags == 0xFFFFFFFF) {
             snprintf(why, sizeof(why), "chip reads all ones");
@@ -1285,1737 +1404,254 @@ void SwitchWLAN::watchdog()
         } else if (!pcie_.endpointDecodes()) {
             snprintf(why, sizeof(why), "chip reset itself (memory decoding off)");
         }
-    });
+    }
     if (why[0])
         lost(why);
 }
 
-// The chip stopped: reported, the rings abandoned (nothing is sent to it until it is back), the link down.
 void SwitchWLAN::lost(const char *why)
 {
-    bool wasUp = false;
-    locked([&] {
-        up_ = false;
-        wasUp = status_.state == SWLAN_STA_UP;
-        status_.state = SWLAN_STA_OFF;
-        ++losses_;
-#if DEVELOPMENT || DEBUG
-        awdlProbeLease_ = {};
-#endif
-    });
-    __atomic_store_n(&gInfraFreq, 0u, __ATOMIC_RELEASE);
+    const bool wasUp = status_.state == SWLAN_STA_UP;
+    up_ = false;
+    status_.state = SWLAN_STA_OFF;
+    status_.phy_mode = 0;
+    linkBestKbps_ = 0;
+    syncTxAccept();
+    ++losses_;
+    awdlActive_ = false;
+    __atomic_store_n(&gSwitchWlanAwdlActive, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSwitchWlanInfraFreq, 0u, __ATOMIC_RELEASE);
+    switch_bluetooth_awdl_changed();
     char state[200];
     pcie_.describe(state, sizeof(state));
     IOLog("SwitchWLAN: chip lost (%u so far): %s [%s]\n", losses_, why, state);
+
+    watchdogTimer_->cancelTimeout();
+    cancelStatsTimerLocked();
+    scanTimer_->cancelTimeout();
+    joinTimer_->cancelTimeout();
+    landingTimer_->cancelTimeout();
+    exitCoalesceLocked(false);
+    failAllIoctls();
+    statsInFlight_ = false;
+    ++arpApply_.gen;
+
     secured_ = false;
-    sup_.wipe();
+    arpoeEnabled_ = false;
+    capEn0Offload_ = false;
+    en0OffloadRefused_ = false;
+    en0WowMode_ = false;
+    pktFilterReady_ = false;
+    keepAliveActive_ = false;
+    wowArpOlSlept_ = false;
+    wowPktFilterSlept_ = false;
+    wowBcnLiSlept_ = false;
+    wowPmSlept_ = false;
+    wowKeepAliveSlept_ = false;
+    srBootOk_ = false;
+    wowKeepAliveMask_ = 0;
+    memset(wowTcpka_, 0, sizeof(wowTcpka_));
+    wowTcpkaCount_ = 0;
+    wowPatternsArmed_ = false;
+#if DEVELOPMENT || DEBUG
+    wowPmDurValid_ = false;
+    wowSrState_ = -1;
+#endif
+    supInfo_ = {};
+
+    if (scanning_) {
+        scanning_ = false;
+        scanStationHeld_ = false;
+        scanForJoin_ = false;
+        if (events_ && events_->scan_done)
+            events_->scan_done();
+    }
+    if (joinFsm_->phase != JoinFsm::Phase::kIdle) {
+        memset(&joinFsm_->params, 0, sizeof(joinFsm_->params));
+        memset(&joinFsm_->plan, 0, sizeof(joinFsm_->plan));
+        joinFsm_->phase = JoinFsm::Phase::kIdle;
+        joinFsm_->stationPaused = false;
+        status_.result = SWLAN_RES_FAILED;
+        if (events_ && events_->connect_done)
+            events_->connect_done(SWLAN_RES_FAILED);
+    }
+    macOp_ = {};
+    macOpStandalone_ = false;
+    leaveInProgress_ = false;
+    powerInProgress_ = false;
+
     if (wasUp && events_ && events_->link_lost)
         events_->link_lost(-1);
-    bool awdl = false;
-    locked([&] {
-        awdl = awdlOpen_;
-        awdlIfidx_ = awdlBssidx_ = -1;  // the firmware's AWDL interface went with it; rings rebuilt at the next attach
-    });
+    const bool awdl = awdlOpen_;
+    awdlIfidx_ = awdlBssidx_ = -1;
     switch_wlan_a3_radio_lost();
-    stationChanges_.reset();
-    scanStationHeld_ = false;
+    resetStationPause();
     if (awdl && awdlLossFn_) {
         const swlan_awdl_event e = {SWLAN_AWDL_CHIP_LOST, 0, 0, 0, 0, 0};
         awdlLossFn_(awdlLossCtx_, &e);
     }
+    if (sleepPhase_ == SleepPhase::kAwake && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE)) {
+        retryBackoffMs_ = kRetryFirstMs;
+        bootPhase_ = BootPhase::kRecoverWait;
+        stepTimer_->setTimeoutMS(kRetryFirstMs);
+    }
 }
 
-// nxk `recover`: module reset under PERST#, link, endpoint (the same BARs), firmware, rings, radio; then the last
-// network again with the key wifid gave for it.
-bool SwitchWLAN::recover(bool afterSleep)
+void SwitchWLAN::onStepTimer(OSObject *owner, IOTimerEventSource *)
 {
-    locked([&] {
-        while (ioctlBusy_)
-            gate_->commandSleep(&ioctlBusy_, THREAD_UNINT);
-    });
-    disableMsi();
-    swlan::TegraPcie::Endpoint ep = {};
-    if (!(afterSleep ? pcie_.bringUp(ep, why_, sizeof(why_)) : pcie_.restart(ep, why_, sizeof(why_)))) {
-        sleptRecover_ = afterSleep;  // the next try needs the whole bring-up too
-        return false;
+    auto *self = OSDynamicCast(SwitchWLAN, owner);
+    if (!self || __atomic_load_n(&self->stopping_, __ATOMIC_ACQUIRE))
+        return;
+    if (self->sleepPhase_ == SleepPhase::kArmWowD3) {
+        self->onWowD3Acked();
+        return;
     }
-    if (ep.bar0 != ep_.bar0 || ep.bar2 != ep_.bar2) {
-        snprintf(why_, sizeof(why_), "BARs moved to %#x and %#x", ep.bar0, ep.bar2);
-        return false;
+    if (self->sleepPhase_ == SleepPhase::kResumePcie) {
+        self->stepResumeFromWowPcie();
+        return;
     }
-    const char *stage = "chip";
-    if (!bootChip(&stage)) {
-        disableMsi();
-        return false;
+    if (self->bootPhase_ != BootPhase::kIdle) {
+        self->stepBoot();
+        return;
     }
-    ++recoveries_;
-    IOLog("SwitchWLAN: chip back after loss %u\n", losses_);
-    locked([&] {
-        if (haveLast_ && powerOn_ && !joinRequested_) {
-            join_ = last_;
-            joinRequested_ = true;
-        }
-    });
-    return true;
 }
 
-// ---- system sleep -------------------------------------------------------------------------------------------------
-//
-// SC7 powers the PCIe controller, its PHY and PLLE off; the chip's firmware state does not survive the bring-up after
-// it (moduleReset power-cycles it, as switchroot's brcm,reset_on_wake does), so the chip is let go before sleep and
-// brought up whole after it, back on the last network with the key wifid gave (recover). The worker parks for the
-// sleep: nothing touches the controller from the sleep action on.
-void SwitchWLAN::parkForSleep()
+void SwitchWLAN::dispatch()
 {
-    bool wasUp = false;
-    locked([&] {
-        wasUp = up_;
-    });
-    if (wasUp)
-        lost("system sleep");
-    disableMsi();
-    locked([&] {
-        sleep_ = kParked;
-        gate_->commandWakeup(&sleep_);
-        while (sleep_ == kParked)
-            gate_->commandSleep(&sleep_, THREAD_UNINT);
-        sleep_ = kAwake;
-    });
-}
-
-void SwitchWLAN::systemSleep()
-{
-    bool parked = false;
-    locked([&] {
-        if (!workerRunning_)
+    if (!bootReadyOnce_ && bootPhase_ == BootPhase::kPcie && !up_ && sleepPhase_ == SleepPhase::kAwake) {
+        if (!bootStarted_) {
+            bootStarted_ = true;
+            startBringUp();
             return;
-        sleep_ = kSleepAsked;
-        kick();
-        const uint64_t deadline = deadlineIn(3000);
-        while (sleep_ == kSleepAsked && gate_->commandSleep(&sleep_, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
         }
-        parked = sleep_ == kParked;
-    });
-    const char *outcome = workerRunning_ ? "the worker did not park in 3 s" : "not running";
-    if (parked)
-        outcome = "chip let go, worker parked";
-    switch_power_journal("SwitchWLAN: sleep: %s", outcome);
-}
-
-void SwitchWLAN::systemWake()
-{
-    locked([&] {
-        if (sleep_ == kParked) {
-            sleep_ = kWakeAsked;
-            gate_->commandWakeup(&sleep_);
-        } else if (sleep_ == kSleepAsked) {
-            sleep_ = kAwake;
-        }
-    });
-}
-
-// ---- scans -------------------------------------------------------------------------------------------------------
-
-// nxk wl.rs `scan`: an escan of every channel (or of one network), active, 3 probes, 80 ms active / 200 ms passive
-// per channel (with the firmware's defaults nxk never heard a 5 GHz network). Results arrive in the work loop.
-bool SwitchWLAN::startScan(const uint8_t *ssid, size_t ssidLength)
-{
-    if (stationChanges_.enter()) {
-        IOLog("SwitchWLAN: scan postponed: AWDL did not return home\n");
-        if (events_ && events_->scan_done)
-            events_->scan_done();
-        return false;
     }
-    scanStationHeld_ = true;
-    uint8_t request[72] = {};
-    swlan::put32(request + 0, 1);  // BRCMF_ESCAN_REQ_VERSION
-    swlan::put16(request + 4, 1);  // WL_ESCAN_ACTION_START
-    if (ssid && ssidLength && ssidLength <= 32) {
-        swlan::put32(request + 8, static_cast<uint32_t>(ssidLength));
-        memcpy(request + 12, ssid, ssidLength);
-    }
-    memset(request + 44, 0xFF, 6);           // any BSSID
-    request[50] = 2;                         // DOT11_BSSTYPE_ANY
-    request[51] = 0;                         // active
-    swlan::put32(request + 52, 3);           // nprobes
-    swlan::put32(request + 56, 80);          // active time, ms
-    swlan::put32(request + 60, 200);         // passive time, ms
-    swlan::put32(request + 64, 0xFFFFFFFF);  // home time: firmware default
-    swlan::put32(request + 68, 0);           // every channel
-    locked([&] {
-        bssCount_ = 0;
-        scanDone_ = false;
-        scanning_ = true;
-        if (status_.state == SWLAN_STA_IDLE)
-            status_.state = SWLAN_STA_SCANNING;
-        swlan::put16(request + 6, ++scanSync_);
-    });
-    scanEndNs_ = swlan::nowNs() + kScanTimeoutMs * 1000000ULL;
-    if (setVar("escan", request, sizeof(request)))
-        return true;
-    IOLog("SwitchWLAN: scan refused: %s\n", why_);
-    locked([&] {
-        scanning_ = false;
-        scanDone_ = true;
-        if (status_.state == SWLAN_STA_SCANNING)
-            status_.state = SWLAN_STA_IDLE;
-    });
-    scanStationHeld_ = false;
-    stationChanges_.leave();
-    if (events_ && events_->scan_done)
-        events_->scan_done();
-    return false;
-}
-
-// An escan whose last result (status other than partial) has not come in the time a full scan takes: the firmware's
-// scan engine is stopped (brcmf_notify_escan_complete with fw_abort: WLC_SCAN on channel -1) and the scan ends as
-// aborted with what came, so the next request can start. Without this one lost event would wedge scanning for good.
-void SwitchWLAN::abortScan(bool timedOut)
-{
-    if (timedOut)
-        IOLog("SwitchWLAN: scan: no final escan result in %u ms, aborting it\n", kScanTimeoutMs);
-    uint8_t params[68] = {};       // brcmf_scan_params_le
-    memset(params + 36, 0xFF, 6);  // any BSSID
-    params[42] = 2;                // DOT11_BSSTYPE_ANY
-    swlan::put32(params + 44, 1);  // nprobes
-    swlan::put32(params + 48, 0xFFFFFFFF);
-    swlan::put32(params + 52, 0xFFFFFFFF);
-    swlan::put32(params + 56, 0xFFFFFFFF);
-    swlan::put32(params + 60, 1);       // one channel ...
-    swlan::put16(params + 64, 0xFFFF);  // ... -1: abort
-    if (!ioctl(WLC_SCAN, params, sizeof(params), 0, nullptr, nullptr))
-        IOLog("SwitchWLAN: scan abort: %s\n", why_);
-    locked([&] {
-        scanStatus_ = 4;  // WLC_E_STATUS_ABORT
-        scanDone_ = true;
-        abortedSync_ = scanSync_;
-    });
-}
-
-void SwitchWLAN::finishScan()
-{
-    unsigned count = 0;
-    uint32_t status = 0;
-    locked([&] {
-        scanning_ = false;
-        count = bssCount_;
-        status = scanStatus_;
-        if (status_.state == SWLAN_STA_SCANNING)
-            status_.state = SWLAN_STA_IDLE;
-    });
-    static unsigned logged;
-    if (logged++ < 4 || status)
-        IOLog("SwitchWLAN: scan: %u networks%s\n", count, status ? " (scan aborted)" : "");
-    if (events_ && events_->scan_done)
-        events_->scan_done();
-    if (scanStationHeld_) {
-        scanStationHeld_ = false;
-        stationChanges_.leave();
-    }
-}
-
-bool SwitchWLAN::scanAndWait(const uint8_t *ssid, size_t ssidLength)
-{
-    if (!startScan(ssid, ssidLength))
-        return false;
-    bool done = false;
-    while (!done && swlan::nowNs() < scanEndNs_) {
-        waitWork(200);
-        locked([&] {
-            done = scanDone_;
-        });
-    }
-    if (!done)
-        abortScan();
-    finishScan();
-    return done;
-}
-
-// ---- joins -------------------------------------------------------------------------------------------------------
-
-// The access point the firmware associated with (brcmf_update_bss_info: WLC_GET_BSS_INFO answers a length word, then
-// one brcmf_bss_info_le). Without a BSSID from wifid the firmware's own join scan picks the access point, which
-// need not be the one in our table: r3v joined a -42 dBm access point on channel 1 while the table held only the
-// same network's -71 dBm one on channel 6. Also kept in the scan table, so wifid's next cached scan has it.
-bool SwitchWLAN::readJoinedBss(swlan_bss &out)
-{
-    constexpr size_t kRoom = 1500;  // msgbuf ioctls carry at most 1518 bytes
-    uint8_t *info = static_cast<uint8_t *>(IOMallocZeroData(kRoom));
-    if (!info)
-        return false;
-    swlan::put32(info, kRoom);
-    size_t n = 0;
-    const bool ok =
-        ioctl(WLC_GET_BSS_INFO, info, 4, kRoom, info, &n) && n > 4 && parseBss(info + 4, n - 4, out, iotype_);
-    // The access point's HT/VHT/HE from every element it sent (the table keeps only the first 384 bytes of them).
-    peer_ = {};
-    if (ok) {
-        const uint32_t ieOffset = swlan::le16(info + 4 + 116);
-        const uint32_t ieLength = swlan::le32(info + 4 + 120);
-        if (4 + ieOffset + ieLength <= n)
-            swlan_peer_parse(info + 4 + ieOffset, ieLength, &peer_);
-    }
-    IOFreeData(info, kRoom);
-    if (ok) {
-        locked([&] {
-            keepBss(out, scanNowNs());
-        });
-    }
-    return ok;
-}
-
-bool SwitchWLAN::popEvent(FwEvent &event)
-{
-    bool got = false;
-    locked([&] {
-        if (!fwCount_)
+    if (sleepPhase_ != SleepPhase::kAwake)
+        return;
+    if (up_ && (gone_ || halted_ || recovery_.requested())) {
+        watchdog();
+        if (!up_)
             return;
-        event = fwEvents_[fwHead_];
-        fwHead_ = (fwHead_ + 1) % 16;
-        --fwCount_;
-        got = true;
-    });
-    return got;
-}
-
-bool SwitchWLAN::popEapol(EapolFrame &frame)
-{
-    bool got = false;
-    locked([&] {
-        if (!eapolCount_)
-            return;
-        frame = eapol_[eapolHead_];
-        eapolHead_ = (eapolHead_ + 1) % kEapolMax;
-        --eapolCount_;
-        got = true;
-    });
-    return got;
-}
-
-// The station's TX flow ring, created on first need and kept for the firmware's run (nxk `open_flow`).
-bool SwitchWLAN::ensureFlow(const uint8_t destination[6])
-{
-    swlan::Msgbuf::Flow flow = swlan::Msgbuf::FLOW_CLOSED;
-    locked([&] {
-        if (!recovery_.canSubmit(up_, gone_, halted_))
-            return;
-        if (mb_.flow() == swlan::Msgbuf::FLOW_CLOSED || mb_.flow() == swlan::Msgbuf::FLOW_REFUSED)
-            mb_.flowCreateSubmit(destination, mac_);
-        const uint64_t deadline = deadlineIn(kFlowWaitMs);
-        while (mb_.flow() == swlan::Msgbuf::FLOW_PENDING &&
-               gate_->commandSleep(&mb_, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
-        }
-        flow = mb_.flow();
-    });
-    if (flow != swlan::Msgbuf::FLOW_OPEN) {
-        IOLog("SwitchWLAN: TX flow ring %s (status %u)\n",
-              flow == swlan::Msgbuf::FLOW_REFUSED ? "refused" : "not created in time", mb_.flowStatus());
     }
-    return flow == swlan::Msgbuf::FLOW_OPEN;
-}
-
-uint32_t SwitchWLAN::sendFrame(const uint8_t *frame, size_t length)
-{
-    if (!ensureFlow(frame))
-        return 0;
-    uint32_t id = 0;
-    locked([&] {
-        id = recovery_.canSubmit(up_, gone_, halted_) ? mb_.send(frame, length) : 0;
-    });
-    return id;
-}
-
-// A handshake reply on the air before its keys are installed (brcmf_netdev_wait_pend8021x): message 4 leaves in the
-// clear.
-bool SwitchWLAN::waitSent(uint32_t id)
-{
-    bool done = false;
-    uint16_t status = 0;
-    locked([&] {
-        const uint64_t deadline = deadlineIn(kTxWaitMs);
-        while (!(done = mb_.sent(id, &status)) &&
-               gate_->commandSleep(&mb_, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
-        }
-    });
-    if (done && status)
-        IOLog("SwitchWLAN: handshake frame sent with status %u\n", status);
-    return done && !status;
-}
-
-// A CCMP key to the firmware (brcmf_cfg80211_add_key, nxk `add_key`): pairwise for the access point, or a group key
-// by index with its receive counter.
-bool SwitchWLAN::addKey(uint32_t index, const uint8_t key[16], const uint8_t *peer, const uint8_t *rsc)
-{
-    uint8_t k[kKeySize] = {};
-    swlan::put32(k + 0, index);
-    swlan::put32(k + 4, 16);
-    memcpy(k + 8, key, 16);
-    swlan::put32(k + kKeyAlgo, kAlgoAesCcm);
-    if (peer) {
-        memcpy(k + kKeyEa, peer, 6);
-    } else {
-        swlan::put32(k + kKeyFlags, kPrimaryKey);
-    }
-    if (rsc) {
-        // Receive IV: bits 16-47 of the packet number, then bits 0-15.
-        memcpy(k + kKeyRxIv, rsc + 2, 4);
-        memcpy(k + kKeyRxIv + 4, rsc, 2);
-        k[kKeyIvInit] = 1;
-    }
-    const bool ok = setVar("wsec_key", k, sizeof(k));
-    memset(k, 0, sizeof(k));
-    if (!ok)
-        IOLog("SwitchWLAN: %s key not installed: %s\n", peer ? "pairwise" : "group", why_);
-    return ok;
-}
-
-// One EAPOL frame through the supplicant (nxk `apply`). True once pairwise and group keys are installed.
-bool SwitchWLAN::handleEapol(const uint8_t *frame, size_t length)
-{
-    if (!secured_)
-        return false;
-    static swlan::wpa::Step step;  // worker only; 450 bytes off the stack
-    if (const char *why = sup_.receive(frame, length, step)) {
-        static unsigned said;
-        if (said++ < 8)
-            IOLog("SwitchWLAN: EAPOL-Key frame dropped: %s\n", why);
-        return false;
-    }
-    const swlan::StationChanges::Scope station(stationChanges_);
-    if (!station) {
-        installedKeys_.fail();
-        memset(&step, 0, sizeof step);
-        return false;
-    }
-    if (step.replyLength) {
-        const uint32_t id = sendFrame(step.reply, step.replyLength);
-        if (!id || ((step.hasPtk || step.hasGtk) && !waitSent(id))) {
-            IOLog("SwitchWLAN: handshake reply did not complete\n");
-            installedKeys_.fail();
-            memset(&step, 0, sizeof(step));
-            return false;
-        }
-    }
-    if (step.hasPtk)
-        installedKeys_.record(true, addKey(0, step.tk, sup_.aa(), nullptr));
-    if (step.hasGtk)
-        installedKeys_.record(false, addKey(step.gtk.index, step.gtk.key, nullptr, step.gtk.rsc));
-    memset(&step, 0, sizeof(step));
-    return sup_.keyed() && installedKeys_.ready();
-}
-
-// Leave the network (brcmf_link_down: WLC_DISASSOC with reason 3, "leaving").
-void SwitchWLAN::leave()
-{
-    const swlan::StationChanges::Scope station(stationChanges_);
-    if (!station)
+    if (!up_ || bootPhase_ != BootPhase::kIdle)
         return;
-    uint8_t scb[12] = {};
-    swlan::put32(scb, kReasonLeaving);
-    ioctl(WLC_DISASSOC, scb, sizeof(scb), 0, nullptr, nullptr);
-    secured_ = false;
-    sup_.wipe();
-    __atomic_store_n(&gInfraFreq, 0u, __ATOMIC_RELEASE);
-    locked([&] {
-        if (status_.state != SWLAN_STA_OFF)
-            status_.state = SWLAN_STA_IDLE;
-    });
-}
 
-// The firmware event that ended the link, named: a deauthentication or disassociation the access point sent (its
-// 802.11 reason code), one the firmware sent itself, or a link-down (brcmf WLC_E_LINK reasons: 1 beacons lost,
-// 2 disassociated, 6 reassociation for a roam failed).
-void SwitchWLAN::linkDown(const FwEvent &e)
-{
-    const swlan::StationChanges::Scope station(stationChanges_);
-    const char *what = linkDownCause(e.type);
-    char counts[200];
-    counters(counts, sizeof(counts));
-    IOLog("SwitchWLAN: link lost: %s, reason %u (status %u, flags %#x); %s\n", what, e.reason, e.status, e.flags,
-          counts);
-    switch_wlan_probe_heap("link-lost");
-    secured_ = false;
-    sup_.wipe();
-    setState(SWLAN_STA_IDLE);
-    __atomic_store_n(&gInfraFreq, 0u, __ATOMIC_RELEASE);
-    if (events_ && events_->link_lost)
-        events_->link_lost(static_cast<int>(e.reason));
-}
-
-// nxk wl.rs `join`, the security chosen from what the network announced: open, or WPA2-Personal (CCMP, PSK) with
-// the PMK wifid derived or one from the passphrase. Returns SWLAN_RES_*.
-int SwitchWLAN::joinOnce(const JoinParams &p, char *ssidText)
-{
-    // The network in the last scan, or a directed scan for it (a hidden network answers only by name).
-    swlan_bss target = {};
-    bool found = false;
-    const auto lookup = [&] {
-        locked([&] {
-            int best = -1;
-            for (unsigned i = 0; i < bssCount_; ++i) {
-                const swlan_bss &b = bss_[i];
-                if (b.ssid_len != p.ssidLength || memcmp(b.ssid, p.ssid, p.ssidLength))
-                    continue;
-                if (p.hasBssid && memcmp(b.bssid, p.bssid, 6))
-                    continue;
-                if (best < 0 || b.signal_dbm > bss_[best].signal_dbm)
-                    best = static_cast<int>(i);
-            }
-            if (best >= 0) {
-                target = bss_[best];
-                found = true;
-            }
-        });
-    };
-    lookup();
-    if (!found) {
-        scanAndWait(p.ssid, p.ssidLength);
-        lookup();
-    }
-    if (!found) {
-        IOLog("SwitchWLAN: join '%s': not in range\n", ssidText);
-        return SWLAN_RES_NOT_FOUND;
-    }
-    size_t rsnLength = 0;
-    const uint8_t *rsn = swlan::wpa::element(target.ie, target.ie_len, 48, &rsnLength);
-    bool wpa1 = false;
-    for (size_t at = 0; at + 2 <= target.ie_len; at += 2 + target.ie[at + 1]) {
-        if (target.ie[at] == 221 && target.ie[at + 1] >= 4 && at + 6 <= target.ie_len && target.ie[at + 2] == 0x00 &&
-            target.ie[at + 3] == 0x50 && target.ie[at + 4] == 0xF2 && target.ie[at + 5] == 0x01)
-            wpa1 = true;
-    }
-    const bool privacy = (target.caps & (1u << 4)) != 0u;
-    const bool secured = rsn != nullptr;
-    if (!secured && (wpa1 || privacy)) {
-        IOLog("SwitchWLAN: join '%s': %s networks are not supported\n", ssidText, wpa1 ? "WPA (TKIP)" : "WEP");
-        return SWLAN_RES_UNSUPPORTED;
-    }
-    uint8_t pmk[32] = {};
-    if (secured) {
-        if (const char *why = swlan::wpa::checkRsn(rsn, rsnLength)) {
-            IOLog("SwitchWLAN: join '%s': %s\n", ssidText, why);
-            return SWLAN_RES_UNSUPPORTED;
-        }
-        if (!p.hasKey)
-            return SWLAN_RES_BAD_KEY;
-        if (p.keyIsPmk && p.keyLength == 32) {
-            memcpy(pmk, p.key, 32);
-        } else if (!swlan::crypto::pmkFromHex(p.key, p.keyLength, pmk)) {
-            if (p.keyLength < 8 || p.keyLength > 63) {
-                IOLog("SwitchWLAN: join '%s': passphrase of %zu characters, 8 to 63 needed\n", ssidText, p.keyLength);
-                return SWLAN_RES_BAD_KEY;
-            }
-            swlan::crypto::passphrasePmk(p.key, p.keyLength, p.ssid, p.ssidLength, pmk);
-        }
-        sup_.init(pmk, mac_, randomBytes);
-        memset(pmk, 0, sizeof(pmk));
-    }
-    secured_ = secured;
-    installedKeys_ = {};
-
-    // Stale events and EAPOL frames (an earlier scan or join) must not decide this one.
-    locked([&] {
-        fwCount_ = eapolCount_ = 0;
-        status_.state = SWLAN_STA_AUTH;
-    });
-    const uint32_t wpaAuth = secured ? kWpa2AuthPsk : 0;
-    const uint32_t wsec = secured ? kAesEnabled : 0;
-    const uint32_t zero = 0;
-    uint8_t le[4];
-    bool ok = setVar("wpaie", secured ? swlan::wpa::kRsnIe : nullptr, secured ? sizeof(swlan::wpa::kRsnIe) : 0);
-    if (!ok)
-        IOLog("SwitchWLAN: wpaie: %s\n", why_);  // the firmware may build its own element
-    swlan::put32(le, wpaAuth);
-    ok = setVar("wpa_auth", le, 4);
-    swlan::put32(le, zero);
-    ok = ok && setVar("auth", le, 4);
-    swlan::put32(le, wsec);
-    ok = ok && setVar("wsec", le, 4);
-    // brcmf_ext_join_params_le: SSID, join scan with firmware defaults, the BSSID (or any), no channel list.
-    uint8_t joinParams[68] = {};
-    swlan::put32(joinParams, static_cast<uint32_t>(p.ssidLength));
-    memcpy(joinParams + 4, p.ssid, p.ssidLength);
-    joinParams[36] = 0xFF;  // scan type: default
-    for (int i = 0; i < 4; ++i)
-        swlan::put32(joinParams + 40 + static_cast<ptrdiff_t>(4) * i, 0xFFFFFFFF);
-    if (p.hasBssid) {
-        memcpy(joinParams + 56, p.bssid, 6);
-    } else {
-        memset(joinParams + 56, 0xFF, 6);
-    }
-    ok = ok && setVar("join", joinParams, sizeof(joinParams));
-    if (!ok) {
-        IOLog("SwitchWLAN: join '%s' not started: %s\n", ssidText, why_);
-        return SWLAN_RES_FAILED;
-    }
-
-    bool associated = false;
-    bool link = false;
-    bool keyed = !secured;
-    bool ieRead = false;
-    bool announced = false;
-    uint8_t bssid[6] = {};
-    const uint64_t end = swlan::nowNs() + kJoinTimeoutMs * 1000000ULL;
-    while (swlan::nowNs() < end) {
-        FwEvent e;
-        while (popEvent(e)) {
-            const bool hasAddr =
-                (static_cast<unsigned>(e.addr[0]) | e.addr[1] | e.addr[2] | e.addr[3] | e.addr[4] | e.addr[5]) != 0;
-            switch (e.type) {
-            case E_SET_SSID:
-                if (e.status) {
-                    static const char *const failures[] = {"", "failed", "timed out", "no such network", "aborted"};
-                    IOLog("SwitchWLAN: join '%s' %s (status %u)\n", ssidText,
-                          e.status < 5 ? failures[e.status] : "failed", e.status);
-                    if (e.status == 3)
-                        return SWLAN_RES_NOT_FOUND;
-                    return e.status == 2 ? SWLAN_RES_TIMEOUT : SWLAN_RES_FAILED;
-                }
-                associated = true;
-                if (hasAddr)
-                    memcpy(bssid, e.addr, 6);
-                break;
-            case E_ASSOC:
-                if (!e.status && hasAddr)
-                    memcpy(bssid, e.addr, 6);
-                break;
-            case E_LINK:
-                link = ((e.flags & kLinkUp) != 0u);
-                if (link && hasAddr)
-                    memcpy(bssid, e.addr, 6);
-                break;
-            case E_DEAUTH:
-            case E_DEAUTH_IND:
-            case E_DISASSOC:
-            case E_DISASSOC_IND:
-                if (secured && sup_.unconfirmed()) {
-                    IOLog("SwitchWLAN: join '%s': key handshake refused, wrong password? (reason %u)\n", ssidText,
-                          e.reason);
-                    return SWLAN_RES_BAD_KEY;
-                }
-                IOLog("SwitchWLAN: join '%s': sent away by the access point (reason %u)\n", ssidText, e.reason);
-                return SWLAN_RES_REJECTED;
-            default:
-                break;
-            }
-        }
-        if (associated && link && !announced) {
-            // Associated: the access point as the firmware has it, then the network side (wifid takes the link up now and
-            // holds it for its clients until the join completes, connect_done, after the key handshake).
-            announced = true;
-            swlan_bss joined = target;
-            if (!readJoinedBss(joined)) {
-                IOLog("SwitchWLAN: join '%s': the joined access point's record is unreadable: %s\n", ssidText, why_);
-                if (static_cast<unsigned>(bssid[0]) | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5])
-                    memcpy(joined.bssid, bssid, 6);
-            }
-            locked([&] {
-                *current_ = joined;
-                memcpy(status_.bssid, joined.bssid, 6);
-                memcpy(status_.ssid, p.ssid, p.ssidLength);
-                status_.ssid_len = static_cast<uint8_t>(p.ssidLength);
-                status_.freq_mhz = joined.freq_mhz;
-                status_.signal_dbm = joined.signal_dbm;
-                status_.bw_mhz = joined.bw_mhz;
-                status_.center = joined.center;
-                status_.tx_rate_kbps = status_.rx_rate_kbps = 0;
-                status_.state = secured && !keyed ? SWLAN_STA_KEYS : SWLAN_STA_ASSOC;
-            });
-            if (events_ && events_->associated)
-                events_->associated();
-        }
-        EapolFrame f;
-        while (secured && popEapol(f)) {
-            // Message 2 repeats the RSN element the association request carried: the firmware's, if it built one
-            // (brcmf_get_assoc_ies: assoc_info gives the request's IE length, assoc_req_ies the IEs).
-            if (!ieRead) {
-                ieRead = true;
-                uint8_t info[64] = {};
-                uint8_t ies[512] = {};
-                size_t infoLength = 0;
-                size_t iesLength = 0;
-                if (getVar("assoc_info", info, sizeof(info), &infoLength) && infoLength >= 4 &&
-                    getVar("assoc_req_ies", ies, sizeof(ies), &iesLength)) {
-                    size_t used = swlan::le32(info);
-                    if (used > iesLength)
-                        used = iesLength;
-                    size_t n = 0;
-                    if (const uint8_t *ours = swlan::wpa::element(ies, used, 48, &n))
-                        sup_.setIe(ours, n);
-                }
-            }
-            keyed |= handleEapol(f.frame, f.length);
-        }
-        if (installedKeys_.failed())
-            return SWLAN_RES_FAILED;
-        bool leaving = false;
-        locked([&] {
-            leaving = leaveRequested_;
-        });
-        if (leaving)
-            return SWLAN_RES_FAILED;
-        if (associated && link && keyed) {
-            // The firmware may turn power saving on when it associates; PM 0 until the join is done, then coexJoined
-            // sets the mode the station runs (coexApply: HOS's PM 2 with its 2-5 s sleep return while Bluetooth is on).
-            cmdInt(WLC_SET_PM, 0);
-            ensureFlow(bssid);
-            uint32_t mhz = 0;
-            int32_t rssi = 0;
-            uint8_t answer[4] = {};
-            size_t n = 0;
-            uint8_t scb[12] = {};
-            const bool fresh = ioctl(WLC_GET_RSSI, scb, sizeof(scb), sizeof(answer), answer, &n) && n >= 4;
-            locked([&] {
-                if (fresh) {
-                    const int32_t r = static_cast<int32_t>(swlan::le32(answer));
-                    status_.signal_dbm = current_->signal_dbm = clampDbm(r);
-                }
-                mhz = status_.freq_mhz;
-                rssi = status_.signal_dbm;
-                status_.state = SWLAN_STA_UP;
-                last_ = p;
-                haveLast_ = true;
-            });
-            __atomic_store_n(&gInfraFreq, mhz, __ATOMIC_RELEASE);
-            IOLog("SwitchWLAN: joined '%s' (%s) at %u MHz, %d dBm\n", ssidText, secured ? "WPA2" : "open", mhz, rssi);
-            switch_wlan_probe_heap("associated");
-            coexJoined();
-            logLink();
-            // en0's frames can go now: its start routine runs (it found no room while the station was not up).
-            locked([&] {
-                if (events_ && events_->tx_ready)
-                    events_->tx_ready();
-            });
-            nextRssiNs_ = swlan::nowNs() + kRssiRefreshMs * 1000000ULL;
-            nextStatsNs_ = swlan::nowNs() + kStatsMs * 1000000ULL;
-            snapshot(lastCounts_);
-            statsSinceNs_ = swlan::nowNs();
-            return SWLAN_RES_OK;
-        }
-        waitWork(100);
-    }
-    if (secured && sup_.unconfirmed()) {
-        IOLog("SwitchWLAN: join '%s': no message 3, wrong password?\n", ssidText);
-        return SWLAN_RES_BAD_KEY;
-    }
-    const char *handshake = "none";
-    if (secured)
-        handshake = sup_.hasAa() ? "started" : "not started";
-    IOLog("SwitchWLAN: join '%s' timed out (associated %d, link %d, keyed %d, handshake %s)\n", ssidText,
-          static_cast<int>(associated), static_cast<int>(link), static_cast<int>(keyed), handshake);
-    return SWLAN_RES_TIMEOUT;
-}
-
-void SwitchWLAN::join(const JoinParams &p)
-{
-    const swlan::StationChanges::Scope station(stationChanges_);
-    if (!station) {
-        locked([&] {
-            status_.result = SWLAN_RES_FAILED;
-        });
-        if (events_ && events_->connect_done)
-            events_->connect_done(SWLAN_RES_FAILED);
-        return;
-    }
-    char ssidText[33];
-    printable(p.ssid, p.ssidLength, ssidText);
-    bool wasScanning = false;
-    locked([&] {
-        wasScanning = scanning_;
-    });
-    if (wasScanning) {
-        // A scan in progress finishes first (the firmware refuses a join meanwhile).
-        bool done = false;
-        while (!done && swlan::nowNs() < scanEndNs_) {
-            waitWork(200);
-            locked([&] {
-                done = scanDone_;
-            });
-        }
-        if (!done)
-            abortScan();
-        finishScan();
-    }
-    const char *with = "";
-    if (p.hasKey)
-        with = p.keyIsPmk ? " with the PMK wifid gave" : " with a passphrase";
-    IOLog("SwitchWLAN: joining '%s'%s\n", ssidText, with);
-    const int result = joinOnce(p, ssidText);
-    if (result != SWLAN_RES_OK) {
-        uint8_t scb[12] = {};
-        swlan::put32(scb, kReasonLeaving);
-        ioctl(WLC_DISASSOC, scb, sizeof(scb), 0, nullptr, nullptr);
-        secured_ = false;
-        sup_.wipe();
-        __atomic_store_n(&gInfraFreq, 0u, __ATOMIC_RELEASE);
-    }
-    locked([&] {
-        status_.result = result;
-        if (result != SWLAN_RES_OK && status_.state != SWLAN_STA_OFF)
-            status_.state = SWLAN_STA_IDLE;
-    });
-    if (events_ && events_->connect_done)
-        events_->connect_done(result);
-}
-
-// ---- the worker ---------------------------------------------------------------------------------------------------
-
-void SwitchWLAN::run()
-{
-    if (!bringUp())
-        return;
-    locked([&] {
-        workerRunning_ = true;
-    });
-    switch_wlan_net_start(this, loop_, mac_);
-    netStarted_ = true;
-    switch_wlan_awdl_capable();  // a radio without AWDL gets its down awdl0 before userspace asks for it
-    IOLog("SwitchWLAN: en0 ready, %u MSIs so far\n", static_cast<unsigned>(interrupts_));
-
-    uint64_t nextWatchdog = 0;
-    uint64_t retryAt = 0;
-    uint32_t backoff = kRetryFirstMs;
-    uint32_t tickMs = kWatchdogMs;
-    for (;;) {
-        waitWork(tickMs);
-        uint8_t sleeping = kAwake;
-        locked([&] {
-            sleeping = sleep_;
-        });
-        if (sleeping == kSleepAsked) {
-            parkForSleep();
-            retryAt = 0;  // SC7 powered the controller off: the whole bring-up, at once
-            backoff = kRetryFirstMs;
-            sleptRecover_ = true;
-            continue;
-        }
-        const uint64_t now = swlan::nowNs();
-        bool chipUp = false;
-        bool checkRadio = false;
-        bool scanning = false;
-        locked([&] {
-            chipUp = up_;
-            checkRadio = recovery_.watchdogDue(up_, gone_, halted_, now, nextWatchdog);
-            scanning = scanning_ || scanRequested_;
-        });
-        tickMs = chipUp && !scanning ? kIdleTickMs : kWatchdogMs;
-        if (checkRadio) {
-            nextWatchdog = now + tickMs * 1000000ULL;
-            watchdog();
-            locked([&] {
-                chipUp = up_;
-            });
-            if (!chipUp) {
-                retryAt = now + kRetryFirstMs * 1000000ULL;
-                backoff = kRetryFirstMs;
-            }
-        }
-        if (!chipUp) {
-            if (now < retryAt)
-                continue;
-            const bool afterSleep = sleptRecover_;
-            sleptRecover_ = false;
-            if (recover(afterSleep)) {
-                backoff = kRetryFirstMs;
-            } else {
-                IOLog("SwitchWLAN: recovery failed: %s; next try in %u s\n", why_, backoff / 1000);
-                retryAt = swlan::nowNs() + backoff * 1000000ULL;
-                backoff = backoff * 2 > kRetryMaxMs ? kRetryMaxMs : backoff * 2;
-                continue;
-            }
-        }
-
-        // Requests from the network side.
-        bool scan = false;
-        bool doJoin = false;
-        bool doLeave = false;
-        bool doPower = false;
-        bool powerOn = true;
-        bool scanFinished = false;
-        bool scanOverdue = false;
-        uint8_t scanSsid[32];
-        size_t scanSsidLength = 0;
-        JoinParams params = {};
-        locked([&] {
-            scan = scanRequested_ && !scanning_;
-            if (scan) {
-                scanRequested_ = false;
-                memcpy(scanSsid, scanSsid_, sizeof(scanSsid));
-                scanSsidLength = scanSsidLength_;
-            }
-            doJoin = joinRequested_;
-            if (doJoin) {
-                params = join_;
-                memset(join_.key, 0, sizeof(join_.key));
-                joinRequested_ = false;
-            }
-            doLeave = leaveRequested_;
-            leaveRequested_ = false;
-            doPower = powerRequested_;
-            powerRequested_ = false;
-            powerOn = powerOn_;
-            scanFinished = scanning_ && scanDone_;
-            scanOverdue = scanning_ && !scanDone_ && now >= scanEndNs_;
-        });
-        if (doPower) {
-            if (!powerOn) {
-                const bool parked = stationChanges_.enter() == 0;
-                if (scanStationHeld_) {
-                    abortScan(false);
-                    finishScan();
-                    scanFinished = scanOverdue = false;
-                }
-#if DEVELOPMENT || DEBUG
-                locked([&] {
-                    awdlProbeLease_ = {};
-                });
-#endif
-                if (parked) {
-                    leave();
-                } else {
-                    secured_ = false;
-                    sup_.wipe();
-                    __atomic_store_n(&gInfraFreq, 0u, __ATOMIC_RELEASE);
-                }
-                switch_wlan_a3_radio_power(false);
-                if (parked)
-                    stationChanges_.leave();
-                else
-                    stationChanges_.reset();
-                cmdInt(WLC_DOWN, 1);
-                setState(SWLAN_STA_OFF);
-                doLeave = false;
-            } else {
-                if (cmdInt(WLC_UP, 1))
-                    switch_wlan_a3_radio_power(true);
-                setState(SWLAN_STA_IDLE);
-            }
-            locked([&] {
-                status_.power = powerOn;
-            });
-        }
-        if (scanOverdue)
-            abortScan();
-        if (scanFinished || scanOverdue)
-            finishScan();
-        if (!powerOn)
-            continue;
-        if (doLeave)
-            leave();
-        if (doJoin) {
-            join(params);
-            memset(&params, 0, sizeof(params));
-            continue;
-        }
-        if (scan)
-            startScan(scanSsidLength ? scanSsid : nullptr, scanSsidLength);
-
-        // While joined: link loss and group rekeys; what wifid said Bluetooth now does (coexApply).
-        uint32_t state = SWLAN_STA_OFF;
-        bool btChanged = false;
-        locked([&] {
-            state = status_.state;
-            btChanged = btChanged_;
-        });
-        if (btChanged) {
-            coexMode();
-            if (state == SWLAN_STA_UP)
-                coexApply();
-        }
-        bool mcastChanged = false;
-        locked([&] {
-            mcastChanged = mcastChanged_;
-        });
-        if (mcastChanged)
-            multicastApply();
-        FwEvent e;
-        while (popEvent(e)) {
-            if (state != SWLAN_STA_UP)
-                continue;
-            const bool down = (e.type == E_LINK && ((e.flags & kLinkUp) == 0u)) || e.type == E_DEAUTH ||
-                              e.type == E_DEAUTH_IND || e.type == E_DISASSOC || e.type == E_DISASSOC_IND;
-            if (down) {
-                linkDown(e);
-                state = SWLAN_STA_IDLE;
-            }
-        }
-        EapolFrame f;
-        while (popEapol(f)) {
-            if (state == SWLAN_STA_UP) {
-                handleEapol(f.frame, f.length);
-                if (installedKeys_.failed()) {
-                    IOLog("SwitchWLAN: key update failed; disconnecting\n");
-                    leave();
-                    __atomic_store_n(&gInfraFreq, 0u, __ATOMIC_RELEASE);
-                    if (events_ && events_->link_lost)
-                        events_->link_lost(-1);
-                    state = SWLAN_STA_IDLE;
-                }
-            }
-        }
-        if (state == SWLAN_STA_UP && swlan::nowNs() >= nextStatsNs_) {
-            nextStatsNs_ = swlan::nowNs() + kStatsMs * 1000000ULL;
-#if DEVELOPMENT || DEBUG
-            logStats();
-            switch_wlan_probe_heap("periodic");
-#else
-            refreshRates();
-#endif
-        }
-        if (state == SWLAN_STA_UP && swlan::nowNs() >= nextRssiNs_) {
-            nextRssiNs_ = swlan::nowNs() + kRssiRefreshMs * 1000000ULL;
-            uint8_t scb[12] = {};
-            uint8_t answer[4] = {};
-            size_t n = 0;
-            if (ioctl(WLC_GET_RSSI, scb, sizeof(scb), sizeof(answer), answer, &n) && n >= 4) {
-                const int32_t rssi = static_cast<int32_t>(swlan::le32(answer));
-                locked([&] {
-                    status_.signal_dbm = current_->signal_dbm = clampDbm(rssi);
-                });
-            }
-        }
-    }
-}
-
-// While joined, every 5 s that saw traffic: what the data path moved and lost in that window. Received: frames from
-// the firmware, those passed to en0, dropped for want of an mbuf, refused by the stack's input. Sent: frames posted,
-// their completions, posts refused (flow ring closed, all 32 buffers in flight, ring full), if_output drops (too
-// large, or refused here). Plus the MSIs taken and the signal.
-void SwitchWLAN::snapshot(Counts &c)
-{
-    locked([&] {
-        c.rx = mb_.framesReceived();
-        c.tx = mb_.framesSent();
-        c.done = mb_.sendsCompleted();
-        c.refused = mb_.sendsRefused();
-        c.failed = mb_.sendsFailed();
-        c.rxGroup = rxGroup_;
-        c.rxUnicast = rxUnicast_;
-        c.rxBytes = rxBytes_;
-        c.txBytes = txBytes_;
-        c.msis = interrupts_;
-        c.data = mb_.takeCounters();
-        switch_wlan_net_trace(&c.trace);
-    });
-    switch_wlan_net_counters(&c.net);
-}
-
-#if DEVELOPMENT || DEBUG
-void SwitchWLAN::logStats()
-{
-    Counts now;
-    snapshot(now);
-    const Counts &was = lastCounts_;
-    const uint64_t nowNs = swlan::nowNs();
-    if (!statsSinceNs_)
-        statsSinceNs_ = nowNs;
-    if (now.rx == was.rx && now.tx == was.tx && now.refused == was.refused &&
-        now.net.tx_oversize == was.net.tx_oversize) {
-        lastCounts_ = now;
-        statsSinceNs_ = nowNs;
-        return;
-    }
-    // r16-idle: an idle trickle (fewer than kStatsTrickleFrames frames since the last line, none dropped, refused or
-    // failed: beacons' broadcasts, mDNS, a keepalive) is carried over to one line a minute, with the firmware queries
-    // below; real traffic or any trouble is logged every kStatsMs as before.
-    const bool trouble = now.refused != was.refused || now.failed != was.failed ||
-                         now.net.tx_oversize != was.net.tx_oversize || now.net.rx_no_mbuf != was.net.rx_no_mbuf ||
-                         now.net.rx_input_errors != was.net.rx_input_errors;
-    // A Bluetooth link up is coexistence's case (Wi-Fi quiet while the shared antenna serves Bluetooth): never carried
-    // over. SwitchBluetooth's snapshot reads "N ACL[, M LE][, active ...]", the rest only with links: so a link is a
-    // count that is not 0 or anything after it.
-    switch_coex_bt btState;
-    char btLinks[96];
-    bool btLink = false;
-    if (switch_bluetooth_coex(&btState, btLinks, sizeof(btLinks))) {
-        btLink = btLinks[0] != '0';
-        for (const char *c = btLinks; *c && !btLink; ++c)
-            btLink = *c == ',';
-    }
-    const bool trickle = (now.rx - was.rx) + (now.tx - was.tx) < kStatsTrickleFrames && !btLink;
-    if (!trouble && trickle && nowNs - statsSinceNs_ < kStatsQuietMs * 1000000ULL)
-        return;  // keep counting
-    const uint32_t windowMs = static_cast<uint32_t>((nowNs - statsSinceNs_) / 1000000ULL);
-    statsSinceNs_ = nowNs;
-    int signal = 0;
-    uint32_t btFlags = 0;
-    bool btPower = true;
-    locked([&] {
-        signal = status_.signal_dbm;
-        btFlags = btFlags_;
-        btPower = btPower_;
-    });
-    char out[1024];  // periodic: to the log only (os_log), never the boot console
-    const int n = snprintf(
-        out, sizeof(out),
-        "SwitchWLAN: stats %u ms: rx %u (en0 %u: unicast %u group %u, %llu KB, no mbuf %u, input refused %u), "
-        "tx %u (%llu KB) done %u failed %u refused %u, oversize %u, %llu MSIs, %d dBm",
-        windowMs, now.rx - was.rx, now.net.rx_input - was.net.rx_input, now.rxUnicast - was.rxUnicast,
-        now.rxGroup - was.rxGroup, static_cast<unsigned long long>((now.rxBytes - was.rxBytes) / 1024),
-        now.net.rx_no_mbuf - was.net.rx_no_mbuf, now.net.rx_input_errors - was.net.rx_input_errors, now.tx - was.tx,
-        static_cast<unsigned long long>((now.txBytes - was.txBytes) / 1024), now.done - was.done,
-        now.failed - was.failed, now.refused - was.refused, now.net.tx_oversize - was.net.tx_oversize,
-        static_cast<unsigned long long>(now.msis - was.msis), signal);
-    size_t at = n > 0 ? static_cast<size_t>(n) : 0;
-    const auto advance = [&](int k) {
-        at += k > 0 ? static_cast<size_t>(k) : 0;
-    };
-    if (at < sizeof(out) && now.failed != was.failed)
-        advance(snprintf(out + at, sizeof(out) - at, " (status %u)", mb_.lastFailStatus()));
-    // r17-wlanperf, its own line after this one (the kernel's os_log carries about 1 KiB a line): what the data path
-    // moved and what that cost. Mb/s each way (the radio's own byte counts), frames per MSI, doorbells and chip-RAM
-    // index reads per frame (the PCIe round trips), the receive buffers the chip holds and those given back, the
-    // transmit buffers in flight (peak of the window, times en0 found none free), en0's start-routine runs and
-    // batches and its input batches, and the firmware's MPDUs per A-MPDU each way.
-    char data[400];
-    {
-        const swlan::DataCounters &d = now.data;
-        const swlan::DataCounters &e = was.data;
-        const uint64_t rxB = d.rxBytes - e.rxBytes;
-        const uint64_t txB = d.txBytes - e.txBytes;
-        const uint64_t frames = (d.rxFrames - e.rxFrames) + (d.txDone - e.txDone);
-        const uint64_t ms = windowMs ? windowMs : 1;
-        char rxMbps[16];
-        char txMbps[16];
-        char perMsi[16];
-        char bells[16];
-        char reads[16];
-        char ampdu[64];
-        swlan_tenths(rxB * 8, ms * 1000, rxMbps, sizeof(rxMbps));
-        swlan_tenths(txB * 8, ms * 1000, txMbps, sizeof(txMbps));
-        swlan_tenths(frames, now.msis - was.msis, perMsi, sizeof(perMsi));
-        swlan_tenths((d.doorbells - e.doorbells) * 100, frames, bells, sizeof(bells));
-        swlan_tenths((d.indexReads - e.indexReads) * 100, frames, reads, sizeof(reads));
-        ampduWindow(ampdu, sizeof(ampdu));
-        snprintf(data, sizeof(data),
-                 "SwitchWLAN: data %u ms: rx %s tx %s Mb/s, %s frames/MSI, per 100 frames %s doorbells %s index reads, "
-                 "RX %u/%u posted (%llu reposted), TX %u in flight (peak %u of %u, ran out %llu), en0 "
-                 "%u starts %u batches, %u input batches, %s",
-                 windowMs, rxMbps, txMbps, perMsi, bells, reads, d.rxPosted, mb_.rxBufferCount(),
-                 static_cast<unsigned long long>(d.rxReposted - e.rxReposted), d.txInFlight, d.txPeak,
-                 mb_.txBufferCount(), static_cast<unsigned long long>(d.txFull - e.txFull),
-                 now.net.tx_starts - was.net.tx_starts, now.net.tx_batches - was.net.tx_batches,
-                 now.net.rx_batches - was.net.rx_batches, ampdu);
-    }
-    // The access point's view of the same window (sta_info): what it acknowledged and what it sent us.
-    swlan_sta sta;
-    if (readSta(sta)) {
-        char text[200];
-        swlan_sta_describe(&staLast_, &sta, text, sizeof(text));
-        if (text[0] && at < sizeof(out))
-            advance(snprintf(out + at, sizeof(out) - at, "; %s", text));
-        staLast_ = sta;
-        // The link's rates for wifid (APPLE80211_IOC_RATE) and en0's baud rate.
-        locked([&] {
-            status_.tx_rate_kbps = sta.tx_rate_kbps;
-            status_.rx_rate_kbps = sta.rx_rate_kbps;
-        });
-        switch_wlan_net_rate(static_cast<uint64_t>(sta.tx_rate_kbps) * 1000);
-    }
-    // The firmware's time in power save: with PM 0 set by us, only coexistence's own protection puts it there.
-    if (!pmDurRefused_) {
-        uint8_t v[4] = {};
-        size_t got = 0;
-        if (getVar("pm_dur", v, sizeof(v), &got) && got >= 4) {
-            const uint32_t pm = swlan::le32(v);
-            if (pmDurHave_ && at < sizeof(out)) {
-                advance(snprintf(out + at, sizeof(out) - at, "; PS pm_dur %u (+%d ms)", pm,
-                                 static_cast<int>(pm - pmDurLast_)));
-            }
-            pmDurLast_ = pm;
-            pmDurHave_ = true;
-        } else {
-            pmDurRefused_ = true;
-            os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: pm_dur not available: %s", why_);
-        }
-    }
-    // The firmware's dynamic coexistence as it stands: the mode it runs and the desense it applies (btc_dynctl_status).
-    if (!btcStatusRefused_) {
-        uint8_t v[16] = {};
-        size_t got = 0;
-        swlan_btc_status btc;
-        if (getVar("btc_dynctl_status", v, sizeof(v), &got) && swlan_btc_status_parse(v, got, &btc)) {
-            char text[96];
-            swlan_btc_status_describe(&btc, text, sizeof(text));
-            if (at < sizeof(out))
-                advance(snprintf(out + at, sizeof(out) - at, "; %s", text));
-        } else {
-            btcStatusRefused_ = true;
-            os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_dynctl_status not available (%zu bytes): %s", got, why_);
-        }
-    }
-    // Bluetooth: what wifid says and what the controller was asked to do (SwitchBluetooth).
-    char flags[48];
-    char bt[200];
-    char links[96];
-    swlan_bt_flags_describe(btFlags, flags, sizeof(flags));
-    switch_coex_bt state;
-    if (switch_bluetooth_coex(&state, links, sizeof(links))) {
-        switch_coex_describe(&state, bt, sizeof(bt));
-        if (at < sizeof(out))
-            advance(snprintf(out + at, sizeof(out) - at, "; BT %s, %s; wifid %s", bt, links, flags));
-    } else if (at < sizeof(out)) {
-        advance(snprintf(out + at, sizeof(out) - at, "; BT %s; wifid %s", btPower ? "no client" : "off", flags));
-    }
-    if (at < sizeof(out))
-        switch_wlan_awdl_stat(out + at, sizeof(out) - at);
-    os_log(OS_LOG_DEFAULT, "%s", out);
-    os_log(OS_LOG_DEFAULT, "%s", data);
-    logProbe(now, was, windowMs);
-    lastCounts_ = now;
-}
-
-// Where an unanswered query was lost: "probe" has what crossed en0 for DNS and ARP, whether the transmit buffers held
-// in memory what the CPU wrote, and the firmware's power-save state; "fw counters" has the firmware's receive drops
-// that sta_info does not count (bad address, replay, undecryptable, duplicate) and its null/PS-Poll frames, raw by slot.
-void SwitchWLAN::logProbe(const Counts &now, const Counts &was, uint32_t windowMs)
-{
-    char out[1024];
-    const int n = snprintf(out, sizeof(out), "SwitchWLAN: probe %u ms: ", windowMs);
-    size_t at = n > 0 ? static_cast<size_t>(n) : 0;
-    const auto advance = [&](int k) {
-        at += k > 0 ? static_cast<size_t>(k) : 0;
-    };
-    if (at < sizeof(out))
-        advance(swlan_trace_describe(&now.trace, &was.trace, out + at, sizeof(out) - at));
-    const swlan::DataCounters &d = now.data;
-    const swlan::DataCounters &e = was.data;
-    if (at < sizeof(out)) {
-        advance(snprintf(out + at, sizeof(out) - at, "; TX buffers read back %llu, %llu differ",
-                         static_cast<unsigned long long>(d.txReread - e.txReread),
-                         static_cast<unsigned long long>(d.txRereadDiffer - e.txRereadDiffer)));
-    }
-    if (at < sizeof(out) && d.txRereadDiffer != e.txRereadDiffer)
-        advance(snprintf(out + at, sizeof(out) - at, " (first at byte %u)", d.txRereadAt));
-    uint8_t v[24] = {};
-    size_t got = 0;
-    int pm = -1;
-    if (!pmReadRefused_) {
-        if (ioctl(WLC_GET_PM, nullptr, 0, 4, v, &got) && got >= 4) {
-            pm = static_cast<int>(swlan::le32(v));
-        } else {
-            pmReadRefused_ = true;
-        }
-    }
-    int low = -1;
-    int high = -1;
-    int logic = -1;
-    if (!sleepRetReadRefused_) {
-        got = 0;
-        if (getVar("pm2_sleep_ret_ext", v, sizeof(v), &got) && got >= 6) {
-            logic = v[0];
-            low = v[2] | (static_cast<unsigned>(v[3]) << 8);
-            high = v[4] | (static_cast<unsigned>(v[5]) << 8);
-        } else {
-            sleepRetReadRefused_ = true;
-        }
-    }
-    int btcdyn = -1;
-    got = 0;
-    uint8_t profile[64] = {};
-    if (getVar("btc_dynctl", profile, sizeof(profile), &got) && got >= 2 && profile[0] == 1)
-        btcdyn = profile[1];
-    if (at < sizeof(out)) {
-        advance(snprintf(out + at, sizeof(out) - at,
-                         "; firmware PM %d, sleep return logic %d %d/%d ms, btcdyn flags %d", pm, logic, low, high,
-                         btcdyn));
-    }
-    os_log(OS_LOG_DEFAULT, "%s", out);
-
-    if (fwCountersRefused_)
-        return;
-    uint8_t *block = fwCountersNow_;
-    got = 0;
-    if (!getVar("counters", block, 1518, &got) || got < 4) {
-        fwCountersRefused_ = true;
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: fw counters not available (%zu bytes): %s", got, why_);
-        return;
-    }
-    char text[900];
-    swlan_fw_counters_delta(block, got, fwCountersLength_ ? fwCounters_ : nullptr, fwCountersLength_, text,
-                            sizeof(text));
-    os_log(OS_LOG_DEFAULT, "SwitchWLAN: fw counters %u ms: %s", windowMs, text);
-    memcpy(fwCounters_, block, got);
-    fwCountersLength_ = got;
-}
-
-#else
-void SwitchWLAN::refreshRates()
-{
-    const uint32_t frames = mb_.framesReceived() + mb_.framesSent();
-    if (frames == ratesFrames_)
-        return;
-    ratesFrames_ = frames;
-    swlan_sta sta;
-    if (!readSta(sta))
-        return;
-    locked([&] {
-        status_.tx_rate_kbps = sta.tx_rate_kbps;
-        status_.rx_rate_kbps = sta.rx_rate_kbps;
-    });
-    switch_wlan_net_rate(static_cast<uint64_t>(sta.tx_rate_kbps) * 1000);
-}
-#endif
-
-// The access point's counters (sta_info by its address). A firmware that refuses or answers in a layout not known
-// here (SwitchWLANCoex.h) gets one line and is not asked again this boot.
-bool SwitchWLAN::readSta(swlan_sta &out)
-{
-    if (staRefused_)
-        return false;
-    uint8_t bssid[6] = {};
-    locked([&] {
-        memcpy(bssid, status_.bssid, 6);
-    });
-    uint8_t info[256] = {};
-    size_t n = 0;
-    if (!getVarWith("sta_info", bssid, sizeof(bssid), info, sizeof(info), &n)) {
-        staRefused_ = true;
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: sta_info not available: %s", why_);
-        return false;
-    }
-    if (!swlan_sta_parse(info, n, &out) || !(out.have & SWLAN_STA_V3)) {
-        staRefused_ = true;
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: sta_info version %u length %u (%zu bytes) not understood", out.ver,
-               out.len, n);
-        return false;
-    }
-    return true;
-}
-
-bool SwitchWLAN::varInt(const char *name, uint32_t &value)
-{
-    uint8_t v[4] = {};
-    size_t n = 0;
-    if (!getVar(name, v, sizeof(v), &n) || n < 4)
-        return false;
-    value = swlan::le32(v);
-    return true;
-}
-
-bool SwitchWLAN::varIntWith(const char *name, uint32_t param, uint32_t &value)
-{
-    uint8_t p[4];
-    uint8_t v[4] = {};
-    swlan::put32(p, param);
-    size_t n = 0;
-    if (!getVarWith(name, p, sizeof(p), v, sizeof(v), &n) || n < 4)
-        return false;
-    value = swlan::le32(v);
-    return true;
-}
-
-// Once per join (os_log): what the link runs at and what it could. The firmware's chanspec and transmit rate, the
-// access point's HT/VHT/HE from its beacon, our side (nmode, vhtmode, bw_cap per band, the chains, A-MPDU and
-// A-MSDU), and the best PHY rate both ends allow at the width joined. "-" for whatever the firmware does not answer.
-void SwitchWLAN::logLink()
-{
-    char text[700];
-    size_t at = 0;
-    auto add = [&](int k) {
-        at += k > 0 ? static_cast<size_t>(k) : 0;
-    };
-    auto room = [&] {
-        return at < sizeof(text) ? sizeof(text) - at : 0;
-    };
-    const auto num = [&](const char *label, bool ok, uint32_t v, bool hex) {
-        if (!room())
-            return;
-        if (!ok) {
-            add(snprintf(text + at, room(), "%s -", label));
-        } else {
-            add(snprintf(text + at, room(), hex ? "%s %#x" : "%s %u", label, v));
-        }
-    };
-    uint32_t v = 0;
-    swlan_chanspec cs = {};
-    const bool haveCs = varInt("chanspec", v) && swlan_chanspec_decode(static_cast<uint16_t>(v), iotype_, &cs);
-    uint8_t rate[4] = {};
-    size_t n = 0;
-    // 500 kb/s units; anything past 10 Gb/s (the firmware's -1 for "auto", say) is no rate
-    const bool haveRate = ioctl(WLC_GET_RATE, nullptr, 0, sizeof(rate), rate, &n) && n >= 4 &&
-                          (swlan::le32(rate) != 0u) && swlan::le32(rate) <= 20000;
-    const uint32_t rateKbps = haveRate ? swlan::le32(rate) * 500 : 0;
-    if (haveRate) {
-        locked([&] {
-            status_.tx_rate_kbps = rateKbps;
-        });
-    }
-    if (haveRate)
-        switch_wlan_net_rate(static_cast<uint64_t>(rateKbps) * 1000);
-    const swlan_peer ap = peer_;
-    char peer[120];
-    swlan_peer_describe(&ap, peer, sizeof(peer));
-    if (haveCs) {
-        add(snprintf(text, sizeof(text), "SwitchWLAN: link: %s channel %u, %u MHz (centre %u), ",
-                     cs.five_ghz ? "5 GHz" : "2.4 GHz", cs.control, cs.bw_mhz, cs.center));
-    } else {
-        add(snprintf(text, sizeof(text), "SwitchWLAN: link: chanspec %s, ", why_));
-    }
-    if (room()) {
-        if (haveRate) {
-            add(snprintf(text + at, room(), "rate %u.%u Mb/s", rateKbps / 1000, (rateKbps % 1000) / 100));
-        } else {
-            add(snprintf(text + at, room(), "rate -"));
-        }
-    }
-    const uint32_t best = swlan_link_best_kbps(&ap, haveCs ? cs.bw_mhz : 20);
-    if (room())
-        add(snprintf(text + at, room(), " (best both ends allow here %u Mb/s); AP: %s; ours:", best / 1000, peer));
-    uint32_t value = 0;
-    bool ok = varInt("nmode", value);
-    num(" nmode", ok, value, false);
-    ok = varInt("vhtmode", value);
-    num(" vhtmode", ok, value, false);
-    ok = varIntWith("bw_cap", 2, value);  // WLC_BAND_2G
-    num(" bw_cap 2.4 GHz", ok, value, true);
-    ok = varIntWith("bw_cap", 1, value);  // WLC_BAND_5G
-    num(" 5 GHz", ok, value, true);
-    ok = varInt("txchain", value);
-    num(", chains tx", ok, value, true);
-    ok = varInt("rxchain", value);
-    num(" rx", ok, value, true);
-    ok = varInt("ampdu", value);
-    num("; A-MPDU", ok, value, false);
-    ok = varInt("ampdu_ba_wsize", value);
-    num(" window", ok, value, false);
-    ok = varInt("ampdu_mpdu", value);
-    num(" mpdu", ok, value, false);
-    ok = varInt("amsdu", value);
-    num(", A-MSDU", ok, value, false);
-    os_log(OS_LOG_DEFAULT, "%s", text);
-}
-
-#if DEVELOPMENT || DEBUG
-// The firmware's MPDUs per A-MPDU since the last stats line, each way, from its "dump ampdu" text (wlc_ampdu_dump's
-// txampdu/txmpdu/rxampdu/rxmpdu counters). A firmware without the dump, or without those counters in it, gets one
-// line with what it answered and is not asked again.
-void SwitchWLAN::ampduWindow(char *out, size_t size)
-{
-    snprintf(out, size, "A-MPDU -");
-    if (ampduRefused_)
-        return;
-    constexpr size_t kRoom = 1500;  // msgbuf ioctls carry at most 1518 bytes; the counters lead the dump
-    char *text = static_cast<char *>(IOMallocZeroData(kRoom + 1));
-    if (!text)
-        return;
-    size_t n = 0;
-    static const char kAmpdu[] = "ampdu";
-    const bool ok = getVarWith("dump", kAmpdu, sizeof(kAmpdu), reinterpret_cast<uint8_t *>(text), kRoom, &n);
-    uint32_t v[4] = {};
-    static const char *const names[4] = {"txampdu", "txmpdu", "rxampdu", "rxmpdu"};
-    bool found = ok;
-    for (unsigned i = 0; i < 4 && found; ++i)
-        found = swlan_dump_value(text, n, names[i], &v[i]);
-    if (!found) {
-        ampduRefused_ = true;
-        for (size_t i = 0; i < n && i < 120; ++i) {
-            if (text[i] && (text[i] < 0x20 || text[i] >= 0x7F))
-                text[i] = ' ';
-        }
-        text[n < 120 ? n : 120] = 0;
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: dump ampdu %s: %s", ok ? "has no txampdu/txmpdu/rxampdu/rxmpdu" : "refused",
-               ok ? text : why_);
-    } else {
-        if (ampduHave_) {
-            char tx[16];
-            char rx[16];
-            swlan_tenths(v[1] - ampdu_[1], v[0] - ampdu_[0], tx, sizeof(tx));
-            swlan_tenths(v[3] - ampdu_[3], v[2] - ampdu_[2], rx, sizeof(rx));
-            snprintf(out, size, "A-MPDU tx %s rx %s MPDUs", tx, rx);
-        }
-        memcpy(ampdu_, v, sizeof(ampdu_));
-        ampduHave_ = true;
-    }
-    IOFreeData(text, kRoom + 1);
-}
-#endif
-
-// ---- Coexistence ----------------------------------------------------------------------------------------------
-//
-// The BCM4356's Wi-Fi and Bluetooth cores share one 2.4 GHz antenna (boardflags BFL_BTCOEX | BFL_FEM_BT) and arbitrate
-// in hardware over the die's own GCI/SECI link, which the firmware sets up itself; the host's levers are the btc_*
-// iovars and the power-save mode (SwitchWLANCoex.h). We run Nintendo's operating point for this firmware and NVRAM:
-// the NVRAM's dynamic coexistence (btcdyn: hybrid mode 5, desense by Wi-Fi RSSI) unchanged, and PM 2 with HOS's
-// sleep return while Bluetooth is on (coexApply). What the firmware actually runs is logged: its static settings once
-// per bring-up (coexBringUp), PM and the policy once per join (coexJoined), the dynamic state, the access point's
-// counters, the time in power save and Bluetooth's air use on every stats line (logStats).
-
-// Bring-up (radioInit, after WLC_UP): the coexistence settings the firmware took from the NVRAM and its defaults, one
-// line. Each value is "-" when the firmware does not answer it.
-void SwitchWLAN::coexBringUp()
-{
-    char text[640];
-    size_t at = 0;
-    const auto add = [&](int k) {
-        at += k > 0 ? static_cast<size_t>(k) : 0;
-    };
-    uint8_t v[64] = {};
-    size_t n = 0;
-    add(snprintf(text, sizeof(text), "SwitchWLAN: coex: firmware btc_mode "));
-    if (getVar("btc_mode", v, sizeof(v), &n) && n >= 4) {
-        add(snprintf(text + at, sizeof(text) - at, "%u", swlan::le32(v)));
-    } else {
-        add(snprintf(text + at, sizeof(text) - at, "-"));
-    }
-    // btc_params by index ("name\0" + le32 index -> le32): the NVRAM's two, SCO detection (27), the DHCP window's
-    // (41, 66, 68) and eSCO's (50, 51) as brcmfmac and bcmdhd use them; btc_flags 0-8.
-    static const uint32_t params[] = {27, 41, 50, 51, 66, 68, 84, 95};
-    if (at < sizeof(text))
-        add(snprintf(text + at, sizeof(text) - at, ", btc_params"));
-    for (const uint32_t index : params) {
-        uint8_t le[4];
-        swlan::put32(le, index);
-        if (at >= sizeof(text))
-            break;
-        if (getVarWith("btc_params", le, sizeof(le), v, sizeof(v), &n) && n >= 4) {
-            add(snprintf(text + at, sizeof(text) - at, " %u=%#x", index, swlan::le32(v)));
-        } else {
-            add(snprintf(text + at, sizeof(text) - at, " %u=-", index));
-        }
-    }
-    if (at < sizeof(text))
-        add(snprintf(text + at, sizeof(text) - at, ", btc_flags 0-8"));
-    for (uint32_t index = 0; index <= 8 && at < sizeof(text); ++index) {
-        uint8_t le[4];
-        swlan::put32(le, index);
-        if (getVarWith("btc_flags", le, sizeof(le), v, sizeof(v), &n) && n >= 4) {
-            add(snprintf(text + at, sizeof(text) - at, " %u", swlan::le32(v)));
-        } else {
-            add(snprintf(text + at, sizeof(text) - at, " -"));
-        }
-    }
-    // The dynamic coexistence profile (btc_dynctl, 50 bytes): the NVRAM's btcdyn_* as the firmware holds them.
-    char profile[200] = "";
-    if (getVar("btc_dynctl", v, sizeof(v), &n))
-        swlan_btc_profile_describe(v, n, profile, sizeof(profile));
-    if (at < sizeof(text))
-        add(snprintf(text + at, sizeof(text) - at, "; %s", profile[0] ? profile : "btcdyn -"));
-    // The board's wiring as the NVRAM we loaded claims it (no SECI/GCI iovar exists: the link is on the die).
-    const char *nvram = reinterpret_cast<const char *>(switch_wlan_fw_nvram);
-    const size_t nvramLength = static_cast<size_t>(switch_wlan_fw_nvram_size);
-    uint32_t flags = 0;
-    uint32_t flags2 = 0;
-    uint32_t mux = 0;
-    const bool haveFlags = swlan_nvram_value(nvram, nvramLength, "boardflags", &flags);
-    const bool haveFlags2 = swlan_nvram_value(nvram, nvramLength, "boardflags2", &flags2);
-    const bool haveMux = swlan_nvram_value(nvram, nvramLength, "muxenab", &mux);
-    if (at < sizeof(text)) {
-        add(snprintf(text + at, sizeof(text) - at,
-                     "; NVRAM boardflags %#x (BTCOEX %u, FEM_BT shared antenna %u) boardflags2 %#x (BT_SHARE_ANT0 %u, "
-                     "BTCLEGACY %u: %s) muxenab %#x (SECI pins %u)",
-                     haveFlags ? flags : 0, (flags & 0x1) ? 1u : 0u, (flags & 0x400000) ? 1u : 0u,
-                     haveFlags2 ? flags2 : 0, (flags2 & 0x800000) ? 1u : 0u, (flags2 & 0x80) ? 1u : 0u,
-                     (flags2 & 0x80) ? "legacy wires" : "GCI/SECI on the die", haveMux ? mux : 0,
-                     (mux & 0x1000) ? 1u : 0u));
-    }
-    os_log(OS_LOG_DEFAULT, "%s", text);
-}
-
-// Any thread: what wifid says Bluetooth is doing (SwitchWLANApple80211.cpp, APPLE80211_IOC_BT_COEX_FLAGS / BT_POWER);
-// one line per change, then the worker applies it (coexApply).
-void SwitchWLAN::btState(uint32_t flags, bool power)
-{
-    bool changed = false;
-    locked([&] {
-        changed = flags != btFlags_ || power != btPower_;
-        btFlags_ = flags;
-        btPower_ = power;
-        if (changed) {
-            btChanged_ = true;
-            kick();
-        }
-    });
-    if (!changed)
-        return;
-    char text[48];
-    swlan_bt_flags_describe(flags, text, sizeof(text));
-    os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: wifid says Bluetooth %s, %s (flags %#x)", power ? "on" : "off", text,
-           flags);
-}
-
-// Any thread (SwitchBluetooth's work loop): the controller's link count changed; the worker sets the mode (coexMode).
-void SwitchWLAN::btLinks(unsigned links)
-{
-    locked([&] {
-        if (links == btLinks_)
-            return;
-        btLinks_ = links;
+    // Drain atomic BT link notifications (from SwitchBluetooth's workloop without lock nesting).
+    if (__atomic_exchange_n(&btChangedAtomic_, 0u, __ATOMIC_ACQ_REL))
         btChanged_ = true;
-        kick();
-    });
-}
 
-// Any thread (en0's SIOCADDMULTI, SIOCDELMULTI, SIOCSIFFLAGS): the stack's groups; the worker programs them.
-void SwitchWLAN::multicast(const uint8_t (*groups)[6], unsigned count, bool all)
-{
-    if (count > SWLAN_MCAST_MAX) {
-        count = 0;
-        all = true;
-    }
-    locked([&] {
-        if (count)
-            memcpy(mcast_, groups, count * sizeof(mcast_[0]));
-        mcastCount_ = count;
-        mcastAll_ = all;
-        mcastChanged_ = true;
-        kick();
-    });
-}
-
-// Worker and radioInit: the firmware passes up only the groups en0 joined (brcmf_set_multicast_list: "mcast_list"
-// is a little-endian count and the addresses, then "allmulti"), so the CPU never wakes for another host's multicast.
-// A list the firmware refuses passes every group instead, as brcmf does.
-void SwitchWLAN::multicastApply()
-{
-    uint8_t list[4 + SWLAN_MCAST_MAX * 6];
-    unsigned count = 0;
-    bool all = false;
-    locked([&] {
-        count = mcastCount_;
-        all = mcastAll_;
-        memcpy(list + 4, mcast_, static_cast<size_t>(count) * 6);
-        mcastChanged_ = false;
-    });
-    swlan::put32(list, count);
-    if (!setVar("mcast_list", list, 4 + count * 6)) {
-        IOLog("SwitchWLAN: mcast_list of %u groups refused (%s): every multicast frame passed up\n", count, why_);
-        all = true;
-    }
-    uint8_t value[4];
-    swlan::put32(value, all ? 1 : 0);
-    if (!setVar("allmulti", value, sizeof(value)))
-        IOLog("SwitchWLAN: allmulti refused: %s\n", why_);
-}
-
-// Bring-up (radioInit, after coexBringUp): the firmware's dynamic coexistence profile and mode kept as the idle state,
-// then the state for the links there are (after a recovery Bluetooth may have some). One line.
-void SwitchWLAN::coexConfigure()
-{
-    uint8_t v[64] = {};
-    size_t n = 0;
-    btcProfileHave_ = getVar("btc_dynctl", v, sizeof(v), &n) && n >= sizeof(btcProfile_) && v[0] == 1;
-    if (btcProfileHave_)
-        memcpy(btcProfile_, v, sizeof(btcProfile_));
-    btcProfileFlags_ = btcProfileHave_ ? btcProfile_[1] : -1;
-    btcProfileRefused_ = false;
-    if (getVar("btc_mode", v, sizeof(v), &n) && n >= 4)
-        btcIdleMode_ = swlan::le32(v);
-    btcMode_ = btcIdleMode_;
-    btcModeRefused_ = false;
-    os_log(OS_LOG_DEFAULT,
-           "SwitchWLAN: coex: dynamic coexistence (btcdyn flags %d) while Bluetooth has no link, off with one%s; "
-           "idle mode %u",
-           btcProfileFlags_, btcProfileHave_ ? "" : " (no version 1 profile: left as it is)", btcIdleMode_);
-    coexMode();
-}
-
-// Worker, chip up: full TDM and the dynamic control off while Bluetooth has any link, the idle mode and the NVRAM's
-// dynamic control without (swlan_coex_mode, swlan_btc_profile_for). The dynamic control goes off before full TDM is
-// set and comes back only after the idle mode is, so its mode switching never overrides the mode we set. One line per
-// change with the firmware's readback; a refusal is one line and that setting is left as it is for the boot.
-void SwitchWLAN::coexMode()
-{
-    unsigned links = 0;
-    locked([&] {
-        links = btLinks_;
-        btChanged_ = false;  // (coexApply, when joined, runs on the same change: the caller read the flag first)
-    });
-    if (links)
-        coexProfile(links);
-    const uint32_t want = swlan_coex_mode(links, btcIdleMode_);
-    if (!btcModeRefused_ && want != btcMode_) {
-        uint8_t le[4];
-        swlan::put32(le, want);
-        if (setVar("btc_mode", le, sizeof(le))) {
-            btcMode_ = want;
-            uint8_t v[4] = {};
-            size_t n = 0;
-            const int readBack = getVar("btc_mode", v, sizeof(v), &n) && n >= 4 ? static_cast<int>(swlan::le32(v)) : -1;
-            os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_mode %u (%s; firmware reads %d): %u Bluetooth link%s", want,
-                   want == SWLAN_BTC_FULL_TDM ? "full TDM" : "the firmware's own", readBack, links,
-                   links == 1 ? "" : "s");
-        } else {
-            btcModeRefused_ = true;
-            os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_mode %u refused (%s); left at %u", want, why_, btcMode_);
-        }
-    }
-    if (!links)
-        coexProfile(links);
-}
-
-void SwitchWLAN::coexProfile(unsigned links)
-{
-    uint8_t profile[sizeof(btcProfile_)];
-    if (!btcProfileHave_ || btcProfileRefused_ ||
-        !swlan_btc_profile_for(btcProfile_, sizeof(btcProfile_), links, profile) || profile[1] == btcProfileFlags_)
-        return;
-    if (!setVar("btc_dynctl", profile, sizeof(profile))) {
-        btcProfileRefused_ = true;
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: btc_dynctl flags %#x refused (%s); left at %d", profile[1], why_,
-               btcProfileFlags_);
+    // Cancel an in-progress join if leave was requested.
+    if (leaveRequested_ && joinFsm_->phase == JoinFsm::Phase::kWaitEvents) {
+        leaveRequested_ = false;
+        joinFinish(SWLAN_RES_FAILED);
         return;
     }
-    btcProfileFlags_ = profile[1];
-    uint8_t back[64] = {};
-    size_t n = 0;
-    const int readBack = getVar("btc_dynctl", back, sizeof(back), &n) && n >= 2 && back[0] == 1 ? back[1] : -1;
-    os_log(OS_LOG_DEFAULT,
-           "SwitchWLAN: coex: dynamic coexistence %s (btcdyn flags %#x, firmware reads %d): %u Bluetooth "
-           "link%s",
-           profile[1] ? "on" : "off", profile[1], readBack, links, links == 1 ? "" : "s");
-}
 
-// Worker, once per join (joinOnce left the station at PM 0): the counters' baselines, then our power-save mode.
-void SwitchWLAN::coexJoined()
-{
-    staLast_ = {};
-    ampduHave_ = false;
-    pmDurHave_ = false;
-    pm_ = SWLAN_PM_OFF;
-    sleepRetSet_ = false;
-    coexApply();
-}
-
-// Worker, joined: the power-save mode for what Bluetooth does now (swlan_coex_pm): while it is on, HOS's
-// pm2_sleep_ret_ext once per join and then PM 2; when it is off, PM 0. A firmware that refuses the sleep return stays
-// at PM 0 (PM 2 with the firmware's default 200 ms sleep return would add latency), with one line. Every change is
-// one line with the PM the firmware reads back.
-void SwitchWLAN::coexApply()
-{
-    bool power = true;
-    locked([&] {
-        btChanged_ = false;
-        power = btPower_;
-    });
-    if (power && !sleepRetSet_ && !sleepRetRefused_) {
-        uint8_t ext[SWLAN_PM2_SLEEP_RET_EXT_SIZE];
-        swlan_pm2_sleep_ret_ext(ext);
-        if (setVar("pm2_sleep_ret_ext", ext, sizeof(ext))) {
-            sleepRetSet_ = true;
-        } else {
-            sleepRetRefused_ = true;
-            os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: pm2_sleep_ret_ext refused (%s); the station stays at PM 0", why_);
-        }
+    // Background non-exclusive updates.
+    if (clearPmksaRequested_) {
+        clearPmksaRequested_ = false;
+        clearPmksaAsync();
     }
-    const uint32_t want = swlan_coex_pm(power, sleepRetSet_);
-    if (want == pm_)
+    if (btChanged_) {
+        coexModeAsync();
+        if (status_.state == SWLAN_STA_UP)
+            coexApplyAsync();
+        else
+            pmChanged_ = false;
+    } else if (pmChanged_) {
+        if (status_.state == SWLAN_STA_UP)
+            coexApplyAsync();
+        else
+            pmChanged_ = false;
+    }
+    if (mcastChanged_)
+        multicastApplyAsync();
+    if (arpChanged_)
+        arpOffloadApplyAsync();
+    if (en0OffloadDirty_)
+        en0OffloadApplyAsync();
+    if (awdlEventMaskChanged_) {
+        awdlEventMaskChanged_ = false;
+        setEventMaskAsync(awdlOpen_);
+    }
+    if (awdlMpcChanged_) {
+        awdlMpcChanged_ = false;
+        setMpcAsync(!awdlActive_);
+    }
+
+    // Mutually exclusive station operations.
+    const bool opBusy = joinFsm_->phase != JoinFsm::Phase::kIdle || macOpStandalone_ || leaveInProgress_ ||
+                        powerInProgress_ || a3PausePending_;
+    if (opBusy)
         return;
-    if (!cmdInt(WLC_SET_PM, want)) {
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: PM %u refused: %s", want, why_);
+
+    if (powerRequested_) {
+        powerRequested_ = false;
+        startPowerAsync(pendingPowerOn_);
         return;
     }
-    pm_ = want;
-    uint8_t v[4] = {};
-    size_t n = 0;
-    const int readBack =
-        ioctl(WLC_GET_PM, nullptr, 0, sizeof(v), v, &n) && n >= 4 ? static_cast<int>(swlan::le32(v)) : -1;
-    os_log(OS_LOG_DEFAULT, "SwitchWLAN: coex: PM %u (firmware reads %d)%s", want, readBack,
-           want == SWLAN_PM_FAST ? ", sleep return 2000/5000 ms after 10 frames (HOS's): Bluetooth is on"
-                                 : ": Bluetooth is off");
+    if (!powerOn_)
+        return;
+    if (leaveRequested_) {
+        leaveRequested_ = false;
+        startLeaveAsync();
+        return;
+    }
+    if (macRequested_) {
+        macRequested_ = false;
+        macOpStandalone_ = true;
+        enterStationPause([](SwitchWLAN *s, int err) {
+            if (err) {
+                s->macOpStandalone_ = false;
+                s->triggerDispatch();
+                return;
+            }
+            const MacSource src = memcmp(s->requestedMac_, s->permMac_, 6) == 0 ? kMacHardware : kMacExplicit;
+            s->startApplyMac(s->requestedMac_, src, true, [](SwitchWLAN *w, bool) {
+                w->macOpStandalone_ = false;
+                w->leaveStationPause();
+                w->triggerDispatch();
+            });
+        });
+        return;
+    }
+    if (joinRequested_) {
+        JoinParams p = joinReq_;
+        memset(joinReq_.key, 0, sizeof(joinReq_.key));
+        memset(joinReq_.fallbackPmk, 0, sizeof(joinReq_.fallbackPmk));
+        joinRequested_ = false;
+        startJoinAsync(p);
+        memset(&p, 0, sizeof(p));
+        return;
+    }
+    if (scanRequested_ && !scanning_) {
+        scanRequested_ = false;
+        uint8_t ssid[32];
+        memcpy(ssid, scanSsid_, sizeof(ssid));
+        uint16_t chans[kMaxScanChannels];
+        if (scanChannelCount_)
+            memcpy(chans, scanChannels_, scanChannelCount_ * sizeof(chans[0]));
+        startScanAsync(scanSsidLength_ ? ssid : nullptr, scanSsidLength_, scanChannelCount_ ? chans : nullptr,
+                       scanChannelCount_, scanDwellMs_, false);
+    }
 }
 
-// ---- the station interface ---------------------------------------------------------------------------------------
+void SwitchWLAN::handleLinkEvent(const FwEvent &e)
+{
+    if (joinFsm_->phase != JoinFsm::Phase::kIdle) {
+        joinHandleEvent(e);
+        return;
+    }
+    if (status_.state != SWLAN_STA_UP)
+        return;
+    if (e.type == E_ROAM && e.status == 0) {
+        startRoamReadBss();
+        return;
+    }
+    const bool down = (e.type == E_LINK && ((e.flags & kLinkUp) == 0u)) || e.type == E_DEAUTH ||
+                      e.type == E_DEAUTH_IND || e.type == E_DISASSOC || e.type == E_DISASSOC_IND;
+    if (down)
+        linkDown(e);
+}
 
 void SwitchWLAN::setEvents(const swlan_events *events)
 {
@@ -3024,7 +1660,8 @@ void SwitchWLAN::setEvents(const swlan_events *events)
     });
 }
 
-int SwitchWLAN::requestScan(const uint8_t *ssid, size_t length)
+int SwitchWLAN::requestScan(const uint8_t *ssid, size_t length, const uint16_t *channels, size_t channelCount,
+                            uint32_t dwellMs)
 {
     int result = 0;
     locked([&] {
@@ -3036,7 +1673,12 @@ int SwitchWLAN::requestScan(const uint8_t *ssid, size_t length)
         scanSsidLength_ = ssid && length <= 32 ? length : 0;
         if (scanSsidLength_)
             memcpy(scanSsid_, ssid, scanSsidLength_);
-        kick();
+        scanChannelCount_ =
+            channels && channelCount ? (channelCount < kMaxScanChannels ? channelCount : kMaxScanChannels) : 0;
+        if (scanChannelCount_)
+            memcpy(scanChannels_, channels, scanChannelCount_ * sizeof(scanChannels_[0]));
+        scanDwellMs_ = dwellMs;
+        triggerDispatch();
     });
     return result;
 }
@@ -3076,10 +1718,9 @@ int SwitchWLAN::currentBss(swlan_bss *out)
     return result;
 }
 
-int SwitchWLAN::requestJoin(const uint8_t *ssid, size_t ssidLength, const uint8_t *bssid, const uint8_t *key,
-                            size_t keyLength, bool keyIsPmk)
+int SwitchWLAN::requestJoin(const swlan_connect_params &params)
 {
-    if (!ssid || !ssidLength || ssidLength > 32 || keyLength > 64)
+    if (!params.ssid || !params.ssid_len || params.ssid_len > 32 || params.key_len > 64 || params.fallback_pmk_len > 32)
         return -1;
     int result = 0;
     locked([&] {
@@ -3087,111 +1728,130 @@ int SwitchWLAN::requestJoin(const uint8_t *ssid, size_t ssidLength, const uint8_
             result = -1;
             return;
         }
-        JoinParams &p = join_;
+        JoinParams &p = joinReq_;
         memset(&p, 0, sizeof(p));
-        memcpy(p.ssid, ssid, ssidLength);
-        p.ssidLength = ssidLength;
-        p.hasBssid = bssid && (static_cast<unsigned>(bssid[0]) | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5]);
+        memcpy(p.ssid, params.ssid, params.ssid_len);
+        p.ssidLength = params.ssid_len;
+        p.hasBssid = params.bssid && (static_cast<unsigned>(params.bssid[0]) | params.bssid[1] | params.bssid[2] |
+                                      params.bssid[3] | params.bssid[4] | params.bssid[5]);
         if (p.hasBssid)
-            memcpy(p.bssid, bssid, 6);
-        p.hasKey = key && keyLength;
+            memcpy(p.bssid, params.bssid, 6);
+        p.authUpper = params.auth_upper;
+        p.assocFlags = params.assoc_flags;
+        p.hasKey = params.key && params.key_len;
         if (p.hasKey)
-            memcpy(p.key, key, keyLength);
-        p.keyLength = p.hasKey ? keyLength : 0;
-        p.keyIsPmk = keyIsPmk;
+            memcpy(p.key, params.key, params.key_len);
+        p.keyLength = p.hasKey ? params.key_len : 0;
+        p.keyIsPmk = params.key_is_pmk != 0;
+        if (params.fallback_pmk && params.fallback_pmk_len == 32) {
+            memcpy(p.fallbackPmk, params.fallback_pmk, 32);
+            p.fallbackPmkLength = 32;
+        }
+        if (params.private_mac && (params.private_mac[0] & 1u) == 0u &&
+            (static_cast<unsigned>(params.private_mac[0]) | params.private_mac[1] | params.private_mac[2] |
+             params.private_mac[3] | params.private_mac[4] | params.private_mac[5]) != 0u) {
+            memcpy(p.privateMac, params.private_mac, 6);
+            p.hasPrivateMac = true;
+        }
         joinRequested_ = true;
         leaveRequested_ = false;
         status_.result = SWLAN_RES_FAILED;
-        kick();
+        triggerDispatch();
     });
     return result;
+}
+
+int SwitchWLAN::requestSetMac(const uint8_t mac[6])
+{
+    if (!mac || (mac[0] & 1u) != 0u ||
+        (static_cast<unsigned>(mac[0]) | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0u)
+        return EINVAL;
+    locked([&] {
+        memcpy(mac_, mac, 6);
+        memcpy(status_.mac, mac, 6);
+        macSource_ = memcmp(mac, permMac_, 6) == 0 ? kMacHardware : kMacExplicit;
+        memcpy(requestedMac_, mac, 6);
+        macRequested_ = true;
+        triggerDispatch();
+    });
+    return 0;
+}
+
+void SwitchWLAN::supplicantInfo(swlan_supplicant_info *out)
+{
+    locked([&] {
+        *out = supInfo_;
+    });
+}
+
+void SwitchWLAN::requestClearPmksa()
+{
+    locked([&] {
+        clearPmksaRequested_ = true;
+        triggerDispatch();
+    });
 }
 
 void SwitchWLAN::requestLeave()
 {
     locked([&] {
         leaveRequested_ = true;
-        haveLast_ = false;  // no rejoin after a recovery either
+        haveLast_ = false;
         memset(&last_, 0, sizeof(last_));
-        kick();
+        triggerDispatch();
     });
 }
 
 int SwitchWLAN::requestPower(bool on)
 {
     locked([&] {
-        powerOn_ = on;
+        pendingPowerOn_ = on;
         powerRequested_ = true;
         if (!on) {
             haveLast_ = false;
             memset(&last_, 0, sizeof(last_));
         }
-        kick();
+        triggerDispatch();
     });
     return 0;
 }
 
-// en0's output: straight onto the flow ring under the gate (if_output runs in thread context; the gate is the work
-// loop's recursive lock, so a frame sent from the work loop's own thread is fine too).
-int SwitchWLAN::transmit(const uint8_t *frame, size_t length)
-{
-    uint32_t id = 0;
-    locked([&] {
-        if (recovery_.canSubmit(up_, gone_, halted_) && status_.state == SWLAN_STA_UP)
-            id = mb_.send(frame, length);
-        if (id)
-            txBytes_ += length;
-    });
-    return id ? 0 : -1;
-}
-
-// en0's start routine (thread context): frames the station takes now; 0 while it is not up (the join's tx_ready
-// starts en0 again) or every transmit buffer is in flight (Msgbuf::txResume, then tx_ready from the MSI path).
 unsigned SwitchWLAN::txRoom()
 {
+    if (__atomic_load_n(&txAcceptAtomic_, __ATOMIC_ACQUIRE)) {
+        const unsigned fast = mb_.txRoomFast();
+        if (fast)
+            return fast;
+    }
     unsigned room = 0;
     locked([&] {
-        if (recovery_.canSubmit(up_, gone_, halted_) && status_.state == SWLAN_STA_UP)
+        if (sleepPhase_ == SleepPhase::kAwake && !__atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) &&
+            recovery_.canSubmit(up_, gone_, halted_) && status_.state == SWLAN_STA_UP)
             room = mb_.txRoom();
     });
     return room;
 }
 
-// en0's frames, under the gate: each written by `fill` straight into its transmit buffer, then one doorbell.
 unsigned SwitchWLAN::transmitFrames(swlan_tx_fill_fn fill, void *context, unsigned max)
 {
     unsigned taken = 0;
     locked([&] {
-        if (!recovery_.canSubmit(up_, gone_, halted_) || status_.state != SWLAN_STA_UP)
+        if (sleepPhase_ != SleepPhase::kAwake || __atomic_load_n(&stopping_, __ATOMIC_ACQUIRE) ||
+            !recovery_.canSubmit(up_, gone_, halted_) || status_.state != SWLAN_STA_UP)
             return;
-        const uint64_t now = swlan::nowNs();
-        uint32_t readBackId = 0;
-        size_t readBackLength = 0;
         while (taken < max && mb_.txRoom()) {
             uint8_t *buffer = mb_.txBuffer();
-            const size_t length = buffer ? fill(context, buffer, swlan::kTxBufferSize) : 0;
+            const size_t length = buffer ? fill(context, buffer, swlan::kTxFrameMax) : 0;
             if (!length)
                 break;
-            const bool readBack = kTxReadBack && !readBackId && now >= nextReadBackNs_ &&
-                                  length <= sizeof(txWritten_) * 8 &&
-                                  swlan_frame_classify(buffer, length).kind == SWLAN_FRAME_DNS_QUERY;
-            if (readBack) {
-                readBackLength = length < sizeof(txWritten_) ? length : sizeof(txWritten_);
-                memcpy(txWritten_, buffer, readBackLength);
-            }
-            const uint32_t id = mb_.txPost(length);
-            if (!id)
+            if (!mb_.txPost(length))
                 break;
-            if (readBack)
-                readBackId = id;
             txBytes_ += length;
             ++taken;
         }
         mb_.txFlush();
-        if (readBackId) {
-            mb_.txReadBack(readBackId, txWritten_, readBackLength);
-            nextReadBackNs_ = now + 1000000000ULL;
-        }
+        if (taken && !statsTimerArmed_)
+            armStatsTimerLocked();
     });
     return taken;
 }
@@ -3201,750 +1861,34 @@ void SwitchWLAN::status(swlan_status *out)
     locked([&] {
         *out = status_;
         memcpy(out->mac, mac_, 6);
+        memcpy(out->perm_mac, permMac_, 6);
     });
 }
 
-void SwitchWLAN::counters(char *text, size_t size)
+void SwitchWLAN::telemetry(swlan_telemetry *out)
 {
-    locked([&] {
-        snprintf(text, size,
-                 "rx %u (to en0 %u), tx %u done %u refused %u, eapol dropped %u, MSIs %llu, losses %u "
-                 "recovered %u%s",
-                 mb_.framesReceived(), rxToStack_, mb_.framesSent(), mb_.sendsCompleted(), mb_.sendsRefused(),
-                 eapolDropped_, static_cast<unsigned long long>(interrupts_), losses_, recoveries_,
-                 awdlOpen_ ? ", AWDL open" : "");
-    });
-}
-
-// ---- the firmware's own AWDL (SwitchWLANAwdl.cpp) -----------------------------------------------------------------
-
-// The events the firmware reports (brcmf_fweh "event_msgs": one bit per event), with the AWDL ones while AWDL is open.
-bool SwitchWLAN::setEventMask(bool awdl)
-{
-    uint8_t mask[16] = {};
-    for (const uint32_t e : kEventsWanted)
-        mask[e / 8] |= static_cast<uint8_t>(1u << (e % 8));
-    if (awdl) {
-        for (unsigned i = 0; i < bcm_awdl_event_count; ++i)
-            mask[bcm_awdl_events[i] / 8] |= static_cast<uint8_t>(1u << (bcm_awdl_events[i] % 8u));
-    }
-    return setVar("event_msgs", mask, sizeof(mask));
-}
-
-// Work loop, gate held: an AWDL event to the stack. WLC_E_IF names the AWDL interface's index (its frames and flow
-// rings) or takes it away.
-void SwitchWLAN::awdlEvent(const swlan::Event &event)
-{
-    ++awdlEventsIn_;
-    if (event.type == E_IF && event.length >= 5) {
-        const uint8_t ifidx = event.data[0];
-        const uint8_t opcode = event.data[1];
-        if (opcode == 1 && ifidx) {
-            if (awdlIfidx_ >= 0 && awdlIfidx_ != ifidx)
-                mb_.awdlClose();  // a stale interface's rings go first
-            awdlIfidx_ = ifidx;
-            awdlBssidx_ = event.data[3];
-        } else if (opcode == 2 && static_cast<int>(ifidx) == awdlIfidx_) {
-            awdlIfidx_ = awdlBssidx_ = -1;
-            mb_.awdlClose();
-        }
-        const char *change = opcode == 2 ? "removed" : "changed";
-        if (opcode == 1)
-            change = "added";
-        IOLog("SwitchWLAN: AWDL: firmware interface %u %s (bsscfg %u, role %u)\n", ifidx, change, event.data[3],
-              event.data[4]);
-    }
-    if (switch_wlan_soft_event(event.type, event.status, event.addr, event.data, event.length))
+    if (!out)
         return;
-    if (!awdlEventFn_)
-        return;
-    swlan_fw_event e = {event.type, event.status, event.reason, {}, event.ifidx, event.bsscfgidx};
-    memcpy(e.addr, event.addr, 6);
-    awdlEventFn_(awdlEventCtx_, &e, event.data, event.length);
-}
-
-// en0's capability answer: what awdlOpen would give, from what the bring-up already read (no firmware request).
-int SwitchWLAN::awdlQuery(const swlan_awdl_caps **caps)
-{
-    static swlan_awdl_caps c;
-    memset(&c, 0, sizeof c);
-    c.abi_version = SWLAN_AWDL_ABI_VERSION;
-    if (switch_wlan_a3_radio_caps(&c)) {
-        if (caps)
-            *caps = &c;
-        return 0;
-    }
-    if (!__atomic_load_n(&capRead_, __ATOMIC_ACQUIRE))
-        return -EAGAIN;  // the capability list is read at bring-up
-    if (!capAwdl_)
-        return -ENODEV;
-    if (!__atomic_load_n(&gAwdlProbe.done, __ATOMIC_ACQUIRE))
-        return -EAGAIN;  // the probe follows the first bring-up
-    if (!mb_.awdlAvailable())
-        return -ENOSPC;
-    memset(&c, 0, sizeof(c));
-    c.abi_version = SWLAN_AWDL_ABI_VERSION;
-    c.has_native_awdl = 1;
-    switch_wlan_soft_caps(&c);
-    memcpy(c.self_mac, mac_, 6);
-    c.probe = &gAwdlProbe;
-    if (caps)
-        *caps = &c;
-    return 0;
-}
-
-int SwitchWLAN::awdlOpen(const swlan_awdl_caps **caps)
-{
-    if (loop_->onThread())
-        return -EDEADLK;
-    bool up = false;
-    bool open = false;
-    const auto markOpen = [&] {
-        bool allowed = false;
-        locked([&] {
-            if (!powerOn_ || !recovery_.canSubmit(up_, gone_, halted_))
-                return;
-#if DEVELOPMENT || DEBUG
-            swlan_awdl_state state = {};
-            switch_wlan_a3_radio_state(&state);
-            const switch_wlan_a3_probe_driver_state radio = {state.generation, state.clock.epoch, up_, powerOn_, gone_,
-                                                             halted_,          awdlOpen_};
-            if (!switch_wlan_a3_probe_mark_open(awdlProbeLease_, radio, awdlOpen_))
-                return;
-#else
-            awdlOpen_ = true;
-#endif
-            allowed = true;
-        });
-        if (allowed) {
-            __atomic_store_n(&gAwdlActive, 1u, __ATOMIC_RELEASE);
-            switch_bluetooth_awdl_changed();
-        }
-        return allowed;
-    };
+    memset(out, 0, sizeof(*out));
+    out->noise_dbm = -95;
     locked([&] {
-        up = up_ && powerOn_;
-        open = awdlOpen_;
+        out->tx_total = telemetry_.sta.tx_total ? telemetry_.sta.tx_total : telemetry_.sta.tx_pkts;
+        out->tx_retries = telemetry_.sta.tx_retried;
+        out->tx_failures = telemetry_.sta.tx_failures;
+        out->rx_total =
+            telemetry_.sta.rx_total ? telemetry_.sta.rx_total : (telemetry_.sta.rx_ucast + telemetry_.sta.rx_mcast);
+        out->rx_unicast = rxUnicast_;
+        out->rx_group = rxGroup_;
+        out->pm_dur_ms = telemetry_.pmDurMs;
+        out->noise_dbm = telemetry_.noiseDbm;
+        out->roam_count = telemetry_.roamCount;
+        out->valid = telemetry_.valid ? 1u : 0u;
     });
-    static swlan_awdl_caps c;
-    if (!up) {
-        IOLog("SwitchWLAN: AWDL: not opened: the radio is not up\n");
-        return -ENXIO;
-    }
-    memset(&c, 0, sizeof c);
-    c.abi_version = SWLAN_AWDL_ABI_VERSION;
-    if (switch_wlan_a3_radio_caps(&c)) {
-        if (!markOpen())
-            return -EBUSY;
-        setMpc(false);
-        if (caps)
-            *caps = &c;
-        return 0;
-    }
-    if (!capAwdl_) {
-        IOLog("SwitchWLAN: AWDL: not opened: the firmware's capabilities do not list awdl\n");
-        return -ENODEV;
-    }
-    if (!mb_.awdlAvailable()) {
-        IOLog("SwitchWLAN: AWDL: not opened: no flow rings for an AWDL interface (DMA area or firmware limit)\n");
-        return -ENOSPC;
-    }
-    if (!open) {
-        if (!markOpen())
-            return -EBUSY;
-        if (!setEventMask(true)) {
-            IOLog("SwitchWLAN: AWDL: not opened: the AWDL events were refused: %s\n", why_);
-            locked([&] {
-                awdlOpen_ = false;
-            });
-            __atomic_store_n(&gAwdlActive, 0u, __ATOMIC_RELEASE);
-            switch_bluetooth_awdl_changed();
-            return -EIO;
-        }
-        setMpc(false);
-        IOLog("SwitchWLAN: AWDL: firmware AWDL opened (AWDL events on, %u AWDL flow rings)\n", mb_.awdlRingCount());
-    }
-    switch_wlan_soft_init();
-    memset(&c, 0, sizeof(c));
-    c.abi_version = SWLAN_AWDL_ABI_VERSION;
-    c.has_native_awdl = 1;
-    switch_wlan_soft_caps(&c);
-    memcpy(c.self_mac, mac_, 6);
-    c.probe = gAwdlProbe.done ? &gAwdlProbe : nullptr;
-    if (caps)
-        *caps = &c;
-    return 0;
 }
 
-#if DEVELOPMENT || DEBUG
-// GET results describe only the queried interface and direction; an unchanged request is inconclusive.
-void SwitchWLAN::monitorProbe()
-{
-    static bool tried;
-    if (tried)
-        return;
-    tried = true;
-    for (unsigned i = 0; i < BCM_MONITOR_PROBE_COUNT; ++i) {
-        uint8_t request[32];
-        uint8_t reply[64] = {};
-        size_t got = 0;
-        int16_t fw = 0;
-        const size_t n = bcm_monitor_probe_request(i, request, sizeof(request));
-        const size_t replySize = i == BCM_MONITOR_PROBE_TSF           ? 8
-                                 : i == BCM_MONITOR_PROBE_STA_MONITOR ? sizeof(reply)
-                                                                      : 4;
-        const bool ok = i == BCM_MONITOR_PROBE_GET_MONITOR
-                            ? ioctlOn(0, BCM_WLC_GET_MONITOR, nullptr, 0, 4, reply, &got, &fw)
-                            : n && ioctlOn(0, WLC_GET_VAR, request, n, replySize, reply, &got, &fw);
-        const bool echo = ok && n && switch_awdl_reply_is_echo(request, n, reply, got);
-        int status = fw ? fw : BCM_PROBE_NO_ANSWER;
-        if (ok && !echo)
-            status = 0;
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: monitor probe: %s: %d %s, %u bytes, first word %u%s",
-               bcm_monitor_probe_names[i], status, bcme_name(status), static_cast<unsigned>(ok ? got : 0),
-               static_cast<unsigned>(ok && got >= 4 ? swlan::le32(reply) : 0), echo ? " (request echo)" : "");
-    }
-}
+namespace {
 
-// The probe's reads hold the gate and check the link first: after system sleep the PCIe partition stays unpowered
-// until recovery, and touching it then hangs the bus.
-bool SwitchWLAN::probeRead(const uint32_t *addresses, uint32_t *values, unsigned count)
-{
-    bool ok = false;
-    if (SwitchWLAN *self = gDriver)
-        self->locked([&] {
-            ok = self->recovery_.canSubmit(self->up_, self->gone_, self->halted_);
-            for (unsigned i = 0; ok && i < count; ++i)
-                ok = self->chip_.containsRam(addresses[i], 4);
-            for (unsigned i = 0; ok && i < count; ++i)
-                values[i] = self->chip_.tcm().r32(addresses[i]);
-        });
-    return ok;
-}
-#endif
-
-void SwitchWLAN::awdlProbe()
-{
-    static bool tried;
-    if (tried)
-        return;
-    tried = true;
-#if DEVELOPMENT || DEBUG
-    int backend = 0;
-    if (PE_parse_boot_argn("switch-wlan-backend", &backend, sizeof backend) && backend) {
-        switch_a3_caps caps = {};
-        size_t got = 0;
-        if (getVar(SWITCH_A3_CAPS_IOVAR, reinterpret_cast<uint8_t *>(&caps), sizeof caps, &got) && got >= sizeof caps &&
-            caps.magic == SWITCH_A3_CAPS_MAGIC && caps.version == SWITCH_A3_CAPS_VERSION && caps.size == sizeof caps) {
-            os_log(OS_LOG_DEFAULT,
-                   "SwitchWLAN: A3 backend: status %u, registration %d, features %#x, initialized %u, "
-                   "reserved %u bytes, heap %#x..%#x",
-                   caps.status, caps.register_status, caps.features, caps.initialized,
-                   caps.island_end - caps.island_begin, caps.heap_begin, caps.heap_end);
-        } else {
-            IOLog("SwitchWLAN: A3 backend caps unavailable: %s\n", why_);
-            const uint32_t address = switch_wlan_a3_state_address(backend >= 3);
-            if (switch_a3_state_range_valid(address, chip_.ramBase(), chip_.ramSize())) {
-                auto *words = reinterpret_cast<uint32_t *>(&caps);
-                for (unsigned index = 0; index < sizeof caps / sizeof *words; ++index)
-                    words[index] = chip_.tcm().r32(address + index * sizeof *words);
-                if (caps.magic == SWITCH_A3_CAPS_MAGIC && caps.version == SWITCH_A3_CAPS_VERSION &&
-                    caps.size == sizeof caps)
-                    IOLog("SwitchWLAN: A3 reserved state at %#x: status %u registration %d, heap %#x..%#x, "
-                          "detail %#x/%#x/%#x\n",
-                          address, caps.status, caps.register_status, caps.heap_begin, caps.heap_end, caps.reserved[0],
-                          caps.reserved[1], caps.reserved[2]);
-                else
-                    IOLog("SwitchWLAN: A3 reserved state at %#x: invalid header %#x/%u/%u\n", address, caps.magic,
-                          caps.version, caps.size);
-            }
-        }
-    }
-    os_log(OS_LOG_DEFAULT, "SwitchWLAN: AWDL probe: %u variables, GET only", static_cast<unsigned>(BCM_PROBE_COUNT));
-    bool controlsValid = true;
-    static const char *const controls[] = {"ver", "switch_probe_missing"};
-    for (const char *name : controls) {
-        uint8_t reply[96] = {};
-        size_t got = 0;
-        int16_t fw = 0;
-        const auto *request = reinterpret_cast<const uint8_t *>(name);
-        const size_t n = strlen(name) + 1;
-        const bool ok = ioctlOn(0, WLC_GET_VAR, request, n, sizeof(reply), reply, &got, &fw);
-        const bool echo = ok && switch_awdl_reply_is_echo(request, n, reply, got);
-        const bool valid = !strcmp(name, "ver") ? ok && !echo && got > 1 && reply[0]
-                                                : !ok && (fw == BCME_UNSUPPORTED || fw == BCME_NOTFOUND);
-        controlsValid &= valid;
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: AWDL probe control: %s: %d, %u bytes%s, %s", name, static_cast<int>(fw),
-               static_cast<unsigned>(got), echo ? " (request echo)" : "", valid ? "valid" : "invalid");
-    }
-#endif
-    for (unsigned i = 0; i < BCM_PROBE_COUNT; ++i) {
-        bcm_probe_record(&gAwdlProbe, i, BCM_PROBE_NO_ANSWER, nullptr, 0);
-#if !DEVELOPMENT && !DEBUG
-        if (i != BCM_PROBE_INTERFACE_CREATE && i != BCM_PROBE_AWDL_IF && i != BCM_PROBE_AWDL_IF2)
-            continue;
-#endif
-        uint8_t request[64];
-        uint8_t reply[256] = {};
-        const size_t n = bcm_probe_request(i, request, sizeof(request));
-        size_t got = 0;
-        int16_t fw = 0;
-        const bool ok =
-            (n != 0u) && ioctlOn(0, WLC_GET_VAR, request, n, switch_awdl_probe_reply_size(i), reply, &got, &fw);
-        const bool echo = ok && switch_awdl_reply_is_echo(request, n, reply, got);
-        int status = fw ? fw : BCM_PROBE_NO_ANSWER;
-        if (ok && !echo)
-            status = 0;
-#if DEVELOPMENT || DEBUG
-        if (!controlsValid)
-            status = BCM_PROBE_NO_ANSWER;
-#endif
-        bcm_probe_record(&gAwdlProbe, i, status, status == 0 ? reply : nullptr, status == 0 ? got : 0);
-#if DEVELOPMENT || DEBUG
-        char hex[3 * 16 + 1] = {};
-        for (size_t k = 0; ok && k < got && k < 16; ++k)
-            snprintf(hex + 3 * k, 4, " %02x", reply[k]);
-        os_log(OS_LOG_DEFAULT, "SwitchWLAN: AWDL probe: %s: %d %s, %u bytes%s%s", bcm_probe_names[i], status,
-               bcme_name(status), static_cast<unsigned>(ok ? got : 0), hex, echo ? " (request echo)" : "");
-#endif
-    }
-    __atomic_store_n(&gAwdlProbe.done, 1, __ATOMIC_RELEASE);  // awdlQuery reads it from another thread
-#if DEVELOPMENT || DEBUG
-    const enum bcm_awdl_api api = bcm_awdl_api_of(&gAwdlProbe);
-    os_log(OS_LOG_DEFAULT,
-           "SwitchWLAN: AWDL probe: API %s (interface_create version %u, awdl_if %s, slot_bss %s, awdl_chan_seq %s, "
-           "mchan %s); %u of %u variables present",
-           bcm_awdl_api_name(api), static_cast<unsigned>(gAwdlProbe.ifc_version),
-           bcm_probe_has(&gAwdlProbe, BCM_PROBE_AWDL_IF) ? "yes" : "no",
-           bcm_probe_has(&gAwdlProbe, BCM_PROBE_SLOT_BSS) ? "yes" : "no",
-           bcm_probe_has(&gAwdlProbe, BCM_PROBE_AWDL_CHAN_SEQ) ? "yes" : "no",
-           bcm_probe_has(&gAwdlProbe, BCM_PROBE_MCHAN) ? "yes" : "no",
-           static_cast<unsigned>(BCM_PROBE_COUNT - __builtin_popcount(bcm_probe_absent(&gAwdlProbe))),
-           static_cast<unsigned>(BCM_PROBE_COUNT));
-#endif
-}
-
-void SwitchWLAN::awdlClose()
-{
-    if (switch_wlan_a3_radio_present())
-        switch_wlan_a3_radio_close();
-    bool was = false;
-    locked([&] {
-        was = awdlOpen_;
-        awdlOpen_ = false;
-        awdlIfidx_ = awdlBssidx_ = -1;
-        if (up_)
-            mb_.awdlClose();
-    });
-    if (was) {
-        __atomic_store_n(&gAwdlActive, 0u, __ATOMIC_RELEASE);
-        switch_bluetooth_awdl_changed();
-    }
-    if (was && !loop_->onThread()) {
-        setEventMask(false);
-        setMpc(true);
-    }
-}
-
-// "<name>\0<value>" on firmware interface `ifidx` (brcmf_fil_iovar_data_set/get on that interface's ifp: the msgbuf
-// ioctl's ifidx byte, no "bsscfg:" prefix, as the brcmfmac AWDL series sends every awdl_* variable). A firmware
-// refusal comes back as SWLAN_FWERR(code) for the stack to report; only requests that never got an answer are
-// logged here.
-int SwitchWLAN::awdlVar(bool set, uint8_t ifidx, const char *name, const void *in, size_t inLength, void *out,
-                        size_t outLength, size_t *returned)
-{
-    if (loop_->onThread())
-        return -EDEADLK;
-    uint8_t request[1024];
-    const size_t nameLength = strlen(name) + 1;
-    if (nameLength + inLength > sizeof(request))
-        return -EMSGSIZE;
-    memcpy(request, name, nameLength);
-    if (inLength)
-        memcpy(request + nameLength, in, inLength);
-    const size_t n = nameLength + inLength;
-    int16_t fw = 0;
-    const bool ok =
-        set ? ioctlOn(ifidx, WLC_SET_VAR, request, n, 0, nullptr, nullptr, &fw)
-            : ioctlOn(ifidx, WLC_GET_VAR, request, n, outLength, static_cast<uint8_t *>(out), returned, &fw);
-    if (ok)
-        return 0;
-    if (fw)
-        return SWLAN_FWERR(fw);
-    static unsigned said;
-    if (said++ < 8)
-        IOLog("SwitchWLAN: AWDL: %s %s (ifidx %u): %s\n", set ? "set" : "get", name, ifidx, why_);
-    return -EIO;
-}
-
-int SwitchWLAN::awdlIoctlSet(uint32_t cmd, const void *buf, size_t length)
-{
-    if (loop_->onThread())
-        return -EDEADLK;
-    int16_t fw = 0;
-    if (ioctlOn(0, cmd, static_cast<const uint8_t *>(buf), length, 0, nullptr, nullptr, &fw))
-        return 0;
-    return fw ? SWLAN_FWERR(fw) : -EIO;
-}
-
-int SwitchWLAN::awdlTransmit(const uint8_t *eth, size_t length)
-{
-    int r = -1;
-    locked([&] {
-        if (recovery_.canSubmit(up_, gone_, halted_) && awdlOpen_ && awdlIfidx_ >= 0)
-            r = mb_.awdlSend(static_cast<uint8_t>(awdlIfidx_), eth, length);
-    });
-    return r < 0 ? -1 : 0;
-}
-
-int SwitchWLAN::awdlRawTransmit(const uint8_t *frame, size_t length)
-{
-    int result = -ENXIO;
-    locked([&] {
-        swlan_awdl_state state = {};
-        if (!recovery_.canSubmit(up_, gone_, halted_) || !powerOn_ || !awdlOpen_ ||
-            switch_wlan_a3_radio_state(&state) || !state.ready)
-            return;
-        switch_a3_tx_header header = {};
-        if (!switch_a3_tx_decode(frame, length, state.generation, state.clock.epoch, &header) ||
-            !switch_wlan_a3_radio_tx_allowed(frame, length)) {
-            result = -ESTALE;
-            return;
-        }
-        result = mb_.awdlSend(0, frame, length, mac_) < 0 ? -ENOBUFS : 0;
-    });
-    return result;
-}
-
-int SwitchWLAN::awdlTransportIdle()
-{
-    int result = -ENXIO;
-    locked([&] {
-        swlan_awdl_state state = {};
-        if (recovery_.canSubmit(up_, gone_, halted_) && !switch_wlan_a3_radio_state(&state) && state.generation)
-            result = mb_.awdlFailed() ? -EIO : mb_.awdlOutstanding() == 0;
-    });
-    return result;
-}
-
-#if DEVELOPMENT || DEBUG
-int SwitchWLAN::awdlProbeClaim(uint32_t session, uint32_t epoch)
-{
-    int result = -EBUSY;
-    locked([&] {
-        swlan_awdl_state state = {};
-        if (!recovery_.canSubmit(up_, gone_, halted_) || !powerOn_ || switch_wlan_a3_radio_state(&state) ||
-            state.ready || state.generation != session || state.clock.epoch != epoch)
-            return;
-        if (awdlProbeLease_.claim(session, epoch, awdlOpen_))
-            result = 0;
-    });
-    return result;
-}
-
-int SwitchWLAN::awdlProbeTransmit(const uint8_t *frame, size_t length)
-{
-    int result = -ENXIO;
-    locked([&] {
-        swlan_awdl_state state = {};
-        switch_a3_tx_header header = {};
-        if (!recovery_.canSubmit(up_, gone_, halted_) || !powerOn_ || awdlOpen_ || switch_wlan_a3_radio_state(&state) ||
-            state.ready || !awdlProbeLease_.current(state.generation, state.clock.epoch) ||
-            !switch_a3_tx_decode(frame, length, state.generation, state.clock.epoch, &header))
-            return;
-        if (!switch_wlan_a3_tx_probe_authorize(frame, length)) {
-            result = -EPERM;
-            return;
-        }
-        result = mb_.awdlSend(0, frame, length, mac_) < 0 ? -ENOBUFS : 0;
-    });
-    return result;
-}
-
-int SwitchWLAN::awdlProbeCleanup(uint32_t session, uint32_t epoch, unsigned flags,
-                                 switch_wlan_a3_probe_ownership *ownership)
-{
-    int result = -ESTALE;
-    locked([&] {
-        swlan_awdl_state state = {};
-        if (!ownership ||
-            (flags &
-             ~static_cast<unsigned>(SWITCH_A3_PROBE_CLOSE | SWITCH_A3_PROBE_RECOVER | SWITCH_A3_PROBE_RELEASE)) ||
-            !up_ || gone_ || awdlOpen_ || switch_wlan_a3_radio_state(&state) || state.generation != session ||
-            state.clock.epoch != epoch || !awdlProbeLease_.current(session, epoch))
-            return;
-        if (flags & SWITCH_A3_PROBE_CLOSE)
-            mb_.awdlClose();
-        ownership->dma_pending = mb_.awdlOutstanding();
-        ownership->rings_closed = mb_.awdlClosed();
-        result = 0;
-        if (flags & SWITCH_A3_PROBE_RECOVER) {
-            recovery_.request();
-            kick();
-        } else if ((flags & SWITCH_A3_PROBE_RELEASE) && !ownership->dma_pending && ownership->rings_closed) {
-            awdlProbeLease_ = {};
-        }
-    });
-    return result;
-}
-#endif
-
-void SwitchWLAN::awdlNotify(const swlan_awdl_event *event)
-{
-    if (!event)
-        return;
-    swlan_evt_fn callback = nullptr;
-    void *context = nullptr;
-    locked([&] {
-        if (event->type == SWLAN_AWDL_RECOVERY_REQUIRED) {
-            swlan_awdl_state state = {};
-            if (!switch_wlan_a3_radio_state(&state) && state.generation == event->generation && !state.ready) {
-                recovery_.request();
-                kick();
-            }
-        }
-        callback = awdlLossFn_;
-        context = awdlLossCtx_;
-    });
-    if (callback)
-        callback(context, event);
-}
-
-// Only stored (any thread, no gate): pointer-sized stores, the context before its function.
-void SwitchWLAN::awdlCallbacks(swlan_fw_event_fn events, void *eventsContext, swlan_eth_rx_fn rx, void *rxContext,
-                               swlan_evt_fn loss, void *lossContext)
-{
-    if (events) {
-        __atomic_store_n(&awdlEventCtx_, eventsContext, __ATOMIC_RELEASE);
-        __atomic_store_n(&awdlEventFn_, events, __ATOMIC_RELEASE);
-    }
-    if (rx) {
-        __atomic_store_n(&awdlRxCtx_, rxContext, __ATOMIC_RELEASE);
-        __atomic_store_n(&awdlRxFn_, rx, __ATOMIC_RELEASE);
-    }
-    if (loss) {
-        __atomic_store_n(&awdlLossCtx_, lossContext, __ATOMIC_RELEASE);
-        __atomic_store_n(&awdlLossFn_, loss, __ATOMIC_RELEASE);
-    }
-}
-
-// ---- C entry points ------------------------------------------------------------------------------------------------
-
-extern "C" uint16_t swlan_awdl_infra_freq(void)
-{
-    return static_cast<uint16_t>(__atomic_load_n(&gInfraFreq, __ATOMIC_ACQUIRE));
-}
-
-extern "C" int swlan_awdl_active(void)
-{
-    return __atomic_load_n(&gAwdlActive, __ATOMIC_ACQUIRE) != 0;
-}
-
-extern "C" void switch_wlan_set_events(const struct swlan_events *events)
-{
-    if (gDriver)
-        gDriver->setEvents(events);
-}
-
-extern "C" int switch_wlan_scan(const uint8_t *ssid, size_t ssid_len)
-{
-    return gDriver ? gDriver->requestScan(ssid, ssid_len) : -1;
-}
-
-extern "C" int switch_wlan_bss_count(void)
-{
-    return gDriver ? gDriver->bssCount() : 0;
-}
-
-extern "C" int switch_wlan_bss_get(int index, struct swlan_bss *out)
-{
-    return gDriver ? gDriver->bssGet(index, out) : -1;
-}
-
-extern "C" int switch_wlan_current_bss(struct swlan_bss *out)
-{
-    return gDriver ? gDriver->currentBss(out) : -1;
-}
-
-extern "C" int switch_wlan_connect(const uint8_t *ssid, size_t ssid_len, const uint8_t *bssid, const uint8_t *key,
-                                   size_t key_len, int key_is_pmk)
-{
-    return gDriver ? gDriver->requestJoin(ssid, ssid_len, bssid, key, key_len, key_is_pmk != 0) : -1;
-}
-
-extern "C" void switch_wlan_disconnect(void)
-{
-    if (gDriver)
-        gDriver->requestLeave();
-}
-
-extern "C" int switch_wlan_power(int on)
-{
-    return gDriver ? gDriver->requestPower(on != 0) : -1;
-}
-
-extern "C" int switch_wlan_tx(const uint8_t *eth, size_t length)
-{
-    return gDriver ? gDriver->transmit(eth, length) : -1;
-}
-
-extern "C" unsigned switch_wlan_tx_room(void)
-{
-    return gDriver ? gDriver->txRoom() : 0;
-}
-
-extern "C" unsigned switch_wlan_tx_frames(swlan_tx_fill_fn fill, void *context, unsigned max)
-{
-    return gDriver ? gDriver->transmitFrames(fill, context, max) : 0;
-}
-
-extern "C" void switch_wlan_status_get(struct swlan_status *out)
-{
-    if (gDriver) {
-        gDriver->status(out);
-    } else {
-        memset(out, 0, sizeof(*out));
-    }
-}
-
-extern "C" void switch_wlan_bt_links(unsigned links)
-{
-    if (gDriver)
-        gDriver->btLinks(links);
-}
-
-extern "C" void switch_wlan_bt_state(uint32_t flags, int power)
-{
-    if (gDriver)
-        gDriver->btState(flags, power != 0);
-}
-
-extern "C" void switch_wlan_multicast(const uint8_t (*groups)[6], unsigned count, int all)
-{
-    if (gDriver)
-        gDriver->multicast(groups, count, all != 0);
-}
-
-extern "C" void switch_wlan_counters(char *text, size_t size)
-{
-    if (gDriver) {
-        gDriver->counters(text, size);
-    } else if (size) {
-        text[0] = 0;
-    }
-}
-
-// SwitchWLANAwdlRadio.h §6, the firmware's own AWDL; the soft backend's calls (§2-§5) are SwitchWLANAwdlSoft.cpp's.
-extern "C" int swlan_awdl_open(const struct swlan_awdl_caps **caps_out)
-{
-    if (caps_out)
-        *caps_out = nullptr;
-    return gDriver ? gDriver->awdlOpen(caps_out) : -ENXIO;
-}
-
-extern "C" int swlan_awdl_query(const struct swlan_awdl_caps **caps_out)
-{
-    if (caps_out)
-        *caps_out = nullptr;
-    return gDriver ? gDriver->awdlQuery(caps_out) : -EAGAIN;
-}
-
-extern "C" void swlan_awdl_close(void)
-{
-    if (gDriver)
-        gDriver->awdlClose();
-}
-
-extern "C" int swlan_awdl_var(int set, uint8_t ifidx, const char *name, const void *in, size_t in_len, void *out,
-                              size_t out_len, size_t *returned)
-{
-    return gDriver ? gDriver->awdlVar(set != 0, ifidx, name, in, in_len, out, out_len, returned) : -ENXIO;
-}
-
-extern "C" int swlan_awdl_fw_events(swlan_fw_event_fn fn, void *ctx)
-{
-    if (!gDriver || !fn)
-        return -ENXIO;
-    gDriver->awdlCallbacks(fn, ctx, nullptr, nullptr, nullptr, nullptr);
-    return 0;
-}
-
-extern "C" int swlan_awdl_eth_rx(swlan_eth_rx_fn fn, void *ctx)
-{
-    if (!gDriver || !fn)
-        return -ENXIO;
-    gDriver->awdlCallbacks(nullptr, nullptr, fn, ctx, nullptr, nullptr);
-    return 0;
-}
-
-extern "C" int swlan_awdl_events(swlan_evt_fn fn, void *ctx)
-{
-    if (!gDriver || !fn)
-        return -ENXIO;
-    gDriver->awdlCallbacks(nullptr, nullptr, nullptr, nullptr, fn, ctx);
-    return 0;
-}
-
-int switch_wlan_a3_control(const void *request, size_t length, void *reply, size_t capacity, size_t *returned)
-{
-    return gDriver ? gDriver->awdlVar(false, 0, SWITCH_A3_CONTROL_IOVAR, request, length, reply, capacity, returned)
-                   : -ENXIO;
-}
-
-int switch_wlan_a3_dma_tx(const uint8_t *envelope, size_t length)
-{
-    return gDriver ? gDriver->awdlRawTransmit(envelope, length) : -ENXIO;
-}
-
-int switch_wlan_a3_transport_idle(void)
-{
-    return gDriver ? gDriver->awdlTransportIdle() : -ENXIO;
-}
-
-#if DEVELOPMENT || DEBUG
-int switch_wlan_a3_tx_probe_claim(uint32_t session, uint32_t epoch)
-{
-    return gDriver ? gDriver->awdlProbeClaim(session, epoch) : -ENXIO;
-}
-
-int switch_wlan_a3_tx_probe_transmit(const uint8_t *envelope, size_t length)
-{
-    return gDriver ? gDriver->awdlProbeTransmit(envelope, length) : -ENXIO;
-}
-
-int switch_wlan_a3_tx_probe_cleanup(uint32_t session, uint32_t epoch, unsigned flags,
-                                    switch_wlan_a3_probe_ownership *ownership)
-{
-    return gDriver ? gDriver->awdlProbeCleanup(session, epoch, flags, ownership) : -ENXIO;
-}
-#endif
-
-void switch_wlan_a3_notify(const swlan_awdl_event *event)
-{
-    if (gDriver)
-        gDriver->awdlNotify(event);
-}
-
-extern "C" int swlan_awdl_eth_tx(const uint8_t *eth, size_t len)
-{
-    return gDriver ? gDriver->awdlTransmit(eth, len) : -ENXIO;
-}
-
-extern "C" int switch_wlan_ioctl_set(uint32_t cmd, const void *buf, size_t length)
-{
-    return gDriver ? gDriver->awdlIoctlSet(cmd, buf, length) : -ENXIO;
-}
-
-extern "C" int switch_wlan_d11n(void)
-{
-    return gDriver ? gDriver->awdlD11n() : 0;
-}
-
-// The radio's address where the system reads it, before userland starts: /chosen mac-address-wifi0 (MobileGestalt's
-// WifiAddress; wifid derives every network's private address from it and aborts a join without it, UniXNU-sheng
-// WifiProbe.cpp) and /arm-io/wlan local-mac-address (as J120's device tree has it). The packager's placeholders are
-// replaced with the fuse address the chip is given.
-static void setBytes(IORegistryEntry *entry, const char *key, const uint8_t *bytes, unsigned length)
+void setBytes(IORegistryEntry *entry, const char *key, const uint8_t *bytes, unsigned length)
 {
     if (OSData *data = OSData::withBytes(bytes, length)) {
         entry->setProperty(key, data);
@@ -3952,7 +1896,7 @@ static void setBytes(IORegistryEntry *entry, const char *key, const uint8_t *byt
     }
 }
 
-static void publishMac(const uint8_t mac[6])
+void publishMac(const uint8_t mac[6])
 {
     if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
         setBytes(chosen, "mac-address-wifi0", mac, 6);
@@ -3964,27 +1908,21 @@ static void publishMac(const uint8_t mac[6])
     }
 }
 
-// Called once from the kernel's boot path (SwitchRootDiag.h, after the SD block device): the address in the device
-// tree, then the driver on IOResources unless switch-no-wlan. Returns 0 when off or started. (The bring-up register
-// report, switch_wlan_probe, is no longer printed at boot.)
+}  // namespace
+
 extern "C" int switch_wlan_publish(void)
 {
-    uint32_t off = 0;
-    if (PE_parse_boot_argn("switch-no-wlan", &off, sizeof(off)) && off)
+    if (switch_boot_flag("switch-no-wlan"))
         return 0;
-    if (gDriver)
+    if (gSwitchWlanDriver)
         return 0;
     uint8_t mac[6];
     if (switch_wlan_mac(mac, nullptr)) {
-        // The fuses were not readable (switch_wlan_mac needs the fuse clock and FUSE_VISIBLE): a locally administered
-        // address, as nxk uses, rather than the NVRAM's placeholder shared by every console.
         static const uint8_t fallback[6] = {0x02, 0x4E, 0x58, 0x4B, 0x57, 0x01};
         memcpy(mac, fallback, sizeof(mac));
         IOLog("SwitchWLAN: fuses not readable, using the locally administered address 02:4e:58:4b:57:01\n");
     }
     publishMac(mac);
-    // Without a platform UUID (made from /chosen unique-chip-id and chip-id) gethostuuid() waits for ever, and configd's
-    // IPConfiguration start() calls it: configd never lists en0 and wifid never makes a Wi-Fi device.
     const IOService *platform = IOService::getPlatform();
     if (!platform || !platform->getProvider() || !platform->getProvider()->getProperty(kIOPlatformUUIDKey)) {
         IOLog("SwitchWLAN: no IOPlatformUUID (ADT /chosen unique-chip-id, chip-id): configd will stall, no Wi-Fi in "
@@ -3998,24 +1936,14 @@ extern "C" int switch_wlan_publish(void)
         return -1;
     }
     candidate->setMac(mac);
-    gDriver = candidate;
+    __atomic_store_n(&gSwitchWlanDriver, candidate, __ATOMIC_RELEASE);
     if (!candidate->start(resources)) {
-        gDriver = nullptr;
+        SwitchWLAN *expected = candidate;
+        __atomic_compare_exchange_n(&gSwitchWlanDriver, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         candidate->detach(resources);
         candidate->release();
         return -1;
     }
+    candidate->release();
     return 0;
-}
-
-extern "C" void switch_wlan_suspend(void)
-{
-    if (gDriver)
-        gDriver->systemSleep();
-}
-
-extern "C" void switch_wlan_resume(void)
-{
-    if (gDriver)
-        gDriver->systemWake();
 }

@@ -57,6 +57,27 @@ void addAlias(ResourceSet &set, Kernel &k, const Bo &bo, uint64_t va)
     alias.va = alias.vaBase = va;
     set.add(k, alias, TegraGM20BSurfaceRead);
 }
+
+template <typename Views>
+void addArenaLater(ResourceSet &set, const Bo &bo, uint64_t bufferVa, const Views &views, uint64_t offset = 0)
+{
+    std::vector<Bo> aliases;
+    aliases.reserve(2 + views.size());
+    aliases.push_back(bo);
+    Bo buf = bo;
+    buf.va = buf.vaBase = bufferVa;
+    aliases.push_back(buf);
+    for (const auto &v : views) {
+        Bo view = bo;
+        view.va = view.vaBase = v.va + offset;
+        aliases.push_back(view);
+    }
+    std::vector<ResourceSet::Candidate> candidates;
+    candidates.reserve(aliases.size());
+    for (const Bo &item : aliases)
+        candidates.push_back({&item, TegraGM20BSurfaceRead});
+    set.addLater(candidates.data(), candidates.data() + candidates.size());
+}
 }  // namespace
 
 bool Device::arenaFootprint(uint32_t width, uint32_t height, uint32_t format, bool blockLinear, uint64_t &bytes,
@@ -77,8 +98,10 @@ void Device::waitArena(std::unique_lock<gm20b::Mutex> &l, uint32_t index)
     });
 }
 
-bool Device::restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index)
+bool Device::restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, ArenaRestoreOutcome *outcome)
 {
+    if (outcome)
+        *outcome = ArenaRestoreOutcome::AlreadyLive;
     if (index >= arenas_.size() || !arenas_[index].purged)
         return true;
     Arena &initial = arenas_[index];
@@ -98,8 +121,8 @@ bool Device::restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t inde
     bool unparkReclaimed = false;
     bool unparkMismatch = false;
     if (kernelBo) {
-        bound = restoreKernelArenaOffLock(wasParked, oldBo, cpu, va, bufferVa, bytes, kind, views, bo, unparkResident,
-                                          unparkReclaimed, unparkMismatch);
+        bound = restoreKernelArenaOffLock(wasParked, wc, oldBo, cpu, va, bufferVa, bytes, kind, views, bo,
+                                          unparkResident, unparkReclaimed, unparkMismatch);
     } else {
         bound = wc ? k_.importPages(cpu, bytes, bo) && k_.bindImportAt(cpu, bo, va, kind)
                    : k_.alloc(bytes, false, bo, kind, kArenaGranule, false, false, false, va);
@@ -109,11 +132,7 @@ bool Device::restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t inde
         if (!bound) {
             k_.free(bo);
         } else if (!wc) {
-            Bo alias = bo;
-            alias.va = alias.vaBase = bufferVa;
-            set_.add(k_, {{&bo, TegraGM20BSurfaceRead}, {&alias, TegraGM20BSurfaceRead}});
-            for (const Arena::View &v : views)
-                addAlias(set_, k_, bo, v.va);
+            addArenaLater(set_, bo, bufferVa, views);
         }
     }
     l.lock();
@@ -130,17 +149,25 @@ bool Device::restoreArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t inde
         a.bo = bo;
         a.boParked = false;
         a.purged = false;
+        a.emptied = false;
         purgedArenas_--;
         SWITCH_METAL_DIAGNOSTIC(stats.poolBytes += bytes);
         SWITCH_METAL_DIAGNOSTIC(stats.arenaRestores++);
         SWITCH_METAL_DIAGNOSTIC(stats.hostZeroedBytes += (wc && !kernelBo) ? bytes : 0);
-    } else if (unparkMismatch) {
-        if (wasParked) {
-            SWITCH_METAL_DIAGNOSTIC(stats.parkedHeaps--);
-            SWITCH_METAL_DIAGNOSTIC(stats.parkedHeapBytes -= bytes);
+        if (outcome)
+            *outcome = unparkResident ? ArenaRestoreOutcome::UnparkedResident : ArenaRestoreOutcome::ReclaimedOrFresh;
+    } else {
+        if (unparkMismatch) {
+            if (wasParked) {
+                SWITCH_METAL_DIAGNOSTIC(stats.parkedHeaps--);
+                SWITCH_METAL_DIAGNOSTIC(stats.parkedHeapBytes -= bytes);
+            }
+            a.bo = oldBo;
+            a.boParked = false;
+            a.emptied = true;
         }
-        a.bo = oldBo;
-        a.boParked = false;
+        if (outcome)
+            *outcome = ArenaRestoreOutcome::Failed;
     }
     a.busy = false;
     arenaReady_.notify_all();
@@ -174,7 +201,7 @@ bool Device::createArena(uint64_t bytes, bool blockLinear, uint32_t &arena, bool
     if (!bytes)
         return false;
     const uint64_t maxKernelBo = k_.info().max_bo_bytes;
-    const bool kernelBo = !blockLinear && k_.supportsBoPark() && (!maxKernelBo || bytes <= maxKernelBo);
+    const bool kernelBo = k_.supportsBoPark() && (!maxKernelBo || bytes <= maxKernelBo);
     std::unique_lock<gm20b::Mutex> l(lock_);
     if (closing_)
         return false;
@@ -297,7 +324,7 @@ void Device::arenaFree(std::unique_lock<gm20b::Mutex> &l, Span &s, DeferredFrees
 {
     waitArena(l, s.chunk);
     Arena &a = arenas_[s.chunk];
-    delete s.storage;
+    recycleArenaStorage(s.storage);
     a.place.release(s.offset, s.bytes);
     s = {};
     if (a.dying && !a.leases && !a.aliasLeases)
@@ -498,6 +525,67 @@ bool Device::setArenaVolatileIfPurged(uint32_t arena)
     return true;
 }
 
+Device::PurgeState Device::setArenaPurgeable(uint32_t arena, PurgeState state, const std::atomic<uint32_t> &committed,
+                                             bool *restoredOut, PurgeState *currentOut)
+{
+    if (restoredOut)
+        *restoredOut = false;
+    std::unique_lock<gm20b::Mutex> l(lock_);
+    waitArena(l, arena);
+    if (arena >= arenas_.size() || !arenas_[arena].used) {
+        if (currentOut)
+            *currentOut = PurgeState::NonVolatile;
+        return PurgeState::NonVolatile;
+    }
+    const auto stateOf = [](const Arena &a) {
+        if (a.emptied || (a.purged && !a.boParked))
+            return PurgeState::Empty;
+        return a.isVolatile ? PurgeState::Volatile : PurgeState::NonVolatile;
+    };
+    Arena &initial = arenas_[arena];
+    const PurgeState prev = stateOf(initial);
+    if (state == PurgeState::KeepCurrent) {
+        if (currentOut)
+            *currentOut = prev;
+        return prev;
+    }
+    if (state == PurgeState::NonVolatile) {
+        initial.isVolatile = false;
+        if (!initial.purged) {
+            initial.emptied = false;
+            if (currentOut)
+                *currentOut = PurgeState::NonVolatile;
+            return prev;
+        }
+        ArenaRestoreOutcome outcome = ArenaRestoreOutcome::Failed;
+        const bool ok = restoreArenaLocked(l, arena, &outcome);
+        Arena &after = arenas_[arena];
+        if (!ok) {
+            if (after.purged)
+                after.isVolatile = true;
+            if (currentOut)
+                *currentOut = stateOf(after);
+            return PurgeState::Empty;
+        }
+        if (restoredOut)
+            *restoredOut = true;
+        if (currentOut)
+            *currentOut = PurgeState::NonVolatile;
+        return outcome == ArenaRestoreOutcome::ReclaimedOrFresh ? PurgeState::Empty : prev;
+    }
+    initial.isVolatile = true;
+    if (state == PurgeState::Empty) {
+        if (initial.purged) {
+            initial.emptied = true;
+        } else if (arenaPurgeable(initial, done(submitted()), committed.load(std::memory_order_acquire) != 0, true)) {
+            purgeLocked(l, arena, committed, nullptr, true);
+        }
+    }
+    if (currentOut)
+        *currentOut = stateOf(arenas_[arena]);
+    return prev;
+}
+
 uint64_t Device::arenaBytes()
 {
     std::lock_guard<gm20b::Mutex> l(lock_);
@@ -542,7 +630,7 @@ bool Device::hasBoundVolatileArena()
 // two sees the other: a command buffer committed meanwhile keeps the pages. The slot stays busy while BoFree and
 // hostPages run with lock_ let go so no restore, destroy or access can touch the same VAs or host range until they end.
 bool Device::purgeLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, const std::atomic<uint32_t> &committed,
-                         bool *parkBusy)
+                         bool *parkBusy, bool explicitEmpty)
 {
     if (parkBusy)
         *parkBusy = false;
@@ -559,11 +647,12 @@ bool Device::purgeLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, cons
     initial.busy = true;
     initial.purged = true;
     if (kernelBo) {
-        const bool parked = purgeKernelArenaLocked(l, index);
+        const bool parked = purgeKernelArenaLocked(l, index, explicitEmpty);
         if (!parked && parkBusy)
             *parkBusy = true;
         return parked;
     }
+    initial.emptied = true;
     DeferredFrees deferred(*this);
     unbindArena(initial, deferred);
     if (wc)
@@ -743,6 +832,7 @@ void Device::trimLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, const
         SWITCH_METAL_DIAGNOSTIC(stats.poolBytes += bytes);
     } else {
         a.purged = true;
+        a.emptied = true;
         purgedArenas_++;
     }
     a.busy = false;
@@ -794,13 +884,8 @@ bool Device::backPlacement(std::unique_lock<gm20b::Mutex> &l, uint32_t index, ui
             failedAt = i;
             break;
         }
-        if (!wc) {
-            Bo alias = part;
-            alias.va = alias.vaBase = bufferVaBase + taken[i].offset;
-            set_.add(k_, {{&part, TegraGM20BSurfaceRead}, {&alias, TegraGM20BSurfaceRead}});
-            for (const Arena::View &v : views)
-                addAlias(set_, k_, part, v.va + taken[i].offset);
-        }
+        if (!wc)
+            addArenaLater(set_, part, bufferVaBase + taken[i].offset, views, taken[i].offset);
         boundParts.emplace_back(taken[i].offset, part);
     }
     l.lock();
@@ -822,9 +907,17 @@ bool Device::backPlacement(std::unique_lock<gm20b::Mutex> &l, uint32_t index, ui
 }
 
 const ArenaStorage *Device::arenaStorage(const Arena &arena, uint32_t index, uint64_t offset, uint64_t bytes,
-                                         uint64_t va, uint32_t kind) const
+                                         uint64_t va, uint32_t kind)
 {
-    auto *storage = new ArenaStorage;
+    ArenaStorage *storage = nullptr;
+    if (!arenaStoragePool_.empty()) {
+        storage = arenaStoragePool_.back();
+        arenaStoragePool_.pop_back();
+        storage->first = {};
+        storage->rest.clear();
+    } else {
+        storage = new ArenaStorage;
+    }
     storage->arena = index;
     storage->offset = offset;
     storage->cpu = arena.cpu + offset;
@@ -854,6 +947,19 @@ const ArenaStorage *Device::arenaStorage(const Arena &arena, uint32_t index, uin
         });
     }
     return storage;
+}
+
+void Device::recycleArenaStorage(const ArenaStorage *storage)
+{
+    if (!storage)
+        return;
+    auto *owned = const_cast<ArenaStorage *>(storage);
+    owned->multiKindGen.reset();
+    owned->rest.clear();
+    if (arenaStoragePool_.size() < 64)
+        arenaStoragePool_.push_back(owned);
+    else
+        delete owned;
 }
 
 bool Device::restoreArena(uint32_t arena)

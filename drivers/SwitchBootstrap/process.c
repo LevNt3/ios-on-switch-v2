@@ -108,9 +108,10 @@ static int switch_bootstrap_run_command(const char *path, char *const arguments[
         os_log_error(OS_LOG_DEFAULT, "SwitchBootstrap: spawn %{public}s failed (%d)", path, error);
         return error;
     }
-    // The registration client's XPC reply timeout is 180 seconds. Let it report EX_TEMPFAIL before killing it.
+    // The registration client's XPC reply timeout is 180 seconds. Leave headroom for launch/teardown so it reports
+    // EX_TEMPFAIL cleanly before being killed.
     if (temporary_exit)
-        timeout += 5;
+        timeout += 15;
     const unsigned remaining = switch_bootstrap_remaining_ms() / 1000;
     if (timeout > remaining)
         timeout = remaining ? remaining : 1;
@@ -147,14 +148,17 @@ static int switch_bootstrap_run_command(const char *path, char *const arguments[
 int switch_bootstrap_run(const char *path, char *const arguments[])
 {
     const bool registration = !strcmp(path, "/usr/libexec/switch-appregd");
-    const bool finish_migration = registration && arguments[1] && !strcmp(arguments[1], "--finish-migration") &&
-                                  !arguments[2];
+    const bool retryable = registration && arguments[1] && !arguments[2] &&
+                           (!strcmp(arguments[1], "--finish-migration") || !strcmp(arguments[1], "--register-sileo"));
     for (unsigned attempt = 0;; ++attempt) {
         bool temporary_exit = false;
         const int error = switch_bootstrap_run_command(path, arguments, false, false, registration ? 180 : 60, NULL,
-                                                       finish_migration ? &temporary_exit : NULL);
-        if (!temporary_exit || attempt == 2)
+                                                       retryable ? &temporary_exit : NULL);
+        const bool transient = retryable && (temporary_exit || error == ETIMEDOUT);
+        if (!transient)
             return error;
+        if (attempt == 2)
+            return ETIMEDOUT;
         const unsigned backoff = attempt + 1;
         if (switch_bootstrap_remaining_ms() < (backoff + 1) * 1000)
             return ETIMEDOUT;

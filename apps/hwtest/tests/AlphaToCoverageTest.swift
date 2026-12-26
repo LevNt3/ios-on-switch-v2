@@ -26,9 +26,7 @@ struct AlphaToCoverageTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard gpu.device.supportsTextureSampleCount(Self.samples) else { return .skip("no 4x MSAA") }
         var metrics = Metrics()
         var wrong: [String] = []
@@ -82,13 +80,12 @@ struct AlphaToCoverageTest: HWTest {
         let resolved = try gpu.texture(.bgra8Unorm, Self.width, Self.height, usage: [.renderTarget, .shaderRead])
         var r = Reading()
         r.path = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = ms
-            pass.colorAttachments[0].resolveTexture = resolved
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                ms,
+                store: .multisampleResolve,
+                clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
+                resolve: resolved
+            ))!
             e.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             var width = Float(Self.width)

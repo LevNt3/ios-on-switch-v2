@@ -184,6 +184,16 @@ extern "C" kern_return_t IOConnectCallAsyncStructMethod(mach_port_t connection, 
 
 namespace harness {
 
+// The bound of a wait for what the device does in the background (a compile answered, a form attached, a twin placed):
+// a hang guard, which a busy machine or a sanitized build never reaches and the test's own timeout outlasts. The wait
+// is for the event itself, so a longer guard costs a passing test nothing.
+#if defined(__has_feature) && __has_feature(thread_sanitizer)
+constexpr int64_t kHangGuardSeconds = 120;
+#else
+constexpr int64_t kHangGuardSeconds = 60;
+#endif
+constexpr uint64_t kHangGuardNs = uint64_t(kHangGuardSeconds) * NSEC_PER_SEC;
+
 // Each render request made into a record whose programs carry its forms, kept in the store as compilerd keeps it: a made
 // entry of its content already there stays, and a full form's record is filed under its plain content too. `refuses`: its
 // refusal stored instead; `fails`: nothing stored and the compile answered as one that could not run; `unavailable`:
@@ -334,13 +344,13 @@ struct RenderCompiler {
     ~RenderCompiler()
     {
         if (gRM && gRM->completion)
-            EXPECT_TRUE(gRM->completion->settleTwins(uint64_t(5) * NSEC_PER_SEC));
+            EXPECT_TRUE(gRM->completion->settleTwins(kHangGuardNs));
     }
 
     bool wait(size_t count)
     {
         std::unique_lock<std::mutex> lock(mutex);
-        return answered.wait_for(lock, std::chrono::seconds(2), [&] {
+        return answered.wait_for(lock, std::chrono::seconds(kHangGuardSeconds), [&] {
             return requests.size() >= count;
         });
     }
@@ -355,7 +365,7 @@ struct RenderCompiler {
     kernel_model::HooksCleared cleared;
 };
 
-// What `variant` settles to, once it has (Pending: not within 2 s)
+// What `variant` settles to, once it has (Pending: not within the hang guard)
 inline gm20b::Variant<gm20b::Pipeline>::State settled(gm20b::Variant<gm20b::Pipeline> &variant)
 {
     auto signal = std::make_shared<std::promise<void>>();
@@ -364,7 +374,7 @@ inline gm20b::Variant<gm20b::Pipeline>::State settled(gm20b::Variant<gm20b::Pipe
         signal->set_value();
     });
     if (state == gm20b::Variant<gm20b::Pipeline>::State::Pending &&
-        future.wait_for(std::chrono::seconds(2)) != std::future_status::ready)
+        future.wait_for(std::chrono::seconds(kHangGuardSeconds)) != std::future_status::ready)
         return gm20b::Variant<gm20b::Pipeline>::State::Pending;
     return variant.state();
 }

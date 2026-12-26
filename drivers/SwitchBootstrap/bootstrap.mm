@@ -151,15 +151,16 @@ int switch_bootstrap_start_runtime(NSString *root, NSMutableArray *loaded)
             return switch_bootstrap_stage_error(library.fileSystemRepresentation, EPERM);
     }
 
+    // Each package's startup script is its own: one that fails must not keep the others or the daemons from starting.
     NSString *scripts = [root stringByAppendingPathComponent:@"etc/rc.d"];
     NSArray *names = [[files contentsOfDirectoryAtPath:scripts error:nil] sortedArrayUsingSelector:@selector(compare:)];
     for (NSString *name in names) {
         NSString *path = [scripts stringByAppendingPathComponent:name];
-        if (switch_bootstrap_metadata(path, NO)) {
-            const int error = switch_bootstrap_command(@"/var/jb/bin/sh", @[ path ]);
-            if (error)
-                return switch_bootstrap_stage_error("package startup scripts", error);
-        }
+        if (!switch_bootstrap_metadata(path, NO))
+            continue;
+        const int error = switch_bootstrap_command(@"/var/jb/bin/sh", @[ path ]);
+        if (error)
+            os_log_error(OS_LOG_DEFAULT, "SwitchBootstrap: startup script %{public}@ failed: %d", path, error);
     }
 
     return switch_bootstrap_stage_error("package launch daemons", switch_bootstrap_load_daemons(root, loaded));

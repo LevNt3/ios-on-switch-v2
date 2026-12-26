@@ -38,14 +38,25 @@ def library_root(qc: Path) -> str:
     return str(qc)[: -len(QC_PATH) - 1] if str(qc).endswith(QC_PATH) else ''
 
 
-def bucket(tools: Path, d: Path, qc: Path, env: dict[str, str]) -> str:
+def has_state_lines(corpus: Path) -> bool:
+    """Whether `corpus` contains any render (R) or compute dispatch (D) state lines to compile."""
+    with open(corpus) as f:
+        return any(line.startswith(('R ', 'D ')) for line in f)
+
+
+def bucket(tools: Path, d: Path, qc: Path, env: dict[str, str], is_own: bool | None = None) -> str:
     """Make one bucket's records directly (directpack.mm: records.bin, its states' and its dispatch shapes' kernels).
 
-    Bucket 0 holds the tools' context.log: the context init and the registers every record is laid over (directlink.py).
+    When `is_own` holds (or legacy `bucket0` when omitted), also draws the driver's own states and copies context.log.
     """
+    if is_own is None:
+        is_own = d.name == 'bucket0'
+    corpus = d / 'corpus.log'
+    if not is_own and not has_state_lines(corpus):
+        (d / 'records.bin').write_bytes(b'')
+        return f'make_pack: {d.name}: empty unit, skipped directpack'
     root = env.get('PROBE_LIB_ROOT') or library_root(qc)
     env = dict(env, PROBE_LIB_ROOT=root, PROBE_DATA_LIBS=env.get('PROBE_DATA_LIBS', str(Path(root).parent / 'data')))
-    corpus = d / 'corpus.log'
     cache = d / 'cache'
     said = []
     bridge_said = []
@@ -68,18 +79,18 @@ def bucket(tools: Path, d: Path, qc: Path, env: dict[str, str]) -> str:
         said.append(f'{name}: {tail[-1] if tail else "?"}')
         bridge_said.extend(line for line in r.stderr.splitlines() if line.startswith(DIRECT_COMPILE_SAYS))
 
-    own = {'PROBE_OWN_LIB': str(tools / 'own.metallib')} if d.name == 'bucket0' else {}
+    own = {'PROBE_OWN_LIB': str(tools / 'own.metallib')} if is_own else {}
     step('directpack', [tools / 'directpack', qc, corpus, d / 'records.bin'], own, d / 'directpack.out')
-    if d.name == 'bucket0':
+    if is_own:
         shutil.copyfile(tools / 'context.log', d / 'context.log')
     shutil.rmtree(cache, ignore_errors=True)
     return '\n'.join([f'make_pack: {d.name}: ' + '; '.join(said), *bridge_said])
 
 
-def probe_env() -> dict[str, str]:
+def probe_env(root: Path | None = None, data_libs: Path | None = None) -> dict[str, str]:
     """Give the probe's environment: this process's, less every knob of the stack, plus the probe's own.
 
-    PROBE_LIB_ROOT is --root and PROBE_DATA_LIBS --data-libs where the command line names them.
+    PROBE_LIB_ROOT is `root` / --root and PROBE_DATA_LIBS is `data_libs` / --data-libs where named.
     """
     env = {
         k: v
@@ -93,16 +104,21 @@ def probe_env() -> dict[str, str]:
         NVDEC_SCRUB='1',
         NVDEC_TRACE='3',
     )
-    if option('--root', False):
+    if root is not None:
+        env['PROBE_LIB_ROOT'] = str(root.resolve())
+    elif option('--root', False):
         env['PROBE_LIB_ROOT'] = str(Path(option('--root')).resolve())
-    if option('--data-libs', False):
+    if data_libs is not None:
+        env['PROBE_DATA_LIBS'] = str(data_libs.resolve())
+    elif option('--data-libs', False):
         env['PROBE_DATA_LIBS'] = str(Path(option('--data-libs')).resolve())
     return env
 
 
 def main() -> None:
     tools, bucket_dir = Path(option('--prebuilt')).resolve(), Path(option('--probe-bucket')).resolve()
-    print(bucket(tools, bucket_dir, Path(option('--qc')).resolve(), probe_env()))
+    is_own: bool | None = True if '--own' in sys.argv[1:] else (False if '--no-own' in sys.argv[1:] else None)
+    print(bucket(tools, bucket_dir, Path(option('--qc')).resolve(), probe_env(), is_own=is_own))
 
 
 if __name__ == '__main__':

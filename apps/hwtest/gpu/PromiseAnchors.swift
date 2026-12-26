@@ -22,28 +22,21 @@ public enum PromiseAnchors {
     /// clears and draws a 64x64 BGRA IOSurface's texture; the event is signalled 30 ms after the commits, while the
     /// writer is held behind the head and has promised its write.
     public static func held(_ gpu: GPU) throws -> Held {
-        let rowBytes = side * 4
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: side, .height: side, .bytesPerElement: 4, .bytesPerRow: rowBytes, .allocSize: rowBytes * side,
-            .pixelFormat: 0x4247_5241,
-        ]
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        let surface = try GPU.makeBGRA8Surface(width: side, height: side)
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
-        guard let surface = IOSurface(properties: properties),
-              let target = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0),
+        guard let target = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0),
               let queue = gpu.device.makeCommandQueue(), let event = gpu.device.makeSharedEvent(),
               let head = queue.makeCommandBuffer(), let writer = queue.makeCommandBuffer()
         else { throw TestFailure("no surface texture, queue, shared event or command buffer") }
         let pipeline = try gpu.render(fragment: "solid_fragment", format: .bgra8Unorm)
         head.encodeWaitForEvent(event, value: 1)
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        let encoder = writer.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = writer.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
         encoder.setRenderPipelineState(pipeline)
         GPU.draw(encoder, corners: GPU.fullScreen, color: SIMD4(0, 1, 0, 1))
         encoder.endEncoding()
@@ -100,10 +93,7 @@ public enum PromiseAnchors {
         var out = Sampled()
         out.before = gpu.device.sampleTimestamps().gpu
         let sampling = try gpu.commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(target)
             let attachment = pass.sampleBufferAttachments[0]!
             attachment.sampleBuffer = counters
             attachment.startOfVertexSampleIndex = 0

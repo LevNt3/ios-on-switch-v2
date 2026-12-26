@@ -11,31 +11,35 @@
 #include <utility>
 #include <vector>
 
-// The texture whose memory `t`'s texels are
-inline SwitchMetalTexture *gm20bStorageOwner(SwitchMetalTexture *t)
+// The texture whose memory `t`'s texels are (void * avoids ARC retain/autorelease on return)
+inline void *gm20bStorageOwnerPtr(__unsafe_unretained SwitchMetalTexture *t)
 {
-    return t->_levelsOwner ?: t;
+    return (__bridge void *)(t->_levelsOwner ?: t);
 }
+
+#define gm20bStorageOwner(t) ((__bridge SwitchMetalTexture *)gm20bStorageOwnerPtr((t)))
 
 // The texture whose conversion makes `t`'s stand-in current: its storage owner where `t` reads the owner's transfer (its
 // stand-in a view of the owner's), else `t`
-inline SwitchMetalTexture *gm20bStandInHolder(SwitchMetalTexture *t)
+inline void *gm20bStandInHolderPtr(__unsafe_unretained SwitchMetalTexture *t)
 {
-    SwitchMetalTexture *o = gm20bStorageOwner(t);
-    return o != t && o->_raw.standIn && t->_raw.format == o->_raw.format ? o : t;
+    __unsafe_unretained SwitchMetalTexture *o = gm20bStorageOwner(t);
+    return (__bridge void *)(o != t && o->_raw.standIn && t->_raw.format == o->_raw.format ? o : t);
 }
 
+#define gm20bStandInHolder(t) ((__bridge SwitchMetalTexture *)gm20bStandInHolderPtr((t)))
+
 // Whether a write to `t` changes codes some stand-in is drawn from
-inline bool gm20bStandInBacked(SwitchMetalTexture *t)
+inline bool gm20bStandInBacked(__unsafe_unretained SwitchMetalTexture *t)
 {
     return t->_raw.standIn || gm20bStorageOwner(t)->_raw.standIn;
 }
 
 // What the conversion of `holder`'s stand-in reads and draws into: its storage owner's codes, of `holder`'s format, and the
 // stand-in `holder` owns (a view's own stand-in is the one its header object holds)
-inline gm20b::Texture gm20bStandInCodes(SwitchMetalTexture *holder)
+inline gm20b::Texture gm20bStandInCodes(__unsafe_unretained SwitchMetalTexture *holder)
 {
-    SwitchMetalTexture *o = gm20bStorageOwner(holder);
+    __unsafe_unretained SwitchMetalTexture *o = gm20bStorageOwner(holder);
     if (o == holder)
         return holder->_raw;
     gm20b::Texture codes = o->_raw;
@@ -48,7 +52,7 @@ inline gm20b::Texture gm20bStandInCodes(SwitchMetalTexture *holder)
 // where they share a stand-in, and a write through either drops every record of their codes
 class SwitchMetalStandInFresh {
 public:
-    bool insert(SwitchMetalTexture *t)
+    bool insert(__unsafe_unretained SwitchMetalTexture *t)
     {
         if (!t || count(t))
             return false;
@@ -56,16 +60,20 @@ public:
         return true;
     }
 
-    size_t count(SwitchMetalTexture *t) const
+    size_t count(__unsafe_unretained SwitchMetalTexture *t) const
     {
-        return t && std::find(held_.begin(), held_.end(), std::make_pair(gm20bStorageOwner(t), t)) != held_.end();
+        if (!t)
+            return 0;
+        const std::pair<__unsafe_unretained SwitchMetalTexture *, __unsafe_unretained SwitchMetalTexture *> needle{
+            gm20bStorageOwner(t), t};
+        return std::find(held_.begin(), held_.end(), needle) != held_.end() ? 1 : 0;
     }
 
-    void erase(SwitchMetalTexture *t)
+    void erase(__unsafe_unretained SwitchMetalTexture *t)
     {
         if (!t)
             return;
-        SwitchMetalTexture *o = gm20bStorageOwner(t);
+        __unsafe_unretained SwitchMetalTexture *o = gm20bStorageOwner(t);
         held_.erase(std::remove_if(held_.begin(), held_.end(),
                                    [&](const auto &r) {
                                        return r.first == o;
@@ -83,6 +91,14 @@ public:
         return held_.empty();
     }
 
+    template <typename F> bool allHolders(F &&fn) const
+    {
+        for (const auto &r : held_)
+            if (!fn(r.second))
+                return false;
+        return true;
+    }
+
 private:
-    std::vector<std::pair<SwitchMetalTexture *, SwitchMetalTexture *>> held_;
+    std::vector<std::pair<__unsafe_unretained SwitchMetalTexture *, __unsafe_unretained SwitchMetalTexture *>> held_;
 };

@@ -14,9 +14,7 @@ result = subprocess.run(
 )
 if result.returncode:
     sys.exit('{}: aea decrypt failed: {}'.format(archive, result.stderr.decode(errors='replace')))
-digest = hashlib.sha256()
 with open(output, 'rb') as f:
-    while chunk := f.read(16 << 20):
-        digest.update(chunk)
-if digest.hexdigest() != expected:
-    sys.exit(f'{output}: decrypted content is {digest.hexdigest()}, pinned {expected}')
+    digest = hashlib.file_digest(f, 'sha256').hexdigest()
+if digest != expected:
+    sys.exit(f'{output}: decrypted content is {digest}, pinned {expected}')

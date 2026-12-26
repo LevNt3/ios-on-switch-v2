@@ -19,9 +19,9 @@ The lines it reads, os_log's (the runtime's, TegraGM20BMetalComplete.mm and Tegr
     SwitchMetal: a kernel the pack lacks <is refused|was not made> at <x,y,z> threads: <why> | <function> <key>
         a kernel made by an older runtime, and one refused: <key> is the compute key with its constants last
         (TegraGM20BMetalComplete.mm constantsLast: "<AIR> | max=.. tgm=.. | tg=.. | tgmem=.. | tex=.. | smp=..[ |
-        region=1] | constants <constants>")
+        ib=<width>,<height>][ | region=1] | constants <constants>")
 A compute key is compute_key.h computeKey's text. Each kernel becomes the line
-    D ok=1 tg=<x,y,z> edge=0,0,0 threads=0 [tgmem=..] [tex=..] [smp=..] os=<build> | form=d opt=0 max=.. tgm=..
+    D ok=1 tg=<x,y,z> edge=0,0,0 threads=0 [tgmem=..] [ib=..] [tex=..] [smp=..] os=<build> | form=d opt=0 max=.. tgm=..
         label=- | k <function> lib=<library>[ spec] <constants>[ | in <stage input>] |
 which pack/kernel_shapes.h reads back to the key: a texture item stating no address map (a key from before keys
 stated them) takes its format's own (stateFormatMaps). The older lines name no library: a kernel's is the one of
@@ -62,7 +62,7 @@ libraries = library_module()
 AIR = r'(?P<air>[0-9a-f]{64})'
 SHAPE = (
     r' \| max=(?P<max>\d+) tgm=(?P<tgm>[01]) \| tg=(?P<tg>\d+,\d+,\d+) \| tgmem=(?P<mem>\S*) \| tex=(?P<tex>\S*)'
-    r' \| smp=(?P<smp>\S*)(?P<region> \| region=1)?'
+    r' \| smp=(?P<smp>\S*)(?: \| ib=(?P<ib>\d+,\d+))?(?P<region> \| region=1)?'
 )
 # constantsLast puts " | constants" and the key's constants part, after one space, last
 MADE = re.compile(
@@ -113,6 +113,7 @@ class Kernel:
     region: bool
     lib: str = ''  # its library where its line names it
     spec: bool = False
+    ib: str = ''  # its dispatch's imageblock size, "<width>,<height>"
 
 
 @dataclass
@@ -141,6 +142,7 @@ def kernel_of(m: re.Match, function: str, constants: str, lib: str = '', spec: b
         bool(m['region']),
         lib,
         spec,
+        m['ib'] or '',
     )
 
 
@@ -257,6 +259,19 @@ def library_files(sources: list[Path]) -> Iterable[tuple[str, bytes]]:
                         yield path.stem, tar.extractfile(member).read()
 
 
+def _texture_supported(item: str) -> bool:
+    parts = item.split(':')
+    if len(parts) < 5:
+        return False
+    tex_type, levels, array = parts[2], parts[3], parts[4]
+    if not (tex_type.isdigit() and levels.isdigit() and array.isdigit()):
+        return False
+    t, l, a = int(tex_type), int(levels), int(array)
+    if not 1 <= l <= 15:
+        return False
+    return (t == 2 and a == 1) or (t == 3 and 1 <= a <= 2048)
+
+
 def corpus_line(kernel: Kernel, found: Libraries, build: str) -> tuple[str | None, str]:
     """Give the D line of `kernel`, or None and why there is none."""
     if kernel.region:
@@ -266,12 +281,12 @@ def corpus_line(kernel: Kernel, found: Libraries, build: str) -> tuple[str | Non
         return None, 'a kernel that links functions'
     if any(not s.startswith('in ') for s in segments):
         return None, 'an unknown segment of its constants'
-    if any(t.split(':')[2:5] != ['2', '1', '1'] for t in kernel.tex.split(',') if t):
-        return None, 'a texture of another type than a one-level 2D one (kernel_shapes.h parseTextures)'
+    if any(not _texture_supported(t) for t in kernel.tex.split(',') if t):
+        return None, 'a texture of another type than a 2D or 2D array one (kernel_shapes.h parseTextures)'
     library, why = found.of(kernel)
     if not library:
         return None, why
-    fields = (('tgmem', kernel.mem), ('tex', kernel.tex), ('smp', kernel.smp))
+    fields = (('tgmem', kernel.mem), ('ib', kernel.ib), ('tex', kernel.tex), ('smp', kernel.smp))
     head = f'D ok=1 tg={kernel.tg} edge=0,0,0 threads=0' + ''.join(f' {n}={v}' for n, v in fields if v)
     function = f'k {kernel.function} lib={library}{" spec" if kernel.spec else ""} {constants}'
     stage_in = ''.join(f' | {s}' for s in segments)
@@ -291,7 +306,7 @@ def shape(line: str) -> tuple | None:
         items['max'], items['tgm'] = '0', '0'
     return (
         fields.get('tg'),
-        fields.get('tgmem', ''),
+        fields.get('tgmem', '') + (f' ib={fields["ib"]}' if 'ib' in fields else ''),
         fields.get('tex', ''),
         fields.get('smp', ''),
         items.get('max', '0'),

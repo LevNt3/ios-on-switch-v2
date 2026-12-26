@@ -159,7 +159,7 @@ Compiler::Compiler(RecordCache *cache, Make make)
       persistence_(
           dispatch_queue_create("com.brunostjohn.switch.gm20b.cache",
                                 dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0))),
-      slots_(std::make_unique<CompileSlots>(2))
+      slots_(std::make_unique<CompileSlots>(4))
 {}
 
 Compiler::~Compiler()
@@ -188,7 +188,7 @@ Compiler::State Compiler::ask(const CacheKey &k, Done done, std::shared_ptr<cons
     return e.state;
 }
 
-RecordCache::Found Compiler::lookup(const CacheKey &k, RuntimeRecord &record, std::string &why)
+RecordCache::Found Compiler::lookup(const CacheKey &k, RuntimeRecord &record, std::string &why, bool *seeded)
 {
 #if SWITCH_METAL_DIAGNOSTICS
     const uint64_t began = nowUs();
@@ -200,6 +200,8 @@ RecordCache::Found Compiler::lookup(const CacheKey &k, RuntimeRecord &record, st
             const Entry &e = it->second;
             if (e.state == State::Ready)
                 record = *e.record;
+            if (seeded)
+                *seeded = e.seeded;
             why = e.why;
             return e.state == State::Ready     ? RecordCache::Found::Record
                    : e.state == State::Refused ? RecordCache::Found::Refusal
@@ -207,21 +209,23 @@ RecordCache::Found Compiler::lookup(const CacheKey &k, RuntimeRecord &record, st
         }
     }
     auto loaded = std::make_shared<RuntimeRecord>();
-    bool seeded = false;
-    const RecordCache::Found found =
-        cache_ ? cache_->load(k, *loaded, why, SWITCH_METAL_DIAGNOSTICS ? &seeded : nullptr) : RecordCache::Found::None;
+    bool fromSeed = false;
+    const RecordCache::Found found = cache_ ? cache_->load(k, *loaded, why, &fromSeed) : RecordCache::Found::None;
     if (found == RecordCache::Found::None)
         return found;
     if (found == RecordCache::Found::Record)
         record = *loaded;
+    if (seeded)
+        *seeded = fromSeed;
     std::lock_guard<gm20b::Mutex> l(lock_);
-    SWITCH_METAL_DIAGNOSTIC(stats_.hits++; stats_.lookupHits++; (seeded ? stats_.seedHits : stats_.ownHits)++;
+    SWITCH_METAL_DIAGNOSTIC(stats_.hits++; stats_.lookupHits++; (fromSeed ? stats_.seedHits : stats_.ownHits)++;
                             stats_.lookupUs += nowUs() - began);
     // an ask that came in since keeps its own entry (its job finds the same entry on disk)
     if (const auto [it, first] = entries_.try_emplace(k.name()); first) {
         it->second.state = found == RecordCache::Found::Record ? State::Ready : State::Refused;
         it->second.why = why;
         it->second.record = found == RecordCache::Found::Record ? std::move(loaded) : nullptr;
+        it->second.seeded = fromSeed;
     }
     return found;
 }

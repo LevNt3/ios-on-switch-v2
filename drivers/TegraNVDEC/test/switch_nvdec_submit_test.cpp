@@ -23,374 +23,13 @@ static uint32_t cpuAcquires = 0, cpuPublishes = 0, cpuReleases = 0;
 #include "../SwitchNVDECJobs.cpp"
 #include "../TegraNVDECCancel.cpp"
 #include "../../../kits/SwitchEngineGate/SwitchEngineGate.h"
-
-struct switch_gpu_bridge {
-    std::vector<switch_gpu_backing_token> tokens;
-};
-
-namespace {
-std::vector<switch_gpu_backing_token> sourceTokens;
-std::vector<int> bridgePhysicalAtRelease;
-std::vector<switch_gpu_backing_token> promiseTokens;  // the uses' pending writer promises
-std::vector<uint32_t> publishedWords;
-uint32_t arena[SWITCH_HOST1X_ARENA_WORDS], reservedWords, submittedSyncpt, submittedThreshold;
-uint32_t arenaShort, arenaWaits, cancels, reservedCapacity;
-uint32_t begins, aborts, commits, retained, bridges, released, roomWaits, submits, powerUses, powerDones;
-int bridgeError, bridgeFailed, submitError, retainError, statusError, powerError, semanticResult = 1, batchSettled = 1;
-std::vector<switch_host1x_fence *> fences;
-std::vector<uint32_t> fenceBounds, watchedBounds;
-std::map<std::pair<uint32_t, uint64_t>, int> producerPhysical;  // by engine and value; absent: ran
-
-struct Notification {
-    void (*completed)(void *, int);
-    void *context;
-};
-
-std::vector<Notification> notifications;
-uint64_t nextTestSequence = 0;
-bool transactionLocked, changeProducer, busyOnce, failBridgeAfterSubmit;
-bool semanticCapture;
-uint32_t preparedBatches;
-
-struct FakeBatch {};
-
-// The engine and host1x behind the queue: the job syncpoint's value, what the cancellation did to the channel and the
-// engine, in order, and an idle gate whose power-on proof moves the syncpoint by two as N2 does.
-uint32_t hardware;
-std::vector<std::string> engineSteps;
-bool enginePowered = true, engineBoots = true;
-IOLock *powerLock;
-
-struct TestGatePlatform {
-    void (*fire)(void *) = nullptr;
-    void *context = nullptr;
-    uint32_t armed = 0;
-
-    bool start(void (*callback)(void *), void *gate)
-    {
-        fire = callback;
-        context = gate;
-        return true;
-    }
-
-    void lock()
-    {
-        IOLockLock(powerLock);
-    }
-
-    void unlock()
-    {
-        IOLockUnlock(powerLock);
-    }
-
-    void sleep(void *)
-    {
-        throw std::runtime_error("the gate sleeps");
-    }
-
-    void wake(void *)
-    {}
-
-    void arm(uint32_t)
-    {
-        ++armed;
-    }
-
-    uint64_t nowUs()
-    {
-        return 0;
-    }
-
-    void log(const char *line)
-    {
-        switch_test_log().emplace_back(line);
-    }
-};
-
-SwitchEngineGate<TestGatePlatform> *testGate;
-}
+#define SWITCH_ENGINE_SUBMIT_CHANNEL TEGRA_HOST1X_CHANNEL_DEFAULT
+#define SWITCH_ENGINE_SUBMIT_LOCAL_PHYSICAL(token) \
+    ((token)->engine == SWITCH_GPU_ENGINE_NVDEC && (token)->queue == gSyncpt && (token)->value > nextTestSequence)
+#define SWITCH_ENGINE_SUBMIT_ALLOC_WAITS 1
+#include "kits/SwitchEngineIO/test/switch_engine_submit_model.h"
 
 extern "C" {
-int switch_gpu_backing_register_engine(uint32_t, const switch_gpu_backing_engine *)
-{
-    return 0;
-}
-
-int switch_gpu_backing_register_filter_status(uint32_t, switch_gpu_backing_filter_status)
-{
-    return 0;
-}
-
-int switch_gpu_backing_register_failure(uint32_t, switch_gpu_backing_failure)
-{
-    return 0;
-}
-
-// A job's why (SwitchHost1xStages why): none of its producers failed
-int switch_gpu_backing_tokens_failure(const switch_gpu_backing_token *, uint32_t)
-{
-    return 0;
-}
-
-int switch_gpu_bridge_why(const switch_gpu_bridge *)
-{
-    return 0;
-}
-
-void switch_gpu_backing_completed()
-{}
-
-int switch_gpu_backing_token_status(const switch_gpu_backing_token *)
-{
-    return 1;
-}
-
-int switch_gpu_backing_token_external_status(const switch_gpu_backing_token *)
-{
-    return statusError;
-}
-
-int switch_gpu_backing_token_physical_status(const switch_gpu_backing_token *token, int external)
-{
-    EXPECT_EQ(external, 0);
-    if (token->engine == SWITCH_GPU_ENGINE_NVDEC && token->queue == gSyncpt && token->value > nextTestSequence)
-        return Results::physicalStatus(token);
-    const auto at = producerPhysical.find({token->engine, token->value});
-    return at == producerPhysical.end() ? 1 : at->second;
-}
-
-int switch_gpu_backing_token_retain(const switch_gpu_backing_token *)
-{
-    EXPECT_TRUE(transactionLocked);
-    if (retainError && retained == 1)
-        return retainError;
-    ++retained;
-    return 0;
-}
-
-void switch_gpu_backing_token_release(const switch_gpu_backing_token *)
-{
-    EXPECT_GT(retained, 0u);
-    --retained;
-}
-
-int switch_gpu_backing_begin(switch_gpu_backing_use *uses, uint32_t count, const switch_gpu_backing_token *completion,
-                             switch_gpu_backing_transaction *transaction)
-{
-    EXPECT_TRUE(switch_test_queue_locked);
-    EXPECT_FALSE(transactionLocked);
-    ++begins;
-    *transaction = {};
-    transaction->uses = uses;
-    transaction->count = count;
-    transaction->locked = 1;
-    transaction->completion = *completion;
-    transactionLocked = true;
-    return 0;
-}
-
-int switch_gpu_backing_dependencies(const switch_gpu_backing_transaction *, switch_gpu_backing_token *out,
-                                    uint32_t capacity, uint32_t *needed)
-{
-    EXPECT_TRUE(transactionLocked);
-    *needed = static_cast<uint32_t>(sourceTokens.size());
-    if (capacity < *needed)
-        return -28;
-    std::copy(sourceTokens.begin(), sourceTokens.end(), out);
-    return 0;
-}
-
-int switch_gpu_backing_promise_dependencies(switch_gpu_backing_transaction *transaction, switch_gpu_backing_token *out,
-                                            uint32_t capacity, uint32_t *needed, uint32_t ownFirst, uint32_t ownEnd)
-{
-    EXPECT_TRUE(transactionLocked);
-    EXPECT_EQ(ownFirst, ownEnd);
-    transaction->promised = 1;
-    const uint32_t at = *needed;
-    *needed += static_cast<uint32_t>(promiseTokens.size());
-    if (capacity < *needed)
-        return -28;
-    std::copy(promiseTokens.begin(), promiseTokens.end(), out + at);
-    return 0;
-}
-
-void switch_gpu_backing_abort(switch_gpu_backing_transaction *transaction)
-{
-    EXPECT_TRUE(transactionLocked);
-    transactionLocked = false;
-    transaction->locked = 0;
-    ++aborts;
-}
-
-void switch_gpu_backing_commit(switch_gpu_backing_transaction *transaction)
-{
-    EXPECT_TRUE(transactionLocked);
-    transactionLocked = false;
-    transaction->locked = 0;
-    ++commits;
-}
-
-int switch_gpu_bridge_submit(const switch_gpu_backing_token *tokens, uint32_t count, switch_gpu_bridge **out)
-{
-    EXPECT_FALSE(transactionLocked);
-    EXPECT_FALSE(switch_test_queue_locked);
-    EXPECT_EQ(retained, count);
-    if (busyOnce) {
-        busyOnce = false;
-        return -16;
-    }
-    if (bridgeError)
-        return bridgeError;
-    *out = new switch_gpu_bridge{{tokens, tokens + count}};
-    ++bridges;
-    if (changeProducer) {
-        ++sourceTokens[0].value;
-        changeProducer = false;
-    }
-    if (failBridgeAfterSubmit) {
-        bridgeFailed = -5;
-        sourceTokens.clear();
-        failBridgeAfterSubmit = false;
-    }
-    return 0;
-}
-
-void switch_gpu_bridge_syncpoint(const switch_gpu_bridge *, uint32_t *id, uint32_t *threshold)
-{
-    *id = 170;
-    *threshold = 0x1000001;
-}
-
-int switch_gpu_bridge_failed(const switch_gpu_bridge *)
-{
-    return bridgeFailed;
-}
-
-int switch_gpu_bridge_covers(const switch_gpu_bridge *bridge, const switch_gpu_backing_token *token)
-{
-    for (const auto &held : bridge->tokens)
-        if (held.queue == token->queue && held.reset_generation == token->reset_generation &&
-            held.value >= token->value)
-            return 1;
-    return 0;
-}
-
-int switch_gpu_bridge_source_failure(const switch_gpu_bridge *bridge)
-{
-    for (const auto &token : bridge->tokens) {
-        if (token.engine != SWITCH_GPU_ENGINE_GM20B && token.engine != SWITCH_GPU_ENGINE_PROMISE)
-            continue;
-        const int physical = switch_gpu_backing_token_physical_status(&token, 0);
-        if (physical < 0)
-            return physical;
-    }
-    return 0;
-}
-
-int switch_gpu_bridge_status(const switch_gpu_bridge *)
-{
-    return 1;
-}
-
-int switch_gpu_bridge_notify(const switch_gpu_bridge *, void (*completed)(void *, int), void *context)
-{
-    EXPECT_FALSE(switch_test_queue_locked);
-    notifications.push_back({completed, context});
-    return 0;
-}
-
-void switch_host1x_fence_init(switch_host1x_fence *fence, uint32_t syncpt, uint32_t threshold,
-                              void (*signaled)(switch_host1x_fence *, int))
-{
-    *fence = {};
-    fence->syncpt = syncpt;
-    fence->threshold = threshold;
-    fence->signaled = signaled;
-}
-
-int switch_host1x_fence_add(switch_host1x_fence *fence, uint32_t boundUs)
-{
-    EXPECT_TRUE(switch_test_queue_locked);
-    fence->state = SWITCH_HOST1X_FENCE_QUEUED;
-    fences.push_back(fence);
-    fenceBounds.push_back(boundUs);
-    return 0;
-}
-
-void switch_host1x_fence_watch(switch_host1x_fence *, uint32_t boundUs)
-{
-    watchedBounds.push_back(boundUs);
-}
-
-void switch_gpu_bridge_release(switch_gpu_bridge **bridge)
-{
-    if (*bridge)
-        for (const auto &job : gQueue.jobs)
-            if (job.bridge == *bridge && job.outcome)
-                bridgePhysicalAtRelease.push_back(job.outcome->physicalResult);
-    if (*bridge) {
-        EXPECT_FALSE(transactionLocked);
-        EXPECT_FALSE(switch_test_queue_locked);
-        delete *bridge;
-        *bridge = nullptr;
-        ++released;
-    }
-}
-
-int switch_gpu_bridge_wait_room()
-{
-    EXPECT_FALSE(transactionLocked);
-    EXPECT_FALSE(switch_test_queue_locked);
-    ++roomWaits;
-    return 0;
-}
-
-int switch_host1x_job_reserve(uint32_t channel, uint32_t capacity, uint32_t **words)
-{
-    EXPECT_EQ(channel, uint32_t(TEGRA_HOST1X_CHANNEL_DEFAULT));
-    EXPECT_TRUE(switch_test_queue_locked);
-    EXPECT_EQ(reservedWords, 0u) << "one reservation at a time";
-    if (arenaShort) {
-        --arenaShort;
-        return TEGRA_HOST1X_EAGAIN;
-    }
-    reservedWords = reservedCapacity = capacity;
-    *words = arena;
-    return 0;
-}
-
-int switch_host1x_job_wait_room(uint32_t, uint32_t)
-{
-    EXPECT_FALSE(transactionLocked);
-    EXPECT_FALSE(switch_test_queue_locked);
-    ++arenaWaits;
-    return 0;
-}
-
-void switch_host1x_job_cancel(uint32_t)
-{
-    ++cancels;
-    reservedWords = 0;
-}
-
-// The stream host1x gathers is the one the job path wrote into the arena.
-int switch_host1x_job_submit(uint32_t, const uint32_t *first, uint32_t count, uint32_t syncpt, uint32_t threshold)
-{
-    ++submits;
-    EXPECT_EQ(first, arena);
-    EXPECT_LE(count, reservedWords);
-    reservedWords = 0;
-    publishedWords.assign(first, first + count);
-    submittedSyncpt = syncpt;
-    submittedThreshold = threshold;
-    return submitError;
-}
-
-int tegra_host1x_syncpt_wait(uint32_t, uint32_t, uint32_t)
-{
-    throw std::runtime_error("unexpected producer wait");
-}
-
 bool tegra_nvdec_ready()
 {
     return true;
@@ -425,36 +64,6 @@ void tegra_host1x_describe(char *buffer, size_t size)
     snprintf(buffer, size, "ch0 test");
 }
 
-uint32_t tegra_host1x_syncpt_read(uint32_t id)
-{
-    EXPECT_EQ(id, gSyncpt);
-    return hardware;
-}
-
-int tegra_host1x_syncpt_release_failed(uint32_t id, uint32_t threshold, uint32_t maxIncrements)
-{
-    EXPECT_EQ(id, gSyncpt);
-    const auto distance = static_cast<int32_t>(threshold - hardware);
-    if (distance > static_cast<int32_t>(maxIncrements))
-        return -22;
-    if (distance > 0)
-        hardware = threshold;
-    engineSteps.emplace_back("release " + std::to_string(threshold));
-    return 0;
-}
-
-void tegra_host1x_channel_teardown(uint32_t channel)
-{
-    EXPECT_EQ(channel, uint32_t(TEGRA_HOST1X_CHANNEL_DEFAULT));
-    engineSteps.emplace_back("teardown");
-}
-
-void tegra_host1x_channel_restart(uint32_t channel)
-{
-    EXPECT_EQ(channel, uint32_t(TEGRA_HOST1X_CHANNEL_DEFAULT));
-    engineSteps.emplace_back("restart");
-}
-
 IOLock *tegra_nvdec_power_lock(void)
 {
     return powerLock;
@@ -471,8 +80,6 @@ void switch_nvdec_engine_describe(char *text, size_t size)
 {
     snprintf(text, size, "falcon CPUCTL 0 IDLESTATE 0x31");
 }
-
-std::string falconError;  // what the engine's error line took since its boot
 
 bool switch_nvdec_engine_falcon_failed(char *text, size_t size)
 {
@@ -536,13 +143,18 @@ void switch_nvdec_power_lost()
         testGate->lost();
 }
 
-void switch_nvdec_power_hold_locked()
-{}
+bool switch_nvdec_power_hold()
+{
+    EXPECT_FALSE(powerLock->locked);
+    return enginePowered;
+}
 
 void switch_nvdec_power_release()
-{}
+{
+    EXPECT_FALSE(powerLock->locked);
+}
 
-bool switch_nvdec_semantics_start(uint32_t, void (*)(switch_gpu_event_waits *))
+bool switch_nvdec_semantics_start(uint32_t, void (*)(uint32_t, switch_gpu_event_waits *))
 {
     return true;
 }
@@ -552,7 +164,8 @@ bool switch_nvdec_semantics_pending()
     return false;
 }
 
-int switch_nvdec_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, SwitchNVDECSemantic **out)
+int switch_nvdec_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, uint32_t,
+                                SwitchNVDECSemantic **out)
 {
     *out = nullptr;
     return 0;
@@ -564,66 +177,8 @@ void switch_nvdec_semantics_commit(SwitchNVDECSemantic *)
 void switch_nvdec_semantics_physical(uint64_t)
 {}
 
-extern "C" {
-void switch_gpu_event_waits_retain(switch_gpu_event_waits *)
-{}
-
-void switch_gpu_event_waits_release(switch_gpu_event_waits **batch)
-{
-    delete reinterpret_cast<FakeBatch *>(*batch);
-    *batch = nullptr;
-}
-
-void switch_gpu_event_waits_abort(switch_gpu_event_waits **batch)
-{
-    switch_gpu_event_waits_release(batch);
-}
-
-void switch_gpu_event_waits_commit(switch_gpu_event_waits **batch)
-{
-    *batch = nullptr;
-}
-
-int switch_gpu_event_waits_cached_status(const switch_gpu_event_waits *)
-{
-    return semanticResult;
-}
-
-int switch_gpu_event_waits_settled_status(const switch_gpu_event_waits *)
-{
-    return batchSettled;
-}
-
-int switch_gpu_event_waits_covers_token(switch_gpu_event_waits *, const switch_gpu_backing_token *)
-{
-    return !semanticCapture || preparedBatches ? 1 : 0;
-}
-
-int switch_gpu_event_waits_prepare_tokens(const switch_gpu_backing_token *, uint32_t, switch_gpu_event_waits **out)
-{
-    EXPECT_FALSE(transactionLocked);
-    EXPECT_FALSE(switch_test_queue_locked);
-    *out = nullptr;
-    ++preparedBatches;
-    return 0;
-}
-
-int switch_gpu_event_waits_prepare(switch_gpu_event_use *const *, uint32_t, switch_gpu_event_waits **out)
-{
-    EXPECT_FALSE(transactionLocked);
-    EXPECT_FALSE(switch_test_queue_locked);
-    *out = reinterpret_cast<switch_gpu_event_waits *>(new FakeBatch);
-    return 0;
-}
-
-int switch_gpu_event_waits_merge_uncommitted(switch_gpu_event_waits *, switch_gpu_event_waits *)
-{
-    return 0;
-}
-}
-
 namespace {
-class SwitchNVDECSubmitTest : public testing::Test {
+class SwitchNVDECSubmitTest : public SwitchEngineSubmitBase {
 protected:
     uint8_t setup[SwitchNVDECQueue::kSlots * kSetupStride] = {};
     Submission work = {};
@@ -632,42 +187,15 @@ protected:
 
     void SetUp() override
     {
-        begins = aborts = commits = retained = bridges = released = roomWaits = submits = preparedBatches = 0;
-        reservedWords = submittedSyncpt = submittedThreshold = arenaShort = arenaWaits = cancels = reservedCapacity = 0;
-        powerUses = powerDones = 0;
+        resetSubmitModel();
         dcacheOps = dcacheBarriers = dcacheUnderQueueLock = 0;
         cpuAcquires = cpuPublishes = cpuReleases = 0;
         switch_test_queue_locks = switch_test_ionew_zero_calls = 0;
-        bridgeError = bridgeFailed = submitError = retainError = statusError = powerError = 0;
-        semanticResult = batchSettled = 1;
-        fences.clear();
-        fenceBounds.clear();
-        watchedBounds.clear();
-        producerPhysical.clear();
-        notifications.clear();
-        for (auto &stage : Stages::stages)
-            stage = {};
-        transactionLocked = changeProducer = busyOnce = failBridgeAfterSubmit = semanticCapture = false;
-        sourceTokens.clear();
-        bridgePhysicalAtRelease.clear();
-        promiseTokens.clear();
-        publishedWords.clear();
-        gQueue = {};
         gQueueWaiters = 0;
         gSetupInUse = 0;
         gSubmissionInUse = 0;
         for (uint32_t &slot : gSlotSetup)
             slot = kNoSetupSlot;
-        nextTestSequence += 4096;
-        gQueue.submitted = gQueue.completed = nextTestSequence;
-        gCompleted = nextTestSequence;
-        gFailed = gSuspended = gCancelling = gRecovered = gRecoveredReady = false;
-        hardware = static_cast<uint32_t>(nextTestSequence);
-        engineSteps.clear();
-        switch_test_log().clear();
-        enginePowered = engineBoots = true;
-        testGate = nullptr;
-        powerLock = IOLockAlloc();
         ASSERT_TRUE(switch_nvdec_cancel_start(162));
         gLock = IOLockAlloc();
         switch_test_queue_lock = gLock;
@@ -683,23 +211,7 @@ protected:
 
     void TearDown() override
     {
-        EXPECT_FALSE(transactionLocked);
-        EXPECT_FALSE(switch_test_queue_locked);
-        EXPECT_EQ(retained, 0u);
-        for (auto &job : gQueue.jobs) {
-            switch_gpu_bridge_release(&job.bridge);
-            switch_gpu_event_waits_release(&job.semantics);
-            Results::cancel(&job.outcome);
-        }
-        EXPECT_EQ(bridges, released);
-        EXPECT_EQ(reservedWords, 0u) << "every reservation submitted or cancelled";
-        IOLockFree(gLock);
-        gLock = nullptr;
-        switch_test_queue_lock = nullptr;
-        EXPECT_FALSE(powerLock->locked);
-        IOLockFree(powerLock);
-        delete gCancel;
-        gCancel = nullptr;
+        teardownSubmitModel();
     }
 
     int submit(const SwitchNVDECCompletion &completion = {})
@@ -710,61 +222,23 @@ protected:
 
     bool waitedForRoom = false;
 
-    void gpu(uint32_t count = 1)
-    {
-        for (uint32_t i = 0; i < count; ++i)
-            sourceTokens.push_back({10, 1, SWITCH_GPU_ENGINE_GM20B, i + 1});
-    }
-
-    static void interrupt(size_t which)
-    {
-        auto *fence = fences.at(which);
-        fence->state = SWITCH_HOST1X_FENCE_IDLE;
-        fence->signaled(fence, 0);
-    }
-
-    // The fence's bound passed with its syncpoint short of it (host1x's bounds call, on its work loop).
-    static void outlived(size_t which)
-    {
-        auto *fence = fences.at(which);
-        ASSERT_EQ(fence->state, SWITCH_HOST1X_FENCE_QUEUED);
-        fence->state = SWITCH_HOST1X_FENCE_IDLE;
-        fence->signaled(fence, TEGRA_HOST1X_ETIMEDOUT);
-    }
-
-    // The threshold interrupt for every queued fence of the engine's syncpoint that it has reached.
     static void reachedInterrupts()
     {
-        for (auto *fence : fences)
-            if (fence->state == SWITCH_HOST1X_FENCE_QUEUED && fence->syncpt == gSyncpt &&
-                SwitchNVDECQueue::reached(hardware, fence->threshold)) {
-                fence->state = SWITCH_HOST1X_FENCE_IDLE;
-                fence->signaled(fence, 0);
-            }
-    }
-
-    static void runCancellation()
-    {
-        ASSERT_EQ(gCancel->entered, 1u);
-        gCancel->entered = 0;
-        gCancel->fire(gCancel->param, nullptr);
-    }
-
-    static void bridged(size_t which, int status)
-    {
-        const auto notification = notifications.at(which);
-        notification.completed(notification.context, status);
+        reachedInterruptsFor<SwitchNVDECQueue>();
     }
 
     // The events' retirement reporting the job's semantic outcome.
     static void semantic(uint64_t sequence)
     {
         switch_gpu_event_waits *batch = nullptr;
-        for (const auto &job : gQueue.jobs)
-            if (job.sequence == sequence)
-                batch = job.semantics;
+        uint32_t slot = SwitchNVDECQueue::kSlots;
+        for (uint32_t i = 0; i < SwitchNVDECQueue::kSlots; ++i)
+            if (gQueue.jobs[i].sequence == sequence) {
+                batch = gQueue.jobs[i].semantics;
+                slot = i;
+            }
         ASSERT_NE(batch, nullptr);
-        semanticRetired(batch);
+        semanticRetired(slot, batch);
     }
 };
 
@@ -1027,18 +501,34 @@ TEST_F(SwitchNVDECSubmitTest, TheFilterStatusIsCertainOnlyOnceTheSyncpointIsAtTh
     ASSERT_EQ(submit(), 0);
     auto plain = lastToken();
     EXPECT_NE(gQueue.jobs[gQueue.head].semantics, nullptr);
+    const uint32_t settledCallsAfterSubmit = settledStatusCalls;
     EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 0) << "its syncpoint short of its fence";
     hardware = static_cast<uint32_t>(plain.value);
     EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 1) << "a batch with no waits, before its retirement";
-    batchSettled = 0;
-    EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 0) << "a batch with waits still out";
-    batchSettled = 1;
+    EXPECT_EQ(settledStatusCalls, settledCallsAfterSubmit) << "filter must never dereference job.semantics";
+    auto zero = plain;
+    zero.value = 0;
+    EXPECT_EQ(switch_nvdec_token_filter_status(&zero), 0);
     auto other = plain;
     other.queue = gSyncpt + 1;
     EXPECT_EQ(switch_nvdec_token_filter_status(&other), 0);
     interrupt(0);
     semantic(plain.value);
     EXPECT_EQ(switch_nvdec_token_filter_status(&plain), 0) << "retired: its slot is no longer the job's";
+
+    // A batch with waits still out at submit stays pending until semanticRetired updates the scalar slot state.
+    batchSettled = 0;
+    ASSERT_EQ(submit(), 0);
+    batchSettled = 1;
+    auto pending = lastToken();
+    hardware = static_cast<uint32_t>(pending.value);
+    const uint32_t settledCallsBeforePendingFilter = settledStatusCalls;
+    EXPECT_EQ(switch_nvdec_token_filter_status(&pending), 0) << "a batch with waits still out";
+    semantic(pending.value);
+    EXPECT_EQ(switch_nvdec_token_filter_status(&pending), 1) << "settled OK via atomic scalar state";
+    EXPECT_EQ(settledStatusCalls, settledCallsBeforePendingFilter) << "filter never dereferences job.semantics";
+    interrupt(1);
+    EXPECT_EQ(switch_nvdec_token_filter_status(&pending), 0) << "retired";
 
     gpu();
     ASSERT_EQ(submit(), 0);
@@ -1047,8 +537,34 @@ TEST_F(SwitchNVDECSubmitTest, TheFilterStatusIsCertainOnlyOnceTheSyncpointIsAtTh
     EXPECT_EQ(switch_nvdec_token_filter_status(&bridgedDecode), 0) << "its GPU producer's bridge still out";
     bridged(0, -5);
     EXPECT_EQ(switch_nvdec_token_filter_status(&bridgedDecode), 0);
-    interrupt(1);
+    interrupt(2);
     semantic(bridgedDecode.value);
+}
+
+TEST_F(SwitchNVDECSubmitTest, DrainParkAllowsCancelAndSuspendRetryWithoutHoldingPowerLock)
+{
+    ASSERT_EQ(submit(), 0);
+    const uint64_t stalled = gQueue.submitted;
+    ASSERT_EQ(submit(), 0);
+    const uint64_t behind = gQueue.submitted;
+    semantic(stalled);
+    semantic(behind);
+    outlived(0);
+    switch_test_while_asleep = [] {
+        EXPECT_FALSE(powerLock->locked);
+        runCancellation();
+        reachedInterrupts();
+    };
+    ASSERT_TRUE(switch_nvdec_jobs_park(true));
+    EXPECT_EQ(gQueue.count, 0u);
+    EXPECT_TRUE(gSuspended);
+    EXPECT_TRUE(gSuspending);
+    EXPECT_EQ(submit(), kRetryAfterSuspend) << "publish backs out so run() drops gGate before suspend";
+    switch_nvdec_jobs_unsuspend();
+    EXPECT_FALSE(gSuspending);
+    switch_nvdec_jobs_resume(true, hardware);
+    EXPECT_FALSE(gSuspended);
+    ASSERT_EQ(submit(), 0);
 }
 
 TEST_F(SwitchNVDECSubmitTest, CompletedHardwareWithFailedProducerRetiresOnlyItsOwnJob)
@@ -1386,7 +902,7 @@ void recordCompletion(void *context, uint32_t fence, int result)
 {
     const switch_gpu_backing_token token = {*static_cast<uint64_t *>(context), switch_nvdec_result_state.generation,
                                             SWITCH_GPU_ENGINE_NVDEC, gSyncpt};
-    completed.push_back({fence, result, status(&token), switch_test_queue_locked});
+    completed.push_back({fence, result, Results::status(&token), switch_test_queue_locked});
 }
 }  // namespace
 
@@ -1407,6 +923,32 @@ TEST_F(SwitchNVDECSubmitTest, ACompletionRunsOnceFromRetirementBeforeItsRecordCo
     EXPECT_FALSE(completed[0].queueLocked);
     EXPECT_EQ(waitSequence(sequence), 0);
     EXPECT_EQ(gQueue.jobs[0].completion.done, nullptr);
+}
+
+TEST_F(SwitchNVDECSubmitTest, CompletionEnqueuesBeforeQueueCountDropsToZero)
+{
+    uint32_t countDuringCompletion = 0;
+    bool parkAllowedDuringCompletion = true;
+
+    struct Probe {
+        uint32_t *count;
+        bool *parkAllowed;
+    } probe{&countDuringCompletion, &parkAllowedDuringCompletion};
+
+    uint64_t sequence = nextTestSequence + 1;
+    ASSERT_EQ(submit({[](void *ctx, uint32_t, int) {
+                          auto *p = static_cast<Probe *>(ctx);
+                          *p->count = gQueue.count;
+                          *p->parkAllowed = switch_nvdec_jobs_park(false);
+                      },
+                      &probe}),
+              0);
+    interrupt(0);
+    semantic(sequence);
+    EXPECT_EQ(countDuringCompletion, 1u) << "completion.done must run before gQueue.count decrements to 0";
+    EXPECT_FALSE(parkAllowedDuringCompletion) << "park must not observe an empty queue before completion.done";
+    EXPECT_EQ(gQueue.count, 0u);
+    EXPECT_TRUE(switch_nvdec_jobs_park(false));
 }
 
 TEST_F(SwitchNVDECSubmitTest, AFailedProducersJobCompletesWithItsError)
@@ -1649,7 +1191,7 @@ TEST_F(SwitchNVDECSubmitTest, RunPoolsSubmissionBatchesCleanLinesAndDoesZeroDcac
         const uint64_t seq = gQueue.submitted;
         interrupt(fences.size() - 1);
         semantic(seq);
-        EXPECT_EQ(switch_test_queue_locks - locksBefore, 2u);
+        EXPECT_EQ(switch_test_queue_locks - locksBefore, 1u);
     }
     EXPECT_EQ(gQueue.count, 0u);
     EXPECT_EQ(gSetupInUse, 0u);

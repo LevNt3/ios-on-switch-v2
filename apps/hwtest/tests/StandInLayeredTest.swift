@@ -43,32 +43,22 @@ struct StandInLayeredTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for c in Self.cases {
-            let key = c.format.key
-            do {
-                let slices = try await Self.layered(gpu, c)
-                let judged = (0 ..< 3).map { Self.judged(c, slice: $0, slices[$0]) }
-                metrics.set(key + "_off", judged.map { String($0.off) }.joined(separator: "/"))
-                metrics.set(key + "_max", judged.map(\.worst).max() ?? 0)
-                checks.append(
-                    ("\(key): slice 0 kept, slices 1 and 2 loaded and drawn", judged.allSatisfy { $0.off == 0 })
-                )
-            } catch {
-                checks.append(("\(key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for c in Self.cases {
+                let key = c.format.key
+                do {
+                    let slices = try await Self.layered(gpu, c)
+                    let judged = (0 ..< 3).map { Self.judged(c, slice: $0, slices[$0]) }
+                    metrics.set(key + "_off", judged.map { String($0.off) }.joined(separator: "/"))
+                    metrics.set(key + "_max", judged.map(\.worst).max() ?? 0)
+                    checks.append(
+                        ("\(key): slice 0 kept, slices 1 and 2 loaded and drawn", judged.allSatisfy { $0.off == 0 })
+                    )
+                } catch {
+                    checks.append(("\(key): \(GPU.describe(error))", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func pattern(_ f: WordMipFormat, slice: Int) -> [UInt64] {
@@ -107,13 +97,12 @@ struct StandInLayeredTest: HWTest {
             $0.inputPrimitiveTopology = .triangle
         }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = array
-            pass.colorAttachments[0].slice = 1
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            pass.renderTargetArrayLength = 2
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                array,
+                load: .load,
+                slice: 1,
+                arrayLength: 2
+            ))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.pixelQuad(
                 quad.lowerBound, quad.lowerBound, quad.upperBound, quad.upperBound, width: side, height: side

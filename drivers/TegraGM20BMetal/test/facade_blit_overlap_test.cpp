@@ -280,6 +280,16 @@ TEST_F(FacadeBlitOverlap, ExactIdentityCopiesAreElided)
                                                             slices:NSMakeRange(1, 1)];
     ASSERT_NE(formatView, nil);
     ASSERT_NE(partView, nil);
+    EXPECT_EQ(tiled.parentRelativeLevel, 0u);
+    EXPECT_EQ(tiled.parentRelativeSlice, 0u);
+    EXPECT_EQ(formatView.parentRelativeLevel, 0u);
+    EXPECT_EQ(formatView.parentRelativeSlice, 0u);
+    EXPECT_EQ(partView.parentRelativeLevel, 1u);
+    EXPECT_EQ(partView.parentRelativeSlice, 1u);
+    id<MTLTexture> formatOfPart = [partView newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+    ASSERT_NE(formatOfPart, nil);
+    EXPECT_EQ(formatOfPart.parentRelativeLevel, 0u);
+    EXPECT_EQ(formatOfPart.parentRelativeSlice, 0u);
     auto mipData = fillPattern(16, 16, 4, 2);
     uploadRect(tiled, 1, 1, 16, 16, 4, mipData);
     run = runCopy(tiled, 1, 1, MTLOriginMake(1, 2, 0), MTLSizeMake(10, 10, 1), formatView, 1, 1, MTLOriginMake(1, 2, 0),

@@ -176,7 +176,11 @@ TEST(GM20BPackedPlane, TheYcbcrPlannerRoutesThem)
     EXPECT_EQ(gm20b::ycbcrTargetRefusal(589), nullptr);
     EXPECT_EQ(gm20b::ycbcrStandInFormat(588), 55u);   // R32Float: R10Unorm_PACKED's fragments return one component
     EXPECT_EQ(gm20b::ycbcrStandInFormat(589), 105u);  // RG32Float
-    EXPECT_EQ(gm20b::ycbcrStandInFormat(546), gm20b::kYcbcrTargetStandIn);
+    for (uint32_t fmt10 : {504u, 505u, 506u, 507u, 508u, 509u, 510u, 524u, 525u, 526u,
+                           527u, 528u, 529u, 530u, 543u, 544u, 545u, 546u, 547u, 548u})
+        EXPECT_EQ(gm20b::ycbcrStandInFormat(fmt10), gm20b::kYcbcr10TargetStandIn) << fmt10;
+    for (uint32_t fmt8 : {500u, 501u, 502u, 503u, 520u, 521u, 522u, 523u, 540u, 541u, 562u})
+        EXPECT_EQ(gm20b::ycbcrStandInFormat(fmt8), gm20b::kYcbcrTargetStandIn) << fmt8;
 }
 
 TEST(GM20BPackedPlane, TexelsReadThreeCodesAWordInRowOrder)

@@ -49,5 +49,8 @@ extern  void            vm_phantom_cache_init(void);
 extern  void            vm_phantom_cache_add_ghost(vm_page_t);
 extern  vm_ghost_t      vm_phantom_cache_lookup_ghost(vm_page_t, uint32_t);
 extern  void            vm_phantom_cache_update(vm_page_t);
+#if DEVELOPMENT || DEBUG
+extern bool            switch_vm_phantom_evicted(vm_object_t, vm_object_offset_t);
+#endif
 extern  boolean_t       vm_phantom_cache_check_pressure(void);
 extern  void            vm_phantom_cache_restart_sample(void);

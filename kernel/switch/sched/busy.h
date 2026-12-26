@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * A UI main thread's busy stretches (busy.c, debug kernels). A stretch runs from the wake that ends a wait in its run loop
- * (a mach_msg receive on a port set) to its next such wait. The thread's own departures from a core and dispatches onto
- * one split it into on a core, blocked (by wait kind) and waiting for a core, and keep its longest waits. A nested run
- * loop's wait ends a stretch too. Plain data and text, so kernel/tests runs it on the host; the including file declares
- * snprintf. Times are mach ticks.
+ * (a mach_msg receive on a port set) to its next such wait; the first runs from the process's exec to its first such
+ * wait, so a daemon's whole start is one stretch. The thread's own departures from a core and dispatches onto one split
+ * it into on a core, blocked (by wait kind) and waiting for a core, and keep its longest waits. A nested run loop's wait
+ * ends a stretch too. Plain data and text, so kernel/tests runs it on the host; the including file declares snprintf.
+ * Times are mach ticks.
  */
 #ifndef SWITCH_SCHED_BUSY_H
 #define SWITCH_SCHED_BUSY_H
@@ -37,7 +38,8 @@ struct switch_busy_pc {
 };
 
 struct switch_busy_episode {
-    uint64_t woke, end; /* made runnable out of its run loop's wait; back in it */
+    uint64_t woke, end; /* made runnable out of its run loop's wait (or exec'd, `launch`); back in it */
+    bool launch;
     uint64_t cpu, blocked, runnable;
     uint32_t waits, preemptions;
     uint64_t hint_ticks[SWITCH_BUSY_HINTS];
@@ -107,6 +109,16 @@ static inline bool switch_busy_departed(struct switch_busy *b, uint64_t now, uin
     return ended;
 }
 
+/* The process's new main thread at `now`, before it first runs: its start is the stretch's first part. */
+static inline void switch_busy_exec(struct switch_busy *b, uint64_t now)
+{
+    __builtin_memset(b, 0, sizeof(*b));
+    b->open = true;
+    b->e.launch = true;
+    b->e.woke = now;
+    b->off = now;
+}
+
 /* The thread is put on a core at `now`, made runnable at `made` (0: not known). */
 static inline void switch_busy_dispatched(struct switch_busy *b, uint64_t now, uint64_t made)
 {
@@ -114,6 +126,9 @@ static inline void switch_busy_dispatched(struct switch_busy *b, uint64_t now, u
 
     b->on = true;
     if (!b->seen) {
+        if (b->open) {
+            b->e.runnable += now - ready;
+        }
         return;
     }
     if (b->off_idle) {

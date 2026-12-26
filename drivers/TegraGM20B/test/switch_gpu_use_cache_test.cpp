@@ -106,7 +106,6 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 		return true;
 	}
 	cache.invalidate();
-	bool usesHostWritten = false;
 	for (const auto &use : input) {
 		const bool addressed = (use.access & TegraGM20BSurfaceGpuAddress) != 0;
 		const uint64_t bytes = (use.access & TegraGM20BSurfaceRange) ? use.reserved : 0;
@@ -121,8 +120,7 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 		if (bytes &&
 		    (!binding || !switch_gpu_binding_offset(*binding, use.handle, bytes, offset)))
 			return false;
-		usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
-		out.hostWritten |= usesHostWritten;
+		out.hostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;
 		const uint32_t access =
 			use.access & (TegraGM20BSurfaceRead | TegraGM20BSurfaceWrite);
 		out.uses[out.useTotal++] = {bo->backing, access | claim, 0};
@@ -149,7 +147,7 @@ bool resolveJob(CountingTables &tables, SwitchGpuUseCache<HostMemory> &cache, ui
 	cache.save(chanUid, snapBind, snapBo, claim, setId, out.uses.data(), out.useTotal,
 		   out.writes.data(), out.writeCount, out.surfaces.data(), out.surfaceCount,
 		   out.written.data(), out.writtenCount, out.rangedUses, out.unlockedWrites,
-		   usesHostWritten);
+		   out.hostWritten);
 	return true;
 }
 }  // namespace
@@ -227,6 +225,16 @@ TEST(SwitchGpuUseCache, SecondJobWithSameUsesDoesZeroLookupsAndSurvivesInPlaceMu
 	EXPECT_EQ(second.surfaces[0].descriptor, nullptr);
 	EXPECT_EQ(second.written[1], bos[5].coh);
 
+	const std::vector<TegraGM20BAbiSurfaceUse> plainInput = {
+		{10, TegraGM20BSurfaceRead, 0},
+	};
+	JobRun plainFirst(16);
+	ASSERT_TRUE(resolveJob(tables, cache, 99, 0, 1, false, plainInput, plainFirst));
+	EXPECT_FALSE(plainFirst.hostWritten);
+	JobRun plainSecond(16);
+	ASSERT_TRUE(resolveJob(tables, cache, 99, 0, 1, true, {}, plainSecond));
+	EXPECT_FALSE(plainSecond.hostWritten);
+
 	cache.release();
 }
 
@@ -266,19 +274,24 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 {
 	const CodeText job = Block(SourceText("../TegraGM20BUserClientJobSubmit.cpp"),
 				   "IOReturn AGXDeviceUserClient::runJobUses(");
-	EXPECT_TRUE(job.before("snapBindGen = __atomic_load_n(&bindGen_, __ATOMIC_ACQUIRE);",
-			       "bindTable_.find(use.handle, bytes ? bytes : 1)"));
+	EXPECT_TRUE(job.before("snapBindGen = bindSnap ? bindSnap->gen : 1u;",
+			       "BindingTable::findIn(bindSnap, use.handle, bytes ? bytes : 1)"));
 	EXPECT_TRUE(job.before("snapBoGen = __atomic_load_n(&boGen_, __ATOMIC_ACQUIRE);",
 			       "findBo(use.handle)"));
 	EXPECT_TRUE(job.has("SwitchGpuRefusal::StaleUses, kIOReturnNotReady"));
 	EXPECT_TRUE(job.has("scanoutWrites |= switch_gpu_backing_scanned(job.writes[i].backing) "
 			    "!= 0;"));
-	EXPECT_TRUE(job.has("if (!sameUses && !nativeReads) { job.useCache.save("));
-
 	EXPECT_TRUE(
-		Block(SourceText("../SwitchGpuClientRetirement.h"),
-		      "void AGXDeviceUserClient::publishBindings(")
-			.before("bindTable_.publish(made, binds_, nbinds_);", "bumpBindGen();"));
+		job.has("usesHostWritten |= (use.access & TegraGM20BSurfaceHostWritten) != 0;"));
+	EXPECT_TRUE(job.has("hostWritten |= usesHostWritten;"));
+	EXPECT_TRUE(job.has("if (!sameUses && !nativeReads) { job.useCache.save("));
+	EXPECT_TRUE(job.has("unlockedWrites, usesHostWritten);"));
+
+	EXPECT_TRUE(Block(SourceText("../SwitchGpuClientRetirement.h"),
+			  "void AGXDeviceUserClient::publishBindings(")
+			    .before("bindTable_.publish(made, binds_, nbinds_, nextGen, "
+				    "bindIssued_);",
+				    "bumpBindGen();"));
 	EXPECT_TRUE(Block(SourceText("../SwitchGpuClientRetirement.h"),
 			  "IOReturn AGXDeviceUserClient::freeBo(Bo **p)")
 			    .before("boIndex_.erase(bo->handle);", "bumpBoGen();"));
@@ -286,12 +299,15 @@ TEST(SwitchGpuUseCacheSource, SubmitJobChecksGenerationsAndRecomputesScanoutWrit
 			  "IOReturn AGXDeviceUserClient::publishBo(")
 			    .before("boIndex_.insert(bo->handle, bo);", "bumpBoGen();"));
 	EXPECT_TRUE(Block(SourceText("../TegraGM20BUserClientJob.cpp"),
-			  "IOReturn AGXDeviceUserClient::attachSet(")
+			  "IOReturn AGXDeviceUserClient::resourceSetCreate(")
 			    .has("bumpBoGen();"));
 	EXPECT_TRUE(Block(SourceText("../TegraGM20BUserClientPark.cpp"),
 			  "IOReturn AGXDeviceUserClient::boPark(")
-			    .before("bo->backing = nullptr;", "bumpBoGen();"));
+			    .before("__atomic_store_n(&bo->backing, nullptr, __ATOMIC_RELEASE);",
+				    "bumpBoGen();"));
 	EXPECT_TRUE(Block(SourceText("../TegraGM20BUserClientPark.cpp"),
 			  "IOReturn AGXDeviceUserClient::boUnpark(")
-			    .before("still->backing = still->parkedBacking;", "bumpBoGen();"));
+			    .before("__atomic_store_n(&still->backing, still->parkedBacking, "
+				    "__ATOMIC_RELEASE);",
+				    "bumpBoGen();"));
 }

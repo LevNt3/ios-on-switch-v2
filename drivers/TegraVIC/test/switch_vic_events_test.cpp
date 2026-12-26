@@ -12,7 +12,7 @@ switch_gpu_backing_semantics registered;
 std::vector<switch_gpu_event_waits *> retired;
 std::function<void(switch_gpu_event_waits *)> onRetired;
 
-void recordRetired(switch_gpu_event_waits *batch)
+void recordRetired(uint32_t, switch_gpu_event_waits *batch)
 {
     retired.push_back(batch);
     if (onRetired)
@@ -176,10 +176,10 @@ TEST_F(Events, VicSemanticAdapterKeepsIndependentJobOutcomes)
     tokens[key(second)] = {};
     auto *a = batch(nullptr, first), *b = batch(nullptr, second);
     SwitchVICSemantic *node = nullptr;
-    ASSERT_EQ(switch_vic_semantics_bind(a, &first, &node), 0);
+    ASSERT_EQ(switch_vic_semantics_bind(a, &first, 0, &node), 0);
     switch_vic_semantics_commit(node);
     commit(a);
-    ASSERT_EQ(switch_vic_semantics_bind(b, &second, &node), 0);
+    ASSERT_EQ(switch_vic_semantics_bind(b, &second, 1, &node), 0);
     switch_vic_semantics_commit(node);
     commit(b);
     switch_gpu_event_waits *captured = nullptr;
@@ -271,7 +271,7 @@ TEST_F(Events, AVicJobEndingInTheEventsRetirementReleasesItsRequestThere)
     auto *batch = switch_vic_events_batch(work);
     switch_gpu_event_waits_retain(batch);
     SwitchVICSemantic *node = nullptr;
-    ASSERT_EQ(switch_vic_semantics_bind(batch, &consumer, &node), 0);
+    ASSERT_EQ(switch_vic_semantics_bind(batch, &consumer, 0, &node), 0);
     ASSERT_EQ(switch_vic_events_bind(work, &consumer), 0);
     switch_vic_semantics_commit(node);
     commit(batch);

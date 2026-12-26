@@ -16,20 +16,52 @@ public enum Snapshots {
         raster(view) { view.layer.render(in: $0.cgContext) }
     }
 
+    private static let unorm8Table: [Float] = (0 ..< 256).map { Float($0) / 255 }
+
     static func raster(_ view: UIView, _ draw: (UIGraphicsImageRendererContext) -> Void) -> Raster {
         let format = UIGraphicsImageRendererFormat()
         format.scale = view.window?.screen.scale ?? UIScreen.main.scale
         format.preferredRange = .standard
         format.opaque = true
         let image = UIGraphicsImageRenderer(size: view.bounds.size, format: format).image(actions: draw).cgImage!
-        var bytes = [UInt8](repeating: 0, count: image.width * image.height * 4)
-        let context = CGContext(
-            data: &bytes, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
-            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-        )!
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        let opaque = Raster(unorm8: bytes, width: image.width, height: image.height, channels: 4)
-        return Raster(width: opaque.width, height: opaque.height, channels: 3) { x, y, c in opaque[x, y, c] }
+        let width = image.width
+        let height = image.height
+        let bytesPerRow = width * 4
+        let sampleCount = width * height * 3
+        let samples = [Float](unsafeUninitializedCapacity: sampleCount) { dst, initializedCount in
+            guard sampleCount > 0 else {
+                initializedCount = 0
+                return
+            }
+            var bytes = [UInt8](repeating: 0, count: height * bytesPerRow)
+            bytes.withUnsafeMutableBufferPointer { raw in
+                let context = CGContext(
+                    data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                )!
+                context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+                let stride = context.bytesPerRow
+                unorm8Table.withUnsafeBufferPointer { lut in
+                    let srcBase = raw.baseAddress!
+                    let dstBase = dst.baseAddress!
+                    let lutBase = lut.baseAddress!
+                    for y in 0 ..< height {
+                        var sp = srcBase.advanced(by: y * stride)
+                        var dp = dstBase.advanced(by: y * width * 3)
+                        for _ in 0 ..< width {
+                            dp[0] = lutBase[Int(sp[0])]
+                            dp[1] = lutBase[Int(sp[1])]
+                            dp[2] = lutBase[Int(sp[2])]
+                            sp = sp.advanced(by: 4)
+                            dp = dp.advanced(by: 3)
+                        }
+                    }
+                }
+            }
+            initializedCount = sampleCount
+        }
+        return Raster(width: width, height: height, channels: 3, samples: samples)
     }
 
     /// A frame whose edges fall on whole pixels, so both renderers place every layer alike.

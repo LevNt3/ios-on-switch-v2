@@ -178,6 +178,8 @@ void switch_gpu_pack_gpu_usable(void);
 extern "C" {
 void switch_gpu_pack_shutdown_request(void);
 void switch_gpu_pack_shutdown(void);
+void switch_gpu_pack_sleep_begin(void);
+void switch_gpu_pack_sleep_end(void);
 void switch_gpu_pack_volumes_mounted(void);
 }
 #endif

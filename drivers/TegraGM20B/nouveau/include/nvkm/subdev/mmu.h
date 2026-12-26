@@ -146,10 +146,20 @@ struct nvkm_mmu {
 		struct list_head list;
 	} ptc, ptp;
 
+	struct {
+		struct mutex mutex;
+		struct list_head pending;
+		struct list_head inflight;
+		void *work;
+		bool flushing;
+	} quarantine;
+
 	struct mutex mutex; /* serialises mmu invalidations */
 
 	struct nvkm_device_oclass user;
 };
+
+void nvkm_mmu_pt_quarantine_drain_pending(struct nvkm_mmu *);
 
 int nv04_mmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_mmu **);
 int nv41_mmu_new(struct nvkm_device *, enum nvkm_subdev_type, int inst, struct nvkm_mmu **);

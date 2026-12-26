@@ -75,6 +75,15 @@ nvkm_ltc_invalidate(struct nvkm_ltc *ltc)
 }
 
 void
+nvkm_ltc_invalidate_only(struct nvkm_ltc *ltc)
+{
+	mutex_lock(&ltc->mutex);
+	if (ltc->func->invalidate)
+		ltc->func->invalidate(ltc);
+	mutex_unlock(&ltc->mutex);
+}
+
+void
 nvkm_ltc_flush(struct nvkm_ltc *ltc)
 {
 	mutex_lock(&ltc->mutex);

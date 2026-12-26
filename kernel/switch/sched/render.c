@@ -9,8 +9,10 @@
  */
 
 #include <switch/sched.h>
+#include <switch/xnu.h>
 
 #include "../diag/stall.h"
+#include "own_cpu.h"
 #include "render.h"
 
 #include <arm/machine_routines.h>
@@ -79,33 +81,16 @@ static bool on_render_thread(void)
     return current_thread()->thread_id == os_atomic_load(&render_thread, relaxed);
 }
 
-static uint64_t own_cpu(void)
-{
-    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
-    const uint64_t cpu = recount_current_thread_time_mach();
-
-    ml_set_interrupts_enabled(enabled);
-    return cpu;
-}
-
 void switch_sched_render_submitted(void)
 {
     if (on_render_thread()) {
-        switch_render_submitted(&window, mach_absolute_time(), own_cpu());
+        switch_render_submitted(&window, mach_absolute_time(), switch_own_cpu_mach());
     }
-}
-
-static uint64_t us(uint64_t ticks)
-{
-    uint64_t ns;
-
-    absolutetime_to_nanoseconds(ticks, &ns);
-    return ns / NSEC_PER_USEC;
 }
 
 static long long us_after(uint64_t from, uint64_t to)
 {
-    return to >= from ? (long long)us(to - from) : -(long long)us(from - to);
+    return to >= from ? (long long)switch_abs_to_us(to - from) : -(long long)switch_abs_to_us(from - to);
 }
 
 static void user_address(char *out, size_t size, uint64_t pc)
@@ -189,10 +174,10 @@ void switch_sched_render_swapped(void)
         !late || !line_allowed(now, &skipped)) {
         return;
     }
-    cpu = own_cpu() - w->cpu0;
+    cpu = switch_own_cpu_mach() - w->cpu0;
     if (w->first != 0) {
         snprintf(first, sizeof(first), "%lld us (cpu %llu, blocked %llu us in %u)", us_after(w->vsync, w->first),
-                 us(w->first_cpu), us(w->first_blocked), w->first_blocks);
+                 switch_abs_to_us(w->first_cpu), switch_abs_to_us(w->first_blocked), w->first_blocks);
     } else {
         strlcpy(first, "none", sizeof(first));
     }
@@ -207,8 +192,9 @@ void switch_sched_render_swapped(void)
              "vsync %llu: woke %lld us after it; first submit %s; swap %lld us (cpu %llu, blocked %llu us in %u, "
              "waiting for a core %llu us); longest block %llu us, user pc %s lr %s, kernel continuation 0x%llx; "
              "dropped %u",
-             w->vsync, us_after(w->vsync, w->woke), first, us_after(w->vsync, now), us(cpu), us(w->blocked), w->blocks,
-             us(w->runnable), us(w->longest), pc, lr, w->longest ? longest_kernel : 0, skipped);
+             w->vsync, us_after(w->vsync, w->woke), first, us_after(w->vsync, now), switch_abs_to_us(cpu),
+             switch_abs_to_us(w->blocked), w->blocks, switch_abs_to_us(w->runnable), switch_abs_to_us(w->longest), pc,
+             lr, w->longest ? longest_kernel : 0, skipped);
     os_log(OS_LOG_DEFAULT, "SwitchFrameRender: %s", line);
 }
 

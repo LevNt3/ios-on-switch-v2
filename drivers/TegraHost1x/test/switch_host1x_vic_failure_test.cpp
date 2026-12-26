@@ -27,146 +27,12 @@ uint32_t &syncpt(uint32_t id)
 }
 }  // namespace
 
+#define SWITCH_ENGINE_GPU_NOOP_FULL 1
+#define SWITCH_ENGINE_GPU_NOOP_LOCAL_PHYSICAL(token) \
+    ((token)->engine == SWITCH_GPU_ENGINE_VIC ? Results::physicalStatus(token) : 1)
+#include "kits/SwitchEngineIO/test/switch_engine_gpu_noop_stubs.h"
+
 extern "C" {
-int switch_gpu_backing_register_engine(uint32_t, const switch_gpu_backing_engine *)
-{
-    return 0;
-}
-
-int switch_gpu_backing_register_filter_status(uint32_t, switch_gpu_backing_filter_status)
-{
-    return 0;
-}
-
-int switch_gpu_backing_register_failure(uint32_t, switch_gpu_backing_failure)
-{
-    return 0;
-}
-
-int switch_gpu_backing_tokens_failure(const switch_gpu_backing_token *, uint32_t)
-{
-    return 0;
-}
-
-int switch_gpu_bridge_why(const switch_gpu_bridge *)
-{
-    return 0;
-}
-
-void switch_gpu_backing_completed()
-{}
-
-int switch_gpu_backing_token_status(const switch_gpu_backing_token *)
-{
-    return 1;
-}
-
-int switch_gpu_backing_token_external_status(const switch_gpu_backing_token *)
-{
-    return 0;
-}
-
-int switch_gpu_backing_token_physical_status(const switch_gpu_backing_token *token, int)
-{
-    return token->engine == SWITCH_GPU_ENGINE_VIC ? Results::physicalStatus(token) : 1;
-}
-
-int switch_gpu_backing_token_retain(const switch_gpu_backing_token *)
-{
-    return 0;
-}
-
-void switch_gpu_backing_token_release(const switch_gpu_backing_token *)
-{}
-
-int switch_gpu_backing_begin_checked(switch_gpu_backing_use *uses, uint32_t count, const switch_gpu_backing_guard *,
-                                     uint32_t, const switch_gpu_backing_token *completion,
-                                     switch_gpu_backing_transaction *transaction)
-{
-    *transaction = {};
-    transaction->uses = uses;
-    transaction->count = count;
-    transaction->locked = 1;
-    transaction->completion = *completion;
-    return 0;
-}
-
-int switch_gpu_backing_begin_conversion_checked(switch_gpu_backing_use *uses, uint32_t count,
-                                                switch_gpu_cpu_lease *const *, uint32_t,
-                                                const switch_gpu_backing_guard *guards, uint32_t guardCount,
-                                                const switch_gpu_backing_token *completion,
-                                                switch_gpu_backing_transaction *transaction)
-{
-    return switch_gpu_backing_begin_checked(uses, count, guards, guardCount, completion, transaction);
-}
-
-int switch_gpu_backing_dependencies(const switch_gpu_backing_transaction *, switch_gpu_backing_token *, uint32_t,
-                                    uint32_t *needed)
-{
-    *needed = 0;
-    return 0;
-}
-
-int switch_gpu_backing_promise_dependencies(switch_gpu_backing_transaction *transaction, switch_gpu_backing_token *,
-                                            uint32_t, uint32_t *, uint32_t, uint32_t)
-{
-    transaction->promised = 1;
-    return 0;
-}
-
-void switch_gpu_backing_abort(switch_gpu_backing_transaction *transaction)
-{
-    transaction->locked = 0;
-}
-
-void switch_gpu_backing_commit(switch_gpu_backing_transaction *transaction)
-{
-    transaction->locked = 0;
-}
-
-int switch_gpu_bridge_submit(const switch_gpu_backing_token *, uint32_t, switch_gpu_bridge **)
-{
-    throw std::runtime_error("the job has no GPU producer to bridge");
-}
-
-void switch_gpu_bridge_syncpoint(const switch_gpu_bridge *, uint32_t *, uint32_t *)
-{}
-
-int switch_gpu_bridge_covers(const switch_gpu_bridge *, const switch_gpu_backing_token *)
-{
-    return 0;
-}
-
-int switch_gpu_bridge_failed(const switch_gpu_bridge *)
-{
-    return 0;
-}
-
-int switch_gpu_bridge_source_failure(const switch_gpu_bridge *)
-{
-    return 0;
-}
-
-int switch_gpu_bridge_status(const switch_gpu_bridge *)
-{
-    return 1;
-}
-
-int switch_gpu_bridge_notify(const switch_gpu_bridge *, void (*)(void *, int), void *)
-{
-    return 0;
-}
-
-void switch_gpu_bridge_release(switch_gpu_bridge **bridge)
-{
-    *bridge = nullptr;
-}
-
-int switch_gpu_bridge_wait_room()
-{
-    return 0;
-}
-
 void tegra_vic_describe(char *, size_t)
 {}
 
@@ -185,55 +51,20 @@ void switch_vic_power_lost()
 {
     gEngineSteps.emplace_back("lost");
 }
-
-void switch_gpu_event_waits_retain(switch_gpu_event_waits *)
-{}
-
-void switch_gpu_event_waits_release(switch_gpu_event_waits **)
-{}
-
-void switch_gpu_event_waits_abort(switch_gpu_event_waits **)
-{}
-
-void switch_gpu_event_waits_commit(switch_gpu_event_waits **)
-{}
-
-int switch_gpu_event_waits_cached_status(const switch_gpu_event_waits *)
-{
-    return 1;
-}
-
-int switch_gpu_event_waits_settled_status(const switch_gpu_event_waits *)
-{
-    return 1;
-}
-
-int switch_gpu_event_waits_covers_token(switch_gpu_event_waits *, const switch_gpu_backing_token *)
-{
-    return 1;
-}
-
-int switch_gpu_event_waits_prepare_tokens(const switch_gpu_backing_token *, uint32_t, switch_gpu_event_waits **)
-{
-    return 0;
-}
-
-int switch_gpu_event_waits_prepare(switch_gpu_event_use *const *, uint32_t, switch_gpu_event_waits **out)
-{
-    *out = nullptr;
-    return 0;
-}
-
-int switch_gpu_event_waits_merge_uncommitted(switch_gpu_event_waits *, switch_gpu_event_waits *)
-{
-    return 0;
-}
 }
 
 IOLock *switch_vic_power_lock()
 {
     return gPowerLock;
 }
+
+bool switch_vic_power_hold()
+{
+    return true;
+}
+
+void switch_vic_power_release()
+{}
 
 bool switch_vic_engine_powered()
 {
@@ -271,7 +102,7 @@ const char *switch_vic_engine_wedge()
     return "falcon did not answer";
 }
 
-bool switch_vic_semantics_start(uint32_t, void (*)(switch_gpu_event_waits *))
+bool switch_vic_semantics_start(uint32_t, void (*)(uint32_t, switch_gpu_event_waits *))
 {
     return true;
 }
@@ -281,7 +112,8 @@ bool switch_vic_semantics_pending()
     return false;
 }
 
-int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, SwitchVICSemantic **out)
+int switch_vic_semantics_bind(switch_gpu_event_waits *, const switch_gpu_backing_token *, uint32_t,
+                              SwitchVICSemantic **out)
 {
     *out = nullptr;
     return 0;
@@ -330,17 +162,33 @@ struct Host1xVicFailure : testing::Test {
         syncpt(gVicSyncpt) = kBase;
         gQueue = {};
         gQueue.submitted = gQueue.completed = gCompleted = kBase;
-        gFailed = gSuspended = gCancelling = gRecovered = gRecoveredReady = false;
+        gFailed = gSuspended = gSuspending = gCancelling = gRecovered = gRecoveredReady = false;
         gPowerLock = IOLockAlloc();
         ASSERT_TRUE(switch_vic_cancel_start(gVicSyncpt));
         for (auto &stage : Stages::stages)
             stage = {};
-        gLock = IOLockAlloc();
-        gSyncpt = gVicSyncpt;
+        ASSERT_TRUE(switch_vic_jobs_start({0x90000000, sizeof(configurations), configurations}, gVicSyncpt, kBase));
         ASSERT_TRUE(Results::start(gSyncpt));
-        gConfigs = {0x90000000, sizeof(configurations), configurations};
         jobs[0].count = 1;
         jobs[0].method[0] = TEGRA_VIC_M_SET_CONFIG_STRUCT_OFFSET;
+    }
+
+    void TearDown() override
+    {
+        switch_vic_cancel_stop();
+        switch_vic_jobs_stop();
+        if (gPowerLock) {
+            IOLockFree(gPowerLock);
+            gPowerLock = nullptr;
+        }
+    }
+
+    static void pumpDoneWorker()
+    {
+        ASSERT_NE(gDoneWorker, nullptr);
+        ASSERT_GT(gDoneWorker->entered, 0u);
+        gDoneWorker->entered = 0;
+        gDoneWorker->fire(gDoneWorker->param, nullptr);
     }
 
     int submit(void (*completion)(void *, int), void *context)
@@ -400,6 +248,8 @@ TEST_F(Host1xVicFailure, AnIllegalOpcodeOnVicsChannelFailsItsJobThroughVicsCance
     EXPECT_TRUE(anyLine("syncpoint " + std::to_string(gVicSyncpt) + ": 1 failed"));
     EXPECT_EQ(switch_test_sync(kHintMaskExt) & (1u << kVicChannel), 0u) << "masked while the channel is stopped";
     switch_host1x_intr_handle();
+    EXPECT_EQ(stopped, 1) << "completion offloaded off Host1x work loop onto VIC's done worker";
+    pumpDoneWorker();
     EXPECT_EQ(stopped, Stages::kCancelled) << "failed at once, as its bound would have failed it";
     ASSERT_EQ(gCancel->entered, 1u) << "VIC's own cancellation, as for a stalled job";
     EXPECT_EQ(switch_test_bounds, nullptr) << "no bound ran out";
@@ -416,6 +266,8 @@ TEST_F(Host1xVicFailure, AnIllegalOpcodeOnVicsChannelFailsItsJobThroughVicsCance
 
     ASSERT_EQ(submit(heard, &next), 0);
     reached(static_cast<uint32_t>(gQueue.submitted));
+    EXPECT_EQ(next, 1);
+    pumpDoneWorker();
     EXPECT_EQ(next, 0) << "the next job on the restarted channel runs: its syncpoint is no longer marked stopped";
     EXPECT_EQ(gQueue.count, 0u);
 }

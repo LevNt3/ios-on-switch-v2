@@ -10,8 +10,8 @@ static uint32_t switch_test_transient_clock_sample(void)
     switch_clock_failure = -35;
     SWITCH_REQUIRE(switch_request(SWITCH_A3_GET_CLOCK, 10, 1, 0, 0) == -35);
     SWITCH_REQUIRE(switch_reply.state == SWITCH_A3_RUNNING && switch_reply.clock_epoch == 1 &&
-                   switch_reply.applied_generation == 10 && !switch_reply.fault_status &&
-                   switch_ack && switch_rx && switch_tx && switch_rx_generation == 10 && switch_tx_generation == 10);
+                   switch_reply.applied_generation == 10 && !switch_reply.fault_status && switch_ack && switch_rx &&
+                   switch_tx && switch_rx_generation == 10 && switch_tx_generation == 10);
     SWITCH_A3_DIAG(
         SWITCH_REQUIRE(!switch_a3_diagnostic.first_fault.sequence && !switch_a3_diagnostic.latest_fault.sequence));
     switch_clock_failure = 0;
@@ -50,13 +50,12 @@ static uint32_t switch_test_retired_excursion_identity(unsigned backward)
     switch_excursion_callback(switch_excursion_context, SWITCH_A3_EXCURSION_COMPLETED, &result);
     SWITCH_REQUIRE(!switch_request(SWITCH_A3_GET_STATE, 0, 0, 0, 0));
     SWITCH_REQUIRE(switch_reply.clock_epoch == 2 && switch_reply.state == SWITCH_A3_FAULTED);
-    SWITCH_A3_DIAG(
-        SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_CLOCK_RESET &&
-                       switch_a3_diagnostic.latest_fault.reason ==
-                           (backward ? SWITCH_A3_FAULT_CLOCK_BACKWARD : SWITCH_A3_FAULT_CHANNEL_RETURN) &&
-                       switch_a3_diagnostic.latest_fault.session == 7 &&
-                       switch_a3_diagnostic.latest_fault.epoch == 1 &&
-                       switch_a3_diagnostic.latest_fault.config == 10));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_CLOCK_RESET &&
+                                  switch_a3_diagnostic.latest_fault.reason ==
+                                      (backward ? SWITCH_A3_FAULT_CLOCK_BACKWARD : SWITCH_A3_FAULT_CHANNEL_RETURN) &&
+                                  switch_a3_diagnostic.latest_fault.session == 7 &&
+                                  switch_a3_diagnostic.latest_fault.epoch == 1 &&
+                                  switch_a3_diagnostic.latest_fault.config == 10));
     return 0;
 }
 
@@ -79,15 +78,12 @@ static uint32_t switch_test_new_epoch_arm_identity(void)
     SWITCH_REQUIRE(switch_request(SWITCH_A3_START, 12, 2, 0, 0) == -1);
     SWITCH_REQUIRE(switch_reply.clock_epoch == 2 && switch_reply.state == SWITCH_A3_FAULTED &&
                    !switch_reply.applied_generation && !switch_rx && !switch_tx);
-    SWITCH_A3_DIAG(
-        SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_CLOCK_RESET &&
-                       switch_a3_diagnostic.latest_fault.reason == SWITCH_A3_FAULT_CLOCK_UNSTABLE &&
-                       switch_a3_diagnostic.latest_fault.session == 7 &&
-                       switch_a3_diagnostic.latest_fault.epoch == 2 &&
-                       switch_a3_diagnostic.latest_fault.config == 12 &&
-                       !switch_a3_diagnostic.latest_fault.observed_tsf &&
-                       !switch_a3_diagnostic.latest_fault.deadline_tsf &&
-                       !switch_a3_diagnostic.latest_fault.actual_tsf));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(
+        switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_CLOCK_RESET &&
+        switch_a3_diagnostic.latest_fault.reason == SWITCH_A3_FAULT_CLOCK_UNSTABLE &&
+        switch_a3_diagnostic.latest_fault.session == 7 && switch_a3_diagnostic.latest_fault.epoch == 2 &&
+        switch_a3_diagnostic.latest_fault.config == 12 && !switch_a3_diagnostic.latest_fault.observed_tsf &&
+        !switch_a3_diagnostic.latest_fault.deadline_tsf && !switch_a3_diagnostic.latest_fault.actual_tsf));
     return 0;
 }
 
@@ -112,10 +108,9 @@ static uint32_t switch_test_live_ack_loss(unsigned resume)
     SWITCH_REQUIRE(switch_reply.clock_epoch == 1 && switch_reply.state == SWITCH_A3_FAULTED &&
                    !switch_reply.applied_generation && !switch_reply.tx_credits && !switch_ack && !switch_rx &&
                    !switch_tx && switch_tx_configures == configured);
-    SWITCH_A3_DIAG(
-        SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_ACK &&
-                       switch_a3_diagnostic.first_fault.session == 7 &&
-                       switch_a3_diagnostic.first_fault.epoch == 1 &&
-                       switch_a3_diagnostic.first_fault.config == generation));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.first_fault.reason == SWITCH_A3_FAULT_ACK &&
+                                  switch_a3_diagnostic.first_fault.session == 7 &&
+                                  switch_a3_diagnostic.first_fault.epoch == 1 &&
+                                  switch_a3_diagnostic.first_fault.config == generation));
     return 0;
 }

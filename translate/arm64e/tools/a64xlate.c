@@ -9,6 +9,7 @@
  * on cortex-a57, or be a word a64x left on purpose, or be data).
  */
 #include "../a64x/a64x.h"
+#include "../macho/macho_util.h"
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -19,18 +20,14 @@
 #include <unistd.h>
 #include <fts.h>
 
-static uint32_t u32(const uint8_t *p, uint64_t o)
+static inline uint32_t u32(const uint8_t *p, uint64_t o)
 {
-    uint32_t v;
-    memcpy(&v, p + o, 4);
-    return v;
+    return a64x_rd32(p + o);
 }
 
-static uint64_t u64(const uint8_t *p, uint64_t o)
+static inline uint64_t u64(const uint8_t *p, uint64_t o)
 {
-    uint64_t v;
-    memcpy(&v, p + o, 8);
-    return v;
+    return a64x_rd64(p + o);
 }
 
 struct range {

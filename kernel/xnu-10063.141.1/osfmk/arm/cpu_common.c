@@ -731,6 +731,14 @@ cpu_machine_init(void)
 
 	cpu_data_ptr = getCpuDatap();
 	started = ((cpu_data_ptr->cpu_flags & StartedState) == StartedState);
+#if __ARM_IC_NOALIAS_ICACHE__ && defined(BCM2837)
+	{
+		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
+		if ((ctr & CTR_EL0_L1Ip_MASK) != CTR_EL0_L1Ip_PIPT) {
+			panic("BCM2837 __ARM_IC_NOALIAS_ICACHE__ requires PIPT L1I (CTR_EL0=0x%llx)", ctr);
+		}
+	}
+#endif
 	if (cpu_data_ptr->cpu_cache_dispatch != NULL) {
 		platform_cache_init();
 	}

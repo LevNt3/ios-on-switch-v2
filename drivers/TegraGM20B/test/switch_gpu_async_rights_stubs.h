@@ -15,6 +15,11 @@
 #include <mutex>
 #include <vector>
 
+#define GM20B_STUB_ALLOC 1
+#define GM20B_STUB_OSOBJECT 1
+#define GM20B_STUB_IOLOCK 1
+#include "gm20b_test_stubs.h"
+
 using IOReturn = int;
 using IOOptionBits = uint32_t;
 using IOByteCount = uint64_t;
@@ -101,37 +106,11 @@ struct HostRights {
 
 inline HostRights gRights;
 
-class OSObject
-{
-public:
-	virtual ~OSObject() = default;
-
-	void retain()
-	{
-		references_++;
-	}
-
-	void release()
-	{
-		if (--references_ == 0)
-			delete this;
-	}
-
-private:
-	int references_ = 1;
-};
-
 class OSBoolean : public OSObject
 {
 };
 
 inline OSBoolean *const kOSBooleanTrue = new OSBoolean;
-#define OSSafeReleaseNULL(object)            \
-	do {                                 \
-		if (object)                  \
-			(object)->release(); \
-		(object) = nullptr;          \
-	} while (0)
 
 struct host_task {
 	bool entitled;
@@ -328,32 +307,11 @@ protected:
 	}
 };
 
-using IOLock = std::mutex;
 using lck_mtx_t = std::mutex;
 
 inline lck_mtx_t *IOLockGetMachLock(IOLock *lock)
 {
-	return lock;
-}
-
-inline IOLock *IOLockAlloc()
-{
-	return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-	delete lock;
-}
-
-inline void __attribute__((no_thread_safety_analysis)) IOLockLock(IOLock *lock)
-{
-	lock->lock();
-}
-
-inline void __attribute__((no_thread_safety_analysis)) IOLockUnlock(IOLock *lock)
-{
-	lock->unlock();
+	return &lock->mutex;
 }
 
 constexpr int THREAD_ABORTSAFE = 1, THREAD_AWAKENED = 0, THREAD_INTERRUPTED = 2;
@@ -547,9 +505,6 @@ inline void IOLog(const char *format, ...)
 	vfprintf(stderr, format, arguments);
 	va_end(arguments);
 }
-
-#define IONew(type, count) static_cast<type *>(calloc((count), sizeof(type)))
-#define IODelete(pointer, type, count) free(pointer)
 
 inline bool PE_parse_boot_argn(const char *, void *, int)
 {

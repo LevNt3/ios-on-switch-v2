@@ -103,11 +103,12 @@ struct PackedSpareBitsTest: HWTest {
         guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
               let pixelFormat = MTLPixelFormat(rawValue: format)
         else { return [] }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pixelFormat, width: CVPixelBufferGetWidthOfPlane(buffer, plane),
-            height: CVPixelBufferGetHeightOfPlane(buffer, plane), mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            pixelFormat,
+            CVPixelBufferGetWidthOfPlane(buffer, plane),
+            CVPixelBufferGetHeightOfPlane(buffer, plane),
+            usage: [.shaderRead]
         )
-        descriptor.usage = [.shaderRead]
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: plane) else {
             return []
         }

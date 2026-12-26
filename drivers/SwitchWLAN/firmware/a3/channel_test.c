@@ -2,7 +2,7 @@
 #include "channel.h"
 #include "diagnostic.h"
 #include "wire.h"
-#include <stddef.h>
+#include "test_support.h"
 
 static uint64_t switch_wlc[192], switch_cfg[40], switch_scan[8], switch_private[96];
 static struct switch_a3_channel_binding switch_binding;
@@ -10,26 +10,19 @@ static uint64_t switch_now;
 static int switch_clock_failed, switch_abort_async;
 static uint16_t switch_restricted, switch_invalid;
 static uint32_t switch_original_calls, switch_cleanup_calls, switch_abort_calls, switch_fault, switch_completion;
-static uint32_t switch_suspend_depth, switch_resume_calls;
+static uint32_t switch_suspend_depth, switch_resume_calls, switch_chanim_close_calls;
+static void *switch_chanim_last_r3;
 static const uint8_t switch_ap[6] = {2, 1, 2, 3, 4, 5};
 static uint8_t switch_header[24];
 static uint32_t switch_pm[32], switch_packet[16], switch_scb[8];
-volatile uint32_t switch_channel_test_results[26];
+volatile uint32_t switch_channel_test_results[27];
 volatile uint32_t switch_channel_test_done;
 extern void switch_channel_test_invoke(void *wlc, uint32_t chanspec);
+extern void switch_a3_chanim_close_guard(void *a, void *b, void *c, void *stats);
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
+#define switch_zero switch_test_zero
 
-static void switch_zero(void *memory, size_t count)
-{
-    uint8_t *bytes = memory;
-    for (size_t index = 0; index < count; ++index)
-        bytes[index] = 0;
-}
+SWITCH_A3_DEFINE_SINGLE_HEAP(128)
 
 static void switch_pointer(void *base, size_t offset, const void *value)
 {
@@ -108,6 +101,14 @@ void switch_channel_cleanup_record(void *wlc, uint32_t chanspec, void *restored_
     ++switch_cleanup_calls;
 }
 
+__attribute__((used)) void switch_a3_chanim_close_original(void *a, void *b, void *c, void *stats)
+{
+    if (a != switch_wlc || b != switch_cfg || c != switch_scan || !stats)
+        switch_fault = 7;
+    switch_chanim_last_r3 = stats;
+    ++switch_chanim_close_calls;
+}
+
 static int switch_invoke_suspended(uint32_t initial_depth)
 {
     switch_suspend_depth = initial_depth + 1;
@@ -119,9 +120,8 @@ static int switch_invoke_suspended(uint32_t initial_depth)
 
 static void switch_reset(void)
 {
-    SWITCH_A3_DIAG(
-        for (size_t index = 0; index < sizeof switch_a3_diagnostic; ++index)
-            ((uint8_t *)&switch_a3_diagnostic)[index] = 0);
+    SWITCH_A3_DIAG(for (size_t index = 0; index < sizeof switch_a3_diagnostic;
+                        ++index)((uint8_t *)&switch_a3_diagnostic)[index] = 0);
     switch_a3_channel_complete();
     switch_zero(switch_wlc, sizeof switch_wlc);
     switch_zero(switch_cfg, sizeof switch_cfg);
@@ -164,7 +164,8 @@ static void switch_reset(void)
     switch_clock_failed = switch_abort_async = 0;
     switch_restricted = switch_invalid = 0;
     switch_original_calls = switch_cleanup_calls = switch_abort_calls = switch_fault = switch_completion = 0;
-    switch_suspend_depth = switch_resume_calls = 0;
+    switch_suspend_depth = switch_resume_calls = switch_chanim_close_calls = 0;
+    switch_chanim_last_r3 = NULL;
 }
 
 static int switch_claim(void)
@@ -232,14 +233,11 @@ static uint32_t switch_test_gate(uint32_t variant, uint32_t initial_depth)
         SWITCH_REQUIRE(result == SWITCH_A3_CHANNEL_CLOCK_FAILED);
     if (variant == 12)
         SWITCH_REQUIRE(result == SWITCH_A3_CHANNEL_OWNERSHIP_LOST && !switch_abort_calls);
-    SWITCH_A3_DIAG(
-        if (variant == 0)
-            SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_GATE_DENY] == 1 &&
-                           !switch_a3_diagnostic.pm_acks);
-        if (variant == 1)
-            SWITCH_REQUIRE(switch_a3_diagnostic.pm_acks == 1 &&
-                           switch_a3_diagnostic.counters[SWITCH_A3_DIAG_GATE_ALLOW] == 1 &&
-                           !switch_a3_diagnostic.counters[SWITCH_A3_DIAG_GATE_DENY]));
+    SWITCH_A3_DIAG(if (variant == 0) SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_GATE_DENY] == 1 &&
+                                                    !switch_a3_diagnostic.pm_acks);
+                   if (variant == 1) SWITCH_REQUIRE(switch_a3_diagnostic.pm_acks == 1 &&
+                                                    switch_a3_diagnostic.counters[SWITCH_A3_DIAG_GATE_ALLOW] == 1 &&
+                                                    !switch_a3_diagnostic.counters[SWITCH_A3_DIAG_GATE_DENY]));
     return 0;
 }
 
@@ -330,6 +328,48 @@ static uint32_t switch_test_regulatory_change(void)
     return 0;
 }
 
+static uint32_t switch_test_pm_already_effective(void)
+{
+    switch_reset();
+    SWITCH_REQUIRE(!switch_claim());
+    ((uint8_t *)switch_pm)[8] = 1;
+    ((uint8_t *)switch_pm)[11] = 1;
+    SWITCH_REQUIRE(switch_a3_channel_pm_prepare(switch_cfg) == 1);
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(!switch_a3_diagnostic.pm_requests && switch_a3_diagnostic.pm_acks == 1));
+    SWITCH_REQUIRE(switch_invoke_suspended(0) && switch_original_calls == 1 && !switch_cleanup_calls);
+    SWITCH_REQUIRE(switch_a3_channel_complete() == SWITCH_A3_CHANNEL_OK);
+
+    switch_reset();
+    SWITCH_REQUIRE(!switch_claim());
+    ((uint8_t *)switch_pm)[8] = 1;
+    ((uint8_t *)switch_pm)[11] = 1;
+    SWITCH_REQUIRE(switch_a3_channel_pm_prepare(switch_cfg) == 1);
+    switch_a3_channel_pm_set(switch_cfg, 0);
+    SWITCH_REQUIRE(!switch_a3_channel_may_leave(switch_wlc, switch_binding.target_chanspec));
+    SWITCH_REQUIRE(switch_a3_channel_complete() == SWITCH_A3_CHANNEL_NO_PM_ACK);
+
+    switch_reset();
+    SWITCH_REQUIRE(!switch_claim());
+    ((uint8_t *)switch_pm)[8] = 1;
+    ((uint8_t *)switch_pm)[11] = 1;
+    ((uint8_t *)switch_pm)[108] = 2;
+    SWITCH_REQUIRE(switch_a3_channel_pm_prepare(switch_cfg) == 1);
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.pm_requests == 1 && !switch_a3_diagnostic.pm_acks));
+    SWITCH_REQUIRE(!switch_a3_channel_may_leave(switch_wlc, switch_binding.target_chanspec));
+    SWITCH_REQUIRE(switch_a3_channel_complete() == SWITCH_A3_CHANNEL_NO_PM_ACK);
+    return 0;
+}
+
+static uint32_t switch_test_chanim_close_guard(void)
+{
+    switch_reset();
+    switch_a3_chanim_close_guard(switch_wlc, switch_cfg, switch_scan, NULL);
+    SWITCH_REQUIRE(!switch_fault && !switch_chanim_close_calls && !switch_chanim_last_r3);
+    switch_a3_chanim_close_guard(switch_wlc, switch_cfg, switch_scan, switch_pm);
+    SWITCH_REQUIRE(!switch_fault && switch_chanim_close_calls == 1 && switch_chanim_last_r3 == switch_pm);
+    return switch_test_pm_already_effective();
+}
+
 void switch_channel_test_run(void)
 {
     for (uint32_t index = 0; index < 15; ++index)
@@ -346,5 +386,6 @@ void switch_channel_test_run(void)
     switch_channel_test_results[23] = switch_test_regulatory_change();
     switch_channel_test_results[24] = switch_test_gate(0, 2);
     switch_channel_test_results[25] = switch_test_gate(1, 2);
+    switch_channel_test_results[26] = switch_test_chanim_close_guard();
     switch_channel_test_done = 0x53574133;
 }

@@ -17,6 +17,7 @@
 #define __ARM_VMSA__              8
 #define __ARM_VFP__               4
 #define __ARM_COHERENT_CACHE__    1
+#define __ARM_IC_NOALIAS_ICACHE__ 1
 #define __ARM_DEBUG__             7
 #define __ARM64_PMAP_SUBPAGE_L1__ 1
 #define HAS_16BIT_ASID            1

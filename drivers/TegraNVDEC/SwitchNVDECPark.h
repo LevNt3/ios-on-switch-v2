@@ -22,8 +22,10 @@ struct SwitchNVDECPark {
     static constexpr uint32_t kFirstCapacity = 16;
     SwitchNVDECParked *parked;
     uint32_t count, capacity;
+#if SWITCH_NVDEC_PROBES
     uint64_t recycled, taken, allocated;  // recycles that needed another buffer; of them, parked ones and new ones
     uint32_t most;                        // the most buffers parked at once
+#endif
 };
 
 // 0 when the next job may write the block (*idle: and no engine has work recorded on it), -16 while something holds it,

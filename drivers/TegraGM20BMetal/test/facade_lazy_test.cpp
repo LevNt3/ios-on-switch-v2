@@ -42,11 +42,6 @@ void show(const char *scenario)
         printf("%s: %s\n", scenario, line.c_str());
 }
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 struct Opened {
     id<MTLDevice> device;
     id<MTLLibrary> library;

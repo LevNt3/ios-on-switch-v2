@@ -315,9 +315,9 @@ TEST(Copy, AllCopyAndRelayoutPacketsUseOnlyFifoMethodsAndCeSubchannel)
 	job.incr_syncpt = 166;
 	tgm_layout layout = {};
 	ASSERT_TRUE(tgm_layout_tiled(64, 32, 4, &layout));
-	for (unsigned variant = 0; variant < 3; ++variant) {
-		job.src_tiled = variant == 1 ? &layout : nullptr;
-		job.dst_tiled = variant == 2 ? &layout : nullptr;
+	for (unsigned variant = 0; variant < 4; ++variant) {
+		job.src_tiled = (variant == 1 || variant == 3) ? &layout : nullptr;
+		job.dst_tiled = (variant == 2 || variant == 3) ? &layout : nullptr;
 		checkLeanChannel(words, tgm_copy_push(words, &job, waits, 2));
 	}
 	for (unsigned operation = TGM_RELAYOUT_TO_ROWS; operation <= TGM_RELAYOUT_UNTILE_IN_PLACE;
@@ -327,4 +327,252 @@ TEST(Copy, AllCopyAndRelayoutPacketsUseOnlyFifoMethodsAndCeSubchannel)
 			16384,    0x400000};
 		checkLeanChannel(words, tgm_relayout_push(words, &layout, &move, waits, 2));
 	}
+	tgm_fill_job fill = {0x100000, 256, 128, 16, nullptr, 0x12345678u, 0, 165, 99, 166};
+	uint32_t fillWords[TGM_FILL_DWORDS] = {};
+	checkLeanChannel(fillWords, tgm_fill_push(fillWords, &fill, waits, 2));
+	fill.dst_pitch = fill.row_bytes = 300 * 1024 + 3;
+	fill.rows = 1;
+	fill.byte_fill = 1;
+	fill.dst_va = 0x100001;
+	checkLeanChannel(fillWords, tgm_fill_push(fillWords, &fill, waits, 2));
+	fill.dst_va = 0x100000;
+	fill.dst_tiled = &layout;
+	fill.byte_fill = 0;
+	checkLeanChannel(fillWords, tgm_fill_push(fillWords, &fill, waits, 2));
+}
+
+TEST(Copy, BlockLinearToBlockLinearCopiesAcrossLayoutsAndBpp)
+{
+	struct Shape {
+		uint32_t w, h, bpp;
+	};
+
+	for (const Shape c : {Shape{72, 96, 4}, Shape{64, 48, 16}, Shape{45, 33, 8},
+			      Shape{100, 60, 2}, Shape{33, 43, 1}}) {
+		tgm_layout srcLayout = {}, dstLayout = {};
+		ASSERT_TRUE(tgm_layout_tiled(c.w, c.h, c.bpp, &srcLayout));
+		dstLayout = srcLayout;
+		dstLayout.y_log2 = srcLayout.y_log2 ? uint8_t(srcLayout.y_log2 - 1) : 1;
+		dstLayout.row_bytes = srcLayout.row_bytes + 64;
+		const uint32_t dstBlockRows = 8u << dstLayout.y_log2;
+		dstLayout.rows = (c.h + dstBlockRows - 1) / dstBlockRows * dstBlockRows;
+		dstLayout.align = std::max<uint64_t>(512ULL << dstLayout.y_log2, 4096);
+		dstLayout.bytes =
+			((uint64_t)dstLayout.row_bytes * dstLayout.rows + dstLayout.align - 1) /
+			dstLayout.align * dstLayout.align;
+
+		const uint32_t rowBytes = c.w * c.bpp;
+		const std::vector<uint8_t> rows = pattern(uint64_t(rowBytes) * c.h, c.w ^ c.bpp);
+		std::vector<uint8_t> srcTiled(srcLayout.bytes, 0);
+		tgm_layout_write(&srcLayout, srcTiled.data(), 0, 0, c.w, c.h, rows.data(),
+				 rowBytes);
+
+		tgm_copy_job job = rowsJob(0, 0, rowBytes, c.h);
+		job.src_tiled = &srcLayout;
+		job.dst_tiled = &dstLayout;
+		const std::vector<uint8_t> dstTiled = copy(job, srcTiled, 0, dstLayout.bytes, 0);
+		std::vector<uint8_t> gotRows(uint64_t(rowBytes) * c.h, 0);
+		tgm_layout_read(&dstLayout, dstTiled.data(), 0, 0, c.w, c.h, gotRows.data(),
+				rowBytes);
+		SCOPED_TRACE(testing::Message() << c.w << "x" << c.h << " bpp " << c.bpp);
+		EXPECT_EQ(gotRows, rows);
+	}
+}
+
+TEST(Copy, OffloadThresholdMatchesSixtyFourKiB)
+{
+	EXPECT_EQ(TEGRA_GM20B_CE_OFFLOAD_MIN_BYTES, 64u << 10);
+	EXPECT_FALSE(tgm_ce_should_offload(0));
+	EXPECT_FALSE(tgm_ce_should_offload((64u << 10) - 1));
+	EXPECT_TRUE(tgm_ce_should_offload(64u << 10));
+	EXPECT_TRUE(tgm_ce_should_offload(1u << 20));
+}
+
+TEST(Copy, FillBytesCoversUnalignedAndMultiLineRanges)
+{
+	struct Case {
+		uint64_t offset, bytes;
+		uint8_t value;
+		uint32_t expectedLaunches;
+	};
+
+	for (const Case c : {
+		     Case{1, 1, 0x5c, 1},
+		     Case{1, 2, 0x5c, 1},
+		     Case{3, 5, 0x7a, 2},
+		     Case{1, 10, 0x3e, 3},
+		     Case{0, TEGRA_GM20B_CE_OFFLOAD_MIN_BYTES, 0x00, 1},
+		     Case{0, TGM_FILL_MAX_LINE_BYTES, 0x91, 1},
+		     Case{0, 2u * TGM_FILL_MAX_LINE_BYTES, 0x42, 1},
+		     Case{1, 2u * TGM_FILL_MAX_LINE_BYTES + 129, 0xe7, 4},
+	     }) {
+		const uint64_t pad = 64;
+		std::vector<uint8_t> dst(c.offset + c.bytes + pad, kUntouched);
+		Memory memory;
+		memory.map(kDstVa, dst);
+		uint32_t w[TGM_FILL_BYTES_DWORDS] = {};
+		const uint32_t n = tgm_fill_bytes(w, kDstVa + c.offset, c.bytes, c.value);
+		ASSERT_GT(n, 0u);
+		ASSERT_LE(n, TGM_FILL_BYTES_DWORDS);
+		checkLeanChannel(w, n);
+		CopyEngine ce(memory);
+		ce.run(w, n);
+		ASSERT_FALSE(ce.fault);
+		EXPECT_EQ(ce.launches, c.expectedLaunches)
+			<< "offset=" << c.offset << " bytes=" << c.bytes;
+		for (uint64_t i = 0; i < dst.size(); ++i) {
+			const uint8_t want =
+				(i >= c.offset && i < c.offset + c.bytes) ? c.value : kUntouched;
+			ASSERT_EQ(dst[i], want) << "at " << i;
+		}
+	}
+	uint32_t w[TGM_FILL_BYTES_DWORDS] = {};
+	EXPECT_EQ(tgm_fill_bytes(w, kDstVa, 0, 0), 0u);
+	EXPECT_EQ(tgm_fill_bytes(w, kDstVa,
+				 uint64_t(TGM_FILL_MAX_LINE_BYTES) * TGM_FILL_MAX_LINES + 1, 0),
+		  0u);
+}
+
+TEST(Copy, FillWordsHandlesLargeMultiLinePatternsAndAlignmentGuards)
+{
+	const uint32_t value = 0x11223344u;
+	for (const uint64_t bytes :
+	     {uint64_t(4), uint64_t(TEGRA_GM20B_CE_OFFLOAD_MIN_BYTES),
+	      uint64_t(TGM_FILL_MAX_LINE_BYTES), uint64_t(2u * TGM_FILL_MAX_LINE_BYTES + 20)}) {
+		std::vector<uint8_t> dst(bytes + 64, kUntouched);
+		Memory memory;
+		memory.map(kDstVa, dst);
+		uint32_t w[TGM_FILL_WORDS_DWORDS] = {};
+		const uint32_t n = tgm_fill_words(w, kDstVa + 16, bytes, value);
+		ASSERT_GT(n, 0u);
+		ASSERT_LE(n, TGM_FILL_WORDS_DWORDS);
+		checkLeanChannel(w, n);
+		CopyEngine ce(memory);
+		ce.run(w, n);
+		ASSERT_FALSE(ce.fault);
+		EXPECT_EQ(ce.launches, uint32_t(bytes >= TGM_FILL_MAX_LINE_BYTES) +
+					       uint32_t((bytes % TGM_FILL_MAX_LINE_BYTES) != 0));
+		for (uint64_t i = 0; i < dst.size(); ++i) {
+			const uint8_t want = (i >= 16 && i < 16 + bytes)
+						     ? uint8_t(value >> (8 * ((i - 16) & 3)))
+						     : kUntouched;
+			ASSERT_EQ(dst[i], want) << "at " << i;
+		}
+	}
+	uint32_t w[TGM_FILL_WORDS_DWORDS] = {};
+	EXPECT_EQ(tgm_fill_words(w, kDstVa + 2, 16, value), 0u);
+	EXPECT_EQ(tgm_fill_words(w, kDstVa, 6, value), 0u);
+	EXPECT_EQ(tgm_fill_words(w, kDstVa, 0, value), 0u);
+}
+
+TEST(Copy, FillRowsFillsAlignedAndUnalignedStridedRects)
+{
+	{
+		const uint32_t pitch = 256, rowBytes = 100, rows = 7, value = 0xdeadbeefu;
+		std::vector<uint8_t> dst(pitch * rows + 64, kUntouched);
+		Memory memory;
+		memory.map(kDstVa, dst);
+		uint32_t w[TGM_FILL_ROWS_DWORDS] = {};
+		const uint32_t n = tgm_fill_rows(w, kDstVa + 16, pitch, rowBytes, rows, value, 0);
+		ASSERT_GT(n, 0u);
+		ASSERT_LE(n, TGM_FILL_ROWS_DWORDS);
+		CopyEngine ce(memory);
+		ce.run(w, n);
+		ASSERT_FALSE(ce.fault);
+		EXPECT_EQ(ce.launches, 1u);
+		for (uint64_t i = 0; i < dst.size(); ++i) {
+			const bool inside =
+				i >= 16 && (i - 16) / pitch < rows && (i - 16) % pitch < rowBytes;
+			const uint8_t want =
+				inside ? uint8_t(value >> (8 * (((i - 16) % pitch) & 3)))
+				       : kUntouched;
+			ASSERT_EQ(dst[i], want) << "at " << i;
+		}
+	}
+	{
+		const uint32_t pitch = 37, rowBytes = 19, rows = 5;
+		std::vector<uint8_t> dst(pitch * rows + 32, kUntouched);
+		Memory memory;
+		memory.map(kDstVa, dst);
+		uint32_t w[TGM_FILL_ROWS_DWORDS] = {};
+		const uint32_t n = tgm_fill_rows(w, kDstVa + 3, pitch, rowBytes, rows, 0x6b, 1);
+		ASSERT_GT(n, 0u);
+		CopyEngine ce(memory);
+		ce.run(w, n);
+		ASSERT_FALSE(ce.fault);
+		EXPECT_EQ(ce.launches, 1u);
+		for (uint64_t i = 0; i < dst.size(); ++i) {
+			const bool inside =
+				i >= 3 && (i - 3) / pitch < rows && (i - 3) % pitch < rowBytes;
+			ASSERT_EQ(dst[i], inside ? 0x6b : kUntouched) << "at " << i;
+		}
+		EXPECT_EQ(tgm_fill_rows(w, kDstVa + 3, pitch, rowBytes, rows, 0x12345678u, 0), 0u);
+	}
+}
+
+TEST(Copy, FillTiledFillsAllBlockLinearFormats)
+{
+	struct Case {
+		uint32_t w, h, bpp, value;
+	};
+
+	for (const Case c :
+	     {Case{33, 43, 1, 0x5au}, Case{64, 32, 2, 0x3344u}, Case{96, 86, 4, 0x11223344u},
+	      Case{48, 36, 8, 0x55667788u}, Case{32, 24, 16, 0x99aabbccu}}) {
+		tgm_layout layout = {};
+		ASSERT_TRUE(tgm_layout_tiled(c.w, c.h, c.bpp, &layout));
+		std::vector<uint8_t> dst(layout.bytes, kUntouched);
+		Memory memory;
+		memory.map(kDstVa, dst);
+		uint32_t w[TGM_FILL_TILED_DWORDS] = {};
+		const uint32_t n = tgm_fill_tiled(w, &layout, kDstVa, c.value);
+		ASSERT_EQ(n, TGM_FILL_TILED_DWORDS);
+		checkLeanChannel(w, n);
+		CopyEngine ce(memory);
+		ce.run(w, n);
+		ASSERT_FALSE(ce.fault);
+		EXPECT_EQ(ce.launches, 1u);
+
+		const uint32_t rowBytes = c.w * c.bpp;
+		std::vector<uint8_t> wantRows(uint64_t(rowBytes) * c.h);
+		const uint32_t unit = c.bpp < 4 ? c.bpp : 4;
+		for (uint32_t y = 0; y < c.h; ++y)
+			for (uint32_t x = 0; x < rowBytes; ++x)
+				wantRows[uint64_t(y) * rowBytes + x] =
+					uint8_t(c.value >> (8 * (x % unit)));
+		std::vector<uint8_t> gotRows(wantRows.size(), 0);
+		tgm_layout_read(&layout, dst.data(), 0, 0, c.w, c.h, gotRows.data(), rowBytes);
+		SCOPED_TRACE(testing::Message() << c.w << "x" << c.h << " bpp " << c.bpp);
+		EXPECT_EQ(gotRows, wantRows);
+	}
+}
+
+TEST(Copy, FillPushOrdersWaitsSyncptsAndCompletion)
+{
+	tgm_fill_job job = {kDstVa, 256, 256, 64, nullptr, 0x89abcdefu, 0, 21, 777, 22};
+	const std::vector<tgm_relayout_wait> waits = {{0x200000040ull, 11, 3}};
+	std::vector<uint8_t> dst(256 * 64, kUntouched);
+	Memory memory;
+	memory.map(kDstVa, dst);
+	uint32_t w[TGM_FILL_DWORDS] = {};
+	const uint32_t n = tgm_fill_push(w, &job, waits.data(), uint32_t(waits.size()));
+	ASSERT_GT(n, 0u);
+	ASSERT_LE(n, TGM_FILL_DWORDS);
+	checkLeanChannel(w, n);
+	CopyEngine ce(memory);
+	ce.run(w, n);
+	ASSERT_FALSE(ce.fault);
+	ASSERT_EQ(ce.acquires.size(), 1u);
+	EXPECT_EQ(ce.acquires[0], std::make_pair(waits[0].va, waits[0].seqno));
+	ASSERT_EQ(ce.syncpts.size(), 1u + TGM_SYNCPT_INCRS);
+	EXPECT_FALSE(ce.syncpts.front().incr);
+	EXPECT_EQ(ce.syncpts.front().id, 21u);
+	EXPECT_EQ(ce.syncpts.front().threshold, 777u);
+	EXPECT_EQ(ce.syncpts.front().launchesBefore, 0u);
+	EXPECT_TRUE(ce.syncpts.back().incr);
+	EXPECT_EQ(ce.syncpts.back().id, 22u);
+	EXPECT_EQ(ce.syncpts.back().launchesBefore, 1u);
+	EXPECT_TRUE(ce.syncpts.back().flushedBefore);
+	for (size_t i = 0; i < dst.size(); ++i)
+		ASSERT_EQ(dst[i], uint8_t(job.value >> (8 * (i & 3))));
 }

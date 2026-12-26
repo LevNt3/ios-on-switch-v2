@@ -150,9 +150,15 @@ static inline void vic_model_slot(const uint8_t *cfg, uint64_t luma, uint64_t ch
     s->chromaV = chromaV;
 }
 
+static inline int vic_model_is_rgb32(uint32_t format)
+{
+    return format == TEGRA_VIC_T_A8R8G8B8 || format == TEGRA_VIC_T_A8B8G8R8 || format == TEGRA_VIC_T_B8G8R8A8 ||
+           format == TEGRA_VIC_T_R8G8B8A8;
+}
+
 static inline int vic_model_read(VicModel *m, const VicModelSlot *s, uint32_t x, uint32_t y, VicModelPixel *p)
 {
-    const int rgb = s->format == TEGRA_VIC_T_A8R8G8B8 || s->format == TEGRA_VIC_T_A8B8G8R8;
+    const int rgb = vic_model_is_rgb32(s->format);
     if ((!s->pitched && !rgb) || x >= s->lw || y >= s->lh) {
         m->faults++;
         return 0;
@@ -163,14 +169,32 @@ static inline int vic_model_read(VicModel *m, const VicModelSlot *s, uint32_t x,
         const uint8_t *q = vic_model_at(m, s->luma + at, 4);
         if (!q)
             return 0;
-        uint32_t w;
-        memcpy(&w, q, 4);
-        const uint32_t r = s->format == TEGRA_VIC_T_A8R8G8B8 ? (w >> 16) & 0xff : w & 0xff;
-        const uint32_t b = s->format == TEGRA_VIC_T_A8R8G8B8 ? w & 0xff : (w >> 16) & 0xff;
+        uint32_t r = 0, g = 0, b = 0, a = 0;
+        if (s->format == TEGRA_VIC_T_A8R8G8B8) {
+            b = q[0];
+            g = q[1];
+            r = q[2];
+            a = q[3];
+        } else if (s->format == TEGRA_VIC_T_A8B8G8R8) {
+            r = q[0];
+            g = q[1];
+            b = q[2];
+            a = q[3];
+        } else if (s->format == TEGRA_VIC_T_B8G8R8A8) {
+            a = q[0];
+            r = q[1];
+            g = q[2];
+            b = q[3];
+        } else {
+            a = q[0];
+            b = q[1];
+            g = q[2];
+            r = q[3];
+        }
         p->c[0] = vic_model_widen(r);
-        p->c[1] = vic_model_widen((w >> 8) & 0xff);
+        p->c[1] = vic_model_widen(g);
         p->c[2] = vic_model_widen(b);
-        p->a = vic_model_widen(w >> 24);
+        p->a = vic_model_widen(a);
     } else if (s->format == TEGRA_VIC_T_L8) {
         const uint8_t *q = vic_model_at(m, s->luma + (uint64_t)y * s->lw + x, 1);
         if (!q)
@@ -348,14 +372,33 @@ static inline void vic_model_run(VicModel *m, const TegraVICJob *job)
             // Memory: row wy, column wx; transposed, row wx, column wy.
             const uint32_t row = tr ? wx : wy, col = tr ? wy : wx;
             const uint64_t at = (uint64_t)row * (tr ? lh : lw) + col;
-            if (format == TEGRA_VIC_T_A8R8G8B8 || format == TEGRA_VIC_T_A8B8G8R8) {
+            if (vic_model_is_rgb32(format)) {
                 uint8_t *q = vic_model_at(m, outLuma + at * 4, 4);
                 if (!q)
                     continue;
-                const uint32_t r = p.c[0] >> 2, g = p.c[1] >> 2, b = p.c[2] >> 2, a = p.a >> 2;
-                const uint32_t w =
-                    a << 24 | (format == TEGRA_VIC_T_A8R8G8B8 ? (r << 16 | g << 8 | b) : (b << 16 | g << 8 | r));
-                memcpy(q, &w, 4);
+                const uint8_t r = (uint8_t)(p.c[0] >> 2), g = (uint8_t)(p.c[1] >> 2), b = (uint8_t)(p.c[2] >> 2),
+                              a = (uint8_t)(p.a >> 2);
+                if (format == TEGRA_VIC_T_A8R8G8B8) {
+                    q[0] = b;
+                    q[1] = g;
+                    q[2] = r;
+                    q[3] = a;
+                } else if (format == TEGRA_VIC_T_A8B8G8R8) {
+                    q[0] = r;
+                    q[1] = g;
+                    q[2] = b;
+                    q[3] = a;
+                } else if (format == TEGRA_VIC_T_B8G8R8A8) {
+                    q[0] = a;
+                    q[1] = r;
+                    q[2] = g;
+                    q[3] = b;
+                } else {
+                    q[0] = a;
+                    q[1] = b;
+                    q[2] = g;
+                    q[3] = r;
+                }
                 m->writes++;
             } else if (format == TEGRA_VIC_T_L8) {
                 uint8_t *q = vic_model_at(m, outLuma + at, 1);

@@ -142,6 +142,6 @@ template <typename Memory> struct SwitchGpuUseCache {
 		nWritten = writtenCount;
 		ranged = rangedUses;
 		unlocked = unlockedWrites;
-		host |= hostWritten;
+		host = hostWritten;
 	}
 };

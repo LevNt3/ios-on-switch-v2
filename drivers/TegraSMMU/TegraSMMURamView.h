@@ -8,13 +8,35 @@
 #include "TegraSMMUIdentity.h"
 #include "../../kits/SwitchDMA/SwitchDMABuffer.h"
 
-struct TegraSMMURamViewEnv {
-    // Tables come from chunks of chunkTables pages: a 4 KiB table alone would take a whole VM page (16 KiB here).
-    static constexpr uint32_t kChunkTables = 4;
-    uint32_t chunkTables = kChunkTables;
-    switch_dma_buffer chunk = {};  // the one tables are taken from, kept for good like them
-    uint32_t chunkUsed = 0;
+struct TegraSMMURamViewChunk {
+    switch_dma_buffer buffer;
+    uint32_t capacity;
+    uint32_t used;
+    TegraSMMURamViewChunk *next;
+};
 
+struct TegraSMMURamViewEnv {
+    // Bounded chunks of 4..16 tables (16..64 KiB): avoids both 16 KiB single-table waste and multi-MiB contiguous
+    // allocations. Every chunk remains linked in `chunks` so its descriptor stays retained.
+    static constexpr uint32_t kChunkTables = 4;
+    static constexpr uint32_t kReserveChunkTables = 16;
+    TegraSMMURamViewChunk *chunks = nullptr;
+    TegraSMMUIdentityTable *staged = nullptr;
+
+    bool hasFreePage() const
+    {
+        return chunks != nullptr && chunks->used < chunks->capacity;
+    }
+
+    void addChunk(TegraSMMURamViewChunk *chunk)
+    {
+        chunk->next = chunks;
+        chunks = chunk;
+    }
+
+    static TegraSMMURamViewChunk *allocChunk(uint32_t tables);
+    static void freeChunk(TegraSMMURamViewChunk *chunk);
+    TegraSMMUIdentityTable *takeTable(TegraSMMUIdentityTable *table, uint16_t *users);
     TegraSMMUIdentityTable *makeTable();
     void clean(const void *va, size_t bytes);
     void sync();
@@ -69,6 +91,9 @@ public:
     }
 
 private:
+    bool ensureSlotLocked(uint64_t pa, uint32_t chunkTables);
+    bool ensureRangeLocked(uint64_t pa, uint64_t bytes, uint32_t chunkTables);
+
     bool ready_ = false;
     IOLock *lock_ = nullptr;
     switch_dma_buffer low_ = {}, high_ = {};

@@ -25,11 +25,14 @@
 #include "TegraGPIO.h"
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 namespace {
 constexpr vm_offset_t kGpioPA = 0x6000D000, kPinmuxPA = 0x70003000, kCarPA = 0x60006000;
-// CAR (hekate bdk/soc/clock.h): RST_DEVICES_L 0x004, CLK_ENB_L_SET 0x320, RST_DEV_L_CLR 0x304, GPIO = bit 8.
-constexpr uint32_t kCarRstDevicesL = 0x004, kCarClkEnbLSet = 0x320, kCarRstDevLClr = 0x304, kCarGpio = 1u << 8;
+// CAR (hekate bdk/soc/clock.h): RST_DEVICES_L 0x004, CLK_OUT_ENB_L 0x010, CLK_ENB_L_SET 0x320, RST_DEV_L_CLR 0x304,
+// GPIO = bit 8.
+constexpr uint32_t kCarRstDevicesL = 0x004, kCarClkOutEnbL = 0x010, kCarClkEnbLSet = 0x320, kCarRstDevLClr = 0x304,
+                   kCarGpio = 1u << 8;
 constexpr unsigned kBanks = 8;
 // Bank SPIs: Linux tegra210.dtsi:491-498; OLED DTB gpio@6000d000 interrupts; hekate bdk/soc/gpio.c:43-50.
 constexpr uint32_t kBankSpi[kBanks] = {32, 33, 34, 35, 55, 87, 89, 125};
@@ -82,6 +85,7 @@ constexpr PinMux kPinMux[] = {
     {TEGRA_GPIO_PZ0, 0x27c, PULL_NONE},  // pz0, 1061-1066
     {TEGRA_GPIO_PZ1, 0x280, PULL_UP},    // pz1: SDMMC1 card detect (0 = inserted, 1 = removed)
     {TEGRA_GPIO_PK4, 0x264, PULL_UP},    // pk4, 1079-1084
+    {TEGRA_GPIO(S, 7), 0x1ec, PULL_UP},  // cam1_pwdn_ps7 (fan tachometer)
 };
 
 // Output pins, whole register: function, pull, driven (not tristate), input disabled.
@@ -149,7 +153,7 @@ class TegraGPIO : public IOInterruptController {
     IOTimerEventSource *deliveryTimer = nullptr;
     IOInterruptEventSource *deliveryKick = nullptr;
     IOLock *nubLock = nullptr;
-    IOLock *deliveryLock = nullptr;
+    IOSimpleLock *deliveryLock = nullptr;
     IOService *nubs[TEGRA_GPIO_COUNT] = {};
     uint8_t triggers[TEGRA_GPIO_COUNT] = {};
     uint8_t debounce[TEGRA_GPIO_COUNT / 8] = {};
@@ -242,6 +246,25 @@ OSDefineMetaClassAndStructors(TegraGPIO, IOInterruptController)
 {
     TegraGPIO *gController;
     const OSSymbol *gControllerName;
+
+    TegraGPIO *controller()
+    {
+        return __atomic_load_n(&gController, __ATOMIC_ACQUIRE);
+    }
+
+    IOLock *startLock()
+    {
+        static IOLock *lock = nullptr;
+        return switch_lazy_lock(lock);
+    }
+
+    TegraGPIO *ensureController()
+    {
+        TegraGPIO *c = controller();
+        if (!c && tegra_gpio_start() == 0)
+            c = controller();
+        return c;
+    }
 }
 
 bool TegraGPIO::start(IOService *provider)
@@ -252,7 +275,7 @@ bool TegraGPIO::start(IOService *provider)
     pinmux = switch_mmio_map(kPinmuxPA, 0x1000);
     car = switch_mmio_map(kCarPA, 0x1000);
     nubLock = IOLockAlloc();
-    deliveryLock = IOLockAlloc();
+    deliveryLock = IOSimpleLockAlloc();
     vectors = IONewZero(IOInterruptVector, TEGRA_GPIO_COUNT);
     if (!gpio || !pinmux || !car || !nubLock || !deliveryLock || !vectors)
         return false;
@@ -304,19 +327,19 @@ void TegraGPIO::free()
         bank->release();
         bank = nullptr;
     }
-    if (deliveryTimer) {
-        deliveryTimer->cancelTimeout();
-        if (loop)
-            loop->removeEventSource(deliveryTimer);
-        deliveryTimer->release();
-        deliveryTimer = nullptr;
-    }
     if (deliveryKick) {
         deliveryKick->disable();
         if (loop)
             loop->removeEventSource(deliveryKick);
         deliveryKick->release();
         deliveryKick = nullptr;
+    }
+    if (deliveryTimer) {
+        deliveryTimer->cancelTimeout();
+        if (loop)
+            loop->removeEventSource(deliveryTimer);
+        deliveryTimer->release();
+        deliveryTimer = nullptr;
     }
     OSSafeReleaseNULL(loop);
     if (vectors) {
@@ -328,7 +351,7 @@ void TegraGPIO::free()
         vectors = nullptr;
     }
     if (deliveryLock)
-        IOLockFree(deliveryLock);
+        IOSimpleLockFree(deliveryLock);
     if (nubLock)
         IOLockFree(nubLock);
     IOInterruptController::free();
@@ -367,13 +390,13 @@ void TegraGPIO::checkDelivery(unsigned pin, const char *who)
     uint64_t deadline = 0;
     clock_interval_to_deadline(kDeliveryGraceMS, kMillisecondScale, &deadline);
     bool added = false;
-    IOLockLock(deliveryLock);
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(deliveryLock);
     if (!checks[pin].who) {
         checks[pin] = {who, count, deadline};
         checkMask[pin >> 6] |= 1ULL << (pin & 63);
         added = true;
     }
-    IOLockUnlock(deliveryLock);
+    IOSimpleLockUnlockEnableInterrupt(deliveryLock, s);
     if (added)
         deliveryKick->interruptOccurred(nullptr, nullptr, 0);
 }
@@ -384,7 +407,7 @@ void TegraGPIO::runDeliveryChecks()
     uint64_t earliest = 0;
     unsigned lostPin = TEGRA_GPIO_COUNT;
     const char *lostWho = nullptr;
-    IOLockLock(deliveryLock);
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(deliveryLock);
     for (unsigned w = 0; w < TEGRA_GPIO_COUNT / 64; ++w) {
         uint64_t bits = checkMask[w];
         while (bits) {
@@ -408,7 +431,7 @@ void TegraGPIO::runDeliveryChecks()
         if (lostWho)
             break;
     }
-    IOLockUnlock(deliveryLock);
+    IOSimpleLockUnlockEnableInterrupt(deliveryLock, s);
     if (lostWho) {
         char state[256];
         describe(lostPin, state, sizeof(state));
@@ -429,7 +452,7 @@ void TegraGPIO::serviceBank(unsigned bank)
         for (; pending; pending &= pending - 1) {
             const IOInterruptVectorNumber number =
                 static_cast<IOInterruptVectorNumber>(first + static_cast<unsigned>(__builtin_ctz(pending)));
-            __atomic_store_n(&serviced[number], serviced[number] + 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&serviced[number], 1u, __ATOMIC_RELAXED);
             IOInterruptVector *vector = &vectors[number];
             vector->interruptActive = 1;
             OSMemoryBarrier();
@@ -445,6 +468,7 @@ void TegraGPIO::serviceBank(unsigned bank)
             OSMemoryBarrier();
             vector->interruptActive = 0;
         }
+        (void)rd(portReg(first, INT_STA));
     }
 }
 
@@ -455,7 +479,9 @@ int TegraGPIO::getVectorType(IOInterruptVectorNumber vectorNumber, IOInterruptVe
 
 void TegraGPIO::disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterruptVector *)
 {
-    maskWrite(static_cast<unsigned>(vectorNumber), MSK_INT_ENB, false);
+    const unsigned pin = static_cast<unsigned>(vectorNumber);
+    maskWrite(pin, MSK_INT_ENB, false);
+    (void)rd(portReg(pin, INT_ENB));
 }
 
 // A level pin was hard-masked while its client ran; whether INT_STA keeps the level latched from before the device
@@ -590,6 +616,8 @@ void TegraGPIO::suspend()
 void TegraGPIO::resume()
 {
     switch_mmio_write32(car, kCarClkEnbLSet, kCarGpio);
+    (void)switch_mmio_read32(car, kCarClkOutEnbL);
+    IODelay(2);
     switch_mmio_write32(car, kCarRstDevLClr, kCarGpio);
     (void)switch_mmio_read32(car, kCarRstDevicesL);
     for (unsigned port = 0; port < kBanks * 4; ++port) {
@@ -612,14 +640,14 @@ void TegraGPIO::resume()
 
 extern "C" void tegra_gpio_suspend(void)
 {
-    if (gController)
-        gController->suspend();
+    if (TegraGPIO *c = controller())
+        c->suspend();
 }
 
 extern "C" void tegra_gpio_resume(void)
 {
-    if (gController)
-        gController->resume();
+    if (TegraGPIO *c = controller())
+        c->resume();
 }
 
 // Pinmux, then the level before the driver turns on, then GPIO mode (hekate gpio_direction_output order). The masked
@@ -669,35 +697,31 @@ void TegraGPIO::describe(unsigned pin, char *buffer, size_t size) const
 
 extern "C" int tegra_gpio_start(void)
 {
-    static IOLock *volatile startLock;
-    if (!startLock) {
-        IOLock *fresh = IOLockAlloc();
-        if (fresh && !OSCompareAndSwapPtr(nullptr, fresh, &startLock))
-            IOLockFree(fresh);
-    }
-    IOLock *lock = startLock;
+    if (controller())
+        return 0;
+    IOLock *lock = startLock();
     if (!lock)
         return -1;
     IOLockLock(lock);
     int result = 0;
-    if (!gController) {
+    if (!controller()) {
         if (!gControllerName)
             gControllerName = OSSymbol::withCString("TegraGPIO");
         IOService *resources = IOService::getResourceService();
-        TegraGPIO *controller = OSTypeAlloc(TegraGPIO);
+        TegraGPIO *instance = OSTypeAlloc(TegraGPIO);
         result = -1;
-        if (gControllerName && resources && controller && controller->init() && controller->attach(resources)) {
-            if (controller->start(resources)) {
-                gController = controller;
+        if (gControllerName && resources && instance && instance->init() && instance->attach(resources)) {
+            if (instance->start(resources)) {
+                __atomic_store_n(&gController, instance, __ATOMIC_RELEASE);
                 result = 0;
                 IOLog("TegraGPIO: started\n");
             } else {
-                controller->detach(resources);
+                instance->detach(resources);
             }
         } else {
             IOLog("TegraGPIO: attach failed\n");
         }
-        OSSafeReleaseNULL(controller);  // on success the attachment keeps it
+        OSSafeReleaseNULL(instance);  // on success the attachment keeps it
     }
     IOLockUnlock(lock);
     return result;
@@ -705,7 +729,10 @@ extern "C" int tegra_gpio_start(void)
 
 extern "C" IOService *tegra_gpio_interrupt_nub(unsigned gpio, unsigned trigger)
 {
-    if (gpio >= TEGRA_GPIO_COUNT || (!gController && tegra_gpio_start()))
+    if (gpio >= TEGRA_GPIO_COUNT)
+        return nullptr;
+    TegraGPIO *c = ensureController();
+    if (!c)
         return nullptr;
     switch (trigger) {
     case TEGRA_GPIO_EDGE_RISING:
@@ -713,7 +740,7 @@ extern "C" IOService *tegra_gpio_interrupt_nub(unsigned gpio, unsigned trigger)
     case TEGRA_GPIO_EDGE_BOTH:
     case TEGRA_GPIO_LEVEL_HIGH:
     case TEGRA_GPIO_LEVEL_LOW:
-        return gController->nubFor(gpio, trigger);
+        return c->nubFor(gpio, trigger);
     default:
         return nullptr;
     }
@@ -721,25 +748,29 @@ extern "C" IOService *tegra_gpio_interrupt_nub(unsigned gpio, unsigned trigger)
 
 extern "C" int tegra_gpio_read(unsigned gpio)
 {
-    return gController && gpio < TEGRA_GPIO_COUNT ? gController->read(gpio) : -1;
+    const TegraGPIO *c = controller();
+    return c && gpio < TEGRA_GPIO_COUNT ? c->read(gpio) : -1;
 }
 
 extern "C" int tegra_gpio_sample(unsigned gpio, unsigned *config)
 {
-    return gController && gpio < TEGRA_GPIO_COUNT ? gController->sample(gpio, config) : -1;
+    TegraGPIO *c = controller();
+    return c && gpio < TEGRA_GPIO_COUNT ? c->sample(gpio, config) : -1;
 }
 
 extern "C" int tegra_gpio_config(unsigned gpio)
 {
-    return gController && gpio < TEGRA_GPIO_COUNT ? (int)gController->config(gpio) : -1;
+    const TegraGPIO *c = controller();
+    return c && gpio < TEGRA_GPIO_COUNT ? static_cast<int>(c->config(gpio)) : -1;
 }
 
 extern "C" void tegra_gpio_describe(unsigned gpio, char *buffer, size_t size)
 {
     if (!size)
         return;
-    if (gController && gpio < TEGRA_GPIO_COUNT) {
-        gController->describe(gpio, buffer, size);
+    const TegraGPIO *c = controller();
+    if (c && gpio < TEGRA_GPIO_COUNT) {
+        c->describe(gpio, buffer, size);
     } else {
         snprintf(buffer, size, "GPIO %u: controller not started", gpio);
     }
@@ -749,22 +780,29 @@ extern "C" void tegra_gpio_describe(unsigned gpio, char *buffer, size_t size)
 // reached the CPU. Re-checked asynchronously on TegraGPIO's work loop so callers never sleep.
 extern "C" void tegra_gpio_check_delivery(unsigned gpio, const char *who)
 {
-    if (gController && gpio < TEGRA_GPIO_COUNT)
-        gController->checkDelivery(gpio, who);
+    TegraGPIO *c = controller();
+    if (c && gpio < TEGRA_GPIO_COUNT)
+        c->checkDelivery(gpio, who);
 }
 
 extern "C" int tegra_gpio_set_debounce(unsigned gpio, unsigned ms)
 {
-    if (!gController || gpio >= TEGRA_GPIO_COUNT)
+    if (gpio >= TEGRA_GPIO_COUNT)
         return -1;
-    gController->setDebounce(gpio, ms);
+    TegraGPIO *c = ensureController();
+    if (!c)
+        return -1;
+    c->setDebounce(gpio, ms);
     return 0;
 }
 
 extern "C" int tegra_gpio_output(unsigned gpio, int value)
 {
-    if (gpio >= TEGRA_GPIO_COUNT || (!gController && tegra_gpio_start()))
+    if (gpio >= TEGRA_GPIO_COUNT)
         return -1;
-    gController->setOutput(gpio, value != 0);
+    TegraGPIO *c = ensureController();
+    if (!c)
+        return -1;
+    c->setOutput(gpio, value != 0);
     return 0;
 }

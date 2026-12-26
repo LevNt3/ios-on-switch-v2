@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -87,6 +88,7 @@ static inline bool swlan_chanspec_decode(uint16_t cs, int iotype, struct swlan_c
 // The access point as its beacon (or probe response) describes it.
 struct swlan_peer {
     bool ht, vht, he;
+    bool ofdm, dsss;
     uint8_t ht_nss, vht_nss;   // spatial streams it receives (HT MCS bitmap, VHT RX MCS map)
     uint16_t ht_width;         // the HT operation's width: 20, or 40 when it runs a secondary channel
     uint16_t vht_width;        // the VHT operation's width: 0 (no VHT operation), 40 (as HT), 80, 160
@@ -101,8 +103,31 @@ static inline void swlan_peer_parse(const uint8_t *ie, size_t length, struct swl
         const uint8_t id = ie[at];
         const uint8_t n = ie[at + 1];
         const uint8_t *v = ie + at + 2;
-        if (id == 45 && n >= 7) {  // HT Capabilities: info (2), A-MPDU (1), MCS set (16)
-            const uint16_t info = (uint16_t)(v[0] | (unsigned)v[1] << 8);
+        if (id == 1 || id == 50) {  // Supported / Extended Supported Rates (500 kb/s units)
+            for (unsigned i = 0; i < n; ++i) {
+                switch (v[i] & 0x7fu) {
+                case 2:
+                case 4:
+                case 11:
+                case 22:
+                    out->dsss = true;
+                    break;
+                case 12:
+                case 18:
+                case 24:
+                case 36:
+                case 48:
+                case 72:
+                case 96:
+                case 108:
+                    out->ofdm = true;
+                    break;
+                default:
+                    break;
+                }
+            }
+        } else if (id == 45 && n >= 7) {  // HT Capabilities: info (2), A-MPDU (1), MCS set (16)
+            const uint16_t info = switch_le16(v);
             out->ht = true;
             out->sgi20 = (info & 0x20) != 0;
             out->sgi40 = (info & 0x40) != 0;
@@ -114,8 +139,8 @@ static inline void swlan_peer_parse(const uint8_t *ie, size_t length, struct swl
             out->primary = v[0];
             out->ht_width = ((v[1] & 0x03) && (v[1] & 0x04)) ? 40 : 20;
         } else if (id == 191 && n >= 12) {  // VHT Capabilities: info (4), RX MCS map (2), ...
-            const uint32_t info = (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
-            const uint16_t map = (uint16_t)(v[4] | (unsigned)v[5] << 8);
+            const uint32_t info = switch_le32(v);
+            const uint16_t map = switch_le16(v + 4);
             out->vht = true;
             out->sgi80 = (info & 0x20) != 0;
             for (unsigned s = 0; s < 8; ++s) {
@@ -139,6 +164,25 @@ static inline void swlan_peer_parse(const uint8_t *ie, size_t length, struct swl
 enum {
     SWLAN_OUR_NSS = 2
 };
+
+// Active APPLE80211_MODE_* for BCM4356 (a/b/g/n/ac; no 11ax/11be radio).
+static inline uint32_t swlan_link_phy_mode(const struct swlan_peer *ap, uint32_t freq_mhz)
+{
+    if (!freq_mhz)
+        return 0;
+    if (freq_mhz >= 4900) {
+        if (ap && ap->vht)
+            return 0x80u;
+        if (ap && ap->ht)
+            return 0x10u;
+        return 0x2u;
+    }
+    if (ap && ap->ht)
+        return 0x10u;
+    if (ap && ap->dsss && !ap->ofdm)
+        return 0x4u;
+    return 0x8u;
+}
 
 // The best PHY rate (kb/s) both ends allow on a link of `bw_mhz`: HT MCS 7 or VHT MCS 9 (MCS 8 at 20 MHz) per
 // stream, short guard interval where the access point takes it. 0 when nothing is known.

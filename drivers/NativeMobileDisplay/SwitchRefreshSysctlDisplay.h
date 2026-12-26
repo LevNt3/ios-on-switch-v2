@@ -9,13 +9,6 @@ static constexpr unsigned kRefreshKeys = 6;
 static inline int64_t refreshValues[kRefreshKeys] = {-1, -1, -1, -1, -1, -1};
 static inline struct sysctl_oid refreshOids[kRefreshKeys] = {};
 
-static int refreshSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
-{
-    const int64_t value =
-        __atomic_load_n(&refreshValues[static_cast<unsigned>(which) % kRefreshKeys], __ATOMIC_RELAXED);
-    return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
 void refreshValuesRegister()
 {
     static const char *const keys[kRefreshKeys] = {"displayMinRefreshInterval", "displayMinRefreshIntervalMachTime",
@@ -29,16 +22,20 @@ void refreshValuesRegister()
         const OSNumber *number = refresh ? OSDynamicCast(OSNumber, refresh->getObject(keys[i])) : nullptr;
         __atomic_store_n(&refreshValues[i], number ? static_cast<int64_t>(number->unsigned64BitValue()) : -1,
                          __ATOMIC_RELAXED);
-        if (refreshOids[i].oid_name)
-            continue;
-        switch_sysctl_oid(&refreshOids[i], &sysctl__kern_children, names[i],
-                          static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED), refreshSysctl, "Q",
-                          "IOMFBDisplayRefresh as the family published it");
-        refreshOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&refreshOids[i]);
     }
+    switch_sysctl_register_batch(refreshOids, names, static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED),
+                                 switch_sysctl_i64, "Q", "IOMFBDisplayRefresh as the family published it",
+                                 refreshValues, sizeof(refreshValues[0]));
+}
+
+static void refreshValuesUnregister()
+{
+    switch_sysctl_unregister_batch(refreshOids);
 }
 #else
 void refreshValuesRegister()
+{}
+
+static void refreshValuesUnregister()
 {}
 #endif

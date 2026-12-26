@@ -54,17 +54,42 @@ pub(super) fn check(module: &TypedModule, target: NativeShaderTarget) -> Result<
             }
             let legal = match &node.inst {
                 Inst::Binary {
-                    op: BinOp::FAdd | BinOp::FSub | BinOp::FMul,
-                    contract: Contraction::Forbidden,
+                    op:
+                        BinOp::FAdd
+                        | BinOp::FSub
+                        | BinOp::FMul
+                        | BinOp::FOrdEqual
+                        | BinOp::FUnordEqual
+                        | BinOp::FOrdNotEqual
+                        | BinOp::FUnordNotEqual
+                        | BinOp::FOrdLessThan
+                        | BinOp::FUnordLessThan
+                        | BinOp::FOrdGreaterThan
+                        | BinOp::FUnordGreaterThan
+                        | BinOp::FOrdLessThanEqual
+                        | BinOp::FUnordLessThanEqual
+                        | BinOp::FOrdGreaterThanEqual
+                        | BinOp::FUnordGreaterThanEqual,
                     ..
                 }
                 | Inst::Unary {
-                    op: UnOp::FNegate | UnOp::CopyObject,
+                    op: UnOp::FNegate | UnOp::CopyObject | UnOp::IsNan,
                     ..
                 }
                 | Inst::Glsl {
                     op: GlslOp::Fma,
                     contract: Contraction::Forbidden,
+                    ..
+                }
+                | Inst::Glsl {
+                    op:
+                        GlslOp::FAbs
+                        | GlslOp::FMin
+                        | GlslOp::FMax
+                        | GlslOp::NMin
+                        | GlslOp::NMax
+                        | GlslOp::FClamp
+                        | GlslOp::NClamp,
                     ..
                 }
                 | Inst::CompositeConstruct { .. }

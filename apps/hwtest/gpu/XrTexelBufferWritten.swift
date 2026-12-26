@@ -80,11 +80,7 @@ public enum XrTexelBufferWritten {
         let target = try gpu.texture(.rgba8Unorm, texels, 1, usage: [.renderTarget], storage: .private)
         var rect = SIMD4<Float>(-1, -1, 1, 1), v = value
         return try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .dontCare
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, store: .dontCare))!
             encoder.setRenderPipelineState(pipeline)
             encoder.setVertexBytes(&rect, length: 16, index: 0)
             encoder.setFragmentTexture(texture, index: 0)

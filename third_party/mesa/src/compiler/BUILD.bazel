@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -31,6 +31,7 @@ filegroup(
 
 mesa_cc_library(
     name = "compiler",
+    headers = "//third_party/mesa:headers_nir",
     c_args = mesa_args(
         "c",
         extra = [
@@ -68,44 +69,26 @@ mesa_cc_library(
     ],
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "builtin_types_c_gen",
-    srcs = [
-        "builtin_types.py",
-    ],
-    outs = [
-        "builtin_types.c",
-    ],
-    cmd = "$(execpath :builtin_types_c) $(execpath builtin_types.c)",
-    tools = [
-        ":builtin_types_c",
-    ],
+    args = ["{out:builtin_types.c}"],
+    outs = ["builtin_types.c"],
+    tool = ":builtin_types_c",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "builtin_types_h_gen",
-    srcs = [
-        "builtin_types.py",
-        "//third_party/mesa/src/util/format:u_format_gen.h",
-    ],
-    outs = [
-        "builtin_types.h",
-    ],
-    cmd = "$(execpath :builtin_types_h) $(execpath builtin_types.h)",
-    tools = [
-        ":builtin_types_h",
-    ],
+    args = ["{out:builtin_types.h}"],
+    outs = ["builtin_types.h"],
+    tool = ":builtin_types_h",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "ir_expression_operation_h",
-    outs = [
-        "ir_expression_operation.h",
-    ],
-    cmd = "$(execpath :ir_expression_operation) enum > $(execpath ir_expression_operation.h)",
-    tools = [
-        ":ir_expression_operation",
-    ],
+    args = ["enum"],
+    outs = ["ir_expression_operation.h"],
+    stdout_out = "ir_expression_operation.h",
+    tool = ":ir_expression_operation",
 )
 
 py_binary(

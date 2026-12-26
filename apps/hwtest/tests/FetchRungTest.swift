@@ -98,8 +98,7 @@ struct FetchRungTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else { return .skip("the default device is not the facade") }
+        let gpu = try FacadeRun.device()
         guard let statesURL = Bundle.main.url(forResource: "ca_states", withExtension: "log"),
               let text = try? String(contentsOf: statesURL, encoding: .utf8)
         else { return .fail("ca_states.log is not in the app's bundle") }

@@ -60,30 +60,7 @@ std::vector<Event> read(size_t first)
         } else
             state[m] = v;
     };
-    const auto &jobs = kernel_model::model.jobs;
-    for (size_t j = first; j < jobs.size(); j++) {
-        uint32_t op = 0, subc = 0, m = 0, left = 0;
-        for (const uint32_t w : jobs[j].words) {
-            if (left) {
-                method(subc, m, w);
-                left--;
-                if (op == 1 || op == 5)
-                    m += 4;
-                if (op == 5)
-                    op = 3;
-                continue;
-            }
-            if (!w)
-                continue;
-            op = w >> 29;
-            subc = w >> 13 & 7;
-            m = (w & 0xfff) << 2;
-            if (op == 4)
-                method(subc, m, w >> 16 & 0x1fff);
-            else
-                left = w >> 16 & 0x1fff;
-        }
-    }
+    kernel_model::forEachJobMethod(first, method);
     return out;
 }
 

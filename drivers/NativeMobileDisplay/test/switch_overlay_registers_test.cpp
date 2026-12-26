@@ -3,12 +3,11 @@
 #include <array>
 #include <stdexcept>
 #include <vector>
-#include "../SwitchDisplayComposition.h"
-#include "../SwitchDisplayMemoryEnvelope.h"
-#include "../SwitchLandscapeWindows.h"
+#include "display_overlay_test_base.h"
 
 namespace {
 uint64_t reserved, reserveLimit = UINT64_MAX;
+uint32_t reserveBufferLimit = UINT32_MAX;
 switch_display_memory_head reservedHead;
 int reserveError;
 
@@ -21,6 +20,9 @@ int switch_emc_display_memory_reserve(const switch_display_memory_head *request)
 {
     reserved = request->peak_bytes_per_second;
     reservedHead = *request;
+    for (unsigned i = 0; i < 3; ++i)
+        if (request->windows[i].active && request->windows[i].required_buffering_bytes > reserveBufferLimit)
+            return -1;
     return request->peak_bytes_per_second > reserveLimit ? -1 : reserveError;
 }
 
@@ -34,46 +36,13 @@ void IOLog(const char *, ...)
 
 using SwitchMMIOWords = uint32_t *;
 
-struct Display {
-    bool entryPlaneSet[4] = {};
-    using PlaneSet = switch_display::Composition;
-    using Window = switch_landscape::Window;
-    using Commits = switch_display::Compositions<PlaneSet>;
-    static constexpr uint32_t kWinABase = 0xb80, kWinBBase = 0xd80, kWinCBase = 0xf80;
-    static constexpr uint32_t kWinbufCBase = 0xfc0, kWincBBase = 0xc00, kWincCBase = 0xe00;
-    static constexpr uint32_t kWinAUpdate = 1 << 9, kWinBUpdate = 1 << 10, kWinCUpdate = 1 << 11;
-    static constexpr uint32_t kWinAActReq = 2, kWinBActReq = 4, kWinCActReq = 8;
-    static constexpr uint32_t kGeneralUpdate = 1 << 8, kGeneralActReq = 1;
-    static constexpr uint32_t kWinBActHcntrSel = 1 << 4, kWinCActHcntrSel = 1 << 6;
-    static constexpr uint32_t kWinBUnderflowInt = 1 << 9, kWinCUnderflowInt = 1 << 10;
-    static constexpr uint32_t kDcRegActControl = 0x43, kDcStateControl = 0x41;
-    static constexpr uint32_t kDcIntEnable = 0x39, kDcIntStatus = 0x37;
-    static constexpr uint32_t kDcStateAccess = 0x40, kReadMuxActive = 1, kWriteMuxActive = 4;
+struct Display : display_test::OverlayDisplayBase {
     std::array<uint32_t, 4096> registers = {};
     uint32_t *dc = registers.data();
 
     struct Slot {
         uint64_t low = 0;
     } planeSlots[8];
-
-    PlaneSet sets[Commits::kSlots + 1] = {};
-    Commits planeLatch;
-    PlaneSet planeTarget = {}, planeHeld = {};
-    bool planeHeldSet = false, planeBlending = false, planeFiltersWritten[2] = {};
-    bool stats = false, gpuScanout = false, planesOn = true;
-    int planeCsc[2][2] = {{-1, -1}, {-1, -1}};
-    uint32_t planeBlendSaved[3] = {}, pitchActControl = UINT32_MAX;
-    uint64_t planeRequestedAt = 0, frameEnds = 10;
-    unsigned stPlaneFlips = 0, stPlaneDropped = 0, deadlines = 0, withdrawals = 0, releases = 0, planeUnderflowRun = 0;
-    static constexpr unsigned kLatchFrames = 4;
-
-    void scanoutMemoryBarrier()
-    {}
-
-    void planeReleaseIdle()
-    {
-        ++releases;
-    }
 
     std::vector<uint64_t> unshown;
 
@@ -85,48 +54,11 @@ struct Display {
     Display()
     {
         landscapeState = {};
-        planeLatch.values = sets;
         reserved = 0;
         reserveError = 0;
         reserveLimit = UINT64_MAX;
-        switch_display_memory_head mode{};
-        mode.pixel_clock_hz = 78000000;
-        mode.active_width = 720;
-        mode.active_height = 1280;
-        mode.total_width = 1000;
-        mode.total_height = 1300;
-        EXPECT_TRUE(displayMemory.configure(mode, 720, 1280, false));
-    }
-
-    const void *firstUntaken() const
-    {
-        return nullptr;
-    }
-
-    bool planeWindowIdle() const
-    {
-        return false;
-    }
-
-    void getDisplayDimensions(uint32_t *width, uint32_t *height)
-    {
-        *width = 720;
-        *height = 1280;
-    }
-
-    uint32_t planeSlotIova(int slot) const
-    {
-        return 0x10000000 + uint32_t(slot) * 0x100000;
-    }
-
-    const PlaneSet &planeSetOf(int id) const
-    {
-        return sets[id >= 0 ? id : Commits::kSlots];
-    }
-
-    void armFlipDeadline()
-    {
-        ++deadlines;
+        reserveBufferLimit = UINT32_MAX;
+        EXPECT_TRUE(displayMemory.configure(display_test::switchPanelMode(), 720, 1280, false));
     }
 
 #include "../SwitchLandscapeState.h"
@@ -149,6 +81,13 @@ struct Display {
 
     void mediaFlipFromGate()
     {}
+
+    bool allowPlaneReplace = true;
+
+    bool planeMayReplace() const
+    {
+        return allowPlaneReplace;
+    }
 
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"
@@ -179,17 +118,7 @@ Display::LandscapeState Display::landscapeState;
 
 Display::PlaneSet video(native_planes::Matrix matrix, int slot = 1)
 {
-    Display::PlaneSet p = {};
-    p.window[0].on = true;
-    p.window[0].slot = slot;
-    p.seq = 1;
-    p.window[0].image.visible = p.window[0].image.yuv = true;
-    p.window[0].image.matrix = matrix;
-    p.window[0].image.options = native_planes::kWinEnable;
-    p.window[0].image.size = (1280u << 16) | 720;
-    p.window[0].image.prescaled = p.window[0].image.size;
-    p.window[0].image.lineStride = 768;
-    return p;
+    return display_test::makeVideoPlaneSet(matrix, slot);
 }
 
 TEST(OverlayRegisters, FirstYuvCommitProgramsCscBeforeItBecomesLive)
@@ -404,7 +333,7 @@ TEST(OverlayRegisters, BandwidthRefusalOfTwoOverlaysDropsOnlyTheHeavierWhenOneFi
     reserveLimit = 0;
     display.stage(two);
     reserveLimit = UINT64_MAX;
-    EXPECT_GE(display.stPlaneDropped, 1u);
+    EXPECT_EQ(display.stPlaneDropped, 2u);
     Display fits;
     fits.stats = true;
     ASSERT_TRUE(fits.stage(video(native_planes::kBt709, 3)));
@@ -419,6 +348,66 @@ TEST(OverlayRegisters, BandwidthRefusalOfTwoOverlaysDropsOnlyTheHeavierWhenOneFi
     const auto &armed = fits.planeSetOf(fits.planeLatch.armed);
     EXPECT_TRUE(armed.window[0].on);
     EXPECT_FALSE(armed.window[1].on);
+}
+
+TEST(OverlayRegisters, BandwidthRefusalRanksByScanoutDemandNotDoubledYuvAdmission)
+{
+    Display display;
+    display.stats = true;
+    // Window 0: 1.5x downscaled NV12 (scanout 3 B/px = 234 MB/s; doubled admission 468 MB/s).
+    // Window 1: 1:1 BGRA (scanout 4 B/px = 312 MB/s; admission 312 MB/s).
+    auto both = video(native_planes::kBt709, 1);
+    both.window[0].image.prescaled = (1280u << 16) | 1080u;
+    both.window[1] = video(native_planes::kBt709, 2).window[0];
+    both.window[1].depth = 2;
+    both.window[1].image.yuv = false;
+    both.window[1].image.colorDepth = native_planes::kDepthB8G8R8A8;
+    both.window[1].image.prescaled = (1280u << 16) | (720u * 4u);
+
+    const uint64_t yuvScanout = display.planeDemand(both.window[0].image).bytesPerSecond;
+    const uint64_t rgbScanout = display.planeDemand(both.window[1].image).bytesPerSecond;
+    ASSERT_LT(yuvScanout, rgbScanout);
+    ASSERT_GT(display.planeAdmissionDemand(both.window[0].image), display.planeAdmissionDemand(both.window[1].image));
+
+    Display probe;
+    Display::PlaneSet yuvOnly = {};
+    yuvOnly.window[0] = both.window[0];
+    ASSERT_TRUE(probe.planeReserveBandwidth(yuvOnly));
+    const uint64_t yuvBudget = reserved;
+
+    reserveLimit = yuvBudget;
+    ASSERT_TRUE(display.stage(both));
+    EXPECT_EQ(display.stPlaneDropped, 1u);
+    const auto &armed = display.planeSetOf(display.planeLatch.armed);
+    EXPECT_TRUE(armed.window[0].on) << "lighter YUV video must stay when heavier RGB overlay is dropped";
+    EXPECT_FALSE(armed.window[1].on);
+}
+
+TEST(OverlayRegisters, BandwidthRefusalTriesKeepingHeavierOverlayWhenLighterAloneFails)
+{
+    Display display;
+    display.stats = true;
+    auto both = video(native_planes::kBt709, 1);
+    both.window[0].image.options |= switch_landscape::kScanColumn;
+    both.window[0].image.size = (640u << 16) | 360u;
+    both.window[0].image.prescaled = (640u << 16) | 360u;
+    both.window[0].image.surfaceKind = 2 | (1u << 4);
+
+    both.window[1] = video(native_planes::kBt601, 2).window[0];
+    both.window[1].depth = 2;
+    both.window[1].image.prescaled = (1280u << 16) | 1440u;
+    ASSERT_GT(display.planeDemand(both.window[1].image).bytesPerSecond,
+              display.planeDemand(both.window[0].image).bytesPerSecond);
+
+    // Rotated window 0 needs 16 lines of buffering (> 4 KiB) while unrotated UI + window 1 stay under 4 KiB.
+    reserveBufferLimit = 4096;
+    ASSERT_TRUE(display.stage(both));
+    reserveBufferLimit = UINT32_MAX;
+    EXPECT_EQ(display.stPlaneDropped, 1u) << "failed probe of heavier drop must not double-count stPlaneDropped";
+    const auto &armed = display.planeSetOf(display.planeLatch.armed);
+    EXPECT_FALSE(armed.window[0].on);
+    EXPECT_TRUE(armed.window[1].on) << "heavier overlay must be kept when dropping it leaves an un-admissible lighter "
+                                       "overlay";
 }
 
 TEST(OverlayRegisters, BandwidthRefusalWithALatchComingWaitsForItThenGoes)
@@ -738,10 +727,12 @@ TEST(OverlayRegisters, ResumeReservationFailureResumesTheOverlaysOffAndTheUiAlon
     display.latch();
     display.registers.fill(0);
     display.displayMemory.invalidate();
+    const unsigned deadlinesBefore = display.deadlines;
     EXPECT_NO_THROW(display.planesResume());
     EXPECT_EQ(display.dc[Display::kWinBBase + native_planes::kOptions], 0u);
     EXPECT_EQ(display.dc[Display::kWinCBase + native_planes::kOptions], 0u);
     ASSERT_TRUE(display.planeLatch.requested());
+    EXPECT_GT(display.deadlines, deadlinesBefore) << "dark wake must arm flip deadline so planeLatch settles";
     EXPECT_FALSE(display.planeSetOf(display.planeLatch.armed).on());
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).seq, 5u);
     EXPECT_FALSE(display.planeRecovering);
@@ -759,9 +750,11 @@ TEST(OverlayRegisters, SuspendDuringRecoveryRestoresTargetWithoutAnOffOnlyFirstF
     display.planeRecoveryTarget.seq = 9;
     display.registers.fill(0);
     display.planeCsc[0][0] = display.planeCsc[0][1] = -1;
+    const unsigned deadlinesBefore = display.deadlines;
     display.planesResume();
     EXPECT_FALSE(display.planeRecovering);
     EXPECT_TRUE(display.planeLatch.requested());
+    EXPECT_GT(display.deadlines, deadlinesBefore);
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).pendingSeq, 7u);
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).seq, 9u);
     EXPECT_TRUE(display.planeLatch.uses(1));
@@ -785,4 +778,57 @@ TEST(OverlayRegisters, ResumeFailureDuringRecoveryKeepsItsSwapsAndArmsTheOffTarg
     EXPECT_FALSE(display.planeSetOf(display.planeLatch.armed).on());
     EXPECT_EQ(display.planeSetOf(display.planeLatch.armed).pendingSeq, 7u);
     EXPECT_EQ(display.dc[Display::kWinBBase + native_planes::kOptions], 0u);
+}
+
+TEST(OverlayRegisters, RepeatedHoldsPreserveEarliestPendingSequence)
+{
+    Display display;
+    ASSERT_TRUE(display.stage(video(native_planes::kBt709, 1)));
+    auto moved1 = video(native_planes::kBt709, 2);
+    moved1.seq = 2;
+    moved1.window[0].image.position = (100u << 16) | 40;
+    moved1.window[0].image.size = (640u << 16) | 360;
+    EXPECT_FALSE(display.stage(moved1));
+    ASSERT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 2u);
+    EXPECT_EQ(display.planeHeld.seq, 2u);
+
+    auto moved2 = moved1;
+    moved2.window[0].slot = 3;
+    moved2.seq = 3;
+    EXPECT_FALSE(display.stage(moved2));
+    ASSERT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 2u);
+    EXPECT_EQ(display.planeHeld.seq, 3u);
+    EXPECT_EQ(display.planeHeld.window[0].slot, 3);
+}
+
+TEST(OverlayRegisters, MergedArmedOverlayHoldsNextSetInsteadOfSuperseding)
+{
+    Display display;
+    ASSERT_TRUE(display.stage(video(native_planes::kBt709, 1)));
+    ASSERT_EQ(display.sets[display.planeLatch.armed].pendingSeq, 1u);
+    display.sets[display.planeLatch.armed].seq = 2;
+
+    auto next = video(native_planes::kBt709, 2);
+    next.seq = 3;
+    EXPECT_FALSE(display.stage(next));
+    EXPECT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeLatch.superseded, Display::Commits::kNone);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 3u);
+    EXPECT_EQ(display.planeHeld.seq, 3u);
+}
+
+TEST(OverlayRegisters, UiSupersessionBlocksOverlayReplacement)
+{
+    Display display;
+    ASSERT_TRUE(display.stage(video(native_planes::kBt709, 1)));
+    display.allowPlaneReplace = false;
+
+    auto next = video(native_planes::kBt709, 2);
+    next.seq = 2;
+    EXPECT_FALSE(display.stage(next));
+    EXPECT_TRUE(display.planeHeldSet);
+    EXPECT_EQ(display.planeLatch.superseded, Display::Commits::kNone);
+    EXPECT_EQ(display.planeHeld.pendingSeq, 2u);
 }

@@ -46,19 +46,33 @@ TEST_F(GM20BTransfer, AMemberTexturesCopyNamesTheSet)
 
 TEST_F(GM20BTransfer, WarmSlotsReuseOnlyAfterTheirFenceAndHandleSequenceZero)
 {
+    constexpr uint32_t kSlots = uint32_t(gm20b::TextureTransfers::kInitialSlots);
+    constexpr uint32_t kTotal = kSlots + 8;
     gpu.sequence = UINT32_MAX - 2;
     gpu.fence.completed = gpu.sequence;
     std::array<uint8_t, 4> target{}, bytes{1, 2, 3, 4};
     const gm20b::TextureTransfer region{{reinterpret_cast<uint64_t>(target.data()), 4}, 1, 1, 1, 4};
-    for (uint32_t i = 0; i < 12; ++i) {
+    for (uint32_t i = 0; i < kTotal; ++i) {
         bytes[0] = uint8_t(i);
         ASSERT_TRUE(copy(region, bytes.data(), 4, true));
     }
-    EXPECT_EQ(gpu.allocations, 4u);
-    EXPECT_EQ(gpu.submissions, 12u);
-    EXPECT_EQ(gpu.waits, 8u);
+    EXPECT_EQ(gpu.allocations, kSlots);
+    EXPECT_EQ(gpu.submissions, kTotal);
+    EXPECT_EQ(gpu.waits, kTotal - kSlots);
     gpu.complete(gpu.sequence);
-    EXPECT_EQ(target[0], 11);
+    EXPECT_EQ(target[0], uint8_t(kTotal - 1));
+}
+
+TEST_F(GM20BTransfer, TrimFreesIdleStagingAndReadbackBuffers)
+{
+    std::vector<uint8_t> target(128, 0x11), bytes(128, 0x22);
+    const gm20b::TextureTransfer region{{reinterpret_cast<uint64_t>(target.data()), 32}, 8, 4, 1, 4};
+    ASSERT_TRUE(copy(region, bytes.data(), 32, true));
+    ASSERT_TRUE(copy(region, bytes.data(), 32, false));
+    gpu.complete(gpu.sequence);
+    ASSERT_FALSE(gpu.memory.empty());
+    transfers.trim(kernel);
+    EXPECT_TRUE(gpu.memory.empty());
 }
 
 TEST_F(GM20BTransfer, ReadbackWaitsAndPreservesCallerRowPadding)
@@ -68,6 +82,7 @@ TEST_F(GM20BTransfer, ReadbackWaitsAndPreservesCallerRowPadding)
     ASSERT_TRUE(copy(region, bytes.data(), 40, false));
     EXPECT_EQ(gpu.visibility, gm20b::JobVisibility::External);
     EXPECT_EQ(gpu.waits, 1u);
+    EXPECT_EQ(gpu.readbackAllocations, 1u);
     for (size_t i = 0; i < bytes.size(); ++i)
         EXPECT_EQ(bytes[i], i % 40 < 28 ? 0x49 : 0xab);
 }
@@ -481,15 +496,17 @@ TEST_F(GM20BTransfer, AByteCopyIntoAMemberNamesTheSet)
 
 TEST_F(GM20BTransfer, ByteCopiesAndUploadsShareTheSlotsInOrder)
 {
+    constexpr uint32_t kSlots = uint32_t(gm20b::TextureTransfers::kInitialSlots);
+    constexpr uint32_t kPairs = kSlots / 2 + 2;
     std::array<uint8_t, 4> source{9, 8, 7, 6}, copied{}, uploaded{}, bytes{1, 2, 3, 4};
     const gm20b::TextureTransfer region{{reinterpret_cast<uint64_t>(uploaded.data()), 4}, 1, 1, 1, 4};
-    for (uint32_t i = 0; i < 6; ++i) {
+    for (uint32_t i = 0; i < kPairs; ++i) {
         ASSERT_TRUE(transfers.copyBytes(kernel, set, allocationLock, reinterpret_cast<uint64_t>(source.data()),
                                         reinterpret_cast<uint64_t>(copied.data()), 4, {}));
         ASSERT_TRUE(copy(region, bytes.data(), 4, true));
     }
-    EXPECT_EQ(gpu.allocations, 4u);
-    EXPECT_EQ(gpu.submissions, 12u);
+    EXPECT_EQ(gpu.allocations, kSlots);
+    EXPECT_EQ(gpu.submissions, kPairs * 2u);
     gpu.complete(gpu.sequence);
     EXPECT_EQ(copied, source);
     EXPECT_EQ(uploaded, bytes);
@@ -497,12 +514,13 @@ TEST_F(GM20BTransfer, ByteCopiesAndUploadsShareTheSlotsInOrder)
 
 TEST_F(GM20BTransfer, FailedUploadSlotDrainsChannelBeforeReuse)
 {
+    constexpr uint32_t kSlots = uint32_t(gm20b::TextureTransfers::kInitialSlots);
     std::array<uint8_t, 4> target{}, bytes{1, 2, 3, 4};
     const gm20b::TextureTransfer region{{reinterpret_cast<uint64_t>(target.data()), 4}, 1, 1, 1, 4};
     auto owner = std::make_shared<int>(7);
     std::weak_ptr<int> held = owner;
     gpu.completeOnSubmit = true;
-    for (uint32_t i = 0; i < 4; ++i)
+    for (uint32_t i = 0; i < kSlots; ++i)
         ASSERT_TRUE(copy(region, bytes.data(), 4, true, owner));
     owner.reset();
     gpu.semantic = {2, 0, 1, TegraGM20BFenceSemanticFailed};

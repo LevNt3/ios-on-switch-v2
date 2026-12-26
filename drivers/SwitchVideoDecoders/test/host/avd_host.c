@@ -65,6 +65,8 @@ static bool gFull, gPresentOn, gNativeOn, gEarlyCompletions;
 static uint32_t gFailFrom, gFailCount;  // jobs the fake engine cancels: a stalled one and those queued behind it
 static int gOpens, gSubmits, gRefused, gPresents, gPresentBad, gWaitRanges, gWidePresents, gWaits, gSurfaceWaits;
 static uint32_t gLastDstX, gLastDstY;
+static uint32_t gPresentHandles[64];
+static int gPresentHandleCount;
 static unsigned gNativeExports, gRecycled, gAlphaPresents[2];
 
 bool nvdec_service_wait(void)
@@ -282,6 +284,8 @@ int nvdec_present(NVDECClient *c, const TegraNVDECPresent *p)
         IOSurfaceUnlock(s, 0, NULL);
         gLastDstX = p->dst_x;
         gLastDstY = p->dst_y;
+        if (gPresentHandleCount < 64)
+            gPresentHandles[gPresentHandleCount++] = p->handle;
     } else {
         gPresentBad++;
     }
@@ -364,11 +368,12 @@ extern OSStatus VTTileDecompressionSessionDecodeTile(void *session, CMSampleBuff
                                                      VTInt32Size size, CVPixelBufferRef canvas, VTInt32Point offset,
                                                      VTDecodeFrameFlags flags, void *sourceRefCon,
                                                      VTDecodeInfoFlags *info);
+extern OSStatus VTTileDecompressionSessionFinishDelayedTiles(void *session);
 extern void VTTileDecompressionSessionInvalidate(void *session);
 
 typedef struct {
-    int answered, good;
-    uint32_t offsets[4][2];
+    atomic_int answered, good;
+    uint32_t offsets[8][2];
 } TileAnswers;
 
 static void tileOutput(void *refcon, void *sourceRefCon, VTInt32Point tile, VTInt32Size size, CVPixelBufferRef image,
@@ -377,12 +382,13 @@ static void tileOutput(void *refcon, void *sourceRefCon, VTInt32Point tile, VTIn
     (void)tile, (void)size, (void)image, (void)info;
     TileAnswers *a = refcon;
     const int i = (int)(intptr_t)sourceRefCon;
-    if (i >= 0 && i < 4) {
+    if (i >= 0 && i < 8) {
         a->offsets[i][0] = (uint32_t)offset.x;
         a->offsets[i][1] = (uint32_t)offset.y;
     }
-    a->answered++;
-    a->good += !status;
+    atomic_fetch_add(&a->answered, 1);
+    if (!status)
+        atomic_fetch_add(&a->good, 1);
 }
 
 // Clip A's parameter sets and its first picture as one length-prefixed sample.
@@ -468,8 +474,8 @@ static bool tileCheck(CFDictionaryRef spec, bool vic, char *line, size_t size)
         for (int i = 0; i < 4; i++)
             ok &= answers.offsets[i][0] == (uint32_t)((i & 1) * 512) &&
                   answers.offsets[i][1] == (uint32_t)((i >> 1) * 160);
-        ok &= answers.answered == 4 && answers.good == 4 && gSubmits - submits == 4 && gPresents - presents == 4 &&
-              gLastDstX == 512 && gLastDstY == 160;
+        ok &= atomic_load(&answers.answered) == 4 && atomic_load(&answers.good) == 4 && gSubmits - submits == 4 &&
+              gPresents - presents == 4 && gLastDstX == 512 && gLastDstY == 160;
         if (sample)
             CFRelease(sample);
         if (block)
@@ -484,8 +490,105 @@ static bool tileCheck(CFDictionaryRef spec, bool vic, char *line, size_t size)
     gPresentOn = false;
     CFRelease(format);
     snprintf(line, size, "tiles (VIC %s): create %d, %d answered, %d good, %d submits, %d presents, last at %u,%u",
-             vic ? "on" : "off", (int)created, answers.answered, answers.good, gSubmits - submits, gPresents - presents,
-             gLastDstX, gLastDstY);
+             vic ? "on" : "off", (int)created, atomic_load(&answers.answered), atomic_load(&answers.good),
+             gSubmits - submits, gPresents - presents, gLastDstX, gLastDstY);
+    return ok;
+}
+
+static bool asyncTileCheck(CFDictionaryRef spec, char *line, size_t size)
+{
+    static uint8_t sampleBytes[sizeof(kHEVCClipAData) + 64];
+    size_t bytes = 0;
+    CMVideoFormatDescriptionRef format = firstPicture(sampleBytes, &bytes);
+    if (!format) {
+        snprintf(line, size, "async tiles: no format description");
+        return false;
+    }
+    gPresentOn = true;
+    gPresentHandleCount = 0;
+    TileAnswers answers;
+    memset(&answers, 0, sizeof(answers));
+    void *session = NULL;
+    const int submits = gSubmits, presents = gPresents, waits = gWaits;
+    const OSStatus created = VTTileDecompressionSessionCreate(NULL, format, spec, tileOutput, &answers, &session);
+    bool ok = !created;
+    int submitWaits = 0, asyncFlags = 0, distinct = 0;
+    if (!created) {
+        CVPixelBufferRef canvas = NULL;
+        const void *keys[] = {kCVPixelBufferBytesPerRowAlignmentKey, kCVPixelBufferPlaneAlignmentKey,
+                              kCVPixelBufferIOSurfacePropertiesKey};
+        const int32_t align = 256;
+        CFNumberRef alignment = CFNumberCreate(NULL, kCFNumberSInt32Type, &align);
+        CFDictionaryRef surfaceProps =
+            CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        const void *values[] = {alignment, alignment, surfaceProps};
+        CFDictionaryRef attrs =
+            CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CVPixelBufferCreate(NULL, 800, 320, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &canvas);
+        CFRelease(attrs), CFRelease(surfaceProps), CFRelease(alignment);
+        CMBlockBufferRef block = NULL;
+        CMSampleBufferRef sample = NULL;
+        CMBlockBufferCreateWithMemoryBlock(NULL, sampleBytes, bytes, kCFAllocatorNull, NULL, 0, bytes, 0, &block);
+        CMSampleBufferCreateReady(NULL, block, format, 1, 0, NULL, 1, &bytes, &sample);
+        for (int i = 0; i < 8 && canvas && sample; i++) {
+            const VTInt32Point at = {(i & 1) * 512, ((i >> 1) & 1) * 160}, tile = {i & 1, (i >> 1) & 1};
+            const VTInt32Size tileSize = {288, 160};
+            VTDecodeInfoFlags info = 0;
+            ok &= !VTTileDecompressionSessionDecodeTile(session, sample, tile, tileSize, canvas, at,
+                                                        kVTDecodeFrame_EnableAsynchronousDecompression,
+                                                        (void *)(intptr_t)i, &info);
+            asyncFlags += (info & kVTDecodeInfo_Asynchronous) != 0;
+        }
+        submitWaits = gWaits - waits;
+        ok &= submitWaits == 0 && asyncFlags == 8;
+        ok &= !VTTileDecompressionSessionFinishDelayedTiles(session);
+        for (int i = 0; i < 8; i++)
+            ok &= answers.offsets[i][0] == (uint32_t)((i & 1) * 512) &&
+                  answers.offsets[i][1] == (uint32_t)(((i >> 1) & 1) * 160);
+        ok &= atomic_load(&answers.answered) == 8 && atomic_load(&answers.good) == 8 && gSubmits - submits == 8 &&
+              gPresents - presents == 8 && gPresentHandleCount == 8;
+        for (int i = 0; i < 4 && i < gPresentHandleCount; i++) {
+            bool seen = false;
+            for (int j = 0; j < i; j++)
+                seen |= gPresentHandles[j] == gPresentHandles[i];
+            distinct += !seen;
+        }
+        ok &= distinct == 4;
+        for (int i = 4; i < 8 && i < gPresentHandleCount; i++)
+            ok &= gPresentHandles[i] == gPresentHandles[i % 4];
+        VTTileDecompressionSessionInvalidate(session);
+        CFRelease(session);
+
+        // Invalidate without FinishDelayedTiles must still settle and emit every in-flight async tile.
+        TileAnswers invAnswers;
+        memset(&invAnswers, 0, sizeof(invAnswers));
+        void *invSession = NULL;
+        ok &= !VTTileDecompressionSessionCreate(NULL, format, spec, tileOutput, &invAnswers, &invSession);
+        if (invSession) {
+            for (int i = 0; i < 4 && canvas && sample; i++) {
+                const VTInt32Point at = {(i & 1) * 512, (i >> 1) * 160}, tile = {i & 1, i >> 1};
+                const VTInt32Size tileSize = {288, 160};
+                VTDecodeInfoFlags info = 0;
+                ok &= !VTTileDecompressionSessionDecodeTile(invSession, sample, tile, tileSize, canvas, at,
+                                                            kVTDecodeFrame_EnableAsynchronousDecompression,
+                                                            (void *)(intptr_t)i, &info);
+            }
+            VTTileDecompressionSessionInvalidate(invSession);
+            CFRelease(invSession);
+            ok &= atomic_load(&invAnswers.answered) == 4 && atomic_load(&invAnswers.good) == 4;
+        }
+        if (sample)
+            CFRelease(sample);
+        if (block)
+            CFRelease(block);
+        if (canvas)
+            CVPixelBufferRelease(canvas);
+    }
+    gPresentOn = false;
+    CFRelease(format);
+    snprintf(
+        line, size, "async tiles: create %d, %d answered, %d good, %d submit waits, %d async flags, %d rotated slots",
+        (int)created, atomic_load(&answers.answered), atomic_load(&answers.good), submitWaits, asyncFlags, distinct);
     return ok;
 }
 
@@ -632,10 +735,11 @@ int main(void)
     gFull = true;
     clip_check(ClipCheckHEVC, hevcSpec, hevcFull, sizeof(hevcFull));
     gFull = false;
-    char tiles[256], tilesOff[256];
-    const bool tilesOk =
-        tileCheck(hevcSpec, true, tiles, sizeof(tiles)) && tileCheck(hevcSpec, false, tilesOff, sizeof(tilesOff));
-    printf("%s\n%s\n", tiles, tilesOff);
+    char tiles[256], tilesOff[256], asyncTiles[256];
+    const bool tilesOk = tileCheck(hevcSpec, true, tiles, sizeof(tiles)) &&
+                         tileCheck(hevcSpec, false, tilesOff, sizeof(tilesOff)) &&
+                         asyncTileCheck(hevcSpec, asyncTiles, sizeof(asyncTiles));
+    printf("%s\n%s\n%s\n", tiles, tilesOff, asyncTiles);
     bool alphaOk = true;
     for (int32_t plane = -1; plane <= 2; plane += plane < 0 ? 1 : 2) {
         char alpha[256];

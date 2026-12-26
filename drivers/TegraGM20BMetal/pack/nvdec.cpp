@@ -2,6 +2,7 @@
 // nvdec (r7-raw): see nvdec.h. Method numbers: NVIDIA's class headers as Mesa ships them, through kits/SwitchGM20B (MIT).
 // Macros run through Mesa's Fermi MME simulator (src/nouveau/mme/mme_fermi_sim.c, MIT; third_party/mesa/libnouveau_mme.a).
 #include "nvdec.h"
+#include "../gm20b_util.h"
 #include "nvdec_methods.h"
 #ifdef NVDEC_TWOD
 #include "../fx/test/twod_sim.h"
@@ -67,10 +68,7 @@ constexpr uint32_t kListedIndices = 256;
 
 uint64_t Decoder::fnv(const void *p, size_t n, uint64_t h)
 {
-    const uint8_t *b = static_cast<const uint8_t *>(p);
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ b[i]) * 0x100000001b3ull;
-    return h;
+    return gm20b::fnv1a(p, n, h);
 }
 
 Decoder::Decoder(MapFn map, FILE *out) : map_(std::move(map)), out_(out)

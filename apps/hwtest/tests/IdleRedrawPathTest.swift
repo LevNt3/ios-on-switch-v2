@@ -76,11 +76,13 @@ struct IdleRedrawPathTest: GPUPathTest {
 
     /// Each object it makes timed, its work waited for, and the heap made volatile again
     func burst(_ gpu: GPU, _ heap: MTLHeap, _ calls: inout Calls) async throws {
-        let placed = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.width / 2, height: Self.height / 2, mipmapped: false
+        let placed = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            Self.width / 2,
+            Self.height / 2,
+            usage: [.renderTarget, .shaderRead],
+            storage: .private
         )
-        placed.storageMode = .private
-        placed.usage = [.renderTarget, .shaderRead]
         guard let inHeap = calls.timed("heap_texture", { heap.makeTexture(descriptor: placed) }) else {
             throw TestFailure("the heap made no texture")
         }
@@ -88,11 +90,7 @@ struct IdleRedrawPathTest: GPUPathTest {
         let shared = try calls.timed("buffer") { try gpu.buffer(1 << 20) }
         try await gpu.run { commands in
             for target in [inHeap, own] {
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, target)
             }
             let blit = commands.makeBlitCommandEncoder()!
             blit.fill(buffer: shared, range: 0 ..< shared.length, value: 0x5A)

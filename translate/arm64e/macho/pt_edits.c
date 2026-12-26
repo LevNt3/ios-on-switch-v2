@@ -1,28 +1,10 @@
+#include "macho_util.h"
 #include "pt_edits.h"
 
-#include <stdarg.h>
-#include <stdio.h>
 #include <string.h>
 
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
-{
-    if (err && errlen) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(err, errlen, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
+#define rd32 a64x_rd32
+#define fail a64x_fail
 
 static bool freed_word(const struct a64x_macho *m, const uint8_t *freed, uint64_t off)
 {

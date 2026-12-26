@@ -275,4 +275,28 @@ static inline bool xusb_hold_retained(const struct xusb_hold *hold)
     return hold->held && !hold->lost;
 }
 
+// Bounds-checked lookup into iOS 17's shadowed interrupter register sets (32 bytes = 8 dwords per set). Rejects
+// unaligned or cross-set accesses such as a 64-bit read/write starting at byte offset +28.
+static inline bool xhci_shadow_slot(uint64_t address, uint64_t cap_base, uint32_t runtime_offset,
+                                    uint32_t hw_interrupters, uint32_t apple_interrupters, uint32_t bytes,
+                                    uint32_t *set_out, uint32_t *word_out)
+{
+    if (!cap_base || hw_interrupters >= apple_interrupters || (bytes != 4u && bytes != 8u))
+        return false;
+    const uint64_t first = cap_base + runtime_offset + 0x20u;
+    const uint64_t from = first + 32ULL * hw_interrupters;
+    const uint64_t to = first + 32ULL * apple_interrupters;
+    if (address < from || address >= to)
+        return false;
+    const uint64_t at = address - first;
+    const uint32_t in_set = (uint32_t)(at % 32ULL);
+    if ((in_set & 3u) != 0u || in_set + bytes > 32u)
+        return false;
+    if (set_out)
+        *set_out = (uint32_t)(at / 32ULL);
+    if (word_out)
+        *word_out = in_set / 4u;
+    return true;
+}
+
 #endif

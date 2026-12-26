@@ -31,10 +31,7 @@ struct YcbcrP3MatrixTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         for matrix in ["P3_D65", "DCI_P3"] {
@@ -72,10 +69,7 @@ struct YcbcrP3MatrixTest: HWTest {
         IOSurfaceSetValue(surface, "IOSurfaceYCbCrMatrix" as CFString, matrix as CFString)
         let make = { (format: UInt) -> MTLTexture? in
             guard let pixelFormat = MTLPixelFormat(rawValue: format) else { return nil }
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: pixelFormat, width: w, height: h, mipmapped: false
-            )
-            d.usage = .shaderRead
+            let d = MTLTextureDescriptor.texture2D(pixelFormat, w, h, usage: .shaderRead)
             return gpu.device.makeTexture(descriptor: d, iosurface: surface, plane: 0)
         }
         guard let converted = make(arm.converted), let codes = make(arm.codes) else { return nil }
@@ -89,16 +83,10 @@ struct YcbcrP3MatrixTest: HWTest {
         let state = try gpu.render(fragment: "texel_read", format: .rgba32Float)
         let target = try gpu.texture(.rgba32Float, w, h)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(texture, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         let bytes = try await gpu.read(target, bytesPerPixel: 16)

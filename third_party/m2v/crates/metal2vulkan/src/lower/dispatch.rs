@@ -93,12 +93,15 @@
 use std::collections::BTreeSet;
 
 use crate::air::abi::{Builtin, ParamBinding, ParamRole};
-use crate::air::ir::{ArgIdx, Value};
+use crate::air::intrinsics::{AccessKind, AirIntrinsic, LlvmIntrinsic, Sync, TexOp};
+use crate::air::ir::{AddrSpace, ArgIdx, Callee, Inst, InstId, InstKind, Type as AirType, Value};
+use crate::budget::Meter;
 use crate::device::subgroup::{self, SimdClass, Tier};
 use crate::error::{Error, Feature, LowerFamily, Unsupported};
 use crate::lower::arith;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx};
+use crate::lower::simd::uniform::Uniformity;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::{DispatchKeys, PushField, SpecKey};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
@@ -393,6 +396,20 @@ pub struct DispatchPlan {
     /// dispatch's: an emulated mesh function under an object function, whose flat dispatch runs
     /// every object threadgroup's mesh grid ([`WrapperGroups`]).
     pub wrapper_groups: bool,
+    /// The kernel runs non-uniform `dispatchThreads:` grids in whole nominal threadgroups and masks
+    /// out-of-grid invocations against `DispatchRegion`'s `threads_per_grid`
+    /// (`LoweringInputs::mask_grid`).
+    pub mask_grid: bool,
+    /// Under `mask_grid`, out-of-grid invocations return early before the body (no workgroup
+    /// barriers and no compute derivatives).
+    pub mask_early_return: bool,
+    /// Under `mask_grid && !mask_early_return`, instructions guarded by `in_grid`: all non-`Thread`
+    /// side effects and all global/constant memory loads that are not workgroup-uniform in a
+    /// workgroup-uniform block.
+    pub masked_guards: BTreeSet<InstId>,
+    /// The kernel has at least one lifted cooperative imageblock slice and needs linear lane
+    /// index `lin` and workgroup size declared.
+    pub cooperative_slice: bool,
 }
 
 /// The words a flat grid adds: its thread's index, position, and early return, derived once for the
@@ -402,6 +419,12 @@ pub const FLAT_GRID_WORDS: u64 = 400;
 /// The words a folded variant adds: its threadgroup's index, position, and early return, derived
 /// once for the return and once more for each grid position parameter.
 pub const FOLDED_GROUPS_WORDS: u64 = 500;
+
+/// The words `mask_grid` adds at entry to compute `in_grid` and either return or store it.
+pub const MASK_GRID_WORDS: u64 = 160;
+
+/// The words each `in_grid`-guarded instruction adds.
+pub const MASK_GUARD_WORDS: u64 = 48;
 
 /// The dispatch family's module-scope objects: the kernel's, when the plan has one.
 #[derive(Clone, Debug, Default)]
@@ -458,11 +481,35 @@ fn reads_region(b: KernelBuiltin, tile_sized: bool) -> bool {
     b.reads_grid() || (tile_sized && b.follows_tile())
 }
 
+/// Whether the kernel body contains any barrier or compute derivative, which prevents `mask_grid`
+/// from returning out-of-grid invocations early before entering the body.
+pub(crate) fn has_barrier_or_deriv(cx: &SelectCx<'_>) -> bool {
+    cx.families.barrier.compute_derivatives
+        || cx.body.insts.values().any(|inst| {
+            matches!(
+                &inst.kind,
+                InstKind::Call(c)
+                    if matches!(
+                        c.callee,
+                        Callee::Air {
+                            op: AirIntrinsic::Sync(Sync::Barrier { .. }),
+                            ..
+                        }
+                    )
+            )
+        })
+}
+
 /// Plan the kernel's dispatch under subgroup tier `tier`: the local-size form (flattened in the
 /// Direct and Cluster32 tiers), the builtins it reads, and its facts. A kernel with compute
 /// derivatives is refused in the flattened tiers (`ComputeDerivativesWithSimd`): flattening
 /// destroys the 2D quad shape.
-pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Error> {
+pub fn plan_kernel(
+    cx: &mut SelectCx<'_>,
+    tier: Tier,
+    uniformity: Option<&Uniformity>,
+    m: &mut Meter,
+) -> Result<DispatchPlan, Error> {
     let local_size = match tier {
         Tier::Direct | Tier::Cluster32 => LocalSizeForm::Flat,
         _ => LocalSizeForm::Spec,
@@ -512,7 +559,8 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
         }
     }
     let tile_sized = tile_sized(cx);
-    let multi_region = builtins.any(|b| reads_region(b, tile_sized));
+    let mask_grid = cx.inputs.mask_grid && cx.stage == crate::pipeline::sym::Stage::Kernel;
+    let multi_region = builtins.any(|b| reads_region(b, tile_sized)) || mask_grid;
     // The answers of the builtins its own parameters read follow the pipeline's flag.
     if crate::lower::access::tile::is_tile(cx)
         && params.iter().any(|p| p.builtin.tile_sized_answer())
@@ -524,7 +572,7 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
     cx.facts.insert(RuntimeFact::ThreadsPerThreadgroup);
     cx.facts.insert(RuntimeFact::LocalSizeLimits);
     cx.facts.insert(RuntimeFact::IndirectGroupCount);
-    if local_size == LocalSizeForm::Flat {
+    if local_size == LocalSizeForm::Flat && !crate::lower::simd::sm53_direct_partial(cx) {
         let req = subgroup::requirement(tier, cx.stage, &cx.profile.fields().subgroup);
         cx.facts.insert(RuntimeFact::LocalSizeConstraint {
             multiple: req.local_size_multiple,
@@ -541,6 +589,15 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
     if folded_groups {
         cx.facts.insert(RuntimeFact::FoldedGroups);
     }
+    if mask_grid {
+        cx.facts.insert(RuntimeFact::MaskGrid);
+    }
+    let mask_early_return = mask_grid && !has_barrier_or_deriv(cx);
+    let masked_guards = if mask_grid && !mask_early_return {
+        collect_masked_guards(cx, uniformity, m)?
+    } else {
+        BTreeSet::new()
+    };
     Ok(DispatchPlan {
         local_size,
         builtins,
@@ -552,7 +609,107 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
         keys: SpecKey::dispatch_keys(cx.stage),
         folded_groups,
         wrapper_groups: crate::lower::mesh::wrapper_groups(&cx.families.mesh),
+        mask_grid,
+        mask_early_return,
+        masked_guards,
+        cooperative_slice: !cx.families.texture.lifted_slices.is_empty(),
     })
+}
+
+fn ptr_space(cx: &SelectCx<'_>, v: Value) -> Option<AddrSpace> {
+    match cx.value_ty(v).and_then(|t| cx.entry.module.types().get(t)) {
+        Some(AirType::Ptr { space }) => Some(*space),
+        _ => None,
+    }
+}
+
+fn is_non_thread_space(space: AddrSpace) -> bool {
+    space != AddrSpace::Thread
+}
+
+fn is_non_thread_ptr(cx: &SelectCx<'_>, v: Value) -> bool {
+    ptr_space(cx, v).is_some_and(is_non_thread_space)
+}
+
+fn is_masked_side_effect(cx: &SelectCx<'_>, inst: &Inst) -> bool {
+    match &inst.kind {
+        InstKind::Store { ptr, .. } => is_non_thread_ptr(cx, *ptr),
+        InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } => true,
+        InstKind::Call(call) => match &call.callee {
+            Callee::Air { op, .. } => match op {
+                AirIntrinsic::Atomic(_) | AirIntrinsic::AsyncCopy(_) => true,
+                AirIntrinsic::Coherent(c) => c.kind == AccessKind::Store,
+                AirIntrinsic::Texture(t) => matches!(
+                    t.op,
+                    TexOp::Atomic(_) | TexOp::Write | TexOp::WriteImageblockSlice
+                ),
+                _ => false,
+            },
+            Callee::Llvm { op, .. } => matches!(
+                op,
+                LlvmIntrinsic::Memset { dst, .. }
+                    | LlvmIntrinsic::Memcpy { dst, .. }
+                    | LlvmIntrinsic::Memmove { dst, .. }
+                    if is_non_thread_space(*dst)
+            ),
+            Callee::Direct(_) | Callee::Indirect { .. } | Callee::UnknownIntrinsic(_) => true,
+        },
+        _ => false,
+    }
+}
+
+fn is_masked_load(cx: &SelectCx<'_>, inst: &Inst, block_uniform: bool, u: &Uniformity) -> bool {
+    let unsafe_ptr = |p: Value| !(block_uniform && u.is_uniform_value(cx.entry, p));
+    match &inst.kind {
+        InstKind::Load { ptr, .. } => is_non_thread_ptr(cx, *ptr) && unsafe_ptr(*ptr),
+        InstKind::Call(call) => match &call.callee {
+            Callee::Air {
+                op: AirIntrinsic::Coherent(c),
+                ..
+            } if c.kind == AccessKind::Load => call
+                .args
+                .first()
+                .map_or(true, |&p| is_non_thread_ptr(cx, p) && unsafe_ptr(p)),
+            Callee::Llvm {
+                op: LlvmIntrinsic::Memcpy { src, .. } | LlvmIntrinsic::Memmove { src, .. },
+                ..
+            } if is_non_thread_space(*src) => call.args.get(1).map_or(true, |&p| unsafe_ptr(p)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_masked_guards(
+    cx: &SelectCx<'_>,
+    uniformity: Option<&Uniformity>,
+    m: &mut Meter,
+) -> Result<BTreeSet<InstId>, Error> {
+    let owned = match uniformity {
+        Some(_) => None,
+        None => Some(Uniformity::of(cx.entry, cx.body, m)?),
+    };
+    let u = uniformity
+        .or(owned.as_ref())
+        .expect("uniformity computed above");
+    let mut guards = BTreeSet::new();
+    for (b, _) in cx.body.blocks.iter() {
+        // Lifted slice arms run cooperatively across every thread in the workgroup on behalf of
+        // thread (0, 0, 0), which is always in-grid for every dispatched workgroup.
+        if cx.families.texture.lifted_slice_arms.contains(&b) {
+            continue;
+        }
+        let block_uniform = u.is_uniform(b);
+        for (id, inst) in cx.body.block_insts(b) {
+            if is_masked_side_effect(cx, inst) || is_masked_load(cx, inst, block_uniform, u) {
+                guards.insert(id);
+            }
+        }
+    }
+    if let Some(u) = owned {
+        m.release(u.ledger_bytes());
+    }
+    Ok(guards)
 }
 
 /// Plan a used dispatch builtin parameter of a kernel: a builtin the family derives, of a type
@@ -608,6 +765,28 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         });
         fb.if_(&mut (), past, leave, None)?;
     }
+    if plan.mask_grid {
+        let decl: &crate::lower::emit::Declared = cx.decl;
+        let Some(decl) = decl.families.dispatch.kernel.as_ref() else {
+            return Err(cx.fail("mask_grid without its kernel's declarations"));
+        };
+        let inside =
+            decl.compute_in_grid(fb, &mut |fb| cx.push_field(fb, PushField::DispatchRegion))?;
+        if plan.mask_early_return {
+            let past = fb.unary(UnOp::LogicalNot, inside)?;
+            let leave: ArmFn<'_, ()> = Box::new(|fb, _| {
+                fb.ret(None)?;
+                Ok(ArmEnd::Exits)
+            });
+            fb.if_(&mut (), past, leave, None)?;
+        } else {
+            let Some(g) = decl.in_grid else {
+                return Err(cx.fail("mask_grid without its in_grid variable"));
+            };
+            let p = fb.module().global_value(g)?;
+            fb.store(p, inside, MemAccess::default())?;
+        }
+    }
     let entry = cx.entry;
     for p in &plan.params {
         let binding = entry.ep.params.iter().find(|b| b.param == p.param);
@@ -654,6 +833,37 @@ fn param_value(
         Some(x) => Ok(x),
         None => Err(cx.fail(format!("parameter {} has no projection", b.param))),
     }
+}
+
+/// The kernel's `in_grid` flag under `mask_grid && !mask_early_return`.
+pub fn in_grid(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+    let decl: &crate::lower::emit::Declared = cx.decl;
+    let Some(g) = decl.families.dispatch.kernel.as_ref().and_then(|k| k.in_grid) else {
+        return Err(cx.fail("in_grid outside a masked kernel"));
+    };
+    let p = fb.module().global_value(g)?;
+    fb.load(p, MemAccess::default())
+}
+
+/// The linear invocation index (`0..N-1`) and total workgroup thread count `N` for cooperative
+/// workgroup loops (lifted imageblock slices).
+pub fn workgroup_lane_and_size(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+) -> BResult<(SValue, SValue)> {
+    let decl: &crate::lower::emit::Declared = cx.decl;
+    let Some(decl) = decl.families.dispatch.kernel.as_ref() else {
+        return Err(cx.fail("workgroup_lane_and_size outside a kernel"));
+    };
+    let lane = decl.lin(fb)?;
+    let size = match decl.flat_size {
+        Some(sn) => fb.module().const_value(sn)?,
+        None => {
+            let s3 = decl.size3(fb)?;
+            KernelDecl::volume(fb, s3)?
+        }
+    };
+    Ok((lane, size))
 }
 
 /// The kernel's thread position in the grid (a `uvec3`), derived in the open block: what a
@@ -727,6 +937,8 @@ pub struct KernelDecl {
     uvec3: TypeId,
     /// `sx, sy, sz`.
     size: [ConstId; 3],
+    /// `sn = sx·sy·sz` under [`LocalSizeForm::Flat`].
+    flat_size: Option<ConstId>,
     /// `MultiRegion`, when the kernel reads a grid builtin.
     multi_region: Option<ConstId>,
     local_id: Option<GlobalId>,
@@ -739,6 +951,9 @@ pub struct KernelDecl {
     /// The words the entry wrapper stores the threadgroup's position and grid into
     /// ([`DispatchPlan::wrapper_groups`]), with the dispatch's own builtins it reads.
     wrapper: Option<WrapperGroups>,
+    /// Under `mask_grid && !mask_early_return`, the `Private bool` holding whether the invocation
+    /// is inside `threads_per_grid`.
+    in_grid: Option<GlobalId>,
 }
 
 /// The threadgroup position and grid of a kernel whose entry wrapper computes them
@@ -811,25 +1026,28 @@ impl Needs {
             };
         }
         let has = |b| dp.builtins.contains(b);
-        let local_pos = has(K::ThreadPositionInThreadgroup) || has(K::ThreadPositionInGrid);
+        let local_pos =
+            dp.mask_grid || has(K::ThreadPositionInThreadgroup) || has(K::ThreadPositionInGrid);
         // A folded variant counts its threadgroup from its workgroup's position and the
         // dispatch's size, whatever builtins it reads.
         let folded = dp.folded_groups;
         // A tile function derives its position from `lin` in every tier.
-        let lin = [
-            K::ThreadIndexInThreadgroup,
-            K::ThreadIndexInSimdgroup,
-            K::SimdgroupIndexInThreadgroup,
-            K::ThreadIndexInQuadgroup,
-            K::QuadgroupIndexInThreadgroup,
-        ]
-        .into_iter()
-        .any(has)
+        let lin = dp.cooperative_slice
+            || [
+                K::ThreadIndexInThreadgroup,
+                K::ThreadIndexInSimdgroup,
+                K::SimdgroupIndexInThreadgroup,
+                K::ThreadIndexInQuadgroup,
+                K::QuadgroupIndexInThreadgroup,
+            ]
+            .into_iter()
+            .any(has)
             || (local_pos && (dp.local_size == LocalSizeForm::Flat || dp.tile));
         Needs {
             lin,
             local_pos,
             workgroup_id: folded
+                || dp.mask_grid
                 || has(K::ThreadPositionInGrid)
                 || has(K::ThreadgroupPositionInGrid),
             num_workgroups: folded || has(K::ThreadsPerGrid) || has(K::ThreadgroupsPerGrid),
@@ -891,9 +1109,10 @@ impl KernelDecl {
         ]
         .map(|(k, d)| mb.spec(k, u32_, ConstBits(u64::from(d))));
         let size = [sx?, sy?, sz?];
-        match dp.local_size {
+        let flat_size = match dp.local_size {
             LocalSizeForm::Spec => {
                 mb.workgroup_size(size[0], size[1], size[2])?;
+                None
             }
             LocalSizeForm::Flat => {
                 let n = u64::from(dx) * u64::from(dy) * u64::from(dz);
@@ -903,8 +1122,9 @@ impl KernelDecl {
                     bits: ConstBits(1),
                 })?;
                 mb.workgroup_size(sn, one, one)?;
+                Some(sn)
             }
-        }
+        };
         let multi_region = if dp.multi_region {
             let b = mb.ty(Type::Bool)?;
             Some(mb.spec(
@@ -934,6 +1154,12 @@ impl KernelDecl {
         } else {
             None
         };
+        let in_grid = if dp.mask_grid && !dp.mask_early_return {
+            let b = mb.ty(Type::Bool)?;
+            Some(mb.plain_global(StorageClass::Private, b, None)?)
+        } else {
+            None
+        };
         let mut var = |on: bool, b: crate::spv::BuiltIn, ty: TypeId| -> BResult<Option<GlobalId>> {
             if on {
                 mb.builtin(b, IoDir::Input, ty).map(Some)
@@ -956,6 +1182,7 @@ impl KernelDecl {
             folded_groups: dp.folded_groups,
             uvec3,
             size,
+            flat_size,
             multi_region,
             local_id: var(
                 needs.local_pos && !flat && !dp.tile,
@@ -969,6 +1196,7 @@ impl KernelDecl {
             subgroup_size: var(subgroups, B::SubgroupSize, u32_)?,
             subgroup_local: var(subgroups, B::SubgroupLocalInvocationId, u32_)?,
             wrapper,
+            in_grid,
         })
     }
 
@@ -1195,6 +1423,41 @@ impl KernelDecl {
         let base = fb.select(mr, base, zero)?;
         let l = fb.select(mr, nominal, s)?;
         Ok((Some(base), l))
+    }
+
+    /// Whether this invocation's global thread position is within `DispatchRegion`'s
+    /// `threads_per_grid` under `MultiRegion == 1`, or `true` under `MultiRegion == 0`.
+    fn compute_in_grid(
+        &self,
+        fb: &mut FunctionBuilder<'_>,
+        region: &mut RegionFn<'_>,
+    ) -> BResult<SValue> {
+        let bool_ = fb.module().ty(Type::Bool)?;
+        let true_c = fb.module().constant(Constant::Scalar {
+            ty: bool_,
+            bits: ConstBits(1),
+        })?;
+        let true_v = fb.module().const_value(true_c)?;
+        let Some((mr, grid)) = self.region_threads(fb, region)? else {
+            return Ok(true_v);
+        };
+        let (base, l) = self.region(fb, region)?;
+        let g = self.group_pos(fb, base)?;
+        let first = fb.binary(BinOp::IMul, g, l)?;
+        let local = self.local_pos(fb)?;
+        let pos = fb.binary(BinOp::IAdd, first, local)?;
+        let mut inside = true_v;
+        for axis in 0..3u32 {
+            let p = fb.composite_extract(pos, &[axis])?;
+            let n = fb.composite_extract(grid, &[axis])?;
+            let lt = fb.binary(BinOp::ULessThan, p, n)?;
+            inside = if axis == 0 {
+                lt
+            } else {
+                fb.binary(BinOp::LogicalAnd, inside, lt)?
+            };
+        }
+        fb.select(mr, inside, true_v)
     }
 
     /// `threads_per_grid` under `MultiRegion`: `region[1].xyz`.

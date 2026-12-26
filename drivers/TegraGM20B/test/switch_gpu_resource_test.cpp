@@ -5,8 +5,6 @@
 #include <array>
 #include <gtest/gtest.h>
 
-extern thread_call_t switch_event_call;
-
 struct switch_gpu_backing {
 	unsigned refs = 1, readers = 0, writers = 0;
 };
@@ -53,9 +51,12 @@ void finished(void *context, uint64_t cookie, int result)
 void runReady()
 {
 	unsigned limit = 0;
-	while (switch_event_call && switch_event_call->pending.exchange(false)) {
+	for (;;) {
+		auto *call = switch_event_call.load(std::memory_order_acquire);
+		if (!call || !call->pending.exchange(false))
+			break;
 		ASSERT_LT(++limit, 1000u);
-		switch_event_call->fn(switch_event_call->arg, nullptr);
+		call->fn(call->arg, nullptr);
 	}
 }
 

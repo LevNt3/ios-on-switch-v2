@@ -156,7 +156,9 @@ struct Channel {
                                                            {mme::kIcbDrawIndexed, mme::kIcbDrawIndexedProgram},
                                                            {mme::kIcbPatches, mme::kIcbPatchesProgram},
                                                            {mme::kAmplify, mme::kAmplifyProgram},
-                                                           {mme::kAmplifyIndexed, mme::kAmplifyIndexedProgram}};
+                                                           {mme::kAmplifyIndexed, mme::kAmplifyIndexedProgram},
+                                                           {SWITCH_GM20B_MACRO_BIND_SET0, mme::kBindSet0Program},
+                                                           {SWITCH_GM20B_MACRO_BIND_CBUF, mme::kBindCbufProgram}};
         const auto found = programs.find(slot);
         ASSERT_NE(found, programs.end()) << "macro " << slot;
         std::vector<mme_fermi_inst> decoded(found->second.size);
@@ -481,6 +483,39 @@ TEST_F(DeviceIcb, AnExecuteUnderAmplificationDrawsItsRangeOncePerAmplification)
     const uint32_t ids[] = {0, 0, 1, 1, 0, 1};
     for (size_t i = 0; i < c.draws.size(); i++)
         EXPECT_EQ(c.draws[i].amplification, ids[i]) << i;
+}
+
+TEST_F(DeviceIcb, AnExecuteUnderInstancedAmplificationDoublesInstancesAndResetsScratch)
+{
+    gm20b::RuntimeRecord r = amplifying(0x1cb9);
+    r.pipeline.flags |= gm20b::PipelineAmplificationInstanced;
+    std::string why;
+    gm20b::Pipeline *pl = dev.addRecord(r, false, why);
+    ASSERT_NE(pl, nullptr) << why;
+    for (uint32_t i = 0; i < 2; i++)
+        gm20b::icb::draw(reinterpret_cast<uint32_t *>(slots.cpu) + i * gm20b::icb::kSlotWords, i,
+                         {kTriangle, 3, 1, 3 * i, 0});
+    const Channel two = pass(pl, [&](gm20b::RenderEncoder &e) {
+        const uint32_t none[gm20b::RenderEncoder::kAmplificationMaps] = {};
+        e.setAmplification(2, none, none);
+        const char *refused = nullptr;
+        EXPECT_TRUE(e.executeSlots(execute(0, 2, gm20b::icb::kSlotWords, kTriangle), &refused))
+            << (refused ? refused : "");
+    });
+    EXPECT_EQ(two.draws.size(), 2u) << two.summary();
+    EXPECT_EQ(two.begins, (std::vector<uint32_t>{0u, 0x4000000u, 0u, 0x4000000u})) << two.summary();
+    EXPECT_EQ(two.scratch.words[SWITCH_GM20B_SCRATCH_FETCH_ICB], uint32_t(SWITCH_GM20B_FETCH_ICB_NONE));
+
+    const Channel one = pass(pl, [&](gm20b::RenderEncoder &e) {
+        const uint32_t none[gm20b::RenderEncoder::kAmplificationMaps] = {};
+        e.setAmplification(1, none, none);
+        const char *refused = nullptr;
+        EXPECT_TRUE(e.executeSlots(execute(0, 2, gm20b::icb::kSlotWords, kTriangle), &refused))
+            << (refused ? refused : "");
+    });
+    EXPECT_EQ(one.draws.size() - two.draws.size(), 2u) << one.summary();
+    EXPECT_EQ(one.begins.size() - two.begins.size(), 2u) << one.summary();
+    EXPECT_EQ(one.scratch.words[SWITCH_GM20B_SCRATCH_FETCH_ICB], uint32_t(SWITCH_GM20B_FETCH_ICB_NONE));
 }
 
 // An execute of a state that fetches the colour it writes through the texture unit: each command a primitive at a time

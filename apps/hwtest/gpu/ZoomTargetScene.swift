@@ -22,11 +22,7 @@ public enum ZoomTargetScene {
         -> String
     {
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .store
+            let pass = GPU.pass(target, clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
             pass.colorAttachments[1].texture = scratch
             pass.colorAttachments[1].loadAction = .clear
             pass.colorAttachments[1].storeAction = .dontCare
@@ -49,11 +45,7 @@ public enum ZoomTargetScene {
     public static func redraw(_ gpu: GPU, _ target: MTLTexture) async throws -> String {
         let solid = try gpu.render(fragment: "solid_fragment", format: .bgra8Unorm)
         return try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load))!
             encoder.setRenderPipelineState(solid)
             let x0 = Float(512) / Float(width) * 2 - 1, x1 = Float(1280) / Float(width) * 2 - 1
             let y0 = 1 - Float(1088) / Float(height) * 2, y1 = 1 - Float(512) / Float(height) * 2

@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#include <stddef.h>
-#include <stdint.h>
+#include "test_support.h"
 
 extern int switch_bssid_native_attach(void *, void *);
 extern void switch_bssid_native_detach(void *, void *);
@@ -16,13 +15,20 @@ struct switch_bssid_slot {
 };
 
 static struct {
-    _Alignas(4) uint8_t wlc[0x280], pub[0x120], module[44], primary[952], secondary[952], information[48], object[36], key[64];
+    _Alignas(4) uint8_t wlc[0x280], pub[0x120], module[44], primary[952], secondary[952],
+        information[48], object[36], key[64];
     struct switch_bssid_slot slots[64];
     unsigned allocations, frees, writes, invalid;
 } switch_bssid_fixture;
 
-#define SWITCH_REQUIRE(condition) do { if (!(condition)) return __LINE__; } while (0)
-enum { SWITCH_CUBBY = 944, SWITCH_RECEIVER = 9, SWITCH_KEY_SLOT = 14, SWITCH_BSSID = 41, SWITCH_PRIMARY = 62, SWITCH_CASES = 11 };
+enum {
+    SWITCH_CUBBY = 944,
+    SWITCH_RECEIVER = 9,
+    SWITCH_KEY_SLOT = 14,
+    SWITCH_BSSID = 41,
+    SWITCH_PRIMARY = 62,
+    SWITCH_CASES = 11
+};
 
 static void switch_bssid_pointer(uint8_t *base, unsigned offset, void *value)
 {

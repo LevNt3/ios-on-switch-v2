@@ -71,6 +71,10 @@ TEST(SwitchFalconParse, RejectsDamagedImages)
     fw = image();
     put32(fw, 0x44, 0);
     EXPECT_FALSE(switch_falcon_parse(fw.data(), fw.size(), &parsed));
+    fw = image();
+    put32(fw, 16, 0x104);
+    put32(fw, 20, 0x6fc);
+    EXPECT_FALSE(switch_falcon_parse(fw.data(), fw.size(), &parsed));
 }
 
 std::map<uint32_t, uint32_t> gRegisters;
@@ -127,6 +131,46 @@ TEST(SwitchFalconBoot, ReportsScrubbingThatNeverEnds)
     char text[160];
     EXPECT_NE(std::string(switch_falcon_state(gEngine, text, sizeof(text))).find("CPUCTL"), std::string::npos);
 }
+
+TEST(SwitchFalconBoot, RejectsUnalignedFirmwareAddress)
+{
+    gWrites.clear();
+    gScrubbing = false;
+    const auto fw = image();
+    switch_falcon_image parsed;
+    ASSERT_TRUE(switch_falcon_parse(fw.data(), fw.size(), &parsed));
+    EXPECT_EQ(switch_falcon_load(gEngine, 0x80000004, &parsed), SWITCH_FALCON_DMA);
+    EXPECT_TRUE(gWrites.empty());
+    parsed.bin_data = 0x104;
+    EXPECT_EQ(switch_falcon_load(gEngine, 0x80000000, &parsed), SWITCH_FALCON_DMA);
+    EXPECT_TRUE(gWrites.empty());
+}
+
+TEST(SwitchFalconStall, TruncatesCleanlyAcrossSmallBuffers)
+{
+    for (size_t cap : {size_t(1), size_t(8), size_t(32), size_t(128), size_t(256), size_t(512)}) {
+        gRegisters.clear();
+        gRegisters[SWITCH_FALCON_CPUCTL] = 0x10;
+        gRegisters[SWITCH_FALCON_TRACEIDX] = 4u << 16;
+        gRegisters[SWITCH_FALCON_TRACEPC] = 0x1234;
+        gRegisters[SWITCH_FALCON_ICD_RDATA] = 0x5678;
+        std::vector<char> buf(cap + 16, '\x7f');
+        const char *result = switch_falcon_stall(gEngine, buf.data(), cap);
+        EXPECT_EQ(result, buf.data());
+        EXPECT_LT(strlen(buf.data()), cap);
+        for (size_t i = cap; i < buf.size(); ++i)
+            EXPECT_EQ(buf[i], '\x7f') << "overflow past cap=" << cap << " at " << i;
+    }
+    gRegisters.clear();
+    gRegisters[SWITCH_FALCON_CPUCTL] = 0x10;
+    gRegisters[SWITCH_FALCON_TRACEIDX] = 4u << 16;
+    gRegisters[SWITCH_FALCON_TRACEPC] = 0x1234;
+    gRegisters[SWITCH_FALCON_ICD_RDATA] = 0x5678;
+    char full[512];
+    const std::string text = switch_falcon_stall(gEngine, full, sizeof(full));
+    EXPECT_NE(text.find("trace(4)"), std::string::npos);
+    EXPECT_NE(text.find("PC/SP"), std::string::npos);
+}
 }  // namespace
 
 extern "C" uint32_t switch_mmio_model_read32(uintptr_t address)
@@ -153,6 +197,11 @@ extern "C" uint64_t mach_absolute_time(void)
 extern "C" void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
 {
     *deadline = gNow + (uint64_t)interval * scale;
+}
+
+extern "C" void delay_for_interval(uint32_t interval, uint32_t scale)
+{
+    gNow += (uint64_t)interval * scale;
 }
 
 extern "C" uintptr_t ml_io_map(uintptr_t phys_addr, uintptr_t)

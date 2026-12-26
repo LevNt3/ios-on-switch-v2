@@ -357,6 +357,10 @@
       "decl": "IOReturn native_legacy_frame_info_enqueue(void *userClient, const void *entry, uint32_t bytes)",
       "doc": "IOMobileFramebufferUserClient's frame-info enqueue: one entry on the client's type 3 IOSharedDataQueue (0x1040 bytes, made for every client), which notifies the client's port when it was empty; kIOReturnNoSpace when full (24B119 panics instead if the client asked for that). 0 without a queue."
     },
+    "native_legacy_relbuf_notify": {
+      "decl": "IOReturn native_legacy_relbuf_notify(void *display, uint32_t swapId, uint64_t time1, uint64_t time2)",
+      "doc": "IOMobileGraphicsFamily's release-buffer sender (24B119): {swap id, time1, time2} as five words to every client on the framebuffer's type 7 list (enabled with EnableNotifications), with kIOUserNotifyOptionCanDrop; a failed send is logged by the family and answered 0xe00002eb, an empty list 0. A J181's pipe calls it before each frame boundary with the boundary as both times. 21H461 has no type 7."
+    },
     "native_legacy_set_display_refresh_properties": {
       "decl": "bool native_legacy_set_display_refresh_properties(void *display)",
       "doc": "IOMobileFramebufferLegacy::setDisplayRefreshProperties: publishes IOMFBDisplayRefresh (the six refresh-interval numbers QuartzCore's AppleDisplay::update_display_limits reads) from the timing getter, which it passes internalDisplay. Apple's UnifiedPipeline calls it from its own hardware start; false when the getter or the dictionary fails."

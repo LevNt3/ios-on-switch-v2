@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 namespace gm20b {
 
@@ -102,12 +103,23 @@ inline void viewportPixels(const double vp[4], const ScissorBox &sc, uint32_t ar
 // Indices 1 .. count - 1 of the encoder's viewports and scissors (index 0 is the encoder's own): their words, what they
 // cover, and which of them the next draw writes
 struct ViewportArray {
+    struct Extra {
+        uint32_t viewport[kMaxViewports][8] = {};
+        double vp[kMaxViewports][4] = {};
+        ScissorBox scissor[kMaxViewports];
+    };
+
     uint32_t viewports = 1, scissors = 1;
-    uint32_t viewport[kMaxViewports][8] = {};
-    double vp[kMaxViewports][4] = {};
-    ScissorBox scissor[kMaxViewports];
     uint32_t dirtyViewports = 0, dirtyScissors = 0;
     uint32_t swizzled = 1;  // a turned pass: the indices whose clip-space swizzle is the turn (index 0 at its start)
+    std::unique_ptr<Extra> extra;
+
+    Extra &ensure()
+    {
+        if (!extra)
+            extra = std::make_unique<Extra>();
+        return *extra;
+    }
 
     void reset()
     {

@@ -22,9 +22,7 @@ struct PlanarRenderThenSampleTest: HWTest {
     var timeout: TimeInterval { 120 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         return await Self.outcome(gpu)
     }
 
@@ -76,12 +74,8 @@ struct PlanarRenderThenSampleTest: HWTest {
                 checks.append(("\(f.key): render's texels an M4 Max's within 0.001", spotOff == 0))
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: kept)
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics, checks: checks, fitLogLimit: 720, fitLogKeeping: kept
+        )
     }
 }

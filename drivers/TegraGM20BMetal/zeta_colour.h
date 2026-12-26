@@ -41,30 +41,13 @@ inline uint32_t zetaColourFormat(uint32_t format)
 // stencil; several: each pixel's `pick` sample's stencil, Zero and Last the args' fixed one); null for none
 inline const char *stencilColourState(uint32_t format, uint32_t samples, StencilSample pick)
 {
-    const bool s8 = format == 253;
-    if (!s8 && format != 260)
-        return nullptr;
-    if (samples == 1)
-        return pick != StencilSample::Zero ? nullptr
-               : s8                        ? "raw.stencil_bits.stencil_bits_s8_colour_frag"
-                                           : "raw.stencil_bits.stencil_bits_d32fs8_colour_frag";
-    switch (pick) {
-    case StencilSample::Zero:
-    case StencilSample::Last:
-        return s8 ? "raw.stencil_bits.stencil_bits_ms_s8_colour_frag"
-                  : "raw.stencil_bits.stencil_bits_ms_d32fs8_colour_frag";
-    case StencilSample::LeastDepth:
-        return s8 ? nullptr : "raw.stencil_bits.stencil_bits_ms_d32fs8_min_colour_frag";
-    case StencilSample::GreatestDepth:
-        return s8 ? nullptr : "raw.stencil_bits.stencil_bits_ms_d32fs8_max_colour_frag";
-    }
-    return nullptr;
+    return stencilStateFor(format, samples, pick, true);
 }
 
 // Whether the one-draw route writes zeta `z`
 template <typename Texture> bool zetaColourWrites(const Texture &z)
 {
-    return zetaColourFormat(z.format) && z.samples == 1 && !z.comptags;
+    return zetaColourFormat(z.format) && z.samples == 1;
 }
 
 // Zeta `z`'s memory as a colour target of `format`, rendered through a pool image

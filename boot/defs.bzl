@@ -1,7 +1,7 @@
 """//boot:package, the Hekate boot entry, one action per step. Each step reads only what it needs, so an edit reruns
 only the steps it reaches:
 
-    boot_args.py ............................ boot-args.txt
+    ctx.actions.write ....................... boot-args.txt
     overlay.py plan  (manifest) ............. overlay-plan.json
     adt_edit.py      (board ADT, Apple's tree of the IPSW's iPad, plan, iOS 27 cache list, the roles' trust modules)
                                          ...... ios.adt
@@ -10,34 +10,38 @@ only the steps it reaches:
     build_native_loader.py layout (kernel, ADT, bundle, seed, boot-args)
                                          ...... plan.json, the window's 1 MiB LZ4 blocks in 128 shards (by the MiB
                                                 each starts in)
-    lz4 -12, one action per shard ........... each shard's blocks compressed and checked (an unchanged shard is a
-                                               cache hit: a driver edit recompresses the native kernel's few blocks,
-                                               a boot-arg, ADT or trust cache edit the tail's)
+    lz4_shard / lz4 -12, one action per shard ... each shard's blocks compressed and checked (an unchanged shard is a
+                                                cache hit: a driver edit recompresses the native kernel's few blocks,
+                                                a boot-arg, ADT or trust cache edit the tail's)
     build_native_loader.py join ............. layout.h, runs.h, kernel-window.bin, constants.json
     clang -c, one per loader source ......... loader objects (the window's constants only for those including them)
     loader_link.py ........................... loader.uboot.bin
-    boot_script.py ........................... the boot script (u-boot-script.txt with the window's constants)
-    bl33.py patch (once) / stage ............. bl33.bin: U-Boot, the script, loader, exporter and DTB in their slots,
-                                               the window
+    bl33.py patch (once) / stage ............. bl33.bin + boot-script.txt: U-Boot, the script, loader, exporter and DTB
+                                               in their slots, the window
     overlay.py tree  (plan, overlay files) .. overlay/
-    cp ...................................... ios/ (the directory //deploy:sd, //install:sd and //boot:snapshot take)
+    cp -c ................................... ios/ (the directory //deploy:sd, //install:sd and //boot:snapshot take)
 
 So an overlay plist edit reruns the overlay tree and the final copy; a driver edit reruns the kernel's steps from the
-layout on (the shards it changed, four loader objects, the link, the boot script, the bl33 stage and the copy); a
-built-in boot-arg edit reruns from the layout on, but compresses only the window's tail. The Python steps run on the
-hermetic interpreter and need nothing of Xcode; the loader's compiles do (Xcode's clang, the declared host input).
+layout on (the shards it changed, four loader objects, the link, the bl33 stage and the copy); a built-in boot-arg edit
+reruns from the layout on, but compresses only the window's tail. The Python steps run on the hermetic interpreter and
+need nothing of Xcode; the loader's compiles do (Xcode's clang, the declared host input).
 
 Under --//install:prebuilt=release the release's loader takes the place of the compiles and the link, and bl33 stage
 refuses it unless this window's constants.json (everything the loader compiles in) equals the one it was built for.
 """
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load("@xcode//:defs.bzl", "DEVELOPER_DIR", "XCODE_TOOLCHAIN")
 load("//ipsw:defs.bzl", "PretranslatedPinsInfo")
 load("//ipsw:ipsw.bzl", "ios_version", "kernel_virt_base", "os_volume_uuid")
 load("//ipsw:pins.bzl", "IPSWS")
 
 # Xcode's tools: macOS only, here or on a Mac remote worker with the same Xcode (the key includes @xcode//:identity).
 _XCODE_EXECUTION = {"requires-darwin": ""}
+
+# Apple's AppleKeyStore takes a shared Data volume from this word or from the ADT's /filesystems e-apfs. e-apfs would
+# also put apfs.kext in its enhanced mode ("enhanced apfs is enabled"), which has never run on this hardware.
+_BOOT_ARGS = "-apfs_shared_datavolume\n"
 
 # The loader is freestanding AArch64 code entered by U-Boot's bootm with the MMU and caches off (boot/loader).
 # PROBE_QUIET: the shared handoff probe draws nothing and skips its FDT CRC/walk unless it refuses (the loader checks
@@ -61,16 +65,13 @@ LOADER_COPTS = [
 # -v in bootargs.txt gives the text console in debug (the loader sets Video.v_display to text); release never does.
 _VERBOSE_CONSOLE = {"debug": "-DSWITCH_VERBOSE_CONSOLE=1", "release": "-DSWITCH_VERBOSE_CONSOLE=0"}
 
-# The shell that runs an Xcode tool: DEVELOPER_DIR from @xcode//:xcode.env (its first argument), then the tool.
-_XCODE_SHELL = 'DEVELOPER_DIR="$(/usr/bin/sed -n "s/^DEVELOPER_DIR=//p" "$1")"; export DEVELOPER_DIR; shift; exec "$@"'
-
-def _xcode(ctx, tool, arguments, inputs, outputs, mnemonic, message):
-    ctx.actions.run_shell(
-        command = _XCODE_SHELL,
-        arguments = [ctx.file.xcode_env.path, tool] + arguments,
-        inputs = depset(inputs + [ctx.file.xcode_env, ctx.file.xcode_identity]),
+def _xcode_clang(ctx, arguments, inputs, outputs, mnemonic, message):
+    ctx.actions.run(
+        executable = XCODE_TOOLCHAIN + "/clang",
+        arguments = arguments,
+        inputs = depset(inputs + [ctx.file.xcode_identity]),
         outputs = outputs,
-        env = {"LC_ALL": "C", "PATH": "/usr/bin:/bin", "TZ": "UTC"},
+        env = {"DEVELOPER_DIR": DEVELOPER_DIR, "LC_ALL": "C", "PATH": "/usr/bin:/bin", "TZ": "UTC"},
         mnemonic = mnemonic,
         progress_message = message,
         execution_requirements = _XCODE_EXECUTION,
@@ -120,9 +121,8 @@ def _compile_loader(ctx, out, profile, layout_h, runs_h, constants):
     for i, src in enumerate(ctx.files.loader_srcs):
         obj = out("loader/part-%d.o" % i)
         reads_window = src.path in windowed
-        _xcode(
+        _xcode_clang(
             ctx,
-            "/usr/bin/clang",
             LOADER_COPTS + [_VERBOSE_CONSOLE[profile]] + (["-I", layout_h.dirname] if reads_window else []) + includes +
             ["-c", src.path, "-o", obj.path],
             [src] + ctx.files.loader_hdrs + ([layout_h, runs_h] if reads_window else []),
@@ -155,33 +155,9 @@ def _compile_loader(ctx, out, profile, layout_h, runs_h, constants):
     )
     return loader
 
-def _assemble_package(ctx, dest, switchroot, overlay, bootstrap_manifest, helper, seed_pin, mnemonic, message):
-    commands = [
-        'set -e; out="$1"',
-        '/bin/mkdir -p "$out/switchroot/ios" "$out/bootloader/ini" "$out/bootloader/res"',
-        '/bin/cp -R -L "%s" "$out/overlay"' % overlay.path,
-        '/bin/mkdir -p "$out/bootstrap"',
-        '/bin/cp -L "%s" "$out/bootstrap/payload.tar"' % ctx.file.bootstrap_payload.path,
-        '/bin/cp -L "%s" "$out/bootstrap/manifest.json"' % bootstrap_manifest.path,
-        '/bin/cp -L "%s" "$out/bootloader/ini/ios.ini"' % ctx.file.ini.path,
-        '/bin/cp -L "%s" "$out/bootloader/res/icon_ios_hue.bmp"' % ctx.file.icon.path,
-    ] + [
-        '/bin/cp -L "%s" "$out/switchroot/ios/%s"' % (f.path, n)
-        for n, f in sorted(switchroot.items())
-    ]
-    if seed_pin:
-        commands.append('/bin/cp -L "%s" "$out/installer-bundle.json"' % seed_pin.path)
-    ctx.actions.run_shell(
-        command = "\n".join(commands),
-        arguments = [dest.path],
-        inputs = [overlay, ctx.file.ini, ctx.file.icon, ctx.file.bootstrap_payload, bootstrap_manifest, helper] + switchroot.values() + ([seed_pin] if seed_pin else []),
-        outputs = [dest],
-        mnemonic = mnemonic,
-        progress_message = message,
-    )
-
-
 def _prepare_overlay(ctx, out, profile, release, hwtest):
+    """The overlay plan and tree, the launchd catalogue and the Installer pin, which need neither kernel nor loader."""
+    # Manifest source -> file: the Mach-Os the trust module may name, then every other overlay file.
     binaries = {source: _one(target, "overlay binary") for target, source in ctx.attr.overlay_binaries.items()}
     files = dict(binaries)
     for target, source in ctx.attr.overlay_data.items():
@@ -213,12 +189,14 @@ def _prepare_overlay(ctx, out, profile, release, hwtest):
         job = ctx.file._bootstrap_job
         apps_job = ctx.file._bootstrap_apps_job
         sdwake_job = ctx.file._sdwake_job
+        sapd_job = ctx.file._sapd_job
         args = ctx.actions.args()
         args.add("--native-catalog", ctx.file.launchd_catalog)
         args.add("--native-signature", ctx.file.launchd_catalog_signature)
         args.add("--job", job)
         args.add("--apps-job", apps_job)
         args.add("--sdwake-job", sdwake_job)
+        args.add("--sapd-job", sapd_job)
         args.add("--catalog-sha256", pins["derived"]["launchd_catalog_sha256"])
         args.add("--signature-sha256", pins["derived"]["launchd_catalog_signature_sha256"])
         args.add("--catalog", catalog)
@@ -229,7 +207,7 @@ def _prepare_overlay(ctx, out, profile, release, hwtest):
         ctx.actions.run(
             executable = ctx.attr._launchd_catalog[DefaultInfo].files_to_run,
             arguments = [args],
-            inputs = [ctx.file.launchd_catalog, ctx.file.launchd_catalog_signature, job, apps_job, sdwake_job],
+            inputs = [ctx.file.launchd_catalog, ctx.file.launchd_catalog_signature, job, apps_job, sdwake_job, sapd_job],
             outputs = catalog_outputs,
             mnemonic = "LaunchdCatalog",
             progress_message = "Preparing the %s native launchd catalogue" % pins["build"],
@@ -266,27 +244,67 @@ def _prepare_overlay(ctx, out, profile, release, hwtest):
     args.add("--plan", plan)
     args.add_all(["%s=%s" % (source, f.path) for source, f in sorted(files.items())], before_each = "--file")
     args.add("--out", overlay.path)
-    _run(ctx, ctx.executable._overlay, [args], [plan] + files.values(), [overlay], "OverlayTree", "Laying out the userland overlay")
+    ctx.actions.run(
+        executable = ctx.executable._overlay,
+        arguments = [args],
+        inputs = [plan] + files.values(),
+        outputs = [overlay],
+        mnemonic = "OverlayTree",
+        progress_message = "Laying out the userland overlay",
+        execution_requirements = {"requires-darwin": ""},
+    )
 
     seed_pin = None
     seed = binaries.get("build/switch-apps/SwitchInstaller.ipa")
     if seed:
         seed_pin = out("installer-bundle.json")
         policy = ctx.file.installer_entitlements
-        _run(ctx, ctx.executable._installer_seed_pin, [seed.path, seed_pin.path, policy.path, profile], [seed, policy], [seed_pin], "InstallerSeedPin", "Pinning the signed Installer bundle")
-
+        ctx.actions.run(
+            executable = ctx.executable._installer_seed_pin,
+            arguments = [seed.path, seed_pin.path, policy.path, profile],
+            inputs = [seed, policy],
+            outputs = [seed_pin],
+            mnemonic = "InstallerSeedPin",
+            progress_message = "Pinning the signed Installer bundle",
+            execution_requirements = {"requires-darwin": ""},
+        )
     return struct(
         binaries = binaries,
         bootstrap_manifest = bootstrap_manifest,
         catalog_digest = catalog_digest,
         catalog_outputs = catalog_outputs,
         catalog_trust = catalog_trust,
-        helper = helper,
         overlay = overlay,
         plan = plan,
         seed_pin = seed_pin,
     )
 
+def _assemble_package(ctx, package, switchroot, prep, mnemonic, message):
+    overlay, bootstrap_manifest, seed_pin = prep.overlay, prep.bootstrap_manifest, prep.seed_pin
+    commands = [
+        'set -e; out="$1"',
+        'clone() { /bin/cp -c -L "$1" "$2" 2>/dev/null || { /bin/rm -f "$2"; /bin/cp -L "$1" "$2"; }; }',
+        'clone_dir() { /bin/cp -c -R -L "$1" "$2" 2>/dev/null || { /bin/rm -rf "$2"; /bin/cp -R -L "$1" "$2"; }; }',
+        '/bin/mkdir -p "$out/switchroot/ios" "$out/bootloader/ini" "$out/bootloader/res" "$out/bootstrap"',
+        'clone_dir "%s" "$out/overlay"' % overlay.path,
+        'clone "%s" "$out/bootstrap/payload.tar"' % ctx.file.bootstrap_payload.path,
+        'clone "%s" "$out/bootstrap/manifest.json"' % bootstrap_manifest.path,
+        'clone "%s" "$out/bootloader/ini/ios.ini"' % ctx.file.ini.path,
+        'clone "%s" "$out/bootloader/res/icon_ios_hue.bmp"' % ctx.file.icon.path,
+    ] + [
+        'clone "%s" "$out/switchroot/ios/%s"' % (f.path, n)
+        for n, f in sorted(switchroot.items())
+    ]
+    if seed_pin:
+        commands.append('clone "%s" "$out/installer-bundle.json"' % seed_pin.path)
+    ctx.actions.run_shell(
+        command = "\n".join(commands),
+        arguments = [package.path],
+        inputs = [overlay, ctx.file.ini, ctx.file.icon, ctx.file.bootstrap_payload, bootstrap_manifest] + switchroot.values() + ([seed_pin] if seed_pin else []),
+        outputs = [package],
+        mnemonic = mnemonic,
+        progress_message = message,
+    )
 
 def _boot_package_impl(ctx):
     name = ctx.attr.name
@@ -297,8 +315,8 @@ def _boot_package_impl(ctx):
     prebuilt = bool(ctx.attr.prebuilt_loader)
     if prebuilt != bool(ctx.attr.prebuilt_loader_constants):
         fail("prebuilt_loader and prebuilt_loader_constants go together")
-    if not prebuilt and not (ctx.file.xcode_env and ctx.file.xcode_identity):
-        fail("compiling the loader needs xcode_env and xcode_identity")
+    if not prebuilt and not ctx.file.xcode_identity:
+        fail("compiling the loader needs xcode_identity")
     smp = ctx.attr.smp[BuildSettingInfo].value
     profile = "release" if prebuilt else ctx.attr._profile[BuildSettingInfo].value
     release = profile == "release"
@@ -309,19 +327,11 @@ def _boot_package_impl(ctx):
 
     # --- boot-args, overlay plan, ADT ------------------------------------------------------------------------------
     boot_args = out("boot-args.txt")
-    flags = (["--smp"] if smp else []) + (["--release"] if release else [])
-    _run(ctx, ctx.executable._boot_args, [boot_args.path] + flags, [], [boot_args], "BootArgs", "Writing the boot-args")
+    ctx.actions.write(boot_args, _BOOT_ARGS)
 
     prep = _prepare_overlay(ctx, out, profile, release, hwtest)
-    binaries = prep.binaries
-    bootstrap_manifest = prep.bootstrap_manifest
-    catalog_digest = prep.catalog_digest
-    catalog_outputs = prep.catalog_outputs
-    catalog_trust = prep.catalog_trust
-    helper = prep.helper
-    overlay = prep.overlay
-    plan = prep.plan
-    seed_pin = prep.seed_pin
+    binaries, plan, overlay, seed_pin = prep.binaries, prep.plan, prep.overlay, prep.seed_pin
+    catalog_digest, catalog_outputs, catalog_trust = prep.catalog_digest, prep.catalog_outputs, prep.catalog_trust
 
     adt = out("ios.adt")
     args = ctx.actions.args()
@@ -409,19 +419,31 @@ def _boot_package_impl(ctx):
         args.add("--boot-manifest-hash")
     _run(ctx, ctx.executable._window, [args], [kernel, adt, bundle, ctx.file.data_seed, boot_args], [window_plan] + shards, "KernelLayout", "Laying out the kernel window")
 
+    if not ctx.executable.lz4_shard and not ctx.file.lz4:
+        fail("boot_package needs either lz4_shard or lz4")
     compressed = []
     for i, shard in enumerate(shards):
         lz4 = ctx.actions.declare_directory(name + "_work/window/lz4/" + _shard_name(i))
-        ctx.actions.run_shell(
-            command = _COMPRESS_SHARD,
-            arguments = [ctx.file.lz4.path, shard.path, lz4.path],
-            inputs = [shard],
-            tools = [ctx.file.lz4],
-            outputs = [lz4],
-            env = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
-            mnemonic = "KernelCompress",
-            progress_message = "Compressing the kernel window's MiB %d" % i,
-        )
+        if ctx.executable.lz4_shard:
+            ctx.actions.run(
+                executable = ctx.executable.lz4_shard,
+                arguments = [shard.path, lz4.path],
+                inputs = [shard],
+                outputs = [lz4],
+                mnemonic = "KernelCompress",
+                progress_message = "Compressing the kernel window's MiB %d" % i,
+            )
+        else:
+            ctx.actions.run_shell(
+                command = _COMPRESS_SHARD,
+                arguments = [ctx.file.lz4.path, shard.path, lz4.path],
+                inputs = [shard],
+                tools = [ctx.file.lz4],
+                outputs = [lz4],
+                env = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                mnemonic = "KernelCompress",
+                progress_message = "Compressing the kernel window's MiB %d" % i,
+            )
         compressed.append(lz4)
 
     layout_h, runs_h, window, constants = out("gen/layout.h"), out("gen/runs.h"), out("kernel-window.bin"), out("constants.json")
@@ -441,30 +463,22 @@ def _boot_package_impl(ctx):
         loader, loader_constants = _compile_loader(ctx, out, profile, layout_h, runs_h, constants), []
 
     # --- U-Boot and its script ------------------------------------------------------------------------------------
-    script_text, script = out("boot-script.txt"), out("boot-script.img")
-    args = ctx.actions.args()
-    args.add("--template", ctx.file.script_template)
-    args.add("--constants", constants)
-    args.add("--dtb", ctx.file.dtb)
-    args.add("--text", script_text)
-    args.add("--image", script)
-    _run(ctx, ctx.executable._boot_script, [args], [ctx.file.script_template, constants, ctx.file.dtb], [script_text, script], "BootScript", "Writing U-Boot's boot script")
-
     u_boot = out("u-boot.bin")
     _run(ctx, ctx.executable._bl33, ["patch", ctx.file.bl33.path, u_boot.path], [ctx.file.bl33], [u_boot], "BootUBoot", "Patching U-Boot's default environment")
-    bl33 = out("bl33.bin")
+    bl33, script_text = out("bl33.bin"), out("boot-script.txt")
     args = ctx.actions.args()
     args.add("stage")
     args.add("--u-boot", u_boot)
     args.add("--window", window)
     args.add("--constants", constants)
-    args.add("--script", script)
+    args.add("--script-template", ctx.file.script_template)
+    args.add("--script-text", script_text)
     args.add("--loader", loader)
     args.add("--exporter", ctx.file.exporter)
     args.add("--dtb", ctx.file.dtb)
     args.add_all(loader_constants, before_each = "--loader-constants")
     args.add("--out", bl33)
-    _run(ctx, ctx.executable._bl33, [args], [u_boot, window, constants, script, loader, ctx.file.exporter, ctx.file.dtb] + loader_constants, [bl33], "BootBl33", "Staging the boot files and the kernel window in bl33.bin")
+    _run(ctx, ctx.executable._bl33, [args], [u_boot, window, constants, ctx.file.script_template, loader, ctx.file.exporter, ctx.file.dtb] + loader_constants, [bl33, script_text], "BootBl33", "Staging the boot files and the kernel window in bl33.bin")
 
     switchroot = {
         "bl31.bin": ctx.file.bl31,
@@ -472,7 +486,7 @@ def _boot_package_impl(ctx):
         "bootlogo.bmp": ctx.file.bootlogo,
     }
     package = ctx.actions.declare_directory(ctx.attr.out)
-    _assemble_package(ctx, package, switchroot, overlay, bootstrap_manifest, helper, seed_pin, "BootPackage", "Assembling the iOS boot entry")
+    _assemble_package(ctx, package, switchroot, prep, "BootPackage", "Assembling the iOS boot entry")
     return [
         DefaultInfo(files = depset([package])),
         OutputGroupInfo(
@@ -487,7 +501,6 @@ def _boot_package_impl(ctx):
             trust = depset([bundle]),
         ),
     ]
-
 
 def _boot_baseline_package_impl(ctx):
     name = ctx.attr.name
@@ -509,10 +522,7 @@ def _boot_baseline_package_impl(ctx):
         ctx,
         package,
         {"bl31.bin": ctx.file.bl31, "bootlogo.bmp": ctx.file.bootlogo},
-        prep.overlay,
-        prep.bootstrap_manifest,
-        prep.helper,
-        prep.seed_pin,
+        prep,
         "BootBaselinePackage",
         "Assembling the iOS APFS baseline boot entry",
     )
@@ -551,6 +561,7 @@ _BASELINE_SHARED_ATTRS = {
     "_bootstrap_job": attr.label(default = "//drivers/SwitchBootstrap:com.brunostjohn.switch.bootstrap.plist", allow_single_file = True),
     "_bootstrap_apps_job": attr.label(default = "//drivers/SwitchAppRegistration:com.brunostjohn.switch.bootstrap-apps.plist", allow_single_file = True),
     "_sdwake_job": attr.label(default = "//drivers/NativeSwitchBlock:helper/com.brunostjohn.switch.sdwake.plist", allow_single_file = True),
+    "_sapd_job": attr.label(default = "//drivers/SwitchFairPlay:com.brunostjohn.switch.sapd.plist", allow_single_file = True),
     "_launchd_catalog": _tool("//tools/package:launchd_catalog"),
     "_overlay": _tool("//tools/package:overlay"),
 }
@@ -599,10 +610,14 @@ boot_package = rule(
             doc = "the constants.json it was built for: bl33 stage refuses a window whose constants differ",
         ),
         "lz4": attr.label(
-            default = "//tools:lz4",
             cfg = "exec",
             allow_single_file = True,
-            doc = "the kernel window's compressor (lz4 -12, one action per shard): //tools:lz4 or the release's build of it",
+            doc = "the kernel window's CLI compressor when lz4_shard is absent (--//install:prebuilt=release)",
+        ),
+        "lz4_shard": attr.label(
+            executable = True,
+            cfg = "exec",
+            doc = "in-process LZ4 shard compressor and self-checker (//tools/package:lz4_shard)",
         ),
         "smp": attr.label(default = "//boot:smp", providers = [BuildSettingInfo]),
         "pretranslated": attr.label(
@@ -611,16 +626,13 @@ boot_package = rule(
             doc = "iOS 27's pinned pretranslate run: its trust modules join the bundle, its cache list the ADT",
         ),
         "_gpu_trustcache": attr.label(default = "//boot:gpu_trustcache"),
-        # Only the loader's compile runs Xcode: a package staging the release's loader names neither, so the image
+        # Only the loader's compile runs Xcode: a package staging the release's loader names None, so the image
         # builder's graph on a Mac without Xcode holds none of @xcode's stand-ins.
-        "xcode_env": attr.label(allow_single_file = True, doc = "@xcode//:xcode.env, unless the loader is prebuilt"),
         "xcode_identity": attr.label(allow_single_file = True, doc = "@xcode//:identity, unless the loader is prebuilt"),
-        "_boot_args": _tool("//tools/package:boot_args"),
         "_adt_edit": _tool("//tools/package:adt_edit"),
         "_trust": _tool("//tools/package:trust"),
         "_window": _tool("//tools/package:window"),
         "_loader_link": _tool("//tools/package:loader_link"),
-        "_boot_script": _tool("//tools/package:boot_script"),
         "_bl33": _tool("//tools/package:bl33"),
         # LLVM 23.1.4's linker and binutils.
         "_ld_lld": attr.label(default = "@llvm//:bin/ld.lld", cfg = "exec", allow_single_file = True),
@@ -628,7 +640,6 @@ boot_package = rule(
         "_readelf": attr.label(default = "@llvm//:bin/llvm-readelf", cfg = "exec", allow_single_file = True),
     },
 )
-
 
 def define_boot_packages(
         name,

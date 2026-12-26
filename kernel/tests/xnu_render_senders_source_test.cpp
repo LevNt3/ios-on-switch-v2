@@ -4,25 +4,16 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <fstream>
-#include <sstream>
 #include <string>
 
-using testing::HasSubstr;
+#include "kernel/tests/test_text.h"
 
-namespace {
-std::string kmsg()
-{
-    std::ifstream file(IPC_KMSG, std::ios::binary);
-    std::stringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
-}  // namespace
+using switch_ios::test::ReadRunfile;
+using testing::HasSubstr;
 
 TEST(RenderSendersSource, CapturedUnderThePortLockAndCountedAfterUnlock)
 {
-    const std::string s = kmsg();
+    const std::string s = ReadRunfile(IPC_KMSG);
     const size_t send = s.find("\nipc_kmsg_send(\n");
     ASSERT_NE(send, std::string::npos);
     const std::string body = s.substr(send, s.find("\n}\n", send) - send);

@@ -34,68 +34,93 @@ struct CAGlassScene: GPUScene {
         ),
     ]
 
-    func run(_ gpu: GPU) async throws -> SceneResult {
-        var result = SceneResult()
-        let library: MTLLibrary
+    static func loadLibrary(_ gpu: GPU, _ result: inout SceneResult) -> MTLLibrary? {
         do {
-            library = try gpu.device.makeLibrary(URL: CAState.library)
+            return try gpu.device.makeLibrary(URL: CAState.library)
         } catch {
             result.expect(false, "no QuartzCore library (\(GPU.describe(error)))")
-            return result
+            return nil
         }
+    }
+
+    static func makeSDF(_ gpu: GPU, size: Int) async throws -> MTLTexture {
+        let sdf = try gpu.texture(.rgba16Float, size, size, usage: [.shaderRead])
+        let field = Raster(width: size, height: size, channels: 4) { x, y, _ in
+            (hypotf(Float(x - size / 2), Float(y - size / 2)) - Float(size) / 3) / Float(size)
+        }
+        try await gpu.upload(Patterns.bytes(field, .rgba16Float), to: sdf, bytesPerRow: size * 8)
+        return sdf
+    }
+
+    static func prepareState(
+        _ gpu: GPU, short: String, text: String, library: MTLLibrary, _ result: inout SceneResult
+    ) -> (PipelineLine, MTLRenderPipelineState)? {
+        guard let line = PipelineLine(text) else {
+            result.expect(false, "\(short): the corpus line does not parse")
+            return nil
+        }
+        do {
+            return (line, try CAState.pipeline(line, library: library, device: gpu.device))
+        } catch {
+            result.expect(false, "\(short): no state (\(GPU.describe(error)))")
+            return nil
+        }
+    }
+
+    static func makeAttachments(_ gpu: GPU, line: PipelineLine, size: Int) throws -> [MTLTexture] {
+        try line.colors.map { color -> MTLTexture in
+            let format = MTLPixelFormat(rawValue: color.format) ?? .invalid
+            return color.index == 0
+                ? try gpu.texture(format, size, size, usage: [.renderTarget, .shaderRead])
+                : try gpu.texture(format, size, size, usage: [.renderTarget], storage: .memoryless)
+        }
+    }
+
+    static func drawPass(
+        _ gpu: GPU, pipeline: MTLRenderPipelineState, attachments: [MTLTexture], source: MTLTexture, sdf: MTLTexture?
+    ) async throws -> GPU.Timing {
+        try await gpu.run(tolerateError: true) { commands in
+            let pass = MTLRenderPassDescriptor()
+            for (index, texture) in attachments.enumerated() {
+                pass.colorAttachments[index].texture = texture
+                pass.colorAttachments[index].loadAction = .clear
+                pass.colorAttachments[index].clearColor = MTLClearColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1)
+                pass.colorAttachments[index].storeAction = index == 0 ? .store : .dontCare
+            }
+            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            encoder.setRenderPipelineState(pipeline)
+            CAState.bind(
+                encoder, vertices: CAState.rectangle(x0: -1, y0: -1, x1: 1, y1: 1, color: SIMD4(1, 1, 1, 1)),
+                source: source
+            )
+            if let sdf { CAUniforms.bindGlass(encoder, source: source, sdf: sdf) }
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+        }
+    }
+
+    func run(_ gpu: GPU) async throws -> SceneResult {
+        var result = SceneResult()
+        guard let library = Self.loadLibrary(gpu, &result) else { return result }
         let size = Self.size
         let source = try gpu.texture(.bgra8Unorm, size, size, usage: [.shaderRead])
         try await gpu.upload(
             Patterns.bytes(Patterns.busy(width: size, height: size, channels: 4), .bgra8Unorm), to: source,
             bytesPerRow: size * 4
         )
-        let sdf = try gpu.texture(.rgba16Float, size, size, usage: [.shaderRead])
-        let field = Raster(width: size, height: size, channels: 4) { x, y, _ in
-            (hypotf(Float(x - size / 2), Float(y - size / 2)) - Float(size) / 3) / Float(size)
-        }
-        try await gpu.upload(Patterns.bytes(field, .rgba16Float), to: sdf, bytesPerRow: size * 8)
+        let sdf = try await Self.makeSDF(gpu, size: size)
         let onFacade = GM20BFacade.kind(of: gpu.device) == "gm20b"
         for (short, text) in Self.passes {
-            guard let line = PipelineLine(text) else {
-                result.expect(false, "\(short): the corpus line does not parse")
-                continue
-            }
-            let pipeline: MTLRenderPipelineState
-            do {
-                pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
-            } catch {
-                result.expect(false, "\(short): no state (\(GPU.describe(error)))")
-                continue
-            }
-            let attachments = try line.colors.map { color -> MTLTexture in
-                let format = MTLPixelFormat(rawValue: color.format) ?? .invalid
-                return color.index == 0
-                    ? try gpu.texture(format, size, size, usage: [.renderTarget, .shaderRead])
-                    : try gpu.texture(format, size, size, usage: [.renderTarget], storage: .memoryless)
-            }
+            guard let (line, pipeline) = Self.prepareState(gpu, short: short, text: text, library: library, &result)
+            else { continue }
+            let attachments = try Self.makeAttachments(gpu, line: line, size: size)
             var times: [Double] = []
             var paths: Set<String> = []
             for _ in 0 ..< 3 {
-                let timing = try await gpu.run(tolerateError: true) { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    for (index, texture) in attachments.enumerated() {
-                        pass.colorAttachments[index].texture = texture
-                        pass.colorAttachments[index].loadAction = .clear
-                        pass.colorAttachments[index].clearColor = MTLClearColor(
-                            red: 0.1, green: 0.2, blue: 0.3, alpha: 1
-                        )
-                        pass.colorAttachments[index].storeAction = index == 0 ? .store : .dontCare
-                    }
-                    let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-                    encoder.setRenderPipelineState(pipeline)
-                    CAState.bind(
-                        encoder, vertices: CAState.rectangle(x0: -1, y0: -1, x1: 1, y1: 1, color: SIMD4(1, 1, 1, 1)),
-                        source: source
-                    )
-                    if short == "glass" { CAUniforms.bindGlass(encoder, source: source, sdf: sdf) }
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    encoder.endEncoding()
-                }
+                let timing = try await Self.drawPass(
+                    gpu, pipeline: pipeline, attachments: attachments, source: source,
+                    sdf: short == "glass" ? sdf : nil
+                )
                 times.append(timing.gpuMilliseconds)
                 paths.insert(timing.path)
             }

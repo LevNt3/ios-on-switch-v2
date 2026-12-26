@@ -5,8 +5,8 @@ Its default environment edited, the boot script, the loader, the exporter and th
 (loader_abi.SCRIPT_SLOT and the others), then the staged kernel window (boot/loader/stage.h).
 
     bl33.py patch BL33 OUT                                   the environment edit (once: it never reads the kernel)
-    bl33.py stage --u-boot PATCHED --window W --constants C --script S --loader L --exporter E --dtb D --out OUT
-                  [--loader-constants LC]                     a loader built elsewhere, for the window LC describes
+    bl33.py stage --u-boot PATCHED --window W --constants C --script-template T --script-text OUT_TXT
+                  --loader L --exporter E --dtb D --out OUT [--loader-constants LC]
 """
 
 import argparse
@@ -14,6 +14,7 @@ import json
 import struct
 from pathlib import Path
 
+from boot_script import boot_script, script_image
 from build_native_loader import stage_into_bl33
 from loader_abi import DTB_SLOT, EXPORTER_RUN, EXPORTER_SLOT, LOADER_SLOT, SCRIPT_SLOT, STAGE_SOURCE
 
@@ -94,7 +95,7 @@ def main() -> None:
     p.add_argument('bl33', type=Path)
     p.add_argument('out', type=Path)
     p = step.add_parser('stage')
-    for name in ('u-boot', 'window', 'constants', 'script', 'loader', 'exporter', 'dtb', 'out'):
+    for name in ('u-boot', 'window', 'constants', 'script-template', 'script-text', 'loader', 'exporter', 'dtb', 'out'):
         p.add_argument('--' + name, required=True, type=Path)
     p.add_argument('--loader-constants', type=Path)
     args = parser.parse_args()
@@ -106,17 +107,18 @@ def main() -> None:
         check_loader_constants(json.loads(args.loader_constants.read_text()), constants)
     if constants['SOURCE'] != STAGE_SOURCE or constants['PACKED_BYTES'] != len(window):
         raise SystemExit('loader was not built for the bl33-staged window')
-    data_bytes, load, entry = struct.unpack_from('>3I', args.exporter.read_bytes(), 12)
+    exporter_bytes = args.exporter.read_bytes()
+    data_bytes, load, entry = struct.unpack_from('>3I', exporter_bytes, 12)
     if load != EXPORTER_RUN[0] or entry != EXPORTER_RUN[0] or data_bytes > EXPORTER_RUN[1]:
         raise SystemExit('exporter.uimg does not load and run where loader_abi.EXPORTER_RUN says')
+    dtb_bytes = args.dtb.read_bytes()
+    script = boot_script(args.script_template.read_text(), constants, len(dtb_bytes))
+    args.script_text.write_text(script)
     slots = [
-        (*slot, path.read_bytes())
-        for slot, path in (
-            (SCRIPT_SLOT, args.script),
-            (LOADER_SLOT, args.loader),
-            (EXPORTER_SLOT, args.exporter),
-            (DTB_SLOT, args.dtb),
-        )
+        (*SCRIPT_SLOT, script_image(script)),
+        (*LOADER_SLOT, args.loader.read_bytes()),
+        (*EXPORTER_SLOT, exporter_bytes),
+        (*DTB_SLOT, dtb_bytes),
     ]
     args.out.write_bytes(stage_into_bl33(args.u_boot.read_bytes(), window, constants['STREAM_BYTES'], slots))
 

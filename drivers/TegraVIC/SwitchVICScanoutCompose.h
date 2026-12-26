@@ -11,7 +11,7 @@ struct SwitchVICComposeSource {
     TegraVICComposeSlot slot;
 };
 
-constexpr uint32_t kSwitchVICComposeSources = 3;  // two-plane sources one job's methods hold (TegraVICCompose.h)
+constexpr uint32_t kSwitchVICComposeSources = TEGRA_VIC_COMPOSE_MAX_SLOTS;
 
 // Composes sources[0] (bottom) .. sources[count - 1] into `destination`, laid out as `layout` (format, size, pitch,
 // rows, block linear, with base 0), within `target`. Returns once VIC has the job; `output` is the destination with

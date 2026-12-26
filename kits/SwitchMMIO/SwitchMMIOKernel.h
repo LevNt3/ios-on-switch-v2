@@ -40,6 +40,9 @@ static inline bool switch_mmio_wait32(const volatile uint8_t *base, uint32_t off
         }
         if (mach_absolute_time() >= deadline)
             break;
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
     }
     return (switch_mmio_read32(base, offset) & mask) == value;
 }

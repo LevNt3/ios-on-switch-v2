@@ -29,6 +29,7 @@ rule's `crate` only, so other Rust in the build (NVK's NAK, r18-mesa) keeps its 
 IOS_PLATFORM = "//bazel/platforms:ios_arm64"
 
 _PLATFORMS = "//command_line_option:platforms"
+_COMPILATION_MODE = "//command_line_option:compilation_mode"
 _PROFILE = "//bazel:profile"
 _EXTRA_FLAGS = "@rules_rust//rust/settings:extra_rustc_flags"
 _EXTRA_ENV = "@rules_rust//rust/settings:extra_rustc_env"
@@ -104,10 +105,14 @@ def _filter(label):
     return text
 
 def _rust_transition_impl(settings, attr):
-    key = (attr.kind, settings[_PROFILE])
+    is_tool = attr.kind == "tool"
+    profile = "debug" if is_tool else settings[_PROFILE]
+    key = (attr.kind, profile)
     cpu_flags = ["-Ctarget-cpu=cortex-a57"] if attr.kind == "device" else []
     return {
         _PLATFORMS: [IOS_PLATFORM] if attr.kind == "device" else settings[_PLATFORMS],
+        _PROFILE: profile,
+        _COMPILATION_MODE: "opt" if is_tool else settings[_COMPILATION_MODE],
         # Strip nothing whatever the compilation mode (rules_rust strips debug info under -c opt, cargo did not).
         _EXTRA_FLAGS: REMAP_FLAGS + _CRATE_FLAGS[key] + cpu_flags + ["-Cstrip=none"],
         _EXTRA_ENV: _DEPLOYMENT_ENV,
@@ -120,8 +125,8 @@ def _rust_transition_impl(settings, attr):
 
 _rust_transition = transition(
     implementation = _rust_transition_impl,
-    inputs = [_PLATFORMS, _PROFILE],
-    outputs = [_PLATFORMS, _EXTRA_FLAGS, _EXTRA_ENV, _PER_CRATE, _LTO, _PIPELINED],
+    inputs = [_PLATFORMS, _PROFILE, _COMPILATION_MODE],
+    outputs = [_PLATFORMS, _PROFILE, _COMPILATION_MODE, _EXTRA_FLAGS, _EXTRA_ENV, _PER_CRATE, _LTO, _PIPELINED],
 )
 
 def _rust_artifact_impl(ctx):

@@ -36,6 +36,7 @@ kernel_driver(
         "linux/drivers/firmware/tegra/mailman.c",
         "shim/linux.c",
         "TegraBPMP.c",
+        "TegraBPMPControl.c",
         "shim/xnu_glue.cpp",
     ],
     c_copts = [

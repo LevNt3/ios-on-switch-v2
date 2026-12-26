@@ -30,6 +30,7 @@ typedef void (*switch_soctherm_moved)(void *ctx, enum switch_soctherm_group grou
 
 // At most four listeners, for the life of the system. Thread context. 0, or -1 when the table is full.
 int switch_soctherm_listen(switch_soctherm_moved moved, void *ctx);
+void switch_soctherm_unlisten(switch_soctherm_moved moved, void *ctx);
 
 // SwitchSensors.cpp, thread context: SOC_THERM is up (`regs` mapped) and its windows are armed around the readings, or
 // it is going down (nullptr: SC7 resets it, reads fail until the wake's bring-up arms it again).

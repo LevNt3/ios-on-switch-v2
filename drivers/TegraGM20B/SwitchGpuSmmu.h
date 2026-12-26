@@ -46,6 +46,16 @@ static inline uint32_t switch_gpu_smmu_prefix_pages(uint32_t npages)
 	return npages & ~(SWITCH_GPU_SMMU_GRANULE_PAGES - 1u);
 }
 
+static inline uint32_t switch_gpu_smmu_padded_pages(uint32_t npages)
+{
+	const uint32_t max_pages = (uint32_t)(SWITCH_GPU_SMMU_MAX_WINDOW_BYTES >> 12);
+	if (!npages || npages > max_pages)
+		return 0;
+	const uint32_t rem = npages % SWITCH_GPU_SMMU_GRANULE_PAGES;
+	const uint32_t padded = rem ? npages + (SWITCH_GPU_SMMU_GRANULE_PAGES - rem) : npages;
+	return padded <= max_pages ? padded : 0;
+}
+
 static inline int switch_gpu_smmu_prefix_scattered(const uint64_t *pas, uint32_t prefix_pages)
 {
 	for (uint32_t i = 0; i < prefix_pages; i += SWITCH_GPU_SMMU_GRANULE_PAGES) {
@@ -61,12 +71,15 @@ static inline int switch_gpu_smmu_prefix_scattered(const uint64_t *pas, uint32_t
 }
 
 /* GM20B selects Tegra SMMU per transaction via physical bit 34; bit 34 = 0 accesses DRAM directly.
- * Compact scattered 64 KiB-multiple allocations and non-alternating 64 KiB chunks whose bit 16
- * collides on a shared 128 KiB comptagline into contiguous 64 KiB SMMU IOVAs. */
+ * Compact scattered allocations, non-alternating 64 KiB chunks whose bit 16 collides on a shared
+ * 128 KiB comptagline, and non-64 KiB-multiple allocations (tail padded with a shared sink page)
+ * into contiguous 64 KiB SMMU IOVAs. */
 static inline int switch_gpu_smmu_should_map(const uint64_t *pas, uint32_t npages)
 {
-	if (!pas || !npages || (npages % SWITCH_GPU_SMMU_GRANULE_PAGES) != 0u)
+	if (!pas || npages < SWITCH_GPU_SMMU_GRANULE_PAGES || !switch_gpu_smmu_padded_pages(npages))
 		return 0;
+	if ((npages % SWITCH_GPU_SMMU_GRANULE_PAGES) != 0u)
+		return 1;
 	if (switch_gpu_smmu_prefix_scattered(pas, npages))
 		return 1;
 	for (uint32_t i = 0; i + 2u * SWITCH_GPU_SMMU_GRANULE_PAGES <= npages;
@@ -158,6 +171,7 @@ int switch_gpu_smmu_hold(const uint64_t *pas, uint32_t npages);
 void switch_gpu_smmu_release_ram(const uint64_t *pages, uint32_t npages);
 uint64_t switch_gpu_smmu_map(const uint64_t *pas, uint32_t npages);
 uint64_t switch_gpu_smmu_map_reserved(const uint64_t *pas, uint32_t npages, uint64_t reserve_bytes);
+uint64_t switch_gpu_smmu_map_padded(const uint64_t *pas, uint32_t npages, uint32_t padded_npages);
 void switch_gpu_smmu_unmap(uint64_t iova, uint32_t npages);
 void switch_gpu_smmu_usage(uint64_t *total, uint64_t *free_bytes);
 #if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)

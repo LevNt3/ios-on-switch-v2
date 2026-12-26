@@ -163,16 +163,15 @@ enum X1CompressedDepthProbe {
 
         func draw() async throws -> [UInt8] {
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = resolved == nil ? .store : .multisampleResolve
-                pass.colorAttachments[0].resolveTexture = resolved
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = 1
-                pass.depthAttachment.storeAction = .dontCare
+                let pass = GPU.pass(
+                    target,
+                    store: resolved == nil ? .store : .multisampleResolve,
+                    clear: GPU.black,
+                    resolve: resolved,
+                    depth: depth,
+                    depthStore: .dontCare,
+                    clearDepth: 1
+                )
                 if stencil {
                     pass.stencilAttachment.texture = depth
                     pass.stencilAttachment.loadAction = .clear

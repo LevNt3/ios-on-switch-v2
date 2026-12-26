@@ -43,9 +43,16 @@ inline auto switch_dma_direct_spans(IOMemoryDescriptor *md)
 
 inline bool switch_dma_zone_memory(uint64_t va, uint64_t length)
 {
+    if (length == 0 || va + length < va)
+        return false;
+    zone *firstZone = nullptr;
+    const vm_size_t elem = zone_element_size(reinterpret_cast<void *>(va), &firstZone, false, nullptr);
+    if (!elem || length > elem)
+        return false;
     const uint64_t last = (va + length - 1) & ~static_cast<uint64_t>(sizeof(void *) - 1);
-    return zone_element_size(reinterpret_cast<void *>(va), nullptr, false, nullptr) != 0 &&
-           zone_element_size(reinterpret_cast<void *>(last), nullptr, false, nullptr) != 0;
+    zone *lastZone = nullptr;
+    return zone_element_size(reinterpret_cast<void *>(last), &lastZone, false, nullptr) == elem &&
+           lastZone == firstZone;
 }
 
 // How the descriptor's [0, length) is reached (switch_dma_direct_access); its runs when through the page tables.
@@ -93,15 +100,17 @@ inline void switch_dma_direct_sync(IOMemoryDescriptor *md, uint32_t offset, uint
 // managed RAM has no cacheable alias to maintain.
 inline void switch_dma_segments_sync(IOMemoryDescriptor *md, uint32_t offset, uint32_t length, switch_dcache_op op)
 {
-    for (const uint32_t end = offset + length; offset < end;) {
+    const uint64_t end = static_cast<uint64_t>(offset) + length;
+    for (uint64_t at = offset; at < end;) {
         IOByteCount segment = 0;
-        const addr64_t pa = md->getPhysicalSegment(offset, &segment, kIOMemoryMapperNone);
+        const addr64_t pa = md->getPhysicalSegment(at, &segment, kIOMemoryMapperNone);
         if (!pa || !segment)
             break;
-        const uint32_t take = segment < end - offset ? static_cast<uint32_t>(segment) : end - offset;
-        if (switch_dma_pa_managed(pa))
+        const uint64_t remaining = end - at;
+        const uint64_t take = segment < remaining ? segment : remaining;
+        if (pa + take - 1 >= pa && switch_dma_pa_managed(pa) && switch_dma_pa_managed(pa + take - 1))
             switch_dcache_phys_lines(op, pa, take);
-        offset += take;
+        at += take;
     }
     switch_dcache_sync();
 }

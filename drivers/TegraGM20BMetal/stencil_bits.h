@@ -77,27 +77,42 @@ template <typename Draw> bool forEachStencilBit(StencilBitsArgs base, Draw draw)
     return true;
 }
 
-// The pack's stencil bits state into a zeta target of `format` (Stencil8, Depth32Float_Stencil8) from a source of `samples`
-// (one: its texel at the args' map; several: each pixel's `pick` sample, Zero and Last the args' fixed one); null for none
-inline const char *stencilBitsState(uint32_t format, uint32_t samples, StencilSample pick)
+inline const char *stencilStateFor(uint32_t format, uint32_t samples, StencilSample pick, bool colour)
 {
     const bool s8 = format == 253;
     if (!s8 && format != 260)
         return nullptr;
-    if (samples == 1)
-        return pick != StencilSample::Zero ? nullptr
-               : s8                        ? "raw.stencil_bits.stencil_bits_s8_frag"
-                                           : "raw.stencil_bits.stencil_bits_d32fs8_frag";
+    if (samples == 1) {
+        if (pick != StencilSample::Zero)
+            return nullptr;
+        return colour ? (s8 ? "raw.stencil_bits.stencil_bits_s8_colour_frag"
+                            : "raw.stencil_bits.stencil_bits_d32fs8_colour_frag")
+                      : (s8 ? "raw.stencil_bits.stencil_bits_s8_frag" : "raw.stencil_bits.stencil_bits_d32fs8_frag");
+    }
     switch (pick) {
     case StencilSample::Zero:
     case StencilSample::Last:
-        return s8 ? "raw.stencil_bits.stencil_bits_ms_s8_frag" : "raw.stencil_bits.stencil_bits_ms_d32fs8_frag";
+        return colour
+                   ? (s8 ? "raw.stencil_bits.stencil_bits_ms_s8_colour_frag"
+                         : "raw.stencil_bits.stencil_bits_ms_d32fs8_colour_frag")
+                   : (s8 ? "raw.stencil_bits.stencil_bits_ms_s8_frag" : "raw.stencil_bits.stencil_bits_ms_d32fs8_frag");
     case StencilSample::LeastDepth:
-        return s8 ? nullptr : "raw.stencil_bits.stencil_bits_ms_d32fs8_min_frag";
+        return s8 ? nullptr
+                  : (colour ? "raw.stencil_bits.stencil_bits_ms_d32fs8_min_colour_frag"
+                            : "raw.stencil_bits.stencil_bits_ms_d32fs8_min_frag");
     case StencilSample::GreatestDepth:
-        return s8 ? nullptr : "raw.stencil_bits.stencil_bits_ms_d32fs8_max_frag";
+        return s8 ? nullptr
+                  : (colour ? "raw.stencil_bits.stencil_bits_ms_d32fs8_max_colour_frag"
+                            : "raw.stencil_bits.stencil_bits_ms_d32fs8_max_frag");
     }
     return nullptr;
+}
+
+// The pack's stencil bits state into a zeta target of `format` (Stencil8, Depth32Float_Stencil8) from a source of `samples`
+// (one: its texel at the args' map; several: each pixel's `pick` sample, Zero and Last the args' fixed one); null for none
+inline const char *stencilBitsState(uint32_t format, uint32_t samples, StencilSample pick)
+{
+    return stencilStateFor(format, samples, pick, false);
 }
 
 // The texture header word 0 NVK samples a zeta format's stencil aspect through: NIL's row of util_format_stencil_only of

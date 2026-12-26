@@ -3,10 +3,12 @@
 // each way; frames wait in the stack's queue while the radio has no buffer; held frames survive a lost buffer and die
 // with a purge; the link goes to the controller as IOLinkStatus with the rate; bringing en0 up starts the family's
 // output thread, without which no frame ever reaches outputStart.
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
 #include <gtest/gtest.h>
+#include "../SwitchWLANAddrMonitor.h"
 #include "../SwitchWLANNet.h"
 #include "../SwitchWLANStation.h"
 #include "switch_wlan_net_stubs.h"
@@ -26,6 +28,33 @@ std::vector<std::vector<uint8_t>> gSent;
 unsigned gDoorbells;
 std::vector<std::vector<uint8_t>> gGroups;
 bool gAll;
+std::vector<std::vector<uint8_t>> gSetMacCalls;
+std::vector<std::vector<uint8_t>> gMacChangedEvents;
+int gSetMacError;
+ifnet_t gAddrMonitorIfp;
+switch_wlan_ipv4_fn gAddrMonitorV4Cb;
+switch_wlan_ipv6_fn gAddrMonitorV6Cb;
+int gAddrMonitorStartError;
+std::vector<std::vector<uint32_t>> gHostIpv4Calls;
+std::vector<std::vector<std::array<uint8_t, 16>>> gHostIpv6Calls;
+ifnet_t gKeepaliveIfp;
+std::vector<uint8_t> gKeepaliveSrcMac;
+unsigned gKeepaliveMaxOut;
+unsigned gKeepaliveTcpMaxOut;
+unsigned gKeepaliveCallCount;
+std::vector<swlan_keepalive_frame> gKeepaliveFixture;
+std::vector<swlan_tcp_keepalive> gTcpKeepaliveFixture;
+ifnet_t gTcpTimeoutIfp;
+std::vector<swlan_tcp_keepalive> gTcpTimeoutCalls;
+int gTcpTimeoutReturn;
+bool gDeferEn0Rx;
+unsigned gEn0RxSignals;
+bool gInDrainRx;
+bool gRxSignalPending;
+bool gDeferEn0Events;
+unsigned gEn0EventSignals;
+bool gInDrainEvents;
+bool gEventSignalPending;
 
 std::vector<uint8_t> frame(uint32_t serial, size_t length)
 {
@@ -66,8 +95,10 @@ IOReturn familyStart(IOEthernetInterface &interface)
 std::vector<uint8_t> received(mbuf_t m)
 {
     std::vector<uint8_t> out;
-    for (; m; m = m->next)
-        out.insert(out.end(), m->room + m->lead, m->room + m->lead + m->len);
+    for (; m; m = m->next) {
+        const auto *p = static_cast<const uint8_t *>(mbuf_data(m));
+        out.insert(out.end(), p, p + m->len);
+    }
     return out;
 }
 
@@ -80,8 +111,37 @@ void reset()
     gMbufCopied = 0;
     gMbufRoom = 2048;
     gMbufExhausted = false;
+    gSetMacCalls.clear();
+    gMacChangedEvents.clear();
+    gSetMacError = 0;
+    gAddrMonitorIfp = nullptr;
+    gAddrMonitorV4Cb = nullptr;
+    gAddrMonitorV6Cb = nullptr;
+    gAddrMonitorStartError = 0;
+    gHostIpv4Calls.clear();
+    gHostIpv6Calls.clear();
+    gKeepaliveIfp = nullptr;
+    gKeepaliveSrcMac.clear();
+    gKeepaliveMaxOut = 0;
+    gKeepaliveTcpMaxOut = 0;
+    gKeepaliveCallCount = 0;
+    gKeepaliveFixture.clear();
+    gTcpKeepaliveFixture.clear();
+    gTcpTimeoutIfp = nullptr;
+    gTcpTimeoutCalls.clear();
+    gTcpTimeoutReturn = 0;
+    gDeferEn0Rx = false;
+    gEn0RxSignals = 0;
+    gInDrainRx = false;
+    gRxSignalPending = false;
+    gDeferEn0Events = false;
+    gEn0EventSignals = 0;
+    gInDrainEvents = false;
+    gEventSignalPending = false;
     gInterface.attached = true;
     gInterface.outputHalted = true;
+    gInterface.flushes = 0;
+    gInterface.flushSizes.clear();
     gInterface.ifp = {};
     gController.onSetLinkStatus = {};
     for (mbuf_t m : gInterface.delivered)
@@ -135,6 +195,89 @@ void switch_wlan_multicast(const uint8_t (*groups)[6], unsigned count, int all)
         memcpy(gGroups[i].data(), groups[i], 6);
     gAll = all != 0;
 }
+
+int switch_wlan_set_mac(const uint8_t mac[6])
+{
+    if (gSetMacError)
+        return gSetMacError;
+    gSetMacCalls.emplace_back(mac, mac + 6);
+    return 0;
+}
+
+int switch_wlan_addr_monitor_start(ifnet_t ifp, switch_wlan_ipv4_fn ipv4_cb, switch_wlan_ipv6_fn ipv6_cb,
+                                   switch_wlan_addr_wake_fn)
+{
+    gAddrMonitorIfp = ifp;
+    gAddrMonitorV4Cb = ipv4_cb;
+    gAddrMonitorV6Cb = ipv6_cb;
+    return gAddrMonitorStartError;
+}
+
+unsigned switch_wlan_collect_keepalives(ifnet_t ifp, const uint8_t src_mac[6], struct swlan_keepalive_frame *out,
+                                        unsigned max_out, struct swlan_tcp_keepalive *tcp_out, unsigned tcp_max,
+                                        unsigned *tcp_count)
+{
+    ++gKeepaliveCallCount;
+    gKeepaliveIfp = ifp;
+    if (src_mac)
+        gKeepaliveSrcMac.assign(src_mac, src_mac + 6);
+    else
+        gKeepaliveSrcMac.clear();
+    gKeepaliveMaxOut = max_out;
+    gKeepaliveTcpMaxOut = tcp_max;
+    unsigned count = 0;
+    if (out && max_out) {
+        for (const auto &frame : gKeepaliveFixture) {
+            if (count >= max_out)
+                break;
+            out[count++] = frame;
+        }
+    }
+    unsigned tcount = 0;
+    if (tcp_out && tcp_max) {
+        for (const auto &tcp : gTcpKeepaliveFixture) {
+            if (tcount >= tcp_max)
+                break;
+            tcp_out[tcount++] = tcp;
+        }
+    }
+    if (tcp_count)
+        *tcp_count = tcount;
+    return count;
+}
+
+int switch_wlan_notify_tcp_keepalive_timeout(ifnet_t ifp, const struct swlan_tcp_keepalive *ka)
+{
+    gTcpTimeoutIfp = ifp;
+    if (ka)
+        gTcpTimeoutCalls.push_back(*ka);
+    return gTcpTimeoutReturn;
+}
+
+void switch_wlan_host_ipv4(const uint32_t *ips_be, unsigned count)
+{
+    std::vector<uint32_t> ips;
+    if (ips_be && count)
+        ips.assign(ips_be, ips_be + count);
+    gHostIpv4Calls.push_back(std::move(ips));
+}
+
+void switch_wlan_host_ipv6(const uint8_t (*ips)[16], unsigned count)
+{
+    std::vector<std::array<uint8_t, 16>> out;
+    if (ips && count) {
+        out.resize(count);
+        for (unsigned i = 0; i < count; ++i)
+            memcpy(out[i].data(), ips[i], 16);
+    }
+    gHostIpv6Calls.push_back(std::move(out));
+}
+}
+
+IOWorkLoop *swlan::net::ensure_net_loop()
+{
+    static IOWorkLoop loop;
+    return &loop;
 }
 
 bool swlan::net::publish(IOService *, IOWorkLoop *, const uint8_t[6])
@@ -149,10 +292,56 @@ void swlan::net::scan_done()
 void swlan::net::associated()
 {}
 
+void swlan::net::roamed()
+{}
+
 void swlan::net::connect_done(int)
 {}
 
 void swlan::net::link_lost(int)
+{}
+
+void swlan::net::mac_changed(const uint8_t mac[6])
+{
+    if (set_mac(mac))
+        gMacChangedEvents.emplace_back(mac, mac + 6);
+}
+
+bool swlan::net::signal_en0_events()
+{
+    ++gEn0EventSignals;
+    if (gDeferEn0Events)
+        return true;
+    gEventSignalPending = true;
+    if (gInDrainEvents)
+        return true;
+    gInDrainEvents = true;
+    while (gEventSignalPending) {
+        gEventSignalPending = false;
+        swlan::net::drain_en0_events();
+    }
+    gInDrainEvents = false;
+    return true;
+}
+
+bool swlan::net::signal_en0_rx()
+{
+    ++gEn0RxSignals;
+    if (gDeferEn0Rx)
+        return true;
+    gRxSignalPending = true;
+    if (gInDrainRx)
+        return true;
+    gInDrainRx = true;
+    while (gRxSignalPending) {
+        gRxSignalPending = false;
+        swlan::net::drain_en0_rx();
+    }
+    gInDrainRx = false;
+    return true;
+}
+
+void swlan::net::signal_addr_sync()
 {}
 
 class NetTest : public ::testing::Test {
@@ -368,4 +557,458 @@ TEST_F(NetTest, MulticastAllAndTheGroupList)
     swlan::net::multicast_all(false);
     EXPECT_FALSE(gAll);
     EXPECT_EQ(gGroups.size(), 2u);
+}
+
+TEST_F(NetTest, ZeroCopyLoanDeliversWithoutCopyAndReturnsBufferOnFree)
+{
+    ASSERT_NE(gEvents->rx_loan, nullptr);
+    std::vector<uint8_t> dmaBuf(2048, 0);
+    const auto payload = frame(42, 1500);
+    constexpr uint32_t kOff = 18;
+    memcpy(dmaBuf.data() + kOff, payload.data(), payload.size());
+    std::vector<uint32_t> released;
+    const auto release = [](void *ctx, uint32_t id) {
+        static_cast<std::vector<uint32_t> *>(ctx)->push_back(id);
+    };
+    EXPECT_TRUE(gEvents->rx_loan(dmaBuf.data(), kOff, payload.size(), dmaBuf.size(), 7, release, &released));
+    gEvents->rx_flush();
+    ASSERT_EQ(gInterface.delivered.size(), 1u);
+    mbuf_t m = gInterface.delivered[0];
+    EXPECT_EQ(mbuf_data(m), dmaBuf.data() + kOff);
+    EXPECT_EQ(mbuf_pkthdr_len(m), payload.size());
+    EXPECT_EQ(received(m), payload);
+    EXPECT_TRUE(released.empty());
+    mbuf_freem(m);
+    gInterface.delivered.clear();
+    ASSERT_EQ(released.size(), 1u);
+    EXPECT_EQ(released[0], 7u);
+    EXPECT_EQ(gMbufLive, 0u);
+}
+
+TEST_F(NetTest, SetMacDeduplicatesAndUpdatesIfnet)
+{
+    const uint8_t privateMac[6] = {0xca, 0xa9, 0xfd, 0x0b, 0x59, 0x6b};
+    const uint8_t hardwareMac[6] = {2, 0, 0, 0, 0, 1};
+
+    EXPECT_FALSE(swlan::net::set_mac(hardwareMac));
+    EXPECT_EQ(gInterface.ifp.lladdrSets, 0u);
+
+    EXPECT_TRUE(swlan::net::set_mac(privateMac));
+    EXPECT_EQ(gInterface.ifp.lladdrSets, 1u);
+    EXPECT_EQ(memcmp(gInterface.ifp.lladdr, privateMac, 6), 0);
+
+    EXPECT_FALSE(swlan::net::set_mac(privateMac));
+    EXPECT_EQ(gInterface.ifp.lladdrSets, 1u);
+
+    gEvents->mac_changed(hardwareMac);
+    EXPECT_EQ(gInterface.ifp.lladdrSets, 2u);
+    EXPECT_EQ(memcmp(gInterface.ifp.lladdr, hardwareMac, 6), 0);
+    ASSERT_EQ(gMacChangedEvents.size(), 1u);
+    EXPECT_EQ(memcmp(gMacChangedEvents[0].data(), hardwareMac, 6), 0);
+}
+
+TEST_F(NetTest, SetLladdrValidatesAndNotifiesRadio)
+{
+    struct ifreq ifr = {};
+    ifr.ifr_addr.sa_len = 5;
+    EXPECT_EQ(swlan::net::set_lladdr(&ifr), EINVAL);
+
+    ifr.ifr_addr.sa_len = 6;
+    EXPECT_EQ(swlan::net::set_lladdr(&ifr), EINVAL);  // all-zero
+
+    const uint8_t multicast[6] = {0x03, 0x11, 0x22, 0x33, 0x44, 0x55};
+    memcpy(ifr.ifr_addr.sa_data, multicast, 6);
+    EXPECT_EQ(swlan::net::set_lladdr(&ifr), EINVAL);
+
+    const uint8_t privateMac[6] = {0x6a, 0x5f, 0x06, 0x33, 0x8c, 0x7d};
+    memcpy(ifr.ifr_addr.sa_data, privateMac, 6);
+    EXPECT_EQ(swlan::net::set_lladdr(&ifr), 0);
+    ASSERT_EQ(gSetMacCalls.size(), 1u);
+    EXPECT_EQ(memcmp(gSetMacCalls[0].data(), privateMac, 6), 0);
+    EXPECT_EQ(gInterface.ifp.lladdrSets, 1u);
+    EXPECT_EQ(memcmp(gInterface.ifp.lladdr, privateMac, 6), 0);
+    ASSERT_EQ(gMacChangedEvents.size(), 1u);
+
+    // Repeating with the same address succeeds without a duplicate link-address event.
+    EXPECT_EQ(swlan::net::set_lladdr(&ifr), 0);
+    EXPECT_EQ(gInterface.ifp.lladdrSets, 1u);
+    EXPECT_EQ(gMacChangedEvents.size(), 1u);
+
+    // Restore initial MAC for test isolation.
+    const uint8_t hardwareMac[6] = {2, 0, 0, 0, 0, 1};
+    memcpy(ifr.ifr_addr.sa_data, hardwareMac, 6);
+    EXPECT_EQ(swlan::net::set_lladdr(&ifr), 0);
+}
+
+TEST_F(NetTest, AttachedStartsAddrMonitorAndForwardsIpv4AndIpv6Addresses)
+{
+    swlan::net::attached(&gInterface.ifp);
+    EXPECT_EQ(gInterface.ifp.enqueueMultiQlen, 16u);
+    EXPECT_EQ(gInterface.ifp.enqueueMultiTimeoutUs, 400u);
+    ASSERT_EQ(gAddrMonitorIfp, &gInterface.ifp);
+    ASSERT_NE(gAddrMonitorV4Cb, nullptr);
+    ASSERT_NE(gAddrMonitorV6Cb, nullptr);
+
+    const uint32_t ips[2] = {0x0101A8C0u, 0x0A01A8C0u};
+    gAddrMonitorV4Cb(ips, 2);
+    ASSERT_EQ(gHostIpv4Calls.size(), 1u);
+    ASSERT_EQ(gHostIpv4Calls[0].size(), 2u);
+    EXPECT_EQ(gHostIpv4Calls[0][0], ips[0]);
+    EXPECT_EQ(gHostIpv4Calls[0][1], ips[1]);
+
+    gAddrMonitorV4Cb(nullptr, 0);
+    ASSERT_EQ(gHostIpv4Calls.size(), 2u);
+    EXPECT_TRUE(gHostIpv4Calls[1].empty());
+
+    const uint8_t ips6[2][16] = {
+        {0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0x02, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55},
+        {0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01},
+    };
+    gAddrMonitorV6Cb(ips6, 2);
+    ASSERT_EQ(gHostIpv6Calls.size(), 1u);
+    ASSERT_EQ(gHostIpv6Calls[0].size(), 2u);
+    EXPECT_EQ(memcmp(gHostIpv6Calls[0][0].data(), ips6[0], 16), 0);
+    EXPECT_EQ(memcmp(gHostIpv6Calls[0][1].data(), ips6[1], 16), 0);
+
+    gAddrMonitorV6Cb(nullptr, 0);
+    ASSERT_EQ(gHostIpv6Calls.size(), 2u);
+    EXPECT_TRUE(gHostIpv6Calls[1].empty());
+}
+
+TEST_F(NetTest, AttachRxLoanWrapsBufferDirectlyAndReleasesOnFree)
+{
+    std::vector<uint8_t> dmaBuf(2048, 0);
+    const auto payload = frame(99, 256);
+    constexpr uint32_t kOff = 40;
+    memcpy(dmaBuf.data() + kOff, payload.data(), payload.size());
+    std::vector<uint32_t> released;
+    const auto release = [](void *ctx, uint32_t id) {
+        static_cast<std::vector<uint32_t> *>(ctx)->push_back(id);
+    };
+
+    EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), kOff, 13, dmaBuf.size(), 12, release, &released), nullptr);
+    EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), 2000, 64, dmaBuf.size(), 12, release, &released), nullptr);
+    EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), kOff, payload.size(), dmaBuf.size(), 2048, release, &released),
+              nullptr);
+    gMbufExhausted = true;
+    EXPECT_EQ(swlan::net::attachRxLoan(dmaBuf.data(), kOff, payload.size(), dmaBuf.size(), 12, release, &released),
+              nullptr);
+    gMbufExhausted = false;
+    EXPECT_TRUE(released.empty());
+
+    mbuf_t m = swlan::net::attachRxLoan(dmaBuf.data(), kOff, payload.size(), dmaBuf.size(), 12, release, &released);
+    ASSERT_NE(m, nullptr);
+    EXPECT_EQ(mbuf_data(m), dmaBuf.data() + kOff);
+    EXPECT_EQ(mbuf_pkthdr_len(m), payload.size());
+    EXPECT_EQ(received(m), payload);
+    EXPECT_TRUE(released.empty());
+    mbuf_freem(m);
+    ASSERT_EQ(released.size(), 1u);
+    EXPECT_EQ(released[0], 12u);
+    EXPECT_EQ(gMbufLive, 0u);
+}
+
+TEST_F(NetTest, CollectKeepalivesForwardsWhenAttachedAndGuardsInvalidInputs)
+{
+    const uint8_t srcMac[6] = {0x98, 0xB6, 0xE9, 0x5C, 0x10, 0xC8};
+    swlan_keepalive_frame f1 = {};
+    f1.interval_sec = 20u;
+    f1.length = 43u;
+    f1.eth[0] = 0xAAu;
+    f1.eth[42] = 0xFFu;
+    swlan_keepalive_frame f2 = {};
+    f2.interval_sec = 45u;
+    f2.length = 62u;
+    f2.eth[0] = 0x33u;
+    f2.eth[61] = 0x77u;
+    gKeepaliveFixture = {f1, f2};
+
+    swlan_keepalive_frame out[SWLAN_KEEPALIVE_MAX_FRAMES] = {};
+    EXPECT_EQ(swlan::net::collect_keepalives(nullptr, out, SWLAN_KEEPALIVE_MAX_FRAMES), 0u);
+    EXPECT_EQ(swlan::net::collect_keepalives(srcMac, nullptr, SWLAN_KEEPALIVE_MAX_FRAMES), 0u);
+    EXPECT_EQ(swlan::net::collect_keepalives(srcMac, out, 0u), 0u);
+    EXPECT_EQ(gKeepaliveCallCount, 0u);
+
+    const unsigned n = swlan::net::collect_keepalives(srcMac, out, SWLAN_KEEPALIVE_MAX_FRAMES);
+    ASSERT_EQ(n, 2u);
+    EXPECT_EQ(gKeepaliveCallCount, 1u);
+    EXPECT_EQ(gKeepaliveIfp, &gInterface.ifp);
+    ASSERT_EQ(gKeepaliveSrcMac.size(), 6u);
+    EXPECT_EQ(memcmp(gKeepaliveSrcMac.data(), srcMac, 6u), 0);
+    EXPECT_EQ(gKeepaliveMaxOut, SWLAN_KEEPALIVE_MAX_FRAMES);
+    EXPECT_EQ(out[0].interval_sec, 20u);
+    EXPECT_EQ(out[0].length, 43u);
+    EXPECT_EQ(out[0].eth[0], 0xAAu);
+    EXPECT_EQ(out[0].eth[42], 0xFFu);
+    EXPECT_EQ(out[1].interval_sec, 45u);
+    EXPECT_EQ(out[1].length, 62u);
+    EXPECT_EQ(out[1].eth[0], 0x33u);
+    EXPECT_EQ(out[1].eth[61], 0x77u);
+
+    gInterface.attached = false;
+    EXPECT_EQ(swlan::net::collect_keepalives(srcMac, out, SWLAN_KEEPALIVE_MAX_FRAMES), 0u);
+    EXPECT_EQ(gKeepaliveCallCount, 1u);
+}
+
+TEST_F(NetTest, CollectTcpKeepalivesAndNotifyTimeoutForwardWhenAttached)
+{
+    const uint8_t srcMac[6] = {0x98, 0xB6, 0xE9, 0x5C, 0x10, 0xC8};
+    swlan_keepalive_frame mka = {};
+    mka.interval_sec = 20u;
+    mka.length = 43u;
+    gKeepaliveFixture = {mka};
+
+    swlan_tcp_keepalive tcp1 = {};
+    const uint8_t gwMac[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    const uint8_t localIp[4] = {192, 168, 1, 10};
+    const uint8_t remoteIp[4] = {17, 57, 144, 150};
+    memcpy(tcp1.dst_mac, gwMac, 6u);
+    memcpy(tcp1.src_ip, localIp, 4u);
+    memcpy(tcp1.dst_ip, remoteIp, 4u);
+    tcp1.src_port = 51000u;
+    tcp1.dst_port = 5223u;
+    tcp1.seq = 0x10002000u;
+    tcp1.ack = 0x30004000u;
+    tcp1.interval_sec = 30u;
+    tcp1.retry_interval_sec = 90u;
+    gTcpKeepaliveFixture = {tcp1};
+
+    swlan_keepalive_frame mkaOut[SWLAN_KEEPALIVE_MAX_FRAMES] = {};
+    swlan_tcp_keepalive tcpOut[SWLAN_TCPKA_MAX_SESSIONS] = {};
+    unsigned tcpCount = 99u;
+
+    const unsigned mkaCount = swlan::net::collect_keepalives(srcMac, mkaOut, SWLAN_KEEPALIVE_MAX_FRAMES, tcpOut,
+                                                             SWLAN_TCPKA_MAX_SESSIONS, &tcpCount);
+    EXPECT_EQ(mkaCount, 1u);
+    ASSERT_EQ(tcpCount, 1u);
+    EXPECT_EQ(gKeepaliveCallCount, 1u);
+    EXPECT_EQ(gKeepaliveTcpMaxOut, SWLAN_TCPKA_MAX_SESSIONS);
+    EXPECT_EQ(memcmp(tcpOut[0].src_ip, localIp, 4u), 0);
+    EXPECT_EQ(memcmp(tcpOut[0].dst_ip, remoteIp, 4u), 0);
+    EXPECT_EQ(tcpOut[0].src_port, 51000u);
+    EXPECT_EQ(tcpOut[0].dst_port, 5223u);
+    EXPECT_EQ(tcpOut[0].seq, 0x10002000u);
+
+    tcpCount = 0u;
+    EXPECT_EQ(swlan::net::collect_keepalives(srcMac, nullptr, 0u, tcpOut, SWLAN_TCPKA_MAX_SESSIONS, &tcpCount), 0u);
+    EXPECT_EQ(tcpCount, 1u);
+    EXPECT_EQ(gKeepaliveCallCount, 2u);
+
+    gTcpTimeoutReturn = 0;
+    EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(tcp1), 0);
+    EXPECT_EQ(gTcpTimeoutIfp, &gInterface.ifp);
+    ASSERT_EQ(gTcpTimeoutCalls.size(), 1u);
+    EXPECT_EQ(memcmp(gTcpTimeoutCalls[0].src_ip, localIp, 4u), 0);
+    EXPECT_EQ(memcmp(gTcpTimeoutCalls[0].dst_ip, remoteIp, 4u), 0);
+    EXPECT_EQ(gTcpTimeoutCalls[0].src_port, 51000u);
+    EXPECT_EQ(gTcpTimeoutCalls[0].dst_port, 5223u);
+
+    gTcpTimeoutReturn = EINVAL;
+    gLog.clear();
+    EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(tcp1), 0);
+    EXPECT_EQ(gTcpTimeoutCalls.size(), 2u);
+    ASSERT_EQ(gLog.size(), 1u);
+    EXPECT_NE(gLog[0].find("tcpka timeout notify failed"), std::string::npos);
+
+    gInterface.attached = false;
+    tcpCount = 7u;
+    EXPECT_EQ(swlan::net::collect_keepalives(srcMac, mkaOut, SWLAN_KEEPALIVE_MAX_FRAMES, tcpOut,
+                                             SWLAN_TCPKA_MAX_SESSIONS, &tcpCount),
+              0u);
+    EXPECT_EQ(tcpCount, 0u);
+    EXPECT_EQ(gKeepaliveCallCount, 2u);
+    EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(tcp1), ENXIO);
+    EXPECT_EQ(gTcpTimeoutCalls.size(), 2u);
+}
+
+TEST_F(NetTest, GetTcpKaoMaxReportsFirmwareSessionLimit)
+{
+    EXPECT_EQ(swlan::net::get_tcp_kao_max(nullptr), EINVAL);
+    struct ifreq ifr = {};
+    EXPECT_EQ(swlan::net::get_tcp_kao_max(&ifr), 0);
+    EXPECT_EQ(ifr.ifr_tcp_kao_max, SWLAN_TCPKA_MAX_SESSIONS);
+}
+
+TEST_F(NetTest, DualRatesAndLinkQualityReportToInterfaceAndIfnet)
+{
+    swlan::net::set_link(true);
+    switch_wlan_net_rates(65000000ULL, 866500000ULL, 866500000ULL, 866500000ULL);
+    switch_wlan_net_lqm(-46);
+    ASSERT_FALSE(gController.reports.empty());
+    EXPECT_EQ(gController.reports.back().speed, 866500000ULL);
+    EXPECT_EQ(gInterface.rateOutMax, 866500000ULL);
+    EXPECT_EQ(gInterface.rateInMax, 866500000ULL);
+    EXPECT_EQ(gInterface.rateOutEff, 65000000ULL);
+    EXPECT_EQ(gInterface.rateInEff, 866500000ULL);
+    EXPECT_EQ(gInterface.ifp.linkQuality, 100);
+
+    switch_wlan_net_lqm(-72);
+    EXPECT_EQ(gInterface.ifp.linkQuality, 50);
+    switch_wlan_net_lqm(-88);
+    EXPECT_EQ(gInterface.ifp.linkQuality, 10);
+    swlan::net::set_link(false);
+    EXPECT_EQ(gInterface.ifp.linkQuality, -2);
+    EXPECT_EQ(gInterface.rateInMax, 0ULL);
+    EXPECT_EQ(gInterface.rateOutMax, 0ULL);
+}
+
+TEST_F(NetTest, LargeRxBurstSplitsFlushesWithinCompatRingLimit)
+{
+    constexpr uint32_t kTotal = 250;
+    std::vector<std::vector<uint8_t>> expected;
+    expected.reserve(kTotal);
+    for (uint32_t i = 0; i < kTotal; ++i) {
+        expected.push_back(frame(i, 64 + (i * 19) % 1400));
+        gEvents->rx(expected.back().data(), expected.back().size());
+    }
+    gEvents->rx_flush();
+
+    ASSERT_EQ(gInterface.delivered.size(), kTotal);
+    ASSERT_EQ(gInterface.flushSizes.size(), 3u);
+    EXPECT_EQ(gInterface.flushSizes[0], 96u);
+    EXPECT_EQ(gInterface.flushSizes[1], 96u);
+    EXPECT_EQ(gInterface.flushSizes[2], 58u);
+    for (uint32_t i = 0; i < kTotal; ++i)
+        ASSERT_EQ(received(gInterface.delivered[i]), expected[i]) << "frame " << i;
+}
+
+TEST_F(NetTest, DeferredRxRingCapsBackpressureAndYieldsPerBatch)
+{
+    constexpr uint32_t kCap = 1024;
+    constexpr uint32_t kOverflow = 16;
+    gDeferEn0Rx = true;
+
+    std::vector<std::vector<uint8_t>> dmaPool(kCap + kOverflow, std::vector<uint8_t>(2048, 0));
+    std::vector<std::vector<uint8_t>> expected;
+    expected.reserve(kCap);
+    std::vector<uint32_t> released;
+    const auto release = [](void *ctx, uint32_t id) {
+        static_cast<std::vector<uint32_t> *>(ctx)->push_back(id);
+    };
+
+    swlan_net_counters before = {}, after = {};
+    switch_wlan_net_counters(&before);
+
+    for (uint32_t i = 0; i < kCap + kOverflow; ++i) {
+        auto f = frame(i, 128 + (i % 64));
+        memcpy(dmaPool[i].data() + 18, f.data(), f.size());
+        const bool loaned = gEvents->rx_loan(dmaPool[i].data(), 18, f.size(), dmaPool[i].size(), i, release, &released);
+        if (i < kCap) {
+            ASSERT_TRUE(loaned) << "slot " << i;
+            expected.push_back(std::move(f));
+        } else {
+            EXPECT_FALSE(loaned) << "overflow slot " << i;
+            gEvents->rx(f.data(), f.size());
+        }
+    }
+    gEvents->rx_flush();
+    EXPECT_EQ(gEn0RxSignals, 1u);
+    EXPECT_TRUE(gInterface.delivered.empty());
+
+    switch_wlan_net_counters(&after);
+    EXPECT_EQ(after.rx_input_errors - before.rx_input_errors, kOverflow);
+
+    unsigned steps = 0;
+    while (gInterface.delivered.size() < kCap) {
+        const size_t prevDelivered = gInterface.delivered.size();
+        const unsigned prevSignals = gEn0RxSignals;
+        swlan::net::drain_en0_rx();
+        const size_t delta = gInterface.delivered.size() - prevDelivered;
+        EXPECT_GT(delta, 0u);
+        EXPECT_LE(delta, 96u);
+        if (gInterface.delivered.size() < kCap)
+            EXPECT_EQ(gEn0RxSignals, prevSignals + 1u);
+        else
+            EXPECT_EQ(gEn0RxSignals, prevSignals);
+        ASSERT_LT(++steps, 32u);
+    }
+
+    ASSERT_EQ(gInterface.delivered.size(), kCap);
+    for (uint32_t i = 0; i < kCap; ++i)
+        ASSERT_EQ(received(gInterface.delivered[i]), expected[i]) << "frame " << i;
+
+    for (mbuf_t m : gInterface.delivered)
+        mbuf_freem(m);
+    gInterface.delivered.clear();
+    EXPECT_EQ(released.size(), kCap);
+    EXPECT_EQ(gMbufLive, 0u);
+}
+
+TEST_F(NetTest, TxReadyWakesIfnetStartDirectly)
+{
+    const unsigned startsBefore = gInterface.ifp.starts;
+    gEvents->tx_ready();
+    EXPECT_EQ(gInterface.ifp.starts, startsBefore + 1u);
+}
+
+TEST_F(NetTest, TcpKeepaliveTimeoutDefersToNetLoopAndBoundsQueue)
+{
+    gDeferEn0Events = true;
+    swlan_tcp_keepalive ka = {};
+    ka.src_port = 50000u;
+    ka.dst_port = 443u;
+
+    for (uint16_t i = 0; i < 16u; ++i) {
+        ka.seq = 1000u + i;
+        EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(ka), 0);
+    }
+    EXPECT_EQ(swlan::net::notify_tcp_keepalive_timeout(ka), ENOBUFS);
+    EXPECT_TRUE(gTcpTimeoutCalls.empty());
+    EXPECT_EQ(gEn0EventSignals, 16u);
+    EXPECT_EQ(gLocksHeld, 0);
+
+    swlan::net::drain_en0_events();
+    ASSERT_EQ(gTcpTimeoutCalls.size(), 16u);
+    for (uint16_t i = 0; i < 16u; ++i)
+        EXPECT_EQ(gTcpTimeoutCalls[i].seq, 1000u + i);
+    EXPECT_EQ(gLocksHeld, 0);
+}
+
+TEST_F(NetTest, RatesAndLqmDeferLinkReportToNetLoop)
+{
+    gDeferEn0Events = true;
+    gController.reports.clear();
+    switch_wlan_net_rates(130000000ULL, 433300000ULL, 433300000ULL, 433300000ULL);
+    switch_wlan_net_lqm(-55);
+    EXPECT_TRUE(gController.reports.empty());
+    EXPECT_GE(gEn0EventSignals, 1u);
+
+    swlan::net::drain_en0_events();
+    EXPECT_FALSE(gController.reports.empty());
+}
+
+TEST_F(NetTest, OutputBoundsBatchesPerCallAndReschedulesTxStart)
+{
+    constexpr uint32_t kFrames = 320;
+    for (uint32_t i = 0; i < kFrames; ++i)
+        gInterface.output.push_back(packet(frame(i, 128)));
+    gFree = 1024;
+    const unsigned startsBefore = gInterface.ifp.starts;
+
+    const IOReturn first = swlan::net::output(&gInterface);
+    EXPECT_EQ(first, kIOReturnSuccess);
+    EXPECT_EQ(gSent.size(), 256u);
+    EXPECT_EQ(gInterface.ifp.starts, startsBefore + 1u);
+
+    const IOReturn second = swlan::net::output(&gInterface);
+    EXPECT_EQ(second, kIOReturnNoFrames);
+    ASSERT_EQ(gSent.size(), kFrames);
+    for (uint32_t i = 0; i < kFrames; ++i)
+        ASSERT_EQ(gSent[i], frame(i, 128)) << "frame " << i;
+    EXPECT_EQ(gMbufLive, 0u);
+}
+
+TEST_F(NetTest, MulticastNullGroupsWithZeroCountClearsSafely)
+{
+    const uint8_t groups[1][6] = {{0x01, 0x00, 0x5e, 0, 0, 0xfb}};
+    swlan::net::multicast(groups, 1, false);
+    ASSERT_EQ(gGroups.size(), 1u);
+
+    swlan::net::multicast(nullptr, 0, false);
+    EXPECT_TRUE(gGroups.empty());
+    EXPECT_FALSE(gAll);
+
+    swlan::net::multicast(nullptr, 4, false);
+    EXPECT_TRUE(gGroups.empty());
+    EXPECT_FALSE(gAll);
 }

@@ -1,0 +1,40 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_shims", "host_test")
+
+lint_files()
+
+host_shims(
+    name = "kernel",
+    headers = [
+        "IOKit/IOFilterInterruptEventSource.h",
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+        "IOKit/IOMessage.h",
+        "IOKit/IOPlatformExpert.h",
+        "IOKit/IOTimerEventSource.h",
+        "IOKit/IOWorkLoop.h",
+        "IOKit/pwr_mgt/RootDomain.h",
+        "OriginalIOWatchdog.h",
+        "kern/clock.h",
+        "kern/thread_call.h",
+    ],
+    stubs = "native_switch_watchdog_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+host_test(
+    name = "native_switch_watchdog_test",
+    srcs = [
+        "native_switch_watchdog_test.cpp",
+        "//drivers/ArmGIC:SwitchInterrupts.h",
+        "//drivers/SwitchPower:SwitchPower.h",
+        "//kernel/switch:include/switch/heartbeat.h",
+    ],
+    additional_compiler_inputs = ["//drivers/NativeSwitchWatchdog:NativeSwitchWatchdog.cpp"],
+    data = [
+        "//drivers/NativeSwitchWatchdog:NativeSwitchWatchdog.cpp",
+        "//drivers/NativeSwitchWatchdog:NativeSwitchWatchdogPublish.cpp",
+    ],
+    defines = ["DEVELOPMENT=1"],
+    deps = [":kernel"],
+)

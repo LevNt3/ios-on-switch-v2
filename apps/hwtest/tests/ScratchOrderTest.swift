@@ -23,9 +23,7 @@ struct ScratchOrderTest: HWTest {
     static let clearStored: [UInt8] = [191, 128, 64, 255]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         for (label, format) in [("bgra8", MTLPixelFormat.bgra8Unorm), ("rgba16f", .rgba16Float)] {

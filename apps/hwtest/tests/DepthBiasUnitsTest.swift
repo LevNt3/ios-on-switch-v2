@@ -39,15 +39,10 @@ struct DepthBiasUnitsTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.n
         let colour = try gpu.texture(.rgba8Unorm, n, n)
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .always
-        d.isDepthWriteEnabled = true
-        guard let always = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        let always = try gpu.depthStencil(.always, write: true)
         var paths: [String] = [], moved: [String] = [], failures: [String] = []
         for arm in Self.arms {
             let sixteen = arm.depth == .depth16Unorm
@@ -62,37 +57,18 @@ struct DepthBiasUnitsTest: HWTest {
             let out = try gpu.buffer(n * n * texel)
             func value(_ bias: Float) async throws -> (Double, String) {
                 let path = try await gpu.run { commands in
-                    let p = MTLRenderPassDescriptor()
-                    p.colorAttachments[0].texture = colour
-                    p.colorAttachments[0].loadAction = .clear
-                    p.colorAttachments[0].storeAction = .store
-                    p.depthAttachment.texture = depth
-                    p.depthAttachment.loadAction = .clear
-                    p.depthAttachment.clearDepth = 0
-                    p.depthAttachment.storeAction = .store
-                    if let s = stencil ?? (combined ? depth : nil) {
-                        p.stencilAttachment.texture = s
-                        p.stencilAttachment.loadAction = .clear
-                        p.stencilAttachment.storeAction = .store
-                    }
+                    let p = GPU.pass(
+                        colour, depth: depth, clearDepth: 0, stencil: stencil ?? (combined ? depth : nil)
+                    )
                     let e = commands.makeRenderCommandEncoder(descriptor: p)!
                     e.setRenderPipelineState(state)
                     e.setDepthStencilState(always)
                     e.setDepthBias(bias, slopeScale: 0, clamp: 0)
-                    var corners: [SIMD4<Float>] = [
-                        [-1, -1, arm.z, 1], [1, -1, arm.z, 1], [-1, 1, arm.z, 1], [1, 1, arm.z, 1],
-                    ]
-                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    var red = SIMD4<Float>(1, 0, 0, 1)
-                    e.setFragmentBytes(&red, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.draw(e, corners: GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: arm.z), color: [1, 0, 0, 1])
                     e.endEncoding()
                     let b = commands.makeBlitCommandEncoder()!
-                    b.copy(
-                        from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                        sourceSize: MTLSize(width: n, height: n, depth: 1), to: out, destinationOffset: 0,
-                        destinationBytesPerRow: n * texel, destinationBytesPerImage: n * n * texel,
-                        options: combined ? .depthFromDepthStencil : []
+                    b.copyTexture(
+                        depth, to: out, bytesPerPixel: texel, options: combined ? .depthFromDepthStencil : []
                     )
                     b.endEncoding()
                 }.path
@@ -114,6 +90,9 @@ struct DepthBiasUnitsTest: HWTest {
         metrics.set("paths", paths.joined(separator: ","))
         metrics.set("moved", moved.joined(separator: " "))
         if paths.contains(where: { $0 != "gm20b" }) { failures.append("a pass went off the driver") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

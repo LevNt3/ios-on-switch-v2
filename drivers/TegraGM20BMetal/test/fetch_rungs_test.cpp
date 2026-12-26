@@ -18,9 +18,12 @@ gm20b::FixedBlendAsk screenLayer()
 TEST(GM20BFetchRungs, AnEightBitLayerOnAScreenTargetTakesTheRop)
 {
     EXPECT_TRUE(gm20b::fixedBlendAcceptable(screenLayer()));
-    gm20b::FixedBlendAsk a = screenLayer();
-    a.format = 70;
-    EXPECT_TRUE(gm20b::fixedBlendAcceptable(a));
+    for (uint16_t format : {uint16_t(70), uint16_t(542)}) {
+        gm20b::FixedBlendAsk a = screenLayer();
+        a.format = format;
+        EXPECT_TRUE(gm20b::fixedBlendAcceptable(a)) << format;
+        EXPECT_FALSE(gm20b::floatBlendFormat(format)) << format;
+    }
 }
 
 TEST(GM20BFetchRungs, ComputedColourTakesItTwoLayersDeep)
@@ -81,7 +84,7 @@ TEST(GM20BFetchRungs, AnSrgbTargetTakesEightBitSourcesTwoLayersDeepAsComputedCol
 
 TEST(GM20BFetchRungs, DataTargetsKeepTheExactBlend)
 {
-    for (uint16_t format : {uint16_t(90), uint16_t(110), uint16_t(72), uint16_t(550), uint16_t(552), uint16_t(554)}) {
+    for (uint16_t format : {uint16_t(90), uint16_t(110), uint16_t(72)}) {
         gm20b::FixedBlendAsk a = screenLayer();
         a.format = format;
         EXPECT_FALSE(gm20b::fixedBlendAcceptable(a)) << format;
@@ -97,6 +100,18 @@ TEST(GM20BFetchRungs, DataTargetsKeepTheExactBlend)
     EXPECT_FALSE(gm20b::fixedBlendAcceptable(a));
 }
 
+TEST(GM20BFetchRungs, XrTargetsTakeRung2ThroughFloatStandIn)
+{
+    for (uint16_t format : {uint16_t(550), uint16_t(551), uint16_t(552), uint16_t(553), uint16_t(554), uint16_t(555)}) {
+        gm20b::FixedBlendAsk a = screenLayer();
+        a.format = format;
+        a.eightBitSources = false;
+        a.computedLayers = 8;
+        EXPECT_EQ(gm20b::fixedBlendAcceptable(a), gm20b::fixedBlendProven()) << format;
+        EXPECT_FALSE(gm20b::fixedBlendCountsLayer(format, false)) << format;
+    }
+}
+
 TEST(GM20BFetchRungs, IteratedBlendTakesTheProgramsWhosePassesBeatTheInterlockOnOneTarget)
 {
     gm20b::IteratedAsk a;
@@ -108,14 +123,17 @@ TEST(GM20BFetchRungs, IteratedBlendTakesTheProgramsWhosePassesBeatTheInterlockOn
     a.colourTargets = 2;
     EXPECT_FALSE(gm20b::iteratedBlendUsable(a)) << "the unit refuses a second colour target (0x59)";
     a.colourTargets = 1;
-    for (const char *slower : {"slt", "dso", "dlc", "vcm", "vcm.rows", "lum", "cli", "hue"}) {
+    for (const char *slower :
+         {"slt", "dso", "dlc", "vcm", "vcm.rows", "lum", "cli", "hue", "cdg.u", "dif", "dlc.u", "hlt", "ovl", "pin"}) {
         a.program = gm20b::iteratedProgramName(slower);
         EXPECT_FALSE(gm20b::iteratedBlendUsable(a)) << slower << " costs more passes than the interlock";
     }
-    a.program = gm20b::iteratedProgramName("llt");
-    a.programWords = 9;
-    EXPECT_FALSE(gm20b::iteratedBlendUsable(a))
-        << "llt's 9 passes ran slower than its storage form (gpu.gm20b.fetch_rung3)";
+    for (const auto &[fast, passes] :
+         std::initializer_list<std::pair<const char *, uint32_t>>{{"llt", 5}, {"sbt", 4}, {"lbn", 2}}) {
+        a.program = gm20b::iteratedProgramName(fast);
+        a.programWords = passes;
+        EXPECT_TRUE(gm20b::iteratedBlendUsable(a)) << fast << " beats the interlock";
+    }
     EXPECT_NE(gm20b::iteratedProgramName("dso"), gm20b::iteratedProgramName("pld"));
 }
 

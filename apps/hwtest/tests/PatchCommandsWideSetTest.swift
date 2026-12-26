@@ -39,31 +39,24 @@ struct PatchCommandsWideSetTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let device = gpu.device
         let indirect =
             (device as AnyObject as! NSObject).value(forKey: "supportsIndirectTessellation") as? Bool ?? false
         guard indirect else { return .skip("the device answers supportsIndirectTessellation NO") }
         let library = try await device.makeLibrary(source: Self.source, options: nil)
-        let vertices = MTLVertexDescriptor()
-        vertices.attributes[0].format = .float4
-        vertices.attributes[0].bufferIndex = 0
-        vertices.layouts[0].stride = MemoryLayout<SIMD4<Float>>.stride
-        vertices.layouts[0].stepFunction = .perPatchControlPoint
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "wide_set_post")
-        descriptor.fragmentFunction = library.makeFunction(name: "wide_set_green")
-        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        descriptor.vertexDescriptor = vertices
-        descriptor.tessellationPartitionMode = .integer
-        descriptor.tessellationFactorStepFunction = .perPatch
-        descriptor.maxTessellationFactor = 16
-        descriptor.supportIndirectCommandBuffers = true
+        let descriptor = gpu.quadPatchPipelineDescriptor(
+            library: library, vertex: "wide_set_post", fragment: "wide_set_green",
+            step: .perPatch, indirect: true
+        )
         let pipeline = try await device.makeRenderPipelineState(descriptor: descriptor)
         let points = try gpu.buffer([
-            SIMD4<Float>(-1, -1, 0, 1), SIMD4<Float>(0, -1, 0, 1), SIMD4<Float>(0, 1, 0, 1), SIMD4<Float>(-1, 1, 0, 1),
+            SIMD4<Float>(-1, -1, 0, 1), SIMD4<Float>(0, -1, 0, 1), SIMD4<Float>(0, 1, 0, 1), SIMD4<Float>(
+                -1,
+                1,
+                0,
+                1
+            ),
         ])
         let factors = try gpu.buffer([Float16](repeating: 4, count: 6))
         let zeros = try gpu.buffer([Float](repeating: 0, count: 4))
@@ -81,12 +74,7 @@ struct PatchCommandsWideSetTest: HWTest {
         let target = try gpu.texture(.rgba8Unorm, Self.size, Self.size)
         func drawn(_ draw: @escaping (MTLRenderCommandEncoder) -> Void) async throws -> (String, Int) {
             let timing = try await gpu.run(tolerateError: true) { buffer in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = buffer.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = buffer.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: GPU.black))!
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setVertexBuffer(points, offset: 0, index: 0)
                 for index in Self.buffers { encoder.setVertexBuffer(zeros, offset: 0, index: index) }

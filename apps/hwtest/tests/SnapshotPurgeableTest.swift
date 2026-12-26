@@ -51,8 +51,7 @@ struct SnapshotPurgeableTest: HWTest {
 
         let read = KernelSysctl.string("kern.switch_fsctl_marks")
         guard case .value(let line) = read, let marks = PurgeableMarks.parse(line) else {
-            metrics.set("sysctl", KernelSysctl.code(read.error))
-            return .skip(KernelSysctl.unreadable("kern.switch_fsctl_marks", read.error), metrics)
+            return KernelSysctl.skipOutcome("kern.switch_fsctl_marks", read.error, metrics: metrics)
         }
         metrics.set("marks_ok", marks.ok)
         metrics.set("marks_unsupported", marks.unsupported)

@@ -28,10 +28,7 @@ public struct YcbcrTargetTest: HWTest {
             self.fourcc = fourcc
         }
 
-        public var label: String {
-            let code = String(bytes: withUnsafeBytes(of: fourcc.bigEndian) { Array($0) }, encoding: .ascii) ?? "?"
-            return "\(format) over '\(code)'"
-        }
+        public var label: String { YcbcrTargetTest.fourccLabel(format, fourcc) }
 
         public var bits: Int { [500, 502, 503, 520, 522, 523, 540, 541].contains(format) ? 8 : 10 }
         public var tenBit: Bool { bits == 10 }
@@ -74,11 +71,48 @@ public struct YcbcrTargetTest: HWTest {
     public static let width = 128, height = 64
     public static let clear = MTLClearColor(red: 0.70196, green: 0.501960784, blue: 0.17058829, alpha: 1)
 
-    public func run(_ context: TestContext) async throws -> Outcome {
-        let probe = try GPU.make()
-        guard GM20BFacade.kind(of: probe.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: probe.device)))")
+    public static func fourccLabel(_ format: UInt, _ fourcc: OSType, suffix: String = "") -> String {
+        let code = String(bytes: withUnsafeBytes(of: fourcc.bigEndian) { Array($0) }, encoding: .ascii) ?? "?"
+        return "\(format) over '\(code)'\(suffix)"
+    }
+
+    public static var clearFloat4: SIMD4<Float> {
+        SIMD4<Float>(Float(clear.red), Float(clear.green), Float(clear.blue), 1)
+    }
+
+    public static func halved(_ values: [SIMD4<Float>]) -> [SIMD4<Float>] {
+        values.map { SIMD4<Float>(Float(Float16($0.x)), Float(Float16($0.y)), Float(Float16($0.z)), 1) }
+    }
+
+    public static func surfaceTexture(
+        _ gpu: GPU, fourcc: OSType, format: UInt, width: Int, height: Int,
+        surfaceWidth: Int? = nil, surfaceHeight: Int? = nil,
+        plane: Int = 0, planeSize: Bool = false,
+        usage: MTLTextureUsage = [.renderTarget, .shaderRead], storage: MTLStorageMode? = nil,
+        metalCompatibility: Bool = true, configureSurface: ((IOSurfaceRef) -> Void)? = nil
+    ) -> (CVPixelBuffer, MTLTexture)? {
+        var made: CVPixelBuffer?
+        var attributes: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
+        if metalCompatibility { attributes[kCVPixelBufferMetalCompatibilityKey] = true }
+        guard CVPixelBufferCreate(
+            nil, surfaceWidth ?? width, surfaceHeight ?? height, fourcc, attributes as CFDictionary, &made
+        ) == kCVReturnSuccess,
+              let buffer = made,
+              let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
+              let pixelFormat = MTLPixelFormat(rawValue: format)
+        else { return nil }
+        configureSurface?(surface)
+        let tw = planeSize ? CVPixelBufferGetWidthOfPlane(buffer, plane) : width
+        let th = planeSize ? CVPixelBufferGetHeightOfPlane(buffer, plane) : height
+        let descriptor = MTLTextureDescriptor.texture2D(pixelFormat, tw, th, usage: usage, storage: storage)
+        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: plane) else {
+            return nil
         }
+        return (buffer, texture)
+    }
+
+    public func run(_ context: TestContext) async throws -> Outcome {
+        let probe = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         for target in Self.targets {
@@ -106,20 +140,15 @@ public struct YcbcrTargetTest: HWTest {
     /// The codes off Metal's store over the target's passes in each plane, and why the passes could not run.
     func exercise(_ gpu: GPU, _ target: Target) async throws -> ((luma: Int, chroma: Int), String?) {
         let (w, h) = (Self.width, Self.height)
-        var made: CVPixelBuffer?
-        let attributes =
-            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
-        guard CVPixelBufferCreate(nil, w, h, target.fourcc, attributes, &made) == kCVReturnSuccess, let buffer = made,
-              let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
+        guard let (buffer, texture) = Self.surfaceTexture(
+            gpu,
+            fourcc: target.fourcc,
+            format: target.format,
+            width: w,
+            height: h
+        ),
               let format = MTLPixelFormat(rawValue: target.format)
-        else { return ((0, 0), "no surface") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-            return ((0, 0), "no texture")
-        }
+        else { return ((0, 0), "no surface or texture") }
         let floats: MTLRenderPipelineState, halves: MTLRenderPipelineState
         do {
             floats = try gpu.render(fragment: "texel_values", format: format)
@@ -128,34 +157,16 @@ public struct YcbcrTargetTest: HWTest {
             return ((0, 0), "no state: \(GPU.describe(error))")
         }
         let values = Self.values(w * h)
-        let halved = values.map { SIMD4<Float>(Float16($0.x).float, Float16($0.y).float, Float16($0.z).float, 1) }
-        let clear = SIMD4<Float>(Float(Self.clear.red), Float(Self.clear.green), Float(Self.clear.blue), 1)
+        let clear = Self.clearFloat4
         let passes: [(MTLRenderPipelineState?, [SIMD4<Float>], YcbcrStore.Source)] = [
             (nil, Array(repeating: clear, count: w * h), .clear), (floats, values, .drawnFloat),
-            (halves, halved, .drawnHalf),
+            (halves, Self.halved(values), .drawnHalf),
         ]
         var wrong = (luma: 0, chroma: 0)
         for (index, (state, texels, source)) in passes.enumerated() {
             Self.scribble(buffer, seed: UInt8(index))
             let data = try gpu.buffer(state == nil ? [clear] : values)
-            var width = UInt32(w)
-            try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = state == nil ? .clear : .dontCare
-                pass.colorAttachments[0].clearColor = Self.clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-                if let state {
-                    encoder.setRenderPipelineState(state)
-                    var corners = GPU.fullScreen
-                    encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    encoder.setFragmentBuffer(data, offset: 0, index: 0)
-                    encoder.setFragmentBytes(&width, length: 4, index: 1)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                }
-                encoder.endEncoding()
-            }
+            try await YcbcrPackedTargetTest.pass(gpu, texture, state, data, w)
             let off = Self.mismatches(buffer, Self.expected(target, texels, source), wide: target.tenBit)
             wrong = (wrong.luma + off[0], wrong.chroma + off[1])
         }

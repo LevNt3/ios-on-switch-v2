@@ -37,9 +37,18 @@ void IOLog(const char *format, ...) __printflike(1, 2);
 
 // kern/clock.h, kern/cpu_number.h
 #define NSEC_PER_USEC 1000ull
+#define NSEC_PER_MSEC 1000000ull
 uint64_t mach_absolute_time(void);
 void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+
+static inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
+{
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime((uint64_t)interval * scale, &delta);
+    *deadline = mach_absolute_time() + delta;
+}
+
 int cpu_number(void);
 
 // machine/machine_routines.h (osfmk/arm/machine_routines.h, kern/kern_types.h)
@@ -63,16 +72,31 @@ struct perfcontrol_thread_data {
     perfcontrol_class_t perfctl_class;
 };
 struct perfcontrol_cpu_counters;
+
+struct thread_group_data {
+    uint64_t thread_group_id;
+    void *thread_group_machine_data;
+    uint32_t thread_group_machine_data_size;
+    uint32_t thread_group_flags;
+};
+typedef struct thread_group_data *thread_group_data_t;
 typedef void (*sched_perfcontrol_deadline_passed_t)(uint64_t deadline);
 typedef void (*sched_perfcontrol_csw_t)(perfcontrol_event event, uint32_t cpu_id, uint64_t timestamp, uint32_t flags,
                                         struct perfcontrol_thread_data *offcore, struct perfcontrol_thread_data *oncore,
                                         struct perfcontrol_cpu_counters *cpu_counters, void *unused);
+typedef void (*sched_perfcontrol_thread_group_init_t)(thread_group_data_t data);
+typedef void (*sched_perfcontrol_thread_group_deinit_t)(thread_group_data_t data);
+typedef void (*sched_perfcontrol_thread_group_flags_update_t)(thread_group_data_t data);
 #define SCHED_PERFCONTROL_CALLBACKS_VERSION_5 5
+#define SCHED_PERFCONTROL_CALLBACKS_VERSION_6 6
 
 struct sched_perfcontrol_callbacks {
     unsigned long version;
+    sched_perfcontrol_thread_group_init_t thread_group_init;
+    sched_perfcontrol_thread_group_deinit_t thread_group_deinit;
     sched_perfcontrol_deadline_passed_t deadline_passed;
     sched_perfcontrol_csw_t csw;
+    sched_perfcontrol_thread_group_flags_update_t thread_group_flags_update;
 };
 
 void sched_perfcontrol_register_callbacks(struct sched_perfcontrol_callbacks *callbacks, unsigned long size_of_state);

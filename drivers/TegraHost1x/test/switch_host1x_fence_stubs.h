@@ -18,6 +18,7 @@ using event_t = void *;
 using wait_result_t = int;
 using thread_continue_t = void (*)(void *, wait_result_t);
 constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOOptionBits kIOMapWriteCombineCache = 0x400;
 constexpr int THREAD_UNINT = 0, THREAD_WAITING = -1, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1;
 constexpr thread_continue_t THREAD_CONTINUE_NULL = nullptr;
 constexpr uint32_t kMicrosecondScale = 1000, kMillisecondScale = 1000000;
@@ -74,6 +75,11 @@ inline IOSimpleLock *IOSimpleLockAlloc()
     return new IOSimpleLock{};
 }
 
+inline void IOSimpleLockFree(IOSimpleLock *lock)
+{
+    delete lock;
+}
+
 inline void IOSimpleLockLock(IOSimpleLock *lock)
 {
     if (lock->held)
@@ -112,6 +118,7 @@ inline void IOLockWakeup(IOLock *, void *, bool)
 
 inline void thread_wakeup(event_t)
 {
+    switch_test_may_block("thread_wakeup");
     ++switch_test_wakeups;
 }
 
@@ -197,7 +204,11 @@ inline void nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *out)
     *out = nanoseconds;
 }
 
-class OSObject {};
+class OSObject {
+public:
+    void release()
+    {}
+};
 
 class IOService : public OSObject {};
 
@@ -269,6 +280,19 @@ public:
     {
         return kIOReturnSuccess;
     }
+
+    IOReturn removeEventSource(IOInterruptEventSource *)
+    {
+        return kIOReturnSuccess;
+    }
+
+    using Action = IOReturn (*)(OSObject *, void *, void *, void *, void *);
+
+    IOReturn runAction(Action action, OSObject *target, void *arg0 = nullptr, void *arg1 = nullptr,
+                       void *arg2 = nullptr, void *arg3 = nullptr)
+    {
+        return action(target, arg0, arg1, arg2, arg3);
+    }
 };
 
 using thread_call_param_t = void *;
@@ -293,9 +317,11 @@ inline thread_call_t thread_call_allocate_with_options(thread_call_func_t functi
 }
 
 inline uint32_t switch_test_bounds_cancels;
+inline uint32_t switch_test_bounds_cancel_waits;
 
 inline bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline)
 {
+    switch_test_may_block("thread_call_enter_delayed");
     switch_test_bounds = call->fire;
     switch_test_bounds_at = deadline;
     return false;
@@ -303,13 +329,29 @@ inline bool thread_call_enter_delayed(thread_call_t call, uint64_t deadline)
 
 inline bool thread_call_cancel(thread_call_t)
 {
+    switch_test_may_block("thread_call_cancel");
     ++switch_test_bounds_cancels;
     switch_test_bounds_at = 0;
     return true;
 }
 
+inline bool thread_call_cancel_wait(thread_call_t)
+{
+    switch_test_may_block("thread_call_cancel_wait");
+    ++switch_test_bounds_cancel_waits;
+    switch_test_bounds_at = 0;
+    return true;
+}
+
+inline void thread_call_free(thread_call_t call)
+{
+    switch_test_may_block("thread_call_free");
+    delete call;
+}
+
 inline bool thread_call_enter(thread_call_t call)
 {
+    switch_test_may_block("thread_call_enter");
     ++call->entered;
     return false;
 }

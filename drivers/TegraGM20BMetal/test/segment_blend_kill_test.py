@@ -49,6 +49,46 @@ class SegmentBlendKill(unittest.TestCase):
         self.assertFalse(flags & segments.FLAG_BLEND_KILL)
         self.assertEqual(segments._last_written(words, segments.ITERATED_BLEND_OPTIMIZATION, -1), segments.NOOP_NEVER)
 
+    def test_an_eligible_iterated_blend_program_sets_the_flag(self):
+        iterated = [
+            {
+                'name': 'mpy',
+                'words': [0x00091001, 0x00081209],
+                'constants': {},
+                'alpha_source': 0x4001,
+                'alpha_dest': 0x4303,
+                'enable': 1,
+                'noop_zero_source': True,
+            }
+        ]
+        words, flags = stream(
+            [(0x1360, 0)], {'form': 'free', 'fetch_rung': [segments.FETCH_ITERATED_BLEND], 'iterated': 1}, iterated
+        )
+        self.assertTrue(flags & segments.FLAG_BLEND_KILL)
+        self.assertEqual(
+            segments._last_written(words, segments.ITERATED_BLEND_OPTIMIZATION, -1), segments.NOOP_SOURCE_RGBA_0000
+        )
+
+    def test_excluded_iterated_blend_programs_clear_the_flag(self):
+        for name in ('dlc', 'dlc.u', 'sds', 'adc.f16', 'sbt.x'):
+            iterated = [
+                {
+                    'name': name,
+                    'words': [0x00091001, 0x00081209],
+                    'constants': {},
+                    'alpha_source': 0x4001,
+                    'alpha_dest': 0x4303,
+                    'enable': 1,
+                }
+            ]
+            words, flags = stream(
+                BLENDS, {'form': 'free', 'fetch_rung': [segments.FETCH_ITERATED_BLEND], 'iterated': 1}, iterated
+            )
+            self.assertFalse(flags & segments.FLAG_BLEND_KILL, name)
+            self.assertEqual(
+                segments._last_written(words, segments.ITERATED_BLEND_OPTIMIZATION, -1), segments.NOOP_NEVER, name
+            )
+
     def test_the_last_write_reads_every_header_form(self):
         m = segments.ITERATED_BLEND_OPTIMIZATION
         self.assertEqual(segments._last_written([], m, 9), 9)

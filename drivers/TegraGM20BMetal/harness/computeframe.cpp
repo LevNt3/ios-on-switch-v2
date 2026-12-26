@@ -9,6 +9,7 @@
 #include "computeframe.h"
 #include "../compute.h"
 #include "../compute_key.h"
+#include "../gm20b_util.h"
 
 extern "C" void pushcount_report(const char *what);
 
@@ -16,11 +17,9 @@ namespace {
 
 using namespace computeframe;
 
-uint64_t fnv(const uint8_t *p, size_t n, uint64_t h = 0xcbf29ce484222325ull)
+uint64_t fnv(const uint8_t *p, size_t n, uint64_t h = gm20b::kFnvOffset)
 {
-    for (size_t i = 0; i < n; i++)
-        h = (h ^ p[i]) * 0x100000001b3ull;
-    return h;
+    return gm20b::fnv1a(p, n, h);
 }
 
 // nvdec knows a compute program by its code's first kNvdecComputeHead bytes (pack/nvdec.h kComputeHead): a shorter one is

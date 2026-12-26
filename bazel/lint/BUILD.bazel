@@ -5,7 +5,6 @@
 # buildifier runs with every warning category (.buildifier.json "all"): the optional ones (unsorted dict items,
 # docstrings, native rules without a load, ...) are cheap to satisfy in a repository this size.
 load("@rules_python//python:py_test.bzl", "py_test")
-load("@rules_swift_tidy//swifttidy/toolchains:toolchain.bzl", "swiftformat_toolchain")
 load("@xcode//:defs.bzl", "DEVELOPER_DIR")
 load("//bazel/lint:defs.bzl", "lint_files")
 load(":swift.bzl", "swift_sources")
@@ -18,22 +17,6 @@ exports_files([
     "swiftformat.BUILD.bazel",
     "swiftformat-shift.patch",
 ])
-
-# Upstream's tokenizer mistakes a left shift in a ternary for nested generic scopes.
-swiftformat_toolchain(
-    name = "swiftformat",
-    tool = "@swiftformat",
-)
-
-toolchain(
-    name = "swiftformat_toolchain",
-    exec_compatible_with = [
-        "@platforms//os:macos",
-        "@platforms//cpu:arm64",
-    ],
-    toolchain = ":swiftformat",
-    toolchain_type = "@rules_swift_tidy//swifttidy:toolchain",
-)
 
 swift_sources(
     name = "swift_sources",

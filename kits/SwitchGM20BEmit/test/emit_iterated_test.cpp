@@ -93,6 +93,27 @@ TEST(EmitIterated, ConstantsPastThreeStartTheNextSet)
               (std::vector<Method>{{0, 0x1480, 1}, {0, 0x1484, 2}, {0, 0x1488, 3}, {0, 0x1490, 4}, {0, 0x1494, 5}}));
 }
 
+TEST(EmitIterated, NoopZeroSourceRequiresDstRead)
+{
+    auto opt = [](const switch_gm20b_iterated_program &b) -> uint32_t {
+        for (const Method &m : Methods(emit(b)))
+            if (m.method == 0x02f4)
+                return m.value;
+        return ~0u;
+    };
+    switch_gm20b_iterated_program identity = overlay();
+    EXPECT_EQ(opt(identity), 0u);
+    identity.noop_zero_source = true;
+    EXPECT_EQ(opt(identity), 1u);
+
+    const uint32_t passThrough = 0x00002029u;  // ADD T0, SRC, ZERO (ignores DST)
+    switch_gm20b_iterated_program ignoreDst = overlay();
+    ignoreDst.program = &passThrough;
+    ignoreDst.count = 1;
+    ignoreDst.noop_zero_source = true;
+    EXPECT_EQ(opt(ignoreDst), 0u);
+}
+
 TEST(EmitIterated, OffIsTheProbesRestore)
 {
     std::vector<uint32_t> words(8);

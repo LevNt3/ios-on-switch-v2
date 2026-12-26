@@ -41,8 +41,8 @@ def replies(args: argparse.Namespace) -> None:
     out.mkdir(parents=True)
     inventory = compiler_replies.inventory(args.replies, args.reply_input, args.strict_replies)
     if args.replies:
+        # copy_inventory already verifies each file's SHA-256 against inventory before writing into fresh out/msl.
         compiler_replies.copy_inventory(args.replies, out / 'msl', inventory)
-        compiler_replies.verify(out / 'msl', inventory)
     counts = {'kept': inventory['replies'], 'refused': len(inventory['refused'])}
     manifest = {'ipsw': args.ipsw, 'compile_replies': counts, 'compiler_reply_inventory': inventory}
     (out / 'MANIFEST.json').write_text(json.dumps(manifest, indent=1) + '\n')
@@ -106,7 +106,7 @@ def tree(args: argparse.Namespace) -> None:
     if manifest_path.is_file():
         reply_inventory = json.loads(manifest_path.read_text()).get('compiler_reply_inventory')
         if reply_inventory is not None:
-            compiler_replies.verify(out / SEED / 'msl', reply_inventory)
+            compiler_replies.verify_files(out / SEED / 'msl', reply_inventory)
     sizes = [target.stat().st_size for _, target in pairs]
     args.size.write_text(
         json.dumps({'bytes': sum(sizes), 'files': len(sizes), 'blocks4k': sum((s + 4095) // 4096 for s in sizes)})

@@ -9,16 +9,7 @@ import XCTest
 /// the formula, every icon draw within MipLod.iconTolerance of the CPU's reference.
 final class MipLodTests: XCTestCase {
     private func makeGPU() throws -> GPU {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "")
-            + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "Scenes.metal", "MipLod.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let library = try device.makeLibrary(source: sources.joined(separator: "\n"), options: MTLCompileOptions())
-        return GPU(device: device, queue: queue, library: library)
+        try HostFacts.makeGPU(shaders: ["HWTest.metal", "Scenes.metal", "MipLod.metal"])
     }
 
     func testLevelArmsFollowMetalsFormula() async throws {

@@ -56,6 +56,7 @@
 
 #include <libkern/section_keywords.h>
 #include <libkern/OSDebug.h>
+#include <switch/dma_clean.h>
 
 #if HAS_MTE
 #include <arm64/mte.h>
@@ -88,6 +89,9 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
 	}
 	if (!BCOPY_PHYS_DST_IS_USER(flags)) {
 		assert(!__improbable(os_add_overflow(dst, bytes, &end)));
+	}
+	if (BCOPY_PHYS_DST_IS_PHYS(flags)) {
+		switch_dma_page_clear_range((uint64_t)dst, (uint64_t)bytes);
 	}
 
 	while ((bytes > 0) && (res == KERN_SUCCESS)) {
@@ -331,6 +335,7 @@ bzero_phys_internal(addr64_t src, vm_size_t bytes, __unused int options)
 	addr64_t        end __assert_only;
 
 	assert(!__improbable(os_add_overflow(src, bytes, &end)));
+	switch_dma_page_clear_range((uint64_t)src, (uint64_t)bytes);
 
 	vm_offset_t offset = src & PAGE_MASK;
 	while (bytes > 0) {

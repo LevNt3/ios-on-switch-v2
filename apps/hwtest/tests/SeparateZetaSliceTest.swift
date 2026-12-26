@@ -16,58 +16,31 @@ struct SeparateZetaSliceTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = 16, slices = 3
-        func array(_ format: MTLPixelFormat) throws -> MTLTexture {
-            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: n, height: n, mipmapped: false)
-            d.textureType = .type2DArray
-            d.arrayLength = slices
-            d.storageMode = .private
-            d.usage = [.renderTarget]
-            guard let t = gpu.device.makeTexture(descriptor: d) else {
-                throw TestFailure("no \(format.rawValue) array")
-            }
-            return t
-        }
-        let depth = try array(.depth32Float), stencil = try array(.stencil8)
+        let depth = try gpu.texture(.depth32Float, n, n, usage: [.renderTarget], arrayLength: slices)
+        let stencil = try gpu.texture(.stencil8, n, n, usage: [.renderTarget], arrayLength: slices)
         let colour = try gpu.texture(.rgba8Unorm, n, n)
         let state = try gpu.render(
             fragment: "solid_fragment", format: .rgba8Unorm, depth: .depth32Float, stencil: .stencil8
         )
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .always
-        d.isDepthWriteEnabled = true
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = .always
-        face.depthStencilPassOperation = .replace
-        d.frontFaceStencil = face
-        d.backFaceStencil = face
-        guard let write = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        let write = try gpu.stencilState(compare: .always, pass: .replace, depthCompare: .always, depthWrite: true)
         func pass(depthSlice: Int, stencilSlice: Int, clear: Bool) -> MTLRenderPassDescriptor {
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = colour
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].storeAction = .store
-            p.depthAttachment.texture = depth
+            let p = GPU.pass(
+                colour, depth: depth, depthLoad: clear ? .clear : .load, clearDepth: 0.1 * Double(depthSlice + 1),
+                stencil: stencil, stencilLoad: clear ? .clear : .load, clearStencil: UInt32(stencilSlice + 1)
+            )
             p.depthAttachment.slice = depthSlice
-            p.depthAttachment.loadAction = clear ? .clear : .load
-            p.depthAttachment.clearDepth = 0.1 * Double(depthSlice + 1)
-            p.depthAttachment.storeAction = .store
-            p.stencilAttachment.texture = stencil
             p.stencilAttachment.slice = stencilSlice
-            p.stencilAttachment.loadAction = clear ? .clear : .load
-            p.stencilAttachment.clearStencil = UInt32(stencilSlice + 1)
-            p.stencilAttachment.storeAction = .store
             return p
         }
         var paths: [String] = []
         for s in 0 ..< slices {
             paths.append(
                 try await gpu.run { commands in
-                    commands.makeRenderCommandEncoder(descriptor: pass(depthSlice: s, stencilSlice: s, clear: true))!
-                        .endEncoding()
+                    commands.makeRenderCommandEncoder(
+                        descriptor: pass(depthSlice: s, stencilSlice: s, clear: true)
+                    )!.endEncoding()
                 }.path
             )
         }
@@ -80,26 +53,11 @@ struct SeparateZetaSliceTest: HWTest {
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(write)
                 e.setStencilReferenceValue(0x5A)
-                var corners: [SIMD4<Float>] = [[-1, -1, 0.5, 1], [0, -1, 0.5, 1], [-1, 1, 0.5, 1], [0, 1, 0.5, 1]]
-                e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                var red = SIMD4<Float>(1, 0, 0, 1)
-                e.setFragmentBytes(&red, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.draw(e, corners: GPU.quad(x0: -1, y0: -1, x1: 0, y1: 1, z: 0.5), color: [1, 0, 0, 1])
                 e.endEncoding()
                 let b = commands.makeBlitCommandEncoder()!
-                for s in 0 ..< slices {
-                    b.copy(
-                        from: depth, sourceSlice: s, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                        sourceSize: MTLSize(width: n, height: n, depth: 1), to: depths,
-                        destinationOffset: s * n * n * 4, destinationBytesPerRow: n * 4,
-                        destinationBytesPerImage: n * n * 4
-                    )
-                    b.copy(
-                        from: stencil, sourceSlice: s, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                        sourceSize: MTLSize(width: n, height: n, depth: 1), to: stencils,
-                        destinationOffset: s * n * n, destinationBytesPerRow: n, destinationBytesPerImage: n * n
-                    )
-                }
+                b.copySlices(depth, to: depths, bytesPerPixel: 4, slices: slices)
+                b.copySlices(stencil, to: stencils, bytesPerPixel: 1, slices: slices)
                 b.endEncoding()
             }.path
         )
@@ -128,44 +86,21 @@ struct SeparateZetaSliceTest: HWTest {
         if depthWrong.reduce(0, +) != 0 { failures.append("depth texels wrong by slice \(depthWrong)") }
         if stencilWrong.reduce(0, +) != 0 { failures.append("stencil texels wrong by slice \(stencilWrong)") }
         try await mipArms(gpu, metrics: &metrics, failures: &failures)
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 
     private func mipArms(_ gpu: GPU, metrics: inout Metrics, failures: inout [String]) async throws {
-        let tested = MTLDepthStencilDescriptor()
-        tested.depthCompareFunction = .less
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = .equal
-        tested.frontFaceStencil = face
-        tested.backFaceStencil = face
-        guard let test = gpu.device.makeDepthStencilState(descriptor: tested) else {
-            throw TestFailure("no mip depth/stencil state")
-        }
+        let test = try gpu.stencilState(compare: .equal, pass: .keep, depthCompare: .less, depthWrite: false)
         let formats: [MTLPixelFormat] = [.depth32Float, .depth16Unorm]
         for format in formats {
             for viewed in [false, true] {
                 let label = "mip_\(format == .depth16Unorm ? "d16" : "d32")_\(viewed ? "view" : "direct")"
                 let depthSlices = format == .depth16Unorm && !viewed ? 1 : 4
-                func parent(
-                    _ f: MTLPixelFormat, _ width: Int, _ height: Int, _ levels: Int, _ slices: Int
-                ) throws
-                    -> MTLTexture
-                {
-                    let d = MTLTextureDescriptor.texture2DDescriptor(
-                        pixelFormat: f, width: width, height: height, mipmapped: true
-                    )
-                    d.mipmapLevelCount = levels
-                    d.textureType = slices == 1 ? .type2D : .type2DArray
-                    d.arrayLength = slices
-                    d.storageMode = .private
-                    d.usage = [.renderTarget, .shaderRead]
-                    guard let t = gpu.device.makeTexture(descriptor: d) else {
-                        throw TestFailure("no \(label) parent \(f.rawValue)")
-                    }
-                    return t
-                }
-                let depth = try parent(format, 100, 60, 4, depthSlices)
-                let stencil = try parent(.stencil8, 200, 120, 5, 4)
+                let depth = try gpu.texture(format, 100, 60, mipmaps: 4, arrayLength: depthSlices)
+                let stencil = try gpu.texture(.stencil8, 200, 120, mipmaps: 5, arrayLength: 4)
                 func word(_ t: MTLTexture, _ level: Int, _ slice: Int) -> [UInt8] {
                     if t.pixelFormat == .stencil8 { return [UInt8(16 + 4 * level + slice)] }
                     if t.pixelFormat == .depth16Unorm {
@@ -211,23 +146,14 @@ struct SeparateZetaSliceTest: HWTest {
                 for load in [false, true] {
                     paths.append(
                         try await gpu.run { commands in
-                            let p = MTLRenderPassDescriptor()
-                            p.colorAttachments[0].texture = colour
-                            p.colorAttachments[0].loadAction = .clear
-                            p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                            p.colorAttachments[0].storeAction = .store
-                            p.depthAttachment.texture = d
+                            let p = GPU.pass(
+                                colour, clear: GPU.black, depth: d, depthLoad: load ? .load : .clear, clearDepth: 0.25,
+                                stencil: s, stencilLoad: load ? .load : .clear, clearStencil: 0x5a
+                            )
                             p.depthAttachment.level = 1
                             p.depthAttachment.slice = viewed ? (format == .depth16Unorm ? 0 : 1) : depthSlice
-                            p.depthAttachment.loadAction = load ? .load : .clear
-                            p.depthAttachment.clearDepth = 0.25
-                            p.depthAttachment.storeAction = .store
-                            p.stencilAttachment.texture = s
                             p.stencilAttachment.level = 2
                             p.stencilAttachment.slice = viewed ? 1 : stencilSlice
-                            p.stencilAttachment.loadAction = load ? .load : .clear
-                            p.stencilAttachment.clearStencil = 0x5a
-                            p.stencilAttachment.storeAction = .store
                             let e = commands.makeRenderCommandEncoder(descriptor: p)!
                             if load {
                                 e.setRenderPipelineState(state)
@@ -237,14 +163,7 @@ struct SeparateZetaSliceTest: HWTest {
                                     (Float(0.2), SIMD4<Float>(1, 0, 0, 1)),
                                     (Float(0.75), SIMD4<Float>(0, 1, 0, 1)),
                                 ] {
-                                    var corners: [SIMD4<Float>] = [
-                                        [-1, -1, z, 1], [1, -1, z, 1],
-                                        [-1, 1, z, 1], [1, 1, z, 1],
-                                    ]
-                                    var c = rgba
-                                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                                    e.setFragmentBytes(&c, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                                    GPU.draw(e, corners: GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: z), color: rgba)
                                 }
                             }
                             e.endEncoding()

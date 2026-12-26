@@ -94,12 +94,20 @@ void tgm_present_deadline(void *arg)
 	int watched = 0;
 
 	(void)arg;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off() ||
+	    !gate_try())
+		return;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off()) {
+		gate_leave();
+		return;
+	}
 	mutex_lock(&tgm_present.lock);
 	watch = switch_gpu_present_watch_state(&tgm_present.watch);
 	if ((!__atomic_load_n(&tgm_present.pending, __ATOMIC_ACQUIRE) &&
 	     watch != SWITCH_GPU_PRESENT_WATCH_ARMED) ||
 	    __atomic_load_n(&tgm_present.redoing, __ATOMIC_ACQUIRE)) {
 		mutex_unlock(&tgm_present.lock);
+		gate_leave();
 		return;
 	}
 	/* a deadline of an earlier present that was already running when that one completed: this one has its own time,
@@ -108,6 +116,7 @@ void tgm_present_deadline(void *arg)
 	if (age < tgm_present.recheck) {
 		nvxnu_work_schedule_after(tgm_present.deadline_work, tgm_present.recheck - age);
 		mutex_unlock(&tgm_present.lock);
+		gate_leave();
 		return;
 	}
 	age = nvxnu_nanotime() - tgm_present.queued;
@@ -152,6 +161,7 @@ void tgm_present_deadline(void *arg)
 		if (watch_late(&late_token, watched, age, &waited, &seqno)) {
 			mutex_unlock(&tgm_live_lock);
 			mutex_unlock(&tgm_present.lock);
+			gate_leave();
 			return;
 		}
 	} else if (pending.token.engine == SWITCH_GPU_ENGINE_GM20B) {
@@ -170,6 +180,7 @@ void tgm_present_deadline(void *arg)
 		tgm_present.recovered = nvxnu_nanotime();
 		nvxnu_work_schedule_after(tgm_present.deadline_work, tgm_present.recheck);
 		mutex_unlock(&tgm_present.lock);
+		gate_leave();
 		return;
 	}
 	if (waited) {

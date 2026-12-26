@@ -19,6 +19,8 @@ public:
 	struct Snapshot {
 		Entry *entries;
 		uint32_t count, capacity;
+		uint64_t gen;
+		uint32_t bindEpoch;
 		Snapshot *retired;
 	};
 
@@ -36,7 +38,7 @@ public:
 			return nullptr;
 		}
 		if (made)
-			*made = {entries, 0, capacity, nullptr};
+			*made = {entries, 0, capacity, 1u, 0u, nullptr};
 		return made;
 	}
 
@@ -50,12 +52,15 @@ public:
 
 	// `made` from prepare() with room for `count` of `bindings` (anything with va, range, bo and bo_offset)
 	template <typename Binding>
-	void publish(Snapshot *made, const Binding *bindings, uint32_t count)
+	void publish(Snapshot *made, const Binding *bindings, uint32_t count, uint64_t gen = 1u,
+		     uint32_t bindEpoch = 0u)
 	{
 		for (uint32_t i = 0; i < count; ++i)
 			made->entries[i] = {bindings[i].va, bindings[i].range, bindings[i].bo,
 					    bindings[i].bo_offset};
 		made->count = count;
+		made->gen = gen;
+		made->bindEpoch = bindEpoch;
 		Snapshot *old = published_;
 		__atomic_store_n(&published_, made, __ATOMIC_RELEASE);
 		if (old) {
@@ -64,10 +69,19 @@ public:
 		}
 	}
 
+	const Snapshot *snapshot() const
+	{
+		return __atomic_load_n(&published_, __ATOMIC_ACQUIRE);
+	}
+
+	static const Entry *findIn(const Snapshot *s, uint64_t address, uint64_t bytes)
+	{
+		return s ? switch_gpu_binding_find(s->entries, s->count, address, bytes) : nullptr;
+	}
+
 	const Entry *find(uint64_t address, uint64_t bytes) const
 	{
-		const Snapshot *s = __atomic_load_n(&published_, __ATOMIC_ACQUIRE);
-		return s ? switch_gpu_binding_find(s->entries, s->count, address, bytes) : nullptr;
+		return findIn(snapshot(), address, bytes);
 	}
 
 	Snapshot *takeRetired()

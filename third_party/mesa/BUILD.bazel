@@ -17,40 +17,81 @@ exports_files(glob(
     exclude = ["BUILD.bazel"],
 ))
 
-# Every header a Mesa compile may include: include/ and each package's own and generated headers. Compiles depend on all
-# of them; each object's .d file prunes them to what it really includes, so a header edit recompiles only its includers.
+# Layered subsystem header filegroups and cc_libraries so edits to upper layers (such as switch_compile) never
+# invalidate util/nir/vk/nouveau compiles or bindgen actions.
 filegroup(
-    name = "header_files",
+    name = "header_files_util",
     srcs = glob(["include/**/*.h"]) + [
         "//third_party/mesa/src:headers",
         "//third_party/mesa/src/c11/impl:headers",
-        "//third_party/mesa/src/compiler:headers",
-        "//third_party/mesa/src/compiler/nir:headers",
-        "//third_party/mesa/src/compiler/rust:headers",
-        "//third_party/mesa/src/compiler/spirv:headers",
-        "//third_party/mesa/src/nouveau/compiler:headers",
-        "//third_party/mesa/src/nouveau/compiler/latencies:headers",
-        "//third_party/mesa/src/nouveau/cubin:headers",
-        "//third_party/mesa/src/nouveau/headers",
-        "//third_party/mesa/src/nouveau/mme:headers",
-        "//third_party/mesa/src/nouveau/nil:headers",
-        "//third_party/mesa/src/nouveau/switch_compile:headers",
         "//third_party/mesa/src/util:headers",
         "//third_party/mesa/src/util/blake3:headers",
         "//third_party/mesa/src/util/format:headers",
         "//third_party/mesa/src/util/rust:headers",
+    ],
+)
+
+filegroup(
+    name = "header_files_nir",
+    srcs = [
+        ":header_files_util",
+        "//third_party/mesa/src/compiler:headers",
+        "//third_party/mesa/src/compiler/nir:headers",
+        "//third_party/mesa/src/compiler/rust:headers",
+        "//third_party/mesa/src/compiler/spirv:headers",
+    ],
+)
+
+filegroup(
+    name = "header_files_vk",
+    srcs = [
+        ":header_files_nir",
         "//third_party/mesa/src/vulkan/runtime:headers",
         "//third_party/mesa/src/vulkan/util:headers",
         "//third_party/mesa/src/vulkan/wsi:headers",
     ],
 )
 
-cc_library(
-    name = "headers",
-    hdrs = [":header_files"],
+filegroup(
+    name = "header_files_nouveau",
+    srcs = [
+        ":header_files_nir",
+        "//third_party/mesa/src/nouveau/compiler:headers",
+        "//third_party/mesa/src/nouveau/compiler/latencies:headers",
+        "//third_party/mesa/src/nouveau/cubin:headers",
+        "//third_party/mesa/src/nouveau/headers",
+        "//third_party/mesa/src/nouveau/mme:headers",
+        "//third_party/mesa/src/nouveau/nil:headers",
+    ],
+)
+
+filegroup(
+    name = "header_files_switch_compile",
+    srcs = [
+        ":header_files_nouveau",
+        ":header_files_vk",
+        "//third_party/mesa/src/nouveau/switch_compile:headers",
+    ],
+)
+
+filegroup(
+    name = "header_files",
+    srcs = [":header_files_switch_compile"],
+)
+
+[cc_library(
+    name = name,
+    hdrs = [hdrs],
     tags = ["no-lint"],
     target_compatible_with = MESA_ONLY,
-)
+) for name, hdrs in [
+    ("headers_util", ":header_files_util"),
+    ("headers_nir", ":header_files_nir"),
+    ("headers_vk", ":header_files_vk"),
+    ("headers_nouveau", ":header_files_nouveau"),
+    ("headers_switch_compile", ":header_files_switch_compile"),
+    ("headers", ":header_files"),
+]]
 
 # bin/git_sha1_gen.py (src/git_sha1.h).
 py_binary(

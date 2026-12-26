@@ -309,4 +309,69 @@ TEST(PlanCompletion, DistinctRangesAndEmptyWritesRemainSeparate)
     EXPECT_EQ(writes(plan, 2, 4).textures, (std::vector<void *>{object(101)}));
 }
 
+TEST(PlanCompletion, PureRenderFastPathMatchesFullScanAcrossSpansZeroDrawsAndLateJoins)
+{
+    auto collect = [](const SwitchMetalCommandPlan &plan, size_t from, size_t to) {
+        std::vector<std::pair<void *, uint8_t>> uses;
+        plan.forEachResource(from, to, SwitchMetalResourceKind::Other, [&](const SwitchMetalRangeResource &u) {
+            uses.push_back({u.object, u.access});
+        });
+        return std::tuple{plan.renderPipelines(from, to), plan.renderVariants(from, to), uses};
+    };
+
+    {
+        SwitchMetalCommandPlan plan;
+        plan.record(cmd(OpRender), {});
+        plan.addUses(0, {{object(10), gm20b::ResourceUse::Write}});
+        Cmd p1 = cmd(OpPipeline);
+        p1.obj = object(1001);
+        p1.obj2 = object(2001);
+        plan.record(p1, {});
+        draw(plan);
+        plan.addUses(1, {{object(11), gm20b::ResourceUse::Sample}});
+        Cmd p2 = cmd(OpPipeline);
+        p2.obj = object(1002);
+        p2.obj2 = object(2002);
+        plan.record(p2, {});
+        draw(plan);
+        plan.addUses(2, {{object(12), gm20b::ResourceUse::Read}});
+        plan.record(cmd(OpEnd), {});
+        const size_t firstEnd = plan.size();
+        plan.record(cmd(OpBlit), {});
+        plan.record(cmd(OpEnd), {});
+        plan.prepareRange(0, firstEnd);
+        plan.prepareRange(0, plan.size());
+        const auto single = collect(plan, 0, firstEnd);
+        const auto full = collect(plan, 0, plan.size());
+        EXPECT_EQ(single, full);
+        EXPECT_EQ(std::get<0>(single), (std::vector<void *>{object(1001), object(1002)}));
+        EXPECT_EQ(std::get<1>(single), (std::vector<void *>{object(2001), object(2002)}));
+        EXPECT_EQ(std::get<2>(single).size(), 3u);
+    }
+
+    {
+        SwitchMetalCommandPlan plan;
+        plan.record(cmd(OpRender), {});
+        plan.addUses(0, {{object(20), gm20b::ResourceUse::Write}});
+        Cmd p1 = cmd(OpPipeline);
+        p1.obj = object(3001);
+        plan.record(p1, {});
+        Cmd zero = cmd(OpDraw, 0);
+        zero.b = 0;
+        zero.c = uint64_t(1) << 32;
+        plan.record(zero, {});
+        plan.record(cmd(OpEnd), {});
+        Cmd p2 = cmd(OpPipeline);
+        p2.obj = object(3002);
+        plan.record(p2, {});
+        draw(plan);
+        plan.addUses(plan.size() - 1, {{object(21), gm20b::ResourceUse::Read}});
+        ASSERT_EQ(joinRuns(plan), (std::vector<::Run>{{0, 3, 4}}));
+        plan.prepareRange(0, plan.size());
+        const auto res = collect(plan, 0, plan.size());
+        EXPECT_EQ(std::get<0>(res), (std::vector<void *>{object(3001), object(3002)}));
+        EXPECT_EQ(std::get<2>(res).size(), 2u);
+    }
+}
+
 }  // namespace

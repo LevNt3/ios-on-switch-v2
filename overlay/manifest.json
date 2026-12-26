@@ -154,6 +154,99 @@
       "trust": true
     },
     {
+      "path": "/usr/lib/libSwitchLocation.dylib",
+      "source": "build/switch-location/libSwitchLocation.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/lib/libSwitchActivation.dylib",
+      "source": "build/switch-appleid/libSwitchActivation.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/lib/libSwitchAppleID.dylib",
+      "source": "build/switch-appleid/libSwitchAppleID.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/lib/Switch/libSwitchAMX.dylib",
+      "source": "build/switch-gpu/libSwitchAMX.dylib",
+      "union": "/usr/lib",
+      "trust": true,
+      "kind": "24B119"
+    },
+    {
+      "path": "/usr/lib/libSwitchBionicShim.dylib",
+      "source": "build/switch-fairplay/libSwitchBionicShim.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/lib/libSwitchCoreFP.dylib",
+      "source": "build/switch-fairplay/libSwitchCoreFP.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/lib/libSwitchStoreServicesCore.dylib",
+      "source": "build/switch-fairplay/libSwitchStoreServicesCore.dylib",
+      "trust": true
+    },
+    {
+      "path": "/usr/libexec/modern-adi",
+      "source": "build/switch-fairplay/modern-adi",
+      "trust": true
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/AppleMediaServices",
+      "source": "build/switch-fairplay/cache/AppleMediaServices",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/adid",
+      "source": "build/switch-fairplay/cache/adid",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/commerce",
+      "source": "build/switch-fairplay/cache/commerce",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/CoreFP",
+      "source": "build/switch-fairplay/cache/CoreFP",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/CoreFP.icxs",
+      "source": "build/switch-fairplay/cache/CoreFP.icxs",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/fairplayd",
+      "source": "build/switch-fairplay/cache/fairplayd",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/FairPlayIOKit",
+      "source": "build/switch-fairplay/cache/FairPlayIOKit",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/share/Switch/fairplay/cache/store-profile.json",
+      "source": "build/switch-fairplay/cache/store-profile.json",
+      "union": "/usr/share"
+    },
+    {
+      "path": "/usr/libexec/sapd",
+      "source": "build/switch-fairplay/sapd",
+      "trust": true
+    },
+    {
+      "path": "/private/preboot/Cryptexes/Supplemental/System/Library/LaunchDaemons/com.brunostjohn.switch.sapd.plist",
+      "source": "drivers/SwitchFairPlay/com.brunostjohn.switch.sapd.plist",
+      "union": "/private/preboot/Cryptexes/Supplemental",
+      "kind": "24B119"
+    },
+    {
       "path": "/usr/libexec/installd",
       "source": "build/switch-apps/installd",
       "trust": true
@@ -209,6 +302,12 @@
       "trust": true
     },
     {
+      "path": "/usr/libexec/switch-aotd",
+      "source": "build/switch-aot/switch-aotd",
+      "trust": true,
+      "kind": "24B119"
+    },
+    {
       "path": "/usr/libexec/switch-sdwake",
       "source": "build/switch-block/switch-sdwake",
       "trust": true
@@ -238,6 +337,12 @@
     {
       "path": "/private/preboot/Cryptexes/Supplemental/System/Library/LaunchDaemons/com.brunostjohn.switch.bootstrap-apps.plist",
       "source": "drivers/SwitchAppRegistration/com.brunostjohn.switch.bootstrap-apps.plist",
+      "union": "/private/preboot/Cryptexes/Supplemental",
+      "kind": "24B119"
+    },
+    {
+      "path": "/private/preboot/Cryptexes/Supplemental/System/Library/LaunchDaemons/com.brunostjohn.switch.aotd.plist",
+      "source": "drivers/SwitchAOT/com.brunostjohn.switch.aotd.plist",
       "union": "/private/preboot/Cryptexes/Supplemental",
       "kind": "24B119"
     },

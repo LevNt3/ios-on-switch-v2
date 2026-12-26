@@ -1,18 +1,19 @@
 #include <stdint.h>
 #include "record.h"
 #include "display.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 extern volatile uint64_t probe_record[R_RECORD_WORDS];
 extern void probe_halt(void) __attribute__((noreturn));
 
 static uint32_t be32(const uint8_t *p)
 {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+    return switch_be32(p);
 }
 
 static uint64_t be64(const uint8_t *p)
 {
-    return ((uint64_t)be32(p) << 32) | be32(p + 4);
+    return switch_be64(p);
 }
 
 static int equal(const char *a, const char *b)

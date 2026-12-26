@@ -103,6 +103,8 @@
 #include <vfs/vfs_io_compression_stats.h>
 #endif /* CONFIG_IO_COMPRESSION_STATS */
 
+#include <switch/block_express.h>
+
 /* XXX following three prototypes should be in a header file somewhere */
 extern dev_t    chrtoblk(dev_t dev);
 extern boolean_t        iskmemdev(dev_t dev);
@@ -843,6 +845,7 @@ spec_ioctl(struct vnop_ioctl_args *ap)
 		retval = (*bdevsw[major(dev)].d_ioctl)(dev, ap->a_command, ap->a_data, ap->a_fflag, p);
 		if (!retval && ap->a_command == DKIOCSETBLOCKSIZE) {
 			ap->a_vp->v_specsize = *(uint32_t *)ap->a_data;
+			switch_block_express_set_blocksize((uint32_t)dev, ap->a_vp->v_specsize);
 		}
 		break;
 
@@ -2734,6 +2737,10 @@ spec_strategy(struct vnop_strategy_args *ap)
 
 	typedef int strategy_fcn_ret_t(struct buf *bp);
 
+	if (switch_block_express_strategy((uint32_t)bdev, bp)) {
+		return 0;
+	}
+
 	strategy_ret = (*(strategy_fcn_ret_t*)bdevsw[major(bdev)].d_strategy)(bp);
 
 #pragma clang diagnostic pop
@@ -2865,6 +2872,7 @@ spec_close(struct vnop_close_args *ap)
 
 		if (vcount(vp) == 0) {
 			error = bdevsw[major(dev)].d_close(dev, flags, S_IFBLK, p);
+			switch_block_express_reset_blocksize((uint32_t)dev);
 		}
 
 		devsw_unlock(dev, S_IFBLK);

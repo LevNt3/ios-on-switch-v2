@@ -24,6 +24,35 @@ enum : uint32_t {
 volatile uint8_t *gMc;
 IOSimpleLock *gLock;
 tegra_smmu_attachments gAttached;  // under gLock
+tegra_smmu_parked gParked;         // under gLock
+uint32_t gKnownFaultPtb;
+
+#ifdef SWITCH_TEST_GM20B_RAIL_SEQUENCE_STUBS_H
+using McLockState = bool;
+
+inline McLockState lockMc()
+{
+    IOSimpleLockLock(gLock);
+    return true;
+}
+
+inline void unlockMc(McLockState)
+{
+    IOSimpleLockUnlock(gLock);
+}
+#else
+using McLockState = IOInterruptState;
+
+inline McLockState lockMc()
+{
+    return IOSimpleLockLockDisableInterrupt(gLock);
+}
+
+inline void unlockMc(McLockState state)
+{
+    IOSimpleLockUnlockEnableInterrupt(gLock, state);
+}
+#endif
 
 inline uint32_t r32(uint32_t o)
 {
@@ -38,6 +67,8 @@ inline void w32(uint32_t o, uint32_t v)
 // The registers and the lock, made by the first caller (thread context).
 bool ready()
 {
+    if (__atomic_load_n(&gMc, __ATOMIC_ACQUIRE) && __atomic_load_n(&gLock, __ATOMIC_ACQUIRE))
+        return true;
     if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
         IOSimpleLock *fresh = IOSimpleLockAlloc();
         // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
@@ -47,16 +78,28 @@ bool ready()
         if (!__atomic_compare_exchange_n(&gLock, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             IOSimpleLockFree(fresh);
     }
-    if (!__atomic_load_n(&gMc, __ATOMIC_ACQUIRE)) {
+    static uint32_t gMapState = 0;  // 0 unmapped, 1 mapping, 2 mapped
+    for (;;) {
+        // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
+        uint32_t state = __atomic_load_n(&gMapState, __ATOMIC_ACQUIRE);
+        if (state == 2)
+            return __atomic_load_n(&gMc, __ATOMIC_ACQUIRE) != nullptr;
+        if (state == 1) {
+            IODelay(1);
+            continue;
+        }
+        if (!__atomic_compare_exchange_n(&gMapState, &state, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
         // NOLINTNEXTLINE(misc-const-correctness): gMc holds a pointer to non-const registers
         volatile uint8_t *mc = switch_mmio_map(kMcPA, 0x1000);
-        // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
-        volatile uint8_t *expected = nullptr;
-        if (!mc)
+        if (!mc) {
+            __atomic_store_n(&gMapState, 0u, __ATOMIC_RELEASE);
             return false;
-        __atomic_compare_exchange_n(&gMc, &expected, mc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+        __atomic_store_n(&gMc, mc, __ATOMIC_RELEASE);
+        __atomic_store_n(&gMapState, 2u, __ATOMIC_RELEASE);
+        return true;
     }
-    return true;
 }
 
 struct RegisterAccess {
@@ -77,10 +120,10 @@ void flushLocked(uint32_t asid)
     switch_smmu::flush(io, asid);
 }
 
-int programLocked(const tegra_smmu_attachment &a, const tegra_smmu_attachments &attachments, char *line, size_t size)
+switch_smmu::ProgramResult programLocked(const tegra_smmu_attachment &a, const tegra_smmu_attachments &attachments)
 {
     RegisterAccess io;
-    return switch_smmu::program(io, a, line, size, &attachments);
+    return switch_smmu::programRaw(io, a, &attachments);
 }
 }  // namespace
 
@@ -109,47 +152,104 @@ bool translatedElsewhere(const tegra_smmu_attachment &attachment, uint32_t was)
     return (was & ASID_ENABLE) && (was & 0x7f) != attachment.asid;
 }
 
+enum class AttachError : uint8_t {
+    kNone,
+    kAlwaysTranslatedOff,
+    kTranslatedElsewhere,
+    kConflict,
+    kNoSlot,
+    kProgram,
+};
+
+int formatAttachError(AttachError err, const tegra_smmu_attachment &attachment, uint32_t was,
+                      const switch_smmu::ProgramResult &programResult, char *line, size_t size)
+{
+    switch (err) {
+    case AttachError::kNone:
+        return 0;
+    case AttachError::kAlwaysTranslatedOff:
+        snprintf(line, size, "the swgroup's enable reads 0 (MC %#x = %#x), but Tegra X1 hardwires it to 1",
+                 attachment.asidReg, was);
+        return -1;
+    case AttachError::kTranslatedElsewhere:
+        snprintf(line, size, "the swgroup is already translated by ASID %u (MC %#x = %#x)", was & 0x7f,
+                 attachment.asidReg, was);
+        return -1;
+    case AttachError::kConflict:
+        snprintf(line, size, "ASID %u or swgroup %#x already owns another directory", attachment.asid,
+                 attachment.asidReg);
+        return -1;
+    case AttachError::kNoSlot:
+        snprintf(line, size, "no retained slot for ASID %u swgroup %#x", attachment.asid, attachment.asidReg);
+        return -1;
+    case AttachError::kProgram:
+        return switch_smmu::formatProgramResult(programResult, line, size);
+    }
+    return -1;
+}
+
+void noteFaultPtbFrom(const tegra_smmu_attachment &attachment)
+{
+    for (uint32_t field = 0; field < tegra_smmu_attachment_fields(&attachment); ++field) {
+        if (tegra_smmu_attachment_asid(&attachment, field) == TEGRA_SMMU_ASID_FAULT) {
+            const uint32_t ptb = tegra_smmu_attachment_ptb(&attachment, field);
+            if (ptb)
+                __atomic_store_n(&gKnownFaultPtb, ptb, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 int attach(const tegra_smmu_attachment &attachment, char *line, size_t size)
 {
     if (!ready()) {
         snprintf(line, size, "cannot map the memory controller");
         return -1;
     }
-    IOSimpleLockLock(gLock);
-    int ret = -1;
+    AttachError err = AttachError::kNone;
+    switch_smmu::ProgramResult programResult{};
+    const McLockState lockState = lockMc();
     const uint32_t was = r32(attachment.asidReg);
     const bool retained = tegra_smmu_attachments_find(&gAttached, attachment.asidReg) != UINT32_MAX;
     if (attachment.alwaysTranslated && !(was & ASID_ENABLE)) {
         // The MC behind these registers is not one whose GPUB always translates (an emulator's): a[34] = 1 accesses
         // would not go through any directory programmed here.
-        snprintf(line, size, "the swgroup's enable reads 0 (MC %#x = %#x), but Tegra X1 hardwires it to 1",
-                 attachment.asidReg, was);
+        err = AttachError::kAlwaysTranslatedOff;
     } else if (!retained && translatedElsewhere(attachment, was)) {
-        snprintf(line, size, "the swgroup is already translated by ASID %u (MC %#x = %#x)", was & 0x7f,
-                 attachment.asidReg, was);
+        err = AttachError::kTranslatedElsewhere;
     } else {
         bool conflict = false;
         for (uint32_t i = 0; i < gAttached.count; ++i) {
             const auto &owned = gAttached.entry[i];
-            conflict |= sharesAsid(owned, attachment) || (owned.asidReg == attachment.asidReg &&
-                                                          !tegra_smmu_attachment_same_directories(&owned, &attachment));
+            if (sharesAsid(owned, attachment) ||
+                (owned.asidReg == attachment.asidReg && !tegra_smmu_attachment_same_directories(&owned, &attachment)))
+                conflict = true;
         }
         tegra_smmu_attachments pending = gAttached;
-        if (conflict)
-            snprintf(line, size, "ASID %u or swgroup %#x already owns another directory", attachment.asid,
-                     attachment.asidReg);
-        else if (!tegra_smmu_attachments_note(&pending, &attachment))
-            snprintf(line, size, "no retained slot for ASID %u swgroup %#x", attachment.asid, attachment.asidReg);
-        else {
-            ret = programLocked(attachment, pending, line, size);
-            if (!ret)
+        if (conflict) {
+            err = AttachError::kConflict;
+        } else if (!tegra_smmu_attachments_note(&pending, &attachment)) {
+            err = AttachError::kNoSlot;
+        } else {
+            programResult = programLocked(attachment, pending);
+            if (programResult.status == switch_smmu::ProgramStatus::kOk) {
                 gAttached = pending;
+                tegra_smmu_parked_forget(&gParked, attachment.asidReg);
+                noteFaultPtbFrom(attachment);
+            } else {
+                err = AttachError::kProgram;
+            }
         }
     }
-    IOSimpleLockUnlock(gLock);
-    return ret;
+    unlockMc(lockState);
+    return formatAttachError(err, attachment, was, programResult, line, size);
 }
 }  // namespace
+
+extern "C" void switch_smmu_note_fault_ptb(uint32_t ptb)
+{
+    if (ptb)
+        __atomic_store_n(&gKnownFaultPtb, ptb, __ATOMIC_RELEASE);
+}
 
 extern "C" int tegra_smmu_attach(uint32_t asid, uint32_t ptb, uint32_t asidReg, uint32_t translationReg,
                                  uint32_t translationBits, char *line, size_t size)
@@ -187,23 +287,27 @@ extern "C" int switch_smmu_restore(uint32_t asid, uint32_t ptb, uint32_t asidReg
         snprintf(line, size, "cannot map the memory controller");
         return -1;
     }
-    IOSimpleLockLock(gLock);
+    const McLockState lockState = lockMc();
     RegisterAccess io;
-    const int result = switch_smmu::restore(io, gAttached, asid, ptb, asidReg, line, size);
-    IOSimpleLockUnlock(gLock);
-    return result;
+    const switch_smmu::ProgramResult result = switch_smmu::restoreRaw(io, gAttached, asid, ptb, asidReg);
+    unlockMc(lockState);
+    return switch_smmu::formatProgramResult(result, line, size);
 }
 
 extern "C" void tegra_smmu_detach(uint32_t asid, uint32_t asidReg)
 {
     if (!ready())
         return;
-    IOSimpleLockLock(gLock);
+    const McLockState lockState = lockMc();
     const uint32_t at = tegra_smmu_attachments_find(&gAttached, asidReg);
     tegra_smmu_attachment gone = tegra_smmu_attachment_of(asid, 0, asidReg, 0, 0, false);
     if (at != UINT32_MAX)
         gone = gAttached.entry[at];
+    else if (tegra_smmu_parked_contains(&gParked, asidReg))
+        gone.alwaysTranslated = true;
     tegra_smmu_attachments_forget(&gAttached, asidReg);
+    if (gone.alwaysTranslated)
+        (void)tegra_smmu_parked_note(&gParked, asidReg);
     w32(asidReg, switch_smmu::parked(gone, TEGRA_SMMU_ASID_FAULT));
     (void)r32(asidReg);
     for (uint32_t field = 0; field < tegra_smmu_attachment_fields(&gone); ++field) {
@@ -214,7 +318,9 @@ extern "C" void tegra_smmu_detach(uint32_t asid, uint32_t asidReg)
         w32(PTB_DATA, 0);
         flushLocked(fieldAsid);
     }
-    IOSimpleLockUnlock(gLock);
+    if (gone.alwaysTranslated)
+        flushLocked(TEGRA_SMMU_ASID_FAULT);
+    unlockMc(lockState);
     switch_mc_errors_detached(asidReg);
 }
 
@@ -222,9 +328,9 @@ extern "C" void tegra_smmu_flush(uint32_t asid)
 {
     if (!ready())
         return;
-    IOSimpleLockLock(gLock);
+    const McLockState lockState = lockMc();
     flushLocked(asid);
-    IOSimpleLockUnlock(gLock);
+    unlockMc(lockState);
 }
 
 extern "C" void switch_smmu_flush_range(uint32_t asid, uint64_t tablesPa, uint64_t tableBytes, uint64_t iova,
@@ -232,20 +338,30 @@ extern "C" void switch_smmu_flush_range(uint32_t asid, uint64_t tablesPa, uint64
 {
     if (!ready())
         return;
-    IOSimpleLockLock(gLock);
+    McLockState lockState = lockMc();
+    const auto yield = [&lockState]() -> bool {
+        unlockMc(lockState);
+        lockState = lockMc();
+        return true;
+    };
     RegisterAccess io;
-    switch_smmu::flushRange(io, asid, tablesPa, tableBytes, iova, iovaBytes);
-    IOSimpleLockUnlock(gLock);
+    switch_smmu::flushRange(io, asid, tablesPa, tableBytes, iova, iovaBytes, yield);
+    unlockMc(lockState);
 }
 
 extern "C" void switch_smmu_flush_tables(uint32_t asid, const switch_smmu_table_flush *tables, uint32_t count)
 {
     if (!ready() || !count)
         return;
-    IOSimpleLockLock(gLock);
+    McLockState lockState = lockMc();
+    const auto yield = [&lockState]() -> bool {
+        unlockMc(lockState);
+        lockState = lockMc();
+        return true;
+    };
     RegisterAccess io;
-    switch_smmu::flushTables(io, asid, tables, count);
-    IOSimpleLockUnlock(gLock);
+    switch_smmu::flushTables(io, asid, tables, count, yield);
+    unlockMc(lockState);
 }
 
 #if DEVELOPMENT || DEBUG
@@ -266,11 +382,11 @@ extern "C" void switch_smmu_stats_window(char *line, size_t size)
         return;
     }
     RegisterAccess io;
-    IOSimpleLockLock(gLock);
+    const McLockState lockState = lockMc();
     const uint32_t tlbConfig = r32(switch_smmu::kTlbConfig), ptcConfig = r32(switch_smmu::kPtcConfig);
     const bool counting = switch_smmu::statsOn(io);
     const switch_smmu::Stats now = switch_smmu::stats(io);
-    IOSimpleLockUnlock(gLock);
+    unlockMc(lockState);
     const switch_smmu::Stats d = {now.tlbHit - last.tlbHit, now.tlbMiss - last.tlbMiss, now.ptcHit - last.ptcHit,
                                   now.ptcMiss - last.ptcMiss};
     last = now;
@@ -286,19 +402,24 @@ extern "C" void switch_smmu_stats_window(char *line, size_t size)
 
 extern "C" uint32_t tegra_smmu_read(uint32_t offset)
 {
-    return ready() ? r32(offset) : 0;
+    if (!ready())
+        return 0;
+    const McLockState lockState = lockMc();
+    const uint32_t value = r32(offset);
+    unlockMc(lockState);
+    return value;
 }
 
 extern "C" void tegra_mc_hot_reset(uint32_t ctrl, uint32_t bit, bool on)
 {
     if (!ready())
         return;
-    IOSimpleLockLock(gLock);
+    const McLockState lockState = lockMc();
     const uint32_t value = r32(ctrl);
     const uint32_t wrote = on ? value | bit : value & ~bit;
     w32(ctrl, wrote);
     const uint32_t now = r32(ctrl);
-    IOSimpleLockUnlock(gLock);
+    unlockMc(lockState);
     if ((now ^ wrote) & bit) {
         IOLog("TegraSMMU: MC hot reset %s of %s did not take: MC %#x reads %#x after %#x was written\n",
               on ? "request" : "release", switch_mc::hotResetClient(ctrl, bit), ctrl, now, wrote);
@@ -309,27 +430,45 @@ extern "C" int tegra_smmu_resume(void)
 {
     if (!__atomic_load_n(&gLock, __ATOMIC_ACQUIRE) || !ready())
         return 0;
-    // SC7's wake runs this once, on one thread: the lines need not be on its stack.
-    static char failed[TEGRA_SMMU_ATTACHMENTS][96];
-    for (char *line : failed)
-        line[0] = 0;
-    IOSimpleLockLock(gLock);
+    const uint32_t faultPtb = __atomic_load_n(&gKnownFaultPtb, __ATOMIC_ACQUIRE);
+    switch_smmu::ProgramResult faultResult{};
+    switch_smmu::ProgramResult parkedResults[TEGRA_SMMU_ATTACHMENTS] = {};
+    switch_smmu::ProgramResult results[TEGRA_SMMU_ATTACHMENTS] = {};
+    uint32_t parkedCount = 0;
+    const McLockState lockState = lockMc();
+    RegisterAccess io;
+    if (faultPtb)
+        faultResult = switch_smmu::programPtbRaw(io, TEGRA_SMMU_ASID_FAULT, faultPtb);
+    parkedCount = gParked.count;
+    for (uint32_t i = 0; i < parkedCount; ++i)
+        parkedResults[i] = switch_smmu::parkAlwaysTranslatedRaw(io, gParked.asidReg[i], TEGRA_SMMU_ASID_FAULT);
+    if (faultPtb || parkedCount)
+        flushLocked(TEGRA_SMMU_ASID_FAULT);
     const uint32_t count = gAttached.count;
     for (uint32_t i = 0; i < count; ++i) {
         bool seen = false;
-        for (uint32_t j = 0; j < i; ++j)
-            seen |= gAttached.entry[j].asidReg == gAttached.entry[i].asidReg;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (gAttached.entry[j].asidReg == gAttached.entry[i].asidReg)
+                seen = true;
+        }
         if (!seen)
-            (void)programLocked(gAttached.entry[i], gAttached, failed[i], sizeof(failed[i]));
+            results[i] = programLocked(gAttached.entry[i], gAttached);
     }
-    IOSimpleLockUnlock(gLock);
+    unlockMc(lockState);
     int bad = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!failed[i][0])
-            continue;
-        IOLog("TegraSMMU: resume: %s\n", failed[i]);
+    const auto reportFailure = [&bad](const switch_smmu::ProgramResult &r) {
+        if (r.status == switch_smmu::ProgramStatus::kOk)
+            return;
+        char line[96] = {};
+        (void)switch_smmu::formatProgramResult(r, line, sizeof(line));
+        IOLog("TegraSMMU: resume: %s\n", line);
         ++bad;
-    }
+    };
+    reportFailure(faultResult);
+    for (uint32_t i = 0; i < parkedCount; ++i)
+        reportFailure(parkedResults[i]);
+    for (uint32_t i = 0; i < count; ++i)
+        reportFailure(results[i]);
     switch_mc_errors_resume();
     return bad;
 }

@@ -1,0 +1,71 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_dsc_splice_bundle", "a64x_splice_host_test")
+load(":vimage_fp16_inplace_24b119.bzl", "vimage_fp16_24b119_inplace")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_COREGRAPHICS = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+
+_VIMAGE = "/System/Library/Frameworks/Accelerate.framework/Frameworks/vImage.framework/vImage"
+
+a64x_dsc_splice(
+    name = "cg_rgbaf16",
+    srcs = [
+        "cg_resample_f16.c",
+        "cg_rgbaf16.c",
+    ],
+    hdrs = [
+        "cg_rgbaf16_ops.h",
+    ],
+    entries = [
+        _COREGRAPHICS + " - 183f857d4 12001c48 _switch_resample_float16_v_3cpp_ap",
+        _COREGRAPHICS + " - 183f85f44 12001c48 _switch_resample_float16_v_3cpp_af",
+        _COREGRAPHICS + " - 183f86258 12001c48 _switch_resample_float16_v_3cpp_al",
+        _COREGRAPHICS + " - 183f858a8 d10020a8 _switch_resample_float16_v_Ncpp_ap",
+        _COREGRAPHICS + " - 183f8601c d10020a8 _switch_resample_float16_v_Ncpp_af",
+        _COREGRAPHICS + " - 183f8632c d10020a8 _switch_resample_float16_v_Ncpp_al",
+        _COREGRAPHICS + " - 183bee720 d503237f _switch_cg_rgba_f16_constmask",
+        _COREGRAPHICS + " - 183fb9eac d503237f _switch_cg_rgba_f16_pixelmask",
+        _COREGRAPHICS + " - 183b6a788 d503237f _switch_cg_rgba_f16_mark_inner",
+    ],
+    imports = [
+        "_dsc_cg_constmask_slow " + _COREGRAPHICS + " - 183bee720 d503237f 4",
+        "_dsc_cg_pixelmask_slow " + _COREGRAPHICS + " - 183fb9eac d503237f 4",
+        "_dsc_cg_mark_inner_slow " + _COREGRAPHICS + " - 183b6a788 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "vimage_fp16",
+    srcs = [
+        "vimage_fp16.c",
+    ],
+    entries = [
+        _VIMAGE + " - 247809808 f9400428 _switch_vimage_premultiply_rgba16f",
+        _VIMAGE + " - 24779536c f9400428 _switch_vimage_premultiply_rgba16f",
+        _VIMAGE + " - 2475d7fac f9400428 _switch_vimage_premultiply_rgba16f",
+        _VIMAGE + " - 247809a84 f9400428 _switch_vimage_unpremultiply_rgba16f",
+        _VIMAGE + " - 247796e60 f9400428 _switch_vimage_unpremultiply_rgba16f",
+        _VIMAGE + " - 2475d8040 f9400428 _switch_vimage_unpremultiply_rgba16f",
+    ],
+    inplace = vimage_fp16_24b119_inplace(),
+)
+
+a64x_dsc_splice_bundle(
+    name = "fp16_neon_24B119",
+    units = [
+        ":cg_rgbaf16",
+        ":vimage_fp16",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "fp16_neon_test",
+    srcs = [
+        "cg_rgbaf16_ops.h",
+        "fp16_neon_test.cpp",
+    ],
+    data = [":fp16_neon_24B119"],
+)

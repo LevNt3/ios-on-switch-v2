@@ -22,7 +22,8 @@ using switch_ios::test::CodeText;
 using switch_ios::test::SourceText;
 
 constexpr int kSlot = Display::kSlot0;
-constexpr uint32_t kWinAStart = 0xbc0, kWinAKind = 0xbcb, kWinAHOffset = 0xbc6, kWinAStride = 0xb8a;
+constexpr uint32_t kWinAStart = 0xbc0, kWinAKind = 0xbcb, kWinAHOffset = 0xbc6, kWinAMemfetchControl = 0xbeb,
+                   kWinAStride = 0xb8a;
 
 class CompletionFlip : public testing::Test {
 protected:
@@ -53,8 +54,17 @@ TEST_F(CompletionFlip, TheCompletionWritesWindowAThroughItsOwnApertureOnly)
     const unsigned selectors = d.model.selectorWrites;
     d.model.written.clear();
     d.complete(0);
-    const std::vector<uint32_t> want = {
-        kWinAKind, kWinAStride, kWinAHOffset, kWinAStart, Display::kDcStateControl, Display::kDcStateControl};
+    const std::vector<uint32_t> want = {kWinAKind,
+                                        kWinAStride,
+                                        kWinAHOffset,
+                                        switch_display_cde::wordAddress(switch_display_cde::kWinbufABase,
+                                                                        switch_display_cde::kRegCgSwOvr),
+                                        switch_display_cde::wordAddress(switch_display_cde::kWinbufABase,
+                                                                        switch_display_cde::kRegControl),
+                                        kWinAStart,
+                                        kWinAMemfetchControl,
+                                        Display::kDcStateControl,
+                                        Display::kDcStateControl};
     EXPECT_EQ(d.model.written, want);
     EXPECT_EQ(d.model.selectorWrites, selectors);
     EXPECT_EQ(d.model.assembly[Display::kWinbufStartAddr], d.surfaceAddress(kSlot));
@@ -253,14 +263,16 @@ TEST_F(CompletionFlip, SuspendPutsAWrittenFlipInTheRingAndWithdrawsAnArmedOne)
     EXPECT_EQ(d.ring.front, kSlot + 1);
 }
 
-// quiesceForSuspend reads what SC7 will take as shown (a colour blank swap still waiting for its black too) before
-// planesQuiesce and ring.settle, and retires through it once hwSuspended holds any kick it makes for the resume.
+// SC7 quiesce reads what SC7 will take as shown (a colour blank swap still waiting for its black too) before
+// planesQuiesce and ring.settle, and retires through it once suspendIntMask() marks DC A suspended/unclocked.
 TEST(CompletionFlipSource, SuspendRetiresWhatItsSettlesTakeAsShown)
 {
-    const CodeText quiesce = Block(SourceText("../NativeLegacyDisplay.cpp"), "void quiesceForSuspend()");
-    EXPECT_TRUE(quiesce.before("const uint64_t shown = suspendShownSeq();", "planesQuiesce();"));
-    EXPECT_TRUE(quiesce.before("ring.settle();", "hwSuspended = true;"));
-    EXPECT_TRUE(quiesce.before("hwSuspended = true;", "retireSuspendShown(shown > blank ? shown : blank);"));
+    const std::string src = SourceText("../NativeLegacyDisplay.cpp");
+    const CodeText begin = Block(src, "bool beginQuiesceForSuspend(");
+    const CodeText finish = Block(src, "void finishQuiesceForSuspend(");
+    EXPECT_TRUE(begin.before("const uint64_t shown = suspendShownSeq();", "planesQuiesce();"));
+    EXPECT_TRUE(finish.before("ring.settle();", "suspendIntMask();"));
+    EXPECT_TRUE(finish.before("suspendIntMask();", "retireSuspendShown(retireSeq);"));
 }
 
 // SC7 takes window A's pending flip as shown: its swap completes at the settle, with nothing presented after the
@@ -308,9 +320,9 @@ TEST(CompletionFlipSource, TheDisplayCallsItWhereTheOrderingNeedsIt)
     const CodeText complete = Block(SourceText("../SwitchGpuDoneDisplay.h"), "void gpuComplete(int status)");
     EXPECT_TRUE(
         complete.before("__atomic_store_n(&gpuDonePending, true, __ATOMIC_RELEASE);", "writeCompletionFlip(status);"));
-    EXPECT_TRUE(complete.before("writeCompletionFlip(status);", "gpuDoneSource->interruptOccurred("));
+    EXPECT_TRUE(complete.before("writeCompletionFlip(status);", "source->interruptOccurred("));
     EXPECT_TRUE(Block(display, "void vblankTick()").startsWith("drainVerdicts(); takeCompletionFlip();"));
-    EXPECT_TRUE(Block(display, "void quiesceForSuspend()").startsWith("suspendCompletionFlip();"));
+    EXPECT_TRUE(Block(display, "bool beginQuiesceForSuspend(").startsWith("suspendCompletionFlip();"));
     EXPECT_TRUE(Block(display, "void stopRotation()").startsWith("withdrawCompletionFlip();"));
     EXPECT_FALSE(Block(display, "void settleStopped()").has("flipUnverifiedFromGate"));
     const CodeText check = Block(display, "void checkFlip(bool atFrameEnd)");
@@ -320,8 +332,8 @@ TEST(CompletionFlipSource, TheDisplayCallsItWhereTheOrderingNeedsIt)
     EXPECT_TRUE(Block(display, "bool offerDirect(").has("offerWithCompletionFlip(copy, entry)"));
     EXPECT_TRUE(Block(display, "bool offerGpuCopy(").has("offerWithCompletionFlip(copy, target)"));
     const CodeText vic = Block(SourceText("../SwitchVICScanoutDisplay.h"), "bool offerVicCopy(");
-    EXPECT_TRUE(vic.before("ring.claim(target);", "armCompletionFlip(target);"));
-    EXPECT_TRUE(vic.before("armCompletionFlip(target);", "copySource->interruptOccurred("));
+    EXPECT_TRUE(vic.before("ring.claim(target);", "armCompletionFlip(target)"));
+    EXPECT_TRUE(vic.before("armCompletionFlip(target)", "copySource->interruptOccurred("));
     const std::string start = SourceText("../SwitchScanoutStart.h");
     EXPECT_TRUE(Block(start, "void presentEntry(int i)").startsWith("if (presentedByCompletion(i))"));
     EXPECT_TRUE(Block(SourceText("../SwitchOverlayRegisters.h"), "void planeBlendA(").has("withdrawCompletionFlip();"));
@@ -353,6 +365,26 @@ TEST(CompletionFlipSource, WindowAsOtherWritersWithdrawFirst)
          {"columnScanBusy()", "windowProbeBusy()", "host1xFlipBusy()", "landscapeOn()", "landscapeHoldsKicks()"})
         EXPECT_TRUE(may.has(owner));
     EXPECT_FALSE(Block(flips, "LatchState latchState()").has("windowActive("));
+}
+
+TEST_F(CompletionFlip, CompletionFlipStoresWindowACdeThroughApertureWithoutSelectorWrites)
+{
+    native_planes::CdeState cde = {};
+    cde.control = switch_display_cde::kEnableSurface0;
+    cde.comptagBaseLo = 0x103f0000u;
+    cde.comptagBaseHi = 0u;
+    cde.zbcColor = 0xff112233u;
+    cde.surfaceOffset = 0u;
+    cde.ctbEntry = switch_display_cde::kDefaultCtbPairs;
+    d.completionFlip.arm(kSlot, d.surfaceAddress(kSlot), Display::kBlockSurfaceKind, Display::kBlockLineStride, 0, cde);
+    const unsigned selectors = d.model.selectorWrites;
+    d.model.written.clear();
+    d.complete(0);
+    EXPECT_EQ(d.model.selectorWrites, selectors);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeCgSwOvr], switch_display_cde::kCgEnable);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeComptagBaseLo], 0x103f0000u);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeZbcColor], 0xff112233u);
+    EXPECT_EQ(d.model.armed[0x800u + native_planes::kCdeControl], switch_display_cde::kEnableSurface0);
 }
 
 }  // namespace

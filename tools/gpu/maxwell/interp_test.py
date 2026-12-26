@@ -560,5 +560,73 @@ class AttributeTest(unittest.TestCase):
             alu('ALD', self.word(0xEFD8, 4, 255, 0x80, 1) | 1 << 31, Lane(), None)
 
 
+class Sm53ExtensionTest(unittest.TestCase):
+    """FFMA32I, HADD2/HMUL2/HFMA2 imm10, and HSET2 reg/imm10 in execute.py & interp.py."""
+
+    @staticmethod
+    def imm10_bits(lo: int, hi: int) -> int:
+        return ((lo >> 6) & 0x1FF) << 20 | (lo >> 15) << 29 | ((hi >> 6) & 0x1FF) << 30 | (hi >> 15) << 56
+
+    def test_ffma32i_computes_tied_fma_with_neg_and_sat(self):
+        lane = Lane()
+        lane.w(2, f32(2.0))
+        lane.w(5, f32(0.25))
+        imm = f32(0.5) | 1  # non-f20 32-bit float
+        w = 0x0C00 << 48 | imm << 20 | 2 << 8 | 5
+        self.assertEqual(isa.name(w), 'FFMA32I')
+        alu('FFMA32I', w, lane, None)
+        want = floats.arith('fma', [f32(2.0), imm, f32(0.25)], floats.F32)
+        self.assertEqual(lane.r(5), want)
+
+        # neg_a (bit 56) + neg_c (bit 57) + sat (bit 55) -> negative clamps to +0.0
+        lane.w(5, f32(0.25))
+        w_sat = w | 1 << 55 | 1 << 56 | 1 << 57
+        alu('FFMA32I', w_sat, lane, None)
+        self.assertEqual(lane.r(5), 0)
+
+    def test_half_imm10_add_mul_fma_match_register_semantics(self):
+        lane = Lane()
+        # a = {2.0h (0x4000), -3.0h (0xc200)}, c = {0.5h (0x3800), 1.0h (0x3c00)}
+        lane.w(1, 0xC200_4000)
+        lane.w(2, 0x3C00_3800)
+        imm_bits = self.imm10_bits(0x3C00, 0xB800)  # {1.0h, -0.5h}
+
+        w_add = 0x7A00 << 48 | imm_bits | 1 << 8 | 3
+        self.assertEqual(isa.name(w_add), 'HADD2_imm')
+        alu('HADD2_imm', w_add, lane, None)
+        # {2.0 + 1.0 = 3.0 (0x4200), -3.0 + -0.5 = -3.5 (0xc300)}
+        self.assertEqual(lane.r(3), 0xC300_4200)
+
+        w_mul = 0x7800 << 48 | imm_bits | 1 << 8 | 4
+        self.assertEqual(isa.name(w_mul), 'HMUL2_imm')
+        alu('HMUL2_imm', w_mul, lane, None)
+        # {2.0 * 1.0 = 2.0 (0x4000), -3.0 * -0.5 = 1.5 (0x3e00)}
+        self.assertEqual(lane.r(4), 0x3E00_4000)
+
+        w_fma = 0x7000 << 48 | imm_bits | 2 << 39 | 1 << 8 | 5
+        self.assertEqual(isa.name(w_fma), 'HFMA2_imm')
+        alu('HFMA2_imm', w_fma, lane, None)
+        # {2.0 * 1.0 + 0.5 = 2.5 (0x4100), -3.0 * -0.5 + 1.0 = 2.5 (0x4100)}
+        self.assertEqual(lane.r(5), 0x4100_4100)
+
+    def test_hset2_reg_and_imm10_with_lop3_implement_exact_f16vec2_minmax(self):
+        lane = Lane()
+        # x = {+0.0h (0x0000), NaN (0x7e00)}, y = {-0.0h (0x8000), 1.0h (0x3c00)}
+        lane.w(1, 0x7E00_0000)
+        lane.w(2, 0x3C00_8000)
+        # HSET2.GT r3, r1, r2 (cmp=4, pred=PT(7) at 39..42)
+        w_gt = 0x5D18 << 48 | 7 << 39 | 4 << 35 | 2 << 20 | 1 << 8 | 3
+        self.assertEqual(isa.name(w_gt), 'HSET2_reg')
+        alu('HSET2_reg', w_gt, lane, None)
+        # Neither +0 > -0 nor NaN > 1.0 -> 0x0000_0000 (selects y = {-0.0h, 1.0h})
+        self.assertEqual(lane.r(3), 0x0000_0000)
+
+        # HSET2_imm.GT r4, r2, {0.0h, 0.5h}: {-0.0 > 0.0 -> false, 1.0 > 0.5 -> true}
+        w_imm = 0x7C00 << 48 | 4 << 49 | 7 << 39 | self.imm10_bits(0x0000, 0x3800) | 2 << 8 | 4
+        self.assertEqual(isa.name(w_imm), 'HSET2_imm')
+        alu('HSET2_imm', w_imm, lane, None)
+        self.assertEqual(lane.r(4), 0xFFFF_0000)
+
+
 if __name__ == '__main__':
     unittest.main()

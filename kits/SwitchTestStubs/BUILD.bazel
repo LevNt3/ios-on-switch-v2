@@ -1,0 +1,28 @@
+# Composable host-test stand-ins for XNU/IOKit primitives shared by driver host tests.
+#
+#   bazel test //kits/SwitchTestStubs/test:all
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["*.h"],
+))
+
+cc_library(
+    name = "SwitchTestStubs",
+    hdrs = [
+        "SwitchTestIOKit.h",
+        "SwitchTestLocks.h",
+        "SwitchTestLog.h",
+        "SwitchTestMutexLocks.h",
+        "SwitchTestOS.h",
+        "SwitchTestThreadCall.h",
+        "SwitchTestTime.h",
+        "SwitchTestTypes.h",
+    ],
+    testonly = True,
+)

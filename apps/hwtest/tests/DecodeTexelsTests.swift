@@ -18,9 +18,7 @@ struct DecodePvrtcTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var off = 0, texels = 0, srgbMax: Float = 0
         var unmade: [String] = []
         for v in DecodeVectors.pvrtc {
@@ -81,9 +79,7 @@ struct DecodeAstcNarrowTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var linear = DecodeJudge.Linear()
         var srgb = DecodeJudge.Tally()
         var linearTexels = 0, srgbTexels = 0
@@ -145,9 +141,7 @@ struct DecodeAstcHdrTest: HWTest {
     static let formats = [221, 222, 227, 236]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let identityMakesHdr = context.ios >= 27
         var made = 0, texels = 0, levelOff = 0, sliceOff = 0
         var halves = DecodeJudge.Halves()
@@ -214,9 +208,7 @@ struct DecodeNativeAstcPrecisionTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var made = true
         let linear = DecodeVectors.set(204), srgb = DecodeVectors.set(186)

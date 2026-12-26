@@ -40,6 +40,7 @@ static inline void *completionFlipOwner = nullptr;  // the display the GPU's cal
 static constexpr uint32_t kWinbufABase = 0xbc0;
 static constexpr uint32_t kWinAStart = kWinbufABase, kWinAKind = kWinbufABase + (kWinbufSurfaceKind - kWinbufStartAddr),
                           kWinAHOffset = kWinbufABase + (kWinbufHOffset - kWinbufStartAddr),
+                          kWinAMemfetchControl = kWinbufABase + (kWinbufMemfetchControl - kWinbufStartAddr),
                           kWinAStride = kWinABase + (kWinLineStride - kWinOptions);
 
 struct CompletionUnverified {
@@ -76,7 +77,7 @@ bool completionFlipIdle() const
 // The completion's: its window A flip is written, and the frame-end action will run its pass.
 bool completionFlipCarries() const
 {
-    return SwitchFlipWord::stateOf(__atomic_load_n(&completionFlip.bits, __ATOMIC_SEQ_CST)) ==
+    return SwitchFlipWord::stateOf(__atomic_load_n(&completionFlip.bits, __ATOMIC_ACQUIRE)) ==
                SwitchFlipWord::kWritten &&
            mediaFlipIdle();
 }
@@ -90,13 +91,17 @@ bool completionFlipOut() const
 // riding on it, nothing else owning window A. A recovery between here and the completion withdraws it (flipFromGate).
 bool completionFlipMay(int entry)
 {
-    if (!rotated || !rotationLatched || !doubleBuffer || (entry >= kSlot0 && !directAttached) || hwSuspended ||
-        gPanicRestore.panicking || planeNextSet || probeRequest || probe.active() || columnScanBusy() ||
-        windowProbeBusy() || host1xFlipBusy() || landscapeOn() || landscapeHoldsKicks() || !mediaFlipIdle())
+    if (!rotated || !rotationLatched || !doubleBuffer || (entry >= kSlot0 && !directAttached) ||
+        slotCdePromised(entry) || hwSuspended || gPanicRestore.panicking || planeNextSet || probeRequest ||
+        probe.active() || columnScanBusy() || windowProbeBusy() || host1xFlipBusy() || landscapeOn() ||
+        landscapeHoldsKicks() || !mediaFlipIdle())
         return false;
     if (ring.held != kNoBuffer || ring.superseded != kNoBuffer)
         return false;
-    return ring.pending == kNoBuffer || (ring.replace && sameLayout(entry, ring.pending));
+    if (ring.pending == kNoBuffer)
+        return true;
+    const bool pendingMerged = entryPendingSeq[ring.pending] && entrySeq[ring.pending] > entryPendingSeq[ring.pending];
+    return ring.replace && sameLayout(entry, ring.pending) && !pendingMerged && !planeBlocksUiReplace();
 }
 
 // Before the offer: its completion may run on another CPU before the offer returns. True when armed.
@@ -111,7 +116,7 @@ bool armCompletionFlip(int entry)
               completionFlip.entry, static_cast<unsigned>(completionFlip.state()));
     uint32_t kind = 0, stride = 0, hOffset = 0;
     layoutOf(entry, kind, stride, hOffset);
-    completionFlip.arm(entry, surfaceAddress(entry), kind, stride, hOffset);
+    completionFlip.arm(entry, surfaceAddress(entry), kind, stride, hOffset, cdeOf(entry));
     tgm_present_filter_callout(&gpuFilterFlip<decltype(this)>,
                                reinterpret_cast<void *>(static_cast<uintptr_t>(completionFlip.generation())));
     return true;
@@ -119,6 +124,7 @@ bool armCompletionFlip(int entry)
 
 int offerWithCompletionFlip(const TegraScanoutCopy &copy, int entry)
 {
+    [[maybe_unused]] const SwitchSwapStage stage(switch_swap_stage::kCompletionFlip);
     const bool armed = armCompletionFlip(entry);
     const int offered = tegra_gm20b_scanout_copy(&copy);
     if (offered && armed)
@@ -126,16 +132,19 @@ int offerWithCompletionFlip(const TegraScanoutCopy &copy, int entry)
     return offered;
 }
 
-// The claimer, holding kClaimed with interrupts off: dsb, then six posted stores.
+// The claimer, holding kClaimed with interrupts off: dsb, then posted stores (including MEMFETCH_RESET, TRM 24.11.27).
 void writeCompletionFlipStores()
 {
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
     if (completionFlip.layout) {
         dc[kWinAKind] = completionFlip.kind;
         dc[kWinAStride] = completionFlip.stride;
         dc[kWinAHOffset] = completionFlip.hOffset;
     }
+    switch_display_cde::writeWindowCde(dc + kWinbufABase, completionFlip.cde);
+    noteWindowACdeFlip(dc + kWinbufABase, completionFlip.cde);
     dc[kWinAStart] = completionFlip.start;
+    dc[kWinAMemfetchControl] = kWinbufMemfetchReset;
     dc[kDcStateControl] = kGeneralUpdate | kWinAUpdate;
     dc[kDcStateControl] = kGeneralActReq | kWinAActReq;
     completionFlip.requestedAt = __atomic_load_n(&frameEnds, __ATOMIC_RELAXED);
@@ -188,6 +197,7 @@ void runCompletionPass()
         panic("SwitchDisplay: window A was flipped to %#x by its producer's completion, which signalled nothing",
               completionFlip.start);
     __atomic_store_n(&gpuDonePending, false, __ATOMIC_RELAXED);
+    flushFlipVerdictLog();
     finishGpuSwap(__atomic_load_n(&gpuStatus, __ATOMIC_RELAXED));
 }
 
@@ -231,8 +241,19 @@ void drainCompletionFlip()
 // saved assembly copy is what window A gets back.
 void suspendCompletionFlip()
 {
+    cancelAllCompletionFlipWaiters();
     drainCompletionFlip();
     mediaFlipFromGate();
+    cancelAllMediaHostFlipWaiters();
+}
+
+void stopCompletionFlip()
+{
+    cancelAllCompletionFlipWaiters();
+    cancelAllMediaHostFlipWaiters();
+    __atomic_store_n(&completionFlipOwner, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
+    flipTotalsUnregister();
+    mediaFlipTotalsUnregister();
 }
 
 // checkFlip's read of what the boundary took: STATE_CONTROL and window A's active START_ADDR, with no completion
@@ -342,10 +363,13 @@ void completionFlipIntoRing(const SwitchCompletionFlip::View &flip)
         panic("SwitchDisplay: window A was flipped to %#x by its producer's completion, but the ring holds it "
               "(front %d pending %d replace %d)",
               flip.start, ring.front, ring.pending, ring.replace);
+    publishDirectSlotPins();
     entrySeq[i] = entryPendingSeq[i] = seqOf(flipRequest);
     entryPlaneSet[i] = false;
     markFlip(i);
+#if !defined(SWITCH_DISPLAY_NO_FRAME_MARKS)
     marks[i].ready = flip.writtenAt;
+#endif
     flipRequested = flip.requestedAt;
     completionUnverified = {i, flip.start};
     armFlipDeadline();
@@ -360,18 +384,18 @@ void adoptedFlipPresented(const SwitchCompletionFlip::View &flip)
     if (SWITCH_FRAME_TIMELINE)
         noteCompletionFlip(flip);
     if (ring.front == flip.entry)
-        retireLatchedThrough(entrySeq[flip.entry]);
+        retireLatchedThrough(entrySeq[flip.entry], entryShownAt[flip.entry]);
 }
 
 // A completion's pass after the latch that showed its frame: the swaps through it retire as that latch's
 // retireThrough would have, had their completion not been out.
-void retireLatchedThrough(uint64_t seq)
+void retireLatchedThrough(uint64_t seq, uint64_t shownAt = 0)
 {
     if (!latchRetire || !seq)
         return;
     for (const OriginalLegacySwapRequest *head = pendingSwapRequest(); head; head = pendingSwapRequest()) {
         const uint64_t at = seqOf(head);
-        if (!at || at > seq || !retireSwap(head, true))
+        if (!at || at > seq || !retireSwap(head, true, shownAt))
             break;
     }
 }
@@ -412,13 +436,6 @@ static void noteFlipTotal(unsigned which, uint32_t n)
     __atomic_fetch_add(&flipTotals[which], n, __ATOMIC_RELAXED);
 }
 
-static int flipTotalSysctl(struct sysctl_oid *, void *, int which, struct sysctl_req *req)
-{
-    const int value =
-        static_cast<int>(__atomic_load_n(&flipTotals[static_cast<unsigned>(which) % kFlipTotals], __ATOMIC_RELAXED));
-    return SYSCTL_OUT(req, &value, sizeof(value));
-}
-
 static void flipTotalsRegister()
 {
     static const char *const names[kFlipTotals] = {"switch_flips_completion",     "switch_flips_gate",
@@ -426,18 +443,18 @@ static void flipTotalsRegister()
                                                    "switch_flips_refused",        "switch_flips_filter",
                                                    "switch_flips_filter_lead_us", "switch_flips_filter_declined",
                                                    "switch_flips_filter_calls"};
-    for (unsigned i = 0; i < kFlipTotals; ++i) {
-        switch_sysctl_oid(&flipTotalOids[i], &sysctl__kern_children, names[i],
-                          static_cast<int>(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED), flipTotalSysctl, "I",
-                          "window A since boot: flips its producers' completions wrote, flips the display's gate "
-                          "wrote, microseconds the completions' writes came before the gate took them, completion "
-                          "flips withdrawn, completion flips window A did not latch as written, flips their "
-                          "producers' interrupt filters wrote, microseconds those came before their completions, VIC "
-                          "copies whose job was done or whose waiter host1x refused at the arm, calls from the "
-                          "producers' filters whatever they found");
-        flipTotalOids[i].oid_arg2 = static_cast<int>(i);
-        sysctl_register_oid(&flipTotalOids[i]);
-    }
+    switch_sysctl_register_u32_batch(
+        flipTotalOids, names, flipTotals,
+        "window A since boot: flips its producers' completions wrote, flips the display's gate wrote, microseconds the "
+        "completions' writes came before the gate took them, completion flips withdrawn, completion flips window A did "
+        "not latch as written, flips their producers' interrupt filters wrote, microseconds those came before their "
+        "completions, VIC copies whose job was done or whose waiter host1x refused at the arm, calls from the "
+        "producers' filters whatever they found");
+}
+
+static void flipTotalsUnregister()
+{
+    switch_sysctl_unregister_batch(flipTotalOids);
 }
 #else
 static uint32_t flipClaims()
@@ -452,5 +469,8 @@ static void noteFlipTotal(unsigned, uint32_t)
 {}
 
 static void flipTotalsRegister()
+{}
+
+static void flipTotalsUnregister()
 {}
 #endif

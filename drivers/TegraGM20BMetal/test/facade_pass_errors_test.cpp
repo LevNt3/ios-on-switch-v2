@@ -20,17 +20,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
-std::string path(id<MTLCommandBuffer> cb)
-{
-    NSString *p = ((NSString * (*)(id, SEL)) objc_msgSend)(cb, sel_registerName("switchMetalPath"));
-    return p.UTF8String ?: "";
-}
-
 id<MTLTexture> texture(id<MTLDevice> device, MTLPixelFormat format, NSUInteger samples = 1,
                        MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead,
                        MTLStorageMode storage = MTLStorageModePrivate)
@@ -432,10 +421,10 @@ void anRgb9e5ResolveIsItsOwnStates()
 {
     const auto view = MTLPixelFormat(gm20b::formatStoreView(gm20b::kRgb9e5Float));
     id<MTLDevice> device = open(writePack(packKey(MTLPixelFormatBGRA8Unorm), {}, {}, true, "",
-                                          {{gm20b::formatLoadState(gm20b::kRgb9e5Float, 2), MTLPixelFormatRGBA32Float},
+                                          {{gm20b::formatLoadState(gm20b::kRgb9e5Float, 2), MTLPixelFormatRGBA16Float},
                                            {gm20b::formatStoreState(gm20b::kRgb9e5Float, 2), view},
-                                           {gm20b::formatResolveState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA32Float},
-                                           {gm20b::formatLoadState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA32Float},
+                                           {gm20b::formatResolveState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA16Float},
+                                           {gm20b::formatLoadState(gm20b::kRgb9e5Float), MTLPixelFormatRGBA16Float},
                                            {gm20b::formatStoreState(gm20b::kRgb9e5Float), view}}));
     ASSERT_TRUE(device != nil);
     id<MTLTexture> two = texture(device, MTLPixelFormatRGB9E5Float, 2);

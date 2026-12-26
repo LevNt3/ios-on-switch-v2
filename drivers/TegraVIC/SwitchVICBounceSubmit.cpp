@@ -8,6 +8,7 @@
 #include "SwitchNativeVICImage.h"
 #include "SwitchVICEvents.h"
 #include "SwitchVICJobs.h"
+#include "SwitchVICSlotPool.h"
 #include "../TegraGM20B/TegraGM20BCopy.h"
 #include "../TegraGM20B/TegraGM20BLayout.h"
 
@@ -25,6 +26,8 @@ struct Work {
     void *context;
 };
 
+SwitchVICSlotPool<Work, 8> gBounceWorkPool;
+
 void release(Work *work)
 {
     if (__atomic_sub_fetch(&work->refs, 1u, __ATOMIC_ACQ_REL))
@@ -37,7 +40,7 @@ void release(Work *work)
     switch_vic_bounce_release(work->slot);
     if (work->accepted)
         work->completion(work->context, work->status);
-    IODelete(work, Work, 1);
+    gBounceWorkPool.release(work);
 }
 
 void completed(void *context, int status)
@@ -138,7 +141,7 @@ int switch_vic_bounce_submit(const TegraVICSurface *source, const TegraVICSurfac
 {
     if (!destination || !plan || !completion || !plan->count || plan->count > 3 || (plan->readsSource && !source))
         return -22;
-    auto *work = IONewZero(Work, 1);
+    auto *work = gBounceWorkPool.acquire();
     if (!work)
         return -12;
     work->refs = 1;

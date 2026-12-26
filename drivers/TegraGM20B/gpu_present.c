@@ -12,14 +12,10 @@ static int present_copy(uint64_t src_va, uint64_t stride, int32_t src_block_log2
 			const struct tgm_present_read *reads, u32 nreads,
 			const struct switch_gpu_backing_token *dependencies, u32 dependency_count);
 
-/* An accepted present holds the GPU's sleep gate from its acceptance to here: system sleep and the rail shut the gate
- * and wait for it to drain (gpu_power.c sleep_gate), so every accepted present is delivered before the GPU goes down,
- * and nothing in its life (a hidden producer's flush, a reset copy's redo) enters the gate again. */
 static void present_deliver(void (*done)(void *, int), void *arg, int status)
 {
 	switch_gpu_present_deliver(&tgm_present.completing, done, arg, status);
 	switch_gpu_admission_changed();
-	gate_leave();
 }
 
 void tgm_present_set_owner(const void *display)
@@ -124,9 +120,20 @@ static void present_watch_flush(void)
 	__atomic_store_n(&tgm_present.typed_pending, 0, __ATOMIC_RELEASE);
 	switch_gpu_present_watch_reset(&tgm_present.watch);
 	mutex_unlock(&tgm_present.lock);
+	if (!gate_try()) {
+		nvxnu_work_cancel(tgm_present.deadline_work);
+		switch_gpu_present_tokens_drop(&held);
+		present_deliver(done, arg, -EBUSY);
+		return;
+	}
 	ret = present_copy(0, 0, -1, 1, 1, 0, 0, 0, done, arg, NULL, 0, held.tokens, held.count);
+	gate_leave();
 	if (ret == SWITCH_GPU_BACKING_WRITER_GONE || ret == SWITCH_GPU_BACKING_WRITE_REFUSED ||
-	    ret == SWITCH_GPU_BACKING_WRITER_FAILED) {
+	    ret == SWITCH_GPU_BACKING_WRITER_FAILED || (ret && READ_ONCE(tgm_gpu.shutting_down))) {
+		if (ret != SWITCH_GPU_BACKING_WRITER_GONE &&
+		    ret != SWITCH_GPU_BACKING_WRITE_REFUSED &&
+		    ret != SWITCH_GPU_BACKING_WRITER_FAILED)
+			ret = -EBUSY;
 		nvxnu_work_cancel(tgm_present.deadline_work);
 		switch_gpu_present_tokens_drop(&held);
 		present_deliver(done, arg, ret);
@@ -293,7 +300,7 @@ out:
 int tgm_present_map(uint64_t va, struct tgm_mem *mem, uint64_t bytes, uint8_t kind)
 {
 	return tgm_present.vm
-		       ? tgm_vm_map_raw(tgm_present.vm, va, bytes, mem, 0, kind, 0, 1, 0, NULL)
+		       ? tgm_vm_map_raw(tgm_present.vm, va, bytes, mem, 0, kind, 0, 1, 1, NULL)
 		       : -ENODEV;
 }
 
@@ -395,18 +402,24 @@ static int present_copy(uint64_t src_va, uint64_t stride, int32_t src_block_log2
 	tgm_present.copy.dst_va = dst_va;
 	tgm_present.copy.dst_pitch = dst_pitch;
 	tgm_present.copy.block_height_log2 = block_height_log2;
-	if (tgm_tlb_take(&chan->tlb, &chan->vm->tlb)) {
-		/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
-		/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
-		PUSH_NVSQ(push, NV906F, NVB06F_WFI, 0);
-		PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
-		PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
-			  NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY);
-		PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
-		PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
-			  NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
-		chan_push_tlb_inval(push, chan->vm);
-		/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
+	if (dst_va || nreads) {
+		const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);
+
+		if (tlb_kind != TGM_TLB_NONE) {
+			/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
+			/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
+			if (tlb_kind == TGM_TLB_UNMAP) {
+				PUSH_NVSQ(push, NV906F, NVB06F_WFI, 0);
+				PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
+				PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
+					  NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY);
+				PUSH_NVSQ(push, NV906F, NVB06F_FB_FLUSH, 0);
+			}
+			PUSH_NVSQ(push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
+				  NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
+			chan_push_tlb_inval(push, chan->vm);
+			/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
+		}
 	}
 	if (dst_va)
 		tgm_present_push_copy(push);
@@ -461,7 +474,6 @@ static int present_copy(uint64_t src_va, uint64_t stride, int32_t src_block_log2
 	return 0;
 }
 
-/* Refused while the gate is shut; an accepted present keeps its entry until it is delivered (present_deliver). */
 int tgm_present_copy_dependencies(uint64_t src_va, uint64_t stride, int32_t src_block_log2,
 				  uint32_t width, uint32_t height, uint64_t dst_va,
 				  uint32_t dst_pitch, uint32_t block_height_log2,
@@ -474,8 +486,7 @@ int tgm_present_copy_dependencies(uint64_t src_va, uint64_t stride, int32_t src_
 		return -EBUSY;
 	ret = present_copy(src_va, stride, src_block_log2, width, height, dst_va, dst_pitch,
 			   block_height_log2, done, arg, NULL, 0, dependencies, dependency_count);
-	if (ret)
-		gate_leave();
+	gate_leave();
 	return ret;
 }
 #if TGM_DEBUG_PROBES
@@ -495,8 +506,7 @@ int tgm_present_copy_read_dependencies(uint64_t src_va, uint64_t stride, int32_t
 	ret = present_copy(src_va, stride, src_block_log2, width, height, dst_va, dst_pitch,
 			   block_height_log2, done, arg, reads, nreads, dependencies,
 			   dependency_count);
-	if (ret)
-		gate_leave();
+	gate_leave();
 	return ret;
 }
 #endif
@@ -608,12 +618,63 @@ int tgm_present_watch_dependencies(void (*done)(void *, int), void *arg,
 		}
 	}
 	mutex_unlock(&tgm_present.lock);
-	if (ret)
-		gate_leave();
+	gate_leave();
 	if (!ret)
 		tgm_chan_need_tokens(watch_tokens, watch_count);
 	if (!ret && switch_gpu_present_watch_check(&tgm_present.watch, watch_gen, watch_tokens,
 						   watch_count, present_physical))
 		nvxnu_work_schedule(tgm_present.watch_work);
 	return ret;
+}
+
+void tgm_present_suspend(void)
+{
+	struct switch_gpu_backing_token tokens[SWITCH_GPU_PRESENT_WATCH_MAX];
+	uint32_t count = 0;
+
+	if (!tgm_present.chan)
+		return;
+	nvxnu_work_cancel_wait(tgm_present.deadline_work);
+	nvxnu_work_cancel_wait(tgm_present.redo_work);
+	if (nvxnu_work_cancel_wait(tgm_present.watch_work))
+		present_watch_work(NULL);
+	if (switch_gpu_present_watch_abort(&tgm_present.watch)) {
+		switch_gpu_present_watch_snapshot(&tgm_present.watch, tokens, &count, NULL);
+		if (count)
+			tgm_present_promise_leave(tokens[0].queue, (u32)tokens[0].value);
+		tgm_present_filter_detach_for(
+			__atomic_load_n(&tgm_present.filter_display, __ATOMIC_ACQUIRE));
+		__atomic_fetch_add(&tgm_present.completing, 1, __ATOMIC_SEQ_CST);
+		switch_gpu_present_tokens_drop(&tgm_present.tokens);
+		present_watch_complete(-EBUSY, 0);
+	}
+	if (nvxnu_work_cancel_wait(tgm_present.completion_work))
+		present_typed_complete(NULL);
+	if (READ_ONCE(tgm_gpu.shutting_down)) {
+		void (*done)(void *, int) = NULL;
+		void *arg = NULL;
+		int pending = 0;
+
+		mutex_lock(&tgm_present.lock);
+		if (__atomic_load_n(&tgm_present.pending, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&tgm_present.redoing, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&tgm_present.pending, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&tgm_present.redo, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&tgm_present.redoing, 0, __ATOMIC_RELEASE);
+			__atomic_store_n(&tgm_present.typed_pending, 0, __ATOMIC_RELEASE);
+			tgm_present.fenced_due = 0;
+			done = tgm_present.done;
+			arg = tgm_present.arg;
+			switch_gpu_present_tokens_drop(&tgm_present.tokens);
+			pending = 1;
+		}
+		mutex_unlock(&tgm_present.lock);
+		if (pending) {
+			tgm_present_filter_detach_for(
+				__atomic_load_n(&tgm_present.filter_display, __ATOMIC_ACQUIRE));
+			__atomic_fetch_add(&tgm_present.completing, 1, __ATOMIC_SEQ_CST);
+			present_deliver(done, arg, -EBUSY);
+		}
+	}
+	nvxnu_work_cancel_wait(tgm_present.deadline_work);
 }

@@ -92,27 +92,45 @@ TEST_F(NativeScanoutMapping, SteadyPlaybackMapsEachPoolBufferOnce)
     EXPECT_EQ(pool.flushes, 3u);
 }
 
-TEST_F(NativeScanoutMapping, IdleWindowReturnsSurfacesAndKeepsEngineMappings)
+TEST_F(NativeScanoutMapping, IdleWindowKeepsGpuMappingsWarmWithHysteresisAndKeepsEngineMappings)
 {
     ASSERT_EQ(admit(), 0);
+    auto *backing = reinterpret_cast<switch_gpu_backing *>(0x3000);
     IOMemoryDescriptor memory;
-    memory.refs = 2;
-    display->planeSlots[1].memory = &memory;
-    display->planeSlots[1].low = 0;
-    display->planeSlots[1].high = 4096;
-    display->planeSlots[1].iova = uint32_t(display->planeSpace.alloc(4096));
+    memory.length = 4096;
+    findPaBackings[memory.pa] = backing;
+    const int gpuSlot = display->planeSlotFor(&memory, 0, memory.length, false);
+    ASSERT_EQ(gpuSlot, 1);
+    EXPECT_EQ(backingScanoutHolds[backing], 1);
+
+    // Active window: idle engine slot drops lease, idle GPU slot releases per-frame scanout hold but stays mapped.
     display->planeReleaseIdle();
     EXPECT_EQ(leases, 0u);
     EXPECT_EQ(memory.completes, 0u);
+    EXPECT_EQ(backingScanoutHolds[backing], 0);
+    EXPECT_EQ(display->probeDomain.unmaps, 0u);
+
+    // Single idle vblank must NOT thrash SMMU + memory->complete() for GPU plane slots.
     display->windowIdle = true;
     display->planeReleaseIdle();
+    EXPECT_EQ(memory.completes, 0u);
+    EXPECT_EQ(memory.refs, 2u);
+    EXPECT_EQ(display->probeDomain.unmaps, 0u);
+    EXPECT_EQ(display->planeSlotFor(&memory, 0, memory.length, false), gpuSlot);
+    EXPECT_EQ(memory.prepares, 1u);
+    EXPECT_EQ(backingScanoutHolds[backing], 1);
+
+    // Sustained idle past hysteresis drops the GPU slot while engine mappings remain cached.
+    for (unsigned f = 0; f < Display<2>::kPlaneIdleDropFrames; ++f)
+        display->planeReleaseIdle();
     EXPECT_EQ(memory.completes, 1u);
     EXPECT_EQ(memory.refs, 1u);
+    EXPECT_EQ(backingScanoutHolds[backing], 0);
     EXPECT_EQ(display->probeDomain.unmaps, 1u);
     EXPECT_EQ(display->planeSlots[0].mappedAllocation, 1u);
     ++nextNative.allocation.content_generation;
     EXPECT_EQ(admit(), 0);
-    EXPECT_EQ(display->probeDomain.maps, 1u);
+    EXPECT_EQ(display->probeDomain.maps, 2u);
     EXPECT_EQ(leases, 1u);
 }
 
@@ -415,4 +433,60 @@ TEST_F(NativeScanoutMapping, PlaneSlotForCleanUsesPhysicalPagesAndContiguousSegm
     EXPECT_EQ(memory.segmentCalls, 1u);
     EXPECT_EQ(mapCalls, 0u);
     display->planeDropSlot(unsigned(slot));
+}
+
+TEST_F(NativeScanoutMapping, PlaneNativeSlotForPinsCoherencyLayoutAndRejectsMismatch)
+{
+    void *const token = reinterpret_cast<void *>(0x4000);
+    auto *const backing = nextNative.view.native;
+    nextSurfaceHoldPtr = token;
+
+    nextSurfaceHoldTiled = 0;
+    EXPECT_EQ(admit(), -95);
+    EXPECT_EQ(lastHoldPa, pages[0]);
+    EXPECT_EQ(holds, 1u);
+    EXPECT_EQ(unholds, 1u);
+    EXPECT_EQ(backingScanoutHolds[backing], 0);
+    EXPECT_EQ(backingRefs[backing], 0);
+    EXPECT_EQ(leases, 0u);
+    EXPECT_EQ(display->probeDomain.maps, 0u);
+
+    nextSurfaceHoldTiled = 1;
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(display->planeSlots[0].layout, token);
+    EXPECT_EQ(display->planeSlots[0].firstPa, pages[0]);
+    EXPECT_EQ(holds, 2u);
+    EXPECT_EQ(unholds, 1u);
+
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(holds, 2u);
+    EXPECT_EQ(unholds, 1u);
+
+    display->planeReleaseLease(0);
+    EXPECT_EQ(display->planeSlots[0].layout, nullptr);
+    EXPECT_EQ(unholds, 2u);
+
+    ++nextNative.allocation.content_generation;
+    nextSurfaceHoldTiled = 0;
+    EXPECT_EQ(admit(), -95);
+    EXPECT_EQ(holds, 3u);
+    EXPECT_EQ(unholds, 3u);
+
+    nextSurfaceHoldTiled = 1;
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(display->planeSlots[0].layout, token);
+    EXPECT_EQ(holds, 4u);
+    EXPECT_EQ(unholds, 3u);
+
+    display->planeDropSlot(0);
+    EXPECT_EQ(unholds, 4u);
+
+    nativeError = -2;
+    nextPitch.pitchOffset = 4096;
+    nextSurfaceHoldTiled = 0;
+    ASSERT_EQ(admit(), 0);
+    EXPECT_EQ(lastHoldPa, pages[1]);
+    EXPECT_EQ(display->planeSlots[0].layout, token);
+    display->planeDropSlot(0);
+    EXPECT_EQ(holds, unholds);
 }

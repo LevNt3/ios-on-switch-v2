@@ -129,20 +129,20 @@ void switch_gpu_backing_sleep_promised_locked(switch_gpu_backing *backing,
 		switch_gpu_backing_sleep_cpu_locked(backing);
 		return;
 	}
-	IOLockUnlock(backing->lock);
+	switch_gpu_backing_unclaim(backing);
 	IOLockLock(lock);
 	link(backing);
 	IOLockUnlock(lock);
-	IOLockLock(backing->lock);
+	switch_gpu_backing_claim(backing);
 	if (switch_gpu_backing_promise_pending_locked(backing)) {
 		park(backing, parked, who);
 		switch_gpu_backing_sleep_cpu_locked(backing);
 	}
-	IOLockUnlock(backing->lock);
+	switch_gpu_backing_unclaim(backing);
 	IOLockLock(lock);
 	unlink(backing);
 	IOLockUnlock(lock);
-	IOLockLock(backing->lock);
+	switch_gpu_backing_claim(backing);
 }
 
 void switch_gpu_promise_parked_leave(switch_gpu_promise_parked *parked)

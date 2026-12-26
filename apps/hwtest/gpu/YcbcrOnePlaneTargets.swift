@@ -131,23 +131,18 @@ public enum YcbcrOnePlaneTargets {
         let surface = try surface(c)
         let start = bytes(surface)
         let format = MTLPixelFormat(rawValue: c.format)!
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: c.width, height: c.height, mipmapped: false
-        )
-        descriptor.usage = c.usage
-        descriptor.storageMode = .shared
+        let descriptor = MTLTextureDescriptor.texture2D(format, c.width, c.height, usage: c.usage, storage: .shared)
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             return Reading(status: 2, bytesOff: 0, path: "-", first: "-")
         }
         let state = c.drawn ? try gpu.render(fragment: "texel_values", format: format) : nil
         let data = try gpu.buffer((0 ..< (c.width * c.height)).map { codes($0 % c.width, $0 / c.width) })
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = state == nil ? .clear : .dontCare
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.5, green: 0.25, blue: 0.75, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                load: state == nil ? .clear : .dontCare,
+                clear: MTLClearColor(red: 0.5, green: 0.25, blue: 0.75, alpha: 1)
+            ))!
             if let state {
                 var corners = GPU.fullScreen
                 var width = UInt32(c.width)

@@ -18,10 +18,11 @@
 
 namespace {
 constexpr uint64_t kSor1PA = 0x54580000;
-constexpr unsigned kClockSor1 = 183, kPartitionSor = 17, kPadLvds = 32 + 25, kPmicBus = 5;
-constexpr uint8_t kPmic = 0x3c, kLdo8Config = 0x33, kLdo8On1V0 = (3u << 6) | 4u, kLdo8Off = 4u;
+constexpr unsigned kClockSor1 = 183, kPartitionSor = 17, kPadLvds = 32 + 25;
 constexpr unsigned kHead = 1;  // display controller B
 constexpr uint32_t kHandshakeUs = 100000;
+constexpr uint32_t kFastPollUs = 50;
+constexpr unsigned kMaxPollSteps = 50;
 
 enum : uint32_t {
     CLK_SOURCE_DISP2 = 0x13c,
@@ -153,9 +154,19 @@ void TegraSor1::rmw(uint32_t word, uint32_t clear, uint32_t set)
     switch_mmio_rmw32(base, word * 4u, clear, set);
 }
 
-bool TegraSor1::waitClear(uint32_t word, uint32_t bits, uint32_t us)
+void TegraSor1::startDeadline()
 {
-    return switch_mmio_wait32(base, word * 4u, bits, 0, us);
+    waitPolls = 0;
+    clock_interval_to_deadline(kHandshakeUs, NSEC_PER_USEC, &waitDeadline);
+}
+
+TegraSor1::PollStatus TegraSor1::pollBits(uint32_t word, uint32_t mask, uint32_t value)
+{
+    if (switch_mmio_wait32(base, word * 4u, mask, value, kFastPollUs))
+        return PollStatus::Done;
+    if (mach_absolute_time() >= waitDeadline || ++waitPolls >= kMaxPollSteps)
+        return (read(word) & mask) == value ? PollStatus::Done : PollStatus::Failed;
+    return PollStatus::Pending;
 }
 
 void TegraSor1::superUpdate()
@@ -209,14 +220,12 @@ bool TegraSor1::pixelClock(uint32_t pixel_khz, char *why, size_t size)
     return true;
 }
 
-bool TegraSor1::powerUp(char *why, size_t size)
+bool TegraSor1::powerUpHardwareBegin(char *why, size_t size)
 {
-    if (base == nullptr) {
+    if (base == nullptr)
         base = switch_mmio_map(kSor1PA, 0x1000);
-    }
-    const uint8_t on = kLdo8On1V0;
-    if (tegra_i2c_write(kPmicBus, kPmic, kLdo8Config, &on, 1) != 0) {
-        snprintf(why, size, "MAX77620 LDO8 (vdd-hdmi-dp) did not take 1.0 V");
+    if (base == nullptr) {
+        snprintf(why, size, "cannot map SOR1 registers");
         return false;
     }
     IODelay(100);
@@ -228,24 +237,64 @@ bool TegraSor1::powerUp(char *why, size_t size)
     switch_car_reset_assert(kClockSor1);
     switch_car_rmw(CLK_SOURCE_SOR1, kOutMask, 0);
     switch_car_clock_enable(kClockSor1);
-    IOSleep(1);
-    switch_car_reset_deassert(kClockSor1);
     return true;
 }
 
-bool TegraSor1::lanesPower(uint8_t count, bool up)
+void TegraSor1::powerUpHardwareFinish()
 {
-    if (!waitClear(LANE_SEQ_CTL, kLaneSeqBusy, kHandshakeUs))
+    switch_car_reset_deassert(kClockSor1);
+}
+
+bool TegraSor1::powerUp(char *why, size_t size)
+{
+    if (base == nullptr)
+        base = switch_mmio_map(kSor1PA, 0x1000);
+    const uint8_t on = kLdo8On;
+    if (tegra_i2c_write(kPmicBus, kPmicAddr, kLdo8Reg, &on, 1) != 0) {
+        snprintf(why, size, "MAX77620 LDO8 (vdd-hdmi-dp) did not take 1.0 V");
         return false;
-    uint32_t value = read(DP_PADCTL0) & ~0xfu;
-    if (up) {
-        for (unsigned lane = 0; lane < count; ++lane) {
-            value |= 1u << lane;
-        }
     }
-    write(DP_PADCTL0, value);
-    write(LANE_SEQ_CTL, kLaneSeqTrigger | kLaneSeqDown | (15u << 12) | (up ? 0 : kLaneStateDown));
-    return waitClear(LANE_SEQ_CTL, kLaneSeqTrigger, kHandshakeUs);
+    if (!powerUpHardwareBegin(why, size))
+        return false;
+    IOSleep(1);
+    powerUpHardwareFinish();
+    return true;
+}
+
+void TegraSor1::lanesPowerBegin(uint8_t count, bool up)
+{
+    laneTargetCount = count;
+    laneTargetUp = up;
+    laneStep = LaneStep::WaitBusy;
+    startDeadline();
+}
+
+TegraSor1::PollStatus TegraSor1::lanesPowerStep()
+{
+    if (laneStep == LaneStep::WaitBusy) {
+        const PollStatus st = pollBits(LANE_SEQ_CTL, kLaneSeqBusy, 0);
+        if (st != PollStatus::Done) {
+            if (st == PollStatus::Failed)
+                laneStep = LaneStep::Idle;
+            return st;
+        }
+        uint32_t value = read(DP_PADCTL0) & ~0xfu;
+        if (laneTargetUp) {
+            for (unsigned lane = 0; lane < laneTargetCount; ++lane)
+                value |= 1u << lane;
+        }
+        write(DP_PADCTL0, value);
+        write(LANE_SEQ_CTL, kLaneSeqTrigger | kLaneSeqDown | (15u << 12) | (laneTargetUp ? 0 : kLaneStateDown));
+        laneStep = LaneStep::WaitTrigger;
+        startDeadline();
+    }
+    if (laneStep == LaneStep::WaitTrigger) {
+        const PollStatus st = pollBits(LANE_SEQ_CTL, kLaneSeqTrigger, 0);
+        if (st != PollStatus::Pending)
+            laneStep = LaneStep::Idle;
+        return st;
+    }
+    return PollStatus::Done;
 }
 
 bool TegraSor1::terminationCalibrate(char *why, size_t size)
@@ -283,13 +332,13 @@ bool TegraSor1::terminationCalibrate(char *why, size_t size)
     return true;
 }
 
-bool TegraSor1::startLink(const struct switch_dp_link &link, bool enhanced, char *why, size_t size)
+bool TegraSor1::startLinkSetup(const struct switch_dp_link &link, bool enhanced, char *why, size_t size)
 {
     lanes = link.lanes;
     switch_car_clock_disable(kClockSor1);
     switch_car_rmw(CLK_SOURCE_SOR1, kOutMask, 0);
     switch_car_clock_enable(kClockSor1);
-    rmw(CLK_CNTRL, kClkSelMask | kLinkSpeedMask, kClkSelDiffDp | (uint32_t)(link.rate & 0x1fu) << 2);
+    rmw(CLK_CNTRL, kClkSelMask | kLinkSpeedMask, kClkSelDiffDp | (static_cast<uint32_t>(link.rate) & 0x1fu) << 2);
     IODelay(300);
     if (switch_car_soc_t210b01()) {
         rmw(PLL0, 0x000f0000, 0x00050000);
@@ -325,11 +374,30 @@ bool TegraSor1::startLink(const struct switch_dp_link &link, bool enhanced, char
     rmw(STATE1, kProtocolMask, kProtocolDpA);
     rmw(DP_LINKCTL0, kLinkEnable | kLaneCountMask | kEnhancedFrame,
         (((1u << link.lanes) - 1u) << 16) | (enhanced ? kEnhancedFrame : 0));
-    if (!lanesPower(link.lanes, true)) {
-        snprintf(why, size, "SOR1's lane sequencer did not finish (LANE_SEQ_CTL %#x)", read(LANE_SEQ_CTL));
-        return false;
-    }
+    lanesPowerBegin(link.lanes, true);
     return true;
+}
+
+TegraSor1::PollStatus TegraSor1::startLinkStep(char *why, size_t size)
+{
+    const PollStatus st = lanesPowerStep();
+    if (st == PollStatus::Failed)
+        snprintf(why, size, "SOR1's lane sequencer did not finish (LANE_SEQ_CTL %#x)", read(LANE_SEQ_CTL));
+    return st;
+}
+
+bool TegraSor1::startLink(const struct switch_dp_link &link, bool enhanced, char *why, size_t size)
+{
+    if (!startLinkSetup(link, enhanced, why, size))
+        return false;
+    for (;;) {
+        const PollStatus st = startLinkStep(why, size);
+        if (st == PollStatus::Done)
+            return true;
+        if (st == PollStatus::Failed)
+            return false;
+        IOSleep(kPollIntervalMs);
+    }
 }
 
 void TegraSor1::enableLink(const struct switch_dp_tu &tu)
@@ -389,7 +457,7 @@ void TegraSor1::drive(const struct switch_dp_train &train, const struct switch_d
     IODelay(20);
 }
 
-bool TegraSor1::attach(const struct switch_dp_mode &mode, const struct switch_dp_tu &tu, char *why, size_t size)
+void TegraSor1::attachBegin(const struct switch_dp_mode &mode, const struct switch_dp_tu &tu)
 {
     rmw(DP_AUDIO_HBLANK_SYMBOLS, 0x1ffffu, tu.hblank_symbols & 0xffffu);
     rmw(DP_AUDIO_VBLANK_SYMBOLS, 0xffffu, tu.vblank_symbols & 0xffffu);
@@ -412,69 +480,136 @@ bool TegraSor1::attach(const struct switch_dp_mode &mode, const struct switch_dp
     write(SEQ_INST0, seqInst);
     write(SEQ_INST8, seqInst);
     rmw(PWR, 0, kTrigger | kNormalPowerUp);
-    if (!waitClear(PWR, kTrigger, kHandshakeUs)) {
-        snprintf(why, size, "SOR1 did not power up (PWR %#x)", read(PWR));
-        return false;
+    attachState = AttachStep::WaitPwr;
+    startDeadline();
+}
+
+TegraSor1::PollStatus TegraSor1::attachStep(char *why, size_t size)
+{
+    if (attachState == AttachStep::WaitPwr) {
+        const PollStatus st = pollBits(PWR, kTrigger, 0);
+        if (st == PollStatus::Pending)
+            return PollStatus::Pending;
+        if (st == PollStatus::Failed) {
+            attachState = AttachStep::Idle;
+            snprintf(why, size, "SOR1 did not power up (PWR %#x)", read(PWR));
+            return PollStatus::Failed;
+        }
+        headAttached = true;
+        write(SUPER_STATE1, kAttached);
+        superUpdate();
+        attachState = AttachStep::WaitAttached;
+        startDeadline();
     }
-    headAttached = true;
-    write(SUPER_STATE1, kAttached);
-    superUpdate();
-    if (!switch_mmio_wait32(base, TEST * 4u, kTestAttached, kTestAttached, kHandshakeUs)) {
-        snprintf(why, size, "SOR1 did not attach (TEST %#x)", read(TEST));
-        return false;
+    if (attachState == AttachStep::WaitAttached) {
+        const PollStatus st = pollBits(TEST, kTestAttached, kTestAttached);
+        if (st == PollStatus::Pending)
+            return PollStatus::Pending;
+        attachState = AttachStep::Idle;
+        if (st == PollStatus::Failed) {
+            snprintf(why, size, "SOR1 did not attach (TEST %#x)", read(TEST));
+            return PollStatus::Failed;
+        }
+        write(SUPER_STATE1, kAttached | kModeNormal);
+        superUpdate();
     }
-    write(SUPER_STATE1, kAttached | kModeNormal);
+    return PollStatus::Done;
+}
+
+bool TegraSor1::attach(const struct switch_dp_mode &mode, const struct switch_dp_tu &tu, char *why, size_t size)
+{
+    attachBegin(mode, tu);
+    for (;;) {
+        const PollStatus st = attachStep(why, size);
+        if (st == PollStatus::Done)
+            return true;
+        if (st == PollStatus::Failed)
+            return false;
+        IOSleep(kPollIntervalMs);
+    }
+}
+
+void TegraSor1::wakeBegin()
+{
+    write(SUPER_STATE1, kAttached | kModeNormal | kHeadAwake);
     superUpdate();
-    return true;
+    startDeadline();
+}
+
+TegraSor1::PollStatus TegraSor1::wakeStep(char *why, size_t size)
+{
+    const PollStatus st = pollBits(TEST, kTestHeadMask, kTestHeadAwake);
+    if (st == PollStatus::Failed)
+        snprintf(why, size, "SOR1's head did not wake (TEST %#x)", read(TEST));
+    return st;
 }
 
 bool TegraSor1::wake(char *why, size_t size)
 {
-    write(SUPER_STATE1, kAttached | kModeNormal | kHeadAwake);
-    superUpdate();
-    if (!switch_mmio_wait32(base, TEST * 4u, kTestHeadMask, kTestHeadAwake, kHandshakeUs)) {
-        snprintf(why, size, "SOR1's head did not wake (TEST %#x)", read(TEST));
-        return false;
+    wakeBegin();
+    for (;;) {
+        const PollStatus st = wakeStep(why, size);
+        if (st == PollStatus::Done)
+            return true;
+        if (st == PollStatus::Failed)
+            return false;
+        IOSleep(kPollIntervalMs);
     }
-    return true;
 }
 
-void TegraSor1::detachHead()
+TegraSor1::PollStatus TegraSor1::detachHeadBegin()
 {
     if (!headAttached || base == nullptr || !switch_car_clock_enabled(kClockSor1)) {
         headAttached = false;
-        return;
+        detachState = DetachStep::Idle;
+        return PollStatus::Done;
     }
     headAttached = false;
     rmw(SUPER_STATE1, kModeNormal, 0);
     superUpdate();
-    (void)switch_mmio_wait32(base, PWR * 4u, kModeSafe, kModeSafe, kHandshakeUs);
-    rmw(SUPER_STATE1, 3u, 0);
-    superUpdate();
-    (void)waitClear(TEST, kTestHeadMask, kHandshakeUs);
-    rmw(SUPER_STATE1, kAttached, 0);
-    superUpdate();
-    (void)waitClear(TEST, kTestAttached, kHandshakeUs);
-    write(STATE1, 0);
-    update();
+    detachState = DetachStep::WaitSafe;
+    startDeadline();
+    return detachHeadStep();
 }
 
-void TegraSor1::powerDown()
+TegraSor1::PollStatus TegraSor1::detachHeadStep()
 {
-    headAttached = false;
-    if (base == nullptr || !switch_car_clock_enabled(kClockSor1)) {
-        return;
+    if (detachState == DetachStep::WaitSafe) {
+        if (pollBits(PWR, kModeSafe, kModeSafe) == PollStatus::Pending)
+            return PollStatus::Pending;
+        rmw(SUPER_STATE1, 3u, 0);
+        superUpdate();
+        detachState = DetachStep::WaitSleep;
+        startDeadline();
     }
-    switch_car_clock_disable(kClockSor1);
-    switch_car_rmw(CLK_SOURCE_SOR1, kOutMask, 0);
-    switch_car_clock_enable(kClockSor1);
-    rmw(DP_SPARE0, kSpareMacroSorClk, 0);
-    (void)lanesPower(0, false);
-    rmw(DP_LINKCTL0, kLinkEnable, 0);
-    rmw(STATE1, kProtocolMask | kSubownerMask | kOwnerMask, 0);
-    update();
-    rmw(PWR, kNormalPowerUp, kTrigger);
-    (void)waitClear(PWR, kTrigger, kHandshakeUs);
+    if (detachState == DetachStep::WaitSleep) {
+        if (pollBits(TEST, kTestHeadMask, 0) == PollStatus::Pending)
+            return PollStatus::Pending;
+        rmw(SUPER_STATE1, kAttached, 0);
+        superUpdate();
+        detachState = DetachStep::WaitDetach;
+        startDeadline();
+    }
+    if (detachState == DetachStep::WaitDetach) {
+        if (pollBits(TEST, kTestAttached, 0) == PollStatus::Pending)
+            return PollStatus::Pending;
+        write(STATE1, 0);
+        update();
+        detachState = DetachStep::Idle;
+    }
+    return PollStatus::Done;
+}
+
+void TegraSor1::detachHead()
+{
+    if (detachHeadBegin() == PollStatus::Done)
+        return;
+    while (detachHeadStep() == PollStatus::Pending)
+        IOSleep(kPollIntervalMs);
+}
+
+void TegraSor1::finishPowerDownHardware()
+{
     rmw(PLL2, 0, kPll2PortPd);
     IODelay(20);
     rmw(PLL0, 0, kPll0VcoPd | kPll0Pwr);
@@ -484,9 +619,68 @@ void TegraSor1::powerDown()
     switch_car_reset_assert(kClockSor1);
     switch_car_clock_disable(kClockSor1);
     switch_car_write(PLLD2_BASE, (switch_car_read(PLLD2_BASE) & ~kPllEnable) | kPllIddq);
-    const uint8_t off = kLdo8Off;
-    (void)tegra_i2c_write(kPmicBus, kPmic, kLdo8Config, &off, 1);
     lanes = 0;
+}
+
+TegraSor1::PollStatus TegraSor1::powerDownHardwareBegin()
+{
+    headAttached = false;
+    if (base == nullptr || !switch_car_clock_enabled(kClockSor1)) {
+        downState = DownStep::Idle;
+        return PollStatus::Done;
+    }
+    switch_car_clock_disable(kClockSor1);
+    switch_car_rmw(CLK_SOURCE_SOR1, kOutMask, 0);
+    switch_car_clock_enable(kClockSor1);
+    rmw(DP_SPARE0, kSpareMacroSorClk, 0);
+    lanesPowerBegin(0, false);
+    downState = DownStep::WaitLanes;
+    return powerDownHardwareStep();
+}
+
+TegraSor1::PollStatus TegraSor1::powerDownHardwareStep()
+{
+    if (downState == DownStep::WaitLanes) {
+        if (lanesPowerStep() == PollStatus::Pending)
+            return PollStatus::Pending;
+        rmw(DP_LINKCTL0, kLinkEnable, 0);
+        rmw(STATE1, kProtocolMask | kSubownerMask | kOwnerMask, 0);
+        update();
+        rmw(PWR, kNormalPowerUp, kTrigger);
+        downState = DownStep::WaitPwr;
+        startDeadline();
+    }
+    if (downState == DownStep::WaitPwr) {
+        if (pollBits(PWR, kTrigger, 0) == PollStatus::Pending)
+            return PollStatus::Pending;
+        downState = DownStep::Idle;
+        finishPowerDownHardware();
+    }
+    return PollStatus::Done;
+}
+
+void TegraSor1::powerDownHardware()
+{
+    if (downState == DownStep::Idle && powerDownHardwareBegin() == PollStatus::Done)
+        return;
+    while (powerDownHardwareStep() == PollStatus::Pending)
+        IOSleep(kPollIntervalMs);
+}
+
+void TegraSor1::disableLdo8()
+{
+    const uint8_t off = kLdo8Off;
+    (void)tegra_i2c_write(kPmicBus, kPmicAddr, kLdo8Reg, &off, 1);
+}
+
+void TegraSor1::powerDown()
+{
+    if (base == nullptr || !switch_car_clock_enabled(kClockSor1)) {
+        headAttached = false;
+        return;
+    }
+    powerDownHardware();
+    disableLdo8();
 }
 
 bool TegraSor1::audioFormat(uint32_t rate, uint32_t channels, uint32_t bits)

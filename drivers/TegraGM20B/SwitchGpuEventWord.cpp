@@ -59,7 +59,7 @@ int switch_gpu_event_word_arm(switch_gpu_event_word *word, switch_gpu_event *eve
 	if (!s || !word || !event || !channel)
 		return s ? -22 : -12;
 	int result = 0;
-	IOLockLock(s->lock);
+	IOLockLock(event->lock);
 	if (word->pending) {
 		result = word->channel == channel ? 0 : -16;
 	} else if (wordValue(word) >= TegraGM20BEventReleaseLimit - 1) {
@@ -76,7 +76,7 @@ int switch_gpu_event_word_arm(switch_gpu_event_word *word, switch_gpu_event *eve
 	}
 	*base = word->base;
 	*floor = word->last > word->poisoned ? word->last : word->poisoned;
-	IOLockUnlock(s->lock);
+	IOLockUnlock(event->lock);
 	return result;
 }
 
@@ -96,7 +96,7 @@ int switch_gpu_event_signal_release(switch_gpu_event_signal *signal, switch_gpu_
 	auto *s = switch_gpu_events_state();
 	if (!s || !signal || !word || signal->word)
 		return -22;
-	IOLockLock(s->lock);
+	IOLockLock(signal->event->lock);
 	const uint64_t offset = signal->value - word->base;
 	const bool valid = word->armed && word->channel == channel && offset == payload &&
 			   payload && offset < TegraGM20BEventReleaseLimit &&
@@ -110,7 +110,7 @@ int switch_gpu_event_signal_release(switch_gpu_event_signal *signal, switch_gpu_
 		signal->wordBase = word->base;
 		signal->payload = payload;
 	}
-	IOLockUnlock(s->lock);
+	IOLockUnlock(signal->event->lock);
 	return valid ? 0 : -22;
 }
 

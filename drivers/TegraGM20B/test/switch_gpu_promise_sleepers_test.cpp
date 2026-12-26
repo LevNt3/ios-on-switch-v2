@@ -152,7 +152,7 @@ TEST_F(Backing, AWaitingSnapshotBehindAPromiseWakesWhenTheCpuWriterLeaves)
 	std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	std::atomic<int> result{1};
 	switch_gpu_backing_token producer = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	std::thread source([&] {
 		result = switch_gpu_backing_snapshot_read_wait(b, &producer, &lease);
 	});
@@ -164,7 +164,7 @@ TEST_F(Backing, AWaitingSnapshotBehindAPromiseWakesWhenTheCpuWriterLeaves)
 	switch_gpu_backing_promise_drop(b, kOffset);
 	source.join();
 	EXPECT_EQ(result.load(), 0);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_promise_drop(listed, kOther);
 	reader.join();
 	EXPECT_EQ(locked.load(), 0);

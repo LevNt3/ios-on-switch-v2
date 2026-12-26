@@ -15,40 +15,13 @@ namespace {
 
 constexpr uint32_t kBGRA8 = 80;
 
-struct Fill {
-    uint64_t va = 0;
-    uint32_t constA = 0;
-};
+using Fill = harness::CopyFillEvent;
 
 class DeviceFreshFill : public harness::DeviceTest {
 protected:
-    // The copies the job after `before` launched: each one's destination and the remap constant it wrote
     static std::vector<Fill> fills(size_t before)
     {
-        std::vector<uint32_t> words;
-        for (size_t j = before; j < kernel_model::model.jobs.size(); j++)
-            words.insert(words.end(), kernel_model::model.jobs[j].words.begin(),
-                         kernel_model::model.jobs[j].words.end());
-        std::vector<switch_gm20b_method> m(words.size() * 2 + 1);
-        const long n = switch_gm20b_push_decode(words.data(), words.size(), m.data(), m.size());
-        EXPECT_GE(n, 0);
-        std::vector<Fill> out;
-        uint64_t va = 0;
-        uint32_t constA = 0;
-        for (long i = 0; i < n; i++) {
-            if (m[i].subchannel != gm20b::SUBC_COPY)
-                continue;
-            if (m[i].method == NVB0B5_OFFSET_OUT_UPPER)
-                va = uint64_t(m[i].value) << 32 | (va & 0xffffffffu);
-            else if (m[i].method == NVB0B5_OFFSET_OUT_LOWER)
-                va = (va & ~0xffffffffull) | m[i].value;
-            else if (m[i].method == NVB0B5_SET_REMAP_CONST_A)
-                constA = m[i].value;
-            else if (m[i].method == NVB0B5_LAUNCH_DMA &&
-                     (m[i].value & 3) != NVB0B5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NONE && (m[i].value & (1u << 10)))
-                out.push_back({va, constA});
-        }
-        return out;
+        return harness::copyFills(before);
     }
 };
 

@@ -98,9 +98,10 @@ struct TitleScrollTest: HWTest {
         )
         SwitchMarks.mark(
             "ui.title_scroll.\(arm).\(index)", since: cycle.start,
-            "frames=\(shown.count) worst_ms=" + String(format: "%.1f", worst) + " late=\(late.late.count) "
-                + "phases=\(late.phases()) unshown=\(rep.unshown) bar=\(Int(cycle.barMin))-\(Int(cycle.barMax)) "
-                + "pause_ms=\(Int(pauseMs)) pause_flips=\(flips.map(String.init) ?? "-") generic=\(rep.generic) "
+            "frames=\(shown.count) app_frames=\(cycle.frames) worst_ms=" + String(format: "%.1f", worst)
+                + " late=\(late.late.count) phases=\(late.phases()) unshown=\(rep.unshown) "
+                + "bar=\(Int(cycle.barMin))-\(Int(cycle.barMax)) pause_ms=\(Int(pauseMs)) "
+                + "pause_flips=\(flips.map(String.init) ?? "-") generic=\(rep.generic) "
                 + "job_max_us=\(rep.jobMaxUs.map(String.init) ?? "-")"
         )
         return rep
@@ -111,6 +112,7 @@ struct TitleScrollTest: HWTest {
         var checks: [(String, Bool)] = []
         for rep in reps {
             let key = (rep.arm == "paused" ? "p" : "b") + "\(rep.index)"
+            metrics.set(key + "_app_frames", rep.cycle.frames)
             metrics.set(key + "_worst_ms", rep.worstMs, digits: 1)
             metrics.set(key + "_late", rep.late.late.count)
             metrics.set(key + "_unshown", rep.unshown)

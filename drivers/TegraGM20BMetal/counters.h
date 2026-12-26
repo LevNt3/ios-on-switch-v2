@@ -128,12 +128,7 @@ struct Anchor {
 // A span of PTIMER units in nanoseconds, rounded toward minus infinity
 inline int64_t unitsToNs(int64_t units)
 {
-    int64_t q = units / int64_t(kPtimerNsDen), r = units % int64_t(kPtimerNsDen);
-    if (r < 0) {
-        r += int64_t(kPtimerNsDen);
-        q -= 1;
-    }
-    return q * int64_t(kPtimerNsNum) + r * int64_t(kPtimerNsNum) / int64_t(kPtimerNsDen);
+    return ptimerSignedNanoseconds(units);
 }
 
 inline uint64_t nanoseconds(const Anchor &a, uint64_t units)

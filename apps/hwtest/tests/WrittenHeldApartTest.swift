@@ -1,5 +1,6 @@
 import CoreVideo
 import Foundation
+import HWTestCommon
 import HWTestCore
 import HWTestGPU
 import HWTestKit
@@ -13,11 +14,7 @@ func drawWrittenHalves(_ gpu: GPU, _ written: MTLTexture, _ values: [SIMD4<Float
     let state = try gpu.render(fragment: "written_half_fragment", format: .rgba8Unorm)
     let buffer = try gpu.buffer(values)
     return try await gpu.run { commands in
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
         e.setRenderPipelineState(state)
         var corners = GPU.fullScreen
         var w = UInt32(width)
@@ -57,9 +54,7 @@ struct WrittenXrTextureTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.size
         let xr = try gpu.texture(.bgra10_xr, n, n, usage: [.shaderRead, .shaderWrite])
         let values: [SIMD4<Float>] = (0 ..< (n * n)).map { (i: Int) -> SIMD4<Float> in
@@ -70,16 +65,10 @@ struct WrittenXrTextureTest: HWTest {
         let reader = try gpu.render(fragment: "read_texel_fragment", format: .rgba16Float)
         paths.append(
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 e.setRenderPipelineState(reader)
-                var corners = GPU.fullScreen
-                e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 e.setFragmentTexture(xr, index: 0)
-                e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(e)
                 e.endEncoding()
             }.path
         )
@@ -130,9 +119,7 @@ struct WrittenShadowedSurfaceTest: HWTest {
     static let width = 8, height = 4, rowBytes = 48, padding: UInt8 = 0xA5
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let (w, h) = (Self.width, Self.height)
         guard
             let surface = IOSurfaceCreate(
@@ -146,10 +133,7 @@ struct WrittenShadowedSurfaceTest: HWTest {
         IOSurfaceLock(surface, [], nil)
         memset(IOSurfaceGetBaseAddress(surface), Int32(Self.padding), Self.rowBytes * h)
         IOSurfaceUnlock(surface, [], nil)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.shaderRead, .shaderWrite]
+        let descriptor = MTLTextureDescriptor.texture2D(.bgra8Unorm, w, h, usage: [.shaderRead, .shaderWrite])
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture over the surface")
         }
@@ -200,27 +184,12 @@ struct WrittenXrPlanesTest: HWTest {
     static let width = 16, height = 8
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let (w, h) = (Self.width, Self.height)
-        var made: CVPixelBuffer?
-        let attributes: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
-        guard
-            CVPixelBufferCreate(
-                nil, w, h, kCVPixelFormatType_30RGBLE_8A_BiPlanar, attributes as CFDictionary, &made
-            )
-            == kCVReturnSuccess, let buffer = made,
-            let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
-        else { throw TestFailure("no b3a8 pixel buffer") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: XRTwoPlaneTest.format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.shaderRead, .shaderWrite]
-        descriptor.storageMode = .shared
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-            throw TestFailure("no 550 texture over the b3a8 surface")
-        }
+        guard let (buffer, texture) = YcbcrTargetTest.surfaceTexture(
+            gpu, fourcc: kCVPixelFormatType_30RGBLE_8A_BiPlanar, format: XRTwoPlaneTest.format.rawValue,
+            width: w, height: h, usage: [.shaderRead, .shaderWrite], storage: .shared, metalCompatibility: false
+        ) else { throw TestFailure("no 550 texture over the b3a8 surface") }
         let value = { (i: Int, k: Int) -> Float in
             k == 3 ? Float((i * 17) % 101) / 100 : -0.7 + 1.9 * Float(((i * 4 + k) * 31) % 97) / 96
         }

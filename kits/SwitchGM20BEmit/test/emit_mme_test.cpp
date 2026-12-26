@@ -14,13 +14,11 @@
 #include "../../SwitchGM20B/SwitchGM20B3D.h"
 #include "../SwitchGM20BMacroSlots.h"
 #include "SwitchGM20BMacros.h"
-#include "method_checks.h"
-#include "mme_fermi.h"
-#include "mme_fermi_sim.h"
+#include "mme_sim_harness.h"
 
 namespace {
 
-using Method = std::pair<uint32_t, uint32_t>;
+using switch_gm20b_test::Method;
 
 constexpr uint32_t kHandDraw[] = {0x00000201, 0x00000301, 0x00000411, 0x00030827, 0x01618021, 0x00002041,
                                   0x04d74021, 0x00001041, 0x00001841, 0x01614021, 0x00000041, 0x00004411,
@@ -39,54 +37,27 @@ constexpr uint32_t kHandIndexedIndirect[] = {
     0x00034827, 0x00031027, 0x01618021, 0x00003041, 0x057dc021, 0x00001841, 0x00000841, 0x01614021,
     0x00000041, 0x00004611, 0xd0418613, 0xffffd211, 0xfffd9037, 0x00000091, 0x00000011};
 
-struct Simulation {
-    std::vector<uint32_t> arguments;
-    size_t consumed = 0;
-    std::vector<Method> methods;
+struct Simulation : switch_gm20b_test::MmeSim {
+    uint64_t root = 0;
 
-    static uint32_t load(void *opaque)
+    static uint32_t state(void *opaque, uint16_t method)
     {
         auto &s = *static_cast<Simulation *>(opaque);
-        EXPECT_LT(s.consumed, s.arguments.size());
-        return s.consumed < s.arguments.size() ? s.arguments[s.consumed++] : 0;
-    }
-
-    static uint32_t state(void *, uint16_t)
-    {
-        ADD_FAILURE() << "the driver's macros read no shadow state";
+        if (s.root && method == NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_ROOT_HI))
+            return uint32_t(s.root >> 32);
+        if (s.root && method == NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_ROOT_HI + 1))
+            return uint32_t(s.root);
+        ADD_FAILURE() << "unexpected shadow state read: 0x" << std::hex << method;
         return 0;
-    }
-
-    static void emit(void *opaque, uint16_t method, uint32_t value)
-    {
-        switch_gm20b_test::expectMaxwellB(method);
-        const uint32_t load = 0x2390;  // LOAD_CONSTANT_BUFFER(0): (0..15) all load the next word
-        static_cast<Simulation *>(opaque)->methods.emplace_back(method >= load && method < load + 64 ? load : method,
-                                                                value);
-    }
-
-    static void barrier(void *)
-    {
-        ADD_FAILURE() << "a draw macro needs no barrier";
-    }
-
-    static uint32_t *dram(void *, uint32_t)
-    {
-        ADD_FAILURE() << "a draw macro needs no MME memory";
-        return nullptr;
     }
 };
 
-std::vector<Method> run(const uint32_t *words, size_t size, const std::vector<uint32_t> &arguments)
+std::vector<Method> run(const uint32_t *words, size_t size, const std::vector<uint32_t> &arguments, uint64_t root = 0)
 {
     Simulation s;
     s.arguments = arguments;
-    std::vector<mme_fermi_inst> decoded(size);
-    mme_fermi_decode(decoded.data(), words, uint32_t(size));
-    const mme_sim_state_ops ops = {Simulation::load, Simulation::state, Simulation::emit, Simulation::barrier,
-                                   Simulation::dram};
-    mme_fermi_sim_core(uint32_t(size), decoded.data(), &ops, &s);
-    EXPECT_EQ(s.consumed, arguments.size());
+    s.root = root;
+    s.run(words, size, Simulation::state);
     return s.methods;
 }
 
@@ -208,10 +179,10 @@ TEST(EmitMme, TheColourMatrixBecomesTheIteratedBlendsConstants)
 
 TEST(EmitMme, TheClampPairPicksTheColourMatrixProgram)
 {
-    // programs_long.py vcm, vcm.clip and vcm.scale: 26, 34 and 38 passes
+    // programs_long.py vcm, vcm.clip and vcm.scale: 25, 33 and 37 passes
     const std::pair<std::pair<uint16_t, uint16_t>, uint32_t> cases[] = {
-        {{0x0000, 0x3c00}, 26}, {{0xba66, 0x3c00}, 26}, {{0x7e00, 0x0000}, 26},
-        {{0x3a66, 0x0000}, 34}, {{0x3a66, 0x8000}, 34}, {{0x3a66, 0x3c00}, 38},
+        {{0x0000, 0x3c00}, 25}, {{0xba66, 0x3c00}, 25}, {{0x7e00, 0x0000}, 25},
+        {{0x3a66, 0x0000}, 33}, {{0x3a66, 0x8000}, 33}, {{0x3a66, 0x3c00}, 37},
     };
     for (const auto &[clamp, want] : cases) {
         uint32_t passes = 0, enable = 0;
@@ -287,7 +258,9 @@ TEST(EmitMme, TheMacrosTakeNvksDrawSlots)
     EXPECT_EQ(SWITCH_GM20B_MACRO_FETCH_DRAW, 27);
     EXPECT_EQ(SWITCH_GM20B_MACRO_FETCH_DRAW_INDEXED, 28);
     EXPECT_EQ(SWITCH_GM20B_MACRO_BAND_DRAW, 29);
-    EXPECT_EQ(SWITCH_GM20B_MACRO_METAL_END, 30);
+    EXPECT_EQ(SWITCH_GM20B_MACRO_BIND_SET0, 30);
+    EXPECT_EQ(SWITCH_GM20B_MACRO_BIND_CBUF, 31);
+    EXPECT_EQ(SWITCH_GM20B_MACRO_METAL_END, 32);
 }
 
 TEST(EmitMme, TheScratchRangesAreTheTables)
@@ -310,18 +283,99 @@ TEST(EmitMme, TheScratchRangesAreTheTables)
 
 TEST(EmitMme, TheMacrosFitTheRawPathsCodeSpace)
 {
-    const size_t words = count(switch_gm20b_macro_draw) + count(switch_gm20b_macro_draw_indexed) +
-                         count(switch_gm20b_macro_indirect) + count(switch_gm20b_macro_indexed_indirect) +
-                         count(switch_gm20b_macro_draw_params) + count(switch_gm20b_macro_draw_indexed_params) +
-                         count(switch_gm20b_macro_vcm_constants) + count(switch_gm20b_macro_icb_range) +
-                         count(switch_gm20b_macro_icb_draw) + count(switch_gm20b_macro_icb_draw_indexed) +
-                         count(switch_gm20b_macro_icb_gate) + count(switch_gm20b_macro_icb_bind) +
-                         count(switch_gm20b_macro_icb_patches) + count(switch_gm20b_macro_amplify) +
-                         count(switch_gm20b_macro_amplify_indexed) + count(switch_gm20b_macro_clear_layers) +
-                         count(switch_gm20b_macro_fetch_draw) + count(switch_gm20b_macro_fetch_draw_indexed) +
-                         count(switch_gm20b_macro_band_draw);
+    const size_t words =
+        count(switch_gm20b_macro_draw) + count(switch_gm20b_macro_draw_indexed) + count(switch_gm20b_macro_indirect) +
+        count(switch_gm20b_macro_indexed_indirect) + count(switch_gm20b_macro_draw_params) +
+        count(switch_gm20b_macro_draw_indexed_params) + count(switch_gm20b_macro_vcm_constants) +
+        count(switch_gm20b_macro_icb_range) + count(switch_gm20b_macro_icb_draw) +
+        count(switch_gm20b_macro_icb_draw_indexed) + count(switch_gm20b_macro_icb_gate) +
+        count(switch_gm20b_macro_icb_bind) + count(switch_gm20b_macro_icb_patches) + count(switch_gm20b_macro_amplify) +
+        count(switch_gm20b_macro_amplify_indexed) + count(switch_gm20b_macro_clear_layers) +
+        count(switch_gm20b_macro_fetch_draw) + count(switch_gm20b_macro_fetch_draw_indexed) +
+        count(switch_gm20b_macro_band_draw) + count(switch_gm20b_macro_bind_set0) + count(switch_gm20b_macro_bind_cbuf);
     RecordProperty("words", int(words));
     EXPECT_LE(words, uint32_t(SWITCH_GM20B_MACRO_CODE_WORDS));
+}
+
+TEST(EmitMme, BindSet0MatchesDirectRootUpdateBindAndOptionalReselect)
+{
+    constexpr uint64_t kRoot = 0x0000001234500000ull;
+    constexpr uint64_t kSet = 0x0000009abcdef000ull;
+    constexpr uint32_t kGroups[4] = {0, 4, 1, 2};
+
+    struct Case {
+        uint32_t bytes;
+        uint8_t slots[4];
+        bool reselect;
+    };
+
+    const Case cases[] = {
+        {256, {0, 0, 0, 0}, false}, {256, {0, 1, 0, 0}, true},     {512, {1, 2, 0, 0}, true},
+        {512, {1, 2, 0, 0}, false}, {0x10000, {3, 4, 5, 6}, true}, {768, {0, 0, 17, 16}, false},
+    };
+    for (const Case &c : cases) {
+        const uint32_t packed = (c.bytes >> 8) | (uint32_t(c.slots[0]) << SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT) |
+                                (uint32_t(c.slots[1]) << (SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT + 5)) |
+                                (uint32_t(c.slots[2]) << (SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT + 10)) |
+                                (uint32_t(c.slots[3]) << (SWITCH_GM20B_BIND_SET0_SLOT0_SHIFT + 15)) |
+                                (c.reselect ? (1u << SWITCH_GM20B_BIND_SET0_RESELECT_BIT) : 0u);
+        const auto got = run(switch_gm20b_macro_bind_set0, count(switch_gm20b_macro_bind_set0),
+                             {uint32_t(kSet), uint32_t(kSet >> 32), packed}, kRoot);
+        std::vector<Method> want = {
+            {NVB197_LOAD_CONSTANT_BUFFER_OFFSET, 0x38},
+            {NVB197_LOAD_CONSTANT_BUFFER(0), uint32_t(kSet)},
+            {NVB197_LOAD_CONSTANT_BUFFER(0), uint32_t(kSet >> 32)},
+            {NVB197_LOAD_CONSTANT_BUFFER(0), c.bytes},
+            {NVB197_LOAD_CONSTANT_BUFFER(0), 0},
+        };
+        if (c.slots[0] || c.slots[1] || c.slots[2] || c.slots[3]) {
+            want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, c.bytes});
+            want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_B, uint32_t(kSet >> 32)});
+            want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_C, uint32_t(kSet)});
+            for (uint32_t k = 0; k < 4; k++)
+                if (c.slots[k])
+                    want.push_back({NVB197_BIND_GROUP_CONSTANT_BUFFER(kGroups[k]), 1u | (uint32_t(c.slots[k]) << 4)});
+        }
+        if (c.reselect) {
+            want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, SWITCH_GM20B_ICB_ROOT_BYTES});
+            want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_B, uint32_t(kRoot >> 32)});
+            want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_C, uint32_t(kRoot)});
+        }
+        EXPECT_EQ(got, want) << c.bytes << " reselect=" << c.reselect;
+    }
+}
+
+TEST(EmitMme, BindCbufMatchesDirectSelectBindAndOptionalReselect)
+{
+    constexpr uint64_t kRoot = 0x0000001234500000ull;
+    constexpr uint64_t kUbo = 0x0000007654321000ull;
+    for (uint32_t group : {0u, 1u, 2u, 3u, 4u}) {
+        for (uint32_t bytes : {0u, 256u, 512u, 0x10000u}) {
+            for (bool reselect : {false, true}) {
+                const uint32_t slot = (group * 3 + 2) & 0x1fu;
+                const uint32_t packed = (bytes >> 8) | (slot << SWITCH_GM20B_BIND_CBUF_SLOT_SHIFT) |
+                                        (group << SWITCH_GM20B_BIND_CBUF_GROUP_SHIFT) |
+                                        (reselect ? (1u << SWITCH_GM20B_BIND_CBUF_RESELECT_BIT) : 0u);
+                const auto got = run(switch_gm20b_macro_bind_cbuf, count(switch_gm20b_macro_bind_cbuf),
+                                     {uint32_t(kUbo), uint32_t(kUbo >> 32), packed}, kRoot);
+                std::vector<Method> want;
+                if (bytes) {
+                    want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, bytes});
+                    want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_B, uint32_t(kUbo >> 32)});
+                    want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_C, uint32_t(kUbo)});
+                    want.push_back({NVB197_BIND_GROUP_CONSTANT_BUFFER(group), 1u | (slot << 4)});
+                } else {
+                    want.push_back({NVB197_BIND_GROUP_CONSTANT_BUFFER(group), slot << 4});
+                }
+                if (reselect) {
+                    want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, SWITCH_GM20B_ICB_ROOT_BYTES});
+                    want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_B, uint32_t(kRoot >> 32)});
+                    want.push_back({NVB197_SET_CONSTANT_BUFFER_SELECTOR_C, uint32_t(kRoot)});
+                }
+                EXPECT_EQ(got, want) << "group=" << group << " bytes=" << bytes << " reselect=" << reselect;
+            }
+        }
+    }
 }
 
 TEST(EmitMme, BandDrawEmitsDisjointScissorBandsWithClassWfiBetweenAndRestoresScissor)

@@ -17,35 +17,28 @@ struct WordMipmapsTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for format in WordMipFormat.all {
-            guard let text = WordMipmapCases.apple[format.key],
-                  let apple = Data(base64Encoded: text, options: .ignoreUnknownCharacters)
-            else {
-                checks.append(("\(format.key): an M4 Max's chain", false))
-                continue
-            }
-            do {
-                let (levels, path) = try await WordMipmapCases.run(format, gpu)
-                let (worst, off) = WordMipmapCases.judged(format, levels, apple: [UInt8](apple))
-                metrics.set("\(format.key)_max_diff", worst)
-                metrics.set("\(format.key)_off", off)
-                metrics.set("\(format.key)_path", String(path.prefix(80)))
-                checks.append(("\(format.key): its mipmaps on the driver", path == "gm20b"))
-                checks.append(("\(format.key): every texel Apple's", worst == 0))
-            } catch {
-                checks.append(("\(format.key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged(
+            checkRaw: false, pathsKey: nil, fitLogLimit: 720, fitLogKeeping: ["failed_cbs"]
+        ) { gpu, metrics, checks in
+            for format in WordMipFormat.all {
+                guard let text = WordMipmapCases.apple[format.key],
+                      let apple = Data(base64Encoded: text, options: .ignoreUnknownCharacters)
+                else {
+                    checks.append(("\(format.key): an M4 Max's chain", false))
+                    continue
+                }
+                do {
+                    let (levels, path) = try await WordMipmapCases.run(format, gpu)
+                    let (worst, off) = WordMipmapCases.judged(format, levels, apple: [UInt8](apple))
+                    metrics.set("\(format.key)_max_diff", worst)
+                    metrics.set("\(format.key)_off", off)
+                    metrics.set("\(format.key)_path", String(path.prefix(80)))
+                    checks.append(("\(format.key): its mipmaps on the driver", path == "gm20b"))
+                    checks.append(("\(format.key): every texel Apple's", worst == 0))
+                } catch {
+                    checks.append(("\(format.key): \(GPU.describe(error))", false))
+                }
             }
         }
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        metrics.fitLog(within: 720, keeping: ["failed_cbs"])
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

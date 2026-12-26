@@ -339,6 +339,10 @@ extern void(pmap_copy_part_rpage)(
 extern unsigned int(pmap_disconnect)(   /* disconnect mappings and return reference and change */
 	ppnum_t         phys);
 
+extern void(pmap_disconnect_batch)(
+	const ppnum_t   *pns,
+	unsigned int    count);
+
 extern unsigned int(pmap_disconnect_options)(   /* disconnect mappings and return reference and change */
 	ppnum_t         phys,
 	unsigned int    options,
@@ -513,6 +517,12 @@ extern kern_return_t(pmap_attribute)(           /* Get/Set special memory
 struct pfc {
 	long    pfc_cpus;
 	long    pfc_invalid_global;
+#if defined(__arm64__) && !XNU_MONITOR
+	pmap_t                  pfc_pmap;
+	vm_map_address_t        pfc_flush_start;
+	vm_map_address_t        pfc_flush_end;
+	bool                    pfc_flush_needed;
+#endif
 };
 
 typedef struct pfc      pmap_flush_context;
@@ -553,6 +563,7 @@ pmap_clear_refmod_range_options(
 
 
 extern void pmap_flush_context_init(pmap_flush_context *);
+extern void pmap_flush_context_bind_pmap(pmap_flush_context *, pmap_t);
 extern void pmap_flush(pmap_flush_context *);
 
 /*
@@ -610,6 +621,11 @@ extern kern_return_t pmap_unnest_options(pmap_t,
     unsigned int);
 extern boolean_t pmap_adjust_unnest_parameters(pmap_t, vm_map_offset_t *, vm_map_offset_t *);
 extern void             pmap_advise_pagezero_range(pmap_t, uint64_t);
+#if defined(__arm64__) && !__ARM_16K_PG__
+extern kern_return_t    switch_pmap_enter_l2_block_nested(pmap_t, vm_map_address_t, pmap_paddr_t, vm_prot_t);
+extern kern_return_t    pmap_enter_nested_l2_block(pmap_t, vm_map_address_t, pmap_paddr_t);
+extern bool             switch_pmap_l2_dsc_is_enabled(void);
+#endif
 #endif  /* MACH_KERNEL_PRIVATE */
 
 extern boolean_t        pmap_is_noencrypt(ppnum_t);

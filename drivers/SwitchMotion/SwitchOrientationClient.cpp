@@ -36,7 +36,11 @@ class SwitchOrientationClient : public IOUserClient {
 
     static IOReturn command(IOExternalMethodArguments *args)
     {
-        if (args->scalarInputCount != 1 || !args->structureInput || !args->structureInputSize)
+        if (!args || args->scalarInputCount != 1 || !args->scalarInput || !args->structureInput ||
+            !args->structureInputSize) {
+            return kIOReturnBadArgument;
+        }
+        if (args->structureOutputSize && !args->structureOutput)
             return kIOReturnBadArgument;
         const uint8_t *in = static_cast<const uint8_t *>(args->structureInput);
         uint8_t *out = static_cast<uint8_t *>(args->structureOutput);
@@ -69,6 +73,8 @@ public:
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
                             void *) override
     {
+        if (isInactive())
+            return kIOReturnOffline;
         switch (selector) {
         case kSelectorReset:
         case kSelectorOpen:
@@ -83,7 +89,8 @@ public:
 
     IOReturn clientClose() override
     {
-        terminate();
+        if (!isInactive())
+            terminate();
         return kIOReturnSuccess;
     }
 };
@@ -93,6 +100,10 @@ OSDefineMetaClassAndStructors(SwitchOrientationClient, IOUserClient)
     extern "C" IOReturn switch_motion_orientation_client(IOService *device, task_t task, void *security, uint32_t type,
                                                          IOUserClient **handler)
 {
+    if (!device || !handler)
+        return kIOReturnBadArgument;
+    if (device->isInactive())
+        return kIOReturnOffline;
     SwitchOrientationClient *client = OSTypeAlloc(SwitchOrientationClient);
     if (!client || !client->initWithTask(task, security, type) || !client->attach(device)) {
         OSSafeReleaseNULL(client);

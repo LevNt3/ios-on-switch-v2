@@ -47,9 +47,11 @@ int switch_watchdog_publish(void)
         OSSafeReleaseNULL(watchdog);
         return -1;
     }
-    // Never released: once the original start ran, the IOWatchdog is the kext's global and watchdogd's provider.
+    // Never released once started: the original start records the IOWatchdog as the kext's global.
     if (!watchdog->start(provider)) {
         IOLog("SwitchWatchdog: start failed\n");
+        watchdog->detach(provider);
+        OSSafeReleaseNULL(watchdog);
         return -1;
     }
     // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): the started watchdog is kept for good (above)

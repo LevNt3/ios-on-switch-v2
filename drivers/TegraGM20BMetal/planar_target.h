@@ -10,7 +10,7 @@
 
 namespace gm20b {
 
-constexpr uint32_t kPlanarStandInFormat = 115;  // RGBA16Float
+constexpr uint32_t kPlanarStandInFormat = 70;  // RGBA8Unorm
 // A slot's target is a loaded YCbCr texture (kYcbcrLoadTag + slot) or an RGB8_444_2P one, never both in one pass
 constexpr uint32_t kPlanarScratchTag = kYcbcrLoadTag;
 

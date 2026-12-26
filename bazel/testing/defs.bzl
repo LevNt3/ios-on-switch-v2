@@ -61,11 +61,11 @@ GTEST_SYSTEM_INCLUDES = [
     _GTEST_ROOT + "/googlemock/include",
 ]
 
-def _flags(c_std, cxx_std, sanitize, copts, features):
+def _flags(c_std, cxx_std, sanitize, copts, features, gtest = False):
     return struct(
         conlyopts = ["-std=" + c_std],
-        cxxopts = ["-std=" + cxx_std] + GTEST_SYSTEM_INCLUDES,
-        copts = WARNINGS + (SANITIZERS if sanitize else []) + ["-g"] + copts,
+        cxxopts = ["-std=" + cxx_std] + (GTEST_SYSTEM_INCLUDES if gtest else []),
+        copts = WARNINGS + (SANITIZERS if sanitize else []) + ["-gline-tables-only"] + copts,
         linkopts = SANITIZERS if sanitize else [],
         # Toolchain features as well as the flags: a toolchain that knows "asan"/"ubsan" then leaves out what conflicts
         # with them (apple_support's -D_FORTIFY_SOURCE=1); one that does not ignores the names. external_include_paths
@@ -92,6 +92,7 @@ def host_library(
         c_std = "c11",
         cxx_std = "c++20",
         sanitize = True,
+        alwayslink = True,
         features = [],
         **kwargs):
     """Code under test (a driver's own .cpp/.c, a model), built for the host with the tests' flags.
@@ -107,10 +108,12 @@ def host_library(
         c_std: the C standard for .c units.
         cxx_std: the C++ standard for .cpp units.
         sanitize: build with ASan + UBSan (the test must link them too).
+        alwayslink: link units whole (default True for driver static constructors; False for pure helpers).
         features: extra toolchain features.
         **kwargs: passed to cc_library.
     """
-    flags = _flags(c_std, cxx_std, sanitize, copts + _force_includes(force_includes), features)
+    uses_gtest = any(["googletest" in str(d) for d in deps])
+    flags = _flags(c_std, cxx_std, sanitize, copts + _force_includes(force_includes), features, gtest = uses_gtest)
     cc_library(
         name = name,
         srcs = srcs + force_includes,
@@ -122,48 +125,28 @@ def host_library(
         local_defines = defines,
         features = flags.features,
         testonly = True,
-        # Units of driver code are linked whole: a model's or a driver's static constructors must not be dropped.
-        alwayslink = True,
+        alwayslink = alwayslink,
         **kwargs
     )
 
-def host_test(
+def _host_test_one(
         name,
         srcs,
-        deps = [],
-        data = [],
-        copts = [],
-        defines = [],
-        linkopts = [],
-        c_std = "c11",
-        cxx_std = "c++20",
-        sanitize = True,
-        size = "small",
-        gtest_main = True,
-        debug_only = False,
-        features = [],
-        **kwargs):
-    """A GoogleTest cc_test for the host.
-
-    Args:
-        name: the test's name (ends in _test).
-        srcs: the test's own sources: its TESTs, models and stand-ins.
-        deps: host_library/host_shims targets with the code under test.
-        data: files the test reads at run time (source_text.h's SourceText reads them by package-relative path).
-        copts: extra compiler flags for the test's own sources.
-        defines: preprocessor definitions for the test's own sources.
-        linkopts: extra link flags (an SDK library, say: -lz).
-        c_std: the C standard for .c sources.
-        cxx_std: the C++ standard for .cpp sources.
-        sanitize: build and link with ASan + UBSan.
-        size: the test size (small: under a minute).
-        gtest_main: link GoogleTest's main (False: the test defines main itself).
-        debug_only: the test needs assertions of the code under test to fire (assert(), compiled out by NDEBUG under
-            --config=release): skipped under //bazel:release. Checks of the test itself never need it (REQUIRE).
-        features: extra toolchain features.
-        **kwargs: passed to cc_test.
-    """
-    flags = _flags(c_std, cxx_std, sanitize, copts, features)
+        deps,
+        data,
+        copts,
+        defines,
+        linkopts,
+        c_std,
+        cxx_std,
+        sanitize,
+        size,
+        gtest_main,
+        debug_only,
+        features,
+        kwargs):
+    flags = _flags(c_std, cxx_std, sanitize, copts, features, gtest = True)
+    kw = dict(kwargs)
     if sanitize:
         # GoogleTest (and libc++'s inline code it instantiates) is not built with ASan, while the test's own units are:
         # libc++'s container annotations then disagree between the two copies of a std::vector function the linker
@@ -175,9 +158,9 @@ def host_test(
         options = "detect_container_overflow=0"
         if native.package_name().startswith(("drivers/", "kits/")):
             options += ":detect_stack_use_after_return=1"
-        kwargs["env"] = dict({"ASAN_OPTIONS": options}, **kwargs.get("env", {}))
+        kw["env"] = dict({"ASAN_OPTIONS": options}, **kw.get("env", {}))
     if debug_only:
-        kwargs["target_compatible_with"] = kwargs.get("target_compatible_with", []) + select({
+        kw["target_compatible_with"] = kw.get("target_compatible_with", []) + select({
             Label("//bazel:release"): ["@platforms//:incompatible"],
             "//conditions:default": [],
         })
@@ -198,8 +181,67 @@ def host_test(
         local_defines = defines + ['SWITCH_TEST_PACKAGE=\\"%s\\"' % native.package_name()],
         features = flags.features,
         size = size,
-        **kwargs
+        **kw
     )
+
+def host_test(
+        name,
+        srcs,
+        deps = [],
+        data = [],
+        copts = [],
+        defines = [],
+        linkopts = [],
+        c_std = "c11",
+        cxx_std = "c++20",
+        sanitize = True,
+        tsan = False,
+        size = "small",
+        gtest_main = True,
+        debug_only = False,
+        features = [],
+        **kwargs):
+    """A GoogleTest cc_test for the host.
+
+    Args:
+        name: the test's name (ends in _test).
+        srcs: the test's own sources: its TESTs, models and stand-ins.
+        deps: host_library/host_shims targets with the code under test.
+        data: files the test reads at run time (source_text.h's SourceText reads them by package-relative path).
+        copts: extra compiler flags for the test's own sources.
+        defines: preprocessor definitions for the test's own sources.
+        linkopts: extra link flags (an SDK library, say: -lz).
+        c_std: the C standard for .c sources.
+        cxx_std: the C++ standard for .cpp sources.
+        sanitize: build and link with ASan + UBSan.
+        tsan: also emit a <name>_tsan_test twin built with -fsanitize=thread.
+        size: the test size (small: under a minute).
+        gtest_main: link GoogleTest's main (False: the test defines main itself).
+        debug_only: the test needs assertions of the code under test to fire (assert(), compiled out by NDEBUG under
+            --config=release): skipped under //bazel:release. Checks of the test itself never need it (REQUIRE).
+        features: extra toolchain features.
+        **kwargs: passed to cc_test.
+    """
+    _host_test_one(name, srcs, deps, data, copts, defines, linkopts, c_std, cxx_std, sanitize, size, gtest_main, debug_only, features, kwargs)
+    if tsan:
+        tsan_name = name[:-5] + "_tsan_test" if name.endswith("_test") else name + "_tsan"
+        _host_test_one(
+            tsan_name,
+            srcs,
+            deps,
+            data,
+            copts + ["-fsanitize=thread"],
+            defines,
+            linkopts + ["-fsanitize=thread"],
+            c_std,
+            cxx_std,
+            False,
+            size,
+            gtest_main,
+            debug_only,
+            features,
+            kwargs,
+        )
 
 def _shims_impl(ctx):
     stubs = ctx.file.stubs.short_path

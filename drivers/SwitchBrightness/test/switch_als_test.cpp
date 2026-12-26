@@ -28,6 +28,7 @@ uint16_t gData0 = 372;
 uint16_t gData1 = 132;
 bool gDisplayOn = true;
 IOReturn gDispatchStatus = kIOReturnSuccess;
+
 struct FakeHidDevice : IOService {
     SwitchHIDKind kind = kSwitchHIDTouch;
     IOWorkLoop *sharedLoop = nullptr;
@@ -46,7 +47,69 @@ void *gCopyCtx = nullptr;
 FakeHidDevice *gHidDevice = nullptr;
 unsigned gI2cInitCalls = 0;
 unsigned gI2cReadCalls = 0;
+unsigned gSyncI2cCalls = 0;
+int gForceI2cStatus = TEGRA_I2C_OK;
+bool gDeferAsyncI2c = false;
 int gEventDataSentinel = 1;
+
+struct DeferredI2c {
+    unsigned bus;
+    struct tegra_i2c_request *req;
+};
+
+std::vector<DeferredI2c> gDeferredI2c;
+
+int executeStubI2c(unsigned bus, struct tegra_i2c_request *req)
+{
+    if (gForceI2cStatus != TEGRA_I2C_OK && bus == 2)
+        return gForceI2cStatus;
+    const auto *tx = static_cast<const uint8_t *>(req->tx);
+    if (req->rx != nullptr && req->rxlen > 0) {
+        if (req->txlen == 0)
+            return TEGRA_I2C_ENACK;  // bus scan probe
+        ++gI2cReadCalls;
+        auto *out = static_cast<uint8_t *>(req->rx);
+        const uint8_t reg = tx ? tx[0] : 0;
+        if (bus == 2 && reg == (0x80 | 0x12) && req->rxlen == 1) {
+            out[0] = 0x71;  // BH1730 PART_ID (upper nibble 7)
+            return TEGRA_I2C_OK;
+        }
+        if (bus == 2 && reg == (0x80 | 0x14) && req->rxlen == 4) {
+            out[0] = static_cast<uint8_t>(gData0 & 0xff);
+            out[1] = static_cast<uint8_t>(gData0 >> 8);
+            out[2] = static_cast<uint8_t>(gData1 & 0xff);
+            out[3] = static_cast<uint8_t>(gData1 >> 8);
+            return TEGRA_I2C_OK;
+        }
+        std::memset(out, 0, req->rxlen);
+        return TEGRA_I2C_OK;
+    }
+    if (tx != nullptr && req->txlen >= 1) {
+        const uint8_t reg = tx[0];
+        const bool hasVal = req->txlen > 1;
+        const uint8_t val = hasVal ? tx[1] : 0;
+        gWrites.push_back({reg, hasVal, val});
+    }
+    return TEGRA_I2C_OK;
+}
+
+void completeNextDeferredI2c()
+{
+    ASSERT_FALSE(gDeferredI2c.empty());
+    const DeferredI2c item = gDeferredI2c.front();
+    gDeferredI2c.erase(gDeferredI2c.begin());
+    const int status = executeStubI2c(item.bus, item.req);
+    item.req->complete(item.req->ctx, status);
+}
+
+void runNextDeferredThreadCall()
+{
+    ASSERT_FALSE(gPendingThreadCalls.empty());
+    ThreadCallStub *call = gPendingThreadCalls.front();
+    gPendingThreadCalls.erase(gPendingThreadCalls.begin());
+    call->queued = false;
+    call->func(call->param0, nullptr);
+}
 
 void fakeSetTimeStamp(OSObject *obj, uint64_t ts)
 {
@@ -134,35 +197,69 @@ int tegra_i2c_init(unsigned)
     return TEGRA_I2C_OK;
 }
 
-int tegra_i2c_read(unsigned, uint8_t, uint8_t reg, void *buf, size_t len)
+int tegra_i2c_submit_async(unsigned bus, struct tegra_i2c_request *req)
 {
-    ++gI2cReadCalls;
-    auto *out = static_cast<uint8_t *>(buf);
-    if (reg == (0x80 | 0x12) && len == 1) {
-        out[0] = 0x71;  // BH1730 PART_ID (upper nibble 7)
+    if (!req || !req->complete)
+        return TEGRA_I2C_EINVAL;
+    if (gDeferAsyncI2c) {
+        gDeferredI2c.push_back({bus, req});
         return TEGRA_I2C_OK;
     }
-    if (reg == (0x80 | 0x14) && len == 4) {
-        out[0] = static_cast<uint8_t>(gData0 & 0xff);
-        out[1] = static_cast<uint8_t>(gData0 >> 8);
-        out[2] = static_cast<uint8_t>(gData1 & 0xff);
-        out[3] = static_cast<uint8_t>(gData1 >> 8);
-        return TEGRA_I2C_OK;
-    }
-    std::memset(out, 0, len);
+    const int status = executeStubI2c(bus, req);
+    req->complete(req->ctx, status);
     return TEGRA_I2C_OK;
 }
 
-int tegra_i2c_write(unsigned, uint8_t, uint8_t reg, const void *buf, size_t len)
+int tegra_i2c_read_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg, void *buf, size_t len,
+                         tegra_i2c_callback complete, void *ctx)
 {
-    const uint8_t val = (buf && len) ? *static_cast<const uint8_t *>(buf) : 0;
-    gWrites.push_back({reg, len != 0, val});
-    return TEGRA_I2C_OK;
+    if (!req || !buf || !len || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->addr = addr;
+    req->reg_buf[0] = reg;
+    req->tx = req->reg_buf;
+    req->txlen = 1;
+    req->rx = buf;
+    req->rxlen = len;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+int tegra_i2c_write_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg, const void *buf,
+                          size_t len, tegra_i2c_callback complete, void *ctx)
+{
+    if (!req || len > TEGRA_I2C_MAX_REG_WRITE || (len && !buf) || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->addr = addr;
+    req->reg_buf[0] = reg;
+    if (len)
+        std::memcpy(req->reg_buf + 1, buf, len);
+    req->tx = req->reg_buf;
+    req->txlen = len + 1;
+    req->rx = nullptr;
+    req->rxlen = 0;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+int tegra_i2c_read(unsigned, uint8_t, uint8_t, void *, size_t)
+{
+    ++gSyncI2cCalls;
+    return TEGRA_I2C_EIO;
+}
+
+int tegra_i2c_write(unsigned, uint8_t, uint8_t, const void *, size_t)
+{
+    ++gSyncI2cCalls;
+    return TEGRA_I2C_EIO;
 }
 
 int tegra_i2c_transfer(unsigned, uint8_t, const void *, size_t, void *, size_t)
 {
-    return TEGRA_I2C_ENACK;
+    ++gSyncI2cCalls;
+    return TEGRA_I2C_EIO;
 }
 
 void tegra_i2c_describe(unsigned, char *buf, size_t size)
@@ -238,9 +335,17 @@ IOReturn switch_hid_dispatch_event(IOService *, OSObject *event)
 namespace {
 void resetALS()
 {
-    if (gALS) {
-        gALS->detach(IOService::getResourceService());
-        gALS = nullptr;
+    gDeferAsyncI2c = false;
+    gDeferThreadCalls = false;
+    gOnLockSleepDeadline = nullptr;
+    gThreadCallCancelWaitCalls = 0;
+    gForceI2cStatus = TEGRA_I2C_OK;
+    gDeferredI2c.clear();
+    gPendingThreadCalls.clear();
+    if (SwitchALS *als = retainALS()) {
+        als->stop(IOService::getResourceService());
+        als->detach(IOService::getResourceService());
+        als->release();
     }
     if (gHidDevice) {
         gHidDevice->release();
@@ -253,6 +358,7 @@ void resetALS()
     gCopyCtx = nullptr;
     gWrites.clear();
     gDispatched.clear();
+    gLogs.clear();
     OSMetaClass::allocs = 0;
     IOTimerEventSource::all.clear();
     IOWorkLoop::last = nullptr;
@@ -260,6 +366,7 @@ void resetALS()
     IOWorkLoop::runActionCalls = 0;
     gI2cInitCalls = 0;
     gI2cReadCalls = 0;
+    gSyncI2cCalls = 0;
     gNowNS = 1000000000ULL;
     gDisplayOn = true;
     gDispatchStatus = kIOReturnSuccess;
@@ -487,14 +594,319 @@ TEST(SwitchALS, SharesWorkLoopWithHidDevice)
     EXPECT_EQ(gHidDevice->sharedLoop, IOWorkLoop::last);
 
     switch_als_supply(true);
-    const unsigned runActionsBefore = IOWorkLoop::runActionCalls;
+    switch_als_set_active(false);
+    switch_als_set_active(true);
+    switch_als_resume();
+    EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
     setReportInterval(250000);
-    EXPECT_EQ(IOWorkLoop::runActionCalls, runActionsBefore);
+    EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
     setReportInterval(0);
-    EXPECT_EQ(IOWorkLoop::runActionCalls, runActionsBefore);
+    EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
     EXPECT_EQ(gCopyHandler(gCopyCtx), nullptr);
-    EXPECT_EQ(IOWorkLoop::runActionCalls, runActionsBefore);
+    EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
+    switch_als_suspend();
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    const unsigned afterSuspend = IOWorkLoop::runActionCalls;
+    switch_als_supply(false);
+    EXPECT_GT(IOWorkLoop::runActionCalls, afterSuspend);
+    EXPECT_EQ(gSyncI2cCalls, 0u);
 
-    // SwitchALS::free() drops its loop reference while the HID device keeps its retained reference.
+    // SwitchALS::stop()/free() drops its loop reference while the HID device keeps its retained reference.
+    resetALS();
+}
+
+TEST(SwitchALS, LowLuxDeadbandAndAdaptiveSteadyPollingBackoff)
+{
+    resetALS();
+    initEventVtable();
+    gData0 = 0;
+    gData1 = 0;  // 0 lux dark room
+
+    ASSERT_EQ(switch_als_start(), 0);
+    ASSERT_GE(IOTimerEventSource::all.size(), 2u);
+    IOTimerEventSource *clock = IOTimerEventSource::all[0];
+
+    switch_als_supply(true);
+    setReportInterval(250000);
+    clock->fire();  // first sample (0 lux) always dispatched; gain steps 64x -> 128x (skip = 1)
+    ASSERT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(gDispatched[0].level, 0u);
+    EXPECT_EQ(clock->lastIntervalUS, 250000u);
+
+    clock->fire();  // skipped conversion while 128x settles
+    EXPECT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, 250000u);
+
+    // Dark-room 0 <-> 1..2 lux noise stays inside the 3 lux deadband (no CoreBrightness ramp storms)
+    // and steadily backs off polling toward 1 s.
+    for (unsigned i = 0; i < 4; ++i) {
+        gData0 = (i & 1u) ? 10 : 0;  // 0..1 lux at 128x
+        gData1 = 0;
+        clock->fire();
+    }
+    EXPECT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, 500000u);
+
+    for (unsigned i = 0; i < 4; ++i)
+        clock->fire();
+    EXPECT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, switch_als::kSteadyMaxIntervalUS);
+
+    // Real ambient light jump (> 3 lux) dispatches immediately and resets cadence back to base ReportInterval.
+    gData0 = 600;
+    gData1 = 210;
+    clock->fire();
+    ASSERT_EQ(gDispatched.size(), 2u);
+    EXPECT_GT(gDispatched[1].level, 3u);
+    EXPECT_EQ(clock->lastIntervalUS, 250000u);
+}
+
+TEST(SwitchALS, OneShotBeforeReportIntervalLogsEffectiveSamplePeriod)
+{
+    resetALS();
+    initEventVtable();
+    gData0 = 372;
+    gData1 = 132;
+
+    ASSERT_EQ(switch_als_start(), 0);
+    ASSERT_NE(gCopyHandler, nullptr);
+    ASSERT_GE(IOTimerEventSource::all.size(), 2u);
+    IOTimerEventSource *clock = IOTimerEventSource::all[0];
+
+    switch_als_supply(true);
+    EXPECT_EQ(gCopyHandler(gCopyCtx), nullptr);
+    ASSERT_FALSE(gLogs.empty());
+    bool sawStarted = false;
+    const std::string expected = "a sample every " + std::to_string(switch_als::kSampleUS) + " us";
+    for (const std::string &line : gLogs) {
+        EXPECT_EQ(line.find("a sample every 0 us"), std::string::npos) << line;
+        if (line.find("SwitchALS: started") != std::string::npos) {
+            sawStarted = true;
+            EXPECT_NE(line.find(expected), std::string::npos) << line;
+        }
+    }
+    EXPECT_TRUE(sawStarted);
+
+    gNowNS += 150000000ULL;
+    clock->fire();
+    EXPECT_FALSE(clock->armed);
+    setReportInterval(102000);
+    EXPECT_TRUE(clock->armed);
+    gNowNS += 150000000ULL;
+    clock->fire();
+    ASSERT_EQ(gDispatched.size(), 1u);
+    EXPECT_EQ(clock->lastIntervalUS, switch_als::kSampleUS);
+
+    resetALS();
+    ASSERT_EQ(switch_als_start(), 0);
+    switch_als_supply(true);
+    setReportInterval(250000);
+    sawStarted = false;
+    for (const std::string &line : gLogs) {
+        if (line.find("SwitchALS: started") != std::string::npos) {
+            sawStarted = true;
+            EXPECT_NE(line.find("a sample every 250000 us"), std::string::npos) << line;
+        }
+    }
+    EXPECT_TRUE(sawStarted);
+    EXPECT_EQ(gSyncI2cCalls, 0u);
+}
+
+TEST(SwitchALS, DeferredAsyncI2CChainAndOffWorkLoopDiagnostics)
+{
+    resetALS();
+    initEventVtable();
+    gData0 = 372;
+    gData1 = 132;
+    gDeferAsyncI2c = true;
+    gDeferThreadCalls = true;
+
+    ASSERT_EQ(switch_als_start(), 0);
+    ASSERT_GE(IOTimerEventSource::all.size(), 2u);
+    IOTimerEventSource *clock = IOTimerEventSource::all[0];
+
+    // Supply + ReportInterval queues bus init off the work loop without blocking callers or running I2C inline.
+    switch_als_supply(true);
+    setReportInterval(250000);
+    EXPECT_EQ(IOWorkLoop::runActionCalls, 0u);
+    EXPECT_EQ(gSyncI2cCalls, 0u);
+    EXPECT_EQ(gI2cInitCalls, 0u);
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);
+    EXPECT_TRUE(gDeferredI2c.empty());
+
+    // Complete off-loop bus init -> ReadId -> SoftReset -> WriteGain -> WriteTiming -> WriteControlOn.
+    runNextDeferredThreadCall();
+    EXPECT_EQ(gI2cInitCalls, 1u);
+    for (unsigned step = 0; step < 5; ++step) {
+        ASSERT_EQ(gDeferredI2c.size(), 1u) << "step " << step;
+        completeNextDeferredI2c();
+    }
+    EXPECT_TRUE(gDeferredI2c.empty());
+    EXPECT_EQ(gWrites.back().cmd, static_cast<uint8_t>(0x80 | 0x00));
+    EXPECT_EQ(gWrites.back().val, static_cast<uint8_t>(0x03));
+
+    // Start an async ReadData, then request ReportInterval == 0 mid-transfer: WritePowerDown waits for ReadData.
+    gWrites.clear();
+    clock->fire();
+    ASSERT_EQ(gDeferredI2c.size(), 1u);
+    setReportInterval(0);
+    EXPECT_EQ(gDeferredI2c.size(), 1u);  // did not overwrite in-flight request
+    completeNextDeferredI2c();
+    ASSERT_EQ(gDeferredI2c.size(), 1u);  // now queued WritePowerDown
+    completeNextDeferredI2c();
+    ASSERT_EQ(gWrites.size(), 1u);
+    EXPECT_EQ(gWrites[0].cmd, static_cast<uint8_t>(0x80 | 0x00));
+    EXPECT_EQ(gWrites[0].val, 0u);
+
+    // 20 consecutive I2C errors give up and schedule off-workloop diagnostics (I2C5 + bus scan) on diagCall.
+    setReportInterval(250000);
+    for (unsigned step = 0; step < 3; ++step)
+        completeNextDeferredI2c();
+    gForceI2cStatus = TEGRA_I2C_ENACK;
+    for (unsigned e = 0; e < 20; ++e) {
+        clock->fire();
+        ASSERT_EQ(gDeferredI2c.size(), 1u);
+        completeNextDeferredI2c();
+    }
+    EXPECT_FALSE(clock->armed);
+    ASSERT_EQ(gDeferredI2c.size(), 1u);  // giveUp() queued async WritePowerDown
+    completeNextDeferredI2c();
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);  // diagCall queued off-workloop
+
+    // Run diagCall with immediate async I2C so diagSubmitI2c completes its wait lock cleanly on this single thread.
+    gDeferAsyncI2c = false;
+    runNextDeferredThreadCall();
+    EXPECT_EQ(gSyncI2cCalls, 0u);
+    resetALS();
+}
+
+TEST(SwitchALS, StopClearsSingletonClearsHidHandlersAndToleratesLateCallbacks)
+{
+    resetALS();
+    initEventVtable();
+    gDeferAsyncI2c = true;
+    gDeferThreadCalls = true;
+
+    ASSERT_EQ(switch_als_start(), 0);
+    EXPECT_TRUE(switch_als_published());
+    ASSERT_NE(gFeatureHandler, nullptr);
+    ASSERT_NE(gCopyHandler, nullptr);
+    SwitchHIDFeatureHandler savedFeature = gFeatureHandler;
+    void *savedFeatureCtx = gFeatureCtx;
+    SwitchHIDCopyEventHandler savedCopy = gCopyHandler;
+    void *savedCopyCtx = gCopyCtx;
+
+    switch_als_supply(true);
+    setReportInterval(250000);
+    runNextDeferredThreadCall();
+    ASSERT_EQ(gDeferredI2c.size(), 1u);  // ReadId in flight, holding a retain on SwitchALS
+
+    // Retain locally so we can verify late callbacks after stop() before final release.
+    SwitchALS *als = retainALS();
+    ASSERT_NE(als, nullptr);
+    als->stop(IOService::getResourceService());
+    EXPECT_FALSE(switch_als_published());
+    EXPECT_EQ(gALS, nullptr);
+    EXPECT_EQ(gFeatureHandler, nullptr);
+    EXPECT_EQ(gCopyHandler, nullptr);
+
+    // Late HID callbacks and late I2C completion after stop() must be harmless no-ops.
+    const uint8_t report[5] = {1, 0x10, 0x27, 0, 0};
+    savedFeature(savedFeatureCtx, report, sizeof(report));
+    EXPECT_EQ(savedCopy(savedCopyCtx), nullptr);
+    completeNextDeferredI2c();
+    EXPECT_TRUE(gDeferredI2c.empty());
+
+    als->detach(IOService::getResourceService());
+    als->release();
+    if (gHidDevice) {
+        gHidDevice->release();
+        gHidDevice = nullptr;
+    }
+    EXPECT_EQ(gSyncI2cCalls, 0u);
+}
+
+TEST(SwitchALS, SuspendAndSupplyOffDrainInFlightI2cAndCancelWorkers)
+{
+    resetALS();
+    initEventVtable();
+    gData0 = 372;
+    gData1 = 132;
+    gDeferAsyncI2c = true;
+    gDeferThreadCalls = true;
+
+    ASSERT_EQ(switch_als_start(), 0);
+    ASSERT_GE(IOTimerEventSource::all.size(), 2u);
+    IOTimerEventSource *clock = IOTimerEventSource::all[0];
+
+    switch_als_supply(true);
+    setReportInterval(250000);
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);
+    gThreadCallCancelWaitCalls = 0;
+    IOWorkLoop::runActionCalls = 0;
+    switch_als_suspend();
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    EXPECT_GE(gThreadCallCancelWaitCalls, 2u);
+    EXPECT_TRUE(gPendingThreadCalls.empty());
+    EXPECT_FALSE(clock->armed);
+
+    switch_als_resume();
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);
+    runNextDeferredThreadCall();
+    for (unsigned step = 0; step < 5; ++step) {
+        ASSERT_EQ(gDeferredI2c.size(), 1u);
+        completeNextDeferredI2c();
+    }
+    EXPECT_TRUE(gDeferredI2c.empty());
+
+    gWrites.clear();
+    clock->fire();
+    ASSERT_EQ(gDeferredI2c.size(), 1u);
+    gOnLockSleepDeadline = [](IOLock *, void *, uint64_t) -> int {
+        if (gDeferredI2c.empty())
+            return THREAD_TIMED_OUT;
+        completeNextDeferredI2c();
+        return THREAD_AWAKENED;
+    };
+    IOWorkLoop::runActionCalls = 0;
+    switch_als_suspend();
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    EXPECT_TRUE(gDeferredI2c.empty());
+    EXPECT_FALSE(clock->armed);
+    ASSERT_EQ(gWrites.size(), 1u);
+    EXPECT_EQ(gWrites[0].cmd, static_cast<uint8_t>(0x80 | 0x00));
+    EXPECT_EQ(gWrites[0].val, 0u);
+
+    switch_als_resume();
+    for (unsigned step = 0; step < 3; ++step)
+        completeNextDeferredI2c();
+    gWrites.clear();
+    clock->fire();
+    ASSERT_EQ(gDeferredI2c.size(), 1u);
+    IOWorkLoop::runActionCalls = 0;
+    gThreadCallCancelWaitCalls = 0;
+    switch_als_supply(false);
+    EXPECT_GT(IOWorkLoop::runActionCalls, 0u);
+    EXPECT_GE(gThreadCallCancelWaitCalls, 2u);
+    EXPECT_TRUE(gDeferredI2c.empty());
+    EXPECT_FALSE(clock->armed);
+    ASSERT_EQ(gWrites.size(), 1u);
+    EXPECT_EQ(gWrites[0].cmd, static_cast<uint8_t>(0x80 | 0x00));
+    EXPECT_EQ(gWrites[0].val, 0u);
+
+    switch_als_supply(true);
+    for (unsigned step = 0; step < 3; ++step)
+        completeNextDeferredI2c();
+    gForceI2cStatus = TEGRA_I2C_ENACK;
+    for (unsigned e = 0; e < 20; ++e) {
+        clock->fire();
+        ASSERT_EQ(gDeferredI2c.size(), 1u);
+        completeNextDeferredI2c();
+    }
+    ASSERT_EQ(gDeferredI2c.size(), 1u);
+    ASSERT_EQ(gPendingThreadCalls.size(), 1u);
+    switch_als_supply(false);
+    EXPECT_TRUE(gPendingThreadCalls.empty());
+    EXPECT_TRUE(gDeferredI2c.empty());
     resetALS();
 }

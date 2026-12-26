@@ -63,9 +63,7 @@ struct EventReleaseTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard EventJobs.read(gpu.device)["jobs"] != nil else {
             return .skip(GM20BFacade.missing("switchMetalEvents.jobs", on: gpu.device))
         }
@@ -100,7 +98,13 @@ struct EventReleaseTest: HWTest {
         let unflushedBefore = EventJobs.read(gpu.device)["unflushed_signals"] ?? 0
         for round in 0 ..< Self.rounds {
             let value = UInt64(Self.rounds + round + 1)
-            rounds.append(try await signalled(privateWork, event, value, iterations, waiter: round == 0 ? nil : other))
+            rounds.append(try await signalled(
+                privateWork,
+                event,
+                value,
+                iterations,
+                waiter: round == 0 ? nil : other
+            ))
         }
         let unflushed = (EventJobs.read(gpu.device)["unflushed_signals"] ?? 0) - unflushedBefore
         let solo = rounds[0]

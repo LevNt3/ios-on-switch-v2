@@ -16,8 +16,15 @@
 
 extern int vsnprintf(char *, size_t, const char *, va_list);
 
+enum {
+    kDisplayConsole = 0,
+    kDisplayReleasing = 1,
+    kDisplayGraphics = 2,
+    kDisplayPanicked = 3,
+};
+
 struct switch_diag_state switch_diag_record;
-static unsigned graphics_owns_display;
+static uint32_t display_state = kDisplayConsole;
 static unsigned native_text_console, native_profile;
 
 /* Only the assembly entry can arm this after validating the fixed contract.
@@ -103,26 +110,48 @@ int switch_native_profile_active(void)
 /* NOLINTNEXTLINE(misc-use-internal-linkage): kits/qemu's LegacyDisplayProbe calls it (weak import) */
 int boot_progress_prepare_scanout(void)
 {
-    if (switch_diag_record.panicked)
+    if (__atomic_load_n(&display_state, __ATOMIC_ACQUIRE) == kDisplayPanicked ||
+        __atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE))
         return 0;
     if (native_text_console) {
-        if (!graphics_owns_display) {
-            PE_initialize_console(NULL, kPEReleaseScreen);
-            graphics_owns_display = 1;
+        uint32_t cur = __atomic_load_n(&display_state, __ATOMIC_ACQUIRE);
+        for (;;) {
+            if (cur == kDisplayGraphics)
+                return 1;
+            if (cur == kDisplayPanicked)
+                return 0;
+            if (cur == kDisplayReleasing) {
+                __asm__ volatile("yield" ::: "memory");
+                cur = __atomic_load_n(&display_state, __ATOMIC_ACQUIRE);
+                continue;
+            }
+            if (__atomic_compare_exchange_n(&display_state, &cur, kDisplayReleasing, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_ACQUIRE)) {
+                PE_initialize_console(NULL, kPEReleaseScreen);
+                uint32_t releasing = kDisplayReleasing;
+                return __atomic_compare_exchange_n(&display_state, &releasing, kDisplayGraphics, 0, __ATOMIC_ACQ_REL,
+                                                   __ATOMIC_ACQUIRE)
+                           ? 1
+                           : 0;
+            }
         }
-        return !switch_diag_record.panicked;
     }
     switch_diag_graphics_takeover();
-    return 1;
+    return __atomic_load_n(&display_state, __ATOMIC_ACQUIRE) != kDisplayPanicked &&
+           !__atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE);
 }
 
 /* NOLINTNEXTLINE(misc-use-internal-linkage): kits/qemu's LegacyDisplayProbe calls it (weak import) */
 void boot_progress_cancel_scanout(void)
 {
     if (native_text_console) {
-        if (graphics_owns_display && !switch_diag_record.panicked) {
-            graphics_owns_display = 0;
+        uint32_t cur = kDisplayGraphics;
+        if (__atomic_compare_exchange_n(&display_state, &cur, kDisplayReleasing, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
             PE_initialize_console(NULL, kPEAcquireScreen);
+            uint32_t releasing = kDisplayReleasing;
+            (void)__atomic_compare_exchange_n(&display_state, &releasing, kDisplayConsole, 0, __ATOMIC_ACQ_REL,
+                                              __ATOMIC_ACQUIRE);
         }
         return;
     }
@@ -190,18 +219,16 @@ __attribute__((no_stack_protector)) void switch_diag_panic(const char *format, v
             __asm__ volatile("wfe" ::: "memory");
     }
     if (native_profile) {
-        const int first = !switch_diag_record.panicked;
-        switch_diag_record.panicked = 1;
-        /* Once the GUI took the screen, SwitchPanicSave.c draws the panic itself (and saves the record): taking XNU's
-         * console back has gc_enable kalloc its text buffers with interrupts off, which zalloc_ext's MACH_ASSERT turns
-         * into a nested panic that leaves console output disabled. Before the GUI, XNU's console is still on and shows
-         * the panic. In graphics mode there is no console: SwitchPanicSave.c always draws it. */
-        const int take_screen = !native_text_console || graphics_owns_display;
-        if (first && !switch_panic_begin(format, args, caller, take_screen) && native_text_console &&
-            graphics_owns_display) {
-            graphics_owns_display = 0;
-            PE_initialize_console(NULL, kPEAcquireScreen);
-        }
+        const uint32_t prev = __atomic_exchange_n(&display_state, kDisplayPanicked, __ATOMIC_ACQ_REL);
+        const int first = !__atomic_exchange_n(&switch_diag_record.panicked, 1u, __ATOMIC_ACQ_REL);
+        /* Once the GUI began releasing or owns the screen, SwitchPanicSave.c draws the panic itself (and saves the
+         * record): taking XNU's console back has gc_enable kalloc its text buffers with interrupts off, which
+         * zalloc_ext's MACH_ASSERT turns into a nested panic that leaves console output disabled. Before the GUI,
+         * XNU's console is still on and shows the panic. In graphics mode there is no console: SwitchPanicSave.c
+         * always draws it. */
+        const int take_screen = !native_text_console || prev != kDisplayConsole;
+        if (first)
+            (void)switch_panic_begin(format, args, caller, take_screen);
         return; /* Let XNU emit its normal panic and backtrace. */
     }
     switch_diag_hud_panic(format, args, caller);

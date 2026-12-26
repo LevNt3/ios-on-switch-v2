@@ -16,6 +16,9 @@ struct tegra_gm20b_ce_plane {
 };
 
 #define TEGRA_GM20B_CE_NO_SYNCPT 0xffffffffu
+#ifndef TEGRA_GM20B_CE_OFFLOAD_MIN_BYTES
+#define TEGRA_GM20B_CE_OFFLOAD_MIN_BYTES (64u << 10)
+#endif
 
 /* A host1x syncpoint threshold the copy waits for on the GPU before it starts (VIC's job that wrote the source) */
 struct tegra_gm20b_ce_wait {
@@ -56,11 +59,12 @@ struct switch_gpu_copy_ownership {
 
 /* Copies `rows` rows of `row_bytes` bytes from `src` into `dst` at dst->pitch, after the GPU's writes to either IOSurface
  * (semaphore acquires on the GPU) and `wait` (null: none); the destination then counts the copy among its GPU writers.
- * A block-linear surface (TegraGM20BLayout.h) on either side, never both, is a whole surface: offset 0, row_bytes its
- * width in bytes, rows its height; its texels are read or written as its rows. Thread context; may sleep briefly for the
- * GPU mappings, never for the GPU. Backing offsets identify each plane's first byte; the descriptor pages are checked
- * against that retained allocation. Mappings persist between copies. Returns 0, or an error with nothing queued: a
- * failed admission consumes no callback or signal reservation. */
+ * A block-linear surface (TegraGM20BLayout.h) on either or both sides is a whole surface: offset 0, row_bytes its width
+ * in bytes, rows its height; its texels are read or written as its rows (matching texel width, height and bpp when both
+ * sides are block-linear). Thread context; may sleep briefly for the GPU mappings, never for the GPU. Backing offsets
+ * identify each plane's first byte; the descriptor pages are checked against that retained allocation. Mappings persist
+ * between copies. Returns 0, or an error with nothing queued: a failed admission consumes no callback or signal
+ * reservation. */
 int tegra_gm20b_ce_copy_plane_checked(
 	const struct tegra_gm20b_ce_plane *src, const struct tegra_gm20b_ce_plane *dst,
 	uint32_t row_bytes, uint32_t rows, const struct tegra_gm20b_ce_wait *wait,
@@ -68,6 +72,16 @@ int tegra_gm20b_ce_copy_plane_checked(
 	uint64_t src_backing_offset, struct switch_gpu_backing *dst_backing,
 	uint64_t dst_backing_offset, const struct switch_gpu_copy_ownership *ownership,
 	const struct switch_gpu_event_submission *events);
+
+/* Async constant fill (SET_REMAP_CONST_A) of a pitch plane, contiguous buffer range, or whole block-linear surface. */
+int tegra_gm20b_ce_fill_plane_checked(const struct tegra_gm20b_ce_plane *dst, uint32_t row_bytes,
+				      uint32_t rows, uint32_t value, int byte_fill,
+				      const struct tegra_gm20b_ce_wait *wait,
+				      const struct tegra_gm20b_ce_done *done,
+				      struct switch_gpu_backing *dst_backing,
+				      uint64_t dst_backing_offset,
+				      const struct switch_gpu_copy_ownership *ownership,
+				      const struct switch_gpu_event_submission *events);
 
 #ifdef __cplusplus
 }

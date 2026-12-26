@@ -1,44 +1,64 @@
 // SPDX-License-Identifier: MIT
-// gpu.perf.knobs' and gpu.perf.nvn's probes at a pass's end and prologue (nvn_probes.h), debug builds only
+// Shipping GM20B zcull/discard methods and debug subtiling knob (nvn_probes.h)
 #include "nvn_probes.h"
 #include "gpu.h"
 #include "gm20b_gpu_internal.h"
 
-#if SWITCH_METAL_DIAGNOSTICS
 namespace gm20b {
 
-// gpu.perf.nvn (nvn_probes.h), at the body's end, before the prologue is written: the discards of what nothing reads
-// after the pass, while its targets are bound and before the tiled cache's flush, and the zcull state a probe changed
-// put back for the channel's next pass (the prologue writes SET_ZCULL's stencil-on form where stencilOn is set here)
+uint32_t nvnEmitColorDiscards(Push &p, const PassDesc &pass)
+{
+    uint32_t discards = 0;
+    for (uint32_t j = 0; j < pass.count && j < 8; j++)
+        if (pass.color[j].texture && pass.color[j].discard) {
+            p.m(kDiscardRenderTarget, discardColour(j));
+            discards++;
+        }
+    return discards;
+}
+
+uint32_t nvnEmitZetaEnd(Push &p, const PassDesc &pass, ZcullPass &zcull, bool allowDiscard)
+{
+    const DepthStencilAttachment &zs = pass.depthStencil;
+    zcull.stencilOn = zcull.candidate && zs.texture && zetaHasStencil(zs.texture->format) && zs.stencilEnabled;
+    uint32_t discards = 0;
+    if (allowDiscard && zs.texture && !zs.stored && !zs.resolved && !zcull.store) {
+        p.m(kDiscardRenderTarget, kDiscardDepthStencil);
+        discards++;
+    }
+    if (zcull.boundsOpen) {
+        p.m(NVB197_SET_ZCULL_BOUNDS, 0);
+        zcull.boundsOpen = false;
+    }
+    if (zcull.stencilOn)
+        p.m(NVB197_SET_ZCULL, kZcullDepth);
+    return discards;
+}
+
+uint32_t nvnEmitPassEnd(Push &p, const PassDesc &pass, ZcullPass &zcull)
+{
+    return nvnEmitColorDiscards(p, pass) + nvnEmitZetaEnd(p, pass, zcull, true);
+}
+
+bool nvnEmitZcullFormats(Push &p, const DepthStencilAttachment &zs, bool stencilOn, uint32_t &regionFormat,
+                         uint32_t &zFormat)
+{
+    regionFormat = kZcullRegionZ4x2;
+    if (zs.texture && zs.clearDepth && (zs.depth == 0.0f || zs.depth == 1.0f) && zs.texture->format != 250)
+        zFormat = kZcullFormatFp;
+    if (stencilOn)
+        p.m(NVB197_SET_ZCULL, kZcullDepthAndStencil);
+    return regionFormat != 0 || zFormat != ~0u;
+}
+
+#if SWITCH_METAL_DIAGNOSTICS
 void RenderEncoder::nvnPassEnd()
 {
-    const uint32_t nvn = dev_->probeNvn.load(std::memory_order_relaxed);
-    zcull_.stencilOn = zcull_.candidate && (nvn & kNvnStencilZcull);
-    if (!nvn && !zcull_.boundsOpen)
-        return;
-    Push &p = p_;
-    if (p.room() < 2 * 11)
+    if (p_.room() < 2 * 11)
         reserve();
-    Device::Stats &stats = dev_->stats;
-    stats.nvnStencilPasses += zcull_.stencilOn;
-    if (nvn & kNvnDiscard) {
-        for (uint32_t j = 0; j < pass_.count && j < 8; j++)
-            if (pass_.color[j].texture && pass_.color[j].discard) {
-                p.m(kDiscardRenderTarget, discardColour(j));
-                stats.nvnDiscards++;
-            }
-        const DepthStencilAttachment &zs = pass_.depthStencil;
-        if (zs.texture && !zs.stored && !zcull_.store) {
-            p.m(kDiscardRenderTarget, kDiscardDepthStencil);
-            stats.nvnDiscards++;
-        }
-    }
-    if (zcull_.boundsOpen) {
-        p.m(NVB197_SET_ZCULL_BOUNDS, 0);
-        zcull_.boundsOpen = false;
-    }
-    if (zcull_.stencilOn)
-        p.m(NVB197_SET_ZCULL, kZcullDepth);
+    const uint32_t discards = nvnEmitPassEnd(p_, pass_, zcull_);
+    dev_->stats.nvnStencilPasses += zcull_.stencilOn;
+    dev_->stats.nvnDiscards += discards;
 }
 
 // The channel keeps the knob after the probe is cleared: HW Test writes the golden value back through it last
@@ -50,21 +70,11 @@ void RenderEncoder::nvnKnob(Push &p)
     }
 }
 
-// The zcull region's format and Z format the probe asks of a pass with depth target `zs`, and SET_ZCULL's stencil-on form
-// where nvnPassEnd set stencilOn
 void RenderEncoder::nvnZcullFormats(Push &p, const DepthStencilAttachment &zs, uint32_t &regionFormat,
                                     uint32_t &zFormat)
 {
-    const uint32_t nvn = dev_->probeNvn.load(std::memory_order_relaxed);
-    if (nvn & kNvnZcull4x2)
-        regionFormat = kZcullRegionZ4x2;
-    if ((nvn & kNvnZcullFp) && zs.clearDepth && (zs.depth == 0.0f || zs.depth == 1.0f) &&
-        zs.texture->format != 250)  // Depth16Unorm is FP already
-        zFormat = kZcullFormatFp;
-    dev_->stats.nvnFormatPasses += regionFormat != 0 || zFormat != ~0u;
-    if (zcull_.stencilOn)
-        p.m(NVB197_SET_ZCULL, kZcullDepthAndStencil);
+    dev_->stats.nvnFormatPasses += nvnEmitZcullFormats(p, zs, zcull_.stencilOn, regionFormat, zFormat);
 }
+#endif
 
 }  // namespace gm20b
-#endif

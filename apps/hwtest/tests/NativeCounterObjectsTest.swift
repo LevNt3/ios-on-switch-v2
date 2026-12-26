@@ -54,7 +54,7 @@ struct NativeCounterObjectsTest: NativeObjectTest {
         let refused = [0, 4, 12, 0x8008].map { length -> String in
             let (made, error) = Self.make(device, UInt(length), "refused")
             if made != nil { return "made" }
-            return error.map { "\($0.domain == MTLCounterErrorDomain ? "counter" : $0.domain)/\($0.code)" } ?? "nil"
+            return error.map(NativeCountersTest.formatError) ?? "nil"
         }
         metrics.set("errors", refused.joined(separator: ","))
         if refused != ["counter/1", "counter/1", "counter/1", "counter/1"] {
@@ -70,20 +70,8 @@ struct NativeCounterObjectsTest: NativeObjectTest {
         }
         let kernel = try gpu.compute("fma_loop")
         let data = try gpu.buffer([SIMD4<Float>](repeating: SIMD4(1, 2, 3, 4), count: 256))
-        let sampling = try gpu.commit { commands in
-            let pass = MTLComputePassDescriptor()
-            pass.sampleBufferAttachments[0].sampleBuffer = counters
-            pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = 0
-            pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = 1
-            let compute = commands.makeComputeCommandEncoder(descriptor: pass)!
-            compute.setComputePipelineState(kernel)
-            compute.setBuffer(data, offset: 0, index: 0)
-            var iterations: UInt32 = 256
-            compute.setBytes(&iterations, length: 4, index: 1)
-            compute.dispatchThreadgroups(
-                MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
-            )
-            compute.endEncoding()
+        let sampling = try gpu.commit {
+            NativeCountersTest.encodeFmaCompute($0, kernel: kernel, data: data, counters: counters, start: 0)
         }
         try gpu.finish([sampling])
         work.paths.append(GM20BFacade.path(of: sampling))

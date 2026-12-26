@@ -14,9 +14,7 @@ struct KernelYcbcrOnePlaneTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         guard let (one, two) = YcbcrOnePlaneTest.textures(gpu, YcbcrOnePlaneTest.arms[0]) else {
             return .fail("no 501 texture over '2vuy' or 502 over '422v'")
@@ -47,15 +45,9 @@ struct KernelYcbcrOnePlaneTest: HWTest {
         var metrics = Metrics()
         metrics.set("read_off", readOff)
         metrics.set("linear_off", linearOff)
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        return .judged(
-            [
-                ("read() of 501 is 502's", readOff == 0), ("a linear sample of 501 is 502's", linearOff == 0),
-                ("every command buffer raw", gpu.paths.offRaw.isEmpty),
-                FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics),
-            ], metrics, proof: gpu.proof
+        return FacadeRun.finish(
+            gpu, before: before, metrics: metrics,
+            checks: [("read() of 501 is 502's", readOff == 0), ("a linear sample of 501 is 502's", linearOff == 0)]
         )
     }
 }

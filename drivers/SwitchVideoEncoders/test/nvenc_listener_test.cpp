@@ -18,6 +18,7 @@ extern "C" {
 
 namespace {
 mach_port_t gRegistered = MACH_PORT_NULL;
+mach_port_t gLastPort = MACH_PORT_NULL;
 kern_return_t gRegisterResult = KERN_SUCCESS;
 int gWaitCalls = 0;
 uint32_t gLastWaitFence = 0;
@@ -77,6 +78,7 @@ void send(IOReturn result, uint32_t fence, uint32_t errorStatus, uint32_t ucodeE
 extern "C" kern_return_t IOConnectSetNotificationPort(io_connect_t, uint32_t type, mach_port_t port, uintptr_t)
 {
     EXPECT_EQ(type, uint32_t(SWITCH_NVENC_COMPLETION_PORT));
+    gLastPort = port;
     if (gRegisterResult == KERN_SUCCESS)
         gRegistered = port;
     return gRegisterResult;
@@ -133,6 +135,7 @@ TEST(NVENCListener, PortRouteDeliversStatusAndBitCountWithZeroWaits)
 TEST(NVENCListener, RefusedPortFallsBackToSingleWaitPerJob)
 {
     gRegistered = MACH_PORT_NULL;
+    gLastPort = MACH_PORT_NULL;
     gRegisterResult = kIOReturnNotPermitted;
     gWaitCalls = 0;
     gWaitResult = KERN_SUCCESS;
@@ -144,6 +147,10 @@ TEST(NVENCListener, RefusedPortFallsBackToSingleWaitPerJob)
     NVENCListener *listener = nvenc_listener_start(1, 0, queue, done, nullptr);
     ASSERT_NE(listener, nullptr);
     ASSERT_FALSE(nvenc_listener_on_port(listener));
+    ASSERT_NE(gLastPort, MACH_PORT_NULL);
+    mach_port_type_t type = 0;
+    EXPECT_EQ(mach_port_type(mach_task_self(), gLastPort, &type), KERN_INVALID_NAME)
+        << "failed listener setup must destroy its receive right immediately";
 
     nvenc_pic_stat_s stat = {};
     stat.error_status = 2;

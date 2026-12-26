@@ -280,6 +280,25 @@ class DumpTest(unittest.TestCase):
         self.assertIn('SD queue: 3 picks (read background 1, read high 1, write default 1), 1 passed older', line)
         self.assertIn('up to 40 queued, the head waiting up to 12.5 ms', line)
 
+    def test_the_sd_cards_time_per_chain_and_its_cache_flushes(self):
+        served, flush = ktrace.SD_SERVED, ktrace.SD_FLUSH
+        events = [
+            event(10, served, (100, 64, 0, 600), 0),
+            event(20, served, (900, 8, 0x200 | (1 << 16), 5400), 0),
+            event(30, served, (500, 8, 0x200, 900), 0),
+            event(40, flush | ktrace.FUNC_START, (3, 1, 0, 0), 0),
+            event(40 + 12, ktrace.SD_PICK, (700, 32 | (1 << 32), 0x400 | (2 << 16), 100), 0),
+            event(40 + 22, flush | ktrace.FUNC_END, (1, 1, 0, 0), 0),
+        ]
+        ring = ktrace.parse(pack_ring(events))
+        self.assertTrue(ktrace.sd_picks(ring.events)[0].in_flush)
+        _, card, flushes = dumps.sd_lines(ring, 0, tick(100))
+        self.assertIn('1 reads 0.60 ms median, 0.6 ms the longest, 1 ms in all', card)
+        self.assertIn('2 writes 5.40 ms median, 5.4 ms the longest, 6 ms in all', card)
+        self.assertIn('1 chains went ahead of a better read (5 ms)', card)
+        self.assertIn('SD cache flushes: 1, 22.0 ms median, 22.0 ms the longest, 22 ms in all', flushes)
+        self.assertIn('1 left pending by the card, 1 reads picked meanwhile', flushes)
+
     def test_a_stack_handoff_is_a_context_switch(self):
         """thread_invoke's handoff path logs MACH_STACK_HANDOFF, not MACH_SCHED (hitch-shots-codex, 25 Nov)."""
         events = [

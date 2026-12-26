@@ -20,7 +20,7 @@ IOReturn SwitchXUDC::isocIo(uint32_t dci, _IOUSBDeviceIORequestTag *request)
                        static_cast<unsigned>(get<int32_t>(request, kReqEndpoint)), kIsocFrames);
         return kIOReturnNoResources;
     }
-    if (ep.count == kQueueDepth)
+    if (ep.count + ep.cancelCount == kQueueDepth)
         return kIOReturnNoResources;
     uint32_t total = 0;
     for (uint32_t i = 0; i < count; ++i)
@@ -39,8 +39,8 @@ void SwitchXUDC::kickIsoc(uint32_t dci)
     bool queued = false;
     bool waiting = false;
     HeldTrb held = {};
-    while (ep.active && !ep.iso->fenced() && !(settlingDcis & (1u << dci)) && ep.iso->onRing() < ep.count &&
-           ep.iso->onRing() < kIsocRequests) {
+    while (ep.active && !ep.cancelling && !ep.iso->fenced() && !(settlingDcis & (1u << dci)) &&
+           ep.iso->onRing() < ep.count && ep.iso->onRing() < kIsocRequests) {
         HeldTrb last = {};
         const Admit a = admitIsoc(dci, ep.queue[(ep.head + ep.iso->onRing()) % kQueueDepth], &last);
         if (a == Admit::Queued) {
@@ -96,26 +96,14 @@ SwitchXUDC::Admit SwitchXUDC::admitIsoc(uint32_t dci, Request &r, HeldTrb *last)
     if (!planFrames())
         return Admit::Failed;
     if (bouncedBytes >= kRemapWorthBytes && !r.iovaPages && smmu.attached() && remapHelps(runs, viewCount) &&
-        remap(r, runCount)) {
+        remap(r, runCount, out)) {
         runs = viewOf(r, runCount, &viewCount);
         if (!planFrames())
             return Admit::Failed;
     }
     if (bounces > poolFree)
         return bounces > (pool.va ? kPoolPages : 0) ? Admit::Failed : Admit::Wait;
-    for (uint32_t i = 0; i < count; ++i) {
-        Piece &piece = pieces[i];
-        if (!piece.bounce)
-            continue;
-        const uint32_t page = static_cast<uint32_t>(poolTake());
-        uint8_t *va = pool.va + static_cast<size_t>(page) * kBouncePageBytes;
-        piece.pa = pool.pa + page * kBouncePageBytes;
-        if (!out)
-            requestRead(r, r.md, piece.offset, va, piece.length);
-        switch_dcache_clean_invalidate(va, piece.length);
-    }
-    if (r.length)
-        requestSync(r, r.md, 0, r.length, out);
+    stagePiecesAndSync(r, pieces, count, bounces, out);
     uint32_t first = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const bool lastFrame = i + 1 == count;
@@ -170,8 +158,34 @@ void SwitchXUDC::completeIsoc(uint32_t dci, uint64_t now)
     Request r = ep.queue[ep.head];
     IsocFrame *frames = get<IsocFrame *>(r.tag, kReqFrames);
     const IsocTds::Request &q = ep.iso->request(0);
-    if (!ep.in && r.length)
-        requestSync(r, r.md, 0, r.length, true);
+    uint32_t bounced = 0;
+    bool needSync = false;
+    for (uint32_t i = 0; i < q.frames; ++i) {
+        const IsocTds::Frame &f = q.frame[i];
+        const uint64_t pa = hw.trbBuffer(dci, (q.first + i) % (kDataRingTrbs - 1));
+        if (f.length && inPool(pa)) {
+            ++bounced;
+            if (!ep.in && f.actual) {
+                const size_t aligned = (f.actual + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate_lines(pool.va + (pa - pool.pa), aligned);
+                needSync = true;
+            }
+        }
+    }
+    if (needSync)
+        switch_dcache_sync();
+    if (!ep.in && r.length) {
+        if (!bounced) {
+            requestSync(r, r.md, 0, r.length, true);
+        } else if (bounced < q.frames) {
+            for (uint32_t i = 0, offset = 0; i < q.frames; offset += q.frame[i++].length) {
+                const IsocTds::Frame &f = q.frame[i];
+                const uint64_t pa = hw.trbBuffer(dci, (q.first + i) % (kDataRingTrbs - 1));
+                if (f.actual && !inPool(pa))
+                    requestSync(r, r.md, offset, f.actual, true);
+            }
+        }
+    }
     IOReturn status = kIOReturnSuccess;
     uint32_t moved = 0;
     for (uint32_t i = 0, offset = 0; i < q.frames; offset += q.frame[i++].length) {
@@ -179,10 +193,8 @@ void SwitchXUDC::completeIsoc(uint32_t dci, uint64_t now)
         const uint64_t pa = hw.trbBuffer(dci, (q.first + i) % (kDataRingTrbs - 1));
         if (f.length && inPool(pa)) {
             uint8_t *va = pool.va + (pa - pool.pa);
-            if (!ep.in && f.actual) {
-                switch_dcache_clean_invalidate(va, f.actual);
+            if (!ep.in && f.actual)
                 requestWrite(r, r.md, offset, va, f.actual);
-            }
             poolGive(pa);
         }
         const bool done = f.state == IsocTds::kDone;
@@ -226,14 +238,11 @@ void SwitchXUDC::finishIsoc(_IOUSBDeviceIORequestTag *request, IOReturn status)
     completeEndpointIO(request);
 }
 
-// As cancel(): everything off the ring and out of the queue before any completion runs, the ring fenced until the
-// event ring holds nothing for it.
-void SwitchXUDC::cancelIsoc(uint32_t dci, IOReturn status)
+void SwitchXUDC::completeIsocCancelSlice(uint32_t dci)
 {
     Endpoint &ep = endpoints[dci];
-    DciOp op(this, 1u << dci);
-    if (ep.iso->busy())
-        hw.dropQueued(dci);
+    if (!ep.cancelling)
+        return;
     for (uint32_t k = 0; k < ep.iso->onRing(); ++k) {
         const IsocTds::Request &q = ep.iso->request(k);
         for (uint32_t i = 0; i < q.frames; ++i) {
@@ -244,18 +253,32 @@ void SwitchXUDC::cancelIsoc(uint32_t dci, IOReturn status)
     }
 
     _IOUSBDeviceIORequestTag *pending[kQueueDepth];
-    const uint32_t count = ep.count;
+    const uint32_t count = ep.cancelCount;
+    const IOReturn status = ep.cancelStatus;
     for (uint32_t i = 0; i < count; ++i) {
-        Request &r = ep.queue[(ep.head + i) % kQueueDepth];
+        Request &r = ep.queue[(ep.cancelHead + i) % kQueueDepth];
         releaseMemory(r);
         pending[i] = r.tag;
     }
-    ep.head = ep.count = 0;
+    ep.cancelling = false;
+    ep.cancelHead = ep.cancelCount = 0;
     if (ep.iso->cancel() && !draining && !hw.eventPending())
         ep.iso->liftFence();
-    op.end();
     drainSoon();
     for (uint32_t i = 0; i < count; ++i)
         finishIsoc(pending[i], status);
     kickWaiting();
+    if (onBus) {
+        if (ep.pendingOp != PendingEpOp::None)
+            runPendingOp(dci);
+        else if (ep.active && ep.count)
+            kickIsoc(dci);
+    }
+}
+
+// As cancel(): everything off the ring and out of the queue before any completion runs, the ring fenced until the
+// event ring holds nothing for it.
+void SwitchXUDC::cancelIsoc(uint32_t dci, IOReturn status)
+{
+    beginCancel(dci, status, true);
 }

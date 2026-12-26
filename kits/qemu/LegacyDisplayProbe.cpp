@@ -156,35 +156,15 @@ bool native_legacy_prepare_scanout(void)
 #endif
         return false;
     }
-    // Yield to any in-flight diagnostic writer; never spin on a preempted
-    // holder or claim a frame that the console can still overwrite.
 #if DEVELOPMENT || DEBUG
-    const uint64_t began = probeNowUs();
+    native_legacy_prepare_attempts = 1;
 #endif
-    for (unsigned attempt = 0; attempt < 100; ++attempt) {
-#if DEVELOPMENT || DEBUG
-        native_legacy_prepare_attempts = attempt + 1;
-#endif
-        if (boot_progress_prepare_scanout()) {
-#if DEVELOPMENT || DEBUG
-            if (attempt) {
-                native_legacy_prepare_retried = native_legacy_prepare_retried + 1;
-                native_legacy_prepare_wait_us = native_legacy_prepare_wait_us + (probeNowUs() - began);
-                if (attempt + 1 > native_legacy_prepare_max_attempts)
-                    native_legacy_prepare_max_attempts = attempt + 1;
-            }
-#endif
-            return true;
-        }
-        IOSleep(1);
-    }
+    if (boot_progress_prepare_scanout())
+        return true;
 #if DEVELOPMENT || DEBUG
     native_legacy_prepare_failures = native_legacy_prepare_failures + 1;
-    native_legacy_prepare_wait_us = native_legacy_prepare_wait_us + (probeNowUs() - began);
     native_legacy_prepare_reason = 3;
 #endif
-    if (boot_progress_cancel_scanout)
-        boot_progress_cancel_scanout();
     return false;
 }
 
@@ -400,31 +380,6 @@ extern "C" void native_legacy_swap_stage(unsigned stage)
 }
 
 #if DEVELOPMENT || DEBUG
-extern "C" unsigned native_legacy_swap_timeline(char *out, unsigned cap)
-{
-    unsigned at = 0;
-    out[0] = 0;
-    const uint32_t total = swapEventCount;
-    const uint32_t first = total > 40 ? total - 40 : 0;
-    for (uint32_t i = first; i < total && at + 90 < cap; ++i) {
-        const SwapEvent &e = swapEvents[i % 64];
-        const uint64_t previous = i > first ? swapEvents[(i - 1) % 64].submitted : e.submitted;
-        at += snprintf(out + at, cap - at, "W%u t=%llu.%03llus +%llums offer=%lldms done=%lldms\n", e.number,
-                       (unsigned long long)(e.submitted / 1000000), (unsigned long long)((e.submitted / 1000) % 1000),
-                       (unsigned long long)((e.submitted - previous) / 1000),
-                       e.offered ? (long long)((e.offered - e.submitted) / 1000) : -1LL,
-                       e.done ? (long long)((e.done - e.submitted) / 1000) : -1LL);
-    }
-    return at;
-}
-
-extern "C" unsigned native_legacy_prepare_report(char *out, unsigned cap)
-{
-    return snprintf(out, cap, "prepare calls=%u failures=%u retried=%u max_attempts=%u waited_ms=%llu",
-                    native_legacy_prepare_calls, native_legacy_prepare_failures, native_legacy_prepare_retried,
-                    native_legacy_prepare_max_attempts, (unsigned long long)(native_legacy_prepare_wait_us / 1000));
-}
-
 // A few one-time lines answer "is the compositor presenting?" without flooding the console.
 static unsigned displayLogAccepted, displayLogRejected, displayLogShown, displayLogFailed, displayLogClients;
 #endif
@@ -564,31 +519,6 @@ __attribute__((noinline)) void native_legacy_retirement_observed(const IOService
     (void)display;
 #endif
 }
-
-#if DEVELOPMENT || DEBUG
-// The display object's properties as they are now (the registration copy above predates setDisplayRefreshProperties and the rest): for the
-// UFS log. Returns the bytes written (NUL-terminated).
-extern "C" unsigned native_legacy_properties_now(char *out, unsigned cap)
-{
-    if (!out || !cap)
-        return 0;
-    out[0] = 0;
-    const IOService *display = reinterpret_cast<IOService *>(native_legacy_object);
-    if (!display)
-        return 0;
-    OSSerialize *xml = OSSerialize::withCapacity(8192);
-    unsigned size = 0;
-    if (xml && display->serializeProperties(xml)) {
-        size = xml->getLength();
-        if (size >= cap)
-            size = cap - 1;
-        memcpy(out, xml->text(), size);
-        out[size] = 0;
-    }
-    OSSafeReleaseNULL(xml);
-    return size;
-}
-#endif
 
 void native_legacy_registration_observed(const IOService *display)
 {
@@ -837,6 +767,16 @@ void native_legacy_display_late_probe(void)
                 const char type[] = "display-subsystem";
                 OSData *data = OSData::withBytes(type, sizeof(type));
                 if (displayTreeParent && data && nub->setProperty("device_type", data)) {
+                    constexpr uint32_t kDefaultDotPitch = 210;
+                    uint32_t dotPitch = kDefaultDotPitch;
+                    uint32_t dtDotPitch = 0;
+                    if (switch_dt_value(displayTreeParent, "dot-pitch", &dtDotPitch) && dtDotPitch != 0)
+                        dotPitch = dtDotPitch;
+                    OSData *pitchData = OSData::withBytes(&dotPitch, sizeof(dotPitch));
+                    if (pitchData) {
+                        nub->setProperty("dot-pitch", pitchData);
+                        pitchData->release();
+                    }
                     nub->setName("gop-display", gIODTPlane);
                     dtAttached = nub->attachToParent(displayTreeParent, gIODTPlane);
                 }
@@ -859,14 +799,17 @@ void native_legacy_display_late_probe(void)
 #endif
                 }
                 if (started) {
-                    // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): the published nub keeps its ranges for good
                     activeLegacyDisplay = display;
                     activeGOPNub = nub;
 #if DEVELOPMENT || DEBUG
                     native_legacy_stage = 10;
 #endif
                     finishUnitScalePolicy(true);
+                    OSSafeReleaseNULL(ranges);
+                    OSSafeReleaseNULL(memory);
                     OSSafeReleaseNULL(displayTreeParent);
+                    OSSafeReleaseNULL(nub);
+                    OSSafeReleaseNULL(display);
                     if (switch_backlight_start())
                         IOLog("Switch: SwitchBacklight did not start\n");
 #if DEVELOPMENT || DEBUG

@@ -1418,7 +1418,8 @@ fn the_amplification_draws_variant_round_trips() {
     assert!(decoded.dependencies.iter().any(|d| d.fact
         == RuntimeFact::AmplificationDraws {
             layered: true,
-            viewports: true
+            viewports: true,
+            instanced: false,
         }));
     for field in [
         PushField::AmplificationId,

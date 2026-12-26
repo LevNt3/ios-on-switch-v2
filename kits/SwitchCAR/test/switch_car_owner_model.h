@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,10 @@ bool secondRan();
 // The APB clock, for the deep power-down machine's SEL_DPD_TIM.
 void apbKHz(uint32_t khz);
 unsigned droppedDpdRequests();
+
+std::vector<std::string> findWriters(const std::vector<std::string> &roots, const std::vector<std::string> &needles,
+                                     const char *callPattern, const char *targetPattern,
+                                     const char *excludeSuffix = nullptr);
 }  // namespace switch_car_owner_model
 
 #endif

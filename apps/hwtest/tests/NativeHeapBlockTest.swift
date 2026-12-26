@@ -14,9 +14,7 @@ struct NativeHeapBlockTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         func heap(_ mode: MTLStorageMode) throws -> MTLHeap {
             let descriptor = MTLHeapDescriptor()
             descriptor.storageMode = mode
@@ -28,11 +26,7 @@ struct NativeHeapBlockTest: HWTest {
         let mips = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .astc_4x4_ldr, width: 100, height: 60, mipmapped: true
         )
-        let layers = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .etc2_rgb8, width: 64, height: 64, mipmapped: false
-        )
-        layers.textureType = .type2DArray
-        layers.arrayLength = 3
+        let layers = MTLTextureDescriptor.texture2D(.etc2_rgb8, 64, 64, arrayLength: 3)
         let single = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .astc_4x4_ldr, width: 64, height: 64, mipmapped: false
         )

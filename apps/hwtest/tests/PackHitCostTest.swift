@@ -104,10 +104,7 @@ struct PackHitCostTest: HWTest {
     }
 
     func run(_: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard let url = Bundle.main.url(forResource: "ca_asked", withExtension: "log"),
               let text = try? String(contentsOf: url, encoding: .utf8)
         else { return .fail("ca_asked.log is not in the app's bundle") }

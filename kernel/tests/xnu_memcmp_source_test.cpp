@@ -3,28 +3,16 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <fstream>
-#include <sstream>
 #include <string>
 
-#include "bazel/testing/source_text.h"
+#include "kernel/tests/test_text.h"
 
 using switch_ios::test::Count;
+using switch_ios::test::ReadRunfile;
 using switch_ios::test::SourceText;
 using testing::HasSubstr;
 
 namespace {
-// A file of the test's data by its runfiles path (an external repository's: ../<repo>/<path>).
-std::string ReadRunfile(const char *path)
-{
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-        ADD_FAILURE() << "cannot read " << path;
-    std::ostringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
-
 constexpr const char *kBodies[] = {
     "len -= switch_cmp_first_difference((const unsigned char *)pa, (const unsigned char *)pb, len);",
     "const size_t i = switch_cmp_first_difference(p1, p2, n);",
@@ -35,7 +23,7 @@ constexpr const char *kBodies[] = {
 TEST(XnuMemcmpSource, SubrsUsesItOnArm64Only)
 {
     const std::string patched = ReadRunfile(SUBRS_PATCHED), base = ReadRunfile(SUBRS_BASE);
-    EXPECT_THAT(patched, HasSubstr("#include <arm64/switch_memcmp.h>"));
+    EXPECT_THAT(patched, HasSubstr("#include <switch/memcmp.h>"));
     for (const char *line : kBodies)
         EXPECT_THAT(patched, HasSubstr(line));
     // The patch adds exactly two arm64-only blocks: other architectures keep the byte loops.

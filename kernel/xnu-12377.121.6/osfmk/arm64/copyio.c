@@ -34,6 +34,7 @@
 #include <vm/pmap.h>
 #include <vm/vm_map_xnu.h>
 #if CONFIG_A64X
+#include <arm/caches_internal.h>
 #include <vm/vm_map_internal.h>
 #include <vm/vm_map_lock_internal.h>
 #endif
@@ -434,6 +435,102 @@ copyin(const user_addr_t user_addr, void *kernel_addr, vm_size_t nbytes)
 extern int _a64x_user_rmw(const user_addr_t uaddr, uint64_t operand, uint64_t *old, uint32_t size_op);
 extern int _a64x_user_cas(const user_addr_t uaddr, uint64_t expected, uint64_t desired, uint64_t *old, uint32_t size);
 extern int _a64x_user_casp(const user_addr_t uaddr, const uint64_t *expected, const uint64_t *desired, uint64_t *old);
+extern unsigned int a64x_classify(uint32_t w);
+extern bool a64x_rewrite1(uint32_t w, uint32_t *out);
+
+static bool
+a64x_entry_is_rx_jit(vm_map_t map, user_addr_t addr)
+{
+	vm_map_entry_t entry = vm_map_store_lookup_entry(map, addr, false);
+	return entry != VM_MAP_ENTRY_NULL && entry != vm_map_to_entry(map) &&
+	       entry->vme_start <= addr && addr < entry->vme_end && entry->used_for_jit &&
+	       !entry->vme_resilient_codesign && (entry->protection & VM_PROT_EXECUTE) &&
+	       !(entry->protection & VM_PROT_WRITE);
+}
+
+static bool
+a64x_entry_is_stub_slab(vm_map_t map, user_addr_t addr)
+{
+	vm_map_entry_t entry = vm_map_store_lookup_entry(map, addr, false);
+	return entry != VM_MAP_ENTRY_NULL && entry != vm_map_to_entry(map) &&
+	       entry->vme_start <= addr && addr < entry->vme_end && entry->vme_resilient_codesign &&
+	       !entry->used_for_jit && (entry->protection & VM_PROT_EXECUTE) &&
+	       !(entry->max_protection & VM_PROT_WRITE);
+}
+
+/*
+ * Separated-W^X MAP_JIT pages (e.g. JSC on Cortex-A57 without APRR) are protected R-X/--X so EL0-checked
+ * _a64x_user_cas faults. Allow kernel ISA lowering only for exact a64x_rewrite1() replacements or a B
+ * branch at the trapping PC whose target lands inside a kernel-owned R-X stub slab.
+ */
+static int
+a64x_cas_jit_rx(vm_map_t map, user_addr_t user_addr, uint32_t expected, uint32_t desired, uint64_t *old)
+{
+	if (map == VM_MAP_NULL || map->pmap == PMAP_NULL || !map->pmap->user_cache_maintenance_trap ||
+	    vm_map_is_sealed(map) || (user_addr & 3u) != 0) {
+		return EFAULT;
+	}
+	arm_saved_state_t *upcb = current_thread()->machine.upcb;
+	if (!upcb) {
+		return EFAULT;
+	}
+	user_addr_t pc = get_saved_state_pc(upcb);
+	if ((user_addr & ~(user_addr_t)VM_MAP_PAGE_MASK(map)) != (pc & ~(user_addr_t)VM_MAP_PAGE_MASK(map))) {
+		return EFAULT;
+	}
+	uint64_t dist = user_addr >= pc ? (uint64_t)(user_addr - pc) : (uint64_t)(pc - user_addr);
+	if (dist > 256u) {
+		return EFAULT;
+	}
+	uint32_t rew = 0;
+	bool is_rewrite1 = a64x_rewrite1(expected, &rew) && rew == desired;
+	bool is_stub_branch = false;
+	user_addr_t stub_va = 0;
+	if (!is_rewrite1) {
+		if (user_addr != pc || a64x_classify(expected) == 0 || (desired & 0xFC000000u) != 0x14000000u) {
+			return EFAULT;
+		}
+		int32_t imm26 = (int32_t)(desired & 0x03FFFFFFu);
+		if (imm26 & 0x02000000) {
+			imm26 |= (int32_t)0xFC000000u;
+		}
+		stub_va = (user_addr_t)((int64_t)pc + ((int64_t)imm26 << 2));
+		is_stub_branch = true;
+	}
+
+	vm_map_ilk_lock_shared(map);
+	bool valid = a64x_entry_is_rx_jit(map, user_addr) && (!is_stub_branch || a64x_entry_is_stub_slab(map, stub_va));
+	vm_map_ilk_unlock_shared(map);
+	if (!valid) {
+		return EFAULT;
+	}
+
+	vm_map_offset_t pg = vm_map_trunc_page(user_addr, VM_MAP_PAGE_MASK(map));
+	vm_map_offset_t pg_end = pg + VM_MAP_PAGE_SIZE(map);
+	if (vm_map_wire_kernel(map, pg, pg_end, VM_PROT_EXECUTE, VM_KERN_MEMORY_OSFMK, FALSE) != KERN_SUCCESS) {
+		return EFAULT;
+	}
+
+	int result = EFAULT;
+	vm_map_ilk_lock_shared(map);
+	if (a64x_entry_is_rx_jit(map, user_addr) && (!is_stub_branch || a64x_entry_is_stub_slab(map, stub_va))) {
+		pmap_paddr_t pa = pmap_find_pa(map->pmap, user_addr);
+		if (pa != 0 && pmap_valid_page((ppnum_t)atop(pa))) {
+			vm_offset_t kva = phystokv(pa);
+			uint32_t cur = expected;
+			__atomic_compare_exchange_n((uint32_t *)kva, &cur, desired, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+			*old = cur;
+			if (cur == expected) {
+				flush_dcache(kva, sizeof(uint32_t), FALSE);
+			}
+			result = 0;
+		}
+	}
+	vm_map_ilk_unlock_shared(map);
+	(void)vm_map_unwire(map, pg, pg_end, FALSE);
+	return result;
+}
 
 /* LD<op>/SWP emulation: op 0 add, 1 clr, 2 eor, 3 set, 4 smax, 5 smin, 6 umax, 7 umin, 8 swp; acquire+release */
 int
@@ -457,7 +554,11 @@ a64x_copyio_cas(user_addr_t user_addr, uint32_t size, uint64_t expected, uint64_
 		return result;
 	}
 	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, user_addr);
-	return WRAP_COPYIO(USER_ACCESS_WRITE, map, _a64x_user_cas(guarded_user_addr, expected, desired, old, size));
+	result = WRAP_COPYIO(USER_ACCESS_WRITE, map, _a64x_user_cas(guarded_user_addr, expected, desired, old, size));
+	if (__improbable(result == EFAULT && size == 2)) {
+		result = a64x_cas_jit_rx(map, user_addr, (uint32_t)expected, (uint32_t)desired, old);
+	}
+	return result;
 }
 
 int
@@ -495,7 +596,9 @@ a64x_pc_is_jit(user_addr_t pc)
 	vm_map_ilk_lock_shared(map);
 	vm_map_entry_t entry = vm_map_store_lookup_entry(map, pc, false);
 	bool jit = entry != VM_MAP_ENTRY_NULL && entry != vm_map_to_entry(map) &&
-	    entry->vme_start <= pc && pc < entry->vme_end && entry->used_for_jit;
+	    entry->vme_start <= pc && pc < entry->vme_end && entry->used_for_jit &&
+	    !entry->vme_resilient_codesign &&
+	    ((entry->max_protection & VM_PROT_WRITE) || (entry->protection & VM_PROT_EXECUTE));
 	vm_map_ilk_unlock_shared(map);
 	return jit;
 }

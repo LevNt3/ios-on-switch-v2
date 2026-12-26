@@ -6,8 +6,8 @@
 //
 // Selectors and layouts read from the target's AppleKeyStore.framework (21H461; libaks, the same code securityd links
 // statically), IOConnectCallMethod(conn, selector, scalars in, struct in, scalars out, struct out):
-//   0, 4, 5, 9, 12, 13, 26, 27, 55, 101, 102   succeed, no outputs (open handshake, bag/assertion/notify bookkeeping; the set
-//            iOS 16.7 needs was established on hardware by github.com/dipa-studio/ios-sweet)
+//   0, 4, 5, 8, 9, 12, 13, 26, 27, 32, 55, 100, 101, 115
+//            succeed, no outputs (open handshake, lock/bag/assertion/prewarm bookkeeping)
 //   7        aks_get_lock_state(bag)                in [bag]; out [state]: bit 2 = unlocked since boot
 //   10       aks_wrap_key(key, len, class, bag)     in [bag, class] + key; out [class] + RFC 3394 blob (len + 8)
 //   11       aks_unwrap_key(blob, len, class, bag)  in [bag, class] + blob; out key (len - 8); a blob that fails the integrity
@@ -22,20 +22,28 @@
 //   23       aks_get_bag_uuid(bag)                  in [bag]; struct out 16-byte UUID, stable per keybag on this console
 //   31, 57, 135, 139 aks_get_configuration / aks_remote_peer_get_state / aks_bak_get_beacon / aks_memento_get_state:
 //            e00002f0 not found (no configuration, remote peer, BAK beacon, or recovery passcode)
+//   40       aks_generation                         out [0] when scalar output requested
+//   102, 103 aks_notify_state_set / _is_set         latches and returns whether first-unlock notification was posted
 // Malformed requests answer e00002c2, a keybag other than 0 e00002f0; every other selector e00002c7 and one console line.
 // aks_register_for_notifications (IOConnectSetNotificationPort, keybagd at start) is accepted.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <pexpert/pexpert.h>
 #include "AKSKeyWrap.h"
+#include "AKSSelectors.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #if DEVELOPMENT || DEBUG
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <sys/proc.h>
 #endif
 extern "C" void native_keyevents_open_refused(void);
 extern "C" bool native_aks_state_enabled(void);
 extern "C" uint32_t native_aks_lock_state(void);
 extern "C" void native_aks_device_key_start(void);
+#if DEVELOPMENT || DEBUG
+extern "C" void native_aks_se_probe(void);
+#endif
 extern "C" IOReturn native_aks_wrap(uint32_t keybag, uint32_t keyClass, const uint8_t *key, size_t length, uint8_t *out,
                                     size_t capacity, size_t *written);
 extern "C" IOReturn native_aks_unwrap(uint32_t keybag, uint32_t keyClass, const uint8_t *wrapped, size_t length,
@@ -44,11 +52,19 @@ extern "C" IOReturn native_aks_bag_uuid(uint32_t keybag, uint8_t uuid[16]);
 extern "C" void native_aks_unsupported(uint32_t selector);
 
 namespace {
-constexpr uint32_t kSelCreateBag = 2, kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSelGetSystem = 14,
-                   kSelDeviceState = 17, kSelGetBagUUID = 23, kSelGetConfiguration = 31, kSelExtendedDeviceState = 35,
-                   kSelOperation = 43, kSelRemotePeerState = 57, kSelSeSupportInRecovery = 107, kSelBakGetBeacon = 135,
-                   kSelMementoState = 139, kSelInternalState = 142;
+using aks::kSelDeviceState;
+using aks::kSelExtendedDeviceState;
+using aks::kSelGetBagUUID;
+using aks::kSelGetConfiguration;
+using aks::kSelGetSystem;
+using aks::kSelLockState;
+using aks::kSelMementoState;
+using aks::kSelUnwrapKey;
+using aks::kSelWrapKey;
+constexpr uint32_t kSelCreateBag = 2, kSelOperation = 43, kSelRemotePeerState = 57, kSelBakGetBeacon = 135,
+                   kSelInternalState = 142;
 constexpr uint64_t kUnlockedSinceBoot = 4;
+uint32_t gNotifyState = 0;
 #if DEVELOPMENT || DEBUG
 constexpr uint64_t kSlowCallNs = 20000000;
 constexpr uint32_t kSlowCallLogCap = 64;
@@ -116,6 +132,29 @@ size_t entrySize(const char *key, uint64_t value)
     const size_t body = (2 + kl) + (2 + derIntegerContent(value, c));
     return 2 + body;
 }
+#if DEVELOPMENT || DEBUG
+void runSeProbe(thread_call_param_t, thread_call_param_t)
+{
+    native_aks_se_probe();
+}
+
+void scheduleSeProbe()
+{
+    static thread_call_t probeCall;
+    if (__atomic_load_n(&probeCall, __ATOMIC_ACQUIRE))
+        return;
+    thread_call_t const call =
+        thread_call_allocate_with_options(runSeProbe, nullptr, THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+    if (!call)
+        return;
+    thread_call_t expected = nullptr;
+    if (!__atomic_compare_exchange_n(&probeCall, &expected, call, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        thread_call_free(call);
+        return;
+    }
+    thread_call_enter(call);
+}
+#endif
 }  // namespace
 
 // DER SET of SEQUENCE{UTF8String, INTEGER}. Returns the length, or 0 when the buffer is too small.
@@ -158,9 +197,16 @@ extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_
 static IOReturn writeStructure(IOExternalMethodArguments *args, const uint8_t *bytes, size_t n)
 {
     if (args->structureOutputDescriptor) {
-        if (n > args->structureOutputDescriptor->getLength())
+        IOMemoryDescriptor *const desc = args->structureOutputDescriptor;
+        if (n > desc->getLength())
             return kIOReturnNoSpace;
-        args->structureOutputDescriptor->writeBytes(0, bytes, n);
+        const IOReturn prep = desc->prepare(kIODirectionIn);
+        if (prep != kIOReturnSuccess)
+            return prep;
+        const IOByteCount wrote = desc->writeBytes(0, bytes, n);
+        (void)desc->complete(kIODirectionIn);
+        if (wrote != n)
+            return kIOReturnVMError;
         args->structureOutputDescriptorSize = static_cast<uint32_t>(n);
         return kIOReturnSuccess;
     }
@@ -250,30 +296,20 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
                             void *) override
     {
+        if (isInactive())
+            return kIOReturnNotAttached;
 #if DEVELOPMENT || DEBUG
         const uint64_t began = mach_absolute_time();
 #endif
         IOReturn rc = kAksUnsupported;
         if (!args) {
             rc = kAksError;
+        } else if (const auto simple = aks::dispatchSimpleSelector(
+                       selector, args->scalarInputCount, &args->scalarOutputCount, args->scalarOutput, &gNotifyState);
+                   simple.handled) {
+            rc = static_cast<IOReturn>(simple.result);
         } else {
             switch (selector) {
-            // Handshake right after IOServiceOpen (a failure makes libaks drop the connection and reopen on every call), and the
-            // bag/assertion/notification calls that need no answer in an environment without keybags.
-            case 0:
-            case 4:
-            case 5:
-            case 9:
-            case 12:
-            case 13:
-            case 26:
-            case 27:
-            case 55:
-            case 101:
-            case 102:
-                args->scalarOutputCount = 0;
-                rc = kIOReturnSuccess;
-                break;
             case kSelGetSystem:
                 if (args->scalarOutputCount < 1 || !args->scalarOutput) {
                     rc = kIOReturnBadArgument;
@@ -330,15 +366,6 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
                     rc = writeStructure(args, uuid, sizeof uuid);
                 break;
             }
-            // aks_se_support_in_rm_is_set (iOS 27's keybagd): no Secure Enclave, so no SE support in recovery mode.
-            case kSelSeSupportInRecovery:
-                if (args->scalarInputCount != 0 || args->scalarOutputCount != 1 || !args->scalarOutput) {
-                    rc = kAksBadArgument;
-                    break;
-                }
-                args->scalarOutput[0] = 0;
-                rc = kIOReturnSuccess;
-                break;
             case kSelGetConfiguration:
             case kSelMementoState:
                 rc = (args->scalarInputCount == 1 && args->scalarOutputCount == 0) ? kAksNotFound : kAksBadArgument;
@@ -352,9 +379,13 @@ OSDeclareDefaultStructors(AppleKeyStoreUserClient) public : IOReturn clientClose
                 break;
             }
         }
+        // An async call transfers a wake-port send right to the driver on success; drop it since no completion is queued.
+        if (aks::shouldReleaseAsyncReference(static_cast<uint32_t>(rc),
+                                             args && args->asyncWakePort != MACH_PORT_NULL)) {
+            releaseAsyncReference64(args->asyncReference);
+        }
 #if DEVELOPMENT || DEBUG
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+        const uint64_t ns = switch_ns_since(began);
         if (ns >= kSlowCallNs && __atomic_load_n(&gSlowCallLogged, __ATOMIC_RELAXED) < kSlowCallLogCap) {
             if (__atomic_fetch_add(&gSlowCallLogged, 1, __ATOMIC_RELAXED) < kSlowCallLogCap) {
                 char caller[32] = {};
@@ -404,18 +435,22 @@ public:
         if (!IOService::start(provider))
             return false;
         setName("Native keystore state service");
+        const bool stateEnabled = native_aks_state_enabled();
         // Panics without a device key: securityd would otherwise drop every item it wrapped in an earlier boot.
-        if (native_aks_state_enabled())
+        if (stateEnabled)
             native_aks_device_key_start();
         // CloudKeychainProxy's open is the one MACF refuses (its sandbox report is the kernel error line on its own thread at each
         // "failed to open connection to AppleKeyStore"); our IOUserClient.cpp grants the one named process in its place.
-        if (!setProperty("NativeKeyStoreEvents", true) ||
-            !setProperty("KeyOperationsAvailable", native_aks_state_enabled()) ||
+        if (!setProperty("NativeKeyStoreEvents", true) || !setProperty("KeyOperationsAvailable", stateEnabled) ||
             !setProperty("NativeSandboxGrantProcess", "CloudKeychainProxy")) {
             IOService::stop(provider);
             return false;
         }
         registerService();
+#if DEVELOPMENT || DEBUG
+        if (stateEnabled)
+            scheduleSeProbe();
+#endif
         return true;
     }
 

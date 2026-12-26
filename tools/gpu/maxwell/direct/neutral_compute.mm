@@ -36,7 +36,7 @@ static bool record(const NmbDirectKernel *kernel, void *context)
         const auto *begin = result.kernel.entry, *end = begin + result.kernel.entries;
         auto entry = [&](unsigned kind) {
             return std::find_if(begin, end, [&](const auto &e) {
-                return e.offset == offset && e.kind == kind;
+                return e.offset == offset && gm20b::kernelEntryKind(e) == kind;
             });
         };
         if (write.type == gm20b::SampledImage || write.type == gm20b::StorageImage ||

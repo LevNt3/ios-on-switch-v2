@@ -93,9 +93,7 @@ struct PredicationTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let probe = gpu.queue.makeCommandBuffer(), let compute = probe.makeComputeCommandEncoder() else {
             throw TestFailure("no command buffer or compute encoder")
         }
@@ -224,12 +222,10 @@ struct PredicationTest: HWTest {
         enc.endIf(second)
         second.endEncoding()
 
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        pass.colorAttachments[0].storeAction = .store
-        let r = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let r = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        ))!
         r.setRenderPipelineState(solid)
         GPU.draw(r, corners: GPU.fullScreen, color: SIMD4<Float>(1, 0, 0, 1))
         r.endEncoding()

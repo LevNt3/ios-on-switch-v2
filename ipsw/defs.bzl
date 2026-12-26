@@ -126,7 +126,8 @@ _CACHE_LIST = "a64x-cache-pretranslated.bin"
 _UPDATES = "os.updates.json"
 
 def _ipsw_pretranslated_impl(ctx):
-    pins = ctx.attr.ipsw[IpswInfo].derived.get("pretranslated", {})
+    ipsw = ctx.attr.ipsw[IpswInfo]
+    pins = ipsw.derived.get("pretranslated", {})
     given = {f.basename: f for f in ctx.files.srcs}
     if sorted(given) != sorted(pins):
         fail("{}: the files {} are not the ones ipsw/pins.bzl's derived \"pretranslated\" pins ({})".format(
@@ -134,44 +135,51 @@ def _ipsw_pretranslated_impl(ctx):
             sorted(given),
             sorted(pins),
         ))
-    checked = {}
-    for name, src in given.items():
-        out = ctx.actions.declare_file(ctx.label.name + "/" + name)
-        ctx.actions.run(
-            executable = ctx.executable._derived,
-            arguments = [src.path, out.path, pins[name]],
-            inputs = [src],
-            outputs = [out],
-            mnemonic = "IpswDerived",
-            progress_message = "Checking %s against its pin" % name,
-        )
-        checked[name] = out
     pins_file = None
+    validation = []
     if pins:
         pins_file = ctx.actions.declare_file(ctx.label.name + "/pins.json")
         ctx.actions.write(pins_file, json.encode_indent(pins, indent = "  ") + "\n")
-    trust = [checked[role + ".trustcache"] for role in _PRETRANSLATE_ROLES if role + ".trustcache" in checked]
+        manifest = ctx.actions.declare_file(ctx.label.name + "/pins.sha256")
+        ctx.actions.write(
+            manifest,
+            "".join(["{}  {}\n".format(pins[name], given[name].path) for name in sorted(pins)]),
+        )
+        ok = ctx.actions.declare_file(ctx.label.name + "/pins.ok")
+        ctx.actions.run_shell(
+            command = '/usr/bin/shasum -a 256 -c "$1" > "$2"',
+            arguments = [manifest.path, ok.path],
+            inputs = [manifest] + list(given.values()),
+            outputs = [ok],
+            mnemonic = "IpswDerivedCheck",
+            progress_message = "Checking %s pretranslated files against their pins" % ipsw.build,
+            execution_requirements = {"requires-darwin": ""},
+        )
+        validation = [ok]
+    trust = [given[role + ".trustcache"] for role in _PRETRANSLATE_ROLES if role + ".trustcache" in given]
+    output_groups = {
+        "pins": depset([pins_file] if pins_file else []),
+        "os_trust": depset([given["os.trustcache"]] if "os.trustcache" in given else []),
+        "os_updates": depset([given[_UPDATES]] if _UPDATES in given else []),
+    }
+    if validation:
+        output_groups["_validation"] = depset(validation)
     return [
-        DefaultInfo(files = depset(checked.values())),
+        DefaultInfo(files = depset(given.values())),
         PretranslatedPinsInfo(
             trust = trust,
-            cache_list = checked.get(_CACHE_LIST),
-            updates = checked.get(_UPDATES),
+            cache_list = given.get(_CACHE_LIST),
+            updates = given.get(_UPDATES),
             pins = pins_file,
         ),
-        OutputGroupInfo(
-            pins = depset([pins_file] if pins_file else []),
-            os_trust = depset([checked["os.trustcache"]] if "os.trustcache" in checked else []),
-            os_updates = depset([checked[_UPDATES]] if _UPDATES in checked else []),
-        ),
+        OutputGroupInfo(**output_groups),
     ]
 
 ipsw_pretranslated = rule(
     implementation = _ipsw_pretranslated_impl,
     doc = "The kind's pretranslate outputs (//translate/arm64e/pretranslate, run offline on the decrypted images), " +
-          "each copied after a sha256 check against pins.bzl's derived \"pretranslated\"; empty for a kind without.",
+          "checked against pins.bzl's derived \"pretranslated\" via a validation action; empty for a kind without.",
     attrs = _IPSW | {
         "srcs": attr.label_list(allow_files = True),
-        "_derived": attr.label(default = "//ipsw:derived", executable = True, cfg = "exec"),
     },
 )

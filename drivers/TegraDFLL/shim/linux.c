@@ -43,7 +43,11 @@ int printk(const char *fmt, ...)
 	return n;
 }
 
-/* devm_* memory is never released (see device.h) */
+struct tdfll_devres {
+	struct tdfll_devres *next;
+	void *ptr;
+};
+
 void *kmalloc(size_t size, gfp_t flags)
 {
 	return switch_linux_malloc(size, 1);
@@ -59,19 +63,60 @@ void kfree(const void *p)
 	switch_linux_free(p);
 }
 
-void *devm_kzalloc(struct device *dev, size_t size, gfp_t flags)
-{
-	return switch_linux_malloc(size, 1);
-}
-
 void *devm_kmalloc(struct device *dev, size_t size, gfp_t flags)
 {
-	return switch_linux_malloc(size, 1);
+	void *ptr = switch_linux_malloc(size, 1);
+	struct tdfll_devres *node = NULL;
+
+	if (!ptr || !dev)
+		return ptr;
+	node = switch_linux_malloc(sizeof(*node), 1);
+	if (!node) {
+		switch_linux_free(ptr);
+		return NULL;
+	}
+	node->ptr = ptr;
+	node->next = dev->tdfll_devres;
+	dev->tdfll_devres = node;
+	return ptr;
+}
+
+void *devm_kzalloc(struct device *dev, size_t size, gfp_t flags)
+{
+	return devm_kmalloc(dev, size, flags);
 }
 
 void devm_kfree(struct device *dev, void *p)
 {
+	struct tdfll_devres **pp = NULL;
+
+	if (!p)
+		return;
+	if (dev) {
+		for (pp = &dev->tdfll_devres; *pp; pp = &(*pp)->next) {
+			if ((*pp)->ptr == p) {
+				struct tdfll_devres *node = *pp;
+
+				*pp = node->next;
+				switch_linux_free(node);
+				break;
+			}
+		}
+	}
 	switch_linux_free(p);
+}
+
+void tdfll_devm_release_all(struct device *dev)
+{
+	if (!dev)
+		return;
+	while (dev->tdfll_devres) {
+		struct tdfll_devres *node = dev->tdfll_devres;
+
+		dev->tdfll_devres = node->next;
+		switch_linux_free(node->ptr);
+		switch_linux_free(node);
+	}
 }
 
 /* pinctrl: only clk-dfll.c's PWM-to-PMIC path asks; the OLED drives its MAX77812 over I2C (no nvidia,pwm-to-pmic) */
@@ -155,6 +200,15 @@ int del_timer_sync(struct timer_list *timer)
 	return timer->tdfll_call && switch_linux_call_cancel_wait(timer->tdfll_call) ? 1 : 0;
 }
 
+void tdfll_timer_free(struct timer_list *timer)
+{
+	if (timer && timer->tdfll_call) {
+		switch_linux_call_cancel_wait(timer->tdfll_call);
+		switch_linux_call_free(timer->tdfll_call);
+		timer->tdfll_call = NULL;
+	}
+}
+
 static void hrtimer_fire(void *arg)
 {
 	struct hrtimer *timer = arg;
@@ -183,6 +237,15 @@ int hrtimer_cancel(struct hrtimer *timer)
 int hrtimer_try_to_cancel(struct hrtimer *timer)
 {
 	return timer->tdfll_call && switch_linux_call_cancel(timer->tdfll_call) ? 1 : 0;
+}
+
+void tdfll_hrtimer_free(struct hrtimer *timer)
+{
+	if (timer && timer->tdfll_call) {
+		switch_linux_call_cancel_wait(timer->tdfll_call);
+		switch_linux_call_free(timer->tdfll_call);
+		timer->tdfll_call = NULL;
+	}
 }
 
 /* device tree: static nodes (see of.h) */
@@ -627,9 +690,14 @@ void clk_unregister(struct clk *clk)
 {
 	struct clk **pp = NULL;
 
+	if (!clk)
+		return;
 	for (pp = &clk_list; *pp; pp = &(*pp)->next) {
 		if (*pp == clk) {
 			*pp = clk->next;
+			if (clk->hw && clk->hw->clk == clk)
+				clk->hw->clk = NULL;
+			switch_linux_free(clk);
 			return;
 		}
 	}

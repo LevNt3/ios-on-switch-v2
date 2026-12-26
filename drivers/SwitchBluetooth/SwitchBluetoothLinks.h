@@ -42,7 +42,9 @@ struct switch_bt_link {
     uint32_t tx;        // ACL packets to it
     uint32_t done;      // completed (Number Of Completed Packets)
     uint32_t peak;      // the most tx - done ever was
-    uint32_t window;    // the most tx - done since the coexistence snapshot last looked (SwitchBluetooth.cpp)
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+    uint32_t window;  // the most tx - done since the coexistence snapshot last looked (SwitchBluetooth.cpp)
+#endif
 };
 
 struct switch_bt_links {
@@ -83,7 +85,12 @@ static inline struct switch_bt_link *switch_bt_link_open(struct switch_bt_links 
     }
     if (!slot)
         return NULL;
-    const struct switch_bt_link fresh = {handle, kind, role, {0}, 0, 0, 0, 0, 0, 0, 0, 0};
+    const struct switch_bt_link fresh = {
+        handle, kind, role, {0}, 0, 0, 0, 0, 0, 0, 0,
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
+        0,
+#endif
+    };
     *slot = fresh;
     for (unsigned i = 0; i < 6; ++i)
         slot->addr[i] = addr[i];
@@ -119,8 +126,10 @@ static inline void switch_bt_link_tx(struct switch_bt_links *links, uint16_t han
     ++slot->tx;
     if (slot->tx - slot->done > slot->peak)
         slot->peak = slot->tx - slot->done;
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
     if (slot->tx - slot->done > slot->window)
         slot->window = slot->tx - slot->done;
+#endif
 }
 
 // HCI_Number_Of_Completed_Packets parameters (Num_Handles, then handle and count pairs): the counts added to their
@@ -168,9 +177,16 @@ struct switch_bt_request {
     uint32_t cod;  // Class of Device
 };
 
+struct switch_bt_gamepad_accept {
+    uint8_t addr[6];  // HCI byte order
+    uint8_t used;
+};
+
 struct switch_bt_requests {
     struct switch_bt_request entry[SWITCH_BT_REQUESTS];
     uint32_t next;
+    struct switch_bt_gamepad_accept accepted_gamepad[SWITCH_BT_REQUESTS];
+    uint32_t accepted_next;
 };
 
 // A gamepad or joystick: major device class Peripheral (5), minor bits 5:2 joystick (1) or gamepad (2).
@@ -200,6 +216,39 @@ static inline void switch_bt_request_note(struct switch_bt_requests *requests, c
     slot->used = 1;
 }
 
+static inline void switch_bt_note_accepted_gamepad(struct switch_bt_requests *requests, const uint8_t addr[6])
+{
+    struct switch_bt_gamepad_accept *slot = NULL;
+    for (unsigned i = 0; i < SWITCH_BT_REQUESTS && !slot; ++i) {
+        struct switch_bt_gamepad_accept *g = &requests->accepted_gamepad[i];
+        bool same = g->used != 0;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = g->addr[b] == addr[b];
+        if (same)
+            slot = g;
+    }
+    if (!slot)
+        slot = &requests->accepted_gamepad[requests->accepted_next++ % SWITCH_BT_REQUESTS];
+    for (unsigned b = 0; b < 6; ++b)
+        slot->addr[b] = addr[b];
+    slot->used = 1;
+}
+
+static inline bool switch_bt_take_accepted_gamepad(struct switch_bt_requests *requests, const uint8_t addr[6])
+{
+    for (unsigned i = 0; i < SWITCH_BT_REQUESTS; ++i) {
+        struct switch_bt_gamepad_accept *g = &requests->accepted_gamepad[i];
+        bool same = g->used != 0;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = g->addr[b] == addr[b];
+        if (!same)
+            continue;
+        g->used = 0;
+        return true;
+    }
+    return false;
+}
+
 // Accept Connection Request parameters (address, role): for a gamepad's request still held, a Role 1 becomes 0 and
 // the request is consumed. Returns true when it changed the role; *cod gets the class when it did.
 static inline bool switch_bt_accept_as_central(struct switch_bt_requests *requests, uint8_t *params, uint32_t length,
@@ -216,11 +265,118 @@ static inline bool switch_bt_accept_as_central(struct switch_bt_requests *reques
         if (!same)
             continue;
         e->used = 0;
-        if (params[6] != 1 || !switch_bt_cod_is_gamepad(e->cod))
+        if (!switch_bt_cod_is_gamepad(e->cod))
+            return false;
+        switch_bt_note_accepted_gamepad(requests, params);
+        if (params[6] != 1)
             return false;
         params[6] = 0;
         if (cod)
             *cod = e->cod;
+        return true;
+    }
+    return false;
+}
+
+// ---- Rail-paired link keys ----------------------------------------------------------------------------------------
+//
+// Joy-Con rail pairing writes a fresh link key to the Joy-Con synchronously, while joyconpaird persists it to
+// bluetoothd/securityd asynchronously. If the Joy-Con detaches and pages before that write completes, bluetoothd
+// answers HCI_Link_Key_Request with its previous key; five stale replies lock the Joy-Con out with 0x17 (Repeated
+// Attempts). Keeping the latest rail key per address lets SwitchBluetooth substitute it in-place on outgoing 0x040B
+// replies. HCI_Link_Key_Notification (0x18) clears the slot so over-the-air Settings pairings always win.
+
+#define SWITCH_BT_RAIL_KEYS 8
+
+struct switch_bt_rail_key {
+    uint8_t addr[6];  // HCI byte order (least significant byte first)
+    uint8_t key[16];  // HCI byte order
+    uint8_t valid;
+};
+
+struct switch_bt_rail_keys {
+    struct switch_bt_rail_key entry[SWITCH_BT_RAIL_KEYS];
+    uint32_t next;
+};
+
+static inline void switch_bt_addr_from_display(uint8_t hci[6], const uint8_t display[6])
+{
+    for (unsigned i = 0; i < 6; ++i)
+        hci[i] = display[5 - i];
+}
+
+static inline void switch_bt_rail_key_set(struct switch_bt_rail_keys *keys, const uint8_t addr[6],
+                                          const uint8_t key[16])
+{
+    struct switch_bt_rail_key *slot = NULL;
+    struct switch_bt_rail_key *empty = NULL;
+    // NOLINTNEXTLINE(modernize-loop-convert): C too (the host harness)
+    for (unsigned i = 0; i < SWITCH_BT_RAIL_KEYS; ++i) {
+        struct switch_bt_rail_key *e = &keys->entry[i];
+        if (!e->valid) {
+            if (!empty)
+                empty = e;
+            continue;
+        }
+        bool same = true;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = e->addr[b] == addr[b];
+        if (same) {
+            slot = e;
+            break;
+        }
+    }
+    if (!slot)
+        slot = empty ? empty : &keys->entry[keys->next++ % SWITCH_BT_RAIL_KEYS];
+    for (unsigned b = 0; b < 6; ++b)
+        slot->addr[b] = addr[b];
+    for (unsigned b = 0; b < 16; ++b)
+        slot->key[b] = key[b];
+    slot->valid = 1;
+}
+
+static inline void switch_bt_rail_key_clear(struct switch_bt_rail_keys *keys, const uint8_t addr[6])
+{
+    // NOLINTNEXTLINE(modernize-loop-convert): C too (the host harness)
+    for (unsigned i = 0; i < SWITCH_BT_RAIL_KEYS; ++i) {
+        struct switch_bt_rail_key *e = &keys->entry[i];
+        if (!e->valid)
+            continue;
+        bool same = true;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = e->addr[b] == addr[b];
+        if (!same)
+            continue;
+        e->valid = 0;
+        for (unsigned b = 0; b < 16; ++b)
+            e->key[b] = 0;
+        return;
+    }
+}
+
+static inline bool switch_bt_rail_key_patch(const struct switch_bt_rail_keys *keys, uint8_t *params, uint32_t length)
+{
+    if (length < 22)
+        return false;
+    // NOLINTNEXTLINE(modernize-loop-convert): C too (the host harness)
+    for (unsigned i = 0; i < SWITCH_BT_RAIL_KEYS; ++i) {
+        const struct switch_bt_rail_key *e = &keys->entry[i];
+        if (!e->valid)
+            continue;
+        bool same = true;
+        for (unsigned b = 0; b < 6 && same; ++b)
+            same = e->addr[b] == params[b];
+        if (!same)
+            continue;
+        bool differs = false;
+        for (unsigned b = 0; b < 16; ++b) {
+            if (params[6 + b] != e->key[b])
+                differs = true;
+        }
+        if (!differs)
+            return false;
+        for (unsigned b = 0; b < 16; ++b)
+            params[6 + b] = e->key[b];
         return true;
     }
     return false;

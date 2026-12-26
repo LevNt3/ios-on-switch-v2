@@ -77,4 +77,37 @@ TEST(GpuBindings, LargeBindingTableFindsEveryInteriorAndRejectsEveryGap)
 			  nullptr);
 	}
 }
+
+TEST(GpuBindings, FirstOverlapHandlesEdgesGapsAndPaddedTails)
+{
+	EXPECT_EQ(switch_gpu_binding_first_overlap<Binding>(nullptr, 0, 0x1000), 0u);
+
+	struct Padded {
+		uint64_t va, range, mappedEnd;
+	};
+
+	const Padded bindings[] = {
+		{0x10000, 0x4000, 0x20000},
+		{0x30000, 0x10000, 0x40000},
+		{0x40000, 0x8000, 0x50000},
+	};
+	const auto endFn = [](const Padded &b) {
+		return b.mappedEnd;
+	};
+
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x0, endFn), 0u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x10000, endFn), 0u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x13fff, endFn), 0u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x18000, endFn), 0u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x1ffff, endFn), 0u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x20000, endFn), 1u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x28000, endFn), 1u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x3ffff, endFn), 1u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x40000, endFn), 2u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x4ffff, endFn), 2u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x50000, endFn), 3u);
+
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x14000), 1u);
+	EXPECT_EQ(switch_gpu_binding_first_overlap(bindings, 3, 0x48000), 3u);
+}
 }  // namespace

@@ -3,25 +3,39 @@
 # kernel_driver's transition (kernel/rules/kernel.bzl).
 #
 #   bazel run //bazel/toolchains/kernel:update_recipes    regenerate recipes.bzl from the native XNU build's tables
+load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_cc//cc/toolchains:cc_toolchain.bzl", "cc_toolchain")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//bazel/lint:defs.bzl", "lint_files")
 load(":config.bzl", "kernel_cc_toolchain_config")
+load(":toolchain_flags_test.bzl", "toolchain_flags_tests")
 
 package(default_visibility = ["//visibility:public"])
 
-# recipes.bzl and recipes_release.bzl are generated (update_recipes), not formatted by hand.
+# recipes.bzl and recipes_12377.bzl are generated (update_recipes), not formatted by hand.
 lint_files(exclude = [
     "recipes.bzl",
     "recipes_12377.bzl",
-    "recipes_12377_release.bzl",
-    "recipes_release.bzl",
 ])
+
+# Opt-in signed-integer-overflow UBSan on DEVELOPMENT kernel driver builds (off by default in debug and release).
+bool_flag(
+    name = "signed_overflow_ubsan",
+    build_setting_default = False,
+    scope = "target",
+)
+
+# Opt-in -ftrivial-auto-var-init=zero on kernel driver builds (off by default to avoid stack zeroing on hot kext paths).
+bool_flag(
+    name = "auto_var_init_zero",
+    build_setting_default = False,
+    scope = "target",
+)
 
 kernel_cc_toolchain_config(
     name = "config",
-    sdk = "//kernel:sdk",
+    sdk = "//kernel:sdk_paths",
     # The main repository's top-level directories with kernel sources (the drivers' tree, the pinned bindings).
     source_roots = [
         "bazel",
@@ -73,6 +87,9 @@ RECIPES = [
     "--recipe=bsd_c=bsd/kern/bsd_init.c:keep_warnings",
     "--recipe=mockfs_c=bsd/vfs/vfs_conf.c:keep_warnings:drop=-DMOCKFS=:drop=-UMOCKFS",
     "--recipe=freestanding_c=osfmk/arm/arm_init.c:strip_includes",
+    "--release-drop-define=IOMATCHDEBUG",
+    "--release-drop-define=IOALLOCDEBUG",
+    "--release-drop-define=OSALLOCDEBUG",
 ]
 
 RECIPE_TABLES = [
@@ -93,15 +110,15 @@ py_test(
         "--tables=" + XNU,
         "--xcode-env=$(rootpath @xcode//:xcode.env)",
         "--out=DEVELOPMENT=$(rootpath :recipes.bzl)",
-        "--out=RELEASE=$(rootpath :recipes_release.bzl)",
+        "--out=RELEASE=$(rootpath :recipes.bzl)",
     ] + RECIPES,
-    data = [
-        ":recipes.bzl",
-        ":recipes_release.bzl",
-    ] + RECIPE_TABLES,
+    data = [":recipes.bzl"] + RECIPE_TABLES,
     main = "//tools/kernel:recipes.py",
     tags = ["requires-darwin"],
-    deps = ["//tools/kernel:common"],
+    deps = [
+        "//tools/kernel:common",
+        "//tools/kernel:starlark_flags",
+    ],
 )
 
 py_binary(
@@ -111,11 +128,14 @@ py_binary(
         "--tables=" + XNU,
         "--xcode-env=$(rootpath @xcode//:xcode.env)",
         "--out=DEVELOPMENT=bazel/toolchains/kernel/recipes.bzl",
-        "--out=RELEASE=bazel/toolchains/kernel/recipes_release.bzl",
+        "--out=RELEASE=bazel/toolchains/kernel/recipes.bzl",
     ] + RECIPES,
     data = RECIPE_TABLES,
     main = "//tools/kernel:recipes.py",
-    deps = ["//tools/kernel:common"],
+    deps = [
+        "//tools/kernel:common",
+        "//tools/kernel:starlark_flags",
+    ],
 )
 
 # The 12377 recipes use its iOS 26 target. At an
@@ -142,15 +162,15 @@ py_test(
         "--tables=" + XNU_12377,
         "--xcode-env=$(rootpath @xcode//:xcode.env)",
         "--out=DEVELOPMENT=$(rootpath :recipes_12377.bzl)",
-        "--out=RELEASE=$(rootpath :recipes_12377_release.bzl)",
+        "--out=RELEASE=$(rootpath :recipes_12377.bzl)",
     ] + RECIPES_12377,
-    data = [
-        ":recipes_12377.bzl",
-        ":recipes_12377_release.bzl",
-    ] + RECIPE_TABLES_12377,
+    data = [":recipes_12377.bzl"] + RECIPE_TABLES_12377,
     main = "//tools/kernel:recipes.py",
     tags = ["requires-darwin"],
-    deps = ["//tools/kernel:common"],
+    deps = [
+        "//tools/kernel:common",
+        "//tools/kernel:starlark_flags",
+    ],
 )
 
 py_binary(
@@ -160,9 +180,18 @@ py_binary(
         "--tables=" + XNU_12377,
         "--xcode-env=$(rootpath @xcode//:xcode.env)",
         "--out=DEVELOPMENT=bazel/toolchains/kernel/recipes_12377.bzl",
-        "--out=RELEASE=bazel/toolchains/kernel/recipes_12377_release.bzl",
+        "--out=RELEASE=bazel/toolchains/kernel/recipes_12377.bzl",
     ] + RECIPES_12377,
     data = RECIPE_TABLES_12377,
     main = "//tools/kernel:recipes.py",
-    deps = ["//tools/kernel:common"],
+    deps = [
+        "//tools/kernel:common",
+        "//tools/kernel:starlark_flags",
+    ],
+)
+
+toolchain_flags_tests(
+    name = "toolchain_flags_test",
+    c_source = "//kits/SwitchRefusal:SwitchRefusal.c",
+    cxx_source = "//drivers/SwitchNVRAM:SwitchNVRAM.cpp",
 )

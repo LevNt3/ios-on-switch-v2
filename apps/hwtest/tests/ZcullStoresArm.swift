@@ -31,15 +31,12 @@ extension ZcullTest {
         let before = GM20BFacade.counters(of: gpu.device)
         paths.insert(
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = 1
-                pass.depthAttachment.storeAction = .dontCare
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target,
+                    depth: depth,
+                    depthStore: .dontCare,
+                    clearDepth: 1
+                ))!
                 encoder.setDepthStencilState(less)
                 encoder.setRenderPipelineState(near)
                 GPU.draw(encoder, corners: GPU.pixelQuad(0, 0, w, h, width: w, height: h, z: 0.25), color: Self.red)

@@ -185,7 +185,7 @@ TEST_P(DeviceStageIn, AnIndirectDispatchCommandOfASpilledBindOffsetIsRefused)
         gm20b::ComputeRecord r = kernel(false);
         r.kernel.setBytes = 16;
         r.kernel.entries = 1;
-        r.kernel.entry[0].kind = gm20b::KernelBuffer;
+        r.kernel.entry[0].kindLevel = gm20b::KernelBuffer;
         r.kernel.entry[0].window = uint32_t(40 + 1) << 24;
         return r;
     }();

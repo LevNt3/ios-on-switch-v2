@@ -26,18 +26,20 @@ public struct PromiseCancelPathTest: GPUPathTest {
 
     public static func halves(_ value: UInt64) -> [UInt32] { [UInt32(value & 0xffff_ffff), UInt32(value >> 32)] }
 
-    /// The surface imported into `maker` and its writes promised: the import's handle and the promise.
+    public static func free(_ handle: UInt64, _ maker: GPUConnection) {
+        _ = maker.call(boFree, GPUConnection.words(halves(handle)), outputSize: 0)
+    }
+
     public static func promise(_ surface: IOSurface, _ maker: GPUConnection) throws -> (UInt64, UInt32) {
         let handle = try imported(surface, maker)
         let (kr, promise) = make(handle, maker, channel: 1)
         guard kr == KERN_SUCCESS else {
-            _ = maker.call(boFree, GPUConnection.words(halves(handle)), outputSize: 0)
+            free(handle, maker)
             throw TestFailure("the writer promise was refused: \(GPUConnection.hex(kr))")
         }
         return (handle, promise)
     }
 
-    /// The surface imported into `maker`: the import's handle
     public static func imported(_ surface: IOSurface, _ maker: GPUConnection) throws -> UInt64 {
         let page = Int(getpagesize())
         let bytes = UInt32((surface.allocationSize + page - 1) / page * page)
@@ -52,7 +54,6 @@ public struct PromiseCancelPathTest: GPUPathTest {
         return GPUConnection.uint64(imported.1, 0)
     }
 
-    /// A promise of the writes of the import `handle`, kept by `channel`: the kern_return_t and the promise
     public static func make(_ handle: UInt64, _ maker: GPUConnection, channel: UInt32) -> (kern_return_t, UInt32) {
         let use = GPUConnection.words(halves(handle) + [surfaceWrite, 0])
         let made = use.withUnsafeBytes { uses -> (kern_return_t, [UInt8]) in
@@ -68,75 +69,93 @@ public struct PromiseCancelPathTest: GPUPathTest {
         maker.call(writerPromise, GPUConnection.words([0, 0, promiseCancel, 0, promise, 0]), outputSize: 8).0
     }
 
-    public func exercise(_ gpu: GPU, _ context: TestContext, _ metrics: inout Metrics) async throws -> [String] {
-        let rowBytes = Self.size * 4
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: Self.size, .height: Self.size, .bytesPerElement: 4, .bytesPerRow: rowBytes,
-            .allocSize: rowBytes * Self.size, .pixelFormat: 0x4247_5241,
-        ]
-        guard PathParts.ownRouteRaw(gpu, part: "the test", counters: counters, &metrics) else { return [] }
-        guard let surface = IOSurface(properties: properties), let maker = GPUConnection() else {
-            throw TestFailure("no IOSurface or TegraGM20B connection")
-        }
-        surface.lock(options: [], seed: nil)
-        for at in stride(from: 0, to: rowBytes * Self.size, by: 4) {
-            (surface.baseAddress + at).copyMemory(from: Self.fill, byteCount: 4)
-        }
-        surface.unlock(options: [], seed: nil)
-        let (handle, promise) = try Self.promise(surface, maker)
-        defer { _ = maker.call(Self.boFree, GPUConnection.words(Self.halves(handle)), outputSize: 0) }
-
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.size, height: Self.size, mipmapped: false
-        )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
+    public static func makeSurfaceCopyTargets(
+        _ gpu: GPU, surface: IOSurface, size: Int
+    ) throws -> (source: MTLTexture, copied: MTLBuffer) {
+        let descriptor = MTLTextureDescriptor.texture2D(.bgra8Unorm, size, size, usage: [.shaderRead], storage: .shared)
         guard let source = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0),
-              let copied = gpu.device.makeBuffer(length: rowBytes * Self.size, options: .storageModeShared),
-              let commands = gpu.queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder()
-        else { throw TestFailure("no surface texture, buffer or command buffer") }
+              let copied = gpu.device.makeBuffer(length: size * size * 4, options: .storageModeShared)
+        else { throw TestFailure("no surface texture or buffer") }
+        return (source, copied)
+    }
+
+    public static func makeSurfaceCopyCommand(
+        _ gpu: GPU, source: MTLTexture, copied: MTLBuffer, size: Int
+    ) throws -> MTLCommandBuffer {
+        guard let commands = gpu.queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else {
+            throw TestFailure("no command buffer")
+        }
+        let rowBytes = size * 4
         blit.copy(
             from: source, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-            sourceSize: MTLSize(width: Self.size, height: Self.size, depth: 1), to: copied, destinationOffset: 0,
-            destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * Self.size
+            sourceSize: MTLSize(width: size, height: size, depth: 1), to: copied, destinationOffset: 0,
+            destinationBytesPerRow: rowBytes, destinationBytesPerImage: rowBytes * size
         )
         blit.endEncoding()
-        let start = DispatchTime.now()
-        let cancel = Cancel()
-        commands.commit()
-        DispatchQueue.global().asyncAfter(deadline: start + Self.parkMs / 1000) {
-            cancel.at = DispatchTime.now()
-            let words = GPUConnection.words([0, 0, Self.promiseCancel, 0, promise, 0])
-            cancel.result = maker.call(Self.writerPromise, words, outputSize: 8).0
-            cancel.done.signal()
-        }
-        commands.waitUntilCompleted()
-        let ended = DispatchTime.now()
-        cancel.done.wait()
-        let tookMs = Double(ended.uptimeNanoseconds - start.uptimeNanoseconds) / 1e6
-        let afterMs = Double(Int64(ended.uptimeNanoseconds) - Int64(cancel.at.uptimeNanoseconds)) / 1e6
+        return commands
+    }
+
+    public static func judgeParkAndCancel(
+        what: String, start: DispatchTime, ended: DispatchTime, cancel: PromiseDelayedCancel,
+        parkMs: Double, goesOnMs: Double, metrics: inout Metrics
+    ) -> [String] {
+        let tookMs = PromiseUnkeptPathTest.ms(start, ended)
+        let afterMs = PromiseUnkeptPathTest.ms(cancel.at, ended)
         metrics.set("took_ms", String(format: "%.1f", tookMs))
         metrics.set("after_cancel_ms", String(format: "%.1f", afterMs))
         var failures: [String] = []
         if cancel.result != KERN_SUCCESS {
             failures.append("the cancel was refused: \(GPUConnection.hex(cancel.result))")
         }
-        if commands.status != .completed { failures.append("the copy ended \(commands.status.rawValue)") }
-        if tookMs < Self.parkMs * 0.8 {
-            failures.append(String(format: "the copy ended %.1f ms in: it never waited for the promise", tookMs))
+        if tookMs < parkMs * 0.8 {
+            failures.append(String(format: "the %@ %.1f ms in: it never waited for the promise", what, tookMs))
         }
-        if afterMs > Self.goesOnMs {
+        if afterMs > goesOnMs {
             failures.append(
-                String(format: "the copy ended %.1f ms after the cancel (at most %.0f)", afterMs, Self.goesOnMs)
+                String(format: "the %@ %.1f ms after the cancel (at most %.0f)", what, afterMs, goesOnMs)
             )
         }
+        return failures
+    }
+
+    public func exercise(_ gpu: GPU, _ context: TestContext, _ metrics: inout Metrics) async throws -> [String] {
+        guard PathParts.ownRouteRaw(gpu, part: "the test", counters: counters, &metrics) else { return [] }
+        let surface = try GPU.makeBGRA8Surface(width: Self.size, height: Self.size, fill: Self.fill)
+        guard let maker = GPUConnection() else { throw TestFailure("no TegraGM20B connection") }
+        let (handle, promise) = try Self.promise(surface, maker)
+        defer { Self.free(handle, maker) }
+
+        let (source, copied) = try Self.makeSurfaceCopyTargets(gpu, surface: surface, size: Self.size)
+        let commands = try Self.makeSurfaceCopyCommand(gpu, source: source, copied: copied, size: Self.size)
+        let start = DispatchTime.now()
+        let cancel = PromiseDelayedCancel(maker, promise: promise, deadline: start + Self.parkMs / 1000)
+        commands.commit()
+        commands.waitUntilCompleted()
+        let ended = DispatchTime.now()
+        cancel.wait()
+        var failures = Self.judgeParkAndCancel(
+            what: "copy ended", start: start, ended: ended, cancel: cancel,
+            parkMs: Self.parkMs, goesOnMs: Self.goesOnMs, metrics: &metrics
+        )
+        if commands.status != .completed { failures.append("the copy ended \(commands.status.rawValue)") }
         let got = Array(UnsafeRawBufferPointer(start: copied.contents(), count: 4))
         if got != Self.fill { failures.append("the copy read \(got), not the surface's \(Self.fill)") }
         return failures
     }
 }
 
-private final class Cancel: @unchecked Sendable {
-    var at = DispatchTime.now(), result = KERN_SUCCESS
-    let done = DispatchSemaphore(value: 0)
+public final class PromiseDelayedCancel: @unchecked Sendable {
+    public private(set) var at = DispatchTime.now()
+    public private(set) var result = KERN_SUCCESS
+    private let done = DispatchSemaphore(value: 0)
+
+    public init(_ maker: GPUConnection, promise: UInt32, deadline: DispatchTime) {
+        DispatchQueue.global().asyncAfter(deadline: deadline) { [self] in
+            at = DispatchTime.now()
+            result = PromiseCancelPathTest.cancel(promise, maker)
+            done.signal()
+        }
+    }
+
+    public func wait() { done.wait() }
 }

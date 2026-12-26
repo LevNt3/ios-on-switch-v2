@@ -263,10 +263,6 @@ class Installer:
             if not (system / 'private/preboot').is_dir():
                 raise host.HostError('the System volume has no /private/preboot (the kernel mounts Preboot there)')
             populate.seed_data(system, data, owners, self.log, self.args.reseed_data)
-            sources = {'system_cryptex': self.args.system_cryptex, 'app_cryptex': self.args.app_cryptex}
-            populate.stage_cryptexes(
-                preboot, self.spec, populate.cryptex_images(self.spec, self.pins, sources), owners, self.log
-            )
             if self.args.boot_package:
                 cards.sync_overlay(data, self.args.boot_package, self.log)
                 if self.args.pretranslated_trust:
@@ -275,6 +271,14 @@ class Installer:
                     translated_tree.stage(data, carried, wanted, self.log)
                 staged_apps.stage(data, owners, self.log, package=Path(self.args.boot_package))
                 bootstrap.stage(data, self.args.boot_package, self.pins, self.log, owners)
+            if self.args.linearize:
+                populate.optimize_layout(data, None, self.log)
+            sources = {'system_cryptex': self.args.system_cryptex, 'app_cryptex': self.args.app_cryptex}
+            populate.stage_cryptexes(
+                preboot, self.spec, populate.cryptex_images(self.spec, self.pins, sources), owners, self.log
+            )
+            if self.args.linearize:
+                populate.optimize_layout(None, preboot, self.log, spec=self.spec)
 
     def boot_entry(self) -> None:
         if not self.args.boot_package:
@@ -420,6 +424,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--partition', help='the partition to install to, by GPT name, when the card has several')
     parser.add_argument('--no-eject', action='store_true')
     parser.add_argument('--keep-scratch', action='store_true')
+    parser.add_argument(
+        '--linearize',
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help='linearize hot-boot files on Data and Preboot in launch order and pre-decompress small zlib decmpfs',
+    )
     parser.add_argument(
         '--unprivileged-test',
         action='store_true',

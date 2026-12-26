@@ -18,6 +18,7 @@
 
 #include "../pack/nvdec_comp.h"
 #include "../comp.h"
+#include "../comp_pool.h"
 
 namespace {
 
@@ -412,4 +413,216 @@ TEST(GM20BComp, SizeClassesTakeAnyGranule)
     EXPECT_EQ(gm20b::sizeClassBytes(9 * 65536, 65536), 10u * 65536);
     EXPECT_EQ(gm20b::sizeClassBytes(7296u << 10, gm20b::kCompGranule), gm20b::compClassBytes(7296u << 10));
 }
+
+TEST(GM20BComp, CompPoolSuballocatesByKindAlignsAndCoalesces)
+{
+    gm20b::CompPool pool;
+    const gm20b::Bo c32a{1, 0x1000000, 1u << 20, nullptr};
+    const gm20b::Bo c32b{2, 0x2000000, 1u << 20, nullptr};
+    const gm20b::Bo c64{3, 0x3000000, 1u << 20, nullptr};
+    const uint32_t idxA = pool.addChunk(c32a, gm20b::kCompKindC32, 10, 1000);
+    const uint32_t idxB = pool.addChunk(c32b, gm20b::kCompKindC32, 10, 1000);
+    pool.addChunk(c64, gm20b::kCompKindC64, 10, 1000);
+    EXPECT_TRUE(pool.hasKind(gm20b::kCompKindC32));
+    EXPECT_TRUE(pool.hasKind(gm20b::kCompKindC64));
+    EXPECT_FALSE(pool.hasKind(gm20b::kCompKindZF32));
+
+    gm20b::CompSpan s0, s1, s2, s64;
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 12000, 1, s0));
+    EXPECT_EQ(s0.chunk, idxA);
+    EXPECT_EQ(s0.offset, 0u);
+    EXPECT_EQ(s0.bytes, 12288u);
+    EXPECT_EQ(s0.va, c32a.va);
+
+    // Prefers partially-used chunk A over empty chunk B and honors 16 KiB alignment.
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 8192, 16384, s1));
+    EXPECT_EQ(s1.chunk, idxA);
+    EXPECT_EQ(s1.offset, 16384u);
+    EXPECT_EQ(s1.bytes, 16384u);
+    EXPECT_EQ(s1.va, c32a.va + 16384u);
+
+    // C64 allocations never land in C32 chunks.
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC64, 65536, 4096, s64));
+    EXPECT_EQ(s64.va, c64.va);
+
+    // Releasing s0 and s1 coalesces chunk A back to a full 1 MiB span.
+    uint32_t emptied = UINT32_MAX;
+    ASSERT_TRUE(pool.release(s0, 11, 2000, &emptied));
+    EXPECT_EQ(emptied, UINT32_MAX);
+    ASSERT_TRUE(pool.release(s1, 12, 3000, &emptied));
+    EXPECT_EQ(emptied, idxA);
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 1u << 20, 4096, s2));
+    EXPECT_EQ(s2.offset, 0u);
+    EXPECT_EQ(s2.bytes, 1u << 20);
+
+    // Shortage eviction frees empty chunk B while keeping in-use chunk A and C64 intact.
+    std::vector<gm20b::Bo> evicted;
+    const uint64_t freed = pool.takeEmptyForShortage({2u << 20, gm20b::kCompKindZF32}, false, 0, evicted);
+    EXPECT_EQ(freed, 1u << 20);
+    ASSERT_EQ(evicted.size(), 1u);
+    EXPECT_EQ(evicted[0].handle, c32b.handle);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC32), 1u);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC64), 1u);
+
+    // Idle eviction drops chunk A once released and stale, keeping in-use C64 live.
+    ASSERT_TRUE(pool.release(s2, 13, 4000));
+    evicted.clear();
+    pool.takeIdle(13 + gm20b::kCompIdleCommits + 1, 5000, true, evicted);
+    ASSERT_EQ(evicted.size(), 1u);
+    EXPECT_EQ(evicted[0].handle, c32a.handle);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC32), 0u);
+    EXPECT_EQ(pool.liveChunkCount(gm20b::kCompKindC64), 1u);
+    EXPECT_EQ(idxB, 1u);
+}
+
+TEST(GM20BComp, CompPoolAliasLeasesReuseSpanAndBlockEvictionUntilReleased)
+{
+    gm20b::CompPool pool;
+    const gm20b::Bo chunk{10, 0x4000000, 1u << 20, nullptr};
+    const uint32_t idx = pool.addChunk(chunk, gm20b::kCompKindC32, 1, 100);
+
+    gm20b::CompSpan s0, s1;
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 65536, 16384, s0));
+    ASSERT_TRUE(pool.releaseAliased(s0));
+    EXPECT_EQ(pool.freeBytes(gm20b::kCompKindC32), 1u << 20);
+    EXPECT_EQ(pool.nextIdleDeadline(), 0u) << "an alias lease pins the chunk off idle trim";
+
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 65536, 16384, s1));
+    EXPECT_EQ(s1.va, s0.va);
+    uint32_t emptied = UINT32_MAX;
+    ASSERT_TRUE(pool.release(s1, 2, 200, &emptied));
+    EXPECT_EQ(emptied, UINT32_MAX) << "still pinned by s0's alias lease";
+
+    gm20b::Bo detached;
+    uint32_t kind = 0;
+    EXPECT_FALSE(pool.detachChunkIfEmpty(idx, detached, kind));
+    std::vector<gm20b::Bo> evicted;
+    EXPECT_EQ(pool.takeEmptyForShortage({2u << 20, gm20b::kCompKindZF32}, true, 0, evicted), 0u);
+    pool.takeIdle(gm20b::kCompIdleCommits + 10, gm20b::kCompIdleNs * 2, true, evicted);
+    EXPECT_TRUE(evicted.empty());
+
+    ASSERT_TRUE(pool.releaseAlias(idx, 3, 300, &emptied));
+    EXPECT_EQ(emptied, idx);
+    EXPECT_EQ(pool.nextIdleDeadline(), 300u + gm20b::kCompIdleNs);
+    EXPECT_TRUE(pool.detachChunkIfEmpty(idx, detached, kind));
+    EXPECT_EQ(detached.handle, chunk.handle);
+    EXPECT_EQ(kind, gm20b::kCompKindC32);
+
+    const gm20b::Bo big{11, 0x8000000, 8u << 20, nullptr};
+    const uint32_t bigIdx = pool.addAliasedChunk(big, gm20b::kCompKindC32, 4, 400);
+    gm20b::CompSpan bigSpan;
+    ASSERT_TRUE(pool.alloc(gm20b::kCompKindC32, 8u << 20, 16384, bigSpan));
+    EXPECT_EQ(bigSpan.chunk, bigIdx);
+    EXPECT_EQ(bigSpan.va, big.va);
+    emptied = UINT32_MAX;
+    ASSERT_TRUE(pool.release(bigSpan, 5, 500, &emptied));
+    EXPECT_EQ(emptied, UINT32_MAX);
+    EXPECT_FALSE(pool.detachChunkIfEmpty(bigIdx, detached, kind));
+    ASSERT_TRUE(pool.releaseAlias(bigIdx, 6, 600, &emptied));
+    EXPECT_EQ(emptied, bigIdx);
+    EXPECT_TRUE(pool.detachChunkIfEmpty(bigIdx, detached, kind));
+    EXPECT_EQ(detached.handle, big.handle);
+}
+
+TEST(GM20BComp, CompReleaseRearmsIdleThreadOnlyWhenChunkEmptiesOrDeadlineMovesEarlier)
+{
+    const std::string compSrc = switch_ios::test::SourceText("../comp.cpp");
+    const std::string privSrc = switch_ios::test::SourceText("../private_comp.cpp");
+
+    const std::string rearm = switch_ios::test::Body(compSrc, "void Device::compRearmIdle(");
+    ASSERT_FALSE(rearm.empty());
+    // the rule is CompIdleSleep's (its tests below); the device asks it before any wake, and of nothing due asks nothing
+    EXPECT_NE(rearm.find("if (stopping_ || !dueNs)"), std::string::npos);
+    EXPECT_NE(rearm.find("if (!compIdle_.wakes(dueNs))"), std::string::npos);
+    EXPECT_LT(rearm.find("if (!compIdle_.wakes(dueNs))"), rearm.find("compWake_.notify_one()"));
+    const std::string loop = switch_ios::test::Body(compSrc, "void Device::compStart(");
+    EXPECT_NE(loop.find("compIdle_.sleeps(compDeadline())"), std::string::npos);
+    // plain memory is made before its backing, when nothing else may be due: its rearm names the memory's own idle
+    // time, or a process that makes one and goes idle would never start the thread that trims it
+    const std::string backings = switch_ios::test::SourceText("../pass_backings.cpp");
+    const std::string own = "compRearmIdle(compSooner(compDeadline(), compClock() + kCompIdleNs));";
+    const size_t first = backings.find(own);
+    ASSERT_NE(first, std::string::npos);
+    EXPECT_NE(backings.find(own, first + 1), std::string::npos);
+    EXPECT_EQ(backings.find("compRearmIdle(compDeadline());"), std::string::npos);
+
+    const std::string rel = switch_ios::test::Body(privSrc, "void Device::compRelease(");
+    ASSERT_FALSE(rel.empty());
+    EXPECT_NE(rel.find("if (!stopping_ && emptyChunk != UINT32_MAX)"), std::string::npos);
+    EXPECT_EQ(rel.find("compStart()"), std::string::npos);
+}
+
+// Switch-recorder-34 (2 Dec): Core Animation's release threads handed textures back 94 times a second and each one woke
+// the compressed-memory thread, which found the memory in use again, slept until asked and was woken by the next
+TEST(GM20BComp, MemoryThatEmptiesAndFillsAgainWakesItsThreadOnceAnIdlePeriod)
+{
+    gm20b::CompIdleSleep sleep;
+    constexpr uint64_t kMs = 1'000'000;
+    uint64_t now = 1000 * kMs;
+    int wakes = 0;
+    (void)sleep.sleeps(0);
+    const auto released = [&] {
+        if (!sleep.wakes(now + gm20b::kCompIdleNs))
+            return;
+        wakes++;
+        sleep.woke();
+        EXPECT_EQ(sleep.sleeps(0), now + gm20b::kCompIdleNs) << "filled again by its look: it still sleeps until then";
+    };
+    for (int release = 0; release < 200; release++, now += 10 * kMs)
+        released();
+    EXPECT_EQ(wakes, 1);
+    // its sleep over with nothing due, it sleeps until asked, and the next release is the next period's one wake
+    now += gm20b::kCompIdleNs;
+    sleep.woke();
+    EXPECT_EQ(sleep.sleeps(0), 0u);
+    for (int release = 0; release < 200; release++, now += 10 * kMs)
+        released();
+    EXPECT_EQ(wakes, 2);
+}
+
+// Backings retired one after another are each due at once, which the thread's soonest look (kCompRecheckNs) bounds:
+// woken for the first, it sleeps until that look even where the retired backing went and nothing is due for seconds
+TEST(GM20BComp, BackingsRetiredOneAfterAnotherWakeItsThreadOnceALook)
+{
+    gm20b::CompIdleSleep sleep;
+    constexpr uint64_t kMs = 1'000'000;
+    uint64_t now = 1000 * kMs;
+    int wakes = 0;
+    (void)sleep.sleeps(now + gm20b::kCompIdleNs);
+    for (int retired = 0; retired < 90; retired++, now += 10 * kMs) {
+        if (!sleep.wakes(now + gm20b::kCompRecheckNs))
+            continue;
+        wakes++;
+        sleep.woke();
+        EXPECT_EQ(sleep.sleeps(now + gm20b::kCompIdleNs), now + gm20b::kCompRecheckNs);
+    }
+    EXPECT_EQ(wakes, 1) << "90 in 0.9 s";
+}
+
+// Made with nothing else due, memory still arms the thread for its own idle time
+TEST(GM20BComp, MemoryMadeWithNothingElseDueArmsTheThread)
+{
+    gm20b::CompIdleSleep sleep;
+    EXPECT_EQ(sleep.sleeps(0), 0u);
+    EXPECT_FALSE(sleep.wakes(gm20b::compSooner(0, 0)));
+    EXPECT_TRUE(sleep.wakes(gm20b::compSooner(0, 5000 + gm20b::kCompIdleNs)));
+    sleep.woke();
+    EXPECT_EQ(sleep.sleeps(0), 5000 + gm20b::kCompIdleNs);
+}
+
+TEST(GM20BComp, OnlyMemoryDueBeforeItsSleepEndsWakesTheThread)
+{
+    gm20b::CompIdleSleep sleep;
+    EXPECT_FALSE(sleep.wakes(4000)) << "a thread that is not asleep looks for itself";
+    EXPECT_EQ(sleep.sleeps(5000), 5000u);
+    EXPECT_FALSE(sleep.wakes(0)) << "nothing due";
+    EXPECT_FALSE(sleep.wakes(6000));
+    EXPECT_TRUE(sleep.wakes(4000));
+    EXPECT_FALSE(sleep.wakes(4500)) << "woken already for sooner";
+    sleep.woke();
+    EXPECT_EQ(sleep.sleeps(9000), 4000u);
+    sleep.woke();
+    EXPECT_EQ(sleep.sleeps(9000), 9000u);
+}
+
 }  // namespace

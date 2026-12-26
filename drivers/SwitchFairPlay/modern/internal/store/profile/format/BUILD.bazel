@@ -1,0 +1,8 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "format",
+    srcs = ["types.go"],
+    importpath = "github.com/londek/ipadecrypt/internal/store/profile/format",
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+)

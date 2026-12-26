@@ -42,24 +42,13 @@ struct TessellationRootTableTest: HWTest {
     """
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.n
         let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
         guard let post = library.makeFunction(name: "tess_root_post") else { throw TestFailure("no post function") }
-        let vertices = MTLVertexDescriptor()
-        vertices.attributes[0].format = .float4
-        vertices.attributes[0].bufferIndex = 0
-        vertices.layouts[0].stride = MemoryLayout<SIMD4<Float>>.stride
-        vertices.layouts[0].stepFunction = .perPatchControlPoint
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = post
-        descriptor.fragmentFunction = library.makeFunction(name: "tess_root_colour")
-        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        descriptor.vertexDescriptor = vertices
-        descriptor.tessellationPartitionMode = .integer
-        descriptor.maxTessellationFactor = 16
+        let descriptor = gpu.quadPatchPipelineDescriptor(
+            library: library, vertex: "tess_root_post", fragment: "tess_root_colour"
+        )
         let state = try await gpu.device.makeRenderPipelineState(descriptor: descriptor)
         let pointed = try gpu.buffer([SIMD4<Float>(1, 0, 1, 1)])
         let direct = try gpu.buffer([SIMD4<Float>(0, 0, 1, 1)])
@@ -67,18 +56,12 @@ struct TessellationRootTableTest: HWTest {
         let arguments = try gpu.buffer(max(encoder.encodedLength, 16))
         encoder.setArgumentBuffer(arguments, offset: 0)
         encoder.setBuffer(pointed, offset: 0, index: 0)
-        let points = try gpu.buffer([
-            SIMD4<Float>(-1, -1, 0, 1), SIMD4<Float>(1, -1, 0, 1), SIMD4<Float>(1, 1, 0, 1), SIMD4<Float>(-1, 1, 0, 1),
-        ])
+        let points = try gpu.buffer(GPU.unitQuadPatch)
         let factors = try gpu.buffer([Float16](repeating: 1, count: 6))
         let targets = [try gpu.texture(.rgba8Unorm, n, n), try gpu.texture(.rgba8Unorm, n, n)]
         let path = try await gpu.run { commands in
             for (k, target) in targets.enumerated() {
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let render = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let render = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 render.setRenderPipelineState(state)
                 render.useResource(pointed, usage: .read, stages: .vertex)
                 render.setVertexBuffer(points, offset: 0, index: 0)
@@ -107,7 +90,8 @@ struct TessellationRootTableTest: HWTest {
             }
             metrics.set("\(label)_wrong", wrong)
             metrics.set(
-                "\(label)_middle", Array(pixels.pixel(n / 2, n / 2, width: n)).map(String.init).joined(separator: "/")
+                "\(label)_middle",
+                Array(pixels.pixel(n / 2, n / 2, width: n)).map(String.init).joined(separator: "/")
             )
             if wrong > 0 { failures.append(label) }
         }

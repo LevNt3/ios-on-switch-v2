@@ -14,24 +14,27 @@
 
 class GpuMemoryRelease {
 public:
+    enum class Pressure : uint8_t {
+        Mild,
+        Critical,
+        Background,
+        Explicit,
+    };
+
     void start(void (*releaser)(void *), void *context)
     {
         release_ = releaser;
+        releasePressure_ = nullptr;
         context_ = context;
-        queue_ =
-            dispatch_queue_create("com.brunostjohn.switch.gpu-memory",
-                                  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-        // The process's own limit warnings (libdispatch's private PROC_LIMIT bits) as well as the system's: WidgetRenderer's
-        // warning came from nearing its own limit.
-        pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, kPressure | kProcLimit, queue_);
-        if (!pressure_)
-            pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, kPressure, queue_);
-        if (pressure_) {
-            dispatch_source_set_event_handler(pressure_, ^{
-                release();
-            });
-            dispatch_activate(pressure_);
-        }
+        startSource();
+    }
+
+    void start(void (*releaser)(void *, Pressure), void *context)
+    {
+        release_ = nullptr;
+        releasePressure_ = releaser;
+        context_ = context;
+        startSource();
     }
 
     // The app went to the background (UIApplicationDidEnterBackgroundNotification, or an extension's host did:
@@ -43,7 +46,7 @@ public:
         if (!queue_ || background_.exchange(true, std::memory_order_acq_rel))
             return;
         dispatch_sync_f(queue_, this, [](void *self) {
-            static_cast<GpuMemoryRelease *>(self)->release();
+            static_cast<GpuMemoryRelease *>(self)->run(Pressure::Background);
         });
     }
 
@@ -52,16 +55,61 @@ public:
         background_.store(false, std::memory_order_release);
     }
 
-    void release()
+    // On the release's queue, as memory pressure runs it: one release at a time
+    void release(Pressure pressure = Pressure::Explicit)
     {
-        if (release_)
-            release_(context_);
+        if (!queue_) {
+            run(pressure);
+            return;
+        }
+#if !defined(SWITCH_DEBUG) || SWITCH_DEBUG
+        dispatch_assert_queue_not(queue_);
+#endif
+
+        struct Ask {
+            GpuMemoryRelease *self;
+            Pressure pressure;
+        } ask = {this, pressure};
+
+        dispatch_sync_f(queue_, &ask, [](void *a) {
+            static_cast<Ask *>(a)->self->run(static_cast<Ask *>(a)->pressure);
+        });
     }
 
 private:
+    void run(Pressure pressure)
+    {
+        if (releasePressure_)
+            releasePressure_(context_, pressure);
+        else if (release_)
+            release_(context_);
+    }
+
+    void startSource()
+    {
+        queue_ =
+            dispatch_queue_create("com.brunostjohn.switch.gpu-memory",
+                                  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        // The process's own limit warnings (libdispatch's private PROC_LIMIT bits) as well as the system's: WidgetRenderer's
+        // warning came from nearing its own limit.
+        pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, kPressure | kProcLimit, queue_);
+        if (!pressure_)
+            pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, kPressure, queue_);
+        if (pressure_) {
+            dispatch_source_set_event_handler(pressure_, ^{
+                const uintptr_t data = dispatch_source_get_data(pressure_);
+                const Pressure level =
+                    (data & (DISPATCH_MEMORYPRESSURE_CRITICAL | kProcLimit)) ? Pressure::Critical : Pressure::Mild;
+                run(level);
+            });
+            dispatch_activate(pressure_);
+        }
+    }
+
     static constexpr uintptr_t kPressure = DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL;
     static constexpr uintptr_t kProcLimit = 0x10 | 0x20;  // DISPATCH_MEMORYPRESSURE_PROC_LIMIT_WARN, _CRITICAL
     void (*release_)(void *) = nullptr;
+    void (*releasePressure_)(void *, Pressure) = nullptr;
     void *context_ = nullptr;
     dispatch_queue_t queue_ = nullptr;
     dispatch_source_t pressure_ = nullptr;

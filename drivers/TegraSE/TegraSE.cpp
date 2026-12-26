@@ -11,7 +11,8 @@
 //     mccif_supported): over the AHB, which takes one outstanding read per master (TRM 19.4.1), both engines ran at
 //     about 120 MB/s for every algorithm, a tenth of the A57s' AES and SHA instructions. SE2 stays on the AHB (kMemif).
 //     The engine takes 32-bit addresses: a buffer with any byte above 4 GiB goes through the engine's bounce buffer
-//     (256 KiB, below 4 GiB) and is counted, as is anything bigger the engine cannot reach (then the CPU does it).
+//     (64 KiB, below 4 GiB, pre-allocated at bring-up) and is counted, as is anything bigger the engine cannot reach
+//     (then the CPU does it).
 //   - Keyslots 1..13 of each engine as a key cache (0 is L4T's SRK slot, 14/15 Mariko's boot keys and the
 //     AppleKeyStore stand-in's): a key already in a slot is not written again.
 //   - Completion by interrupt. After the end interrupt the only wait is the bounded drain T210B01 needs before the
@@ -56,6 +57,7 @@
 #include <corecrypto/ccmode_impl.h>
 #pragma clang diagnostic pop
 #include "TegraSE.h"
+#include "TegraSERsa.h"
 #include "TegraSESmmu.h"
 #if (DEVELOPMENT || DEBUG) && !SWITCH_MMIO_HOST_MODEL
 #include <sys/errno.h>
@@ -69,6 +71,7 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
 extern "C" {
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
@@ -136,17 +139,15 @@ constexpr uint64_t kMcPA = 0x70019000;
 constexpr uint32_t kCarSuperSe = 0x704;
 
 constexpr unsigned kEngines = 2, kFirstSlot = 1, kLastSlot = 13;
-constexpr uint32_t kBounceBytes = 256 * 1024;
+constexpr uint32_t kBounceBytes = 64 * 1024;
 // List page (4 KiB): separate 64-byte cache lines for in/out scatter lists, inline small bounce (boot KAT/RNG), and
-// CMAC's last-block scratch so 256 KiB bounce buffers stay unallocated until bulk DMA actually needs them.
+// CMAC's last-block scratch.
 constexpr uint32_t kListBytes = 0x1000, kInList = 0x000, kOutList = 0x640, kSmallIn = 0xc80, kSmallOut = 0xd80,
                    kScratch = 0xf80;
 constexpr uint32_t kSmallBounceBytes = 256;
 constexpr unsigned kMaxEntries = 192;
 constexpr uint32_t kOpTimeoutMs = 200;
-#if DEVELOPMENT || DEBUG
 constexpr size_t kHookMinBytes = 1024;  // smaller compresses (finals, short updates) stay on the CPU
-#endif
 
 struct Dma {
     switch_dma_buffer buffer;
@@ -171,26 +172,29 @@ struct Engine {
     uint32_t intid, ahbMaster;
     volatile uint8_t *regs;
     IOService *nub;
+    IOSimpleLock *irqLock;
     int event;
     uint32_t seen, status, owner;
-    bool up, busy, proven;
+    bool up, busy, proven, suspended;
     uint16_t slotsUsable;  // bit per keyslot the engine lets EL1 update and use
     Slot slots[16];
     uint64_t clock;  // LRU stamp
     Dma list, bounceIn, bounceOut;
     uint64_t ops;
+    char why[224];
 };
 
 Engine gEngines[kEngines] = {
-    {"SE1", 0x70012000, 32 + 58, 1u << 14, nullptr, nullptr, 0, 0, 0, 0, false, false, false, 0, {}, 0, {}, {}, {}, 0},
-    {"SE2", 0x70412000, 32 + 190, 1u << 13, nullptr, nullptr, 0, 0, 0, 0, false, false, false, 0, {}, 0, {}, {}, {}, 0},
+    {"SE1", 0x70012000, 32 + 58, 1u << 14, nullptr, nullptr, nullptr, 0,  0,  0, 0, false,
+     false, false,      false,   0,        {},      0,       {},      {}, {}, 0, {}},
+    {"SE2", 0x70412000, 32 + 190, 1u << 13, nullptr, nullptr, nullptr, 0,  0,  0, 0, false,
+     false, false,      false,    0,        {},      0,       {},      {}, {}, 0, {}},
 };
 volatile uint8_t *gAhb, *gMc;
 IOLock *gQueue;
 bool gSleeping;  // tegra_se_suspend to tegra_se_resume: callers take the CPU path
 int gQueueEvent;
 uint32_t gQueueWaiters;
-char gWhy[224];
 
 // Algorithms, each on or off for the boot, with its counters.
 enum Alg : unsigned {
@@ -211,74 +215,153 @@ const char *const kAlgName[ALGS] = {"sha1",    "sha224",  "sha256",  "sha384",  
                                     "aes-ecb", "aes-cbc", "aes-ctr", "aes-ofb", "aes-cmac"};
 
 struct AlgState {
-    volatile bool on;
+    bool on;
     volatile uint64_t bytes, bounced;
 };
 
 AlgState gAlg[ALGS];
-// From this many bytes an algorithm goes to the engines. 25 Nov's timing run (both engines over the AHB) had the CPU
-// answer sooner at every size to 1 MiB; past that the engines still free the CPU for the whole transfer, which is the
-// bulk route debug kernels ran then (2 MiB). Code-signing's page hashes (16 KiB at most) stay on the CPU. A debug
-// kernel's timing run lowers a cutover where it measures every engine no slower.
+// From this many bytes an algorithm goes to the engines. A57 has ARMv8-CE for SHA-1, SHA-256 and AES (so those stay on
+// the CPU below kBulk unless a debug timing run measures lower), but no FEAT_SHA512 (ARMv8.2), so SHA-384 and SHA-512
+// offload to SE1 (MCCIF) from kSha512Cutover up in both debug and release kernels, and spill onto SE2 (AHB) when SE1
+// is busy from kSha512AhbCutover up.
 constexpr size_t kBulk = 2u << 20;
-volatile size_t gCutover[ALGS] = {kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, kBulk, kBulk};
+constexpr size_t kSha512Cutover = 16u << 10;
+constexpr size_t kSha512AhbCutover = 64u << 10;
+size_t gCutover[ALGS] = {kBulk, kBulk, kBulk, kSha512Cutover, kSha512Cutover, kBulk, kBulk, kBulk, kBulk, kBulk};
+size_t gSha512AhbCutover = kSha512AhbCutover;
+bool gSha512AllowAhb;
 // The driver's own known-answer and timing threads: every size to the engines, whatever the cutover.
-thread_t volatile gForced[2];
+thread_t gForced[2];
+
+bool engineIsUp(const Engine &e)
+{
+    return __atomic_load_n(&e.up, __ATOMIC_ACQUIRE);
+}
+
+void setEngineUp(Engine &e, bool v)
+{
+    __atomic_store_n(&e.up, v, __ATOMIC_RELEASE);
+}
+
+bool engineProven(const Engine &e)
+{
+    return __atomic_load_n(&e.proven, __ATOMIC_ACQUIRE);
+}
+
+void setEngineProven(Engine &e, bool v)
+{
+    __atomic_store_n(&e.proven, v, __ATOMIC_RELEASE);
+}
+
+bool isSleeping()
+{
+    return __atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE);
+}
+
+bool algOn(unsigned alg)
+{
+    return __atomic_load_n(&gAlg[alg].on, __ATOMIC_ACQUIRE);
+}
+
+void setAlgOn(unsigned alg, bool v)
+{
+    __atomic_store_n(&gAlg[alg].on, v, __ATOMIC_RELEASE);
+}
+
+size_t algCutover(unsigned alg)
+{
+    return __atomic_load_n(&gCutover[alg], __ATOMIC_ACQUIRE);
+}
+
+void setForced(unsigned slot, thread_t t)
+{
+    __atomic_store_n(&gForced[slot], t, __ATOMIC_RELEASE);
+}
 
 bool forced()
 {
+    const thread_t f0 = __atomic_load_n(&gForced[0], __ATOMIC_ACQUIRE);
+    const thread_t f1 = __atomic_load_n(&gForced[1], __ATOMIC_ACQUIRE);
+    if (!f0 && !f1)
+        return false;
     const auto *const self = current_thread();
-    return gForced[0] == self || gForced[1] == self;
+    return f0 == self || f1 == self;
 }
 
-volatile bool gReady;  // bring-up done: other callers may use the engines
-const Engine *gOnly;   // forceOnly's engine, under gQueue
+bool gReady;          // bring-up done: other callers may use the engines
+const Engine *gOnly;  // forceOnly's engine, under gQueue
+
+bool isReady()
+{
+    return __atomic_load_n(&gReady, __ATOMIC_ACQUIRE);
+}
 
 IOLock *queueLock()
 {
-    IOLock *q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
-    if (q)
-        return q;
-    IOLock *fresh = IOLockAlloc();
-    if (!fresh)
-        return nullptr;
-    IOLock *expected = nullptr;
-    if (__atomic_compare_exchange_n(&gQueue, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    IOLockFree(fresh);
-    return expected;
+    return switch_lazy_lock(gQueue);
 }
 
 // Only `only` (or none) handed out by the queue, under its lock: the known answers and the timing run.
-void forceOnly(const Engine *only)
+bool forceOnly(const Engine *only)
 {
     IOLock *const q = queueLock();
     if (!q)
-        return;
+        return false;
     IOLockLock(q);
+    if (!only) {
+        if (gOnly) {
+            if (gOnly->busy) {
+                ++gQueueWaiters;
+                while (gOnly->busy)
+                    IOLockSleep(q, &gQueueEvent, THREAD_UNINT);
+                --gQueueWaiters;
+            }
+            for (Engine &e : gEngines) {
+                if (&e != gOnly) {
+                    e.busy = false;
+                    if (e.owner == TEGRA_SE_OWNER_DRIVER)
+                        e.owner = 0u;
+                }
+            }
+            gOnly = nullptr;
+            if (gQueueWaiters)
+                IOLockWakeup(q, &gQueueEvent, false);
+        }
+        IOLockUnlock(q);
+        return true;
+    }
     const auto allIdle = [] {
+        if (gOnly)
+            return false;
         for (const Engine &e : gEngines) {
-            if (e.busy && e.owner == TEGRA_SE_OWNER_DRIVER)
+            if (e.busy || e.owner != 0u)
                 return false;
         }
         return true;
     };
-    if (!allIdle()) {
+    if (!isSleeping() && !allIdle()) {
         ++gQueueWaiters;
-        while (!allIdle())
+        while (!isSleeping() && !allIdle())
             IOLockSleep(q, &gQueueEvent, THREAD_UNINT);
         --gQueueWaiters;
     }
-    for (Engine &e : gEngines)
-        e.busy = (only != nullptr) && &e != only;
+    if (isSleeping()) {
+        IOLockUnlock(q);
+        return false;
+    }
+    for (Engine &e : gEngines) {
+        if (&e != only) {
+            e.busy = true;
+            e.owner = TEGRA_SE_OWNER_DRIVER;
+        }
+    }
     gOnly = only;
     IOLockUnlock(q);
+    return true;
 }
 
 volatile uint64_t gUnreachable, gUnsleepable;  // bytes left to the CPU: not mappable / caller cannot sleep
-#if DEVELOPMENT || DEBUG || SWITCH_STATS_IO
-uint32_t gHookAlgs;  // SHA1/SHA256/SHA512 bitmask enabled for switch_digest_compress_hook
-#endif
+uint32_t gHookAlgs;  // SHA1/SHA256/SHA384/SHA512 bitmask enabled for switch_digest_compress_hook
 
 // Work the engines declined for a reason of the caller's, done on the CPU instead: one error line per process and reason
 // (kits/SwitchRefusal), and the traffic counters only a debug kernel's traffic line reads. The size cutovers are not
@@ -336,15 +419,19 @@ uint64_t tenths(uint64_t ticks)  // of a microsecond
 void interruptHandler(OSObject *, void *refCon, IOService *, int)
 {
     Engine &e = *static_cast<Engine *>(refCon);
-    if (!e.regs)
+    if (!e.regs || !e.irqLock)
         return;
+    const IOInterruptState irqState = IOSimpleLockLockDisableInterrupt(e.irqLock);
     const uint32_t status = rd(e, INT_STATUS);
-    if (!(status & (kIntDone | kIntError)))
+    if (!(status & (kIntDone | kIntError))) {
+        IOSimpleLockUnlockEnableInterrupt(e.irqLock, irqState);
         return;
+    }
     wr(e, INT_STATUS, status);
     e.status = status;
     __atomic_store_n(&e.seen, __atomic_load_n(&e.seen, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELEASE);
     thread_wakeup(&e.event);
+    IOSimpleLockUnlockEnableInterrupt(e.irqLock, irqState);
 }
 
 void wipeSlots(Engine &e);
@@ -355,14 +442,22 @@ void wipeSlots(Engine &e);
 void prove()
 {
     for (Engine &e : gEngines)
-        e.proven = e.up;
+        setEngineProven(e, engineIsUp(e));
 }
 
 void engineOff(Engine &e, const char *what)
 {
     if (clockOn())
         wipeSlots(e);  // no key stays in an engine that is off
-    e.up = false;
+    if (IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE)) {
+        IOLockLock(q);
+        setEngineUp(e, false);
+        if (gQueueWaiters)
+            IOLockWakeup(q, &gQueueEvent, false);
+        IOLockUnlock(q);
+    } else {
+        setEngineUp(e, false);
+    }
     IOLog("TegraSE: %s off for this boot: %s\n", e.name, what);
 }
 
@@ -386,10 +481,10 @@ bool drain(Engine &e)
     clock_interval_to_deadline(5, kMillisecondScale, &deadline);
     while (busy()) {
         if (mach_absolute_time() >= deadline) {
-            if (e.proven && !forced())
+            if (engineProven(e) && !forced())
                 panic("TegraSE: %s output never drained (STATUS %#x)", e.name, rd(e, STATUS));
-            snprintf(gWhy, sizeof gWhy, "output never drained (STATUS %#x)", rd(e, STATUS));
-            engineOff(e, gWhy);
+            snprintf(e.why, sizeof e.why, "output never drained (STATUS %#x)", rd(e, STATUS));
+            engineOff(e, e.why);
             return false;
         }
         IOSleep(1);
@@ -407,38 +502,53 @@ bool start(Engine &e, uint32_t in, uint32_t out, bool *started)
     wr(e, ERR_STATUS, rd(e, ERR_STATUS));
     wr(e, INT_STATUS, rd(e, INT_STATUS));
     if (rd(e, IN_LL) != in || rd(e, OUT_LL) != out) {
-        snprintf(gWhy, sizeof gWhy, "list registers did not take (IN_LL %#x OUT_LL %#x)", rd(e, IN_LL), rd(e, OUT_LL));
-        engineOff(e, gWhy);
+        snprintf(e.why, sizeof e.why, "list registers did not take (IN_LL %#x OUT_LL %#x)", rd(e, IN_LL),
+                 rd(e, OUT_LL));
+        engineOff(e, e.why);
         return false;
     }
     if (rd(e, STATUS) & kStatusBusy) {
-        snprintf(gWhy, sizeof gWhy, "busy before start (STATUS %#x)", rd(e, STATUS));
-        engineOff(e, gWhy);
+        snprintf(e.why, sizeof e.why, "busy before start (STATUS %#x)", rd(e, STATUS));
+        engineOff(e, e.why);
         return false;
     }
     const uint32_t seen = __atomic_load_n(&e.seen, __ATOMIC_RELAXED);
-    uint64_t interval = 0;
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(kOpTimeoutMs) * 1000000, &interval);
-    assert_wait_deadline(&e.event, THREAD_UNINT, mach_absolute_time() + interval);
-    switch_dcache_sync();  // completes mapSide's and the callers' cache maintenance before the engine starts
+    const uint64_t deadline = mach_absolute_time() + switch_abs_from_ms(kOpTimeoutMs);
+    const IOInterruptState irqState = IOSimpleLockLockDisableInterrupt(e.irqLock);
+    assert_wait_deadline(&e.event, THREAD_UNINT, deadline);
+    switch_dcache_sync();  // completes cache maintenance before the engine starts
     *started = true;
     wr(e, OPERATION, 1);
-    const wait_result_t result = thread_block(THREAD_CONTINUE_NULL);
-    if (result == THREAD_TIMED_OUT || __atomic_load_n(&e.seen, __ATOMIC_ACQUIRE) == seen) {
+    IOSimpleLockUnlockEnableInterrupt(e.irqLock, irqState);
+    for (;;) {
+        const wait_result_t result = thread_block(THREAD_CONTINUE_NULL);
+        if (__atomic_load_n(&e.seen, __ATOMIC_ACQUIRE) != seen)
+            break;
+        if (result == THREAD_TIMED_OUT || mach_absolute_time() >= deadline)
+            break;
+        const IOInterruptState rearmState = IOSimpleLockLockDisableInterrupt(e.irqLock);
+        if (__atomic_load_n(&e.seen, __ATOMIC_ACQUIRE) != seen) {
+            IOSimpleLockUnlockEnableInterrupt(e.irqLock, rearmState);
+            break;
+        }
+        assert_wait_deadline(&e.event, THREAD_UNINT, deadline);
+        IOSimpleLockUnlockEnableInterrupt(e.irqLock, rearmState);
+    }
+    if (__atomic_load_n(&e.seen, __ATOMIC_ACQUIRE) == seen) {
         const uint32_t status = rd(e, INT_STATUS);
         char gic[160];
         switch_interrupt_describe(e.intid, gic, sizeof gic);
         const bool ended = (status & (kIntDone | kIntError)) != 0u;
-        if (e.proven && !forced()) {
+        if (engineProven(e) && !forced()) {
             panic("TegraSE: %s %s in %u ms (INT_STATUS %#x STATUS %#x ERR %#x; %s)", e.name,
                   ended ? "end interrupt lost" : "operation never ended", kOpTimeoutMs, status, rd(e, STATUS),
                   rd(e, ERR_STATUS), gic);
         }
-        snprintf(gWhy, sizeof gWhy, "%s in %u ms, never-booted path (INT_STATUS %#x STATUS %#x ERR %#x; %s)",
+        snprintf(e.why, sizeof e.why, "%s in %u ms, never-booted path (INT_STATUS %#x STATUS %#x ERR %#x; %s)",
                  ended ? "end interrupt never delivered" : "operation never ended", kOpTimeoutMs, status, rd(e, STATUS),
                  rd(e, ERR_STATUS), gic);
         wr(e, INT_ENABLE, 0);
-        engineOff(e, gWhy);
+        engineOff(e, e.why);
         return false;
     }
     const uint32_t error = rd(e, ERR_STATUS);
@@ -446,7 +556,7 @@ bool start(Engine &e, uint32_t in, uint32_t out, bool *started)
     if ((e.status & kIntError) || error) {
         wr(e, ERR_STATUS, error);
         if (drain(e))
-            snprintf(gWhy, sizeof gWhy, "operation error (INT_STATUS %#x ERR_STATUS %#x)", e.status, error);
+            snprintf(e.why, sizeof e.why, "operation error (INT_STATUS %#x ERR_STATUS %#x)", e.status, error);
         return false;  // the operation's algorithm decides (a programming problem, not the engine)
     }
     if (!drain(e))
@@ -468,7 +578,7 @@ bool run(Engine &e, uint32_t in, uint32_t out)
     const uint32_t *inList = listAt(in), *outList = listAt(out);
     const bool translated = kMemif[which] != 0u;
     if (translated && (inList || outList) && !tegra_se_smmu_hold_lists(which, inList, outList)) {
-        snprintf(gWhy, sizeof gWhy, "an operation page could not be held in the SMMU");
+        snprintf(e.why, sizeof e.why, "an operation page could not be held in the SMMU");
         return false;
     }
     bool started = false;
@@ -476,7 +586,7 @@ bool run(Engine &e, uint32_t in, uint32_t out)
     // An engine turned off mid-operation may still write what its lists name. Only the driver's own buffers reach an
     // engine that can go off without a panic (callers' pages reach proven engines only), and those outlive it, so their
     // holds do too: a late write must land, not fault at the MC. One turned off before its start reached nothing.
-    if (!e.up && started)
+    if (!engineIsUp(e) && started)
         return ran;
     if (translated && (inList || outList))
         tegra_se_smmu_release_lists(which, inList, outList);
@@ -492,8 +602,36 @@ bool claimLocked(Engine &e, uint32_t owner)
     return false;
 }
 
-// Any free engine (both run in parallel for two callers); null when none is up, or forceOnly's engine is down.
-Engine *acquire()
+enum class AcquireFilter : uint8_t {
+    Any,
+    MccifOnly,
+    RsaReady,
+};
+
+bool hasMccifEngineUp()
+{
+    for (unsigned i = 0; i < kEngines; ++i) {
+        if (kMemif[i] != 0u && engineIsUp(gEngines[i]))
+            return true;
+    }
+    return false;
+}
+
+bool engineMatches(unsigned index, AcquireFilter filter)
+{
+    switch (filter) {
+    case AcquireFilter::Any:
+        return true;
+    case AcquireFilter::MccifOnly:
+        return kMemif[index] != 0u;
+    case AcquireFilter::RsaReady:
+        return tegra_se::rsaEngineReady(index);
+    }
+    return false;
+}
+
+// Any free engine matching `filter`; null when none matching is up, or forceOnly's engine is down.
+Engine *acquireFiltered(AcquireFilter filter)
 {
     IOLock *const q = queueLock();
     if (!q)
@@ -501,16 +639,20 @@ Engine *acquire()
     IOLockLock(q);
     bool waiting = false;
     for (;;) {
-        if (__atomic_load_n(&gSleeping, __ATOMIC_RELAXED) || (gOnly && !gOnly->up)) {
+        if (isSleeping() || (gOnly && !engineIsUp(*gOnly))) {
             if (waiting)
                 --gQueueWaiters;
             IOLockUnlock(q);
             return nullptr;
         }
         bool anyUp = false;
-        for (Engine &e : gEngines) {
-            anyUp |= e.up;
-            if (e.up && !e.busy && claimLocked(e, TEGRA_SE_OWNER_DRIVER)) {
+        for (unsigned i = 0; i < kEngines; ++i) {
+            if (!engineMatches(i, filter))
+                continue;
+            Engine &e = gEngines[i];
+            const bool up = engineIsUp(e);
+            anyUp |= up;
+            if (up && !e.busy && claimLocked(e, TEGRA_SE_OWNER_DRIVER)) {
                 e.busy = true;
                 if (waiting)
                     --gQueueWaiters;
@@ -542,6 +684,12 @@ Engine *acquire()
     }
 }
 
+// Any free engine (both run in parallel for two callers); null when none is up, or forceOnly's engine is down.
+Engine *acquire()
+{
+    return acquireFiltered(AcquireFilter::Any);
+}
+
 void giveBack(Engine *e)
 {
     IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
@@ -557,8 +705,23 @@ void giveBack(Engine *e)
 struct Side {
     const uint8_t *va;  // the caller's range
     size_t len;
-    uint8_t *bounceVa;  // non-null when bounced (inline small slice or lazily allocated 256 KiB buffer)
+    uint8_t *bounceVa;  // non-null when bounced (inline small slice or pre-allocated 64 KiB buffer)
 };
+
+void preallocBounce(Engine &e, unsigned which)
+{
+    Dma *const slots[2] = {&e.bounceIn, &e.bounceOut};
+    for (Dma *slot : slots) {
+        if (slot->va)
+            continue;
+        if (!allocate(slot, kBounceBytes))
+            continue;
+        if (kMemif[which] && !tegra_se_smmu_add_owned(which, &slot->buffer)) {
+            switch_dma_free(&slot->buffer);
+            *slot = {};
+        }
+    }
+}
 
 bool ensureBounce(Engine &e, bool output, size_t len, BounceSlice *out)
 {
@@ -570,17 +733,9 @@ bool ensureBounce(Engine &e, bool output, size_t len, BounceSlice *out)
     }
     if (len > kBounceBytes)
         return false;
-    Dma &slot = output ? e.bounceOut : e.bounceIn;
-    if (!slot.va) {
-        if (!allocate(&slot, kBounceBytes))
-            return false;
-        const unsigned which = static_cast<unsigned>(&e - gEngines);
-        if (kMemif[which] && !tegra_se_smmu_add_owned(which, &slot.buffer)) {
-            switch_dma_free(&slot.buffer);
-            slot = {};
-            return false;
-        }
-    }
+    const Dma &slot = output ? e.bounceOut : e.bounceIn;
+    if (!slot.va)
+        return false;
     out->va = slot.va;
     out->pa = slot.pa;
     return true;
@@ -599,12 +754,68 @@ void mapBounceSide(const Engine &e, uint32_t at, const void *va, size_t len, boo
         memcpy(bounce.va, va, len);
         switch_dcache_clean_lines(bounce.va, len);
     } else {
-        switch_dcache_clean_invalidate_lines(bounce.va, len);
+        const size_t aligned = (len + SWITCH_DCACHE_LINE - 1) & ~(static_cast<size_t>(SWITCH_DCACHE_LINE) - 1);
+        switch_dcache_invalidate_lines(bounce.va, aligned);
     }
     list[0] = 0;
     list[1] = bounce.pa;
     list[2] = static_cast<uint32_t>(len);
     switch_dcache_clean_lines(list, 12);
+}
+
+enum class ListKind : uint8_t {
+    Direct,
+    NeedsBounce,
+    Failed
+};
+
+struct ListBuild {
+    ListKind kind;
+    unsigned entries;
+};
+
+ListBuild buildList(const Engine &e, uint32_t at, const void *va, size_t len, bool output)
+{
+    uint32_t *list = reinterpret_cast<uint32_t *>(e.list.va + at);
+    // An output that shares a cache line with other data goes through the bounce buffer: that line could be written
+    // back over the engine's bytes, or its other bytes lost to the invalidate after.
+    if (output && (((reinterpret_cast<uintptr_t>(va) | len) & 63) != 0u))
+        return {ListKind::NeedsBounce, 0};
+    unsigned n = 0;
+    for (size_t done = 0; done < len;) {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(va) + done;
+        const size_t room = 4096 - (a & 4095);
+        const size_t chunk = len - done < room ? len - done : room;  // the smallest mapping granule
+        const uint64_t pa = ml_vtophys(a);
+        if (!pa)
+            return {ListKind::Failed, 0};
+        if (pa + chunk > 0x100000000ULL)
+            return {ListKind::NeedsBounce, 0};
+        if (n && list[1 + 2 * (n - 1)] + list[2 + 2 * (n - 1)] == static_cast<uint32_t>(pa) &&
+            list[2 + 2 * (n - 1)] + chunk < 0xfffff0) {
+            list[2 + 2 * (n - 1)] += static_cast<uint32_t>(chunk);
+        } else {
+            if (n == kMaxEntries)
+                return {ListKind::NeedsBounce, 0};
+            list[1 + 2 * n] = static_cast<uint32_t>(pa);
+            list[2 + 2 * n] = static_cast<uint32_t>(chunk);
+            ++n;
+        }
+        done += chunk;
+    }
+    list[0] = n - 1;
+    return {ListKind::Direct, n};
+}
+
+void prepareDirectSide(const Engine &e, uint32_t at, const void *va, size_t len, unsigned entries, bool output)
+{
+    uint32_t *list = reinterpret_cast<uint32_t *>(e.list.va + at);
+    if (output)
+        switch_dcache_invalidate_lines(va, len);
+    else
+        switch_dcache_clean_lines(va, len);
+    // No barrier here: start()'s DSB before OPERATION completes these with everything else the operation set up.
+    switch_dcache_clean_lines(list, 4 + 8 * entries);
 }
 
 // Builds the list at `at` in the list page for [va, va + len): physically contiguous runs of the kernel mapping, or
@@ -614,37 +825,10 @@ bool mapSide(Engine &e, uint32_t at, const void *va, size_t len, bool output, Si
     side->va = static_cast<const uint8_t *>(va);
     side->len = len;
     side->bounceVa = nullptr;
-    uint32_t *list = reinterpret_cast<uint32_t *>(e.list.va + at);
-    unsigned n = 0;
-    // An output that shares a cache line with other data goes through the bounce buffer: that line could be written
-    // back over the engine's bytes, or its other bytes lost to the invalidate after.
-    bool high = output && (((reinterpret_cast<uintptr_t>(va) | len) & 63) != 0u);
-    for (size_t done = 0; done < len && !high;) {
-        const uintptr_t a = reinterpret_cast<uintptr_t>(va) + done;
-        const size_t room = 4096 - (a & 4095);
-        const size_t chunk = len - done < room ? len - done : room;  // the smallest mapping granule
-        const uint64_t pa = ml_vtophys(a);
-        if (!pa)
-            return false;
-        if (pa + chunk > 0x100000000ULL) {
-            high = true;
-            break;
-        }
-        if (n && list[1 + 2 * (n - 1)] + list[2 + 2 * (n - 1)] == static_cast<uint32_t>(pa) &&
-            list[2 + 2 * (n - 1)] + chunk < 0xfffff0) {
-            list[2 + 2 * (n - 1)] += static_cast<uint32_t>(chunk);
-        } else {
-            if (n == kMaxEntries) {
-                high = true;  // too fragmented for one list: the bounce buffer, if it fits
-                break;
-            }
-            list[1 + 2 * n] = static_cast<uint32_t>(pa);
-            list[2 + 2 * n] = static_cast<uint32_t>(chunk);
-            ++n;
-        }
-        done += chunk;
-    }
-    if (high) {
+    const ListBuild built = buildList(e, at, va, len, output);
+    if (built.kind == ListKind::Failed)
+        return false;
+    if (built.kind == ListKind::NeedsBounce) {
         BounceSlice bounce;
         if (!ensureBounce(e, output, len, &bounce))
             return false;
@@ -652,13 +836,7 @@ bool mapSide(Engine &e, uint32_t at, const void *va, size_t len, bool output, Si
         mapBounceSide(e, at, va, len, output, bounce);
         return true;
     }
-    list[0] = n - 1;
-    if (output)
-        switch_dcache_clean_invalidate_lines(va, len);
-    else
-        switch_dcache_clean_lines(va, len);
-    // No barrier here: run()'s DSB before the start completes these with everything else the operation set up.
-    switch_dcache_clean_lines(list, 4 + 8 * n);
+    prepareDirectSide(e, at, va, len, built.entries, output);
     return true;
 }
 
@@ -743,6 +921,7 @@ void wipeSlots(Engine &e)
         writeQuad(e, s, 2, zero);
         bzero(&e.slots[s], sizeof e.slots[s]);
     }
+    tegra_se::rsaWipeEngine(static_cast<unsigned>(&e - gEngines), e.regs);
 }
 
 uint32_t keyMode(unsigned bytes)
@@ -925,9 +1104,8 @@ bool cpuAes(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBy
 
 void algOff(unsigned alg, const char *what)
 {
-    if (!gAlg[alg].on)
+    if (!__atomic_exchange_n(&gAlg[alg].on, false, __ATOMIC_ACQ_REL))
         return;
-    gAlg[alg].on = false;
     IOLog("TegraSE: %s back on the CPU for this boot: %s\n", kAlgName[alg], what);
 }
 
@@ -935,8 +1113,8 @@ void algOff(unsigned alg, const char *what)
 // its engine off leaves the algorithm on the other engine.
 void runFailed(const Engine &e, unsigned alg)
 {
-    if (e.up)
-        algOff(alg, gWhy);
+    if (engineIsUp(e))
+        algOff(alg, e.why);
 }
 
 bool canSleep()
@@ -1034,6 +1212,24 @@ int aesStreamBounced(Engine &e, tegra_se_mode mode, bool encrypt, unsigned slot,
     return 0;
 }
 
+bool prepareAesSide(Engine &e, uint32_t at, const void *va, size_t len, const ListBuild &built, bool output, Side *side)
+{
+    if (built.kind == ListKind::Failed)
+        return false;
+    if (built.kind == ListKind::NeedsBounce) {
+        BounceSlice bounce;
+        if (!ensureBounce(e, output, len, &bounce))
+            return false;
+        side->bounceVa = bounce.va;
+        mapBounceSide(e, at, va, len, output, bounce);
+        return true;
+    }
+    if (output)
+        switch_dcache_sync();
+    prepareDirectSide(e, at, va, len, built.entries, output);
+    return true;
+}
+
 // whole (a multiple of 16) bytes on an engine; curIv is updated to the IV/counter after `whole`.
 int aesLocked(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t curIv[16],
               const uint8_t *i8, uint8_t *o8, size_t whole, bool overlap)
@@ -1055,20 +1251,30 @@ int aesLocked(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned key
     if (overlap) {
         result = aesStreamBounced(*e, mode, encrypt, slot, key, keyBytes, curIv, i8, o8, whole);
     } else {
-        Side a;
-        Side b;
-        if (mapSide(*e, kInList, i8, whole, false, &a) && mapSide(*e, kOutList, o8, whole, true, &b)) {
-            const uint32_t *inList = reinterpret_cast<const uint32_t *>(e->list.va + kInList);
-            const uint32_t *outList = reinterpret_cast<const uint32_t *>(e->list.va + kOutList);
-            if (!a.bounceVa && !b.bounceVa && listsOverlap(inList, outList)) {
-                const bool exactAlias = inList[0] == outList[0] &&
-                                        memcmp(inList, outList, (1u + 2u * (inList[0] + 1u)) * sizeof(uint32_t)) == 0;
-                if (!exactAlias && whole > kBounceBytes) {
-                    result = -1;
-                } else {
-                    result = aesStreamBounced(*e, mode, encrypt, slot, key, keyBytes, curIv, i8, o8, whole);
-                }
-            } else if (aesRun(*e, mode, encrypt, slot, keyBytes, curIv, whole / 16)) {
+        Side a = {i8, whole, nullptr};
+        Side b = {o8, whole, nullptr};
+        const ListBuild inBuild = buildList(*e, kInList, i8, whole, false);
+        const ListBuild outBuild = inBuild.kind != ListKind::Failed ? buildList(*e, kOutList, o8, whole, true)
+                                                                    : ListBuild{ListKind::Failed, 0};
+        const uint32_t *inList = reinterpret_cast<const uint32_t *>(e->list.va + kInList);
+        const uint32_t *outList = reinterpret_cast<const uint32_t *>(e->list.va + kOutList);
+        const bool canSingleShot = (inBuild.kind == ListKind::Direct || whole <= kBounceBytes) &&
+                                   (outBuild.kind == ListKind::Direct || whole <= kBounceBytes);
+        if (inBuild.kind == ListKind::Failed || outBuild.kind == ListKind::Failed) {
+            tally(gUnreachable, whole);
+            result = -1;
+        } else if (inBuild.kind == ListKind::Direct && outBuild.kind == ListKind::Direct &&
+                   listsOverlap(inList, outList)) {
+            const bool exactAlias = inList[0] == outList[0] &&
+                                    memcmp(inList, outList, (1u + 2u * (inList[0] + 1u)) * sizeof(uint32_t)) == 0;
+            if (!exactAlias && whole > kBounceBytes) {
+                result = -1;
+            } else {
+                result = aesStreamBounced(*e, mode, encrypt, slot, key, keyBytes, curIv, i8, o8, whole);
+            }
+        } else if (canSingleShot && prepareAesSide(*e, kInList, i8, whole, inBuild, false, &a) &&
+                   prepareAesSide(*e, kOutList, o8, whole, outBuild, true, &b)) {
+            if (aesRun(*e, mode, encrypt, slot, keyBytes, curIv, whole / 16)) {
                 finishOutput(b);
                 advanceAesIv(mode, encrypt, curIv, savedLastIn, o8 + whole - 16, whole / 16);
                 counted(alg, whole, a, b);
@@ -1085,14 +1291,122 @@ int aesLocked(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned key
     giveBack(e);
     return result;
 }
+
+bool copySgTail16(const tegra_se_sg_run *runs, unsigned count, uint8_t out[16])
+{
+    size_t need = 16;
+    for (unsigned idx = count; idx > 0 && need > 0; --idx) {
+        const tegra_se_sg_run &r = runs[idx - 1];
+        const size_t take = r.len < need ? r.len : need;
+        need -= take;
+        memcpy(out + need, static_cast<const uint8_t *>(r.va) + r.len - take, take);
+    }
+    return need == 0;
+}
+
+bool validateAndWriteSgList(const Engine &e, uint32_t at, const tegra_se_sg_run *runs, unsigned count, bool output,
+                            size_t totalBytes)
+{
+    if (!runs || !count || count > kMaxEntries)
+        return false;
+    uint32_t *list = reinterpret_cast<uint32_t *>(e.list.va + at);
+    size_t sum = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const tegra_se_sg_run &r = runs[i];
+        if (!r.va || !r.pa || !r.len || r.len >= 0xfffff0u || r.pa + r.len > 0x100000000ULL)
+            return false;
+        if (output && (((reinterpret_cast<uintptr_t>(r.va) | r.len) & 63u) != 0u))
+            return false;
+        if (r.len > totalBytes - sum)
+            return false;
+        list[1 + 2 * i] = static_cast<uint32_t>(r.pa);
+        list[2 + 2 * i] = r.len;
+        sum += r.len;
+    }
+    if (sum != totalBytes)
+        return false;
+    list[0] = count - 1;
+    return true;
+}
 }  // namespace
+
+extern "C" size_t tegra_se_aes_min_bytes(tegra_se_mode mode)
+{
+    if (mode > TEGRA_SE_OFB)
+        return ~static_cast<size_t>(0);
+    const unsigned alg = ECB + static_cast<unsigned>(mode);
+    if (!algOn(alg))
+        return ~static_cast<size_t>(0);
+    if (forced())
+        return 0;
+    if (!isReady() || isSleeping())
+        return ~static_cast<size_t>(0);
+    return algCutover(alg);
+}
+
+extern "C" int tegra_se_aes_sg(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t *iv,
+                               const struct tegra_se_sg_run *inRuns, unsigned inCount,
+                               const struct tegra_se_sg_run *outRuns, unsigned outCount, size_t totalBytes)
+{
+    const unsigned alg = ECB + static_cast<unsigned>(mode);
+    if (mode > TEGRA_SE_OFB || (keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !totalBytes ||
+        (totalBytes & 15u) || (mode != TEGRA_SE_ECB && !iv) || !inRuns || !inCount || inCount > kMaxEntries ||
+        !outRuns || !outCount || outCount > kMaxEntries || (totalBytes < algCutover(alg) && !forced()) || !algOn(alg) ||
+        (!isReady() && !forced()) || !canSleep())
+        return -1;
+    Engine *e = acquire();
+    if (!e)
+        return -1;
+    int result = -1;
+    uint8_t savedLastIn[16] = {};
+    const unsigned slot = keySlot(*e, key, keyBytes);
+    if (slot && validateAndWriteSgList(*e, kInList, inRuns, inCount, false, totalBytes) &&
+        validateAndWriteSgList(*e, kOutList, outRuns, outCount, true, totalBytes) &&
+        copySgTail16(inRuns, inCount, savedLastIn)) {
+        const uint32_t *inList = reinterpret_cast<const uint32_t *>(e->list.va + kInList);
+        const uint32_t *outList = reinterpret_cast<const uint32_t *>(e->list.va + kOutList);
+        if (!listsOverlap(inList, outList)) {
+            for (unsigned i = 0; i < inCount; ++i)
+                switch_dcache_clean_lines(inRuns[i].va, inRuns[i].len);
+            switch_dcache_sync();
+            for (unsigned i = 0; i < outCount; ++i)
+                switch_dcache_invalidate_lines(outRuns[i].va, outRuns[i].len);
+            switch_dcache_clean_lines(inList, 4u + 8u * inCount);
+            switch_dcache_clean_lines(outList, 4u + 8u * outCount);
+            uint8_t curIv[16] = {};
+            if (mode != TEGRA_SE_ECB)
+                memcpy(curIv, iv, 16);
+            if (aesRun(*e, mode, encrypt, slot, keyBytes, curIv, totalBytes / 16)) {
+                for (unsigned i = 0; i < outCount; ++i)
+                    switch_dcache_invalidate_lines(outRuns[i].va, outRuns[i].len);
+                switch_dcache_sync();
+                uint8_t lastOut[16];
+                if (copySgTail16(outRuns, outCount, lastOut)) {
+                    advanceAesIv(mode, encrypt, curIv, savedLastIn, lastOut, totalBytes / 16);
+                    if (mode != TEGRA_SE_ECB)
+                        memcpy(iv, curIv, 16);
+                    const Side direct = {nullptr, totalBytes, nullptr};
+                    counted(alg, totalBytes, direct, direct);
+                    result = 0;
+                }
+                bzero(lastOut, sizeof lastOut);
+            } else {
+                runFailed(*e, alg);
+            }
+            bzero(curIv, sizeof curIv);
+        }
+    }
+    bzero(savedLastIn, sizeof savedLastIn);
+    giveBack(e);
+    return result;
+}
 
 extern "C" int tegra_se_aes(tegra_se_mode mode, bool encrypt, const uint8_t *key, unsigned keyBytes, uint8_t *iv,
                             const void *in, void *out, size_t len)
 {
     const unsigned alg = ECB + (unsigned)mode;
-    if (mode > TEGRA_SE_OFB || (keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !len || !gAlg[alg].on ||
-        (len < gCutover[alg] && !forced()) || (!gReady && !forced()) || !canSleep())
+    if (mode > TEGRA_SE_OFB || (keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !len ||
+        (len < algCutover(alg) && !forced()) || !algOn(alg) || (!isReady() && !forced()) || !canSleep())
         return -1;
     const bool stream = mode == TEGRA_SE_CTR || mode == TEGRA_SE_OFB;
     if (!stream && (len & 15))
@@ -1131,8 +1445,8 @@ extern "C" int tegra_se_aes(tegra_se_mode mode, bool encrypt, const uint8_t *key
 
 extern "C" int tegra_se_cmac(const uint8_t *key, unsigned keyBytes, const void *in, size_t len, uint8_t mac[16])
 {
-    if ((keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !gAlg[CMAC].on || (len < gCutover[CMAC] && !forced()) ||
-        (!gReady && !forced()) || !canSleep())
+    if ((keyBytes != 16 && keyBytes != 24 && keyBytes != 32) || !algOn(CMAC) || (len < algCutover(CMAC) && !forced()) ||
+        (!isReady() && !forced()) || !canSleep())
         return -1;
     // Subkeys from L = AES_K(0) (NIST SP 800-38B 6.1), on the CPU: one block.
     uint8_t zero[16] = {};
@@ -1238,14 +1552,17 @@ extern "C" int tegra_se_digest(unsigned which, const void *in, size_t len, uint8
     default:
         break;
     }
-    if (alg == ALGS || !len || !gAlg[alg].on || (len < gCutover[alg] && !forced()) || (!gReady && !forced()) ||
+    const bool isForced = forced();
+    if (alg == ALGS || !len || !algOn(alg) || (len < algCutover(alg) && !isForced) || (!isReady() && !isForced) ||
         !canSleep())
         return -1;
     if (len > kBounceBytes && !firstPageBelow4GiB(in)) {
         tally(gUnreachable, len);
         return -1;
     }
-    Engine *e = acquire();
+    const size_t ahbCut = __atomic_load_n(&gSha512AhbCutover, __ATOMIC_ACQUIRE);
+    const bool mccifOnly = !isForced && (alg == SHA384 || alg == SHA512) && len < ahbCut;
+    Engine *e = acquireFiltered(mccifOnly ? AcquireFilter::MccifOnly : AcquireFilter::Any);
     if (!e)
         return -1;
     int result = -1;
@@ -1266,7 +1583,6 @@ extern "C" int tegra_se_digest(unsigned which, const void *in, size_t len, uint8
 }
 
 namespace {
-#if DEVELOPMENT || DEBUG
 // switch_digest_compress_hook: corecrypto's compress of XNU's SHA-1/256/384/512, from any state, on an engine.
 int compressHook(const struct ccdigest_info *original, ccdigest_state_t state, size_t nblocks, const void *data)
 {
@@ -1275,16 +1591,17 @@ int compressHook(const struct ccdigest_info *original, ccdigest_state_t state, s
         alg = SHA1;
     } else if (original->output_size == 32 && original->block_size == 64) {
         alg = SHA256;
-    } else if (original->block_size == 128) {
-        alg = SHA512;  // SHA-384's compress is SHA-512's from SHA-384's initial value
+    } else if (original->output_size == 48 && original->block_size == 128) {
+        alg = SHA384;
+    } else if (original->output_size == 64 && original->block_size == 128) {
+        alg = SHA512;
     } else {
         return -1;
     }
     const size_t len = nblocks * original->block_size;
     const bool isForced = forced();
-    if (len < kHookMinBytes ||
-        (!isForced && (len < gCutover[alg] || !(__atomic_load_n(&gHookAlgs, __ATOMIC_RELAXED) & (1u << alg)))) ||
-        !gAlg[alg].on)
+    if (len < kHookMinBytes || (!isForced && (!isReady() || !algOn(alg) || len < algCutover(alg) ||
+                                              !(__atomic_load_n(&gHookAlgs, __ATOMIC_ACQUIRE) & (1u << alg)))))
         return -1;
     if (!canSleep()) {
         tally(gUnsleepable, len);
@@ -1294,15 +1611,19 @@ int compressHook(const struct ccdigest_info *original, ccdigest_state_t state, s
     uint32_t *s = reinterpret_cast<uint32_t *>(state);
     uint32_t before[16];
     memcpy(before, s, static_cast<size_t>(words) * 4);
-    Engine *e = acquire();
+    const size_t ahbCut = __atomic_load_n(&gSha512AhbCutover, __ATOMIC_ACQUIRE);
+    const bool mccifOnly = !isForced && (alg == SHA384 || alg == SHA512) && len < ahbCut;
+    Engine *e = acquireFiltered(mccifOnly ? AcquireFilter::MccifOnly : AcquireFilter::Any);
     if (!e)
         return -1;
+    // SHA-384 continuation compression uses SHA-512's 8x64-bit state transform.
+    const unsigned shaAlg = alg == SHA384 ? SHA512 : alg;
     int result = -1;
     Side a;
     uint32_t next[16];
     memcpy(next, before, static_cast<size_t>(words) * 4);
     if (mapSide(*e, kInList, data, len, false, &a)) {
-        if (shaRun(*e, alg, len, next, words)) {
+        if (shaRun(*e, shaAlg, len, next, words)) {
             counted(alg, len, a, a);
             result = 0;
         } else {
@@ -1321,7 +1642,7 @@ int compressHook(const struct ccdigest_info *original, ccdigest_state_t state, s
             }
             bouncedMarker = inBounce.va;
             mapBounceSide(*e, kInList, src + done, chunk, false, inBounce);
-            if (!shaRun(*e, alg, chunk, next, words)) {
+            if (!shaRun(*e, shaAlg, chunk, next, words)) {
                 runFailed(*e, alg);
                 ok = false;
                 break;
@@ -1340,7 +1661,6 @@ int compressHook(const struct ccdigest_info *original, ccdigest_state_t state, s
     memcpy(s, next, static_cast<size_t>(words) * 4);
     return 0;
 }
-#endif
 
 const uint8_t kKey256[32] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
                              0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
@@ -1392,20 +1712,23 @@ AnswerBuffers gAnswers[kEngines];
 // answered right.
 uint32_t knownAnswers(const Engine &only)
 {
-    gForced[0] = current_thread();
-    forceOnly(&only);  // the queue hands out only this engine meanwhile
+    setForced(0, current_thread());
+    if (!forceOnly(&only)) {
+        setForced(0, nullptr);
+        return 0;
+    }
     uint32_t good = 0;
     uint8_t *const buf = gAnswers[&only - gEngines].buf;
     uint8_t *const out = gAnswers[&only - gEngines].out;
     uint8_t iv[16];
-    for (unsigned alg = SHA1; alg <= SHA512 && only.up; ++alg) {
+    for (unsigned alg = SHA1; alg <= SHA512 && engineIsUp(only); ++alg) {
         static const unsigned which[] = {1, 224, 256, 384, 512};
-        gAlg[alg].on = true;
+        setAlgOn(alg, true);
         if (!tegra_se_digest(which[alg], "abc", 3, out) && !memcmp(out, kAbc[alg], 16))
             good |= 1u << alg;
     }
-    gAlg[ECB].on = true;
-    bool ecb = only.up;
+    setAlgOn(ECB, true);
+    bool ecb = engineIsUp(only);
     for (unsigned k = 0; k < 3 && ecb; ++k) {
         ecb = (tegra_se_aes(TEGRA_SE_ECB, true, kKey256, 16 + 8 * k, nullptr, kFipsPlain, out, 16) == 0) &&
               (memcmp(out, kFips[k], 16) == 0) &&
@@ -1414,61 +1737,107 @@ uint32_t knownAnswers(const Engine &only)
     }
     if (ecb)
         good |= 1u << ECB;
-    gAlg[CBC].on = true;
+    setAlgOn(CBC, true);
     memcpy(iv, kIv, 16);
-    bool cbc = only.up && (tegra_se_aes(TEGRA_SE_CBC, true, kKey, 16, iv, kPlain, buf, 64) == 0) &&
+    bool cbc = engineIsUp(only) && (tegra_se_aes(TEGRA_SE_CBC, true, kKey, 16, iv, kPlain, buf, 64) == 0) &&
                (memcmp(buf, kCbc1, 16) == 0);
     memcpy(iv, kIv, 16);
     cbc = cbc && (tegra_se_aes(TEGRA_SE_CBC, false, kKey, 16, iv, buf, out, 64) == 0) && (memcmp(out, kPlain, 64) == 0);
     if (cbc)
         good |= 1u << CBC;
-    gAlg[CTR].on = true;
+    setAlgOn(CTR, true);
     memcpy(iv, kCtrIv, 16);
-    if (only.up && !tegra_se_aes(TEGRA_SE_CTR, true, kKey, 16, iv, kPlain, out, 64) && !memcmp(out + 48, kCtr4, 16))
+    if (engineIsUp(only) && !tegra_se_aes(TEGRA_SE_CTR, true, kKey, 16, iv, kPlain, out, 64) &&
+        !memcmp(out + 48, kCtr4, 16))
         good |= 1u << CTR;
-    gAlg[OFB].on = true;
+    setAlgOn(OFB, true);
     memcpy(iv, kIv, 16);
-    if (only.up && !tegra_se_aes(TEGRA_SE_OFB, true, kKey, 16, iv, kPlain, out, 64) && !memcmp(out, kOfb1, 16))
+    if (engineIsUp(only) && !tegra_se_aes(TEGRA_SE_OFB, true, kKey, 16, iv, kPlain, out, 64) && !memcmp(out, kOfb1, 16))
         good |= 1u << OFB;
-    gAlg[CMAC].on = true;
-    if (only.up && !tegra_se_cmac(kKey, 16, kPlain, 16, out) && !memcmp(out, kCmac16, 16) && only.up &&
-        !tegra_se_cmac(kKey, 16, kPlain, 40, out) && !memcmp(out, kCmac40, 16))
+    setAlgOn(CMAC, true);
+    if (engineIsUp(only) && !tegra_se_cmac(kKey, 16, kPlain, 16, out) && !memcmp(out, kCmac16, 16) &&
+        engineIsUp(only) && !tegra_se_cmac(kKey, 16, kPlain, 40, out) && !memcmp(out, kCmac40, 16))
         good |= 1u << CMAC;
-    for (AlgState &state : gAlg)
-        state.on = false;
+    for (unsigned alg = 0; alg < ALGS; ++alg)
+        setAlgOn(alg, false);
     forceOnly(nullptr);
-    gForced[0] = nullptr;
+    setForced(0, nullptr);
     return good;
 }
 
-#if DEVELOPMENT || DEBUG
 // SHA compress from a loaded state, against corecrypto's compress of the same blocks from a state that is not the
-// initial value: what the hook needs. Runs on one engine (forced) with gAlg on for the duration.
-bool stateLoadWorks(const Engine &only, unsigned alg, const struct ccdigest_info *di)
+// initial value: what the hook needs. Runs on one engine (forced) without touching global algorithm enable bits.
+bool stateLoadWorks(const Engine &only, unsigned, const struct ccdigest_info *di)
 {
-    if (!di || !only.up)
+    if (!di || !engineIsUp(only))
         return false;
-    forceOnly(&only);
     static uint8_t data[4096];
-    for (unsigned i = 0; i < sizeof data; ++i)
-        data[i] = static_cast<uint8_t>(i * 167 + 13);
-    uint32_t cpu[16] = {};
-    uint32_t se[16];
+    static bool dataInit;
+    if (di->state_size == 0 || di->state_size > 64 || di->block_size == 0 || di->block_size >= sizeof data)
+        return false;
+    if (!forceOnly(&only))
+        return false;
+    if (!dataInit) {
+        for (unsigned i = 0; i < sizeof data; ++i)
+            data[i] = static_cast<uint8_t>(i * 167 + 13);
+        dataInit = true;
+    }
+    alignas(8) uint32_t cpu[16] = {};
+    alignas(8) uint32_t se[16] = {};
     memcpy(cpu, di->initial_state, di->state_size);
     di->compress(reinterpret_cast<ccdigest_state_t>(cpu), 1, data);  // a state past the initial value
     memcpy(se, cpu, di->state_size);
     const size_t blocks = (sizeof data - di->block_size) / di->block_size;
     di->compress(reinterpret_cast<ccdigest_state_t>(cpu), blocks, data + di->block_size);
-    gAlg[alg].on = true;
-    gForced[0] = current_thread();
+    setForced(0, current_thread());
     const bool ok = (compressHook(di, reinterpret_cast<ccdigest_state_t>(se), blocks, data + di->block_size) == 0) &&
                     (memcmp(se, cpu, di->state_size) == 0);
-    gAlg[alg].on = false;
-    gForced[0] = nullptr;
+    setForced(0, nullptr);
     forceOnly(nullptr);
     return ok;
 }
-#endif
+
+bool installDigestHooks()
+{
+    uint32_t hookAlgs = 0;
+
+    static const struct {
+        unsigned alg;
+        unsigned orig;
+    } kHooked[] = {{SHA1, 0}, {SHA256, 1}, {SHA384, 2}, {SHA512, 3}};
+
+    for (const auto &entry : kHooked) {
+        if (isSleeping())
+            return false;
+        if (!algOn(entry.alg) || algCutover(entry.alg) >= kBulk)
+            continue;
+        const struct ccdigest_info *di = switch_digest_originals[entry.orig];
+        if (!di)
+            continue;
+        bool ok = true;
+        bool tested = false;
+        for (const Engine &e : gEngines) {
+            if (!engineIsUp(e))
+                continue;
+            const bool passed = stateLoadWorks(e, entry.alg, di);
+            if (passed) {
+                tested = true;
+            } else if (engineIsUp(e)) {
+                ok = false;
+            }
+        }
+        const bool isSha512Family = entry.alg == SHA384 || entry.alg == SHA512;
+        if (isSha512Family && !hasMccifEngineUp() && !__atomic_load_n(&gSha512AllowAhb, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gCutover[entry.alg], kBulk, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (tested && ok)
+            hookAlgs |= 1u << entry.alg;
+    }
+    __atomic_store_n(&gHookAlgs, hookAlgs, __ATOMIC_RELEASE);
+    switch_digest_compress_hook = hookAlgs ? compressHook : nullptr;
+    return true;
+}
 
 bool engineUp(Engine &e)
 {
@@ -1490,24 +1859,43 @@ bool engineUp(Engine &e)
         IOLog("TegraSE: %s has no keyslot EL1 may update (PERKEY %#x), off\n", e.name, perkey);
         return false;
     }
+    if (!e.irqLock) {
+        e.irqLock = IOSimpleLockAlloc();
+        if (!e.irqLock) {
+            IOLog("TegraSE: %s: cannot allocate interrupt lock, off\n", e.name);
+            return false;
+        }
+    }
     if (!allocate(&e.list, kListBytes)) {
+        IOSimpleLockFree(e.irqLock);
+        e.irqLock = nullptr;
         IOLog("TegraSE: %s: no DMA memory below 4 GiB, off\n", e.name);
         return false;
     }
     IOService *nub = switch_interrupt_nub(e.intid, false);  // sleeps until the GIC is up
     if (!nub || nub->registerInterrupt(0, nullptr, interruptHandler, &e) != kIOReturnSuccess) {
+        switch_dma_free(&e.list.buffer);
+        e.list = {};
+        IOSimpleLockFree(e.irqLock);
+        e.irqLock = nullptr;
         IOLog("TegraSE: %s: cannot attach INTID %u, off\n", e.name, e.intid);
         return false;
     }
     wr(e, INT_STATUS, rd(e, INT_STATUS));
     wr(e, INT_ENABLE, kIntDone | kIntError);
     if (nub->enableInterrupt(0) != kIOReturnSuccess) {
+        wr(e, INT_ENABLE, 0);
         nub->unregisterInterrupt(0);
+        switch_dma_free(&e.list.buffer);
+        e.list = {};
+        IOSimpleLockFree(e.irqLock);
+        e.irqLock = nullptr;
         IOLog("TegraSE: %s: cannot enable INTID %u, off\n", e.name, e.intid);
         return false;
     }
     e.nub = nub;
-    e.up = true;
+    tegra_se::rsaProbeEngine(static_cast<unsigned>(&e - gEngines), e.regs);
+    setEngineUp(e, true);
     return true;
 }
 
@@ -1534,8 +1922,8 @@ bool confine(Engine &e, unsigned which)
     case TEGRA_SE_SMMU_TRANSLATED:
         break;
     }
-    snprintf(gWhy, sizeof gWhy, "the SMMU translates its memory clients and they could not be attached (%s)", why);
-    engineOff(e, gWhy);
+    snprintf(e.why, sizeof e.why, "the SMMU translates its memory clients and they could not be attached (%s)", why);
+    engineOff(e, e.why);
     return false;
 }
 
@@ -1550,7 +1938,7 @@ bool rng(Engine &e, uint8_t out[64])
     list[1] = dstPa;
     list[2] = 64;
     switch_dcache_clean_lines(list, 12);
-    switch_dcache_clean_invalidate_lines(dstVa, 64);
+    switch_dcache_invalidate_lines(dstVa, 64);
     wr(e, CONFIG, 2u << 12 | 1u << 24);  // RNG, KEY192, memory
     crypto(e, 1u << 3 | kCryptoEncrypt);
     wr(e, RNG_CONFIG, 1u << 2 | 2u);  // SRC_ENTROPY | FORCE_RESEED
@@ -1584,11 +1972,11 @@ struct Parallel {
 void parallelWorker(void *arg, wait_result_t)
 {
     Parallel *p = static_cast<Parallel *>(arg);
-    gForced[1] = current_thread();
+    setForced(1, current_thread());
     uint8_t digest[32];
-    for (unsigned r = 0; r < p->rounds; ++r)
+    for (unsigned r = 0; r < p->rounds && !isSleeping(); ++r)
         (void)tegra_se_digest(256, p->buf, p->len, digest);
-    gForced[1] = nullptr;
+    setForced(1, nullptr);
     IOLockLock(gQueue);
     p->done = true;
     IOLockWakeup(gQueue, p, false);
@@ -1674,7 +2062,7 @@ unsigned enginesUp()
 {
     unsigned up = 0;
     for (const Engine &e : gEngines)
-        up += e.up ? 1u : 0u;
+        up += engineIsUp(e) ? 1u : 0u;
     return up;
 }
 
@@ -1694,141 +2082,190 @@ bool timingBuffers(Dma *in, Dma *out)
     return true;
 }
 
+bool timeEngineSize(const Row &row, const Engine &e, const Dma &in, const Dma &out, uint32_t n, uint64_t *seBest,
+                    uint64_t *cpuBest)
+{
+    *seBest = ~0ULL;
+    *cpuBest = ~0ULL;
+    for (unsigned rep = 0; rep < 5; ++rep) {
+        if (!forceOnly(&e))
+            return false;
+        switch_dcache_clean_invalidate(in.va, n);
+        uint64_t t0 = mach_absolute_time();
+        const int r = engineCall(row, in.va, out.va, n);
+        const uint64_t t1 = mach_absolute_time() - t0;
+        forceOnly(nullptr);
+        if (r)
+            return !isSleeping();
+        if (t1 < *seBest)
+            *seBest = t1;
+        switch_dcache_clean_invalidate(in.va, n);
+        t0 = mach_absolute_time();
+        cpuCall(row, in.va, out.va, n);
+        const uint64_t c1 = mach_absolute_time() - t0;
+        if (c1 < *cpuBest)
+            *cpuBest = c1;
+    }
+    return true;
+}
+
+bool timeEngineRow(const Row &row, const Engine &e, Dma *in, Dma *out, size_t *engineCutOut, bool *aborted)
+{
+    char line[256];
+    int at = snprintf(line, sizeof line, "TegraSE: %s %s us vs cpu:", row.name, e.name);
+    size_t engineCut = kNever;
+    for (unsigned s = 0; s < 5; ++s) {
+        const uint32_t n = kTimingSizes[s];
+        uint64_t seBest = ~0ULL;
+        uint64_t cpuBest = ~0ULL;
+        if (!timeEngineSize(row, e, *in, *out, n, &seBest, &cpuBest)) {
+            *aborted = true;
+            return true;
+        }
+        if (!engineIsUp(e))
+            break;
+        if (seBest != ~0ULL && seBest <= cpuBest && engineCut == kNever)
+            engineCut = n;
+        const uint64_t a = tenths(seBest);
+        const uint64_t c = tenths(cpuBest);
+        if (at > 0 && static_cast<size_t>(at) < sizeof line) {
+            at += snprintf(line + at, sizeof line - static_cast<size_t>(at), " %uK %llu.%llu vs %llu.%llu%s", n / 1024,
+                           a / 10, a % 10, c / 10, c % 10, s < 4 ? "," : "");
+        }
+    }
+    if (!engineIsUp(e))
+        return timingBuffers(in, out);  // its off line says why; it no longer decides a cutover
+    IOLog("%s\n", line);
+    *engineCutOut = engineCut;
+    return true;
+}
+
+void runParallelTiming(const Dma &in)
+{
+    if (isSleeping() || !engineIsUp(gEngines[0]) || !engineIsUp(gEngines[1]) || !algOn(SHA256))
+        return;
+    Parallel p = {1, 16, in.va, kTimingSizes[4], false};
+    uint8_t digest[32];
+    uint64_t t0 = mach_absolute_time();
+    for (unsigned r = 0; r < 16 && !isSleeping(); ++r)
+        (void)tegra_se_digest(256, in.va, kTimingSizes[4], digest);
+    const uint64_t one = mach_absolute_time() - t0;
+    thread_t t = nullptr;
+    t0 = mach_absolute_time();
+    if (isSleeping() || kernel_thread_start(parallelWorker, &p, &t) != KERN_SUCCESS)
+        return;
+    thread_deallocate(t);
+    for (unsigned r = 0; r < 16 && !isSleeping(); ++r)
+        (void)tegra_se_digest(256, in.va, kTimingSizes[4], digest);
+    IOLockLock(gQueue);
+    while (!p.done)
+        IOLockSleep(gQueue, &p, THREAD_UNINT);
+    IOLockUnlock(gQueue);
+    const uint64_t two = mach_absolute_time() - t0;
+    IOLog("TegraSE: sha256 1 MiB x 16: one caller %llu us, two callers %llu us for twice the work (SE1 %llu "
+          "ops, SE2 %llu ops so far)\n",
+          tenths(one) / 10, tenths(two) / 10, gEngines[0].ops, gEngines[1].ops);
+}
+
 // Per algorithm and size: microseconds of the whole call on each engine (lists, cache maintenance, interrupt, wake)
 // against the CPU (kernel corecrypto, input cold in the cache like the engine's), best of 5; then each algorithm's
 // cutover set to the smallest size at which every engine is no slower than the CPU; then both engines at once.
 [[maybe_unused]] void timing()
 {
-    const uint32_t *const sizes = kTimingSizes;
     Dma in;
     Dma out;
     if (!timingBuffers(&in, &out))
         return;
-    gForced[0] = current_thread();
+    setForced(0, current_thread());
+    bool aborted = false;
     size_t cutover[ALGS] = {};
+    size_t sha512AhbCut = 0;
+    bool sha512SawAhb = false;
     for (const Row &row : kRows) {
-        if (!gAlg[row.alg].on)
+        if (isSleeping()) {
+            aborted = true;
+            break;
+        }
+        if (!algOn(row.alg))
             continue;
         size_t rowCut = 0;
-        for (const Engine &e : gEngines) {
-            if (!e.up)
+        size_t mccifCut = 0;
+        size_t ahbCut = 0;
+        bool sawMccif = false;
+        bool sawAhb = false;
+        for (unsigned ei = 0; ei < kEngines; ++ei) {
+            const Engine &e = gEngines[ei];
+            if (isSleeping()) {
+                aborted = true;
+                break;
+            }
+            if (!engineIsUp(e))
                 continue;
-            char line[256];
-            int at = snprintf(line, sizeof line, "TegraSE: %s %s us vs cpu:", row.name, e.name);
             size_t engineCut = kNever;
-            for (unsigned s = 0; s < 5; ++s) {
-                const uint32_t n = sizes[s];
-                uint64_t seBest = ~0ULL;
-                uint64_t cpuBest = ~0ULL;
-                for (unsigned rep = 0; rep < 5; ++rep) {
-                    forceOnly(&e);
-                    switch_dcache_clean_invalidate(in.va, n);
-                    uint64_t t0 = mach_absolute_time();
-                    const int r = engineCall(row, in.va, out.va, n);
-                    const uint64_t t1 = mach_absolute_time() - t0;
-                    forceOnly(nullptr);
-                    if (r)
-                        break;
-                    if (t1 < seBest)
-                        seBest = t1;
-                    switch_dcache_clean_invalidate(in.va, n);
-                    t0 = mach_absolute_time();
-                    cpuCall(row, in.va, out.va, n);
-                    const uint64_t c1 = mach_absolute_time() - t0;
-                    if (c1 < cpuBest)
-                        cpuBest = c1;
-                }
-                if (!e.up)
-                    break;
-                if (seBest != ~0ULL && seBest <= cpuBest && engineCut == kNever)
-                    engineCut = n;
-                const uint64_t a = tenths(seBest);
-                const uint64_t c = tenths(cpuBest);
-                if (at > 0 && static_cast<size_t>(at) < sizeof line) {
-                    at += snprintf(line + at, sizeof line - static_cast<size_t>(at), " %uK %llu.%llu vs %llu.%llu%s",
-                                   n / 1024, a / 10, a % 10, c / 10, c % 10, s < 4 ? "," : "");
-                }
+            if (!timeEngineRow(row, e, &in, &out, &engineCut, &aborted)) {
+                setForced(0, nullptr);
+                return;
             }
-            if (!e.up) {  // its off line says why; it no longer decides a cutover
-                if (!timingBuffers(&in, &out)) {
-                    gForced[0] = nullptr;
-                    return;
-                }
+            if (aborted)
+                break;
+            if (!engineIsUp(e))
                 continue;
+            if (kMemif[ei] != 0u) {
+                sawMccif = true;
+                if (engineCut > mccifCut)
+                    mccifCut = engineCut;
+            } else {
+                sawAhb = true;
+                if (engineCut > ahbCut)
+                    ahbCut = engineCut;
             }
-            IOLog("%s\n", line);
             if (engineCut > rowCut)
                 rowCut = engineCut;  // every engine no slower
+        }
+        if (aborted)
+            break;
+        if (row.alg == SHA384 || row.alg == SHA512) {
+            sha512SawAhb |= sawAhb;
+            if (sawAhb && ahbCut > sha512AhbCut)
+                sha512AhbCut = ahbCut;
+            if (sawMccif && mccifCut < kBulk)
+                rowCut = mccifCut;
         }
         if (rowCut > cutover[row.alg])
             cutover[row.alg] = rowCut;  // the slowest variant of the algorithm decides
     }
+    if (aborted) {
+        setForced(0, nullptr);
+        bzero(in.va, kTimingSizes[4]);
+        release(&in);
+        release(&out);
+        return;
+    }
+    const bool allowAhb = sha512SawAhb && sha512AhbCut > 0 && sha512AhbCut < kBulk;
+    __atomic_store_n(&gSha512AllowAhb, allowAhb, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSha512AhbCutover, allowAhb ? sha512AhbCut : kBulk, __ATOMIC_RELEASE);
     char line[256];
     int at = snprintf(line, sizeof line, "TegraSE: cutover (bytes; CPU below):");
     for (unsigned alg = 0; alg < ALGS; ++alg) {
-        if (!gAlg[alg].on)
+        if (!algOn(alg))
             continue;
-        gCutover[alg] = cutover[alg] && cutover[alg] < kBulk ? cutover[alg] : kBulk;
+        const size_t cut = cutover[alg] && cutover[alg] < kBulk ? cutover[alg] : kBulk;
+        __atomic_store_n(&gCutover[alg], cut, __ATOMIC_RELEASE);
         if (at > 0 && static_cast<size_t>(at) < sizeof line) {
-            at += snprintf(line + at, sizeof line - static_cast<size_t>(at), " %s %zu%s", kAlgName[alg], gCutover[alg],
+            at += snprintf(line + at, sizeof line - static_cast<size_t>(at), " %s %zu%s", kAlgName[alg], cut,
                            cutover[alg] == kNever ? " (slower at every size)" : "");
         }
     }
     IOLog("%s\n", line);
-    // Install switch_digest_compress_hook only if timing measured a reachable cutover (< kBulk) for a SHA algorithm.
-    uint32_t hookAlgs = 0;
-
-    static const struct {
-        unsigned alg;
-        unsigned orig;
-    } kHooked[] = {{SHA1, 0}, {SHA256, 1}, {SHA512, 3}};
-
-    for (const auto &entry : kHooked) {
-        if (!gAlg[entry.alg].on || gCutover[entry.alg] >= kBulk)
-            continue;
-        bool ok = true;
-        for (const Engine &e : gEngines) {
-            if (!e.up)
-                continue;
-            const bool savedOn = gAlg[entry.alg].on;
-            ok = ok && stateLoadWorks(e, entry.alg, switch_digest_originals[entry.orig]);
-            gAlg[entry.alg].on = savedOn;
-        }
-        if (ok)
-            hookAlgs |= 1u << entry.alg;
-    }
-    __atomic_store_n(&gHookAlgs, hookAlgs, __ATOMIC_RELEASE);
-    switch_digest_compress_hook = hookAlgs ? compressHook : nullptr;
-    gForced[0] = current_thread();
-    // Both engines at once: two threads hashing 1 MiB 16 times each, against one thread alone.
     const unsigned upBeforeParallel = enginesUp();
-    if (gEngines[0].up && gEngines[1].up && gAlg[SHA256].on) {
-        Parallel p = {1, 16, in.va, sizes[4], false};
-        uint8_t digest[32];
-        uint64_t t0 = mach_absolute_time();
-        for (unsigned r = 0; r < 16; ++r)
-            (void)tegra_se_digest(256, in.va, sizes[4], digest);
-        const uint64_t one = mach_absolute_time() - t0;
-        thread_t t = nullptr;
-        t0 = mach_absolute_time();
-        if (kernel_thread_start(parallelWorker, &p, &t) == KERN_SUCCESS) {
-            thread_deallocate(t);
-            for (unsigned r = 0; r < 16; ++r)
-                (void)tegra_se_digest(256, in.va, sizes[4], digest);
-            IOLockLock(gQueue);
-            while (!p.done)
-                IOLockSleep(gQueue, &p, THREAD_UNINT);
-            IOLockUnlock(gQueue);
-            const uint64_t two = mach_absolute_time() - t0;
-            IOLog("TegraSE: sha256 1 MiB x 16: one caller %llu us, two callers %llu us for twice the work (SE1 %llu "
-                  "ops, SE2 %llu ops so far)\n",
-                  tenths(one) / 10, tenths(two) / 10, gEngines[0].ops, gEngines[1].ops);
-        }
+    if (installDigestHooks()) {
+        setForced(0, current_thread());
+        runParallelTiming(in);
     }
-    gForced[0] = nullptr;
+    setForced(0, nullptr);
     if (enginesUp() < upBeforeParallel)
         return;  // see timingBuffers
-    bzero(in.va, sizes[4]);
+    bzero(in.va, kTimingSizes[4]);
     release(&in);
     release(&out);
 }
@@ -1844,13 +2281,18 @@ int timingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const int error = sysctl_io_number(req, 0, sizeof(value), &value, &changed);
     if (error || !changed || !value)
         return error;
-    if (!gReady || __atomic_load_n(&gSleeping, __ATOMIC_RELAXED) || !clockOn())
+    if (!isReady() || isSleeping() || !clockOn())
         return ENODEV;
     if (__atomic_exchange_n(&gTimingBusy, true, __ATOMIC_ACQUIRE))
         return EBUSY;
+    if (isSleeping() || !clockOn()) {
+        __atomic_store_n(&gTimingBusy, false, __ATOMIC_RELEASE);
+        return EBUSY;
+    }
     timing();
+    const bool slept = isSleeping();
     __atomic_store_n(&gTimingBusy, false, __ATOMIC_RELEASE);
-    return 0;
+    return slept ? EBUSY : 0;
 }
 #endif
 #endif
@@ -1908,7 +2350,16 @@ void seThread(void *, wait_result_t)
         const uint64_t t0 = mach_absolute_time();
         const uint32_t good = knownAnswers(e);
         const uint64_t us = tenths(mach_absolute_time() - t0) / 10;
-        if (!e.up)
+        if (!engineIsUp(e))
+            continue;
+        preallocBounce(e, which);
+        setForced(0, current_thread());
+        if (forceOnly(&e)) {
+            (void)tegra_se::rsaRunKat(which, e.name);
+            forceOnly(nullptr);
+        }
+        setForced(0, nullptr);
+        if (!engineIsUp(e))
             continue;
         if (good != (1u << ALGS) - 1) {
             char missing[96] = "";
@@ -1918,7 +2369,7 @@ void seThread(void *, wait_result_t)
                 strlcat(missing, kAlgName[alg], sizeof missing);
                 strlcat(missing, " ", sizeof missing);
             }
-            IOLog("TegraSE: %s wrong known answers, those stay on the CPU: %s(%s)\n", e.name, missing, gWhy);
+            IOLog("TegraSE: %s wrong known answers, those stay on the CPU: %s(%s)\n", e.name, missing, e.why);
         }
         answered = up ? (answered & good) : good;  // an algorithm needs every engine that is up
         ++up;
@@ -1935,31 +2386,43 @@ void seThread(void *, wait_result_t)
         return;
     }
     for (unsigned alg = 0; alg < ALGS; ++alg)
-        gAlg[alg].on = ((answered & (1u << alg)) != 0u);
+        setAlgOn(alg, (answered & (1u << alg)) != 0u);
     uint8_t seed[64];
     bool reseeded = false;
-    gForced[0] = current_thread();
+    setForced(0, current_thread());
     for (const Engine &e : gEngines) {
-        if (reseeded || !e.up)
+        if (reseeded || !engineIsUp(e))
             continue;
-        forceOnly(&e);
-        Engine *got = acquire();
-        if (got) {  // held (busy and claimed) until giveBack
-            reseeded = rng(*got, seed);
-            giveBack(got);
+        if (forceOnly(&e)) {
+            Engine *got = acquire();
+            if (got) {  // held (busy and claimed) until giveBack
+                reseeded = rng(*got, seed);
+                giveBack(got);
+            }
+            forceOnly(nullptr);
         }
-        forceOnly(nullptr);
     }
-    gForced[0] = nullptr;
+    setForced(0, nullptr);
     if (reseeded)
         write_random(seed, sizeof seed);
     bzero(seed, sizeof seed);
+    if (!hasMccifEngineUp()) {
+        __atomic_store_n(&gCutover[SHA384], kBulk, __ATOMIC_RELEASE);
+        __atomic_store_n(&gCutover[SHA512], kBulk, __ATOMIC_RELEASE);
+    }
     prove();
-    gReady = true;
+    __atomic_store_n(&gReady, true, __ATOMIC_RELEASE);
+    (void)installDigestHooks();
+    uint32_t rsaMask = 0;
+    for (unsigned i = 0; i < kEngines; ++i) {
+        if (tegra_se::rsaEngineReady(i))
+            rsaMask |= 1u << i;
+    }
+    const uint32_t hooks = __atomic_load_n(&gHookAlgs, __ATOMIC_ACQUIRE);
     IOLog("%s\n", line);
-    IOLog("TegraSE: on the engines: %#x of %#x (sha1 sha224 sha256 sha384 sha512 ecb cbc ctr ofb cmac); XNU's SHA "
-          "compress left on the CPU (cutover %zu KiB; hook off); kernel PRNG %s\n",
-          answered, (1u << ALGS) - 1, kBulk >> 10,
+    IOLog("TegraSE: on the engines: %#x of %#x (sha1 sha224 sha256 sha384 sha512 ecb cbc ctr ofb cmac), RSA %#x; "
+          "XNU SHA compress hook %#x (sha384/512 cutover %zu KiB, bulk %zu KiB); kernel PRNG %s\n",
+          answered, (1u << ALGS) - 1, rsaMask, hooks, algCutover(SHA512) >> 10, kBulk >> 10,
           reseeded ? "reseeded from the DRBG" : "not reseeded (entropy clock off or DRBG output implausible)");
 
 #if (DEVELOPMENT || DEBUG) && !SWITCH_MMIO_HOST_MODEL
@@ -1977,6 +2440,58 @@ void seThread(void *, wait_result_t)
 }
 }  // namespace
 
+namespace tegra_se {
+
+bool rsaAcquire(bool forcedOnly, RsaExecContext *ctx)
+{
+    Engine *e = acquireFiltered(forcedOnly ? AcquireFilter::Any : AcquireFilter::RsaReady);
+    if (!e)
+        return false;
+    ctx->engine = static_cast<unsigned>(e - gEngines);
+    ctx->name = e->name;
+    ctx->regs = e->regs;
+    ctx->smallInVa = e->list.va + kSmallIn;
+    ctx->smallInPa = e->list.pa + kSmallIn;
+    ctx->inListVa = reinterpret_cast<uint32_t *>(e->list.va + kInList);
+    ctx->inListPa = e->list.pa + kInList;
+    ctx->why = e->why;
+    return true;
+}
+
+void rsaRelease(unsigned engine)
+{
+    giveBack(&gEngines[engine]);
+}
+
+bool rsaRunOp(unsigned engine, uint32_t inListPa, uint32_t outListPa)
+{
+    Engine &e = gEngines[engine];
+    crypto(e, 0);
+    return run(e, inListPa, outListPa);
+}
+
+bool rsaEngineIsUp(unsigned engine)
+{
+    return engine < kEngines && engineIsUp(gEngines[engine]);
+}
+
+bool rsaIsReady()
+{
+    return isReady();
+}
+
+bool rsaIsForced()
+{
+    return forced();
+}
+
+bool rsaCanSleep()
+{
+    return canSleep();
+}
+
+}  // namespace tegra_se
+
 extern "C" bool tegra_se_claim(unsigned engine, uint32_t owner, uint32_t ms)
 {
     if (engine < 1 || engine > kEngines)
@@ -1986,6 +2501,10 @@ extern "C" bool tegra_se_claim(unsigned engine, uint32_t owner, uint32_t ms)
     if (!q)
         return false;
     IOLockLock(q);
+    if (isSleeping()) {
+        IOLockUnlock(q);
+        return false;
+    }
     if (claimLocked(e, owner)) {
         IOLockUnlock(q);
         return true;
@@ -1999,6 +2518,8 @@ extern "C" bool tegra_se_claim(unsigned engine, uint32_t owner, uint32_t ms)
     ++gQueueWaiters;
     bool claimed = false;
     for (;;) {
+        if (isSleeping())
+            break;
         if (claimLocked(e, owner)) {
             claimed = true;
             break;
@@ -2052,62 +2573,105 @@ extern "C" int tegra_se_start(void)
 // only logged, never a refusal, so an operation still running then would corrupt the save silently.
 namespace {
 constexpr uint32_t kOwnerSleep = 0x534c50u;
-constexpr uint32_t kSleepWaitMs = 500;
+constexpr uint32_t kSleepWaitMs = 5000;
+uint32_t gSavedSourceSe;
+
+void suspendEngines(uint32_t waitMs)
+{
+    IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
+    if (!q) {
+        __atomic_store_n(&gSleeping, true, __ATOMIC_RELEASE);
+        return;
+    }
+    IOLockLock(q);
+    const bool wasSleeping = __atomic_exchange_n(&gSleeping, true, __ATOMIC_ACQ_REL);
+    if (gQueueWaiters)
+        IOLockWakeup(q, &gQueueEvent, false);
+    IOLockUnlock(q);
+    if (!wasSleeping && clockOn())
+        gSavedSourceSe = switch_car_read(kCarSourceSe);
+    for (unsigned i = 0; i < kEngines; ++i) {
+        Engine &e = gEngines[i];
+        IOLockLock(q);
+        if (!engineIsUp(e) || e.suspended) {
+            IOLockUnlock(q);
+            continue;
+        }
+        const auto idle = [&e] {
+            return e.owner == 0u && !e.busy && gOnly != &e;
+        };
+        if (!idle()) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+            ++gQueueWaiters;
+            while (engineIsUp(e) && !e.suspended && !idle() && mach_absolute_time() < deadline)
+                IOLockSleepDeadline(q, &gQueueEvent, deadline, THREAD_UNINT);
+            --gQueueWaiters;
+        }
+        if (!engineIsUp(e) || e.suspended) {
+            IOLockUnlock(q);
+            continue;
+        }
+        if (!idle()) {
+            const uint32_t owner = e.owner;
+            const bool busy = e.busy;
+            IOLockUnlock(q);
+            IOLog("TegraSE: %s still active at sleep after %u ms (owner %u busy %u); leaving IRQ enabled\n", e.name,
+                  waitMs, owner, static_cast<unsigned>(busy));
+            continue;
+        }
+        e.owner = kOwnerSleep;
+        e.busy = true;
+        e.suspended = true;
+        IOLockUnlock(q);
+        e.nub->disableInterrupt(0);
+    }
+}
 }  // namespace
 
 extern "C" void tegra_se_suspend(void)
 {
-    IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
-    if (!q)
-        return;
-    IOLockLock(q);
-    __atomic_store_n(&gSleeping, true, __ATOMIC_RELAXED);
-    if (gQueueWaiters)
-        IOLockWakeup(q, &gQueueEvent, false);
-    IOLockUnlock(q);
-    for (unsigned i = 0; i < kEngines; ++i) {
-        Engine &e = gEngines[i];
-        if (!e.up)
-            continue;
-        if (!tegra_se_claim(i + 1, kOwnerSleep, kSleepWaitMs)) {
-            IOLog("TegraSE: %s still owned (%u) at sleep; BL31's context save may see it busy\n", e.name, e.owner);
-            continue;
-        }
-        IOLockLock(q);
-        if (e.busy) {
-            uint64_t deadline = 0;
-            clock_interval_to_deadline(kSleepWaitMs, kMillisecondScale, &deadline);
-            ++gQueueWaiters;
-            while (e.busy && mach_absolute_time() < deadline)
-                IOLockSleepDeadline(q, &gQueueEvent, deadline, THREAD_UNINT);
-            --gQueueWaiters;
-        }
-        e.busy = true;
-        IOLockUnlock(q);
-        e.nub->disableInterrupt(0);
-    }
+    suspendEngines(kSleepWaitMs);
 }
 
 extern "C" void tegra_se_resume(void)
 {
     IOLock *const q = __atomic_load_n(&gQueue, __ATOMIC_ACQUIRE);
-    if (!q)
+    if (!q) {
+        __atomic_store_n(&gSleeping, false, __ATOMIC_RELEASE);
         return;
+    }
+    // SC7 resets CAR clocks; enable SE's clock and program its source before deasserting reset (TRM 5.1.7).
+    switch_car_clock_enable(kClockSe);
+    if (gSavedSourceSe)
+        switch_car_write(kCarSourceSe, gSavedSourceSe);
+    IODelay(2);
+    switch_car_reset_deassert(kClockSe);
+    IODelay(2);
     for (unsigned i = 0; i < kEngines; ++i) {
         Engine &e = gEngines[i];
-        if (!e.up)
-            continue;
         IOLockLock(q);
-        const bool ownedBySleep = e.owner == kOwnerSleep;
+        const bool wasSuspended = e.suspended && e.owner == kOwnerSleep;
+        const bool shouldResume = wasSuspended && engineIsUp(e);
+        if (wasSuspended && !shouldResume) {
+            e.suspended = false;
+            e.busy = false;
+            e.owner = 0u;
+            if (gQueueWaiters)
+                IOLockWakeup(q, &gQueueEvent, false);
+        }
         IOLockUnlock(q);
-        if (!ownedBySleep)
+        if (!shouldResume)
             continue;
+        bzero(e.slots, sizeof e.slots);  // SC7 loses keyslot SRAM; force keys to reload
+        tegra_se::rsaInvalidateCache(i);
         if (clockOn()) {
             wr(e, INT_STATUS, rd(e, INT_STATUS));
             wr(e, INT_ENABLE, kIntDone | kIntError);
         }
         e.nub->enableInterrupt(0);
         IOLockLock(q);
+        e.suspended = false;
         e.busy = false;
         e.owner = 0u;
         if (gQueueWaiters)
@@ -2115,7 +2679,7 @@ extern "C" void tegra_se_resume(void)
         IOLockUnlock(q);
     }
     IOLockLock(q);
-    __atomic_store_n(&gSleeping, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSleeping, false, __ATOMIC_RELEASE);
     if (gQueueWaiters)
         IOLockWakeup(q, &gQueueEvent, false);
     IOLockUnlock(q);

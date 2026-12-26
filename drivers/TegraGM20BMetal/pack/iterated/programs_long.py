@@ -179,8 +179,7 @@ def vcm(m: Sequence[Sequence[float]], p3: float = 0.0, p4: float = 0.0) -> Progr
             asm.mul('T1', 'T1', 'T2')
         asm.sub('PBR', 'ONE', 'T2')
         asm.mmadd('T0', 'PBR', 'DST', 'T1', 'ONE')
-        asm.sub('PBR', 'ONE', 'T2')
-        asm.mmadd('T1.R_TO_A', 'PBR', 'DST_A', 'T2', 'ONE')
+        asm.mmadd('T1.R_TO_A', 'T2', '1-DST_A', 'DST_A', 'ONE')
         asm.mov('T0', 'T0')
 
     return program(

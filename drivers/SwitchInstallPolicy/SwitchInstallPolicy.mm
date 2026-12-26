@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "SwitchInstallPolicy.h"
+#import "AdHocSign.h"
 #import "CapabilityPolicy.h"
 #import "BundleDiscovery.h"
 
@@ -140,8 +141,8 @@ static BOOL switch_mark(NSURL *url, NSError **error)
         return switch_fail(error, @"Could not open the imported app bundle");
     int result = unlinkat(directory, ".SwitchUnsigned", 0);
     int failure = result && errno != ENOENT ? errno : 0;
-    int marker = failure ? -1 : openat(directory, ".SwitchUnsigned", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                                      0600);
+    int marker =
+        failure ? -1 : openat(directory, ".SwitchUnsigned", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (marker < 0 && !failure)
         failure = errno;
     if (marker >= 0) {
@@ -169,9 +170,11 @@ static BOOL switch_install_bundle(id<SwitchInstallObject> self, SEL selector, NS
     if (!switch_scoped() || !objc_getAssociatedObject(bundle, switch_signing_info_key) || [self isPlaceholderInstall])
         return YES;
     id installer = (__bridge id)switch_installer;
-    return switch_publish_capabilities(source, [bundle bundleURL],
-        objc_getAssociatedObject(installer, switch_image_info_key),
-        objc_getAssociatedObject(installer, switch_bundle_info_key), error) && switch_mark([bundle bundleURL], error);
+    NSURL *installed = [bundle bundleURL];
+    return switch_publish_capabilities(source, installed, objc_getAssociatedObject(installer, switch_image_info_key),
+                                       objc_getAssociatedObject(installer, switch_bundle_info_key), error) &&
+           switch_ad_hoc_sign_bundle(installed, [bundle executableURL].lastPathComponent, [bundle identifier], error) &&
+           switch_mark(installed, error);
 }
 
 static void switch_record_capabilities(const void *key, NSURL *url, NSDictionary *capabilities)
@@ -241,8 +244,7 @@ static id switch_validate_bundle(id self, SEL selector, id bundle, BOOL resource
     return !info && switch_candidate(bundle) ? switch_signing_info(bundle, error) : info;
 }
 
-template <SwitchHookSlot Slot>
-static BOOL switch_allow0(id self, SEL selector, NSError **error)
+template <SwitchHookSlot Slot> static BOOL switch_allow0(id self, SEL selector, NSError **error)
 {
     if (!switch_scoped())
         return ((BOOL (*)(id, SEL, NSError **))switch_originals[Slot])(self, selector, error);
@@ -251,8 +253,7 @@ static BOOL switch_allow0(id self, SEL selector, NSError **error)
     return YES;
 }
 
-template <SwitchHookSlot Slot>
-static BOOL switch_allow1(id self, SEL selector, id value, NSError **error)
+template <SwitchHookSlot Slot> static BOOL switch_allow1(id self, SEL selector, id value, NSError **error)
 {
     if (!switch_scoped())
         return ((BOOL (*)(id, SEL, id, NSError **))switch_originals[Slot])(self, selector, value, error);
@@ -318,8 +319,7 @@ static BOOL switch_allow_eligibility(id self, SEL selector, id info, id distribu
 }
 #endif
 
-#define SWITCH_HOOK(slot, className, selector, replacement, types) \
-    {slot, className, selector, (IMP)replacement, types}
+#define SWITCH_HOOK(slot, className, selector, replacement, types) {slot, className, selector, (IMP)replacement, types}
 
 static const SwitchPolicyHook switch_hooks[] = {
     SWITCH_HOOK(SwitchHookInstall, "MIInstaller", "performInstallationWithError:", switch_install, "B@:^@"),
@@ -333,8 +333,8 @@ static const SwitchPolicyHook switch_hooks[] = {
                 "_validateBundle:validatingResources:performingOnlineAuthorization:"
                 "checkingTrustCacheIfApplicable:allowingFreeProfileValidation:skippingProfileIDValidation:error:",
                 switch_validate_bundle, "@@:@BBBBB^@"),
-    SWITCH_HOOK(SwitchHookInstallEmbeddedProfiles, "MIInstallableBundle", "_installEmbeddedProfilesWithError:",
-                switch_allow0<SwitchHookInstallEmbeddedProfiles>, "B@:^@"),
+    SWITCH_HOOK(SwitchHookInstallEmbeddedProfiles, "MIInstallableBundle",
+                "_installEmbeddedProfilesWithError:", switch_allow0<SwitchHookInstallEmbeddedProfiles>, "B@:^@"),
     SWITCH_HOOK(SwitchHookInstallProfilesFromUserOptions, "MIInstaller",
                 "_installProvisioningProfilesFromUserOptionsWithError:",
                 switch_allow0<SwitchHookInstallProfilesFromUserOptions>, "B@:^@"),
@@ -342,49 +342,48 @@ static const SwitchPolicyHook switch_hooks[] = {
                 "_installProvisioningProfilesAtStagingRootWithError:",
                 switch_allow0<SwitchHookInstallProfilesAtStagingRoot>, "B@:^@"),
     SWITCH_HOOK(SwitchHookValidateAppID, "MIInstallableBundle",
-                "_validateApplicationIdentifierForNewBundleSigningInfo:error:",
-                switch_allow1<SwitchHookValidateAppID>, "B@:@^@"),
+                "_validateApplicationIdentifierForNewBundleSigningInfo:error:", switch_allow1<SwitchHookValidateAppID>,
+                "B@:@^@"),
     SWITCH_HOOK(SwitchHookBuiltInAppUpgrade, "MIInstallableBundle",
-                "_performBuiltInAppUpgradeValidationWithSigningInfo:error:",
-                switch_allow1<SwitchHookBuiltInAppUpgrade>, "B@:@^@"),
+                "_performBuiltInAppUpgradeValidationWithSigningInfo:error:", switch_allow1<SwitchHookBuiltInAppUpgrade>,
+                "B@:@^@"),
     SWITCH_HOOK(SwitchHookAppManagementDomain, "MIInstallableBundle",
-                "_validateAppManagementDomainForSigningInfo:error:",
-                switch_allow1<SwitchHookAppManagementDomain>, "B@:@^@"),
+                "_validateAppManagementDomainForSigningInfo:error:", switch_allow1<SwitchHookAppManagementDomain>,
+                "B@:@^@"),
     SWITCH_HOOK(SwitchHookAppClip, "MIInstallableBundle",
                 "_performAppClipSpecificValidationForEntitlements:isAppClip:withError:", switch_allow_appclip,
                 "B@:@^B^@"),
-    SWITCH_HOOK(SwitchHookValidateAppMetadata, "MIBundle", "validateAppMetadataWithError:",
-                switch_allow0<SwitchHookValidateAppMetadata>, "B@:^@"),
-    SWITCH_HOOK(SwitchHookValidateExtensions, "MIBundle", "_validateExtensions:error:",
-                switch_allow1<SwitchHookValidateExtensions>, "B@:@^@"),
+    SWITCH_HOOK(SwitchHookValidateAppMetadata, "MIBundle",
+                "validateAppMetadataWithError:", switch_allow0<SwitchHookValidateAppMetadata>, "B@:^@"),
+    SWITCH_HOOK(SwitchHookValidateExtensions, "MIBundle",
+                "_validateExtensions:error:", switch_allow1<SwitchHookValidateExtensions>, "B@:@^@"),
     SWITCH_HOOK(SwitchHookDeviceCapabilities, "MIBundle", "isApplicableToCurrentDeviceCapabilitiesWithError:",
                 switch_allow0<SwitchHookDeviceCapabilities>, "B@:^@"),
-    SWITCH_HOOK(SwitchHookDeviceFamily, "MIBundle", "isApplicableToCurrentDeviceFamilyWithError:",
-                switch_allow0<SwitchHookDeviceFamily>, "B@:^@"),
-    SWITCH_HOOK(SwitchHookOSVersion, "MIBundle", "isApplicableToCurrentOSVersionWithError:",
-                switch_allow0<SwitchHookOSVersion>, "B@:^@"),
-    SWITCH_HOOK(SwitchHookThinning, "MIBundle", "thinningMatchesCurrentDeviceWithError:",
-                switch_allow0<SwitchHookThinning>, "B@:^@"),
-    SWITCH_HOOK(SwitchHookExtensionMetadata, "MIAppExtensionBundle", "validateBundleMetadataWithError:",
-                switch_allow0<SwitchHookExtensionMetadata>, "B@:^@"),
+    SWITCH_HOOK(SwitchHookDeviceFamily, "MIBundle",
+                "isApplicableToCurrentDeviceFamilyWithError:", switch_allow0<SwitchHookDeviceFamily>, "B@:^@"),
+    SWITCH_HOOK(SwitchHookOSVersion, "MIBundle",
+                "isApplicableToCurrentOSVersionWithError:", switch_allow0<SwitchHookOSVersion>, "B@:^@"),
+    SWITCH_HOOK(SwitchHookThinning, "MIBundle",
+                "thinningMatchesCurrentDeviceWithError:", switch_allow0<SwitchHookThinning>, "B@:^@"),
+    SWITCH_HOOK(SwitchHookExtensionMetadata, "MIAppExtensionBundle",
+                "validateBundleMetadataWithError:", switch_allow0<SwitchHookExtensionMetadata>, "B@:^@"),
     SWITCH_HOOK(SwitchHookExtensionEntitlements, "MIAppExtensionBundle", "validateHasCorrespondingEntitlements:error:",
                 switch_allow1<SwitchHookExtensionEntitlements>, "B@:@^@"),
-    SWITCH_HOOK(SwitchHookExtensionNoDot, "MIAppExtensionBundle", "validateHasNoDotInBundleIDSuffix:",
-                switch_allow0<SwitchHookExtensionNoDot>, "B@:^@"),
+    SWITCH_HOOK(SwitchHookExtensionNoDot, "MIAppExtensionBundle",
+                "validateHasNoDotInBundleIDSuffix:", switch_allow0<SwitchHookExtensionNoDot>, "B@:^@"),
     SWITCH_HOOK(SwitchHookThirdPartyExtensionPoint, "MIExtensionKitBundle",
                 "getMayTargetThirdPartyExtensionPoint:withError:", switch_allow_third_party_extension, "B@:^B^@"),
     SWITCH_HOOK(SwitchHookPluginKitBundles, "MIBundle", "pluginKitBundlesPerformingPlatformValidation:withError:",
                 (switch_extension_bundles<SwitchHookPluginKitBundles, NO>), "@@:C^@"),
-    SWITCH_HOOK(SwitchHookExtensionKitBundles, "MIBundle",
-                "extensionKitBundlesPerformingPlatformValidation:withError:",
+    SWITCH_HOOK(SwitchHookExtensionKitBundles, "MIBundle", "extensionKitBundlesPerformingPlatformValidation:withError:",
                 (switch_extension_bundles<SwitchHookExtensionKitBundles, YES>), "@@:C^@"),
 #if SWITCH_INSTALL_POLICY_IOS27
     SWITCH_HOOK(SwitchHookEligibility, "MIInstallableBundle",
                 "_checkEligibilityForAppWithSigningInfo:distributorInfo:isWebDistribution:withError:",
                 switch_allow_eligibility, "B@:@@B^@"),
 #else
-    SWITCH_HOOK(SwitchHookEligibility, "MIInstallableBundle", "_checkEligibilityForEntitlements:withError:",
-                switch_allow1<SwitchHookEligibility>, "B@:@^@"),
+    SWITCH_HOOK(SwitchHookEligibility, "MIInstallableBundle",
+                "_checkEligibilityForEntitlements:withError:", switch_allow1<SwitchHookEligibility>, "B@:@^@"),
 #endif
 };
 
@@ -419,7 +418,7 @@ BOOL switch_install_policy_activate(NSError **error)
         }
         if (!matches)
             return switch_fail(error, [NSString stringWithFormat:@"Unknown install-policy ABI: %s %s", hook.className,
-                                                               hook.selectorName]);
+                                                                 hook.selectorName]);
         resolved[hook.slot] = method_getImplementation(method);
     }
     for (const auto &hook : switch_hooks) {
@@ -441,7 +440,8 @@ __attribute__((constructor)) static void switch_install_policy_start(void)
         if (!dlopen("/System/Library/PrivateFrameworks/InstalledContentLibrary.framework/InstalledContentLibrary",
                     RTLD_NOW) ||
             !switch_install_policy_activate(&error)) {
-            os_log_error(OS_LOG_DEFAULT, "SwitchInstallPolicy: %{public}@", error ?: @"InstalledContentLibrary unavailable");
+            os_log_error(OS_LOG_DEFAULT, "SwitchInstallPolicy: %{public}@",
+                         error ?: @"InstalledContentLibrary unavailable");
             _exit(EXIT_FAILURE);
         }
     }

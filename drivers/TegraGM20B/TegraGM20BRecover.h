@@ -22,6 +22,7 @@ void tgm_recover_init(struct nvkm_device *device);
 void tgm_recover_arm(struct nvkm_device *device);
 /* Power-down, once the GPU's interrupts are off: no tick's work runs until the next one. */
 void tgm_recover_suspend(void);
+int tgm_recover_busy(void);
 
 /* What an engine's switch that timed out (or that a scheduler error found pending) on hardware channel chid gets. */
 enum tgm_ctxsw {
@@ -144,19 +145,26 @@ static inline const char *tgm_bind_error_name(uint32_t code)
 	}
 }
 
+static inline int tgm_engine_holds_context(uint32_t status, int chid)
+{
+	uint32_t ctx = PFIFO_ENG_CTX_STATUS(status);
+	int id = (ctx == PFIFO_ENG_CTX_VALID || ctx == PFIFO_ENG_CTX_SAVE ||
+		  ctx == PFIFO_ENG_CTX_SWITCH) &&
+		 !(status & PFIFO_ENG_ID_TSG) && (int)PFIFO_ENG_ID(status) == chid;
+	int next = (ctx == PFIFO_ENG_CTX_LOAD || ctx == PFIFO_ENG_CTX_SWITCH) &&
+		   !(status & PFIFO_ENG_NEXT_ID_TSG) && (int)PFIFO_ENG_NEXT_ID(status) == chid;
+
+	return id || next;
+}
+
 /* 1 if a busy or switching engine (its PFIFO_ENG_STATUS) holds hardware channel chid's context: resident, saving it out
  * (ID), or loading it (NEXT_ID); CTX_STATUS 1 valid, 5 load, 6 save, 7 switch (nvgpu hw_fifo_gm20b.h,
  * gk20a_fifo_engines_on_id). An engine waiting on a context load is not BUSY but has CTXSW set: T-v2's GR sat 3 s in
  * 0x0014a014, loading the context of a channel a recovery had just killed. */
 static inline int tgm_engine_holds(uint32_t status, int chid)
 {
-	uint32_t ctx = PFIFO_ENG_CTX_STATUS(status);
-	int id = (ctx == 1 || ctx == 6 || ctx == 7) && !(status & PFIFO_ENG_ID_TSG) &&
-		 (int)PFIFO_ENG_ID(status) == chid;
-	int next = (ctx == 5 || ctx == 7) && !(status & PFIFO_ENG_NEXT_ID_TSG) &&
-		   (int)PFIFO_ENG_NEXT_ID(status) == chid;
-
-	return (status & (PFIFO_ENG_BUSY | PFIFO_ENG_CHSW)) && (id || next);
+	return (status & (PFIFO_ENG_BUSY | PFIFO_ENG_CHSW)) &&
+	       tgm_engine_holds_context(status, chid);
 }
 
 /* The channel an engine's context status names: VALID and SAVE are on ID, LOAD on NEXT_ID, and a SWITCH on NEXT_ID once
@@ -287,6 +295,8 @@ bool switch_gpu_recover_pending(struct nvkm_runl *runl, uint32_t *target);
  * go. runl->mutex held, and the engine found holding hardware channel id under it. */
 void tgm_engine_reset_locked(struct nvkm_runl *runl, struct nvkm_engn *engn, int id,
 			     const char *why);
+int tgm_recover_reset_matching(struct nvkm_device *device, int chid,
+			       bool (*match)(uint32_t status, int chid), const char *why);
 /* Debug kernels: the engines reset since the last call */
 uint32_t tgm_engine_resets_take(void);
 

@@ -1,0 +1,44 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+
+lint_files()
+
+_LZFSE_HDRS = [
+    "//kits/SwitchLzfse:lzfse_inc/lzfse.h",
+    "//kits/SwitchLzfse:lzfse_inc/lzfse_encode_tables.h",
+    "//kits/SwitchLzfse:lzfse_inc/lzfse_fse.h",
+    "//kits/SwitchLzfse:lzfse_inc/lzfse_internal.h",
+    "//kits/SwitchLzfse:lzfse_inc/lzfse_tunables.h",
+    "//kits/SwitchLzfse:lzfse_inc/lzvn_decode_base.h",
+    "//kits/SwitchLzfse:lzfse_inc/lzvn_encode_base.h",
+]
+
+cc_library(
+    name = "switch_lzfse_host",
+    testonly = True,
+    srcs = [
+        "//kits/SwitchLzfse:SwitchLzfse.c",
+        "@lzfse//:src/lzfse_decode_base.c",
+        "@lzfse//:src/lzfse_fse.c",
+        "@lzfse//:src/lzvn_decode_base.c",
+        "@lzfse//:src/lzvn_encode_base.c",
+    ],
+    hdrs = _LZFSE_HDRS,
+    copts = [
+        "-std=gnu11",
+        "-DHAVE_LABELS_AS_VALUES=0",
+        "-DNDEBUG",
+        "-Wno-everything",
+    ],
+    includes = ["../lzfse_inc"],
+    tags = ["no-lint"],
+)
+
+host_test(
+    name = "switch_lzfse_test",
+    srcs = ["switch_lzfse_test.cpp"],
+    data = ["//kits/SwitchLzfse:BUILD.bazel"],
+    linkopts = ["-lcompression"],
+    deps = [":switch_lzfse_host"],
+)

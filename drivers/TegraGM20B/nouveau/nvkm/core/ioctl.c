@@ -90,7 +90,7 @@ nvkm_ioctl_sclass(struct nvkm_client *client,
 
 static int
 nvkm_ioctl_new(struct nvkm_client *client,
-	       struct nvkm_object *parent, void *data, u32 size)
+	       struct nvkm_object *parent, void *data, u32 size, void **hack)
 {
 	union {
 		struct nvif_ioctl_new_v0 v0;
@@ -134,9 +134,13 @@ nvkm_ioctl_new(struct nvkm_client *client,
 	if (ret == 0) {
 		ret = nvkm_object_init(object);
 		if (ret == 0) {
+			unsigned long flags;
+			spin_lock_irqsave(&client->obj_lock, flags);
 			list_add_tail(&object->head, &parent->tree);
+			spin_unlock_irqrestore(&client->obj_lock, flags);
 			if (nvkm_object_insert(object)) {
-				client->data = object;
+				if (hack)
+					*hack = object;
 				return 0;
 			}
 			ret = -EEXIST;
@@ -251,7 +255,7 @@ static struct {
 nvkm_ioctl_v0[] = {
 	{ 0x00, nvkm_ioctl_nop },
 	{ 0x00, nvkm_ioctl_sclass },
-	{ 0x00, nvkm_ioctl_new },
+	{ 0x00, nvkm_ioctl_nop },
 	{ 0x00, nvkm_ioctl_del },
 	{ 0x00, nvkm_ioctl_mthd },
 	{ 0x00, nvkm_ioctl_rd },
@@ -262,7 +266,7 @@ nvkm_ioctl_v0[] = {
 
 static int
 nvkm_ioctl_path(struct nvkm_client *client, u64 handle, u32 type,
-		void *data, u32 size)
+		void *data, u32 size, void **hack)
 {
 	struct nvkm_object *object;
 	int ret;
@@ -272,6 +276,9 @@ nvkm_ioctl_path(struct nvkm_client *client, u64 handle, u32 type,
 		nvif_ioctl(&client->object, "object not found\n");
 		return PTR_ERR(object);
 	}
+
+	if (type == NVIF_IOCTL_V0_NEW)
+		return nvkm_ioctl_new(client, object, data, size, hack);
 
 	if (ret = -EINVAL, type < ARRAY_SIZE(nvkm_ioctl_v0)) {
 		if (nvkm_ioctl_v0[type].version == 0)
@@ -288,6 +295,7 @@ nvkm_ioctl(struct nvkm_client *client, void *data, u32 size, void **hack)
 	union {
 		struct nvif_ioctl_v0 v0;
 	} *args = data;
+	void *hack_data = NULL;
 	int ret = -ENOSYS;
 
 	nvif_ioctl(object, "size %d\n", size);
@@ -298,15 +306,13 @@ nvkm_ioctl(struct nvkm_client *client, void *data, u32 size, void **hack)
 			   args->v0.version, args->v0.type, args->v0.object,
 			   args->v0.owner);
 		ret = nvkm_ioctl_path(client, args->v0.object, args->v0.type,
-				      data, size);
+				      data, size, &hack_data);
 	}
 
 	if (ret != 1) {
 		nvif_ioctl(object, "return %d\n", ret);
-		if (hack) {
-			*hack = client->data;
-			client->data = NULL;
-		}
+		if (hack)
+			*hack = hack_data;
 	}
 
 	return ret;

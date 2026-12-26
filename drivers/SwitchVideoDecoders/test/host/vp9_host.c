@@ -21,82 +21,31 @@
 _Static_assert(sizeof(VP9FrameContext) == 2039, "libvpx FRAME_CONTEXT probability bytes");
 
 typedef struct {
-    uint8_t *va[64];
-    uint64_t size[64];
+    FakeEngine engine;
     const uint8_t *counts;  // unpacked trace counts (NVDEC layout)
     const VP9TraceFrame *frame;
     int jobs, refused, shown;
-    unsigned recycled;
     bool haveFirst;
     TegraNVDECSubmit first;
     uint64_t firstAvail[TEGRA_NVDEC_MAX_ENTRIES];
     uint32_t counterHandle, counterOff;
-    FakeEngine engine;
     const VP9TraceFrame *jobFrame[64];  // the trace frame each job decoded, by fence
     bool decoding;                      // inside vp9_decoder_decode, which began after job callStart
     uint32_t callStart;
     unsigned ownWaits;  // waits inside a decode call for a job that call submitted
 } Fake;
 
-static int fakeAlloc(void *ctx, uint64_t size, uint32_t *handle, void **va)
-{
-    Fake *f = ctx;
-    for (uint32_t h = 1; h < 64; h++) {
-        if (f->va[h])
-            continue;
-        if (!(f->va[h] = calloc(1, size)))
-            return -1;
-        f->size[h] = size;
-        fake_engine_allocated(&f->engine, h);
-        *handle = h;
-        *va = f->va[h];
-        return 0;
-    }
-    return -1;
-}
-
-static int switch_fake_recycle(void *ctx, uint32_t handle, uint64_t bytes, void **address)
-{
-    Fake *f = ctx;
-    if (!handle || handle >= 64 || !f->va[handle] || bytes != f->size[handle])
-        return -1;
-    void *next = calloc(1, bytes);
-    if (!next)
-        return -1;
-    free(f->va[handle]);
-    f->va[handle] = next;
-    *address = next;
-    ++f->recycled;
-    return 0;
-}
-
-static void fakeFree(void *ctx, uint32_t handle)
-{
-    Fake *f = ctx;
-    free(f->va[handle]);
-    f->va[handle] = NULL;
-}
-
 static int fakeSubmit(void *ctx, const TegraNVDECSubmit *s, uint32_t *fence)
 {
     Fake *f = ctx;
-    uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES] = {0};
-    for (uint32_t i = 0; i < s->entry_count; i++) {
-        const TegraNVDECEntry *e = &s->entries[i];
-        if (e->kind != TEGRA_NVDEC_ENTRY_RELOC)
-            continue;
-        if (e->value >= 64 || !f->va[e->value] || e->offset > f->size[e->value])
-            return -1;
-        avail[i] = f->size[e->value] - e->offset;
-        if (e->method == NVC5B0_VP9_SET_CTX_COUNTER_BUF_OFFSET)
-            f->counterHandle = e->value, f->counterOff = e->offset;
-    }
-    const char *why = tegra_nvdec_check(s, avail);
+    uint64_t avail[TEGRA_NVDEC_MAX_ENTRIES];
+    const char *why = fake_engine_check(&f->engine, s, avail);
     if (why) {
         fprintf(stderr, "kernel check refuses VP9 job %d: %s\n", f->jobs, why);
         f->refused++;
         return -1;
     }
+    f->counterHandle = fake_submit_reloc(s, NVC5B0_VP9_SET_CTX_COUNTER_BUF_OFFSET, &f->counterOff);
     // The frame's filter as NVDEC numbers it: the header's literal (0 smooth, 1 regular, 2 sharp, 3 bilinear, 4
     // switchable). On hardware, clip A's frame 7 (regular) sent in libvpx's numbering (0) decoded as libvpx decodes it
     // with the literal rewritten to smooth (luma CRC 0xbde1bb6d).
@@ -124,7 +73,7 @@ static int fakeWait(void *ctx, const TegraNVDECWait *w)
     Fake *f = ctx;
     f->ownWaits += f->decoding && (int32_t)(w->fence - f->callStart) > 0;
     fake_engine_wait(&f->engine, w->fence);
-    uint8_t *counters = f->va[f->counterHandle] + f->counterOff;
+    uint8_t *counters = f->engine.va[f->counterHandle] + f->counterOff;
     const VP9TraceFrame *frame = f->jobFrame[w->fence % 64];
     if (frame && frame->adapted)
         memcpy(counters, f->counts + frame->counts_at, sizeof(nvdec_vp9EntropyCounts_t));
@@ -136,7 +85,7 @@ static int fakeWait(void *ctx, const TegraNVDECWait *w)
 static void *fakeDecoded(void *ctx, const H264Picture *pic)
 {
     Fake *f = ctx;
-    if (pic->luma != f->va[pic->handle])
+    if (pic->luma != f->engine.va[pic->handle])
         ++f->refused;
     f->shown++;
     return malloc(1);
@@ -167,14 +116,14 @@ static int runClip(const char *name, const uint32_t *sizes, int packets, const u
     }
     Fake fake = {.counts = counts};
     const H264Backend backend = {.ctx = &fake,
-                                 .alloc = fakeAlloc,
-                                 .free = fakeFree,
+                                 .alloc = fake_engine_alloc_cb,
+                                 .free = fake_engine_free_cb,
                                  .submit = fakeSubmit,
                                  .wait = fakeWait,
                                  .decoded = fakeDecoded,
                                  .emit = fakeEmit,
                                  .discard = fakeEmit,
-                                 .recycle = switch_fake_recycle,
+                                 .recycle = fake_engine_recycle_cb,
                                  .inputs = FAKE_ENGINE_DEPTH + 1};
     VP9Decoder *d = vp9_decoder_create(&backend);
     int bad = 0, record = 0;
@@ -278,7 +227,7 @@ static int runClip(const char *name, const uint32_t *sizes, int packets, const u
         fprintf(stderr, "%s: %u decode calls waited for their own job\n", name, fake.ownWaits);
         bad++;
     }
-    bad += fake.refused + (fake.recycled == 0);
+    bad += fake.refused + (fake.engine.recycled == 0);
     if (fake.engine.busyWrites || fake.engine.waits != adapting) {
         fprintf(stderr, "%s: %u CPU writes into a buffer a queued job uses, %u waits for %u adapting frames\n", name,
                 fake.engine.busyWrites, fake.engine.waits, adapting);

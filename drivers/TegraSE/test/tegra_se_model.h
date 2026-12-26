@@ -12,13 +12,24 @@
 #include <thread>
 #include <vector>
 
+#include "tegra_se_crypto_ref.h"
 #include "../TegraSE.cpp"
+#include "../TegraSERsa.cpp"
 
 namespace se_model {
 constexpr uintptr_t kBase[kEngines] = {0x70012000, 0x70412000};
+constexpr uint32_t kRsaConfigReg = 0x400;
+constexpr uint32_t kRsaKeySizeReg = 0x404;
+constexpr uint32_t kRsaExpSizeReg = 0x408;
+constexpr uint32_t kRsaPerkeyReg = 0x40c;
+constexpr uint32_t kRsaKeyAccessReg = 0x410;
+constexpr uint32_t kRsaKeytableAddrReg = 0x420;
+constexpr uint32_t kRsaKeytableDataReg = 0x424;
+constexpr uint32_t kRsaOutputReg = 0x428;
 
 struct Engine {
     std::map<uint32_t, uint32_t> regs;
+    uint32_t security = kSoftNonsecure;
     unsigned started = 0;
     unsigned hangAt = 0;         // the operation (counted from 1) that never ends; 0: none by count
     uint32_t hangFromBytes = 0;  // the first operation whose input list is at least this long never ends; 0: none
@@ -28,8 +39,21 @@ struct Engine {
     unsigned errorAt = 0;         // the operation (counted from 1) that ends with an error interrupt
     unsigned busyAfterError = 0;  // STATUS reads that still show it busy after that error: writes still queued
     unsigned busyLeft = 0;
-    bool listsDoNotTake = false;  // IN_LL reads back 0
-    uint8_t fillOut = 0;          // if non-zero, overwrite output DMA buffers with this byte on completion
+    bool listsDoNotTake = false;   // IN_LL reads back 0
+    uint8_t fillOut = 0;           // if non-zero, overwrite output DMA buffers with this byte on completion
+    bool fireLateInBlock = false;  // fire the interrupt inside thread_block right as THREAD_TIMED_OUT returns
+    bool simulateSha512 = false;   // simulate FIPS 180-4 SHA-384/SHA-512 in HASH_RESULT
+    unsigned sha512Ops = 0;
+    uint32_t rsaPerkey = 0x3u;
+    uint32_t rsaAccess[2] = {0x7u, 0x7u};
+    uint32_t rsaKeyAddr = 0;
+    uint32_t rsaKeyMod[2][64] = {};
+    uint32_t rsaKeyExp[2][64] = {};
+    uint32_t rsaOutput[64] = {};
+    unsigned rsaModWrites = 0;
+    unsigned rsaExpWrites = 0;
+    unsigned rsaOps = 0;
+    bool corruptRsaOut = false;
 };
 
 struct Mapping {
@@ -50,6 +74,7 @@ struct Range {
 
 Engine engines[kEngines];
 std::vector<std::string> logged;
+std::vector<std::string> carEvents;
 std::vector<Mapping> mappings;
 std::vector<Alias> aliases;
 std::vector<Range> given;  // what a hung engine's lists named
@@ -57,6 +82,7 @@ unsigned reused;           // later lists or frees that touched `given`
 uint32_t nextPa = 0x80000000;
 IOService nubs[kEngines];
 void (*longSleep)(unsigned ms);  // a debug seThread's 90 s and 300 s sleeps; null: they return at once
+int lateBlockEngine = -1;
 
 int engineAt(uintptr_t address)
 {
@@ -110,11 +136,17 @@ uint32_t read(Engine &engine, uint32_t offset)
 {
     switch (offset) {
     case SECURITY:
-        return kSoftNonsecure;
+        return engine.security;
     case IN_LL:
         return engine.listsDoNotTake ? 0 : engine.regs[offset];
     case PERKEY:
         return 0x3ffe;
+    case kRsaPerkeyReg:
+        return engine.rsaPerkey;
+    case kRsaKeyAccessReg:
+        return engine.rsaAccess[0];
+    case kRsaKeyAccessReg + 4:
+        return engine.rsaAccess[1];
     case STATUS:
         if (engine.busyLeft) {
             --engine.busyLeft;
@@ -126,16 +158,92 @@ uint32_t read(Engine &engine, uint32_t offset)
     default:
         break;
     }
+    if (offset >= kRsaOutputReg && offset < kRsaOutputReg + 64u * 4u && ((offset - kRsaOutputReg) & 3u) == 0u)
+        return engine.rsaOutput[(offset - kRsaOutputReg) / 4u];
     if (offset > KEY_ACCESS && offset <= KEY_ACCESS + 4 * kLastSlot)
         return 0xff;
     return engine.regs[offset];
+}
+
+bool runRsa(Engine &engine, const std::vector<Range> &inRanges, uint64_t inBytes)
+{
+    const uint32_t cfg = engine.regs[CONFIG];
+    const uint32_t decAlg = (cfg >> 8) & 0xfu;
+    const uint32_t dst = (cfg >> 2) & 0x7u;
+    const uint32_t slot = (engine.regs[kRsaConfigReg] >> 24) & 1u;
+    const uint32_t keySize = engine.regs[kRsaKeySizeReg];
+    const uint32_t expWords = engine.regs[kRsaExpSizeReg];
+    if (decAlg != 0u || dst != 4u || keySize > 3u || expWords == 0u || expWords > 64u)
+        return false;
+    if ((engine.rsaPerkey & (1u << slot)) == 0u || (engine.rsaAccess[slot] & 0x4u) == 0u)
+        return false;
+    const uint32_t modBytes = (keySize + 1u) * 64u;
+    const uint32_t modWords = modBytes / 4u;
+    if (inBytes != modBytes)
+        return false;
+    uint8_t inBuf[256] = {};
+    size_t pos = 0;
+    for (const Range &r : inRanges) {
+        const uint8_t *src = bytesAt(r.pa, r.size);
+        if (!src || pos + r.size > modBytes)
+            return false;
+        memcpy(inBuf + pos, src, r.size);
+        pos += r.size;
+    }
+    uint32_t base[64] = {};
+    for (unsigned i = 0; i < modWords; ++i) {
+        base[i] = static_cast<uint32_t>(inBuf[4u * i + 0u]) | (static_cast<uint32_t>(inBuf[4u * i + 1u]) << 8) |
+                  (static_cast<uint32_t>(inBuf[4u * i + 2u]) << 16) | (static_cast<uint32_t>(inBuf[4u * i + 3u]) << 24);
+    }
+    uint32_t result[64] = {};
+    if (!se_ref::rsaModExpWords(result, base, engine.rsaKeyExp[slot], expWords, engine.rsaKeyMod[slot], modWords))
+        return false;
+    if (engine.corruptRsaOut)
+        result[0] ^= 1u;
+    memset(engine.rsaOutput, 0, sizeof engine.rsaOutput);
+    memcpy(engine.rsaOutput, result, static_cast<size_t>(modWords) * sizeof(uint32_t));
+    ++engine.rsaOps;
+    return true;
+}
+
+void runSha512(Engine &engine, const std::vector<Range> &inRanges, uint64_t inBytes)
+{
+    const uint32_t encMode = (engine.regs[CONFIG] >> 24) & 0xffu;
+    if (encMode != 6u && encMode != 7u)
+        return;
+    std::vector<uint8_t> inBuf(static_cast<size_t>(inBytes));
+    size_t pos = 0;
+    for (const Range &r : inRanges) {
+        const uint8_t *src = bytesAt(r.pa, r.size);
+        if (!src)
+            return;
+        memcpy(inBuf.data() + pos, src, r.size);
+        pos += r.size;
+    }
+    uint64_t st[8] = {};
+    if (engine.regs[SHA_CONFIG] & 1u) {
+        se_ref::sha512OneShot(encMode == 6u, inBuf.data(), inBuf.size(), st);
+    } else {
+        for (unsigned i = 0; i < 8; ++i) {
+            const uint32_t lo = engine.regs[HASH_RESULT + 8u * i];
+            const uint32_t hi = engine.regs[HASH_RESULT + 8u * i + 4u];
+            st[i] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+        }
+        se_ref::sha512Compress(st, inBuf.size() / 128u, inBuf.data());
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        engine.regs[HASH_RESULT + 8u * i] = static_cast<uint32_t>(st[i]);
+        engine.regs[HASH_RESULT + 8u * i + 4u] = static_cast<uint32_t>(st[i] >> 32);
+    }
+    ++engine.sha512Ops;
 }
 
 void start(unsigned index)
 {
     Engine &engine = engines[index];
     ++engine.started;
-    std::vector<Range> lists = entries(engine.regs[IN_LL]);
+    const std::vector<Range> inRanges = entries(engine.regs[IN_LL]);
+    std::vector<Range> lists = inRanges;
     const std::vector<Range> out = entries(engine.regs[OUT_LL]);
     uint64_t inBytes = 0;
     for (const Range &r : lists)
@@ -151,17 +259,29 @@ void start(unsigned index)
         given.insert(given.end(), lists.begin(), lists.end());
         return;
     }
+    if (engine.fireLateInBlock) {
+        engine.fireLateInBlock = false;
+        engine.regs[INT_STATUS] |= kIntDone;
+        lateBlockEngine = static_cast<int>(index);
+        return;
+    }
     if (engine.started == engine.errorAt) {
         engine.regs[INT_STATUS] |= kIntError;
         engine.busyLeft = engine.busyAfterError;
     } else {
-        if (engine.fillOut) {
+        const uint32_t encAlg = (engine.regs[CONFIG] >> 12) & 0xfu;
+        bool ok = true;
+        if (encAlg == 4u) {
+            ok = runRsa(engine, inRanges, inBytes);
+        } else if (encAlg == 3u && engine.simulateSha512) {
+            runSha512(engine, inRanges, inBytes);
+        } else if (engine.fillOut) {
             for (const Range &r : out) {
                 if (uint8_t *dst = bytesAt(r.pa, r.size))
                     memset(dst, engine.fillOut, r.size);
             }
         }
-        engine.regs[INT_STATUS] |= kIntDone;
+        engine.regs[INT_STATUS] |= ok ? kIntDone : kIntError;
     }
     gEngines[index].nub->fire();
 }
@@ -171,6 +291,28 @@ void write(unsigned index, uint32_t offset, uint32_t value)
     Engine &engine = engines[index];
     if (offset == INT_STATUS) {
         engine.regs[INT_STATUS] &= ~value;
+        return;
+    }
+    if (offset == kRsaKeytableAddrReg) {
+        engine.rsaKeyAddr = value;
+        engine.regs[offset] = value;
+        return;
+    }
+    if (offset == kRsaKeytableDataReg) {
+        const uint32_t word = engine.rsaKeyAddr & 0x3fu;
+        const bool isMod = ((engine.rsaKeyAddr >> 6) & 1u) != 0u;
+        const uint32_t slot = (engine.rsaKeyAddr >> 7) & 1u;
+        const uint32_t inputMode = (engine.rsaKeyAddr >> 8) & 1u;
+        if (inputMode == 0u && (engine.rsaPerkey & (1u << slot)) != 0u && (engine.rsaAccess[slot] & 0x2u) != 0u) {
+            if (isMod) {
+                engine.rsaKeyMod[slot][word] = value;
+                ++engine.rsaModWrites;
+            } else {
+                engine.rsaKeyExp[slot][word] = value;
+                ++engine.rsaExpWrites;
+            }
+        }
+        engine.regs[offset] = value;
         return;
     }
     if (offset == CRYPTO_CONFIG)
@@ -345,14 +487,29 @@ bool switch_car_clock_enabled(unsigned)
     return true;
 }
 
+void switch_car_clock_enable(unsigned clk)
+{
+    se_model::carEvents.push_back("enable:" + std::to_string(clk));
+}
+
 bool switch_car_reset_asserted(unsigned)
 {
     return false;
 }
 
+void switch_car_reset_deassert(unsigned clk)
+{
+    se_model::carEvents.push_back("deassert:" + std::to_string(clk));
+}
+
 uint32_t switch_car_read(uint32_t)
 {
     return 0x100;
+}
+
+void switch_car_write(uint32_t reg, uint32_t)
+{
+    se_model::carEvents.push_back("write:" + std::to_string(reg));
 }
 
 void switch_refusal(const char *, const char *, const char *, ...)
@@ -387,6 +544,14 @@ void thread_wakeup(event_t event)
 
 wait_result_t thread_block(thread_continue_t)
 {
+    if (se_model::lateBlockEngine >= 0) {
+        const int idx = se_model::lateBlockEngine;
+        se_model::lateBlockEngine = -1;
+        gEngines[idx].nub->fire();
+        tWaitingOn = nullptr;
+        tWoken = false;
+        return THREAD_TIMED_OUT;
+    }
     const bool woken = tWoken;
     tWaitingOn = nullptr;
     tWoken = false;

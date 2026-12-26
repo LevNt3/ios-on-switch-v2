@@ -191,6 +191,26 @@ build_scan_reduce(nir_builder *b, nir_intrinsic_op op, nir_op red_op,
 }
 
 static bool
+is_guaranteed_full_subgroup(const nir_shader *nir,
+                            const nir_intrinsic_instr *intrin,
+                            unsigned cluster_size)
+{
+   if (nak_block_is_divergent(intrin->instr.block))
+      return false;
+   if (intrin->intrinsic != nir_intrinsic_reduce && cluster_size != 32)
+      return false;
+   if (nir->info.stage != MESA_SHADER_COMPUTE &&
+       nir->info.stage != MESA_SHADER_KERNEL)
+      return false;
+   if (nir->info.workgroup_size_variable)
+      return false;
+   const uint32_t wg_size = (uint32_t)nir->info.workgroup_size[0] *
+                            (uint32_t)nir->info.workgroup_size[1] *
+                            (uint32_t)nir->info.workgroup_size[2];
+   return wg_size > 0 && (wg_size % 32u) == 0;
+}
+
+static bool
 nak_nir_lower_scan_reduce_intrin(nir_builder *b,
                                  nir_intrinsic_instr *intrin,
                                  void *_nak)
@@ -236,6 +256,9 @@ nak_nir_lower_scan_reduce_intrin(nir_builder *b,
       return false;
    } else if (intrin->src[0].ssa->bit_size == 1) {
       data = build_scan_bool(b, intrin->intrinsic, red_op,
+                             intrin->src[0].ssa, cluster_size);
+   } else if (is_guaranteed_full_subgroup(b->shader, intrin, cluster_size)) {
+      data = build_scan_full(b, intrin->intrinsic, red_op,
                              intrin->src[0].ssa, cluster_size);
    } else {
       /* First, we need a mask of all invocations to be included in the

@@ -21,7 +21,7 @@ struct YcbcrCpuCopiesTest: HWTest {
     static let line = "with bytesPerRow 2 under its 4-byte row"
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try YcbcrCpuCopies.observe(gpu)
             metrics.set("ycbcr_cpu_made", r.made)
             guard r.made else { return [("no 500 over a '420v' of rows 8", false)] }
@@ -52,7 +52,7 @@ struct YcbcrTexelBuffersTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             var made = 0
             for format in YcbcrTexelBuffers.formats {
@@ -91,7 +91,7 @@ struct YcbcrTexelBufferWideTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for format in YcbcrTexelBuffers.formats {
                 do {
@@ -134,7 +134,7 @@ struct PackedLevelsTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for c in PackedLevels.cases {
                 let key = "packed_\(c.format)"
@@ -176,7 +176,7 @@ struct PackedLevelsOpenTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for c in PackedLevels.cases {
                 do {

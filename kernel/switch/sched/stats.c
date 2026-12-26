@@ -45,30 +45,11 @@ static uint64_t boot_complete_ns;
 /* IOPMrootDomain: backboardd set System Boot Complete, about 3 s after SpringBoard dismissed the boot logo. */
 void switch_sched_boot_complete(void)
 {
-    uint64_t ns = 0;
-
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t ns = switch_abs_to_ns(mach_absolute_time());
     if (os_atomic_cmpxchg(&boot_complete_ns, 0, ns, relaxed)) {
         switch_power_trail_mark(SWITCH_MARK_BOOT_DONE);
     }
 }
-
-#if (defined(SWITCH_STATS_SCHED) && SWITCH_STATS_SCHED) || (defined(SWITCH_STATS_FRAME) && SWITCH_STATS_FRAME) || \
-    (defined(SWITCH_RECORDER) && SWITCH_RECORDER)
-/* The task's first thread, its main thread, with a reference (THREAD_NULL when it has none). */
-static thread_t main_thread(task_t task)
-{
-    thread_t thread = THREAD_NULL;
-
-    task_lock(task);
-    if (!queue_empty(&task->threads)) {
-        thread = (thread_t)queue_first(&task->threads);
-        thread_reference(thread);
-    }
-    task_unlock(task);
-    return thread;
-}
-#endif
 
 #if defined(SWITCH_STATS_SCHED) && SWITCH_STATS_SCHED
 
@@ -152,14 +133,6 @@ static int slot_for(uint64_t tid)
     return -1;
 }
 
-static uint64_t abs_to_us(uint64_t abs)
-{
-    uint64_t ns = 0;
-
-    absolutetime_to_nanoseconds(abs, &ns);
-    return ns / NSEC_PER_USEC;
-}
-
 void switch_sched_dispatched(thread_t thread, uint64_t now)
 {
     int i = slot_for(thread->thread_id);
@@ -172,7 +145,7 @@ void switch_sched_dispatched(thread_t thread, uint64_t now)
     }
     s = &slots[i];
     if (made != THREAD_NOT_RUNNABLE && now > made) {
-        us = abs_to_us(now - made);
+        us = switch_abs_to_us(now - made);
     }
     os_atomic_inc(&s->hist[switch_sched_bucket(us)], relaxed);
     os_atomic_inc(&s->runs, relaxed);
@@ -180,7 +153,7 @@ void switch_sched_dispatched(thread_t thread, uint64_t now)
      * never pairs one wait's length with another's start. A dispatch racing the exchange can skip the next window's
      * max for that one sample: the load filters, os_atomic_max decides. */
     if (us > os_atomic_load(&s->window_longest, relaxed) >> 32) {
-        os_atomic_max(&s->window_longest, switch_sched_longest_since(us, abs_to_us(made)), relaxed);
+        os_atomic_max(&s->window_longest, switch_sched_longest_since(us, switch_abs_to_us(made)), relaxed);
     }
     if (thread->sched_flags & TH_SFLAG_FAILSAFE) {
         os_atomic_inc(&s->failsafe_runs, relaxed);
@@ -233,7 +206,7 @@ void switch_sched_limit_block(thread_t thread, uint64_t until)
         return;
     }
     os_atomic_inc(&slots[i].limit_blocks, relaxed);
-    os_atomic_add(&slots[i].limit_us, until > now ? abs_to_us(until - now) : 0, relaxed);
+    os_atomic_add(&slots[i].limit_us, until > now ? switch_abs_to_us(until - now) : 0, relaxed);
 }
 
 /* thread_set_cpulimit: each process's distinct blocking-limit requests (Apple's percentage and refill), with a count,
@@ -332,7 +305,7 @@ static struct switch_sched_window take_window(struct slot *s)
     w.limit_blocks = now.limit_blocks - s->reported.limit_blocks;
     w.limit_us = now.limit_us - s->reported.limit_us;
     s->window_start_ms = switch_sched_take_longest(&w, os_atomic_xchg(&s->window_longest, 0, relaxed),
-                                                   s->window_start_ms, abs_to_us(mach_absolute_time()));
+                                                   s->window_start_ms, switch_abs_to_us(mach_absolute_time()));
     s->reported = now;
     return w;
 }
@@ -423,13 +396,13 @@ static size_t append_kernel_top(char *line, size_t at)
         thread_get_thread_name(t, name);
         if (name[0] != '\0') {
             n = snprintf(line + at, LINE - at, " %s %u %llu ms", name, (unsigned int)t->base_pri,
-                         abs_to_us(top[j].cpu) / 1000);
+                         switch_abs_to_us(top[j].cpu) / 1000);
         } else {
             n = snprintf(line + at, LINE - at, " 0x%llx (cont 0x%lx, wait 0x%lx) %u %llu ms", thread_tid(t),
                          (unsigned long)VM_KERNEL_UNSLIDE(
                              (uintptr_t)ptrauth_strip((void *)t->continuation, ptrauth_key_function_pointer)),
                          (unsigned long)VM_KERNEL_UNSLIDE_OR_PERM(t->wait_event), (unsigned int)t->base_pri,
-                         abs_to_us(top[j].cpu) / 1000);
+                         switch_abs_to_us(top[j].cpu) / 1000);
         }
         at = n < 0 ? at : MIN(at + (size_t)n, LINE - 1);
     }
@@ -497,7 +470,7 @@ void switch_sched_role(task_t task, int role)
 
     switch_stall_frame_role(task, role);
     if (role == TASK_FOREGROUND_APPLICATION) {
-        main = main_thread(task);
+        main = switch_task_main_thread(task);
     }
     switch_sched_busy_focal(task, role, main);
 #if SWITCH_RECORDER
@@ -550,7 +523,7 @@ void switch_sched_named(thread_t thread, const char *name)
         if (render_server_threads[i].slot == CA_RENDER) {
             switch_stall_frame_render_server(thread);
         }
-        bb_main = main_thread(task);
+        bb_main = switch_task_main_thread(task);
         if (bb_main != THREAD_NULL) {
             watch(BB_MAIN, bb_main, task_pid(task), "backboardd.main", true);
             thread_deallocate(bb_main);

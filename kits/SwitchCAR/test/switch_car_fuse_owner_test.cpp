@@ -8,12 +8,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <filesystem>
-#include <fstream>
-#include <regex>
-#include <string>
-#include <vector>
-
 #include "bazel/testing/source_text.h"
 
 namespace {
@@ -62,56 +56,22 @@ TEST_F(FuseOwner, NoWriteEverClearsTheVisibleBit)
     }
 }
 
-struct Site {
-    std::string where, line;
-};
-
-std::vector<Site> sitesMatching(const std::vector<std::string> &names, const std::regex &call, const std::regex &target)
-{
-    std::vector<Site> sites;
-    for (const char *tree : {"../../../drivers/", "../../"}) {
-        const std::filesystem::path root = switch_ios::test::PackagePath(tree);
-        for (const auto &entry : std::filesystem::recursive_directory_iterator(root)) {
-            const std::string name = entry.path().generic_string();
-            const std::string ext = entry.path().extension().string();
-            if ((ext != ".c" && ext != ".cpp" && ext != ".h") || name.find("/test/") != std::string::npos)
-                continue;
-            std::ifstream file(entry.path(), std::ios::binary);
-            std::string line;
-            for (unsigned number = 1; std::getline(file, line); ++number) {
-                bool named = false;
-                for (const std::string &n : names)
-                    named = named || line.find(n) != std::string::npos;
-                if (!named)
-                    continue;
-                if (std::regex_search(line, call) && std::regex_search(line, target))
-                    sites.push_back({name + ":" + std::to_string(number), line});
-            }
-        }
-    }
-    return sites;
-}
-
 TEST(FuseOwnerSource, OnlyTheKitWritesMiscClkEnb)
 {
-    const std::regex call(R"((write32\w*|rmw32|\bw32|\.modify|nvkm_wr32|nvkm_mask)\s*\()");
-    const std::regex misc(R"(MISC_CLK_ENB|MiscClkEnb)");
-    std::vector<std::string> writers;
-    for (const Site &site : sitesMatching({"MISC_CLK_ENB", "MiscClkEnb"}, call, misc)) {
-        if (site.where.find("kits/SwitchCAR/SwitchCAR.cpp") == std::string::npos)
-            writers.push_back(site.where + ": " + site.line);
-    }
+    const auto writers =
+        findWriters({switch_ios::test::PackagePath("../../../drivers/"), switch_ios::test::PackagePath("../../")},
+                    {"MISC_CLK_ENB", "MiscClkEnb"}, R"((write32\w*|rmw32|\bw32|\.modify|nvkm_wr32|nvkm_mask)\s*\()",
+                    R"(MISC_CLK_ENB|MiscClkEnb)", "kits/SwitchCAR/SwitchCAR.cpp");
     EXPECT_THAT(writers, testing::IsEmpty());
 }
 
 TEST(FuseOwnerSource, NobodyTurnsTheFuseClockOff)
 {
-    const std::regex call(R"((write32\w*|\bw32|switch_car_clock_disable)\s*\()");
-    const std::regex fuse(
-        R"((CLK_ENB_H_CLR|ClkEnbHClr)[^;]*(FUSE|Fuse)|switch_car_clock_disable\s*\(\s*(kFuseClock|39)\b)");
-    std::vector<std::string> clearers;
-    for (const Site &site : sitesMatching({"CLK_ENB_H_CLR", "ClkEnbHClr", "switch_car_clock_disable"}, call, fuse))
-        clearers.push_back(site.where + ": " + site.line);
+    const auto clearers =
+        findWriters({switch_ios::test::PackagePath("../../../drivers/"), switch_ios::test::PackagePath("../../")},
+                    {"CLK_ENB_H_CLR", "ClkEnbHClr", "switch_car_clock_disable"},
+                    R"((write32\w*|\bw32|switch_car_clock_disable)\s*\()",
+                    R"((CLK_ENB_H_CLR|ClkEnbHClr)[^;]*(FUSE|Fuse)|switch_car_clock_disable\s*\(\s*(kFuseClock|39)\b)");
     EXPECT_THAT(clearers, testing::IsEmpty());
 }
 }  // namespace

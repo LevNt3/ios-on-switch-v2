@@ -11,14 +11,12 @@
  * Built as plain arm64: JIT entry pointers need no signing.
  */
 #include "../a64x/a64x.h"
-#include <libkern/OSCacheControl.h>
-#include <pthread.h>
+#include "arm64_state_jit.h"
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 struct ctx {
     uint64_t host_sp;   /* 0 */
@@ -41,6 +39,7 @@ struct ctx {
 static uint32_t *jit;
 static size_t jit_size = 1 << 16;
 #define TEST_SLOT 64   /* word index of the instruction under test */
+#define TEST_SPAN 64   /* room for inline LL/SC sequences right before the epilogue */
 #define STUB_AT   1024 /* word index of the stub */
 #define LIT_AT    2000 /* literal: &ctx */
 
@@ -68,11 +67,8 @@ static void emit_frame(uint32_t *c)
         c[k++] = 0xF9400000u | ((uint32_t)((OFF_INX + 8 * i) / 8) << 10) | (0u << 5) | (uint32_t)i;
     }
     c[k++] = 0xF9400000u | ((uint32_t)(OFF_INX / 8) << 10) | 0; /* ldr x0, [x0, #24] */
-    while (k < TEST_SLOT)
+    while (k < TEST_SLOT + TEST_SPAN)
         c[k++] = 0xD503201F;
-    k = TEST_SLOT + 1;
-    c[k++] = 0xA9205FE0 | 0; /* placeholder, rewritten below */
-    k = TEST_SLOT + 1;
     /* stp x0, x1, [sp, #-512] : imm7 = -64 */
     c[k++] = 0xA9000000u | ((uint32_t)(-64 & 0x7F) << 15) | (1u << 10) | (31u << 5) | 0u;
     /* ldr x0, LIT : literal at LIT_AT */
@@ -113,18 +109,18 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
     siglongjmp(jb, 1);
 }
 
-static int run(uint32_t slot_word, const uint32_t *stub, int nstub)
+static int run_jit(const uint32_t *slot, int nslot, const uint32_t *stub, int nstub)
 {
     pthread_jit_write_protect_np(0);
-    jit[TEST_SLOT] = slot_word;
+    for (int i = 0; i < TEST_SPAN; i++)
+        jit[TEST_SLOT + i] = i < nslot ? slot[i] : 0xD503201Fu;
     for (int i = 0; i < nstub; i++)
         jit[STUB_AT + i] = stub[i];
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(jit, jit_size);
     faulted = 0;
-    if (sigsetjmp(jb, 1)) {
+    if (sigsetjmp(jb, 1))
         return -1;
-    }
     ((void (*)(struct ctx *))jit)(&g);
     return 0;
 }
@@ -133,10 +129,7 @@ static uint64_t rs64;
 
 static uint64_t rnd(void)
 {
-    rs64 ^= rs64 << 13;
-    rs64 ^= rs64 >> 7;
-    rs64 ^= rs64 << 17;
-    return rs64;
+    return a64x_test_xorshift64(&rs64);
 }
 
 #define MEM_OFF 0x8000 /* target memory inside stack_area: stub spills go below SP, room is needed */
@@ -218,52 +211,114 @@ static void setup_state(uint32_t w, const struct operands *o, struct ctx *s, uin
     }
 }
 
+static uint32_t avail_dead_mask(const struct operands *o)
+{
+    uint32_t avail = 0;
+    for (int r = 0; r < 29; r++) {
+        if (r == 18 || r == (int)o->rs || r == (int)o->rt || r == (int)o->rn)
+            continue;
+        if (o->kind == 2 && (r == (int)o->rs + 1 || r == (int)o->rt + 1))
+            continue;
+        avail |= 1u << r;
+    }
+    return avail;
+}
+
+static uint32_t pick_dead_subset(uint32_t avail)
+{
+    uint32_t sub = 0;
+    for (int r = 0; r < 29; r++) {
+        if ((avail & (1u << r)) && (rnd() & 1))
+            sub |= 1u << r;
+    }
+    return sub;
+}
+
+static bool run_and_compare(const char *tag, uint32_t w, int mode, uint32_t dead, const struct operands *o,
+                            const uint32_t *xl_slot, int xl_nslot, const uint32_t *xl_stub, int xl_nstub,
+                            size_t stk_check_bytes, const char *stk_why)
+{
+    struct ctx s0;
+    uint8_t mem_init[256];
+    memset(&s0, 0, sizeof(s0));
+    setup_state(w, o, &s0, mem_init);
+    uint8_t *stk_ptr = (uint8_t *)s0.in_sp - stk_check_bytes;
+    memset(memp - 0x1400, 0xA5, 0x1400);
+    memcpy(memp, mem_init, 256);
+    g = s0;
+    int r0 = run_jit(&w, 1, NULL, 0);
+    struct ctx o0 = g;
+    uint8_t mem0[256], stk0[256];
+    memcpy(mem0, memp, 256);
+    memcpy(stk0, stk_ptr, stk_check_bytes);
+
+    memset(memp - 0x1400, 0xA5, 0x1400);
+    memcpy(memp, mem_init, 256);
+    g = s0;
+    int r1 = run_jit(xl_slot, xl_nslot, xl_stub, xl_nstub);
+    struct ctx o1 = g;
+    checks++;
+    bool bad = r0 != r1;
+    const char *why = bad ? "fault" : "";
+    for (int i = 0; i < 31 && !bad; i++) {
+        if (dead & (1u << i))
+            continue;
+        if (o0.out_x[i] != o1.out_x[i]) {
+            bad = true;
+            why = "reg";
+        }
+    }
+    if (!bad && o0.out_nzcv != o1.out_nzcv) {
+        bad = true;
+        why = "nzcv";
+    }
+    if (!bad && o0.out_sp != o1.out_sp) {
+        bad = true;
+        why = "sp";
+    }
+    if (!bad && memcmp(mem0, memp, 256)) {
+        bad = true;
+        why = "mem";
+    }
+    if (!bad && memcmp(stk0, stk_ptr, stk_check_bytes)) {
+        bad = true;
+        why = stk_why;
+    }
+    if (bad) {
+        failures++;
+        if (failures < 30) {
+            printf("%s %08x mode=%d why=%s dead=%08x n=%d/%d r0=%d r1=%d\n", tag, w, mode, why, dead, xl_nslot,
+                   xl_nstub, r0, r1);
+            for (int i = 0; i < 31; i++)
+                if (o0.out_x[i] != o1.out_x[i] && !(dead & (1u << i)))
+                    printf("   x%d orig=%016llx xl=%016llx in=%016llx\n", i, o0.out_x[i], o1.out_x[i], s0.in_x[i]);
+            if (o0.out_nzcv != o1.out_nzcv)
+                printf("   nzcv %llx %llx\n", o0.out_nzcv, o1.out_nzcv);
+            if (xl_nstub > 0) {
+                printf("   stub:");
+                for (int i = 0; i < xl_nstub; i++)
+                    printf(" %08x", xl_stub[i]);
+                printf("\n");
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
 static void test_word(uint32_t w, int trials)
 {
     struct operands o;
-    if (!decode(w, &o)) {
+    if (!decode(w, &o) || (o.kind == 2 && ((o.rs & 1) || (o.rt & 1)))) {
         skipped++;
         return;
-    }
-    if (o.kind == 2 && ((o.rs & 1) || (o.rt & 1))) {
-        skipped++;
-        return;
-    } /* odd CASP pair: unallocated (data) */
-    uint32_t one;
-    if (o.kind == 3 && a64x_rewrite1(w, &one)) {
-        /* one-word LDRA rewrite: test that one word in place */
     }
     words_tested++;
+    uint32_t avail = avail_dead_mask(&o);
     for (int t = 0; t < trials; t++) {
-        /* mode 0: nothing known dead (spill); mode 1: a random set of uninvolved registers is dead */
         for (int mode = 0; mode < 2; mode++) {
-            uint32_t dead = 0;
-            if (mode) {
-                for (int r = 0; r < 29; r++) {
-                    if (r == 18 || r == (int)o.rs || r == (int)o.rt || r == (int)o.rn)
-                        continue;
-                    if (o.kind == 2 && (r == (int)o.rs + 1 || r == (int)o.rt + 1))
-                        continue;
-                    if (rnd() & 1)
-                        dead |= 1u << r;
-                }
-            }
-            struct ctx s0;
-            uint8_t mem_init[256];
-            memset(&s0, 0, sizeof(s0));
-            setup_state(w, &o, &s0, mem_init);
-            /* original */
-            uint8_t *rz = (uint8_t *)s0.in_sp - 128;
-            memset(memp - 0x1400, 0xA5, 0x1400);
-            memcpy(memp, mem_init, 256);
-            g = s0;
-            int r0 = run(w, NULL, 0);
-            struct ctx o0 = g;
-            uint8_t mem0[256], rz0[128];
-            memcpy(mem0, memp, 256);
-            memcpy(rz0, rz, 128);
-            /* translated */
-            uint32_t stub[A64X_STUB_MAX], site_word;
+            uint32_t dead = mode ? pick_dead_subset(avail) : 0;
+            uint32_t stub[A64X_STUB_MAX], site_word, one;
             int n;
             uint64_t site_pc = (uint64_t)&jit[TEST_SLOT], stub_pc = (uint64_t)&jit[STUB_AT];
             if (o.kind == 3 && a64x_rewrite1(w, &one)) {
@@ -278,7 +333,6 @@ static void test_word(uint32_t w, int trials)
                 }
                 site_word = a64x_branch(site_pc, stub_pc);
                 if (getenv("A64X_TEST_BREAK")) {
-                    /* mutation check: corrupt the first data-processing word of the stub */
                     for (int i = 0; i < n; i++)
                         if ((stub[i] & 0x1F000000u) == 0x0A000000u || (stub[i] & 0x1F200000u) == 0x0B000000u) {
                             stub[i] ^= 1u << 16;
@@ -292,57 +346,8 @@ static void test_word(uint32_t w, int trials)
                 else
                     stubs_spill++;
             }
-            memset(memp - 0x1400, 0xA5, 0x1400);
-            memcpy(memp, mem_init, 256);
-            g = s0;
-            int r1 = run(site_word, stub, n);
-            struct ctx o1 = g;
-            checks++;
-            bool bad = r0 != r1;
-            const char *why = bad ? "fault" : "";
-            for (int i = 0; i < 31 && !bad; i++) {
-                if (dead & (1u << i))
-                    continue;
-                if (o0.out_x[i] != o1.out_x[i]) {
-                    bad = true;
-                    why = "reg";
-                }
-            }
-            if (!bad && o0.out_nzcv != o1.out_nzcv) {
-                bad = true;
-                why = "nzcv";
-            }
-            if (!bad && o0.out_sp != o1.out_sp) {
-                bad = true;
-                why = "sp";
-            }
-            if (!bad && memcmp(mem0, memp, 256)) {
-                bad = true;
-                why = "mem";
-            }
-            /* below the target (SP == target when Rn is SP): only the red zone must be intact; the spill
-			 * frame below it may be scribbled on */
-            if (!bad && memcmp(rz0, rz, 128)) {
-                bad = true;
-                why = "redzone";
-            }
-            if (bad) {
-                failures++;
-                if (failures < 30) {
-                    printf("FAIL %08x mode=%d why=%s dead=%08x n=%d r0=%d r1=%d\n", w, mode, why, dead, n, r0, r1);
-                    for (int i = 0; i < 31; i++)
-                        if (o0.out_x[i] != o1.out_x[i] && !(dead & (1u << i)))
-                            printf("   x%d orig=%016llx xl=%016llx in=%016llx\n", i, o0.out_x[i], o1.out_x[i],
-                                   s0.in_x[i]);
-                    if (o0.out_nzcv != o1.out_nzcv)
-                        printf("   nzcv %llx %llx\n", o0.out_nzcv, o1.out_nzcv);
-                    printf("   stub:");
-                    for (int i = 0; i < n; i++)
-                        printf(" %08x", stub[i]);
-                    printf("\n");
-                }
+            if (!run_and_compare("FAIL", w, mode, dead, &o, &site_word, 1, stub, n, 128, "redzone"))
                 return;
-            }
         }
     }
 }
@@ -404,26 +409,35 @@ static void *mt_worker(void *arg)
     return NULL;
 }
 
-static int mt_test(uint32_t lse_word, const char *name)
+static int mt_run(uint32_t lse_word, const char *name, bool inline_mode)
 {
-    /* fn(x0 = &counter, x1 = n): loop { w2 = 1; <lse x2, x3, [x0]> ; } -- built with the stub */
     uint32_t *c = mt_code;
+    uint32_t seq[A64X_STUB_MAX];
+    int n = inline_mode ? a64x_inline_lse(lse_word, (1u << 16) | (1u << 17), seq, A64X_STUB_MAX) : 0;
+    if (inline_mode && (n <= 0 || n > A64X_STUB_MAX))
+        return 1;
     pthread_jit_write_protect_np(0);
     int k = 0;
     c[k++] = 0xD2800022; /* mov x2, #1 */
     int loop = k;
     int site = k;
-    c[k++] = 0;                                                   /* site */
+    if (inline_mode) {
+        for (int i = 0; i < n; i++)
+            c[k++] = seq[i];
+    } else {
+        c[k++] = 0;
+    }
     c[k++] = 0xF1000421;                                          /* subs x1, x1, #1 */
     c[k] = 0x54000001u | (((uint32_t)(loop - k) & 0x7FFFF) << 5); /* b.ne loop */
     k++;
     c[k++] = 0xD65F03C0;
-    uint32_t stub[A64X_STUB_MAX];
-    uint64_t site_pc = (uint64_t)&c[site], stub_pc = (uint64_t)&c[256];
-    int n = a64x_stub(lse_word, site_pc, stub_pc, 0, stub, A64X_STUB_MAX);
-    for (int i = 0; i < n; i++)
-        c[256 + i] = stub[i];
-    c[site] = a64x_branch(site_pc, stub_pc);
+    if (!inline_mode) {
+        uint64_t site_pc = (uint64_t)&c[site], stub_pc = (uint64_t)&c[256];
+        n = a64x_stub(lse_word, site_pc, stub_pc, 0, seq, A64X_STUB_MAX);
+        for (int i = 0; i < n; i++)
+            c[256 + i] = seq[i];
+        c[site] = a64x_branch(site_pc, stub_pc);
+    }
     pthread_jit_write_protect_np(1);
     sys_icache_invalidate(c, 4096);
     shared_counter = 0;
@@ -432,9 +446,76 @@ static int mt_test(uint32_t lse_word, const char *name)
         pthread_create(&th[i], NULL, mt_worker, (void *)c);
     for (int i = 0; i < 4; i++)
         pthread_join(th[i], NULL);
-    printf("MT %-28s stub %2d words: counter %llu (expect 4000000) %s\n", name, n, shared_counter,
-           shared_counter == 4000000 ? "ok" : "WRONG");
+    printf("MT %s%-24s %2d words: counter %llu (expect 4000000) %s\n", inline_mode ? "inline " : "stub ", name, n,
+           shared_counter, shared_counter == 4000000 ? "ok" : "WRONG");
     return shared_counter == 4000000 ? 0 : 1;
+}
+
+static void test_word_inline(uint32_t w, int trials)
+{
+    struct operands o;
+    if (!decode(w, &o) || o.kind == 3 || (o.kind == 2 && ((o.rs & 1) || (o.rt & 1)))) {
+        skipped++;
+        return;
+    }
+    words_tested++;
+    uint32_t avail = avail_dead_mask(&o);
+    for (int t = 0; t < trials; t++) {
+        uint32_t dead = avail;
+        if (t > 0) {
+            uint32_t sub = pick_dead_subset(avail);
+            if (a64x_inline_lse(w, sub, NULL, 0) > 0)
+                dead = sub;
+        }
+        uint32_t seq[A64X_STUB_MAX];
+        int n = a64x_inline_lse(w, dead, seq, A64X_STUB_MAX);
+        if (n <= 0 || n > TEST_SPAN || a64x_stub_spills(seq, n)) {
+            printf("NOINLINE %08x n=%d dead=%08x\n", w, n, dead);
+            failures++;
+            return;
+        }
+        stub_words_total += (uint64_t)n;
+        stub_words_n++;
+        stubs_dead++;
+        if (!run_and_compare("INLINE FAIL", w, 1, dead, &o, seq, n, NULL, 0, 256, "stack"))
+            return;
+    }
+}
+
+static void test_word_split_cas(uint32_t w, int trials)
+{
+    struct operands o;
+    if (!decode(w, &o) || o.kind != 1) {
+        skipped++;
+        return;
+    }
+    words_tested++;
+    uint32_t avail = avail_dead_mask(&o);
+    uint64_t win_lo = (uint64_t)&jit[TEST_SLOT];
+    uint64_t win_hi = (uint64_t)&jit[TEST_SLOT + TEST_SPAN];
+    uint64_t fail_pc = (uint64_t)&jit[STUB_AT];
+    for (int t = 0; t < trials; t++) {
+        uint32_t dead = avail;
+        if (t > 0) {
+            uint32_t sub = pick_dead_subset(avail);
+            if (a64x_inline_cas_split(w, sub, win_lo, win_hi, fail_pc, NULL, 8, NULL, 8, NULL) > 0)
+                dead = sub;
+        }
+        uint32_t fast[8], fail[8];
+        int fln = 0;
+        int fn = a64x_inline_cas_split(w, dead, win_lo, win_hi, fail_pc, fast, 8, fail, 8, &fln);
+        if (fn <= 0 || fn > TEST_SPAN || fln <= 0 || fln > 8 || a64x_stub_spills(fast, fn) ||
+            a64x_stub_spills(fail, fln)) {
+            printf("NOSPLITCAS %08x fn=%d fln=%d dead=%08x\n", w, fn, fln, dead);
+            failures++;
+            return;
+        }
+        stub_words_total += (uint64_t)(fn + fln);
+        stub_words_n++;
+        stubs_dead++;
+        if (!run_and_compare("SPLITCAS FAIL", w, 1, dead, &o, fast, fn, fail, fln, 256, "stack"))
+            return;
+    }
 }
 
 static void random_words(uint32_t *out, int n)
@@ -461,8 +542,8 @@ static void random_words(uint32_t *out, int n)
 int lse_semantics_main(int argc, char **argv)
 {
     rs64 = 0x9E3779B97F4A7C15ULL;
-    jit = mmap(NULL, jit_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    mt_code = mmap(NULL, 1 << 14, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    jit = a64x_test_alloc_jit(jit_size);
+    mt_code = a64x_test_alloc_jit(1 << 14);
     if (jit == MAP_FAILED || mt_code == MAP_FAILED) {
         perror("mmap");
         return 1;
@@ -484,12 +565,37 @@ int lse_semantics_main(int argc, char **argv)
     sigaction(SIGTRAP, &sa, NULL);
 
     int trials = argc > 2 ? atoi(argv[2]) : 8;
+    bool inline_mode = false;
     if (argc > 1 && !strcmp(argv[1], "--gen")) {
         static uint32_t words[20000];
         int n;
         gen_words(words, &n);
         for (int i = 0; i < n; i++)
             test_word(words[i], trials);
+    } else if (argc > 1 && !strcmp(argv[1], "--split-cas-gen")) {
+        static uint32_t words[20000];
+        int n;
+        inline_mode = true;
+        gen_words(words, &n);
+        for (int i = 0; i < n; i++)
+            test_word_split_cas(words[i], trials);
+    } else if (argc > 1 && !strcmp(argv[1], "--inline-gen")) {
+        static uint32_t words[20000];
+        int n;
+        inline_mode = true;
+        gen_words(words, &n);
+        for (int i = 0; i < n; i++)
+            test_word_inline(words[i], trials);
+    } else if (argc > 2 && !strcmp(argv[1], "--inline-random")) {
+        static uint32_t words[20000];
+        int n = atoi(argv[2]);
+        if (n > 20000)
+            n = 20000;
+        inline_mode = true;
+        trials = argc > 3 ? atoi(argv[3]) : 4;
+        random_words(words, n);
+        for (int i = 0; i < n; i++)
+            test_word_inline(words[i], trials);
     } else if (argc > 2 && !strcmp(argv[1], "--random")) {
         static uint32_t words[20000];
         int n = atoi(argv[2]);
@@ -511,8 +617,8 @@ int lse_semantics_main(int argc, char **argv)
            words_tested, checks, stubs_spill, stubs_dead, failures, skipped,
            stub_words_n ? (double)stub_words_total / stub_words_n : 0.0);
     int mt = 0;
-    mt += mt_test(0xF8E20003u /* ldaddal x2, x3, [x0] */, "ldaddal x2,x3,[x0]");
-    mt += mt_test(0xF8220003u /* ldadd x2, x3, [x0] */, "ldadd x2,x3,[x0] (relaxed)");
-    mt += mt_test(0xB8E20003u /* ldaddal w2, w3, [x0] */, "ldaddal w2,w3,[x0]");
+    mt += mt_run(0xF8E20003u /* ldaddal x2, x3, [x0] */, "ldaddal x2,x3,[x0]", inline_mode);
+    mt += mt_run(0xF8220003u /* ldadd x2, x3, [x0] */, "ldadd x2,x3,[x0]", inline_mode);
+    mt += mt_run(0xB8E20003u /* ldaddal w2, w3, [x0] */, "ldaddal w2,w3,[x0]", inline_mode);
     return failures || mt ? 1 : 0;
 }

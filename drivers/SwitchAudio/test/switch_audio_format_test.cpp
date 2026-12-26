@@ -313,6 +313,21 @@ TEST(SwitchAudioFormat, AhubAndStagingHelpers)
     EXPECT_EQ(neon_h_is_44k_family(48000u), 0);
     EXPECT_EQ(neon_h_is_44k_family(96000u), 0);
 
+    EXPECT_EQ(neon_h_scale_frames(480u, 48000u), 480u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 44100u), 441u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 96000u), 960u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 88200u), 882u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 32000u), 320u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 24000u), 240u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 22050u), 221u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 16000u), 160u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 11025u), 110u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 8000u), 80u);
+    EXPECT_EQ(neon_h_scale_frames(480u, 0u), 480u);
+    EXPECT_EQ(neon_h_scale_frames(0u, 16000u), 0u);
+    EXPECT_EQ(neon_h_scale_frames(1u, 8000u), 1u);
+    EXPECT_EQ(scalar_h_scale_frames(480u, 16000u), 160u);
+
     EXPECT_EQ(neon_h_mvc_linear_db_q8(0), 0);
     EXPECT_EQ(neon_h_mvc_linear_db_q8(-6000), -6 * 256);
     EXPECT_EQ(neon_h_mvc_linear_db_q8(-1500), -384);

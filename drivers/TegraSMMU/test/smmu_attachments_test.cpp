@@ -139,3 +139,17 @@ TEST(SmmuSwgroups, EachSecurityEngineNamesBothOfItsSwgroupRegisters)
     EXPECT_EQ(tegra_smmu_se_swgroups[1][0], 0xaa4u);
     EXPECT_EQ(tegra_smmu_se_swgroups[1][1], 0x808u);
 }
+
+TEST(SmmuParked, TracksDistinctRegistersAndForgetsInOrder)
+{
+    tegra_smmu_parked p = {};
+    ASSERT_TRUE(tegra_smmu_parked_note(&p, TEGRA_SMMU_GPUB_ASID));
+    ASSERT_TRUE(tegra_smmu_parked_note(&p, TEGRA_SMMU_GPUB_ASID));
+    ASSERT_TRUE(tegra_smmu_parked_note(&p, TEGRA_SMMU_DC_ASID));
+    EXPECT_EQ(p.count, 2u);
+    EXPECT_TRUE(tegra_smmu_parked_contains(&p, TEGRA_SMMU_GPUB_ASID));
+    tegra_smmu_parked_forget(&p, TEGRA_SMMU_GPUB_ASID);
+    EXPECT_FALSE(tegra_smmu_parked_contains(&p, TEGRA_SMMU_GPUB_ASID));
+    ASSERT_EQ(p.count, 1u);
+    EXPECT_EQ(p.asidReg[0], static_cast<uint32_t>(TEGRA_SMMU_DC_ASID));
+}

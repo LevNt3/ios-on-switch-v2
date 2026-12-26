@@ -38,8 +38,10 @@ def prepare_args(args: argparse.Namespace, scratch: Path, log_path: Path) -> arg
     for name in image.INPUTS:
         value = getattr(args, name, None)
         setattr(args, name, os.path.abspath(value) if value else None)
-    if args.gpu_base and os.path.isfile(args.gpu_base):
-        args.gpu_base = os.path.dirname(args.gpu_base)
+    for name in ('gpu_base', 'delta_app_cryptex', 'delta_system_cryptex'):
+        value = getattr(args, name, None)
+        if value and os.path.isfile(value):
+            setattr(args, name, os.path.dirname(value))
     args.out = os.path.abspath(args.out)
     args.scratch = str(scratch)
     args.log = str(log_path)
@@ -47,6 +49,8 @@ def prepare_args(args: argparse.Namespace, scratch: Path, log_path: Path) -> arg
     args.boot_only = False
     args.stop_after = None
     args.inputs = None
+    args.linearize = True
+    args.prefetch_trace = []
     return args
 
 

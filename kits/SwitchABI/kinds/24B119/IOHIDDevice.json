@@ -118,6 +118,7 @@
     "newSerialNumberString": "slot 191 by PAC of _ZNK11IOHIDDevice21newSerialNumberStringEv",
     "newTransportString": "slot 171 by PAC of _ZNK11IOHIDDevice18newTransportStringEv",
     "newUserClient": "slot 140 by PAC of _ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient",
+    "newVendorIDNumber": "slot 174 by hint",
     "setProperty": "slot 23 by PAC of _ZN15IORegistryEntry11setPropertyEPK8OSSymbolP8OSObject",
     "start": "slot 86 by PAC of _ZN9IOService5startEPS_",
     "stop": "slot 87 by PAC of _ZN9IOService4stopEPS_",

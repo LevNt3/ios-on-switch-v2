@@ -27,21 +27,6 @@ const uint8_t bcm_awdl_events[] = {BCM_E_ACTION_FRAME_COMPLETE,
                                    WLC_E_AWDL_PEER_CACHE_CONTROL};
 const unsigned bcm_awdl_event_count = sizeof bcm_awdl_events;
 
-static uint16_t be16(const uint8_t *p)
-{
-    return (uint16_t)(((unsigned)p[0] << 8) | p[1]);
-}
-
-static uint32_t be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
-
-static uint32_t le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 // ---- status codes -----------------------------------------------------------------------------------------------------
 const char *bcme_name(int status)
 {
@@ -146,11 +131,7 @@ int switch_awdl_reply_is_echo(const uint8_t *request, size_t request_len, const 
     if (!request_len)
         return !reply_len;
     const size_t prefix = request_len < reply_len ? request_len : reply_len;
-    for (size_t i = 0; i < prefix; ++i) {
-        if (reply[i] != request[i])
-            return 0;
-    }
-    return 1;
+    return !prefix || memcmp(reply, request, prefix) == 0;
 }
 
 size_t bcm_monitor_probe_request(unsigned item, uint8_t *out, size_t size)
@@ -170,7 +151,7 @@ size_t bcm_actframe_request(uint8_t *out, size_t size, const uint8_t *frame, siz
     static const char name[] = "actframe";
     if (len <= BCM_80211_MGMT_HDR_LEN || len - BCM_80211_MGMT_HDR_LEN > BCM_AF_BODY_MAX)
         return 0;
-    const uint16_t fc = (uint16_t)((unsigned)frame[0] | (unsigned)frame[1] << 8U);
+    const uint16_t fc = switch_le16(frame);
     if ((fc & 0x00fc) != 0x00d0)  // type management, subtype action
         return 0;
     const size_t body = len - BCM_80211_MGMT_HDR_LEN;
@@ -180,22 +161,13 @@ size_t bcm_actframe_request(uint8_t *out, size_t size, const uint8_t *frame, siz
     uint8_t *p = out;
     memcpy(p, name, sizeof(name));
     p += sizeof(name);
-    const uint32_t words[2] = {chanspec, dwell_ms};
-    for (unsigned w = 0; w < 2; ++w) {
-        for (unsigned i = 0; i < 4; ++i)
-            *p++ = (uint8_t)(words[w] >> (8 * i));
-    }
-    memcpy(p, frame + 16, 6);  // addr3, the BSSID
-    p += 6;
-    *p++ = 0;
-    *p++ = 0;
-    memcpy(p, frame + 4, 6);  // addr1, the destination
-    p += 6;
-    *p++ = (uint8_t)body;
-    *p++ = (uint8_t)(body >> 8);
-    for (unsigned i = 0; i < 4; ++i)
-        *p++ = (uint8_t)(packet_id >> (8 * i));
-    memcpy(p, frame + BCM_80211_MGMT_HDR_LEN, body);
+    awdl_put32(p, chanspec);
+    awdl_put32(p + 4, dwell_ms);
+    memcpy(p + 8, frame + 16, 6);  // addr3, the BSSID
+    memcpy(p + 16, frame + 4, 6);  // addr1, the destination
+    awdl_put16(p + 22, (uint16_t)body);
+    awdl_put32(p + 24, packet_id);
+    memcpy(p + 28, frame + BCM_80211_MGMT_HDR_LEN, body);
     return BCM_ACTFRAME_REQUEST_LEN;
 }
 
@@ -206,7 +178,7 @@ void bcm_probe_record(struct bcm_awdl_probe *p, unsigned item, int status, const
     p->status[item] = (int16_t)(status < -32768 ? -32768 : status);
     p->returned[item] = (uint16_t)(length > 0xffff ? 0xffff : length);
     if (item == BCM_PROBE_INTERFACE_CREATE)
-        p->ifc_version = status == 0 && reply && length >= 4 ? le32(reply) : 0;
+        p->ifc_version = status == 0 && reply && length >= 4 ? switch_le32(reply) : 0;
 }
 
 int bcm_probe_has(const struct bcm_awdl_probe *p, unsigned item)
@@ -461,12 +433,9 @@ size_t bcm_slot_bss(uint8_t *out, uint16_t slots44)
         uint16_t cs = (((unsigned)slots44 >> i) & 1u) ? 0xe22a : 0;  // as traced: 6/20, 44 in 36-48/80
         if (i == 8)
             cs = 0x1006;
-        uint8_t *s0 = out + 0x4c + (size_t)2 * i;
-        uint8_t *s1 = out + 0x78 + (size_t)2 * i;
-        uint8_t *adv = out + 0x1e + (size_t)2 * i;
-        s0[0] = adv[0] = (uint8_t)(cs >> 8);
-        s0[1] = adv[1] = (uint8_t)cs;
-        s1[0] = s1[1] = 0;
+        switch_put_be16(out + 0x4c + (size_t)2 * i, cs);
+        switch_put_be16(out + 0x1e + (size_t)2 * i, cs);
+        switch_put_be16(out + 0x78 + (size_t)2 * i, 0);
     }
     return BCM_AWDL_SLOT_BSS_LEN;
 }
@@ -521,8 +490,7 @@ size_t bcm_awdl_encap(const uint8_t *eth, size_t length, uint16_t seq, uint8_t *
     const uint8_t type0 = eth[12];
     const uint8_t type1 = eth[13];
     memmove(out, eth, 12);
-    out[12] = (uint8_t)((n - 14) >> 8);  // 802.3 length
-    out[13] = (uint8_t)(n - 14);
+    switch_put_be16(out + 12, (uint16_t)(n - 14));  // 802.3 length
     memcpy(out + 14, kAwdlLlc, sizeof kAwdlLlc);
     awdl_put16(out + 24, seq);
     out[26] = out[27] = 0;
@@ -535,14 +503,14 @@ size_t bcm_awdl_decap(const uint8_t *f, size_t length, uint8_t *out, size_t size
 {
     if (length < 14 + BCM_AWDL_DATA_HDR_LEN || memcmp(f + 14, kAwdlLlc, sizeof kAwdlLlc))
         return 0;
-    const size_t payload = be16(f + 12);
+    const size_t payload = switch_be16(f + 12);
     if (payload < BCM_AWDL_DATA_HDR_LEN || payload > 1500 || payload + 14 > length)
         return 0;
     const size_t n = payload + 14 - BCM_AWDL_DATA_HDR_LEN;
     if (n > size)
         return 0;
     if (seq)
-        *seq = (uint16_t)(f[24] | ((unsigned)f[25] << 8));
+        *seq = switch_le16(f + 24);
     const uint8_t type0 = f[28];
     const uint8_t type1 = f[29];
     memmove(out + 14, f + 30, payload - BCM_AWDL_DATA_HDR_LEN);
@@ -579,7 +547,7 @@ int bcm_awdl_rx_af(const uint8_t *d, size_t len, struct bcm_rx_frame *meta, cons
 {
     memset(meta, 0, sizeof *meta);
     if (len >= 2) {
-        const uint16_t version = be16(d);
+        const uint16_t version = switch_be16(d);
         size_t hdr = 0;
         if (version == 1)
             hdr = BCM_RX_MGMT_V1_LEN;
@@ -594,10 +562,10 @@ int bcm_awdl_rx_af(const uint8_t *d, size_t len, struct bcm_rx_frame *meta, cons
             }
             if (is_awdl_body(b, n)) {
                 meta->version = version;
-                meta->chanspec = be16(d + 2);
-                meta->rssi = (int32_t)be32(d + 4);
-                meta->mactime = be32(d + 8);
-                meta->rate = be32(d + 12);
+                meta->chanspec = switch_be16(d + 2);
+                meta->rssi = (int32_t)switch_be32(d + 4);
+                meta->mactime = switch_be32(d + 8);
+                meta->rate = switch_be32(d + 12);
                 *body = b;
                 *body_len = n;
                 return 0;

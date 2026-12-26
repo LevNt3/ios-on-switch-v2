@@ -25,7 +25,7 @@
 #include <stdio.h>
 #endif
 
-#if (defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)
+#if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #define SWITCH_ENGINE_GATE_STATS 1
 #else
 #define SWITCH_ENGINE_GATE_STATS 0
@@ -49,7 +49,7 @@ struct SwitchEngineGateStats {
 
 template <class Platform> class SwitchEngineGate {
 public:
-    static constexpr uint32_t kIdleMs = 500;
+    static constexpr uint32_t kIdleMs = 3000;
 
     // The engine is up, idle and powered. False: no lock or timer, and the engine must not publish.
     template <class... Args> bool start(const SwitchEngineGateOps &ops, Args... args)
@@ -57,9 +57,12 @@ public:
         ops_ = ops;
         if (!platform_.start(&SwitchEngineGate::fired, this, args...))
             return false;
+        asleep_ = false;
+        stopped_ = false;
+        started_ = true;
         __atomic_store_n(&lastActivityUs_, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&state_, kPowered | kTimerArmed, __ATOMIC_RELEASE);
-        armTimer(platform_.nowUs(), kIdleMs);
+        armTimerLocked(platform_.nowUs(), kIdleMs);
         return true;
     }
 
@@ -93,11 +96,13 @@ public:
                 __atomic_store_n(&lastActivityUs_, now, __ATOMIC_RELEASE);
                 stamped = true;
             }
-            const bool arm = (users == 1) && (cur & kPowered) && !(cur & (kBlocked | kTimerArmed));
-            const uint32_t next = (cur - 1) | (arm ? kTimerArmed : 0);
-            if (__atomic_compare_exchange_n(&state_, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                if (arm)
+            const bool needArm = (users == 1) && (cur & kPowered) && !(cur & (kBlocked | kTimerArmed));
+            const bool needWake = (users == 1) && (cur & kBlocked);
+            if (__atomic_compare_exchange_n(&state_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (needArm)
                     armTimer(now, kIdleMs);
+                else if (needWake)
+                    wakeUsers();
                 return;
             }
         }
@@ -112,27 +117,39 @@ public:
         held_++;
     }
 
+    bool holdIfPowered()
+    {
+        platform_.lock();
+        const bool up = powered();
+        if (up)
+            holdLocked();
+        platform_.unlock();
+        return up;
+    }
+
     void release()
     {
         platform_.lock();
         const uint64_t now = platform_.nowUs();
         __atomic_store_n(&lastActivityUs_, now, __ATOMIC_RELEASE);
         bool arm = false;
+        bool wakeUsersFlag = false;
         uint32_t cur = __atomic_load_n(&state_, __ATOMIC_ACQUIRE);
         for (;;) {
             const uint32_t users = cur & kUserMask;
-            arm = (users == 1) && (cur & kPowered) && !(cur & (kBlocked | kTimerArmed));
+            arm = !asleep_ && !stopped_ && (users == 1) && (cur & kPowered) && !(cur & (kBlocked | kTimerArmed));
+            wakeUsersFlag = (users == 1) && (cur & kBlocked);
             const uint32_t next = (cur - 1) | (arm ? kTimerArmed : 0);
             if (__atomic_compare_exchange_n(&state_, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 break;
         }
         if (arm)
-            __atomic_store_n(&deadlineUs_, now + kIdleUs, __ATOMIC_RELEASE);
+            armTimerLocked(now, kIdleMs);
         if (!--held_)
             platform_.wake(&held_);
+        if (wakeUsersFlag)
+            platform_.wake(&state_);
         platform_.unlock();
-        if (arm)
-            platform_.arm(kIdleMs);
     }
 
     // The engine's queue drained. Takes no lock: the engine may call it under its own.
@@ -156,9 +173,10 @@ public:
             }
             if (cur & kTimerArmed)
                 return;
-            if (__atomic_compare_exchange_n(&state_, &cur, cur | kTimerArmed, true, __ATOMIC_ACQ_REL,
+            if (__atomic_compare_exchange_n(&state_, &cur, cur | kTimerArmed | kIdleArming, true, __ATOMIC_ACQ_REL,
                                             __ATOMIC_ACQUIRE)) {
-                armTimer(now, kIdleMs);
+                armTimerLocked(now, kIdleMs);
+                __atomic_fetch_and(&state_, ~kIdleArming, __ATOMIC_RELEASE);
                 return;
             }
         }
@@ -168,15 +186,17 @@ public:
     {
         char line[160];
         line[0] = 0;
-        uint32_t rearmMs = 0;
         platform_.lock();
-        if (asleep_ || !(__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kPowered)) {
+        if (asleep_ || stopped_ || !(__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kPowered)) {
+            waitIdleArming();
             __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
             platform_.unlock();
             return;
         }
         uint32_t cur = __atomic_fetch_or(&state_, kBlocked, __ATOMIC_SEQ_CST) | kBlocked;
+        waitIdleArming();
         if (cur & kUserMask) {
+            uint32_t rearmMs = 0;
             for (;;) {
                 if (!(cur & kPowered)) {
                     __atomic_fetch_and(&state_, ~(kBlocked | kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
@@ -195,11 +215,8 @@ public:
                     break;
             }
             if (rearmMs)
-                __atomic_store_n(&deadlineUs_, platform_.nowUs() + static_cast<uint64_t>(rearmMs) * 1000,
-                                 __ATOMIC_RELEASE);
+                armTimerLocked(platform_.nowUs(), rearmMs);
             platform_.unlock();
-            if (rearmMs)
-                platform_.arm(rearmMs);
             return;
         }
         const uint64_t deadline = __atomic_load_n(&deadlineUs_, __ATOMIC_ACQUIRE);
@@ -210,14 +227,13 @@ public:
             if (now >= deadline && now >= activity && now - activity < kIdleUs) {
                 const uint64_t remUs = kIdleUs - (now - activity);
                 const uint32_t remMs = static_cast<uint32_t>((remUs + 999) / 1000);
-                rearmMs = remMs ? remMs : 1;
-                __atomic_store_n(&deadlineUs_, now + static_cast<uint64_t>(rearmMs) * 1000, __ATOMIC_RELEASE);
+                const uint32_t rearmMs = remMs ? remMs : 1;
+                armTimerLocked(now, rearmMs);
                 cur = __atomic_load_n(&state_, __ATOMIC_RELAXED);
                 while (!__atomic_compare_exchange_n(&state_, &cur, (cur & ~(kBlocked | kIdlePending)) | kTimerArmed,
                                                     true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 }
                 platform_.unlock();
-                platform_.arm(rearmMs);
                 return;
             }
         }
@@ -234,6 +250,7 @@ public:
                          "%s: idle power-off refused by the hardware (%d); parked unpowered, the next use powers it on",
                          ops_.name, result);
             } else {
+                uint32_t rearmMs = 0;
                 cur = __atomic_load_n(&state_, __ATOMIC_ACQUIRE);
                 for (;;) {
                     const bool idleRaced = (cur & kIdlePending) != 0;
@@ -247,54 +264,76 @@ public:
                         break;
                 }
                 if (rearmMs)
-                    __atomic_store_n(&deadlineUs_, platform_.nowUs() + static_cast<uint64_t>(rearmMs) * 1000,
-                                     __ATOMIC_RELEASE);
+                    armTimerLocked(platform_.nowUs(), rearmMs);
             }
         } else {
             __atomic_fetch_and(&state_, ~(kBlocked | kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
         }
         platform_.unlock();
-        if (rearmMs)
-            platform_.arm(rearmMs);
         if (line[0])
             platform_.log(line);
     }
 
-    void suspend()
+    int suspend()
     {
-        platform_.lock();
-        asleep_ = true;
-        __atomic_fetch_or(&state_, kBlocked, __ATOMIC_SEQ_CST);
-        while (held_)
-            platform_.sleep(&held_);
-        if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kPowered)
-            (void)ops_.off(ops_.engine, true);
-        __atomic_store_n(&lastActivityUs_, 0, __ATOMIC_RELAXED);
-        __atomic_fetch_and(&state_, ~(kPowered | kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
-        platform_.unlock();
+        return suspendImpl(false);
+    }
+
+    int drainAndSuspend()
+    {
+        return suspendImpl(true);
     }
 
     // The engine's `on` restores what its own resume could not (its address space).
     void resume()
     {
         platform_.lock();
+        if (stopped_) {
+            platform_.unlock();
+            return;
+        }
         asleep_ = false;
+        int error = 0;
         if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kUserMask)
-            (void)powerOn(0);
+            error = powerOn(0);
+        if (error != 0)
+            __atomic_fetch_and(&state_, ~kPowered, __ATOMIC_RELEASE);
         bool arm = false;
         uint32_t cur = __atomic_load_n(&state_, __ATOMIC_ACQUIRE);
         for (;;) {
-            arm = (cur & kPowered) && !(cur & kUserMask) && !(cur & kTimerArmed);
+            arm = !error && (cur & kPowered) && !(cur & kUserMask) && !(cur & kTimerArmed);
             const uint32_t next = (cur & ~(kBlocked | kIdlePending)) | (arm ? kTimerArmed : 0);
             if (__atomic_compare_exchange_n(&state_, &cur, next, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 break;
         }
         if (arm)
-            __atomic_store_n(&deadlineUs_, platform_.nowUs() + kIdleUs, __ATOMIC_RELEASE);
+            armTimerLocked(platform_.nowUs(), kIdleMs);
         platform_.wake(&asleep_);
         platform_.unlock();
-        if (arm)
-            platform_.arm(kIdleMs);
+    }
+
+    void stop()
+    {
+        if (!started_)
+            return;
+        platform_.lock();
+        if (stopped_) {
+            platform_.unlock();
+            return;
+        }
+        stopped_ = true;
+        asleep_ = true;
+        __atomic_fetch_or(&state_, kBlocked, __ATOMIC_SEQ_CST);
+        waitIdleArming();
+        platform_.cancel();
+        __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+        platform_.wake(&asleep_);
+        platform_.wake(&held_);
+        platform_.wake(&state_);
+        platform_.unlock();
+        // Unlock before thread_call_cancel_wait so an active expire() waiting on platform_.lock() can exit.
+        platform_.stop();
+        started_ = false;
     }
 
     // For lines that read the engine's registers: they must not while it is off.
@@ -319,24 +358,105 @@ private:
     static constexpr uint32_t kBlocked = 1u << 30;
     static constexpr uint32_t kTimerArmed = 1u << 29;
     static constexpr uint32_t kIdlePending = 1u << 28;
-    static constexpr uint32_t kUserMask = kIdlePending - 1;
+    static constexpr uint32_t kIdleArming = 1u << 27;
+    static constexpr uint32_t kUserMask = kIdleArming - 1;
 
     static void fired(void *gate)
     {
         static_cast<SwitchEngineGate *>(gate)->expire();
     }
 
-    void armTimer(uint64_t now, uint32_t ms)
+    void waitIdleArming()
+    {
+        while (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kIdleArming) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+    }
+
+    void armTimerLocked(uint64_t now, uint32_t ms)
     {
         __atomic_store_n(&deadlineUs_, now + static_cast<uint64_t>(ms) * 1000, __ATOMIC_RELEASE);
         platform_.arm(ms);
     }
 
+    void armTimer(uint64_t now, uint32_t ms)
+    {
+        platform_.lock();
+        if (!asleep_ && !stopped_) {
+            uint32_t cur = __atomic_load_n(&state_, __ATOMIC_ACQUIRE);
+            for (;;) {
+                if (!(cur & kPowered) || (cur & (kBlocked | kTimerArmed | kUserMask)))
+                    break;
+                if (__atomic_compare_exchange_n(&state_, &cur, cur | kTimerArmed, true, __ATOMIC_ACQ_REL,
+                                                __ATOMIC_ACQUIRE)) {
+                    armTimerLocked(now, ms);
+                    break;
+                }
+            }
+        }
+        platform_.unlock();
+    }
+
+    void wakeUsers()
+    {
+        platform_.lock();
+        platform_.wake(&state_);
+        platform_.unlock();
+    }
+
+    int suspendImpl(bool drainUsers)
+    {
+        platform_.lock();
+        asleep_ = true;
+        __atomic_fetch_or(&state_, kBlocked, __ATOMIC_SEQ_CST);
+        waitIdleArming();
+        platform_.cancel();
+        __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+        // Unlock around cancelWait so an already-dispatched expire() blocked on platform_.lock() can observe asleep_
+        // and exit before suspend returns, preventing it from running after resume().
+        platform_.unlock();
+        platform_.cancelWait();
+        platform_.lock();
+        while (held_ || (drainUsers && (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kUserMask) != 0)) {
+            if (held_)
+                platform_.sleep(&held_);
+            else
+                platform_.sleep(&state_);
+        }
+        int result = 0;
+        char line[160];
+        line[0] = 0;
+        if (__atomic_load_n(&state_, __ATOMIC_ACQUIRE) & kPowered) {
+            result = ops_.off(ops_.engine, true);
+            if (result == SWITCH_ENGINE_GATE_OFF) {
+                __atomic_store_n(&lastActivityUs_, 0, __ATOMIC_RELAXED);
+                __atomic_fetch_and(&state_, ~(kPowered | kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+            } else {
+                __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+                snprintf(line, sizeof(line), "%s: suspend power-off failed (%d); engine stays marked powered",
+                         ops_.name, result);
+            }
+        } else {
+            __atomic_store_n(&lastActivityUs_, 0, __ATOMIC_RELAXED);
+            __atomic_fetch_and(&state_, ~(kTimerArmed | kIdlePending), __ATOMIC_RELEASE);
+        }
+        platform_.unlock();
+        if (line[0])
+            platform_.log(line);
+        return result;
+    }
+
     int useSlow()
     {
         platform_.lock();
-        while (asleep_)
+        while (asleep_ && !stopped_)
             platform_.sleep(&asleep_);
+        if (stopped_) {
+            platform_.unlock();
+            return -19;
+        }
         const int error = powerOn(1);
         platform_.unlock();
         return error;
@@ -386,5 +506,5 @@ private:
     SwitchEngineGateStats stats_ = {};
     uint64_t lastActivityUs_ = 0, deadlineUs_ = 0;
     uint32_t state_ = 0, held_ = 0;
-    bool asleep_ = false;
+    bool asleep_ = false, stopped_ = false, started_ = false;
 };

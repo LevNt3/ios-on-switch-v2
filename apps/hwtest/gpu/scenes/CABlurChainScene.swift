@@ -73,10 +73,7 @@ struct CABlurChainScene: GPUScene {
             for _ in 0 ..< 3 {
                 if boost { try await gpu.upload(before, to: xr, bytesPerRow: size * 4) }
                 let timing = try await gpu.run(tolerateError: true) { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = target
-                    pass.colorAttachments[0].loadAction = boost ? .load : .clear
-                    pass.colorAttachments[0].storeAction = .store
+                    let pass = GPU.pass(target, load: boost ? .load : .clear)
                     pass.colorAttachments[1].texture = colour1
                     pass.colorAttachments[1].loadAction = .clear
                     pass.colorAttachments[1].storeAction = .dontCare
@@ -123,11 +120,13 @@ struct CABlurChainScene: GPUScene {
             )
             == kCVReturnSuccess, let buffer, let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
         else { throw TestFailure("no b3a8 pixel buffer") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: b3a8, width: size, height: size, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            b3a8,
+            size,
+            size,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no 550 texture over a b3a8 surface")
         }

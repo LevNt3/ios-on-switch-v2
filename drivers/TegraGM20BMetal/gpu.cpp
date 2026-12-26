@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -55,7 +56,7 @@ constexpr uint64_t kHeapCopiesWindow = 512ull << 20;
 // The integer formats' are NIL's rows (nil_formats.csv: the class's RU*/RS* target, UINT or SINT components, alpha ONE_INT).
 // A row commented with NIL's format ("Name: PIPE") is that row by NIL's rules (test/tic_words_test.py), its target the
 // class's.
-const FormatInfo kFormats[] = {
+constexpr const FormatInfo kFormats[] = {
     {1, 0xf7, 0x2002491d, 1, false},     // A8Unorm
     {10, 0xf3, 0x7012491d, 1, false},    // R8Unorm
     {11, 0, 0x7012491d, 1, true},        // R8Unorm_sRGB
@@ -189,38 +190,17 @@ const FormatInfo kFormats[] = {
     {555, 0, 0x6014920f, 4, false},     // BGR10_XR_sRGB (its codes; a pass renders it through its stand-in)
 };
 
+constexpr size_t kFormatLutSize = 560;
+static_assert(std::size(kFormats) < 255, "format LUT index fits in uint8_t");
+constexpr std::array<uint8_t, kFormatLutSize> kFormatLut = [] {
+    std::array<uint8_t, kFormatLutSize> lut{};
+    for (size_t i = 0; i < std::size(kFormats); ++i)
+        lut[kFormats[i].mtl] = uint8_t(i + 1);
+    return lut;
+}();
+
 const PackProgram kNoPixelProgram = {};
 const uint8_t kNoPixelHeader[0x50] = {};
-
-struct ScopedUnlock {
-    gm20b::Mutex &m;
-
-    explicit ScopedUnlock(gm20b::Mutex &mutex) __attribute__((no_thread_safety_analysis)) : m(mutex)
-    {
-        m.unlock();
-    }
-
-    ~ScopedUnlock() __attribute__((no_thread_safety_analysis))
-    {
-        m.lock();
-    }
-
-    ScopedUnlock(const ScopedUnlock &) = delete;
-    ScopedUnlock &operator=(const ScopedUnlock &) = delete;
-};
-
-template <typename Pred>
-void waitUnderLock(gm20b::Mutex &m, gm20b::CondVar &cv, uint32_t &waiters, Pred &&pred)
-    __attribute__((no_thread_safety_analysis))
-{
-    if (pred())
-        return;
-    ++waiters;
-    std::unique_lock<gm20b::Mutex> adopted(m, std::adopt_lock);
-    cv.wait(adopted, std::forward<Pred>(pred));
-    adopted.release();
-    --waiters;
-}
 }  // namespace
 
 PlacedProgram noPixelProgram()
@@ -234,50 +214,84 @@ PlacedProgram noPixelProgram()
 // The render server's: what one 720p screen's composition holds. A client's: the most it grows a chunk to (chunkSize).
 const Device::Sizes Device::kSizes[2] = {
     {16 << 20, 16 << 20, 4 << 20, 2 << 20, 4 << 20},
-    {4 << 20, 4 << 20, 1 << 20, 256 << 10, 512 << 10},
+    {1 << 20, 2 << 20, 512 << 10, 256 << 10, 256 << 10},
 };
 
 const FormatInfo *formatInfo(uint32_t mtl)
 {
-    for (const FormatInfo &f : kFormats)
-        if (f.mtl == mtl)
-            return &f;
-    return nullptr;
+    if (mtl >= kFormatLut.size())
+        return nullptr;
+    const uint8_t index = kFormatLut[mtl];
+    return index ? &kFormats[index - 1] : nullptr;
 }
 
 // ---- device: rings ----
 
-uint8_t *Device::alloc(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
+uint8_t *Device::allocSlow(Ring &r, uint32_t bytes, uint32_t align, uint64_t &va)
 {
     uint64_t at = (r.head + align - 1) & ~uint64_t(align - 1);
     if (at + bytes > r.bo.bytes)
         at = 0;  // wrap: the tail [head, end) counts as used by the open command buffer
     // Below Ring::clear no span is in flight, the open command buffer's own included: no look at them there
-    if (overflowing_ || ((at < r.head || at + bytes > r.clear) && ownWords(r, at, bytes) && !outgrow(r, bytes, at))) {
+    if (overflowing_ || ((at < r.head || at + bytes > r.clear) && ownWords(r, at, bytes) &&
+                         (nonBlockingEncode_ || !outgrow(r, bytes, at)))) {
+        if (nonBlockingEncode_)
+            wouldBlock_ = true;
         overflowing_ = true;  // no larger ring: the command buffer is written to nowhere, and its commit refused
         overflow_.emplace_back(bytes);  // a block of its own: the encoder may still be writing an earlier one
         va = 0;
         return overflow_.back().data();
     }
     if (at < r.head || at + bytes > r.clear) {
-        // [at, at + bytes) may still be read by an earlier submission: retire what the GPU finished (the fence page, no call)
-        // and block in the kernel (WaitFence: the fence interrupt) for what overlaps. Sized so a Core Animation frame never
-        // waits.
+        const uint64_t maxRingBytes = role_ == Role::RenderServer ? (16ull << 20) : (4ull << 20);
+        // [at, at + bytes) may still be read by an earlier submission: retire what the GPU finished (the fence page, no call).
+        // If an in-flight span still overlaps (or wrap hits >=50% live utilization), grow via outgrow() up to maxRingBytes
+        // before ever falling back to a synchronous WaitFence on the submit thread.
+        uint64_t inflightBytes = 0;
+        bool overlap = false;
         for (auto it = r.inflight.begin(); it != r.inflight.end();) {
             if (it->submitted && done(it->seqno)) {
                 it = r.inflight.erase(it);
                 continue;
             }
-            if (it->begin < at + bytes && at < it->end && it->submitted) {
-                SWITCH_METAL_DIAGNOSTIC(stats.ringWaits++);
-                r.waited = true;
-                wait(it->seqno);
-                it = r.inflight.erase(it);
-                continue;
+            if (it->submitted) {
+                inflightBytes += it->end > it->begin ? (it->end - it->begin) : 0;
+                if (it->begin < at + bytes && at < it->end)
+                    overlap = true;
             }
             ++it;
         }
-        if (at < r.head && r.since < r.head) {  // wrapped inside one command buffer: keep the part before the wrap
+        const uint64_t maxProactiveBytes = role_ == Role::RenderServer ? (16ull << 20) : (1ull << 20);
+        const bool proactiveGrow =
+            !nonBlockingEncode_ && at < r.head && r.bo.bytes < maxProactiveBytes && inflightBytes * 2 >= r.bo.bytes;
+        bool grew = false;
+        if ((overlap || proactiveGrow) && !nonBlockingEncode_ && r.bo.bytes < maxRingBytes)
+            grew = outgrow(r, bytes, at);
+        if (!grew && overlap) {
+            for (auto it = r.inflight.begin(); it != r.inflight.end();) {
+                if (it->submitted && done(it->seqno)) {
+                    it = r.inflight.erase(it);
+                    continue;
+                }
+                if (it->begin < at + bytes && at < it->end && it->submitted) {
+                    if (nonBlockingEncode_) {
+                        wouldBlock_ = true;
+                        overflowing_ = true;
+                        overflow_.emplace_back(bytes);
+                        va = 0;
+                        return overflow_.back().data();
+                    }
+                    SWITCH_METAL_DIAGNOSTIC(stats.ringWaits++);
+                    r.waited = true;
+                    wait(it->seqno);
+                    it = r.inflight.erase(it);
+                    continue;
+                }
+                ++it;
+            }
+        }
+        if (!grew && at < r.head &&
+            r.since < r.head) {  // wrapped inside one command buffer: keep the part before the wrap
             r.inflight.push_back({r.since, r.bo.bytes, 0});
             r.since = 0;
         }
@@ -355,8 +369,9 @@ Device::~Device()
         std::unique_lock<gm20b::Mutex> l(lock_);
         stopping_ = true;
         closing_ = true;
+        serverStatesStop_.store(true, std::memory_order_relaxed);
         packWindowCv_.wait(l, [&] {
-            return packInitDone_.load(std::memory_order_acquire);
+            return openWorkEnded();
         });
     }
     transfers_.close(k_, lock_);
@@ -390,11 +405,20 @@ Device::~Device()
         reapNativeSurfaces(nativeBos, true);
         for (const Bo &bo : nativeBos)
             deferred.add({bo});
+        std::vector<Bo> compBos;
+        compPool_.takeAll(compBos);
+        for (const Bo &bo : compBos) {
+            SWITCH_METAL_DIAGNOSTIC(stats.compHeld--);
+            SWITCH_METAL_DIAGNOSTIC(stats.compHeldBytes -= bo.bytes);
+            deferred.add({bo});
+        }
     }
     if (const uint32_t ch = channel_.load(std::memory_order_relaxed))
         k_.closeChannel(ch);
     for (Backing *b : trimmedBackings_)
         delete b;
+    for (ArenaStorage *s : arenaStoragePool_)
+        delete s;
 }
 
 uint32_t Device::contextWords() const
@@ -432,9 +456,11 @@ void Device::emitContext(Push &p)
             v = ~0u;
         emitDepthStencil(p, depthStencilRegs(DepthStencilDesc(), 0, 0, false, false), unknown);
         ds_ = unknown;
+        dsDefaultOff_ = true;
     }
     heldSegment_.lose();
     clampRangeHeld_ = false;
+    rasterHeld_ = {};
     // root table selected for LOAD_CONSTANT_BUFFER from here on (draws reselect it after binding set 0 as a cbuf); NVK's init
     // above zeroed it, so one sample's layout goes in now, as every pass but a multisampled one leaves it
     sampleWords(p, 1, root_.va);
@@ -476,6 +502,47 @@ void Device::waitPackWindow() const
     });
 }
 
+void Device::endOpenWork(std::atomic<bool> &done)
+{
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    done.store(true, std::memory_order_release);
+    packWindowCv_.notify_all();
+}
+
+void Device::waitOpenWork() const
+{
+    std::unique_lock<gm20b::Mutex> l(lock_);
+    packWindowCv_.wait(l, [&] {
+        return openWorkEnded();
+    });
+}
+
+// Utility so render server state placement and background pack CPU wiring do not starve backboardd's StartWindowServer
+// critical path (CoreAnimation aborts clients refused display queries for 5 s). Place states before wiring pack CPU
+// ranges so Core Animation's first frames warm immediately while the 15 MiB read runs throttled behind boot page-ins.
+void Device::startServerStates()
+{
+    serverStatesDone_.store(false, std::memory_order_release);
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), this, [](void *ctx) {
+        Device *d = static_cast<Device *>(ctx);
+#if SWITCH_METAL_DIAGNOSTICS
+        const uint64_t began = mach_absolute_time();
+#endif
+        const uint32_t placed = d->placeServerStates(d->serverStatesStop_);
+#if SWITCH_METAL_DIAGNOSTICS
+        mach_timebase_info_data_t tb = {};
+        mach_timebase_info(&tb);
+        os_log(gm20b::log(), "SwitchMetal: %u of the render server's states placed ahead in %llu ms", placed,
+               (unsigned long long)(tb.denom ? (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000 : 0));
+#else
+        (void)placed;
+#endif
+        if (d->deferPackCpuWire_ && d->packWindowBytes_ && !d->serverStatesStop_.load(std::memory_order_acquire))
+            d->wirePackCpuRanges();
+        d->endOpenWork(d->serverStatesDone_);
+    });
+}
+
 void Device::runAsyncPackWindow()
 {
     std::string packErr;
@@ -490,13 +557,11 @@ void Device::runAsyncPackWindow()
         warmServer = ok && role_ == Role::RenderServer && !closing_;
     }
     packWindowCv_.notify_all();
-    if (warmServer)
+    if (warmServer) {
         warmRenderServer();
-    {
-        std::lock_guard<gm20b::Mutex> l(lock_);
-        packInitDone_.store(true, std::memory_order_release);
+        startServerStates();
     }
-    packWindowCv_.notify_all();
+    endOpenWork(packInitDone_);
 }
 
 bool Device::finishPackWindow(std::string &err)
@@ -505,11 +570,11 @@ bool Device::finishPackWindow(std::string &err)
         return false;
     const PackHeader &h = *pack_.header();
     const uint64_t page = k_.info().page_size;
-    uint64_t mapped = 0;
-    for (const PackSection &section : h.section)
-        mapped = std::max(mapped, (section.offset + section.bytes + page - 1) / page * page);
-    const uint64_t heapStart = h.section[PackHeap].offset + packWindowBytes_;
-    packPages_.reset(heapStart, mapped, mapped, packWindowBytes_);
+    const Pack::Mapping *heapMap = pack_.sectionMapping(PackHeap);
+    const uint64_t heapBaseOff = heapMap ? h.section[PackHeap].offset - heapMap->fileOffset : 0;
+    const uint64_t heapMapped = heapMap ? (heapMap->bytes + page - 1) / page * page : 0;
+    const uint64_t heapStart = heapBaseOff + packWindowBytes_;
+    packPages_.reset(heapStart, heapMapped, heapMapped, packWindowBytes_);
     const uint64_t packEnd = std::max(packWindowBytes_, packPages_.windowEnd());
     heapCopiesAt_ = heapPlaced_ = (packEnd + kHeapStep - 1) & ~(kHeapStep - 1);
     heapBound_.store(heapCopiesAt_, std::memory_order_relaxed);
@@ -544,6 +609,7 @@ void Device::warmRenderServer()
         uint32_t chunk;
         newChunk(sizes_.chunk, false, l, chunk);
     }
+    compWarmRenderServer();
     warm();
 #if SWITCH_METAL_DIAGNOSTICS
     os_log(gm20b::log(), "SwitchMetal: shader heap %llu KB, each program placed at its state's first use",
@@ -578,8 +644,7 @@ bool Device::init(std::string &err, bool asyncPackWindow)
 #if SWITCH_METAL_DIAGNOSTICS
     static std::once_flag ticketsLogged;
     std::call_once(ticketsLogged, [this] {
-        os_log(gm20b::log(),
-               "SwitchMetal: interlock tickets mapped %{public}s at 0x%llx",
+        os_log(gm20b::log(), "SwitchMetal: interlock tickets mapped %{public}s at 0x%llx",
                tickets_.gpuVolatile ? "volatile (GPU L2 bypassed)" : "cached (GPU L2)",
                (unsigned long long)tickets_.va);
     });
@@ -588,7 +653,6 @@ bool Device::init(std::string &err, bool asyncPackWindow)
     memset(tsc_.cpu, 0, tsc_.bytes);
     memset(root_.cpu, 0, root_.bytes);
     memset(zero_.cpu, 0, zero_.bytes);
-    memset(tickets_.cpu, 0, tickets_.bytes);
     colorTableWords(reinterpret_cast<uint32_t *>(colorTable_.cpu));
     static constexpr uint16_t kSrgbEncode[kSrgbEncodeEntries] = {
 #include "pack/srgb_encode.h"
@@ -686,6 +750,7 @@ bool Device::init(std::string &err, bool asyncPackWindow)
         chunk = {bo.cpu, bo.va, bo.bytes};
         return true;
     });
+    deferPackCpuWire_ = asyncPackWindow && role_ == Role::RenderServer && k_.supportsPackCpuWire();
     if (asyncPackWindow) {
         packWindowReady_.store(false, std::memory_order_relaxed);
         packInitDone_.store(false, std::memory_order_relaxed);
@@ -715,6 +780,7 @@ bool Device::init(std::string &err, bool asyncPackWindow)
         uint32_t chunk;
         newChunk(sizes_.chunk, false, l, chunk);
     }
+    compWarmRenderServer();
     return true;
 }
 
@@ -796,9 +862,8 @@ bool Device::initPackWindow(std::string &err)
     if (k_.supportsPackImage() && packWindowEligible(h, kProgramWindow)) {
         TegraGM20BAbiPackCpuRange cpuRanges[kPackWindowMaxCpuRanges] = {};
         uint32_t cpuRangeCount = 0;
-        if (role_ == Role::RenderServer) {
-            const auto *base = reinterpret_cast<const uint8_t *>(pack_.header());
-            cpuRangeCount = packWindowCollectCpuRanges(base, h, uint64_t(vm_page_size), cpuRanges);
+        if (role_ == Role::RenderServer && !deferPackCpuWire_) {
+            cpuRangeCount = packWindowCollectCpuRanges(pack_, uint64_t(vm_page_size), cpuRanges);
             for (uint32_t i = 0; i < cpuRangeCount; ++i)
                 madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes),
                         MADV_SEQUENTIAL);
@@ -858,6 +923,45 @@ bool Device::initPackWindow(std::string &err)
     return true;
 }
 
+void Device::wirePackCpuRanges()
+{
+    TegraGM20BAbiPackCpuRange cpuRanges[kPackWindowMaxCpuRanges] = {};
+    const uint32_t cpuRangeCount = packWindowCollectCpuRanges(pack_, uint64_t(vm_page_size), cpuRanges);
+    if (!cpuRangeCount)
+        return;
+    const int prevIoPolicy = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD);
+    const bool throttled = prevIoPolicy >= 0 && prevIoPolicy != IOPOL_THROTTLE &&
+                           setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) == 0;
+    for (uint32_t i = 0; i < cpuRangeCount; ++i)
+        madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes), MADV_SEQUENTIAL);
+#if SWITCH_METAL_DIAGNOSTICS
+    const uint64_t began = mach_absolute_time();
+#endif
+    TegraGM20BAbiPackImageMapReply reply = {};
+    const int kr = k_.packImageWireCpu(cpuRanges, cpuRangeCount, reply);
+    for (uint32_t i = 0; i < cpuRangeCount; ++i)
+        madvise(reinterpret_cast<void *>(uintptr_t(cpuRanges[i].address)), size_t(cpuRanges[i].bytes), MADV_NORMAL);
+    if (throttled)
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, prevIoPolicy);
+    if (kr != KERN_SUCCESS) {
+        const char *proc = getprogname();
+        os_log_error(gm20b::log(), "SwitchMetal: %{public}s: pack CPU range wire failed (0x%x)",
+                     proc ? proc : "unknown", unsigned(kr));
+        return;
+    }
+#if SWITCH_METAL_DIAGNOSTICS
+    static mach_timebase_info_data_t tb = [] {
+        mach_timebase_info_data_t t = {};
+        mach_timebase_info(&t);
+        return t;
+    }();
+    const uint64_t wireNs = tb.denom ? (mach_absolute_time() - began) * tb.numer / tb.denom : 0;
+    if (reply.cpu_wired_bytes)
+        os_log(gm20b::log(), "SwitchMetal: pack window: %llu MiB of CPU ranges wired in %llu ms",
+               (unsigned long long)(reply.cpu_wired_bytes >> 20), (unsigned long long)(wireNs / 1000000ull));
+#endif
+}
+
 bool Device::packWindowProgram(uint32_t prog, uint32_t &program, uint64_t &data) const
 {
     if (!packWindowBytes_ || !pack_.header() || prog >= pack_.header()->programs)
@@ -884,10 +988,12 @@ bool Device::place(uint32_t prog, uint32_t &program, uint64_t &data)
     auto it = placedCold_.find(prog);
     if (it == placedCold_.end()) {
         uint64_t at = 0;
-        const uint8_t *file = reinterpret_cast<const uint8_t *>(pack_.header());
-        const uint64_t fileOffset = pack_.header()->section[PackHeap].offset + p.heapOffset;
-        const bool inPlace = packWindowBytes_ != 0 || p.bytes >= k_.info().page_size ||
-                             packPages_.bound(fileOffset, p.bytes + kHeapSlack);
+        const Pack::Mapping *heapMap = pack_.sectionMapping(PackHeap);
+        const uint8_t *file = heapMap ? heapMap->base : nullptr;
+        const uint64_t fileOffset =
+            heapMap ? (pack_.header()->section[PackHeap].offset - heapMap->fileOffset) + p.heapOffset : 0;
+        const bool inPlace = file && (packWindowBytes_ != 0 || p.bytes >= k_.info().page_size ||
+                                      packPages_.bound(fileOffset, p.bytes + kHeapSlack));
         if (!(inPlace && placeInPlace(packPages_, file, fileOffset, p.bytes, false, at)) &&
             !heapPlace(pack_.section<uint8_t>(PackHeap) + p.heapOffset, p.bytes, at))
             return false;
@@ -1145,16 +1251,35 @@ bool Device::placeInPlace(ProgramPages &pages, const uint8_t *file, uint64_t fil
     return true;
 }
 
-// lock_ held: a slot the shader compiler's store holds (switch_compiler::Store::putProgramSlots: on pages of its own, zeros
-// through the prefetch past its end) run in place from this process's mapping of the store. False: the store holds none of
-// its bytes, or the window has no room for another mapping (the slot is then copied).
+// lock_ held (released across slotLookup_ and placeInPlace): a slot the shader compiler's store holds
+// (switch_compiler::Store::putProgramSlots: on pages of its own, zeros through the prefetch past its end) run in place
+// from this process's mapping of the store. False: the store holds none of its bytes, or the window has no room for
+// another mapping (the slot is then copied).
 bool Device::placeFromStore(const uint8_t *slot, uint32_t size, uint64_t &offset)
 {
+    if (closing_ || !slotLookup_)
+        return false;
+    SlotLookup lookup = slotLookup_;
+    const uint64_t gen = slotLookupGen_;
+    ++slotLookupOps_;
+    ++offLockChunkOps_;
+    auto finish = [&] {
+        const bool lookupDone = --slotLookupOps_ == 0;
+        const bool chunkDone = --offLockChunkOps_ == 0;
+        if (lookupDone || chunkDone)
+            chunkReady_.notify_all();
+    };
     const uint8_t *mapping = nullptr;
     uint64_t bytes = 0;
-    const uint8_t *at = slotLookup_(slot, size, mapping, bytes);
-    if (!at)
+    const uint8_t *at = nullptr;
+    {
+        ScopedUnlock ul(lock_);
+        at = lookup(slot, size, mapping, bytes);
+    }
+    if (!at || closing_ || slotLookupGen_ != gen) {
+        finish();
         return false;
+    }
     StoreRegion *region = nullptr;
     for (StoreRegion &r : storeRegions_)
         if (r.mapping == mapping)
@@ -1162,18 +1287,26 @@ bool Device::placeFromStore(const uint8_t *slot, uint32_t size, uint64_t &offset
     if (!region) {
         const uint64_t after = storeRegions_.empty() ? heapStoresAt_ : storeRegions_.back().pages.windowEnd();
         const uint64_t window = (after + kHeapStep - 1) & ~(kHeapStep - 1), page = k_.info().page_size;
-        if (window + (bytes + page - 1) / page * page > heap_.bytes)
+        if (window + (bytes + page - 1) / page * page > heap_.bytes) {
+            finish();
             return false;
+        }
         region = &storeRegions_.emplace_back(StoreRegion{mapping, {}});
         region->pages.reset(0, bytes, (bytes + page - 1) / page * page, window);
     }
-    return placeInPlace(region->pages, mapping, uint64_t(at - mapping), size, true, offset);
+    const bool placed = placeInPlace(region->pages, mapping, uint64_t(at - mapping), size, true, offset);
+    finish();
+    return placed;
 }
 
 void Device::runSlotsFrom(SlotLookup lookup)
 {
-    std::lock_guard<gm20b::Mutex> l(lock_);
+    std::unique_lock<gm20b::Mutex> l(lock_);
     slotLookup_ = std::move(lookup);
+    ++slotLookupGen_;
+    chunkReady_.wait(l, [&] {
+        return slotLookupOps_ == 0;
+    });
 }
 
 // lock_ held: the CPU's view of window offset `at`: the pack's or a store's mapping, or the heap part holding it (null:
@@ -1182,8 +1315,10 @@ const uint8_t *Device::heapCpu(uint64_t at) const
 {
     if (at < packWindowBytes_)
         return packWindowCpu_ ? packWindowCpu_ + at : pack_.section<uint8_t>(PackHeap) + at;
-    if (packPages_.holdsWindow(at))
-        return reinterpret_cast<const uint8_t *>(pack_.header()) + packPages_.fileOffset(at);
+    if (packPages_.holdsWindow(at)) {
+        const Pack::Mapping *heapMap = pack_.sectionMapping(PackHeap);
+        return heapMap ? heapMap->base + packPages_.fileOffset(at) : nullptr;
+    }
     for (const StoreRegion &r : storeRegions_)
         if (r.pages.holdsWindow(at))
             return r.mapping + r.pages.fileOffset(at);

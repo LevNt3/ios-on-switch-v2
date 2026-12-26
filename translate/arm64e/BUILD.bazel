@@ -11,11 +11,13 @@
 #   :oracle   the classifier and translated words against LLVM (a developer check)
 #   :xnu      the kernel side for xnu-12377.121.6 (sources and diff; not built, see xnu/README.md)
 #   :prelink    the kext prelinker for fileset kernelcaches (xnu/prelink26; //kernel:kernel_12377 runs it)
+load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
+load("@xcode//:defs.bzl", "MACOSX_SDK", "XCODE_TOOLCHAIN")
 load("//bazel/lint:defs.bzl", "lint_files")
 
 package(default_visibility = ["//visibility:public"])
@@ -24,6 +26,7 @@ package(default_visibility = ["//visibility:public"])
 lint_files(exclude = ["xnu/**"])
 
 COPTS = [
+    "-O2",
     "-std=c11",
     "-Wall",
     "-Wextra",
@@ -31,6 +34,10 @@ COPTS = [
 ]
 
 exports_files(glob(["a64x/*"]) + [
+    # Direct unit test inclusion of a64plan2 and a64kext helpers.
+    "tools/a64kext.c",
+    "tools/a64plan2.c",
+    "tools/tool_util.h",
     # kernel/tests' guard that the port record sets none of SpringBoard's never-dim keys
     "xnu/port-12377/switch-on-12377.diff",
 ])
@@ -48,6 +55,25 @@ filegroup(
     ],
 )
 
+filegroup(
+    name = "a64x_c_srcs",
+    srcs = [
+        "a64x/a64x_classify.c",
+        "a64x/a64x_image.c",
+        "a64x/a64x_refs.c",
+        "a64x/a64x_rewrite.c",
+    ],
+)
+
+filegroup(
+    name = "a64x_hdrs",
+    srcs = [
+        "a64x/a64x.h",
+        "a64x/a64x_fp16.h",
+        "a64x/a64x_vlive.h",
+    ],
+)
+
 MACHO_SRCS = [
     "macho/codesign.c",
     "macho/dsc.c",
@@ -59,6 +85,7 @@ MACHO_SRCS = [
     "macho/pt_entries.c",
     "macho/pt_verify.c",
     "macho/sha256.c",
+    "macho/splice.c",
     "macho/stub_split.c",
 ]
 
@@ -67,15 +94,37 @@ MACHO_HDRS = [
     "macho/dsc.h",
     "macho/fips.h",
     "macho/macho.h",
+    "macho/macho_util.h",
     "macho/pretranslate.h",
     "macho/pt_edits.h",
     "macho/sha256.h",
+    "macho/splice.h",
     "macho/stub_split.h",
 ]
 
 filegroup(
     name = "macho_srcs",
     srcs = MACHO_SRCS + MACHO_HDRS,
+)
+
+filegroup(
+    name = "macho_aot_c_srcs",
+    srcs = [
+        "macho/codesign.c",
+        "macho/fips.c",
+        "macho/macho.c",
+        "macho/pretranslate.c",
+        "macho/pt_edits.c",
+        "macho/pt_entries.c",
+        "macho/pt_verify.c",
+        "macho/sha256.c",
+        "macho/stub_split.c",
+    ],
+)
+
+filegroup(
+    name = "macho_hdrs",
+    srcs = MACHO_HDRS,
 )
 
 cc_library(
@@ -95,11 +144,169 @@ cc_library(
 )
 
 cc_library(
-    name = "macho",
-    srcs = MACHO_SRCS,
-    hdrs = MACHO_HDRS,
+    name = "macho_core",
+    srcs = [
+        "macho/macho.c",
+        "macho/stub_split.c",
+    ],
+    hdrs = [
+        "macho/macho.h",
+        "macho/macho_util.h",
+        "macho/stub_split.h",
+    ],
     copts = COPTS,
     deps = [":a64x"],
+)
+
+cc_library(
+    name = "splice",
+    srcs = ["macho/splice.c"],
+    hdrs = ["macho/splice.h"],
+    copts = COPTS,
+    deps = [
+        ":a64x",
+        ":macho_core",
+    ],
+)
+
+cc_library(
+    name = "macho_aot",
+    srcs = [
+        "macho/codesign.c",
+        "macho/fips.c",
+        "macho/pretranslate.c",
+        "macho/pt_edits.c",
+        "macho/pt_entries.c",
+        "macho/pt_verify.c",
+        "macho/sha256.c",
+    ],
+    hdrs = [
+        "macho/codesign.h",
+        "macho/fips.h",
+        "macho/pretranslate.h",
+        "macho/pt_edits.h",
+        "macho/sha256.h",
+    ],
+    copts = COPTS,
+    deps = [
+        ":a64x",
+        ":macho_core",
+        "//translate/arm64e/opt:a64opt_core",
+    ],
+)
+
+cc_library(
+    name = "macho",
+    srcs = [
+        "macho/dsc.c",
+        "macho/dsc_verify.c",
+    ],
+    hdrs = ["macho/dsc.h"],
+    copts = COPTS,
+    deps = [
+        ":a64x",
+        ":macho_aot",
+        ":macho_core",
+        ":splice",
+        "//translate/arm64e/opt:a64opt",
+    ],
+)
+
+write_file(
+    name = "arm64e_macho_main",
+    out = "arm64e_macho_main.c",
+    content = [
+        '#include "translate/arm64e/tools/commands.h"',
+        "#include <stdio.h>",
+        "#include <string.h>",
+        "",
+        "static const struct {",
+        "    const char *name;",
+        "    int (*run)(int, char **);",
+        "} commands[] = {",
+        '    {"pretranslate", a64x_cmd_pretranslate},',
+        '    {"translate", a64x_cmd_translate},',
+        '    {"fixups", a64x_cmd_fixups},',
+        '    {"fips", a64x_cmd_fips},',
+        '    {"fips-mac", a64x_cmd_fips_mac},',
+        "};",
+        "",
+        "int main(int argc, char **argv)",
+        "{",
+        "    if (argc >= 2) {",
+        "        for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {",
+        "            if (!strcmp(argv[1], commands[i].name))",
+        "                return commands[i].run(argc - 1, argv + 1);",
+        "        }",
+        "    }",
+        '    fprintf(stderr, "usage: arm64e_macho (pretranslate|translate|fixups|fips|fips-mac) ARGS...\\n");',
+        "    return 2;",
+        "}",
+        "",
+    ],
+)
+
+cc_binary(
+    name = "arm64e_macho",
+    srcs = [
+        "tools/commands.h",
+        "tools/fips.c",
+        "tools/pretranslate.c",
+        "tools/translate.c",
+        ":arm64e_macho_main",
+    ],
+    copts = COPTS,
+    deps = [
+        ":macho_aot",
+        ":macho_core",
+    ],
+)
+
+write_file(
+    name = "arm64e_dsc_main",
+    out = "arm64e_dsc_main.c",
+    content = [
+        '#include "translate/arm64e/tools/commands.h"',
+        "#include <stdio.h>",
+        "#include <string.h>",
+        "",
+        "static const struct {",
+        "    const char *name;",
+        "    int (*run)(int, char **);",
+        "} commands[] = {",
+        '    {"plan", a64x_cmd_plan2},',
+        '    {"dsc-apply", a64x_cmd_dsc_apply},',
+        "};",
+        "",
+        "int main(int argc, char **argv)",
+        "{",
+        "    if (argc >= 2) {",
+        "        for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {",
+        "            if (!strcmp(argv[1], commands[i].name))",
+        "                return commands[i].run(argc - 1, argv + 1);",
+        "        }",
+        "    }",
+        '    fprintf(stderr, "usage: arm64e_dsc (plan|dsc-apply) ARGS...\\n");',
+        "    return 2;",
+        "}",
+        "",
+    ],
+)
+
+cc_binary(
+    name = "arm64e_dsc",
+    srcs = [
+        "tools/a64plan2.c",
+        "tools/commands.h",
+        "tools/dsc.c",
+        "tools/tool_util.h",
+        ":arm64e_dsc_main",
+    ],
+    copts = COPTS,
+    deps = [
+        ":macho",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )
 
 cc_binary(
@@ -109,7 +316,10 @@ cc_binary(
         "tools/*.h",
     ]),
     copts = COPTS,
-    deps = [":macho"],
+    deps = [
+        ":macho",
+        "//translate/arm64e/opt:a64opt",
+    ],
 )
 
 # The classifier and translated words against LLVM's disassembler (needs llvm-mc: LLVM_MC=...).
@@ -124,8 +334,7 @@ filegroup(
     srcs = glob(["xnu/**"]),
 )
 
-# The kext prelinker for fileset kernelcaches (iPadOS 26/27): prelink.py runs its steps over a work directory
-# (paths.py). bindings*.py and check_got_order_17.py are the 26.5.2 bindings run as it was, with that run's paths.
+# The kext prelinker for fileset kernelcaches (iPadOS 26/27): prelink.py runs its steps over a work directory (paths.py).
 py_library(
     name = "prelink26",
     srcs = glob(
@@ -152,6 +361,20 @@ py_test(
     size = "small",
     srcs = ["xnu/prelink26/shapes_test.py"],
     imports = ["xnu/prelink26"],
+    deps = [":prelink26"],
+)
+
+py_test(
+    name = "ptrauth_disc_test",
+    size = "small",
+    srcs = ["xnu/prelink26/ptrauth_disc_test.py"],
+    args = [
+        XCODE_TOOLCHAIN + "/clang",
+        MACOSX_SDK,
+    ],
+    data = ["@xcode//:identity"],
+    imports = ["xnu/prelink26"],
+    tags = ["requires-darwin"],
     deps = [":prelink26"],
 )
 

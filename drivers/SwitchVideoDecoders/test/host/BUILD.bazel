@@ -1,36 +1,4 @@
-# Hardware video decode (drivers/SwitchVideoDecoders over drivers/TegraNVDEC) on the host, each C test host here run by
-# a GoogleTest wrapper that checks what it prints:
-#   blocklinear_host_test  BlockLinear.c's de-swizzle against the per-byte GOB formula
-#   h264_host_test         H264NVDEC over ../VDECClip.h's clip: every submit accepted by the kernel's own checker
-#                          (TegraNVDECCheck.h), pictures out in x264's display order, the checker refusing each kind of
-#                          bad submit; and over ../H264MbaffClip.h's MBAFF clip: MBAFF frames accepted, display order
-#   h264_fields_host_test  H264NVDEC over field-coded streams of its own (PAFF: field pairs, frames among fields,
-#                          long-term fields, unpaired fields, frame_num gaps): each P picture's RefPicList0 built from
-#                          the dpb[] table as NVDEC builds it equals FFmpeg's, a second field goes into its first's
-#                          surface, every sample is answered once, and the checker refuses each bad field setup
-#   vp9_host_test          VP9NVDEC over libvpx's own trace (../VP9Trace.h, ../VP9Clip.h from ../vp9gen): headers, the
-#                          entropy contexts NVDEC is given, the counter mapping and backward adaptation equal libvpx's
-#                          frame by frame; every submit accepted by the kernel's checker, which refuses each bad one
-#   hevc_host_test         HEVCSyntax/HEVCNVDEC over FFmpeg's own trace (../HEVCTrace.h, ../HEVCClip.h from
-#                          ../hevcgen): every slice header field NVDEC is given equals FFmpeg's, pictures in FFmpeg's
-#                          order, every submit accepted by the kernel's checker, which refuses each bad one
-#   mpeg4_host_test        MPEG4Syntax/MPEG4NVDEC over FFmpeg's own trace (../MPEG4Trace.h, ../MPEG4Clip.h from
-#                          ../mpeg4gen): every VOP field NVDEC is given equals FFmpeg's, B-VOP timing from FFmpeg's VOP
-#                          times, not-coded and packed VOPs, every submit accepted by the kernel's checker, which refuses
-#                          each bad one
-#   mpeg2_host_test        MPEG2Syntax/MPEG2NVDEC over FFmpeg's trace_headers (../MPEG2Trace.h, ../MPEG2Clip.h from
-#                          ../mpeg2gen): every picture field NVDEC is given equals FFmpeg's for MPEG-2 (progressive and
-#                          interlaced) and MPEG-1, slices and offsets, field pairs built here, every submit accepted by
-#                          the kernel's checker, which refuses each bad one
-#   avd_register_host_test AVDRegister's hardware entries per process: where it may open TegraNVDEC, or where its
-#                          sessions run in videocodecd
-#   avd_host_test          AVD.videodecoder itself on this Mac's VideoToolbox over a fake TegraNVDEC client: the
-#                          plug-in's class layout, session calls and property answers for 'avc1', 'vp09' and 'hvc1', its
-#                          fall-back onto Apple's software decoders, VIC's present, the private check's gate and the
-#                          HEVC-with-alpha layer sessions' tri-planar answers
-#   vdectest_test          the clip check (../vdectest.c, also shipped as the vdectest tool) against Apple's own
-#                          decoders, which proves the clips and their x264 / FFmpeg CRCs
-# The clip and trace headers and vdectest.c stay in ../ (AVD.videodecoder and vdectest are built from them).
+# Hardware video decode (drivers/SwitchVideoDecoders over drivers/TegraNVDEC) on the host.
 #
 #   bazel test //drivers/SwitchVideoDecoders/test/host:all
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -49,6 +17,20 @@ FRAMEWORKS = [
     "VideoToolbox",
     "-framework",
     "IOSurface",
+]
+
+NVDEC_NVIDIA_HDRS = [
+    "//drivers/TegraNVDEC:nvidia/clc5b0.h",
+    "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
+]
+
+AVD_SESSION_HDRS = [
+    "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.h",
+    "//drivers/SwitchVideoDecoders:AVD/AVDEmitter.h",
+    "//drivers/SwitchVideoDecoders:AVD/AVDFrameTiming.h",
+    "//drivers/SwitchVideoDecoders:AVD/NVDECClient.h",
+    "//drivers/SwitchVideoDecoders:AVD/SwitchVideoColor.h",
+    "//drivers/SwitchVideoDecoders:AVD/VTDecoderSPI.h",
 ]
 
 # AVD's decoders, each compiled once.
@@ -76,9 +58,7 @@ host_library(
         "//drivers/SwitchVideoDecoders:AVD/H264NVDEC.c",
         "//drivers/SwitchVideoDecoders:AVD/H264Syntax.c",
         "//drivers/SwitchVideoDecoders:AVD/NVDECRing.c",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
-    ],
+    ] + NVDEC_NVIDIA_HDRS,
     hdrs = [
         "//drivers/SwitchVideoDecoders:AVD/H264DPB.h",
         "//drivers/SwitchVideoDecoders:AVD/H264NVDEC.h",
@@ -96,9 +76,7 @@ host_library(
         "//drivers/SwitchVideoDecoders:AVD/VP9Probs.c",
         "//drivers/SwitchVideoDecoders:AVD/VP9Syntax.c",
         "//drivers/SwitchVideoDecoders:AVD/VP9Tables.h",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
-    ],
+    ] + NVDEC_NVIDIA_HDRS,
     hdrs = [
         "//drivers/SwitchVideoDecoders:AVD/VP9NVDEC.h",
         "//drivers/SwitchVideoDecoders:AVD/VP9Probs.h",
@@ -116,10 +94,9 @@ host_library(
         "//drivers/SwitchVideoDecoders:AVD/HEVCSetup.c",
         "//drivers/SwitchVideoDecoders:AVD/HEVCState.h",
         "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.c",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
-    ],
+    ] + NVDEC_NVIDIA_HDRS,
     hdrs = [
+        "//drivers/SwitchVideoDecoders:AVD/AVDBits.h",
         "//drivers/SwitchVideoDecoders:AVD/HEVCDisplayProbe.h",
         "//drivers/SwitchVideoDecoders:AVD/HEVCNVDEC.h",
         "//drivers/SwitchVideoDecoders:AVD/HEVCSyntax.h",
@@ -136,9 +113,7 @@ host_library(
     srcs = [
         "//drivers/SwitchVideoDecoders:AVD/MPEG2NVDEC.c",
         "//drivers/SwitchVideoDecoders:AVD/MPEG2Syntax.c",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
-    ],
+    ] + NVDEC_NVIDIA_HDRS,
     hdrs = [
         "//drivers/SwitchVideoDecoders:AVD/MPEG2NVDEC.h",
         "//drivers/SwitchVideoDecoders:AVD/MPEG2Syntax.h",
@@ -153,9 +128,7 @@ host_library(
         "//drivers/SwitchVideoDecoders:AVD/MPEG4NVDEC.c",
         "//drivers/SwitchVideoDecoders:AVD/MPEG4Syntax.c",
         "//drivers/SwitchVideoDecoders:AVD/MPEGFrames.c",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
-    ],
+    ] + NVDEC_NVIDIA_HDRS,
     hdrs = [
         "//drivers/SwitchVideoDecoders:AVD/AVDBits.h",
         "//drivers/SwitchVideoDecoders:AVD/MPEG4NVDEC.h",
@@ -166,7 +139,6 @@ host_library(
     deps = [":h264"],
 )
 
-# The clip check over the three clips, on VideoToolbox.
 host_library(
     name = "clip_check",
     srcs = [
@@ -182,93 +154,94 @@ host_library(
 )
 
 # Each C test host's main() is renamed so its GoogleTest wrapper calls it.
-host_library(
-    name = "blocklinear_host",
-    srcs = ["blocklinear_host.c"],
+[host_library(
+    name = name,
+    srcs = srcs,
     copts = ["-O1"],
-    defines = ["main=blocklinear_host_main"],
-    deps = [":block_linear"],
-)
-
-host_library(
-    name = "h264_host",
-    srcs = [
-        "h264_host.c",
-        "fake_engine.h",
-        "//drivers/SwitchVideoDecoders:test/H264MbaffClip.h",
-        "//drivers/SwitchVideoDecoders:test/VDECClip.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=h264_host_main"],
-    deps = [":h264"],
-)
-
-host_library(
-    name = "h264_fields_host",
-    srcs = [
-        "fake_engine.h",
-        "h264_fields_host.c",
-        "h264_fields_scenarios.h",
-        "h264_fields_stream.c",
-        "h264_fields_stream.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=h264_fields_host_main"],
-    deps = [":h264"],
-)
-
-host_library(
-    name = "vp9_host",
-    srcs = [
-        "vp9_host.c",
-        "fake_engine.h",
-        "//drivers/SwitchVideoDecoders:test/VP9Clip.h",
-        "//drivers/SwitchVideoDecoders:test/VP9Trace.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=vp9_host_main"],
-    linkopts = ["-lz"],
-    deps = [":vp9"],
-)
-
-host_library(
-    name = "hevc_host",
-    srcs = [
-        "hevc_host.c",
-        "fake_engine.h",
-        "//drivers/SwitchVideoDecoders:test/HEVCClip.h",
-        "//drivers/SwitchVideoDecoders:test/HEVCTrace.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=hevc_host_main"],
-    deps = [":hevc"],
-)
-
-host_library(
-    name = "mpeg2_host",
-    srcs = [
-        "mpeg2_host.c",
-        "fake_engine.h",
-        "//drivers/SwitchVideoDecoders:test/MPEG2Clip.h",
-        "//drivers/SwitchVideoDecoders:test/MPEG2Trace.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=mpeg2_host_main"],
-    deps = [":mpeg2"],
-)
-
-host_library(
-    name = "mpeg4_host",
-    srcs = [
-        "mpeg4_host.c",
-        "fake_engine.h",
-        "//drivers/SwitchVideoDecoders:test/MPEG4Clip.h",
-        "//drivers/SwitchVideoDecoders:test/MPEG4Trace.h",
-    ],
-    copts = ["-O1"],
-    defines = ["main=mpeg4_host_main"],
-    deps = [":mpeg4"],
-)
+    defines = ["main=" + name + "_main"],
+    linkopts = linkopts,
+    deps = [dep],
+) for name, srcs, dep, linkopts in [
+    (
+        "blocklinear_host",
+        ["blocklinear_host.c"],
+        ":block_linear",
+        [],
+    ),
+    (
+        "h264_host",
+        [
+            "h264_host.c",
+            "fake_engine.h",
+            "//drivers/SwitchVideoDecoders:test/H264MbaffClip.h",
+            "//drivers/SwitchVideoDecoders:test/VDECClip.h",
+        ],
+        ":h264",
+        [],
+    ),
+    (
+        "h264_fields_host",
+        [
+            "fake_engine.h",
+            "h264_fields_host.c",
+            "h264_fields_scenarios.h",
+            "h264_fields_stream.c",
+            "h264_fields_stream.h",
+        ],
+        ":h264",
+        [],
+    ),
+    (
+        "vp9_host",
+        [
+            "vp9_host.c",
+            "fake_engine.h",
+            "//drivers/SwitchVideoDecoders:test/VP9Clip.h",
+            "//drivers/SwitchVideoDecoders:test/VP9Trace.h",
+        ],
+        ":vp9",
+        ["-lz"],
+    ),
+    (
+        "hevc_host",
+        [
+            "hevc_host.c",
+            "fake_engine.h",
+            "//drivers/SwitchVideoDecoders:test/HEVCClip.h",
+            "//drivers/SwitchVideoDecoders:test/HEVCTrace.h",
+        ],
+        ":hevc",
+        [],
+    ),
+    (
+        "mpeg2_host",
+        [
+            "mpeg2_host.c",
+            "fake_engine.h",
+            "//drivers/SwitchVideoDecoders:test/MPEG2Clip.h",
+            "//drivers/SwitchVideoDecoders:test/MPEG2Trace.h",
+        ],
+        ":mpeg2",
+        [],
+    ),
+    (
+        "mpeg4_host",
+        [
+            "mpeg4_host.c",
+            "fake_engine.h",
+            "//drivers/SwitchVideoDecoders:test/MPEG4Clip.h",
+            "//drivers/SwitchVideoDecoders:test/MPEG4Trace.h",
+        ],
+        ":mpeg4",
+        [],
+    ),
+    (
+        "vdectest",
+        ["//drivers/SwitchVideoDecoders:test/vdectest.c"],
+        ":clip_check",
+        [],
+    ),
+]]
 
 # avd_host.c includes the plug-in's AVDDecoder.c itself (for its factory).
 host_library(
@@ -280,19 +253,13 @@ host_library(
         "//drivers/SwitchVideoDecoders:test/MPEG2Clip.h",
         "//drivers/SwitchVideoDecoders:test/MPEG4Clip.h",
         "//drivers/SwitchVideoDecoders:AVD/AVDAlpha.c",
-        "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.h",
         "//drivers/SwitchVideoDecoders:AVD/AVDEmitter.c",
-        "//drivers/SwitchVideoDecoders:AVD/AVDEmitter.h",
-        "//drivers/SwitchVideoDecoders:AVD/AVDFrameTiming.h",
-        "//drivers/SwitchVideoDecoders:AVD/SwitchVideoColor.h",
         "//drivers/SwitchVideoDecoders:AVD/AVDMPEG.c",
         "//drivers/SwitchVideoDecoders:AVD/AVDRoutes.c",
         "//drivers/SwitchVideoDecoders:AVD/AVDTiles.c",
-        "//drivers/SwitchVideoDecoders:AVD/NVDECClient.h",
-        "//drivers/SwitchVideoDecoders:AVD/VTDecoderSPI.h",
         "//kits/SwitchRefusal:SwitchRefusal.c",
         "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
+    ] + AVD_SESSION_HDRS,
     copts = ["-O1"],
     defines = ["main=avd_host_main"],
     linkopts = FRAMEWORKS,
@@ -312,16 +279,15 @@ host_library(
     srcs = [
         "//drivers/SwitchVideoDecoders:AVD/NVDECClient.h",
         "//drivers/SwitchVideoDecoders:AVD/NVDECListener.c",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
+        "//kits/SwitchMediaClient:SwitchMediaListener.c",
+        "//kits/SwitchMediaClient:SwitchMediaListener.h",
         "//kits/SwitchRefusal:SwitchRefusal.c",
         "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
+    ] + NVDEC_NVIDIA_HDRS,
     hdrs = ["//drivers/SwitchVideoDecoders:AVD/NVDECListener.h"],
     deps = [":nvdec_check"],
 )
 
-# NVDECListener.c on a real Mach port, the completion messages as the kernel sends them.
 host_test(
     name = "nvdec_listener_test",
     srcs = ["nvdec_listener_test.cpp"],
@@ -332,16 +298,10 @@ host_library(
     name = "avd_register_host",
     srcs = [
         "avd_register_host.c",
-        "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.h",
-        "//drivers/SwitchVideoDecoders:AVD/AVDEmitter.h",
-        "//drivers/SwitchVideoDecoders:AVD/AVDFrameTiming.h",
-        "//drivers/SwitchVideoDecoders:AVD/SwitchVideoColor.h",
         "//drivers/SwitchVideoDecoders:AVD/AVDRegister.c",
-        "//drivers/SwitchVideoDecoders:AVD/NVDECClient.h",
-        "//drivers/SwitchVideoDecoders:AVD/VTDecoderSPI.h",
         "//kits/SwitchRefusal:SwitchRefusal.c",
         "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
+    ] + AVD_SESSION_HDRS,
     copts = ["-O1"],
     defines = ["main=avd_register_host_main"],
     linkopts = FRAMEWORKS + [
@@ -354,14 +314,6 @@ host_library(
         ":mpeg2",
         ":vp9",
     ],
-)
-
-host_library(
-    name = "vdectest",
-    srcs = ["//drivers/SwitchVideoDecoders:test/vdectest.c"],
-    copts = ["-O1"],
-    defines = ["main=vdectest_main"],
-    deps = [":clip_check"],
 )
 
 [host_test(
@@ -411,8 +363,6 @@ host_test(
     data = ["//drivers/SwitchVideoDecoders:AVD/AVDDecoder.c"],
 )
 
-# AVDRegister waits for TegraNVDEC or the kernel's TegraNVDECAbsent resource before deciding, and the kernel publishes
-# that resource whenever its bring-up ends without the service.
 host_test(
     name = "avd_service_wait_source_test",
     srcs = ["avd_service_wait_source_test.cpp"],
@@ -423,7 +373,6 @@ host_test(
     ],
 )
 
-# An HEVC session's display buffer: mode 3 for Rec.2020 SDR, tagged Rec.709 (hevc_host_test tests the choice itself).
 host_test(
     name = "avd_display_mode_source_test",
     srcs = ["avd_display_mode_source_test.cpp"],
@@ -454,49 +403,40 @@ EMITTER_HARNESS_SRCS = [
     "//drivers/SwitchVideoDecoders:AVD/VP9Probs.h",
     "//drivers/SwitchVideoDecoders:AVD/VP9Syntax.h",
     "//drivers/SwitchVideoDecoders:AVD/VTDecoderSPI.h",
-    "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-    "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
     "//kits/SwitchRefusal:SwitchRefusal.h",
+] + NVDEC_NVIDIA_HDRS
+
+EMITTER_DATA = [
+    "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.c",
+    "//drivers/SwitchVideoDecoders:AVD/NVDECClient.c",
+    "//drivers/SwitchVideoDecoders:AVD/NVDECListener.c",
+    "//kits/SwitchMediaClient:SwitchMediaClient.c",
+    "//kits/SwitchMediaClient:SwitchMediaListener.c",
 ]
 
-host_library(
-    name = "avd_emitter_harness",
-    srcs = EMITTER_HARNESS_SRCS,
-    hdrs = ["avd_emitter_harness.h"],
-    textual_hdrs = ["//drivers/SwitchVideoDecoders:AVD/AVDEmitter.c"],
-    deps = [":nvdec_check"],
-)
-
-host_test(
-    name = "avd_emitter_test",
-    srcs = ["avd_emitter_test.cpp"],
-    data = [
-        "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.c",
-        "//drivers/SwitchVideoDecoders:AVD/NVDECClient.c",
-    ],
-    linkopts = FRAMEWORKS,
-    deps = [":avd_emitter_harness"],
-)
-
-host_library(
-    name = "avd_emitter_tsan_harness",
-    srcs = EMITTER_HARNESS_SRCS,
-    hdrs = ["avd_emitter_harness.h"],
-    copts = ["-fsanitize=thread"],
-    sanitize = False,
-    textual_hdrs = ["//drivers/SwitchVideoDecoders:AVD/AVDEmitter.c"],
-    deps = [":nvdec_check"],
-)
-
-host_test(
-    name = "avd_emitter_tsan_test",
-    srcs = ["avd_emitter_test.cpp"],
-    copts = ["-fsanitize=thread"],
-    data = [
-        "//drivers/SwitchVideoDecoders:AVD/AVDDecoder.c",
-        "//drivers/SwitchVideoDecoders:AVD/NVDECClient.c",
-    ],
-    linkopts = FRAMEWORKS + ["-fsanitize=thread"],
-    sanitize = False,
-    deps = [":avd_emitter_tsan_harness"],
-)
+[
+    (
+        host_library(
+            name = "avd_emitter{}harness".format(tag),
+            srcs = EMITTER_HARNESS_SRCS,
+            hdrs = ["avd_emitter_harness.h"],
+            copts = ["-fsanitize=thread"] if is_tsan else [],
+            sanitize = not is_tsan,
+            textual_hdrs = ["//drivers/SwitchVideoDecoders:AVD/AVDEmitter.c"],
+            deps = [":nvdec_check"],
+        ),
+        host_test(
+            name = "avd_emitter{}test".format(tag),
+            srcs = ["avd_emitter_test.cpp"],
+            copts = ["-fsanitize=thread"] if is_tsan else [],
+            data = EMITTER_DATA,
+            linkopts = FRAMEWORKS + (["-fsanitize=thread"] if is_tsan else []),
+            sanitize = not is_tsan,
+            deps = [":avd_emitter{}harness".format(tag)],
+        ),
+    )
+    for tag, is_tsan in [
+        ("_", False),
+        ("_tsan_", True),
+    ]
+]

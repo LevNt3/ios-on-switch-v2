@@ -14,18 +14,11 @@
 namespace media_flip_test {
 namespace {
 
-constexpr uint32_t kStartB = Display::kWinbufBBase + native_planes::kStartAddr;
-
-class GpuPlaneStreamFlip : public testing::Test {
+class GpuPlaneStreamFlip : public MediaFlipFixture {
 protected:
-    Display d;
-    uint64_t seq = 0;
-
     void SetUp() override
     {
-        gLog.clear();
-        gFenceResult = gWaitResult = 0;
-        gFences = 0;
+        resetMediaGlobals();
         gBridge = {};
         for (bool &told : Display::planeStreamTold)
             told = false;
@@ -36,26 +29,6 @@ protected:
     void TearDown() override
     {
         gWaitResult = 0;
-    }
-
-    void frame()
-    {
-        d.model.boundary();
-        d.frameEnd();
-    }
-
-    uint32_t address(int slot) const
-    {
-        return d.windowAddress(video(slot).window[0], 0);
-    }
-
-    void shownByGate(const Display::PlaneSet &p)
-    {
-        ASSERT_TRUE(d.offer(p, ++seq));
-        d.complete(0);
-        d.donePass();
-        frame();
-        ASSERT_EQ(d.shown.back(), seq);
     }
 
     void settle()

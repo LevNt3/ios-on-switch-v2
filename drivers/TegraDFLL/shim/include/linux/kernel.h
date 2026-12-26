@@ -233,13 +233,13 @@ typedef struct { void *slot; } spinlock_t;
 #define spin_lock_init(l) do { (l)->slot = NULL; (void)switch_linux_mutex_of(&(l)->slot); } while (0)
 #define spin_lock_irqsave(l, flags) \
 	do { \
-		void *mtx_ = __atomic_load_n(&(l)->slot, __ATOMIC_RELAXED); \
+		void *mtx_ = __atomic_load_n(&(l)->slot, __ATOMIC_ACQUIRE); \
 		(flags) = 0; \
 		switch_linux_mutex_lock(mtx_ ? mtx_ : switch_linux_mutex_of(&(l)->slot)); \
 	} while (0)
 #define spin_unlock_irqrestore(l, flags) \
 	do { \
-		void *mtx_ = __atomic_load_n(&(l)->slot, __ATOMIC_RELAXED); \
+		void *mtx_ = __atomic_load_n(&(l)->slot, __ATOMIC_ACQUIRE); \
 		(void)(flags); \
 		switch_linux_mutex_unlock(mtx_ ? mtx_ : switch_linux_mutex_of(&(l)->slot)); \
 	} while (0)

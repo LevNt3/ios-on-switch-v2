@@ -8,6 +8,7 @@
 // Its chunks are mapped GPU-volatile, as the push ring is: the GPU may have fetched a chunk's earlier segments (and with
 // them the L2 lines of later ones) before the CPU appends.
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -70,11 +71,17 @@ public:
         return placed_;
     }
 
+    uint64_t writes() const
+    {
+        return writes_.load(std::memory_order_acquire);
+    }
+
 private:
     Grow grow_;
     std::vector<SegmentChunk> chunks_;
     std::map<std::vector<uint32_t>, StateSegment> placedStreams_;
     uint64_t used_ = 0, placed_ = 0;
+    std::atomic<uint64_t> writes_{1};
 };
 
 // Whether a method stream sets none of kPassWrites' methods
@@ -111,8 +118,24 @@ void matrixCall(std::vector<PushBody> &bodies, uint32_t *start, uint32_t *at, ui
                 uint64_t clampVa, uint32_t clampWords);
 
 // The bodies as the job's pushes, a ring stretch at its first word's GPU address (`ringVa`). Returns the ring words.
-uint64_t appendBodies(PushBatches &pushes, const std::vector<PushBody> &bodies,
-                      const std::function<uint64_t(const uint32_t *)> &ringVa);
+template <typename RingVa>
+inline uint64_t appendBodies(PushBatches &pushes, const std::vector<PushBody> &bodies, RingVa &&ringVa)
+{
+    uint64_t words = 0;
+    for (const PushBody &b : bodies) {
+        if (b.va) {
+            pushes.append({b.va, b.words, b.flags}, false);
+        } else if (b.second > b.first) {
+            pushes.append({ringVa(b.first), uint32_t(b.second - b.first), 0});
+            if (b.incomplete)
+                pushes.back().flags |= TegraGM20BPushIncomplete;
+            words += uint64_t(b.second - b.first);
+        }
+        if (b.batchEnd)
+            pushes.finishBatch();
+    }
+    return words;
+}
 
 // The segment a channel's 3D registers hold from its last bind; binding it again writes nothing. Lost wherever something
 // other than a segment bind may have written one of its methods: a channel made again, a state's extras set back, an

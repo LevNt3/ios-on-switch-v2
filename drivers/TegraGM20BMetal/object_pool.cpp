@@ -14,7 +14,7 @@
 
 namespace {
 
-constexpr uint32_t kPools = 4, kKeptMost = 256;
+constexpr uint32_t kPools = 8, kKeptMost = 256, kThreadSlots = 8;
 
 // Under TSan no block is kept: its allocator ends an instance's access history at free and starts the next one's at
 // calloc, and a block handed out again would carry the last instance's accesses into the next as races (the
@@ -43,17 +43,20 @@ void returnToPool(InstancePool *pool, void *block);
 
 struct ThreadPoolCache {
     Class cls[kPools] = {};
-    void *slot[kPools] = {};
+    void *slots[kPools][kThreadSlots] = {};
+    uint8_t depth[kPools] = {};
     InstancePool *owner[kPools] = {};
     uint32_t count = 0;
 
     ~ThreadPoolCache()
     {
-        for (uint32_t i = 0; i < count; i++)
-            if (slot[i] && owner[i]) {
-                returnToPool(owner[i], slot[i]);
-                slot[i] = nullptr;
+        for (uint32_t i = 0; i < count; i++) {
+            while (depth[i] && owner[i]) {
+                void *block = slots[i][--depth[i]];
+                slots[i][depth[i]] = nullptr;
+                returnToPool(owner[i], block);
             }
+        }
     }
 };
 
@@ -130,8 +133,9 @@ id pooledAlloc(id self, SEL, void *)
         ThreadPoolCache &tc = threadCache();
         for (uint32_t i = 0; i < tc.count; i++) {
             if (tc.cls[i] == cls) {
-                if (void *block = tc.slot[i]) {
-                    tc.slot[i] = nullptr;
+                if (tc.depth[i]) {
+                    void *block = tc.slots[i][--tc.depth[i]];
+                    tc.slots[i][tc.depth[i]] = nullptr;
                     const size_t size = tc.owner[i]->size;
                     show(block, size);
                     memset(block, 0, size);
@@ -176,9 +180,9 @@ void pooledDealloc(id self, SEL)
                 if (pool->dropped)
                     pool->dropped(self);
                 objc_destructInstance(self);
-                if (!tc.slot[i]) {
+                if (tc.depth[i] < kThreadSlots) {
                     hide(self, pool->size);
-                    tc.slot[i] = self;
+                    tc.slots[i][tc.depth[i]++] = self;
                     return;
                 }
                 returnToPool(pool, self);
@@ -204,7 +208,8 @@ void pooledDealloc(id self, SEL)
             tc.cls[at] = cls;
             tc.owner[at] = pool;
             hide(self, pool->size);
-            tc.slot[at] = self;
+            tc.slots[at][0] = self;
+            tc.depth[at] = 1;
             return;
         }
     }
@@ -259,4 +264,34 @@ uint32_t gm20bPoolKept(Class cls)
 {
     InstancePool *pool = poolOf(cls);
     return pool ? pool->blocks.kept() : 0;
+}
+
+void gm20bDrainObjectPools()
+{
+    if (!kKeepsBlocks)
+        return;
+    ThreadPoolCache &tc = threadCache();
+    for (uint32_t i = 0; i < tc.count; i++) {
+        InstancePool *pool = tc.owner[i];
+        while (tc.depth[i] && pool) {
+            void *block = tc.slots[i][--tc.depth[i]];
+            tc.slots[i][tc.depth[i]] = nullptr;
+            pool->alive.fetch_sub(1, std::memory_order_relaxed);
+            pool->freed.fetch_add(1, std::memory_order_relaxed);
+            show(block, pool->size);
+            free(block);
+        }
+    }
+    const uint32_t n = gPoolCount.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < n; i++) {
+        InstancePool &pool = gPools[i];
+        uint32_t node = 0;
+        while (void **kept = pool.blocks.take(node)) {
+            void *block = *kept;
+            pool.blocks.giveBack(node);
+            pool.freed.fetch_add(1, std::memory_order_relaxed);
+            show(block, pool.size);
+            free(block);
+        }
+    }
 }

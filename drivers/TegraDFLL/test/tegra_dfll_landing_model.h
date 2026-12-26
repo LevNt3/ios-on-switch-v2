@@ -30,7 +30,13 @@ bool tegra_dfll_landing_pinned(void);  // at OUTPUT_CFG MIN with the oscillator 
 unsigned long tegra_dfll_landing_dvco_rate_min(void);
 // Allocations, sleeps or mutexes taken with interrupts off
 unsigned int tegra_dfll_landing_irqs_off_blocking(void);
+unsigned int tegra_dfll_landing_sleep_under_lock(void);
 unsigned int tegra_dfll_landing_timer_fires(void);
+void tegra_dfll_landing_set_monitor_delay(unsigned int polls);
+void tegra_dfll_landing_set_i2c_pending(bool pending);
+unsigned int tegra_dfll_landing_tune_range(void);
+// Calls tegra_dfll_resume(pdev, false) with a fake i2c_clk returning `i2c_hz`; returns DFLL_I2C_CLK_DIVISOR.
+unsigned int tegra_dfll_landing_resume_i2c_divisor(unsigned long i2c_hz);
 
 #ifdef __cplusplus
 }

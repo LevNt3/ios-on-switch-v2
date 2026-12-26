@@ -18,11 +18,13 @@ struct HeapTwinScene: GPUScene {
         let heapDescriptor = MTLHeapDescriptor()
         heapDescriptor.size = 2 << 20
         heapDescriptor.storageMode = .private
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: Self.width, height: Self.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            Self.width,
+            Self.height,
+            usage: [.renderTarget, .shaderRead],
+            storage: .private
         )
-        descriptor.storageMode = .private
-        descriptor.usage = [.renderTarget, .shaderRead]
         let samplerDescriptor = MTLSamplerDescriptor()
         samplerDescriptor.sAddressMode = .clampToBorderColor
         samplerDescriptor.tAddressMode = .clampToBorderColor
@@ -98,11 +100,7 @@ struct HeapTwinScene: GPUScene {
         _ body: @escaping (MTLRenderCommandEncoder) -> Void
     ) async throws -> GPU.Timing {
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             encoder.setRenderPipelineState(pipeline)
             body(encoder)
             encoder.endEncoding()

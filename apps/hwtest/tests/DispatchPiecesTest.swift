@@ -23,36 +23,15 @@ struct DispatchPiecesTest: HWTest {
     static let budgetUs = 1000
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard let production = DrawBandsTest.budget(gpu.device, Self.budgetUs * 1000) else {
             return .skip(GM20BFacade.missing("switchMetalBandBudget:", on: gpu.device))
         }
         defer { DrawBandsTest.budget(gpu.device, production) }
         var metrics = Metrics()
         var failures: [String] = []
-        let kernel = try gpu.compute("pieces_kernel")
-        let out = try gpu.buffer(Self.threads * 16)
-        let encode = { (commands: MTLCommandBuffer) in
-            let encoder = commands.makeComputeCommandEncoder()!
-            encoder.setComputePipelineState(kernel)
-            encoder.setBuffer(out, offset: 0, index: 0)
-            var steps = Self.steps
-            encoder.setBytes(&steps, length: 4, index: 1)
-            encoder.dispatchThreadgroups(
-                MTLSize(width: Self.threads / Self.groupSize, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: Self.groupSize, height: 1, depth: 1)
-            )
-            encoder.endEncoding()
-        }
-        let teachBuffer = try gpu.buffer(4)
-        let teach = { (commands: MTLCommandBuffer) in
-            let blit = commands.makeBlitCommandEncoder()!
-            blit.fill(buffer: teachBuffer, range: 0 ..< 4, value: 0)
-            blit.endEncoding()
-        }
+        let (out, encode) = try SchedProbeRun.piecesEncoder(gpu)
+        let teach = try SchedProbeRun.teachPass(gpu)
         var wholeMs = 0.0
         var pieces = 0
         for round in 0 ..< Self.rounds {
@@ -87,6 +66,9 @@ struct DispatchPiecesTest: HWTest {
         if wholeMs * 1000 > Double(2 * Self.budgetUs) && pieces < 2 {
             failures.append("a \(Int(wholeMs * 1000)) us dispatch went in \(pieces) pieces once learned")
         }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

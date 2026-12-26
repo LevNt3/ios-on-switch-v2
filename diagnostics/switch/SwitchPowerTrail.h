@@ -15,6 +15,7 @@
 // `idevicesyslog archive` gets them over USB. Each line also goes to os_log as it is written, when interrupts are on.
 #ifndef SWITCH_POWER_TRAIL_H
 #define SWITCH_POWER_TRAIL_H
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -49,12 +50,29 @@ enum {
     SWITCH_MARK_HALT_CPU = 0x6d,            // the CPU off the DFLL
     SWITCH_MARK_HALT_PMIC = 0x6e,     // the panel dark, the MAX77620 soft reset next: what a power-off that took leaves
     SWITCH_MARK_HALT_NOT_OFF = 0x6f,  // the soft reset written, the console still running 2 s later
+    SWITCH_MARK_HALT_ENTER_PROCS = 0x70,    // entering proc_shutdown
+    SWITCH_MARK_HALT_ENTER_UNMOUNT = 0x71,  // entering vfs_unmountall
+    SWITCH_MARK_HALT_DEV_DISPLAY = 0x72,    // runShutdownDevices: backlight / ALS / display audio / DP
+    SWITCH_MARK_HALT_DEV_PANEL = 0x73,      // runShutdownDevices: tegra_panel_shutdown_off
+    SWITCH_MARK_HALT_DEV_DISP_HALT = 0x74,  // runShutdownDevices: tegra_display_shutdown
+    SWITCH_MARK_HALT_DEV_GPU = 0x75,        // runShutdownDevices: media / GM20B / Host1x
+    SWITCH_MARK_HALT_DEV_HID = 0x76,        // runShutdownDevices: touch / motion / Joy-Con
+    SWITCH_MARK_HALT_DEV_WLAN = 0x77,       // runShutdownDevices: WLAN
+    SWITCH_MARK_HALT_DEV_BT = 0x78,         // runShutdownDevices: Bluetooth
+    SWITCH_MARK_HALT_DEV_USB = 0x79,        // runShutdownDevices: USB
+    SWITCH_MARK_HALT_DEV_AUDIO = 0x7a,      // runShutdownDevices: audio
+    SWITCH_MARK_HALT_DEV_MISC = 0x7b,       // runShutdownDevices: sensors / SE / buttons
+    SWITCH_MARK_HALT_DEV_POWER = 0x7c,      // runShutdownDevices: battery / thermal
+    SWITCH_MARK_HALT_DEV_BLOCK = 0x7d,      // runShutdownDevices: block storage
+    SWITCH_MARK_HALT_DEV_DMA = 0x7e,        // runShutdownDevices: APBDMA
+    SWITCH_MARK_HALT_DEV_DONE = 0x7f,       // runShutdownDevices complete
 };
 
 // Flags on the mark in the RTC, set with interrupts off, keeping the code of the step that was running.
 enum {
     SWITCH_MARK_FLAG_DEADLINE = 1u << 0,     // the shutdown deadline passed
     SWITCH_MARK_FLAG_PANIC_RESET = 1u << 1,  // a panic's warm reset (SwitchPanicSave.c), set just before it
+    SWITCH_MARK_FLAG_MC_ERROR = 1u << 2,     // panic text was a fatal TegraSMMU MC error
 };
 
 #if DEVELOPMENT || DEBUG
@@ -83,7 +101,8 @@ void switch_power_trail_mark_flush(void);
 // suspended or not yet resumed): polled I2C5 (tegra_i2c_raw_write), about 0.5 ms, after up to 16 ms spun out while the
 // RTC finishes the previous update. Not while a thread-context mark is being written.
 void switch_power_trail_mark_now(unsigned code);
-// A SWITCH_MARK_FLAG_* on the mark in the RTC, as mark_now writes (and in the same contexts); the code stays.
+// A SWITCH_MARK_FLAG_* on the mark in the RTC; the code stays. Thread context (the shutdown deadline): after any mark
+// being written, through TegraI2C. Interrupts off (a panic): as mark_now writes.
 void switch_power_trail_flag_now(unsigned flag);
 
 // SwitchPanicSave.c: the region's trail slice, at its init (the last boot's lines are read before any is written);
@@ -92,6 +111,7 @@ void switch_power_trail_flag_now(unsigned flag);
 void switch_power_trail_init(volatile uint8_t *slice, uint32_t bytes);
 void switch_power_trail_report(void);
 void switch_power_trail_durable(int code, unsigned count, unsigned flags);
+bool switch_power_trail_last_durable(int *code, unsigned *count, unsigned *flags, const char **name);
 // The RTC's writer behind the marks (SwitchPowerMark.cpp), as the calls above describe.
 void switch_pmic_mark(uint8_t code);
 void switch_pmic_mark_flush(void);
@@ -99,18 +119,19 @@ void switch_pmic_mark_now(uint8_t code);
 void switch_pmic_flag_now(uint8_t flag);
 #else
 int switch_power_trail_unused(const char *format, ...) __attribute__((format(printf, 1, 2)));
-#define switch_power_trail(...)                        ((void)sizeof(switch_power_trail_unused(__VA_ARGS__)))
-#define switch_power_trail_watch(seconds, why)         ((void)sizeof((seconds) + sizeof(why)))
-#define switch_power_trail_beat(uptime_ns)             ((void)sizeof(uptime_ns))
-#define switch_power_trail_beat_interrupt(uptime_ns)   ((void)sizeof(uptime_ns))
-#define switch_power_trail_last_beat(interrupt_ns)     ((void)sizeof(interrupt_ns), (uint64_t)0)
-#define switch_power_trail_mark(code)                  ((void)sizeof(code))
-#define switch_power_trail_mark_flush()                ((void)0)
-#define switch_power_trail_mark_now(code)              ((void)sizeof(code))
-#define switch_power_trail_flag_now(flag)              ((void)sizeof(flag))
-#define switch_power_trail_init(slice, bytes)          ((void)0)
-#define switch_power_trail_report()                    ((void)0)
-#define switch_power_trail_durable(code, count, flags) ((void)0)
+#define switch_power_trail(...)                                   ((void)sizeof(switch_power_trail_unused(__VA_ARGS__)))
+#define switch_power_trail_watch(seconds, why)                    ((void)sizeof((seconds) + sizeof(why)))
+#define switch_power_trail_beat(uptime_ns)                        ((void)sizeof(uptime_ns))
+#define switch_power_trail_beat_interrupt(uptime_ns)              ((void)sizeof(uptime_ns))
+#define switch_power_trail_last_beat(interrupt_ns)                ((void)sizeof(interrupt_ns), (uint64_t)0)
+#define switch_power_trail_mark(code)                             ((void)sizeof(code))
+#define switch_power_trail_mark_flush()                           ((void)0)
+#define switch_power_trail_mark_now(code)                         ((void)sizeof(code))
+#define switch_power_trail_flag_now(flag)                         ((void)sizeof(flag))
+#define switch_power_trail_init(slice, bytes)                     ((void)0)
+#define switch_power_trail_report()                               ((void)0)
+#define switch_power_trail_durable(code, count, flags)            ((void)0)
+#define switch_power_trail_last_durable(code, count, flags, name) (false)
 #endif
 
 #ifdef __cplusplus

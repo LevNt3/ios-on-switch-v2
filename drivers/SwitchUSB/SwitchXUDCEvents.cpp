@@ -35,7 +35,7 @@ void SwitchXUDC::interruptOccurred(OSObject *owner, IOInterruptEventSource *, in
 void SwitchXUDC::serviceEvents()
 {
     const uint64_t entered = XudcStats::clock();
-    if (hw.systemError.seen && !systemErrorLogged) {
+    if (__atomic_load_n(&hw.systemError.seen, __ATOMIC_ACQUIRE) && !systemErrorLogged) {
         systemErrorLogged = true;
         IOLog("SwitchUSB: XUDC system error (ST.DSE) on the FPCI wrapper: IPFS interrupt code %u, signature %#x (%s, "
               "address bits 31:2 %#x)\n",
@@ -108,14 +108,14 @@ void SwitchXUDC::serviceEvents()
 // suspend; its next reset starts over.
 void SwitchXUDC::portEvent()
 {
-    PortChange change;
-    {
-        const DciOp op(this, UINT32_MAX);
-        change = hw.portChange();
+    const PortChange change = hw.portChange(dciSettles[0]);
+    if (dciSettles[0].active()) {
+        recomputeSettlingMask();
+        armSettleTimer();
     }
     if (change.disconnected && speed != kSpeedNone) {
         ep0Cancel(kIOReturnAborted);
-        speed = kSpeedNone;
+        __atomic_store_n(&speed, kSpeedNone, __ATOMIC_RELEASE);
         handleUSBReset();  // the family drops the configuration (deactivateEndpoint for every pipe)
     }
     if (change.disconnected && hostPresent) {
@@ -127,7 +127,7 @@ void SwitchXUDC::portEvent()
         stage = Stage::Idle;
         suspended = false;
         handleUSBReset();
-        speed = change.speed;
+        __atomic_store_n(&speed, change.speed, __ATOMIC_RELEASE);
         handleUSBConnectionDone();
         if (!hostPresent) {
             setHostPresent(true);
@@ -153,21 +153,55 @@ void SwitchXUDC::portEvent()
 // EP0.
 void SwitchXUDC::setupEvent(const Event &e)
 {
-    memcpy(setup, e.d, sizeof(setup));
-    sequence = e.setupSequence();
+    uint8_t packet[8];
+    memcpy(packet, e.d, sizeof(packet));
+    const uint16_t seq = e.setupSequence();
+    if (dciSettles[0].active()) {
+        memcpy(pendingSetup, packet, sizeof(pendingSetup));
+        pendingSequence = seq;
+        hasPendingSetup = true;
+        return;
+    }
+    deliverSetup(packet, seq, false);
+}
+
+void SwitchXUDC::deliverSetup(const uint8_t packet[8], uint16_t seq, bool alreadyDropped)
+{
+    memcpy(setup, packet, sizeof(setup));
+    sequence = seq;
     IOUSBDeviceControlRequest *request = controlRequest();
-    {
-        const DciOp op(this, 1u);
-        hw.setHalt(0, false);
-        if (sequence == 0xfffe || sequence == 0xffff || !request) {  // Tegra210 invalid sequence (tegra_xudc.c)
-            hw.setHalt(0, true);
+    if (hw.startSetHalt(0, false, dciSettles[0]) == SettleStatus::Pending) {
+        memcpy(pendingSetup, packet, sizeof(pendingSetup));
+        pendingSequence = seq;
+        hasPendingSetup = true;
+        recomputeSettlingMask();
+        armSettleTimer();
+        return;
+    }
+    if (sequence == 0xfffe || sequence == 0xffff || !request) {  // Tegra210 invalid sequence (tegra_xudc.c)
+        if (hw.startSetHalt(0, true, dciSettles[0]) == SettleStatus::Pending) {
+            recomputeSettlingMask();
+            armSettleTimer();
+        }
+        return;
+    }
+    // A new setup packet ends the previous control transfer: what it left on the ring is dropped. Our own OUT
+    // stages end here; a family request still pending is aborted by the family itself (premature setup ->
+    // abortEndpoint -> handleAbortEndpoint -> ep0Cancel).
+    if (!alreadyDropped && stage != Stage::Idle) {
+        const SettleStatus st = hw.startDropQueued(0, dciSettles[0]);
+        if (st == SettleStatus::Pending) {
+            memcpy(pendingSetup, packet, sizeof(pendingSetup));
+            pendingSequence = seq;
+            hasPendingSetup = true;
+            recomputeSettlingMask();
+            armSettleTimer();
             return;
         }
-        // A new setup packet ends the previous control transfer: what it left on the ring is dropped. Our own OUT
-        // stages end here; a family request still pending is aborted by the family itself (premature setup ->
-        // abortEndpoint -> handleAbortEndpoint -> ep0Cancel).
-        if (stage != Stage::Idle)
-            hw.dropQueued(0);
+        if (st == SettleStatus::TimedOut) {
+            emergencyDisconnect("EP0 dropQueued failed on SETUP");
+            return;
+        }
     }
     if (stage == Stage::DataOut || stage == Stage::StatusOut)
         stage = Stage::Idle;
@@ -183,7 +217,8 @@ void SwitchXUDC::handleControlRequestStateChange(int, int newState)
     const DmaBuffer &buffer = ep0Buffer;
     if (newState == kStateOutData || newState == kStateOutDataLong) {
         ep0Length = request->setupLength() < buffer.size ? request->setupLength() : buffer.size;
-        switch_dcache_clean_invalidate(buffer.va, ep0Length ? ep0Length : 1);
+        const size_t aligned = ((ep0Length ? ep0Length : 1) + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+        switch_dcache_invalidate(buffer.va, aligned);
         stage = Stage::DataOut;
         ep0Trb = hw.push(0, buffer.pa, ep0Length, trbType(TRB_DATA) | TRB_ISP | TRB_IOC);
         hw.doorbell(0, sequence);
@@ -212,7 +247,7 @@ IOReturn SwitchXUDC::ep0Io(_IOUSBDeviceIORequestTag *request, bool in)
 void SwitchXUDC::ep0Kick()
 {
     const IOUSBDeviceControlRequest *control = controlRequest();
-    while (stage == Stage::Idle && ep0Count && control) {
+    while (stage == Stage::Idle && ep0Count && control && !(settlingDcis & 1u)) {
         _IOUSBDeviceIORequestTag *request = ep0Queue[ep0Head];
         ep0Head = (ep0Head + 1) % kEp0Depth;
         ep0Count--;
@@ -225,7 +260,8 @@ void SwitchXUDC::ep0Kick()
             finish(request, kIOReturnDMAError, 0);
             continue;
         } else {
-            switch_dcache_clean_invalidate(ep0Buffer.va, length ? length : 1);
+            if (length)
+                switch_dcache_clean(ep0Buffer.va, length);
             stage = Stage::DataIn;
             ep0Length = length;
             ep0Trb = hw.push(0, ep0Buffer.pa, length, trbType(TRB_DATA) | TRB_ISP | TRB_IOC | TRB_DIR_IN);
@@ -256,7 +292,10 @@ void SwitchXUDC::ep0Complete(const Event &e)
         break;  // -> state 1
     case Stage::DataOut:
         if (ok && control) {
-            switch_dcache_clean_invalidate(buffer.va, actual ? actual : 1);
+            if (actual) {
+                const size_t aligned = (actual + SWITCH_DCACHE_LINE - 1) & ~(SWITCH_DCACHE_LINE - 1);
+                switch_dcache_invalidate(buffer.va, aligned);
+            }
             control->inputDataPacket(buffer.va, actual);
         }
         break;
@@ -270,14 +309,9 @@ void SwitchXUDC::ep0Complete(const Event &e)
     ep0Kick();
 }
 
-void SwitchXUDC::ep0Cancel(IOReturn status)
+void SwitchXUDC::ep0CancelNow(IOReturn status)
 {
-    {
-        const DciOp op(this, 1u);
-        if (stage != Stage::Idle)
-            hw.dropQueued(0);
-        stage = Stage::Idle;
-    }
+    stage = Stage::Idle;
     _IOUSBDeviceIORequestTag *pending[kEp0Depth + 1];
     uint32_t count = 0;
     if (ep0Request)
@@ -288,6 +322,21 @@ void SwitchXUDC::ep0Cancel(IOReturn status)
     ep0Head = ep0Count = 0;
     for (uint32_t i = 0; i < count; ++i)
         finish(pending[i], status, 0);
+}
+
+void SwitchXUDC::ep0Cancel(IOReturn status)
+{
+    if (stage != Stage::Idle && !dciSettles[0].active()) {
+        const SettleStatus st = hw.startDropQueued(0, dciSettles[0]);
+        if (st == SettleStatus::Pending) {
+            recomputeSettlingMask();
+            armSettleTimer();
+        } else if (st == SettleStatus::TimedOut) {
+            emergencyDisconnect("EP0 dropQueued failed on cancel");
+            return;
+        }
+    }
+    ep0CancelNow(status);
 }
 
 bool SwitchXUDC::copy(_IOUSBDeviceIORequestTag *request, uint32_t offset, uint8_t *bytes, uint32_t length,

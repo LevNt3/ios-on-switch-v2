@@ -27,32 +27,22 @@ struct ResolveOtherCountTest: HWTest {
     static let cleared = MTLClearColor(red: 0.25, green: -0.5, blue: 0.75, alpha: 1)
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for f in Self.formats {
-            for drawn in [true, false] {
-                let key = "\(f.key)_\(drawn ? "drawn" : "cleared")"
-                do {
-                    let judged = try await Self.resolved(gpu, f.format, drawn: drawn)
-                    metrics.set(key + "_off", judged.off)
-                    metrics.set(key + "_max", judged.worst)
-                    let want = drawn ? "every 2x sample kept" : "every 2x sample the 4x resolve"
-                    checks.append(("\(key): \(want)", judged.off == 0))
-                } catch {
-                    checks.append(("\(key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for f in Self.formats {
+                for drawn in [true, false] {
+                    let key = "\(f.key)_\(drawn ? "drawn" : "cleared")"
+                    do {
+                        let judged = try await Self.resolved(gpu, f.format, drawn: drawn)
+                        metrics.set(key + "_off", judged.off)
+                        metrics.set(key + "_max", judged.worst)
+                        let want = drawn ? "every 2x sample kept" : "every 2x sample the 4x resolve"
+                        checks.append(("\(key): \(want)", judged.off == 0))
+                    } catch {
+                        checks.append(("\(key): \(GPU.describe(error))", false))
+                    }
                 }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func values(_ format: MTLPixelFormat) -> [SIMD4<Float>] {

@@ -13,20 +13,20 @@ struct NativeDepthCpuTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         let size = 64
         for (name, format, bpp) in [
             ("depth32f", MTLPixelFormat.depth32Float, 4), ("depth16", .depth16Unorm, 2), ("stencil8", .stencil8, 1),
         ] {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: size, height: size, mipmapped: false
+            let descriptor = MTLTextureDescriptor.texture2D(
+                format,
+                size,
+                size,
+                usage: [.renderTarget, .shaderRead],
+                storage: .private
             )
-            descriptor.storageMode = .private
-            descriptor.usage = [.renderTarget, .shaderRead]
             guard let texture = gpu.device.makeTexture(descriptor: descriptor) else {
                 wrong.append("\(name)_made")
                 continue

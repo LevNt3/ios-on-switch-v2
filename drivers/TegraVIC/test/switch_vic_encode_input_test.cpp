@@ -13,10 +13,7 @@ inline void IOLog(const char *, ...)
 {}
 
 #include "../SwitchVICEncodeInput.cpp"
-
-struct SwitchVICMapping {
-    uint64_t address;
-};
+#include "switch_vic_test_common.h"
 
 namespace {
 OSObject surfaceObject;
@@ -83,24 +80,9 @@ extern "C" int tegra_gm20b_ce_copy_plane_checked(const tegra_gm20b_ce_plane *src
     return 0;
 }
 
-extern "C" const TegraVICTraits *tegra_vic_traits()
-{
-    return &kTegraVICTraits;
-}
-
 extern "C" bool tegra_vic_ready()
 {
     return vicUp;
-}
-
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
 }
 
 bool switch_vic_pitch_backing(switch_gpu_backing *, uint64_t)
@@ -192,11 +174,6 @@ void switch_vic_mapping_release(SwitchVICMapping *mapping)
         --mappings;
         delete mapping;
     }
-}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *mapping)
-{
-    return mapping->address;
 }
 
 const switch_gpu_backing_token kWritten = {0x7000010e1ULL, 3, SWITCH_GPU_ENGINE_VIC, 161};

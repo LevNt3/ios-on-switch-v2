@@ -96,15 +96,6 @@ uv.configure(
 lint_tools = use_extension("//bazel/lint:tools.bzl", "lint_tools")
 use_repo(lint_tools, "actionlint", "buildifier", "dprint", "dprint_plugin_json", "dprint_plugin_toml", "dprint_plugin_yaml", "ruff", "rumdl", "shellcheck", "shfmt")
 
-bazel_dep(name = "rules_swift_tidy", version = "0.0.0", dev_dependency = True)
-
-# Upstream's Bzlmod toolchain is unreleased; the published rules_swiftformat release uses WORKSPACE.
-git_override(
-    module_name = "rules_swift_tidy",
-    commit = "eb94b3f2d2cf7470019a1a6e855b585230731fb0",
-    remote = "https://github.com/cgrindel/rules_swiftformat.git",
-)
-
 swiftformat_source = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
 swiftformat_source(
@@ -117,15 +108,7 @@ swiftformat_source(
     urls = ["https://github.com/nicklockwood/SwiftFormat/archive/refs/tags/0.64.7.tar.gz"],
 )
 
-register_toolchains("//bazel/lint:swiftformat_toolchain")
-
 bazel_dep(name = "swiftlint", version = "0.65.1", dev_dependency = True)
-
-# rules_swift_tidy's starlib dependency selects Go rules that predate Bazel 9's CcInfo removal.
-single_version_override(
-    module_name = "rules_go",
-    version = "0.65.0",
-)
 
 # --- LLVM 23.1.4 (the Homebrew version the CMake flow used): ld.lld/objcopy/readelf/objdump for the loader, llvm-objcopy
 # for late kernel objects, clang-format/clang-tidy for lint. Only those binaries of the release are extracted. --------
@@ -178,24 +161,27 @@ xcode_host = use_repo_rule("//bazel/host:xcode.bzl", "xcode_host")
 
 xcode_host(name = "xcode")
 
-# The checked-in pins (bazel/pinned), each copied in through Bazel's sha256 check (bazel/host/files.bzl).
-pinned_files = use_repo_rule("//bazel/host:files.bzl", "pinned_files")
-
-pinned_files(
-    name = "pinned",
-    sums = "//bazel/pinned:SHA256SUMS",
-)
-
 # --- Apple open source the kernel is built with (apple-oss-distributions tags), plus our patches ------------------
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-_SOURCE_BUILD = 'exports_files(glob(["**"]))\n\nfilegroup(name = "all", srcs = glob(["**"]), visibility = ["//visibility:public"])\n'
+partial_archive = use_repo_rule("//bazel/host:partial_archive.bzl", "partial_archive")
 
-# XNU itself is vendored (kernel/xnu-10063.141.1, with our changes as commits). The tag as Apple publishes it, for its
-# lldb macros (deploy's kcdata decoding).
-http_archive(
+_SOURCE_BUILD = '_ALL = glob(["**"])\n\nexports_files(_ALL)\n\nfilegroup(name = "all", srcs = _ALL, visibility = ["//visibility:public"])\n'
+
+# XNU itself is vendored (kernel/xnu-10063.141.1, with our changes as commits). Unpack only the two stock files the
+# build reads (deploy's kcdata decoding and kernel/tests' memcmp source check), ~200 KB instead of ~180 MB.
+partial_archive(
     name = "xnu_base",
-    build_file_content = _SOURCE_BUILD,
+    build_file_content = """\
+exports_files([
+    "osfmk/device/subrs.c",
+    "tools/lldbmacros/kcdata.py",
+])
+""",
+    paths = [
+        "osfmk/device/subrs.c",
+        "tools/lldbmacros/kcdata.py",
+    ],
     sha256 = "ffdc143cbf4c57dac48e7ad6367ab492c6c4180e5698cb2d68e87eaf1781bc48",
     strip_prefix = "xnu-xnu-10063.141.1",
     urls = ["https://github.com/apple-oss-distributions/xnu/archive/refs/tags/xnu-10063.141.1.tar.gz"],
@@ -287,6 +273,115 @@ http_archive(
     urls = ["https://github.com/lz4/lz4/releases/download/v1.10.0/lz4-1.10.0.tar.gz"],
 )
 
+# Arm Optimized Routines v26.07 (MIT): Cortex-A57 native string/memory and scalar math routines spliced into the
+# offline iOS 27 dyld shared cache (//translate/arm64e/native).
+http_archive(
+    name = "arm_optimized_routines",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "0db974d39531e1e922cd1b31da2c3118881c4ce86b3323daf2c13830ef2b229c",
+    strip_prefix = "optimized-routines-26.07",
+    urls = ["https://github.com/ARM-software/optimized-routines/archive/refs/tags/v26.07.tar.gz"],
+)
+
+# zlib-ng 2.3.3 (zlib license): Cortex-A57 CRC32/NEON routines spliced into libz.1.dylib (//translate/arm64e/native).
+http_archive(
+    name = "zlib_ng",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1",
+    strip_prefix = "zlib-ng-2.3.3",
+    urls = ["https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz"],
+)
+
+# Phase 3 Cortex-A57 native OSS codec and runtime sources (//translate/arm64e/native).
+http_archive(
+    name = "lzfse",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "cf85f373f09e9177c0b21dbfbb427efaedc02d035d2aade65eb58a3cbf9ad267",
+    strip_prefix = "lzfse-lzfse-1.0",
+    urls = ["https://github.com/lzfse/lzfse/archive/refs/tags/lzfse-1.0.tar.gz"],
+)
+
+http_archive(
+    name = "zstd_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3",
+    strip_prefix = "zstd-1.5.7",
+    urls = ["https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"],
+)
+
+http_archive(
+    name = "brotli_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "e720a6ca29428b803f4ad165371771f5398faba397edf6778837a18599ea13ff",
+    strip_prefix = "brotli-1.1.0",
+    urls = ["https://github.com/google/brotli/archive/refs/tags/v1.1.0.tar.gz"],
+)
+
+http_archive(
+    name = "xz_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "507825b599356c10dca1cd720c9d0d0c9d5400b9de300af00e4d1ea150795543",
+    strip_prefix = "xz-5.8.1",
+    urls = ["https://github.com/tukaani-project/xz/releases/download/v5.8.1/xz-5.8.1.tar.gz"],
+)
+
+http_archive(
+    name = "bzip2_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269",
+    strip_prefix = "bzip2-1.0.8",
+    urls = ["https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz"],
+)
+
+http_archive(
+    name = "libpng_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "631a4c58ea6c10c81f160c4b21fa8495b715d251698ebc2552077e8450f30454",
+    strip_prefix = "libpng-1.6.47",
+    urls = ["https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.47.tar.gz"],
+)
+
+http_archive(
+    name = "libjpeg_turbo_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "075920b826834ac4ddf97661cc73491047855859affd671d52079c6867c1c6c0",
+    strip_prefix = "libjpeg-turbo-3.1.3",
+    urls = ["https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.3/libjpeg-turbo-3.1.3.tar.gz"],
+)
+
+http_archive(
+    name = "libwebp_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "668c9aba45565e24c27e17f7aaf7060a399f7f31dba6c97a044e1feacb930f37",
+    strip_prefix = "libwebp-1.5.0",
+    urls = ["https://github.com/webmproject/libwebp/archive/refs/tags/v1.5.0.tar.gz"],
+)
+
+http_archive(
+    name = "libtiff_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "67160e3457365ab96c5b3286a0903aa6e78bdc44c4bc737d2e486bcecb6ba976",
+    strip_prefix = "tiff-4.7.0",
+    urls = ["https://download.osgeo.org/libtiff/tiff-4.7.0.tar.gz"],
+)
+
+http_archive(
+    name = "giflib_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "be7ffbd057cadebe2aa144542fd90c6838c6a083b5e8a9048b8ee3b66b29d5fb",
+    strip_prefix = "giflib-5.2.2",
+    type = "tar.gz",
+    urls = ["https://sourceforge.net/projects/giflib/files/giflib-5.2.2.tar.gz/download"],
+)
+
+http_archive(
+    name = "sqlite3_src",
+    build_file_content = _SOURCE_BUILD,
+    sha256 = "6e2a845a493026bdbad0618b2b5a0cf48584faab47384480ed9f592d912f23ec",
+    strip_prefix = "sqlite-amalgamation-3510200",
+    urls = ["https://www.sqlite.org/2026/sqlite-amalgamation-3510200.zip"],
+)
+
 # hekate v6.5.4 (CTCaer, GPL-2.0-only): the BDK and FatFs install-ios.bin is built on (boot/installer).
 http_archive(
     name = "hekate",
@@ -294,6 +389,31 @@ http_archive(
     sha256 = "85cf0cdef8eadb70f1b853cfc163ce1819c0af06c1703f8be7f88f403f4c246f",
     strip_prefix = "hekate-45cd81ed08e30a26ba380958c7e20b55c342834b",
     urls = ["https://github.com/CTCaer/hekate/archive/45cd81ed08e30a26ba380958c7e20b55c342834b.tar.gz"],
+)
+
+bazel_dep(name = "rules_go", version = "0.65.0")
+bazel_dep(name = "gazelle", version = "0.51.3")
+
+go_sdk = use_extension("@rules_go//go:extensions.bzl", "go_sdk")
+go_sdk.from_file(go_mod = "//drivers/SwitchFairPlay/modern:go.mod")
+use_repo(go_sdk, "go_host_compatible_sdk_label")
+
+fairplay = use_extension("//drivers/SwitchFairPlay:repos.bzl", "fairplay")
+use_repo(fairplay, "fairplay_android", "fairplay_macos")
+
+go_deps = use_extension("@gazelle//:extensions.bzl", "go_deps")
+go_deps.from_file(go_mod = "//drivers/SwitchFairPlay/modern:go.mod")
+use_repo(go_deps, "com_github_blacktop_go_macho", "com_github_bodgit_sevenzip", "com_github_deploymenttheory_go_macos_pkg", "com_github_ebitengine_purego", "com_github_go_compressions_lzfse", "com_github_google_uuid", "com_github_juju_persistent_cookiejar", "com_github_klauspost_compress", "com_github_majd_go_apfs", "com_github_pkg_sftp", "com_github_spf13_cobra", "net_howett_plist", "org_golang_x_crypto", "org_golang_x_mod", "org_golang_x_term", "org_golang_x_text")
+
+# Unicorn 2.1.4 (arm64-only static build for drivers/SwitchFairPlay/modern:modern-adi).
+http_archive(
+    name = "unicorn",
+    build_file = "//drivers/SwitchFairPlay/modern:unicorn.BUILD.bazel",
+    patch_args = ["-p1"],
+    patches = ["//drivers/SwitchFairPlay/modern:unicorn-ios.patch"],
+    sha256 = "ea8863f095a0136388694e5a6063afd9bb7650e30243dd6251af59c5ce5601f4",
+    strip_prefix = "unicorn-2.1.4",
+    urls = ["https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz"],
 )
 
 # blacktop/ipsw, which the iPadOS 27 kext prelink runs on the kernelcache (C++ classes and vtables, symbolication).
@@ -356,7 +476,6 @@ rust.toolchain(
     edition = "2024",
     extra_target_triples = [
         "aarch64-apple-ios",
-        "aarch64-apple-darwin",
     ],
     # rustfmt from the same release (//:format, //:format_test), not rules_rust's default nightly.
     rustfmt_version = "1.98.0",
@@ -366,8 +485,6 @@ rust.toolchain(
 )
 use_repo(
     rust,
-    "rust_macos_aarch64__aarch64-apple-darwin__stable_tools",
-    "rust_macos_aarch64__aarch64-apple-ios__stable_tools",
     "rust_toolchains",
 )
 
@@ -375,13 +492,13 @@ use_repo(
 # bazel/rust/Cargo.lock and crates.lock.json).
 include("//bazel/rust:crates.MODULE.bazel")
 
-# The device's own data and llvm-as (gpu/deps.bzl). m2v is third_party/m2v, its crates.io crates @rust_crates (bazel/rust).
+# The device's own data (gpu/deps.bzl). m2v is third_party/m2v, its crates.io crates @rust_crates (bazel/rust).
 gpu = use_extension("//gpu:deps.bzl", "gpu")
-use_repo(gpu, "gpu_device_data", "gpu_llvm_as")
+use_repo(gpu, "gpu_device_data")
 
 # --- NVK (gpu/nvk): Mesa vendored in third_party/mesa and built natively; the tools it runs, pinned ------------------
 mesa_tools = use_extension("//third_party/mesa/bazel:repos.bzl", "mesa_tools")
-use_repo(mesa_tools, "nvk_bindgen_src", "nvk_cbindgen_src", "nvk_libclang", "nvk_rust")
+use_repo(mesa_tools, "nvk_bindgen_src", "nvk_cbindgen_src", "nvk_rust")
 
 # Rust 1.96.1 (@nvk_rust, with rust-src in its sysroot) for //bazel/rust:toolchain_version = 1.96.1: NVK's Rust.
 register_toolchains(

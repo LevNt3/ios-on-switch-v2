@@ -40,8 +40,11 @@ struct NVENCInputLayoutTest: HWTest {
                 continue
             }
             let decoded = try Decompressor.decode(
-                [try Self.sample(data, format: encoded.format, fps: fps)], format: encoded.format, pattern: pattern,
-                bitDepth: 8, fps: fps
+                [try Demux.sample(
+                    data, format: encoded.format, pts: .zero,
+                    duration: CMTime(value: 1, timescale: CMTimeScale(fps)), dts: .zero
+                )],
+                format: encoded.format, pattern: pattern, bitDepth: 8, fps: fps
             )
             reads[layout] = decoded.matched == 1
             metrics.set(layout, decoded.matched == 1 ? "reads" : "wrong")
@@ -66,33 +69,5 @@ struct NVENCInputLayoutTest: HWTest {
                 ("VIC's BL16 decodes back", reads["vic_bl16"] == true),
             ], metrics, proof: "code0=\(codeZero)"
         )
-    }
-
-    /// One AVCC IDR of the session's stream as a sample at frame 0.
-    static func sample(_ data: Data, format: CMVideoFormatDescription, fps: Int) throws -> CMSampleBuffer {
-        var block: CMBlockBuffer?
-        var status = CMBlockBufferCreateWithMemoryBlock(
-            allocator: nil, memoryBlock: nil, blockLength: data.count, blockAllocator: nil, customBlockSource: nil,
-            offsetToData: 0, dataLength: data.count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
-        )
-        guard status == noErr, let block else { throw VideoError.status("CMBlockBufferCreateWithMemoryBlock", status) }
-        status = data.withUnsafeBytes {
-            CMBlockBufferReplaceDataBytes(
-                with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: data.count
-            )
-        }
-        guard status == noErr else { throw VideoError.status("CMBlockBufferReplaceDataBytes", status) }
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: CMTimeScale(fps)), presentationTimeStamp: .zero,
-            decodeTimeStamp: .zero
-        )
-        var size = data.count
-        var sample: CMSampleBuffer?
-        status = CMSampleBufferCreateReady(
-            allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 1,
-            sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample
-        )
-        guard status == noErr, let sample else { throw VideoError.status("CMSampleBufferCreateReady", status) }
-        return sample
     }
 }

@@ -12,6 +12,7 @@ __attribute__((noinline, noclone)) void switch_a3_diagnostic_count(uint32_t word
 {
     ++((uint32_t *)&switch_a3_diagnostic)[word_index];
 }
+
 __attribute__((noinline, noclone)) void switch_a3_diagnostic_pm(uint32_t value)
 {
     switch_a3_diagnostic.pm_reason = (uint8_t)(value >> 8);

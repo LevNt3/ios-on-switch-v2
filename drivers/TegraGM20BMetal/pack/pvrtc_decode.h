@@ -61,17 +61,34 @@ template <class Source> static inline Words2 pvrtcBlock(Source source, int bx, i
     return blockAt(source, (bx % blocksX + blocksX) % blocksX, (by % blocksY + blocksY) % blocksY);
 }
 
-// Texel (x, y) of a level of blocksX x blocksY blocks of 4x4 texels (4 bits a pixel) or 8x4 (`twoBpp`)
-template <class Source>
-static inline Texel pvrtcTexel(Source source, int x, int y, int blocksX, int blocksY, bool twoBpp)
+template <class Source> struct PvrtcWrappedSource {
+    Source source;
+    int blocksX, blocksY;
+};
+
+template <class Source> static inline Words2 blockAt(PvrtcWrappedSource<Source> s, int bx, int by)
+{
+    return pvrtcBlock(s.source, bx, by, s.blocksX, s.blocksY);
+}
+
+template <class Tile> struct PvrtcTileSource {
+    Tile tile;
+    int baseX, baseY;
+};
+
+template <class Tile> static inline Words2 blockAt(PvrtcTileSource<Tile> t, int bx, int by)
+{
+    return blockAt(t.tile, bx - t.baseX, by - t.baseY);
+}
+
+template <class BlockSource> static inline Texel pvrtcDecodeTexel(BlockSource blocks, int x, int y, bool twoBpp)
 {
     const int bw = twoBpp ? 8 : 4, bh = 4;
-    const int px = x - bw / 2 + bw * blocksX, py = y - bh / 2 + bh * blocksY;
-    const int bx0 = px / bw, by0 = py / bh, fx = px - bx0 * bw, fy = py - by0 * bh;
-    const Words2 p = pvrtcBlock(source, bx0, by0, blocksX, blocksY),
-                 q = pvrtcBlock(source, bx0 + 1, by0, blocksX, blocksY),
-                 r = pvrtcBlock(source, bx0, by0 + 1, blocksX, blocksY),
-                 s = pvrtcBlock(source, bx0 + 1, by0 + 1, blocksX, blocksY);
+    const int ox = x / bw, oy = y / bh, lx = x - ox * bw, ly = y - oy * bh;
+    const int bx0 = lx < bw / 2 ? ox - 1 : ox, fx = lx < bw / 2 ? lx + bw / 2 : lx - bw / 2;
+    const int by0 = ly < bh / 2 ? oy - 1 : oy, fy = ly < bh / 2 ? ly + bh / 2 : ly - bh / 2;
+    const Words2 p = blockAt(blocks, bx0, by0), q = blockAt(blocks, bx0 + 1, by0), r = blockAt(blocks, bx0, by0 + 1),
+                 s = blockAt(blocks, bx0 + 1, by0 + 1);
     const int wp = (bw - fx) * (bh - fy), wq = fx * (bh - fy), wr = (bw - fx) * fy, ws = fx * fy;
     Int4 c[2];
     for (int k = 0; k < 2; k++) {
@@ -85,8 +102,7 @@ static inline Texel pvrtcTexel(Source source, int x, int y, int blocksX, int blo
                    ? int4Of((vr >> 7) + (vr >> 2), (vg >> 7) + (vg >> 2), (vb >> 7) + (vb >> 2), (va >> 5) + (va >> 1))
                    : int4Of((vr >> 6) + (vr >> 1), (vg >> 6) + (vg >> 1), (vb >> 6) + (vb >> 1), (va >> 4) + va);
     }
-    const int ox = x / bw, oy = y / bh, lx = x - ox * bw, ly = y - oy * bh;
-    const Words2 own = pvrtcBlock(source, ox, oy, blocksX, blocksY);
+    const Words2 own = blockAt(blocks, ox, oy);
     int eighths;
     bool punch = false;
     if (!twoBpp) {
@@ -99,12 +115,10 @@ static inline Texel pvrtcTexel(Source source, int x, int y, int blocksX, int blo
         eighths = pvrtcEighths(pvrtc2StoredIndex(own.modulation, lx, ly));
     } else {
         const int hv = own.modulation & 1 ? ((own.modulation >> 20) & 1 ? 2 : 1) : 0;
-        const int left = pvrtc2Neighbour(pvrtcBlock(source, (x - 1 + bw * blocksX) / bw, oy, blocksX, blocksY),
-                                         (lx + bw - 1) % bw, ly);
-        const int right = pvrtc2Neighbour(pvrtcBlock(source, (x + 1) / bw, oy, blocksX, blocksY), (lx + 1) % bw, ly);
-        const int up = pvrtc2Neighbour(pvrtcBlock(source, ox, (y - 1 + bh * blocksY) / bh, blocksX, blocksY), lx,
-                                       (ly + bh - 1) % bh);
-        const int down = pvrtc2Neighbour(pvrtcBlock(source, ox, (y + 1) / bh, blocksX, blocksY), lx, (ly + 1) % bh);
+        const int left = pvrtc2Neighbour(blockAt(blocks, lx == 0 ? ox - 1 : ox, oy), (lx + bw - 1) % bw, ly);
+        const int right = pvrtc2Neighbour(blockAt(blocks, lx == bw - 1 ? ox + 1 : ox, oy), (lx + 1) % bw, ly);
+        const int up = pvrtc2Neighbour(blockAt(blocks, ox, ly == 0 ? oy - 1 : oy), lx, (ly + bh - 1) % bh);
+        const int down = pvrtc2Neighbour(blockAt(blocks, ox, ly == bh - 1 ? oy + 1 : oy), lx, (ly + 1) % bh);
         eighths = hv == 0 ? (left + right + up + down + 2) / 4 : hv == 1 ? (left + right + 1) / 2 : (up + down + 1) / 2;
     }
     const Int4 a = c[0], b = c[1];
@@ -112,6 +126,21 @@ static inline Texel pvrtcTexel(Source source, int x, int y, int blocksX, int blo
                    uint32_t((a.g * (8 - eighths) + b.g * eighths) / 8),
                    uint32_t((a.b * (8 - eighths) + b.b * eighths) / 8),
                    punch ? 0u : uint32_t((a.a * (8 - eighths) + b.a * eighths) / 8));
+}
+
+// Texel (x, y) of a level of blocksX x blocksY blocks of 4x4 texels (4 bits a pixel) or 8x4 (`twoBpp`)
+template <class Source>
+static inline Texel pvrtcTexel(Source source, int x, int y, int blocksX, int blocksY, bool twoBpp)
+{
+    const PvrtcWrappedSource<Source> wrapped = {source, blocksX, blocksY};
+    return pvrtcDecodeTexel(wrapped, x, y, twoBpp);
+}
+
+// Same decode over a local pre-wrapped neighborhood tile whose (0, 0) holds block (baseX, baseY).
+template <class Tile> static inline Texel pvrtcTexelFromTile(Tile tile, int baseX, int baseY, int x, int y, bool twoBpp)
+{
+    const PvrtcTileSource<Tile> shifted = {tile, baseX, baseY};
+    return pvrtcDecodeTexel(shifted, x, y, twoBpp);
 }
 
 }  // namespace decode

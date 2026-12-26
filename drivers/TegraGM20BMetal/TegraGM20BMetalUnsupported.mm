@@ -4,15 +4,22 @@
 #import "TegraGM20BMetalInternal.h"
 #include "device_answers.h"
 
-const char *gm20bUnsupportedRenderState(MTLRenderPipelineDescriptor *d)
+const char *gm20bUnsupportedRenderState(uint64_t patchType, uint64_t maxTessFactor, uint64_t maxAmp)
 {
-    if (d.vertexFunction.patchType != MTLPatchTypeNone &&
-        d.maxTessellationFactor > gm20b::answers::thisKindCount("maxTessellationFactor"))
+    static const uint64_t kMaxTess = gm20b::answers::thisKindCount("maxTessellationFactor");
+    static const uint64_t kMaxAmp = gm20b::answers::thisKindLastYes("supportsVertexAmplificationCount:");
+    if (patchType != MTLPatchTypeNone && maxTessFactor > kMaxTess)
         return "a maximum tessellation factor past the device's maxTessellationFactor";
     // past the amplify macro's mapping words (SWITCH_GM20B_AMP_MAX), which supportsVertexAmplificationCount: answers to
-    if (d.maxVertexAmplificationCount > gm20b::answers::thisKindLastYes("supportsVertexAmplificationCount:"))
+    if (maxAmp > kMaxAmp)
         return "a vertex amplification count supportsVertexAmplificationCount: answers NO for";
     return nullptr;
+}
+
+const char *gm20bUnsupportedRenderState(MTLRenderPipelineDescriptor *d)
+{
+    return gm20bUnsupportedRenderState(d.vertexFunction.patchType, d.maxTessellationFactor,
+                                       d.maxVertexAmplificationCount);
 }
 
 id gm20bRefuseUnsupported(const char *why, NSError **error)

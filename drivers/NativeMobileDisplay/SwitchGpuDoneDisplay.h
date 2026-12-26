@@ -17,8 +17,12 @@ void publishCompletionPass()
     const bool folds = latchRetire && !kickWaiting && !scanoutStopped && !hwSuspended;
     if (folds == completionPassFolds)
         return;
-    __atomic_store_n(&completionPassFolds, folds, __ATOMIC_SEQ_CST);
-    if (!folds && gpuDoneSource &&
+    if (folds) {
+        __atomic_store_n(&completionPassFolds, true, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&completionPassFolds, false, __ATOMIC_SEQ_CST);
+    if (gpuDoneSource &&
         SwitchFlipWord::stateOf(__atomic_load_n(&completionFlip.bits, __ATOMIC_SEQ_CST)) == SwitchFlipWord::kWritten)
         gpuDoneSource->interruptOccurred(nullptr, nullptr, 0);
 }
@@ -40,33 +44,12 @@ void gpuComplete(int status)
         __atomic_store_n(&gpuDoneAt, mach_absolute_time(), __ATOMIC_RELAXED);
         KDBG(SWITCH_KDBG_CODE(SWITCH_KDBG_PRESENT_DONE), gpuSequence, status);
     }
-    if (gpuDoneSource) {
-        __atomic_store_n(&gpuStatus, status, __ATOMIC_RELAXED);
-        __atomic_store_n(&gpuDonePending, true, __ATOMIC_RELEASE);
-        writeCompletionFlip(status);
-        if (!completionFlipCarries() || !__atomic_load_n(&completionPassFolds, __ATOMIC_SEQ_CST))
-            gpuDoneSource->interruptOccurred(nullptr, nullptr, 0);
-        return;
-    }
-
-    using Self = decltype(this);
-
-    struct Args {
-        Self display;
-        int status;
-    } args = {this, status};
-
-    IOWorkLoop *loop = getWorkLoop();
-    const auto action = [](OSObject *, void *a0, void *, void *, void *) -> IOReturn {
-        const Args *a = static_cast<Args *>(a0);
-        a->display->finishGpuSwap(a->status);
-        return kIOReturnSuccess;
-    };
-    if (loop) {
-        loop->runAction(action, this, &args);
-    } else {
-        finishGpuSwap(status);
-    }
+    IOInterruptEventSource *source = __atomic_load_n(&gpuDoneSource, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gpuStatus, status, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpuDonePending, true, __ATOMIC_RELEASE);
+    writeCompletionFlip(status);
+    if (source && (!completionFlipCarries() || !__atomic_load_n(&completionPassFolds, __ATOMIC_SEQ_CST)))
+        source->interruptOccurred(nullptr, nullptr, 0);
 }
 
 template <class Self> static void gpuDoneFired(OSObject *owner, IOInterruptEventSource *, int)
@@ -76,5 +59,6 @@ template <class Self> static void gpuDoneFired(OSObject *owner, IOInterruptEvent
     if (!__atomic_load_n(&self->gpuDonePending, __ATOMIC_ACQUIRE))
         return;
     __atomic_store_n(&self->gpuDonePending, false, __ATOMIC_RELAXED);
+    self->flushFlipVerdictLog();
     self->finishGpuSwap(__atomic_load_n(&self->gpuStatus, __ATOMIC_RELAXED));
 }

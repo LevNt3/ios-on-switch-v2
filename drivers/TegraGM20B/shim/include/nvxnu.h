@@ -173,17 +173,30 @@ void *nvxnu_pool_base_va(void);
 void *nvxnu_vmap(const nvxnu_u64 *pas, nvxnu_u32 count);
 void nvxnu_vunmap(void *va);
 void nvxnu_dcache_clean(const void *va, nvxnu_u64 size);
+void nvxnu_dcache_inval(const void *va, nvxnu_u64 size);
 void nvxnu_dcache_clean_inval(const void *va, nvxnu_u64 size);
 /* clean+invalidate [pa, pa + size) (one page at most) through the physical aperture; no-op outside the kernel's RAM */
 void nvxnu_dcache_clean_inval_pa(nvxnu_u64 pa, nvxnu_u64 size);
 /* the same over `count` 4 KiB pages, with one barrier pair for the whole list instead of one per page */
+void nvxnu_dcache_clean_pages(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_inval_pages(const nvxnu_u64 *pas, nvxnu_u32 count);
 void nvxnu_dcache_clean_inval_pages(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_clean_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_inval_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_clean_inval_pages_lines(const nvxnu_u64 *pas, nvxnu_u32 count);
+void nvxnu_dcache_sync(void);
 
 /* A user raw map whose page-table writes the GPU orders (SwitchGpuVmMap.h, under its VM lock): between begin and end, on the
  * calling thread only, nvkm skips the L2 invalidate after page-table writes and the MMU TLB invalidate. */
 unsigned nvxnu_gpu_ordered_begin(void);
 void nvxnu_gpu_ordered_end(unsigned scope);
 int nvxnu_gpu_ordered(void);
+int nvxnu_pt_quarantine_ready(void);
+int nvxnu_pt_quarantine_flush(void (*fn)(void *arg, int status), void *arg);
+void nvxnu_mmu_invalidate_all(void);
+void nvxnu_mmu_invalidate_all_locked(void);
+void nvxnu_tags_clear_schedule(void);
+nvxnu_u64 nvxnu_current_thread(void);
 
 /* the system's page faults so far (every vm_fault) and the zero-filled ones among them (XNU's vm_stat counters); with the
  * kernel's user-fault timing, the user faults handled so far, their total time and the longest since the last call (ns) */
@@ -210,6 +223,8 @@ void nvxnu_irq_start(void);
 /* System sleep: nvxnu_irq_suspend() before the GPU's power goes (both lines masked, no pass reads the GPU from then on,
  * nvxnu_idle() no longer looks at PMC); nvxnu_irq_resume() once it is back, before nvkm arms its interrupts. */
 void nvxnu_irq_suspend(void);
+int nvxnu_irq_is_off(void);
+void nvxnu_irq_drain(void);
 /* Returns once no interrupt pass that began before the call is still running. Thread context, no lock the pass takes. */
 void nvxnu_pass_barrier(void);
 /* fn(arg) inside the interrupt work loop's gate, so never beside a pass or another such call; on the work loop itself at

@@ -28,9 +28,13 @@ def _gcc(ctx):
 def _payload_impl(ctx):
     hekate = ctx.attr._hekate_root.label.workspace_root
     includes = [hekate + "/bdk", ctx.label.package, hekate + "/bootloader"]
-    headers = ctx.files.hdrs + ctx.files._hekate_headers
+    bdk_headers = depset(
+        [f for f in ctx.files._hekate_headers if f.extension in ("h", "inl")] + ctx.files.bdk_hdrs,
+    )
+    first_party_headers = depset(ctx.files.hdrs, transitive = [bdk_headers])
+    toolchain = depset(ctx.files._toolchain)
     objects = []
-    for src in ctx.files.srcs + ctx.files._hekate_srcs:
+    for src, header_set in [(s, first_party_headers) for s in ctx.files.srcs] + [(s, bdk_headers) for s in ctx.files._hekate_srcs]:
         obj = ctx.actions.declare_file("{}_objs/{}/{}.o".format(ctx.label.name, src.dirname.replace("/", "_"), src.basename))
         args = ctx.actions.args()
         args.add_all(COPTS)
@@ -44,8 +48,8 @@ def _payload_impl(ctx):
         ctx.actions.run(
             executable = _gcc(ctx),
             arguments = [args],
-            inputs = depset([src] + headers),
-            tools = ctx.files._toolchain,
+            inputs = depset([src], transitive = [header_set]),
+            tools = toolchain,
             outputs = [obj],
             mnemonic = "BpmpCompile",
             progress_message = "Compiling %s for the BPMP" % src.short_path,
@@ -66,7 +70,7 @@ def _payload_impl(ctx):
         executable = _gcc(ctx),
         arguments = [args],
         inputs = objects + [ctx.file._link_script],
-        tools = ctx.files._toolchain,
+        tools = toolchain,
         outputs = [elf],
         mnemonic = "BpmpLink",
         progress_message = "Linking %{output}",
@@ -77,7 +81,7 @@ def _payload_impl(ctx):
         executable = ctx.executable._objcopy,
         arguments = ["-S", "-O", "binary", elf.path, out.path],
         inputs = [elf],
-        tools = ctx.files._toolchain,
+        tools = [ctx.executable._objcopy],
         outputs = [out],
         mnemonic = "BpmpObjcopy",
         progress_message = "Writing %{output}",
@@ -89,6 +93,7 @@ hekate_payload = rule(
     attrs = {
         "srcs": attr.label_list(allow_files = [".c"], mandatory = True),
         "hdrs": attr.label_list(allow_files = [".h"]),
+        "bdk_hdrs": attr.label_list(allow_files = [".h"], doc = "headers the upstream BDK includes directly (GFX_INC, FFCFG_INC)"),
         "out": attr.output(mandatory = True),
         "wrap": attr.string_list(doc = "symbols linked with --wrap (the payload defines __wrap_<symbol>)"),
         "_hekate_srcs": attr.label(default = ":bdk_sources"),

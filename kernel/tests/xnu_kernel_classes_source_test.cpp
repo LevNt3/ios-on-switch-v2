@@ -7,16 +7,15 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
-#include <fstream>
 #include <initializer_list>
-#include <sstream>
 #include <string>
 #include <vector>
 
-#include "bazel/testing/source_text.h"
+#include "kernel/tests/test_text.h"
 
 using switch_ios::test::Body;
 using switch_ios::test::Count;
+using switch_ios::test::ReadFile;
 using switch_ios::test::SourceText;
 using testing::HasSubstr;
 using testing::Not;
@@ -36,14 +35,6 @@ std::vector<std::filesystem::path> sources()
         }
     }
     return found;
-}
-
-std::string text(const std::filesystem::path &path)
-{
-    std::ifstream in(path);
-    std::stringstream buffer;
-    buffer << in.rdbuf();
-    return buffer.str();
 }
 
 // The offsets of `steps` in `body`, in order; npos for a step missing or out of order.
@@ -80,7 +71,7 @@ TEST(XnuKernelClasses, NoDriverRegistersClassesItself)
     ASSERT_GT(files.size(), 100u);
     unsigned registering = 0;
     for (const auto &path : files) {
-        const std::string source = text(path);
+        const std::string source = ReadFile(path);
         EXPECT_THAT(source, Not(HasSubstr("OSMetaClass::preModLoad("))) << path;
         EXPECT_THAT(source, Not(HasSubstr("OSMetaClass::postModLoad("))) << path;
         if (source.find("switch_kernel_classes(") != std::string::npos)

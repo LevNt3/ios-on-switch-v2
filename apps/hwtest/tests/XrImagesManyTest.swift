@@ -1,5 +1,6 @@
 import CoreVideo
 import Foundation
+import HWTestCommon
 import HWTestCore
 import HWTestGPU
 import HWTestKit
@@ -22,65 +23,42 @@ struct XrImagesManyTest: HWTest {
     static let word: UInt32 = 0x27f8_0100, alpha: UInt8 = 191
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            var paths: [String] = [], written: [String] = []
-            var wordsOff = 0, alphaOff = 0
-            for count in Self.counts {
-                let (path, texels) = try await Self.written(gpu, count)
-                paths.append(path)
-                guard let texels else { continue }
-                written.append(String(texels.filter { $0.allSatisfy { $0 == Self.texel } }.count))
-                for t in texels.joined() {
-                    wordsOff += UInt32(t & 0xffff_ffff) == Self.word ? 0 : 1
-                    alphaOff += UInt8(t >> 32) == Self.alpha ? 0 : 1
+        try await FacadeRun.judged { gpu, metrics, checks in
+            do {
+                var paths: [String] = [], written: [String] = []
+                var wordsOff = 0, alphaOff = 0
+                for count in Self.counts {
+                    let (path, texels) = try await Self.written(gpu, count)
+                    paths.append(path)
+                    guard let texels else { continue }
+                    written.append(String(texels.filter { $0.allSatisfy { $0 == Self.texel } }.count))
+                    for t in texels.joined() {
+                        wordsOff += UInt32(t & 0xffff_ffff) == Self.word ? 0 : 1
+                        alphaOff += UInt8(t >> 32) == Self.alpha ? 0 : 1
+                    }
                 }
+                let failed = paths.filter { $0.hasPrefix("error:") }
+                metrics.set("status", failed.count)
+                metrics.set("path", paths.joined(separator: "/"))
+                metrics.set("textures_written", written.joined(separator: "/"))
+                metrics.set("words_off", wordsOff)
+                metrics.set("alpha_off", alphaOff)
+                checks.append(("both passes complete", failed.isEmpty))
+                checks.append(("every texture holds the write", written == Self.counts.map(String.init)))
+            } catch {
+                checks.append(("\(GPU.describe(error))", false))
             }
-            let failed = paths.filter { $0.hasPrefix("error:") }
-            metrics.set("status", failed.count)
-            metrics.set("path", paths.joined(separator: "/"))
-            metrics.set("textures_written", written.joined(separator: "/"))
-            metrics.set("words_off", wordsOff)
-            metrics.set("alpha_off", alphaOff)
-            checks.append(("both passes complete", failed.isEmpty))
-            checks.append(("every texture holds the write", written == Self.counts.map(String.init)))
-        } catch {
-            checks.append(("\(GPU.describe(error))", false))
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static let texel = UInt64(alpha) << 32 | UInt64(word)
 
     static func image(_ gpu: GPU) throws -> (CVPixelBuffer, MTLTexture) {
-        var made: CVPixelBuffer?
-        let attributes: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
-        guard
-            CVPixelBufferCreate(
-                nil, side, side, kCVPixelFormatType_30RGBLE_8A_BiPlanar, attributes as CFDictionary, &made
-            )
-            == kCVReturnSuccess, let buffer = made,
-            let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
-        else { throw TestFailure("no b3a8 pixel buffer") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: XRTwoPlaneTest.format, width: side, height: side, mipmapped: false
-        )
-        descriptor.usage = [.shaderRead, .shaderWrite]
-        descriptor.storageMode = .shared
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-            throw TestFailure("no 550 storage texture over the b3a8 surface")
-        }
-        return (buffer, texture)
+        guard let pair = YcbcrTargetTest.surfaceTexture(
+            gpu, fourcc: kCVPixelFormatType_30RGBLE_8A_BiPlanar, format: XRTwoPlaneTest.format.rawValue,
+            width: side, height: side, usage: [.shaderRead, .shaderWrite], storage: .shared, metalCompatibility: false
+        ) else { throw TestFailure("no 550 storage texture over the b3a8 surface") }
+        return pair
     }
 
     /// The pass's path, and each texture's texels (the alpha byte above the word) when it completed
@@ -89,11 +67,7 @@ struct XrImagesManyTest: HWTest {
         let colour = try gpu.texture(.bgra8Unorm, side, side)
         let state = try gpu.render(fragment: "xr_write_sixteen", format: .bgra8Unorm)
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(colour, load: .dontCare))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

@@ -1,35 +1,56 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <vector>
 
-using IOReturn = int32_t;
-using IOOptionBits = uint32_t;
-using IOByteCount = uint64_t;
-using IODirection = uint32_t;
-using addr64_t = uint64_t;
-using vm_size_t = size_t;
-using vm_map_address_t = uintptr_t;
-using mach_vm_address_t = uint64_t;
-using ppnum_t = uint32_t;
-using boolean_t = int;
-using task_t = void *;
+#include "kits/SwitchTestStubs/SwitchTestMutexLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestThreadCall.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
 
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnBadArgument = -536870206;
-constexpr IOReturn kIOReturnNoMemory = -536870211;
-constexpr IOReturn kIOReturnUnsupported = -536870201;
-constexpr IOReturn kIOReturnIOError = -536870187;
+namespace native_aes_stub {
+inline std::mutex gThreadCallPauseMu;
+inline std::condition_variable gThreadCallPauseCv;
+inline bool gThreadCallPaused = false;
+inline std::atomic<unsigned> gDescriptorsAlive{0};
 
-constexpr IODirection kIODirectionNone = 0;
-constexpr IODirection kIODirectionIn = 1;
-constexpr IODirection kIODirectionOut = 2;
-constexpr IODirection kIODirectionOutIn = 3;
-constexpr IOOptionBits kIOMemoryMapperNone = 0x8000;
+inline void setThreadCallPaused(bool paused)
+{
+    {
+        const std::lock_guard<std::mutex> guard(gThreadCallPauseMu);
+        gThreadCallPaused = paused;
+    }
+    if (!paused)
+        gThreadCallPauseCv.notify_all();
+}
+
+inline const bool gInitHooks = [] {
+    switch_test_thread_call::gBeforeRun = [](thread_call_t call, std::unique_lock<std::mutex> &lock) {
+        std::unique_lock<std::mutex> pauseLock(gThreadCallPauseMu);
+        if (gThreadCallPaused && !call->shutdown.load(std::memory_order_acquire)) {
+            lock.unlock();
+            gThreadCallPauseCv.wait(pauseLock, [call] {
+                return !gThreadCallPaused || call->shutdown.load(std::memory_order_acquire);
+            });
+            pauseLock.unlock();
+            lock.lock();
+        }
+    };
+    switch_test_thread_call::gOnFreeNotify = [] {
+        {
+            const std::lock_guard<std::mutex> pauseGuard(gThreadCallPauseMu);
+        }
+        gThreadCallPauseCv.notify_all();
+    };
+    return true;
+}();
+}  // namespace native_aes_stub
 
 constexpr uint64_t PAGE_SHIFT = 12;
 constexpr uint64_t PAGE_SIZE = 1ull << PAGE_SHIFT;
@@ -38,30 +59,6 @@ constexpr uint64_t PAGE_MASK = PAGE_SIZE - 1;
 inline uint64_t atop_64(uint64_t pa)
 {
     return pa >> PAGE_SHIFT;
-}
-
-struct IOLock {
-    std::mutex mutex;
-};
-
-inline IOLock *IOLockAlloc()
-{
-    return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-    delete lock;
-}
-
-inline void IOLockLock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.lock();
-}
-
-inline void IOLockUnlock(IOLock *lock) __attribute__((no_thread_safety_analysis))
-{
-    lock->mutex.unlock();
 }
 
 inline void cc_clear(size_t len, void *dst)
@@ -184,16 +181,24 @@ public:
         return done;
     }
 
+    void retain()
+    {
+        retainCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void release()
     {
-        if (heapOwned)
+        if (retainCount.fetch_sub(1, std::memory_order_acq_rel) == 1 && heapOwned) {
+            native_aes_stub::gDescriptorsAlive.fetch_sub(1, std::memory_order_acq_rel);
             delete this;
+        }
     }
 
     std::vector<Segment> segments;
     uint64_t total = 0;
     unsigned prepareCalls = 0;
     unsigned completeCalls = 0;
+    std::atomic<int> retainCount{1};
     bool heapOwned = false;
 };
 
@@ -204,6 +209,26 @@ public:
     virtual bool start(IOService *)
     {
         return true;
+    }
+
+    virtual void stop(IOService *)
+    {
+        ++stopCalls;
+    }
+
+    virtual void free()
+    {
+        ++freeCalls;
+    }
+
+    void retain()
+    {
+        retainCount.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void release()
+    {
+        retainCount.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     virtual IOWorkLoop *getWorkLoop() const
@@ -221,6 +246,10 @@ public:
 
     void registerService()
     {}
+
+    std::atomic<int> retainCount{1};
+    unsigned stopCalls = 0;
+    unsigned freeCalls = 0;
 };
 
 enum IOAESOperation : uint32_t {
@@ -251,9 +280,6 @@ public:
                                 IOAESOperation, IOAESKeyData *, unsigned long long, unsigned long long, IOAESCompletion,
                                 void *) = 0;
 };
-
-#define OSDeclareDefaultStructors(cls)
-#define OSDefineMetaClassAndStructors(cls, super)
 
 struct aes_encrypt_ctx {
     uint8_t key[32];

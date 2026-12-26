@@ -109,13 +109,15 @@ struct MetalTextureViewTest: HWTest {
         }
         let read = [UInt8](UnsafeRawBufferPointer(start: words.contents(), count: size * size * 4))
 
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: size, height: size, mipmapped: true
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .rgba8Unorm,
+            size,
+            size,
+            mipmapped: true,
+            usage: [.shaderRead],
+            storage: .private,
+            arrayLength: 2
         )
-        descriptor.textureType = .type2DArray
-        descriptor.arrayLength = 2
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .private
         guard let array = gpu.device.makeTexture(descriptor: descriptor) else {
             return .fail("2D array texture returned nil").onRawPath(gpu)
         }
@@ -129,19 +131,7 @@ struct MetalTextureViewTest: HWTest {
                 pixelFormat: .rgba8Unorm, textureType: .type2D, levels: 1 ..< 2, slices: 1 ..< 2
             )
         else { return .fail("level/slice view returned nil").onRawPath(gpu) }
-        let floats = try gpu.buffer(8 * 8 * 16)
-        let readFloat = try gpu.compute("read_float_texture")
-        try await gpu.run { commands in
-            let encoder = commands.makeComputeCommandEncoder()!
-            encoder.setComputePipelineState(readFloat)
-            encoder.setTexture(view, index: 0)
-            encoder.setBuffer(floats, offset: 0, index: 0)
-            encoder.dispatchThreads(
-                MTLSize(width: 8, height: 8, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1)
-            )
-            encoder.endEncoding()
-        }
-        let texels = floats.contents().bindMemory(to: SIMD4<Float>.self, capacity: 64)
+        let texels = try await gpu.texels(view)
         let viewWrong = (0 ..< 64).filter { index in
             (0 ..< 4).contains { Int((texels[index][$0] * 255).rounded()) != Int(level1[index * 4 + $0]) }
         }.count
@@ -173,11 +163,13 @@ struct MetalIOSurfaceTest: HWTest {
         guard let surface = IOSurface(properties: properties) else {
             return .fail("IOSurface creation failed").onRawPath(gpu)
         }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: size, height: size, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            size,
+            size,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0
@@ -185,12 +177,7 @@ struct MetalIOSurfaceTest: HWTest {
         else { return .fail("makeTexture(iosurface:) returned nil").onRawPath(gpu) }
 
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, texture, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
         }
         surface.lock(options: .readOnly, seed: nil)
         let cpuSees = Array(
@@ -208,7 +195,7 @@ struct MetalIOSurfaceTest: HWTest {
             }
         }
         surface.unlock(options: [], seed: nil)
-        let gpuSees = try await readTexels(gpu, texture)
+        let gpuSees = try await gpu.texels(texture)
         let surfaceWrong = (0 ..< (size * size)).filter { index in
             let (x, y) = (index % size, index / size)
             return unorm8(gpuSees[index]) != [y, x, 0x40, 255]
@@ -230,26 +217,6 @@ struct MetalIOSurfaceTest: HWTest {
 
     func unorm8(_ texel: SIMD4<Float>) -> [Int] { (0 ..< 4).map { Int((texel[$0] * 255).rounded()) } }
 
-    func readTexels(_ gpu: GPU, _ texture: MTLTexture) async throws -> [SIMD4<Float>] {
-        let count = texture.width * texture.height
-        let out = try gpu.buffer(count * 16)
-        let pipeline = try gpu.compute("read_float_texture")
-        try await gpu.run { commands in
-            let encoder = commands.makeComputeCommandEncoder()!
-            encoder.setComputePipelineState(pipeline)
-            encoder.setTexture(texture, index: 0)
-            encoder.setBuffer(out, offset: 0, index: 0)
-            encoder.dispatchThreads(
-                MTLSize(width: texture.width, height: texture.height, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1)
-            )
-            encoder.endEncoding()
-        }
-        return Array(
-            UnsafeBufferPointer(start: out.contents().bindMemory(to: SIMD4<Float>.self, capacity: count), count: count)
-        )
-    }
-
     /// The pattern in an NV12 CVPixelBuffer, read on the GPU through r8 and rg8 plane textures; every luma and chroma
     /// sample must match the buffer's own bytes.
     func checkNV12(_ gpu: GPU) async throws -> Int {
@@ -268,7 +235,7 @@ struct MetalIOSurfaceTest: HWTest {
             guard status == kCVReturnSuccess, let cvTexture, let texture = CVMetalTextureGetTexture(cvTexture) else {
                 throw TestFailure("plane \(plane) texture: \(status)")
             }
-            let texels = try await readTexels(gpu, texture)
+            let texels = try await gpu.texels(texture)
             CVPixelBufferLockBaseAddress(pixels, .readOnly)
             let base = CVPixelBufferGetBaseAddressOfPlane(pixels, plane)!
             let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane)

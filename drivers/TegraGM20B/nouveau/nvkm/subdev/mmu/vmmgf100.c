@@ -22,6 +22,7 @@
 #include "vmm.h"
 
 #include <subdev/fb.h>
+#include <subdev/instmem.h>
 #include <subdev/ltc.h>
 #include <subdev/timer.h>
 
@@ -197,6 +198,9 @@ gf100_vmm_invalidate(struct nvkm_vmm *vmm, u32 type)
 	struct nvkm_device *device = vmm->mmu->subdev.device;
 	struct nvkm_mmu_pt *pd = vmm->pd->pt[0];
 	u64 addr = 0;
+
+	/* L2 invalidation of batched PTE/PDE writes must complete before MMU TLB invalidate. */
+	nvkm_instobj_batch_sync(device);
 
 	mutex_lock(&vmm->mmu->mutex);
 	/* Looks like maybe a "free flush slots" counter, the

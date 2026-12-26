@@ -46,7 +46,8 @@ ldc_per_draw(struct split *s, nir_intrinsic_instr *ldc)
    case NVK_CBUF_TYPE_SHADER_DATA:
       return true;
    case NVK_CBUF_TYPE_UBO_DESC:
-      return switch_nvk_cbuf_code(c) != 7;
+      return c->desc_set == 0 && (c->desc_offset % 16) == 0 &&
+             c->desc_offset / 16 <= UINT16_MAX;
    case NVK_CBUF_TYPE_ROOT_DESC: {
       if (!nir_src_is_const(ldc->src[1]))
          return false;
@@ -81,6 +82,8 @@ instr_per_draw(struct split *s, nir_instr *instr)
 static bool
 stays_in_fragment(const nir_instr *instr)
 {
+   if (instr->type == nir_instr_type_phi)
+      return false;
    if (instr->type != nir_instr_type_alu)
       return true;
    const nir_op op = nir_instr_as_alu(instr)->op;
@@ -89,11 +92,48 @@ stays_in_fragment(const nir_instr *instr)
 }
 
 static bool
+cf_list_has_jump(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_jump(&nif->then_list) ||
+             cf_list_has_jump(&nif->else_list))
+            return true;
+      } else if (node->type == nir_cf_node_loop) {
+         if (cf_list_has_jump(&nir_cf_node_as_loop(node)->body))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+if_has_per_pixel(const struct split *s, nir_if *nif)
+{
+   nir_foreach_block_in_cf_node(block, &nif->cf_node) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def == NULL || !def_per_draw(s, def))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 read_per_pixel(const struct split *s, nir_def *def)
 {
    nir_foreach_use_including_if(src, def) {
-      if (nir_src_is_if(src))
-         return true;
+      if (nir_src_is_if(src)) {
+         nir_if *nif = nir_src_use_if(src);
+         if (!_mesa_set_search(s->per_draw_ifs, nif) || if_has_per_pixel(s, nif))
+            return true;
+         continue;
+      }
       nir_def *user = nir_instr_def(nir_src_use_instr(src));
       if (user == NULL || !def_per_draw(s, user))
          return true;
@@ -136,16 +176,66 @@ choose_frontier(struct split *s, nir_def *def)
    return add_frontier(s, def);
 }
 
+static bool
+phi_per_draw(const struct split *s, nir_phi_instr *phi)
+{
+   if (exec_list_length(&phi->srcs) != 2)
+      return false;
+   nir_foreach_phi_src(src, phi) {
+      if (!def_per_draw(s, src->src.ssa))
+         return false;
+   }
+   return true;
+}
+
+static void
+classify_cf_list(struct split *s, struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_cf_node *prev = nir_cf_node_prev(node);
+         const bool merge_of_per_draw_if =
+            prev != NULL && prev->type == nir_cf_node_if &&
+            _mesa_set_search(s->per_draw_ifs, nir_cf_node_as_if(prev)) != NULL;
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def == NULL)
+               continue;
+            if (instr->type == nir_instr_type_phi) {
+               if (merge_of_per_draw_if &&
+                   phi_per_draw(s, nir_instr_as_phi(instr)))
+                  BITSET_SET(s->per_draw, def->index);
+            } else if (instr_per_draw(s, instr)) {
+               BITSET_SET(s->per_draw, def->index);
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (def_per_draw(s, nif->condition.ssa) &&
+             !cf_list_has_jump(&nif->then_list) &&
+             !cf_list_has_jump(&nif->else_list))
+            _mesa_set_add(s->per_draw_ifs, nif);
+         classify_cf_list(s, &nif->then_list);
+         classify_cf_list(s, &nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop:
+         classify_cf_list(s, &nir_cf_node_as_loop(node)->body);
+         break;
+      default:
+         UNREACHABLE("unknown cf node");
+      }
+   }
+}
+
 static void
 classify(struct split *s)
 {
-   nir_foreach_block(block, s->impl) {
-      nir_foreach_instr(instr, block) {
-         nir_def *def = nir_instr_def(instr);
-         if (def != NULL && instr_per_draw(s, instr))
-            BITSET_SET(s->per_draw, def->index);
-      }
-   }
+   classify_cf_list(s, &s->impl->body);
 }
 
 static bool
@@ -170,21 +260,63 @@ mark_computed_src(nir_src *src, void *data)
    return true;
 }
 
+static bool
+mark_computed_cf_list(struct split *s, struct exec_list *list)
+{
+   bool any = false;
+   foreach_list_typed_reverse(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr_reverse(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def == NULL || !BITSET_TEST(s->computed, def->index))
+               continue;
+            nir_foreach_src(instr, mark_computed_src, s);
+            if (instr->type == nir_instr_type_alu)
+               s->computed_instrs++;
+            any = true;
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool merge_phi_computed = false;
+         nir_block *after = nir_cf_node_as_block(nir_cf_node_next(node));
+         nir_foreach_phi(phi, after) {
+            if (BITSET_TEST(s->computed, phi->def.index)) {
+               merge_phi_computed = true;
+               break;
+            }
+         }
+         bool in_else = mark_computed_cf_list(s, &nif->else_list);
+         bool in_then = mark_computed_cf_list(s, &nif->then_list);
+         if (_mesa_set_search(s->per_draw_ifs, nif) &&
+             (in_then || in_else || merge_phi_computed)) {
+            _mesa_set_add(s->computed_ifs, nif);
+            BITSET_SET(s->computed, nif->condition.ssa->index);
+            any = true;
+         } else if (in_then || in_else) {
+            any = true;
+         }
+         break;
+      }
+      case nir_cf_node_loop:
+         any |= mark_computed_cf_list(s, &nir_cf_node_as_loop(node)->body);
+         break;
+      default:
+         UNREACHABLE("unknown cf node");
+      }
+   }
+   return any;
+}
+
 static void
 mark_computed(struct split *s)
 {
    memcpy(s->computed, s->frontier,
           BITSET_WORDS(s->impl->ssa_alloc) * sizeof(BITSET_WORD));
-   nir_foreach_block_reverse(block, s->impl) {
-      nir_foreach_instr_reverse(instr, block) {
-         nir_def *def = nir_instr_def(instr);
-         if (def == NULL || !BITSET_TEST(s->computed, def->index))
-            continue;
-         nir_foreach_src(instr, mark_computed_src, s);
-         if (instr->type == nir_instr_type_alu)
-            s->computed_instrs++;
-      }
-   }
+   mark_computed_cf_list(s, &s->impl->body);
 }
 
 static void
@@ -226,11 +358,15 @@ rewrite_fragment(struct split *s, void *mem)
    }
    nir_builder b = nir_builder_create(s->impl);
    for (unsigned i = 0; i < n; i++) {
-      b.cursor = nir_after_instr(nir_def_instr(defs[i]));
+      nir_instr *parent = nir_def_instr(defs[i]);
+      b.cursor = parent->type == nir_instr_type_phi
+                    ? nir_after_phis(parent->block)
+                    : nir_after_instr(parent);
       read_frontier(s, &b, defs[i]);
    }
    nir_progress(true, s->impl, nir_metadata_control_flow);
    nir_opt_dce(s->fs);
+   nir_opt_dead_cf(s->fs);
    nir_validate_shader(s->fs, "switch split fragment");
 }
 
@@ -272,6 +408,8 @@ switch_nvk_split_nir(const nir_shader *fs, const struct nvk_cbuf_map *map,
    s.per_draw = rzalloc_array(mem, BITSET_WORD, words);
    s.frontier = rzalloc_array(mem, BITSET_WORD, words);
    s.computed = rzalloc_array(mem, BITSET_WORD, words);
+   s.per_draw_ifs = _mesa_pointer_set_create(mem);
+   s.computed_ifs = _mesa_pointer_set_create(mem);
    s.slot = rzalloc_array(mem, uint32_t, s.impl->ssa_alloc);
 
    classify(&s);

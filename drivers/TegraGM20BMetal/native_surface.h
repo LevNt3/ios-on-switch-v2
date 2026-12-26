@@ -22,12 +22,12 @@ inline uint32_t surfaceSeed(const Import &import)
     return IOSurfaceGetSeed(static_cast<IOSurfaceRef>(const_cast<void *>(import.owner)));
 }
 
-const Texture *Device::nativeRead(const Texture &source, NativeSurface *&owner, int &error)
+template <bool Writable> const Texture *Device::nativeAccess(const Texture &source, NativeSurface *&owner, int &error)
 {
     owner = nullptr;
     if (!k_.exactJobs() || !source.import || source.nativePlane == ~0u || source.chain || source.layers != 1 ||
         source.depth != 1 || source.samples != 1 || source.blockW != 1 || source.blockH != 1 ||
-        source.type != fx::kTexTwoD)
+        source.type != fx::kTexTwoD || (Writable && !source.renderable && !source.shadowTarget))
         return &source;
     uint32_t swizzle = 0;
     memcpy(&swizzle, source.swizzle, sizeof swizzle);
@@ -38,28 +38,42 @@ const Texture *Device::nativeRead(const Texture &source, NativeSurface *&owner, 
     const uint32_t seed = surfaceSeed(import);
     NativeSurface *surface = import.native;
     // The submit worker alone changes this cache; the retained source prevents final import release.
-    if (surface && surface->seed == seed) {
+    if (surface && (!Writable || surface->writable) && surface->seed == seed) {
         const auto found = surface->textures.find(key);
-        if (found != surface->textures.end()) {
+        if (found != surface->textures.end() && (!Writable || found->second.renderable)) {
             owner = surface;
             return &found->second;
         }
     }
     std::lock_guard<gm20b::Mutex> lock(lock_);
-    if (surface && surface->seed != seed) {
+    if (surface && ((Writable && !surface->writable) || surface->seed != seed)) {
         uncacheNative(import, nativeStale_);
         surface = nullptr;
     }
     if (!surface) {
         auto made = std::make_unique<NativeSurface>();
-        made->seed = seed;
-        const int result = k_.nativeSurfaceView(import.bo, made->bo, made->layout);
+        const int result = k_.nativeSurfaceView(import.bo, made->bo, made->layout, Writable);
+        if constexpr (Writable) {
+            if (result == kIOReturnBadArgument || result == kIOReturnUnsupported)
+                return &source;
+        }
         if (result != KERN_SUCCESS) {
             error = result;
             return &source;
         }
         if (!made->bo.handle)
             return &source;
+        if constexpr (Writable) {
+            if (made->layout.kind != TGM_LAYOUT_KIND) {
+                k_.free(made->bo);
+                return &source;
+            }
+            // First writable publication moves the surface seed from 0 to 1.
+            made->seed = surfaceSeed(import);
+            made->writable = true;
+        } else {
+            made->seed = seed;
+        }
         made->generation = ++nativeGeneration_;
         surface = made.get();
         nativeSurfaces_.push_back(std::move(made));
@@ -82,9 +96,10 @@ const Texture *Device::nativeRead(const Texture &source, NativeSurface *&owner, 
         texture.va = surface->bo.va + plane.offset;
         texture.pitch = plane.pitch;
         texture.layerBytes = plane.bytes;
-        texture.blockLinear = surface->layout.kind == TGM_LAYOUT_KIND;
+        texture.blockLinear = Writable ? true : (surface->layout.kind == TGM_LAYOUT_KIND);
         texture.blockHeight = uint8_t(plane.block_height_log2);
-        texture.renderable = surface->writable && texture.blockLinear && (source.renderable || source.shadowTarget);
+        texture.renderable =
+            Writable ? true : (surface->writable && texture.blockLinear && (source.renderable || source.shadowTarget));
         memcpy(texture.swizzle, source.swizzle, sizeof texture.swizzle);
         if (!(texture.tic = allocTic())) {
             error = kIOReturnNoResources;
@@ -97,83 +112,14 @@ const Texture *Device::nativeRead(const Texture &source, NativeSurface *&owner, 
     return &found->second;
 }
 
+const Texture *Device::nativeRead(const Texture &source, NativeSurface *&owner, int &error)
+{
+    return nativeAccess<false>(source, owner, error);
+}
+
 const Texture *Device::nativeWrite(const Texture &source, NativeSurface *&owner, int &error)
 {
-    owner = nullptr;
-    if (!k_.exactJobs() || !source.import || source.nativePlane == ~0u || source.chain || source.layers != 1 ||
-        source.depth != 1 || source.samples != 1 || source.blockW != 1 || source.blockH != 1 ||
-        source.type != fx::kTexTwoD || (!source.renderable && !source.shadowTarget))
-        return &source;
-    uint32_t swizzle = 0;
-    memcpy(&swizzle, source.swizzle, sizeof swizzle);
-    const NativeSurface::Key key{source.nativePlane, source.width, source.height, source.format, swizzle};
-    Import &import = *source.import;
-    const uint32_t seed = surfaceSeed(import);
-    NativeSurface *surface = import.native;
-    if (surface && surface->writable && surface->seed == seed) {
-        const auto found = surface->textures.find(key);
-        if (found != surface->textures.end() && found->second.renderable) {
-            owner = surface;
-            return &found->second;
-        }
-    }
-    std::lock_guard<gm20b::Mutex> lock(lock_);
-    if (surface && (!surface->writable || surface->seed != seed)) {
-        uncacheNative(import, nativeStale_);
-        surface = nullptr;
-    }
-    if (!surface) {
-        auto made = std::make_unique<NativeSurface>();
-        const int result = k_.nativeSurfaceView(import.bo, made->bo, made->layout, true);
-        if (result == kIOReturnBadArgument || result == kIOReturnUnsupported)
-            return &source;
-        if (result != KERN_SUCCESS) {
-            error = result;
-            return &source;
-        }
-        if (!made->bo.handle)
-            return &source;
-        if (made->layout.kind != TGM_LAYOUT_KIND) {
-            k_.free(made->bo);
-            return &source;
-        }
-        // First writable publication moves the surface seed from 0 to 1.
-        made->seed = surfaceSeed(import);
-        made->writable = true;
-        made->generation = ++nativeGeneration_;
-        surface = made.get();
-        nativeSurfaces_.push_back(std::move(made));
-        import.native = surface;
-    }
-    if (!nativePlaneFits(surface->layout, source.nativePlane, source.width, source.height, source.bpp)) {
-        uncacheNative(import, nativeStale_);
-        return &source;
-    }
-    auto found = surface->textures.find(key);
-    if (found == surface->textures.end()) {
-        Texture texture;
-        if (!shape(source.width, source.height, source.format, texture)) {
-            error = kIOReturnBadArgument;
-            return &source;
-        }
-        const auto &plane = surface->layout.planes[source.nativePlane];
-        texture.nativeGeneration = surface->generation;
-        texture.va = surface->bo.va + plane.offset;
-        texture.pitch = plane.pitch;
-        texture.layerBytes = plane.bytes;
-        texture.blockLinear = true;
-        texture.blockHeight = uint8_t(plane.block_height_log2);
-        texture.renderable = true;
-        memcpy(texture.swizzle, source.swizzle, sizeof texture.swizzle);
-        if (!(texture.tic = allocTic())) {
-            error = kIOReturnNoResources;
-            return &source;
-        }
-        writeTic(texture);
-        found = surface->textures.emplace(key, texture).first;
-    }
-    owner = surface;
-    return &found->second;
+    return nativeAccess<true>(source, owner, error);
 }
 
 void Device::reapNativeSurfaces(std::vector<Bo> &detached, bool all)
@@ -288,6 +234,7 @@ void CommandBuffer::releaseNativeReads()
     nativeWrites_.clear();
 }
 
+#ifndef SWITCH_GM20B_INLINE_SET_TEXTURE
 void RenderEncoder::setTexture(int stage, uint32_t slot, const Texture *texture)
 {
     texture = cb_->readTexture(texture);
@@ -297,5 +244,6 @@ void RenderEncoder::setTexture(int stage, uint32_t slot, const Texture *texture)
         textureMoved(at, slot);
     }
 }
+#endif
 
 }  // namespace gm20b

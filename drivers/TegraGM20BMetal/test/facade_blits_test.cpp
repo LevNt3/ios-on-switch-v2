@@ -16,14 +16,7 @@ protected:
 
     static id<MTLTexture> texture(MTLPixelFormat format = MTLPixelFormatRGBA8Unorm, bool array = false)
     {
-        auto *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:32 height:32 mipmapped:YES];
-        d.storageMode = MTLStorageModePrivate;
-        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
-        if (array) {
-            d.textureType = MTLTextureType2DArray;
-            d.arrayLength = 2;
-        }
-        return [device newTextureWithDescriptor:d];
+        return harness::makeBlitTexture(device, format, 32, 32, true, array);
     }
 
     static id<MTLTexture> view(id<MTLTexture> parent)
@@ -40,41 +33,19 @@ protected:
                        NSUInteger slice = 0, NSUInteger offset = 0)
     {
         const NSUInteger w = 32 >> level;
-        [e copyFromBuffer:b
-                   sourceOffset:offset
-              sourceBytesPerRow:w * 4
-            sourceBytesPerImage:w * w * 4
-                     sourceSize:MTLSizeMake(w, w, 1)
-                      toTexture:t
-               destinationSlice:slice
-               destinationLevel:level
-              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        harness::blitUploadRect(e, b, t, w, w, 4, level, slice, offset);
     }
 
     static void read(id<MTLBlitCommandEncoder> e, id<MTLTexture> t, id<MTLBuffer> b, NSUInteger level = 1,
                      NSUInteger slice = 0, NSUInteger offset = 0)
     {
         const NSUInteger w = 32 >> level;
-        [e copyFromTexture:t
-                         sourceSlice:slice
-                         sourceLevel:level
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(w, w, 1)
-                            toBuffer:b
-                   destinationOffset:offset
-              destinationBytesPerRow:w * 4
-            destinationBytesPerImage:w * w * 4];
+        harness::blitReadRect(e, t, b, w, w, 4, level, slice, offset);
     }
 
     static void execute(id<MTLCommandBuffer> cb, uint32_t mipSteps = 0, bool empty = false)
     {
-        harness::EngineRun run;
-        ASSERT_NO_FATAL_FAILURE(harness::commitOnRaw(cb, run));
-        if (empty)
-            EXPECT_EQ(run.copies, 0u);
-        else
-            EXPECT_GT(run.copies, 0u);
-        EXPECT_EQ(run.twod, mipSteps);
+        harness::executeBlit(cb, mipSteps, empty);
     }
 };
 
@@ -302,31 +273,11 @@ TEST_F(FacadeBlits, BlitWholeCopiesAllViewLevels)
         memset(bytes + l * 4096, int(0x31 + l), 4096);
     auto cb = [[device newCommandQueue] commandBuffer];
     auto e = [cb blitCommandEncoder];
-    for (NSUInteger l = 0; l < 6; ++l) {
-        const NSUInteger w = 32 >> l;
-        [e copyFromBuffer:in
-                   sourceOffset:l * 4096
-              sourceBytesPerRow:w * 4
-            sourceBytesPerImage:w * w * 4
-                     sourceSize:MTLSizeMake(w, w, 1)
-                      toTexture:a
-               destinationSlice:0
-               destinationLevel:l
-              destinationOrigin:MTLOriginMake(0, 0, 0)];
-    }
+    for (NSUInteger l = 0; l < 6; ++l)
+        upload(e, in, a, l, 0, l * 4096);
     [e copyFromTexture:a toTexture:alias];
-    for (NSUInteger l = 0; l < 6; ++l) {
-        const NSUInteger w = 32 >> l;
-        [e copyFromTexture:b
-                         sourceSlice:0
-                         sourceLevel:l
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(w, w, 1)
-                            toBuffer:out
-                   destinationOffset:l * 4096
-              destinationBytesPerRow:w * 4
-            destinationBytesPerImage:w * w * 4];
-    }
+    for (NSUInteger l = 0; l < 6; ++l)
+        read(e, b, out, l, 0, l * 4096);
     [e endEncoding];
     execute(cb);
     for (NSUInteger l = 0; l < 6; ++l) {
@@ -355,43 +306,11 @@ TEST_F(FacadeBlits, NestedViewsKeepTheParentMipAndArraySlice)
     memset(static_cast<uint8_t *>(in.contents) + 64, 0xd2, 64);
     auto cb = [[device newCommandQueue] commandBuffer];
     auto e = [cb blitCommandEncoder];
-    [e copyFromBuffer:in
-               sourceOffset:0
-          sourceBytesPerRow:16
-        sourceBytesPerImage:64
-                 sourceSize:MTLSizeMake(4, 4, 1)
-                  toTexture:parent
-           destinationSlice:0
-           destinationLevel:3
-          destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [e copyFromBuffer:in
-               sourceOffset:64
-          sourceBytesPerRow:16
-        sourceBytesPerImage:64
-                 sourceSize:MTLSizeMake(4, 4, 1)
-                  toTexture:alias
-           destinationSlice:0
-           destinationLevel:1
-          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    harness::blitUploadRect(e, in, parent, 4, 4, 4, 3, 0, 0);
+    harness::blitUploadRect(e, in, alias, 4, 4, 4, 1, 0, 64);
     for (NSUInteger slice = 0; slice < 2; ++slice)
-        [e copyFromTexture:parent
-                         sourceSlice:slice
-                         sourceLevel:3
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(4, 4, 1)
-                            toBuffer:out
-                   destinationOffset:slice * 64
-              destinationBytesPerRow:16
-            destinationBytesPerImage:64];
-    [e copyFromTexture:alias
-                     sourceSlice:0
-                     sourceLevel:1
-                    sourceOrigin:MTLOriginMake(0, 0, 0)
-                      sourceSize:MTLSizeMake(4, 4, 1)
-                        toBuffer:out
-               destinationOffset:128
-          destinationBytesPerRow:16
-        destinationBytesPerImage:64];
+        harness::blitReadRect(e, parent, out, 4, 4, 4, 3, slice, slice * 64);
+    harness::blitReadRect(e, alias, out, 4, 4, 4, 1, 0, 128);
     [e endEncoding];
     execute(cb);
     EXPECT_EQ(memcmp(in.contents, out.contents, 128), 0);
@@ -552,6 +471,129 @@ TEST_F(FacadeBlits, StencilCopyTemporaryLivesWithTheRootAcrossViews)
     EXPECT_EQ(reused.va, temporary);
     gRM->raw->destroyTexture(reused);
     gRM->raw->destroyTexture(unrelated);
+}
+
+TEST_F(FacadeBlits, LargeBufferCopyUsesMultiLineLaunches)
+{
+    constexpr NSUInteger kWhole = 512u << 10, kTail = 37u;
+    id<MTLBuffer> src = [device newBufferWithLength:kWhole + kTail options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [device newBufferWithLength:kWhole + kTail options:MTLResourceStorageModeShared];
+    ASSERT_NE(src, nil);
+    ASSERT_NE(dst, nil);
+    auto *in = static_cast<uint8_t *>(src.contents);
+    for (NSUInteger i = 0; i < kWhole + kTail; ++i)
+        in[i] = uint8_t(i * 131 + (i >> 9) + 7);
+
+    memset(dst.contents, 0xaa, kWhole + kTail);
+    id<MTLCommandBuffer> cb = [[device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+    [e copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:kWhole];
+    [e endEncoding];
+    harness::EngineRun run;
+    ASSERT_NO_FATAL_FAILURE(harness::commitOnRaw(cb, run));
+    EXPECT_EQ(run.copies, 1u) << "512 KiB buffer copy must collapse into one 2D multi-line CE launch";
+    EXPECT_EQ(memcmp(src.contents, dst.contents, kWhole), 0);
+    EXPECT_EQ(static_cast<uint8_t *>(dst.contents)[kWhole], 0xaa);
+
+    memset(dst.contents, 0xbb, kWhole + kTail);
+    cb = [[device newCommandQueue] commandBuffer];
+    e = [cb blitCommandEncoder];
+    [e copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:kWhole + kTail];
+    [e endEncoding];
+    run = {};
+    ASSERT_NO_FATAL_FAILURE(harness::commitOnRaw(cb, run));
+    EXPECT_EQ(run.copies, 2u) << "512 KiB + 37 B must emit one multi-line launch plus one tail launch";
+    EXPECT_EQ(memcmp(src.contents, dst.contents, kWhole + kTail), 0);
+}
+
+TEST_F(FacadeBlits, BlockCompressedReplaceRegionSwizzlesThroughCopyEngine)
+{
+    struct Shape {
+        MTLPixelFormat format;
+        NSUInteger width, height, depth, layers, blockW, blockH, blockBytes;
+        bool mipmapped, volume;
+    };
+
+    for (const MTLStorageMode storageMode : {MTLStorageModeShared, MTLStorageModePrivate}) {
+        for (const Shape &s : {
+                 Shape{MTLPixelFormatASTC_4x4_LDR, 30, 22, 1, 1, 4, 4, 16, false, false},
+                 Shape{MTLPixelFormatBC1_RGBA, 32, 32, 1, 2, 4, 4, 8, true, false},
+                 Shape{MTLPixelFormatASTC_4x4_LDR, 16, 16, 3, 1, 4, 4, 16, false, true},
+             }) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+            d.pixelFormat = s.format;
+            d.width = s.width;
+            d.height = s.height;
+            d.depth = s.depth;
+            d.arrayLength = s.layers;
+            d.mipmapLevelCount = s.mipmapped ? 2 : 1;
+            d.textureType = s.volume ? MTLTextureType3D : (s.layers > 1 ? MTLTextureType2DArray : MTLTextureType2D);
+            d.storageMode = storageMode;
+            d.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> tex = [device newTextureWithDescriptor:d];
+            ASSERT_NE(tex, nil);
+            const gm20b::Texture &raw = ((SwitchMetalTexture *)tex)->_raw;
+
+            const NSUInteger level = s.mipmapped ? 1 : 0;
+            const NSUInteger slice = s.layers > 1 ? 1 : 0;
+            const NSUInteger levelW = std::max<NSUInteger>(1, s.width >> level);
+            const NSUInteger levelH = std::max<NSUInteger>(1, s.height >> level);
+            const NSUInteger blocksW = (levelW + s.blockW - 1) / s.blockW;
+            const NSUInteger blocksH = (levelH + s.blockH - 1) / s.blockH;
+            const NSUInteger rowBytes = blocksW * s.blockBytes;
+            const NSUInteger planeBytes = rowBytes * blocksH;
+            std::vector<uint8_t> src(planeBytes * s.depth);
+            for (size_t i = 0; i < src.size(); ++i)
+                src[i] = uint8_t(i * 29 + (i >> 7) * 53 + 11);
+
+            const size_t firstJob = kernel_model::model.jobs.size();
+            [tex replaceRegion:MTLRegionMake3D(0, 0, 0, levelW, levelH, s.depth)
+                   mipmapLevel:level
+                         slice:slice
+                     withBytes:src.data()
+                   bytesPerRow:rowBytes
+                 bytesPerImage:planeBytes];
+            ASSERT_GT(kernel_model::model.jobs.size(), firstJob) << "must submit an async CE transfer";
+            const size_t transferJob = kernel_model::model.jobs.size() - 1;
+            if (transferJob > firstJob) {
+                harness::EngineRun prefix;
+                ASSERT_NO_FATAL_FAILURE(harness::runEngines(firstJob, prefix));
+            }
+            harness::EngineRun run;
+            ASSERT_NO_FATAL_FAILURE(harness::runEngines(transferJob, run));
+            EXPECT_EQ(run.copies, s.depth);
+
+            const auto storage = raw.storageRange();
+            const uint8_t *gpuMem = kernel_model::model.host(storage.va, storage.bytes);
+            ASSERT_NE(gpuMem, nullptr);
+            gm20b::fx::MipChain layout;
+            if (s.volume) {
+                ASSERT_TRUE(gm20b::fx::volumeLayout(uint32_t(s.width), uint32_t(s.height), uint32_t(s.depth),
+                                                    uint32_t(d.mipmapLevelCount), uint32_t(s.blockBytes), false, layout,
+                                                    uint32_t(s.blockW), uint32_t(s.blockH)));
+                std::vector<uint8_t> got(src.size(), 0);
+                const uint32_t origin[3] = {0, 0, 0},
+                               size[3] = {uint32_t(blocksW), uint32_t(blocksH), uint32_t(s.depth)};
+                gm20b::fx::readVolume(layout, gpuMem, uint32_t(level), origin, size, got.data(), rowBytes, planeBytes);
+                EXPECT_EQ(got, src);
+            } else {
+                ASSERT_TRUE(gm20b::fx::blockChainLayout(
+                    uint32_t(s.width), uint32_t(s.height), uint32_t(d.mipmapLevelCount), uint32_t(s.layers),
+                    uint32_t(s.blockW), uint32_t(s.blockH), uint32_t(s.blockBytes), layout));
+                std::vector<uint8_t> got(src.size(), 0);
+                gm20b::fx::readElements(layout, gpuMem, uint32_t(slice), uint32_t(level), 0, 0, uint32_t(blocksW),
+                                        uint32_t(blocksH), got.data(), rowBytes);
+                EXPECT_EQ(got, src);
+            }
+
+            const uint32_t badOrigin[3] = {2, 0, 0}, badSize[3] = {4, 4, 1};
+            const size_t beforeBad = kernel_model::model.jobs.size();
+            EXPECT_EQ(gRM->raw->transferTexture(raw, uint32_t(level), uint32_t(slice), badOrigin, badSize, src.data(),
+                                                rowBytes, planeBytes, true, nullptr),
+                      gm20b::TextureTransferResult::Unsupported);
+            EXPECT_EQ(kernel_model::model.jobs.size(), beforeBad);
+        }
+    }
 }
 
 }  // namespace

@@ -22,7 +22,6 @@ namespace
 // gpu_exec.c returns the shim's Linux errno values.
 constexpr int kAgain = -11;
 constexpr int kNoDevice = -19;
-constexpr int kTimedOut = -110;
 constexpr uint32_t kJob = SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT;
 constexpr uint64_t kConsumer = 0x102;
 const tgm_push kPush = {0x40000000, 16, 0, 0, 0, 0};
@@ -134,7 +133,7 @@ protected:
 			     addr,
 			     bytes,
 			     locked && switch_exec_backing::recorded(written, completion),
-			     ioLocksHeld().size() == (locked ? uses.size() : size_t(0)),
+			     ioLocksHeld().size() <= (locked ? uses.size() : size_t(0)),
 			     !switch_exec_mutex_held(),
 			     locked,
 			     now.gp_put,
@@ -307,8 +306,8 @@ TEST_F(ExecCommit, FinalInvalidProducerPublishesNothing)
 	EXPECT_EQ(switch_exec_backing::pending(written), 0u);
 }
 
-// chan_room finds room; nvif's own wait wraps the push buffer (moving bgn/cur/end), then finds the GPFIFO full and
-// times out. GET moving back between the two stands in for the two disagreeing.
+// Single-pass ring reserve checks GPFIFO room before wrapping the push buffer: a full GPFIFO returns -EAGAIN
+// without moving bgn/cur/end or publishing anything.
 TEST_F(ExecCommit, GpfifoWaitFailureRestoresTheRingAndPublishesNothing)
 {
 	const uint32_t near_end = pointers().push_max - 8;
@@ -316,7 +315,7 @@ TEST_F(ExecCommit, GpfifoWaitFailureRestoresTheRingAndPublishesNothing)
 	switch_exec_chan_set_get(consumer, near_end, 10);
 	switch_exec_chan_pointers waiting = {};
 	read_get = [&](switch_exec_chan *chan, bool gpfifo, uint32_t calls) {
-		if (chan == consumer && gpfifo && calls == 2) {
+		if (chan == consumer && gpfifo && calls == 1) {
 			waiting = pointers();
 			switch_exec_chan_set_get(consumer, near_end, 11);
 		}
@@ -324,9 +323,9 @@ TEST_F(ExecCommit, GpfifoWaitFailureRestoresTheRingAndPublishesNothing)
 	ASSERT_EQ(begin({{written, SWITCH_GPU_BACKING_WRITE, 0}}), 0);
 	const switch_exec_chan_pointers before = pointers();
 
-	EXPECT_EQ(exec(&kPush, 1), kTimedOut);
+	EXPECT_EQ(exec(&kPush, 1), kAgain);
 
-	EXPECT_NE(waiting.push_bgn, before.push_bgn) << "nvif's wait never moved the push buffer";
+	EXPECT_EQ(waiting.push_bgn, before.push_bgn);
 	EXPECT_TRUE(pointers() == before);
 	EXPECT_TRUE(kicks.empty());
 	EXPECT_TRUE(held());

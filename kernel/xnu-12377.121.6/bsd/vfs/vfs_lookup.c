@@ -93,6 +93,7 @@
 #if CONFIG_MACF
 #include <security/mac_framework.h>
 #endif
+#include <switch/protection.h>
 #include <os/atomic_private.h>
 
 #include <sys/paths.h>
@@ -1100,7 +1101,7 @@ lookup_handle_rsrc_fork(vnode_t dp, struct nameidata *ndp, struct componentname 
 	}
 
 	nsflags = 0;
-	if (cnp->cn_flags & CN_RAW_ENCRYPTED) {
+	if ((cnp->cn_flags & CN_RAW_ENCRYPTED) && !switch_protection_volume(dp)) {
 		nsflags |= NS_GETRAWENCRYPTED;
 	}
 

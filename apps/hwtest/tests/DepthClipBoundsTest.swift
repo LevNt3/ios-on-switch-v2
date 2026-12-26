@@ -99,107 +99,59 @@ struct DepthClipBoundsTest: HWTest {
     """
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.n
         let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
-        func state(_ fragment: String) throws -> MTLRenderPipelineState {
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = library.makeFunction(name: "bounds_vertex")
-            descriptor.fragmentFunction = library.makeFunction(name: fragment)
-            descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-            descriptor.depthAttachmentPixelFormat = .depth32Float
-            return try gpu.device.makeRenderPipelineState(descriptor: descriptor)
-        }
-        let plain = try state("bounds_colour"), writing = try state("bounds_depth")
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .always
-        d.isDepthWriteEnabled = true
-        guard let always = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        let plain = try gpu.render(
+            library: library, vertex: "bounds_vertex", fragment: "bounds_colour", format: .rgba8Unorm,
+            depth: .depth32Float
+        )
+        let writing = try gpu.render(
+            library: library, vertex: "bounds_vertex", fragment: "bounds_depth", format: .rgba8Unorm,
+            depth: .depth32Float
+        )
+        let always = try gpu.depthStencil(.always, write: true)
         let colour = try gpu.texture(.rgba8Unorm, n, n)
         var paths: [String] = [], values: [String] = [], failures: [String] = []
-        for arm in Self.arms {
+        func measure(
+            clamp: Bool, range: (Double, Double), z: Float, bias: (Float, Float, Float), fragmentDepth: Float? = nil
+        ) async throws -> Double {
             let depth = try gpu.texture(.depth32Float, n, n, usage: [.renderTarget])
             let out = try gpu.buffer(n * n * 4)
             let path = try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = colour
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].storeAction = .store
-                p.depthAttachment.texture = depth
-                p.depthAttachment.loadAction = .clear
-                p.depthAttachment.clearDepth = 0.5
-                p.depthAttachment.storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: p)!
-                e.setRenderPipelineState(arm.fragmentDepth == nil ? plain : writing)
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(colour, depth: depth, clearDepth: 0.5))!
+                e.setRenderPipelineState(fragmentDepth == nil ? plain : writing)
                 e.setDepthStencilState(always)
                 e.setViewport(
                     MTLViewport(
-                        originX: 0, originY: 0, width: Double(n), height: Double(n), znear: arm.range.0,
-                        zfar: arm.range.1
+                        originX: 0, originY: 0, width: Double(n), height: Double(n), znear: range.0, zfar: range.1
                     )
                 )
-                if arm.clamp { e.setDepthClipMode(.clamp) }
-                e.setDepthBias(arm.bias, slopeScale: 0, clamp: 0)
-                var z = arm.z
+                if clamp { e.setDepthClipMode(.clamp) }
+                e.setDepthBias(bias.0, slopeScale: bias.1, clamp: bias.2)
+                var z = z
                 e.setVertexBytes(&z, length: 4, index: 0)
-                if var fragment = arm.fragmentDepth { e.setFragmentBytes(&fragment, length: 4, index: 0) }
+                if var fragment = fragmentDepth { e.setFragmentBytes(&fragment, length: 4, index: 0) }
                 e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 e.endEncoding()
                 let b = commands.makeBlitCommandEncoder()!
-                b.copy(
-                    from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: n, height: n, depth: 1), to: out, destinationOffset: 0,
-                    destinationBytesPerRow: n * 4, destinationBytesPerImage: n * n * 4
-                )
+                b.copyTexture(depth, to: out, bytesPerPixel: 4)
                 b.endEncoding()
             }.path
             paths.append(path)
-            let got = Double(out.contents().load(fromByteOffset: 4 * (n / 2) * (n + 1), as: Float.self))
+            return Double(out.contents().load(fromByteOffset: 4 * (n / 2) * (n + 1), as: Float.self))
+        }
+        for arm in Self.arms {
+            let got = try await measure(
+                clamp: arm.clamp, range: arm.range, z: arm.z, bias: (arm.bias, 0, 0), fragmentDepth: arm.fragmentDepth
+            )
             values.append(String(format: "%@=%.6f", arm.label, got))
             if abs(got - arm.metal) > 1e-6 { failures.append(arm.label) }
         }
         var measured: [String] = [], offModel: [String] = []
         var offMetal = 0
         for row in Self.rows {
-            let depth = try gpu.texture(.depth32Float, n, n, usage: [.renderTarget])
-            let out = try gpu.buffer(n * n * 4)
-            paths.append(
-                try await gpu.run { commands in
-                    let p = MTLRenderPassDescriptor()
-                    p.colorAttachments[0].texture = colour
-                    p.colorAttachments[0].loadAction = .clear
-                    p.colorAttachments[0].storeAction = .store
-                    p.depthAttachment.texture = depth
-                    p.depthAttachment.loadAction = .clear
-                    p.depthAttachment.clearDepth = 0.5
-                    p.depthAttachment.storeAction = .store
-                    let e = commands.makeRenderCommandEncoder(descriptor: p)!
-                    e.setRenderPipelineState(plain)
-                    e.setDepthStencilState(always)
-                    e.setViewport(
-                        MTLViewport(
-                            originX: 0, originY: 0, width: Double(n), height: Double(n), znear: row.range.0,
-                            zfar: row.range.1
-                        )
-                    )
-                    if row.clamp { e.setDepthClipMode(.clamp) }
-                    e.setDepthBias(row.bias.0, slopeScale: row.bias.1, clamp: row.bias.2)
-                    var z = row.z
-                    e.setVertexBytes(&z, length: 4, index: 0)
-                    e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-                    e.endEncoding()
-                    let b = commands.makeBlitCommandEncoder()!
-                    b.copy(
-                        from: depth, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                        sourceSize: MTLSize(width: n, height: n, depth: 1), to: out, destinationOffset: 0,
-                        destinationBytesPerRow: n * 4, destinationBytesPerImage: n * n * 4
-                    )
-                    b.endEncoding()
-                }.path
-            )
-            let got = Double(out.contents().load(fromByteOffset: 4 * (n / 2) * (n + 1), as: Float.self))
+            let got = try await measure(clamp: row.clamp, range: row.range, z: row.z, bias: row.bias)
             measured.append(String(format: "%@=%.7f", row.label, got))
             if abs(got - row.model) > 1e-6 { offModel.append(row.label) }
             if abs(got - row.metal) > 1e-6 { offMetal += 1 }

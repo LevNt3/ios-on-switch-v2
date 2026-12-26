@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../ycbcr_store.h"
+#include "pack_source.h"
 
 namespace ycbcr_oracle {
 constexpr uint32_t W = 128, H = 64, N = W * H;
@@ -144,6 +145,39 @@ struct Gpu {
     id<MTLCommandQueue> q;
     id<MTLLibrary> lib, store;
     id<MTLBuffer> encode;  // pack/srgb_encode.h, at the _srgb states' buffer(1) as the device binds it
+
+    bool init(NSString *drawSource, NSString *packDir, uint16_t encodeOut[gm20b::kYcbcrSrgbSteps + 1])
+    {
+        dev = MTLCreateSystemDefaultDevice();
+        q = [dev newCommandQueue];
+        NSError *e = nil;
+        lib = [dev newLibraryWithSource:drawSource options:nil error:&e];
+        NSString *src = packSource(packDir, @"ycbcr_store.metal");
+        MTLCompileOptions *exact = [MTLCompileOptions new];
+        exact.mathMode = MTLMathModeSafe;
+        store = src ? [dev newLibraryWithSource:src options:exact error:&e] : nil;
+        if (!lib || !store) {
+            fprintf(stderr, "libraries: %s\n", e.localizedDescription.UTF8String);
+            return false;
+        }
+        gm20b::ycbcrSrgbEncodeTable(kKnots, encodeOut);
+        encode = [dev newBufferWithBytes:encodeOut
+                                  length:(gm20b::kYcbcrSrgbSteps + 1) * sizeof(uint16_t)
+                                 options:MTLResourceStorageModeShared];
+        return true;
+    }
+
+    id<MTLTexture> surfaceTarget(const Config &c, IOSurfaceRef s)
+    {
+        if (!s)
+            return nil;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(c.format)
+                                                                                     width:W
+                                                                                    height:H
+                                                                                 mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        return [dev newTextureWithDescriptor:d iosurface:s plane:0];
+    }
 
     id<MTLRenderPipelineState> state(id<MTLLibrary> from, NSString *vertex, NSString *fragment, MTLPixelFormat f)
     {

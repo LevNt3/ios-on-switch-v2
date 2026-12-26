@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +12,8 @@
 #include <utility>
 #include <vector>
 #include "../pack.h"
+#include "../pack_preread.h"
+#include "../pack_window.h"
 #include "../variants.h"
 #include "SwitchGM20BContext.h"
 
@@ -425,6 +429,171 @@ TEST(GM20BPack, APackWithoutArchiveListsListsNone)
     ASSERT_TRUE(pack.load(writeVariantPack("no-archives.bin").c_str(), 0, err)) << err;
     EXPECT_EQ(pack.archive(gm20b::kPackHeldKernels), nullptr);
     EXPECT_EQ(pack.archive(0x20), nullptr);
+}
+
+TEST(GM20BPack, SplitMappingsPreserveSectionsPrereadAndWiredCpuRanges)
+{
+    const uint64_t kStep = 128ULL << 10;
+    const uint64_t fileSize = 5 * kStep;
+    std::vector<uint8_t> file(size_t(fileSize), 0);
+
+    gm20b::PackHeader h = {};
+    memcpy(h.magic, "GM20BPK1", 8);
+    h.version = gm20b::kPackVersion;
+    h.programs = 1;
+    h.pipelines = 1;
+
+    h.section[gm20b::PackPrograms] = {kStep, sizeof(gm20b::PackProgram)};
+    h.tier0[gm20b::PackPrograms] = sizeof(gm20b::PackProgram);
+    h.section[gm20b::PackPipelines] = {2 * kStep, sizeof(gm20b::PackPipeline)};
+    h.tier0[gm20b::PackPipelines] = sizeof(gm20b::PackPipeline);
+    h.section[gm20b::PackSegments] = {3 * kStep, sizeof(gm20b::PackSegmentTable) + sizeof(gm20b::PackSegment) + 4};
+    h.tier0[gm20b::PackSegments] = h.section[gm20b::PackSegments].bytes;
+    h.section[gm20b::PackHeap] = {4 * kStep, 32ULL << 10};
+    h.tier0[gm20b::PackHeap] = 32ULL << 10;
+    const char strings[] = "\0split-key";
+    h.section[gm20b::PackStrings] = {4 * kStep + (48ULL << 10), sizeof strings};
+    h.tier0[gm20b::PackStrings] = sizeof strings;
+    memcpy(file.data(), &h, sizeof h);
+
+    gm20b::PackProgram prog = {};
+    prog.heapOffset = 0x100;
+    prog.bytes = 0x400;
+    memcpy(file.data() + h.section[gm20b::PackPrograms].offset, &prog, sizeof prog);
+
+    gm20b::PackPipeline pp = {};
+    pp.keyHash = 42;
+    pp.keyString = 1;
+    pp.vs = 0;
+    pp.fs = gm20b::kNoProgram;
+    memcpy(file.data() + h.section[gm20b::PackPipelines].offset, &pp, sizeof pp);
+
+    gm20b::PackSegmentTable tbl = {1, 0, 0x2000, 0x1000};
+    gm20b::PackSegment seg = {0x2000, 16, 0};
+    uint32_t varBase = ~0u;
+    memcpy(file.data() + h.section[gm20b::PackSegments].offset, &tbl, sizeof tbl);
+    memcpy(file.data() + h.section[gm20b::PackSegments].offset + sizeof tbl, &seg, sizeof seg);
+    memcpy(file.data() + h.section[gm20b::PackSegments].offset + sizeof tbl + sizeof seg, &varBase, sizeof varBase);
+
+    file[h.section[gm20b::PackHeap].offset + 0x100] = 0x5A;
+    file[h.section[gm20b::PackHeap].offset + 0x2000] = 0xA5;
+    memcpy(file.data() + h.section[gm20b::PackStrings].offset, strings, sizeof strings);
+
+    const std::string path = std::string(getenv("TEST_TMPDIR") ?: "/tmp") + "/split-pack.bin";
+    FILE *f = fopen(path.c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+    ASSERT_EQ(fwrite(file.data(), 1, file.size(), f), file.size());
+    fclose(f);
+
+    gm20b::Pack pack;
+    std::string err;
+    ASSERT_TRUE(pack.loadWithMapLimit(path.c_str(), 0, kStep, err)) << err;
+    EXPECT_GE(pack.mappingCount(), 3u);
+    EXPECT_LE(pack.maxMappingBytes(), kStep);
+
+    const gm20b::PackPipeline *found = pack.find(42);
+    ASSERT_NE(found, nullptr);
+    EXPECT_STREQ(pack.string(found->keyString), "split-key");
+    EXPECT_EQ(pack.section<uint8_t>(gm20b::PackHeap)[0x100], 0x5Au);
+    EXPECT_EQ(pack.section<uint8_t>(gm20b::PackHeap)[0x2000], 0xA5u);
+
+    gm20b::prereadPackRecord(pack, *found, uint64_t(getpagesize()));
+
+    TegraGM20BAbiPackCpuRange ranges[gm20b::kPackWindowMaxCpuRanges] = {};
+    const uint32_t count = gm20b::packWindowCollectCpuRanges(pack, uint64_t(getpagesize()), ranges);
+    ASSERT_GT(count, 0u);
+    const auto covered = [&](const uint8_t *ptr, uint64_t bytes) {
+        const uint64_t from = uint64_t(uintptr_t(ptr));
+        for (uint32_t i = 0; i < count; i++)
+            if (ranges[i].address <= from && from + bytes <= ranges[i].address + ranges[i].bytes)
+                return true;
+        return false;
+    };
+    EXPECT_TRUE(covered(pack.section<uint8_t>(gm20b::PackPrograms), sizeof(gm20b::PackProgram)));
+    EXPECT_TRUE(covered(pack.section<uint8_t>(gm20b::PackPipelines), sizeof(gm20b::PackPipeline)));
+    EXPECT_TRUE(covered(pack.section<uint8_t>(gm20b::PackSegments), h.section[gm20b::PackSegments].bytes));
+    EXPECT_TRUE(covered(pack.section<uint8_t>(gm20b::PackHeap) + 0x2000, 0x1000));
+    EXPECT_TRUE(covered(pack.section<uint8_t>(gm20b::PackStrings), sizeof strings));
+}
+
+TEST(GM20BPack, OverOneGiBPackSplitsBelowGuardLimit)
+{
+    const uint64_t kHeapOff = 128ULL << 10;
+    const uint64_t kHeapBytes = 600ULL << 20;
+    const uint64_t kStringsOff = 1024ULL << 20;
+    const char strings[] = "\0over-1gib-tail";
+    const uint64_t fileSize = (1025ULL << 20);
+
+    const std::string path = std::string(getenv("TEST_TMPDIR") ?: "/tmp") + "/over-1gib.bin";
+    const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::ftruncate(fd, off_t(fileSize)), 0);
+
+    gm20b::PackHeader h = {};
+    memcpy(h.magic, "GM20BPK1", 8);
+    h.version = gm20b::kPackVersion;
+    h.pipelines = 1;
+    h.section[gm20b::PackPipelines] = {64ULL << 10, sizeof(gm20b::PackPipeline)};
+    h.section[gm20b::PackHeap] = {kHeapOff, kHeapBytes};
+    h.section[gm20b::PackStrings] = {kStringsOff, sizeof strings};
+
+    gm20b::PackPipeline pp = {};
+    pp.keyHash = 99;
+    pp.keyString = 1;
+    pp.fs = gm20b::kNoProgram;
+
+    const uint8_t heapTag = 0xC3;
+    ASSERT_EQ(::pwrite(fd, &h, sizeof h, 0), ssize_t(sizeof h));
+    ASSERT_EQ(::pwrite(fd, &pp, sizeof pp, off_t(h.section[gm20b::PackPipelines].offset)), ssize_t(sizeof pp));
+    ASSERT_EQ(::pwrite(fd, &heapTag, 1, off_t(kHeapOff + 0x4000)), 1);
+    ASSERT_EQ(::pwrite(fd, strings, sizeof strings, off_t(kStringsOff)), ssize_t(sizeof strings));
+    ::close(fd);
+
+    gm20b::Pack pack;
+    std::string err;
+    const bool ok = pack.load(path.c_str(), 0, err);
+    ::unlink(path.c_str());
+    ASSERT_TRUE(ok) << err;
+    EXPECT_GE(pack.mappingCount(), 2u);
+    EXPECT_LT(pack.maxMappingBytes(), gm20b::kPackMapGuardLimit);
+    ASSERT_NE(pack.find(99), nullptr);
+    EXPECT_STREQ(pack.string(pack.find(99)->keyString), "over-1gib-tail");
+    EXPECT_EQ(pack.section<uint8_t>(gm20b::PackHeap)[0x4000], heapTag);
+}
+
+// A sparse pack of `fileSize` bytes whose heap section is `heapBytes` long, loaded with the default limits
+bool loadSparsePack(const char *name, uint64_t fileSize, uint64_t heapBytes, gm20b::Pack &pack, std::string &err)
+{
+    const std::string path = std::string(getenv("TEST_TMPDIR") ?: "/tmp") + "/" + name;
+    const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fd < 0 || ::ftruncate(fd, off_t(fileSize)))
+        return false;
+    gm20b::PackHeader h = {};
+    memcpy(h.magic, "GM20BPK1", 8);
+    h.version = gm20b::kPackVersion;
+    h.section[gm20b::PackHeap] = {128ULL << 10, heapBytes};
+    const bool written = ::pwrite(fd, &h, sizeof h, 0) == ssize_t(sizeof h);
+    ::close(fd);
+    const bool ok = written && pack.load(path.c_str(), 0, err);
+    ::unlink(path.c_str());
+    return ok;
+}
+
+TEST(GM20BPack, APackUnderTheGuardLimitIsOneMapping)
+{
+    // 21H461's pack is 643 MiB.
+    gm20b::Pack pack;
+    std::string err;
+    ASSERT_TRUE(loadSparsePack("under-1gib.bin", 644ULL << 20, 600ULL << 20, pack, err)) << err;
+    EXPECT_EQ(pack.mappingCount(), 1u);
+}
+
+TEST(GM20BPack, ASectionTheGuardLimitCannotHoldIsRefused)
+{
+    gm20b::Pack pack;
+    std::string err;
+    EXPECT_FALSE(loadSparsePack("heap-1gib.bin", 1100ULL << 20, 1024ULL << 20, pack, err));
+    EXPECT_EQ(err, "pack section too large for one mapping");
 }
 
 }  // namespace

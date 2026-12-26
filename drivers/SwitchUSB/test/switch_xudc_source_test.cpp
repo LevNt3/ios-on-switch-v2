@@ -56,18 +56,17 @@ TEST(SwitchXudcSource, DriverUsesTheHeader)
     EXPECT_THAT(sync, Not(HasSubstr("performOperation")));
 }
 
-// The rings, the event ring and the contexts are write-combined, so XudcHardware.cpp maintains no cache line: a TRB's
-// cycle word is stored after a publish of its other words, an event's words are loaded after a consume behind its cycle
-// word, a context edit is published before the register write that has the controller read it, and the doorbell keeps
-// its barrier (the data buffers' cache maintenance completes before it). The buffers the CPU copies through stay
-// cacheable.
-TEST(SwitchXudcSource, RingsEventsAndContextsWriteCombined)
+// Data rings, control contexts and the event ring are write-combined (Normal non-cacheable): no 64-byte cache-line
+// RMW clobber against concurrent hardware writes to contexts or the event ring; CPU data buffers (EP0, bounce pool,
+// pre-allocated serial buffers) stay cacheable and use targeted cache maintenance.
+TEST(SwitchXudcSource, RingsEventsAndContextsCachePolicy)
 {
     const std::string hardware = SourceText("../XudcHardware.cpp");
-    EXPECT_THAT(hardware, Not(HasSubstr("switch_dcache_")));
     for (const char *needle : {"control.allocate(kControlBytes, true)", "events.allocate(kEventBytes, true)",
                                "ring.own.allocate(kDataRingTrbs * 16, true)"})
         EXPECT_THAT(hardware, HasSubstr(needle));
+    EXPECT_THAT(hardware, Not(HasSubstr("switch_dcache_invalidate")));
+    EXPECT_THAT(hardware, Not(HasSubstr("switch_dcache_clean")));
     const auto inOrder = [](const std::string &body, std::initializer_list<const char *> steps) {
         size_t at = 0;
         for (const char *step : steps) {
@@ -81,23 +80,17 @@ TEST(SwitchXudcSource, RingsEventsAndContextsWriteCombined)
     inOrder(switch_ios::test::Body(hardware, "bool Hardware::nextEvent("),
             {"const uint32_t d3 = e[3];", "return false;", "switch_dma_consume();", "event.d[0] = e[0];"});
     inOrder(switch_ios::test::Body(hardware, "void Hardware::doorbell("), {"barrier();", "xw(DB, "});
+    inOrder(switch_ios::test::Body(hardware, "void Hardware::setAddress("), {"c[11] = ", "switch_dma_publish();"});
     inOrder(switch_ios::test::Body(hardware, "void Hardware::resetEp0("),
-            {"c[1] = ", "switch_dma_publish();", "reload(0);"});
-    inOrder(switch_ios::test::Body(hardware, "void Hardware::disableEndpoint("),
-            {"toggleBit(EP_PAUSE, dci, true);", "c[0] &= ~7u;", "c[i] = 0;", "switch_dma_publish();",
-             "xw(EP_RELOAD, bit);", "settled(EP_STCHG, bit, bit);", "xw(EP_STCHG, bit);"});
-    inOrder(switch_ios::test::Body(hardware, "void Hardware::resetSequence("),
-            {"c[0] &= ~7u;", "switch_dma_publish();", "reload(dci);", "c[5] &= 0x00ffffffu;", "switch_dma_publish();",
-             "reloadEndpoint(dci);"});
-    inOrder(switch_ios::test::Body(hardware, "void Hardware::dropQueued("),
-            {"c[5] &= 0xf8000000u;", "switch_dma_publish();", "reload(dci);"});
-    inOrder(switch_ios::test::Body(hardware, "bool Hardware::reload("), {"xw(EP_RELOAD, 1u << dci);", "settled("});
+            {"switch_dma_consume();", "c[1] = ", "switch_dma_publish();", "SettleOp::ResetEp0"});
     inOrder(switch_ios::test::Body(hardware, "bool Hardware::initEndpoint("),
             {"resetRing(dci);", "c[11] = address;", "switch_dma_publish();"});
     const std::string driver = DriverText();
-    for (const char *cacheable :
-         {"ep0Buffer.allocate(kEp0Bytes)", "pool.allocate(kPoolBytes)", "ep.serial.allocate(kSerialBytes)"})
+    for (const char *cacheable : {"ep0Buffer.allocate(kEp0Bytes)", "pool.allocate(kPoolBytes)",
+                                  "serialBuf[0].allocate(kSerialBytes)", "serialBuf[1].allocate(kSerialBytes)"})
         EXPECT_THAT(driver, HasSubstr(cacheable)) << "copied through by the CPU: cacheable";
+    EXPECT_THAT(SourceText("../SwitchXUDCData.cpp"), Not(HasSubstr(".allocate(")))
+        << "serial buffers are pre-allocated in begin(), never on the hot I/O path";
 }
 
 // BEI (xudc_interrupt_test models it): only an IN request's last TRB is held, and written with BEI only when kick()
@@ -124,75 +117,70 @@ TEST(SwitchXudcSource, BlockedInterruptsOnInOnly)
         EXPECT_LT(doorbell, drain);
         EXPECT_THAT(body, HasSubstr("waiting = a == Admit::Wait;"));
     }
-    for (const char *function : {"void SwitchXUDC::cancel(", "void SwitchXUDC::cancelIsoc("})
+    for (const char *function : {"void SwitchXUDC::completeCancelSlice(", "void SwitchXUDC::completeIsocCancelSlice("})
         EXPECT_THAT(switch_ios::test::Body(driver, function), HasSubstr("drainSoon();")) << function;
-    EXPECT_THAT(driver, HasSubstr("hw.setHalt(dci, true);\n        drainSoon();"));
+    EXPECT_THAT(switch_ios::test::Body(driver, "void SwitchXUDC::startSetHalt("), HasSubstr("drainSoon();"));
     const std::string soon = switch_ios::test::Body(driver, "void SwitchXUDC::drainSoon(");
     for (const char *needle :
          {"!draining", "!asleep", "interrupt->isEnabled()", "hw.eventPending()", "interrupt->signalInterrupt();"})
         EXPECT_THAT(soon, HasSubstr(needle));
 }
 
-// Nothing in device mode polls. No timer samples state (the lost-interrupt check is gone; the one timer ends
-// forceReEnumeration's off time and reads nothing), the event ring is read by the interrupt's drain or one the driver
-// asks for, and an endpoint state change, which raises no interrupt or event, is read once after a sleep
-// (Hardware::settled), never spun on; a miss is a line, and EP_STCHG is acknowledged before and after
-// every change as Linux acknowledges it after. A link state change request raises a port event (Linux sets
-// PORTHALT_STCHG_INTR_EN), and a port that keeps changing is a line, not a loop.
+// Nothing in device mode polls or sleeps on the work loop: busReturn ends forceReEnumeration's off time, settleTimer
+// continues endpoint state transitions asynchronously without ever calling commandSleep or IOSleep, EP_STCHG is
+// acknowledged before and after every state change, and a link state change raises a port event (PORTHALT_STCHG_INTR_EN).
 TEST(SwitchXudcSource, NothingPolls)
 {
     const std::string driver = DriverText();
-    for (const char *needle : {"deliveryCheck", "interruptPending", "IODelay", "IOSleep", "switch_mmio_wait32"})
+    for (const char *needle : {"deliveryCheck", "interruptPending", "IODelay", "IOSleep", "switch_mmio_wait32",
+                               "commandSleep", "sleepForSettle", "settleGate"})
         EXPECT_THAT(driver, Not(HasSubstr(needle))) << needle;
-    EXPECT_EQ(Count(driver, "setTimeout"), 1u);
+    EXPECT_EQ(Count(driver, "setTimeout"), 2u);
     EXPECT_THAT(switch_ios::test::Body(driver, "void SwitchXUDC::forceReEnumeration("),
                 HasSubstr("busReturn->setTimeoutMS(100);"));
+    EXPECT_THAT(switch_ios::test::Body(driver, "void SwitchXUDC::armSettleTimer("),
+                HasSubstr("settleTimer->setTimeoutUS(kSettlePollUs);"));
     const std::string returned = switch_ios::test::Body(driver, "void SwitchXUDC::busReturned(");
     EXPECT_THAT(returned, HasSubstr("self->goOnBus(true);"));
     EXPECT_THAT(returned, Not(HasSubstr("hw.")));
     EXPECT_THAT(SourceText("../SwitchUSB.cpp"), Not(HasSubstr("switchxudc_host_expected")));
     const std::string hardware = SourceText("../XudcHardware.cpp");
     EXPECT_THAT(hardware, Not(HasSubstr("switch_mmio_wait32(xudc"))) << "no XUDC register is spun on";
-    const std::string settle = switch_ios::test::Body(hardware, "bool Hardware::settled(");
-    EXPECT_THAT(settle, HasSubstr("settleRegister("));
-    EXPECT_THAT(settle, HasSubstr("kFastSettleUs, kStateChangeMs"));
-    EXPECT_THAT(settle, HasSubstr("settleSleep(settleContext, mask, remainingNs);"));
-    EXPECT_THAT(settle, HasSubstr("IOLog(\"SwitchUSB: DCI bits %#x: %s reads %#x, not %#x"));
-    EXPECT_THAT(settle, Not(HasSubstr("IOSleep(kStateChangeMs);")));
+    EXPECT_THAT(hardware, Not(HasSubstr("IOSleep")));
+    const std::string advance = switch_ios::test::Body(hardware, "SettleStatus Hardware::advanceSettle(");
+    EXPECT_THAT(advance, HasSubstr("pollSettleWait("));
+    EXPECT_THAT(advance, HasSubstr("IOLog(\"SwitchUSB: DCI bits %#x: %s reads %#x, not %#x"));
     const std::string settleHdr = SourceText("../XudcSettle.h");
     EXPECT_THAT(settleHdr, HasSubstr("constexpr uint32_t kFastSettleUs = 20;"));
     EXPECT_THAT(settleHdr, HasSubstr("constexpr uint32_t kStateChangeMs = 1;"));
+    EXPECT_THAT(settleHdr, HasSubstr("constexpr uint32_t kSettlePollUs = 200;"));
+    EXPECT_THAT(settleHdr, HasSubstr("constexpr uint8_t kSettleMaxTicks = 5;"));
     EXPECT_THAT(hardware, Not(HasSubstr("IODelay(kStateChange")));
-    const std::string sleepForSettle = switch_ios::test::Body(driver, "void SwitchXUDC::sleepForSettle(");
-    EXPECT_THAT(sleepForSettle, HasSubstr("settleTimer->wakeAtTime(deadline);"));
-    EXPECT_THAT(sleepForSettle, HasSubstr("settleGate->commandSleep(&settleEvent, deadline, THREAD_UNINT);"));
     EXPECT_THAT(switch_ios::test::Body(driver, "void SwitchXUDC::settleTimerFired("),
-                HasSubstr("self->settleGate->commandWakeup(&self->settleEvent, false);"));
+                HasSubstr("hw.advanceSettle(self->dciSettles[d], false)"));
     EXPECT_THAT(switch_ios::test::Body(driver, "void SwitchXUDC::serviceEvents("),
                 HasSubstr("if (settlingDcis && !hw.nextTransferEventReady(settlingDcis))"));
-    EXPECT_EQ(Count(hardware, "settled(EP_"), 6u)
-        << "reload, an enable's reload, a halt or pause change, a removal's reload, thread idle, babble's stop";
-    const std::string babble = switch_ios::test::Body(hardware, "void Hardware::haltAfterBabble(");
-    EXPECT_LT(babble.find("settled(EP_STOPPED, bit, bit)"), babble.find("xw(EP_STOPPED, bit);"));
-    EXPECT_LT(babble.find("xw(EP_STOPPED, bit);"), babble.find("toggleBit(EP_HALT, dci, true)"));
+    const std::string babble = switch_ios::test::Body(hardware, "SettleStatus Hardware::startHaltAfterBabble(");
+    EXPECT_THAT(babble, HasSubstr("beginWait(state.wait, EP_STOPPED, bit, bit, EP_STOPPED, bit);"));
     EXPECT_THAT(DriverText(), HasSubstr("if (d.outcome == Outcome::Error && e.code() == COMP_BABBLE)\n        "
-                                        "hw.haltAfterBabble(dci);"));
-    const std::string deactivate = switch_ios::test::Body(DriverText(), "IOReturn SwitchXUDC::deactivateEndpoint(");
-    EXPECT_LT(deactivate.find("hw.disableEndpoint(dci);"), deactivate.find("hw.stop();"))
-        << "CTRL.RUN off once no data endpoint is left (T210 TRM 22.9.4.2, SET_CONFIGURATION 0)";
-    const std::string change = switch_ios::test::Body(hardware, "bool Hardware::changeState(");
-    EXPECT_EQ(Count(change, "xw(EP_STCHG, bits);"), 2u);
-    const std::string reload = switch_ios::test::Body(hardware, "bool Hardware::reloadEndpoint(");
-    EXPECT_LT(reload.find("reload(dci)"), reload.find("toggleBit(EP_PAUSE, dci, false)"));
-    EXPECT_LT(reload.find("toggleBit(EP_PAUSE, dci, false)"), reload.find("toggleBit(EP_HALT, dci, false)"));
-    // T210 TRM 22.9.4.2: Reload, Run, the Reload wait, Pause cleared and waited on, Halt cleared and acknowledged.
-    const std::string enable = switch_ios::test::Body(hardware, "bool Hardware::enableEndpoint(");
-    const size_t reloadAt = enable.find("xw(EP_RELOAD, bit);");
-    const size_t runAt = enable.find("run();");
-    const size_t waitAt = enable.find("settled(EP_RELOAD, bit, 0)");
-    const size_t pauseAt = enable.find("toggleBit(EP_PAUSE, dci, false)");
-    const size_t haltAt = enable.find("xw(EP_HALT, ");
-    const size_t ackAt = enable.find("xw(EP_STCHG, bit);");
+                                        "startHaltAfterBabble(dci);"));
+    const std::string disable = switch_ios::test::Body(driver, "void SwitchXUDC::startDisableEndpoint(");
+    EXPECT_LT(disable.find("hw.startDisableEndpoint(dci"), disable.find("stopIfNoActiveEndpoints();"));
+    EXPECT_THAT(switch_ios::test::Body(driver, "void SwitchXUDC::stopIfNoActiveEndpoints("), HasSubstr("hw.stop();"));
+    const std::string change = switch_ios::test::Body(hardware, "void Hardware::startChangeState(");
+    EXPECT_LT(change.find("(xr(CTRL) & CTRL_RUN) == 0u"), change.find("beginWait(")) << "no wait with Run clear";
+    EXPECT_THAT(change, HasSubstr("xw(EP_STCHG, bits);"));
+    EXPECT_THAT(change, HasSubstr("beginWait(wait, EP_STCHG, bits, bits, EP_STCHG, bits);"));
+    // T210 TRM 22.9.4.2: Reload, Run, wait for Reload, Pause cleared, Halt cleared and acknowledged.
+    const size_t enableCase = advance.find("case SettleOp::Enable:");
+    ASSERT_NE(enableCase, std::string::npos);
+    const std::string enableSteps = advance.substr(enableCase, advance.find("case SettleOp::Reload:") - enableCase);
+    const size_t reloadAt = enableSteps.find("xw(EP_RELOAD, bit);");
+    const size_t runAt = enableSteps.find("run();");
+    const size_t waitAt = enableSteps.find("beginWait(state.wait, EP_RELOAD, bit, 0);");
+    const size_t pauseAt = enableSteps.find("startToggleBit(state.wait, EP_PAUSE, dci, false);");
+    const size_t haltAt = enableSteps.find("xw(EP_HALT, ");
+    const size_t ackAt = enableSteps.find("xw(EP_STCHG, bit);");
     for (const size_t at : {reloadAt, runAt, waitAt, pauseAt, haltAt, ackAt})
         ASSERT_NE(at, std::string::npos);
     EXPECT_LT(reloadAt, runAt);
@@ -200,12 +188,11 @@ TEST(SwitchXudcSource, NothingPolls)
     EXPECT_LT(waitAt, pauseAt);
     EXPECT_LT(pauseAt, haltAt);
     EXPECT_LT(haltAt, ackAt);
-    EXPECT_THAT(switch_ios::test::Body(DriverText(), "IOReturn SwitchXUDC::activateEndpoint("),
-                HasSubstr("hw.enableEndpoint(dci)"));
-    EXPECT_LT(change.find("(xr(CTRL) & CTRL_RUN) == 0u"), change.find("settled(")) << "no wait with Run clear";
+    EXPECT_THAT(switch_ios::test::Body(driver, "IOReturn SwitchXUDC::activateEndpoint("),
+                HasSubstr("hw.startEnableEndpoint("));
     EXPECT_THAT(hardware, Not(HasSubstr("xw(EP_PAUSE,")));
-    EXPECT_EQ(Count(hardware, "xw(EP_HALT,"), Count(enable, "xw(EP_HALT,"))
-        << "Halt changes go through toggleBit and its state change, but for enableEndpoint's clear (T210 TRM 22.9.4.2)";
+    EXPECT_EQ(Count(hardware, "xw(EP_HALT,"), Count(enableSteps, "xw(EP_HALT,"))
+        << "Halt changes go through startToggleBit/startChangeState, except Enable's clear (T210 TRM 22.9.4.2)";
     EXPECT_THAT(switch_ios::test::Body(hardware, "bool Hardware::powerOn("),
                 HasSubstr("xw(PORTHALT, xr(PORTHALT) | PORTHALT_STCHG_INTR_EN);"));
     EXPECT_THAT(switch_ios::test::Body(hardware, "PortChange Hardware::portChange("),
@@ -260,12 +247,12 @@ TEST(SwitchXudcSource, BehindTheSmmu)
     EXPECT_THAT(switch_ios::test::Body(mapper, "uint64_t SwitchDMAMapper::directAddress("),
                 HasSubstr("switch_usb_smmu_fixed(physical, length)"));
     const std::string unmap = switch_ios::test::Body(mapper, "IOReturn SwitchDMAMapper::iovmUnmapMemory(");
-    EXPECT_LT(unmap.find("switch_dcache_phys_lines(SWITCH_DCACHE_CLEAN_INVALIDATE, mapAddress, mapLength)"),
+    EXPECT_LT(unmap.find("switch_dcache_phys_lines(SWITCH_DCACHE_INVALIDATE, mapAddress, mapLength)"),
               unmap.find("IOLockLock"))
         << "nor to give it back";
     for (const char *function :
-         {"void SwitchXUDC::complete(", "void SwitchXUDC::cancel(", "void SwitchXUDC::completeIsoc(",
-          "void SwitchXUDC::failHeadIsoc(", "void SwitchXUDC::cancelIsoc("}) {
+         {"void SwitchXUDC::complete(", "void SwitchXUDC::completeCancelSlice(", "void SwitchXUDC::completeIsoc(",
+          "void SwitchXUDC::failHeadIsoc(", "void SwitchXUDC::completeIsocCancelSlice("}) {
         const std::string body = switch_ios::test::Body(driver, function);
         EXPECT_THAT(body, HasSubstr("releaseMemory(r);")) << function;
         EXPECT_THAT(body, Not(HasSubstr("->complete()"))) << function;
@@ -426,8 +413,18 @@ TEST(SwitchXudcSource, SleepPowersOnWholeBeforeTheBus)
     EXPECT_LT(power, lift);
     EXPECT_LT(lift, unmasked);
     EXPECT_LT(unmasked, on);
-    EXPECT_THAT(source, HasSubstr("if (on && (lostToSleep || asleep ||"));
-    EXPECT_THAT(switch_ios::test::Body(source, "void SwitchXUDC::setBus("), HasSubstr("&gLaneReady"));
+    EXPECT_THAT(sleep, HasSubstr("thread_call_cancel_wait(idleHoldCall);"));
+    EXPECT_THAT(sleep, HasSubstr("root->releasePMAssertion(idleHold);"));
+    const std::string bus = switch_ios::test::Body(source, "void SwitchXUDC::setBus(");
+    EXPECT_THAT(bus, HasSubstr("if (on && !cableAttached())"));
+    EXPECT_THAT(bus, Not(HasSubstr("gLaneReady")))
+        << "USB 2.0 device mode must not wait on UPHY SuperSpeed calibration";
+    const std::string cable = switch_ios::test::Body(source, "bool SwitchXUDC::cableAttached(");
+    EXPECT_THAT(cable, HasSubstr("&gHostVbus"));
+    EXPECT_THAT(cable, HasSubstr("&hostOwnsPort"));
+    EXPECT_THAT(cable, HasSubstr("&asleep"));
+    EXPECT_THAT(cable, HasSubstr("&lostToSleep"));
+    EXPECT_THAT(cable, HasSubstr("&stopping"));
 }
 
 // An attached host holds idle sleep off as an iPad's powerd does in USB device mode: every change of hostPresent goes
@@ -437,15 +434,65 @@ TEST(SwitchXudcSource, AttachedHostHoldsIdleSleep)
     const std::string source = DriverText();
     EXPECT_EQ(Count(source, "hostPresent = "), 1u) << "only setHostPresent writes it";
     EXPECT_EQ(Count(source, "setHostPresent(true);"), 2u);   // bus reset with a host, resume from a bus suspend
-    EXPECT_EQ(Count(source, "setHostPresent(false);"), 3u);  // disconnect, bus suspend, off the bus
+    EXPECT_EQ(Count(source, "setHostPresent(false);"), 5u);  // disconnect, bus suspend, off the bus, emergency, sleep
     const std::string set = switch_ios::test::Between(source, "void SwitchXUDC::setHostPresent(bool present)", "\n}\n");
     EXPECT_THAT(set, HasSubstr("thread_call_enter(idleHoldCall);"));
+    EXPECT_THAT(set, HasSubstr("!__atomic_load_n(&asleep, __ATOMIC_ACQUIRE)"));
     EXPECT_THAT(set, Not(HasSubstr("PMAssertion"))) << "never on the work loop";
     const std::string hold =
         switch_ios::test::Between(source, "void SwitchXUDC::applyIdleHold(thread_call_param_t owner", "\n}\n");
     EXPECT_THAT(hold, HasSubstr("kIOPMDriverAssertionPreventSystemIdleSleepBit"));
     EXPECT_THAT(hold, HasSubstr("releasePMAssertion(self->idleHold);"));
+    EXPECT_THAT(hold, HasSubstr("!__atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE)"));
     EXPECT_THAT(hold, Not(HasSubstr("kIOPMDriverAssertionCPUBit")));
+    EXPECT_THAT(switch_ios::test::Body(source, "void SwitchXUDC::stop("),
+                HasSubstr("thread_call_cancel_wait(idleHoldCall);"));
+    const std::string freeBody = switch_ios::test::Body(source, "void SwitchXUDC::free(");
+    EXPECT_THAT(freeBody, HasSubstr("thread_call_cancel_wait(idleHoldCall);"));
+    EXPECT_THAT(freeBody, HasSubstr("thread_call_free(idleHoldCall);"));
+}
+
+// Cable detach drops IOUSBDeviceController out of IOPMrootDomain's Idle Sleep Preventers on 24B119 (kPowerStateOff)
+// and calls handleUSBCableDisconnect on 21H461; USB 2.0 never waits on SwitchWLAN/UPHY calibration.
+TEST(SwitchXudcSource, CableDisconnectDropsIdleSleepPreventerOnBothVersions)
+{
+    const std::string header = SourceText("../SwitchXUDC.h");
+    const std::string speed = switch_ios::test::Between(header, "int getConnectionSpeed() override", "\n    }\n");
+    ASSERT_FALSE(speed.empty());
+    EXPECT_THAT(speed, HasSubstr("if (!cableAttached())"));
+    EXPECT_THAT(speed, HasSubstr("return kSpeedNone;"));
+    EXPECT_THAT(speed, HasSubstr("__atomic_load_n(&speed, __ATOMIC_ACQUIRE)"));
+
+    const std::string xudc = SourceText("../SwitchXUDC.cpp");
+    const std::string sync = switch_ios::test::Body(xudc, "void SwitchXUDC::syncCableState(");
+    ASSERT_FALSE(sync.empty());
+    const std::string sync27 = switch_ios::test::Configured(sync, "XNU_12377_121_6", true);
+    EXPECT_THAT(sync27, HasSubstr("kPowerStateOff = 0"));
+    EXPECT_THAT(sync27, HasSubstr("kPowerStateOn = 4"));
+    EXPECT_THAT(sync27, HasSubstr("changePowerStateTo(attached ? kPowerStateOn : kPowerStateOff)"));
+    EXPECT_THAT(sync27, HasSubstr("handleUSBCableConnect()"));
+    EXPECT_THAT(sync27, HasSubstr("handleUSBCableDisconnect()"));
+    const std::string sync17 = switch_ios::test::Configured(sync, "XNU_12377_121_6", false);
+    EXPECT_THAT(sync17, Not(HasSubstr("changePowerStateTo")));
+    EXPECT_THAT(sync17, HasSubstr("if (!controlRequest())"));
+    EXPECT_THAT(sync17, HasSubstr("handleUSBCableConnect()"));
+    EXPECT_THAT(sync17, HasSubstr("handleUSBCableDisconnect()"));
+
+    EXPECT_THAT(switch_ios::test::Body(xudc, "void SwitchXUDC::vbusChanged("), HasSubstr("syncCableState();"));
+    EXPECT_THAT(switch_ios::test::Body(xudc, "IOReturn SwitchXUDC::portOwner("), HasSubstr("syncCableState();"));
+    EXPECT_THAT(switch_ios::test::Body(xudc, "IOReturn SwitchXUDC::systemSleep("), HasSubstr("syncCableState();"));
+    EXPECT_THAT(xudc, Not(HasSubstr("gLaneReady")));
+    EXPECT_THAT(SourceText("../SwitchUSB.cpp"), Not(HasSubstr("deviceLaneReady")));
+
+    const std::string iface = SourceText("../../../kits/SwitchABI/interface/IOUSBDeviceController.json");
+    EXPECT_THAT(iface, HasSubstr("\"handleUSBCableDisconnect\""));
+    EXPECT_THAT(iface, HasSubstr("\"__ZN21IOUSBDeviceController24handleUSBCableDisconnectEv\""));
+    const std::string ios17 = SourceText("../../../kits/SwitchABI/kinds/21H461/IOUSBDeviceController.json");
+    EXPECT_THAT(ios17, HasSubstr("\"205\": \"handleUSBCableDisconnect\""));
+    EXPECT_THAT(ios17, HasSubstr("\"handleUSBCableDisconnect\": \"0xfffffff006181f14\""));
+    const std::string ios27 = SourceText("../../../kits/SwitchABI/kinds/24B119/IOUSBDeviceController.json");
+    EXPECT_THAT(ios27, HasSubstr("\"207\": \"handleUSBCableDisconnect\""));
+    EXPECT_THAT(ios27, HasSubstr("\"handleUSBCableDisconnect\": \"0xfffffff009b69b44\""));
 }
 
 // Isochronous requests keep their frame list where the family put it (completeEndpointIO hands it to the client): no
@@ -475,11 +522,11 @@ TEST(SwitchXudcSource, ConnectLeavesOtherElpgBitsAlone)
     EXPECT_THAT(connect, Not(HasSubstr("ELPG_PROGRAM")));
 }
 
-// FS logic at 48 MHz in device mode too: FO_48M with the divisor cleared (Tegra X1 TRM 22.8.4 step 6).
+// FS logic at 48 MHz in device mode too: FO_48M with the divisor cleared (Tegra X1 TRM 22.8.4 step 6), under CAR lock.
 TEST(SwitchXudcSource, FsClockIsFo48Undivided)
 {
     const std::string power = switch_ios::test::Body(SourceText("../XudcHardware.cpp"), "bool Hardware::powerOn(");
-    EXPECT_THAT(power, HasSubstr("(switch_mmio_read32(car, CLK_SOURCE_XUSB_FS) & 0x1fffff00u) | 2u << 29"));
+    EXPECT_THAT(power, HasSubstr("switch_car_rmw(CLK_SOURCE_XUSB_FS, ~0x1fffff00u, 2u << 29);"));
 }
 
 // XUSBB before XUSBA, each clock enabled by the partition's power-up and not before it (Tegra X1 TRM 22.8.7.5).
@@ -541,5 +588,36 @@ TEST(SwitchXudcSource, VbusFollowsThePdController)
     EXPECT_THAT(switch_ios::test::Body(usb, "void pdChanged("),
                 HasSubstr("switch_pd_usb_device_vbus(sourcing, state->status1)"));
     EXPECT_THAT(switch_ios::test::Body(usb, "void applyRole("),
-                HasSubstr("switchxudc_set_vbus(deviceVbus && !gHostRole, deviceLaneReady());"));
+                HasSubstr("switchxudc_set_vbus(deviceVbus && !gHostRole);"));
+}
+
+TEST(SwitchXudcSource, QuiesceFailureHaltsControllerBeforeReleasingMemory)
+{
+    const std::string xudc = SourceText("../SwitchXUDC.cpp");
+    const std::string emerg = switch_ios::test::Body(xudc, "void SwitchXUDC::emergencyDisconnect(");
+    ASSERT_FALSE(emerg.empty());
+    EXPECT_LT(emerg.find("hw.disconnect();"), emerg.find("dropAllAfterDisconnect();"));
+    const std::string off = switch_ios::test::Body(SourceText("../XudcHardware.cpp"), "void Hardware::disconnect(");
+    EXPECT_LT(off.find("xw(CTRL, xr(CTRL) & ~(CTRL_ENABLE | CTRL_RUN));"), off.find("(void)xr(CTRL);"));
+}
+
+TEST(SwitchXudcSource, EnsureRingBeforePauseAndFreeReleasesAllResources)
+{
+    const std::string ep = SourceText("../SwitchXUDCEndpoints.cpp");
+    const std::string activate = switch_ios::test::Body(ep, "IOReturn SwitchXUDC::activateEndpoint(");
+    EXPECT_LT(activate.find("hw.ensureRing(dci)"), activate.find("hw.startEnableEndpoint("));
+    const std::string freeBody = switch_ios::test::Body(SourceText("../SwitchXUDC.cpp"), "void SwitchXUDC::free(");
+    for (const char *needle : {"IODelete(ep.iso, IsocTds, 1);", "serialBuf[0].release();", "serialBuf[1].release();",
+                               "hw.release();", "smmu.destroy();"})
+        EXPECT_THAT(freeBody, HasSubstr(needle));
+    const std::string smmu = switch_ios::test::Body(SourceText("../SwitchXUDCSmmu.cpp"), "void SwitchXUDC::smmuBegin(");
+    EXPECT_THAT(smmu, HasSubstr("smmu.destroy();"));
+}
+
+TEST(SwitchXudcSource, SystemErrorUsesReleaseAcquireOrdering)
+{
+    EXPECT_THAT(switch_ios::test::Body(SourceText("../XudcHardware.cpp"), "bool Hardware::takeInterrupt("),
+                HasSubstr("__atomic_store_n(&systemError.seen, true, __ATOMIC_RELEASE);"));
+    EXPECT_THAT(switch_ios::test::Body(SourceText("../SwitchXUDCEvents.cpp"), "void SwitchXUDC::serviceEvents("),
+                HasSubstr("__atomic_load_n(&hw.systemError.seen, __ATOMIC_ACQUIRE)"));
 }

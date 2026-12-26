@@ -399,6 +399,10 @@ pub struct ComputePipelineMetalInfo {
     pub static_threadgroup_memory_length: u32,
     /// Echoed from the descriptor.
     pub support_indirect_command_buffers: bool,
+    /// Whether `dispatchThreads:` edges may run in whole nominal threadgroups under
+    /// `VariantKey::mask_grid` (`KernelFacts::edge_maskable`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub edge_maskable: bool,
 }
 
 /// Whether the module's convergence matches Metal's on this profile.

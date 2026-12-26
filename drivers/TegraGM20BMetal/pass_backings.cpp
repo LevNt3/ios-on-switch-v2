@@ -97,8 +97,8 @@ Device::Backing *Device::plainBacking(std::unique_lock<gm20b::Mutex> &l, const T
                 if (b->plain && b->plain != mem && b->plain->holds(tag, memory, layered))
                     b->retired = true;
             backingsChanged();
-            compRearm_ = true;  // an idle process gives it back when it turns stale
-            compStart();
+            // the memory's own idle time too: its backing is made after this, so nothing else may be due yet
+            compRearmIdle(compSooner(compDeadline(), compClock() + kCompIdleNs));
         }
     }
     t.va = mem->span.va;
@@ -171,9 +171,8 @@ void Device::plainFree(Backing &b, DeferredFrees &deferred)
 Texture *Device::lastBacking(const Texture &m, uint32_t tag, bool blockLinear, bool compression, bool copied)
 {
     const uint64_t epoch = backingEpoch_.load(std::memory_order_acquire);
-    for (const BackingAsk &ask : asks_) {
-        if (ask.epoch != epoch || !ask.same(m, tag, blockLinear, compression, copied, kindProbes()))
-            continue;
+    const uint8_t probed = kindProbes();
+    const auto takeHit = [&](const BackingAsk &ask) -> Texture * {
         Backing *b = ask.backing;
         const uint64_t closed = closedCount_.load(std::memory_order_relaxed);
         // Once this command buffer has published lastClosed == closed, trimBackings sees backingStale == false until
@@ -184,6 +183,19 @@ Texture *Device::lastBacking(const Texture &m, uint32_t tag, bool blockLinear, b
         b->lastClosed.store(closed, std::memory_order_seq_cst);
         // a trim moves the epoch before it reads the stamps: one that began since reads ours or is seen here
         return backingEpoch_.load(std::memory_order_seq_cst) == epoch ? &b->texture : nullptr;
+    };
+    const uint32_t hint = lastHitAsk_.load(std::memory_order_relaxed) & uint32_t(asks_.size() - 1);
+    if (const BackingAsk &ask = asks_[hint];
+        ask.epoch == epoch && ask.same(m, tag, blockLinear, compression, copied, probed))
+        return takeHit(ask);
+    for (uint32_t i = 0; i < asks_.size(); ++i) {
+        if (i == hint)
+            continue;
+        const BackingAsk &ask = asks_[i];
+        if (ask.epoch != epoch || !ask.same(m, tag, blockLinear, compression, copied, probed))
+            continue;
+        lastHitAsk_.store(i, std::memory_order_relaxed);
+        return takeHit(ask);
     }
     return nullptr;
 }
@@ -206,7 +218,9 @@ Texture *Device::backing(std::unique_lock<gm20b::Mutex> &l, DeferredFrees &defer
             lastBackings_[tag] = b;
         ask.backing = b;
         ask.epoch = backingEpoch_.load(std::memory_order_relaxed);
-        asks_[nextAsk_++ % asks_.size()] = ask;
+        const uint32_t slot = nextAsk_++ & uint32_t(asks_.size() - 1);
+        asks_[slot] = ask;
+        lastHitAsk_.store(slot, std::memory_order_relaxed);
         return &b->texture;
     };
     const auto matches = [&](const Backing *b) {
@@ -271,8 +285,8 @@ Texture *Device::copyScratch(std::unique_lock<gm20b::Mutex> &l, DeferredFrees &d
                 if (b->plain && b->plain != mem && b->plain->holds(tag, kPlainPool, false))
                     b->retired = true;
             backingsChanged();
-            compRearm_ = true;
-            compStart();
+            // the memory's own idle time too: its backing is made after this, so nothing else may be due yet
+            compRearmIdle(compSooner(compDeadline(), compClock() + kCompIdleNs));
         }
     }
     for (Backing *b : backings_) {
@@ -302,8 +316,7 @@ void Device::reclaimIdleNow()
 {
     std::lock_guard<gm20b::Mutex> l(lock_);
     reclaimAhead_ = kCompIdleNs + 1;
-    compRearm_ = true;
-    compStart();
+    compLookNow();
 }
 #endif
 
@@ -311,18 +324,21 @@ void Device::reclaimIdleNow()
 // one (a compressed backing, or one on larger memory of its tag, replaced it) as soon as its last use completed, as no pass
 // takes it again; one on compressed or shared plain memory after 10 s unused too, also while the process commits nothing
 // (comp.h backingStale; the compressed-memory thread trims then).
-void Device::trimBackings(DeferredFrees &deferred)
+void Device::trimBackings(DeferredFrees &deferred, bool releasing)
 {
     // the counts before the backings' stamps: a commit stores its stamps before it moves them
     const uint64_t committed = commits(), closedNow = closedCount_.load(std::memory_order_acquire);
-    uint64_t now = compClock();
+    uint64_t now = releasing ? UINT64_MAX : compClock();
 #if SWITCH_METAL_DIAGNOSTICS
-    now += std::exchange(reclaimAhead_, 0);
+    if (!releasing)
+        now += std::exchange(reclaimAhead_, 0);
 #endif
     const auto stale = [&](const Backing *b) {
-        return backingStale(committed, b->lastCommit.load(std::memory_order_seq_cst), closedNow,
-                            b->lastClosed.load(std::memory_order_seq_cst), now,
-                            b->usedNs.load(std::memory_order_relaxed), b->retired, b->comp || b->plain) &&
+        const uint64_t lastClosed = b->lastClosed.load(std::memory_order_seq_cst);
+        return (releasing
+                    ? backingIdle(closedNow, lastClosed)
+                    : backingStale(committed, b->lastCommit.load(std::memory_order_seq_cst), closedNow, lastClosed, now,
+                                   b->usedNs.load(std::memory_order_relaxed), b->retired, b->comp || b->plain)) &&
                (!b->submitted.load(std::memory_order_relaxed) || done(b->lastUse.load(std::memory_order_relaxed)));
     };
     const size_t ready = comp_.ready.size();

@@ -21,11 +21,7 @@ struct BufferTextureRowsScene: GPUScene {
         let bytes = source.contents().assumingMemoryBound(to: UInt8.self)
         for i in 0 ..< (Self.row * h) { bytes[Self.start + i] = UInt8((i * 37 + 11) & 255) }
         let pattern = (0 ..< (w * h * 4)).map { bytes[Self.start + ($0 / (w * 4)) * Self.row + $0 % (w * 4)] }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = .shared
+        let descriptor = MTLTextureDescriptor.texture2D(.rgba8Unorm, w, h, usage: [.shaderRead], storage: .shared)
         guard let texture = source.makeTexture(descriptor: descriptor, offset: Self.start, bytesPerRow: Self.row) else {
             throw TestFailure("makeTexture over the buffer returned nil")
         }
@@ -64,11 +60,7 @@ struct BufferTextureRowsScene: GPUScene {
                     blit.fill(buffer: source, range: range, value: fills[1])
                     blit.endEncoding()
                 }
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 encoder.setRenderPipelineState(pipeline)
                 encoder.setVertexBuffer(corners, offset: 0, index: 0)
                 encoder.setFragmentTexture(texture, index: 0)

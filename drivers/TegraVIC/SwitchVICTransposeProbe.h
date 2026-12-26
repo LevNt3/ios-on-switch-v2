@@ -13,6 +13,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "SwitchVICProbeCommon.h"
 #include "TegraVICConfig.h"
 
 #define SWITCH_VIC_TRANSPOSE_PROBE_MAGIC 0x56543432u  // 'VT42'
@@ -278,12 +279,7 @@ inline bool clean(const SwitchVICTransposeResult &r)
 
 inline void summarise(SwitchVICTransposeProbeReply *reply)
 {
-    reply->cleanCases = 0;
-    for (uint32_t i = 0; i < reply->count; i++) {
-        if (clean(reply->results[i]))
-            reply->cleanCases |= 1u << i;
-    }
-    reply->controlsClean = (reply->cleanCases & 3u) == 3u;
+    switch_vic_probe_summarise(reply, 3u, clean);
 }
 
 }  // namespace switch_vic_transpose_probe

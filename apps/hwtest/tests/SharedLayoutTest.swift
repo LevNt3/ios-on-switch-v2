@@ -29,9 +29,7 @@ struct SharedLayoutTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         for c in Self.cases { try await check(gpu, c, &metrics, &wrong) }
@@ -80,16 +78,10 @@ struct SharedLayoutTest: HWTest {
         let into = try gpu.texture(c.format, c.width, c.height, usage: [.renderTarget, .shaderRead])
         let state = try gpu.render(fragment: "shared_read_fragment", format: c.format)
         let sample: (MTLCommandBuffer) -> Void = { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = into
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(into, load: .dontCare))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(texture, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         let path = try await gpu.run(sample).path

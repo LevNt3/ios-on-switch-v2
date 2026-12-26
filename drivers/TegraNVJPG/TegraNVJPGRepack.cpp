@@ -24,6 +24,7 @@ switch_gpu_backing *gBacking;
 // re-pack copies none of the buffer, which may still hold an earlier decode's picture, another process's. 16 bytes and
 // 16-byte aligned: the only hardware evidence for the predicate (Mesa's nak hw_tests) reads a 16-byte structure there.
 constexpr uint64_t kGuardBytes = 16;
+constexpr uint64_t kRepackKeepBytes = 16ULL << 20;
 
 uint64_t guardOffset()
 {
@@ -255,6 +256,11 @@ int tegra_nvjpg_repack_end(TegraNVJPGRepackRun *run, int ret)
 {
     const int status = __atomic_load_n(&run->status, __ATOMIC_ACQUIRE);
     switch_vic_surface_release_access(&run->access);
+    if (gBacking && gPages && gPages->size > kRepackKeepBytes) {
+        switch_gpu_backing_release(gBacking);
+        gBacking = nullptr;
+        gPages = nullptr;
+    }
     if (run->queued) {
         if (status)
             IOLog("TegraNVJPG: %s re-pack into the destination failed (%d); this decode fails\n",
@@ -267,4 +273,13 @@ int tegra_nvjpg_repack_end(TegraNVJPGRepackRun *run, int ret)
         return ret ? ret : -5;
     }
     return ret;
+}
+
+void tegra_nvjpg_repack_reclaim(void)
+{
+    if (!gBacking)
+        return;
+    switch_gpu_backing_release(gBacking);
+    gBacking = nullptr;
+    gPages = nullptr;
 }

@@ -30,18 +30,19 @@
 // to the caller, which has its own error path. (On Hoag only, MAX77620 LDO8 also powers the I2C1 pads.) The touch panel
 // needs its own supplies/reset GPIOs before it answers on I2C3.
 //
-// Transfers are serialized per bus with an IOLock; the API is synchronous and every completion comes by interrupt.
+// Transfers are serialized per bus by a non-blocking FIFO queue; callers can submit asynchronously from any context
+// via tegra_i2c_submit_async() (completion callbacks run off the bus spinlock and off primary IRQ context) or block
+// in thread context via tegra_i2c_transfer()/read()/write(). Every completion comes by interrupt.
 // tegra_i2c_init() claims the bus's SPI, I2C1 38, I2C2 84, I2C3 92, I2C4 120, I2C5 53 (Linux tegra210.dtsi:676/691/
-// 706/721/739; the OLED DTB i2c@7000c000.. nodes), sleeping in switch_interrupt_nub() until the GIC is up; a caller
-// sleeps until the work loop action reports packet completion, NACK or arbitration loss (FIFO refills and drains
-// happen there too; the bus clear completes by INT_BUS_CLEAR_DONE). There is no polled mode (tegra_i2c_final_transfer,
-// the power-off's last transfers, and tegra_i2c_raw_write, debug power marks with interrupts off, aside): an interrupt that cannot be attached, or a wait that times out while the
-// controller asserts an unmasked status bit, panics with the controller and GIC state. I2C5 is no exception:
-// switchroot's L4T kernel drives i2c@7000d000 by interrupt like the other buses (OLED DTB node: interrupts SPI 53,
-// status okay; Linux i2c-tegra.c probe requests every non-DVC bus's IRQ), and nothing else uses that register block
-// at runtime (CL-DVFS is its own initiator on the PWR_I2C pads; the PMC bootrom-commands on controller 4 run only in
-// the BootROM on reset). Call only from thread context, never with a spinlock held or from an interrupt/filter
-// handler. After a failed transfer an owned bus is reset and reinitialized (as Linux i2c-tegra does).
+// 706/721/739; the OLED DTB i2c@7000c000.. nodes), sleeping in switch_interrupt_nub() until the GIC is up; there is no
+// polled mode (tegra_i2c_final_transfer, the power-off's last transfers, and tegra_i2c_raw_write, debug power marks
+// with interrupts off, aside): an interrupt that cannot be attached, or a wait that times out while the controller
+// asserts an unmasked status bit, panics with the controller and GIC state. I2C5 is no exception: switchroot's L4T
+// kernel drives i2c@7000d000 by interrupt like the other buses (OLED DTB node: interrupts SPI 53, status okay; Linux
+// i2c-tegra.c probe requests every non-DVC bus's IRQ), and nothing else uses that register block at runtime (CL-DVFS
+// is its own initiator on the PWR_I2C pads; the PMC bootrom-commands on controller 4 run only in the BootROM on reset).
+// Synchronous helpers must be called from thread context only. After a failed transfer an owned bus is reset and
+// reinitialized (as Linux i2c-tegra does).
 //
 // I2C3 is a chained bus: once its owner's check has turned that on (tegra_i2c_set_chained), a write of up
 // to 8 bytes then a read is one submission ending in one interrupt and a read that fits the 32-byte RX FIFO takes no RX
@@ -81,12 +82,37 @@ struct tegra_i2c_counters {
 #define TEGRA_I2C_MAX_TRANSFER  4096
 #define TEGRA_I2C_MAX_REG_WRITE 63
 
+typedef void (*tegra_i2c_callback)(void *ctx, int status);
+
+// Caller-owned request node kept alive until `complete` runs.
+struct tegra_i2c_request {
+    uint8_t addr;
+    const void *tx;
+    size_t txlen;
+    void *rx;
+    size_t rxlen;
+    tegra_i2c_callback complete;
+    void *ctx;
+    struct tegra_i2c_request *next;
+    uint8_t reg_buf[TEGRA_I2C_MAX_REG_WRITE + 1];
+    int status;
+    uint8_t internal_flags;
+    uint8_t internal_done;
+};
+
 // Maps the controller, CAR and pinmux (once), claims the bus's interrupt and brings the bus up.
 // Idempotent and thread-safe; later calls for an initialized bus return TEGRA_I2C_OK immediately.
 // May sleep until the GIC is up (panics after 10 s, in switch_interrupt_nub).
 int tegra_i2c_init(unsigned bus);
 
-// Write tx (if txlen) then, after a repeated START, read rx (if rxlen). 7-bit address.
+// Non-blocking FIFO submission: never sleeps, never invokes `req->complete` inline. Returns TEGRA_I2C_OK once queued.
+int tegra_i2c_submit_async(unsigned bus, struct tegra_i2c_request *req);
+int tegra_i2c_read_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg, void *buf, size_t len,
+                         tegra_i2c_callback complete, void *ctx);
+int tegra_i2c_write_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg, const void *buf,
+                          size_t len, tegra_i2c_callback complete, void *ctx);
+
+// Write tx (if txlen) then, after a repeated START, read rx (if rxlen). 7-bit address. Thread context.
 int tegra_i2c_transfer(unsigned bus, uint8_t addr, const void *tx, size_t txlen, void *rx, size_t rxlen);
 
 // Register read: write reg, repeated START, read len bytes.
@@ -138,9 +164,9 @@ void tegra_i2c_set_dma(unsigned bus, bool on);
 // The bus's counters (zeros for a bad bus). Any thread; a snapshot, not taken under the bus's lock.
 void tegra_i2c_get_counters(unsigned bus, struct tegra_i2c_counters *out);
 
-// System sleep (drivers/SwitchSuspend), thread context, both from the same thread: suspend holds every bus (later
-// transfers wait) until resume has re-clocked and reconfigured the controllers after SC7. Panics if a bus does not
-// come back.
+// System sleep (drivers/SwitchSuspend), thread context: suspend marks every bus suspended, drains any active transfer,
+// disables its IRQ and masks INT_MASK (later requests stay queued until resume); resume restores the controllers after
+// SC7 and kicks queued requests. Panics if a bus does not come back.
 void tegra_i2c_suspend(void);
 void tegra_i2c_resume(void);
 

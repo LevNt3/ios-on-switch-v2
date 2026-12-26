@@ -231,11 +231,12 @@ struct vm_page {
 	    vmp_realtime:1,                  /* page used by realtime thread */
 #if !CONFIG_TRACK_UNMODIFIED_ANON_PAGES
 	    vmp_switch_prefetched:1,         /* page brought in by boot prefetch (O&P) */
-	    vmp_unused_page_bits:2;
+	    vmp_switch_hot:1,                /* in the resident set, switch/resident.h (P) */
+	    vmp_unused_page_bits:1;
 #else /* ! CONFIG_TRACK_UNMODIFIED_ANON_PAGES */
 	vmp_unmodified_ro:1,                 /* Tracks if an anonymous page is modified after a decompression (O&P).*/
 	vmp_switch_prefetched:1,             /* page brought in by boot prefetch (O&P) */
-	vmp_unused_page_bits:1;
+	vmp_switch_hot:1;                    /* in the resident set, switch/resident.h (P) */
 #endif /* ! CONFIG_TRACK_UNMODIFIED_ANON_PAGES */
 
 	/*
@@ -1476,11 +1477,27 @@ extern bool             vm_pool_low(void);
 extern vm_page_t        vm_page_grab(void);
 extern vm_page_t        vm_page_grab_options(int flags);
 
+typedef struct switch_vm_contig64_saved {
+	int             slot;
+	vm_object_t     prev_object;
+	uint8_t         prev_phase;
+	uint8_t         prev_has_pending;
+	vm_object_offset_t prev_pending_offset;
+	uint8_t         active;
+} switch_vm_contig64_saved_t;
+
+extern void             switch_vm_contig64_ctx_enter(
+	switch_vm_contig64_saved_t *saved,
+	vm_object_t object);
+extern void             switch_vm_contig64_ctx_leave(
+	switch_vm_contig64_saved_t *saved);
+
 #define VM_PAGE_GRAB_OPTIONS_NONE 0x00000000
 #if CONFIG_SECLUDED_MEMORY
 #define VM_PAGE_GRAB_SECLUDED     0x00000001
 #endif /* CONFIG_SECLUDED_MEMORY */
 #define VM_PAGE_GRAB_Q_LOCK_HELD  0x00000002
+#define VM_PAGE_GRAB_DMA_READ     0x00000004
 
 extern vm_page_t        vm_page_grablo(void);
 
@@ -1641,6 +1658,14 @@ extern wait_result_t    vm_page_sleep(
 
 extern void vm_pressure_response(void);
 
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+extern unsigned int     switch_vm_contig64_reserve_pages(void);
+extern unsigned int     switch_vm_contig64_reclaim(unsigned int target_free);
+#define SWITCH_VM_CONTIG64_RESERVE_PAGES()      switch_vm_contig64_reserve_pages()
+#else
+#define SWITCH_VM_CONTIG64_RESERVE_PAGES()      (0u)
+#endif
+
 #if CONFIG_JETSAM
 extern void memorystatus_pages_update(unsigned int pages_avail);
 
@@ -1648,6 +1673,7 @@ extern void memorystatus_pages_update(unsigned int pages_avail);
 	memorystatus_pages_update(              \
 	        vm_page_pageable_external_count + \
 	        vm_page_free_count +            \
+	        SWITCH_VM_CONTIG64_RESERVE_PAGES() + \
 	        VM_PAGE_SECLUDED_COUNT_OVER_TARGET() + \
 	        (VM_DYNAMIC_PAGING_ENABLED() ? 0 : vm_page_purgeable_count) \
 	        ); \
@@ -1852,6 +1878,73 @@ extern void switch_vm_prefetch_first_use(void *object, uint64_t offset) __attrib
 	bool __switch_unused_wake = false;                      \
 	VM_PAGE_CONSUME_CLUSTERED_WAKE(mem, __switch_unused_wake); \
 	(void)__switch_unused_wake;                             \
+	MACRO_END
+
+/*
+ * Switch: the resident set (switch/resident.h). vmp_switch_hot is set under the page queues lock, as vmp_realtime
+ * is, and cleared wherever a page leaves its object: the scan's reclaim, vm_page_free_prepare_queues, a page's
+ * relocation, the secluded grab's steal, and once more where a page reaches the free queue. Declared here as the
+ * prefetch hooks above are: not every unit that includes this has kernel/switch's headers.
+ */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern bool switch_vm_resident_thread(void);
+extern void switch_vm_resident_marked(void);
+extern void switch_vm_resident_unmarked(void);
+extern bool switch_vm_resident_keep(void);
+extern void switch_vm_resident_stole(void);
+extern bool switch_vm_resident_replay_marks(void);
+#ifndef SWITCH_RESIDENT_COUNTS
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
+#define SWITCH_RESIDENT_COUNTS 1
+extern void switch_vm_resident_count_reclaim(bool shared_cache, bool hot, bool with_file);
+extern void switch_vm_resident_count_read_back(bool shared_cache);
+extern void switch_vm_resident_count_pagein(bool evicted_before);
+#else
+#define SWITCH_RESIDENT_COUNTS 0
+#endif
+#endif
+#ifdef __cplusplus
+}
+#endif
+
+#define SWITCH_VM_PAGE_HOT_SET_LOCKED(mem)                      \
+	MACRO_BEGIN                                             \
+	if (!(mem)->vmp_switch_hot) {                           \
+	        (mem)->vmp_switch_hot = TRUE;                   \
+	        switch_vm_resident_marked();                    \
+	}                                                       \
+	MACRO_END
+
+/*
+ * vm_fault_enqueue_page's mark. Inside its own page queues hold when it made one (a new, a speculative or a cleaned
+ * page). A page already on the active or inactive queue has no hold: the lock is tried once and the mark skipped when
+ * it is taken, so the faulting thread never waits behind the page-out scan; a later fault on the page tries again.
+ * Without it such a page (a font, a framework outside the shared cache, an asset catalogue another process or the
+ * boot's replay read) would join the set only after being evicted and read back once.
+ */
+#define SWITCH_VM_PAGE_HOT_FAULT(mem, queues_locked)            \
+	MACRO_BEGIN                                             \
+	if (__improbable(!(mem)->vmp_switch_hot &&              \
+	    !VM_PAGE_OBJECT(mem)->internal &&                   \
+	    !VM_PAGE_OBJECT(mem)->private &&                    \
+	    switch_vm_resident_thread())) {                     \
+	        if (queues_locked) {                            \
+	                SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);     \
+	        } else if (vm_page_trylockspin_queues()) {      \
+	                SWITCH_VM_PAGE_HOT_SET_LOCKED(mem);     \
+	                vm_page_unlock_queues();                \
+	        }                                               \
+	}                                                       \
+	MACRO_END
+
+#define SWITCH_VM_PAGE_HOT_CLEAR(mem)                           \
+	MACRO_BEGIN                                             \
+	if (__improbable((mem)->vmp_switch_hot)) {              \
+	        (mem)->vmp_switch_hot = FALSE;                  \
+	        switch_vm_resident_unmarked();                  \
+	}                                                       \
 	MACRO_END
 
 

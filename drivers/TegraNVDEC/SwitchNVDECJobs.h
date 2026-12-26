@@ -6,15 +6,17 @@ struct switch_dma_buffer;
 struct switch_gpu_backing_token;
 
 bool switch_nvdec_jobs_start(const switch_dma_buffer &setup, uint32_t syncpt, uint32_t completed);
+void switch_nvdec_jobs_stop();
 // New jobs wait until switch_nvdec_jobs_resume. drain: once the queued ones are done; else only if none is queued and
 // no cancellation is under way.
 bool switch_nvdec_jobs_park(bool drain);
+void switch_nvdec_jobs_unsuspend();
 // Idle power gating (TegraNVDEC.cpp): a submission holds the powered engine (on again first if it was off), and the
 // queue draining starts the idle timer.
 int switch_nvdec_power_use();
 void switch_nvdec_power_done();
-// tegra_nvdec_power_lock held: the engine stays as it is (no idle power-off; sleep waits) until the release.
-void switch_nvdec_power_hold_locked();
+// Acquires NVDEC's own gate lock (never tegra_nvdec_power_lock) and holds the engine powered if it is on.
+bool switch_nvdec_power_hold();
 void switch_nvdec_power_release();
 void switch_nvdec_power_idle();
 // The engine a cancellation's reset did not bring back, handed to the gate once the cancelled jobs have all ended (its

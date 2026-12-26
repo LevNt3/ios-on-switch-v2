@@ -106,6 +106,8 @@
 #include <vm/vm_phantom_cache_internal.h>
 #endif
 #include <switch/prefetch_vm.h>
+#include <switch/pmap_hint.h>
+#include <switch/readahead_policy.h>
 
 #if VM_OBJECT_ACCESS_TRACKING
 uint64_t vm_object_access_tracking_reads = 0;
@@ -1325,6 +1327,9 @@ vm_object_cache_evict(
 
 				ep_moved++;
 			} else {
+#if SWITCH_RESIDENT_COUNTS
+				switch_vm_resident_count_reclaim(object->object_is_shared_cache, p->vmp_switch_hot, true);
+#endif
 #if CONFIG_PHANTOM_CACHE
 				vm_phantom_cache_add_ghost(p);
 #endif
@@ -2365,7 +2370,12 @@ page_is_paged_out(
  */
 #if DEVELOPMENT || DEBUG
 int madvise_free_debug = 0;
-int madvise_free_debug_sometimes = 1;
+/*
+ * Switch: 0 where Apple's development kernels have 1, which zeroes every other page a MADV_FREE* names: 16 KiB
+ * through the physical aperture, about 3.8 us on the A57, on a path libmalloc takes 1600 times a second.
+ * vm.madvise_free_debug_sometimes turns it back on.
+ */
+int madvise_free_debug_sometimes = 0;
 #else /* DEBUG */
 int madvise_free_debug = 0;
 int madvise_free_debug_sometimes = 0;
@@ -2399,12 +2409,14 @@ deactivate_pages_in_object(
 {
 	vm_page_t       m;
 	int             p;
-	struct  vm_page_delayed_work    dw_array;
+	struct  vm_page_delayed_work    dw_array[8];
 	struct  vm_page_delayed_work    *dwp, *dwp_start;
 	bool            dwp_finish_ctx = TRUE;
 	int             dw_count;
 	int             dw_limit;
 	unsigned int    reusable = 0;
+	vm_map_offset_t remove_run_start = 0;
+	vm_map_offset_t remove_run_end = 0;
 
 	/*
 	 * Examine each page in the chunk.  The variable 'p' is the page number relative to the start of the
@@ -2416,10 +2428,16 @@ deactivate_pages_in_object(
 	dwp_start = dwp = NULL;
 	dw_count = 0;
 	dw_limit = DELAYED_WORK_LIMIT(DEFAULT_DELAYED_WORK_LIMIT);
-	dwp_start = vm_page_delayed_work_get_ctx();
+	/*
+	 * Switch: up to 8 pages' work fits on the stack, covering libmalloc's 16 KiB xzone
+	 * freelist chunks and 64/128 KiB gzone frees without a 32-entry zone allocation.
+	 */
+	if (size > 8 * PAGE_SIZE_64) {
+		dwp_start = vm_page_delayed_work_get_ctx();
+	}
 	if (dwp_start == NULL) {
-		dwp_start = &dw_array;
-		dw_limit = 1;
+		dwp_start = dw_array;
+		dw_limit = MIN(dw_limit, 8);
 		dwp_finish_ctx = FALSE;
 	}
 
@@ -2608,23 +2626,24 @@ deactivate_pages_in_object(
 					vm_object_compressor_pager_state_clr(object, offset);
 
 					if (pmap != PMAP_NULL) {
-						/*
-						 * Tell pmap that this page
-						 * is no longer mapped, to
-						 * adjust the footprint ledger
-						 * because this page is no
-						 * longer compressed.
-						 */
-						pmap_remove_options(
-							pmap,
-							pmap_offset,
-							(pmap_offset +
-							PAGE_SIZE),
-							PMAP_OPTIONS_REMOVE);
+						if (remove_run_end == pmap_offset) {
+							remove_run_end = pmap_offset + PAGE_SIZE;
+						} else {
+							if (remove_run_end > remove_run_start) {
+								pmap_remove_options(pmap, remove_run_start, remove_run_end, PMAP_OPTIONS_REMOVE);
+							}
+							remove_run_start = pmap_offset;
+							remove_run_end = pmap_offset + PAGE_SIZE;
+						}
 					}
 				}
 			}
 		}
+	}
+
+	if (remove_run_end > remove_run_start) {
+		pmap_remove_options(pmap, remove_run_start, remove_run_end, PMAP_OPTIONS_REMOVE);
+		remove_run_start = remove_run_end = 0;
 	}
 
 	if (reusable) {
@@ -2809,6 +2828,11 @@ vm_object_deactivate_pages(
 
 
 	pmap_flush_context_init(&pmap_flush_context_storage);
+#if defined(__arm64__) && !XNU_MONITOR
+	if (size > PAGE_SIZE && pmap != PMAP_NULL) {
+		pmap_flush_context_bind_pmap(&pmap_flush_context_storage, pmap);
+	}
+#endif
 
 	/*
 	 * If we're deactivating multiple pages, try to perform one bulk pmap operation.
@@ -2870,8 +2894,10 @@ vm_object_reuse_pages(
 	vm_object_offset_t      cur_offset;
 	vm_page_t               m;
 	unsigned int            reused, reusable;
+	pmap_flush_context      pfc;
+	void                   *pfc_arg = NULL;
 
-#define VM_OBJECT_REUSE_PAGE(object, m, reused)                         \
+#define VM_OBJECT_REUSE_PAGE(object, m, reused, pfc_arg)                \
 	MACRO_BEGIN                                                     \
 	        if ((m) != VM_PAGE_NULL &&                              \
 	            (m)->vmp_reusable) {                                \
@@ -2891,7 +2917,7 @@ vm_object_reuse_pages(
 	                                          0, /* refmod */       \
 	                                          (PMAP_OPTIONS_CLEAR_REUSABLE \
 	                                           | PMAP_OPTIONS_NOFLUSH), \
-	                                          NULL);                \
+	                                          (pfc_arg));           \
 	        }                                                       \
 	MACRO_END
 
@@ -2899,6 +2925,18 @@ vm_object_reuse_pages(
 	reusable = 0;
 
 	vm_object_lock_assert_exclusive(object);
+
+	pmap_flush_context_init(&pfc);
+#if defined(__arm64__) && !XNU_MONITOR
+	if ((end_offset - start_offset) > PAGE_SIZE_64 && object->reusable_page_count > 1) {
+		vm_map_t cur_map = current_map();
+		pmap_t cur_pmap = (cur_map != VM_MAP_NULL) ? vm_map_pmap(cur_map) : PMAP_NULL;
+		if (cur_pmap != PMAP_NULL && cur_pmap != kernel_pmap) {
+			pmap_flush_context_bind_pmap(&pfc, cur_pmap);
+			pfc_arg = (void *)&pfc;
+		}
+	}
+#endif
 
 	if (object->all_reusable) {
 		panic("object %p all_reusable: can't update pmap stats",
@@ -2934,7 +2972,7 @@ vm_object_reuse_pages(
 				break;
 			}
 			m = vm_page_lookup(object, cur_offset);
-			VM_OBJECT_REUSE_PAGE(object, m, reused);
+			VM_OBJECT_REUSE_PAGE(object, m, reused, pfc_arg);
 		}
 	} else {
 		vm_page_stats_reusable.partial_reuse_calls++;
@@ -2946,9 +2984,11 @@ vm_object_reuse_pages(
 			    m->vmp_offset >= end_offset) {
 				continue;
 			}
-			VM_OBJECT_REUSE_PAGE(object, m, reused);
+			VM_OBJECT_REUSE_PAGE(object, m, reused, pfc_arg);
 		}
 	}
+
+	pmap_flush(&pfc);
 
 	/* update global stats */
 	OSAddAtomic(reusable - reused, &vm_page_stats_reusable.reusable_count);
@@ -5959,6 +5999,17 @@ vm_object_lock_request(
  * On entry the object must be locked and it must be
  * purgeable with no delayed copies pending.
  */
+static inline bool
+switch_vm_object_all_wired_unpurgeable(
+	unsigned int resident_page_count,
+	unsigned int wired_page_count,
+	unsigned int compressed_page_count)
+{
+	return wired_page_count > 0 &&
+	       wired_page_count >= resident_page_count &&
+	       compressed_page_count == 0;
+}
+
 uint64_t
 vm_object_purge(vm_object_t object, int flags)
 {
@@ -6009,7 +6060,10 @@ vm_object_purge(vm_object_t object, int flags)
 
 	object_page_count = object->resident_page_count;
 
-	vm_object_reap_pages(object, REAP_PURGEABLE);
+	if (object->resident_page_count > object->wired_page_count ||
+	    object->paging_in_progress != 0) {
+		vm_object_reap_pages(object, REAP_PURGEABLE);
+	}
 
 	if (object->resident_page_count >= object_page_count) {
 		total_purged_pgcount = 0;
@@ -6220,6 +6274,21 @@ vm_object_purgable_control(
 		if (object->volatile_empty) {
 			/* debugging mode: go straight to empty */
 			new_state = VM_PURGABLE_EMPTY;
+		}
+		if (new_state == VM_PURGABLE_VOLATILE) {
+			unsigned int compressed_page_count = 0;
+			if (VM_CONFIG_COMPRESSOR_IS_PRESENT && object->internal && object->pager != NULL) {
+				compressed_page_count = vm_compressor_pager_get_count(object->pager);
+			}
+			/*
+			 * All-wired objects (e.g. GPU-wired IOSurfaces) have zero reapable pages; keeping them
+			 * non-volatile avoids vm_object_purge() marking them VM_PURGABLE_EMPTY for 0 bytes freed
+			 * while preserving vm_purgeable.c's post-purge VM_PURGABLE_EMPTY invariant.
+			 */
+			if (switch_vm_object_all_wired_unpurgeable(object->resident_page_count,
+			    object->wired_page_count, compressed_page_count)) {
+				new_state = VM_PURGABLE_NONVOLATILE;
+			}
 		}
 	}
 
@@ -6949,20 +7018,24 @@ uint64_t switch_decmpfs_aligned, switch_decmpfs_aligned_pages;
 #define SWITCH_DECMPFS_CHUNK_ALIGN 1  /* 0: page-ins as XNU sizes them (an A/B build); the counters stay */
 #endif
 
-static void
-switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
-    vm_object_fault_info_t fault_info)
+/*
+ * Switch: grows a page-in [*start, *start + *length) towards [lo, hi) through the absent pages around it only (never
+ * bridging a resident or busy page), within the file, the faulting map entry's range and the pager's (and a throttled
+ * thread's) limit, and not when free memory is below the free target (where preheat backs off too). The object is
+ * locked. Returns whether it grew.
+ */
+static bool
+switch_cluster_grow(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info, vm_object_offset_t lo, vm_object_offset_t hi)
 {
-	const uint32_t          chunk = vnode_pager_get_decmpfs_chunk(object->pager);
-	vm_object_offset_t      object_size, lo, hi, s, e;
+	vm_object_offset_t      object_size, s, e;
 	uint32_t                throttle_limit = (uint32_t)MIN(limit, UINT32_MAX);
 
-	if (!SWITCH_DECMPFS_CHUNK_ALIGN || chunk == 0 || chunk < PAGE_SIZE ||
-	    vm_page_free_count + vm_page_cleaned_count < vm_page_free_target) {
-		return;
+	if (vm_page_free_count + vm_page_cleaned_count < vm_page_free_target) {
+		return false;
 	}
 	if (vnode_pager_get_object_size(object->pager, &object_size) != KERN_SUCCESS) {
-		return;
+		return false;
 	}
 	/* a throttled thread's page-in stays within its throttle size, as preheat does */
 	if (vnode_pager_get_throttle_io_limit(object->pager, &throttle_limit) == KERN_SUCCESS && throttle_limit < limit) {
@@ -6971,8 +7044,6 @@ switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_siz
 	object_size = round_page_64(object_size);
 	s = *start;
 	e = *start + *length;
-	lo = s & ~(vm_object_offset_t)(chunk - 1);
-	hi = (e + chunk - 1) & ~(vm_object_offset_t)(chunk - 1);
 	if (hi > object_size) {
 		hi = object_size;
 	}
@@ -6986,7 +7057,7 @@ switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_siz
 		}
 	}
 	if (hi <= lo || s < lo || e > hi || hi - lo > limit) {
-		return;
+		return false;
 	}
 	while (s > lo && vm_page_lookup(object, s - PAGE_SIZE_64) == VM_PAGE_NULL) {
 		s -= PAGE_SIZE_64;
@@ -6995,14 +7066,91 @@ switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_siz
 		e += PAGE_SIZE_64;
 	}
 	if (s == *start && e == *start + *length) {
+		return false;
+	}
+	*start = s;
+	*length = (vm_size_t)(e - s);
+	return true;
+}
+
+static void
+switch_cluster_chunk_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info)
+{
+	const uint32_t          chunk = vnode_pager_get_decmpfs_chunk(object->pager);
+	const vm_size_t         asked = *length;
+
+	if (!SWITCH_DECMPFS_CHUNK_ALIGN || chunk == 0 || chunk < PAGE_SIZE) {
+		return;
+	}
+	if (!switch_cluster_grow(object, start, length, limit, fault_info,
+	    *start & ~(vm_object_offset_t)(chunk - 1),
+	    (*start + asked + chunk - 1) & ~(vm_object_offset_t)(chunk - 1))) {
 		return;
 	}
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_KPROF) && SWITCH_KPROF
 	os_atomic_inc(&switch_decmpfs_aligned, relaxed);
-	os_atomic_add(&switch_decmpfs_aligned_pages, (uint64_t)((e - s - *length) >> PAGE_SHIFT), relaxed);
+	os_atomic_add(&switch_decmpfs_aligned_pages, (uint64_t)((*length - asked) >> PAGE_SHIFT), relaxed);
+#else
+	(void)asked;
 #endif
-	*start = s;
-	*length = (vm_size_t)(e - s);
+}
+
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+/*
+ * Switch: a fault on a shared cache object asks for its 64 KiB block (vm_fault_page: the whole block from the shared
+ * region pager, a cluster hint of the block's size from the file behind it), and the shared region pager then faults
+ * that block's pages from the file one at a time, each with what is left of its request as the hint. Preheat ignores a
+ * hint for default behaviour: at its floor it centres two pages on the first and stops at a resident page, so one
+ * block reached the card as up to four commands of 0.6 to 0.8 ms each. A page-in of a file marked for blocks grows to
+ * the whole blocks it touches, so its pages are all there for a 64 KiB mapping; one of a shared cache file that is not
+ * (it is only ever read through the pager) grows forward over the hint. Either way the block is one command.
+ */
+static void
+switch_cluster_hint_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info, vm_object_offset_t fault_offset)
+{
+	uint64_t        first = 0, last = 0;
+
+	if (PAGE_SHIFT != 14 || fault_info == NULL || fault_info->cluster_size <= PAGE_SIZE) {
+		return;
+	}
+	if (!object->vo_contig_eligible) {
+		const vm_object_offset_t wanted = fault_offset + round_page(fault_info->cluster_size);
+
+		if (object->object_is_shared_cache) {
+			(void)switch_cluster_grow(object, start, length, limit, fault_info, *start,
+			    MAX(*start + *length, wanted));
+		}
+		return;
+	}
+	if (fault_info->cluster_size != SWITCH_PMAP_HINT_SIZE ||
+	    !switch_vm_contig_block_start(*start, object->vo_contig_phase, PAGE_SHIFT, &first) ||
+	    !switch_vm_contig_block_start(*start + *length - PAGE_SIZE_64, object->vo_contig_phase, PAGE_SHIFT, &last)) {
+		return;
+	}
+	(void)switch_cluster_grow(object, start, length, limit, fault_info, first, last + SWITCH_PMAP_HINT_SIZE);
+}
+#endif
+
+static void
+switch_cluster_rdonly_align(vm_object_t object, vm_object_offset_t *start, vm_size_t *length, vm_size_t limit,
+    vm_object_fault_info_t fault_info, vm_object_offset_t orig_start, int sequential_run,
+    int sequential_behavior, vm_behavior_t behavior)
+{
+	uint64_t lo = 0, hi = 0;
+
+	if (!vnode_pager_get_is_rdonly(object->pager)) {
+		return;
+	}
+	if (!switch_readahead_rdonly_window(
+	    orig_start, *start, *length,
+	    sequential_run, sequential_behavior == VM_BEHAVIOR_RSEQNTL,
+	    object->pages_used, object->pages_created, (int)behavior,
+	    (uint32_t)PAGE_SIZE, switch_readahead_rdonly_base_bytes(), &lo, &hi)) {
+		return;
+	}
+	(void)switch_cluster_grow(object, start, length, limit, fault_info, lo, hi);
 }
 
 
@@ -7024,7 +7172,7 @@ vm_object_cluster_size(vm_object_t object, vm_object_offset_t *start,
 	boolean_t               look_ahead  = TRUE;
 	boolean_t               isSSD = FALSE;
 	uint32_t                throttle_limit;
-	int                     sequential_run;
+	int                     sequential_run = 0;
 	int                     sequential_behavior = VM_BEHAVIOR_SEQUENTIAL;
 	vm_size_t               max_ph_size;
 	vm_size_t               min_ph_size;
@@ -7356,6 +7504,13 @@ out:
 		*length = max_length;
 	}
 	if (object->pager != MEMORY_OBJECT_NULL && !object->internal) {
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+		switch_cluster_hint_align(object, start, length, switch_limit, fault_info, orig_start);
+#endif
+		if (max_length > PAGE_SIZE) {
+			switch_cluster_rdonly_align(object, start, length, switch_limit, fault_info, orig_start,
+			    sequential_run, sequential_behavior, behavior);
+		}
 		switch_cluster_chunk_align(object, start, length, switch_limit, fault_info);
 	}
 
@@ -8427,8 +8582,19 @@ out:
 static bool
 switch_upl_below_waiter(upl_t upl, int cur_tier)
 {
-	return cur_tier == THROTTLE_LEVEL_TIER0 && upl->upl_creator != current_thread() &&
-	       switch_vm_prefetch_is_replay_thread != NULL && switch_vm_prefetch_is_replay_thread(upl->upl_creator);
+	extern bool switch_sd_should_demote_io(void *thread);
+	if (upl->upl_creator != current_thread()) {
+		if (cur_tier == THROTTLE_LEVEL_TIER0 &&
+		    switch_vm_prefetch_is_replay_thread != NULL &&
+		    switch_vm_prefetch_is_replay_thread(upl->upl_creator)) {
+			return true;
+		}
+		if (cur_tier < THROTTLE_LEVEL_TIER2 && (upl->flags & UPL_SWITCH_SD_DEMOTED) != 0 &&
+		    !switch_sd_should_demote_io(current_thread())) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void

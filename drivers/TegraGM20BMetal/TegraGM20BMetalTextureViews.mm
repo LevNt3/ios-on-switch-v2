@@ -53,12 +53,12 @@ static const char *viewFormatRefusal(uint32_t source, uint32_t view)
 // A view that was not made: nil with one line (Metal's stop, or no memory or header for it)
 static id<MTLTexture> unmadeView(SwitchMetalTexture *of, SwitchMetalTexture *v, const char *why)
 {
-    SWITCH_REFUSE_DETAIL("gm20b", "tex.view", v->_descriptor.pixelFormat,
+    SWITCH_REFUSE_DETAIL("gm20b", "tex.view", v->_props.shape.format,
                          "no view of format %lu, type %lu, levels %lu, of a %lux%lu texture of format %lu: %s: nil "
                          "(MTLTexture.h newTextureViewWithPixelFormat:, nullable)",
-                         (unsigned long)v->_descriptor.pixelFormat, (unsigned long)v->_descriptor.textureType,
-                         (unsigned long)v->_descriptor.mipmapLevelCount, (unsigned long)of->_descriptor.width,
-                         (unsigned long)of->_descriptor.height, (unsigned long)of->_descriptor.pixelFormat, why);
+                         (unsigned long)v->_props.shape.format, (unsigned long)v->_props.shape.type,
+                         (unsigned long)v->_props.shape.levels, (unsigned long)of->_props.shape.width,
+                         (unsigned long)of->_props.shape.height, (unsigned long)of->_props.shape.format, why);
     return nil;
 }
 
@@ -72,7 +72,7 @@ static uint32_t viewRawFormat(SwitchMetalTexture *owner, MTLPixelFormat format)
         return xrWordsFormat(uint32_t(format));
     if (const gm20b::DecodedFormat *f = gm20b::decodedFormat(uint32_t(format)))
         return f->stored;
-    return format == owner->_descriptor.pixelFormat ? owner->_raw.format : uint32_t(format);
+    return uint32_t(format) == owner->_props.shape.format ? owner->_raw.format : uint32_t(format);
 }
 
 // A view of words held so reads alpha 0 through its stand-in, as the texture does
@@ -93,24 +93,27 @@ static id<MTLTexture> madeView(SwitchMetalTexture *owner, SwitchMetalTexture *v)
                                          levels:(NSRange)levels
                                          slices:(NSRange)slices
 {
-    const NSUInteger allSlices = gm20b::textureLayers(uint32_t(_descriptor.textureType),
-                                                      uint32_t(std::min<NSUInteger>(_descriptor.arrayLength, 2048)));
-    if (type == _descriptor.textureType && !levels.location && levels.length == _descriptor.mipmapLevelCount &&
-        !slices.location && slices.length == allSlices)
+    const gm20b::shapes::TextureShape &s = _props.shape;
+    const NSUInteger allSlices = gm20b::textureLayers(s.type, uint32_t(std::min<uint64_t>(s.array, 2048)));
+    if (uint32_t(type) == s.type && !levels.location && levels.length == s.levels && !slices.location &&
+        slices.length == allSlices)
         return [self newTextureViewWithPixelFormat:format];
-    SwitchMetalTexture *v = [SwitchMetalTexture new];
-    v->_device = _device;
-    v->_descriptor = [_descriptor copy];
-    v->_descriptor.pixelFormat = format;
-    v->_descriptor.textureType = type;
-    v->_descriptor.mipmapLevelCount = levels.length;
+    SwitchMetalTexDesc viewDesc = _props;
+    viewDesc.shape.format = uint32_t(format);
+    viewDesc.shape.type = uint32_t(type);
+    viewDesc.shape.levels = levels.length;
     const NSUInteger shift = std::min<NSUInteger>(levels.location, 63);
-    v->_descriptor.width = std::max<NSUInteger>(_descriptor.width >> shift, 1);
-    v->_descriptor.height = std::max<NSUInteger>(_descriptor.height >> shift, 1);
+    viewDesc.shape.width = std::max<uint64_t>(s.width >> shift, 1);
+    viewDesc.shape.height = std::max<uint64_t>(s.height >> shift, 1);
     if (type == MTLTextureType3D)
-        v->_descriptor.depth = std::max<NSUInteger>(_descriptor.depth >> shift, 1);
+        viewDesc.shape.depth = std::max<uint64_t>(s.depth >> shift, 1);
     const bool viewCube = type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray;
-    v->_descriptor.arrayLength = std::max<NSUInteger>(viewCube ? slices.length / 6 : slices.length, 1);
+    viewDesc.shape.array = std::max<uint64_t>(viewCube ? slices.length / 6 : slices.length, 1);
+
+    SwitchMetalTexture *v = gm20bNewTextureObject();
+    v->_device = _device;
+    v->_props = viewDesc;
+    v->_descriptor = gm20bInternTexDescriptor(viewDesc, _descriptor, false);
     v->_kind = SwitchMetalTextureView;
     v->_parent = self;
     v->_viewPart = true;
@@ -121,13 +124,12 @@ static id<MTLTexture> madeView(SwitchMetalTexture *owner, SwitchMetalTexture *v)
     v->_slicesBase = _slicesBase + uint32_t(slices.location);
     const int header = viewHeaderType(type);
     const bool multisampled = type == MTLTextureType2DMultisample || type == MTLTextureType2DMultisampleArray;
-    const bool inParent = levels.location < _descriptor.mipmapLevelCount && levels.length &&
-                          levels.length <= _descriptor.mipmapLevelCount - levels.location &&
+    const bool inParent = levels.location < s.levels && levels.length && levels.length <= s.levels - levels.location &&
                           slices.location < allSlices && slices.length && slices.length <= allSlices - slices.location;
-    const char *why = viewFormatRefusal(uint32_t(_descriptor.pixelFormat), uint32_t(format));
+    const char *why = viewFormatRefusal(s.format, uint32_t(format));
     if (!why && (!inParent || header < 0 || multisampled != (_raw.samples > 1)))
         why = "levels, slices or a type its texture does not have";
-    if (!why && _gm20bOk && gm20b::decodedOwnForm(uint32_t(v->_levelsOwner->_descriptor.pixelFormat), uint32_t(format)))
+    if (!why && _gm20bOk && gm20b::decodedOwnForm(v->_levelsOwner->_props.shape.format, uint32_t(format)))
         return gm20bFormView(self, format, type, levels, slices);
     if (!why && _gm20bOk)
         v->_gm20bOk = gRM->raw->createPartView(v->_levelsOwner->_raw, viewRawFormat(v->_levelsOwner, format),
@@ -154,38 +156,38 @@ static id<MTLTexture> madeView(SwitchMetalTexture *owner, SwitchMetalTexture *v)
 
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format
 {
-    SwitchMetalTexture *v = [SwitchMetalTexture new];
+    const gm20b::shapes::TextureShape &s = _props.shape;
+    SwitchMetalTexDesc viewDesc = _props;
+    viewDesc.shape.format = uint32_t(format);
+
+    SwitchMetalTexture *v = gm20bNewTextureObject();
     v->_device = _device;
-    v->_descriptor = [_descriptor copy];
-    v->_descriptor.pixelFormat = format;
+    v->_props = viewDesc;
+    v->_descriptor = gm20bInternTexDescriptor(viewDesc, _descriptor, false);
     v->_kind = SwitchMetalTextureView;
     v->_parent = self;
     v->_levelsOwner = _levelsOwner ?: self;
     v->_levelsBase = _levelsBase;
     v->_slicesBase = _slicesBase;
     SwitchMetalTexture *owner = v->_levelsOwner;
-    MTLTextureDescriptor *o = owner->_descriptor;
-    const bool whole = !_levelsBase && !_slicesBase && _descriptor.textureType == o.textureType &&
-                       _descriptor.mipmapLevelCount == o.mipmapLevelCount && _descriptor.arrayLength == o.arrayLength;
-    const char *why = viewFormatRefusal(uint32_t(_descriptor.pixelFormat), uint32_t(format));
+    const gm20b::shapes::TextureShape &os = owner->_props.shape;
+    const bool whole =
+        !_levelsBase && !_slicesBase && s.type == os.type && s.levels == os.levels && s.array == os.array;
+    const char *why = viewFormatRefusal(s.format, uint32_t(format));
     if (!why && _raw.memoryless)
         why = "a memoryless texture takes no view";
-    if (!why && _gm20bOk && gm20b::decodedOwnForm(uint32_t(owner->_descriptor.pixelFormat), uint32_t(format)))
-        return gm20bFormView(
-            self, format, _descriptor.textureType, NSMakeRange(0, _descriptor.mipmapLevelCount),
-            NSMakeRange(0, gm20b::textureLayers(uint32_t(_descriptor.textureType),
-                                                uint32_t(std::min<NSUInteger>(_descriptor.arrayLength, 2048)))));
+    if (!why && _gm20bOk && gm20b::decodedOwnForm(os.format, uint32_t(format)))
+        return gm20bFormView(self, format, MTLTextureType(s.type), NSMakeRange(0, NSUInteger(s.levels)),
+                             NSMakeRange(0, gm20b::textureLayers(s.type, uint32_t(std::min<uint64_t>(s.array, 2048)))));
     if (!why && _gm20bOk) {
         // a depth texture's X32_Stencil8 view reads its own header's stencil (createZetaView)
         if (_raw.zeta || whole)
             v->_gm20bOk = gRM->raw->createView((_raw.zeta ? self : owner)->_raw, viewRawFormat(owner, format), v->_raw);
         else
             v->_gm20bOk = gRM->raw->createPartView(
-                owner->_raw, viewRawFormat(owner, format), uint32_t(viewHeaderType(_descriptor.textureType)),
-                _levelsBase, uint32_t(_descriptor.mipmapLevelCount), _slicesBase,
-                gm20b::textureLayers(uint32_t(_descriptor.textureType),
-                                     uint32_t(std::min<NSUInteger>(_descriptor.arrayLength, 2048))),
-                v->_raw);
+                owner->_raw, viewRawFormat(owner, format), uint32_t(viewHeaderType(MTLTextureType(s.type))),
+                _levelsBase, uint32_t(s.levels), _slicesBase,
+                gm20b::textureLayers(s.type, uint32_t(std::min<uint64_t>(s.array, 2048))), v->_raw);
     }
     if (v->_gm20bOk)
         return madeView(owner, v);

@@ -34,7 +34,6 @@ namespace {
 using namespace harness;
 
 constexpr uint32_t kRefusedThreads = kKernels + 3, kUnboundThreads = kKernels + 5, kTextureThreads = kKernels + 7;
-constexpr uint32_t kCompute = 1, kSendPcasA = 0x02b4;  // NVB1C0_SEND_PCAS_A
 const gm20b::BoundTexture kRgba = {0, MTLPixelFormatRGBA8Unorm, MTLTextureType2D, 1, 1, {2, 3, 4, 5}};
 
 id<MTLDevice> gDevice;
@@ -72,26 +71,6 @@ gm20b::PackKernel textureRecord(uint32_t maxThreads)
     return k;
 }
 
-// The compute launches of every job submitted from `first` on
-uint32_t launches(size_t first)
-{
-    uint32_t n = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, sub = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4)
-                continue;
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i) {
-                const uint32_t m = op == 1 ? method + 4 * k : op == 5 ? method + (k ? 4 : 0) : method;
-                n += sub == kCompute && m == kSendPcasA;
-            }
-        }
-    }
-    return n;
-}
-
 struct Ran {
     MTLCommandBufferStatus status;
     NSInteger code;
@@ -111,7 +90,8 @@ Ran ranCommands(const std::function<void(id<MTLCommandBuffer>)> &record)
     [cb commit];
     [cb waitUntilCompleted];
     NSString *path = [(id)cb valueForKey:@"switchMetalPath"];
-    return {cb.status, cb.error.code, path.UTF8String ?: "", launches(jobs), failedMoved(before, counters(gDevice))};
+    return {cb.status, cb.error.code, path.UTF8String ?: "", computeLaunches(jobs),
+            failedMoved(before, counters(gDevice))};
 }
 
 // One compute encoder `encode` records
@@ -147,18 +127,7 @@ protected:
         gm20b::RecordCache cache;
         ASSERT_TRUE(cache.attach(dir(), 0, 1 << 20));
         ASSERT_TRUE(cache.storeKernel(refused, nullptr, "a texture view of VkFormat 1000470001 NVK has no header for"));
-        metal_complete_states(dir().c_str());
-        const std::string bytes = kernelLibrary();
-        dispatch_data_t data =
-            dispatch_data_create(bytes.data(), bytes.size(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        NSError *error = nil;
-        id<MTLLibrary> library = [gDevice newLibraryWithData:data error:&error];
-        ASSERT_TRUE(library != nil) << (error.description.UTF8String ?: "");
-        MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
-        d.computeFunction = [library newFunctionWithName:@(kernelName(0).c_str())];
-        gState =
-            [gDevice newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-        ASSERT_TRUE(gState != nil) << (error.description.UTF8String ?: "");
+        openKernelStates(gDevice, &gState, 1);
     }
 };
 

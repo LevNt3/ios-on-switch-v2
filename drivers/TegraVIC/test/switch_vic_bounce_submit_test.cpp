@@ -5,10 +5,7 @@
 #include <vector>
 #include "switch_vic_backing_stubs.h"
 #include "../SwitchVICBounceSubmit.cpp"
-
-struct SwitchVICMapping {
-    uint64_t address;
-};
+#include "switch_vic_test_common.h"
 
 namespace {
 OSObject sourceObject, destinationObject;
@@ -127,21 +124,6 @@ protected:
 };
 }
 
-extern "C" const TegraVICTraits *tegra_vic_traits()
-{
-    return &kTegraVICTraits;
-}
-
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
-}
-
 extern "C" int tegra_gm20b_surface_layout(uint64_t pa, tgm_layout *out)
 {
     if ((dstTiled && pa == 0x200000) || (srcTiled && pa == 0x100000))
@@ -214,11 +196,6 @@ SwitchVICMapping *switch_vic_mapping_acquire(switch_gpu_backing *b, bool)
 
 void switch_vic_mapping_release(SwitchVICMapping *)
 {}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *m)
-{
-    return m->address;
-}
 
 int switch_vic_bounce_acquire(const TegraVICSurfaceDesc *src, const TegraVICSurfaceDesc *dst, SwitchVICBounceSlot **out)
 {

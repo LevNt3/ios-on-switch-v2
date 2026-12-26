@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "drivers/TegraGM20B/test/exec/switch_gpu_exec_backing.h"
 #include "drivers/TegraGM20B/SwitchGpuBackingInternal.h"
+#include "drivers/TegraGM20B/test/switch_gpu_backing_stubs.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -18,7 +19,7 @@ std::map<Key, uint32_t> completed;
 bool failed;
 std::mutex timeline_lock;
 uint64_t next_page = 0x80000000;
-bool retirement_scheduled;
+bool &retirement_scheduled = gSwitchBackingRetirementScheduled;
 std::atomic<uint64_t> statusReads;
 
 Key key(const switch_gpu_backing_token *token)
@@ -50,80 +51,6 @@ void release(const switch_gpu_backing_token *)
 {
 }
 }  // namespace
-
-extern "C" {
-struct tgm_coh;
-struct switch_gpu_cpu_lease;
-
-tgm_coh *tgm_coh_find_pa(uint64_t)
-{
-	return nullptr;
-}
-
-void tgm_views_sweep(tgm_coh *)
-{
-}
-
-void tgm_views_deferred_lock(uint32_t, uint32_t)
-{
-}
-
-void tgm_coherency_put(tgm_coh *)
-{
-}
-
-int tegra_gm20b_surface_tiled(uint64_t)
-{
-	return 0;
-}
-
-int switch_gpu_surface_prepare(uint32_t id, void *, uint32_t, switch_gpu_backing **backing,
-			       switch_gpu_cpu_lease **owned, void **descriptor)
-{
-	*owned = nullptr;
-	*descriptor = nullptr;
-	*backing = switch_gpu_backing_find_surface(id);
-	return 0;
-}
-
-void switch_gpu_surface_finish(void *)
-{
-}
-
-uint32_t switch_gpu_surface_users(void *)
-{
-	return 0;
-}
-
-void switch_gpu_surface_descriptor_hold(void *, int)
-{
-}
-
-void switch_gpu_backing_retire(void);
-
-int switch_gpu_backing_prepare_retirement(void)
-{
-	return 0;
-}
-
-void switch_gpu_backing_schedule_retirement(void)
-{
-	retirement_scheduled = true;
-}
-
-uint64_t switch_gpu_backing_time_ns(void)
-{
-	return 100;
-}
-
-void switch_gpu_backing_arm_expiry(uint64_t)
-{
-}
-
-void switch_gpu_backing_cache(const uint64_t *, uint32_t, uint64_t, uint64_t, int)
-{
-}
-}
 
 namespace switch_exec_backing
 {
@@ -186,6 +113,8 @@ bool recorded(switch_gpu_backing *backing, const switch_gpu_backing_token &token
 
 bool lock_held(switch_gpu_backing *backing)
 {
+	if (__atomic_load_n(&backing->fast_lock, __ATOMIC_ACQUIRE) & SWITCH_GPU_BACKING_FAST_HELD)
+		return true;
 	const auto &held = ioLocksHeld();
 	return std::find(held.begin(), held.end(), backing->lock) != held.end();
 }

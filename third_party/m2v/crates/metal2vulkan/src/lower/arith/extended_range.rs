@@ -663,7 +663,7 @@ fn padded_srgb_codes(
                 let x = fb.binary(BinOp::FMul, x, grid)?;
                 let x = fb.glsl(GlslOp::RoundEven, &[x])?;
                 let i = fb.convert(ConvOp::ConvertFToU, x, u1)?;
-                search(fb, table, i)?
+                table::search_r10x6(fb, table, i)?
             }
             (true, _) => {
                 let i = fb.composite_extract(k, &[lane])?;

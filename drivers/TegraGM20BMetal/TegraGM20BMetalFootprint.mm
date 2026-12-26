@@ -3,7 +3,6 @@
 // daemon's limits: iconservicesagent's InactiveHard is 15 MB), by the kernel's own ledger entries, each named with what
 // of the Metal driver lies in it.
 #import "TegraGM20BMetalInternal.h"
-#import "TegraGM20BMetalPassCache.h"
 
 #include <dlfcn.h>
 #include <atomic>
@@ -13,7 +12,7 @@
 #include <malloc/malloc.h>
 #include <unistd.h>
 
-#if SWITCH_METAL_STATS
+#if SWITCH_METAL_DIAGNOSTICS
 namespace {
 
 // The ledger system call's records (XNU osfmk/kern/ledger.h, bsd/kern/sys_generic.c ledger())
@@ -144,6 +143,7 @@ StoreRegion storeRegion()
 
 }  // namespace
 
+#if SWITCH_METAL_STATS
 // The tick's last line: a new one when what the device holds moved by a quarter MiB or the footprint by a MiB
 constexpr int64_t kHeldStep = 256 << 10, kFootprintStep = 1 << 20;
 
@@ -178,7 +178,9 @@ void gm20bMemoryTick()
            kb(int64_t(h.parkedHeaps)), h.parkedHeapCount, kb(f.footprint), limit, kb(f.iokit));
 }
 
-void logGivenBack(size_t relieved, const SwitchMetalPassTrim &passes, const gm20b::Device::Trimmed &kept,
+#endif
+
+void logGivenBack(const char *why, size_t relieved, const gm20b::Device::Trimmed &kept,
                   const gm20b::Device::PurgeStats &purge)
 {
     Footprint f;
@@ -199,8 +201,9 @@ void logGivenBack(size_t relieved, const SwitchMetalPassTrim &passes, const gm20
     d.arenaUse(arenaPlaced, arenaVolatile, &arenaGiven);
     os_log(
         gm20bLog(),
-        "SwitchMetal: idle memory given back: footprint %llu KB = internal %llu KB (malloc %llu KB in use of %llu, raw "
-        "pool "
+        "SwitchMetal: memory given back (%{public}s): footprint %llu KB of limit %llu KB; surface imports still held "
+        "%llu KB in %llu (wired: charged as non-volatile to their creators); footprint = internal %llu KB (malloc "
+        "%llu KB in use of %llu, raw pool "
         "%llu KB in %llu chunks with heaps %llu KB (%llu KB placed, %llu KB volatile, %llu KB given back), shader heap "
         "copies %llu KB, "
         "neither malloc's "
@@ -211,15 +214,17 @@ void logGivenBack(size_t relieved, const SwitchMetalPassTrim &passes, const gm20
         "%d, resident %llu KB); malloc gave back %llu KB; trim let go %zu kept surface imports (%llu KB) and %zu pass "
         "copies naming %zu textures; volatile purge %u (%llu KB), kept %u (%llu KB: committed %u/%u, leases %u, "
         "in-flight %u, busy %u, non-empty %u); parked chunks %llu KB in %u, heaps %llu KB in %u",
-        kb(f.footprint), kb(f.internal - f.alternate), kb(int64_t(heap.size_in_use)), kb(int64_t(heap.size_allocated)),
+        why, kb(f.footprint), (unsigned long long)(f.limit >> 10), kb(int64_t(d.stats.importBytes.load())),
+        (unsigned long long)d.stats.imports.load(), kb(f.internal - f.alternate), kb(int64_t(heap.size_in_use)),
+        kb(int64_t(heap.size_allocated)),
         kb(pool), (unsigned long long)d.stats.poolChunks.load(), kb(int64_t(d.arenaBytes())), kb(int64_t(arenaPlaced)),
         kb(int64_t(arenaVolatile)), kb(int64_t(arenaGiven)), kb(copies), kb(rest),
         kb(f.compressed - f.alternateCompressed), kb(f.iokit), kb(chunksMapped), kb(int64_t(d.wcChunkBytesHeld())),
         kb(int64_t(d.controlMappedBytes())), kb(f.iokit - iokitClaimed), kb(f.alternate + f.alternateCompressed),
         kb(f.purgeable), kb(f.pageTable), ledgered ? "" : " (no ledger: IOKit counts page tables too)",
         kb(int64_t(d.heapInPlaceBytes())), kb(int64_t(store.mapped)), int(store.external), kb(int64_t(store.resident)),
-        kb(int64_t(relieved)), kept.keptImports, kb(int64_t(kept.keptImportBytes)), passes.passes, passes.textures,
-        purge.purged, kb(int64_t(purge.purgedBytes)), purge.skipped, kb(int64_t(purge.skippedBytes)), purge.committed,
+        kb(int64_t(relieved)), kept.keptImports, kb(int64_t(kept.keptImportBytes)), size_t(0), size_t(0), purge.purged,
+        kb(int64_t(purge.purgedBytes)), purge.skipped, kb(int64_t(purge.skippedBytes)), purge.committed,
         purge.committedCount, purge.leases, purge.inFlight, purge.busy, purge.nonEmpty, kb(int64_t(held.parkedChunks)),
         held.parkedChunkCount, kb(int64_t(held.parkedHeaps)), held.parkedHeapCount);
 }

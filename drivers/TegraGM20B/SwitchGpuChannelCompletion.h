@@ -30,7 +30,7 @@ static int chan_completion(struct tgm_chan *chan)
 			nvxnu_wake();
 		return 1;
 	}
-	if (stats_on())
+	if (stamps_on())
 		stats_fences(chan);
 	if (chan->kernel) {
 		present_fenced(chan);

@@ -18,12 +18,11 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 
-from tools.perf import ktrace, recfile, symbols
+from tools.perf import compositor, ktrace, recfile, relbuf, ringclocks, ringcpi, ringframes, swapstage, symbols, wakes
 from tools.perf.source import TICK_HZ
 
 BEFORE_S = 1.0  # what the summary looks back over from the trigger
 GPU_BEFORE_S = 0.2
-FRAME_BEFORE_S = 0.1
 DSC_SPAN = 0x200000000  # a shared cache's mapped size is well under 8 GiB
 IMAGE_SPAN = 256 << 20
 TOP = 8
@@ -241,15 +240,23 @@ def stacks(
     uuid_paths: dict[str, str],
     syms: symbols.Symbols | None = None,
 ) -> list[str]:
-    user = [s for s in ktrace.samples(ring.events) if s.tid == tid and not s.kernel and s.frames]
+    samples = [s for s in ktrace.samples(ring.events) if s.tid == tid and s.frames]
+    user = [s for s in samples if not s.kernel]
+    kernel = Counter(syms.kernel_addr(s.frames[0]) if syms else f'k 0x{s.frames[0]:x}' for s in samples if s.kernel)
+    kernel_line = (
+        [f'{kernel.total()} kernel stack samples; leaves: ' + ', '.join(f'{k} {v}' for k, v in kernel.most_common(TOP))]
+        if kernel
+        else []
+    )
     if not user:
-        return ['no user stack samples of it in the ring']
+        return ['no user stack samples of it in the ring', *kernel_line]
     leaves = Counter(n.where(tid, s.frames[0], uuid_paths, syms) for s in user)
     whole = Counter(tuple(n.where(tid, f, uuid_paths, syms) for f in s.frames[:6]) for s in user)
     top, count = whole.most_common(1)[0]
     return [
         f'{len(user)} user stack samples; leaves: ' + ', '.join(f'{k} {v}' for k, v in leaves.most_common(TOP)),
         f'most common stack ({count}): ' + ' < '.join(top),
+        *kernel_line,
     ]
 
 
@@ -312,11 +319,36 @@ def sd_lines(ring: ktrace.Ring, lo: int, hi: int) -> list[str]:
     if not picks:
         return []
     by = Counter(f'{"write" if p.write else "read"} {ktrace.SD_CLASSES[p.klass & 3]}' for p in picks)
-    return [
+    out = [
         f'SD queue: {len(picks)} picks (' + ', '.join(f'{k} {v}' for k, v in sorted(by.items())) + '), '
         f'{sum(p.passed for p in picks)} passed older requests; up to {max(p.queued for p in picks)} queued, the head '
         f'waiting up to {max(p.head_waited_us for p in picks) / 1000:.1f} ms'
     ]
+    served = [c for c in ktrace.sd_served(ring.events) if lo <= c.ts <= hi]
+    if served:
+        parts = []
+        for name, write in (('reads', False), ('writes', True)):
+            took = sorted(c.wire_us for c in served if c.write == write)
+            if took:
+                parts.append(
+                    f'{len(took)} {name} {took[len(took) // 2] / 1000:.2f} ms median, {took[-1] / 1000:.1f} ms the '
+                    f'longest, {sum(took) / 1000:.0f} ms in all'
+                )
+        owing = [c for c in served if c.owes]
+        out.append(
+            'SD card time: '
+            + '; '.join(parts)
+            + f'; {len(owing)} chains went ahead of a better read ({sum(c.wire_us for c in owing) / 1000:.0f} ms)'
+        )
+    flushes = [f for f in ktrace.sd_flushes(ring.events) if f.end >= lo and f.start <= hi]
+    if flushes:
+        spans = sorted(ms(f.end - f.start) for f in flushes)
+        out.append(
+            f'SD cache flushes: {len(flushes)}, {spans[len(spans) // 2]:.1f} ms median, {spans[-1]:.1f} ms the longest, '
+            f'{sum(spans):.0f} ms in all; {sum(f.pending for f in flushes)} left pending by the card, '
+            f'{sum(f.reads for f in flushes)} reads picked meanwhile'
+        )
+    return out
 
 
 def room_lines(ring: ktrace.Ring, n: Names, lo: int, hi: int) -> list[str]:
@@ -432,25 +464,32 @@ def unnest_lines(ring: ktrace.Ring, n: Names, lo: int, hi: int) -> list[str]:
     return out
 
 
-def frame_points(ring: ktrace.Ring, lo: int, hi: int) -> str:
-    points = [
-        (e.ts, ktrace.FRAME_POINTS[e.id]) for e in ring.events if e.id in ktrace.FRAME_POINTS and lo <= e.ts <= hi
-    ]
-    if not points:
-        return 'frame points: none in the window'
-    return 'frame points (ms before the trigger): ' + ', '.join(
-        f'{name} {ms(ts - hi):+.1f}' for ts, name in points[-24:]
-    )
-
-
-def summary(
+def summary(  # noqa: PLR0913  the dump, its stackshot decoder and what names its addresses and frames
     ring_path: str,
     shot_path: str,
     kcdata_py: str | None,
     uuid_paths: dict[str, str],
     syms: symbols.Symbols | None = None,
+    *,
+    passes: dict[int, int] | None = None,
 ) -> list[str]:
     ring, n, dump = load(ring_path, shot_path, kcdata_py)
+    if syms is None:
+        return _summary(ring_path, ring, n, dump, uuid_paths, None, passes, 'kernel symbols: none loaded')
+    with syms.kernel_of(dump.head.get('kernel', '') if dump else '') as note:
+        return _summary(ring_path, ring, n, dump, uuid_paths, syms, passes, note)
+
+
+def _summary(  # noqa: PLR0913, PLR0917  summary's dump, read once, and what names it
+    ring_path: str,
+    ring: ktrace.Ring,
+    n: Names,
+    dump: recfile.Dump | None,
+    uuid_paths: dict[str, str],
+    syms: symbols.Symbols | None,
+    passes: dict[int, int] | None,
+    kernel_note: str,
+) -> list[str]:
     base = os.path.basename(ring_path)
     if not ring.events:
         return [f'{base}: ' + (dump.describe() + '; ' if dump else '') + 'an empty ring']
@@ -465,13 +504,15 @@ def summary(
     else:
         at, reason, tid, value = ktrace.trigger(ring.events) or (last, 'none', 0, 0)
     lo = max(first, at - int(BEFORE_S * TICK_HZ))
+    shown = f'{value >> 32} presents in a second, {value & 0xFFFFFFFF} of them slow' if 'pacing' in reason else value
     out = [
-        f'{base}: {reason}, thread {n.who(tid) if tid else "-"}, value {value}; ring '
+        f'{base}: {reason}, thread {n.who(tid) if tid else "-"}, value {shown}; ring '
         f'{ms(last - first) / 1000:.2f} s, {len(ring.events)} events, trigger at {ms(at - first) / 1000:.2f} s'
         + ('' if n.thread else '; no stackshot read (pass --kcdata, XNU tools/lldbmacros/kcdata.py)'),
     ]
     if dump:
         out.append('  ' + dump.describe())
+    out.append('  ' + kernel_note)
     if at - lo < BEFORE_S * TICK_HZ:
         before = f'capture {dump.number("seq") - 1}' if dump and dump.number('seq') else 'the capture before it'
         out.append(f'  the ring reaches {ms(at - lo):.0f} ms before the trigger: {before} read the rest')
@@ -491,5 +532,12 @@ def summary(
     out += ['  ' + line for line in sd_lines(ring, lo, at)]
     out += ['  ' + line for line in unnest_lines(ring, n, lo, at)]
     out += ['  ' + line for line in gpu(ring, n, at - int(GPU_BEFORE_S * TICK_HZ), at)]
-    out.append('  ' + frame_points(ring, at - int(FRAME_BEFORE_S * TICK_HZ), at))
+    out += ['  ' + line for line in compositor.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in relbuf.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in swapstage.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in wakes.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in ringcpi.lines(ring, n.thread, lo, at)]
+    out += ['  ' + line for line in ringframes.lines(ring, lo, last, at, passes)]
+    out += ['  ' + line for line in ringclocks.lines(ring, dump.head if dump else {}, lo, at)]
+    out += ['  ' + line for line in ringclocks.held_lines(ring, n.thread, dump.head if dump else {}, lo, at)]
     return out

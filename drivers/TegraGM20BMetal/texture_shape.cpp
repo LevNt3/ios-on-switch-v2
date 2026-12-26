@@ -4,6 +4,7 @@
 #include "decoded.h"
 #include "format_standin.h"
 #include "gpu.h"
+#include "kernel_texture.h"
 #include "metal_formats.h"
 #include "mip.h"
 #include "srgb_pair.h"
@@ -357,7 +358,7 @@ bool create(Device &d, const TextureShape &asked, Route route, bool tiled, uint3
     const uint32_t layers = textureLayers(s.type, uint32_t(std::min<uint64_t>(s.array, 2048)));
     switch (route) {
     case Route::Chain:
-        return d.createMipTexture(w, h, f, levels, t, nullptr, compressedKind);
+        return d.createMipTexture(w, h, f, levels, t, nullptr, compressedKind, kernelMayStore(s.usage));
     case Route::Block:
         return d.createBlockTexture(w, h, levels, layers, f, headerType(s.type), t, uint32_t(s.depth));
     case Route::Line:

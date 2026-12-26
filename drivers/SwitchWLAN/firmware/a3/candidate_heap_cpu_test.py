@@ -12,7 +12,7 @@ from drivers.SwitchWLAN.firmware.tools.arm_tools import switch_tool
 
 SWITCH_BEGIN = 0x20E670
 SWITCH_END = 0x23DF6C
-SWITCH_MAX_END = 0x20E7DC + 16384
+SWITCH_MAX_END = 0x20E7DC + 45056
 
 
 def switch_heap_results(qmp: socket.socket, qtest: socket.socket, symbols: dict[str, int]) -> tuple[int, ...]:

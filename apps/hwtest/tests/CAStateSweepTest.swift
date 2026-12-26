@@ -28,8 +28,7 @@ public struct CAStateSweepTest: HWTest {
     }
 
     public func run(_ context: TestContext) async throws -> Outcome {
-        let raw = try GPU.make()
-        guard GM20BFacade.kind(of: raw.device) == "gm20b" else { return .skip("the default device is not the facade") }
+        let raw = try FacadeRun.device()
         guard let statesURL = Bundle.main.url(forResource: "ca_states", withExtension: "log"),
               let text = try? String(contentsOf: statesURL, encoding: .utf8),
               let goldensURL = Bundle.main.url(forResource: "ca_goldens", withExtension: "txt"),

@@ -145,21 +145,50 @@ static inline struct xusb_mbox_reply xusb_mbox_answer(uint32_t cmd, uint32_t dat
     return a;
 }
 
+static inline unsigned xusb_mbox_look_offsets(uint32_t first_ms, uint32_t bound_ms, uint32_t *out, unsigned cap)
+{
+    if (!out || !cap)
+        return 0;
+    uint32_t elapsed = 0;
+    uint32_t step = first_ms ? first_ms : 1u;
+    unsigned count = 0;
+    while (count < cap) {
+        const uint32_t remaining = bound_ms > elapsed ? bound_ms - elapsed : 0u;
+        const uint32_t delta = remaining < step ? remaining : step;
+        elapsed += delta;
+        out[count++] = elapsed;
+        if (elapsed >= bound_ms)
+            break;
+        const uint32_t left = bound_ms - elapsed;
+        if (count + 1u == cap)
+            step = left;
+        else
+            step = step <= left / 2u ? step * 2u : left;
+    }
+    return count;
+}
+
 #ifdef __cplusplus
 namespace xusb {
 // The sender's wait, on whatever releases the mailbox handler's lock while it sleeps: the mailbox work loop's
 // IOCommandGate::commandSleep in the kernel, a condition variable in the tests. sleepUntil(look) sleeps until woken or
-// that look's time (0 the first, 1 the deadline) and returns false once it has passed; released() reads the owner.
+// that look's deadline and returns false once it has passed; released() reads the owner.
 template <typename Sleep, typename Released>
-enum xusb_mbox_outcome awaitAnswer(struct xusb_mbox_wait &wait, Sleep sleepUntil, Released released)
+enum xusb_mbox_outcome awaitAnswer(struct xusb_mbox_wait &wait, unsigned lookCount, Sleep sleepUntil, Released released)
 {
-    for (unsigned look = 0; look < 2 && wait.outcome == XUSB_MBOX_WAITING; ++look) {
+    for (unsigned look = 0; look < lookCount && wait.outcome == XUSB_MBOX_WAITING; ++look) {
         while (wait.outcome == XUSB_MBOX_WAITING && sleepUntil(look)) {
         }
         if (wait.outcome == XUSB_MBOX_WAITING && released())
             wait.outcome = XUSB_MBOX_RELEASED;
     }
     return xusb_mbox_wait_end(&wait);
+}
+
+template <typename Sleep, typename Released>
+enum xusb_mbox_outcome awaitAnswer(struct xusb_mbox_wait &wait, Sleep sleepUntil, Released released)
+{
+    return awaitAnswer(wait, 2u, sleepUntil, released);
 }
 }  // namespace xusb
 #endif

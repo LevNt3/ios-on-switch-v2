@@ -3,109 +3,134 @@ load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
-host_test(
-    name = "switch_nvdec_jobs_test",
-    srcs = [
-        "switch_nvdec_jobs_test.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECAccess.h",
-        "//drivers/TegraNVDEC:SwitchNVDECQueue.h",
-        "//drivers/TegraNVDEC:TegraNVDECABI.h",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
-    ],
-)
+OUTPUT_TEST_HDRS = [
+    "//drivers/TegraNVDEC:SwitchNVDECOutput.h",
+    "//drivers/TegraNVDEC:SwitchNVDECPark.h",
+    "//drivers/TegraNVDEC:TegraNVDEC.h",
+    "//drivers/TegraNVDEC:TegraNVDECABI.h",
+    "//drivers/TegraGM20B:SwitchGpuBacking.h",
+    "//drivers/TegraVIC:SwitchNativeSurface.h",
+    "//drivers/TegraVIC:SwitchVICPicture.h",
+    "//drivers/TegraVIC:TegraVICColor.h",
+    "//drivers/TegraVIC:TegraVICPresent.h",
+    "//drivers/TegraVIC:TegraVICSurface.h",
+    "//drivers/TegraVIC:TegraVICRequest.h",
+    "//drivers/TegraVIC:TegraVICConfig.h",
+    "//drivers/TegraVIC:TegraVICFormats.h",
+    "//drivers/TegraVIC:SwitchSurfaceColor.h",
+    "//kits/SwitchDMA:SwitchDMAPages.h",
+]
 
-host_test(
-    name = "switch_nvdec_display_probe_test",
-    srcs = [
-        "switch_nvdec_display_probe_test.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECAccess.h",
-        "//drivers/TegraNVDEC:SwitchNVDECDisplayProbe.h",
-        "//drivers/TegraNVDEC:TegraNVDECABI.h",
-        "//drivers/TegraNVDEC:TegraNVDECCheck.h",
-        "//drivers/TegraNVDEC:TegraNVDECCheckMPEG.h",
-        "//drivers/TegraNVDEC:nvidia/clc5b0.h",
-        "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
-    ],
-)
+OUTPUT_TEST_INPUTS = [
+    "//drivers/TegraNVDEC:SwitchNVDECOutput.cpp",
+    "//drivers/TegraNVDEC:SwitchNVDECPark.cpp",
+]
 
-host_shims(
-    name = "output_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOTypes.h",
-        "kern/task.h",
-    ],
-    stubs = "switch_nvdec_output_stubs.h",
-)
+CANCEL_INPUTS = [
+    "//drivers/TegraNVDEC:TegraNVDECCancel.cpp",
+    "//drivers/TegraNVDEC:TegraNVDECEngine.h",
+    "//drivers/TegraNVDEC:SwitchNVDECJobs.h",
+    "//drivers/TegraHost1x:TegraHost1x.h",
+    "//kits/SwitchEngineIO:SwitchEngineCancel.h",
+]
 
-host_test(
-    name = "switch_nvdec_output_test",
-    srcs = [
-        "switch_nvdec_output_test.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECOutput.h",
-        "//drivers/TegraNVDEC:SwitchNVDECPark.h",
-        "//drivers/TegraNVDEC:TegraNVDEC.h",
-        "//drivers/TegraNVDEC:TegraNVDECABI.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICPresent.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//kits/SwitchDMA:SwitchDMAPages.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraNVDEC:SwitchNVDECOutput.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECPark.cpp",
-    ],
+[host_shims(
+    name = name,
+    headers = headers,
+    stubs = stubs,
+    deps = deps,
+) for name, headers, stubs, deps in [
+    (
+        "output_kernel",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "IOKit/IOTypes.h",
+            "kern/task.h",
+        ],
+        "switch_nvdec_output_stubs.h",
+        [],
+    ),
+    (
+        "completions_kernel",
+        [
+            "IOKit/IOUserClient.h",
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "kern/thread_call.h",
+        ],
+        "switch_nvdec_completions_stubs.h",
+        ["//kits/SwitchEngineIO/test:completion_stubs"],
+    ),
+    (
+        "submit_kernel",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "kern/thread.h",
+            "kern/thread_call.h",
+            "kern/clock.h",
+        ],
+        "switch_nvdec_submit_stubs.h",
+        ["//kits/SwitchEngineIO/test:host_stubs"],
+    ),
+    (
+        "cancel_kernel",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "kern/thread_call.h",
+        ],
+        "switch_nvdec_cancel_stubs.h",
+        [],
+    ),
+]]
+
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + hdrs,
+) for name, hdrs in [
+    (
+        "switch_nvdec_jobs_test",
+        [
+            "//drivers/TegraNVDEC:SwitchNVDECAccess.h",
+            "//drivers/TegraNVDEC:SwitchNVDECQueue.h",
+            "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+            "//drivers/TegraNVDEC:TegraNVDECABI.h",
+            "//drivers/TegraNVDEC:nvidia/clc5b0.h",
+            "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
+        ],
+    ),
+    (
+        "switch_nvdec_display_probe_test",
+        [
+            "//drivers/TegraNVDEC:SwitchNVDECAccess.h",
+            "//drivers/TegraNVDEC:SwitchNVDECDisplayProbe.h",
+            "//drivers/TegraNVDEC:TegraNVDECABI.h",
+            "//drivers/TegraNVDEC:TegraNVDECCheck.h",
+            "//drivers/TegraNVDEC:TegraNVDECCheckMPEG.h",
+            "//drivers/TegraNVDEC:nvidia/clc5b0.h",
+            "//drivers/TegraNVDEC:nvidia/nvdec_drv.h",
+        ],
+    ),
+]]
+
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + OUTPUT_TEST_HDRS,
+    additional_compiler_inputs = OUTPUT_TEST_INPUTS,
+    defines = defines,
     deps = [":output_kernel"],
-)
-
-# SwitchNVDECPark.h: a decode session's buffers, a fixed set however many pictures its exports hold.
-host_test(
-    name = "switch_nvdec_park_test",
-    srcs = [
-        "switch_nvdec_park_test.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECOutput.h",
-        "//drivers/TegraNVDEC:SwitchNVDECPark.h",
-        "//drivers/TegraNVDEC:TegraNVDEC.h",
-        "//drivers/TegraNVDEC:TegraNVDECABI.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICPresent.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//kits/SwitchDMA:SwitchDMAPages.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraNVDEC:SwitchNVDECOutput.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECPark.cpp",
-    ],
-    deps = [":output_kernel"],
-)
-
-host_shims(
-    name = "completions_kernel",
-    headers = [
-        "IOKit/IOUserClient.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOBufferMemoryDescriptor.h",
-    ],
-    stubs = "switch_nvdec_completions_stubs.h",
-)
+) for name, defines in [
+    ("switch_nvdec_output_test", []),
+    (
+        "switch_nvdec_park_test",
+        ["DEVELOPMENT=1"],
+    ),
+]]
 
 host_test(
     name = "switch_nvdec_completions_test",
@@ -113,6 +138,7 @@ host_test(
         "switch_nvdec_completions_test.cpp",
         "//drivers/TegraNVDEC:SwitchNVDECCompletions.h",
         "//drivers/TegraNVDEC:SwitchNVDECQueue.h",
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
         "//drivers/TegraNVDEC:TegraNVDEC.h",
         "//drivers/TegraNVDEC:TegraNVDECABI.h",
         "//drivers/TegraNVDEC:nvidia/clc5b0.h",
@@ -120,22 +146,10 @@ host_test(
         "//drivers/TegraGM20B:SwitchGpuBacking.h",
         "//kits/SwitchDMA:SwitchDMAPages.h",
         "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchEngineIO:SwitchEngineCompletions.h",
     ],
     additional_compiler_inputs = ["//drivers/TegraNVDEC:SwitchNVDECCompletions.cpp"],
     deps = [":completions_kernel"],
-)
-
-host_shims(
-    name = "submit_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-        "kern/clock.h",
-    ],
-    stubs = "switch_nvdec_submit_stubs.h",
 )
 
 host_test(
@@ -145,6 +159,7 @@ host_test(
         "switch_nvdec_submit_test.cpp",
         "//drivers/TegraNVDEC:SwitchNVDECJobs.h",
         "//drivers/TegraNVDEC:SwitchNVDECQueue.h",
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
         "//drivers/TegraNVDEC:SwitchNVDECSemantics.h",
         "//drivers/TegraNVDEC:TegraNVDECEngine.h",
         "//kits/SwitchEngineGate:SwitchEngineGate.h",
@@ -167,13 +182,17 @@ host_test(
         "//kits/SwitchDMA:SwitchDMABuffer.h",
         "//kits/SwitchDMA:SwitchDMAPages.h",
         "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchEngineIO:SwitchEngineCancel.h",
         "//kits/SwitchTime:SwitchTime.h",
     ],
     additional_compiler_inputs = [
         "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
         "//drivers/TegraNVDEC:TegraNVDECCancel.cpp",
     ],
-    deps = [":submit_kernel"],
+    deps = [
+        ":submit_kernel",
+        "//kits/SwitchEngineIO/test:submit_model",
+    ],
 )
 
 host_library(
@@ -185,6 +204,7 @@ host_library(
     hdrs = [
         "//drivers/TegraNVDEC:SwitchNVDECSemantics.h",
         "//drivers/TegraNVDEC:SwitchNVDECQueue.h",
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
         "//drivers/TegraHost1x:SwitchHost1xSemantics.h",
         "//drivers/TegraHost1x:SwitchHost1xResults.h",
     ],
@@ -217,67 +237,42 @@ host_test(
     deps = ["//drivers/TegraGM20B/test:event_kernel"],
 )
 
-# A wedged engine goes back to the idle gate, which powers it on at a later decode (TegraNVDEC.cpp builds in no host
-# test; switch_nvdec_submit_test drives the queue through it).
-host_test(
-    name = "tegra_nvdec_layout_source_test",
-    srcs = ["tegra_nvdec_layout_source_test.cpp"],
-    data = [
-        "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
-        "//drivers/TegraNVDEC:SwitchNVDECOutput.cpp",
-        "//drivers/TegraNVDEC:TegraNVDEC.cpp",
-        "//drivers/TegraNVDEC:TegraNVDECUserClient.cpp",
-    ],
-)
-
-host_test(
-    name = "tegra_nvdec_recover_source_test",
-    srcs = ["tegra_nvdec_recover_source_test.cpp"],
-    data = [
-        "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
-        "//drivers/TegraNVDEC:TegraNVDEC.cpp",
-        "//drivers/TegraNVDEC:TegraNVDECUserClient.cpp",
-    ],
-)
-
-host_test(
-    name = "tegra_nvdec_lock_scope_source_test",
-    srcs = ["tegra_nvdec_lock_scope_source_test.cpp"],
-    data = ["//drivers/TegraNVDEC:TegraNVDECUserClient.cpp"],
-)
-
-# TegraNVDECCancel.cpp on threads: NVJPG's gate takes the shared power lock while NVDEC's falcon reboots and proves
-# itself after a cancellation, under a hold of NVDEC's gate; parking an engine that did not come back takes the lock.
-host_shims(
-    name = "cancel_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/thread_call.h",
-    ],
-    stubs = "switch_nvdec_cancel_stubs.h",
-)
-
-CANCEL_INPUTS = [
-    "//drivers/TegraNVDEC:TegraNVDECCancel.cpp",
-    "//drivers/TegraNVDEC:TegraNVDECEngine.h",
-    "//drivers/TegraNVDEC:SwitchNVDECJobs.h",
-    "//drivers/TegraHost1x:TegraHost1x.h",
-]
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"],
+    data = data,
+) for name, data in [
+    (
+        "tegra_nvdec_layout_source_test",
+        [
+            "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
+            "//drivers/TegraNVDEC:SwitchNVDECOutput.cpp",
+            "//drivers/TegraNVDEC:TegraNVDEC.cpp",
+            "//drivers/TegraNVDEC:TegraNVDECUserClient.cpp",
+        ],
+    ),
+    (
+        "tegra_nvdec_recover_source_test",
+        [
+            "//drivers/TegraNVDEC:SwitchNVDECJobs.cpp",
+            "//drivers/TegraNVDEC:TegraNVDEC.cpp",
+            "//drivers/TegraNVDEC:TegraNVDECUserClient.cpp",
+            "//kits/SwitchEngineIO:SwitchEngineBufferTable.h",
+        ],
+    ),
+    (
+        "tegra_nvdec_lock_scope_source_test",
+        [
+            "//drivers/TegraNVDEC:TegraNVDECUserClient.cpp",
+            "//kits/SwitchEngineIO:SwitchEngineUserClient.h",
+        ],
+    ),
+]]
 
 host_test(
     name = "switch_nvdec_cancel_test",
     srcs = ["switch_nvdec_cancel_test.cpp"],
     additional_compiler_inputs = CANCEL_INPUTS,
-    deps = [":cancel_kernel"],
-)
-
-host_test(
-    name = "switch_nvdec_cancel_tsan_test",
-    srcs = ["switch_nvdec_cancel_test.cpp"],
-    additional_compiler_inputs = CANCEL_INPUTS,
-    copts = ["-fsanitize=thread"],
-    linkopts = ["-fsanitize=thread"],
-    sanitize = False,
+    tsan = True,
     deps = [":cancel_kernel"],
 )

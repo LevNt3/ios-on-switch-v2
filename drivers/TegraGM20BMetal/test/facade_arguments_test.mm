@@ -246,4 +246,94 @@ TEST(FacadeResourceIds, AnEncodersSetAndAHeapsTextureAskToo)
     EXPECT_EQ(tables.textureEntryAt(placed).element, 0u) << "a heap's texture is forgotten with it";
 }
 
+TEST(FacadeArgumentEncoder, EncoderWritesMarkArgumentBufferCpuDirty)
+{
+    @autoreleasepool {
+        id<MTLArgumentEncoder> encoder = [facade::device() newArgumentEncoderWithArguments:descriptors()];
+        ASSERT_NE(encoder, nil);
+        id<MTLBuffer> arguments = shared(256), data = shared(64);
+        id<MTLTexture> t = texture();
+        SwitchMetalBuffer *rawBuf = (SwitchMetalBuffer *)arguments;
+        [encoder setArgumentBuffer:arguments offset:0];
+        const uint64_t afterBind = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        [encoder setBuffer:data offset:0 atIndex:0];
+        const uint64_t afterBuffer = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        EXPECT_GT(afterBuffer, afterBind);
+        [encoder setTexture:t atIndex:1];
+        const uint64_t afterTexture = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        EXPECT_GT(afterTexture, afterBuffer);
+        EXPECT_NE([encoder constantDataAtIndex:6], nullptr);
+        const uint64_t afterConstant = __atomic_load_n(&rawBuf->_raw.cpuDirtyGen, __ATOMIC_ACQUIRE);
+        EXPECT_GT(afterConstant, afterTexture);
+    }
+}
+
+TEST(FacadeResourceIds, ArgumentBufferKeepsEncodedTextureAndSamplerHandlesAliveUntilReplacedOrFreed)
+{
+    const gm20b::HeapTables &tables = gm20b::DeviceHarness::tables(*gRM->raw);
+    uint32_t heapTic = 0, sampler0Tsc = 0, sampler1Tsc = 0, replacedTsc = 0;
+    @autoreleasepool {
+        id<MTLArgumentEncoder> encoder = [facade::device() newArgumentEncoderWithArguments:descriptors()];
+        ASSERT_NE(encoder, nil);
+        id<MTLBuffer> arguments = shared(256);
+        id<MTLHeap> heap = facade::heap(MTLStorageModePrivate, 4u << 20);
+        ASSERT_NE(heap, nil);
+        [encoder setArgumentBuffer:arguments offset:0];
+        @autoreleasepool {
+            id<MTLTexture> inHeap = texture(MTLStorageModePrivate, heap);
+            ASSERT_NE(inHeap, nil);
+            id<MTLSamplerState> s0 = facade::sampler(true);
+            id<MTLSamplerState> s1 = facade::sampler(false);
+            ASSERT_NE(s0, nil);
+            ASSERT_NE(s1, nil);
+            heapTic = ((SwitchMetalTexture *)inHeap)->_raw.tic;
+            sampler0Tsc = ((SwitchMetalSampler *)s0)->_raw.tsc;
+            sampler1Tsc = ((SwitchMetalSampler *)s1)->_raw.tsc;
+            const id<MTLSamplerState> pair[2] = {s0, s1};
+            [encoder setTexture:inHeap atIndex:1];
+            [encoder setSamplerStates:pair withRange:NSMakeRange(4, 2)];
+        }
+        EXPECT_EQ(tables.textureEntryAt(heapTic).element, heapTic);
+        EXPECT_EQ(tables.samplerEntryAt(sampler0Tsc).element, sampler0Tsc);
+        EXPECT_EQ(tables.samplerEntryAt(sampler1Tsc).element, sampler1Tsc);
+
+        @autoreleasepool {
+            id<MTLSamplerState> replacement = facade::sampler(true);
+            ASSERT_NE(replacement, nil);
+            replacedTsc = ((SwitchMetalSampler *)replacement)->_raw.tsc;
+            [encoder setSamplerState:replacement atIndex:4];
+        }
+        EXPECT_EQ(tables.samplerEntryAt(sampler0Tsc).element, 0u);
+        EXPECT_EQ(tables.samplerEntryAt(replacedTsc).element, replacedTsc);
+
+        [encoder setTexture:nil atIndex:1];
+        EXPECT_EQ(tables.textureEntryAt(heapTic).element, 0u);
+        EXPECT_EQ(tables.samplerEntryAt(sampler1Tsc).element, sampler1Tsc);
+    }
+    EXPECT_EQ(tables.samplerEntryAt(replacedTsc).element, 0u);
+    EXPECT_EQ(tables.samplerEntryAt(sampler1Tsc).element, 0u);
+}
+
+TEST(FacadeResourceIds, EncodingTextureOverArgumentBufferDoesNotLeak)
+{
+    const gm20b::HeapTables &tables = gm20b::DeviceHarness::tables(*gRM->raw);
+    uint32_t tic = 0;
+    @autoreleasepool {
+        id<MTLArgumentEncoder> encoder = [facade::device() newArgumentEncoderWithArguments:descriptors()];
+        id<MTLBuffer> arguments = shared(4096);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:16
+                                                                                     height:16
+                                                                                  mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        id<MTLTexture> overSelf = [arguments newTextureWithDescriptor:td offset:256 bytesPerRow:64];
+        ASSERT_NE(overSelf, nil);
+        tic = ((SwitchMetalTexture *)overSelf)->_raw.tic;
+        [encoder setArgumentBuffer:arguments offset:0];
+        [encoder setTexture:overSelf atIndex:1];
+        EXPECT_EQ(tables.textureEntryAt(tic).element, tic);
+    }
+    EXPECT_EQ(tables.textureEntryAt(tic).element, 0u);
+}
+
 }  // namespace

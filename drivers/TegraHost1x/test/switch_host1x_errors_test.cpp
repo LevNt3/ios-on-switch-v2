@@ -333,3 +333,15 @@ TEST_F(Host1xErrors, AnOpcodeThatIsNotIllegalLatchesNothingAndIsNoPanic)
     };
     EXPECT_EQ(switch_host1x_errors_expect_end(100), 0u);
 }
+
+TEST_F(Host1xErrors, ErrorProbeUsesValidDebugChannelAndOutOfRangeExpectIsSafe)
+{
+    static_assert(SWITCH_HOST1X_ERROR_PROBE_CHANNEL < TEGRA_HOST1X_CHANNELS);
+    ASSERT_TRUE(start());
+    switch_host1x_errors_expect(kChannels + 4);
+    switch_test_sleep = [](uint64_t) {
+        return THREAD_TIMED_OUT;
+    };
+    EXPECT_EQ(switch_host1x_errors_expect_end(10), 0u);
+    switch_host1x_errors_rearm(32);
+}

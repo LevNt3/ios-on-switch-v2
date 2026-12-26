@@ -119,20 +119,7 @@ protected:
                     copies->emplace_back(from, to);
             }
         };
-        const auto &jobs = kernel_model::model.jobs;
-        for (size_t j = first; j < jobs.size(); ++j) {
-            const auto &words = jobs[j].words;
-            for (size_t i = 0; i < words.size();) {
-                const uint32_t header = words[i++], op = header >> 29, count = header >> 16 & 0x1fff,
-                               subchannel = header >> 13 & 7, method = (header & 0xfff) << 2;
-                if (op == 4) {
-                    write(subchannel, method, count);
-                    continue;
-                }
-                for (uint32_t k = 0; k < count && i < words.size(); ++k, ++i)
-                    write(subchannel, method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i]);
-            }
-        }
+        kernel_model::forEachJobMethod(first, write);
         return out;
     }
 };
@@ -592,20 +579,7 @@ std::vector<std::pair<uint64_t, bool>> zetaTargets(size_t first)
         else if (method == NVB197_CLEAR_SURFACE && (value & 2) && !out.empty())
             out.back().second = true;
     };
-    const auto &jobs = kernel_model::model.jobs;
-    for (size_t j = first; j < jobs.size(); ++j) {
-        const auto &words = jobs[j].words;
-        for (size_t i = 0; i < words.size();) {
-            const uint32_t header = words[i++], op = header >> 29, count = header >> 16 & 0x1fff,
-                           subchannel = header >> 13 & 7, method = (header & 0xfff) << 2;
-            if (op == 4) {
-                write(subchannel, method, count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < words.size(); ++k, ++i)
-                write(subchannel, method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i]);
-        }
-    }
+    kernel_model::forEachJobMethod(first, write);
     return out;
 }
 

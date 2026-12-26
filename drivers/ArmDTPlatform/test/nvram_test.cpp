@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "bazel/testing/source_text.h"
 #include "drivers/ArmDTPlatform/SwitchNVRAM.h"
 
 class SwitchNVRAMTest : public testing::Test {
@@ -104,4 +106,15 @@ TEST_F(SwitchNVRAMTest, AVersionPropertyOnAnUnrelatedChildDoesNotProveInitializa
     other->properties["Version"] = std::make_shared<OSNumber>(1);
     nvram->children = {other};
     EXPECT_FALSE(switch_platform_nvram_ready(&root));
+}
+
+TEST(ArmDTPlatformSource, PublishedRtcRetainsAndCachesAtomically)
+{
+    const std::string body =
+        switch_ios::test::Body(switch_ios::test::SourceText("../ArmDTPlatform.cpp"), "static IORTC *publishedRTC()");
+    EXPECT_THAT(body, testing::HasSubstr("resources->copyProperty(\"IORTC\")"));
+    EXPECT_THAT(body, testing::HasSubstr("OSDynamicCast(IORTC, obj)"));
+    EXPECT_THAT(body, testing::HasSubstr("__atomic_compare_exchange_n(&gCachedRtc"));
+    EXPECT_THAT(body, testing::HasSubstr("rtc->release();"));
+    EXPECT_THAT(body, testing::Not(testing::HasSubstr("getProperty(\"IORTC\")")));
 }

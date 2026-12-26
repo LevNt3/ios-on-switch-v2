@@ -40,14 +40,13 @@ struct InvalidRequestsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let start = GM20BFacade.counters(of: gpu.device)
         let pattern = try gpu.buffer((0 ..< Self.bytes).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 3) })
         let junk = try gpu.buffer([UInt8](repeating: 0xee, count: Self.bytes))
         let source = try gpu.texture(.rgba8Unorm, Self.side, Self.side, mipmaps: 7)
-        let sourceLevel = (0 ..< Self.levelSide * Self.levelSide * 4).map { UInt8(truncatingIfNeeded: $0 &* 29 &+ 5) }
+        let sourceLevel = (0 ..< Self.levelSide * Self.levelSide * 4)
+            .map { UInt8(truncatingIfNeeded: $0 &* 29 &+ 5) }
         try await gpu.upload(sourceLevel, to: source, bytesPerRow: Self.levelSide * 4, level: Self.level)
         let chain = try gpu.texture(.rgba8Unorm, Self.side, Self.side, mipmaps: 7)
         let narrow = try gpu.texture(.r8Unorm, Self.side, Self.side, mipmaps: 7)
@@ -129,7 +128,8 @@ struct InvalidRequestsTest: HWTest {
             let untouched = try await Self.read(destination, gpu) == left
             let label = past ? "the part inside its level copied, the rest as it was" : "its destination as it was"
             Self.report(
-                key, path: timing.path, neighbours: neighbours, untouched: untouched, label: label, &metrics, &checks
+                key, path: timing.path, neighbours: neighbours, untouched: untouched, label: label, &metrics,
+                &checks
             )
             var own = PathTally()
             own.add(timing.facadePath)
@@ -246,17 +246,16 @@ extension InvalidRequestsTest {
         }
         let mark = try depthState(.always, write: true), behind = try depthState(.less, write: false)
         func pass(_ commands: MTLCommandBuffer, into seen: MTLTexture, load: Bool, decided: MTLStoreAction?) {
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = colour
-            p.colorAttachments[0].resolveTexture = seen
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            p.colorAttachments[0].storeAction = .multisampleResolve
-            p.depthAttachment.texture = depth
-            p.depthAttachment.loadAction = load ? .load : .clear
-            p.depthAttachment.clearDepth = 1
-            p.depthAttachment.storeAction = decided == nil ? .dontCare : .unknown
-            let e = commands.makeRenderCommandEncoder(descriptor: p)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                store: .multisampleResolve,
+                clear: GPU.black,
+                resolve: seen,
+                depth: depth,
+                depthLoad: load ? .load : .clear,
+                depthStore: decided == nil ? .dontCare : .unknown,
+                clearDepth: 1
+            ))!
             e.setRenderPipelineState(state)
             e.setDepthStencilState(load ? behind : mark)
             let (x1, z, rgba): (Float, Float, SIMD4<Float>) = load ? (1, 0.5, [0, 1, 0, 1]) : (0, 0.25, [1, 0, 0, 1])

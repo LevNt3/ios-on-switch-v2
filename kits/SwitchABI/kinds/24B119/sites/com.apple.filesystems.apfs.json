@@ -1,0 +1,13 @@
+{
+  "kind": "24B119",
+  "bundle": "com.apple.filesystems.apfs",
+  "doc": "Splice APFS Fletcher-64 onto the Cortex-A57 8-lane add-only NEON kernel (avoiding V0-only umlal stalls and weight-table loads).",
+  "sites": [
+    {
+      "at": "0xfffffff009eb9b50",
+      "from": "92407c43",
+      "branch_to": "_switch_apfs_fletcher64_raw",
+      "why": "fletcher64_vec entry (and x3, x2, #0xffffffff): branch directly to _switch_apfs_fletcher64_raw with identical (ptr, byte_len, init) -> (sum2 << 32) | sum1 ABI."
+    }
+  ]
+}

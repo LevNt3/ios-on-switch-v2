@@ -5,6 +5,7 @@
 
 #include "awdl.h"
 #include "awdl_radio.h"
+#include "../../../kits/SwitchEndian/SwitchEndian.h"
 
 #include <stdarg.h>
 #include <string.h>
@@ -49,8 +50,17 @@ struct awdl_writer {
 };
 
 uint16_t awdl_psf_period_tu(enum awdl_role role);
-void awdl_put16(uint8_t *p, uint16_t v);
-void awdl_put32(uint8_t *p, uint32_t v);
+
+static inline void awdl_put16(uint8_t *p, uint16_t v)
+{
+    switch_put_le16(p, v);
+}
+
+static inline void awdl_put32(uint8_t *p, uint32_t v)
+{
+    switch_put_le32(p, v);
+}
+
 int awdl_w_begin(struct awdl_writer *w, uint8_t type);
 void awdl_w_end(struct awdl_writer *w);
 void awdl_w_bytes(struct awdl_writer *w, const void *p, size_t n);
@@ -63,10 +73,9 @@ void awdl_w_chanseq(struct awdl_writer *w, const struct awdl_chan seq[AWDL_SEQ_S
 struct awdl_txq_entry {
     uint64_t expires, closes, retry_after;
     uint16_t len;
-    uint8_t group, in_flight;
+    uint8_t group, in_flight, retries;
     uint8_t dst[6];
 #if DEVELOPMENT || DEBUG
-    uint64_t waiting_since, handed_at;
     uint16_t freq;
 #endif
     uint8_t frame[AWDL_MAX_FRAME];
@@ -117,7 +126,6 @@ struct awdl_core {
     uint8_t seq_fixed;  // awdl_core_set_sequence named the sequence: no schedule rebuilds
 #if DEVELOPMENT || DEBUG
     uint8_t switch_home_trial_channel;
-    struct switch_awdl_data_probe switch_probe[AWDL_MAX_PEERS];
     uint32_t switch_tcp_generation;
     uint16_t switch_tcp_lines;
     uint32_t switch_bad_data_generation;
@@ -188,11 +196,12 @@ int switch_awdl_service_stage(struct awdl_core *c, const uint8_t *tlv, size_t le
 int switch_awdl_service_held(const struct awdl_core *c);
 int switch_awdl_service_fits(const struct awdl_core *c);
 void switch_awdl_service_keep(struct awdl_core *c);
-int switch_awdl_service_drop(struct awdl_core *c);  // 1 when a held record went
+int switch_awdl_service_drop(struct awdl_core *c);    // 1 when a held record went
 int switch_awdl_services_clear(struct awdl_core *c);  // 1 when any were held
 void switch_awdl_write_service_bloom(struct awdl_core *c, struct awdl_writer *w);
 void switch_awdl_write_arpa(struct awdl_core *c, struct awdl_writer *w);
 void switch_awdl_write_service_responses(struct awdl_core *c, struct awdl_writer *w);
+size_t switch_awdl_pack_service_responses(struct awdl_core *c, uint8_t *out, size_t cap);
 void switch_awdl_core_service_changed(struct awdl_core *c, uint64_t now);
 #endif
 

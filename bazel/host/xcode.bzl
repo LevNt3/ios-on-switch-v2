@@ -143,8 +143,18 @@ def _xcode_host_impl(rctx):
     if not rctx.path(plist).exists:
         _no_xcode(rctx, "{} has no {}".format(developer, plist))
         return
-    version = _run(rctx, ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleShortVersionString", plist])
-    build = _run(rctx, ["/usr/libexec/PlistBuddy", "-c", "Print :ProductBuildVersion", plist])
+    plist_values = _run(
+        rctx,
+        [
+            "/usr/libexec/PlistBuddy",
+            "-c",
+            "Print :CFBundleShortVersionString",
+            "-c",
+            "Print :ProductBuildVersion",
+            plist,
+        ],
+    ).splitlines()
+    version, build = plist_values[0], plist_values[1]
     toolchain = developer + "/Toolchains/XcodeDefault.xctoolchain/usr/bin"
     clang = _run(rctx, [toolchain + "/clang", "--version"]).splitlines()[0]
     ld = ""
@@ -152,14 +162,17 @@ def _xcode_host_impl(rctx):
         if '"version"' in line:
             ld = line.split(":")[1].strip().strip(",").strip('"')
             break
-    digests = {}
-    for relative in sorted(list(XCODE_PINS["sha256"]) + list(XCODE_PINS["uuid"])):
+    pinned_digests = {}
+    for relative in sorted(XCODE_PINS["sha256"]):
         path = developer + "/" + relative
         rctx.watch(path)
-        digests[relative] = _run(rctx, ["/usr/bin/shasum", "-a", "256", path]).split(" ")[0]
+        pinned_digests[relative] = _run(rctx, ["/usr/bin/shasum", "-a", "256", path]).split(" ")[0]
 
-    pinned_digests = {k: digests[k] for k in XCODE_PINS["sha256"]}
-    uuids = {k: _macho_uuid(rctx, toolchain, developer + "/" + k) for k in sorted(XCODE_PINS["uuid"])}
+    uuids = {}
+    for relative in sorted(XCODE_PINS["uuid"]):
+        path = developer + "/" + relative
+        rctx.watch(path)
+        uuids[relative] = _macho_uuid(rctx, toolchain, path)
     found = {"version": version, "build": build, "clang": clang, "ld": ld, "sha256": pinned_digests, "uuid": uuids}
     found["metal"] = _metal_version(rctx, developer) or XCODE_PINS["metal"]
     mismatches = [k for k in found if found[k] != XCODE_PINS[k]]
@@ -183,13 +196,18 @@ def _xcode_host_impl(rctx):
     xcrun_env = {"DEVELOPER_DIR": developer}
     iphoneos = _run(rctx, ["/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-path"], xcrun_env)
     macosx = _run(rctx, ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], xcrun_env)
+
+    # Key on SDK sha256s + toolchain Mach-O UUIDs (not raw clang/ld bytes or developer_dir) so App Store
+    # and .xip Xcode installs share one remote cache.
     rctx.file("identity", "\n".join([
-        "developer_dir " + developer,
         "version " + version,
         "build " + build,
         "clang " + clang,
         "ld " + ld,
-    ] + ["sha256 {} {}".format(digests[k], k) for k in sorted(digests)]) + "\n")
+    ] + ["sha256 {} {}".format(pinned_digests[k], k) for k in sorted(pinned_digests)] + [
+        "uuid {} {}".format(uuids[k], k)
+        for k in sorted(uuids)
+    ]) + "\n")
 
     # Sourced by the build's action wrappers (bazel/tools/xcode_env.sh): the absolute host paths, never PATH lookups.
     rctx.file("xcode.env", "\n".join([

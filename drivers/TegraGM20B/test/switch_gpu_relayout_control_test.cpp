@@ -116,6 +116,10 @@ extern "C" int switch_gpu_vm_map_volatile(tgm_vm *vm, uint64_t va, uint64_t byte
 	return tgm_vm_map_ordered(vm, va, bytes, mem, offset, kind, readOnly, nullptr);
 }
 
+extern "C" void switch_gpu_mapping_mark_l2_flushed(switch_gpu_mapping *)
+{
+}
+
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
 {
 	*mapping = nullptr;
@@ -199,6 +203,14 @@ extern "C" void tgm_writer_wait(uint32_t, uint32_t)
 }
 
 extern "C" void tgm_cpu_clean_pages(const uint64_t *, uint32_t)
+{
+}
+
+extern "C" void tgm_cpu_inval_pages(const uint64_t *, uint32_t)
+{
+}
+
+extern "C" void tgm_cpu_clean_inval_pages(const uint64_t *, uint32_t)
 {
 }
 

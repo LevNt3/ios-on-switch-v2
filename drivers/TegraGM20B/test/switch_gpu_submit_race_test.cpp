@@ -24,30 +24,8 @@ extern "C" int switch_gpu_events_charged(void)
 	return 0;
 }
 
-extern "C" uint32_t switch_gpu_info_flags(void)
-{
-	return 0;
-}
-
-extern "C" void tgm_hold_samples_take(int, uint32_t *n, uint64_t *max_ns,
-				      switch_gpu_preempt_counts *)
-{
-	*n = 0;
-	*max_ns = 0;
-}
-
-extern "C" void tgm_spare_seeds_line(char *, unsigned long)
-{
-}
-
-extern "C" int tgm_deadline_counts(struct tgm_deadline_counts *)
-{
-	return 0;
-}
-
-extern "C" void tgm_hold_counts(struct tgm_hold_counts *)
-{
-}
+#define GM20B_STUB_PATH_STATS_NOOP 1
+#include "gm20b_test_stubs.h"
 
 namespace
 {

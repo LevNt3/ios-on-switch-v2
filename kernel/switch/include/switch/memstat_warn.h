@@ -21,16 +21,30 @@
 /* the growth past the last warning that warns again, in hundredths of the limit */
 #define SWITCH_MEMSTAT_WARNING_STEP 5
 
-static inline bool switch_memstat_inactive_warn(uint64_t footprint, uint64_t limit_bytes, uint64_t *warned)
+enum switch_memstat_warn_kind {
+    SWITCH_MEMSTAT_WARN_NONE = 0,
+    SWITCH_MEMSTAT_WARN_PROC_LIMIT = 1,
+    SWITCH_MEMSTAT_WARN_PRESSURE = 2,
+};
+
+static inline enum switch_memstat_warn_kind switch_memstat_inactive_warn_kind(uint64_t footprint, uint64_t limit_bytes,
+                                                                              bool is_fatal, uint64_t *warned)
 {
     if (limit_bytes == 0 || footprint < limit_bytes / 100 * SWITCH_MEMSTAT_WARNING_LEVEL) {
-        return false;
+        return SWITCH_MEMSTAT_WARN_NONE;
     }
-    if (*warned != 0 && footprint < *warned + limit_bytes / 100 * SWITCH_MEMSTAT_WARNING_STEP) {
-        return false;
+    const bool fatal_breach = is_fatal && footprint >= limit_bytes;
+    const bool escalate = fatal_breach && *warned < limit_bytes;
+    if (!escalate && *warned != 0 && footprint < *warned + limit_bytes / 100 * SWITCH_MEMSTAT_WARNING_STEP) {
+        return SWITCH_MEMSTAT_WARN_NONE;
     }
     *warned = footprint;
-    return true;
+    return fatal_breach ? SWITCH_MEMSTAT_WARN_PRESSURE : SWITCH_MEMSTAT_WARN_PROC_LIMIT;
+}
+
+static inline bool switch_memstat_inactive_warn(uint64_t footprint, uint64_t limit_bytes, uint64_t *warned)
+{
+    return switch_memstat_inactive_warn_kind(footprint, limit_bytes, false, warned) != SWITCH_MEMSTAT_WARN_NONE;
 }
 
 #endif /* SWITCH_MEMSTAT_WARN_H */

@@ -111,27 +111,49 @@ def halves(v: int, swizzle: int) -> tuple[int, int]:
     raise UnsupportedError('HADD2/HMUL2/HFMA2 with an F32 operand')
 
 
+def half_imm10(word: int) -> tuple[int, int]:
+    lo = (bits(word, 20, 9) << 6) | (bits(word, 29, 1) << 15)
+    hi = (bits(word, 30, 9) << 6) | (bits(word, 56, 1) << 15)
+    return lo, hi
+
+
 def half_op(word: int, name: str, lane: Lane) -> int:
     a = halves(lane.r(bits(word, 8, 8)), bits(word, 47, 2))
-    b = halves(lane.r(bits(word, 20, 8)), bits(word, 28, 2))
     base = name.split('_', 1)[0]
-    ftz = bool(bits(word, 39, 1)) if base == 'HADD2' else False
+    is_imm = name.endswith('_imm')
+    b = half_imm10(word) if is_imm else halves(lane.r(bits(word, 20, 8)), bits(word, 28, 2))
+    if base == 'HADD2':
+        ftz, dnz = bool(bits(word, 39, 1)), False
+    elif base == 'HMUL2':
+        fmz = bits(word, 39, 2)
+        ftz, dnz = fmz == 1, fmz == 2
+    else:
+        fmz = bits(word, 57, 2) if is_imm else bits(word, 37, 2)
+        ftz, dnz = fmz == 1, fmz == 2
+    sat = bool(bits(word, 52, 1)) if is_imm else bool(bits(word, 32, 1))
     out = []
     for k in range(2):
         x, y = a[k], b[k]
         if base == 'HADD2':
             x = fmod(x, bits(word, 44, 1), bits(word, 43, 1), 16)
-            y = fmod(y, bits(word, 30, 1), bits(word, 31, 1), 16)
+            if not is_imm:
+                y = fmod(y, bits(word, 30, 1), bits(word, 31, 1), 16)
             r = arith('add', [x, y], F16, ftz=ftz)
         elif base == 'HMUL2':
-            x = fmod(x, bits(word, 44, 1), bits(word, 31, 1), 16)
-            y = fmod(y, bits(word, 30, 1), False, 16)
-            r = arith('mul', [x, y], F16)
+            if is_imm:
+                x = fmod(x, bits(word, 44, 1), bits(word, 43, 1), 16)
+            else:
+                x = fmod(x, bits(word, 44, 1), bits(word, 31, 1), 16)
+                y = fmod(y, bits(word, 30, 1), False, 16)
+            r = arith('mul', [x, y], F16, ftz=ftz, fmz=dnz)
         else:
-            c = halves(lane.r(bits(word, 39, 8)), bits(word, 35, 2))[k]
-            x = fmod(x, False, bits(word, 31, 1), 16)
-            r = arith('fma', [x, y, fmod(c, False, bits(word, 30, 1), 16)], F16)
-        if bits(word, 32, 1):
+            c_swz = bits(word, 53, 2) if is_imm else bits(word, 35, 2)
+            c = halves(lane.r(bits(word, 39, 8)), c_swz)[k]
+            if not is_imm:
+                x = fmod(x, False, bits(word, 31, 1), 16)
+            c_neg = bits(word, 51, 1) if is_imm else bits(word, 30, 1)
+            r = arith('fma', [x, y, fmod(c, False, c_neg, 16)], F16, ftz=ftz, fmz=dnz)
+        if sat:
             r = saturate(r, F16)
         out.append(r)
     if bits(word, 49, 2) == 1:

@@ -13,9 +13,7 @@ struct SamplerUnsupportedTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let cubic = MTLSamplerMinMagFilter(rawValue: 2) ?? .linear
         func made(_ edit: (MTLSamplerDescriptor) -> Void) -> Bool {
             let d = MTLSamplerDescriptor()
@@ -51,6 +49,9 @@ struct SamplerUnsupportedTest: HWTest {
             metrics.set(label, got ? "made" : "nil")
             if got != want { failures.append("\(label) \(got ? "made" : "nil")") }
         }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

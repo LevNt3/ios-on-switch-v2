@@ -143,20 +143,9 @@ void answerZero(id object, NSInvocation *invocation)
 
 gm20b::shapes::TextureShape textureShape(MTLTextureDescriptor *d)
 {
-    static const SEL rotation = NSSelectorFromString(@"rotation");
-    gm20b::shapes::TextureShape s;
-    s.type = uint32_t(d.textureType);
-    s.format = uint32_t(d.pixelFormat);
-    s.storage = uint32_t(d.storageMode);
-    s.usage = d.usage;
-    s.width = d.width;
-    s.height = d.height;
-    s.depth = d.depth;
-    s.levels = d.mipmapLevelCount;
-    s.samples = d.sampleCount;
-    s.array = d.arrayLength;
-    s.rotation = [d respondsToSelector:rotation] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, rotation) : 0;
-    return s;
+    SwitchMetalTexDesc desc;
+    gm20bReadTexDesc(d, desc);
+    return desc.shape;
 }
 
 bool gm20bShape(MTLTextureDescriptor *d)
@@ -219,18 +208,27 @@ uint32_t gm20bShapeTerm(MTLTextureDescriptor *d)
 // ShaderAtomic usage, never over a buffer (m2v heap_tiled.rs metal_compresses); one draws may sample gets its stand-in.
 // False: the memory or header of a stand-in it needs was refused, so no draw could sample it. A pack with no conversion
 // state for the form (a host test's) makes it without one, which a draw sampling it refuses at its bind.
-bool keepExtendedRange(MTLTextureDescriptor *d, gm20b::Texture &t, bool overBuffer)
+bool keepExtendedRange(const SwitchMetalTexDesc &desc, gm20b::Texture &t, bool overBuffer)
 {
-    const bool sampled = d.usage == MTLTextureUsageUnknown || (d.usage & MTLTextureUsageShaderRead);
+    const bool sampled = desc.shape.usage == MTLTextureUsageUnknown || (desc.shape.usage & MTLTextureUsageShaderRead);
     if (gm20b::srgbPair(t.format))
         return !sampled || gRM->raw->createStandIn(t);
     if (!gm20b::xrSampled(t.format))
         return true;
-    const MTLTextureUsage plain =
+    const uint64_t plain =
         MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView | MTLTextureUsageShaderAtomic;
-    const bool every = d.usage == MTLTextureUsageUnknown;
-    t.compressed =
-        !overBuffer && d.allowGPUOptimizedContents && std::min(d.width, d.height) >= 16 && !every && !(d.usage & plain);
+    const bool every = desc.shape.usage == MTLTextureUsageUnknown;
+    t.compressed = !overBuffer && desc.allowGPUOptimizedContents && std::min(desc.shape.width, desc.shape.height) >= 16 &&
+                   !every && !(desc.shape.usage & plain);
     return !sampled || gRM->raw->createStandIn(t) ||
            !gRM->raw->ownPipeline(gm20b::xrConversionOf(t.format, t.xrPlanes));
+}
+
+bool keepExtendedRange(MTLTextureDescriptor *d, gm20b::Texture &t, bool overBuffer)
+{
+    if (!gm20b::srgbPair(t.format) && !gm20b::xrSampled(t.format))
+        return true;
+    SwitchMetalTexDesc desc;
+    gm20bReadTexDesc(d, desc);
+    return keepExtendedRange(desc, t, overBuffer);
 }

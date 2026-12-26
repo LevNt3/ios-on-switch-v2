@@ -42,7 +42,7 @@ template <class Expect> void DeviceHarness::ranges(Device &device, Expect expect
     if (!cb)
         std::abort();
     const auto exact = [&](uint64_t va, uint32_t bytes, bool write) {
-        const auto &uses = cb->surfaces_.uses();
+        const auto &uses = cb->scratch_->surfaces.uses();
         return uses.size() == 1 && uses[0].handle == va && uses[0].reserved == bytes &&
                (uses[0].access & (TegraGM20BSurfaceGpuAddress | TegraGM20BSurfaceRange)) ==
                    (TegraGM20BSurfaceGpuAddress | TegraGM20BSurfaceRange) &&
@@ -55,28 +55,28 @@ template <class Expect> void DeviceHarness::ranges(Device &device, Expect expect
     cb->use(alias, true);
     expect(exact(buffer.va, uint32_t(buffer.length), true),
            "buffer write declares exact bytes without a duplicate whole-import write");
-    cb->surfaces_.clear();
+    cb->scratch_->surfaces.clear();
     Texture importedTexture = bufferView;
     importedTexture.import = &imported;
     cb->use(importedTexture, true);
     expect(exact(buffer.va + 128, 128, true), "ordinary imported texture write keeps its exact storage range");
-    cb->surfaces_.clear();
+    cb->scratch_->surfaces.clear();
     Texture converted = pitch;
     converted.planar = true;
     imported.bo.va = 0x10000;
     converted.import = &imported;
     cb->use(converted, true);
-    expect(cb->surfaces_.uses().size() == 2 && cb->surfaces_.uses()[0].handle == imported.bo.handle &&
-               cb->surfaces_.uses()[1].reserved == pitch.storageRange().bytes,
+    expect(cb->scratch_->surfaces.uses().size() == 2 && cb->scratch_->surfaces.uses()[0].handle == imported.bo.handle &&
+               cb->scratch_->surfaces.uses()[1].reserved == pitch.storageRange().bytes,
            "converted image preserves distinct plane import and image ownership");
-    cb->surfaces_.clear();
+    cb->scratch_->surfaces.clear();
     Texture unknown;
     unknown.va = buffer.va;
     cb->use(unknown, true);
-    expect(cb->surfaces_.uses().size() == 1 && cb->surfaces_.uses()[0].reserved == 0 &&
-               !(cb->surfaces_.uses()[0].access & TegraGM20BSurfaceRange),
+    expect(cb->scratch_->surfaces.uses().size() == 1 && cb->scratch_->surfaces.uses()[0].reserved == 0 &&
+               !(cb->scratch_->surfaces.uses()[0].access & TegraGM20BSurfaceRange),
            "unknown texture extent never becomes a one-byte exact write");
-    cb->surfaces_.clear();
+    cb->scratch_->surfaces.clear();
     auto *blit = cb->blit();
     if (!blit)
         std::abort();
@@ -87,7 +87,7 @@ template <class Expect> void DeviceHarness::ranges(Device &device, Expect expect
     cb->use(fill, true, false);
     blit->fillBytes(buffer.va + 64, 73, 0);
     expect(exact(buffer.va + 64, 73, true), "CE fill carries its exact destination extent");
-    cb->surfaces_.clear();
+    cb->scratch_->surfaces.clear();
     Buffer sourceRows = buffer, destinationRows = buffer;
     sourceRows.length = 156;
     destinationRows.va += 512;
@@ -96,18 +96,18 @@ template <class Expect> void DeviceHarness::ranges(Device &device, Expect expect
     cb->use(sourceRows, false);
     cb->use(destinationRows, true, false);
     blit->copyRect(buffer.va, 64, buffer.va + 512, 96, 7, 3, 4);
-    const auto &rows = cb->surfaces_.uses();
+    const auto &rows = cb->scratch_->surfaces.uses();
     expect(rows.size() == 2 && rows[0].reserved == 156 && rows[1].reserved == 220,
            "CE rectangle extent includes row gaps and the final visible row");
-    cb->surfaces_.clear();
+    cb->scratch_->surfaces.clear();
     cb->use(sourceRows, true, false);
     blit->copyBufferTexels(buffer.va, 64, pitch, 0, 0, 0, 7, 3, false, kAspectWhole);
-    expect(cb->surfaces_.uses()[0].handle == buffer.va && cb->surfaces_.uses()[0].reserved == 156,
+    expect(cb->scratch_->surfaces.uses()[0].handle == buffer.va && cb->scratch_->surfaces.uses()[0].reserved == 156,
            "texture readback carries the buffer-side row extent");
     blit->end();
-    cb->surfaces_.clear();
+    cb->scratch_->surfaces.clear();
     cb->useAddress(UINT64_MAX - 7, 16, true);
-    expect(!cb->surfaces_.valid(), "overflowed GPU address extent cannot be submitted");
+    expect(!cb->scratch_->surfaces.valid(), "overflowed GPU address extent cannot be submitted");
     cb->abandon();
     flags = saved;
     for (Texture *texture : {&bufferView, &layer, &array, &part, &mip, &view, &pitch})

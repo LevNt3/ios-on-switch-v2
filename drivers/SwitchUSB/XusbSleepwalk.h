@@ -40,7 +40,14 @@
 #define XUSB_FAKE_MASK               0xfu
 #define XUSB_LINE_WAKEUP_EN          (1u << 0)
 #define XUSB_USB_AO_LINE_PD          ((1u << 0) | (1u << 1))  // USBOP and USBON line-state detectors down
-#define XUSB_SAVED_SPEED_MASK        3u
+#define XUSB_USB_AO_VBUS_ID_PD       ((1u << 2) | (1u << 3))  // VBUS_WAKEUP_PD_P0 and ID_PD_P0 down
+// Linux drivers/soc/tegra/pmc.c tegra210_io_pads .dpd values (all in IO_DPD, < 32).
+#define XUSB_DPD_USB0_PAD     9u
+#define XUSB_DPD_USB1_PAD     10u
+#define XUSB_DPD_USB2_PAD     11u
+#define XUSB_DPD_USB_BIAS_PAD 12u
+#define XUSB_DPD_USB3_PAD     18u
+#define XUSB_SAVED_SPEED_MASK 3u
 // LINEVAL_WALK_EN only, as L4T: the walk on a USB line change (a device's remote wake). WAKE_WALK_EN ("Perform Walk on
 // any chip wake up event", TRM 12.6.125) would also drive resume on the bus for a wake from anything else, which the TRM's
 // 22.8.9.2 sets and L4T leaves to the host controller.
@@ -110,6 +117,12 @@ static inline uint32_t xusb_sleepwalk_term(uint32_t term_pad_cfg, uint32_t bias_
 static inline uint32_t xusb_sleepwalk_rpd(uint32_t pad_cfg, uint32_t otg_pad_ctl1)
 {
     return (pad_cfg & ~XUSB_PAD_CFG_RPD_MASK) | ((otg_pad_ctl1 >> 26) & 0x1fu) << 22;
+}
+
+static inline bool xusb_can_dpd_pads(bool usb_configured, bool plugged, bool attached, bool device_vbus, bool want_host,
+                                     bool host_role, bool remote_wake)
+{
+    return usb_configured && !plugged && !attached && !device_vbus && !want_host && !host_role && !remote_wake;
 }
 
 #endif

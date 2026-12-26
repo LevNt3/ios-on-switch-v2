@@ -293,7 +293,7 @@ Record kernel(const Pack &pack, const PackKernel &k)
     constexpr uint8_t kConstexprSampler = 0x80;
     std::vector<uint8_t> samplers;
     for (uint32_t e = 0; e < k.entries && e < kKernelEntries; e++)
-        if (k.entry[e].kind == KernelSampler && (k.entry[e].slot & kConstexprSampler)) {
+        if (kernelEntryKind(k.entry[e]) == KernelSampler && (k.entry[e].slot & kConstexprSampler)) {
             sampler(samplers, pack, k.entry[e].slot & ~kConstexprSampler);
             flat.entry[e].slot = kConstexprSampler;
         }

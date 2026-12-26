@@ -2,7 +2,7 @@
 
 Built with xcodebuild against the kernel SDK root, as the tree's scripts/build-firehose.sh did.
 
-usage: firehose.py --xcode-env F --libdispatch DIR --xnu DIR --sdkroot DIR --out DIR --log F [--jobs N]
+usage: firehose.py --xcode-env F --libdispatch DIR --xnu DIR --sdkroot DIR --out-lib F --out-header F --log F [--jobs N]
 """
 
 import argparse
@@ -18,17 +18,16 @@ import common
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    for name in ('xcode-env', 'libdispatch', 'xnu', 'sdkroot', 'out', 'log', 'path-root'):
+    for name in ('xcode-env', 'libdispatch', 'xnu', 'sdkroot', 'out-lib', 'out-header', 'log', 'path-root'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--jobs', default='16')
     args = parser.parse_args()
     xcode = common.xcode_env(args.xcode_env)
-    out = Path(args.out).absolute()
     sdkroot = Path(args.sdkroot).absolute()
-    # The finished SDK root: the headers stage plus what this installs (as the CMake flow's one fakeroot).
-    common.copy_tree(sdkroot, out)
     with tempfile.TemporaryDirectory() as scratch_dir, open(args.log, 'w') as log:
         scratch = Path(scratch_dir)
+        dst = scratch / 'dst'
+        dst.mkdir()
         # A writable libdispatch checkout next to "xnu-work" (its xcconfig names ../xnu-work/EXTERNAL_HEADERS).
         work = scratch / 'libdispatch-work'
         shutil.copytree(args.libdispatch, work, symlinks=False, copy_function=common.copy_writable)
@@ -56,7 +55,8 @@ def main() -> None:
         temps = {real, real[len('/private') :] if real.startswith('/private/') else real, str(scratch)}
         places = [(t + '/libdispatch-work', cache + '/libdispatch-work') for t in sorted(temps)]
         places += [(t + '/xnu-work', cache + '/xnu-work') for t in sorted(temps)]
-        places.append((os.path.realpath(out), cache + '/fakeroot'))
+        for root_path in sorted({os.path.realpath(sdkroot), str(sdkroot)}):
+            places.append((root_path, cache + '/fakeroot'))
         maps = ' '.join(f'-ffile-prefix-map={path}={spelling}' for path, spelling in places)
         common.run(
             [
@@ -80,8 +80,8 @@ def main() -> None:
                 'GCC_TREAT_WARNINGS_AS_ERRORS=NO',
                 'OBJROOT=' + str(scratch / 'obj'),
                 'SYMROOT=' + str(scratch / 'sym'),
-                'DSTROOT=' + str(out),
-                'FAKEROOT_DIR=' + str(out),
+                'DSTROOT=' + str(dst),
+                'FAKEROOT_DIR=' + str(sdkroot),
                 # Where the CMake flow kept these trees, so no sandbox path reaches the objects.
                 'OTHER_CFLAGS=$(inherited) ' + maps,
             ],
@@ -89,11 +89,17 @@ def main() -> None:
             cwd=scratch,
             log=log,
         )
-        lib = out / 'usr/local/lib/kernel'
-        if (lib / 'liblibfirehose_kernel.a').exists():
-            shutil.copyfile(lib / 'liblibfirehose_kernel.a', lib / 'libfirehose_kernel.a')
-        if not (lib / 'libfirehose_kernel.a').exists():
+        lib_dir = dst / 'usr/local/lib/kernel'
+        lib_src = lib_dir / 'liblibfirehose_kernel.a'
+        if not lib_src.exists():
+            lib_src = lib_dir / 'libfirehose_kernel.a'
+        if not lib_src.exists():
             sys.exit('xcodebuild did not install libfirehose_kernel.a')
+        hdr_src = dst / 'usr/local/include/kernel/os/firehose_buffer_private.h'
+        if not hdr_src.exists():
+            sys.exit('xcodebuild did not install firehose_buffer_private.h')
+        shutil.copyfile(lib_src, args.out_lib)
+        shutil.copyfile(hdr_src, args.out_header)
 
 
 if __name__ == '__main__':

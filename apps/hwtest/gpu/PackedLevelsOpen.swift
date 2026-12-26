@@ -14,12 +14,14 @@ public enum PackedLevelsOpen {
     static func texture(
         _ gpu: GPU, _ c: (format: UInt, width: Int, height: Int, plane: Int), over surface: IOSurfaceRef
     ) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: c.format)!, width: c.width, height: c.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: c.format)!,
+            c.width,
+            c.height,
+            usage: [.shaderRead, .pixelFormatView],
+            storage: .shared,
+            mipmaps: 3
         )
-        descriptor.mipmapLevelCount = 3
-        descriptor.usage = [.shaderRead, .pixelFormatView]
-        descriptor.storageMode = .shared
         return gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: c.plane)
     }
 

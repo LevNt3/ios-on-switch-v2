@@ -19,10 +19,8 @@ extension NativeArgumentEncoderTest {
 
     static func cover(_ render: MTLRenderCommandEncoder, _ pipeline: MTLRenderPipelineState, _ arguments: MTLBuffer) {
         render.setRenderPipelineState(pipeline)
-        var corners = GPU.fullScreen
-        render.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * corners.count, index: 0)
         render.setFragmentBuffer(arguments, offset: 0, index: 0)
-        render.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        GPU.drawQuad(render)
         render.endEncoding()
     }
 

@@ -4,6 +4,7 @@
 #include "prefetch_pace.h"
 
 #include <kern/clock.h>
+#include <kern/host_statistics.h>
 #include <kern/sched.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -23,6 +24,8 @@ extern struct vnode *vnode_pager_lookup_vnode(memory_object_t pager);
 static struct switch_prefetch_pace g_pace;
 static thread_t g_replay_thread;
 static int g_pace_event;
+static uint32_t g_shutdown_requested;
+static bool g_user_replay;
 #if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 static uint64_t g_replay_abs;
 static uint64_t g_demand_upl_abs;
@@ -124,19 +127,44 @@ bool switch_vm_prefetch_start_thread(void (*entry)(void *, int), void *arg)
     return true;
 }
 
+static uint64_t switch_vm_prefetch_free_floor_pages(void)
+{
+    return (uint64_t)vm_page_free_target + (SWITCH_PREFETCH_FREE_RESERVE_BYTES >> PAGE_SHIFT);
+}
+
 uint64_t switch_vm_prefetch_begin(uint64_t list_vm_pages, void *replay_thread)
 {
-    const uint64_t headroom = switch_vm_pressure_headroom_pages();
+    __atomic_store_n(&g_user_replay, false, __ATOMIC_RELEASE);
+    const uint64_t headroom = switch_pace_boot_headroom_pages(switch_vm_pressure_headroom_pages(), vm_page_free_count,
+                                                              switch_vm_prefetch_free_floor_pages(),
+                                                              SWITCH_PREFETCH_MAX_LEAD_BYTES >> PAGE_SHIFT);
     switch_pace_init(&g_pace, list_vm_pages, headroom, SWITCH_PREFETCH_INFLIGHT_LIMIT);
     __atomic_store_n(&g_replay_thread, (thread_t)replay_thread, __ATOMIC_RELEASE);
     return __atomic_load_n(&g_pace.lead_bound, __ATOMIC_RELAXED);
 }
 
+bool switch_vm_prefetch_begin_user(void *replay_thread)
+{
+    switch_pace_rearm_replay(&g_pace);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+        uint32_t first = 0u;
+        (void)switch_pace_stop_replay(&g_pace, SWITCH_PREFETCH_STOP_SHUTDOWN, &first);
+        return false;
+    }
+    if (switch_vm_pressure_headroom_pages() == 0u) {
+        return false;
+    }
+    __atomic_store_n(&g_user_replay, true, __ATOMIC_RELEASE);
+    switch_pace_init_user(&g_pace, SWITCH_PREFETCH_INFLIGHT_LIMIT);
+    __atomic_store_n(&g_replay_thread, (thread_t)replay_thread, __ATOMIC_RELEASE);
+    return true;
+}
+
 void switch_vm_prefetch_end_replay(void)
 {
-#if !((DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO)
-    switch_pace_deactivate(&g_pace);
-#endif
+    /* Keep pacing counters active until switch_vm_prefetch_finish() at Boot Complete so first-use and reclaim
+     * coverage counts include pages consumed after the replay loop drains. */
 }
 
 /* Called only after the in-flight drain: XNU's busy-page raise (switch_upl_below_waiter) and the SD queue's replay
@@ -153,8 +181,8 @@ void switch_vm_prefetch_wait_inflight_drain(void)
             return;
         }
         assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_SEQ_CST);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
         if (switch_pace_inflight_bytes(&g_pace) == 0u) {
             __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -172,7 +200,11 @@ void switch_vm_prefetch_finish(void)
 
 bool switch_vm_prefetch_can_issue_now(void)
 {
-    return switch_pace_can_issue(&g_pace);
+    if (__atomic_load_n(&g_user_replay, __ATOMIC_ACQUIRE)) {
+        return switch_pace_can_issue(&g_pace);
+    }
+    return switch_pace_can_issue_live(&g_pace, vm_page_free_count, switch_vm_prefetch_free_floor_pages(),
+                                      switch_vm_pressure_headroom_pages());
 }
 
 bool switch_vm_prefetch_wait_can_issue(void)
@@ -181,13 +213,20 @@ bool switch_vm_prefetch_wait_can_issue(void)
         if (switch_pace_replay_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE) {
             return false;
         }
-        if (switch_pace_can_issue(&g_pace)) {
+        if (switch_vm_prefetch_can_issue_now()) {
             return true;
         }
-        assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_SEQ_CST);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (switch_pace_replay_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE || switch_pace_can_issue(&g_pace)) {
+        if (switch_pace_can_issue(&g_pace)) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(500u, NSEC_PER_MSEC, &deadline);
+            assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, deadline);
+        } else {
+            assert_wait((event_t)&g_pace_event, THREAD_UNINT);
+        }
+        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
+        if (switch_pace_replay_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE ||
+            switch_vm_prefetch_can_issue_now()) {
             __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
             clear_wait(current_thread(), THREAD_AWAKENED);
             continue;
@@ -218,6 +257,72 @@ bool switch_vm_prefetch_wait_until(uint64_t deadline_abs)
     }
 }
 
+bool switch_vm_prefetch_wait_save_delay(uint32_t min_delay_s, uint32_t max_delay_s)
+{
+    uint64_t min_deadline = 0;
+    clock_interval_to_deadline(min_delay_s, NSEC_PER_SEC, &min_deadline);
+    for (;;) {
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        if (mach_absolute_time() >= min_deadline) {
+            break;
+        }
+        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, min_deadline);
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return false;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    if (max_delay_s <= min_delay_s) {
+        return __atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) == 0u;
+    }
+    uint32_t elapsed_s = min_delay_s;
+    uint32_t quiet_streak = 0u;
+    uint64_t prev_grabs = counter_load(&vm_page_grab_count);
+    while (!switch_pace_save_ready(elapsed_s, min_delay_s, max_delay_s, quiet_streak, 2u)) {
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        uint64_t poll_deadline = 0;
+        clock_interval_to_deadline(2u, NSEC_PER_SEC, &poll_deadline);
+        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, poll_deadline);
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return false;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+        elapsed_s += 2u;
+        const uint64_t now_grabs = counter_load(&vm_page_grab_count);
+        const uint64_t delta = now_grabs >= prev_grabs ? now_grabs - prev_grabs : 0u;
+        prev_grabs = now_grabs;
+        quiet_streak = delta <= 256u ? quiet_streak + 1u : 0u;
+    }
+    return __atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) == 0u;
+}
+
+bool switch_vm_prefetch_wait_window(uint32_t seconds)
+{
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+    for (;;) {
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            return false;
+        }
+        if (mach_absolute_time() >= deadline) {
+            return true;
+        }
+        /* g_pace.waiting stays 0, as in switch_vm_prefetch_wait_until: page use must not wake a ten-minute wait. */
+        assert_wait_deadline((event_t)&g_pace_event, THREAD_UNINT, deadline);
+        if (__atomic_load_n(&g_shutdown_requested, __ATOMIC_ACQUIRE) != 0u) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return false;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
 uint32_t switch_vm_prefetch_wait_stop(void)
 {
     for (;;) {
@@ -225,22 +330,31 @@ uint32_t switch_vm_prefetch_wait_stop(void)
         if (reason != SWITCH_PREFETCH_STOP_NONE) {
             return reason;
         }
+        /* Do not publish g_pace.waiting: switch_vm_prefetch_stop() wakes unconditionally, and leaving waiting 0 avoids
+         * page-use wakeups while waiting for Boot Complete. */
         assert_wait((event_t)&g_pace_event, THREAD_UNINT);
-        __atomic_store_n(&g_pace.waiting, 1u, __ATOMIC_SEQ_CST);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (switch_pace_boot_stop_reason(&g_pace) != SWITCH_PREFETCH_STOP_NONE) {
-            __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
             clear_wait(current_thread(), THREAD_AWAKENED);
             continue;
         }
         thread_block(THREAD_CONTINUE_NULL);
-        __atomic_store_n(&g_pace.waiting, 0u, __ATOMIC_RELAXED);
     }
+}
+
+void switch_vm_prefetch_counts(uint64_t *replayed_pages, uint64_t *used_pages, uint64_t *reclaimed_pages)
+{
+    *replayed_pages = __atomic_load_n(&g_pace.replayed_pages, __ATOMIC_RELAXED);
+    *used_pages = __atomic_load_n(&g_pace.used_pages, __ATOMIC_RELAXED);
+    *reclaimed_pages = __atomic_load_n(&g_pace.reclaimed_pages, __ATOMIC_RELAXED);
 }
 
 uint32_t switch_vm_prefetch_stop(uint32_t reason)
 {
     uint32_t first = 0u;
+    if (reason == SWITCH_PREFETCH_STOP_SHUTDOWN) {
+        __atomic_store_n(&g_shutdown_requested, 1u, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
     (void)switch_pace_stop_boot(&g_pace, reason, &first);
     thread_wakeup((event_t)&g_pace_event);
     return first;

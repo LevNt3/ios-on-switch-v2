@@ -33,9 +33,7 @@ struct DrawErrorsTest: HWTest {
     static let internalError = "MTLCommandBufferErrorDomain/\(MTLCommandBufferError.internal.rawValue) "
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let start = GM20BFacade.counters(of: gpu.device)
         let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
         func state(_ vertex: String) throws -> MTLRenderPipelineState {
@@ -81,7 +79,8 @@ struct DrawErrorsTest: HWTest {
                 }
             ),
             (
-                "amplification_above_max", "a vertex amplification count above the state's maxVertexAmplificationCount",
+                "amplification_above_max",
+                "a vertex amplification count above the state's maxVertexAmplificationCount",
                 { encoder in
                     encoder.setRenderPipelineState(plain)
                     var maps = [MTLVertexAmplificationViewMapping](
@@ -100,11 +99,7 @@ struct DrawErrorsTest: HWTest {
         for (label, why, draw) in arms {
             let before = GM20BFacade.counters(of: gpu.device)
             let timing = try await gpu.run(tolerateError: true) { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 draw(encoder)
                 encoder.endEncoding()
             }

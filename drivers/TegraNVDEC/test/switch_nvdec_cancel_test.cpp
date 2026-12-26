@@ -95,14 +95,15 @@ uint32_t switch_nvdec_jobs_cancel(uint32_t reached)
 void switch_nvdec_jobs_recovered(bool)
 {}
 
-void switch_nvdec_power_hold_locked()
+bool switch_nvdec_power_hold()
 {
-    gHeld = heldElsewhere();
+    gHeld = !heldElsewhere();
+    return true;
 }
 
 void switch_nvdec_power_release()
 {
-    gReleased = true;
+    gReleased = !heldElsewhere();
 }
 
 extern "C" {
@@ -132,10 +133,12 @@ TEST(NVDECCancel, NVJPGsGateTakesTheSharedPowerLockWhileNVDECsFalconProves)
 {
     ASSERT_TRUE(switch_nvdec_cancel_start(9));
     gBoots = true;
+    gHeld = gReleased = false;
     // base 1: the proof's syncpoint waits held the power lock NVJPG's use() takes
     EXPECT_EQ(lockBlockedDuringProof(), 0);
-    EXPECT_TRUE(gHeld) << "NVDEC's gate is held from under the lock";
-    EXPECT_TRUE(gReleased);
+    EXPECT_TRUE(gHeld) << "NVDEC's gate is held without holding the shared power lock";
+    EXPECT_TRUE(gReleased) << "NVDEC's gate is released without holding the shared power lock";
+    switch_nvdec_cancel_stop();
 }
 
 TEST(NVDECCancel, AnEngineThatDidNotComeBackIsParkedUnderThePowerLock)
@@ -145,4 +148,5 @@ TEST(NVDECCancel, AnEngineThatDidNotComeBackIsParkedUnderThePowerLock)
     gWedgedUnderLock = false;
     lockBlockedDuringProof();
     EXPECT_TRUE(gWedgedUnderLock);
+    switch_nvdec_cancel_stop();
 }

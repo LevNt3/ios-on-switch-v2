@@ -103,11 +103,11 @@ struct Model {
         return luma | static_cast<uint32_t>(chroma) << 8;
     }
 
-    // What the panel shows: window A over window B (the probe never turns both on).
+    // What the panel shows: whichever single window is enabled (A, B or C).
     std::vector<uint32_t> panel(const Step &step)
     {
         std::vector<uint32_t> out(static_cast<size_t>(kPanelWidth) * kPanelHeight);
-        const Window &w = step.a.on() ? step.a : step.b;
+        const Window &w = step.a.on() ? step.a : step.b.on() ? step.b : step.c;
         // Past the window's size (every probe window sits at the origin) the panel shows the background.
         const uint32_t lines = w.on() ? w.size >> 16 : kPanelHeight, pixels = w.on() ? w.size & 0xffff : kPanelWidth;
         for (uint32_t line = 0; line < kPanelHeight; ++line)
@@ -171,7 +171,7 @@ TEST(WindowProbePlans, FitOneSlotInAlignedSurfaces)
         }
         for (unsigned i = 0; i < plan.steps; ++i) {
             const Step &s = plan.step[i];
-            EXPECT_NE(s.a.on(), s.b.on()) << s.name;  // one window at a time: the CRC is that window's alone
+            EXPECT_EQ(int(s.a.on()) + int(s.b.on()) + int(s.c.on()), 1) << s.name;
             EXPECT_LT(s.against, plan.steps);
             if (s.check != kShown)
                 EXPECT_LT(s.against, i) << s.name;  // a reference is scanned before what is judged against it
@@ -251,6 +251,17 @@ TEST(WindowProbePlans, WindowBsHeaviestStepPassesTheMemoryMath)
             out, 78000000ULL * (image.yuv ? 2 : 4), (image.prescaled & 0xffff) / bpp, image.prescaled >> 16,
             image.size & 0xffff, image.size >> 16, image.yuv, !image.surfaceKind, false));
         EXPECT_TRUE(out.active);
+        native_planes::Image imageC;
+        const bool hasC = heaviestOverlay(plan.step, plan.steps, imageC, true);
+        EXPECT_EQ(hasC, plan.probe == kColumnScanBgra || plan.probe == kColumnScanWords || plan.probe == kFlipWords);
+        if (hasC) {
+            EXPECT_FALSE(imageC.yuv);
+            switch_display_memory_window outC = {};
+            EXPECT_TRUE(switch_display::memoryWindow(outC, 78000000ULL * 4, (imageC.prescaled & 0xffff) / 4,
+                                                     imageC.prescaled >> 16, imageC.size & 0xffff, imageC.size >> 16,
+                                                     false, !imageC.surfaceKind, false));
+            EXPECT_TRUE(outC.active);
+        }
     }
 }
 
@@ -301,6 +312,15 @@ TEST(WindowProbePlans, BgraColumnScanRegistersFollowTheColumnScanRules)
     EXPECT_EQ(plan.step[4].b.options, 0x40000014u);  // SCAN_COLUMN, V_DIRECTION: transform 4
     EXPECT_EQ(plan.step[5].b.hOffset, 5116u);
     EXPECT_EQ(plan.step[5].check, kReport);
+    EXPECT_TRUE(plan.step[6].c.on());
+    EXPECT_FALSE(plan.step[6].b.on());
+    EXPECT_EQ(plan.step[6].c.options, 0x40000011u);
+    EXPECT_EQ(plan.step[6].c.hOffset, 5119u);
+    EXPECT_EQ(plan.step[6].against, 0u);
+    EXPECT_TRUE(plan.step[7].c.on());
+    EXPECT_EQ(plan.step[7].c.options, 0x40000014u);
+    EXPECT_EQ(plan.step[7].c.vOffset, 719u);
+    EXPECT_EQ(plan.step[7].against, 3u);
 }
 
 // V7: words 6 and 5 column-scanned, word 6's picture row-scanned from its last byte and row, and a start one pixel in.
@@ -324,6 +344,11 @@ TEST(WindowProbePlans, TheOtherColumnScanWordsAndAPitchFlipFollowTheRules)
     EXPECT_EQ(plan.step[6].b.hOffset, 1278u * 4 + 3);
     EXPECT_EQ(plan.step[6].check, kDiffer);
     EXPECT_EQ(plan.step[6].against, 5u);
+    EXPECT_TRUE(plan.step[7].c.on());
+    EXPECT_EQ(plan.step[7].c.options, 0x40000015u);
+    EXPECT_EQ(plan.step[7].c.hOffset, 5119u);
+    EXPECT_EQ(plan.step[7].c.vOffset, 719u);
+    EXPECT_EQ(plan.step[7].against, 2u);
 }
 
 // V8: words 1, 2 and 3 as row scans with H and V alone or together, pitch linear and in 16-GOB blocks.
@@ -338,6 +363,10 @@ TEST(WindowProbePlans, TheFlipWordsScanRowsFromTheirLastByteOrRow)
     EXPECT_EQ(plan.step[3].b.options & 0x15u, 0x04u);
     EXPECT_EQ(plan.step[3].b.vOffset, 1279u);
     EXPECT_EQ(plan.step[4].b.kind & 3u, uint32_t(native_planes::kSurfaceKindBlock));
+    EXPECT_TRUE(plan.step[5].c.on());
+    EXPECT_EQ(plan.step[5].c.options & 0x15u, 0x04u);
+    EXPECT_EQ(plan.step[5].c.kind & 3u, uint32_t(native_planes::kSurfaceKindBlock));
+    EXPECT_EQ(plan.step[5].against, 2u);
     EXPECT_EQ(plan.step[7].b.options & 0x15u, 0x05u);
     EXPECT_EQ(plan.step[7].against, 6u);
 }

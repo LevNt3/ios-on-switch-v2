@@ -143,6 +143,7 @@ TEST(GM20BYcbcrLoad, EveryLoadedFormatHasALoadStateAndAMaskedStore)
         if (gm20b::planYcbcr(f, plan))
             continue;
         EXPECT_NE(gm20b::ycbcrLoadState(plan.output), nullptr) << c.format;
+        EXPECT_NE(gm20b::ycbcrLoadState(plan.output, gm20b::ycbcrStandInFormat(c.format)), nullptr) << c.format;
         EXPECT_NE(gm20b::ycbcrMaskedStoreState(false, plan.store), nullptr) << c.format;
         EXPECT_NE(gm20b::ycbcrMaskedStoreState(true, plan.store), nullptr) << c.format;
     }

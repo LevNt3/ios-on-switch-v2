@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'drivers/TegraGM20B
 
 import make_pack
 
-from tools.gpu.maxwell import isa, nakstat, rungcheck
+from tools.gpu.maxwell import floats, isa, nakstat, rungcheck
 from tools.gpu.maxwell.interp import Inputs, UnsupportedError
 from tools.gpu.maxwell.quad import LANES, run_quad
 
@@ -45,12 +45,8 @@ STORAGE_MASKS = 8 * 32 + 4 + 4 * 32 + 4
 PROGRAM = struct.Struct('<IIIII')  # PackProgram: heapOffset, program, bytes, dataOffset, dataBytes
 
 
-def f32(x: float) -> int:
-    return struct.unpack('<I', struct.pack('<f', x))[0]
-
-
-def value(word: int) -> float:
-    return struct.unpack('<f', struct.pack('<I', word))[0]
+f32 = floats.f32_bits
+value = floats.f32_value
 
 
 class Record:

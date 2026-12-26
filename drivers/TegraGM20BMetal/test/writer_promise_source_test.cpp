@@ -31,7 +31,8 @@ TEST(GM20BWriterPromiseSource, AHeldCommandBufferPromisesItsWritesBeforeItsWaitR
     // the submit worker takes a commit (applyChange): one held at once promises its writes before it is marked held
     const std::string commit = Between(schedule, "static void applyChange(", "\n}\n");
     expectBefore(commit, "r.waiting.commit(", "promiseWrites(cb, writtenSurfaces(cb));");
-    expectBefore(commit, "promiseWrites(cb, writtenSurfaces(cb));", "cb->_held.store(true, std::memory_order_release);");
+    expectBefore(commit, "promiseWrites(cb, writtenSurfaces(cb));",
+                 "cb->_held.store(true, std::memory_order_release);");
     expectBefore(commit, "cb->_held.store(true, std::memory_order_release);", "gm20bChanged(cb);");
     const std::string mark = Between(schedule, "static void markHeld(", "\n}\n");
     expectBefore(mark, "promiseWrites(cb, writtenSurfaces(cb));", "cb->_held.store(held, std::memory_order_release);");
@@ -51,6 +52,14 @@ TEST(GM20BWriterPromiseSource, AHeldCommandBufferPromisesItsWritesBeforeItsWaitR
     EXPECT_THAT(early, HasSubstr("gm20b::Device::Role::RenderServer"));
     EXPECT_THAT(early, HasSubstr("VetoVariant"));
     expectBefore(early, "promiseWritesEarly(cb, handles)", "scheduled(cb);");
+    const std::string commitBuffer = Between(schedule, "void commitBuffer(", "\n}\n");
+    expectBefore(commitBuffer, "promiseDeferredSurfaceWrites(cb);",
+                 "r.schedule.push({SwitchMetalScheduleChange::Commit, cb});");
+    const std::string deferred =
+        Between(schedule, "static void promiseDeferredSurfaceWrites(SwitchMetalCommandBuffer *cb)\n{", "\n}\n");
+    expectBefore(deferred, "earlyWrittenSurfaces(cb, handles);", "reserveEarlyPromised(cb, handles)");
+    expectBefore(deferred, "reserveEarlyPromised(cb, handles)", "promiseWritesEarly(cb, handles)");
+    EXPECT_THAT(deferred, HasSubstr("releaseEarlyPromised(cb);"));
     const std::string cancel = Between(schedule, "void cancelPromises(", "\n}\n");
     EXPECT_THAT(cancel, HasSubstr("_submittedAll"));
     EXPECT_THAT(cancel, HasSubstr("cancelPromise(id, hasError)"));

@@ -120,6 +120,40 @@ static inline void tegra_smmu_attachments_forget(struct tegra_smmu_attachments *
     t->count = kept;
 }
 
+struct tegra_smmu_parked {
+    uint32_t asidReg[TEGRA_SMMU_ATTACHMENTS];
+    uint32_t count;
+};
+
+static inline bool tegra_smmu_parked_contains(const struct tegra_smmu_parked *p, uint32_t asidReg)
+{
+    for (uint32_t i = 0; i < p->count; ++i) {
+        if (p->asidReg[i] == asidReg)
+            return true;
+    }
+    return false;
+}
+
+static inline bool tegra_smmu_parked_note(struct tegra_smmu_parked *p, uint32_t asidReg)
+{
+    if (tegra_smmu_parked_contains(p, asidReg))
+        return true;
+    if (p->count >= TEGRA_SMMU_ATTACHMENTS)
+        return false;
+    p->asidReg[p->count++] = asidReg;
+    return true;
+}
+
+static inline void tegra_smmu_parked_forget(struct tegra_smmu_parked *p, uint32_t asidReg)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < p->count; ++i) {
+        if (p->asidReg[i] != asidReg)
+            p->asidReg[kept++] = p->asidReg[i];
+    }
+    p->count = kept;
+}
+
 #ifdef __cplusplus
 }
 #endif

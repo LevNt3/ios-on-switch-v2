@@ -31,5 +31,9 @@ int switch_a3_tx_binding_valid(const struct switch_a3_ring_binding *rings);
 int switch_a3_tx_ingress(void *source_device, void *destination_device, void *packets);
 int switch_a3_tx_entry(void *source_device, void *destination_device, void *packets);
 void switch_a3_tx_radio_status(void *pcb, void *packet, uint32_t status);
+struct switch_a3_tx_packet *switch_a3_tx_internal_alloc(void *wlc, uint16_t max_bytes);
+void switch_a3_tx_internal_free(void *wlc, struct switch_a3_tx_packet *packet);
+int switch_a3_tx_internal_submit(void *wlc, struct switch_a3_tx_packet *packet, uint16_t length, uint32_t rate,
+                                 uint64_t now, uint64_t expiry);
 
 #endif

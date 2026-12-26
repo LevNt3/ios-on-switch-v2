@@ -49,14 +49,34 @@ public:
         return halt_;
     }
 
-    // Encoded ahead: its last encoder ended with nothing left open, so the range may end at position()
+    // Encoded ahead: its last encoder ended with nothing left open, so the range may end at position(). One that has
+    // crossed only events (a wait before the first encoder) holds no work to end a range on.
     bool betweenEncoders() const
     {
-        return at_ > from_ && !re_ && !be_ && !ce_ && !continuing_;
+        return at_ > from_ && encoder_ != SIZE_MAX && !re_ && !be_ && !ceActive_ && !continuing_;
+    }
+
+    bool canFlushPrefix() const
+    {
+        return ahead_ && betweenEncoders() && !prefixSawEvent_ && vicWaits_.empty() && rc_ &&
+               rc_->zcullRegions().empty();
+    }
+
+    uint32_t aheadEndedEncoders() const
+    {
+        return aheadEndedEncoders_;
+    }
+
+    bool abandoned() const
+    {
+        return abandoned_;
     }
 
     // An encode opened ahead goes on after its command buffer's commit, up to `to` where its range ends; false: as open()
     bool resume(size_t to, const char **why);
+    // Pre-commit prefix flush for an ahead-encoded RenderServer range [from_, to). Returns false without abandoning if
+    // a pre-flight check declines the flush; returns false with abandoned()==true if kernel submission failed.
+    bool sealPrefix(size_t to);
     // False: *why
     bool seal(size_t to);
     // What open() took that no seal() submitted goes back (the raw command buffer abandoned where it is still open)
@@ -119,12 +139,13 @@ private:
     bool refused();
     bool stop(uint32_t veto);
     uint32_t ineligible(size_t from, size_t until, size_t &stopAt);
+    bool crossesEvent(size_t at, Op op) const;
     bool enter(size_t begin);
     bool resources(size_t from, size_t to);
     bool borderHeaders(size_t from, size_t to);
     bool conversions();
     bool remakeImages(size_t end);
-    bool makeImages(const std::vector<__unsafe_unretained SwitchMetalTexture *> &planar);
+    bool makeImages(const std::vector<__unsafe_unretained SwitchMetalTexture *> &planar, bool allowVic);
     int standInPass(SwitchMetalTexture *t, uint32_t slot, bool store);
     void standInBackings();
     bool storeStandIns();
@@ -162,15 +183,39 @@ private:
     bool standInsGoStale(size_t encoderAt);
     void localShadows(std::vector<gm20b::KernelUse> &list);
     void shadowCopies(const std::vector<const void *> &back, const std::vector<const void *> &fill);
+    void clearKernelShadows();
     void beginKernelShadows(size_t encoderAt);
+    bool beforeKernelDispatch(size_t at, const SwitchMetalPlanDispatch &dispatch);
+    void afterKernelDispatch();
     void endKernelShadows();
-    bool command(size_t at);
+    bool command(size_t at, const SwitchMetalPlanOperation &op);
+    bool openComputeEncoder(size_t at, bool serial, bool own);
+    bool encodeDispatch(size_t at, bool own);
+    bool tryBackdropComputeFastPath(size_t at, const SwitchMetalPlanDispatch &dispatch,
+                                    const gm20b::ComputeKernelSet<gm20b::ComputeState> *kernels, bool own);
+    bool tryBackdropRenderPass(size_t at, bool own);
+    bool tryApplyBackdropMemoHit(const gm20b::BackdropMemoKey &key, __unsafe_unretained SwitchMetalTexture *dstOwner,
+                                 __unsafe_unretained SwitchMetalTexture *const *srcOwners, uint8_t nSrc, size_t at,
+                                 bool reopenComputeAfterBlit);
+    void recordPendingBackdropMemo(const gm20b::BackdropMemoKey &key, __unsafe_unretained SwitchMetalTexture *dstOwner,
+                                   __unsafe_unretained SwitchMetalTexture *const *srcOwners, uint8_t nSrc, size_t at);
+    static bool validateMemoCandidate(const gm20b::BackdropMemoResult &cand, void *rawCtx);
+    void noteRealOwnerWrite(__unsafe_unretained SwitchMetalTexture *owner, size_t opAt);
+    void noteRealEncoderTextureWrites(size_t encBegin, size_t encEnd);
+    void noteRealOpTextureWrites(size_t at, bool own);
+    bool ownerReallyWritten(__unsafe_unretained SwitchMetalTexture *owner) const;
+    bool ownerReallyWrittenAfter(size_t afterAt, __unsafe_unretained SwitchMetalTexture *owner) const;
+    void recordAheadMemoCheck(__unsafe_unretained SwitchMetalTexture *owner, size_t hitAt);
+    bool aheadMemoHitsCurrent() const;
+    void commitPendingBackdropMemos(size_t to);
     bool beginPass(size_t at);
     bool endEncoder(size_t at);
     bool endEncoders();
     bool closeEncoders();
     void carryZcull(size_t to);
     bool producersOrdered();
+    bool prefixReadyToSeal(size_t to) const;
+    void finishCommitted(size_t to, uint32_t seq, bool prefix);
 
     __unsafe_unretained SwitchMetalCommandBuffer *cb_ = nil;
     gm20b::Device *d_ = nullptr;
@@ -181,6 +226,8 @@ private:
     bool whole_ = true;
     bool ahead_ = false;  // before its commit: the recording goes on
     bool abandoned_ = false, sealed_ = false, producerPending_ = false;
+    bool prefixSawEvent_ = false;
+    uint32_t aheadEndedEncoders_ = 0;
     uint32_t veto_ = 0;
     bool sampledShadows_ = false, standIns_ = false;  // the command buffer's, as of its commit (ahead: none)
     uint64_t generation_ = 0;
@@ -189,7 +236,8 @@ private:
 
     gm20b::RenderEncoder *re_ = nullptr;
     gm20b::BlitEncoder *be_ = nullptr;
-    std::optional<gm20b::ComputeEncoder> ce_;
+    gm20b::ComputeEncoder ce_;
+    bool ceActive_ = false;
     bool serialCompute_ = false, computeUnit_ = false;
     // a predication Start or EndDoWhile naming no buffer withholds the open compute unit's dispatches
     bool unitWithheld_ = false;
@@ -201,7 +249,8 @@ private:
     uint32_t namedBytesChunk_ = UINT32_MAX;
     gm20b::FusionPass fused_;
     size_t fusedAt_ = SIZE_MAX;
-    gm20b::PassUses planned_;
+    gm20b::PassDesc passDesc_;
+    bool passHadWrittenPlanes_ = false;
     size_t renderBegin_ = SIZE_MAX;
     uint32_t passDraws_ = 0;  // the raw command buffer's draws as the open pass began (resolvePasses: whether it drew)
     bool passDrew_ = false;   // the pass closing drew, read before the driver's own draws after it (closeEncoders)
@@ -214,7 +263,8 @@ private:
     std::vector<std::pair<__unsafe_unretained SwitchMetalTexture *, uint32_t>> standInLoads_, standInStores_;
     std::array<gm20b::Texture *, 8> planarScratch_{};
     // overlapStores_ the open pass's targets held in planes or rows that overlap, overlapLoaded_ those of them it loads
-    std::vector<__unsafe_unretained SwitchMetalTexture *> planesWritten_, overlapStores_, overlapLoaded_;
+    std::vector<__unsafe_unretained SwitchMetalTexture *> planesWritten_, planarImagesCurrent_, encoderPlanarCurrent_,
+        overlapStores_, overlapLoaded_;
     std::array<const gm20b::Texture *, 8> backings_{};
     // The open pass's loaded two-plane YCbCr targets and their slots, the tiles its draws reach (ycbcr_load.h) and the
     // targets whose stores write those tiles alone
@@ -249,10 +299,11 @@ private:
     StencilResolve stencilResolve_;
     std::vector<__unsafe_unretained SwitchMetalSampler *> bordered_;
     std::vector<Conversion> converted_;  // planar images converted here, at their surfaces' seeds and write counts
+    std::vector<SwitchMetalSharedEventWait> vicWaits_;
     // the converted textures the range samples whose surface it also writes: drawn again after each encoder that writes
     // it, ahead of the next work that samples them (remakeImages)
     std::vector<__unsafe_unretained SwitchMetalTexture *> rewritten_;
-    std::set<SwitchMetalTexture *> fresh_;
+    std::set<__unsafe_unretained SwitchMetalTexture *> fresh_;
     gm20b::Texture levelTargets_[8];  // the open pass's level targets: the encoder reads them until its end()
     gm20b::Texture zetaPart_;         // and its depth/stencil attachment's layer
     gm20b::Texture separatePart_[2];  // a separate depth and stencil texture's layers from their slices
@@ -271,6 +322,43 @@ private:
     std::deque<gm20b::Texture>
         codes_;  // the XR conversions' sources: the codes' headers (read until the encoder's end)
     std::deque<gm20b::XrPart> codeParts_;  // a layered, mipmapped, 3D or multisampled one's 2D images (xr_parts.h)
+
+    struct PendingBackdropMemo {
+        gm20b::BackdropMemoKey key = {};
+        __unsafe_unretained SwitchMetalTexture *dst = nil;
+        __unsafe_unretained SwitchMetalTexture *sources[gm20b::kBackdropMemoMaxSources] = {};
+        uint64_t sourceOwnerGen[gm20b::kBackdropMemoMaxSources] = {};
+        uint64_t sourceNativeGen[gm20b::kBackdropMemoMaxSources] = {};
+        uint32_t sourceSeed[gm20b::kBackdropMemoMaxSources] = {};
+        bool sourceWrittenBefore[gm20b::kBackdropMemoMaxSources] = {};
+        uint8_t sourceCount = 0;
+        size_t at = 0;
+    };
+
+    struct RealOwnerWrite {
+        void *key = nullptr;
+        size_t lastOp = 0;
+    };
+
+    struct AheadMemoCheck {
+        __unsafe_unretained SwitchMetalTexture *tex = nil;
+        uint64_t ownerGen = 0;
+        uint64_t writeGen = 0;
+        uint64_t importWriteGen = 0;
+        uint64_t nativeGen = 0;
+        uint64_t va = 0;
+        uint32_t surfaceSeed = 0;
+        size_t hitAt = 0;
+    };
+
+    std::vector<PendingBackdropMemo> pendingBackdropMemos_;
+    std::vector<__unsafe_unretained SwitchMetalTexture *> memoBypassedTargets_;
+    std::vector<SwitchMetalTexture *> memoCopyOwners_;
+    std::vector<RealOwnerWrite> realOwnerWrites_;
+    std::vector<AheadMemoCheck> aheadMemoChecks_;
+
+    std::vector<std::pair<void *, size_t>> aheadWrites_;
+    size_t aheadWritesEnd_ = SIZE_MAX;
 #if SWITCH_METAL_DIAGNOSTICS
     uint64_t levelPasses_ = 0;
 #endif

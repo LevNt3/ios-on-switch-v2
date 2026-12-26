@@ -557,6 +557,140 @@ test_release_order(void)
    require(s.device_releases == 1, "sm75 keeps the release barrier");
 }
 
+static void
+test_scan_reduce_full_subgroup(void)
+{
+   struct nv_device_info dev = {.sm = 53, .max_warps_per_mp = 64};
+   struct nak_compiler *nak = nak_compiler_create(&dev);
+   require(nak != NULL, "nak_compiler_create(sm53) failed");
+
+   for (unsigned full = 0; full < 2; full++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, nak_nir_options(nak),
+         full ? "scan_full" : "scan_partial");
+      b.shader->info.workgroup_size[0] = full ? 32 : 16;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.workgroup_size_variable = false;
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *x = nir_load_ssbo(&b, 1, 32, zero, zero);
+      nir_def *red = nir_reduce(&b, x, .reduction_op = nir_op_iadd, .cluster_size = 32);
+      nir_def *scan = nir_inclusive_scan(&b, x, .reduction_op = nir_op_iadd);
+      nir_store_ssbo(&b, nir_iadd(&b, red, scan), zero, nir_imm_int(&b, 4));
+
+      nir_divergence_analysis(b.shader);
+      require(nak_nir_lower_scan_reduce(b.shader, nak),
+              "scan_reduce pass made no progress");
+      nir_validate_shader(b.shader, "after scan_reduce");
+
+      unsigned ifs = 0, ballots = 0, shuffles = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_ballot:
+               ballots++;
+               break;
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_shuffle_xor:
+            case nir_intrinsic_shuffle_up:
+               shuffles++;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if)
+            ifs++;
+      }
+
+      if (full) {
+         require(ifs == 0 && ballots == 0 && shuffles >= 10,
+                 "full-subgroup scan/reduce should emit branchless SHFL without ballot/if");
+      } else {
+         require(ifs == 2 && ballots == 2,
+                 "partial workgroup scan/reduce must keep active-mask branch");
+      }
+      ralloc_free(b.shader);
+   }
+
+   nak_compiler_destroy(nak);
+}
+
+static void
+test_half_vec2_min_max(void)
+{
+   struct nv_device_info dev = {.sm = 53, .max_warps_per_mp = 64};
+   struct nak_compiler *nak = nak_compiler_create(&dev);
+   for (unsigned max = 0; max < 2; max++) {
+      /* General f16vec2 min/max: 2 packed HSET2 + LOP + LOP3 (4 insns, 0 HSETP2/PRMT) */
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, nak_nir_options(nak), "vec2_min_max");
+      b.shader->info.io_lowered = true;
+      nir_def *addr = nir_ldc_nv(&b, 1, 64, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                                 .align_mul = 8, .align_offset = 0);
+      nir_def *x = nir_load_global(&b, 2, 16, addr, .align_mul = 4);
+      nir_def *y = nir_load_global(&b, 2, 16, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+      nir_def *r = max ? nir_fmax(&b, x, y) : nir_fmin(&b, x, y);
+      nir_store_global(&b, r, addr, .align_mul = 4);
+      struct nak_fs_key fs_key = {0};
+      struct nak_shader_bin *bin =
+         nak_compile_shader(b.shader, true, nak, 0, &fs_key, false);
+      require(bin != NULL, "vec2 min/max compile failed");
+      const uint32_t *code = bin->code;
+      unsigned n = (bin->code_size / 32) * 3, nan_tests = 0, compares = 0, hsetp2s = 0;
+      for (unsigned i = 0; i < n; i++) {
+         uint64_t w = sm50_word(code, i);
+         uint16_t hi = (uint16_t)(w >> 48);
+         if ((hi & 0xfff8) == 0x5d20)
+            hsetp2s++;
+         if ((hi & 0xfff8) != 0x5d18)
+            continue;
+         unsigned cmp = (w >> 35) & 0xf;
+         if (cmp == 8)
+            nan_tests++;
+         else if (cmp == (max ? 4 : 1))
+            compares++;
+      }
+      require(hsetp2s == 0 && nan_tests == 1 && compares == 1,
+              "f16vec2 min/max should use packed HSET2 (1 NaN + 1 cmp) and 0 HSETP2");
+      nak_shader_bin_destroy(bin);
+      ralloc_free(b.shader);
+
+      /* Constant non-NaN bound (e.g. fmax(x, 0.0h)): single HSET2 + LOP3 (2 insns) */
+      b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, nak_nir_options(nak), "vec2_min_max_const");
+      b.shader->info.io_lowered = true;
+      addr = nir_ldc_nv(&b, 1, 64, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                        .align_mul = 8, .align_offset = 0);
+      x = nir_load_global(&b, 2, 16, addr, .align_mul = 4);
+      nir_def *c = nir_vec2(&b, nir_imm_intN_t(&b, 0x3c00, 16),
+                            nir_imm_intN_t(&b, 0x3c00, 16));
+      r = max ? nir_fmax(&b, x, c) : nir_fmin(&b, x, c);
+      nir_store_global(&b, r, addr, .align_mul = 4);
+      bin = nak_compile_shader(b.shader, true, nak, 0, &fs_key, false);
+      require(bin != NULL, "vec2 const min/max compile failed");
+      code = bin->code;
+      n = (bin->code_size / 32) * 3;
+      unsigned hset2s = 0;
+      for (unsigned i = 0; i < n; i++) {
+         uint64_t w = sm50_word(code, i);
+         uint16_t hi = (uint16_t)(w >> 48);
+         if ((hi & 0xfff8) == 0x5d18 || (hi & 0xfe80) == 0x7c00)
+            hset2s++;
+      }
+      require(hset2s == 1,
+              "f16vec2 min/max against non-NaN constant should emit a single HSET2");
+      nak_shader_bin_destroy(bin);
+      ralloc_free(b.shader);
+   }
+   nak_compiler_destroy(nak);
+}
+
 int
 main(void)
 {
@@ -568,6 +702,8 @@ main(void)
    test_msaa_image_offsets();
    test_msaa_cells_are_nil_s();
    test_half_min_max_take_y_at_a_tie();
-   puts("interlock NIR and SM53/SM75 full-pipeline SASS checks passed");
+   test_half_vec2_min_max();
+   test_scan_reduce_full_subgroup();
+   puts("interlock NIR, scan_reduce and SM53/SM75 full-pipeline SASS checks passed");
    return 0;
 }

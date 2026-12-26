@@ -55,17 +55,12 @@ extension BlendKillTest {
         }
         let colour = try gpu.texture(.bgra8Unorm, side, side, usage: [.renderTarget, .shaderRead])
         let depth = try gpu.texture(.depth32Float, side, side, usage: [.renderTarget])
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = colour
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(
-            red: zetaClear[0], green: zetaClear[1], blue: zetaClear[2], alpha: zetaClear[3]
+        let pass = GPU.pass(
+            colour,
+            clear: MTLClearColor(red: zetaClear[0], green: zetaClear[1], blue: zetaClear[2], alpha: zetaClear[3]),
+            depth: depth,
+            clearDepth: 1
         )
-        pass.colorAttachments[0].storeAction = .store
-        pass.depthAttachment.texture = depth
-        pass.depthAttachment.loadAction = .clear
-        pass.depthAttachment.clearDepth = 1
-        pass.depthAttachment.storeAction = .store
         let binds = killBinds(gpu)
         let drawn = try await gpu.run { commands in
             let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
@@ -118,11 +113,13 @@ extension BlendKillTest {
         guard let ioSurface = IOSurfaceCreate(properties as CFDictionary) else {
             throw TestFailure("IOSurfaceCreate('BGRA') returned nil")
         }
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: d, iosurface: ioSurface, plane: 0) else {
             throw TestFailure("no BGRA8 texture over the surface")
         }
@@ -142,11 +139,7 @@ extension BlendKillTest {
         let cleared = try clearTarget(gpu, surface: surface)
         let filled = [UInt8](repeating: 0x80, count: side * side * 4)
         try await gpu.upload(filled, to: cleared, bytesPerRow: side * 4)
-        let clear = MTLRenderPassDescriptor()
-        clear.colorAttachments[0].texture = cleared
-        clear.colorAttachments[0].loadAction = .clear
-        clear.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        clear.colorAttachments[0].storeAction = .store
+        let clear = GPU.pass(cleared, clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0))
         let width = partial ? side - 1 : side
         if partial {
             clear.renderTargetWidth = width

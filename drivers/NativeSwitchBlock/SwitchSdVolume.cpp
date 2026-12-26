@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwitchSdVolumeInternal.h"
 #include <string.h>
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 namespace {
-uint16_t le16(const uint8_t *p)
+inline uint16_t le16(const uint8_t *p)
 {
-    return static_cast<uint16_t>(p[0] | (p[1] << 8));
+    return switch_le16(p);
 }
 
-uint32_t le32(const uint8_t *p)
+inline uint32_t le32(const uint8_t *p)
 {
-    return le16(p) | (static_cast<uint32_t>(le16(p + 2)) << 16);
+    return switch_le32(p);
 }
 
-uint64_t le64(const uint8_t *p)
+inline uint64_t le64(const uint8_t *p)
 {
-    return le32(p) | (static_cast<uint64_t>(le32(p + 4)) << 32);
+    return switch_le64(p);
 }
 
 bool powerOfTwo(uint32_t n)

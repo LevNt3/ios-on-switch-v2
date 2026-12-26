@@ -4,6 +4,7 @@
 #include "channel.h"
 #include "timer.h"
 #include "control.h"
+#include "test_support.h"
 
 union switch_test_memory {
     uint64_t alignment;
@@ -24,18 +25,12 @@ static uint32_t switch_gate_result, switch_timer_armed, switch_scan_depth, switc
 static int switch_clock_error, switch_initialize_error, switch_arm_error, switch_claim_error;
 static int switch_rx_start_delay, switch_rx_sample_failure;
 static int switch_submit_mode, switch_deferred, switch_expire_before_submit;
-volatile uint32_t switch_excursion_test_results[49];
+volatile uint32_t switch_excursion_test_results[50];
 volatile uint32_t switch_excursion_test_done;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
 
 #if DEVELOPMENT || DEBUG
 void switch_a3_control_record(uint16_t reason, int error, const struct switch_a3_owner *owner,
-                               const struct switch_a3_timer *timer, const uint64_t *actual, uint32_t channels)
+                              const struct switch_a3_timer *timer, const uint64_t *actual, uint32_t channels)
 {
     (void)error;
     (void)owner;
@@ -46,20 +41,10 @@ void switch_a3_control_record(uint16_t reason, int error, const struct switch_a3
 }
 #endif
 
-static void switch_zero(void *address, size_t bytes)
-{
-    uint8_t *out = address;
-    for (size_t index = 0; index < bytes; ++index)
-        out[index] = 0;
-}
+#define switch_zero switch_test_zero
 
-__attribute__((used)) void *memset(void *address, int value, size_t bytes)
-{
-    uint8_t *out = address;
-    for (size_t index = 0; index < bytes; ++index)
-        out[index] = value;
-    return address;
-}
+SWITCH_A3_DEFINE_MEM_FUNCS()
+SWITCH_A3_DEFINE_SINGLE_HEAP(256)
 
 static void switch_write_pointer(void *base, unsigned offset, const void *value)
 {
@@ -115,9 +100,8 @@ static void switch_observe(void *context, uint32_t event, const struct switch_a3
 
 static void switch_reset(void)
 {
-    SWITCH_A3_DIAG(
-        for (size_t index = 0; index < sizeof switch_a3_diagnostic; ++index)
-            ((uint8_t *)&switch_a3_diagnostic)[index] = 0);
+    SWITCH_A3_DIAG(for (size_t index = 0; index < sizeof switch_a3_diagnostic;
+                        ++index)((uint8_t *)&switch_a3_diagnostic)[index] = 0);
     switch_zero(&switch_wlc, sizeof switch_wlc);
     switch_zero(&switch_bsscfg, sizeof switch_bsscfg);
     switch_zero(&switch_scan, sizeof switch_scan);
@@ -373,10 +357,9 @@ static uint32_t switch_test_lifecycle(unsigned variant)
         SWITCH_REQUIRE(switch_finishes == 1 && switch_result.reason == reason && !switch_timer_armed);
     }
     SWITCH_REQUIRE(!switch_fault);
-    SWITCH_A3_DIAG(
-        SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_EXCURSION_START] == 1 &&
-                       switch_a3_diagnostic.counters[SWITCH_A3_DIAG_EXCURSION_RETURN] == 1 &&
-                       switch_a3_diagnostic.counters[SWITCH_A3_DIAG_EXCURSION_ENTER] == switch_events));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.counters[SWITCH_A3_DIAG_EXCURSION_START] == 1 &&
+                                  switch_a3_diagnostic.counters[SWITCH_A3_DIAG_EXCURSION_RETURN] == 1 &&
+                                  switch_a3_diagnostic.counters[SWITCH_A3_DIAG_EXCURSION_ENTER] == switch_events));
     return 0;
 }
 
@@ -518,7 +501,8 @@ static uint32_t switch_test_final(unsigned variant)
         switch_entered(switch_wlc.bytes, switch_entered_context, &switch_dwell);
     } else
         switch_enter();
-    *(uint16_t *)(switch_wlc.bytes + 0x468) = switch_binding.home_chanspec;
+    *(uint16_t *)(switch_wlc.bytes + 0x468) =
+        variant == 5 ? switch_binding.target_chanspec : switch_binding.home_chanspec;
     switch_now = 9000;
     void (*complete)(void *, uint32_t, void *) = switch_complete;
     void *token = switch_complete_context;
@@ -536,7 +520,11 @@ static uint32_t switch_test_final(unsigned variant)
     if (variant == 3)
         SWITCH_REQUIRE(!switch_a3_excursion_cancel(switch_request.wlc, 2, 3, 4));
     SWITCH_REQUIRE(!switch_fault && switch_finishes == 1 &&
-                   switch_result.reason == (variant == 0 ? SWITCH_A3_EXCURSION_RETURN_FAILED : SWITCH_A3_EXCURSION_OK));
+                   switch_result.reason == (variant == 0   ? SWITCH_A3_EXCURSION_EXPIRED
+                                            : variant == 5 ? SWITCH_A3_EXCURSION_RETURN_FAILED
+                                                           : SWITCH_A3_EXCURSION_OK));
+    SWITCH_A3_DIAG(SWITCH_REQUIRE(switch_a3_diagnostic.latest_fault.reason ==
+                                  (variant == 5 ? SWITCH_A3_FAULT_CHANNEL_RETURN : 0u)));
     return 0;
 }
 
@@ -549,8 +537,8 @@ static uint32_t switch_test_gate_loss(unsigned variant)
     switch_gate_result = variant ? SWITCH_A3_CHANNEL_CLOCK_FAILED : SWITCH_A3_CHANNEL_OWNERSHIP_LOST;
     switch_native_finish(0);
     SWITCH_REQUIRE(switch_finishes == 1 && !switch_fault && !switch_timer_armed &&
-                   switch_result.reason == (variant ? SWITCH_A3_EXCURSION_CLOCK_FAILED
-                                                    : SWITCH_A3_EXCURSION_OWNERSHIP_LOST));
+                   switch_result.reason ==
+                       (variant ? SWITCH_A3_EXCURSION_CLOCK_FAILED : SWITCH_A3_EXCURSION_OWNERSHIP_LOST));
     return 0;
 }
 
@@ -607,5 +595,6 @@ void switch_excursion_test_run(void)
     switch_excursion_test_results[41] = switch_test_gate_loss(1);
     for (unsigned index = 0; index < 7; ++index)
         switch_excursion_test_results[42 + index] = switch_test_rx_dwell(index);
+    switch_excursion_test_results[49] = switch_test_final(5);
     switch_excursion_test_done = 0x53574133;
 }

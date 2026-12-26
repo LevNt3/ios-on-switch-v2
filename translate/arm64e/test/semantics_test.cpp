@@ -8,7 +8,14 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <set>
 #include <vector>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#endif
 
 extern "C" {
 int lse_semantics_main(int argc, char **argv);
@@ -57,6 +64,57 @@ TEST(LseStubs, ACorruptedStubIsCaught)
         setenv("A64X_TEST_BREAK", "1", 1);
         EXPECT_NE(0, runLse({"--gen", "1"}));
     });
+}
+
+TEST(LseInline, SystematicEncodingsMatchTheInstruction)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        EXPECT_EQ(0, runLse({"--inline-gen", "6"}));
+    });
+}
+
+TEST(LseInline, RandomEncodingsMatchTheInstruction)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        EXPECT_EQ(0, runLse({"--inline-random", "3000", "4"}));
+    });
+}
+
+TEST(LseInline, SplitFailPathCasMatchesTheInstruction)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        EXPECT_EQ(0, runLse({"--split-cas-gen", "6"}));
+    });
+}
+
+TEST(LseInline, TinyNonLseAndNoRedzoneCompactFrames)
+{
+    uint32_t buf[A64X_STUB_MAX];
+    // SB -> DSB SY + ISB (2 words)
+    EXPECT_EQ(a64x_inline_tiny(0xD50330FFu, 0, 0, buf, A64X_STUB_MAX), 2);
+    EXPECT_EQ(buf[0], 0xD503379Fu);
+    EXPECT_EQ(buf[1], 0xD5033FDFu);
+    EXPECT_EQ(a64x_inline_tiny_len(0xD50330FFu), 2);
+    // Far writeback LDRA (ldraa x0, [x1, #-504]!) and non-writeback LDRA (ldraa x0, [x1, #-504]) -> 2 words, no scratch
+    EXPECT_EQ(a64x_inline_tiny(0xF87C1C20u, 0, 0, buf, A64X_STUB_MAX), 2);
+    EXPECT_EQ(a64x_inline_tiny(0xF87C1420u, 0, 0, buf, A64X_STUB_MAX), 2);
+    EXPECT_EQ(a64x_inline_tiny(0xF87C143Fu, 1u << 16, 0, buf, A64X_STUB_MAX), -1);  // xzr target left to trap
+    // Scalar FNEG h0, h1 -> 3 words with dead V reg (NEON path), -1 without (4-word GPR path)
+    EXPECT_EQ(a64x_inline_tiny(0x1EE14020u, 0, 1u << 16, buf, A64X_STUB_MAX), 3);
+    EXPECT_EQ(a64x_inline_tiny(0x1EE14020u, 1u << 16, 0, buf, A64X_STUB_MAX), -1);
+    EXPECT_EQ(a64x_inline_tiny(0x1EE14020u, 0, 0, buf, A64X_STUB_MAX), -1);
+
+    // A64X_STUB_NO_REDZONE: kernel spills use 16B GPR / 32B Q frames instead of 144B / 160B.
+    uint32_t user_st[A64X_STUB_MAX], kern_st[A64X_STUB_MAX];
+    int nu = a64x_stub_ex(0xC8E1FC02u, 0x100000, 0x200000, 0, 0, 0, user_st, A64X_STUB_MAX);
+    int nk = a64x_stub_ex(0xC8E1FC02u, 0x100000, 0x200000, 0, 0, A64X_STUB_NO_REDZONE, kern_st, A64X_STUB_MAX);
+    ASSERT_GT(nu, 0);
+    ASSERT_EQ(nu, nk);
+    auto stp_imm = [](uint32_t w) -> int32_t {
+        return static_cast<int32_t>(((w >> 15) & 0x7Fu) << 25) >> 25;
+    };
+    EXPECT_EQ(stp_imm(user_st[0]) * 8, -144);
+    EXPECT_EQ(stp_imm(kern_st[0]) * 8, -16);
 }
 
 constexpr uint64_t kSite = 0x100000, kLaid = 0x200000;
@@ -266,6 +324,51 @@ TEST(LseStubs, SpillTelemetryAndSbAndRdmNullOut)
     EXPECT_GT(rdm_n, 0);
 }
 
+TEST(LseInline, RejectsSpillsAndNonLseAndMatchesStubBody)
+{
+    constexpr uint32_t kManyDead = (1u << 14) | (1u << 15) | (1u << 16) | (1u << 17) | (1u << 20) | (1u << 21);
+    uint32_t buf[A64X_STUB_MAX];
+    EXPECT_EQ(a64x_inline_lse(0xF8360109u, 0, buf, A64X_STUB_MAX), -1);  // needs scratch -> refuses spill
+    EXPECT_EQ(a64x_inline_lse(0xD503201Fu, kManyDead, buf, A64X_STUB_MAX), -1);
+    EXPECT_EQ(a64x_inline_lse(0x8B020020u, kManyDead, buf, A64X_STUB_MAX), -1);
+    EXPECT_EQ(a64x_inline_lse(0x48217D56u, kManyDead, buf, A64X_STUB_MAX), -1);  // odd CASP pair
+
+    // Exact inline sizes for common forms
+    EXPECT_EQ(a64x_inline_lse(0xF8BF8121u, kManyDead, nullptr, 0), 3);  // swpa xzr, x1, [x9]
+    EXPECT_EQ(a64x_inline_lse(0xF8360109u, kManyDead, nullptr, 0), 4);  // ldadd x22, x9, [x8]
+    EXPECT_EQ(a64x_inline_lse(0xF8E90118u, kManyDead, nullptr, 0), 5);  // ldaddal x9, x24, [x8]
+    EXPECT_EQ(a64x_inline_lse(0x38288008u, kManyDead, nullptr, 0), 4);  // swpb w8, w8, [x0] (aliasing)
+
+    for (uint32_t insn : lseForms()) {
+        const enum a64x_class cls = a64x_classify(insn);
+        const bool cas = cls == A64X_LSE_CAS || cls == A64X_LSE_CASP;
+        const bool both = cas ? ((insn >> 22) & 1) && ((insn >> 15) & 1) : ((insn >> 22) & 3) == 3;
+        const int n = a64x_inline_lse(insn, kManyDead, buf, A64X_STUB_MAX);
+        ASSERT_GT(n, 0) << std::hex << insn;
+        ASSERT_LE(n, A64X_STUB_MAX) << std::hex << insn;
+        EXPECT_FALSE(a64x_stub_spills(buf, n)) << std::hex << insn;
+        EXPECT_EQ(a64x_inline_lse(insn, kManyDead, nullptr, 0), n);
+
+        const std::vector<uint32_t> st = stubOf(insn, kManyDead);
+        ASSERT_FALSE(st.empty()) << std::hex << insn;
+        if (!cas) {
+            ASSERT_EQ(static_cast<size_t>(n) + 1u, st.size()) << std::hex << insn;
+            EXPECT_EQ(std::vector<uint32_t>(buf, buf + n), std::vector<uint32_t>(st.begin(), st.end() - 1))
+                << std::hex << insn;
+        } else {
+            // Inline CAS/CASP drops the trailing return branch and turns the mid-stub return branch into `b end`.
+            ASSERT_EQ(static_cast<size_t>(n) + 1u, st.size()) << std::hex << insn;
+            int dmb_count = 0;
+            for (int i = 0; i < n; i++) {
+                EXPECT_FALSE(a64x_class_is_baseline(a64x_classify(buf[i]))) << std::hex << insn;
+                EXPECT_NE(buf[i], 0xD65F03C0u) << std::hex << insn;
+                dmb_count += buf[i] == kDmbIsh;
+            }
+            EXPECT_EQ(dmb_count, both ? 1 : 0) << std::hex << insn;
+        }
+    }
+}
+
 // Every sampled form of the class has a stub that matches the instruction; for these classes the classifier is exact
 // (no form it flags is unallocated).
 void expectExact(enum a64x_class cls, const char *samples)
@@ -395,5 +498,128 @@ TEST(FpStubs, Fp16MinReductionsMatchTheInstruction)
         EXPECT_EQ(4u, n[0]);
     });
 }
+
+TEST(PacgaStubs, EncodingsInlineTinyAndHashSpread)
+{
+    auto enc_pacga = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+        return 0x9AC03000u | (rm << 16) | (rn << 5) | rd;
+    };
+    uint32_t buf[A64X_STUB_MAX];
+    // pacga x8, x8, x10 (libobjc namedClassTableHash): 3-word inline sequence, 0 scratch regs.
+    EXPECT_EQ(a64x_inline_tiny(enc_pacga(8, 8, 10), 0, 0, buf, A64X_STUB_MAX), 3);
+    // pacga x0, xzr, x1: 2-word inline sequence.
+    EXPECT_EQ(a64x_inline_tiny(enc_pacga(0, 31, 1), 0, 0, buf, A64X_STUB_MAX), 2);
+    // pacga x0, x1, x0 (rd == rm) needs 1 scratch reg: inlines only when one is dead.
+    EXPECT_EQ(a64x_inline_tiny(enc_pacga(0, 1, 0), 1u << 16, 0, buf, A64X_STUB_MAX), 3);
+    EXPECT_EQ(a64x_inline_tiny(enc_pacga(0, 1, 0), 0, 0, buf, A64X_STUB_MAX), -1);
+    // a64x_stub_gprs tracks x30 so BL shared stubs are rejected when pacga touches LR.
+    EXPECT_NE(a64x_stub_gprs(enc_pacga(30, 1, 2)) & (1u << 30), 0u);
+    EXPECT_NE(a64x_stub_gprs(enc_pacga(0, 30, 2)) & (1u << 30), 0u);
+    EXPECT_NE(a64x_stub_gprs(enc_pacga(0, 1, 30)) & (1u << 30), 0u);
+
+    // Every generated stub word must classify as ARMv8.0 (A64X_OK).
+    const uint32_t forms[] = {
+        enc_pacga(0, 1, 2),  enc_pacga(0, 0, 1),  enc_pacga(0, 1, 0),  enc_pacga(0, 0, 0),   enc_pacga(0, 31, 1),
+        enc_pacga(0, 31, 0), enc_pacga(0, 1, 31), enc_pacga(0, 0, 31), enc_pacga(0, 31, 31), enc_pacga(31, 1, 2),
+    };
+    for (uint32_t w : forms) {
+        for (uint32_t dead : {0u, (1u << 16) | (1u << 17)}) {
+            for (uint32_t flags : {0u, A64X_STUB_SHARED, A64X_STUB_NO_REDZONE}) {
+                int n = a64x_stub_ex(w, kSite, kLaid, dead, 0, flags, buf, A64X_STUB_MAX);
+                ASSERT_GT(n, 0) << std::hex << w;
+                for (int i = 0; i < n; i++) {
+                    EXPECT_EQ(a64x_classify(buf[i]), A64X_OK) << std::hex << w << " word " << i << ": " << buf[i];
+                }
+            }
+        }
+    }
+
+    // Chained hashing (libobjc namedClassTableHash pattern) must spread distinct class names without collisions.
+    std::set<uint32_t> hashes;
+    for (int i = 0; i < 200; i++) {
+        char name[48];
+        int len = snprintf(name, sizeof(name), "SBSwitcherClass_%03d_Extension", i) + 1;
+        uint64_t h = 0;
+        for (int off = 0; off < len; off += 8) {
+            uint64_t chunk = 0;
+            int take = std::min(8, len - off);
+            memcpy(&chunk, name + off, static_cast<size_t>(take));
+            h = a64x_eval_pacga(h, chunk);
+            EXPECT_EQ(h & 0xFFFFFFFFull, 0ull);
+        }
+        hashes.insert(static_cast<uint32_t>(h >> 32));
+    }
+    EXPECT_EQ(hashes.size(), 200u);
+}
+
+#if defined(__APPLE__) && defined(__aarch64__)
+TEST(PacgaStubs, HardwareExecutionMatchesEvalAcrossRegisterForms)
+{
+    auto enc_pacga = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+        return 0x9AC03000u | (rm << 16) | (rn << 5) | rd;
+    };
+    void *mem = mmap(nullptr, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    ASSERT_NE(mem, MAP_FAILED);
+
+    struct Form {
+        uint32_t rd, rn, rm;
+        const char *label;
+    };
+
+    const Form forms[] = {
+        {0, 1, 2, "rd!=rm,rn"},        {0, 0, 1, "rd==rn"},          {0, 1, 0, "rd==rm"},  {0, 0, 0, "rd==rn==rm"},
+        {0, 31, 1, "rn==xzr"},         {0, 31, 0, "rn==xzr,rd==rm"}, {0, 1, 31, "rm==sp"}, {0, 0, 31, "rd==rn,rm==sp"},
+        {0, 31, 31, "rn==xzr,rm==sp"}, {31, 1, 2, "rd==xzr"},
+    };
+    for (const Form &f : forms) {
+        const uint32_t insn = enc_pacga(f.rd, f.rn, f.rm);
+        for (uint32_t dead : {0u, 1u << 16}) {
+            uint32_t st[A64X_STUB_MAX];
+            const int sn = a64x_stub_ex(insn, kSite, kLaid, dead, 0, A64X_STUB_SHARED, st, A64X_STUB_MAX);
+            ASSERT_GT(sn, 0) << f.label;
+            // Wrapper: uint64_t fn(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t *out_sp_and_nzcv)
+            // Captures caller SP (x9) and NZCV (flags=0xA0000000), runs stub, stores SP + post-NZCV + x16 sentinel.
+            uint32_t code[64];
+            int n = 0;
+            code[n++] = 0xA9BF7BFDu;        // stp x29, x30, [sp, #-16]!
+            code[n++] = 0xAA0303EAu;        // mov x10, x3 (out ptr)
+            code[n++] = 0xD2A55540u | 16u;  // movz x16, #0x2aaa, lsl #16 (sentinel to verify spill restore)
+            code[n++] = 0x910003E9u;        // mov x9, sp (capture SP seen by stub)
+            code[n++] = 0xF9000149u;        // str x9, [x10, #0]
+            code[n++] = 0xD2B4000Bu;        // movz x11, #0xa000, lsl #16 (N=1, C=1)
+            code[n++] = 0xD51B420Bu;        // msr nzcv, x11
+            // Inline stub body without trailing RET
+            for (int i = 0; i < sn - 1; i++) {
+                code[n++] = st[i];
+            }
+            code[n++] = 0xD53B420Cu;  // mrs x12, nzcv
+            code[n++] = 0xF900054Cu;  // str x12, [x10, #8]
+            code[n++] = 0xF9000950u;  // str x16, [x10, #16]
+            code[n++] = 0xA8C17BFDu;  // ldp x29, x30, [sp], #16
+            code[n++] = 0xD65F03C0u;  // ret
+
+            pthread_jit_write_protect_np(0);
+            memcpy(mem, code, static_cast<size_t>(n) * sizeof(uint32_t));
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(mem, static_cast<size_t>(n) * sizeof(uint32_t));
+
+            using Fn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t *);
+            auto fn = reinterpret_cast<Fn>(mem);
+            uint64_t out_info[3] = {};
+            const uint64_t in_regs[3] = {0x123456789ABCDEF0ull, 0xFEDCBA9876543211ull, 0x0F1E2D3C4B5A6978ull};
+            const uint64_t got = fn(in_regs[0], in_regs[1], in_regs[2], out_info);
+            const uint64_t xn = f.rn == 31 ? 0ull : in_regs[f.rn];
+            const uint64_t xm = f.rm == 31 ? out_info[0] : in_regs[f.rm];
+            const uint64_t want = f.rd == 31 ? in_regs[0] : a64x_eval_pacga(xn, xm);
+            EXPECT_EQ(got, want) << f.label << " dead=" << dead;
+            EXPECT_EQ(out_info[1], 0xA0000000ull) << "NZCV clobbered in " << f.label;
+            if (dead == 0u) {
+                EXPECT_EQ(out_info[2], 0x2AAA0000ull) << "x16 clobbered without spill in " << f.label;
+            }
+        }
+    }
+    munmap(mem, 16384);
+}
+#endif
 
 }  // namespace

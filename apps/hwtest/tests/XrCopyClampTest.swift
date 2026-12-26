@@ -18,7 +18,7 @@ struct XrCopyClampTest: HWTest {
     var timeout: TimeInterval { 45 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for format in [UInt(552), 553] {
                 for (optimized, size) in [(true, 64), (false, 64), (true, 15)] {

@@ -7,7 +7,8 @@ use metal2vulkan::bind::{
     WriteSource,
 };
 use metal2vulkan::pipeline::{
-    BindingSource, PipelineLayout, PushField, SlotClass, SlotRef, Stage, StorageAttachmentView, SyntheticBinding,
+    BindingSource, CombinedSampler, PipelineLayout, PushField, SlotClass, SlotRef, Stage, StorageAttachmentView,
+    SyntheticBinding,
 };
 
 pub fn slot_parts(slot: &SlotRef) -> (u32, u32) {
@@ -35,6 +36,7 @@ pub fn write_of(w: &metal2vulkan::bind::DescriptorWrite, ranges: &[DescriptorRan
         view_type: -1,
         format: 0,
         compare: 0,
+        raw_unorm: 0,
     };
     let sampler_of = |s: &SamplerSource| match s {
         SamplerSource::Slot { slot, .. } => slot.index,
@@ -146,14 +148,28 @@ pub fn write_of(w: &metal2vulkan::bind::DescriptorWrite, ranges: &[DescriptorRan
     out
 }
 
+fn is_raw_unorm(source: Option<&BindingSource>) -> bool {
+    matches!(
+        source,
+        Some(
+            BindingSource::RawTexture(_)
+                | BindingSource::CombinedTextureSampler {
+                    sampler: CombinedSampler { raw: true, .. },
+                    ..
+                }
+                | BindingSource::SeparateTexture {
+                    sampler: CombinedSampler { raw: true, .. },
+                    ..
+                }
+        )
+    )
+}
+
 /// A handle table's write as its binding's synthetic kind names it, not by its size or place: the texture table or the
-/// sampler table
+/// sampler table, and whether a texture write reads an 8-bit sRGB texture's raw UNORM view
 pub(crate) fn table_of(mut write: NmbDirectWrite, layout: &PipelineLayout) -> NmbDirectWrite {
     if write.source == NmbDirectSource::Neutral {
         return shadow_of(write, layout);
-    }
-    if write.source != NmbDirectSource::TextureTable {
-        return write;
     }
     let source = layout
         .sets
@@ -162,6 +178,13 @@ pub(crate) fn table_of(mut write: NmbDirectWrite, layout: &PipelineLayout) -> Nm
         .flat_map(|s| &s.bindings)
         .find(|b| b.binding == write.binding)
         .map(|b| &b.source);
+    if matches!(write.source, NmbDirectSource::Texture | NmbDirectSource::Combined) {
+        write.raw_unorm = u32::from(is_raw_unorm(source));
+        return write;
+    }
+    if write.source != NmbDirectSource::TextureTable {
+        return write;
+    }
     write.source = match source {
         Some(BindingSource::Synthetic {
             binding: SyntheticBinding::SamplerTable,
@@ -276,6 +299,7 @@ pub(crate) fn immutable_samplers(layout: &PipelineLayout, written: &[NmbDirectWr
                 view_type: -1,
                 format: 0,
                 compare: 0,
+                raw_unorm: 0,
             });
         }
     }

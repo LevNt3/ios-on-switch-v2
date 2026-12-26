@@ -56,6 +56,9 @@ struct tgm_tiled {
 	uint64_t
 		window_ns; /* debug: locks this second, and whether the surface was named for them */
 	uint32_t window_locks;
+	uint32_t window_moves;
+	int untileRequested;
+	int noRetile;
 	int named;
 	int slow_fill_named; /* debug: whether a first lock's slow fill was named for the surface */
 };
@@ -89,8 +92,18 @@ struct tgm_coh *tgm_coh_find_tiled_pa(uint64_t pa, uint64_t *offset);
 struct tgm_coh *tgm_coh_find_tiled_scratch_pa(uint64_t pa);
 void tgm_coh_for_each_unlocked_write(void (*fn)(struct tgm_coh *));
 void *tgm_coh_surface(const struct tgm_coh *c);
+int tgm_coh_is_block_linear(const struct tgm_coh *c);
+int tgm_coh_pitch_mapped(const struct tgm_coh *c);
+void tgm_coh_mark_pitch_mapped(struct tgm_coh *c);
 int tgm_coh_is_deferred(struct tgm_coh *c);
+int tgm_coh_is_parked(struct tgm_coh *c);
+int tgm_coh_untile_ready(struct tgm_coh *c, uint32_t caller_refs);
+void tgm_coh_unpark(struct tgm_coh *c);
 void tgm_coh_clear_gpu_dirty(struct tgm_coh *c);
+void tgm_coh_tiled_index_add(struct tgm_coh *c);
+void tgm_coh_tiled_index_remove(struct tgm_coh *c);
+void tgm_tiled_forbid_surface(uint32_t surface_id);
+void tgm_tiled_forbid_entry(struct tgm_coh *c);
 void tgm_tiled_mark_pages(const uint64_t *pas, uint32_t npages);
 void tgm_tiled_unmark_pages(const uint64_t *pas, uint32_t npages);
 void tgm_cpu_disconnect_pages(const uint64_t *pas, uint32_t npages);
@@ -131,6 +144,8 @@ int tgm_tiled_untile(struct tgm_coh *c);
 /* The same for a deferred entry a CPU lock found (its reference and the record's are the only ones; nonzero: not moved,
  * still block-linear) */
 int tgm_tiled_untile_deferred(struct tgm_coh *c);
+int tgm_tiled_untile_requested(struct tgm_coh *c, uint32_t caller_refs);
+int tgm_tiled_untile_for_pitch(struct tgm_coh *c, uint32_t caller_refs);
 
 /* TegraGM20BCoherency.cpp: an import of surface memory noted on its entry (BoImport, after the pin): the memory's record,
  * and whether nothing wrote it before this, the first GPU import of it (the entry's first decision may then skip the

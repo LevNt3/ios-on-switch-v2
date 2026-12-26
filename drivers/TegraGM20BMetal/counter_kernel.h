@@ -57,6 +57,16 @@ struct SwitchClockAnchors {
     uint4 slot[63];
 };
 
+static uint div384(uint x)
+{
+    return mulhi(x >> 7, 0xaaaaaaabu) >> 1;
+}
+
+static uint mod63(uint x)
+{
+    return x - (mulhi(x, 0x82082083u) >> 5) * 63u;
+}
+
 static uint2 since(uint4 a, uint unitsLo, uint unitsHi)
 {
     uint dLo = unitsLo - a.x;
@@ -71,8 +81,9 @@ static uint2 since(uint4 a, uint unitsLo, uint unitsHi)
     uint rem = 0;
     for (uint k = 0; k < 4; k++) {
         const uint cur = (rem << 16) | digits[k];
-        q[k] = cur / 384u;
-        rem = cur % 384u;
+        const uint qk = div384(cur);
+        q[k] = qk;
+        rem = cur - qk * 384u;
     }
     uint m[4];
     uint carry = 0;
@@ -82,7 +93,7 @@ static uint2 since(uint4 a, uint unitsLo, uint unitsHi)
         carry = v >> 16;
     }
     uint mHi = (m[0] << 16) | m[1], mLo = (m[2] << 16) | m[3];
-    const uint frac = (625u * rem + (negative ? 383u : 0u)) / 384u;
+    const uint frac = div384(625u * rem + (negative ? 383u : 0u));
     const uint t = mLo + frac;
     mHi += t < mLo ? 1u : 0u;
     mLo = t;
@@ -93,6 +104,24 @@ static uint2 since(uint4 a, uint unitsLo, uint unitsHi)
     return uint2(a.z - mLo, a.w - mHi - (a.z < mLo ? 1u : 0u));
 }
 
+static inline uint2 resolveRecord(uint4 r, device const SwitchClockAnchors &anchors)
+{
+    if (r.x == 0)
+        return uint2(0u, 0u);
+    const uint published = anchors.published;
+    const uint kept = min(published, 62u);
+    if (kept != 0u) {
+        uint idx = mod63(published - 1u);
+        for (uint k = 0; k < kept; k++) {
+            const uint4 a = anchors.slot[idx];
+            if (a.y < r.w || (a.y == r.w && a.x <= r.z))
+                return since(a, r.z, r.w);
+            idx = idx != 0u ? idx - 1u : 62u;
+        }
+    }
+    return uint2(0xffffffffu, 0xffffffffu);
+}
+
 kernel void switch_counter_resolve(device const uint4 *records [[buffer(0)]], device uint *samples [[buffer(1)]],
                                    constant SwitchCounterResolve &p [[buffer(2)]],
                                    device const SwitchClockAnchors &anchors [[buffer(3)]],
@@ -100,20 +129,7 @@ kernel void switch_counter_resolve(device const uint4 *records [[buffer(0)]], de
 {
     if (i >= p.count)
         return;
-    const uint4 r = records[i];
-    uint2 ns = uint2(0u, 0u);
-    if (r.x != 0) {
-        ns = uint2(0xffffffffu, 0xffffffffu);
-        const uint published = anchors.published;
-        const uint kept = min(published, 62u);
-        for (uint k = 0; k < kept; k++) {
-            const uint4 a = anchors.slot[(published - 1u - k) % 63u];
-            if (a.y < r.w || (a.y == r.w && a.x <= r.z)) {
-                ns = since(a, r.z, r.w);
-                break;
-            }
-        }
-    }
+    const uint2 ns = resolveRecord(records[i], anchors);
     samples[2 * i] = ns.x;
     samples[2 * i + 1] = ns.y;
 }
@@ -130,20 +146,7 @@ kernel void switch_counter_resolve_bytes(device const uint4 *records [[buffer(0)
 {
     if (i >= p.count)
         return;
-    const uint4 r = records[i];
-    uint2 ns = uint2(0u, 0u);
-    if (r.x != 0) {
-        ns = uint2(0xffffffffu, 0xffffffffu);
-        const uint published = anchors.published;
-        const uint kept = min(published, 62u);
-        for (uint k = 0; k < kept; k++) {
-            const uint4 a = anchors.slot[(published - 1u - k) % 63u];
-            if (a.y < r.w || (a.y == r.w && a.x <= r.z)) {
-                ns = since(a, r.z, r.w);
-                break;
-            }
-        }
-    }
+    const uint2 ns = resolveRecord(records[i], anchors);
     device uchar *at = samples + p.shift + 8 * i;
     for (uint k = 0; k < 4; k++) {
         at[k] = uchar(ns.x >> (8 * k));
@@ -170,6 +173,16 @@ struct ResolveBytesParams {
 static_assert(sizeof(ResolveBytesParams) == 8, "SwitchCounterResolveBytes");
 static_assert(TegraGM20BClockAnchorSlots == 63, "SwitchClockAnchors");
 
+inline uint32_t div384(uint32_t x)
+{
+    return uint32_t((uint64_t(x >> 7) * 0xaaaaaaabull) >> 33);
+}
+
+inline uint32_t mod63(uint32_t x)
+{
+    return x - uint32_t((uint64_t(x) * 0x82082083ull) >> 37) * 63u;
+}
+
 inline uint64_t sinceInWords(const TegraGM20BAbiClockAnchor &anchor, uint32_t unitsLo, uint32_t unitsHi)
 {
     const uint32_t a[4] = {uint32_t(anchor.units), uint32_t(anchor.units >> 32), uint32_t(anchor.ns),
@@ -186,8 +199,9 @@ inline uint64_t sinceInWords(const TegraGM20BAbiClockAnchor &anchor, uint32_t un
     uint32_t rem = 0;
     for (uint32_t k = 0; k < 4; k++) {
         const uint32_t cur = (rem << 16) | digits[k];
-        q[k] = cur / 384u;
-        rem = cur % 384u;
+        const uint32_t qk = div384(cur);
+        q[k] = qk;
+        rem = cur - qk * 384u;
     }
     uint32_t m[4];
     uint32_t carry = 0;
@@ -197,7 +211,7 @@ inline uint64_t sinceInWords(const TegraGM20BAbiClockAnchor &anchor, uint32_t un
         carry = v >> 16;
     }
     uint32_t mHi = (m[0] << 16) | m[1], mLo = (m[2] << 16) | m[3];
-    const uint32_t frac = (625u * rem + (negative ? 383u : 0u)) / 384u;
+    const uint32_t frac = div384(625u * rem + (negative ? 383u : 0u));
     const uint32_t t = mLo + frac;
     mHi += t < mLo ? 1u : 0u;
     mLo = t;
@@ -219,11 +233,15 @@ inline uint64_t resolvedInWords(const Record &r, const TegraGM20BAbiClockAnchors
         return 0;
     const uint32_t unitsLo = uint32_t(r.units), unitsHi = uint32_t(r.units >> 32);
     const uint32_t kept = t.published < 62u ? t.published : 62u;
-    for (uint32_t k = 0; k < kept; k++) {
-        const TegraGM20BAbiClockAnchor &a = t.slot[(t.published - 1u - k) % 63u];
-        const uint32_t aLo = uint32_t(a.units), aHi = uint32_t(a.units >> 32);
-        if (aHi < unitsHi || (aHi == unitsHi && aLo <= unitsLo))
-            return sinceInWords(a, unitsLo, unitsHi);
+    if (kept != 0u) {
+        uint32_t idx = mod63(t.published - 1u);
+        for (uint32_t k = 0; k < kept; k++) {
+            const TegraGM20BAbiClockAnchor &a = t.slot[idx];
+            const uint32_t aLo = uint32_t(a.units), aHi = uint32_t(a.units >> 32);
+            if (aHi < unitsHi || (aHi == unitsHi && aLo <= unitsLo))
+                return sinceInWords(a, unitsLo, unitsHi);
+            idx = idx != 0u ? idx - 1u : 62u;
+        }
     }
     return kErrorValue;
 }

@@ -18,12 +18,7 @@ struct LatencyScene: GPUScene {
         let target = try gpu.texture(.bgra8Unorm, 256, 256)
         let buffer = try gpu.buffer(1 << 16)
         try await measure("clear", gpu, &result) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, target, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
         }
         try await measure("fill", gpu, &result) { commands in
             let blit = commands.makeBlitCommandEncoder()!

@@ -22,15 +22,28 @@ struct CompileSharedStagesTest: HWTest {
     static let firstAtLeastMs = 100.0
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         let salt = UInt32.random(in: 1 ... UInt32.max)
-        let first = try CompileAnswerLatencyTest.Account(of: pipeline(gpu, salt: salt, format: .bgra8Unorm))
-        let second = try CompileAnswerLatencyTest.Account(of: pipeline(gpu, salt: salt, format: .rgba8Unorm))
+        let blend: (MTLRenderPipelineDescriptor) -> Void = {
+            let color = $0.colorAttachments[0]!
+            color.isBlendingEnabled = true
+            color.sourceRGBBlendFactor = .sourceAlpha
+            color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            color.sourceAlphaBlendFactor = .sourceAlpha
+            color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
+        let first = try CompileAnswerLatencyTest.Account(
+            of: try SaltedCompile.pipeline(
+                gpu, salt: salt, fragment: "shared_stages_fragment", format: .bgra8Unorm, configure: blend
+            )
+        )
+        let second = try CompileAnswerLatencyTest.Account(
+            of: try SaltedCompile.pipeline(
+                gpu, salt: salt, fragment: "shared_stages_fragment", format: .rgba8Unorm, configure: blend
+            )
+        )
         let ms = { (account: CompileAnswerLatencyTest.Account) in Double(account.us["compile_us"] ?? -1) / 1000 }
         metrics.set("first_how", first.how)
         metrics.set("second_how", second.how)
@@ -46,25 +59,5 @@ struct CompileSharedStagesTest: HWTest {
             ms(second) >= 0 && ms(second) <= ms(first) * Self.shareOfFirst
         ))
         return .judged(checks, metrics, proof: "salt \(salt)").onRawPath(gpu)
-    }
-
-    func pipeline(_ gpu: GPU, salt: UInt32, format: MTLPixelFormat) throws -> MTLRenderPipelineState {
-        var value = salt
-        let constants = MTLFunctionConstantValues()
-        constants.setConstantValue(&value, type: .uint, index: 0)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = gpu.library.makeFunction(name: "quad_vertex")
-        descriptor.fragmentFunction = try gpu.library.makeFunction(
-            name: "shared_stages_fragment",
-            constantValues: constants
-        )
-        let color: MTLRenderPipelineColorAttachmentDescriptor = descriptor.colorAttachments[0]
-        color.pixelFormat = format
-        color.isBlendingEnabled = true
-        color.sourceRGBBlendFactor = .sourceAlpha
-        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
-        color.sourceAlphaBlendFactor = .sourceAlpha
-        color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        return try gpu.device.makeRenderPipelineState(descriptor: descriptor)
     }
 }

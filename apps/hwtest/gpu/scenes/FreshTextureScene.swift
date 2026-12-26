@@ -96,11 +96,7 @@ struct FreshTextureScene: GPUScene {
             return
         }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(pipeline)
             var corners = GPU.fullScreen
             var uvs: [SIMD2<Float>] = [SIMD2(0, 1), SIMD2(1, 1), SIMD2(0, 0), SIMD2(1, 0)]
@@ -119,24 +115,22 @@ struct FreshTextureScene: GPUScene {
     private func cleared(_ gpu: GPU, _ result: inout SceneResult) async throws {
         let target = try gpu.texture(.bgra8Unorm, 64, 64)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, target, clear: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1))
         }
         let wrong = Self.wrongTexels(try await gpu.read(target, bytesPerPixel: 4), [0xff, 0, 0, 0xff])
         result.expect(wrong == 0, "cleared: \(wrong) of 4096 texels are not the clear colour")
     }
 
     static func make(_ gpu: GPU, _ c: Case) throws -> MTLTexture {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: c.format, width: c.width, height: c.height, mipmapped: c.levels > 1
+        let descriptor = MTLTextureDescriptor.texture2D(
+            c.format,
+            c.width,
+            c.height,
+            mipmapped: c.levels > 1,
+            usage: c.usage,
+            storage: .private,
+            mipmaps: c.levels
         )
-        descriptor.mipmapLevelCount = c.levels
-        descriptor.usage = c.usage
-        descriptor.storageMode = .private
         descriptor.allowGPUOptimizedContents = c.optimized
         guard let texture = gpu.device.makeTexture(descriptor: descriptor) else {
             throw TestFailure("makeTexture(\(c.label)) returned nil")

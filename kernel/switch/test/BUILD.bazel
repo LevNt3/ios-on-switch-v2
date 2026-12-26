@@ -1,0 +1,27 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+
+lint_files()
+
+host_library(
+    name = "pmap_tlb_batch_c_check",
+    srcs = [
+        "pmap_tlb_batch_c_check.c",
+        "//kernel/switch:include/switch/pmap_tlb_batch.h",
+    ],
+    copts = [
+        "-Ikernel/switch/include",
+        "-Wconversion",
+        "-Wsign-conversion",
+    ],
+)
+
+host_test(
+    name = "pmap_tlb_batch_test",
+    srcs = [
+        "pmap_tlb_batch_test.cpp",
+        "//kernel/switch:include/switch/pmap_tlb_batch.h",
+    ],
+    copts = ["-Ikernel/switch/include"],
+    deps = [":pmap_tlb_batch_c_check"],
+)

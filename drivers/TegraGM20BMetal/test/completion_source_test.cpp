@@ -145,8 +145,10 @@ struct Device {
             if (sleepingOn && int32_t(fence - sleepingOn) >= 0) {
                 ++wakes;
                 sleepingOn = 0;
-                while (!inflight.empty() && int32_t(fence - inflight.front().seqno) >= 0)
+                while (!inflight.empty() && int32_t(fence - inflight.front().seqno) >= 0) {
+                    retiredOrder.push_back(inflight.front().seqno);
                     inflight.pop_front();
+                }
                 completionThread();
             }
         }
@@ -159,6 +161,7 @@ struct Device {
     uint32_t submitted = 0, fence = 0, sleepingOn = 0;
     std::deque<std::pair<uint32_t, bool>> fifo;
     std::deque<Range> inflight;
+    std::vector<uint32_t> retiredOrder;
     bool promised = false;
     unsigned interrupts = 0, wakes = 0, sleeps = 0, wakeEntries = 0;
 };
@@ -225,4 +228,23 @@ TEST(CompletionSourceModel, AQuietRangeLeftBehindGetsOneWakeEntry)
     EXPECT_EQ(d.wakeEntries, 1u);
     EXPECT_EQ(d.interrupts, 1u);
     EXPECT_EQ(d.wakes, 1u);
+}
+
+// A multi-range command buffer with an interleaved event job retires each range in strict FIFO order so earlier
+// ranges capture their stamp slots before later ranges or subsequent command buffers run.
+TEST(CompletionSourceModel, MultiRangeAndEventGatedRangesRetireInSubmissionOrder)
+{
+    Device d(true);
+    // Range 0 (raw, quiet -> covered by event job), Event job (loud), Range 1 (raw, loud, observed).
+    d.commit({{2, false}}, true);
+    d.commit({{1, true}}, false);
+    d.commit({{3, false}}, false);
+    d.promised = false;
+    d.completionThread();
+    d.run();
+    ASSERT_EQ(d.retiredOrder.size(), 3u);
+    EXPECT_EQ(d.retiredOrder[0], 2u);
+    EXPECT_EQ(d.retiredOrder[1], 3u);
+    EXPECT_EQ(d.retiredOrder[2], 6u);
+    EXPECT_EQ(d.interrupts, 2u);
 }

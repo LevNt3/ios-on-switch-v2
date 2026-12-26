@@ -47,24 +47,14 @@ struct TessellationArgumentTextureTest: HWTest {
     static let magenta: [UInt8] = [255, 0, 255, 255]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.n
         let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
-        guard let post = library.makeFunction(name: "tess_argument_post") else { throw TestFailure("no post function") }
-        let vertices = MTLVertexDescriptor()
-        vertices.attributes[0].format = .float4
-        vertices.attributes[0].bufferIndex = 0
-        vertices.layouts[0].stride = MemoryLayout<SIMD4<Float>>.stride
-        vertices.layouts[0].stepFunction = .perPatchControlPoint
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = post
-        descriptor.fragmentFunction = library.makeFunction(name: "tess_argument_colour")
-        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        descriptor.vertexDescriptor = vertices
-        descriptor.tessellationPartitionMode = .integer
-        descriptor.maxTessellationFactor = 16
+        guard let post = library.makeFunction(name: "tess_argument_post")
+        else { throw TestFailure("no post function") }
+        let descriptor = gpu.quadPatchPipelineDescriptor(
+            library: library, vertex: "tess_argument_post", fragment: "tess_argument_colour"
+        )
         let state = try await gpu.device.makeRenderPipelineState(descriptor: descriptor)
         descriptor.vertexFunction = library.makeFunction(name: "tess_plain_post")
         descriptor.fragmentFunction = library.makeFunction(name: "tess_plain_magenta")
@@ -75,18 +65,12 @@ struct TessellationArgumentTextureTest: HWTest {
         let arguments = try gpu.buffer(max(encoder.encodedLength, 16))
         encoder.setArgumentBuffer(arguments, offset: 0)
         encoder.setTexture(texture, index: 0)
-        let points = try gpu.buffer([
-            SIMD4<Float>(-1, -1, 0, 1), SIMD4<Float>(1, -1, 0, 1), SIMD4<Float>(1, 1, 0, 1), SIMD4<Float>(-1, 1, 0, 1),
-        ])
+        let points = try gpu.buffer(GPU.unitQuadPatch)
         let factors = try gpu.buffer([Float16](repeating: 1, count: 6))
         let target = try gpu.texture(.rgba8Unorm, n, n)
         func draw(_ state: MTLRenderPipelineState) async throws -> String {
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                let render = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let render = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                 render.setRenderPipelineState(state)
                 render.useResource(texture, usage: .read, stages: .vertex)
                 render.setVertexBuffer(points, offset: 0, index: 0)

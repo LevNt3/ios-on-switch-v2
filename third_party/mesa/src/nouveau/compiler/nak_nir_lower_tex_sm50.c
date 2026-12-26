@@ -222,14 +222,65 @@ nak_nir_sm50_scalarize_tex(nir_tex_instr *tex, enum nak_nir_lod_mode lod,
    return *src0_comps <= 2 && *src1_comps <= 2;
 }
 
+static bool
+is_foldable_minmax_use(nir_alu_instr *alu, const nir_def *tex_def,
+                       unsigned *const_src_out)
+{
+   if (alu->op != nir_op_fmin && alu->op != nir_op_fmax)
+      return false;
+   if (alu->def.bit_size != 32)
+      return false;
+
+   unsigned other;
+   if (alu->src[0].src.ssa == tex_def && alu->src[1].src.ssa != tex_def)
+      other = 1;
+   else if (alu->src[1].src.ssa == tex_def && alu->src[0].src.ssa != tex_def)
+      other = 0;
+   else
+      return false;
+
+   if (!nir_src_is_const(alu->src[other].src))
+      return false;
+
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      const float v =
+         nir_src_comp_as_float(alu->src[other].src, alu->src[other].swizzle[c]);
+      if (!_mesa_float_is_half(v))
+         return false;
+      const uint16_t bits = _mesa_float_to_half(v);
+      if ((bits & 0x7fffu) > 0x7c00u)
+         return false;
+      if (alu->op == nir_op_fmin && bits == 0x0000u)
+         return false;
+      if (alu->op == nir_op_fmax && bits == 0x8000u)
+         return false;
+   }
+
+   bool used = false;
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use) ||
+          nir_src_use_instr(use)->type != nir_instr_type_alu ||
+          nir_instr_as_alu(nir_src_use_instr(use))->op != nir_op_f2f16_rtne)
+         return false;
+      used = true;
+   }
+   if (!used)
+      return false;
+
+   if (const_src_out != NULL)
+      *const_src_out = other;
+   return true;
+}
+
 /*
- * A scalar fetch whose every use rounds a component to half, to nearest even,
- * gives its result as halves (TEXS/TLDS/TLD4S.F16, two to a register).  Only
- * where the chip is known to round so (raw_chip_facts.h AssumeTexsF16), or in
- * the device's probe of it.  NIR's opt_16bit_destination, for one fetch.
+ * A scalar fetch whose every use rounds a component to half, to nearest even
+ * (directly or after a half-safe fmin/fmax clamp), gives its result as halves
+ * (TEXS/TLDS/TLD4S.F16, two to a register).  Only where the chip is known to
+ * round so (raw_chip_facts.h AssumeTexsF16), or in the device's probe of it.
+ * NIR's opt_16bit_destination, for one fetch.
  */
 static bool
-fold_f16(nir_tex_instr *tex)
+fold_f16(nir_builder *b, nir_tex_instr *tex, bool allow_minmax)
 {
    if (tex->def.bit_size != 32 || tex->is_shadow ||
        nir_alu_type_get_base_type(tex->dest_type) != nir_type_float)
@@ -237,15 +288,41 @@ fold_f16(nir_tex_instr *tex)
 
    nir_foreach_use_including_if(use, &tex->def) {
       if (nir_src_is_if(use) ||
-          nir_src_use_instr(use)->type != nir_instr_type_alu ||
-          nir_instr_as_alu(nir_src_use_instr(use))->op != nir_op_f2f16_rtne)
+          nir_src_use_instr(use)->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
+      if (alu->op != nir_op_f2f16_rtne &&
+          !(allow_minmax && is_foldable_minmax_use(alu, &tex->def, NULL)))
          return false;
    }
 
    nir_foreach_use(use, &tex->def) {
       nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
-      alu->op = nir_op_mov;
-      alu->fp_math_ctrl = nir_op_valid_fp_math_ctrl(alu->op, alu->fp_math_ctrl);
+      if (alu->op == nir_op_f2f16_rtne) {
+         alu->op = nir_op_mov;
+         alu->fp_math_ctrl = nir_op_valid_fp_math_ctrl(alu->op, alu->fp_math_ctrl);
+      } else {
+         unsigned other = 0;
+         is_foldable_minmax_use(alu, &tex->def, &other);
+         nir_const_value vals[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < alu->def.num_components; c++) {
+            const float v = nir_src_comp_as_float(alu->src[other].src,
+                                                  alu->src[other].swizzle[c]);
+            vals[c].u16 = _mesa_float_to_half(v);
+         }
+         b->cursor = nir_before_instr(&alu->instr);
+         nir_def *c16 = nir_build_imm(b, alu->def.num_components, 16, vals);
+         nir_src_rewrite(&alu->src[other].src, c16);
+         for (unsigned c = 0; c < alu->def.num_components; c++)
+            alu->src[other].swizzle[c] = c;
+         alu->def.bit_size = 16;
+         nir_foreach_use(cuse, &alu->def) {
+            nir_alu_instr *conv = nir_instr_as_alu(nir_src_use_instr(cuse));
+            conv->op = nir_op_mov;
+            conv->fp_math_ctrl =
+               nir_op_valid_fp_math_ctrl(conv->op, conv->fp_math_ctrl);
+         }
+      }
    }
    tex->def.bit_size = 16;
    tex->dest_type = nir_type_float16;
@@ -285,7 +362,11 @@ nak_nir_sm50_fold_f16_fetches(nir_shader *nir, const struct nak_compiler *nak,
 
    bool progress = false;
    unsigned count = 0;
+   const bool allow_minmax =
+      nak->sm >= 53 &&
+      !nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 16);
    nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
       bool folded = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -294,7 +375,7 @@ nak_nir_sm50_fold_f16_fetches(nir_shader *nir, const struct nak_compiler *nak,
             nir_tex_instr *tex = nir_instr_as_tex(instr);
             struct nak_nir_tex_flags flags;
             memcpy(&flags, &tex->backend_flags, sizeof(flags));
-            if (!flags.scalar || flags.f16 || !fold_f16(tex))
+            if (!flags.scalar || flags.f16 || !fold_f16(&b, tex, allow_minmax))
                continue;
             flags.f16 = true;
             memcpy(&tex->backend_flags, &flags, sizeof(flags));

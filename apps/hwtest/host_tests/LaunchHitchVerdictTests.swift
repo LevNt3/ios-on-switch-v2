@@ -127,6 +127,21 @@ final class LaunchHitchVerdictTests: XCTestCase {
             LaunchTarget.state(of: "Preferences", in: others + [.init(pid: 492, name: "Preferences")], own: own),
             .running
         )
+        XCTAssertEqual(
+            RunningProcesses.pid(
+                named: "iconservicesagent",
+                in: others + [.init(pid: 501, name: "iconservicesagen")]
+            ),
+            501
+        )
+        XCTAssertEqual(
+            LaunchTarget.state(
+                of: "iconservicesagent",
+                in: others + [.init(pid: 501, name: "iconservicesagen")],
+                own: own
+            ),
+            .running
+        )
         XCTAssertEqual(LaunchTarget.notRunning.arms, ["cold", "warm"])
         XCTAssertEqual(LaunchTarget.running.arms, ["warm"])
         XCTAssertEqual(LaunchTarget.unknown.arms, ["first", "warm"])

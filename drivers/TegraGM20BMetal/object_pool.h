@@ -21,3 +21,4 @@ uint64_t gm20bPoolMade(Class cls);
 uint64_t gm20bPoolFreed(Class cls);
 uint32_t gm20bPoolMost(Class cls);
 uint32_t gm20bPoolKept(Class cls);
+void gm20bDrainObjectPools();

@@ -28,17 +28,15 @@ load(
     "flag_group",
     "flag_set",
     "tool",
-    "variable_with_value",
 )
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/toolchains:cc_toolchain_config_info.bzl", "CcToolchainConfigInfo")
 load("@xcode//:defs.bzl", "DEVELOPER_DIR", "IPHONEOS_SDK", "XCODE_TOOLCHAIN")
+load("//bazel/toolchains:common.bzl", "apple_env_set", "compile_io_and_archiver_features", "user_compile_flags_feature")
 load("//kernel/rules:layout.bzl", "compat_prefix_maps")
 load("//kernel/rules:sdk.bzl", "KernelSdkInfo")
-load(":recipes.bzl", DEVELOPMENT_RECIPES = "RECIPES")
-load(":recipes_12377.bzl", DEVELOPMENT_RECIPES_12377 = "RECIPES")
-load(":recipes_12377_release.bzl", RELEASE_RECIPES_12377 = "RECIPES")
-load(":recipes_release.bzl", RELEASE_RECIPES = "RECIPES")
+load(":recipes.bzl", "DEVELOPMENT_RECIPES", "RELEASE_RECIPES")
+load(":recipes_12377.bzl", DEVELOPMENT_RECIPES_12377 = "DEVELOPMENT_RECIPES", RELEASE_RECIPES_12377 = "RELEASE_RECIPES")
 
 # Per XNU: its recipes by kernel config, the iOS target its plain C and assembly build for, and what pins the core.
 # At an iOS 26+ target Apple clang's arm64 is an A12 (LSE, LDAPR, FP16); -mcpu=cortex-a57 keeps the code ARMv8.0.
@@ -91,8 +89,40 @@ _LANGUAGE = {
 }
 _DEFAULTS = ["iokit_cxx", "osfmk_c"]
 
+# C recipes whose objects never pass through Mach-O-only SwitchABI bindings/vtable checks or late llvm-objcopy staging,
+# so they keep XNU's release LTO bitcode (resolved by RELEASE_LINK's -Wl,-object_path_lto). freestanding_c is excluded
+# because TegraGM20B_cc's C objects are passed to //drivers/TegraVIC:original_bindings (Mach-O SwitchABI parser).
+_RELEASE_LTO_RECIPES = ("bsd_c", "mockfs_c")
+
+_RELEASE_FORBIDDEN_DEFINES = ("IOMATCHDEBUG", "IOALLOCDEBUG", "OSALLOCDEBUG")
+
 def _flags(values):
     return [flag_group(flags = values)] if values else []
+
+def _drop_defines(values, names):
+    out = []
+    skip = False
+    for i, value in enumerate(values):
+        if skip:
+            skip = False
+            continue
+        if value == "-D" and i + 1 < len(values) and values[i + 1].partition("=")[0] in names:
+            skip = True
+            continue
+        if value.startswith("-D") and len(value) > 2 and value[2:].partition("=")[0] in names:
+            continue
+        out.append(value)
+    return out
+
+def _filter_apple_flags(values, keep_ubsan, keep_auto_var_init):
+    out = []
+    for value in values:
+        if not keep_ubsan and value.startswith("-fsanitize"):
+            continue
+        if not keep_auto_var_init and value.startswith("-ftrivial-auto-var-init"):
+            continue
+        out.append(value)
+    return out
 
 def _impl(ctx):
     sdk = ctx.attr.sdk[KernelSdkInfo]
@@ -135,22 +165,13 @@ def _impl(ctx):
     ]
     maps = macro_maps + compat_macro + debug_maps
 
-    env = [env_set(
-        actions = _COMPILE + [ACTION_NAMES.cpp_link_static_library],
-        env_entries = [
-            env_entry("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
-            env_entry("DEVELOPER_DIR", DEVELOPER_DIR),
-            env_entry("LC_ALL", "C"),
-            env_entry("LANG", "C"),
-            env_entry("TZ", "UTC"),
-            env_entry("ZERO_AR_DATE", "1"),
-        ],
-    )]
-
     features = [
         feature(name = "no_legacy_features", enabled = True),
         feature(name = "apple_clang_only", enabled = True),
-        feature(name = "kernel_env", enabled = True, env_sets = env),
+        feature(name = "kernel_env", enabled = True, env_sets = [apple_env_set(_COMPILE + [ACTION_NAMES.cpp_link_static_library])]),
+        # Default-on guard keeping Mach-O objects for SwitchABI/late-checked targets; non-ABI kexts disable it
+        # (`-kernel_nolto`) to keep XNU's release -flto=full bitcode. Present in DEVELOPMENT as a no-op feature.
+        feature(name = "kernel_nolto", enabled = True),
     ]
 
     # Another config's recipes on the SDK's headers would compile drivers against that kernel's structure layouts.
@@ -165,34 +186,38 @@ def _impl(ctx):
     target = XNU_TARGETS[ctx.attr._xnu_version[BuildSettingInfo].value]
     if config not in target.recipes:
         fail("{}: no {} recipes for XNU {}".format(ctx.label, config, ctx.attr._xnu_version[BuildSettingInfo].value))
+    keep_ubsan = config == "DEVELOPMENT" and ctx.attr._signed_overflow_ubsan[BuildSettingInfo].value
+    keep_auto_var_init = ctx.attr._auto_var_init_zero[BuildSettingInfo].value
     recipes = target.recipes[config]
     for name, recipe in recipes.items():
         language = _LANGUAGE[name]
         actions = _CXX if language == "cxx" else _C
+        recipe_flags = _drop_defines(recipe.flags, _RELEASE_FORBIDDEN_DEFINES) if config == "RELEASE" else recipe.flags
+        recipe_apple = _filter_apple_flags(recipe.apple, keep_ubsan, keep_auto_var_init)
         features.append(feature(
             name = "kernel_" + name,
             enabled = name in _DEFAULTS,
             provides = ["kernel_{}_recipe".format(language)],
             flag_sets = [flag_set(actions = actions, flag_groups = _flags(
-                expand(recipe.flags) + maps + ["-fdebug-compilation-dir=" + recipe.debug_dir],
+                expand(recipe_flags) + maps + ["-fdebug-compilation-dir=" + recipe.debug_dir],
             ))],
         ))
         features.append(feature(
             name = "kernel_{}_apple".format(name),
             enabled = True,
             requires = [feature_set(features = ["kernel_" + name, "apple_clang_only"])],
-            flag_sets = [flag_set(actions = actions, flag_groups = _flags(expand(recipe.apple)))],
+            flag_sets = [flag_set(actions = actions, flag_groups = _flags(expand(recipe_apple)))],
         ))
-        has_lto = bool([f for f in recipe.flags + recipe.apple if f.startswith("-flto")])
-        has_built_lto = any([f.startswith("BUILT_LTO") or f.startswith("-DBUILT_LTO") for f in recipe.flags + recipe.apple])
+        has_lto = bool([f for f in recipe_flags + recipe_apple if f.startswith("-flto")])
+        has_built_lto = any([f.startswith("BUILT_LTO") or f.startswith("-DBUILT_LTO") for f in recipe_flags + recipe_apple])
         nolto_flags = (["-fno-lto"] if has_lto else []) + (["-UBUILT_LTO"] if has_lto or has_built_lto else [])
-        if nolto_flags:
-            # Driver objects stay Mach-O: SwitchABI bindings/vtable checks and late-object llvm-objcopy require Mach-O,
-            # and driver archives link after XNU's PRE_LTO step. Undefine BUILT_LTO so macros match the non-LTO objects.
+        if nolto_flags and name not in _RELEASE_LTO_RECIPES:
+            # Objects of iokit_cxx/osfmk_c/freestanding_c drivers stay Mach-O unless the target opts into release LTO
+            # with `-kernel_nolto`: SwitchABI bindings/vtable checks and late-object llvm-objcopy require Mach-O.
             features.append(feature(
                 name = "kernel_{}_nolto".format(name),
                 enabled = True,
-                requires = [feature_set(features = ["kernel_" + name])],
+                requires = [feature_set(features = ["kernel_" + name, "kernel_nolto"])],
                 flag_sets = [flag_set(actions = actions, flag_groups = _flags(nolto_flags))],
             ))
 
@@ -257,15 +282,7 @@ def _impl(ctx):
             enabled = True,
             flag_sets = [flag_set(actions = _CXX, flag_groups = _flags(DRIVER_WARNINGS))],
         ),
-        feature(
-            name = "user_compile_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["%{user_compile_flags}"],
-                iterate_over = "user_compile_flags",
-                expand_if_available = "user_compile_flags",
-            )])],
-        ),
+        user_compile_flags_feature(_COMPILE),
         # After recipe and user flags: Apple clang's -march=armv8-a strips +crc even when -mcpu=cortex-a57 follows it,
         # so C/C++ passes -march=armv8-a+crc explicitly. Assembly keeps only -mcpu=cortex-a57 for +aes/+sha2.
         feature(
@@ -277,53 +294,7 @@ def _impl(ctx):
                 flag_set(actions = _ASM, flag_groups = _flags(target.cpu)),
             ],
         ),
-        feature(
-            name = "dependency_file",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-MD", "-MF", "%{dependency_file}"],
-                expand_if_available = "dependency_file",
-            )])],
-        ),
-        feature(
-            name = "compiler_output_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-o", "%{output_file}"],
-                expand_if_available = "output_file",
-            )])],
-        ),
-        feature(
-            name = "compiler_input_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = _COMPILE, flag_groups = [flag_group(
-                flags = ["-c", "%{source_file}"],
-                expand_if_available = "source_file",
-            )])],
-        ),
-        feature(
-            name = "archiver_flags",
-            enabled = True,
-            flag_sets = [flag_set(actions = [ACTION_NAMES.cpp_link_static_library], flag_groups = [
-                flag_group(flags = ["rcs", "%{output_execpath}"], expand_if_available = "output_execpath"),
-                flag_group(
-                    iterate_over = "libraries_to_link",
-                    expand_if_available = "libraries_to_link",
-                    flag_groups = [
-                        flag_group(
-                            flags = ["%{libraries_to_link.name}"],
-                            expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file"),
-                        ),
-                        flag_group(
-                            flags = ["%{libraries_to_link.object_files}"],
-                            iterate_over = "libraries_to_link.object_files",
-                            expand_if_equal = variable_with_value(name = "libraries_to_link.type", value = "object_file_group"),
-                        ),
-                    ],
-                ),
-            ])],
-        ),
-    ]
+    ] + compile_io_and_archiver_features(_COMPILE)
 
     clang = tool(path = XCODE_TOOLCHAIN + "/clang")
     action_configs = [
@@ -357,7 +328,9 @@ kernel_cc_toolchain_config = rule(
     doc = "The kernel's CcToolchainConfigInfo: Apple clang with XNU's recipes as features.",
     attrs = {
         "sdk": attr.label(mandatory = True, providers = [KernelSdkInfo], doc = "the kernel SDK (//kernel:sdk)"),
+        "_auto_var_init_zero": attr.label(default = "//bazel/toolchains/kernel:auto_var_init_zero"),
         "_profile": attr.label(default = "//bazel:profile"),
+        "_signed_overflow_ubsan": attr.label(default = "//bazel/toolchains/kernel:signed_overflow_ubsan"),
         "_vm_page_size": attr.label(default = "//kernel:vm_page_size"),
         "_xnu_version": attr.label(default = "//kernel:xnu_version"),
         "source_roots": attr.string_list(

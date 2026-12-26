@@ -44,3 +44,5 @@ int tegra_nvjpg_repack_start(TegraNVJPGRepackRun *run, TegraNVJPGJob *engine, co
 // Once NVJPG's part is finished (`ret`: its result, or the start's error) and a queued re-pack has signalled: the
 // decode's result, the destination's access released. Engine thread.
 int tegra_nvjpg_repack_end(TegraNVJPGRepackRun *run, int ret);
+// Releases the cached re-pack scratch backing when the engine is idle.
+void tegra_nvjpg_repack_reclaim(void);

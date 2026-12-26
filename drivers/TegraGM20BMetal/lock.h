@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <os/lock.h>
+#include <pthread.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
 #include <mutex>
 
 #if (!defined(SWITCH_DEBUG) || SWITCH_DEBUG) && defined(SWITCH_PROF_GPU) && SWITCH_PROF_GPU
@@ -186,9 +188,121 @@ private:
     os_unfair_lock lock_ = OS_UNFAIR_LOCK_INIT;
 };
 
+class PiLock {
+public:
+    PiLock()
+    {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
+        pthread_mutex_init(&m_, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+
+    ~PiLock()
+    {
+        pthread_mutex_destroy(&m_);
+    }
+
+    PiLock(const PiLock &) = delete;
+    PiLock &operator=(const PiLock &) = delete;
+
+    void lock()
+    {
+        pthread_mutex_lock(&m_);
+    }
+
+    bool try_lock()
+    {
+        return pthread_mutex_trylock(&m_) == 0;
+    }
+
+    void unlock()
+    {
+        pthread_mutex_unlock(&m_);
+    }
+
+    pthread_mutex_t *raw()
+    {
+        return &m_;
+    }
+
+private:
+    pthread_mutex_t m_;
+};
+
 using Mutex = CountedMutex<std::mutex>;
+using PiMutex = CountedMutex<PiLock>;
 using UnfairMutex = CountedMutex<UnfairLock>;
 using RecursiveMutex = CountedMutex<std::recursive_mutex>;
+
+class PiCondVar {
+public:
+    PiCondVar()
+    {
+        pthread_cond_init(&cv_, nullptr);
+    }
+
+    ~PiCondVar()
+    {
+        pthread_cond_destroy(&cv_);
+    }
+
+    PiCondVar(const PiCondVar &) = delete;
+    PiCondVar &operator=(const PiCondVar &) = delete;
+
+    void notify_one() noexcept
+    {
+        pthread_cond_signal(&cv_);
+    }
+
+    void notify_all() noexcept
+    {
+        pthread_cond_broadcast(&cv_);
+    }
+
+    void wait(std::unique_lock<PiMutex> &l) __attribute__((no_thread_safety_analysis))
+    {
+        pthread_cond_wait(&cv_, l.mutex()->native().raw());
+        countLock();
+    }
+
+    template <typename Ready> void wait(std::unique_lock<PiMutex> &l, Ready ready)
+    {
+        while (!ready())
+            wait(l);
+    }
+
+    template <typename Rep, typename Period>
+    std::cv_status wait_for(std::unique_lock<PiMutex> &l, const std::chrono::duration<Rep, Period> &dur)
+        __attribute__((no_thread_safety_analysis))
+    {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(dur);
+        if (ns.count() <= 0)
+            return std::cv_status::timeout;
+        struct timespec rel;
+        rel.tv_sec = time_t(ns.count() / 1000000000LL);
+        rel.tv_nsec = long(ns.count() % 1000000000LL);
+        const int rc = pthread_cond_timedwait_relative_np(&cv_, l.mutex()->native().raw(), &rel);
+        countLock();
+        return rc == ETIMEDOUT ? std::cv_status::timeout : std::cv_status::no_timeout;
+    }
+
+    template <typename Rep, typename Period, typename Ready>
+    bool wait_for(std::unique_lock<PiMutex> &l, const std::chrono::duration<Rep, Period> &dur, Ready ready)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + dur;
+        while (!ready()) {
+            const auto rem = deadline - std::chrono::steady_clock::now();
+            if (rem.count() <= 0 || wait_for(l, rem) == std::cv_status::timeout)
+                return ready();
+        }
+        return true;
+    }
+
+private:
+    pthread_cond_t cv_;
+};
 
 // std::condition_variable over a Mutex: a wake takes its lock again, and counts it
 class CondVar {
@@ -246,5 +360,34 @@ public:
 private:
     std::condition_variable cv_;
 };
+
+struct ScopedUnlock {
+    Mutex &m;
+
+    explicit ScopedUnlock(Mutex &mutex) __attribute__((no_thread_safety_analysis)) : m(mutex)
+    {
+        m.unlock();
+    }
+
+    ~ScopedUnlock() __attribute__((no_thread_safety_analysis))
+    {
+        m.lock();
+    }
+
+    ScopedUnlock(const ScopedUnlock &) = delete;
+    ScopedUnlock &operator=(const ScopedUnlock &) = delete;
+};
+
+template <typename Pred>
+void waitUnderLock(Mutex &m, CondVar &cv, uint32_t &waiters, Pred &&pred) __attribute__((no_thread_safety_analysis))
+{
+    if (pred())
+        return;
+    ++waiters;
+    std::unique_lock<Mutex> adopted(m, std::adopt_lock);
+    cv.wait(adopted, std::forward<Pred>(pred));
+    adopted.release();
+    --waiters;
+}
 
 }  // namespace gm20b

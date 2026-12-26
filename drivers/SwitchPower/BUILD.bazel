@@ -36,14 +36,20 @@ kernel_driver(
     name = "SwitchThermal",
     srcs = [
         "SwitchThermal.cpp",
+        "SwitchCltmBridge.cpp",
         "SwitchEMC.cpp",
         "SwitchPerfGovernor.cpp",
         "SwitchPerfGovernorLimits.cpp",
         "SwitchPerfGovernorLine.cpp",
+        "SwitchPowerPolicySysctl.cpp",
         "SwitchPowerStats.cpp",
         "SwitchSensors.cpp",
         "SwitchSocTherm.cpp",
         "SwitchVirtualTemps.cpp",
+    ],
+    hdrs = [
+        "//kernel/switch:include/switch/recorder_clock.h",
+        "//kernel/switch:include/switch/wait_windows.h",
     ],
     # SwitchSensors.h's thermal model is the IPSW kind's iPad's.
     copts = IPSW_KIND_FLAGS,
@@ -65,6 +71,8 @@ kernel_driver(
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
         "kits/SwitchSysctl",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
 )
 
@@ -76,13 +84,20 @@ kernel_driver(
         "SwitchPowerMark.cpp",
         "SwitchMonotonicClock.cpp",
     ],
+    hdrs = [
+        "//kernel/switch:include/switch/heartbeat.h",
+        "//kernel/switch:include/switch/idle.h",
+    ],
     hdr_deps = [
         "diagnostics/switch",
         "drivers/SwitchBrightness",
         "drivers/TegraBPMP",
         "drivers/TegraI2C",
         "kits/SwitchCAR",
+        "kits/SwitchIdle",
         "kits/SwitchMMIO",
         "kits/SwitchSysctl",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
 )

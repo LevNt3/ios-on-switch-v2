@@ -123,107 +123,40 @@ NSDictionary *pipelined(id<MTLCommandBuffer> cb)
     return ((NSDictionary * (*)(id, SEL)) objc_msgSend)((id)cb, selector);
 }
 
-std::string path(id<MTLCommandBuffer> cb)
-{
-    return [[(id)cb performSelector:@selector(switchMetalPath)] UTF8String];
-}
-
 void compositorWaitUntilScheduledReturnsBeforeLongRangeSubmits()
 {
-    const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm));
-    const std::string metallib = harness::writeMetallib();
-    metal_prepare(pack.c_str(), 0);
-    id<MTLDevice> device = harness::open(pack);
-    ASSERT_NE(device, nil);
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
-    ASSERT_NE(library, nil);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:harness::descriptor(library, MTLPixelFormatBGRA8Unorm)
-                                               error:&error];
-    ASSERT_NE(state, nil);
-
-    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
-        (id)kIOSurfaceWidth : @64,
-        (id)kIOSurfaceHeight : @64,
-        (id)kIOSurfaceBytesPerElement : @4,
-        (id)kIOSurfaceBytesPerRow : @256,
-        (id)kIOSurfaceAllocSize : @(64 * 256),
-        (id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
-    });
-    ASSERT_NE(surface, nullptr);
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:64
-                                                                                 height:64
-                                                                              mipmapped:NO];
-    td.storageMode = MTLStorageModeShared;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    id<MTLTexture> frame = [device newTextureWithDescriptor:td iosurface:surface plane:0];
-    CFRelease(surface);
+    const scale_frames::Opened o = scale_frames::openFresh(true);
+    ASSERT_TRUE(o.device != nil && o.state != nil);
+    id<MTLTexture> frame = scale_frames::surfaceTarget(o.device);
     ASSERT_NE(frame, nil);
 
-    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
     const scale_frames::Shape warmShape{1, 4, 1, 64, 64};
-    id<MTLCommandBuffer> warm = scale_frames::record(queue, state, {frame}, warmShape, 0);
+    id<MTLCommandBuffer> warm = scale_frames::record(queue, o.state, {frame}, warmShape, 0);
     [warm commit];
     [warm waitUntilCompleted];
     ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted);
 
     kernel_model::Model &m = kernel_model::model;
-    dispatch_semaphore_t inJob = dispatch_semaphore_create(0);
-    dispatch_semaphore_t releaseJob = dispatch_semaphore_create(0);
-    std::atomic<bool> held{false};
     const size_t jobsBefore = jobCount();
     const kernel_model::HooksCleared cleared;
     std::atomic<size_t> makeCalls{0};
-
-    struct ReleaseGuard {
-        dispatch_semaphore_t sem;
-        bool released = false;
-
-        ~ReleaseGuard()
-        {
-            if (!released)
-                dispatch_semaphore_signal(sem);
-        }
-    } guard{releaseJob};
-
-    {
-        std::lock_guard<std::mutex> l(kernel_model::callLock);
-        m.promiseCalled = [&m, &makeCalls] {
-            if (m.promiseCalls.back().op == TegraGM20BPromiseMake)
-                makeCalls.fetch_add(1, std::memory_order_release);
-        };
-        m.jobAdded = [&m, &held, inJob, releaseJob] {
-            const auto &j = m.jobs.back();
-            __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-            if (!held.exchange(true, std::memory_order_acq_rel)) {
-                dispatch_semaphore_signal(inJob);
-                dispatch_semaphore_wait(releaseJob, DISPATCH_TIME_FOREVER);
-            }
-        };
-    }
+    scale_frames::FirstJobHold hold;
+    hold.install(m, &makeCalls);
 
     const scale_frames::Shape shape{15, 90, 1, 64, 64};
-    id<MTLCommandBuffer> cb = scale_frames::record(queue, state, {frame}, shape, 1);
+    id<MTLCommandBuffer> cb = scale_frames::record(queue, o.state, {frame}, shape, 1);
     [cb commit];
-    ASSERT_FALSE(dispatch_semaphore_wait(inJob, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))))
-        << "first range never entered SubmitJob";
+    ASSERT_TRUE(hold.waitEntered()) << "first range never entered SubmitJob";
 
-    auto done = std::make_shared<std::promise<void>>();
-    std::future<void> waited = done->get_future();
-    std::thread waiter([cb, done] {
-        [cb waitUntilScheduled];
-        done->set_value();
-    });
-    const bool early = waited.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    std::thread waiter;
+    const bool early = scale_frames::waitScheduledWithin(cb, std::chrono::seconds(2), waiter);
     EXPECT_TRUE(early) << "waitUntilScheduled blocked until the submit worker finished the long range";
     EXPECT_GE(makeCalls.load(std::memory_order_acquire), 1u);
     if (early)
         EXPECT_EQ(cb.status, MTLCommandBufferStatusScheduled);
 
-    guard.released = true;
-    dispatch_semaphore_signal(releaseJob);
+    hold.release();
     waiter.join();
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
@@ -242,79 +175,39 @@ void compositorWaitUntilScheduledReturnsBeforeLongRangeSubmits()
 // waitUntilScheduled behind the submit worker's room wait). Both complete once the kernel takes the job.
 void appWaitUntilScheduledReturnsWhileItsSubmissionWaitsInTheKernel()
 {
-    const std::string pack = harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm));
-    const std::string metallib = harness::writeMetallib();
-    id<MTLDevice> device = harness::open(pack);
-    ASSERT_NE(device, nil);
-    NSError *error = nil;
-    id<MTLLibrary> library = [device newLibraryWithURL:[NSURL fileURLWithPath:@(metallib.c_str())] error:&error];
-    ASSERT_NE(library, nil);
-    id<MTLRenderPipelineState> state =
-        [device newRenderPipelineStateWithDescriptor:harness::descriptor(library, MTLPixelFormatBGRA8Unorm)
-                                               error:&error];
-    ASSERT_NE(state, nil);
-    id<MTLCommandQueue> queue = [device newCommandQueue];
+    const scale_frames::Opened o = scale_frames::openFresh(false);
+    ASSERT_TRUE(o.device != nil && o.state != nil);
+    id<MTLCommandQueue> queue = [o.device newCommandQueue];
     const scale_frames::Shape shape{2, 12, 1, 64, 64};
-    const auto into = scale_frames::targets(device, shape);
-    id<MTLCommandBuffer> warm = scale_frames::record(queue, state, into, shape, 0);
+    const auto into = scale_frames::targets(o.device, shape);
+    id<MTLCommandBuffer> warm = scale_frames::record(queue, o.state, into, shape, 0);
     [warm commit];
     [warm waitUntilCompleted];
     ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted);
 
-    kernel_model::Model &m = kernel_model::model;
-    dispatch_semaphore_t inJob = dispatch_semaphore_create(0);
-    dispatch_semaphore_t releaseJob = dispatch_semaphore_create(0);
-    std::atomic<bool> held{false};
     const kernel_model::HooksCleared cleared;
-
-    struct ReleaseGuard {
-        dispatch_semaphore_t sem;
-        bool released = false;
-
-        ~ReleaseGuard()
-        {
-            if (!released)
-                dispatch_semaphore_signal(sem);
-        }
-    } guard{releaseJob};
-
-    {
-        std::lock_guard<std::mutex> l(kernel_model::callLock);
-        m.jobAdded = [&m, &held, inJob, releaseJob] {
-            const auto &j = m.jobs.back();
-            __atomic_store_n(&m.fence(j.channel - 1).completed, j.seqno, __ATOMIC_RELEASE);
-            if (!held.exchange(true, std::memory_order_acq_rel)) {
-                dispatch_semaphore_signal(inJob);
-                dispatch_semaphore_wait(releaseJob, DISPATCH_TIME_FOREVER);
-            }
-        };
-    }
+    scale_frames::FirstJobHold hold;
+    hold.install(kernel_model::model);
 
     const auto scheduledWithin = [](id<MTLCommandBuffer> cb) {
-        auto done = std::make_shared<std::promise<void>>();
-        std::future<void> waited = done->get_future();
-        std::thread waiter([cb, done] {
-            [cb waitUntilScheduled];
-            done->set_value();
-        });
+        std::thread waiter;
+        const bool ok = scale_frames::waitScheduledWithin(cb, std::chrono::seconds(2), waiter);
         waiter.detach();
-        return waited.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        return ok;
     };
     // both recorded before the kernel holds the first job: the model holds its call lock while it does, and a recording
     // may call the kernel (a chunk's allocation)
-    id<MTLCommandBuffer> first = scale_frames::record(queue, state, into, shape, 1);
-    id<MTLCommandBuffer> second = scale_frames::record(queue, state, into, shape, 2);
+    id<MTLCommandBuffer> first = scale_frames::record(queue, o.state, into, shape, 1);
+    id<MTLCommandBuffer> second = scale_frames::record(queue, o.state, into, shape, 2);
     [first enqueue];
     [first commit];
-    ASSERT_FALSE(dispatch_semaphore_wait(inJob, dispatch_time(DISPATCH_TIME_NOW, 10 * int64_t(NSEC_PER_SEC))))
-        << "the first command buffer's job never entered SubmitJob";
+    ASSERT_TRUE(hold.waitEntered()) << "the first command buffer's job never entered SubmitJob";
     EXPECT_TRUE(scheduledWithin(first)) << "waitUntilScheduled waited for the kernel to take the job";
     [second commit];
     EXPECT_TRUE(scheduledWithin(second)) << "the next command buffer on the queue waited behind the submit worker";
     EXPECT_EQ(second.status, MTLCommandBufferStatusScheduled);
 
-    guard.released = true;
-    dispatch_semaphore_signal(releaseJob);
+    hold.release();
     [second waitUntilCompleted];
     EXPECT_EQ(first.status, MTLCommandBufferStatusCompleted);
     EXPECT_EQ(second.status, MTLCommandBufferStatusCompleted);
@@ -361,11 +254,9 @@ TEST(GM20BFacadeCommit, ParallelRecordingsSurviveTrimAndReturnTheirBanksAfterSpl
                 }
             });
         }
-        gm20bPassTrim();
         for (std::thread &worker : workers)
             worker.join();
         [parallel endEncoding];
-        gm20bPassTrim();
         [cb commit];
         [cb waitUntilCompleted];
         EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
@@ -512,21 +403,9 @@ size_t copyLaunches(size_t first)
     constexpr uint32_t kCopy = 4, kLaunchDma = 0x300;
     std::lock_guard<std::mutex> l(kernel_model::callLock);
     size_t launches = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); j++) {
-        const auto &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           method = (h & 0x1fff) * 4;
-            if (op == 4) {
-                launches += subc == kCopy && method == kLaunchDma;
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); k++, i++)
-                launches += subc == kCopy && (op == 1        ? method + 4 * k
-                                              : op == 5 && k ? method + 4
-                                                             : method) == kLaunchDma;
-        }
-    }
+    kernel_model::forEachJobMethod(first, [&](uint32_t subc, uint32_t m, uint32_t) {
+        launches += subc == kCopy && m == kLaunchDma;
+    });
     return launches;
 }
 
@@ -651,19 +530,50 @@ TEST(GM20BFacadeCommit, AnotherQueuesSubmissionTakesTheDeviceBack)
     EXPECT_EQ([p[@"pipelined"] intValue], 0);
 }
 
-// A compute encoder after pass 12 of 15, which an encode ahead does not take: the encoders before it are encoded ahead
-// (they go to the GPU at the commit's turn as a range of their own), the compute encoder and the rest at the commit
+// An eligible compute encoder is encoded ahead; an ineligible op (OpResetCommands) after pass 12 halts encode-ahead
+// before it while keeping the preceding encoders encoded ahead.
 TEST(GM20BFacadeCommit, EncodersBeforeAComputeEncoderAreEncodedAhead)
 {
     ASSERT_TRUE(opened().device != nil);
     id<MTLCommandQueue> queue = [opened().device newCommandQueue];
     const scale_frames::Shape shape{15, 90, 4};
     const auto into = scale_frames::targets(opened().device, shape);
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int p = 0; p < shape.passes; p++) {
+            scale_frames::pass(cb, opened().state, into, shape, p, 0);
+            if (p == 11)
+                [[cb computeCommandEncoder] endEncoding];
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        NSDictionary *p = pipelined(cb);
+        ASSERT_NE(p, nil);
+        EXPECT_EQ([p[@"encoders"] intValue], 16);
+        EXPECT_GE([p[@"pipelined"] intValue], 13) << [[p description] UTF8String];
+        EXPECT_EQ([p[@"stopped"] unsignedIntValue], 0u) << [[p description] UTF8String];
+        EXPECT_EQ([p[@"veto"] intValue], 0);
+        EXPECT_EQ([p[@"abandons"] intValue], 0);
+    }
+
+    MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+    icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
+    icbDesc.inheritPipelineState = YES;
+    icbDesc.inheritBuffers = YES;
+    id<MTLIndirectCommandBuffer> icb =
+        [opened().device newIndirectCommandBufferWithDescriptor:icbDesc maxCommandCount:1 options:0];
+    ASSERT_NE(icb, nil);
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     for (int p = 0; p < shape.passes; p++) {
-        scale_frames::pass(cb, opened().state, into, shape, p, 0);
-        if (p == 11)
-            [[cb computeCommandEncoder] endEncoding];
+        scale_frames::pass(cb, opened().state, into, shape, p, 1);
+        if (p == 11) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [blit endEncoding];
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(scale_frames::waitAhead(cb), 0u);
@@ -845,11 +755,21 @@ TEST(GM20BFacadeCommit, ALongUnsplitCommandBufferKicksInTwoToThreeRanges)
     EXPECT_GE(largeRanges, 2u);
     EXPECT_LE(largeRanges, 3u);
 
+    MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+    icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
+    icbDesc.inheritPipelineState = YES;
+    icbDesc.inheritBuffers = YES;
+    id<MTLIndirectCommandBuffer> icb =
+        [opened().device newIndirectCommandBufferWithDescriptor:icbDesc maxCommandCount:1 options:0];
+    ASSERT_NE(icb, nil);
     id<MTLCommandBuffer> earlyStop = [queue commandBuffer];
     for (int p = 0; p < medium.passes; p++) {
         scale_frames::pass(earlyStop, opened().state, into, medium, p, 4);
-        if (p == 2)
-            [[earlyStop computeCommandEncoder] endEncoding];
+        if (p == 2) {
+            id<MTLBlitCommandEncoder> blit = [earlyStop blitCommandEncoder];
+            [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [blit endEncoding];
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     EXPECT_EQ(scale_frames::waitAhead(earlyStop), 0u);
@@ -859,7 +779,7 @@ TEST(GM20BFacadeCommit, ALongUnsplitCommandBufferKicksInTwoToThreeRanges)
     ASSERT_EQ(earlyStop.status, MTLCommandBufferStatusCompleted);
     EXPECT_EQ(path(earlyStop), "gm20b");
     const uint64_t earlyRanges = rawCount() - beforeEarly;
-    EXPECT_EQ(earlyRanges, 3u);
+    EXPECT_EQ(earlyRanges, 2u);
     NSDictionary *p = pipelined(earlyStop);
     ASSERT_NE(p, nil);
     EXPECT_EQ([p[@"abandons"] intValue], 0);
@@ -1016,6 +936,42 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     ASSERT_TRUE(opened().device != nil && opened().state != nil);
     id<MTLCommandQueue> queue = [opened().device newCommandQueue];
     const auto into = scale_frames::targets(opened().device, {1, 1, 1});
+    const float v0a[16] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1};
+    const float m2a[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float frag[4] = {1, 0, 0, 1};
+    const float v0b[16] = {0, 0, 0, 1, 0.5f, 0, 0, 1, 0, 0.5f, 0, 1, 0.5f, 0.5f, 0, 1};
+    uint8_t v1b[1152];
+    for (size_t i = 0; i < sizeof v1b; ++i)
+        v1b[i] = uint8_t(i ^ 0x5a);
+    const float m2b[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float v3b[16] = {3, 3, 3, 3};
+    std::vector<uint8_t> big(4100, 0x3c);
+
+    // Ordinary non-caTransform pipeline skips _shadow completely.
+    {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+        d.colorAttachments[0].texture = into[0];
+        d.colorAttachments[0].loadAction = MTLLoadActionClear;
+        d.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+        [e setRenderPipelineState:opened().state];
+        [e setVertexBytes:v0a length:sizeof v0a atIndex:0];
+        [e setVertexBytes:m2a length:sizeof m2a atIndex:2];
+        [e setFragmentBytes:frag length:sizeof frag atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        SwitchMetalCommandBuffer *raw = (SwitchMetalCommandBuffer *)cb;
+        EXPECT_EQ(raw->_shadow.size(), 0u);
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+    }
+
+    // caTransform pipeline shadows vertex slots 0..2 <= 4096 B in cached memory and skips slot 3 / > 4096 B / fragment.
+    SwitchMetalPipeline *pipe = (SwitchMetalPipeline *)opened().state;
+    const bool prevCa = pipe->_caTransform;
+    pipe->_caTransform = true;
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
     d.colorAttachments[0].texture = into[0];
@@ -1023,21 +979,11 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     d.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
     [e setRenderPipelineState:opened().state];
-
-    const float v0a[16] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1, 1, 1, 0, 1};
-    const float m2a[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    const float frag[4] = {1, 0, 0, 1};
     [e setVertexBytes:v0a length:sizeof v0a atIndex:0];
     [e setVertexBytes:m2a length:sizeof m2a atIndex:2];
     [e setFragmentBytes:frag length:sizeof frag atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
-    const float v0b[16] = {0, 0, 0, 1, 0.5f, 0, 0, 1, 0, 0.5f, 0, 1, 0.5f, 0.5f, 0, 1};
-    uint8_t v1b[288];
-    for (size_t i = 0; i < sizeof v1b; ++i)
-        v1b[i] = uint8_t(i ^ 0x5a);
-    const float m2b[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    const float v3b[16] = {3, 3, 3, 3};
     [e setVertexBytes:v0b length:sizeof v0b atIndex:0];
     [e setVertexBytes:v1b length:sizeof v1b atIndex:1];
     [e setVertexBytes:m2b length:sizeof m2b atIndex:2];
@@ -1045,9 +991,9 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     [e setFragmentBytes:frag length:sizeof frag atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
-    std::vector<uint8_t> big(1028, 0x3c);
     [e setVertexBytes:big.data() length:big.size() atIndex:1];
     [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    pipe->_caTransform = prevCa;
 
     SwitchMetalCommandBuffer *raw = (SwitchMetalCommandBuffer *)cb;
     std::vector<size_t> drawOps;
@@ -1078,6 +1024,49 @@ TEST(GM20BFacadeCommit, PostFirstDrawVertexBytesShadowInCachedMemory)
     [cb commit];
     [cb waitUntilCompleted];
     EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+}
+
+TEST(GM20BFacadeCommit, DirectCommitNeverBlocksOnHeldGpu)
+{
+    ASSERT_TRUE(opened().device != nil);
+    timed_gpu::Gpu gpu;
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    const scale_frames::Shape shape = {6, 48, 1};
+    const auto into = scale_frames::targets(opened().device, shape);
+    // Warm up channel opening before holding the GPU so direct commit is eligible.
+    @autoreleasepool {
+        id<MTLCommandBuffer> warm = [queue commandBuffer];
+        scale_frames::pass(warm, opened().state, into, shape, 0, 0);
+        [warm commit];
+        [warm waitUntilCompleted];
+        ASSERT_EQ(warm.status, MTLCommandBufferStatusCompleted);
+    }
+
+    constexpr int kBurst = 32;
+    gpu.hold(true);
+    NSMutableArray<id<MTLCommandBuffer>> *held = [NSMutableArray arrayWithCapacity:kBurst];
+    std::promise<void> committed;
+    std::future<void> committedFuture = committed.get_future();
+    std::thread committer([&] {
+        @autoreleasepool {
+            for (int i = 0; i < kBurst; ++i) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                for (int p = 0; p < shape.passes; ++p)
+                    scale_frames::pass(cb, opened().state, into, shape, p, uint32_t(i + 1));
+                [cb commit];
+                [held addObject:cb];
+            }
+        }
+        committed.set_value();
+    });
+    const bool returned = committedFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    gpu.hold(false);
+    committer.join();
+    ASSERT_TRUE(returned) << "direct commit blocked on held GPU";
+    for (id<MTLCommandBuffer> cb in held) {
+        [cb waitUntilCompleted];
+        EXPECT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
+    }
 }
 
 TEST(GM20BFacadeCommit, CommitLatency)

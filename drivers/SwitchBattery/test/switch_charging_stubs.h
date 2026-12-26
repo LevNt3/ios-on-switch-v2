@@ -6,301 +6,102 @@
 // not held, a detach from another provider, a timer fired that is not armed) panics: the scenario fails.
 #ifndef SWITCH_TEST_SWITCH_CHARGING_STUBS_H
 #define SWITCH_TEST_SWITCH_CHARGING_STUBS_H
-#include <cstdarg>
+#include <algorithm>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <map>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
-using IOReturn = int;
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnNoResources = 0x2be;
-constexpr IOReturn kIOReturnBadArgument = 0x2c2;
-constexpr IOReturn kIOReturnUnsupported = 0x2c7;
+#include "kits/SwitchTestStubs/SwitchTestLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestLog.h"
+#include "kits/SwitchTestStubs/SwitchTestOS.h"
+#include "kits/SwitchTestStubs/SwitchTestTime.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
 
-// Fake time in nanoseconds; the absolute-time conversions are the identity.
-inline uint64_t gNow = 0;
-inline uint64_t gDelayedUS = 0;  // IODelay total (busy waits)
-
-inline uint64_t mach_absolute_time()
+inline int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, int inter)
 {
-    return gNow;
+    (void)IOLockSleep(lock, event, inter);
+    if (gNow >= deadline)
+        return THREAD_TIMED_OUT;
+    gNow = deadline;
+    return THREAD_TIMED_OUT;
 }
 
-inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
+inline bool gEmcBatteryBoostAllowed = true;
+inline unsigned gEmcBatteryBoostCalls = 0;
+
+extern "C" inline void switch_emc_set_battery_boost_allowed(bool allowed)
 {
-    *ns = abs;
+    gEmcBatteryBoostAllowed = allowed;
+    ++gEmcBatteryBoostCalls;
 }
 
-// Wall-clock seconds, as clock_get_calendar_microtime gives them: the fake clock from 2026-11-25 00:00 UTC.
-using clock_sec_t = unsigned long;
-using clock_usec_t = unsigned int;
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(thread_call_param_t, thread_call_param_t);
+constexpr unsigned THREAD_CALL_PRIORITY_KERNEL = 0;
+constexpr unsigned THREAD_CALL_OPTIONS_ONCE = 1u;
 
-inline void clock_get_calendar_microtime(clock_sec_t *secs, clock_usec_t *microsecs)
-{
-    *secs = 1795564800ul + static_cast<clock_sec_t>(gNow / 1000000000ull);
-    *microsecs = static_cast<clock_usec_t>(gNow / 1000ull % 1000000ull);
-}
-
-inline void IODelay(unsigned us)
-{
-    gNow += us * 1000ull;
-    gDelayedUS += us;
-}
-
-inline uint64_t gSleptMS = 0;  // IOSleep total
-
-inline void IOSleep(unsigned ms)
-{
-    gNow += ms * 1000000ull;
-    gSleptMS += ms;
-}
-
-// IOLog and os_log lines, in order, each prefixed with its channel.
-inline std::vector<std::string> gLog;
-
-inline void stubLog(const char *channel, const char *format, va_list ap)
-{
-    char line[2048];
-    vsnprintf(line, sizeof(line), format, ap);
-    std::string text = std::string(channel) + line;
-    if (!text.empty() && text.back() == '\n')
-        text.pop_back();
-    gLog.push_back(text);
-}
-
-__attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
-{
-    va_list ap;
-    va_start(ap, format);
-    stubLog("IOLog: ", format, ap);
-    va_end(ap);
-}
-
-__attribute__((format(printf, 1, 2))) inline void stubOsLog(const char *format, ...)
-{
-    va_list ap;
-    va_start(ap, format);
-    stubLog("os_log: ", format, ap);
-    va_end(ap);
-}
-
-#define OS_LOG_DEFAULT   nullptr
-#define os_log(log, ...) stubOsLog(__VA_ARGS__)
-
-struct Panic : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct thread_call {
+    thread_call_func_t fn = nullptr;
+    thread_call_param_t p0 = nullptr;
+    bool pending = false;
 };
 
-[[noreturn]] __attribute__((format(printf, 1, 2))) inline void panic(const char *format, ...)
+using thread_call_t = thread_call *;
+inline std::vector<thread_call *> gThreadCalls;
+
+inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, thread_call_param_t p0, unsigned,
+                                                       unsigned)
 {
-    char line[1024];
-    va_list ap;
-    va_start(ap, format);
-    vsnprintf(line, sizeof(line), format, ap);
-    va_end(ap);
-    throw Panic(line);
+    auto *c = new thread_call{fn, p0, false};
+    gThreadCalls.push_back(c);
+    return c;
 }
 
-// IOLock: a plain flag that catches recursion.
-struct IOLock {
-    bool held = false;
-};
-
-inline IOLock *IOLockAlloc()
+inline bool thread_call_enter(thread_call_t call)
 {
-    return new IOLock;
+    if (!call)
+        return false;
+    const bool was = call->pending;
+    call->pending = true;
+    return was;
 }
 
-inline void IOLockFree(IOLock *lock)
+inline bool thread_call_cancel(thread_call_t call)
 {
-    delete lock;
+    if (!call)
+        return false;
+    const bool was = call->pending;
+    call->pending = false;
+    return was;
 }
 
-inline void IOLockLock(IOLock *lock)
+inline bool thread_call_cancel_wait(thread_call_t call)
 {
-    if (lock->held)
-        throw Panic("IOLock taken twice");
-    lock->held = true;
+    return thread_call_cancel(call);
 }
 
-inline void IOLockUnlock(IOLock *lock)
+inline bool thread_call_free(thread_call_t call)
 {
-    if (!lock->held)
-        throw Panic("IOLock released while not held");
-    lock->held = false;
-}
-
-#define OSDeclareDefaultStructors(cls) \
-public:                                \
-    cls() = default;
-#define OSDefineMetaClassAndStructors(cls, super)
-#define OSTypeAlloc(cls)        (new cls)
-#define OSDynamicCast(cls, obj) dynamic_cast<cls *>(obj)
-#define OSSafeReleaseNULL(obj) \
-    do {                       \
-        if (obj) {             \
-            (obj)->release();  \
-            (obj) = nullptr;   \
-        }                      \
-    } while (0)
-
-class OSObject {
-    int refs = 1;
-
-public:
-    virtual ~OSObject() = default;
-
-    virtual void free()
-    {}
-
-    void retain() const
-    {
-        ++const_cast<OSObject *>(this)->refs;
-    }
-
-    void release() const
-    {
-        auto *self = const_cast<OSObject *>(this);
-        if (--self->refs == 0) {
-            self->free();
-            delete self;
-        }
-    }
-};
-
-class OSNumber : public OSObject {
-public:
-    unsigned long long value = 0;
-
-    static OSNumber *withNumber(unsigned long long v, unsigned)
-    {
-        auto *n = new OSNumber;
-        n->value = v;
-        return n;
-    }
-
-    uint32_t unsigned32BitValue() const
-    {
-        return (uint32_t)value;
-    }
-
-    unsigned long long unsigned64BitValue() const
-    {
-        return value;
-    }
-};
-
-class OSString : public OSObject {
-public:
-    std::string text;
-
-    static OSString *withCString(const char *s)
-    {
-        auto *o = new OSString;
-        o->text = s;
-        return o;
-    }
-
-    const char *getCStringNoCopy() const
-    {
-        return text.c_str();
-    }
-};
-
-class OSSymbol : public OSString {
-public:
-    static const OSSymbol *withCString(const char *s)
-    {
-        auto *o = new OSSymbol;
-        o->text = s;
-        return o;
-    }
-};
-
-class OSBoolean : public OSObject {
-public:
-    bool value = false;
-
-    bool getValue() const
-    {
-        return value;
-    }
-};
-
-inline OSBoolean *const kOSBooleanTrue = [] {
-    auto *b = new OSBoolean;
-    b->value = true;
-    return b;
-}();
-inline OSBoolean *const kOSBooleanFalse = new OSBoolean;
-
-class OSDictionary : public OSObject {
-public:
-    std::map<std::string, long long> numbers;
-    std::map<std::string, std::string> strings;
-    std::map<std::string, OSObject *> objects;  // retained, as libkern's: never released (the tests' objects live on)
-    std::map<std::string, bool> booleans;       // the keys whose value is an OSBoolean (also in `numbers`)
-
-    static OSDictionary *withCapacity(unsigned)
-    {
-        return new OSDictionary;
-    }
-
-    bool setObject(const char *key, const OSObject *value)
-    {
-        if (auto *n = dynamic_cast<const OSNumber *>(value))
-            numbers[key] = (long long)(int32_t)n->value;
-        if (auto *s = dynamic_cast<const OSString *>(value))
-            strings[key] = s->text;
-        if (auto *b = dynamic_cast<const OSBoolean *>(value)) {
-            numbers[key] = b->value;
-            booleans[key] = b->value;
-        }
-        value->retain();
-        objects[key] = const_cast<OSObject *>(value);
+    if (!call)
         return true;
-    }
-
-    OSObject *getObject(const char *key) const
-    {
-        auto it = objects.find(key);
-        return it == objects.end() ? nullptr : it->second;
-    }
-
-    bool iterateObjects(void *refcon, bool (*callback)(void *refcon, const OSSymbol *key, OSObject *object));
-};
-
-inline bool OSDictionary::iterateObjects(void *refcon,
-                                         bool (*callback)(void *refcon, const OSSymbol *key, OSObject *object))
-{
-    for (const auto &[name, object] : objects) {
-        const OSSymbol *key = OSSymbol::withCString(name.c_str());
-        const bool done = callback(refcon, key, object);
-        key->release();
-        if (done)
-            break;
-    }
+    gThreadCalls.erase(std::remove(gThreadCalls.begin(), gThreadCalls.end(), call), gThreadCalls.end());
+    delete call;
     return true;
 }
 
 class IOWorkLoop;
 class IOService;
 
-// System power messages (IOKit/IOMessage.h): a priority sleep/wake interest gets them; stubSystemPowerMessage() sends
-// one to every registered handler, as IOPMrootDomain does before Shut Down or Restart.
-using UInt32 = uint32_t;
-using vm_size_t = size_t;
-constexpr UInt32 kIOMessageSystemWillPowerOff = 0xe0000250;
-constexpr UInt32 kIOMessageSystemWillRestart = 0xe0000310;
-constexpr UInt32 kIOMessageSystemWillSleep = 0xe0000280;
 typedef IOReturn (*IOServiceInterestHandler)(void *target, void *refCon, UInt32 messageType, IOService *provider,
                                              void *messageArgument, vm_size_t argSize);
 
-class IONotifier : public OSObject {};
+class IONotifier : public OSObject {
+public:
+    void remove()
+    {}
+};
 
 struct StubPowerInterest {
     IOServiceInterestHandler handler;
@@ -353,8 +154,14 @@ public:
         return true;
     }
 
-    void free() override
+    virtual void stop(IOService *)
     {}
+
+    void free() override
+    {
+        auto &all = published();
+        all.erase(std::remove(all.begin(), all.end(), this), all.end());
+    }
 
     bool attach(IOService *to)
     {
@@ -513,110 +320,17 @@ public:
     }
 };
 
-class IOEventSource : public OSObject {
-public:
-    OSObject *owner = nullptr;
-    bool enabled = true;
+#define SWITCH_TEST_DEFERRED_INTERRUPT_OCCURRED 1
+#include "kits/SwitchTestStubs/SwitchTestIOKit.h"
 
-    void enable()
-    {
-        enabled = true;
-    }
-
-    void disable()
-    {
-        enabled = false;
-    }
-};
-
-class IOWorkLoop : public OSObject {
-public:
-    typedef IOReturn (*Action)(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3);
-
-    static IOWorkLoop *workLoop()
-    {
-        return new IOWorkLoop;
-    }
-
-    IOReturn addEventSource(IOEventSource *)
-    {
-        return kIOReturnSuccess;
-    }
-
-    IOReturn removeEventSource(IOEventSource *)
-    {
-        return kIOReturnSuccess;
-    }
-
-    IOReturn runAction(Action action, OSObject *target, void *a0 = nullptr, void *a1 = nullptr, void *a2 = nullptr,
-                       void *a3 = nullptr)
-    {
-        return action(target, a0, a1, a2, a3);
-    }
-};
-
-class IOInterruptEventSource : public IOEventSource {
-public:
-    typedef void (*Action)(OSObject *owner, IOInterruptEventSource *sender, int count);
-    Action action = nullptr;
-    IOService *provider = nullptr;
-    static inline std::vector<IOInterruptEventSource *> all;
-
-    static IOInterruptEventSource *interruptEventSource(OSObject *owner, Action action, IOService *provider = nullptr,
-                                                        int = 0)
-    {
-        auto *source = new IOInterruptEventSource;
-        source->owner = owner;
-        source->action = action;
-        source->provider = provider;
-        all.push_back(source);
-        return source;
-    }
-
-    void interruptOccurred()
-    {
-        if (enabled)
-            action(owner, this, 1);
-    }
-};
-
-class IOTimerEventSource : public IOEventSource {
-public:
-    typedef void (*Action)(OSObject *owner, IOTimerEventSource *sender);
-    Action action = nullptr;
-    bool armed = false;
-    uint64_t deadline = 0;
-    unsigned index = 0;  // creation order
-    static inline std::vector<IOTimerEventSource *> all;
-
-    static IOTimerEventSource *timerEventSource(OSObject *owner, Action action)
-    {
-        auto *source = new IOTimerEventSource;
-        source->owner = owner;
-        source->action = action;
-        source->index = (unsigned)all.size();
-        all.push_back(source);
-        return source;
-    }
-
-    IOReturn setTimeoutMS(uint32_t timeout)
-    {
-        armed = true;
-        deadline = gNow + timeout * 1000000ull;
-        return kIOReturnSuccess;
-    }
-
-    void cancelTimeout()
-    {
-        armed = false;
-    }
-
-    void fire()
-    {
-        if (!armed)
-            throw Panic("timer fired while not armed");
-        armed = false;
-        action(owner, this);
-    }
-};
+inline const bool gInitChargingTimerHook = [] {
+    gAfterTimerFireHook = [] {
+        if (gAsyncDrainHook && !gAsyncDraining) {
+            gAsyncDraining = true;
+            gAsyncDrainHook();
+            gAsyncDraining = false;
+        }
+    };
+    return true;
+}();
 #endif

@@ -1,45 +1,41 @@
 // SPDX-License-Identifier: MIT
-// The pass cache's key (TegraGM20BMetalPassCache.mm) over Metal's own descriptor objects: passes that differ only in their
-// depth attachment's resolve filter are two keys and two kept entries, so a kept pass never hands a later one its depth
-// resolve facts (SwitchMetalPass::depthFilter); a compositor frame's passes (boot 21: 29-40 render targets a command buffer) are
-// all kept from one frame to the next. The attachments are the facade's textures with no device behind them: the key
-// reads only their identities, and a returned recording's copies keep none of them alive.
+// Zero-copy stack POD render pass descriptor parser (TegraGM20BMetalPassCache.mm): reads Metal's own descriptor ivars
+// directly on the stack with no [descriptor copy], no caching, and no texture retention past command buffer return.
 #import <Metal/Metal.h>
 #include "../TegraGM20BMetalPassCache.h"
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <chrono>
-#include <future>
-#include <thread>
 #include <vector>
 
 namespace {
 
-MTLRenderPassDescriptor *resolvingPass(SwitchMetalTexture *depth, SwitchMetalTexture *resolve,
-                                       MTLMultisampleDepthResolveFilter filter)
+SwitchMetalTexture *fakeColorTexture(uint32_t format = MTLPixelFormatBGRA8Unorm, uint32_t samples = 1)
 {
-    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-    d.depthAttachment.texture = (id<MTLTexture>)depth;
-    d.depthAttachment.loadAction = MTLLoadActionClear;
-    d.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
-    d.depthAttachment.resolveTexture = (id<MTLTexture>)resolve;
-    d.depthAttachment.depthResolveFilter = filter;
-    return d;
+    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    t->_gm20bOk = true;
+    t->_raw.format = format;
+    t->_raw.samples = samples;
+    t->_raw.renderable = true;
+    t->_raw.blockLinear = true;
+    t->_raw.width = 64;
+    t->_raw.height = 64;
+    t->_raw.layers = 1;
+    return t;
 }
 
-MTLRenderPassDescriptor *colourPass(SwitchMetalTexture *target, MTLLoadAction load = MTLLoadActionClear)
+SwitchMetalTexture *fakeDepthTexture(uint32_t format = MTLPixelFormatDepth32Float, uint32_t samples = 1)
 {
-    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-    d.colorAttachments[0].texture = (id<MTLTexture>)target;
-    d.colorAttachments[0].loadAction = load;
-    d.colorAttachments[0].storeAction = MTLStoreActionStore;
-    return d;
+    SwitchMetalTexture *t = [SwitchMetalTexture new];
+    t->_gm20bOk = true;
+    t->_raw.format = format;
+    t->_raw.samples = samples;
+    t->_raw.zeta = true;
+    t->_raw.blockLinear = true;
+    t->_raw.width = 64;
+    t->_raw.height = 64;
+    t->_raw.layers = 1;
+    return t;
 }
-
-struct Key {
-    std::vector<uint8_t> bytes;
-    uint64_t hash = 0;
-};
 
 SwitchMetalCommandBuffer *takenCommandBuffer()
 {
@@ -48,28 +44,9 @@ SwitchMetalCommandBuffer *takenCommandBuffer()
     return cb;
 }
 
-// A copy of `d` kept in `cb`'s bank, as a pass opened from it keeps one; the copy itself
-MTLRenderPassDescriptor *keepPass(SwitchMetalCommandBuffer *cb, MTLRenderPassDescriptor *d)
-{
-    Key k;
-    EXPECT_TRUE(gm20bPassKey(d, k.bytes, k.hash));
-    SwitchMetalPass facts{};
-    facts.color[0].texture = d.colorAttachments[0].texture;
-    MTLRenderPassDescriptor *copy = [d copy];
-    gm20bPassKeep(cb, k.bytes, k.hash, copy, facts, [SwitchMetalRenderEncoder new]);
-    return copy;
-}
-
-const SwitchMetalPassEntry *findPass(SwitchMetalCommandBuffer *cb, MTLRenderPassDescriptor *d)
-{
-    Key k;
-    return gm20bPassKey(d, k.bytes, k.hash) ? gm20bPassFind(cb, k.bytes, k.hash) : nullptr;
-}
-
-class GM20BPassCache : public testing::Test {
+class GM20BPassRead : public testing::Test {
 protected:
-    SwitchMetalTexture *depth, *resolve;
-    SwitchMetalCommandBuffer *cb;
+    SwitchMetalCommandBuffer *cb = nil;
 
     static void SetUpTestSuite()
     {
@@ -78,10 +55,7 @@ protected:
 
     void SetUp() override
     {
-        gm20bPassTrim();
         cb = takenCommandBuffer();
-        depth = [SwitchMetalTexture new];
-        resolve = [SwitchMetalTexture new];
     }
 
     void TearDown() override
@@ -89,243 +63,175 @@ protected:
         if (cb)
             gm20bRecordingDone(cb);
     }
-
-    Key keyOf(MTLMultisampleDepthResolveFilter filter)
-    {
-        Key k;
-        EXPECT_TRUE(gm20bPassKey(resolvingPass(depth, resolve, filter), k.bytes, k.hash));
-        return k;
-    }
 };
 
-TEST_F(GM20BPassCache, TheSamePassIsTheSameKey)
+TEST_F(GM20BPassRead, FastPodReadsCommonColorAndDepthPass)
 {
-    const Key a = keyOf(MTLMultisampleDepthResolveFilterMin), b = keyOf(MTLMultisampleDepthResolveFilterMin);
-    EXPECT_EQ(a.bytes, b.bytes);
-    EXPECT_EQ(a.hash, b.hash);
-}
+    SwitchMetalTexture *color = fakeColorTexture(MTLPixelFormatBGRA8Unorm, 1);
+    SwitchMetalTexture *depth = fakeDepthTexture(MTLPixelFormatDepth32Float, 1);
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.colorAttachments[0].texture = (id<MTLTexture>)color;
+    d.colorAttachments[0].loadAction = MTLLoadActionClear;
+    d.colorAttachments[0].storeAction = MTLStoreActionStore;
+    d.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1.0);
+    d.depthAttachment.texture = (id<MTLTexture>)depth;
+    d.depthAttachment.loadAction = MTLLoadActionClear;
+    d.depthAttachment.storeAction = MTLStoreActionDontCare;
+    d.depthAttachment.clearDepth = 0.5;
+    d.renderTargetWidth = 64;
+    d.renderTargetHeight = 48;
 
-TEST_F(GM20BPassCache, ADepthResolveFilterIsPartOfTheKey)
-{
-    const Key lowest = keyOf(MTLMultisampleDepthResolveFilterMin), highest = keyOf(MTLMultisampleDepthResolveFilterMax);
-    ASSERT_FALSE(lowest.bytes.empty());
-    EXPECT_NE(lowest.bytes, highest.bytes);
-}
-
-TEST_F(GM20BPassCache, PassesOfTwoDepthResolveFiltersAreTwoEntries)
-{
-    const MTLMultisampleDepthResolveFilter filters[2] = {MTLMultisampleDepthResolveFilterMin,
-                                                         MTLMultisampleDepthResolveFilterMax};
-    Key keys[2];
     SwitchMetalRenderEncoder *e = [SwitchMetalRenderEncoder new];
-    for (int i = 0; i < 2; i++) {
-        keys[i] = keyOf(filters[i]);
-        SwitchMetalPass facts{};
-        facts.zeta[0].texture = depth;
-        facts.depthResolve = resolve;
-        facts.depthFilter = uint32_t(filters[i]);
-        gm20bPassKeep(cb, keys[i].bytes, keys[i].hash, [resolvingPass(depth, resolve, filters[i]) copy], facts, e);
-    }
-    const SwitchMetalPassEntry *kept[2] = {};
-    for (int i = 0; i < 2; i++) {
-        kept[i] = gm20bPassFind(cb, keys[i].bytes, keys[i].hash);
-        ASSERT_NE(kept[i], nullptr);
-        EXPECT_EQ(kept[i]->facts.depthFilter, uint32_t(filters[i])) << i;
-    }
-    EXPECT_NE(kept[0], kept[1]);
+    SwitchMetalPass facts{};
+    ASSERT_TRUE(gm20bPassReadFast(cb, d, e, facts));
+    EXPECT_EQ(facts.colorMask, 1u);
+    EXPECT_EQ(facts.color[0].texture, (id<MTLTexture>)color);
+    EXPECT_EQ(facts.color[0].load, MTLLoadActionClear);
+    EXPECT_EQ(facts.color[0].store, MTLStoreActionStore);
+    EXPECT_DOUBLE_EQ(facts.color[0].clear.red, 0.25);
+    EXPECT_DOUBLE_EQ(facts.color[0].clear.green, 0.5);
+    EXPECT_EQ(facts.depth, (id<MTLTexture>)depth);
+    EXPECT_EQ(facts.depthLoad, MTLLoadActionClear);
+    EXPECT_DOUBLE_EQ(facts.clearDepth, 0.5);
+    EXPECT_EQ(facts.width, 64u);
+    EXPECT_EQ(facts.height, 48u);
+    EXPECT_EQ(e->_count, 1u);
+    EXPECT_EQ(e->_formats[0], uint32_t(MTLPixelFormatBGRA8Unorm));
+    EXPECT_EQ(e->_zeta, uint32_t(MTLPixelFormatDepth32Float));
+    EXPECT_EQ(e->_samples, 1u);
 }
 
-TEST_F(GM20BPassCache, AFrameOfFortyPassesIsKeptForTheNext)
+TEST_F(GM20BPassRead, FullPodReadsResolvesFiltersLevelsSlicesAndArrayLength)
 {
-    std::vector<MTLRenderPassDescriptor *> passes;
-    for (int i = 0; i < 20; i++) {
-        SwitchMetalTexture *target = [SwitchMetalTexture new];
-        for (MTLLoadAction load : {MTLLoadActionClear, MTLLoadActionLoad})
-            passes.push_back(colourPass(target, load));
-    }
-    for (MTLRenderPassDescriptor *d : passes)
-        if (!findPass(cb, d))
-            keepPass(cb, d);
-    gm20bRecordingDone(cb);
-    cb = takenCommandBuffer();
-    size_t found = 0;
-    for (MTLRenderPassDescriptor *d : passes)
-        found += findPass(cb, d) != nullptr;
-    EXPECT_EQ(found, passes.size());
+    SwitchMetalTexture *color = fakeColorTexture(MTLPixelFormatBGRA8Unorm, 4);
+    SwitchMetalTexture *colorResolve = fakeColorTexture(MTLPixelFormatBGRA8Unorm, 1);
+    SwitchMetalTexture *depth = fakeDepthTexture(MTLPixelFormatDepth32Float_Stencil8, 4);
+    SwitchMetalTexture *depthResolve = fakeDepthTexture(MTLPixelFormatDepth32Float, 1);
+    SwitchMetalTexture *stencilResolve = fakeDepthTexture(MTLPixelFormatStencil8, 1);
+    SwitchMetalBuffer *vis = [SwitchMetalBuffer new];
+
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.colorAttachments[1].texture = (id<MTLTexture>)color;
+    d.colorAttachments[1].level = 2;
+    d.colorAttachments[1].slice = 3;
+    d.colorAttachments[1].depthPlane = 4;
+    d.colorAttachments[1].loadAction = MTLLoadActionLoad;
+    d.colorAttachments[1].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    d.colorAttachments[1].clearColor = MTLClearColorMake(0.1, 0.2, 0.3, 0.4);
+    d.colorAttachments[1].resolveTexture = (id<MTLTexture>)colorResolve;
+    d.colorAttachments[1].resolveLevel = 1;
+    d.colorAttachments[1].resolveSlice = 2;
+    d.colorAttachments[1].resolveDepthPlane = 5;
+
+    d.depthAttachment.texture = (id<MTLTexture>)depth;
+    d.depthAttachment.level = 1;
+    d.depthAttachment.slice = 2;
+    d.depthAttachment.loadAction = MTLLoadActionClear;
+    d.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    d.depthAttachment.clearDepth = 0.75;
+    d.depthAttachment.resolveTexture = (id<MTLTexture>)depthResolve;
+    d.depthAttachment.resolveLevel = 3;
+    d.depthAttachment.resolveSlice = 4;
+    d.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterMax;
+
+    d.stencilAttachment.texture = (id<MTLTexture>)depth;
+    d.stencilAttachment.level = 1;
+    d.stencilAttachment.slice = 2;
+    d.stencilAttachment.loadAction = MTLLoadActionLoad;
+    d.stencilAttachment.storeAction = MTLStoreActionMultisampleResolve;
+    d.stencilAttachment.clearStencil = 0x5au;
+    d.stencilAttachment.resolveTexture = (id<MTLTexture>)stencilResolve;
+    d.stencilAttachment.resolveLevel = 2;
+    d.stencilAttachment.resolveSlice = 1;
+    d.stencilAttachment.stencilResolveFilter = MTLMultisampleStencilResolveFilterDepthResolvedSample;
+
+    d.visibilityResultBuffer = (id<MTLBuffer>)vis;
+    d.renderTargetWidth = 128;
+    d.renderTargetHeight = 96;
+    d.renderTargetArrayLength = 6;
+    d.defaultRasterSampleCount = 4;
+
+    SwitchMetalPassDesc pd;
+    gm20bPassReadDesc(d, pd);
+    EXPECT_TRUE(pd.fromPod);
+    EXPECT_EQ(pd.color[1].texture, (id<MTLTexture>)color);
+    EXPECT_EQ(pd.color[1].level, 2u);
+    EXPECT_EQ(pd.color[1].slice, 3u);
+    EXPECT_EQ(pd.color[1].depthPlane, 4u);
+    EXPECT_EQ(pd.color[1].loadAction, MTLLoadActionLoad);
+    EXPECT_EQ(pd.color[1].storeAction, MTLStoreActionStoreAndMultisampleResolve);
+    EXPECT_DOUBLE_EQ(pd.color[1].clearColor.red, 0.1);
+    EXPECT_EQ(pd.color[1].resolveTexture, (id<MTLTexture>)colorResolve);
+    EXPECT_EQ(pd.color[1].resolveLevel, 1u);
+    EXPECT_EQ(pd.color[1].resolveSlice, 2u);
+    EXPECT_EQ(pd.color[1].resolveDepthPlane, 5u);
+
+    EXPECT_EQ(pd.depth.texture, (id<MTLTexture>)depth);
+    EXPECT_EQ(pd.depth.level, 1u);
+    EXPECT_EQ(pd.depth.slice, 2u);
+    EXPECT_DOUBLE_EQ(pd.depth.clearDepth, 0.75);
+    EXPECT_EQ(pd.depth.resolveTexture, (id<MTLTexture>)depthResolve);
+    EXPECT_EQ(pd.depth.resolveLevel, 3u);
+    EXPECT_EQ(pd.depth.resolveSlice, 4u);
+    EXPECT_EQ(pd.depth.depthResolveFilter, MTLMultisampleDepthResolveFilterMax);
+
+    EXPECT_EQ(pd.stencil.texture, (id<MTLTexture>)depth);
+    EXPECT_EQ(pd.stencil.clearStencil, 0x5au);
+    EXPECT_EQ(pd.stencil.resolveTexture, (id<MTLTexture>)stencilResolve);
+    EXPECT_EQ(pd.stencil.resolveLevel, 2u);
+    EXPECT_EQ(pd.stencil.resolveSlice, 1u);
+    EXPECT_EQ(pd.stencil.stencilResolveFilter, MTLMultisampleStencilResolveFilterDepthResolvedSample);
+
+    EXPECT_EQ(pd.visibilityResultBuffer, (id<MTLBuffer>)vis);
+    EXPECT_EQ(pd.renderTargetWidth, 128u);
+    EXPECT_EQ(pd.renderTargetHeight, 96u);
+    EXPECT_EQ(pd.renderTargetArrayLength, 6u);
+    EXPECT_EQ(pd.defaultRasterSampleCount, 4u);
 }
 
-TEST_F(GM20BPassCache, ACommandBufferLeavesNoTextureItUsedAliveOnceItReturns)
+TEST_F(GM20BPassRead, ZeroTextureRetentionOnceRecordingReturns)
 {
     __weak SwitchMetalTexture *gone;
     @autoreleasepool {
-        SwitchMetalTexture *target = [SwitchMetalTexture new];
+        SwitchMetalTexture *target = fakeColorTexture();
         gone = target;
+        MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+        d.colorAttachments[0].texture = (id<MTLTexture>)target;
+        d.colorAttachments[0].loadAction = MTLLoadActionClear;
+        d.colorAttachments[0].storeAction = MTLStoreActionStore;
         SwitchMetalCommandBuffer *b = takenCommandBuffer();
-        keepPass(b, colourPass(target));
+        SwitchMetalRenderEncoder *e = [SwitchMetalRenderEncoder new];
+        SwitchMetalPass facts{};
+        ASSERT_TRUE(gm20bPassReadFast(b, d, e, facts));
         gm20bRecordingDone(b);
     }
-    EXPECT_EQ(gone, nil) << "the returned recording's kept pass still names its texture";
-    EXPECT_GE(gm20bPassHeld().passes, 1u) << "the pass itself is kept";
-    EXPECT_EQ(gm20bPassHeld().textures, 0u);
+    EXPECT_EQ(gone, nil) << "the returned recording still retained the pass texture";
 }
 
-TEST_F(GM20BPassCache, ABurstOfTwentyFourLeavesNoTextureAliveOnceItReturns)
+TEST_F(GM20BPassRead, BurstOfTwentyFourLeavesNoTextureAlive)
 {
     constexpr int kBurst = 24;
     __weak SwitchMetalTexture *gone[kBurst];
     @autoreleasepool {
         std::vector<SwitchMetalCommandBuffer *> burst;
         for (int i = 0; i < kBurst; i++) {
-            SwitchMetalTexture *target = [SwitchMetalTexture new];
+            SwitchMetalTexture *target = fakeColorTexture();
             gone[i] = target;
-            burst.push_back(takenCommandBuffer());
-            keepPass(burst.back(), colourPass(target));
+            MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+            d.colorAttachments[0].texture = (id<MTLTexture>)target;
+            d.colorAttachments[0].loadAction = MTLLoadActionClear;
+            d.colorAttachments[0].storeAction = MTLStoreActionStore;
+            SwitchMetalCommandBuffer *b = takenCommandBuffer();
+            SwitchMetalRenderEncoder *e = [SwitchMetalRenderEncoder new];
+            SwitchMetalPass facts{};
+            ASSERT_TRUE(gm20bPassReadFast(b, d, e, facts));
+            burst.push_back(b);
         }
         for (SwitchMetalCommandBuffer *b : burst)
             gm20bRecordingDone(b);
     }
     for (int i = 0; i < kBurst; i++)
         EXPECT_EQ(gone[i], nil) << "texture " << i << " outlived its command buffer";
-}
-
-TEST_F(GM20BPassCache, ACommandBufferOnTheRawPathNeverNamesTexturesInAFoundCopy)
-{
-    SwitchMetalTexture *target = [SwitchMetalTexture new];
-    MTLRenderPassDescriptor *d = colourPass(target);
-    SwitchMetalCommandBuffer *first = takenCommandBuffer();
-    MTLRenderPassDescriptor *copy = keepPass(first, d);
-    gm20bRecordingDone(first);
-    EXPECT_EQ(copy.colorAttachments[0].texture, nil) << "the returned copy still names the texture";
-    SwitchMetalCommandBuffer *next = takenCommandBuffer();
-    const SwitchMetalPassEntry *kept = findPass(next, d);
-    ASSERT_NE(kept, nullptr);
-    EXPECT_EQ(kept->pass, copy) << "the pass was copied again";
-    EXPECT_EQ(copy.colorAttachments[0].texture, nil) << "a hit named the texture with no replay asking";
-    gm20bRecordingDone(next);
-    EXPECT_EQ(copy.colorAttachments[0].texture, nil);
-}
-
-TEST_F(GM20BPassCache, AReplayFindsTheTexturesInTheCopyUntilItsCommandBufferReturns)
-{
-    __weak SwitchMetalTexture *gone;
-    MTLRenderPassDescriptor *copy = nil;
-    @autoreleasepool {
-        SwitchMetalTexture *target = [SwitchMetalTexture new];
-        gone = target;
-        MTLRenderPassDescriptor *d = colourPass(target);
-        SwitchMetalCommandBuffer *first = takenCommandBuffer();
-        keepPass(first, d);
-        gm20bRecordingDone(first);
-        SwitchMetalCommandBuffer *next = takenCommandBuffer();
-        const SwitchMetalPassEntry *kept = findPass(next, d);
-        ASSERT_NE(kept, nullptr);
-        copy = kept->pass;
-        gm20bPassBind(next, copy);
-        EXPECT_EQ(copy.colorAttachments[0].texture, (id<MTLTexture>)target) << "the replay's copy names no texture";
-        gm20bRecordingDone(next);
-        EXPECT_EQ(copy.colorAttachments[0].texture, nil) << "the replayed copy still names the texture";
-    }
-    EXPECT_EQ(gone, nil);
-}
-
-TEST_F(GM20BPassCache, ANewTextureWhereADeadOneWasFindsNothingOfIt)
-{
-    SwitchMetalTexture *target = [SwitchMetalTexture new];
-    MTLRenderPassDescriptor *d = colourPass(target);
-    SwitchMetalCommandBuffer *first = takenCommandBuffer();
-    keepPass(first, d);
-    gm20bRecordingDone(first);
-    SwitchMetalCommandBuffer *next = takenCommandBuffer();
-    ASSERT_NE(findPass(next, d), nullptr);
-    target->_identity |= uint64_t(1) << 63;  // another texture at the same address
-    EXPECT_EQ(findPass(next, d), nullptr) << "a kept pass of the dead texture's was found by its address";
-    gm20bRecordingDone(next);
-}
-
-TEST_F(GM20BPassCache, ABatchOutAtOnceFindsItsPassesInTheNextBatch)
-{
-    constexpr int kBatch = 24;
-    MTLRenderPassDescriptor *frame = colourPass([SwitchMetalTexture new]);
-    int found = 0;
-    for (int round = 0; round < 2; round++) {
-        std::vector<SwitchMetalCommandBuffer *> batch;
-        for (int i = 0; i < kBatch; i++) {
-            batch.push_back(takenCommandBuffer());
-            if (findPass(batch.back(), frame))
-                found += round;
-            else
-                keepPass(batch.back(), frame);
-        }
-        for (SwitchMetalCommandBuffer *b : batch)
-            gm20bRecordingDone(b);
-    }
-    EXPECT_EQ(found, kBatch) << "a batch's kept passes were let go as they returned";
-}
-
-TEST_F(GM20BPassCache, ATrimLetsAReturnedRecordingsPassesGo)
-{
-    SwitchMetalCommandBuffer *b = takenCommandBuffer();
-    for (int i = 0; i < 3; i++)
-        keepPass(b, colourPass([SwitchMetalTexture new]));
-    gm20bRecordingDone(b);
-    EXPECT_GE(gm20bPassTrim().passes, 3u);
-    EXPECT_EQ(gm20bPassHeld().passes, 0u);
-}
-
-TEST_F(GM20BPassCache, CountingAndTrimmingLeaveTheNextCommandBufferWhatReturnedLast)
-{
-    SwitchMetalCommandBuffer *first = takenCommandBuffer(), *last = takenCommandBuffer();
-    first->_shadow.reserve(4096);
-    last->_shadow.reserve(first->_shadow.capacity() + 4096);
-    const void *lastBank = last->_passCache.get();
-    const size_t lastShadow = last->_shadow.capacity();
-    gm20bRecordingDone(first);
-    gm20bRecordingDone(last);
-    gm20bPassHeld();
-    gm20bPassTrim();
-    SwitchMetalCommandBuffer *next = takenCommandBuffer();
-    EXPECT_EQ(static_cast<const void *>(next->_passCache.get()), lastBank) << "the kept recordings came back reversed";
-    EXPECT_EQ(next->_shadow.capacity(), lastShadow);
-    gm20bRecordingDone(next);
-}
-
-TEST_F(GM20BPassCache, ATrimLeavesAPassItsRecordingOwnsUntilItReturns)
-{
-    __weak SwitchMetalTexture *weakTarget;
-    std::promise<void> reading, trimmed, looked;
-    std::promise<void> done;
-    std::thread encoder([&] {
-        SwitchMetalCommandBuffer *b = takenCommandBuffer();
-        MTLRenderPassDescriptor *d = nil;
-        @autoreleasepool {
-            SwitchMetalTexture *target = [SwitchMetalTexture new];
-            weakTarget = target;
-            d = colourPass(target);
-            keepPass(b, d);
-        }
-        const SwitchMetalPassEntry *kept = findPass(b, d);
-        ASSERT_NE(kept, nullptr);
-        d = nil;
-        reading.set_value();
-        trimmed.get_future().wait();
-        EXPECT_NE(kept->pass, nil) << "the copy this thread reads went under it";
-        gm20bRecordingDone(b);
-        looked.set_value();
-        done.get_future().wait();
-    });
-    reading.get_future().wait();
-    auto trim = std::async(std::launch::async, [] {
-        return gm20bPassTrim();
-    });
-    const bool returned = trim.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
-    EXPECT_TRUE(returned) << "the trim waited for the thread inside its pass";
-    EXPECT_NE(weakTarget, nil);
-    trimmed.set_value();
-    trim.wait();
-    looked.get_future().wait();
-    EXPECT_EQ(weakTarget, nil) << "the returned recording's copy still names its texture";
-    done.set_value();
-    encoder.join();
 }
 
 }  // namespace

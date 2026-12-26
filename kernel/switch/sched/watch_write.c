@@ -8,6 +8,7 @@
 
 #include <kern/misc_protos.h>
 #include <switch/sched.h>
+#include <switch/xnu.h>
 
 #include "commit.h"
 #include "watch_slot.h"
@@ -26,10 +27,7 @@ static uint32_t writer_dropped, writer_dropped_reported;
 
 static long long ms_before(uint64_t then, uint64_t now)
 {
-    uint64_t ns = 0;
-
-    absolutetime_to_nanoseconds(now > then ? now - then : 0, &ns);
-    return (long long)(ns / NSEC_PER_MSEC);
+    return (long long)switch_abs_to_ms(now > then ? now - then : 0);
 }
 
 /* The focal app's first commit since it became focal, both times as milliseconds before this line. */

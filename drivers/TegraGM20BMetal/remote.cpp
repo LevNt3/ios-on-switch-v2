@@ -142,6 +142,8 @@ Remote::~Remote()
             asyncDrained_.notify_all();
         pending.swap(pending_);
         confirmedPending_ = 0;
+        unwaitedPending_ = 0;
+        unwaitedConfirmed_ = 0;
         held.swap(held_);
         asyncDrained_.wait(l, [&] {
             return asyncInFlight_ == 0;
@@ -478,13 +480,36 @@ uint64_t Remote::registerLibrary(const void *bytes, size_t size, uint64_t source
     return id;
 }
 
+size_t Remote::nextHeldLocked() const
+{
+    size_t best = held_.size();
+    for (size_t i = 0; i < held_.size(); ++i) {
+        const Held &h = held_[i];
+        if (!h.waited && unwaitedPending_ >= kMaxUnwaitedPending)
+            continue;
+        if (best == held_.size()) {
+            best = i;
+            continue;
+        }
+        const Held &cur = held_[best];
+        if (h.waited != cur.waited) {
+            if (h.waited)
+                best = i;
+        } else if (h.waited && answerClass(h.qos) > answerClass(cur.qos)) {
+            best = i;
+        }
+    }
+    return best;
+}
+
 bool Remote::ask(std::unique_lock<gm20b::Mutex> &l, Held &&held, bool fromHeld)
 {
     if (closing_)
         return false;
     const uint64_t cookie = held.cookie ? held.cookie : nextCookie_++;
     held.cookie = cookie;
-    const uint32_t port = portAt(held.waited ? answerClass(held.qos) : QOS_CLASS_BACKGROUND);
+    // Keep unwaited reply delivery off DarwinBG so delivered() and held_ promotion never starve under load.
+    const uint32_t port = portAt(held.waited ? answerClass(held.qos) : QOS_CLASS_UTILITY);
     if (!port)
         return false;
     const TegraGM20BAbiCompile in = {uint64_t(uintptr_t(held.request.data())),
@@ -500,8 +525,30 @@ bool Remote::ask(std::unique_lock<gm20b::Mutex> &l, Held &&held, bool fromHeld)
     for (;;) {
         if (closing_)
             return false;
+        if (!held.waited && unwaitedPending_ >= kMaxUnwaitedPending) {
+            if (unwaitedConfirmed_ < kMaxUnwaitedPending && asyncInFlight_ > 0) {
+                ++asyncWaiters_;
+                asyncDrained_.wait(l, [&] {
+                    return closing_ || unwaitedPending_ < kMaxUnwaitedPending ||
+                           unwaitedConfirmed_ >= kMaxUnwaitedPending || asyncInFlight_ == 0;
+                });
+                --asyncWaiters_;
+                continue;
+            }
+            if (unwaitedConfirmed_ >= kMaxUnwaitedPending) {
+                if (fromHeld) {
+                    held_.insert(held_.begin(), std::move(held));
+                    heldChanged_.changed();
+                } else {
+                    held_.push_back(std::move(held));
+                }
+                return true;
+            }
+        }
         const uint64_t seenDeliveries = deliveredCount_;
-        pending_.emplace(cookie, Pending{held.done, false});
+        pending_.emplace(cookie, Pending{held.done, false, held.waited});
+        if (!held.waited)
+            ++unwaitedPending_;
         ++asyncInFlight_;
         l.unlock();
         const int asked = call_(TegraGM20BMethodCompile, &in, sizeof in, nullptr, 0, reference, port);
@@ -513,6 +560,8 @@ bool Remote::ask(std::unique_lock<gm20b::Mutex> &l, Held &&held, bool fromHeld)
             if (const auto it = pending_.find(cookie); it != pending_.end()) {
                 it->second.confirmed = true;
                 ++confirmedPending_;
+                if (!it->second.waited)
+                    ++unwaitedConfirmed_;
             }
             if ((closing_ && asyncInFlight_ == 0) || asyncWaiters_)
                 asyncDrained_.notify_all();
@@ -520,7 +569,13 @@ bool Remote::ask(std::unique_lock<gm20b::Mutex> &l, Held &&held, bool fromHeld)
                 heldChanged_.changed();
             return true;
         }
-        const bool stillPending = pending_.erase(cookie) > 0;
+        const auto erased = pending_.find(cookie);
+        const bool stillPending = erased != pending_.end();
+        if (stillPending) {
+            if (!erased->second.waited)
+                --unwaitedPending_;
+            pending_.erase(erased);
+        }
         if ((closing_ && asyncInFlight_ == 0) || asyncWaiters_)
             asyncDrained_.notify_all();
         if (!stillPending)
@@ -580,8 +635,13 @@ void Remote::delivered(void *refcon, int result, void **words, uint32_t count)
         if (found == remote->pending_.end())
             return;
         done = std::move(found->second.done);
-        if (found->second.confirmed)
+        if (found->second.confirmed) {
             --remote->confirmedPending_;
+            if (!found->second.waited)
+                --remote->unwaitedConfirmed_;
+        }
+        if (!found->second.waited)
+            --remote->unwaitedPending_;
         remote->pending_.erase(found);
         ++remote->deliveredCount_;
         if (remote->asyncWaiters_)
@@ -591,19 +651,22 @@ void Remote::delivered(void *refcon, int result, void **words, uint32_t count)
         if (!remote->closing_) {
             if (remote->promoting_) {
                 remote->promoteAgain_ = true;
-            } else if (!remote->held_.empty()) {
+            } else if (remote->nextHeldLocked() < remote->held_.size()) {
                 remote->promoting_ = true;
                 do {
                     remote->promoteAgain_ = false;
-                    while (!remote->held_.empty() && !remote->closing_) {
-                        Held next = std::move(remote->held_.front());
-                        remote->held_.erase(remote->held_.begin());
+                    while (!remote->closing_) {
+                        const size_t idx = remote->nextHeldLocked();
+                        if (idx >= remote->held_.size())
+                            break;
+                        Held next = std::move(remote->held_[idx]);
+                        remote->held_.erase(remote->held_.begin() + ptrdiff_t(idx));
                         Done nextDone = next.done;
                         if (remote->ask(l, std::move(next), true))
                             break;
                         refused.push_back(std::move(nextDone));
                     }
-                } while (remote->promoteAgain_ && !remote->held_.empty() && !remote->closing_);
+                } while (remote->promoteAgain_ && !remote->closing_);
                 remote->promoting_ = false;
             }
             if (needRecheck && !remote->closing_) {

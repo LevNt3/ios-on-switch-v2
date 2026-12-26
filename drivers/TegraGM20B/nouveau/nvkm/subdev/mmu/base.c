@@ -39,6 +39,9 @@ struct nvkm_mmu_ptp {
 };
 
 static void
+nvkm_mmu_ptc_put_immediate(struct nvkm_mmu *mmu, bool force, struct nvkm_mmu_pt *pt);
+
+static void
 nvkm_mmu_ptp_put(struct nvkm_mmu *mmu, bool force, struct nvkm_mmu_pt *pt)
 {
 	const int slot = pt->base >> pt->ptp->shift;
@@ -53,7 +56,7 @@ nvkm_mmu_ptp_put(struct nvkm_mmu *mmu, bool force, struct nvkm_mmu_pt *pt)
 
 	/* If there's no more sub-allocations, destroy PTP. */
 	if (ptp->free == ptp->mask) {
-		nvkm_mmu_ptc_put(mmu, force, &ptp->pt);
+		nvkm_mmu_ptc_put_immediate(mmu, force, ptp->pt);
 		list_del(&ptp->head);
 		kfree(ptp);
 	}
@@ -137,29 +140,117 @@ nvkm_mmu_ptc_find(struct nvkm_mmu *mmu, u32 size)
 	return ptc;
 }
 
+static void
+nvkm_mmu_ptc_put_immediate(struct nvkm_mmu *mmu, bool force, struct nvkm_mmu_pt *pt)
+{
+	if (!pt)
+		return;
+
+	/* Handle sub-allocated page tables. */
+	if (pt->sub) {
+		mutex_lock(&mmu->ptp.mutex);
+		nvkm_mmu_ptp_put(mmu, force, pt);
+		mutex_unlock(&mmu->ptp.mutex);
+		return;
+	}
+
+	/* Either cache or free the object. */
+	mutex_lock(&mmu->ptc.mutex);
+	if (pt->ptc->refs < 8 /* Heuristic. */ && !force) {
+		list_add_tail(&pt->head, &pt->ptc->item);
+		pt->ptc->refs++;
+	} else {
+		nvkm_memory_unref(&pt->memory);
+		kfree(pt);
+	}
+	mutex_unlock(&mmu->ptc.mutex);
+}
+
+static void
+nvkm_mmu_pt_quarantine_done(void *arg, int status)
+{
+	struct nvkm_mmu *mmu = arg;
+	LIST_HEAD(done);
+	struct nvkm_mmu_pt *pt, *tmp;
+	bool more;
+
+	if (status < 0)
+		nvxnu_mmu_invalidate_all();
+
+	mutex_lock(&mmu->quarantine.mutex);
+	list_splice_tail_init(&mmu->quarantine.inflight, &done);
+	mmu->quarantine.flushing = false;
+	more = !list_empty(&mmu->quarantine.pending);
+	mutex_unlock(&mmu->quarantine.mutex);
+
+	list_for_each_entry_safe(pt, tmp, &done, head) {
+		list_del_init(&pt->head);
+		nvkm_mmu_ptc_put_immediate(mmu, false, pt);
+	}
+
+	if (more && mmu->quarantine.work)
+		nvxnu_work_schedule(mmu->quarantine.work);
+}
+
+static void
+nvkm_mmu_pt_quarantine_work(void *arg)
+{
+	struct nvkm_mmu *mmu = arg;
+	int ret;
+
+	mutex_lock(&mmu->quarantine.mutex);
+	if (mmu->quarantine.flushing || list_empty(&mmu->quarantine.pending)) {
+		mutex_unlock(&mmu->quarantine.mutex);
+		return;
+	}
+	list_splice_tail_init(&mmu->quarantine.pending, &mmu->quarantine.inflight);
+	mmu->quarantine.flushing = true;
+	mutex_unlock(&mmu->quarantine.mutex);
+
+	ret = nvxnu_pt_quarantine_flush(nvkm_mmu_pt_quarantine_done, mmu);
+	if (ret)
+		nvkm_mmu_pt_quarantine_done(mmu, ret);
+}
+
+void
+nvkm_mmu_pt_quarantine_drain_pending(struct nvkm_mmu *mmu)
+{
+	LIST_HEAD(done);
+	struct nvkm_mmu_pt *pt, *tmp;
+
+	if (!mmu)
+		return;
+	mutex_lock(&mmu->quarantine.mutex);
+	list_splice_tail_init(&mmu->quarantine.pending, &done);
+	mutex_unlock(&mmu->quarantine.mutex);
+
+	list_for_each_entry_safe(pt, tmp, &done, head) {
+		list_del_init(&pt->head);
+		nvkm_mmu_ptc_put_immediate(mmu, false, pt);
+	}
+}
+
 void
 nvkm_mmu_ptc_put(struct nvkm_mmu *mmu, bool force, struct nvkm_mmu_pt **ppt)
 {
 	struct nvkm_mmu_pt *pt = *ppt;
 	if (pt) {
-		/* Handle sub-allocated page tables. */
-		if (pt->sub) {
-			mutex_lock(&mmu->ptp.mutex);
-			nvkm_mmu_ptp_put(mmu, force, pt);
-			mutex_unlock(&mmu->ptp.mutex);
-			return;
-		}
+		if (!force && nvxnu_gpu_ordered()) {
+			if (nvxnu_pt_quarantine_ready() && mmu->quarantine.work) {
+				bool kick;
 
-		/* Either cache or free the object. */
-		mutex_lock(&mmu->ptc.mutex);
-		if (pt->ptc->refs < 8 /* Heuristic. */ && !force) {
-			list_add_tail(&pt->head, &pt->ptc->item);
-			pt->ptc->refs++;
-		} else {
-			nvkm_memory_unref(&pt->memory);
-			kfree(pt);
+				mutex_lock(&mmu->quarantine.mutex);
+				list_add_tail(&pt->head, &mmu->quarantine.pending);
+				kick = !mmu->quarantine.flushing;
+				mutex_unlock(&mmu->quarantine.mutex);
+				if (kick)
+					nvxnu_work_schedule(mmu->quarantine.work);
+				*ppt = NULL;
+				return;
+			}
+			nvxnu_mmu_invalidate_all_locked();
 		}
-		mutex_unlock(&mmu->ptc.mutex);
+		nvkm_mmu_ptc_put_immediate(mmu, force, pt);
 	}
 }
 
@@ -402,6 +493,11 @@ nvkm_mmu_dtor(struct nvkm_subdev *subdev)
 
 	nvkm_vmm_unref(&mmu->vmm);
 
+	if (mmu->quarantine.work)
+		nvxnu_work_cancel_wait(mmu->quarantine.work);
+	nvkm_mmu_pt_quarantine_drain_pending(mmu);
+	mutex_destroy(&mmu->quarantine.mutex);
+
 	nvkm_mmu_ptc_fini(mmu);
 	mutex_destroy(&mmu->mutex);
 
@@ -426,6 +522,11 @@ nvkm_mmu_ctor(const struct nvkm_mmu_func *func, struct nvkm_device *device,
 	mmu->func = func;
 	mmu->dma_bits = func->dma_bits;
 	nvkm_mmu_ptc_init(mmu);
+	mutex_init(&mmu->quarantine.mutex);
+	INIT_LIST_HEAD(&mmu->quarantine.pending);
+	INIT_LIST_HEAD(&mmu->quarantine.inflight);
+	mmu->quarantine.work = nvxnu_work_alloc_low(nvkm_mmu_pt_quarantine_work, mmu);
+	mmu->quarantine.flushing = false;
 	mutex_init(&mmu->mutex);
 	mmu->user.ctor = nvkm_ummu_new;
 	mmu->user.base = func->mmu.user;

@@ -109,9 +109,37 @@
 
 #include <vm/vm_map.h>
 #include <vm/vm_map_internal.h>
+#include <vm/vm_page.h>
+#include <vm/cpm.h>
 #include <vm/vm_shared_region.h>
 
 #include <vm/vm_protos.h>
+#include <pexpert/pexpert.h>
+#include <switch/pmap_hint.h>
+#include <switch/pmap_l2_block.h>
+
+static void
+switch_sr_mark_contig_object(vm_object_t obj, uint64_t va, uint64_t obj_offset, bool force_phase)
+{
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+	if (PAGE_SHIFT != 14 || obj == VM_OBJECT_NULL) {
+		return;
+	}
+	const uint8_t phase = switch_vm_contig_phase(va, obj_offset, PAGE_SHIFT);
+	vm_object_lock(obj);
+	obj->object_is_shared_cache = true;
+	if (!obj->vo_contig_eligible || force_phase) {
+		obj->vo_contig_phase = phase;
+		obj->vo_contig_eligible = 1;
+	}
+	vm_object_unlock(obj);
+#else
+	(void)obj;
+	(void)va;
+	(void)obj_offset;
+	(void)force_phase;
+#endif
+}
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT && CONFIG_CODE_DECRYPTION
 /* bsd/vm/vm_unix.c (bsd headers are not visible here) */
 struct vnode;
@@ -1871,6 +1899,14 @@ vm_shared_region_map_file_setup(
 					mappings[i].sms_init_prot & VM_PROT_ALL,
 					mappings[i].sms_max_prot & VM_PROT_ALL,
 					VM_INHERIT_DEFAULT);
+				if (kr == KERN_SUCCESS &&
+				    !(mappings[i].sms_init_prot & VM_PROT_WRITE) &&
+				    !(mappings[i].sms_max_prot & VM_PROT_WRITE) &&
+				    !(mappings[i].sms_max_prot & VM_PROT_SLIDE)) {
+					switch_sr_mark_contig_object(file_object, mappings[i].sms_address,
+					    mappings[i].sms_file_offset,
+					    (mappings[i].sms_init_prot & VM_PROT_EXECUTE) != 0);
+				}
 #if defined(XNU_SWITCH_VERIFIED_ROOT) && XNU_SWITCH_VERIFIED_ROOT && CONFIG_CODE_DECRYPTION
 				/* a few known constants in the cache text: see switch_shared_cache_text_pager() */
 				if (kr == KERN_SUCCESS && (mappings[i].sms_init_prot & VM_PROT_EXECUTE)) {
@@ -1998,6 +2034,331 @@ vm_shared_region_map_file_final(
 	mach_vm_offset_t   sfm_min_address,
 	mach_vm_offset_t   sfm_max_address);
 
+#if !__ARM_16K_PG__
+struct switch_dsc_l2_chunk {
+	vm_map_offset_t slid_va;
+	vm_size_t       size;
+	pmap_paddr_t    base_pa;
+	vm_prot_t       prot;
+};
+
+struct switch_dsc_l2_plan {
+	struct switch_dsc_l2_chunk chunks[SWITCH_PMAP_L2_DSC_MAX_CHUNKS];
+	switch_pmap_l2_budget_t    budget;
+};
+
+static vm_prot_t
+switch_dsc_mapping_l2_prot(
+	vm_shared_region_t                        shared_region,
+	const struct shared_file_mapping_slide_np *m)
+{
+	if ((m->sms_init_prot & (VM_PROT_WRITE | VM_PROT_ZF)) != 0 ||
+	    (m->sms_max_prot & VM_PROT_WRITE) != 0 ||
+	    shared_region_tpro_protect(shared_region, m->sms_max_prot) ||
+	    (m->sms_init_prot & VM_PROT_READ) == 0) {
+		return VM_PROT_NONE;
+	}
+	if ((m->sms_init_prot & VM_PROT_EXECUTE) != 0) {
+		if ((m->sms_max_prot & VM_PROT_SLIDE) != 0) {
+			return VM_PROT_NONE;
+		}
+		return VM_PROT_READ | VM_PROT_EXECUTE;
+	}
+	if ((m->sms_max_prot & VM_PROT_SLIDE) == 0) {
+		return VM_PROT_NONE;
+	}
+#if __has_feature(ptrauth_calls)
+	if (shared_region->sr_cpu_type == CPU_TYPE_ARM64 &&
+	    shared_region->sr_cpu_subtype == CPU_SUBTYPE_ARM64E &&
+	    (m->sms_max_prot & VM_PROT_NOAUTH) == 0) {
+		return VM_PROT_NONE;
+	}
+#else
+	(void)shared_region;
+#endif
+	return VM_PROT_READ;
+}
+
+static bool
+switch_dsc_plan_contains(const struct switch_dsc_l2_plan *plan, uint64_t slid_va)
+{
+	for (uint32_t i = 0; i < plan->budget.chunk_count; ++i) {
+		if (plan->chunks[i].slid_va == slid_va) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+switch_shared_region_populate_wired_object(
+	vm_object_t obj,
+	vm_page_t   pages,
+	ppnum_t     base_ppn,
+	vm_size_t   expected_size,
+	bool        is_exec)
+{
+	bool contig_ok = true;
+	vm_object_lock(obj);
+	obj->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+	obj->object_is_shared_cache = true;
+	vm_object_offset_t off = 0;
+	while (pages != VM_PAGE_NULL) {
+		vm_page_t m = pages;
+		pages = NEXT_PAGE(m);
+		*(NEXT_PAGE_PTR(m)) = VM_PAGE_NULL;
+		if (VM_PAGE_GET_PHYS_PAGE(m) != base_ppn + (ppnum_t)atop(off)) {
+			contig_ok = false;
+		}
+		if (is_exec) {
+			/* Source bytes come from the code-signed DSC through copyin() below. */
+			m->vmp_cs_validated = VMP_CS_ALL_TRUE;
+		}
+		vm_page_insert_wired(m, obj, off, VM_KERN_MEMORY_OSFMK);
+		/* cpm_allocate() returns pages with vmp_busy set; clear it before publishing obj. */
+		assert(!m->vmp_wanted);
+		m->vmp_busy = FALSE;
+		off += PAGE_SIZE;
+	}
+	vm_object_unlock(obj);
+	return contig_ok && off == expected_size;
+}
+
+static bool
+switch_dsc_wire_l2_chunk(
+	vm_map_t                   sr_map,
+	mach_vm_offset_t           sr_base_address,
+	uint64_t                   slid_va,
+	vm_prot_t                  prot,
+	bool                       allow_spillover,
+	struct switch_dsc_l2_plan *plan,
+	bool                      *alloc_failed_out)
+{
+	const bool is_exec = (prot & VM_PROT_EXECUTE) != 0;
+	const uint64_t avail_free = (uint64_t)vm_page_free_count * (uint64_t)PAGE_SIZE;
+	if (!switch_pmap_l2_budget_can_wire(&plan->budget, SWITCH_PMAP_L2_BLOCK_SIZE,
+	    is_exec, allow_spillover, avail_free)) {
+		return false;
+	}
+	if (slid_va < sr_base_address ||
+	    (slid_va & SWITCH_PMAP_L2_BLOCK_MASK) != 0ULL ||
+	    (SWITCH_PMAP_L2_BLOCK_SIZE & PAGE_MASK) != 0ULL) {
+		return false;
+	}
+
+	vm_object_t obj = vm_object_allocate(SWITCH_PMAP_L2_BLOCK_SIZE);
+	if (obj == VM_OBJECT_NULL) {
+		*alloc_failed_out = true;
+		return false;
+	}
+
+	const ppnum_t align_mask = (ppnum_t)(atop(SWITCH_PMAP_L2_BLOCK_SIZE) - 1u);
+	vm_page_t pages = VM_PAGE_NULL;
+	kern_return_t kr = cpm_allocate(SWITCH_PMAP_L2_BLOCK_SIZE, &pages, 0, align_mask, TRUE, 0);
+	if (kr != KERN_SUCCESS || pages == VM_PAGE_NULL) {
+		vm_object_deallocate(obj);
+		*alloc_failed_out = true;
+		return false;
+	}
+
+	const ppnum_t base_ppn = VM_PAGE_GET_PHYS_PAGE(pages);
+	const pmap_paddr_t base_pa = ptoa(base_ppn);
+	const bool aligned_ok = ((base_pa & SWITCH_PMAP_L2_BLOCK_MASK) == 0ULL);
+
+	if (!switch_shared_region_populate_wired_object(obj, pages, base_ppn, SWITCH_PMAP_L2_BLOCK_SIZE, is_exec) ||
+	    !aligned_ok) {
+		vm_object_deallocate(obj);
+		return false;
+	}
+
+	vm_map_offset_t target_address = (vm_map_offset_t)(slid_va - sr_base_address);
+	(void)vm_map_behavior_set(sr_map, target_address, target_address + SWITCH_PMAP_L2_BLOCK_SIZE,
+	    VM_BEHAVIOR_SEQUENTIAL);
+
+	for (vm_size_t copy_off = 0; copy_off < SWITCH_PMAP_L2_BLOCK_SIZE; copy_off += PAGE_SIZE) {
+		const pmap_paddr_t pa = base_pa + copy_off;
+		if (copyin((user_addr_t)(slid_va + copy_off), (void *)phystokv(pa), PAGE_SIZE) != 0) {
+			vm_object_deallocate(obj);
+			return false;
+		}
+		if (is_exec) {
+			pmap_sync_page_data_phys((ppnum_t)atop(pa));
+		}
+	}
+
+	(void)vm_map_msync(sr_map, target_address, SWITCH_PMAP_L2_BLOCK_SIZE,
+	    VM_SYNC_INVALIDATE | VM_SYNC_CONTIGUOUS);
+
+	vm_map_kernel_flags_t vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
+	vmk_flags.vmkf_overwrite_immutable = true;
+	vmk_flags.vmkf_no_copy_on_read = 1;
+	vmk_flags.vmf_permanent = true;
+
+	kr = vm_map_enter(sr_map, &target_address, SWITCH_PMAP_L2_BLOCK_SIZE, 0, vmk_flags,
+	    obj, 0, FALSE, prot, prot, VM_INHERIT_SHARE);
+	if (kr != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		return false;
+	}
+
+	struct switch_dsc_l2_chunk *c = &plan->chunks[plan->budget.chunk_count];
+	c->slid_va = slid_va;
+	c->size = SWITCH_PMAP_L2_BLOCK_SIZE;
+	c->base_pa = base_pa;
+	c->prot = prot;
+	switch_pmap_l2_budget_commit(&plan->budget, SWITCH_PMAP_L2_BLOCK_SIZE, is_exec);
+	return true;
+}
+
+__attribute__((noinline))
+static struct switch_dsc_l2_plan *
+switch_shared_region_wire_dsc_l2_blocks(
+	vm_shared_region_t        shared_region,
+	vm_map_t                  sr_map,
+	int                       sr_file_mappings_count,
+	struct _sr_file_mappings *sr_file_mappings,
+	mach_vm_offset_t          sfm_min_address,
+	mach_vm_offset_t          sfm_max_address)
+{
+	if (!switch_pmap_l2_dsc_is_enabled() || sr_map == NULL ||
+	    shared_region->sr_driverkit || primary_system_shared_region != NULL ||
+	    PAGE_SIZE > SWITCH_PMAP_L2_BLOCK_SIZE || (SWITCH_PMAP_L2_BLOCK_SIZE % PAGE_SIZE) != 0) {
+		return NULL;
+	}
+
+	uint64_t cap_bytes = SWITCH_PMAP_L2_DSC_DEFAULT_CAP_BYTES;
+	uint32_t cap_mb = 0;
+	if (PE_parse_boot_argn("switch-dsc-l2block-cap-mb", &cap_mb, sizeof(cap_mb))) {
+		cap_bytes = (uint64_t)cap_mb << 20;
+	}
+	if (cap_bytes < SWITCH_PMAP_L2_BLOCK_SIZE) {
+		return NULL;
+	}
+
+	extern unsigned int vm_pages_count;
+	const uint64_t total_ram = (uint64_t)vm_pages_count * (uint64_t)PAGE_SIZE;
+	uint64_t min_free = total_ram / 4ULL;
+	if (min_free > (512ULL << 20)) {
+		min_free = 512ULL << 20;
+	}
+	const uint64_t target_floor = (uint64_t)vm_page_free_target * (uint64_t)PAGE_SIZE * 2ULL;
+	if (min_free < target_floor) {
+		min_free = target_floor;
+	}
+
+	struct switch_dsc_l2_plan *plan = kalloc_data(sizeof(*plan), Z_WAITOK | Z_ZERO);
+	if (plan == NULL) {
+		return NULL;
+	}
+	switch_pmap_l2_budget_init(&plan->budget, cap_bytes, min_free, SWITCH_PMAP_L2_DSC_MAX_CHUNKS);
+
+	const uint64_t sr_end = shared_region->sr_base_address + shared_region->sr_size;
+	const vm_prot_t pass_prot[3] = {
+		VM_PROT_READ | VM_PROT_EXECUTE,
+		VM_PROT_READ,
+		VM_PROT_READ | VM_PROT_EXECUTE,
+	};
+	const bool pass_spillover[3] = { false, true, true };
+	bool alloc_failed = false;
+
+	for (unsigned int pass = 0; pass < 3u && !alloc_failed; ++pass) {
+		const bool want_exec = (pass_prot[pass] & VM_PROT_EXECUTE) != 0;
+		for (int f = 0; f < sr_file_mappings_count && !alloc_failed; ++f) {
+			const struct _sr_file_mappings *sf = &sr_file_mappings[f];
+			for (unsigned int j = 0; j < sf->mappings_count && !alloc_failed; ++j) {
+				const struct shared_file_mapping_slide_np *m = &sf->mappings[j];
+				const vm_prot_t prot = switch_dsc_mapping_l2_prot(shared_region, m);
+				if (prot != pass_prot[pass]) {
+					continue;
+				}
+				uint64_t m_end = 0;
+				if (os_add_overflow(m->sms_address, m->sms_size, &m_end)) {
+					continue;
+				}
+				uint64_t start = m->sms_address;
+				uint64_t end = m_end;
+				if (start < shared_region->sr_base_address) {
+					start = shared_region->sr_base_address;
+				}
+				if (start < sfm_min_address) {
+					start = sfm_min_address;
+				}
+				if (end > sr_end) {
+					end = sr_end;
+				}
+				if (end > sfm_max_address) {
+					end = sfm_max_address;
+				}
+				const uint64_t align_start = (start + SWITCH_PMAP_L2_BLOCK_MASK) & ~SWITCH_PMAP_L2_BLOCK_MASK;
+				const uint64_t align_end = end & ~SWITCH_PMAP_L2_BLOCK_MASK;
+				for (uint64_t cur = align_start; cur < align_end; cur += SWITCH_PMAP_L2_BLOCK_SIZE) {
+					const uint64_t avail_free = (uint64_t)vm_page_free_count * (uint64_t)PAGE_SIZE;
+					if (!switch_pmap_l2_budget_can_wire(&plan->budget, SWITCH_PMAP_L2_BLOCK_SIZE,
+					    want_exec, pass_spillover[pass], avail_free)) {
+						goto next_pass;
+					}
+					if (pass == 2u && switch_dsc_plan_contains(plan, cur)) {
+						continue;
+					}
+					(void)switch_dsc_wire_l2_chunk(sr_map, shared_region->sr_base_address,
+					    cur, prot, pass_spillover[pass], plan, &alloc_failed);
+					if (alloc_failed) {
+						break;
+					}
+				}
+			}
+		}
+next_pass:
+		;
+	}
+
+	if (plan->budget.chunk_count == 0u) {
+		kfree_data(plan, sizeof(*plan));
+		return NULL;
+	}
+	return plan;
+}
+
+__attribute__((noinline))
+static void
+switch_shared_region_map_dsc_l2_blocks(
+	pmap_t                           sr_pmap,
+	const struct switch_dsc_l2_plan *plan)
+{
+#if DEVELOPMENT || DEBUG
+	uint32_t mapped_rx = 0u;
+	uint32_t mapped_ro = 0u;
+	uint32_t fallback = 0u;
+#endif
+	for (uint32_t i = 0; i < plan->budget.chunk_count; ++i) {
+		const struct switch_dsc_l2_chunk *c = &plan->chunks[i];
+		pmap_remove(sr_pmap, c->slid_va, c->slid_va + c->size);
+		if (switch_pmap_enter_l2_block_nested(sr_pmap, c->slid_va, c->base_pa, c->prot) == KERN_SUCCESS) {
+#if DEVELOPMENT || DEBUG
+			if (c->prot & VM_PROT_EXECUTE) {
+				++mapped_rx;
+			} else {
+				++mapped_ro;
+			}
+#endif
+			continue;
+		}
+		for (vm_size_t off = 0; off < c->size; off += PAGE_SIZE) {
+			(void)pmap_enter_options_addr(sr_pmap, c->slid_va + off, c->base_pa + off,
+			    c->prot, c->prot, VM_WIMG_USE_DEFAULT, FALSE, PMAP_OPTIONS_INTERNAL,
+			    NULL, PMAP_MAPPING_TYPE_INFER);
+		}
+#if DEVELOPMENT || DEBUG
+		++fallback;
+#endif
+	}
+#if DEVELOPMENT || DEBUG
+	printf("SwitchDSC: L2-2M wired %llu MiB (%u RX, %u RO, %u fallback)\n",
+	    (unsigned long long)(plan->budget.wired_bytes >> 20), mapped_rx, mapped_ro, fallback);
+#endif
+}
+#endif /* !__ARM_16K_PG__ */
+
 /*
  * Establish some mappings of a file in the shared region.
  * This is used by "dyld" via the shared_region_map_np() system call
@@ -2028,6 +2389,9 @@ vm_shared_region_map_file(
 	memory_object_control_t *slid_file_controls = NULL;             /* [0..vmsr_num_slides] */
 	struct shared_file_mapping_slide_np **mappings_to_slide = NULL; /* [0..vmsr_num_slides] */
 	struct _sr_file_mappings *srfmp;
+#if !__ARM_16K_PG__
+	struct switch_dsc_l2_plan *dsc_l2_plan = NULL;
+#endif
 
 	/*
 	 * Figure out how many of the mappings have slides.
@@ -2116,6 +2480,11 @@ vm_shared_region_map_file(
 
 	assert(kr == KERN_SUCCESS);
 
+#if !__ARM_16K_PG__
+	dsc_l2_plan = switch_shared_region_wire_dsc_l2_blocks(shared_region, sr_map,
+	    sr_file_mappings_count, sr_file_mappings, sfm_min_address, sfm_max_address);
+#endif
+
 	/* adjust the map's "lowest_unnestable_start" */
 	lowest_unnestable_addr &= ~(pmap_shared_region_size_min(sr_map->pmap) - 1);
 	if (lowest_unnestable_addr != sr_map->lowest_unnestable_start) {
@@ -2123,6 +2492,16 @@ vm_shared_region_map_file(
 		sr_map->lowest_unnestable_start = lowest_unnestable_addr;
 		vm_map_unlock(sr_map);
 	}
+
+#if !__ARM_16K_PG__
+	if (dsc_l2_plan != NULL) {
+		if (sr_map != NULL && sr_map->pmap != PMAP_NULL) {
+			switch_shared_region_map_dsc_l2_blocks(sr_map->pmap, dsc_l2_plan);
+		}
+		kfree_data(dsc_l2_plan, sizeof(*dsc_l2_plan));
+		dsc_l2_plan = NULL;
+	}
+#endif
 
 	vm_shared_region_lock();
 	assert(shared_region->sr_ref_count > 0);
@@ -2777,6 +3156,11 @@ vm_shared_region_slide_mapping(
 
 	/* map that pager over the portion of the mapping that needs sliding */
 	map_addr = tmp_entry->vme_start;
+	if (sr_pager->mo_control != MEMORY_OBJECT_CONTROL_NULL &&
+	    !(tmp_entry->protection & VM_PROT_WRITE)) {
+		switch_sr_mark_contig_object(memory_object_control_to_vm_object(sr_pager->mo_control),
+		    map_addr + sr->sr_base_address, 0, true);
+	}
 	vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
 	vmk_flags.vmkf_overwrite_immutable = true;
 	vmk_flags.vmf_permanent = shared_region_make_permanent(sr,

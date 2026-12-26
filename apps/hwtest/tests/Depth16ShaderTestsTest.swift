@@ -33,29 +33,22 @@ struct Depth16ShaderTestsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            let result = try await Self.drawn(gpu)
-            let depth = YcbcrLoadTest.hash([result.depth]), colour = YcbcrLoadTest.hash([result.colour])
-            metrics.merge(Self.fields(result))
-            metrics.set("depth_hash", String(depth, radix: 16))
-            metrics.set("colour_hash", String(colour, radix: 16))
-            checks.append(("the stored depth codes Metal's", depth == Self.metalDepth))
-            checks.append(("the stored colour Metal's (both tests pass where Metal's do)", colour == Self.metalColour))
-        } catch {
-            checks.append(("the pass: \(error)", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            do {
+                let result = try await Self.drawn(gpu)
+                let depth = YcbcrLoadTest.hash([result.depth]), colour = YcbcrLoadTest.hash([result.colour])
+                metrics.merge(Self.fields(result))
+                metrics.set("depth_hash", String(depth, radix: 16))
+                metrics.set("colour_hash", String(colour, radix: 16))
+                checks.append(("the stored depth codes Metal's", depth == Self.metalDepth))
+                checks.append((
+                    "the stored colour Metal's (both tests pass where Metal's do)",
+                    colour == Self.metalColour
+                ))
+            } catch {
+                checks.append(("the pass: \(error)", false))
+            }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func ramp() -> [UInt16] {
@@ -92,27 +85,15 @@ struct Depth16ShaderTestsTest: HWTest {
         let state = try gpu.render(
             vertex: "fetch_depth_vertex", fragment: "fetch_add_fragment", format: .rgba8Unorm, depth: .depth16Unorm
         )
-        let tested = MTLDepthStencilDescriptor()
-        tested.depthCompareFunction = .lessEqual
-        tested.isDepthWriteEnabled = true
-        let stencil = MTLDepthStencilDescriptor()
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = .equal
-        stencil.frontFaceStencil = face
-        stencil.backFaceStencil = face
-        guard let depthTest = gpu.device.makeDepthStencilState(descriptor: tested),
-              let stencilTest = gpu.device.makeDepthStencilState(descriptor: stencil)
-        else { throw TestFailure("no depth/stencil state") }
+        let depthTest = try gpu.depthStencil(.lessEqual, write: true)
+        let stencilTest = try gpu.stencilState(compare: .equal)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .load
-            pass.depthAttachment.storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                clear: GPU.black,
+                depth: depth,
+                depthLoad: .load
+            ))!
             encoder.setRenderPipelineState(state)
             func draw(_ tests: MTLDepthStencilState, z: Float, add: SIMD4<Float>, rows: Range<Int>) {
                 var z = z

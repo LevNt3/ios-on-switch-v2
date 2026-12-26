@@ -98,13 +98,15 @@ static inline const char *tegra_nvenc_check(const TegraNVENCSubmit *s, const uin
         return "magic";  // nvenc_drv.h NV_NVENC_5_0
     if (!p->gpTimer_timeout_val || p->gpTimer_timeout_val > TEGRA_NVENC_GPTIMER_MAX)
         return "GP timer limit";
-    const uint32_t width = p->input_cfg.frame_width_minus1 + 1u;
-    const uint32_t height = p->input_cfg.frame_height_minus1 + 1u;
+    const uint64_t width64 = (uint64_t)p->input_cfg.frame_width_minus1 + 1u;
+    const uint64_t height64 = (uint64_t)p->input_cfg.frame_height_minus1 + 1u;
     // Whole macroblocks: the app fetches input_cfg's size rounded down and encodes outputpic_cfg's rounded up, so any
     // other height leaves the engine waiting for a macroblock row it never fetches (nvidia/SOURCE).
-    if (width < TEGRA_NVENC_MIN_DIMENSION || width > TEGRA_NVENC_MAX_DIMENSION || height < TEGRA_NVENC_MIN_DIMENSION ||
-        height > TEGRA_NVENC_MAX_DIMENSION || width % 16 || height % 16)
+    if (width64 < TEGRA_NVENC_MIN_DIMENSION || width64 > TEGRA_NVENC_MAX_DIMENSION ||
+        height64 < TEGRA_NVENC_MIN_DIMENSION || height64 > TEGRA_NVENC_MAX_DIMENSION || width64 % 16 || height64 % 16)
         return "dimensions";
+    const uint32_t width = (uint32_t)width64;
+    const uint32_t height = (uint32_t)height64;
     const uint32_t mbs = (width / 16) * (height / 16);
     if (mbs > TEGRA_NVENC_MAX_MBS)
         return "too many macroblocks";
@@ -179,7 +181,7 @@ static inline const char *tegra_nvenc_check(const TegraNVENCSubmit *s, const uin
         if (i == 4 && !controls[i].offset)
             continue;  // no weighted prediction table
         if (controls[i].offset < TEGRA_NVENC_SETUP_HEADER || (controls[i].offset & 3) ||
-            controls[i].offset + controls[i].size > s->setup_bytes)
+            (uint64_t)controls[i].offset + controls[i].size > s->setup_bytes)
             return "control offset";
     }
     const nvenc_h264_slice_control_s *slice = (const nvenc_h264_slice_control_s *)(s->setup + pc->slice_control_offset);
@@ -251,7 +253,8 @@ static inline const char *tegra_nvenc_check(const TegraNVENCSubmit *s, const uin
         return "ME predictor buffers";
     if (r.status < TEGRA_NVENC_STATUS_BYTES)
         return "status";
-    if ((r.control & (1u << 11)) && (pc->slice_stat_offset < 128 || pc->slice_stat_offset + 16 * 4 > r.status))
+    if ((r.control & (1u << 11)) &&
+        (pc->slice_stat_offset < 128 || (uint64_t)pc->slice_stat_offset + 16u * 4u > r.status))
         return "slice statistics";
     return NULL;  // NOLINT(modernize-use-nullptr): C too (ave_host.c)
 }

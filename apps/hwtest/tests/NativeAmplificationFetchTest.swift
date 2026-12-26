@@ -127,21 +127,15 @@ struct NativeAmplificationFetchTest: NativeObjectTest {
             let target = try gpu.texture(t.format, NativeAmplificationFetchTest.size, NativeAmplificationFetchTest.size)
             let clear = NativeAmplificationFetchTest.clear
             let render = { try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(
-                    red: clear[0], green: clear[1], blue: clear[2], alpha: clear[3]
-                )
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = 1
-                pass.depthAttachment.storeAction = .dontCare
-                pass.stencilAttachment.texture = depth
-                pass.stencilAttachment.loadAction = .clear
-                pass.stencilAttachment.storeAction = .dontCare
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target,
+                    clear: MTLClearColor(red: clear[0], green: clear[1], blue: clear[2], alpha: clear[3]),
+                    depth: depth,
+                    depthStore: .dontCare,
+                    clearDepth: 1,
+                    stencil: depth,
+                    stencilStore: .dontCare
+                ))!
                 e.setRenderPipelineState(pipeline)
                 e.setDepthStencilState(tests)
                 e.setVertexAmplificationCount(count, viewMappings: nil)

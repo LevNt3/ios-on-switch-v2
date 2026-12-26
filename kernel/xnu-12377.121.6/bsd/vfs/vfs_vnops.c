@@ -108,6 +108,7 @@
 #include <security/mac_framework.h>
 #endif
 #include <switch/pretranslated.h>
+#include <switch/protection.h>
 
 #include <IOKit/IOBSD.h>
 #include <libkern/section_keywords.h>
@@ -501,7 +502,8 @@ continue_create_lookup:
 			 * find an existing file or create one; in either case, we will already
 			 * have the file open and no VNOP_OPEN() will be needed.
 			 */
-			error = vn_open_auth_do_create(ndp, vap, fmode, &did_create, &did_open, ctx);
+			int open_fmode = switch_protection_open_mode(dvp, fmode);
+			error = vn_open_auth_do_create(ndp, vap, open_fmode, &did_create, &did_open, ctx);
 
 			dvp = ndp->ni_dvp;
 			vp = ndp->ni_vp;
@@ -532,6 +534,7 @@ continue_create_lookup:
 				goto bad;
 			}
 
+			fmode = open_fmode;
 			need_vnop_open = !did_open;
 		} else {
 			if (fmode & O_EXCL) {
@@ -545,9 +548,11 @@ continue_create_lookup:
 			 * to a different FS.
 			 */
 			if (error == 0 && batched && (vnode_mount(dvp) == vnode_mount(vp))) {
-				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, fmode, NULL, NULL, ctx);
+				int open_fmode = switch_protection_open_mode(dvp, fmode);
+				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, open_fmode, NULL, NULL, ctx);
 
 				if (error == 0) {
+					fmode = open_fmode;
 					vp = ndp->ni_vp;
 					need_vnop_open = FALSE;
 				} else if (error == EKEEPLOOKING) {
@@ -615,23 +620,29 @@ continue_create_lookup:
 			/* Check for batched lookup-open */
 			batched = vnode_compound_open_available(dvp);
 			if (batched && ((vp == NULLVP) || (vnode_mount(dvp) == vnode_mount(vp)))) {
-				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, fmode, NULL, NULL, ctx);
+				int open_fmode = switch_protection_open_mode(dvp, fmode);
+				uint32_t stripped_cn = (open_fmode != fmode) ? (ndp->ni_cnd.cn_flags & CN_RAW_ENCRYPTED) : 0;
+				ndp->ni_cnd.cn_flags &= ~stripped_cn;
+				error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0, open_fmode, NULL, NULL, ctx);
 				vp = ndp->ni_vp;
 				if (error == 0) {
+					fmode = open_fmode;
 					need_vnop_open = FALSE;
 				} else if (error == EKEEPLOOKING) {
+					ndp->ni_cnd.cn_flags |= stripped_cn;
 					if ((ndp->ni_flag & NAMEI_CONTLOOKUP) == 0) {
 						panic("EKEEPLOOKING, but continue flag not set?");
 					}
-				} else if ((fmode & (FREAD | FWRITE | FEXEC)) == FEXEC) {
+				} else if ((open_fmode & (FREAD | FWRITE | FEXEC)) == FEXEC) {
 					/*
 					 * Some file systems fail in vnop_open call with absense of
 					 * both FREAD and FWRITE access modes. Retry the vnop_open
 					 * call again with FREAD access mode added.
 					 */
 					error = VNOP_COMPOUND_OPEN(dvp, &ndp->ni_vp, ndp, 0,
-					    fmode | FREAD, NULL, NULL, ctx);
+					    open_fmode | FREAD, NULL, NULL, ctx);
 					if (error == 0) {
+						fmode = open_fmode;
 						vp = ndp->ni_vp;
 						need_vnop_open = FALSE;
 					}
@@ -685,6 +696,8 @@ continue_create_lookup:
 		if (batched && !vnode_isvroot(vp) && !vnode_isnamedstream(vp)) {
 			panic("Why am I trying to use VNOP_OPEN() on anything other than the root or a named stream?");
 		}
+
+		fmode = switch_protection_open_mode(vp, fmode);
 
 		if (!did_create) {
 			error = vn_authorize_open_existing(vp, &ndp->ni_cnd, fmode, ctx, NULL);

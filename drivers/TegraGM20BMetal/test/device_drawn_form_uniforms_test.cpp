@@ -18,39 +18,11 @@ constexpr uint32_t kFragmentGroup = 4, kFragmentProgram = 5, kRootSetWord = 0x38
 // MOV R0, c[1][0x0]: a program reading the first set-0 descriptor from the set it binds at constant buffer 1
 constexpr uint64_t kReadSetEntry0 = 0x4c98ull << 48 | 1ull << 34;
 
-struct Method {
-    uint32_t method, value;
-};
-
-// The 3D subchannel's methods of `words`, in order (INC, NON_INC, ONE_INC and IMMD headers)
-std::vector<Method> methods(const std::vector<uint32_t> &words)
-{
-    std::vector<Method> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                       method = (h & 0xfff) << 2;
-        if (op == 4) {
-            if (subc == 0)
-                out.push_back({method, count});
-            continue;
-        }
-        if (op != 1 && op != 3 && op != 5)
-            continue;
-        for (uint32_t k = 0; k < count && i < words.size(); k++, i++)
-            if (subc == 0)
-                out.push_back({method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i]});
-    }
-    return out;
-}
+using Method = kernel_model::Method;
 
 std::vector<Method> submitted()
 {
-    std::vector<Method> out;
-    for (const kernel_model::Job &job : kernel_model::model.jobs) {
-        const std::vector<Method> m = methods(job.words);
-        out.insert(out.end(), m.begin(), m.end());
-    }
-    return out;
+    return kernel_model::submitted3DMethods(0, true);
 }
 
 // The address of each constant buffer bound at the fragment stage's slot `slot`, in order

@@ -137,9 +137,11 @@ TEST_F(SwitchNVDECParkTest, SteadyDecodeAllocatesAFixedSet)
     }
     const size_t replacements = gAllocations.size() - startup;
     EXPECT_LE(replacements, kPool + 1u);
+#if SWITCH_NVDEC_PROBES
     EXPECT_EQ(park.allocated, replacements);
     EXPECT_EQ(park.taken + park.allocated, park.recycled);
     EXPECT_GT(park.taken, kFrames - kSurfaces - kPool - 2u);
+#endif
     EXPECT_LE(distinct.size(), kSurfaces + kPool + 1u);
     EXPECT_EQ(gFrees, 0u);
 }
@@ -151,17 +153,23 @@ TEST_F(SwitchNVDECParkTest, AHeldParkedBufferIsNeverTaken)
     const auto *first = s.block.backing;
     ASSERT_EQ(switch_nvdec_output_recycle(&s, gTask, &park), 0);
     EXPECT_EQ(park.count, 1u);
+#if SWITCH_NVDEC_PROBES
     EXPECT_EQ(park.allocated, 1u);
+#endif
     gHeld.insert(s.block.backing);
     ASSERT_EQ(switch_nvdec_output_recycle(&s, gTask, &park), 0);
+#if SWITCH_NVDEC_PROBES
     EXPECT_EQ(park.allocated, 2u);
+#endif
     EXPECT_NE(s.block.backing, first);
     gHeld.erase(first);
     const auto *third = s.block.backing;
     gHeld.insert(third);
     ASSERT_EQ(switch_nvdec_output_recycle(&s, gTask, &park), 0);
     EXPECT_EQ(s.block.backing, first);
+#if SWITCH_NVDEC_PROBES
     EXPECT_EQ(park.taken, 1u);
+#endif
     EXPECT_EQ(park.parked[0].block.backing, third);
 }
 
@@ -194,7 +202,9 @@ TEST_F(SwitchNVDECParkTest, AParkKeepsEveryBufferItsExportsHold)
         ASSERT_EQ(switch_nvdec_output_recycle(&s, gTask, &park), 0);
     }
     EXPECT_EQ(park.count, kHeld);
+#if SWITCH_NVDEC_PROBES
     EXPECT_EQ(park.most, kHeld);
+#endif
     EXPECT_EQ(gFrees, 0u);
     EXPECT_EQ(gParkLogLines, 0u);
     for (IOMemoryMap *map : maps)
@@ -217,7 +227,7 @@ TEST_F(SwitchNVDECParkTest, PlaybackAllocatesOnlyUntilTheClientsPoolHasGoneRound
     size_t allocatedWarm = 0;
     for (unsigned frame = 0; frame < kFrames; ++frame) {
         if (frame == kWarm)
-            allocatedWarm = park.allocated;
+            allocatedWarm = gAllocations.size() - kHandles;
         SwitchNVDECBuffer &h = handles[frame % kHandles];
         ASSERT_EQ(switch_nvdec_output_recycle(&h, gTask, &park), 0);
         ASSERT_EQ(gHeld.count(h.block.backing), 0u) << "frame " << frame << " decodes into a held buffer";
@@ -228,8 +238,12 @@ TEST_F(SwitchNVDECParkTest, PlaybackAllocatesOnlyUntilTheClientsPoolHasGoneRound
             exported.pop_front();
         }
     }
-    EXPECT_LE(park.allocated, kPool + 1u);
-    EXPECT_EQ(park.allocated, allocatedWarm) << "allocations after the pool went round";
+    const size_t totalAllocated = gAllocations.size() - kHandles;
+    EXPECT_LE(totalAllocated, kPool + 1u);
+    EXPECT_EQ(totalAllocated, allocatedWarm) << "allocations after the pool went round";
+#if SWITCH_NVDEC_PROBES
+    EXPECT_EQ(park.allocated, totalAllocated);
+#endif
     EXPECT_EQ(gFrees, 0u);
     switch_nvdec_park_drop(&park, true);
 }
@@ -264,7 +278,9 @@ TEST_F(SwitchNVDECParkTest, OrderedEngineWorkStillAllowsReuse)
     gHeld.insert(s.block.backing);
     ASSERT_EQ(switch_nvdec_output_recycle(&s, gTask, &park), 0);
     EXPECT_EQ(s.block.backing, first);
+#if SWITCH_NVDEC_PROBES
     EXPECT_EQ(park.taken, 1u);
+#endif
 }
 
 TEST_F(SwitchNVDECParkTest, DropUnmapsEveryParkedBufferAndFreesOnlyWhenIdle)

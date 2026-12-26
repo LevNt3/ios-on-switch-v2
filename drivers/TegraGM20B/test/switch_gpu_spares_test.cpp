@@ -111,6 +111,20 @@ TEST(Spares, BetweenOneAndTwoCapsNothingGoesBackAndNothingIsMade)
 	EXPECT_FALSE(switch_gpu_spares_give_back(0, kReaper + 2 * kCap, kReaper, 2 * kCap));
 }
 
+TEST(Spares, IdleThresholdKeepsSparesWarmAtNormalSwitchAvailablePages)
+{
+	constexpr uint64_t kIdle = (337ULL << 20) / 16384;
+	constexpr uint64_t kCap = SWITCH_GPU_SPARE_CAP_BYTES / 16384;
+	constexpr uint64_t kNormalSwitchAvail = (700ULL << 20) / 16384;
+
+	EXPECT_FALSE(switch_gpu_spares_give_back(0, kNormalSwitchAvail, kIdle, 0));
+	EXPECT_FALSE(switch_gpu_spares_give_back(0, kNormalSwitchAvail, kIdle, kCap));
+	EXPECT_FALSE(switch_gpu_spares_give_back(0, kIdle + kCap / 2, kIdle, 0));
+	EXPECT_TRUE(switch_gpu_spares_give_back(0, kIdle + kCap / 2, kIdle, kCap));
+	EXPECT_TRUE(switch_gpu_spares_give_back(0, kIdle - 1, kIdle, 0));
+	EXPECT_TRUE(switch_gpu_spares_give_back(1, kNormalSwitchAvail, kIdle, 0));
+}
+
 // Boot 21: 94 of 96 MiB of spares in classes no one asked for and no depth above 16 MiB. A class up to 32 MiB learns a
 // depth, each class's spares hold a quarter of the cap at most, and a class below its depth takes its room from the
 // largest class kept past its own.
@@ -161,9 +175,9 @@ TEST(Spares, ARefilledSpareIsWhole128KiBUnits)
 // (17.3 ms). From boot, before any miss, a warm class serves it.
 TEST(Spares, ALaunchSizedTargetFindsAWarmSpareFromBoot)
 {
-	const auto warm = [](uint32_t asked) {
+	const auto warm = [](uint32_t asked, switch_gpu_spare_kind kind) {
 		for (const switch_gpu_spare_warm &w : SWITCH_GPU_SPARE_WARM)
-			if (w.ready &&
+			if (w.kind == kind && w.ready &&
 			    switch_gpu_spare_serves(asked, switch_gpu_spare_class_up(w.bytes)))
 				return true;
 		return false;
@@ -171,9 +185,11 @@ TEST(Spares, ALaunchSizedTargetFindsAWarmSpareFromBoot)
 	constexpr uint64_t kPitch = 1792 * 8, kRows = 1472;
 	for (const uint64_t bytes : {kPitch * kRows, kPitch * ((kRows + 127) / 128 * 128)}) {
 		const uint32_t asked = switch_gpu_spare_class_up(bytes);
-		EXPECT_TRUE(warm(asked))
+		EXPECT_TRUE(warm(asked, SWITCH_GPU_SPARE_CACHED))
 			<< bytes << " bytes, class of " << switch_gpu_spare_class_bytes(asked);
 	}
+	EXPECT_TRUE(warm(switch_gpu_spare_class_up(24ULL << 20), SWITCH_GPU_SPARE_WC));
+	EXPECT_TRUE(warm(switch_gpu_spare_class_up(16ULL << 20), SWITCH_GPU_SPARE_WC));
 }
 
 TEST(Spares, NoSpareIsGivenBackForAClassThatStillWouldNotFit)

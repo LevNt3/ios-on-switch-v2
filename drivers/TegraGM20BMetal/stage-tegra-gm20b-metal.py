@@ -31,11 +31,12 @@ What the card holds, which an incremental stage reads back first:
   <Data>/ngpu/stage.pending one path a line: what a stage was copying or removing when it began. The next stage takes
                             those as not staged, so a cut-short stage copies them again; removed when a stage ends.
 Preferences are not in the list: they are merged on every stage.
-<Data>/Switch/icon-cache-gpu names the staged build (the list's digest with the manifest's `# kext` identity of the
-kernel's GPU kext folded in, empty once removed), on every path that stages. The kext identity covers the three
-TegraGM20B libraries only: a change to IOSurface, the SMMU, host1x or display flip code keeps the name.
-iconservicesagent keeps the icons it drew while __cache_info__ names the system's ProductBuildVersion, which a GPU build
-does not change, so the next boot's kernel lets them go once per build it names (kernel/switch/boot/icon_cache.c).
+<Data>/Switch/icon-cache-gpu names what the staged build draws for an icon (the manifest's `# icon pixels` epoch,
+tools/gpu/stage_format.py ICON_PIXELS; empty once removed), on every path that stages. iconservicesagent keeps the
+icons it drew while __cache_info__ names the system's ProductBuildVersion, which a GPU build does not change, so the
+next boot's kernel lets them go once per name (kernel/switch/boot/icon_cache.c). A build that changes anything but the
+epoch keeps the name and the icons. A manifest from before the epoch names the build itself, as its own stager did: the
+list's digest with its `# kext` line, the kernel's GPU kext, folded in.
 --remove deletes the three directories and the list (the preferences stay; without a Metal device they change nothing).
 --progress prints 'progress DONE/TOTAL bytes' as the files land and 'progress WHAT' before a long wait, for the deploy
 and the image builder to show.
@@ -43,12 +44,15 @@ The CDHashes must also be in the boot entry's static trust cache (//boot:package
 TegraGM20BMetal.trustcache), so stage and package from the same build.
 """
 
+import errno
+import fcntl
 import gzip
 import hashlib
 import json
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 from collections.abc import Callable
@@ -67,6 +71,8 @@ STATE = 'ngpu/stage.tsv.gz'
 PENDING = 'ngpu/stage.pending'
 ICON_CACHE_RECORD = 'Switch/icon-cache-gpu'
 MANIFEST_HEADER = '# gpu stage 2 '
+MANIFEST_NOTE = '# '
+MANIFEST_ICON_PIXELS = '# icon pixels '
 MANIFEST_KEXT = '# kext '
 TREE_MANIFEST = 'gpu.stage'
 
@@ -123,7 +129,7 @@ def from_manifest(manifest: Path) -> tuple[Wanted, Prefs]:
         sys.exit(f'stage-tegra-gm20b-metal: {manifest} is not in a runfiles tree (run it as bazel run //deploy:sd)')
     wanted, prefs = {}, {}
     for line in lines[1:]:
-        if line.startswith(MANIFEST_KEXT):
+        if line.startswith(MANIFEST_NOTE):
             continue
         kind, *fields = line.split('\t')
         if kind == 'file':
@@ -181,8 +187,57 @@ def _write_atomically(path: Path, write: Callable[[Path], object]) -> None:
     partial.replace(path)
 
 
-def _copy(source: Path, target: Path, mode: int) -> None:
-    shutil.copyfile(source, target)
+F_PREALLOCATE, F_ALLOCATECONTIG, F_ALLOCATEALL, F_PEOFPOSMODE = 42, 0x2, 0x4, 3
+FSTORE_STRUCT = struct.Struct('<Iiqqq')
+COPY_CHUNK = 1 << 20
+
+
+def _launch_order(path: str) -> tuple[int, str]:
+    if path.startswith(BUNDLE + '/'):
+        return 0, path
+    if path.startswith(RAW + '/'):
+        return 1, path
+    if path.startswith(SEED + '/'):
+        return (2 if path.endswith('/index') else 3), path
+    return 4, path
+
+
+def _preallocate(target: Path, size: int, mode: int) -> None:
+    target.unlink(missing_ok=True)
+    fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        if sys.platform == 'darwin' and size > 0:
+            aligned = ((size + 4095) // 4096) * 4096
+            for flags in (F_ALLOCATECONTIG | F_ALLOCATEALL, F_ALLOCATEALL):
+                try:
+                    fcntl.fcntl(fd, F_PREALLOCATE, FSTORE_STRUCT.pack(flags, F_PEOFPOSMODE, 0, aligned, 0))
+                    break
+                except OSError as error:
+                    if error.errno in (errno.ENOSPC, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        continue
+                    break
+        os.ftruncate(fd, size)
+    finally:
+        os.close(fd)
+
+
+def _copy(source: Path, target: Path, size: int, mode: int) -> None:
+    fd = os.open(target, os.O_RDWR)
+    try:
+        with source.open('rb') as src:
+            written = 0
+            while chunk := src.read(COPY_CHUNK):
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(fd, view)
+                    if n <= 0:
+                        raise OSError(f'short write to {target}')
+                    view = view[n:]
+                    written += n
+        if written != size:
+            os.ftruncate(fd, written)
+    finally:
+        os.close(fd)
     target.chmod(mode)
 
 
@@ -206,10 +261,13 @@ def _remove_renamed(data: Path) -> list[str]:
 
 
 def _copy_all(data: Path, wanted: Wanted, changed: list[str], report: Callable[[str], None]) -> None:
-    total, done = sum(wanted[p][2] for p in changed), 0
+    ordered = sorted(changed, key=_launch_order)
+    total, done = sum(wanted[p][2] for p in ordered), 0
     report(f'{done}/{total} bytes')
+    for path in ordered:
+        _preallocate(data / path, wanted[path][2], wanted[path][3])
     with ThreadPoolExecutor(8) as pool:
-        copies = {pool.submit(_copy, wanted[p][0], data / p, wanted[p][3]): p for p in changed}
+        copies = {pool.submit(_copy, wanted[p][0], data / p, wanted[p][2], wanted[p][3]): p for p in ordered}
         try:
             for copied in as_completed(copies):
                 copied.result()
@@ -236,22 +294,27 @@ def _data_folder(data: Path) -> Path:
     return older[0] if len(older) == 1 else folder
 
 
-def manifest_kext(manifest: Path) -> str:
-    """Return the GPU kext's build identity a GPU stage manifest names, '' where it names none."""
+def manifest_note(manifest: Path, note: str) -> str:
+    """Return what a GPU stage manifest's `note` line says, '' where it has none."""
     path = manifest / TREE_MANIFEST if manifest.is_dir() else manifest
-    for line in path.read_text().splitlines()[1:3]:
-        if line.startswith(MANIFEST_KEXT):
-            return line[len(MANIFEST_KEXT) :]
+    for line in path.read_text().splitlines()[1:]:
+        if not line.startswith(MANIFEST_NOTE):
+            break
+        if line.startswith(note):
+            return line[len(note) :]
     return ''
 
 
-def icon_build(whole: str, kext: str) -> str:
-    """Name what draws icons: the staged list and, where known, the kernel's GPU kext, which draws through them too."""
+def icon_name(manifest: Path, whole: str) -> str:
+    """Name what the build draws for an icon: its pixel epoch, or the build itself where the manifest has no epoch."""
+    if pixels := manifest_note(manifest, MANIFEST_ICON_PIXELS):
+        return hashlib.sha256(f'icon pixels {pixels}\n'.encode()).hexdigest()
+    kext = manifest_note(manifest, MANIFEST_KEXT)
     return hashlib.sha256(f'{whole}\n{kext}'.encode()).hexdigest() if kext else whole
 
 
 def name_for_icon_cache(data: Path, build: str) -> None:
-    """Name the staged build in ICON_CACHE_RECORD, writing nothing when it already does."""
+    """Write `build` to ICON_CACHE_RECORD, or nothing when the record already holds it."""
     record = _data_folder(data) / ICON_CACHE_RECORD.split('/', 1)[1]
     if record.is_file() and record.read_text() == build + '\n':
         return
@@ -259,8 +322,8 @@ def name_for_icon_cache(data: Path, build: str) -> None:
     _write_atomically(record, lambda f: f.write_text(build + '\n'))
 
 
-def sync(data: Path, wanted: Wanted, report: Callable[[str], None], kext: str = '') -> str:
-    """Make the card hold `wanted` under the three staged directories; return what was done."""
+def sync(data: Path, wanted: Wanted, report: Callable[[str], None], manifest: Path) -> str:
+    """Make the card hold `wanted`, which `manifest` lists, under the three staged directories; return what was done."""
     for directory in (data / 'ngpu', data / ADDONS):
         directory.mkdir(exist_ok=True)
         directory.chmod(0o755)
@@ -268,7 +331,7 @@ def sync(data: Path, wanted: Wanted, report: Callable[[str], None], kext: str = 
     known = read_state(data, whole)
     renamed = ''.join(f'; removed {old}, which the rename replaced' for old in _remove_renamed(data))
     if known is True:
-        name_for_icon_cache(data, icon_build(whole, kext))
+        name_for_icon_cache(data, icon_name(manifest, whole))
         return f'unchanged ({len(wanted)} files){renamed}'
     if known is None:
         for top in OWNED:
@@ -291,7 +354,7 @@ def sync(data: Path, wanted: Wanted, report: Callable[[str], None], kext: str = 
 
     _write_atomically(data / STATE, write_state)
     (data / PENDING).unlink()
-    name_for_icon_cache(data, icon_build(whole, kext))
+    name_for_icon_cache(data, icon_name(manifest, whole))
     copied = sum(wanted[p][2] for p in changed)
     return (
         f'{len(changed)} copied ({copied >> 20} MiB), {len(stale)} removed, {len(wanted) - len(changed)} unchanged'
@@ -338,7 +401,7 @@ def main() -> None:
     wanted, prefs = from_manifest(build) if build.is_file() else from_directory(build)
     if BUNDLE + '/TegraGM20BMetal' not in wanted:
         sys.exit(f'stage-tegra-gm20b-metal: no plugin build in {build} (bazel build //gpu:bundle)')
-    done = sync(data, wanted, report, manifest_kext(build))
+    done = sync(data, wanted, report, build)
     _merge_preferences(data, prefs)
     report('flushing to the card')
     subprocess.run(['/bin/sync'], check=True)

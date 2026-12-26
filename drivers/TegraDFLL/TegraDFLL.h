@@ -69,11 +69,12 @@ enum {
 	TEGRA_DFLL_CAP_STATES = 3,
 };
 
-// The highest CPU rate this driver will run: Horizon's own boost-mode clock on Mariko, 1785 MHz (the CPU table HOS's
-// PCV uses; also sys-clk's "1785 -> max clock, boost mode"). CTCaer's L4T tables go on to 2397 MHz (overclocks,
-// clk-tegra124-dfll-fcpu.c tegra210b01_cpu_max_freq_table "Overclocked from ..."), with max_millivolts raised to
-// 1235 mV for them; enable and set_rate refuse anything above this instead (-EINVAL).
-#define TEGRA_DFLL_CPU_MAX_HZ 1785000000UL
+// The highest CPU rate this driver will run: NVIDIA's own maximum for a speedo-0 T210B01, 1963.5 MHz (L4T r32.7.4
+// clk-tegra124-dfll-fcpu.c tegra210b01_cpu_max_freq_table[0], max_millivolts 1120; switchroot's nx-common.dtsi
+// max-safe-frequency). SwitchThermal runs it only as the governor's interaction rung; sustained load stops at
+// Horizon's boost-mode clock, 1785 MHz. CTCaer's L4T tables go on to 2397 MHz (overclocks, "Overclocked from ...",
+// max_millivolts raised to 1235 mV for them); enable and set_rate refuse anything above this instead (-EINVAL).
+#define TEGRA_DFLL_CPU_MAX_HZ 1963500000UL
 
 // Reads the fuses (CPU speedo/process, L4T speedo-tegra210.c), builds the CVB OPP table and the DFLL LUT, finds
 // VDD_CPU's MAX77812 and initializes the DFLL block in its disabled state with its I2C output off (L4T's probe).
@@ -112,6 +113,15 @@ int tegra_dfll_cpu_disable_to_pllx(char *why, size_t len);
 // After SC7 (the DFLL disabled before it): its CAR clocks and its own registers programmed again as after prepare, the
 // thermal indices re-applied; enable may follow. 0 before a prepare; -EBUSY if it was still enabled.
 int tegra_dfll_cpu_resume(char *why, size_t len);
+
+// Arms the DFLL registers bpmpfw_b01's CRAIL power-down handler reads (DFLL_CTRL = OPEN_LOOP with I2C output
+// inhibited, DFLL_I2C_CFG = MAX77812 slave address, DFLL_I2C_VDD_REG_ADDR = M4_VOUT) so BPMP clears MAX77812
+// EN_M4 before SC7 drops VDD_CORE and writes PMC_SCRATCH201 for sc7exit_b01. Works before prepare and under
+// switch-no-dfll; -EBUSY if the CPU is still on the DFLL.
+int tegra_dfll_cpu_sc7_arm(char *why, size_t len);
+
+// Clears the SC7-armed state after wake or SC7 abort; restores DFLL_CTRL = 0 if CAR was not reset.
+void tegra_dfll_cpu_sc7_disarm(void);
 
 // The OPP table prepare built (L4T cvb.c build_opp_table from this chip's CVB row: rates with their CVB voltages,
 // rounded up to the 5 mV step and clamped to [the CVB Vmin, the table's max_millivolts]), ascending, rates up to

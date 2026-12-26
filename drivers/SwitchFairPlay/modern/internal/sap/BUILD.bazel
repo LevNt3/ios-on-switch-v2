@@ -1,0 +1,18 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "sap",
+    srcs = [
+        "protocol.go",
+        "signer.go",
+        "signer_local.go",
+    ],
+    importpath = "github.com/londek/ipadecrypt/internal/sap",
+    visibility = ["//drivers/SwitchFairPlay/modern:__subpackages__"],
+    deps = [
+        "//drivers/SwitchFairPlay/modern/internal/sap/assets",
+        "//drivers/SwitchFairPlay/modern/internal/sap/machine",
+        "@com_github_londek_ipadecrypt//internal/apphttp:go_default_library",
+        "@net_howett_plist//:plist",
+    ],
+)

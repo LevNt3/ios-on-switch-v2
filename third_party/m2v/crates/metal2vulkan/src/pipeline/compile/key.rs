@@ -280,6 +280,9 @@ pub fn function_key(
         h.bytes(b"amplification-draws")
             .u64(u64::from(d.layered))
             .u64(u64::from(d.viewports));
+        if d.instanced {
+            h.bytes(b"instanced");
+        }
     }
     // Appended only when set, in its derived `Debug` form (an ordered map of plain enums and
     // integers, a total encoding as `inputs_encoding`'s).
@@ -317,6 +320,9 @@ pub fn function_key(
     // Appended only when set.
     if inputs.folded_groups {
         h.bytes(b"folded-groups");
+    }
+    if inputs.mask_grid {
+        h.bytes(b"mask-grid");
     }
     // Appended only when set, in its derived `Debug` form (an ordered map of integers and plain
     // enums, a total encoding as `inputs_encoding`'s).
@@ -420,6 +426,12 @@ pub fn function_key(
         h.bytes(b"instanced-attributes")
             .bytes(format!("{:?}", inputs.instanced_attributes).as_bytes());
     }
+    linked_functions(&mut h, linked);
+    dynamic_libraries(&mut h, dynamic);
+    FunctionCompileKey::new(h.finish())
+}
+
+fn linked_functions(h: &mut KeyHasher, linked: &[LinkedKey<'_>]) {
     // Appended only when present, so a stage that links nothing keeps its key: the tag's length
     // prefix keeps the encoding unambiguous.
     if !linked.is_empty() {
@@ -436,10 +448,12 @@ pub fn function_key(
             if l.symbol != l.name {
                 h.bytes(b"symbol").bytes(l.symbol.as_bytes());
             }
-            constants(&mut h, l.constants);
+            constants(h, l.constants);
         }
     }
-    // Appended only when present, as above.
+}
+
+fn dynamic_libraries(h: &mut KeyHasher, dynamic: &DynamicKey<'_>) {
     if !dynamic.libraries.is_empty() || dynamic.unloaded.is_some() {
         h.bytes(b"dynamic-libraries")
             .u64(dynamic.libraries.len() as u64);
@@ -450,6 +464,51 @@ pub fn function_key(
             h.bytes(b"unloaded").bytes(name.as_bytes());
         }
     }
+}
+
+pub(crate) fn reflection_key(
+    air_hash: &Hash256,
+    entry: crate::pipeline::compile::EntryRef<'_>,
+    container: Option<&crate::air::container::LibraryFunction<'_>>,
+    consts: &FunctionConstantValues,
+    call_stack_depth: u32,
+    (linked, dynamic): (&[LinkedKey<'_>], &DynamicKey<'_>),
+) -> FunctionCompileKey {
+    let mut h = KeyHasher::new(b"metal2vulkan/stage-reflection-key/v1");
+    h.bytes(air_hash);
+    match entry {
+        crate::pipeline::compile::EntryRef::Name(name) => h.u64(0).bytes(name.as_bytes()),
+        crate::pipeline::compile::EntryRef::Index(index) => h.u64(1).u64(u64::from(index)),
+    };
+    match container {
+        None => {
+            h.u64(0);
+        }
+        Some(c) => {
+            use crate::air::container::FunctionStage;
+            h.u64(1);
+            match c.stage {
+                FunctionStage::Vertex => h.u64(0),
+                FunctionStage::Fragment => h.u64(1),
+                FunctionStage::Kernel => h.u64(2),
+                FunctionStage::Visible => h.u64(3),
+                FunctionStage::Intersection => h.u64(4),
+                FunctionStage::Mesh => h.u64(5),
+                FunctionStage::Object => h.u64(6),
+                FunctionStage::Exported => h.u64(7),
+                FunctionStage::Other(tag) => h.u64(8).u64(u64::from(tag)),
+                other => h.u64(9).bytes(format!("{other:?}").as_bytes()),
+            };
+            h.u64(c.public.constants.len() as u64);
+            for k in &c.public.constants {
+                h.u64(u64::from(k.index)).u64(u64::from(k.data_type));
+            }
+        }
+    }
+    constants(&mut h, consts);
+    h.u64(u64::from(call_stack_depth.max(1)));
+    linked_functions(&mut h, linked);
+    dynamic_libraries(&mut h, dynamic);
     FunctionCompileKey::new(h.finish())
 }
 

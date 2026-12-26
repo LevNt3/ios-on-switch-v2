@@ -1,0 +1,64 @@
+# drivers/TegraBPMP on the host: TegraBPMP.c + TegraBPMPControl.c compiled as freestanding C against a mock
+# mailbox (tegra_bpmp_send_receive, semaphore, SC7 hooks, I2C5, SwitchLinux mutex/cond).
+#
+#   bazel test //drivers/TegraBPMP/test:all
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_test")
+load("//kernel/rules:driver_flags.bzl", "LINUX_RELAXATIONS")
+
+lint_files()
+
+BPMP_HEADERS = [
+    "tegra_bpmp_mock.h",
+    "//drivers/TegraBPMP:headers",
+    "//drivers/TegraI2C:headers",
+    "//kits/SwitchLinux:headers",
+    "//kits/SwitchMMIO:headers",
+]
+
+host_library(
+    name = "bpmp",
+    srcs = [
+        "tegra_bpmp_mock.c",
+        "//drivers/TegraBPMP:TegraBPMP.c",
+        "//drivers/TegraBPMP:TegraBPMPControl.c",
+    ] + BPMP_HEADERS,
+    c_std = "gnu11",
+    copts = LINUX_RELAXATIONS + [
+        "-Wno-unused-parameter",
+        "-Wno-macro-redefined",
+        "-Idrivers/TegraBPMP/shim/include",
+        "-Idrivers/TegraBPMP/linux/include",
+        "-Idrivers/TegraBPMP/linux/drivers/firmware/tegra",
+        "-Idrivers",
+        "-include",
+        "drivers/TegraBPMP/shim/include/bpxnu_prelude.h",
+    ],
+    defines = [
+        "SWITCH_LINUX_HOST_MODEL=1",
+        "TEGRA_BPMP_HOST_TEST=1",
+    ],
+)
+
+host_test(
+    name = "tegra_bpmp_control_test",
+    srcs = [
+        "tegra_bpmp_control_test.cpp",
+        "tegra_bpmp_mock.h",
+        "//drivers/TegraBPMP:TegraBPMP.h",
+        "//drivers/TegraBPMP:TegraBPMPInternal.h",
+        "//drivers/TegraBPMP:linux/include/soc/tegra/bpmp_abi.h",
+        "//drivers/TegraBPMP:linux/include/soc/tegra/bpmp_t210_abi.h",
+    ],
+    copts = [
+        "-Idrivers/TegraBPMP/linux/include",
+        "-DBPMP_ABI_HAVE_STDC=1",
+    ],
+    data = [
+        "//drivers/SwitchPower:SwitchEMC.cpp",
+        "//drivers/SwitchSuspend:SwitchSuspend.cpp",
+        "//drivers/TegraBPMP:TegraBPMP.c",
+        "//drivers/TegraBPMP:TegraBPMPControl.c",
+    ],
+    deps = [":bpmp"],
+)

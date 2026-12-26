@@ -11,18 +11,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../include/switch/recorder_clock.h"
+
 enum switch_recorder_reason {
     SWITCH_RECORDER_NONE = 0,
     SWITCH_RECORDER_LATE_FRAME, /* the display: a present six periods or more after the one before */
     SWITCH_RECORDER_HANG,       /* a UI main thread's busy stretch (sched/busy.c) reached SWITCH_RECORDER_HANG_NS */
     SWITCH_RECORDER_SLOW_WORK, /* user space: a state creation or an import over its bound (debug.switch_recorder_slow) */
     SWITCH_RECORDER_MARK,      /* the left Joy-Con's Capture, a Bluetooth controller's, or debug.switch_recorder_mark */
+    SWITCH_RECORDER_SLOW_PACING, /* the display: a second of presents mostly two periods or more apart */
     SWITCH_RECORDER_REASONS
 };
 
 static inline const char *switch_recorder_reason_name(uint32_t reason)
 {
-    static const char *const names[SWITCH_RECORDER_REASONS] = {"none", "late_frame", "hang", "slow_work", "mark"};
+    static const char *const names[SWITCH_RECORDER_REASONS] = {"none",      "late_frame", "hang",
+                                                               "slow_work", "mark",       "slow_pacing"};
 
     return names[reason < SWITCH_RECORDER_REASONS ? reason : 0];
 }
@@ -366,6 +370,7 @@ struct switch_recorder_head {
     uint64_t shot_bytes, ring_bytes, deflate_bytes;
     uint32_t ring_lost; /* 0, or why the capture has no ring: 1 the ring was another process's, 2 no memory for it */
     uint32_t on_ms, blocked_ms, runnable_ms; /* the ask's */
+    uint64_t clocks[SWITCH_RECORDER_CLOCKS]; /* each clock's value when the ring was frozen, 0: never reported */
 };
 
 /* The header text, padded with spaces to SWITCH_RECORDER_HEADER and ended by a newline; false when it does not fit. */
@@ -375,13 +380,15 @@ static inline bool switch_recorder_header(char *out, const struct switch_recorde
         out, SWITCH_RECORDER_HEADER,
         "SwitchRecorder %u boot=%s kernel=%s seq=%u ask=%u reason=%s tid=%llu value=%llu at=%llu shot_at=%llu "
         "frozen_at=%llu done_at=%llu shot_us=%llu ring_us=%llu tod=%llu.%06llu shot=%llu ring=%llu deflate=%llu "
-        "ring_lost=%u on_ms=%u blocked_ms=%u runnable_ms=%u",
+        "ring_lost=%u on_ms=%u blocked_ms=%u runnable_ms=%u cpu_khz=%llu gpu_khz=%llu emc_khz=%llu sfi=%llu",
         SWITCH_RECORDER_VERSION, h->boot, h->kernel, h->seq, h->ask, switch_recorder_reason_name(h->reason),
         (unsigned long long)h->tid, (unsigned long long)h->value, (unsigned long long)h->at,
         (unsigned long long)h->shot_at, (unsigned long long)h->frozen_at, (unsigned long long)h->done_at,
         (unsigned long long)h->shot_us, (unsigned long long)h->ring_us, (unsigned long long)h->tod_s,
         (unsigned long long)h->tod_us, (unsigned long long)h->shot_bytes, (unsigned long long)h->ring_bytes,
-        (unsigned long long)h->deflate_bytes, h->ring_lost, h->on_ms, h->blocked_ms, h->runnable_ms);
+        (unsigned long long)h->deflate_bytes, h->ring_lost, h->on_ms, h->blocked_ms, h->runnable_ms,
+        (unsigned long long)h->clocks[0], (unsigned long long)h->clocks[1], (unsigned long long)h->clocks[2],
+        (unsigned long long)h->clocks[3]);
 
     if (n < 0 || (unsigned)n >= SWITCH_RECORDER_HEADER - 1) {
         return false;
@@ -478,7 +485,7 @@ static inline int switch_recorder_status(char *out, size_t size, const struct sw
         "ring=%u span_ms=%llu events_s=%llu samples=%llu captures=%u dumps=%u pending=%u pending_kib=%llu slots=%u "
         "skipped=%u repeat=%u held=%u queued=%u full=%u dropped=%u no_ring=%u no_room=%u taken=%u late_frame=%u "
         "hang=%u "
-        "slow_work=%u mark=%u "
+        "slow_work=%u mark=%u slow_pacing=%u "
         "last_reason=%s last_tid=%llu last_value=%llu last_slot=%u last_seq=%u last_trace_bytes=%llu "
         "last_shot_bytes=%llu last_deflate_bytes=%llu last_trace_us=%llu last_shot_us=%llu last_latency_us=%llu "
         "last_deflate_us=%llu last_write_us=%llu last_age_ms=%llu",
@@ -489,6 +496,7 @@ static inline int switch_recorder_status(char *out, size_t size, const struct sw
         n->refused[SWITCH_RECORDER_REFUSED_FULL], n->dropped, n->no_ring, n->no_room, n->taken,
         n->triggers[SWITCH_RECORDER_LATE_FRAME], n->triggers[SWITCH_RECORDER_HANG],
         n->triggers[SWITCH_RECORDER_SLOW_WORK], n->triggers[SWITCH_RECORDER_MARK],
+        n->triggers[SWITCH_RECORDER_SLOW_PACING],
         switch_recorder_reason_name(h->reason), (unsigned long long)h->tid, (unsigned long long)h->value, l->slot,
         h->seq, (unsigned long long)h->ring_bytes, (unsigned long long)h->shot_bytes,
         (unsigned long long)h->deflate_bytes, (unsigned long long)h->ring_us, (unsigned long long)h->shot_us,

@@ -24,44 +24,41 @@ struct Depth16MultisampleResolveTest: HWTest {
     static let right: UInt16 = 65535, untouched: UInt16 = 49151
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let (n, samples) = (Self.n, Self.samples)
         let colour = try gpu.texture(.rgba8Unorm, n, n, samples: samples)
         let depth = try gpu.texture(.depth16Unorm, n, n, usage: [.renderTarget], samples: samples)
         let stencil = try gpu.texture(.stencil8, n, n, usage: [.renderTarget], samples: samples)
         let state = try gpu.render(
-            fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: .depth16Unorm, stencil: .stencil8
+            fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: .depth16Unorm,
+            stencil: .stencil8
         )
         let d = MTLDepthStencilDescriptor()
         d.depthCompareFunction = .always
         d.isDepthWriteEnabled = true
-        guard let write = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        guard let write = gpu.device.makeDepthStencilState(descriptor: d)
+        else { throw TestFailure("no depth state") }
         var paths: [String] = []
         func resolved() async throws -> MTLTexture {
             let out = try gpu.texture(.depth16Unorm, n, n, usage: [.renderTarget])
             paths.append(
                 try await gpu.run { commands in
-                    let p = MTLRenderPassDescriptor()
-                    p.depthAttachment.texture = out
-                    p.depthAttachment.loadAction = .clear
-                    p.depthAttachment.clearDepth = 0.75
-                    p.depthAttachment.storeAction = .store
-                    commands.makeRenderCommandEncoder(descriptor: p)!.endEncoding()
+                    commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: out, clearDepth: 0.75))!
+                        .endEncoding()
+
                 }.path
             )
             return out
         }
         func pass(_ commands: MTLCommandBuffer, load: Bool, store: MTLStoreAction, into out: MTLTexture) {
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = colour
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].storeAction = .dontCare
-            p.depthAttachment.texture = depth
-            p.depthAttachment.loadAction = load ? .load : .clear
-            p.depthAttachment.clearDepth = 1
-            p.depthAttachment.storeAction = store
+            let p = GPU.pass(
+                colour,
+                store: .dontCare,
+                depth: depth,
+                depthLoad: load ? .load : .clear,
+                depthStore: store,
+                clearDepth: 1
+            )
             p.depthAttachment.resolveTexture = out
             p.depthAttachment.depthResolveFilter = .sample0
             p.stencilAttachment.texture = stencil
@@ -71,7 +68,12 @@ struct Depth16MultisampleResolveTest: HWTest {
             if !load {
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(write)
-                var corners: [SIMD4<Float>] = [[-1, -1, 0.25, 1], [0, -1, 0.25, 1], [-1, 1, 0.25, 1], [0, 1, 0.25, 1]]
+                var corners: [SIMD4<Float>] = [
+                    [-1, -1, 0.25, 1],
+                    [0, -1, 0.25, 1],
+                    [-1, 1, 0.25, 1],
+                    [0, 1, 0.25, 1],
+                ]
                 e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 var red = SIMD4<Float>(1, 0, 0, 1)
                 e.setFragmentBytes(&red, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
@@ -93,7 +95,9 @@ struct Depth16MultisampleResolveTest: HWTest {
         ]
         for (key, load, store) in resolves {
             let out = try await resolved()
-            paths.append(try await gpu.run(tolerateError: true) { pass($0, load: load, store: store, into: out) }.path)
+            paths
+                .append(try await gpu.run(tolerateError: true) { pass($0, load: load, store: store, into: out) }
+                    .path)
             let got = try await codes(out)
             read[key] = got
             var wrong = 0, kept = 0

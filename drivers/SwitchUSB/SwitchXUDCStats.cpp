@@ -11,7 +11,7 @@ constexpr uint32_t kStatsMs = 2000;  // the stats line: at most this often, only
 
 void SwitchXUDC::statsBegin()
 {
-    nanoseconds_to_absolutetime(static_cast<uint64_t>(kStatsMs) * 1000000ULL, &stats.window);
+    stats.window = switch_abs_from_ms(kStatsMs);
 }
 
 // The end of an event drain that began at `entered`.
@@ -47,10 +47,8 @@ void SwitchXUDC::logStats(uint64_t now)
         windowLogged = smmu.cost();
         return;
     }
-    uint64_t ns = 0;
-    uint64_t busy = 0;
-    absolutetime_to_nanoseconds(now - stats.at, &ns);
-    absolutetime_to_nanoseconds(st.ticks - o.ticks, &busy);
+    uint64_t ns = switch_abs_to_ns(now - stats.at);
+    const uint64_t busy = switch_abs_to_ns(st.ticks - o.ticks);
     if (!ns)
         ns = 1;
     const auto rate = [ns](uint64_t bytes) {
@@ -90,10 +88,8 @@ void SwitchXUDC::logWindow(uint64_t ns)
     const uint64_t maps = window.maps - windowLogged.maps;
     const uint64_t flushes = window.flushes - windowLogged.flushes;
     if (maps && flushes) {
-        uint64_t mapNs = 0;
-        uint64_t flushNs = 0;
-        absolutetime_to_nanoseconds(window.mapTicks - windowLogged.mapTicks, &mapNs);
-        absolutetime_to_nanoseconds(window.flushTicks - windowLogged.flushTicks, &flushNs);
+        const uint64_t mapNs = switch_abs_to_ns(window.mapTicks - windowLogged.mapTicks);
+        const uint64_t flushNs = switch_abs_to_ns(window.flushTicks - windowLogged.flushTicks);
         os_log(OS_LOG_DEFAULT,
                "SwitchXUDC: window %llu ms: %llu requests mapped, %llu ns a mapping (PTEs, their clean, one flush); "
                "%llu SMMU flushes, %llu ns each; mapped from %u bounced bytes",

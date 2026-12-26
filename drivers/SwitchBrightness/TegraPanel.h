@@ -16,6 +16,9 @@
 // mode: a command issued before the display reports frame ends, or whose hold leaves FRAME_END masked, or a frame end
 // that does not come within 50 ms, panics with the DC interrupt registers and the GIC state.
 //
+// The LCD panels (any other panel ID) take no DCS brightness: the same levels drive their backlight through PWM channel 0
+// at once, so power off and on only darken and relight the backlight, and the async call completes before it returns.
+//
 // The functions below are for thread context only, never an interrupt filter or with a spinlock held. Commands are
 // serialized internally. They return 0 on success and -1 if the display is not running (clocks gated, DSI off, not in
 // video mode, or the DC stopped); everything else panics.
@@ -28,15 +31,22 @@ extern "C" {
 
 #define TEGRA_PANEL_BRIGHTNESS_MAX 2047
 
+typedef void (*tegra_panel_callback)(void *ctx, int result);
+
 // Sets the panel brightness, 0..TEGRA_PANEL_BRIGHTNESS_MAX (clamped). The first call after start or wake also sends DCS
 // 0x53 (brightness control + dimming, 0x28), as hekate's and L4T's panel init do. Level 0 turns the emission off but
 // keeps the panel on.
 int tegra_panel_set_brightness(unsigned level);
+// Non-blocking brightness commit: returns 0 once queued and invokes `complete(ctx, 0 or -1)` off primary IRQ and off
+// TegraPanel's locks when committed; returns non-zero without invoking `complete` if busy or the display is not running.
+int tegra_panel_set_brightness_async(unsigned level, tegra_panel_callback complete, void *ctx);
 
 // Panel off, the switchroot L4T suspend sequence for this panel (panel-s-720p-7-0.dtsi nvidia,dsi-suspend-cmd), after
 // hekate's dimming wait: brightness 0, 100 ms, DCS SET_DISPLAY_OFF (0x28), 40 ms, ENTER_SLEEP_MODE (0x10), 120 ms. The
 // DC must still be scanning out (the commands ride its stream); stop it only afterwards. About 0.5 s.
 int tegra_panel_power_off(void);
+// Non-panicking shutdown variant: bounded lock wait and returns -1 if DC A frame ends stop or never arrive.
+int tegra_panel_shutdown_off(void);
 
 // Panel on after tegra_panel_power_off(), once the DC scans out again: one frame end (proves the DC restarted),
 // EXIT_SLEEP_MODE (0x11), 180 ms (L4T nvidia,dsi-init-cmd), brightness control 0x53, SET_DISPLAY_ON (0x29), 20 ms, then

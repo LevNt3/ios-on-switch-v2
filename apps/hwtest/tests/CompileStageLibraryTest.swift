@@ -18,10 +18,7 @@ struct CompileStageLibraryTest: HWTest {
     var timeout: TimeInterval { 120 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         let plugin = Self.pluginImage()
         let export = plugin.map { Self.export("switch_compile_stage", in: $0) } ?? "no plugin image"
@@ -31,11 +28,11 @@ struct CompileStageLibraryTest: HWTest {
 
         let before = GM20BFacade.counters(of: gpu.device)
         let salt = UInt32.random(in: 1 ... UInt32.max) ^ 0x6e61_6b6c
-        let state = try pipeline(gpu, salt: salt)
+        let state = try SaltedCompile.pipeline(gpu, salt: salt)
         let compile = GM20BFacade.compile(of: state) ?? [:]
         let how = compile["how"] as? String ?? "none"
         let packed = GM20BFacade.packed(state)
-        let wrong = try await kernel(gpu, salt: salt)
+        let wrong = try await SaltedCompile.runKernel(gpu, salt: salt)
         let after = GM20BFacade.counters(of: gpu.device)
 
         metrics.set("how", how)
@@ -53,40 +50,6 @@ struct CompileStageLibraryTest: HWTest {
         )
     }
 
-    func pipeline(_ gpu: GPU, salt: UInt32) throws -> MTLRenderPipelineState {
-        var value = salt
-        let constants = MTLFunctionConstantValues()
-        constants.setConstantValue(&value, type: .uint, index: 0)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = gpu.library.makeFunction(name: "quad_vertex")
-        descriptor.fragmentFunction = try gpu.library.makeFunction(name: "salted_fragment", constantValues: constants)
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        return try gpu.device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
-    func kernel(_ gpu: GPU, salt: UInt32) async throws -> Int {
-        var value = salt
-        let constants = MTLFunctionConstantValues()
-        constants.setConstantValue(&value, type: .uint, index: 0)
-        let function = try await gpu.library.makeFunction(name: "salted_kernel", constantValues: constants)
-        let state = try await gpu.device.makeComputePipelineState(function: function)
-        let count = 1024
-        let data = try gpu.buffer(count * 4)
-        try await gpu.run { commands in
-            let encoder = commands.makeComputeCommandEncoder()!
-            encoder.setComputePipelineState(state)
-            encoder.setBuffer(data, offset: 0, index: 0)
-            encoder.dispatchThreads(
-                MTLSize(width: count, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
-            )
-            encoder.endEncoding()
-        }
-        let values = data.contents().bindMemory(to: UInt32.self, capacity: count)
-        return (0 ..< count).filter { values[$0] != UInt32($0) ^ salt }.count
-    }
-
-    /// The loaded TegraGM20BMetal plugin's path
     static func pluginImage() -> String? {
         for i in 0 ..< _dyld_image_count() {
             guard let name = _dyld_get_image_name(i) else { continue }
@@ -102,7 +65,6 @@ struct CompileStageLibraryTest: HWTest {
         }
     }
 
-    /// "plugin" where `symbol` resolves into the plugin image at `path`, else what it resolves into or "none"
     static func export(_ symbol: String, in path: String) -> String {
         guard let handle = dlopen(path, RTLD_NOLOAD | RTLD_LAZY) else { return "plugin not loaded" }
         defer { dlclose(handle) }

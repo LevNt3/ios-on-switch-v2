@@ -18,6 +18,7 @@ host_test(
     srcs = [
         "switch_sysctl_test.cpp",
         "//kits/SwitchSysctl:SwitchSysctl.h",
+        "//kits/SwitchSysctl:SwitchSysctlBatch.h",
     ],
     deps = [":kernel"],
 )

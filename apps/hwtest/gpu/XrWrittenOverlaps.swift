@@ -76,14 +76,16 @@ public enum XrWrittenOverlaps {
 
     static func clear(_ gpu: GPU, _ texture: MTLTexture) async throws -> String {
         try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(
-                red: Double(cleared.x), green: Double(cleared.y), blue: Double(cleared.z), alpha: Double(cleared.w)
+            GPU.clear(
+                commands,
+                texture,
+                clear: MTLClearColor(
+                    red: Double(cleared.x),
+                    green: Double(cleared.y),
+                    blue: Double(cleared.z),
+                    alpha: Double(cleared.w)
+                )
             )
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
         }.path
     }
 

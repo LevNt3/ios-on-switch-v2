@@ -11,6 +11,7 @@
 #include "TegraGM20BGpu.h"
 #include "TegraGM20BHost.h"
 #include "TegraGM20BRecover.h"
+#include "TegraGM20BSched.h"
 
 static int add_once(int *chids, int n, int max, int chid)
 {
@@ -84,27 +85,14 @@ static int reset_for(struct nvkm_device *device, struct nvkm_runl *runl, int chi
 	return reset;
 }
 
+static bool engine_holds_chid(uint32_t status, int chid)
+{
+	return tgm_engine_holds(status, chid);
+}
+
 int tgm_recover_residue(struct nvkm_device *device, int chid)
 {
-	struct nvkm_runl *runl = NULL;
-	struct nvkm_engn *engn = NULL;
-	int reset = 0;
-
-	nvkm_runl_foreach(runl, device->fifo)
-	{
-		mutex_lock(&runl->mutex);
-		/* nouveau's runlist walk takes each engine by container_of. */
-		/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound) */
-		nvkm_runl_foreach_engn_cond(engn, runl, engn->func->cxid)
-		{
-			if (tgm_engine_holds(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)), chid)) {
-				tgm_engine_reset_locked(runl, engn, chid, "still on dead");
-				reset++;
-			}
-		}
-		mutex_unlock(&runl->mutex);
-	}
-	return reset;
+	return tgm_recover_reset_matching(device, chid, engine_holds_chid, "still on dead");
 }
 
 int tgm_recover_kernel(struct nvkm_device *device, int chid, int all)
@@ -117,6 +105,7 @@ int tgm_recover_kernel(struct nvkm_device *device, int chid, int all)
 	mutex_lock(&runl->mutex);
 	reset = reset_for(device, runl, chid, all, "reset under stuck kernel");
 	mutex_unlock(&runl->mutex);
+	tgm_sched_runl_unlocked(device, runl);
 	return reset;
 }
 
@@ -212,8 +201,8 @@ int tgm_recover_resident(struct nvkm_device *device, int *chids, int max)
 		/* NOLINTNEXTLINE(clang-analyzer-security.ArrayBound) */
 		nvkm_runl_foreach_engn_cond(engn, runl, engn->func->cxid)
 		{
-			k = tgm_engine_contexts(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)),
-						held);
+			k = tgm_engine_contexts_held(nvkm_rd32(device, PFIFO_ENG_STATUS(engn->id)),
+						     held);
 			for (i = 0; i < k; i++)
 				n = add_once(chids, n, max, held[i]);
 		}

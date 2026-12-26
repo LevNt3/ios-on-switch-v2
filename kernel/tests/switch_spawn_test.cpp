@@ -8,9 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
+
+#include "kernel/tests/test_text.h"
 
 #include "spawnattr_12377.h"
 
@@ -24,6 +24,7 @@ static int copyin(user_addr_t uaddr, void *kaddr, size_t len)
 
 #include <switch/spawn.h>
 
+using switch_ios::test::ReadRunfile;
 using testing::HasSubstr;
 
 namespace {
@@ -69,14 +70,6 @@ Darwin27Block LaunchdRelaunch()
     block.put<uint32_t>(0xc0, 8000);
     block.put<uint32_t>(0xc4, 64);
     return block;
-}
-
-std::string Text(const char *path)
-{
-    std::ifstream file(path, std::ios::binary);
-    std::stringstream text;
-    text << file.rdbuf();
-    return text.str();
 }
 
 TEST(SwitchSpawn, Darwin27FieldsLandInThisKernelsFields)
@@ -149,7 +142,7 @@ TEST(SwitchSpawn, AnUnknownLayoutIsRefused)
 
 TEST(SwitchSpawn, PosixSpawnReadsTheAttributesThroughTheHook)
 {
-    const std::string source = Text(KERN_EXEC_12377);
+    const std::string source = ReadRunfile(KERN_EXEC_12377);
     EXPECT_THAT(source, HasSubstr("#include <switch/spawn.h>\n"));
     EXPECT_THAT(source,
                 HasSubstr("switch_spawn_copyin_attr(px_args.attrp, px_args.attr_size, &px_sa, px_sa_offset)) != 0) {"));

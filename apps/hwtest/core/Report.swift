@@ -101,7 +101,7 @@ public struct Report: Codable, Equatable {
     public let schema: Int
     public private(set) var run: Run
     /// What was running: iOS build, kernel, boot, the app's own image (DeviceInfo.identity).
-    public let identity: [String: String]
+    public private(set) var identity: [String: String]
     public private(set) var summary: Summary
     public private(set) var results: [Entry]
     public private(set) var resumptions: [Resumption]?
@@ -188,6 +188,11 @@ public struct Report: Codable, Equatable {
     public mutating func cancel(at date: Date) {
         finish(at: date)
         run.status = .cancelled
+    }
+
+    public mutating func populateIdentity(_ values: [String: String]) {
+        guard identity.isEmpty, !values.isEmpty else { return }
+        identity = values
     }
 
     public mutating func resume(bootUUID: String, at date: Date, identity: [String: String]) {

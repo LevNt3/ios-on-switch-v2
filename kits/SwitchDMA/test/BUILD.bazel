@@ -26,60 +26,45 @@ host_test(
 
 host_shims(
     name = "kernel",
-    headers = ["IOKit/IOBufferMemoryDescriptor.h"],
-    stubs = "switch_dma_stubs.h",
-    deps = [":dcache_recorder"],
-)
-
-host_library(
-    name = "buffer",
-    srcs = [
-        "//kits/SwitchDMA:SwitchDMABuffer.cpp",
-        "//kits/SwitchDMA:SwitchDMAOrder.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    hdrs = ["//kits/SwitchDMA:SwitchDMABuffer.h"],
-    force_includes = ["dcache_recorder.h"],
-    deps = [":kernel"],
-)
-
-host_test(
-    name = "switch_dma_buffer_test",
-    srcs = ["switch_dma_buffer_test.cpp"],
-    deps = [
-        ":buffer",
-        ":kernel",
-    ],
-)
-
-host_shims(
-    name = "pages_kernel",
     headers = [
         "IOKit/IOBufferMemoryDescriptor.h",
         "IOKit/IOLib.h",
     ],
-    stubs = "switch_dma_pages_stubs.h",
-    deps = [":dcache_recorder"],
+    stubs = "switch_dma_stubs.h",
+    deps = [
+        ":dcache_recorder",
+        "//kits/SwitchTestStubs",
+    ],
 )
 
 host_library(
-    name = "pages",
+    name = "dma",
     srcs = [
-        "//kits/SwitchDMA:SwitchDMAPages.cpp",
+        "//kits/SwitchDMA:SwitchDMABuffer.cpp",
         "//kits/SwitchDMA:SwitchDMAOrder.h",
+        "//kits/SwitchDMA:SwitchDMAPages.cpp",
         "//kits/SwitchDMA:SwitchDcache.h",
         "//kits/SwitchDMA:SwitchHwPage.h",
+        "//kits/SwitchDMA:SwitchSlab4M.cpp",
     ],
-    hdrs = ["//kits/SwitchDMA:SwitchDMAPages.h"],
+    hdrs = [
+        "//kits/SwitchDMA:SwitchDMABuffer.h",
+        "//kits/SwitchDMA:SwitchDMAPages.h",
+        "//kits/SwitchDMA:SwitchSlab4M.h",
+    ],
     force_includes = ["dcache_recorder.h"],
-    deps = [":pages_kernel"],
+    deps = [":kernel"],
 )
 
-host_test(
-    name = "switch_dma_pages_test",
-    srcs = ["switch_dma_pages_test.cpp"],
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"],
     deps = [
-        ":pages",
-        ":pages_kernel",
+        ":dma",
+        ":kernel",
     ],
-)
+) for name in [
+    "switch_dma_buffer_test",
+    "switch_dma_pages_test",
+    "switch_slab4m_test",
+]]

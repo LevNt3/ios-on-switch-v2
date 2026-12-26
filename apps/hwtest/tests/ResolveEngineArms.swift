@@ -185,11 +185,10 @@ extension ResolveTwodTest {
             draw(commands, Self.storePass(ms, load: .clear), scene.state)
             let e = commands.makeRenderCommandEncoder(descriptor: Self.storePass(grid.texture, load: .dontCare))!
             e.setRenderPipelineState(spread)
-            var corners = GPU.fullScreen, count = UInt32(n)
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
+            var count = UInt32(n)
             e.setFragmentTexture(ms, index: 0)
             e.setFragmentBytes(&count, length: 4, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(e)
             e.endEncoding()
             let blit = commands.makeBlitCommandEncoder()!
             try Self.probeCall(commands, Self.engineSelector, op as NSDictionary)
@@ -203,10 +202,7 @@ extension ResolveTwodTest {
     }
 
     static func storePass(_ texture: MTLTexture, load: MTLLoadAction) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
-        pass.colorAttachments[0].loadAction = load
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(texture, load: load)
         return pass
     }
 
@@ -216,10 +212,8 @@ extension ResolveTwodTest {
     ) {
         let e = commands.makeRenderCommandEncoder(descriptor: pass)!
         e.setRenderPipelineState(state)
-        var corners = GPU.fullScreen
-        e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
         e.setFragmentTexture(texture, index: 0)
-        e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        GPU.drawQuad(e)
         e.endEncoding()
     }
 
@@ -241,11 +235,13 @@ extension ResolveTwodTest {
         let alignment = max(256, gpu.device.minimumLinearTextureAlignment(for: format.pixelFormat))
         let row = (packed + alignment - 1) / alignment * alignment
         let backing = try gpu.buffer(row * height)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format.pixelFormat, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            format.pixelFormat,
+            width,
+            height,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.storageMode = .shared
-        descriptor.usage = [.renderTarget, .shaderRead]
         guard let texture = backing.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: row) else {
             throw TestFailure("a pitch \(format.name) texture over a shared buffer was not made")
         }

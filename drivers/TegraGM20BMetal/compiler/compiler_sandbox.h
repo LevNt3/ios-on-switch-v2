@@ -7,7 +7,13 @@
 
 namespace switch_compiler {
 
-// False with `why`: the kernel did not take the profile (the compiler then runs without it and says so)
-bool enterSandbox(const std::string &storeRoot, std::string &why);
+enum class SandboxResult {
+    Entered,
+    Unsupported,
+    Failed,
+};
+
+// Failed with `why`: the kernel did not take the profile (the compiler then runs without it and says so)
+SandboxResult enterSandbox(const std::string &storeRoot, std::string &why);
 
 }  // namespace switch_compiler

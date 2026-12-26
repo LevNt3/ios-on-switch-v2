@@ -29,34 +29,73 @@ constexpr uint32_t kUnclaimedLimit = 1000;  // mailbox interrupts in a row with 
 bool gRemoteWake;  // the PMC's sleepwalk holds pad 0 for this SC7 (switchxhci_sleep's thread only)
 }  // namespace
 
-// SC7 (switchxhci_sleep): entering, nothing may read the block until it is back, so the mailbox line goes off; leaving,
-// after the block is powered and its firmware runs again, the mailbox line comes back.
-IOReturn SwitchXHCI::systemSleep(bool entering)
+// SC7 (switchxhci_sleep): entering, nothing may read the block until it is back, so the mailbox line goes off before
+// sleepwalk and context save; leaving, after the block is powered and its firmware runs again, the mailbox line comes
+// back.
+IOReturn SwitchXHCI::systemSleep(bool entering, bool suspend)
 {
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE))
+        return kIOReturnAborted;
     if (entering) {
-        mailbox->disable();
+        __atomic_store_n(&asleep, true, __ATOMIC_RELEASE);
+        if (lostPowerCall)
+            (void)thread_call_cancel(lostPowerCall);
+        if (mailbox)
+            mailbox->disable();
         if (mboxReplyTimer)
             mboxReplyTimer->cancelTimeout();
-        if (xusb_mbox_deferred_cancel(&deferredReply))
+        if (xusb_mbox_deferred_cancel(&deferredReply) && commandGate)
             commandGate->commandWakeup(&deferredReply, false);
-        if (xusb_mbox_wait_abandon(&commandWait))
+        if (xusb_mbox_wait_abandon(&commandWait) && commandGate)
             commandGate->commandWakeup(&commandWait);
+        if (suspend) {
+            gRemoteWake = gHost.armRemoteWake(gHost.otgPort());
+            gHost.saveContext();
+        }
         gHost.lostPower();
+        if (commandGate)
+            commandGate->commandWakeup(&commandBusy, false);
         // AppleUSBXHCI's Sleep (1) keeps its saved state for the restore; from Off (0) it raises through a reset.
         constexpr unsigned long kSavedPowerState = 1;
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(regLock);
         __atomic_store_n(&stateLost, hold.held && getPowerState() == kSavedPowerState, __ATOMIC_RELEASE);
         xusb_hold_lost(&hold);
+        IOSimpleLockUnlockEnableInterrupt(regLock, irq);
     } else {
         unclaimed = 0;
-        mailbox->enable();
+        __atomic_store_n(&asleep, false, __ATOMIC_RELEASE);
+        if (mailbox)
+            mailbox->enable();
     }
     return kIOReturnSuccess;
 }
 
-// AppleUSBXHCIARM's hibernate power loss (24B119 0xfffffff009ca462c): as the system wakes, a controller whose saved
-// state SC7 took is reported as having lost power (hardware exception 0x100), on AppleUSBXHCI's work loop. The exception
-// is only queued for a thread call, so the raise before it still restores; its CRS keeps being answered with SRE
-// (xusb_hold) so that the raise cannot run a falcon with nothing in it. Both codes go to the one recovery through Off.
+// Reports SC7 power loss (hardware exception 0x100) on AppleUSBXHCI's work loop from a kernel thread call rather than
+// synchronously inside powerStateWillChangeTo on IOPM's thread.
+void SwitchXHCI::notifyLostPower()
+{
+    if (lostPowerCall && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && !__atomic_load_n(&asleep, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&stateLost, __ATOMIC_ACQUIRE)) {
+        thread_call_enter(lostPowerCall);
+    }
+}
+
+void SwitchXHCI::reportLostPower(thread_call_param_t owner, thread_call_param_t)
+{
+    auto *self = static_cast<SwitchXHCI *>(owner);
+    if (__atomic_load_n(&self->stopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&self->asleep, __ATOMIC_ACQUIRE) ||
+        !__atomic_exchange_n(&self->stateLost, false, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    const auto lostPower = [](OSObject *target, void *, void *, void *, void *) {
+        constexpr uint32_t kLostPower = 0x100;
+        static_cast<SwitchXHCI *>(target)->hardwareException(kLostPower);
+        return kIOReturnSuccess;
+    };
+    if (IOWorkLoop *wl = self->getWorkLoop())
+        wl->runAction(lostPower, self);
+}
+
 IOReturn SwitchXHCI::powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
                                             IOService *whatDevice)
 {
@@ -67,17 +106,7 @@ IOReturn SwitchXHCI::powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigne
         if (stateNumber != 0)
             __atomic_store_n(&powerState, static_cast<uint32_t>(stateNumber), __ATOMIC_RELEASE);
     }
-    const IOReturn result = AppleUSBXHCI::powerStateWillChangeTo(capabilities, stateNumber, whatDevice);
-    if (whatDevice == getPMRootDomain() && !(capabilities & kIOPMSleepCapability) &&
-        __atomic_exchange_n(&stateLost, false, __ATOMIC_ACQ_REL)) {
-        const auto lostPower = [](OSObject *owner, void *, void *, void *, void *) {
-            constexpr uint32_t kLostPower = 0x100;
-            static_cast<SwitchXHCI *>(owner)->hardwareException(kLostPower);
-            return kIOReturnSuccess;
-        };
-        getWorkLoop()->runAction(lostPower, this);
-    }
-    return result;
+    return AppleUSBXHCI::powerStateWillChangeTo(capabilities, stateNumber, whatDevice);
 }
 
 // AppleUSBXHCI logs nothing when its power state change succeeds: development builds say which one it made.
@@ -106,8 +135,6 @@ bool SwitchXHCI::mailboxFilter(OSObject *owner, IOFilterInterruptEventSource *)
     auto *self = static_cast<SwitchXHCI *>(owner);
     if (gHost.takeMailboxInterrupt()) {
         self->unclaimed = 0;
-        __atomic_store_n(&self->mailboxInterrupts, __atomic_load_n(&self->mailboxInterrupts, __ATOMIC_RELAXED) + 1u,
-                         __ATOMIC_RELAXED);
         return true;
     }
     if (++self->unclaimed < kUnclaimedLimit)
@@ -165,30 +192,55 @@ void SwitchXHCI::mboxReplyFired(OSObject *owner, IOTimerEventSource *)
 
 // tegraLoop's gate held (runAction). The firmware takes a command either by an answer (ACK or NAK, by mailboxAction) or by
 // releasing the mailbox, which raises nothing (XusbMailbox.h): the sender sleeps on the answer with the gate open to
-// mailboxAction, and looks at the owner after 1 ms and at tegra_xusb_mbox_send's 250 ms deadline, an error path only.
+// mailboxAction, waking on geometric intervals up to tegra_xusb_mbox_send's 250 ms deadline.
 bool SwitchXHCI::sendCommand(uint32_t cmd, uint32_t data)
 {
     constexpr uint32_t kFirstLookMs = 1;
     constexpr uint32_t kAnswerMs = 250;
+    constexpr unsigned kMaxLooks = 8;
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || !commandGate)
+        return false;
+    while (commandBusy && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) && gHost.powered())
+        commandGate->commandSleep(&commandBusy, THREAD_UNINT);
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || !gHost.powered())
+        return false;
+
+    struct BusyGuard {
+        bool &busy;
+        IOCommandGate *gate;
+
+        ~BusyGuard()
+        {
+            busy = false;
+            if (gate)
+                gate->commandWakeup(&busy, true);
+        }
+    } guard{commandBusy, commandGate};
+
+    commandBusy = true;
     if (deferredReply.pending) {
         constexpr uint32_t kDeferredWaitMs = 5;
         uint64_t waitDeadline = 0;
         clock_interval_to_deadline(kDeferredWaitMs, kMillisecondScale, &waitDeadline);
-        while (deferredReply.pending &&
+        while (deferredReply.pending && !__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) &&
                commandGate->commandSleep(&deferredReply, waitDeadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
         }
     }
+    if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || !gHost.powered())
+        return false;
     xusb_mbox_wait_begin(&commandWait, cmd);
     if (!gHost.sendMailbox(cmd, data)) {
         (void)xusb_mbox_wait_end(&commandWait);
         IOLog("SwitchUSB: falcon mailbox busy for command %u (owner %u)\n", cmd, gHost.mailboxOwner());
         return false;
     }
-    uint64_t looks[2] = {};
-    clock_interval_to_deadline(kFirstLookMs, kMillisecondScale, &looks[0]);
-    clock_interval_to_deadline(kAnswerMs, kMillisecondScale, &looks[1]);
+    uint32_t offsets[kMaxLooks] = {};
+    const unsigned lookCount = xusb_mbox_look_offsets(kFirstLookMs, kAnswerMs, offsets, kMaxLooks);
+    uint64_t looks[kMaxLooks] = {};
+    for (unsigned i = 0; i < lookCount; ++i)
+        clock_interval_to_deadline(offsets[i], kMillisecondScale, &looks[i]);
     const xusb_mbox_outcome outcome = xusb::awaitAnswer(
-        commandWait,
+        commandWait, lookCount,
         [this, &looks](unsigned look) {
             return commandGate->commandSleep(&commandWait, looks[look], THREAD_UNINT) != THREAD_TIMED_OUT;
         },
@@ -249,16 +301,15 @@ void switchxhci_describe(char *buffer, size_t size)
 // with the reason instead.
 void switchxhci_sleep(bool entering)
 {
-    SwitchXHCI *controller = __atomic_load_n(&SwitchXHCI::running, __ATOMIC_ACQUIRE);
+    SwitchXHCI *controller = SwitchXHCI::retainRunning();
     if (!controller)
         return;
     const auto gated = [](OSObject *owner, void *down, void *, void *, void *) {
-        return static_cast<SwitchXHCI *>(owner)->systemSleep(down != nullptr);
+        return static_cast<SwitchXHCI *>(owner)->systemSleep(down != nullptr, down != nullptr);
     };
     if (entering) {
-        gRemoteWake = gHost.armRemoteWake(gHost.otgPort());
-        gHost.saveContext();
         controller->tegraWorkLoop()->runAction(gated, controller, controller);
+        controller->release();
         return;
     }
     if (gRemoteWake) {
@@ -273,6 +324,22 @@ void switchxhci_sleep(bool entering)
     controller->tegraWorkLoop()->runAction(gated, controller, nullptr);
     if (!controller->enableMessages())
         IOLog("SwitchUSB: XUSB falcon did not take MSG_ENABLED after SC7\n");
+    controller->notifyLostPower();
+    controller->release();
+}
+
+// Shut Down and Restart: the Tegra side quiet as for SC7, with pad 0 left to the XUSB (nothing wakes a halt).
+void switchxhci_halt()
+{
+    SwitchXHCI *controller = SwitchXHCI::retainRunning();
+    if (!controller)
+        return;
+    controller->tegraWorkLoop()->runAction(
+        [](OSObject *owner, void *, void *, void *, void *) {
+            return static_cast<SwitchXHCI *>(owner)->systemSleep(true);
+        },
+        controller);
+    controller->release();
 }
 
 // tegra_xhci_id_work's host branch on T210: the SuperSpeed port's PP off, then RESET_SSPI, with the controller running
@@ -352,26 +419,35 @@ bool SwitchXHCI::resetSuperSpeed()
 
 void switchxhci_superspeed_reset_due()
 {
-    SwitchXHCI *controller = __atomic_load_n(&SwitchXHCI::running, __ATOMIC_ACQUIRE);
-    if (controller)
+    SwitchXHCI *controller = SwitchXHCI::retainRunning();
+    if (controller) {
         controller->superSpeedResetDue();
+        controller->release();
+    }
 }
 
 bool switchxhci_superspeed_reset_owed()
 {
-    const SwitchXHCI *controller = __atomic_load_n(&SwitchXHCI::running, __ATOMIC_ACQUIRE);
-    return controller != nullptr && controller->superSpeedResetOwed();
+    SwitchXHCI *controller = SwitchXHCI::retainRunning();
+    const bool owed = controller != nullptr && controller->superSpeedResetOwed();
+    if (controller)
+        controller->release();
+    return owed;
 }
 
 bool switchxhci_reset_superspeed()
 {
-    SwitchXHCI *controller = __atomic_load_n(&SwitchXHCI::running, __ATOMIC_ACQUIRE);
-    return controller == nullptr || controller->resetSuperSpeed();
+    SwitchXHCI *controller = SwitchXHCI::retainRunning();
+    if (!controller)
+        return true;
+    const bool done = controller->resetSuperSpeed();
+    controller->release();
+    return done;
 }
 
 IOService *switchxhci_copy_root_device()
 {
-    SwitchXHCI *controller = __atomic_load_n(&SwitchXHCI::running, __ATOMIC_ACQUIRE);
+    SwitchXHCI *controller = SwitchXHCI::retainRunning();
     IORegistryIterator *it =
         controller ? IORegistryIterator::iterateOver(controller, gIOServicePlane, kIORegistryIterateRecursively)
                    : nullptr;
@@ -381,20 +457,27 @@ IOService *switchxhci_copy_root_device()
             auto *candidate = OSDynamicCast(IOService, entry);
             if (!candidate || candidate->isInactive())
                 continue;
-            if (candidate->metaCast("IOUSBHostDevice") || candidate->metaCast("IOUSBHostInterface"))
+            if (candidate->metaCast("IOUSBHostDevice") || candidate->metaCast("IOUSBHostInterface")) {
+                candidate->retain();
+                if (device)
+                    device->release();
                 device = candidate;
+            }
         }
-        if (device)
-            device->retain();
         it->release();
     }
+    if (controller)
+        controller->release();
     return device;
 }
 
 bool switchxhci_is_off()
 {
-    const SwitchXHCI *controller = __atomic_load_n(&SwitchXHCI::running, __ATOMIC_ACQUIRE);
-    return controller == nullptr || controller->isOff();
+    SwitchXHCI *controller = SwitchXHCI::retainRunning();
+    const bool off = controller == nullptr || controller->isOff();
+    if (controller)
+        controller->release();
+    return off;
 }
 
 bool switchxhci_remote_wake_armed()

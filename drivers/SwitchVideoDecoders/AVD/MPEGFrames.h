@@ -42,7 +42,11 @@ NVDECInput *mpeg_frames_input(MPEGFrames *f);
 // Appends `size` bytes of bitstream (reset first when `reset`); -1 when the input buffer cannot grow to hold them.
 int mpeg_frames_append(MPEGFrames *f, const uint8_t *data, size_t size, bool reset);
 
-void mpeg_frames_entry(TegraNVDECSubmit *s, uint16_t method, uint16_t kind, uint32_t value, uint32_t offset);
+static inline void mpeg_frames_entry(TegraNVDECSubmit *s, uint16_t method, uint16_t kind, uint32_t value,
+                                     uint32_t offset)
+{
+    nvdec_submit_entry(s, method, kind, value, offset);
+}
 // The input relocations (bitstream, status) and the three picture slots.
 void mpeg_frames_bind(MPEGFrames *f, TegraNVDECSubmit *s, int current, int past, int future);
 // Submits with AWAKEN last: the job's fence, or -2 when it was refused. `clean` names an extra range the CPU wrote (or

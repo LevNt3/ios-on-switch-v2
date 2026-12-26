@@ -117,54 +117,47 @@ struct f16 {
     int nvs;
     uint32_t g[2]; /* GPR temporaries */
     uint32_t gspill;
+    uint32_t redzone;
 };
 
 static int f16_begin(struct f16 *f, uint32_t *out, int max, uint64_t stub_pc, uint32_t vavoid, int nv, uint32_t dead,
-                     uint32_t vdead, uint32_t gavoid, int ng)
+                     uint32_t vdead, uint32_t gavoid, int ng, uint32_t redzone)
 {
     f->e = (struct emit){out, 0, max, stub_pc};
     f->nv = nv;
     f->nvs = 0;
     f->gspill = 0;
+    f->redzone = redzone;
     if (ng && pick_scratch(dead, gavoid | XMASK(18) | XMASK(29) | XMASK(30), ng, f->g, &f->gspill) < 0) {
         return -1;
     }
     if (nv && pick_vtemps_dead(vdead, vavoid, nv, f->v, f->vs, &f->nvs) < 0) {
         return -1;
     }
-    emit_spill(&f->e, f->gspill, true);
-    nv = f->nvs;
-    if (nv) {
-        /* below the GPR frame if there is one (that one already skipped the red zone) */
-        uint32_t frame = (f->gspill ? 0 : REDZONE) + 16u * (uint32_t)((nv + 1) & ~1);
-        const uint32_t *v = f->vs;
-        put(&f->e, nv >= 2 ? 0xAD800000u | ((((uint32_t)(-(int32_t)frame / 16)) & 0x7F) << 15) | (v[1] << 10) |
-                                 (31u << 5) | v[0]
-                           : 0x3C800C00u | ((((uint32_t)(-(int32_t)frame)) & 0x1FF) << 12) | (31u << 5) | v[0]);
-        for (int i = 2; i < nv; i += 2) {
-            put(&f->e, i + 1 < nv ? 0xAD000000u | ((uint32_t)i << 15) | (v[i + 1] << 10) | (31u << 5) | v[i]
-                                  : 0x3D800000u | ((uint32_t)i << 10) | (31u << 5) | v[i]);
-        }
-    }
+    emit_spill(&f->e, f->gspill, true, redzone);
+    emit_vspill(&f->e, f->vs, f->nvs, true, f->gspill ? 0u : redzone);
     return 0;
 }
 
 static int f16_end(struct f16 *f, bool shared, uint64_t ret_pc)
 {
-    int nv = f->nvs;
-    const uint32_t *v = f->vs;
-    if (nv) {
-        uint32_t frame = (f->gspill ? 0 : REDZONE) + 16u * (uint32_t)((nv + 1) & ~1);
-        for (int i = 2; i < nv; i += 2) {
-            put(&f->e, i + 1 < nv ? 0xAD400000u | ((uint32_t)i << 15) | (v[i + 1] << 10) | (31u << 5) | v[i]
-                                  : 0x3DC00000u | ((uint32_t)i << 10) | (31u << 5) | v[i]);
-        }
-        put(&f->e, nv >= 2 ? 0xACC00000u | (((frame / 16) & 0x7F) << 15) | (v[1] << 10) | (31u << 5) | v[0]
-                           : 0x3CC00400u | ((frame & 0x1FF) << 12) | (31u << 5) | v[0]);
-    }
-    emit_spill(&f->e, f->gspill, false);
+    emit_vspill(&f->e, f->vs, f->nvs, false, f->gspill ? 0u : f->redzone);
+    emit_spill(&f->e, f->gspill, false, f->redzone);
     emit_ret(&f->e, shared, ret_pc);
     return f->e.n;
+}
+
+static void f16_emit_movi_imm(struct emit *e, uint32_t base, uint32_t d, uint32_t imm8)
+{
+    uint32_t bits = decode_fp8_f16(imm8), lo = bits & 0xFFu, hi = bits >> 8;
+    if (lo) {
+        put(e, base | (BITS(lo, 7, 5) << 16) | (BITS(lo, 4, 0) << 5) | d);
+        if (hi) {
+            put(e, (base | 0x3000u) | (BITS(hi, 7, 5) << 16) | (BITS(hi, 4, 0) << 5) | d);
+        }
+    } else {
+        put(e, (base | 0x2000u) | (BITS(hi, 7, 5) << 16) | (BITS(hi, 4, 0) << 5) | d);
+    }
 }
 
 enum f16_narrow {
@@ -251,12 +244,30 @@ static void f16_vec1(struct f16 *f, bool q, uint32_t op4s, int widen, enum f16_n
  * fused ops in double: op2d is the .2d word. acc: Vd is also an input (FMLA/FMLS). elem_idx >= 0: Vm[elem_idx]
  * duplicated and widened once into Y. Outputs stay in T/R until the final FCVTN{2} so aliasing d with n or m is safe.
  */
+static int f16_fused_extra(uint32_t vdead, uint32_t vav, int base_nv, bool acc, int elem_idx)
+{
+    int avail = __builtin_popcount(vdead & ~vav);
+    if (avail <= base_nv) {
+        return 0;
+    }
+    int max_extra = 1 + (elem_idx < 0 ? 1 : 0) + (acc ? 1 : 0);
+    int extra = avail - base_nv;
+    return extra > max_extra ? max_extra : extra;
+}
+
 static void f16_fused(struct f16 *f, bool q, uint32_t op2d, bool acc, int elem_idx, uint32_t d, uint32_t n, uint32_t m)
 {
     int vk = 0;
     uint32_t X = f->v[vk++], Y = f->v[vk++], T = f->v[vk++];
     uint32_t Z = acc ? f->v[vk++] : X;
     uint32_t R = q ? f->v[vk++] : T;
+    int extra = f->nv - vk;
+    bool keep_x = extra >= 1;
+    uint32_t X4 = keep_x ? f->v[vk++] : X;
+    bool keep_y = elem_idx < 0 && extra >= 2;
+    uint32_t Y4 = keep_y ? f->v[vk++] : Y;
+    bool keep_z = acc && extra >= (elem_idx < 0 ? 3 : 2);
+    uint32_t Z4 = keep_z ? f->v[vk++] : Z;
     if (elem_idx >= 0) {
         put(&f->e, f_dup_h(Y, m, (uint32_t)elem_idx));
         put(&f->e, f_fcvtl(false, Y, Y));
@@ -265,16 +276,31 @@ static void f16_fused(struct f16 *f, bool q, uint32_t op2d, bool acc, int elem_i
     for (int half = q ? 1 : 0; half >= 0; half--) {
         bool hi = half == 1;
         uint32_t res = hi ? R : T;
+        if (keep_x) {
+            put(&f->e, f_fcvtl(hi, X4, n));
+        }
+        if (keep_y) {
+            put(&f->e, f_fcvtl(hi, Y4, m));
+        }
+        if (keep_z) {
+            put(&f->e, f_fcvtl(hi, Z4, d));
+        }
         for (int pair = 0; pair < 2; pair++) {
-            put(&f->e, f_fcvtl(hi, X, n));
-            put(&f->e, f_fcvtl_d(pair, X, X));
+            if (!keep_x) {
+                put(&f->e, f_fcvtl(hi, X, n));
+            }
+            put(&f->e, f_fcvtl_d(pair, X, X4));
             if (elem_idx < 0) {
-                put(&f->e, f_fcvtl(hi, Y, m));
-                put(&f->e, f_fcvtl_d(pair, Y, Y));
+                if (!keep_y) {
+                    put(&f->e, f_fcvtl(hi, Y, m));
+                }
+                put(&f->e, f_fcvtl_d(pair, Y, Y4));
             }
             if (acc) {
-                put(&f->e, f_fcvtl(hi, Z, d));
-                put(&f->e, f_fcvtl_d(pair, Z, Z));
+                if (!keep_z) {
+                    put(&f->e, f_fcvtl(hi, Z, d));
+                }
+                put(&f->e, f_fcvtl_d(pair, Z, Z4));
             }
             put(&f->e, f_regs(op2d, Z, X, Y));
             put(&f->e, f_fcvtxn(pair, res, Z));
@@ -303,7 +329,7 @@ static void f16_across(struct f16 *f, bool q, uint32_t opv4s, uint32_t ops, uint
 }
 
 static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, uint32_t vdead, bool shared,
-                     uint32_t *out, int max)
+                     uint32_t redzone, uint32_t *out, int max)
 {
     uint32_t d = BITS(w, 4, 0), n = BITS(w, 9, 5), m = BITS(w, 20, 16), a = BITS(w, 14, 10);
     uint32_t vav = (1u << d) | (1u << n) | (1u << m);
@@ -314,9 +340,10 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
     if ((w & 0x7FE00000u) == 0x1EE00000u || (w & 0x7FE00000u) == 0x1EC00000u || (w & 0xFFC00000u) == 0x1FC00000u) {
         if ((w & 0xFFC00000u) == 0x1FC00000u) {
             /* FMADD/FMSUB/FNMADD/FNMSUB Hd, Hn, Hm, Ha: in double */
-            if (f16_begin(&f, out, max, stub_pc, vav | (1u << a), 3, dead, vdead, 0, 0) < 0)
+            bool reuse_d = d != n && d != m && d != a;
+            if (f16_begin(&f, out, max, stub_pc, vav | (1u << a), reuse_d ? 2 : 3, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
-            uint32_t x = f.v[0], y = f.v[1], z = f.v[2];
+            uint32_t x = reuse_d ? d : f.v[0], y = reuse_d ? f.v[0] : f.v[1], z = reuse_d ? f.v[1] : f.v[2];
             put(&f.e, f_cvt_d_h(x, n));
             put(&f.e, f_cvt_d_h(y, m));
             put(&f.e, f_cvt_d_h(z, a));
@@ -333,21 +360,31 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
         if ((w & 0xFFE07C00u) == 0x1EE04000u) {
             /* 1-source: opcode in 20:15 */
             uint32_t opc = BITS(w, 20, 15);
+            uint32_t vav1 = (1u << d) | (1u << n);
             if (opc == 0) { /* FMOV Hd, Hn */
-                if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+                if (f16_begin(&f, out, max, stub_pc, vav1, 0, dead, vdead, 0, 0, redzone) < 0)
                     return -1;
                 f_isolate_h(&f.e, d, n);
                 return f16_end(&f, shared, ret_pc);
             }
             if (opc == 1) { /* FABS Hd, Hn */
-                if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+                if (f16_begin(&f, out, max, stub_pc, vav1, 0, dead, vdead, 0, 0, redzone) < 0)
                     return -1;
                 put(&f.e, f_dup_hs(d, n, 0));
                 put(&f.e, 0x2F04B400u | d); /* bic vd.4h, #0x80, lsl #8 */
                 return f16_end(&f, shared, ret_pc);
             }
             if (opc == 2) { /* FNEG Hd, Hn: raw bits */
-                if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 1) < 0)
+                if ((vdead & ~vav1) != 0) {
+                    if (f16_begin(&f, out, max, stub_pc, vav1, 1, dead, vdead, 0, 0, redzone) < 0)
+                        return -1;
+                    uint32_t vt = f.v[0];
+                    put(&f.e, 0x0F04A400u | vt);                        /* movi vt.4h, #0x80, lsl #8 */
+                    put(&f.e, 0x2E201C00u | (vt << 16) | (n << 5) | d); /* eor vd.8b, vn.8b, vt.8b */
+                    f_isolate_h(&f.e, d, d);
+                    return f16_end(&f, shared, ret_pc);
+                }
+                if (f16_begin(&f, out, max, stub_pc, vav1, 0, dead, vdead, 0, 1, redzone) < 0)
                     return -1;
                 uint32_t g = f.g[0];
                 put(&f.e, 0x1E260000u | (n << 5) | g); /* fmov wg, sn */
@@ -357,7 +394,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
                 return f16_end(&f, shared, ret_pc);
             }
             if (opc == 3 || (opc >= 8 && opc <= 15 && opc != 13)) { /* FSQRT, FRINT* */
-                if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+                if (f16_begin(&f, out, max, stub_pc, vav1, 0, dead, vdead, 0, 0, redzone) < 0)
                     return -1;
                 put(&f.e, f_cvt_s_h(d, n));
                 put(&f.e, (w & ~0x00C003FFu) | (d << 5) | d);
@@ -366,10 +403,10 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             }
             return -1;
         }
-        if ((w & 0xFFE03C00u) == 0x1EE02000u) {
-            /* FCMP/FCMPE Hn, Hm|#0 */
-            bool zero = BIT(w, 3);
-            if (f16_begin(&f, out, max, stub_pc, vav, zero ? 1 : 2, dead, vdead, 0, 0) < 0)
+        if ((w & 0xFFE03C00u) == 0x1EE02000u || (w & 0xFFE00C00u) == 0x1EE00400u) {
+            /* FCMP/FCMPE (zero when bit 3 set) and FCCMP/FCCMPE */
+            bool zero = ((w & 0xFFE03C00u) == 0x1EE02000u) && BIT(w, 3);
+            if (f16_begin(&f, out, max, stub_pc, vav, zero ? 1 : 2, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             put(&f.e, f_cvt_s_h(f.v[0], n));
             if (!zero)
@@ -377,18 +414,9 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             put(&f.e, (w & ~0x00C003E0u & ~0x001F0000u) | (f.v[0] << 5) | (zero ? 0 : f.v[1] << 16));
             return f16_end(&f, shared, ret_pc);
         }
-        if ((w & 0xFFE00C00u) == 0x1EE00400u) {
-            /* FCCMP/FCCMPE */
-            if (f16_begin(&f, out, max, stub_pc, vav, 2, dead, vdead, 0, 0) < 0)
-                return -1;
-            put(&f.e, f_cvt_s_h(f.v[0], n));
-            put(&f.e, f_cvt_s_h(f.v[1], m));
-            put(&f.e, (w & ~0x00C003E0u & ~0x001F0000u) | (f.v[0] << 5) | (f.v[1] << 16));
-            return f16_end(&f, shared, ret_pc);
-        }
         if ((w & 0xFFE00C00u) == 0x1EE00C00u) {
             /* FCSEL Hd, Hn, Hm, cond: select the raw single, then keep only its low 16 bits */
-            if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+            if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             put(&f.e, w & ~0x00C00000u);
             f_isolate_h(&f.e, d, d);
@@ -396,22 +424,9 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
         }
         if ((w & 0xFFE01FE0u) == 0x1EE01000u) {
             /* FMOV Hd, #imm8 */
-            uint32_t imm8 = BITS(w, 20, 13);
-            uint32_t b6 = BIT(imm8, 6);
-            uint32_t bits = (BIT(imm8, 7) << 15) | ((b6 ^ 1) << 14) | ((b6 ? 3u : 0u) << 12) |
-                            (BITS(imm8, 5, 4) << 10) | (BITS(imm8, 3, 0) << 6);
-            uint32_t lo = bits & 0xFF, hi = bits >> 8;
-            if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+            if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
-            if (lo) {
-                put(&f.e, 0x0F000400u | (BITS(lo, 7, 5) << 16) | (BITS(lo, 4, 0) << 5) | d); /* movi vd.2s, #lo */
-                if (hi)
-                    put(&f.e,
-                        0x0F003400u | (BITS(hi, 7, 5) << 16) | (BITS(hi, 4, 0) << 5) | d); /* orr vd.2s, #hi, lsl #8 */
-            } else {
-                put(&f.e,
-                    0x0F002400u | (BITS(hi, 7, 5) << 16) | (BITS(hi, 4, 0) << 5) | d); /* movi vd.2s, #hi, lsl #8 */
-            }
+            f16_emit_movi_imm(&f.e, 0x0F000400u, d, BITS(w, 20, 13));
             put(&f.e, f_fmov_ss(d, d));
             return f16_end(&f, shared, ret_pc);
         }
@@ -420,12 +435,22 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             uint32_t opc = BITS(w, 15, 12);
             if (opc > 8)
                 return -1;
-            if (f16_begin(&f, out, max, stub_pc, vav, 2, dead, vdead, 0, 0) < 0)
+            if (n == m) {
+                if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0, redzone) < 0)
+                    return -1;
+                put(&f.e, f_cvt_s_h(d, n));
+                put(&f.e, f_regs(w & ~0x00C00000u, d, d, d));
+                put(&f.e, f_cvt_h_s(d, d));
+                return f16_end(&f, shared, ret_pc);
+            }
+            bool reuse_d = d != n && d != m;
+            if (f16_begin(&f, out, max, stub_pc, vav, reuse_d ? 1 : 2, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
-            put(&f.e, f_cvt_s_h(f.v[0], n));
-            put(&f.e, f_cvt_s_h(f.v[1], m));
-            put(&f.e, f_regs(w & ~0x00C00000u, f.v[0], f.v[0], f.v[1]));
-            put(&f.e, f_cvt_h_s(d, f.v[0]));
+            uint32_t sn = reuse_d ? d : f.v[0], sm = reuse_d ? f.v[0] : f.v[1];
+            put(&f.e, f_cvt_s_h(sn, n));
+            put(&f.e, f_cvt_s_h(sm, m));
+            put(&f.e, f_regs(w & ~0x00C00000u, sn, sn, sm));
+            put(&f.e, f_cvt_h_s(d, sn));
             return f16_end(&f, shared, ret_pc);
         }
         return -1;
@@ -436,13 +461,13 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             uint32_t rmode = BITS(w, 20, 19), opc = BITS(w, 18, 16);
             bool sf = BIT(w, 31);
             if (!fixed && rmode == 0 && opc == 6) { /* FMOV Wd/Xd, Hn */
-                if (f16_begin(&f, out, max, stub_pc, 0, 0, dead, vdead, 0, 0) < 0)
+                if (f16_begin(&f, out, max, stub_pc, 0, 0, dead, vdead, 0, 0, redzone) < 0)
                     return -1;
                 put(&f.e, 0x0E023C00u | (n << 5) | d); /* umov wd, vn.h[0] */
                 return f16_end(&f, shared, ret_pc);
             }
             if (!fixed && rmode == 0 && opc == 7) { /* FMOV Hd, Wn/Xn */
-                if (f16_begin(&f, out, max, stub_pc, 0, 0, dead, vdead, 0, 0) < 0)
+                if (f16_begin(&f, out, max, stub_pc, 0, 0, dead, vdead, 0, 0, redzone) < 0)
                     return -1;
                 put(&f.e, 0x1E270000u | (n << 5) | d); /* fmov sd, wn */
                 f_isolate_h(&f.e, d, d);
@@ -450,7 +475,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             }
             if ((!fixed && rmode == 0 && (opc == 2 || opc == 3)) || (fixed && rmode == 0 && (opc == 2 || opc == 3))) {
                 /* SCVTF/UCVTF Hd, Wn/Xn{, #fbits}: in double (exact for 32-bit, harmless for 64-bit), one rounding */
-                if (f16_begin(&f, out, max, stub_pc, 0, 0, dead, vdead, 0, 0) < 0)
+                if (f16_begin(&f, out, max, stub_pc, 0, 0, dead, vdead, 0, 0, redzone) < 0)
                     return -1;
                 put(&f.e, (w & ~0x00C00000u) | 0x00400000u); /* same, ftype = double, into Dd */
                 put(&f.e, f_cvt_h_d(d, d));
@@ -458,7 +483,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             }
             if ((!fixed && (opc == 0 || opc == 1 || opc == 4 || opc == 5)) || (fixed && rmode == 3 && opc <= 1)) {
                 /* FCVT{N,P,M,Z,A}{S,U} Wd/Xd, Hn{, #fbits}: exact widening, convert from single */
-                if (f16_begin(&f, out, max, stub_pc, 1u << n, 1, dead, vdead, 0, 0) < 0)
+                if (f16_begin(&f, out, max, stub_pc, 1u << n, 1, dead, vdead, 0, 0, redzone) < 0)
                     return -1;
                 put(&f.e, f_cvt_s_h(f.v[0], n));
                 put(&f.e, (w & ~0x00C003E0u) | (f.v[0] << 5));
@@ -482,42 +507,32 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
         if (scalar) {
             if (fused && (key == 0x01 || key == 0x09))
                 return -1;
-            if (fused) {
-                /* FRECPS/FRSQRTS Hd, Hn, Hm in double */
-                if (f16_begin(&f, out, max, stub_pc, vav, 2, dead, vdead, 0, 0) < 0)
-                    return -1;
-                put(&f.e, f_cvt_d_h(f.v[0], n));
-                put(&f.e, f_cvt_d_h(f.v[1], m));
-                put(&f.e, f_regs(f_three_to_s(w) | (1u << 22), f.v[0], f.v[0], f.v[1]));
-                put(&f.e, f_cvt_h_d(d, f.v[0]));
-                return f16_end(&f, shared, ret_pc);
-            }
-            if (f16_begin(&f, out, max, stub_pc, vav, 2, dead, vdead, 0, 0) < 0)
+            bool reuse_d = d != n && d != m;
+            if (f16_begin(&f, out, max, stub_pc, vav, reuse_d ? 1 : 2, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
-            put(&f.e, f_cvt_s_h(f.v[0], n));
-            put(&f.e, f_cvt_s_h(f.v[1], m));
-            put(&f.e, f_regs(f_three_to_s(w), f.v[0], f.v[0], f.v[1]));
-            if (cmp)
-                put(&f.e, f_xtn(false, d, f.v[0]));
-            else
-                put(&f.e, f_cvt_h_s(d, f.v[0]));
+            uint32_t sn = reuse_d ? d : f.v[0], sm = reuse_d ? f.v[0] : f.v[1];
+            put(&f.e, fused ? f_cvt_d_h(sn, n) : f_cvt_s_h(sn, n));
+            put(&f.e, fused ? f_cvt_d_h(sm, m) : f_cvt_s_h(sm, m));
+            put(&f.e, f_regs(f_three_to_s(w) | (fused ? (1u << 22) : 0u), sn, sn, sm));
+            put(&f.e, fused ? f_cvt_h_d(d, sn) : (cmp ? f_xtn(false, d, sn) : f_cvt_h_s(d, sn)));
             return f16_end(&f, shared, ret_pc);
         }
         if (fused) {
             bool acc = key == 0x01 || key == 0x09;
             int nv = 3 + (acc ? 1 : 0) + (q ? 1 : 0);
-            if (f16_begin(&f, out, max, stub_pc, vav, nv, dead, vdead, 0, 0) < 0)
+            nv += f16_fused_extra(vdead, vav, nv, acc, -1);
+            if (f16_begin(&f, out, max, stub_pc, vav, nv, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             f16_fused(&f, q, f_three_to_s(w) | (1u << 30) | (1u << 22), acc, -1, d, n, m);
             return f16_end(&f, shared, ret_pc);
         }
         if (pair) {
-            if (f16_begin(&f, out, max, stub_pc, vav, 3, dead, vdead, 0, 0) < 0)
+            if (f16_begin(&f, out, max, stub_pc, vav, 3, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             f16_pair(&f, q, s4, d, n, m);
             return f16_end(&f, shared, ret_pc);
         }
-        if (f16_begin(&f, out, max, stub_pc, vav, q ? 3 : 2, dead, vdead, 0, 0) < 0)
+        if (f16_begin(&f, out, max, stub_pc, vav, q ? 3 : 2, dead, vdead, 0, 0, redzone) < 0)
             return -1;
         f16_vec2(&f, q, s4, cmp ? NARROW_XTN : NARROW_FCVTN, d, n, m);
         return f16_end(&f, shared, ret_pc);
@@ -533,7 +548,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
         bool absneg = sa && opc == 0x0F;                        /* FABS / FNEG */
         if (absneg && !scalar) {
             /* raw bits: FABS = BIC #0x8000 per lane; FNEG = EOR with a 0x8000 pattern */
-            if (f16_begin(&f, out, max, stub_pc, vav, u ? 1 : 0, dead, vdead, 0, 0) < 0)
+            if (f16_begin(&f, out, max, stub_pc, (1u << d) | (1u << n), u ? 1 : 0, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             if (!u) {
                 if (d != n)
@@ -546,7 +561,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             return f16_end(&f, shared, ret_pc);
         }
         if (scalar) {
-            if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+            if (f16_begin(&f, out, max, stub_pc, (1u << d) | (1u << n), 0, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             if (fromint) {
                 put(&f.e, f_sxtl(false, u, d, n));
@@ -564,7 +579,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             }
             return f16_end(&f, shared, ret_pc);
         }
-        if (f16_begin(&f, out, max, stub_pc, vav, 2, dead, vdead, 0, 0) < 0)
+        if (f16_begin(&f, out, max, stub_pc, (1u << d) | (1u << n), 2, dead, vdead, 0, 0, redzone) < 0)
             return -1;
         f16_vec1(&f, q, s4, fromint ? (u ? 2 : 1) : 0,
                  cmpz    ? NARROW_XTN
@@ -581,14 +596,14 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
         uint32_t v4s = w | (1u << 29) | (1u << 30);
         /* scalar 2-source counterpart: FMAXNM/FMINNM (opc 0C) or FMAX/FMIN (0F) */
         uint32_t ops = 0x1E200800u | ((opc == 0x0C ? 6u : 4u) + sa) << 12;
-        if (f16_begin(&f, out, max, stub_pc, vav, 2, dead, vdead, 0, 0) < 0)
+        if (f16_begin(&f, out, max, stub_pc, (1u << d) | (1u << n), 2, dead, vdead, 0, 0, redzone) < 0)
             return -1;
         f16_across(&f, q, v4s, ops, d, n);
         return f16_end(&f, shared, ret_pc);
     }
     /* scalar pairwise FP16: 01 0 11110 a 0 11000 opc 10 (on .2h) */
     if ((w & 0xFF7E0C00u) == 0x5E300800u) {
-        if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+        if (f16_begin(&f, out, max, stub_pc, (1u << d) | (1u << n), 0, dead, vdead, 0, 0, redzone) < 0)
             return -1;
         put(&f.e, f_fcvtl(false, d, n));
         put(&f.e, f_regs1(w | (1u << 29), d, d));
@@ -605,7 +620,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             return -1;
         vav = (1u << d) | (1u << n) | (1u << rm);
         if (scalar) {
-            if (f16_begin(&f, out, max, stub_pc, vav, 3, dead, vdead, 0, 0) < 0)
+            if (f16_begin(&f, out, max, stub_pc, vav, 3, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             uint32_t x = f.v[0], y = f.v[1], z = f.v[2];
             put(&f.e, f_dup_hs(y, rm, idx));
@@ -626,7 +641,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             return f16_end(&f, shared, ret_pc);
         }
         if (fmul) {
-            if (f16_begin(&f, out, max, stub_pc, vav, 4, dead, vdead, 0, 0) < 0)
+            if (f16_begin(&f, out, max, stub_pc, vav, 4, dead, vdead, 0, 0, redzone) < 0)
                 return -1;
             uint32_t t = f.v[3];
             put(&f.e, f_dup_h(t, rm, idx));
@@ -634,29 +649,18 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
             f16_vec2(&f, q, u ? 0x4E20DC00u : 0x6E20DC00u, NARROW_FCVTN, d, n, t);
             return f16_end(&f, shared, ret_pc);
         }
-        if (f16_begin(&f, out, max, stub_pc, vav, q ? 5 : 4, dead, vdead, 0, 0) < 0)
+        int nv = q ? 5 : 4;
+        nv += f16_fused_extra(vdead, vav, nv, true, (int)idx);
+        if (f16_begin(&f, out, max, stub_pc, vav, nv, dead, vdead, 0, 0, redzone) < 0)
             return -1;
         f16_fused(&f, q, fmla ? 0x4E60CC00u : 0x4EE0CC00u, true, (int)idx, d, n, rm);
         return f16_end(&f, shared, ret_pc);
     }
     /* FMOV Vd.4h/8h, #imm (0 Q 0 0111100000 abc 1111 1 1 defgh) */
     if ((w & 0x9FF8FC00u) == 0x0F00FC00u) {
-        uint32_t imm8 = (BITS(w, 18, 16) << 5) | BITS(w, 9, 5);
-        uint32_t b6 = BIT(imm8, 6);
-        uint32_t bits = (BIT(imm8, 7) << 15) | ((b6 ^ 1) << 14) | ((b6 ? 3u : 0u) << 12) | (BITS(imm8, 5, 4) << 10) |
-                        (BITS(imm8, 3, 0) << 6);
-        uint32_t lo = bits & 0xFF, hi = bits >> 8;
-        if (f16_begin(&f, out, max, stub_pc, vav, 0, dead, vdead, 0, 0) < 0)
+        if (f16_begin(&f, out, max, stub_pc, 1u << d, 0, dead, vdead, 0, 0, redzone) < 0)
             return -1;
-        uint32_t qq = (uint32_t)q << 30;
-        if (lo) {
-            put(&f.e, 0x0F008400u | qq | (BITS(lo, 7, 5) << 16) | (BITS(lo, 4, 0) << 5) | d); /* movi vd.8h, #lo */
-            if (hi)
-                put(&f.e,
-                    0x0F00B400u | qq | (BITS(hi, 7, 5) << 16) | (BITS(hi, 4, 0) << 5) | d); /* orr vd.8h, #hi, lsl #8 */
-        } else {
-            put(&f.e, 0x0F00A400u | qq | (BITS(hi, 7, 5) << 16) | (BITS(hi, 4, 0) << 5) | d); /* movi vd.8h, #hi, lsl #8 */
-        }
+        f16_emit_movi_imm(&f.e, 0x0F008400u | ((uint32_t)q << 30), d, (BITS(w, 18, 16) << 5) | BITS(w, 9, 5));
         return f16_end(&f, shared, ret_pc);
     }
     return -1;
@@ -668,7 +672,7 @@ static int stub_fp16(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dea
  * then one SQRSHRN #(e-1): rounding, shift and saturation exactly as the original (QC included).
  */
 static int stub_rdm(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead, uint32_t vdead, bool shared,
-                    uint32_t *out, int max)
+                    uint32_t redzone, uint32_t *out, int max)
 {
     bool scalar = BIT(w, 28), byelem = BIT(w, 24), q = BIT(w, 30), sub;
     uint32_t size = BITS(w, 23, 22), d = BITS(w, 4, 0), n = BITS(w, 9, 5), m = BITS(w, 20, 16);
@@ -689,7 +693,7 @@ static int stub_rdm(uint32_t w, uint64_t stub_pc, uint64_t ret_pc, uint32_t dead
     uint32_t e = size == 1 ? 16 : 32, wide = size + 1;
     struct f16 f;
     int nv = 2 + (idx >= 0 ? 1 : 0) + ((q && !scalar) ? 1 : 0);
-    if (f16_begin(&f, out, max, stub_pc, (1u << d) | (1u << n) | (1u << m), nv, dead, vdead, 0, 0) < 0)
+    if (f16_begin(&f, out, max, stub_pc, (1u << d) | (1u << n) | (1u << m), nv, dead, vdead, 0, 0, redzone) < 0)
         return -1;
     int vk = 0;
     uint32_t P = f.v[vk++], A = f.v[vk++];

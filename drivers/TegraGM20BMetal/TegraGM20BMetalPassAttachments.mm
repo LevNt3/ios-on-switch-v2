@@ -9,9 +9,9 @@
 #include "stencil_bits.h"
 #include "zeta_colour.h"
 
-id<MTLTexture> gm20bZetaAttachment(MTLRenderPassDescriptor *pass)
+id<MTLTexture> gm20bZetaAttachment(const SwitchMetalPassDesc &pass)
 {
-    return pass.depthAttachment.texture ?: pass.stencilAttachment.texture;
+    return pass.depth.texture ?: pass.stencil.texture;
 }
 
 bool gm20bResolvesStore(MTLStoreAction a)
@@ -53,7 +53,7 @@ uint32_t gm20bZetaPartTic(SwitchMetalTexture *t, NSUInteger level, NSUInteger sl
 // resolves a Depth32Float_Stencil8's depth into a Depth32Float, a Depth32Float's into a Depth32Float_Stencil8 (its stencil
 // kept) and a Depth32Float_Stencil8's stencil into a Stencil8, into a level or a slice too (harness/passformsoracle.mm
 // zeta_resolves). A memoryless one fails the pass first (gm20bZetaResolvesIntoMemoryless).
-static bool zetaResolveTarget(MTLRenderPassAttachmentDescriptor *a, SwitchMetalTexture *from)
+static bool zetaResolveTarget(const SwitchMetalPassDesc::Attachment &a, SwitchMetalTexture *from)
 {
     SwitchMetalTexture *r = (SwitchMetalTexture *)a.resolveTexture;
     gm20b::Texture part;
@@ -62,17 +62,16 @@ static bool zetaResolveTarget(MTLRenderPassAttachmentDescriptor *a, SwitchMetalT
            gm20bZetaPart(r, a.resolveLevel, a.resolveSlice, part);
 }
 
-gm20b::StencilSample gm20bStencilPick(MTLRenderPassDescriptor *pass)
+gm20b::StencilSample gm20bStencilPick(const SwitchMetalPassDesc &pass)
 {
-    MTLRenderPassDepthAttachmentDescriptor *d = pass.depthAttachment;
-    return gm20b::stencilResolveSample(uint32_t(pass.stencilAttachment.stencilResolveFilter),
-                                       uint32_t(d.depthResolveFilter), d.texture != nil,
-                                       gm20bResolvesStore(d.storeAction));
+    const SwitchMetalPassDesc::Attachment &d = pass.depth;
+    return gm20b::stencilResolveSample(uint32_t(pass.stencil.stencilResolveFilter), uint32_t(d.depthResolveFilter),
+                                       d.texture != nil, gm20bResolvesStore(d.storeAction));
 }
 
 // A depth resolve the driver draws after the pass (the pack's depth resolve state of its format and filter), and a stencil
 // resolve (stencil_bits.h: a draw a bit of the pack's stencil bits state)
-static bool gm20bDepthResolve(MTLRenderPassDepthAttachmentDescriptor *d, SwitchMetalTexture *from)
+static bool gm20bDepthResolve(const SwitchMetalPassDesc::Attachment &d, SwitchMetalTexture *from)
 {
     return zetaResolveTarget(d, from) &&
            gRM->raw->depthResolvePipeline(((SwitchMetalTexture *)d.resolveTexture)->_raw.format,
@@ -80,17 +79,17 @@ static bool gm20bDepthResolve(MTLRenderPassDepthAttachmentDescriptor *d, SwitchM
 }
 
 // A separate pair's stencil resolve reads the pass's Depth32Float_Stencil8 (TegraGM20BMetalRangeForms.mm separateZeta)
-static bool gm20bStencilResolve(MTLRenderPassDescriptor *pass, SwitchMetalTexture *from, bool separate)
+static bool gm20bStencilResolve(const SwitchMetalPassDesc &pass, SwitchMetalTexture *from, bool separate)
 {
     const uint32_t read = separate ? gm20b::kZetaFormat : from->_raw.format;
-    return zetaResolveTarget(pass.stencilAttachment, from) &&
+    return zetaResolveTarget(pass.stencil, from) &&
            gRM->raw->stencilBitsPipeline(read, from->_raw.samples, gm20bStencilPick(pass));
 }
 
-bool gm20bSeparateZeta(MTLRenderPassDescriptor *pass)
+bool gm20bSeparateZeta(const SwitchMetalPassDesc &pass)
 {
-    MTLRenderPassDepthAttachmentDescriptor *d = pass.depthAttachment;
-    MTLRenderPassStencilAttachmentDescriptor *s = pass.stencilAttachment;
+    const SwitchMetalPassDesc::Attachment &d = pass.depth;
+    const SwitchMetalPassDesc::Attachment &s = pass.stencil;
     return d.texture && s.texture && (d.texture != s.texture || d.level != s.level || d.slice != s.slice);
 }
 
@@ -103,10 +102,10 @@ static const char *zetaPartMissing(SwitchMetalTexture *t, NSUInteger level, NSUI
     return nullptr;
 }
 
-SwitchMetalZetaForm gm20bRawDepthStencil(MTLRenderPassDescriptor *pass, bool separate, const char **why)
+SwitchMetalZetaForm gm20bRawDepthStencil(const SwitchMetalPassDesc &pass, bool separate, const char **why)
 {
-    MTLRenderPassDepthAttachmentDescriptor *d = pass.depthAttachment;
-    MTLRenderPassStencilAttachmentDescriptor *s = pass.stencilAttachment;
+    const SwitchMetalPassDesc::Attachment &d = pass.depth;
+    const SwitchMetalPassDesc::Attachment &s = pass.stencil;
     // a colour texture as the depth attachment alone, whole (zeta_colour.h colourAsDepth)
     const bool colourDepth = !separate && d.texture && !s.texture && !d.level && !d.slice &&
                              ((SwitchMetalTexture *)d.texture)->_gm20bOk &&
@@ -139,10 +138,9 @@ SwitchMetalZetaForm gm20bRawDepthStencil(MTLRenderPassDescriptor *pass, bool sep
     if (!*why && s.texture && s.resolveTexture && gm20bResolvesStore(s.storeAction) &&
         !gm20bStencilResolve(pass, stencilOwn, separate))
         *why = "a stencil resolve into a multisampled texture, or of a sample count the pack has no state of";
-    for (MTLRenderPassAttachmentDescriptor *a :
-         {(MTLRenderPassAttachmentDescriptor *)d, (MTLRenderPassAttachmentDescriptor *)s})
-        if (!*why && a.texture && !colourDepth)
-            *why = zetaPartMissing((SwitchMetalTexture *)a.texture, a.level, a.slice);
+    for (const SwitchMetalPassDesc::Attachment *a : {&d, &s})
+        if (!*why && a->texture && !colourDepth)
+            *why = zetaPartMissing((SwitchMetalTexture *)a->texture, a->level, a->slice);
     return *why ? SwitchMetalZetaForm::Unbuilt : SwitchMetalZetaForm::Raw;
 }
 
@@ -170,7 +168,7 @@ static bool standInResolve(const gm20b::Texture &from, SwitchMetalTexture *r)
     return own ? gRM->raw->ownPipeline(own) != nullptr : gRM->raw->resolvePipeline(standIn, from.samples) != nullptr;
 }
 
-bool gm20bRawResolve(SwitchMetalCommandBuffer *cb, MTLRenderPassColorAttachmentDescriptor *a, SwitchMetalTexture *from,
+bool gm20bRawResolve(SwitchMetalCommandBuffer *cb, const SwitchMetalPassDesc::Attachment &a, SwitchMetalTexture *from,
                      SwitchMetalPass::Color &facts)
 {
     SwitchMetalTexture *r = (SwitchMetalTexture *)a.resolveTexture;
@@ -263,10 +261,10 @@ const char *gm20bColorPartMissing(SwitchMetalTexture *x, NSUInteger level, NSUIn
     return "a level of a view of several levels past its first, which the driver binds through no levels owner";
 }
 
-const char *gm20bPlanarTargetRefusal(SwitchMetalTexture *x, MTLRenderPassColorAttachmentDescriptor *a)
+const char *gm20bPlanarTargetRefusal(SwitchMetalTexture *x, const SwitchMetalPassDesc::Attachment &a)
 {
     if (x->_raw.planar && !x->_raw.planarStandIn &&
         !(gRM->raw->standInPipeline(false) && gRM->raw->standInPipeline(true)))
         return "a planar texture as a render target: the pack has no two-plane load or store state";
-    return x->_raw.ycbcr ? ycbcrTargetPassRefusal(x->_raw, a) : nullptr;
+    return x->_raw.ycbcr ? ycbcrTargetPassRefusal(x->_raw, a.loadAction, uint32_t(a.texture.pixelFormat)) : nullptr;
 }

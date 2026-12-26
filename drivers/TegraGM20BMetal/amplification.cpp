@@ -27,13 +27,17 @@ constexpr uint32_t kAmplificationWords = mme::kAmplificationScratchWords + mme::
 void RenderEncoder::setAmplification(uint32_t count, const uint32_t (&viewports)[kAmplificationMaps],
                                      const uint32_t (&layers)[kAmplificationMaps])
 {
-    const bool same = std::max(1u, count) == amplifications_ &&
-                      std::equal(std::begin(viewports), std::end(viewports), amplificationViewports_) &&
-                      std::equal(std::begin(layers), std::end(layers), amplificationLayers_);
-    amplificationScratchDirty_ |= !same;
-    amplifications_ = std::max(1u, count);
-    std::copy(std::begin(viewports), std::end(viewports), amplificationViewports_);
-    std::copy(std::begin(layers), std::end(layers), amplificationLayers_);
+    const uint32_t clamped = std::max(1u, count);
+    const uint32_t used = std::min(clamped, kAmplificationMaps);
+    const bool same = clamped == amplifications_ && std::equal(viewports, viewports + used, amplificationViewports_) &&
+                      std::equal(layers, layers + used, amplificationLayers_);
+    if (same)
+        return;
+    amplificationScratchDirty_ = true;
+    amplifications_ = clamped;
+    coldDirty_ |= kColdAmp;
+    std::copy(viewports, viewports + used, amplificationViewports_);
+    std::copy(layers, layers + used, amplificationLayers_);
     amplificationDirty_ = true;
 }
 
@@ -91,7 +95,7 @@ void RenderEncoder::icbAmplification(uint32_t a)
 bool RenderEncoder::runsPerAmplification(uint32_t primitive, uint32_t count, uint32_t instances, bool indexed)
 {
     const Pipeline *pl = pipeline_ ? formFor(pipeline_, {primitive, count, instances, false, indexed}) : nullptr;
-    return pl && fetchesOwnColor(pl->fetchBits, pl->writeBits, pl->storageBits) &&
+    return pl && !instancedAmplification(*pl) && fetchesOwnColor(pl->fetchBits, pl->writeBits, pl->storageBits) &&
            !singlePrimitive({primitive, count, instances, false, indexed});
 }
 
@@ -106,14 +110,21 @@ void RenderEncoder::amplificationScratch(Push &p, const Pipeline &pl)
         return word ? kRootPushBytes + 4 * (word - 1u) : 0;
     };
     mme::AmplificationWords words;
-    words.id = byte(r.amplificationIdWord);
-    words.count = byte(r.amplificationCountWord);
-    words.viewport = byte(r.amplificationViewportWord);
-    words.layer = r.amplificationLayerWord ? byte(r.amplificationLayerWord) : SWITCH_GM20B_AMP_LAYER_FIRST;
-    words.barrier = fetchesOwnColor(pl.fetchBits, pl.writeBits, pl.storageBits);
+    if (instancedAmplification(pl)) {
+        words.count = byte(r.amplificationCountWord);
+        words.layer = SWITCH_GM20B_AMP_LAYER_FIRST;
+        words.barrier = SWITCH_GM20B_AMP_MODE_INSTANCED;
+    } else {
+        words.id = byte(r.amplificationIdWord);
+        words.count = byte(r.amplificationCountWord);
+        words.viewport = byte(r.amplificationViewportWord);
+        words.layer = r.amplificationLayerWord ? byte(r.amplificationLayerWord) : SWITCH_GM20B_AMP_LAYER_FIRST;
+        words.barrier = fetchesOwnColor(pl.fetchBits, pl.writeBits, pl.storageBits);
+    }
     if (!words.same(heldAmplification_)) {
         mme::amplificationWords(p, words);
         heldAmplification_ = words;
+        coldDirty_ |= kColdAmp;
     }
 }
 
@@ -130,6 +141,11 @@ void RenderEncoder::amplifyCall(const Pipeline &pl, bool indexed, uint32_t first
 void RenderEncoder::heldAmplifyWords(const Pipeline &pl)
 {
     const PackPipeline &r = *pl.rec;
+    if (instancedAmplification(pl)) {
+        if (r.amplificationCountWord && r.amplificationCountWord <= 32)
+            cb_->rootPush_[r.amplificationCountWord - 1] = amplifications_;
+        return;
+    }
     const uint32_t last = std::min(amplifications_, kAmplificationMaps) - 1;
     const uint32_t layer = mme::mappedOffset(amplificationLayers_[last]),
                    viewport = mme::mappedOffset(amplificationViewports_[last]);
@@ -145,14 +161,26 @@ void RenderEncoder::heldAmplifyWords(const Pipeline &pl)
 void RenderEncoder::drawnWords(const Pipeline &pl, uint32_t (&want)[32])
 {
     const PackPipeline &r = *pl.rec;
-    // an amplify call and an indirect command buffer's execute write each amplification's own words themselves
-    const uint32_t m = amplification_ < kAmplificationMaps ? amplification_ : 0;
-    const std::pair<uint8_t, uint32_t> amplified[] = {{r.amplificationIdWord, amplification_},
-                                                      {pl.rec->amplificationLayerWord, amplificationLayers_[m]},
-                                                      {pl.rec->amplificationViewportWord, amplificationViewports_[m]}};
-    for (const auto &[word, value] : amplified)
-        if (word && word <= 32)
-            want[word - 1] = amplifies() ? cb_->rootPush_[word - 1] : value;
+    if (r.flags & PipelineAmplificationInstanced) {
+        if (r.amplificationLayerWord && r.amplificationLayerWord <= 31) {
+            want[r.amplificationLayerWord - 1] = amplificationLayers_[0];
+            want[r.amplificationLayerWord] = amplificationLayers_[1];
+        }
+        if (r.amplificationViewportWord && r.amplificationViewportWord <= 31) {
+            want[r.amplificationViewportWord - 1] = amplificationViewports_[0];
+            want[r.amplificationViewportWord] = amplificationViewports_[1];
+        }
+    } else {
+        // an amplify call and an indirect command buffer's execute write each amplification's own words themselves
+        const uint32_t m = amplification_ < kAmplificationMaps ? amplification_ : 0;
+        const std::pair<uint8_t, uint32_t> amplified[] = {
+            {r.amplificationIdWord, amplification_},
+            {pl.rec->amplificationLayerWord, amplificationLayers_[m]},
+            {pl.rec->amplificationViewportWord, amplificationViewports_[m]}};
+        for (const auto &[word, value] : amplified)
+            if (word && word <= 32)
+                want[word - 1] = amplifies() ? cb_->rootPush_[word - 1] : value;
+    }
     amplificationDirty_ = false;
     if (r.amplificationCountWord && r.amplificationCountWord <= 32)
         want[r.amplificationCountWord - 1] = amplifications_;

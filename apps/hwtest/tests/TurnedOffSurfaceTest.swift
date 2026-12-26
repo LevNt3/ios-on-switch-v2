@@ -14,17 +14,16 @@ struct TurnedOffSurfaceTest: HWTest {
     var timeout: TimeInterval { 15 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         var made: [String] = []
         let buffer = try gpu.buffer(64 * 32 * 4)
         for turn in 1 ... 4 {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm, width: 64, height: 32, mipmapped: false
+            let descriptor = MTLTextureDescriptor.texture2D(
+                .bgra8Unorm,
+                64,
+                32,
+                usage: [.renderTarget, .shaderRead]
             )
-            descriptor.usage = [.renderTarget, .shaderRead]
             guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else {
                 return .skip("no rotation SPI on this descriptor")
             }

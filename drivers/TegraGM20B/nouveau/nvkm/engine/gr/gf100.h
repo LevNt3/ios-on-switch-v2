@@ -44,16 +44,27 @@ struct nvkm_acr_lsfw;
 #define PPC_UNIT(t, m, r) (0x503000 + (t) * 0x8000 + (m) * 0x200 + (r))
 #define TPC_UNIT(t, m, r) (0x504000 + (t) * 0x8000 + (m) * 0x800 + (r))
 
+#define GF100_ZBC_MAX_OWNERS 8
+#define GF100_ZBC_COMP_RESERVE 3
+
 struct gf100_gr_zbc_color {
 	u32 format;
 	u32 ds[4];
 	u32 l2[4];
+	bool reserved;
+	u8 owner_nr;
+	s32 owners[GF100_ZBC_MAX_OWNERS];
+	u64 lru_gen;
 };
 
 struct gf100_gr_zbc_depth {
 	u32 format;
 	u32 ds;
 	u32 l2;
+	bool reserved;
+	u8 owner_nr;
+	s32 owners[GF100_ZBC_MAX_OWNERS];
+	u64 lru_gen;
 };
 
 struct gf100_gr_zbc_stencil {
@@ -101,6 +112,7 @@ struct gf100_gr {
 	struct gf100_gr_zbc_color zbc_color[NVKM_LTC_MAX_ZBC_COLOR_CNT];
 	struct gf100_gr_zbc_depth zbc_depth[NVKM_LTC_MAX_ZBC_DEPTH_CNT];
 	struct gf100_gr_zbc_stencil zbc_stencil[NVKM_LTC_MAX_ZBC_DEPTH_CNT];
+	u64 zbc_clock;
 
 	u8 rop_nr;
 	u8 gpc_nr;
@@ -299,6 +311,11 @@ u64  gf100_gr_units(struct nvkm_gr *);
 void gf100_gr_zbc_init(struct gf100_gr *);
 int gf100_gr_zbc_color_get(struct gf100_gr *, int format, const u32 ds[4], const u32 l2[4]);
 int gf100_gr_zbc_depth_get(struct gf100_gr *, int format, const u32 ds, const u32 l2);
+int gf100_gr_zbc_color_get_ex(struct gf100_gr *, int format, const u32 ds[4], const u32 l2[4],
+			      bool critical, s32 owner_pid);
+int gf100_gr_zbc_depth_get_ex(struct gf100_gr *, int format, const u32 ds, const u32 l2,
+			      bool critical, s32 owner_pid);
+void gf100_gr_zbc_release_owner(struct gf100_gr *, s32 owner_pid);
 
 extern const struct nvkm_object_func gf100_fermi;
 

@@ -271,11 +271,7 @@ enum FetchTessellatedCases {
 
         func drawn(_ draw: Draw) throws -> MTLCommandBuffer {
             let buffer = try gpu.commit { commandBuffer in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = draw.target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
+                let pass = GPU.pass(draw.target, clear: GPU.black)
                 if let depth = draw.depth {
                     pass.depthAttachment.texture = depth
                     pass.depthAttachment.loadAction = .clear
@@ -333,11 +329,10 @@ enum FetchTessellatedCases {
         func codes(_ draw: Draw) async throws -> [UInt16] {
             if let unpack = draw.unpack, let unpacked = draw.unpacked {
                 try await gpu.run { commandBuffer in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = unpacked
-                    pass.colorAttachments[0].loadAction = .dontCare
-                    pass.colorAttachments[0].storeAction = .store
-                    let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass)!
+                    let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: GPU.pass(
+                        unpacked,
+                        load: .dontCare
+                    ))!
                     encoder.setRenderPipelineState(unpack)
                     encoder.setFragmentTexture(draw.target, index: 0)
                     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

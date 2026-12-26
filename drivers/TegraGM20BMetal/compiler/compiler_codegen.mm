@@ -4,6 +4,7 @@
 
 #import <Foundation/Foundation.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/loader.h>
@@ -17,11 +18,14 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include "MetalABI.h"
 #include "SwitchCompileReply.h"
 #include "TegraGM20BCompilerABI.h"
+#include "compiler_large_stack.h"
 #include "../codegen_request.h"
 #include "../library_entry.h"
 
@@ -50,20 +54,90 @@ struct ReplyHeader {
 static_assert(sizeof(ReplyHeader) == 48, "the reply file's header");
 constexpr uint32_t kReplyMagic = 0x3143534e;
 
+bool machHeaderUuid(const mach_header_64 *header, size_t maxBytes, uint8_t uuid[16])
+{
+    if (!header || maxBytes < sizeof(mach_header_64) || header->magic != MH_MAGIC_64)
+        return false;
+    if (header->sizeofcmds > maxBytes - sizeof(mach_header_64))
+        return false;
+    const uint8_t *command = reinterpret_cast<const uint8_t *>(header + 1);
+    const uint8_t *const end = command + header->sizeofcmds;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (size_t(end - command) < sizeof(load_command))
+            return false;
+        const auto *lc = reinterpret_cast<const load_command *>(command);
+        if (lc->cmdsize < sizeof(load_command) || lc->cmdsize > size_t(end - command))
+            return false;
+        if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(uuid_command)) {
+            memcpy(uuid, reinterpret_cast<const uuid_command *>(command)->uuid, 16);
+            return std::any_of(uuid, uuid + 16, [](uint8_t b) {
+                return b != 0;
+            });
+        }
+        command += lc->cmdsize;
+    }
+    return false;
+}
+
 bool compilerUuid(const void *symbol, uint8_t uuid[16])
 {
     Dl_info info = {};
     if (!dladdr(symbol, &info) || !info.dli_fbase)
         return false;
     const auto *header = static_cast<const mach_header_64 *>(info.dli_fbase);
-    const auto *command = reinterpret_cast<const uint8_t *>(header + 1);
-    for (uint32_t i = 0; i < header->ncmds; i++, command += reinterpret_cast<const load_command *>(command)->cmdsize)
-        if (reinterpret_cast<const load_command *>(command)->cmd == LC_UUID) {
-            memcpy(uuid, reinterpret_cast<const uuid_command *>(command)->uuid, 16);
-            return std::any_of(uuid, uuid + 16, [](uint8_t b) {
-                return b != 0;
-            });
-        }
+    if (header->magic != MH_MAGIC_64)
+        return false;
+    return machHeaderUuid(header, sizeof(mach_header_64) + size_t(header->sizeofcmds), uuid);
+}
+
+// Read LC_UUID of `imagePath` from the process's already-mapped dyld shared cache without dlopen()ing it.
+bool sharedCacheImageUuid(const char *imagePath, uint8_t uuid[16])
+{
+    using GetCacheRange = const void *(*)(size_t *);
+    const auto getCacheRange = reinterpret_cast<GetCacheRange>(dlsym(RTLD_DEFAULT, "_dyld_get_shared_cache_range"));
+    if (!getCacheRange)
+        return false;
+    size_t cacheLen = 0;
+    const auto *cache = static_cast<const uint8_t *>(getCacheRange(&cacheLen));
+    if (!cache || cacheLen < 0x1D0 || memcmp(cache, "dyld_v1", 7) != 0)
+        return false;
+    uint32_t mappingOffset = 0;
+    memcpy(&mappingOffset, cache + 0x10, sizeof mappingOffset);
+    if (mappingOffset > cacheLen - 8)
+        return false;
+    uint64_t firstAddress = 0;
+    memcpy(&firstAddress, cache + mappingOffset, sizeof firstAddress);
+    const uintptr_t slide = uintptr_t(cache) - uintptr_t(firstAddress);
+    uint32_t imagesOffset = 0, imagesCount = 0;
+    if (mappingOffset > 0x1C0) {
+        memcpy(&imagesOffset, cache + 0x1C0, sizeof imagesOffset);
+        memcpy(&imagesCount, cache + 0x1C4, sizeof imagesCount);
+    }
+    if (!imagesCount) {
+        memcpy(&imagesOffset, cache + 0x18, sizeof imagesOffset);
+        memcpy(&imagesCount, cache + 0x1C, sizeof imagesCount);
+    }
+    if (!imagesCount || imagesOffset > cacheLen || uint64_t(imagesCount) * 32 > cacheLen - imagesOffset)
+        return false;
+    const size_t wantLen = strlen(imagePath);
+    for (uint32_t i = 0; i < imagesCount; ++i) {
+        const uint8_t *info = cache + imagesOffset + size_t(i) * 32;
+        uint64_t address = 0;
+        uint32_t pathOffset = 0;
+        memcpy(&address, info, sizeof address);
+        memcpy(&pathOffset, info + 24, sizeof pathOffset);
+        if (pathOffset >= cacheLen)
+            continue;
+        const char *path = reinterpret_cast<const char *>(cache + pathOffset);
+        const size_t avail = cacheLen - pathOffset;
+        if (strnlen(path, avail) != wantLen || memcmp(path, imagePath, wantLen) != 0)
+            continue;
+        const uintptr_t mhAddr = uintptr_t(address) + slide;
+        const uintptr_t baseAddr = uintptr_t(cache);
+        if (mhAddr < baseAddr || mhAddr - baseAddr > cacheLen)
+            return false;
+        return machHeaderUuid(reinterpret_cast<const mach_header_64 *>(mhAddr), cacheLen - (mhAddr - baseAddr), uuid);
+    }
     return false;
 }
 
@@ -162,31 +236,12 @@ void keepReply(const std::string &dir, const std::string &name, const uint8_t uu
 #endif
 }
 
-void *runWork(void *work)
-{
-    @autoreleasepool {
-        (*static_cast<const std::function<void()> *>(work))();
-    }
-    return nullptr;
-}
-
-// The front end recurses deeply (it was written for MTLCompilerService's threads): a pool worker's 512 KiB stack is too
-// small for it, so it runs on a thread of its own with a 16 MiB stack, at the class of the worker that waits for it
-bool onLargeStack(const std::function<void()> &work)
-{
-    pthread_attr_t attr;
-    if (pthread_attr_init(&attr))
-        return false;
-    const qos_class_t qos = qos_class_self();
-    pthread_t thread;
-    const bool made = !pthread_attr_setstacksize(&attr, 16u << 20) &&
-                      (qos == QOS_CLASS_UNSPECIFIED || !pthread_attr_set_qos_class_np(&attr, qos, 0)) &&
-                      !pthread_create(&thread, &attr, runWork, const_cast<std::function<void()> *>(&work));
-    pthread_attr_destroy(&attr);
-    if (made)
-        pthread_join(thread, nullptr);
-    return made;
-}
+struct PendingReply {
+    std::string dir, name, request;
+    uint8_t uuid[16];
+    uint32_t type;
+    gm20b::MadeLibrary made;
+};
 
 struct Answer {
     bool called = false, refused = false;
@@ -218,16 +273,47 @@ void answered(Answer &a, int32_t status, const uint8_t *reply, size_t length, co
 struct CodeGen::State {
     CodeGenPaths paths;
     std::mutex loadLock;
-    std::mutex lock;
+    LargeStackWorker worker;
+    dispatch_queue_t replyQueue = nullptr;
     std::atomic<bool> loaded{false};
+    std::atomic<bool> uuidChecked{false};
+    bool hasPreloadedUuid = false;
+    uint8_t preloadedUuid[16] = {};
     std::string refusal;
     Create create = nullptr;
     Build build = nullptr;
     void *service = nullptr;
     uint8_t uuid[16] = {};
 
+    ~State()
+    {
+        if (replyQueue)
+            dispatch_sync(replyQueue, ^{
+                          });
+    }
+
+    bool resolveUuid(uint8_t out[16]);
     bool load(std::string &why);
 };
+
+bool CodeGen::State::resolveUuid(uint8_t out[16])
+{
+    if (loaded.load(std::memory_order_acquire) && build) {
+        memcpy(out, uuid, sizeof uuid);
+        return true;
+    }
+    if (!uuidChecked.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(loadLock);
+        if (!uuidChecked.load(std::memory_order_relaxed)) {
+            hasPreloadedUuid = sharedCacheImageUuid(SWITCH_METAL_COMPILER, preloadedUuid);
+            uuidChecked.store(true, std::memory_order_release);
+        }
+    }
+    if (!hasPreloadedUuid)
+        return false;
+    memcpy(out, preloadedUuid, sizeof preloadedUuid);
+    return true;
+}
 
 bool CodeGen::State::load(std::string &why)
 {
@@ -239,7 +325,7 @@ bool CodeGen::State::load(std::string &why)
 #if SWITCH_DEBUG
     const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #endif
-    void *library = dlopen(SWITCH_METAL_COMPILER, RTLD_NOW | RTLD_LOCAL);
+    void *library = dlopen(SWITCH_METAL_COMPILER, RTLD_LAZY | RTLD_LOCAL);
     create = library ? reinterpret_cast<Create>(dlsym(library, "MTLCodeGenServiceCreate")) : nullptr;
     Build found = library ? reinterpret_cast<Build>(dlsym(library, "MTLCodeGenServiceBuildRequest")) : nullptr;
     if (!create || !found || !compilerUuid(reinterpret_cast<const void *>(found), uuid)) {
@@ -263,6 +349,9 @@ bool CodeGen::State::load(std::string &why)
 CodeGen::CodeGen(CodeGenPaths paths) : state_(std::make_unique<State>())
 {
     state_->paths = std::move(paths);
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+    state_->replyQueue = dispatch_queue_create("com.brunostjohn.switch.shadercompiler.replies", attr);
 }
 
 CodeGen::~CodeGen() = default;
@@ -276,29 +365,42 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
                                     : r.codeGen;
     if (request.empty())
         return why = "a library request the front end cannot read", TegraGM20BCompileUnavailable;
+    uint8_t preUuid[16] = {};
+    const bool hadPreUuid = s.resolveUuid(preUuid);
+    gm20b::MadeLibrary kept;
+    if (hadPreUuid) {
+        const std::string preName = replyName(preUuid, r.codeGenType, request);
+        if (readReply(s.paths.replies, preName, kept) || readReply(s.paths.seed, preName, kept)) {
+            entry = gm20b::encodeLibraryEntry(p.content, &kept, "");
+            return TegraGM20BCompileMade;
+        }
+    }
     if (!s.load(why))
         return TegraGM20BCompileUnavailable;
     const std::string name = replyName(s.uuid, r.codeGenType, request);
-    gm20b::MadeLibrary kept;
-    if (readReply(s.paths.replies, name, kept) || readReply(s.paths.seed, name, kept)) {
+    if ((!hadPreUuid || memcmp(preUuid, s.uuid, sizeof s.uuid) != 0) &&
+        (readReply(s.paths.replies, name, kept) || readReply(s.paths.seed, name, kept))) {
         entry = gm20b::encodeLibraryEntry(p.content, &kept, "");
         return TegraGM20BCompileMade;
     }
     Answer a;
-    bool ran = false;
-    {
-        // Only the front end's code generation service itself is serialized; reply reads/writes stay lock-free.
-        std::lock_guard<std::mutex> one(s.lock);
-        if (!s.service && !(s.service = s.create("SwitchShaderCompiler")))
-            return why = "the system's Metal compiler made no code generation service", TegraGM20BCompileUnavailable;
-        Answer *answer = &a;
-        ran = onLargeStack([&] {
+    bool serviceOk = true;
+    Answer *answer = &a;
+    // LargeStackWorker serializes front-end access and propagates waiter QoS overrides across queued calls.
+    const bool ran = s.worker.run([&] {
+        @autoreleasepool {
+            if (!s.service && !(s.service = s.create("SwitchShaderCompiler"))) {
+                serviceOk = false;
+                return;
+            }
             s.build(s.service, nullptr, r.codeGenType, request.data(), request.size(),
                     ^(int32_t status, const void *reply, size_t length, const char *message) {
                         answered(*answer, status, static_cast<const uint8_t *>(reply), length, message);
                     });
-        });
-    }
+        }
+    });
+    if (!serviceOk)
+        return why = "the system's Metal compiler made no code generation service", TegraGM20BCompileUnavailable;
     if (!ran)
         return why = "no thread for the system's Metal compiler", TegraGM20BCompileFailed;
     if (!a.called)
@@ -308,9 +410,34 @@ int32_t CodeGen::make(const Prepared &p, std::string &entry, std::string &why)
         entry = gm20b::encodeLibraryEntry(p.content, nullptr, a.log);
         return TegraGM20BCompileRefused;
     }
-    keepReply(s.paths.replies, name, s.uuid, r.codeGenType, request, a.made);
     entry = gm20b::encodeLibraryEntry(p.content, &a.made, "");
+    if (s.replyQueue) {
+        auto pending = std::make_shared<PendingReply>();
+        pending->dir = s.paths.replies;
+        pending->name = name;
+        memcpy(pending->uuid, s.uuid, sizeof pending->uuid);
+        pending->type = r.codeGenType;
+        pending->request = request;
+        pending->made = std::move(a.made);
+        dispatch_async(s.replyQueue, ^{
+            @autoreleasepool {
+                keepReply(pending->dir, pending->name, pending->uuid, pending->type, pending->request, pending->made);
+            }
+        });
+    } else {
+        keepReply(s.paths.replies, name, s.uuid, r.codeGenType, request, a.made);
+    }
     return TegraGM20BCompileMade;
+}
+
+uint64_t CodeGen::raiseWorker(pthread_t caller, uint32_t qos)
+{
+    return state_->worker.raise(caller, qos_class_t(qos));
+}
+
+void CodeGen::lowerWorker(uint64_t token)
+{
+    state_->worker.lower(token);
 }
 
 }  // namespace switch_compiler

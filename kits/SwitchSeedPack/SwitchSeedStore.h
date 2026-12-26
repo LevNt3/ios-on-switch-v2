@@ -33,6 +33,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace switch_seed_pack {
@@ -215,6 +216,42 @@ public:
         recover(known && memcmp(base_ + kStoreBootAt, current, kStoreBootBytes) == 0);
         memcpy(base_ + kStoreBootAt, current, kStoreBootBytes);
         return true;
+    }
+
+    // Create and lock a brand-new shadow store file at `path` (unlinking any stale file there first).
+    bool openFresh(const std::string &path, const uint8_t *identity, uint32_t slots, uint64_t dataBytes,
+                   std::string &error, const char *boot = nullptr)
+    {
+        close();
+        if (!slots || (slots & (slots - 1)) || dataBytes % kStoreAlignment)
+            return error = "a slot count that is not a power of two, or unaligned data", false;
+        unlink(path.c_str());
+        if (!lockFile(path, O_RDWR | O_CREAT | O_EXCL, error))
+            return false;
+        char current[kStoreBootBytes] = {};
+        if (boot) {
+            memcpy(current, boot, strnlen(boot, kStoreBootBytes - 1));
+        } else {
+            currentBoot(current);
+        }
+        const StoreLayout wanted = {slots, StoreLayout::dataOffsetFor(slots), dataBytes};
+        if (!make(wanted, identity, error))
+            return close(), unlink(path.c_str()), false;
+        memcpy(base_ + kStoreBootAt, current, kStoreBootBytes);
+        return true;
+    }
+
+    void swap(StoreWriter &other) noexcept
+    {
+        std::swap(fd_, other.fd_);
+        std::swap(base_, other.base_);
+        std::swap(layout_, other.layout_);
+        std::swap(reader_, other.reader_);
+        std::swap(used_, other.used_);
+        std::swap(retired_, other.retired_);
+        std::swap(end_, other.end_);
+        std::swap(changes_, other.changes_);
+        std::swap(persisted_, other.persisted_);
     }
 
     // What a persist syncs: the data written since the durable end, and the slots, as they stand when it is taken
@@ -465,6 +502,7 @@ private:
         if (ftruncate(fd_, off_t(wanted.fileBytes())))
             return error = std::string("cannot size the store: ") + strerror(errno), false;
         layout_ = wanted;
+        end_ = wanted.dataOffset;
         if (!mapRange(wanted.fileBytes()))
             return error = std::string("cannot map the store: ") + strerror(errno), false;
         memcpy(base_, kStoreMagic, sizeof kStoreMagic);
@@ -509,6 +547,59 @@ private:
     }
 };
 
+// Build a compacted, synced shadow store at `shadowPath` by scanning `source` while `source` remains open and mapped.
+// Because `source` is append-only (offsets published with release, payload bytes immutable while open), scanning
+// `source` concurrently with put/retire on `source` is race-free; callers replay concurrent deltas before swapping.
+inline bool buildCompactedShadow(const StoreWriter &source, const std::string &shadowPath, const uint8_t *identity,
+                                 uint32_t slots, uint64_t dataBytes, StoreWriter &out, std::string &error,
+                                 uint64_t keepBytes = UINT64_MAX, uint32_t keepEntries = UINT32_MAX,
+                                 const char *boot = nullptr)
+{
+    if (!source.base())
+        return error = "source store is not open", false;
+    if (!out.openFresh(shadowPath, identity, slots, dataBytes, error, boot))
+        return false;
+    const StoreLayout &layout = source.layout();
+
+    struct LiveEntry {
+        uint64_t offset;
+        uint32_t length;
+        const uint8_t *name;
+    };
+
+    std::vector<LiveEntry> live;
+    for (uint32_t slot = 0; slot < layout.slots; ++slot) {
+        const uint8_t *entry = source.base() + kStoreHeaderBytes + uint64_t(slot) * kStoreSlotBytes;
+        const uint64_t offset = loadAcquire(entry);
+        if (!offset || offset == kRetired)
+            continue;
+        const uint32_t length = le32(entry + 8);
+        if (offset < layout.dataOffset || offset > layout.fileBytes() || length > layout.fileBytes() - offset)
+            continue;
+        live.push_back({offset, length, entry + 16});
+    }
+    std::sort(live.begin(), live.end(), [](const LiveEntry &a, const LiveEntry &b) {
+        return a.offset < b.offset;
+    });
+    size_t first = live.size();
+    uint64_t kept = 0;
+    while (first > 0 && live.size() - first < keepEntries) {
+        const uint64_t bytes = live[first - 1].length + kStoreAlignment;
+        if (kept + bytes > keepBytes)
+            break;
+        kept += bytes;
+        --first;
+    }
+    for (size_t i = first; i < live.size(); ++i) {
+        if (out.put(live[i].name, source.base() + live[i].offset, live[i].length, true) == StoreWriter::Put::Full)
+            break;
+    }
+    if (!out.persist())
+        return error = "cannot sync " + shadowPath + ": " + strerror(errno), out.close(), unlink(shadowPath.c_str()),
+               false;
+    return true;
+}
+
 // The store at `path` written again with only its live entries (made fresh at `slots` and `dataBytes`), renamed over
 // it: a reader still mapping the old file keeps reading it whole. With `keepBytes` and `keepEntries`, only the newest
 // entries within both are kept (the oldest dropped first: entries are appended in the order they were made), so a full
@@ -518,38 +609,10 @@ inline bool compactStore(const std::string &path, const uint8_t *identity, uint3
                          const char *boot = nullptr)
 {
     const std::string fresh = path + ".new";
-    unlink(fresh.c_str());
     StoreWriter old, made;
     if (!old.open(path, identity, slots, dataBytes, error, boot) ||
-        !made.open(fresh, identity, slots, dataBytes, error, boot))
+        !buildCompactedShadow(old, fresh, identity, slots, dataBytes, made, error, keepBytes, keepEntries, boot))
         return false;
-    const StoreLayout &layout = old.layout();
-    std::vector<std::pair<uint64_t, const uint8_t *>> live;  // offset, slot
-    for (uint32_t slot = 0; slot < layout.slots; ++slot) {
-        const uint8_t *entry = old.base() + kStoreHeaderBytes + uint64_t(slot) * kStoreSlotBytes;
-        const uint64_t offset = loadAcquire(entry);
-        if (offset && offset != kRetired)
-            live.emplace_back(offset, entry);
-    }
-    std::sort(live.begin(), live.end());
-    size_t first = live.size();
-    uint64_t kept = 0;
-    while (first > 0 && live.size() - first < keepEntries) {
-        const uint64_t bytes = le32(live[first - 1].second + 8) + kStoreAlignment;
-        if (kept + bytes > keepBytes)
-            break;
-        kept += bytes;
-        --first;
-    }
-    for (size_t i = first; i < live.size(); ++i) {
-        Bytes bytes;
-        const uint8_t *name = live[i].second + 16;
-        if (old.reader().find(name, bytes) &&
-            made.put(name, bytes.data, uint32_t(bytes.size)) == StoreWriter::Put::Full)
-            break;
-    }
-    if (!made.persist())
-        return error = "cannot sync " + fresh + ": " + strerror(errno), made.close(), unlink(fresh.c_str()), false;
     made.close();
     old.close();
     if (rename(fresh.c_str(), path.c_str()))

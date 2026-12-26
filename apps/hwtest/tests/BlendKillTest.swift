@@ -37,11 +37,7 @@ struct BlendKillTest: HWTest {
     }
 
     static func pass(_ target: MTLTexture, load: MTLLoadAction) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = load
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 0.6)
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, load: load, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 0.6))
         return pass
     }
 
@@ -61,9 +57,7 @@ struct BlendKillTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         let before = GM20BFacade.counters(of: gpu.device)
@@ -131,7 +125,10 @@ struct BlendKillTest: HWTest {
             let arm = try await Self.zetaArm(gpu, stencil: stencil)
             metrics.set("\(label)_wrong", arm.wrong)
             metrics.set("\(label)_colour_changed_bytes", arm.colourChanged)
-            metrics.set("\(label)_kill_binds", (GM20BFacade.counters(of: gpu.device)["blend_kill_binds"] ?? 0) - binds)
+            metrics.set(
+                "\(label)_kill_binds",
+                (GM20BFacade.counters(of: gpu.device)["blend_kill_binds"] ?? 0) - binds
+            )
             paths.append(contentsOf: arm.paths)
             if arm.wrong != 0 { wrong.append("\(label)_wrong") }
             if arm.colourChanged != 0 { wrong.append("\(label)_colour_changed_bytes") }
@@ -170,13 +167,10 @@ struct BlendKillTest: HWTest {
         }
         let colour = try gpu.texture(.bgra8Unorm, side, side, usage: [.renderTarget, .shaderRead])
         let zeta = try gpu.texture(zetaFormat, side, side, usage: [.renderTarget])
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = colour
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(
-            red: zetaClear[0], green: zetaClear[1], blue: zetaClear[2], alpha: zetaClear[3]
+        let pass = GPU.pass(
+            colour,
+            clear: MTLClearColor(red: zetaClear[0], green: zetaClear[1], blue: zetaClear[2], alpha: zetaClear[3])
         )
-        pass.colorAttachments[0].storeAction = .store
         if stencil {
             pass.stencilAttachment.texture = zeta
             pass.stencilAttachment.loadAction = .clear

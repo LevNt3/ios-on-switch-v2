@@ -8,7 +8,6 @@ import unittest
 from pathlib import Path
 
 import emit_prelink
-
 from kits.SwitchABI.sites import Site
 
 KEXT = 'com.example.kext'
@@ -105,6 +104,26 @@ class SitesTest(unittest.TestCase):
         outside = [Site(KEXT, TEXT_VA + len(APPLE), 0, 0xD503201F, 'past the end')]
         with self.assertRaises(ValueError):
             emit_prelink.write_sites(copied(), cache(), outside, [], 0)
+
+    def test_branch_splice_writes_placeholder_and_binds_in_apply(self) -> None:
+        branch_site = [Site(KEXT, TEXT_VA + 4, 0x71000A9F, None, 'splice', '_switch_target')]
+        image = copied()
+        splices = emit_prelink.write_sites(image, cache(), branch_site, [], 0)
+        self.assertEqual(struct.unpack_from('<I', image.output, 4)[0], emit_prelink.BRANCH_PLACEHOLDER)
+        self.assertEqual(splices, [[4, TEXT_VA + 4, '_switch_target']])
+        self.hashes(image, branch_site)
+
+        native = {'segments': [{'va': 0x10000, 'size': 0x4000, 'initprot': 5}]}
+        nimg = emit_prelink.NativeImage(bytes(image.output), native)
+        patched = emit_prelink.bind_branch_splices(nimg, 0, splices, native, {0x12000: ['_switch_target']})
+        expected = 0x14000000 | (((0x12000 - (TEXT_VA + 4)) >> 2) & 0x3FFFFFF)
+        self.assertEqual(struct.unpack_from('<I', nimg.output, 4)[0], expected)
+        self.assertEqual(patched, [(f'{TEXT_VA + 4:#x}', f'{expected:08x}', '0x12000')])
+        with self.assertRaises(ValueError):
+            emit_prelink.bind_branch_splices(nimg, 0, splices, native, {0x12000: ['_switch_target']})
+        nimg_missing = emit_prelink.NativeImage(bytes(image.output), native)
+        with self.assertRaises(ValueError):
+            emit_prelink.bind_branch_splices(nimg_missing, 0, splices, native, {})
 
 
 if __name__ == '__main__':

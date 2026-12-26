@@ -13,6 +13,10 @@ __attribute__((objc_externally_retained)) void useTexture(gm20b::CommandBuffer *
         t = t->_levelsOwner;
     if (!t)
         return;
+    if ((t->_raw.volatileState || t->_raw.purged) && gRM)
+        gRM->raw->ensureTextureResident(t->_raw);
+    if (t->_buffer && (t->_buffer->_raw.volatileState || t->_buffer->_raw.purged) && gRM)
+        gRM->raw->ensureBufferResident(t->_buffer->_raw);
     rc->use(t->_raw, write);
     if (t->_buffer)
         rc->use(t->_buffer->_raw, write);
@@ -23,6 +27,9 @@ __attribute__((objc_externally_retained)) void useTexture(gm20b::CommandBuffer *
 
 __attribute__((objc_externally_retained)) void useBuffer(gm20b::CommandBuffer *rc, SwitchMetalBuffer *b, bool write)
 {
-    if (b)
-        rc->use(b->_raw, write);
+    if (!b)
+        return;
+    if ((b->_raw.volatileState || b->_raw.purged) && gRM)
+        gRM->raw->ensureBufferResident(b->_raw);
+    rc->use(b->_raw, write);
 }

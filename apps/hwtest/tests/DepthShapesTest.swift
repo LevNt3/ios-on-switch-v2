@@ -146,11 +146,7 @@ struct DepthShapesTest: HWTest {
     /// A pass that clears `texture`'s depth to 0.25 (and its stencil to 0x5a) and stores it
     private func clear(_ gpu: GPU, _ texture: MTLTexture, stencil: Bool) async throws {
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.depthAttachment.texture = texture
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.storeAction = .store
-            pass.depthAttachment.clearDepth = 0.25
+            let pass = GPU.pass(depth: texture, clearDepth: 0.25)
             if stencil {
                 pass.stencilAttachment.texture = texture
                 pass.stencilAttachment.loadAction = .clear

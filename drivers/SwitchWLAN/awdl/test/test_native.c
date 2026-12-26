@@ -9,41 +9,20 @@
 //     interface's ifidx, and the 7.x awdl_if form; WLC_E_IF, the 500 ms / 5 s steps, peers from WLC_E_ACTION_FRAME_RX,
 //     awdl_peer_op with the peer's HT element, the host's election told to the firmware, data in and out, teardown;
 //   - a refused or unanswered creation turning AWDL off with one line.
-#include "../awdl.h"
 #include "../awdl_apple80211.h"
 #include "../awdl_bcm.h"
 #include "../awdl_bcm_trace.h"
+#include "awdl_test_common.h"
 #include <errno.h>
 #include <net/if.h>
 #include <net/if_media.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
-extern int test_failures;
-#define NCHECK(x)                                                        \
-    do {                                                                 \
-        if (!(x)) {                                                      \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); \
-            test_failures++;                                             \
-        }                                                                \
-    } while (0)
+#define NCHECK AWDL_CHECK
 
 static int bytes_eq(const uint8_t *got, size_t n, const char *hex)
 {
     uint8_t want[512];
-    size_t k = 0;
-    while (*hex) {
-        if (*hex == ' ') {
-            hex++;
-            continue;
-        }
-        unsigned v;
-        if (k == sizeof want || sscanf(hex, "%2x", &v) != 1)
-            return 0;
-        want[k++] = (uint8_t)v;
-        hex += 2;
-    }
+    const size_t k = awdl_test_unhex(hex, want, sizeof want);
     if (k != n || memcmp(got, want, n)) {
         fprintf(stderr, "  got:");
         for (size_t i = 0; i < n; ++i)

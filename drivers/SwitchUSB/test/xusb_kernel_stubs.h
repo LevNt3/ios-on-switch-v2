@@ -10,35 +10,12 @@
 #include <stdio.h>
 
 #ifdef __cplusplus
-#include <mutex>
 #include <stdexcept>
+
+#include "kits/SwitchTestStubs/SwitchTestMutexLocks.h"
 
 extern "C" void switch_test_delay_us(unsigned us);
 extern "C" void switch_test_sleep_ms(unsigned ms);
-
-struct IOLock {
-    std::mutex mutex;
-};
-
-inline IOLock *IOLockAlloc()
-{
-    return new IOLock;
-}
-
-inline void IOLockFree(const IOLock *lock)
-{
-    delete lock;
-}
-
-__attribute__((no_thread_safety_analysis)) inline void IOLockLock(IOLock *lock)
-{
-    lock->mutex.lock();
-}
-
-__attribute__((no_thread_safety_analysis)) inline void IOLockUnlock(IOLock *lock)
-{
-    lock->mutex.unlock();
-}
 
 inline void IODelay(unsigned us)
 {
@@ -67,7 +44,9 @@ __attribute__((format(printf, 1, 2), noreturn)) inline void panic(const char *fo
 extern "C" {
 #endif
 
+#ifndef NSEC_PER_USEC
 #define NSEC_PER_USEC 1000u
+#endif
 __attribute__((format(printf, 1, 2))) void IOLog(const char *format, ...);
 #define OS_LOG_DEFAULT   0
 #define os_log(log, ...) IOLog(__VA_ARGS__)

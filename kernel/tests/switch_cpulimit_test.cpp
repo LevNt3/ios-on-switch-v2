@@ -4,23 +4,16 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <fstream>
-#include <sstream>
 #include <string>
+
+#include "kernel/tests/test_text.h"
 
 #include <switch/cpulimit.h>
 
+using switch_ios::test::ReadRunfile;
 using testing::HasSubstr;
 
 namespace {
-
-std::string Text(const char *path)
-{
-    std::ifstream file(path, std::ios::binary);
-    std::stringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
 
 TEST(SwitchCpuLimit, SmallSharesScaleAndKeepTheirLimit)
 {
@@ -43,7 +36,7 @@ TEST(SwitchCpuLimit, AWholeCoreOrMoreIsLiftedUntouched)
 TEST(SwitchCpuLimit, BothTreesLiftBeforeRemovingALimit)
 {
     for (const char *path : {THREAD_10063, THREAD_12377}) {
-        const std::string s = Text(path);
+        const std::string s = ReadRunfile(path);
         const size_t fn = s.find("\nthread_set_cpulimit(int action, uint8_t percentage, uint64_t interval_ns)\n");
         ASSERT_NE(fn, std::string::npos) << path;
         const std::string body = s.substr(fn, s.find("\n}\n", fn) - fn);

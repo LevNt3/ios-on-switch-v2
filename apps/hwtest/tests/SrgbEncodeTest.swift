@@ -51,38 +51,28 @@ struct SrgbEncodeTest: HWTest {
     static let formats: [(MTLPixelFormat, red: Int)] = [(.bgra8Unorm_srgb, 2), (.rgba8Unorm_srgb, 0)]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        var tally = (values: 0, half: 0, float: 0, special: 0, delta: 0)
-        for format in Self.formats {
-            for (name, sweep) in [("half", Self.half), ("float", Self.float)] {
-                do {
-                    let reading = try await Self.encoded(gpu, format, sweep)
-                    tally.values += sweep.values.count
-                    tally.special += reading.special
-                    tally.delta = max(tally.delta, reading.delta)
-                    if name == "half" { tally.half += reading.wrong } else { tally.float += reading.wrong }
-                } catch {
-                    checks.append(("\(format.0.rawValue) \(name): \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            var tally = (values: 0, half: 0, float: 0, special: 0, delta: 0)
+            for format in Self.formats {
+                for (name, sweep) in [("half", Self.half), ("float", Self.float)] {
+                    do {
+                        let reading = try await Self.encoded(gpu, format, sweep)
+                        tally.values += sweep.values.count
+                        tally.special += reading.special
+                        tally.delta = max(tally.delta, reading.delta)
+                        if name == "half" { tally.half += reading.wrong } else { tally.float += reading.wrong }
+                    } catch {
+                        checks.append(("\(format.0.rawValue) \(name): \(GPU.describe(error))", false))
+                    }
                 }
             }
+            metrics.set("srgb_encode_values", tally.values)
+            metrics.set("srgb_encode_half_wrong", tally.half)
+            metrics.set("srgb_encode_float_wrong", tally.float)
+            metrics.set("srgb_encode_special_wrong", tally.special)
+            metrics.set("srgb_encode_max_delta", tally.delta)
+            checks.append(("every byte within one code of Metal's", tally.delta <= 1))
         }
-        metrics.set("srgb_encode_values", tally.values)
-        metrics.set("srgb_encode_half_wrong", tally.half)
-        metrics.set("srgb_encode_float_wrong", tally.float)
-        metrics.set("srgb_encode_special_wrong", tally.special)
-        metrics.set("srgb_encode_max_delta", tally.delta)
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every byte within one code of Metal's", tally.delta <= 1))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     /// Channels off Metal's byte among the ordinary values and among the specials, and the largest difference
@@ -99,11 +89,7 @@ struct SrgbEncodeTest: HWTest {
             }
         )
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             encoder.setRenderPipelineState(state)
             var corners = GPU.fullScreen
             var row = UInt32(width)

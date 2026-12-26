@@ -17,3 +17,8 @@ _kernel_thread_start_priority
 _lck_mtx_sleep_with_inheritor
 _wakeup_all_with_inheritor
 _thread_call_allocate_with_qos
+# kernel/switch/vfs/apfs_fletcher64.S: Cortex-A57 8-lane NEON APFS Fletcher-64 (prelink branch splice).
+_switch_apfs_fletcher64
+_switch_apfs_fletcher64_0
+_switch_apfs_fletcher64_raw
+_switch_apfs_obj_checksum

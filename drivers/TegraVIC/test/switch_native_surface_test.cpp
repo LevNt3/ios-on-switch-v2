@@ -244,17 +244,26 @@ extern "C" void switch_gpu_admission_changed(void)
 {}
 
 extern "C" int switch_gpu_backing_export_read(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                              switch_gpu_cpu_lease **owned)
+                                              switch_gpu_snapshot_lease *owned)
 {
     if (duringExport)
         duringExport();
     *producer = backing->producer;
+    *owned = {nullptr, backing, 0};
     return switch_gpu_backing_cpu_acquire_owned(backing, 0, uint64_t(backing->pageCount) * 4096,
-                                                kRead | kNoCache | kAvoidSync, owned);
+                                                kRead | kNoCache | kAvoidSync, &owned->lease);
+}
+
+extern "C" int switch_gpu_backing_snapshot_release(switch_gpu_snapshot_lease *owned)
+{
+    const int error = switch_gpu_backing_cpu_release_owned(&owned->lease, 0);
+    if (!error)
+        *owned = {};
+    return error;
 }
 
 extern "C" int switch_gpu_backing_snapshot_read(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                                switch_gpu_cpu_lease **owned)
+                                                switch_gpu_snapshot_lease *owned)
 {
     return switch_gpu_backing_export_read(backing, producer, owned);
 }
@@ -275,7 +284,7 @@ extern "C" void switch_gpu_backing_token_release(const switch_gpu_backing_token 
 
 extern "C" int switch_gpu_backing_snapshot_read_promises(switch_gpu_backing *backing,
                                                          switch_gpu_backing_token *producer,
-                                                         switch_gpu_cpu_lease **owned,
+                                                         switch_gpu_snapshot_lease *owned,
                                                          switch_gpu_backing_token *promises, uint32_t capacity)
 {
     if (backing->promises.size() > capacity)
@@ -289,21 +298,22 @@ extern "C" int switch_gpu_backing_snapshot_read_promises(switch_gpu_backing *bac
 }
 
 extern "C" int switch_gpu_backing_snapshot_read_wait(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                                     switch_gpu_cpu_lease **owned);
+                                                     switch_gpu_snapshot_lease *owned);
 
 extern "C" int switch_gpu_backing_snapshot_read_cpu(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                                    switch_gpu_cpu_lease **owned)
+                                                    switch_gpu_snapshot_lease *owned)
 {
     return switch_gpu_backing_snapshot_read_wait(backing, producer, owned);
 }
 
 extern "C" int switch_gpu_backing_snapshot_read_wait(switch_gpu_backing *backing, switch_gpu_backing_token *producer,
-                                                     switch_gpu_cpu_lease **owned)
+                                                     switch_gpu_snapshot_lease *owned)
 {
     if (duringExport)
         duringExport();
-    const int error =
-        switch_gpu_backing_cpu_acquire_owned(backing, 0, uint64_t(backing->pageCount) * 4096, kRead | kNoCache, owned);
+    *owned = {nullptr, backing, 0};
+    const int error = switch_gpu_backing_cpu_acquire_owned(backing, 0, uint64_t(backing->pageCount) * 4096,
+                                                           kRead | kNoCache, &owned->lease);
     if (!error)
         *producer = backing->producer;
     return error;
@@ -709,7 +719,7 @@ TEST_F(NativeSurface, AJobsDestinationAccessGivesItsReservationToAPublisherWaiti
     EXPECT_FALSE(waited) << "the job waited for a gate whose holder waited for the job's reservation";
     EXPECT_EQ(published.get(), 0);
     EXPECT_EQ(entered.get(), 0);
-    EXPECT_EQ(held.lease, nullptr);
+    EXPECT_FALSE(held.lease);
     EXPECT_EQ(logical.writers, 0u);
 }
 
@@ -759,12 +769,12 @@ TEST_F(TurnedSurface, TheDisplayAcquiresTheTurnedPictureItself)
     const unsigned readers = native.readers;
     SwitchNativeScanout scanout = {};
     EXPECT_EQ(switch_native_scanout_acquire(turnedObject, &scanout), -95);
-    EXPECT_EQ(scanout.lease, nullptr);
+    EXPECT_FALSE(scanout.lease);
     ASSERT_EQ(switch_native_scanout_acquire(turnedObject, &scanout, true), 0);
     EXPECT_EQ(scanout.view.native, &native);
     EXPECT_EQ(scanout.view.turn.transform, 7u);
     EXPECT_EQ(scanout.view.turn.width, 1280u);
-    EXPECT_NE(scanout.lease, nullptr);
+    EXPECT_TRUE(scanout.lease);
     EXPECT_EQ(native.readers, readers + 1);
     EXPECT_EQ(turns, 0u);
     switch_native_scanout_release(&scanout);
@@ -784,7 +794,7 @@ TEST_F(TurnedSurface, ADestinationWrittenAfterItsTurnHasNoPictureForTheDisplay)
     const unsigned readers = native.readers;
     SwitchNativeScanout scanout = {};
     EXPECT_EQ(switch_native_scanout_acquire(turnedObject, &scanout, true), -2);
-    EXPECT_EQ(scanout.lease, nullptr);
+    EXPECT_FALSE(scanout.lease);
     EXPECT_EQ(scanout.view.native, nullptr);
     EXPECT_EQ(native.readers, readers);
 }
@@ -1396,7 +1406,7 @@ TEST_F(NativeSurface, ScanoutSnapshotRefusesConflictingLogicalWriterWithoutWaiti
     ASSERT_EQ(switch_gpu_backing_conversion_reserve(&logical, kWrite, 1, &writer), 0);
     SwitchNativeScanout scanout = {};
     EXPECT_EQ(switch_native_scanout_acquire(object, &scanout), -16);
-    EXPECT_EQ(scanout.lease, nullptr);
+    EXPECT_FALSE(scanout.lease);
     EXPECT_EQ(scanout.view.native, nullptr);
     EXPECT_EQ(native.readers, 1u);
     EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&writer, 0), 0);
@@ -1436,7 +1446,7 @@ TEST_F(NativeSurface, ScanoutAcquireDoesNotWaitForAPublicationWaitingOnTheScreen
     });
     ASSERT_EQ(display.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_EQ(display.get(), -16);
-    EXPECT_EQ(next.lease, nullptr);
+    EXPECT_FALSE(next.lease);
     EXPECT_EQ(publisher.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
     switch_native_scanout_release(&onScreen);
     EXPECT_EQ(publisher.get(), 0);
@@ -1453,7 +1463,7 @@ TEST_F(NativeSurface, PitchMutationDuringSnapshotHandoffCannotChangeTheAcceptedI
     };
     SwitchNativeScanout scanout = {};
     EXPECT_EQ(switch_native_scanout_pitch(object, &scanout), SWITCH_GPU_BACKING_STALE);
-    EXPECT_EQ(scanout.lease, nullptr);
+    EXPECT_FALSE(scanout.lease);
     EXPECT_EQ(logical.readers, 0u);
     EXPECT_EQ(SwitchMemoryAttachment::cpuUsers(memory), 0u);
 }
@@ -1632,7 +1642,7 @@ TEST_F(NativeSurface, PitchScanoutCapturesAndRetainsWriterPromisesAtomically)
     logical.promises = {{44, 0, SWITCH_GPU_ENGINE_PROMISE, 2048}};
     tokenRetainError = -19;
     EXPECT_EQ(switch_native_scanout_pitch(object, &scanout), -19);
-    EXPECT_EQ(scanout.lease, nullptr);
+    EXPECT_FALSE(scanout.lease);
     EXPECT_EQ(promiseTokenRefs, 0u);
 }
 

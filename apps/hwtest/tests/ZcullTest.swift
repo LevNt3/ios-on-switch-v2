@@ -33,9 +33,7 @@ struct ZcullTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let target = try gpu.texture(.bgra8Unorm, Self.width, Self.height, usage: [.renderTarget, .shaderRead])
         let depth = try gpu.texture(
             .depth32Float, Self.width, Self.height, usage: [.renderTarget], storage: .memoryless
@@ -52,15 +50,12 @@ struct ZcullTest: HWTest {
         let all = { (z: Float) in GPU.pixelQuad(0, 0, w, h, width: w, height: h, z: z) }
         func encode(_ clearDepth: Double, _ draws: [Draw]) -> (MTLCommandBuffer) -> Void {
             { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                pass.depthAttachment.texture = depth
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.clearDepth = clearDepth
-                pass.depthAttachment.storeAction = .dontCare
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                    target,
+                    depth: depth,
+                    depthStore: .dontCare,
+                    clearDepth: clearDepth
+                ))!
                 encoder.setRenderPipelineState(pipeline)
                 for draw in draws {
                     var corners = draw.corners
@@ -129,7 +124,8 @@ struct ZcullTest: HWTest {
         if passes < 3 { wrong.append("zcull_passes") }
         if invalidations < 1 { wrong.append("zcull_invalidations") }
         await arms(
-            ArmContext(gpu: gpu, target: target, width: w, height: h, state: { state($0) }), &metrics, &wrong, &paths
+            ArmContext(gpu: gpu, target: target, width: w, height: h, state: { state($0) }), &metrics, &wrong,
+            &paths
         )
         info(&metrics, &wrong)
         do {

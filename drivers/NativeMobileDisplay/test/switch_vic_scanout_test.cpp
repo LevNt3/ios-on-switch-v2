@@ -9,6 +9,7 @@
 #include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraVIC/SwitchVICScanoutConvert.h"
 #include "bazel/testing/source_text.h"
+#include "display_dc_test_model.h"
 
 #define SWITCH_FRAME_TIMELINE          0
 #define IONew(type, count)             static_cast<type *>(std::calloc(count, sizeof(type)))
@@ -33,20 +34,7 @@ struct OriginalLegacySwapRequest {
     int id;
 };
 
-class OSObject {
-public:
-    int refs = 1;
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        --refs;
-    }
-};
+class OSObject : public display_test::RefCounted {};
 
 using IOByteCount = uint64_t;
 constexpr unsigned kIOMemoryMapperNone = 0x800;
@@ -174,7 +162,7 @@ int switch_native_scanout_pitch_wait(OSObject *, SwitchNativeScanout *scanout)
 {
     ++snapshots;
     *scanout = {};
-    scanout->lease = &sourceLease;
+    scanout->lease.lease = &sourceLease;
     scanout->view.native = &sourceBacking;
     scanout->view.producer = {41, 1, SWITCH_GPU_ENGINE_GM20B, 3};
     scanout->allocation.page_count = sourceBacking.pages;
@@ -200,7 +188,7 @@ int switch_vic_scanout_place(const SwitchNativeScanout *source, const TegraVICIm
     placedTarget = destination;
     if (placeError)
         return placeError;
-    output->lease = &targetLease;
+    output->lease.lease = &targetLease;
     output->view.producer = {(uint64_t(5) << 32) + 77, 1, SWITCH_GPU_ENGINE_VIC, 161};
     return 0;
 }
@@ -290,7 +278,8 @@ struct Display {
         SwitchNativeScanout *native;
     };
 
-    bool primary = true, hwRotate = true, doubleBuffer = true, gpuCopy = true, copyStopping = false;
+    bool primary = true, hwRotate = true, doubleBuffer = true, gpuCopy = true, copyStopping = false,
+         copySuspending = false;
     bool kickDeferred = false, transferred = false, latchRetire = true, gpuRetired = false, rekick = false;
     bool hwSuspended = false, gpuPresentDeferred = false, gpuDonePending = false, gpuScanout = false;
     bool planeNextSet = false;
@@ -303,8 +292,20 @@ struct Display {
     Source *copySource = &source;
     unsigned presented = 0, retiredUnshown = 0, retired = 0, kicks = 0, unshown = 0, taken = 0, finished = 0;
     int armedFor = -1;
+
+    struct {
+        uint32_t gen = 1;
+
+        uint32_t generation() const
+        {
+            return gen;
+        }
+    } completionFlip;
+
     switch_gpu_backing_token waiterFor = {};
-    unsigned waiters = 0;
+    unsigned waiters = 0, waiterCancels = 0;
+    uint32_t waiterGen = 0, cancelledGen = 0;
+    bool armedBeforeFence = false;
 
     uint32_t surfaceAddress(int i) const
     {
@@ -316,7 +317,7 @@ struct Display {
         ++taken;
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *, bool, uint64_t = 0)
     {
         ++retired;
         return true;
@@ -383,10 +384,18 @@ struct Display {
         return true;
     }
 
-    void armCompletionFlipWaiter(const switch_gpu_backing_token &producer)
+    void armCompletionFlipWaiter(const switch_gpu_backing_token &producer, uint32_t expectedGeneration)
     {
+        armedBeforeFence = (fences == 0u);
         waiterFor = producer;
+        waiterGen = expectedGeneration;
         ++waiters;
+    }
+
+    void cancelCompletionFlipWaiter(uint32_t expectedGeneration)
+    {
+        cancelledGen = expectedGeneration;
+        ++waiterCancels;
     }
 
 #include "../SwitchUnshownSource.h"
@@ -507,7 +516,7 @@ TEST_F(VicScanout, EverySurfaceHeldDefersToTheFrameEndThatFreesOne)
 TEST_F(VicScanout, TheWindowBSurfacesTheFlipShowsAreWaitedForByTheJob)
 {
     SwitchNativeScanout shown = {};
-    shown.lease = &sourceLease;
+    shown.lease.lease = &sourceLease;
     shown.view.native = &windowB;
     shown.view.producer = {12, 1, SWITCH_GPU_ENGINE_GM20B, 4};
     display.planeSlots[2].native = &shown;
@@ -583,7 +592,7 @@ TEST_F(VicScanout, AJobOnALostSourceOrVicsOwnFailurePanics)
 TEST_F(VicScanout, AJobBehindAGoneWindowBWriterRetiresItsSwapUnshown)
 {
     SwitchNativeScanout shown = {};
-    shown.lease = &sourceLease;
+    shown.lease.lease = &sourceLease;
     shown.view.native = &windowB;
     shown.view.producer = {12, 1, SWITCH_GPU_ENGINE_GM20B, 4};
     display.planeSlots[2].native = &shown;
@@ -633,14 +642,18 @@ TEST_F(VicScanout, TheKickTriesVicAfterTheGpuCopyAndBeforeTheCpu)
 {
     const std::string source = switch_ios::test::SourceText("../NativeLegacyDisplay.cpp");
     const std::string kick = switch_ios::test::Between(source, "    void kickOnce()", "\n    }\n");
+    const std::string fallback = switch_ios::test::Between(source, "    bool kickCpuOrVicFallback(", "\n    }\n");
     const auto gpu = kick.find("offerGpuCopy(request, memory");
-    const auto vic = kick.find("if (offerVicCopy(request, surface, sourceStride, allocation, width, height, blockLog2, "
-                               "kickAt))");
-    const auto refused = kick.find("if (cpuCopyRefused(request, kickAt))");
-    const auto cpu = kick.find("sourceMapping(memory, ownedSource)");
+    const auto fall = kick.find("kickCpuOrVicFallback(");
+    const auto vic = fallback.find("if (offerVicCopy(request, surface, sourceStride, allocation, width, height, "
+                                   "blockLog2, kickAt))");
+    const auto refused = fallback.find("if (cpuCopyRefused(request, kickAt))");
+    const auto cpu = fallback.find("sourceMapping(memory, ownedSource)");
+    ASSERT_NE(gpu, std::string::npos);
+    ASSERT_NE(fall, std::string::npos);
     ASSERT_NE(vic, std::string::npos);
     ASSERT_NE(refused, std::string::npos);
-    EXPECT_LT(gpu, vic);
+    EXPECT_LT(gpu, fall);
     EXPECT_LT(vic, refused);
     EXPECT_LT(refused, cpu);
     EXPECT_THAT(source,
@@ -666,5 +679,33 @@ TEST_F(VicScanout, DescriptorPrepareFailureRefusesTiledOfferAndSnapshotCheckClea
     EXPECT_TRUE(display.vicCopyWork());
     EXPECT_EQ(completedStatus, -22);
     EXPECT_EQ(descriptor.prepares, 0u);
+}
+
+TEST_F(VicScanout, WaiterIsArmedBeforeFenceCancelledOnFenceErrorAndBlockedDuringSuspend)
+{
+    display.completionFlip.gen = 7;
+    ASSERT_TRUE(offer(3072));
+    ASSERT_TRUE(display.vicCopyWork());
+    EXPECT_TRUE(display.armedBeforeFence) << "waiter must be armed before switch_host1x_token_fence";
+    EXPECT_EQ(display.waiterGen, 7u);
+    EXPECT_EQ(display.waiterCancels, 0u);
+    ASSERT_TRUE(display.finishVicCopy(0));
+
+    fences = 0;
+    fenceError = -95;
+    display.ring.free = 2;
+    display.ring.claimed = Display::kNoBuffer;
+    display.completionFlip.gen = 8;
+    ASSERT_TRUE(offer(3072));
+    ASSERT_TRUE(display.vicCopyWork());
+    EXPECT_TRUE(display.armedBeforeFence);
+    EXPECT_EQ(display.waiterGen, 8u);
+    EXPECT_EQ(display.waiterCancels, 1u);
+    EXPECT_EQ(display.cancelledGen, 8u);
+    ASSERT_TRUE(display.finishVicCopy(completedStatus));
+
+    fenceError = 0;
+    display.copySuspending = true;
+    EXPECT_FALSE(offer(3072));
 }
 }  // namespace

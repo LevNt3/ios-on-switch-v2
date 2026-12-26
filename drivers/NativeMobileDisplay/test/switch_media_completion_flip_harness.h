@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NativeLegacyDisplay's windows B and C as SwitchMediaCompletionFlipDisplay.h, planeStage and the latch drive them,
-// against a model of DC A: per window an assembly copy, the ARM copy its UPDATE takes and the active copy a boundary
-// takes while its ACT_REQ is out (CSC and filter words are live). kEveryWindow models a controller whose any UPDATE
-// arms and any ACT_REQ latches every window. The offer (planeFence), the completion (gpuComplete), its pass
-// (finishPlaneFence, planeOut) and the frame end (planeFrameEnd) are NativeLegacyDisplay's as far as windows B and C
-// see them; the rest is the real code.
 #pragma once
+#include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
 #include <cstdarg>
@@ -18,14 +13,11 @@
 #include <vector>
 
 #include "../../TegraGM20B/SwitchGpuBacking.h"
-#include "../../TegraHost1x/SwitchHost1xFence.h"
 #include "../../TegraHost1x/SwitchHost1xDisplay.h"
+#include "../../TegraHost1x/SwitchHost1xFence.h"
 #include "../SwitchCompletionFlip.h"
-#include "display_filter_context.h"
-#include "../SwitchDisplayComposition.h"
 #include "../SwitchDisplayRetirement.h"
-#include "../SwitchDisplayMemoryEnvelope.h"
-#include "../SwitchLandscapeWindows.h"
+#include "display_overlay_test_base.h"
 
 constexpr int kIOReturnAborted = static_cast<int>(0xe00002eb), kIOReturnSuccess = 0;
 using IOReturn = int;
@@ -49,9 +41,6 @@ struct HostStream {
 inline HostStream gHost;
 inline std::function<void(void *, int)> gDelivered;
 
-// The GPU-to-host1x bridge a GPU-rendered set's stream waits on (SwitchGpuPlaneStream.h), as SwitchGpuBridge.h
-// describes it. held: the bridge retains its producers, so their reason (why) is readable only until its release.
-// failed: the failure stored before the release of its syncpoint; status: its producers' outcome.
 struct BridgeModel {
     unsigned submits = 0, notifies = 0, releases = 0, watches = 0;
     int jobless = 1, failed = 0, status = 0, why = 0;
@@ -63,7 +52,7 @@ struct BridgeModel {
 
 inline BridgeModel gBridge;
 inline int gTokensWhy = SWITCH_GPU_BACKING_WRITER_GONE;
-}
+}  // namespace media_flip_test
 
 struct switch_gpu_bridge {
     int unused;
@@ -167,11 +156,20 @@ inline int switch_host1x_display_cancel(SwitchHost1xDisplayStream *stream)
 
 namespace media_flip_test {
 
+using display_test::gPreemptionOff;
+using display_test::IOSimpleLockLockDisableInterrupt;
+using display_test::IOSimpleLockUnlockEnableInterrupt;
+using display_test::panic;
+using DcModel = display_test::DcAllWindowsModel;
+using Words = display_test::DcWords<DcModel>;
+using SwitchMMIOWords = Words;
+using IOSimpleLock = display_test::SimpleLockStub;
+using display_test::IOInterruptState;
+
 inline std::vector<std::string> gLog;
 inline int gFenceResult = 0;
 inline unsigned gFences = 0;
 
-// host1x's filter waiters as the display registers them, with what each producer's job record says in the filter.
 struct FilterWaiter {
     void (*fn)(void *);
     void *ctx;
@@ -179,34 +177,19 @@ struct FilterWaiter {
 };
 
 inline std::vector<FilterWaiter> gWaiters;
+inline std::vector<switch_host1x_filter_handle> gCancelledWaiters;
 inline int gWaitResult = 0, gProducerCertain = 1;
-inline std::set<uint64_t> gUncertain, gDoneAtArm;  // producers' fences: still running in the filter, done at the arm
-
-[[noreturn]] __attribute__((format(printf, 1, 2))) inline void panic(const char *format, ...)
-{
-    char text[512];
-    va_list ap;
-    va_start(ap, format);
-    vsnprintf(text, sizeof(text), format, ap);
-    va_end(ap);
-    throw std::runtime_error(text);
-}
-
-// Interrupts or preemption off: a simple lock held, or host1x's syncpoint filter running. Nothing that blocks or
-// logs may run then (XNU panics on a mutex with preemption disabled); IOLog throws here.
-inline int gPreemptionOff = 0;
+inline std::set<uint64_t> gUncertain, gDoneAtArm;
 
 __attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
 {
     filterMayNot("IOLog");
     if (gPreemptionOff)
         throw std::runtime_error(std::string("IOLog with preemption disabled: ") + format);
-    char text[512];
     va_list ap;
     va_start(ap, format);
-    vsnprintf(text, sizeof(text), format, ap);
+    display_test::logAppend(gLog, format, ap);
     va_end(ap);
-    gLog.emplace_back(text);
 }
 
 inline int switch_emc_display_memory_ready()
@@ -217,28 +200,6 @@ inline int switch_emc_display_memory_ready()
 inline int switch_emc_display_memory_reserve(const switch_display_memory_head *)
 {
     return 0;
-}
-
-struct IOSimpleLock {
-    bool held = false;
-};
-
-using IOInterruptState = int;
-
-inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
-{
-    filterMayNot("IOSimpleLock");
-    if (lock->held)
-        throw std::runtime_error("completionFlipLock taken while held");
-    lock->held = true;
-    ++gPreemptionOff;
-    return 0;
-}
-
-inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState)
-{
-    lock->held = false;
-    --gPreemptionOff;
 }
 
 inline uint64_t gClock = 1000;
@@ -263,129 +224,7 @@ inline int switch_host1x_token_fence(const switch_gpu_backing_token *, uint32_t,
     return gFenceResult;
 }
 
-struct DcModel {
-    enum Promote {
-        kPerWindow,
-        kEveryWindow
-    };
-
-    static constexpr uint32_t kStateAccess = 0x040, kStateControl = 0x041;
-    std::array<uint32_t, 4096> assembly{}, armed{}, active{};
-    uint32_t requested = 0;
-    Promote promote = kPerWindow;
-    bool completionDropsAddresses = false, completing = false;
-    std::vector<uint32_t> written;
-
-    static int window(uint32_t word)
-    {
-        if (word >= 0xb80 && word < 0xc00)
-            return 0;
-        if (word >= 0xd80 && word < 0xe00)
-            return 1;
-        if (word >= 0xf80 && word < 0x1000)
-            return 2;
-        return -1;
-    }
-
-    void copy(std::array<uint32_t, 4096> &to, const std::array<uint32_t, 4096> &from, unsigned w)
-    {
-        const uint32_t first = w == 0 ? 0xb80 : w == 1 ? 0xd80 : 0xf80;
-        for (uint32_t word = first; word < first + 0x80; ++word)
-            to[word] = from[word];
-    }
-
-    void write(uint32_t word, uint32_t value)
-    {
-        written.push_back(word);
-        if (word == kStateControl) {
-            for (unsigned w = 0; w != 3; ++w)
-                if ((value & (1u << (9 + w))) || (promote == kEveryWindow && (value & 0xf00u)))
-                    copy(armed, assembly, w);
-            requested |= value & 0xfu;
-            return;
-        }
-        if (window(word) >= 0) {
-            if (!(completing && completionDropsAddresses))
-                assembly[word] = value;
-        } else {
-            assembly[word] = active[word] = value;
-        }
-    }
-
-    uint32_t read(uint32_t word) const
-    {
-        if (word == kStateControl)
-            return requested;
-        if (window(word) >= 0)
-            return (active[kStateAccess] & 1u) ? active[word] : assembly[word];
-        return active[word];
-    }
-
-    void boundary()
-    {
-        for (unsigned w = 0; w != 3; ++w)
-            if ((requested & (2u << w)) || (promote == kEveryWindow && requested))
-                copy(active, armed, w);
-        requested = 0;
-    }
-};
-
-struct Words {
-    DcModel *dc = nullptr;
-    uint32_t base = 0;
-
-    struct Ref {
-        DcModel *dc;
-        uint32_t word;
-
-        operator uint32_t() const
-        {
-            return dc->read(word);
-        }
-
-        Ref &operator=(uint32_t value)
-        {
-            dc->write(word, value);
-            return *this;
-        }
-
-        Ref &operator=(const Ref &other)
-        {
-            return *this = static_cast<uint32_t>(other);
-        }
-    };
-
-    Ref operator[](uint32_t word) const
-    {
-        return {dc, base + word};
-    }
-
-    Words operator+(uint32_t offset) const
-    {
-        return {dc, base + offset};
-    }
-};
-
-using SwitchMMIOWords = Words;
-
-struct Display : OSObject {
-    using PlaneSet = switch_display::Composition;
-    using Window = switch_landscape::Window;
-    using PlaneCommits = switch_display::Compositions<PlaneSet>;
-    using Commits = PlaneCommits;
-    static constexpr int kNoBuffer = -1;
-    static constexpr uint32_t kWinABase = 0xb80, kWinBBase = 0xd80, kWinCBase = 0xf80;
-    static constexpr uint32_t kWinbufBBase = 0xdc0, kWinbufCBase = 0xfc0, kWincBBase = 0xc00, kWincCBase = 0xe00;
-    static constexpr uint32_t kWinAUpdate = 1 << 9, kWinBUpdate = 1 << 10, kWinCUpdate = 1 << 11;
-    static constexpr uint32_t kWinAActReq = 2, kWinBActReq = 4, kWinCActReq = 8;
-    static constexpr uint32_t kGeneralUpdate = 1 << 8, kGeneralActReq = 1;
-    static constexpr uint32_t kWinBActHcntrSel = 1 << 4, kWinCActHcntrSel = 1 << 6;
-    static constexpr uint32_t kWinBUnderflowInt = 1 << 9, kWinCUnderflowInt = 1 << 10;
-    static constexpr uint32_t kDcRegActControl = 0x43, kDcStateControl = 0x41;
-    static constexpr uint32_t kDcIntEnable = 0x39, kDcIntStatus = 0x37;
-    static constexpr uint32_t kDcStateAccess = 0x40, kReadMuxActive = 1, kWriteMuxActive = 4;
-    static constexpr unsigned kLatchFrames = 4;
-
+struct Display : OSObject, display_test::OverlayDisplayBase {
     struct Slot {
         uint64_t low = 0;
     } planeSlots[8];
@@ -405,21 +244,14 @@ struct Display : OSObject {
 
     DcModel model;
     Words dc{&model};
-    bool entryPlaneSet[4] = {};
-    PlaneSet sets[Commits::kSlots + 1] = {};
-    Commits planeLatch;
-    PlaneSet planeTarget = {}, planeHeld = {}, planeFencing = {};
-    bool planeHeldSet = false, planeBlending = false, planeFiltersWritten[2] = {};
-    bool stats = false, gpuScanout = false, planesOn = true, planesAttached = true, copyPlaneJoined = false;
+    PlaneSet planeFencing = {};
+    bool planesAttached = true, copyPlaneJoined = false;
     bool hwSuspended = false, gpuDonePending = false, planeFencePending = false, transferred = false;
-    int planeCsc[2][2] = {{-1, -1}, {-1, -1}}, gpuStatus = 0;
-    uint32_t planeBlendSaved[3] = {}, pitchActControl = UINT32_MAX;
-    uint64_t planeRequestedAt = 0, frameEnds = 10;
-    unsigned stPlaneFlips = 0, stPlaneDropped = 0, deadlines = 0, releases = 0, planeUnderflowRun = 0;
+    int gpuStatus = 0;
     unsigned notShown = 0;
-    int offered = 0;  // planeFenceWithMediaFlip's result at the last offer
+    int offered = 0;
     bool flipStarted = false;
-    std::vector<uint64_t> shown;  // the take sequence of every set the latch saw taken
+    std::vector<uint64_t> shown;
     std::function<void()> midFrameEnd;
 
     Display()
@@ -431,6 +263,10 @@ struct Display : OSObject {
         mediaFlipRequestedSeq = 0;
         mediaHostStream = {};
         mediaHostGeneration = 0;
+        for (auto &offer : mediaHostOffers)
+            offer = {};
+        deferredMediaFlipLog = {};
+        gCancelledWaiters.clear();
         gTokensWhy = SWITCH_GPU_BACKING_WRITER_GONE;
         gHost = {};
         gHost.write = [this](uint32_t word, uint32_t value) {
@@ -441,33 +277,8 @@ struct Display : OSObject {
         };
         if (!startMediaHostFlip())
             throw std::runtime_error("host stream setup");
-        planeLatch.values = sets;
-        switch_display_memory_head mode{};
-        mode.pixel_clock_hz = 78000000;
-        mode.active_width = 720;
-        mode.active_height = 1280;
-        mode.total_width = 1000;
-        mode.total_height = 1300;
-        if (!displayMemory.configure(mode, 720, 1280, false))
+        if (!displayMemory.configure(display_test::switchPanelMode(), 720, 1280, false))
             throw std::runtime_error("display memory");
-    }
-
-    void scanoutMemoryBarrier()
-    {}
-
-    void planeReleaseIdle()
-    {
-        ++releases;
-    }
-
-    const void *firstUntaken() const
-    {
-        return nullptr;
-    }
-
-    bool planeWindowIdle() const
-    {
-        return false;
     }
 
     static bool windowProbeBusy()
@@ -483,32 +294,6 @@ struct Display : OSObject {
     static bool dcChannelProbed()
     {
         return false;
-    }
-
-    void getDisplayDimensions(uint32_t *width, uint32_t *height)
-    {
-        *width = 720;
-        *height = 1280;
-    }
-
-    uint32_t planeSlotIova(int slot) const
-    {
-        return 0x10000000 + uint32_t(slot) * 0x100000;
-    }
-
-    const PlaneSet &planeSetOf(int id) const
-    {
-        return sets[id >= 0 ? id : Commits::kSlots];
-    }
-
-    PlaneSet &planeSetOf(int id)
-    {
-        return sets[id >= 0 ? id : Commits::kSlots];
-    }
-
-    void armFlipDeadline()
-    {
-        ++deadlines;
     }
 
     void withdrawCompletionFlip()
@@ -537,8 +322,6 @@ struct Display : OSObject {
         finishPlaneFence(gpuStatus);
     }
 
-    // planeFence and planeMediaFence for a set whose producers are VIC's or NVDEC's: the second, when there are two,
-    // NVDEC's at fence seq + kSecond.
     static constexpr uint64_t kSecond = 1000000;
 
     bool offer(PlaneSet p, uint64_t seq, unsigned producers = 1)
@@ -560,8 +343,6 @@ struct Display : OSObject {
         return false;
     }
 
-    // host1x's syncpoint filter with every waiter's threshold reached (or only `threshold`'s); the stores land as a
-    // completion's do.
     void hardware()
     {
         if (!gHost.owner || gHost.owner->status || gHost.executed || gProducerCertain != 1)
@@ -611,7 +392,6 @@ struct Display : OSObject {
         }
     }
 
-    // SwitchHost1xDisplayChannel.h displaySignaled's part for a bridged stream: the reason read before the release.
     static int signaled(SwitchHost1xDisplayStream &stream, int status)
     {
         if (!stream.bridge)
@@ -626,8 +406,6 @@ struct Display : OSObject {
         return status;
     }
 
-    // A jobless bridge's producer fails with `why`: stored first, then its syncpoint's release cancels a stream queued on
-    // it that has not written its set (host1x's displayCancelLocked).
     void bridgeFails(int why)
     {
         gBridge.failed = gBridge.why = why;
@@ -636,7 +414,7 @@ struct Display : OSObject {
             gHost.owner->status = SwitchHost1xDisplayStream::kCancelled;
     }
 
-    std::function<void()> passSignalled;  // runs between gpuComplete's signal and its write, as a gate frame end may
+    std::function<void()> passSignalled;
 
     void deliver(int status)
     {
@@ -650,7 +428,6 @@ struct Display : OSObject {
         model.completing = false;
     }
 
-    // gpuDoneFired.
     void donePass()
     {
         if (gpuDonePending)
@@ -671,8 +448,6 @@ struct Display : OSObject {
         }
     }
 
-    // The family's swaps as SwitchRetireDisplay.h retires them at a latch (latchRetire): each offered set's swap is
-    // queued, and must complete exactly once.
     switch_display::Retirement scanoutRetirement;
     std::vector<uint64_t> swaps, retired, framesShown;
 
@@ -714,7 +489,6 @@ struct Display : OSObject {
         return static_cast<unsigned>(std::count(retired.begin(), retired.end(), seq));
     }
 
-    // NativePlanesDisplay.h retireUnshown: carried by the set still out, or retired now.
     void retireUnshown(uint64_t seq)
     {
         if (planeRecoveryWaits())
@@ -741,7 +515,6 @@ struct Display : OSObject {
         planeFlipOnly(p);
     }
 
-    // vblankTick's window B steps: takeCompletionFlip first, then planeFrameEnd's latch.
     void frameEnd()
     {
         takeMediaFlip();
@@ -762,7 +535,6 @@ struct Display : OSObject {
         }
     }
 
-    // quiesceForSuspend (suspendCompletionFlip, planesQuiesce) and the resume.
     void suspend()
     {
         mediaFlipFromGate();
@@ -801,6 +573,11 @@ struct Display : OSObject {
         return switch_landscape::overlayRequests(landscapeOn());
     }
 
+    bool planeMayReplace() const
+    {
+        return true;
+    }
+
 #define SWITCH_FRAME_TIMELINE 0
 #include "../SwitchDisplayBandwidthDisplay.h"
 #include "../SwitchOverlayRegisters.h"
@@ -809,7 +586,6 @@ struct Display : OSObject {
 #include "../SwitchOverlayRecovery.h"
 #include "../SwitchPlanesResume.h"
 #include "../SwitchMediaCompletionFlipDisplay.h"
-    // A GPU-rendered set's producers, the copy thread's runAction back under the gate, and its counters.
     static constexpr unsigned kPlaneDependencies = 3;
     switch_gpu_backing_token gpuProducers[3] = {};
     unsigned gpuProducerCount = 0;
@@ -837,8 +613,6 @@ struct Display : OSObject {
         return &loop;
     }
 
-    // planeFence for a set the GPU renders: armed for its stream (SwitchGpuPlaneStream.h) when its layout is the
-    // newest requested one; the copy thread's half is copyThread.
     bool offerGpu(PlaneSet p, uint64_t seq, bool convertedByVic = false)
     {
         p.seq = seq;
@@ -853,7 +627,6 @@ struct Display : OSObject {
         return planeBridgeArmed != 0;
     }
 
-    // SwitchPlaneFenceAdmission.h's: the set's completion once every producer is done.
     void planeFenceProducers(const switch_gpu_backing_token *producers, unsigned count)
     {
         gBridge.fenced.assign(producers, producers + count);
@@ -874,21 +647,58 @@ struct Display : OSObject {
 
 inline Display::LandscapeState Display::landscapeState;
 
-// A video frame in slot `slot` on window B, as SwitchPlanesDisplay builds one (NV12, BT.709).
 inline Display::PlaneSet video(int slot, uint32_t size = (720u << 16) | 1280)
 {
-    Display::PlaneSet p = {};
-    p.window[0].on = true;
-    p.window[0].slot = slot;
-    p.window[0].image.visible = p.window[0].image.yuv = true;
-    p.window[0].image.matrix = native_planes::kBt709;
-    p.window[0].image.options = native_planes::kWinEnable;
-    p.window[0].image.size = size;
-    p.window[0].image.prescaled = size;
-    p.window[0].image.lineStride = 1280;
-    p.window[0].image.start[1] = 1280u * 720u;
-    return p;
+    return display_test::makeVideoPlaneSet(native_planes::kBt709, slot, 0, size, 1280, 1280u * 720u);
 }
+
+constexpr uint32_t kStartB = Display::kWinbufBBase + native_planes::kStartAddr;
+constexpr uint32_t kStartUB = Display::kWinbufBBase + native_planes::kStartAddrU;
+
+class MediaFlipFixture : public testing::Test {
+protected:
+    Display d;
+    uint64_t seq = 0;
+
+    void resetMediaGlobals()
+    {
+        gLog.clear();
+        gFenceResult = gWaitResult = 0;
+        gFences = 0;
+        gProducerCertain = 1;
+        gWaiters.clear();
+        gUncertain.clear();
+        gDoneAtArm.clear();
+    }
+
+    void frame()
+    {
+        d.model.boundary();
+        d.frameEnd();
+    }
+
+    uint32_t address(int slot, unsigned plane = 0) const
+    {
+        const Display::PlaneSet p = video(slot);
+        return d.windowAddress(p.window[0], plane);
+    }
+
+    void shownByGate(const Display::PlaneSet &p, bool checkIdle = false)
+    {
+        ASSERT_TRUE(d.offer(p, ++seq));
+        if (checkIdle)
+            ASSERT_TRUE(d.mediaFlipIdle());
+        d.complete(0);
+        d.donePass();
+        frame();
+        ASSERT_EQ(d.shown.back(), seq);
+    }
+
+    bool armed(int slot)
+    {
+        return d.offer(video(slot), ++seq) && d.mediaFlip.state() == SwitchCompletionFlip::kArmed;
+    }
+};
 
 }  // namespace media_flip_test
 
@@ -902,13 +712,20 @@ extern "C" inline int switch_host1x_filter_wait(uint32_t, uint32_t threshold, vo
     return gWaitResult;
 }
 
+extern "C" inline bool switch_host1x_filter_cancel(switch_host1x_filter_handle handle)
+{
+    using namespace media_flip_test;
+    if (!handle)
+        return false;
+    gCancelledWaiters.push_back(handle);
+    return true;
+}
+
 extern "C" inline int switch_gpu_backing_token_filter_status(const switch_gpu_backing_token *token)
 {
     return media_flip_test::gUncertain.count(token->value) ? 0 : media_flip_test::gProducerCertain;
 }
 
-// Why the producers failed, as the GPU driver answers: a VIC or NVDEC token by gTokensWhy, a GPU one by its bridge's
-// reason while the bridge still holds it.
 extern "C" inline int switch_gpu_backing_tokens_failure(const switch_gpu_backing_token *tokens, uint32_t count)
 {
     using media_flip_test::gBridge;

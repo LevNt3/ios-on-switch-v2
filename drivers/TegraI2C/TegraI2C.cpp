@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Tegra210 I2C master: packet mode with PIO FIFOs, one IOLock per bus, every completion by interrupt.
-// Register layout and bring-up follow hekate bdk/soc/{i2c,clock,pinmux}.c (proven on this board); packet headers,
-// FIFO triggers, the interrupt handler and error handling follow Linux i2c-tegra.c (tegra_i2c_xfer_msg,
+// Tegra210 I2C master: packet mode with PIO FIFOs, per-bus non-blocking async FIFO queue, every completion by
+// interrupt. Register layout and bring-up follow hekate bdk/soc/{i2c,clock,pinmux}.c (proven on this board); packet
+// headers, FIFO triggers, the interrupt handler and error handling follow Linux i2c-tegra.c (tegra_i2c_xfer_msg,
 // tegra_i2c_isr; T210 has_config_load_reg, has_per_pkt_xfer_complete_irq, supports_bus_clear).
 //
 // Chained buses (I2C3, the touch panel's): a write-then-read is one submission, as L4T's
@@ -20,13 +20,13 @@
 #ifdef TEGRA_I2C_HOST_MODEL
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #else
 #include <IOKit/IOService.h>
+#include <kern/thread_call.h>
 #endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
-#include <IOKit/IOWorkLoop.h>
-#include <libkern/OSAtomic.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
@@ -35,16 +35,25 @@
 #include "TegraI2C.h"
 #include "../ArmGIC/SwitchInterrupts.h"
 #include "../TegraAPBDMA/TegraAPBDMA.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
+#include "../../kits/SwitchLock/SwitchBusQueue.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 #ifndef TEGRA_I2C_HOST_MODEL
 #include "../../kits/SwitchDMA/SwitchDcache.h"
-#include "../../kits/SwitchMMIO/SwitchMMIO.h"
+#include "../../kits/SwitchMMIO/SwitchKernelContext.h"
+#include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 // kernel/switch/diag/threads.c
 extern "C" void switch_print_processors(const char *who);
-#endif
-
+#else
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
+// NOLINTNEXTLINE(readability-redundant-declaration): host model stubs supply preemption_enabled
 extern "C" boolean_t preemption_enabled(void);
+
+inline bool switch_can_sleep_context()
+{
+    return preemption_enabled() != 0;
+}
+#endif
 
 namespace {
 constexpr vm_offset_t kI2CPA = 0x7000C000, kI2CSize = 0x2000;          // I2C1..I2C6
@@ -122,6 +131,17 @@ enum : uint32_t {
     kStateResultShift = 8,
 };
 
+enum : uint8_t {
+    kReqSync = kSwitchBusReqSync,
+    kReqForceChain = 1u << 1,
+    kReqForceDma = 1u << 2,
+};
+
+struct CheckedChainCtx {
+    char *why;
+    size_t whySize;
+};
+
 constexpr uint32_t encodeResult(int result)
 {
     return static_cast<uint32_t>(-result) << kStateResultShift;
@@ -153,33 +173,82 @@ struct BusInfo {
 // (Atmosphere pinmux_initial_drive_pad_config.inc: Gen1/Gen2/Cam/Pwr I2C 0x1f, Gen3 0x07) and L4T's for the OLED
 // (tegra210b01-fric-pinmux.dtsi drive_default: the same pull-down strengths, pull-up 0); offsets from
 // pinmux_drive_pad_characters.inc and Linux pinctrl-tegra210.c.
-// Chained and DMA: I2C3 only (the touch panel); the other buses keep one packet per message.
+// Chained write-then-read on single-master buses (I2C1-I2C4); I2C5 stays unchained for BPMP/DFLL multi-master safety.
 constexpr BusInfo kBus[kBuses] = {
-    {0x0000, 0x300, 0x320, 0x124, 0x004, 0x010, 12, 4, 0xbc, 0xc0, 38, 0x9a8, 0x9ac, 0x1f, false, 0, 0},  // I2C1 (L)
-    {0x0400, 0x308, 0x328, 0x198, 0x008, 0x014, 22, 1, 0xc4, 0xc8, 84, 0x9b0, 0x9b4, 0x1f, false, 0, 0},  // I2C2 (H)
+    {0x0000, 0x300, 0x320, 0x124, 0x004, 0x010, 12, 4, 0xbc, 0xc0, 38, 0x9a8, 0x9ac, 0x1f, true, 0, 0},  // I2C1 (L)
+    {0x0400, 0x308, 0x328, 0x198, 0x008, 0x014, 22, 1, 0xc4, 0xc8, 84, 0x9b0, 0x9b4, 0x1f, true, 0, 0},  // I2C2 (H)
     {0x0500, 0x310, 0x330, 0x1b8, 0x00c, 0x018, 3, 1, 0xcc, 0xd0, 92, 0x9b8, 0x9bc, 0x07, true, TEGRA_APBDMA_REQ_I2C3,
      TEGRA_APBDMA_CH_I2C3_RX},  // I2C3 (U)
-    {0x0700, 0x430, 0x440, 0x3c4, 0x358, 0x360, 7, 4, 0xd4, 0xd8, 120, 0x934, 0x938, 0x1f, false, 0,
+    {0x0700, 0x430, 0x440, 0x3c4, 0x358, 0x360, 7, 4, 0xd4, 0xd8, 120, 0x934, 0x938, 0x1f, true, 0,
      0},  // I2C4 (V), CAM_I2C pads
     {0x1000, 0x308, 0x328, 0x128, 0x008, 0x014, 15, 1, 0xdc, 0xe0, 53, 0xa6c, 0xa70, 0x1f, false, 0,
      0},  // I2C5 (H), PWR_I2C pads
 };
 constexpr uint32_t kDriveMask = (0x1fu << 20) | (0x1fu << 12);  // DRVUP 24:20, DRVDN 16:12
 
+#ifdef TEGRA_I2C_HOST_MODEL
+struct BusSimpleLock {
+    bool held;
+};
+
+struct HostThreadCall {
+    void (*fn)(void *, void *);
+    void *param0;
+    uint64_t token;
+    bool pending;
+    bool running;
+    bool rearm;
+    uint64_t rearmAt;
+};
+
+using BusLock = BusSimpleLock *;
+using LockState = int;
+using BusThreadCall = HostThreadCall *;
+#else
+using BusLock = IOSimpleLock *;
+using LockState = IOInterruptState;
+using BusThreadCall = thread_call_t;
+#endif
+
 struct Bus {
     volatile uint8_t *regs;
-    IOLock *lock;  // one transfer at a time
+    IOLock *lock;   // one-time init / openDma / final transfer ownership only
+    BusLock qLock;  // protects queue and phase transitions (never held across wire time or sleeps)
+    BusThreadCall pumpCall;
+    BusThreadCall timeoutCall;
+    BusThreadCall completeCall;
 #ifdef TEGRA_I2C_HOST_MODEL
     IOFilterInterruptEventSource *irq;
 #else
     IOService *irqNub;
 #endif
+    unsigned busNumber;
     uint32_t hz;
     bool ready;
+    bool setupDone;
     bool owned;        // we reset/clocked it, so error recovery may reset it again
     bool multiMaster;  // another master shares the pads: never reset or bus-cleared
     bool final;        // tegra_i2c_final_transfer() has the bus for the rest of the boot
-    // The transfer in flight (serialized by b.lock; state transitions atomically between caller, filter and DMA EOC).
+    bool finalOwned;
+    bool suspended;
+    bool idleWaiters;
+    bool pumpOwnsStart;
+    bool pumpOwnsFinish;
+    bool pumpOwnsDmaFinish;
+    bool activeTwoPhase;
+    bool activeDma;
+    bool timeoutGrace;
+    uint8_t activeStep;
+    SwitchBusPhase phase;
+    int pendingResult;
+    uint32_t xferGen, wireGen;
+    uint64_t wireDeadline, graceDeadline;
+    uint32_t dmaGen, dmaArmedGen, activeDmaGen;
+    uint32_t savedClkSource, savedClkDivisor;
+    bool savedClockValid;
+    tegra_i2c_request *active;
+    tegra_i2c_request *head, *tail;
+    tegra_i2c_request *doneHead, *doneTail;
     const uint8_t *tx;
     uint8_t *rx;
     size_t len, done;
@@ -204,9 +273,11 @@ struct Bus {
     int clearResult;       // and how its wait ended
 };
 
-IOLock *volatile gSetupLock;
+IOLock *gSetupLock;
 volatile uint8_t *gI2C, *gCar, *gPinmux, *gApbMisc;
+#ifdef TEGRA_I2C_HOST_MODEL
 IOWorkLoop *gLoop;
+#endif
 Bus gBus[kBuses];
 
 #ifndef TEGRA_I2C_HOST_MODEL  // SwitchTouch/test/switch_touch_test.cpp supplies these over its controller model
@@ -228,12 +299,137 @@ inline void dmaInvalidate(const uint8_t *va, size_t size)
     switch_dcache_invalidate(va, size);
 }
 #endif
-inline uint64_t nowUs()
+
+#ifdef TEGRA_I2C_HOST_MODEL
+BusLock allocBusLock()
 {
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    return ns / 1000;
+    return new BusSimpleLock{false};
 }
+
+inline LockState lockBus(Bus &b)
+{
+    if (b.qLock->held)
+        panic("TegraI2C: recursive qLock");
+    b.qLock->held = true;
+    return 0;
+}
+
+inline void unlockBus(Bus &b, LockState)
+{
+    b.qLock->held = false;
+}
+
+BusThreadCall allocThreadCall(void (*fn)(void *, void *), void *param0)
+{
+    return new HostThreadCall{fn, param0, 0, false, false, false, 0};
+}
+
+void scheduleHostCall(HostThreadCall *tc, uint64_t when)
+{
+    tc->pending = true;
+    const uint64_t tok = ++tc->token;
+    gSchedule(when, [tc, tok] {
+        if (!tc->pending || tc->token != tok)
+            return;
+        tc->pending = false;
+        tc->running = true;
+        tc->fn(tc->param0, nullptr);
+        tc->running = false;
+        if (tc->rearm) {
+            const uint64_t at = tc->rearmAt;
+            tc->rearm = false;
+            scheduleHostCall(tc, at);
+        }
+    });
+}
+
+void enterThreadCall(BusThreadCall tc)
+{
+    if (!tc)
+        return;
+    if (tc->running) {
+        tc->rearm = true;
+        tc->rearmAt = gNow;
+        return;
+    }
+    scheduleHostCall(tc, gNow);
+}
+
+void enterThreadCallDelayed(BusThreadCall tc, uint64_t deadline)
+{
+    if (!tc)
+        return;
+    if (tc->running) {
+        tc->rearm = true;
+        tc->rearmAt = deadline;
+        return;
+    }
+    scheduleHostCall(tc, deadline);
+}
+
+void cancelThreadCall(BusThreadCall tc)
+{
+    if (!tc)
+        return;
+    ++tc->token;
+    tc->pending = false;
+    tc->rearm = false;
+}
+
+boolean_t thread_call_cancel_wait(BusThreadCall tc)
+{
+    cancelThreadCall(tc);
+    return 1;
+}
+
+void assertWaitEvent(void *event)
+{
+    (void)assert_wait_deadline(reinterpret_cast<event_t>(event), THREAD_UNINT, ~uint64_t{0});
+}
+#else
+BusLock allocBusLock()
+{
+    return IOSimpleLockAlloc();
+}
+
+inline LockState lockBus(Bus &b)
+{
+    return IOSimpleLockLockDisableInterrupt(b.qLock);
+}
+
+inline void unlockBus(Bus &b, LockState state)
+{
+    IOSimpleLockUnlockEnableInterrupt(b.qLock, state);
+}
+
+BusThreadCall allocThreadCall(thread_call_func_t fn, void *param0)
+{
+    return thread_call_allocate_with_options(fn, param0, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
+}
+
+void enterThreadCall(BusThreadCall tc)
+{
+    if (tc)
+        (void)thread_call_enter(tc);
+}
+
+void enterThreadCallDelayed(BusThreadCall tc, uint64_t deadline)
+{
+    if (tc)
+        (void)thread_call_enter_delayed(tc, deadline);
+}
+
+void cancelThreadCall(BusThreadCall tc)
+{
+    if (tc)
+        (void)thread_call_cancel(tc);
+}
+
+void assertWaitEvent(void *event)
+{
+    (void)assert_wait(reinterpret_cast<event_t>(event), THREAD_UNINT);
+}
+#endif
 
 inline uint32_t intid(unsigned bus)
 {
@@ -248,20 +444,25 @@ inline uint32_t intid(unsigned bus)
 // transfer fails, with no bus clear (it would cut into the other master's transfer).
 bool multiMasterBus(unsigned bus)
 {
-    unsigned noDfll = 0;
-    return bus == 5 && ((PE_parse_boot_argn("switch-no-dfll", &noDfll, sizeof(noDfll)) == 0) || (noDfll == 0u));
+    return bus == 5 && !switch_boot_flag("switch-no-dfll");
 }
 
 // Register handshakes without an interrupt of their own (FIFO flush, config load): a few microseconds.
 bool waitClear(const Bus &b, uint32_t reg, uint32_t bits, uint32_t us)
 {
+#ifndef TEGRA_I2C_HOST_MODEL
+    return switch_mmio_wait32(b.regs, reg, bits, 0u, us);
+#else
     if ((r32(b.regs, reg) & bits) == 0u)
         return true;
-    for (const uint64_t end = nowUs() + us; r32(b.regs, reg) & bits;) {
-        if (nowUs() > end)
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(us, kMicrosecondScale, &deadline);
+    while (r32(b.regs, reg) & bits) {
+        if (mach_absolute_time() >= deadline)
             return (r32(b.regs, reg) & bits) == 0u;
     }
     return true;
+#endif
 }
 
 bool loadConfig(const Bus &b)
@@ -281,6 +482,20 @@ void clockEnable(const BusInfo &info)
     w32(gCar, info.source, (r32(gCar, info.source) & ~0xffffu) | divisor);
     IODelay(2);
     w32(gCar, info.source, (6u << 29) | divisor);
+    IODelay(2);
+    w32(gCar, info.reset + 4, bit);
+    (void)r32(gCar, info.reset);
+}
+
+void restoreClockSource(const BusInfo &info, uint32_t savedSource)
+{
+    const uint32_t bit = 1u << info.bit;
+    const uint32_t divisor = savedSource & 0xffffu;
+    w32(gCar, info.reset, bit);
+    w32(gCar, info.enable, bit);
+    w32(gCar, info.source, (r32(gCar, info.source) & ~0xffffu) | divisor);
+    IODelay(2);
+    w32(gCar, info.source, savedSource);
     IODelay(2);
     w32(gCar, info.reset + 4, bit);
     (void)r32(gCar, info.reset);
@@ -318,6 +533,18 @@ bool clockRunning(const BusInfo &info)
     return ((r32(gCar, info.enableState) & bit) != 0u) && ((r32(gCar, info.resetState) & bit) == 0u);
 }
 
+// TRM 35.4: CL-DVFS arbitrates PWR_I2C; if it is out of reset with its clock gated, I2C5 stalls.
+void ensureDvfsClockForPwrI2c()
+{
+    constexpr uint32_t kRstDevicesW = 0x35c, kClkOutEnbW = 0x364, kClkEnbWSet = 0x448;
+    constexpr uint32_t kWDvfs = 1u << 27;
+    if (!(r32(gCar, kRstDevicesW) & kWDvfs) && !(r32(gCar, kClkOutEnbW) & kWDvfs)) {
+        w32(gCar, kClkEnbWSet, kWDvfs);
+        (void)r32(gCar, kClkOutEnbW);
+        IODelay(2);
+    }
+}
+
 // Moves payload between the FIFOs and the packet: drains the RX FIFO for a read (discarding words past the end,
 // which is an overflow), tops up the TX FIFO for a write. Nothing while the APB DMA takes the read's words.
 void serviceFifo(Bus &b)
@@ -341,8 +568,8 @@ void serviceFifo(Bus &b)
             uint32_t word = 0;
             const size_t n = b.len - b.done < 4 ? b.len - b.done : 4;
             memcpy(&word, b.tx + b.done, n);
-            w32(b.regs, TX_FIFO, word);
             b.done += n;
+            w32(b.regs, TX_FIFO, word);
         }
     }
 }
@@ -361,56 +588,6 @@ int drainRxFifo(Bus &b)
         b.done += n;
     }
     return (b.done == b.len && !b.overflow) ? TEGRA_I2C_OK : TEGRA_I2C_EIO;
-}
-
-void completeBit(Bus &b, uint32_t bit, int res)
-{
-    if (!b.dmaActive) {
-        const uint32_t cur = __atomic_load_n(&b.state, __ATOMIC_RELAXED);
-        if (!(cur & kStateActive) || !(cur & bit))
-            return;
-        __atomic_store_n(&b.state, kStateDone | encodeResult(res), __ATOMIC_RELEASE);
-        thread_wakeup(reinterpret_cast<event_t>(&b.state));
-        return;
-    }
-    uint32_t cur = __atomic_load_n(&b.state, __ATOMIC_RELAXED);
-    for (;;) {
-        if (!(cur & kStateActive) || !(cur & bit))
-            return;
-        uint32_t next = cur & ~bit;
-        if (res != TEGRA_I2C_OK && decodeResult(next) == TEGRA_I2C_OK)
-            next |= encodeResult(res);
-        const bool finished = (next & (kStateNeedPacket | kStateNeedDma)) == 0u;
-        if (finished)
-            next = (next & ~kStateActive) | kStateDone;
-        if (__atomic_compare_exchange_n(&b.state, &cur, next, false, finished ? __ATOMIC_RELEASE : __ATOMIC_RELAXED,
-                                        __ATOMIC_RELAXED)) {
-            if (finished)
-                thread_wakeup(reinterpret_cast<event_t>(&b.state));
-            return;
-        }
-    }
-}
-
-void completeError(Bus &b, int err)
-{
-    if (!b.dmaActive) {
-        if (!(__atomic_load_n(&b.state, __ATOMIC_RELAXED) & kStateActive))
-            return;
-        __atomic_store_n(&b.state, kStateDone | encodeResult(err), __ATOMIC_RELEASE);
-        thread_wakeup(reinterpret_cast<event_t>(&b.state));
-        return;
-    }
-    uint32_t cur = __atomic_load_n(&b.state, __ATOMIC_RELAXED);
-    for (;;) {
-        if (!(cur & kStateActive))
-            return;
-        const uint32_t next = kStateDone | encodeResult(err);
-        if (__atomic_compare_exchange_n(&b.state, &cur, next, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-            thread_wakeup(reinterpret_cast<event_t>(&b.state));
-            return;
-        }
-    }
 }
 
 void disableIrq(Bus &b)
@@ -435,25 +612,207 @@ void enableIrq(Bus &b)
 #endif
 }
 
-// Primary interrupt context, the bus's SPI (level): mask/ack hardware before publishing kStateDone so a woken caller
-// on another core can safely start the next transfer immediately.
+bool requestIsChained(const Bus &b, const tegra_i2c_request &req)
+{
+    if (req.internal_flags & (kReqForceChain | kReqForceDma))
+        return true;
+    return __atomic_load_n(&b.chainOn, __ATOMIC_ACQUIRE) && (req.txlen != 0u) && (req.rxlen != 0u) &&
+           req.txlen <= kChainMaxWrite;
+}
+
+bool requestNeedsDma(const Bus &b, const tegra_i2c_request &req)
+{
+    if (req.internal_flags & kReqForceDma)
+        return true;
+    if (req.internal_flags & kReqForceChain)
+        return false;
+    return requestIsChained(b, req) && __atomic_load_n(&b.dmaOn, __ATOMIC_ACQUIRE) &&
+           req.rxlen > static_cast<size_t>(kFifoWords) * 4 && req.rxlen <= b.dmaBuffer.size;
+}
+
+int startActiveTransfer(unsigned bus, Bus &b);
+
+void failStartActive(Bus &b, int err, bool wakePump)
+{
+    const LockState s = lockBus(b);
+    if (b.phase != kSwitchBusStarting) {
+        unlockBus(b, s);
+        return;
+    }
+    b.pendingResult = err;
+    b.phase = kSwitchBusFinishing;
+    b.pumpOwnsFinish = true;
+    b.fifoClean = false;
+    unlockBus(b, s);
+    if (wakePump)
+        enterThreadCall(b.pumpCall);
+}
+
+void finishDmaCopy(Bus &b, void *rxDst, size_t rxLen)
+{
+    const uint32_t words = static_cast<uint32_t>((rxLen + 3) / 4);
+    const size_t bytes = static_cast<size_t>(words) * 4;
+    const size_t syncBytes = (bytes + kDmaCacheLine - 1u) & ~(kDmaCacheLine - 1u);
+    dmaInvalidate(b.dmaBuffer.va, syncBytes <= b.dmaBuffer.size ? syncBytes : b.dmaBuffer.size);
+    memcpy(rxDst, b.dmaBuffer.va, rxLen);
+    __atomic_fetch_add(&b.dmaReads, 1u, __ATOMIC_RELAXED);
+}
+
+void finishSuccessLocked(Bus &b, LockState s, bool allowInline = true)
+{
+    tegra_i2c_request *const doneReq = b.active;
+    b.tx = nullptr;
+    b.rx = nullptr;
+    b.dmaActive = false;
+    b.drainByCaller = false;
+
+    const bool wakeComplete = switch_bus_complete_locked(b, doneReq, TEGRA_I2C_OK);
+
+    bool startInline = false;
+    bool wakePump = false;
+    if (!b.suspended && !b.finalOwned && b.head != nullptr) {
+        switch_bus_pop_next_locked(b);
+        if (allowInline && b.fifoClean && !requestNeedsDma(b, *b.active)) {
+            b.pumpOwnsStart = false;
+            startInline = true;
+        } else {
+            b.pumpOwnsStart = true;
+            wakePump = allowInline;
+        }
+    } else {
+        switch_bus_set_idle_locked(b);
+    }
+    unlockBus(b, s);
+
+    if (wakeComplete)
+        enterThreadCall(b.completeCall);
+    if (startInline) {
+        const int err = startActiveTransfer(b.busNumber, b);
+        if (err != TEGRA_I2C_OK)
+            failStartActive(b, err, true);
+    } else if (wakePump) {
+        enterThreadCall(b.pumpCall);
+    }
+}
+
+void finishErrorLocked(Bus &b, LockState s, int err)
+{
+    cancelThreadCall(b.timeoutCall);
+    __atomic_store_n(&b.dmaArmedGen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);
+    b.fifoClean = false;
+    b.pendingResult = err;
+    b.phase = kSwitchBusFinishing;
+    b.pumpOwnsFinish = true;
+    b.pumpOwnsDmaFinish = false;
+    unlockBus(b, s);
+    enterThreadCall(b.pumpCall);
+}
+
+void completeBitLocked(Bus &b, LockState s, uint32_t bit, int res)
+{
+    const uint32_t cur = __atomic_load_n(&b.state, __ATOMIC_RELAXED);
+    if (!(cur & kStateActive) || !(cur & bit)) {
+        unlockBus(b, s);
+        return;
+    }
+    uint32_t next = cur & ~bit;
+    if (res != TEGRA_I2C_OK && decodeResult(next) == TEGRA_I2C_OK)
+        next |= encodeResult(res);
+    const bool finished = (next & (kStateNeedPacket | kStateNeedDma)) == 0u;
+    if (!finished) {
+        __atomic_store_n(&b.state, next, __ATOMIC_RELEASE);
+        unlockBus(b, s);
+        return;
+    }
+    const int finalRes = decodeResult(next);
+    if (finalRes != TEGRA_I2C_OK) {
+        finishErrorLocked(b, s, finalRes);
+        return;
+    }
+    cancelThreadCall(b.timeoutCall);
+    __atomic_store_n(&b.dmaArmedGen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);
+    if (b.dmaActive) {
+        b.phase = kSwitchBusFinishing;
+        b.pumpOwnsFinish = false;
+        b.pumpOwnsDmaFinish = true;
+        unlockBus(b, s);
+        enterThreadCall(b.pumpCall);
+        return;
+    }
+    finishSuccessLocked(b, s);
+}
+
+void advanceTwoPhaseLocked(Bus &b, uint32_t status)
+{
+    const size_t rxlen = b.active->rxlen;
+    const bool drainAtEnd = (rxlen + 3) / 4 <= kFifoWords;
+    b.activeStep = 1;
+    b.tx = nullptr;
+    b.rx = static_cast<uint8_t *>(b.active->rx);
+    b.len = rxlen;
+    b.done = 0;
+    b.overflow = false;
+    b.drainByCaller = drainAtEnd;
+    b.doneBit = INT_PACKET_DONE;
+    b.intMask = INT_NO_ACK | INT_ARB_LOST | INT_PACKET_DONE | (drainAtEnd ? 0u : INT_RX_REQ);
+    w32(b.regs, INT_MASK, 0);
+    w32(b.regs, INT_STATUS, status);
+    w32(b.regs, TX_FIFO, PKT0_I2C);
+    w32(b.regs, TX_FIFO, static_cast<uint32_t>(rxlen) - 1);
+    w32(b.regs, TX_FIFO, HDR_IE | HDR_READ | (static_cast<uint32_t>(b.addr) << 1));
+    w32(b.regs, INT_MASK, b.intMask);
+    (void)r32(b.regs, INT_STATUS);
+}
+
+void handleBusClearIrqLocked(Bus &b, uint32_t status)
+{
+    if (status & INT_BUS_CLEAR_DONE) {
+        w32(b.regs, INT_MASK, 0);
+        w32(b.regs, INT_STATUS, status);
+        (void)r32(b.regs, INT_STATUS);
+        __atomic_store_n(&b.state, kStateDone | encodeResult(TEGRA_I2C_OK), __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(&b.state));
+        return;
+    }
+    w32(b.regs, INT_STATUS, status);
+    (void)r32(b.regs, INT_STATUS);
+}
+
+int packetDoneResult(Bus &b)
+{
+    if (b.dmaActive)
+        return TEGRA_I2C_OK;
+    if (b.drainByCaller)
+        return drainRxFifo(b);
+    return (b.done == b.len && !b.overflow) ? TEGRA_I2C_OK : TEGRA_I2C_EIO;
+}
+
+// Primary interrupt context, the bus's SPI (level): mask/ack hardware with a posted APB readback before completing or
+// returning to GICC_EOIR so the deasserted level reaches the GIC before EOI.
 void handleBusInterrupt(Bus &b)
 {
-    __atomic_store_n(&b.interrupts, __atomic_load_n(&b.interrupts, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&b.interrupts, 1u, __ATOMIC_RELAXED);
+    const LockState s = lockBus(b);
     const uint32_t status = r32(b.regs, INT_STATUS);
     if (!(__atomic_load_n(&b.state, __ATOMIC_ACQUIRE) & kStateActive)) {
         w32(b.regs, INT_MASK, 0);
         w32(b.regs, INT_STATUS, status);
+        (void)r32(b.regs, INT_STATUS);
+        unlockBus(b, s);
         return;
     }
     if (b.busClear) {
-        if (status & INT_BUS_CLEAR_DONE) {
-            w32(b.regs, INT_MASK, 0);
-            w32(b.regs, INT_STATUS, status);
-            completeBit(b, kStateNeedPacket, TEGRA_I2C_OK);
-        } else {
-            w32(b.regs, INT_STATUS, status);
-        }
+        handleBusClearIrqLocked(b, status);
+        unlockBus(b, s);
+        return;
+    }
+    if (b.phase != kSwitchBusWire) {
+        w32(b.regs, INT_MASK, 0);
+        w32(b.regs, INT_STATUS, status);
+        (void)r32(b.regs, INT_STATUS);
+        unlockBus(b, s);
         return;
     }
     if (status & (INT_NO_ACK | INT_ARB_LOST)) {
@@ -463,17 +822,23 @@ void handleBusInterrupt(Bus &b)
         b.faulted = true;
         w32(b.regs, INT_MASK, 0);
         w32(b.regs, INT_STATUS, status);
-        completeError(b, (status & INT_NO_ACK) ? TEGRA_I2C_ENACK : TEGRA_I2C_EARB);
+        (void)r32(b.regs, INT_STATUS);
+        finishErrorLocked(b, s, (status & INT_NO_ACK) ? TEGRA_I2C_ENACK : TEGRA_I2C_EARB);
         return;
     }
     if (!b.dmaActive && !b.drainByCaller)
         serviceFifo(b);
     if (status & b.doneBit) {
-        const int res =
-            (!b.dmaActive && !b.drainByCaller && (b.done != b.len || b.overflow)) ? TEGRA_I2C_EIO : TEGRA_I2C_OK;
+        const int res = packetDoneResult(b);
+        if (res == TEGRA_I2C_OK && b.activeTwoPhase && b.activeStep == 0) {
+            advanceTwoPhaseLocked(b, status);
+            unlockBus(b, s);
+            return;
+        }
         w32(b.regs, INT_MASK, 0);
         w32(b.regs, INT_STATUS, status);
-        completeBit(b, kStateNeedPacket, res);
+        (void)r32(b.regs, INT_STATUS);
+        completeBitLocked(b, s, kStateNeedPacket, res);
         return;
     }
     if (!b.dmaActive && !b.rx && b.done == b.len && (b.intMask & INT_TX_REQ)) {
@@ -481,6 +846,8 @@ void handleBusInterrupt(Bus &b)
         w32(b.regs, INT_MASK, b.intMask);
     }
     w32(b.regs, INT_STATUS, status);  // the FIFO request bits are levels and ignore this
+    (void)r32(b.regs, INT_STATUS);
+    unlockBus(b, s);
 }
 
 #ifdef TEGRA_I2C_HOST_MODEL
@@ -505,26 +872,26 @@ void i2cInterrupt(OSObject *, void *refCon, IOService *, int)
 }
 #endif
 
-// Primary interrupt context (TegraAPBDMA's filter, end of count already acknowledged): complete directly.
+// Primary interrupt context (TegraAPBDMA's filter, end of count already acknowledged): validate generation token so a
+// late EOC after NACK/timeout cannot touch a subsequent transfer.
 void dmaEnded(void *context)
 {
-    auto *b = static_cast<Bus *>(context);
-    __atomic_store_n(&b->interrupts, __atomic_load_n(&b->interrupts, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
-    completeBit(*b, kStateNeedDma, TEGRA_I2C_OK);
+    auto *const b = static_cast<Bus *>(context);
+    __atomic_fetch_add(&b->interrupts, 1u, __ATOMIC_RELAXED);
+    const uint32_t gen = __atomic_load_n(&b->dmaArmedGen, __ATOMIC_ACQUIRE);
+    if (gen == 0u)
+        return;
+    const LockState s = lockBus(*b);
+    if (b->phase != kSwitchBusWire || !b->dmaActive || __atomic_load_n(&b->dmaArmedGen, __ATOMIC_RELAXED) != gen ||
+        b->activeDmaGen != gen) {
+        unlockBus(*b, s);
+        return;
+    }
+    __atomic_store_n(&b->dmaArmedGen, 0u, __ATOMIC_RELEASE);
+    completeBitLocked(*b, s, kStateNeedDma, TEGRA_I2C_OK);
 }
 
-int finishWait(Bus &b, uint32_t finalState)
-{
-    __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);
-    const int res = decodeResult(finalState);
-    if (b.dmaActive && res != TEGRA_I2C_OK)
-        tegra_apbdma_stop(b.dma);
-    return res;
-}
-
-// Caller holds b.lock, published b.state and unmasked the interrupts it waits for. Sleeps directly on &b.state until
-// the filter (and DMA EOC when active) transitions to kStateDone or `us` pass.
-int sleepForAction(unsigned bus, Bus &b, uint64_t us)
+int waitBusClear(unsigned bus, Bus &b, uint64_t us)
 {
     uint64_t deadline = 0;
     clock_interval_to_deadline(static_cast<uint32_t>(us), kMicrosecondScale, &deadline);
@@ -536,31 +903,22 @@ int sleepForAction(unsigned bus, Bus &b, uint64_t us)
             if (state & kStateDone) {
                 if (wait == THREAD_WAITING)
                     clear_wait(current_thread(), THREAD_AWAKENED);
-                return finishWait(b, state);
+                __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);
+                return decodeResult(state);
             }
             if (wait != THREAD_WAITING || thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT)
                 break;
         }
         const uint32_t state = __atomic_load_n(&b.state, __ATOMIC_ACQUIRE);
-        if (state & kStateDone)
-            return finishWait(b, state);
+        if (state & kStateDone) {
+            __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);
+            return decodeResult(state);
+        }
         const uint32_t status = r32(b.regs, INT_STATUS);
         const uint32_t mask = r32(b.regs, INT_MASK);
-        bool dmaEnd = false;
-        if (b.dmaActive && (state & kStateNeedDma))
-            (void)tegra_apbdma_moved(b.dma, &dmaEnd);
-        if (!(status & mask) && !dmaEnd)
+        if (!(status & mask))
             break;
         if (grace) {
-            if (dmaEnd && !tegra_apbdma_interrupts(b.dma)) {
-                b.dmaUnheard = true;  // the caller's check reports it (TegraI2C.h), DMA stays off
-                break;
-            }
-            if (dmaEnd) {
-                char dma[256];
-                tegra_apbdma_describe(b.dma, dma, sizeof(dma));
-                panic("TegraI2C: I2C%u DMA end of count lost: %s", bus, dma);
-            }
 #ifndef TEGRA_I2C_HOST_MODEL
             switch_print_processors("TegraI2C");
 #endif
@@ -573,22 +931,13 @@ int sleepForAction(unsigned bus, Bus &b, uint64_t us)
     }
     w32(b.regs, INT_MASK, 0);
     disableIrq(b);
-    if (b.dmaActive)
-        tegra_apbdma_stop(b.dma);
+    const LockState s = lockBus(b);
     const uint32_t prev = __atomic_exchange_n(&b.state, kStateIdle, __ATOMIC_ACQUIRE);
-    if (prev & kStateDone) {
-        enableIrq(b);
-        return decodeResult(prev);
-    }
-    if (!b.busClear) {
-        b.faultInt = r32(b.regs, INT_STATUS);
-        b.faultPacket = r32(b.regs, PACKET_TRANSFER_STATUS);
-        b.faultAddr = b.addr;
-        b.faulted = true;
-    }
     w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
+    (void)r32(b.regs, INT_STATUS);
+    unlockBus(b, s);
     enableIrq(b);
-    return TEGRA_I2C_ETIMEDOUT;
+    return (prev & kStateDone) ? decodeResult(prev) : TEGRA_I2C_ETIMEDOUT;
 }
 
 // hekate i2c_init() plus Linux tegra_i2c_init(): master FSM in packet mode, interrupts masked, std/fast divisor 5,
@@ -618,19 +967,18 @@ int configure(unsigned bus, Bus &b)
     b.drainByCaller = false;
     b.doneBit = INT_BUS_CLEAR_DONE;
     b.intMask = INT_BUS_CLEAR_DONE;
-    __atomic_store_n(&b.state, kStateActive | kStateNeedPacket, __ATOMIC_RELAXED);
+    __atomic_store_n(&b.state, kStateActive | kStateNeedPacket, __ATOMIC_RELEASE);
 #ifndef TEGRA_I2C_HOST_MODEL
     __asm__ volatile("dmb oshst" ::: "memory");
 #endif
     w32(b.regs, INT_MASK, INT_BUS_CLEAR_DONE);
     w32(b.regs, BUS_CLEAR_CNFG, BC_CONFIG | BC_ENABLE);
-    const int cleared = sleepForAction(bus, b, 10000);
+    const int cleared = waitBusClear(bus, b, 10000);
     b.busClear = false;
     b.clearResult = cleared;
     b.clearStatus = r32(b.regs, BUS_CLEAR_STATUS);
-    if (cleared != TEGRA_I2C_OK || !(b.clearStatus & BC_STATUS)) {
+    if (cleared != TEGRA_I2C_OK || !(b.clearStatus & BC_STATUS))
         IOLog("TegraI2C: I2C%u bus clear did not complete\n", bus);
-    }
     return TEGRA_I2C_OK;
 }
 
@@ -642,20 +990,18 @@ void attachInterrupt(unsigned bus, Bus &b)
     if (b.irq)
         return;
     w32(b.regs, INT_MASK, 0);
-    IOService *nub = switch_interrupt_nub(intid(bus), false);
+    IOService *const nub = switch_interrupt_nub(intid(bus), false);
     b.irq = IOFilterInterruptEventSource::filterInterruptEventSource(gLoop, &noAction, &filterInterrupt, nub, 0);
-    if (!b.irq || gLoop->addEventSource(b.irq) != kIOReturnSuccess) {
+    if (!b.irq || gLoop->addEventSource(b.irq) != kIOReturnSuccess)
         panic("TegraI2C: cannot attach the I2C%u interrupt (INTID %u)", bus, intid(bus));
-    }
     b.irq->enable();
 #else
     if (b.irqNub)
         return;
     w32(b.regs, INT_MASK, 0);
-    IOService *nub = switch_interrupt_nub(intid(bus), false);
-    if (!nub || nub->registerInterrupt(0, nullptr, &i2cInterrupt, &b) != kIOReturnSuccess) {
+    IOService *const nub = switch_interrupt_nub(intid(bus), false);
+    if (!nub || nub->registerInterrupt(0, nullptr, &i2cInterrupt, &b) != kIOReturnSuccess)
         panic("TegraI2C: cannot attach the I2C%u interrupt (INTID %u)", bus, intid(bus));
-    }
     b.irqNub = nub;
     b.irqNub->enableInterrupt(0);
 #endif
@@ -664,8 +1010,9 @@ void attachInterrupt(unsigned bus, Bus &b)
 int bringUp(unsigned bus, Bus &b)
 {
     const BusInfo &info = kBus[bus - 1];
-    b.regs = gI2C + info.regs;
+    b.regs = __atomic_load_n(&gI2C, __ATOMIC_RELAXED) + info.regs;
     b.multiMaster = multiMasterBus(bus);
+    __atomic_store_n(&b.chainOn, info.chained && bus != 3, __ATOMIC_RELEASE);
     if (bus == 5 && clockRunning(info)) {
         // PWR_I2C left clocked by U-Boot (PLLP, 400 kHz): adopt its clock and config, never reset or re-clock it.
         b.owned = false;
@@ -693,12 +1040,15 @@ int bringUp(unsigned bus, Bus &b)
     return configure(bus, b);
 }
 
-// Avoids a FIFO_FLUSH + waitClear spin-poll between consecutive clean transfers when FIFO_CONTROL already holds
-// FIFO_TX_TRIG_8 and hardware reports both FIFOs empty (TX free == kFifoWords, RX full == 0). Caller holds b.lock.
+// Avoids FIFO_FLUSH + FIFO_STATUS MMIO polls between consecutive clean transfers: the previous transfer's ISR already
+// masked INT_MASK and both FIFOs are empty; one posted W1C write clears any late-latched status bits.
 bool ensureFifosClean(Bus &b)
 {
-    if (b.fifoClean && r32(b.regs, FIFO_STATUS) == (kFifoWords << 4))
+    if (b.fifoClean) {
+        w32(b.regs, INT_STATUS, INT_NO_ACK | INT_ARB_LOST | INT_PACKET_DONE | INT_ALL_PACKETS_DONE);
         return true;
+    }
+    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
     w32(b.regs, FIFO_CONTROL, FIFO_TX_TRIG_8 | FIFO_FLUSH);
     if (!waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000)) {
         b.fifoClean = false;
@@ -708,10 +1058,9 @@ bool ensureFifosClean(Bus &b)
     return true;
 }
 
-// Flush the FIFOs if needed, then queue one packet: header and, for a write, as much payload as fits.
+// Flush the FIFOs if needed, then queue one packet (polled path: interrupts masked).
 int startPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len, bool repeatStart)
 {
-    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
     if (!ensureFifosClean(b))
         return TEGRA_I2C_ETIMEDOUT;
     b.tx = out;
@@ -722,183 +1071,144 @@ int startPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t le
     w32(b.regs, TX_FIFO, PKT0_I2C);
     w32(b.regs, TX_FIFO, static_cast<uint32_t>(len) - 1);
     w32(b.regs, TX_FIFO,
-        HDR_IE | (repeatStart ? HDR_REPEAT_START : 0) | (in ? HDR_READ : 0) | (static_cast<uint32_t>(addr) << 1));
+        HDR_IE | (repeatStart ? HDR_REPEAT_START : 0u) | (in ? HDR_READ : 0u) | (static_cast<uint32_t>(addr) << 1));
     if (out)
         serviceFifo(b);
     return TEGRA_I2C_OK;
 }
 
-// One packet: queue it, unmask the controller's interrupts and sleep until the filter reports the outcome. Reads that
-// fit the 32-byte RX FIFO leave INT_RX_REQ masked on every bus and are drained here after completion.
-int packet(unsigned bus, Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len, bool repeatStart)
+void launchPacket(Bus &b, const tegra_i2c_request &req, bool twoPhase)
 {
+    const auto *const out = req.txlen ? static_cast<const uint8_t *>(req.tx) : nullptr;
+    auto *const in = req.txlen ? nullptr : static_cast<uint8_t *>(req.rx);
+    const size_t len = req.txlen ? req.txlen : req.rxlen;
+    const bool drainAtEnd = (in != nullptr) && (len + 3) / 4 <= kFifoWords;
+    constexpr size_t kInitialTxMax = (kFifoWords - 3) * 4;
+    const size_t initialTx = out ? (len < kInitialTxMax ? len : kInitialTxMax) : 0;
+    uint32_t fifoRequest = 0;
+    if (in)
+        fifoRequest = drainAtEnd ? 0u : INT_RX_REQ;
+    else if (initialTx < len)
+        fifoRequest = INT_TX_REQ;
+    const uint32_t mask = INT_NO_ACK | INT_ARB_LOST | INT_PACKET_DONE | fifoRequest;
+    const uint64_t timeoutUs = twoPhase
+                                   ? (10000 + static_cast<uint64_t>(req.txlen + req.rxlen + 4) * 18 * 1000000 / b.hz)
+                                   : (5000 + static_cast<uint64_t>(len + 2) * 18 * 1000000 / b.hz);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(static_cast<uint32_t>(timeoutUs), kMicrosecondScale, &deadline);
+
+    const LockState s = lockBus(b);
+    b.tx = out;
+    b.rx = in;
+    b.len = len;
+    b.done = initialTx;
+    b.overflow = false;
+    b.addr = req.addr;
+    b.busClear = false;
     b.dmaActive = false;
-    int result = startPacket(b, addr, out, in, len, repeatStart);
-    if (result == TEGRA_I2C_OK) {
-        const bool drainAtEnd = (in != nullptr) && (len + 3) / 4 <= kFifoWords;
-        b.addr = addr;
-        b.busClear = false;
-        b.drainByCaller = drainAtEnd;
-        b.doneBit = INT_PACKET_DONE;
-        uint32_t fifoRequest = 0;
-        if (in) {
-            fifoRequest = drainAtEnd ? 0 : INT_RX_REQ;
-        } else if (b.done < b.len) {
-            fifoRequest = INT_TX_REQ;
-        }
-        b.intMask = INT_NO_ACK | INT_ARB_LOST | INT_PACKET_DONE | fifoRequest;
-        __atomic_store_n(&b.state, kStateActive | kStateNeedPacket, __ATOMIC_RELAXED);
+    b.drainByCaller = drainAtEnd;
+    b.doneBit = INT_PACKET_DONE;
+    b.intMask = mask;
+    switch_bus_arm_wire_locked(b, deadline);
+    __atomic_store_n(&b.state, kStateActive | kStateNeedPacket, __ATOMIC_RELEASE);
 #ifndef TEGRA_I2C_HOST_MODEL
-        __asm__ volatile("dmb oshst" ::: "memory");
+    __asm__ volatile("dmb oshst" ::: "memory");
 #endif
-        w32(b.regs, INT_MASK, b.intMask);
-        result = sleepForAction(bus, b, 5000 + static_cast<uint64_t>(len + 2) * 18 * 1000000 / b.hz);
-        if (result == TEGRA_I2C_OK && drainAtEnd)
-            result = drainRxFifo(b);
+    w32(b.regs, INT_MASK, 0);
+    w32(b.regs, TX_FIFO, PKT0_I2C);
+    w32(b.regs, TX_FIFO, static_cast<uint32_t>(len) - 1);
+    w32(b.regs, TX_FIFO,
+        HDR_IE | (twoPhase ? HDR_REPEAT_START : 0u) | (in ? HDR_READ : 0u) | (static_cast<uint32_t>(req.addr) << 1));
+    for (size_t at = 0; at < initialTx; at += 4) {
+        uint32_t word = 0;
+        memcpy(&word, out + at, initialTx - at < 4 ? initialTx - at : 4);
+        w32(b.regs, TX_FIFO, word);
     }
-    if (result != TEGRA_I2C_OK)
-        b.fifoClean = false;
-    b.tx = nullptr;
-    b.rx = nullptr;
-    b.drainByCaller = false;
-    return result;
+    w32(b.regs, INT_MASK, mask);
+    enterThreadCallDelayed(b.timeoutCall, deadline);
+    unlockBus(b, s);
 }
 
-// A write of at most kChainMaxWrite bytes and a read after a repeated START, as one submission on a chained bus:
-// both packets queued (no per-packet interrupt), errors and ALL_PACKETS_DONE unmasked, RX_REQ only for a PIO read
-// longer than the RX FIFO. With `dma`, APB DMA moves the read's words and the wait needs both packet and DMA EOC.
-int chain(unsigned bus, Bus &b, uint8_t addr, const uint8_t *out, size_t outLen, uint8_t *in, size_t inLen, bool dma)
+bool launchChain(unsigned bus, Bus &b, const tegra_i2c_request &req, bool dma)
 {
     const BusInfo &info = kBus[bus - 1];
-    const uint32_t words = static_cast<uint32_t>((inLen + 3) / 4);
-    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
-    int result = ensureFifosClean(b) ? TEGRA_I2C_OK : TEGRA_I2C_ETIMEDOUT;
-    if (result == TEGRA_I2C_OK) {
-        const bool drainAtEnd = !dma && words <= kFifoWords;
-        b.tx = nullptr;
-        b.rx = dma ? nullptr : in;
-        b.len = inLen;
-        b.done = 0;
-        b.overflow = false;
-        b.busClear = false;
-        b.dmaActive = dma;
-        b.drainByCaller = drainAtEnd;
-        b.doneBit = INT_ALL_PACKETS_DONE;
-        b.addr = addr;
-        b.intMask = INT_NO_ACK | INT_ARB_LOST | INT_ALL_PACKETS_DONE | (!dma && !drainAtEnd ? INT_RX_REQ : 0);
-        __atomic_store_n(&b.state, kStateActive | kStateNeedPacket | (dma ? kStateNeedDma : 0u), __ATOMIC_RELAXED);
-#ifndef TEGRA_I2C_HOST_MODEL
-        __asm__ volatile("dmb oshst" ::: "memory");
-#endif
-        if (dma) {
-            // Each 32-bit read of RX_FIFO pops one word of the read (four bytes; a UART's pops one byte).
-            tegra_apbdma_start_rx_words(b.dma, static_cast<uint32_t>(kI2CPA + info.regs + RX_FIFO), info.dmaRequest,
-                                        b.dmaBuffer.pa, words);
-        }
-        w32(b.regs, TX_FIFO, PKT0_I2C);
-        w32(b.regs, TX_FIFO, static_cast<uint32_t>(outLen) - 1);
-        w32(b.regs, TX_FIFO, HDR_REPEAT_START | (static_cast<uint32_t>(addr) << 1));
-        for (size_t at = 0; at < outLen; at += 4) {
-            uint32_t word = 0;
-            memcpy(&word, out + at, outLen - at < 4 ? outLen - at : 4);
-            w32(b.regs, TX_FIFO, word);
-        }
-        w32(b.regs, TX_FIFO, PKT0_I2C);
-        w32(b.regs, TX_FIFO, static_cast<uint32_t>(inLen) - 1);
-        w32(b.regs, TX_FIFO, HDR_READ | (static_cast<uint32_t>(addr) << 1));
-        w32(b.regs, INT_MASK, b.intMask);
-        result = sleepForAction(bus, b, 5000 + static_cast<uint64_t>(outLen + inLen + 4) * 18 * 1000000 / b.hz);
-        if (result == TEGRA_I2C_OK) {
-            if (dma) {
-                const size_t bytes = static_cast<size_t>(words) * 4;
-                const size_t syncBytes = (bytes + kDmaCacheLine - 1u) & ~(kDmaCacheLine - 1u);
-                dmaInvalidate(b.dmaBuffer.va, syncBytes <= b.dmaBuffer.size ? syncBytes : b.dmaBuffer.size);
-                memcpy(in, b.dmaBuffer.va, inLen);
-                __atomic_store_n(&b.dmaReads, b.dmaReads + 1, __ATOMIC_RELAXED);
-            } else if (drainAtEnd) {
-                result = drainRxFifo(b);
-            }
-        }
-    }
-    if (result != TEGRA_I2C_OK)
-        b.fifoClean = false;
-    b.tx = nullptr;
-    b.rx = nullptr;
-    b.dmaActive = false;
-    b.drainByCaller = false;
-    return result;
-}
+    const auto *const out = static_cast<const uint8_t *>(req.tx);
+    auto *const in = static_cast<uint8_t *>(req.rx);
+    const uint32_t words = static_cast<uint32_t>((req.rxlen + 3) / 4);
+    const uint64_t timeoutUs = 5000 + static_cast<uint64_t>(req.txlen + req.rxlen + 4) * 18 * 1000000 / b.hz;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(static_cast<uint32_t>(timeoutUs), kMicrosecondScale, &deadline);
 
-// The bus's DMA channel and its buffer, once (thread context, b.lock held). False with the reason in `why`; the bus
-// then stays on PIO for the boot.
-bool openDma(const BusInfo &info, Bus &b, char *why, size_t whySize)
-{
-    if (b.dma)
-        return true;
-    if (b.dmaFailed) {
-        snprintf(why, whySize, "its DMA could not be had earlier");
-        return false;
-    }
-    b.dmaFailed = true;
-    if (!b.dmaBuffer.va && !tegra_apbdma_alloc(kDmaBufferSize, &b.dmaBuffer)) {
-        snprintf(why, whySize, "no DMA buffer (%u bytes below 4 GiB)", kDmaBufferSize);
-        return false;
-    }
-    IOWorkLoop *loop = __atomic_load_n(&gLoop, __ATOMIC_ACQUIRE);
-    if (!loop) {
-        IOWorkLoop *fresh = IOWorkLoop::workLoop();
-        if (!fresh) {
-            snprintf(why, whySize, "no work loop for APB DMA");
-            return false;
-        }
-        // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
-        IOWorkLoop *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&gLoop, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            fresh->release();
-            loop = expected;
-        } else {
-            loop = fresh;
+    if (dma) {
+        const uint32_t dmaGen = __atomic_fetch_add(&b.dmaGen, 1u, __ATOMIC_RELAXED) + 1u;
+        b.activeDmaGen = dmaGen;
+        __atomic_store_n(&b.dmaArmedGen, dmaGen, __ATOMIC_RELEASE);
+        if (!tegra_apbdma_start_rx_words(b.dma, static_cast<uint32_t>(kI2CPA + info.regs + RX_FIFO), info.dmaRequest,
+                                         b.dmaBuffer.pa, words)) {
+            __atomic_store_n(&b.dmaArmedGen, 0u, __ATOMIC_RELEASE);
+            b.activeDmaGen = 0;
+            if (req.internal_flags & kReqForceDma)
+                return false;
+            dma = false;
+            b.activeDma = false;
         }
     }
-    char reason[96] = "";
-    b.dma = tegra_apbdma_open(info.dmaChannel, loop, &dmaEnded, &b, reason, sizeof(reason));
-    if (!b.dma) {
-        snprintf(why, whySize, "APB DMA channel %u: %s", info.dmaChannel, reason);
-        return false;
+
+    const bool drainAtEnd = !dma && words <= kFifoWords;
+    const uint32_t mask = INT_NO_ACK | INT_ARB_LOST | INT_ALL_PACKETS_DONE | (!dma && !drainAtEnd ? INT_RX_REQ : 0u);
+
+    const LockState s = lockBus(b);
+    b.tx = nullptr;
+    b.rx = dma ? nullptr : in;
+    b.len = req.rxlen;
+    b.done = 0;
+    b.overflow = false;
+    b.busClear = false;
+    b.dmaActive = dma;
+    b.drainByCaller = drainAtEnd;
+    b.doneBit = INT_ALL_PACKETS_DONE;
+    b.addr = req.addr;
+    b.intMask = mask;
+    switch_bus_arm_wire_locked(b, deadline);
+    __atomic_store_n(&b.state, kStateActive | kStateNeedPacket | (dma ? kStateNeedDma : 0u), __ATOMIC_RELEASE);
+#ifndef TEGRA_I2C_HOST_MODEL
+    __asm__ volatile("dmb oshst" ::: "memory");
+#endif
+    w32(b.regs, INT_MASK, 0);
+    w32(b.regs, TX_FIFO, PKT0_I2C);
+    w32(b.regs, TX_FIFO, static_cast<uint32_t>(req.txlen) - 1);
+    w32(b.regs, TX_FIFO, HDR_REPEAT_START | (static_cast<uint32_t>(req.addr) << 1));
+    for (size_t at = 0; at < req.txlen; at += 4) {
+        uint32_t word = 0;
+        memcpy(&word, out + at, req.txlen - at < 4 ? req.txlen - at : 4);
+        w32(b.regs, TX_FIFO, word);
     }
-    b.dmaFailed = false;
+    w32(b.regs, TX_FIFO, PKT0_I2C);
+    w32(b.regs, TX_FIFO, static_cast<uint32_t>(req.rxlen) - 1);
+    w32(b.regs, TX_FIFO, HDR_READ | (static_cast<uint32_t>(req.addr) << 1));
+    w32(b.regs, INT_MASK, mask);
+    enterThreadCallDelayed(b.timeoutCall, deadline);
+    unlockBus(b, s);
     return true;
 }
 
-// tegra_i2c_final_transfer()'s packet: the one polled transfer in this driver (TegraI2C.h). The controller's interrupts
-// stay masked; INT_STATUS is read until an error or PACKET_DONE ends the packet, moving FIFO words on every pass, within
-// the same budget packet() gives the interrupt.
-int pollPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len, bool repeatStart)
+int startActiveTransfer(unsigned bus, Bus &b)
 {
-    b.fifoClean = false;
-    b.dmaActive = false;
-    b.drainByCaller = false;
-    int result = startPacket(b, addr, out, in, len, repeatStart);
-    const uint64_t end = nowUs() + 5000 + static_cast<uint64_t>(len + 2) * 18 * 1000000 / b.hz;
-    while (result == TEGRA_I2C_OK) {
-        const uint32_t status = r32(b.regs, INT_STATUS);
-        serviceFifo(b);
-        if (status & (INT_NO_ACK | INT_ARB_LOST)) {
-            result = (status & INT_NO_ACK) ? TEGRA_I2C_ENACK : TEGRA_I2C_EARB;
-            break;
-        }
-        if (status & INT_PACKET_DONE) {
-            result = (b.done == b.len && !b.overflow) ? TEGRA_I2C_OK : TEGRA_I2C_EIO;
-            break;
-        }
-        if (nowUs() > end)
-            result = TEGRA_I2C_ETIMEDOUT;
-    }
-    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
-    b.fifoClean = false;
-    b.tx = nullptr;
-    b.rx = nullptr;
-    return result;
+    tegra_i2c_request *const req = b.active;
+    const bool chained = requestIsChained(b, *req);
+    const bool dma = requestNeedsDma(b, *req);
+    const bool twoPhase = !chained && (req->txlen != 0u) && (req->rxlen != 0u);
+    __atomic_fetch_add(&b.transfers, 1u, __ATOMIC_RELAXED);
+    if (!ensureFifosClean(b))
+        return TEGRA_I2C_ETIMEDOUT;
+    b.activeTwoPhase = twoPhase;
+    b.activeDma = dma;
+    b.activeStep = 0;
+    b.dmaUnheard = false;
+    if (chained)
+        return launchChain(bus, b, *req, dma) ? TEGRA_I2C_OK : TEGRA_I2C_ENODMA;
+    launchPacket(b, *req, twoPhase);
+    return TEGRA_I2C_OK;
 }
 
 // Reset after a failed transfer. The interrupt is disabled while the clock is gated so the filter never reads an
@@ -919,54 +1229,519 @@ void recover(unsigned bus, Bus &b)
     w32(b.regs, FIFO_CONTROL, r32(b.regs, FIFO_CONTROL) | FIFO_FLUSH);
     (void)waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000);
     w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
+    (void)r32(b.regs, INT_STATUS);
     enableIrq(b);
+}
+
+void formatCheckedFailure(const Bus &b, const tegra_i2c_request &req, int res)
+{
+    auto *const cc = static_cast<CheckedChainCtx *>(req.ctx);
+    char state[192];
+    if (b.activeDma)
+        tegra_apbdma_describe(b.dma, state, sizeof(state));
+    else
+        snprintf(state, sizeof(state), "INT_STATUS %#x PACKET_TRANSFER_STATUS %#x", b.faultInt, b.faultPacket);
+    const char *what = b.activeDma ? "DMA read failed" : "chained read failed";
+    if (b.dmaUnheard)
+        what = "its first end of count never reached the CPU";
+    snprintf(cc->why, cc->whySize, "%s (%d): %s", what, res, state);
+}
+
+void finishFailedActive(unsigned bus, Bus &b, bool kickPump)
+{
+    const int res = b.pendingResult;
+    tegra_i2c_request *const req = b.active;
+    if (b.dmaActive)
+        tegra_apbdma_stop(b.dma);
+    const bool isChecked = (req->internal_flags & (kReqForceChain | kReqForceDma)) != 0u;
+    if (isChecked)
+        formatCheckedFailure(b, *req, res);
+    b.tx = nullptr;
+    b.rx = nullptr;
+    b.dmaActive = false;
+    b.drainByCaller = false;
+    recover(bus, b);
+    if (res == TEGRA_I2C_EARB && !isChecked)
+        IOLog("TegraI2C: I2C%u 0x%02x lost arbitration; the transfer fails\n", bus, req->addr);
+
+    bool wakePump = false;
+    const LockState s = lockBus(b);
+    const bool wakeComplete = switch_bus_complete_locked(b, req, res);
+    if (!b.suspended && !b.finalOwned && b.head != nullptr) {
+        switch_bus_pop_next_locked(b);
+        b.pumpOwnsStart = true;
+        wakePump = kickPump;
+    } else {
+        switch_bus_set_idle_locked(b);
+    }
+    unlockBus(b, s);
+
+    if (wakeComplete)
+        enterThreadCall(b.completeCall);
+    if (wakePump)
+        enterThreadCall(b.pumpCall);
+}
+
+void finishDmaActive(Bus &b)
+{
+    void *const rxDst = b.active->rx;
+    const size_t rxLen = b.active->rxlen;
+    finishDmaCopy(b, rxDst, rxLen);
+    const LockState s = lockBus(b);
+    finishSuccessLocked(b, s, false);
+}
+
+void pumpBus(Bus &b)
+{
+    const unsigned bus = b.busNumber;
+    for (;;) {
+        bool doFinishDma = false;
+        bool doFinishFail = false;
+        bool doStart = false;
+        const LockState s = lockBus(b);
+        if (b.phase == kSwitchBusFinishing && b.pumpOwnsDmaFinish) {
+            b.pumpOwnsDmaFinish = false;
+            doFinishDma = true;
+        } else if (b.phase == kSwitchBusFinishing && b.pumpOwnsFinish) {
+            b.pumpOwnsFinish = false;
+            doFinishFail = true;
+        } else if (b.phase == kSwitchBusStarting && b.pumpOwnsStart) {
+            b.pumpOwnsStart = false;
+            doStart = true;
+        } else if (b.phase == kSwitchBusIdle && !b.suspended && !b.finalOwned && b.head != nullptr) {
+            switch_bus_pop_next_locked(b);
+            doStart = true;
+        }
+        unlockBus(b, s);
+
+        if (doFinishDma) {
+            finishDmaActive(b);
+            continue;
+        }
+        if (doFinishFail) {
+            finishFailedActive(bus, b, false);
+            continue;
+        }
+        if (doStart) {
+            const int err = startActiveTransfer(bus, b);
+            if (err != TEGRA_I2C_OK) {
+                failStartActive(b, err, false);
+                continue;
+            }
+            return;
+        }
+        return;
+    }
+}
+
+void pumpCallEntry(void *param0, void *)
+{
+    pumpBus(*static_cast<Bus *>(param0));
+}
+
+void reportLostInterruptOrGrace(unsigned bus, Bus &b, uint32_t myGen, bool grace, uint32_t status, uint32_t mask,
+                                uint32_t fifo, bool dmaEnd)
+{
+    if (!switch_bus_timeout_grace_or_lost(b, myGen, grace, kGraceMs, lockBus, unlockBus, enterThreadCallDelayed))
+        return;
+    if (dmaEnd && !tegra_apbdma_interrupts(b.dma)) {
+        b.dmaUnheard = true;  // the caller's check reports it (TegraI2C.h), DMA stays off
+        return;
+    }
+    if (dmaEnd) {
+        char dma[256];
+        tegra_apbdma_describe(b.dma, dma, sizeof(dma));
+        panic("TegraI2C: I2C%u DMA end of count lost: %s", bus, dma);
+    }
+#ifndef TEGRA_I2C_HOST_MODEL
+    switch_print_processors("TegraI2C");
+#endif
+    char gic[192];
+    switch_interrupt_describe(intid(bus), gic, sizeof(gic));
+    panic("TegraI2C: I2C%u interrupt lost (INTID %u): INT_STATUS %#x INT_MASK %#x FIFO_STATUS %#x, %s", bus, intid(bus),
+          status, mask, fifo, gic);
+}
+
+void handleTimeout(Bus &b)
+{
+    const unsigned bus = b.busNumber;
+    const LockState s = lockBus(b);
+    if (b.phase != kSwitchBusWire) {
+        unlockBus(b, s);
+        return;
+    }
+    const uint64_t due = b.timeoutGrace ? b.graceDeadline : b.wireDeadline;
+    if (mach_absolute_time() < due) {
+        enterThreadCallDelayed(b.timeoutCall, due);
+        unlockBus(b, s);
+        return;
+    }
+    const bool grace = b.timeoutGrace;
+    const bool dmaActive = b.dmaActive;
+    const uint32_t state = __atomic_load_n(&b.state, __ATOMIC_ACQUIRE);
+    const uint32_t myGen = b.wireGen;
+    const uint32_t status = r32(b.regs, INT_STATUS);
+    const uint32_t mask = r32(b.regs, INT_MASK);
+    const uint32_t fifo = (grace && (status & mask)) ? r32(b.regs, FIFO_STATUS) : 0u;
+    unlockBus(b, s);
+
+    bool dmaEnd = false;
+    if (dmaActive && (state & kStateNeedDma))
+        (void)tegra_apbdma_moved(b.dma, &dmaEnd);
+    if ((status & mask) || dmaEnd) {
+        reportLostInterruptOrGrace(bus, b, myGen, grace, status, mask, fifo, dmaEnd);
+        if (!grace || !b.dmaUnheard)
+            return;
+    }
+
+    const LockState s2 = lockBus(b);
+    if (b.phase != kSwitchBusWire || b.wireGen != myGen) {
+        unlockBus(b, s2);
+        return;
+    }
+    __atomic_store_n(&b.dmaArmedGen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);
+    b.phase = kSwitchBusFinishing;
+    b.pumpOwnsFinish = false;
+    b.pendingResult = TEGRA_I2C_ETIMEDOUT;
+    b.fifoClean = false;
+    unlockBus(b, s2);
+
+    w32(b.regs, INT_MASK, 0);
+    disableIrq(b);
+    if (b.dmaActive)
+        tegra_apbdma_stop(b.dma);
+    b.faultInt = r32(b.regs, INT_STATUS);
+    b.faultPacket = r32(b.regs, PACKET_TRANSFER_STATUS);
+    b.faultAddr = b.addr;
+    b.faulted = true;
+    w32(b.regs, INT_STATUS, b.faultInt);
+    (void)r32(b.regs, INT_STATUS);
+    enableIrq(b);
+    finishFailedActive(bus, b, true);
+}
+
+void timeoutCallEntry(void *param0, void *)
+{
+    handleTimeout(*static_cast<Bus *>(param0));
+}
+
+void completeCallEntry(void *param0, void *)
+{
+    switch_bus_drain_done(*static_cast<Bus *>(param0), lockBus, unlockBus);
+}
+
+bool validTransferArgs(unsigned bus, uint8_t addr, const void *tx, size_t txlen, void *rx, size_t rxlen)
+{
+    return bus >= 1 && bus <= kBuses && addr <= 0x7f && (txlen || rxlen) && txlen <= TEGRA_I2C_MAX_TRANSFER &&
+           rxlen <= TEGRA_I2C_MAX_TRANSFER && (!txlen || tx != nullptr) && (!rxlen || rx != nullptr);
+}
+
+int submitRequest(unsigned bus, tegra_i2c_request *req, bool syncThread)
+{
+    Bus &b = gBus[bus - 1];
+    if (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE))
+        return TEGRA_I2C_ENOTREADY;
+    req->next = nullptr;
+    req->status = TEGRA_I2C_OK;
+    req->internal_done = 0;
+
+    bool startInline = false;
+    bool wakePump = false;
+    const LockState s = lockBus(b);
+    if (!__atomic_load_n(&b.ready, __ATOMIC_RELAXED) || b.finalOwned) {
+        unlockBus(b, s);
+        return TEGRA_I2C_ENOTREADY;
+    }
+    switch_bus_fifo_push(b.head, b.tail, req);
+    if (b.phase == kSwitchBusIdle && !b.suspended) {
+        switch_bus_pop_next_locked(b);
+        if (syncThread || (b.fifoClean && !requestNeedsDma(b, *b.active))) {
+            b.pumpOwnsStart = false;
+            startInline = true;
+        } else {
+            b.pumpOwnsStart = true;
+            wakePump = true;
+        }
+    }
+    unlockBus(b, s);
+
+    if (startInline) {
+        const int err = startActiveTransfer(bus, b);
+        if (err != TEGRA_I2C_OK)
+            failStartActive(b, err, true);
+    } else if (wakePump) {
+        enterThreadCall(b.pumpCall);
+    }
+    return TEGRA_I2C_OK;
+}
+
+int waitSyncRequest(Bus &b, tegra_i2c_request &req)
+{
+    return switch_bus_wait_sync(b, req, lockBus, unlockBus, assertWaitEvent);
+}
+
+void waitBusIdle(Bus &b)
+{
+    switch_bus_wait_idle(b, lockBus, unlockBus, cancelThreadCall, assertWaitEvent);
+}
+
+void takeBusFinal(Bus &b, bool canSleep)
+{
+    const LockState s = lockBus(b);
+    b.finalOwned = true;
+    if (!canSleep) {
+        cancelThreadCall(b.timeoutCall);
+        cancelThreadCall(b.pumpCall);
+        b.phase = kSwitchBusIdle;
+        b.active = nullptr;
+    }
+    unlockBus(b, s);
+    if (canSleep) {
+        waitBusIdle(b);
+        bool wakeComplete = false;
+        const LockState s2 = lockBus(b);
+        tegra_i2c_request *abandoned = b.head;
+        b.head = b.tail = nullptr;
+        while (abandoned) {
+            tegra_i2c_request *next = abandoned->next;
+            abandoned->next = nullptr;
+            abandoned->status = TEGRA_I2C_ENOTREADY;
+            if (abandoned->internal_flags & kReqSync) {
+                abandoned->internal_done = 1;
+                thread_wakeup(reinterpret_cast<event_t>(&abandoned->internal_done));
+            } else {
+                switch_bus_fifo_push(b.doneHead, b.doneTail, abandoned);
+                wakeComplete = true;
+            }
+            abandoned = next;
+        }
+        unlockBus(b, s2);
+        if (wakeComplete)
+            enterThreadCall(b.completeCall);
+        if (b.timeoutCall)
+            (void)thread_call_cancel_wait(b.timeoutCall);
+        if (b.pumpCall)
+            (void)thread_call_cancel_wait(b.pumpCall);
+    }
+}
+
+void ensureBusClockedForFinal(unsigned bus, Bus &b)
+{
+    const BusInfo &info = kBus[bus - 1];
+    if (bus == 5)
+        ensureDvfsClockForPwrI2c();
+    if (clockRunning(info))
+        return;
+    if (bus == 5 && !b.owned && b.savedClockValid) {
+        restoreClockSource(info, b.savedClkSource);
+        w32(b.regs, CNFG,
+            CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
+        w32(b.regs, INT_MASK, 0);
+        w32(b.regs, CLK_DIVISOR, b.savedClkDivisor ? b.savedClkDivisor : ((5u << 16) | 1u));
+        w32(b.regs, SL_CNFG, r32(b.regs, SL_CNFG) | SL_CNFG_NACK | SL_CNFG_NEWSL);
+        w32(b.regs, SL_ADDR1, 0xfc);
+        w32(b.regs, SL_ADDR2, 0);
+        w32(b.regs, FIFO_CONTROL, FIFO_FLUSH);
+        (void)waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000);
+        (void)loadConfig(b);
+        return;
+    }
+    clockEnable(info);
+    if (bus != 5 || b.owned)
+        padConfig(b, info);
+    w32(b.regs, CNFG,
+        CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
+    w32(b.regs, INT_MASK, 0);
+    w32(b.regs, CLK_DIVISOR, (5u << 16) | 1u);
+    w32(b.regs, SL_CNFG, r32(b.regs, SL_CNFG) | SL_CNFG_NACK | SL_CNFG_NEWSL);
+    w32(b.regs, SL_ADDR1, 0xfc);
+    w32(b.regs, SL_ADDR2, 0);
+    w32(b.regs, FIFO_CONTROL, FIFO_FLUSH);
+    (void)waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000);
+    (void)loadConfig(b);
+}
+
+// The bus's DMA channel and its buffer, once (thread context). False with the reason in `why`; the bus then stays on
+// PIO for the boot.
+bool openDma(const BusInfo &info, Bus &b, char *why, size_t whySize)
+{
+    if (__atomic_load_n(&b.dma, __ATOMIC_ACQUIRE) != nullptr)
+        return true;
+    IOLockLock(b.lock);
+    if (__atomic_load_n(&b.dma, __ATOMIC_RELAXED) != nullptr) {
+        IOLockUnlock(b.lock);
+        return true;
+    }
+    if (b.dmaFailed) {
+        IOLockUnlock(b.lock);
+        snprintf(why, whySize, "its DMA could not be had earlier");
+        return false;
+    }
+    b.dmaFailed = true;
+    if (!b.dmaBuffer.va && !tegra_apbdma_alloc(kDmaBufferSize, &b.dmaBuffer)) {
+        IOLockUnlock(b.lock);
+        snprintf(why, whySize, "no DMA buffer (%u bytes below 4 GiB)", kDmaBufferSize);
+        return false;
+    }
+    char reason[96] = "";
+    tegra_apbdma_channel *const ch = tegra_apbdma_open(info.dmaChannel, nullptr, &dmaEnded, &b, reason, sizeof(reason));
+    if (!ch) {
+        IOLockUnlock(b.lock);
+        snprintf(why, whySize, "APB DMA channel %u: %s", info.dmaChannel, reason);
+        return false;
+    }
+    __atomic_store_n(&b.dma, ch, __ATOMIC_RELEASE);
+    b.dmaFailed = false;
+    IOLockUnlock(b.lock);
+    return true;
+}
+
+// tegra_i2c_final_transfer()'s packet: the one polled transfer in this driver (TegraI2C.h). The controller's interrupts
+// stay masked; INT_STATUS is read until an error or PACKET_DONE ends the packet, moving FIFO words on every pass, within
+// the same budget the interrupt path gives.
+int pollPacket(Bus &b, uint8_t addr, const uint8_t *out, uint8_t *in, size_t len, bool repeatStart)
+{
+    b.fifoClean = false;
+    b.dmaActive = false;
+    b.drainByCaller = false;
+    int result = startPacket(b, addr, out, in, len, repeatStart);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(static_cast<uint32_t>(5000 + static_cast<uint64_t>(len + 2) * 18 * 1000000 / b.hz),
+                               kMicrosecondScale, &deadline);
+    while (result == TEGRA_I2C_OK) {
+        const uint32_t status = r32(b.regs, INT_STATUS);
+        serviceFifo(b);
+        if (status & (INT_NO_ACK | INT_ARB_LOST)) {
+            result = (status & INT_NO_ACK) ? TEGRA_I2C_ENACK : TEGRA_I2C_EARB;
+            break;
+        }
+        if (status & INT_PACKET_DONE) {
+            result = (b.done == b.len && !b.overflow) ? TEGRA_I2C_OK : TEGRA_I2C_EIO;
+            break;
+        }
+        if (mach_absolute_time() >= deadline)
+            result = TEGRA_I2C_ETIMEDOUT;
+    }
+    w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
+    b.fifoClean = false;
+    b.tx = nullptr;
+    b.rx = nullptr;
+    return result;
+}
+
+int resumeFirmwareBus(unsigned bus, Bus &b, const BusInfo &info)
+{
+    ensureDvfsClockForPwrI2c();
+    if (clockRunning(info)) {
+        const uint32_t cnfg = r32(b.regs, CNFG);
+        const uint32_t want = cnfg | CNFG_PACKET_MODE | CNFG_NEW_MASTER_FSM | (b.multiMaster ? CNFG_MULTI_MASTER : 0);
+        if (cnfg != want) {
+            w32(b.regs, CNFG, want);
+            if (!loadConfig(b))
+                return TEGRA_I2C_ETIMEDOUT;
+        }
+        w32(b.regs, INT_MASK, 0);
+        w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
+        (void)r32(b.regs, INT_STATUS);
+        b.fifoClean = false;
+        enableIrq(b);
+        return TEGRA_I2C_OK;
+    }
+    // Firmware owns PWR_I2C's open-drain/HV pinmux (restored by SwitchSuspend::activate); never strip it with padConfig.
+    if (b.savedClockValid) {
+        restoreClockSource(info, b.savedClkSource);
+        w32(b.regs, CNFG,
+            CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
+        w32(b.regs, INT_MASK, 0);
+        w32(b.regs, CLK_DIVISOR, b.savedClkDivisor ? b.savedClkDivisor : ((5u << 16) | 1u));
+        w32(b.regs, SL_CNFG, r32(b.regs, SL_CNFG) | SL_CNFG_NACK | SL_CNFG_NEWSL);
+        w32(b.regs, SL_ADDR1, 0xfc);
+        w32(b.regs, SL_ADDR2, 0);
+        b.fifoClean = false;
+        w32(b.regs, FIFO_CONTROL, FIFO_FLUSH);
+        if (!waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000) || !loadConfig(b))
+            return TEGRA_I2C_ETIMEDOUT;
+        w32(b.regs, INT_STATUS, r32(b.regs, INT_STATUS));
+        (void)r32(b.regs, INT_STATUS);
+        enableIrq(b);
+        return TEGRA_I2C_OK;
+    }
+    clockEnable(info);
+    b.hz = kClkM / info.divider / kBusDivide;
+    enableIrq(b);
+    b.fifoClean = false;
+    return configure(bus, b);
 }
 
 IOLock *setupLock()
 {
-    if (!gSetupLock) {
-        IOLock *lock = IOLockAlloc();
-        if (lock && !OSCompareAndSwapPtr(nullptr, lock, &gSetupLock))
-            IOLockFree(lock);
+    return switch_lazy_lock(gSetupLock);
+}
+
+bool mapRegisters()
+{
+    if (!__atomic_load_n(&gI2C, __ATOMIC_ACQUIRE)) {
+        if (!gCar)
+            gCar = reinterpret_cast<volatile uint8_t *>(ml_io_map(kCarPA, kCarSize));
+        if (!gPinmux)
+            gPinmux = reinterpret_cast<volatile uint8_t *>(ml_io_map(kPinmuxPA, kPinmuxSize));
+        if (!gApbMisc)
+            gApbMisc = reinterpret_cast<volatile uint8_t *>(ml_io_map(kApbMiscPA, kApbMiscSize));
+        if (gCar && gPinmux && gApbMisc)
+            __atomic_store_n(&gI2C, reinterpret_cast<volatile uint8_t *>(ml_io_map(kI2CPA, kI2CSize)),
+                             __ATOMIC_RELEASE);
     }
-    return gSetupLock;
+#ifdef TEGRA_I2C_HOST_MODEL
+    if (!gLoop)
+        gLoop = IOWorkLoop::workLoop();
+    return (__atomic_load_n(&gI2C, __ATOMIC_RELAXED) != nullptr) && (gLoop != nullptr);
+#else
+    return __atomic_load_n(&gI2C, __ATOMIC_RELAXED) != nullptr;
+#endif
 }
+
+bool allocBusResources(Bus &b)
+{
+    if (!b.lock)
+        b.lock = IOLockAlloc();
+    if (!b.qLock)
+        b.qLock = allocBusLock();
+    if (!b.pumpCall)
+        b.pumpCall = allocThreadCall(&pumpCallEntry, &b);
+    if (!b.timeoutCall)
+        b.timeoutCall = allocThreadCall(&timeoutCallEntry, &b);
+    if (!b.completeCall)
+        b.completeCall = allocThreadCall(&completeCallEntry, &b);
+    return b.lock && b.qLock && b.pumpCall && b.timeoutCall && b.completeCall;
 }
+}  // namespace
 
 extern "C" int tegra_i2c_init(unsigned bus)
 {
     if (bus < 1 || bus > kBuses)
         return TEGRA_I2C_EINVAL;
-    IOLock *setup = setupLock();
+    Bus &b = gBus[bus - 1];
+    if (__atomic_load_n(&b.setupDone, __ATOMIC_ACQUIRE))
+        return TEGRA_I2C_OK;
+    IOLock *const setup = setupLock();
     if (!setup)
         return TEGRA_I2C_ENOMEM;
     IOLockLock(setup);
     int result = TEGRA_I2C_OK;
-    if (!gI2C) {
-        gCar = (volatile uint8_t *)ml_io_map(kCarPA, kCarSize);
-        gPinmux = (volatile uint8_t *)ml_io_map(kPinmuxPA, kPinmuxSize);
-        gApbMisc = (volatile uint8_t *)ml_io_map(kApbMiscPA, kApbMiscSize);
-        gI2C = (gCar && gPinmux && gApbMisc) ? (volatile uint8_t *)ml_io_map(kI2CPA, kI2CSize) : nullptr;
-    }
-#ifdef TEGRA_I2C_HOST_MODEL
-    if (!gLoop)
-        gLoop = IOWorkLoop::workLoop();
-    Bus &b = gBus[bus - 1];
-    if (!gI2C || !gLoop) {
-#else
-    Bus &b = gBus[bus - 1];
-    if (!gI2C) {
-#endif
+    if (!mapRegisters()) {
         result = TEGRA_I2C_ENOMEM;
-    } else if (!b.ready) {
-        if (!b.lock)
-            b.lock = IOLockAlloc();
-        if (!b.lock) {
+    } else if (!__atomic_load_n(&b.ready, __ATOMIC_RELAXED)) {
+        if (!allocBusResources(b)) {
             result = TEGRA_I2C_ENOMEM;
         } else {
+            b.busNumber = bus;
             IOLockLock(b.lock);
             result = bringUp(bus, b);  // claims the bus's interrupt (sleeps until the GIC is up)
-            b.ready = result == TEGRA_I2C_OK;
+            if (result == TEGRA_I2C_OK) {
+                __atomic_store_n(&b.ready, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&b.setupDone, true, __ATOMIC_RELEASE);
+            }
             IOLockUnlock(b.lock);
         }
     }
@@ -976,54 +1751,102 @@ extern "C" int tegra_i2c_init(unsigned bus)
     return result;
 }
 
-extern "C" int tegra_i2c_transfer(unsigned bus, uint8_t addr, const void *tx, size_t txlen, void *rx, size_t rxlen)
+extern "C" int tegra_i2c_submit_async(unsigned bus, struct tegra_i2c_request *req)
 {
-    if (bus < 1 || bus > kBuses || addr > 0x7f || (!txlen && !rxlen) || txlen > TEGRA_I2C_MAX_TRANSFER ||
-        rxlen > TEGRA_I2C_MAX_TRANSFER || (txlen && !tx) || (rxlen && !rx)) {
+    if (!req || !req->complete || !validTransferArgs(bus, req->addr, req->tx, req->txlen, req->rx, req->rxlen))
         return TEGRA_I2C_EINVAL;
-    }
-    Bus &b = gBus[bus - 1];
-    if (!b.lock)
-        return TEGRA_I2C_ENOTREADY;
-    IOLockLock(b.lock);
-    int result = b.ready ? TEGRA_I2C_OK : TEGRA_I2C_ENOTREADY;
-    const bool chained = b.chainOn && (txlen != 0u) && (rxlen != 0u) && txlen <= kChainMaxWrite;
-    const bool dma = chained && b.dmaOn && rxlen > static_cast<size_t>(kFifoWords) * 4 && rxlen <= b.dmaBuffer.size;
-    if (result == TEGRA_I2C_OK) {
-        __atomic_store_n(&b.transfers, b.transfers + 1, __ATOMIC_RELAXED);
-        if (chained) {
-            result = chain(bus, b, addr, (const uint8_t *)tx, txlen, (uint8_t *)rx, rxlen, dma);
-        } else {
-            if (txlen)
-                result = packet(bus, b, addr, (const uint8_t *)tx, nullptr, txlen, rxlen != 0);
-            if (result == TEGRA_I2C_OK && rxlen)
-                result = packet(bus, b, addr, nullptr, (uint8_t *)rx, rxlen, false);
-        }
-        if (result != TEGRA_I2C_OK)
-            recover(bus, b);
-    }
-    IOLockUnlock(b.lock);
-    if (result == TEGRA_I2C_EARB)
-        IOLog("TegraI2C: I2C%u 0x%02x lost arbitration; the transfer fails\n", bus, addr);
-    return result;
+    req->internal_flags = 0;
+    return submitRequest(bus, req, false);
 }
 
-// System sleep (drivers/SwitchSuspend's sleep and wake actions; both on the same thread, IOCPUSleepKernel's). Suspend
-// takes every ready bus's lock and keeps it, so a transfer started afterwards waits for resume instead of reaching a
-// controller that SC7 is about to reset; that thread must not transfer again until it has called resume. Resume clocks
-// and configures each bus again (after SC7 every controller and its CAR clock are back at reset, PWR_I2C included:
-// U-Boot's setup is gone unless the BPMP firmware's SC7 exit re-clocked it, in which case it is adopted as at boot)
-// and then lets the waiting transfers through.
+extern "C" int tegra_i2c_read_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg, void *buf,
+                                    size_t len, tegra_i2c_callback complete, void *ctx)
+{
+    if (!req || !len || !buf || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->reg_buf[0] = reg;
+    req->addr = addr;
+    req->tx = req->reg_buf;
+    req->txlen = 1;
+    req->rx = buf;
+    req->rxlen = len;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+extern "C" int tegra_i2c_write_async(unsigned bus, struct tegra_i2c_request *req, uint8_t addr, uint8_t reg,
+                                     const void *buf, size_t len, tegra_i2c_callback complete, void *ctx)
+{
+    if (!req || len > TEGRA_I2C_MAX_REG_WRITE || (len && !buf) || !complete)
+        return TEGRA_I2C_EINVAL;
+    req->reg_buf[0] = reg;
+    if (len)
+        memcpy(req->reg_buf + 1, buf, len);
+    req->addr = addr;
+    req->tx = req->reg_buf;
+    req->txlen = len + 1;
+    req->rx = nullptr;
+    req->rxlen = 0;
+    req->complete = complete;
+    req->ctx = ctx;
+    return tegra_i2c_submit_async(bus, req);
+}
+
+extern "C" int tegra_i2c_transfer(unsigned bus, uint8_t addr, const void *tx, size_t txlen, void *rx, size_t rxlen)
+{
+    if (!validTransferArgs(bus, addr, tx, txlen, rx, rxlen))
+        return TEGRA_I2C_EINVAL;
+    tegra_i2c_request req = {};
+    req.addr = addr;
+    req.tx = tx;
+    req.txlen = txlen;
+    req.rx = rx;
+    req.rxlen = rxlen;
+    req.internal_flags = kReqSync;
+    const int queued = submitRequest(bus, &req, true);
+    if (queued != TEGRA_I2C_OK)
+        return queued;
+    return waitSyncRequest(gBus[bus - 1], req);
+}
+
+// System sleep (drivers/SwitchSuspend): mark each ready bus suspended, drain any active transfer, mask its interrupt,
+// save I2C5's pre-SC7 CAR clock rate, and gate I2C5 without holding any sleeping lock across SC7.
 extern "C" void tegra_i2c_suspend(void)
 {
     for (unsigned bus = 1; bus <= kBuses; ++bus) {
         Bus &b = gBus[bus - 1];
-        if (!b.ready)
+        if (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE))
             continue;
-        IOLockLock(b.lock);
+        const BusInfo &info = kBus[bus - 1];
+        const LockState s = lockBus(b);
+        b.suspended = true;
+        unlockBus(b, s);
+        waitBusIdle(b);
+        if (b.timeoutCall)
+            (void)thread_call_cancel_wait(b.timeoutCall);
+        if (b.pumpCall)
+            (void)thread_call_cancel_wait(b.pumpCall);
+        if (b.completeCall)
+            (void)thread_call_cancel_wait(b.completeCall);
         disableIrq(b);
         __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);
-        w32(b.regs, INT_MASK, 0);
+        __atomic_store_n(&b.dmaArmedGen, 0u, __ATOMIC_RELEASE);
+        if (clockRunning(info)) {
+            if (bus == 5) {
+                b.savedClkSource = r32(gCar, info.source);
+                b.savedClkDivisor = r32(b.regs, CLK_DIVISOR);
+                b.savedClockValid = true;
+            }
+            w32(b.regs, INT_MASK, 0);
+            (void)r32(b.regs, INT_STATUS);
+            if (bus == 5) {
+                // bpmpfw_b01 skips resetting I2C5 out of packet mode if CLK_OUT_ENB_H[15] is still set,
+                // leaving its normal-mode MAX77812 VDD_CPU disable broken in SC7.
+                w32(gCar, info.enable + 4, 1u << info.bit);
+                (void)r32(gCar, info.enableState);
+            }
+        }
     }
 }
 
@@ -1031,27 +1854,33 @@ extern "C" void tegra_i2c_resume(void)
 {
     for (unsigned bus = 1; bus <= kBuses; ++bus) {
         Bus &b = gBus[bus - 1];
-        if (!b.ready)
+        if (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE))
             continue;
         const BusInfo &info = kBus[bus - 1];
-        const bool adopted = bus == 5 && clockRunning(info);
-        if (!adopted) {
+        if (bus == 5 && !b.owned) {
+            const int result = resumeFirmwareBus(bus, b, info);
+            if (result != TEGRA_I2C_OK)
+                panic("TegraI2C: I2C%u did not come back after sleep (%d)", bus, result);
+        } else {
             clockEnable(info);
             padConfig(b, info);
             if (bus == 5)
                 b.hz = kClkM / info.divider / kBusDivide;
+            enableIrq(b);
+            b.fifoClean = false;
+            const int result = configure(bus, b);
+            if (result != TEGRA_I2C_OK)
+                panic("TegraI2C: I2C%u did not come back after sleep (%d)", bus, result);
         }
-        enableIrq(b);
-        b.fifoClean = false;
-        const int result = adopted ? TEGRA_I2C_OK : configure(bus, b);
-        if (adopted) {
-            w32(b.regs, CNFG,
-                r32(b.regs, CNFG) | CNFG_PACKET_MODE | CNFG_NEW_MASTER_FSM | (b.multiMaster ? CNFG_MULTI_MASTER : 0));
-            (void)loadConfig(b);
-        }
-        if (result != TEGRA_I2C_OK)
-            panic("TegraI2C: I2C%u did not come back after sleep (%d)", bus, result);
-        IOLockUnlock(b.lock);
+        const LockState s = lockBus(b);
+        b.suspended = false;
+        const bool wakePump = (b.head != nullptr && b.phase == kSwitchBusIdle && !b.finalOwned);
+        const bool wakeComplete = (b.doneHead != nullptr);
+        unlockBus(b, s);
+        if (wakePump)
+            enterThreadCall(b.pumpCall);
+        if (wakeComplete)
+            enterThreadCall(b.completeCall);
     }
 }
 
@@ -1061,31 +1890,29 @@ extern "C" void tegra_i2c_resume(void)
 extern "C" int tegra_i2c_final_transfer(unsigned bus, uint8_t addr, const void *tx, size_t txlen, void *rx,
                                         size_t rxlen)
 {
-    if (bus < 1 || bus > kBuses || addr > 0x7f || (!txlen && !rxlen) || txlen > TEGRA_I2C_MAX_TRANSFER ||
-        rxlen > TEGRA_I2C_MAX_TRANSFER || (txlen && !tx) || (rxlen && !rx)) {
+    if (!validTransferArgs(bus, addr, tx, txlen, rx, rxlen))
         return TEGRA_I2C_EINVAL;
-    }
     Bus &b = gBus[bus - 1];
-    if (!b.lock || !b.ready)
+    if (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE))
         return TEGRA_I2C_ENOTREADY;
-    const bool canSleep = preemption_enabled() != 0;
+    const bool canSleep = switch_can_sleep_context();
     if (!b.final) {
-        // Keep the bus from here on: a transfer in flight finishes first (by its interrupt) when this thread may
-        // sleep; with interrupts off a busy bus is taken as it is, since nothing else runs here to finish it.
         if (canSleep) {
             IOLockLock(b.lock);
         } else {
             (void)IOLockTryLock(b.lock);
         }
+        takeBusFinal(b, canSleep);
         b.final = true;
     }
+    ensureBusClockedForFinal(bus, b);
     __atomic_store_n(&b.state, kStateIdle, __ATOMIC_RELAXED);  // a late filter for this bus only masks and clears
     w32(b.regs, INT_MASK, 0);
     int result = TEGRA_I2C_OK;
     if (txlen)
-        result = pollPacket(b, addr, (const uint8_t *)tx, nullptr, txlen, rxlen != 0);
+        result = pollPacket(b, addr, static_cast<const uint8_t *>(tx), nullptr, txlen, rxlen != 0);
     if (result == TEGRA_I2C_OK && rxlen)
-        result = pollPacket(b, addr, nullptr, (uint8_t *)rx, rxlen, false);
+        result = pollPacket(b, addr, nullptr, static_cast<uint8_t *>(rx), rxlen, false);
     if (result != TEGRA_I2C_OK) {
         w32(b.regs, FIFO_CONTROL, r32(b.regs, FIFO_CONTROL) | FIFO_FLUSH);
         (void)waitClear(b, FIFO_CONTROL, FIFO_FLUSH, 2000);
@@ -1101,44 +1928,45 @@ extern "C" int tegra_i2c_raw_write(unsigned bus, uint8_t addr, const uint8_t *da
 {
     if (bus < 1 || bus > kBuses || addr > 0x7f || !data || !len || len > 8)
         return TEGRA_I2C_EINVAL;
-    if (!gI2C)
+    volatile uint8_t *const i2cBase = __atomic_load_n(&gI2C, __ATOMIC_ACQUIRE);
+    if (!i2cBase)
         return TEGRA_I2C_ENOTREADY;
     const BusInfo &info = kBus[bus - 1];
-    volatile uint8_t *regs = gI2C + info.regs;
-    const auto settled = [regs](uint32_t reg, uint32_t bits) {
-        for (const uint64_t end = nowUs() + 2000; r32(regs, reg) & bits;) {
-            if (nowUs() > end)
-                return !(r32(regs, reg) & bits);
-        }
-        return true;
-    };
+    volatile uint8_t *const regs = i2cBase + info.regs;
+    if (bus == 5)
+        ensureDvfsClockForPwrI2c();
     if (!clockRunning(info)) {
         clockEnable(info);
-        w32(gPinmux, info.scl, kPinmuxI2C);
-        w32(gPinmux, info.sda, kPinmuxI2C);
+        if (bus != 5) {
+            w32(gPinmux, info.scl, kPinmuxI2C);
+            w32(gPinmux, info.sda, kPinmuxI2C);
+        }
         w32(regs, CNFG,
             CNFG_NEW_MASTER_FSM | CNFG_PACKET_MODE | CNFG_DEBOUNCE_4T | (multiMasterBus(bus) ? CNFG_MULTI_MASTER : 0));
         w32(regs, CLK_DIVISOR, (5u << 16) | 1u);
         w32(regs, CONFIG_LOAD, MSTR_CONFIG_LOAD);
-        if (!settled(CONFIG_LOAD, MSTR_CONFIG_LOAD))
+        if (!switch_mmio_wait32(regs, CONFIG_LOAD, MSTR_CONFIG_LOAD, 0u, 2000))
             return TEGRA_I2C_ETIMEDOUT;
     }
     w32(regs, INT_MASK, 0);
     w32(regs, INT_STATUS, r32(regs, INT_STATUS));
     w32(regs, FIFO_CONTROL, FIFO_FLUSH);
-    if (!settled(FIFO_CONTROL, FIFO_FLUSH))
+    if (!switch_mmio_wait32(regs, FIFO_CONTROL, FIFO_FLUSH, 0u, 2000))
         return TEGRA_I2C_ETIMEDOUT;
     w32(regs, TX_FIFO, PKT0_I2C);
-    w32(regs, TX_FIFO, (uint32_t)len - 1);
-    w32(regs, TX_FIFO, HDR_IE | (uint32_t)addr << 1);
+    w32(regs, TX_FIFO, static_cast<uint32_t>(len) - 1);
+    w32(regs, TX_FIFO, HDR_IE | (static_cast<uint32_t>(addr) << 1));
     for (size_t i = 0; i < len; i += 4) {
         uint32_t word = 0;
         for (size_t j = 0; j < 4 && i + j < len; ++j)
-            word |= (uint32_t)data[i + j] << (8 * j);
+            word |= static_cast<uint32_t>(data[i + j]) << (8 * j);
         w32(regs, TX_FIFO, word);
     }
     int result = TEGRA_I2C_ETIMEDOUT;
-    for (const uint64_t end = nowUs() + 5000 + (uint64_t)(len + 2) * 18 * 1000000 / 100000; nowUs() <= end;) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(static_cast<uint32_t>(5000 + static_cast<uint64_t>(len + 2) * 18 * 1000000 / 100000),
+                               kMicrosecondScale, &deadline);
+    while (mach_absolute_time() <= deadline) {
         const uint32_t status = r32(regs, INT_STATUS);
         if (status & (INT_NO_ACK | INT_ARB_LOST)) {
             result = (status & INT_NO_ACK) ? TEGRA_I2C_ENACK : TEGRA_I2C_EARB;
@@ -1163,35 +1991,67 @@ static const char *packetFailure(uint32_t status)
     return (status & PKT_ARB_LOST) ? "arbitration lost" : "no NACK flag";
 }
 
+struct DescribeSnapshot {
+    bool faulted;
+    uint8_t faultAddr;
+    uint32_t faultInt, faultPacket;
+    uint32_t bootPad[2], bootDrive[2];
+    int clearResult;
+    uint32_t clearStatus;
+};
+
+static void formatBusDescription(unsigned bus, const Bus &b, const BusInfo &info, const DescribeSnapshot &snap,
+                                 char *buffer, size_t size)
+{
+    char fault[112] = "no failed packet";
+    if (snap.faulted) {
+        snprintf(fault, sizeof(fault), "last failure 0x%02x: INT_STATUS %#x PACKET_TRANSFER_STATUS %#x (%s, 15:4 %u)",
+                 snap.faultAddr, snap.faultInt, snap.faultPacket, packetFailure(snap.faultPacket),
+                 (snap.faultPacket >> 4) & 0xfff);
+    }
+    const bool clocked = (b.regs != nullptr) && clockRunning(info);
+    const uint32_t cnfg = clocked ? r32(b.regs, CNFG) : 0;
+    const uint32_t divisor = clocked ? r32(b.regs, CLK_DIVISOR) : 0;
+    const uint32_t timing0 = clocked ? r32(b.regs, INTERFACE_TIMING_0) : 0;
+    snprintf(buffer, size,
+             "I2C%u: pinmux %#x %#x (boot %#x %#x), drive %#x %#x (boot %#x %#x); %s CNFG %#x CLK_DIVISOR %#x "
+             "TIMING0 %#x, last bus clear %d BUS_CLEAR_STATUS %#x; %s",
+             bus, r32(gPinmux, info.scl), r32(gPinmux, info.sda), snap.bootPad[0], snap.bootPad[1],
+             r32(gApbMisc, info.sclDrive), r32(gApbMisc, info.sdaDrive), snap.bootDrive[0], snap.bootDrive[1],
+             clocked ? "clocked," : "NOT clocked,", cnfg, divisor, timing0, snap.clearResult, snap.clearStatus, fault);
+}
+
 // Thread context; waits for a transfer in flight. Registers are read only while the controller is clocked.
 extern "C" void tegra_i2c_describe(unsigned bus, char *buffer, size_t size)
 {
     if (!size)
         return;
-    if (bus < 1 || bus > kBuses || !gBus[bus - 1].lock) {
+    if (bus < 1 || bus > kBuses || !__atomic_load_n(&gBus[bus - 1].ready, __ATOMIC_ACQUIRE)) {
         snprintf(buffer, size, "I2C%u: not initialised", bus);
         return;
     }
-    const Bus &b = gBus[bus - 1];
+    Bus &b = gBus[bus - 1];
     const BusInfo &info = kBus[bus - 1];
-    IOLockLock(b.lock);
-    char fault[112] = "no failed packet";
-    if (b.faulted) {
-        const uint32_t p = b.faultPacket;
-        // Bits 15:4, the bytes transferred (TRANSFER_BYTENUM in the T210 TRM as remembered; the raw value is printed).
-        snprintf(fault, sizeof(fault), "last failure 0x%02x: INT_STATUS %#x PACKET_TRANSFER_STATUS %#x (%s, 15:4 %u)",
-                 b.faultAddr, b.faultInt, p, packetFailure(p), (p >> 4) & 0xfff);
+    for (;;) {
+        const LockState s = lockBus(b);
+        if (b.phase == kSwitchBusIdle || b.suspended) {
+            const DescribeSnapshot snap = {b.faulted,
+                                           b.faultAddr,
+                                           b.faultInt,
+                                           b.faultPacket,
+                                           {b.bootPad[0], b.bootPad[1]},
+                                           {b.bootDrive[0], b.bootDrive[1]},
+                                           b.clearResult,
+                                           b.clearStatus};
+            unlockBus(b, s);
+            formatBusDescription(bus, b, info, snap, buffer, size);
+            return;
+        }
+        b.idleWaiters = true;
+        assertWaitEvent(&b.phase);
+        unlockBus(b, s);
+        (void)thread_block(THREAD_CONTINUE_NULL);
     }
-    const bool clocked = (b.regs != nullptr) && clockRunning(info);
-    snprintf(buffer, size,
-             "I2C%u: pinmux %#x %#x (boot %#x %#x), drive %#x %#x (boot %#x %#x); %s CNFG %#x CLK_DIVISOR %#x "
-             "TIMING0 %#x, last bus clear %d BUS_CLEAR_STATUS %#x; %s",
-             bus, r32(gPinmux, info.scl), r32(gPinmux, info.sda), b.bootPad[0], b.bootPad[1],
-             r32(gApbMisc, info.sclDrive), r32(gApbMisc, info.sdaDrive), b.bootDrive[0], b.bootDrive[1],
-             clocked ? "clocked," : "NOT clocked,", clocked ? r32(b.regs, CNFG) : 0,
-             clocked ? r32(b.regs, CLK_DIVISOR) : 0, clocked ? r32(b.regs, INTERFACE_TIMING_0) : 0, b.clearResult,
-             b.clearStatus, fault);
-    IOLockUnlock(b.lock);
 }
 
 namespace {
@@ -1214,40 +2074,32 @@ int checkedChain(unsigned bus, uint8_t addr, const void *tx, size_t txlen, void 
         snprintf(why, whySize, "I2C%u has no %s path", bus, dma ? "DMA read" : "chained");
         return TEGRA_I2C_EINVAL;
     }
-    if (!b.lock) {
+    if (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE)) {
         snprintf(why, whySize, "I2C%u not initialised", bus);
         return TEGRA_I2C_ENOTREADY;
     }
-    IOLockLock(b.lock);
-    int result = b.ready ? TEGRA_I2C_OK : TEGRA_I2C_ENOTREADY;
-    if (result == TEGRA_I2C_ENOTREADY)
-        snprintf(why, whySize, "I2C%u not initialised", bus);
-    if (result == TEGRA_I2C_OK && dma && !b.chainOn) {
+    if (dma && !__atomic_load_n(&b.chainOn, __ATOMIC_ACQUIRE)) {
         snprintf(why, whySize, "it needs the chained path, which is off");
-        result = TEGRA_I2C_ENODMA;
+        return TEGRA_I2C_ENODMA;
     }
-    if (result == TEGRA_I2C_OK && dma && !openDma(info, b, why, whySize))
-        result = TEGRA_I2C_ENODMA;
-    if (result == TEGRA_I2C_OK) {
-        __atomic_store_n(&b.transfers, b.transfers + 1, __ATOMIC_RELAXED);
-        b.dmaUnheard = false;
-        result = chain(bus, b, addr, static_cast<const uint8_t *>(tx), txlen, static_cast<uint8_t *>(rx), rxlen, dma);
-        if (result != TEGRA_I2C_OK) {
-            char state[192];
-            if (dma) {
-                tegra_apbdma_describe(b.dma, state, sizeof(state));
-            } else {
-                snprintf(state, sizeof(state), "INT_STATUS %#x PACKET_TRANSFER_STATUS %#x", b.faultInt, b.faultPacket);
-            }
-            const char *what = dma ? "DMA read failed" : "chained read failed";
-            if (b.dmaUnheard)
-                what = "its first end of count never reached the CPU";
-            snprintf(why, whySize, "%s (%d): %s", what, result, state);
-            recover(bus, b);
-        }
+    if (dma && !openDma(info, b, why, whySize))
+        return TEGRA_I2C_ENODMA;
+
+    CheckedChainCtx cc = {why, whySize};
+    tegra_i2c_request req = {};
+    req.addr = addr;
+    req.tx = tx;
+    req.txlen = txlen;
+    req.rx = rx;
+    req.rxlen = rxlen;
+    req.ctx = &cc;
+    req.internal_flags = static_cast<uint8_t>(kReqSync | (dma ? kReqForceDma : kReqForceChain));
+    const int queued = submitRequest(bus, &req, true);
+    if (queued != TEGRA_I2C_OK) {
+        snprintf(why, whySize, "I2C%u not initialised", bus);
+        return queued;
     }
-    IOLockUnlock(b.lock);
-    return result;
+    return waitSyncRequest(b, req);
 }
 }  // namespace
 
@@ -1265,24 +2117,31 @@ extern "C" int tegra_i2c_transfer_dma(unsigned bus, uint8_t addr, const void *tx
 
 extern "C" void tegra_i2c_set_chained(unsigned bus, bool on)
 {
-    if (bus < 1 || bus > kBuses || !gBus[bus - 1].lock)
+    if (bus < 1 || bus > kBuses)
         return;
     Bus &b = gBus[bus - 1];
-    IOLockLock(b.lock);
-    b.chainOn = on && kBus[bus - 1].chained;
-    if (!b.chainOn)
-        b.dmaOn = false;
-    IOLockUnlock(b.lock);
+    if (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE))
+        return;
+    const LockState s = lockBus(b);
+    const bool chainOn = on && kBus[bus - 1].chained;
+    __atomic_store_n(&b.chainOn, chainOn, __ATOMIC_RELEASE);
+    if (!chainOn)
+        __atomic_store_n(&b.dmaOn, false, __ATOMIC_RELEASE);
+    unlockBus(b, s);
 }
 
 extern "C" void tegra_i2c_set_dma(unsigned bus, bool on)
 {
-    if (bus < 1 || bus > kBuses || !gBus[bus - 1].lock)
+    if (bus < 1 || bus > kBuses)
         return;
     Bus &b = gBus[bus - 1];
-    IOLockLock(b.lock);
-    b.dmaOn = on && (b.dma != nullptr) && b.chainOn;
-    IOLockUnlock(b.lock);
+    if (!__atomic_load_n(&b.ready, __ATOMIC_ACQUIRE))
+        return;
+    const LockState s = lockBus(b);
+    const bool dmaOn =
+        on && (__atomic_load_n(&b.dma, __ATOMIC_ACQUIRE) != nullptr) && __atomic_load_n(&b.chainOn, __ATOMIC_RELAXED);
+    __atomic_store_n(&b.dmaOn, dmaOn, __ATOMIC_RELEASE);
+    unlockBus(b, s);
 }
 
 extern "C" void tegra_i2c_get_counters(unsigned bus, struct tegra_i2c_counters *out)
@@ -1294,8 +2153,8 @@ extern "C" void tegra_i2c_get_counters(unsigned bus, struct tegra_i2c_counters *
     out->transfers = __atomic_load_n(&b.transfers, __ATOMIC_RELAXED);
     out->interrupts = __atomic_load_n(&b.interrupts, __ATOMIC_RELAXED);
     out->dmaReads = __atomic_load_n(&b.dmaReads, __ATOMIC_RELAXED);
-    out->dmaOff = !b.dmaOn;
-    out->chainOff = !b.chainOn;
+    out->dmaOff = !__atomic_load_n(&b.dmaOn, __ATOMIC_RELAXED);
+    out->chainOff = !__atomic_load_n(&b.chainOn, __ATOMIC_RELAXED);
 }
 
 extern "C" int tegra_i2c_read(unsigned bus, uint8_t addr, uint8_t reg, void *buf, size_t len)

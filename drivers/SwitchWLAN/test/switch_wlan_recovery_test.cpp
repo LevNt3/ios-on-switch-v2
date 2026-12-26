@@ -29,3 +29,15 @@ TEST(SwitchWLANRecovery, ExplicitFaultWakeBypassesTheIdleWatchdogDeadline)
     EXPECT_FALSE(recovery.canService(true, true, false));
     EXPECT_FALSE(recovery.canService(true, false, true));
 }
+
+TEST(SwitchWLANRecovery, RelaxedIdleWatchdogStillWakesImmediatelyOnFault)
+{
+    swlan::SwitchRadioRecovery recovery;
+    constexpr uint64_t kIdleWindowMs = 30000u;
+    EXPECT_FALSE(recovery.watchdogDue(true, false, false, 5000u, kIdleWindowMs));
+    EXPECT_TRUE(recovery.watchdogDue(true, false, false, kIdleWindowMs, kIdleWindowMs));
+    EXPECT_TRUE(recovery.watchdogDue(true, true, false, 1u, kIdleWindowMs));
+    EXPECT_TRUE(recovery.watchdogDue(true, false, true, 1u, kIdleWindowMs));
+    recovery.request();
+    EXPECT_TRUE(recovery.watchdogDue(true, false, false, 1u, kIdleWindowMs));
+}

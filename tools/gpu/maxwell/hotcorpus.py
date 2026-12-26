@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 PACK = Path(__file__).resolve().parents[3] / 'drivers/TegraGM20BMetal/pack'
-PREFERENCES = Path(__file__).resolve().parents[1] / 'stage_format.py'
+PREFERENCES = Path(__file__).resolve().parents[3] / 'gpu/ca_prefs.json'
 sys.path.insert(0, str(PACK))
 sys.path.insert(0, str(PACK / 'ca'))
 import caspec  # noqa: E402

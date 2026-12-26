@@ -121,3 +121,15 @@ TEST(GM20BFollow, ALaterFollowerStartsAtTheClassSoFar)
     CommitFrom(f, SCHED_FIFO, 42);
     EXPECT_EQ(late.policy(), std::make_pair(SCHED_FIFO, 42));
 }
+
+TEST(GM20BFollow, JoinedFollowerPromotesTimeshareQosToUserInteractive)
+{
+    gm20b::Followers f;
+    qos_class_t joinedQos = QOS_CLASS_UNSPECIFIED;
+    std::thread([&] {
+        f.join();
+        int rel = 0;
+        pthread_get_qos_class_np(pthread_self(), &joinedQos, &rel);
+    }).join();
+    EXPECT_EQ(joinedQos, QOS_CLASS_USER_INTERACTIVE);
+}

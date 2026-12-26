@@ -35,6 +35,7 @@ struct Snapshot {
 template <class Platform> class ColourPublication {
 public:
     static constexpr unsigned kSnapshots = 4, kNone = kSnapshots;
+    static constexpr unsigned kMaxFilterClaimAttempts = 4, kMaxActionClaimAttempts = 8, kMaxRestoreClaimAttempts = 64;
 
     // With the filter and the action stopped and the setters' lock held (attach, detach): the action adopts the newest
     // snapshot at its first frame end and writes it whole; no generation published before holds the frame end.
@@ -42,7 +43,7 @@ public:
     {
         colorControl = colorControlFound;
         const uint32_t pubGen = generationOf(load(publishedWord, __ATOMIC_RELAXED));
-        released = pubGen;
+        store(released, pubGen, __ATOMIC_RELEASE);
         filterGen = 0;
         filterSeenCmuState = 0;
         filterTablesEpoch = 0;
@@ -73,7 +74,7 @@ public:
     // The snapshot neither published nor held by the filter or action; the setter fills it in and publishes it.
     Snapshot &spare()
     {
-        const uint64_t published = load(publishedWord, __ATOMIC_SEQ_CST);
+        const uint64_t published = load(publishedWord, __ATOMIC_RELAXED);
         const unsigned fBusy = load(filterReading, __ATOMIC_SEQ_CST);
         const unsigned aBusy = load(actionReading, __ATOMIC_SEQ_CST);
         for (unsigned i = 0; i < kSnapshots; ++i) {
@@ -100,7 +101,7 @@ public:
         if (attached)
             Platform::hold();
         else
-            released = generation;
+            store(released, generation, __ATOMIC_RELEASE);
         store(publishedWord, packPublished(generation, spareIndex, next.tables, paletteOn, epoch), __ATOMIC_SEQ_CST);
     }
 
@@ -119,7 +120,7 @@ public:
     void initialPublished()
     {
         store(publishedWord, packPublished(0, 0, snapshots[0].tables, false, 0), __ATOMIC_RELEASE);
-        released = 0;
+        store(released, 0u, __ATOMIC_RELEASE);
     }
 
     // --- the filter (DC A's frame end; interrupts off; nothing here locks, sleeps or allocates) ---
@@ -143,7 +144,12 @@ public:
             store(filterBusy, 0u, __ATOMIC_RELEASE);
             return;
         }
-        const uint64_t cur = claimNewest(published, filterReading);
+        uint64_t cur = 0;
+        if (!tryClaimNewest(published, filterReading, cur, kMaxFilterClaimAttempts)) {
+            filterPending = true;
+            store(filterBusy, 0u, __ATOMIC_RELEASE);
+            return;
+        }
         const uint32_t curGen = generationOf(cur);
         const Tables &pending = snapshots[indexOf(cur)].tables;
         if (filterTablesEpoch != actionTablesEpoch) {
@@ -187,7 +193,9 @@ public:
         if (actionAdopted && pubGen == actionSettledGen)
             return {Enable::kKeep, want, reasonsOf(published)};
 
-        const uint64_t cur = claimNewest(published, actionReading);
+        uint64_t cur = 0;
+        if (!tryClaimNewest(published, actionReading, cur, kMaxActionClaimAttempts))
+            return {Enable::kKeep, want, reasonsOf(published)};
         const uint32_t curGen = generationOf(cur);
         const bool curWant = enabledOf(cur);
         const uint32_t curReasons = reasonsOf(cur);
@@ -222,7 +230,7 @@ public:
             } else {
                 if ((load(actionCmuState, __ATOMIC_RELAXED) & 1u) == 0u) {
                     ++actionLiveEpoch;
-                    store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_SEQ_CST);
+                    store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_RELEASE);
                 }
                 const uint32_t cscDone = load(filterCscDoneGen, __ATOMIC_ACQUIRE);
                 if (curGen == actionCscWrittenGen || static_cast<int32_t>(cscDone - curGen) >= 0)
@@ -250,7 +258,7 @@ public:
                             writeEnable(dc, true);
                             enable = Enable::kOn;
                             ++actionLiveEpoch;
-                            store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_SEQ_CST);
+                            store(actionCmuState, (actionLiveEpoch << 1) | 1u, __ATOMIC_RELEASE);
                             cmuSettled = true;
                         }
                     }
@@ -293,12 +301,17 @@ public:
         store(filterReading, kNone, __ATOMIC_RELEASE);
         store(actionReading, kNone, __ATOMIC_RELEASE);
         const uint64_t published = load(publishedWord, __ATOMIC_ACQUIRE);
-        const uint32_t pubGen = generationOf(published);
-        const Snapshot &now = snapshots[indexOf(published)];
-        if (paletteOnOf(published)) {
+        uint64_t cur = 0;
+        if (!tryClaimNewest(published, actionReading, cur, kMaxRestoreClaimAttempts)) {
+            store(actionCmuState, actionLiveEpoch << 1, __ATOMIC_RELEASE);
+            return;
+        }
+        const uint32_t curGen = generationOf(cur);
+        const Snapshot &now = snapshots[indexOf(cur)];
+        if (paletteOnOf(cur)) {
             writePalettes(dc, now.palette);
             actionPaletteGen = now.paletteGeneration;
-            actionPaletteEpoch = paletteEpochOf(published);
+            actionPaletteEpoch = paletteEpochOf(cur);
             actionPaletteShown = true;
             store(paletteWord, packPalette(true, actionPaletteEpoch), __ATOMIC_RELEASE);
         } else {
@@ -309,7 +322,7 @@ public:
             actionActive = now.tables;
             actionActiveValid = true;
             ++actionTablesEpoch;
-            actionCscWrittenGen = pubGen;
+            actionCscWrittenGen = curGen;
             action.enableAsked = true;
             dc[kDcDispColorControl] = colorControl | kCmuEnable;
             ++actionLiveEpoch;
@@ -317,37 +330,57 @@ public:
         } else {
             store(actionCmuState, actionLiveEpoch << 1, __ATOMIC_RELEASE);
         }
+        store(actionReading, kNone, __ATOMIC_RELEASE);
         memcpy(filterCsc, actionActive.csc, sizeof(filterCsc));
         filterTablesEpoch = actionTablesEpoch;
-        filterGen = pubGen;
+        filterGen = curGen;
         filterSeenCmuState = load(actionCmuState, __ATOMIC_RELAXED);
         filterAdopted = true;
-        store(filterCscDoneGen, pubGen, __ATOMIC_RELEASE);
+        store(filterCscDoneGen, curGen, __ATOMIC_RELEASE);
         actionAdopted = true;
-        actionSettledGen = pubGen;
+        actionSettledGen = curGen;
+        releaseThrough(curGen);
     }
 
-    // The display going away: the CMU bypassed, every hold out released.
-    template <class Dc> void stop(Dc &dc)
+    template <class Dc> void bypassEnable(Dc &dc)
     {
         if (action.enableAsked) {
             dc[kDcDispColorControl] = colorControl;
             dc[kDcStateControl] = kGeneralUpdate;
             dc[kDcStateControl] = kGeneralActReq;
         }
+    }
+
+    uint32_t detachAndTakeHolds()
+    {
+        const uint32_t pubGen = generationOf(load(publishedWord, __ATOMIC_ACQUIRE));
+        const uint32_t done = load(released, __ATOMIC_RELAXED);
+        const uint32_t pending = static_cast<int32_t>(pubGen - done) > 0 ? pubGen - done : 0u;
+        reset(colorControl);
+        return pending;
+    }
+
+    // The display going away: the CMU bypassed, every hold out released.
+    template <class Dc> void stop(Dc &dc)
+    {
+        bypassEnable(dc);
         releaseThrough(generationOf(load(publishedWord, __ATOMIC_ACQUIRE)));
         reset(colorControl);
     }
 
     void releaseThrough(uint32_t generation)
     {
-        for (; released != generation; ++released)
+        uint32_t done = load(released, __ATOMIC_RELAXED);
+        while (static_cast<int32_t>(generation - done) > 0) {
+            ++done;
+            store(released, done, __ATOMIC_RELEASE);
             Platform::release();
+        }
     }
 
     uint32_t holdsOut() const
     {
-        return generationOf(load(publishedWord, __ATOMIC_ACQUIRE)) - released;
+        return generationOf(load(publishedWord, __ATOMIC_ACQUIRE)) - load(released, __ATOMIC_ACQUIRE);
     }
 
     uint32_t publishedGeneration() const
@@ -358,7 +391,7 @@ public:
     // The action's (under the gate): every hold through `generation` released, its tables and enable in DC A.
     bool settledThrough(uint32_t generation) const
     {
-        return static_cast<int32_t>(released - generation) >= 0;
+        return static_cast<int32_t>(load(released, __ATOMIC_ACQUIRE) - generation) >= 0;
     }
 
     const ActionSequence &actionState() const
@@ -426,16 +459,20 @@ private:
         return lutsDiffer(a, b) || memcmp(a.csc, b.csc, sizeof(a.csc)) != 0;
     }
 
-    uint64_t claimNewest(uint64_t published, unsigned &readingSlot)
+    bool tryClaimNewest(uint64_t published, unsigned &readingSlot, uint64_t &out, unsigned maxAttempts)
     {
         uint64_t cur = published;
-        for (;;) {
+        for (unsigned attempt = 0; attempt < maxAttempts; ++attempt) {
             store(readingSlot, indexOf(cur), __ATOMIC_SEQ_CST);
             const uint64_t again = load(publishedWord, __ATOMIC_SEQ_CST);
-            if (again == cur)
-                return cur;
+            if (again == cur) {
+                out = cur;
+                return true;
+            }
             cur = again;
         }
+        store(readingSlot, kNone, __ATOMIC_RELEASE);
+        return false;
     }
 
     template <class Dc> void writeEnable(Dc &dc, bool on)

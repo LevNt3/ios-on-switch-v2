@@ -332,8 +332,13 @@ static void answer(xpc_connection_t peer, xpc_object_t message)
     xpc_release(reply);
 #if SWITCH_BLUETOOL_STARTS_HELPERS
     if (id && !strcmp(id, "RunBuiltinScript")) {
-        startPairingAgent();
-        startShaderCompiler();
+        xpc_object_t args = xpc_dictionary_get_value(message, "kMsgArgs");
+        const char *script =
+            args && xpc_get_type(args) == XPC_TYPE_DICTIONARY ? xpc_dictionary_get_string(args, "script") : NULL;
+        if (!script || strcmp(script, "deepsleep") != 0) {
+            startPairingAgent();
+            startShaderCompiler();
+        }
     }
 #endif
 }

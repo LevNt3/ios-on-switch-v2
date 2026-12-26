@@ -43,16 +43,7 @@ struct WideTexturesTest: HWTest {
 
     func run(_ context: TestContext) async throws -> Outcome {
         if NativeAnswers.ios17 { return .skip("21H461's A10X binds 31 textures a stage") }
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let n = Self.n
-        let library = try await gpu.device.makeLibrary(source: Self.source, options: nil)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "wide_textures_vertex")
-        descriptor.fragmentFunction = library.makeFunction(name: "wide_textures_fragment")
-        descriptor.colorAttachments[0].pixelFormat = .rgba32Float
-        let state = try await gpu.device.makeRenderPipelineState(descriptor: descriptor)
+        let gpu = try FacadeRun.device()
         func texel(_ value: Float) async throws -> MTLTexture {
             let texture = try gpu.texture(.r32Float, 1, 1, usage: [.shaderRead])
             try await gpu.upload(withUnsafeBytes(of: value) { [UInt8]($0) }, to: texture, bytesPerRow: 4)
@@ -68,33 +59,12 @@ struct WideTexturesTest: HWTest {
             vertex.append((slot, try await texel(Self.decoy)))
             fragment.append((slot, try await texel(Self.decoy)))
         }
-        let target = try gpu.texture(.rgba32Float, n, n)
-        let path = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let render = commands.makeRenderCommandEncoder(descriptor: pass)!
-            render.setRenderPipelineState(state)
+        return try await WideSetTest.runFloat4Triangle(
+            gpu, source: Self.source, vertex: "wide_textures_vertex", fragment: "wide_textures_fragment", n: Self.n,
+            want: Self.want, extraMetrics: { $0.set("slots", Self.slots.map(String.init).joined(separator: "/")) }
+        ) { render in
             for (slot, t) in vertex { render.setVertexTexture(t, index: slot) }
             for (slot, t) in fragment { render.setFragmentTexture(t, index: slot) }
-            render.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            render.endEncoding()
-        }.path
-        let texels = try await gpu.read(target, bytesPerPixel: 16)
-        let floats = texels.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
-        var wrong = 0
-        for p in 0 ..< (n * n) where Array(floats[4 * p ..< 4 * p + 4]) != Self.want { wrong += 1 }
-        let middle = 4 * (n / 2 * n + n / 2)
-        var metrics = Metrics()
-        metrics.set("path", path)
-        metrics.set("entries", GM20BFacade.entries(of: state).map(String.init) ?? "-")
-        metrics.set("slots", Self.slots.map(String.init).joined(separator: "/"))
-        metrics.set("wrong_pixels", wrong)
-        metrics.set("middle", floats[middle ..< middle + 4].map { String($0) }.joined(separator: "/"))
-        var failures: [String] = []
-        if path != "gm20b" { failures.append("path") }
-        if wrong > 0 { failures.append("wrong_pixels") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: ","), metrics)
+        }
     }
 }

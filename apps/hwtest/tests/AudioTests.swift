@@ -24,17 +24,21 @@ final class FrameCounter: @unchecked Sendable {
 }
 
 enum Audio {
-    /// Plays a 1 kHz tone at -20 dBFS for `seconds` and returns the frames rendered and the render callbacks.
-    static func playTone(seconds: Double) async throws -> (frames: Int, callbacks: Int, rate: Double) {
-        let session = AVAudioSession.sharedInstance()
-        let rate = session.sampleRate
+    /// Plays a 1 kHz tone for `seconds` (running `probe` inside the window) and returns frames, callbacks, and rate.
+    static func playTone(
+        seconds: Double, amplitude: Float = 0.1,
+        onTimestamp: (@Sendable (AudioTimeStamp, Int) -> Void)? = nil,
+        probe: () async throws -> Void
+    ) async throws -> (frames: Int, callbacks: Int, rate: Double) {
+        let rate = AVAudioSession.sharedInstance().sampleRate
         let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
         let counter = FrameCounter()
         var phase = 0.0
-        let source = AVAudioSourceNode(format: format) { _, _, count, buffers in
+        let source = AVAudioSourceNode(format: format) { _, timestamp, count, buffers in
+            if count > 0 { onTimestamp?(timestamp.pointee, Int(count)) }
             let list = UnsafeMutableAudioBufferListPointer(buffers)
             for frame in 0 ..< Int(count) {
-                let sample = Float(sin(phase) * 0.1)
+                let sample = Float(sin(phase)) * amplitude
                 phase += 2 * .pi * 1000 / rate
                 for buffer in list { buffer.mData!.assumingMemoryBound(to: Float.self)[frame] = sample }
             }
@@ -45,17 +49,23 @@ enum Audio {
         engine.attach(source)
         engine.connect(source, to: engine.mainMixerNode, format: format)
         try engine.start()
+        defer { engine.stop() }
         try await Task.sleep(nanoseconds: 250_000_000)
         let before = counter.snapshot
         let start = CFAbsoluteTimeGetCurrent()
-        try await Task.sleep(nanoseconds: UInt64(seconds * 1e9))
+        try await probe()
+        let remain = max(0.0, seconds - (CFAbsoluteTimeGetCurrent() - start))
+        if remain > 0 { try await Task.sleep(nanoseconds: UInt64(remain * 1e9)) }
         let after = counter.snapshot
-        let elapsed = CFAbsoluteTimeGetCurrent() - start
-        engine.stop()
+        let elapsed = max(0.001, CFAbsoluteTimeGetCurrent() - start)
         return (
             after.frames - before.frames, after.callbacks - before.callbacks,
             Double(after.frames - before.frames) / elapsed
         )
+    }
+
+    static func playTone(seconds: Double) async throws -> (frames: Int, callbacks: Int, rate: Double) {
+        try await playTone(seconds: seconds) {}
     }
 
     static func activate(category: AVAudioSession.Category, rate: Double? = nil, buffer: Double? = nil) throws {
@@ -101,7 +111,8 @@ struct AudioPlaybackTest: HWTest {
     var name: String { "AVAudioEngine playback at \(rate / 1000) kHz" }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try Audio.activate(category: .playback, rate: rate)
+        let category: AVAudioSession.Category = rate < 22_050 ? .playAndRecord : .playback
+        try Audio.activate(category: category, rate: rate)
         defer { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         let session = AVAudioSession.sharedInstance()
         let played = try await Audio.playTone(seconds: 2)
@@ -299,31 +310,16 @@ struct AudioZeroTimestampTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         try Audio.activate(category: .playback, rate: 48_000)
         defer { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
-        let session = AVAudioSession.sharedInstance()
-        let rate = session.sampleRate
-        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
+        let rate = AVAudioSession.sharedInstance().sampleRate
         let tracker = TimestampTracker()
-        var phase = 0.0
-        let source = AVAudioSourceNode(format: format) { _, timestamp, count, buffers in
-            if count > 0 { tracker.record(timestamp.pointee) }
-            let list = UnsafeMutableAudioBufferListPointer(buffers)
-            for frame in 0 ..< Int(count) {
-                let sample = Float(sin(phase) * 0.1)
-                phase += 2 * .pi * 1000 / rate
-                for buffer in list { buffer.mData!.assumingMemoryBound(to: Float.self)[frame] = sample }
-            }
-            return noErr
+        var startSnap: AudioKernelSnapshot?
+        var endSnap: AudioKernelSnapshot?
+        _ = try await Audio.playTone(seconds: 2.0, onTimestamp: { ts, _ in tracker.record(ts) }) {
+            startSnap = AudioSysctl.optional()
+            tracker.beginMeasurement()
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            endSnap = AudioSysctl.optional()
         }
-        let engine = AVAudioEngine()
-        engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: format)
-        try engine.start()
-        defer { engine.stop() }
-        try await Task.sleep(nanoseconds: 250_000_000)
-        let startSnap = AudioSysctl.optional()
-        tracker.beginMeasurement()
-        try await Task.sleep(nanoseconds: 2_000_000_000)
-        let endSnap = AudioSysctl.optional()
         let stats = tracker.snapshot
         var tb = mach_timebase_info_data_t()
         mach_timebase_info(&tb)

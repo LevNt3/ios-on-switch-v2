@@ -7,11 +7,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 id<MTLLibrary> functions(id<MTLDevice> device)
 {
     const std::string bytes =

@@ -15,22 +15,13 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "../gm20b_util.h"
 
 namespace frame {
 
 inline std::vector<std::string> split(const std::string &s)
 {
-    std::vector<std::string> out;
-    size_t at = 0;
-    while (at < s.size()) {
-        size_t e = s.find(' ', at);
-        if (e == std::string::npos)
-            e = s.size();
-        if (e > at)
-            out.push_back(s.substr(at, e - at));
-        at = e + 1;
-    }
-    return out;
+    return gm20b::splitSpaces(s);
 }
 
 // The state key of an R line, as capture/probe.mm and r6-precompile's precompile.mm make it: every descriptor field but the label,

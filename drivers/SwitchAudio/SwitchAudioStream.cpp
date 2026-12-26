@@ -8,11 +8,38 @@ namespace {
 // Combined AHUB playback FIFO prefill across ADMA, ADMAIF1, MIXER1, SFC1, MVC1, OPE1, and I2S1 (~4.5 ms at 44.1 kHz).
 // Shifting the initial anchor backward keeps hw_host_time <= mach_absolute_time() while avoiding a period-0 step.
 constexpr uint32_t kAhubFifoPrefillFrames = 198u;
+
+struct RequestArgs {
+    uint32_t selector;
+    bool hasApeHold;
+    bool takeStreamHold;
+    bool releaseStreamHold;
+};
+
+bool applyStreamSelector(uint32_t was, uint32_t selector, uint32_t *next)
+{
+    switch (selector) {
+    case SwitchAudioStartOutput:
+        *next = was | SwitchAudioOutputRunning;
+        return true;
+    case SwitchAudioStopOutput:
+        *next = was & ~static_cast<uint32_t>(SwitchAudioOutputRunning);
+        return true;
+    case SwitchAudioStartInput:
+        *next = was | SwitchAudioInputRunning;
+        return true;
+    case SwitchAudioStopInput:
+        *next = was & ~static_cast<uint32_t>(SwitchAudioInputRunning);
+        return true;
+    default:
+        return false;
+    }
+}
 }  // namespace
 
 void SwitchAudio::tick(OSObject *owner, IOTimerEventSource *source)
 {
-    auto *self = static_cast<SwitchAudio *>(owner);
+    auto *const self = static_cast<SwitchAudio *>(owner);
     if (!self->control->state)
         return;
     self->advance();
@@ -47,7 +74,8 @@ int32_t SwitchAudio::desiredMvcMdB() const
 
 void SwitchAudio::applyMvcLiveUnlocked(bool immediate)
 {
-    if (hardwareLost || !apeGate.powered() || !ahubActive || ahubDraining)
+    if (__atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !streamApeHeld || !apeGate.powered() || !ahubActive ||
+        ahubDraining)
         return;
     const rt5639::Route route = wantedRoute();
     const bool muted =
@@ -60,7 +88,7 @@ void SwitchAudio::applyMvcLiveUnlocked(bool immediate)
 
 void SwitchAudio::applyMvcLive(bool immediate)
 {
-    if (!tegra || !loop || !gate || hardwareLost || !apeGate.powered())
+    if (!tegra || !loop || !gate || __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !apeGate.powered())
         return;
     if (!loop->inGate()) {
         const IOCommandGate::Action thunk = [](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
@@ -76,13 +104,14 @@ void SwitchAudio::applyMvcLive(bool immediate)
 
 bool SwitchAudio::rampMvcMute()
 {
-    if (!tegra || !loop || !gate || hardwareLost || !apeGate.powered())
+    if (!tegra || !loop || !gate || __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !apeGate.powered())
         return false;
     bool ramped = false;
     const IOCommandGate::Action thunk = [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
-        auto *self = static_cast<SwitchAudio *>(owner);
+        auto *const self = static_cast<SwitchAudio *>(owner);
         const HwTransitionGuard guard(self);
-        if (self->hardwareLost || !self->apeGate.powered() || !self->ahubActive)
+        if (__atomic_load_n(&self->hardwareLost, __ATOMIC_ACQUIRE) || !self->streamApeHeld ||
+            !self->apeGate.powered() || !self->ahubActive)
             return kIOReturnSuccess;
         const bool ok = switch_audio_ahub::mvcSetVolume(self->ahub, -120000, true, false);
         if (ok)
@@ -94,13 +123,18 @@ bool SwitchAudio::rampMvcMute()
     return ramped;
 }
 
-IOReturn SwitchAudio::finishStopGated(OSObject *owner, void *, void *, void *, void *)
+IOReturn SwitchAudio::finishStopGated(OSObject *owner, void *releaseOut, void *, void *, void *)
 {
-    auto *self = static_cast<SwitchAudio *>(owner);
+    auto *const self = static_cast<SwitchAudio *>(owner);
     const HwTransitionGuard guard(self);
     if (self->ahubDraining && !self->control->state) {
         self->ahubDraining = false;
         self->tegraStop();
+        if (self->streamApeHeld) {
+            self->streamApeHeld = false;
+            if (releaseOut)
+                *static_cast<bool *>(releaseOut) = true;
+        }
     }
     return kIOReturnSuccess;
 }
@@ -108,7 +142,7 @@ IOReturn SwitchAudio::finishStopGated(OSObject *owner, void *, void *, void *, v
 // Per TRM Ch. 23.2.12, OPE1 cannot change live; pause ADMA ch0 briefly while disabling and re-enabling it.
 void SwitchAudio::reconfigureOpeForRoute()
 {
-    if (!tegra || !loop || !gate || hardwareLost || !apeGate.powered())
+    if (!tegra || !loop || !gate || __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !apeGate.powered())
         return;
     if (!loop->inGate()) {
         const IOCommandGate::Action thunk = [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
@@ -119,7 +153,8 @@ void SwitchAudio::reconfigureOpeForRoute()
         return;
     }
     const HwTransitionGuard guard(this);
-    if (hardwareLost || !apeGate.powered() || !ahubActive || ahubDraining)
+    if (__atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !streamApeHeld || !apeGate.powered() || !ahubActive ||
+        ahubDraining)
         return;
     switch_mmio_write32(adma, CH_CTRL, kChCtrl[kChOut] | 1u);
     (void)waitMmio(adma, CH_STATUS, 1u << 1, 1u << 1, 1000);
@@ -135,15 +170,15 @@ void SwitchAudio::reconfigureOpeForRoute()
 
 void SwitchAudio::tegraStart()
 {
-    if (hardwareLost || !apeGate.powered())
+    if (__atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !streamApeHeld || !apeGate.powered())
         return;
-    switch_audio_sample_t *out = ring(SwitchAudioMemoryOutput);
+    switch_audio_sample_t *const out = ring(SwitchAudioMemoryOutput);
     bzero(out, kOutBytes);
     switch_dcache_clean(out, kOutBytes);
-    control->out_frames = 0;
-    control->in_frames = 0;
-    control->in_anchor = SWITCH_AUDIO_NO_CAPTURE;
-    control->out_written = 0;
+    __atomic_store_n(&control->out_frames, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&control->in_frames, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&control->in_anchor, SWITCH_AUDIO_NO_CAPTURE, __ATOMIC_RELEASE);
+    __atomic_store_n(&control->out_written, 0, __ATOMIC_RELEASE);
 
     switch_mmio_write32(ahub, I2S_CTRL, kI2sCtrl);
     switch_mmio_write32(ahub, I2S_ENABLE, 1);
@@ -154,7 +189,7 @@ void SwitchAudio::tegraStart()
     switch_mmio_write32(ahub, I2S_TX_CIF, switch_audio_i2s_tx_cif());
     // Reset both I2S directions up front: a later TX reset clears I2S_CTRL under active playback.
     i2sSoftReset(I2S_RX_SOFT_RESET, "I2S1 RX");
-    if (tegraCapture)
+    if (__atomic_load_n(&tegraCapture, __ATOMIC_ACQUIRE))
         i2sSoftReset(I2S_TX_SOFT_RESET, "I2S1 TX");
 
     playbackSfcActive = clientRate != clock->rate;
@@ -194,8 +229,9 @@ void SwitchAudio::tegraStart()
     control->anchor_host = anchorHost;
     switch_mmio_write32(adma, CH_CMD, 1);
     switch_mmio_write32(adma, GLOBAL_CG, 7);
-    ahubActive = true;
-    const uint64_t prefillTicks = (static_cast<uint64_t>(kAhubFifoPrefillFrames) * control->ticks_per_frame_q32) >> 32;
+    __atomic_store_n(&ahubActive, true, __ATOMIC_RELEASE);
+    const uint64_t linkTicksQ32 = switch_audio_clock_ticks_per_frame_q32(hz, 38400000, *clock);
+    const uint64_t prefillTicks = (static_cast<uint64_t>(kAhubFifoPrefillFrames) * linkTicksQ32) >> 32;
     publishHwAnchor(0, anchorHost > prefillTicks ? anchorHost - prefillTicks : 0, true);
 
     periods[kChOut] = 0;
@@ -222,9 +258,10 @@ void SwitchAudio::programChannel(unsigned ch)
 
 void SwitchAudio::captureStart()
 {
-    if (!tegraCapture || captureRunning || hardwareLost || !apeGate.powered())
+    if (!__atomic_load_n(&tegraCapture, __ATOMIC_ACQUIRE) || captureRunning ||
+        __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !streamApeHeld || !apeGate.powered())
         return;
-    switch_audio_sample_t *in = ring(SwitchAudioMemoryInput);
+    switch_audio_sample_t *const in = ring(SwitchAudioMemoryInput);
     bzero(in, kInBytes);
     switch_dcache_clean_invalidate(in, kInBytes);
 
@@ -243,7 +280,7 @@ void SwitchAudio::captureStart()
     switch_mmio_write32(ahub, I2S_TX_ENABLE, 1);
     switch_mmio_write32(ahub, ADMAIF_RX_ENABLE, 1);
     captureStartFrame = nowFrame();
-    control->in_frames = captureStartFrame;
+    __atomic_store_n(&control->in_frames, captureStartFrame, __ATOMIC_RELEASE);
     __atomic_store_n(&control->in_anchor, captureStartFrame, __ATOMIC_RELEASE);
     switch_mmio_write32(adma, GLOBAL_CG, 0);
     switch_mmio_write32(adma, kChIn * CH_STRIDE + CH_CMD, 1);
@@ -279,7 +316,7 @@ void SwitchAudio::captureStop()
 void SwitchAudio::tegraStop()
 {
     timer->cancelTimeout();
-    if (hardwareLost || !apeGate.powered())
+    if (__atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE) || !streamApeHeld || !apeGate.powered())
         return;
     captureStop();
     if (!ahubActive)
@@ -305,7 +342,7 @@ void SwitchAudio::tegraStop()
         panic("SwitchAudio: OPE1 did not stop");
     stopUnit(I2S_RX_ENABLE, I2S_RX_STATUS, "I2S1 RX");
     switch_mmio_write32(ahub, I2S_ENABLE, 0);
-    ahubActive = false;
+    __atomic_store_n(&ahubActive, false, __ATOMIC_RELEASE);
     ahubStopping = false;
 }
 
@@ -313,23 +350,27 @@ void SwitchAudio::playedPeriod()
 {
     const uint64_t irqHost = mach_absolute_time();
     const uint64_t n = periods[kChOut]++;
-    switch_audio_sample_t *slot =
+    switch_audio_sample_t *const slot =
         ring(SwitchAudioMemoryOutput) + (n % kOutPeriods) * kOutPeriodFrames * SWITCH_AUDIO_OUT_CHANNELS;
     const uint64_t done = (n + 1) * kOutPeriodFrames;
     publishHwAnchor(done, irqHost, false);
     const uint64_t now = nowFrame();
+    const uint64_t written = __atomic_load_n(&control->out_written, __ATOMIC_ACQUIRE);
 #if DEVELOPMENT || DEBUG
-    if ((control->state & SwitchAudioOutputRunning) &&
-        static_cast<int64_t>(control->out_written) - static_cast<int64_t>(done) < 0)
+    if ((control->state & SwitchAudioOutputRunning) && static_cast<int64_t>(written) - static_cast<int64_t>(done) < 0)
         ++statUnderruns;
 #endif
 #if SWITCH_STATS_IO
     if (statsTimer)
         notePlayed(slot, done);
 #endif
-    bzero(slot, kOutPeriodBytes);
-    switch_dcache_clean(slot, kOutPeriodBytes);
-    control->out_frames = done;
+    // The HAL accumulates into gOut via switch_audio_ring_mix (+=), so every running or written period must be zeroed
+    // before the next lap; unwritten periods during post-stop drain are already clean zeros.
+    if ((control->state & SwitchAudioOutputRunning) != 0u || written > n * kOutPeriodFrames) {
+        bzero(slot, kOutPeriodBytes);
+        switch_dcache_clean(slot, kOutPeriodBytes);
+    }
+    __atomic_store_n(&control->out_frames, done, __ATOMIC_RELEASE);
     if (done > now + kOutPeriodFrames) {
         panic("SwitchAudio: ADMA ch0 runs fast: %llu frames played at clock frame %llu (I2S %#x CTRL %#x TIMING %#x)",
               done, now, switch_mmio_read32(ahub, I2S_RX_STATUS), switch_mmio_read32(ahub, I2S_CTRL),
@@ -369,7 +410,8 @@ void SwitchAudio::notePlayed(const switch_audio_sample_t *slot, uint64_t done)
         __atomic_store_n(&statRingPeakL, peakL, __ATOMIC_RELAXED);
     if (peakR > __atomic_load_n(&statRingPeakR, __ATOMIC_RELAXED))
         __atomic_store_n(&statRingPeakR, peakR, __ATOMIC_RELAXED);
-    const int64_t lead = static_cast<int64_t>(control->out_written) - static_cast<int64_t>(done);
+    const int64_t lead =
+        static_cast<int64_t>(__atomic_load_n(&control->out_written, __ATOMIC_ACQUIRE)) - static_cast<int64_t>(done);
     if (settled && lead < statLeadMin)
         statLeadMin = lead;
     const int peak = static_cast<int>(switch_audio_ahub::mvcReadPeak(ahub) >> 16);
@@ -397,7 +439,7 @@ void SwitchAudio::captureOff()
         captureSfcActive = false;
     }
     switch_mmio_write32(ahub, I2S_TX_ENABLE, 0);
-    tegraCapture = false;
+    __atomic_store_n(&tegraCapture, false, __ATOMIC_RELEASE);
     captureRunning = false;
     __atomic_store_n(&control->in_anchor, SWITCH_AUDIO_NO_CAPTURE, __ATOMIC_RELEASE);
     if (codecEvent)
@@ -410,7 +452,7 @@ void SwitchAudio::capturedPeriod()
     const uint64_t n = periods[kChIn]++;
     switch_dcache_invalidate(
         ring(SwitchAudioMemoryInput) + (n % kInPeriods) * kInPeriodFrames * SWITCH_AUDIO_IN_CHANNELS, kInPeriodBytes);
-    control->in_frames = captureStartFrame + (n + 1) * kInPeriodFrames;
+    __atomic_store_n(&control->in_frames, captureStartFrame + (n + 1) * kInPeriodFrames, __ATOMIC_RELEASE);
 }
 
 void SwitchAudio::channelInterrupt(unsigned ch)
@@ -419,7 +461,8 @@ void SwitchAudio::channelInterrupt(unsigned ch)
     const uint32_t status = switch_mmio_read32(adma, base + CH_INT_STATUS);
     if (status)
         switch_mmio_write32(adma, base + CH_INT_CLEAR, status);
-    if (ahubStopping || (!control->state && !(ch == kChOut && ahubDraining)) || (ch == kChIn && !captureRunning))
+    if (hwBusy || ahubStopping || (!control->state && !(ch == kChOut && ahubDraining)) ||
+        (ch == kChIn && !captureRunning))
         return;
     const uint16_t xfer = static_cast<uint16_t>(switch_mmio_read32(adma, base + CH_XFER_STATUS));
     uint32_t done = static_cast<uint16_t>(xfer - xferSeen[ch]);
@@ -459,15 +502,17 @@ void SwitchAudio::channelInterrupt(unsigned ch)
 
 void SwitchAudio::cascadeFired(OSObject *owner, IOInterruptEventSource *, int)
 {
-    auto *self = static_cast<SwitchAudio *>(owner);
-    if (self->hardwareLost || !self->apeGate.powered())
+    auto *const self = static_cast<SwitchAudio *>(owner);
+    if (self->hwBusy || __atomic_load_n(&self->hardwareLost, __ATOMIC_ACQUIRE) || !self->streamApeHeld ||
+        !self->apeGate.powered())
         return;
+    const bool capture = __atomic_load_n(&self->tegraCapture, __ATOMIC_ACQUIRE);
     for (;;) {
         const uint32_t iar = switch_mmio_read32(self->agic, GICC_IAR);
         const uint32_t id = iar & 0x3ff;
         if (id >= 1020)
             break;
-        if (id == kAgicAdma + kChOut || (self->tegraCapture && id == kAgicAdma + kChIn)) {
+        if (id == kAgicAdma + kChOut || (capture && id == kAgicAdma + kChIn)) {
             self->channelInterrupt(id - kAgicAdma);
         } else {
             switch_mmio_write32(self->agic, GICD_ICENABLER + 4 * (id / 32), 1u << (id % 32));
@@ -479,11 +524,17 @@ void SwitchAudio::cascadeFired(OSObject *owner, IOInterruptEventSource *, int)
 
 void SwitchAudio::watchdogFired(OSObject *owner, IOTimerEventSource *sender)
 {
-    auto *self = static_cast<SwitchAudio *>(owner);
-    if ((!self->control->state && !self->ahubDraining) || self->ahubStopping || self->hardwareLost ||
-        !self->apeGate.powered())
+    auto *const self = static_cast<SwitchAudio *>(owner);
+    if (self->hwBusy) {
+        if ((self->control->state || self->ahubDraining) && !self->ahubStopping &&
+            !__atomic_load_n(&self->hardwareLost, __ATOMIC_ACQUIRE))
+            sender->setTimeoutMS(self->watchdogMS());
         return;
-    volatile uint8_t *dma = self->adma, *gic = self->agic;
+    }
+    if ((!self->control->state && !self->ahubDraining) || self->ahubStopping ||
+        __atomic_load_n(&self->hardwareLost, __ATOMIC_ACQUIRE) || !self->streamApeHeld || !self->apeGate.powered())
+        return;
+    volatile uint8_t *const dma = self->adma, *const gic = self->agic;
     const uint32_t xfer = switch_mmio_read32(dma, CH_XFER_STATUS) & 0xffff;
     if (xfer != self->xferSeen[kChOut] && !self->graced) {
         self->graced = true;
@@ -509,81 +560,81 @@ void SwitchAudio::watchdogFired(OSObject *owner, IOTimerEventSource *sender)
           switch_mmio_read32(self->ahub, I2S_ENABLE));
 }
 
-IOReturn SwitchAudio::requestGated(OSObject *owner, void *selector, void *, void *, void *)
+IOReturn SwitchAudio::requestTegraGated(void *reqArg)
 {
-    auto *self = static_cast<SwitchAudio *>(owner);
-    if (self->tegra) {
-        const HwTransitionGuard guard(self);
-        SwitchAudioControl *c = self->control;
-        const uint32_t was = c->state;
-        switch (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(selector))) {
-        case SwitchAudioStartOutput:
-            c->state = was | SwitchAudioOutputRunning;
-            break;
-        case SwitchAudioStopOutput:
-            c->state = was & ~static_cast<uint32_t>(SwitchAudioOutputRunning);
-            break;
-        case SwitchAudioStartInput:
-            c->state = was | SwitchAudioInputRunning;
-            break;
-        case SwitchAudioStopInput:
-            c->state = was & ~static_cast<uint32_t>(SwitchAudioInputRunning);
-            break;
-        default:
-            return kIOReturnBadArgument;
-        }
-        const uint32_t actions = switch_audio_transition(was, c->state);
-        if (actions & SWITCH_AUDIO_HW_START) {
-            if (self->ahubDraining || self->ahubActive) {
-                self->ahubDraining = false;
-                self->tegraStop();
-            }
-            self->tegraStart();
-        } else if (c->state && self->ahubDraining) {
-            self->ahubDraining = false;
-            self->applyMvcLiveUnlocked(false);
-        }
-        if (actions & SWITCH_AUDIO_CAPTURE_START)
-            self->captureStart();
-        if (actions & SWITCH_AUDIO_CAPTURE_STOP)
-            self->captureStop();
-        if ((actions & SWITCH_AUDIO_HW_STOP) && !self->ahubDraining)
-            self->tegraStop();
-        return kIOReturnSuccess;
-    }
-    SwitchAudioControl *c = self->control;
-    const uint32_t was = c->state;
-    switch (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(selector))) {
-    case SwitchAudioStartOutput:
-        if (!(was & SwitchAudioOutputRunning)) {
-            bzero(self->ring(SwitchAudioMemoryOutput), kOutBytes);
-            c->out_frames = self->nowFrame();
-            c->state = was | SwitchAudioOutputRunning;
-        }
-        break;
-    case SwitchAudioStopOutput:
-        c->state = was & ~static_cast<uint32_t>(SwitchAudioOutputRunning);
-        break;
-    case SwitchAudioStartInput:
-        if (!(was & SwitchAudioInputRunning)) {
-            c->in_frames = self->nowFrame();
-            __atomic_store_n(&c->in_anchor, c->in_frames, __ATOMIC_RELEASE);
-            c->state = was | SwitchAudioInputRunning;
-        }
-        break;
-    case SwitchAudioStopInput:
-        __atomic_store_n(&c->in_anchor, SWITCH_AUDIO_NO_CAPTURE, __ATOMIC_RELEASE);
-        c->state = was & ~static_cast<uint32_t>(SwitchAudioInputRunning);
-        break;
-    default:
+    auto *const args = static_cast<RequestArgs *>(reqArg);
+    SwitchAudioControl *const c = control;
+    const HwTransitionGuard guard(this);
+    const uint32_t was = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+    uint32_t next = was;
+    if (!applyStreamSelector(was, args->selector, &next))
         return kIOReturnBadArgument;
+    const uint32_t actions = switch_audio_transition(was, next);
+    const bool inactive = asleep || __atomic_load_n(&hardwareLost, __ATOMIC_ACQUIRE);
+    if (!inactive && (actions & SWITCH_AUDIO_HW_START) && !streamApeHeld && !args->hasApeHold)
+        return kIOReturnNotReady;
+    __atomic_store_n(&c->state, next, __ATOMIC_RELEASE);
+    if (inactive)
+        return kIOReturnSuccess;
+    if (actions & SWITCH_AUDIO_HW_START) {
+        if (ahubDraining || ahubActive) {
+            ahubDraining = false;
+            tegraStop();
+        }
+        if (!streamApeHeld) {
+            streamApeHeld = true;
+            args->takeStreamHold = true;
+        }
+        tegraStart();
+    } else if (next && ahubDraining) {
+        ahubDraining = false;
+        applyMvcLiveUnlocked(false);
     }
+    if (actions & SWITCH_AUDIO_CAPTURE_START)
+        captureStart();
+    if (actions & SWITCH_AUDIO_CAPTURE_STOP)
+        captureStop();
+    if ((actions & SWITCH_AUDIO_HW_STOP) && !ahubDraining) {
+        tegraStop();
+        if (streamApeHeld) {
+            streamApeHeld = false;
+            args->releaseStreamHold = true;
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn SwitchAudio::requestNullGated(uint32_t selector)
+{
+    SwitchAudioControl *const c = control;
+    const uint32_t was = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+    uint32_t next = was;
+    if (!applyStreamSelector(was, selector, &next))
+        return kIOReturnBadArgument;
+    if (selector == SwitchAudioStartOutput && !(was & SwitchAudioOutputRunning)) {
+        bzero(ring(SwitchAudioMemoryOutput), kOutBytes);
+        __atomic_store_n(&c->out_frames, nowFrame(), __ATOMIC_RELEASE);
+    } else if (selector == SwitchAudioStartInput && !(was & SwitchAudioInputRunning)) {
+        const uint64_t frame = nowFrame();
+        __atomic_store_n(&c->in_frames, frame, __ATOMIC_RELEASE);
+        __atomic_store_n(&c->in_anchor, frame, __ATOMIC_RELEASE);
+    } else if (selector == SwitchAudioStopInput) {
+        __atomic_store_n(&c->in_anchor, SWITCH_AUDIO_NO_CAPTURE, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&c->state, next, __ATOMIC_RELEASE);
     const uint32_t actions = switch_audio_transition(was, c->state);
     if (actions & SWITCH_AUDIO_HW_START)
-        self->timer->setTimeoutMS(kTickMS);
+        timer->setTimeoutMS(kTickMS);
     if (actions & SWITCH_AUDIO_HW_STOP)
-        self->timer->cancelTimeout();
+        timer->cancelTimeout();
     return kIOReturnSuccess;
+}
+
+IOReturn SwitchAudio::requestGated(OSObject *owner, void *reqArg, void *, void *, void *)
+{
+    auto *const self = static_cast<SwitchAudio *>(owner);
+    auto *const args = static_cast<RequestArgs *>(reqArg);
+    return self->tegra ? self->requestTegraGated(args) : self->requestNullGated(args->selector);
 }
 
 // ASoC order: power APE & codec (muted) before I2S clocks/DMA start, then unmute; last stop mutes before clocks stop.
@@ -591,16 +642,29 @@ IOReturn SwitchAudio::request(uint32_t selector)
 {
     if (selector > SwitchAudioStopInput)
         return kIOReturnBadArgument;
+    if (__atomic_load_n(&tornDown, __ATOMIC_ACQUIRE))
+        return kIOReturnNotAttached;
+    if (!requestLock || !gate || !control)
+        return kIOReturnNotReady;
+    const LockGuard lock(requestLock);
     if (!tegra) {
-        return gate->runAction(&SwitchAudio::requestGated, reinterpret_cast<void *>(static_cast<uintptr_t>(selector)));
+        RequestArgs args = {selector, false, false, false};
+        return gate->runAction(&SwitchAudio::requestGated, &args);
     }
     const bool run = selector == SwitchAudioStartOutput || selector == SwitchAudioStartInput;
+    const auto ps = static_cast<SwitchAudioPowerState>(__atomic_load_n(&powerState, __ATOMIC_ACQUIRE));
+    const SwitchAudioRequestAction reqAction = switch_audio_request_action(ps, run);
+    if (reqAction == SwitchAudioRequestAction::kRejectNotReady)
+        return kIOReturnNotReady;
+    if (reqAction == SwitchAudioRequestAction::kRealizeWakeThenProceed && !realizeWakeLocked())
+        return kIOReturnNotReady;
     const uint32_t bit = (selector == SwitchAudioStartOutput || selector == SwitchAudioStopOutput)
                              ? SwitchAudioOutputRunning
                              : SwitchAudioInputRunning;
-    const bool stoppingLast = !run && !(control->state & ~bit);
+    const bool stoppingLast = !run && !(__atomic_load_n(&control->state, __ATOMIC_ACQUIRE) & ~bit);
+    ApeHold hold(this);
     if (run) {
-        if (!acquireApe())
+        if (!hold.acquire())
             return kIOReturnNotReady;
         codecStep(kCodecPowerUp);
     }
@@ -611,9 +675,13 @@ IOReturn SwitchAudio::request(uint32_t selector)
     }
     if (stoppingLast)
         codecStep(kCodecPause);
-    void *const argument = reinterpret_cast<void *>(static_cast<uintptr_t>(selector));
-    const IOReturn result = gate->runAction(&SwitchAudio::requestGated, argument);
-    if (run)
+    RequestArgs args = {selector, run, false, false};
+    const IOReturn result = gate->runAction(&SwitchAudio::requestGated, &args);
+    if (args.takeStreamHold)
+        hold.detach();
+    if (args.releaseStreamHold)
+        releaseApe();
+    if (run && result == kIOReturnSuccess)
         codecStep(kCodecUnmute);
     return result;
 }

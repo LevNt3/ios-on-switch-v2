@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "rx.h"
+#include "test_support.h"
 #include "../../awdl/test/switch_apple_frames.h"
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+#include "awdl_fullmac.h"
+#endif
 
 struct switch_test_packet {
     uint32_t words[2];
@@ -25,7 +29,13 @@ union switch_test_memory {
 };
 
 static union switch_test_memory switch_wlc, switch_input, switch_output, switch_heap;
-static struct switch_test_packet switch_original, switch_new;
+static union switch_test_memory switch_eth_output[4];
+static struct switch_test_packet switch_original, switch_new, switch_eth_packets[4];
+static struct switch_test_packet *switch_eth_delivered[4];
+static uint32_t switch_eth_allocs;
+static int switch_fullmac_active;
+static uint32_t switch_mock_msdu_count, switch_mock_action_filter;
+static struct switch_a3_awdl_msdu switch_mock_msdus[4];
 static uint32_t switch_band[4], switch_osh[4], switch_wl[4];
 static const uint8_t switch_address[6] = {2, 3, 4, 5, 6, 7};
 static const uint8_t switch_bssid[6] = {0, 0x25, 0, 0xff, 0x94, 0x73};
@@ -38,42 +48,10 @@ uint32_t switch_rx_test_results[31];
 volatile uint32_t switch_rx_test_done;
 extern uint32_t switch_rx_test_registers(void *wlc, void *packet);
 
-static void switch_copy(void *output, const void *input, size_t count)
-{
-    uint8_t *out = output;
-    const uint8_t *in = input;
-    for (size_t index = 0; index < count; ++index)
-        out[index] = in[index];
-}
-
-static void switch_zero(void *output, size_t count)
-{
-    uint8_t *out = output;
-    for (size_t index = 0; index < count; ++index)
-        out[index] = 0;
-}
-
-static int switch_equal(const void *left, const void *right, size_t count)
-{
-    const uint8_t *a = left, *b = right;
-    for (size_t index = 0; index < count; ++index)
-        if (a[index] != b[index])
-            return 0;
-    return 1;
-}
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
-static void switch_put16(void *address, uint16_t value)
-{
-    uint8_t *bytes = address;
-    bytes[0] = value;
-    bytes[1] = value >> 8;
-}
+#define switch_copy  switch_test_copy
+#define switch_zero  switch_test_zero
+#define switch_equal switch_test_equal
+#define switch_put16 switch_a3_wr16
 
 static void switch_reset(uint16_t prefix, uint16_t body)
 {
@@ -105,8 +83,53 @@ static void switch_reset(uint16_t prefix, uint16_t body)
     switch_free_original = switch_free_new = switch_heap_free = switch_allocs = switch_delivered = 0;
     switch_fault = switch_oom = switch_queue_full = switch_immediate = switch_tsf_calls = 0;
     switch_original_calls = 0;
+    switch_eth_allocs = 0;
+    switch_fullmac_active = 0;
+    switch_mock_msdu_count = switch_mock_action_filter = 0;
+    switch_zero(switch_eth_packets, sizeof switch_eth_packets);
+    switch_zero(switch_eth_delivered, sizeof switch_eth_delivered);
     switch_a3_rx_configure(switch_wlc.bytes, switch_address, 1, 7, 8, 9);
 }
+
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+int switch_a3_awdl_active(void)
+{
+    return switch_fullmac_active;
+}
+
+int switch_a3_awdl_rx_action(void *wlc, const uint8_t *frame, uint32_t length, uint64_t tsf, int8_t rssi,
+                             uint16_t chanspec)
+{
+    (void)wlc;
+    (void)frame;
+    (void)length;
+    (void)tsf;
+    (void)rssi;
+    (void)chanspec;
+    return switch_fullmac_active && switch_mock_action_filter;
+}
+
+void switch_a3_awdl_rx_data(void *wlc, const uint8_t *frame, uint32_t length, uint64_t tsf)
+{
+    (void)wlc;
+    (void)frame;
+    (void)length;
+    (void)tsf;
+}
+
+uint32_t switch_a3_awdl_rx_decap(void *wlc, const uint8_t *frame, uint32_t length, uint64_t tsf,
+                                 struct switch_a3_awdl_msdu *out, uint32_t max_msdus)
+{
+    (void)wlc;
+    (void)frame;
+    (void)length;
+    (void)tsf;
+    const uint32_t n = switch_mock_msdu_count < max_msdus ? switch_mock_msdu_count : max_msdus;
+    for (uint32_t i = 0; i < n; ++i)
+        out[i] = switch_mock_msdus[i];
+    return n;
+}
+#endif
 
 void *switch_a3_packet_get(void *osh, uint32_t length)
 {
@@ -115,6 +138,15 @@ void *switch_a3_packet_get(void *osh, uint32_t length)
         switch_fault = 1;
     if (switch_oom)
         return 0;
+    if (switch_fullmac_active) {
+        if (switch_eth_allocs >= 4u)
+            return 0;
+        struct switch_test_packet *pkt = &switch_eth_packets[switch_eth_allocs];
+        pkt->data = switch_eth_output[switch_eth_allocs++].bytes + 8;
+        pkt->length = (uint16_t)length;
+        pkt->flags = 0;
+        return pkt;
+    }
     switch_new.data = switch_output.bytes + 8;
     switch_new.length = length;
     switch_output.bytes[7] = 0xa5;
@@ -182,6 +214,14 @@ int switch_a3_packet_fetch(struct switch_test_fetch *request)
 
 void switch_a3_raw_sendup(void *wl, void *interface, struct switch_test_packet *packet)
 {
+    if (switch_fullmac_active) {
+        if (wl != switch_wl || interface || !(packet->flags & 0x80u) || switch_delivered >= 4u)
+            switch_fault = 7;
+        else
+            switch_eth_delivered[switch_delivered] = packet;
+        ++switch_delivered;
+        return;
+    }
     if (wl != switch_wl || interface || packet != &switch_new || !(packet->flags & 0x80u))
         switch_fault = 7;
     ++switch_delivered;
@@ -455,6 +495,64 @@ static uint32_t switch_test_apple_action(const uint8_t *frame, uint16_t length, 
     return 0;
 }
 
+static uint32_t switch_test_fullmac_eth_rx(void)
+{
+#if defined(SWITCH_A3_FULLMAC_AWDL) && SWITCH_A3_FULLMAC_AWDL
+    static const uint8_t peer[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee};
+    static const uint8_t p1[5] = {'a', 'b', 'c', 'd', 'e'};
+    static const uint8_t p2[3] = {0x11, 0x22, 0x33};
+
+    switch_reset(48, 0);
+    switch_put16(switch_input.bytes + 38, 0x08u);
+    switch_fullmac_active = 1;
+    switch_mock_msdu_count = 1u;
+    switch_mock_msdus[0] = (struct switch_a3_awdl_msdu){switch_address, peer, p1, 0x86ddu, sizeof p1};
+    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc.bytes, &switch_original) == 1);
+    SWITCH_REQUIRE(!switch_fault && switch_free_original == 1u && switch_delivered == 1u);
+    struct switch_a3_raw_rx hdr;
+    switch_copy(&hdr, switch_eth_delivered[0]->data, sizeof hdr);
+    SWITCH_REQUIRE(hdr.magic == SWITCH_A3_RX_MAGIC && hdr.flags == SWITCH_A3_RX_ETHERNET &&
+                   hdr.frame_bytes == 14u + sizeof p1 && hdr.tsf == UINT64_C(0x3fffffff0) && hdr.chanspec == 0xd024 &&
+                   hdr.rssi == -42 && switch_eth_delivered[0]->length == sizeof hdr + 14u + sizeof p1);
+    const uint8_t *eth = switch_eth_delivered[0]->data + sizeof hdr;
+    SWITCH_REQUIRE(switch_equal(eth, switch_address, 6u) && switch_equal(eth + 6, peer, 6u) && eth[12] == 0x86u &&
+                   eth[13] == 0xddu && switch_equal(eth + 14, p1, sizeof p1));
+
+    switch_reset(28, 64);
+    switch_put16(switch_input.bytes + 38, 0x88u);
+    switch_fullmac_active = 1;
+    switch_mock_msdu_count = 2u;
+    switch_mock_msdus[0] = (struct switch_a3_awdl_msdu){switch_address, peer, p1, 0x86ddu, sizeof p1};
+    switch_mock_msdus[1] = (struct switch_a3_awdl_msdu){switch_address, peer, p2, 0x0800u, sizeof p2};
+    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc.bytes, &switch_original) == 1);
+    switch_complete(0);
+    SWITCH_REQUIRE(!switch_fault && switch_free_original == 1u && switch_free_new == 1u && switch_heap_free == 1u &&
+                   switch_delivered == 2u);
+    switch_copy(&hdr, switch_eth_delivered[1]->data, sizeof hdr);
+    SWITCH_REQUIRE(hdr.flags == SWITCH_A3_RX_ETHERNET && hdr.frame_bytes == 14u + sizeof p2);
+    eth = switch_eth_delivered[1]->data + sizeof hdr;
+    SWITCH_REQUIRE(eth[12] == 0x08u && eth[13] == 0x00u && switch_equal(eth + 14, p2, sizeof p2));
+
+    switch_reset(28, 64);
+    switch_put16(switch_input.bytes + 38, 0x08u);
+    switch_fullmac_active = 1;
+    switch_mock_msdu_count = 0u;
+    SWITCH_REQUIRE(switch_a3_rx_consume(switch_wlc.bytes, &switch_original) == 1);
+    switch_complete(0);
+    SWITCH_REQUIRE(!switch_fault && switch_free_original == 1u && switch_free_new == 1u && switch_heap_free == 1u &&
+                   !switch_delivered);
+#endif
+    return 0;
+}
+
+static uint32_t switch_test_mif_and_fullmac(void)
+{
+    uint32_t err = switch_test_apple_action(switch_apple_mif, sizeof switch_apple_mif, 29);
+    if (!err)
+        err = switch_test_fullmac_eth_rx();
+    return err;
+}
+
 void switch_rx_test_run(void)
 {
     switch_rx_test_results[0] = switch_test_linear();
@@ -473,9 +571,11 @@ void switch_rx_test_run(void)
     switch_rx_test_results[24] = switch_test_padding();
     switch_rx_test_results[25] = switch_test_disabled_callback();
     switch_rx_test_results[26] = switch_test_fallback_registers();
-    switch_rx_test_results[27] = switch_test_apple_action(switch_apple_psf, sizeof switch_apple_psf, sizeof switch_apple_psf);
-    switch_rx_test_results[28] = switch_test_apple_action(switch_apple_mif, sizeof switch_apple_mif, sizeof switch_apple_mif);
+    switch_rx_test_results[27] =
+        switch_test_apple_action(switch_apple_psf, sizeof switch_apple_psf, sizeof switch_apple_psf);
+    switch_rx_test_results[28] =
+        switch_test_apple_action(switch_apple_mif, sizeof switch_apple_mif, sizeof switch_apple_mif);
     switch_rx_test_results[29] = switch_test_apple_action(switch_apple_psf, sizeof switch_apple_psf, 29);
-    switch_rx_test_results[30] = switch_test_apple_action(switch_apple_mif, sizeof switch_apple_mif, 29);
+    switch_rx_test_results[30] = switch_test_mif_and_fullmac();
     switch_rx_test_done = 0x53574133;
 }

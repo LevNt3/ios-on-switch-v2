@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "clock.h"
 #include "timer.h"
-#include <stddef.h>
+#include "test_support.h"
 
 static uint64_t switch_samples[3];
 static uint32_t switch_reads, switch_allocations, switch_cancellations, switch_arms, switch_calls;
@@ -14,12 +14,6 @@ static uint32_t switch_session, switch_epoch;
 static uint64_t switch_wlc[192], switch_queue[7], switch_other_queue[7], switch_timeout[3];
 uint32_t switch_timer_test_results[11];
 volatile uint32_t switch_timer_test_done;
-
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
 
 static void switch_now(uint64_t now)
 {

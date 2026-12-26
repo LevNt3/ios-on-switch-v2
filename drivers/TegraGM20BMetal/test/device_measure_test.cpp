@@ -14,20 +14,7 @@ namespace {
 constexpr uint32_t kRGBA8 = 70, kTriangle = 3, kSide = 512;
 constexpr uint16_t kTiledCacheFlush = 0x0f80;
 
-gm20b::RuntimeRecord plainRecord(uint64_t key)
-{
-    gm20b::RuntimeRecord r;
-    r.keyString = "samples=1 c0=70 ds=0/0 ";
-    for (gm20b::CapturedProgram &p : r.programs) {
-        p.image.assign(80 + 64, 0);
-        p.gprs = 8;
-    }
-    r.programs[0].id = "vs";
-    r.programs[1].id = "fs";
-    r.pipeline.keyHash = key;
-    r.blob = {0x1a00, 0x1111};
-    return r;
-}
+using harness::plainRecord;
 
 // A submission's words: its tiled-cache flushes, draw stamps and band progress releases
 struct Words {

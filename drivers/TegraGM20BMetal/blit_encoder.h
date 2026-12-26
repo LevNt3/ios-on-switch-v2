@@ -13,6 +13,7 @@ namespace gm20b {
 class CommandBuffer;
 class Device;
 struct CopySurface;
+struct GlassScaleDecision;
 
 // Copy-engine work between passes (MAXWELL_DMA_COPY_A, as NVK's nouveau_copy_rect does it for pitch memory)
 class BlitEncoder {
@@ -36,6 +37,7 @@ public:
                     uint32_t height, uint32_t fmt2d);
     // [x0, x1) x [y0, y1) of `t` set to `word` by the 2D engine's solid rectangle (rule clear.twod, twod_fill.h)
     void fillTwod(const Texture &t, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t word);
+    void downsampleBackdropTwod(const Texture &src, const Texture &dst, const GlassScaleDecision &decision);
     // `lines` rows of `width` pixels of `bpp` bytes, from `src` (row stride srcPitch) to `dst` (dstPitch) (vkCmdCopyImage and the
     // buffer<->image copies of linear images)
     void copyRect(uint64_t src, uint32_t srcPitch, uint64_t dst, uint32_t dstPitch, uint32_t width, uint32_t lines,
@@ -77,6 +79,7 @@ public:
     // A planar texture's image from its surface's planes (Texture::planar): two remapped copies, the luma codes into green
     // (alpha 255), then the chroma pairs into red (Cr) and blue (Cb), each leaving the other components as they are
     void convertPlanar(const Texture &t);
+    void copyPlanarStandIn(const Texture &standIn, const Texture &planar);
     // An RG8Unorm_sRGB texture's stand-in from its bytes (srgb_pair.h): a remapped copy a 2D image
     // (xr_parts.h); false: not one with a stand-in of its texels
     bool widenSrgbPair(const Texture &t);
@@ -124,8 +127,10 @@ private:
     // the engine of the work before it and where its opening ended: an encoder that sent nothing after its opening
     // changed no engine, and leaves the command buffer's as it found it
     BarrierEngine before_ = BarrierEngine::None;
-    bool beforePassShaderFlushed_ = false, beforeComputeReleased_ = false;
+    bool beforePassShaderFlushed_ = false, beforeComputeReleased_ = false, beforePendingShaderFlush_ = false;
     uint32_t *opened_ = nullptr;
+    uint32_t *ceMark_ = nullptr;
+    bool usedTwoD_ = false;
     static constexpr uint8_t kAccesses = 16;
     const void *read_[kAccesses] = {}, *written_[kAccesses] = {};
     uint8_t reads_ = 0, writes_ = 0;

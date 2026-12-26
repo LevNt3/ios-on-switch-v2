@@ -334,4 +334,77 @@ TEST_F(DeviceDrawEnds, ArrayViewHandleReinterpretsCubeAndCubeArrayAsTwoDArray)
     dev.destroyTexture(array);
 }
 
+TEST_F(DeviceDrawEnds, RawUnormHandleStripsSrgbConversionForSingleAndMultisampleTextures)
+{
+    auto reading = [](uint64_t key, uint8_t pad) {
+        gm20b::RuntimeRecord r = recordOf(key, "samples=1 c0=70 ds=0/0 ", true);
+        gm20b::PackPipeline &pp = r.pipeline;
+        gm20b::setEntryCount(pp, 1);
+        pp.entry[0] = {0, gm20b::EntryTexture, 2, 0, gm20b::SamplerNone, 0, pad};
+        pp.setBytes = 32;
+        r.blob = {0x1a00, 0x1111};
+        return r;
+    };
+    gm20b::Pipeline *raw = made(reading(0xde50, gm20b::kEntryRawUnorm));
+    gm20b::Pipeline *plain = made(reading(0xde51, 0));
+    gm20b::Pipeline *rawArray = made(reading(0xde52, gm20b::kEntryRawUnorm | gm20b::kEntryArrayView));
+    ASSERT_NE(raw, nullptr);
+    ASSERT_NE(plain, nullptr);
+    ASSERT_NE(rawArray, nullptr);
+
+    gm20b::Texture r8Srgb, argb8Srgb, argb8SrgbMs4, rgba8Linear, cubeSrgb;
+    ASSERT_TRUE(dev.createTexture(16, 16, 11, r8Srgb));
+    ASSERT_TRUE(dev.createTexture(16, 16, 85, argb8Srgb));
+    ASSERT_TRUE(dev.createStoredMultisample(16, 16, 85, 4, argb8SrgbMs4));
+    ASSERT_TRUE(dev.createTexture(16, 16, 70, rgba8Linear));
+    ASSERT_TRUE(dev.createArray(16, 16, 6, 71, gm20b::fx::kTexCube, cubeSrgb, 1));
+
+    for (const gm20b::Texture *tex : {&r8Srgb, &argb8Srgb, &argb8SrgbMs4}) {
+        const auto ownW = gm20b::DeviceHarness::header(dev, tex->tic);
+        EXPECT_NE(ownW[4] & (1u << 22), 0u) << "format " << tex->format;
+
+        const Drawn plainDraw = draw(plain, onto(target), [&](gm20b::RenderEncoder &e) {
+            e.setTexture(0, tex);
+        });
+        ASSERT_TRUE(plainDraw.drawn) << plainDraw.why;
+        EXPECT_EQ(plainDraw.handle & 0xfffffu, tex->tic) << "format " << tex->format;
+
+        const Drawn rawDraw = draw(raw, onto(target), [&](gm20b::RenderEncoder &e) {
+            e.setTexture(0, tex);
+        });
+        ASSERT_TRUE(rawDraw.drawn) << rawDraw.why;
+        const uint32_t rawTic = rawDraw.handle & 0xfffffu;
+        EXPECT_NE(rawTic, tex->tic) << "format " << tex->format;
+        const auto rawW = gm20b::DeviceHarness::header(dev, rawTic);
+        EXPECT_EQ(rawW[0], ownW[0]) << "format " << tex->format;
+        EXPECT_EQ(rawW[4] & (1u << 22), 0u) << "format " << tex->format;
+        EXPECT_EQ(rawW[4] & 0xffffu, ownW[4] & 0xffffu) << "format " << tex->format;
+        EXPECT_EQ(rawW[5] & 0xffffu, ownW[5] & 0xffffu) << "format " << tex->format;
+        EXPECT_EQ(rawW[7], ownW[7]) << "format " << tex->format;
+    }
+
+    const Drawn linearDraw = draw(raw, onto(target), [&](gm20b::RenderEncoder &e) {
+        e.setTexture(0, &rgba8Linear);
+    });
+    ASSERT_TRUE(linearDraw.drawn) << linearDraw.why;
+    EXPECT_EQ(linearDraw.handle & 0xfffffu, rgba8Linear.tic);
+
+    const Drawn cubeDraw = draw(rawArray, onto(target), [&](gm20b::RenderEncoder &e) {
+        e.setTexture(0, &cubeSrgb);
+    });
+    ASSERT_TRUE(cubeDraw.drawn) << cubeDraw.why;
+    const uint32_t cubeTic = cubeDraw.handle & 0xfffffu;
+    EXPECT_NE(cubeTic, cubeSrgb.tic);
+    const auto cubeW = gm20b::DeviceHarness::header(dev, cubeTic);
+    EXPECT_EQ(cubeW[4] & (1u << 22), 0u);
+    EXPECT_EQ((cubeW[4] >> 23) & 0xfu, gm20b::fx::kTexTwoDArray);
+    EXPECT_EQ((cubeW[5] >> 16) & 0x3fffu, 5u);
+
+    dev.destroyTexture(cubeSrgb);
+    dev.destroyTexture(rgba8Linear);
+    dev.destroyTexture(argb8SrgbMs4);
+    dev.destroyTexture(argb8Srgb);
+    dev.destroyTexture(r8Srgb);
+}
+
 }  // namespace

@@ -100,9 +100,7 @@ extension GPURates {
     }
 
     func quad(_ e: MTLRenderCommandEncoder, z: Float) {
-        var corners = GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: z)
-        e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-        e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        GPU.drawQuad(e, corners: GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: z))
     }
 
     /// The depth-writing program's draw, its triangle at 0.1, then the heavy layers at 0.3: drawn where it wrote 0.6
@@ -170,17 +168,13 @@ extension GPURates {
             criterion: Self.notEqualCriterion,
             read: colour, want: expected(flatColour)
         ) { c in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = zeta
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.storeAction = .dontCare
-            pass.stencilAttachment.texture = zeta
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.storeAction = .dontCare
-            let e = c.makeRenderCommandEncoder(descriptor: pass)!
+            let e = c.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                depth: zeta,
+                depthStore: .dontCare,
+                stencil: zeta,
+                stencilStore: .dontCare
+            ))!
             e.setStencilReferenceValue(1)
             e.setDepthStencilState(marks)
             e.setRenderPipelineState(flat)

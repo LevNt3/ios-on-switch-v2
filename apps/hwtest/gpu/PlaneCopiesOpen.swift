@@ -141,10 +141,12 @@ public enum PlaneCopiesOpen {
     }
 
     static func descriptorMade(_ gpu: GPU) async throws -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 550)!, width: 32, height: 8, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 550)!,
+            32,
+            8,
+            usage: [.shaderRead, .shaderWrite]
         )
-        descriptor.usage = [.shaderRead, .shaderWrite]
         guard let texture = gpu.device.makeTexture(descriptor: descriptor) else { return nil }
         let path = try await RowsUnder16.dispatch(gpu, "forms_open_xr_store", texture)
         guard !path.hasPrefix("error") else { throw TestFailure("the descriptor-made 550's store failed: \(path)") }

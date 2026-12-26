@@ -9,8 +9,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
-#include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOMedia.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 #include <libkern/c++/OSDictionary.h>
@@ -40,15 +40,19 @@
 extern "C" {
 int di_root_image_ext(const char *, char *, size_t, dev_t *, bool);
 void switch_cluster_register_image(vnode_t);  // bsd/vfs/vfs_cluster.c
+bool switch_vfs_verify_skipped(void);         // bsd/vfs/kpi_vfs.c
 #if SWITCH_KPROF
 void switch_cluster_image_direct(uint64_t bytes, uint32_t cardReads);  // bsd/vfs/vfs_cluster.c
 #endif
-#if SWITCH_STATS_SCHED && SWITCH_STATS_IO
+#if SWITCH_CRYPTEX_CACHE_STATS && defined(SWITCH_STATS_SCHED) && SWITCH_STATS_SCHED
 void switch_diag_cryptex_cache(size_t (*counts)(char *out, size_t size));  // kernel/switch/diag/pagein.c
 #endif
 LIBKERN_RETURNS_NOT_RETAINED IOBlockStorageDevice *
 switch_block_device(IOService **controller, dev_t *whole, uint64_t *sectors,
                     uint32_t *maxReadSectors);  // NativeSwitchBlock.cpp
+IOReturn switch_block_read_range(IOMemoryDescriptor *buffer, uint64_t bufferOffset, uint64_t block, uint64_t count,
+                                 IOStorageAttributes *attributes,
+                                 IOStorageCompletion *completion);  // NativeSwitchBlock.cpp
 IOReturn switch_block_raise(const IOBlockStorageDeviceExtent *extents, uint32_t count,
                             IOStoragePriority priority);  // NativeSwitchBlock.cpp
 }
@@ -65,22 +69,32 @@ int results[SWITCH_CRYPTEX_COUNT] = {ENXIO, ENXIO};
 bool attempted[SWITCH_CRYPTEX_COUNT];
 IOService *directDevice[SWITCH_CRYPTEX_COUNT];  // the image's direct read map, when it is the one attached
 
-bool below(const IORegistryEntry *media, const IORegistryEntry *ancestor)
+// Walks the service plane from an APFS volume IOMedia up to `ancestor`, accumulating intermediate IOMedia base offsets
+// (0 for a raw APFS container image, or the GPT partition byte offset when wrapped in a partition table).
+bool belowWithBase(const IORegistryEntry *media, const IORegistryEntry *ancestor, uint64_t *baseOut)
 {
     bool found = false;
+    uint64_t base = 0;
     const IORegistryEntry *entry = media->copyParentEntry(gIOServicePlane);
     for (unsigned depth = 0; entry && depth < 32 && !found; ++depth) {
-        found = entry == ancestor;
+        if (entry == ancestor) {
+            found = true;
+        } else if (const auto *baseNum = OSDynamicCast(OSNumber, entry->getProperty("Base"))) {
+            const uint64_t partBase = baseNum->unsigned64BitValue();
+            if (partBase <= UINT64_MAX - base)
+                base += partBase;
+        }
         const IORegistryEntry *parent = entry->copyParentEntry(gIOServicePlane);
         entry->release();
         entry = parent;
     }
     OSSafeReleaseNULL(entry);
+    if (found && baseOut)
+        *baseOut = base;
     return found;
 }
 
-// The IOMedia carrying this volume UUID once IOMediaBSDClient has named it (below `ancestor` if one is given).
-int findVolume(const char *uuid, const IORegistryEntry *ancestor, dev_t *device, char *path, size_t capacity)
+OSDictionary *volumeMatch(const char *uuid)
 {
     OSDictionary *match = IOService::serviceMatching("IOMedia");
     OSDictionary *properties = OSDictionary::withCapacity(1);
@@ -89,19 +103,30 @@ int findVolume(const char *uuid, const IORegistryEntry *ancestor, dev_t *device,
         OSSafeReleaseNULL(match);
         OSSafeReleaseNULL(properties);
         OSSafeReleaseNULL(wanted);
-        return ENOMEM;
+        return nullptr;
     }
     properties->setObject("UUID", wanted);
     match->setObject(gIOPropertyMatchKey, properties);
-    OSIterator *it = IOService::getMatchingServices(match);
-    match->release();
     properties->release();
     wanted->release();
+    return match;
+}
+
+// The IOMedia carrying this volume UUID once IOMediaBSDClient has named it (below `ancestor` if one is given).
+int findVolume(const char *uuid, const IORegistryEntry *ancestor, dev_t *device, char *path, size_t capacity,
+               uint64_t *containerBase = nullptr)
+{
+    OSDictionary *match = volumeMatch(uuid);
+    if (!match)
+        return ENOMEM;
+    OSIterator *it = IOService::getMatchingServices(match);
+    match->release();
     if (!it)
         return EAGAIN;
     int error = EAGAIN;
     while (const auto *media = OSDynamicCast(IOService, it->getNextObject())) {
-        if (ancestor && !below(media, ancestor))
+        uint64_t base = 0;
+        if (ancestor && !belowWithBase(media, ancestor, &base))
             continue;
         const auto *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
         const auto *majorNumber = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
@@ -110,6 +135,8 @@ int findVolume(const char *uuid, const IORegistryEntry *ancestor, dev_t *device,
             continue;
         *device = makedev(majorNumber->unsigned32BitValue(), minorNumber->unsigned32BitValue());
         snprintf(path, capacity, "/dev/%s", name->getCStringNoCopy());
+        if (containerBase)
+            *containerBase = base;
         error = 0;
         break;
     }
@@ -142,13 +169,16 @@ int outputs(unsigned index, dev_t *device, char *path, size_t capacity)
 // MNTK_VIRTUALDEV. Small requests go through a cache of 32 KiB windows (SwitchCryptexCache.h): a small read that
 // misses reads its whole window in one command, and the reads that follow copy their blocks out of it (copypv, as the
 // SD driver's bounce path copies into requests). A large read the cache does not hold goes straight into the request's
-// pages. APFS checks every block it gets against the seal's hashes, wherever it came from.
-// Completions go to the client from a thread call, never from the SD driver's worker, so the hash checks run beside
-// the card's next command, and a completion that ever waited for another read of the same image could not block the
-// thread that issues it.
+// pages.
+// When VNOP_VERIFY is short-circuited (switch_vfs_verify_skipped()), direct reads and single-window cache reads complete
+// inline to avoid a kernel thread-call wake per request; when verification is enabled (switch-sd-verify=1) or a cached
+// read spans multiple windows, completion stays on a THREAD_CALL_PRIORITY_KERNEL thread call so hash checks and large
+// copies never block the SD worker.
 //
 // The image file stays open (its use count) while the device exists. A refused map (a compressed file, an extent
 // outside the window) logs one line and attaches through DiskImages as before.
+class SwitchCryptexDevice;
+
 namespace {
 constexpr uint32_t kImageBlock = 4096;  // the cryptex device's block (APFS's), and the images' size multiple
 constexpr uint32_t kSdSector = 512;
@@ -160,31 +190,34 @@ constexpr uint32_t kSteadyWindows = 256;
 constexpr uint32_t kMinWindows = 32;
 constexpr uint32_t kBuckets = 1024;
 constexpr uint64_t kAroundBytes = 4ULL * kImageBlock;  // reads up to 16 KiB read their 32 KiB windows around them
+constexpr uint64_t kInlineCopyLimit = kSwitchWindowBytes;
 constexpr uint32_t kRequestReads = kSwitchAroundWindows * kSwitchWindowReads;
 
 using Extent = SwitchExtent;  // bytes: image offset, offset on the SD APFS window, length
 
+void releaseCryptexOp(SwitchCryptexDevice *device);
+
 // A read into a cache window, in pieces of one extent and one SD command each.
 struct Job {
     Job *next;
+    SwitchCryptexDevice *device;
     SwitchWindow *window;
     uint32_t first, count;  // blocks of the window
     uint32_t remaining;     // pieces outstanding, plus one while it is being issued
     IOReturn status;
 };
 
-// The client's completion runs on the request's thread call, and APFS hashes the sealed volume's blocks in it.
-// AppleDiskImages2 completes an in-kernel image's requests (attachDiskImages') on its DIO threads, which it starts with
-// kernel_thread_start: the kernel task's BASEPRI_KERNEL (81), THREAD_CALL_PRIORITY_KERNEL's band. Kernel-high (92) would
-// put the hashing above every IOWorkLoop, the SD driver's worker that feeds it included.
+// When completion offloads (switch-sd-verify=1 or multi-window cached copy), it runs on this thread call in
+// THREAD_CALL_PRIORITY_KERNEL (BASEPRI_KERNEL 81), matching AppleDiskImages2's DIO threads without outranking IOWorkLoop.
 struct Pending {
     Pending *next;
+    SwitchCryptexDevice *device;
     thread_call_t call;
     IOStorageCompletion client;
     uint64_t length, bytes;
     uint32_t remaining;  // pieces outstanding (or one while it waits on the cache), plus one while it is being issued
     IOReturn status;
-    bool cached;                 // finishRequest copies it out of `cache`'s windows into `buffer`
+    bool cached;                 // completePending copies it out of `cache`'s windows into `buffer`
     bool waited;                 // (debug kernels' counts) a window read was issued or under way for it
     IOMemoryDescriptor *buffer;  // retained while cached
     uint64_t start;              // the request's first image byte
@@ -192,6 +225,16 @@ struct Pending {
     SwitchCacheRead reads[kRequestReads];
     Job *jobs[kRequestReads];
 };
+
+// Maps a mounted cryptex APFS volume dev_t back to its direct SwitchCryptexDevice for busy-page reprioritisation
+// (APFS does not forward DKIOCSETTIER from cryptex volumes to the underlying block device). Protected by gCache.lock.
+struct DirectVolumeBinding {
+    SwitchCryptexDevice *device;
+    dev_t volumeDev;
+    uint64_t containerBaseBytes;
+};
+
+DirectVolumeBinding directBindings[SWITCH_CRYPTEX_COUNT] = {{nullptr, NODEV, 0}, {nullptr, NODEV, 0}};
 
 Pending *gPool;  // under gCache.lock
 Job *gJobs;      // under gCache.lock
@@ -220,7 +263,7 @@ void reportDirect(uint64_t bytes, uint32_t cardReads)
 
 void finishRequest(thread_call_param_t, thread_call_param_t);
 
-#if SWITCH_STATS_SCHED && SWITCH_STATS_IO
+#if SWITCH_CRYPTEX_CACHE_STATS && defined(SWITCH_STATS_SCHED) && SWITCH_STATS_SCHED
 // The 10 s scheduling report's "SwitchSched cryptex cache" line: the cache's counts since its call before (one caller).
 size_t cacheCounts(char *out, size_t size)
 {
@@ -281,7 +324,8 @@ Pending *takePending()
     p = static_cast<Pending *>(IOMallocZero(sizeof(Pending)));
     if (!p)
         return nullptr;
-    p->call = thread_call_allocate_with_options(finishRequest, p, THREAD_CALL_PRIORITY_KERNEL, 0);
+    p->call =
+        thread_call_allocate_with_options(finishRequest, p, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
     if (!p->call) {
         IOFree(p, sizeof(Pending));
         return nullptr;
@@ -290,12 +334,13 @@ Pending *takePending()
 }
 
 // The request's blocks, out of its windows into its memory (the windows are held: their blocks do not change).
-bool copyOutRange(IOMemoryDescriptor *buffer, uint64_t start, uint64_t length, const SwitchCacheRequest &cache)
+bool copyOutRange(IOMemoryDescriptor *buffer, uint64_t start, uint64_t length, SwitchWindow *const *windows,
+                  uint32_t windowCount)
 {
     const uint64_t first = start / kImageBlock;
     const uint64_t end = first + length / kImageBlock;
-    for (uint32_t i = 0; i < cache.windows; ++i) {
-        const SwitchWindow *w = cache.window[i];
+    for (uint32_t i = 0; i < windowCount; ++i) {
+        const SwitchWindow *w = windows[i];
         const uint64_t from = first > w->tag ? first : w->tag;
         const uint64_t to = end < w->tag + kSwitchWindowBlocks ? end : w->tag + kSwitchWindowBlocks;
         const uint8_t *bytes = static_cast<uint8_t *>(w->bytes) + (from - w->tag) * kImageBlock;
@@ -308,7 +353,7 @@ bool copyOutRange(IOMemoryDescriptor *buffer, uint64_t start, uint64_t length, c
 
 bool copyOut(const Pending *p)
 {
-    return copyOutRange(p->buffer, p->start, p->length, p->cache);
+    return copyOutRange(p->buffer, p->start, p->length, p->cache.window, p->cache.windows);
 }
 
 // The request's first error is its status.
@@ -318,10 +363,18 @@ void failPending(Pending *p, IOReturn status)
     (void)__atomic_compare_exchange_n(&p->status, &expected, status, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
-// A thread call: the request's last piece has completed (or, cached, its windows hold every block it asked for).
-void finishRequest(thread_call_param_t parameter, thread_call_param_t)
+bool canCompleteInline(const Pending *p)
 {
-    auto *p = static_cast<Pending *>(parameter);
+    if (!switch_vfs_verify_skipped())
+        return false;
+    if (p->cached && (p->length > kInlineCopyLimit || p->cache.windows > 1))
+        return false;
+    return true;
+}
+
+// Completes a finished request (either inline on fast unverified completions or from its thread call).
+void completePending(Pending *p)
+{
 #if SWITCH_STATS_IO
     const uint64_t copiedBytes = p->cached ? p->length : 0;
     const bool waited = p->waited;
@@ -344,6 +397,8 @@ void finishRequest(thread_call_param_t parameter, thread_call_param_t)
         p->buffer = nullptr;
         p->cached = false;
     }
+    SwitchCryptexDevice *const device = p->device;
+    p->device = nullptr;
     const IOStorageCompletion client = p->client;
     const IOReturn status = p->status;
     const uint64_t bytes = status == kIOReturnSuccess ? p->length : p->bytes;
@@ -363,6 +418,12 @@ void finishRequest(thread_call_param_t parameter, thread_call_param_t)
 #if SWITCH_STATS_IO
     switch_cryptex_stats::note(copiedBytes, waited, copyAbs, mach_absolute_time() - completing);
 #endif
+    releaseCryptexOp(device);
+}
+
+void finishRequest(thread_call_param_t parameter, thread_call_param_t)
+{
+    completePending(static_cast<Pending *>(parameter));
 }
 
 // One piece's completion, on the SD driver's worker (or one more of the cache's: the request's windows are ready).
@@ -372,13 +433,19 @@ void pieceDone(void *, void *parameter, IOReturn status, UInt64 actualByteCount)
     if (status != kIOReturnSuccess)
         failPending(p, status);
     __atomic_fetch_add(&p->bytes, actualByteCount, __ATOMIC_RELAXED);
-    if (__atomic_sub_fetch(&p->remaining, 1, __ATOMIC_ACQ_REL) == 0)
-        thread_call_enter(p->call);
+    if (__atomic_sub_fetch(&p->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (canCompleteInline(p))
+            completePending(p);
+        else
+            thread_call_enter(p->call);
+    }
 }
 
-// On the SD driver's worker: the requests a finished read made ready complete from their own thread calls.
+// On the SD driver's worker: the requests a finished read made ready complete inline (when safe) or on thread calls.
 void jobFinish(Job *j)
 {
+    SwitchCryptexDevice *const device = j->device;
+    j->device = nullptr;
     IOLockLock(gCache.lock);
     const SwitchCacheRequest *ready =
         gCache.cache.finished(j->window, j->first, j->count, j->status == kIOReturnSuccess);
@@ -389,6 +456,7 @@ void jobFinish(Job *j)
         pieceDone(nullptr, ready->owner, kIOReturnSuccess, 0);
         ready = next;
     }
+    releaseCryptexOp(device);
 }
 
 void jobFail(Job *j, IOReturn status)
@@ -421,8 +489,8 @@ class SwitchCryptexDevice : public IOBlockStorageDevice {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
 OSDeclareDefaultStructors(SwitchCryptexDevice)
 
-    public : bool configure(unsigned image, Extent *map, uint32_t count, uint64_t bytes, IOBlockStorageDevice *sd,
-                            uint64_t sdSectors, uint32_t sdMaxSectors);
+    public : bool configure(unsigned imageIndex, Extent *map, uint32_t count, uint64_t bytes,
+                            IOBlockStorageDevice *sdDevice, uint64_t sdSectors, uint32_t sdMaxSectors);
 
     IOReturn doEjectMedia() override
     {
@@ -531,6 +599,22 @@ OSDeclareDefaultStructors(SwitchCryptexDevice)
     IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *,
                               IOStorageCompletion *) override;
     IOReturn doSetPriority(IOBlockStorageDeviceExtent *extentList, UInt32 count, IOStoragePriority priority) override;
+    void stop(IOService *provider) override;
+    void free() override;
+
+    void setImage(vnode_t vp)
+    {
+        image = vp;
+    }
+
+    void leaveOp()
+    {
+        if (__atomic_sub_fetch(&activeOps, 1u, __ATOMIC_RELEASE) == kStopBit && gCache.lock) {
+            IOLockLock(gCache.lock);
+            IOLockWakeup(gCache.lock, &activeOps, false);
+            IOLockUnlock(gCache.lock);
+        }
+    }
 
     uint64_t imageBytes() const
     {
@@ -538,13 +622,50 @@ OSDeclareDefaultStructors(SwitchCryptexDevice)
     }
 
 private:
+    static constexpr uint32_t kStopBit = 1u << 31;
+
+    struct OpGuard {
+        SwitchCryptexDevice *device;
+
+        ~OpGuard()
+        {
+            if (device)
+                device->leaveOp();
+        }
+
+        void release()
+        {
+            device = nullptr;
+        }
+    };
+
     unsigned index = 0;
     Extent *extents = nullptr;
     uint32_t extentCount = 0;
     uint64_t blocks = 0;
     IOBlockStorageDevice *sd = nullptr;
+    vnode_t image = NULLVP;
+    uint32_t activeOps = 0;
     uint64_t maxPiece = 0;  // bytes per SD read
     bool holes = false;     // some of the image reads as zeros (a sparse file)
+
+    bool enterOp()
+    {
+        uint32_t cur = __atomic_load_n(&activeOps, __ATOMIC_RELAXED);
+        for (;;) {
+            if (cur & kStopBit)
+                return false;
+            if (__atomic_compare_exchange_n(&activeOps, &cur, cur + 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return true;
+        }
+    }
+
+    void addOp()
+    {
+        __atomic_fetch_add(&activeOps, 1u, __ATOMIC_RELAXED);
+    }
+
+    void closeImage();
     bool cacheHitInline(IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, IOStorageCompletion *completion,
                         Pending **missPending);
     bool cacheRead(Pending *p, IOMemoryDescriptor *buffer, uint64_t block, uint64_t count, IOStoragePriority priority);
@@ -552,19 +673,29 @@ private:
     void raiseQueuedReads(uint64_t block, uint64_t count, IOStoragePriority priority);
 };
 
+namespace {
+void releaseCryptexOp(SwitchCryptexDevice *device)
+{
+    if (device)
+        device->leaveOp();
+}
+}  // namespace
+
 OSDefineMetaClassAndStructors(SwitchCryptexDevice, IOBlockStorageDevice)
 
-    bool SwitchCryptexDevice::configure(unsigned image, Extent *map, uint32_t count, uint64_t bytes,
+    bool SwitchCryptexDevice::configure(unsigned imageIndex, Extent *map, uint32_t count, uint64_t bytes,
                                         IOBlockStorageDevice *sdDevice, uint64_t, uint32_t sdMaxSectors)
 {
-    if (!map)
+    const uint64_t pieceLimit = static_cast<uint64_t>(sdMaxSectors) * kSdSector;
+    if (!map || !sdDevice || pieceLimit < kImageBlock)
         return false;
-    index = image;
+    index = imageIndex;
     extents = map;
     extentCount = count;
     blocks = bytes / kImageBlock;
     sd = sdDevice;
-    maxPiece = static_cast<uint64_t>(sdMaxSectors) * kSdSector;
+    sd->retain();
+    maxPiece = pieceLimit;
     for (uint32_t i = 0; i < count; ++i)
         holes |= map[i].disk == kSwitchHole;
     // A request larger than one SD read is split here anyway; IOBlockStorageDriver keeps them at 1 MiB.
@@ -586,10 +717,51 @@ OSDefineMetaClassAndStructors(SwitchCryptexDevice, IOBlockStorageDevice)
         setProperty(kIOStorageFeaturesKey, features);
         features->release();
     }
-    setProperty("SwitchImage", paths[image]);
+    setProperty("SwitchImage", paths[imageIndex]);
     setProperty("SwitchImage extents", count, 32);
-    setName(image ? "SwitchAppCryptex" : "SwitchSystemCryptex");
-    return maxPiece >= kImageBlock;
+    setName(imageIndex ? "SwitchAppCryptex" : "SwitchSystemCryptex");
+    return true;
+}
+
+void SwitchCryptexDevice::closeImage()
+{
+    vnode_t vp = image;
+    image = NULLVP;
+    if (!vp)
+        return;
+    if (vnode_getwithref(vp) == 0)
+        (void)vnode_close(vp, FREAD, vfs_context_current());
+}
+
+void SwitchCryptexDevice::stop(IOService *provider)
+{
+    if (gCache.lock) {
+        IOLockLock(gCache.lock);
+        if (directBindings[index].device == this)
+            directBindings[index] = {nullptr, NODEV, 0};
+        __atomic_fetch_or(&activeOps, kStopBit, __ATOMIC_ACQ_REL);
+        while (__atomic_load_n(&activeOps, __ATOMIC_ACQUIRE) != kStopBit)
+            IOLockSleep(gCache.lock, &activeOps, THREAD_UNINT);
+        if (gCache.count)
+            gCache.cache.evictImage(static_cast<uint8_t>(index));
+        IOLockUnlock(gCache.lock);
+    } else {
+        __atomic_fetch_or(&activeOps, kStopBit, __ATOMIC_ACQ_REL);
+    }
+    closeImage();
+    IOService::stop(provider);
+}
+
+void SwitchCryptexDevice::free()
+{
+    closeImage();
+    if (extents) {
+        IOFreeData(extents, extentCount * sizeof(Extent));
+        extents = nullptr;
+        extentCount = 0;
+    }
+    OSSafeReleaseNULL(sd);
+    IOService::free();
 }
 
 IOReturn SwitchCryptexDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
@@ -603,6 +775,9 @@ IOReturn SwitchCryptexDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt6
     const uint64_t start = block * kImageBlock;
     if (buffer->getLength() < length)
         return kIOReturnBadArgument;
+    if (!enterOp())
+        return kIOReturnNotReady;
+    OpGuard guard{this};
     Pending *p = nullptr;
     if (cacheHitInline(buffer, block, count, completion, &p))
         return kIOReturnSuccess;
@@ -610,6 +785,8 @@ IOReturn SwitchCryptexDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt6
         p = takePending();
     if (!p)
         return kIOReturnNoMemory;
+    p->device = this;
+    guard.release();
     p->client = *completion;
     p->length = length;
     p->bytes = 0;
@@ -618,11 +795,11 @@ IOReturn SwitchCryptexDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt6
     p->cached = p->waited = false;
     // A window fill reads at High for a tier-0 requester and at Default for any other, the boot replay included (the
     // card's class for it, SwitchSdPick.h): a thread that faults a page a fill has busy sleeps in vm_page_sleep and
-    // never reaches cacheRead, so only XNU's DKIOCSETTIER (doSetPriority) could raise a fill made at Low or Background,
-    // and the debug line counts whether it does. A tier-0 request that joins a fill raises it (cacheRead).
+    // never reaches cacheRead, so XNU's busy-page reprioritisation reaches doSetPriority via switch_cryptex_reprioritize.
     const bool replay = &switch_vm_prefetch_is_replay_thread && switch_vm_prefetch_is_replay_thread(current_thread());
+    const bool demote = !replay && &switch_sd_should_demote_io && switch_sd_should_demote_io(current_thread());
     const IOStoragePriority cachePriority =
-        attributes && switchSdClassOf(static_cast<uint8_t>(attributes->priority >> 6), replay) == 0
+        !demote && attributes && switchSdClassOf(static_cast<uint8_t>(attributes->priority >> 6), replay) == 0
             ? kIOStoragePriorityHigh
             : kIOStoragePriorityDefault;
     if (cacheRead(p, buffer, block, count, cachePriority))
@@ -653,20 +830,10 @@ IOReturn SwitchCryptexDevice::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt6
             done += piece.length;
             continue;
         }
-        IOSubMemoryDescriptor *sub = nullptr;
-        IOMemoryDescriptor *target = buffer;
-        if (done != 0 || piece.length != length) {
-            sub = IOSubMemoryDescriptor::withSubRange(buffer, done, piece.length, kIODirectionIn);
-            if (!sub)
-                break;
-            target = sub;
-        }
         __atomic_fetch_add(&p->remaining, 1, __ATOMIC_RELAXED);
         IOStorageCompletion pieceCompletion = {this, pieceDone, p};
-        const IOReturn issued = sd->doAsyncReadWrite(target, piece.disk / kSdSector, piece.length / kSdSector,
-                                                     attributes, &pieceCompletion);
-        if (sub)
-            sub->release();
+        const IOReturn issued = switch_block_read_range(buffer, done, piece.disk / kSdSector, piece.length / kSdSector,
+                                                        attributes, &pieceCompletion);
         if (issued != kIOReturnSuccess)
             pieceDone(this, p, issued, 0);
         ++pieces;
@@ -690,32 +857,28 @@ bool SwitchCryptexDevice::cacheHitInline(IOMemoryDescriptor *buffer, uint64_t bl
         return false;
     const uint64_t length = count * kImageBlock;
     const uint64_t start = block * kImageBlock;
-    const bool smallHit = length <= kAroundBytes;
-    SwitchCacheRequest stackReq;
     bool copied = false;
 #if SWITCH_STATS_IO
     uint64_t copyAbs = 0;
-    const uint64_t copying = smallHit ? mach_absolute_time() : 0;
 #endif
-    IOLockLock(gCache.lock);
-    const int hit = gCache.cache.tryHit(
-        &stackReq, static_cast<uint8_t>(index), block, static_cast<uint32_t>(count), blocks, smallHit,
-        [&](const SwitchWindow *w, uint64_t from, uint64_t to) {
-            const uint8_t *bytes = static_cast<uint8_t *>(w->bytes) + (from - w->tag) * kImageBlock;
-            return switchClientCopy(buffer, bytes, static_cast<uint32_t>((to - from) * kImageBlock), true, copypv,
-                                    static_cast<uint32_t>((from - block) * kImageBlock));
-        },
-        &copied);
-    if (!hit)
-        *missPending = popPendingLocked();
-    IOLockUnlock(gCache.lock);
-    if (!hit)
-        return false;
-    if (hit == 2) {
+    {
+        SwitchCachePin stackReq;
+        IOLockLock(gCache.lock);
+        const int hit = gCache.cache.tryHit(
+            &stackReq, static_cast<uint8_t>(index), block, static_cast<uint32_t>(count), blocks, false,
+            [](const SwitchWindow *, uint64_t, uint64_t) {
+                return false;
+            },
+            &copied);
+        if (!hit)
+            *missPending = popPendingLocked();
+        IOLockUnlock(gCache.lock);
+        if (!hit)
+            return false;
 #if SWITCH_STATS_IO
         const uint64_t t0 = mach_absolute_time();
 #endif
-        copied = copyOutRange(buffer, start, length, stackReq);
+        copied = copyOutRange(buffer, start, length, stackReq.window, stackReq.windows);
 #if SWITCH_STATS_IO
         copyAbs = mach_absolute_time() - t0;
 #endif
@@ -723,11 +886,6 @@ bool SwitchCryptexDevice::cacheHitInline(IOMemoryDescriptor *buffer, uint64_t bl
         gCache.cache.release(&stackReq, copied);
         IOLockUnlock(gCache.lock);
     }
-#if SWITCH_STATS_IO
-    else {
-        copyAbs = mach_absolute_time() - copying;
-    }
-#endif
     reportDirect(length, 0);
     const IOReturn status = copied ? kIOReturnSuccess : kIOReturnIOError;
 #if SWITCH_STATS_IO
@@ -741,7 +899,7 @@ bool SwitchCryptexDevice::cacheHitInline(IOMemoryDescriptor *buffer, uint64_t bl
     return true;
 }
 
-// True when the cache took the request (finishRequest completes it once its windows hold every block).
+// True when the cache took the request (completePending finishes it once its windows hold every block).
 bool SwitchCryptexDevice::cacheRead(Pending *p, IOMemoryDescriptor *buffer, uint64_t block, uint64_t count,
                                     IOStoragePriority priority)
 {
@@ -828,8 +986,11 @@ IOReturn SwitchCryptexDevice::doSetPriority(IOBlockStorageDeviceExtent *extentLi
         if (extentList[i].blockStart >= blocks || extentList[i].blockCount > blocks - extentList[i].blockStart)
             return kIOReturnBadArgument;
     }
+    if (!enterOp())
+        return kIOReturnNotReady;
+    OpGuard guard{this};
     // A fill planned and not yet queued is raised by its issuer, which reads the mark after queuing it (issueRead).
-    if (priority == kIOStoragePriorityHigh && __atomic_load_n(&gCache.on, __ATOMIC_ACQUIRE)) {
+    if ((priority >> 6) == 0 && __atomic_load_n(&gCache.on, __ATOMIC_ACQUIRE)) {
         IOLockLock(gCache.lock);
         for (UInt32 i = 0; i < count; ++i)
             gCache.cache.markUrgent(static_cast<uint8_t>(index), extentList[i].blockStart, extentList[i].blockCount);
@@ -863,7 +1024,8 @@ uint32_t SwitchCryptexDevice::issueRead(const SwitchCacheRead &read, Job *j, IOS
     }
     const uint64_t start = (read.window->tag + read.first) * kImageBlock;
     const uint64_t length = static_cast<uint64_t>(read.count) * kImageBlock;
-    *j = {nullptr, read.window, read.first, read.count, 1, kIOReturnSuccess};
+    addOp();
+    *j = {nullptr, this, read.window, read.first, read.count, 1, kIOReturnSuccess};
     auto *memory = static_cast<IOBufferMemoryDescriptor *>(read.window->memory);
     uint8_t *bytes = static_cast<uint8_t *>(read.window->bytes) + static_cast<uint64_t>(read.first) * kImageBlock;
     uint32_t pieces = 0;
@@ -878,21 +1040,11 @@ uint32_t SwitchCryptexDevice::issueRead(const SwitchCacheRead &read, Job *j, IOS
             done += piece.length;
             continue;
         }
-        IOSubMemoryDescriptor *sub = nullptr;
-        IOMemoryDescriptor *target = memory;
-        if (read.first != 0 || done != 0 || piece.length != length) {
-            sub = IOSubMemoryDescriptor::withSubRange(memory, static_cast<uint64_t>(read.first) * kImageBlock + done,
-                                                      piece.length, kIODirectionIn);
-            if (!sub)
-                break;
-            target = sub;
-        }
         __atomic_fetch_add(&j->remaining, 1, __ATOMIC_RELAXED);
         IOStorageCompletion pieceCompletion = {this, jobPieceDone, j};
         const IOReturn issued =
-            sd->doAsyncReadWrite(target, piece.disk / kSdSector, piece.length / kSdSector, &attrs, &pieceCompletion);
-        if (sub)
-            sub->release();
+            switch_block_read_range(memory, static_cast<uint64_t>(read.first) * kImageBlock + done,
+                                    piece.disk / kSdSector, piece.length / kSdSector, &attrs, &pieceCompletion);
         if (issued != kIOReturnSuccess)
             jobPieceDone(this, j, issued, 0);
         ++pieces;
@@ -928,8 +1080,17 @@ bool setupCache()
         gCache.lock = IOLockAlloc();
     gCache.windows = static_cast<SwitchWindow *>(IOMallocZero(kSteadyWindows * sizeof(SwitchWindow)));
     gCache.buckets = static_cast<SwitchWindow **>(IOMallocZero(kBuckets * sizeof(SwitchWindow *)));
-    if (!gCache.lock || !gCache.windows || !gCache.buckets)
+    if (!gCache.lock || !gCache.windows || !gCache.buckets) {
+        if (gCache.windows) {
+            IOFree(gCache.windows, kSteadyWindows * sizeof(SwitchWindow));
+            gCache.windows = nullptr;
+        }
+        if (gCache.buckets) {
+            IOFree(gCache.buckets, kBuckets * sizeof(SwitchWindow *));
+            gCache.buckets = nullptr;
+        }
         return false;
+    }
     uint32_t n = 0;
     for (; n < kSteadyWindows; ++n) {
         IOBufferMemoryDescriptor *memory =
@@ -950,11 +1111,15 @@ bool setupCache()
             memory->complete();
             memory->release();
         }
+        IOFree(gCache.windows, kSteadyWindows * sizeof(SwitchWindow));
+        gCache.windows = nullptr;
+        IOFree(gCache.buckets, kBuckets * sizeof(SwitchWindow *));
+        gCache.buckets = nullptr;
         gCache.count = 0;
         return false;
     }
     gCache.cache.init(gCache.windows, n, gCache.buckets, kBuckets);
-#if SWITCH_STATS_SCHED && SWITCH_STATS_IO
+#if SWITCH_CRYPTEX_CACHE_STATS && defined(SWITCH_STATS_SCHED) && SWITCH_STATS_SCHED
     switch_diag_cryptex_cache(cacheCounts);
 #endif
     return true;
@@ -1052,8 +1217,16 @@ Extent *resolveExtents(vnode_t image, uint64_t bytes, dev_t preboot, dev_t whole
             IOFreeData(map, kMaxExtents * sizeof(Extent));
         return nullptr;
     }
+    Extent *exact = static_cast<Extent *>(IOMallocData(n * sizeof(Extent)));
+    if (!exact) {
+        IOFreeData(map, kMaxExtents * sizeof(Extent));
+        *why = "no memory";
+        return nullptr;
+    }
+    memcpy(exact, map, n * sizeof(Extent));
+    IOFreeData(map, kMaxExtents * sizeof(Extent));
     *count = n;
-    return map;
+    return exact;
 }
 
 // The direct read map for image `index`: its device registered on the SD controller, or *why.
@@ -1089,18 +1262,22 @@ IOService *attachDirect(unsigned index, dev_t preboot, const char **why)
     if (!*why) {
         device = OSTypeAlloc(SwitchCryptexDevice);
         if (!device || !device->init(static_cast<OSDictionary *>(nullptr)) ||
-            !device->configure(index, map, count, va.va_data_size, sd, windowSectors, maxSectors) ||
-            !device->attach(controller)) {
+            !device->configure(index, map, count, va.va_data_size, sd, windowSectors, maxSectors)) {
             *why = "device setup";
-        } else if (!device->start(controller)) {
-            device->detach(controller);
-            *why = "device start";
+        } else {
+            map = nullptr;
+            if (!device->attach(controller)) {
+                *why = "device setup";
+            } else if (!device->start(controller)) {
+                device->detach(controller);
+                *why = "device start";
+            }
         }
     }
     if (*why) {
         OSSafeReleaseNULL(device);
         if (map)
-            IOFreeData(map, kMaxExtents * sizeof(Extent));
+            IOFreeData(map, count * sizeof(Extent));
         vnode_close(image, FREAD, ctx);
         return nullptr;
     }
@@ -1119,6 +1296,7 @@ IOService *attachDirect(unsigned index, dev_t preboot, const char **why)
         IOLog("SwitchCryptex: %s read straight from the card: %u extents, %llu MiB\n", paths[index], count,
               va.va_data_size >> 20);
     }
+    device->setImage(image);
     vnode_put(image);  // the open's use count keeps the file (and its extents) for the device's life
     device->registerService();
     return device;
@@ -1146,18 +1324,79 @@ int attachDiskImages(unsigned index)
     return 0;
 }
 
+struct VolumeWait {
+    IOLock *lock;
+    uint32_t events;
+};
+
+bool onVolumeEvent(void *target, void *, IOService *, IONotifier *)
+{
+    auto *wait = static_cast<VolumeWait *>(target);
+    IOLockLock(wait->lock);
+    ++wait->events;
+    IOLockWakeup(wait->lock, &wait->events, true);
+    IOLockUnlock(wait->lock);
+    return true;
+}
+
+void bindDirectVolume(unsigned index, dev_t volumeDev, uint64_t containerBase)
+{
+    if (!directDevice[index] || volumeDev == NODEV || !gCache.lock)
+        return;
+    IOLockLock(gCache.lock);
+    directBindings[index] = {static_cast<SwitchCryptexDevice *>(directDevice[index]), volumeDev, containerBase};
+    IOLockUnlock(gCache.lock);
+}
+
 // The image's APFS container publishes its volume asynchronously.
 int waitVolume(unsigned index, dev_t *device, char *path, size_t capacity)
 {
-    int error = EAGAIN;
-    for (unsigned attempt = 0; attempt < 200; ++attempt) {
-        error = findVolume(uuids[index], directDevice[index], device, path, capacity);
+    uint64_t containerBase = 0;
+    int error = findVolume(uuids[index], directDevice[index], device, path, capacity, &containerBase);
+    if (error != EAGAIN) {
+        if (error)
+            IOLog("SwitchCryptex: %s attached but volume %s not found: %d\n", paths[index], uuids[index], error);
+        else
+            bindDirectVolume(index, *device, containerBase);
+        return error;
+    }
+    VolumeWait wait = {IOLockAlloc(), 0};
+    OSDictionary *match = wait.lock ? IOService::serviceMatching("IOMediaBSDClient") : nullptr;
+    IONotifier *notifier =
+        match ? IOService::addMatchingNotification(gIOFirstPublishNotification, match, onVolumeEvent, &wait, nullptr)
+              : nullptr;
+    OSSafeReleaseNULL(match);
+    if (!notifier) {
+        if (wait.lock)
+            IOLockFree(wait.lock);
+        IOLog("SwitchCryptex: %s attached but volume %s watcher failed\n", paths[index], uuids[index]);
+        return ENOMEM;
+    }
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(10000, kMillisecondScale, &deadline);
+    for (;;) {
+        IOLockLock(wait.lock);
+        const uint32_t seen = wait.events;
+        IOLockUnlock(wait.lock);
+        error = findVolume(uuids[index], directDevice[index], device, path, capacity, &containerBase);
         if (error != EAGAIN)
             break;
-        IOSleep(50);
+        IOLockLock(wait.lock);
+        int res = THREAD_AWAKENED;
+        if (wait.events == seen)
+            res = IOLockSleepDeadline(wait.lock, &wait.events, deadline, THREAD_UNINT);
+        IOLockUnlock(wait.lock);
+        if (res == THREAD_TIMED_OUT) {
+            error = findVolume(uuids[index], directDevice[index], device, path, capacity, &containerBase);
+            break;
+        }
     }
+    notifier->remove();
+    IOLockFree(wait.lock);
     if (error)
         IOLog("SwitchCryptex: %s attached but volume %s not found: %d\n", paths[index], uuids[index], error);
+    else
+        bindDirectVolume(index, *device, containerBase);
     return error;
 }
 }  // namespace
@@ -1168,6 +1407,65 @@ extern "C" size_t switch_cryptex_io_totals(char *out, size_t size)
     return switch_cryptex_stats::totals(out, size);
 }
 #endif
+
+extern "C" bool switch_cryptex_is_direct_dev(dev_t dev)
+{
+    if (dev == NODEV || !gCache.lock)
+        return false;
+    bool found = false;
+    IOLockLock(gCache.lock);
+    for (unsigned i = 0; i < SWITCH_CRYPTEX_COUNT; ++i) {
+        if (directBindings[i].device && directBindings[i].volumeDev == dev) {
+            found = true;
+            break;
+        }
+    }
+    IOLockUnlock(gCache.lock);
+    return found;
+}
+
+extern "C" int switch_cryptex_reprioritize(dev_t dev, uint64_t offsetBytes, uint64_t lengthBytes, uint8_t tier)
+{
+    if (dev == NODEV || !gCache.lock)
+        return -1;
+    SwitchCryptexDevice *target = nullptr;
+    uint64_t containerBase = 0;
+    IOLockLock(gCache.lock);
+    for (unsigned i = 0; i < SWITCH_CRYPTEX_COUNT; ++i) {
+        if (directBindings[i].device && directBindings[i].volumeDev == dev) {
+            target = directBindings[i].device;
+            containerBase = directBindings[i].containerBaseBytes;
+            target->retain();
+            break;
+        }
+    }
+    IOLockUnlock(gCache.lock);
+    if (!target)
+        return -1;
+    if (!lengthBytes) {
+        target->release();
+        return 0;
+    }
+    const uint64_t imgBytes = target->imageBytes();
+    if (containerBase > UINT64_MAX - offsetBytes || containerBase + offsetBytes >= imgBytes) {
+        target->release();
+        return EINVAL;
+    }
+    const uint64_t startByte = containerBase + offsetBytes;
+    const uint64_t avail = imgBytes - startByte;
+    const uint64_t clamped = lengthBytes > avail ? avail : lengthBytes;
+    const uint64_t startBlock = startByte / kImageBlock;
+    const uint64_t endBlock = (startByte + clamped + kImageBlock - 1) / kImageBlock;
+    IOBlockStorageDeviceExtent extent = {startBlock, endBlock - startBlock};
+    const uint8_t clampedTier = tier > 3u ? 3u : tier;
+    const IOStoragePriority priority =
+        clampedTier == 0u ? kIOStoragePriorityHigh : static_cast<IOStoragePriority>(DK_TIER_TO_PRIORITY(clampedTier));
+    const IOReturn kr = target->doSetPriority(&extent, 1, priority);
+    target->release();
+    if (kr == kIOReturnSuccess)
+        return 0;
+    return kr == kIOReturnBadArgument ? EINVAL : EIO;
+}
 
 extern "C" int switch_cryptex_attach(unsigned index, dev_t preboot, dev_t *device, char *path, size_t capacity)
 {
@@ -1201,11 +1499,43 @@ extern "C" int switch_cryptex_fallback(unsigned index, dev_t *device, char *path
     if (!direct)
         return EINVAL;  // already DiskImages: nothing else to try
     IOLog("SwitchCryptex: %s on its direct read map did not mount; attaching it through DiskImages\n", paths[index]);
+    if (gCache.lock) {
+        IOLockLock(gCache.lock);
+        directBindings[index] = {nullptr, NODEV, 0};
+        IOLockUnlock(gCache.lock);
+    }
     directDevice[index] = nullptr;
+    VolumeWait wait = {IOLockAlloc(), 0};
+    OSDictionary *match = wait.lock ? volumeMatch(uuids[index]) : nullptr;
+    IONotifier *notifier =
+        match ? IOService::addMatchingNotification(gIOTerminatedNotification, match, onVolumeEvent, &wait, nullptr)
+              : nullptr;
+    OSSafeReleaseNULL(match);
     direct->terminate(kIOServiceRequired | kIOServiceSynchronous);
-    // The map's volume is gone once its container has terminated (the image file stays open: the map is never freed).
-    for (unsigned attempt = 0; attempt < 100 && !findVolume(uuids[index], direct, device, path, capacity); ++attempt)
-        IOSleep(50);
+    if (notifier) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(5000, kMillisecondScale, &deadline);
+        for (;;) {
+            IOLockLock(wait.lock);
+            const uint32_t seen = wait.events;
+            IOLockUnlock(wait.lock);
+            dev_t goneDev = NODEV;
+            char gonePath[64];
+            if (findVolume(uuids[index], direct, &goneDev, gonePath, sizeof(gonePath)) != 0)
+                break;
+            IOLockLock(wait.lock);
+            int res = THREAD_AWAKENED;
+            if (wait.events == seen)
+                res = IOLockSleepDeadline(wait.lock, &wait.events, deadline, THREAD_UNINT);
+            IOLockUnlock(wait.lock);
+            if (res == THREAD_TIMED_OUT)
+                break;
+        }
+        notifier->remove();
+    }
+    if (wait.lock)
+        IOLockFree(wait.lock);
+    direct->release();
     error = attachDiskImages(index);
     if (error)
         return results[index] = error;

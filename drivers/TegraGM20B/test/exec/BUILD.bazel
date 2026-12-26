@@ -26,6 +26,10 @@ GPU_HOST_COPTS = GPU_HOST_COPTS_BASE + [
     "-DSWITCH_PROF_GPU=1",
 ]
 
+GPU_HOST_DEFAULT_DEBUG_COPTS = GPU_HOST_COPTS_BASE + [
+    "-DDEVELOPMENT=1",
+]
+
 GPU_HOST_RELEASE_COPTS = GPU_HOST_COPTS_BASE + [
     "-UDEVELOPMENT",
     "-DDEVELOPMENT=0",
@@ -65,59 +69,48 @@ awk '/^void switch_gpu_chan_park_promises_locked\\(/ { body = 1; count++ } body 
 """,
 )
 
-host_library(
-    name = "exec_driver",
-    srcs = [
-        ":owned_waits_source",
-        "switch_gpu_exec_channel.c",
-        "switch_gpu_exec_driver.c",
-        "switch_gpu_exec_fixture.h",
-    ] + GPU_HEADERS,
-    c_std = "gnu11",
-    copts = GPU_HOST_COPTS,
-)
+EXEC_DRIVER_SRCS = [
+    ":owned_waits_source",
+    "switch_gpu_exec_channel.c",
+    "switch_gpu_exec_driver.c",
+    "switch_gpu_exec_fixture.h",
+] + GPU_HEADERS
 
-# Its MMIO through the harness's model (switch_gpu_exec_channel.c), which sees the doorbell's GP_PUT write to USERD
-host_library(
-    name = "gpu_exec",
-    srcs = ["//drivers/TegraGM20B:gpu_exec.c"] + GPU_HEADERS,
-    c_std = "gnu11",
-    copts = GPU_HOST_COPTS + ["-DSWITCH_MMIO_HOST_MODEL"],
-)
+# Debug and release builds of exec_driver and gpu_exec (MMIO through switch_gpu_exec_channel.c).
+[(
+    host_library(
+        name = "exec_driver" + suffix,
+        srcs = EXEC_DRIVER_SRCS,
+        c_std = "gnu11",
+        copts = copts,
+    ),
+    host_library(
+        name = "gpu_exec" + suffix,
+        srcs = ["//drivers/TegraGM20B:gpu_exec.c"] + GPU_HEADERS,
+        c_std = "gnu11",
+        copts = copts + ["-DSWITCH_MMIO_HOST_MODEL"],
+    ),
+) for suffix, copts in [
+    ("", GPU_HOST_COPTS),
+    ("_release", GPU_HOST_RELEASE_COPTS),
+]]
 
-host_library(
-    name = "exec_driver_release",
-    srcs = [
-        ":owned_waits_source",
-        "switch_gpu_exec_channel.c",
-        "switch_gpu_exec_driver.c",
-        "switch_gpu_exec_fixture.h",
-    ] + GPU_HEADERS,
-    c_std = "gnu11",
-    copts = GPU_HOST_RELEASE_COPTS,
-)
-
-host_library(
-    name = "gpu_exec_release",
-    srcs = ["//drivers/TegraGM20B:gpu_exec.c"] + GPU_HEADERS,
-    c_std = "gnu11",
-    copts = GPU_HOST_RELEASE_COPTS + ["-DSWITCH_MMIO_HOST_MODEL"],
-)
-
-EXEC_TEST_SRCS = [
+EXEC_COMMON_SRCS = [
     "switch_gpu_exec_backing.cpp",
     "switch_gpu_exec_backing.h",
-    "switch_gpu_exec_commit_test.cpp",
     "switch_gpu_exec_fixture.h",
     "switch_gpu_exec_kernel.cpp",
 ]
 
-EXEC_TEST_DEPS = [
-    ":exec_driver",
+EXEC_TEST_SRCS = EXEC_COMMON_SRCS + ["switch_gpu_exec_commit_test.cpp"]
+
+EXEC_COMMON_DEPS = [
     ":nvif_chan",
     "//drivers/TegraGM20B/test:backing",
     "//drivers/TegraGM20B/test:coherency_kernel",
 ]
+
+EXEC_TEST_DEPS = [":exec_driver"] + EXEC_COMMON_DEPS
 
 host_test(
     name = "switch_gpu_exec_commit_test",
@@ -125,37 +118,18 @@ host_test(
     deps = [":gpu_exec"] + EXEC_TEST_DEPS,
 )
 
-host_test(
-    name = "switch_gpu_exec_wfi_debug_test",
-    srcs = [
-        "switch_gpu_exec_backing.cpp",
-        "switch_gpu_exec_backing.h",
-        "switch_gpu_exec_fixture.h",
-        "switch_gpu_exec_kernel.cpp",
-        "switch_gpu_exec_wfi_test.cpp",
-    ],
-    defines = ["SWITCH_EXEC_WFI_RELEASE=0"],
-    deps = [":gpu_exec"] + EXEC_TEST_DEPS,
-)
-
-host_test(
-    name = "switch_gpu_exec_wfi_release_test",
-    srcs = [
-        "switch_gpu_exec_backing.cpp",
-        "switch_gpu_exec_backing.h",
-        "switch_gpu_exec_fixture.h",
-        "switch_gpu_exec_kernel.cpp",
-        "switch_gpu_exec_wfi_test.cpp",
-    ],
-    defines = ["SWITCH_EXEC_WFI_RELEASE=1"],
+[host_test(
+    name = "switch_gpu_exec_wfi_%s_test" % variant,
+    srcs = EXEC_COMMON_SRCS + ["switch_gpu_exec_wfi_test.cpp"],
+    defines = ["SWITCH_EXEC_WFI_RELEASE=%d" % release_flag],
     deps = [
-        ":exec_driver_release",
-        ":gpu_exec_release",
-        ":nvif_chan",
-        "//drivers/TegraGM20B/test:backing",
-        "//drivers/TegraGM20B/test:coherency_kernel",
-    ],
-)
+        ":exec_driver" + suffix,
+        ":gpu_exec" + suffix,
+    ] + EXEC_COMMON_DEPS,
+) for variant, suffix, release_flag in [
+    ("debug", "", 0),
+    ("release", "_release", 1),
+]]
 
 # The same test against gpu_exec.c with its commit moved (switch_gpu_exec_mutant.py): each passes when the commit test
 # fails against its mutant, and fails when every commit test passes, the mutation no longer caught
@@ -176,29 +150,29 @@ py_binary(
     main = "switch_gpu_exec_mutant.py",
 )
 
-[genrule(
-    name = "gpu_exec_%s_source" % mutant,
-    testonly = True,
-    srcs = ["//drivers/TegraGM20B:gpu_exec.c"],
-    outs = ["gpu_exec_%s.c" % mutant],
-    cmd = "$(execpath :mutate) %s $< $@" % mutant,
-    tags = ["manual"],
-    tools = [":mutate"],
-) for mutant in MUTANTS]
-
-[host_library(
-    name = "gpu_exec_%s" % mutant,
-    srcs = [":gpu_exec_%s_source" % mutant] + GPU_HEADERS,
-    c_std = "gnu11",
-    copts = GPU_HOST_COPTS + ["-DSWITCH_MMIO_HOST_MODEL"],
-    tags = ["manual"],
-) for mutant in MUTANTS]
-
-[host_test(
-    name = "switch_gpu_exec_commit_catches_%s_test" % mutant,
-    srcs = EXEC_TEST_SRCS + ["switch_gpu_exec_mutant_main.cpp"],
-    gtest_main = False,
-    deps = [":gpu_exec_%s" % mutant] + EXEC_TEST_DEPS,
+[(
+    genrule(
+        name = "gpu_exec_%s_source" % mutant,
+        testonly = True,
+        srcs = ["//drivers/TegraGM20B:gpu_exec.c"],
+        outs = ["gpu_exec_%s.c" % mutant],
+        cmd = "$(execpath :mutate) %s $< $@" % mutant,
+        tags = ["manual"],
+        tools = [":mutate"],
+    ),
+    host_library(
+        name = "gpu_exec_%s" % mutant,
+        srcs = [":gpu_exec_%s_source" % mutant] + GPU_HEADERS,
+        c_std = "gnu11",
+        copts = GPU_HOST_COPTS + ["-DSWITCH_MMIO_HOST_MODEL"],
+        tags = ["manual"],
+    ),
+    host_test(
+        name = "switch_gpu_exec_commit_catches_%s_test" % mutant,
+        srcs = EXEC_TEST_SRCS + ["switch_gpu_exec_mutant_main.cpp"],
+        gtest_main = False,
+        deps = [":gpu_exec_%s" % mutant] + EXEC_TEST_DEPS,
+    ),
 ) for mutant in MUTANTS]
 
 # gpu_chan.c's channel creation over a model of the host's RAMFC (switch_gpu_chan_new_driver.c): a new channel's
@@ -237,3 +211,80 @@ host_test(
         ":gpu_chan",
     ],
 )
+
+host_library(
+    name = "ring_reserve_driver",
+    srcs = [
+        "switch_gpu_ring_reserve_driver.c",
+        "switch_gpu_ring_reserve_harness.h",
+        "//drivers/TegraGM20B:gpu_copy_reset.c",
+    ] + GPU_HEADERS,
+    c_std = "gnu11",
+    copts = GPU_HOST_COPTS,
+)
+
+host_test(
+    name = "switch_gpu_ring_reserve_test",
+    srcs = [
+        "switch_gpu_ring_reserve_harness.h",
+        "switch_gpu_ring_reserve_test.cpp",
+        "switch_gpu_exec_fixture.h",
+        "switch_gpu_exec_kernel.cpp",
+        "//drivers/TegraGM20B:TegraGM20BCopyResetABI.h",
+    ],
+    deps = [
+        ":nvif_chan",
+        ":ring_reserve_driver",
+    ],
+)
+
+host_library(
+    name = "gpu_exec_default_debug",
+    srcs = ["//drivers/TegraGM20B:gpu_exec.c"] + GPU_HEADERS,
+    c_std = "gnu11",
+    copts = GPU_HOST_DEFAULT_DEBUG_COPTS + ["-DSWITCH_MMIO_HOST_MODEL"],
+)
+
+SCHED_DRIVER_SRCS = [
+    ":owned_waits_source",
+    "//drivers/TegraGM20B:deadline.c",
+    "//drivers/TegraGM20B:deadline_lines.c",
+    "//drivers/TegraGM20B:deadline_stats.c",
+    "//drivers/TegraGM20B:hold.c",
+    "//drivers/TegraGM20B:hold_stats.c",
+    "switch_gpu_exec_channel.c",
+    "switch_gpu_exec_fixture.h",
+    "switch_gpu_exec_sched_driver.c",
+    "switch_gpu_exec_sched_harness.h",
+] + GPU_HEADERS
+
+[(
+    host_library(
+        name = "sched_driver" + suffix,
+        srcs = SCHED_DRIVER_SRCS,
+        c_std = "gnu11",
+        copts = copts + [
+            "-DSWITCH_MMIO_HOST_MODEL",
+            "-DSWITCH_LINUX_HOST_MODEL",
+        ],
+    ),
+    host_test(
+        name = "switch_gpu_exec_sched_%s_test" % variant,
+        srcs = [
+            "switch_gpu_exec_backing.cpp",
+            "switch_gpu_exec_backing.h",
+            "switch_gpu_exec_fixture.h",
+            "switch_gpu_exec_sched_harness.h",
+            "switch_gpu_exec_sched_kernel.cpp",
+            "switch_gpu_exec_sched_test.cpp",
+        ],
+        defines = ["SWITCH_EXEC_SCHED_DEBUG_PROBES=%d" % debug_probes],
+        deps = [
+            ":gpu_exec" + suffix,
+            ":sched_driver" + suffix,
+        ] + EXEC_COMMON_DEPS,
+    ),
+) for variant, suffix, copts, debug_probes in [
+    ("default_debug", "_default_debug", GPU_HOST_DEFAULT_DEBUG_COPTS, 1),
+    ("release", "_release", GPU_HOST_RELEASE_COPTS, 0),
+]]

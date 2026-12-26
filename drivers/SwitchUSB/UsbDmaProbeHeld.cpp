@@ -4,9 +4,11 @@
 // Maps and unmaps arrive from any work loop on any CPU, and the mapper's own-address path takes no lock, so neither
 // does this: a slot is claimed and freed by compare-and-swap on its state.
 #include "UsbDmaProbe.h"
+#include "../../kits/SwitchLock/SwitchLazySimpleLock.h"
 
-#if SWITCH_STATS_IO
+#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 #include "../TegraSMMU/TegraSMMU.h"
@@ -16,12 +18,6 @@ namespace {
 constexpr uint32_t kSlots = 128;
 constexpr uint32_t kClasses = 8;
 
-enum : uint32_t {
-    kFree,
-    kWriting,
-    kHeld
-};
-
 enum Path : uint32_t {
     kOwn,
     kWindow,
@@ -30,7 +26,7 @@ enum Path : uint32_t {
 };
 
 struct Slot {
-    uint32_t state;
+    bool held;
     Path path;
     bool cacheable;
     const IOMemoryDescriptor *memory;  // identity only
@@ -44,10 +40,16 @@ struct ClassCount {
     uint32_t modes;  // bit n: a map in cache mode n (kIOMemoryBufferCacheMask)
 };
 
+IOSimpleLock *gSlotsLock;
 Slot gSlots[kSlots];
 ClassCount gClasses[kClasses];
 uint32_t gMaps[kPaths], gUnmaps[kPaths];
 uint32_t gUntracked, gUnknownUnmaps;
+
+IOSimpleLock *slotsLock()
+{
+    return switch_lazy_simple_lock(gSlotsLock);
+}
 
 uint32_t cacheMode(IOMemoryDescriptor *memory)
 {
@@ -124,36 +126,49 @@ void heldMap(IOMemoryDescriptor *memory, uint64_t address, uint64_t pa, const ch
     const Path p = pathOf(path);
     __atomic_add_fetch(&gMaps[p], 1, __ATOMIC_RELAXED);
     const char *name = memory->getMetaClass()->getClassName();
+    const bool isCacheable = cacheable(memory);
     if (ClassCount *entry = classCount(name)) {
         __atomic_add_fetch(&entry->maps, 1, __ATOMIC_RELAXED);
         __atomic_or_fetch(&entry->modes, 1u << (cacheMode(memory) & 31u), __ATOMIC_RELAXED);
     }
-    for (Slot &slot : gSlots) {
-        uint32_t expected = kFree;
-        if (!__atomic_compare_exchange_n(&slot.state, &expected, kWriting, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-            continue;
-        slot.path = p;
-        slot.cacheable = cacheable(memory);
-        slot.memory = memory;
-        slot.address = address;
-        slot.pa = pa;
-        slot.className = name;
-        __atomic_store_n(&slot.state, kHeld, __ATOMIC_RELEASE);
+    IOSimpleLock *lock = slotsLock();
+    if (!lock) {
+        __atomic_add_fetch(&gUntracked, 1, __ATOMIC_RELAXED);
         return;
     }
-    __atomic_add_fetch(&gUntracked, 1, __ATOMIC_RELAXED);
+    const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(lock);
+    bool stored = false;
+    for (Slot &slot : gSlots) {
+        if (slot.held)
+            continue;
+        slot = {true, p, isCacheable, memory, address, pa, name};
+        stored = true;
+        break;
+    }
+    IOSimpleLockUnlockEnableInterrupt(lock, irq);
+    if (!stored)
+        __atomic_add_fetch(&gUntracked, 1, __ATOMIC_RELAXED);
 }
 
 void heldUnmap(const IOMemoryDescriptor *memory, uint64_t address)
 {
-    for (Slot &slot : gSlots) {
-        if (__atomic_load_n(&slot.state, __ATOMIC_ACQUIRE) != kHeld || slot.memory != memory || slot.address != address)
-            continue;
-        const Path p = slot.path;
-        const char *name = slot.className;
-        uint32_t expected = kHeld;
-        if (!__atomic_compare_exchange_n(&slot.state, &expected, kFree, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-            continue;
+    bool found = false;
+    Path p = kOwn;
+    const char *name = nullptr;
+    if (IOSimpleLock *lock = slotsLock()) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(lock);
+        for (Slot &slot : gSlots) {
+            if (!slot.held || slot.memory != memory || slot.address != address)
+                continue;
+            p = slot.path;
+            name = slot.className;
+            slot.held = false;
+            found = true;
+            break;
+        }
+        IOSimpleLockUnlockEnableInterrupt(lock, irq);
+    }
+    if (found) {
         __atomic_add_fetch(&gUnmaps[p], 1, __ATOMIC_RELAXED);
         if (ClassCount *entry = classCount(name))
             __atomic_add_fetch(&entry->unmaps, 1, __ATOMIC_RELAXED);
@@ -176,11 +191,15 @@ void usb_dma_probe_summary(const char *when)
         maps[p] = __atomic_load_n(&gMaps[p], __ATOMIC_RELAXED);
         unmaps[p] = __atomic_load_n(&gUnmaps[p], __ATOMIC_RELAXED);
     }
-    for (Slot &slot : gSlots) {
-        if (__atomic_load_n(&slot.state, __ATOMIC_ACQUIRE) != kHeld)
-            continue;
-        ++held[slot.path];
-        wrong += wrongToHold(slot) ? 1 : 0;
+    if (IOSimpleLock *lock = slotsLock()) {
+        const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(lock);
+        for (const Slot &slot : gSlots) {
+            if (!slot.held)
+                continue;
+            ++held[slot.path];
+            wrong += wrongToHold(slot) ? 1 : 0;
+        }
+        IOSimpleLockUnlockEnableInterrupt(lock, irq);
     }
     uint32_t intstatus = 0;
     uint32_t status = 0;

@@ -18,15 +18,10 @@ struct PosterTargetsTest: HWTest {
 
     static let targetPeaksOp: UInt32 = 1
 
-    func run(_ context: TestContext) async throws -> Outcome {
-        let panel = await MainActor.run { UIScreen.main.nativeBounds.size }
-        let width = Int(panel.width)
-        let height = Int(panel.height)
-        var metrics = Metrics()
-        metrics.set("panel", "\(width)x\(height)")
+    static func withPeaks(_ metrics: inout Metrics, _ body: ([TargetPeak], inout Metrics) -> Outcome) -> Outcome {
         guard let connection = GPUConnection() else { return .skip("no TegraGM20B connection", metrics) }
         let (kr, reply) = connection.call(
-            GPUPaths.method, GPUConnection.words([Self.targetPeaksOp, 0]), outputSize: GPUPaths.replySize
+            GPUPaths.method, GPUConnection.words([targetPeaksOp, 0]), outputSize: GPUPaths.replySize
         )
         guard kr == KERN_SUCCESS else {
             let why =
@@ -37,27 +32,37 @@ struct PosterTargetsTest: HWTest {
                     : "target peaks unreadable (\(GPUConnection.hex(kr)))"
             return .skip(why, metrics)
         }
-        let peaks = TargetPeak.parse(String(decoding: reply.prefix { $0 != 0 }, as: UTF8.self))
-        if let largest = peaks.first { metrics.set("largest", largest.text) }
-        metrics.set("owners", peaks.count)
-        metrics.set("peaks", peaks.isEmpty ? "-" : peaks.map(\.text).joined(separator: ","))
-        let posters = peaks.filter(\.isPoster)
-        metrics.set("posters", posters.isEmpty ? "-" : posters.map(\.text).joined(separator: ","))
-        guard !posters.isEmpty else {
-            return .skip(
-                "no poster process among the kernel's \(peaks.count) target peaks; its push scan reads one submission "
-                    +
-                    "in four per connection (TegraGM20BPushScanRun.cpp), so a poster that drew with few may be missing",
-                metrics
+        return body(TargetPeak.parse(String(decoding: reply.prefix { $0 != 0 }, as: UTF8.self)), &metrics)
+    }
+
+    func run(_ context: TestContext) async throws -> Outcome {
+        let panel = await MainActor.run { UIScreen.main.nativeBounds.size }
+        let width = Int(panel.width)
+        let height = Int(panel.height)
+        var metrics = Metrics()
+        metrics.set("panel", "\(width)x\(height)")
+        return Self.withPeaks(&metrics) { peaks, metrics in
+            if let largest = peaks.first { metrics.set("largest", largest.text) }
+            metrics.set("owners", peaks.count)
+            metrics.set("peaks", peaks.isEmpty ? "-" : peaks.map(\.text).joined(separator: ","))
+            let posters = peaks.filter(\.isPoster)
+            metrics.set("posters", posters.isEmpty ? "-" : posters.map(\.text).joined(separator: ","))
+            guard !posters.isEmpty else {
+                return .skip(
+                    "no poster process among the kernel's \(peaks.count) target peaks; its push scan reads one submission "
+                        +
+                        "in four per connection (TegraGM20BPushScanRun.cpp), so a poster that drew with few may be missing",
+                    metrics
+                )
+            }
+            return .judged(
+                posters.map {
+                    (
+                        "\($0.owner) drew a \($0.width)x\($0.height) image, past the panel",
+                        $0.fits(width: width, height: height)
+                    )
+                }, metrics
             )
         }
-        return .judged(
-            posters.map {
-                (
-                    "\($0.owner) drew a \($0.width)x\($0.height) image, past the panel",
-                    $0.fits(width: width, height: height)
-                )
-            }, metrics
-        )
     }
 }

@@ -266,8 +266,7 @@ static void switch_test_registration_resume(void)
         switch_test_home = 1;
         assert(!switch_test_run());
         assert(([switch_test_calls isEqual:@[
-            @"working:registration", @"validate-prepared", @"not-ready", @"register", @"working:runtime", @"runtime",
-            @"ready", @"complete"
+            @"working:registration", @"validate-prepared", @"not-ready", @"runtime", @"ready", @"register", @"complete"
         ]]));
     }
 
@@ -286,9 +285,21 @@ static void switch_test_registration_resume(void)
     assert(switch_test_run() == ECANCELED);
     assert(switch_test_receipt == SwitchMigrationFailed && [switch_test_phase isEqual:@"register-apps"] &&
            switch_test_recorded_error == ECANCELED && switch_test_attempt == 2);
+    assert(!switch_test_ready && [switch_test_calls containsObject:@"rollback"]);
     [switch_test_calls removeAllObjects];
     assert(switch_test_run() == ECANCELED);
     assert(([switch_test_calls isEqual:@[ @"not-ready" ]]));
+
+    // Integrity failure (e.g. tampered Sileo) during register-apps still fails closed and rolls back runtime.
+    switch_test_reset();
+    switch_test_failure = @"register";
+    switch_test_failure_code = EAUTH;
+    assert(switch_test_run() == EAUTH);
+    assert(switch_test_receipt == SwitchMigrationFailed && [switch_test_phase isEqual:@"register-apps"] &&
+           switch_test_recorded_error == EAUTH && !switch_test_ready);
+    assert([switch_test_calls containsObject:@"rollback"]);
+    assert(![NSFileManager.defaultManager
+        fileExistsAtPath:[switch_test_base stringByAppendingPathComponent:@"migration.pending"]]);
 }
 
 static void switch_test_interrupted_retries(void)
@@ -303,8 +314,8 @@ static void switch_test_interrupted_retries(void)
         switch_test_recorded_error = receipt == SwitchMigrationFailed ? ECANCELED : 0;
         assert(!switch_test_run());
         assert(([switch_test_calls isEqual:@[
-            @"working:preparation", @"packages", @"not-ready", @"working:native-migration", @"working:registration",
-            @"register", @"working:runtime", @"runtime", @"ready", @"complete"
+            @"working:preparation", @"packages", @"not-ready", @"working:native-migration", @"working:runtime",
+            @"runtime", @"ready", @"working:registration", @"register", @"complete"
         ]]));
         assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
         assert(![files fileExistsAtPath:pending]);
@@ -330,15 +341,18 @@ static void switch_test_interrupted_retries(void)
     switch_test_phase = @"runtime";
     switch_test_home = 1;
     assert(!switch_test_run());
-    assert(([switch_test_calls
-        isEqual:@[ @"working:runtime", @"validate-prepared", @"not-ready", @"runtime", @"ready", @"complete" ]]));
+    assert(([switch_test_calls isEqual:@[
+        @"working:runtime", @"validate-prepared", @"not-ready", @"runtime", @"ready", @"working:registration",
+        @"register", @"complete"
+    ]]));
     assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
 
     switch_test_reset(SwitchMigrationWorking);
     switch_test_phase = @"runtime";
     assert(!switch_test_run());
     assert(([switch_test_calls isEqual:@[
-        @"working:runtime", @"validate-prepared", @"not-ready", @"register", @"runtime", @"ready", @"complete"
+        @"working:runtime", @"validate-prepared", @"not-ready", @"runtime", @"ready", @"working:registration",
+        @"register", @"complete"
     ]]));
 
     switch_test_reset();
@@ -415,36 +429,70 @@ static void switch_test_interrupted_retries(void)
     assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
     assert(![files fileExistsAtPath:pending]);
 
-    // ETIMEDOUT during register-apps resumes at registration instead of re-extracting packages.
+    // ETIMEDOUT during register-apps keeps verified runtime/sshd alive, re-arms migration.pending, and resumes cleanly.
     switch_test_reset();
     switch_test_failure = @"register";
     switch_test_failure_code = ETIMEDOUT;
     assert(switch_test_run() == ETIMEDOUT);
     assert(switch_test_receipt == SwitchMigrationFailed && [switch_test_phase isEqual:@"register-apps"] &&
            switch_test_recorded_error == ETIMEDOUT && switch_test_attempt == 1);
+    assert(switch_test_ready && ![switch_test_calls containsObject:@"rollback"]);
+    assert([files fileExistsAtPath:pending]);
+    switch_test_failure = nil;
+    switch_test_ready = 0;
+    switch_test_home = 1;
+    [switch_test_calls removeAllObjects];
+    assert(!switch_test_run());
+    assert(([switch_test_calls isEqual:@[
+        @"working:registration", @"validate-prepared", @"not-ready", @"runtime", @"ready", @"register", @"complete"
+    ]]));
+    assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
+    assert(![files fileExistsAtPath:pending]);
+
+    // Repeated ETIMEDOUT in register-apps (including legacy failed register-apps 60 3) never fail-closes runtime.
+    switch_test_reset(SwitchMigrationFailed);
+    switch_test_phase = @"register-apps";
+    switch_test_recorded_error = ETIMEDOUT;
+    switch_test_attempt = switch_migration_max_attempts;
+    switch_test_failure = @"register";
+    switch_test_failure_code = ETIMEDOUT;
+    unlink(pending.fileSystemRepresentation);
+    assert(switch_test_run() == ETIMEDOUT);
+    assert(switch_test_receipt == SwitchMigrationFailed && [switch_test_phase isEqual:@"register-apps"] &&
+           switch_test_recorded_error == ETIMEDOUT && switch_test_attempt == switch_migration_max_attempts);
+    assert(switch_test_ready && ![switch_test_calls containsObject:@"rollback"]);
+    assert([files fileExistsAtPath:pending]);
+    switch_test_failure = nil;
+    switch_test_ready = 0;
+    [switch_test_calls removeAllObjects];
+    assert(!switch_test_run());
+    assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
+    assert(![files fileExistsAtPath:pending]);
+
+    // A runtime stage that used up the budget keeps the jobs it loaded and refreshes budget for registration.
+    switch_test_reset();
+    switch_test_expire_runtime = true;
+    assert(!switch_test_run());
+    assert(![switch_test_calls containsObject:@"rollback"]);
+    assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
+    assert(![files fileExistsAtPath:pending]);
+    switch_test_expire_runtime = false;
+
+    // ETIMEDOUT from the runtime stage re-arms migration.pending and resumes at runtime + registration.
+    switch_test_reset();
+    switch_test_failure = @"runtime";
+    switch_test_failure_code = ETIMEDOUT;
+    assert(switch_test_run() == ETIMEDOUT);
+    assert([switch_test_calls containsObject:@"rollback"]);
     assert([files fileExistsAtPath:pending]);
     switch_test_failure = nil;
     switch_test_home = 1;
     [switch_test_calls removeAllObjects];
     assert(!switch_test_run());
     assert(([switch_test_calls isEqual:@[
-        @"working:registration", @"validate-prepared", @"not-ready", @"register", @"working:runtime", @"runtime",
-        @"ready", @"complete"
+        @"working:runtime", @"validate-prepared", @"not-ready", @"runtime", @"ready", @"working:registration",
+        @"register", @"complete"
     ]]));
-    assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
-    assert(![files fileExistsAtPath:pending]);
-
-    // ETIMEDOUT during runtime re-arms migration.pending and resumes at runtime.
-    switch_test_reset();
-    switch_test_expire_runtime = true;
-    assert(switch_test_run() == ETIMEDOUT);
-    assert([files fileExistsAtPath:pending]);
-    switch_test_expire_runtime = false;
-    switch_test_home = 1;
-    [switch_test_calls removeAllObjects];
-    assert(!switch_test_run());
-    assert(([switch_test_calls
-        isEqual:@[ @"working:runtime", @"validate-prepared", @"not-ready", @"runtime", @"ready", @"complete" ]]));
     assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
     assert(![files fileExistsAtPath:pending]);
 
@@ -510,10 +558,10 @@ static void switch_test_transactions(void)
     switch_test_reset();
     assert(!switch_test_run());
     assert(([switch_test_calls isEqual:@[
-        @"working:preparation", @"packages", @"not-ready", @"working:native-migration", @"working:registration",
-        @"register", @"working:runtime", @"runtime", @"ready", @"complete"
+        @"working:preparation", @"packages", @"not-ready", @"working:native-migration", @"working:runtime", @"runtime",
+        @"ready", @"working:registration", @"register", @"complete"
     ]]));
-    assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready && switch_test_budget == 450000);
+    assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready && switch_test_budget == 600000);
     assert(![NSFileManager.defaultManager
         fileExistsAtPath:[switch_test_base stringByAppendingPathComponent:@"migration.pending"]]);
 
@@ -549,8 +597,8 @@ static void switch_test_transactions(void)
     switch_test_phase = @"native-migration";
     assert(!switch_test_run());
     assert(([switch_test_calls isEqual:@[
-        @"working:native-migration", @"validate-prepared", @"not-ready", @"working:registration", @"register",
-        @"working:runtime", @"runtime", @"ready", @"complete"
+        @"working:native-migration", @"validate-prepared", @"not-ready", @"working:runtime", @"runtime", @"ready",
+        @"working:registration", @"register", @"complete"
     ]]));
 
     switch_test_reset(SwitchMigrationWorking);
@@ -581,14 +629,14 @@ static void switch_test_transactions(void)
     switch_test_home = 1;
     assert(!switch_test_run());
     assert(([switch_test_calls isEqual:@[ @"validate", @"not-ready", @"runtime", @"ready" ]]));
-    assert(switch_test_budget == 450000);
+    assert(switch_test_budget == 600000);
     [switch_test_calls removeAllObjects];
     assert(!switch_test_run());
     assert(([switch_test_calls isEqual:@[ @"validate" ]]));
 
     switch_test_reset(SwitchMigrationComplete);
     assert(!switch_test_run());
-    assert(([switch_test_calls isEqual:@[ @"validate", @"not-ready", @"register", @"runtime", @"ready" ]]));
+    assert(([switch_test_calls isEqual:@[ @"validate", @"not-ready", @"runtime", @"ready", @"register" ]]));
 
     switch_test_reset(SwitchMigrationComplete);
     switch_test_recovery = 1;
@@ -625,7 +673,8 @@ static void switch_test_transactions(void)
     assert(([switch_test_calls isEqual:@[ @"not-ready" ]]));
 
     switch_test_reset();
-    switch_test_expire_runtime = true;
+    switch_test_failure = @"runtime";
+    switch_test_failure_code = ETIMEDOUT;
     assert(switch_test_run() == ETIMEDOUT && !switch_test_ready);
     assert([switch_test_calls containsObject:@"rollback"] && switch_test_receipt == SwitchMigrationFailed);
     assert(switch_test_budget == 15000);
@@ -700,14 +749,14 @@ static void switch_test_wait(bool replace, unsigned holdSeconds = 0)
     int status = 0;
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
     assert(switch_test_watches == (replace ? 2 : 1));
-    assert((switch_test_budgets == std::vector<unsigned>{450'000, 450'000}));
+    assert((switch_test_budgets == std::vector<unsigned>{600'000, 600'000, 600'000}));
     assert(switch_test_receipt == SwitchMigrationComplete && switch_test_ready);
     assert([NSFileManager.defaultManager fileExistsAtPath:switch_test_marker]);
     assert(![NSFileManager.defaultManager
         fileExistsAtPath:[switch_test_base stringByAppendingPathComponent:@"migration.native"]]);
     assert(([switch_test_calls isEqual:@[
-        @"working:preparation", @"packages", @"not-ready", @"working:native-migration", @"working:registration",
-        @"register", @"working:runtime", @"runtime", @"ready", @"complete"
+        @"working:preparation", @"packages", @"not-ready", @"working:native-migration", @"working:runtime", @"runtime",
+        @"ready", @"working:registration", @"register", @"complete"
     ]]));
 }
 

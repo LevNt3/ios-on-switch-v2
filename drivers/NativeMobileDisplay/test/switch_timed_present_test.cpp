@@ -21,9 +21,9 @@ constexpr uint64_t kPeriod = 16667, kHorizon = 1000000;  // microsecond ticks ke
 constexpr uint64_t kFrameEnd = 1000000;
 
 Clock at(uint64_t now, uint64_t asleep = 0, uint64_t lastFrameEnd = kFrameEnd, uint64_t accepted = 0,
-         bool phasedOrdinary = false)
+         bool phasedOrdinary = false, bool periodCalibrated = true)
 {
-    return {now, now + asleep, lastFrameEnd, kPeriod, kHorizon, accepted, phasedOrdinary};
+    return {now, now + asleep, lastFrameEnd, kPeriod, kHorizon, accepted, phasedOrdinary, periodCalibrated};
 }
 
 TEST(TimedPresent, NoTargetOrAPastOneIsDue)
@@ -54,47 +54,150 @@ TEST(TimedPresent, AcceptanceTimeDoesNotMoveAPhasedSwap)
     }
 }
 
-// Decided without a phase (the frame ends were masked), a swap stamped for the next vsync (within a period and the wake
-// jitter of its acceptance) is the render server's ordinary frame and goes at once (OrdinaryUnphased); without an
-// acceptance time it waits for a frame end to learn the phase from.
+// Decided without any phase (before the first frame end, after power-off/SC7, or past the extrapolation ceiling),
+// a swap stamped for the next vsync goes at once (OrdinaryUnphased); otherwise it waits for a frame end.
 TEST(TimedPresent, AnUnphasedOrdinaryFrameGoesAtOnce)
 {
     EXPECT_FALSE(switch_timed_present::due(Decision::Early));
     EXPECT_FALSE(switch_timed_present::due(Decision::NeedsPhase));
-    const uint64_t stale = kFrameEnd + 10 * kPeriod + 1500;
+    const uint64_t stale = kFrameEnd + switch_timed_present::kMaxPhaseAgePeriods * kPeriod + 1500;
     EXPECT_EQ(decide(stale + kPeriod, at(stale, 0, kFrameEnd, stale - 200)), Decision::OrdinaryUnphased);
     EXPECT_TRUE(switch_timed_present::due(Decision::OrdinaryUnphased));
     EXPECT_EQ(decide(stale + kPeriod, at(stale)), Decision::NeedsPhase);
     EXPECT_EQ(decide(stale + 3 * kPeriod, at(stale, 0, kFrameEnd, stale - 200)), Decision::NeedsPhase);
+    EXPECT_EQ(decide(stale + kPeriod, at(stale, 0, 0, stale - 200)), Decision::OrdinaryUnphased);
+    EXPECT_EQ(decide(stale + 3 * kPeriod, at(stale, 0, 0, stale - 200)), Decision::NeedsPhase);
 }
 
-// The first swap after an idle stretch: stamped two frame ends ahead and accepted 12 ms into the period, it waits a
-// frame end for the phase instead of going a period early (the start-of-burst skip, review-display item 2).
-TEST(TimedPresent, AnIdleLeadTwoSwapWaitsForThePhase)
+// Wake from idle with FRAME_END masked: extrapolate the VSync grid from lastFrameEnd within the drift-safe window so
+// an ordinary next-vsync swap flips immediately with no +16.67 ms NeedsPhase stall, while a lead-2 swap holds cleanly.
+TEST(TimedPresent, WakeFromIdleExtrapolatesPhaseWithoutDroppingAFrame)
 {
-    const uint64_t tick = kFrameEnd + 10 * kPeriod, accepted = tick + 12000;
-    EXPECT_EQ(decide(tick + 2 * kPeriod, at(accepted + 100, 0, kFrameEnd, accepted)), Decision::NeedsPhase);
-    // A stamp for the next vsync goes at once: under half a period away, or the render server's ordinary frame.
-    EXPECT_EQ(decide(tick + kPeriod, at(accepted + 100, 0, kFrameEnd, accepted)), Decision::Due);
-    const uint64_t early = tick + 3000;
-    EXPECT_EQ(decide(tick + kPeriod, at(early + 100, 0, kFrameEnd, early)), Decision::OrdinaryUnphased);
+    for (uint64_t idlePeriods : {2ULL, 10ULL, 60ULL, switch_timed_present::kMaxPhaseAgePeriods - 1}) {
+        const uint64_t tick = kFrameEnd + idlePeriods * kPeriod;
+        // Early and late in the period (outside the small boundary uncertainty band), next-vsync is Due and lead-2 is Early.
+        for (uint64_t into : {1000ULL, 3000ULL, 9000ULL, 12000ULL, 15500ULL}) {
+            const uint64_t now = tick + into;
+            EXPECT_EQ(decide(tick + kPeriod, at(now, 0, kFrameEnd)), Decision::Due) << idlePeriods << ":" << into;
+            EXPECT_EQ(decide(tick + 2 * kPeriod, at(now, 0, kFrameEnd, now - 100)), Decision::Early)
+                << idlePeriods << ":" << into;
+        }
+    }
 }
 
-// A frame end the filter stamped after the clock was read is taken as now, not as a lost phase.
+// After extrapolating on wake from idle, the first unmasked FRAME_END (even slightly drifted) re-syncs smoothly.
+TEST(TimedPresent, FirstUnmaskedFrameEndResyncsExtrapolatedPhaseSmoothly)
+{
+    const uint64_t tick = kFrameEnd + 100 * kPeriod;
+    const uint64_t target = tick + 2 * kPeriod;
+    // Accepted at tick + 3 ms: extrapolated nextFrameEnd is tick + kPeriod, so target (tick + 2*kPeriod) is Early.
+    EXPECT_EQ(decide(target, at(tick + 3000, 0, kFrameEnd, tick + 2800)), Decision::Early);
+    // First unmasked FRAME_END arrives 400 us late at tick + kPeriod + 400: re-synced phase makes target Due.
+    const uint64_t realFrameEnd = tick + kPeriod + 400;
+    EXPECT_EQ(decide(target, at(realFrameEnd + 80, 0, realFrameEnd)), Decision::Due);
+    // And the next swap targeting tick + 3*kPeriod holds cleanly on the real grid.
+    EXPECT_EQ(decide(tick + 3 * kPeriod, at(realFrameEnd + 2000, 0, realFrameEnd)), Decision::Early);
+}
+
+// A frame end the filter stamped after the clock was read (or a 650 us active-scanout phase lead) keeps the period grid.
 TEST(TimedPresent, AFrameEndNewerThanNowIsNow)
 {
     const uint64_t now = kFrameEnd + 3 * kPeriod + 12000;
     EXPECT_EQ(decide(now + 2 * kPeriod, at(now, 0, now + 40, now - 200)), Decision::Early);
+    const uint64_t phaseLead = 650;
+    const uint64_t fe = kFrameEnd + 4 * kPeriod;
+    const uint64_t phaseBase = fe + phaseLead;
+    // Inside the vertical blanking window (fe + 200 us < phaseBase): next active scanout is phaseBase + kPeriod.
+    EXPECT_EQ(decide(phaseBase + kPeriod, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Due);
+    EXPECT_EQ(decide(phaseBase + 2 * kPeriod, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Early);
+    EXPECT_EQ(decide(phaseBase + 2 * kPeriod - kPeriod / 8, at(fe + 200, 0, phaseBase, fe + 100)), Decision::Due);
 }
 
-// The phase holds for two periods of frame ends and is lost at the second; the next frame end regains it.
-TEST(TimedPresent, ThePhaseIsLostAtTwoPeriodsAndRegainedAtTheNextFrameEnd)
+// Extrapolation holds up to kMaxPhaseAgePeriods and falls back to NeedsPhase past it (and inside the small boundary
+// uncertainty guard) until the next real hardware frame end arrives.
+TEST(TimedPresent, ExtrapolatedPhaseExpiresAtMaxAgeAndRegainsAtNextFrameEnd)
 {
-    const uint64_t target = kFrameEnd + 4 * kPeriod;
-    const uint64_t before = kFrameEnd + 2 * kPeriod - 1, at2 = kFrameEnd + 2 * kPeriod;
-    EXPECT_EQ(decide(target, at(before)), Decision::Early);
-    EXPECT_EQ(decide(target, at(at2)), Decision::NeedsPhase);
-    EXPECT_EQ(decide(target, at(at2 + kPeriod + 50, 0, at2 + kPeriod)), Decision::Due);
+    EXPECT_LE(switch_timed_present::kMaxPhaseAgePeriods, 180u);
+    const uint64_t limit = kFrameEnd + switch_timed_present::kMaxPhaseAgePeriods * kPeriod;
+    const uint64_t target = limit + 2 * kPeriod;
+    EXPECT_EQ(decide(target, at(limit - 2000)), Decision::Early);
+    EXPECT_EQ(decide(target, at(limit - 1)), Decision::NeedsPhase);
+    EXPECT_EQ(decide(target, at(limit)), Decision::NeedsPhase);
+    EXPECT_EQ(decide(target, at(limit + kPeriod + 50, 0, limit + kPeriod)), Decision::Due);
+}
+
+TEST(TimedPresent, UncalibratedPeriodBoundsExtrapolationTightly)
+{
+    const uint64_t uncalLimit = kFrameEnd + switch_timed_present::kUncalibratedMaxPhaseAgePeriods * kPeriod;
+    const uint64_t target = uncalLimit + 2 * kPeriod;
+    EXPECT_EQ(decide(target, at(uncalLimit - 2000, 0, kFrameEnd, 0, false, false)), Decision::Early);
+    EXPECT_EQ(decide(target, at(uncalLimit + 2000, 0, kFrameEnd, 0, false, false)), Decision::NeedsPhase);
+    const uint64_t now = uncalLimit + 2000;
+    EXPECT_EQ(decide(now + kPeriod, at(now, 0, kFrameEnd, now - 200, false, false)), Decision::OrdinaryUnphased);
+}
+
+TEST(TimedPresent, BoundaryUncertaintyGuardPreventsPrematurePresentAtTimeRelease)
+{
+    constexpr uint64_t kTruePeriod = 16683;
+    constexpr uint64_t kEstPeriod = 16680;
+    const uint64_t realFrameEnd = kFrameEnd + 100 * kTruePeriod;
+    const uint64_t now = realFrameEnd - 150;
+    const uint64_t explicitTarget = realFrameEnd + kTruePeriod + 2000;
+    const Clock c = {now, now, kFrameEnd, kEstPeriod, kHorizon, now - 200, false, true};
+    EXPECT_EQ(decide(explicitTarget, c), Decision::NeedsPhase);
+    EXPECT_EQ(decide(realFrameEnd + kTruePeriod - 150, c), Decision::OrdinaryUnphased);
+}
+
+TEST(TimedPresent, PeriodEstimatorCancelsIrqJitterAndTracksTrueHardwareRate)
+{
+    constexpr uint64_t kNominal = 16667;
+    constexpr uint64_t kTruePeriod = 16683;
+    switch_timed_present::PeriodEstimator est;
+    uint64_t last = 0;
+    uint64_t base = 1000000;
+    const uint64_t jitter[] = {10, 180, 45, 310, 20, 95, 260, 15, 400, 30, 140, 220};
+    for (unsigned i = 0; i < 140; ++i) {
+        const uint64_t now = base + i * kTruePeriod + jitter[i % (sizeof(jitter) / sizeof(jitter[0]))];
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    ASSERT_NE(est.measured, 0u);
+    const uint64_t err = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(err, 2u) << "measured=" << est.measured << " true=" << kTruePeriod;
+
+    const uint64_t saved = est.measured;
+    const uint64_t wake = last + 200 * kTruePeriod;
+    EXPECT_FALSE(est.observe(wake, last, kNominal));
+    EXPECT_EQ(est.measured, saved);
+    EXPECT_EQ(est.spanCount, 0u);
+}
+
+TEST(TimedPresent, PeriodEstimatorBootstrapsWithinShortBurstAndRefinesAt64Frames)
+{
+    constexpr uint64_t kNominal = 16667;
+    constexpr uint64_t kTruePeriod = 16684;
+    switch_timed_present::PeriodEstimator est;
+    uint64_t last = 0;
+    uint64_t base = 500000;
+    for (unsigned i = 0; i <= switch_timed_present::kInitialPeriodSpanFrames; ++i) {
+        const uint64_t now = base + i * kTruePeriod + (i % 3) * 15;
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    ASSERT_NE(est.measured, 0u) << "must publish calibrated period within a 0.5 s burst";
+    const uint64_t initialErr = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(initialErr, 4u);
+    EXPECT_FALSE(est.refined);
+
+    for (unsigned i = switch_timed_present::kInitialPeriodSpanFrames + 1; i <= switch_timed_present::kPeriodSpanFrames;
+         ++i) {
+        const uint64_t now = base + i * kTruePeriod + (i % 3) * 15;
+        est.observe(now, last, kNominal);
+        last = now;
+    }
+    EXPECT_TRUE(est.refined);
+    const uint64_t refinedErr = est.measured > kTruePeriod ? est.measured - kTruePeriod : kTruePeriod - est.measured;
+    EXPECT_LE(refinedErr, 2u);
 }
 
 // 21H461 keeps the ordinary-frame clause (kPhasedOrdinary): a phased swap within 1.5 periods of its acceptance goes at
@@ -105,7 +208,7 @@ TEST(TimedPresent, The21H461ClauseIsKeptWhereItIsAsked)
     EXPECT_EQ(decide(tick + kPeriod, at(now, 0, kFrameEnd, accepted, true)), Decision::Ordinary);
     EXPECT_TRUE(switch_timed_present::due(Decision::Ordinary));
     EXPECT_EQ(decide(tick + kPeriod, at(now, 0, kFrameEnd, accepted, false)), Decision::Early);
-    const uint64_t idle = kFrameEnd + 10 * kPeriod, late = idle + 12000;
+    const uint64_t idle = kFrameEnd + switch_timed_present::kMaxPhaseAgePeriods * kPeriod, late = idle + 12000;
     EXPECT_EQ(decide(idle + 2 * kPeriod, at(late + 100, 0, kFrameEnd, late, true)), Decision::OrdinaryUnphased);
 }
 
@@ -140,6 +243,28 @@ TEST(TimedPresent, ConsecutiveFramesLatchOnePeriodApartAtEitherLead)
     }
 }
 
+// 24B119 IOMFBDisplay::finish_update stamps F(k+2) - 0.125*P when free_pages == 1 (presentation_latency == 1*P).
+// Flipping those stamps at F(k+1) breaks the 2-frame latch-up without disturbing explicit F(k+2)+ targets or 21H461.
+TEST(TimedPresent, PresentationLatencyLeadTwoStampFlipsAtNextFrameEnd)
+{
+    const uint64_t accepts[] = {2500, 9500, 3000, 12000, 4000, 15000, 8500, 6800};
+    for (unsigned k = 0; k < sizeof(accepts) / sizeof(accepts[0]); ++k) {
+        const uint64_t frameEnd = kFrameEnd + k * kPeriod;
+        const uint64_t now = frameEnd + accepts[k];
+        const uint64_t latencyStamp = frameEnd + 2 * kPeriod - kPeriod / 8;
+        EXPECT_EQ(decide(latencyStamp, at(now, 0, frameEnd, now - 200, false)), Decision::Due) << k;
+        // Explicit CAMetalDisplayLink / presentAtTime: targets clamp to >= F(k+2) + 100 us and stay Early.
+        const uint64_t explicitLead2 = frameEnd + 2 * kPeriod + 100;
+        EXPECT_EQ(decide(explicitLead2, at(now, 0, frameEnd, now - 200, false)), Decision::Early) << k;
+        const uint64_t explicitLead3 = frameEnd + 3 * kPeriod;
+        EXPECT_EQ(decide(explicitLead3, at(now, 0, frameEnd, now - 200, false)), Decision::Early) << k;
+    }
+    // 21H461 (phasedOrdinary = true) keeps its acceptance-based Ordinary/Early behavior unchanged.
+    const uint64_t earlyNow = kFrameEnd + 2000;
+    const uint64_t latencyStamp = kFrameEnd + 2 * kPeriod - kPeriod / 8;
+    EXPECT_EQ(decide(latencyStamp, at(earlyNow, 0, kFrameEnd, earlyNow - 200, true)), Decision::Early);
+}
+
 // The display counts a swap the unphased clause let go once (debug kernels), when the kick takes it: a kick that
 // defers it for another reason asks the gate again, which must not count it twice.
 // The gate's answer is what kickAtIdleFrameEnd reads (headHeldForTime), set from the decision before the due return,
@@ -152,6 +277,8 @@ TEST(TimedPresentSource, TheGateRecordsItsAnswerForTheFrameEndKick)
                             "if (switch_timed_present::due(decision)) return false;"));
     EXPECT_TRUE(gate.before("const uint64_t lastFrameEnd = __atomic_load_n(&feStamp", "mach_absolute_time()"));
     EXPECT_TRUE(CodeText(source).has("static constexpr bool kPhasedOrdinary = false;"));
+    EXPECT_TRUE(gate.has("measuredPeriod != 0"));
+    EXPECT_TRUE(CodeText(SourceText("../SwitchFrameEndDisplay.h")).has("fePeriodEstimator.observe("));
     EXPECT_TRUE(
         Block(SourceText("../NativeLegacyDisplay.cpp"), "void noteFrameInfoTaken(").has("headHeldForTime = false;"));
 }
@@ -183,11 +310,10 @@ TEST(TimedPresent, HalfAPeriodDecidesWhichFrameEnd)
     EXPECT_EQ(decide(kFrameEnd + kPeriod + kPeriod / 2 + 1, at(now)), Decision::Early);
 }
 
-// Frame ends masked while idle leave the last stamp stale: a future target waits for a fresh one rather than guess the
-// phase, and a target within half a period of now needs no phase at all.
+// With no lastFrameEnd (boot / post-SC7) or past kMaxPhaseAgePeriods, a future target waits for a fresh frame end.
 TEST(TimedPresent, AStaleFrameEndAsksForTheNextOne)
 {
-    const uint64_t now = kFrameEnd + 10 * kPeriod + 3000;
+    const uint64_t now = kFrameEnd + switch_timed_present::kMaxPhaseAgePeriods * kPeriod + 3000;
     EXPECT_EQ(decide(now + 3 * kPeriod, at(now)), Decision::NeedsPhase);
     EXPECT_EQ(decide(now + kPeriod / 2, at(now)), Decision::Due);
     EXPECT_EQ(decide(now + 3 * kPeriod, at(now, 0, 0)), Decision::NeedsPhase);

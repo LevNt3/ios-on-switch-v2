@@ -1622,6 +1622,9 @@ fn finish(
         .into());
     }
 
+    if cx.inputs.mask_grid && stage == Stage::Kernel {
+        cx.push.insert(PushField::DispatchRegion);
+    }
     let placement = push::place(stage, &cx.push);
     access::accept_placement(&cx, &placement)?;
 
@@ -1631,7 +1634,12 @@ fn finish(
     // selects.
     let model = &p.fields().subgroup;
     let variant = cx.inputs.emulated_simdgroups && stage == Stage::Kernel;
-    let tier = if variant || (cx.entry.lockstep.emulated && stage == Stage::Kernel) {
+    let sm53_partial = simd::sm53_direct_partial(&cx)
+        && subgroup::tier(&cx.simd, stage, model) == Ok(Tier::Direct);
+    let tier = if sm53_partial {
+        cx.facts.insert(RuntimeFact::EmulatedSimdgroups);
+        Tier::Direct
+    } else if variant || (cx.entry.lockstep.emulated && stage == Stage::Kernel) {
         if variant {
             cx.facts.insert(RuntimeFact::EmulatedSimdgroups);
         }
@@ -1660,21 +1668,41 @@ fn finish(
             m,
         )?;
     }
-    if let Some(u) = &uniformity {
-        m.release(u.ledger_bytes());
-    }
     // A fragment function's group operations run full quads, as Metal runs its helpers.
     simd::full_quads(&mut cx)?;
+    let base_req = subgroup::requirement(tier, stage, &p.fields().subgroup);
     let requirement = SubgroupRequirement {
         // A vertex function's subgroups its driver runs as Metal does without the stage listed: its
         // module needs that fact in place of the stage.
         metal_vertex_simdgroups: cx.families.simd.prefix_lane,
-        ..subgroup::requirement(tier, stage, &p.fields().subgroup)
+        full_subgroups: if sm53_partial {
+            false
+        } else {
+            base_req.full_subgroups
+        },
+        local_size_multiple: if sm53_partial {
+            1
+        } else {
+            base_req.local_size_multiple
+        },
+        ..base_req
     };
+    texture::slice_coop::plan_cooperative(
+        &mut cx,
+        &mut sel.strategy,
+        &mut sel.cross,
+        uniformity.as_ref(),
+        m,
+    )?;
     let dispatch = match stage {
-        Stage::Kernel | Stage::Object | Stage::Mesh => Some(dispatch::plan_kernel(&mut cx, tier)?),
+        Stage::Kernel | Stage::Object | Stage::Mesh => {
+            Some(dispatch::plan_kernel(&mut cx, tier, uniformity.as_ref(), m)?)
+        }
         Stage::Vertex | Stage::Fragment => None,
     };
+    if let Some(u) = &uniformity {
+        m.release(u.ledger_bytes());
+    }
 
     // The instructions the default presence specialization never runs, for the census alone.
     cx.families.texture.absent_arm =
@@ -1726,6 +1754,10 @@ fn finish(
     }
     if dispatch.as_ref().is_some_and(|d| d.folded_groups) {
         estimate.add(dispatch::FOLDED_GROUPS_WORDS);
+    }
+    if let Some(d) = dispatch.as_ref().filter(|d| d.mask_grid) {
+        estimate.add(dispatch::MASK_GRID_WORDS);
+        estimate.add(dispatch::MASK_GUARD_WORDS.saturating_mul(d.masked_guards.len() as u64));
     }
     estimate.add(tessellation::estimate_words(&cx.families.tessellation));
     estimate.add(

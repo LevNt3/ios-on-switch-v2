@@ -29,6 +29,17 @@ static_assert(charge::pdInputLimit(15000, 3000) == 1200);
 static_assert(charge::kThermalRatePercent[0] == 100 && charge::kThermalRatePercent[1] == 70 &&
               charge::kThermalRatePercent[2] == 50 && charge::kThermalRatePercent[3] == 30);
 
+// [IOS-TIER]: no usable input is tier 0; a USB host port (2.5 W) and a 5 V 1.5 A port (7.5 W) are slow chargers;
+// 5 V 2 A (10 W) and the 15 V 1.2 A contract (18 W) feed the full 8.6 W charge rate.
+static_assert(charge::kFullChargeMilliwatts == 8617);
+static_assert(charge::adapterPowerTier(0, 0) == charge::kAdapterTierNone);
+static_assert(charge::adapterPowerTier(5000, 0) == charge::kAdapterTierNone);
+static_assert(charge::adapterPowerTier(5000, 500) == charge::kAdapterTierSlow);
+static_assert(charge::adapterPowerTier(5000, 1500) == charge::kAdapterTierSlow);
+static_assert(charge::adapterPowerTier(5000, 2000) == charge::kAdapterTierFull);
+static_assert(charge::adapterPowerTier(15000, 1200) == charge::kAdapterTierFull);
+static_assert(charge::adapterPowerTier(charge::kPdMaxMillivolts, charge::kPdMaxMilliamps) == charge::kAdapterTierFull);
+
 // The checks above are the test; this TEST makes the binary report them as run.
 TEST(SwitchChargePolicy, LimitsAreTheCitedOnes)
 {

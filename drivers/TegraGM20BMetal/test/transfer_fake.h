@@ -25,7 +25,8 @@ struct FakeGpu {
     TegraGM20BAbiFence fence{};
     TegraGM20BAbiFenceSemantic semantic{};
     std::mutex lock;  // held through each kernel call but its hook (onWait, onClose): a test's threads call in at once
-    uint32_t sequence = 0, allocations = 0, waits = 0, submissions = 0, set = 0, registrations = 0, channelAsks = 0;
+    uint32_t sequence = 0, allocations = 0, readbackAllocations = 0, waits = 0, submissions = 0, set = 0,
+             registrations = 0, channelAsks = 0;
     uint64_t handle = 0;
     bool reject = false, completeOnSubmit = false, refuseWait = false, refuseChannel = false;
     uint32_t channelEpoch = 0;  // TegraGM20BChannelEpochWord as the fence page holds it
@@ -133,9 +134,14 @@ bool Kernel::alloc(uint64_t bytes, bool coherent, Bo &bo, uint32_t, uint64_t, bo
                    uint64_t, bool)
 {
     std::lock_guard<std::mutex> l(fake->lock);
-    EXPECT_TRUE(coherent);
-    EXPECT_TRUE(gpuVolatile);
-    EXPECT_TRUE(control);
+    if (control) {
+        EXPECT_TRUE(coherent);
+        EXPECT_TRUE(gpuVolatile);
+    } else {
+        EXPECT_FALSE(coherent);
+        EXPECT_FALSE(gpuVolatile);
+        ++fake->readbackAllocations;
+    }
     const uint64_t handle = ++fake->handle;
     auto memory = std::make_unique<uint8_t[]>(bytes);
     bo = {};

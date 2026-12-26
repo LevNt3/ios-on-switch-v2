@@ -4,13 +4,14 @@
 // instead of one use each. The kernel keeps out (and later takes out) what another process, engine or a CPU lease or
 // CpuComplete reaches; that BO stays a use of every job that touches it.
 //
-// Registration (add, promote, a member's free, renew) serializes kernel set updates through a single-owner `syncing_`
-// state while dropping `lock_` across ResourceSetCreate and ResourceSetRelease ioctls, so view(), leaving() and
-// addLater() never stall behind the kernel. Submitters never take `lock_` while the set is unchanged: each keeps a
-// SetView, refreshed when the version moved. The set hears every free of its kernel (Kernel::free, FreeObserver), whoever
-// frees the BO: a member leaves the list and every view before its handle dies and its VA is given back, so no view names
-// an address another BO may be bound at next and no registration names a BO the kernel no longer holds. The kernel keeps
-// the set's pending jobs as its users.
+// Registration (add, promote, a member's free, renew) has one owner at a time, the holder of `syncLock_`, while `lock_`
+// is dropped across ResourceSetCreate and ResourceSetRelease, so view(), leaving() and addLater() never stall behind
+// the kernel. add, addPending and left never wait for another thread's registration: what arrives during one joins it
+// (named by every job until the owner's last round takes it in) or is left to the owner. Submitters never take `lock_`
+// while the set is unchanged: each keeps a SetView, refreshed when the version moved. The set hears every free of its
+// kernel (Kernel::free, FreeObserver), whoever frees the BO: a member leaves the list and every view before its handle
+// dies and its VA is given back, so no view names an address another BO may be bound at next and no registration names
+// a BO the kernel no longer holds. The kernel keeps the set's pending jobs as its users.
 #pragma once
 #include "lock.h"
 #include <atomic>
@@ -42,6 +43,9 @@ struct SetView {
     uint32_t removals = 0;           // members gone so far (freed, or taken out by the kernel)
     std::vector<SetMember> members;  // by va
     std::vector<SetMember> outside;  // `always` BOs the kernel keeps out of the set: a use of every job
+    // BOs joined another owner's registration are among `outside`: a job names the set then, so that registration's
+    // replace answers it NotReady (renewed) rather than refusing a use of what just became a member
+    bool joining = false;
     // Why submitInSet's job was not submitted, when it was the set: its generation had ended and the kernel refused to
     // make it again (the member and the reason). Empty otherwise; each submitInSet sets it.
     std::string refused;
@@ -62,7 +66,29 @@ struct SetView {
     } useCache;
 
     // The member [va, va + bytes) lies in, else null
-    const SetMember *find(uint64_t va, uint64_t bytes) const;
+    const SetMember *find(uint64_t va, uint64_t bytes) const
+    {
+        const size_t n = members.size();
+        const uint32_t h0 = findHint_[0];
+        if (__builtin_expect(h0 < n, 1)) {
+            const SetMember &m = members[h0];
+            if (va >= m.va && va - m.va < m.bytes && bytes <= m.bytes - (va - m.va))
+                return &m;
+        }
+        const uint32_t h1 = findHint_[1];
+        if (__builtin_expect(h1 < n && h1 != h0, 1)) {
+            const SetMember &m = members[h1];
+            if (va >= m.va && va - m.va < m.bytes && bytes <= m.bytes - (va - m.va)) {
+                findHint_[1] = h0;
+                findHint_[0] = h1;
+                return &m;
+            }
+        }
+        return findSlow(va, bytes);
+    }
+
+    const SetMember *findSlow(uint64_t va, uint64_t bytes) const;
+    mutable uint32_t findHint_[2] = {0, 0};
 
     bool holds(uint64_t va, uint64_t bytes) const
     {
@@ -74,7 +100,13 @@ struct SetView {
         return bo.handle && holds(bo.vaBase ? bo.vaBase : bo.va, bo.bytes);
     }
 
-    bool named(uint64_t handle) const;
+    const SetMember *findHandle(uint64_t handle) const;
+    uint32_t handleAccess(uint64_t handle) const;
+
+    bool named(uint64_t handle) const
+    {
+        return findHandle(handle) != nullptr;
+    }
 };
 
 class ResourceSet final : public FreeObserver {
@@ -98,10 +130,15 @@ public:
         return add(k, {{&bo, access}}, always);
     }
 
+    // Registers an additional VA alias of an existing BO without a kernel round-trip when its handle is already
+    // registered with at least `access` (or still waiting in `pending_` from addLater).
+    bool addAlias(Kernel &k, const Bo &bo, uint32_t access);
+
     // As add, made at the encoding thread's next Device::begin (addPending) instead of on the caller: a set made again on
     // another thread mid-frame ends its generation under an open command buffer, and the ResourceSetCreate is what an
     // unpark paid on the caller. Until then each BO is named per job by address, as any BO outside the set is.
     void addLater(std::initializer_list<Candidate> candidates);
+    void addLater(const Candidate *first, const Candidate *last);
     // The adds addLater kept, as one add: the encoding thread's, between command buffers
     void addPending(Kernel &k);
 
@@ -109,6 +146,12 @@ public:
     // may lease them, so a CPU read lease of a member the GPU never wrote does not wait for the set's jobs.
     void promote(Kernel &k, uint64_t handle);
     void remove(Kernel &k, const std::vector<uint64_t> &handles);
+    void noteHostWrite(uint64_t handle);
+
+    uint64_t hostWriteGen() const
+    {
+        return hostWriteGen_.load(std::memory_order_acquire);
+    }
 
     // Kernel::free of a BO (the kernel this set registers with observes frees through it): a member leaves the list and
     // every view, then, once the BO is gone, the set is made again without it.
@@ -141,30 +184,43 @@ public:
 private:
     class SyncGuard;
 
-    void waitSyncLocked(std::unique_lock<gm20b::Mutex> &l);
+    void joinLocked(const Candidate *first, const Candidate *last, bool always);
+    void foldLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k);
     bool syncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, std::vector<SetMember> &trial, const char *when);
     bool refusedLocked(const std::vector<TegraGM20BAbiSurfaceUse> &uses, std::vector<SetMember> &trial,
                        const char *when, bool again);
     void leaveAllLocked(const std::vector<SetMember> &trial);
     static void insertInto(std::vector<SetMember> &list, const Bo &bo, uint32_t access, bool always);
+    static void insertMemberInto(std::vector<SetMember> &list, const SetMember &member);
+    void appendExcludedLocked(std::vector<SetMember> &trial) const;
     bool eraseLocked(uint64_t handle);
 
     bool addSyncLocked(std::unique_lock<gm20b::Mutex> &l, Kernel &k, const Candidate *first, const Candidate *last,
                        bool always, const char *when);
     void dropPendingLocked(uint64_t handle);
 
+    // Taken before lock_. A lock, not a flag waited on: the kernel refuses a job use of a set member and can only
+    // replace a set's whole list, so a promotion or a renewal must exclude other registrations; and their owner is
+    // inside a kernel call, so a waiter on the frame path must be able to lend it its priority (os_unfair_lock's owner
+    // is the kernel's to see)
+    gm20b::UnfairMutex syncLock_;
     mutable gm20b::Mutex lock_;
-    gm20b::CondVar syncDone_;
-    bool syncing_ = false;
-    uint32_t syncWaiters_ = 0;
+    bool syncing_ = false;  // syncLock_'s owner is registering (under lock_)
+    // A member's free whose left() found an owner not registering: that owner's last round makes the set again
+    bool leftPending_ = false;
     std::vector<uint64_t> leftDuringSync_;
+    // Added during another owner's registration: every job's use until a round takes it in
+    std::vector<SetMember> joined_;
     std::vector<SetMember> members_;                // by va
+    std::vector<SetMember> excluded_;               // temporarily CPU-leased members eligible for re-admission
+    std::vector<uint64_t> pendingHostWrites_;       // BOs written under a CPU lease; L2-invalidated on re-admission
     std::vector<std::pair<Bo, uint32_t>> pending_;  // addLater's, under lock_
     std::atomic<bool> hasPending_{false};
     std::vector<SetMember> outside_;
     uint32_t set_ = 0, generation_ = 0, removals_ = 0;
     const volatile uint32_t *mirror_ = nullptr;
     std::atomic<uint32_t> version_{0};
+    std::atomic<uint64_t> hostWriteGen_{0};
     std::string refusal_, lastRefusal_;
     std::atomic<uint32_t> refusals_{0}, rebuilds_{0};
 };

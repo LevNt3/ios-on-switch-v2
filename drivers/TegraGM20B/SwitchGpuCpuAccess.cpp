@@ -57,14 +57,14 @@ int wait_locked(switch_gpu_backing *backing, uint32_t access)
 		int result = ops->retain_token(&token);
 		if (result)
 			return result;
-		IOLockUnlock(backing->lock);
+		switch_gpu_backing_unclaim(backing);
 		result = external ? switch_gpu_backing_token_external_wait(&token)
 				  : ops->wait(&token);
 		const int settled = result >= 0 ? result
 				    : external  ? switch_gpu_backing_token_external_status(&token)
 						: ops->status(&token);
 		ops->release_token(&token);
-		IOLockLock(backing->lock);
+		switch_gpu_backing_claim(backing);
 		// A producer that failed while waited for is the next prune's to retire; the waiter goes on.
 		if (!settled)
 			return result < 0 ? result : -110;
@@ -173,9 +173,11 @@ extern "C" int switch_gpu_backing_cpu_acquire(switch_gpu_backing *backing, uint6
 				access & kPreserve ? SWITCH_GPU_CACHE_CLEAN_INVALIDATE
 						   : SWITCH_GPU_CACHE_INVALIDATE);
 		if (!(access & kNoCache) && !offset && bytes == size)
-			backing->dirty &= ~uint32_t(SWITCH_GPU_BACKING_GPU_DIRTY);
+			__atomic_fetch_and(&backing->dirty, ~uint32_t(SWITCH_GPU_BACKING_GPU_DIRTY),
+					   __ATOMIC_RELEASE);
 		if ((access & kWrite) && !(access & kNoCache))
-			backing->dirty |= SWITCH_GPU_BACKING_CPU_DIRTY;
+			__atomic_fetch_or(&backing->dirty, SWITCH_GPU_BACKING_CPU_DIRTY,
+					  __ATOMIC_RELEASE);
 	}
 	if (result && held)
 		release_cpu_locked(backing, access);
@@ -207,7 +209,8 @@ int switch_gpu_backing_cpu_release_locked(switch_gpu_backing *backing, uint64_t 
 		if (!(access & kNoCache))
 			++backing->host_epoch;
 		if (backing->initial_clean && backing->cpu_writers == 1)
-			backing->dirty &= ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY);
+			__atomic_fetch_and(&backing->dirty, ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY),
+					   __ATOMIC_RELEASE);
 	}
 	release_cpu_locked(backing, access);
 	return 0;
@@ -216,7 +219,8 @@ int switch_gpu_backing_cpu_release_locked(switch_gpu_backing *backing, uint64_t 
 void switch_gpu_backing_cpu_cancel_locked(switch_gpu_backing *backing, uint32_t access)
 {
 	if ((access & kWrite) && backing->initial_clean && backing->cpu_writers == 1)
-		backing->dirty &= ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY);
+		__atomic_fetch_and(&backing->dirty, ~uint32_t(SWITCH_GPU_BACKING_CPU_DIRTY),
+				   __ATOMIC_RELEASE);
 	release_cpu_locked(backing, access);
 }
 
@@ -311,7 +315,8 @@ extern "C" int switch_gpu_backing_cpu_transfer_owned(switch_gpu_backing *backing
 	auto *held = const_cast<switch_gpu_cpu_lease *>(
 		switch_gpu_backing_find_lease_locked(backing, *owned));
 	const uint64_t bytes = uint64_t(backing->pages->count) << 12;
-	int result = !held || !(held->access & kNoCache) || held->offset || held->bytes != bytes ||
+	int result = !held || held->snapshot || !(held->access & kNoCache) || held->offset ||
+				     held->bytes != bytes ||
 				     ((access & kWrite) && !(held->access & kWrite)) ||
 				     !valid_range(backing, 0, bytes, access)
 			     ? -22
@@ -339,9 +344,11 @@ extern "C" int switch_gpu_backing_cpu_transfer_owned(switch_gpu_backing *backing
 		if (backing->dirty & SWITCH_GPU_BACKING_GPU_DIRTY)
 			switch_gpu_backing_cpu_cache_locked(backing, 0, bytes,
 							    SWITCH_GPU_CACHE_INVALIDATE);
-		backing->dirty &= ~uint32_t(SWITCH_GPU_BACKING_GPU_DIRTY);
+		__atomic_fetch_and(&backing->dirty, ~uint32_t(SWITCH_GPU_BACKING_GPU_DIRTY),
+				   __ATOMIC_RELEASE);
 		if (access & kWrite)
-			backing->dirty |= SWITCH_GPU_BACKING_CPU_DIRTY;
+			__atomic_fetch_or(&backing->dirty, SWITCH_GPU_BACKING_CPU_DIRTY,
+					  __ATOMIC_RELEASE);
 		auto **at = &backing->cpu_leases;
 		while (*at != held)
 			at = &(*at)->next;
@@ -382,7 +389,8 @@ extern "C" int switch_gpu_backing_cpu_adopt(switch_gpu_backing *backing, uint32_
 		switch_gpu_backing_cpu_owners_add(backing->cpu_writers, writers);
 		backing->concurrent_writers += writers;
 		if (writers)
-			backing->dirty |= SWITCH_GPU_BACKING_CPU_DIRTY;
+			__atomic_fetch_or(&backing->dirty, SWITCH_GPU_BACKING_CPU_DIRTY,
+					  __ATOMIC_RELEASE);
 	}
 	switch_gpu_backing_unclaim(backing);
 	if (result)

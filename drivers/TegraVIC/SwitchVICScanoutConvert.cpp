@@ -3,6 +3,7 @@
 #include "SwitchVICScanoutConvert.h"
 #include "SwitchVICMapping.h"
 #include "SwitchVICJobs.h"
+#include "SwitchVICSlotPool.h"
 
 namespace {
 struct Conversion {
@@ -11,13 +12,15 @@ struct Conversion {
     TegraVICJob job;
 };
 
+SwitchVICSlotPool<Conversion, 16> gConvertPool;
+
 void release(Conversion *work)
 {
     if (__atomic_sub_fetch(&work->references, 1, __ATOMIC_ACQ_REL))
         return;
     for (auto *mapping : work->mapping)
         switch_vic_mapping_release(mapping);
-    IODelete(work, Conversion, 1);
+    gConvertPool.release(work);
 }
 
 void completed(void *context, int)
@@ -54,7 +57,7 @@ int place(const SwitchNativeScanout *source, const TegraVICImage *image, switch_
     for (uint32_t p = 0; p < image->format->planes; ++p)
         if (image->base[p] > sourceBytes || !image->span[p] || image->span[p] > sourceBytes - image->base[p])
             return -22;
-    auto *work = IONewZero(Conversion, 1);
+    auto *work = gConvertPool.acquire();
     if (!work)
         return -12;
     work->references = 1;

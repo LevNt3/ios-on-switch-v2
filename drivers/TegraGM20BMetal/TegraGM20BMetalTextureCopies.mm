@@ -5,6 +5,7 @@
 #import "TegraGM20BMetalDecoded.h"
 #import "TegraGM20BMetalFresh.h"
 #import "TegraGM20BMetalMultisample.h"
+#import "TegraGM20BMetalStandIns.h"
 #import "TegraGM20BMetalXrPlanes.h"
 #include "texture_cpu_range.h"
 #include "ycbcr.h"
@@ -176,7 +177,7 @@ bool cpuReachesNothing(SwitchMetalTexture *t)
 // device lock, which wantsCompressed takes, or on the worker this waits for: the copy reads them as they then stay.
 void settleMovable(SwitchMetalTexture *t)
 {
-    if (!t->_movableBytes || !gRM->raw->wantsCompressed(t->_raw))
+    if (!t->_movableBytes || gRM->raw->keepPlainIfIdle(t->_raw))
         return;
     gm20bExcludingSubmissions([t] {
         gRM->raw->keepPlain(t->_raw);
@@ -213,6 +214,37 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
     SwitchMetalTexture *o = t->_levelsOwner;
     return t->_kind == SwitchMetalTextureView && t->_gm20bOk && !t->_raw.zeta && o && o != t && o->_gm20bOk ? o : nil;
 }
+
+void ensureCpuResident(SwitchMetalTexture *t)
+{
+    if (!gRM)
+        return;
+    if (t->_raw.volatileState || t->_raw.purged)
+        gRM->raw->ensureTextureResident(t->_raw);
+    if (t->_buffer && (t->_buffer->_raw.volatileState || t->_buffer->_raw.purged))
+        gRM->raw->ensureBufferResident(t->_buffer->_raw);
+}
+
+void noteTextureCpuWrite(SwitchMetalTexture *t)
+{
+    t->_raw.markCpuDirty();
+    if (SwitchMetalTexture *owner = gm20bStorageOwner(t)) {
+        __atomic_add_fetch(&owner->_ownerWriteGen, uint64_t(1), __ATOMIC_RELEASE);
+        if (owner != t)
+            owner->_raw.noteWrite();
+        if (__builtin_expect(owner->_inBackdropMemo.load(std::memory_order_acquire), 0))
+            gm20bBackdropMemoInvalidateTexture(owner->_identity);
+    }
+    if (t->_raw.import)
+        t->_raw.import->markCpuDirty();
+    if (t->_buffer) {
+        t->_buffer->_raw.markCpuDirty();
+        if (t->_buffer->_raw.import)
+            t->_buffer->_raw.import->markCpuDirty();
+    }
+    if (t->_heap && t->_heap->_members)
+        t->_heap->_members->markCpuDirty();
+}
 }  // namespace
 
 @implementation SwitchMetalTexture (CpuCopies)
@@ -237,6 +269,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
 {
     if (!r.size.width || !r.size.height || !r.size.depth || cpuReachesNothing(self))
         return;
+    ensureCpuResident(self);
     settleMovable(self);
     if (SwitchMetalTexture *owner = cpuOwner(self)) {
         [(id<MTLTexture>)owner replaceRegion:r
@@ -247,28 +280,54 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
                                bytesPerImage:image];
         return;
     }
-    if (gm20bDecodedReplace(self, r, level, slice, bytes, row, image))
-        return;
-    if (_surfaceWrites)
-        noteSurfaceWrite(_surfaceWrites);
-    freshBeforeTransfer(self);
-    if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, true))
-        return;
-    if (ycbcrLumaRows(self, r, level, slice, (uint8_t *)bytes, row, true))
-        return;
-    if (_cpuRows) {
-        planeRows(self, r, level, slice, (uint8_t *)bytes, row, true);
+    if (gm20bDecodedReplace(self, r, level, slice, bytes, row, image)) {
+        noteTextureCpuWrite(self);
         return;
     }
-    if (transferTexture(self, r, level, slice, const_cast<void *>(bytes), row, image, true) ||
-        refuseZetaCpu(self, r, level, slice, true))
+    if (_surfaceWrites)
+        noteSurfaceWrite(_surfaceWrites);
+    if (gm20bHasFreshPending()) {
+        SwitchMetalTexture *freshOwner = _levelsOwner ?: self;
+        if (freshFills(freshOwner, freshOwner->_descriptor)) {
+            const bool fullOverwrite =
+                freshOwner == self && _gm20bOk && !level && !slice && !r.origin.x && !r.origin.y && !r.origin.z &&
+                r.size.width == _raw.width && r.size.height == _raw.height &&
+                r.size.depth == std::max(_raw.depth, 1u) && !_raw.chain && _raw.layers <= 1 && _raw.samples <= 1 &&
+                !_raw.ycbcr && !_raw.xrPlanes && _raw.blockW == 1 && _raw.blockH == 1 &&
+                !gm20b::decodedFormat(uint32_t(_descriptor.pixelFormat)) && !packedPlaneMovesNothing(self);
+            if (fullOverwrite)
+                discardFresh(self);
+            else
+                freshBeforeTransfer(self);
+        }
+    }
+    if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, true)) {
+        noteTextureCpuWrite(self);
+        return;
+    }
+    if (ycbcrLumaRows(self, r, level, slice, (uint8_t *)bytes, row, true)) {
+        noteTextureCpuWrite(self);
+        return;
+    }
+    if (_cpuRows) {
+        planeRows(self, r, level, slice, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
+        return;
+    }
+    if (transferTexture(self, r, level, slice, const_cast<void *>(bytes), row, image, true)) {
+        noteTextureCpuWrite(self);
+        return;
+    }
+    if (refuseZetaCpu(self, r, level, slice, true))
         return;
     if (_gm20bOk && _raw.blockW * _raw.blockH > 1 && _raw.blockLinear) {
         cpuBlocks(self, r, level, slice, (uint8_t *)bytes, row, image, true);
+        noteTextureCpuWrite(self);
         return;
     }
     if (_gm20bOk && _raw.samples > 1 && !_raw.zeta) {
         cpuSamples(self, r, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
         return;
     }
     TextureCpuAccess access(self, r, level, slice, true);
@@ -280,16 +339,19 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
         return;
     if (_gm20bOk && _raw.chain) {
         cpuLevel(self, r, level, slice, (uint8_t *)bytes, row, image, true);
+        noteTextureCpuWrite(self);
         return;
     }
     if (_gm20bOk && _raw.type == gm20b::fx::kTexThreeD && !level && !slice && r.origin.x + r.size.width <= _raw.width &&
         r.origin.y + r.size.height <= _raw.height && r.origin.z + r.size.depth <= _raw.depth) {
         cpuVolume(self, r, (uint8_t *)bytes, row, image, true);
+        noteTextureCpuWrite(self);
         return;
     }
     if (_gm20bOk && _raw.layers > 1 && !level && slice < _raw.layers && r.size.depth <= 1 &&
         r.origin.x + r.size.width <= _raw.width && r.origin.y + r.size.height <= _raw.height) {
         cpuLayer(self, r, slice, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
         return;
     }
     const MTLRegion e = elementRegion(_raw, r);
@@ -297,6 +359,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
         return;
     if (_raw.blockLinear) {
         cpuTiled(self, r, (uint8_t *)bytes, row, true);
+        noteTextureCpuWrite(self);
         return;
     }
     const size_t line = e.size.width * _raw.bpp;
@@ -304,8 +367,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
         uint8_t *to = _raw.cpu + (e.origin.y + y) * _raw.pitch + e.origin.x * _raw.bpp;
         memcpy(to, (const uint8_t *)bytes + y * row, line);
     }
-    if (_buffer)
-        _buffer->_raw.markCpuDirty();
+    noteTextureCpuWrite(self);
 }
 
 - (void)replaceRegion:(MTLRegion)r
@@ -336,6 +398,7 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
 {
     if (!r.size.width || !r.size.height || !r.size.depth || cpuReachesNothing(self))
         return;
+    ensureCpuResident(self);
     settleMovable(self);
     if (SwitchMetalTexture *owner = cpuOwner(self)) {
         [(id<MTLTexture>)owner getBytes:bytes
@@ -348,7 +411,11 @@ SwitchMetalTexture *cpuOwner(SwitchMetalTexture *t)
     }
     if (packedPlaneMovesNothing(self) || gm20bDecodedGetBytes(self, r, level, slice, bytes, row, image))
         return;
-    freshBeforeTransfer(self);
+    if (gm20bHasFreshPending()) {
+        SwitchMetalTexture *freshOwner = _levelsOwner ?: self;
+        if (freshFills(freshOwner, freshOwner->_descriptor))
+            freshBeforeTransfer(self);
+    }
     if (xrPlaneWords(self, r, level, slice, (uint8_t *)bytes, row, false))
         return;
     if (ycbcrLumaRows(self, r, level, slice, (uint8_t *)bytes, row, false))

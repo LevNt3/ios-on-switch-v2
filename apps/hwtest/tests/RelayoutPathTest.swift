@@ -67,22 +67,19 @@ struct RelayoutPathTest: GPUPathTest {
     }
 
     static func surface() throws -> IOSurface {
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: width, .height: height, .bytesPerElement: 4, .bytesPerRow: rowBytes,
-            .allocSize: rowBytes * height, .pixelFormat: kCVPixelFormatType_32BGRA,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface not made") }
-        return surface
+        try GPU.makeBGRA8Surface(width: width, height: height, rowBytes: rowBytes)
     }
 
     /// The bytes' first `rows` rows into the surface's texture, which goes before this returns
     static func blit(_ gpu: GPU, _ bytes: [UInt8], into surface: IOSurface, rows: Int) async throws {
         let source = try gpu.buffer(bytes)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            width,
+            height,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard
             let target = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0

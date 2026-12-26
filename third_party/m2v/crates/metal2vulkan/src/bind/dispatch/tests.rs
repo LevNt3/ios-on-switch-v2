@@ -39,6 +39,7 @@ fn rules() -> LocalRules {
         scratch: None,
         tile: false,
         tile_threadgroup: None,
+        mask_grid: false,
     }
 }
 
@@ -737,4 +738,25 @@ fn a_tile_sized_threadgroup_carries_the_tile_in_every_region() {
     let c = instantiate(&t, &state(0), &d).expect("plain");
     assert_eq!(spec_value(&c.regions[0].specialization, 3), Some(0));
     assert_eq!(push_words(&c.regions[0])[3..7], [7 | 7 << 10, 32, 16, 1]);
+}
+
+#[test]
+fn mask_grid_dispatch_threads_runs_one_whole_threadgroup_region() {
+    let mut t = template();
+    t.local.mask_grid = true;
+    let d = Dispatch::Threads {
+        threads: [5, 3, 1],
+        threads_per_group: [4, 4, 1],
+    };
+    let mut variant = VariantKey::new();
+    variant.mask_grid = true;
+    let plan = compute_plan(&t, variant);
+    let c = plan.instantiate_dispatch(&state(0), &d).expect("masked");
+    assert_eq!(c.regions.len(), 1);
+    let r = &c.regions[0];
+    let local = [0, 1, 2].map(|id| spec_value(&r.specialization, id).unwrap_or(0));
+    assert_eq!(local, [4, 4, 1]);
+    assert_eq!(r.group_count, [2, 1, 1]);
+    assert_eq!(spec_value(&r.specialization, 3), Some(1));
+    assert_eq!(push_words(r)[..8], [0, 0, 0, 3 | (3 << 10), 5, 3, 1, 0]);
 }

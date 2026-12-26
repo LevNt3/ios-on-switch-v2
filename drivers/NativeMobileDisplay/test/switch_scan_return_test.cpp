@@ -83,7 +83,8 @@ TEST(ScanReturnSource, TheDisplayChecksEveryHandBackAndFrameEnd)
     const CodeText taken = Block(source, "void noteTaken(const OriginalLegacySwapRequest *request, uint64_t kickAt)");
     EXPECT_TRUE(taken.before("take(request);", "scanReturnTaken(request);"));
     EXPECT_TRUE(taken.has("readbackTaken();"));
-    const CodeText retire = Block(source, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force)");
+    const CodeText retire =
+        Block(source, "bool retireSwap(const OriginalLegacySwapRequest *request, bool force, uint64_t shownAt = 0)");
     EXPECT_TRUE(retire.before("scanReturnRetired(request);", "untake(request);"));
     const CodeText tick = Block(source, "void vblankTick()");
     EXPECT_TRUE(tick.before("checkRotation();", "scanReturnFrameEnd();"));
@@ -176,8 +177,12 @@ TEST(ScanReturnSource, AColourBlankSwapRetiresOnceItsBlackIsOnScreen)
     EXPECT_TRUE(Block(source, "void flipLatched()").has("colourBlankSwap.ended();"));
     const CodeText stopped = Block(source, "void settleStopped()");
     EXPECT_TRUE(stopped.before("colourBlankSwap.ended();", "retireThrough(seq, mach_absolute_time());"));
-    const CodeText suspend = Block(source, "void quiesceForSuspend()");
-    EXPECT_TRUE(suspend.before("colourBlankSwap.ended();", "retireSuspendShown(shown > blank ? shown : blank);"));
+    const CodeText beginSuspend =
+        Block(source, "bool beginQuiesceForSuspend(uint64_t &asked, uint64_t &deadline, uint64_t &retireSeq)");
+    EXPECT_TRUE(beginSuspend.before("colourBlankSwap.ended();", "retireSeq = shown > blank ? shown : blank;"));
+    const CodeText finishSuspend =
+        Block(source, "void finishQuiesceForSuspend(uint64_t asked, bool halted, bool waited, uint64_t retireSeq)");
+    EXPECT_TRUE(finishSuspend.has("retireSuspendShown(retireSeq);"));
     EXPECT_TRUE(kick.has("if (colourBlank && latchRetire && !scanoutStopped && !hwSuspended)"))
         << "a blank kicked with no frame end to come is on screen at once, as before";
     const std::string check = SourceText("../SwitchScanReturnDisplay.h");

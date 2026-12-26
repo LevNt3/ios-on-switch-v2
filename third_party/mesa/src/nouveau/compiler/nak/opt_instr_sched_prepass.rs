@@ -453,11 +453,19 @@ impl<'a> GenerateOrder<'a> {
         init_ready_list: &[usize],
         thresholds: ScheduleThresholds,
     ) -> Option<(Vec<usize>, PerRegFile<i32>)> {
-        let mut ready_instrs: BTreeSet<ReadyInstr> = init_ready_list
-            .iter()
-            .map(|&i| ReadyInstr::new(g, i))
-            .collect();
+        let mut ready_instrs: BTreeSet<ReadyInstr> = BTreeSet::new();
         let mut future_ready_instrs = BTreeSet::new();
+        for &i in init_ready_list {
+            let ready_cycle = g.nodes[i].label.ready_cycle;
+            if ready_cycle == 0 {
+                ready_instrs.insert(ReadyInstr::new(g, i));
+            } else {
+                future_ready_instrs.insert(FutureReadyInstr {
+                    ready_cycle: Reverse(ready_cycle),
+                    index: i,
+                });
+            }
+        }
 
         struct InstrInfo {
             num_uses: u32,
@@ -677,11 +685,78 @@ struct ScheduleUnitGraph {
     init_ready_list: Vec<usize>,
 }
 
+fn boost_branch_induction_priority(
+    sm: &ShaderModelInfo,
+    g: &mut DepGraph,
+    instrs: &[Instr],
+    branch: Option<&Instr>,
+) {
+    const INDUCTION_PRIORITY_BOOST: u32 = 32;
+    let Some(br) = branch else {
+        return;
+    };
+    if !matches!(
+        br.op,
+        Op::Bra(_) | Op::Brk(_) | Op::Cont(_) | Op::Exit(_)
+    ) {
+        return;
+    }
+    let PredRef::SSA(pred_ssa) = br.pred.pred_ref else {
+        return;
+    };
+
+    let Some((pred_ip, pred_def_idx)) = instrs.iter().enumerate().find_map(|(ip, instr)| {
+        if !matches!(
+            instr.op,
+            Op::ISetP(_)
+                | Op::FSetP(_)
+                | Op::HSetP2(_)
+                | Op::PSetP(_)
+                | Op::PLop3(_)
+        ) {
+            return None;
+        }
+        instr.dsts().iter().enumerate().find_map(|(idx, dst)| {
+            dst.iter_ssa().any(|&ssa| ssa == pred_ssa).then_some((ip, idx))
+        })
+    }) else {
+        return;
+    };
+
+    let paw = max(
+        sm.paw_latency(&instrs[pred_ip].op, pred_def_idx),
+        estimate_variable_latency(sm, &instrs[pred_ip].op),
+    );
+    let pred_label = &mut g.nodes[pred_ip].label;
+    pred_label.ready_cycle = max(pred_label.ready_cycle, paw);
+    pred_label.cycles_to_end =
+        pred_label.cycles_to_end.saturating_add(INDUCTION_PRIORITY_BOOST);
+
+    for (ip, instr) in instrs.iter().enumerate() {
+        if matches!(instr.op, Op::IAdd2(_) | Op::IAdd3(_) | Op::Lea(_))
+            && g.nodes[ip]
+                .outgoing_edges
+                .iter()
+                .any(|e| e.head_idx == pred_ip && e.label.latency > 0)
+        {
+            g.nodes[ip].label.cycles_to_end = g.nodes[ip]
+                .label
+                .cycles_to_end
+                .saturating_add(INDUCTION_PRIORITY_BOOST);
+        }
+    }
+}
+
 impl ScheduleUnitGraph {
-    fn new(sm: &ShaderModelInfo, instrs: &[Instr]) -> Self {
+    fn new(
+        sm: &ShaderModelInfo,
+        instrs: &[Instr],
+        branch: Option<&Instr>,
+    ) -> Self {
         let mut g = generate_dep_graph(sm, instrs);
 
         let init_ready_list = calc_statistics(&mut g);
+        boost_branch_induction_priority(sm, &mut g, instrs, branch);
 
         // use crate::opt_instr_sched_common::save_graphviz;
         // save_graphviz(instrs, &g).unwrap();
@@ -722,9 +797,9 @@ impl ScheduleUnit {
         schedule_type: ScheduleType,
         thresholds: ScheduleThresholds,
     ) {
-        let graph = self
-            .graph
-            .get_or_insert_with(|| ScheduleUnitGraph::new(sm, &self.instrs));
+        let graph = self.graph.get_or_insert_with(|| {
+            ScheduleUnitGraph::new(sm, &self.instrs, self.branch.as_ref())
+        });
 
         self.last_tried_schedule_type = Some(schedule_type);
         let new_order = sched_buffer(
@@ -1070,5 +1145,114 @@ impl Shader<'_> {
         for f in &mut self.functions {
             f.opt_instr_sched_prepass(self.sm, max_regs);
         }
+    }
+}
+
+#[cfg(all(test, nak_host_tests))]
+mod prepass_sched_tests {
+    use super::*;
+    use crate::ssa_value::SSAValueAllocator;
+
+    #[test]
+    fn loop_induction_and_isetp_hoist_ahead_of_independent_ffmas_prepass() {
+        let sm = ShaderModelInfo::new(53, 64);
+        let mut ssa = SSAValueAllocator::new();
+        let mut labels = LabelAllocator::new();
+        let target = labels.alloc();
+
+        let iv = ssa.alloc(RegFile::GPR);
+        let lim = ssa.alloc(RegFile::GPR);
+        let k0 = ssa.alloc(RegFile::GPR);
+        let k1 = ssa.alloc(RegFile::GPR);
+        let iv_next = ssa.alloc(RegFile::GPR);
+        let cond = ssa.alloc(RegFile::Pred);
+
+        let mut instrs = Vec::new();
+        let mut live_out = LiveSet::new();
+        live_out.insert(iv_next);
+        live_out.insert(cond);
+        live_out.insert(lim);
+        live_out.insert(k0);
+        live_out.insert(k1);
+
+        let mut live_in = LiveSet::new();
+        live_in.insert(iv);
+        live_in.insert(lim);
+        live_in.insert(k0);
+        live_in.insert(k1);
+
+        for _ in 0..6 {
+            let acc_in = ssa.alloc(RegFile::GPR);
+            let acc_out = ssa.alloc(RegFile::GPR);
+            live_in.insert(acc_in);
+            live_out.insert(acc_out);
+            instrs.push(Instr::new(OpFFma {
+                dst: acc_out.into(),
+                srcs: [acc_in.into(), k0.into(), k1.into()],
+                dnz: false,
+                ftz: false,
+                rnd_mode: FRndMode::NearestEven,
+                saturate: false,
+            }));
+        }
+
+        instrs.push(Instr::new(OpIAdd2 {
+            dst: iv_next.into(),
+            carry_out: Dst::None,
+            srcs: [iv.into(), 1u32.into()],
+        }));
+        instrs.push(Instr::new(OpISetP {
+            dst: cond.into(),
+            set_op: PredSetOp::And,
+            cmp_op: IntCmpOp::Lt,
+            cmp_type: IntCmpType::I32,
+            ex: false,
+            srcs: [iv_next.into(), lim.into()],
+            accum: SrcRef::True.into(),
+            low_cmp: SrcRef::True.into(),
+        }));
+
+        let mut bra = Instr::new(OpBra {
+            target,
+            cond: SrcRef::True.into(),
+        });
+        bra.pred = Pred {
+            pred_ref: PredRef::SSA(cond),
+            pred_inv: false,
+        };
+
+        let graph = ScheduleUnitGraph::new(&sm, &instrs, Some(&bra));
+        let max_regs =
+            PerRegFile::new_with(|f| i32::try_from(sm.num_regs(f)).unwrap());
+        let live_in_count = PerRegFile::new_with(|f| live_in.count(f));
+        let thresholds = ScheduleThresholds {
+            heuristic_threshold: 28,
+            quit_threshold: 32,
+        };
+        let order = sched_buffer(
+            max_regs,
+            &instrs,
+            &graph,
+            live_in_count,
+            &live_out,
+            thresholds,
+        )
+        .expect("prepass schedule succeeded");
+        let out: Vec<Instr> = order.apply(instrs).collect();
+
+        let iadd_pos = out
+            .iter()
+            .position(|i| matches!(i.op, Op::IAdd2(_)))
+            .expect("IAdd2 present");
+        let isetp_pos = out
+            .iter()
+            .position(|i| matches!(i.op, Op::ISetP(_)))
+            .expect("ISetP present");
+        assert!(iadd_pos < isetp_pos);
+        assert!(
+            out.len() - 1 - isetp_pos >= 5,
+            "ISetP must hoist ahead of independent FFMAs in prepass (iadd={iadd_pos}, isetp={isetp_pos}, len={})",
+            out.len()
+        );
     }
 }

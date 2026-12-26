@@ -38,7 +38,8 @@ bool running();
 // is due ("" otherwise), and the accounting restarts.
 unsigned take(char *line, size_t len);
 
-// What the DFLL now runs (kHz of that index), for hints, kprof and the next decision's raise test.
+// What the DFLL now runs (kHz of that index), for hints, kprof and the next decision's raise test. Signals the owner again
+// if what it should run moved while it was applying this.
 void applied(unsigned index);
 
 // Thermal limits in mV (the DFLL's floor and cap now in force): the lowest point is the highest row at or below the

@@ -1,7 +1,4 @@
-# drivers/SwitchUSB on the host: the XUDC's device-mode transfer planner and OUT residue protocol (XudcTransfer.h,
-# xudc_transfer_test), its completion accounting against a model controller (XudcTransfer.h TdRing,
-# xudc_completion_test), isochronous endpoints (XudcIsoch.h, xudc_isoch_test), host mode's power and data roles and register arithmetic (SwitchPDPolicy.h, XusbPorts.h,
-# switch_usb_host_test), and SuperSpeed's lane and root port (XusbLanes.h, switch_usb_lanes_test).
+# drivers/SwitchUSB on the host.
 #
 #   bazel test //drivers/SwitchUSB/test:all
 load("@rules_python//python:py_test.bzl", "py_test")
@@ -10,116 +7,154 @@ load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
-host_test(
-    name = "xudc_link_test",
-    srcs = [
-        "xudc_link_test.cpp",
-        "//drivers/SwitchUSB:XudcLink.h",
-    ],
-)
+USB = "//drivers/SwitchUSB:"
 
-host_test(
-    name = "xudc_settle_test",
-    srcs = [
-        "xudc_settle_test.cpp",
-        "//drivers/SwitchUSB:XudcSettle.h",
-    ],
-)
+C11_COPTS = [
+    "-O1",
+    "-Wconversion",
+    "-Wsign-conversion",
+]
 
-# --- Device mode: the XUDC transfer planner ---
-# XudcTransfer.h's planner over 3000 random scatter-gather layouts and its OUT residue protocol against model
-# controllers of both residue kinds, plus the cost model; only the header, so a SwitchXUDC*.cpp edit does not rerun it.
-host_test(
-    name = "xudc_transfer_test",
-    srcs = [
-        "xudc_transfer_test.cpp",
-        "//drivers/SwitchUSB:XudcTransfer.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    copts = ["-O1"],
-)
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + srcs,
+    copts = copts,
+) for name, srcs, copts in [
+    (
+        "xudc_link_test",
+        [USB + "XudcLink.h"],
+        [],
+    ),
+    (
+        "xudc_settle_test",
+        [USB + "XudcSettle.h"],
+        [],
+    ),
+    (
+        "xudc_transfer_test",
+        [
+            USB + "XudcTransfer.h",
+            "//kits/SwitchDMA:SwitchDcache.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "xudc_completion_test",
+        [
+            "xudc_model.h",
+            USB + "XudcTransfer.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "xudc_interrupt_test",
+        [
+            "xudc_model.h",
+            USB + "XudcTransfer.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "xudc_isoch_test",
+        [
+            USB + "XudcIsoch.h",
+            USB + "XudcTransfer.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "switch_dma_direct_test",
+        [
+            "//kits/SwitchDMA:SwitchDMADirect.h",
+            "//kits/SwitchDMA:SwitchDcache.h",
+            USB + "XudcTransfer.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "xusb_port_transports_test",
+        [
+            USB + "XusbLanes.h",
+            USB + "XusbPortTransports.h",
+        ],
+        [],
+    ),
+    (
+        "xusb_mailbox_test",
+        [USB + "XusbMailbox.h"],
+        [],
+    ),
+    (
+        "xusb_sleepwalk_test",
+        [USB + "XusbSleepwalk.h"],
+        ["-O1"],
+    ),
+    (
+        "usb_static_map_test",
+        [
+            "//boot:loader/ram.h",
+            USB + "UsbIova.h",
+            USB + "UsbStaticMap.h",
+            "//drivers/TegraSMMU:TegraSMMUDomain.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "xudc_iova_test",
+        [
+            USB + "UsbStaticMap.h",
+            USB + "XudcIova.h",
+            USB + "XudcIsoch.h",
+            USB + "XudcTransfer.h",
+            "//drivers/TegraSMMU:TegraSMMUDomain.h",
+        ],
+        ["-O1"],
+    ),
+    (
+        "usb_iova_test",
+        [USB + "UsbIova.h"],
+        ["-O1"],
+    ),
+    (
+        "usb_dma_cache_test",
+        [
+            USB + "UsbDmaCache.h",
+            "//kits/SwitchDMA:SwitchDMAOrder.h",
+        ],
+        ["-O1"],
+    ),
+]]
 
-# XudcTransfer.h's completion accounting (TdRing) against a model XUDC: short packets with one or two events, multi-TRB
-# TDs, ring wrap, cancels and their stale events, long usbmux-like sessions with no request lost, an event ring
-# overflow never silent, and a matching that fails earlier requests losing reads on the same model.
-host_test(
-    name = "xudc_completion_test",
-    srcs = [
-        "xudc_completion_test.cpp",
-        "xudc_model.h",
-        "//drivers/SwitchUSB:XudcTransfer.h",
-    ],
-    copts = ["-O1"],
-)
-
-# SwitchXUDCData.cpp "Interrupts" on the same model with drains run only by an interrupt or the driver's drainSoon: BEI
-# on IN TDs another follows strands no event over long sessions, a TD queued after the last keeps its interrupt, a cancel
-# and a halt ask for the drain their stopped endpoint needs, and why OUT never blocks.
-host_test(
-    name = "xudc_interrupt_test",
-    srcs = [
-        "xudc_interrupt_test.cpp",
-        "xudc_model.h",
-        "//drivers/SwitchUSB:XudcTransfer.h",
-    ],
-    copts = ["-O1"],
-)
-
-# XudcIsoch.h: the family's frame list layout, service intervals and stamps, one TRB per frame (direct or one bounce
-# page), and the isochronous ring's accounting against a model controller: last-frame and short-frame events, missed
-# frames, later events settling earlier requests, starved rings, cancels, a long stream around the ring.
-host_test(
-    name = "xudc_isoch_test",
-    srcs = [
-        "xudc_isoch_test.cpp",
-        "//drivers/SwitchUSB:XudcIsoch.h",
-        "//drivers/SwitchUSB:XudcTransfer.h",
-    ],
-    copts = ["-O1"],
-)
-
-# kits/SwitchDMA/SwitchDMADirect.h against SwitchXUDCData.cpp admit()'s prepare() path: identical runs and TRBs, cache
-# lines and copied bytes over random kernel-virtual layouts; which memory takes which path, and what goes through
-# prepare().
-host_test(
-    name = "switch_dma_direct_test",
-    srcs = [
-        "switch_dma_direct_test.cpp",
-        "//kits/SwitchDMA:SwitchDMADirect.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//drivers/SwitchUSB:XudcTransfer.h",
-    ],
-    copts = ["-O1"],
-)
-
-# What xudc_transfer_test cannot see in the driver itself.
 host_test(
     name = "switch_xudc_source_test",
     srcs = ["switch_xudc_source_test.cpp"],
-    data = [
-        "//drivers/SwitchUSB:SwitchUSB.cpp",
-        "//drivers/SwitchUSB:SwitchXUDC.cpp",
-        "//drivers/SwitchUSB:SwitchXUDC.h",
-        "//drivers/SwitchUSB:SwitchXUDCData.cpp",
-        "//drivers/SwitchUSB:SwitchXUDCEndpoints.cpp",
-        "//drivers/SwitchUSB:SwitchXUDCEvents.cpp",
-        "//drivers/SwitchUSB:SwitchXUDCIsoch.cpp",
-        "//drivers/SwitchUSB:SwitchXUDCSmmu.cpp",
-        "//drivers/SwitchUSB:SwitchXUDCStats.cpp",
-        "//drivers/SwitchUSB:SwitchXUDCStats.h",
-        "//drivers/SwitchUSB:UsbDmaMapper.cpp",
-        "//drivers/SwitchUSB:UsbSmmuMapper.cpp",
-        "//drivers/SwitchUSB:UsbSmmuSpace.cpp",
-        "//drivers/SwitchUSB:UsbSmmuSpace.h",
-        "//drivers/SwitchUSB:XudcHardware.cpp",
-        "//drivers/SwitchUSB:XudcIova.h",
-        "//drivers/SwitchUSB:XudcRequestMemory.h",
-        "//drivers/SwitchUSB:XudcSettle.h",
-        "//drivers/SwitchUSB:XudcTransfer.h",
+    data = [USB + f for f in [
+        "SwitchUSB.cpp",
+        "SwitchXUDC.cpp",
+        "SwitchXUDC.h",
+        "SwitchXUDCData.cpp",
+        "SwitchXUDCEndpoints.cpp",
+        "SwitchXUDCEvents.cpp",
+        "SwitchXUDCIsoch.cpp",
+        "SwitchXUDCSmmu.cpp",
+        "SwitchXUDCStats.cpp",
+        "SwitchXUDCStats.h",
+        "UsbDmaMapper.cpp",
+        "UsbSmmuMapper.cpp",
+        "UsbSmmuSpace.cpp",
+        "UsbSmmuSpace.h",
+        "XudcHardware.cpp",
+        "XudcIova.h",
+        "XudcRequestMemory.h",
+        "XudcSettle.h",
+        "XudcTransfer.h",
+    ]] + [
+        "//kits/SwitchABI:interface/IOUSBDeviceController.json",
+        "//kits/SwitchABI:kinds/21H461/IOUSBDeviceController.json",
+        "//kits/SwitchABI:kinds/24B119/IOUSBDeviceController.json",
     ],
 )
 
-# --- The XUSB bring-up shared by both roles, against a register model of every block it writes ---
 host_shims(
     name = "xusb_kernel",
     headers = [
@@ -129,68 +164,72 @@ host_shims(
     ],
     stubs = "xusb_kernel_stubs.h",
     visibility = ["//drivers/SwitchDisplayPort/test:__pkg__"],
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
     name = "xusb_register_model",
     srcs = ["xusb_register_model.cpp"],
     hdrs = ["xusb_register_model.h"],
-    deps = [":xusb_kernel"],
     visibility = ["//drivers/SwitchDisplayPort/test:__pkg__"],
+    deps = [":xusb_kernel"],
 )
+
+XUSB_MMIO_HDRS = [
+    "//kits/SwitchCAR:SwitchPMC.h",
+    "//kits/SwitchMMIO:SwitchMMIO.h",
+    "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+]
 
 host_library(
     name = "xusb_bringup",
     srcs = [
-        "//drivers/SwitchUSB:XusbLanes.h",
-        "//drivers/SwitchUSB:XusbPadctl.cpp",
-        "//drivers/SwitchUSB:XusbPadctl.h",
-        "//drivers/SwitchUSB:XusbSuperSpeed.h",
-        "//drivers/SwitchUSB:XusbUtmiPad.cpp",
-        "//drivers/SwitchUSB:XusbUtmiPad.h",
+        USB + "XusbLanes.h",
+        USB + "XusbPadctl.cpp",
+        USB + "XusbPadctl.h",
+        USB + "XusbSuperSpeed.h",
+        USB + "XusbUtmiPad.cpp",
+        USB + "XusbUtmiPad.h",
         "//kits/SwitchCAR:SwitchCAR.cpp",
         "//kits/SwitchCAR:SwitchCAR.h",
         "//kits/SwitchCAR:SwitchPadctl.cpp",
         "//kits/SwitchCAR:SwitchPadctl.h",
-        "//kits/SwitchCAR:SwitchPMC.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-    ],
+        "//kits/SwitchLock:SwitchLazyLock.h",
+    ] + XUSB_MMIO_HDRS,
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [":xusb_kernel"],
 )
 
-# XusbPadctl.cpp: the pad controller lock, and device mode's fake SS port as tegra210_usb2_phy_power_on releases it.
-host_test(
-    name = "xusb_padctl_test",
+[host_test(
+    name = name,
     srcs = [
-        "xusb_padctl_test.cpp",
-        "//drivers/SwitchUSB:XusbPadctl.h",
+        name + ".cpp",
+        USB + hdr,
     ],
     deps = [
         ":xusb_bringup",
         ":xusb_register_model",
     ],
-)
+) for name, hdr in [
+    ("xusb_padctl_test", "XusbPadctl.h"),
+    ("xusb_utmi_pad_test", "XusbUtmiPad.h"),
+]]
 
-# Every writer of a pad controller register shared between drivers, anywhere in drivers/ and kits/, takes the pad
-# controller lock (kits/SwitchCAR/SwitchPadctl.h): a scan of the tree's C and C++ sources.
 host_test(
     name = "padctl_writers_test",
     srcs = ["padctl_writers_test.cpp"],
     data = ["//:lint_files"],
 )
 
-# XusbSettle.h: steps without an interrupt looked at twice at most, and the host's waits built on it.
 host_test(
     name = "xusb_settle_test",
     srcs = [
         "xusb_settle_test.cpp",
-        "//drivers/SwitchUSB:XusbSettle.h",
+        USB + "XusbSettle.h",
     ],
     data = [
-        "//drivers/SwitchUSB:SwitchXHCIEvents.cpp",
-        "//drivers/SwitchUSB:XusbHost.cpp",
+        USB + "SwitchXHCIEvents.cpp",
+        USB + "XusbHost.cpp",
     ],
     deps = [
         ":xusb_kernel",
@@ -198,37 +237,23 @@ host_test(
     ],
 )
 
-# XusbUtmiPad.cpp: USB2 pad 0 powered as xusb-tegra210.c powers it, every write and delay in order, per SoC revision.
-host_test(
-    name = "xusb_utmi_pad_test",
-    srcs = [
-        "xusb_utmi_pad_test.cpp",
-        "//drivers/SwitchUSB:XusbUtmiPad.h",
-    ],
-    deps = [
-        ":xusb_bringup",
-        ":xusb_register_model",
-    ],
-)
-
 host_library(
     name = "xusb_host_power",
-    srcs = [
-        "//drivers/SwitchUSB:XusbHost.h",
-        "//drivers/SwitchUSB:XusbHostPower.cpp",
-        "//drivers/SwitchUSB:XusbHostRegisters.h",
-        "//drivers/SwitchUSB:XusbLanes.h",
-        "//drivers/SwitchUSB:XusbMailbox.h",
-        "//drivers/SwitchUSB:XusbPadctl.h",
-        "//drivers/SwitchUSB:XusbPartitions.h",
-        "//drivers/SwitchUSB:XusbPorts.h",
-        "//drivers/SwitchUSB:XusbUtmiPad.h",
+    srcs = [USB + f for f in [
+        "XusbHost.h",
+        "XusbHostPower.cpp",
+        "XusbHostRegisters.h",
+        "XusbLanes.h",
+        "XusbMailbox.h",
+        "XusbPadctl.h",
+        "XusbPartitions.h",
+        "XusbPorts.h",
+        "XusbUtmiPad.h",
+    ]] + [
         "//drivers/TegraSMMU:TegraSMMU.h",
         "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchCAR:SwitchPMC.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-    ],
+        "//kits/SwitchLock:SwitchLazySimpleLock.h",
+    ] + XUSB_MMIO_HDRS,
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [
         ":xusb_bringup",
@@ -236,18 +261,14 @@ host_library(
     ],
 )
 
-# XusbHostPower.cpp: tegra_xusb_probe's order (clocks, pad, partitions with the memory client released last, config)
-# and the falcon from PLLRE as L4T's clock driver sets it.
 host_test(
     name = "xusb_host_power_test",
     srcs = [
         "xusb_host_power_test.cpp",
-        "//drivers/SwitchUSB:XusbHost.h",
-        "//drivers/SwitchUSB:XusbMailbox.h",
-        "//kits/SwitchCAR:SwitchPMC.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-    ],
+        USB + "XusbHost.h",
+        USB + "XusbMailbox.h",
+        USB + "XusbUtmiPad.h",
+    ] + XUSB_MMIO_HDRS,
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [
         ":xusb_host_power",
@@ -267,35 +288,35 @@ host_shims(
         "os/log.h",
     ],
     stubs = "xusb_host_mailbox_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_test(
     name = "xusb_host_mailbox_test",
-    srcs = [
-        "xusb_host_mailbox_test.cpp",
-        "//drivers/SwitchUSB:UsbSmmuMapper.h",
-        "//drivers/SwitchUSB:XudcHardware.h",
-        "//drivers/SwitchUSB:XudcIsoch.h",
-        "//drivers/SwitchUSB:XudcLink.h",
-        "//drivers/SwitchUSB:XudcRequestMemory.h",
-        "//drivers/SwitchUSB:XudcTransfer.h",
-        "//drivers/SwitchUSB:XusbHost.cpp",
-        "//drivers/SwitchUSB:XusbHost.h",
-        "//drivers/SwitchUSB:XusbHostRegisters.h",
-        "//drivers/SwitchUSB:XusbLanes.h",
-        "//drivers/SwitchUSB:XusbMailbox.h",
-        "//drivers/SwitchUSB:XusbPorts.h",
-        "//drivers/SwitchUSB:XusbSettle.h",
-        "//drivers/SwitchUSB:XusbSuperSpeed.h",
-        "//kits/SwitchCAR:SwitchPMC.h",
+    srcs = ["xusb_host_mailbox_test.cpp"] + [USB + f for f in [
+        "UsbSmmuMapper.h",
+        "XudcHardware.h",
+        "XudcIsoch.h",
+        "XudcLink.h",
+        "XudcRequestMemory.h",
+        "XudcSettle.h",
+        "XudcTransfer.h",
+        "XusbHost.cpp",
+        "XusbHost.h",
+        "XusbHostRegisters.h",
+        "XusbLanes.h",
+        "XusbMailbox.h",
+        "XusbPorts.h",
+        "XusbSettle.h",
+        "XusbSuperSpeed.h",
+    ]] + [
         "//kits/SwitchDMA:SwitchDMABuffer.h",
         "//kits/SwitchDMA:SwitchDMADirect.h",
         "//kits/SwitchDMA:SwitchDMADirectMemory.h",
         "//kits/SwitchDMA:SwitchDcache.h",
         "//kits/SwitchDMA:SwitchHwPage.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-    ],
+        "//kits/SwitchEndian:SwitchEndian.h",
+    ] + XUSB_MMIO_HDRS,
     copts = ["-Wno-unused-parameter"],
     defines = [
         "SWITCH_DCACHE_PHYS_MODEL=1",
@@ -323,22 +344,28 @@ host_shims(
         "os/log.h",
     ],
     stubs = "switch_pd_nonblocking_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
     name = "switch_pd_nonblocking_lib",
-    srcs = [
+    srcs = [USB + f for f in [
+        "SwitchPD.cpp",
+        "SwitchPDRequest.cpp",
+        "SwitchPDSettings.cpp",
+    ]],
+    hdrs = [
         "//drivers/SwitchBattery:SwitchBattery.h",
         "//drivers/SwitchBattery:SwitchChargePolicy.h",
         "//drivers/SwitchDisplayPort:SwitchPDAltModeHook.h",
-        "//drivers/SwitchUSB:SwitchPD.cpp",
-        "//drivers/SwitchUSB:SwitchPD.h",
-        "//drivers/SwitchUSB:SwitchPDPolicy.h",
-        "//drivers/SwitchUSB:SwitchPDRequest.cpp",
-        "//drivers/SwitchUSB:SwitchPDService.h",
-        "//drivers/SwitchUSB:SwitchPDSettings.cpp",
+        USB + "SwitchPD.h",
+        USB + "SwitchPDPolicy.h",
+        USB + "SwitchPDService.h",
         "//drivers/TegraGPIO:TegraGPIO.h",
         "//drivers/TegraI2C:TegraI2C.h",
+        "//kits/SwitchEndian:SwitchEndian.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
+        "//kits/SwitchTime:SwitchTime.h",
     ],
     copts = ["-Wno-unused-parameter"],
     deps = [":switch_pd_nonblocking_kernel"],
@@ -346,17 +373,7 @@ host_library(
 
 host_test(
     name = "switch_pd_nonblocking_test",
-    srcs = [
-        "switch_pd_nonblocking_test.cpp",
-        "//drivers/SwitchBattery:SwitchBattery.h",
-        "//drivers/SwitchBattery:SwitchChargePolicy.h",
-        "//drivers/SwitchDisplayPort:SwitchPDAltModeHook.h",
-        "//drivers/SwitchUSB:SwitchPD.h",
-        "//drivers/SwitchUSB:SwitchPDPolicy.h",
-        "//drivers/SwitchUSB:SwitchPDService.h",
-        "//drivers/TegraGPIO:TegraGPIO.h",
-        "//drivers/TegraI2C:TegraI2C.h",
-    ],
+    srcs = ["switch_pd_nonblocking_test.cpp"],
     copts = ["-Wno-unused-parameter"],
     deps = [
         ":switch_pd_nonblocking_kernel",
@@ -364,187 +381,83 @@ host_test(
     ],
 )
 
-# XusbPortTransports.h: the USB-C port's transports, one per type, against a model of the IOPort that refuses a second
-# transport of a type at any index, as 24B119's does.
-host_test(
-    name = "xusb_port_transports_test",
-    srcs = [
-        "xusb_port_transports_test.cpp",
-        "//drivers/SwitchUSB:XusbLanes.h",
-        "//drivers/SwitchUSB:XusbPortTransports.h",
-    ],
-)
-
-# XusbMailbox.h: the falcon's non-SuperSpeed mailbox messages answered as tegra_xusb_mbox_handle answers them.
-host_test(
-    name = "xusb_mailbox_test",
-    srcs = [
-        "xusb_mailbox_test.cpp",
-        "//drivers/SwitchUSB:XusbMailbox.h",
-    ],
-)
-
-# --- Host mode: the power role and the xHCI port arithmetic ---
-# SwitchPDPolicy.h's power-role decisions under a model of SwitchPD.cpp's apply/enter (r7w's BM92T36 traces, a fuzzed
-# walk) and XusbPorts.h's host-role register arithmetic and interrupt check, both headers compiled as C11 with
-# -Wconversion -Wsign-conversion in switch_usb_host_harness.c.
 host_library(
     name = "switch_usb_host_harness",
     srcs = ["switch_usb_host_harness.c"],
     hdrs = [
         "switch_usb_host_harness.h",
-        "//drivers/SwitchUSB:SwitchPDPolicy.h",
-        "//drivers/SwitchUSB:XusbPorts.h",
+        USB + "SwitchPDPolicy.h",
+        USB + "XusbPorts.h",
     ],
-    copts = [
-        "-O1",
-        "-Wconversion",
-        "-Wsign-conversion",
-    ],
+    copts = C11_COPTS,
 )
 
-host_test(
-    name = "switch_usb_host_test",
-    srcs = ["switch_usb_host_test.cpp"],
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"],
     deps = [":switch_usb_host_harness"],
-)
+) for name in [
+    "switch_usb_host_test",
+    "switch_usb_hold_test",
+]]
 
-# XusbPorts.h xusb_hold under a model of AppleUSBXHCI's Save State and Restore State (24B119 disassembly) on a model
-# Tegra host that answers CSS with SRE: idle sleep and wake keep the halted controller's state and event ring, Off goes
-# through reset, and after SC7 the restore fails with SRE so AppleUSBXHCI's recovery resets the controller.
-host_test(
-    name = "switch_usb_hold_test",
-    srcs = ["switch_usb_hold_test.cpp"],
-    deps = [":switch_usb_host_harness"],
-)
-
-# What the headers cannot show: the interrupt routing (DT SPI 39/40 level-high, the LIC, IPFS as tegra_xusb_config,
-# checkFired's one panic), that the kernel files use the tested headers in the order the model assumes, and the
-# SuperSpeed lane's handshake with PCIe's UPHY PLL calibration.
 host_test(
     name = "switch_usb_host_source_test",
     srcs = ["switch_usb_host_source_test.cpp"],
     data = [
         "//drivers/ArmGIC:ArmGIC.cpp",
-        "//drivers/SwitchUSB:SwitchPD.cpp",
-        "//drivers/SwitchUSB:SwitchPDService.h",
-        "//drivers/SwitchUSB:SwitchPDSettings.cpp",
-        "//drivers/SwitchUSB:SwitchUSB.cpp",
-        "//drivers/SwitchUSB:SwitchUSBPort.cpp",
-        "//drivers/SwitchUSB:SwitchUSBPort.h",
-        "//drivers/SwitchUSB:SwitchXHCI.cpp",
-        "//drivers/SwitchUSB:SwitchXHCI.h",
-        "//drivers/SwitchUSB:SwitchXHCIEvents.cpp",
-        "//drivers/SwitchUSB:SwitchXHCIServices.cpp",
-        "//drivers/SwitchUSB:UsbDmaMapper.cpp",
-        "//drivers/SwitchUSB:UsbDmaProbe.h",
-        "//drivers/SwitchUSB:UsbDmaProbeHeld.cpp",
-        "//drivers/SwitchUSB:UsbSmmuMapper.cpp",
-        "//drivers/SwitchUSB:UsbSmmuSpace.h",
-        "//drivers/SwitchUSB:XudcHardware.cpp",
-        "//drivers/SwitchUSB:XusbHost.cpp",
-        "//drivers/SwitchUSB:XusbHost.h",
-        "//drivers/SwitchUSB:XusbHostPower.cpp",
-        "//drivers/SwitchUSB:XusbHostRegisters.h",
-        "//drivers/SwitchUSB:XusbSleepwalk.cpp",
-        "//drivers/SwitchUSB:XusbSuperSpeed.cpp",
-        "//drivers/SwitchUSB:XusbUtmiPad.cpp",
         "//drivers/SwitchWLAN:TegraPCIe.cpp",
         "//kits/SwitchABI:interface/AppleUSBXHCI.json",
         "//kits/SwitchABI:kinds/21H461/AppleUSBXHCI.json",
         "//kits/SwitchABI:kinds/24B119/AppleUSBXHCI.json",
-    ],
+    ] + [USB + f for f in [
+        "SwitchPD.cpp",
+        "SwitchPDService.h",
+        "SwitchPDSettings.cpp",
+        "SwitchUSB.cpp",
+        "SwitchUSBPort.cpp",
+        "SwitchUSBPort.h",
+        "SwitchXHCI.cpp",
+        "SwitchXHCI.h",
+        "SwitchXHCIEvents.cpp",
+        "SwitchXHCIServices.cpp",
+        "UsbDmaMapper.cpp",
+        "UsbDmaProbe.cpp",
+        "UsbDmaProbe.h",
+        "UsbDmaProbeHeld.cpp",
+        "UsbDmaProbeInternal.h",
+        "UsbSmmuMapper.cpp",
+        "UsbSmmuSpace.cpp",
+        "UsbSmmuSpace.h",
+        "XudcHardware.cpp",
+        "XusbHost.cpp",
+        "XusbHost.h",
+        "XusbHostPower.cpp",
+        "XusbHostRegisters.h",
+        "XusbPadctl.cpp",
+        "XusbSleepwalk.cpp",
+        "XusbSuperSpeed.cpp",
+        "XusbUtmiPad.cpp",
+    ]],
 )
 
-# --- SuperSpeed: SS port 0's lane, the port's transports, the falcon's SuperSpeed messages, SwitchXHCI's writes ---
-# XusbLanes.h compiled as C11 with -Wconversion -Wsign-conversion, and its decisions: the lane across DisplayPort alt
-# mode's pin assignments, the role and PCIe's PLL calibrations, the USB-C port's transports across sessions and SC7,
-# the register writes against the Linux sequences (never a bit of USB2 pad 0 or another lane), LFPS, DFE/CTLE and
-# RESET_SSPI messages, the SMMU state the host accepts, U1/U2 off and the moderation floor.
 host_library(
     name = "switch_usb_lanes_c",
     srcs = ["switch_usb_lanes_c.c"],
-    hdrs = ["//drivers/SwitchUSB:XusbLanes.h"],
-    copts = [
-        "-O1",
-        "-Wconversion",
-        "-Wsign-conversion",
-    ],
+    hdrs = [USB + "XusbLanes.h"],
+    copts = C11_COPTS,
 )
 
 host_test(
     name = "switch_usb_lanes_test",
     srcs = [
         "switch_usb_lanes_test.cpp",
-        "//drivers/SwitchUSB:XusbLanes.h",
-        "//drivers/SwitchUSB:XusbPorts.h",
+        USB + "XusbLanes.h",
+        USB + "XusbPorts.h",
     ],
     deps = [":switch_usb_lanes_c"],
 )
 
-# XusbSleepwalk.h (XusbSleepwalk.cpp): pad 0's PMC sleepwalk values for a USB device's remote wake across SC7.
-host_test(
-    name = "xusb_sleepwalk_test",
-    srcs = [
-        "xusb_sleepwalk_test.cpp",
-        "//drivers/SwitchUSB:XusbSleepwalk.h",
-    ],
-    copts = ["-O1"],
-)
-
-# UsbStaticMap.h (UsbSmmuSpace.cpp): RAM at fixed IOVAs from the loader's ledger, the device controller's layout and
-# the host's, through the tables they build.
-host_test(
-    name = "usb_static_map_test",
-    srcs = [
-        "usb_static_map_test.cpp",
-        "//boot:loader/ram.h",
-        "//drivers/SwitchUSB:UsbIova.h",
-        "//drivers/SwitchUSB:UsbStaticMap.h",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-    ],
-    copts = ["-O1"],
-)
-
-# XudcIova.h (SwitchXUDCSmmu.cpp): device-mode requests at their fixed IOVAs and in the SMMU's window, byte for byte,
-# and what stays bounced.
-host_test(
-    name = "xudc_iova_test",
-    srcs = [
-        "xudc_iova_test.cpp",
-        "//drivers/SwitchUSB:UsbStaticMap.h",
-        "//drivers/SwitchUSB:XudcIova.h",
-        "//drivers/SwitchUSB:XudcIsoch.h",
-        "//drivers/SwitchUSB:XudcTransfer.h",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-    ],
-    copts = ["-O1"],
-)
-
-# UsbIova.h (UsbSmmuMapper.cpp): the XUSB host's SMMU window and the page layout of a scattered buffer at one IOVA range.
-host_test(
-    name = "usb_iova_test",
-    srcs = [
-        "usb_iova_test.cpp",
-        "//drivers/SwitchUSB:UsbIova.h",
-    ],
-    copts = ["-O1"],
-)
-
-# UsbDmaCache.h (UsbDmaMapper.cpp): the host mapper's cache maintenance against a model of a cache line the XUSB host
-# does not snoop, IN read before and after complete, OUT, speculative fills.
-host_test(
-    name = "usb_dma_cache_test",
-    srcs = [
-        "usb_dma_cache_test.cpp",
-        "//drivers/SwitchUSB:UsbDmaCache.h",
-        "//kits/SwitchDMA:SwitchDMAOrder.h",
-    ],
-    copts = ["-O1"],
-)
-
-# The selected kind's prelink: every USB kext prelinked, its personalities in the prelinked kernel's prelink info those of
-# the kind's kernelcache less the deferred ones, and on iOS 27 no unnamed import.
 py_test(
     name = "usb_prelink_test",
     srcs = ["usb_prelink_test.py"],

@@ -104,11 +104,7 @@ public enum CompilerShapes {
     ) async throws -> GPU.Timing {
         let state = try gpu.render(fragment: fragment, format: .rgba32Float)
         return try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture))!
             var corners = GPU.fullScreen
             encoder.setRenderPipelineState(state)
             encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)

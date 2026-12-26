@@ -64,11 +64,13 @@ struct PlacementHeapScene: GPUScene {
                 format: .r8Unorm, width: length, height: 1, tolerance: 0
             )
 
-            let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm, width: 61, height: 37, mipmapped: false
+            let textureDescriptor = MTLTextureDescriptor.texture2D(
+                .rgba8Unorm,
+                61,
+                37,
+                usage: [.renderTarget, .shaderRead],
+                storage: storage
             )
-            textureDescriptor.storageMode = storage
-            textureDescriptor.usage = [.renderTarget, .shaderRead]
             let need = gpu.device.heapTextureSizeAndAlign(descriptor: textureDescriptor)
             let textureOffset = ((1 << 20) + need.align - 1) & ~(need.align - 1)
             var writer: MTLTexture? = heap.makeTexture(descriptor: textureDescriptor, offset: textureOffset)
@@ -82,12 +84,7 @@ struct PlacementHeapScene: GPUScene {
                 writer!.isAliasable() && reader.isAliasable(), "\(label) placement textures were not aliasable"
             )
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = writer
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
-                pass.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.5, 0.75, 1)
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, writer, clear: MTLClearColorMake(0.25, 0.5, 0.75, 1))
             }
             writer!.makeAliasable()
             writer = nil

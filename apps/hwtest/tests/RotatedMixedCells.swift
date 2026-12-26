@@ -22,12 +22,12 @@ extension RotatedCells {
         [{ secondCleared($0, $1, larger: larger) }, secondLoaded]
     }
 
-    private func secondCleared(_ commands: MTLCommandBuffer, _ target: MTLTexture, larger: Bool) {
+    func secondCleared(_ commands: MTLCommandBuffer, _ target: MTLTexture, larger: Bool, turn: Int? = nil) {
         let w = width + (larger ? 32 : 0), h = height + (larger ? 16 : 0)
         let second: MTLTexture
         if beside.turnedRun {
             let cells = RotatedCells(
-                gpu: gpu, states: states, turn: secondTurn, width: w, height: h, aligned: aligned
+                gpu: gpu, states: states, turn: turn ?? secondTurn, width: w, height: h, aligned: aligned
             )
             guard let plane = try? cells.makePlane() else { return }
             fillSurface(plane, 0x5a)
@@ -132,21 +132,7 @@ extension RotatedCells {
     func secondPlaneWrong() async throws -> Int {
         guard let (plane, cells) = beside.second, let plain = beside.plainSecond else { return 0 }
         let expected = try await gpu.read(plain, bytesPerPixel: 4)
-        guard plane.surface.lock(options: .readOnly, seed: nil) == 0 else {
-            throw TestFailure("IOSurfaceLock for the second plane's readback failed")
-        }
-        defer { plane.surface.unlock(options: .readOnly, seed: nil) }
-        var wrong = 0
-        for y in 0 ..< cells.height {
-            for x in 0 ..< cells.width {
-                let (px, py) = cells.stored(x, y)
-                let got = UnsafeRawBufferPointer(
-                    start: plane.surface.baseAddress + py * plane.rowBytes + px * 4, count: 4
-                )
-                if !zip(got, expected.pixel(x, y, width: cells.width)).allSatisfy({ $0 == $1 }) { wrong += 1 }
-            }
-        }
-        return wrong
+        return try cells.planeWrong(plane, against: expected, label: "the second plane's readback")
     }
 
     func fillSurface(_ plane: Plane, _ byte: UInt8) {

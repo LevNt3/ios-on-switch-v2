@@ -117,11 +117,12 @@ void startRun(Builder &b, const Draw &d, Barriers pending, uint32_t first)
     stateUses(b, s.bindings);
 }
 
-void attachmentUses(Builder &b, const PassDesc &pass, uint8_t storageColours, uint8_t storageWrites)
+void attachmentUses(Builder &b, const PassDesc &pass, uint8_t storageColours, uint8_t storageWrites,
+                    const UntouchedMemoryless &untouched)
 {
     for (uint32_t j = 0; j < 8; ++j) {
         const Attachment &a = pass.color[j];
-        if (a.texture == kNone)
+        if (a.texture == kNone || (untouched.colorMask >> j & 1))
             continue;
         const ResourceFacts &f = b.facts(a.texture);
         const uint32_t target = f.has(ResourceFacts::PlanarStandIn) ? f.standIn : a.texture;
@@ -134,13 +135,15 @@ void attachmentUses(Builder &b, const PassDesc &pass, uint8_t storageColours, ui
                 b.use(target, Path::Storage, true, Stage::Fragment, levelOf(a, pass.layers));
         }
     }
-    for (const Attachment *a : {&pass.depth, &pass.stencil}) {
-        if (a->texture == kNone)
-            continue;
-        if (a->load == Load::Load)
-            b.use(a->texture, Path::Zrop, false, Stage::Fragment, levelOf(*a, pass.layers));
-        b.use(a->texture, Path::Zrop, true, Stage::Fragment, levelOf(*a, pass.layers));
-    }
+    const auto zetaUse = [&](const Attachment &a, bool skip) {
+        if (a.texture == kNone || skip)
+            return;
+        if (a.load == Load::Load)
+            b.use(a.texture, Path::Zrop, false, Stage::Fragment, levelOf(a, pass.layers));
+        b.use(a.texture, Path::Zrop, true, Stage::Fragment, levelOf(a, pass.layers));
+    };
+    zetaUse(pass.depth, untouched.depth);
+    zetaUse(pass.stencil, untouched.stencil);
 }
 
 void runsOf(Builder &b, const Encoder &e, uint8_t &storageColours, uint8_t &storageWrites)
@@ -182,13 +185,14 @@ void runsOf(Builder &b, const Encoder &e, uint8_t &storageColours, uint8_t &stor
     }
 }
 
-bool clearOnly(const Recording &r, const Encoder &e)
+bool clearOnly(const Recording &r, const Encoder &e, uint8_t untouchedColorMask)
 {
     if (e.ops.count)
         return false;
     bool any = false;
-    for (const Attachment &a : r.passes[e.pass].color) {
-        if (a.texture == kNone)
+    for (uint32_t j = 0; j < 8; ++j) {
+        const Attachment &a = r.passes[e.pass].color[j];
+        if (a.texture == kNone || (untouchedColorMask >> j & 1))
             continue;
         if (a.load != Load::Clear || a.store != Store::Store)
             return false;
@@ -205,28 +209,31 @@ void render(Builder &b, uint32_t index, Walk &walk)
 {
     const Encoder &e = b.r.encoders[index];
     const PassDesc &pass = b.r.passes[e.pass];
+    const UntouchedMemoryless untouched = untouchedMemoryless(b.r, e);
     const size_t before = b.g.nodes.size();
     beforePass(b, e, sampledSlots(b.r, e));
     const bool implicitBefore = b.g.nodes.size() != before;
-    const bool clears = clearOnly(b.r, e);
+    const bool clears = clearOnly(b.r, e, untouched.colorMask);
     Choice clear;
     if (clears)
-        for (const Attachment &a : pass.color)
-            if (a.texture != kNone) {
+        for (uint32_t j = 0; j < 8; ++j) {
+            const Attachment &a = pass.color[j];
+            if (a.texture != kNone && !(untouched.colorMask >> j & 1)) {
                 clear = clearEngine(b.facts(a.texture), b.caps);
                 break;
             }
+        }
     const uint32_t n = b.open(clears ? NodeKind::Clear : NodeKind::RenderPass, clears ? clear.engine : Engine::ThreeD,
                               clears ? clear.rule : Rule::Recorded, index);
     b.g.nodes[n].pass = e.pass;
     uint8_t storageColours = 0, storageWrites = 0;
     runsOf(b, e, storageColours, storageWrites);
-    attachmentUses(b, pass, storageColours, storageWrites);
+    attachmentUses(b, pass, storageColours, storageWrites, untouched);
     b.g.nodes[n].continues = !clears && !implicitBefore && walk.lastPassNode != kNone && walk.lastPassNode + 1 == n &&
                              walk.lastPassEncoder + 1 == index && fusible(b.r, b.r.encoders[index - 1], e);
-    for (const Attachment &a : pass.color)
-        if (a.texture != kNone)
-            b.fresh[a.texture] = b.standInFresh[a.texture] = 0;
+    for (uint32_t j = 0; j < 8; ++j)
+        if (pass.color[j].texture != kNone && !(untouched.colorMask >> j & 1))
+            b.fresh[pass.color[j].texture] = b.standInFresh[pass.color[j].texture] = 0;
     afterPass(b, e);
     walk.lastPassNode = b.g.nodes.size() - 1 == n ? n : kNone;
     walk.lastPassEncoder = index;

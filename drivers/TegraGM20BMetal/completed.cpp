@@ -8,6 +8,7 @@
 #include <os/log.h>
 #include "gpu.h"
 #include "dynamic_push.h"
+#include "gm20b_util.h"
 #include "guest_bases.h"
 #include "record.h"
 #include "slm.h"
@@ -195,7 +196,7 @@ Pipeline *Device::addRecord(const RuntimeRecord &r, bool caTransform, std::strin
     const std::vector<uint32_t> restored = restoreWords(pairs.data(), uint32_t(pairs.size()));
     stored.pipeline.restore.insert(stored.pipeline.restore.end(), restored.begin(), restored.end());
     stored.pipeline.strideTwin = strideTwin;
-    if (r.split && !stored.record.storageMask && pixel && !tess)
+    if (r.split && pixel && !tess)
         offerCompletedSplit(stored, r, vs, caTransform);
     for (uint32_t i = r.pipeline.variantCount[0]; i < r.variants.size(); i++) {
         if (!(r.variants[i].assume & AssumeTurned))
@@ -253,9 +254,34 @@ bool Device::attachFullForm(const RuntimeRecord &full, std::string &why)
         return false;
     }
     for (uint32_t k = 0; k < 2 && placed[k]; k++) {
-        if (forms[k]->split && !placed[k]->record.storageMask && pixelStage(placed[k]->record) &&
-            !tessellates(placed[k]->record))
+        if (forms[k]->split && pixelStage(placed[k]->record) && !tessellates(placed[k]->record))
             offerCompletedSplit(*placed[k], *forms[k], placed[k]->vs, placed[k]->pipeline.caTransform);
+        if (!placed[k]->pipeline.turnedSource && !tessellates(placed[k]->record)) {
+            for (uint32_t i = forms[k]->pipeline.variantCount[0]; i < forms[k]->variants.size(); i++) {
+                if (!(forms[k]->variants[i].assume & AssumeTurned))
+                    continue;
+                if (forms[k]->variants[i].program.image.size() < sizeof CompletedProgram::header) {
+                    placed[k]->pipeline.turnRefused = true;
+                    break;
+                }
+                TurnedSource &t = placed[k]->turnedSource;
+                t.fs = completedSlot(forms[k]->variants[i].program);
+                t.pp = &placed[k]->record;
+                t.blob = placed[k]->blob.data();
+                t.far = placed[k]->far.empty() ? nullptr : placed[k]->far.data();
+                t.spills = placed[k]->spill.size() == placed[k]->record.spillWords[0] + placed[k]->record.spillWords[1]
+                               ? placed[k]->spill.data()
+                               : nullptr;
+                t.keyString = placed[k]->keyString.c_str();
+                t.vs = placed[k]->vs;
+                t.tessellates = false;
+                t.caTransform = placed[k]->pipeline.caTransform;
+                t.turned = &placed[k]->turned;
+                placed[k]->pipeline.turnedSource = &t;
+                placed[k]->pipeline.turnedVariant = true;
+                break;
+            }
+        }
         offerCompletedVariants(*placed[k], *forms[k]);
     }
     return true;
@@ -288,22 +314,14 @@ Pipeline *Device::makeTurned(Pipeline &pl)
 
 namespace {
 
-// Pack::fnv of `text` continued from `h`
-constexpr uint64_t fnvMore(uint64_t h, std::string_view text)
-{
-    for (const char c : text)
-        h = (h ^ uint8_t(c)) * 0x100000001b3ull;
-    return h;
-}
-
 // The key a pack holds own state `pair` under (packKeyHash): its name, raw.<its vertex function's name less its last
 // word>.<its fragment's>
 constexpr uint64_t ownStateKey(std::string_view pair)
 {
     const size_t fragmentAt = pair.find(" | f ");
-    const uint64_t prefix = fnvMore(0xcbf29ce484222325ull, "raw.");
-    const uint64_t family = fnvMore(prefix, pair.substr(0, pair.rfind('_', fragmentAt)));
-    return fnvMore(fnvMore(family, "."), pair.substr(fragmentAt + 5));
+    const uint64_t prefix = fnv1aView("raw.");
+    const uint64_t family = fnv1aView(pair.substr(0, pair.rfind('_', fragmentAt)), prefix);
+    return fnv1aView(pair.substr(fragmentAt + 5), fnv1aView(".", family));
 }
 
 constexpr std::array<uint64_t, std::size(kOwnStates)> ownStateKeys()

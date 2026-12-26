@@ -9,8 +9,10 @@
 #include "XusbPorts.h"
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/thread_call.h>
 
 extern "C" {
 // tegra210b01_xusb_firmware (firmware.S, drivers/SwitchUSB/firmware/README.md).
@@ -36,23 +38,28 @@ class SwitchXHCI : public AppleUSBXHCI {
     OSDeclareDefaultStructors(SwitchXHCI);
 
     IOWorkLoop *tegraLoop;  // the mailbox's; AppleUSBXHCI keeps its own loop
+    IOSimpleLock *regLock;  // protects hold and shadow across AppleUSBXHCI primary IRQ filter and systemSleep
     volatile bool sspiDue;  // RESET_SSPI owed since the host role began or the controller's last reset
     IOFilterInterruptEventSource *mailbox;
-    IOCommandGate *commandGate;  // on tegraLoop: a command's sender sleeps on it until mailboxAction has its answer
+    IOCommandGate *commandGate;          // on tegraLoop: a command's sender sleeps on it until mailboxAction answers
     IOTimerEventSource *mboxReplyTimer;  // on tegraLoop: one-shot LFPS settle reply continuation
-    xusb_mbox_wait commandWait;          // tegraLoop's gate
-    xusb_mbox_deferred deferredReply;    // tegraLoop's gate
-    xusb_hold hold;                      // AppleUSBXHCI's work loop, and systemSleep while AppleUSBXHCI is lowered
-    volatile uint32_t mailboxInterrupts;
-    uint32_t unclaimed;  // primary interrupt context only
+    thread_call_t lostPowerCall;         // reports SC7 power loss on AppleUSBXHCI's work loop off IOPM's thread
+    bool mailboxAdded, commandGateAdded, mboxReplyTimerAdded;
+    bool commandBusy;  // tegraLoop's gate: serializes concurrent sendCommand() callers
+    volatile bool stopping;
+    volatile bool asleep;
+    xusb_mbox_wait commandWait;        // tegraLoop's gate
+    xusb_mbox_deferred deferredReply;  // tegraLoop's gate
+    xusb_hold hold;                    // protected by regLock
+    uint32_t unclaimed;                // primary interrupt context only
     volatile bool mailboxStorm;
 #if DEVELOPMENT || DEBUG
     unsigned long powerStateFrom;  // PM's work loop: the state powerStateWillChangeTo saw, for the change's log line
 #endif
     uint32_t powerState;
-    volatile bool stateLost;  // SC7 took a saved state; the system's wake reports it, a controller reset forgets it
-    uint32_t hardwareInterrupters, runtimeOffset, operationalOffset;
-    uint64_t capBase;  // AppleUSBXHCI's mapping of the capability registers
+    volatile bool stateLost;  // SC7 took a saved state; coordinated resume reports it, a controller reset forgets it
+    uint32_t hardwareInterrupters, runtimeOffset, operationalOffset, maxPorts;
+    uint64_t capBase;  // AppleUSBXHCI's mapping of the capability registers (atomic load/store)
 #if !XNU_12377_121_6
     uint32_t shadow[xhost::kAppleInterrupters][8];
 #endif
@@ -60,13 +67,20 @@ class SwitchXHCI : public AppleUSBXHCI {
     static bool mailboxFilter(OSObject *owner, IOFilterInterruptEventSource *);
     static void mailboxAction(OSObject *owner, IOInterruptEventSource *, int);
     static void mboxReplyFired(OSObject *owner, IOTimerEventSource *);
-    uint32_t *shadowFor(uint64_t address);
+    static void reportLostPower(thread_call_param_t owner, thread_call_param_t);
+    uint32_t *shadowFor(uint64_t address, uint32_t bytes);
     uint32_t heldWrite32(uint64_t address, uint32_t value);
     bool keepsEventRing(uint64_t address, uint64_t value, unsigned bytes);
+    bool isPortscOffset(uint32_t offset) const;
+    void detachTegraSources();
+    void releaseTegraResources();
     static void nameUSBCPort(IORegistryEntry *entry);
 
 public:
     static SwitchXHCI *running;
+    static SwitchXHCI *retainRunning();
+    static void setRunning(SwitchXHCI *controller);
+    static void clearRunning(SwitchXHCI *controller);
 
     IOWorkLoop *tegraWorkLoop() const
     {
@@ -94,12 +108,15 @@ public:
 
     static bool controllerRuns()
     {
-        const uint32_t operational = xhost::gHost.capLength();
-        return (xhost::gHost.xhci(operational) & XHCI_USBCMD_RS) &&
-               !(xhost::gHost.xhci(operational + 4) & XHCI_USBSTS_HCH);
+        uint32_t cmd = 0;
+        uint32_t sts = 0;
+        if (!xhost::gHost.readOperationalStatus(&cmd, &sts))
+            return false;
+        return (cmd & XHCI_USBCMD_RS) != 0u && (sts & XHCI_USBSTS_HCH) == 0u;
     }
 
-    IOReturn systemSleep(bool entering);
+    IOReturn systemSleep(bool entering, bool suspend = false);
+    void notifyLostPower();
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;

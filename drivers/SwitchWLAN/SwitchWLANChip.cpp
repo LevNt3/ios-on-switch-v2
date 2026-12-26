@@ -9,15 +9,11 @@
 // brcmf_pcie_reset_device's ChipCommon watchdog reset is not used: TegraPcie power-cycles WL_REG_ON instead.
 #include <IOKit/IOLib.h>
 #include "SwitchWLANPrivate.h"
-#if DEVELOPMENT || DEBUG
-#include <pexpert/pexpert.h>
+#include "SwitchWLANStation.h"
 #include "SwitchWLANA3.h"
+#if DEVELOPMENT || DEBUG
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "firmware/a3/image.h"
-#include "firmware/rom_capture.h"
-
-extern "C" void switch_wlan_rom_captured(const uint8_t *bytes, size_t length, uint32_t overwrittenPrefix);
-static_assert(SWITCH_WLAN_ROM_START_OFFSET + sizeof switch_wlan_rom_start_code <= SWITCH_WLAN_ROM_HEADER_OFFSET);
-static_assert(sizeof(switch_wlan_rom_header) == 24);
 #endif
 
 namespace swlan {
@@ -79,48 +75,60 @@ bool Chip::attach(TegraPcie *pcie, uint32_t bar0PA, uint32_t bar2PA, char *why, 
     ramBase_ = 0x180000;
     ramSize_ = 0;
     const uint32_t cap = read(arm->base + kCr4Cap);
-#if DEVELOPMENT || DEBUG
     const uint32_t bankIndex = read(arm->base + kCr4BankIdx);
-#endif
     const uint32_t banks = (cap & 0xF) + ((cap >> 4) & 0xF);
     for (uint32_t i = 0; i < banks; ++i) {
         write(arm->base + kCr4BankIdx, i);
         const uint32_t info = read(arm->base + kCr4BankInfo);
         ramSize_ += ((info & 0x7F) + 1) * ((info & kCr4Bank1K) ? 1024 : 8192);
     }
-#if DEVELOPMENT || DEBUG
     romSize_ = 0;
     const uint32_t romBanks = (cap >> 8) & 0xF;
     for (uint32_t i = 0; i < romBanks; ++i) {
         write(arm->base + kCr4BankIdx, 0x100u | i);
         const uint32_t info = read(arm->base + kCr4BankInfo);
         romSize_ += ((info & 0x3F) + 1) * 8192;
+#if DEVELOPMENT || DEBUG
         IOLog("SwitchWLAN: ROM bank %u: info %#x\n", i, info);
+#endif
     }
     write(arm->base + kCr4BankIdx, bankIndex);
+#if DEVELOPMENT || DEBUG
     IOLog("SwitchWLAN: ROM map: ARM %#x cap %#x, %u banks, %u bytes at 0\n", arm->base, cap, romBanks, romSize_);
 #endif
     return true;
 }
 
-uint32_t Chip::read(uint32_t address)
+void Chip::selectWindow(uint32_t address)
 {
     const uint32_t window = address & ~0xFFFu;
     if (window != window_) {
         pcie_->epConfigWrite(kBar0Window, window);
         window_ = window;
     }
+}
+
+uint32_t Chip::read(uint32_t address)
+{
+    selectWindow(address);
     return bar0_.r32(address & 0xFFF);
 }
 
 void Chip::write(uint32_t address, uint32_t value)
 {
-    const uint32_t window = address & ~0xFFFu;
-    if (window != window_) {
-        pcie_->epConfigWrite(kBar0Window, window);
-        window_ = window;
-    }
+    selectWindow(address);
     bar0_.w32(address & 0xFFF, value);
+}
+
+void Chip::ringSbMailbox()
+{
+    constexpr uint32_t kSbMailbox = 0x98;
+    if (!pcie_)
+        return;
+    pcie_->epConfigWrite(kSbMailbox, 1);
+    const Core *pcie2 = find(kCorePcie2);
+    if (!pcie2 || pcie2->rev <= 13)
+        pcie_->epConfigWrite(kSbMailbox, 1);
 }
 
 const Core *Chip::find(uint16_t coreId) const
@@ -257,100 +265,62 @@ void Chip::tcmCopy(uint32_t address, const uint8_t *data, size_t length)
     }
 }
 
-#if DEVELOPMENT || DEBUG
-bool Chip::captureRom(const uint8_t *image, size_t imageLength, const Core &arm)
+void Chip::cancelBoot()
 {
-    if (!switch_wlan_rom_bounds(romSize_, ramSize_) || imageLength != SWITCH_WLAN_ROM_IMAGE_BYTES) {
-        IOLog("SwitchWLAN: ROM capture refused: ROM %u, RAM %u, image %zu\n", romSize_, ramSize_, imageLength);
-        return false;
+    if (bootPatched_) {
+        IOFree(bootPatched_, bootPatchedLength_);
+        bootPatched_ = nullptr;
+        bootPatchedLength_ = 0;
     }
-    // `image` is the embedded firmware, pinned at build time (rom_capture_test); the start bytes are the patch's own check
-    if (memcmp(image + SWITCH_WLAN_ROM_START_OFFSET, switch_wlan_rom_start_original,
-               sizeof switch_wlan_rom_start_original)) {
-        IOLog("SwitchWLAN: ROM capture refused: firmware fingerprint changed\n");
-        return false;
-    }
-    auto *bytes = static_cast<uint8_t *>(IOMallocZero(romSize_));
-    if (!bytes) {
-        IOLog("SwitchWLAN: ROM capture refused: no %u-byte buffer\n", romSize_);
-        return false;
-    }
-    const switch_wlan_rom_header header = {SWITCH_WLAN_ROM_MAGIC, 0, romSize_, ramSize_, 0, 0};
-    tcmCopy(ramBase_, image, imageLength);
-    tcmCopy(ramBase_ + SWITCH_WLAN_ROM_START_OFFSET, switch_wlan_rom_start_code, sizeof switch_wlan_rom_start_code);
-    tcmCopy(ramBase_ + SWITCH_WLAN_ROM_HEADER_OFFSET, reinterpret_cast<const uint8_t *>(&header), sizeof header);
-    tcm_.w32(0, le32(image));
-    coreReset(arm, kCr4CpuHalt, 0, 0);
-    const uint32_t statusAddress = ramBase_ + SWITCH_WLAN_ROM_HEADER_OFFSET + 4;
-    uint32_t state = 0;
-    for (uint32_t waited = 0; waited < kBootTimeoutMs; waited += 10) {
-        state = tcm_.r32(statusAddress);
-        if (state >= SWITCH_WLAN_ROM_DONE)
-            break;
-        IOSleep(10);
-    }
-    coreReset(arm, kCr4CpuHalt, kCr4CpuHalt, kCr4CpuHalt);
-    const uint32_t copied = tcm_.r32(ramBase_ + SWITCH_WLAN_ROM_HEADER_OFFSET + 16);
-    bool ok = state == SWITCH_WLAN_ROM_DONE && copied == romSize_;
-    if (ok) {
-        uint32_t checksum = 0;
-        for (uint32_t offset = 0; offset < romSize_; offset += 4) {
-            const uint32_t word = tcm_.r32(ramBase_ + SWITCH_WLAN_ROM_DATA_OFFSET + offset);
-            put32(bytes + offset, word);
-            checksum ^= word;
-        }
-        ok = checksum == tcm_.r32(ramBase_ + SWITCH_WLAN_ROM_HEADER_OFFSET + 20);
-        if (ok)
-            switch_wlan_rom_captured(bytes, romSize_, 4);
-    }
-    if (!ok)
-        IOLog("SwitchWLAN: ROM capture failed: state %u, copied %u of %u\n", state, copied, romSize_);
-    IOFree(bytes, romSize_);
-    return ok;
+    bootActiveImage_ = nullptr;
+    bootActiveLength_ = 0;
+    bootTryingA3_ = false;
 }
-#endif
 
-bool Chip::boot(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength, char *why,
-                size_t whyLength)
+StepStatus Chip::startBoot(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength,
+                           char *why, size_t whyLength, uint32_t &waitMs)
 {
+    cancelBoot();
+    bootStockImage_ = image;
+    bootStockLength_ = imageLength;
+    bootNvram_ = nvram;
+    bootNvramLength_ = nvramLength;
+    bootBackend_ = 3;
 #if DEVELOPMENT || DEBUG
-    int backend = 3, capture = 0;
-    PE_parse_boot_argn("switch-wlan-rom", &capture, sizeof capture);
-    PE_parse_boot_argn("switch-wlan-backend", &backend, sizeof backend);
-    if (!capture && backend && id_ == 0x4356 && rev_ == 3 && romSize_ == 0xa0000 && ramSize_ == 0xc0000) {
+    bootBackend_ = static_cast<int>(switch_boot_u32("switch-wlan-backend", 3u));
+#endif
+    if (bootBackend_ && id_ == 0x4356 && rev_ == 3 && romSize_ == 0xa0000 && ramSize_ == 0xc0000) {
         size_t length = 0;
-        uint8_t *patched = switch_wlan_a3_build(image, imageLength, &length, backend >= 3);
+        uint8_t *patched = switch_wlan_a3_build(image, imageLength, &length, bootBackend_ >= 3);
         if (patched) {
-            const bool ready = bootImage(patched, length, nvram, nvramLength, why, whyLength);
-            IOFree(patched, length);
-            if (ready)
-                return true;
+            bootPatched_ = patched;
+            bootPatchedLength_ = length;
+            bootTryingA3_ = true;
+            const StepStatus st = launchImage(patched, length, nvram, nvramLength, why, whyLength, waitMs);
+            if (st != StepStatus::kFailed)
+                return st;
             IOLog("SwitchWLAN: A3 backend boot failed (%s); restoring stock firmware\n", why);
+            cancelBoot();
         }
     }
-#endif
-    return bootImage(image, imageLength, nvram, nvramLength, why, whyLength);
+    return launchImage(image, imageLength, nvram, nvramLength, why, whyLength, waitMs);
 }
 
-bool Chip::bootImage(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength, char *why,
-                     size_t whyLength)
+StepStatus Chip::launchImage(const uint8_t *image, size_t imageLength, const uint8_t *nvram, size_t nvramLength,
+                             char *why, size_t whyLength, uint32_t &waitMs)
 {
     const Core *arm = find(kCoreArmCr4);
     const Core *pcie2 = find(kCorePcie2);
     const Core *d11 = find(kCore80211);
-    // A RAM size recorded in the image ("SMAR" at 0x6c) wins over the banks (brcmf_pcie_adjust_ramsize).
     if (imageLength >= 0x6c + 8 && le32(image + 0x6c) == 0x534D4152)
         ramSize_ = le32(image + 0x70);
     if (!containsRam(ramBase_, ramSize_) || imageLength < 4 || imageLength > ramSize_ ||
         nvramLength > ramSize_ - imageLength) {
         snprintf(why, whyLength, "%zu + %zu bytes do not fit %u of RAM", imageLength, nvramLength, ramSize_);
-        return false;
+        return StepStatus::kFailed;
     }
-    // brcmf_chip_cr4_set_passive: ARM halted (only its HALT bit kept), radio core reset with its PHY clock on.
     coreReset(*arm, read(arm->wrap + kAiIoctl) & kCr4CpuHalt, kCr4CpuHalt, kCr4CpuHalt);
     coreReset(*d11, kD11PhyReset | kD11PhyClockEn, kD11PhyClockEn, kD11PhyClockEn);
-    // brcmf_pcie_attach: config word 0x4E0 re-latched (it sizes the BAR1 window); brcmf_pcie_buscore_reset:
-    // stale mailbox interrupts cleared; and the mailbox masked until the host serves it.
     write(pcie2->base + kPcie2ConfigAddr, 0x4E0);
     write(pcie2->base + kPcie2ConfigData, read(pcie2->base + kPcie2ConfigData));
     write(pcie2->base + kPcie2MailboxMask, 0);
@@ -358,48 +328,85 @@ bool Chip::bootImage(const uint8_t *image, size_t imageLength, const uint8_t *nv
     if (stale && stale != 0xFFFFFFFF)
         write(pcie2->base + kPcie2MailboxInt, stale);
 
-#if DEVELOPMENT || DEBUG
-    static bool captured;
-    int capture = 0;
-    if (!captured && PE_parse_boot_argn("switch-wlan-rom", &capture, sizeof capture) && capture) {
-        captured = true;
-        captureRom(image, imageLength, *arm);
-    }
-#endif
-    const uint64_t t0 = nowNs();
-    const uint32_t top = ramBase_ + ramSize_ - 4;
+    bootStartNs_ = nowNs();
+    bootTop_ = ramBase_ + ramSize_ - 4;
+    bootActiveImage_ = image;
+    bootActiveLength_ = imageLength;
     tcmCopy(ramBase_, image, imageLength);
 #if DEVELOPMENT || DEBUG
-    int backendLevel = 3;
-    PE_parse_boot_argn("switch-wlan-backend", &backendLevel, sizeof backendLevel);
-    if (backendLevel) {
-        const uint32_t state = switch_wlan_a3_state_address(backendLevel >= 3);
+    if (bootBackend_) {
+        const uint32_t state = switch_wlan_a3_state_address(bootBackend_ >= 3);
         if (switch_a3_state_range_valid(state, ramBase_, ramSize_) && imageLength >= 12 &&
             state - ramBase_ <= imageLength - 12 && le32(image + state - ramBase_) == SWITCH_A3_CAPS_MAGIC)
             IOLog("SwitchWLAN: A3 upload header at %#x: %#x/%u/%u\n", state, tcm_.r32(state), tcm_.r32(state + 4),
                   tcm_.r32(state + 8));
     }
 #endif
-    // The last RAM word ends the NVRAM (its length token); the firmware replaces it with its shared area's address.
-    tcm_.w32(top, 0);
+    tcm_.w32(bootTop_, 0);
     tcmCopy(static_cast<uint32_t>(ramBase_ + ramSize_ - nvramLength), nvram, nvramLength);
-    const uint32_t token = tcm_.r32(top);
-    tcm_.w32(0, le32(image));            // reset vector (brcmf_pcie_buscore_activate)
-    coreReset(*arm, kCr4CpuHalt, 0, 0);  // brcmf_chip_cr4_set_active
+    bootToken_ = tcm_.r32(bootTop_);
+    tcm_.w32(0, le32(image));
+    coreReset(*arm, kCr4CpuHalt, 0, 0);
+    waitMs = 2;
+    return StepStatus::kWaitMs;
+}
 
-    uint32_t shared = token;
-    for (uint32_t waited = 0; shared == token && waited < kBootTimeoutMs; waited += 50) {
-        IOSleep(50);
-        shared = tcm_.r32(top);
+StepStatus Chip::failBootStep(char *why, size_t whyLength, uint32_t &waitMs)
+{
+    if (bootTryingA3_) {
+        IOLog("SwitchWLAN: A3 backend boot failed (%s); restoring stock firmware\n", why);
+        cancelBoot();
+        return launchImage(bootStockImage_, bootStockLength_, bootNvram_, bootNvramLength_, why, whyLength, waitMs);
     }
-    if (shared == token) {
+    cancelBoot();
+    return StepStatus::kFailed;
+}
+
+StepStatus Chip::stepBoot(char *why, size_t whyLength, uint32_t &waitMs)
+{
+    const uint32_t shared = tcm_.r32(bootTop_);
+    const uint64_t elapsedMs = (nowNs() - bootStartNs_) / 1000000;
+    if (shared == bootToken_) {
+        if (elapsedMs < kBootTimeoutMs) {
+            waitMs = 2;
+            return StepStatus::kWaitMs;
+        }
+        const Core *arm = find(kCoreArmCr4);
+#if DEVELOPMENT || DEBUG
+        if (id_ == 0x4356 && rev_ == 3) {
+            if (bootBackend_ && bootActiveImage_) {
+                const uint32_t state = switch_wlan_a3_state_address(bootBackend_ >= 3);
+                if (switch_a3_state_range_valid(state, ramBase_, ramSize_) && bootActiveLength_ >= 12 &&
+                    state - ramBase_ <= bootActiveLength_ - 12 &&
+                    le32(bootActiveImage_ + state - ramBase_) == SWITCH_A3_CAPS_MAGIC)
+                    IOLog("SwitchWLAN: A3 boot timeout state@%#x: status=%u reg=%d feat=%#x wlc=%#x "
+                          "heap=%#x..%#x res=%#x/%#x/%#x\n",
+                          state, tcm_.r32(state + 12), static_cast<int32_t>(tcm_.r32(state + 16)), tcm_.r32(state + 20),
+                          tcm_.r32(state + 28), tcm_.r32(state + 44), tcm_.r32(state + 48), tcm_.r32(state + 52),
+                          tcm_.r32(state + 56), tcm_.r32(state + 60));
+            }
+            constexpr uint32_t kA3SharedAddr = 0x1df298u;
+            if (containsRam(kA3SharedAddr, 76)) {
+                shared_ = kA3SharedAddr;
+                console_ = tcm_.r32(kA3SharedAddr + kSharedConsole);
+                char diag[256];
+                char logTail[256];
+                crash(diag, sizeof diag);
+                consoleTail(logTail, sizeof logTail);
+                shared_ = 0;
+                console_ = 0;
+                IOLog("SwitchWLAN: boot timeout %s; arena=%u inuse=%u ovh=%u; console: %s\n", diag, tcm_.r32(0x18102cu),
+                      tcm_.r32(0x18104cu), tcm_.r32(0x181074u), logTail[0] ? logTail : "(empty)");
+            }
+        }
+#endif
         snprintf(why, whyLength, "firmware silent after %u ms (RAM %u KiB at %#x, ARM ioctl %08x reset %08x)",
                  kBootTimeoutMs, ramSize_ / 1024, ramBase_, read(arm->wrap + kAiIoctl), read(arm->wrap + kAiResetCtl));
-        return false;
+        return failBootStep(why, whyLength, waitMs);
     }
     if (!containsRam(shared, 76)) {
         snprintf(why, whyLength, "shared area at %#x, outside RAM", shared);
-        return false;
+        return failBootStep(why, whyLength, waitMs);
     }
     shared_ = shared;
     sharedFlags_ = tcm_.r32(shared);
@@ -408,12 +415,12 @@ bool Chip::bootImage(const uint8_t *image, size_t imageLength, const uint8_t *nv
     if (version < kSharedVersionMin || version > kSharedVersionMax || (sharedFlags_ & kSharedDmaIndex)) {
         snprintf(why, whyLength, "shared area v%u flags %#x: only v5 with indices in RAM is handled", version,
                  sharedFlags_);
-        return false;
+        return failBootStep(why, whyLength, waitMs);
     }
-    const uint64_t ms = (nowNs() - t0) / 1000000;
-    IOLog("SwitchWLAN: firmware up in %llu ms (shared v%u at %#x, flags %#x, RAM %u KiB)\n", ms, version, shared,
+    IOLog("SwitchWLAN: firmware up in %llu ms (shared v%u at %#x, flags %#x, RAM %u KiB)\n", elapsedMs, version, shared,
           sharedFlags_, ramSize_ / 1024);
-    return true;
+    cancelBoot();
+    return StepStatus::kDone;
 }
 
 void Chip::crash(char *out, size_t length)
@@ -547,3 +554,43 @@ size_t nvramConvert(const uint8_t *text, size_t textLength, uint8_t *out, size_t
 }
 
 }  // namespace swlan
+
+extern "C" int switch_wlan_mac(uint8_t wifi[6], uint8_t bt[6])
+{
+    static volatile uint8_t *gCar, *gFuse;
+    constexpr vm_offset_t kCarPA = 0x60006000, kFusePA = 0x7000F800;
+    constexpr uint32_t kClkEnbH = 0x014, kMiscClkEnb = 0x048, kHFuse = 1u << 7, kFuseVisible = 1u << 28;
+    constexpr uint32_t kFuseLot0 = 0x208;
+    auto mapOnce = [](volatile uint8_t *&slot, vm_offset_t pa)->volatile uint8_t *
+    {
+        volatile uint8_t *p = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+        if (!p) {
+            if (volatile uint8_t *mapped = switch_mmio_map(pa, 0x4000)) {
+                volatile uint8_t *expected = nullptr;
+                p = __atomic_compare_exchange_n(&slot, &expected, mapped, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)
+                        ? mapped
+                        : expected;
+            }
+        }
+        return p;
+    };
+    volatile uint8_t *car = mapOnce(gCar, kCarPA);
+    volatile uint8_t *fuse = mapOnce(gFuse, kFusePA);
+    if (!car || !fuse)
+        return -1;
+    if (!(switch_mmio_read32(car, kClkEnbH) & kHFuse) || !(switch_mmio_read32(car, kMiscClkEnb) & kFuseVisible))
+        return -1;
+    const uint32_t lot0 = switch_mmio_read32(fuse, kFuseLot0);
+    if (!lot0)
+        return -1;
+    const uint8_t prefix[5] = {0x98, 0xB6, 0xE9, static_cast<uint8_t>(lot0 >> 16), static_cast<uint8_t>(lot0 >> 8)};
+    for (unsigned i = 0; i < 5; ++i) {
+        wifi[i] = prefix[i];
+        if (bt)
+            bt[i] = prefix[i];
+    }
+    wifi[5] = static_cast<uint8_t>(lot0 + 2);
+    if (bt)
+        bt[5] = static_cast<uint8_t>(lot0 + 1);
+    return 0;
+}

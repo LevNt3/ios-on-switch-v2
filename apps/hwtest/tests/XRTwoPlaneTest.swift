@@ -32,10 +32,7 @@ struct XRTwoPlaneTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let counted = GM20BFacade.counters(of: gpu.device)
         let (buffer, texture) = try Self.surfaceTexture(gpu)
         let draw = try gpu.render(fragment: "solid_fragment", format: Self.format)
@@ -52,7 +49,8 @@ struct XRTwoPlaneTest: HWTest {
         let resampled = try await Self.wrongSamples(gpu, texture, want)
         Self.writePlanes(buffer, Self.cpuWrites[2], &want)
         let words = try await gpu.read(texture, bytesPerPixel: 4)
-        let copiedOut = want.indices.filter { words.loaded(as: UInt32.self, at: $0) != UInt32(want[$0] & 0xffff_ffff) }
+        let copiedOut = want.indices
+            .filter { words.loaded(as: UInt32.self, at: $0) != UInt32(want[$0] & 0xffff_ffff) }
             .count
         let incoming = (0 ..< want.count).map { UInt32(($0 &* 2_654_435_761) & 0x3fff_ffff) }
         try await gpu.upload(incoming.withUnsafeBytes { Array($0) }, to: texture, bytesPerRow: Self.width * 4)
@@ -65,8 +63,7 @@ struct XRTwoPlaneTest: HWTest {
         let directShadows = moved("xr_plane_shadows")
         let cells = XRTwoPlaneCells(gpu: gpu)
         let blend = try await cells.blendWrong()
-        let storage = try await cells.fetchWrong(barrier: false)
-        let barrier = try await cells.fetchWrong(barrier: true)
+        let caFill = try await cells.caFillWrong()
         let cellShadows = moved("xr_plane_shadows") - directShadows
         let narrow = try await cells.narrowWrong()
         let narrowShadows = moved("xr_plane_shadows") - directShadows - cellShadows
@@ -76,7 +73,12 @@ struct XRTwoPlaneTest: HWTest {
         let gatherAlpha = try await cells.gatherWrong(
             texture, want, alpha: true, warmed: warmed["gather_alpha_fragment"]
         )
-        let gatherRed = try await cells.gatherWrong(texture, want, alpha: false, warmed: warmed["gather_red_fragment"])
+        let gatherRed = try await cells.gatherWrong(
+            texture,
+            want,
+            alpha: false,
+            warmed: warmed["gather_red_fragment"]
+        )
         let texels = Self.planes(buffer)
         let nearestApart = XRTwoPlaneModel.nearestApart(nearest.halves, texels)
         let linearApart = XRTwoPlaneModel.linearApart(
@@ -93,13 +95,10 @@ struct XRTwoPlaneTest: HWTest {
         metrics.set("blend_wrong", blend.wrong)
         metrics.set("blend_off_by_one", blend.offByOne)
         metrics.set("blend_interlocked", blend.interlocked)
-        metrics.set("fetch_storage_wrong", storage.wrong)
-        metrics.set("fetch_storage_off_by_one", storage.offByOne)
-        metrics.set("fetch_storage_interlocked", storage.interlocked)
-        metrics.set("fetch_barrier_wrong", barrier.wrong)
-        metrics.set("fetch_barrier_off_by_one", barrier.offByOne)
-        metrics.set("fetch_barrier_interlocked", barrier.interlocked)
-        metrics.set("fetch_barrier_drawn", barrier.fetched)
+        metrics.set("ca_fill_wrong", caFill.wrong)
+        metrics.set("ca_fill_off_by_one", caFill.offByOne)
+        metrics.set("ca_fill_interlocked", caFill.interlocked)
+        metrics.set("ca_fill_fetched", caFill.fetched)
         metrics.set("pair_nearest", nearest.paired ? 1 : 0)
         metrics.set("pair_nearest_apart", nearestApart)
         metrics.set("pair_linear", linear.paired ? 1 : 0)
@@ -136,12 +135,8 @@ struct XRTwoPlaneTest: HWTest {
                     blend.wrong == 0 && blend.interlocked == 0
                 ),
                 (
-                    "Core Animation's blended fills in the storage form are source-over, within one code",
-                    storage.wrong == 0 && storage.interlocked > 0
-                ),
-                (
-                    "Core Animation's blended fills in the barrier form are source-over, within one code",
-                    barrier.wrong == 0 && barrier.interlocked == 0 && barrier.fetched > 0
+                    "Core Animation's blended fills are source-over, within one code, blended by the ROP",
+                    caFill.wrong == 0 && caFill.interlocked == 0 && caFill.fetched == 0
                 ),
                 (
                     "nearest samples through the header pair are the codes' values",
@@ -191,11 +186,7 @@ struct XRTwoPlaneTest: HWTest {
             == kCVReturnSuccess, let buffer = made,
             let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
         else { throw TestFailure("no b3a8 pixel buffer") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: width, height: height, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
+        let descriptor = MTLTextureDescriptor.texture2D(format, width, height, usage: usage, storage: .shared)
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no 550 texture over the b3a8 surface")
         }
@@ -208,14 +199,16 @@ struct XRTwoPlaneTest: HWTest {
     ) async throws {
         paint(&want, draw.rect, texel(draw.color))
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = load
-            pass.colorAttachments[0].clearColor = MTLClearColor(
-                red: Double(clear.x), green: Double(clear.y), blue: Double(clear.z), alpha: Double(clear.w)
-            )
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                load: load,
+                clear: MTLClearColor(
+                    red: Double(clear.x),
+                    green: Double(clear.y),
+                    blue: Double(clear.z),
+                    alpha: Double(clear.w)
+                )
+            ))!
             encoder.setRenderPipelineState(pipeline)
             let r = draw.rect
             GPU.draw(
@@ -281,11 +274,7 @@ struct XRTwoPlaneTest: HWTest {
         let target = try gpu.texture(.rgba16Float, width, height)
         let pipeline = try gpu.render(vertex: "textured_vertex", fragment: "nearest_fragment", format: .rgba16Float)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             encoder.setRenderPipelineState(pipeline)
             var corners = GPU.fullScreen
             var uvs: [SIMD2<Float>] = [SIMD2(0, 1), SIMD2(1, 1), SIMD2(0, 0), SIMD2(1, 0)]

@@ -3,6 +3,7 @@
 #include "XusbHost.h"
 #include "XusbHostRegisters.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 #include "XudcHardware.h"
 #include "XusbPorts.h"
 #include <IOKit/IOLib.h>
@@ -56,8 +57,7 @@ constexpr size_t kFwHeader = 256, kFwCodeTag = 8, kFwCodeSize = 12, kFwCreated =
 
 inline uint32_t le32(const uint8_t *p)
 {
-    return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 | static_cast<uint32_t>(p[2]) << 16 |
-           static_cast<uint32_t>(p[3]) << 24;
+    return switch_le32(p);
 }
 
 // The firmware image stays where the falcon reads it (ILOAD_BASE) for as long as the controller runs.
@@ -104,7 +104,7 @@ bool Controller::loadFirmware(const uint8_t *image, size_t size, char *why, size
     }
     memcpy(gFirmware.va, image, length);
     gFirmware.va[kFwHsicPorts] = 0;  // header->num_hsic_port: no HSIC on this board
-    switch_dcache_clean_invalidate(gFirmware.va, length);
+    switch_dcache_clean(gFirmware.va, length);
     const uint32_t codeTag = le32(image + kFwCodeTag);
     const uint32_t codeSize = le32(image + kFwCodeSize);
     const uint32_t tagBlocks = (codeTag + IMEM_BLOCK - 1) / IMEM_BLOCK;
@@ -156,7 +156,7 @@ bool Controller::loadFirmware(const uint8_t *image, size_t size, char *why, size
 
 unsigned Controller::otgPort()
 {
-    if (!isPowered)
+    if (!powered())
         return 0;
     if (!usb2First) {
         const xhci_port_range usb2 = xhci_find_ports(&readCapability, &regs, static_cast<uint32_t>(kXhciBytes), 2);
@@ -168,7 +168,7 @@ unsigned Controller::otgPort()
 
 unsigned Controller::ssPort()
 {
-    if (!isPowered)
+    if (!powered())
         return 0;
     if (!usb3Count) {
         const xhci_port_range usb3 = xhci_find_ports(&readCapability, &regs, static_cast<uint32_t>(kXhciBytes), 3);
@@ -178,15 +178,49 @@ unsigned Controller::ssPort()
     return xusb_ss_xhci_port(usb3First, usb3Count);
 }
 
+bool Controller::readOperationalStatus(uint32_t *cmd, uint32_t *sts) const
+{
+    const IOInterruptState irq = lockMmio();
+    if (!__atomic_load_n(&isPowered, __ATOMIC_ACQUIRE) || !regs) {
+        unlockMmio(irq);
+        return false;
+    }
+    const uint32_t op = capLength();
+    if (cmd)
+        *cmd = xhci(op);
+    if (sts)
+        *sts = xhci(op + 4);
+    unlockMmio(irq);
+    return true;
+}
+
+bool Controller::readPortsc(unsigned port, uint32_t *value) const
+{
+    const IOInterruptState irq = lockMmio();
+    if (!__atomic_load_n(&isPowered, __ATOMIC_ACQUIRE) || !regs || !port) {
+        unlockMmio(irq);
+        return false;
+    }
+    *value = xhci(xhci_portsc_offset(capLength(), port));
+    unlockMmio(irq);
+    return true;
+}
+
 uint32_t Controller::portsc(unsigned port) const
 {
-    return xhci(xhci_portsc_offset(capLength(), port));
+    uint32_t value = 0;
+    (void)readPortsc(port, &value);
+    return value;
 }
 
 void Controller::setPortPower(unsigned port, bool on)
 {
-    const uint32_t at = xhci_portsc_offset(capLength(), port);
-    switch_mmio_write32(regs, at, xhci_portsc_power(xhci(at), on));
+    const IOInterruptState irq = lockMmio();
+    if (__atomic_load_n(&isPowered, __ATOMIC_ACQUIRE) && regs && port) {
+        const uint32_t at = xhci_portsc_offset(capLength(), port);
+        switch_mmio_write32(regs, at, xhci_portsc_power(xhci(at), on));
+    }
+    unlockMmio(irq);
 }
 
 #if DEVELOPMENT || DEBUG
@@ -213,25 +247,40 @@ void Controller::describePads(char *buffer, size_t size)
 
 void Controller::describePorts(char *buffer, size_t size)
 {
-    if (!isPowered) {
-        snprintf(buffer, size, "xHCI not powered");
-        return;
-    }
-    const uint32_t op = capLength();
-    const unsigned ports = xhci(4) >> 24;
     const unsigned pad = otgPort();
     const unsigned ss = ssPort();
-    const uint32_t padPortsc = pad ? portsc(pad) : 0;
-    const uint32_t ssPortsc = ss ? portsc(ss) : 0;
+    uint32_t cmd = 0, sts = 0, padPortsc = 0, ssPortsc = 0;
+    uint32_t portValues[16] = {};
+    unsigned ports = 0;
+    {
+        const IOInterruptState irq = lockMmio();
+        if (!__atomic_load_n(&isPowered, __ATOMIC_ACQUIRE) || !regs) {
+            unlockMmio(irq);
+            snprintf(buffer, size, "xHCI not powered");
+            return;
+        }
+        const uint32_t op = capLength();
+        ports = xhci(4) >> 24;
+        if (ports > 16)
+            ports = 16;
+        cmd = xhci(op);
+        sts = xhci(op + 4);
+        if (pad)
+            padPortsc = xhci(xhci_portsc_offset(op, pad));
+        if (ss)
+            ssPortsc = xhci(xhci_portsc_offset(op, ss));
+        for (unsigned port = 1; port <= ports; ++port)
+            portValues[port - 1] = xhci(xhci_portsc_offset(op, port));
+        unlockMmio(irq);
+    }
     int n = snprintf(buffer, size,
                      "xHCI USBCMD %#x USBSTS %#x, pad 0 = port %u (USB2 %u+%u): %s %s, SS port 0 = port %u (USB3 "
                      "%u+%u): %s %s; PORTSC",
-                     xhci(op), xhci(op + 4), pad, usb2First, usb2Count, xhci_portsc_link_name(padPortsc),
+                     cmd, sts, pad, usb2First, usb2Count, xhci_portsc_link_name(padPortsc),
                      xhci_portsc_speed_name(padPortsc), ss, usb3First, usb3Count, xhci_portsc_link_name(ssPortsc),
                      xhci_portsc_speed_name(ssPortsc));
-    for (unsigned port = 1; port <= ports && port <= 16 && n > 0 && static_cast<size_t>(n) < size; ++port) {
-        n += snprintf(buffer + n, size - static_cast<size_t>(n), " %u:%#x", port, xhci(xhci_portsc_offset(op, port)));
-    }
+    for (unsigned port = 1; port <= ports && n > 0 && static_cast<size_t>(n) < size; ++port)
+        n += snprintf(buffer + n, size - static_cast<size_t>(n), " %u:%#x", port, portValues[port - 1]);
 }
 #endif
 
@@ -243,7 +292,7 @@ bool Controller::takeMailboxInterrupt()
     switch_mmio_write32(fpci, XUSB_CFG_ARU_SMI_INTR, smi);
     (void)switch_mmio_read32(fpci, XUSB_CFG_ARU_SMI_INTR);  // Linux reads again against a spurious ARU SMI
     if (smi & SMI_INTR_FW_HANG)
-        mailboxHang = true;
+        __atomic_store_n(&mailboxHang, true, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -275,7 +324,7 @@ bool Controller::serviceMailbox(uint32_t &answer, uint32_t &answerData, xusb_mbo
 {
     answer = 0;
     deferred.pending = false;
-    if (mailboxHang)
+    if (__atomic_load_n(&mailboxHang, __ATOMIC_ACQUIRE))
         return false;
     const uint32_t message = switch_mmio_read32(fpci, XUSB_CFG_ARU_MBOX_DATA_OUT);
     const uint32_t cmd = message >> 24;

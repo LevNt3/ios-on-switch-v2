@@ -45,6 +45,20 @@ exports_files([
     "rustfmt.toml",
 ])
 
+filegroup(
+    name = "clang_tidy_configs",
+    srcs = [
+        ".clang-format",
+        ".clang-tidy",
+        "diagnostics/.clang-tidy",
+        "drivers/.clang-tidy",
+        "kits/.clang-tidy",
+        "//drivers/TegraBPMP:.clang-format",
+        "//drivers/TegraDFLL:.clang-format",
+        "//drivers/TegraGM20B:.clang-format",
+    ],
+)
+
 # Never walk the root: its directory also holds out/ (agents' scratch, large and untracked), and a recursive glob or
 # subpackages(**) here costs every Bazel command tens of seconds of loading. The root's own files are the top-level
 # ones, .github/, docs/ and the .clang-tidy of drivers/, diagnostics/ and kits/ (no package of their own; the glob stops

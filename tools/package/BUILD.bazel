@@ -1,5 +1,6 @@
 # The boot entry's packaging steps, one py_binary each: //boot:package (boot/defs.bzl) runs every one as its own
 # action, so an edit to one module reruns only the steps that import it.
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
@@ -51,9 +52,31 @@ py_library(
     ],
 )
 
-py_binary(
-    name = "boot_args",
-    srcs = ["boot_args.py"],
+cc_binary(
+    name = "lz4_shard",
+    srcs = ["lz4_shard.c"],
+    copts = [
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    deps = ["//tools:liblz4"],
+)
+
+py_test(
+    name = "lz4_shard_test",
+    size = "small",
+    srcs = ["lz4_shard_test.py"],
+    args = [
+        "$(rlocationpath //tools:lz4)",
+        "$(rlocationpath :lz4_shard)",
+    ],
+    data = [
+        ":lz4_shard",
+        "//tools:lz4",
+    ],
+    deps = ["@rules_python//python/runfiles"],
 )
 
 py_binary(
@@ -115,6 +138,7 @@ py_test(
     data = [
         "//drivers/NativeSwitchBlock:helper/com.brunostjohn.switch.sdwake.plist",
         "//drivers/SwitchAppRegistration:com.brunostjohn.switch.bootstrap-apps.plist",
+        "//drivers/SwitchFairPlay:com.brunostjohn.switch.sapd.plist",
     ],
     imports = ["."],
     deps = ["//tools/trustcache"],
@@ -136,21 +160,23 @@ py_binary(
     ],
 )
 
-py_binary(
-    name = "bl33",
-    srcs = ["bl33.py"],
+py_library(
+    name = "boot_script",
+    srcs = ["boot_script.py"],
+    imports = ["."],
     deps = [
-        ":kernel_window",
         ":loader_abi",
+        ":uimage",
     ],
 )
 
 py_binary(
-    name = "boot_script",
-    srcs = ["boot_script.py"],
+    name = "bl33",
+    srcs = ["bl33.py"],
     deps = [
+        ":boot_script",
+        ":kernel_window",
         ":loader_abi",
-        ":uimage",
     ],
 )
 
@@ -238,7 +264,7 @@ py_test(
         "//drivers/SwitchBluetooth:BlueTool/BlueTool.c",
         "//drivers/TegraGM20BMetal:compiler/SwitchShaderCompilerJetsam.h",
         "//overlay:manifest.json",
-        "//overlay:overlay_sources",
+        "//overlay:all_overlay_sources",
     ],
     imports = ["."],
     deps = [

@@ -27,10 +27,7 @@ struct RecoverKernelStallTest: HWTest {
 
     func run(_ context: TestContext) async throws -> Outcome {
         guard let connection = GPUConnection() else { return .fail("no TegraGM20B connection") }
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         let probeBench: BenchRunner
         do {
             probeBench = try BenchRunner.open()
@@ -39,16 +36,7 @@ struct RecoverKernelStallTest: HWTest {
         }
         let bands = try gpu.render(vertex: "bands_vertex", fragment: "bands_blend_fragment", format: .bgra8Unorm)
         let target = try gpu.texture(.bgra8Unorm, 1280, 720)
-        let compositor = await context.onStage { stage -> RecoverCompositorProbe in
-            let probe = RecoverCompositorProbe(device: gpu.device, bench: probeBench)
-            probe.probe.frame = CGRect(x: stage.bounds.width - 58, y: 10, width: 48, height: 48)
-            probe.probe.contentsScale = UIScreen.main.scale
-            stage.layer.addSublayer(probe.probe)
-            return probe
-        }
-        await MainActor.run { compositor.start() }
-        try await Task.sleep(nanoseconds: 500_000_000)
-        await MainActor.run { compositor.measure() }
+        let compositor = try await RecoverCompositorProbe.stageAndWarmUp(context, device: gpu.device, bench: probeBench)
         defer { _ = PresentCopyResetTest.call(connection, PresentCopyResetTest.disarm) }
 
         let load = try (0 ..< Self.loadBuffers).map { _ in try Self.bands(gpu, bands, target) }
@@ -59,10 +47,8 @@ struct RecoverKernelStallTest: HWTest {
             return (kr, reply, held)
         }
         load.forEach { $0.waitUntilCompleted() }
-        await MainActor.run { compositor.stop() }
-        let presented = await MainActor.run { compositor.presented }
-        let fillErrors = await MainActor.run { compositor.fillErrors }
-        await context.clearStage()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let probeReport = await RecoverCompositorProbe.stopAndClear(compositor, context)
         if kr == GPUConnection.kIOReturnUnsupported { return .skip("a release kernel has no copy reset") }
         guard kr == KERN_SUCCESS else { return .fail("arm: \(GPUConnection.hex(kr))") }
 
@@ -71,8 +57,6 @@ struct RecoverKernelStallTest: HWTest {
         let redone = Int(GPUConnection.uint32(reply, 12))
         let killed = Int(GPUConnection.uint32(reply, 16))
         let verdict = GPUConnection.int32(reply, 20)
-        let shown = Pacing(times: presented.sorted(), period: 1.0 / 60)
-        let gapMs = shown.intervals.max() ?? 0
         var metrics = Metrics()
         metrics.set("state", Int(state))
         metrics.set("status", Int(status))
@@ -81,10 +65,7 @@ struct RecoverKernelStallTest: HWTest {
         metrics.set("second_verdict", Int(verdict))
         metrics.set("engine_status", String(format: "%08x", GPUConnection.uint32(reply, 8)))
         metrics.set("load_failed", load.filter { $0.status == .error }.count)
-        metrics.set("present_gap_ms", gapMs, digits: 1)
-        metrics.set("gap_bound_ms", Self.gapBoundMs, digits: 0)
-        metrics.set("present_frames", shown.frames)
-        metrics.set("probe_fill_errors", fillErrors)
+        probeReport.recordMetrics(&metrics, gapBoundMs: Self.gapBoundMs)
         metrics.set("copy_held", held)
         if state == PresentCopyResetTest.armed { return PresentCopyResetTest.uncut(held, metrics) }
         return .judged(
@@ -93,7 +74,7 @@ struct RecoverKernelStallTest: HWTest {
                 ("the second cut reset and redid the work, never the hardware-failure row", verdict == Self.redo),
                 ("the frame was copied again on the GPU", redone >= 2),
                 ("the display flipped it: status 0, no CPU copy", status == 0),
-                ("the compositor kept presenting within the bound", shown.frames > 0 && gapMs <= Self.gapBoundMs),
+                probeReport.presentCheck(gapBoundMs: Self.gapBoundMs),
             ], metrics
         )
     }
@@ -101,11 +82,7 @@ struct RecoverKernelStallTest: HWTest {
     /// One command buffer of full-screen draws, each over ten milliseconds of GR's work (DrawBands.metal), committed
     static func bands(_ gpu: GPU, _ pipeline: MTLRenderPipelineState, _ target: MTLTexture) throws -> MTLCommandBuffer {
         try gpu.commit { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .dontCare))!
             encoder.setRenderPipelineState(pipeline)
             for _ in 0 ..< drawsPerBuffer { encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
             encoder.endEncoding()

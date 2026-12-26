@@ -96,10 +96,7 @@ public struct YcbcrLoadTest: HWTest {
     }
 
     public func run(_ context: TestContext) async throws -> Outcome {
-        let probe = try GPU.make()
-        guard GM20BFacade.kind(of: probe.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: probe.device)))")
-        }
+        let probe = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         var wrong: [String] = []
@@ -132,21 +129,13 @@ public struct YcbcrLoadTest: HWTest {
 
     func exercise(_ gpu: GPU, _ c: Case) async throws -> Result {
         let (w, h) = (Self.width, Self.height)
-        var made: CVPixelBuffer?
-        let attributes =
-            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
-        guard CVPixelBufferCreate(nil, w, h, c.fourcc, attributes, &made) == kCVReturnSuccess, let buffer = made,
-              let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
-              let format = MTLPixelFormat(rawValue: c.format)
-        else { throw TestFailure("no surface") }
-        if let matrix = c.matrix { IOSurfaceSetValue(surface, "IOSurfaceYCbCrMatrix" as CFString, matrix) }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-            throw TestFailure("no texture")
-        }
+        guard let (buffer, texture) = YcbcrTargetTest.surfaceTexture(
+            gpu, fourcc: c.fourcc, format: c.format, width: w, height: h,
+            configureSurface: { surface in
+                if let matrix = c.matrix { IOSurfaceSetValue(surface, "IOSurfaceYCbCrMatrix" as CFString, matrix) }
+            }
+        ), let format = MTLPixelFormat(rawValue: c.format)
+        else { throw TestFailure("no surface or texture") }
         let state = try gpu.render(fragment: "texel_values", format: format)
         let data = try gpu.buffer(Self.values(w * h, seed: UInt64(c.format) * 7 + UInt64(h)))
         let rows = Self.rows(c)
@@ -155,19 +144,13 @@ public struct YcbcrLoadTest: HWTest {
             let before = Self.fill(buffer, rows, seed: UInt64(c.format) * 131 + UInt64(w))
             var width = UInt32(w)
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = .load
-                pass.colorAttachments[0].storeAction = .store
-                let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+                let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .load))!
                 if drawn {
                     encoder.setRenderPipelineState(state)
                     encoder.setScissorRect(Self.rect)
-                    var corners = GPU.fullScreen
-                    encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                     encoder.setFragmentBuffer(data, offset: 0, index: 0)
                     encoder.setFragmentBytes(&width, length: 4, index: 1)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(encoder)
                 }
                 encoder.endEncoding()
             }

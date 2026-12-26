@@ -32,9 +32,7 @@ struct PlanesBlitsTest: HWTest {
     var timeout: TimeInterval { 120 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
@@ -51,7 +49,10 @@ struct PlanesBlitsTest: HWTest {
                     metrics.set("\(key)_path", String(result.path.prefix(60)))
                 }
                 checks.append(("\(key): on the driver", result.path == "gm20b"))
-                checks.append(("\(key): \(result.changed) bytes off its rule (\(result.text))", result.changed == 0))
+                checks.append((
+                    "\(key): \(result.changed) bytes off its rule (\(result.text))",
+                    result.changed == 0
+                ))
             } catch {
                 off += 1
                 checks.append(("\(key): \(GPU.describe(error))", false))
@@ -74,10 +75,7 @@ struct PlanesBlitsTest: HWTest {
         let skips = cases.reduce(0) { $0 + $1.skips }
         metrics.set("skipped_expected", skips)
         checks.append(FailedCounts(before: before, after: counted).skipCheck(expecting: ["call.blit": skips]))
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
+        return FacadeRun.finish(gpu, before: before, metrics: metrics, checks: checks, pathsKey: nil)
     }
 
     /// The process's raw:<reason> lines (kits/SwitchRefusal: subsystem com.brunostjohn.switch.refusal, category raw,

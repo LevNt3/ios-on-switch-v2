@@ -85,11 +85,21 @@ static IORTC *publishedRTC()
         return cached;
     }
     const IOService *resources = IOService::getResourceService();
-    IORTC *rtc = resources ? OSDynamicCast(IORTC, resources->getProperty("IORTC")) : nullptr;
-    if (rtc != nullptr) {
-        __atomic_store_n(&gCachedRtc, rtc, __ATOMIC_RELEASE);
+    const OSObject *obj = resources ? resources->copyProperty("IORTC") : nullptr;
+    // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange below stores it
+    IORTC *rtc = OSDynamicCast(IORTC, obj);
+    if (rtc == nullptr) {
+        OSSafeReleaseNULL(obj);
+        return nullptr;
     }
-    return rtc;
+    // NOLINTNEXTLINE(misc-const-correctness): the compare-exchange writes it
+    IORTC *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&gCachedRtc, &expected, rtc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        rtc->release();
+        return expected;
+    }
+    // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): gCachedRtc keeps the retained RTC for good
+    return __atomic_load_n(&gCachedRtc, __ATOMIC_ACQUIRE);
 }
 
 void ArmDTPlatform::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)

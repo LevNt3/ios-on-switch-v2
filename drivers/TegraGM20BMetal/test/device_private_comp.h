@@ -127,7 +127,12 @@ protected:
             kinds.push_back(op.kind);
         };
         std::string err;
-        ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+        ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, role())) << err;
+    }
+
+    virtual gm20b::Device::Role role() const
+    {
+        return gm20b::Device::Role::Client;
     }
 
     bool bound(uint32_t kind)

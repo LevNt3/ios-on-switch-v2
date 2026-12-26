@@ -91,4 +91,26 @@ TEST(TakePool, ThreadsTakingAndKeepingNeverShareAnItem)
     EXPECT_EQ(values, moved.load()) << "each item kept its count across threads";
 }
 
+// Items kept on one stack are taken only from it, and each stack counts its own
+TEST(TakePool, EachStackGivesOnlyWhatWasKeptOnIt)
+{
+    gm20b::TakePool<Item, 4, 3> pool;
+    uint32_t a, b;
+    pool.room(a)->value = 1;
+    pool.keep(a, 0);
+    pool.room(b)->value = 2;
+    pool.keep(b, 2);
+    EXPECT_EQ(pool.kept(), 2u);
+    EXPECT_EQ(pool.kept(0), 1u);
+    EXPECT_EQ(pool.kept(1), 0u);
+    EXPECT_EQ(pool.kept(2), 1u);
+    uint32_t node;
+    EXPECT_EQ(pool.take(node, 1), nullptr);
+    Item *taken = pool.take(node, 2);
+    ASSERT_NE(taken, nullptr);
+    EXPECT_EQ(taken->value, 2u);
+    EXPECT_EQ(pool.kept(2), 0u);
+    EXPECT_EQ(pool.kept(), 1u);
+}
+
 }  // namespace

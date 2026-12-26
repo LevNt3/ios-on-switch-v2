@@ -11,6 +11,8 @@ struct SwitchSdPipeSlot {
     uint64_t lba = 0;
     uint32_t sectors = 0;
     uint32_t descriptors = 0;
+    uint32_t preparedTier0Gen = 0;
+    uint8_t klass = 0;
     bool write = false;
     bool direct = false;
     bool staged = false;
@@ -123,6 +125,16 @@ template <typename Slot> struct SwitchSdPipeline {
         Slot *s = prepared;
         prepared = nullptr;
         return s;
+    }
+
+    bool preparedPreemptible() const
+    {
+        return prepared != nullptr && !prepared->write && prepared->klass > 0;
+    }
+
+    bool canRetractForTier0(uint32_t curTier0QueuedGen) const
+    {
+        return preparedPreemptible() && curTier0QueuedGen != prepared->preparedTier0Gen;
     }
 
     bool shouldSleep() const

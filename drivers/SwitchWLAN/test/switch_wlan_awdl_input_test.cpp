@@ -245,8 +245,83 @@ TEST(SwitchWLANAwdlInputDriver, HostDeliverAndDeliverPacketsAreWhatTheTestModels
     EXPECT_FALSE(deliver.has("mbuf_copyback("));
     const auto input = switch_ios::test::Block(source, "void deliverPackets(ifnet_t ifp, mbuf_t input)");
     EXPECT_TRUE(input.before("mbuf_pkthdr_setheader(m, mbuf_data(m));", "mbuf_adj(m, ETHER_HDR_LEN);"));
-    EXPECT_TRUE(input.before("mbuf_adj(m, ETHER_HDR_LEN);", "ifnet_input(ifp, m, &inc);"));
+    EXPECT_TRUE(input.before("mbuf_adj(m, ETHER_HDR_LEN);", "ifnet_input(ifp, input, &inc);"));
     EXPECT_TRUE(switch_ios::test::Block(source, "void hostQueued(void *, char *line, size_t size)")
                     .has("switch_wlan_awdl_input_describe(gQueued, line, size);"));
+}
+
+TEST(SwitchWLANAwdlInputDriver, ZeroCopyLoanUsesSharedAttachAndDeliverPackets)
+{
+    const auto eth = tcpFrame(273);
+    switch_a3_raw_rx header = {};
+    header.magic = SWITCH_A3_RAW_RX_MAGIC;
+    header.version = SWITCH_A3_RAW_RX_VERSION;
+    header.header_bytes = sizeof header;
+    header.frame_bytes = static_cast<uint16_t>(eth.size());
+    header.rssi = -40;
+    header.flags = SWITCH_A3_RX_ETHERNET;
+    header.tsf = kTsf;
+    header.session = header.clock_epoch = 1;
+    header.config_generation = 4;
+    std::vector<uint8_t> record(sizeof header + eth.size());
+    memcpy(record.data(), &header, sizeof header);
+    memcpy(record.data() + sizeof header, eth.data(), eth.size());
+    switch_a3_raw_rx decoded = {};
+    size_t frameLength = 0;
+    ASSERT_TRUE(switch_a3_rx_decode(record.data(), record.size(), 1, 1, 4, &decoded, &frameLength));
+    EXPECT_EQ(frameLength, eth.size());
+    EXPECT_EQ(memcmp(record.data() + sizeof decoded, eth.data(), eth.size()), 0);
+
+    const auto source = switch_ios::test::SourceText("../SwitchWLANAwdl.cpp");
+    const auto loan = switch_ios::test::Block(source, "bool hostDeliverLoan(");
+    EXPECT_TRUE(loan.has("swlan::net::attachRxLoan("));
+    EXPECT_TRUE(loan.before("mbuf_pkthdr_setrcvif(m, ifp);", "appendInput(gInputHead, gInputTail, m, m);"));
+    EXPECT_TRUE(loan.before("appendInput(gInputHead, gInputTail, m, m);", "scheduleDrainIfNeeded();"));
+    EXPECT_FALSE(loan.has("deliverPackets("));
+    EXPECT_FALSE(loan.has("ifnet_input("));
+    EXPECT_FALSE(loan.has("bpf_tap_in("));
+}
+
+TEST(SwitchWLANAwdlInputDriver, WorkloopGateInversionsLifecycleAndBoundsAreFixed)
+{
+    const auto source = switch_ios::test::SourceText("../SwitchWLANAwdl.cpp");
+
+    const auto dequeue = switch_ios::test::Block(source, "size_t dequeueEthFrame(");
+    EXPECT_FALSE(dequeue.has("ifnet_dequeue("));
+
+    const auto ready = switch_ios::test::Block(source, "void updateFullmacDataReady()");
+    EXPECT_TRUE(ready.has("ifnet_start(gIf);"));
+    EXPECT_FALSE(ready.has("scheduleTxStart("));
+
+    const auto txReady = switch_ios::test::Block(source, "void onAwdlTxReady(");
+    EXPECT_TRUE(txReady.has("ifnet_start(gIf);"));
+    EXPECT_FALSE(txReady.has("scheduleTxStart("));
+
+    const auto netWork = switch_ios::test::Block(source, "void awdlNetWork(");
+    EXPECT_FALSE(netWork.has("createInterface()"));
+    EXPECT_FALSE(netWork.has("createDownInterface()"));
+    EXPECT_FALSE(netWork.has("radioLocked("));
+    EXPECT_FALSE(netWork.has("ifnet_start("));
+    EXPECT_TRUE(netWork.has("taken < kAwdlNetEventBatch"));
+    EXPECT_TRUE(netWork.has("if (taken == kAwdlNetEventBatch) swlan::net::signal_awdl_net();"));
+
+    const auto worker = switch_ios::test::Block(source, "bool scheduleIfWorker()");
+    EXPECT_TRUE(worker.has("thread_call_allocate_with_options("));
+    EXPECT_TRUE(worker.has("THREAD_CALL_OPTIONS_ONCE"));
+
+    const auto alloc = switch_ios::test::Block(source, "bool allocateStack(");
+    EXPECT_TRUE(alloc.has("IOFree(outCore, awdl_core_size());"));
+
+    const auto publish = switch_ios::test::Block(source, "void publishService()");
+    EXPECT_TRUE(publish.has("if (!s->start(platform)) { s->detach(platform); s->release();"));
+    EXPECT_TRUE(publish.has("if (gIf == expectedIf && !gService)"));
+    EXPECT_TRUE(publish.before("gService = s;", "s->registerService();"));
+
+    const auto del = switch_ios::test::Block(source, "extern \"C\" int switch_wlan_awdl_vif_delete(");
+    EXPECT_TRUE(del.has("__atomic_load_n(&gCapable, __ATOMIC_ACQUIRE)"));
+
+    const auto start = switch_ios::test::Block(source, "void startStack(");
+    EXPECT_TRUE(start.has("gCapsStorage = *caps;"));
+    EXPECT_TRUE(start.has("gCaps = &gCapsStorage;"));
 }
 }  // namespace

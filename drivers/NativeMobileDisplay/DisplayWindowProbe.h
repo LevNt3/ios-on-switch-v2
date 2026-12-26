@@ -170,51 +170,40 @@ inline Surface bgra(uint32_t width, uint32_t height, uint8_t yLog2)
     return s;
 }
 
+inline void transformCoord(Content content, uint32_t x, uint32_t y, uint32_t landW, uint32_t landH, uint32_t cropX,
+                           uint32_t cropY, uint32_t &bx, uint32_t &by)
+{
+    bx = x;
+    by = y;
+    if (content == Content::Turned) {
+        bx = landW - 1 - y;
+        by = x;
+    } else if (content == Content::TurnedV) {
+        bx = y;
+        by = landH - 1 - x;
+    } else if (content == Content::TurnedPlain) {
+        bx = y;
+        by = x;
+    } else if (content == Content::TurnedHV) {
+        bx = landW - 1 - y;
+        by = landH - 1 - x;
+    } else if (content == Content::Cropped) {
+        bx = cropX + x;
+        by = cropY + y;
+    }
+}
+
 // The base picture's luma pixel (bx, by) that surface pixel (x, y) shows. A turned surface's pixel (x, y) is panel line
 // y, pixel x: landscape column width - 1 - y, row x (H_DIRECTION), or column y, row height - 1 - x (V_DIRECTION).
 inline void sourceOf(const Surface &s, uint32_t x, uint32_t y, uint32_t &bx, uint32_t &by)
 {
-    bx = x;
-    by = y;
-    if (s.content == Content::Turned) {
-        bx = kLandscapeWidth - 1 - y;
-        by = x;
-    } else if (s.content == Content::TurnedV) {
-        bx = y;
-        by = kLandscapeHeight - 1 - x;
-    } else if (s.content == Content::TurnedPlain) {
-        bx = y;
-        by = x;
-    } else if (s.content == Content::TurnedHV) {
-        bx = kLandscapeWidth - 1 - y;
-        by = kLandscapeHeight - 1 - x;
-    } else if (s.content == Content::Cropped) {
-        bx = s.cropX + x;
-        by = s.cropY + y;
-    }
+    transformCoord(s.content, x, y, kLandscapeWidth, kLandscapeHeight, s.cropX, s.cropY, bx, by);
 }
 
 // The same for a 4:2:0 chroma sample: a turn keeps 2x2 cells whole because the landscape sides are even.
 inline void chromaSourceOf(const Surface &s, uint32_t cx, uint32_t cy, uint32_t &bx, uint32_t &by)
 {
-    bx = cx;
-    by = cy;
-    if (s.content == Content::Turned) {
-        bx = kLandscapeWidth / 2 - 1 - cy;
-        by = cx;
-    } else if (s.content == Content::TurnedV) {
-        bx = cy;
-        by = kLandscapeHeight / 2 - 1 - cx;
-    } else if (s.content == Content::TurnedPlain) {
-        bx = cy;
-        by = cx;
-    } else if (s.content == Content::TurnedHV) {
-        bx = kLandscapeWidth / 2 - 1 - cy;
-        by = kLandscapeHeight / 2 - 1 - cx;
-    } else if (s.content == Content::Cropped) {
-        bx = s.cropX / 2 + cx;
-        by = s.cropY / 2 + cy;
-    }
+    transformCoord(s.content, cx, cy, kLandscapeWidth / 2, kLandscapeHeight / 2, s.cropX / 2, s.cropY / 2, bx, by);
 }
 
 template <typename ByteAt> void fillPlane(uint8_t *plane, const Surface &s, uint32_t rows, ByteAt byteAt)
@@ -302,29 +291,23 @@ inline Window rowWindow(const Surface &s, uint32_t x = 0, uint32_t y = 0)
     return w;
 }
 
-// Landscape NV12 `s` column-scanned onto the panel at 1:1: PRESCALED V is the source width, H its height in bytes;
+// Landscape `s` column-scanned onto the panel at 1:1: PRESCALED V is the source width, H its height in bytes;
 // H_DIRECTION starts at the line's last byte, V_DIRECTION at the last line (L4T window.c: (x + w) * Bpp - 1, y + h - 1).
 inline Window columnWindow(const Surface &s, bool hDirection, bool vDirection = false)
 {
     Window w = rowWindow(s);
-    w.options = native_planes::kWinEnable | native_planes::kCscEnable | native_column_scan::kScanColumn |
+    const uint32_t bpp = s.nv12 ? 1 : 4;
+    w.options = native_planes::kWinEnable | (s.nv12 ? native_planes::kCscEnable : 0) | native_column_scan::kScanColumn |
                 (hDirection ? native_column_scan::kHDirection : 0) | (vDirection ? native_column_scan::kVDirection : 0);
-    w.prescaled = s.width << 16 | s.height;
-    w.hOffset = hDirection ? s.width - 1 : 0;
+    w.prescaled = s.width << 16 | s.height * bpp;
+    w.hOffset = hDirection ? s.width * bpp - 1 : 0;
     w.vOffset = vDirection ? s.height - 1 : 0;
     return w;
 }
 
-// Landscape BGRA `s` column-scanned onto the panel at 1:1 by window B: as columnWindow, H counting 4 bytes a pixel.
 inline Window columnWindowBgra(const Surface &s, bool hDirection, bool vDirection = false)
 {
-    Window w = rowWindow(s);
-    w.options = native_planes::kWinEnable | native_column_scan::kScanColumn |
-                (hDirection ? native_column_scan::kHDirection : 0) | (vDirection ? native_column_scan::kVDirection : 0);
-    w.prescaled = s.width << 16 | s.height * 4;
-    w.hOffset = hDirection ? s.width * 4 - 1 : 0;
-    w.vOffset = vDirection ? s.height - 1 : 0;
-    return w;
+    return columnWindow(s, hDirection, vDirection);
 }
 
 // `s` row-scanned from its last byte (h) and its last row (v): transform words 1 to 3's directions.
@@ -347,7 +330,7 @@ enum Check : uint8_t {
 
 struct Step {
     const char *name = "";
-    Window a, b;
+    Window a, b, c;
     const Extra *extra = nullptr;  // DisplayWindowProbeExtras.h
     unsigned extras = 0;
     Check check = kShown;
@@ -363,13 +346,13 @@ struct Plan {
     uint64_t bytes = 0;
 };
 
-// The plan's heaviest window B step (32-bit RGB over NV12) as the planes' bandwidth and memory admission take a layer:
-// what the run reserves for window B. False when no step shows window B.
-inline bool heaviestOverlay(const Step *steps, unsigned count, native_planes::Image &image)
+// The plan's heaviest window B or C step (32-bit RGB over NV12) as the planes' bandwidth and memory admission take a
+// layer: what the run reserves for that overlay window. False when no step shows that window.
+inline bool heaviestOverlay(const Step *steps, unsigned count, native_planes::Image &image, bool windowC = false)
 {
     bool found = false;
     for (unsigned i = 0; i < count; ++i) {
-        const Window &w = steps[i].b;
+        const Window &w = windowC ? steps[i].c : steps[i].b;
         const bool yuv = w.depth == native_planes::kDepthYCbCr420SP;
         if (!w.on() || (found && (yuv || !image.yuv)))
             continue;
@@ -400,12 +383,13 @@ inline unsigned addSurface(Plan &p, Surface s)
 }
 
 inline void addStep(Plan &p, const char *name, const Window &a, const Window &b, Check check = kShown,
-                    unsigned against = 0)
+                    unsigned against = 0, const Window &c = Window())
 {
     Step &s = p.step[p.steps++];
     s.name = name;
     s.a = a;
     s.b = b;
+    s.c = c;
     s.check = check;
     s.against = static_cast<uint8_t>(against);
 }
@@ -476,14 +460,16 @@ inline Plan columnScanBgraPlan()
     addStep(p, "turned_v", off, rowWindow(turnedV));
     addStep(p, "scan_v", off, columnWindowBgra(land, false, true), kEqual, 3);
     addStep(p, "scan_b_pixel", off, pixelStart, kReport, 0);
+    addStep(p, "scan_c", off, off, kEqual, 0, columnWindowBgra(land, true));
+    addStep(p, "scan_c_v", off, off, kEqual, 3, columnWindowBgra(land, false, true));
     return p;
 }
 
-// V7: the column-scan words V6 leaves, and a pitch-linear flip, on window B. Transform 6 (SCAN_COLUMN alone) and 5
-// (SCAN_COLUMN | H | V) are checked against the picture turned in memory. Word 6's picture, row-scanned from its last
-// byte and row (H and V, the directions of words 1 to 3 on a pitch surface), must equal word 5's. A start one whole
-// pixel in must differ from a start at the last pixel, so the window takes ADDR_H_OFFSET at all; both cross one column
-// fewer, so neither reads outside the surface.
+// V7: the column-scan words V6 leaves, and a pitch-linear flip, on windows B and C. Transform 6 (SCAN_COLUMN alone)
+// and 5 (SCAN_COLUMN | H | V) are checked against the picture turned in memory. Word 6's picture, row-scanned from its
+// last byte and row (H and V, the directions of words 1 to 3 on a pitch surface), must equal word 5's. A start one
+// whole pixel in must differ from a start at the last pixel, so the window takes ADDR_H_OFFSET at all; both cross one
+// column fewer, so neither reads outside the surface.
 inline Plan columnScanWordsPlan()
 {
     Plan p;
@@ -510,11 +496,12 @@ inline Plan columnScanWordsPlan()
     addStep(p, "flip_hv", off, flip, kEqual, 2);
     addStep(p, "last_in", off, lastIn);
     addStep(p, "pixel_in", off, pixelIn, kDiffer, 5);
+    addStep(p, "scan_c_hv", off, off, kEqual, 2, columnWindowBgra(land, true, true));
     return p;
 }
 
-// V8: words 1 and 2 alone, the flips window B takes at 1:1 without SCAN_COLUMN, on a pitch-linear surface and in the
-// GPU's 16-GOB blocks. Row-scanned, word 6's picture mirrored across is word 4's, and mirrored down is word 7's, so
+// V8: words 1 and 2 alone, the flips windows B and C take at 1:1 without SCAN_COLUMN, on a pitch-linear surface and in
+// the GPU's 16-GOB blocks. Row-scanned, word 6's picture mirrored across is word 4's, and mirrored down is word 7's, so
 // V6's references judge them; word 3 in blocks is checked against word 5's picture.
 inline Plan flipWordsPlan()
 {
@@ -534,7 +521,7 @@ inline Plan flipWordsPlan()
     addStep(p, "turned_b", off, rowWindow(down));
     addStep(p, "flip_v", off, flipWindow(plain, false, true), kEqual, 2);
     addStep(p, "flip_h_blocks", off, flipWindow(blocks, true, false), kEqual, 0);
-    addStep(p, "flip_v_blocks", off, flipWindow(blocks, false, true), kEqual, 2);
+    addStep(p, "flip_c_v_blocks", off, off, kEqual, 2, flipWindow(blocks, false, true));
     addStep(p, "turned_hv", off, rowWindow(half));
     addStep(p, "flip_hv_blocks", off, flipWindow(blocks, true, true), kEqual, 6);
     return p;

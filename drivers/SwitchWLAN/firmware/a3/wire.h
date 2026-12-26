@@ -16,6 +16,7 @@
 #define SWITCH_A3_RAW_RX_MAGIC    0x58525753u
 #define SWITCH_A3_RAW_RX_VERSION  2u
 #define SWITCH_A3_RX_FCS_PRESENT  1u
+#define SWITCH_A3_RX_ETHERNET     (1u << 1)
 #define SWITCH_A3_MAX_SLOTS       16u
 #define SWITCH_A3_MAX_FRAME       1800u
 #define SWITCH_A3_CLOCK_STALE     (-35)
@@ -42,6 +43,9 @@ enum switch_a3_feature {
     SWITCH_A3_FEATURE_SCHEDULE = 1u << 3,
     SWITCH_A3_FEATURE_COEX = 1u << 4,
     SWITCH_A3_FEATURE_CLOCK = 1u << 5,
+    SWITCH_A3_FEATURE_FULLMAC_AWDL = 1u << 6,
+    SWITCH_A3_FEATURE_FULLMAC_DATA = 1u << 7,
+    SWITCH_A3_FEATURE_EN0_OFFLOAD = 1u << 8,
     SWITCH_A3_FEATURE_REQUIRED = (1u << 6) - 1u
 };
 
@@ -107,7 +111,9 @@ struct switch_a3_schedule {
 
 enum switch_a3_tx_flag {
     SWITCH_A3_TX_NO_ACK = 1u << 0,
-    SWITCH_A3_TX_ON_CHANNEL_ONLY = 1u << 1
+    SWITCH_A3_TX_ON_CHANNEL_ONLY = 1u << 1,
+    SWITCH_A3_TX_RELATIVE_TTL = 1u << 2,
+    SWITCH_A3_TX_ETHERNET = 1u << 3
 };
 
 struct switch_a3_tx_header {

@@ -23,7 +23,8 @@ TEST(DcHost1xClassProbe, ItIsDebugOnlyAndUsesTheJobApi)
     ASSERT_NE(gate, std::string::npos);
     EXPECT_LT(gate, probe.find("void dcClassProbe()"));
     EXPECT_EQ(Between(probe, "#else\n", "#endif"),
-              "static void dcClassRegister()\n{}\n\nstatic bool dcChannelProbed()\n{\n    return false;\n}\n");
+              "static void dcClassRegister()\n{}\n\nstatic void dcClassCleanup()\n{}\n\nstatic bool dcChannelProbed()\n"
+              "{\n    return false;\n}\n");
     EXPECT_NE(probe.find("switch_host1x_job_copy(kDcClassChannel, words, n, dcClassSyncpts[2], s.channelAt)"),
               std::string::npos);
     EXPECT_NE(probe.find("kDcClassChannel = TEGRA_HOST1X_CHANNEL_DISPLAY"), std::string::npos)

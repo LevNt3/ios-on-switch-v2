@@ -36,7 +36,40 @@ def deb(path: Path, spec: tuple[str, str, str], files: dict, scripts: tuple[str,
     packages.write_deb(path, control, entries)
 
 
+def signed_sshd(work: Path) -> bytes:
+    """Return an arm64 image signed with one entitlement of its own, as Procursus signs sshd."""
+    image = work / 'sshd'
+    subprocess.run(
+        ['/usr/bin/xcrun', '--sdk', 'macosx', 'clang', '-arch', 'arm64', '-x', 'c', '-', '-o', str(image)],
+        input=b'int main(void) { return 0; }\n',
+        capture_output=True,
+        check=True,
+    )
+    entitlements = work / 'sshd.entitlements'
+    entitlements.write_bytes(plistlib.dumps({'platform-application': True}))
+    subprocess.run(
+        ['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(entitlements), str(image)],
+        capture_output=True,
+        check=True,
+    )
+    return image.read_bytes()
+
+
+def entitlements_of(image: bytes, work: Path) -> dict:
+    path = work / 'signed-sshd'
+    path.write_bytes(image)
+    shown = subprocess.run(
+        ['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', str(path)], capture_output=True, check=True
+    ).stdout
+    return plistlib.loads(shown)
+
+
 class Development(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            cls.sshd = signed_sshd(Path(temporary))
+
     def build(self, root: Path) -> dict:
         upstream = root / 'upstream'
         upstream.mkdir()
@@ -52,7 +85,7 @@ class Development(unittest.TestCase):
             upstream / 'server.deb',
             ('openssh-server', '9.7p1-1', pinned + ', openssh-sftp-server, libpam2'),
             {
-                'var/jb/usr/sbin/sshd': b'sshd',
+                development.SSHD: self.sshd,
                 'var/jb/etc/ssh/sshd_config': b'PermitRootLogin yes\nUsePAM yes\n',
                 STOCK_JOB: b'<plist/>',
                 'var/jb/usr/libexec/sshd-keygen-wrapper': b'#!/var/jb/bin/sh\n',
@@ -66,6 +99,8 @@ class Development(unittest.TestCase):
         )
         threads = root / 'switch-threads'
         threads.write_bytes(b'switch-threads-stub')
+        ctl = root / 'switch-ctl'
+        ctl.write_bytes(b'switch-ctl-stub')
         args = argparse.Namespace(
             openssh_client=upstream / 'client.deb',
             openssh_sftp_server=upstream / 'sftp.deb',
@@ -73,6 +108,7 @@ class Development(unittest.TestCase):
             top=upstream / 'top.deb',
             wrapper=runfile('bootstrap/switch-sshd.sh'),
             switch_threads=threads,
+            switch_ctl=ctl,
             zstd_lib=root / 'unused',
             out=root / 'out',
         )
@@ -84,6 +120,7 @@ class Development(unittest.TestCase):
             record = self.build(root)
             control, files = development.read_package(root / 'out/switch-ssh.deb', root / 'unused')
             job = plistlib.loads(files['var/jb/Library/LaunchDaemons/com.brunostjohn.switch.sshd.plist'][1])
+            self.assertEqual(job['ProcessType'], 'Interactive')
             self.assertEqual(job['Sockets'], {'Listeners': {'SockNodeName': 'localhost', 'SockServiceName': '22'}})
             self.assertEqual(job['ProgramArguments'], [development.WRAPPER])
             config = files[development.CONFIG.removeprefix('/')][1].decode().splitlines()
@@ -96,6 +133,7 @@ class Development(unittest.TestCase):
                 'PasswordAuthentication no',
                 'KbdInteractiveAuthentication no',
                 'UsePAM no',
+                'UsePrivilegeSeparation no',
                 'PermitRootLogin prohibit-password',
                 'AllowUsers root',
                 'AllowTcpForwarding no',
@@ -113,6 +151,7 @@ class Development(unittest.TestCase):
             self.assertEqual(files[development.DIRECTORY][0].mode, 0o700)
             self.assertEqual(files[development.WRAPPER.removeprefix('/')][0].mode, 0o755)
             self.assertEqual(files[development.THREADS.removeprefix('/')][0].mode, 0o755)
+            self.assertEqual(files[development.CTL.removeprefix('/')][0].mode, 0o755)
             self.assertIn('Depends: openssh-server (= 9.7p1-1+switch1)', control['control'][1].decode())
             self.assertEqual(record['packages']['switch-ssh']['version'], development.SWITCH_SSH_VERSION)
             self.assertEqual(record['ssh']['user'], 'root')
@@ -145,7 +184,7 @@ class Development(unittest.TestCase):
                     'openssh-client': '9.7p1-1+switch1',
                     'openssh-sftp-server': '9.7p1-1+switch1',
                     'openssh-server': '9.7p1-1+switch1',
-                    'switch-ssh': '1+switch1',
+                    'switch-ssh': '1+switch4',
                     'top': '125+switch1',
                 },
             )
@@ -156,54 +195,84 @@ class Development(unittest.TestCase):
                 sorted([*development.UPSTREAM_FILES.values(), 'switch-ssh.deb', 'record.json']),
             )
 
-    def test_wrapper_generates_host_key_once_and_syncs_or_fails_closed_on_keys(self) -> None:
+    def test_sshd_gains_chroot_and_keeps_its_own_entitlements(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.build(root)
+            _control, files = development.read_package(root / 'out/openssh-server.deb', root / 'unused')
+            self.assertEqual(
+                entitlements_of(files[development.SSHD][1], root),
+                {'com.apple.private.vfs.chroot': True, 'platform-application': True},
+            )
+
+    def _make_wrapper_harness(self, root: Path) -> tuple[Path, Path, Path, Path, Path, Path, Path, Path]:
         wrapper = runfile('bootstrap/switch-sshd.sh').read_text()
+        switch_dir = root / 'etc/ssh/switch'
+        etc_dir = root / 'etc'
+        etc_dir.mkdir(parents=True)
+        (etc_dir / 'master.passwd').write_text(
+            'root:!:0:0::0:0:System Administrator:/var/jb/var/root:/var/jb/usr/bin/zsh\n'
+        )
+        staged_src = root / 'Switch/ssh/authorized_keys'
+        fake_bin = root / 'bin'
+        fake_bin.mkdir()
+        (fake_bin / 'chown').write_text('#!/bin/sh\nexit 0\n')
+        (fake_bin / 'chown').chmod(0o755)
+        keygen_log = root / 'keygen.log'
+        (fake_bin / 'ssh-keygen').write_text(
+            f'#!/bin/sh\n'
+            f'out=""\n'
+            f'while [ $# -gt 0 ]; do\n'
+            f'  if [ "$1" = "-f" ]; then out="$2"; shift 2; else shift; fi\n'
+            f'done\n'
+            f'echo "$out" >> "{keygen_log}"\n'
+            f'printf "PRIVATE-KEY\\n" > "$out"\n'
+            f'printf "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIhost test\\n" > "${{out}}.pub"\n'
+        )
+        (fake_bin / 'ssh-keygen').chmod(0o755)
+        pwd_mkdb_log = root / 'pwd_mkdb.log'
+        (fake_bin / 'pwd_mkdb').write_text(
+            f'#!/bin/sh\necho "$@" >> "{pwd_mkdb_log}"\ntouch "{etc_dir / "spwd.db"}"\nexit 0\n'
+        )
+        (fake_bin / 'pwd_mkdb').chmod(0o755)
+        sshd_log = root / 'sshd.log'
+        sshd_stdin = root / 'sshd.stdin'
+        (fake_bin / 'sshd').write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{sshd_log}"\ncat > "{sshd_stdin}"\n')
+        (fake_bin / 'sshd').chmod(0o755)
+
+        rewritten = (
+            wrapper.replace('#!/var/jb/bin/sh', '#!/bin/sh')
+            .replace(
+                'PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin',
+                f'PATH={fake_bin}:/usr/bin:/bin',
+            )
+            .replace('DIR=/var/jb/etc/ssh/switch', f'DIR={switch_dir}')
+            .replace('ETC=/var/jb/etc', f'ETC={etc_dir}')
+            .replace('PWD_MKDB=/var/jb/usr/sbin/pwd_mkdb', f'PWD_MKDB={fake_bin / "pwd_mkdb"}')
+            .replace('AUTH_SRC=/private/var/Switch/ssh/authorized_keys', f'AUTH_SRC={staged_src}')
+            .replace('/var/jb/usr/bin/ssh-keygen', str(fake_bin / 'ssh-keygen'))
+            .replace('/var/jb/usr/sbin/sshd', str(fake_bin / 'sshd'))
+        )
+        script = root / 'switch-sshd'
+        script.write_text(rewritten)
+        script.chmod(0o755)
+        return script, switch_dir, etc_dir, staged_src, keygen_log, pwd_mkdb_log, sshd_log, sshd_stdin
+
+    def test_wrapper_generates_host_key_once_and_syncs_or_fails_closed_on_keys(self) -> None:
         subprocess.run(['/bin/sh', '-n', str(runfile('bootstrap/switch-sshd.sh'))], check=True)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            switch_dir = root / 'etc/ssh/switch'
-            staged_src = root / 'Switch/ssh/authorized_keys'
-            fake_bin = root / 'bin'
-            fake_bin.mkdir()
-            (fake_bin / 'chown').write_text('#!/bin/sh\nexit 0\n')
-            (fake_bin / 'chown').chmod(0o755)
-            keygen_log = root / 'keygen.log'
-            (fake_bin / 'ssh-keygen').write_text(
-                f'#!/bin/sh\n'
-                f'out=""\n'
-                f'while [ $# -gt 0 ]; do\n'
-                f'  if [ "$1" = "-f" ]; then out="$2"; shift 2; else shift; fi\n'
-                f'done\n'
-                f'echo "$out" >> "{keygen_log}"\n'
-                f'printf "PRIVATE-KEY\\n" > "$out"\n'
-                f'printf "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIhost test\\n" > "${{out}}.pub"\n'
+            script, switch_dir, etc_dir, staged_src, keygen_log, pwd_mkdb_log, sshd_log, sshd_stdin = (
+                self._make_wrapper_harness(root)
             )
-            (fake_bin / 'ssh-keygen').chmod(0o755)
-            sshd_log = root / 'sshd.log'
-            (fake_bin / 'sshd').write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{sshd_log}"\n')
-            (fake_bin / 'sshd').chmod(0o755)
-
-            rewritten = (
-                wrapper.replace('#!/var/jb/bin/sh', '#!/bin/sh')
-                .replace(
-                    'PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin',
-                    f'PATH={fake_bin}:/usr/bin:/bin',
-                )
-                .replace('DIR=/var/jb/etc/ssh/switch', f'DIR={switch_dir}')
-                .replace('AUTH_SRC=/private/var/Switch/ssh/authorized_keys', f'AUTH_SRC={staged_src}')
-                .replace('/var/jb/usr/bin/ssh-keygen', str(fake_bin / 'ssh-keygen'))
-                .replace('/var/jb/usr/sbin/sshd', str(fake_bin / 'sshd'))
-            )
-            script = root / 'switch-sshd'
-            script.write_text(rewritten)
-            script.chmod(0o755)
-
             staged_src.parent.mkdir(parents=True)
             valid_key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA dev@mac\n'
             staged_src.write_text('# comment\n\n' + valid_key)
 
-            first = subprocess.run([str(script)], check=True, capture_output=True)
+            banner = b'SSH-2.0-OpenSSH_client\r\n\x00\x00\x00\x14kexinit-payload'
+            first = subprocess.run([str(script)], input=banner, check=True, capture_output=True)
             self.assertEqual(first.stdout, b'')
+            self.assertEqual(sshd_stdin.read_bytes(), banner)
             self.assertEqual(stat.S_IMODE(switch_dir.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE((switch_dir / 'ssh_host_ed25519_key').stat().st_mode), 0o600)
             self.assertEqual((switch_dir / 'ssh_host_ed25519_key').read_text(), 'PRIVATE-KEY\n')
@@ -211,18 +280,40 @@ class Development(unittest.TestCase):
             self.assertEqual((switch_dir / 'authorized_keys').read_text(), valid_key)
             self.assertEqual(sshd_log.read_text().splitlines(), ['-i', '-f', str(switch_dir / 'sshd_config')])
             self.assertEqual(len(keygen_log.read_text().splitlines()), 1)
+            self.assertEqual(pwd_mkdb_log.read_text().splitlines(), [f'-p {etc_dir / "master.passwd"}'])
 
             staged_src.unlink()
-            second = subprocess.run([str(script)], check=True, capture_output=True)
+            second = subprocess.run([str(script)], input=b'', check=True, capture_output=True)
             self.assertEqual(second.stdout, b'')
             self.assertEqual(len(keygen_log.read_text().splitlines()), 1)
+            self.assertEqual(len(pwd_mkdb_log.read_text().splitlines()), 1)
             self.assertFalse((switch_dir / 'authorized_keys').exists())
 
+    def test_wrapper_rejects_symlinks_without_launching_sshd(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            script, switch_dir, _etc_dir, staged_src, _keygen_log, _pwd_mkdb_log, sshd_log, _sshd_stdin = (
+                self._make_wrapper_harness(root)
+            )
+            staged_src.parent.mkdir(parents=True)
             other = root / 'other'
-            other.write_text(valid_key)
+            other.write_text(
+                'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA dev@mac\n'
+            )
             staged_src.symlink_to(other)
-            subprocess.run([str(script)], check=True, capture_output=True)
+            subprocess.run([str(script)], input=b'', check=True, capture_output=True)
             self.assertFalse((switch_dir / 'authorized_keys').exists())
+
+            dir_target = root / 'dir_target'
+            dir_target.mkdir()
+            (switch_dir / 'ssh_host_ed25519_key').unlink()
+            (switch_dir / 'ssh_host_ed25519_key.pub').unlink()
+            switch_dir.rmdir()
+            switch_dir.symlink_to(dir_target)
+            sshd_log.unlink()
+            symlink_failed = subprocess.run([str(script)], check=False, input=b'', capture_output=True)
+            self.assertNotEqual(symlink_failed.returncode, 0)
+            self.assertFalse(sshd_log.exists())
 
     def test_the_image_carries_the_set_in_debug_packages_only(self) -> None:
         manifest = json.loads((Path(__file__).absolute().parents[1] / 'overlay/manifest.json').read_text())

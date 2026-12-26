@@ -32,7 +32,19 @@ struct LandscapeVideoTest: HWTest {
 
     static let heldFrame = CMTime(value: 30, timescale: 60)
 
-    func run(_ context: TestContext) async throws -> Outcome {
+    struct StagedVideo {
+        let session: VICKernelTest.Session
+        let duration: CMTime
+        let item: AVPlayerItem
+        let player: AVPlayer
+        let stage: CGSize
+    }
+
+    static func withLooped1080p(
+        _ context: TestContext, copies: Int, fullScreen: Bool,
+        beforeStage: ((VICKernelTest.Session) throws -> Void)? = nil,
+        body: (StagedVideo) async throws -> Outcome
+    ) async throws -> Outcome {
         guard let clip = Clip.all.first(where: { $0.codec == .h264 && $0.height == 1080 }) else {
             return .skip("no H.264 1080p clip")
         }
@@ -45,7 +57,7 @@ struct LandscapeVideoTest: HWTest {
         let asset = AVURLAsset(url: context.media.appendingPathComponent(clip.file))
         let duration = try await asset.load(.duration)
         let composition = AVMutableComposition()
-        for _ in 0 ..< 10 {
+        for _ in 0 ..< copies {
             try await composition.insertTimeRange(
                 CMTimeRange(start: .zero, duration: duration), of: asset, at: composition.duration
             )
@@ -55,78 +67,96 @@ struct LandscapeVideoTest: HWTest {
             let item = AVPlayerItem(asset: timeline)
             return (item, AVPlayer(playerItem: item))
         }
-        let video = player
-        defer {
-            _ = session.call(LandscapeSample.request(op: LandscapeSample.force, value: 0), replyBytes: 0)
-            _ = session.call(
-                LandscapeSample.request(op: LandscapeSample.portrait, value: 0), replyBytes: LandscapeSample.size
-            )
-            _ = session.call(
-                LandscapeSample.request(op: LandscapeSample.fail, value: 0), replyBytes: LandscapeSample.size
-            )
-        }
-        // Before the stage: with V3 shipped, the clip's first frame would take the landscape route.
-        _ = try session.call(
-            LandscapeSample.request(op: LandscapeSample.portrait, value: LandscapeSample.portraitFrames),
-            replyBytes: LandscapeSample.size
-        ).get()
-        await context.onStage(fullScreen: true) { stage in
+        try beforeStage?(session)
+        let stageSize = await context.onStage(fullScreen: fullScreen) { stage -> CGSize in
             let view = PlayerView(frame: stage.bounds)
             view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            view.playerLayer.player = video
+            view.playerLayer.player = player
             view.playerLayer.videoGravity = .resizeAspect
             stage.addSubview(view)
+            return stage.bounds.size
         }
-        let held = Held(frame: Self.heldFrame, clip: duration)
-        await MainActor.run { video.play() }
-        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        return try await body(StagedVideo(
+            session: session,
+            duration: duration,
+            item: item,
+            player: player,
+            stage: stageSize
+        ))
+    }
 
-        var samples = LandscapeJudge.Samples()
-        await held.show(video)
-        guard case .success(let vicHeld) = await sample(session, frames: 30) else { return .fail("no VIC sample") }
-        samples.vicHeld = vicHeld
-        _ = try session.call(
-            LandscapeSample.request(op: LandscapeSample.force, value: LandscapeSample.columnScanYuv), replyBytes: 0
-        ).get()
-        _ = try session.call(
-            LandscapeSample.request(op: LandscapeSample.portrait, value: 0), replyBytes: LandscapeSample.size
-        ).get()
-        guard case .success(let (enter, enterSamples)) = await change(session, video, held) else {
-            return .fail("no sample of the change")
-        }
-        samples.enter = enter
-        let droppedBefore = Self.dropped(item)
-        await MainActor.run { video.play() }
-        guard case .success(let playing) = await sample(session, frames: 180) else {
-            return .fail("no playing sample")
-        }
-        let dropped = Self.dropped(item) - droppedBefore
-        samples.playing = playing
-        await held.show(video)
-        guard case .success(let landscapeHeld) = await sample(session, frames: 30) else {
-            return .fail("no held landscape sample")
-        }
-        samples.landscapeHeld = landscapeHeld
-        _ = try session.call(
-            LandscapeSample.request(op: LandscapeSample.portrait, value: LandscapeSample.portraitFrames),
-            replyBytes: LandscapeSample.size
-        ).get()
-        guard case .success(let (leave, leaveSamples)) = await change(session, video, held, fresh: false) else {
-            return .fail("no sample of the change back")
-        }
-        samples.leave = leave
-        let (forcedChecks, forcedMetrics) = try await forcedFailure(session, video, held)
-        await MainActor.run { video.pause() }
+    func run(_ context: TestContext) async throws -> Outcome {
+        try await Self.withLooped1080p(
+            context, copies: 10, fullScreen: true,
+            beforeStage: { session in
+                // Before the stage: with V3 shipped, the clip's first frame would take the landscape route.
+                _ = try session.call(
+                    LandscapeSample.request(op: LandscapeSample.portrait, value: LandscapeSample.portraitFrames),
+                    replyBytes: LandscapeSample.size
+                ).get()
+            }
+        ) { staged in
+            let (session, duration, item, video) = (staged.session, staged.duration, staged.item, staged.player)
+            defer {
+                _ = session.call(LandscapeSample.request(op: LandscapeSample.force, value: 0), replyBytes: 0)
+                _ = session.call(
+                    LandscapeSample.request(op: LandscapeSample.portrait, value: 0), replyBytes: LandscapeSample.size
+                )
+                _ = session.call(
+                    LandscapeSample.request(op: LandscapeSample.fail, value: 0), replyBytes: LandscapeSample.size
+                )
+            }
+            let held = Held(frame: Self.heldFrame, clip: duration)
+            await MainActor.run { video.play() }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
 
-        var (checks, metrics) = LandscapeJudge.judge(samples, dropped: dropped)
-        metrics.set("enter_samples", enterSamples)
-        metrics.set("enter_video_latches", samples.enter.overlayLatches)
-        metrics.set("enter_ui_latches", samples.enter.uiLatches)
-        metrics.set("playing_portrait_frames", samples.playing.frames - samples.playing.landscapeFrames)
-        metrics.set("leave_samples", leaveSamples)
-        metrics.merge(forcedMetrics)
-        checks += forcedChecks
-        return .judged(checks, metrics)
+            var samples = LandscapeJudge.Samples()
+            await held.show(video)
+            guard case .success(let vicHeld) = await sample(session, frames: 30) else { return .fail("no VIC sample") }
+            samples.vicHeld = vicHeld
+            _ = try session.call(
+                LandscapeSample.request(op: LandscapeSample.force, value: LandscapeSample.columnScanYuv), replyBytes: 0
+            ).get()
+            _ = try session.call(
+                LandscapeSample.request(op: LandscapeSample.portrait, value: 0), replyBytes: LandscapeSample.size
+            ).get()
+            guard case .success(let (enter, enterSamples)) = await change(session, video, held) else {
+                return .fail("no sample of the change")
+            }
+            samples.enter = enter
+            let droppedBefore = Self.dropped(item)
+            await MainActor.run { video.play() }
+            guard case .success(let playing) = await sample(session, frames: 180) else {
+                return .fail("no playing sample")
+            }
+            let dropped = Self.dropped(item) - droppedBefore
+            samples.playing = playing
+            await held.show(video)
+            guard case .success(let landscapeHeld) = await sample(session, frames: 30) else {
+                return .fail("no held landscape sample")
+            }
+            samples.landscapeHeld = landscapeHeld
+            _ = try session.call(
+                LandscapeSample.request(op: LandscapeSample.portrait, value: LandscapeSample.portraitFrames),
+                replyBytes: LandscapeSample.size
+            ).get()
+            guard case .success(let (leave, leaveSamples)) = await change(session, video, held, fresh: false) else {
+                return .fail("no sample of the change back")
+            }
+            samples.leave = leave
+            let (forcedChecks, forcedMetrics) = try await forcedFailure(session, video, held)
+            await MainActor.run { video.pause() }
+
+            var (checks, metrics) = LandscapeJudge.judge(samples, dropped: dropped)
+            metrics.set("enter_samples", enterSamples)
+            metrics.set("enter_video_latches", samples.enter.overlayLatches)
+            metrics.set("enter_ui_latches", samples.enter.uiLatches)
+            metrics.set("playing_portrait_frames", samples.playing.frames - samples.playing.landscapeFrames)
+            metrics.set("leave_samples", leaveSamples)
+            metrics.merge(forcedMetrics)
+            checks += forcedChecks
+            return .judged(checks, metrics)
+        }
     }
 
     /// The forced-failure arm, last, entered on the copy route with PORTRAIT still holding changes into landscape back:

@@ -11,39 +11,33 @@ load("//kits/SwitchGM20BEmit:defs.bzl", "EMIT_SOURCES", "MESA_MME", "MESA_MME_CO
 
 lint_files()
 
-# The kit's C, with the tests' flags (warnings as errors, sanitizers).
+EMIT_STEMS = [
+    "SwitchGM20BEmit2D",
+    "SwitchGM20BEmit3D",
+    "SwitchGM20BEmitBarrier",
+    "SwitchGM20BEmitDecompress",
+    "SwitchGM20BEmitIterated",
+    "SwitchGM20BEmitPredicate",
+    "SwitchGM20BEmitRaster",
+    "SwitchGM20BEmitReport",
+]
+
 host_library(
     name = "emit",
-    srcs = [
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmit2D.c",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmit3D.c",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitBarrier.c",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitDecompress.c",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitIterated.c",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitPredicate.c",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitRaster.c",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitReport.c",
+    srcs = ["//kits/SwitchGM20BEmit:" + s + ".c" for s in EMIT_STEMS] + [
         "//kits/SwitchGM20BEmit:mesa/nouveau_copy_rect.c",
     ],
-    hdrs = [
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmit2D.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmit3D.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitBarrier.h",
+    hdrs = ["//kits/SwitchGM20BEmit:" + s + ".h" for s in EMIT_STEMS] + [
         "//kits/SwitchGM20BEmit:SwitchGM20BEmitCopy.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitDecompress.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitIterated.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitPredicate.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitRaster.h",
-        "//kits/SwitchGM20BEmit:SwitchGM20BEmitReport.h",
         "//kits/SwitchGM20BEmit:SwitchGM20BPushDecode.h",
     ],
     deps = ["//kits/SwitchGM20BEmit:push"],
 )
 
-host_test(
-    name = "emit_2d_test",
+[host_test(
+    name = name,
     srcs = [
-        "emit_2d_test.cpp",
+        name + ".cpp",
         "push_words.h",
     ],
     deps = [
@@ -51,130 +45,55 @@ host_test(
         "//kits/SwitchGM20B:classes",
         ":method_checks",
     ],
-)
+) for name in [
+    "emit_2d_test",
+    "emit_decompress_test",
+    "emit_iterated_test",
+    "emit_raster_test",
+    "emit_report_test",
+    "emit_predicate_test",
+]]
 
-host_test(
-    name = "emit_decompress_test",
-    srcs = [
-        "emit_decompress_test.cpp",
-        "push_words.h",
-    ],
-    deps = [
-        ":emit",
-        "//kits/SwitchGM20B:classes",
-        ":method_checks",
-    ],
-)
+GM20B_BASE_HDRS = [
+    "//drivers/TegraGM20B:TegraGM20BABI.h",
+    "//drivers/TegraGM20B:TegraGM20BFences.h",
+    "//drivers/TegraGM20B:TegraGM20BGpu.h",
+    "//drivers/TegraGM20B:TegraGM20BLayout.h",
+    "//drivers/TegraGM20B:TegraGM20BRelayout.h",
+    "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
+]
 
-host_test(
-    name = "emit_iterated_test",
-    srcs = [
-        "emit_iterated_test.cpp",
-        "push_words.h",
-    ],
-    deps = [
-        ":emit",
-        "//kits/SwitchGM20B:classes",
-        ":method_checks",
-    ],
-)
+GM20B_COPY_HDRS = GM20B_BASE_HDRS + [
+    "//drivers/TegraGM20B:TegraGM20BCopy.h",
+    "//drivers/TegraGM20B:TegraGM20BCopyPush.h",
+    "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
+]
 
-host_test(
-    name = "emit_raster_test",
+[host_test(
+    name = name,
     srcs = [
-        "emit_raster_test.cpp",
+        name + ".cpp",
         "push_words.h",
-    ],
-    deps = [
-        ":emit",
-        "//kits/SwitchGM20B:classes",
-        ":method_checks",
-    ],
-)
-
-host_test(
-    name = "emit_report_test",
-    srcs = [
-        "emit_report_test.cpp",
-        "push_words.h",
-    ],
-    deps = [
-        ":emit",
-        "//kits/SwitchGM20B:classes",
-        ":method_checks",
-    ],
-)
-
-host_test(
-    name = "emit_predicate_test",
-    srcs = [
-        "emit_predicate_test.cpp",
-        "push_words.h",
-    ],
-    deps = [
-        ":emit",
-        "//kits/SwitchGM20B:classes",
-        ":method_checks",
-    ],
-)
-
-host_test(
-    name = "emit_copy_test",
-    srcs = [
-        "emit_copy_test.cpp",
-        "push_words.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyPush.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-        "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
-    ],
-    copts = ["-Idrivers/TegraGM20B"],
-    deps = [
-        ":emit",
-        "//drivers/TegraGM20B/test:copy_emit",
-        ":method_checks",
-    ],
-)
-
-host_test(
-    name = "fresh_fill_test",
-    srcs = [
-        "fresh_fill_test.cpp",
-        "push_words.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraGM20B:TegraGM20BCopyPush.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-        "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
-    ],
+    ] + GM20B_COPY_HDRS,
     copts = ["-Idrivers/TegraGM20B"],
     deps = [
         ":emit",
         ":method_checks",
-    ],
-)
+    ] + extra_deps,
+) for name, extra_deps in [
+    (
+        "emit_copy_test",
+        ["//drivers/TegraGM20B/test:copy_emit"],
+    ),
+    ("fresh_fill_test", []),
+]]
 
 host_test(
     name = "emit_kernel_test",
     srcs = [
         "emit_kernel_test.cpp",
         "push_words.h",
-        "//drivers/TegraGM20B:TegraGM20BABI.h",
-        "//drivers/TegraGM20B:TegraGM20BFences.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BRelayout.h",
-        "//drivers/TegraGM20B:TegraGM20BSyncpt.h",
-    ],
+    ] + GM20B_BASE_HDRS,
     deps = [
         ":emit",
         "//drivers/TegraGM20B/test:copy_emit",
@@ -203,7 +122,9 @@ host_test(
     copts = ["-Idrivers/TegraGM20B"],
     data = [
         "//drivers/TegraGM20BMetal:draw.cpp",
+        "//drivers/TegraGM20BMetal:draw_bands.h",
         "//drivers/TegraGM20BMetal:draw_prepare.cpp",
+        "//drivers/TegraGM20BMetal:fetch_free.h",
         "//drivers/TegraGM20BMetal:pass_end.cpp",
     ],
     deps = [
@@ -213,7 +134,6 @@ host_test(
     ],
 )
 
-# Mesa's Fermi MME decoder and simulator, from Mesa's tree (pack/mesa holds a copy of the same files).
 host_library(
     name = "mesa_mme_sim",
     srcs = [
@@ -225,13 +145,14 @@ host_library(
     copts = MESA_MME_COPTS + ["-Wno-unused-variable"],
 )
 
-# What GM20B's classes take, for every test that decodes a push or runs a macro: a method its class lacks or a scratch
-# word past the Fermi MME's 128 fails the test.
 cc_library(
     name = "method_checks",
     testonly = True,
     hdrs = ["method_checks.h"],
-    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
+    visibility = [
+        "//drivers/TegraGM20BMetal/plan/test:__pkg__",
+        "//drivers/TegraGM20BMetal/test:__pkg__",
+    ],
     deps = [
         "//kits/SwitchGM20B:methods",
         "//kits/SwitchGM20BEmit:macros_h",
@@ -239,37 +160,49 @@ cc_library(
     ],
 )
 
-# The gate on the hardware's method ranges: the table against the Fermi MME's limits, and every method the context init
-# writes and every raw macro names or writes against the class that takes it.
-host_test(
-    name = "method_ranges_test",
-    srcs = [
-        "method_ranges_test.cpp",
-    ] + MESA_MME_HEADERS,
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + extra_srcs + MESA_MME_HEADERS,
     copts = MESA_MME_COPTS,
     deps = [
         ":mesa_mme_sim",
         ":method_checks",
-        "//kits/SwitchGM20B:caps",
-        "//kits/SwitchGM20B:classes",
-        "//kits/SwitchGM20BEmit:context_h",
-        "//kits/SwitchGM20BEmit:macros_h",
-    ],
-)
-
-host_test(
-    name = "emit_mme_test",
-    srcs = [
-        "emit_mme_test.cpp",
-    ] + MESA_MME_HEADERS,
-    copts = MESA_MME_COPTS,
-    deps = [
-        ":mesa_mme_sim",
         "//kits/SwitchGM20B:classes",
         "//kits/SwitchGM20BEmit:macros_h",
-        ":method_checks",
-    ],
-)
+    ] + extra_deps,
+) for name, extra_srcs, extra_deps in [
+    (
+        "method_ranges_test",
+        [],
+        [
+            "//kits/SwitchGM20B:caps",
+            "//kits/SwitchGM20BEmit:context_h",
+        ],
+    ),
+    (
+        "emit_mme_test",
+        ["mme_sim_harness.h"],
+        [],
+    ),
+    (
+        "emit_amplify_test",
+        ["mme_sim_harness.h"],
+        [],
+    ),
+    (
+        "emit_fetch_test",
+        ["mme_sim_harness.h"],
+        [],
+    ),
+    (
+        "emit_icb_bind_test",
+        [
+            "mme_sim_harness.h",
+            "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
+        ],
+        [],
+    ),
+]]
 
 host_test(
     name = "context_test",
@@ -281,50 +214,6 @@ host_test(
     ],
 )
 
-host_test(
-    name = "emit_amplify_test",
-    srcs = [
-        "emit_amplify_test.cpp",
-    ] + MESA_MME_HEADERS,
-    copts = MESA_MME_COPTS,
-    deps = [
-        ":mesa_mme_sim",
-        "//kits/SwitchGM20B:classes",
-        "//kits/SwitchGM20BEmit:macros_h",
-        ":method_checks",
-    ],
-)
-
-host_test(
-    name = "emit_fetch_test",
-    srcs = [
-        "emit_fetch_test.cpp",
-    ] + MESA_MME_HEADERS,
-    copts = MESA_MME_COPTS,
-    deps = [
-        ":mesa_mme_sim",
-        "//kits/SwitchGM20B:classes",
-        "//kits/SwitchGM20BEmit:macros_h",
-        ":method_checks",
-    ],
-)
-
-host_test(
-    name = "emit_icb_bind_test",
-    srcs = [
-        "emit_icb_bind_test.cpp",
-        "//drivers/TegraGM20BMetal:gm20b_runtime_headers",
-    ] + MESA_MME_HEADERS,
-    copts = MESA_MME_COPTS,
-    deps = [
-        ":mesa_mme_sim",
-        "//kits/SwitchGM20B:classes",
-        "//kits/SwitchGM20BEmit:macros_h",
-        ":method_checks",
-    ],
-)
-
-# The kit compiled by the kernel toolchain, C and C++: never linked, built so the kernel's headers and flags keep taking it.
 kernel_driver(
     name = "SwitchGM20BEmitKernelCheck",
     srcs = ["//kits/SwitchGM20BEmit:" + s for s in EMIT_SOURCES] + [
@@ -340,7 +229,6 @@ kernel_driver(
     tags = ["no-lint"],
 )
 
-# kits/SwitchGM20BEmit/SwitchGM20BMacroSlots.h's root scratch words against context.tsv's
 py_test(
     name = "macro_slots_test",
     srcs = ["macro_slots_test.py"],

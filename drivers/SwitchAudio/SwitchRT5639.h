@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The OLED's Realtek RT5639 (rt5640 family) on I2C1, for SwitchAudio: register access, probe, static link setup,
+// The OLED's Realtek RT5639 (rt5640 family) on I2C1, for SwitchAudio: register access, async probe, static link setup,
 // hybrid analog/digital gain staging, and rt5640.c bias, depop and DAPM power steps.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#ifdef KERNEL
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOLocks.h>
+#include "SwitchRT5639Async.h"
+#include "../TegraI2C/TegraI2C.h"
+#endif
 
 namespace rt5639 {
 // Registers (rt5640.h). Values at kPrivate + n are private registers (PRIV_INDEX n, then PRIV_DATA).
@@ -77,14 +83,37 @@ struct RegValue {
 };
 }  // namespace rt5639
 
+struct SwitchRT5639Callbacks {
+    void *ctx = nullptr;
+    void (*armProbeTimer)(void *ctx, uint32_t ms) = nullptr;
+    void (*cancelProbeTimer)(void *ctx) = nullptr;
+    void (*onProbeDone)(void *ctx, bool ok) = nullptr;
+    void (*onReadDone)(void *ctx, uint16_t tag, uint16_t value, bool ok) = nullptr;
+    void (*onQueueDrained)(void *ctx) = nullptr;
+};
+
 class SwitchRT5639 {
 public:
-    static bool present();
+    static void enablePower();
+    static void disablePower();
     static bool answering();
 
-    void probe(bool ldoOn, bool capture, void (*waitMs)(void *, uint32_t) = nullptr, void *waitCtx = nullptr);
+#ifdef KERNEL
+    void initAsync(const SwitchRT5639Callbacks &cb, IOInterruptEventSource *doneEvent);
+    void teardownAsync();
+    void probeBegin(bool ldoOn, bool capture);
+    void probeTimerFired();
+    void handleI2cEvent();
+    bool readAsync(uint8_t reg, uint16_t tag);
+    void cancelPending();
+    bool busy() const;
+    bool isProbing() const;
+    bool probeTimerPending() const;
+#endif
 
+#if DEVELOPMENT || DEBUG
     static uint16_t read(uint8_t reg);
+#endif
 
     void biasStandbyBegin();
     void biasStandbyFinish();
@@ -132,7 +161,7 @@ public:
     }
 
     void detectHeadsetBegin();
-    bool detectHeadsetFinish();
+    bool detectHeadsetFinish(uint16_t irqCtrl2);
 
     static bool jackPlugged(uint16_t irqStatus)
     {
@@ -140,6 +169,41 @@ public:
     }
 
 private:
+#ifdef KERNEL
+    struct AsyncHost {
+        SwitchRT5639 *codec = nullptr;
+
+        bool submitRead(uint8_t reg) const;
+        bool submitWrite(uint8_t reg, uint16_t value) const;
+        void driveLdo(bool on) const;
+        void armProbeTimer(uint32_t ms) const;
+        void cancelProbeTimer() const;
+        void enqueueProbeRegs(bool capture) const;
+        void onReadComplete(uint16_t tag, uint16_t value, bool ok) const;
+        void onBarrier(uint16_t tag, bool ok) const;
+        void onProbeComplete(bool ok) const;
+        void onProbeFailed(uint16_t vendorId, int error) const;
+        void onLost(const char *what, uint8_t reg, int error) const;
+        void onQueueDrained() const;
+    };
+
+    static void i2cComplete(void *ctx, int status);
+    bool submitI2cTransfer(size_t txlen, void *rx, size_t rxlen);
+    bool submitI2cRead(uint8_t reg);
+    bool submitI2cWrite(uint8_t reg, uint16_t value);
+    void enqueueProbeRegs(bool capture);
+
+    SwitchRT5639Callbacks callbacks{};
+    switch_audio::SwitchRT5639Queue<AsyncHost> queue;
+    IOLock *i2cLock = nullptr;
+    IOInterruptEventSource *i2cDoneEvent = nullptr;
+    tegra_i2c_request i2cReq = {};
+    uint8_t i2cRxBuf[2] = {};
+    int i2cStatus = 0;
+    bool i2cInFlight = false;
+    bool i2cPending = false;
+#endif
+
     rt5639::Route currentRoute = rt5639::kRouteNone;
     bool biasOn = false;
     bool outputMuted = true;

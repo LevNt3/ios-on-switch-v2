@@ -3,6 +3,7 @@
 // rasterisation), a multisampled clear's reach, and which sample counts take a zcull region.
 #include "device_forms.h"
 #include "TegraGM20BZcullABI.h"
+#include "../nvn_probes.h"
 
 namespace {
 
@@ -287,6 +288,91 @@ TEST_F(DevicePassForms, AMultisampledClearReachesTheAreasWholeTiles)
     const auto h = values(ms, NVB197_SET_CLEAR_RECT_HORIZONTAL), v = values(ms, NVB197_SET_CLEAR_RECT_VERTICAL);
     EXPECT_NE(std::find(h.begin(), h.end(), 64u << 16), h.end());
     EXPECT_NE(std::find(v.begin(), v.end(), 32u << 16), v.end());
+}
+
+TEST_F(DevicePassForms, MultisampleDiscardsRunUnderPassSampleModeBeforeReset)
+{
+    gm20b::Texture colour, zeta;
+    ASSERT_TRUE(dev.createMemoryless(32, 32, kRGBA8, colour, 4));
+    ASSERT_TRUE(dev.createOwnedZeta(32, 32, kDepth32Float, 4, true, zeta));
+    gm20b::PassDesc p;
+    p.color[0] = kept(colour, gm20b::ColorAttachment::Clear);
+    p.color[0].store = false;
+    p.color[0].discard = true;
+    p.count = 1;
+    p.depthStencil = {&zeta, true, false, 1.0f, 0};
+    p.depthStencil.stored = false;
+    std::string why;
+    const auto ms = pass(p, &why);
+    ASSERT_FALSE(ms.empty()) << why;
+    uint32_t antiAlias = ~0u;
+    bool sawColorDiscard = false, sawZetaDiscard = false;
+    for (const Method &x : ms) {
+        if (x.subc != gm20b::SUBC_3D)
+            continue;
+        if (x.method == NVB197_SET_ANTI_ALIAS) {
+            antiAlias = x.value;
+        } else if (x.method == gm20b::kDiscardRenderTarget) {
+            if (x.value == gm20b::discardColour(0)) {
+                sawColorDiscard = true;
+                EXPECT_EQ(antiAlias, uint32_t(NVB197_SET_ANTI_ALIAS_SAMPLES_MODE_2X2));
+            } else if (x.value == gm20b::kDiscardDepthStencil) {
+                sawZetaDiscard = true;
+                EXPECT_EQ(antiAlias, uint32_t(NVB197_SET_ANTI_ALIAS_SAMPLES_MODE_2X2));
+            }
+        }
+    }
+    EXPECT_TRUE(sawColorDiscard);
+    EXPECT_TRUE(sawZetaDiscard);
+    EXPECT_EQ(lastOf(ms, NVB197_SET_ANTI_ALIAS), uint32_t(NVB197_SET_ANTI_ALIAS_SAMPLES_MODE_1X1));
+}
+
+TEST_F(DevicePassForms, MixedPassDiscardsMatchEachTargetsSampleMode)
+{
+    for (const bool discardColor : {false, true}) {
+        SCOPED_TRACE(discardColor ? "discard color and zeta" : "discard zeta only");
+        gm20b::Texture colour, zeta;
+        ASSERT_TRUE(dev.createTexture(32, 32, kRGBA8, colour, false, true));
+        ASSERT_TRUE(dev.createOwnedZeta(32, 32, kDepth32Float, 4, true, zeta));
+        gm20b::PassDesc p;
+        p.color[0] = kept(colour, gm20b::ColorAttachment::Clear);
+        p.color[0].store = !discardColor;
+        p.color[0].discard = discardColor;
+        p.count = 1;
+        p.depthStencil = {&zeta, true, false, 1.0f, 0};
+        p.depthStencil.stored = false;
+        std::string why;
+        const auto ms = pass(p, &why);
+        ASSERT_FALSE(ms.empty()) << why;
+        uint32_t antiAlias = ~0u, tir = ~0u, ztSelect = ~0u;
+        bool sawColorDiscard = false, sawZetaDiscard = false;
+        for (const Method &x : ms) {
+            if (x.subc != gm20b::SUBC_3D)
+                continue;
+            if (x.method == NVB197_SET_ANTI_ALIAS) {
+                antiAlias = x.value;
+            } else if (x.method == NVB197_SET_TIR) {
+                tir = x.value;
+            } else if (x.method == NVB197_SET_ZT_SELECT) {
+                ztSelect = x.value;
+            } else if (x.method == gm20b::kDiscardRenderTarget) {
+                if (x.value == gm20b::discardColour(0)) {
+                    sawColorDiscard = true;
+                    EXPECT_EQ(tir, uint32_t(NVB197_SET_TIR_MODE_DISABLED));
+                    EXPECT_EQ(ztSelect, 0u);
+                    EXPECT_EQ(antiAlias, uint32_t(NVB197_SET_ANTI_ALIAS_SAMPLES_MODE_1X1));
+                } else if (x.value == gm20b::kDiscardDepthStencil) {
+                    sawZetaDiscard = true;
+                    EXPECT_EQ(tir, uint32_t(NVB197_SET_TIR_MODE_DISABLED));
+                    EXPECT_EQ(ztSelect, 1u);
+                    EXPECT_EQ(antiAlias, uint32_t(NVB197_SET_ANTI_ALIAS_SAMPLES_MODE_2X2));
+                }
+            }
+        }
+        EXPECT_EQ(sawColorDiscard, discardColor);
+        EXPECT_TRUE(sawZetaDiscard);
+        EXPECT_EQ(lastOf(ms, NVB197_SET_ANTI_ALIAS), uint32_t(NVB197_SET_ANTI_ALIAS_SAMPLES_MODE_1X1));
+    }
 }
 
 }  // namespace

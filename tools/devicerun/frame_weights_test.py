@@ -63,7 +63,10 @@ class FrameWeights(unittest.TestCase):
             'isolated GPU time 9.45 ms over 2 command buffers; the 2 before it took 5.00 ms (x1.89 each)', text
         )
         self.assertIn('unwritten marks 1', text)
-        self.assertIn('start 0.20 ms, before passes 0.20 ms, prologues 0.50 ms, tails 0.15 ms', text)
+        self.assertIn(
+            'start 0.20 ms, before passes 0.20 ms, prologues 0.50 ms, blits 0.00 ms, compute 0.00 ms, tails 0.15 ms',
+            text,
+        )
         self.assertIn('command buffers start at 0.00, 16.67 ms on the GPU', text)
         self.assertRegex(text, r'1 PBGRAXm_A2Xghfc +variant +48 +40 +2 +1843  +1843 +8\.000 +84\.7%')
 
@@ -139,6 +142,21 @@ class FrameWeights(unittest.TestCase):
     def test_captures_of_two_processes_stay_apart(self):
         captures = frame_weights.parse(records(CAPTURE) + records(CAPTURE, pid=78))
         self.assertEqual(len(captures), 2)
+
+    def test_blits_and_compute_marks_report_outside_draws(self):
+        lines = [
+            *CAPTURE[:5],
+            (
+                'd b0 s:-:-:100000 k:-:-:350000 c:-:-:450000 b:0:0:200000 p:0:921600:300000 '
+                'd0:0:4:3x1:921600:921600:4000000 t:-:-:50000'
+            ),
+            *CAPTURE[6:],
+        ]
+        text = frame_weights.report(one(records(lines)), {}, {}, 20)
+        self.assertIn(
+            'start 0.20 ms, before passes 0.20 ms, prologues 0.50 ms, blits 0.35 ms, compute 0.45 ms, tails 0.15 ms',
+            text,
+        )
 
     def test_a_pack_nakstat_cannot_read_gives_no_counts_and_says_why(self):
         with tempfile.TemporaryDirectory() as d:

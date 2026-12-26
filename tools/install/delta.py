@@ -20,13 +20,14 @@ class DeltaError(host.HostError):
     pass
 
 
-def load(manifest: Path) -> list[dict]:
+def load(manifest: Path, root: Path | None = None) -> list[dict]:
     manifest = Path(manifest)
+    base = manifest.parent if root is None else Path(root)
     entries = json.loads(manifest.read_text())['files']
     for e in entries:
         if not e['path'].startswith('/') or '..' in Path(e['path']).parts:
             raise DeltaError('{}: {!r} is not an absolute volume path'.format(manifest, e['path']))
-        e['source'] = manifest.parent / e['file']
+        e['source'] = base / e['file']
     return entries
 
 

@@ -178,6 +178,7 @@ pub(crate) fn draw_of(
         amplification_count_word: 0,
         amplification_layer_word: 0,
         amplification_viewport_word: 0,
+        amplification_instanced: u32::from(run.plan.variant.amplification_draws.is_some_and(|d| d.instanced)),
         array_length_word: 0,
         viewport_count_word: 0,
         pulled_attributes: pipeline
@@ -326,7 +327,19 @@ fn dynamic_words(run: &Run, pipeline: &RenderPipeline, draw: &mut NmbDirectDraw)
             PushField::AmplificationId => draw.amplification_id_word = word,
             PushField::AmplificationCount => draw.amplification_count_word = word,
             PushField::AmplificationLayerOffset => draw.amplification_layer_word = word,
+            PushField::AmplificationLayerOffsets => {
+                if offset > 128 - 8 {
+                    return Err("amplification layer offsets past the root push window".into());
+                }
+                draw.amplification_layer_word = word;
+            }
             PushField::AmplificationViewportOffset => draw.amplification_viewport_word = word,
+            PushField::AmplificationViewportOffsets => {
+                if offset > 128 - 8 {
+                    return Err("amplification viewport offsets past the root push window".into());
+                }
+                draw.amplification_viewport_word = word;
+            }
             PushField::VertexBufferStride(layout)
                 if pipeline
                     .vertex_input

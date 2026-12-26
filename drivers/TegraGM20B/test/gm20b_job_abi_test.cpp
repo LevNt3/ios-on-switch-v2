@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 #include "bazel/testing/source_text.h"
+#include "drivers/TegraGM20B/TegraGM20BCdeABI.h"
 #include "drivers/TegraGM20B/TegraGM20BCopyResetABI.h"
 #include "drivers/TegraGM20B/TegraGM20BGrPreemptABI.h"
 #include "drivers/TegraGM20B/TegraGM20BJobABI.h"
@@ -55,6 +56,8 @@ TEST(JobAbi, TheHashedAbiHeaderNeverIncludesIt)
 	EXPECT_EQ(jobAbi.find("TegraGM20BVolatileABI.h"), std::string::npos);
 	EXPECT_EQ(abi.find("TegraGM20BSchedABI.h"), std::string::npos);
 	EXPECT_EQ(jobAbi.find("TegraGM20BSchedABI.h"), std::string::npos);
+	EXPECT_EQ(abi.find("TegraGM20BCdeABI.h"), std::string::npos);
+	EXPECT_EQ(jobAbi.find("TegraGM20BCdeABI.h"), std::string::npos);
 
 	constexpr uint32_t kInfoBits =
 		uint32_t(TegraGM20BInfoSparse) | TegraGM20BInfoHostImport | TegraGM20BInfoZcull |
@@ -69,13 +72,31 @@ TEST(JobAbi, TheHashedAbiHeaderNeverIncludesIt)
 				      TegraGM20BJobAdmission | TegraGM20BJobFulfills |
 				      TegraGM20BJobEventReleases;
 	EXPECT_EQ(uint32_t(TegraGM20BInfoVolatileWrites) & kInfoBits, 0u);
+	EXPECT_EQ(uint32_t(TegraGM20BInfoSameUses) & (kInfoBits | TegraGM20BInfoVolatileWrites),
+		  0u);
+	EXPECT_EQ(uint32_t(TegraGM20BInfoPackCpuWire) &
+			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses),
+		  0u);
 	EXPECT_EQ(uint32_t(TegraGM20BInfoPriorityReply) &
-			  (kInfoBits | TegraGM20BInfoVolatileWrites),
+			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
+			   TegraGM20BInfoPackCpuWire),
 		  0u);
 	EXPECT_EQ(uint32_t(TegraGM20BInfoChannelProgress) &
-			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoPriorityReply),
+			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
+			   TegraGM20BInfoPackCpuWire | TegraGM20BInfoPriorityReply),
 		  0u);
+	EXPECT_EQ(uint32_t(TegraGM20BInfoJobZbc) &
+			  (kInfoBits | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
+			   TegraGM20BInfoPackCpuWire | TegraGM20BInfoPriorityReply |
+			   TegraGM20BInfoChannelProgress),
+		  0u);
+	EXPECT_NE(uint32_t(TegraGM20BPackMapWireCpuOnly), 0u);
 	EXPECT_EQ(uint32_t(TegraGM20BJobVolatileWrites) & kJobBits, 0u);
+	EXPECT_EQ(uint32_t(TegraGM20BJobHasZbc) &
+			  (kJobBits | TegraGM20BJobVolatileWrites | TegraGM20BJobSameUses),
+		  0u);
+	EXPECT_EQ(sizeof(TegraGM20BAbiJobZbcHeader), 8u);
+	EXPECT_EQ(sizeof(TegraGM20BAbiJobZbcEntry), 16u);
 	EXPECT_EQ(sizeof(TegraGM20BAbiPriorityReply), 8u);
 	EXPECT_EQ(sizeof(TegraGM20BAbiChannelProgressReply), 8u);
 	constexpr uint32_t kUsedSlotBytes = sizeof(TegraGM20BAbiFence) +

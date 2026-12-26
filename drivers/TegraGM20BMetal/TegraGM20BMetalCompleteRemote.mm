@@ -406,6 +406,7 @@ Compiler::Outcome Completion::remoteKernel(id facadeFunction, MTLComputePipeline
         q.regionMode = dispatch.regionMode;
         memcpy(q.threads, dispatch.threads, sizeof q.threads);
         memcpy(q.memory, dispatch.memory, sizeof q.memory);
+        memcpy(q.imageblock, dispatch.imageblock, sizeof q.imageblock);
         q.textures.assign(dispatch.textures, dispatch.textures + dispatch.textureCount);
         q.samplers.assign(dispatch.samplers, dispatch.samplers + dispatch.samplerCount);
         q.stageIn = stageInFieldsOf(descriptor.stageInputDescriptor);

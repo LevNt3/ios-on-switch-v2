@@ -51,6 +51,7 @@ kernel_driver(
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchEngineGate",
+        "kits/SwitchEngineIO",
         "kits/SwitchFalcon",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",

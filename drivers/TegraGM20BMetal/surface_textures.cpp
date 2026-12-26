@@ -2,6 +2,7 @@
 // See gpu.h (textures over surfaces, buffers and YCbCr planes).
 #include "lock.h"
 #include "gpu.h"
+#include "planar_target.h"
 #include "surface_refusal.h"
 #include "surface_view.h"
 #include "xr_pass.h"
@@ -83,7 +84,14 @@ bool Device::createSurfaceTexture(uint64_t surfaceId, void *base, uint64_t alloc
         surfaceRefusal = "a format, size, offset or rows its texture header does not take, or rows past the surface";
         return false;
     }
-    const bool unaligned = pooled || ((pitch | (uintptr_t(base) + offset)) & 31) || pitch < t.width * t.bpp;
+    const bool straddlesMapped = [&] {
+        if (!readsPast || readable <= mapped || offset >= mapped || !pitch)
+            return false;
+        const uint64_t row = (mapped - offset - 1) / pitch;
+        return row < t.height && offset + row * pitch + uint64_t(t.width) * t.bpp > mapped;
+    }();
+    const bool unaligned =
+        pooled || straddlesMapped || ((pitch | (uintptr_t(base) + offset)) & 31) || pitch < t.width * t.bpp;
     const bool blocks = t.blockW > 1 || t.blockH > 1;
     Texture *sampled = nullptr;
     if (unaligned) {
@@ -197,7 +205,7 @@ Pipeline *Device::standInPipeline(bool store)
 
 bool Device::createPlanarTarget(uint64_t surfaceId, void *base, uint64_t allocBytes, const void *surface, Texture &t)
 {
-    constexpr uint32_t kR8Unorm = 10, kRG8Unorm = 30, kRGBA16Float = 115;
+    constexpr uint32_t kR8Unorm = 10, kRG8Unorm = 30;
     if (!t.planar || !t.import || !standInPipeline(false) || !standInPipeline(true))
         return false;
     const uint64_t at = t.import->bo.va;
@@ -206,8 +214,9 @@ bool Device::createPlanarTarget(uint64_t surfaceId, void *base, uint64_t allocBy
                                            t.planes.lumaPitch, kR8Unorm, *luma) &&
                       createSurfaceTexture(surfaceId, base, allocBytes, surface, t.planes.chroma - at, t.width,
                                            t.height, t.planes.chromaPitch, kRG8Unorm, *chroma) &&
-                      createTexture(t.width, t.height, kRGBA16Float, *standIn, false, true) && standIn->renderable &&
-                      (luma->renderable || luma->shadowTarget) && (chroma->renderable || chroma->shadowTarget);
+                      createTexture(t.width, t.height, kPlanarStandInFormat, *standIn, false, true) &&
+                      standIn->renderable && (luma->renderable || luma->shadowTarget) &&
+                      (chroma->renderable || chroma->shadowTarget);
     if (!made) {
         for (Texture *x : {luma, chroma, standIn}) {
             destroyTexture(*x);
@@ -245,6 +254,7 @@ bool Device::createBufferTexture(const Buffer &b, uint64_t offset, uint32_t widt
     std::lock_guard<gm20b::Mutex> l(lock_);
     t.pitch = pitch;
     t.va = b.va + offset;
+    t.dirtyId = nextTextureDirtyId_.fetch_add(1, std::memory_order_relaxed);
     t.storage = {t.va, image * layers, b.hostVisible, b.span.storage, b.gpuVolatile};
     if (layers > 1) {
         t.layers = layers;
@@ -286,6 +296,7 @@ bool Device::createTexelBuffer(const Buffer &b, uint64_t offset, uint32_t elemen
         t.pitch = elements * t.bpp;
         t.type = fx::kTexOneDBuffer;
         t.va = b.va + offset;
+        t.dirtyId = nextTextureDirtyId_.fetch_add(1, std::memory_order_relaxed);
         t.storage = {t.va, bytes, b.hostVisible, b.span.storage, b.gpuVolatile};
         t.cpu = b.cpu ? b.cpu + offset : nullptr;
         if (!(t.tic = allocTic()))

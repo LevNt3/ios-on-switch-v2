@@ -146,11 +146,13 @@ extension XrDescriptorCopies {
             else { throw TestFailure("no 550 over a 'b3a8' 32x8") }
             return Made(texture: t, surface: s, bytes: Bytes(surface: SurfaceReads.bytes(s)))
         case .descriptor(let width, let height):
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: MTLPixelFormat(rawValue: 550)!, width: width, height: height, mipmapped: false
+            let descriptor = MTLTextureDescriptor.texture2D(
+                MTLPixelFormat(rawValue: 550)!,
+                width,
+                height,
+                usage: [.shaderRead, .shaderWrite],
+                storage: storage
             )
-            descriptor.usage = [.shaderRead, .shaderWrite]
-            descriptor.storageMode = storage
             guard let t = gpu.device.makeTexture(descriptor: descriptor) else {
                 throw TestFailure("no \(width)x\(height) 550 from a descriptor")
             }

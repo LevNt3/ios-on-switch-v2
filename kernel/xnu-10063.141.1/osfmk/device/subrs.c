@@ -174,7 +174,7 @@ static_assert(__arch_memset, "architecture must provide memset");
 #endif /* KERNEL */
 
 #if defined(__arm64__) && (!defined(__arch_bcmp) || !defined(__arch_memcmp))
-#include <arm64/switch_memcmp.h>      /* Switch (r17-launch): a word at a time, same results */
+#include <switch/memcmp.h>      /* Switch (r17-launch): a word at a time, same results */
 #endif
 
 #ifndef __arch_bcmp

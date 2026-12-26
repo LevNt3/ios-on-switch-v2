@@ -173,17 +173,101 @@ TEST(SwitchTouchSource, JoyConTouchTimestampHookOnLiveDispatchOnly)
     EXPECT_THAT(release, HasSubstr("flush(true, 0, false);"));
 }
 
-TEST(SwitchTouchSource, SharesWorkLoopWithHidDevice)
+TEST(SwitchTouchSource, TouchHidDeviceSharesWorkLoopAndUses200HzCadence)
 {
-    const std::string start = Body(SourceText("../SwitchTouch.cpp"), "bool SwitchTouch::start(");
+    const std::string touch = SourceText("../SwitchTouch.cpp");
+    EXPECT_THAT(touch, Not(HasSubstr("IOSleep")));
+    const std::string start = Body(touch, "bool SwitchTouch::start(");
     ASSERT_FALSE(start.empty());
     const size_t loopAt = start.find("loop = IOWorkLoop::workLoop();");
-    const size_t createAt = start.find("switch_hid_create(kSwitchHIDTouch, loop)");
-    const size_t armAt = start.find("timer->setTimeoutMS(1);");
+    const size_t createAt = start.find("switch_hid_create(kSwitchHIDTouch, loop);");
+    const size_t armAt = start.find("scheduleBringUp();");
     ASSERT_NE(loopAt, std::string::npos);
     ASSERT_NE(createAt, std::string::npos);
     ASSERT_NE(armAt, std::string::npos);
     EXPECT_EQ(switch_ios::test::Count(start, "switch_hid_create("), 1u);
     EXPECT_GT(createAt, loopAt);
     EXPECT_LT(createAt, armAt);
+
+    const std::string flush = Body(touch, "void SwitchTouch::flush(");
+    ASSERT_FALSE(flush.empty());
+    EXPECT_THAT(flush, HasSubstr("moved || lastReportMoved"));
+
+    const std::string hid = SourceText("../SwitchHIDDevice.cpp");
+    const std::string hidStart = Between(hid, "    bool start(IOService *provider) override", "\n    }\n");
+    ASSERT_FALSE(hidStart.empty());
+    EXPECT_THAT(hidStart, Not(HasSubstr("DisplayUUID")));
+    EXPECT_THAT(SourceText("../SwitchHID.h"), HasSubstr("kSwitchTouchReportIntervalUs = 5000;"));
+}
+
+TEST(SwitchTouchSource, FastPathUsesLockWithoutBusySpinLoops)
+{
+    const std::string fp = SourceText("../SwitchHIDFastPath.cpp");
+    EXPECT_THAT(fp, HasSubstr("IOLockLock(latestLock)"));
+    EXPECT_THAT(fp, HasSubstr("IOLockLock(lock)"));
+    EXPECT_THAT(fp, Not(HasSubstr("while (")));
+    EXPECT_THAT(fp, Not(HasSubstr("for (;;)")));
+}
+
+TEST(SwitchTouchSource, AsyncI2CAndLifecycleContracts)
+{
+    const std::string touch = SourceText("../SwitchTouch.cpp");
+    EXPECT_THAT(touch, HasSubstr("tegra_i2c_submit_async("));
+    EXPECT_THAT(touch, HasSubstr("tegra_i2c_read_async("));
+    EXPECT_THAT(touch, HasSubstr("tegra_i2c_write_async("));
+    EXPECT_THAT(touch, Not(HasSubstr("tegra_i2c_transfer(")));
+    EXPECT_THAT(touch, Not(HasSubstr("tegra_i2c_read(")));
+    EXPECT_THAT(touch, Not(HasSubstr("tegra_i2c_write(")));
+    EXPECT_THAT(touch, HasSubstr("void SwitchTouch::stop("));
+    EXPECT_THAT(touch, HasSubstr("THREAD_CALL_OPTIONS_ONCE"));
+    EXPECT_THAT(touch, HasSubstr("#if (DEVELOPMENT || DEBUG) && defined(SWITCH_STATS_IO) && SWITCH_STATS_IO"));
+    const std::string checkPaths = Body(touch, "void SwitchTouch::checkPaths(");
+    ASSERT_FALSE(checkPaths.empty());
+    EXPECT_THAT(checkPaths, HasSubstr("#if DEVELOPMENT || DEBUG"));
+    const std::string finishIrq = Body(touch, "void SwitchTouch::finishIrqRead(");
+    ASSERT_FALSE(finishIrq.empty());
+    EXPECT_THAT(finishIrq, HasSubstr("if (sawReady)"));
+    EXPECT_THAT(finishIrq, HasSubstr("break;"));
+
+    const std::string hid = SourceText("../SwitchHIDDevice.cpp");
+    const std::string newUc = Between(hid, "    IOReturn newUserClient(", "\n    }\n");
+    ASSERT_FALSE(newUc.empty());
+    EXPECT_THAT(newUc, HasSubstr("if (isInactive())"));
+    const std::string create = Body(hid, "IOService *switch_hid_create(");
+    ASSERT_FALSE(create.empty());
+    const size_t setFeature = create.find("setFeatureHandler(");
+    const size_t startDevice = create.find("device->start(");
+    ASSERT_NE(setFeature, std::string::npos);
+    ASSERT_NE(startDevice, std::string::npos);
+    EXPECT_LT(setFeature, startDevice);
+    EXPECT_THAT(hid, HasSubstr("gIOTerminatedNotification"));
+    EXPECT_THAT(hid, HasSubstr("temperature::removeDevice(this)"));
+}
+
+TEST(SwitchTouchSource, PowerDownHandlesUnnotifiedAlsWithoutTimeout)
+{
+    const std::string touch = SourceText("../SwitchTouch.cpp");
+    const std::string down = Body(touch, "void SwitchTouch::startPowerDown(");
+    ASSERT_FALSE(down.empty());
+    EXPECT_THAT(down, HasSubstr("if (alsNotified <= 0 && !alsCallBusy)"));
+    EXPECT_THAT(down, HasSubstr("powerDownWaitAls = false;"));
+    const std::string als = Body(touch, "void SwitchTouch::alsCallEntry(");
+    ASSERT_FALSE(als.empty());
+    EXPECT_THAT(als, HasSubstr("const bool shouldKick = notifiedOff || self->powerDownWaitAls;"));
+    EXPECT_THAT(als, HasSubstr("if (shouldKick &&"));
+}
+
+TEST(SwitchTouchSource, HidInjectionIsDebugOnlyRootOnlyAndSilent)
+{
+    const std::string inject = SourceText("../SwitchHIDInject.cpp");
+    EXPECT_THAT(inject, HasSubstr("#if DEVELOPMENT || DEBUG"));
+    EXPECT_THAT(inject, HasSubstr("clientHasPrivilege(security, kIOClientPrivilegeAdministrator)"));
+    for (const char *log : {"IOLog(", "os_log(", "kprintf(", "printf("})
+        EXPECT_THAT(inject, Not(HasSubstr(log))) << log;
+
+    const std::string hid = SourceText("../SwitchHIDDevice.cpp");
+    const std::string newUc = Between(hid, "    IOReturn newUserClient(", "\n    }\n");
+    ASSERT_FALSE(newUc.empty());
+    EXPECT_THAT(newUc, HasSubstr("#if DEVELOPMENT || DEBUG"));
+    EXPECT_THAT(newUc, HasSubstr("switch_hid_inject_open("));
 }

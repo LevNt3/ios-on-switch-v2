@@ -1,142 +1,125 @@
-# drivers/TegraSMMU, the SMMU the display, VIC and the GPU share, on the host:
-#   smmu_domain_test          TegraSMMUDomain.h's entries, tables and translation, and the tables TegraVIC builds with it
-#                             byte for byte against TegraVIC's original algorithm
-#   smmu_owner_source_test    only TegraSMMU.cpp programs the MC's global SMMU registers (reads every driver's C++)
-#   smmu_attachments_test     the swgroups tegra_smmu_resume programs again after SC7 (TegraSMMUAttachments.h)
-#   smmu_space_test           an engine's IOVA allocation (TegraSMMUSpace.h)
-#   smmu_identity_test        RAM at its own addresses, a page translating only while held, each commit's flushes
-#                             (TegraSMMUIdentity.h)
-#   smmu_flush_range_test     a page-entry change flushes only its PTE groups and its IOVAs' TLB sections, a directory
-#                             change everything, no change nothing; nothing under the MC lock locks, sleeps or allocates
-#   mc_hot_reset_owner_test   tegra_mc_hot_reset is the one writer of the MC's hot-reset registers
-#   mc_hot_reset_request_test a hot-reset bit that does not read back is one line naming the client
-#   mc_errors_test            the MC error interrupt: filter with interrupts off, one line per error, INTMASK; a
-#                             client's run bounded to four lines and a count; the start returns before the GIC
+# drivers/TegraSMMU on the host.
+#
+#   bazel test //drivers/TegraSMMU/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
 
 lint_files()
 
-host_test(
-    name = "smmu_stats_test",
-    srcs = [
-        "smmu_stats_test.cpp",
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-    ],
-)
+SMMU = "//drivers/TegraSMMU:"
 
-host_test(
-    name = "smmu_domain_test",
-    srcs = [
-        "smmu_domain_test.cpp",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-    ],
-    copts = ["-Wno-unused-parameter"],
-)
+SMMU_CORE_SRCS = [
+    SMMU + "SwitchSmmuRegisters.h",
+    SMMU + "TegraMCNames.h",
+    SMMU + "TegraSMMU.cpp",
+    SMMU + "TegraSMMU.h",
+    SMMU + "TegraSMMUAttachments.h",
+    "//kits/SwitchMMIO:SwitchMMIO.h",
+    "//kits/SwitchMMIO:SwitchMMIOKernel.h",
+]
 
-host_test(
-    name = "smmu_space_test",
-    srcs = [
-        "smmu_space_test.cpp",
-        "//drivers/TegraSMMU:TegraSMMUSpace.h",
-    ],
-)
+SMMU_SHIM_BASE_HEADERS = [
+    "IOKit/IOLib.h",
+    "IOKit/IOLocks.h",
+    "kern/clock.h",
+    "libkern/libkern.h",
+]
 
-host_test(
-    name = "smmu_identity_test",
-    srcs = [
-        "smmu_identity_test.cpp",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-        "//drivers/TegraSMMU:TegraSMMUIdentity.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-    ],
-)
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + [SMMU + h for h in hdrs],
+    copts = copts,
+) for name, hdrs, copts in [
+    (
+        "smmu_stats_test",
+        [
+            "SwitchSmmuRegisters.h",
+            "TegraSMMU.h",
+            "TegraSMMUAttachments.h",
+        ],
+        [],
+    ),
+    (
+        "smmu_domain_test",
+        ["TegraSMMUDomain.h"],
+        ["-Wno-unused-parameter"],
+    ),
+    (
+        "smmu_space_test",
+        ["TegraSMMUSpace.h"],
+        [],
+    ),
+    (
+        "smmu_identity_test",
+        [
+            "TegraSMMUDomain.h",
+            "TegraSMMUIdentity.h",
+            "TegraSMMU.h",
+        ],
+        [],
+    ),
+    (
+        "smmu_attachments_test",
+        [
+            "TegraSMMU.h",
+            "TegraSMMUAttachments.h",
+        ],
+        [],
+    ),
+    (
+        "switch_smmu_restore_test",
+        [
+            "SwitchSmmuRegisters.h",
+            "TegraSMMU.h",
+            "TegraSMMUAttachments.h",
+        ],
+        [],
+    ),
+]]
 
-host_test(
-    name = "smmu_attachments_test",
-    srcs = [
-        "smmu_attachments_test.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-    ],
-)
-
-# Every driver source: any driver's edit reruns this one (it is about all of them; it takes well under a second).
 host_test(
     name = "smmu_owner_source_test",
     srcs = ["smmu_owner_source_test.cpp"],
     data = ["//kernel:lint_sources"],
 )
 
-host_test(
-    name = "switch_smmu_restore_test",
-    srcs = [
-        "switch_smmu_restore_test.cpp",
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-    ],
-)
-
 host_shims(
     name = "mc_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "libkern/libkern.h",
-    ],
+    headers = SMMU_SHIM_BASE_HEADERS,
     stubs = "mc_hot_reset_stubs.h",
 )
 
+MC_OWNER_SHARED_HDRS = [
+    "//drivers/SwitchDisplayPort:SwitchDPModes.h",
+    "//drivers/SwitchDisplayPort:SwitchExternalWindows.h",
+    "//drivers/SwitchDisplayPort:TegraDisplayB.h",
+    "//drivers/SwitchPower:SwitchDisplayMemory.h",
+    "//drivers/TegraGM20B:shim/include/nvxnu.h",
+    "//drivers/TegraI2C:TegraI2C.h",
+    "//kits/SwitchCAR:SwitchCAR.h",
+    "//kits/SwitchCAR:SwitchPMC.h",
+    "//kits/SwitchLinux:SwitchLinux.h",
+    "//kits/SwitchLinux:SwitchLinuxLock.h",
+]
+
 host_library(
     name = "mc_owner",
-    srcs = [
-        "//drivers/SwitchDisplayPort:SwitchDPModes.h",
-        "//drivers/SwitchDisplayPort:SwitchExternalWindows.h",
+    srcs = MC_OWNER_SHARED_HDRS + SMMU_CORE_SRCS + [
         "//drivers/SwitchDisplayPort:TegraDisplayB.cpp",
-        "//drivers/SwitchDisplayPort:TegraDisplayB.h",
         "//drivers/SwitchPower:SwitchDisplayBandwidth.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
         "//drivers/TegraDisplayFlip:SwitchDisplayPriority.h",
         "//drivers/TegraGM20B:platform.c",
-        "//drivers/TegraGM20B:shim/include/nvxnu.h",
-        "//drivers/TegraI2C:TegraI2C.h",
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraMCNames.h",
-        "//drivers/TegraSMMU:TegraSMMU.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchCAR:SwitchPMC.h",
-        "//kits/SwitchLinux:SwitchLinux.h",
-        "//kits/SwitchLinux:SwitchLinuxLock.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
     ],
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [":mc_kernel"],
 )
 
-# MC_CLIENT_HOTRESET_CTRL/_1 have one writer, tegra_mc_hot_reset: display B's power-up against VIC's power steps and
-# the GPU's flush and rail-down against NVDEC's and NVJPG's on a register file, and every driver's and kit's source.
 host_test(
     name = "mc_hot_reset_owner_test",
     srcs = [
         "mc_hot_reset_owner_test.cpp",
-        "//drivers/SwitchDisplayPort:SwitchDPModes.h",
-        "//drivers/SwitchDisplayPort:SwitchExternalWindows.h",
-        "//drivers/SwitchDisplayPort:TegraDisplayB.h",
-        "//drivers/SwitchPower:SwitchDisplayMemory.h",
-        "//drivers/TegraGM20B:shim/include/nvxnu.h",
-        "//drivers/TegraI2C:TegraI2C.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//kits/SwitchCAR:SwitchCAR.h",
-        "//kits/SwitchCAR:SwitchPMC.h",
-        "//kits/SwitchLinux:SwitchLinux.h",
-        "//kits/SwitchLinux:SwitchLinuxLock.h",
-    ],
+        SMMU + "TegraSMMU.h",
+    ] + MC_OWNER_SHARED_HDRS,
     data = [
         "//drivers/SwitchDisplayPort:all_files",
         "//kernel:lint_sources",
@@ -149,25 +132,16 @@ host_test(
 
 host_library(
     name = "mc_smmu",
-    srcs = [
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraMCNames.h",
-        "//drivers/TegraSMMU:TegraSMMU.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-    ],
+    srcs = SMMU_CORE_SRCS,
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [":mc_kernel"],
 )
 
-# tegra_mc_hot_reset reads its request bit back and names the client in one line when it did not take.
 host_test(
     name = "mc_hot_reset_request_test",
     srcs = [
         "mc_hot_reset_request_test.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
+        SMMU + "TegraSMMU.h",
     ],
     deps = [
         ":mc_kernel",
@@ -177,26 +151,13 @@ host_test(
 
 host_shims(
     name = "smmu_flush_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "libkern/libkern.h",
-    ],
+    headers = SMMU_SHIM_BASE_HEADERS,
     stubs = "smmu_flush_stubs.h",
 )
 
 host_library(
     name = "smmu_flush_mc",
-    srcs = [
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraMCNames.h",
-        "//drivers/TegraSMMU:TegraSMMU.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
-    ],
+    srcs = SMMU_CORE_SRCS,
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [":smmu_flush_kernel"],
 )
@@ -205,11 +166,11 @@ host_test(
     name = "smmu_flush_range_test",
     srcs = [
         "smmu_flush_range_test.cpp",
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-        "//drivers/TegraSMMU:TegraSMMUPublish.h",
+        SMMU + "SwitchSmmuRegisters.h",
+        SMMU + "TegraSMMU.h",
+        SMMU + "TegraSMMUAttachments.h",
+        SMMU + "TegraSMMUDomain.h",
+        SMMU + "TegraSMMUPublish.h",
         "//kits/SwitchDMA:SwitchDcache.h",
     ],
     deps = [
@@ -236,10 +197,10 @@ host_library(
     name = "mc_errors",
     srcs = [
         "//drivers/ArmGIC:SwitchInterrupts.h",
-        "//drivers/TegraSMMU:TegraMCErrors.cpp",
-        "//drivers/TegraSMMU:TegraMCErrors.h",
-        "//drivers/TegraSMMU:TegraMCNames.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
+        SMMU + "TegraMCErrors.cpp",
+        SMMU + "TegraMCErrors.h",
+        SMMU + "TegraMCNames.h",
+        SMMU + "TegraSMMU.h",
         "//kits/SwitchMMIO:SwitchMMIO.h",
         "//kits/SwitchMMIO:SwitchMMIOKernel.h",
     ],
@@ -250,15 +211,13 @@ host_library(
     deps = [":mc_errors_kernel"],
 )
 
-# The MC error interrupt: its filter, with interrupts off, takes and clears only the error bits and nothing in it
-# locks, logs, sleeps or allocates; its action's line names the kind, client and address.
 host_test(
     name = "mc_errors_test",
     srcs = [
         "mc_errors_test.cpp",
-        "//drivers/TegraSMMU:TegraMCErrors.h",
-        "//drivers/TegraSMMU:TegraMCNames.h",
-        "//drivers/TegraSMMU:TegraSMMU.h",
+        SMMU + "TegraMCErrors.h",
+        SMMU + "TegraMCNames.h",
+        SMMU + "TegraSMMU.h",
     ],
     deps = [
         ":mc_errors",
@@ -268,34 +227,31 @@ host_test(
 
 host_shims(
     name = "smmu_engine_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/clock.h",
-        "libkern/libkern.h",
-    ],
+    headers = ["IOKit/IOBufferMemoryDescriptor.h"] + SMMU_SHIM_BASE_HEADERS,
     stubs = "smmu_engine_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
+
+SMMU_ENGINE_HDRS = [
+    SMMU + "TegraSMMU.h",
+    SMMU + "TegraSMMUDomain.h",
+    SMMU + "TegraSMMUEngine.h",
+    SMMU + "TegraSMMUSpace.h",
+    "//kits/SwitchDMA:SwitchDMABuffer.h",
+    "//kits/SwitchDMA:SwitchHwPage.h",
+]
 
 host_library(
     name = "smmu_engine_mc",
-    srcs = [
-        "//drivers/TegraSMMU:SwitchSmmuRegisters.h",
-        "//drivers/TegraSMMU:TegraMCNames.h",
-        "//drivers/TegraSMMU:TegraSMMU.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUAttachments.h",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-        "//drivers/TegraSMMU:TegraSMMUEngine.cpp",
-        "//drivers/TegraSMMU:TegraSMMUEngine.h",
-        "//drivers/TegraSMMU:TegraSMMUPublish.h",
-        "//drivers/TegraSMMU:TegraSMMUSpace.h",
+    srcs = SMMU_CORE_SRCS + [
+        SMMU + "TegraSMMUDomain.h",
+        SMMU + "TegraSMMUEngine.cpp",
+        SMMU + "TegraSMMUEngine.h",
+        SMMU + "TegraSMMUPublish.h",
+        SMMU + "TegraSMMUSpace.h",
         "//kits/SwitchDMA:SwitchDMABuffer.h",
         "//kits/SwitchDMA:SwitchDcache.h",
         "//kits/SwitchDMA:SwitchHwPage.h",
-        "//kits/SwitchMMIO:SwitchMMIO.h",
-        "//kits/SwitchMMIO:SwitchMMIOKernel.h",
     ],
     defines = ["SWITCH_MMIO_HOST_MODEL=1"],
     deps = [":smmu_engine_kernel"],
@@ -303,17 +259,45 @@ host_library(
 
 host_test(
     name = "smmu_engine_test",
-    srcs = [
-        "smmu_engine_test.cpp",
-        "//drivers/TegraSMMU:TegraSMMU.h",
-        "//drivers/TegraSMMU:TegraSMMUDomain.h",
-        "//drivers/TegraSMMU:TegraSMMUEngine.h",
-        "//drivers/TegraSMMU:TegraSMMUSpace.h",
-        "//kits/SwitchDMA:SwitchDMABuffer.h",
-        "//kits/SwitchDMA:SwitchHwPage.h",
-    ],
+    srcs = ["smmu_engine_test.cpp"] + SMMU_ENGINE_HDRS,
     deps = [
         ":smmu_engine_kernel",
         ":smmu_engine_mc",
+    ],
+)
+
+host_shims(
+    name = "smmu_ram_view_kernel",
+    headers = [
+        "IOKit/IOBufferMemoryDescriptor.h",
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+    ],
+    stubs = "smmu_ram_view_stubs.h",
+)
+
+SMMU_RAM_VIEW_HDRS = [
+    SMMU + "TegraSMMU.h",
+    SMMU + "TegraSMMUDomain.h",
+    SMMU + "TegraSMMUIdentity.h",
+    SMMU + "TegraSMMURamView.h",
+    "//kits/SwitchDMA:SwitchDMABuffer.h",
+]
+
+host_library(
+    name = "smmu_ram_view_lib",
+    srcs = SMMU_RAM_VIEW_HDRS + [
+        SMMU + "TegraSMMURamView.cpp",
+        "//kits/SwitchDMA:SwitchDcache.h",
+    ],
+    deps = [":smmu_ram_view_kernel"],
+)
+
+host_test(
+    name = "smmu_ram_view_test",
+    srcs = ["smmu_ram_view_test.cpp"] + SMMU_RAM_VIEW_HDRS,
+    deps = [
+        ":smmu_ram_view_kernel",
+        ":smmu_ram_view_lib",
     ],
 )

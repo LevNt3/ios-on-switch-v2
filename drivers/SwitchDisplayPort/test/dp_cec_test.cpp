@@ -291,12 +291,16 @@ TEST(CecWake, PhysicalAddressComesOnlyFromAValidHdmiVendorBlock)
     EXPECT_EQ(physical(), SWITCH_DP_CEC_INVALID_PHYSICAL);
 }
 
-TEST(CecWake, ReleaseWaitUsesBoundedDeadline)
+TEST(CecWake, ReleaseUsesNonBlockingStageWithBoundedTimer)
 {
     const auto source = switch_ios::test::SourceText("../SwitchDPCEC.cpp");
-    const auto release = switch_ios::test::Block(source, "void SwitchDisplayPort::cecRelease()");
-    EXPECT_TRUE(release.has("clock_interval_to_deadline("));
-    EXPECT_TRUE(release.has("gate->commandSleep(&cecReleasePending, deadline, THREAD_UNINT)"));
-    EXPECT_TRUE(release.has("THREAD_TIMED_OUT"));
+    EXPECT_EQ(source.find("commandSleep"), std::string::npos);
+    EXPECT_EQ(source.find("gate->"), std::string::npos);
+    const auto beginRelease = switch_ios::test::Block(source, "void SwitchDisplayPort::beginCecRelease()");
+    EXPECT_TRUE(beginRelease.has("stage = Stage::ReleasingCec;"));
+    EXPECT_TRUE(beginRelease.has("cecTimer->setTimeoutMS(kCecReleaseTimeoutMs);"));
+    const auto timer = switch_ios::test::Block(source, "void SwitchDisplayPort::cecTimerFired(");
+    EXPECT_TRUE(timer.has("self->stage == Stage::ReleasingCec"));
+    EXPECT_TRUE(timer.has("self->finishCecRelease(true);"));
 }
 }

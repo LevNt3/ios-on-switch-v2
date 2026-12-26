@@ -217,6 +217,28 @@ pub enum Source {
     /// the variable, declared `Flat`, read as Metal's interpolation returns such a value
     /// ([`metal_interpolated_constant`]).
     Uniform(Link),
+    /// `[[amplification_id]]` in a vertex function compiled under `AmplificationDraws::instanced`:
+    /// `(InstanceIndex - BaseInstance) % AmplificationCount`.
+    InstancedAmpId(Form),
+    /// `[[instance_id]]` in a vertex function compiled under `AmplificationDraws::instanced`:
+    /// `BaseInstance + (InstanceIndex - BaseInstance) / AmplificationCount`.
+    InstancedInstanceId(Form),
+    /// `[[render_target_array_index]]` or `[[viewport_array_index]]` in a fragment function
+    /// compiled under `AmplificationDraws::instanced`: selects the offset for the flat
+    /// `IoRole::AmplificationId` varying `amp_id` from `field`.
+    InstancedAmpOffset {
+        amp_id: usize,
+        field: PushField,
+        form: Form,
+    },
+}
+
+/// Planned inputs for deriving `amp_id` and real `instance_id` under
+/// `AmplificationDraws::instanced`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InstancedAmp {
+    pub instance: usize,
+    pub base: fetch::Base,
 }
 
 /// One used stage-IO parameter.
@@ -373,6 +395,12 @@ pub struct StageIoPlan {
     /// vertex from the draw's index buffer ([`CapturedIndex`]): planned where the function reads
     /// it (`[[vertex_id]]`, a per-vertex attribute, or its record's restart flag).
     pub captured_index: Option<CapturedIndex>,
+    /// Single-instanced-draw amplification state for a vertex function compiled under
+    /// `AmplificationDraws::instanced`.
+    pub instanced_amp: Option<InstancedAmp>,
+    /// Flat `IoRole::AmplificationId` output object written at each return of a vertex function
+    /// compiled under `AmplificationDraws::instanced`.
+    pub instanced_amp_out: Option<usize>,
 }
 
 /// How a vertex function compiled under `LoweringInputs::window_depth_varying` writes its
@@ -949,7 +977,10 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
             | Source::StageInRegion { .. }
             | Source::CapturedVertex(_)
             | Source::CapturedBaseVertex(_)
-            | Source::Uniform(_) => None,
+            | Source::Uniform(_)
+            | Source::InstancedAmpId(_)
+            | Source::InstancedInstanceId(_)
+            | Source::InstancedAmpOffset { .. } => None,
         })
         .collect();
     for (param, read) in pulled {
@@ -1030,6 +1061,25 @@ pub fn param_value(
             let x = placed(fb, &link, x)?;
             let x = metal_interpolated_constant(fb, link.form, x)?;
             return narrow::round(fb, link.form, x);
+        }
+        Some(Source::InstancedAmpId(form)) => {
+            let x = instanced_amp_id(cx, fb)?;
+            return ops::mask(fb, form, x);
+        }
+        Some(Source::InstancedInstanceId(form)) => {
+            let x = instanced_instance_id(cx, fb)?;
+            return ops::mask(fb, form, x);
+        }
+        Some(Source::InstancedAmpOffset {
+            amp_id,
+            field,
+            form,
+        }) => {
+            let g = global(cx, amp_id)?;
+            let p = fb.module().global_value(g)?;
+            let id = fb.load(p, MemAccess::default())?;
+            let x = select_amp_offset(cx, fb, id, field)?;
+            return ops::mask(fb, form, x);
         }
         None => return Err(cx.fail(format!("parameter {} has no stage-IO value", b.param))),
     };
@@ -1379,9 +1429,24 @@ pub fn emit_return(
     // The indices a draw of one amplification stores though the function writes none.
     let amplified = cx.plan.families.stage_io.amplified.clone();
     for o in &amplified {
-        let part = cx.push_field(fb, o.offset)?;
+        let part = amplification_offset(cx, fb, o.offset)?;
         let part = below_count(cx, fb, part, o.below)?;
         store(cx, fb, &o.link, part)?;
+    }
+    if let Some(object) = cx.plan.families.stage_io.instanced_amp_out {
+        let amp_id = instanced_amp_id(cx, fb)?;
+        let link = Link {
+            object,
+            place: Place::Whole,
+            form: Form {
+                held: Held::Int {
+                    bits: 32,
+                    container: 32,
+                },
+                lanes: 1,
+            },
+        };
+        store(cx, fb, &link, amp_id)?;
     }
     // The pass's colors the pipeline lacks, which plain Metal zeroes where the draw covers them.
     let zeroed = cx.plan.families.stage_io.zeroed.clone();
@@ -1728,6 +1793,85 @@ pub(super) fn captured_vertex(
     fb.binary(BinOp::IAdd, raw, base)
 }
 
+fn instanced_amp_parts(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+) -> BResult<(SValue, SValue, SValue)> {
+    let Some(amp) = cx.plan.families.stage_io.instanced_amp else {
+        return Err(cx.fail("instanced amplification without planned state"));
+    };
+    let inst_g = global(cx, amp.instance)?;
+    let inst_p = fb.module().global_value(inst_g)?;
+    let instance = fb.load(inst_p, MemAccess::default())?;
+    let base = match amp.base {
+        fetch::Base::Builtin { index } => {
+            let g = global(cx, index)?;
+            let p = fb.module().global_value(g)?;
+            fb.load(p, MemAccess::default())?
+        }
+        fetch::Base::Push => {
+            let v = cx.push_field(fb, PushField::BaseVertexInstance)?;
+            fb.composite_extract(v, &[1])?
+        }
+    };
+    let count = cx.push_field(fb, PushField::AmplificationCount)?;
+    let rel = fb.binary(BinOp::ISub, instance, base)?;
+    Ok((base, rel, count))
+}
+
+pub(super) fn instanced_amp_id(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+) -> BResult<SValue> {
+    let (_, rel, count) = instanced_amp_parts(cx, fb)?;
+    fb.binary(BinOp::UMod, rel, count)
+}
+
+pub(super) fn instanced_instance_id(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+) -> BResult<SValue> {
+    let (base, rel, count) = instanced_amp_parts(cx, fb)?;
+    let q = fb.binary(BinOp::UDiv, rel, count)?;
+    fb.binary(BinOp::IAdd, base, q)
+}
+
+pub(super) fn instanced_base_instance(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+) -> BResult<SValue> {
+    let (base, _, _) = instanced_amp_parts(cx, fb)?;
+    Ok(base)
+}
+
+fn select_amp_offset(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    amp_id: SValue,
+    field: PushField,
+) -> BResult<SValue> {
+    let table = cx.push_field(fb, field)?;
+    let o0 = fb.composite_extract(table, &[0])?;
+    let o1 = fb.composite_extract(table, &[1])?;
+    let zero = u32_constant(fb, 0)?;
+    let is_zero = fb.binary(BinOp::IEqual, amp_id, zero)?;
+    fb.select(is_zero, o0, o1)
+}
+
+fn amplification_offset(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    field: PushField,
+) -> BResult<SValue> {
+    match field {
+        PushField::AmplificationLayerOffsets | PushField::AmplificationViewportOffsets => {
+            let amp_id = instanced_amp_id(cx, fb)?;
+            select_amp_offset(cx, fb, amp_id, field)
+        }
+        _ => cx.push_field(fb, field),
+    }
+}
+
 /// Output `o`'s part of the returned value `x`, as it is stored: its field, the amplification's
 /// offset added, held below its count, and a color's rounding.
 fn output_part(
@@ -1748,7 +1892,7 @@ fn output_part(
     };
     let part = match o.offset {
         Some(offset) => {
-            let offset = cx.push_field(fb, offset)?;
+            let offset = amplification_offset(cx, fb, offset)?;
             fb.binary(BinOp::IAdd, part, offset)?
         }
         None => part,
@@ -1883,7 +2027,7 @@ fn selected_viewport(
     }
     match amplified {
         Some(a) => {
-            let offset = cx.push_field(fb, a.offset)?;
+            let offset = amplification_offset(cx, fb, a.offset)?;
             below_count(cx, fb, offset, a.below)
         }
         None => {

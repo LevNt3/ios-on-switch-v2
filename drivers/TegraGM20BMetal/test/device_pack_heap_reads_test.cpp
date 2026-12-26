@@ -74,12 +74,10 @@ TEST(PackHeapReads, TheRenderServerWiresTheSegmentsWords)
     uint32_t wordsAt = 0, wordsBytes = 0;
     ASSERT_TRUE(pack.segmentWords(wordsAt, wordsBytes));
     ASSERT_GT(wordsBytes, 0u);
-    const gm20b::PackHeader &h = *pack.header();
-    const auto *base = reinterpret_cast<const uint8_t *>(pack.header());
     TegraGM20BAbiPackCpuRange ranges[gm20b::kPackWindowMaxCpuRanges] = {};
-    const uint32_t count = gm20b::packWindowCollectCpuRanges(base, h, uint64_t(getpagesize()), ranges);
+    const uint32_t count = gm20b::packWindowCollectCpuRanges(pack, uint64_t(getpagesize()), ranges);
     ASSERT_GT(count, 0u);
-    const uint64_t from = uint64_t(uintptr_t(base)) + h.section[gm20b::PackHeap].offset + wordsAt;
+    const uint64_t from = uint64_t(uintptr_t(pack.section<uint8_t>(gm20b::PackHeap) + wordsAt));
     const uint64_t to = from + wordsBytes;
     bool covered = false;
     for (uint32_t i = 0; i < count; i++)

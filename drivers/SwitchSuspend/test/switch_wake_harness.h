@@ -31,10 +31,19 @@ unsigned ring_lines(void);
 unsigned ring_line_bytes(void);
 // mask[2], highSet[2], lowClear[2]
 void pmc_registers(uint64_t events, uint32_t out[6]);
-uint64_t pmc_armed(int usbHigh, int gaugeHigh);
-uint64_t pmc_armed_radios(int usbHigh, int gaugeHigh, int btWake, int wifiWake);
-uint64_t pmc_armed_usb_device(int usbHigh, int usbDevice);
+uint64_t pmc_armed(int usbWake, int gaugeHigh);
+uint64_t pmc_armed_radios(int usbWake, int gaugeHigh, int btWake, int wifiWake);
+uint64_t pmc_armed_usb_device(int usbWake, int usbDevice);
+uint64_t pmc_armed_usb_ss(int usbWake, int usbSs);
+uint64_t pmc_armed_joycon(int usbWake, int joyconRail);
+uint64_t pmc_armed_all(void);
 const char *pmc_reason(uint32_t status0, uint32_t status1, uint64_t armed);
+int wake_is_dark(const char *reason, unsigned rtcKind);
+int wake_rtc_overrides(const char *pmcReason, int powerKeyPending);
+const char *wake_type(const char *reason, unsigned rtcKind, int criticalBattery);
+int wake_full_in_lpw(const char *reason, unsigned rtcKind);
+int wake_clicks_home(const char *reason);
+const char *pd_wake_reason(uint16_t status1Before, uint16_t dpBefore, uint16_t status1Now, uint16_t dpNow);
 const char *source_name(unsigned source);
 unsigned bt_peek(void);
 unsigned guard_ms(void);
@@ -45,6 +54,9 @@ void bt_sleep_params(uint8_t out[12], int on);
 void bt_reconnect_open(uint64_t now);
 int bt_reconnect_take(uint64_t now, int fresh, int dark);
 int bt_reconnect_open_now(void);
+void external_reset(void);
+unsigned external_wake(int dark, int displayUp);
+int external_lighting(void);
 
 #ifdef __cplusplus
 }

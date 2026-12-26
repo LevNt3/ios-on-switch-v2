@@ -17,7 +17,9 @@ from tools.install import apfs, disks, gpt, host, progress, space
 
 COPY_CHUNK = 8 << 20
 F_PUNCHHOLE = 99  # <sys/fcntl.h>: deallocate a range of a file (APFS)
-START_SECTOR = 2048
+# 32 MiB (65536 sectors): aligns with SDXC AU_SIZE (up to 32 MiB) so APFS extents never straddle card erase units.
+AU_ALIGN_BYTES = 32 << 20
+START_SECTOR = AU_ALIGN_BYTES // gpt.SECTOR
 
 
 def punch(fd: int, offset: int, length: int) -> None:

@@ -4,6 +4,7 @@
 #include <kern/misc_protos.h>
 #include <kern/processor.h>
 #include <kern/sched_prim.h>
+#include <kern/simple_lock.h>
 #include <kern/thread.h>
 #include <kdp/kdp_callout.h>
 #include <arm/cpu_data_internal.h>
@@ -18,6 +19,7 @@
 
 #if DEVELOPMENT || DEBUG
 
+static SIMPLE_LOCK_DECLARE(switch_heartbeat_lock, 0);
 static volatile uint32_t *switch_heartbeat_tmr;
 static thread_t switch_heartbeat_thread;
 static bool switch_heartbeat_on;
@@ -30,6 +32,19 @@ static struct switch_heartbeat_core switch_heartbeat_cores[SWITCH_HEARTBEAT_CORE
 static char switch_heartbeat_cores_line[192];
 static char switch_heartbeat_sched_line[512];
 static char switch_heartbeat_arm_line[224];
+
+static boolean_t switch_heartbeat_lock_enter(void)
+{
+    const boolean_t irq = ml_set_interrupts_enabled(FALSE);
+    simple_lock(&switch_heartbeat_lock, LCK_GRP_NULL);
+    return irq;
+}
+
+static void switch_heartbeat_lock_exit(boolean_t irq)
+{
+    simple_unlock(&switch_heartbeat_lock);
+    ml_set_interrupts_enabled(irq);
+}
 
 static uint64_t switch_heartbeat_now(void)
 {
@@ -89,26 +104,26 @@ static void switch_heartbeat_stop(void)
     switch_power_trail_beat(0);
 }
 
-static void switch_heartbeat_restart(uint64_t now)
+static bool switch_heartbeat_restart_locked(uint64_t now, uint32_t *out_status, uint32_t *out_config, uint32_t *out_ptv)
 {
+    bool log_rearm = false;
     if (switch_heartbeat_programmed()) {
         switch_heartbeat_write(SWITCH_HEARTBEAT_WDT4_CMD, SWITCH_HEARTBEAT_CMD_START);
         switch_heartbeat_drain();
     } else {
-        const uint32_t status = switch_heartbeat_read(SWITCH_HEARTBEAT_WDT4_STS);
-        const uint32_t config = switch_heartbeat_read(SWITCH_HEARTBEAT_WDT4_CFG);
-        const uint32_t ptv = switch_heartbeat_read(SWITCH_HEARTBEAT_TMR6_PTV);
+        *out_status = switch_heartbeat_read(SWITCH_HEARTBEAT_WDT4_STS);
+        *out_config = switch_heartbeat_read(SWITCH_HEARTBEAT_WDT4_CFG);
+        *out_ptv = switch_heartbeat_read(SWITCH_HEARTBEAT_TMR6_PTV);
         ++switch_heartbeat_rearms;
         (void)switch_heartbeat_program();
-        if (!__atomic_exchange_n(&switch_heartbeat_told, true, __ATOMIC_RELAXED)) {
-            os_log(OS_LOG_DEFAULT,
-                   "SwitchHeartbeat: a beat found WDT4 not running (status %#x, config %#x, TMR6 PTV %#x) and armed it "
-                   "again; later ones are counted in a heartbeat panic",
-                   status, config, ptv);
+        if (!switch_heartbeat_told) {
+            switch_heartbeat_told = true;
+            log_rearm = true;
         }
     }
     __atomic_store_n(&switch_heartbeat_last_beat, now, __ATOMIC_RELEASE);
     switch_power_trail_beat(now);
+    return log_rearm;
 }
 
 static void switch_heartbeat_forget_cores(struct switch_heartbeat_core *cores)
@@ -179,21 +194,44 @@ static void __attribute__((noreturn)) switch_heartbeat_panic(enum switch_heartbe
 
 static void switch_heartbeat_beat(void)
 {
-    if (!switch_heartbeat_running()) {
-        return;
+    struct switch_heartbeat_core panic_cores[SWITCH_HEARTBEAT_CORES];
+    unsigned panic_count = 0;
+    uint64_t panic_now = 0;
+    bool should_panic = false;
+    bool log_rearm = false;
+    uint32_t status = 0;
+    uint32_t config = 0;
+    uint32_t ptv = 0;
+
+    const boolean_t irq = switch_heartbeat_lock_enter();
+    if (switch_heartbeat_running()) {
+        if (switch_heartbeat_forget) {
+            switch_heartbeat_forget = false;
+            switch_heartbeat_forget_cores(switch_heartbeat_cores);
+        }
+        const uint64_t now = switch_heartbeat_now();
+        const unsigned count = switch_heartbeat_sample_cores(switch_heartbeat_cores, now);
+        if (switch_heartbeat_class(switch_heartbeat_cores, count, now, now) == SWITCH_HEARTBEAT_MASKED) {
+            for (unsigned cpu = 0; cpu < SWITCH_HEARTBEAT_CORES; ++cpu) {
+                panic_cores[cpu] = switch_heartbeat_cores[cpu];
+            }
+            panic_count = count;
+            panic_now = now;
+            should_panic = true;
+        } else {
+            log_rearm = switch_heartbeat_restart_locked(now, &status, &config, &ptv);
+        }
     }
-    if (__atomic_exchange_n(&switch_heartbeat_forget, false, __ATOMIC_ACQ_REL)) {
-        switch_heartbeat_forget_cores(switch_heartbeat_cores);
+    switch_heartbeat_lock_exit(irq);
+
+    if (should_panic) {
+        switch_heartbeat_panic(SWITCH_HEARTBEAT_MASKED, panic_cores, panic_count, panic_now);
     }
-    const uint64_t now = switch_heartbeat_now();
-    const unsigned count = switch_heartbeat_sample_cores(switch_heartbeat_cores, now);
-    if (switch_heartbeat_class(switch_heartbeat_cores, count, now, now) == SWITCH_HEARTBEAT_MASKED &&
-        switch_heartbeat_running()) {
-        switch_heartbeat_panic(SWITCH_HEARTBEAT_MASKED, switch_heartbeat_cores, count, now);
-    }
-    switch_heartbeat_restart(now);
-    if (!switch_heartbeat_running()) {
-        switch_heartbeat_stop();
+    if (log_rearm) {
+        os_log(OS_LOG_DEFAULT,
+               "SwitchHeartbeat: a beat found WDT4 not running (status %#x, config %#x, TMR6 PTV %#x) and armed it "
+               "again; later ones are counted in a heartbeat panic",
+               status, config, ptv);
     }
 }
 
@@ -213,32 +251,38 @@ static void __dead2 switch_heartbeat_main(void *arg __unused, wait_result_t resu
 
 void switch_heartbeat_hold(unsigned why)
 {
+    const boolean_t irq = ml_set_interrupts_enabled(FALSE);
+    // KDP halts peer cores; trylock avoids deadlocking debugger entry if a halted core held the lock.
+    const bool locked = why != SWITCH_HEARTBEAT_HOLD_DEBUGGER
+                            ? (simple_lock(&switch_heartbeat_lock, LCK_GRP_NULL), true)
+                            : (simple_lock_try(&switch_heartbeat_lock, LCK_GRP_NULL) != 0);
     __atomic_fetch_or(&switch_heartbeat_holds, why, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&switch_heartbeat_on, __ATOMIC_ACQUIRE)) {
         switch_heartbeat_stop();
     }
+    if (locked) {
+        simple_unlock(&switch_heartbeat_lock);
+    }
+    ml_set_interrupts_enabled(irq);
 }
 
-/* The timer block may have lost power meanwhile (SC7). Only the beat thread writes the cores' samples: they span the
- * hold, so it starts them again, told before the hold ends. */
+/* The timer block may have lost power meanwhile (SC7). */
 void switch_heartbeat_release(unsigned why)
 {
+    const boolean_t irq = switch_heartbeat_lock_enter();
     const uint32_t holds = __atomic_load_n(&switch_heartbeat_holds, __ATOMIC_RELAXED);
-    if (!(holds & why)) {
-        return;
+    if (holds & why) {
+        const uint32_t remaining = holds & ~why;
+        __atomic_store_n(&switch_heartbeat_holds, remaining, __ATOMIC_RELEASE);
+        if (switch_heartbeat_on && remaining == 0 && !panic_active()) {
+            switch_heartbeat_forget = true;
+            const uint64_t now = switch_heartbeat_now();
+            __atomic_store_n(&switch_heartbeat_last_beat, now, __ATOMIC_RELEASE);
+            (void)switch_heartbeat_program();
+            switch_power_trail_beat(now);
+        }
     }
-    const bool on = __atomic_load_n(&switch_heartbeat_on, __ATOMIC_ACQUIRE);
-    if (on && !(holds & ~why)) {
-        __atomic_store_n(&switch_heartbeat_forget, true, __ATOMIC_RELEASE);
-        const uint64_t now = switch_heartbeat_now();
-        __atomic_store_n(&switch_heartbeat_last_beat, now, __ATOMIC_RELEASE);
-        (void)switch_heartbeat_program();
-        switch_power_trail_beat(now);
-    }
-    __atomic_fetch_and(&switch_heartbeat_holds, ~why, __ATOMIC_ACQ_REL);
-    if (on && !switch_heartbeat_running()) {
-        switch_heartbeat_stop();
-    }
+    switch_heartbeat_lock_exit(irq);
 }
 
 static void switch_heartbeat_debugger(void *arg __unused, kdp_event_t event)
@@ -250,31 +294,40 @@ static void switch_heartbeat_debugger(void *arg __unused, kdp_event_t event)
     }
 }
 
-/* Judged on a copy: the beat thread may be sampling at the same time. */
 void switch_heartbeat_interrupt(void)
 {
-    if (!__atomic_load_n(&switch_heartbeat_on, __ATOMIC_ACQUIRE) ||
-        !(switch_heartbeat_read(SWITCH_HEARTBEAT_WDT4_STS) & SWITCH_HEARTBEAT_STS_INT)) {
-        return;
-    }
-    if (!switch_heartbeat_running()) {
-        switch_heartbeat_stop();
-        return;
-    }
     struct switch_heartbeat_core cores[SWITCH_HEARTBEAT_CORES];
-    for (unsigned cpu = 0; cpu < SWITCH_HEARTBEAT_CORES; ++cpu) {
-        cores[cpu] = switch_heartbeat_cores[cpu];
+    unsigned count = 0;
+    uint64_t now = 0;
+    enum switch_heartbeat_class class = SWITCH_HEARTBEAT_HEALTHY;
+    bool should_panic = false;
+
+    const boolean_t irq = switch_heartbeat_lock_enter();
+    if (switch_heartbeat_on && (switch_heartbeat_read(SWITCH_HEARTBEAT_WDT4_STS) & SWITCH_HEARTBEAT_STS_INT)) {
+        if (!switch_heartbeat_running()) {
+            switch_heartbeat_stop();
+        } else {
+            for (unsigned cpu = 0; cpu < SWITCH_HEARTBEAT_CORES; ++cpu) {
+                cores[cpu] = switch_heartbeat_cores[cpu];
+            }
+            if (switch_heartbeat_forget) {
+                switch_heartbeat_forget_cores(cores);
+            }
+            now = switch_heartbeat_now();
+            count = switch_heartbeat_sample_cores(cores, now);
+            class = switch_heartbeat_class(cores, count, now,
+                                           __atomic_load_n(&switch_heartbeat_last_beat, __ATOMIC_ACQUIRE));
+            if (class == SWITCH_HEARTBEAT_HEALTHY) {
+                switch_heartbeat_write(SWITCH_HEARTBEAT_WDT4_CMD, SWITCH_HEARTBEAT_CMD_START);
+                switch_heartbeat_drain();
+            } else {
+                should_panic = true;
+            }
+        }
     }
-    if (__atomic_load_n(&switch_heartbeat_forget, __ATOMIC_ACQUIRE)) {
-        switch_heartbeat_forget_cores(cores);
-    }
-    const uint64_t now = switch_heartbeat_now();
-    const unsigned count = switch_heartbeat_sample_cores(cores, now);
-    const enum switch_heartbeat_class class =
-        switch_heartbeat_class(cores, count, now, __atomic_load_n(&switch_heartbeat_last_beat, __ATOMIC_ACQUIRE));
-    if (class == SWITCH_HEARTBEAT_HEALTHY) {
-        switch_heartbeat_write(SWITCH_HEARTBEAT_WDT4_CMD, SWITCH_HEARTBEAT_CMD_START);
-        switch_heartbeat_drain();
+    switch_heartbeat_lock_exit(irq);
+
+    if (!should_panic) {
         return;
     }
     switch_power_trail_beat_interrupt(now);
@@ -331,11 +384,13 @@ const char *switch_heartbeat_arm(bool *armed)
     thread_set_thread_name(thread, "switch_heartbeat");
     switch_heartbeat_thread = thread;
     kdp_register_callout(switch_heartbeat_debugger, NULL);
+    const boolean_t irq = switch_heartbeat_lock_enter();
     __atomic_store_n(&switch_heartbeat_last_beat, switch_heartbeat_now(), __ATOMIC_RELEASE);
     __atomic_store_n(&switch_heartbeat_on, true, __ATOMIC_RELEASE);
     if (__atomic_load_n(&switch_heartbeat_holds, __ATOMIC_ACQUIRE)) {
         switch_heartbeat_stop();
     }
+    switch_heartbeat_lock_exit(irq);
     *armed = true;
     snprintf(switch_heartbeat_arm_line, sizeof(switch_heartbeat_arm_line),
              "heartbeat armed (WDT4%s: its interrupt %u.%02u to %u s and its warm reset %u.%02u to %u s after the last "

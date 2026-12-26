@@ -145,6 +145,7 @@ struct Pipeline {
     bool viewportIndex = false;     // its vertex program writes ViewportIndex (SPH OMAP, viewports.h)
     bool writesLayer = false;       // its last stage before the rasterizer writes Layer: SET_RT_LAYER takes it
     uint32_t colorFormats[8] = {};  // MTLPixelFormat of each color attachment the state was made for (0: none)
+    uint32_t singleColorFormat = 0;  // nonzero iff colorFormats[0] is the only color format, 1x sample, and !turnRefused
     // its vertex function is Core Animation's fixed_vert_l?h_spc (bounds.h), and attribute 0 (the position) as its key
     // gives it: floats from the stream's vertex start (0: no float position)
     bool caTransform = false;
@@ -178,6 +179,9 @@ struct Pipeline {
     SplitState *split = nullptr;
     const SplitState *splitOf = nullptr;
     bool genericState = false;  // DEVELOPMENT: Core Animation's generic merge state (..Xghfc), for the fetch keys line
+#if SWITCH_METAL_DIAGNOSTICS
+    mutable bool interlockKeyNoted = false, genericKeyNoted = false;
+#endif
     // its stages' program variants (variants.cpp; null: none): published once, whole, with release, and loaded by draws
     // with acquire, as a device-made state's may come after its first draws (Device::attachFullForm)
     const VariantTable *variantTable = nullptr;
@@ -190,6 +194,10 @@ struct Pipeline {
     // the fragment slots its programs read two-plane RGB10A8_2P_XR10 textures at through their header pairs (PackPipeline)
     uint16_t xrSlots = 0;
     uint16_t writtenSlots = 0;  // the fragment slots its programs write textures at (written_textures.h)
+    uint32_t useTexLo[2] = {};
+    uint32_t useBufRead[2] = {}, useBufWrite[2] = {};
+    uint16_t useSamp[2] = {};
+    bool useMasksExact = false;
     Pipeline *turnedTwin = nullptr;
     const TurnedSource *turnedSource = nullptr;  // a runtime record's turned variant, built at its first turned draw
     // its vertex program writes memory (SPH DOES_GLOBAL_STORE), which a reach twin or bands would write again
@@ -219,6 +227,7 @@ struct VariantTable {
     std::vector<std::unique_ptr<Pipeline>> pipelines;
     std::vector<PackVariant> runtimeVariants[2];  // a runtime record's: `variants` points at them
     bool runtime = false;
+    bool hasSplit = false;
 };
 
 // A state's fragment program split (pack.h PackSplit): the twin that draws of rec.thresholdPixels pixels or more take, and

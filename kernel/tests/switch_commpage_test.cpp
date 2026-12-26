@@ -4,9 +4,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
-#include <fstream>
-#include <sstream>
 #include <string>
+
+#include "kernel/tests/test_text.h"
 
 #define ID_AA64ISAR0_EL1_SHA2_MASK    (0xfull << 12)
 #define ID_AA64ISAR0_EL1_SHA2_EN      (1ull << 12)
@@ -21,20 +21,13 @@ int gARM_FEAT_AES, gARM_FEAT_PMULL, gARM_FEAT_SHA1, gARM_FEAT_SHA256;
 
 #include <switch/commpage.h>
 
+using switch_ios::test::ReadRunfile;
 using testing::HasSubstr;
 
 namespace {
 
 // Cortex-A57 TRM: ID_AA64ISAR0_EL1 is 0x11120 with the Cryptographic Extension (CRC32 1, SHA2 1, SHA1 1, AES 2).
 constexpr uint64_t kCortexA57 = 0x11120;
-
-std::string Text(const char *path)
-{
-    std::ifstream file(path, std::ios::binary);
-    std::stringstream text;
-    text << file.rdbuf();
-    return text.str();
-}
 
 TEST(SwitchCommpage, TheA57ReportsAllFourCryptoFeatures)
 {
@@ -62,7 +55,7 @@ TEST(SwitchCommpage, AMissingFeatureClearsItsSysctlAndTheCommpageBit)
 TEST(SwitchCommpage, BothTreesAddTheBitsFromISAR0)
 {
     for (const char *path : {COMMPAGE_10063, COMMPAGE_12377}) {
-        const std::string s = Text(path);
+        const std::string s = ReadRunfile(path);
         const size_t fn = s.find("\ncommpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)\n");
         ASSERT_NE(fn, std::string::npos) << path;
         const std::string body = s.substr(fn, s.find("\n}\n", fn) - fn);

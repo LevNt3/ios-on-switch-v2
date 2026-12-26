@@ -116,11 +116,24 @@ extern unsigned char iso_font[256 * 16];
 #define PMC_SCRATCH0      (0x400u + 0x050u)
 #define PMC_SCRATCH37     (0x400u + 0x130u)
 #define PMC_RST_STATUS    (0x400u + 0x1b4u)
-#define PMC_MAIN_RST      (1u << 4)
+/* T210B01 BootROM PMIC reset commands (L4T pmc.c PMC_BR_COMMAND_BASE, tegra210b01-nx-common.dtsi pmic-rails):
+ * bare PMC_MAIN_RST / WDT0 resets without PMIC SFT_RST hang T210B01 with max fan. Only the 0x3c MAX77620 block is
+ * programmed so BootROM never overwrites SwitchPowerMark's RTC ALARM2 durable mark at 0x68; controller_id stays 0
+ * (I2C5) as shipping L4T pmc.c writes it. */
+#define PMC_BR_COMMAND_BASE (0x400u + 0x908u) /* APBDEV_PMC_SCRATCH250 */
+#define PMC_BR_CMD_HEADER   0x00005152u       /* retry=2, delay=10 us, nblocks=1, bus_clear=10 us */
+#define PMC_BR_CMD_BLOCK0   0x806f033cu       /* addr=0x3c, 3 writes, csum=0x6f, ctrl_id=0, rst_en=1 */
+#define PMC_BR_CMD_DATA0    0x99422016u       /* 0x16=0x20 (SD0 1.0 V off), 0x42=0x99 (ONOFFCNFG2 wake) */
+#define PMC_BR_CMD_DATA1    0x00008041u       /* 0x41=0x80 (ONOFFCNFG1 SFT_RST) */
+#define APB_MISC_PA         UINT64_C(0x70000000)
+#define APB_MISC_GP_HIDREV  0x804u
+#define PMC_MAIN_RST        (1u << 4)
 #define PMC_SCRATCH0_MODES \
     ((1u << 0) | (1u << 1) | (1u << 29) | (1u << 30) | (1u << 31)) /* warmboot, RCM, payload, bootloader, recovery */
 #define TPAN                   0x4e415054u                         /* hekate PMC_SCRATCH37_KERNEL_PANIC_MAGIC */
 #define TMR_PA                 UINT64_C(0x60005000)
+#define TIMERUS_USEC_CFG       0x014u
+#define USEC_CFG_19M2          0x045fu /* 19.2 MHz osc -> 1 MHz: (0x5f+1)/(0x04+1) */
 #define TMR5_PTV               0x060u
 #define WDT0_CFG               0x100u
 #define WDT0_CMD               0x108u
@@ -129,6 +142,9 @@ extern unsigned char iso_font[256 * 16];
 #define CAR_SCLK_BURST_POLICY  0x028u
 #define CAR_SUPER_SCLK_DIVIDER 0x030u
 #define CAR_SCLK_POR           0x10000000u
+#define CAR_RST_DEV_L_CLR      0x304u
+#define CAR_CLK_ENB_L_SET      0x320u
+#define CAR_L_TMR              (1u << 5)
 #define PSCI_SYSTEM_RESET      UINT64_C(0x84000009)
 
 struct switch_panic_record {
@@ -158,13 +174,16 @@ static unsigned save_on, hekate_on, reboot_s; /* reboot_s: set by switch_panic_b
 static const unsigned reboot_arg = 0;         /* a fixed reboot delay: it would decide for watchdog panics too */
 static volatile uint8_t *region;              /* write-combined */
 static volatile uint32_t *pmc, *tmr, *car, *screen;
+static unsigned t210b01;
+static uint32_t usec_cfg = USEC_CFG_19M2;
 static const char *save_off_reason = "not armed";
 static uint32_t last_reset = 0xffffffffu, last_reset_status;
 static int pending, pending_damaged;
 /* The last boot's end when no panic tells it (SwitchResetCause.h): filed as reset-<UTC>.log by kern_exec.c. */
-static int thermal_sensor, thermal_millic, report_pending;
+static uint64_t thermal_packed;
+static int report_pending;
 static char report_text[512];
-static volatile uint32_t begun;
+static uint32_t begun;
 static int screen_taken;
 static unsigned panic_cpu;
 static uint64_t panic_at;
@@ -512,18 +531,6 @@ static void draw_screen(void)
 
 /* --- reset ------------------------------------------------------------------------------------------------- */
 
-static void arm_watchdog(unsigned seconds)
-{
-    if (!tmr || !seconds)
-        return;
-    if (seconds > 255)
-        seconds = 255;
-    tmr[TMR5_PTV / 4] = (1u << 31) | (1u << 30) | 250000u; /* TMR5: enabled, periodic, 250 ms */
-    tmr[WDT0_CFG / 4] = 5u | (seconds << 4) | (1u << 15);  /* WDT0: source TMR5, period, PMC2CAR reset */
-    tmr[WDT0_CMD / 4] = 1u;                                /* START_COUNTER */
-    drain();
-}
-
 /* Linux tegra_wdt_stop: the unlock pattern, DISABLE_COUNTER, TMR5 off. */
 static void disarm_watchdog(void)
 {
@@ -535,10 +542,57 @@ static void disarm_watchdog(void)
     drain();
 }
 
+static unsigned detect_t210b01(const volatile uint32_t *apb_misc)
+{
+    if (!apb_misc)
+        return 0;
+    const uint32_t hidrev = apb_misc[APB_MISC_GP_HIDREV / 4];
+    return ((hidrev >> 8) & 0xffu) == 0x21u && ((hidrev >> 4) & 0xfu) >= 2u;
+}
+
+static void program_t210b01_bootrom_reset(void)
+{
+    if (!pmc || !t210b01)
+        return;
+    pmc[PMC_BR_COMMAND_BASE / 4] = 0;
+    drain();
+    pmc[PMC_BR_COMMAND_BASE / 4 + 1] = PMC_BR_CMD_BLOCK0;
+    pmc[PMC_BR_COMMAND_BASE / 4 + 2] = PMC_BR_CMD_DATA0;
+    pmc[PMC_BR_COMMAND_BASE / 4 + 3] = PMC_BR_CMD_DATA1;
+    drain();
+    pmc[PMC_BR_COMMAND_BASE / 4] = PMC_BR_CMD_HEADER;
+    drain();
+}
+
+static void arm_watchdog(unsigned seconds)
+{
+    if (!tmr)
+        return;
+    if (car) {
+        car[CAR_CLK_ENB_L_SET / 4] = CAR_L_TMR;
+        car[CAR_RST_DEV_L_CLR / 4] = CAR_L_TMR;
+        drain();
+    }
+    /* TRM p. 223: WDT0_CFG ignores writes while WDT0_STATUS.Enabled is set. */
+    disarm_watchdog();
+    if (!seconds)
+        return;
+    program_t210b01_bootrom_reset();
+    if (seconds > 255)
+        seconds = 255;
+    tmr[TIMERUS_USEC_CFG / 4] = usec_cfg; /* restore 1 MHz base before TMR5 runs (POR after SC7 is 13 MHz) */
+    tmr[TMR5_PTV / 4] = (1u << 31) | (1u << 30) | 250000u; /* TMR5: enabled, periodic, 250 ms */
+    tmr[WDT0_CFG / 4] = 5u | (seconds << 4) | (1u << 15);  /* WDT0: source TMR5, period, PMC2CAR reset */
+    tmr[WDT0_CMD / 4] = 1u;                                /* START_COUNTER */
+    drain();
+}
+
 void switch_panic_save_watchdog(unsigned seconds)
 {
-    disarm_watchdog();
-    arm_watchdog(seconds);
+    const boolean_t previous = ml_set_interrupts_enabled(FALSE);
+    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE))
+        arm_watchdog(seconds);
+    (void)ml_set_interrupts_enabled(previous);
 }
 
 static uint64_t read_cntvct(void)
@@ -563,6 +617,7 @@ static void wait_us(uint64_t us)
 
 static void __attribute__((noreturn)) pmc_reset(void)
 {
+    program_t210b01_bootrom_reset();
     pmc[PMC_SCRATCH0 / 4] = pmc[PMC_SCRATCH0 / 4] & ~PMC_SCRATCH0_MODES; /* no warmboot, RCM or hekate mode request */
     drain();
     /* Switchroot ATF resets SCLK_BURST_POLICY to POR (CLKM) before PMC_MAIN_RST; resetting while SCLK runs on PLLP
@@ -615,12 +670,18 @@ void switch_panic_save_init(void)
     /* Always: a watchdog panic resets even with the panic screen held. */
     tmr = (volatile uint32_t *)ml_io_map((vm_offset_t)TMR_PA, 4096);
     car = (volatile uint32_t *)ml_io_map((vm_offset_t)CAR_PA, 4096);
+    const volatile uint32_t *apb_misc = (const volatile uint32_t *)ml_io_map((vm_offset_t)APB_MISC_PA, 4096);
     region = (volatile uint8_t *)ml_io_map_wcomb((vm_offset_t)REGION_PA, REGION_BYTES);
     if (!pmc || !region || !tmr) {
         region = NULL;
         save_off_reason = "mapping failed";
         return;
     }
+    t210b01 = detect_t210b01(apb_misc);
+    program_t210b01_bootrom_reset();
+    const uint32_t found_usec = tmr[TIMERUS_USEC_CFG / 4];
+    if (found_usec && found_usec != 0x000cu)
+        usec_cfg = found_usec;
     switch_power_trail_init(region + TRAIL_OFFSET, TRAIL_BYTES);
     last_reset = last_reset_status & 7;
     if (pmc[PMC_SCRATCH37 / 4] == TPAN)
@@ -718,7 +779,7 @@ int switch_panic_begin(const char *format, va_list *args, unsigned long caller, 
 
 void switch_panic_halted(void)
 {
-    if (!begun || !screen_taken)
+    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE) || !screen_taken)
         return;
     void (*const display)(const char *) = switch_display_panic_hook;
     if (display)
@@ -729,7 +790,7 @@ void switch_panic_halted(void)
 void switch_panic_logged(void)
 {
     static uint32_t once;
-    if (!begun || __atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL))
+    if (!__atomic_load_n(&begun, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL))
         return;
     const volatile uint8_t *xnu = (const volatile uint8_t *)gPanicBase;
     if (save_on && region && xnu == region && record()->magic == RECORD_MAGIC && append_xnu_log(xnu, XNU_LOG_BYTES)) {
@@ -763,7 +824,16 @@ void switch_panic_logged(void)
     deadline += panic_at;
     while (mach_absolute_time() < deadline)
         __asm__ volatile("isb" ::: "memory");
-    switch_power_trail_flag_now(SWITCH_MARK_FLAG_PANIC_RESET);
+#if DEVELOPMENT || DEBUG
+    unsigned flags = SWITCH_MARK_FLAG_PANIC_RESET;
+    static const char mc_prefix[] = "TegraSMMU: MC error ";
+    size_t mc_match = 0;
+    while (mc_prefix[mc_match] && panic_line[mc_match] == mc_prefix[mc_match])
+        ++mc_match;
+    if (!mc_prefix[mc_match])
+        flags |= SWITCH_MARK_FLAG_MC_ERROR;
+    switch_power_trail_flag_now(flags);
+#endif
     pmc_reset();
 }
 
@@ -788,8 +858,10 @@ void switch_panic_save_early(const char *line, unsigned long caller, volatile ui
     screen = fb;
     pmc = pmc_page;
     car = (volatile uint32_t *)(uintptr_t)CAR_PA;
+    t210b01 = detect_t210b01((const volatile uint32_t *)(uintptr_t)APB_MISC_PA);
+    program_t210b01_bootrom_reset();
     save_on = 1;
-    begun = 1;
+    __atomic_store_n(&begun, 1u, __ATOMIC_RELEASE);
     screen_taken = fb != NULL;
     reboot_s = EARLY_REBOOT_S;
     snprintf(panic_line, sizeof(panic_line), "%s", line);
@@ -827,8 +899,8 @@ void switch_panic_save_early(const char *line, unsigned long caller, volatile ui
 
 void switch_panic_save_thermal(int sensor, int millic)
 {
-    thermal_sensor = sensor;
-    thermal_millic = millic;
+    const uint64_t packed = ((uint64_t)(uint32_t)sensor << 32) | (uint32_t)millic;
+    __atomic_store_n(&thermal_packed, packed, __ATOMIC_RELEASE);
 }
 
 /* One line for every boot, as an error when the last boot did not end by a shut down, a restart or a panic it saved;
@@ -836,7 +908,9 @@ void switch_panic_save_thermal(int sensor, int millic)
 static const char *reset_report(char *path, size_t path_bytes)
 {
     const enum switch_reset_cause cause = switch_reset_cause(last_reset_status);
-    const enum switch_thermal_sensor thermal = (enum switch_thermal_sensor)thermal_sensor;
+    const uint64_t packed = __atomic_load_n(&thermal_packed, __ATOMIC_ACQUIRE);
+    const enum switch_thermal_sensor thermal = (enum switch_thermal_sensor)(int)(uint32_t)(packed >> 32);
+    const int thermal_millic = (int)(uint32_t)packed;
     char thermal_text[96] = "";
     if (thermal != SWITCH_THERMAL_NONE) {
         snprintf(thermal_text, sizeof(thermal_text), "; thermal shutdown %s %d.%d C",

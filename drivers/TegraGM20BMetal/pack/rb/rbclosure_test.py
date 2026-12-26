@@ -111,11 +111,16 @@ class RenderBox27(unittest.TestCase):
     def test_make_pack_places_closure_states_in_tier_1_and_keeps_corpus_in_tier_0(self):
         made = make_pack.renderbox_closure(self.digest, self.corpus)
         self.assertGreater(len(made), 30_000)
+        hot = make_pack.renderbox_hot_closure_keys(self.digest, self.corpus)
+        self.assertGreater(len(hot), 500)
+        self.assertLess(len(hot), 2_000)
+        self.assertLessEqual(hot, keys(made))
+        self.assertFalse(hot & keys(self.corpus))
         for line in self.corpus:
             if rbspec.renderbox_line(line):
                 self.assertNotIn(' tier=1 ', line)
         tagged = [make_pack.cold_line(line) for line in made[:64]]
-        for orig, cold in zip(made[:64], tagged):
+        for orig, cold in zip(made[:64], tagged, strict=True):
             self.assertIn(' tier=1 samples=', cold)
             self.assertEqual(make_pack.state_key(cold), make_pack.state_key(orig))
 

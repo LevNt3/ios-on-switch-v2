@@ -225,7 +225,7 @@ TEST(SwitchJoyConUse, TouchPreemptsIdleRailGamepadAfterGraceUnlessImuOrRumbleAct
     EXPECT_FALSE(switch_joycon_use_touch_preempt(used, used - 10, false, used + 5000));
 
     // Touch after last use, before grace window expires: does not preempt yet.
-    const uint64_t touched = used + 500;
+    const uint64_t touched = used + 50;
     EXPECT_FALSE(switch_joycon_use_touch_preempt(used, touched, false, used + SWITCH_JOYCON_USE_TOUCH_GRACE_MS - 1));
 
     // Grace window elapsed and not busy: preempts cleanly.
@@ -237,7 +237,7 @@ TEST(SwitchJoyConUse, TouchPreemptsIdleRailGamepadAfterGraceUnlessImuOrRumbleAct
 
 TEST(SwitchJoyConUse, IdleAfterGameControllersOwnTimeout)
 {
-    EXPECT_EQ(SWITCH_JOYCON_USE_IDLE_MS, 900000u);
+    EXPECT_EQ(SWITCH_JOYCON_USE_IDLE_MS, 180000u);
     EXPECT_FALSE(switch_joycon_use_idle(1000, 1000 + SWITCH_JOYCON_USE_IDLE_MS - 1));
     EXPECT_TRUE(switch_joycon_use_idle(1000, 1000 + SWITCH_JOYCON_USE_IDLE_MS));
 }

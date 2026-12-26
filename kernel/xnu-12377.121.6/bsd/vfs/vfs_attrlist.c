@@ -1752,7 +1752,7 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
     struct _attrlist_buf *abp, struct vnode_attr *vap, int proc_is64,
     const char *cnp, ssize_t cnl, const char *fullpathptr,
     ssize_t fullpathlen, int return_valid, int pack_invalid, int vtype,
-    int is_bulk)
+    int is_bulk, uint32_t *dp_offset_out)
 {
 	uint32_t        perms = 0;
 	int             error = 0;
@@ -2141,6 +2141,9 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
 		}
 	}
 	if (alp->commonattr & ATTR_CMN_DATA_PROTECT_FLAGS) {
+		if (dp_offset_out != NULL) {
+			*dp_offset_out = (uint32_t)(abp->fixedcursor - abp->base);
+		}
 		if (VATTR_IS_SUPPORTED(vap, va_dataprotect_class)) {
 			ATTR_PACK4((*abp), vap->va_dataprotect_class);
 			abp->actual.commonattr |= ATTR_CMN_DATA_PROTECT_FLAGS;
@@ -2911,7 +2914,13 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
 		bcopy(&(alp->commonattr), &ab.valid, sizeof(attribute_set_t));
 	}
 
-	switch_protection_getattr(vp ? vnode_mount(vp) : mp, is_bulk ? NULLVP : vp, alp->commonattr, vap, ctx);
+	struct switch_protection_bulk_pending switch_bulk_pending = {};
+	if (is_bulk) {
+		switch_protection_getattr_bulk(vp ? vnode_mount(vp) : mp, vp, vtype, alp->commonattr, vap,
+		    &switch_bulk_pending);
+	} else {
+		switch_protection_getattr(vp ? vnode_mount(vp) : mp, vp, alp->commonattr, vap, ctx);
+	}
 
 	/* did we ask for something the filesystem doesn't support? */
 	if (vap->va_active &&
@@ -3092,7 +3101,8 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
 	/* common attributes ************************************************/
 	error = attr_pack_common(ctx, (options & FSOPT_RETURN_REALDEV ? mp : NULL),
 	    vp, alp, &ab, vap, proc_is64, cnp, cnl, fullpathptr, fullpathlen,
-	    return_valid, pack_invalid, vtype, is_bulk);
+	    return_valid, pack_invalid, vtype, is_bulk,
+	    is_bulk ? &switch_bulk_pending.dp_offset : NULL);
 
 	/* directory attributes *********************************************/
 	if (!error && alp->dirattr && (vtype == VDIR)) {
@@ -3166,6 +3176,9 @@ vfs_attr_pack_internal(mount_t mp, vnode_t vp, uio_t auio, struct attrlist *alp,
 		 */
 		uio_setresid(auio, buf_size - copy_size);
 		uio_setoffset(auio, orig_offset + (off_t)copy_size);
+	}
+	if (!error && is_bulk && copy_size > 0) {
+		switch_protection_bulk_packed(auio, (size_t)buf_size, copy_size, &switch_bulk_pending);
 	}
 
 out:
@@ -4410,7 +4423,7 @@ unionread:
 	 */
 	if ((al.commonattr &
 	    (ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_EXTENDED_SECURITY)) ||
-	    !(al.commonattr & ATTR_CMN_OBJTYPE) || switch_protection_bulk_by_entry(dvp, al.commonattr)) {
+	    !(al.commonattr & ATTR_CMN_OBJTYPE)) {
 		error = ENOTSUP;
 	} else {
 		struct vnode_attr *va;
@@ -4425,6 +4438,7 @@ unionread:
 			count = 0;
 			error = 0;
 		} else {
+			struct switch_protection_bulk_state switch_bulk;
 			eofflag = 0;
 			count = 0;
 
@@ -4437,14 +4451,39 @@ unionread:
 			(void)getattrlist_setupvattr_all(&al, va, VNON, NULL,
 			    IS_64BIT_PROCESS(p), (uap->options & FSOPT_ATTR_CMN_EXTENDED));
 
-			/*
-			 * Set UT_KERN_RAGE_VNODES to cause all vnodes created by the
-			 * filesystem to be rapidly aged.
-			 */
-			ut->uu_flag |= UT_KERN_RAGE_VNODES;
-			error = VNOP_GETATTRLISTBULK(dvp, &al, va, auio, NULL,
-			    options, &eofflag, &count, ctx);
-			ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+			int switch_bulk_mode = switch_protection_bulk_begin(dvp, al.commonattr, va, auio,
+			    &switch_bulk);
+			if (switch_bulk_mode < 0) {
+				error = ENOTSUP;
+			} else {
+				/*
+				 * Set UT_KERN_RAGE_VNODES to cause all vnodes created by the
+				 * filesystem to be rapidly aged.
+				 */
+				ut->uu_flag |= UT_KERN_RAGE_VNODES;
+				error = VNOP_GETATTRLISTBULK(dvp, &al, va, auio, NULL,
+				    options, &eofflag, &count, ctx);
+				ut->uu_flag &= ~UT_KERN_RAGE_VNODES;
+
+				if (switch_bulk_mode > 0) {
+					int bulk_err = switch_protection_bulk_end(&switch_bulk, dvp, auio,
+					    (uint64_t)uap->attributeBuffer, (size_t)uap->bufferSize,
+					    error, count, ctx);
+					if (bulk_err == ENOTSUP) {
+						error = ENOTSUP;
+						count = 0;
+						eofflag = 0;
+						fvdata->fv_eofflag = 0;
+						auio = uio_createwithbuffer(1, fvdata->fv_offset, segflg,
+						    UIO_READ, &uio_buf[0], sizeof(uio_buf));
+						uio_addiov(auio, uap->attributeBuffer,
+						    (user_size_t)uap->bufferSize);
+					} else if (bulk_err != error) {
+						error = bulk_err;
+						count = 0;
+					}
+				}
+			}
 
 			zfree(ZV_NAMEI, va_name);
 			kfree_type(struct vnode_attr, va);

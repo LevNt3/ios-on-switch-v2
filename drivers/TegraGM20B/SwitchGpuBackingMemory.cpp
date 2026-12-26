@@ -153,3 +153,41 @@ extern "C" void switch_gpu_backing_mark_direct_pa(switch_gpu_backing *backing)
 	backing->gpu_direct_pa = true;
 	switch_gpu_backing_leave(backing, claimed);
 }
+
+extern "C" uint32_t switch_gpu_backing_hint64_blocks(const uint64_t *pages, uint32_t page_count)
+{
+	if (!pages || page_count < SWITCH_GPU_BACKING_HINT64_PAGES)
+		return 0u;
+	constexpr uint64_t kAlignMask = SWITCH_GPU_BACKING_HINT64_BYTES - 1ULL;
+	uint32_t blocks = 0u;
+	for (uint32_t i = 0u; i + SWITCH_GPU_BACKING_HINT64_PAGES <= page_count;
+	     i += SWITCH_GPU_BACKING_HINT64_PAGES) {
+		const uint64_t base = pages[i];
+		if ((base & kAlignMask) != 0ULL)
+			continue;
+		bool contig = true;
+		for (uint32_t k = 1u; k < SWITCH_GPU_BACKING_HINT64_PAGES; ++k) {
+			if (pages[i + k] != base + (uint64_t)k * 4096ULL) {
+				contig = false;
+				break;
+			}
+		}
+		if (contig)
+			++blocks;
+	}
+	return blocks;
+}
+
+extern "C" bool switch_gpu_backing_is_hint64_aligned(switch_gpu_backing *backing)
+{
+	if (!backing)
+		return false;
+	const bool claimed = switch_gpu_backing_enter(backing);
+	const uint32_t count = backing->pages ? backing->pages->count : 0u;
+	const uint64_t *pages = backing->pages ? backing->pages->addresses : nullptr;
+	const bool aligned = count >= SWITCH_GPU_BACKING_HINT64_PAGES &&
+			     switch_gpu_backing_hint64_blocks(pages, count) ==
+				     (count / SWITCH_GPU_BACKING_HINT64_PAGES);
+	switch_gpu_backing_leave(backing, claimed);
+	return aligned;
+}

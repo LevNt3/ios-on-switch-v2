@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #import "TegraGM20BMetalInternal.h"
-#import "TegraGM20BMetalPassCache.h"
 #import "TegraGM20BMetalStatesCost.h"
 #include "ca_catch_all.h"
 #include "object_pool.h"
@@ -133,13 +132,12 @@ size_t metal_rates(char *out, size_t size)
     gRates.zcullLoads = k.zcullLoads.load();
     const gm20b::ResourceSet::Counts sets = gRM->raw->setCounts();
     const gm20b::Device::Trimmed kept = gRM->raw->keptImports();
-    const SwitchMetalPassTrim passes = gm20bPassHeld();
     const int n = snprintf(
         out, size,
         "gm20b %.0fs c=%llu(%.1f/s) enc=%.0fus/c d=%.1f p=%.1f b=%.2f "
         "defer=%llu rw=%llu pool=%lluMB/%llu grow=%llu imp=%llu/%lluMB clean=%.1fKB/c ce=%llu/%.0fKB "
         "ev=%llu/%llu sig=%llu/%llu/%llu ws=%llu/%lluus wc=%llu/%lluus set_refusals=%u set_rebuilds=%u "
-        "kept=%zu/%lluKB passes=%zu/%zu hdr=%u%s",
+        "kept=%zu/%lluKB passes=0/0 hdr=%u%s",
         secs, (unsigned long long)c, c / secs, (s.encodeUs.load() - gRates.encodeUs) / per,
         (s.draws.load() - gRates.draws) / per, (s.passes.load() - gRates.passes) / per,
         (s.copies.load() - gRates.copies) / per, (unsigned long long)(s.deferred.load() - gRates.deferred),
@@ -156,8 +154,7 @@ size_t metal_rates(char *out, size_t size)
         (unsigned long long)(s.scheduledWaitUs.load() - gRates.scheduledWaitUs),
         (unsigned long long)(s.completedWaits.load() - gRates.completedWaits),
         (unsigned long long)(s.completedWaitUs.load() - gRates.completedWaitUs), sets.refusals, sets.rebuilds,
-        kept.keptImports, (unsigned long long)(kept.keptImportBytes >> 10), passes.passes, passes.textures,
-        gRM->raw->headersLeft(), diag);
+        kept.keptImports, (unsigned long long)(kept.keptImportBytes >> 10), gRM->raw->headersLeft(), diag);
     gRates.raw = raw;
     gRates.encodeUs = s.encodeUs.load();
     gRates.draws = s.draws.load();

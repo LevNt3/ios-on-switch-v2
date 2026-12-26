@@ -14,7 +14,7 @@ struct switch_a3_owner;
 void switch_a3_control_timer_fault(int error, const struct switch_a3_timer *timer, const struct switch_a3_owner *owner);
 #if DEVELOPMENT || DEBUG
 void switch_a3_control_record(uint16_t reason, int error, const struct switch_a3_owner *owner,
-                               const struct switch_a3_timer *timer, const uint64_t *actual, uint32_t channels);
+                              const struct switch_a3_timer *timer, const uint64_t *actual, uint32_t channels);
 #else
 #define switch_a3_control_record(...) ((void)0)
 #endif

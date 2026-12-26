@@ -10,6 +10,7 @@
 #define ENODEV 19
 #define EINVAL 22
 #define ERANGE 34
+#define ENOSYS 38
 #define EAGAIN 11
 #define EOVERFLOW 75
 #define ETIMEDOUT 110

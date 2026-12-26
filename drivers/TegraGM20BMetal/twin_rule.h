@@ -16,29 +16,32 @@
 
 namespace gm20b {
 
-constexpr uint32_t kTwinTriangles = 32, kTwinQuadTriangles = 2, kTwinAreaMin = 64 * 64, kTwinMeshAreaMax = 4 * 64 * 64,
-                   kTwinAreaMax = 1280 * 720;
+constexpr uint32_t kTwinTriangles = 32, kTwinQuadTriangles = 2, kTwinAreaMin = 64 * 64, kTwinMeshAreaMax = 512 * 512,
+                   kTwinAreaMax = 1920 * 1080;
 
 struct TwinAsk {
     FetchDraw shape;
-    bool primitiveId = false;  // the twin's fragments read the primitive ID
-    uint64_t areaPixels = 0;   // the pass's render area
-    bool amplified = false;    // drawn once per vertex amplification
+    bool primitiveId = false;    // the twin's fragments read the primitive ID
+    uint64_t areaPixels = 0;     // the pass's render area
+    bool amplified = false;      // drawn once per vertex amplification
+    bool disjointQuads = false;  // proven pairwise-disjoint quads/triangles drawn whole without per-triangle barriers
 };
 
 // The shapes selfRuns draws a triangle at a time, of the triangle counts and areas the device measured. An indexed
-// strip is not one: whether its faces decide its pixels (FetchDraw::facing) is known only once the draw is prepared,
-// and a draw that took the twin there would be refused where the storage form draws it.
+// strip is allowed when it is a single 4-vertex quad or proven pairwise-disjoint quads (no per-triangle barrier needed).
 constexpr bool twinTaken(const TwinAsk &a)
 {
     const FetchDraw &d = a.shape;
-    if (a.amplified || (d.primitive != 3 && d.primitive != 4) || (d.indexed && d.primitive == 4) ||
-        fetchRefusal(true, a.primitiveId, d) != FetchRefusal::None)
+    if (a.amplified || (d.primitive != 3 && d.primitive != 4))
+        return false;
+    if (d.indexed && d.primitive == 4 && d.count != 4 && !a.disjointQuads)
+        return false;
+    if (fetchRefusal(true, a.primitiveId, d) != FetchRefusal::None)
         return false;
     const uint32_t n = triangles(d);
     if (n < 1 || n > kTwinTriangles || a.areaPixels < kTwinAreaMin || a.areaPixels > kTwinAreaMax)
         return false;
-    return n <= kTwinQuadTriangles || a.areaPixels <= kTwinMeshAreaMax;
+    return n <= kTwinQuadTriangles || a.disjointQuads || a.areaPixels <= kTwinMeshAreaMax;
 }
 
 }  // namespace gm20b

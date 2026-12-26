@@ -57,8 +57,9 @@ TEST(GM20BInlineSignals, AReleaseAfterHostVisibleWritesIsTheKernelsExternalFence
     EXPECT_EQ(words[10], 0xffu);
     EXPECT_EQ(words[11], 0xfffe0840u);
     EXPECT_EQ(words[12], 9u);
-    // SEMAPHORED: OPERATION RELEASE, RELEASE_WFI EN (0), RELEASE_SIZE 4BYTE (24:24)
-    EXPECT_EQ(words[13], NVB06F_SEMAPHORED_OPERATION_RELEASE | NVB06F_SEMAPHORED_RELEASE_SIZE_4BYTE << 24);
+    // SEMAPHORED: OPERATION RELEASE, RELEASE_WFI DIS (NVB06F_WFI + FB_FLUSH + L2_FLUSH already drained), RELEASE_SIZE 4BYTE
+    EXPECT_EQ(words[13], NVB06F_SEMAPHORED_OPERATION_RELEASE | NVDEF(NVB06F, SEMAPHORED, RELEASE_WFI, DIS) |
+                             NVB06F_SEMAPHORED_RELEASE_SIZE_4BYTE << 24);
     EXPECT_EQ(words[14], Push::hdr(1, 0, NVB06F_NON_STALL_INTERRUPT, 1));
     const std::string fence = Body(SourceText("../../TegraGM20B/gpu_exec.c"), "static u32 chan_fence_job(");
     for (const char *step :

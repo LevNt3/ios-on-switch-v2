@@ -56,9 +56,7 @@ struct MipmapVolumeTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var failures: [String] = []
         for arm in Self.arms {
@@ -115,7 +113,11 @@ struct MipmapVolumeTest: HWTest {
                                     tz = Self.taps(z, s.2, n.2)
                                 for c in 0 ..< arm.channels {
                                     let read = { (xx: Int, yy: Int, zz: Int) -> Float in
-                                        Float(Self.value(above, ((zz * s.1 + yy) * s.0 + xx) * arm.channels + c, arm))
+                                        Float(Self.value(
+                                            above,
+                                            ((zz * s.1 + yy) * s.0 + xx) * arm.channels + c,
+                                            arm
+                                        ))
                                     }
                                     let plane = { (zz: Int) -> Float in
                                         Self.lerp(
@@ -152,7 +154,8 @@ struct MipmapVolumeTest: HWTest {
         desc.mipmapLevelCount = 4
         desc.usage = [.shaderRead, .pixelFormatView]
         desc.storageMode = .shared
-        guard let texture = gpu.device.makeTexture(descriptor: desc) else { throw TestFailure("no volume view parent") }
+        guard let texture = gpu.device.makeTexture(descriptor: desc)
+        else { throw TestFailure("no volume view parent") }
         var initial: [[UInt8]] = []
         for level in 0 ..< 4 {
             let w = max(1, 9 >> level), h = max(1, 6 >> level), d = max(1, 5 >> level)
@@ -198,6 +201,9 @@ struct MipmapVolumeTest: HWTest {
         metrics.set("volume_view_wrong", viewWrong)
         if viewPath != "gm20b" { failures.append("volume view went off the driver (\(viewPath))") }
         if viewWrong > 0 { failures.append("volume view: \(viewWrong) changed or incorrect bytes") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

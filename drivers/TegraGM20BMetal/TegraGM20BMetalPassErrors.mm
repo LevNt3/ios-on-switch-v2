@@ -75,7 +75,7 @@ bool colourAsDepthTexture(id<MTLTexture> t)
 }
 
 // The slice of a type that has none, and the depth plane of one that is not 3D, are ignored
-void ownIndices(MTLRenderPassAttachmentDescriptor *a)
+void ownIndices(SwitchMetalPassDesc::Attachment &a)
 {
     const MTLTextureType type = a.texture.textureType;
     if (type == MTLTextureType3D || type == MTLTextureType2D || type == MTLTextureType2DMultisample ||
@@ -86,18 +86,18 @@ void ownIndices(MTLRenderPassAttachmentDescriptor *a)
 }
 
 // A memoryless attachment reads as zeros where it is loaded, and nothing of it is stored
-void memorylessAsApple(MTLRenderPassAttachmentDescriptor *a)
+void memorylessAsApple(SwitchMetalPassDesc::Attachment &a, int kind)
 {
     if (a.texture.storageMode != MTLStorageModeMemoryless)
         return;
     if (a.loadAction == MTLLoadActionLoad) {
         a.loadAction = MTLLoadActionClear;
-        if ([a isKindOfClass:[MTLRenderPassColorAttachmentDescriptor class]])
-            ((MTLRenderPassColorAttachmentDescriptor *)a).clearColor = MTLClearColorMake(0, 0, 0, 0);
-        else if ([a isKindOfClass:[MTLRenderPassDepthAttachmentDescriptor class]])
-            ((MTLRenderPassDepthAttachmentDescriptor *)a).clearDepth = 0;
+        if (kind == 0)
+            a.clearColor = MTLClearColorMake(0, 0, 0, 0);
+        else if (kind == 1)
+            a.clearDepth = 0;
         else
-            ((MTLRenderPassStencilAttachmentDescriptor *)a).clearStencil = 0;
+            a.clearStencil = 0;
     }
     if (a.storeAction == MTLStoreActionStore)
         a.storeAction = MTLStoreActionDontCare;
@@ -107,7 +107,7 @@ void memorylessAsApple(MTLRenderPassAttachmentDescriptor *a)
 
 // An X32_Stencil8 view is the stencil of the Depth32Float_Stencil8 memory it views: an M4 Max writes that texture's stencil
 // through one, beside the texture as depth or alone (harness/passformsoracle.mm stencil_view)
-void viewedStencil(MTLRenderPassAttachmentDescriptor *a)
+void viewedStencil(SwitchMetalPassDesc::Attachment &a)
 {
     SwitchMetalTexture *v = (SwitchMetalTexture *)a.texture;
     if (!ours(a.texture) || a.texture.pixelFormat != MTLPixelFormatX32_Stencil8 || !v->_levelsOwner ||
@@ -119,7 +119,7 @@ void viewedStencil(MTLRenderPassAttachmentDescriptor *a)
 }
 
 // The other aspect of a Depth32Float_Stencil8 texture attached as one alone: kept as it was
-void keepOtherAspect(MTLRenderPassAttachmentDescriptor *attached, MTLRenderPassAttachmentDescriptor *other)
+void keepOtherAspect(const SwitchMetalPassDesc::Attachment &attached, SwitchMetalPassDesc::Attachment &other)
 {
     id<MTLTexture> t = attached.texture;
     if (!t || other.texture || t.pixelFormat != MTLPixelFormatDepth32Float_Stencil8)
@@ -152,7 +152,7 @@ id<MTLTexture> droppedAttachment(SwitchMetalCommandBuffer *cb, id<MTLTexture> t,
 }
 
 // The layers attachment `a` has from its slice (a 3D level's planes from its plane); none past the texture's
-NSUInteger attachmentLayers(MTLRenderPassAttachmentDescriptor *a)
+NSUInteger attachmentLayers(const SwitchMetalPassDesc::Attachment &a)
 {
     id<MTLTexture> t = a.texture;
     const bool volume = t.textureType == MTLTextureType3D;
@@ -161,24 +161,14 @@ NSUInteger attachmentLayers(MTLRenderPassAttachmentDescriptor *a)
     return first < has ? has - first : 0;
 }
 
-// renderTargetArrayLength past an attachment's layers: an M4 Max draws every layer each attachment has and drops the rest
-// (m2v-pass-forms/probe/bitsprobe.mm layers: colours of 4 and 2 layers and a depth of 2 under 4, the first takes all four),
-// so a plain pass keeps the client's length, each shorter attachment rendered through a backing of the pass's
-// (CommandBuffer::render), a memoryless one backed with the pass's. Clamping the length to the attachments' layers is
-// wrong on the GM20B: it draws a render_target_array_index past THIRD_DIMENSION into layer 0 rather than dropping it
-// (HW Test gpu.x1.layer_past_count, a target of two layers: past_count_c1=3/1/k/k; gpu.gm20b.rtal_past_layers read
-// slice 1 holding layer 1's draw under the clamp). A pass with an attachment
-// the encode moves through work of its own of the pass's layers (a format stand-in, a planar, YCbCr or two-plane target,
-// a 3D plane image) stays of the layers every stored attachment has, the rest dropped: where that leaves layers of an
-// attachment undrawn that the M4 Max draws, a skip (true)
-bool layersAsApple(SwitchMetalCommandBuffer *cb, MTLRenderPassDescriptor *pass)
+bool layersAsApple(SwitchMetalCommandBuffer *cb, SwitchMetalPassDesc &pass)
 {
     const NSUInteger layers = pass.renderTargetArrayLength;
     if (layers <= 1)
         return false;
     NSUInteger most = 0, least = layers;
     bool plain = true;
-    const auto count = [&](MTLRenderPassAttachmentDescriptor *a) {
+    const auto count = [&](const SwitchMetalPassDesc::Attachment &a) {
         if (!a.texture || a.texture.storageMode == MTLStorageModeMemoryless)
             return;
         const NSUInteger has = std::max<NSUInteger>(attachmentLayers(a), 1);
@@ -188,10 +178,10 @@ bool layersAsApple(SwitchMetalCommandBuffer *cb, MTLRenderPassDescriptor *pass)
         plain = plain && ours(a.texture) && x->_gm20bOk && !gm20b::formatStandIn(x->_raw.format) &&
                 !x->_raw.converted() && !x->_raw.xrPlanes && !x->_raw.xrPlane && x->_raw.type != gm20b::fx::kTexThreeD;
     };
-    count(pass.depthAttachment);
-    count(pass.stencilAttachment);
+    count(pass.depth);
+    count(pass.stencil);
     for (NSUInteger c = 0; c < 8; c++)
-        count(pass.colorAttachments[c]);
+        count(pass.color[c]);
     if (!most)
         return false;
     if (!plain)
@@ -206,30 +196,33 @@ bool layersAsApple(SwitchMetalCommandBuffer *cb, MTLRenderPassDescriptor *pass)
 
 }  // namespace
 
-bool gm20bPassAsApple(SwitchMetalCommandBuffer *cb, MTLRenderPassDescriptor *pass)
+bool gm20bPassAsApple(SwitchMetalCommandBuffer *cb, SwitchMetalPassDesc &pass)
 {
-    MTLRenderPassDepthAttachmentDescriptor *depth = pass.depthAttachment;
-    MTLRenderPassStencilAttachmentDescriptor *stencil = pass.stencilAttachment;
+    SwitchMetalPassDesc::Attachment &depth = pass.depth;
+    SwitchMetalPassDesc::Attachment &stencil = pass.stencil;
     if (depth.storeAction == MTLStoreActionCustomSampleDepthStore)
         depth.storeAction = MTLStoreActionStore;
     viewedStencil(stencil);
     keepOtherAspect(depth, stencil);
     keepOtherAspect(stencil, depth);
-    for (MTLRenderPassAttachmentDescriptor *z :
-         {(MTLRenderPassAttachmentDescriptor *)depth, (MTLRenderPassAttachmentDescriptor *)stencil})
-        if (z.texture) {
-            ownIndices(z);
-            memorylessAsApple(z);
-        }
+    if (depth.texture) {
+        ownIndices(depth);
+        memorylessAsApple(depth, 1);
+    }
+    if (stencil.texture) {
+        ownIndices(stencil);
+        memorylessAsApple(stencil, 2);
+    }
     const NSUInteger layers = std::max<NSUInteger>(pass.renderTargetArrayLength, 1);
     for (NSUInteger c = 0; c < 8; c++) {
-        MTLRenderPassColorAttachmentDescriptor *a = pass.colorAttachments[c];
+        SwitchMetalPassDesc::Attachment &a = pass.color[c];
         id<MTLTexture> t = a.texture;
         if (!ours(t))
             continue;
         ownIndices(a);
         if (blockFormat(uint32_t(t.pixelFormat)) || partInvalid(t, a.level, a.slice, a.depthPlane)) {
             if (id<MTLTexture> none = droppedAttachment(cb, t, layers)) {
+                gm20bRetain(cb, none);
                 a.texture = none;
                 a.level = a.slice = a.depthPlane = 0;
                 a.loadAction = MTLLoadActionDontCare;
@@ -237,17 +230,17 @@ bool gm20bPassAsApple(SwitchMetalCommandBuffer *cb, MTLRenderPassDescriptor *pas
                 a.resolveTexture = nil;
             }
         }
-        memorylessAsApple(a);
+        memorylessAsApple(a, 0);
     }
     return layersAsApple(cb, pass);
 }
 
 // A one-sample colour beside one four-sample depth/stencil texture renders as an M4 Max renders it (mixed_samples.h)
-const char *gm20bPassShapeInvalid(MTLRenderPassDescriptor *pass)
+const char *gm20bPassShapeInvalid(const SwitchMetalPassDesc &pass)
 {
     constexpr const char *kCounts = "attachments of different sample counts";
     const char *rule = nullptr;
-    const auto check = [&](MTLRenderPassAttachmentDescriptor *a, NSUInteger &samples) {
+    const auto check = [&](const SwitchMetalPassDesc::Attachment &a, NSUInteger &samples) {
         id<MTLTexture> t = a.texture;
         if (!t || rule)
             return;
@@ -257,18 +250,18 @@ const char *gm20bPassShapeInvalid(MTLRenderPassDescriptor *pass)
             rule = kCounts;
     };
     NSUInteger zeta = 0, colour = 0;
-    check(pass.depthAttachment, zeta);
-    check(pass.stencilAttachment, zeta);
+    check(pass.depth, zeta);
+    check(pass.stencil, zeta);
     for (NSUInteger c = 0; c < 8; c++)
-        check(pass.colorAttachments[c], colour);
-    id<MTLTexture> d = pass.depthAttachment.texture, s = pass.stencilAttachment.texture;
+        check(pass.color[c], colour);
+    id<MTLTexture> d = pass.depth.texture, s = pass.stencil.texture;
     if (!rule && zeta && colour && zeta != colour &&
         (!gm20b::mixedSamples(uint32_t(colour), uint32_t(zeta)) || (d && s && d != s)))
         rule = kCounts;
     return rule;
 }
 
-const char *gm20bColorTargetInvalid(MTLRenderPassColorAttachmentDescriptor *a)
+const char *gm20bColorTargetInvalid(const SwitchMetalPassDesc::Attachment &a)
 {
     id<MTLTexture> t = a.texture;
     if (!ours(t))
@@ -285,7 +278,7 @@ const char *gm20bColorTargetInvalid(MTLRenderPassColorAttachmentDescriptor *a)
                                                                 : nullptr;
 }
 
-const char *gm20bColorPartInvalid(MTLRenderPassColorAttachmentDescriptor *a)
+const char *gm20bColorPartInvalid(const SwitchMetalPassDesc::Attachment &a)
 {
     id<MTLTexture> t = a.texture;
     if (const char *rule = partInvalid(t, a.level, a.slice, a.depthPlane))
@@ -301,9 +294,9 @@ const char *gm20bColorPartInvalid(MTLRenderPassColorAttachmentDescriptor *a)
     return partInvalid(r, a.resolveLevel, a.resolveSlice, a.resolveDepthPlane);
 }
 
-const char *gm20bZetaAttachmentInvalid(MTLRenderPassDescriptor *pass)
+const char *gm20bZetaAttachmentInvalid(const SwitchMetalPassDesc &pass)
 {
-    const auto aspect = [](MTLRenderPassAttachmentDescriptor *a, bool depth) -> const char * {
+    const auto aspect = [](const SwitchMetalPassDesc::Attachment &a, bool depth) -> const char * {
         id<MTLTexture> t = a.texture;
         if (!t)
             return nullptr;
@@ -326,16 +319,15 @@ const char *gm20bZetaAttachmentInvalid(MTLRenderPassDescriptor *pass)
             return "a depth resolve into a texture with no depth, or a stencil one into one with no stencil";
         return partInvalid(r, a.resolveLevel, a.resolveSlice, a.resolveDepthPlane);
     };
-    if (const char *rule = aspect(pass.depthAttachment, true))
+    if (const char *rule = aspect(pass.depth, true))
         return rule;
-    return aspect(pass.stencilAttachment, false);
+    return aspect(pass.stencil, false);
 }
 
-bool gm20bZetaResolvesIntoMemoryless(MTLRenderPassDescriptor *pass)
+bool gm20bZetaResolvesIntoMemoryless(const SwitchMetalPassDesc &pass)
 {
-    for (MTLRenderPassAttachmentDescriptor *a : {(MTLRenderPassAttachmentDescriptor *)pass.depthAttachment,
-                                                 (MTLRenderPassAttachmentDescriptor *)pass.stencilAttachment})
-        if (a.texture && resolves(a.storeAction) && a.resolveTexture.storageMode == MTLStorageModeMemoryless)
+    for (const SwitchMetalPassDesc::Attachment *a : {&pass.depth, &pass.stencil})
+        if (a->texture && resolves(a->storeAction) && a->resolveTexture.storageMode == MTLStorageModeMemoryless)
             return true;
     return false;
 }

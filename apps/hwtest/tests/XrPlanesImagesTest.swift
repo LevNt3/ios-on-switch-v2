@@ -40,43 +40,34 @@ struct XrPlanesImagesTest: HWTest {
     }()
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        do {
-            let (beside, alone) = try await Self.images(gpu)
-            let judged = Self.judged(beside, alone)
-            let aloneOff = XRTwoPlaneTest.wrongTexels(alone, Self.expected(clear: nil, draw: { $0 }))
-            metrics.set("images_word_off", judged.word)
-            metrics.set("images_alpha_off", judged.alpha)
-            metrics.set("images_max", judged.worst)
-            metrics.set("alone_off", aloneOff)
-            checks.append(("images: the planes those of the 550 drawn alone", judged.word + judged.alpha == 0))
-            checks.append(("images: the 550 drawn alone holds the CPU's bytes and the draw", aloneOff == 0))
-        } catch {
-            checks.append(("images: \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            do {
+                let (beside, alone) = try await Self.images(gpu)
+                let judged = Self.judged(beside, alone)
+                let aloneOff = XRTwoPlaneTest.wrongTexels(alone, Self.expected(clear: nil, draw: { $0 }))
+                metrics.set("images_word_off", judged.word)
+                metrics.set("images_alpha_off", judged.alpha)
+                metrics.set("images_max", judged.worst)
+                metrics.set("alone_off", aloneOff)
+                checks.append(("images: the planes those of the 550 drawn alone", judged.word + judged.alpha == 0))
+                checks.append(("images: the 550 drawn alone holds the CPU's bytes and the draw", aloneOff == 0))
+            } catch {
+                checks.append(("images: \(GPU.describe(error))", false))
+            }
+            do {
+                let (surface, made) = try await Self.made(gpu)
+                let off = XRTwoPlaneTest.wrongTexels(surface, Self.expected(clear: Self.clear, draw: Self.turned))
+                let drawn = Self.expected(clear: Self.clear, draw: { $0 })
+                let kept = drawn.indices
+                    .filter { made.loaded(as: UInt32.self, at: $0) != UInt32(drawn[$0] & 0xffff_ffff) }
+                metrics.set("made_surface_off", off)
+                metrics.set("made_kept_off", kept.count)
+                checks.append(("made: the surface's planes hold the clear and the draw", off == 0))
+                checks.append(("made: the device-made 550 keeps the clear and the draw", kept.isEmpty))
+            } catch {
+                checks.append(("made: \(GPU.describe(error))", false))
+            }
         }
-        do {
-            let (surface, made) = try await Self.made(gpu)
-            let off = XRTwoPlaneTest.wrongTexels(surface, Self.expected(clear: Self.clear, draw: Self.turned))
-            let drawn = Self.expected(clear: Self.clear, draw: { $0 })
-            let kept = drawn.indices.filter { made.loaded(as: UInt32.self, at: $0) != UInt32(drawn[$0] & 0xffff_ffff) }
-            metrics.set("made_surface_off", off)
-            metrics.set("made_kept_off", kept.count)
-            checks.append(("made: the surface's planes hold the clear and the draw", off == 0))
-            checks.append(("made: the device-made 550 keeps the clear and the draw", kept.isEmpty))
-        } catch {
-            checks.append(("made: \(GPU.describe(error))", false))
-        }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func turned(_ v: SIMD4<Float>) -> SIMD4<Float> { SIMD4(v.z, v.x, v.y, v.w) }
@@ -139,11 +130,9 @@ struct XrPlanesImagesTest: HWTest {
             }
             let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.pixelQuad(quad.0, quad.1, quad.2, quad.3, width: side, height: side)
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentBuffer(data, offset: 0, index: 0)
             encoder.setFragmentBytes(&width, length: 4, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder, corners: GPU.pixelQuad(quad.0, quad.1, quad.2, quad.3, width: side, height: side))
             encoder.endEncoding()
         }
     }

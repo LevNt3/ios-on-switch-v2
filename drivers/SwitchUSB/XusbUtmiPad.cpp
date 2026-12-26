@@ -97,35 +97,28 @@ bool startPlls(volatile uint8_t *car)
 {
     const uint32_t pllu = switch_mmio_read32(car, PLLU_BASE);
     if (!(pllu & PLL_ENABLE) || !(pllu & PLL_LOCK)) {
-        switch_mmio_write32(car, PLLU_MISC, (switch_mmio_read32(car, PLLU_MISC) & ~PLLU_IDDQ) | PLLU_EN_LCKDET);
+        switch_car_rmw(PLLU_MISC, PLLU_IDDQ, PLLU_EN_LCKDET);
         IODelay(kPlluIddqUs);
-        const uint32_t cfg = (pllu & 0xffe00000u) | (1u << 24) | (1u << 16) | (0x19u << 8) | 2;
-        switch_mmio_write32(car, PLLU_BASE, cfg);
-        switch_mmio_write32(car, PLLU_BASE, cfg | PLL_ENABLE);
+        switch_car_rmw(PLLU_BASE, 0x001fffffu | PLL_ENABLE, (1u << 24) | (1u << 16) | (0x19u << 8) | 2);
+        switch_car_rmw(PLLU_BASE, 0, PLL_ENABLE);
         IODelay(kPlluLockUs);
         if (!(switch_mmio_read32(car, PLLU_BASE) & PLL_LOCK))
             return false;
         IODelay(8);
     }
-    switch_mmio_write32(car, PLLU_BASE,
-                        switch_mmio_read32(car, PLLU_BASE) | 0x2e00000u);  // USB, HSIC, ICUSB and 48 MHz outputs
+    switch_car_rmw(PLLU_BASE, 0, 0x2e00000u);  // USB, HSIC, ICUSB and 48 MHz outputs
 
     if (!(switch_mmio_read32(car, UTMIPLL_HW_PWRDN_CFG0) & UTMIPLL_LOCK)) {  // 38.4 MHz * 25 = 960 MHz
-        switch_mmio_write32(car, UTMIPLL_HW_PWRDN_CFG0,
-                            (switch_mmio_read32(car, UTMIPLL_HW_PWRDN_CFG0) & ~3u) |
-                                1);  // software IDDQ control, IDDQ off
+        switch_car_rmw(UTMIPLL_HW_PWRDN_CFG0, 3u, 1);                        // software IDDQ control, IDDQ off
         IODelay(kUtmipllIddqUs);
-        switch_mmio_write32(car, UTMIP_PLL_CFG0,
-                            (switch_mmio_read32(car, UTMIP_PLL_CFG0) & 0xff0000ffu) | (25u << 16) | (1u << 8));
-        switch_mmio_write32(car, UTMIP_PLL_CFG2, (switch_mmio_read32(car, UTMIP_PLL_CFG2) & 0xff00003fu) | (24u << 18));
-        switch_mmio_write32(car, UTMIP_PLL_CFG1,
-                            (switch_mmio_read32(car, UTMIP_PLL_CFG1) & 0x07ffa000u) | (1u << 15) | 375);
+        switch_car_rmw(UTMIP_PLL_CFG0, 0x00ffff00u, (25u << 16) | (1u << 8));
+        switch_car_rmw(UTMIP_PLL_CFG2, 0x00ffffc0u, 24u << 18);
+        switch_car_rmw(UTMIP_PLL_CFG1, ~0x07ffa000u, (1u << 15) | 375);
         IODelay(kUtmipllLockUs);
         if (!(switch_mmio_read32(car, UTMIPLL_HW_PWRDN_CFG0) & UTMIPLL_LOCK))
             return false;
     }
-    switch_mmio_write32(car, UTMIP_PLL_CFG2,
-                        (switch_mmio_read32(car, UTMIP_PLL_CFG2) & 0xfeffffe8u) | 0x2000008u | 0x20 | 2);
+    switch_car_rmw(UTMIP_PLL_CFG2, ~0xfeffffe8u, 0x2000008u | 0x20 | 2);
     IODelay(2);
     return true;
 }
@@ -161,8 +154,7 @@ void powerOn(volatile uint8_t *car, const volatile uint8_t *fusePage, volatile u
 
     // L4T tegra210_utmi_bias_pad_power_on: tracking runs, its clock on, for as long as the pad is powered.
     switch_mmio_write32(car, CLK_ENB_Y_SET, Y_USB2_TRK);
-    switch_mmio_write32(car, CLK_SOURCE_USB2_HSIC_TRK,
-                        (switch_mmio_read32(car, CLK_SOURCE_USB2_HSIC_TRK) & 0xffffff00u) | 6);
+    switch_car_rmw(CLK_SOURCE_USB2_HSIC_TRK, 0xffu, 6);
     switch_mmio_rmw32(padctl, BIAS_PAD_CTL_1, kTrkTimersMask, kTrkTimers);
     switch_mmio_rmw32(padctl, BIAS_PAD_CTL_0, BIAS_PAD_PD | HS_DISCON_LEVEL_MASK | HS_SQUELCH_LEVEL_MASK,
                       kHsDisconLevel | calib >> kFuseSquelchShift);

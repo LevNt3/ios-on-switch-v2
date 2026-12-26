@@ -24,11 +24,26 @@ extern char **environ;
 namespace {
 
 const char *kTarget = "translate/arm64e/test/translated_target";
+const char *kCli = "translate/arm64e/arm64e_macho";
 
 std::vector<uint8_t> slurp(const char *path)
 {
     std::ifstream f(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+int run_argv(const std::vector<std::string> &args)
+{
+    std::vector<char *> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string &a : args)
+        argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+    pid_t pid = 0;
+    int status = -1;
+    if (posix_spawn(&pid, args[0].c_str(), nullptr, nullptr, argv.data(), environ) == 0)
+        waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 std::string run(const std::string &path)
@@ -73,6 +88,34 @@ TEST(RunTranslated, PrintsWhatTheOriginalPrints)
     const std::string want = run(original), got = run(translated);
     EXPECT_EQ(want.substr(0, 2), "0:") << want;
     EXPECT_EQ(got, want);
+}
+
+TEST(RunTranslated, CliPretranslateOptimizesByDefaultAndSupportsNoOpt)
+{
+    const std::string dir = getenv("TEST_TMPDIR") ? getenv("TEST_TMPDIR") : "/tmp";
+    const std::string opt_bin = dir + "/cli_opt", opt_rep = dir + "/cli_opt.json";
+    const std::string noopt_bin = dir + "/cli_noopt", noopt_rep = dir + "/cli_noopt.json";
+
+    ASSERT_EQ(run_argv({kCli, "pretranslate", "-r", opt_rep, kTarget, opt_bin}), 0);
+    ASSERT_EQ(run_argv({kCli, "pretranslate", "--no-opt", "-r", noopt_rep, kTarget, noopt_bin}), 0);
+
+    const std::vector<uint8_t> opt_rep_bytes = slurp(opt_rep.c_str());
+    const std::string opt_json(opt_rep_bytes.begin(), opt_rep_bytes.end());
+    EXPECT_NE(opt_json.find("\"opt_fns\": "), std::string::npos) << opt_json;
+    EXPECT_EQ(opt_json.find("\"opt_fns\": 0,"), std::string::npos) << opt_json;
+    EXPECT_NE(opt_json.find("\"opt_inlined_sites\": "), std::string::npos) << opt_json;
+    EXPECT_EQ(opt_json.find("\"opt_inlined_sites\": 0,"), std::string::npos) << opt_json;
+
+    const std::vector<uint8_t> noopt_rep_bytes = slurp(noopt_rep.c_str());
+    const std::string noopt_json(noopt_rep_bytes.begin(), noopt_rep_bytes.end());
+    EXPECT_NE(noopt_json.find("\"opt_fns\": 0,"), std::string::npos) << noopt_json;
+
+    chmod(opt_bin.c_str(), 0755);
+    chmod(noopt_bin.c_str(), 0755);
+    const std::string want = run(kTarget);
+    EXPECT_EQ(want.substr(0, 2), "0:") << want;
+    EXPECT_EQ(run(opt_bin), want);
+    EXPECT_EQ(run(noopt_bin), want);
 }
 
 }  // namespace

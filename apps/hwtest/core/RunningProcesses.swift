@@ -30,9 +30,15 @@ public enum RunningProcesses {
         }
     }
 
+    /// `kp_proc.p_comm` truncates process names to `MAXCOMLEN` (16) bytes.
+    public static func matches(_ entry: Entry, named name: String) -> Bool {
+        let truncated = String(decoding: name.utf8.prefix(Int(MAXCOMLEN)), as: UTF8.self)
+        return entry.name == name || entry.name == truncated
+    }
+
     /// The first pid in `list` whose command name is `name`; nil when it shows none or the list was refused
     public static func pid(named name: String, in list: [Entry]?) -> Int32? {
-        list?.first { $0.name == name }?.pid
+        list?.first { matches($0, named: name) }?.pid
     }
 }
 
@@ -46,7 +52,7 @@ public enum LaunchTarget: String, Sendable {
     /// cannot tell a missing target from a hidden one
     public static func state(of process: String, in list: [RunningProcesses.Entry]?, own: Int32) -> LaunchTarget {
         guard let list, list.contains(where: { $0.pid != own }) else { return .unknown }
-        return list.contains { $0.name == process } ? .running : .notRunning
+        return list.contains { RunningProcesses.matches($0, named: process) } ? .running : .notRunning
     }
 
     /// The test's rounds: a cold one only where the target is known not to run, then a warm one; where it is not

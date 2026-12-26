@@ -15,26 +15,10 @@
 #include "TegraNVENCDirect.h"
 #include "TegraNVENCDirectPlan.h"
 #include "../TegraHost1x/SwitchHost1xDependencies.h"
-#include "../TegraHost1x/SwitchHost1xFence.h"
 #include "../TegraHost1x/TegraHost1x.h"
 
 namespace {
 constexpr uint32_t kProducers = 8;
-
-struct Retire {
-    switch_host1x_fence fence;
-    void *map;
-    switch_gpu_bridge *bridge;
-};
-
-void retired(switch_host1x_fence *fence, int)
-{
-    auto *job = reinterpret_cast<Retire *>(fence);
-    tegra_nvenc_native_unmap(job->map);
-    switch_gpu_bridge_release(&job->bridge);
-    IODelete(job, Retire, 1);
-    switch_gpu_backing_completed();
-}
 
 // The picture's uses opened under `completion`, and the producers its read waits for: its writers, then its writers'
 // promises.
@@ -128,7 +112,7 @@ int begin(void *context, uint32_t fence, TegraNVENCAfter *waits, uint32_t *count
     return 0;
 }
 
-void end(void *context, uint32_t fence, bool queued)
+void end(void *context, uint32_t, bool queued, void **map, switch_gpu_bridge **bridge)
 {
     auto *d = static_cast<TegraNVENCDirect *>(context);
     if (!queued) {
@@ -136,21 +120,14 @@ void end(void *context, uint32_t fence, bool queued)
         return;
     }
     switch_gpu_backing_commit(&d->transaction);
-    auto *job = IONewZero(Retire, 1);
-    if (job) {
-        job->map = d->map;
-        job->bridge = d->bridge;
-        switch_host1x_fence_init(&job->fence, tegra_nvenc_syncpt(), fence, retired);
-        if (switch_host1x_fence_add(&job->fence, 0) == TEGRA_HOST1X_OK) {
-            d->map = nullptr;
-            d->bridge = nullptr;
-            return;
-        }
-        IODelete(job, Retire, 1);
+    if (map) {
+        *map = d->map;
+        d->map = nullptr;
     }
-    // No fence: the mapping and the bridge stay held for good rather than go while the job may read the picture.
-    d->map = nullptr;
-    d->bridge = nullptr;
+    if (bridge) {
+        *bridge = d->bridge;
+        d->bridge = nullptr;
+    }
 }
 }  // namespace
 

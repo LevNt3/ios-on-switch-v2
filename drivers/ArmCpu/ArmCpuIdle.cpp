@@ -18,6 +18,7 @@
 #include "../../kits/SwitchMMIO/SwitchMMIOKernel.h"
 #include "ArmCpuIdle.h"
 #include "ArmCpuTmr.h"
+#include "ArmCpuTune.h"
 
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 extern "C" vm_offset_t ml_static_vtop(vm_offset_t);
@@ -64,6 +65,7 @@ void resumed(uint32_t cpu)
 {
     disarm(cpu);
     armcpu::restoreBankedGic();
+    armcpu::tune::applyCore();
 }
 
 // NOLINTNEXTLINE(misc-const-correctness): IOInterruptAction's signature
@@ -115,23 +117,39 @@ const char *check()
 bool claimTimers(char *why, size_t size)
 {
     const uintptr_t dist = armcpu::gicDistributor();
+    IOService *claimed[SWITCH_SMP_CORE_COUNT] = {};
+    auto rollback = [&claimed](uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+            claimed[i]->disableInterrupt(0);
+            claimed[i]->unregisterInterrupt(0);
+        }
+    };
     for (uint32_t cpu = 0; cpu < SWITCH_SMP_CORE_COUNT; ++cpu) {
         disarm(cpu);
         const uint32_t intid = kTmr10Intid + cpu;
         IOService *nub = switch_interrupt_nub(intid, false);
         if (nub->registerInterrupt(0, nullptr, timerInterrupt, reinterpret_cast<void *>(uintptr_t{cpu})) !=
-                kIOReturnSuccess ||
-            nub->enableInterrupt(0) != kIOReturnSuccess) {
+            kIOReturnSuccess) {
             // NOLINTNEXTLINE(clang-analyzer-osx.cocoa.RetainCount): the GIC keeps its nubs; this reference is not ours
+            rollback(cpu);
             snprintf(why, size, "INTID %u (CPU%u's TMR) not registered", intid, cpu);
             return false;
         }
-        const uint8_t target = *reinterpret_cast<volatile uint8_t *>(dist + 0x800 + intid);
-        if (target != armcpu_gic_targets[cpu]) {
-            snprintf(why, size, "INTID %u (CPU%u's TMR) targets %#x, not the core's %#x", intid, cpu, target,
-                     armcpu_gic_targets[cpu]);
+        const uint32_t expected = __atomic_load_n(&armcpu_gic_targets[cpu], __ATOMIC_ACQUIRE);
+        const uint8_t target = switch_mmio_read8(reinterpret_cast<const volatile uint8_t *>(dist), 0x800 + intid);
+        if (target != expected) {
+            nub->unregisterInterrupt(0);
+            rollback(cpu);
+            snprintf(why, size, "INTID %u (CPU%u's TMR) targets %#x, not the core's %#x", intid, cpu, target, expected);
             return false;
         }
+        if (nub->enableInterrupt(0) != kIOReturnSuccess) {
+            nub->unregisterInterrupt(0);
+            rollback(cpu);
+            snprintf(why, size, "INTID %u (CPU%u's TMR) not enabled", intid, cpu);
+            return false;
+        }
+        claimed[cpu] = nub;
     }
     return true;
 }

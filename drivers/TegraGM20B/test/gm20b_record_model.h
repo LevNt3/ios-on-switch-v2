@@ -11,3 +11,31 @@ struct tgm_record {
 };
 
 extern bool gSurfaceUnwritten;
+
+#ifdef GM20B_RECORD_MODEL_IMPL
+bool gSurfaceUnwritten = true;
+
+extern "C" {
+void tgm_record_park(tgm_record *record, tgm_coh *c)
+{
+	record->deferred = c;
+}
+
+tgm_coh *tgm_record_take(tgm_record *record)
+{
+	tgm_coh *c = record->deferred;
+	record->deferred = nullptr;
+	return c;
+}
+
+int tgm_record_is_surface(const tgm_record *record, uint32_t id)
+{
+	return static_cast<int>(record->id == id);
+}
+
+int tgm_surface_unwritten(void *)
+{
+	return static_cast<int>(gSurfaceUnwritten);
+}
+}
+#endif

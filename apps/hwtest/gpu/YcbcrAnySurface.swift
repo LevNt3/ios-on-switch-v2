@@ -102,12 +102,7 @@ public enum YcbcrAnySurface {
             else { throw TestFailure("no 500 target over '\(scene)'") }
             let before = SurfaceReads.bytes(surface)
             let timing = try await gpu.run(tolerateError: true) { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = texture
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                GPU.clear(commands, texture, clear: MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1))
             }
             guard !timing.path.hasPrefix("error:") else { throw TestFailure("the clear failed: \(timing.facadePath)") }
             let after = SurfaceReads.bytes(surface)

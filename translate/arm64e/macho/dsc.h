@@ -86,14 +86,20 @@ int a64x_dsc_apply(const struct a64x_plan *plan, const struct a64x_dsc_file *f, 
  * data bytes unchanged except replaced cdhashes and FIPS integrity MACs, each as a64x_fips_rewrite leaves it; every
  * file's signature checks.
  */
+struct a64x_splice_bundle;
+
 struct a64x_dsc_verify {
-    uint64_t code_words, rewritten, dead_checks, stub_words, sites_ok, sites_bad, left_baseline, fips_macs;
+    uint64_t code_words, rewritten, dead_checks, stub_words, sites_ok, inline_sites, sites_bad, left_baseline,
+        fips_macs, spliced_entries, spliced_words;
     uint64_t entered_stub_words;  /* stub words where the original code branches (each one fails the check) */
     uint64_t sites[64], left[64]; /* by class */
 };
 
 int a64x_dsc_verify(const struct a64x_plan *plan, const struct a64x_dsc_file *orig, const struct a64x_dsc_file *out,
                     int nfiles, struct a64x_dsc_verify *v, char *err, size_t errlen);
+int a64x_dsc_verify_spliced(const struct a64x_plan *plan, const struct a64x_dsc_file *orig,
+                            const struct a64x_dsc_file *out, int nfiles, const struct a64x_splice_bundle *splices,
+                            struct a64x_dsc_verify *v, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

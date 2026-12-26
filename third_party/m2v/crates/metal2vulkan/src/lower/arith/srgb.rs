@@ -356,9 +356,9 @@ const SRGB_LINEAR: [u32; 256] = [
 /// variable), charged to every use.
 pub const TABLE_WORDS: u32 = 256 * 4 + 262 + 8;
 
-/// An upper estimate of the SPIR-V words of one encode's search (eight steps of six
-/// instructions) besides the index.
-pub const SEARCH_WORDS: u32 = 8 * 6 * 6;
+/// An upper estimate of the SPIR-V words of one encode's search (polynomial estimate plus one
+/// threshold read) besides the index.
+pub const SEARCH_WORDS: u32 = 42 * 6;
 
 /// The estimate of the sRGB byte of an encode index `i >= 13` ([`color_linear`]): a quartic in
 /// `t = sqrt(i / 4095)`, its coefficients highest power first, fitted to Metal's bytes and raised
@@ -529,40 +529,9 @@ pub fn step(fb: &mut FunctionBuilder<'_>, table: GlobalId, b: Value) -> BResult<
     fb.binary(BinOp::BitwiseAnd, w, low)
 }
 
-/// The sRGB byte of encode index `i` (a `u32` scalar below 4096: the exact product of the
-/// clamped linear channel and 4095, rounded to nearest even): the largest byte whose first
-/// index is at most `i`.
-pub fn search(fb: &mut FunctionBuilder<'_>, table: GlobalId, i: Value) -> BResult<Value> {
-    let k = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<Value> {
-        let c = fb.u32_const(v)?;
-        fb.module().const_value(c)
-    };
-    let k16 = k(fb, 16)?;
-    let mut b = None;
-    for step in [128u32, 64, 32, 16, 8, 4, 2, 1] {
-        let s = k(fb, step)?;
-        // The first step's candidate is the constant 128.
-        let (j, below) = match b {
-            None => (s, k(fb, 0)?),
-            Some(b) => (fb.binary(BinOp::IAdd, b, s)?, b),
-        };
-        let w = word(fb, table, j)?;
-        let first = fb.binary(BinOp::ShiftRightLogical, w, k16)?;
-        let at_least = fb.binary(BinOp::UGreaterThanEqual, i, first)?;
-        b = Some(fb.select(at_least, j, below)?);
-    }
-    b.map_or_else(|| k(fb, 0), Ok)
-}
-
-/// The linear value (an `f32`) of the sRGB byte Metal's encode gives encode index `i` (a `u32`
-/// scalar below 4096: the exact product of the clamped linear channel and 4095, rounded to
-/// nearest even), by one read of the color table `table` ([`declare_color_table`]): the estimate
-/// `e` ([`ENCODE_ESTIMATE`], [`ENCODE_LINEAR`]) lies between `b + 1/3` and `b + 5/3` for Metal's
-/// byte `b`, so `b0 = floor(e)`, clamped to `[1, 255]`, is `b` or `b + 1`, and the byte is `b0`
-/// less one exactly where `i` is below `b0`'s first index: entry `b0`'s linear value, else its
-/// predecessor's. Its error budget is a third of a byte either side, far above an `f32`
-/// evaluation's and a device square root's, so the device's precision cannot move the byte.
-pub fn color_linear(fb: &mut FunctionBuilder<'_>, table: GlobalId, i: Value) -> BResult<Value> {
+/// Estimate `b0 = clamp(floor(e), 1, 255)` for encode index `i < 4096` such that `b0` is either
+/// Metal's sRGB byte `b` or `b + 1` ([`ENCODE_ESTIMATE`], [`ENCODE_LINEAR`]).
+fn estimate_byte(fb: &mut FunctionBuilder<'_>, i: Value) -> BResult<Value> {
     let f = Form {
         held: Held::Float(FloatFmt::F32),
         lanes: 1,
@@ -594,7 +563,46 @@ pub fn color_linear(fb: &mut FunctionBuilder<'_>, table: GlobalId, i: Value) -> 
     let b0 = fb.convert(ConvOp::ConvertFToU, e, ut)?;
     let lo = splat(fb, u, 1)?;
     let hi = splat(fb, u, 255)?;
-    let b0 = fb.glsl(GlslOp::UClamp, &[b0, lo, hi])?;
+    fb.glsl(GlslOp::UClamp, &[b0, lo, hi])
+}
+
+/// The sRGB byte of encode index `i` (a `u32` scalar below 4096: the exact product of the
+/// clamped linear channel and 4095, rounded to nearest even): the largest byte whose first
+/// index is at most `i`, in one read of `table`.
+pub fn search(fb: &mut FunctionBuilder<'_>, table: GlobalId, i: Value) -> BResult<Value> {
+    let k = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<Value> {
+        let c = fb.u32_const(v)?;
+        fb.module().const_value(c)
+    };
+    let b0 = estimate_byte(fb, i)?;
+    let w = word(fb, table, b0)?;
+    let k16 = k(fb, 16)?;
+    let first = fb.binary(BinOp::ShiftRightLogical, w, k16)?;
+    let below = fb.binary(BinOp::ULessThan, i, first)?;
+    let one = k(fb, 1)?;
+    let prev = fb.binary(BinOp::ISub, b0, one)?;
+    fb.select(below, prev, b0)
+}
+
+/// The linear value (an `f32`) of the sRGB byte Metal's encode gives encode index `i` (a `u32`
+/// scalar below 4096: the exact product of the clamped linear channel and 4095, rounded to
+/// nearest even), by one read of the color table `table` ([`declare_color_table`]): the estimate
+/// `e` ([`ENCODE_ESTIMATE`], [`ENCODE_LINEAR`]) lies between `b + 1/3` and `b + 5/3` for Metal's
+/// byte `b`, so `b0 = floor(e)`, clamped to `[1, 255]`, is `b` or `b + 1`, and the byte is `b0`
+/// less one exactly where `i` is below `b0`'s first index: entry `b0`'s linear value, else its
+/// predecessor's. Its error budget is a third of a byte either side, far above an `f32`
+/// evaluation's and a device square root's, so the device's precision cannot move the byte.
+pub fn color_linear(fb: &mut FunctionBuilder<'_>, table: GlobalId, i: Value) -> BResult<Value> {
+    let f = Form {
+        held: Held::Float(FloatFmt::F32),
+        lanes: 1,
+    };
+    let u = f.with(Held::Int {
+        bits: 32,
+        container: 32,
+    });
+    let ft = ty(fb, f)?;
+    let b0 = estimate_byte(fb, i)?;
     let base = fb.module().global_value(table)?;
     let member = splat(fb, u, 0)?;
     let p = fb.access_chain(base, &[member, b0])?;

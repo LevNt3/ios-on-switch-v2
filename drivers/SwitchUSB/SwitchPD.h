@@ -62,10 +62,11 @@ struct SwitchPDState {
     uint16_t inputLimitMilliamps;  // its operating current: the BQ24193 input current limit for it, 0 = none
 };
 
-// Adds a listener (at most 4; for the life of the boot) and starts the PD service on first use (may sleep: I2C,
+// Adds a listener (at most 4) and starts the PD service on first use (may sleep: I2C,
 // GPIO, GIC). The listener runs on the PD work loop after every ALERT and role change, and once right away with the
 // current state; keep it short. Returns 0, or -1 when the controller is not there (the listener is then never called).
 int switch_pd_add_listener(void (*listener)(void *context, const struct SwitchPDState *state), void *context);
+void switch_pd_remove_listener(void (*listener)(void *context, const struct SwitchPDState *state), void *context);
 
 // Host mode packaged and working (true) or gone for this boot (false: its bring-up failed). Without it the port is
 // sink-only. Thread context; 0, or -1 without the controller.
@@ -74,6 +75,20 @@ int switch_pd_allow_source(bool allow);
 // SC7, from switch_usb_suspend/resume: an empty port is sink-only while asleep, so attaching a sink (a keyboard) does
 // not wake the console and attaching a source (a charger, a dock, a powered display) does. Thread context.
 void switch_pd_sleep(bool entering);
+// SwitchSuspend's PMC wake arming (SwitchPDPolicy.h switch_pd_alert_wake). Any context.
+bool switch_pd_alert_wake_armable(void);
+// SwitchSuspend, SC7 entry right before the PMC is armed, I2C up: the controller's state the wake is read against.
+void switch_pd_wake_baseline(void);
+// SwitchSuspend, after an ALERT wake (PMC 14), I2C up and before the devices wake: "usb-c" or "usb-c-display" (full
+// wakes) or "usb-c-event" (dark), SwitchPDPolicy.h switch_pd_wake_reason_for. Thread context.
+const char *switch_pd_wake_reason(void);
+// After switch_pd_sleep(false), once the wake has lit the panel: the Nintendo dock's DP wake VDMs. Thread context.
+void switch_pd_dock_wake(void);
+void switch_pd_shutdown(void);
+bool switch_pd_is_docked(void);
+uint32_t switch_pd_contract_mw(void);
+// The published contract can feed a docked console (SwitchChargePolicy.h kDockClassMilliwatts). Any context.
+bool switch_pd_dock_power(void);
 
 // One line for the role report (SwitchUSB.cpp): the phase, STATUS1/STATUS2/CONFIG1/VENDOR_CONFIG as read now, and the
 // GPIOs behind VBUS: v_vdd5v3 (PX3), VCONN (PK5) and the BQ24193's PSEL/OTG inputs (PJ5, PL0; read, never driven).

@@ -228,11 +228,7 @@ extension FetchBlendOrderScene {
             red: Double(clear.x) / scale, green: Double(clear.y) / scale, blue: Double(clear.z) / scale,
             alpha: Double(clear.w) / scale
         )
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = resources.target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = resources.second == nil ? cleared : MTLClearColor()
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(resources.target, clear: resources.second == nil ? cleared : MTLClearColor())
         if let second = resources.second {
             pass.colorAttachments[1].texture = second
             pass.colorAttachments[1].loadAction = .clear

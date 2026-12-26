@@ -8,6 +8,27 @@
 #include <os/log.h>
 #include <sys/stat.h>
 
+static int switch_bootstrap_load_daemon(NSString *path, NSMutableArray<NSString *> *loaded)
+{
+    if (!switch_bootstrap_metadata(path, NO))
+        return EPERM;
+    NSDictionary *job = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (![job isKindOfClass:NSDictionary.class] || ![job[@"Label"] isKindOfClass:NSString.class] ||
+        ![job[@"Label"] length])
+        return EINVAL;
+    int status = SWITCH_LAUNCHCTL_FAILED;
+    const int error = switch_bootstrap_run_daemon("bootstrap", path.fileSystemRepresentation, &status);
+    if (error)
+        return error;
+    if (status == SWITCH_LAUNCHCTL_CHANGED)
+        [loaded addObject:path];
+    else if (status != SWITCH_LAUNCHCTL_PRESENT && status != SWITCH_LAUNCHCTL_DISABLED)
+        return EIO;
+    return 0;
+}
+
+// Jobs are independent, as launchd treats its own LaunchDaemons at boot: a job that is rejected, fails or stalls is
+// skipped and never keeps the jobs after it (sshd among them) from loading. Only an untrusted directory stops this.
 int switch_bootstrap_load_daemons(NSString *root, NSMutableArray<NSString *> *loaded)
 {
     NSString *directory = [root stringByAppendingPathComponent:@"Library/LaunchDaemons"];
@@ -24,22 +45,9 @@ int switch_bootstrap_load_daemons(NSString *root, NSMutableArray<NSString *> *lo
         if (![name.pathExtension isEqual:@"plist"])
             continue;
         NSString *path = [directory stringByAppendingPathComponent:name];
-        if (!switch_bootstrap_metadata(path, NO))
-            return EPERM;
-        NSDictionary *job = [NSDictionary dictionaryWithContentsOfFile:path];
-        if (![job isKindOfClass:NSDictionary.class] || ![job[@"Label"] isKindOfClass:NSString.class] ||
-            ![job[@"Label"] length])
-            return EINVAL;
-        int status = SWITCH_LAUNCHCTL_FAILED;
-        const int result = switch_bootstrap_run_daemon("bootstrap", path.fileSystemRepresentation, &status);
-        if (result) {
+        const int result = switch_bootstrap_load_daemon(path, loaded);
+        if (result)
             os_log_error(OS_LOG_DEFAULT, "SwitchBootstrap: daemon %{public}@ failed: %d", path, result);
-            return result;
-        }
-        if (status == SWITCH_LAUNCHCTL_CHANGED)
-            [loaded addObject:path];
-        else if (status != SWITCH_LAUNCHCTL_PRESENT && status != SWITCH_LAUNCHCTL_DISABLED)
-            return EIO;
     }
     return 0;
 }

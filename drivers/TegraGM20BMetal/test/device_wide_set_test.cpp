@@ -18,28 +18,11 @@ namespace {
 
 constexpr uint32_t kRGBA8 = 70, kTriangle = 3, kRootSetWord = 0x38, kEntries = 40, kSlots = kEntries / 2;
 
-struct Method {
-    uint32_t method, value;
-};
+using Method = kernel_model::Method;
 
 std::vector<Method> methods(const std::vector<uint32_t> &words)
 {
-    std::vector<Method> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                       method = (h & 0xfff) << 2;
-        if (op == 4) {
-            if (subc == 0)
-                out.push_back({method, count});
-            continue;
-        }
-        if (op != 1 && op != 3 && op != 5)
-            continue;
-        for (uint32_t k = 0; k < count && i < words.size(); k++, i++)
-            if (subc == 0)
-                out.push_back({method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i]});
-    }
-    return out;
+    return kernel_model::decoded3DMethods(words, true);
 }
 
 // Each set-0 address the submitted root tables took, in order

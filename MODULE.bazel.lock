@@ -23,7 +23,6 @@
     "https://bcr.bazel.build/modules/apple_support/1.22.1/MODULE.bazel": "90bd1a660590f3ceffbdf524e37483094b29352d85317060b2327fff8f3f4458",
     "https://bcr.bazel.build/modules/apple_support/1.24.1/MODULE.bazel": "f46e8ddad60aef170ee92b2f3d00ef66c147ceafea68b6877cb45bd91737f5f8",
     "https://bcr.bazel.build/modules/apple_support/1.24.2/MODULE.bazel": "0e62471818affb9f0b26f128831d5c40b074d32e6dda5a0d3852847215a41ca4",
-    "https://bcr.bazel.build/modules/apple_support/1.7.0/MODULE.bazel": "24046c8f609d95eae47bdf514863a1329b95b81d05be1a21b60127affdca0cfe",
     "https://bcr.bazel.build/modules/apple_support/2.2.0/MODULE.bazel": "5e32bc42e413a4544df7afee7fa4c7aff73e670a44e56e8e45ce1954332034ad",
     "https://bcr.bazel.build/modules/apple_support/2.5.2/MODULE.bazel": "bb1b7081e390a8d3885f642cb0073dfcf8e7a36525e079fa8f5835af7079c0fe",
     "https://bcr.bazel.build/modules/apple_support/2.5.4/MODULE.bazel": "964e9268b37edb64e9a0fa525e5b5e535ba56bf63cadc68375f92e69fcb734f6",
@@ -31,6 +30,7 @@
     "https://bcr.bazel.build/modules/apple_support/2.8.4/MODULE.bazel": "83ae0682db2a4ea86d20416a9b3bdba7f6c2a81e136b4d210e5986e30436585e",
     "https://bcr.bazel.build/modules/apple_support/2.9.1/MODULE.bazel": "fb209b83ed172af587419acb3340389cfe3260669e5f1c05e1ac3974aca614e0",
     "https://bcr.bazel.build/modules/apple_support/2.9.1/source.json": "247d9f86d94c546533fb01e6e18b018486f9a6dff5faccae8838ef12e659b2a7",
+    "https://bcr.bazel.build/modules/bazel_features/1.1.0/MODULE.bazel": "cfd42ff3b815a5f39554d97182657f8c4b9719568eb7fded2b9135f084bf760b",
     "https://bcr.bazel.build/modules/bazel_features/1.1.1/MODULE.bazel": "27b8c79ef57efe08efccbd9dd6ef70d61b4798320b8d3c134fd571f78963dbcd",
     "https://bcr.bazel.build/modules/bazel_features/1.10.0/MODULE.bazel": "f75e8807570484a99be90abcd52b5e1f390362c258bcb73106f4544957a48101",
     "https://bcr.bazel.build/modules/bazel_features/1.11.0/MODULE.bazel": "f9382337dd5a474c3b7d334c2f83e50b6eaedc284253334cf823044a26de03e8",
@@ -76,13 +76,12 @@
     "https://bcr.bazel.build/modules/bazel_skylib/1.9.0/MODULE.bazel": "72997b29dfd95c3fa0d0c48322d05590418edef451f8db8db5509c57875fb4b7",
     "https://bcr.bazel.build/modules/bazel_skylib/1.9.2/MODULE.bazel": "8c51259b0f4481475586dbfede7591e57b75702e637f840f6138eec80c34b270",
     "https://bcr.bazel.build/modules/bazel_skylib/1.9.2/source.json": "41cbde7546542dee2f26e3f10bf1c4ac57909943194b7ac48cc5238a01893aa8",
-    "https://bcr.bazel.build/modules/buildifier_prebuilt/6.0.0.1/MODULE.bazel": "5d23708e6a5527ab4f151da7accabc22808cb5fb579c8cc4cd4a292da57a5c97",
-    "https://bcr.bazel.build/modules/buildifier_prebuilt/6.0.0.1/source.json": "57bc8b05bd4bb2736efe1b41f9f4bf551cdced8314e8d20420b8a0e5a0751b30",
     "https://bcr.bazel.build/modules/buildozer/8.5.1/MODULE.bazel": "a35d9561b3fc5b18797c330793e99e3b834a473d5fbd3d7d7634aafc9bdb6f8f",
     "https://bcr.bazel.build/modules/buildozer/8.5.1/source.json": "e3386e6ff4529f2442800dee47ad28d3e6487f36a1f75ae39ae56c70f0cd2fbd",
-    "https://bcr.bazel.build/modules/cgrindel_bazel_starlib/0.18.1/MODULE.bazel": "c97b2bbe6d113ad10c555c1be4454f516ea1939f350e4a12ea1d54c275501fb5",
-    "https://bcr.bazel.build/modules/cgrindel_bazel_starlib/0.18.1/source.json": "902964102cd161913a7390c96db7be4e004d5bfd24e51e3140e9a31b55ebf23d",
     "https://bcr.bazel.build/modules/gazelle/0.32.0/MODULE.bazel": "b499f58a5d0d3537f3cf5b76d8ada18242f64ec474d8391247438bf04f58c7b8",
+    "https://bcr.bazel.build/modules/gazelle/0.33.0/MODULE.bazel": "a13a0f279b462b784fb8dd52a4074526c4a2afe70e114c7d09066097a46b3350",
+    "https://bcr.bazel.build/modules/gazelle/0.34.0/MODULE.bazel": "abdd8ce4d70978933209db92e436deb3a8b737859e9354fb5fd11fb5c2004c8a",
+    "https://bcr.bazel.build/modules/gazelle/0.36.0/MODULE.bazel": "e375d5d6e9a6ca59b0cb38b0540bc9a05b6aa926d322f2de268ad267a2ee74c0",
     "https://bcr.bazel.build/modules/gazelle/0.51.3/MODULE.bazel": "618a729142f66de1e2cb776d026413763be5b80d5e3d29ffb9d3d90c5defde90",
     "https://bcr.bazel.build/modules/gazelle/0.51.3/source.json": "fbe5312a01fb4a2a58caff4a0d40dcf384b6f0bda75e85546663360da1d7538a",
     "https://bcr.bazel.build/modules/google_benchmark/1.8.2/MODULE.bazel": "a70cf1bba851000ba93b58ae2f6d76490a9feb74192e57ab8e8ff13c34ec50cb",
@@ -130,11 +129,13 @@
     "https://bcr.bazel.build/modules/protobuf/24.4/MODULE.bazel": "7bc7ce5f2abf36b3b7b7c8218d3acdebb9426aeb35c2257c96445756f970eb12",
     "https://bcr.bazel.build/modules/protobuf/27.0/MODULE.bazel": "7873b60be88844a0a1d8f80b9d5d20cfbd8495a689b8763e76c6372998d3f64c",
     "https://bcr.bazel.build/modules/protobuf/27.1/MODULE.bazel": "703a7b614728bb06647f965264967a8ef1c39e09e8f167b3ca0bb1fd80449c0d",
+    "https://bcr.bazel.build/modules/protobuf/29.0-rc2.bcr.1/MODULE.bazel": "52f4126f63a2f0bbf36b99c2a87648f08467a4eaf92ba726bc7d6a500bbf770c",
     "https://bcr.bazel.build/modules/protobuf/29.0-rc2/MODULE.bazel": "6241d35983510143049943fc0d57937937122baf1b287862f9dc8590fc4c37df",
     "https://bcr.bazel.build/modules/protobuf/29.0-rc3/MODULE.bazel": "33c2dfa286578573afc55a7acaea3cada4122b9631007c594bf0729f41c8de92",
     "https://bcr.bazel.build/modules/protobuf/29.0/MODULE.bazel": "319dc8bf4c679ff87e71b1ccfb5a6e90a6dbc4693501d471f48662ac46d04e4e",
     "https://bcr.bazel.build/modules/protobuf/29.1/MODULE.bazel": "557c3457560ff49e122ed76c0bc3397a64af9574691cb8201b4e46d4ab2ecb95",
     "https://bcr.bazel.build/modules/protobuf/3.19.0/MODULE.bazel": "6b5fbb433f760a99a22b18b6850ed5784ef0e9928a72668b66e4d7ccd47db9b0",
+    "https://bcr.bazel.build/modules/protobuf/3.19.2/MODULE.bazel": "532ffe5f2186b69fdde039efe6df13ba726ff338c6bc82275ad433013fa10573",
     "https://bcr.bazel.build/modules/protobuf/3.19.6/MODULE.bazel": "9233edc5e1f2ee276a60de3eaa47ac4132302ef9643238f23128fea53ea12858",
     "https://bcr.bazel.build/modules/protobuf/32.1/MODULE.bazel": "89cd2866a9cb07fee9ff74c41ceace11554f32e0d849de4e23ac55515cfada4d",
     "https://bcr.bazel.build/modules/protobuf/33.4/MODULE.bazel": "114775b816b38b6d0ca620450d6b02550c60ceedfdc8d9a229833b34a223dc42",
@@ -185,11 +186,14 @@
     "https://bcr.bazel.build/modules/rules_cc/0.2.9/MODULE.bazel": "34263f1dca62ea664265438cef714d7db124c03e1ed55ebb4f1dc860164308d1",
     "https://bcr.bazel.build/modules/rules_foreign_cc/0.9.0/MODULE.bazel": "c9e8c682bf75b0e7c704166d79b599f93b72cfca5ad7477df596947891feeef6",
     "https://bcr.bazel.build/modules/rules_fuzzing/0.5.2/MODULE.bazel": "40c97d1144356f52905566c55811f13b299453a14ac7769dfba2ac38192337a8",
+    "https://bcr.bazel.build/modules/rules_go/0.41.0/MODULE.bazel": "55861d8e8bb0e62cbd2896f60ff303f62ffcb0eddb74ecb0e5c0cbe36fc292c8",
+    "https://bcr.bazel.build/modules/rules_go/0.42.0/MODULE.bazel": "8cfa875b9aa8c6fce2b2e5925e73c1388173ea3c32a0db4d2b4804b453c14270",
+    "https://bcr.bazel.build/modules/rules_go/0.46.0/MODULE.bazel": "3477df8bdcc49e698b9d25f734c4f3a9f5931ff34ee48a2c662be168f5f2d3fd",
+    "https://bcr.bazel.build/modules/rules_go/0.59.0/MODULE.bazel": "b7e43e7414a3139a7547d1b4909b29085fbe5182b6c58cbe1ed4c6272815aeae",
     "https://bcr.bazel.build/modules/rules_go/0.65.0/MODULE.bazel": "9aedb8cc7186d99881b438b545334e6c8ea38619a43b79b4240d1181d5e88abe",
     "https://bcr.bazel.build/modules/rules_go/0.65.0/source.json": "36eb4ae1387d5f910968c277de3f8d91627c7b3a321f3b3de166ea7014fd00f3",
     "https://bcr.bazel.build/modules/rules_java/4.0.0/MODULE.bazel": "5a78a7ae82cd1a33cef56dc578c7d2a46ed0dca12643ee45edbb8417899e6f74",
     "https://bcr.bazel.build/modules/rules_java/5.3.5/MODULE.bazel": "a4ec4f2db570171e3e5eb753276ee4b389bae16b96207e9d3230895c99644b86",
-    "https://bcr.bazel.build/modules/rules_java/6.0.0/MODULE.bazel": "8a43b7df601a7ec1af61d79345c17b31ea1fedc6711fd4abfd013ea612978e39",
     "https://bcr.bazel.build/modules/rules_java/6.5.2/MODULE.bazel": "1d440d262d0e08453fa0c4d8f699ba81609ed0e9a9a0f02cd10b3e7942e61e31",
     "https://bcr.bazel.build/modules/rules_java/7.1.0/MODULE.bazel": "30d9135a2b6561c761bd67bd4990da591e6bdc128790ce3e7afd6a3558b2fb64",
     "https://bcr.bazel.build/modules/rules_java/7.10.0/MODULE.bazel": "530c3beb3067e870561739f1144329a21c851ff771cd752a49e06e3dc9c2e71a",
@@ -255,7 +259,6 @@
     "https://bcr.bazel.build/modules/rules_shell/0.8.0/source.json": "eb53cc815bc503c6683c5fe12d943f98883f81fc22f51403ec8a95610cba4195",
     "https://bcr.bazel.build/modules/rules_swift/1.14.0/MODULE.bazel": "c31346954303395b5c4cefb00d949561649a6ff9f7734fcd3fc0920d8289b135",
     "https://bcr.bazel.build/modules/rules_swift/1.16.0/MODULE.bazel": "4a09f199545a60d09895e8281362b1ff3bb08bbde69c6fc87aff5b92fcc916ca",
-    "https://bcr.bazel.build/modules/rules_swift/1.9.0/MODULE.bazel": "e2ba3a3d8bddb6af8dc47120ee571fbe674f46e24bd1bfd427d46a0b9a036a3c",
     "https://bcr.bazel.build/modules/rules_swift/2.0.0/MODULE.bazel": "682a6bcd2828e9a5d8362b5685f246b785ebfefc5f22c2ab4dfa759e375720db",
     "https://bcr.bazel.build/modules/rules_swift/2.1.1/MODULE.bazel": "494900a80f944fc7aa61500c2073d9729dff0b764f0e89b824eb746959bc1046",
     "https://bcr.bazel.build/modules/rules_swift/2.3.0/MODULE.bazel": "6a7c7cc230b67acc7c19361db13cb8d8e5795f7d5c8a7091d6ac41a279f253fc",
@@ -274,10 +277,8 @@
     "https://bcr.bazel.build/modules/spirv_tools/2026.3/source.json": "d6aaa736480d611ef3efd2d09a6c9fc38eeb32abd36f77588b2ee5507c0eded5",
     "https://bcr.bazel.build/modules/stardoc/0.5.1/MODULE.bazel": "1a05d92974d0c122f5ccf09291442580317cdd859f07a8655f1db9a60374f9f8",
     "https://bcr.bazel.build/modules/stardoc/0.5.3/MODULE.bazel": "c7f6948dae6999bf0db32c1858ae345f112cacf98f174c7a8bb707e41b974f1c",
-    "https://bcr.bazel.build/modules/stardoc/0.5.6/MODULE.bazel": "c43dabc564990eeab55e25ed61c07a1aadafe9ece96a4efabb3f8bf9063b71ef",
     "https://bcr.bazel.build/modules/stardoc/0.7.0/MODULE.bazel": "05e3d6d30c099b6770e97da986c53bd31844d7f13d41412480ea265ac9e8079c",
     "https://bcr.bazel.build/modules/stardoc/0.7.2/MODULE.bazel": "fc152419aa2ea0f51c29583fab1e8c99ddefd5b3778421845606ee628629e0e5",
-    "https://bcr.bazel.build/modules/stardoc/0.7.2/source.json": "58b029e5e901d6802967754adf0a9056747e8176f017cfe3607c0851f4d42216",
     "https://bcr.bazel.build/modules/swift-filename-matcher/2.0.1/MODULE.bazel": "8f383390f67d0df02126268c69c7d9c3e7cfab95911babff9aad76b1fb67d74e",
     "https://bcr.bazel.build/modules/swift-filename-matcher/2.0.1/source.json": "3ea9aa93b1a4682e70d7584c00730d84b65255ef1193173d717017b09994264f",
     "https://bcr.bazel.build/modules/swift_argument_parser/1.3.1.1/MODULE.bazel": "5e463fbfba7b1701d957555ed45097d7f984211330106ccd1352c6e0af0dcf91",
@@ -306,380 +307,6 @@
   },
   "selectedYankedVersions": {},
   "moduleExtensions": {
-    "//bootstrap:repositories.bzl%bootstrap_dependencies": {
-      "general": {
-        "bzlTransitiveDigest": "1lnKiVgLFXgtLv3CN8FjBEwsVjMUFCOl251gNFiGsz0=",
-        "usagesDigest": "Rbx5C2Nt6ylZ8f6fqPlzddZmHo0OBHMMEUpSb0k+dkc=",
-        "recordedInputs": [
-          "REPO_MAPPING:,bazel_tools bazel_tools",
-          "FILE:@@//bootstrap/sources.json c93d1f1687a6190017c326287fca72ee84d6acbe3be0aeb66c583a2dd295ee7a"
-        ],
-        "generatedRepoSpecs": {
-          "bootstrap_launchctl": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/ProcursusTeam/launchctl/archive/refs/tags/v1.2.0.tar.gz"
-              ],
-              "sha256": "69fc0c14c38d3f92f121518caff1115fe34fe84607f7707004637fdaa59252c8",
-              "strip_prefix": "launchctl-1.2.0",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/Sileo/Sileo/archive/c9f70158a037dc76b91c450e72af2de0514dd3ee.tar.gz"
-              ],
-              "sha256": "13e37cd98df1ad4a929be03567c9c3038ee6568f362bd04e507f7e2fb47f27c3",
-              "strip_prefix": "Sileo-c9f70158a037dc76b91c450e72af2de0514dd3ee",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_ellekit": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/tealbathingsuit/ellekit/archive/1017a0d09606ea49ba8bc4d6cccc530d372e640e.tar.gz"
-              ],
-              "sha256": "859236aa8fce6dc2f5da075b59a3f8b2f3d75488dcf5150c64a3c98c958709f5",
-              "strip_prefix": "ellekit-1017a0d09606ea49ba8bc4d6cccc530d372e640e",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_alderis": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/elihwyma/Alderis/archive/95030bfc6afc5d58a22aaa013e0f4c77317b57a1.tar.gz"
-              ],
-              "sha256": "cb826c34890728b29b2337516fa33e25b1c46733c3724762a4b9772e682941b9",
-              "strip_prefix": "Alderis-95030bfc6afc5d58a22aaa013e0f4c77317b57a1",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_cosmos": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/evgenyneu/Cosmos/archive/cce521e734d0090494bd4afab5fd2e2f2465c1af.tar.gz"
-              ],
-              "sha256": "51e077ce9c7e238a57ccf7cc760479e126c6bbd627e028be601fec07f17c5659",
-              "strip_prefix": "Cosmos-cce521e734d0090494bd4afab5fd2e2f2465c1af",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_down": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/johnxnguyen/Down/archive/f34b166be1f1db4aa8f573067e901d72f2a6be57.tar.gz"
-              ],
-              "sha256": "017fb44929aa0e892ef8a2395015ba4d40cba5541bfe3bbf4576caca6151b754",
-              "strip_prefix": "Down-f34b166be1f1db4aa8f573067e901d72f2a6be57",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_evander": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/elihwyma/Evander/archive/0059e74d91e8574bee454e748ea6cc188e8b43db.tar.gz"
-              ],
-              "sha256": "b80e80da89e505bb0e1f844c85caea23269308a6c7c1de6272604fb51956af08",
-              "strip_prefix": "Evander-0059e74d91e8574bee454e748ea6cc188e8b43db",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_jjliso8601dateformatter": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/michaeleisel/JJLISO8601DateFormatter/archive/741a9e45db01148a8ac60c5e12f7c978181a22d3.tar.gz"
-              ],
-              "sha256": "9d6a857fba61627258ba7852f960a3862652b11e3d5b14024a5c156f87176320",
-              "strip_prefix": "JJLISO8601DateFormatter-741a9e45db01148a8ac60c5e12f7c978181a22d3",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_lnpopupcontroller": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/elihwyma/LNPopupController/archive/6cdb4a977b8e0253305cd5009e33028d90631788.tar.gz"
-              ],
-              "sha256": "cf0cdb080c8ef70f26d03db9813c9df5e18d03f98a2aa44dd0ff668aade9fdba",
-              "strip_prefix": "LNPopupController-6cdb4a977b8e0253305cd5009e33028d90631788",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_lnztreeview": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/elihwyma/LNZTreeView/archive/bb7f9b77989e1c07460319e7bd4d1fcbf7cb26ae.tar.gz"
-              ],
-              "sha256": "bc24c236b6daf84c3ab8eedb3e537347ff12196a18488c8cd30feace25c6742e",
-              "strip_prefix": "LNZTreeView-bb7f9b77989e1c07460319e7bd4d1fcbf7cb26ae",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_onboarding": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/elihwyma/Onboarding/archive/0cc79de9709878187d942d22a64dfd4c2c55a528.tar.gz"
-              ],
-              "sha256": "53a494969615f5d9c5edbab8f09bad0f363798914ec0f7e1f96277af7d6e00c7",
-              "strip_prefix": "Onboarding-0cc79de9709878187d942d22a64dfd4c2c55a528",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_sqlite_swift": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/stephencelis/SQLite.swift/archive/a95fc6df17d108bd99210db5e8a9bac90fe984b8.tar.gz"
-              ],
-              "sha256": "797159cdcb300a62d440253127fe39ca6cffccbad36f7bdaa20dfc244e692cea",
-              "strip_prefix": "SQLite.swift-a95fc6df17d108bd99210db5e8a9bac90fe984b8",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_swipecellkit": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/SwipeCellKit/SwipeCellKit/archive/7219cad3098637176ace311510d11467dbfb9bb0.tar.gz"
-              ],
-              "sha256": "e1d34f1d837441b2a57cded3fa59f89424abe296758ea95f2221fac0e3baa9c4",
-              "strip_prefix": "SwipeCellKit-7219cad3098637176ace311510d11467dbfb9bb0",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_zippyjson": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/michaeleisel/ZippyJSON/archive/ddbbc024ba5a826f9676035a0a090a0bc2d40755.tar.gz"
-              ],
-              "sha256": "37136b9e99376c0b71c54462847acc90d4789b34f4d0942b8bb8161e6b683e5b",
-              "strip_prefix": "ZippyJSON-ddbbc024ba5a826f9676035a0a090a0bc2d40755",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_zippyjsoncfamily": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/michaeleisel/ZippyJSONCFamily/archive/c1c0f88977359ea85b81e128b2d988e8250dfdae.tar.gz"
-              ],
-              "sha256": "6326240b50f83f59e5b9f5b52c4de351ef12ce4f5b91792783cfad48ebca3e11",
-              "strip_prefix": "ZippyJSONCFamily-c1c0f88977359ea85b81e128b2d988e8250dfdae",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_sileo_depictionkit": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/RepositoryStandards/DepictionKit/archive/1ae6ad6ad6f8a7fc3194683c865d3f4b5a4072f9.tar.gz"
-              ],
-              "sha256": "bbddbdd59b4ace18789e60fb76b4564e584a8729dcfad99e23292f8d96914217",
-              "strip_prefix": "DepictionKit-1ae6ad6ad6f8a7fc3194683c865d3f4b5a4072f9",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_zstd": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz"
-              ],
-              "sha256": "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3",
-              "strip_prefix": "zstd-1.5.7",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\nexports_files(glob([\"**\"]))\nfilegroup(name = \"source_tree\", srcs = glob([\"**\"]))\n"
-            }
-          },
-          "bootstrap_procursus_bootstrap": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://apt.procurs.us/bootstraps/1900/bootstrap-iphoneos-arm64.tar.zst"
-              ],
-              "sha256": "8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb"
-            }
-          },
-          "bootstrap_openssh_client": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1900/openssh/openssh-client_9.7p1-1_iphoneos-arm64.deb"
-              ],
-              "sha256": "deafb689997363b3d86e0f5616c6878299fefb2ad292b6aede4227c2bb64af5d"
-            }
-          },
-          "bootstrap_openssh_server": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1900/openssh/openssh-server_9.7p1-1_iphoneos-arm64.deb"
-              ],
-              "sha256": "578a172e679c961d2966caaf300bd0a43cfdf0a311741712690cfdb6e16eca54"
-            }
-          },
-          "bootstrap_openssh_sftp_server": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1900/openssh/openssh-sftp-server_9.7p1-1_iphoneos-arm64.deb"
-              ],
-              "sha256": "d31534b270710381ddf5763f38458498c6bfe7308cbe09d1c45a1109d40dfb19"
-            }
-          },
-          "bootstrap_sileo_release": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/Sileo/Sileo/releases/download/2.5.1/org.coolstar.sileo_2.5.1_iphoneos-arm64.deb"
-              ],
-              "sha256": "8e3c90e5a7d32f4ca207a0ac30d3cfa8a13dca86a2b4e11cb3f9e5c68d7bc97a"
-            }
-          },
-          "bootstrap_top": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://apt.procurs.us/pool/main/iphoneos-arm64-rootless/1900/top/top_125_iphoneos-arm64.deb"
-              ],
-              "sha256": "597cb277df8b5700e1eebfabd951b5d4861cde6199730b5ba3e700edf65c2d55"
-            }
-          }
-        }
-      }
-    },
-    "//install:release.bzl%release": {
-      "general": {
-        "bzlTransitiveDigest": "yP4OMifuFVnUnJElADN5jr1GKxmt5Ug+B2COoRnXNh8=",
-        "usagesDigest": "kz4Bx3yrUSQachzleMrWfwpEYNS1LXH8mdZTjqB7yg4=",
-        "recordedInputs": [],
-        "generatedRepoSpecs": {
-          "switch_release": {
-            "repoRuleId": "@@//install:release.bzl%switch_release",
-            "attributes": {
-              "version": "0.1.0"
-            }
-          }
-        }
-      }
-    },
-    "@@buildifier_prebuilt+//:defs.bzl%buildifier_prebuilt_deps_extension": {
-      "general": {
-        "bzlTransitiveDigest": "WIWMtd/nSa/PH96+vaYrtL5aLyK3BUHXXIwle/vbkbQ=",
-        "usagesDigest": "QTj5HYeQcKkoydd9FBc3LaV1RiZpk9VNzZQC4PCHNmM=",
-        "recordedInputs": [
-          "REPO_MAPPING:buildifier_prebuilt+,bazel_skylib bazel_skylib+",
-          "REPO_MAPPING:buildifier_prebuilt+,bazel_tools bazel_tools"
-        ],
-        "generatedRepoSpecs": {
-          "buildifier_darwin_amd64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildifier-darwin-amd64"
-              ],
-              "downloaded_file_path": "buildifier",
-              "executable": true,
-              "sha256": "3f8ab7dd5d5946ce44695f29c3b895ad11a9a6776c247ad5273e9c8480216ae1"
-            }
-          },
-          "buildifier_darwin_arm64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildifier-darwin-arm64"
-              ],
-              "downloaded_file_path": "buildifier",
-              "executable": true,
-              "sha256": "21fa0d48ef0b7251eb6e3521cbe25d1e52404763cd2a43aa29f69b5380559dd1"
-            }
-          },
-          "buildifier_linux_amd64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildifier-linux-amd64"
-              ],
-              "downloaded_file_path": "buildifier",
-              "executable": true,
-              "sha256": "7ff82176879c0c13bc682b6b0e482d670fbe13bbb20e07915edb0ad11be50502"
-            }
-          },
-          "buildifier_linux_arm64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildifier-linux-arm64"
-              ],
-              "downloaded_file_path": "buildifier",
-              "executable": true,
-              "sha256": "9ffa62ea1f55f420c36eeef1427f71a34a5d24332cb861753b2b59c66d6343e2"
-            }
-          },
-          "buildozer_darwin_amd64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildozer-darwin-amd64"
-              ],
-              "downloaded_file_path": "buildozer",
-              "executable": true,
-              "sha256": "17c97b23ebf0aa59c3c457800090e5d9b937511bafbe91d22aec972fbdf588d0"
-            }
-          },
-          "buildozer_darwin_arm64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildozer-darwin-arm64"
-              ],
-              "downloaded_file_path": "buildozer",
-              "executable": true,
-              "sha256": "8d5e26446cd5a945588b1e0c72854d2cc367fac98d16ddeccbc59b0c87a9a05e"
-            }
-          },
-          "buildozer_linux_amd64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildozer-linux-amd64"
-              ],
-              "downloaded_file_path": "buildozer",
-              "executable": true,
-              "sha256": "b46c12c81ab45306d3bbb4b3a6cd795532d1c3036ed126fbc43fde23d6c35f2d"
-            }
-          },
-          "buildozer_linux_arm64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_file",
-            "attributes": {
-              "urls": [
-                "https://github.com/bazelbuild/buildtools/releases/download/6.0.0/buildozer-linux-arm64"
-              ],
-              "downloaded_file_path": "buildozer",
-              "executable": true,
-              "sha256": "548c3a6c890ef5cc4398d5afeb1399717b43740eb910f7488a36b76440ca0383"
-            }
-          },
-          "buildifier_prebuilt_toolchains": {
-            "repoRuleId": "@@buildifier_prebuilt+//:defs.bzl%_buildifier_toolchain_setup",
-            "attributes": {
-              "assets_json": "[{\"arch\":\"amd64\",\"name\":\"buildifier\",\"platform\":\"darwin\",\"sha256\":\"3f8ab7dd5d5946ce44695f29c3b895ad11a9a6776c247ad5273e9c8480216ae1\",\"version\":\"6.0.0\"},{\"arch\":\"arm64\",\"name\":\"buildifier\",\"platform\":\"darwin\",\"sha256\":\"21fa0d48ef0b7251eb6e3521cbe25d1e52404763cd2a43aa29f69b5380559dd1\",\"version\":\"6.0.0\"},{\"arch\":\"amd64\",\"name\":\"buildifier\",\"platform\":\"linux\",\"sha256\":\"7ff82176879c0c13bc682b6b0e482d670fbe13bbb20e07915edb0ad11be50502\",\"version\":\"6.0.0\"},{\"arch\":\"arm64\",\"name\":\"buildifier\",\"platform\":\"linux\",\"sha256\":\"9ffa62ea1f55f420c36eeef1427f71a34a5d24332cb861753b2b59c66d6343e2\",\"version\":\"6.0.0\"},{\"arch\":\"amd64\",\"name\":\"buildozer\",\"platform\":\"darwin\",\"sha256\":\"17c97b23ebf0aa59c3c457800090e5d9b937511bafbe91d22aec972fbdf588d0\",\"version\":\"6.0.0\"},{\"arch\":\"arm64\",\"name\":\"buildozer\",\"platform\":\"darwin\",\"sha256\":\"8d5e26446cd5a945588b1e0c72854d2cc367fac98d16ddeccbc59b0c87a9a05e\",\"version\":\"6.0.0\"},{\"arch\":\"amd64\",\"name\":\"buildozer\",\"platform\":\"linux\",\"sha256\":\"b46c12c81ab45306d3bbb4b3a6cd795532d1c3036ed126fbc43fde23d6c35f2d\",\"version\":\"6.0.0\"},{\"arch\":\"arm64\",\"name\":\"buildozer\",\"platform\":\"linux\",\"sha256\":\"548c3a6c890ef5cc4398d5afeb1399717b43740eb910f7488a36b76440ca0383\",\"version\":\"6.0.0\"}]"
-            }
-          }
-        }
-      }
-    },
     "@@protobuf+//python/dist:system_python.bzl%system_python_extension": {
       "general": {
         "bzlTransitiveDigest": "pmsA+awieucfllLc2n7k8xEoPp0i5LF9Hw6mGX0cqSQ=",
@@ -917,54 +544,6 @@
         }
       }
     },
-    "@@rules_swift_tidy+//swifttidy:extensions.bzl%swift_tidy_tools": {
-      "general": {
-        "bzlTransitiveDigest": "WcN5m4VL5lbmqAgqe/RnhEFkwOMSYKvjmGUg+GSCQZI=",
-        "usagesDigest": "XktM/6yM3wEdyHKellbFcLU94AdHPvvlBZO5ECaQ7wc=",
-        "recordedInputs": [
-          "REPO_MAPPING:rules_swift_tidy+,bazel_skylib bazel_skylib+",
-          "REPO_MAPPING:rules_swift_tidy+,bazel_tools bazel_tools"
-        ],
-        "generatedRepoSpecs": {
-          "swiftformat_download_macos_x86_64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/nicklockwood/SwiftFormat/releases/download/0.51.11/swiftformat.zip"
-              ],
-              "sha256": "e565ebf6c54ee8e1ac83e4974edae34e002f86eda358a5838c0171f32f00ab20",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\n\ngenrule(\n    name = \"executable\",\n    srcs = [\"swiftformat\"],\n    outs = [\"swiftformat_exec\"],\n    executable = True,\n    cmd = \"cp $< $@ && chmod +x $@\",\n)\n"
-            }
-          },
-          "swiftformat_download_macos_arm64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/nicklockwood/SwiftFormat/releases/download/0.51.11/swiftformat.zip"
-              ],
-              "sha256": "e565ebf6c54ee8e1ac83e4974edae34e002f86eda358a5838c0171f32f00ab20",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\n\ngenrule(\n    name = \"executable\",\n    srcs = [\"swiftformat\"],\n    outs = [\"swiftformat_exec\"],\n    executable = True,\n    cmd = \"cp $< $@ && chmod +x $@\",\n)\n"
-            }
-          },
-          "swiftformat_download_linux_x86_64": {
-            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
-            "attributes": {
-              "urls": [
-                "https://github.com/nicklockwood/SwiftFormat/releases/download/0.51.11/swiftformat_linux.zip"
-              ],
-              "sha256": "a49b79d97c234ccb5bcd2064ffec868e93e2eabf2d5de79974ca3802d8e389ec",
-              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\n\ngenrule(\n    name = \"executable\",\n    srcs = [\"swiftformat_linux\"],\n    outs = [\"swiftformat_exec\"],\n    executable = True,\n    cmd = \"cp $< $@ && chmod +x $@\",\n)\n"
-            }
-          },
-          "swift_tidy_prebuilt_toolchains": {
-            "repoRuleId": "@@rules_swift_tidy+//swifttidy/toolchains:toolchain.bzl%_swiftformat_toolchain_setup",
-            "attributes": {
-              "assets_json": "[{\"cpu\":\"x86_64\",\"executable_label\":\"@swiftformat_download_macos_x86_64//:executable\",\"file\":\"swiftformat\",\"os\":\"macos\",\"repo\":\"swiftformat_download_macos_x86_64\",\"sha256\":\"e565ebf6c54ee8e1ac83e4974edae34e002f86eda358a5838c0171f32f00ab20\",\"swiftformat_toolchain_name\":\"swiftformat_download_macos_x86_64\",\"toolchain_name\":\"swiftformat_download_macos_x86_64_toolchain\",\"urls\":[\"https://github.com/nicklockwood/SwiftFormat/releases/download/0.51.11/swiftformat.zip\"]},{\"cpu\":\"arm64\",\"executable_label\":\"@swiftformat_download_macos_arm64//:executable\",\"file\":\"swiftformat\",\"os\":\"macos\",\"repo\":\"swiftformat_download_macos_arm64\",\"sha256\":\"e565ebf6c54ee8e1ac83e4974edae34e002f86eda358a5838c0171f32f00ab20\",\"swiftformat_toolchain_name\":\"swiftformat_download_macos_arm64\",\"toolchain_name\":\"swiftformat_download_macos_arm64_toolchain\",\"urls\":[\"https://github.com/nicklockwood/SwiftFormat/releases/download/0.51.11/swiftformat.zip\"]},{\"cpu\":\"x86_64\",\"executable_label\":\"@swiftformat_download_linux_x86_64//:executable\",\"file\":\"swiftformat_linux\",\"os\":\"linux\",\"repo\":\"swiftformat_download_linux_x86_64\",\"sha256\":\"a49b79d97c234ccb5bcd2064ffec868e93e2eabf2d5de79974ca3802d8e389ec\",\"swiftformat_toolchain_name\":\"swiftformat_download_linux_x86_64\",\"toolchain_name\":\"swiftformat_download_linux_x86_64_toolchain\",\"urls\":[\"https://github.com/nicklockwood/SwiftFormat/releases/download/0.51.11/swiftformat_linux.zip\"]}]"
-            }
-          }
-        }
-      }
-    },
     "@@swiftlint+//bazel:extensions.bzl%extra_rules": {
       "general": {
         "bzlTransitiveDigest": "bQaIwIVfdP8t32ZvwG0ZM8y3N7Q6hhlgHsz7avAKFFs=",
@@ -1035,6 +614,164 @@
   },
   "facts": {
     "@@rules_go+//go:extensions.bzl%go_sdk": {
+      "1.26.5": {
+        "aix_ppc64": [
+          "go1.26.5.aix-ppc64.tar.gz",
+          "e7f3c518fd7a8bc17f4389e342554016785f95ce447f8f09a260328de0d0f06c"
+        ],
+        "darwin_amd64": [
+          "go1.26.5.darwin-amd64.tar.gz",
+          "6231d8d3b8f5552ec6cbf6d685bdd5482e1e703214b120e89b3bf0d7bf1ef725"
+        ],
+        "darwin_arm64": [
+          "go1.26.5.darwin-arm64.tar.gz",
+          "efb87ff28af9a188d0536ef5d42e63dd52ba8263cd7344a993cc48dd11dedb6a"
+        ],
+        "dragonfly_amd64": [
+          "go1.26.5.dragonfly-amd64.tar.gz",
+          "96b53091297bd3a9ec8ed39f5f76b074c813dd74a6f429c03c667877ff27fdf8"
+        ],
+        "freebsd_386": [
+          "go1.26.5.freebsd-386.tar.gz",
+          "1a0226fc025d97d30a112ad0d09b13dcacedc5b24b04bf8f21a0cd29aac4d947"
+        ],
+        "freebsd_amd64": [
+          "go1.26.5.freebsd-amd64.tar.gz",
+          "0e5ddc51a62018211d461d6bf409939b04eaa4d6dd6d7097910090ef755ed947"
+        ],
+        "freebsd_arm": [
+          "go1.26.5.freebsd-arm.tar.gz",
+          "f8a59e86427158d89b2ba158d7f6004881e378fa3d7e4aefd4df17e4ee3a6bd1"
+        ],
+        "freebsd_arm64": [
+          "go1.26.5.freebsd-arm64.tar.gz",
+          "ae3825c8c57cc0e64c2233bfb9bba2e091f2126728e4c33492592c24b60dfcd0"
+        ],
+        "illumos_amd64": [
+          "go1.26.5.illumos-amd64.tar.gz",
+          "fcd06289bd8a5a9962e5acab2f30e7daa74952327b01366fa9f6e07007e65be1"
+        ],
+        "linux_386": [
+          "go1.26.5.linux-386.tar.gz",
+          "88c162b204e6eefcc32499453b492e80209f4a4c78c33092636901c540fb0d05"
+        ],
+        "linux_amd64": [
+          "go1.26.5.linux-amd64.tar.gz",
+          "5c2c3b16caefa1d968a94c1daca04a7ca301a496d9b086e17ad77bb81393f053"
+        ],
+        "linux_arm64": [
+          "go1.26.5.linux-arm64.tar.gz",
+          "fe4789e92b1f33358680864bbe8704289e7bb5fc207d80623c308935bd696d49"
+        ],
+        "linux_armv6l": [
+          "go1.26.5.linux-armv6l.tar.gz",
+          "6dae9edab81c13bccf962dec15f1fd2ec26c14a6821b4d2c92dab4130c289d7a"
+        ],
+        "linux_loong64": [
+          "go1.26.5.linux-loong64.tar.gz",
+          "82736bb7794547a73372ddfeb1b370cfea4d17f04782a65e82a389a01ff0f7aa"
+        ],
+        "linux_mips": [
+          "go1.26.5.linux-mips.tar.gz",
+          "3d313aefb8b7547beae18bb69febcf1571f775146209332a48a2942993655417"
+        ],
+        "linux_mips64": [
+          "go1.26.5.linux-mips64.tar.gz",
+          "7e5547e99a891e338fa5490b72d46ea7fd0593259df51561d7f55d4698503a8c"
+        ],
+        "linux_mips64le": [
+          "go1.26.5.linux-mips64le.tar.gz",
+          "7e05aceb9dea6033bc2f6dde29139293d8247cc2db749a206472b3916b1765a1"
+        ],
+        "linux_mipsle": [
+          "go1.26.5.linux-mipsle.tar.gz",
+          "e481470951e3a22a014ee70aebaae0c35aae4193a253d22ecf59d58f4bdbc450"
+        ],
+        "linux_ppc64": [
+          "go1.26.5.linux-ppc64.tar.gz",
+          "8ef02abd6f2b4040b7eb001b64597d16b9fa9aa563baaecf181ad8d9806c9991"
+        ],
+        "linux_ppc64le": [
+          "go1.26.5.linux-ppc64le.tar.gz",
+          "c5d60e2b303bb612f20cd82786594b64874e73b35134025e27d3390bf284ae43"
+        ],
+        "linux_riscv64": [
+          "go1.26.5.linux-riscv64.tar.gz",
+          "d4a24dd4484d3f86b99c2d300af0dea5d184557e6d61eb7aba19ff61662750e3"
+        ],
+        "linux_s390x": [
+          "go1.26.5.linux-s390x.tar.gz",
+          "09ce3c504c0323968b75a717244dca4f25cd4cf0443e5ff6bc0bfa74add89fa7"
+        ],
+        "netbsd_386": [
+          "go1.26.5.netbsd-386.tar.gz",
+          "6df082b6dd877c3e71af3c44e67b8684f8592cb0fc50aed3ea9e58968bc3165f"
+        ],
+        "netbsd_amd64": [
+          "go1.26.5.netbsd-amd64.tar.gz",
+          "daed1cb730d52e8b40866253b6271fd215f6128372dccc61d7784d4d3fb4a1bf"
+        ],
+        "netbsd_arm": [
+          "go1.26.5.netbsd-arm.tar.gz",
+          "d8a18f2d5afb6aaf47b79135221a964c21ee5cf5d568301a718904d887b1c96f"
+        ],
+        "netbsd_arm64": [
+          "go1.26.5.netbsd-arm64.tar.gz",
+          "60520191abd288fb0f22b279ee63497b3a81318134e41f2bb80f548c9227bd6a"
+        ],
+        "openbsd_386": [
+          "go1.26.5.openbsd-386.tar.gz",
+          "723a35e81882ddd8bdcb2539111f53ab4b03d4dbc114a2420d47963163465843"
+        ],
+        "openbsd_amd64": [
+          "go1.26.5.openbsd-amd64.tar.gz",
+          "27721c64efcb571ecfbf52ee77f133ec73dca96015b315199be104ed2dfafd87"
+        ],
+        "openbsd_arm": [
+          "go1.26.5.openbsd-arm.tar.gz",
+          "2de3fb692c74c68a40d8c92ec6a077a18c14a44e8e41a8c22edeb286b3a4dfce"
+        ],
+        "openbsd_arm64": [
+          "go1.26.5.openbsd-arm64.tar.gz",
+          "969a90bc34bda3ec06c0c3278ae00cdaa9b747b100cadec9f3f8c2cb36f01c69"
+        ],
+        "openbsd_ppc64": [
+          "go1.26.5.openbsd-ppc64.tar.gz",
+          "cb3908dd5904df453ebce07cfc660b7a14b7fed9525463521f01a04affd49eb8"
+        ],
+        "openbsd_riscv64": [
+          "go1.26.5.openbsd-riscv64.tar.gz",
+          "922864dbcb3ec989f456b2c313a46a4c0b0bd93b398603dc0db2d5a72b5ca47c"
+        ],
+        "plan9_386": [
+          "go1.26.5.plan9-386.tar.gz",
+          "7858fe6515a8e71050a3b59211b6c6f6947822497ecbe1ab81f4e4503b67a635"
+        ],
+        "plan9_amd64": [
+          "go1.26.5.plan9-amd64.tar.gz",
+          "513acf2518947e51210772145436e62eb67cc44738c5df3b6218dfeb66f6416c"
+        ],
+        "plan9_arm": [
+          "go1.26.5.plan9-arm.tar.gz",
+          "131c06ed5b7ce904ff7b121c63ffd76a699fff43b96e019914f093ede1be9e4a"
+        ],
+        "solaris_amd64": [
+          "go1.26.5.solaris-amd64.tar.gz",
+          "33a1fc532f8d5fc5964b28a056729bc50a59657b653a5f1b04c2aeb2ac54c149"
+        ],
+        "windows_386": [
+          "go1.26.5.windows-386.zip",
+          "cab0f6847c17f4c904c0bacb6ec6b84e730fc797f4ba885f42383d580fc2d399"
+        ],
+        "windows_amd64": [
+          "go1.26.5.windows-amd64.zip",
+          "97e6b2a833b6d89f9ff17d25419ac0a7e3b482a044e9ab18cdef834bd834fd38"
+        ],
+        "windows_arm64": [
+          "go1.26.5.windows-arm64.zip",
+          "f96ee46396d69f1e231c8d981ec6a70216238a646a1f2cd74aea0d0016bbc017"
+        ]
+      },
       "1.26.7": {
         "aix_ppc64": [
           "go1.26.7.aix-ppc64.tar.gz",

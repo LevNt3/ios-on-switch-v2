@@ -171,11 +171,7 @@ final class MipChains {
 
     private func draw(_ commands: MTLCommandBuffer, _ textures: [MTLTexture], _ state: MTLRenderPipelineState) {
         for l in 1 ..< textures.count {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = textures[l]
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(textures[l], load: .dontCare))!
             encoder.setRenderPipelineState(state)
             encoder.setFragmentTexture(textures[l - 1], index: 0)
             var inverse = SIMD2<Float>(1 / Float(textures[l].width), 1 / Float(textures[l].height))

@@ -29,6 +29,7 @@
 #ifndef _KERN_SFI_H_
 #define _KERN_SFI_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <mach/mach_types.h>
 #include <mach/kern_return.h>
@@ -49,7 +50,12 @@ kern_return_t sfi_set_class_offtime(sfi_class_id_t class_id, uint64_t offtime_us
 kern_return_t sfi_class_offtime_cancel(sfi_class_id_t class_id);
 kern_return_t sfi_get_class_offtime(sfi_class_id_t class_id, uint64_t *offtime_usecs);
 
+void switch_sfi_set_windows(uint32_t windows);
+bool switch_sfi_should_demote_io(void *thread);
+bool switch_sd_should_demote_io(void *thread);
+
 #ifdef MACH_KERNEL_PRIVATE
+bool switch_sfi_active_or_waiting(thread_t thread);
 /*
  * Classifying a thread requires no special locks to be held (although attribute
  * changes that cause an inconsistent snapshot may cause a spurious AST). Final

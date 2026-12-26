@@ -27,20 +27,13 @@ struct TextureTransferFailedTest: HWTest {
     static let clear: [UInt8] = [153, 102, 51, 255]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: Self.selector) else {
             return .skip(GM20BFacade.missing("switchMetalProbeFailTransfer:", on: gpu.device))
         }
         let (surface, texture) = try Self.surfaceTexture(gpu.device)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, texture, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
         }
         var layout = "-"
         if let connection = GPUConnection() {
@@ -48,7 +41,8 @@ struct TextureTransferFailedTest: HWTest {
             layout = kr == KERN_SUCCESS ? String(answer) : GPUConnection.hex(kr)
         }
         let arm = { (on: Bool) -> Bool in
-            (facade.perform(Self.selector, with: NSNumber(value: on))?.takeUnretainedValue() as? NSNumber)?.boolValue
+            (facade.perform(Self.selector, with: NSNumber(value: on))?.takeUnretainedValue() as? NSNumber)?
+                .boolValue
                 ?? false
         }
         let reference = Self.read(texture, fill: 0xa5)
@@ -95,11 +89,13 @@ struct TextureTransferFailedTest: HWTest {
             .width: side, .height: side, .bytesPerElement: 4, .bytesPerRow: row, .pixelFormat: UInt32(0x4247_5241),
         ]
         guard let surface = IOSurface(properties: properties) else { throw TestFailure("IOSurface not made") }
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: side, height: side, mipmapped: false
+        let d = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            side,
+            side,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        d.usage = [.renderTarget, .shaderRead]
-        d.storageMode = .shared
         guard
             let texture = device.makeTexture(
                 descriptor: d, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0

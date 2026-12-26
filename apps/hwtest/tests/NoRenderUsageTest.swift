@@ -21,44 +21,34 @@ struct NoRenderUsageTest: HWTest {
     static let red: [UInt8] = [255, 0, 0, 255]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        var errors: [String] = []
-        do {
-            let flat = try await Self.cleared(gpu, depth: 1, &errors)
-            let off = Self.notRed(flat[0])
-            metrics.set("flat_off", off)
-            checks.append(("the 2D texture red", off == 0))
-        } catch {
-            checks.append(("2D: \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            var errors: [String] = []
+            do {
+                let flat = try await Self.cleared(gpu, depth: 1, &errors)
+                let off = Self.notRed(flat[0])
+                metrics.set("flat_off", off)
+                checks.append(("the 2D texture red", off == 0))
+            } catch {
+                checks.append(("2D: \(GPU.describe(error))", false))
+            }
+            do {
+                let volume = try await Self.cleared(gpu, depth: Self.planes, &errors)
+                let off = Self.notRed(volume[2])
+                let others = [0, 1, 3].map { plane in
+                    stride(from: 0, to: volume[plane].count, by: 4).filter { at in
+                        volume[plane][at ..< at + 4].contains { $0 != Self.fill(plane) }
+                    }.count
+                }.reduce(0, +)
+                metrics.set("plane_off", off)
+                metrics.set("others_changed", others)
+                checks.append(("plane 2 of the 3D texture red", off == 0))
+                checks.append(("planes 0, 1 and 3 kept", others == 0))
+            } catch {
+                checks.append(("3D: \(GPU.describe(error))", false))
+            }
+            metrics.set("errors", errors.isEmpty ? "-" : String(errors.joined(separator: ";").prefix(160)))
+            checks.append(("both command buffers completed", errors.isEmpty))
         }
-        do {
-            let volume = try await Self.cleared(gpu, depth: Self.planes, &errors)
-            let off = Self.notRed(volume[2])
-            let others = [0, 1, 3].map { plane in
-                stride(from: 0, to: volume[plane].count, by: 4).filter { at in
-                    volume[plane][at ..< at + 4].contains { $0 != Self.fill(plane) }
-                }.count
-            }.reduce(0, +)
-            metrics.set("plane_off", off)
-            metrics.set("others_changed", others)
-            checks.append(("plane 2 of the 3D texture red", off == 0))
-            checks.append(("planes 0, 1 and 3 kept", others == 0))
-        } catch {
-            checks.append(("3D: \(GPU.describe(error))", false))
-        }
-        metrics.set("errors", errors.isEmpty ? "-" : String(errors.joined(separator: ";").prefix(160)))
-        checks.append(("both command buffers completed", errors.isEmpty))
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func fill(_ plane: Int) -> UInt8 { UInt8(0x11 * (plane + 1)) }

@@ -4,6 +4,7 @@
 #include "XusbPorts.h"
 #include "XusbSleepwalk.h"
 #include "../../kits/SwitchCAR/SwitchPMC.h"
+#include "../../kits/SwitchCAR/SwitchPadctl.h"
 #include <IOKit/IOLib.h>
 
 namespace xhost {
@@ -13,16 +14,23 @@ namespace xhost {
 // detectors up, then the pad's electrical control to the PMC, the trigger on any line change and the wake on.
 bool Controller::armRemoteWake(unsigned port)
 {
-    const uint32_t id =
-        switch_mmio_read32(padctl, XUSB_USB2_VBUS_ID) & (XUSB_VBUS_ID_ID_SRC_OVR | XUSB_VBUS_ID_ID_MASK);
-    if (!isPowered || !port || id != (XUSB_VBUS_ID_ID_SRC_OVR | XUSB_VBUS_ID_ID_GROUNDED))
-        return false;  // the pad is not in the host role (setHostRole grounds the ID override): not ours to hand over
-    const uint32_t portsc = xhci(xhci_portsc_offset(capLength(), port));
-    if (!(portsc & XHCI_PORTSC_CCS))
+    if (!port)
+        return false;
+    uint32_t bias = 0;
+    uint32_t otg = 0;
+    {
+        const SwitchPadctlLocked locked;
+        const uint32_t id =
+            switch_mmio_read32(padctl, XUSB_USB2_VBUS_ID) & (XUSB_VBUS_ID_ID_SRC_OVR | XUSB_VBUS_ID_ID_MASK);
+        if (id != (XUSB_VBUS_ID_ID_SRC_OVR | XUSB_VBUS_ID_ID_GROUNDED))
+            return false;  // the pad is not in the host role (setHostRole grounds the ID override): not ours to hand over
+        bias = switch_mmio_read32(padctl, XUSB_PADCTL_USB2_BIAS_PAD_CTL1);
+        otg = switch_mmio_read32(padctl, XUSB_PADCTL_USB2_OTG_PAD0_CTL1);
+    }
+    uint32_t portsc = 0;
+    if (!readPortsc(port, &portsc) || !(portsc & XHCI_PORTSC_CCS))
         return false;
     const enum xusb_utmi_speed speed = xusb_utmi_speed(portsc);
-    const uint32_t bias = switch_mmio_read32(padctl, XUSB_PADCTL_USB2_BIAS_PAD_CTL1);
-    const uint32_t otg = switch_mmio_read32(padctl, XUSB_PADCTL_USB2_OTG_PAD0_CTL1);
     switch_pmc_rmw(XUSB_PMC_UTMIP_SLEEP_CFG, XUSB_SLEEP_MASTER_ENABLE, 0);
     switch_pmc_rmw(XUSB_PMC_UTMIP_MASTER_CONFIG, 0, XUSB_MASTER_CONFIG_PWR);
     switch_pmc_rmw(XUSB_PMC_USB_DEBOUNCE_DEL, XUSB_DEBOUNCE_LINE_MASK, XUSB_DEBOUNCE_LINE_TWO);

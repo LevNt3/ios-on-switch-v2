@@ -9,25 +9,8 @@ import XCTest
 /// answers for the probes whose reference is an Apple GPU (which E4 model, d17's second pass, the sRGB and unorm16
 /// rules). Their verdicts here are INCONCLUSIVE, since nothing runs on the driver.
 final class X1ProbeTests: XCTestCase {
-    private func makeGPU() throws -> GPU {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "")
-            + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "X1Probes.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let options = MTLCompileOptions()
-        options.fastMathEnabled = false
-        let library = try device.makeLibrary(source: sources.joined(separator: "\n"), options: options)
-        return GPU(device: device, queue: queue, library: library)
-    }
-
-    /// Runs `body` and checks that every count it judges by is zero on this Mac: its reference is Apple's. A count's
-    /// <prefix>_flushed part is what Apple's G13 does and G16 does not (X1ConversionProbes.flushedSubnormal).
     private func check(_ name: String, _ body: (GPU) async throws -> ProbeFinding) async throws {
-        let gpu = try makeGPU()
+        let gpu = try HostFacts.makeGPU(shaders: ["HWTest.metal", "X1Probes.metal"], strictMath: true)
         let host = HostFacts.fields(gpu.device)
         let finding = try await body(gpu)
         let fields = finding.metrics.ordered.map { "\($0.0)=\($0.1.logText)" }.joined(separator: " ")

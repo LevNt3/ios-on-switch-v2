@@ -1,0 +1,35 @@
+# User-space IOKit media engine client transport, handle-to-VA map, and async Mach-port completion listener.
+#
+#   bazel test //kits/SwitchMediaClient/test:all
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//bazel/lint:defs.bzl", "lint_files")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+)
+
+cc_library(
+    name = "switch_media_client",
+    srcs = [
+        "SwitchMediaClient.c",
+        "SwitchMediaListener.c",
+    ],
+    hdrs = [
+        "SwitchMediaClient.h",
+        "SwitchMediaListener.h",
+    ],
+    deps = ["//kits/SwitchRefusal:switch_refusal"],
+)

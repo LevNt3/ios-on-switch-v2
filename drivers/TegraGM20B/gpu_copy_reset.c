@@ -10,6 +10,8 @@
 #if TGM_DEBUG_PROBES
 #define COPY_RESET_LOOKING \
 	100 /* internal: a work item is looking at the copy engine; answered as InFlight */
+#define COPY_RESET_LOOKING_DONE \
+	101 /* internal: the present completed while the work item was looking */
 
 /* ArmAgain's steps: its first cut to come, then its long redo's (tgm_copy_reset_again_take) */
 enum {
@@ -52,18 +54,29 @@ static void copy_reset_mark(void)
 static void copy_reset_work(void *unused)
 {
 	u32 status = 0;
-	int looking = COPY_RESET_LOOKING;
 	const int reset =
 		tgm_recover_copy_reset((int)tgm_present.chan->chid, copy_reset_mark, &status);
 	int second = AGAIN_REDO;
+	int cur = __atomic_load_n(&copy_reset.state, __ATOMIC_ACQUIRE);
 
 	(void)unused;
-	__atomic_compare_exchange_n(&copy_reset.again, &second, AGAIN_OFF, false, __ATOMIC_SEQ_CST,
-				    __ATOMIC_RELAXED);
+	if (reset)
+		__atomic_compare_exchange_n(&copy_reset.again, &second, AGAIN_OFF, false,
+					    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 	WRITE_ONCE(copy_reset.engine_status, status);
-	__atomic_compare_exchange_n(&copy_reset.state, &looking,
-				    reset ? TegraGM20BCopyResetReset : TegraGM20BCopyResetInFlight,
-				    false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+	for (;;) {
+		int next = 0;
+		if (cur == COPY_RESET_LOOKING) {
+			next = reset ? TegraGM20BCopyResetReset : TegraGM20BCopyResetInFlight;
+		} else if (cur == COPY_RESET_LOOKING_DONE) {
+			next = reset ? TegraGM20BCopyResetDone : TegraGM20BCopyResetMissed;
+		} else {
+			break;
+		}
+		if (__atomic_compare_exchange_n(&copy_reset.state, &cur, next, false,
+						__ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+			break;
+	}
 }
 
 int tgm_copy_reset_armed(void)
@@ -110,15 +123,24 @@ int tgm_copy_reset_again_take(void)
 /* The display's completion of a present: the armed one's, reset under it or not (one present is in flight at a time). */
 void tgm_copy_reset_presented(int status)
 {
-	int reset = TegraGM20BCopyResetReset;
-	int in_flight = TegraGM20BCopyResetInFlight;
+	int cur = __atomic_load_n(&copy_reset.state, __ATOMIC_ACQUIRE);
 
 	WRITE_ONCE(copy_reset.status, status);
-	if (!__atomic_compare_exchange_n(&copy_reset.state, &reset, TegraGM20BCopyResetDone, false,
-					 __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-		__atomic_compare_exchange_n(&copy_reset.state, &in_flight,
-					    TegraGM20BCopyResetMissed, false, __ATOMIC_SEQ_CST,
-					    __ATOMIC_RELAXED);
+	for (;;) {
+		int next = 0;
+		if (cur == TegraGM20BCopyResetReset) {
+			next = TegraGM20BCopyResetDone;
+		} else if (cur == TegraGM20BCopyResetInFlight) {
+			next = TegraGM20BCopyResetMissed;
+		} else if (cur == COPY_RESET_LOOKING) {
+			next = COPY_RESET_LOOKING_DONE;
+		} else {
+			break;
+		}
+		if (__atomic_compare_exchange_n(&copy_reset.state, &cur, next, false,
+						__ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE))
+			break;
+	}
 }
 
 int tgm_copy_reset_call(const struct TegraGM20BAbiCopyReset *in,
@@ -148,7 +170,9 @@ int tgm_copy_reset_call(const struct TegraGM20BAbiCopyReset *in,
 					    false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 	}
 	state = __atomic_load_n(&copy_reset.state, __ATOMIC_ACQUIRE);
-	reply->state = state == COPY_RESET_LOOKING ? TegraGM20BCopyResetInFlight : state;
+	reply->state = (state == COPY_RESET_LOOKING || state == COPY_RESET_LOOKING_DONE)
+			       ? TegraGM20BCopyResetInFlight
+			       : state;
 	reply->status = READ_ONCE(copy_reset.status);
 	reply->engine_status = READ_ONCE(copy_reset.engine_status);
 	reply->redone = __atomic_load_n(&copy_reset.redone, __ATOMIC_RELAXED);

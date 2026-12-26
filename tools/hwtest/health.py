@@ -1,11 +1,12 @@
 """What a boot did besides HW Test's run, from the card's Data volume: crash reports, saved panics, pairing records."""
 
 import json
-import plistlib
 import re
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
+
+from tools.common import files
 
 CRASH, JETSAM = '309', '298'
 # A Core Animation client that aborted in +[CADisplay displays]: the display list it expected was not there.
@@ -76,11 +77,7 @@ def pairing(data: Path) -> int:
     return sum(len(list((data / folder).glob('*.plist'))) for folder in PAIR_RECORDS if (data / folder).is_dir())
 
 
-def plist(path: Path) -> dict:
-    try:
-        return plistlib.loads(path.read_bytes())
-    except (OSError, plistlib.InvalidFileException, ValueError):
-        return {}
+plist = files.read_plist
 
 
 def apps(data: Path) -> dict:

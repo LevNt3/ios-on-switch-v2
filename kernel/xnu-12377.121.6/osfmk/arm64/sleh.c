@@ -2851,29 +2851,7 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
 
 extern int switch_user_cache_maintenance(user_addr_t va, vm_size_t len, uint32_t op);
 
-/*
- * libsystem_platform's _sys_icache_invalidate (21H461), from its IC IVAU to the loop exit. x9 is the current 64-byte
- * line and x10 the negated number of lines left, counted up to zero; x2/x3 only pace extra DSBs for CPU families on a
- * list and are dead after the loop. Its IC IVAU is the only EL0 cache maintenance instruction anywhere in the 21H461
- * shared cache, so maintaining the rest of the range in this one trap makes every JIT publish cost one trap rather
- * than one per line.
- */
-static const uint32_t switch_sys_icache_invalidate_loop[] = {
-	0xd50b7529, /* ic   ivau, x9 */
-	0x91010129, /* add  x9, x9, #0x40 */
-	0xf1000442, /* subs x2, x2, #1 */
-	0x54000081, /* b.ne +0x10 */
-	0xb4000103, /* cbz  x3, +0x20 */
-	0xd5033b9f, /* dsb  ish */
-	0xd2800282, /* mov  x2, #0x14 */
-	0xb100054a, /* adds x10, x10, #1 */
-	0x54ffff01, /* b.ne -0x20 (the ic ivau) */
-	0xd5033b9f, /* dsb  ish: loop exit */
-};
-#define SWITCH_ICACHE_LOOP_EXIT  (9 * sizeof(uint32_t))
-#define SWITCH_ICACHE_LOOP_LINE  64
-/* Lines maintained per trap (256 KiB): a longer range resumes at the IC IVAU and traps again, so it stays killable. */
-#define SWITCH_ICACHE_LOOP_CHUNK 4096
+#include <switch/icache_loop.h>
 
 /* One kernel log line the first time each path runs, so a boot log shows the JIT publishes being completed. */
 static bool switch_ucm_noted_loop, switch_ucm_noted_single;
@@ -2896,8 +2874,8 @@ static bool
 switch_user_icache_loop(arm_saved_state_t *state)
 {
 	uint32_t           code[sizeof(switch_sys_icache_invalidate_loop) / sizeof(uint32_t)];
-	const int64_t      left = (int64_t)get_saved_state_reg(state, 10);
-	const uint64_t     line = (uint64_t)get_saved_state_reg(state, 9);
+	const int64_t      left = (int64_t)get_saved_state_reg(state, SWITCH_ICACHE_LOOP_COUNT_REG);
+	const uint64_t     line = (uint64_t)get_saved_state_reg(state, SWITCH_ICACHE_LOOP_LINE_REG);
 	const user_addr_t  pc   = get_saved_state_pc(state);
 	task_t             task = current_task();
 	vm_shared_region_t cached_sr;
@@ -2938,8 +2916,8 @@ switch_user_icache_loop(arm_saved_state_t *state)
 		return false;
 	}
 	switch_ucm_note(&switch_ucm_noted_loop, "sys_icache_invalidate completed with DC CVAU (lines)", state, lines);
-	set_user_saved_state_reg(state, 9, (register_t)(line + lines * SWITCH_ICACHE_LOOP_LINE));
-	set_user_saved_state_reg(state, 10, (register_t)(left + (int64_t)lines));
+	set_user_saved_state_reg(state, SWITCH_ICACHE_LOOP_LINE_REG, (register_t)(line + lines * SWITCH_ICACHE_LOOP_LINE));
+	set_user_saved_state_reg(state, SWITCH_ICACHE_LOOP_COUNT_REG, (register_t)(left + (int64_t)lines));
 	if (left + (int64_t)lines == 0) {
 		/* Leave as the last "adds x10, x10, #1" (-1 + 1) would: Z and C set, then fall out of the loop. */
 		set_user_saved_state_cpsr(state,
@@ -2975,7 +2953,7 @@ switch_user_cache_maintenance_trap(arm_saved_state_t *state, uint32_t esr)
 		return false;
 	}
 
-	if (op == SWITCH_UCM_SYNC_I && rt == 9 && switch_user_icache_loop(state)) {
+	if (op == SWITCH_UCM_SYNC_I && rt == SWITCH_ICACHE_LOOP_LINE_REG && switch_user_icache_loop(state)) {
 		return true;
 	}
 

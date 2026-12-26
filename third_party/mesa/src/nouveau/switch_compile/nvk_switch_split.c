@@ -8,6 +8,7 @@
  */
 
 #include "nvk_switch_split.h"
+#include "nvk_switch_split_private.h"
 
 #include "nvk_descriptor_types.h"
 #include "nvk_shader.h"
@@ -103,10 +104,7 @@ fill_qmd(const struct switch_nvk_target *t, struct switch_nvk_split *split)
 static bool
 wins(const struct nak_shader_info *whole, const struct nak_shader_info *part)
 {
-   return part->num_instrs < whole->num_instrs &&
-          part->num_static_cycles <= whole->num_static_cycles &&
-          part->num_gprs <= whole->num_gprs &&
-          part->slm_size <= whole->slm_size;
+   return switch_split_wins(whole, part);
 }
 
 /* The pixels from which a draw's saving covers what its split adds */

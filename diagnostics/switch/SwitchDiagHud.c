@@ -21,7 +21,9 @@ static volatile uint32_t *framebuffer;
 #define CONSOLE_ROWS    24u
 #define CONSOLE_COLUMNS 104u
 static char console_lines[CONSOLE_ROWS][CONSOLE_COLUMNS + 1];
+static char console_snapshot[CONSOLE_ROWS][CONSOLE_COLUMNS + 1];
 static unsigned console_enabled, console_busy, console_head, console_column, console_used;
+static unsigned console_render_busy, stage_render_busy;
 static uint64_t console_last_draw;
 static unsigned hud_hidden;
 
@@ -57,15 +59,16 @@ static void hex_line(unsigned y, const char *label, uint64_t value)
 
 int switch_diag_console_active(void)
 {
-    return console_enabled && switch_diag_record.ready && !switch_diag_record.panicked;
+    return console_enabled && __atomic_load_n(&switch_diag_record.ready, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE);
 }
 
 void switch_diag_graphics_takeover(void)
 {
     boolean_t previous = ml_set_interrupts_enabled(FALSE);
-    if (!switch_diag_record.panicked && framebuffer) {
-        hud_hidden = 1;
-        switch_diag_record.ready = 0;
+    if (!__atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE) && framebuffer) {
+        __atomic_store_n(&hud_hidden, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&switch_diag_record.ready, 0u, __ATOMIC_RELEASE);
     }
     (void)ml_set_interrupts_enabled(previous);
 }
@@ -73,9 +76,10 @@ void switch_diag_graphics_takeover(void)
 void switch_diag_graphics_release(void)
 {
     boolean_t previous = ml_set_interrupts_enabled(FALSE);
-    if (hud_hidden && !switch_diag_record.panicked) {
-        hud_hidden = 0;
-        switch_diag_record.ready = 1;
+    if (__atomic_load_n(&hud_hidden, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&hud_hidden, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&switch_diag_record.ready, 1u, __ATOMIC_RELEASE);
     }
     (void)ml_set_interrupts_enabled(previous);
 }
@@ -87,21 +91,37 @@ static void console_blank(unsigned row)
     console_lines[row][CONSOLE_COLUMNS] = 0;
 }
 
-/* Called with interrupts disabled on the already-required single CPU. */
-static void console_flush(void)
+static int console_snapshot_locked(unsigned *snap_used)
 {
+    if (__atomic_load_n(&console_render_busy, __ATOMIC_ACQUIRE))
+        return 0;
     uint64_t now = 0;
     uint64_t freq = 0;
     __asm__ volatile("mrs %0,cntpct_el0" : "=r"(now));
     __asm__ volatile("mrs %0,cntfrq_el0" : "=r"(freq));
     if (console_last_draw && freq && now - console_last_draw < freq / 5)
-        return;
+        return 0;
     console_last_draw = now;
-    unsigned first = console_used == CONSOLE_ROWS ? (console_head + 1) % CONSOLE_ROWS : 0;
+    __atomic_store_n(&console_render_busy, 1u, __ATOMIC_RELEASE);
+    const unsigned used = console_used;
+    const unsigned first = used == CONSOLE_ROWS ? (console_head + 1) % CONSOLE_ROWS : 0;
+    for (unsigned row = 0; row < used; row++) {
+        const char *src = console_lines[(first + row) % CONSOLE_ROWS];
+        for (unsigned col = 0; col <= CONSOLE_COLUMNS; col++)
+            console_snapshot[row][col] = src[col];
+    }
+    *snap_used = used;
+    return 1;
+}
+
+static void console_render_snapshot(unsigned snap_used)
+{
     for (unsigned row = 0; row < CONSOLE_ROWS; row++) {
-        const char *line = row < console_used ? console_lines[(first + row) % CONSOLE_ROWS] : NULL;
-        if (line) {
-            text(180 + row * 20, line, CONSOLE_COLUMNS + 1, SWITCH_WHITE);
+        if (__atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&hud_hidden, __ATOMIC_ACQUIRE))
+            break;
+        if (row < snap_used) {
+            text(180 + row * 20, console_snapshot[row], CONSOLE_COLUMNS + 1, SWITCH_WHITE);
         } else {
             for (unsigned y = 180 + row * 20; y < 194 + row * 20; y++) {
                 for (unsigned x = 16; x < 1264; x++)
@@ -110,12 +130,22 @@ static void console_flush(void)
         }
     }
     sync_pixels();
+    __atomic_store_n(&console_render_busy, 0u, __ATOMIC_RELEASE);
+}
+
+static void console_flush(void)
+{
+    unsigned snap_used = 0;
+    if (console_snapshot_locked(&snap_used))
+        console_render_snapshot(snap_used);
 }
 
 void switch_diag_console_putc(char c)
 {
     if (!switch_diag_console_active())
         return;
+    int do_flush = 0;
+    unsigned snap_used = 0;
     boolean_t previous = ml_set_interrupts_enabled(FALSE);
     if (console_busy) {
         (void)ml_set_interrupts_enabled(previous);
@@ -129,7 +159,7 @@ void switch_diag_console_putc(char c)
                 console_used++;
             console_blank(console_head);
             console_column = 0;
-            console_flush();
+            do_flush = console_snapshot_locked(&snap_used);
         }
         if (c != '\n') {
             if (c == '\b') {
@@ -145,6 +175,8 @@ void switch_diag_console_putc(char c)
     }
     console_busy = 0;
     (void)ml_set_interrupts_enabled(previous);
+    if (do_flush)
+        console_render_snapshot(snap_used);
 }
 
 void switch_diag_process_event(int pid, const char *name, const char *event, int status)
@@ -179,21 +211,43 @@ void switch_diag_hud_init(const boot_args *args, int cpus)
 
 void switch_diag_stage(const char *message)
 {
-    if (!switch_diag_record.ready || switch_diag_record.panicked)
+    if (!__atomic_load_n(&switch_diag_record.ready, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE))
         return;
+    char stage_copy[sizeof(switch_diag_record.stage)];
     boolean_t previous = ml_set_interrupts_enabled(FALSE);
+    if (!__atomic_load_n(&switch_diag_record.ready, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE)) {
+        (void)ml_set_interrupts_enabled(previous);
+        return;
+    }
     unsigned n = 0;
-    for (; message[n] && n < sizeof(switch_diag_record.stage) - 1; ++n)
+    for (; message[n] && n < sizeof(switch_diag_record.stage) - 1; ++n) {
         switch_diag_record.stage[n] = message[n];
+        stage_copy[n] = message[n];
+    }
     switch_diag_record.stage[n] = 0;
+    stage_copy[n] = 0;
     ++switch_diag_record.stages;
+    const int can_draw = !__atomic_load_n(&stage_render_busy, __ATOMIC_ACQUIRE);
+    if (can_draw)
+        __atomic_store_n(&stage_render_busy, 1u, __ATOMIC_RELEASE);
+    (void)ml_set_interrupts_enabled(previous);
+    if (!can_draw)
+        return;
     for (unsigned y = 100; y < 120; ++y) {
+        if (__atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&hud_hidden, __ATOMIC_ACQUIRE))
+            break;
         for (unsigned x = 16; x < 1264; ++x)
             switch_diag_pixel(framebuffer, x, y, SWITCH_BACKGROUND);
     }
-    text(100, switch_diag_record.stage, sizeof(switch_diag_record.stage), SWITCH_GREEN);
-    sync_pixels();
-    (void)ml_set_interrupts_enabled(previous);
+    if (!__atomic_load_n(&switch_diag_record.panicked, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&hud_hidden, __ATOMIC_ACQUIRE)) {
+        text(100, stage_copy, sizeof(stage_copy), SWITCH_GREEN);
+        sync_pixels();
+    }
+    __atomic_store_n(&stage_render_busy, 0u, __ATOMIC_RELEASE);
 }
 
 __attribute__((no_stack_protector)) void switch_diag_hud_panic(const char *format, va_list *args, unsigned long caller)

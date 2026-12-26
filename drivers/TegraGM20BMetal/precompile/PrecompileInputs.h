@@ -13,6 +13,14 @@
 #include <unistd.h>
 #include "MetallibEntries.h"
 #include "MetallibSlice.h"
+#import "../TegraGM20BMetalPipelineKey.h"
+
+#ifndef GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+#define GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+@protocol GM20BSealedLibraryDevice <NSObject>
+- (id<MTLLibrary>)newSealedLibraryWithURL:(NSURL *)url error:(NSError **)error;
+@end
+#endif
 
 namespace precompile {
 
@@ -34,23 +42,7 @@ static std::vector<std::string> split(const std::string &s, const std::string &b
 // "name:type:hex" or "#index:type:hex" items (the journal's constants text) into constant values.
 static MTLFunctionConstantValues *constants(const std::vector<std::string> &items)
 {
-    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
-    for (const std::string &item : items) {
-        size_t a = item.rfind(':'), b = a == std::string::npos ? a : item.rfind(':', a - 1);
-        if (a == std::string::npos || b == std::string::npos)
-            continue;
-        std::string name = item.substr(0, b), type = item.substr(b + 1, a - b - 1), hex = item.substr(a + 1);
-        uint8_t bytes[64] = {};
-        for (size_t i = 0; i + 1 < hex.size() && i / 2 < sizeof bytes; i += 2)
-            bytes[i / 2] = (uint8_t)strtoul(hex.substr(i, 2).c_str(), nullptr, 16);
-        if (name[0] == '#')
-            [v setConstantValue:bytes
-                           type:(MTLDataType)atoi(type.c_str())
-                        atIndex:strtoul(name.c_str() + 1, nullptr, 10)];
-        else
-            [v setConstantValue:bytes type:(MTLDataType)atoi(type.c_str()) withName:@(name.c_str())];
-    }
-    return v;
+    return gm20b::parseFunctionConstants(items);
 }
 
 static const std::string kQuartzCore = "/System/Library/Frameworks/QuartzCore.framework/default.metallib";
@@ -119,7 +111,10 @@ static Library &library(const std::string &file)
     Library &l = gLibraries[file];
     NSError *error = nil;
     if (access(file.c_str(), R_OK) == 0) {
-        l.library = [gDevice newLibraryWithURL:[NSURL fileURLWithPath:@(file.c_str())] error:&error];
+        NSURL *url = [NSURL fileURLWithPath:@(file.c_str())];
+        l.library = [gDevice respondsToSelector:@selector(newSealedLibraryWithURL:error:)]
+                        ? [(id<GM20BSealedLibraryDevice>)gDevice newSealedLibraryWithURL:url error:&error]
+                        : [gDevice newLibraryWithURL:url error:&error];
         if (!l.library)
             fprintf(stderr, "library %s: %s\n", file.c_str(), error.localizedDescription.UTF8String);
         else

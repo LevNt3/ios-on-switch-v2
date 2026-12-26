@@ -51,19 +51,24 @@ py_library(
     deps = [":lib"],
 )
 
-py_test(
-    name = "app_journal_test",
-    size = "small",
-    srcs = ["app_journal_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "compiler_inputs_test",
-    size = "small",
-    srcs = ["compiler_inputs_test.py"],
-    deps = [":deploy"],
-)
+[
+    py_test(
+        name = name + "_test",
+        size = "small",
+        srcs = [name + "_test.py"],
+        deps = [dep],
+    )
+    for name, dep in [
+        ("app_journal", ":lib"),
+        ("compiler_inputs", ":deploy"),
+        ("data_owner", ":deploy"),
+        ("deploy_tail", ":deploy"),
+        ("fileprovider_bookmark", ":lib"),
+        ("ssh_keys", ":lib"),
+        ("system_apps", ":lib"),
+        ("system_update", ":deploy"),
+    ]
+]
 
 py_test(
     name = "deploy_test",
@@ -72,13 +77,6 @@ py_test(
         ":deploy",
         ":lib",
     ],
-)
-
-py_test(
-    name = "deploy_tail_test",
-    size = "small",
-    srcs = ["deploy_tail_test.py"],
-    deps = [":deploy"],
 )
 
 py_test(
@@ -92,13 +90,6 @@ py_test(
         ":lib",
         "//tools/gpu:stage_format",
     ],
-)
-
-py_test(
-    name = "fileprovider_bookmark_test",
-    size = "small",
-    srcs = ["fileprovider_bookmark_test.py"],
-    deps = [":lib"],
 )
 
 py_binary(
@@ -119,32 +110,4 @@ lint_test(
         "ruff",
         "ruff_format",
     ],
-)
-
-py_test(
-    name = "ssh_keys_test",
-    size = "small",
-    srcs = ["ssh_keys_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "system_apps_test",
-    size = "small",
-    srcs = ["system_apps_test.py"],
-    deps = [":lib"],
-)
-
-py_test(
-    name = "data_owner_test",
-    size = "small",
-    srcs = ["data_owner_test.py"],
-    deps = [":deploy"],
-)
-
-py_test(
-    name = "system_update_test",
-    size = "small",
-    srcs = ["system_update_test.py"],
-    deps = [":deploy"],
 )

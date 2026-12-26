@@ -35,16 +35,20 @@ exports_files(glob(
 ios_binary(
     name = "SwitchInstallPolicy",
     srcs = [
+        "AdHocSign.mm",
         "BundleDiscovery.mm",
         "CapabilityPolicy.mm",
         "EntitlementDER.mm",
+        "MachOSignature.mm",
         "SwitchInstallPolicy.mm",
     ],
     out = "build/switch-apps/libSwitchInstallPolicy.dylib",
     hdrs = [
+        "AdHocSign.h",
         "BundleDiscovery.h",
         "CapabilityPolicy.h",
         "EntitlementDER.h",
+        "MachOSignature.h",
         "SwitchInstallPolicy.h",
         "//kernel/switch:include/switch/capabilities.h",
     ] + select({

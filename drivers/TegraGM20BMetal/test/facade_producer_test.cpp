@@ -18,11 +18,6 @@ using namespace harness;
 constexpr MTLPixelFormat kPacked = MTLPixelFormatBGRA8Unorm;
 constexpr float kTriangle[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
 struct Opened {
     id<MTLDevice> device;
     id<MTLRenderPipelineState> state;

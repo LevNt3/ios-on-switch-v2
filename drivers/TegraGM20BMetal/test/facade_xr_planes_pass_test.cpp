@@ -20,17 +20,6 @@ using namespace harness;
 
 constexpr uint32_t kSide = 64;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
-std::string path(id<MTLCommandBuffer> cb)
-{
-    NSString *p = ((NSString * (*)(id, SEL)) objc_msgSend)(cb, sel_registerName("switchMetalPath"));
-    return p.UTF8String ?: "";
-}
-
 id<MTLTexture> planesTexture(id<MTLDevice> device)
 {
     NSMutableArray *planes = [NSMutableArray array];
@@ -194,34 +183,21 @@ std::vector<uint64_t> copiesInto(size_t first, std::vector<uint32_t> *pitches = 
     std::vector<uint64_t> out;
     uint64_t to = 0;
     uint32_t pitch = 0;
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           m = (h & 0xfff) << 2;
-            for (uint32_t k = 0; op != 4 && k < count && i < w.size(); ++k, ++i) {
-                const uint32_t method = op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m;
-                if (subc != kCopySubchannel)
-                    continue;
-                if (method == kOutUpper)
-                    to = (to & 0xffffffffull) | uint64_t(w[i]) << 32;
-                else if (method == kOutLower)
-                    to = (to & ~0xffffffffull) | w[i];
-                else if (method == kPitchOut)
-                    pitch = w[i];
-                else if (method == kLaunchDma) {
-                    out.push_back(to);
-                    if (pitches)
-                        pitches->push_back(pitch);
-                }
-            }
-            if (op == 4 && subc == kCopySubchannel && m == kLaunchDma) {
-                out.push_back(to);
-                if (pitches)
-                    pitches->push_back(pitch);
-            }
+    kernel_model::forEachJobMethod(first, [&](uint32_t subc, uint32_t method, uint32_t v) {
+        if (subc != kCopySubchannel)
+            return;
+        if (method == kOutUpper)
+            to = (to & 0xffffffffull) | uint64_t(v) << 32;
+        else if (method == kOutLower)
+            to = (to & ~0xffffffffull) | v;
+        else if (method == kPitchOut)
+            pitch = v;
+        else if (method == kLaunchDma) {
+            out.push_back(to);
+            if (pitches)
+                pitches->push_back(pitch);
         }
-    }
+    });
     return out;
 }
 

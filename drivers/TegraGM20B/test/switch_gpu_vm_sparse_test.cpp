@@ -112,7 +112,7 @@ TEST_F(VmSparse, APendingSparseRangeWritesNothingUntilInstalled)
 	switch_gpu_vm_unmap(&a, &mapping);
 }
 
-// An Unmap, or the cut of a Map over it, removes sparse PTEs synchronously with no L2 flush
+// An Unmap, or the cut of a Map over it, removes sparse PTEs GPU-ordered with no L2 flush
 // (sparse PTEs back no physical memory) and gives each run's page tables back.
 TEST_F(VmSparse, ItsRemovalIsAnyMappingsRemoval)
 {
@@ -123,6 +123,8 @@ TEST_F(VmSparse, ItsRemovalIsAnyMappingsRemoval)
 	switch_gpu_vm_unmap(&a, &mapping);
 	EXPECT_EQ(mapping, nullptr);
 	EXPECT_EQ(flushes, 0u);
+	EXPECT_EQ(invalidations, 0);
+	EXPECT_EQ(a.tlb.unmap_gen, 1u);
 	ASSERT_EQ(calls.size(), 2 * kRuns.size());
 	for (size_t i = 0; i < kRuns.size(); ++i) {
 		EXPECT_EQ(calls[2 * i].operation, 'u');
@@ -130,7 +132,7 @@ TEST_F(VmSparse, ItsRemovalIsAnyMappingsRemoval)
 		EXPECT_EQ(calls[2 * i + 1].operation, 'p');
 		for (size_t c = 2 * i; c < 2 * i + 2; ++c) {
 			expectRun(calls[c], kRuns[i]);
-			EXPECT_FALSE(calls[c].deferred);
+			EXPECT_TRUE(calls[c].deferred);
 		}
 	}
 }
@@ -170,20 +172,21 @@ TEST_F(VmSparse, ACutBigPageStaysSparseAndItsRestIsWrittenSparseAgain)
 	switch_gpu_vm_unmap(&a, &above);
 }
 
-// One run without page tables refuses the range: the runs written are removed synchronously, and the page tables the
-// failed get dropped inside the GPU-ordered scope (no TLB invalidate there) are invalidated before the lock goes.
+// One run without page tables refuses the range: the runs written are removed GPU-ordered and
+// the unmap TLB generation advances instead of polling a synchronous CPU TLB invalidation.
 TEST_F(VmSparse, ARangeThatCannotGetItsPageTablesIsRefusedWhole)
 {
 	failGet = 1;
 	switch_gpu_mapping *mapping = nullptr;
 	EXPECT_EQ(switch_gpu_vm_sparse(&a, kVa, kRange, 1, &mapping), -ENOMEM);
 	EXPECT_EQ(mapping, nullptr);
-	EXPECT_EQ(invalidations, 1);
+	EXPECT_EQ(invalidations, 0);
+	EXPECT_EQ(a.tlb.unmap_gen, 2u);
 	const std::vector<char> operations = {'g', 'u', 'g', 'g', 'u', 'u', 'p', 'u', 'p'};
 	ASSERT_EQ(calls.size(), operations.size());
 	for (size_t i = 0; i < calls.size(); ++i) {
 		EXPECT_EQ(calls[i].operation, operations[i]);
-		EXPECT_EQ(calls[i].deferred, i < 5);
+		EXPECT_TRUE(calls[i].deferred);
 	}
 	expectRun(calls[5], kRuns[0]);
 	expectRun(calls[7], kRuns[2]);
@@ -206,7 +209,8 @@ TEST_F(VmSparse, APreparedMapThatCannotGetItsPageTablesInvalidatesThem)
 	ASSERT_EQ(switch_gpu_vm_prepare(&a, 0x40000000, memory.bytes, &memory, 0, 0, &mapping), 0);
 	failGet = 0;
 	EXPECT_EQ(switch_gpu_vm_install(&a, mapping, &memory, 0, 0, 0), -ENOMEM);
-	EXPECT_EQ(invalidations, 1);
+	EXPECT_EQ(invalidations, 0);
+	EXPECT_EQ(a.tlb.unmap_gen, 1u);
 	EXPECT_EQ(mapping->count, 0u);
 	switch_gpu_vm_unmap(&a, &mapping);
 }

@@ -21,6 +21,7 @@ struct switch_gm20b_iterated_program {
     const uint32_t *program;  // LOAD_ITERATED_BLEND_INSTRUCTION words
     uint32_t count;           // 1 .. SWITCH_GM20B_ITERATED_BLEND_MAX_PROGRAM
     bool alpha;               // the program writes alpha too (ALPHA_ENABLE); else the common block's alpha blend does
+    bool noop_zero_source;    // S=(0,0,0,0) leaves D unchanged (SET_ITERATED_BLEND_OPTIMIZATION NOOP_SOURCE_RGBA_0000)
     struct switch_gm20b_blend_state common;  // the blend NVN pairs with the program, in the common (global) block
     const uint16_t *constants;               // half-float bits, R G B of constant 0 then 1 ...
     uint32_t constant_count;

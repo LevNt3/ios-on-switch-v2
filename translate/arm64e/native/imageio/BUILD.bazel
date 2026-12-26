@@ -1,0 +1,393 @@
+load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//bazel/lint:defs.bzl", "lint_files")
+load(
+    "//translate/arm64e/native:defs.bzl",
+    "a64x_dsc_splice",
+    "a64x_dsc_splice_bundle",
+    "a64x_py_gen",
+    "a64x_splice_host_test",
+    "a64x_splice_objs",
+    "repo_root",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBJPEG_ROOT = repo_root("@libjpeg_turbo_src//:all")
+
+_LIBWEBP_ROOT = repo_root("@libwebp_src//:all")
+
+_IMAGEIO = "/System/Library/Frameworks/ImageIO.framework/ImageIO"
+
+# Rewrite #include "../pngpriv.h" to #include "pngpriv.h" so upstream libpng
+# filter_neon_intrinsics.c compiles directly against png_config/pngpriv.h.
+expand_template(
+    name = "png_filter_neon_gen",
+    out = "png_gen/filter_neon_intrinsics.c",
+    substitutions = {'#include "../pngpriv.h"': '#include "pngpriv.h"'},
+    template = "@libpng_src//:arm/filter_neon_intrinsics.c",
+)
+
+py_binary(
+    name = "webp_clean_gen_tool",
+    srcs = ["webp_clean_gen.py"],
+    main = "webp_clean_gen.py",
+)
+
+# Strip InitNEON global-table registration from upstream libwebp NEON DSP files
+# and replace VP8LPredictorsAdd_C[k] function-pointer table indexing with a
+# direct switch call so zero writable or pointer-table data sections exist.
+a64x_py_gen(
+    name = "webp_clean_gen",
+    srcs = [
+        "@libwebp_src//:src/dsp/alpha_processing_neon.c",
+        "@libwebp_src//:src/dsp/dec_neon.c",
+        "@libwebp_src//:src/dsp/filters_neon.c",
+        "@libwebp_src//:src/dsp/lossless_neon.c",
+        "@libwebp_src//:src/dsp/rescaler_neon.c",
+        "@libwebp_src//:src/dsp/upsampling_neon.c",
+        "@libwebp_src//:src/dsp/yuv_neon.c",
+    ],
+    outs = [
+        "webp_clean/alpha_processing_neon_clean.c",
+        "webp_clean/dec_neon_clean.c",
+        "webp_clean/filters_neon_clean.c",
+        "webp_clean/lossless_neon_clean.c",
+        "webp_clean/rescaler_neon_clean.c",
+        "webp_clean/upsampling_neon_clean.c",
+        "webp_clean/yuv_neon_clean.c",
+    ],
+    tool = ":webp_clean_gen_tool",
+)
+
+a64x_dsc_splice(
+    name = "imageio_png",
+    srcs = [
+        "png_filters.c",
+        ":png_filter_neon_gen",
+    ],
+    hdrs = [
+        "png_config/pngpriv.h",
+    ],
+    copts = [
+        "-fno-math-errno",
+    ],
+    entries = [
+        _IMAGEIO + " - 1878778bc eb010049 _switch_png_filter_sub4",
+        _IMAGEIO + " - 187877a84 a9bf4ff4 _switch_png_filter_avg4",
+        _IMAGEIO + " - 187877da4 d503237f _switch_png_filter_paeth4",
+        _IMAGEIO + " - 18787833c eb010049 _switch_png_filter_up",
+        _IMAGEIO + " - 187878970 b940080a _switch_png_filter_up_32",
+        _IMAGEIO + " - 187878d44 a9be57f6 _switch_png_filter_paeth3_32",
+        _IMAGEIO + " - 18787f3bc 39404c08 _switch_png_filter_paeth_multi",
+        _IMAGEIO + " - 18787f544 39404c08 _switch_png_filter_avg_general",
+        _IMAGEIO + " - 18787f604 39404c0d _switch_png_filter_sub_apple",
+        _IMAGEIO + " - 1878c5260 eb04007f _switch_png_filter_paeth1",
+        _IMAGEIO + " - 187a2c174 eb010049 _switch_png_filter_sub4",
+        _IMAGEIO + " - 187a2c278 eb010049 _switch_png_filter_avg4",
+        _IMAGEIO + " - 187ac5f38 f9400409 _switch_png_filter_sub_general",
+        _IMAGEIO + " - 187ac5f9c f9400408 _switch_png_filter_up",
+        _IMAGEIO + " - 187ad0dd8 a9bc67fa _switch_png_filter_paeth4_32",
+        _IMAGEIO + " - 187ad1248 a9bf4ff4 _switch_png_filter_avg3",
+    ],
+    includes = [
+        "translate/arm64e/native/imageio/png_config",
+    ],
+)
+
+a64x_splice_objs(
+    name = "mem_ops_objs",
+    srcs = ["mem_ops.S"],
+    hdrs = ["//translate/arm64e/native:memset_pattern.h"],
+)
+
+_JPEG_HDRS = [
+    "jpeg_config/jconfig.h",
+    "jpeg_config/jconfigint.h",
+    "jpeg_config/neon-compat.h",
+    "@libjpeg_turbo_src//:src/jchuff.h",
+    "@libjpeg_turbo_src//:src/jdct.h",
+    "@libjpeg_turbo_src//:src/jerror.h",
+    "@libjpeg_turbo_src//:src/jinclude.h",
+    "@libjpeg_turbo_src//:src/jmorecfg.h",
+    "@libjpeg_turbo_src//:src/jpegint.h",
+    "@libjpeg_turbo_src//:src/jpeglib.h",
+    "@libjpeg_turbo_src//:src/jsamplecomp.h",
+    "@libjpeg_turbo_src//:src/jsimd.h",
+    "@libjpeg_turbo_src//:src/jsimddct.h",
+    "@libjpeg_turbo_src//:simd/jsimd.h",
+    "@libjpeg_turbo_src//:simd/arm/align.h",
+    "@libjpeg_turbo_src//:simd/arm/aarch64/jccolext-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jcgryext-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jdcolext-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jdmrgext-neon.c",
+]
+
+_JPEG_SRCS = [
+    "jpeg_color_neon.c",
+    "jpeg_entry.c",
+    "@libjpeg_turbo_src//:simd/arm/jcsample-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jfdctfst-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jfdctint-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jidctfst-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jidctint-neon.c",
+    "@libjpeg_turbo_src//:simd/arm/jidctred-neon.c",
+]
+
+a64x_dsc_splice(
+    name = "imageio_jpeg",
+    srcs = _JPEG_SRCS,
+    hdrs = _JPEG_HDRS,
+    copts = [
+        "-D_FORTIFY_SOURCE=0",
+        "-fno-math-errno",
+        "-mstack-probe-size=1048576",
+    ],
+    entries = [
+        _IMAGEIO + " - 1879632c4 d503237f _switch_jpeg_idct_islow",
+        _IMAGEIO + " - 1879fe014 d503237f _switch_jpeg_idct_ifast",
+        _IMAGEIO + " - 187963f50 d503237f _switch_jpeg_idct_4x4",
+        _IMAGEIO + " - 187964268 f940dc08 _switch_jpeg_idct_2x2",
+        _IMAGEIO + " - 1879d86f8 d503237f _switch_jpeg_fdct_islow",
+        _IMAGEIO + " - 1879e08f0 a9bf4ff4 _switch_jpeg_fdct_ifast",
+        _IMAGEIO + " - 1879c3838 7100049f _switch_jpeg_ycc_rgb_convert",
+        _IMAGEIO + " - 1879c37e0 7100049f _switch_jpeg_gray_rgb_convert",
+        _IMAGEIO + " - 1879c36a4 7100049f _switch_jpeg_dec_rgb_gray_convert",
+        _IMAGEIO + " - 1879c3aec 7100049f _switch_jpeg_ycck_cmyk_convert",
+        _IMAGEIO + " - 1879628b4 7100049f _switch_jpeg_rgb_ycc_convert",
+        _IMAGEIO + " - 187962734 7100049f _switch_jpeg_enc_rgb_gray_convert",
+        _IMAGEIO + " - 1879e2810 b941a40a _switch_jpeg_h2v1_upsample",
+        _IMAGEIO + " - 1879e2864 b941a408 _switch_jpeg_h2v2_upsample",
+        _IMAGEIO + " - 1879bf4e8 f941400b _switch_jpeg_h2v1_merged_upsample",
+        _IMAGEIO + " - 1879bf2f0 f941400b _switch_jpeg_h2v2_merged_upsample",
+        _IMAGEIO + " - 187a0a13c d503237f _switch_jpeg_h2v1_downsample",
+        _IMAGEIO + " - 187a0a4ac d503237f _switch_jpeg_h2v2_downsample",
+    ],
+    extra_objs = [":mem_ops_objs"],
+    includes = [
+        "translate/arm64e/native/imageio/jpeg_config",
+        _LIBJPEG_ROOT,
+    ],
+)
+
+_WEBP_HDRS = [
+    ":webp_clean_gen",
+    "@libwebp_src//:src/dec/common_dec.h",
+    "@libwebp_src//:src/dec/vp8_dec.h",
+    "@libwebp_src//:src/dec/vp8i_dec.h",
+    "@libwebp_src//:src/dec/vp8li_dec.h",
+    "@libwebp_src//:src/dec/webpi_dec.h",
+    "@libwebp_src//:src/dsp/cpu.h",
+    "@libwebp_src//:src/dsp/dsp.h",
+    "@libwebp_src//:src/dsp/lossless.h",
+    "@libwebp_src//:src/dsp/lossless_common.h",
+    "@libwebp_src//:src/dsp/neon.h",
+    "@libwebp_src//:src/dsp/yuv.h",
+    "@libwebp_src//:src/enc/backward_references_enc.h",
+    "@libwebp_src//:src/enc/histogram_enc.h",
+    "@libwebp_src//:src/utils/bit_reader_utils.h",
+    "@libwebp_src//:src/utils/color_cache_utils.h",
+    "@libwebp_src//:src/utils/huffman_utils.h",
+    "@libwebp_src//:src/utils/random_utils.h",
+    "@libwebp_src//:src/utils/rescaler_utils.h",
+    "@libwebp_src//:src/utils/thread_utils.h",
+    "@libwebp_src//:src/utils/utils.h",
+    "@libwebp_src//:src/webp/decode.h",
+    "@libwebp_src//:src/webp/encode.h",
+    "@libwebp_src//:src/webp/format_constants.h",
+    "@libwebp_src//:src/webp/types.h",
+]
+
+a64x_dsc_splice(
+    name = "imageio_webp",
+    srcs = [
+        "webp_dec_entry.c",
+        "webp_lossless_entry.c",
+        "webp_misc_entry.c",
+    ],
+    hdrs = _WEBP_HDRS,
+    copts = [
+        "-Os",
+        "-DNDEBUG",
+        "-D_FORTIFY_SOURCE=0",
+        "-fno-math-errno",
+        "-mstack-probe-size=1048576",
+    ],
+    entries = [
+        # Alpha processing (5)
+        _IMAGEIO + " - 187cbb264 7100047f _switch_webp_apply_alpha_mul",
+        _IMAGEIO + " - 187cbb3dc 7100047f _switch_webp_dispatch_alpha",
+        _IMAGEIO + " - 187cbb4c4 7100047f _switch_webp_dispatch_alpha_to_green",
+        _IMAGEIO + " - 187cbb568 7100047f _switch_webp_extract_alpha",
+        _IMAGEIO + " - 187cbb64c 7100405f _switch_webp_extract_green",
+        # Fancy YUV->RGB upsamplers (7)
+        _IMAGEIO + " - 187cbed54 d503237f _switch_webp_upsample_rgba",
+        _IMAGEIO + " - 187cbf558 d503237f _switch_webp_upsample_bgra",
+        _IMAGEIO + " - 187cbfd5c d503237f _switch_webp_upsample_rgb",
+        _IMAGEIO + " - 187cc0548 d503237f _switch_webp_upsample_bgr",
+        _IMAGEIO + " - 187cc0d34 d503237f _switch_webp_upsample_argb",
+        _IMAGEIO + " - 187cc1538 d503237f _switch_webp_upsample_rgb565",
+        _IMAGEIO + " - 187cc1d98 d503237f _switch_webp_upsample_rgba4444",
+        # VP8L lossless predictors & transforms (23)
+        _IMAGEIO + " - 187cc2784 0d40c800 _switch_webp_pred5",
+        _IMAGEIO + " - 187cc27a0 0d40c800 _switch_webp_pred6",
+        _IMAGEIO + " - 187cc27b8 0d40c800 _switch_webp_pred7",
+        _IMAGEIO + " - 187cc27cc 0d40c800 _switch_webp_pred13",
+        _IMAGEIO + " - 187cc2800 7100105f _switch_webp_pred_add0",
+        _IMAGEIO + " - 187cc2864 7100105f _switch_webp_pred_add1",
+        _IMAGEIO + " - 187cc28e4 7100105f _switch_webp_pred_add2",
+        _IMAGEIO + " - 187cc2948 7100105f _switch_webp_pred_add3",
+        _IMAGEIO + " - 187cc29b0 7100105f _switch_webp_pred_add4",
+        _IMAGEIO + " - 187cc2a18 7100105f _switch_webp_pred_add5",
+        _IMAGEIO + " - 187cc2ad4 7100105f _switch_webp_pred_add6",
+        _IMAGEIO + " - 187cc2b7c 7100105f _switch_webp_pred_add7",
+        _IMAGEIO + " - 187cc2c20 7100105f _switch_webp_pred_add8",
+        _IMAGEIO + " - 187cc2c90 7100105f _switch_webp_pred_add9",
+        _IMAGEIO + " - 187cc2d00 7100105f _switch_webp_pred_add10",
+        _IMAGEIO + " - 187cc2dc8 7100105f _switch_webp_pred_add11",
+        _IMAGEIO + " - 187cc2ec4 7100105f _switch_webp_pred_add12",
+        _IMAGEIO + " - 187cc2fa0 7100105f _switch_webp_pred_add13",
+        _IMAGEIO + " - 187cc30c4 7100403f _switch_webp_bgra_to_rgba",
+        _IMAGEIO + " - 187cc30fc 7100403f _switch_webp_bgra_to_bgr",
+        _IMAGEIO + " - 187cc3124 7100403f _switch_webp_bgra_to_rgb",
+        _IMAGEIO + " - 187cc3158 7100103f _switch_webp_add_green",
+        _IMAGEIO + " - 187cc31a4 7100105f _switch_webp_transform_color_inv",
+        # VP8 lossy transforms, loop filters, intra prediction (36)
+        _IMAGEIO + " - 187cc49e0 d503237f _switch_webp_transform_two",
+        _IMAGEIO + " - 187cc4a40 aa0003e8 _switch_webp_transform_ac3",
+        _IMAGEIO + " - 187cc4b00 4d40c400 _switch_webp_transform_dc",
+        _IMAGEIO + " - 187cc4b50 6d400400 _switch_webp_transform_wht",
+        _IMAGEIO + " - 187cc4c44 d503237f _switch_webp_vfilter16",
+        _IMAGEIO + " - 187cc4d4c d2800009 _switch_webp_vfilter16i",
+        _IMAGEIO + " - 187cc4eac d503237f _switch_webp_hfilter16",
+        _IMAGEIO + " - 187cc5284 6dbe2beb _switch_webp_hfilter16i",
+        _IMAGEIO + " - 187cc55d8 d503237f _switch_webp_vfilter8",
+        _IMAGEIO + " - 187cc577c d280000a _switch_webp_vfilter8i",
+        _IMAGEIO + " - 187cc5930 d503237f _switch_webp_hfilter8",
+        _IMAGEIO + " - 187cc5bb0 fd400000 _switch_webp_hfilter8i",
+        _IMAGEIO + " - 187cc5e1c d2800008 _switch_webp_simple_vfilter16",
+        _IMAGEIO + " - 187cc5eb8 d100080c _switch_webp_simple_hfilter16",
+        _IMAGEIO + " - 187cc6080 d280000a _switch_webp_simple_vfilter16i",
+        _IMAGEIO + " - 187cc6134 d503237f _switch_webp_simple_hfilter16i",
+        _IMAGEIO + " - 187cc6184 fc5e0000 _switch_webp_dc4",
+        _IMAGEIO + " - 187cc61cc d1008408 _switch_webp_tm4",
+        _IMAGEIO + " - 187cc6230 f85df008 _switch_webp_ve4",
+        _IMAGEIO + " - 187cc6264 fc5df000 _switch_webp_rd4",
+        _IMAGEIO + " - 187cc62d4 fc5e0000 _switch_webp_ld4",
+        _IMAGEIO + " - 187cc6310 d2800009 _switch_webp_dc16_topleft",
+        _IMAGEIO + " - 187cc63e0 385df008 _switch_webp_tm16",
+        _IMAGEIO + " - 187cc6480 d2800008 _switch_webp_ve16",
+        _IMAGEIO + " - 187cc64a4 52800208 _switch_webp_he16",
+        _IMAGEIO + " - 187cc64c0 d2800009 _switch_webp_dc16_notop",
+        _IMAGEIO + " - 187cc6584 d2800008 _switch_webp_dc16_noleft",
+        _IMAGEIO + " - 187cc65b4 d2800008 _switch_webp_dc16_notopleft",
+        _IMAGEIO + " - 187cc65d8 d2800008 _switch_webp_dc8uv",
+        _IMAGEIO + " - 187cc6648 d1008408 _switch_webp_tm8uv",
+        _IMAGEIO + " - 187cc66c0 d2800008 _switch_webp_ve8uv",
+        _IMAGEIO + " - 187cc66e4 52800108 _switch_webp_he8uv",
+        _IMAGEIO + " - 187cc6700 d2800008 _switch_webp_dc8uv_notop",
+        _IMAGEIO + " - 187cc6764 d2800008 _switch_webp_dc8uv_noleft",
+        _IMAGEIO + " - 187cc6794 d2800008 _switch_webp_dc8uv_notopleft",
+        _IMAGEIO + " - 187cc67b8 ad400400 _switch_webp_transform_one",
+        # Rescaler (2)
+        _IMAGEIO + " - 187cc6de4 d503237f _switch_webp_rescaler_expand",
+        _IMAGEIO + " - 187cc6fb4 d503237f _switch_webp_rescaler_shrink",
+        # RGB/ARGB -> YUV (5)
+        _IMAGEIO + " - 187cccfc8 71000c7f _switch_webp_convert_rgb_to_y",
+        _IMAGEIO + " - 187ccd13c 71000c7f _switch_webp_convert_bgr_to_y",
+        _IMAGEIO + " - 187ccd2b0 7100205f _switch_webp_convert_argb_to_y",
+        _IMAGEIO + " - 187ccd390 7100407f _switch_webp_convert_argb_to_uv",
+        _IMAGEIO + " - 187ccd480 7100207f _switch_webp_convert_rgba32_to_uv",
+        # Alpha filters (5)
+        _IMAGEIO + " - 187ccdf7c 39400028 _switch_webp_horiz_unfilter",
+        _IMAGEIO + " - 187cce048 b40000c0 _switch_webp_vert_unfilter",
+        _IMAGEIO + " - 187cce0dc d503237f _switch_webp_horiz_filter",
+        _IMAGEIO + " - 187cce1d0 d503237f _switch_webp_vert_filter",
+        _IMAGEIO + " - 187cce2ac d503237f _switch_webp_grad_filter",
+    ],
+    extra_objs = [":mem_ops_objs"],
+    includes = [_LIBWEBP_ROOT],
+)
+
+a64x_dsc_splice(
+    name = "imageio_tiff",
+    srcs = [
+        "tiff_entry.c",
+    ],
+    copts = [
+        "-fno-math-errno",
+    ],
+    entries = [
+        _IMAGEIO + " - 187a3d90c d503237f _switch_tiff_hor_acc8",
+        _IMAGEIO + " - 187a3db48 d503237f _switch_tiff_hor_acc16",
+        _IMAGEIO + " - 187a3dc8c d503237f _switch_tiff_hor_acc32",
+        _IMAGEIO + " - 187a3ddd8 d503237f _switch_tiff_hor_acc64",
+        _IMAGEIO + " - 187a3e09c d503237f _switch_tiff_swab_hor_acc16",
+        _IMAGEIO + " - 187a3e0f8 d503237f _switch_tiff_swab_hor_acc32",
+        _IMAGEIO + " - 187a3e15c d503237f _switch_tiff_swab_hor_acc64",
+        _IMAGEIO + " - 187a3e490 d503237f _switch_tiff_hor_diff8",
+        _IMAGEIO + " - 187a3e638 d503237f _switch_tiff_hor_diff16",
+        _IMAGEIO + " - 187a3e788 d503237f _switch_tiff_hor_diff32",
+        _IMAGEIO + " - 187a3e8e0 d503237f _switch_tiff_hor_diff64",
+        _IMAGEIO + " - 187a3eca8 d503237f _switch_tiff_swab_hor_diff16",
+        _IMAGEIO + " - 187a3ece8 d503237f _switch_tiff_swab_hor_diff32",
+        _IMAGEIO + " - 187a3ed30 d503237f _switch_tiff_swab_hor_diff64",
+        _IMAGEIO + " - 187a9b168 f100043f _switch_tiff_swab_short",
+        _IMAGEIO + " - 187a9b194 f100043f _switch_tiff_swab_triples",
+        _IMAGEIO + " - 187a9b1c0 f100043f _switch_tiff_swab_long",
+        _IMAGEIO + " - 187a9b1f0 f100043f _switch_tiff_swab_long8",
+        _IMAGEIO + " - 187a9b234 f100243f _switch_tiff_reverse_bits",
+        _IMAGEIO + " - 187a55374 d503237f _switch_tiff_packbits_decode",
+    ],
+    extra_objs = [":mem_ops_objs"],
+    imports = [
+        "_switch_tiff_error_ext_r " + _IMAGEIO + " - 187a2dc40 d503237f 0",
+        "_switch_tiff_warning_ext_r " + _IMAGEIO + " - 187a540f8 d503237f 0",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "imageio_gif",
+    srcs = [
+        "gif_entry.c",
+    ],
+    copts = [
+        "-fno-math-errno",
+    ],
+    entries = [
+        _IMAGEIO + " - 187938288 d503237f _switch_gif_decompress_line",
+        _IMAGEIO + " - 187938894 d503237f _switch_gif_decompress_input",
+        _IMAGEIO + " - 187936e54 d503237f _switch_gif_compress_line",
+        _IMAGEIO + " - 1879372c8 d503237f _switch_gif_compress_output",
+        _IMAGEIO + " - 187938a90 d503237f _switch_gif_clear_hash_table",
+        _IMAGEIO + " - 187938acc 4a413029 _switch_gif_insert_hash_table",
+        _IMAGEIO + " - 187938b14 4a413029 _switch_gif_exists_hash_table",
+    ],
+    extra_objs = [":mem_ops_objs"],
+    imports = [
+        "_switch_gif_internal_read " + _IMAGEIO + " - 187938000 f9403808 0",
+        "_switch_gif_buffered_output " + _IMAGEIO + " - 187937408 d503237f 0",
+    ],
+)
+
+a64x_dsc_splice_bundle(
+    name = "imageio_24B119",
+    units = [
+        ":imageio_png",
+        ":imageio_jpeg",
+        ":imageio_webp",
+        ":imageio_tiff",
+        ":imageio_gif",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "imageio_test",
+    srcs = [
+        "imageio_test.cpp",
+        "imageio_webp_test.cpp",
+    ],
+    data = [":imageio_24B119"],
+)

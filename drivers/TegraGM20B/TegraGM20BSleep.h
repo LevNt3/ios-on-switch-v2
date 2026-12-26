@@ -13,6 +13,7 @@ extern "C" {
 
 void tegra_gm20b_suspend(void);
 void tegra_gm20b_resume(void);
+void tegra_gm20b_shutdown(void);
 
 // The display's power, from SwitchBacklight's work loop: off once the panel is dark and the scanout stopped, on as the
 // panel starts to wake. Never waits: the GPU's rail moves on its own thread call (TegraGM20BRail.h), down once the GPU

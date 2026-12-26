@@ -125,3 +125,18 @@ TEST_F(SwitchRegistrationAPI, ExistingBundleUsesTheVersionsNativeUnregistration)
     EXPECT_EQ(switch_test_removed_url, nil);
 #endif
 }
+
+TEST_F(SwitchRegistrationAPI, ClassifiesTransientXPCErrors)
+{
+    NSError *interrupted = [NSError errorWithDomain:NSCocoaErrorDomain code:NSXPCConnectionInterrupted userInfo:nil];
+    NSError *invalid = [NSError errorWithDomain:NSCocoaErrorDomain code:NSXPCConnectionInvalid userInfo:nil];
+    NSError *wrapped = [NSError errorWithDomain:@"com.apple.LaunchServices"
+                                           code:1
+                                       userInfo:@{NSUnderlyingErrorKey : interrupted}];
+    NSError *permanent = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError userInfo:nil];
+    EXPECT_TRUE(switch_app_registration_is_transient_error(interrupted));
+    EXPECT_TRUE(switch_app_registration_is_transient_error(invalid));
+    EXPECT_TRUE(switch_app_registration_is_transient_error(wrapped));
+    EXPECT_FALSE(switch_app_registration_is_transient_error(permanent));
+    EXPECT_FALSE(switch_app_registration_is_transient_error(nil));
+}

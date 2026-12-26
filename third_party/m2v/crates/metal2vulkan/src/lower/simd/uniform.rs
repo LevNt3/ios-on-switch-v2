@@ -67,7 +67,9 @@
 //! most once; its memory is charged to the meter.
 
 use crate::air::abi::{Builtin, ParamRole};
-use crate::air::intrinsics::{AirIntrinsic, GroupOp, GroupScope, LlvmIntrinsic, Sync, ThreadScope};
+use crate::air::intrinsics::{
+    AirIntrinsic, GroupOp, GroupScope, Imageblock, LlvmIntrinsic, Sync, ThreadScope,
+};
 use crate::air::ir::{
     AddrSpace, BlockId, Body, Callee, Const, ConstId, Idx, InstId, InstKind, Type, Value,
 };
@@ -228,6 +230,7 @@ fn per_invocation_arithmetic(callee: &Callee) -> bool {
                 | AirIntrinsic::Pack(_)
                 | AirIntrinsic::BoolReduce(_)
                 | AirIntrinsic::SimdgroupSize(_)
+                | AirIntrinsic::Imageblock(Imageblock::Width | Imageblock::Height)
         ),
         Callee::Llvm { op, .. } => matches!(
             op,
@@ -301,6 +304,79 @@ impl State<'_> {
         }
     }
 
+    fn vec_len(&self, v: Value) -> Option<u32> {
+        let ty = self.e.module.value_ty(self.e.func, v)?;
+        match self.e.module.types().get(ty)? {
+            Type::Vector { len, .. } => Some(u32::from(*len)),
+            _ => None,
+        }
+    }
+
+    fn const_lane(&self, v: Value) -> Option<u32> {
+        let Value::Const(c) = v else {
+            return None;
+        };
+        let k = self.e.module.consts().get(c)?;
+        match k.value {
+            Const::Int(n) => u32::try_from(n).ok(),
+            Const::Null => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Whether an `insertelement` chain defines every lane of its vector from uniform values,
+    /// ignoring any `undef`/`poison` base whose lanes have all been overwritten.
+    fn insert_chain_uniform(&self, mut cur: InstId) -> bool {
+        let Some(inst) = self.body.insts.get(cur) else {
+            return false;
+        };
+        let Some(Type::Vector { len, .. }) = self.e.module.types().get(inst.ty) else {
+            return false;
+        };
+        let len = u32::from(*len);
+        if len == 0 || len > 32 {
+            return false;
+        }
+        let target = if len == 32 {
+            u32::MAX
+        } else {
+            (1u32 << len) - 1
+        };
+        let mut covered = 0u32;
+        for _ in 0..32 {
+            let Some(InstKind::InsertElement { vec, elt, idx }) =
+                self.body.insts.get(cur).map(|x| &x.kind)
+            else {
+                return false;
+            };
+            let Some(lane) = self.const_lane(*idx).filter(|&k| k < len) else {
+                return false;
+            };
+            let bit = 1u32 << lane;
+            if covered & bit == 0 {
+                if self.value_divergent(*elt) {
+                    return false;
+                }
+                covered |= bit;
+            }
+            if covered == target {
+                return true;
+            }
+            match *vec {
+                Value::Inst(prev)
+                    if matches!(
+                        self.body.insts.get(prev).map(|x| &x.kind),
+                        Some(InstKind::InsertElement { .. })
+                    ) =>
+                {
+                    cur = prev;
+                }
+                other => return !self.value_divergent(other),
+            }
+        }
+        false
+    }
+
     /// Whether instruction `i` is divergent under the current facts.
     fn eval(&self, i: InstId) -> bool {
         let Some(inst) = self.body.insts.get(i) else {
@@ -322,7 +398,17 @@ impl State<'_> {
                     || self.value_divergent(*ptr)
             }
             InstKind::Alloca { .. } | InstKind::AtomicRmw { .. } | InstKind::CmpXchg { .. } => true,
-            InstKind::ShuffleVector { mask, .. } if mask.iter().any(Option::is_none) => true,
+            InstKind::InsertElement { .. } => !self.insert_chain_uniform(i),
+            InstKind::ShuffleVector { a, b, mask } => {
+                let Some(a_len) = self.vec_len(*a) else {
+                    return true;
+                };
+                mask.iter().any(|m| match m {
+                    None => true,
+                    Some(idx) if *idx < a_len => self.value_divergent(*a),
+                    Some(_) => self.value_divergent(*b),
+                })
+            }
             InstKind::Call(call) => match simdgroup_collective(&call.callee) {
                 Some(by_lane) if self.among == Among::Simdgroup => {
                     self.block_divergent(self.home_block(i))
@@ -634,7 +720,28 @@ impl<'a> State<'a> {
                     let branch =
                         matches!(inst.kind, InstKind::CondBr { .. } | InstKind::Switch { .. });
                     let already = self.insts.get(i.index()).copied().unwrap_or(true);
-                    if already || !self.eval(i) {
+                    if already {
+                        // A partial `insertelement` from `undef` starts divergent, so when one of
+                        // its inputs turns divergent, propagate along the `vec` spine to later
+                        // `insertelement`s that may have overwritten every lane and started uniform.
+                        if matches!(inst.kind, InstKind::InsertElement { .. }) {
+                            let us: Vec<InstId> = self
+                                .users(i)
+                                .iter()
+                                .copied()
+                                .filter(|&u| {
+                                    matches!(
+                                        body.insts.get(u).map(|x| &x.kind),
+                                        Some(InstKind::InsertElement { vec, .. })
+                                            if *vec == Value::Inst(i)
+                                    )
+                                })
+                                .collect();
+                            self.work.extend(us.into_iter().map(Item::Inst));
+                        }
+                        continue;
+                    }
+                    if !self.eval(i) {
                         continue;
                     }
                     if let Some(d) = self.insts.get_mut(i.index()) {

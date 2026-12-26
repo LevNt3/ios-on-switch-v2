@@ -29,12 +29,10 @@ enum SameBitsCases {
         let target = try gpu.texture(format, side, side)
         let pipeline = try gpu.render(fragment: "solid_fragment", format: state)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                clear: MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
+            ))!
             e.setRenderPipelineState(pipeline)
             GPU.draw(e, corners: leftHalf(z: 0.5), color: SIMD4(0.75, 0.5, 0.25, 1))
             e.endEncoding()
@@ -46,11 +44,13 @@ enum SameBitsCases {
         let rowBytes = 256
         let depth: MTLTexture
         if pitch {
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm, width: side, height: side, mipmapped: false
+            let d = MTLTextureDescriptor.texture2D(
+                .rgba8Unorm,
+                side,
+                side,
+                usage: [.renderTarget, .shaderRead],
+                storage: .shared
             )
-            d.usage = [.renderTarget, .shaderRead]
-            d.storageMode = .shared
             let backing = try gpu.buffer(rowBytes * side)
             guard let t = backing.makeTexture(descriptor: d, offset: 0, bytesPerRow: rowBytes) else {
                 throw TestFailure("no RGBA8Unorm texture over a buffer")
@@ -69,16 +69,13 @@ enum SameBitsCases {
         d.isDepthWriteEnabled = true
         guard let less = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = load ? .load : .clear
-            pass.depthAttachment.clearDepth = 0.5
-            pass.depthAttachment.storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0),
+                depth: depth,
+                depthLoad: load ? .load : .clear,
+                clearDepth: 0.5
+            ))!
             e.setRenderPipelineState(pipeline)
             e.setDepthStencilState(less)
             GPU.draw(e, corners: leftHalf(z: 0.25), color: SIMD4(0.75, 0.5, 0.25, 1))

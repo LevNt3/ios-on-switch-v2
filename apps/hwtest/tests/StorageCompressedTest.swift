@@ -28,9 +28,7 @@ struct StorageCompressedTest: HWTest {
     static let side = 224
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: Self.storageSelector) else {
             return .skip(GM20BFacade.missing("switchMetalProbeStorageCompressed:", on: gpu.device))
         }
@@ -45,29 +43,13 @@ struct StorageCompressedTest: HWTest {
                 _ = facade.perform(Self.storageSelector, with: NSNumber(value: false))
             }
             let target = try await self.target(gpu, facade, plain: arm == "plain")
-            metrics.set("\(arm)_made", comptags(facade, target))
+            metrics.set("\(arm)_made", Self.comptags(facade, target))
             let before = GM20BFacade.counters(of: gpu.device)["fetch_fallback.compressed"] ?? 0
-            let path = try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
-                pass.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-                e.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                for layer in 0 ..< 4 {
-                    var which = SIMD2<UInt32>(UInt32(layer), 1)
-                    e.setFragmentBytes(&which, length: 8, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                }
-                e.endEncoding()
-            }.path
+            let path = try await Self.drawFetchLayers(gpu, target: target, state: state)
             let fallbacks = (GM20BFacade.counters(of: gpu.device)["fetch_fallback.compressed"] ?? 0) - before
             runs[arm] = try await gpu.read(target, bytesPerPixel: 4)
             metrics.set("\(arm)_path", path)
-            metrics.set("\(arm)_compressed", comptags(facade, target))
+            metrics.set("\(arm)_compressed", Self.comptags(facade, target))
             metrics.set("\(arm)_compressed_fallbacks", fallbacks)
         }
         var wrong: [String] = []
@@ -86,9 +68,36 @@ struct StorageCompressedTest: HWTest {
         return wrong.isEmpty ? .pass(metrics) : .fail(wrong.joined(separator: ","), metrics)
     }
 
-    func comptags(_ facade: NSObject, _ texture: MTLTexture) -> Int {
-        let line = facade.perform(Self.factsSelector, with: texture)?.takeUnretainedValue() as? String ?? ""
+    static func comptags(_ facade: NSObject?, _ texture: MTLTexture) -> Int {
+        guard let facade, facade.responds(to: factsSelector) else { return 0 }
+        let line = facade.perform(factsSelector, with: texture)?.takeUnretainedValue() as? String ?? ""
         return line.contains("comptags=1") ? 1 : 0
+    }
+
+    static func drawFetchLayers(
+        _ gpu: GPU, target: MTLTexture, state: MTLRenderPipelineState, indexBuffer: MTLBuffer? = nil
+    ) async throws -> String {
+        try await gpu.run { commands in
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target, clear: MTLClearColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1)
+            ))!
+            e.setRenderPipelineState(state)
+            var corners = GPU.fullScreen
+            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
+            for layer in 0 ..< 4 {
+                var which = SIMD2<UInt32>(UInt32(layer), 1)
+                e.setFragmentBytes(&which, length: 8, index: 0)
+                if let indexBuffer {
+                    e.drawIndexedPrimitives(
+                        type: .triangleStrip, indexCount: 4, indexType: .uint16, indexBuffer: indexBuffer,
+                        indexBufferOffset: 0
+                    )
+                } else {
+                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                }
+            }
+            e.endEncoding()
+        }.path
     }
 
     /// A private target, on compressed memory in the compressed arms (CompressionSettled.remade)

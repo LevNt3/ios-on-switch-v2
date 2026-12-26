@@ -289,11 +289,10 @@ TEST(GM20BIcbCompute, WordsTheGpuWroteAreWaitedForBeforeTheyAreFetched)
         Channel c;
         const uint32_t range[2] = {0, 1};
         c.head(true, fromMemory, 0, 1, range);
-        ASSERT_GE(c.methods.size(), 3u);
-        EXPECT_EQ(c.methods[0].method, NVB1C0_WAIT_FOR_IDLE);
+        ASSERT_GE(c.methods.size(), 2u);
+        EXPECT_EQ(c.methods[0].method, NVB1C0_INVALIDATE_SHADER_CACHES);
         EXPECT_EQ(c.methods[0].subc, uint32_t(gm20b::SUBC_COMPUTE));
-        EXPECT_EQ(c.methods[1].method, NVB1C0_INVALIDATE_SHADER_CACHES);
-        EXPECT_EQ(c.methods[2].method, 0x0050u);
+        EXPECT_EQ(c.methods[1].method, 0x0050u);
     }
     Channel plain;
     plain.head(false, false, 0, 1);

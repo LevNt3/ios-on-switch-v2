@@ -369,8 +369,7 @@ TEST_F(ResourceSet, ACpuLockOnASharedUseKeepsItsExclusion)
 
 // An Internal set job leaves its writes in the GPU L2 when it completes: a CPU reader of a member it may have written
 // still waits for them to reach DRAM.
-// A CPU lease or CpuComplete takes a member out for good: its generation ends, and making the set again refuses it by name
-TEST_F(ResourceSet, ACpuAccessTakesAMemberOutForGood)
+TEST_F(ResourceSet, ACpuAccessEvictsWhileLeasedAndReAdmitsOnceReleased)
 {
 	auto *member = backing(), *other = backing();
 	Set set;
@@ -382,14 +381,51 @@ TEST_F(ResourceSet, ACpuAccessTakesAMemberOutForGood)
 	EXPECT_EQ(switch_gpu_backing_set(member), nullptr);
 	EXPECT_EQ(switch_gpu_backing_set(other), set.set);
 	EXPECT_EQ(outside_waits(member, kRead).size(), 1u);
+	complete(job);
+	ASSERT_EQ(switch_gpu_backing_cpu_acquire(member, 0, 4096, kWrite), 0);
 	uint32_t next = 0;
 	switch_gpu_backing *refused = nullptr;
 	const switch_gpu_set_member again[] = {{member, kWrite, 0}, {other, kRead, 0}};
 	EXPECT_EQ(switch_gpu_set_attach(set.set, again, 2, &next, &refused), -22);
 	EXPECT_EQ(refused, member);
 	EXPECT_EQ(switch_gpu_backing_set(other), set.set) << "a refused attach changed the set";
+	ASSERT_EQ(switch_gpu_backing_cpu_release(member, 0, 4096, kWrite), 0);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 1), 0);
+	EXPECT_EQ(switch_gpu_backing_set(member), set.set);
+	EXPECT_EQ(switch_gpu_set_take_host_written(set.set), 1);
+	refused = nullptr;
+	EXPECT_EQ(switch_gpu_set_attach(set.set, again, 2, &next, &refused), 0);
+	EXPECT_EQ(refused, nullptr);
+	EXPECT_EQ(switch_gpu_backing_set(member), set.set);
+	EXPECT_EQ(switch_gpu_backing_set(other), set.set);
 	switch_gpu_backing_release(member);
 	switch_gpu_backing_release(other);
+}
+
+TEST_F(ResourceSet, ReadmitRefusesWhileLeasedOrBusyAndUnlisted)
+{
+	auto *member = backing(), *stranger = backing();
+	Set set;
+	set.attach({{member, kWrite, 0}});
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, stranger, 1), -2);
+	EXPECT_EQ(switch_gpu_set_take_host_written(set.set), 0);
+	switch_gpu_backing_member_cpu(member);
+	ASSERT_EQ(switch_gpu_backing_cpu_acquire(member, 0, 4096, kWrite), 0);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 0), -22);
+	EXPECT_EQ(switch_gpu_backing_set(member), nullptr);
+	ASSERT_EQ(switch_gpu_backing_cpu_release(member, 0, 4096, kWrite), 0);
+	const auto outside = token(2, 5);
+	switch_gpu_backing_use use = {member, kRead, 0};
+	switch_gpu_backing_transaction tx = {};
+	ASSERT_EQ(switch_gpu_backing_begin(&use, 1, &outside, &tx), 0);
+	switch_gpu_backing_commit(&tx);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 0), -16);
+	complete(outside);
+	EXPECT_EQ(switch_gpu_set_readmit(set.set, member, 1), 0);
+	EXPECT_EQ(switch_gpu_backing_set(member), set.set);
+	EXPECT_EQ(switch_gpu_set_take_host_written(set.set), 1);
+	switch_gpu_backing_release(member);
+	switch_gpu_backing_release(stranger);
 }
 
 // A member a replace or a release lets go keeps the set's pending jobs as its users
@@ -610,4 +646,36 @@ TEST_F(ResourceSet, TheJobsLineSplitsLockPhasesAndSeparatesCompositorJobs)
 	EXPECT_NE(std::string(line).find("compositor 1 x mean 7 us, begin max 5 us, room max 2 us"),
 		  std::string::npos)
 		<< line;
+}
+
+TEST_F(ResourceSet, RetireDetachesMirrorWaitsForSubmitterAndKeepsSetAliveUntilPut)
+{
+	auto *member = backing();
+	uint32_t mirror = 0;
+	switch_gpu_resource_set *set = nullptr;
+	ASSERT_EQ(switch_gpu_set_create(&mirror, &set), 0);
+	ASSERT_NE(set, nullptr);
+	uint32_t generation = 0;
+	switch_gpu_set_member list = {member, kWrite, 0};
+	ASSERT_EQ(switch_gpu_set_attach(set, &list, 1, &generation, nullptr), 0);
+	ASSERT_EQ(switch_gpu_set_enter_slot(set, 0, generation), 1);
+
+	switch_gpu_set_retain(set);
+	switch_gpu_set_detach_mirror(set);
+	EXPECT_EQ(switch_gpu_set_enter_slot(set, 1, generation), 0);
+	const uint32_t mirrorAfterDetach = mirror;
+
+	auto retiring = std::async(std::launch::async, [&] {
+		switch_gpu_set_retire(set);
+	});
+	EXPECT_EQ(retiring.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+	switch_gpu_set_leave_slot(set, 0);
+	ASSERT_EQ(retiring.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+	retiring.get();
+
+	EXPECT_EQ(switch_gpu_backing_set(member), nullptr);
+	EXPECT_EQ(mirror, mirrorAfterDetach);
+	switch_gpu_set_put(set);
+	switch_gpu_set_put(set);
+	switch_gpu_backing_release(member);
 }

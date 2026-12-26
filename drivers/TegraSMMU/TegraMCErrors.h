@@ -68,6 +68,7 @@ template <class Io> bool take(Io &io, Error *out)
         }
     }
     io.write(kIntStatus, pending);
+    (void)io.read(kIntStatus);
     return true;
 }
 

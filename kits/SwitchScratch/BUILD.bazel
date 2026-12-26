@@ -24,5 +24,8 @@ kernel_headers()
 kernel_driver(
     name = "SwitchScratch",
     srcs = ["SwitchScratch.cpp"],
-    hdr_deps = ["kits/SwitchTime"],
+    hdr_deps = [
+        "kits/SwitchTime",
+        "kits/SwitchLock",
+    ],
 )

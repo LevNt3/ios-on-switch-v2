@@ -86,12 +86,7 @@ enum X1CompressedCopyProbe {
         }
 
         func clearPass(_ commands: MTLCommandBuffer, _ t: MTLTexture, _ color: MTLClearColor) {
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = t
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = color
-            pass.colorAttachments[0].storeAction = .store
-            commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+            GPU.clear(commands, t, clear: color)
         }
 
         /// The copy engine's read of `t`

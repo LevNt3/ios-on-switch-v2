@@ -20,7 +20,7 @@ struct YcbcrTurnedOverlapOrderTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             var checks: [(String, Bool)] = []
             for turn in YcbcrTurnedOverlapOrder.turns {
                 let r = try await YcbcrTurnedOverlapOrder.observe(gpu, turn: turn)

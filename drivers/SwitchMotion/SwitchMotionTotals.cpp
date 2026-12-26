@@ -9,7 +9,7 @@
 
 #if DEVELOPMENT || DEBUG
 #include <sys/sysctl.h>
-#include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "../../kits/SwitchSysctl/SwitchSysctlBatch.h"
 #include "../SwitchTouch/SwitchHID.h"
 
 namespace {
@@ -36,16 +36,10 @@ void switch_motion_totals_register()
 {
     static const char *const names[kTotals] = {"switch_motion_reports", "switch_motion_fastpath_copies",
                                                "switch_motion_gyro_us"};
-    for (int i = 0; i < kTotals; ++i) {
-        if (gOids[i].oid_name)
-            continue;
-        switch_sysctl_oid(&gOids[i], &sysctl__kern_children, names[i],
-                          static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED), readTotal, "Q",
-                          "since boot: device motion reports sent, fast path copies answered; the raw gyroscope's "
-                          "client interval (us)");
-        gOids[i].oid_arg2 = i;
-        sysctl_register_oid(&gOids[i]);
-    }
+    switch_sysctl_register_batch(gOids, names, static_cast<int>(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED), readTotal,
+                                 "Q",
+                                 "since boot: device motion reports sent, fast path copies answered; the raw "
+                                 "gyroscope's client interval (us)");
 }
 #else
 void switch_motion_totals_register()

@@ -45,6 +45,9 @@
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOMultiMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOGuardPageMemoryDescriptor.h>
+#include <IOKit/IOInterleavedMemoryDescriptor.h>
+#include <switch/fresh_memory.h>
 
 #include <IOKit/IOKitDebug.h>
 #include <IOKit/IOTimeStamp.h>
@@ -897,15 +900,15 @@ IOMemoryDescriptorMapDealloc(IOOptionBits options, vm_map_t map,
 	return kr;
 }
 
-kern_return_t
-IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
+static kern_return_t
+IOMemoryDescriptorMapAllocAligned(vm_map_t map, IOMemoryDescriptorMapAllocRef * ref, vm_map_offset_t alignMask)
 {
-	IOMemoryDescriptorMapAllocRef * ref = (typeof(ref))_ref;
 	IOReturn                        err;
 	vm_map_offset_t                 addr;
 	mach_vm_size_t                  size;
 	mach_vm_size_t                  guardSize;
 	vm_map_kernel_flags_t           vmk_flags;
+	vm_map_offset_t                 mask = 0;
 
 	addr = ref->mapped;
 	size = ref->size;
@@ -920,6 +923,13 @@ IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
 	}
 	if (kIOMapAnywhere & ref->options) {
 		vmk_flags = VM_MAP_KERNEL_FLAGS_ANYWHERE();
+#if __ARM_MIXED_PAGE_SIZE__
+		// TODO4K this should not be necessary...
+		mask = IOMax(PAGE_MASK, vm_map_page_mask(map));
+#endif /* __ARM_MIXED_PAGE_SIZE__ */
+		if (alignMask > mask) {
+			mask = alignMask;
+		}
 	} else {
 		vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED();
 	}
@@ -936,12 +946,7 @@ IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
 	}
 
 	err = mach_vm_map_kernel(map, &addr, size,
-#if __ARM_MIXED_PAGE_SIZE__
-	    // TODO4K this should not be necessary...
-	    (vm_map_offset_t)((ref->options & kIOMapAnywhere) ? IOMax(PAGE_MASK, vm_map_page_mask(map)) : 0),
-#else /* __ARM_MIXED_PAGE_SIZE__ */
-	    (vm_map_offset_t) 0,
-#endif /* __ARM_MIXED_PAGE_SIZE__ */
+	    mask,
 	    vmk_flags,
 	    IPC_PORT_NULL,
 	    (memory_object_offset_t) 0,
@@ -964,6 +969,12 @@ IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
 	}
 
 	return err;
+}
+
+kern_return_t
+IOMemoryDescriptorMapAlloc(vm_map_t map, void * _ref)
+{
+	return IOMemoryDescriptorMapAllocAligned(map, (IOMemoryDescriptorMapAllocRef *)_ref, 0);
 }
 
 IOReturn
@@ -1100,7 +1111,14 @@ IOGeneralMemoryDescriptor::memoryReferenceMap(
 		if ((ref.map == kernel_map) && (kIOMemoryBufferPageable & _flags)) {
 			err = IOIteratePageableMaps( ref.size, &IOMemoryDescriptorMapAlloc, &ref );
 		} else {
-			err = IOMemoryDescriptorMapAlloc(ref.map, &ref);
+			vm_map_offset_t alignMask = 0;
+			if ((options & kIOMapAnywhere) && !(options & kIOMapGuardedMask) &&
+			    (ref.map != kernel_map) && (_task == NULL) && (reserved != NULL) &&
+			    reserved->dp.pagerContig && (ref.size >= (64ULL << 10)) &&
+			    ((nextAddr & ((64ULL << 10) - 1)) == 0)) {
+				alignMask = (64ULL << 10) - 1;
+			}
+			err = IOMemoryDescriptorMapAllocAligned(ref.map, &ref, alignMask);
 		}
 		if (KERN_SUCCESS == err) {
 			addr     = ref.mapped;
@@ -2781,7 +2799,7 @@ IOMemoryDescriptor::readBytes
 	while (remaining) { // (process another target segment?)
 		addr64_t        srcAddr64;
 		IOByteCount     srcLen;
-		int             options = cppvPsrc | cppvNoRefSrc | cppvFsnk | cppvKmap;
+		int             options = cppvPsrc | cppvNoRefSrc | cppvKmap;
 
 		IOOptionBits getPhysSegmentOptions = kIOMemoryMapperNone;
 		srcAddr64 = getPhysicalSegment(offset, &srcLen, getPhysSegmentOptions);
@@ -2904,7 +2922,7 @@ IOMemoryDescriptor::writeBytes
 	while (remaining) { // (process another target segment?)
 		addr64_t    dstAddr64;
 		IOByteCount dstLen;
-		int         options = cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap;
+		int         options = cppvPsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap;
 
 		IOOptionBits getPhysSegmentOptions = kIOMemoryMapperNone;
 		dstAddr64 = getPhysicalSegment(offset, &dstLen, getPhysSegmentOptions);
@@ -2960,8 +2978,8 @@ IOMemoryDescriptor::writeBytes
 
 	assert(!remaining);
 
-#if defined(__x86_64__)
-	// copypv does not cppvFsnk on intel
+#if defined(__x86_64__) || defined(ARM64_BOARD_CONFIG_BCM2837)
+	// Pure CPU-to-CPU writeBytes does not flush for incoherent DMA; DMA sync happens in prepare()/complete()/synchronize().
 #else
 	if (!srcAddr) {
 		performOperation(kIOMemoryIncoherentIOFlush, inoffset, length);
@@ -4303,6 +4321,71 @@ IOMemoryDescriptor::performOperation( IOOptionBits options,
 #else /* defined(__arm64__) */
 	if (!func) {
 		return kIOReturnUnsupported;
+	}
+#endif /* defined(__arm64__) */
+
+#if defined(__arm64__)
+	if (func_ext && (kIOMemoryThreadSafe & _flags)) {
+		struct {
+			addr64_t     pa;
+			unsigned int len;
+			unsigned int rem;
+		} segs[32];
+		bool underrun = false;
+		bool initialized = false;
+
+		res = 0x0UL;
+		remaining = 0;
+
+		do {
+			unsigned int nseg = 0;
+
+			LOCK;
+			if (!initialized) {
+				remaining = length = IOMin(length, getLength() - offset);
+				initialized = true;
+			}
+			while (remaining && nseg < (sizeof(segs) / sizeof(segs[0]))) {
+				addr64_t    dstAddr64;
+				IOByteCount dstLen;
+
+				dstAddr64 = getPhysicalSegment(offset, &dstLen, kIOMemoryMapperNone);
+				if (!dstAddr64) {
+					underrun = true;
+					break;
+				}
+
+				if (dstLen > remaining) {
+					dstLen = remaining;
+				}
+				if (dstLen > (UINT_MAX - PAGE_SIZE + 1)) {
+					dstLen = (UINT_MAX - PAGE_SIZE + 1);
+				}
+				if (remaining > UINT_MAX) {
+					remaining = UINT_MAX;
+				}
+
+				segs[nseg].pa  = dstAddr64;
+				segs[nseg].len = (unsigned int) dstLen;
+				segs[nseg].rem = (unsigned int) remaining;
+				nseg++;
+
+				offset    += dstLen;
+				remaining -= dstLen;
+			}
+			UNLOCK;
+
+			for (unsigned int i = 0; i < nseg; i++) {
+				(*func_ext)(segs[i].pa, segs[i].len, segs[i].rem, &res);
+				if (res != 0x0UL) {
+					remaining = 0;
+					underrun = false;
+					break;
+				}
+			}
+		} while (remaining && !underrun);
+
+		return remaining ? kIOReturnUnderrun : kIOReturnSuccess;
 	}
 #endif /* defined(__arm64__) */
 
@@ -5700,6 +5783,12 @@ IOMemoryDescriptor::doUnmap(
 	return err;
 }
 
+enum {
+	kIOMapFlagUserClientUnmap = 0x01,
+	kIOMapFlagUnmapping       = 0x02,
+	kIOMapFlagUnmapWaiters    = 0x04,
+};
+
 IOReturn
 IOMemoryDescriptor::redirect( task_t safeTask, bool doRedirect )
 {
@@ -5713,6 +5802,23 @@ IOMemoryDescriptor::redirect( task_t safeTask, bool doRedirect )
 		_flags |= kIOMemoryRedirected;
 	} else {
 		_flags &= ~kIOMemoryRedirected;
+	}
+
+	while (_mappings) {
+		__block bool unmapping = false;
+		_mappings->iterateObjects(^(OSObject * object) {
+			IOMemoryMap * lookMapping = (IOMemoryMap *) object;
+			if (lookMapping->fUserClientUnmap & kIOMapFlagUnmapping) {
+				lookMapping->fUserClientUnmap |= kIOMapFlagUnmapWaiters;
+				unmapping = true;
+				return true;
+			}
+			return false;
+		});
+		if (!unmapping) {
+			break;
+		}
+		IORecursiveLockSleep(gIOMemoryLock, (void *)&_mappings, THREAD_UNINT);
 	}
 
 	do {
@@ -5765,6 +5871,11 @@ IOMemoryMap::redirect( task_t safeTask, bool doRedirect )
 	} else {
 		LOCK;
 
+		while (fUserClientUnmap & kIOMapFlagUnmapping) {
+			fUserClientUnmap |= kIOMapFlagUnmapWaiters;
+			SLEEP;
+		}
+
 		do{
 			if (!fAddress) {
 				break;
@@ -5799,22 +5910,104 @@ IOMemoryMap::redirect( task_t safeTask, bool doRedirect )
 	return err;
 }
 
+static bool
+switchMemoryUsesStandardUnmap(const IOMemoryDescriptor *memory, bool *isGeneral)
+{
+	const OSMetaClass *mc = memory->getMetaClass();
+	if (mc == IOGeneralMemoryDescriptor::metaClass
+	    || mc == IOBufferMemoryDescriptor::metaClass
+	    || mc == IOGuardPageMemoryDescriptor::metaClass
+	    || switch_iokit_is_fresh_memory(memory)) {
+		*isGeneral = true;
+		return true;
+	}
+	if (mc == IOSubMemoryDescriptor::metaClass
+	    || mc == IOMultiMemoryDescriptor::metaClass
+	    || mc == IOInterleavedMemoryDescriptor::metaClass) {
+		*isGeneral = false;
+		return true;
+	}
+	return false;
+}
+
+static IOReturn
+switchDoUnmapDetached(
+	uint64_t                memoryFlags,
+	vm_map_t                addressMap,
+	mach_vm_address_t       address,
+	mach_vm_size_t          length,
+	IOOptionBits            options,
+	IOMemoryMap *           mapping)
+{
+	IOReturn err;
+
+	if (kIOMapOverwrite & options) {
+		err = KERN_SUCCESS;
+	} else {
+		if ((addressMap == kernel_map) && (kIOMemoryBufferPageable & memoryFlags)) {
+			addressMap = IOPageableMapForAddress(address);
+		}
+#if DEBUG
+		if (kIOLogMapping & gIOKitDebug) {
+			IOLog("IOMemoryDescriptor::doUnmap map %p, 0x%qx:0x%qx\n",
+			    addressMap, address, length);
+		}
+#endif
+		err = IOMemoryDescriptorMapDealloc(options, addressMap, address, length);
+		if (vm_map_page_mask(addressMap) < PAGE_MASK) {
+			DEBUG4K_IOKIT("map %p address 0x%llx length 0x%llx err 0x%x\n", addressMap, address, length, (unsigned int)err);
+		}
+	}
+
+#if IOTRACKING
+	IOTrackingRemoveUser(gIOMapTracking, &mapping->fTracking);
+#else
+	(void)mapping;
+#endif /* IOTRACKING */
+
+	return err;
+}
+
 IOReturn
 IOMemoryMap::unmap( void )
 {
-	IOReturn    err;
+	IOReturn             err = kIOReturnSuccess;
+	vm_map_t             addressMap = NULL;
+	mach_vm_address_t    address = 0;
+	mach_vm_size_t       length = 0;
+	IOOptionBits         options = 0;
+	uint64_t             memoryFlags = 0;
+	// Raw pointer: IOBufferMemoryDescriptor::free() unmaps reserved->map while retainCount == 0xffff;
+	// kIOMapFlagUnmapping blocks IOMemoryMap::free()/redirect() from clearing fMemory until cleared.
+	IOMemoryDescriptor * memory = NULL;
+	bool                 doStandardUnmap = false;
+	bool                 isGeneral = false;
+	const bool           heldLock = IORecursiveLockHaveLock(gIOMemoryLock);
 
 	LOCK;
 
+	while (fUserClientUnmap & kIOMapFlagUnmapping) {
+		fUserClientUnmap |= kIOMapFlagUnmapWaiters;
+		SLEEP;
+	}
+
 	if (fAddress && fAddressMap && (NULL == fSuperMap) && fMemory
 	    && (0 == (kIOMapStatic & fOptions))) {
-		err = fMemory->doUnmap(fAddressMap, (IOVirtualAddress) this, 0);
-	} else {
-		err = kIOReturnSuccess;
+		if (!heldLock && switchMemoryUsesStandardUnmap(fMemory.get(), &isGeneral)) {
+			address = fAddress;
+			length = fLength;
+			options = fOptions;
+			memory = fMemory.get();
+			memoryFlags = memory->getFlags();
+			doStandardUnmap = true;
+			fUserClientUnmap |= kIOMapFlagUnmapping;
+		} else {
+			err = fMemory->doUnmap(fAddressMap, (IOVirtualAddress) this, 0);
+		}
 	}
 
 	if (fAddressMap) {
-		vm_map_deallocate(fAddressMap);
+		addressMap = fAddressMap;
 		fAddressMap = NULL;
 	}
 
@@ -5822,35 +6015,76 @@ IOMemoryMap::unmap( void )
 
 	UNLOCK;
 
+	if (doStandardUnmap) {
+		if (isGeneral) {
+			IOTimeStampIntervalConstantFiltered traceInterval(IODBG_MDESC(IOMDESC_UNMAP),
+			    VM_KERNEL_ADDRHIDE(memory), VM_KERNEL_ADDRHIDE(this), 0);
+			err = switchDoUnmapDetached(memoryFlags, addressMap, address, length, options, this);
+			traceInterval.setEndArg1(err);
+		} else {
+			err = switchDoUnmapDetached(memoryFlags, addressMap, address, length, options, this);
+		}
+
+		LOCK;
+		fUserClientUnmap &= ~kIOMapFlagUnmapping;
+		if (fUserClientUnmap & kIOMapFlagUnmapWaiters) {
+			fUserClientUnmap &= ~kIOMapFlagUnmapWaiters;
+			WAKEUP;
+			IORecursiveLockWakeup(gIOMemoryLock, (void *)&memory->_mappings, /* one-thread */ false);
+		}
+		UNLOCK;
+	}
+
+	if (addressMap) {
+		vm_map_deallocate(addressMap);
+	}
+
 	return err;
 }
 
 void
 IOMemoryMap::taskDied( void )
 {
+	vm_map_t addressMap = NULL;
+
 	LOCK;
-	if (fUserClientUnmap) {
+	const bool userClientUnmap = (0 != (fUserClientUnmap & kIOMapFlagUserClientUnmap));
+	UNLOCK;
+
+	if (userClientUnmap) {
 		unmap();
 	}
+
+	LOCK;
+	while (fUserClientUnmap & kIOMapFlagUnmapping) {
+		fUserClientUnmap |= kIOMapFlagUnmapWaiters;
+		SLEEP;
+	}
 #if IOTRACKING
-	else {
+	if (!userClientUnmap) {
 		IOTrackingRemoveUser(gIOMapTracking, &fTracking);
 	}
 #endif /* IOTRACKING */
 
 	if (fAddressMap) {
-		vm_map_deallocate(fAddressMap);
+		addressMap = fAddressMap;
 		fAddressMap = NULL;
 	}
 	fAddressTask = NULL;
 	fAddress     = 0;
 	UNLOCK;
+
+	if (addressMap) {
+		vm_map_deallocate(addressMap);
+	}
 }
 
 IOReturn
 IOMemoryMap::userClientUnmap( void )
 {
-	fUserClientUnmap = true;
+	LOCK;
+	fUserClientUnmap |= kIOMapFlagUserClientUnmap;
+	UNLOCK;
 	return kIOReturnSuccess;
 }
 
@@ -6175,6 +6409,11 @@ IOMemoryMap::redirect(IOMemoryDescriptor * newBackingMemory,
 	OSSharedPtr<IOMemoryDescriptor> physMem;
 
 	LOCK;
+
+	while (fUserClientUnmap & kIOMapFlagUnmapping) {
+		fUserClientUnmap |= kIOMapFlagUnmapWaiters;
+		SLEEP;
+	}
 
 	if (fAddress && fAddressMap) {
 		do{

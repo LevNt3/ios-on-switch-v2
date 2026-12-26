@@ -27,21 +27,22 @@ struct ZcViewFormatsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: Self.compressNext) else {
             return .skip(GM20BFacade.missing("switchMetalProbeCompressNext", on: gpu.device))
         }
         var metrics = Metrics()
         for compressed in [true, false] {
             if compressed { _ = facade.perform(Self.compressNext) }
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba8Unorm, width: Self.side, height: Self.side, mipmapped: false
+            let d = MTLTextureDescriptor.texture2D(
+                .rgba8Unorm,
+                Self.side,
+                Self.side,
+                usage: [.renderTarget, .shaderRead, .pixelFormatView],
+                storage: .private
             )
-            d.usage = [.renderTarget, .shaderRead, .pixelFormatView]
-            d.storageMode = .private
-            guard let texture = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no RGBA8 target made") }
+            guard let texture = gpu.device.makeTexture(descriptor: d)
+            else { throw TestFailure("no RGBA8 target made") }
             let comptags = CompressionSettled.comptags(gpu.device, texture) ?? -1
             let prefix = compressed ? "view_" : "control_"
             metrics.set(prefix + "comptags", comptags)
@@ -109,12 +110,11 @@ struct ZcViewFormatsTest: HWTest {
     /// `pipeline`'s word for each pixel over all of `target`, or with none a clear of it to 0
     static func draw(_ gpu: GPU, _ target: MTLTexture, _ pipeline: MTLRenderPipelineState?, seed: UInt32) async throws {
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = pipeline == nil ? .clear : .dontCare
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                load: pipeline == nil ? .clear : .dontCare,
+                clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            ))!
             if let pipeline {
                 encoder.setRenderPipelineState(pipeline)
                 var corners = GPU.fullScreen

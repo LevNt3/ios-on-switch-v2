@@ -28,9 +28,7 @@ struct TextureViewsTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         var paths: [String] = []
@@ -63,11 +61,13 @@ struct TextureViewsTest: HWTest {
             .rgba8Unorm, 8, 8, usage: [.renderTarget, .shaderRead, .pixelFormatView], samples: 4
         )
         let rows = try gpu.buffer([UInt8](Array(repeating: Self.code(3, 3), count: 64).joined()))
-        let linearDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: 8, height: 8, mipmapped: false
+        let linearDescriptor = MTLTextureDescriptor.texture2D(
+            .rgba8Unorm,
+            8,
+            8,
+            usage: [.shaderRead, .pixelFormatView],
+            storage: .shared
         )
-        linearDescriptor.usage = [.shaderRead, .pixelFormatView]
-        linearDescriptor.storageMode = .shared
         guard let linear = rows.makeTexture(descriptor: linearDescriptor, offset: 0, bytesPerRow: 32) else {
             return .fail("no texture over a buffer")
         }
@@ -89,7 +89,8 @@ struct TextureViewsTest: HWTest {
                 }
             }
             for slice in 0 ..< 2 {
-                for level in 0 ..< 5 { colourPass(array, level: level, slice: slice, code: Self.code(level, slice)) }
+                for level in 0 ..<
+                    5 { colourPass(array, level: level, slice: slice, code: Self.code(level, slice)) }
             }
             for slice in 0 ..< 12 { colourPass(cubes, level: 0, slice: slice, code: Self.code(0, slice)) }
             for level in 0 ..< 3 {
@@ -176,7 +177,8 @@ struct TextureViewsTest: HWTest {
                 expected: (6 ..< 12).map { Self.code(0, $0) }, floats: nil
             ),
             Arm(
-                name: "volume_levels", view: volumeLevels, fragment: "view_read_volume", format: .rgba8Unorm, width: 3,
+                name: "volume_levels", view: volumeLevels, fragment: "view_read_volume", format: .rgba8Unorm,
+                width: 3,
                 expected: [Self.code(1, 0), Self.code(1, 1), Self.code(2, 0)], floats: nil
             ),
             Arm(
@@ -205,16 +207,10 @@ struct TextureViewsTest: HWTest {
                 let target = try gpu.texture(arm.format, arm.width, 1)
                 let state = try gpu.render(fragment: arm.fragment, format: arm.format)
                 let path = try await gpu.run { commands in
-                    let p = MTLRenderPassDescriptor()
-                    p.colorAttachments[0].texture = target
-                    p.colorAttachments[0].loadAction = .clear
-                    p.colorAttachments[0].storeAction = .store
-                    let e = commands.makeRenderCommandEncoder(descriptor: p)!
+                    let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
                     e.setRenderPipelineState(state)
-                    var corners = GPU.fullScreen
-                    e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                     e.setFragmentTexture(arm.view, index: 0)
-                    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    GPU.drawQuad(e)
                     e.endEncoding()
                 }.path
                 paths.append(path)

@@ -2,6 +2,7 @@
 
 #include "../a64x/a64x.h"
 #include "../macho/dsc.h"
+#include "../macho/splice.h"
 
 #include <fcntl.h>
 #include <inttypes.h>
@@ -170,16 +171,36 @@ static const char *base_name(const char *p)
 
 int a64x_cmd_dsc_verify(int argc, char **argv)
 {
-    if (argc != 4) {
-        fprintf(stderr, "usage: arm64e dsc-verify PLAN ORIGINAL_MAIN_CACHE TRANSLATED_DIR|-   (- = translate here)\n");
+    const char *splice_path = NULL;
+    int ai = 1;
+    if (argc >= 3 && !strcmp(argv[1], "-p")) {
+        splice_path = argv[2];
+        ai = 3;
+    }
+    if (argc - ai != 3) {
+        fprintf(stderr,
+                "usage: arm64e dsc-verify [-p SPLICES] PLAN ORIGINAL_MAIN_CACHE TRANSLATED_DIR|-   (- = translate "
+                "here)\n");
         return 2;
     }
+    const char *plan_path = argv[ai], *orig_path = argv[ai + 1], *out_arg = argv[ai + 2];
     static char names[MAX_FILES][1024];
     static struct a64x_dsc_file orig[MAX_FILES], out[MAX_FILES];
     struct a64x_plan plan;
+    struct a64x_splice_bundle splices;
+    bool has_splices = false;
     char err[256];
-    int n = cache_files(argv[2], names, MAX_FILES);
-    if (open_plan(argv[1], &plan) || n < 0)
+    if (splice_path) {
+        size_t ssz = 0;
+        const uint8_t *sbuf = map_file(splice_path, &ssz);
+        if (!sbuf || a64x_splice_open(sbuf, ssz, &splices, err, sizeof(err))) {
+            fprintf(stderr, "%s: %s\n", splice_path, sbuf ? err : "unreadable");
+            return 1;
+        }
+        has_splices = true;
+    }
+    int n = cache_files(orig_path, names, MAX_FILES);
+    if (open_plan(plan_path, &plan) || n < 0)
         return 1;
     for (int i = 0; i < n; i++) {
         size_t size;
@@ -189,7 +210,7 @@ int a64x_cmd_dsc_verify(int argc, char **argv)
             return 1;
         }
         const uint8_t *now;
-        if (!strcmp(argv[3], "-")) {
+        if (!strcmp(out_arg, "-")) {
             uint8_t *t = malloc(size), h[A64X_CDHASH_SIZE];
             struct a64x_dsc_stats st;
             if (!t || a64x_dsc_apply(&plan, &orig[i], NULL, 0, t, h, &st, err, sizeof(err))) {
@@ -202,7 +223,7 @@ int a64x_cmd_dsc_verify(int argc, char **argv)
         } else {
             char path[2048];
             size_t nsize;
-            snprintf(path, sizeof(path), "%s/%s", argv[3], base_name(names[i]));
+            snprintf(path, sizeof(path), "%s/%s", out_arg, base_name(names[i]));
             now = map_file(path, &nsize);
             if (!now || nsize != size) {
                 fprintf(stderr, "%s: missing or of another size\n", path);
@@ -213,12 +234,13 @@ int a64x_cmd_dsc_verify(int argc, char **argv)
             return 1;
     }
     struct a64x_dsc_verify v;
-    int rc = a64x_dsc_verify(&plan, orig, out, n, &v, err, sizeof(err));
+    int rc = a64x_dsc_verify_spliced(&plan, orig, out, n, has_splices ? &splices : NULL, &v, err, sizeof(err));
     printf("verify: %d files, %" PRIu64 " code words: %" PRIu64 " one-word rewrites, %" PRIu64 " dead checks, %" PRIu64
-           " stub words (%" PRIu64 " entered by a branch), sites %" PRIu64 " ok %" PRIu64
-           " broken; A12-baseline words left %" PRIu64 "; FIPS MACs %" PRIu64 "\n",
-           n, v.code_words, v.rewritten, v.dead_checks, v.stub_words, v.entered_stub_words, v.sites_ok, v.sites_bad,
-           v.left_baseline, v.fips_macs);
+           " stub words (%" PRIu64 " entered by a branch), %" PRIu64 " spliced entries (%" PRIu64
+           " words), sites %" PRIu64 " ok (%" PRIu64 " inline) %" PRIu64 " broken; A12-baseline words left %" PRIu64
+           "; FIPS MACs %" PRIu64 "\n",
+           n, v.code_words, v.rewritten, v.dead_checks, v.stub_words, v.entered_stub_words, v.spliced_entries,
+           v.spliced_words, v.sites_ok, v.inline_sites, v.sites_bad, v.left_baseline, v.fips_macs);
     for (int c = 1; c < 64 && c < A64X_NCLASSES; c++) {
         if (v.sites[c] || v.left[c])
             printf("  %-12s sites %" PRIu64 " left %" PRIu64 "\n", a64x_class_name((enum a64x_class)c), v.sites[c],

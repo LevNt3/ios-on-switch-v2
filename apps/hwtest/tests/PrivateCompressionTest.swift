@@ -35,9 +35,7 @@ struct PrivateCompressionTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: Self.plainSelector) else {
             return .skip(GM20BFacade.missing("switchMetalProbePlainPrivate:", on: gpu.device))
         }
@@ -116,12 +114,7 @@ struct PrivateCompressionTest: HWTest {
             -> (MTLCommandBuffer) -> Void
         {
             { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = target
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].clearColor = clear
-                p.colorAttachments[0].storeAction = .store
-                let e = commands.makeRenderCommandEncoder(descriptor: p)!
+                let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, clear: clear))!
                 e.setRenderPipelineState(state)
                 var corners = GPU.fullScreen
                 e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
@@ -136,18 +129,13 @@ struct PrivateCompressionTest: HWTest {
         let results = try gpu.buffer(16)
         let scratch = try gpu.texture(.bgra8Unorm, 256, 256)
         out.booleanPath = try await gpu.run { commands in
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = scratch
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].storeAction = .store
+            let p = GPU.pass(scratch)
             p.visibilityResultBuffer = results
             let e = commands.makeRenderCommandEncoder(descriptor: p)!
             e.setVisibilityResultMode(.boolean, offset: 0)
             e.setRenderPipelineState(reduce)
-            var corners = GPU.fullScreen
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             e.setFragmentTexture(first, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(e)
             e.endEncoding()
         }.path
         try await gpu.run(pass(quarter, reduce, source: half, clear: zero))
@@ -161,12 +149,7 @@ struct PrivateCompressionTest: HWTest {
         let clears = try await target(gpu, facade, .bgra8Unorm, 512, plain: plain)
         let clearOnly: (MTLCommandBuffer) -> Void = { commands in
             for _ in 0 ..< 16 {
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = clears
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].clearColor = black
-                p.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: p)!.endEncoding()
+                GPU.clear(commands, clears, clear: black)
             }
         }
         for _ in 0 ..< 3 { out.clearMs += try await gpu.run(clearOnly).gpuMilliseconds / 3 }

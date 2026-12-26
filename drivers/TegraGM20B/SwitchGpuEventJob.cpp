@@ -3,12 +3,14 @@
 #include "SwitchGpuEventWord.h"
 #include "TegraGM20BJobABI.h"
 
-int SwitchGpuEventJob::prepare(SwitchGpuEventClient &client, const TegraGM20BAbiSubmitEvents *input,
-			       const TegraGM20BAbiSignalRelease *releases, uint32_t channel)
+int SwitchGpuEventJob::prepareSlow(SwitchGpuEventClient &client,
+				   const TegraGM20BAbiSubmitEvents *input,
+				   const TegraGM20BAbiSignalRelease *releases, uint32_t channel)
 {
 	clear();
 	if (!input)
 		return releases ? -22 : 0;
+	dirty_ = true;
 	const auto *uses = reinterpret_cast<const TegraGM20BAbiEventUse *>(input + 1);
 	const uint32_t total = input->wait_count + input->signal_count;
 	if (input->wait_count > TegraGM20BMaxJobEvents ||
@@ -52,6 +54,7 @@ int SwitchGpuEventJob::prepare(SwitchGpuEventClient &client, const TegraGM20BAbi
 int SwitchGpuEventJob::prepareKernel(const switch_gpu_event_submission *input)
 {
 	clear();
+	dirty_ = true;
 	kernelPrepared_ = true;
 	if (!input)
 		return 0;
@@ -80,8 +83,9 @@ int SwitchGpuEventJob::prepareKernel(const switch_gpu_event_submission *input)
 	return result;
 }
 
-int SwitchGpuEventJob::sequence(SwitchGpuEventChannel &channel)
+int SwitchGpuEventJob::sequenceSlow(SwitchGpuEventChannel &channel)
 {
+	dirty_ = true;
 	channel_ = &channel;
 	if (kernelPrepared_) {
 		if (!waits_)
@@ -95,7 +99,7 @@ int SwitchGpuEventJob::sequence(SwitchGpuEventChannel &channel)
 	return result ? result : switch_gpu_timeline_semantic_allocate(&semantic_);
 }
 
-int SwitchGpuEventJob::captureDependencies(switch_gpu_backing_token *tokens, uint32_t count)
+int SwitchGpuEventJob::captureDependenciesSlow(switch_gpu_backing_token *tokens, uint32_t count)
 {
 	if (!switch_gpu_backing_has_semantics())
 		return 0;
@@ -113,6 +117,7 @@ int SwitchGpuEventJob::captureDependencies(switch_gpu_backing_token *tokens, uin
 		const int result = switch_gpu_backing_token_retain(&tokens[i]);
 		if (result)
 			return result;
+		dirty_ = true;
 		captured_[capturedCount_++] = tokens[i];
 	}
 	return capturedCount_ ? 1 : 0;
@@ -120,6 +125,7 @@ int SwitchGpuEventJob::captureDependencies(switch_gpu_backing_token *tokens, uin
 
 int SwitchGpuEventJob::inheritDependencies()
 {
+	dirty_ = true;
 	switch_gpu_event_waits *inferred = nullptr;
 	int result =
 		switch_gpu_event_waits_prepare_dependencies(captured_, capturedCount_, &inferred);
@@ -150,8 +156,9 @@ void SwitchGpuEventJob::completed(void *context, int result)
 	switch_gpu_timeline_semantic_finish(&node, result);
 }
 
-int SwitchGpuEventJob::bind(const switch_gpu_backing_token *completion)
+int SwitchGpuEventJob::bindSlow(const switch_gpu_backing_token *completion)
 {
+	dirty_ = true;
 	if (record_) {
 		if (const int result = switch_gpu_event_waits_bind(waits_, completion))
 			return result;
@@ -176,8 +183,8 @@ int SwitchGpuEventJob::bind(const switch_gpu_backing_token *completion)
 	return 0;
 }
 
-int SwitchGpuEventJob::append(switch_gpu_backing_token *dependencies, uint32_t capacity,
-			      uint32_t *count) const
+int SwitchGpuEventJob::appendSlow(switch_gpu_backing_token *dependencies, uint32_t capacity,
+				  uint32_t *count) const
 {
 	if (*count > capacity || tokenCount_ > capacity - *count)
 		return -28;
@@ -187,7 +194,7 @@ int SwitchGpuEventJob::append(switch_gpu_backing_token *dependencies, uint32_t c
 	return 0;
 }
 
-void SwitchGpuEventJob::commit()
+void SwitchGpuEventJob::commitSlow()
 {
 	if (record_) {
 		channel_->commit(&record_);
@@ -203,7 +210,7 @@ void SwitchGpuEventJob::commit()
 	signalCount_ = 0;
 }
 
-void SwitchGpuEventJob::clear()
+void SwitchGpuEventJob::clearSlow()
 {
 	for (uint32_t i = 0; i < capturedCount_; ++i)
 		switch_gpu_backing_token_release(&captured_[i]);
@@ -212,7 +219,7 @@ void SwitchGpuEventJob::clear()
 	if (semanticBound_) {
 		semantic_ = nullptr;
 		semanticBound_ = false;
-	} else {
+	} else if (semantic_) {
 		switch_gpu_timeline_semantic_finish(&semantic_, -125);
 	}
 	if (!kernelPrepared_)
@@ -222,8 +229,9 @@ void SwitchGpuEventJob::clear()
 		channel_->abort(&record_);
 		switch_gpu_event_waits_abort(&waits_);
 	} else if (kernelPrepared_) {
-		switch_gpu_event_waits_abort(&waits_);
-	} else {
+		if (waits_)
+			switch_gpu_event_waits_abort(&waits_);
+	} else if (waits_) {
 		switch_gpu_event_waits_release(&waits_);
 	}
 	for (uint32_t i = 0; i < tokenCount_; ++i) {
@@ -240,5 +248,6 @@ void SwitchGpuEventJob::clear()
 		onWord_[i] = false;
 	eventCount_ = signalCount_ = tokenCount_ = waitCount_ = wordCount_ = 0;
 	released_ = false;
+	dirty_ = false;
 	channel_ = nullptr;
 }

@@ -212,23 +212,7 @@ void expectHolds(IOSurfaceRef s, const XrBytes &want, const std::string &what)
 
 bool copied(id<MTLTexture> a, MTLOrigin from, MTLSize size, id<MTLTexture> b, MTLOrigin to)
 {
-    id<MTLCommandBuffer> cb = [[gDevice newCommandQueue] commandBuffer];
-    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
-    const size_t recorded = ((SwitchMetalCommandBuffer *)cb)->_plan.size();
-    [e copyFromTexture:a
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:from
-               sourceSize:size
-                toTexture:b
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:to];
-    const bool taken = ((SwitchMetalCommandBuffer *)cb)->_plan.size() != recorded;
-    [e endEncoding];
-    EngineRun run;
-    commitOnRaw(cb, run);
-    return taken;
+    return blitCopyTextureRecorded(gDevice, a, from, size, b, to);
 }
 
 }  // namespace
@@ -295,4 +279,60 @@ TEST_F(FacadeXrCopies, DescriptorsMoveAtEachOnesPitch)
     applesCopy(s, MTLOriginMake(0, 0, 0), MTLSizeMake(16, 4, 1), d, MTLOriginMake(1, 1, 0));
     expectHolds(b, d, "17x4 into 33x5");
     expectHolds(a, s, "the source is only read");
+}
+
+TEST_F(FacadeXrCopies, DescriptorPaddingRoundTripsThroughCopyEngine)
+{
+    struct Shape {
+        uint32_t width, height, copyW, copyH;
+    };
+
+    for (const Shape &sh : {Shape{17, 4, 16, 4}, Shape{33, 5, 32, 5}}) {
+        for (const MTLStorageMode storage : {MTLStorageModeShared, MTLStorageModePrivate}) {
+            const std::string what = std::to_string(sh.width) + "x" + std::to_string(sh.height) +
+                                     (storage == MTLStorageModeShared ? " shared" : " private");
+            XrBytes sFirst, sLast;
+            IOSurfaceRef firstSurface = xrSurface(sFirst, sh.width + 11);
+            IOSurfaceRef lastSurface = xrSurface(sLast, sh.width + 17);
+            ASSERT_TRUE(firstSurface && lastSurface) << what;
+
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(550)
+                                                                                         width:sh.width
+                                                                                        height:sh.height
+                                                                                     mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            d.storageMode = storage;
+            SwitchMetalTexture *middle = (SwitchMetalTexture *)[gDevice newTextureWithDescriptor:d];
+            ASSERT_TRUE(middle != nil && middle->_gm20bOk) << what;
+
+            const MTLOrigin zero = MTLOriginMake(0, 0, 0);
+            const MTLSize size = MTLSizeMake(sh.copyW, sh.copyH, 1);
+            EXPECT_TRUE(copied(overSurface(firstSurface), zero, size, (id<MTLTexture>)middle, zero)) << what;
+            EXPECT_TRUE(copied((id<MTLTexture>)middle, zero, size, overSurface(lastSurface), zero)) << what;
+
+            const auto *a = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(firstSurface));
+            const auto *b = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(lastSurface));
+            size_t off = 0, firstWrong = SIZE_MAX;
+            for (uint32_t j = 0; j < sh.copyH; j++) {
+                for (uint32_t k = 0; k < 4 * sh.copyW; k++) {
+                    const size_t at = size_t(j) * 128 + k;
+                    if (a[at] != b[at]) {
+                        off++;
+                        firstWrong = std::min(firstWrong, at);
+                    }
+                }
+                for (uint32_t k = 0; k < sh.copyW; k++) {
+                    const size_t at = 1024 + size_t(j) * 128 + k;
+                    if (a[at] != b[at]) {
+                        off++;
+                        firstWrong = std::min(firstWrong, at);
+                    }
+                }
+            }
+            EXPECT_EQ(off, 0u) << what << ": first wrong byte " << firstWrong;
+
+            CFRelease(firstSurface);
+            CFRelease(lastSurface);
+        }
+    }
 }

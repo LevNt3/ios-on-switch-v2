@@ -214,6 +214,8 @@ struct ZcullPass {
     // gpu.perf.nvn's probes (nvn_probes.h): the bounds a depth-writing program opened, SET_ZCULL with stencil on; each
     // put back at the pass end, as the channel keeps them
     bool boundsOpen = false, stencilOn = false;
+    uint32_t criterion = 0;
+    bool criterionSeen = false, criterionConflict = false;
     ZcullRegion region;  // the region's layout, from the pass's begin
     bool load = false;   // LOAD_ZCULL from `storage` in the prologue, in place of the depth clear's region
     bool store = false;  // STORE_ZCULL into `storage` at the end
@@ -271,6 +273,51 @@ inline bool zcullInvalidates(ZcullPass &z, const DepthStencilDesc &ds, bool dept
     }
     z.invalidated = unsafe;
     return unsafe;
+}
+
+// Track a single pass-wide SET_ZCULL_CRITERION across stencil-testing draws; any draw that can pass
+// under ALWAYS, writes stencil on pass, or differs in (func, ref, readMask) disables auto-criterion.
+inline void zcullNoteStencilCriterion(ZcullPass &z, const DepthStencilDesc &ds, uint32_t frontRef, uint32_t backRef,
+                                      bool stencilOn, bool shaderTests, uint8_t cullMode = 0)
+{
+    if (!z.candidate || z.invalidated || !stencilOn || z.criterionConflict)
+        return;
+    if (shaderTests) {
+        z.criterionConflict = true;
+        z.criterion = 0;
+        return;
+    }
+    const bool checkFront = cullMode != 1;
+    const bool checkBack = cullMode != 2;
+    if (!checkFront && !checkBack)
+        return;
+    const auto faceWrites = [](const StencilFace &f) {
+        return (f.writeMask & 0xffu) != 0 && (f.fail || f.depthFail || f.pass);
+    };
+    uint32_t c = 0;
+    bool have = false;
+    const auto inspect = [&](const StencilFace &f, uint32_t ref) -> bool {
+        if (f.compare == 7 || faceWrites(f))
+            return false;
+        const uint32_t next = zcullCriterion(f.compare, ref & 0xffu, f.readMask & 0xffu);
+        if (have && next != c)
+            return false;
+        c = next;
+        have = true;
+        return true;
+    };
+    if ((checkFront && !inspect(ds.front, frontRef)) || (checkBack && !inspect(ds.back, backRef)) || !have) {
+        z.criterionConflict = true;
+        z.criterion = 0;
+        return;
+    }
+    if (!z.criterionSeen) {
+        z.criterion = c;
+        z.criterionSeen = true;
+    } else if (z.criterion != c) {
+        z.criterionConflict = true;
+        z.criterion = 0;
+    }
 }
 
 }  // namespace gm20b

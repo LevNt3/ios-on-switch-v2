@@ -889,7 +889,7 @@ arm_replace_identity_map(void)
 
 	*ptep = (paddr & ARM_PTE_MASK) |
 	    ARM_PTE_TYPE_VALID |
-	    ARM_PTE_SH(SH_OUTER_MEMORY) |
+	    ARM_PTE_SH(SH_INNER_MEMORY) |
 	    ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITEBACK) |
 	    ARM_PTE_AF |
 	    ARM_PTE_AP(AP_RONA) |
@@ -1066,7 +1066,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
 		/* Apply the desired protections to the specified page range */
 		for (i = 0; i <= (ARM_TT_L3_INDEX_MASK >> ARM_TT_L3_SHIFT); i++) {
 			if ((start <= va) && (va < rounded_end)) {
-				ptmp = pa | ARM_PTE_AF | ARM_PTE_SH(SH_OUTER_MEMORY) | ARM_PTE_TYPE_VALID;
+				ptmp = pa | ARM_PTE_AF | ARM_PTE_SH(SH_INNER_MEMORY) | ARM_PTE_TYPE_VALID;
 				ptmp = ptmp | ARM_PTE_ATTRINDX(SWITCH_RAM_PHYSMAP_ATTR(CACHE_ATTRINDX_DEFAULT));
 				ptmp = ptmp | ARM_PTE_AP(pte_prot_APX);
 				ptmp = ptmp | ARM_PTE_NX;
@@ -1160,7 +1160,7 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
 			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
 				    | ARM_TTE_VALID | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX
-				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY)
+				    | ARM_TTE_BLOCK_AP(pte_prot_APX) | ARM_TTE_BLOCK_SH(SH_INNER_MEMORY)
 				    | ARM_TTE_BLOCK_ATTRINDX(SWITCH_RAM_PHYSMAP_ATTR(CACHE_ATTRINDX_WRITEBACK));
 
 #if __ARM_KERNEL_PROTECT__

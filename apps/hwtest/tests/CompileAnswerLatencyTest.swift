@@ -24,16 +24,13 @@ struct CompileAnswerLatencyTest: HWTest {
     static let queueBoundMs = 50.0
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade")
-        }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var checks: [(String, Bool)] = []
         let salt = UInt32.random(in: 1 ... UInt32.max)
         let spinners = Spinners(count: ProcessInfo.processInfo.activeProcessorCount, limit: Self.spinLimit)
         spinners.start()
-        let account = try await MainActor.run { try Account(of: try pipeline(gpu, salt: salt)) }
+        let account = try await MainActor.run { try Account(of: try SaltedCompile.pipeline(gpu, salt: salt)) }
         let spunMs = spinners.stop() * 1000
         let us = { (key: String) in account.us[key] ?? -1 }
         let ms = { (key: String) in Double(us(key)) / 1000 }
@@ -61,21 +58,11 @@ struct CompileAnswerLatencyTest: HWTest {
         return .judged(checks, metrics, proof: "salt \(salt)").onRawPath(gpu)
     }
 
-    func pipeline(_ gpu: GPU, salt: UInt32) throws -> MTLRenderPipelineState {
-        var value = salt
-        let constants = MTLFunctionConstantValues()
-        constants.setConstantValue(&value, type: .uint, index: 0)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = gpu.library.makeFunction(name: "quad_vertex")
-        descriptor.fragmentFunction = try gpu.library.makeFunction(name: "salted_fragment", constantValues: constants)
-        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-        return try gpu.device.makeRenderPipelineState(descriptor: descriptor)
-    }
-
     /// The creation's switchMetalCompile, its times in microseconds
     struct Account: Sendable {
         static let keys = [
-            "wait_us", "queue_us", "compile_us", "answer_us", "wake_us", "store_us", "answer_priority", "ran_class",
+            "wait_us", "queue_us", "compile_us", "answer_us", "wake_us", "store_us", "answer_priority", "qos",
+            "ran_class",
         ]
         var how = "?"
         var us: [String: Int] = [:]

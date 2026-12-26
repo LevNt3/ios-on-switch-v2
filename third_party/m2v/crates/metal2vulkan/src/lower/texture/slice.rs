@@ -62,6 +62,14 @@ use super::{
     TexelClass, TexelConv, TexelForm, TextureStrategy,
 };
 
+/// Workgroup-cooperative execution parameters for a slice lifted out of a single-thread guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoopSlice {
+    pub barrier_before: bool,
+    pub barrier_after: bool,
+    pub barrier_texture: bool,
+}
+
 /// A slice write of the kernel's imageblock to a texture slot or heap element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slice {
@@ -98,13 +106,25 @@ pub struct Slice {
     /// Each texel of a half-float member stores its bits through the heap group's unsigned
     /// integer twin where the handle's class names one (`super::Write::heap_bits`).
     pub heap_bits: bool,
+    /// The slot's variant binds a texture of this extended-range format: each texel is stored as
+    /// a write stores it, its raw code (`super::Write::extended`).
+    pub extended: Option<crate::metal::format::ExtendedRange>,
+    /// Set by `slice_coop::plan_cooperative` when the enclosing single-thread guard is lifted so
+    /// all workgroup threads stride across the block's cells together.
+    pub cooperative: Option<CoopSlice>,
 }
 
 impl Slice {
     pub(super) fn words(&self) -> u32 {
         self.leaf.cost()
             + if self.contained { 64 } else { 0 }
-            + if self.guard { 48 } else { 0 }
+            + if self.guard { 64 } else { 0 }
+            + match self.cooperative {
+                Some(c) => {
+                    32 + 12 * u32::from(c.barrier_before) + 12 * u32::from(c.barrier_after)
+                }
+                None => 0,
+            }
             + super::emit::class_write_words(self.class)
             + self.heap_half.map_or(0, |c| {
                 super::HEAP_CLASS_WORDS + super::emit::class_write_words(c) + 32
@@ -116,6 +136,12 @@ impl Slice {
             + self.half_nans.words()
             + if self.heap_bits {
                 super::heap_bits_write_words()
+            } else {
+                0
+            }
+            + if self.extended.is_some() {
+                crate::lower::arith::extended_range::ENCODE_WORDS
+                    + crate::lower::arith::extended_range::plane_words(self.extended)
             } else {
                 0
             }
@@ -286,6 +312,15 @@ pub(super) fn select(
         }
     };
     observe(cx, image, t.image, Some(class))?;
+    // Metal binds an extended-range texture only to a `float` or `half` parameter; a slice of whole
+    // texels stores each as a write does, and a narrower element's is not built.
+    let extended = super::extended_range(cx, image)?;
+    if let Some(form) = extended {
+        if !matches!(conv, TexelConv::F32 | TexelConv::F16) || lanes != 4 {
+            return Err(crate::error::Unsupported::not_implemented(crate::error::Feature::Format).into());
+        }
+        cx.families.arith.converts(form);
+    }
     if !image_access(cx, image)?.0 {
         return Err(imageblocks());
     }
@@ -329,7 +364,7 @@ pub(super) fn select(
     if conv == TexelConv::F32 {
         super::half_storage_facts(cx, image, class, (heap_half, heap_bits))?;
     }
-    let half_nans = match conv == TexelConv::F16 {
+    let half_nans = match conv == TexelConv::F16 && extended.is_none() {
         true => super::half_nans(cx, image, (false, heap_bits))?,
         false => super::HalfNans::Held,
     };
@@ -350,5 +385,7 @@ pub(super) fn select(
         heap_small_floats,
         half_nans,
         heap_bits,
+        extended,
+        cooperative: None,
     })))
 }

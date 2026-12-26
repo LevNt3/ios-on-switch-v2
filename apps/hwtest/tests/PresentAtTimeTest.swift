@@ -65,6 +65,7 @@ struct PresentAtTimeTest: HWTest {
         metrics.set("hlag_p50_ms", Stats.percentile(handlerLag, 0.5), digits: 1)
         metrics.set("hc_p50_ms", handlerAfterCommit(frames), digits: 1)
         metrics.set("drawable", timed.drawable)
+        metrics.set("layer_off_ms", timed.layerOffsetMs, digits: 1)
         metrics.set("d_flips", timed.flips)
         for name in Self.counters {
             if let before = kernelBefore[name], let after = kernelAfter[name] {
@@ -106,10 +107,9 @@ struct PresentAtTimeTest: HWTest {
         let frames: [PresentTimeVerdict.Frame]
         let drawable: String
         let flips: Int
+        let layerOffsetMs: Double
     }
 
-    /// One phase on a fresh layer the size the stage has when the test builds it (as boots 19-22 ran it), and window
-    /// B's flips meanwhile (-1 when kern.switch_planes_flips cannot be read).
     private func phase(
         _ context: TestContext, _ mode: PresentMode, seconds: Double, paths: CommandPaths
     ) async throws
@@ -124,6 +124,7 @@ struct PresentAtTimeTest: HWTest {
             stage.layer.addSublayer(run.layer)
             return run
         }
+        let layerOffsetMs = await run.alignToHostTime()
         await MainActor.run { run.start() }
         _ = await done.wait(timeout: seconds + 5)
         let presented = await MainActor.run { run.everyPresented() }
@@ -131,7 +132,10 @@ struct PresentAtTimeTest: HWTest {
         let flipsAfter = PlanesTest.totals(["flips"]).values["flips"]
         let (frames, size) = await MainActor.run { (run.results, run.drawableSize) }
         let flips = flipsBefore.flatMap { before in flipsAfter.map { $0 - before } } ?? -1
-        return PhaseResult(frames: frames, drawable: "\(Int(size.width))x\(Int(size.height))", flips: flips)
+        return PhaseResult(
+            frames: frames, drawable: "\(Int(size.width))x\(Int(size.height))", flips: flips,
+            layerOffsetMs: layerOffsetMs
+        )
     }
 
     /// Which of PresentMode.sweepTargets a drawable of the sweep asked for.

@@ -213,11 +213,10 @@ bool isIdentityTextureCopy(SwitchMetalTexture *a, NSUInteger ss, NSUInteger sl, 
     }
     if (isIdentityTextureCopy(a, ss, sl, so, b, ds, dl, dorg, form))
         return;
-    [_cb retain:s];
-    [_cb retain:d];
+    gm20bRetainObject(_cb, a);
+    gm20bRetainObject(_cb, b);
     noteReadAsData(s);
-    if (SwitchMetalTexture *dst = gm20bAsTexture(d))
-        declareGpuWrites(dst);
+    declareGpuWrites(b);
     Cmd m = cmd(OpCopyTexture);
     m.a = form;
     m.obj = (__bridge void *)s;
@@ -293,7 +292,7 @@ bool isIdentityTextureCopy(SwitchMetalTexture *a, NSUInteger ss, NSUInteger sl, 
         if (!r.length)
             return;
     }
-    [_cb retain:b];
+    gm20bRetainObject(_cb, t);
     Cmd m = cmd(OpFillBuffer);
     m.obj = (__bridge void *)b;
     m.a = value;
@@ -319,8 +318,8 @@ bool isIdentityTextureCopy(SwitchMetalTexture *a, NSUInteger ss, NSUInteger sl, 
         if (!n)
             return;
     }
-    [_cb retain:s];
-    [_cb retain:d];
+    gm20bRetainObject(_cb, a);
+    gm20bRetainObject(_cb, b);
     Cmd m = cmd(OpCopyBuffer);
     m.obj = (__bridge void *)s;
     m.obj2 = (__bridge void *)d;
@@ -368,8 +367,8 @@ bool isIdentityTextureCopy(SwitchMetalTexture *a, NSUInteger ss, NSUInteger sl, 
     int aspect;
     if (!bufferCopy(_cb, "copyFromBuffer:toTexture:", s, d, ds, dl, dorg, size, so, row, image, options, true, aspect))
         return;
-    [_cb retain:s];
-    [_cb retain:d];
+    gm20bRetain(_cb, s);
+    gm20bRetain(_cb, d);
     if (SwitchMetalTexture *dst = gm20bAsTexture(d))
         declareGpuWrites(dst);
     Cmd m = cmd(OpCopyBufferToTexture);
@@ -419,8 +418,8 @@ bool isIdentityTextureCopy(SwitchMetalTexture *a, NSUInteger ss, NSUInteger sl, 
     int aspect;
     if (!bufferCopy(_cb, "copyFromTexture:toBuffer:", d, s, ss, sl, so, size, dof, row, image, options, false, aspect))
         return;
-    [_cb retain:s];
-    [_cb retain:d];
+    gm20bRetain(_cb, s);
+    gm20bRetain(_cb, d);
     noteReadAsData(s);
     Cmd m = cmd(OpCopyTextureToBuffer);
     m.obj = (__bridge void *)s;

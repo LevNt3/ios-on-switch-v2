@@ -1,0 +1,639 @@
+load("@bazel_skylib//rules:expand_template.bzl", "expand_template")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("//bazel/lint:defs.bzl", "lint_files")
+load(
+    "//translate/arm64e/native:defs.bzl",
+    "a64x_dsc_splice",
+    "a64x_dsc_splice_bundle",
+    "a64x_py_gen",
+    "a64x_splice_host_test",
+    "a64x_splice_objs",
+    "a64x_sym_entries",
+    "repo_root",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_BROTLI_ROOT = repo_root("@brotli_src//:all")
+
+_XZ_ROOT = repo_root("@xz_src//:all")
+
+_LIBZ = "/usr/lib/libz.1.dylib"
+
+_LIBBZ2 = "/usr/lib/libbz2.1.0.dylib"
+
+_LIBCOMP = "/usr/lib/libcompression.dylib"
+
+_LIBLZMA = "/usr/lib/liblzma.5.dylib"
+
+a64x_splice_objs(
+    name = "mem_ops_objs",
+    srcs = [
+        "mem_ops.S",
+        "@arm_optimized_routines//:string/aarch64/memcmp.S",
+        "@arm_optimized_routines//:string/aarch64/memcpy-advsimd.S",
+        "@arm_optimized_routines//:string/aarch64/memset.S",
+        "@arm_optimized_routines//:string/aarch64/strlen.S",
+    ],
+    hdrs = [
+        "//translate/arm64e/native:memset_pattern.h",
+        "@arm_optimized_routines//:string/aarch64/asmdefs.h",
+    ],
+    copts = ["-DWANT_GNU_PROPERTY=0"],
+)
+
+_CODEC_COPTS = [
+    "-mstack-probe-size=1048576",
+]
+
+_BROTLI_COMMON_HDRS = [
+    "@brotli_src//:c/common/dictionary.h",
+    "@brotli_src//:c/common/platform.h",
+    "@brotli_src//:c/common/transform.h",
+    "@brotli_src//:c/include/brotli/decode.h",
+    "@brotli_src//:c/include/brotli/port.h",
+    "@brotli_src//:c/include/brotli/shared_dictionary.h",
+    "@brotli_src//:c/include/brotli/types.h",
+]
+
+_XZ_API_HDRS = [
+    "@xz_src//:src/liblzma/api/lzma.h",
+    "@xz_src//:src/liblzma/api/lzma/base.h",
+    "@xz_src//:src/liblzma/api/lzma/bcj.h",
+    "@xz_src//:src/liblzma/api/lzma/block.h",
+    "@xz_src//:src/liblzma/api/lzma/check.h",
+    "@xz_src//:src/liblzma/api/lzma/container.h",
+    "@xz_src//:src/liblzma/api/lzma/delta.h",
+    "@xz_src//:src/liblzma/api/lzma/filter.h",
+    "@xz_src//:src/liblzma/api/lzma/hardware.h",
+    "@xz_src//:src/liblzma/api/lzma/index.h",
+    "@xz_src//:src/liblzma/api/lzma/index_hash.h",
+    "@xz_src//:src/liblzma/api/lzma/lzma12.h",
+    "@xz_src//:src/liblzma/api/lzma/stream_flags.h",
+    "@xz_src//:src/liblzma/api/lzma/version.h",
+    "@xz_src//:src/liblzma/api/lzma/vli.h",
+]
+
+py_binary(
+    name = "zlib_ng_gen_tool",
+    srcs = ["zlib_ng_gen.py"],
+    main = "zlib_ng_gen.py",
+)
+
+# Generate zlib-ng headers (replacing @ZLIB_SYMBOL_PREFIX@) and eliminate the
+# function-pointer table in deflate.c so all rodata stays in __TEXT,__const.
+a64x_py_gen(
+    name = "zlib_ng_gen",
+    srcs = [
+        "@zlib_ng//:deflate.c",
+        "@zlib_ng//:trees.c",
+        "@zlib_ng//:zconf.h.in",
+        "@zlib_ng//:zlib.h.in",
+        "@zlib_ng//:zlib_name_mangling.h.empty",
+        "@zlib_ng//:zutil.h",
+    ],
+    outs = [
+        "zlib_gen/deflate_noptr.c",
+        "zlib_gen/trees_noptr.c",
+        "zlib_gen/zconf.h",
+        "zlib_gen/zlib.h",
+        "zlib_gen/zlib_name_mangling.h",
+        "zlib_gen/zutil.h",
+    ],
+    tool = ":zlib_ng_gen_tool",
+)
+
+a64x_dsc_splice(
+    name = "zlib_full",
+    srcs = [
+        "zlib_support.c",
+        ":zlib_gen/deflate_noptr.c",
+        ":zlib_gen/trees_noptr.c",
+        "@zlib_ng//:adler32.c",
+        "@zlib_ng//:arch/arm/adler32_neon.c",
+        "@zlib_ng//:arch/arm/chunkset_neon.c",
+        "@zlib_ng//:arch/arm/compare256_neon.c",
+        "@zlib_ng//:arch/arm/crc32_armv8.c",
+        "@zlib_ng//:arch/arm/slide_hash_neon.c",
+        "@zlib_ng//:arch/generic/adler32_c.c",
+        "@zlib_ng//:arch/generic/adler32_fold_c.c",
+        "@zlib_ng//:arch/generic/chunkset_c.c",
+        "@zlib_ng//:arch/generic/compare256_c.c",
+        "@zlib_ng//:arch/generic/crc32_braid_c.c",
+        "@zlib_ng//:arch/generic/crc32_fold_c.c",
+        "@zlib_ng//:arch/generic/slide_hash_c.c",
+        "@zlib_ng//:compress.c",
+        "@zlib_ng//:crc32.c",
+        "@zlib_ng//:crc32_braid_comb.c",
+        "@zlib_ng//:deflate_fast.c",
+        "@zlib_ng//:deflate_huff.c",
+        "@zlib_ng//:deflate_medium.c",
+        "@zlib_ng//:deflate_quick.c",
+        "@zlib_ng//:deflate_rle.c",
+        "@zlib_ng//:deflate_slow.c",
+        "@zlib_ng//:deflate_stored.c",
+        "@zlib_ng//:inflate.c",
+        "@zlib_ng//:inftrees.c",
+        "@zlib_ng//:insert_string.c",
+        "@zlib_ng//:insert_string_roll.c",
+        "@zlib_ng//:uncompr.c",
+    ],
+    hdrs = [
+        ":zlib_gen/zconf.h",
+        ":zlib_gen/zlib.h",
+        ":zlib_gen/zlib_name_mangling.h",
+        ":zlib_gen/zutil.h",
+        "@zlib_ng//:adler32_p.h",
+        "@zlib_ng//:arch/arm/acle_intrins.h",
+        "@zlib_ng//:arch/arm/arm_features.h",
+        "@zlib_ng//:arch/arm/arm_functions.h",
+        "@zlib_ng//:arch/arm/neon_intrins.h",
+        "@zlib_ng//:arch/generic/chunk_128bit_perm_idx_lut.h",
+        "@zlib_ng//:arch/generic/chunk_256bit_perm_idx_lut.h",
+        "@zlib_ng//:arch/generic/chunk_permute_table.h",
+        "@zlib_ng//:arch/generic/compare256_p.h",
+        "@zlib_ng//:arch/generic/generic_functions.h",
+        "@zlib_ng//:arch_functions.h",
+        "@zlib_ng//:chunkset_tpl.h",
+        "@zlib_ng//:compare256_rle.h",
+        "@zlib_ng//:cpu_features.h",
+        "@zlib_ng//:crc32.h",
+        "@zlib_ng//:crc32_braid_comb_p.h",
+        "@zlib_ng//:crc32_braid_p.h",
+        "@zlib_ng//:crc32_braid_tbl.h",
+        "@zlib_ng//:deflate.h",
+        "@zlib_ng//:deflate_p.h",
+        "@zlib_ng//:fallback_builtins.h",
+        "@zlib_ng//:functable.h",
+        "@zlib_ng//:inffast_tpl.h",
+        "@zlib_ng//:inffixed_tbl.h",
+        "@zlib_ng//:inflate.h",
+        "@zlib_ng//:inflate_p.h",
+        "@zlib_ng//:inftrees.h",
+        "@zlib_ng//:insert_string_tpl.h",
+        "@zlib_ng//:match_tpl.h",
+        "@zlib_ng//:trees.h",
+        "@zlib_ng//:trees_emit.h",
+        "@zlib_ng//:trees_tbl.h",
+        "@zlib_ng//:zbuild.h",
+        "@zlib_ng//:zendian.h",
+        "@zlib_ng//:zmemory.h",
+        "@zlib_ng//:zutil_p.h",
+    ],
+    copts = _CODEC_COPTS + [
+        "-DARM_CRC32",
+        "-DARM_NEON",
+        "-DARM_NEON_HASLD4",
+        "-DDISABLE_RUNTIME_CPU_DETECTION",
+        "-DHAVE_BUILTIN_CTZ",
+        "-DHAVE_BUILTIN_CTZLL",
+        "-DUNALIGNED_OK",
+        "-DUNALIGNED64_OK",
+        "-DWITHOUT_CHORBA",
+        "-DZLIB_COMPAT",
+    ],
+    entries = a64x_sym_entries(
+        _LIBZ,
+        [
+            ("_compress", "12800004"),
+            "_compress2",
+            ("_compressBound", "8b403008"),
+            "_deflate",
+            "_deflateBound",
+            "_deflateCopy",
+            "_deflateEnd",
+            "_deflateGetDictionary",
+            ("_deflateInit2_", "d503237f", "_switch_deflateInit2_"),
+            ("_deflateInit_", "aa0303e7", "_switch_deflateInit_"),
+            "_deflateParams",
+            "_deflatePending",
+            "_deflatePrime",
+            "_deflateReset",
+            "_deflateResetKeep",
+            "_deflateSetDictionary",
+            "_deflateSetHeader",
+            "_deflateTune",
+            "_inflate",
+            "_inflateCodesUsed",
+            "_inflateCopy",
+            "_inflateEnd",
+            "_inflateGetDictionary",
+            "_inflateGetHeader",
+            ("_inflateInit2_", "d503237f", "_switch_inflateInit2_"),
+            ("_inflateInit_", "aa0203e3", "_switch_inflateInit_"),
+            "_inflateMark",
+            "_inflatePrime",
+            "_inflateReset",
+            "_inflateReset2",
+            "_inflateResetKeep",
+            "_inflateSetDictionary",
+            "_inflateSync",
+            "_inflateSyncPoint",
+            "_inflateUndermine",
+            "_inflateValidate",
+            "_uncompress",
+            "_uncompress2",
+        ],
+    ),
+    extra_objs = [":mem_ops_objs"],
+    imports = [
+        "_dsc_libz_zcalloc " + _LIBZ + " - 2c92c9040 1b017c40 0",
+        "_dsc_libz_zcfree " + _LIBZ + " - 2c92c6180 aa0103e0 0",
+        "_dsc_libz_zsetalloc_sentinel " + _LIBZ + " - 2c92c8814 d2800000 0",
+        "_dsc_libz_zsetfree_sentinel " + _LIBZ + " - 2c92c881c d65f03c0 0",
+    ],
+)
+
+# Make bzip2's 3 immutable lookup tables const so they live in __TEXT,__const (0 writable globals).
+expand_template(
+    name = "bzip2_gen_blocksort",
+    out = "bzip2_gen/blocksort.c",
+    substitutions = {"Int32 incs[14]": "const Int32 incs[14]"},
+    template = "@bzip2_src//:blocksort.c",
+)
+
+expand_template(
+    name = "bzip2_gen_crctable",
+    out = "bzip2_gen/crctable.c",
+    substitutions = {"UInt32 BZ2_crc32Table[256]": "const UInt32 BZ2_crc32Table[256]"},
+    template = "@bzip2_src//:crctable.c",
+)
+
+expand_template(
+    name = "bzip2_gen_randtable",
+    out = "bzip2_gen/randtable.c",
+    substitutions = {"Int32 BZ2_rNums[512]": "const Int32 BZ2_rNums[512]"},
+    template = "@bzip2_src//:randtable.c",
+)
+
+expand_template(
+    name = "bzip2_gen_bzlib_private",
+    out = "bzip2_gen/bzlib_private.h",
+    substitutions = {
+        "extern Int32 BZ2_rNums[512];": "extern const Int32 BZ2_rNums[512];",
+        "extern UInt32 BZ2_crc32Table[256];": "extern const UInt32 BZ2_crc32Table[256];",
+    },
+    template = "@bzip2_src//:bzlib_private.h",
+)
+
+filegroup(
+    name = "bzip2_const_gen",
+    srcs = [
+        ":bzip2_gen_blocksort",
+        ":bzip2_gen_bzlib_private",
+        ":bzip2_gen_crctable",
+        ":bzip2_gen_randtable",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "bzip2_core",
+    srcs = [
+        "bzip2_entry.c",
+        ":bzip2_gen/blocksort.c",
+        ":bzip2_gen/crctable.c",
+        ":bzip2_gen/randtable.c",
+        "@bzip2_src//:bzlib.c",
+        "@bzip2_src//:compress.c",
+        "@bzip2_src//:decompress.c",
+        "@bzip2_src//:huffman.c",
+    ],
+    hdrs = [
+        ":bzip2_gen/bzlib_private.h",
+        "@bzip2_src//:bzlib.h",
+    ],
+    copts = _CODEC_COPTS + [
+        "-DBZ_NO_STDIO",
+        "-Dmalloc=switch_bz2_malloc",
+        "-Dfree=switch_bz2_free",
+    ],
+    entries = a64x_sym_entries(
+        _LIBBZ2,
+        [
+            "_BZ2_bzBuffToBuffCompress",
+            "_BZ2_bzBuffToBuffDecompress",
+            ("_BZ2_bzCompress", "b4000200"),
+            ("_BZ2_bzCompressEnd", "b40001a0"),
+            "_BZ2_bzCompressInit",
+            "_BZ2_bzDecompress",
+            ("_BZ2_bzDecompressEnd", "b40001a0"),
+            "_BZ2_bzDecompressInit",
+        ],
+    ),
+    extra_objs = [":mem_ops_objs"],
+    imports = [
+        "_dsc_bz2_default_alloc " + _LIBBZ2 + " - 2c76fd81c 1b017c48 0",
+        "_dsc_bz2_default_free " + _LIBBZ2 + " - 2c77030a0 b4000061 0",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "lzfse_codec",
+    srcs = [
+        "lzfse_entry.c",
+        "@lzfse//:src/lzfse_decode.c",
+        "@lzfse//:src/lzfse_decode_base.c",
+        "@lzfse//:src/lzfse_encode.c",
+        "@lzfse//:src/lzfse_encode_base.c",
+        "@lzfse//:src/lzfse_fse.c",
+        "@lzfse//:src/lzvn_decode_base.c",
+        "@lzfse//:src/lzvn_encode_base.c",
+    ],
+    hdrs = [
+        "@lzfse//:src/lzfse.h",
+        "@lzfse//:src/lzfse_encode_tables.h",
+        "@lzfse//:src/lzfse_fse.h",
+        "@lzfse//:src/lzfse_internal.h",
+        "@lzfse//:src/lzfse_tunables.h",
+        "@lzfse//:src/lzvn_decode_base.h",
+        "@lzfse//:src/lzvn_encode_base.h",
+    ],
+    copts = _CODEC_COPTS + [
+        "-DHAVE_LABELS_AS_VALUES=0",
+        "-DLZFSE_API=__attribute__((visibility(\"hidden\")))",
+        "-DNDEBUG",
+    ],
+    entries = [
+        _LIBCOMP + " - 2c77704b4 d503237f _switch_lzfse_decode_buffer",
+        _LIBCOMP + " - 2c7777228 7122441f _switch_lzfse_encode_get_scratch_size",
+        _LIBCOMP + " - 2c7777264 d503237f _switch_lzfse_encode_buffer",
+    ],
+    extra_objs = [":mem_ops_objs"],
+    imports = [
+        "_dsc_lzfse_decode_buffer_fallback " + _LIBCOMP + " - 2c77704b4 d503237f 4",
+        "_dsc_lzfse_encode_buffer_fallback " + _LIBCOMP + " - 2c7777264 d503237f 4",
+    ],
+)
+
+a64x_dsc_splice(
+    name = "lz4_codec",
+    srcs = [
+        "lz4_entry.c",
+        "@lz4//:lib/lz4.c",
+    ],
+    hdrs = [
+        "@lz4//:lib/lz4.h",
+    ],
+    copts = [
+        "-DLZ4_FREESTANDING=0",
+        "-DLZ4LIB_VISIBILITY=__attribute__((visibility(\"hidden\")))",
+    ],
+    entries = [
+        _LIBCOMP + " - 2c776a870 d503237f _switch_lz4_encode_buffer",
+        _LIBCOMP + " - 2c777589c d503237f _switch_lz4raw_decode_buffer",
+        _LIBCOMP + " - 2c777bd6c d503237f _switch_lz4_decode_buffer",
+        _LIBCOMP + " - 2c77a029c d503237f _switch_lz4raw_encode_buffer",
+    ],
+    extra_objs = [":mem_ops_objs"],
+)
+
+a64x_dsc_splice(
+    name = "brotli_codec",
+    srcs = [
+        "brotli_entry.c",
+        "@brotli_src//:c/common/constants.c",
+        "@brotli_src//:c/common/context.c",
+        "@brotli_src//:c/common/shared_dictionary.c",
+        "@brotli_src//:c/dec/bit_reader.c",
+        "@brotli_src//:c/dec/decode.c",
+        "@brotli_src//:c/dec/huffman.c",
+        "@brotli_src//:c/dec/state.c",
+    ],
+    hdrs = _BROTLI_COMMON_HDRS + [
+        "@brotli_src//:c/common/constants.h",
+        "@brotli_src//:c/common/context.h",
+        "@brotli_src//:c/common/shared_dictionary_internal.h",
+        "@brotli_src//:c/common/version.h",
+        "@brotli_src//:c/dec/bit_reader.h",
+        "@brotli_src//:c/dec/huffman.h",
+        "@brotli_src//:c/dec/prefix.h",
+        "@brotli_src//:c/dec/state.h",
+    ],
+    copts = _CODEC_COPTS + [
+        "-Dmalloc=switch_brotli_malloc",
+        "-Dfree=switch_brotli_free",
+    ],
+    entries = [
+        _LIBCOMP + " - 2c7770728 d503237f _BrotliDecoderCreateInstance",
+        _LIBCOMP + " - 2c77708dc b9400008 _BrotliDecoderSetParameter",
+        _LIBCOMP + " - 2c7772270 b40002e0 _BrotliDecoderDestroyInstance",
+        _LIBCOMP + " - 2c777327c d503237f _BrotliDecoderDecompressStream",
+        _LIBCOMP + " - 2c779c288 d503237f _BrotliDecoderDecompress",
+        _LIBCOMP + " - 2c77c5c2c d503237f _switch_brotli_decode_buffer",
+    ],
+    extra_objs = [":mem_ops_objs"],
+    imports = [
+        "_BrotliGetDictionary " + _LIBCOMP + " - 2c7770934 f0053900 0",
+        "_BrotliGetTransforms " + _LIBCOMP + " - 2c77708d0 f0053900 0",
+        "_BrotliTransformDictionaryWord " + _LIBCOMP + " - 2c7779448 d503237f 0",
+        "_dsc_brotli_default_alloc " + _LIBCOMP + " - 2c7774d88 aa0103e0 0",
+        "_dsc_brotli_default_free " + _LIBCOMP + " - 2c777249c aa0103e0 0",
+    ],
+    includes = [_BROTLI_ROOT + "/c/include"],
+)
+
+a64x_dsc_splice(
+    name = "lzma_codec",
+    srcs = [
+        "lzma_filters.c",
+        "@xz_src//:src/liblzma/check/check.c",
+        "@xz_src//:src/liblzma/check/crc32_fast.c",
+        "@xz_src//:src/liblzma/check/crc64_fast.c",
+        "@xz_src//:src/liblzma/check/sha256.c",
+        "@xz_src//:src/liblzma/common/alone_decoder.c",
+        "@xz_src//:src/liblzma/common/alone_encoder.c",
+        "@xz_src//:src/liblzma/common/auto_decoder.c",
+        "@xz_src//:src/liblzma/common/block_buffer_decoder.c",
+        "@xz_src//:src/liblzma/common/block_buffer_encoder.c",
+        "@xz_src//:src/liblzma/common/block_decoder.c",
+        "@xz_src//:src/liblzma/common/block_encoder.c",
+        "@xz_src//:src/liblzma/common/block_header_decoder.c",
+        "@xz_src//:src/liblzma/common/block_header_encoder.c",
+        "@xz_src//:src/liblzma/common/block_util.c",
+        "@xz_src//:src/liblzma/common/common.c",
+        "@xz_src//:src/liblzma/common/easy_buffer_encoder.c",
+        "@xz_src//:src/liblzma/common/easy_encoder.c",
+        "@xz_src//:src/liblzma/common/easy_preset.c",
+        "@xz_src//:src/liblzma/common/filter_buffer_decoder.c",
+        "@xz_src//:src/liblzma/common/filter_buffer_encoder.c",
+        "@xz_src//:src/liblzma/common/filter_common.c",
+        "@xz_src//:src/liblzma/common/filter_flags_decoder.c",
+        "@xz_src//:src/liblzma/common/filter_flags_encoder.c",
+        "@xz_src//:src/liblzma/common/index.c",
+        "@xz_src//:src/liblzma/common/index_encoder.c",
+        "@xz_src//:src/liblzma/common/index_hash.c",
+        "@xz_src//:src/liblzma/common/stream_buffer_decoder.c",
+        "@xz_src//:src/liblzma/common/stream_buffer_encoder.c",
+        "@xz_src//:src/liblzma/common/stream_decoder.c",
+        "@xz_src//:src/liblzma/common/stream_encoder.c",
+        "@xz_src//:src/liblzma/common/stream_flags_common.c",
+        "@xz_src//:src/liblzma/common/stream_flags_decoder.c",
+        "@xz_src//:src/liblzma/common/stream_flags_encoder.c",
+        "@xz_src//:src/liblzma/common/vli_decoder.c",
+        "@xz_src//:src/liblzma/common/vli_encoder.c",
+        "@xz_src//:src/liblzma/common/vli_size.c",
+        "@xz_src//:src/liblzma/delta/delta_common.c",
+        "@xz_src//:src/liblzma/delta/delta_decoder.c",
+        "@xz_src//:src/liblzma/delta/delta_encoder.c",
+        "@xz_src//:src/liblzma/lz/lz_decoder.c",
+        "@xz_src//:src/liblzma/lz/lz_encoder.c",
+        "@xz_src//:src/liblzma/lz/lz_encoder_mf.c",
+        "@xz_src//:src/liblzma/lzma/fastpos_table.c",
+        "@xz_src//:src/liblzma/lzma/lzma2_decoder.c",
+        "@xz_src//:src/liblzma/lzma/lzma2_encoder.c",
+        "@xz_src//:src/liblzma/lzma/lzma_decoder.c",
+        "@xz_src//:src/liblzma/lzma/lzma_encoder.c",
+        "@xz_src//:src/liblzma/lzma/lzma_encoder_optimum_fast.c",
+        "@xz_src//:src/liblzma/lzma/lzma_encoder_optimum_normal.c",
+        "@xz_src//:src/liblzma/lzma/lzma_encoder_presets.c",
+        "@xz_src//:src/liblzma/rangecoder/price_table.c",
+        "@xz_src//:src/liblzma/simple/arm.c",
+        "@xz_src//:src/liblzma/simple/arm64.c",
+        "@xz_src//:src/liblzma/simple/armthumb.c",
+        "@xz_src//:src/liblzma/simple/ia64.c",
+        "@xz_src//:src/liblzma/simple/powerpc.c",
+        "@xz_src//:src/liblzma/simple/riscv.c",
+        "@xz_src//:src/liblzma/simple/simple_coder.c",
+        "@xz_src//:src/liblzma/simple/simple_decoder.c",
+        "@xz_src//:src/liblzma/simple/simple_encoder.c",
+        "@xz_src//:src/liblzma/simple/sparc.c",
+        "@xz_src//:src/liblzma/simple/x86.c",
+    ],
+    hdrs = [
+        "lzma_config/config.h",
+        "@xz_src//:src/common/mythread.h",
+        "@xz_src//:src/common/sysdefs.h",
+        "@xz_src//:src/common/tuklib_common.h",
+        "@xz_src//:src/common/tuklib_config.h",
+        "@xz_src//:src/common/tuklib_integer.h",
+        "@xz_src//:src/liblzma/check/check.h",
+        "@xz_src//:src/liblzma/check/crc32_arm64.h",
+        "@xz_src//:src/liblzma/check/crc32_table_be.h",
+        "@xz_src//:src/liblzma/check/crc32_table_le.h",
+        "@xz_src//:src/liblzma/check/crc64_table_be.h",
+        "@xz_src//:src/liblzma/check/crc64_table_le.h",
+        "@xz_src//:src/liblzma/check/crc_common.h",
+        "@xz_src//:src/liblzma/common/alone_decoder.h",
+        "@xz_src//:src/liblzma/common/block_buffer_encoder.h",
+        "@xz_src//:src/liblzma/common/block_decoder.h",
+        "@xz_src//:src/liblzma/common/block_encoder.h",
+        "@xz_src//:src/liblzma/common/common.h",
+        "@xz_src//:src/liblzma/common/easy_preset.h",
+        "@xz_src//:src/liblzma/common/filter_common.h",
+        "@xz_src//:src/liblzma/common/filter_decoder.h",
+        "@xz_src//:src/liblzma/common/filter_encoder.h",
+        "@xz_src//:src/liblzma/common/index.h",
+        "@xz_src//:src/liblzma/common/index_decoder.h",
+        "@xz_src//:src/liblzma/common/index_encoder.h",
+        "@xz_src//:src/liblzma/common/memcmplen.h",
+        "@xz_src//:src/liblzma/common/stream_decoder.h",
+        "@xz_src//:src/liblzma/common/stream_flags_common.h",
+        "@xz_src//:src/liblzma/delta/delta_common.h",
+        "@xz_src//:src/liblzma/delta/delta_decoder.h",
+        "@xz_src//:src/liblzma/delta/delta_encoder.h",
+        "@xz_src//:src/liblzma/delta/delta_private.h",
+        "@xz_src//:src/liblzma/lz/lz_decoder.h",
+        "@xz_src//:src/liblzma/lz/lz_encoder.h",
+        "@xz_src//:src/liblzma/lz/lz_encoder_hash.h",
+        "@xz_src//:src/liblzma/lz/lz_encoder_hash_table.h",
+        "@xz_src//:src/liblzma/lzma/fastpos.h",
+        "@xz_src//:src/liblzma/lzma/lzma2_decoder.h",
+        "@xz_src//:src/liblzma/lzma/lzma2_encoder.h",
+        "@xz_src//:src/liblzma/lzma/lzma_common.h",
+        "@xz_src//:src/liblzma/lzma/lzma_decoder.h",
+        "@xz_src//:src/liblzma/lzma/lzma_encoder.h",
+        "@xz_src//:src/liblzma/lzma/lzma_encoder_private.h",
+        "@xz_src//:src/liblzma/rangecoder/price.h",
+        "@xz_src//:src/liblzma/rangecoder/range_common.h",
+        "@xz_src//:src/liblzma/rangecoder/range_decoder.h",
+        "@xz_src//:src/liblzma/rangecoder/range_encoder.h",
+        "@xz_src//:src/liblzma/simple/simple_coder.h",
+        "@xz_src//:src/liblzma/simple/simple_decoder.h",
+        "@xz_src//:src/liblzma/simple/simple_encoder.h",
+        "@xz_src//:src/liblzma/simple/simple_private.h",
+    ] + _XZ_API_HDRS,
+    copts = _CODEC_COPTS + [
+        "-DHAVE_CONFIG_H",
+        "-DLZMA_API_STATIC",
+        "-Dmalloc=switch_lzma_malloc",
+        "-Dcalloc=switch_lzma_calloc",
+        "-Dfree=switch_lzma_free",
+    ],
+    entries = a64x_sym_entries(
+        _LIBLZMA,
+        [
+            "_lzma_alone_decoder",
+            "_lzma_alone_encoder",
+            "_lzma_auto_decoder",
+            "_lzma_block_buffer_decode",
+            ("_lzma_block_buffer_encode", "52800027"),
+            "_lzma_block_decoder",
+            "_lzma_block_encoder",
+            ("_lzma_code", "aa0003e8"),
+            ("_lzma_crc32", "2a2203e8"),
+            ("_lzma_crc64", "aa2203e8"),
+            "_lzma_easy_buffer_encode",
+            "_lzma_easy_encoder",
+            ("_lzma_end", "b40002e0"),
+            "_lzma_raw_buffer_decode",
+            "_lzma_raw_buffer_encode",
+            "_lzma_raw_decoder",
+            "_lzma_raw_encoder",
+            "_lzma_stream_buffer_decode",
+            "_lzma_stream_buffer_encode",
+            "_lzma_stream_decoder",
+            "_lzma_stream_encoder",
+        ],
+    ),
+    extra_objs = [":mem_ops_objs"],
+    imports = [
+        "_dsc_lzma_alloc " + _LIBLZMA + " - 2c7eec7d8 f100041f 0",
+        "_dsc_lzma_alloc_zero " + _LIBLZMA + " - 2c7eec808 d503237f 0",
+        "_dsc_lzma_free " + _LIBLZMA + " - 2c7eec888 aa0003e8 0",
+    ],
+    includes = [
+        "translate/arm64e/native/compression/lzma_config",
+    ],
+)
+
+a64x_dsc_splice_bundle(
+    name = "compression_24B119",
+    units = [
+        ":brotli_codec",
+        ":bzip2_core",
+        ":lz4_codec",
+        ":lzfse_codec",
+        ":lzma_codec",
+        ":zlib_full",
+    ],
+)
+
+cc_library(
+    name = "brotli_dict_testonly",
+    testonly = True,
+    srcs = [
+        "@brotli_src//:c/common/dictionary.c",
+        "@brotli_src//:c/common/transform.c",
+    ],
+    hdrs = _BROTLI_COMMON_HDRS + _XZ_API_HDRS,
+    copts = ["-I" + _BROTLI_ROOT + "/c/include"],
+)
+
+a64x_splice_host_test(
+    name = "compression_test",
+    srcs = ["compression_test.cpp"],
+    copts = [
+        "-I" + _XZ_ROOT + "/src/liblzma/api",
+        "-I" + _BROTLI_ROOT + "/c/include",
+    ],
+    data = [":compression_24B119"],
+    linkopts = [
+        "-lbz2",
+        "-lcompression",
+        "-lz",
+    ],
+    deps = [":brotli_dict_testonly"],
+)

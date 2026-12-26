@@ -91,13 +91,7 @@ inline unsigned stackPosition(unsigned layer)
 }
 
 // --- Surfaces -----------------------------------------------------------------------------------------------------------
-constexpr uint32_t fourcc(char a, char b, char c, char d)
-{
-    return static_cast<uint32_t>(static_cast<unsigned char>(a)) << 24 |
-           static_cast<uint32_t>(static_cast<unsigned char>(b)) << 16 |
-           static_cast<uint32_t>(static_cast<unsigned char>(c)) << 8 |
-           static_cast<uint32_t>(static_cast<unsigned char>(d));
-}
+using switch_window_caps::fourcc;
 
 // An IOSurface as the kernel's IOSurface describes it (plane fields for planar formats only).
 struct Surface {
@@ -284,7 +278,15 @@ enum : uint32_t {
     kStartAddrHiU = 0x0f,
     kMemfetchDebugStatus = 0x2a,
     kMemfetchControl = 0x2b,
-    kCdeControl = 0x2f,  // DC_WINBUF
+    kCdeControl = 0x2f,
+    kCdeComptagBaseLo = 0x30,
+    kCdeComptagBaseHi = 0x32,
+    kCdeZbcColor = 0x34,
+    kCdeSurfaceOffset = 0x35,
+    kCdeCtbEntry = 0x36,
+    kCdeCgSwOvr = 0x37,
+    kCdePmControl = 0x38,
+    kCdePmCounter = 0x39,  // DC_WINBUF
     kHFilter0 = 0x101,
     kCscYof = 0x111,
     kVFilter0 = 0x119,  // WINC
@@ -311,7 +313,7 @@ inline uint32_t vFilterTap(unsigned i)
 // Rounded from the standards' Kr/Kb with video range scaled by 255/219 (luma) and 255/224 (chroma); tests check them against
 // the float conversion, and BT.601 video range within one step of the TRM default every source programs (f0 12a 0 198 39b 32f
 // 204 0). Untagged input uses the same conservative BT.601 policy as VIC.
-enum Matrix {
+enum Matrix : uint8_t {
     kBt601,
     kBt709,
     kBt2020
@@ -339,21 +341,38 @@ inline uint32_t ddaIncrement(uint32_t in, uint32_t out, uint32_t maxWhole)
     return inc > static_cast<uint64_t>(maxWhole) << 12 ? 0 : static_cast<uint32_t>(inc);
 }
 
+struct CdeState {
+    uint32_t comptagBaseLo = 0;
+    uint32_t zbcColor = 0;
+    uint32_t surfaceOffset = 0;
+    uint16_t control = 0;
+    uint8_t comptagBaseHi = 0;
+    uint8_t ctbEntry = 0;
+
+    bool enabled() const
+    {
+        return (control & 1u) != 0u;
+    }
+};
+
 // Everything the driver writes for a detached layer, and the part of its surface the window reads.
 struct Image {
-    bool visible = false;     // false: the layer lies off the screen (window off)
-    uint8_t surfaceKind = 0;  // WINBUF_SURFACE_KIND (pitch: 0)
-    uint16_t vOffset = 0;     // ADDR_V_OFFSET (pitch: 0)
+    uint64_t start[2] = {};              // surface byte offsets of the first source row each plane is read from
+    uint64_t readLow = 0, readHigh = 0;  // surface bytes the window reads, rounded out to 4 KiB pages
     uint32_t colorDepth = 0, position = 0, size = 0, prescaled = 0, dda = 0, lineStride = 0, hOffset = 0, options = 0;
-    uint32_t hInitial = 0, vInitial = 0;  // H/V_INITIAL_DDA, 4.12: the first output pixel's source phase
-    uint64_t start[2] = {};               // surface byte offsets of the first source row each plane is read from
-    uint64_t readLow = 0, readHigh = 0;   // surface bytes the window reads, rounded out to 4 KiB pages
-    bool yuv = false;
+    CdeState cde = {};
+    uint16_t hInitial = 0, vInitial = 0;  // H/V_INITIAL_DDA, 4.12: the first output pixel's source phase
+    uint16_t vOffset = 0;                 // ADDR_V_OFFSET (pitch: 0)
     Matrix matrix = kBt601;
+    uint8_t surfaceKind = 0;                              // WINBUF_SURFACE_KIND (pitch: 0)
+    uint8_t byteSwap = 0, lumaBytes = 0, fetchBytes = 0;  // SwitchWindowCaps.h's formats; 0 for the other kinds
+    bool visible = false;                                 // false: the layer lies off the screen (window off)
+    bool yuv = false;
     bool fullRange = false;
     bool convert = false;  // chroma sited where the window does not sample it: VIC resamples it into BGRA first
-    uint8_t byteSwap = 0, lumaBytes = 0, fetchBytes = 0;  // SwitchWindowCaps.h's formats; 0 for the other kinds
 };
+
+static_assert(sizeof(Image) == 96, "keep NativeLegacyDisplay within kalloc_type 16 KiB limit");
 
 // One axis of a window: the destination [d, d + dn) on a screen [0, screen), the source [s, s + sn) of a surface `limit`
 // long. Output pixel i (from the destination's own first) samples source s + (i + 1/2) * sn / dn - 1/2, Core Animation's own
@@ -475,8 +494,8 @@ inline bool imageOf(const Layer &l, uint32_t width, uint32_t height, Image &imag
     image.size = y.size << 16 | x.size;
     image.prescaled = y.count << 16 | x.count * bpp;
     image.dda = y.inc << 16 | x.inc;
-    image.hInitial = x.initial;
-    image.vInitial = y.initial;
+    image.hInitial = static_cast<uint16_t>(x.initial);
+    image.vInitial = static_cast<uint16_t>(y.initial);
     image.hOffset = x.first * bpp;
     const bool scaledX = x.inc != 4096 || (x.initial != 0u);
     const bool scaledY = y.inc != 4096 || (y.initial != 0u);
@@ -546,10 +565,11 @@ inline unsigned checkDetached(const Layer &l, uint32_t width, uint32_t height, c
 }
 
 // --- The swap's layers --------------------------------------------------------------------------------------------------
-// The full-frame UI is above up to two detached layers in the family's stack order.
+// The full-frame UI plus up to two overlay planes in the family's stack order (below or alpha-over above the UI).
 struct Roles {
     int ui = -1, plane = -1, second = -1;
     unsigned extra = 0;
+    uint8_t uiDepth = 0, planeDepth = 1, secondDepth = 2;
 };
 
 inline Roles rolesOf(const bool present[kLayers], const Layer layers[kLayers], uint32_t width, uint32_t height)
@@ -562,9 +582,7 @@ inline Roles rolesOf(const bool present[kLayers], const Layer layers[kLayers], u
     for (unsigned i = 0; i < kLayers; ++i) {
         if (!present[i] || int(i) == r.ui)
             continue;
-        if (r.ui >= 0 && stackPosition(i) > stackPosition(unsigned(r.ui))) {
-            ++r.extra;
-        } else if (r.plane < 0 || stackPosition(i) > stackPosition(unsigned(r.plane))) {
+        if (r.plane < 0 || stackPosition(i) > stackPosition(unsigned(r.plane))) {
             if (r.second >= 0)
                 ++r.extra;
             r.second = r.plane;
@@ -575,6 +593,25 @@ inline Roles rolesOf(const bool present[kLayers], const Layer layers[kLayers], u
             r.second = int(i);
         } else {
             ++r.extra;
+        }
+    }
+    if (r.ui >= 0) {
+        const unsigned uiPos = stackPosition(unsigned(r.ui));
+        unsigned above = 0;
+        if (r.plane >= 0 && stackPosition(unsigned(r.plane)) > uiPos)
+            ++above;
+        if (r.second >= 0 && stackPosition(unsigned(r.second)) > uiPos)
+            ++above;
+        r.uiDepth = static_cast<uint8_t>(above);
+        if (above == 0u) {
+            r.planeDepth = 1u;
+            r.secondDepth = 2u;
+        } else if (above == 1u) {
+            r.planeDepth = 0u;
+            r.secondDepth = 2u;
+        } else {
+            r.planeDepth = 0u;
+            r.secondDepth = 1u;
         }
     }
     return r;

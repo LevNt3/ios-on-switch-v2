@@ -196,4 +196,11 @@ TEST(SwitchDcache, HardwarePagesCoalesceContiguousRuns)
     want.insert(want.end(), second.begin(), second.end());
     EXPECT_EQ(got, want);
 }
+TEST(SwitchDcache, OutwardAlignedInvalidateIssuesPureIvac)
+{
+    switch_dcache_invalidate_aligned_lines(reinterpret_cast<const void *>(0x10000), 12, 60);
+    EXPECT_EQ(take(), (std::vector<Event>{{"ivac", 0x10000}, {"ivac", 0x10040}}));
+    switch_dcache_invalidate_aligned_lines(reinterpret_cast<const void *>(0x10000), 12, 0);
+    EXPECT_TRUE(take().empty());
+}
 }  // namespace

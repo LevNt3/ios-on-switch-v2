@@ -403,6 +403,8 @@ extern sched_ipi_type_t sched_ipi_policy(processor_t dst, thread_t thread,
 extern sched_ipi_type_t sched_ipi_deferred_policy(processor_set_t pset,
     processor_t dst, thread_t thread, sched_ipi_event_t event);
 
+extern uint64_t switch_sched_steal_grace_ticks;
+
 #if defined(CONFIG_SCHED_TIMESHARE_CORE)
 
 extern boolean_t        thread_update_add_thread(thread_t thread);

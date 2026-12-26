@@ -25,6 +25,7 @@ public:
     bool start(const char *name, uint32_t intid, volatile uint8_t *engine, Failed failed);
     void on();
     void off();
+    void stop();
 
     uint32_t taken() const
     {
@@ -38,14 +39,15 @@ public:
 
     uint32_t onAt() const
     {
-        return onAt_;
+        return __atomic_load_n(&onAt_, __ATOMIC_ACQUIRE);
     }
 
     bool failed(char *text, size_t size) const
     {
-        if (taken() == onAt_)
+        if (taken() == onAt())
             return false;
-        switch_falcon_error_describe(&error_, text, size);
+        const switch_falcon_error copy = error_;
+        switch_falcon_error_describe(&copy, text, size);
         return true;
     }
 
@@ -66,7 +68,7 @@ private:
     IOService *nub_ = nullptr;
     struct thread_call *call_ = nullptr;
     bool powered_ = false;
-    uint32_t taken_ = 0, onAt_ = 0;
+    uint32_t taken_ = 0, onAt_ = 0, generation_ = 0, errorGen_ = 0;
     bool checkPending_ = false;
     switch_falcon_error error_ = {};
 };

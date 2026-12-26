@@ -11,6 +11,7 @@
 #include "SwitchGpuChannelEpoch.h"
 #include "SwitchGpuConnectionQuota.h"
 #include "SwitchGpuShaderCompiler.h"
+#include "TegraGM20BCdeABI.h"
 #include "TegraGM20BCompilerABI.h"
 #include "TegraGM20BSchedABI.h"
 #include "TegraGM20BVolatileABI.h"
@@ -111,11 +112,17 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
 
 	bool AGXDeviceUserClient::setUp(task_t task)
 {
+	static int32_t gNextZbcOwner;
 	task_ = task;
 	proc_selfname(owner_, sizeof(owner_));
 	ownerPid_ = proc_selfpid();
+	int32_t zbcId = __atomic_add_fetch(&gNextZbcOwner, 1, __ATOMIC_RELAXED);
+	if (zbcId <= 0)
+		zbcId = __atomic_add_fetch(&gNextZbcOwner, 1, __ATOMIC_RELAXED);
+	zbcOwnerId_ = zbcId > 0 ? zbcId : 1;
 	roleGen_ = __atomic_load_n(&tgm_uc::appRoleGen, __ATOMIC_ACQUIRE);
-	backgroundRole_ = clientHasPrivilege(task, kIOClientPrivilegeForeground) != kIOReturnSuccess;
+	backgroundRole_ =
+		clientHasPrivilege(task, kIOClientPrivilegeForeground) != kIOReturnSuccess;
 	applyLevel();
 
 	lock_ = IOLockAlloc();
@@ -169,6 +176,10 @@ IOReturn AGXDeviceUserClient::clientClose()
 	IOLockUnlock(lock_);
 	switch_gpu_compiler_close(this);
 	drainResources();
+	if (zbcOwnerId_) {
+		tgm_zbc_release_owner(zbcOwnerId_);
+		zbcOwnerId_ = 0;
+	}
 	switch_gpu_channel_epoch_move();
 	terminate();
 	return kIOReturnSuccess;
@@ -178,6 +189,7 @@ void AGXDeviceUserClient::free()
 {
 	if (lock_) {
 		drainResources();
+		drainCpuLeaseSlab();
 		if (retireCall_)
 			thread_call_free(retireCall_);
 		if (wakeCall_)
@@ -191,6 +203,7 @@ void AGXDeviceUserClient::free()
 		for (auto &job : channelJobs_)
 			freeJob(job);
 		boIndex_.destroy();
+		tokenIndex_.destroy();
 		bindTable_.destroy();
 		for (auto &submitLock : submitLocks_)
 			if (submitLock)
@@ -212,7 +225,7 @@ void AGXDeviceUserClient::free()
 		IOLockFree(unmapLock_);
 		unmapLock_ = nullptr;
 	}
-#if TGM_DEBUG_PROBES
+#if defined(SWITCH_GPU_FAULT_HISTORY) && SWITCH_GPU_FAULT_HISTORY
 	for (tgm_bind_history *&history : bindHistory_)
 		if (history)
 			IOFree(history, sizeof(*history));
@@ -231,11 +244,7 @@ AGXDeviceUserClient::Bo *AGXDeviceUserClient::findAddress(uint64_t address, uint
 
 AGXDeviceUserClient::Bo *AGXDeviceUserClient::findToken(uint32_t token)
 {
-	for (Bo *bo = bos_; bo; bo = bo->next) {
-		if (bo->token && bo->token == token)
-			return bo;
-	}
-	return nullptr;
+	return token ? tokenIndex_.find(token) : nullptr;
 }
 
 void AGXDeviceUserClient::releaseBo(Bo *bo)
@@ -354,6 +363,8 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 		const uint32_t sleptOn = waiter;
 		IOReturn ret = kIOReturnNotReady;
 		uint64_t eventGeneration = 0;
+		if (tgm_shutting_down())
+			return kIOReturnAborted;
 		if (woken && waitedOn && switch_gpu_fence_passed(record, in->seqno, waitedOn)) {
 			eventGeneration = eventChannels_[in->channel - 1].generation();
 			if (switch_gpu_fence_identity(record) == waitedOn)
@@ -371,6 +382,8 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 			const uint64_t now = nowNs();
 			if (!chan) {
 				ret = slept ? kIOReturnNotResponding : kIOReturnBadArgument;
+			} else if (tgm_shutting_down()) {
+				ret = kIOReturnAborted;
 			} else if (tgm_chan_error(chan)) {
 				ret = kIOReturnNotResponding;
 			} else if (static_cast<int32_t>(tgm_chan_completed(chan) - in->seqno) >=
@@ -380,16 +393,20 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 			} else if (in->timeout_ns == UINT64_MAX && now - start >= limit_ns) {
 				// CONTRACT: UINT64_MAX means 10 s; then what the GPU is stuck on is killed (this channel's error
 				// ends the wait) and the wait goes on
-				hangHolder_ = current_thread();
-				tgm_chan_stalled(chan, "fence wait", in->seqno, now - start);
-				hangHolder_ = nullptr;
+				if (!tgm_railed() && !tgm_shutting_down()) {
+					hangHolder_ = current_thread();
+					tgm_chan_stalled(chan, "fence wait", in->seqno,
+							 now - start);
+					hangHolder_ = nullptr;
+				}
 				start = now;
 				deadline = now + limit_ns;
 			} else if (!limit_ns || now - start >= limit_ns) {
-				hangHolder_ = current_thread();
-				if (limit_ns)
+				if (limit_ns && !tgm_railed() && !tgm_shutting_down()) {
+					hangHolder_ = current_thread();
 					tgm_chan_check_progress(chan, "fence wait", in->seqno);
-				hangHolder_ = nullptr;
+					hangHolder_ = nullptr;
+				}
 				ret = kIOReturnTimeout;
 			}
 			IOLockUnlock(lock_);
@@ -415,7 +432,7 @@ IOReturn AGXDeviceUserClient::waitFence(const TegraGM20BAbiWaitFence *in)
 			const bool unwoken = (chan != nullptr) && tgm_chan_waiter(chan) == waiter &&
 					     tgm_chan_announced(chan, in->seqno);
 			IOLockUnlock(lock_);
-			if (unwoken)
+			if (unwoken && !tgm_railed() && !tgm_shutting_down())
 				tgm_waiter_unwoken(waiter, seq, in->seqno);
 		}
 	}
@@ -439,6 +456,40 @@ IOReturn AGXDeviceUserClient::getStatus(const TegraGM20BAbiChannel *in, TegraGM2
 // the map kept until unmapped or the connection closes), reached through io_connect_method, which WebKit's GPU process
 // profile admits where it refuses those two MIG routines (21H461 syscall-mig list). The same kernel work as
 // IOConnectMapMemory64: nothing is slower.
+IOReturn AGXDeviceUserClient::resolveMapTokenLocked(uint32_t token, bool holdMapRef,
+						    IOOptionBits *options,
+						    IOMemoryDescriptor **memory, uint64_t *boHandle)
+{
+	if (submitGate_.closed())
+		return kIOReturnNotOpen;
+	if (token == kFenceToken && fence_view_) {
+		fence_view_->retain();
+		*memory = fence_view_;
+		*options = kIOMapAnywhere | kIOMapReadOnly | kIOMapWriteCombineCache;
+		return kIOReturnSuccess;
+	}
+	Bo *bo = findToken(token);
+	if (bo && bo->view && bo->parkState == SwitchGpuParkState::Live) {
+		if (holdMapRef) {
+			++bo->mappingRefs;
+			if (boHandle)
+				*boHandle = bo->handle;
+		}
+		bo->view->retain();
+		*memory = bo->view;
+		const bool isBuffer = bo->buffer.memory != nullptr;
+		const bool prefault = isBuffer && bo->view == bo->buffer.memory;
+		*options = kIOMapAnywhere | (isBuffer ? kIOMapUnique : 0u) |
+			   boMapOptions((bo->flags & TegraGM20BBoCoherent) != 0u, bo->system,
+					prefault, false, bo->bytes);
+		if (*options & kIOMapPrefault)
+			tgm_stats_prefault(bo->bytes);
+		return kIOReturnSuccess;
+	}
+	return (bo && bo->parkState != SwitchGpuParkState::Live) ? kIOReturnNotReady
+								 : kIOReturnBadArgument;
+}
+
 IOReturn AGXDeviceUserClient::mapToken(const TegraGM20BAbiMap *in, TegraGM20BAbiMapReply *out)
 {
 	const uint32_t known = TegraGM20BMapReadOnly | TegraGM20BMapFixed;
@@ -451,25 +502,27 @@ IOReturn AGXDeviceUserClient::mapToken(const TegraGM20BAbiMap *in, TegraGM20BAbi
 	if (!mapping)
 		return kIOReturnNoMemory;
 	uint64_t boHandle = 0;
-	IOLockLock(lock_);
-	if (submitGate_.closed()) {
+	IOOptionBits descOptions = 0;
+	IOMemoryDescriptor *desc = nullptr;
+	IOReturn memRet = kIOReturnBadArgument;
+#if TGM_DEBUG_PROBES
+	if (IOMemoryDescriptor *readback = tgm_readback_memory(this, in->token)) {
+		desc = readback;
+		descOptions = kIOMapAnywhere | kIOMapDefaultCache;
+		memRet = kIOReturnSuccess;
+	}
+#endif
+	if (!desc && in->token == TegraGM20BCompilerStoreToken) {
+		memRet = switch_gpu_compiler_store(&descOptions, &desc);
+	} else if (!desc) {
+		IOLockLock(lock_);
+		memRet = resolveMapTokenLocked(in->token, true, &descOptions, &desc, &boHandle);
 		IOLockUnlock(lock_);
+	}
+	if (memRet != kIOReturnSuccess || !desc) {
 		IODelete(mapping, Mapping, 1);
-		return kIOReturnNotOpen;
+		return memRet != kIOReturnSuccess ? memRet : kIOReturnBadArgument;
 	}
-	if (Bo *bo = findToken(in->token)) {
-		if (bo->parkState != SwitchGpuParkState::Live || !bo->view) {
-			const IOReturn deny = bo->parkState != SwitchGpuParkState::Live
-						      ? kIOReturnNotReady
-						      : kIOReturnBadArgument;
-			IOLockUnlock(lock_);
-			IODelete(mapping, Mapping, 1);
-			return deny;
-		}
-		++bo->mappingRefs;
-		boHandle = bo->handle;
-	}
-	IOLockUnlock(lock_);
 	const auto dropMapRef = [&]() {
 		if (!boHandle)
 			return;
@@ -478,41 +531,25 @@ IOReturn AGXDeviceUserClient::mapToken(const TegraGM20BAbiMap *in, TegraGM20BAbi
 			--still->mappingRefs;
 		IOLockUnlock(lock_);
 	};
+	bool readOnly = (in->flags & TegraGM20BMapReadOnly) != 0u ||
+			(descOptions & kIOMapReadOnly) != 0u || in->token == kFenceToken;
+	IOOptionBits opts = descOptions;
+	if (readOnly)
+		opts |= kIOMapReadOnly;
 	IOMemoryMap *map = nullptr;
-	bool readOnly = (in->flags & TegraGM20BMapReadOnly) != 0u || in->token == kFenceToken;
+	IOReturn mapRet = kIOReturnSuccess;
 	if (fixed) {
-		IOOptionBits descOptions = 0;
-		IOMemoryDescriptor *desc = nullptr;
-		const IOReturn memRet = memoryForType(in->token, &descOptions, &desc);
-		if (memRet != kIOReturnSuccess || !desc) {
-			dropMapRef();
-			IODelete(mapping, Mapping, 1);
-			return memRet != kIOReturnSuccess ? memRet : kIOReturnBadArgument;
-		}
-		if (descOptions & kIOMapReadOnly)
-			readOnly = true;
-		IOOptionBits opts = descOptions;
-		if (readOnly)
-			opts |= kIOMapReadOnly;
-		const IOReturn mapRet =
-			switch_iokit_map_fixed(desc, task_, in->address, opts, &map);
-		desc->release();
-		if (mapRet != kIOReturnSuccess || !map) {
-			dropMapRef();
-			IODelete(mapping, Mapping, 1);
-			return mapRet != kIOReturnSuccess ? mapRet : kIOReturnBadArgument;
-		}
+		mapRet = switch_iokit_map_fixed(desc, task_, in->address, opts, &map);
 	} else {
-		IOOptionBits options = kIOMapAnywhere;
-		if (in->flags & TegraGM20BMapReadOnly)
-			options |= kIOMapReadOnly;
-		// clientMemoryForType takes lock_: called without it, as IOKit's own map path calls it
-		map = mapClientMemory64(in->token, task_, options, 0);
-		if (!map) {
-			dropMapRef();
-			IODelete(mapping, Mapping, 1);
-			return kIOReturnBadArgument;  // IOConnectMapMemory64's answer
-		}
+		map = desc->createMappingInTask(task_, 0, opts, 0, 0);
+		if (!map)
+			mapRet = kIOReturnBadArgument;
+	}
+	desc->release();
+	if (mapRet != kIOReturnSuccess || !map) {
+		dropMapRef();
+		IODelete(mapping, Mapping, 1);
+		return mapRet != kIOReturnSuccess ? mapRet : kIOReturnBadArgument;
 	}
 	out->address = map->getAddress();
 	out->bytes = map->getSize();
@@ -532,7 +569,7 @@ IOReturn AGXDeviceUserClient::mapToken(const TegraGM20BAbiMap *in, TegraGM20BAbi
 		IODelete(mapping, Mapping, 1);
 		return kIOReturnNotOpen;
 	}
-	*mapping = {maps_, map, in->token, out->address, out->bytes, fixed, readOnly};
+	*mapping = {maps_, map, in->token, out->address, out->bytes, fixed, readOnly, false};
 	maps_ = mapping;
 	IOLockUnlock(lock_);
 	return kIOReturnSuccess;
@@ -547,14 +584,14 @@ IOReturn AGXDeviceUserClient::unmapToken(const TegraGM20BAbiUnmap *in)
 	bool shared = false;
 	IOLockLock(lock_);
 	for (Mapping **p = &maps_; *p; p = &(*p)->next) {
-		if ((*p)->token == in->token && (*p)->address == in->address) {
+		if (!(*p)->parked && (*p)->token == in->token && (*p)->address == in->address) {
 			found = *p;
 			*p = found->next;
 			break;
 		}
 	}
 	for (const Mapping *m = maps_; found && m && !shared; m = m->next)
-		shared = m->map == found->map;
+		shared = !m->parked && m->map == found->map;
 	IOLockUnlock(lock_);
 	if (!found)
 		return kIOReturnBadArgument;
@@ -576,8 +613,9 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 					   TegraGM20BAbiPackImageMapReply *out)
 {
 	*out = {};
+	const bool wireCpuOnly = (in->flags == TegraGM20BPackMapWireCpuOnly);
 	uint64_t expectedWireBytes = 0;
-	if (in->flags != 0 ||
+	if ((in->flags != 0 && !wireCpuOnly) || (wireCpuOnly && !in->cpu_range_count) ||
 	    !switch_gpu_pack_validate_cpu_ranges(in->cpu_ranges, in->cpu_range_count, PAGE_SIZE,
 						 &expectedWireBytes))
 		return kIOReturnBadArgument;
@@ -589,7 +627,16 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 		IOLockUnlock(lock_);
 		return kIOReturnNotOpen;
 	}
-	if (packClient_.gpuMapping) {
+	if (wireCpuOnly) {
+		if (!packClient_.gpuMapping) {
+			IOLockUnlock(lock_);
+			return kIOReturnNotReady;
+		}
+		if (packClient_.cpuWiredCount) {
+			IOLockUnlock(lock_);
+			return kIOReturnExclusiveAccess;
+		}
+	} else if (packClient_.gpuMapping) {
 		IOLockUnlock(lock_);
 		return kIOReturnExclusiveAccess;
 	}
@@ -601,6 +648,59 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 	    (!checkEntitlement ||
 	     !switch_gpu_task_entitled(task_, kSwitchGpuUiCriticalEntitlement)))
 		return kIOReturnNotPermitted;
+
+	const auto stagePackCpu = [&](SwitchGpuPackClient &staged, uint64_t &wiredBytes) {
+		const IOReturn wireRet = switch_gpu_pack_client_wire_cpu(
+			task_, in->cpu_ranges, in->cpu_range_count, staged.cpuWired, &wiredBytes);
+		if (wireRet != kIOReturnSuccess) {
+			switch_gpu_pack_client_release_cpu(&staged);
+			return wireRet;
+		}
+		staged.cpuWiredCount = in->cpu_range_count;
+		staged.cpuWiredBytes = wiredBytes;
+		return kIOReturnSuccess;
+	};
+	const auto commitPackCpu = [&](SwitchGpuPackClient &staged) {
+		packClient_.cpuWiredCount = staged.cpuWiredCount;
+		packClient_.cpuWiredBytes = staged.cpuWiredBytes;
+		for (uint32_t i = 0; i < staged.cpuWiredCount; ++i)
+			packClient_.cpuWired[i] = staged.cpuWired[i];
+		staged = {};
+	};
+
+	if (wireCpuOnly) {
+		SwitchGpuPackClient staged = {};
+		uint64_t wiredBytes = 0;
+		const IOReturn wireRet = stagePackCpu(staged, wiredBytes);
+		if (wireRet != kIOReturnSuccess)
+			return wireRet;
+
+		uint64_t gpuBytes = 0;
+		IOLockLock(lock_);
+		IOReturn ret = kIOReturnSuccess;
+		if (submitGate_.closed()) {
+			ret = kIOReturnNotOpen;
+		} else if (!packClient_.gpuMapping) {
+			ret = kIOReturnNotReady;
+		} else if (packClient_.cpuWiredCount) {
+			ret = kIOReturnExclusiveAccess;
+		} else {
+			gpuBytes = packClient_.gpuBytes;
+			commitPackCpu(staged);
+		}
+		IOLockUnlock(lock_);
+
+		if (ret != kIOReturnSuccess) {
+			switch_gpu_pack_client_release_cpu(&staged);
+			return ret;
+		}
+		out->status = TegraGM20BPackStatusReady;
+		out->gpu_va = TGM_PACK_WINDOW_VA;
+		out->cpu_address = 0;
+		out->tier0_heap_bytes = gpuBytes;
+		out->cpu_wired_bytes = wiredBytes;
+		return kIOReturnSuccess;
+	}
 
 	SwitchGpuPackImageView view = {};
 	uint64_t waitedNs = 0;
@@ -616,14 +716,9 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 	SwitchGpuPackClient staged = {};
 	uint64_t wiredBytes = 0;
 	if (in->cpu_range_count) {
-		const IOReturn wireRet = switch_gpu_pack_client_wire_cpu(
-			task_, in->cpu_ranges, in->cpu_range_count, staged.cpuWired, &wiredBytes);
-		if (wireRet != kIOReturnSuccess) {
-			switch_gpu_pack_client_release_cpu(&staged);
+		const IOReturn wireRet = stagePackCpu(staged, wiredBytes);
+		if (wireRet != kIOReturnSuccess)
 			return wireRet;
-		}
-		staged.cpuWiredCount = in->cpu_range_count;
-		staged.cpuWiredBytes = wiredBytes;
 	}
 
 	IOLockLock(lock_);
@@ -655,11 +750,7 @@ IOReturn AGXDeviceUserClient::packImageMap(const TegraGM20BAbiPackImageMap *in,
 				__atomic_store_n(&packClient_.gpuMapping, gpuMapping,
 						 __ATOMIC_RELEASE);
 				packClient_.gpuBytes = view.tier0HeapBytes;
-				packClient_.cpuWiredCount = staged.cpuWiredCount;
-				packClient_.cpuWiredBytes = staged.cpuWiredBytes;
-				for (uint32_t i = 0; i < staged.cpuWiredCount; ++i)
-					packClient_.cpuWired[i] = staged.cpuWired[i];
-				staged = {};
+				commitPackCpu(staged);
 			}
 		}
 	}
@@ -702,11 +793,14 @@ void AGXDeviceUserClient::releaseMappings()
 	switch_gpu_pack_client_release_cpu(&packCpu);
 	while (list) {
 		Mapping *next = list->next;
-		if (list->overwrite) {
-			switch_iokit_unmap_overwrite(task_, list->map, list->address, list->bytes);
-		} else {
-			list->map->unmap();
-			list->map->release();
+		if (!list->parked && list->map) {
+			if (list->overwrite) {
+				switch_iokit_unmap_overwrite(task_, list->map, list->address,
+							     list->bytes);
+			} else {
+				list->map->unmap();
+				list->map->release();
+			}
 		}
 		IODelete(list, Mapping, 1);
 		list = next;
@@ -726,9 +820,10 @@ extern "C" uint32_t switch_gpu_info_flags(void)
 			 TegraGM20BInfoSubmitAddress | TegraGM20BInfoCpuPreserveDirty |
 			 TegraGM20BInfoCanonicalSurfaceLayout | TegraGM20BInfoChannelEpoch |
 			 TegraGM20BInfoPushFences;
-	flags |= TegraGM20BInfoPackImage | TegraGM20BInfoBoPark | TegraGM20BInfoVolatileWrites |
-		 TegraGM20BInfoSameUses | TegraGM20BInfoPriorityReply |
-		 TegraGM20BInfoChannelProgress;
+	flags |= static_cast<uint32_t>(TegraGM20BInfoPackImage) | TegraGM20BInfoPackCpuWire |
+		 TegraGM20BInfoBoPark | TegraGM20BInfoVolatileWrites | TegraGM20BInfoSameUses |
+		 TegraGM20BInfoPriorityReply | TegraGM20BInfoChannelProgress |
+		 TegraGM20BInfoJobZbc;
 	if (info.comptag_lines && switch_gpu_compression_on())
 		flags |= TegraGM20BInfoCompression;
 	if (switch_tiled_cache_on())
@@ -816,43 +911,50 @@ IOReturn AGXDeviceUserClient::externalCall(uint32_t selector, IOExternalMethodAr
 		in += 8;
 		inSize -= 8;
 	}
-	// copy the input: records are naturally aligned structs and the caller's buffer may not be. Small records use the
-	// stack; VmBind (up to 4 KiB) a heap buffer, keeping kernel stack use small.
 	uint64_t small[64];
-	void *copy = small;
+	void *heapCopy = nullptr;
+	const void *payload = nullptr;
 	if (inSize > kMaxRecordBytes)
 		return refuseCall("a GPU call", SwitchGpuRefusal::CallSize, kIOReturnBadArgument,
 				  method, inSize);
-	if (inSize > sizeof(small)) {
-		copy = IOMallocData(inSize);
-		if (!copy)
-			return refuseCall("a GPU call", SwitchGpuRefusal::CallMemory,
-					  kIOReturnNoMemory, method, inSize);
-	}
 	if (inSize) {
-		// NOLINTNEXTLINE(clang-analyzer-unix.cstring.NullArg): a non-zero inSize comes with its buffer
-		memcpy(copy, in, inSize);
+		if ((reinterpret_cast<uintptr_t>(in) & 7u) == 0u) {
+			payload = in;
+		} else {
+			void *dst = small;
+			if (inSize > sizeof(small)) {
+				heapCopy = IOMallocData(inSize);
+				if (!heapCopy)
+					return refuseCall("a GPU call",
+							  SwitchGpuRefusal::CallMemory,
+							  kIOReturnNoMemory, method, inSize);
+				dst = heapCopy;
+			}
+			// NOLINTNEXTLINE(clang-analyzer-unix.cstring.NullArg): a non-zero inSize comes with its buffer
+			memcpy(dst, in, inSize);
+			payload = dst;
+		}
 	}
 	IOReturn ret;
 	if (switch_gpu_compiler_method(method)) {
-		ret = switch_gpu_compiler_call(
-			this, current_task(), method, inSize ? copy : nullptr, inSize,
-			arguments->structureOutput, outSize, arguments, asyncReference);
+		ret = switch_gpu_compiler_call(this, current_task(), method, payload, inSize,
+					       arguments->structureOutput, outSize, arguments,
+					       asyncReference);
 	} else if (method == TegraGM20BMethodEventObserve &&
 		   inSize == sizeof(TegraGM20BAbiEventObserve) && !outSize) {
-		ret = eventObserve(static_cast<const TegraGM20BAbiEventObserve *>(copy), arguments,
-				   asyncReference);
+		ret = eventObserve(static_cast<const TegraGM20BAbiEventObserve *>(payload),
+				   arguments, asyncReference);
 	} else if (method == TegraGM20BMethodResourceObserve &&
 		   inSize == sizeof(TegraGM20BAbiResourceObserve) && !outSize) {
-		ret = resourceObserve(static_cast<const TegraGM20BAbiResourceObserve *>(copy),
+		ret = resourceObserve(static_cast<const TegraGM20BAbiResourceObserve *>(payload),
 				      arguments, asyncReference);
 	} else {
-		ret = arguments->asyncReferenceCount ? kIOReturnBadArgument
-						     : run(method, inSize ? copy : nullptr, inSize,
-							   arguments->structureOutput, &outSize);
+		ret = arguments->asyncReferenceCount
+			      ? kIOReturnBadArgument
+			      : run(method, payload, inSize, arguments->structureOutput, &outSize);
 	}
-	if (copy != small)
-		IOFreeData(copy, inSize);
+	if (heapCopy)
+		IOFreeData(heapCopy, inSize);
 	arguments->structureOutputSize = ret ? 0 : outSize;
 	return ret;
 }
@@ -880,33 +982,7 @@ IOReturn AGXDeviceUserClient::memoryForType(UInt32 type, IOOptionBits *options,
 	if (type == TegraGM20BCompilerStoreToken)
 		return switch_gpu_compiler_store(options, memory);
 	IOLockLock(lock_);
-	if (submitGate_.closed()) {
-		IOLockUnlock(lock_);
-		return kIOReturnNotOpen;
-	}
-	IOReturn ret = kIOReturnBadArgument;
-	if (type == kFenceToken && fence_view_) {
-		fence_view_->retain();
-		*memory = fence_view_;
-		*options = kIOMapAnywhere | kIOMapReadOnly | kIOMapWriteCombineCache;
-		ret = kIOReturnSuccess;
-	} else if (const Bo *bo = findToken(type);
-		   bo && bo->view && bo->parkState == SwitchGpuParkState::Live) {
-		bo->view->retain();
-		*memory = bo->view;
-		const bool isBuffer = bo->buffer.memory != nullptr;
-		const bool prefault = isBuffer && bo->view == bo->buffer.memory;
-		*options = kIOMapAnywhere | (isBuffer ? kIOMapUnique : 0u) |
-			   boMapOptions((bo->flags & TegraGM20BBoCoherent) != 0u, bo->system,
-					prefault, false, bo->bytes);
-		// Pool views are physical: IOKit puts their pages in the mapping's device pager at map time
-		// (populateDevicePager), but enters them in the pmap only for kernel_map, so a task's first CPU touch of each
-		// 4 KiB still faults (the "device" class on the kprof faults line), and IOKit drops kIOMapPrefault for device
-		// pager memory. A cached BO's buffer is prepared (BoAlloc), which kIOMapPrefault requires.
-		if (*options & kIOMapPrefault)
-			tgm_stats_prefault(bo->bytes);
-		ret = kIOReturnSuccess;
-	}
+	const IOReturn ret = resolveMapTokenLocked(type, false, options, memory, nullptr);
 	IOLockUnlock(lock_);
 	return ret;
 }

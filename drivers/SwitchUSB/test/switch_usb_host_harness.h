@@ -13,8 +13,7 @@ extern "C" {
 // --- SwitchPDPolicy.h ---
 int pd_decide(int phase, uint16_t alert, uint16_t status1, uint16_t status2, int allow, int *next, int *cancel,
               char *why, size_t why_size);
-int pd_window_end(int phase, int saw_detach, uint16_t status1, uint16_t status2, int *next, char *why,
-                  size_t why_size);
+int pd_window_end(int phase, int saw_detach, uint16_t status1, uint16_t status2, int *next, char *why, size_t why_size);
 int pd_switches_on(int phase, int allow);
 int pd_vbus_rail_on(int phase);
 int pd_vconn_on(int phase, uint16_t status1, uint16_t status2);
@@ -26,6 +25,8 @@ int pd_usb_device_vbus(int sourcing, uint16_t status1);
 int pd_reset_at_start(uint16_t status1, uint16_t dp_status);
 int pd_reset_on_fault(uint16_t alert, uint16_t status1);
 int pd_hard_reset(uint16_t alert, uint16_t status1);
+int pd_alert_wake(int stuck);
+int pd_resume_reads_alert(int alert_low, int explicit_contract, int stuck, int reset_pending);
 
 // --- XusbPorts.h ---
 void fake_reset(void);
@@ -53,6 +54,8 @@ void hold_usbsts_write(uint32_t value);
 void hold_lost(void);
 int hold_keeps(uint64_t value, uint64_t current);
 uint32_t hold_erstba0(void);
+int shadow_slot(uint64_t address, uint64_t cap_base, uint32_t runtime_offset, uint32_t hw_interrupters,
+                uint32_t apple_interrupters, uint32_t bytes, uint32_t *set_out, uint32_t *word_out);
 
 #ifdef __cplusplus
 }

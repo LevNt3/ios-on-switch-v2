@@ -4,6 +4,7 @@ A NaN result is the canonical NaN of its width (NVIDIA's 0x7fffffff, 0x7fff). Ro
 fused multiply-add rounds once.
 """
 
+import struct
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -155,3 +156,11 @@ def convert(bits: int, src: Format, dst: Format, mode: int = RN, ftz: bool = Fal
         return dst.inf | (dst.sign_bit if bits & src.sign_bit else 0)
     out = encode(value(bits, src), dst, mode, bool(bits & src.sign_bit))
     return flush(out, dst) if ftz else out
+
+
+def f32_bits(x: float) -> int:
+    return struct.unpack('<I', struct.pack('<f', x))[0]
+
+
+def f32_value(word: int) -> float:
+    return struct.unpack('<f', struct.pack('<I', word))[0]

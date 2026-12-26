@@ -21,30 +21,13 @@ int gpuRead(uint64_t va)
 }
 }  // namespace
 
-class ClientSparse : public testing::Test
+class ClientSparse : public ClientFixtureBase
 {
 protected:
-	AGXDeviceUserClient client;
-	tgm_chan chan;
-
 	void SetUp() override
 	{
-		bindWord = nullptr;
-		bindTarget = 0;
-		onBindPublished = {};
-		gpuMemory = {};
-		unmapped.clear();
-		onUnmap = {};
-		onCallEnter = {};
-		installError = 0;
-		logs.clear();
-		client.chans_[0] = &chan;
+		ClientFixtureBase::SetUp();
 		chan.completed = chan.submitted;
-	}
-
-	void TearDown() override
-	{
-		client.drainResources();
 	}
 
 	IOReturn sparse(uint64_t va = kVa, uint64_t range = kRange)

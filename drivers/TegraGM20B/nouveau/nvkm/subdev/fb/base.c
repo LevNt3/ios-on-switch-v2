@@ -240,6 +240,12 @@ nvkm_fb_dtor(struct nvkm_subdev *subdev)
 	for (i = 0; i < fb->tile.regions; i++)
 		fb->func->tile.fini(fb, i, &fb->tile.region[i]);
 
+	while (fb->tags.dirty) {
+		struct nvkm_tags *tags = fb->tags.dirty;
+		fb->tags.dirty = tags->next;
+		nvkm_mm_free(&fb->tags.mm, &tags->mn);
+		kfree(tags);
+	}
 	nvkm_mm_fini(&fb->tags.mm);
 	mutex_destroy(&fb->tags.mutex);
 

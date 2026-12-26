@@ -1,150 +1,28 @@
-# XNU code ios-on-switch-lmao changes, compiled for the host from the vendored kernel/xnu-10063.141.1 (our changes included) and
-# run against the code it replaced:
-#   xnu_console_wide_test    video_console.c's rotated text console's 16-byte LDP/STP paths (r9-preboot round 3) give
-#                            the same pixels as the 32-bit loops they replaced (arm64 inline assembly: arm64 hosts)
-#   xnu_memcmp_test          osfmk/arm64/switch_memcmp.h's word-at-a-time memcmp/bcmp (r17-launch) against the byte
-#                            loops, exhaustively to 80 bytes at every alignment and over random inputs, guard pages
-#                            after both buffers
-#   xnu_memcmp_source_test   subrs.c uses it on arm64 only, through the two bodies the harness copies
-#   xnu_kernel_classes_source_test  both trees' OSKext.cpp register our drivers' classes under sKextLock, as OSKext::start
-#                            does, and no driver calls OSMetaClass::preModLoad/postModLoad itself
-#   switch_icon_cache_<xnu>_test  kernel/switch/boot/icon_cache.c over a host Data tree in that XNU's cache layout:
-#                            __cache_info__ alone goes, once per GPU build the deploy names; _release_test as a
-#                            release kernel builds it (no restore record)
-#   xnu_icon_cache_source_test  both trees' boot setup runs it once before launchd, with one error line
-#   xnu_stall_test           kernel/switch/diag/stall.h's decisions: which samples of a UI main thread are a stall,
-#                            one report and one end per episode, wait names by block_hint.h value (both trees), the
-#                            kernel rwlock behind a wait's event, kernel_task owner hops, user addresses
-#   xnu_render_senders_test  osfmk/ipc/switch_render_senders.h's table and line: the render server's senders by
-#                            process, largest first, with their rates and top ids, the rest as others
-#   xnu_render_senders_source_test  ipc_kmsg_send counts a message under its destination port's lock, only for the
-#                            watched space and not for a kernel reply
-#   xnu_frames_test          kernel/switch/diag/frames.h: a client's commits as bursts of messages and the gaps between
-#                            them in refresh periods, touch deliveries, the line; both trees' ipc_kmsg_send feed it
-#   xnu_latency_test         kernel/switch/diag/latency.h: a touch report through its delivery, the app's commit, the
-#                            render server's vsync and swap to the scan-out; one sample in flight, stale ones dropped
-#   xnu_sched_stats_test     kernel/switch/sched/stats.h's latency histogram, percentiles and line entry; that
-#                            thread_invoke feeds it in both dispatch paths under the incoming thread's lock, and that
-#                            a release kernel compiles every hook to nothing
-#   xnu_sched_render_test    kernel/switch/sched/render.h: the display thread's dispatches split its time from a vsync
-#                            to its swap into running, blocked and waiting for a core
-#   xnu_sched_cpu_test       kernel/switch/sched/cpu.h: each process's CPU in a window, counted once across its exit and
-#                            an exec, a full table's misses counted; the cores and tasks lines
-#   xnu_sched_limit_shadow_test  kernel/switch/sched/limit_shadow.h: Apple's blocking CPU limit replayed beside a lifted
-#                            one, its blocks and the time run past each budget; thread slots ended and reused, rows by
-#                            process and limit; both trees end a slot for any limit but a lifted one and at exit
-#   xnu_sched_callouts_test  kernel/switch/sched/callouts.h: thread call functions and timer actions by CPU, each window's
-#                            top four; both trees bracket thread_call_invoke's function and IOTimerEventSource's actions
-#   xnu_diag_deployed_test   kernel/switch/diag/deployed.h: the commit, branch, build and dirty flag deployed.json gives
-#   xnu_a64x_traps_test      <switch/a64x_traps.h>: the translator's traps by CPU ring, window and line, one writer and
-#                            one reader losing nothing a ring kept; every handled trap in a64x_emulate_user is noted
-#   xnu_sched_systime_test   kernel/switch/sched/systime.h: user threads' kernel time by what entered the kernel and its
-#                            line; both trees' sleh_synchronous count each entry and recount hands over each slice,
-#                            the trap kept per thread until recount_enter_user has handed over its last one
-#   xnu_sched_watch_test     kernel/switch/sched/watch.h and commit.h: a committing or touch-sending thread's stretch to
-#                            each event, one per burst, its cause and line; a commit through the render server to the
-#                            display thread's wake; nothing under the thread lock that locks or logs
-#   xnu_diag_pagein_test     kernel/switch/diag/pagein.h: a window's file pager reads and busy-page waits by process
-#                            and file, a file named by a read, full tables counted, the line; both trees' file pager
-#                            and page sleep reporting to it
-#   xnu_sched_slots_test     kernel/switch/sched/slots.h: watched threads' slots taken without a lock, freed only from
-#                            the report's snapshot, filter bits cleared only when no taken id needs them
-#   xnu_recorder_test        kernel/switch/recorder/recorder.h: a UI main thread's busy stretch as one hang, latched
-#                            only when taken; every mark taken and served first, one automatic ask at a time outside
-#                            the gap; refusals logged once a second; the slot a capture replaces (never a mark for an
-#                            automatic one); the dump header read back; the status line HW Test reads
-#   xnu_focal_test           kernel/switch/include/switch/focal.h: one place per focal app, one leaving the role
-#                            leaving the others watched
-#   xnu_recorder_hooks_source_test  every source in kernel/switch and both trees' bsd and osfmk that names
-#                            SWITCH_RECORDER is in objects.bzl's _RECORDER_OBJECTS, and every listed one names it
-#   xnu_kprof_role_test      kernel/switch/include/switch/kprof_role.h: main-thread vs worker user-sample bucketing,
-#                            per-CPU merge, per-role top-K selection and user/images line formatting
-#   xnu_sched_busy_test      kernel/switch/sched/busy.h: a UI main thread's stretch between two run-loop waits split into
-#                            running, blocked by kind and waiting for a core, its longest waits and its line; both trees'
-#                            thread_dispatch feed it under the thread's lock, with nothing there that locks or logs
-#   xnu_ui_scale_test        bsd/vm/switch_ui_scale.h's scales (whole-point screens, exact floats, boot-arg values)
-#                            and the cache text they write, against the assembler and the bytes the 1.6-only sites
-#                            shipped; the status bar battery's fill in whole pixels with equal gaps at 1.25; the
-#                            switcher's landscape card scale; Control Center's battery row in whole pixels at 1.25
-#   xnu_ui_scale_sites_test  bsd/vm/switch_ui_scale_sites_21H461.h against 21H461's text mappings: every edit in its site's
-#                            chunk, each site the one site of its slot in its mapping and on no other pager's slot; the
-#                            two battery fills one edit of the same code, the CoverSheetKit row's tbz and the CoreUI
-#                            row bytes decoded; the switcher's card scale (its branches kept, the landscape scale the
-#                            largest that keeps six cards clear of the status bar and the dock, as Apple lays them out);
-#                            the SystemStatusUI row the icon size 15 entries of its tables; no two sites on one page;
-#                            the headers the same in both trees, no pager at scale 1 but an every_scale site's (21H461
-#                            has none), the kernel's kind's table and cache magic
-#   xnu_ui_scale_sites_24B119_test  bsd/vm/switch_ui_scale_sites_24B119.h against 24B119's (translated) text mappings:
-#                            the same placement checks; the FrontBoardServices, MobileGestalt, CoreUI, ProgressUI and
-#                            CoverSheetKit edits decoded; the keyboard's iPad table giving the 10.2-inch iPad's idiom
-#                            below 768x1024 and every other screen's unchanged; the home grid the row of screen type
-#                            0x68, the one every scale's screen falls through to; the switcher's landscape-only card
-#                            scale keeping the shipped calls and exit; both copies of WidgetKit's placeholder deadline;
-#                            WidgetKit's archived image limit at 2x; the scroll edge keyline's two ladders sending every
-#                            scale but 3 to the 2x row; only the grid and WidgetKit's two applied at scale 1
-#   xnu_motion_caps_24B119_test  the CoreMotion site of switch_ui_scale_sites_24B119.h: the hardware type 225 case run
-#                            from its shipped bytes loads J181's capability word and from its patched bytes that word
-#                            without the motion coprocessor's bits; 21H461's table has no such site
-#   xnu_ui_scale_page_test   both trees' switch_ui_scale_page over 24B119's table focus site: the shipped bytes take
-#                            both edits and nothing else; a difference anywhere in either checked window leaves the
-#                            chunk as read and logs one line; a chunk without the edits is copied as read
-#   xnu_page_ratio_test      16 KiB VM pages over the 4 KiB granule: pmap.c's write_pte_fast (both trees) writes a
-#                            VM page as four consecutive 4 KiB frames, repeats empty and compressed entries, refuses an
-#                            unaligned PTE
-#   xnu_page_size_test       the native-4K guards (both trees) choose 16 KiB for the kernel, the commpage, process maps
-#                            and the shared region in the 16k kernel, and 4 KiB everywhere in the 4k one
-#   switch_pmap_test         <switch/pmap.h>: arm_clear_fast_fault skips the TLB invalidate only for a PTE whose one
-#                            change is setting the Access flag
-#   switch_fsctl_diag_test   <switch/fsctl_diag.h>: a refused APFS fsctl's file described by its first bytes (an Apple
-#                            texture's format, size and internal LZFSE, a KTX's format and size), and both trees'
-#                            fsctl_internal reporting each filesystem fsctl after its answer, nothing in release
-#   switch_necp_diag_test    <switch/necp.h>: the first local-network drop of each of 256 processes is logged; 12377's
-#                            NECP reports client and alerted socket drops under its policy lock with the last skip
-#                            their evaluation took, a drop dumps the policy table at most four times a boot (first
-#                            drop, then only after a change in orders 18000-18200), the dropping session's window
-#                            first; adds and deletes there are logged, then counted; <switch/cryptex_map.h>: a shared
-#                            cache refused for its volume is logged; 10063 has no hook, nothing in release
-#   switch_heartbeat_test    kernel/switch/diag/heartbeat.h: WDT4's interrupt 11.75-12 s and warm reset 47.75-48 s
-#                            after the last beat in the TRM's TMR6/WDT4 words, only on an idle timer block; a running
-#                            core without interrupts as class a, any interrupt as a late beat (class b), no wrap on a
-#                            later sample; held across power steps, a watchdog panic, nothing in release
-#   switch_protection_test   <switch/protection_rules.h>: an unlabelled vnode reads as D before the epoch and as a new one
-#                            after it, a new one is labelled only when it would read otherwise, listxattr loses only
-#                            the label; 12377's hooks label after authorization and the MAC check, a failed label fails
-#                            its call, bulk class requests on Data go through getattrlist
-#   switch_cpulimit_test     <switch/cpulimit.h>: a blocking per-thread CPU limit's share scaled to this CPU, lifted at
-#                            a whole core, and its hook in both trees' thread_set_cpulimit
-#   switch_commpage_test     <switch/commpage.h>: the ARMv8 crypto features from ID_AA64ISAR0_EL1 into the commpage and
-#                            hw.optional.arm.FEAT_*, and its hook in both trees' commpage_init_arm_optional_features_isar0
-#   switch_spawn_test        <switch/spawn.h>: iOS 27's posix_spawn attribute block (xnu-13432's layout, 24B119's
-#                            libsystem_kernel offsets) read into the 12377 kernel's struct, its own size copied as
-#                            before, any other size refused, and the hook in 12377's posix_spawn
-#   switch_prefs_test        kernel/switch/boot/prefs.c takes keys out of plists CoreFoundation wrote and reads back
-#                            (binary, both count forms, wide references, damaged files; XML as the setup wrote it); no
-#                            boot-time setup in either tree or the 12377 port record sets SpringBoard's never-dim keys
-#   switch_prefs_add_test    kernel/switch/boot/prefs.c adds a missing integer key to plists CoreFoundation wrote and
-#                            reads back (binary, offsets widening, XML, <dict/>), never replaces one; only 27's setup
-#                            adds True Tone's default
-#   switch_boot_sync_test    <switch/boot_sync.h>: the setup before launchd syncs from a boot's first durable change on
-#                            (a changed override, a fresh Data volume, a panic record) and never on an ordinary or
-#                            deploy boot's REDONE changes
-#   xnu_workloop_handoff_test  <switch/workloop_handoff.h>'s SwitchWL handoff lines (which a process logs, as devicerun
-#                            reads them); 12377's workloop filter hooks each event where its state is held, 10063's has
-#                            no hook, and a release kernel compiles them to nothing
-#   xnu_workloop_owner_test  12377's filt_wlupdate over reference-counted threads: iOS 27's owner hint (0x388) never
-#                            wakes or attaches, takes an idle workloop, and costs a current owner no reference
-#   xnu_idle_cpc_test        kernel/switch/idle/idle.c as 12377 builds it with CPU counters: a C7 request saves the PMU
-#                            counters first and restarts them if the firmware returns; a WFI idle leaves them running
-#
-#   bazel test //kernel/tests:all
-load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+# Host tests of XNU changes and kernel/switch units (`bazel test //kernel/tests:all`).
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
+load(
+    ":defs.bzl",
+    "XNU_VERSIONS",
+    "copy_switch_header",
+    "copy_switch_headers",
+    "symlink_file",
+    "xnu_extract_both",
+    "xnu_harness_lib",
+    "xnu_test",
+)
+load(":xnu_objects_flags_test.bzl", "xnu_objects_flags_tests")
 
 lint_files()
 
-# --- video_console.c's wide helpers -----------------------------------------------------------------------------------
-# helpers.h: video_console.c from "static inline boolean_t\nvc_rotate3_wide(" up to "static void\nvc_clear_screen(".
+cc_library(
+    name = "test_text",
+    testonly = True,
+    hdrs = ["test_text.h"],
+    deps = ["//bazel/testing"],
+)
+
 genrule(
     name = "console_helpers",
     srcs = ["//kernel/xnu-10063.141.1/osfmk:console/video_console.c"],
@@ -169,129 +47,89 @@ host_library(
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "xnu_console_wide_test",
-    srcs = ["xnu_console_wide_test.cpp"],
     target_compatible_with = ["@platforms//cpu:arm64"],
     deps = [":console_wide"],
 )
 
-# --- switch_memcmp.h ----------------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_memcmp",
-    src = "//kernel/xnu-10063.141.1/osfmk:arm64/switch_memcmp.h",
-    out = "switch_memcmp.h",
-)
-
-# UBSan only (ASan's own memcmp interceptors are not what is measured; the guard pages catch over-reads), -O2 as XNU.
-host_library(
+xnu_harness_lib(
     name = "memcmp",
-    srcs = [
-        "switch_memcmp.h",
-        "xnu_memcmp_harness.c",
-    ],
+    srcs = ["xnu_memcmp_harness.c"],
     hdrs = ["xnu_memcmp_harness.h"],
     copts = [
         "-O2",
         "-fsanitize=undefined",
         "-fno-sanitize-recover=all",
     ],
-    includes = ["."],
     linkopts = ["-fsanitize=undefined"],
     sanitize = False,
+    switch_hdrs = [("//kernel/switch:include/switch/memcmp.h", "switch_memcmp.h")],
 )
 
-host_test(
+xnu_test(
     name = "xnu_memcmp_test",
-    srcs = ["xnu_memcmp_test.cpp"],
     copts = ["-fsanitize=undefined"],
     sanitize = False,
     deps = [":memcmp"],
 )
 
-host_test(
+xnu_test(
     name = "xnu_kernel_classes_source_test",
-    srcs = ["xnu_kernel_classes_source_test.cpp"],
-    data = [
-        "//kernel:lint_sources",
-        "//kernel/switch:srcs",
-        "//kernel/xnu-10063.141.1/libkern:c++/OSKext.cpp",
-        "//kernel/xnu-12377.121.6/libkern:c++/OSKext.cpp",
-    ],
+    data = ["//kernel:lint_sources"],
+    switch_data = ["srcs"],
+    xnu_data = ["libkern:c++/OSKext.cpp"],
 )
 
-host_test(
+xnu_test(
     name = "xnu_kalloc_nofail_source_test",
-    srcs = ["xnu_kalloc_nofail_source_test.cpp"],
-    data = [
-        "//kernel:lint_sources",
-        "//kernel/switch:headers",
-        "//kernel/switch:srcs",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-10063.141.1/osfmk:kern/switch_kprof.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/osfmk:kern/switch_kprof.c",
+    data = ["//kernel:lint_sources"],
+    switch_data = [
+        "headers",
+        "srcs",
     ],
+    xnu_data = ["bsd:kern/kern_exec.c"],
 )
 
-host_test(
+xnu_test(
+    name = "xnu_el2_pmu_handoff_source_test",
+    xnu_data = ["osfmk:arm64/start.s"],
+)
+
+xnu_test(
     name = "xnu_recorder_hooks_source_test",
-    srcs = ["xnu_recorder_hooks_source_test.cpp"],
-    data = [
-        "//kernel/switch:objects.bzl",
-        "//kernel/switch:srcs",
-        "//kernel/xnu-10063.141.1/bsd:all",
-        "//kernel/xnu-10063.141.1/osfmk:all",
-        "//kernel/xnu-12377.121.6/bsd:all",
-        "//kernel/xnu-12377.121.6/osfmk:all",
+    switch_data = [
+        "objects.bzl",
+        "srcs",
+    ],
+    xnu_data = [
+        "bsd:c_srcs",
+        "osfmk:c_srcs",
     ],
 )
 
-# iOS 27's kernel events may take one mbuf cluster (SwitchWLAN's 24B119 join report); iOS 17's are as Apple ships them.
-host_test(
+xnu_test(
     name = "xnu_kev_cluster_source_test",
-    srcs = ["xnu_kev_cluster_source_test.cpp"],
-    data = [
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_event.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_event.c",
-    ],
+    xnu_data = ["bsd:kern/kern_event.c"],
 )
 
-# --- <switch/workloop_handoff.h> and kernel/switch/diag/workloop_line.h ----------------------------------------------
-copy_file(
-    name = "switch_workloop_handoff",
-    src = "//kernel/switch:include/switch/workloop_handoff.h",
-    out = "switch/workloop_handoff.h",
-)
-
-copy_file(
-    name = "switch_workloop_line",
-    src = "//kernel/switch:diag/workloop_line.h",
-    out = "switch_workloop_line.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_workloop_handoff_test",
-    srcs = [
+    switch_data = [
+        "diag/workloop.c",
+        "include/switch/diag.h",
+    ],
+    switch_hdrs = [
         "switch/workloop_handoff.h",
-        "switch_workloop_line.h",
-        "xnu_workloop_handoff_test.cpp",
+        ("//kernel/switch:diag/workloop_line.h", "switch_workloop_line.h"),
     ],
-    data = [
-        "//kernel/switch:diag/workloop.c",
-        "//kernel/switch:include/switch/diag.h",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_event.c",
-        "//kernel/xnu-10063.141.1/bsd:sys/event_private.h",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_event.c",
-        "//kernel/xnu-12377.121.6/bsd:sys/event_private.h",
-        "//kernel/xnu-12377.121.6/bsd:sys/eventvar.h",
+    xnu27_data = ["bsd:sys/eventvar.h"],
+    xnu_data = [
+        "bsd:kern/kern_event.c",
+        "bsd:sys/event_private.h",
     ],
-    includes = ["."],
 )
 
-# --- xnu-12377's filt_wlupdate ------------------------------------------------------------------------------------
-# wlupdate.h: kern_event.c's filt_wlupdate and the constants it reads. wl_flags.h: event_private.h's workloop flags,
-# without their comments (some run on past the line).
 genrule(
     name = "workloop_update",
     srcs = ["//kernel/xnu-12377.121.6/bsd:kern/kern_event.c"],
@@ -325,28 +163,23 @@ host_library(
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "xnu_workloop_owner_test",
-    srcs = ["xnu_workloop_owner_test.cpp"],
     deps = [":workloop_owner"],
 )
 
-host_test(
+xnu_test(
     name = "xnu_shared_cache_source_test",
-    srcs = ["xnu_shared_cache_source_test.cpp"],
-    data = [
-        "//diagnostics/switch:SwitchRawMount.h",
-        "//kernel/switch:vm/shared_cache.c",
-        "//kernel/xnu-10063.141.1/bsd:vm/vm_unix.c",
-        "//kernel/xnu-12377.121.6/bsd:vm/vm_unix.c",
-    ],
+    data = ["//diagnostics/switch:SwitchRawMount.h"],
+    switch_data = ["vm/shared_cache.c"],
+    xnu_data = ["bsd:vm/vm_unix.c"],
 )
 
-# --- kernel/switch/idle/idle.c with 12377's CPU counters ---------------------------------------------------------
 host_shims(
     name = "idle_cpc_kernel",
     headers = [
         "arm/cpu_data_internal.h",
+        "arm/cpu_internal.h",
         "arm/rtclock.h",
         "arm64/switch_smp.h",
         "kern/clock.h",
@@ -377,490 +210,237 @@ host_library(
     deps = [":idle_cpc_kernel"],
 )
 
-host_test(
+xnu_test(
     name = "xnu_idle_cpc_test",
     srcs = ["xnu_idle_cpc_test.cpp"] + IDLE_HEADERS,
     copts = ["-Ikernel/switch/include"],
     deps = [
         ":idle_cpc",
         ":idle_cpc_kernel",
+        "//kits/SwitchIdle/test:idle_test_runtime",
     ],
 )
 
-host_test(
+xnu_test(
     name = "xnu_memcmp_source_test",
-    srcs = ["xnu_memcmp_source_test.cpp"],
     data = [
         "xnu_memcmp_harness.c",
-        "//kernel/xnu-10063.141.1/osfmk:device/subrs.c",
         "@xnu_base//:osfmk/device/subrs.c",
     ],
     defines = [
         'SUBRS_PATCHED=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:device/subrs.c)\\"',
         'SUBRS_BASE=\\"$(rootpath @xnu_base//:osfmk/device/subrs.c)\\"',
     ],
+    xnu17_data = ["osfmk:device/subrs.c"],
 )
 
-# --- switch_render_senders.h ----------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_render_senders",
-    src = "//kernel/xnu-10063.141.1/osfmk:ipc/switch_render_senders.h",
-    out = "switch_render_senders.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_render_senders_test",
-    srcs = [
-        "switch_render_senders.h",
-        "xnu_render_senders_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = [("//kernel/switch:include/switch/render_senders.h", "switch_render_senders.h")],
 )
 
-host_test(
+xnu_test(
     name = "xnu_render_senders_source_test",
-    srcs = ["xnu_render_senders_source_test.cpp"],
-    data = ["//kernel/xnu-10063.141.1/osfmk:ipc/ipc_kmsg.c"],
     defines = ['IPC_KMSG=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:ipc/ipc_kmsg.c)\\"'],
+    xnu17_data = ["osfmk:ipc/ipc_kmsg.c"],
 )
 
-copy_file(
-    name = "switch_stall",
-    src = "//kernel/switch:diag/stall.h",
-    out = "switch_stall.h",
-)
-
-host_library(
+xnu_harness_lib(
     name = "stall",
-    srcs = [
-        "switch_stall.h",
-        "xnu_stall_harness.c",
-    ],
+    srcs = ["xnu_stall_harness.c"],
     hdrs = ["xnu_stall_harness.h"],
-    copts = [
-        "-std=c11",
-        "-Wconversion",
-        "-Wsign-conversion",
-    ],
-    includes = ["."],
+    strict_c11 = True,
+    switch_hdrs = [("//kernel/switch:diag/stall.h", "switch_stall.h")],
 )
 
-host_test(
+xnu_test(
     name = "xnu_stall_test",
-    srcs = ["xnu_stall_test.cpp"],
-    data = [
-        "//kernel/xnu-10063.141.1/osfmk:kern/block_hint.h",
-        "//kernel/xnu-12377.121.6/osfmk:kern/block_hint.h",
-    ],
+    xnu_data = ["osfmk:kern/block_hint.h"],
     deps = [":stall"],
 )
 
-# --- kernel/switch/sched/stats.h ------------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_stats",
-    src = "//kernel/switch:sched/stats.h",
-    out = "switch_sched_stats.h",
-)
-
-host_library(
+xnu_harness_lib(
     name = "sched_stats",
-    srcs = [
-        "switch_sched_stats.h",
-        "xnu_sched_stats_harness.c",
-    ],
+    srcs = ["xnu_sched_stats_harness.c"],
     hdrs = ["xnu_sched_stats_harness.h"],
-    copts = [
-        "-std=c11",
-        "-Wconversion",
-        "-Wsign-conversion",
-    ],
-    includes = ["."],
+    strict_c11 = True,
+    switch_hdrs = [("//kernel/switch:sched/stats.h", "switch_sched_stats.h")],
 )
 
-host_test(
+xnu_test(
     name = "xnu_sched_stats_test",
-    srcs = ["xnu_sched_stats_test.cpp"],
-    data = [
-        "//kernel/xnu-10063.141.1/osfmk:kern/sched_prim.c",
-        "//kernel/switch:include/switch/sched.h",
-        "//kernel/switch:sched/stats.c",
+    switch_data = [
+        "include/switch/sched.h",
+        "sched/stats.c",
     ],
+    xnu17_data = ["osfmk:kern/sched_prim.c"],
     deps = [":sched_stats"],
 )
 
-# --- kernel/switch/sched/render.h -----------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_render",
-    src = "//kernel/switch:sched/render.h",
-    out = "sched/render.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_render_test",
-    srcs = [
-        "sched/render.h",
-        "xnu_sched_render_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["sched/render.h"],
 )
 
-# --- kernel/switch/sched/cpu.h --------------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_cpu",
-    src = "//kernel/switch:sched/cpu.h",
-    out = "sched/cpu.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_cpu_test",
-    srcs = [
-        "sched/cpu.h",
-        "xnu_sched_cpu_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["sched/cpu.h"],
 )
 
-# --- kernel/switch/sched/systime.h ----------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_systime",
-    src = "//kernel/switch:sched/systime.h",
-    out = "sched/systime.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_systime_test",
-    srcs = [
-        "sched/systime.h",
-        "xnu_sched_systime_test.cpp",
+    switch_data = [
+        "include/switch/sched.h",
+        "sched/systime.c",
     ],
-    data = [
-        "//kernel/switch:include/switch/sched.h",
-        "//kernel/switch:sched/systime.c",
-        "//kernel/xnu-10063.141.1/osfmk:arm/thread.h",
-        "//kernel/xnu-10063.141.1/osfmk:arm64/sleh.c",
-        "//kernel/xnu-10063.141.1/osfmk:kern/recount.c",
-        "//kernel/xnu-12377.121.6/osfmk:arm/thread.h",
-        "//kernel/xnu-12377.121.6/osfmk:arm64/sleh.c",
-        "//kernel/xnu-12377.121.6/osfmk:kern/recount.c",
+    switch_hdrs = ["sched/systime.h"],
+    xnu_data = [
+        "osfmk:arm/thread.h",
+        "osfmk:arm64/sleh.c",
+        "osfmk:kern/recount.c",
     ],
-    includes = ["."],
 )
 
-# --- kernel/switch/include/switch/a64x_traps.h ----------------------------------------------------------------------------
-copy_file(
-    name = "switch_a64x_traps",
-    src = "//kernel/switch:include/switch/a64x_traps.h",
-    out = "switch/a64x_traps.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_a64x_traps_test",
-    srcs = [
-        "switch/a64x_traps.h",
-        "xnu_a64x_traps_test.cpp",
-    ],
-    data = ["//kernel/switch:translate/a64x_xnu.c"],
-    includes = ["."],
+    switch_data = ["translate/a64x_xnu.c"],
+    switch_hdrs = ["switch/a64x_traps.h"],
 )
 
-# --- kernel/switch/diag/deployed.h ----------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_diag_deployed",
-    src = "//kernel/switch:diag/deployed.h",
-    out = "diag/deployed.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_diag_deployed_test",
-    srcs = [
-        "diag/deployed.h",
-        "xnu_diag_deployed_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["diag/deployed.h"],
 )
 
-# --- kernel/switch/sched/callouts.h ---------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_callouts",
-    src = "//kernel/switch:sched/callouts.h",
-    out = "sched/callouts.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_callouts_test",
-    srcs = [
-        "sched/callouts.h",
-        "xnu_sched_callouts_test.cpp",
+    switch_hdrs = ["sched/callouts.h"],
+    xnu_data = [
+        "iokit:Kernel/IOTimerEventSource.cpp",
+        "osfmk:kern/thread_call.c",
     ],
-    data = [
-        "//kernel/xnu-10063.141.1/iokit:Kernel/IOTimerEventSource.cpp",
-        "//kernel/xnu-10063.141.1/osfmk:kern/thread_call.c",
-        "//kernel/xnu-12377.121.6/iokit:Kernel/IOTimerEventSource.cpp",
-        "//kernel/xnu-12377.121.6/osfmk:kern/thread_call.c",
-    ],
-    includes = ["."],
 )
 
-# --- kernel/switch/sched/limit_shadow.h -----------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_limit_shadow",
-    src = "//kernel/switch:sched/limit_shadow.h",
-    out = "sched/limit_shadow.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_limit_shadow_test",
-    srcs = [
-        "sched/limit_shadow.h",
-        "xnu_sched_limit_shadow_test.cpp",
-    ],
-    data = [
-        "//kernel/switch:include/switch/sched.h",
-        "//kernel/xnu-10063.141.1/osfmk:kern/thread.c",
-        "//kernel/xnu-12377.121.6/osfmk:kern/thread.c",
-    ],
-    includes = ["."],
+    switch_data = ["include/switch/sched.h"],
+    switch_hdrs = ["sched/limit_shadow.h"],
+    xnu_data = ["osfmk:kern/thread.c"],
 )
 
-# --- kernel/switch/recorder/recorder.h ------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_recorder",
-    src = "//kernel/switch:recorder/recorder.h",
-    out = "recorder/recorder.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_recorder_test",
-    srcs = [
+    switch_hdrs = [
+        "include/switch/recorder_clock.h",
         "recorder/recorder.h",
-        "xnu_recorder_test.cpp",
     ],
-    includes = ["."],
 )
 
-# --- kernel/switch/include/switch/focal.h ---------------------------------------------------------------------------------
-copy_file(
-    name = "switch_focal",
-    src = "//kernel/switch:include/switch/focal.h",
-    out = "switch/focal.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_focal_test",
-    srcs = [
-        "switch/focal.h",
-        "xnu_focal_test.cpp",
+    switch_data = [
+        "diag/exit.c",
+        "sched/stats.c",
     ],
-    data = [
-        "//kernel/switch:diag/exit.c",
-        "//kernel/switch:sched/stats.c",
-    ],
-    includes = ["."],
+    switch_hdrs = ["switch/focal.h"],
 )
 
-# --- kernel/switch/include/switch/kprof_role.h ----------------------------------------------------------------------------
-copy_file(
-    name = "switch_kprof_role",
-    src = "//kernel/switch:include/switch/kprof_role.h",
-    out = "switch/kprof_role.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_kprof_role_test",
-    srcs = [
-        "switch/kprof_role.h",
-        "xnu_kprof_role_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["switch/kprof_role.h"],
 )
 
-# --- kernel/switch/sched/busy.h -------------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_busy",
-    src = "//kernel/switch:sched/busy.h",
-    out = "sched/busy.h",
-)
-
-copy_file(
-    name = "switch_sched_busy_stall",
-    src = "//kernel/switch:diag/stall.h",
-    out = "diag/stall.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_busy_test",
-    srcs = [
+    switch_data = [
+        "include/switch/sched.h",
+        "sched/busy.c",
+        "sched/busy.h",
+    ],
+    switch_hdrs = [
         "diag/stall.h",
         "sched/busy.h",
-        "xnu_sched_busy_test.cpp",
     ],
-    data = [
-        "//kernel/switch:include/switch/sched.h",
-        "//kernel/switch:sched/busy.c",
-        "//kernel/switch:sched/busy.h",
-        "//kernel/xnu-10063.141.1/osfmk:kern/sched_prim.c",
-        "//kernel/xnu-12377.121.6/osfmk:kern/sched_prim.c",
-    ],
-    includes = ["."],
+    xnu_data = ["osfmk:kern/sched_prim.c"],
 )
 
-# --- kernel/switch/sched/watch.h, commit.h ----------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_watch",
-    src = "//kernel/switch:sched/watch.h",
-    out = "sched/watch.h",
-)
-
-copy_file(
-    name = "switch_sched_commit",
-    src = "//kernel/switch:sched/commit.h",
-    out = "sched/commit.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_watch_test",
-    srcs = [
+    defines = select({
+        "//kernel:xnu_12377_121_6": ["XNU_12377_121_6=1"],
+        "//conditions:default": [],
+    }),
+    switch_data = [
+        "include/switch/sched.h",
+        "sched/commit.c",
+        "sched/slots.h",
+        "sched/watch.c",
+    ],
+    switch_hdrs = [
         "diag/stall.h",
         "sched/busy.h",
         "sched/commit.h",
         "sched/stats.h",
         "sched/watch.h",
-        "xnu_sched_watch_test.cpp",
     ],
-    data = [
-        "//kernel/switch:include/switch/sched.h",
-        "//kernel/switch:sched/commit.c",
-        "//kernel/switch:sched/slots.h",
-        "//kernel/switch:sched/watch.c",
-    ],
-    defines = select({
-        "//kernel:xnu_12377_121_6": ["XNU_12377_121_6=1"],
-        "//conditions:default": [],
-    }),
-    includes = ["."],
 )
 
-# --- kernel/switch/sched/slots.h ------------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_sched_slots",
-    src = "//kernel/switch:sched/slots.h",
-    out = "sched/slots.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_sched_slots_test",
-    srcs = [
-        "sched/slots.h",
-        "xnu_sched_slots_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["sched/slots.h"],
 )
 
-# --- kernel/switch/diag/pagein.h -------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_diag_pagein",
-    src = "//kernel/switch:diag/pagein.h",
-    out = "diag/pagein.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_diag_pagein_test",
-    srcs = [
-        "diag/pagein.h",
-        "xnu_diag_pagein_test.cpp",
+    switch_data = ["include/switch/diag.h"],
+    switch_hdrs = ["diag/pagein.h"],
+    xnu17_data = ["osfmk:vm/vm_fault.c"],
+    xnu_data = [
+        "osfmk:vm/bsd_vm.c",
+        "osfmk:vm/vm_object.c",
     ],
-    data = [
-        "//kernel/switch:include/switch/diag.h",
-        "//kernel/xnu-10063.141.1/osfmk:vm/bsd_vm.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/bsd_vm.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object.c",
-    ],
-    includes = ["."],
 )
 
-# --- kernel/switch/diag/frames.h ----------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_frames",
-    src = "//kernel/switch:diag/frames.h",
-    out = "diag/frames.h",
-)
-
-copy_file(
-    name = "switch_frames_stats",
-    src = "//kernel/switch:sched/stats.h",
-    out = "sched/stats.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_frames_test",
-    srcs = [
-        "diag/frames.h",
-        "sched/stats.h",
-        "xnu_frames_test.cpp",
-    ],
-    data = [
-        "//kernel/xnu-10063.141.1/osfmk:ipc/ipc_kmsg.c",
-        "//kernel/xnu-12377.121.6/osfmk:ipc/ipc_kmsg.c",
-    ],
     defines = [
         'IPC_KMSG_10063=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:ipc/ipc_kmsg.c)\\"',
         'IPC_KMSG_12377=\\"$(rootpath //kernel/xnu-12377.121.6/osfmk:ipc/ipc_kmsg.c)\\"',
     ],
-    includes = ["."],
-)
-
-# --- kernel/switch/diag/latency.h --------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_latency",
-    src = "//kernel/switch:diag/latency.h",
-    out = "diag/latency.h",
-)
-
-host_test(
-    name = "xnu_latency_test",
-    srcs = [
-        "diag/latency.h",
-        "xnu_latency_test.cpp",
+    switch_hdrs = [
+        "diag/frames.h",
+        "sched/stats.h",
     ],
-    includes = ["."],
+    xnu_data = ["osfmk:ipc/ipc_kmsg.c"],
 )
 
-# --- switch_ui_scale.h, switch_ui_scale_sites.h -----------------------------------------------------------------------
-copy_file(
-    name = "switch_ui_scale",
-    src = "//kernel/xnu-10063.141.1/bsd:vm/switch_ui_scale.h",
-    out = "vm/switch_ui_scale.h",
+xnu_test(
+    name = "xnu_latency_test",
+    switch_hdrs = ["diag/latency.h"],
 )
 
-[
-    copy_file(
-        name = "switch_ui_scale_sites" + kind,
-        src = "//kernel/xnu-10063.141.1/bsd:vm/switch_ui_scale_sites{}.h".format(kind),
-        out = "vm/switch_ui_scale_sites{}.h".format(kind),
-    )
-    for kind in [
-        "",
-        "_21H461",
-        "_24B119",
-    ]
-]
+copy_switch_header("switch/ui_scale.h")
 
-host_test(
+copy_switch_headers([
+    "switch/ui_scale_sites.h",
+    "switch/ui_scale_sites_21H461.h",
+    "switch/ui_scale_sites_24B119.h",
+])
+
+xnu_test(
     name = "xnu_ui_scale_test",
     srcs = [
-        "vm/switch_ui_scale.h",
+        "switch/ui_scale.h",
         "xnu_ui_scale_test.cpp",
     ],
     includes = ["."],
 )
 
 _UI_SCALE_SITES_HDRS = [
-    "vm/switch_ui_scale.h",
-    "vm/switch_ui_scale_sites.h",
-    "vm/switch_ui_scale_sites_21H461.h",
-    "vm/switch_ui_scale_sites_24B119.h",
+    "switch/ui_scale.h",
+    "switch/ui_scale_sites.h",
+    "switch/ui_scale_sites_21H461.h",
+    "switch/ui_scale_sites_24B119.h",
     "xnu_ui_scale_sites_checks.h",
 ]
 
@@ -869,77 +449,64 @@ _UI_SCALE_SITES_DATA = [
     "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region.c",
 ]
 
-copy_file(
-    name = "switch_timebase_24B119",
-    src = "//kernel/xnu-12377.121.6/bsd:vm/switch_timebase_24B119.h",
-    out = "vm/switch_timebase_24B119.h",
-)
+copy_switch_header(("//kernel/xnu-12377.121.6/bsd:vm/switch_timebase_24B119.h", "vm/switch_timebase_24B119.h"))
 
-host_test(
+xnu_test(
     name = "xnu_timebase_24B119_test",
     srcs = _UI_SCALE_SITES_HDRS + [
         "vm/switch_timebase_24B119.h",
         "xnu_timebase_24B119_test.cpp",
+        "xnu_timebase_test_common.h",
     ],
     includes = ["."],
     target_compatible_with = ["@platforms//cpu:arm64"],
 )
 
-host_test(
+xnu_test(
     name = "xnu_ui_scale_sites_test",
     srcs = _UI_SCALE_SITES_HDRS + ["xnu_ui_scale_sites_test.cpp"],
     data = _UI_SCALE_SITES_DATA + [
-        "//kernel/xnu-{}/bsd:vm/{}".format(tree, file)
-        for tree in [
-            "10063.141.1",
-            "12377.121.6",
-        ]
-        for file in [
-            "switch_ui_scale_sites.h",
-            "switch_ui_scale_sites_21H461.h",
-            "switch_ui_scale_sites_24B119.h",
-            "vm_unix.c",
-        ]
-    ] + [
         "//ipsw:pins.bzl",
         "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
+        "//kernel/xnu-10063.141.1/bsd:vm/vm_unix.c",
         "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
+        "//kernel/xnu-12377.121.6/bsd:vm/vm_unix.c",
     ],
     includes = ["."],
 )
 
-host_test(
+host_library(
+    name = "a64x_classify",
+    srcs = ["//translate/arm64e:a64x/a64x_classify.c"],
+    hdrs = ["//translate/arm64e:a64x/a64x.h"],
+)
+
+xnu_test(
     name = "xnu_ui_scale_sites_24B119_test",
     srcs = _UI_SCALE_SITES_HDRS + ["xnu_ui_scale_sites_24B119_test.cpp"],
     data = _UI_SCALE_SITES_DATA,
     includes = ["."],
+    deps = [":a64x_classify"],
 )
 
-host_test(
+xnu_test(
     name = "xnu_motion_caps_24B119_test",
     srcs = _UI_SCALE_SITES_HDRS + ["xnu_motion_caps_24B119_test.cpp"],
     includes = ["."],
 )
 
-# switch_ui_scale_page_<tree>.h: vm_unix.c from "static int\nswitch_ui_scale_page(" through its closing brace.
-[
-    genrule(
-        name = "switch_ui_scale_page_" + tree,
-        srcs = ["//kernel/xnu-{}/bsd:vm/vm_unix.c".format(version)],
-        outs = ["switch_ui_scale_page_{}.h".format(tree)],
-        cmd = """awk '
+xnu_extract_both(
+    cmd = """awk '
             prev == "static int" && $$0 ~ /^switch_ui_scale_page\\(/ { on = 1; print prev }
             on { print }
             on && $$0 == "}" { done = 1; exit }
             { prev = $$0 }
             END { if (!done) exit 1 }
         ' $< > $@""",
-    )
-    for tree, version in [
-        ("10063", "10063.141.1"),
-        ("12377", "12377.121.6"),
-    ]
-]
+    prefix = "switch_ui_scale_page",
+    trees = XNU_VERSIONS,
+    xnu_src = "bsd:vm/vm_unix.c",
+)
 
 host_library(
     name = "ui_scale_page",
@@ -952,35 +519,27 @@ host_library(
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "xnu_ui_scale_page_test",
     srcs = _UI_SCALE_SITES_HDRS + ["xnu_ui_scale_page_test.cpp"],
     includes = ["."],
     deps = [":ui_scale_page"],
 )
 
-# --- 16 KiB VM pages over the 4 KiB granule -------------------------------------------------------------------------
-# write_pte_fast_<tree>.h: pmap.c from "static void\nwrite_pte_fast(" through its closing brace.
-[
-    genrule(
-        name = "write_pte_fast_" + tree,
-        srcs = ["//kernel/xnu-{}/osfmk:arm/pmap/pmap.c".format(version)],
-        outs = ["write_pte_fast_{}.h".format(tree)],
-        cmd = """awk '
+xnu_extract_both(
+    cmd = """awk '
             prev == "static void" && $$0 ~ /^write_pte_fast\\(/ { on = 1; print prev }
             on { print }
             on && $$0 == "}" { done = 1; exit }
             { prev = $$0 }
             END { if (!done) exit 1 }
         ' $< > $@""",
-    )
-    for tree, version in [
-        ("10063", "10063.141.1"),
-        ("12377", "12377.121.6"),
-    ]
-]
+    prefix = "write_pte_fast",
+    trees = XNU_VERSIONS,
+    xnu_src = "osfmk:arm/pmap/pmap.c",
+)
 
-host_test(
+xnu_test(
     name = "xnu_page_ratio_test",
     srcs = [
         "write_pte_fast_10063.h",
@@ -990,7 +549,6 @@ host_test(
     includes = ["."],
 )
 
-# page_policy_<tree>_<file>.h: each native-4K guard's block of the source, as a function (xnu_guard_blocks.awk).
 [
     genrule(
         name = "page_policy_{}_{}".format(tree, name),
@@ -1045,231 +603,153 @@ host_test(
     ]
 ]
 
-host_test(
+xnu_test(
     name = "xnu_page_size_test",
-    srcs = ["xnu_page_size_test.cpp"],
     deps = [
         ":page_size_16k",
         ":page_size_4k",
     ],
 )
 
-copy_file(
-    name = "switch_pmap",
-    src = "//kernel/switch:include/switch/pmap.h",
-    out = "switch/pmap.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_pmap_test",
-    srcs = [
-        "switch/pmap.h",
-        "switch_pmap_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["switch/pmap.h"],
 )
 
-copy_file(
-    name = "switch_vm_protect",
-    src = "//kernel/switch:include/switch/vm_protect.h",
-    out = "switch/vm_protect.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_vm_protect_test",
-    srcs = [
-        "switch/vm_protect.h",
-        "switch_vm_protect_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["switch/vm_protect.h"],
 )
 
-copy_file(
-    name = "switch_vm_lazy_cow",
-    src = "//kernel/switch:include/switch/vm_lazy_cow.h",
-    out = "switch/vm_lazy_cow.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_vm_lazy_cow_test",
-    srcs = [
+    switch_hdrs = [
         "switch/vm_lazy_cow.h",
-        "switch_vm_lazy_cow_test.cpp",
+        "switch/vm_lazy_cow_bounds.h",
     ],
-    data = [
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_map.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_map_internal.h",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
+    xnu17_data = ["osfmk:vm/vm_map_internal.h"],
+    xnu27_data = ["osfmk:vm/vm_map_xnu.h"],
+    xnu_data = [
+        "osfmk:vm/vm_fault.c",
+        "osfmk:vm/vm_map.c",
     ],
-    includes = ["."],
 )
 
-host_test(
+xnu_test(
+    name = "xnu_cluster_hint_source_test",
+    xnu_data = [
+        "osfmk:vm/vm_fault.c",
+        "osfmk:vm/vm_object.c",
+        "osfmk:vm/vm_shared_region_pager.c",
+    ],
+)
+
+xnu_test(
     name = "xnu_vm_protect_unnest_source_test",
-    srcs = ["xnu_vm_protect_unnest_source_test.cpp"],
-    data = [
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_map.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_map.c",
-    ],
+    xnu_data = ["osfmk:vm/vm_map.c"],
 )
 
-copy_file(
-    name = "switch_fsctl_diag",
-    src = "//kernel/switch:include/switch/fsctl_diag.h",
-    out = "switch/fsctl_diag.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_fsctl_diag_test",
-    srcs = [
-        "switch/fsctl_diag.h",
-        "switch_fsctl_diag_test.cpp",
+    switch_data = [
+        "include/switch/fsctl_diag.h",
+        "vfs/fsctl_diag.c",
     ],
-    data = [
-        "//kernel/switch:include/switch/fsctl_diag.h",
-        "//kernel/switch:vfs/fsctl_diag.c",
-        "//kernel/xnu-10063.141.1/bsd:vfs/vfs_syscalls.c",
-        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_syscalls.c",
-    ],
-    includes = ["."],
+    switch_hdrs = ["switch/fsctl_diag.h"],
+    xnu_data = ["bsd:vfs/vfs_syscalls.c"],
 )
 
-copy_file(
-    name = "switch_necp_diag",
-    src = "//kernel/switch:include/switch/necp.h",
-    out = "switch/necp.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_necp_diag_test",
-    srcs = [
-        "switch/necp.h",
-        "switch_necp_diag_test.cpp",
+    switch_data = [
+        "diag/cryptex_map.c",
+        "diag/necp.c",
+        "diag/necp_table.c",
+        "include/switch/cryptex_map.h",
+        "include/switch/necp.h",
     ],
-    data = [
-        "//kernel/switch:diag/cryptex_map.c",
-        "//kernel/switch:diag/necp.c",
-        "//kernel/switch:diag/necp_table.c",
-        "//kernel/switch:include/switch/cryptex_map.h",
-        "//kernel/switch:include/switch/necp.h",
-        "//kernel/xnu-10063.141.1/bsd:net/necp.c",
-        "//kernel/xnu-10063.141.1/bsd:vm/vm_unix.c",
-        "//kernel/xnu-12377.121.6/bsd:net/necp.c",
-        "//kernel/xnu-12377.121.6/bsd:net/necp.h",
-        "//kernel/xnu-12377.121.6/bsd:vm/vm_unix.c",
+    switch_hdrs = ["switch/necp.h"],
+    xnu27_data = ["bsd:net/necp.h"],
+    xnu_data = [
+        "bsd:net/necp.c",
+        "bsd:vm/vm_unix.c",
     ],
-    includes = ["."],
 )
 
-copy_file(
-    name = "switch_heartbeat",
-    src = "//kernel/switch:diag/heartbeat.h",
-    out = "switch_heartbeat.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_heartbeat_test",
-    srcs = [
-        "switch_heartbeat.h",
-        "switch_heartbeat_test.cpp",
-    ],
     data = [
         "//diagnostics/switch:SwitchPanicHeartbeat.c",
         "//diagnostics/switch:SwitchPanicHeartbeat.h",
         "//diagnostics/switch:SwitchPanicSave.c",
         "//diagnostics/switch:SwitchPowerTrail.c",
         "//drivers/NativeSwitchWatchdog:NativeSwitchWatchdog.cpp",
-        "//kernel/switch:diag/heartbeat.c",
-        "//kernel/switch:include/switch/heartbeat.h",
     ],
-    includes = ["."],
+    switch_data = [
+        "diag/heartbeat.c",
+        "include/switch/heartbeat.h",
+    ],
+    switch_hdrs = [("//kernel/switch:diag/heartbeat.h", "switch_heartbeat.h")],
 )
 
-copy_file(
-    name = "switch_protection_rules",
-    src = "//kernel/switch:include/switch/protection_rules.h",
-    out = "switch/protection_rules.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_protection_test",
-    srcs = [
-        "switch/protection_rules.h",
-        "switch_protection_test.cpp",
-    ],
-    data = [
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_descrip.c",
-        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_attrlist.c",
-        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_subr.c",
-        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_syscalls.c",
-        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_xattr.c",
-    ],
     defines = [
         'KERN_DESCRIP_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:kern/kern_descrip.c)\\"',
+        'KPI_VFS_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/kpi_vfs.c)\\"',
         'VFS_ATTRLIST_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_attrlist.c)\\"',
+        'VFS_LOOKUP_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_lookup.c)\\"',
         'VFS_SUBR_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_subr.c)\\"',
         'VFS_SYSCALLS_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_syscalls.c)\\"',
+        'VFS_VNOPS_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_vnops.c)\\"',
         'VFS_XATTR_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:vfs/vfs_xattr.c)\\"',
     ],
-    includes = ["."],
+    switch_hdrs = [
+        "switch/protection.h",
+        "switch/protection_rules.h",
+    ],
+    xnu27_data = [
+        "bsd:kern/kern_descrip.c",
+        "bsd:vfs/kpi_vfs.c",
+        "bsd:vfs/vfs_attrlist.c",
+        "bsd:vfs/vfs_lookup.c",
+        "bsd:vfs/vfs_subr.c",
+        "bsd:vfs/vfs_syscalls.c",
+        "bsd:vfs/vfs_vnops.c",
+        "bsd:vfs/vfs_xattr.c",
+    ],
 )
 
-copy_file(
-    name = "switch_cpulimit",
-    src = "//kernel/switch:include/switch/cpulimit.h",
-    out = "switch/cpulimit.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_cpulimit_test",
-    srcs = [
-        "switch/cpulimit.h",
-        "switch_cpulimit_test.cpp",
-    ],
-    data = [
-        "//kernel/xnu-10063.141.1/osfmk:kern/thread.c",
-        "//kernel/xnu-12377.121.6/osfmk:kern/thread.c",
-    ],
     defines = [
         'THREAD_10063=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:kern/thread.c)\\"',
         'THREAD_12377=\\"$(rootpath //kernel/xnu-12377.121.6/osfmk:kern/thread.c)\\"',
     ],
-    includes = ["."],
+    switch_hdrs = ["switch/cpulimit.h"],
+    xnu_data = ["osfmk:kern/thread.c"],
 )
 
-copy_file(
-    name = "switch_commpage",
-    src = "//kernel/switch:include/switch/commpage.h",
-    out = "switch/commpage.h",
+xnu_test(
+    name = "switch_sched_clutch_ageout_test",
+    defines = [
+        'SCHED_CLUTCH_10063=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:kern/sched_clutch.c)\\"',
+        'SCHED_CLUTCH_12377=\\"$(rootpath //kernel/xnu-12377.121.6/osfmk:kern/sched_clutch.c)\\"',
+    ],
+    switch_hdrs = ["switch/sched_clutch_ageout.h"],
+    xnu_data = ["osfmk:kern/sched_clutch.c"],
 )
 
-host_test(
+xnu_test(
     name = "switch_commpage_test",
-    srcs = [
-        "switch/commpage.h",
-        "switch_commpage_test.cpp",
-    ],
-    data = [
-        "//kernel/xnu-10063.141.1/osfmk:arm/commpage/commpage.c",
-        "//kernel/xnu-12377.121.6/osfmk:arm/commpage/commpage.c",
-    ],
     defines = [
         'COMMPAGE_10063=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:arm/commpage/commpage.c)\\"',
         'COMMPAGE_12377=\\"$(rootpath //kernel/xnu-12377.121.6/osfmk:arm/commpage/commpage.c)\\"',
     ],
-    includes = ["."],
+    switch_hdrs = ["switch/commpage.h"],
+    xnu_data = ["osfmk:arm/commpage/commpage.c"],
 )
 
-# --- kernel/switch/include/switch/spawn.h ---------------------------------------------------------------------------------
-copy_file(
-    name = "switch_spawn",
-    src = "//kernel/switch:include/switch/spawn.h",
-    out = "switch/spawn.h",
-)
-
-# spawnattr_12377.h: 12377's struct _posix_spawnattr, after the types it names.
 genrule(
     name = "spawnattr_12377",
     srcs = ["//kernel/xnu-12377.121.6/bsd:sys/spawn_internal.h"],
@@ -1287,27 +767,19 @@ genrule(
     } > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_spawn_test",
     srcs = [
         "spawnattr_12377.h",
-        "switch/spawn.h",
         "switch_spawn_test.cpp",
     ],
-    data = ["//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c"],
     defines = ['KERN_EXEC_12377=\\"$(rootpath //kernel/xnu-12377.121.6/bsd:kern/kern_exec.c)\\"'],
-    includes = ["."],
+    switch_hdrs = ["switch/spawn.h"],
+    xnu27_data = ["bsd:kern/kern_exec.c"],
 )
 
-# --- kernel/switch/boot/icon_cache.c -----------------------------------------------------------------------------------
-copy_file(
-    name = "switch_icon_cache_header",
-    src = "//kernel/switch:include/switch/icon_cache.h",
-    out = "switch/icon_cache.h",
-)
+copy_switch_header("switch/icon_cache.h")
 
-# One build per XNU, each in its iOS's cache layout: 24B119's salt folders, 21H461's top. Each as a debug kernel builds
-# it (DEVELOPMENT), and 24B119's also as a release kernel does (no restore record).
 ICON_CACHE_BUILDS = [
     ("12377_121_6", ""),
     ("10063_141_1", ""),
@@ -1343,221 +815,163 @@ RELEASE_COPTS = [
     for xnu, suffix in ICON_CACHE_BUILDS
 ]
 
-# A daemon going clean above 80% of its inactive limit is warned once per growth, in both trees
-copy_file(
-    name = "switch_memstat_warn_header",
-    src = "//kernel/switch:include/switch/memstat_warn.h",
-    out = "switch/memstat_warn.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_memstat_warn_test",
-    srcs = [
-        "switch/memstat_warn.h",
-        "xnu_memstat_warn_test.cpp",
+    switch_hdrs = ["switch/memstat_warn.h"],
+    xnu_data = [
+        "bsd:kern/kern_memorystatus.c",
+        "bsd:kern/kern_memorystatus_notify.c",
+        "bsd:sys/proc_internal.h",
     ],
-    data = [
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_memorystatus.c",
-        "//kernel/xnu-10063.141.1/bsd:sys/proc_internal.h",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_memorystatus.c",
-        "//kernel/xnu-12377.121.6/bsd:sys/proc_internal.h",
-    ],
-    includes = ["."],
 )
 
-# Both kernels' setup runs it once before launchd, with one error line, and reads the record the GPU stager writes.
-host_test(
+xnu_test(
     name = "xnu_icon_cache_source_test",
-    srcs = ["xnu_icon_cache_source_test.cpp"],
-    data = [
-        "//kernel/switch:boot/icon_cache.c",
-        "//kernel/switch:boot/icon_cache_sweep.c",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-10063.141.1/iokit:Kernel/IOPMrootDomain.cpp",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/iokit:Kernel/IOPMrootDomain.cpp",
-        "//drivers/TegraGM20BMetal:stage-tegra-gm20b-metal.py",
+    data = ["//drivers/TegraGM20BMetal:stage-tegra-gm20b-metal.py"],
+    switch_data = [
+        "boot/icon_cache.c",
+        "boot/icon_cache_sweep.c",
+    ],
+    xnu_data = [
+        "bsd:kern/kern_exec.c",
+        "iokit:Kernel/IOPMrootDomain.cpp",
     ],
 )
 
-# --- kernel/switch/boot/prefs.c ----------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_prefs_header",
-    src = "//kernel/switch:include/switch/prefs.h",
-    out = "switch/prefs.h",
-)
+copy_switch_header("switch/prefs.h")
 
 host_library(
     name = "prefs",
-    # The headers: prefs.c's private ones beside it.
     srcs = [
+        "//kernel/switch:boot/bplist.h",
         "//kernel/switch:boot/prefs.c",
-        "//kernel/switch:headers",
     ],
     hdrs = ["switch/prefs.h"],
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "switch_prefs_test",
-    srcs = ["switch_prefs_test.cpp"],
-    data = [
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-        "//translate/arm64e:xnu/port-12377/switch-on-12377.diff",
-    ],
+    data = ["//translate/arm64e:xnu/port-12377/switch-on-12377.diff"],
     linkopts = [
         "-framework",
         "CoreFoundation",
     ],
+    xnu_data = ["bsd:kern/kern_exec.c"],
     deps = [":prefs"],
 )
 
-host_test(
+xnu_test(
     name = "switch_prefs_add_test",
-    srcs = ["switch_prefs_add_test.cpp"],
-    data = [
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-    ],
     linkopts = [
         "-framework",
         "CoreFoundation",
     ],
+    xnu_data = ["bsd:kern/kern_exec.c"],
     deps = [":prefs"],
 )
 
-# --- kernel/switch/include/switch/boot_sync.h -------------------------------------------------------------------------
-copy_file(
-    name = "switch_boot_sync",
-    src = "//kernel/switch:include/switch/boot_sync.h",
-    out = "switch/boot_sync.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_boot_sync_test",
-    srcs = [
-        "switch/boot_sync.h",
-        "switch_boot_sync_test.cpp",
-    ],
-    includes = ["."],
+    switch_hdrs = ["switch/boot_sync.h"],
 )
 
-# --- kernel/switch/vm/prefetch_*.h ------------------------------------------------------------------------------------
-copy_file(
-    name = "switch_prefetch_list_hdr",
-    src = "//kernel/switch:vm/prefetch_list.h",
-    out = "switch/prefetch_list.h",
-)
-
-copy_file(
-    name = "switch_prefetch_pace_hdr",
-    src = "//kernel/switch:vm/prefetch_pace.h",
-    out = "switch/prefetch_pace.h",
-)
-
-copy_file(
-    name = "switch_prefetch_quiesce_hdr",
-    src = "//kernel/switch:include/switch/prefetch_quiesce.h",
-    out = "switch/prefetch_quiesce.h",
-)
-
-copy_file(
-    name = "switch_prefetch_naming_hdr",
-    src = "//kernel/switch:vm/prefetch_naming.h",
-    out = "switch/prefetch_naming.h",
-)
-
-copy_file(
-    name = "switch_prefetch_vm_hdr",
-    src = "//kernel/switch:include/switch/prefetch_vm.h",
-    out = "switch/prefetch_vm.h",
-)
-
-host_test(
+xnu_test(
     name = "switch_prefetch_record_test",
-    srcs = [
-        "switch/prefetch_list.h",
-        "switch/prefetch_naming.h",
-        "switch/prefetch_pace.h",
+    switch_data = [
+        "vm/prefetch.c",
+        "vm/prefetch_save.c",
+        "vm/prefetch_vm.c",
+    ],
+    switch_hdrs = [
+        ("//kernel/switch:vm/prefetch_list.h", "switch/prefetch_list.h"),
+        ("//kernel/switch:vm/prefetch_naming.h", "switch/prefetch_naming.h"),
+        ("//kernel/switch:vm/prefetch_pace.h", "switch/prefetch_pace.h"),
         "switch/prefetch_vm.h",
-        "switch_prefetch_record_test.cpp",
     ],
-    data = [
-        "//kernel/switch:vm/prefetch.c",
-        "//kernel/switch:vm/prefetch_save.c",
-        "//kernel/switch:vm/prefetch_vm.c",
-        "//kernel/xnu-10063.141.1/bsd:kern/decmpfs.c",
-        "//kernel/xnu-10063.141.1/bsd:vfs/vfs_cluster.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_page.h",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_pageout.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/decmpfs.c",
-        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_cluster.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_page_internal.h",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
+    xnu17_data = ["osfmk:vm/vm_page.h"],
+    xnu27_data = ["osfmk:vm/vm_page_internal.h"],
+    xnu_data = [
+        "bsd:kern/decmpfs.c",
+        "bsd:vfs/vfs_cluster.c",
+        "osfmk:vm/vm_pageout.c",
     ],
-    includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "switch_prefetch_test",
-    srcs = [
-        "switch/prefetch_list.h",
-        "switch/prefetch_pace.h",
+    switch_data = [
+        "shutdown/shutdown.c",
+        "vm/prefetch.c",
+        "vm/prefetch_load.c",
+        "vm/prefetch_pace.h",
+        "vm/prefetch_save.c",
+        "vm/prefetch_user.c",
+        "vm/prefetch_vnode.c",
+        "vm/prefetch_vm.c",
+    ],
+    switch_hdrs = [
+        ("//kernel/switch:vm/prefetch_list.h", "switch/prefetch_list.h"),
+        ("//kernel/switch:vm/prefetch_pace.h", "switch/prefetch_pace.h"),
         "switch/prefetch_quiesce.h",
-        "switch_prefetch_test.cpp",
     ],
-    data = [
-        "//kernel/switch:shutdown/shutdown.c",
-        "//kernel/switch:vm/prefetch.c",
-        "//kernel/switch:vm/prefetch_save.c",
-        "//kernel/switch:vm/prefetch_vnode.c",
-        "//kernel/switch:vm/prefetch_vm.c",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_shutdown.c",
-        "//kernel/xnu-10063.141.1/bsd:vfs/vfs_cluster.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/memory_object.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_fault.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_object.h",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_page.h",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_pageout.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_resident.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_shutdown.c",
-        "//kernel/xnu-12377.121.6/bsd:vfs/vfs_cluster.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/memory_object.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_fault.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_object_xnu.h",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_page.h",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_page_internal.h",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_pageout.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_resident.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_upl.c",
+    xnu17_data = ["osfmk:vm/vm_object.h"],
+    xnu27_data = [
+        "osfmk:vm/vm_object_xnu.h",
+        "osfmk:vm/vm_page_internal.h",
+        "osfmk:vm/vm_upl.c",
     ],
-    includes = ["."],
+    xnu_data = [
+        "bsd:kern/kern_exec.c",
+        "bsd:kern/kern_shutdown.c",
+        "bsd:vfs/vfs_cluster.c",
+        "osfmk:vm/memory_object.c",
+        "osfmk:vm/vm_fault.c",
+        "osfmk:vm/vm_object.c",
+        "osfmk:vm/vm_page.h",
+        "osfmk:vm/vm_pageout.c",
+        "osfmk:vm/vm_resident.c",
+    ],
 )
 
-copy_file(
-    name = "switch_timebase_21H461",
-    src = "//kernel/xnu-10063.141.1/bsd:vm/switch_timebase_21H461.h",
-    out = "vm/switch_timebase_21H461.h",
+xnu_test(
+    name = "switch_resident_test",
+    switch_data = [
+        "include/switch/resident.h",
+        "objects.bzl",
+        "vm/resident.c",
+    ],
+    switch_hdrs = [
+        "switch/resident.h",
+        ("//kernel/switch:vm/resident_line.h", "switch/resident_line.h"),
+    ],
+    xnu17_data = ["osfmk:vm/vm_page.h"],
+    xnu27_data = ["osfmk:vm/vm_page_internal.h"],
+    xnu_data = [
+        "osfmk:vm/bsd_vm.c",
+        "osfmk:vm/vm_fault.c",
+        "osfmk:vm/vm_object.c",
+        "osfmk:vm/vm_pageout.c",
+        "osfmk:vm/vm_phantom_cache.c",
+        "osfmk:vm/vm_resident.c",
+    ],
 )
 
-host_test(
+copy_switch_header(("//kernel/xnu-10063.141.1/bsd:vm/switch_timebase_21H461.h", "vm/switch_timebase_21H461.h"))
+
+xnu_test(
     name = "xnu_timebase_21H461_test",
     srcs = _UI_SCALE_SITES_HDRS + [
         "vm/switch_timebase_21H461.h",
         "xnu_timebase_21H461_test.cpp",
+        "xnu_timebase_test_common.h",
     ],
     includes = ["."],
     target_compatible_with = ["@platforms//cpu:arm64"],
 )
 
-host_test(
+xnu_test(
     name = "switch_app_code_test",
-    srcs = ["switch_app_code_test.cpp"],
     additional_compiler_inputs = [
         "//kernel/switch:include/switch/app_code_macho.h",
         "//kernel/switch:include/switch/app_code_rules.h",
@@ -1565,27 +979,23 @@ host_test(
     ],
 )
 
-[genrule(
-    name = "app_code_mac_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/security:mac_internal.h"],
-    outs = ["app_code_mac_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^#define SWITCH_BOOTSTRAP_MAC_CHECK/ { on = 1 }
         /^#define SWITCH_MAC_CHECK\\(/ { stock = 1 }
         on || stock {
-            gsub(/SWITCH_BOOTSTRAP_MAC_CHECK_WITH_CRED\\(/, "SWITCH_BOOTSTRAP_MAC_CHECK_WITH_CRED_%s(")
-            gsub(/SWITCH_BOOTSTRAP_MAC_CHECK\\(/, "SWITCH_BOOTSTRAP_MAC_CHECK_%s(")
-            gsub(/SWITCH_MAC_CHECK\\(/, "SWITCH_MAC_CHECK_%s(")
+            gsub(/SWITCH_BOOTSTRAP_MAC_CHECK_WITH_CRED\\(/, "SWITCH_BOOTSTRAP_MAC_CHECK_WITH_CRED_{tag}(")
+            gsub(/SWITCH_BOOTSTRAP_MAC_CHECK\\(/, "SWITCH_BOOTSTRAP_MAC_CHECK_{tag}(")
+            gsub(/SWITCH_MAC_CHECK\\(/, "SWITCH_MAC_CHECK_{tag}(")
             print
         }
         stock && /^} while \\(0\\)/ { exit }
-    ' $< > $@""" % (version, version, version),
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "app_code_mac",
+    xnu_src = "security:mac_internal.h",
+)
 
-host_test(
+xnu_test(
     name = "switch_app_code_mac_test",
     srcs = [
         "switch_app_code_mac_test.cpp",
@@ -1596,31 +1006,15 @@ host_test(
     includes = ["."],
 )
 
-[copy_file(
-    name = "app_code_model_" + name,
-    src = "//kernel/switch:include/switch/" + name + ".h",
-    out = "switch/" + name + ".h",
-) for name in [
-    "app_code",
-    "app_code_rules",
-    "entitlements_factory",
-]]
-
-copy_file(
-    name = "app_code_model_cs_blobs",
-    src = "//kernel/xnu-12377.121.6/osfmk:kern/cs_blobs.h",
-    out = "kern/cs_blobs.h",
-)
-
 host_library(
     name = "app_code_blob_model",
     srcs = ["switch_app_code_blob_model.c"],
-    hdrs = [
-        ":app_code_model_app_code",
-        ":app_code_model_app_code_rules",
-        ":app_code_model_entitlements_factory",
-        ":app_code_model_cs_blobs",
-    ],
+    hdrs = copy_switch_headers([
+        "switch/app_code.h",
+        "switch/app_code_rules.h",
+        "switch/entitlements_factory.h",
+        ("//kernel/xnu-12377.121.6/osfmk:kern/cs_blobs.h", "kern/cs_blobs.h"),
+    ]),
     additional_compiler_inputs = ["//kernel/switch:include/switch/app_code_blob.h"],
     copts = [
         "-UNDEBUG",
@@ -1629,9 +1023,8 @@ host_library(
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "switch_app_code_blob_test",
-    srcs = ["switch_app_code_blob_test.cpp"],
     deps = [":app_code_blob_model"],
 )
 
@@ -1646,7 +1039,7 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_app_capabilities_test",
     srcs = [
         "switch_app_capabilities_test.cpp",
@@ -1656,14 +1049,11 @@ host_test(
     includes = ["."],
 )
 
-[genrule(
-    name = "app_code_cred_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/security:mac_vfs.c"],
-    outs = ["app_code_cred_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^mac_cred_label_update_execve\\(/ { on = 1; print "void" }
         on {
-            sub(/mac_cred_label_update_execve\\(/, "mac_cred_label_update_execve_%s(");
+            sub(/mac_cred_label_update_execve\\(/, "mac_cred_label_update_execve_{tag}(");
             gsub(/kauth_cred_t new,/, "kauth_cred_t new_cred,");
             gsub(/posix_cred_get\\(new\\)/, "posix_cred_get(new_cred)");
             gsub(/mac_cred_label\\(new\\)/, "mac_cred_label(new_cred)");
@@ -1671,13 +1061,12 @@ host_test(
             print;
         }
         on && /^\\}/ { exit }
-    ' $< > $@""" % version,
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "app_code_cred",
+    xnu_src = "security:mac_vfs.c",
+)
 
-host_test(
+xnu_test(
     name = "switch_app_code_cred_test",
     srcs = [
         "switch_app_code_cred_test.cpp",
@@ -1714,10 +1103,45 @@ host_library(
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "switch_entitlements_decode_test",
-    srcs = ["switch_entitlements_decode_test.cpp"],
     deps = [":entitlements_decode_model"],
+)
+
+genrule(
+    name = "app_entitlements_entry",
+    srcs = ["//kernel/switch:security/entitlements_factory.c"],
+    outs = ["app_entitlements_entry.h"],
+    cmd = """awk '
+        /^static bool switch_entitlements_entry_hint\\(/ { on = 1 }
+        /^static bool switch_entitlements_entry\\(/ { last = 1 }
+        on { print }
+        last && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+)
+
+host_library(
+    name = "entitlements_entry_harness",
+    srcs = [
+        "switch_entitlements_entry_harness.c",
+        ":app_entitlements_entry",
+    ],
+    hdrs = ["switch_entitlements_entry_harness.h"],
+    copts = [
+        "-Wconversion",
+        "-Wsign-conversion",
+    ],
+    includes = ["."],
+)
+
+xnu_test(
+    name = "switch_entitlements_entry_test",
+    additional_compiler_inputs = [
+        "//kernel/switch:include/switch/entitlements_factory_21H461.h",
+        "//kernel/switch:include/switch/entitlements_factory_24B119.h",
+    ],
+    deps = [":entitlements_entry_harness"],
 )
 
 genrule(
@@ -1730,7 +1154,7 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_vfs_identity_test",
     srcs = [
         "switch_vfs_identity_test.cpp",
@@ -1762,7 +1186,7 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_launchd_catalog_guard_test",
     srcs = [
         "switch_launchd_catalog_guard_test.cpp",
@@ -1772,7 +1196,7 @@ host_test(
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "switch_migration_home_test",
     srcs = [
         "switch_migration_home_test.cpp",
@@ -1788,17 +1212,48 @@ genrule(
     cmd = "sed '/^#include /d' $< > $@",
 )
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_test",
     srcs = [
         "switch_bootstrap_test.cpp",
+        "switch_bootstrap_test_vfs.h",
         ":bootstrap_membership",
         ":bootstrap_process",
         ":bootstrap_access",
         ":bootstrap_persona_caller",
     ],
-    additional_compiler_inputs = ["//kernel/switch:include/switch/bootstrap_rules.h"],
+    additional_compiler_inputs = [
+        "//kernel/switch:include/switch/bootstrap_cache.h",
+        "//kernel/switch:include/switch/bootstrap_rules.h",
+    ],
     includes = ["."],
+)
+
+genrule(
+    name = "bootstrap_cache_impl",
+    srcs = ["//kernel/switch:security/bootstrap.c"],
+    outs = ["bootstrap_cache_impl.h"],
+    cmd = """awk '
+        /^uint8_t switch_bootstrap_cached_state/ { on = 1 }
+        on { print }
+    ' $< > $@""",
+)
+
+xnu_test(
+    name = "switch_bootstrap_cache_test",
+    srcs = [
+        "switch_bootstrap_cache_test.cpp",
+        ":bootstrap_cache_impl",
+    ],
+    additional_compiler_inputs = [
+        "//kernel/switch:include/switch/bootstrap_cache.h",
+        "//kernel/switch:include/switch/bootstrap_rules.h",
+    ],
+    includes = ["."],
+    xnu_data = [
+        "security:mac_file.c",
+        "security:mac_vfs.c",
+    ],
 )
 
 genrule(
@@ -1844,10 +1299,11 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_apps_test",
     srcs = [
         "switch_bootstrap_apps_test.cpp",
+        "switch_bootstrap_test_vfs.h",
         ":bootstrap_membership",
         ":bootstrap_apps",
         ":bootstrap_app_alias",
@@ -1856,14 +1312,15 @@ host_test(
         ":bootstrap_persona_caller",
         ":bootstrap_service_caller",
     ],
-    additional_compiler_inputs = ["//kernel/switch:include/switch/bootstrap_rules.h"],
-    data = [
-        "//kernel/xnu-10063.141.1/bsd:kern/kern_exec.c",
-        "//kernel/xnu-12377.121.6/bsd:kern/kern_exec.c",
-        "//kernel/xnu-10063.141.1/bsd:sys/imgact.h",
-        "//kernel/xnu-12377.121.6/bsd:sys/imgact.h",
+    additional_compiler_inputs = [
+        "//kernel/switch:include/switch/bootstrap_cache.h",
+        "//kernel/switch:include/switch/bootstrap_rules.h",
     ],
     includes = ["."],
+    xnu_data = [
+        "bsd:kern/kern_exec.c",
+        "bsd:sys/imgact.h",
+    ],
 )
 
 genrule(
@@ -1888,7 +1345,7 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_helper_test",
     srcs = [
         "switch_bootstrap_helper_test.cpp",
@@ -1921,39 +1378,31 @@ genrule(
     ' $< > $@""",
 )
 
-[genrule(
-    name = "bootstrap_persona_validate_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/bsd:kern/kern_exec.c"],
-    outs = ["bootstrap_persona_validate_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^spawn_validate_persona\\(/ { on = 1; print "static int" }
-        on { sub(/spawn_validate_persona\\(/, "spawn_validate_persona_%s("); print }
+        on { sub(/spawn_validate_persona\\(/, "spawn_validate_persona_{tag}("); print }
         on && /^}/ { exit }
-    ' $< > $@""" % version,
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "bootstrap_persona_validate",
+    xnu_src = "bsd:kern/kern_exec.c",
+)
 
-[genrule(
-    name = "bootstrap_persona_adopt_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/bsd:kern/kern_exec.c"],
-    outs = ["bootstrap_persona_adopt_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^kauth_cred_model_setpersona\\(/ { on = 1; print "static bool" }
         on && /^#endif/ { exit }
         on {
-            gsub(/kauth_cred_model_setpersona/, "kauth_cred_model_setpersona_%s")
-            gsub(/spawn_persona_adopt/, "spawn_persona_adopt_%s")
+            gsub(/kauth_cred_model_setpersona/, "kauth_cred_model_setpersona_{tag}")
+            gsub(/spawn_persona_adopt/, "spawn_persona_adopt_{tag}")
             print
         }
-    ' $< > $@""" % (version, version),
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "bootstrap_persona_adopt",
+    xnu_src = "bsd:kern/kern_exec.c",
+)
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_persona_test",
     srcs = [
         "switch_bootstrap_persona_test.cpp",
@@ -1968,25 +1417,21 @@ host_test(
     includes = ["."],
 )
 
-[genrule(
-    name = "bootstrap_fault_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/osfmk:vm/vm_fault.c"],
-    outs = ["bootstrap_fault_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^switch_bootstrap_fault_page\\(/ { on = 1; print "static kern_return_t" }
         on && /^#if !CODE_SIGNING_MONITOR/ { print "return KERN_SUCCESS;\\n}"; exit }
         on {
-            gsub(/switch_bootstrap_fault_page/, "switch_bootstrap_fault_page_%s")
-            gsub(/vm_fault_cs_check_violation/, "vm_fault_cs_check_violation_%s")
+            gsub(/switch_bootstrap_fault_page/, "switch_bootstrap_fault_page_{tag}")
+            gsub(/vm_fault_cs_check_violation/, "vm_fault_cs_check_violation_{tag}")
             print
         }
-    ' $< > $@""" % (version, version),
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "bootstrap_fault",
+    xnu_src = "osfmk:vm/vm_fault.c",
+)
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_fault_test",
     srcs = [
         "switch_bootstrap_fault_test.cpp",
@@ -2020,13 +1465,10 @@ genrule(
     ' $< > $@""",
 )
 
-[genrule(
-    name = "bootstrap_environment_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/bsd:kern/kern_exec.c"],
-    outs = ["bootstrap_environment_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /imgp->ip_switch_tweaks =$$/ {
-            print "static void switch_bootstrap_snapshot_%s(struct image_params *imgp) {"
+            print "static void switch_bootstrap_snapshot_{tag}(struct image_params *imgp) {"
             snapshot = 1
         }
         snapshot {
@@ -2034,15 +1476,14 @@ genrule(
             if (/;$$/) { print "}"; snapshot = 0 }
         }
         /^switch_bootstrap_environment\\(/ { on = 1; print "static int" }
-        on { sub(/switch_bootstrap_environment\\(/, "switch_bootstrap_environment_%s("); print }
+        on { sub(/switch_bootstrap_environment\\(/, "switch_bootstrap_environment_{tag}("); print }
         on && /^}/ { exit }
-    ' $< > $@""" % (version, version),
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "bootstrap_environment",
+    xnu_src = "bsd:kern/kern_exec.c",
+)
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_environment_test",
     srcs = [
         "switch_bootstrap_environment_test.cpp",
@@ -2051,6 +1492,44 @@ host_test(
     ],
     additional_compiler_inputs = ["//kernel/switch:include/switch/bootstrap_rules.h"],
     includes = ["."],
+)
+
+xnu_extract_both(
+    cmd = """awk '
+        /imgp->ip_switch_compat =$$/ {
+            print "static void switch_compat_snapshot_{tag}(struct image_params *imgp) {"
+            snapshot = 1
+        }
+        snapshot {
+            print
+            if (/;$$/) { print "}"; snapshot = 0 }
+        }
+        /^switch_compat_environment\\(/ { on = 1; print "static int" }
+        on { sub(/switch_compat_environment\\(/, "switch_compat_environment_{tag}("); print }
+        on && /^}/ { exit }
+    ' $< > $@""",
+    prefix = "compat_environment",
+    xnu_src = "bsd:kern/kern_exec.c",
+)
+
+xnu_test(
+    name = "switch_compat_inject_test",
+    srcs = [
+        "switch_compat_inject_test.cpp",
+        ":bootstrap_environment_17",
+        ":bootstrap_environment_27",
+        ":compat_environment_17",
+        ":compat_environment_27",
+    ],
+    additional_compiler_inputs = [
+        "//kernel/switch:include/switch/bootstrap_rules.h",
+        "//kernel/switch:include/switch/compat_inject_rules.h",
+    ],
+    includes = ["."],
+    xnu_data = [
+        "bsd:kern/kern_exec.c",
+        "bsd:sys/imgact.h",
+    ],
 )
 
 genrule(
@@ -2063,7 +1542,7 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_dyld_test",
     srcs = [
         "switch_bootstrap_dyld_test.cpp",
@@ -2086,7 +1565,7 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_signature_test",
     srcs = [
         "switch_bootstrap_signature_test.cpp",
@@ -2112,7 +1591,7 @@ genrule(
     ' $< > $@""",
 )
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_capture_test",
     srcs = [
         "switch_bootstrap_capture_test.cpp",
@@ -2121,38 +1600,30 @@ host_test(
     includes = ["."],
 )
 
-[genrule(
-    name = "bootstrap_apps_exec_mac_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/security:mac_vfs.c"],
-    outs = ["bootstrap_apps_exec_mac_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^mac_vnode_check_exec\\(/ { on = 1; print "static int" }
-        on { sub(/mac_vnode_check_exec\\(/, "mac_vnode_check_exec_%s("); print }
+        on { sub(/mac_vnode_check_exec\\(/, "mac_vnode_check_exec_{tag}("); print }
         on && /^}/ { exit }
-    ' $< > $@""" % version,
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "bootstrap_apps_exec_mac",
+    xnu_src = "security:mac_vfs.c",
+)
 
-[genrule(
-    name = "bootstrap_apps_mmap_mac_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/security:mac_file.c"],
-    outs = ["bootstrap_apps_mmap_mac_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^mac_file_check_mmap\\(/ { on = 1; print "static int" }
         on {
-            sub(/mac_file_check_mmap\\(/, "mac_file_check_mmap_%s(")
+            sub(/mac_file_check_mmap\\(/, "mac_file_check_mmap_{tag}(")
             print
         }
         on && /^}/ { exit }
-    ' $< > $@""" % version,
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    ' $< > $@""",
+    prefix = "bootstrap_apps_mmap_mac",
+    xnu_src = "security:mac_file.c",
+)
 
-host_test(
+xnu_test(
     name = "switch_bootstrap_apps_mac_test",
     srcs = [
         "switch_bootstrap_apps_mac_test.cpp",
@@ -2166,22 +1637,18 @@ host_test(
     includes = ["."],
 )
 
-[genrule(
-    name = "backboardd_environment_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/bsd:kern/kern_exec.c"],
-    outs = ["backboardd_environment_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^static const char \\*const native_switch_bluetoothd_environment\\[/ { on = 1 }
         /^native_switch_exec_environment\\(/ { fn = 1 }
         on { print }
         fn && /^}/ { exit }
     ' $< > $@""",
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    prefix = "backboardd_environment",
+    xnu_src = "bsd:kern/kern_exec.c",
+)
 
-host_test(
+xnu_test(
     name = "switch_backboardd_environment_test",
     srcs = [
         "switch_backboardd_environment_test.cpp",
@@ -2191,21 +1658,17 @@ host_test(
     includes = ["."],
 )
 
-[genrule(
-    name = "launchd_policy_tail_" + version,
-    srcs = ["//kernel/xnu-" + xnu + "/bsd:kern/kern_exec.c"],
-    outs = ["launchd_policy_tail_" + version + ".h"],
+xnu_extract_both(
     cmd = """awk '
         /^#define NATIVE_SWITCH_POLICY_TAIL / { on = 1 }
         on { print }
         on && /<\\/dict><\\/plist>/ { exit }
     ' $< > $@""",
-) for version, xnu in [
-    ("17", "10063.141.1"),
-    ("27", "12377.121.6"),
-]]
+    prefix = "launchd_policy_tail",
+    xnu_src = "bsd:kern/kern_exec.c",
+)
 
-host_test(
+xnu_test(
     name = "switch_prngseedd_policy_test",
     srcs = [
         "switch_prngseedd_policy_test.cpp",
@@ -2215,35 +1678,11 @@ host_test(
     includes = ["."],
 )
 
-copy_file(
-    name = "switch_pmuv3",
-    src = "//kernel/switch:include/switch/pmuv3.h",
-    out = "switch/pmuv3.h",
-)
-
-host_test(
+xnu_test(
     name = "xnu_pmuv3_test",
-    srcs = [
-        "switch/pmuv3.h",
-        "xnu_pmuv3_test.cpp",
-    ],
     data = [
         "//drivers/ArmCpu:ArmCpu.cpp",
         "//drivers/ArmGIC:ArmGIC.cpp",
-        "//kernel/switch:include/switch/pmuv3.h",
-        "//kernel/xnu-10063.141.1/config:MASTER.arm64.bcm2837",
-        "//kernel/xnu-10063.141.1/osfmk:arm64/kpc.c",
-        "//kernel/xnu-10063.141.1/osfmk:arm64/monotonic.h",
-        "//kernel/xnu-10063.141.1/osfmk:arm64/monotonic_arm64.c",
-        "//kernel/xnu-10063.141.1/osfmk:kern/kern_monotonic.c",
-        "//kernel/xnu-10063.141.1/pexpert:pexpert/arm64/BCM2837.h",
-        "//kernel/xnu-10063.141.1/pexpert:pexpert/arm64/board_config.h",
-        "//kernel/xnu-12377.121.6/config:MASTER.arm64.bcm2837",
-        "//kernel/xnu-12377.121.6/osfmk:arm64/cpc_arm64.c",
-        "//kernel/xnu-12377.121.6/osfmk:arm64/cpc_arm64.h",
-        "//kernel/xnu-12377.121.6/osfmk:arm64/kpc.c",
-        "//kernel/xnu-12377.121.6/pexpert:pexpert/arm64/BCM2837.h",
-        "//kernel/xnu-12377.121.6/pexpert:pexpert/arm64/board_config.h",
     ],
     defines = [
         'ARM_CPU_PATH=\\"$(rootpath //drivers/ArmCpu:ArmCpu.cpp)\\"',
@@ -2263,12 +1702,27 @@ host_test(
         'MONOTONIC_H_10063_PATH=\\"$(rootpath //kernel/xnu-10063.141.1/osfmk:arm64/monotonic.h)\\"',
         'PMUV3_HEADER_PATH=\\"$(rootpath //kernel/switch:include/switch/pmuv3.h)\\"',
     ],
-    includes = ["."],
+    switch_data = ["include/switch/pmuv3.h"],
+    switch_hdrs = ["switch/pmuv3.h"],
+    xnu17_data = [
+        "osfmk:arm64/monotonic.h",
+        "osfmk:arm64/monotonic_arm64.c",
+        "osfmk:kern/kern_monotonic.c",
+    ],
+    xnu27_data = [
+        "osfmk:arm64/cpc_arm64.c",
+        "osfmk:arm64/cpc_arm64.h",
+    ],
+    xnu_data = [
+        "config:MASTER.arm64.bcm2837",
+        "osfmk:arm64/kpc.c",
+        "pexpert:pexpert/arm64/BCM2837.h",
+        "pexpert:pexpert/arm64/board_config.h",
+    ],
 )
 
-host_test(
+xnu_test(
     name = "switch_fvariant_test",
-    srcs = ["switch_fvariant_test.cpp"],
     additional_compiler_inputs = [
         "//kernel/switch:include/switch/fvariant.h",
         "//kernel/switch:include/switch/fvariant_24B119.h",
@@ -2276,39 +1730,31 @@ host_test(
     ],
 )
 
-host_test(
+xnu_test(
     name = "xnu_fvariant_source_test",
-    srcs = ["xnu_fvariant_source_test.cpp"],
-    data = [
-        "//kernel/switch:objects.bzl",
-        "//kernel/switch:vm/fvariant.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_shared_region.c",
-        "//kernel/xnu-10063.141.1/osfmk:vm/vm_shared_region_pager.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region_pager.c",
-        "//kernel/xnu-12377.121.6/osfmk:vm/vm_shared_region_xnu.h",
+    switch_data = [
+        "objects.bzl",
+        "vm/fvariant.c",
+    ],
+    xnu27_data = ["osfmk:vm/vm_shared_region_xnu.h"],
+    xnu_data = [
+        "osfmk:vm/vm_shared_region.c",
+        "osfmk:vm/vm_shared_region_pager.c",
     ],
 )
 
-# decmp_reprioritize_<tree>.h: vm_object.c from "void\nvm_decmp_upl_reprioritize(" through its closing brace.
-[
-    genrule(
-        name = "decmp_reprioritize_" + tree,
-        srcs = ["//kernel/xnu-{}/osfmk:vm/vm_object.c".format(version)],
-        outs = ["decmp_reprioritize_{}.h".format(tree)],
-        cmd = """awk '
+xnu_extract_both(
+    cmd = """awk '
             prev == "void" && $$0 ~ /^vm_decmp_upl_reprioritize\\(/ { on = 1; print prev }
             on { print }
             on && $$0 == "}" { done = 1; exit }
             { prev = $$0 }
             END { if (!done) exit 1 }
         ' $< > $@""",
-    )
-    for tree, version in [
-        ("10063", "10063.141.1"),
-        ("12377", "12377.121.6"),
-    ]
-]
+    prefix = "decmp_reprioritize",
+    trees = XNU_VERSIONS,
+    xnu_src = "osfmk:vm/vm_object.c",
+)
 
 host_library(
     name = "decmp_reprio",
@@ -2321,18 +1767,426 @@ host_library(
     includes = ["."],
 )
 
-host_test(
+xnu_test(
     name = "xnu_decmp_reprio_test",
-    srcs = ["xnu_decmp_reprio_test.cpp"],
     deps = [":decmp_reprio"],
 )
 
-host_test(
-    name = "xnu_unnest_source_test",
-    srcs = ["xnu_unnest_source_test.cpp"],
-    data = [
-        "//kernel/switch:diag/unnest.c",
-        "//kernel/xnu-10063.141.1/osfmk:arm/pmap/pmap.c",
-        "//kernel/xnu-12377.121.6/osfmk:arm/pmap/pmap.c",
+xnu_test(
+    name = "xnu_madvise_reusable_source_test",
+    xnu_data = [
+        "bsd:vm/vm_unix.c",
+        "osfmk:arm/pmap/pmap.c",
+        "osfmk:vm/vm_object.c",
+        "osfmk:vm/vm_resident.c",
     ],
 )
+
+xnu_test(
+    name = "xnu_unnest_source_test",
+    switch_data = ["diag/unnest.c"],
+    xnu_data = ["osfmk:arm/pmap/pmap.c"],
+)
+
+xnu_test(
+    name = "switch_sort_test",
+    switch_data = [
+        "diag/stall.c",
+        "vm/prefetch_save.c",
+    ],
+    switch_hdrs = ["switch/sort.h"],
+)
+
+xnu_test(
+    name = "switch_cache_hardening_test",
+    switch_data = [
+        "include/switch/icache_loop.h",
+        "include/switch/icache_loop_21H461.h",
+        "include/switch/icache_loop_24B119.h",
+        "translate/a64x_xnu.c",
+        "vfs/pretranslated.c",
+        "vm/prefetch_pace.h",
+        "vm/prefetch_save.c",
+        "vm/prefetch_vm.c",
+    ],
+    switch_hdrs = ["switch/a64x_cache.h"],
+    xnu_data = [
+        "bsd:kern/decmpfs.c",
+        "iokit:Kernel/IODMACommand.cpp",
+        "iokit:Kernel/IOMemoryDescriptor.cpp",
+        "osfmk:arm/caches.c",
+        "osfmk:arm/cpu_common.c",
+        "osfmk:arm/pmap/pmap.c",
+        "osfmk:arm64/caches_asm.s",
+        "osfmk:arm64/sleh.c",
+        "osfmk:arm64/start.s",
+        "pexpert:pexpert/arm64/BCM2837.h",
+    ],
+)
+
+xnu_test(
+    name = "switch_pmap_hint_test",
+    data = ["//drivers/TegraGM20B:TegraGM20BUserClientBo.cpp"],
+    switch_data = [
+        "iokit/fresh_memory.cpp",
+        "vm/tiled_fault.c",
+    ],
+    switch_hdrs = [
+        "switch/bolt_arena.h",
+        "switch/pmap_hint.h",
+        "switch/pmap_l2_block.h",
+    ],
+    xnu17_data = ["osfmk:vm/vm_compressor.h"],
+    xnu27_data = ["osfmk:arm/pmap/pmap_pt_geometry.h"],
+    xnu_data = [
+        "iokit:Kernel/IOMemoryDescriptor.cpp",
+        "osfmk:arm/pmap/pmap.c",
+        "osfmk:kern/host.c",
+        "osfmk:vm/pmap.h",
+        "osfmk:vm/vm_fault.c",
+        "osfmk:vm/vm_page.h",
+        "osfmk:vm/vm_pageout.c",
+        "osfmk:vm/vm_resident.c",
+        "osfmk:vm/vm_shared_region.c",
+    ],
+)
+
+xnu_test(
+    name = "switch_connectivity_tg_test",
+    switch_hdrs = [
+        "switch/connectivity_tg.h",
+        "switch/str.h",
+    ],
+    xnu_data = [
+        "bsd:kern/kern_exec.c",
+        "osfmk:kern/coalition.c",
+        "osfmk:kern/sched_clutch.c",
+        "osfmk:kern/task.c",
+        "osfmk:kern/thread_group.c",
+    ],
+)
+
+xnu_test(
+    name = "switch_ui_critical_tg_test",
+    data = ["//drivers/SwitchPower:SwitchPerfGovernor.cpp"],
+    switch_hdrs = [
+        "switch/str.h",
+        "switch/ui_critical_tg.h",
+    ],
+    xnu_data = [
+        "bsd:kern/kern_exec.c",
+        "osfmk:kern/sched_clutch.c",
+        "osfmk:kern/thread_group.c",
+        "osfmk:kern/work_interval.c",
+    ],
+)
+
+xnu_test(
+    name = "switch_driver_invariants_source_test",
+    data = ["//kernel:lint_sources"],
+)
+
+xnu_test(
+    name = "switch_gpu_addon_sandbox_test",
+    additional_compiler_inputs = ["//kernel/switch:security/gpu_addon_rules.h"],
+    includes = ["."],
+    switch_data = ["security/bootstrap.c"],
+    xnu_data = [
+        "security:mac_file.c",
+        "security:mac_vfs.c",
+    ],
+)
+
+xnu_extract_both(
+    cmd = """awk '
+        /^native_sandbox_allow_get_property\\(/ { on = 1; print "static bool" }
+        on { sub(/native_sandbox_allow_get_property\\(/, "native_sandbox_allow_get_property_{tag}("); print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+    prefix = "iokit_get_property",
+    xnu_src = "iokit:Kernel/IOUserClient.cpp",
+)
+
+xnu_test(
+    name = "xnu_iokit_get_property_test",
+    srcs = [
+        "xnu_iokit_get_property_test.cpp",
+        ":iokit_get_property_17",
+        ":iokit_get_property_27",
+    ],
+    includes = ["."],
+)
+
+xnu_extract_both(
+    cmd = """awk '
+        /^switch_vm_object_all_wired_unpurgeable\\(/ { on = 1; print "static inline bool" }
+        on { sub(/switch_vm_object_all_wired_unpurgeable\\(/, "switch_vm_object_all_wired_unpurgeable_{tag}("); print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+    prefix = "vm_purgeable_wired",
+    xnu_src = "osfmk:vm/vm_object.c",
+)
+
+xnu_test(
+    name = "xnu_vm_purgeable_wired_test",
+    srcs = [
+        "xnu_vm_purgeable_wired_test.cpp",
+        ":vm_purgeable_wired_17",
+        ":vm_purgeable_wired_27",
+    ],
+    includes = ["."],
+    xnu_data = ["osfmk:vm/vm_object.c"],
+)
+
+xnu_test(
+    name = "switch_boot_band_test",
+    switch_data = ["sched/boot_band.c"],
+)
+
+xnu_extract_both(
+    cmd = """awk '
+        /^switch_sr_mark_contig_object\\(/ { on = 1; print "static inline void" }
+        on { print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+    prefix = "vm_contig64_mark",
+    xnu_src = "osfmk:vm/vm_shared_region.c",
+)
+
+xnu_extract_both(
+    cmd = """awk '
+        /^switch_contig64_blocks_for_pages\\(/ { on = 1; print "static inline unsigned int" }
+        on { print }
+        on && /^}$$/ { done = 1; exit }
+        END { if (!done) exit 1 }
+    ' $< > $@""",
+    prefix = "vm_contig64_blocks",
+    xnu_src = "osfmk:vm/vm_resident.c",
+)
+
+xnu_test(
+    name = "switch_vm_contig64_test",
+    srcs = [
+        "switch_vm_contig64_test.cpp",
+        ":vm_contig64_blocks_17",
+        ":vm_contig64_blocks_27",
+        ":vm_contig64_mark_17",
+        ":vm_contig64_mark_27",
+    ],
+    switch_data = ["iokit/fresh_memory.cpp"],
+    switch_hdrs = [
+        "switch/pmap_hint.h",
+        "switch/tiled_fault.h",
+    ],
+    xnu_data = [
+        "osfmk:mach/arm/vm_param.h",
+        "osfmk:vm/vm_fault.c",
+        "osfmk:vm/vm_kern.c",
+        "osfmk:vm/vm_page.h",
+        "osfmk:vm/vm_pageout.c",
+        "osfmk:vm/vm_resident.c",
+        "osfmk:vm/vm_shared_region.c",
+    ],
+)
+
+xnu_test(
+    name = "switch_sfi_overlay_test",
+    switch_hdrs = [
+        "switch/sfi_overlay.h",
+        "switch/wait_windows.h",
+    ],
+    xnu17_data = ["osfmk:vm/vm_pageout.h"],
+    xnu27_data = ["osfmk:vm/vm_pageout_xnu.h"],
+    xnu_data = [
+        "bsd:kern/kern_memorystatus_notify.c",
+        "osfmk:kern/sched_prim.c",
+        "osfmk:kern/sfi.c",
+        "osfmk:kern/sfi.h",
+        "osfmk:kern/thread_group.c",
+        "osfmk:kern/thread_policy.c",
+        "osfmk:vm/vm_object.c",
+        "osfmk:vm/vm_pageout.c",
+    ],
+)
+
+xnu_test(
+    name = "switch_sched_affinity_test",
+    switch_hdrs = ["switch/sched_affinity.h"],
+    xnu_data = [
+        "osfmk:kern/sched_clutch.c",
+        "osfmk:kern/sched_prim.c",
+        "osfmk:kern/sfi.c",
+    ],
+)
+
+xnu_test(
+    name = "switch_pmap_l2block_test",
+    switch_hdrs = [
+        "switch/dsc_l2_hot.h",
+        "switch/dsc_l2_hot_24B119.h",
+        "switch/pmap_hint.h",
+        "switch/pmap_l2_block.h",
+    ],
+    xnu27_data = ["osfmk:arm/pmap/pmap_pt_geometry.h"],
+    xnu_data = [
+        "osfmk:arm/pmap/pmap.c",
+        "osfmk:vm/pmap.h",
+        "osfmk:vm/vm_shared_region.c",
+    ],
+)
+
+xnu_test(
+    name = "xnu_a64x_jit_pool_test",
+    switch_data = ["translate/a64x_jit.c"],
+    switch_hdrs = ["switch/a64x_jit_pool.h"],
+    xnu27_data = [
+        "osfmk:arm64/copyio.c",
+        "osfmk:vm/vm_map.c",
+    ],
+)
+
+xnu_test(
+    name = "xnu_a64x_aot_test",
+    switch_data = ["translate/a64x_aot.c"],
+    switch_hdrs = ["switch/a64x_aot.h"],
+    xnu27_data = ["osfmk:vm/vm_map.c"],
+)
+
+xnu_test(
+    name = "switch_vfs_fastpath_test",
+    xnu27_data = ["bsd:vfs/vfs_cluster.c"],
+    xnu_data = ["bsd:vfs/kpi_vfs.c"],
+)
+
+cc_library(
+    name = "apfs_fletcher64_asm",
+    testonly = True,
+    srcs = ["//kernel/switch:vfs/apfs_fletcher64.S"],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+)
+
+xnu_test(
+    name = "switch_apfs_fletcher64_test",
+    switch_hdrs = ["switch/apfs_fletcher64.h"],
+    target_compatible_with = ["@platforms//cpu:arm64"],
+    deps = [":apfs_fletcher64_asm"],
+)
+
+xnu_test(
+    name = "switch_dma_clean_test",
+    switch_hdrs = ["switch/dma_clean.h"],
+)
+
+xnu_test(
+    name = "switch_fsync_policy_test",
+    switch_hdrs = ["switch/fsync_policy.h"],
+)
+
+xnu_test(
+    name = "switch_readahead_policy_test",
+    switch_hdrs = ["switch/readahead_policy.h"],
+)
+
+xnu_test(
+    name = "switch_block_express_test",
+    switch_data = ["vfs/block_express.c"],
+    switch_hdrs = ["switch/block_express.h"],
+    xnu_data = [
+        "bsd:miscfs/specfs/spec_vnops.c",
+        "bsd:vfs/kpi_vfs.c",
+        "bsd:vfs/vfs_subr.c",
+        "bsd:vm/vnode_pager.c",
+    ],
+)
+
+xnu_test(
+    name = "switch_app_prefetch_test",
+    switch_hdrs = [("//kernel/switch:vm/app_prefetch_model.h", "app_prefetch_model.h")],
+)
+
+xnu_test(
+    name = "switch_ephemeral_scratch_test",
+    switch_hdrs = [
+        ("//kernel/switch:vfs/ephemeral_scratch_data.h", "ephemeral_scratch_data.h"),
+        ("//kernel/switch:vfs/ephemeral_scratch_model.h", "ephemeral_scratch_model.h"),
+        "switch/ephemeral_scratch.h",
+    ],
+)
+
+_LZFSE_HDRS = [
+    "lzfse.h",
+    "lzfse_encode_tables.h",
+    "lzfse_fse.h",
+    "lzfse_internal.h",
+    "lzfse_tunables.h",
+    "lzvn_decode_base.h",
+    "lzvn_encode_base.h",
+]
+
+[
+    symlink_file(
+        name = "lzfse_hdr_" + h.replace(".", "_"),
+        src = "@lzfse//:src/" + h,
+        out = "lzfse_inc/" + h,
+    )
+    for h in _LZFSE_HDRS
+]
+
+cc_library(
+    name = "lzfse_host_codec",
+    testonly = True,
+    srcs = [
+        "@lzfse//:src/lzfse_decode.c",
+        "@lzfse//:src/lzfse_decode_base.c",
+        "@lzfse//:src/lzfse_encode.c",
+        "@lzfse//:src/lzfse_encode_base.c",
+        "@lzfse//:src/lzfse_fse.c",
+        "@lzfse//:src/lzvn_decode_base.c",
+        "@lzfse//:src/lzvn_encode_base.c",
+    ],
+    hdrs = ["lzfse_inc/" + h for h in _LZFSE_HDRS],
+    copts = [
+        "-DHAVE_LABELS_AS_VALUES=0",
+        "-DNDEBUG",
+    ],
+    includes = ["lzfse_inc"],
+)
+
+host_library(
+    name = "switch_decmpfs_native",
+    srcs = [
+        "//kernel/switch:vfs/decmpfs_codec.h",
+        "//kernel/switch:vfs/decmpfs_native.c",
+        "//kernel/switch:vfs/decmpfs_rsrc.h",
+    ],
+    hdrs = ["//kernel/switch:include/switch/decmpfs_native.h"],
+    copts = ["-Ikernel/switch/include"],
+    defines = ["SWITCH_DECMPFS_HAS_LZFSE=1"],
+    deps = [":lzfse_host_codec"],
+)
+
+xnu_test(
+    name = "switch_decmpfs_native_test",
+    copts = ["-Ikernel/switch/include"],
+    linkopts = [
+        "-lcompression",
+        "-lz",
+    ],
+    deps = [
+        ":lzfse_host_codec",
+        ":switch_decmpfs_native",
+    ],
+)
+
+xnu_test(
+    name = "xnu_vmtc_revalidate_test",
+    xnu_data = [
+        "osfmk:vm/vm_fault.c",
+        "osfmk:vm/vm_shared_region.c",
+    ],
+)
+
+xnu_objects_flags_tests(name = "xnu_objects_flags_test")

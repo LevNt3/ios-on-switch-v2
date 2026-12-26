@@ -102,28 +102,18 @@ struct YcbcrTargetShapesTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for shape in Self.shapes {
-            do {
-                let (status, off) = try await Self.observe(gpu, shape)
-                metrics.set(shape.key + "_status", status)
-                metrics.set(shape.key + "_bytes_off", off)
-                checks.append(("\(shape.key): completes with Apple's bytes", status == 0 && off == 0))
-            } catch {
-                checks.append(("\(shape.key): \(GPU.describe(error))", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for shape in Self.shapes {
+                do {
+                    let (status, off) = try await Self.observe(gpu, shape)
+                    metrics.set(shape.key + "_status", status)
+                    metrics.set(shape.key + "_bytes_off", off)
+                    checks.append(("\(shape.key): completes with Apple's bytes", status == 0 && off == 0))
+                } catch {
+                    checks.append(("\(shape.key): \(GPU.describe(error))", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func surface(_ shape: Shape) throws -> IOSurfaceRef {
@@ -161,11 +151,13 @@ struct YcbcrTargetShapesTest: HWTest {
         let surface = try surface(shape)
         let start = bytes(surface)
         let format = MTLPixelFormat(rawValue: shape.format)!
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: shape.width, height: shape.height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            format,
+            shape.width,
+            shape.height,
+            usage: shape.drawn ? [.shaderRead] : [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = shape.drawn ? [.shaderRead] : [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: shape.plane)
         else { return (2, 0) }
         let state = shape.drawn ? try gpu.render(fragment: "texel_values", format: format) : nil
@@ -175,12 +167,11 @@ struct YcbcrTargetShapesTest: HWTest {
         }
         let data = try gpu.buffer(values)
         let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = state == nil ? .clear : .dontCare
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.5, green: 0.25, blue: 0.75, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                load: state == nil ? .clear : .dontCare,
+                clear: MTLClearColor(red: 0.5, green: 0.25, blue: 0.75, alpha: 1)
+            ))!
             if let state {
                 var corners = GPU.fullScreen
                 var width = UInt32(shape.width)

@@ -67,40 +67,20 @@ struct DrawBandsTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard let production = Self.budget(gpu.device, Self.budgetUs * 1000) else {
             return .skip(GM20BFacade.missing("switchMetalBandBudget:", on: gpu.device))
         }
         defer { Self.budget(gpu.device, production) }
         var metrics = Metrics()
         var failures: [String] = []
-        let layer = await context.onStage { stage -> CALayer in
-            let spinner = CALayer()
-            spinner.frame = CGRect(x: 20, y: 20, width: 80, height: 80)
-            spinner.backgroundColor = UIColor.systemTeal.cgColor
-            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
-            spin.fromValue = 0
-            spin.toValue = 2 * Double.pi
-            spin.duration = 1
-            spin.repeatCount = .infinity
-            spinner.add(spin, forKey: "spin")
-            stage.layer.addSublayer(spinner)
-            return spinner
-        }
+        let layer = await context.onStage { CALayer.spinner(color: .systemTeal, on: $0) }
         for test in Self.cases {
             let pipeline: MTLRenderPipelineState
             do {
-                pipeline = try gpu.render(
-                    vertex: "bands_vertex", fragment: test.fragment, format: .bgra8Unorm, samples: test.samples
-                ) { descriptor in
-                    let target = descriptor.colorAttachments[0]!
-                    target.isBlendingEnabled = test.blend
-                    target.sourceRGBBlendFactor = .sourceAlpha
-                    target.destinationRGBBlendFactor = .oneMinusSourceAlpha
-                }
+                pipeline = try SchedProbeRun.bandsPipeline(
+                    gpu, fragment: test.fragment, samples: test.samples, blend: test.blend
+                )
             } catch {
                 await MainActor.run { layer.removeFromSuperlayer() }
                 await context.clearStage()
@@ -123,39 +103,30 @@ struct DrawBandsTest: HWTest {
         }
         failures += try await learned(gpu, metrics: &metrics)
         let blend = Self.cases[0]
-        let pipeline = try gpu.render(vertex: "bands_vertex", fragment: blend.fragment, format: .bgra8Unorm) { _ in }
+        let pipeline = try gpu
+            .render(vertex: "bands_vertex", fragment: blend.fragment, format: .bgra8Unorm) { _ in }
         let target = try gpu.texture(.bgra8Unorm, Self.width, Self.height)
         let connection = GPUConnection()
-        if case .unreadable("release_kernel", ENOENT) = GPUPaths.read(connection) {
+        if let skip = SchedProbeRun.preemptUnavailable(connection) {
             await MainActor.run { layer.removeFromSuperlayer() }
             await context.clearStage()
             metrics.fitLog(within: 720, keeping: Self.judged)
             if !failures.isEmpty { return .fail(failures.joined(separator: "; "), metrics) }
-            let why = KernelSysctl.isReleaseKernel()
-                ? "no preemption counters: a release kernel"
-                : "no preemption counters (build with --//bazel:stats_gpu)"
-            return .skip(why, metrics)
+            return .skip(skip, metrics)
         }
         for (arm, budgetNs) in [("", Self.budgetUs * 1000), ("_whole", 0)] {
             _ = Self.budget(gpu.device, budgetNs)
-            _ = GPUPaths.read(connection)
-            let syncBefore = connection.flatMap { LaunchHitchTest.spans($0) }
-            let until = CFAbsoluteTimeGetCurrent() + Self.kickSeconds
-            while CFAbsoluteTimeGetCurrent() < until {
-                try await gpu.run { commands in Self.encode(commands, pipeline, target, samples: 1, resolve: nil) }
-            }
-            guard case .counts(let after) = GPUPaths.read(connection) else {
+            let result = try await SchedProbeRun.measurePreemptArm(
+                gpu, connection: connection, seconds: Self.kickSeconds, arm: arm, metrics: &metrics
+            ) { commands in Self.encode(commands, pipeline, target, samples: 1, resolve: nil) }
+            guard let counts = result.counts else {
                 failures.append("the kernel's paths line is unreadable: no preemption latencies")
                 break
             }
-            let samples = after.counts["preempts"] ?? 0
-            let maxUs = after.counts["preempt_max_us"] ?? 0
-            if syncBefore != nil, let line = connection.flatMap({ LaunchHitchTest.spans($0) }) {
-                let sync = SpanReading.parse(line)
-                for key in ["sync_subs", "behind", "behind_sync_us", "sync_max_us", "windows", "holds"] {
-                    metrics.set(key + arm, sync.counts[key] ?? 0)
-                }
-                if arm.isEmpty, let windows = sync.counts["windows"], windows == 0,
+            let samples = counts["preempts"] ?? 0
+            let maxUs = counts["preempt_max_us"] ?? 0
+            if let sync = result.sync {
+                if arm.isEmpty, let windows = sync["windows"], windows == 0,
                    maxUs > Self.holdSlackUs && maxUs <= Self.holdCeilingUs
                 {
                     failures.append(
@@ -163,21 +134,18 @@ struct DrawBandsTest: HWTest {
                             + "deadline window"
                     )
                 }
-                if arm.isEmpty && (sync.counts["behind"] ?? 0) > 0
-                    && (sync.counts["sync_max_us"] ?? 0) > Self.waitBoundUs
-                {
+                if arm.isEmpty && (sync["behind"] ?? 0) > 0 && (sync["sync_max_us"] ?? 0) > Self.waitBoundUs {
                     failures.append(
-                        "a compositor submission's sync push waited \(sync.counts["sync_max_us"] ?? 0) us for GR"
+                        "a compositor submission's sync push waited \(sync["sync_max_us"] ?? 0) us for GR"
                     )
                 }
             }
-            for key in Self.preemptKeys { metrics.set(key + arm, after.counts[key] ?? 0) }
             if arm.isEmpty {
                 if samples == 0 { failures.append("no compositor kick met a banded draw in \(Self.kickSeconds) s") }
                 if maxUs > Self.waitBoundUs {
                     failures.append("the compositor waited \(maxUs) us behind a banded draw")
                 }
-                if samples > 0 && (after.counts["preempt_mid_job"] ?? 0) == 0 {
+                if samples > 0 && (counts["preempt_mid_job"] ?? 0) == 0 {
                     failures.append("no preempt landed at a band's release inside a job")
                 }
             }
@@ -185,7 +153,10 @@ struct DrawBandsTest: HWTest {
         await MainActor.run { layer.removeFromSuperlayer() }
         await context.clearStage()
         metrics.fitLog(within: 720, keeping: Self.judged)
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 
     /// The fields its verdict reads, kept on the line when the rest moves to the report so why= is never cut
@@ -215,11 +186,7 @@ struct DrawBandsTest: HWTest {
         let target = try gpu.texture(.bgra8Unorm, Self.width, Self.height)
         let small = try gpu.texture(.bgra8Unorm, Self.smallSide, Self.smallSide)
         let pass = { (commands: MTLCommandBuffer, into: MTLTexture) in
-            let descriptor = MTLRenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = into
-            descriptor.colorAttachments[0].loadAction = .clear
-            descriptor.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: descriptor)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(into))!
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentTexture(big, index: 0)
             var reads = Self.memoryReads
@@ -228,12 +195,7 @@ struct DrawBandsTest: HWTest {
             encoder.endEncoding()
         }
         let encode = { (commands: MTLCommandBuffer) in pass(commands, target) }
-        let teachBuffer = try gpu.buffer(4)
-        let teach = { (commands: MTLCommandBuffer) in
-            let blit = commands.makeBlitCommandEncoder()!
-            blit.fill(buffer: teachBuffer, range: 0 ..< 4, value: 0)
-            blit.endEncoding()
-        }
+        let teach = try SchedProbeRun.teachPass(gpu)
         var failures: [String] = []
         let smallBefore = GM20BFacade.counters(of: gpu.device)
         for _ in 0 ..< Self.smallPasses {
@@ -307,11 +269,6 @@ struct DrawBandsTest: HWTest {
         values.isEmpty ? nil : values.reduce(0, +) / Double(values.count)
     }
 
-    static let preemptKeys = [
-        "preempts", "preempt_max_us", "preempt_mid_job", "preempt_job_end", "preempt_unknown", "preempt_lt250_us",
-        "preempt_lt500_us", "preempt_lt1000_us", "preempt_lt2000_us", "preempt_lt4000_us", "preempt_ge4000_us",
-    ]
-
     struct Drawn {
         let bytes: [UInt8]
         let bands: Int
@@ -355,24 +312,19 @@ struct DrawBandsTest: HWTest {
         _ commands: MTLCommandBuffer, _ pipeline: MTLRenderPipelineState, _ target: MTLTexture, samples: Int,
         resolve: MTLTexture?
     ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
-        pass.colorAttachments[0].resolveTexture = resolve
-        pass.colorAttachments[0].storeAction = resolve == nil ? .store : .multisampleResolve
-        let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            target,
+            store: resolve == nil ? .store : .multisampleResolve,
+            clear: MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1),
+            resolve: resolve
+        ))!
         encoder.setRenderPipelineState(pipeline)
         for _ in 0 ..< draws { encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3) }
         encoder.endEncoding()
     }
 
-    /// Sets the facade's band budget (debug builds) and answers the one it replaced; nil off a debug facade.
     @discardableResult
     static func budget(_ device: MTLDevice, _ ns: Int) -> Int? {
-        let selector = NSSelectorFromString("switchMetalBandBudget:")
-        guard let object = device as? NSObject, object.responds(to: selector) else { return nil }
-        let old = object.perform(selector, with: NSNumber(value: ns))?.takeUnretainedValue() as? String
-        return old.flatMap { Int($0) }
+        (GM20BFacade.ask(device, "switchMetalBandBudget:", with: NSNumber(value: ns)) as? String).flatMap(Int.init)
     }
 }

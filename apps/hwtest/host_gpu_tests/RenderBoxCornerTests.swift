@@ -11,16 +11,7 @@ import XCTest
 /// IconServices arms compare through.
 final class RenderBoxCornerTests: XCTestCase {
     private func makeGPU() throws -> GPU {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "")
-            + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let queue = try XCTUnwrap(device.makeCommandQueue())
-        let sources = try ["HWTest.metal", "FramebufferFetch.metal"].map {
-            try String(contentsOfFile: directory + "/" + $0, encoding: .utf8)
-        }
-        let library = try device.makeLibrary(source: sources.joined(separator: "\n"), options: MTLCompileOptions())
-        return GPU(device: device, queue: queue, library: library)
+        try HostFacts.makeGPU(shaders: ["HWTest.metal", "FramebufferFetch.metal"])
     }
 
     func testFetchingIndexedStripsSumEachPixelOnce() async throws {

@@ -5,52 +5,12 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//bazel/lint:defs.bzl", "lint_files")
 load("//gpu/seed:crawl.bzl", "QUARTZCORE")
 load("//gpu/seed:defs.bzl", "metal_seed", "seed_pipeline_pack", "shader_crawl")
+load("//gpu/seed:units.bzl", "domains_parity_file", "domains_spec_file")
 load(":inputs_test.bzl", "seed_inputs_tests")
 
 lint_files()
 
-RAW = [
-    "archives.py",
-    "draw_context.txt",
-    "make_pack.py",
-    "directbucket.py",
-    "directlink.py",
-    "mkpack.py",
-    "probelog.py",
-    "layouts.py",
-    "packfile.py",
-    "kernels.py",
-    "segments.py",
-    "splits.py",
-    "eqcheck.py",
-    "fetchfree_link.py",
-    "ca/caname.py",
-    "ca/caset.py",
-    "ca/caspec.py",
-    "ca/caspec27.py",
-    "ca/closure.py",
-    "ca/deepcolour.py",
-    "ca/fetchfree.py",
-    "ca/qc-21H461.json",
-    "rb/rbclosure.py",
-    "rb/rbfree.py",
-    "rb/rbspec.py",
-    "rb/rb-21H461.json",
-    "iterated/programs.py",
-    "iterated/programs_long.py",
-    "iterated/table.py",
-    "iterated/ucode.py",
-]
-
-# What the generator reads beside its directory (defs.bzl _METAL_LINK's ../runtime/ headers).
-METAL_RUNTIME = [
-    "owned.h",
-    "srgb_table.h",
-    "chip_facts.h",
-    "own_states.h",
-]
-
-# The shader tools' raw/ (gpu/seed/tools.bzl _PACK_TOOLS)
+# The shader tools' raw/ (gpu/seed/tools.bzl)
 METAL_TOOLS = [
     "directpack",
     "native-seed",
@@ -68,13 +28,18 @@ METAL_TOOLS = [
     "crawl/tree/" + QUARTZCORE,
     "crawl/tree/data/0.metallib",
     "crawl/tree/root/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib",
+    "crawl/tree/root/System/Library/PrivateFrameworks/IconRendering.framework/default.metallib",
+    "crawl/tree/root/System/Library/PrivateFrameworks/GESS.framework/mlx.metallib",
+    "crawl/tree/root/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/default.metallib",
+    "crawl/tree/root/System/Library/PrivateFrameworks/Espresso.framework/default.metallib",
     "device/1.metallib",
     "crawl/inventory.json",
     "base/TegraGM20BMetal.bundle/Info.plist",
     "tools/MANIFEST.json",
     "corpus/corpus.log",
     "app/SwitchHWTest.ipa",
-] + ["pack/" + name for name in RAW] + [name for name in METAL_RUNTIME] + ["tools/raw/" + name for name in METAL_TOOLS]]
+    "emb/amx.metallib",
+] + ["tools/raw/" + name for name in METAL_TOOLS]]
 
 filegroup(
     name = "base",
@@ -93,6 +58,10 @@ filegroup(
     srcs = [
         ":crawl/tree/" + QUARTZCORE,
         ":crawl/tree/data/0.metallib",
+        ":crawl/tree/root/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/default.metallib",
+        ":crawl/tree/root/System/Library/PrivateFrameworks/Espresso.framework/default.metallib",
+        ":crawl/tree/root/System/Library/PrivateFrameworks/GESS.framework/mlx.metallib",
+        ":crawl/tree/root/System/Library/PrivateFrameworks/IconRendering.framework/default.metallib",
         ":crawl/tree/root/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib",
     ],
     tags = ["manual"],
@@ -109,21 +78,19 @@ shader_crawl(
 metal_seed(
     name = "seed",
     base = ":base",
-    buckets = 4,
     corpus = ":corpus/corpus.log",
     crawl = ":crawl",
     depth = "//gpu/seed:depth",
+    device_libraries = ":device/1.metallib",
     tags = ["manual"],
     tools = ":tools",
 )
 
 seed_pipeline_pack(
     name = "pack",
-    srcs = [":pack/" + name for name in RAW] + [":" + name for name in METAL_RUNTIME],
     corpus = ":corpus/corpus.log",
     crawl = ":crawl",
     device_libraries = ":device/1.metallib",
-    generator = ":pack/make_pack.py",
     tags = ["manual"],
     tools = ":tools",
 )
@@ -131,6 +98,7 @@ seed_pipeline_pack(
 shader_crawl(
     name = "crawl_apps",
     applications = [":app/SwitchHWTest.ipa"],
+    embedded = [":emb/amx.metallib"],
     inventory = ":crawl/inventory.json",
     qc = ":crawl/tree/" + QUARTZCORE,
     tags = ["manual"],
@@ -139,19 +107,94 @@ shader_crawl(
 
 seed_pipeline_pack(
     name = "pack_apps",
-    srcs = [":pack/" + name for name in RAW] + [":" + name for name in METAL_RUNTIME],
     corpus = ":corpus/corpus.log",
     crawl = ":crawl_apps",
     device_libraries = ":device/1.metallib",
-    generator = ":pack/make_pack.py",
     tags = ["manual"],
     tools = ":tools",
+)
+
+metal_seed(
+    name = "seed_apps",
+    base = ":base",
+    corpus = ":corpus/corpus.log",
+    crawl = ":crawl_apps",
+    depth = "//gpu/seed:depth",
+    device_libraries = ":device/1.metallib",
+    tags = ["manual"],
+    tools = ":tools",
+)
+
+domains_spec_file(
+    name = "pack_domains_spec",
+    has_apps = True,
+    has_embedded = True,
+    kind = "pack",
+    visibility = ["//tools/gpu/shaders:__pkg__"],
+)
+
+domains_spec_file(
+    name = "seed_domains_spec",
+    has_apps = True,
+    has_embedded = True,
+    kind = "seed",
+    visibility = ["//tools/gpu/shaders:__pkg__"],
+)
+
+domains_parity_file(
+    name = "domains_parity",
+    paths = [
+        "/System/Library/Frameworks/QuartzCore.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/RenderBox.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/IconRendering.framework/default.metallib",
+        "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/default.metallib",
+        "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSImage.framework/default.metallib",
+        "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSCore.framework/default.metallib",
+        "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/default.metallib",
+        "/System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSMatrix.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/Espresso.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/GESS.framework/mlx.metallib",
+        "/System/Library/Frameworks/CoreImage.framework/default.metallib",
+        "/System/Library/CoreImage/PortraitFilters.cifilter/default.metallib",
+        "/System/Library/PrivateFrameworks/VectorKit.framework/default.metallib",
+        "/System/Library/VideoProcessors/NRFV1.bundle/default.metallib",
+        "/System/Library/PrivateFrameworks/CMImaging.framework/default.metallib",
+        "/System/Library/Frameworks/VideoToolbox.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/CinematicUtil.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/CinematicCommunication.framework/default.metallib",
+        "/System/Library/Frameworks/PencilKit.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/PhotosUICore.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/NanoUniverse.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/UIKitCore.framework/default.metallib",
+        "/System/Library/Frameworks/SwiftUI.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/WatchFacesWallpaperSupport.framework/default.metallib",
+        "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/default.metallib",
+        "/private/var/staged_system_apps/Freeform.app/default.metallib",
+        "/System/Library/PrivateFrameworks/AvatarKit.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/VFX.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/CoreRE.framework/default.metallib",
+        "/System/Library/SubFrameworks/ShaderGraph.framework/MaterialX-Common.metallib",
+        "/System/Library/Frameworks/SceneKit.framework/default.metallib",
+        "/System/Library/Frameworks/ModelIO.framework/default.metallib",
+        "/System/Library/PrivateFrameworks/GPUToolsReplay.framework/default.metallib",
+        "/System/Library/Frameworks/Metal.framework/MTLBVHBuilder.metallib",
+        "/Applications/SwitchHWTest.app/default.metallib",
+        "/Applications/ColorPickerUIService.app/default.metallib",
+        "/Applications/SOSBuddy.app/default.metallib",
+        "/System/Library/PrivateFrameworks/AppleCVAPhoto.framework/Resources/default.metallib",
+        "/System/Library/PrivateFrameworks/Portrait.framework/default.metallib",
+        "/System/Library/Frameworks/_RealityKit_SwiftUI.framework/default.metallib",
+        "/usr/libexec/default.metallib",
+    ],
+    visibility = ["//tools/gpu/shaders:__pkg__"],
 )
 
 seed_inputs_tests(
     name = "inputs_test",
     crawl = ":crawl",
+    crawl_apps = ":crawl_apps",
     pack = ":pack",
     pack_apps = ":pack_apps",
     seed = ":seed",
+    seed_apps = ":seed_apps",
 )

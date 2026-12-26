@@ -260,9 +260,13 @@ nvkm_object_del(struct nvkm_object **pobject)
 {
 	struct nvkm_object *object = *pobject;
 	if (object && !WARN_ON(!object->func)) {
+		unsigned long flags;
+		struct nvkm_client *client = object->client;
 		*pobject = nvkm_object_dtor(object);
 		nvkm_object_remove(object);
-		list_del(&object->head);
+		spin_lock_irqsave(&client->obj_lock, flags);
+		list_del_init(&object->head);
+		spin_unlock_irqrestore(&client->obj_lock, flags);
 		kfree(*pobject);
 		*pobject = NULL;
 	}

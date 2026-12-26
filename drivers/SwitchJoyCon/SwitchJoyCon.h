@@ -26,7 +26,10 @@ int switch_joycon_start(void);
 // falling-edge triggers) and the GIC is up: re-initialises pinmux, clocks and UARTs and waits for Joy-Cons again; a
 // Joy-Con still seated is found by level and handshaken as on a fresh attach.
 void switch_joycon_suspend(void);
+// True after switch_joycon_suspend() if a Right Joy-Con was seated and UART-B CTS (PG3, PMC wake 6) idles high.
+bool switch_joycon_rail_wake_ready(void);
 void switch_joycon_resume(void);
+void switch_joycon_shutdown(void);
 
 // Display power (thread context, may sleep; no-ops unless the rail driver runs). Off: both rails stop all traffic (no
 // timer runs, the detect interrupt is masked, rail HID devices terminated; charging is left as it is). On: both rails

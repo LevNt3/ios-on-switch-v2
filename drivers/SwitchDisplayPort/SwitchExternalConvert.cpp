@@ -133,7 +133,8 @@ int SwitchExternalScreen::prepareConversion(OSObject *surface, unsigned layer, u
     if (slot.conversion && slot.allocationBytes >= c.bytes) {
         releaseRead(index);
     } else {
-        releaseSlot(index);
+        const bool hadPages = slot.pages != 0;
+        releaseSlot(index, false);
         switch_gpu_backing *buffer = conversionBuffer(c.bytes);
         switch_gpu_backing_info info = {};
         if (buffer)
@@ -143,11 +144,15 @@ int SwitchExternalScreen::prepareConversion(OSObject *surface, unsigned layer, u
                 domain.unmap(kSlotBase + index * kSlotSpan, info.page_count);
                 switch_gpu_backing_release(buffer);
             }
-            cleanDomain();
+            if (buffer || hadPages)
+                cleanDomainGranules();
             switch_native_scanout_release(&source);
             return -12;
         }
-        cleanDomain();
+        if (hadPages)
+            cleanDomain();
+        else
+            cleanDomainFresh();
         slot.backing = buffer;
         slot.pages = info.page_count;
         slot.allocationBytes = uint64_t(info.page_count) * 4096;

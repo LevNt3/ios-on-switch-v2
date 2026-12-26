@@ -189,7 +189,16 @@ static uint32_t emc_rate(uint64_t area, uint32_t cmd, int64_t hz, int64_t *rate,
     return *code || *rate <= 0 ? LOADER_EMC_REFUSED : 0;
 }
 
-void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report *report)
+static uint32_t emc_need_mv(uint32_t khz)
+{
+    for (unsigned i = 0; i < sizeof(emc_core_mv) / sizeof(emc_core_mv[0]); ++i)
+        if (khz <= emc_core_mv[i][0])
+            return emc_core_mv[i][1];
+    return 0;
+}
+
+static void loader_emc_raise_impl(uint32_t floor_khz, uint32_t ceiling_khz, int exact, uint32_t frequency,
+                                  struct loader_emc_report *report)
 {
     report->result = LOADER_EMC_RAISED;
     report->bpmp_code = 0;
@@ -209,6 +218,8 @@ void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report
         return;
     }
     uint32_t words[DATA_WORDS];
+    uint32_t table_rates[14];
+    unsigned table_count = 0;
     int32_t code = 0;
     uint32_t failure;
     const uint32_t challenge = 0x10101010;
@@ -218,9 +229,16 @@ void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report
     if (!failure) {
         failure = bpmp_call(area, MRQ_EMC_DVFS_TABLE, 0, 0, words, 29, 100000, &code);
         unsigned found = 0;
-        for (unsigned i = 0; !failure && !code && i < words[0] && i < 14; ++i)
-            found |= words[1 + 2 * i] == khz;
-        if (!failure && (code || !words[0] || words[0] > 14 || !found))
+        if (!failure && !code && words[0] && words[0] <= 14) {
+            table_count = words[0];
+            for (unsigned i = 0; i < table_count; ++i) {
+                const uint32_t r = words[1 + 2 * i];
+                table_rates[i] = r;
+                if (exact ? (r == floor_khz) : (r >= floor_khz && r <= ceiling_khz))
+                    found = 1;
+            }
+        }
+        if (!failure && (code || !table_count || !found))
             failure = LOADER_EMC_TABLE;
     }
     if (!failure) {
@@ -237,16 +255,34 @@ void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report
     if (!failure && emc_rate(area, CMD_CLK_GET_RATE, 0, &before, &code))
         failure = LOADER_EMC_NOT_EMC;
     report->before_khz = (uint32_t)(before / 1000);
+    uint32_t target_khz = floor_khz;
     if (!failure) {
-        uint32_t need = 0;
-        for (unsigned i = 0; i < sizeof(emc_core_mv) / sizeof(emc_core_mv[0]) && !need; ++i)
-            if (khz <= emc_core_mv[i][0])
-                need = emc_core_mv[i][1];
         report->core_mv = core_mv();
-        if (!report->core_mv)
+        if (!report->core_mv) {
             failure = LOADER_EMC_I2C;
-        else if (!need || report->core_mv < need)
-            failure = LOADER_EMC_LOW_CORE;
+        } else if (exact) {
+            const uint32_t need = emc_need_mv(floor_khz);
+            if (!need || report->core_mv < need)
+                failure = LOADER_EMC_LOW_CORE;
+        } else {
+            uint32_t best = 0;
+            for (unsigned i = 0; i < table_count; ++i) {
+                const uint32_t r = table_rates[i];
+                if (r < floor_khz || r > ceiling_khz || r <= best)
+                    continue;
+                uint32_t need = emc_need_mv(r);
+                if (!need)
+                    continue;
+                if (r > 1600000u && need < 725u)
+                    need = 725u;
+                if (report->core_mv >= need)
+                    best = r;
+            }
+            if (!best)
+                failure = LOADER_EMC_LOW_CORE;
+            else
+                target_khz = best;
+        }
     }
     if (!failure) {
         const uint32_t enable = CLK(CMD_CLK_ENABLE);
@@ -255,7 +291,7 @@ void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report
             failure = LOADER_EMC_REFUSED;
     }
     if (!failure)
-        failure = emc_rate(area, CMD_CLK_ROUND_RATE, (int64_t)khz * 1000, &rounded, &code);
+        failure = emc_rate(area, CMD_CLK_ROUND_RATE, (int64_t)target_khz * 1000, &rounded, &code);
     if (!failure && rounded != before)
         failure = emc_rate(area, CMD_CLK_SET_RATE, rounded, &after, &code);
     if (!failure)
@@ -263,4 +299,15 @@ void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report
     report->after_khz = (uint32_t)(after / 1000);
     report->result = failure;
     report->bpmp_code = code;
+}
+
+void loader_emc_raise(uint32_t khz, uint32_t frequency, struct loader_emc_report *report)
+{
+    loader_emc_raise_impl(khz, khz, 1, frequency, report);
+}
+
+void loader_emc_raise_up_to(uint32_t floor_khz, uint32_t ceiling_khz, uint32_t frequency,
+                            struct loader_emc_report *report)
+{
+    loader_emc_raise_impl(floor_khz, ceiling_khz < floor_khz ? floor_khz : ceiling_khz, 0, frequency, report);
 }

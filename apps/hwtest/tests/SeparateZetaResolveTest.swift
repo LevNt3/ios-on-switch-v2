@@ -15,9 +15,7 @@ struct SeparateZetaResolveTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = 16, samples = 4
         let stencilResolves = gpu.device.supportsFamily(.apple5)
         let colour = try gpu.texture(.rgba8Unorm, n, n, samples: samples)
@@ -26,61 +24,28 @@ struct SeparateZetaResolveTest: HWTest {
         let depthOut = try gpu.texture(.depth32Float, n, n, usage: [.renderTarget])
         let stencilOut = try gpu.texture(.stencil8, n, n, usage: [.renderTarget])
         let state = try gpu.render(
-            fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: .depth32Float, stencil: .stencil8
+            fragment: "solid_fragment", format: .rgba8Unorm, samples: samples, depth: .depth32Float,
+            stencil: .stencil8
         )
-        let d = MTLDepthStencilDescriptor()
-        d.depthCompareFunction = .always
-        d.isDepthWriteEnabled = true
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = .always
-        face.depthStencilPassOperation = .replace
-        d.frontFaceStencil = face
-        d.backFaceStencil = face
-        guard let write = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
+        let write = try gpu.stencilState(compare: .always, pass: .replace, depthCompare: .always, depthWrite: true)
         let depths = try gpu.buffer(n * n * 4), stencils = try gpu.buffer(n * n)
         let path = try await gpu.run { commands in
-            let p = MTLRenderPassDescriptor()
-            p.colorAttachments[0].texture = colour
-            p.colorAttachments[0].loadAction = .clear
-            p.colorAttachments[0].storeAction = .dontCare
-            p.depthAttachment.texture = depth
-            p.depthAttachment.loadAction = .clear
-            p.depthAttachment.clearDepth = 0.25
-            p.depthAttachment.storeAction = .multisampleResolve
+            let p = GPU.pass(
+                colour, store: .dontCare, depth: depth, depthStore: .multisampleResolve, clearDepth: 0.25,
+                stencil: stencil, stencilStore: stencilResolves ? .multisampleResolve : .dontCare, clearStencil: 0x33
+            )
             p.depthAttachment.resolveTexture = depthOut
             p.depthAttachment.depthResolveFilter = .sample0
-            p.stencilAttachment.texture = stencil
-            p.stencilAttachment.loadAction = .clear
-            p.stencilAttachment.clearStencil = 0x33
-            if stencilResolves {
-                p.stencilAttachment.storeAction = .multisampleResolve
-                p.stencilAttachment.resolveTexture = stencilOut
-            } else {
-                p.stencilAttachment.storeAction = .dontCare
-            }
+            if stencilResolves { p.stencilAttachment.resolveTexture = stencilOut }
             let e = commands.makeRenderCommandEncoder(descriptor: p)!
             e.setRenderPipelineState(state)
             e.setDepthStencilState(write)
             e.setStencilReferenceValue(0x5A)
-            var corners: [SIMD4<Float>] = [[-1, -1, 0.5, 1], [0, -1, 0.5, 1], [-1, 1, 0.5, 1], [0, 1, 0.5, 1]]
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-            var red = SIMD4<Float>(1, 0, 0, 1)
-            e.setFragmentBytes(&red, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.draw(e, corners: GPU.quad(x0: -1, y0: -1, x1: 0, y1: 1, z: 0.5), color: [1, 0, 0, 1])
             e.endEncoding()
             let b = commands.makeBlitCommandEncoder()!
-            b.copy(
-                from: depthOut, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                sourceSize: MTLSize(width: n, height: n, depth: 1), to: depths, destinationOffset: 0,
-                destinationBytesPerRow: n * 4, destinationBytesPerImage: n * n * 4
-            )
-            if stencilResolves {
-                b.copy(
-                    from: stencilOut, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                    sourceSize: MTLSize(width: n, height: n, depth: 1), to: stencils, destinationOffset: 0,
-                    destinationBytesPerRow: n, destinationBytesPerImage: n * n
-                )
-            }
+            b.copyTexture(depthOut, to: depths, bytesPerPixel: 4)
+            if stencilResolves { b.copyTexture(stencilOut, to: stencils, bytesPerPixel: 1) }
             b.endEncoding()
         }.path
         let z = depths.contents().bindMemory(to: Float.self, capacity: n * n)
@@ -102,6 +67,9 @@ struct SeparateZetaResolveTest: HWTest {
         if path != "gm20b" { failures.append("the pass went off the driver (\(path))") }
         if depthWrong != 0 { failures.append("\(depthWrong) resolved depths wrong") }
         if stencilWrong != 0 { failures.append("\(stencilWrong) resolved stencils wrong") }
-        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(failures.joined(separator: "; "), metrics)
+        return failures.isEmpty ? .pass(metrics, proof: gpu.proof) : .fail(
+            failures.joined(separator: "; "),
+            metrics
+        )
     }
 }

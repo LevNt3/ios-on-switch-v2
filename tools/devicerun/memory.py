@@ -34,7 +34,10 @@ MEMORY = [
         regex=r'memory held (?P<held>\d+) KB: chunks (?P<chunks>\d+) KB in (?P<chunk_count>\d+) \(pinned '
         r'(?P<pinned>\d+) KB in (?P<pinned_count>\d+), kept for reuse (?P<reuse>\d+) KB\), write-combined '
         r'(?P<wc>\d+) KB, heaps (?P<heaps>\d+) KB, kept imports (?P<kept>\d+) KB, tables (?P<tables>\d+) KB; '
-        r'GPU-only heaps (?P<gpu_heaps>\d+) KB, volatile heaps (?P<volatile>\d+) KB; footprint (?P<footprint>\d+) KB '
+        r'GPU-only heaps (?P<gpu_heaps>\d+) KB, volatile heaps (?P<volatile>\d+) KB;'
+        r'(?: parked chunks (?P<parked_chunks>\d+) KB in (?P<parked_chunk_count>\d+), '
+        r'heaps (?P<parked_heaps>\d+) KB in (?P<parked_heap_count>\d+);)? '
+        r'footprint (?P<footprint>\d+) KB '
         r'(?:of limit (?P<limit>\d+) KB|of no limit), IOKit (?P<iokit>\d+) KB',
         show=('process',),
         source=DRIVER_SOURCE,

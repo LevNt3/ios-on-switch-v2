@@ -38,6 +38,7 @@ FAMILIES = (
 class Session:
     boot: str
     recs: list[Rec]
+    kernel: str = ''  # the kernel's UUID, from its own log records
     windows: dict[str, list[Window]] = field(default_factory=dict)
     stats: list[pacing.Stats] = field(default_factory=list)
     slows: list[pacing.Slow] = field(default_factory=list)  # in time order
@@ -57,7 +58,7 @@ class Session:
 
 
 def build(boot: str, recs: list[Rec]) -> Session:
-    s = Session(boot, recs)
+    s = Session(boot, recs, next((r.image for r in recs if r.image), ''))
     s.windows = {
         'press': windows.presses(recs),
         'mark': windows.marks(recs),

@@ -30,9 +30,7 @@ struct HolderTimeoutPathTest: HWTest {
     static let words = 8
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let other = gpu.device.makeCommandQueue(), let event = gpu.device.makeSharedEvent(),
               let inTimeEvent = gpu.device.makeSharedEvent(),
               let words = gpu.device.makeBuffer(length: Self.words * 4, options: .storageModeShared),
@@ -100,7 +98,8 @@ struct HolderTimeoutPathTest: HWTest {
         let heldMs = heldEnd.map { $0 - heldCommitted }
         let heldStatus = Int(heldCommands.status.rawValue)
         let behindAfterMs = behindEnds.map { end in end.flatMap { e in heldEnd.map { e - $0 } } }
-        let behindRan = order.text == "1,2" && behind.allSatisfy { $0.status == .completed } && written[2] && written[3]
+        let behindRan = order.text == "1,2" && behind
+            .allSatisfy { $0.status == .completed } && written[2] && written[3]
         let lateRan = lateEnd != nil && late.status == .completed && written[5]
         let inTimeRan = inTimeEnd != nil && inTimeCommands.status == .completed && written[6] && written[7]
         let timeoutKey = "failed.event.timeout"
@@ -151,7 +150,10 @@ struct HolderTimeoutPathTest: HWTest {
                 "H's waitUntilScheduled returned at its failure (\(Int(heldScheduledMs ?? -1)) ms)",
                 heldScheduledMs.map { Self.boundMs.contains($0) } ?? false
             ),
-            ("the in-time hold's waitUntilScheduled returned no sooner than its signal", (afterSignalMs ?? -1) >= 0),
+            (
+                "the in-time hold's waitUntilScheduled returned no sooner than its signal",
+                (afterSignalMs ?? -1) >= 0
+            ),
         ]
         if let timedOut { checks.append(("failed.event.timeout counted once (\(timedOut))", timedOut == 1)) }
         return Outcome.judged(checks, metrics, proof: gpu.proof).onRawPath(gpu, expecting: ["event.timeout": 1])

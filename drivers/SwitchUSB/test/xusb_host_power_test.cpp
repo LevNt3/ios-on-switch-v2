@@ -2,6 +2,7 @@
 // PLLs, the USB2 pad, partitions XUSBA then XUSBC, each clock after its partition, the host's memory client released
 // last, then tegra_xusb_config), and the falcon runs from PLL_RE_OUT as L4T's clock driver sets it.
 #include "drivers/SwitchUSB/XusbHost.h"
+#include "drivers/SwitchUSB/XusbUtmiPad.h"
 #include "xusb_register_model.h"
 
 #include <gtest/gtest.h>
@@ -283,6 +284,34 @@ TEST_F(XusbHostPower, AfterSc7DeviceRoleKeepsItsId)
     bootState(kT210B01);
     ASSERT_TRUE(host.powerOn(why, sizeof(why))) << why;
     EXPECT_TRUE(xusbWritesTo(kVbusId).empty());
+}
+
+TEST_F(XusbHostPower, AfterSc7PortCapOtgOnBothResumePaths)
+{
+    for (const bool xudcFirst : {false, true}) {
+        SCOPED_TRACE(xudcFirst ? "XUDC resumed first" : "host only");
+        xusbModelReset();
+        bootState(kT210B01);
+        host.setHostRole(true);
+        ASSERT_TRUE(host.powerOn(why, sizeof(why))) << why;
+        host.saveContext();
+        host.lostPower();
+        xusbModelReset();
+        bootState(kT210B01);
+        if (xudcFirst) {
+            xpad::powerOn(reinterpret_cast<volatile uint8_t *>(kCar), reinterpret_cast<volatile uint8_t *>(0x7000F000),
+                          reinterpret_cast<volatile uint8_t *>(kPadctl));
+        }
+        const size_t before = xusbModel().log.size();
+        ASSERT_TRUE(host.powerOn(why, sizeof(why))) << why;
+        EXPECT_EQ(xusbModel().registers[kPadctl + 0x008] & 0xfu, 3u);
+        EXPECT_EQ(xusbWritesTo(kPadctl + 0x008).size(), 1u);
+        const long cap = xusbFirstWrite(kPadctl + 0x008);
+        ASSERT_GE(cap, 0);
+        EXPECT_EQ(cap < static_cast<long>(before), xudcFirst);
+        EXPECT_LT(cap, xusbFirstWrite(kVbusId));
+        EXPECT_LT(cap, xusbFirstWrite(kIpfs + 0x180, 1));
+    }
 }
 }  // namespace
 

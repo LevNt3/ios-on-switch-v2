@@ -157,35 +157,45 @@ TEST(GM20BFetchFree, AFormKnowsTheFragmentTexturesItSamples)
     pp.entry[1] = {8, gm20b::EntryTexture, 1, 5, 0, 0, 0};
     pp.entry[2] = {16, gm20b::EntryUbo, 2, 0, 0, 0, 0};
     const gm20b::FetchFreeForm f = gm20b::fetchFreeForm(pp, nullptr);
-    EXPECT_EQ(f.sampledSlots, 1u << 3) << "the fragment stage's texture alone";
-    EXPECT_FALSE(f.samplesPast32);
+    EXPECT_EQ(f.sampledSlots[0], uint64_t(1) << 3) << "the fragment stage's texture alone";
+    EXPECT_EQ(f.sampledSlots[1], 0u);
 }
 
-// 24B119's fragment slots 32 to 127: a form sampling one is never a draw of eight-bit sources, whatever it binds there
-TEST(GM20BFetchFree, AFormSamplingAFragmentSlotPast31KnowsItSamplesOneSampledSlotsCannotName)
+TEST(GM20BFetchFree, AFormNamesFragmentSlotsAcrossAll128Slots)
 {
     gm20b::PackPipeline pp = formRecord(0, gm20b::FetchBlend);
-    gm20b::setEntryCount(pp, 3);
+    gm20b::setEntryCount(pp, 4);
     pp.entry[0] = {0, gm20b::EntryTexture, 2, 31, 0, 0, 0};
     pp.entry[1] = {8, gm20b::EntryTexture, 2, 64, 0, 0, 0};
-    pp.entry[2] = {16, gm20b::EntryTexture, 1, 127, 0, 0, 0};
+    pp.entry[2] = {16, gm20b::EntryTexture, 2, 127, 0, 0, 0};
+    pp.entry[3] = {24, gm20b::EntryTexture, 1, 90, 0, 0, 0};
     const gm20b::FetchFreeForm f = gm20b::fetchFreeForm(pp, nullptr);
-    EXPECT_EQ(f.sampledSlots, 1u << 31);
-    EXPECT_TRUE(f.samplesPast32);
+    EXPECT_EQ(f.sampledSlots[0], uint64_t(1) << 31);
+    EXPECT_EQ(f.sampledSlots[1], (uint64_t(1) << 0) | (uint64_t(1) << 63));
 }
 
 struct Image {
     uint32_t format = 0;
 };
 
-TEST(GM20BFetchFree, EightBitSourcesAreSamplesOfUnorm8ImagesOnly)
+TEST(GM20BFetchFree, EightBitSourcesAreSamplesOfUnorm8ImagesOrZeroTextures)
 {
     const Image bgra{80}, rgba{70}, srgb{81}, half{115};
-    const Image *bound[4] = {&bgra, &rgba, &srgb, &half};
+    const Image *bound[128] = {};
+    bound[0] = &bgra;
+    bound[1] = &rgba;
+    bound[2] = &srgb;
+    bound[3] = &half;
+    bound[64] = &bgra;
+    bound[127] = &half;
     EXPECT_TRUE(gm20b::eightBitSamples(0b11u, bound));
     EXPECT_FALSE(gm20b::eightBitSamples(0b101u, bound)) << "sRGB samples are decoded off the codes";
     EXPECT_FALSE(gm20b::eightBitSamples(0b1001u, bound));
-    EXPECT_FALSE(gm20b::eightBitSamples(0u, bound)) << "a colour no image gives";
+    EXPECT_TRUE(gm20b::eightBitSamples(0u, bound)) << "zero sampled textures is exact";
+    const uint64_t highOk[2] = {0b11u, uint64_t(1) << 0};
+    const uint64_t highBad[2] = {0b11u, uint64_t(1) << 63};
+    EXPECT_TRUE(gm20b::eightBitSamples(highOk, bound));
+    EXPECT_FALSE(gm20b::eightBitSamples(highBad, bound));
     const Image *none[1] = {nullptr};
     EXPECT_FALSE(gm20b::eightBitSamples(1u, none));
 }
@@ -209,6 +219,48 @@ TEST(GM20BFetchFree, EightBitSourcesTakeRung2AtAnyDepthUnlessTheTargetAccumulate
     halfTarget.readable = false;
     halfTarget.accumulates = true;
     EXPECT_FALSE(gm20b::fetchFreeTaken(f, halfTarget));
+}
+
+uint32_t iterOptAfter(const std::vector<uint32_t> &words)
+{
+    for (size_t i = 0; i < words.size(); i++) {
+        const uint32_t h = words[i], op = h >> 29, subc = h >> 13 & 7, m = (h & 0xfff) << 2;
+        if (subc != gm20b::SUBC_3D)
+            continue;
+        if (op == 4 && m == 0x02f4)
+            return h >> 16 & 0x1fff;
+        if ((op == 1 || op == 3) && m == 0x02f4 && i + 1 < words.size())
+            return words[i + 1];
+    }
+    return ~0u;
+}
+
+TEST(GM20BFetchFree, IteratedNoopZeroSourceActivatesForEligibleProgramsOnly)
+{
+    const gm20b::PackIteratedBlend mpy = multiply();
+    EXPECT_TRUE(gm20b::iteratedProgramNoopZeroSource(mpy));
+    std::vector<uint32_t> on, off;
+    gm20b::iteratedBlendWords(mpy, 0, 80, on, off);
+    EXPECT_EQ(iterOptAfter(on), 1u);
+
+    for (const char *excluded : {"dlc", "dlc.u", "sds", "adc.f16", "cdg.x", "cbn.x", "sbt.x", "div.x", "llt.x"}) {
+        gm20b::PackIteratedBlend b = mpy;
+        b.name = gm20b::iteratedProgramName(excluded);
+        EXPECT_FALSE(gm20b::iteratedProgramNoopZeroSource(b)) << excluded;
+        on.clear();
+        off.clear();
+        gm20b::iteratedBlendWords(b, 0, 80, on, off);
+        EXPECT_EQ(iterOptAfter(on), 0u) << excluded;
+    }
+
+    gm20b::PackIteratedBlend noDst = mpy;
+    noDst.program[0] = 0x00000011;
+    noDst.program[1] = 0x00000022;
+    EXPECT_FALSE(gm20b::iteratedProgramNoopZeroSource(noDst));
+    on.clear();
+    off.clear();
+    gm20b::iteratedBlendWords(noDst, 0, 80, on, off);
+    EXPECT_EQ(iterOptAfter(on), 0u);
 }
 
 TEST(GM20BFetchFree, Rung3WaitsForItsPassesToBeProvenUnlessAProbeForcesIt)

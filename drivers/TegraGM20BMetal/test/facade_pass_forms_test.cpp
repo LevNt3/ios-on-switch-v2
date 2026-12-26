@@ -18,17 +18,6 @@ namespace {
 
 using namespace harness;
 
-std::string text(id object)
-{
-    return [object description].UTF8String ?: "";
-}
-
-std::string path(id<MTLCommandBuffer> cb)
-{
-    NSString *p = ((NSString * (*)(id, SEL)) objc_msgSend)(cb, sel_registerName("switchMetalPath"));
-    return p.UTF8String ?: "";
-}
-
 id<MTLTexture> make(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w = 64, NSUInteger h = 64,
                     MTLTextureType type = MTLTextureType2D, NSUInteger samples = 1, NSUInteger layers = 1,
                     NSUInteger levels = 1, MTLStorageMode storage = MTLStorageModePrivate,

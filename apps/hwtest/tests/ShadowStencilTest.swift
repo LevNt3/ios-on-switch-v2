@@ -20,9 +20,7 @@ struct ShadowStencilTest: HWTest {
     static let size = 32, cleared: UInt8 = 16
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let n = Self.size
         let colour = try gpu.texture(.rgba8Unorm, n, n)
         let zeta = try gpu.texture(.depth32Float_stencil8, n, n, usage: [.renderTarget])
@@ -34,51 +32,25 @@ struct ShadowStencilTest: HWTest {
         let unattached = try gpu.render(
             fragment: "shadow_stencil_fragment", format: .rgba8Unorm, depth: .depth32Float
         )
-        func depthStencil(
-            _ compare: MTLCompareFunction, pass: MTLStencilOperation, fail: MTLStencilOperation
+        let first = try gpu.stencilState(
+            compare: .lessEqual, pass: .replace, fail: .zero, depthFail: .replace, depthCompare: .less, depthWrite: true
         )
-            throws -> MTLDepthStencilState
-        {
-            let d = MTLDepthStencilDescriptor()
-            d.depthCompareFunction = .less
-            d.isDepthWriteEnabled = true
-            let face = MTLStencilDescriptor()
-            face.stencilCompareFunction = compare
-            face.depthStencilPassOperation = pass
-            face.depthFailureOperation = pass
-            face.stencilFailureOperation = fail
-            d.frontFaceStencil = face
-            d.backFaceStencil = face
-            guard let s = gpu.device.makeDepthStencilState(descriptor: d) else { throw TestFailure("no depth state") }
-            return s
-        }
-        let first = try depthStencil(.lessEqual, pass: .replace, fail: .zero)
-        let second = try depthStencil(.equal, pass: .incrementWrap, fail: .keep)
+        let second = try gpu.stencilState(
+            compare: .equal, pass: .incrementWrap, fail: .keep, depthFail: .incrementWrap, depthCompare: .less,
+            depthWrite: true
+        )
         func quad(_ e: MTLRenderCommandEncoder, z: Float, _ rgba: SIMD4<Float>, offset: UInt32) {
-            var corners: [SIMD4<Float>] = [[-1, -1, z, 1], [1, -1, z, 1], [-1, 1, z, 1], [1, 1, z, 1]]
-            e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-            var c = rgba
-            e.setFragmentBytes(&c, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             var o = offset
             e.setFragmentBytes(&o, length: 4, index: 1)
-            e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.draw(e, corners: GPU.quad(x0: -1, y0: -1, x1: 1, y1: 1, z: z), color: rgba)
         }
         var paths: [String] = []
         paths.append(
             try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = colour
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                p.colorAttachments[0].storeAction = .store
-                p.depthAttachment.texture = zeta
-                p.depthAttachment.loadAction = .clear
-                p.depthAttachment.clearDepth = 1
-                p.depthAttachment.storeAction = .store
-                p.stencilAttachment.texture = zeta
-                p.stencilAttachment.loadAction = .clear
-                p.stencilAttachment.clearStencil = UInt32(Self.cleared)
-                p.stencilAttachment.storeAction = .store
+                let p = GPU.pass(
+                    colour, clear: GPU.black, depth: zeta, clearDepth: 1, stencil: zeta,
+                    clearStencil: UInt32(Self.cleared)
+                )
                 let e = commands.makeRenderCommandEncoder(descriptor: p)!
                 e.setRenderPipelineState(state)
                 e.setDepthStencilState(first)
@@ -91,33 +63,17 @@ struct ShadowStencilTest: HWTest {
         let plain = try gpu.texture(.rgba8Unorm, n, n)
         paths.append(
             try await gpu.run { commands in
-                let p = MTLRenderPassDescriptor()
-                p.colorAttachments[0].texture = plain
-                p.colorAttachments[0].loadAction = .clear
-                p.colorAttachments[0].storeAction = .store
-                p.depthAttachment.texture = depthOnly
-                p.depthAttachment.loadAction = .clear
-                p.depthAttachment.clearDepth = 1
-                p.depthAttachment.storeAction = .dontCare
-                let e = commands.makeRenderCommandEncoder(descriptor: p)!
+                let e = commands.makeRenderCommandEncoder(
+                    descriptor: GPU.pass(plain, depth: depthOnly, depthStore: .dontCare, clearDepth: 1)
+                )!
                 e.setRenderPipelineState(unattached)
                 quad(e, z: 0.5, [0, 0, 1, 1], offset: 0)
                 e.endEncoding()
             }.path
         )
-        let stencilBytes = try gpu.buffer(n * n)
-        try await gpu.run { commands in
-            let b = commands.makeBlitCommandEncoder()!
-            b.copy(
-                from: zeta, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                sourceSize: MTLSize(width: n, height: n, depth: 1), to: stencilBytes, destinationOffset: 0,
-                destinationBytesPerRow: n, destinationBytesPerImage: n * n, options: .stencilFromDepthStencil
-            )
-            b.endEncoding()
-        }
+        let s = try await gpu.read(zeta, bytesPerPixel: 1, options: .stencilFromDepthStencil)
         let pixels = try await gpu.read(colour, bytesPerPixel: 4)
         let blue = try await gpu.read(plain, bytesPerPixel: 4)
-        let s = stencilBytes.contents().bindMemory(to: UInt8.self, capacity: n * n)
         var colourWrong = 0, stencilWrong = 0, unattachedWrong = 0
         for y in 0 ..< n {
             for x in 0 ..< n {

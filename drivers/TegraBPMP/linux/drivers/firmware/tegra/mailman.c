@@ -124,12 +124,22 @@ static struct module_mrq *bpmp_find_module_mrq(uint32_t module_base)
 static void bpmp_mrq_module_mail(int code, void *data, int ch)
 {
 	struct module_mrq *item;
+	bpmp_mrq_handler handler = NULL;
+	void *item_data = NULL;
+	unsigned long flags;
 	uint32_t base;
 
 	base = tegra_bpmp_mail_readl(ch, 0);
+	spin_lock_irqsave(&lock, flags);
 	item = bpmp_find_module_mrq(base);
-	if (item)
-		item->handler(code, item->data, ch);
+	if (item) {
+		handler = item->handler;
+		item_data = item->data;
+	}
+	spin_unlock_irqrestore(&lock, flags);
+
+	if (handler)
+		handler(code, item_data, ch);
 	else
 		tegra_bpmp_mail_return(ch, -ENODEV, 0);
 }
@@ -197,8 +207,9 @@ static void bpmp_mrq_ping(int code, void *data, int ch)
 
 void bpmp_handle_mail(int mrq, int ch)
 {
-	struct mrq_handler_data *h;
-	int i;
+	struct mrq_handler_data h;
+	unsigned long flags;
+	unsigned int i;
 
 	i = __MRQ_INDEX(mrq);
 	if (i >= NR_MRQS) {
@@ -206,18 +217,19 @@ void bpmp_handle_mail(int mrq, int ch)
 		return;
 	}
 
-	spin_lock(&lock);
+	spin_lock_irqsave(&lock, flags);
 
 	i = mrq_handler_index[i];
-	h = mrq_handlers + i;
-	if (!h->handler) {
-		spin_unlock(&lock);
+	if (i >= ARRAY_SIZE(mrq_handlers) || !mrq_handlers[i].handler) {
+		spin_unlock_irqrestore(&lock, flags);
 		tegra_bpmp_mail_return(ch, -ENODEV, 0);
 		return;
 	}
 
-	h->handler(mrq, h->data, ch);
-	spin_unlock(&lock);
+	h = mrq_handlers[i];
+	spin_unlock_irqrestore(&lock, flags);
+
+	h.handler(mrq, h.data, ch);
 }
 
 int bpmp_mailman_init(void)

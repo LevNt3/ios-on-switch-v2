@@ -463,6 +463,35 @@ pub fn compile_stage(
     })
 }
 
+#[cfg(test)]
+pub(crate) static KEY_ONE_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Fast pre-decode key for `InputsFrom::Given` metallib stages: when the container already states
+/// `air_hash` and `entry`, `lower_inputs` depends only on `given`, so `kept::artifact`/`kept::native`
+/// can hit without decoding, specializing, or ordering AIR.
+fn given_key(r: &Request<'_>, p: &DeviceProfile) -> Option<FunctionCompileKey> {
+    let InputsFrom::Given(given) = r.inputs else {
+        return None;
+    };
+    let (Some(lf), EntryRef::Name(entry)) = (r.container, r.entry) else {
+        return None;
+    };
+    let mut inputs = given.clone();
+    for rules in inputs.color_writes.values_mut() {
+        *rules = crate::pipeline::color_writes::read_rules(*rules);
+    }
+    let linked: Vec<LinkedKey<'_>> = r.linked.iter().map(|s| s.key).collect();
+    Some(key::function_key(
+        &lf.hash,
+        entry,
+        r.consts,
+        &p.fingerprint(),
+        &inputs,
+        (&linked, &r.dynamic.key()),
+    ))
+}
+
 pub(crate) fn compile_native_stage(
     f: &FunctionDescriptor,
     p: &DeviceProfile,
@@ -470,9 +499,7 @@ pub(crate) fn compile_native_stage(
     m: &mut Meter,
 ) -> Result<crate::pipeline::NativeFunction, Error> {
     guarded(|| with_request(&f.function, &f.constants, (&f.linked, &f.libraries), inputs, |r| {
-        let keyed = key_one(r, p, m)?;
-        let key = keyed.key;
-        let make = |m: &mut Meter| -> Result<crate::pipeline::NativeFunction, Error> {
+        let make_keyed = |keyed: Keyed, m: &mut Meter| -> Result<crate::pipeline::NativeFunction, Error> {
             let (artifact, _, mut program) = compile_keyed(r, p, m, SPIRV_WORDS, keyed,
                 crate::pipeline::native::capture, |module, _, _, _| Ok(module))?;
             if let Some(program) = &mut program {
@@ -481,9 +508,18 @@ pub(crate) fn compile_native_stage(
             }
             Ok(crate::pipeline::NativeFunction { artifact, program })
         };
+        if let (Some(scope), Some(key)) = (r.scope, given_key(r, p)) {
+            return kept::native(key, scope, m, |m| {
+                let keyed = key_one(r, p, m)?;
+                debug_assert_eq!(keyed.key, key);
+                make_keyed(keyed, m)
+            });
+        }
+        let keyed = key_one(r, p, m)?;
+        let key = keyed.key;
         match r.scope {
-            Some(scope) => kept::native(key, scope, m, make),
-            None => make(m),
+            Some(scope) => kept::native(key, scope, m, |m| make_keyed(keyed, m)),
+            None => make_keyed(keyed, m),
         }
     }))
 }
@@ -591,6 +627,10 @@ pub(crate) fn argument_buffer_layout(
     }
 }
 
+#[cfg(test)]
+pub(crate) static REFLECTION_MAKES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// What a pipeline's reflection states for its stage `fd`, its calls nesting `depth` deep through
 /// visible functions: the entry's bindings and the attributes it reads, from the entry its
 /// constants and linked functions specialize where they decide a binding
@@ -610,36 +650,57 @@ pub(crate) fn stage_reflection(
             (&fd.linked, &fd.libraries),
             InputsFrom::Given(&inputs),
             |r| {
-                let mut decoded = air::decode(r.bitcode, m)?;
-                if let Some(c) = r.container {
-                    decoded.abi.check_container(&decoded.module, c, m)?;
-                }
-                let mut req = spec_request(&decoded, r.entry, r.consts)?;
-                req.call_stack_depth = r.inputs.call_stack_depth();
-                let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
-                if !reflection::needs_resolution(ep, &decoded.abi.structs)
-                    && !reflection::specialization_decides_reads(&decoded.abi)
-                {
-                    return Ok(reflection::StageReflection {
+                let make = |m: &mut Meter| -> Result<Arc<reflection::StageReflection>, Error> {
+                    #[cfg(test)]
+                    REFLECTION_MAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut decoded = air::decode(r.bitcode, m)?;
+                    if let Some(c) = r.container {
+                        decoded.abi.check_container(&decoded.module, c, m)?;
+                    }
+                    let mut req = spec_request(&decoded, r.entry, r.consts)?;
+                    req.call_stack_depth = r.inputs.call_stack_depth();
+                    let ep = air::canon::select(&decoded.module, &decoded.abi, &req.entry)?;
+                    if !reflection::needs_resolution(ep, &decoded.abi.structs)
+                        && !reflection::specialization_decides_reads(&decoded.abi)
+                    {
+                        return Ok(Arc::new(reflection::StageReflection {
+                            bindings: reflection::bindings(
+                                ep,
+                                &decoded.abi.structs,
+                                reflection::Channel::Pipeline,
+                            )?,
+                            attributes: reflection::read_attributes(ep)?,
+                        }));
+                    }
+                    let before =
+                        reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
+                    let spec = specialize_request(decoded, &req, r, m)?;
+                    let read = reflection::specialized_reads(&spec, &before)?;
+                    Ok(Arc::new(reflection::StageReflection {
                         bindings: reflection::bindings(
-                            ep,
-                            &decoded.abi.structs,
+                            &read,
+                            &spec.structs,
                             reflection::Channel::Pipeline,
                         )?,
-                        attributes: reflection::read_attributes(ep)?,
-                    });
-                }
-                let before = reflection::UnspecializedReads::of(&decoded.module, &decoded.abi, ep);
-                let spec = specialize_request(decoded, &req, r, m)?;
-                let read = reflection::specialized_reads(&spec, &before)?;
-                Ok(reflection::StageReflection {
-                    bindings: reflection::bindings(
-                        &read,
-                        &spec.structs,
-                        reflection::Channel::Pipeline,
-                    )?,
-                    attributes: reflection::read_attributes(&read)?,
-                })
+                        attributes: reflection::read_attributes(&read)?,
+                    }))
+                };
+                let reflected = match r.scope {
+                    Some(scope) => {
+                        let linked: Vec<LinkedKey<'_>> = r.linked.iter().map(|s| s.key).collect();
+                        let key = key::reflection_key(
+                            &fd.function.info().air_hash,
+                            r.entry,
+                            r.container,
+                            r.consts,
+                            r.inputs.call_stack_depth(),
+                            (&linked, &r.dynamic.key()),
+                        );
+                        kept::reflection(key, scope, m, make)?
+                    }
+                    None => make(m)?,
+                };
+                Ok(Arc::unwrap_or_clone(reflected))
             },
         )
     })
@@ -2031,9 +2092,12 @@ struct Keyed {
     before: reflection::UnspecializedReads,
     inputs: LowerInputs,
     partition_oblivious: bool,
+    edge_maskable: bool,
 }
 
 fn key_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Keyed, Error> {
+    #[cfg(test)]
+    KEY_ONE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Specialized {
         air_hash,
         entry,
@@ -2052,6 +2116,21 @@ fn key_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Keyed, E
     if inputs.folded_groups && (inputs.flat_grid || inputs.replay_bindings) {
         return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
     }
+    let edge_maskable = partition::edge_maskable(&spec);
+    if inputs.mask_grid
+        && (!edge_maskable
+            || inputs.flat_grid
+            || inputs.folded_groups
+            || inputs.replay_bindings
+            || inputs.stage_input.is_some()
+            || inputs.tile_attachments.is_some()
+            || inputs.emulated_simdgroups)
+    {
+        return Err(
+            Unsupported::not_representable(Feature::Lowering(crate::error::LowerFamily::Dispatch))
+                .into(),
+        );
+    }
     let linked: Vec<LinkedKey<'_>> = r.linked.iter().map(|s| s.key).collect();
     let key = key::function_key(
         &air_hash,
@@ -2067,6 +2146,7 @@ fn key_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Keyed, E
         before,
         inputs,
         partition_oblivious,
+        edge_maskable,
     })
 }
 
@@ -2077,6 +2157,7 @@ fn plan_keyed(keyed: Keyed, p: &DeviceProfile, m: &mut Meter) -> Result<Planned,
         before,
         inputs,
         partition_oblivious,
+        edge_maskable,
     } = keyed;
     let memory = crate::memory::plan::analyze_memory(&spec, p, m)?;
     let plan = crate::lower::select::select(&spec, &memory, p, &inputs, m)?;
@@ -2092,6 +2173,7 @@ fn plan_keyed(keyed: Keyed, p: &DeviceProfile, m: &mut Meter) -> Result<Planned,
             .static_bytes()
             .unwrap_or(u64::MAX),
         partition_oblivious,
+        edge_maskable,
     };
     Ok(Planned {
         key,
@@ -2113,11 +2195,18 @@ fn compile_one(
     m: &mut Meter,
     word_cap: u64,
 ) -> Result<Arc<FunctionArtifact>, Error> {
-    let keyed = key_one(r, p, m)?;
     let compile = |m: &mut Meter, keyed: Keyed| {
         compile_keyed(r, p, m, word_cap, keyed, |_, _| Ok(()), serialize_module)
             .map(|(artifact, _, ())| artifact)
     };
+    if let (Some(scope), Some(key)) = (r.scope.filter(|_| word_cap == SPIRV_WORDS), given_key(r, p)) {
+        return kept::artifact(key, scope, m, |m| {
+            let keyed = key_one(r, p, m)?;
+            debug_assert_eq!(keyed.key, key);
+            compile(m, keyed)
+        });
+    }
+    let keyed = key_one(r, p, m)?;
     match r.scope {
         Some(scope) if word_cap == SPIRV_WORDS => kept::artifact(keyed.key, scope, m, |m| compile(m, keyed)),
         _ => compile(m, keyed),

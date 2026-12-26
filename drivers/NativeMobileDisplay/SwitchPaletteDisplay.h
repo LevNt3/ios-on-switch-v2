@@ -14,7 +14,7 @@ void paletteFrameEnd(bool mayRequest)
     dc[kDcStateAccess] = dc[kDcStateAccess] & ~(kReadMuxActive | kWriteMuxActive);
     dc[kDcWindowHeader] = kWindowASelect;
     dc[kWinOptions] = (dc[kWinOptions] & ~switch_color::kCpEnable) | want;
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
     dc[kDcStateControl] = kWinAUpdate;
     dc[kDcStateControl] = kWinAActReq;
     IOLog("SwitchDisplay: colour palette %s: a per-channel gamma table %s the windows' palettes\n", want ? "on" : "off",

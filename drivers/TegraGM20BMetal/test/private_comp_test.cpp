@@ -175,4 +175,12 @@ TEST(GM20BPrivateComp, AStoredZetaTakesCompressedMemoryInEveryBuild)
                 HasSubstr("freeCompressedZeta(va, deferred);"));
 }
 
+TEST(GM20BPrivateComp, ProbeDirectSkipsCompressedPool)
+{
+    EXPECT_THAT(Body(SourceText("../private_comp.cpp"), "bool Device::takeCompressed("),
+                HasSubstr("k_.probeDirect.load(std::memory_order_relaxed)"));
+    EXPECT_THAT(Body(SourceText("../private_comp.cpp"), "bool Device::wantCompressed("),
+                HasSubstr("k_.probeDirect.load(std::memory_order_relaxed)"));
+}
+
 }  // namespace

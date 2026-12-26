@@ -1875,9 +1875,15 @@ fn select_one(
     // device's filter reads the scaled coordinate, as `pixel_note` says. An argument buffer's
     // sampler records a note of its own, which the runtime announces only while a bound state can
     // need it.
+    let metal_own = cx
+        .profile
+        .fields()
+        .enabled
+        .properties
+        .contains(&crate::device::requirements::VkProperty::MetalSampler);
     let when = pixel_note(
         &op,
-        (pixel, metal_sampler),
+        (pixel, metal_own),
         (centred, integer),
         (linear.as_ref(), snap.as_ref()),
     );

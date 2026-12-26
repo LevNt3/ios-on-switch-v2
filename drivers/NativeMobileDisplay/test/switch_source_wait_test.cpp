@@ -8,7 +8,9 @@
 #include <vector>
 #include "../../TegraDisplayFlip/TegraScanoutCopy.h"
 #include "../../TegraVIC/SwitchNativeScanout.h"
-using IOReturn = int;
+#include "display_dc_test_model.h"
+using display_test::IOReturn;
+using display_test::panic;
 constexpr int kIOReturnSuccess = 0, kIOReturnNotReady = -10, kIOReturnNoMemory = -12, kIOReturnAborted = -14;
 #define IONewZero(type, count) static_cast<type *>(calloc(count, sizeof(type)))
 #define OSSafeReleaseNULL(object) \
@@ -18,20 +20,7 @@ constexpr int kIOReturnSuccess = 0, kIOReturnNotReady = -10, kIOReturnNoMemory =
         object = nullptr;         \
     } while (0)
 
-class OSObject {
-public:
-    unsigned refs = 1;
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        --refs;
-    }
-};
+class OSObject : public display_test::RefCounted {};
 
 struct OriginalLegacySwapRequest {
     uint32_t swap = 0;
@@ -75,75 +64,8 @@ void native_legacy_transfer_observed(int, const OriginalLegacySwapRequest *, uin
 void IOLog(const char *, ...)
 {}
 
-[[noreturn]] void panic(const char *, ...)
-{
-    throw std::runtime_error("panic");
-}
-
-struct Event {
-    unsigned fires = 0;
-
-    void interruptOccurred(void *, void *, int)
-    {
-        ++fires;
-    }
-};
-
-struct Loop {
-    int runAction(int (*action)(OSObject *, void *, void *, void *, void *), OSObject *object)
-    {
-        return action(object, nullptr, nullptr, nullptr, nullptr);
-    }
-};
-
-struct NativeLegacyDisplay : OSObject {
-    static constexpr int kNoBuffer = -1;
+struct NativeLegacyDisplay : display_test::CopyThreadDisplayBase<OSObject, OriginalLegacySwapRequest> {
     static constexpr bool stats = true;
-    static constexpr size_t swapId = offsetof(OriginalLegacySwapRequest, swap);
-    bool copyStopping = false, copyQueued = false, transferred = false, latchRetire = true, planeNextSet = true;
-    unsigned kicks = 0, unshown = 0, taken = 0;
-    Event event;
-    Event *copySource = &event;
-    Loop loop;
-    const OriginalLegacySwapRequest *request = nullptr;
-    std::function<void()> onKick;
-
-    Loop *getWorkLoop()
-    {
-        return &loop;
-    }
-
-    const OriginalLegacySwapRequest *firstUntaken()
-    {
-        return request;
-    }
-
-    const OriginalLegacySwapRequest *pendingSwapRequest() const
-    {
-        return request;
-    }
-
-    static const OriginalLegacySwapRequest *queuedAfter(const OriginalLegacySwapRequest *)
-    {
-        return nullptr;
-    }
-
-    void kickSwapQueue()
-    {
-        ++kicks;
-        if (onKick)
-            onKick();
-    }
-
-    void noteTaken(const OriginalLegacySwapRequest *, uint64_t)
-    {
-        ++taken;
-    }
-
-    void retireSwapUnshown(const OriginalLegacySwapRequest *, int)
-    {
-        ++unshown;
-    }
 
     void watchSource()
     {
@@ -169,7 +91,7 @@ int switch_native_scanout_pitch_wait(OSObject *, SwitchNativeScanout *out)
         waiting();
     if (waitError)
         return waitError;
-    out->lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
+    out->lease.lease = reinterpret_cast<switch_gpu_cpu_lease *>(1);
     out->view.producer = producer;
     ++leases;
     return 0;

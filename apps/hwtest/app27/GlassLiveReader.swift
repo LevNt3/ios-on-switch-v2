@@ -29,9 +29,7 @@ final class LiveReader {
         self.session = session
         self.directory = directory
         self.variant = variant
-        let size = UIScreen.main.nativeBounds.size
-        let (w, h) = (Int(size.width), Int(size.height))
-        uiPixels = (max(w, h), min(w, h))
+        uiPixels = ScanoutSession.landscapeUIPixels()
     }
 
     static func run(_ reader: LiveReader?, until deadline: Date) async {
@@ -40,36 +38,14 @@ final class LiveReader {
             if remaining > 0 { try? await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
             return
         }
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                reader.loop(until: deadline)
-                continuation.resume()
-            }
-        }
-    }
-
-    func loop(until deadline: Date) {
-        let start = Date()
-        _ = session.rearm()
-        while Date() < deadline {
-            switch session.next(timeout: 0.5) {
-            case .none: break
-            case .failed(let why):
-                failure = why
-                return
-            case .frame(let frame):
-                judge(frame, ms: Date().timeIntervalSince(start) * 1000)
-                guard session.rearm() else {
-                    failure = "rearm"
-                    return
-                }
-            }
+        reader.failure = await reader.session.runLoop(until: deadline, rearmFirst: true) { frame, ms in
+            reader.judge(frame, ms: ms)
         }
     }
 
     private func judge(_ frame: ScanoutSession.Frame, ms: Double) {
-        let turned = frame.width == uiPixels.height && frame.height == uiPixels.width
-        let image = LiveImage(base: frame.first, width: frame.width, height: frame.height, turned: turned)
+        let turned = frame.isTurned(uiPixels: uiPixels)
+        let image = frame.firstImage(turned: turned)
         let glassRegion = image.rect(uiX: 0.35 ... 0.65, uiY: 0.42 ... 0.58)
         let stripRegion = image.rect(uiX: 0.05 ... 0.95, uiY: 0.05 ... 0.2)
         let glass = image.glass(glassRegion)
@@ -78,7 +54,7 @@ final class LiveReader {
             strip: image.hash(stripRegion), image: image.copy()
         )
         let consecutive = frame.sequence > 0 && kept?.sequence == frame.sequence - 1 ? kept : nil
-        let second = LiveImage(base: frame.second, width: frame.width, height: frame.height, turned: turned)
+        let second = frame.secondImage(turned: turned)
         var end: LiveImage.Glass?
         var changed: Bool?
         var glassChanged: Bool?
@@ -96,8 +72,7 @@ final class LiveReader {
             LiveFrame(
                 sequence: frame.sequence, atPresent: glass.verdict, black: glass.black, mean: glass.mean,
                 backdropChanged: consecutive.map { $0.strip != now.strip }, endVerdict: end?.verdict,
-                endBlack: end?.black, changedOnScreen: changed, glassChangedOnScreen: glassChanged,
-                ms: ms
+                endBlack: end?.black, changedOnScreen: changed, glassChangedOnScreen: glassChanged, ms: ms
             )
         )
         save(frame, now: now, consecutive: consecutive, glass: glass, end: end, changed: changed == true)
@@ -120,7 +95,7 @@ final class LiveReader {
             saveNext = true
         }
         if let previous = frame.previous, end?.verdict == "black" || end?.verdict == "partial" || changed {
-            write(Data(bytes: frame.second, count: frame.width * frame.height * 4), frame, "\(previous)-endscan")
+            write(frame.secondData, frame, "\(previous)-endscan")
             if changed, let kept, UInt32(truncatingIfNeeded: kept.sequence) == previous {
                 write(kept.image, frame, "\(kept.sequence)-present")
             }
@@ -128,11 +103,6 @@ final class LiveReader {
     }
 
     private func write(_ bgra: Data, _ frame: ScanoutSession.Frame, _ stem: String) {
-        let name = "\(variant.rawValue)-\(stem).png"
-        guard !saved.contains(name), let png = LiveImage.png(bgra, width: frame.width, height: frame.height) else {
-            return
-        }
-        try? png.place(at: directory.appendingPathComponent(name))
-        saved.append(name)
+        frame.savePNG(bgra, named: "\(variant.rawValue)-\(stem).png", in: directory, saved: &saved, deduplicate: true)
     }
 }

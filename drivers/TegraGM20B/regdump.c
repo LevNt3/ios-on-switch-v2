@@ -7,6 +7,7 @@
 #include <engine/fifo.h>
 #include <engine/fifo/runl.h>
 #include "TegraGM20BGpu.h"
+#include "TegraGM20BSched.h"
 
 #if TGM_DEBUG_PROBES
 #include "TegraGM20BRegDump.h"
@@ -99,6 +100,10 @@ static void regdump_held(struct nvkm_device *device, void *arg)
 	nvkm_runl_foreach(runl, device->fifo)
 	{
 		mutex_unlock(&runl->mutex);
+	}
+	nvkm_runl_foreach(runl, device->fifo)
+	{
+		tgm_sched_runl_unlocked(device, runl);
 	}
 }
 

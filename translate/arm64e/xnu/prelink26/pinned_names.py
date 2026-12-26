@@ -450,6 +450,17 @@ NAMES = {
     # vm_allocate_external: the GOT pass named it that, and the sandbox's mount_notify_mount hook took a kern_return_t
     # for the covered vnode at devfs's mount in bsd_init (a data abort in vnode_vtype).
     0xFFFFFFF00A3218C8: '_vfs_vnodecovered_noblock',
+    # FairPlayIOKit's imports, read from the code and checked against xnu-12377: kmem_alloc_external (size >> 38,
+    # vm_tag_bt, KMA_NONE 0), kmem_free_external (vm_map_lock, 16 KiB trunc/round, vm_map_remove_and_unlock with
+    # VM_MAP_REMOVE_KUNWIRE 1), aes_encrypt_cbc (g_crypto_funcs->ccaes_cbc_encrypt at +0x78 right before
+    # aes_decrypt_key at +0x80), IOMalloc_external (KHEAP_DEFAULT, Z_VM_TAG_BT_BIT | VM_KERN_MEMORY_IOKIT,
+    # debug_iomalloc_size right before IOFree), IOMallocAligned_external and IOFreeAligned (KHEAP_DATA_SHARED).
+    0xFFFFFFF00A1ECD38: '_kmem_alloc',
+    0xFFFFFFF00A1EE158: '_kmem_free',
+    0xFFFFFFF00A7F7D4C: '_aes_encrypt_cbc',
+    0xFFFFFFF00A80C8F0: '_IOMalloc',
+    0xFFFFFFF00A80CDC8: '_IOMallocAligned',
+    0xFFFFFFF00A80CDE0: '_IOFreeAligned',
 } | SKYWALK
 
 

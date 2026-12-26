@@ -636,6 +636,12 @@ pmap_ttne(pmap_t pmap, unsigned int target_level, vm_map_address_t addr)
 
 #if MACH_ASSERT
 		if (tte_is_valid_block(tte)) {
+#if !__ARM_16K_PG__
+			if (cur_level == PMAP_TT_L2_LEVEL &&
+			    (pmap->type == PMAP_TYPE_NESTED || pmap->nested_pmap != NULL)) {
+				return TT_ENTRY_NULL;
+			}
+#endif
 			panic("%s: Attempt to demote L%u block, tte=0x%llx, pmap=%p, target_level=%u, addr=%p",
 			    __func__, cur_level, tte, pmap, target_level, (void*)addr);
 		}

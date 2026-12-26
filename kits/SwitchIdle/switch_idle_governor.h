@@ -28,6 +28,7 @@
 #define SWITCH_IDLE_C7_WAKE_LATENCY SWITCH_IDLE_TICKS_US(130)
 #define SWITCH_IDLE_FRAME_WINDOW    SWITCH_IDLE_TICKS_US(100000)
 #define SWITCH_IDLE_FRAME_RESIDENCY SWITCH_IDLE_TICKS_US(33334)
+#define SWITCH_IDLE_GPU_HOLD        SWITCH_IDLE_TICKS_US(5000)
 #define SWITCH_IDLE_TIMER_SLACK     SWITCH_IDLE_TICKS_US(50)
 
 static inline uint32_t switch_idle_choose(uint64_t predicted, uint64_t now, uint64_t deadline, uint64_t frame_at)
@@ -38,10 +39,24 @@ static inline uint32_t switch_idle_choose(uint64_t predicted, uint64_t now, uint
     const uint64_t until = deadline - now;
     const uint64_t expect = until < predicted ? until : predicted;
     uint64_t need = SWITCH_IDLE_C7_RESIDENCY;
-    if (frame_at != 0 && now - frame_at < SWITCH_IDLE_FRAME_WINDOW) {
+    if (frame_at != 0 && (now <= frame_at || now - frame_at < SWITCH_IDLE_FRAME_WINDOW)) {
         need = SWITCH_IDLE_FRAME_RESIDENCY;
     }
     return expect >= need ? SWITCH_IDLE_C7 : SWITCH_IDLE_WFI;
+}
+
+static inline bool switch_idle_gpu_busy(uint32_t gpu_waiters, uint64_t now, uint64_t gpu_at)
+{
+    return gpu_waiters != 0u || (gpu_at != 0u && (now <= gpu_at || now - gpu_at < SWITCH_IDLE_GPU_HOLD));
+}
+
+static inline uint32_t switch_idle_choose_core(uint64_t predicted, uint64_t now, uint64_t deadline, uint64_t frame_at,
+                                               bool frame_core, uint32_t gpu_waiters, uint64_t gpu_at)
+{
+    if (frame_core && switch_idle_gpu_busy(gpu_waiters, now, gpu_at)) {
+        return SWITCH_IDLE_WFI;
+    }
+    return switch_idle_choose(predicted, now, deadline, frame_at);
 }
 
 /* When C7's wake timer must fire, as an absolute time: `lead` ahead of the deadline. Only for a deadline

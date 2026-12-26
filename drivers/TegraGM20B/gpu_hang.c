@@ -41,8 +41,11 @@ static u64 progress_step(struct tgm_chan *chan, u64 *stalled)
 uint64_t tgm_chan_check_progress(struct tgm_chan *chan, const char *who, uint32_t seqno)
 {
 	u64 stalled = 0;
-	const u64 next = progress_step(chan, &stalled);
+	u64 next = 0;
 
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off())
+		return TGM_HANG_NS;
+	next = progress_step(chan, &stalled);
 	if (stalled)
 		tgm_chan_stalled(chan, who, seqno, stalled);
 	return next;
@@ -51,10 +54,23 @@ uint64_t tgm_chan_check_progress(struct tgm_chan *chan, const char *who, uint32_
 uint64_t tgm_chan_check_progress_locked(struct tgm_chan *chan, const char *who, uint32_t seqno)
 {
 	u64 stalled = 0;
-	const u64 next = progress_step(chan, &stalled);
+	u64 next = 0;
 
-	if (stalled && tgm_hang_recover(chan, who, seqno, stalled) == TGM_HANG_STUCK)
-		tgm_chan_hung(chan, who, seqno, stalled);
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off())
+		return TGM_HANG_NS;
+	next = progress_step(chan, &stalled);
+	if (stalled) {
+		enum tgm_hang verdict = TGM_HANG_PROGRESSING;
+
+		if (!gate_try())
+			return next;
+		if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+		    !nvxnu_irq_is_off())
+			verdict = tgm_hang_recover(chan, who, seqno, stalled);
+		gate_leave();
+		if (verdict == TGM_HANG_STUCK)
+			tgm_chan_hung(chan, who, seqno, stalled);
+	}
 	return next;
 }
 
@@ -149,6 +165,7 @@ int tgm_chan_killed(struct nvif_event *event, void *repv, u32 repc)
 	first = tgm_kill_first(chan->faulted, chan->fault_seqno, READ_ONCE(*chan->fence_cpu));
 	switch_gpu_timeline_failed(chan->timeline, first - 1, chan->critical);
 	__atomic_store_n(&chan->error, fault_code(report), __ATOMIC_RELEASE);
+	switch_gpu_live_dir_error(&tgm_live_dir, chan->chid, chan->error);
 	tgm_fence_kill_record(chan->fence_cpu, first, chan->submitted, chan->error);
 	/* Timeline reads failed: close the bridge gate before raising fence_cpu so no bridge job passes over the cut writes. */
 	switch_gpu_bridge_gate_close();
@@ -162,6 +179,22 @@ int tgm_chan_killed(struct nvif_event *event, void *repv, u32 repc)
 	if (READ_ONCE(chan->fenced))
 		chan->fenced(chan->fenced_arg);
 	return NVIF_EVENT_DROP;
+}
+
+void tgm_chan_abort_offline(struct tgm_chan *chan)
+{
+	const u32 done = tgm_chan_completed(chan);
+
+	if (READ_ONCE(chan->error))
+		return;
+	switch_gpu_timeline_failed(chan->timeline, done, chan->critical);
+	__atomic_store_n(&chan->error, 4, __ATOMIC_RELEASE);
+	switch_gpu_live_dir_error(&tgm_live_dir, chan->chid, chan->error);
+	switch_gpu_bridge_gate_close();
+	present_watch_fenced(chan, 1);
+	chan_wake_all_waiters(chan, 0);
+	if (READ_ONCE(chan->fenced))
+		chan->fenced(chan->fenced_arg);
 }
 
 /* The next channel id a report names after p ("channel N [" or "ch N"), -2 when there is none; -1 is nvkm's "unknown". */
@@ -310,6 +343,13 @@ void tgm_iso_deadline(void *arg)
 	int again = 0;
 
 	(void)arg;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off() ||
+	    !gate_try())
+		return;
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off()) {
+		gate_leave();
+		return;
+	}
 	mutex_lock(&tgm_live_lock);
 	list_for_each_entry(chan, &tgm_live_chans, live)
 	{
@@ -337,6 +377,13 @@ void tgm_iso_deadline(void *arg)
 	if (again)
 		nvxnu_work_schedule_after(tgm_iso.deadline, TGM_ISOLATE_NS);
 	mutex_unlock(&tgm_live_lock);
+	gate_leave();
+}
+
+void tgm_iso_suspend(void)
+{
+	if (tgm_iso.deadline)
+		nvxnu_work_cancel_wait(tgm_iso.deadline);
 }
 
 /* tgm_live_lock held. Internal fences move the fence word without an interrupt: a move the interrupt pass has not seen
@@ -472,6 +519,8 @@ enum tgm_hang tgm_hang_recover(struct tgm_chan *late, const char *who, u32 seqno
 
 	if (tgm_gpu.stage < 3 || !tgm_iso.deadline)
 		return TGM_HANG_STUCK;
+	if (READ_ONCE(tgm_gpu.railed) || nvxnu_irq_is_off())
+		return TGM_HANG_PROGRESSING;
 	if (tgm_owed_recover_locked(late, who, seqno, waited_ns))
 		return TGM_HANG_RECOVERING;
 	resident = tgm_recover_suspects(tgm_gpu.device, suspects, ARRAY_SIZE(suspects));
@@ -621,11 +670,18 @@ enum tgm_ctxsw tgm_ctxsw_decide(int chid, const char *engine_name, int gr)
 
 void tgm_chan_stalled(struct tgm_chan *chan, const char *who, uint32_t seqno, uint64_t waited_ns)
 {
-	enum tgm_hang verdict = TGM_HANG_STUCK;
+	enum tgm_hang verdict = TGM_HANG_PROGRESSING;
 
-	mutex_lock(&tgm_live_lock);
-	verdict = tgm_hang_recover(chan, who, seqno, waited_ns);
-	mutex_unlock(&tgm_live_lock);
+	if (READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down) || nvxnu_irq_is_off() ||
+	    !gate_try())
+		return;
+	if (!READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down) &&
+	    !nvxnu_irq_is_off()) {
+		mutex_lock(&tgm_live_lock);
+		verdict = tgm_hang_recover(chan, who, seqno, waited_ns);
+		mutex_unlock(&tgm_live_lock);
+	}
+	gate_leave();
 	if (verdict == TGM_HANG_STUCK)
 		tgm_chan_hung(chan, who, seqno, waited_ns);
 }

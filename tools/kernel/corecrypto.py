@@ -62,17 +62,14 @@ def link_headers(source: Path, include: Path) -> None:
             link.symlink_to(header)
 
 
-def clang_command(iphoneos_sdk: str, include: Path, framework: Path, source: Path) -> list[str]:
+def clang_command(xcode: dict[str, str], include: Path, framework: Path, source: Path) -> list[str]:
     command = [
-        'xcrun',
-        '--sdk',
-        'iphoneos',
-        'clang',
+        xcode['XCODE_TOOLCHAIN'] + '/clang',
         '-target',
         'arm64-apple-ios17.0',
         '-mcpu=cortex-a57',
         '-isysroot',
-        iphoneos_sdk,
+        xcode['IPHONEOS_SDK'],
         '-mkernel',
         '-ffreestanding',
         '-fno-builtin',
@@ -107,6 +104,7 @@ def language(path: Path) -> list[str]:
 @dataclasses.dataclass
 class Archiver:
     command: list[str]
+    ar: str
     sources: list[Path]
     source: Path
     out: Path
@@ -142,19 +140,26 @@ class Archiver:
             if macho.arm64_kind(destination.read_bytes()) != macho.MH_OBJECT:
                 sys.exit('Wrong object architecture: ' + destination.name)
         archive = self.out / ('libcorecrypto_kernel' + variant + '.a')
-        subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *[str(d) for d, _ in results]], check=True, env=self.env)
+        subprocess.run([self.ar, 'rcs', str(archive), *[str(d) for d, _ in results]], check=True, env=self.env)
         return archive
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    for name in ('xcode-env', 'source', 'sdkroot', 'kernel-names', 'out', 'namespace-header', 'path-root'):
+    for name in ('xcode-env', 'source', 'sdkroot', 'path-root'):
         parser.add_argument('--' + name, required=True)
-    parser.add_argument('--jobs', type=int, default=os.cpu_count() or 8)
+    parser.add_argument('--pass1-symbols')
+    parser.add_argument('--plain-symbols')
+    parser.add_argument('--kernel-names')
+    parser.add_argument('--out')
+    parser.add_argument('--namespace-header')
+    parser.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 4))
     args = parser.parse_args()
     here = common.execroot()
     xcode = common.xcode_env(args.xcode_env)
     env = common.environment(xcode)
+    ar = xcode['XCODE_TOOLCHAIN'] + '/ar'
+    nm = xcode['XCODE_TOOLCHAIN'] + '/nm'
     source = Path(here, args.source)
     # Where the CMake flow kept these (tree/refer/corecrypto-2023, tree/build/corecrypto-2023).
     tree = args.path_root.rstrip('/') + '/out/native-a57/root-v1/tree'
@@ -176,33 +181,58 @@ def main() -> None:
         include = out / 'include/corecrypto'
         link_headers(source, include)
         framework = Path(here, args.sdkroot, 'System/Library/Frameworks/Kernel.framework/Versions/A')
-        command = clang_command(xcode['IPHONEOS_SDK'], include, framework, source)
+        command = clang_command(xcode, include, framework, source)
         command += [
             f'-ffile-prefix-map={source}={tree}/refer/corecrypto-2023',
             f'-ffile-prefix-map={out}={tree}/build/corecrypto-2023',
             '-ffile-prefix-map={}={}'.format(here, args.path_root.rstrip('/')),
         ]
-        archiver = Archiver(command, sources, source, out, env, args.jobs)
-        plain = archiver.build('', [])
+        archiver = Archiver(command, ar, sources, source, out, env, args.jobs)
+        if args.pass1_symbols:
+            plain = archiver.build('', [])
+            asm_symbols = {
+                str(path.relative_to(source)): sorted(archive_names(obj, '-U', env, nm=nm))
+                for path, obj in archiver.objects.items()
+                if path.suffix == '.s'
+            }
+            all_symbols = sorted(archive_names(plain, '-U', env, nm=nm))
+            Path(args.pass1_symbols).write_text(json.dumps({'asm_symbols': asm_symbols, 'all_symbols': all_symbols}))
+            return
+        if not (args.kernel_names and args.out and args.namespace_header):
+            sys.exit('pass 2 requires --kernel-names, --out, and --namespace-header')
+        if args.plain_symbols:
+            plain_info = json.loads(Path(args.plain_symbols).read_text())
+            asm_symbols = {k: set(v) for k, v in plain_info['asm_symbols'].items()}
+            plain_all = set(plain_info['all_symbols'])
+        else:
+            plain = archiver.build('', [])
+            asm_symbols = {
+                str(path.relative_to(source)): archive_names(obj, '-U', env, nm=nm)
+                for path, obj in archiver.objects.items()
+                if path.suffix == '.s'
+            }
+            plain_all = archive_names(plain, '-U', env, nm=nm)
         # XNU's global names (xnu_symbols.py's list): the only part of XNU this archive depends on.
         kernel = {line[2:] for line in Path(args.kernel_names).read_text().splitlines() if line.startswith('g ')}
         # XNU links Apple's own copies of some AccelerateCrypto routines (osfmk/arm64/corecrypto); namespace.h cannot
         # rename assembly, so those sources are left out and corecrypto's C calls XNU's copy.
         duplicates = set()
-        for path, obj in archiver.objects.items():
-            names = archive_names(obj, '-U', env) if path.suffix == '.s' else set()
+        for path in list(archiver.sources):
+            if path.suffix != '.s':
+                continue
+            names = asm_symbols.get(str(path.relative_to(source)), set())
             if names & kernel:
                 if not names <= kernel:
                     sys.exit(f'{path.name} defines names XNU also defines and names it does not')
                 duplicates |= names
                 archiver.sources.remove(path)
-        collisions = sorted((archive_names(plain, '-U', env) & kernel) - duplicates)
+        collisions = sorted((plain_all & kernel) - duplicates)
         if any(not name[1:].isidentifier() for name in collisions):
             sys.exit('A colliding symbol cannot be namespaced with a C identifier')
         header = out / 'namespace.h'
         header.write_text(''.join(f'#define {n[1:]} cc14_{n[1:]}\n' for n in collisions))
         namespaced = archiver.build('-namespaced', ['-include', str(header)])
-        shared = sorted(archive_names(namespaced, '-U', env) & kernel)
+        shared = sorted(archive_names(namespaced, '-U', env, nm=nm) & kernel)
         if shared:
             sys.exit('Defined by both XNU and the namespaced archive (assembly is not renamed): ' + ' '.join(shared))
         Path(args.out).write_bytes(namespaced.read_bytes())

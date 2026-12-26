@@ -83,7 +83,7 @@ TEST(ResolveRule, TakenForScreenBoundUnorm8Only)
     EXPECT_FALSE(gm20b::twodResolveAcceptable(a));
     a.readable = false;
     a.wholeTarget = false;
-    EXPECT_FALSE(gm20b::twodResolveAcceptable(a));
+    EXPECT_TRUE(gm20b::twodResolveAcceptable(a));
     a.wholeTarget = true;
     a.samples = 8;
     EXPECT_FALSE(gm20b::twodResolveAcceptable(a));
@@ -144,9 +144,14 @@ TEST(ResolveRule, SRGBResolvesTakeTheEngineScreenBound)
         EXPECT_EQ(gm20b::resolveRoute(ask(format, 2, true)), gm20b::ResolveByPass);
         EXPECT_EQ(gm20b::resolveRoute(ask(format, 4, false)), gm20b::ResolveByPass);
         EXPECT_EQ(gm20b::resolveRoute(ask(format, 4, true)), gm20b::ResolveByPass);
+        EXPECT_FALSE(gm20b::srgbRopResolveAcceptable(ask(format, 4, false)));
+        EXPECT_FALSE(gm20b::srgbRopResolveAcceptable(ask(format, 4, true)));
+        EXPECT_FALSE(gm20b::srgbRopResolveAcceptable(ask(format, 2, false)));
         EXPECT_FALSE(gm20b::twodResolveComplementShape(ask(format, 2, false)));
         EXPECT_FALSE(gm20b::twodResolveComplementShape(ask(format, 4, false)));
     }
+    EXPECT_FALSE(gm20b::srgbRopResolveAcceptable(ask(70, 4, false)));
+    EXPECT_FALSE(gm20b::srgbRopResolveAcceptable(ask(80, 4, false)));
 }
 
 // gpu.gm20b.resolve_twod rgb10a2_<n>x (near)

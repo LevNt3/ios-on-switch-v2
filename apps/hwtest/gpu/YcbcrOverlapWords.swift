@@ -39,24 +39,19 @@ public enum YcbcrOverlapWords {
 
     /// The pass into a 504 over `surface`: the facade's path, nil without a texture
     static func draw(_ gpu: GPU, _ surface: IOSurfaceRef, height: Int) async throws -> GPU.Timing? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: 504)!, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: 504)!,
+            width,
+            height,
+            usage: [.shaderRead, .renderTarget],
+            storage: .shared
         )
-        descriptor.usage = [.shaderRead, .renderTarget]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0)
         else { return nil }
         let state = try gpu.render(fragment: "overlap_hash", format: texture.pixelFormat)
         return try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-            var corners = GPU.fullScreen
-            encoder.setRenderPipelineState(state)
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .dontCare))!
+            GPU.drawQuad(encoder, pipeline: state)
             encoder.endEncoding()
         }
     }

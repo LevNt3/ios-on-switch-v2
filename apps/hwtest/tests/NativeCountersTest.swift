@@ -22,6 +22,10 @@ struct NativeCountersTest: NativeObjectTest {
     static let encoders = [0 ..< 4, 4 ..< 6, 6 ..< 8, 8 ..< 12, 12 ..< 16, 16 ..< 20, 20 ..< 24]
     static let written = 24
 
+    static func formatError(_ error: NSError) -> String {
+        "\(error.domain == MTLCounterErrorDomain ? "counter" : error.domain)/\(error.code)"
+    }
+
     static func error(_ device: MTLDevice, _ configure: (MTLCounterSampleBufferDescriptor) -> Void) -> String {
         let descriptor = MTLCounterSampleBufferDescriptor()
         configure(descriptor)
@@ -29,9 +33,27 @@ struct NativeCountersTest: NativeObjectTest {
             _ = try device.makeCounterSampleBuffer(descriptor: descriptor)
             return "made"
         } catch {
-            let error = error as NSError
-            return "\(error.domain == MTLCounterErrorDomain ? "counter" : error.domain)/\(error.code)"
+            return formatError(error as NSError)
         }
+    }
+
+    static func encodeFmaCompute(
+        _ commands: MTLCommandBuffer, kernel: MTLComputePipelineState, data: MTLBuffer,
+        counters: MTLCounterSampleBuffer, start: Int
+    ) {
+        let pass = MTLComputePassDescriptor()
+        pass.sampleBufferAttachments[0].sampleBuffer = counters
+        pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = start
+        pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = start + 1
+        let compute = commands.makeComputeCommandEncoder(descriptor: pass)!
+        compute.setComputePipelineState(kernel)
+        compute.setBuffer(data, offset: 0, index: 0)
+        var iterations: UInt32 = 256
+        compute.setBytes(&iterations, length: 4, index: 1)
+        compute.dispatchThreadgroups(
+            MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
+        )
+        compute.endEncoding()
     }
 
     /// The device's counter set, its sampling points and its creation errors as the AGX driver answers them
@@ -67,10 +89,7 @@ struct NativeCountersTest: NativeObjectTest {
     )
         -> MTLRenderPassDescriptor
     {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = load
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, load: load)
         let samples = pass.sampleBufferAttachments[0]!
         samples.sampleBuffer = counters
         samples.startOfVertexSampleIndex = first
@@ -110,19 +129,7 @@ struct NativeCountersTest: NativeObjectTest {
         let before = device.sampleTimestamps()
         let sampling = try gpu.commit { commands in
             draw(commands.makeRenderCommandEncoder(descriptor: Self.pass(target, counters, 0, load: .clear))!)
-            let computePass = MTLComputePassDescriptor()
-            computePass.sampleBufferAttachments[0].sampleBuffer = counters
-            computePass.sampleBufferAttachments[0].startOfEncoderSampleIndex = 4
-            computePass.sampleBufferAttachments[0].endOfEncoderSampleIndex = 5
-            let compute = commands.makeComputeCommandEncoder(descriptor: computePass)!
-            compute.setComputePipelineState(kernel)
-            compute.setBuffer(data, offset: 0, index: 0)
-            var iterations: UInt32 = 256
-            compute.setBytes(&iterations, length: 4, index: 1)
-            compute.dispatchThreadgroups(
-                MTLSize(width: 4, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1)
-            )
-            compute.endEncoding()
+            Self.encodeFmaCompute(commands, kernel: kernel, data: data, counters: counters, start: 4)
             let blitPass = MTLBlitPassDescriptor()
             blitPass.sampleBufferAttachments[0].sampleBuffer = counters
             blitPass.sampleBufferAttachments[0].startOfEncoderSampleIndex = 6

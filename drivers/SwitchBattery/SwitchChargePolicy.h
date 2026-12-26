@@ -69,6 +69,10 @@
 //   [IOS-SB]   SpringBoard -[SBUIController updateBatteryState:] logs "AC status changed (isOnAC ..., isScreenOn ...)"
 //              and calls -[SBLockScreenManager unlockUIFromSource:withOptions:]: an attach with the screen off lights it
 //              with the charging UI, from the power-source change powerd re-reads on updateStatus(). [V]
+//   [IOS-TIER] 24B119 only. PowerLog -[PLBatteryAgent init]'s battery callback reads AdapterDetails AdapterPowerTier
+//              (-[PLEventBackwardBatteryEntry populateAdapterPowerTierWithRawData:]) on every battery sample: 1 opens a
+//              slow-charging interval, 0 and 2 close it, and a missing key reads as 3 and logs "Invalid value for
+//              PLkIOPMPSAdapterDetailsPowerTierKey". [V] Which of 0 and 2 means no adapter is [I].
 //   Not implemented: the user charge limit (powerd ChargeCtrlPolicy socLimit) goes only to an AppleSMC key (CHLS,
 //   powerd FUN_100014a80); this port has no AppleSMC, so powerd logs "Failed to activate SOC limit" and charges on.
 #pragma once
@@ -330,6 +334,18 @@ constexpr uint32_t kChargingOverridePredictive = 1u << 1;  // [IOS-PS]: "Optimiz
 // [IOS-CLTM] J120 DT charger charge-limits {7533, 5273, 3766, 2260} as percentages of the first.
 constexpr unsigned kThermalRatePercent[4] = {100, 70, 50, 30};
 
+// [IOS-TIER] An adapter that cannot feed the pack's full charge rate (2048 mA at 4208 mV, 8.6 W) is a slow charger.
+constexpr unsigned kAdapterTierNone = 0, kAdapterTierSlow = 1, kAdapterTierFull = 2;
+constexpr unsigned kFullChargeMilliwatts = kChargeCurrentMaxMA * kChargeVoltageMaxMV / 1000;
+
+constexpr unsigned adapterPowerTier(unsigned millivolts, unsigned milliamps)
+{
+    const unsigned milliwatts = millivolts * milliamps / 1000;
+    if (milliwatts == 0)
+        return kAdapterTierNone;
+    return milliwatts < kFullChargeMilliwatts ? kAdapterTierSlow : kAdapterTierFull;
+}
+
 struct Decision {
     Zone zone;
     bool charge;               // REG01 CHG_CONFIG charge (else off)
@@ -438,6 +454,32 @@ constexpr uint16_t intersectWindows(uint16_t zone, uint16_t other)
     if (lo > hi)
         return zone;
     return packWindow(hi, lo);
+}
+
+constexpr unsigned kSleepCriticalPercent = 2;
+constexpr unsigned kSleepCriticalMilliVolts = 3300;
+constexpr unsigned kSleepHardFloorMilliVolts = 3100;
+
+constexpr uint16_t sleepSocAlertThreshold(bool external, unsigned percent)
+{
+    if (external)
+        return 0xff00u;
+    if (percent > kSleepCriticalPercent)
+        return static_cast<uint16_t>(0xff00u | kSleepCriticalPercent);
+    if (percent > 1u)
+        return static_cast<uint16_t>(0xff00u | 1u);
+    return 0xff00u;
+}
+
+constexpr uint16_t sleepVoltageAlertThreshold(bool external, unsigned millivolts)
+{
+    if (external || millivolts <= kSleepHardFloorMilliVolts + 40u)
+        return 0xff00u;
+    if (millivolts > kSleepCriticalMilliVolts + 40u)
+        return static_cast<uint16_t>(0xff00u | (kSleepCriticalMilliVolts / 20u));
+    const unsigned stepped = millivolts - 60u;
+    const unsigned floor = stepped > kSleepHardFloorMilliVolts ? stepped : kSleepHardFloorMilliVolts;
+    return static_cast<uint16_t>(0xff00u | (floor / 20u));
 }
 
 // USB-PD objects (BM92T36 READ_PDOS_SRC / CURRENT_PDO / CURRENT_RDO / SET_RDO; USB PD R3.0 6.4.1.2.2 and 6.4.2).
@@ -552,6 +594,10 @@ constexpr PdChoice choosePdo(const uint32_t *pdos, unsigned count)
     }
     return choice;
 }
+
+// The least a Nintendo dock's contract is published at (choosePdo: 15 V and its 2.6 A, less the dock's USB reserve, at the
+// 15 V cap): a contract at or above it can feed a docked console (SwitchPD switch_pd_dock_power).
+constexpr unsigned kDockClassMilliwatts = 15000u * pdInputLimit(15000, 2600, true) / 1000u;
 
 // The request for a choice (USB PD R3.0 Table 6-21, fixed RDO): object position, operating current = the input limit,
 // maximum operating current = the PDO's current (bm92t_send_rdo: rdo.max_amp = pdo.amp; the BQ24193 draws what its own

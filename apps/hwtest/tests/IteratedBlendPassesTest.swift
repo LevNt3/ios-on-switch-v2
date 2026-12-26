@@ -24,9 +24,7 @@ struct IteratedBlendPassesTest: HWTest {
     var timeout: TimeInterval { 60 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let url = Bundle.main.url(forResource: "ca_states", withExtension: "log"),
               let text = try? String(contentsOf: url, encoding: .utf8)
         else { return .fail("ca_states.log is not in the app's bundle") }

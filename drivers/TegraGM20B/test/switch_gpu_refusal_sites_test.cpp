@@ -170,7 +170,6 @@ TEST(SwitchGpuRefusalSitesSource, EveryJobRefusalNamesItsSite)
 		{submit, "IOReturn AGXDeviceUserClient::runJob("},
 		{submit, "IOReturn AGXDeviceUserClient::runJobUses("},
 		{sets, "IOReturn AGXDeviceUserClient::resourceSetCreate("},
-		{sets, "IOReturn AGXDeviceUserClient::attachSet("},
 	};
 
 	for (const auto &b : bodies) {

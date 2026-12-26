@@ -6,17 +6,18 @@
 // Nothing here is non-volatile: neither bm92txx.c nor hekate's bm92t36.c (which only reads) ever writes the chip's
 // configuration store, and bm92txx's bm92t_shutdown hands the next OS the source switches off for that same reason.
 // What changes from as found: over-current protection on (VENDOR_CONFIG), incoming data role swaps accepted as UFP
-// (CONFIG2), the DR_SWAP alert (ALERT_ENABLE) and the source switches (CONFIG1 SPDSRC). Each goes back to its found
-// value, bit field by bit field, once nothing else will touch the controller this boot.
+// (CONFIG2), the DR_SWAP alert (ALERT_ENABLE) and the source switches (CONFIG1 SPDSRC). On shutdown, source switches
+// stay SPDSRC12_OFF so the controller never re-enables VBUS sourcing while rails power down; the rest goes back as
+// found once nothing else will touch the controller this boot.
 #include "SwitchPDService.h"
+#include "../../kits/SwitchEndian/SwitchEndian.h"
 
 using namespace switchpd;
 
 namespace {
 uint32_t le32(const uint8_t b[4])
 {
-    return b[0] | static_cast<uint32_t>(b[1]) << 8 | static_cast<uint32_t>(b[2]) << 16 |
-           static_cast<uint32_t>(b[3]) << 24;
+    return switch_le32(b);
 }
 
 int restoreField(uint8_t reg, uint16_t mask, uint16_t found)
@@ -69,8 +70,8 @@ void SwitchPD::configureRoleSwaps(bool announce)
     }
     const uint32_t enabled = le32(enable);
     const uint16_t swapMask = CONFIG2_PR_SWAP_MASK | CONFIG2_DR_SWAP_MASK | CONFIG2_VSRC_SWAP;
-    const uint16_t swapWant = CONFIG2_PR_SWAP_ACCEPT_SRC_REJECT_SNK | CONFIG2_DR_SWAP_ALWAYS_ACCEPT |
-                              (vconnOn ? CONFIG2_VSRC_SWAP : 0u);
+    const uint16_t swapWant =
+        CONFIG2_PR_SWAP_ACCEPT_SRC_REJECT_SNK | CONFIG2_DR_SWAP_ALWAYS_ACCEPT | (vconnOn ? CONFIG2_VSRC_SWAP : 0u);
     const bool setDrSwap = (config2 & CONFIG2_DR_SWAP_MASK) != CONFIG2_DR_SWAP_ALWAYS_ACCEPT;
     const bool setPrSwap = (config2 & CONFIG2_PR_SWAP_MASK) != CONFIG2_PR_SWAP_ACCEPT_SRC_REJECT_SNK;
     const bool setConfig2 = (config2 & swapMask) != swapWant;
@@ -118,10 +119,14 @@ void SwitchPD::setVconnSwap(bool accept)
 // (bm92t_shutdown's VCONN and vbus-source regulator), then each setting back as found.
 void SwitchPD::leave()
 {
-    leaving = true;
-    alert->disable();
-    window->cancelTimeout();
-    negoTimer->cancelTimeout();
+    if (__atomic_exchange_n(&leaving, true, __ATOMIC_ACQ_REL))
+        return;
+    if (alert)
+        alert->disable();
+    if (window)
+        window->cancelTimeout();
+    if (negoTimer)
+        negoTimer->cancelTimeout();
     cancelRailRamp();
     switch_pd_alt_leave();
     setSwitches(false);
@@ -132,9 +137,7 @@ void SwitchPD::leave()
         IOLog("SwitchPD: leaving the BM92T36 as this boot set it: its settings as found were not readable\n");
         return;
     }
-    int err = restoreField(CONFIG1, CONFIG1_SPDSRC_MASK, found.config1);
-    if (!err)
-        err = restoreField(CONFIG2, CONFIG2_PR_SWAP_MASK | CONFIG2_DR_SWAP_MASK | CONFIG2_VSRC_SWAP, found.config2);
+    int err = restoreField(CONFIG2, CONFIG2_PR_SWAP_MASK | CONFIG2_DR_SWAP_MASK | CONFIG2_VSRC_SWAP, found.config2);
     if (!err)
         err = restoreField(DP_ALERT_EN, 0xffffu, found.dpAlertEnable);
     if (!err)
@@ -148,30 +151,131 @@ void SwitchPD::leave()
         enable[1] = static_cast<uint8_t>((enable[1] & ~dr) | drFound);
         err = tegra_i2c_write(kBus, kPD, ALERT_ENABLE, enable, sizeof(enable));
     }
-    IOLog("SwitchPD: BM92T36 settings %s as found (CONFIG1 %#x CONFIG2 %#x DP_ALERT_EN %#x VENDOR_CONFIG %#x "
-          "ALERT_ENABLE %#x)\n",
-          err ? "not all back" : "back", found.config1, found.config2, found.dpAlertEnable, found.vendor,
-          le32(found.alertEnable));
+    IOLog("SwitchPD: BM92T36 settings %s as found (CONFIG2 %#x DP_ALERT_EN %#x VENDOR_CONFIG %#x ALERT_ENABLE %#x)\n",
+          err ? "not all back" : "back", found.config2, found.dpAlertEnable, found.vendor, le32(found.alertEnable));
 }
 
-IOReturn SwitchPD::powerMessage(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
+void SwitchPD::shutdown()
 {
-    if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
-        auto *self = static_cast<SwitchPD *>(target);
-        self->loop->runAction(
-            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
-                static_cast<SwitchPD *>(owner)->leave();
+    leave();
+}
+
+void SwitchPD::wakeBaseline()
+{
+    uint16_t status1 = 0;
+    uint16_t dp = 0;
+    baselineReset = resetPending;
+    baselineValid = !leaving && !resetPending && read16(STATUS1, status1) == 0 && read16(DP_STATUS, dp) == 0;
+    baselineStatus1 = status1;
+    baselineDp = dp;
+}
+
+// A controller reset's window was holding the line: that is no attach.
+const char *SwitchPD::wakeReason() const
+{
+    if (resetPending || baselineReset)
+        return "usb-c-event";
+    uint16_t status1 = 0;
+    uint16_t dp = 0;
+    int err = read16(STATUS1, status1);
+    if (!err)
+        err = read16(DP_STATUS, dp);
+    if (err || !baselineValid) {
+        IOLog("SwitchPD: USB-C wake not classified (%s, I2C %d): a full wake\n",
+              baselineValid ? "status unreadable" : "no state from sleep entry", err);
+        return "usb-c";
+    }
+    const char *reason = switch_pd_wake_reason_for(baselineStatus1, baselineDp, status1, dp);
+#if DEVELOPMENT || DEBUG
+    os_log(OS_LOG_DEFAULT, "SwitchPD: wake %s: STATUS1 %#x -> %#x, DP_STATUS %#x -> %#x", reason, baselineStatus1,
+           status1, baselineDp, dp);
+#endif
+    return reason;
+}
+
+extern "C" void switch_pd_sleep(bool entering)
+{
+    SwitchPD *pd = retainRunning();
+    if (!pd)
+        return;
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *down, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->systemSleep(down != nullptr);
                 return kIOReturnSuccess;
             },
-            self);
+            pd, entering ? pd : nullptr);
     }
-    return kIOReturnSuccess;
+    pd->release();
 }
 
-// After begin(): registerPrioritySleepWakeInterest dereferences the root domain unchecked.
-void SwitchPD::watchForExit()
+extern "C" bool switch_pd_alert_wake_armable(void)
 {
-    exitNotifier = getPMRootDomain() ? registerPrioritySleepWakeInterest(&SwitchPD::powerMessage, this) : nullptr;
-    if (!exitNotifier)
-        IOLog("SwitchPD: no Shut Down notification: the BM92T36 keeps this boot's settings after it\n");
+    return runningAlertWakeArmable();
+}
+
+extern "C" void switch_pd_wake_baseline(void)
+{
+    SwitchPD *pd = retainRunning();
+    if (!pd)
+        return;
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->wakeBaseline();
+                return kIOReturnSuccess;
+            },
+            pd);
+    }
+    pd->release();
+}
+
+extern "C" const char *switch_pd_wake_reason(void)
+{
+    SwitchPD *pd = retainRunning();
+    if (!pd)
+        return "usb-c";
+    const char *reason = "usb-c";
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *out, void *, void *, void *) -> IOReturn {
+                *static_cast<const char **>(out) = static_cast<const SwitchPD *>(owner)->wakeReason();
+                return kIOReturnSuccess;
+            },
+            pd, static_cast<void *>(&reason));
+    }
+    pd->release();
+    return reason;
+}
+
+extern "C" void switch_pd_dock_wake(void)
+{
+    SwitchPD *pd = retainRunning();
+    if (!pd)
+        return;
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->dockWake();
+                return kIOReturnSuccess;
+            },
+            pd);
+    }
+    pd->release();
+}
+
+extern "C" void switch_pd_shutdown(void)
+{
+    SwitchPD *pd = retainRunning();
+    if (!pd)
+        return;
+    if (IOWorkLoop *wl = pd->getWorkLoop()) {
+        wl->runAction(
+            [](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
+                static_cast<SwitchPD *>(owner)->shutdown();
+                return kIOReturnSuccess;
+            },
+            pd);
+    }
+    pd->release();
 }

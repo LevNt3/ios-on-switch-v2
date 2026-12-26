@@ -7,8 +7,8 @@
 #include "fault.h"
 #include "beacon.h"
 
-#define SWITCH_A3_DIAGNOSTIC_MAGIC 0x33445753u
-#define SWITCH_A3_DIAGNOSTIC_VERSION 4u
+#define SWITCH_A3_DIAGNOSTIC_MAGIC      0x33445753u
+#define SWITCH_A3_DIAGNOSTIC_VERSION    4u
 #define SWITCH_A3_PM_STATUS_UNAVAILABLE 0xffu
 
 enum switch_a3_pm_reason {
@@ -95,12 +95,16 @@ void switch_a3_diagnostic_pm(uint32_t value);
     switch_a3_diagnostic_count((offsetof(struct switch_a3_diagnostic, counters) >> 2) + (index))
 #define SWITCH_A3_DIAG_FIELD(name) switch_a3_diagnostic_count(offsetof(struct switch_a3_diagnostic, name) >> 2)
 #define SWITCH_A3_DIAG_COUNT(name) SWITCH_A3_DIAG_INDEX(SWITCH_A3_DIAG_##name)
-#define SWITCH_A3_DIAG(statement) do { statement; } while (0)
+#define SWITCH_A3_DIAG(statement) \
+    do {                          \
+        statement;                \
+    } while (0)
 #else
 #define SWITCH_A3_DIAG_COUNT(name) ((void)0)
-#define SWITCH_A3_DIAG(statement) ((void)0)
+#define SWITCH_A3_DIAG(statement)  ((void)0)
 #endif
 
-#define SWITCH_A3_DIAG_PM(reason, status) SWITCH_A3_DIAG(switch_a3_diagnostic_pm((SWITCH_A3_PM_##reason << 8) | (uint8_t)(status)))
+#define SWITCH_A3_DIAG_PM(reason, status) \
+    SWITCH_A3_DIAG(switch_a3_diagnostic_pm((SWITCH_A3_PM_##reason << 8) | (uint8_t)(status)))
 
 #endif

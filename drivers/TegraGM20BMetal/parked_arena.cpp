@@ -14,7 +14,7 @@ void addAlias(ResourceSet &set, Kernel &k, const Bo &bo, uint64_t va)
 {
     Bo alias = bo;
     alias.va = alias.vaBase = va;
-    set.add(k, alias, TegraGM20BSurfaceRead);
+    set.addAlias(k, alias, TegraGM20BSurfaceRead);
 }
 }  // namespace
 
@@ -22,7 +22,9 @@ bool Device::bindArenaOffLock(Arena &a)
 {
     bool bound = false;
     if (a.kernelBo) {
-        bound = k_.alloc(a.bytes, true, a.bo, a.kind, kArenaGranule, false, false, true, a.va, true);
+        // BoPark requires a single task mapping; private arenas map cached (coherent=false, systemOnly=false) while
+        // Metal resources stay non-hostVisible.
+        bound = k_.alloc(a.bytes, a.wc, a.bo, a.kind, kArenaGranule, false, false, true, a.va, a.wc);
         if (bound)
             a.cpu = a.bo.cpu;
     } else if (a.wc) {
@@ -48,7 +50,7 @@ bool Device::bindArenaOffLock(Arena &a)
     return true;
 }
 
-bool Device::restoreKernelArenaOffLock(bool wasParked, Bo &oldBo, uint8_t *cpu, uint64_t va, uint64_t bufferVa,
+bool Device::restoreKernelArenaOffLock(bool wasParked, bool wc, Bo &oldBo, uint8_t *cpu, uint64_t va, uint64_t bufferVa,
                                        uint64_t bytes, uint32_t kind, const std::vector<Arena::View> &views, Bo &outBo,
                                        bool &unparkResident, bool &unparkReclaimed, bool &unparkMismatch)
 {
@@ -64,6 +66,13 @@ bool Device::restoreKernelArenaOffLock(bool wasParked, Bo &oldBo, uint8_t *cpu, 
             outBo.parked = false;
             outBo.cpu = cpu;
             outBo.mapped = mappedBytes;
+            if (!wc) {
+                Bo alias = outBo;
+                alias.va = alias.vaBase = bufferVa;
+                set_.add(k_, {{&outBo, TegraGM20BSurfaceRead}, {&alias, TegraGM20BSurfaceRead}});
+                for (const Arena::View &v : views)
+                    addAlias(set_, k_, outBo, v.va);
+            }
             unparkResident = true;
             return true;
         }
@@ -82,7 +91,7 @@ bool Device::restoreKernelArenaOffLock(bool wasParked, Bo &oldBo, uint8_t *cpu, 
     if (!needFresh)
         return false;
     Bo fresh;
-    bool ok = k_.alloc(bytes, true, fresh, kind, kArenaGranule, false, false, false, va, true);
+    bool ok = k_.alloc(bytes, wc, fresh, kind, kArenaGranule, false, false, false, va, wc);
     ok = ok && (bufferVa == va || k_.bindAlias(fresh, bufferVa, kPteKindPitch));
     for (const Arena::View &v : views)
         ok = ok && k_.bindAlias(fresh, v.va, v.kind);
@@ -91,6 +100,13 @@ bool Device::restoreKernelArenaOffLock(bool wasParked, Bo &oldBo, uint8_t *cpu, 
     if (ok && k_.mapAt(fresh.token, bytes, uint64_t(uintptr_t(cpu)))) {
         fresh.cpu = cpu;
         fresh.mapped = bytes;
+        if (!wc) {
+            Bo alias = fresh;
+            alias.va = alias.vaBase = bufferVa;
+            set_.add(k_, {{&fresh, TegraGM20BSurfaceRead}, {&alias, TegraGM20BSurfaceRead}});
+            for (const Arena::View &v : views)
+                addAlias(set_, k_, fresh, v.va);
+        }
         outBo = fresh;
         if (oldBo.handle)
             k_.free(oldBo);
@@ -100,28 +116,42 @@ bool Device::restoreKernelArenaOffLock(bool wasParked, Bo &oldBo, uint8_t *cpu, 
     return false;
 }
 
-bool Device::purgeKernelArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index)
+bool Device::purgeKernelArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t index, bool explicitEmpty)
 {
     Arena &initial = arenas_[index];
+    const bool wc = initial.wc;
     const uint64_t bytes = initial.bytes;
+    const uint64_t bufferVa = initial.bufferVa;
+    const std::vector<Arena::View> views = initial.views;
     Bo bo = initial.bo;
     initial.bo = {};
-    retiring_.heapBytes.fetch_add(bytes, std::memory_order_relaxed);
+    (wc ? retiring_.heapBytes : retiring_.gpuHeapBytes).fetch_add(bytes, std::memory_order_relaxed);
     SWITCH_METAL_DIAGNOSTIC(stats.poolBytes -= bytes);
     l.unlock();
     bool parked = false;
-    if (bo.handle && k_.park(bo.handle, false) == KERN_SUCCESS) {
-        bo.parked = true;
-        bo.cpu = nullptr;
-        bo.mapped = 0;
-        parked = true;
+    if (bo.handle) {
+        if (!wc)
+            set_.remove(k_, {bo.handle});
+        if (k_.park(bo.handle, !wc) == KERN_SUCCESS) {
+            bo.parked = true;
+            bo.cpu = nullptr;
+            bo.mapped = 0;
+            parked = true;
+        } else if (!wc) {
+            Bo alias = bo;
+            alias.va = alias.vaBase = bufferVa;
+            set_.add(k_, {{&bo, TegraGM20BSurfaceRead}, {&alias, TegraGM20BSurfaceRead}});
+            for (const Arena::View &v : views)
+                addAlias(set_, k_, bo, v.va);
+        }
     }
-    retiring_.heapBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    (wc ? retiring_.heapBytes : retiring_.gpuHeapBytes).fetch_sub(bytes, std::memory_order_relaxed);
     l.lock();
     Arena &a = arenas_[index];
     if (parked) {
         a.bo = bo;
         a.boParked = true;
+        a.emptied = explicitEmpty;
         SWITCH_METAL_DIAGNOSTIC(stats.parkedHeaps++);
         SWITCH_METAL_DIAGNOSTIC(stats.parkedHeapBytes += bytes);
         SWITCH_METAL_DIAGNOSTIC(stats.heapParks++);
@@ -129,6 +159,7 @@ bool Device::purgeKernelArenaLocked(std::unique_lock<gm20b::Mutex> &l, uint32_t 
         a.bo = bo;
         a.purged = false;
         a.boParked = false;
+        a.emptied = false;
         purgedArenas_--;
         SWITCH_METAL_DIAGNOSTIC(stats.poolBytes += bytes);
     }

@@ -394,7 +394,11 @@ pub enum RuntimeFact {
     /// `layered` it writes `Layer` (the pass has at least two layers), and with `viewports` it
     /// writes `ViewportIndex` where it writes no viewport index of its own (a mapping offsets the
     /// viewport). Its plans state the variant the shape's amplification asks for.
-    AmplificationDraws { layered: bool, viewports: bool },
+    AmplificationDraws {
+        layered: bool,
+        viewports: bool,
+        instanced: bool,
+    },
     /// The vertex function was compiled under `VariantKey::viewport_compensation`
     /// (`LoweringInputs::viewport_compensation` of `depth`): it negates its position's `x` and,
     /// under `depth`, rewrites its depth and clips at Metal's planes by the draw's
@@ -691,6 +695,10 @@ pub enum RuntimeFact {
     /// no `PrecisionNote::DeviceNanEncoding` for these writes: the consumer announces it at a
     /// draw or dispatch whose heap holds such a texture.
     HeapHalfTexelWrites { stage: Stage, packed: bool },
+    /// The kernel was compiled under `VariantKey::mask_grid` (`LoweringInputs::mask_grid`):
+    /// `Dispatch::Threads` runs whole nominal threadgroups with `MultiRegion` 1 and masks
+    /// out-of-grid invocations against `DispatchRegion`'s `threads_per_grid`.
+    MaskGrid,
 }
 
 /// What one compile made of a slot of a `RuntimeFact::UniformViewRange`.

@@ -132,6 +132,7 @@ protected:
     {
         bt_links_reset();
         bt_requests_reset();
+        bt_rail_keys_reset();
     }
 };
 
@@ -318,6 +319,69 @@ TEST_F(Links, MalformedCompletedPackets)
     const uint8_t flagged[] = {0x01, 0x0b, 0x30, 0x02, 0x00};
     EXPECT_EQ(bt_links_completed(flagged, 5), 2);
     EXPECT_EQ(counts(0x000b).first, (Counts{0, 0, 2, 0}));
+}
+
+TEST_F(Links, RailKeySubstitutesStaleReplyAndClearsOnOtaNotification)
+{
+    const Bytes displayLeft = {0x48, 0xf1, 0xeb, 0xb6, 0xcf, 0x96};
+    const Bytes staleKey(16, 0x11);
+    const Bytes freshKey(16, 0x22);
+    const Bytes newerKey(16, 0x33);
+
+    bt_rail_key_set_display(displayLeft.data(), freshKey.data());
+
+    Bytes reply = cat(hciAddr(kLeft), staleKey);
+    EXPECT_EQ(bt_rail_key_patch(reply.data(), (uint32_t)reply.size()), 1);
+    EXPECT_EQ(Bytes(reply.begin() + 6, reply.end()), freshKey);
+
+    // Identical key is a no-op; unknown address or truncated parameters are untouched.
+    EXPECT_EQ(bt_rail_key_patch(reply.data(), (uint32_t)reply.size()), 0);
+    Bytes rightReply = cat(hciAddr(kRight), staleKey);
+    EXPECT_EQ(bt_rail_key_patch(rightReply.data(), (uint32_t)rightReply.size()), 0);
+    EXPECT_EQ(Bytes(rightReply.begin() + 6, rightReply.end()), staleKey);
+    EXPECT_EQ(bt_rail_key_patch(reply.data(), 21), 0);
+
+    // A second rail pairing updates the existing entry in place.
+    bt_rail_key_set_display(displayLeft.data(), newerKey.data());
+    EXPECT_EQ(bt_rail_key_patch(reply.data(), (uint32_t)reply.size()), 1);
+    EXPECT_EQ(Bytes(reply.begin() + 6, reply.end()), newerKey);
+
+    // An over-the-air Link Key Notification clears the rail cache so Settings pairing wins.
+    bt_rail_key_clear(hciAddr(kLeft).data());
+    Bytes otaReply = cat(hciAddr(kLeft), staleKey);
+    EXPECT_EQ(bt_rail_key_patch(otaReply.data(), (uint32_t)otaReply.size()), 0);
+    EXPECT_EQ(Bytes(otaReply.begin() + 6, otaReply.end()), staleKey);
+}
+
+TEST_F(Links, RailKeyTableEvictsOldestWhenFull)
+{
+    const Bytes key(16, 0x55);
+    const Bytes stale(16, 0xaa);
+    for (uint8_t i = 0; i < 9; ++i) {
+        const Bytes display = {0x48, 0xf1, 0xeb, 0xb6, 0x00, i};
+        bt_rail_key_set_display(display.data(), key.data());
+    }
+    Bytes evicted = cat({0x00, 0x00, 0xb6, 0xeb, 0xf1, 0x48}, stale);
+    EXPECT_EQ(bt_rail_key_patch(evicted.data(), (uint32_t)evicted.size()), 0);
+    Bytes kept = cat({0x08, 0x00, 0xb6, 0xeb, 0xf1, 0x48}, stale);
+    EXPECT_EQ(bt_rail_key_patch(kept.data(), (uint32_t)kept.size()), 1);
+    EXPECT_EQ(Bytes(kept.begin() + 6, kept.end()), key);
+}
+
+TEST_F(Links, AcceptedGamepadRecordedForConnectionCompleteRegardlessOfRequestedRole)
+{
+    note(hciAddr(kRight), 0x000508);
+    EXPECT_EQ(accept(kRight, 1), std::make_tuple(1, 0, 0x000508u));
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kRight).data()), 1);
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kRight).data()), 0);
+
+    note(hciAddr(kLeft), 0x000508);
+    EXPECT_EQ(accept(kLeft, 0), std::make_tuple(0, 0, 0u));
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kLeft).data()), 1);
+
+    note(hciAddr(kAirPods), 0x240418);
+    EXPECT_EQ(accept(kAirPods, 1), std::make_tuple(0, 1, 0u));
+    EXPECT_EQ(bt_take_accepted_gamepad(hciAddr(kAirPods).data()), 0);
 }
 
 }  // namespace

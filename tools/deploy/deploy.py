@@ -457,12 +457,7 @@ def _write_boot_entry(args: argparse.Namespace, fat: str, log: host.Log) -> None
         cards.sync_boot_entry(fat_root, args.boot_package, log)
 
 
-def _eject(card: cards.Card, target: object, log: host.Log) -> None:
-    container = host.container_on(target.identifier)
-    if container:
-        host.run('diskutil', 'unmountDisk', container['ContainerReference'], log=log, check=False)
-    host.run('diskutil', 'eject', card.disk, log=log)
-    log('ejected', card.disk)
+_eject = cards.eject
 
 
 def _located(args: argparse.Namespace) -> None:

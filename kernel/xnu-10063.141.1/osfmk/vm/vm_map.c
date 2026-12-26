@@ -116,6 +116,7 @@
 #include <vm/vm_shared_region.h>
 #include <vm/vm_map_store.h>
 #include <switch/prefetch_vm.h>
+#include <switch/tiled_fault.h>
 #include <switch/vm_protect.h>
 
 #include <san/kasan.h>
@@ -4980,6 +4981,9 @@ vm_map_enter_mem_object_helper(
 					result = KERN_MEMORY_ERROR;
 					break;
 				}
+			} else if (__improbable(!kernel_prefault &&
+			    target_map != kernel_map && target_map->pmap != kernel_pmap &&
+			    switch_vm_tiled_page_maybe(UPL_PHYS_PAGE(page_list, i)))) {
 			} else {
 				/*
 				 * If this function call failed, we should stop

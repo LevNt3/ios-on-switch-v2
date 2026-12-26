@@ -1,0 +1,62 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_test")
+load("//kernel/rules:package.bzl", "ios_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files(clang_tidy_clean = True)
+
+exports_files(["switch_ctl.entitlements"])
+
+ios_binary(
+    name = "switch-ctl",
+    srcs = [
+        "ctl_display.mm",
+        "ctl_hid.cpp",
+        "ctl_system.mm",
+        "switch_ctl.mm",
+    ],
+    out = "switch-ctl",
+    hdrs = [
+        "ctl_codec.h",
+        "ctl_display.h",
+        "ctl_hid.h",
+        "ctl_system.h",
+        "//drivers/SwitchTouch:SwitchHIDInjectABI.h",
+        "//drivers/TegraGM20B:TegraGM20BReadbackABI.h",
+    ],
+    copts = [
+        "-O2",
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I.",
+        "-fobjc-arc",
+        "-lc++",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "CoreGraphics",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "IOKit",
+        "-framework",
+        "IOSurface",
+        "-framework",
+        "ImageIO",
+    ],
+    entitlements = "switch_ctl.entitlements",
+    pagesize = "4096",
+    sign_identifier = "com.brunostjohn.switch.ctl",
+)
+
+host_test(
+    name = "ctl_codec_test",
+    srcs = [
+        "ctl_codec.h",
+        "ctl_codec_test.cpp",
+        "//drivers/SwitchTouch:SwitchHIDInjectABI.h",
+    ],
+)

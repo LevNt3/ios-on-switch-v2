@@ -10,7 +10,6 @@
 #include <random>
 
 #include "../standin_blend.h"
-#include "pack_source.h"
 #include "ycbcr_oracle.h"
 
 namespace {
@@ -104,21 +103,9 @@ int main(int argc, char **argv)
             return 2;
         }
         Gpu g;
-        g.dev = MTLCreateSystemDefaultDevice();
-        g.q = [g.dev newCommandQueue];
-        NSError *e = nil;
-        g.lib = [g.dev newLibraryWithSource:kDraws options:nil error:&e];
-        NSString *src = packSource(@(argv[1]), @"ycbcr_store.metal");
-        MTLCompileOptions *exact = [MTLCompileOptions new];
-        exact.mathMode = MTLMathModeSafe;
-        g.store = src ? [g.dev newLibraryWithSource:src options:exact error:&e] : nil;
-        if (!g.lib || !g.store) {
-            fprintf(stderr, "libraries: %s\n", e.localizedDescription.UTF8String);
-            return 1;
-        }
         uint16_t encode[gm20b::kYcbcrSrgbSteps + 1];
-        gm20b::ycbcrSrgbEncodeTable(kKnots, encode);
-        g.encode = [g.dev newBufferWithBytes:encode length:sizeof encode options:MTLResourceStorageModeShared];
+        if (!g.init(kDraws, @(argv[1]), encode))
+            return 1;
         const Config configs[] = {
             {540, '420v', nullptr}, {541, '422f', nullptr},       {543, 'x420', nullptr},       {544, 'xf22', nullptr},
             {500, '420v', nullptr}, {500, '420f', "ITU_R_709_2"}, {502, '422v', "ITU_R_2020"},  {505, 'x420', nullptr},
@@ -137,12 +124,7 @@ int main(int argc, char **argv)
         uint64_t oneOff = 0, codes = 0;
         for (const Config &c : configs) {
             Surface s = makeSurface(c);
-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(c.format)
-                                                                                         width:W
-                                                                                        height:H
-                                                                                     mipmapped:NO];
-            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-            id<MTLTexture> t = s.s ? [g.dev newTextureWithDescriptor:d iosurface:s.s plane:0] : nil;
+            id<MTLTexture> t = g.surfaceTarget(c, s.s);
             const char fc[5] = {char(c.fourcc >> 24), char(c.fourcc >> 16), char(c.fourcc >> 8), char(c.fourcc), 0};
             if (!t) {
                 printf("format %u over %s: not made\n", c.format, fc);

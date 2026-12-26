@@ -12,7 +12,12 @@ host_library(
     srcs = ["//drivers/TegraGM20BMetal/plan:srcs"],
     hdrs = ["//drivers/TegraGM20BMetal/plan:hdrs"],
     cxx_std = "c++17",
-    deps = ["//kits/SwitchGM20B:caps"],
+    visibility = ["//drivers/TegraGM20BMetal/test:__pkg__"],
+    deps = [
+        "//kits/SwitchGM20B:caps",
+        "//kits/SwitchGM20BEmit:emit",
+        "//kits/SwitchGM20BEmit:macros_h",
+    ],
 )
 
 # Recordings of real and synthetic frames, and a model of the barriers today's encode emits for a graph
@@ -58,6 +63,17 @@ host_test(
         "//drivers/TegraGM20BMetal/plan:predicates.tsv",
     ],
     deps = [":plan"],
+)
+
+host_test(
+    name = "plan_template_test",
+    srcs = ["plan_template_test.cpp"],
+    cxx_std = "c++17",
+    deps = [
+        ":fixtures",
+        ":plan",
+        "//kits/SwitchGM20BEmit/test:method_checks",
+    ],
 )
 
 host_test(

@@ -73,11 +73,13 @@ final class AstcLayoutRun {
     }
 
     static func descriptor(_ storage: MTLStorageMode) -> MTLTextureDescriptor {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .astc_4x4_ldr, width: grid.texelWidth, height: grid.texelHeight, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .astc_4x4_ldr,
+            grid.texelWidth,
+            grid.texelHeight,
+            usage: [.shaderRead],
+            storage: storage
         )
-        descriptor.usage = [.shaderRead]
-        descriptor.storageMode = storage
         return descriptor
     }
 

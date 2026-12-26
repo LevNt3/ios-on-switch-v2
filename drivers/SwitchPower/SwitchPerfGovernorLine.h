@@ -25,6 +25,8 @@ struct LineStats {
     uint64_t busySum, peakSum, allSum, efficiencySum;
     uint32_t windows, busyPeak, wakes;
     uint32_t topOneCore, topEfficiency;  // top-point windows one CPU alone made; that utility and background work made
+    uint32_t sfiWindows, sfiTransitions;
+    bool sfiActive;
 #endif
 };
 
@@ -34,13 +36,14 @@ struct LineTaken {
     uint64_t span, busySum, peakSum, allSum, efficiencySum;
     uint64_t residency[SWITCH_GOV_MAX_OPPS];
     uint32_t ups, downs, jumps, boosted, clamped, windows, busyPeak, wakes, topOneCore, topEfficiency;
+    uint32_t sfiWindows, sfiTransitions;
     unsigned lo, hi;
     bool boot;
 #endif
 };
 
 // The tick: one window's busy shares, against the share that jumps to the top point; the tick woke the owner.
-void lineWindow(LineStats *stats, const WindowBusy &busy, uint32_t upPermille);
+void lineWindow(LineStats *stats, const WindowBusy &busy, uint32_t upPermille, bool sfiActive);
 void lineWake(LineStats *stats);
 // The tick: the line is due; its windows and `gov`'s accounting published and started again.
 void linePublish(LineStats *stats, switch_gov *gov, uint64_t now);

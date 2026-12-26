@@ -142,11 +142,7 @@ struct HeapKindsScene: GPUScene {
     func cost(_ gpu: GPU, _ heap: MTLHeap, _ target: MTLTexture) async throws -> [String: Double] {
         let before = GM20BFacade.encodeProfile(of: gpu.device)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            let render = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let render = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target))!
             render.useHeap(heap, stages: .fragment)
             render.endEncoding()
         }
@@ -161,12 +157,7 @@ struct HeapKindsScene: GPUScene {
             return "-"
         case .depth:
             try await gpu.run { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.depthAttachment.texture = texture
-                pass.depthAttachment.loadAction = .clear
-                pass.depthAttachment.storeAction = .store
-                pass.depthAttachment.clearDepth = 0.25
-                commands.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+                commands.makeRenderCommandEncoder(descriptor: GPU.pass(depth: texture, clearDepth: 0.25))!.endEncoding()
             }
             let bytes = try await gpu.read(texture, bytesPerPixel: 4)
             let want = withUnsafeBytes(of: Float(0.25).bitPattern.littleEndian, Array.init)

@@ -681,6 +681,35 @@ memorystatus_warn_process(const proc_t p, __unused boolean_t is_active, __unused
 	return ret;
 }
 
+boolean_t
+switch_memorystatus_warn_proc_limit_ref(const proc_t p)
+{
+	pid_t pid = proc_getpid(p);
+	boolean_t ret = FALSE;
+	struct knote *kn = NULL;
+	int send_knote_count = 0;
+
+	memorystatus_klist_lock();
+
+	SLIST_FOREACH(kn, &memorystatus_klist, kn_selnext) {
+		proc_t knote_proc = knote_get_kq(kn)->kq_p;
+		if (proc_getpid(knote_proc) == pid &&
+		    (kn->kn_sfflags & NOTE_MEMORYSTATUS_PROC_LIMIT_WARN)) {
+			kn->kn_fflags = NOTE_MEMORYSTATUS_PROC_LIMIT_WARN;
+			send_knote_count++;
+		}
+	}
+
+	if (send_knote_count > 0) {
+		KNOTE(&memorystatus_klist, 0);
+		ret = TRUE;
+	}
+
+	memorystatus_klist_unlock();
+
+	return ret;
+}
+
 /*
  * Can only be set by the current task on itself.
  */
@@ -733,6 +762,20 @@ memorystatus_proc_flags_unsafe(void * v, boolean_t *is_dirty, boolean_t *is_dirt
 		*is_dirty_tracked = (p->p_memstat_dirty & P_DIRTY_TRACK) != 0;
 		*allow_idle_exit = (p->p_memstat_dirty & P_DIRTY_ALLOW_IDLE_EXIT) != 0;
 	}
+}
+
+/*
+ * Switch: sfi_thread_classify (<switch/sfi_overlay.h>), on every dispatch while a wait window is open and with no lock,
+ * as memorystatus_proc_flags_unsafe above: whether RunningBoard manages the process. A stale answer costs one SFI
+ * window.
+ */
+bool switch_memorystatus_managed_unsafe(void *v);
+bool
+switch_memorystatus_managed_unsafe(void *v)
+{
+	proc_t p = (proc_t)v;
+
+	return p != PROC_NULL && (p->p_memstat_state & P_MEMSTAT_MANAGED) != 0;
 }
 
 boolean_t

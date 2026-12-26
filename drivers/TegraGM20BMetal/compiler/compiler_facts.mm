@@ -245,11 +245,11 @@ int32_t makeFacts(const Prepared &p, const Libraries &libraries, std::string &en
         d.group_names = groupNames.data();
         d.group_count = groupNames.size();
         stageInputOf(p.request.kernel.stageIn, d);
-        uint32_t facts[3] = {};
+        uint32_t facts[4] = {};
         const bool made = nmb_offline_compute_pipeline_facts(&d, facts);
         if (!made)
             why = std::string("no compute prepare: ") + nmb_last_error();
-        entry = gm20b::encodeFactsEntry(p.content, made ? facts : nullptr, why);
+        entry = gm20b::encodeFactsEntry(p.content, made ? &facts : nullptr, why);
         return made ? TegraGM20BCompileMade : TegraGM20BCompileRefused;
     }
 }

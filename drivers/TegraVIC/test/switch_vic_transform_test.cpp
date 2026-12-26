@@ -8,10 +8,7 @@
 #define SWITCH_DCACHE_BARRIER()       ((void)0)
 #include "../SwitchVICTransform.cpp"
 #include "../SwitchVICTurn.cpp"
-
-struct SwitchVICMapping {
-    uint64_t address;
-};
+#include "switch_vic_test_common.h"
 
 namespace {
 OSObject inputObject, outputObject;
@@ -38,21 +35,6 @@ std::vector<std::string> refusals;
 extern "C" void switch_refusal(const char *, const char *reason, const char *, ...)
 {
     refusals.emplace_back(reason);
-}
-
-extern "C" const TegraVICTraits *tegra_vic_traits()
-{
-    return &kTegraVICTraits;
-}
-
-extern "C" uint64_t tegra_vic_config_address()
-{
-    return 0x80001000;
-}
-
-extern "C" uint64_t tegra_vic_filter_address()
-{
-    return 0x80002000;
 }
 
 extern "C" int tegra_gm20b_surface_layout(uint64_t pa, tgm_layout *out)
@@ -162,11 +144,6 @@ void switch_vic_mapping_release(SwitchVICMapping *mapping)
         --mappings;
         delete mapping;
     }
-}
-
-uint64_t switch_vic_mapping_address(const SwitchVICMapping *mapping)
-{
-    return mapping->address;
 }
 
 bool switch_vic_config_reserve(uint32_t count, uint8_t *slots, uint8_t **vas)

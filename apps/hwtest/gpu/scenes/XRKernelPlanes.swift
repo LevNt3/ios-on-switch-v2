@@ -32,11 +32,7 @@ struct XRKernelPlanes {
                 ],
             ])
         else { throw TestFailure("IOSurface creation failed") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: Self.format, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = usage
-        descriptor.storageMode = .shared
+        let descriptor = MTLTextureDescriptor.texture2D(Self.format, w, h, usage: usage, storage: .shared)
         guard
             let texture = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0

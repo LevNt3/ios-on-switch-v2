@@ -4157,6 +4157,7 @@ IOService::probeCandidates( OSOrderedSet * matches )
 		familyMatches = NULL;
 	}
 
+#if IOMATCHDEBUG
 	if ((debugFlags & kIOLogMatch) && iokit_print_verbose_match_logs && startDict != NULL) {
 		IOLog("%s(0x%qx): %u categories\n", getName(), getRegistryEntryID(), startList->getCount());
 		startDict->iterateObjects(^(const OSSymbol *key, OSObject *value) {
@@ -4176,6 +4177,7 @@ IOService::probeCandidates( OSOrderedSet * matches )
 			return false;
 		});
 	}
+#endif
 
 	// start the best (until success) of each category
 

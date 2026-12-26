@@ -8,6 +8,7 @@
 // (SwitchSocThermThrottle.h), both of which SC7 loses with the rest of SOC_THERM.
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <sys/sysctl.h>
 #include "../ArmGIC/SwitchInterrupts.h"
@@ -45,7 +46,9 @@ class SwitchSocTherm : public OSObject {
     // NOLINTNEXTLINE(misc-explicit-constructor): IOKit's structors macro declares the metaclass constructor
     OSDeclareDefaultStructors(SwitchSocTherm) IOWorkLoop *loop = nullptr;
     IOInterruptEventSource *source = nullptr;
+    IOSimpleLock *mmioLock = nullptr;
     volatile uint8_t *regs = nullptr;
+    bool interruptAttempted = false;
 
     struct {
         switch_soctherm_moved moved;
@@ -56,21 +59,27 @@ class SwitchSocTherm : public OSObject {
     bool unexpectedLogged = false, thermtripLogged = false, throttleLogged = false;
 
     static void fired(OSObject *owner, IOInterruptEventSource *, int);
+    void ensureInterruptLocked();
     void armThermtrip(volatile uint8_t *mapped);
     void armThrottle(volatile uint8_t *mapped);
+    static IOReturn attachAction(OSObject *owner, void *, void *, void *, void *);
     static IOReturn armAction(OSObject *owner, void *mapped, void *, void *, void *);
     static IOReturn listenAction(OSObject *owner, void *moved, void *ctx, void *added, void *);
+    static IOReturn unlistenAction(OSObject *owner, void *moved, void *ctx, void *, void *);
     void tell(unsigned group, int millic);
 
 public:
     static SwitchSocTherm *create();
+    void free() override;
+    void attachInterrupt();
     void arm(volatile uint8_t *mapped);
     bool listen(switch_soctherm_moved moved, void *ctx);
-
-    volatile uint8_t *armedRegs() const
-    {
-        return __atomic_load_n(&regs, __ATOMIC_ACQUIRE);
-    }
+    void unlisten(switch_soctherm_moved moved, void *ctx);
+    bool readGroup(unsigned group, int *millic) const;
+#if DEVELOPMENT || DEBUG
+    unsigned int gpuThrottleStatus() const;
+    bool readThrottleState(switch_soctherm_throttle_state *out) const;
+#endif
 };
 
 OSDefineMetaClassAndStructors(SwitchSocTherm, OSObject)
@@ -78,7 +87,6 @@ OSDefineMetaClassAndStructors(SwitchSocTherm, OSObject)
     namespace
 {
     SwitchSocTherm *gSocTherm;
-    IOWorkLoop *gSharedLoop;
 }  // namespace
 
 SwitchSocTherm *SwitchSocTherm::create()
@@ -86,30 +94,58 @@ SwitchSocTherm *SwitchSocTherm::create()
     auto *self = OSTypeAlloc(SwitchSocTherm);
     if (!self || !self->OSObject::init())
         goto fail;
-    if (IOWorkLoop *sharedLoop = __atomic_load_n(&gSharedLoop, __ATOMIC_ACQUIRE)) {
-        sharedLoop->retain();
-        self->loop = sharedLoop;
-    } else {
-        self->loop = IOWorkLoop::workLoop();
-    }
-    if (!self->loop)
+    self->mmioLock = IOSimpleLockAlloc();
+    self->loop = IOWorkLoop::workLoop();
+    if (!self->mmioLock || !self->loop)
         goto fail;
-    self->source = IOInterruptEventSource::interruptEventSource(self, &SwitchSocTherm::fired,
-                                                                switch_interrupt_nub(kThermIntid, false), 0);
-    if (!self->source || self->loop->addEventSource(self->source) != kIOReturnSuccess)
-        goto fail;
-    self->source->enable();
     return self;
 fail:
     IOLog("SwitchSocTherm: no work loop for the SOC_THERM interrupt; its temperature events are off\n");
-    if (self) {
-        if (self->source && self->loop)
-            self->loop->removeEventSource(self->source);
-        OSSafeReleaseNULL(self->source);
-        OSSafeReleaseNULL(self->loop);
-        self->release();
-    }
+    OSSafeReleaseNULL(self);
     return nullptr;
+}
+
+void SwitchSocTherm::free()
+{
+    if (source) {
+        source->disable();
+        if (loop)
+            loop->removeEventSource(source);
+        OSSafeReleaseNULL(source);
+    }
+    OSSafeReleaseNULL(loop);
+    if (mmioLock) {
+        IOSimpleLockFree(mmioLock);
+        mmioLock = nullptr;
+    }
+    OSObject::free();
+}
+
+void SwitchSocTherm::ensureInterruptLocked()
+{
+    if (source || interruptAttempted || !loop)
+        return;
+    interruptAttempted = true;
+    source = IOInterruptEventSource::interruptEventSource(this, &SwitchSocTherm::fired,
+                                                          switch_interrupt_nub(kThermIntid, false), 0);
+    if (!source || loop->addEventSource(source) != kIOReturnSuccess) {
+        IOLog("SwitchSocTherm: cannot attach the SOC_THERM interrupt; its temperature events are off\n");
+        OSSafeReleaseNULL(source);
+        return;
+    }
+    if (regs)
+        source->enable();
+}
+
+IOReturn SwitchSocTherm::attachAction(OSObject *owner, void *, void *, void *, void *)
+{
+    static_cast<SwitchSocTherm *>(owner)->ensureInterruptLocked();
+    return kIOReturnSuccess;
+}
+
+void SwitchSocTherm::attachInterrupt()
+{
+    loop->runAction(&SwitchSocTherm::attachAction, this);
 }
 
 void SwitchSocTherm::tell(unsigned group, int millic)
@@ -182,11 +218,19 @@ IOReturn SwitchSocTherm::armAction(OSObject *owner, void *mapped, void *, void *
 {
     auto *self = static_cast<SwitchSocTherm *>(owner);
     volatile uint8_t *regs = static_cast<volatile uint8_t *>(mapped);
-    __atomic_store_n(&self->regs, regs, __ATOMIC_RELEASE);
+    self->ensureInterruptLocked();
     if (regs) {
         self->armThermtrip(regs);
         self->armThrottle(regs);
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->mmioLock);
+        __atomic_store_n(&self->regs, regs, __ATOMIC_RELEASE);
+        IOSimpleLockUnlockEnableInterrupt(self->mmioLock, s);
     } else {
+        if (self->source)
+            self->source->disable();
+        const IOInterruptState s = IOSimpleLockLockDisableInterrupt(self->mmioLock);
+        __atomic_store_n(&self->regs, static_cast<volatile uint8_t *>(nullptr), __ATOMIC_RELEASE);
+        IOSimpleLockUnlockEnableInterrupt(self->mmioLock, s);
         // The wake's bring-up resets SOC_THERM next: the CPU's divider leaves its pulse skipper first, as at boot.
         switch_car_rmw(SWITCH_CAR_SUPER_CCLKG_DIVIDER, SWITCH_CAR_CDIV_USE_THERM, 0);
     }
@@ -197,12 +241,15 @@ IOReturn SwitchSocTherm::armAction(OSObject *owner, void *mapped, void *, void *
         centre(regs, group, millic);
         self->tell(group, millic);
     }
+    if (regs && self->source)
+        self->source->enable();
     return kIOReturnSuccess;
 }
 
 IOReturn SwitchSocTherm::listenAction(OSObject *owner, void *moved, void *ctx, void *added, void *)
 {
     auto *self = static_cast<SwitchSocTherm *>(owner);
+    self->ensureInterruptLocked();
     *static_cast<bool *>(added) = self->listenerCount < kListeners;
     if (self->listenerCount >= kListeners)
         return kIOReturnSuccess;
@@ -212,6 +259,59 @@ IOReturn SwitchSocTherm::listenAction(OSObject *owner, void *moved, void *ctx, v
         fn(ctx, static_cast<switch_soctherm_group>(group), groupMillic(self->regs, group));
     return kIOReturnSuccess;
 }
+
+IOReturn SwitchSocTherm::unlistenAction(OSObject *owner, void *moved, void *ctx, void *, void *)
+{
+    auto *self = static_cast<SwitchSocTherm *>(owner);
+    const auto fn = reinterpret_cast<switch_soctherm_moved>(moved);
+    unsigned out = 0;
+    for (unsigned i = 0; i < self->listenerCount; ++i) {
+        if (self->listeners[i].moved == fn && self->listeners[i].ctx == ctx)
+            continue;
+        self->listeners[out++] = self->listeners[i];
+    }
+    self->listenerCount = out;
+    return kIOReturnSuccess;
+}
+
+bool SwitchSocTherm::readGroup(unsigned group, int *millic) const
+{
+    if (group >= SWITCH_SOCTHERM_GROUPS || !mmioLock)
+        return false;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(mmioLock);
+    volatile uint8_t *mapped = __atomic_load_n(&regs, __ATOMIC_ACQUIRE);
+    const bool ok = mapped != nullptr;
+    if (ok)
+        *millic = groupMillic(mapped, group);
+    IOSimpleLockUnlockEnableInterrupt(mmioLock, s);
+    return ok;
+}
+
+#if DEVELOPMENT || DEBUG
+unsigned int SwitchSocTherm::gpuThrottleStatus() const
+{
+    if (!mmioLock)
+        return ~0u;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(mmioLock);
+    volatile uint8_t *mapped = __atomic_load_n(&regs, __ATOMIC_ACQUIRE);
+    const unsigned int value = mapped ? switch_mmio_read32(mapped, SWITCH_SOCTHERM_GPU_PSKIP_STATUS) : ~0u;
+    IOSimpleLockUnlockEnableInterrupt(mmioLock, s);
+    return value;
+}
+
+bool SwitchSocTherm::readThrottleState(switch_soctherm_throttle_state *out) const
+{
+    if (!mmioLock)
+        return false;
+    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(mmioLock);
+    volatile uint8_t *mapped = __atomic_load_n(&regs, __ATOMIC_ACQUIRE);
+    const bool ok = mapped != nullptr;
+    if (ok)
+        *out = switch_soctherm_throttle_read(mapped, switch_car_read(SWITCH_CAR_SUPER_CCLKG_DIVIDER));
+    IOSimpleLockUnlockEnableInterrupt(mmioLock, s);
+    return ok;
+}
+#endif
 
 void SwitchSocTherm::arm(volatile uint8_t *mapped)
 {
@@ -226,22 +326,20 @@ bool SwitchSocTherm::listen(switch_soctherm_moved moved, void *ctx)
     return added;
 }
 
-namespace {
-volatile uint8_t *armedSocTherm()
+void SwitchSocTherm::unlisten(switch_soctherm_moved moved, void *ctx)
 {
-    const SwitchSocTherm *socTherm = __atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE);
-    return socTherm ? socTherm->armedRegs() : nullptr;
+    loop->runAction(&SwitchSocTherm::unlistenAction, this, reinterpret_cast<void *>(moved), ctx);
 }
 
+namespace {
 #if DEVELOPMENT || DEBUG
 int throttleSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     char line[320] = "down";
-    if (volatile uint8_t *regs = armedSocTherm()) {
-        const switch_soctherm_throttle_state state =
-            switch_soctherm_throttle_read(regs, switch_car_read(SWITCH_CAR_SUPER_CCLKG_DIVIDER));
+    const SwitchSocTherm *socTherm = __atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE);
+    switch_soctherm_throttle_state state = {};
+    if (socTherm && socTherm->readThrottleState(&state))
         switch_soctherm_throttle_format(&state, line, sizeof(line));
-    }
     return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -249,6 +347,8 @@ struct sysctl_oid gThrottleOid;
 
 void registerThrottleSysctl()
 {
+    if (gThrottleOid.oid_name)
+        return;
     switch_sysctl_oid(&gThrottleOid, &sysctl__kern_children, "switch_soctherm",
                       static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED), throttleSysctl, "A",
                       "SOC_THERM's hardware throttle: its vectors, the CPU and GPU throttle now, heavy entries and OC "
@@ -268,6 +368,7 @@ SwitchSocTherm *shared()
     if (!fresh)
         return nullptr;
     if (__atomic_compare_exchange_n(&gSocTherm, &none, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        fresh->attachInterrupt();
 #if DEVELOPMENT || DEBUG
         registerThrottleSysctl();
 #endif
@@ -284,18 +385,13 @@ extern "C" void switch_soctherm_armed(volatile unsigned char *regs)
         socTherm->arm(regs);
 }
 
-void switch_soctherm_use_workloop(IOWorkLoop *workLoop)
-{
-    __atomic_store_n(&gSharedLoop, workLoop, __ATOMIC_RELEASE);
-}
+void switch_soctherm_use_workloop(IOWorkLoop *)
+{}
 
 extern "C" int switch_soctherm_read(enum switch_soctherm_group group, int *millic)
 {
-    volatile uint8_t *regs = armedSocTherm();
-    if (!regs || group >= SWITCH_SOCTHERM_GROUPS)
-        return -1;
-    *millic = groupMillic(regs, group);
-    return 0;
+    const SwitchSocTherm *socTherm = __atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE);
+    return socTherm && socTherm->readGroup(group, millic) ? 0 : -1;
 }
 
 extern "C" int switch_soctherm_listen(switch_soctherm_moved moved, void *ctx)
@@ -304,10 +400,16 @@ extern "C" int switch_soctherm_listen(switch_soctherm_moved moved, void *ctx)
     return socTherm && socTherm->listen(moved, ctx) ? 0 : -1;
 }
 
+extern "C" void switch_soctherm_unlisten(switch_soctherm_moved moved, void *ctx)
+{
+    if (SwitchSocTherm *socTherm = __atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE))
+        socTherm->unlisten(moved, ctx);
+}
+
 #if DEVELOPMENT || DEBUG
 extern "C" unsigned int switch_soctherm_gpu_throttle_status(void)
 {
-    volatile uint8_t *regs = armedSocTherm();
-    return regs ? switch_mmio_read32(regs, SWITCH_SOCTHERM_GPU_PSKIP_STATUS) : ~0u;
+    const SwitchSocTherm *socTherm = __atomic_load_n(&gSocTherm, __ATOMIC_ACQUIRE);
+    return socTherm ? socTherm->gpuThrottleStatus() : ~0u;
 }
 #endif

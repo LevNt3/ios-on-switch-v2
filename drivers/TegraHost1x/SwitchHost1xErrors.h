@@ -81,8 +81,10 @@ template <class Registers> struct Unit {
     // its illegal opcode unmasked again.
     void rearm(Registers &r, uint32_t channel)
     {
+        if (channel >= kChannels)
+            return;
         const uint32_t bit = 1u << channel;
-        if (channel >= kChannels || !(masked & bit))
+        if (!(masked & bit))
             return;
         masked &= ~bit;
         r.write(kHintStatusExt, bit);
@@ -96,6 +98,7 @@ template <class Registers> struct Unit {
 void switch_host1x_errors_start(IOWorkLoop *loop, volatile uint8_t *sync);
 // SC7: off before the sync unit powers down, configured and on again once it is back and the channels programmed.
 void switch_host1x_errors_stop();
+void switch_host1x_errors_drain();
 void switch_host1x_errors_resume();
 #endif
 

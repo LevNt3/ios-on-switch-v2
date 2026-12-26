@@ -2,42 +2,17 @@
 
 #include "../a64x/a64x.h"
 #include "macho.h"
+#include "macho_util.h"
 
-#include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define PAGE              4096u
 #define MH_DYLIB_IN_CACHE 0x80000000u
 #define WORDS             (PAGE / 4)
-
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, 4);
-    return v;
-}
-
-static uint64_t rd64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, 8);
-    return v;
-}
-
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
-{
-    if (err && errlen) {
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(err, errlen, fmt, ap);
-        va_end(ap);
-    }
-    return -1;
-}
+#define rd32              a64x_rd32
+#define rd64              a64x_rd64
+#define fail              a64x_fail
 
 int a64x_plan_open(const uint8_t *buf, size_t size, struct a64x_plan *p, char *err, size_t errlen)
 {

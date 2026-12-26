@@ -166,6 +166,10 @@ static inline void tgm_layout_read(const struct tgm_layout *l, const uint8_t *ti
 int tegra_gm20b_surface_layout(uint64_t pa, struct tgm_layout *out);
 uint32_t tegra_gm20b_surface_kind(uint64_t pa);
 int tegra_gm20b_surface_compressed(uint64_t pa);
+int tegra_gm20b_surface_query(uint64_t pa, struct tgm_layout *layout, int *compressed);
+int tegra_gm20b_surface_held_info(const void *hold, struct tgm_layout *layout, int *compressed);
+void *tegra_gm20b_surface_hold_info(uint64_t pa, int *tiled, struct tgm_layout *layout,
+				    int *compressed);
 void tegra_gm20b_set_external_scanout(int active);
 int tegra_gm20b_external_scanout(void);
 

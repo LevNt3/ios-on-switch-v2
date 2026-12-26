@@ -77,9 +77,7 @@ struct StitchedLibraryTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         guard let add = gpu.library.makeFunction(name: "stitch_add"),
               let mul = gpu.library.makeFunction(name: "stitch_mul")
@@ -92,7 +90,12 @@ struct StitchedLibraryTest: HWTest {
         )
         let descriptor = MTLStitchedLibraryDescriptor()
         descriptor.functionGraphs = [
-            MTLFunctionStitchingGraph(functionName: "stitch_madd", nodes: [sum], outputNode: product, attributes: []),
+            MTLFunctionStitchingGraph(
+                functionName: "stitch_madd",
+                nodes: [sum],
+                outputNode: product,
+                attributes: []
+            ),
         ]
         descriptor.functions = [add, mul]
 

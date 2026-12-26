@@ -1,0 +1,63 @@
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//translate/arm64e/native:defs.bzl", "a64x_dsc_splice", "a64x_splice_host_test")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+_LIBSQLITE = "/usr/lib/libsqlite3.dylib"
+
+a64x_dsc_splice(
+    name = "sqlite",
+    srcs = [
+        "sqlite_core.c",
+        "sqlite_mutex.S",
+    ],
+    copts = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    entries = [
+        _LIBSQLITE + " - 19e86394c 39800008 _switch_sqlite3_get_varint",
+        _LIBSQLITE + " - 19e883794 d503237f _switch_sqlite3_nocase_collating",
+        _LIBSQLITE + " - 19e8cad68 d503237f _switch_sqlite3_mutex_enter",
+        _LIBSQLITE + " - 19e8cae0c d503237f _switch_sqlite3_mutex_try",
+        _LIBSQLITE + " - 19e8cae48 f9400400 _switch_sqlite3_mutex_leave",
+        _LIBSQLITE + " - 19e8d9dc0 b40000a3 _switch_sqlite3_wal_checksum",
+        _LIBSQLITE + " - 19e8df210 aa0003e8 _switch_sqlite3_atoi64",
+        _LIBSQLITE + " - 19e8e0c5c f101fc3f _switch_sqlite3_put_varint",
+        _LIBSQLITE + " - 19e8e5d74 d503237f _switch_sqlite3_put_varint64",
+        _LIBSQLITE + " - 19e8ebc3c 39400029 _switch_sqlite3_hash_find",
+        _LIBSQLITE + " - 19e8f8a4c f9400008 _switch_sqlite3_utf8_read",
+        _LIBSQLITE + " - 19e98d1a4 39c00009 _switch_sqlite3_get_varint",
+        _LIBSQLITE + " _sqlite3_initialize 0 d503237f _switch_sqlite3_initialize",
+        _LIBSQLITE + " _sqlite3_stricmp 0 b4000240 _switch_sqlite3_stricmp",
+        _LIBSQLITE + " _sqlite3_strnicmp 0 d503237f _switch_sqlite3_strnicmp",
+    ],
+    imports = [
+        "_dsc_sqlite3_initialize_slow " + _LIBSQLITE + " _sqlite3_initialize 0 d503237f 4",
+        "_dsc_sqlite3_is_init " + _LIBSQLITE + " - 1ede19894 0 0",
+        "_dsc_sqlite3_misuse_log " + _LIBSQLITE + " - 19e89ee40 aa0003e1 0",
+        "_dsc_sqlite3_mutex_enter_slow " + _LIBSQLITE + " - 19e8cad6c a9be4ff4 0",
+        "_dsc_sqlite3_stub_oul_lock_opts " + _LIBSQLITE + " - 1a00e8220 b0f639b0 0",
+        "_dsc_sqlite3_stub_oul_unlock " + _LIBSQLITE + " - 1a00dc760 b0f63a10 0",
+        "_dsc_sqlite3_stub_ourl_lock " + _LIBSQLITE + " - 1a00e4e20 d0f639d0 0",
+        "_dsc_sqlite3_stub_ourl_unlock " + _LIBSQLITE + " - 1a00e4e30 f0f639d0 0",
+    ],
+    inplace = [
+        # openDatabase: default WAL auto-checkpoint 1000 -> 4000 pages (mov w1, #1000 -> mov w1, #4000).
+        _LIBSQLITE + " - 19e82a73c 0 52807d01 5281f401",
+        # unixSync: F_FULLFSYNC (51) -> F_BARRIERFSYNC (85) so fullfsync uses SwitchSD ordered barriers.
+        _LIBSQLITE + " - 19e87a38c 0 52800669 52800aa9",
+        # WAL/persist sync helper: F_FULLFSYNC (51) -> F_BARRIERFSYNC (85).
+        _LIBSQLITE + " - 19e8d0890 0 52800669 52800aa9",
+    ],
+)
+
+a64x_splice_host_test(
+    name = "sqlite_test",
+    srcs = ["sqlite_test.cpp"],
+    data = [":sqlite"],
+)

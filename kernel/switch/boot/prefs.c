@@ -82,6 +82,14 @@ static enum switch_prefs_result drop_binary(uint8_t *plist, size_t length, const
     return SWITCH_PREFS_DROPPED;
 }
 
+static size_t skip_space(const uint8_t *text, size_t length, size_t at)
+{
+    while (at < length && (text[at] == ' ' || text[at] == '\t' || text[at] == '\n' || text[at] == '\r')) {
+        ++at;
+    }
+    return at;
+}
+
 static enum switch_prefs_result drop_xml(uint8_t *plist, size_t *length, const char *const *keys, size_t count)
 {
     static const char *const values[] = {"<true/>", "<false/>"};
@@ -97,11 +105,12 @@ static enum switch_prefs_result drop_xml(uint8_t *plist, size_t *length, const c
         memcpy(tag + 5, keys[k], name);
         memcpy(tag + 5 + name, "</key>", 6);
         for (size_t at = find(plist, n, 0, tag, size); at < n; at = find(plist, n, at, tag, size)) {
+            const size_t val_at = skip_space(plist, n, at + size);
             size_t span = 0;
             for (size_t v = 0; v < sizeof(values) / sizeof(values[0]) && !span; ++v) {
                 const size_t value = strlen(values[v]);
-                if (n - at - size >= value && !memcmp(plist + at + size, values[v], value)) {
-                    span = size + value;
+                if (n - val_at >= value && !memcmp(plist + val_at, values[v], value)) {
+                    span = val_at - at + value;
                 }
             }
             if (!span) {
@@ -310,14 +319,6 @@ struct prefs_value {
     int64_t value;
 };
 
-static size_t skip_space(const uint8_t *text, size_t length, size_t at)
-{
-    while (at < length && (text[at] == ' ' || text[at] == '\t' || text[at] == '\n' || text[at] == '\r')) {
-        ++at;
-    }
-    return at;
-}
-
 static bool starts(const uint8_t *text, size_t length, size_t at, const char *with)
 {
     const size_t size = strlen(with);
@@ -396,9 +397,41 @@ static bool holds_one(const uint8_t *plist, size_t length, const struct bplist *
            got.value == want.value;
 }
 
-bool switch_prefs_holds(const uint8_t *plist, size_t length, const char *ours, size_t ours_length)
+static bool forbids_one(const uint8_t *plist, size_t length, const struct bplist *b, const struct top_dict *d,
+                        const char *key)
 {
-    if (!plist || !ours) {
+    struct prefs_value got;
+    if (b) {
+        const size_t rs = b->ref_size;
+        const uint8_t *keys = plist + d->at + d->header, *values = keys + (size_t)d->entries * rs;
+        for (uint64_t i = 0; i < d->entries; ++i) {
+            if (key_is(b, be(keys + i * rs, rs), key) &&
+                (!binary_value(b, be(values + i * rs, rs), &got) || got.integer || got.value != 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    char tag[96];
+    const size_t name = strlen(key), size = name + 11;
+    if (size > sizeof(tag)) {
+        return false;
+    }
+    memcpy(tag, "<key>", 5);
+    memcpy(tag + 5, key, name);
+    memcpy(tag + 5 + name, "</key>", 6);
+    for (size_t at = find(plist, length, 0, tag, size); at < length; at = find(plist, length, at + size, tag, size)) {
+        if (!xml_value(plist, length, at + size, &got) || got.integer || got.value != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool switch_prefs_policy_holds(const uint8_t *plist, size_t length, const char *ours, size_t ours_length,
+                               const char *const *not_true, size_t not_true_count)
+{
+    if (!plist || !ours || (not_true_count && !not_true)) {
         return false;
     }
     struct bplist binary = {0};
@@ -408,6 +441,7 @@ bool switch_prefs_holds(const uint8_t *plist, size_t length, const char *ours, s
     if (is_binary ? !read_binary(plist, length, &binary, &dict) : find(plist, head, 0, "<plist", 6) >= head) {
         return false;
     }
+    const struct bplist *b = is_binary ? &binary : NULL;
     const uint8_t *text = (const uint8_t *)ours;
     size_t keys = 0;
     for (size_t at = find(text, ours_length, 0, "<key>", 5); at < ours_length;
@@ -420,13 +454,26 @@ bool switch_prefs_holds(const uint8_t *plist, size_t length, const char *ours, s
         }
         memcpy(key, text + name, close - name);
         key[close - name] = '\0';
-        if (!holds_one(plist, length, is_binary ? &binary : NULL, &dict, key, want)) {
+        if (!holds_one(plist, length, b, &dict, key, want)) {
             return false;
         }
         ++keys;
         at = close + 6;
     }
-    return keys != 0;
+    if (!keys) {
+        return false;
+    }
+    for (size_t i = 0; i < not_true_count; ++i) {
+        if (!not_true[i] || !forbids_one(plist, length, b, &dict, not_true[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool switch_prefs_holds(const uint8_t *plist, size_t length, const char *ours, size_t ours_length)
+{
+    return switch_prefs_policy_holds(plist, length, ours, ours_length, NULL, 0);
 }
 
 size_t switch_prefs_add_room(size_t length)

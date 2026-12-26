@@ -4,6 +4,7 @@
 // queue heads stayed parked and for what, and where a waitUntilScheduled's time went. Counters are summed by the threads
 // that meet the events and taken by the rates timer.
 #pragma once
+#include "stats.h"
 #include <atomic>
 #include <cstdint>
 
@@ -26,7 +27,7 @@ enum class EarlyOutcome : uint8_t {
 
 }  // namespace gm20b
 
-#if (!defined(SWITCH_DEBUG) || SWITCH_DEBUG) && defined(SWITCH_STATS_GPU) && SWITCH_STATS_GPU
+#if SWITCH_METAL_STATS
 namespace gm20b {
 
 // A render pass as the recording thread opened it

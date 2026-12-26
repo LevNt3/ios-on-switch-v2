@@ -81,6 +81,61 @@ public:
         dropTokens();
     }
 
+    template <class EventWaits> int checkEventWaits(EventWaits *batch, uint32_t needed, bool *capture) const
+    {
+        *capture = false;
+        for (uint32_t i = 0; i < needed; ++i) {
+            const int covered = switch_gpu_event_waits_covers_token(batch, &tokens[i]);
+            if (covered < 0)
+                return covered;
+            *capture |= covered == 0;
+        }
+        return 0;
+    }
+
+    template <class EventWaits> int mergeInferredWaits(uint32_t needed, EventWaits **batch, bool *owned = nullptr)
+    {
+        EventWaits *inferred = nullptr;
+        int error = switch_gpu_event_waits_prepare_tokens(tokens, needed, &inferred);
+        dropTokens();
+        if (!error && !*batch) {
+            error = switch_gpu_event_waits_prepare(nullptr, 0, batch);
+            if (owned)
+                *owned = error == 0;
+        }
+        if (!error && inferred)
+            error = switch_gpu_event_waits_merge_uncommitted(*batch, inferred);
+        switch_gpu_event_waits_abort(&inferred);
+        return error;
+    }
+
+    template <class Producers> int classify(uint32_t needed, Producers &producers, bool *bridgeRequired)
+    {
+        *bridgeRequired = false;
+        for (uint32_t i = 0; i < needed; ++i) {
+            auto &dependency = tokens[i];
+            const int physical = switch_gpu_backing_token_physical_status(&dependency, 0);
+            const int ready = physical < 0 ? physical : switch_gpu_backing_token_external_status(&dependency);
+            if (ready == 1) {
+                dependency = {};
+                continue;
+            }
+            if (!ready && producers.add(dependency))
+                continue;
+            if (!ready &&
+                (dependency.engine == SWITCH_GPU_ENGINE_GM20B || dependency.engine == SWITCH_GPU_ENGINE_PROMISE)) {
+                const int cov = covered(dependency);
+                if (cov >= 0) {
+                    *bridgeRequired |= cov == 0;
+                    continue;
+                }
+                return cov;
+            }
+            return ready < 0 ? ready : -95;
+        }
+        return 0;
+    }
+
     int submitBridge()
     {
         return submitWith(switch_gpu_bridge_submit);

@@ -74,6 +74,7 @@ class Volume:
         self.root = struct.unpack_from('<Q', sb, SB_ROOT_TREE)[0]
         omap = struct.unpack_from('<Q', sb, SB_OMAP)[0]
         self.objects = {} if self.physical else self.container.omap_latest(omap, apfs.object_header(sb)[1])
+        self._cached_nodes: list[tuple[int, bytes]] | None = None
 
     def _node(self, oid: int, physical: bool) -> tuple[int, bytes]:
         paddr = oid if physical else self.objects.get(oid)
@@ -104,26 +105,34 @@ class Volume:
             if v_off != BTOFF_INVALID:
                 yield keys + k_off, k_len, values_end - v_off, v_len
 
-    def _nodes(self) -> Iterator[tuple[int, bytes]]:
+    def _load_tree(self) -> list[tuple[int, bytes]]:
+        if self._cached_nodes is not None:
+            return self._cached_nodes
         root = self._node(self.root, self.physical)
         # A hashed (sealed) tree names each child by its oid less the root's, beside the hash that binds it.
         base = self.root if struct.unpack_from('<H', root[1], 32)[0] & BTNODE_HASHED else 0
+        nodes: list[tuple[int, bytes]] = []
         pending = [(root, 0)]
         while pending:
             (paddr, node), depth = pending.pop()
             if depth > MAX_DEPTH:
                 raise apfs.ApfsError('file-system tree too deep')
-            yield paddr, node
+            nodes.append((paddr, node))
             if struct.unpack_from('<H', node, 34)[0]:
                 children = [struct.unpack_from('<Q', node, v)[0] for _, _, v, _ in self._entries(node)]
                 pending += [(self._node(base + child, self.physical), depth + 1) for child in children]
+        self._cached_nodes = nodes
+        return nodes
+
+    def _nodes(self) -> Iterator[tuple[int, bytes]]:
+        return iter(self._load_tree())
 
     def _leaves(self) -> Iterator[tuple[int, bytes]]:
-        return ((paddr, node) for paddr, node in self._nodes() if struct.unpack_from('<H', node, 34)[0] == 0)
+        return ((paddr, node) for paddr, node in self._load_tree() if struct.unpack_from('<H', node, 34)[0] == 0)
 
     def tree_bytes(self) -> int:
         """Return what the volume's file-system tree takes: its nodes, in blocks."""
-        return sum(1 for _ in self._nodes()) * self.container.block_size
+        return len(self._load_tree()) * self.container.block_size
 
     def _inode_records(self) -> Iterator[tuple[int, int, bytes, int, int]]:
         """(inode number, block, node, value offset, value length) of every inode record."""
@@ -159,8 +168,13 @@ class Volume:
         missing = sorted(set(wanted) - seen)
         if missing:
             raise apfs.ApfsError(f'no inode {missing[0]} in the volume ({len(missing)} missing)')
+        written: dict[int, bytes] = {}
         for paddr, block in changed.items():
-            self.container.write(paddr, apfs.with_checksum(bytes(block)))
+            sealed_block = apfs.with_checksum(bytes(block))
+            self.container.write(paddr, sealed_block)
+            written[paddr] = sealed_block
+        if written and self._cached_nodes is not None:
+            self._cached_nodes = [(paddr, written.get(paddr, node)) for paddr, node in self._cached_nodes]
         os.fsync(self.container.fd)
         return len(seen)
 

@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "../TegraGM20B/TegraGM20BLayout.h"
+#include "SwitchVICProbeCommon.h"
 #include "TegraVICCompose.h"
 
 #define SWITCH_VIC_COMPOSE_PROBE_MAGIC 0x56434d50u  // 'VCMP'
@@ -330,13 +331,7 @@ inline bool expected(const Case &c, Model m, uint32_t x, uint32_t y, Rgba &out)
 
 inline uint32_t distance(const Rgba &want, uint32_t got)
 {
-    uint32_t most = 0;
-    const uint32_t channel[4] = {(got >> 16) & 0xff, (got >> 8) & 0xff, got & 0xff, got >> 24};
-    for (uint32_t i = 0; i < 4; i++) {
-        const uint32_t d = channel[i] > want.c[i] ? channel[i] - want.c[i] : want.c[i] - channel[i];
-        most = d > most ? d : most;
-    }
-    return most;
+    return switch_vic_probe_pixel_distance(packed(want), got);
 }
 
 // Where the destination's pixel (x, y) is in buffer 1.
@@ -388,11 +383,7 @@ inline bool clean(const SwitchVICComposeResult &r)
 
 inline void summarise(SwitchVICComposeProbeReply *reply)
 {
-    reply->cleanCases = 0;
-    for (uint32_t i = 0; i < reply->count; i++)
-        if (clean(reply->results[i]))
-            reply->cleanCases |= 1u << i;
-    reply->controlsClean = reply->cleanCases & 1u;
+    switch_vic_probe_summarise(reply, 1u, clean);
 }
 
 }  // namespace switch_vic_compose_probe

@@ -46,30 +46,20 @@ public struct P3YcbcrStoreTest: HWTest {
     public static let width = 64, height = 16
 
     public func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for c in Self.cases {
-            do {
-                let buffer = try await Self.stored(gpu, c)
-                let off = YcbcrTargetTest.mismatches(buffer, Self.expected(c), wide: c.tenBit)
-                metrics.set("\(c.format)_luma_off", off[0])
-                metrics.set("\(c.format)_chroma_off", off[1])
-                metrics.set("\(c.format)_texel0", Self.texel0(buffer, c).map(String.init).joined(separator: "/"))
-                checks.append(("\(c.format): every code Metal's", off == [0, 0]))
-            } catch {
-                checks.append(("\(c.format): \(error)", false))
+        try await FacadeRun.judged { gpu, metrics, checks in
+            for c in Self.cases {
+                do {
+                    let buffer = try await Self.stored(gpu, c)
+                    let off = YcbcrTargetTest.mismatches(buffer, Self.expected(c), wide: c.tenBit)
+                    metrics.set("\(c.format)_luma_off", off[0])
+                    metrics.set("\(c.format)_chroma_off", off[1])
+                    metrics.set("\(c.format)_texel0", Self.texel0(buffer, c).map(String.init).joined(separator: "/"))
+                    checks.append(("\(c.format): every code Metal's", off == [0, 0]))
+                } catch {
+                    checks.append(("\(c.format): \(error)", false))
+                }
             }
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     /// p3storeoracle.mm's floats: std::mt19937(7)'s outputs % 4096 / 4095, four a texel
@@ -122,10 +112,7 @@ public struct P3YcbcrStoreTest: HWTest {
         else { throw TestFailure("no surface") }
         IOSurfaceSetValue(surface, "IOSurfaceYCbCrMatrix" as CFString, "P3_D65" as CFString)
         YcbcrTargetTest.scribble(buffer, seed: 0)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: width, height: height, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
+        let descriptor = MTLTextureDescriptor.texture2D(format, width, height, usage: [.renderTarget, .shaderRead])
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no texture")
         }
@@ -133,17 +120,11 @@ public struct P3YcbcrStoreTest: HWTest {
         let data = try gpu.buffer(values)
         var rowTexels = UInt32(width)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(texture, load: .dontCare))!
             encoder.setRenderPipelineState(state)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentBuffer(data, offset: 0, index: 0)
             encoder.setFragmentBytes(&rowTexels, length: 4, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         return buffer

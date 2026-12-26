@@ -22,6 +22,7 @@
 // submission) or their cancel releases.
 #pragma once
 #include "TegraGM20BABI.h"
+#include "TegraGM20BCdeABI.h"
 #include "TegraGM20BClockABI.h"
 #include "TegraGM20BCompilerABI.h"
 #include "TegraGM20BFencePageABI.h"
@@ -34,6 +35,8 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +59,11 @@ inline void (*checkJob)(const uint32_t *words, const TegraGM20BAbiPush *pushes, 
 // Each call as it arrives, before the model takes it and outside callLock: a test holds one open there while others go on,
 // or answers it (anything but KERN_SUCCESS)
 inline std::atomic<int (*)(uint32_t method, const void *input)> arriving{nullptr};
+// Each call as the model has answered it, on the thread that made it
+inline std::atomic<void (*)(uint32_t method)> returning{nullptr};
+// A completed job's signal of `value` on the event imported from `port`: the kernel raises the event itself, which
+// the model leaves to a test that has one (kernel_event_signals.h). Process-long once set: clearHooks leaves it.
+inline std::atomic<void (*)(uint32_t port, uint64_t value)> signalled{nullptr};
 
 enum class ParkState : uint8_t {
     Live = 0,
@@ -80,6 +88,7 @@ struct BoVmBacking {
 
 struct BoState {
     bool import = false, cached = false, cpuReached = false;
+    uint32_t cpuLeases = 0;
     bool hostWritten = false;         // a CPU write lease released on it since a job last named it
     uint32_t set = 0;                 // the set it is a member of, 0: none
     uint64_t address = 0, bytes = 0;  // an import's host range (or BoAlloc bytes)
@@ -102,8 +111,10 @@ struct Job {
     std::vector<TegraGM20BAbiSurfaceUse> uses;
     uint32_t flags = 0;           // TegraGM20BAbiJob.flags
     std::vector<uint32_t> words;  // its pushes' method stream, in push order, where the model's memory holds them
-    std::vector<TegraGM20BAbiPush> pushes;  // a SubmitJob's GP entries
-    bool hostWritten = false;               // the kernel drops the GPU L2's lines before the job (gpu_exec.c)
+    std::vector<TegraGM20BAbiPush> pushes;       // a SubmitJob's GP entries
+    bool hostWritten = false;                    // the kernel drops the GPU L2's lines before the job (gpu_exec.c)
+    std::vector<TegraGM20BAbiEventUse> signals;  // the event signals it carries, released into a word or not
+    std::vector<TegraGM20BAbiJobZbcEntry> zbc;
 };
 
 struct Slot {
@@ -217,6 +228,7 @@ struct Model {
     bool inFlight = false;  // jobs run until a kill
     // A test's GPU: each job is in flight until it ran, and a WaitFence on it waits up to then (false: it timed out)
     std::function<void()> jobAdded;
+    std::function<void()> afterSubmitJob;
     std::function<void(const TegraGM20BAbiBindOp &op)> bound;  // each VmBind's op, as the kernel takes it
     std::function<bool(uint32_t channel, uint32_t seqno)> blockUntil;
     // the shader compiler broker (SwitchGpuShaderCompiler.cpp): none while its info flags are 0; each compile's answer is
@@ -310,6 +322,7 @@ struct Model {
         uint32_t status = TegraGM20BPackStatusReady;
         int error = KERN_SUCCESS;
         bool allowCpuWire = true;
+        bool cpuWireSplit = true;
         uint64_t gpuVa = TGM_PACK_WINDOW_VA;
         uint64_t cpuAddress = 0;
         uint64_t tier0HeapBytes = 0;
@@ -331,6 +344,7 @@ struct Model {
     PackImageConfig packImage;
     std::vector<PackImageCall> packImageCalls;
     uint64_t packMappedVa = 0, packMappedBytes = 0;
+    bool packCpuWired = false;
     // A test's answer to a method the model does not implement, its reply written into `output`; unset, every such
     // method is refused kIOReturnUnsupported, as a kernel without the feature refuses it (ZcullInfo: no zcull RAM)
     std::function<kern_return_t(uint32_t method, void *output)> otherMethod;
@@ -344,6 +358,7 @@ struct Model {
     bool priorityCritical = false;
     bool channelProgress = true;
     bool sameUses = true;
+    bool jobZbc = true;
     uint64_t bindGen = 1, boGen = 1;
     unsigned sameUseHits = 0, sameUseMisses = 0;
     unsigned creates = 0, destroys = 0, staleReads = 0, cpuAcquireCalls = 0;
@@ -356,6 +371,16 @@ struct Model {
     std::map<uint64_t, uint32_t> events;  // handle: the port imported
     uint64_t nextEvent = 1;
     std::vector<uint64_t> eventWords;  // EventWord's handles, in order
+
+    // Under callLock, before the job's fence completes: a signal is the kernel's to deliver, and the command buffer
+    // that keeps the event alive completes on the fence
+    void signalsCompleted(const Job &job)
+    {
+        const auto deliver = signalled.load(std::memory_order_acquire);
+        for (const TegraGM20BAbiEventUse &signal : job.signals)
+            if (const auto event = events.find(signal.handle); deliver && event != events.end())
+                deliver(event->second, signal.value);
+    }
 
     // WriterPromise's calls, in order; a Make is answered with the next promise, which its record's `promise` holds (an
     // Arm's is its mask, and `ns` its bound); promiseCalled runs after each is recorded, under callLock
@@ -523,11 +548,12 @@ struct Model {
     }
 
     int run(Slot &s, uint32_t channel, std::vector<TegraGM20BAbiSurfaceUse> uses, TegraGM20BAbiExecReply &reply,
-            uint32_t flags, std::vector<uint32_t> words = {})
+            uint32_t flags, std::vector<uint32_t> words = {}, std::vector<TegraGM20BAbiEventUse> signals = {})
     {
         for (auto &use : uses)
             use.handle = resolve(use) ? resolve(use) : use.handle;
-        Job job{channel, ++s.submitted, s.uid, std::move(uses), flags, std::move(words), {}, false};
+        Job job{channel, ++s.submitted, s.uid, std::move(uses), flags, std::move(words), {}, false, std::move(signals),
+                {}};
         for (const auto &use : job.uses) {
             if (use.access & TegraGM20BSurfaceWrite)
                 undefined.erase(use.handle);
@@ -535,8 +561,10 @@ struct Model {
                 staleReads++;
         }
         jobs.push_back(job);
-        if (!inFlight && !jobAdded)
+        if (!inFlight && !jobAdded) {
+            signalsCompleted(job);
             __atomic_store_n(&fence(channel - 1).completed, job.seqno, __ATOMIC_RELEASE);
+        }
         reply = {job.seqno, 0};
         return KERN_SUCCESS;
     }
@@ -544,6 +572,8 @@ struct Model {
     int submitJob(const TegraGM20BAbiSubmitAddress &address, TegraGM20BAbiExecReply &reply)
     {
         const auto *head = reinterpret_cast<const TegraGM20BAbiJob *>(uintptr_t(address.address));
+        if (address.reserved && address.reserved != head->channel)
+            return kIOReturnBadArgument;
         Slot *s = live(head->channel);
         if (!s || head->set > TegraGM20BMaxResourceSets || !head->set != !head->set_generation)
             return kIOReturnBadArgument;
@@ -656,10 +686,42 @@ struct Model {
             promiseDue[kept->promise[i] % TegraGM20BMaxPromises] = 0;
         }
         submitJobs++;
+        std::vector<TegraGM20BAbiEventUse> signals;
+        const uint8_t *afterEvents = reinterpret_cast<const uint8_t *>(kept) +
+                                     ((head->flags & TegraGM20BJobFulfills) ? sizeof(TegraGM20BAbiJobPromises) : 0);
+        if (head->flags & TegraGM20BJobHasEvents) {
+            const auto *events = reinterpret_cast<const TegraGM20BAbiSubmitEvents *>(afterEvents);
+            const auto *first = reinterpret_cast<const TegraGM20BAbiEventUse *>(events + 1) + events->wait_count;
+            signals.assign(first, first + events->signal_count);
+            afterEvents = reinterpret_cast<const uint8_t *>(first + events->signal_count) +
+                          ((head->flags & TegraGM20BJobEventReleases)
+                               ? events->signal_count * sizeof(TegraGM20BAbiSignalRelease)
+                               : 0);
+        }
+        std::vector<TegraGM20BAbiJobZbcEntry> zbc;
+        if (head->flags & TegraGM20BJobHasZbc) {
+            const uint8_t *base = reinterpret_cast<const uint8_t *>(head);
+            const size_t offset = size_t(afterEvents - base);
+            if (address.bytes < offset + sizeof(TegraGM20BAbiJobZbcHeader))
+                return kIOReturnBadArgument;
+            const auto *hdr = reinterpret_cast<const TegraGM20BAbiJobZbcHeader *>(afterEvents);
+            if (hdr->reserved || hdr->count > TegraGM20BMaxJobZbc ||
+                address.bytes != offset + sizeof(*hdr) + hdr->count * sizeof(TegraGM20BAbiJobZbcEntry))
+                return kIOReturnBadArgument;
+            const auto *entries = reinterpret_cast<const TegraGM20BAbiJobZbcEntry *>(hdr + 1);
+            for (uint32_t i = 0; i < hdr->count; ++i)
+                if (!entries[i].handle || entries[i].state > TegraGM20BZbcStateMulti ||
+                    (entries[i].flags & ~uint8_t(TegraGM20BZbcEntryReset)) || entries[i].reserved[0] ||
+                    entries[i].reserved[1])
+                    return kIOReturnBadArgument;
+            zbc.assign(entries, entries + hdr->count);
+        }
         const auto *pushes = reinterpret_cast<const TegraGM20BAbiPush *>(head + 1);
-        const int kr = run(*s, head->channel, std::move(uses), reply, head->flags, pushWords(pushes, head->push_count));
+        const int kr = run(*s, head->channel, std::move(uses), reply, head->flags, pushWords(pushes, head->push_count),
+                           std::move(signals));
         jobs.back().hostWritten = hostWritten;
         jobs.back().pushes.assign(pushes, pushes + head->push_count);
+        jobs.back().zbc = std::move(zbc);
         if ((head->flags & TegraGM20BJobFulfills) && !inFlight && !jobAdded)
             for (uint32_t i = 0; i < std::min<uint32_t>(kept->count, TegraGM20BMaxJobPromises); i++)
                 promiseReleased(kept->promise[i]);
@@ -713,7 +775,7 @@ struct Model {
             const BoState &bo = bos.at(handles[i]);
             const auto [at, first] = listed.emplace(handles[i], members.size());
             setRepeats += !first;
-            if (bo.cpuReached || (bo.set && bo.set != index + 1))
+            if (bo.cpuLeases || (bo.set && bo.set != index + 1))
                 uses[i].access = 0;
             else if (first)
                 members.push_back({handles[i], uses[i].access & kAccess, 0});
@@ -774,6 +836,7 @@ struct Model {
         if (it == bos.end())
             return;
         it->second.cpuReached = true;
+        it->second.cpuLeases++;
         if (const uint32_t set = it->second.set) {
             auto &members = sets[set - 1].members;
             for (auto at = members.begin(); at != members.end();)
@@ -787,8 +850,12 @@ struct Model {
     // SwitchGpuOwnership.cpp)
     void cpuReleased(const TegraGM20BAbiCpuAccess &in)
     {
-        if (const auto it = bos.find(in.handle); it != bos.end() && (in.access & TegraGM20BCpuWrite))
-            it->second.hostWritten = true;
+        if (const auto it = bos.find(in.handle); it != bos.end()) {
+            if (it->second.cpuLeases)
+                it->second.cpuLeases--;
+            if (in.access & TegraGM20BCpuWrite)
+                it->second.hostWritten = true;
+        }
     }
 
     void destroyed(uint32_t channel, bool killed)
@@ -849,6 +916,7 @@ inline void clearHooks()
     const auto clear = [](Model &m) {
         m.bound = nullptr;
         m.jobAdded = nullptr;
+        m.afterSubmitJob = nullptr;
         m.promiseCalled = nullptr;
         m.compiler = nullptr;
         m.asyncCompile = false;
@@ -864,6 +932,7 @@ inline void clearHooks()
     for (auto &[connection, other] : model.others)
         clear(*other);
     arriving.store(nullptr, std::memory_order_release);
+    returning.store(nullptr, std::memory_order_release);
 }
 
 // clearHooks at scope exit: declared after what a test's hooks capture, it goes before them
@@ -883,6 +952,63 @@ inline Model &connected(io_connect_t connection)
     return connection == kFirstConnection ? model : *model.others.at(connection);
 }
 
+class IoctlGate {
+public:
+    explicit IoctlGate(uint32_t method, bool (*match)(const void *) = nullptr) : method_(method), match_(match)
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        active_ = this;
+        arriving.store(&arrive, std::memory_order_release);
+    }
+
+    ~IoctlGate()
+    {
+        release();
+        arriving.store(nullptr, std::memory_order_release);
+        std::lock_guard<std::mutex> l(mu_);
+        if (active_ == this)
+            active_ = nullptr;
+    }
+
+    bool waitHeld()
+    {
+        std::unique_lock<std::mutex> l(mu_);
+        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
+            return held_;
+        });
+    }
+
+    void release()
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+private:
+    static int arrive(uint32_t method, const void *input)
+    {
+        std::unique_lock<std::mutex> l(mu_);
+        IoctlGate *g = active_;
+        if (!g || method != g->method_ || g->matched_ || (g->match_ && !g->match_(input)))
+            return KERN_SUCCESS;
+        g->matched_ = true;
+        g->held_ = true;
+        g->cv_.notify_all();
+        g->cv_.wait(l, [&] {
+            return g->released_;
+        });
+        return KERN_SUCCESS;
+    }
+
+    uint32_t method_ = 0;
+    bool (*match_)(const void *) = nullptr;
+    bool matched_ = false, held_ = false, released_ = false;
+    std::condition_variable cv_;
+    static inline std::mutex mu_;
+    static inline IoctlGate *active_ = nullptr;
+};
+
 }  // namespace kernel_model
 
 extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint32_t method, const void *input, size_t,
@@ -891,6 +1017,17 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
     if (const auto hook = kernel_model::arriving.load(std::memory_order_acquire))
         if (const int kr = hook(method, input); kr != KERN_SUCCESS)
             return kr;
+
+    struct Returned {
+        uint32_t method;
+
+        ~Returned()
+        {
+            if (const auto hook = kernel_model::returning.load(std::memory_order_acquire))
+                hook(method);
+        }
+    } returned{method};
+
     kernel_model::Model &model = kernel_model::connected(connection);
     std::unique_lock<std::mutex> hold(kernel_model::callLock, std::defer_lock);
     if (method != TegraGM20BMethodWaitFence && method != kernel_model::kMethodCompileWait)
@@ -904,8 +1041,11 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                      TegraGM20BInfoCpuAccess | TegraGM20BInfoChannelEpoch | TegraGM20BInfoPriority |
                      TegraGM20BInfoPriorityReply | (model.channelProgress ? TegraGM20BInfoChannelProgress : 0u) |
                      (model.sameUses ? TegraGM20BInfoSameUses : 0u) |
+                     (model.jobZbc ? TegraGM20BInfoJobZbc : 0u) |
                      (model.volatileWrites ? TegraGM20BInfoVolatileWrites : 0u) |
-                     (model.packImage.enabled ? TegraGM20BInfoPackImage : 0u) | model.infoFlags;
+                     (model.packImage.enabled ? TegraGM20BInfoPackImage : 0u) |
+                     (model.packImage.enabled && model.packImage.cpuWireSplit ? TegraGM20BInfoPackCpuWire : 0u) |
+                     model.infoFlags;
         info.fence_token = kernel_model::kFenceToken;
         info.cls_copy = 0xb0b5;
         info.cls_eng3d = 0xb197;
@@ -1119,9 +1259,17 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                                *static_cast<TegraGM20BAbiResourceSetCreateReply *>(output));
     case TegraGM20BMethodResourceSetRelease:
         return model.setRelease(*static_cast<const TegraGM20BAbiResourceSetRelease *>(input));
-    case TegraGM20BMethodSubmitJob:
-        return model.submitJob(*static_cast<const TegraGM20BAbiSubmitAddress *>(input),
-                               *static_cast<TegraGM20BAbiExecReply *>(output));
+    case TegraGM20BMethodSubmitJob: {
+        const int kr = model.submitJob(*static_cast<const TegraGM20BAbiSubmitAddress *>(input),
+                                       *static_cast<TegraGM20BAbiExecReply *>(output));
+        if (kr == KERN_SUCCESS) {
+            std::function<void()> hook = model.afterSubmitJob;
+            hold.unlock();
+            if (hook)
+                hook();
+        }
+        return kr;
+    }
     case TegraGM20BMethodMap: {
         const auto &in = *static_cast<const TegraGM20BAbiMap *>(input);
         auto &reply = *static_cast<TegraGM20BAbiMapReply *>(output);
@@ -1359,7 +1507,9 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
             model.packImageCalls.push_back(std::move(call));
             return kr;
         };
-        if (in.flags != 0 || in.cpu_range_count > TegraGM20BMaxPackCpuRanges)
+        const bool wireCpuOnly = (in.flags == TegraGM20BPackMapWireCpuOnly);
+        if ((in.flags != 0 && (!wireCpuOnly || !model.packImage.cpuWireSplit)) ||
+            (wireCpuOnly && !in.cpu_range_count) || in.cpu_range_count > TegraGM20BMaxPackCpuRanges)
             return record(kIOReturnBadArgument);
         for (uint32_t i = in.cpu_range_count; i < TegraGM20BMaxPackCpuRanges; ++i)
             if (in.cpu_ranges[i].address || in.cpu_ranges[i].bytes)
@@ -1372,6 +1522,32 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                 bytes > (64ULL << 20) - wiredBytes)
                 return record(kIOReturnBadArgument);
             wiredBytes += bytes;
+        }
+        if (wireCpuOnly) {
+            if (!model.packMappedBytes)
+                return record(kIOReturnNotReady);
+            if (model.packCpuWired)
+                return record(kIOReturnExclusiveAccess);
+            if (!model.packImage.allowCpuWire)
+                return record(kIOReturnNotPermitted);
+            if (const auto hook = model.packImage.onMap) {
+                hold.unlock();
+                hook();
+                hold.lock();
+            }
+            if (model.packImage.error != KERN_SUCCESS)
+                return record(model.packImage.error);
+            if (!model.packMappedBytes)
+                return record(kIOReturnNotReady);
+            if (model.packCpuWired)
+                return record(kIOReturnExclusiveAccess);
+            model.packCpuWired = true;
+            out.status = TegraGM20BPackStatusReady;
+            out.gpu_va = model.packMappedVa;
+            out.cpu_address = 0;
+            out.tier0_heap_bytes = model.packMappedBytes;
+            out.cpu_wired_bytes = wiredBytes;
+            return record(KERN_SUCCESS);
         }
         if (model.packMappedBytes)
             return record(kIOReturnExclusiveAccess);
@@ -1399,6 +1575,8 @@ extern "C" kern_return_t IOConnectCallStructMethod(mach_port_t connection, uint3
                 return record(kIOReturnBadArgument);
         model.packMappedVa = va;
         model.packMappedBytes = bytes;
+        if (in.cpu_range_count)
+            model.packCpuWired = true;
         out.status = TegraGM20BPackStatusReady;
         out.gpu_va = va;
         out.cpu_address = model.packImage.cpuAddress;

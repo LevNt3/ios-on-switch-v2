@@ -32,6 +32,26 @@ impl<'a> EntryView<'a> {
     }
 }
 
+enum SuccIter<I> {
+    Body(I),
+    Lifted([Option<BlockId>; 2], usize),
+}
+
+impl<I: Iterator<Item = BlockId>> Iterator for SuccIter<I> {
+    type Item = BlockId;
+
+    fn next(&mut self) -> Option<BlockId> {
+        match self {
+            SuccIter::Body(iter) => iter.next(),
+            SuccIter::Lifted(items, idx) => {
+                let item = items.get(*idx).copied().flatten()?;
+                *idx += 1;
+                Some(item)
+            }
+        }
+    }
+}
+
 impl Graph for EntryView<'_> {
     type Node = BlockId;
 
@@ -44,12 +64,28 @@ impl Graph for EntryView<'_> {
     }
 
     fn successors(&self, node: BlockId) -> impl Iterator<Item = BlockId> + '_ {
-        self.body.successors(node)
+        match self.plan.families.texture.lifted_slices.get(&node) {
+            Some(lift) => {
+                let items = match lift.uniform_cond {
+                    None => [Some(lift.arm), None],
+                    Some((_, true)) => [Some(lift.arm), Some(lift.merge)],
+                    Some((_, false)) => [Some(lift.merge), Some(lift.arm)],
+                };
+                SuccIter::Lifted(items, 0)
+            }
+            None => SuccIter::Body(self.body.successors(node)),
+        }
     }
 }
 
 impl CfgView for EntryView<'_> {
     fn terminator(&self, b: BlockId) -> TermShape {
+        if let Some(lift) = self.plan.families.texture.lifted_slices.get(&b) {
+            return match lift.uniform_cond {
+                None => TermShape::Br,
+                Some((cond, _)) => TermShape::CondBr(cond),
+            };
+        }
         match self.body.terminator(b).map(|t| &t.kind) {
             Some(InstKind::Br { .. }) => TermShape::Br,
             Some(InstKind::CondBr { c, .. }) => TermShape::CondBr(self.id(*c)),

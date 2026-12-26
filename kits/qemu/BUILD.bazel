@@ -39,6 +39,7 @@ kernel_driver(
     ],
     hdr_deps = [
         "drivers/SwitchPower",
+        "kits/SwitchLock",
     ],
     late = ["ShengPlatformPower.cpp"],
 )
@@ -70,7 +71,9 @@ kernel_driver(
         "-Wall",
         "-Werror",
     ],
-    hdr_deps = [],
+    hdr_deps = [
+        "kits/SwitchLock",
+    ],
 )
 
 kernel_driver(
@@ -84,5 +87,6 @@ kernel_driver(
     hdr_deps = [
         "drivers/NativeMobileDisplay",
         "kits/SwitchDT",
+        "kits/SwitchLock",
     ],
 )

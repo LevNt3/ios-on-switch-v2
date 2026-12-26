@@ -1,6 +1,5 @@
 # selcover's gaps: <kind> <protocol> <selector> <m2v|m2vobj|base|none>, every sent selector raw does not answer itself or
 # answer zero (harness/selcover.mm says who each is). A line goes when raw answers it; a new gap fails the run.
-21H461 MTLComputeCommandEncoder setImageblockWidth:height: m2v
 21H461 MTLDevice accelerationStructureSizesWithDescriptor: base
 21H461 MTLDevice acceleratorPort base
 21H461 MTLDevice areBarycentricCoordsSupported base
@@ -54,7 +53,6 @@
 21H461 MTLRenderCommandEncoder dispatchThreadsPerTile: m2v
 21H461 MTLRenderCommandEncoder setTileBytes:length:atIndex: m2v
 21H461 MTLRenderCommandEncoder setTileTexture:atIndex: m2v
-24B119 MTLComputeCommandEncoder setImageblockWidth:height: m2v
 24B119 MTLDevice accelerationStructureSizesWithDescriptor: base
 24B119 MTLDevice acceleratorPort base
 24B119 MTLDevice allowLibrariesFromOtherPlatforms base

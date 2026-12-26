@@ -44,6 +44,8 @@ struct reset_control *tdfll_platform_reset(struct device *dev, const char *id);
 int tdfll_platform_init(char *why, size_t len);
 /* After SC7, before tegra_dfll_resume(): the DFLL's CAR gate, reset and sources as init left them. 0 if never inited. */
 int tdfll_platform_resume(char *why, size_t len);
+int tdfll_platform_sc7_arm(char *why, size_t len);
+void tdfll_platform_sc7_disarm(void);
 struct platform_device *tdfll_platform_dfll_device(void);
 /* The CPU runs from PLLX in the RUN state through CCLKG_BURST_POLICY, undivided (what enable moves away from). */
 int tdfll_platform_cpu_on_pllx(char *why, size_t len);

@@ -44,8 +44,11 @@ struct nvkm_fb {
 	struct nvkm_ram *ram;
 
 	struct {
-		struct mutex mutex; /* protects mm and nvkm_memory::tags */
+		struct mutex mutex; /* protects mm, dirty and nvkm_memory::tags */
 		struct nvkm_mm mm;
+		struct nvkm_tags *dirty;
+		void (*clear_async)(struct nvkm_device *);
+		bool precleared;
 	} tags;
 
 	struct {

@@ -53,19 +53,11 @@ struct EncodeCostPathTest: HWTest {
     static let heldBlocksMost = 8.0
 
     func run(_: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         if GM20BFacade.encodeProfile(of: gpu.device).isEmpty {
             return .skip("no encode profile (build with --//bazel:prof_gpu)")
         }
-        let library: MTLLibrary
-        do {
-            library = try gpu.device.makeLibrary(URL: CAState.library)
-        } catch {
-            return .skip("no QuartzCore library here (\(GPU.describe(error)))")
-        }
+        let library = try FacadeRun.caLibrary(on: gpu)
         guard let line = CACorpus.state("PBGRAXm_A2Xhf") else { return .fail("CACorpus has no PBGRAXm_A2Xhf") }
         let pipeline = try CAState.pipeline(line, library: library, device: gpu.device)
         let target = try gpu.texture(.bgra8Unorm, Self.width, Self.height)
@@ -103,10 +95,7 @@ struct EncodeCostPathTest: HWTest {
         scratch: MTLTexture
     ) {
         for pass in 0 ..< Self.passes {
-            let descriptor = MTLRenderPassDescriptor()
-            descriptor.colorAttachments[0].texture = target
-            descriptor.colorAttachments[0].loadAction = pass == 0 ? .clear : .load
-            descriptor.colorAttachments[0].storeAction = .store
+            let descriptor = GPU.pass(target, load: pass == 0 ? .clear : .load)
             descriptor.colorAttachments[1].texture = scratch
             descriptor.colorAttachments[1].loadAction = .clear
             descriptor.colorAttachments[1].storeAction = .dontCare

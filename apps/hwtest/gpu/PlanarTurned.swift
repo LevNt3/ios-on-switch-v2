@@ -78,12 +78,13 @@ public enum PlanarTurned {
     }
 
     static func target(_ gpu: GPU, _ c: Case, _ surface: IOSurfaceRef, turn: Int) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: MTLPixelFormat(rawValue: c.format)!, width: frame.width, height: frame.height,
-            mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            MTLPixelFormat(rawValue: c.format)!,
+            frame.width,
+            frame.height,
+            usage: [.renderTarget],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget]
-        descriptor.storageMode = .shared
         if turn != 0 {
             guard descriptor.responds(to: NSSelectorFromString("setRotation:")) else { return nil }
             descriptor.setValue(NSNumber(value: turn), forKey: "rotation")
@@ -95,12 +96,10 @@ public enum PlanarTurned {
     static func pass(_ gpu: GPU, _ texture: MTLTexture) async throws -> String {
         let state = try gpu.render(fragment: "solid_fragment", format: texture.pixelFormat)
         return try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                clear: MTLClearColor(red: 0.25, green: 0.5, blue: 0.75, alpha: 1)
+            ))!
             encoder.setRenderPipelineState(state)
             GPU.draw(
                 encoder, corners: GPU.pixelQuad(0, 0, 16, 16, width: frame.width, height: frame.height),

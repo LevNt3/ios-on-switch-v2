@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <gtest/gtest.h>
 #include <array>
+#include <string>
 #include <vector>
 #include "../SwitchDisplayRetirement.h"
 
@@ -37,6 +38,8 @@ struct Display {
     std::vector<OriginalLegacySwapRequest> queue;
     std::vector<switch_display::RetiredFrame> shown;
     std::vector<uint64_t> retired;
+    std::vector<uint64_t> retiredAt;
+    std::vector<std::string> events;
     unsigned kicks = 0;
 
     const PlaneSet &planeSetOf(int id) const
@@ -54,23 +57,32 @@ struct Display {
         return request->sequence;
     }
 
-    bool retireSwap(const OriginalLegacySwapRequest *request, bool)
+    bool retireSwap(const OriginalLegacySwapRequest *request, bool, uint64_t shownAt = 0)
     {
         if (request != pendingSwapRequest())
             return false;
         retired.push_back(request->sequence);
+        retiredAt.push_back(shownAt);
+        events.push_back("retire:" + std::to_string(request->sequence));
         queue.erase(queue.begin());
         return true;
+    }
+
+    void recordFrameShown(uint64_t sequence, uint64_t)
+    {
+        events.push_back("record:" + std::to_string(sequence));
     }
 
     void frameShown(uint64_t sequence, uint64_t at)
     {
         shown.push_back({sequence, at});
+        events.push_back("shown:" + std::to_string(sequence));
     }
 
     void kickSwapQueue()
     {
         ++kicks;
+        events.push_back("kick");
     }
 
     bool planeRecovering = false, planeRecoveryStuck = false;
@@ -177,9 +189,33 @@ TEST(DisplayRetirement, EarlierUiDependencySurvivesNewerVideoOnlyLatch)
     display.ring.pending = -1;
     display.retireThrough(2, 120);
     EXPECT_EQ(display.retired, (std::vector<uint64_t>{2, 3}));
-    ASSERT_EQ(display.shown.size(), 1u);
-    EXPECT_EQ(display.shown[0].sequence, 3u);
+    ASSERT_EQ(display.shown.size(), 2u);
+    EXPECT_EQ(display.shown[0].sequence, 2u);
     EXPECT_EQ(display.shown[0].shownAt, 120u);
+    EXPECT_EQ(display.shown[1].sequence, 3u);
+    EXPECT_EQ(display.shown[1].shownAt, 120u);
+}
+
+TEST(DisplayRetirement, CoalescedLatchesDeliverFrameShownForEverySwapInOrder)
+{
+    Display display;
+    display.queue = {{1}, {2}, {3}};
+    display.ring.pending = 0;
+    display.entrySeq[0] = display.entryPendingSeq[0] = 1;
+    display.retireThrough(2, 100);
+    display.retireThrough(3, 110);
+    EXPECT_TRUE(display.shown.empty());
+    EXPECT_TRUE(display.retired.empty());
+    display.ring.pending = -1;
+    display.retireThrough(1, 120);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2, 3}));
+    ASSERT_EQ(display.shown.size(), 3u);
+    EXPECT_EQ(display.shown[0].sequence, 1u);
+    EXPECT_EQ(display.shown[0].shownAt, 120u);
+    EXPECT_EQ(display.shown[1].sequence, 2u);
+    EXPECT_EQ(display.shown[1].shownAt, 120u);
+    EXPECT_EQ(display.shown[2].sequence, 3u);
+    EXPECT_EQ(display.shown[2].shownAt, 120u);
 }
 
 TEST(DisplayRetirement, NoChangeSwapExtendingCompletionDoesNotMoveOldestOverlayDependency)
@@ -217,8 +253,35 @@ TEST(DisplayRetirement, NewerPendingFrameDoesNotDelayEarlierCompletedFrame)
     display.planes[0] = {2, 2};
     display.retireThrough(1, 100);
     EXPECT_EQ(display.retired, (std::vector<uint64_t>{1}));
+    EXPECT_EQ(display.retiredAt, (std::vector<uint64_t>{100}));
     ASSERT_EQ(display.queue.size(), 1u);
     EXPECT_EQ(display.queue[0].sequence, 2u);
+}
+
+TEST(DisplayRetirement, TakeAllDrainsReadyPrefixBeforeOldestPendingAndRetainsRemainder)
+{
+    Display display;
+    display.queue = {{1}, {2}, {3}};
+    display.planeLatch.armed = 0;
+    display.planes[0] = {2, 2};
+    // Seq 3 observed out-of-order while seq 2's overlay is still armed; seq 1 must still drain immediately.
+    display.retireThrough(3, 110);
+    EXPECT_TRUE(display.retired.empty());
+    display.retireThrough(1, 100);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1}));
+    EXPECT_EQ(display.retiredAt, (std::vector<uint64_t>{100}));
+    ASSERT_EQ(display.shown.size(), 1u);
+    EXPECT_EQ(display.shown[0].sequence, 1u);
+    EXPECT_EQ(display.shown[0].shownAt, 100u);
+
+    // Once seq 2 latches, both seq 2 and the retained seq 3 drain in order with their own timestamps.
+    display.planeLatch.armed = -1;
+    display.retireThrough(2, 120);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2, 3}));
+    EXPECT_EQ(display.retiredAt, (std::vector<uint64_t>{100, 120, 120}));
+    ASSERT_EQ(display.shown.size(), 3u);
+    EXPECT_EQ(display.shown[1].sequence, 2u);
+    EXPECT_EQ(display.shown[2].sequence, 3u);
 }
 
 TEST(DisplayRetirement, SupersededAndHeldWindowsRetainTheirResources)
@@ -235,10 +298,12 @@ TEST(DisplayRetirement, SupersededAndHeldWindowsRetainTheirResources)
     EXPECT_TRUE(display.retired.empty());
     display.planeLatch.armed = display.planeLatch.superseded = -1;
     display.retireThrough(2, 110);
-    EXPECT_TRUE(display.retired.empty());
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2}));
+    ASSERT_EQ(display.queue.size(), 1u);
+    EXPECT_EQ(display.queue[0].sequence, 3u);
     display.planeHeldSet = false;
     display.retireThrough(3, 120);
-    EXPECT_EQ(display.retired.size(), 3u);
+    EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2, 3}));
 }
 
 TEST(DisplayRetirement, PendingProducerFenceCannotBeRetiredByAnotherWindow)
@@ -281,6 +346,27 @@ TEST(DisplayRetirement, RecoveryKeepsOriginalTicketUntilRestoredCompositionLatch
     display.planeLatch.armed = -1;
     display.retireThrough(3, 120);
     EXPECT_EQ(display.retired, (std::vector<uint64_t>{1, 2, 3}));
+}
+
+TEST(DisplayRetirement, RetireSwapPrecedesFrameShownAndRecordPrecedesRetire)
+{
+    Display display;
+    display.queue = {{1}, {2}};
+    display.ring.pending = 0;
+    display.entrySeq[0] = display.entryPendingSeq[0] = 1;
+    display.retireThrough(2, 100);
+    display.ring.pending = -1;
+    display.retireThrough(1, 120);
+    EXPECT_EQ(display.events,
+              (std::vector<std::string>{"record:1", "record:2", "retire:1", "retire:2", "shown:1", "shown:2", "kick"}));
+
+    Display nonLatch;
+    nonLatch.latchRetire = false;
+    nonLatch.retireThrough(4, 200);
+    EXPECT_EQ(nonLatch.events, (std::vector<std::string>{"record:4", "shown:4"}));
+    ASSERT_EQ(nonLatch.shown.size(), 1u);
+    EXPECT_EQ(nonLatch.shown[0].sequence, 4u);
+    EXPECT_EQ(nonLatch.shown[0].shownAt, 200u);
 }
 
 // A head deferred at its accept, then by every frame end's kick: the first kick at a later frame end reports it held,

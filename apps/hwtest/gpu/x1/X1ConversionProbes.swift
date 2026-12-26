@@ -67,16 +67,11 @@ public enum X1ConversionProbes {
             let state = try pipeline(target.format)
             paths.append(
                 try await gpu.run { commands in
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = texture
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-                    pass.colorAttachments[0].storeAction = .store
-                    let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-                    encoder.setRenderPipelineState(state)
-                    var corners = GPU.fullScreen
-                    encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-                    encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                        texture,
+                        clear: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+                    ))!
+                    GPU.drawQuad(encoder, pipeline: state)
                     encoder.endEncoding()
                 }.path
             )

@@ -100,18 +100,34 @@ inline Site callers(const void *frame)
 // "QuartzCore+0x85660,...": each address as its image and offset (comma-joined, so tools/frames reads no fields in it)
 inline void describe(const Site &site, char *out, size_t size)
 {
+    struct CacheEntry {
+        uintptr_t pc = 0;
+        uintptr_t offset = 0;
+        char image[64] = {};
+    };
+
+    static constexpr size_t kCacheSize = 256;
+    static thread_local CacheEntry cache[kCacheSize];
+
     size_t at = 0;
     out[0] = '\0';
     for (unsigned i = 0; i < kSiteFrames && site.pc[i] && at + 1 < size; i++) {
-        Dl_info info = {};
-        const char *image = "?";
-        uintptr_t offset = site.pc[i];
-        if (dladdr(reinterpret_cast<const void *>(site.pc[i]), &info) && info.dli_fbase) {
-            const char *slash = info.dli_fname ? strrchr(info.dli_fname, '/') : nullptr;
-            image = slash ? slash + 1 : info.dli_fname ? info.dli_fname : "?";
-            offset = site.pc[i] - uintptr_t(info.dli_fbase);
+        const uintptr_t pc = site.pc[i];
+        CacheEntry &slot = cache[(pc >> 2) & (kCacheSize - 1)];
+        if (slot.pc != pc) {
+            Dl_info info = {};
+            const char *image = "?";
+            uintptr_t offset = pc;
+            if (dladdr(reinterpret_cast<const void *>(pc), &info) && info.dli_fbase) {
+                const char *slash = info.dli_fname ? strrchr(info.dli_fname, '/') : nullptr;
+                image = slash ? slash + 1 : info.dli_fname ? info.dli_fname : "?";
+                offset = pc - uintptr_t(info.dli_fbase);
+            }
+            slot.pc = pc;
+            slot.offset = offset;
+            snprintf(slot.image, sizeof(slot.image), "%s", image);
         }
-        const int n = snprintf(out + at, size - at, "%s%s+0x%lx", i ? "," : "", image, (unsigned long)offset);
+        const int n = snprintf(out + at, size - at, "%s%s+0x%lx", i ? "," : "", slot.image, (unsigned long)slot.offset);
         at = n < 0 ? at : at + size_t(n) < size ? at + size_t(n) : size - 1;
     }
     if (!at)

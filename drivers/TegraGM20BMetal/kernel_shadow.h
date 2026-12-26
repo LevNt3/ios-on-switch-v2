@@ -58,15 +58,23 @@ public:
         }
     };
 
-    // The encoder begins with every shadowed texture of its dispatches filled. A texture over several spans (a two-plane
-    // texture's planes in pools of their own) is one use a span: each span is tracked, and its images move together.
-    void begin(const KernelUse *uses, size_t count)
+    void reset()
     {
         shadowed_.clear();
         derived_.clear();
         written_.clear();
         writes_.clear();
+        steps_.copyBack.clear();
+        steps_.fill.clear();
+        steps_.redraw.clear();
         clock_ = 0;
+    }
+
+    // The encoder begins with every shadowed texture of its dispatches filled. A texture over several spans (a two-plane
+    // texture's planes in pools of their own) is one use a span: each span is tracked, and its images move together.
+    void begin(const KernelUse *uses, size_t count)
+    {
+        reset();
         for (size_t i = 0; i < count; ++i) {
             if (uses[i].shadowed && !find(uses[i]))
                 shadowed_.push_back({uses[i].object, uses[i].span, 0});

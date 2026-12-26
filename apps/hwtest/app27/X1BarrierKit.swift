@@ -38,10 +38,7 @@ struct BarrierKit {
             seeded = try gpu.render(fragment: "x1_seeded_depth", format: .invalid, depth: .depth32Float)
             tap = try gpu.render(fragment: "x1_tap_depth", format: .r32Float)
             box = tap
-            let ds = MTLDepthStencilDescriptor()
-            ds.depthCompareFunction = .always
-            ds.isDepthWriteEnabled = true
-            depthWrite = gpu.device.makeDepthStencilState(descriptor: ds)
+            depthWrite = try gpu.depthStencil(.always, write: true)
             return
         }
         let half = format == .rgba16Float
@@ -63,11 +60,13 @@ struct BarrierKit {
     func target(_ width: Int, _ height: Int, _ layout: Layout) throws -> MTLTexture? {
         if layout == .pitch {
             let rowBytes = (width * bytesPerTexel + 255) / 256 * 256
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: width, height: height, mipmapped: false
+            let descriptor = MTLTextureDescriptor.texture2D(
+                format,
+                width,
+                height,
+                usage: [.renderTarget, .shaderRead],
+                storage: .shared
             )
-            descriptor.usage = [.renderTarget, .shaderRead]
-            descriptor.storageMode = .shared
             return try gpu.buffer(rowBytes * height).makeTexture(
                 descriptor: descriptor, offset: 0, bytesPerRow: rowBytes
             )
@@ -83,18 +82,12 @@ struct BarrierKit {
     }
 
     static func pass(_ target: MTLTexture) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .load
-        pass.colorAttachments[0].storeAction = .store
+        let pass = GPU.pass(target, load: .load)
         return pass
     }
 
     static func depthPass(_ target: MTLTexture) -> MTLRenderPassDescriptor {
-        let pass = MTLRenderPassDescriptor()
-        pass.depthAttachment.texture = target
-        pass.depthAttachment.loadAction = .load
-        pass.depthAttachment.storeAction = .store
+        let pass = GPU.pass(depth: target, depthLoad: .load)
         return pass
     }
 
@@ -175,11 +168,7 @@ struct BarrierKit {
     /// The atlas into `buffer`, rows packed, at the end of the command buffer
     func readback(_ commands: MTLCommandBuffer, _ atlas: MTLTexture, into buffer: MTLBuffer) {
         let blit = commands.makeBlitCommandEncoder()!
-        blit.copy(
-            from: atlas, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(),
-            sourceSize: MTLSize(width: atlas.width, height: atlas.height, depth: 1), to: buffer,
-            destinationOffset: 0, destinationBytesPerRow: atlas.width * bytesPerTexel, destinationBytesPerImage: 0
-        )
+        blit.copyTexture(atlas, to: buffer, bytesPerPixel: bytesPerTexel)
         blit.endEncoding()
     }
 

@@ -1,8 +1,10 @@
 // <switch/vm_lazy_cow.h>: deferred COW-write grants on nested shared-region submaps (xnu-12377 / iOS 27).
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,8 +41,8 @@ TEST(SwitchVmLazyCow, RequestQualificationStrict)
     EXPECT_FALSE(switch_vm_lazy_cow_request_qualifies(false, kRW, false, false));
     EXPECT_FALSE(switch_vm_lazy_cow_request_qualifies(false, VM_PROT_READ, false, false));
     EXPECT_FALSE(switch_vm_lazy_cow_request_qualifies(false, kRWX | VM_PROT_COPY, false, false));
-    EXPECT_FALSE(switch_vm_lazy_cow_request_qualifies(false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_UEXEC | VM_PROT_COPY,
-                                                      false, false));
+    EXPECT_FALSE(switch_vm_lazy_cow_request_qualifies(
+        false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_UEXEC | VM_PROT_COPY, false, false));
     EXPECT_FALSE(switch_vm_lazy_cow_request_qualifies(false, kRWCopy, true, false));
     EXPECT_FALSE(switch_vm_lazy_cow_request_qualifies(false, kRWCopy, false, true));
 }
@@ -57,12 +59,16 @@ TEST(SwitchVmLazyCow, EntryQualificationStrict)
 
     EXPECT_TRUE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, kRW, false, false, false, false, false,
                                                           false, false, true));
+    EXPECT_TRUE(switch_vm_lazy_cow_submap_entry_qualifies(false, kRW, kRW, false, false, false, false, false, false,
+                                                          false, true));
+    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_NONE, kRW, false, false, false, false, false,
+                                                           false, false, true));
+    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_WRITE, kRW, false, false, false, false, false,
+                                                           false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(true, VM_PROT_READ, kRW, false, false, false, false, false,
                                                            false, false, true));
-    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, VM_PROT_READ, false, false, false, false,
-                                                           false, false, false, true));
-    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, kRW, kRW, false, false, false, false, false, false,
-                                                           false, true));
+    EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, VM_PROT_READ, false, false, false,
+                                                           false, false, false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, kRWX, false, false, false, false, false,
                                                            false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_submap_entry_qualifies(false, VM_PROT_READ, kRW, true, false, false, false, false,
@@ -90,8 +96,8 @@ TEST(SwitchVmLazyCow, EntryQualificationStrict)
                                                             false, false, false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_private_entry_qualifies(false, true, false, VM_PROT_READ, kRW, false, false, false,
                                                             false, false, false, false, true));
-    EXPECT_FALSE(switch_vm_lazy_cow_private_entry_qualifies(false, false, false, VM_PROT_READ, kRWX, false, false, false,
-                                                            false, false, false, false, true));
+    EXPECT_FALSE(switch_vm_lazy_cow_private_entry_qualifies(false, false, false, VM_PROT_READ, kRWX, false, false,
+                                                            false, false, false, false, false, true));
     EXPECT_FALSE(switch_vm_lazy_cow_private_entry_qualifies(false, false, false, VM_PROT_READ, kRW, true, false, false,
                                                             false, false, false, false, true));
 }
@@ -223,13 +229,106 @@ TEST(SwitchVmLazyCow, RegionSliceWalkerCoversEntryWithoutLooping)
     EXPECT_EQ(e, 0x1e2300000ULL);
 }
 
+TEST(SwitchVmLazyCow, LocklessBoundsStateMachineAndInFlightCoverage)
+{
+    struct switch_vm_lazy_rw_bounds b = {};
+    struct switch_vm_lazy_rw_table t = {};
+
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_is_active(&b));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1e00e4000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_overlap(&b, 0x100000000ULL, 0x300000000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_overlap(&b, 0x200000000ULL, 0x200000000ULL));
+
+    ASSERT_TRUE(switch_vm_lazy_rw_table_add(&t, 0x1e00e4000ULL, 0x1e8f70000ULL));
+    ASSERT_TRUE(switch_vm_lazy_rw_table_add(&t, 0x2d0044000ULL, 0x2d62c8000ULL));
+    switch_vm_lazy_rw_bounds_publish_table(&b, &t, false, 0, 0);
+
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_is_active(&b));
+    EXPECT_EQ(b.min_addr, 0x1e00e4000ULL);
+    EXPECT_EQ(b.max_addr, 0x2d62c8000ULL);
+    EXPECT_EQ(b.seq & 1u, 0u);
+
+    // Ordinary stack/heap/Metal addresses outside [min_addr, max_addr) reject locklessly.
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x100004000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1e00e0000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x2d62c8000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x600000000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_overlap(&b, 0x100000000ULL, 0x1e00e4000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_overlap(&b, 0x2d62c8000ULL, 0x300000000ULL));
+
+    // Boundary and interior addresses conservatively return true.
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1e00e4000ULL));
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x2d62c4000ULL));
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_may_overlap(&b, 0x1e00e0000ULL, 0x1e00e8000ULL));
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_may_overlap(&b, 0x2d62c4000ULL, 0x2d62cc000ULL));
+
+    // Emptying the table while an in-flight materialization is active keeps its slice covered.
+    ASSERT_TRUE(switch_vm_lazy_rw_table_subtract(&t, 0x1e00e4000ULL, 0x2d62c8000ULL));
+    EXPECT_EQ(t.count, 0u);
+    switch_vm_lazy_rw_bounds_publish_table(&b, &t, true, 0x1e1e98000ULL, 0x1e1e9c000ULL);
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_is_active(&b));
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1e1e98000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1e1e94000ULL));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1e1e9c000ULL));
+
+    // Completing in-flight returns bounds to empty.
+    switch_vm_lazy_rw_bounds_publish_table(&b, &t, false, 0, 0);
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_is_active(&b));
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1e1e98000ULL));
+
+    // Odd seqlock counter (writer in progress) conservatively returns true without spinning.
+    b.seq = 1u;
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_is_active(&b));
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_may_contain(&b, 0x1000ULL));
+    EXPECT_TRUE(switch_vm_lazy_rw_bounds_may_overlap(&b, 0x1000ULL, 0x2000ULL));
+    switch_vm_lazy_rw_bounds_reset(&b);
+    EXPECT_FALSE(switch_vm_lazy_rw_bounds_is_active(&b));
+}
+
+TEST(SwitchVmLazyCow, LocklessBoundsConcurrentZeroFalseNegatives)
+{
+    struct switch_vm_lazy_rw_bounds b = {};
+    constexpr uint64_t kAnchorStart = 0x200000000ULL;
+    constexpr uint64_t kAnchorEnd = 0x200010000ULL;
+    switch_vm_lazy_rw_bounds_publish(&b, kAnchorStart, kAnchorEnd);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> falseNegatives{0};
+    std::thread reader([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (!switch_vm_lazy_rw_bounds_may_contain(&b, kAnchorStart) ||
+                !switch_vm_lazy_rw_bounds_may_overlap(&b, kAnchorStart, kAnchorEnd)) {
+                falseNegatives.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    for (uint64_t i = 0; i < 20000; i++) {
+        const uint64_t lo = kAnchorStart - (i & 0xFFu) * kPage;
+        const uint64_t hi = kAnchorEnd + ((i * 7u) & 0xFFu) * kPage;
+        switch_vm_lazy_rw_bounds_publish(&b, lo, hi);
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    EXPECT_EQ(falseNegatives.load(), 0u);
+}
+
 TEST(SwitchVmLazyCowSource, Xnu12377WiredAndXnu10063Untouched)
 {
     const std::string map12377 = SourceText("../xnu-12377.121.6/osfmk/vm/vm_map.c");
+    const std::string mapXnu12377 = SourceText("../xnu-12377.121.6/osfmk/vm/vm_map_xnu.h");
     const std::string fault12377 = SourceText("../xnu-12377.121.6/osfmk/vm/vm_fault.c");
 
     EXPECT_NE(map12377.find("#include <switch/vm_lazy_cow.h>"), std::string::npos);
     EXPECT_NE(fault12377.find("#include <switch/vm_lazy_cow.h>"), std::string::npos);
+    EXPECT_NE(mapXnu12377.find("struct switch_vm_lazy_rw *switch_lazy_rw;"), std::string::npos);
+    EXPECT_NE(mapXnu12377.find("struct switch_vm_lazy_rw_bounds switch_lazy_rw_bounds;"), std::string::npos);
+
+    // No global directory spinlock or global active counter on the write-fault fast path.
+    EXPECT_EQ(map12377.find("switch_vm_lazy_rw_dir_lock"), std::string::npos);
+    EXPECT_EQ(map12377.find("switch_vm_lazy_rw_buckets"), std::string::npos);
+    EXPECT_EQ(map12377.find("switch_vm_lazy_rw_global_active"), std::string::npos);
+    EXPECT_EQ(fault12377.find("switch_vm_lazy_rw_global_active"), std::string::npos);
 
     const std::string protectAll = Between(map12377, "\nvm_map_protect(\n", "\nstatic __attribute__((always_inline");
     const size_t corePos = protectAll.find("\nvm_map_protect_core(\n");
@@ -239,6 +338,7 @@ TEST(SwitchVmLazyCowSource, Xnu12377WiredAndXnu10063Untouched)
 
     EXPECT_NE(protect.find("switch_vm_lazy_cow_request_qualifies("), std::string::npos);
     EXPECT_NE(protect.find("switch_vm_lazy_rw_try_defer("), std::string::npos);
+    EXPECT_NE(protect.find("switch_vm_lazy_rw_may_overlap("), std::string::npos);
     EXPECT_NE(protect.find("switch_vm_lazy_rw_materialize_overlap_locked("), std::string::npos);
 
     const size_t lockCall = protectCore.find("vm_map_range_ex_lock(");
@@ -247,10 +347,14 @@ TEST(SwitchVmLazyCowSource, Xnu12377WiredAndXnu10063Untouched)
     ASSERT_NE(clearCall, std::string::npos);
     EXPECT_LT(lockCall, clearCall);
 
-    const std::string lookup = Between(fault12377, "\nvm_map_lookup_object_and_lock_entry(\n", "\nkern_return_t\nvm_fault_internal(");
+    const std::string lookup =
+        Between(fault12377, "\nvm_map_lookup_object_and_lock_entry(\n", "\nkern_return_t\nvm_fault_internal(");
+    EXPECT_NE(lookup.find("original_map->switch_lazy_rw"), std::string::npos);
+    EXPECT_NE(lookup.find("switch_vm_lazy_rw_bounds_may_contain("), std::string::npos);
     EXPECT_NE(lookup.find("switch_vm_lazy_rw_fault("), std::string::npos);
 
     const std::string faultInternal = Between(fault12377, "\nvm_fault_internal(\n", "\nkern_return_t\n");
+    EXPECT_NE(faultInternal.find("switch_vm_lazy_rw_bounds_may_contain("), std::string::npos);
     EXPECT_NE(faultInternal.find("switch_vm_lazy_rw_page_active("), std::string::npos);
 
     // Strictly version-contained: xnu-10063 (iOS 17) has no lazy COW hooks.

@@ -93,7 +93,6 @@ kernel_driver(
     hdr_deps = [
         "drivers/ArmGIC",
         "drivers/SwitchBattery",
-        # SwitchPDAltModeHook.h, and SWITCH_DISPLAYPORT=1 with --//drivers/SwitchDisplayPort:enabled.
         "drivers/SwitchDisplayPort",
         "drivers/TegraGPIO",
         "drivers/TegraI2C",
@@ -103,6 +102,9 @@ kernel_driver(
         "kits/SwitchDT",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
+        "kits/SwitchEndian",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
     late = [
         "SwitchXUDC.cpp",

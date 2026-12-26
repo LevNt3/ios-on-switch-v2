@@ -94,7 +94,7 @@ constexpr uint32_t kEngines =
     TegraGM20BEngine3D | TegraGM20BEngineCompute | TegraGM20BEngineCopy | TegraGM20BEngine2D | TegraGM20BEngineM2MF;
 // A client's first chunk of a kind, and its first heap part, as a share of the role's size: a widget's few surfaces and states
 // fit, and jetsam limits of a few tens of MB leave nothing for a render server's steps.
-constexpr uint64_t kClientFirstShare = 16, kClientHeapFirstShare = 4;
+constexpr uint64_t kClientFirstShare = 4, kClientHeapFirstShare = 4;
 constexpr uint32_t kInvalidateInstruction = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, INSTRUCTION, TRUE),
                    kFlushData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE),
                    kInvalidateData = NVDEF(NVB197, INVALIDATE_SHADER_CACHES, DATA, TRUE),
@@ -207,6 +207,23 @@ inline void copySides(Push &p, const CopySide &s, const CopySide &d, uint32_t w,
                       Device::Stats &stats)
 {
     copyRemapped(p, s, d, w, h, texelRemap(bpp), bpp, stats);
+}
+
+inline void coalesceFree(std::map<uint64_t, uint64_t> &free, uint64_t offset, uint64_t bytes)
+{
+    auto next = free.lower_bound(offset);
+    if (next != free.end() && offset + bytes == next->first) {
+        bytes += next->second;
+        next = free.erase(next);
+    }
+    if (next != free.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == offset) {
+            prev->second += bytes;
+            return;
+        }
+    }
+    free[offset] = bytes;
 }
 }  // namespace
 

@@ -186,9 +186,15 @@ int switch_host1x_display_submit(SwitchHost1xDisplayStream *stream, const switch
             error = gatherLocked(TEGRA_HOST1X_CHANNEL_DISPLAY, words, n, true, stream->syncpt, stream->fence.threshold,
                                  false);
             if (error) {
-                switch_host1x_fence_remove(&stream->fence);
-                gDisplayStream = nullptr;
-                stream->bridge = nullptr;
+                if (switch_host1x_fence_remove(&stream->fence)) {
+                    gDisplayStream = nullptr;
+                    stream->bridge = nullptr;
+                } else {
+                    // Callback is already delivering on host1x's work loop; hand ownership of the error and bridge
+                    // release to displaySignaled instead of returning an error that lets the caller free stream early.
+                    __atomic_store_n(&stream->status, error, __ATOMIC_RELEASE);
+                    error = 0;
+                }
             }
         } else {
             stream->bridge = nullptr;

@@ -16,7 +16,7 @@ local runner(concurrency, properties) = {
   concurrency: concurrency,
   platform: { properties: properties },
   maximumFilePoolFileCount: 200000,
-  maximumFilePoolSizeBytes: 8 * 1024 * 1024 * 1024,
+  maximumFilePoolSizeBytes: 32 * 1024 * 1024 * 1024,
   workerId: { host: host.name },
 };
 
@@ -24,7 +24,7 @@ local runner(concurrency, properties) = {
   blobstore: {
     contentAddressableStorage: {
       chunkStorage: storage,
-      chunkMappingStorage: { chunkMappingValidating: { backend: storage } },
+      chunkMappingStorage: storage,
       cdcParameterCache: { cacheSize: 1000, cacheDuration: '60s', cacheReplacementPolicy: 'LEAST_RECENTLY_USED' },
     },
     actionCache: storage,
@@ -51,7 +51,7 @@ local runner(concurrency, properties) = {
     runners: [runner(host.concurrency, platform)] +
              (if gpu == '' then [] else [runner(1, platform + [{ name: 'gpu', value: gpu }])]),
   }],
-  filePool: { blockDevice: { file: { path: dir + '/filepool', sizeBytes: 8 * 1024 * 1024 * 1024 } } },
+  filePool: { blockDevice: { file: { path: dir + '/filepool', sizeBytes: 32 * 1024 * 1024 * 1024 } } },
   inputDownloadConcurrency: 128,
   outputUploadConcurrency: 64,
   // An input root is fetched directory by directory: XNU's tree and the toolchains alone have more than 10,000.

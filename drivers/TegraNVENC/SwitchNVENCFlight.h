@@ -6,6 +6,7 @@
 
 constexpr uint32_t kSwitchNVENCInFlight = 4;
 constexpr uint32_t kSwitchNVENCSlots = 8;
+constexpr int kSwitchNVENCRetrySuspend = -35;
 
 struct SwitchNVENCCompletion {
     void (*done)(void *context, uint32_t fence, int result) = nullptr;
@@ -16,6 +17,8 @@ struct SwitchNVENCFlightSlot {
     switch_host1x_fence fence = {};
     uint32_t threshold = 0;
     SwitchNVENCCompletion completion = {};
+    void *directMap = nullptr;
+    void *directBridge = nullptr;
     bool active = false;
     bool overdue = false;
 };
@@ -77,12 +80,21 @@ public:
         --waiters_;
     }
 
+    bool slotAvailableLocked(uint32_t job) const
+    {
+        return !slots_[job % kSlots].active;
+    }
+
     // Engine lock held on entry and exit. Returns 0 with *outJob ready to submit, or a negative errno.
     int waitSlotLocked(uint32_t *outJob)
     {
         for (;;) {
-            while (platform_.suspended() || cancelling_)
+            if (platform_.suspending())
+                return kSwitchNVENCRetrySuspend;
+            while ((platform_.suspended() || cancelling_) && !platform_.suspending())
                 sleepLocked();
+            if (platform_.suspending())
+                return kSwitchNVENCRetrySuspend;
             if (platform_.wedged())
                 return -19;
             const uint32_t job = platform_.issued() + 1;
@@ -93,6 +105,8 @@ public:
                     platform_.unlock();
                     int ret = platform_.boundedWait(waitFence);
                     platform_.lock();
+                    if (platform_.suspending())
+                        return kSwitchNVENCRetrySuspend;
                     if (seenEpoch != epoch_)
                         continue;
                     if (ret == TEGRA_HOST1X_ETIMEDOUT || ret == TEGRA_HOST1X_EFALCON)
@@ -136,8 +150,12 @@ public:
     {
         const uint32_t threshold = slot->threshold;
         const SwitchNVENCCompletion completion = slot->completion;
+        void *directMap = slot->directMap;
+        void *directBridge = slot->directBridge;
         if (completion.done)
             completion.done(completion.context, threshold, result);
+        if (directMap || directBridge)
+            platform_.retireDirect(directMap, directBridge);
         platform_.lock();
         *slot = {};
         --inFlight_;
@@ -150,6 +168,17 @@ public:
     void markOverdueLocked(SwitchNVENCFlightSlot *slot)
     {
         slot->overdue = true;
+        wakeLocked();
+    }
+
+    // Engine lock held. Unlinks active fences that have not yet started retiring on host1x's work loop and marks
+    // them overdue so drainOverdueAndWaitLocked() can complete them without waiting for hardware that cannot answer.
+    void abortActiveLocked(bool (*removeFence)(switch_host1x_fence *))
+    {
+        for (auto &slot : slots_) {
+            if (slot.active && !slot.overdue && removeFence(&slot.fence))
+                slot.overdue = true;
+        }
         wakeLocked();
     }
 
@@ -174,11 +203,15 @@ public:
     bool retireOverdue(uint32_t threshold, int result)
     {
         SwitchNVENCCompletion completion = {};
+        void *directMap = nullptr;
+        void *directBridge = nullptr;
         bool found = false;
         platform_.lock();
         for (auto &slot : slots_) {
             if (slot.active && slot.overdue && slot.threshold == threshold) {
                 completion = slot.completion;
+                directMap = slot.directMap;
+                directBridge = slot.directBridge;
                 slot = {};
                 --inFlight_;
                 found = true;
@@ -188,8 +221,12 @@ public:
         }
         const bool idle = found && inFlight_ == 0;
         platform_.unlock();
-        if (found && completion.done)
-            completion.done(completion.context, threshold, result);
+        if (found) {
+            if (completion.done)
+                completion.done(completion.context, threshold, result);
+            if (directMap || directBridge)
+                platform_.retireDirect(directMap, directBridge);
+        }
         return idle;
     }
 
@@ -198,11 +235,15 @@ public:
     {
         for (;;) {
             SwitchNVENCCompletion completions[kSlots] = {};
+            void *directMaps[kSlots] = {};
+            void *directBridges[kSlots] = {};
             uint32_t thresholds[kSlots] = {};
             uint32_t count = 0;
             for (auto &slot : slots_) {
                 if (slot.active && slot.overdue) {
                     completions[count] = slot.completion;
+                    directMaps[count] = slot.directMap;
+                    directBridges[count] = slot.directBridge;
                     thresholds[count] = slot.threshold;
                     ++count;
                     slot = {};
@@ -212,9 +253,12 @@ public:
             if (count) {
                 wakeLocked();
                 platform_.unlock();
-                for (uint32_t i = 0; i < count; ++i)
+                for (uint32_t i = 0; i < count; ++i) {
                     if (completions[i].done)
                         completions[i].done(completions[i].context, thresholds[i], cancelResult);
+                    if (directMaps[i] || directBridges[i])
+                        platform_.retireDirect(directMaps[i], directBridges[i]);
+                }
                 platform_.lock();
                 continue;
             }

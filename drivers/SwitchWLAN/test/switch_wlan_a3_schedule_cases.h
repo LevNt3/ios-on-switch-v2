@@ -290,11 +290,11 @@ TEST_F(SwitchA3Radio, ScheduleChangeDuringRefusedDmaRetiresUnsubmittedWork)
     EXPECT_TRUE(switch_firmware.dma.empty());
     unsigned cancelled = 0;
     for (const auto &event : switch_firmware.events)
-        cancelled += event.type == SWLAN_AWDL_TXDONE && event.id == static_cast<uint32_t>(id) &&
-                     event.status == ECANCELED;
+        cancelled +=
+            event.type == SWLAN_AWDL_TXDONE && event.id == static_cast<uint32_t>(id) && event.status == ECANCELED;
     EXPECT_EQ(cancelled, 1u);
     EXPECT_TRUE(switch_state().ready);
-    EXPECT_EQ(switch_state().tx_credits, 8u);
+    EXPECT_EQ(switch_state().tx_credits, 16u);
 }
 
 TEST_F(SwitchA3Radio, FailedInitialClockBurstWaitsForAnotherRequest)

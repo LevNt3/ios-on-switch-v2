@@ -74,25 +74,45 @@ static inline void switch_coex_put_le16(uint8_t *p, uint16_t v)
 }
 
 /* CYW4356A3 shares one 2.4 GHz antenna and wlc_scan waits only 5 ms for PM-null ACKs, so a 30 ms
- * / 75% BLE scan starves 2.4 GHz Wi-Fi and AWDL excursions. Cap to <=10 ms windows (<=10% passive,
- * <=20% active) while preserving lower requested duty cycles proportionally. */
+ * / 75% BLE scan starves 2.4 GHz Wi-Fi and AWDL excursions. Cap scan windows to <=10 ms while
+ * preserving lower requested duty cycles proportionally: <=10% passive / <=20% active on 2.4 GHz
+ * infra, or <=25% passive / <=33% active when infra is on 5 GHz (dedicated RF chain) with AWDL. */
 enum {
+    SWITCH_COEX_LE_CLAMP_NONE = 0u,
+    SWITCH_COEX_LE_CLAMP_AWDL_5G = 1u,
+    SWITCH_COEX_LE_CLAMP_2G = 2u,
     SWITCH_COEX_LE_AWDL_MAX_WINDOW = 16u,
     SWITCH_COEX_LE_AWDL_PASSIVE_DIV = 10u,
     SWITCH_COEX_LE_AWDL_ACTIVE_DIV = 5u,
+    SWITCH_COEX_LE_5G_PASSIVE_DIV = 4u,
+    SWITCH_COEX_LE_5G_ACTIVE_DIV = 3u,
     SWITCH_COEX_LE_MAX_INTERVAL = 0x4000u,
 };
 
-static inline bool switch_coex_le_scan_clamp(bool awdl_active, uint8_t type, uint16_t *interval, uint16_t *window)
+static inline unsigned switch_coex_le_scan_clamp_mode(bool awdl_active, uint32_t infra_freq_mhz)
 {
-    if (!awdl_active || !interval || !window || !*interval || !*window)
+    if (infra_freq_mhz >= 2412u && infra_freq_mhz <= 2484u)
+        return SWITCH_COEX_LE_CLAMP_2G;
+    return awdl_active ? SWITCH_COEX_LE_CLAMP_AWDL_5G : SWITCH_COEX_LE_CLAMP_NONE;
+}
+
+static inline bool switch_coex_le_scan_should_clamp(bool awdl_active, uint32_t infra_freq_mhz)
+{
+    return switch_coex_le_scan_clamp_mode(awdl_active, infra_freq_mhz) != SWITCH_COEX_LE_CLAMP_NONE;
+}
+
+static inline bool switch_coex_le_scan_clamp_mode_val(unsigned mode, uint8_t type, uint16_t *interval, uint16_t *window)
+{
+    if (mode == SWITCH_COEX_LE_CLAMP_NONE || !interval || !window || !*interval || !*window)
         return false;
     const uint16_t orig_interval = *interval;
     const uint16_t orig_window = *window;
     const uint16_t new_window =
         orig_window > SWITCH_COEX_LE_AWDL_MAX_WINDOW ? SWITCH_COEX_LE_AWDL_MAX_WINDOW : orig_window;
     const uint32_t scaled = (uint32_t)orig_interval * new_window / orig_window;
-    const uint32_t div = type == 1 ? SWITCH_COEX_LE_AWDL_ACTIVE_DIV : SWITCH_COEX_LE_AWDL_PASSIVE_DIV;
+    const uint32_t div = mode == SWITCH_COEX_LE_CLAMP_AWDL_5G
+                             ? (type == 1 ? SWITCH_COEX_LE_5G_ACTIVE_DIV : SWITCH_COEX_LE_5G_PASSIVE_DIV)
+                             : (type == 1 ? SWITCH_COEX_LE_AWDL_ACTIVE_DIV : SWITCH_COEX_LE_AWDL_PASSIVE_DIV);
     const uint32_t min_interval = (uint32_t)new_window * div;
     uint32_t new_interval = scaled < min_interval ? min_interval : scaled;
     if (new_interval > SWITCH_COEX_LE_MAX_INTERVAL)
@@ -104,16 +124,22 @@ static inline bool switch_coex_le_scan_clamp(bool awdl_active, uint8_t type, uin
     return true;
 }
 
-static inline bool switch_coex_le_scan_shape(bool awdl_active, uint16_t opcode, uint8_t *p, uint32_t length)
+static inline bool switch_coex_le_scan_clamp(bool awdl_active, uint8_t type, uint16_t *interval, uint16_t *window)
 {
-    if (!awdl_active || !p)
+    return switch_coex_le_scan_clamp_mode_val(awdl_active ? SWITCH_COEX_LE_CLAMP_2G : SWITCH_COEX_LE_CLAMP_NONE, type,
+                                              interval, window);
+}
+
+static inline bool switch_coex_le_scan_shape_mode(unsigned mode, uint16_t opcode, uint8_t *p, uint32_t length)
+{
+    if (mode == SWITCH_COEX_LE_CLAMP_NONE || !p)
         return false;
     if (opcode == SWITCH_COEX_OP_LE_SCAN_PARAMS) {
         if (length < 5)
             return false;
         uint16_t interval = switch_coex_le16(p + 1);
         uint16_t window = switch_coex_le16(p + 3);
-        if (!switch_coex_le_scan_clamp(true, p[0], &interval, &window))
+        if (!switch_coex_le_scan_clamp_mode_val(mode, p[0], &interval, &window))
             return false;
         switch_coex_put_le16(p + 1, interval);
         switch_coex_put_le16(p + 3, window);
@@ -129,7 +155,7 @@ static inline bool switch_coex_le_scan_shape(bool awdl_active, uint16_t opcode, 
                 continue;
             uint16_t interval = switch_coex_le16(p + offset + 1);
             uint16_t window = switch_coex_le16(p + offset + 3);
-            if (switch_coex_le_scan_clamp(true, p[offset], &interval, &window)) {
+            if (switch_coex_le_scan_clamp_mode_val(mode, p[offset], &interval, &window)) {
                 switch_coex_put_le16(p + offset + 1, interval);
                 switch_coex_put_le16(p + offset + 3, window);
                 changed = true;
@@ -139,6 +165,12 @@ static inline bool switch_coex_le_scan_shape(bool awdl_active, uint16_t opcode, 
         return changed;
     }
     return false;
+}
+
+static inline bool switch_coex_le_scan_shape(bool awdl_active, uint16_t opcode, uint8_t *p, uint32_t length)
+{
+    return switch_coex_le_scan_shape_mode(awdl_active ? SWITCH_COEX_LE_CLAMP_2G : SWITCH_COEX_LE_CLAMP_NONE, opcode, p,
+                                          length);
 }
 
 // One command of the client's on its way to the controller: the state it sets. Returns the SWITCH_COEX_* parts it

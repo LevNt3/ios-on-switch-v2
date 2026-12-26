@@ -37,6 +37,7 @@ kernel_driver(
         "drivers/TegraSMMU",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
+        "kits/SwitchEngineGate",
         "kits/SwitchIdle",
         "kits/SwitchMMIO",
         "kits/SwitchTime",

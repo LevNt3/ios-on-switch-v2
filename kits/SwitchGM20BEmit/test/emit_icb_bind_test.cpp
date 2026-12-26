@@ -13,30 +13,18 @@
 #include <gtest/gtest.h>
 
 #include "drivers/TegraGM20BMetal/icb_compute.h"
-#include "method_checks.h"
-#include "mme_fermi.h"
-#include "mme_fermi_sim.h"
+#include "mme_sim_harness.h"
 
 namespace {
 
 // The device's zero page, whose address >> 8 the channel's context keeps in scratch (mme.h install)
 constexpr uint64_t kZeroPage = 0xc3'0046'0000ull;
 
-struct Simulation {
-    std::vector<uint32_t> arguments;
-    size_t consumed = 0;
-    switch_gm20b_test::Scratch scratch;
+struct Simulation : switch_gm20b_test::MmeSim {
     uint32_t launches = 0;
     // the 3D class's inline-to-memory writes, by address
     std::map<uint64_t, uint32_t> memory;
     uint64_t out = 0;
-
-    static uint32_t load(void *opaque)
-    {
-        auto &s = *static_cast<Simulation *>(opaque);
-        EXPECT_LT(s.consumed, s.arguments.size()) << "a word past the call's";
-        return s.consumed < s.arguments.size() ? s.arguments[s.consumed++] : 0;
-    }
 
     static uint32_t state(void *opaque, uint16_t method)
     {
@@ -63,27 +51,11 @@ struct Simulation {
         }
     }
 
-    static void barrier(void *)
-    {
-        ADD_FAILURE() << "the bind macro needs no MME barrier";
-    }
-
-    static uint32_t *dram(void *, uint32_t)
-    {
-        ADD_FAILURE() << "the bind macro needs no MME memory";
-        return nullptr;
-    }
-
     void run(const uint32_t *words, uint32_t count)
     {
         arguments.assign(words, words + count);
-        consumed = 0;
         const gm20b::mme::Program &p = gm20b::mme::kIcbBindProgram;
-        std::vector<mme_fermi_inst> decoded(p.size);
-        mme_fermi_decode(decoded.data(), p.words, p.size);
-        const mme_sim_state_ops ops = {load, state, emit, barrier, dram};
-        mme_fermi_sim_core(p.size, decoded.data(), &ops, this);
-        EXPECT_EQ(consumed, count);
+        MmeSim::run(p.words, p.size, state, emit);
     }
 
     // Each call of a bind slot of `words`, as the channel reads it; the calls

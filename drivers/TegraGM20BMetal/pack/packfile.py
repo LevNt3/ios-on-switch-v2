@@ -1,4 +1,5 @@
 import array
+import ctypes
 import functools
 import hashlib
 import json
@@ -38,6 +39,7 @@ VERSION = 37
 SECTIONS = 17  # runtime/pack.h PackSectionCount
 ENTRY_COMPARES = 1  # runtime/pack.h kEntryCompares: a handle's sampler slot the state samples by comparison
 ENTRY_ARRAY_VIEW = 2  # runtime/pack.h kEntryArrayView: a handle bound as a 2D-array view (m2v cube_as_array)
+ENTRY_RAW_UNORM = 4  # runtime/pack.h kEntryRawUnorm: a handle bound as a raw UNORM view of an sRGB texture
 # PackIteratedBlend: count, enable, constants, uniformSlot, uniformOffset, uniformWords, reserved, alphaSource,
 # alphaDest, name, reservedName, constant[8][3], program[128]
 ITERATED = struct.Struct('<BBBBHBBIIQQ24H128I')
@@ -100,10 +102,75 @@ SPLIT_COST_FIELDS = (
 )
 
 
-def fnv(b: bytes, h: int = 0xCBF29CE484222325) -> int:
+def _load_pack_fast() -> ctypes.CDLL | None:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for base in (os.path.join(here, '..'), here):
+        for name in ('libpack_fast.dylib', 'libpack_fast.so'):
+            path = os.path.join(base, name)
+            if os.path.isfile(path):
+                try:
+                    lib = ctypes.CDLL(path)
+                except OSError:
+                    continue
+                lib.switch_pack_fnv1a_64.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64)
+                lib.switch_pack_fnv1a_64.restype = ctypes.c_uint64
+                lib.switch_pack_fnv1a_2.argtypes = (
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_uint64,
+                )
+                lib.switch_pack_fnv1a_2.restype = ctypes.c_uint64
+                lib.switch_pack_fnv1a_5.argtypes = (
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_uint64,
+                )
+                lib.switch_pack_fnv1a_5.restype = ctypes.c_uint64
+                return lib
+    return None
+
+
+_PACK_FAST = _load_pack_fast()
+_FNV_C = _PACK_FAST.switch_pack_fnv1a_64 if _PACK_FAST is not None else None
+_FNV2_C = _PACK_FAST.switch_pack_fnv1a_2 if _PACK_FAST is not None else None
+_FNV5_C = _PACK_FAST.switch_pack_fnv1a_5 if _PACK_FAST is not None else None
+_FNV_PTR_C = (
+    ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64)(
+        ('switch_pack_fnv1a_64', _PACK_FAST)
+    )
+    if _PACK_FAST is not None
+    else None
+)
+
+
+def _fnv_py(b: bytes, h: int = 0xCBF29CE484222325) -> int:
     for x in b:
         h = ((h ^ x) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
     return h
+
+
+def fnv(b: bytes, h: int = 0xCBF29CE484222325) -> int:
+    if _FNV_C is not None:
+        if type(b) is bytes:
+            return _FNV_C(b, len(b), h)
+        mv = memoryview(b)
+        if not mv.nbytes:
+            return h
+        if not mv.readonly and mv.c_contiguous:
+            return _FNV_PTR_C(ctypes.addressof(ctypes.c_char.from_buffer(mv)), mv.nbytes, h)
+        raw = mv.tobytes()
+        return _FNV_C(raw, len(raw), h)
+    return _fnv_py(b, h)
 
 
 # pack.h kPackEntries: the set-0 entries a PackPipeline holds; the rest are in its far block (set_entries.h)
@@ -130,49 +197,66 @@ FAR_UBOS_UNPACK = struct.Struct(f'<{PROGRAM_CBUFS // 2}I')
 TSC_STRUCT = struct.Struct('<8I')
 BASE_STRUCT = struct.Struct('<II')
 INIT_STRUCT = struct.Struct('<HHII')
-_ZERO_8 = [0] * 8
-_ZERO_16 = [0] * 16
+_ZERO_8 = (0,) * 8
+_ZERO_16 = (0,) * 16
 _ZERO_7B = bytes(7)
 _ZERO_16B = bytes(16)
 _ZERO_8B = bytes(8)
+_HEAD_PAD = bytes(0x80 - 0x50)
+_ALIGN_PAD = tuple(bytes(i) for i in range(0x100))
 _CBUF_PAD = tuple(bytes(PROGRAM_CBUFS - i) for i in range(PROGRAM_CBUFS + 1))
 
+_OFF_ENTRIES = PIPE_HEAD.size
+_OFF_PUSH = _OFF_ENTRIES + 8 * PACK_ENTRIES
+_OFF_DYNAMIC = _OFF_PUSH + PUSH_STRUCT.size
+_OFF_STORAGE = _OFF_DYNAMIC + PIPE_DYNAMIC.size
+_OFF_TESTS = _OFF_STORAGE + PIPE_STORAGE.size
+_OFF_V15 = _OFF_TESTS + PIPE_TESTS.size
+_OFF_V18 = _OFF_V15 + PIPELINE_V15.size
+_OFF_V20 = _OFF_V18 + PIPELINE_V18.size
+_OFF_V21 = _OFF_V20 + PIPELINE_V20.size
+_OFF_V22 = _OFF_V21 + PIPELINE_V21.size
+_OFF_V24 = _OFF_V22 + PIPELINE_V22.size
+_OFF_V36 = _OFF_V24 + PIPELINE_V24.size
+PIPELINE_BYTES = _OFF_V36 + PIPELINE_V36.size
 
-def entry_bytes(entries: list[dict]) -> bytearray:
-    """Give the entries' PackEntry bytes: the first PACK_ENTRIES padded to PACK_ENTRIES, then every one past them."""
-    count = len(entries)
-    if count > SET_ENTRIES_MAX:
-        raise ValueError(f'{count} set-0 entries: a record holds {SET_ENTRIES_MAX}')
-    ents = bytearray(8 * (count if count > PACK_ENTRIES else PACK_ENTRIES))
+
+def _pack_entries_into(entries: list[dict], buf: bytearray, base: int) -> None:
     pack_handle = ENTRY_HANDLE.pack_into
     pack_ubo = ENTRY_UBO.pack_into
     for i, e in enumerate(entries):
-        off = i * 8
+        off = base + i * 8
         kind = e['kind']
-        if kind == 'color_table':  # pack.h EntryColorTable
-            pack_handle(ents, off, e['off'], 5, 2, 0, 0, 0, 0)
-        elif kind in TABLE_KINDS:  # EntryTextureTable, EntrySamplerTable, EntrySpillTable
-            pack_handle(ents, off, e['off'], TABLE_KINDS[kind], e['stage'], 0, 0, 0, 0)
-        elif kind == 'ubo':
+        if kind == 'ubo':
+            residual = e.get('residual')
+            bkind = (0 if residual is None else ((residual - 0x700) // 4 + 1) << 2) | (1 if e.get('ssbo') else 0)
             pack_ubo(
-                ents,
+                buf,
                 off,
                 e['off'],
                 1,
                 1 if e['stage'] == 'v' else 2,
                 e['slot'],
-                buffer_kind(e),
-                e.get('window', 256) // 16,
+                bkind,
+                e.get('window', 256) >> 4,
             )
+        elif kind == 'color_table':  # pack.h EntryColorTable
+            pack_handle(buf, off, e['off'], 5, 2, 0, 0, 0, 0)
+        elif kind in TABLE_KINDS:  # EntryTextureTable, EntrySamplerTable, EntrySpillTable
+            pack_handle(buf, off, e['off'], TABLE_KINDS[kind], e['stage'], 0, 0, 0, 0)
         else:
             tk = e['tex']
             sk = e['smp']
             tkind = 0 if tk is None else TEX_KINDS[tk[0]]
             skind = 0 if sk is None else (1 if sk[0] == 'slot' else 2)
             stage = 1 if e.get('stage') == 'v' else 2
-            pad = (ENTRY_COMPARES if e.get('compare') else 0) | (ENTRY_ARRAY_VIEW if e.get('array_view') else 0)
+            pad = (
+                (ENTRY_COMPARES if e.get('compare') else 0)
+                | (ENTRY_ARRAY_VIEW if e.get('array_view') else 0)
+                | (ENTRY_RAW_UNORM if e.get('raw_unorm') else 0)
+            )
             pack_handle(
-                ents,
+                buf,
                 off,
                 e['off'],
                 tkind,
@@ -182,6 +266,15 @@ def entry_bytes(entries: list[dict]) -> bytearray:
                 0 if sk is None else sk[1],
                 pad,
             )
+
+
+def entry_bytes(entries: list[dict]) -> bytearray:
+    """Give the entries' PackEntry bytes: the first PACK_ENTRIES padded to PACK_ENTRIES, then every one past them."""
+    count = len(entries)
+    if count > SET_ENTRIES_MAX:
+        raise ValueError(f'{count} set-0 entries: a record holds {SET_ENTRIES_MAX}')
+    ents = bytearray(8 * (count if count > PACK_ENTRIES else PACK_ENTRIES))
+    _pack_entries_into(entries, ents, 0)
     return ents
 
 
@@ -275,6 +368,29 @@ def own_states() -> dict[str, int]:
     return states
 
 
+def quartzcore_flags(key: str, vname: str | None = None) -> int:
+    """Give a record's PipelineQuartzCore and PipelineCaTransform bits (runtime/pack.h) from its state's key.
+
+    QuartzCore's own library's states are the ones the render server asks for, so it places them before Core Animation
+    does. Their key is the journal's with nothing after its functions: another framework's ends with " | l <framework>",
+    and a state of any other library (a bundle's, an app's, one made from source) is keyed by its functions' AIR
+    (" | air ", runtime/render_key.h). The driver's own states are not Core Animation's either. The transform bit is
+    what the runtime reads off the vertex function's name where it makes the state (TegraGM20BMetalStates.mm).
+    """
+    if vname is None:
+        vname = variant_name(key)
+    state = key[: len(key) - len(vname)] if vname else key
+    bar1 = state.find(' | v ')
+    if bar1 < 0 or ' | air ' in state or ' | l ' in state:
+        return 0
+    bar2 = state.find(' | ', bar1 + 5)
+    if bar2 >= 0 and state.find(' | ', bar2 + 3) < 0:
+        if f'{state[bar1 + 5 : bar2].rstrip()} | {state[bar2 + 3 :]}' in own_states():
+            return 0
+    vertex = state[bar1 + 5 :].split(' ', 1)[0]
+    return 512 | (1024 if vertex.startswith('fixed_vert_') and vertex.endswith('_spc') else 0)
+
+
 def key_hash(rec: dict, vname: str | None = None) -> int:
     """Give the hash the runtime looks a record up by: its state's key's, a variant's too (PipelineVariantRecord)."""
     raw = rec['key']
@@ -292,7 +408,9 @@ def key_hash(rec: dict, vname: str | None = None) -> int:
     return fnv(key.encode())
 
 
-def pipeline_bytes(
+def _pack_pipeline_into(
+    buf: bytearray,
+    offset: int,
     rec: dict,
     key_offset: int,
     blob_off: int,
@@ -306,11 +424,12 @@ def pipeline_bytes(
     restore_at: int | None = None,
     far_at: int | None = None,
     stride_twin: int | None = None,
-) -> bytes:
+) -> None:
     vbs = rec['vbs']
     vb_slot, vb_stride = (vbs[0]['slot'], vbs[0]['stride']) if vbs else (0xFF, 0)
+    key = rec['key']
     if vname is None:
-        vname = variant_name(rec['key'])
+        vname = variant_name(key)
     if keyhash is None:
         keyhash = key_hash(rec, vname)
     form = rec.get('form')
@@ -326,10 +445,17 @@ def pipeline_bytes(
         flags |= 32
     if rec.get('turn_refused'):
         flags |= 64  # PipelineTurnRefused
+    if rec.get('amplification_instanced'):
+        flags |= 128  # PipelineAmplificationInstanced
     if rec.get('raster_ordered'):
         flags |= 256  # PipelineRasterOrdered
-    entry_count = len(rec['entries'])
-    head = PIPE_HEAD.pack(
+    flags |= quartzcore_flags(key, vname)
+    rec_entries = rec['entries']
+    entry_count = len(rec_entries)
+    push = rec['push']
+    PIPE_HEAD.pack_into(
+        buf,
+        offset,
         keyhash,
         key_offset,
         rec['vs'],
@@ -337,22 +463,40 @@ def pipeline_bytes(
         blob_off,
         len(rec['blob']) * 2,
         entry_count & 0xFF,
-        len(rec['push']),
+        len(push),
         vb_slot,
         entry_count >> 8,
         vb_stride,
         rec['set_size'],
         flags,
     )
-    dynamic = PIPE_DYNAMIC.pack(rec.get('half_blend_color_word', 0), rec.get('iterated', 0))
-    storage = PIPE_STORAGE.pack(
+    if entries_head is not None:
+        buf[offset + _OFF_ENTRIES : offset + _OFF_ENTRIES + 8 * PACK_ENTRIES] = entries_head
+    elif entry_count:
+        if entry_count > SET_ENTRIES_MAX:
+            raise ValueError(f'{entry_count} set-0 entries: a record holds {SET_ENTRIES_MAX}')
+        _pack_entries_into(rec_entries[:PACK_ENTRIES] if entry_count > PACK_ENTRIES else rec_entries, buf, offset + _OFF_ENTRIES)
+    if push:
+        mask = 0
+        words = [0] * 32
+        for o, val in push:
+            idx = (o - 0x700) >> 2
+            mask |= 1 << idx
+            words[idx] = val
+        PUSH_STRUCT.pack_into(buf, offset + _OFF_PUSH, mask, *words)
+    PIPE_DYNAMIC.pack_into(buf, offset + _OFF_DYNAMIC, rec.get('half_blend_color_word', 0), rec.get('iterated', 0))
+    PIPE_STORAGE.pack_into(
+        buf,
+        offset + _OFF_STORAGE,
         storage_mask,
         rec.get('storage_write_mask', 0),
         rec.get('storage_samples', 0),
         rec.get('storage_tests', 0),
         *rec.get('storage_tic', _ZERO_8),
     )
-    tests = PIPE_TESTS.pack(
+    PIPE_TESTS.pack_into(
+        buf,
+        offset + _OFF_TESTS,
         rec.get('depth_test_word', 0),
         rec.get('stencil_test_word', 0),
         rec.get('test_flags', 0),
@@ -368,7 +512,9 @@ def pipeline_bytes(
     else:
         c0 = c1 = 0
     fetch_rung = rec.get('fetch_rung')
-    v15 = PIPELINE_V15.pack(
+    PIPELINE_V15.pack_into(
+        buf,
+        offset + _OFF_V15,
         variants_off if (c0 or c1) else 0,
         c0,
         c1,
@@ -379,18 +525,110 @@ def pipeline_bytes(
         bytes(fetch_rung) if fetch_rung is not None else _ZERO_8B,
         name_offset,
     )
-    v18 = PIPELINE_V18.pack(rec.get('memory_entries', ALL_ENTRIES) & 0xFFFFFFFF)
-    entries = entry_bytes(rec['entries'])[: 8 * PACK_ENTRIES] if entries_head is None else entries_head
-    tails = (
-        v15
-        + v18
-        + v20_tail(rec, spill_at=spill_at, far_at=far_at)
-        + v21_tail(rec)
-        + v22_tail(rec)
-        + v24_tail(rec, restore_at=restore_at, stride_twin=stride_twin)
-        + v36_tail(rec)
+    PIPELINE_V18.pack_into(buf, offset + _OFF_V18, rec.get('memory_entries', ALL_ENTRIES) & 0xFFFFFFFF)
+    heap = rec.get('heap', ())
+    heap_len = len(heap)
+    if heap_len > HEAP_ARRAYS:
+        raise ValueError(f'{heap_len} set-1 heap arrays: a pipeline holds {HEAP_ARRAYS}')
+    spill = rec.get('spill', ((), ()))
+    spill_entry = rec.get('spill_entry', (0, 0))
+    spill_at_val = (rec.get('spill_at', 0) if spill_at is None else spill_at) if (spill[0] or spill[1]) else 0
+    if heap_len:
+        pairs = [word for arr in heap for word in (arr['class'], arr['offset'])]
+        if len(pairs) < 2 * HEAP_ARRAYS:
+            pairs.extend([0] * (2 * HEAP_ARRAYS - len(pairs)))
+    else:
+        pairs = _ZERO_16
+    PIPELINE_V20.pack_into(
+        buf,
+        offset + _OFF_V20,
+        *rec.get('root_table_word', (0, 0)),
+        *rec.get('status_word', (0, 0)),
+        *rec.get('root_slots', (0, 0)),
+        heap_len,
+        rec.get('heap_bytes', 0),
+        *pairs,
+        spill_entry[0] & 0xFF,
+        spill_entry[1] & 0xFF,
+        len(spill[0]),
+        len(spill[1]),
+        spill_at_val,
     )
-    return head + entries + push_bytes(rec['push']) + dynamic + storage + tests + tails
+    if entry_count > PACK_ENTRIES:
+        fat = far_at_bytes(rec['far_at'] if far_at is None else far_at)
+        pos = offset + _OFF_V20 + V20_FAR_AT
+        buf[pos : pos + 3] = fat
+    runtime_head = rec.get('runtime_head')
+    pulled_stride = rec.get('pulled_stride')
+    vertex_streams = rec.get('vertex_streams')
+    PIPELINE_V21.pack_into(
+        buf,
+        offset + _OFF_V21,
+        bytes(runtime_head) if runtime_head is not None else _ZERO_7B,
+        rec.get('array_length_word', 0),
+        bytes(pulled_stride) if pulled_stride is not None else _ZERO_16B,
+        bytes(vertex_streams).ljust(VERTEX_STREAMS, b'\0') if vertex_streams else _ZERO_7B,
+        rec.get('viewport_count_word', 0),
+    )
+    PIPELINE_V22.pack_into(buf, offset + _OFF_V22, *rec.get('written_format', _ZERO_16), rec.get('xr_slots', 0))
+    if spill_entry[0] > 0xFF or spill_entry[1] > 0xFF:
+        SPILL_HIGH_STRUCT.pack_into(
+            buf,
+            offset + _OFF_V22 + V22_SPILL_HIGH,
+            spill_entry[0] >> 8 | (spill_entry[1] >> 8) << 8,
+        )
+    restore = rec.get('restore')
+    PIPELINE_V24.pack_into(
+        buf,
+        offset + _OFF_V24,
+        *rec.get('tess', (0, 0)),
+        rec.get('stride_twin', 0) if stride_twin is None else stride_twin,
+        rec.get('amplification_layer_word', 0),
+        rec.get('amplification_viewport_word', 0),
+        2 * len(restore) if restore else 0,
+        (rec.get('restore_at', 0) if restore_at is None else restore_at) if restore else 0,
+    )
+    PIPELINE_V36.pack_into(
+        buf,
+        offset + _OFF_V36,
+        bytes(rec.get('guest_base_word', ())),
+        bytes(rec.get('guest_base_slot', ())),
+    )
+
+
+def pipeline_bytes(
+    rec: dict,
+    key_offset: int,
+    blob_off: int,
+    variants_off: int = 0,
+    name_offset: int = 0,
+    *,
+    keyhash: int | None = None,
+    vname: str | None = None,
+    entries_head: bytes | bytearray | None = None,
+    spill_at: int | None = None,
+    restore_at: int | None = None,
+    far_at: int | None = None,
+    stride_twin: int | None = None,
+) -> bytes:
+    buf = bytearray(PIPELINE_BYTES)
+    _pack_pipeline_into(
+        buf,
+        0,
+        rec,
+        key_offset,
+        blob_off,
+        variants_off,
+        name_offset,
+        keyhash=keyhash,
+        vname=vname,
+        entries_head=entries_head,
+        spill_at=spill_at,
+        restore_at=restore_at,
+        far_at=far_at,
+        stride_twin=stride_twin,
+    )
+    return bytes(buf)
 
 
 def v20_tail(rec: dict, *, spill_at: int | None = None, far_at: int | None = None) -> bytes:
@@ -512,6 +750,8 @@ def program_hash(program: dict) -> int:
     """Give the FNV-1a of a program's header, code and shader data, memoised by a C digest."""
     image = program['image']
     data = program['data']
+    if _FNV2_C is not None and type(image) is bytes and type(data) is bytes:
+        return _FNV2_C(image, len(image), data, len(data), 0xCBF29CE484222325)
     h = hashlib.blake2b(digest_size=16)
     h.update(image)
     if data:
@@ -535,7 +775,13 @@ def program_name(program: dict) -> str:
 
 
 def place_graphics(
-    pid: str, programs: dict[str, dict], heap: bytearray, prog_index: dict[str, int], prog_recs: list[dict]
+    pid: str,
+    programs: dict[str, dict],
+    heap: bytearray,
+    prog_index: dict[str, int],
+    prog_recs: list[dict],
+    *,
+    prog_hashes: dict[int, int] | None = None,
 ) -> None:
     """Append a 3D program to the heap image as NVK uploads it pre-Turing: header at +0x30, code at +0x80."""
     if pid in prog_index:
@@ -551,25 +797,32 @@ def place_graphics(
         return
     prog_index['storage', storage_id] = len(prog_recs)
     off = len(heap)
-    slot = bytearray(0x80 - 0x50) + pr['image'][:80]
-    slot += pr['image'][80:]
-    slot += bytes((-len(slot)) % 0x100)
-    data_offset = len(slot) if pr['data'] else 0  # NAK's shader data where NVK uploads it: 256-aligned after the code
-    slot += pr['data']
-    heap += slot
+    image = pr['image']
+    data = pr['data']
+    heap += _HEAD_PAD
+    heap += image
+    pad = (-(len(heap) - off)) & 0xFF
+    if pad:
+        heap += _ALIGN_PAD[pad]
+    data_offset = len(heap) - off if data else 0  # NAK's shader data where NVK uploads it: 256-aligned after the code
+    if data:
+        heap += data
+    slot_len = len(heap) - off
+    h = prog_hashes.get(id(pr)) if prog_hashes is not None else None
+    prog_name = f'{h:x}' if h is not None else program_name(pr)
     prog_index[pid] = len(prog_recs)
     prog_recs.append(
         {
             'id': pid,
             'storage_id': storage_id,
-            'name': program_name(pr),
+            'name': prog_name,
             'heap_offset': off,
             'program': off + 0x30,
-            'bytes': len(slot),
-            'code': len(pr['image']) - 80,
+            'bytes': slot_len,
+            'code': len(image) - 80,
             'cbufs': pr['cbufs'],
             'data_offset': data_offset,
-            'data_bytes': len(pr['data']),
+            'data_bytes': len(data),
             'gprs': pr.get('gprs', 0),
             'bound_textures': pr.get('bound_textures', 0),
             'far_ubos': pr.get('far_ubos', []),
@@ -699,18 +952,13 @@ def twin_indices(pipes: list[dict], *, hashes: list[int] | None = None, vnames: 
     return [find(rec['stride_twin'], rec.get('form', '')) + 1 if rec.get('stride_twin') else 0 for rec in pipes]
 
 
-def pipeline_sections(
+def _pipeline_sections(
     pipes: list[dict],
     tier0: list[int] | None = None,
     *,
     hashes: list[int] | None = None,
     vnames: list[str] | None = None,
-) -> tuple[bytearray, list[int], bytearray, bytearray]:
-    """Give the pipelines, the blob, the strings and the variants; `tier0` gets tier 0's strings and variant bytes.
-
-    The blob holds the registers' pairs, one copy of each distinct run, each record's argument tables' words, the
-    vertex table's first (its spill_at), and the pairs its draws set back after it (its restore_at).
-    """
+) -> tuple[bytearray, list[int], bytearray, bytearray, set[int]]:
     strings = bytearray()
     strings_extend = strings.extend
     strings_append = strings.append
@@ -727,9 +975,12 @@ def pipeline_sections(
         hashes = [key_hash(rec, vn) for rec, vn in zip(pipes, vnames, strict=True)]
     blob: list[int] = []
     blobs: dict[tuple[tuple[int, int], ...], int] = {}
-    pipe_bin, variant_bin = bytearray(), bytearray()
+    varying_methods: set[int] = set()
+    pipe_bin = bytearray(len(pipes) * PIPELINE_BYTES)
+    variant_bin = bytearray()
     pack_variant = VARIANT_STRUCT.pack
     twins = twin_indices(pipes, hashes=hashes, vnames=vnames)
+    pipe_off = 0
     for rec, twin, keyhash, name in zip(pipes, twins, hashes, vnames, strict=True):
         if tier0 is not None and not tier0 and rec.get('tier', 0):
             tier0 += [len(strings), len(variant_bin)]
@@ -740,6 +991,7 @@ def pipeline_sections(
             for m, v in pairs:
                 blob.append(m)
                 blob.append(v)
+                varying_methods.add(m)
         variants_off = len(variant_bin) // VARIANT_STRUCT.size
         variants = rec.get('variants')
         if variants:
@@ -765,10 +1017,16 @@ def pipeline_sections(
                 blob.append(m)
                 blob.append(v)
         far_at = len(blob)
-        ents = entry_bytes(rec['entries'])
-        if len(rec['entries']) > PACK_ENTRIES:
+        rec_entries = rec['entries']
+        if len(rec_entries) > PACK_ENTRIES:
+            ents = entry_bytes(rec_entries)
             blob.extend(far_words(rec, ents))
-        pipe_bin += pipeline_bytes(
+            entries_head: bytearray | None = ents[: 8 * PACK_ENTRIES]
+        else:
+            entries_head = None
+        _pack_pipeline_into(
+            pipe_bin,
+            pipe_off,
             rec,
             key_off,
             blob_off,
@@ -776,23 +1034,44 @@ def pipeline_sections(
             string(name) if name else 0,
             keyhash=keyhash,
             vname=name,
-            entries_head=ents[: 8 * PACK_ENTRIES],
+            entries_head=entries_head,
             spill_at=spill_at,
             restore_at=restore_at,
             far_at=far_at,
             stride_twin=twin,
         )
+        pipe_off += PIPELINE_BYTES
     if tier0 is not None and not tier0:
         tier0 += [len(strings), len(variant_bin)]
-    return pipe_bin, blob, strings, variant_bin
+    return pipe_bin, blob, strings, variant_bin, varying_methods
+
+
+def pipeline_sections(
+    pipes: list[dict],
+    tier0: list[int] | None = None,
+    *,
+    hashes: list[int] | None = None,
+    vnames: list[str] | None = None,
+) -> tuple[bytearray, list[int], bytearray, bytearray]:
+    """Give the pipelines, the blob, the strings and the variants; `tier0` gets tier 0's strings and variant bytes.
+
+    The blob holds the registers' pairs, one copy of each distinct run, each record's argument tables' words, the
+    vertex table's first (its spill_at), and the pairs its draws set back after it (its restore_at).
+    """
+    return _pipeline_sections(pipes, tier0, hashes=hashes, vnames=vnames)[:4]
 
 
 def compute_facts_bytes(facts: list[dict]) -> bytes:
     """Give the PackComputeStates section: each compute state's answers, ascending by its key's hash."""
     return b''.join(
-        struct.pack('<QIIII', f['hash'], f['max_threads'], f['execution_width'], f['static_memory'], 0)
+        struct.pack(
+            '<QIIII', f['hash'], f['max_threads'], f['execution_width'], f['static_memory'], f.get('flags', 0)
+        )
         for f in sorted(facts, key=lambda f: f['hash'])
     )
+
+
+_REFLECTION_ENTRY = struct.Struct('<QII')
 
 
 def reflection_bytes(reflections: dict[tuple[bool, int], bytes]) -> bytes:
@@ -803,16 +1082,26 @@ def reflection_bytes(reflections: dict[tuple[bool, int], bytes]) -> bytes:
     """
     render = sorted((h, b) for (compute, h), b in reflections.items() if not compute)
     compute = sorted((h, b) for (computed, h), b in reflections.items() if computed)
+    total = len(render) + len(compute)
     head = struct.pack('<II', len(render), len(compute))
-    at = len(head) + 16 * (len(render) + len(compute))
-    entries, blobs, placed = bytearray(), bytearray(), {}
-    for h, b in render + compute:
-        if b not in placed:
-            blobs += bytes(-(at + len(blobs)) % 8)
-            placed[b] = at + len(blobs)
-            blobs += b
-        entries += struct.pack('<QII', h, placed[b], len(b))
-    return head + bytes(entries) + bytes(blobs)
+    at = len(head) + 16 * total
+    entries = bytearray(16 * total)
+    blobs = bytearray()
+    placed: dict[bytes, int] = {}
+    pack_entry = _REFLECTION_ENTRY.pack_into
+    idx = 0
+    for group in (render, compute):
+        for h, b in group:
+            off = placed.get(b)
+            if off is None:
+                pad = (-(at + len(blobs))) & 7
+                if pad:
+                    blobs += _ALIGN_PAD[pad]
+                off = placed[b] = at + len(blobs)
+                blobs += b
+            pack_entry(entries, idx, h, off, len(b))
+            idx += 16
+    return b''.join((head, entries, blobs))
 
 
 def fast_key_bytes(
@@ -863,11 +1152,15 @@ def sections_line(data: bytes) -> str:
     )
 
 
-def rules_identity(pack: Pack) -> bytes:
+def rules_identity(pack: Pack, varying_methods: set[int] | None = None) -> bytes:
     """The first 16 bytes of the SHA-256 of the rules a device-made record is made by (record_parts.cpp
     PackRules::of): the registers the pack's states set apart, the baseline, and the context its init leaves, as
     little-endian words, each list's count first. The shader compiler names its store by it (compiler_store.h)."""
-    varying = sorted({m for rec in pack.pipes for m, _ in rec['blob']})
+    varying = (
+        sorted({m for rec in pack.pipes for m, _ in rec['blob']})
+        if varying_methods is None
+        else sorted(varying_methods)
+    )
     context: dict[int, int] = {}
     for subc, method, data, reloc in pack.init:
         if subc == 0 and reloc == 0 and data:
@@ -880,12 +1173,15 @@ def rules_identity(pack: Pack) -> bytes:
     return hashlib.sha256(struct.pack(f'<{len(words)}I', *words)).digest()[:16]
 
 
-def pack_bytes(pack: Pack, hashes: list[int] | None = None) -> tuple[bytes, list[int]]:
+def pack_sections(
+    pack: Pack, hashes: list[int] | None = None, vnames: list[str] | None = None
+) -> tuple[bytes, list[bytes | bytearray], list[int], int, list[int]]:
     tier0_strings_variants: list[int] = []
-    vnames = [variant_name(rec['key']) for rec in pack.pipes]
+    if vnames is None:
+        vnames = [variant_name(rec['key']) for rec in pack.pipes]
     if hashes is None:
         hashes = [key_hash(rec, vn) for rec, vn in zip(pack.pipes, vnames, strict=True)]
-    pipe_bin, blob, strings, variant_bin = pipeline_sections(
+    pipe_bin, blob, strings, variant_bin, varying_methods = _pipeline_sections(
         pack.pipes, tier0_strings_variants, hashes=hashes, vnames=vnames
     )
     kernel_bin = bytearray()
@@ -927,18 +1223,18 @@ def pack_bytes(pack: Pack, hashes: list[int] | None = None) -> tuple[bytes, list
         blob_bin = array.array('I', blob).tobytes()
     else:
         blob_bin = struct.pack(f'<{len(blob)}I', *blob)
-    sections = [
-        bytes(prog_bin),
-        bytes(pipe_bin),
+    sections: list[bytes | bytearray] = [
+        prog_bin,
+        pipe_bin,
         tsc_bin,
         base_bin,
         init_bin,
         blob_bin,
-        bytes(strings),
-        bytes(pack.heap),
-        bytes(kernel_bin),
+        strings,
+        pack.heap,
+        kernel_bin,
         split_bytes(pack.splits),
-        bytes(variant_bin),
+        variant_bin,
         pack.archives,
         iterated_bytes(pack.iterated),
         compute_facts_bytes(pack.compute_facts),
@@ -951,23 +1247,63 @@ def pack_bytes(pack: Pack, hashes: list[int] | None = None) -> tuple[bytes, list
     tier0 = tier0_prefixes(pack, *tier0_strings_variants, fast_rows, sections)
     # the section table, then the stack key, chip facts and tier0SlmPerWarp, then the tier-0 table and the rules' identity
     header_size = 8 + 4 * 4 + 8 * 2 * len(sections) + 16 + 8 * len(sections) + 16
-    offs, at = [], (header_size + 255) // 256 * 256
-    body = bytearray()
+    header_padded = (header_size + 255) // 256 * 256
+    offs: list[tuple[int, int]] = []
+    pads: list[int] = []
+    at = header_padded
     for i, s in enumerate(sections):
-        pad = (-(at + len(body))) % (TIER_ALIGN if i == 7 else 256)
-        body += bytes(pad)
-        offs.append((at + len(body), len(s)))
-        body += s
+        pad = (-at) % (TIER_ALIGN if i == 7 else 256)
+        pads.append(pad)
+        at += pad
+        offs.append((at, len(s)))
+        at += len(s)
     hdr = MAGIC + struct.pack('<IIII', VERSION, len(pack.programs), len(pack.pipes), len(pack.constexpr_tsc))
     hdr += struct.pack(f'<{2 * len(sections)}Q', *[x for o in offs for x in o])
     hdr += struct.pack('<QII', 0, chip_facts(), pack.tier0_slm_per_warp)  # stack (make_pack.py), chip facts, tier0 SLM
     hdr += struct.pack(f'<{len(sections)}Q', *tier0)
-    hdr += rules_identity(pack)
-    return hdr + bytes((header_size + 255) // 256 * 256 - len(hdr)) + body, blob
+    hdr += rules_identity(pack, varying_methods)
+    hdr += bytes(header_padded - len(hdr))
+    return hdr, sections, pads, at, blob
+
+
+def pack_bytes(
+    pack: Pack, hashes: list[int] | None = None, vnames: list[str] | None = None
+) -> tuple[bytes, list[int]]:
+    hdr, sections, pads, _, blob = pack_sections(pack, hashes=hashes, vnames=vnames)
+    parts: list[bytes | bytearray] = [hdr]
+    for pad, s in zip(pads, sections, strict=True):
+        if pad:
+            parts.append(bytes(pad))
+        if s:
+            parts.append(s)
+    return b''.join(parts), blob
+
+
+def write_pack(
+    path: str, pack: Pack, hashes: list[int] | None = None, vnames: list[str] | None = None
+) -> tuple[bytes, int, list[int]]:
+    hdr, sections, pads, total_size, blob = pack_sections(pack, hashes=hashes, vnames=vnames)
+    with open(path, 'wb', buffering=1 << 20) as f:
+        f.write(hdr)
+        for pad, s in zip(pads, sections, strict=True):
+            if pad:
+                f.write(bytes(pad))
+            if s:
+                f.write(s)
+    return hdr, total_size, blob
 
 
 def _json_default(o: object) -> str:
     return o.hex() if isinstance(o, (bytes, bytearray)) else str(o)
+
+
+_JSON_C_ENCODER = (
+    json.encoder.c_make_encoder(
+        None, _json_default, json.encoder.encode_basestring_ascii, ' ', ': ', ',', False, False, True
+    )
+    if getattr(json.encoder, 'c_make_encoder', None) is not None
+    else None
+)
 
 
 def _write_json_list(out, items: list, encode, chunk: int = 512) -> None:
@@ -975,14 +1311,22 @@ def _write_json_list(out, items: list, encode, chunk: int = 512) -> None:
         out.write('[]')
         return
     out.write('[\n')
-    for i in range(0, len(items), chunk):
-        encoded = encode(items[i : i + chunk])
-        # JSON escapes string newlines as \n, so every raw newline here is structural indentation to shift by one space.
-        inner = encoded[2:-2].replace('\n', '\n ')
-        if i:
-            out.write(',\n')
-        out.write(' ')
-        out.write(inner)
+    if _JSON_C_ENCODER is not None:
+        c_encode = _JSON_C_ENCODER
+        for i in range(0, len(items), chunk):
+            encoded = ''.join(c_encode(items[i : i + chunk], 1))
+            if i:
+                out.write(',\n')
+            out.write(encoded[2:-3])
+    else:
+        for i in range(0, len(items), chunk):
+            encoded = encode(items[i : i + chunk])
+            # JSON escapes string newlines as \n, so every raw newline here is structural indentation to shift by one space.
+            inner = encoded[2:-2].replace('\n', '\n ')
+            if i:
+                out.write(',\n')
+            out.write(' ')
+            out.write(inner)
     out.write('\n ]')
 
 
@@ -1001,7 +1345,8 @@ def write_json(path: str, pack: Pack, varying: list[int]) -> None:
         'splits': pack.splits,
     }
     encode = json.JSONEncoder(indent=1, default=_json_default).encode
-    with open(path, 'w') as pack_json:
+    c_encode = _JSON_C_ENCODER
+    with open(path, 'w', buffering=1 << 20) as pack_json:
         pack_json.write('{\n')
         items = list(js.items())
         for idx, (key, val) in enumerate(items):
@@ -1010,6 +1355,8 @@ def write_json(path: str, pack: Pack, varying: list[int]) -> None:
             pack_json.write(f' {encode(key)}: ')
             if isinstance(val, list):
                 _write_json_list(pack_json, val, encode)
+            elif c_encode is not None:
+                pack_json.write(''.join(c_encode(val, 1)))
             else:
                 pack_json.write(encode(val).replace('\n', '\n '))
         pack_json.write('\n}')
@@ -1027,10 +1374,24 @@ def name(program: dict) -> str:
 def write_layouts(path: str, pack: Pack) -> None:
     # decoder table: pipeline set-0 layouts by program pair, so nvdec compares only the bytes a layout defines
     split = {s['whole']: s['fs'] for s in pack.splits}
-    with open(path, 'w') as f:
+    prog_names = [name(p) for p in pack.programs]
+    buf: list[str] = []
+    with open(path, 'w', buffering=1 << 20) as f:
         for rec in pack.pipes:
-            slots = ' '.join(f'{e["off"]}:{entry_kind(e)}' for e in rec['entries'])
-            vs = name(pack.programs[rec['vs']])
-            for fs in (rec['fs'], split.get(rec['fs'])):
-                if fs is not None and fs != NO_PROGRAM:
-                    f.write(f'{vs} {name(pack.programs[fs])} {rec["set_size"]:x} {slots}\n')
+            slots = ' '.join(
+                f'{e["off"]}:{"u" if e["kind"] in ("ubo", "color_table", "spill_table") else ("h" if e.get("smp") else "t")}'
+                for e in rec['entries']
+            )
+            vs = prog_names[rec['vs']]
+            set_size = rec['set_size']
+            fs0 = rec['fs']
+            if fs0 is not None and fs0 != NO_PROGRAM:
+                buf.append(f'{vs} {prog_names[fs0]} {set_size:x} {slots}\n')
+            fs1 = split.get(fs0)
+            if fs1 is not None and fs1 != NO_PROGRAM:
+                buf.append(f'{vs} {prog_names[fs1]} {set_size:x} {slots}\n')
+            if len(buf) >= 4096:
+                f.write(''.join(buf))
+                buf.clear()
+        if buf:
+            f.write(''.join(buf))

@@ -115,12 +115,20 @@ TEST_F(SwitchA3Radio, ConfirmedClockJumpCannotResetAfterItsRevisionWasSuperseded
     switch_firmware.controls.clear();
     switch_firmware.tsf_offset += 10000;
     SwitchWLANA3Job job = {};
-    job.control = {SWITCH_A3_CONTROL_MAGIC, SWITCH_A3_WIRE_VERSION, sizeof(switch_a3_control),
-                   sizeof(switch_a3_control), 100000, switch_state().generation, 0,
-                   switch_state().applied_generation, SWITCH_A3_GET_CLOCK};
+    job.control = {SWITCH_A3_CONTROL_MAGIC,
+                   SWITCH_A3_WIRE_VERSION,
+                   sizeof(switch_a3_control),
+                   sizeof(switch_a3_control),
+                   100000,
+                   switch_state().generation,
+                   0,
+                   switch_state().applied_generation,
+                   SWITCH_A3_GET_CLOCK};
     swlan_awdl_clock_sample sample = {};
     switch_a3_reply reply = {};
-    const auto current = [](uint32_t, uint32_t, uint32_t revision) { return revision == 0; };
+    const auto current = [](uint32_t, uint32_t, uint32_t revision) {
+        return revision == 0;
+    };
     EXPECT_EQ(switch_wlan_a3_calibrate(job, previous, sample, reply, current), -ESTALE);
     EXPECT_EQ(switch_clock_resets(), 0u);
     EXPECT_EQ(switch_state().clock.epoch, previous.epoch);

@@ -10,56 +10,20 @@
 #ifndef SWITCH_TEST_SWITCH_TOUCH_STUBS_H
 #define SWITCH_TEST_SWITCH_TOUCH_STUBS_H
 #include <cassert>
-#include <cstdarg>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <map>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
-typedef int IOReturn;
-typedef uint32_t IOOptionBits;
-typedef uintptr_t vm_offset_t;
-typedef uintptr_t vm_size_t;
-typedef int boolean_t;
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnNoMemory = (IOReturn)0xe00002bd;
-constexpr IOReturn kIOReturnBadArgument = (IOReturn)0xe00002c2;
-constexpr IOReturn kIOReturnUnsupported = (IOReturn)0xe00002c7;
-constexpr IOReturn kIOReturnNotReady = (IOReturn)0xe00002d8;
-
-// --- Time and the event queue ---------------------------------------------------------------------------------------
-inline uint64_t gNow = 0;
-
-inline uint64_t mach_absolute_time()
-{
-    return gNow;
-}
-
-inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns)
-{
-    *ns = abs;
-}
-
-inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs)
-{
-    *abs = ns;
-}
-
-enum {
-    kNanosecondScale = 1,
-    kMicrosecondScale = 1000,
-    kMillisecondScale = 1000000,
-    kSecondScale = 1000000000
-};
-
-inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline)
-{
-    *deadline = gNow + (uint64_t)interval * scale;
-}
+#define SWITCH_TEST_CUSTOM_DELAY 1
+#define SWITCH_TEST_CUSTOM_LOCK_SLEEP 1
+#include "kits/SwitchTestStubs/SwitchTestLocks.h"
+#include "kits/SwitchTestStubs/SwitchTestLog.h"
+#include "kits/SwitchTestStubs/SwitchTestOS.h"
+#include "kits/SwitchTestStubs/SwitchTestTime.h"
+#include "kits/SwitchTestStubs/SwitchTestTypes.h"
 
 // The harness's scheduler: runs `what` at `when` (never before gNow). gRunUntil runs every event due by `until` in time
 // order and leaves gNow there; it returns early (true) once `stop` says so.
@@ -104,52 +68,6 @@ inline void IOSleep(unsigned ms)
     gRunUntil(gNow + ms * 1000000ull);
 }
 
-// --- Logs and panics ------------------------------------------------------------------------------------------------
-inline std::vector<std::string> gLog;
-
-inline void stubLog(const char *channel, const char *format, va_list ap)
-{
-    char line[2048];
-    vsnprintf(line, sizeof(line), format, ap);
-    std::string text = std::string(channel) + line;
-    if (!text.empty() && text.back() == '\n')
-        text.pop_back();
-    gLog.push_back(text);
-}
-
-__attribute__((format(printf, 1, 2))) inline void IOLog(const char *format, ...)
-{
-    va_list ap;
-    va_start(ap, format);
-    stubLog("IOLog: ", format, ap);
-    va_end(ap);
-}
-
-__attribute__((format(printf, 1, 2))) inline void stubOsLog(const char *format, ...)
-{
-    va_list ap;
-    va_start(ap, format);
-    stubLog("os_log: ", format, ap);
-    va_end(ap);
-}
-
-#define OS_LOG_DEFAULT   nullptr
-#define os_log(log, ...) stubOsLog(__VA_ARGS__)
-
-struct Panic : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
-[[noreturn]] __attribute__((format(printf, 1, 2))) inline void panic(const char *format, ...)
-{
-    char line[2048];
-    va_list ap;
-    va_start(ap, format);
-    vsnprintf(line, sizeof(line), format, ap);
-    va_end(ap);
-    throw Panic(line);
-}
-
 inline bool PE_parse_boot_argn(const char *, void *, int)
 {
     return false;
@@ -159,58 +77,6 @@ inline bool PE_parse_boot_arg_str(const char *, char *, int)
 {
     return false;
 }
-
-inline bool OSCompareAndSwapPtr(void *oldValue, void *newValue, void *volatile *address)
-{
-    if (*address != oldValue)
-        return false;
-    *address = newValue;
-    return true;
-}
-
-template <typename T> inline bool OSCompareAndSwapPtr(void *oldValue, T *newValue, T *volatile *address)
-{
-    if (*address != oldValue)
-        return false;
-    *address = newValue;
-    return true;
-}
-
-// --- Objects ----------------------------------------------------------------------------------------------------
-#define OSDeclareDefaultStructors(cls)
-#define OSDefineMetaClassAndStructors(cls, super)
-#define OSTypeAlloc(cls)        (new cls)
-#define OSDynamicCast(cls, obj) dynamic_cast<cls *>(obj)
-#define OSSafeReleaseNULL(obj) \
-    do {                       \
-        if (obj) {             \
-            (obj)->release();  \
-            (obj) = nullptr;   \
-        }                      \
-    } while (0)
-
-class OSObject {
-    int refs = 1;
-
-public:
-    virtual ~OSObject() = default;
-
-    virtual void free()
-    {}
-
-    void retain()
-    {
-        ++refs;
-    }
-
-    void release()
-    {
-        if (--refs == 0) {
-            free();
-            delete this;
-        }
-    }
-};
 
 class IOService : public OSObject {
 public:
@@ -225,6 +91,9 @@ public:
     {
         return true;
     }
+
+    virtual void stop(IOService *)
+    {}
 
     void free() override
     {}
@@ -243,6 +112,9 @@ public:
     }
 };
 
+class IOEventSource;
+inline std::function<void(IOEventSource *)> gOnEventSourceEnabled;
+
 class IOEventSource : public OSObject {
 public:
     OSObject *owner = nullptr;
@@ -251,6 +123,8 @@ public:
     virtual void enable()
     {
         enabled = true;
+        if (gOnEventSourceEnabled)
+            gOnEventSourceEnabled(this);
     }
 
     virtual void disable()
@@ -287,6 +161,11 @@ public:
                        void *a3 = nullptr)
     {
         return action(target, a0, a1, a2, a3);
+    }
+
+    void *getThread() const
+    {
+        return nullptr;
     }
 };
 
@@ -381,25 +260,12 @@ public:
 // --- Locks ------------------------------------------------------------------------------------------------------
 // A non-recursive lock (a second holder fails the test). Sleep releases it while the queue runs; a wakeup reaches the
 // sleeper gWakeNs later (the scheduler's thread wake).
-typedef void *event_t;
 typedef void *thread_t;
-typedef int wait_result_t;
-typedef uint32_t wait_interrupt_t;
 typedef void (*thread_continue_t)(void *, wait_result_t);
 #define THREAD_CONTINUE_NULL static_cast<thread_continue_t>(nullptr)
-
-enum {
-    THREAD_UNINT = 0,
-    THREAD_WAITING = -1,
-    THREAD_AWAKENED = 0,
-    THREAD_TIMED_OUT = 1
-};
+constexpr wait_result_t THREAD_WAITING = -1;
 
 inline uint64_t gWakeNs = 30000;
-
-struct IOLock {
-    bool held = false;
-};
 
 inline std::map<void *, uint64_t> gWakeups;  // event -> when its sleeper runs again
 inline event_t gWaitEvent = nullptr;
@@ -443,38 +309,6 @@ inline wait_result_t thread_block(thread_continue_t)
     return woken ? THREAD_AWAKENED : THREAD_TIMED_OUT;
 }
 
-inline IOLock *IOLockAlloc()
-{
-    return new IOLock;
-}
-
-inline void IOLockFree(IOLock *lock)
-{
-    delete lock;
-}
-
-inline void IOLockLock(IOLock *lock)
-{
-    if (lock->held)
-        throw std::logic_error("IOLockLock: already held (deadlock)");
-    lock->held = true;
-}
-
-inline bool IOLockTryLock(IOLock *lock)
-{
-    if (lock->held)
-        return false;
-    lock->held = true;
-    return true;
-}
-
-inline void IOLockUnlock(IOLock *lock)
-{
-    if (!lock->held)
-        throw std::logic_error("IOLockUnlock: not held");
-    lock->held = false;
-}
-
 inline void IOLockWakeup(IOLock *, void *event, bool)
 {
     gWakeups[event] = gNow + gWakeNs;
@@ -493,5 +327,113 @@ inline int IOLockSleepDeadline(IOLock *lock, void *event, uint64_t deadline, uin
         gWakeups.erase(event);
     IOLockLock(lock);
     return woken ? THREAD_AWAKENED : THREAD_TIMED_OUT;
+}
+
+// --- Thread calls (<kern/thread_call.h>) ----------------------------------------------------------------------------
+typedef int kern_return_t;
+typedef int thread_policy_flavor_t;
+typedef int *thread_policy_t;
+typedef uint32_t mach_msg_type_number_t;
+
+struct thread_precedence_policy_data_t {
+    int importance;
+};
+
+enum {
+    THREAD_PRECEDENCE_POLICY = 3,
+    THREAD_PRECEDENCE_POLICY_COUNT = 1,
+};
+
+inline void thread_set_thread_name(thread_t, const char *)
+{}
+
+extern "C" inline kern_return_t thread_policy_set(thread_t, thread_policy_flavor_t, thread_policy_t,
+                                                  mach_msg_type_number_t)
+{
+    return 0;
+}
+
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t param0, thread_call_param_t param1);
+
+enum {
+    THREAD_CALL_PRIORITY_HIGH = 0,
+    THREAD_CALL_PRIORITY_KERNEL = 1,
+    THREAD_CALL_PRIORITY_USER = 2,
+    THREAD_CALL_PRIORITY_LOW = 3,
+    THREAD_CALL_PRIORITY_KERNEL_HIGH = 4,
+};
+
+enum {
+    THREAD_CALL_OPTIONS_ONCE = 0x1,
+};
+
+struct StubThreadCall {
+    thread_call_func_t fn = nullptr;
+    thread_call_param_t param0 = nullptr;
+    uint64_t token = 0;
+    bool pending = false;
+    bool running = false;
+    bool rearm = false;
+};
+
+typedef StubThreadCall *thread_call_t;
+
+inline uint64_t gThreadCallDelayNs = 0;
+
+inline void stubScheduleThreadCall(thread_call_t call)
+{
+    call->pending = true;
+    const uint64_t tok = ++call->token;
+    gSchedule(gNow + gThreadCallDelayNs, [call, tok] {
+        if (!call->pending || call->token != tok)
+            return;
+        call->pending = false;
+        call->running = true;
+        call->fn(call->param0, nullptr);
+        call->running = false;
+        if (call->rearm) {
+            call->rearm = false;
+            stubScheduleThreadCall(call);
+        }
+    });
+}
+
+inline thread_call_t thread_call_allocate_with_options(thread_call_func_t fn, thread_call_param_t param0, int, uint32_t)
+{
+    auto *tc = new StubThreadCall;
+    tc->fn = fn;
+    tc->param0 = param0;
+    return tc;
+}
+
+inline boolean_t thread_call_enter(thread_call_t call)
+{
+    if (!call)
+        return 0;
+    const boolean_t wasPending = call->pending ? 1 : 0;
+    if (call->running) {
+        call->rearm = true;
+        return wasPending;
+    }
+    stubScheduleThreadCall(call);
+    return wasPending;
+}
+
+inline boolean_t thread_call_cancel_wait(thread_call_t call)
+{
+    if (!call)
+        return 0;
+    const boolean_t wasPending = call->pending ? 1 : 0;
+    ++call->token;
+    call->pending = false;
+    call->rearm = false;
+    return wasPending;
+}
+
+inline boolean_t thread_call_free(thread_call_t call)
+{
+    delete call;
+    return 1;
 }
 #endif

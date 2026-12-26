@@ -10,6 +10,7 @@ from the tree's own index (overlay_index.py), made from Switch/pretranslated.jso
 placed.
 """
 
+import concurrent.futures
 import json
 import os
 import shutil
@@ -49,25 +50,35 @@ def _owner(e: dict, original: os.stat_result) -> tuple[int, int]:
     return (0, 0) if e['path'].startswith(STAGED_APPS) else (original.st_uid, original.st_gid)
 
 
-def _place(root: Path, e: dict, original: os.stat_result) -> Path:
-    """Copy e's translated file to its System path below root, with the System file's mode."""
+def _place_file(root: Path, e: dict, original: os.stat_result) -> tuple[Path, int]:
     target = root / e['path'].lstrip('/')
     target.parent.mkdir(parents=True, exist_ok=True)
     with files.replacing(target) as partial:
-        shutil.copyfile(e['source'], partial)
-        progress.advance(partial.stat().st_size)
-        if hashing.sha256_file(partial, progress.advance) != e['sha256_out']:
+        copied, digest = hashing.copy_and_sha256(e['source'], partial)
+        if digest != e['sha256_out']:
             raise host.HostError(f'{e["path"]}: the translated file does not match its manifest')
     target.chmod(original.st_mode & 0o7777)
+    return target, copied
+
+
+def _place(root: Path, e: dict, original: os.stat_result) -> Path:
+    """Copy e's translated file to its System path below root, with the System file's mode."""
+    target, copied = _place_file(root, e, original)
+    progress.advance(copied)
     return target
 
 
-def carried_updates(delta_dir: Path, role: str, pinned: dict[str, str], out: Path) -> None:
+def carried_updates(
+    delta_dir: Path, role: str, pinned: dict[str, str], out: Path, manifest: Path | None = None
+) -> None:
     """Copy the delta's translations of the files `pinned` names ({System path: CDHash}) to out/<path>, with the list.
 
     A translation with any other CDHash means the pins are older than the edits: regenerate the update list.
     """
-    entries = {e['path']: e for e in delta.load(Path(delta_dir) / f'{role}.manifest.json')}
+    manifest_path = Path(delta_dir) / f'{role}.manifest.json' if manifest is None else Path(manifest)
+    entries = {e['path']: e for e in delta.load(manifest_path, root=Path(delta_dir))}
+    out_root = Path(out)
+    jobs: list[tuple[Path, Path]] = []
     for path, cdhash in sorted(pinned.items()):
         e = entries.get(path)
         if e is None:
@@ -77,11 +88,68 @@ def carried_updates(delta_dir: Path, role: str, pinned: dict[str, str], out: Pat
                 f"{path}: this translation's CDHash is {e.get('cdhash')}, the pinned update list says {cdhash}: "
                 f'regenerate ipsw/pretranslated/<kind>/{UPDATES_PINS.format(role=role)} with the trust modules'
             )
-        target = Path(out) / path.lstrip('/')
+        target = out_root / path.lstrip('/')
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(e['source'], target)
-        target.chmod(0o755)
-    (Path(out) / UPDATES_LIST).write_text(json.dumps(dict(sorted(pinned.items())), indent=1) + '\n')
+        jobs.append((e['source'], target))
+
+    def copy_one(src: Path, dst: Path) -> None:
+        shutil.copyfile(src, dst)
+        dst.chmod(0o755)
+
+    if len(jobs) <= 1:
+        for src, dst in jobs:
+            copy_one(src, dst)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(min(len(jobs), os.cpu_count() or 4)) as pool:
+            list(pool.map(lambda pair: copy_one(*pair), jobs))
+    out_root.mkdir(parents=True, exist_ok=True)
+    (out_root / UPDATES_LIST).write_text(json.dumps(dict(sorted(pinned.items())), indent=1) + '\n')
+
+
+def _resolve_overlay_entries(
+    root: Path, system: SystemStat, entries: list[dict]
+) -> tuple[list[tuple[dict, os.stat_result]], list[tuple[int, dict, os.stat_result]]]:
+    resolved: list[tuple[dict, os.stat_result]] = []
+    unique_by_ino: dict[int, dict] = {}
+    unique_jobs: list[tuple[int, dict, os.stat_result]] = []
+    for e in entries:
+        original = system(e['path'])
+        if not stat.S_ISREG(original.st_mode):
+            raise host.HostError(f'{e["path"]}: not a regular file on the System volume')
+        resolved.append((e, original))
+        first = unique_by_ino.get(original.st_ino)
+        if first is not None:
+            if (first['sha256_out'], first.get('cdhash')) != (e['sha256_out'], e.get('cdhash')):
+                raise host.HostError(f'{first["path"]} and {e["path"]} are one System file translated two ways')
+            continue
+        unique_by_ino[original.st_ino] = e
+        unique_jobs.append((original.st_ino, e, original))
+        (root / e['path'].lstrip('/')).parent.mkdir(parents=True, exist_ok=True)
+    return resolved, unique_jobs
+
+
+def _place_unique_entries(root: Path, unique_jobs: list[tuple[int, dict, os.stat_result]]) -> dict[int, Path]:
+    work = sum(e['source'].stat().st_size for _, e, _ in unique_jobs)
+    placed_targets: dict[int, Path] = {}
+    with progress.step('System: placing the translated files on Data', work):
+        if len(unique_jobs) <= 1:
+            for ino, e, original in unique_jobs:
+                target, copied = _place_file(root, e, original)
+                placed_targets[ino] = target
+                progress.advance(copied)
+            return placed_targets
+        workers = min(len(unique_jobs), os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            futures = {pool.submit(_place_file, root, e, original): ino for ino, e, original in unique_jobs}
+            try:
+                for done in concurrent.futures.as_completed(futures):
+                    target, copied = done.result()
+                    placed_targets[futures[done]] = target
+                    progress.advance(copied)
+            finally:
+                for pending in futures:
+                    pending.cancel()
+    return placed_targets
 
 
 class Deltas:
@@ -171,32 +239,27 @@ class Deltas:
         The staged system apps' translations also get .originals, from the role's CDHash pairs.
         """
         root = Path(data) / OVERLAY
+        resolved, unique_jobs = _resolve_overlay_entries(root, system, entries)
+        placed_targets = _place_unique_entries(root, unique_jobs)
         files, ids, placed = [], [], []
-        by_inode = {}
-        work = 2 * sum(e['source'].stat().st_size for e in entries)
-        with progress.step('System: placing the translated files on Data', work):
-            for e in entries:
-                original = system(e['path'])
-                if not stat.S_ISREG(original.st_mode):
-                    raise host.HostError(f'{e["path"]}: not a regular file on the System volume')
-                if original.st_ino in by_inode:
-                    first, data_id, record = by_inode[original.st_ino]
-                    if (first['sha256_out'], first.get('cdhash')) != (e['sha256_out'], e.get('cdhash')):
-                        raise host.HostError(f'{first["path"]} and {e["path"]} are one System file translated two ways')
-                    progress.advance(2 * e['source'].stat().st_size)
-                else:
-                    target = _place(root, e, original)
-                    placed.append((target, original, e))
-                    data_id = os.lstat(target).st_ino
-                    record = {
-                        'trust': True,
-                        'mode': f'{original.st_mode & 0o7777:04o}',
-                        'sha256': e['sha256_out'],
-                        'cdhash': e.get('cdhash', []),
-                    }
-                    by_inode[original.st_ino] = (e, data_id, record)
-                ids.append((e['path'], original.st_ino, data_id, _cdhash(e.get('cdhash') or [])))
-                files.append({'path': e['path'], **record})
+        by_inode: dict[int, tuple[int, dict]] = {}
+        for e, original in resolved:
+            ino = original.st_ino
+            if ino not in by_inode:
+                target = placed_targets[ino]
+                placed.append((target, original, e))
+                data_id = os.lstat(target).st_ino
+                record = {
+                    'trust': True,
+                    'mode': f'{original.st_mode & 0o7777:04o}',
+                    'sha256': e['sha256_out'],
+                    'cdhash': e.get('cdhash', []),
+                }
+                by_inode[ino] = (data_id, record)
+            else:
+                data_id, record = by_inode[ino]
+            ids.append((e['path'], ino, data_id, _cdhash(e.get('cdhash') or [])))
+            files.append({'path': e['path'], **record})
         manifest = {'files': files}
         text = json.dumps(manifest, indent=1) + '\n'
         root.mkdir(parents=True, exist_ok=True)

@@ -107,7 +107,10 @@ PACK_TOOLS = ('directpack', 'native-seed', 'libmock_iokit.dylib', 'own.metallib'
 # tools/gpu/make_pack.py framework_line and app_line): the probe loads that library from the crawl's root
 FRAMEWORK = re.compile(
     r' lib=(?:/System/Library/(?:(?:Private)?Frameworks/\w+\.framework/default'
-    r'|\S+?\.(?:bundle|framework/Resources)/\S+)|/Applications/Switch\w*\.app/default)\.metallib '
+    r'|ExtensionKit/Extensions/[^/\s]+\.appex/default'
+    r'|\S+?\.(?:bundle|framework/Resources)/\S+)'
+    r'|/private/var/staged_system_apps/[^/\s]+\.app/Extensions/[^/\s]+\.appex/default'
+    r'|/Applications/Switch\w*\.app/default)\.metallib '
 )
 LIBRARY = re.compile(r' lib=(\S+)')
 # A function a state links (" | <vl|vp|fl|fp> <function> lib=<library> ..."): its library is not the state's
@@ -124,8 +127,10 @@ OS_BUILD = re.compile(r' os=\S+')
 # programs in the shader heap at its first lookup (gpu.cpp Device::pipeline), so the pack's size is file size only.
 CA_TIERS = ('corpus', 'demand', 'manifest', 'variants', 'blend', 'fetch', 'closure')
 # The tiers the generator derives and no device or manifest named: their states are laid after the launch set
-# (runtime/pack.h PackHeader::tier0), their lines marked by cold_line
+# (runtime/pack.h PackHeader::tier0), their lines marked by cold_line. On iOS 27 (24B119), glass and blur family
+# variants, their context closure, and their primary blend forms stay in tier 0 to avoid cold-tier stalls.
 COLD_TIERS = ('variants', 'blend', 'fetch', 'closure')
+HOT_GLASS_BLUR_BLENDS = frozenset({'non', 'cpy', 'add'})
 
 
 def cold_line(line: str) -> str:
@@ -133,18 +138,45 @@ def cold_line(line: str) -> str:
     return line.replace(' samples=', ' tier=1 samples=', 1)
 
 
-def ca_corpus(qc: Path, corpus: Path, work: Path, names: list[str] = (), preferences: Path = STAGER) -> Path:
-    """Give the corpus with its Core Animation lines as harvested and those made from their names (ca/ tables).
+def cold_ca_line(tables: object, tier: str, line: str) -> bool:
+    """Whether a Core Animation state of `tier` is placed in tier 1 instead of tier 0."""
+    if tier not in COLD_TIERS:
+        return False
+    if not getattr(tables, 'v27', None):
+        return True
+    if tier == 'variants':
+        return False
+    if tier not in ('blend', 'closure'):
+        return True
+    import caspec  # noqa: PLC0415
+    import caspec27  # noqa: PLC0415
 
-    RenderBox's states follow the corpus's own, with the tier-1 closure rb/rbclosure.py makes of them. Without this
-    QuartzCore's tables in ca/, the corpus as it is.
-    """
+    name = caspec.corpus_fields(line)[0]
+    s = caspec.decode(tables, name) if name else None
+    tf = next((code for code, idx in tables.dec['TextureFunction'].items() if idx == s.T), '') if s else ''
+    if not any(tf in family for family in caspec27.VARIANT_FAMILIES):
+        return True
+    blend = next((code for code, idx in tables.dec['BlendFunction'].items() if idx == s.pipeB), '')
+    return tier != 'closure' and blend not in HOT_GLASS_BLUR_BLENDS
+
+
+def _qc_tables_path(qc: Path) -> tuple[str, Path | None]:
     digest = hashlib.sha256(qc.read_bytes()).hexdigest()
     for path in sorted((HERE / 'ca').glob('qc-*.json')):
         with open(path) as f:
             if json.load(f).get('metallib_sha256') == digest:
-                break
-    else:
+                return digest, path
+    return digest, None
+
+
+def ca_corpus(qc: Path, corpus: Path, work: Path, names: list[str] = (), preferences: Path = STAGER) -> Path:
+    """Give the corpus with its Core Animation lines as harvested and those made from their names (ca/ tables).
+
+    RenderBox's states follow the corpus's own, with the tier-1 closure rb/rbclosure.py makes of them (target-retargeted
+    forms promoted to tier 0). Without this QuartzCore's tables in ca/, the corpus as it is.
+    """
+    digest, path = _qc_tables_path(qc)
+    if path is None:
         print(f"make_pack: no QuartzCore tables for default.metallib {digest[:16]}: the corpus's states as they are")
         return corpus
     out = work / 'corpus.ca.log'
@@ -157,15 +189,56 @@ def ca_corpus(qc: Path, corpus: Path, work: Path, names: list[str] = (), prefere
     cif10 = deepcolour.cif10(preferences)
     print(f'make_pack: CADeviceUseCIF10 as {preferences.name} leaves it: {"MobileGestalt" if cif10 is None else cif10}')
     renderbox, why = renderbox_tagger(digest)
+    rb_clos = renderbox_closure(digest, lines)
+    hot_rb = renderbox_hot_closure_keys(digest, lines)
     with open(out, 'w') as dst:
         dst.writelines(renderbox(line) for line in lines if not caspec.corpus_fields(line)[0])
-        dst.writelines(cold_line(renderbox(line)) + '\n' for line in renderbox_closure(digest, lines))
+        dst.writelines((str if state_key(line) in hot_rb else cold_line)(renderbox(line)) + '\n' for line in rb_clos)
         for tier, made in ca_states(path, corpus, names, cif10):
             dst.writelines(line + '\n' for line in made)
             print(f'make_pack: Core Animation states, {tier}: {len(made)}')
     for reason, count in sorted(why.items()):
         print(f'make_pack: RenderBox fetching states, {reason}: {count}')
     return out
+
+
+def ca_corpus_groups(
+    qc: Path, corpus: Path, work: Path, names: list[str] = (), preferences: Path = STAGER
+) -> dict[str, list[str]]:
+    """Give cache-isolated pack line groups for quartzcore, renderbox, and remaining domains."""
+    del work
+    digest, path = _qc_tables_path(qc)
+    with open(corpus) as src:
+        lines = src.readlines()
+    if path is None:
+        print(f"make_pack: no QuartzCore tables for default.metallib {digest[:16]}: the corpus's states as they are")
+        return {'other': lines}
+    sys.path.insert(0, str(HERE / 'ca'))
+    import caspec  # noqa: PLC0415 (ca/ is only on the path here)
+    import deepcolour  # noqa: PLC0415
+
+    cif10 = deepcolour.cif10(preferences)
+    print(f'make_pack: CADeviceUseCIF10 as {preferences.name} leaves it: {"MobileGestalt" if cif10 is None else cif10}')
+    renderbox, why = renderbox_tagger(digest)
+    other = [renderbox(line) for line in lines if not caspec.corpus_fields(line)[0]]
+    rb_clos = renderbox_closure(digest, lines, include_have=True)
+    hot_rb = renderbox_hot_closure_keys(digest, lines)
+    rb_hot = [renderbox(line) + '\n' for line in rb_clos if state_key(line) in hot_rb]
+    rb_cold = [cold_line(renderbox(line)) + '\n' for line in rb_clos]
+    ca_groups = ca_state_groups(path, corpus, names, cif10)
+    for group_tiers in ca_groups.values():
+        for tier, made in group_tiers:
+            print(f'make_pack: Core Animation states, {tier}: {len(made)}')
+    for reason, count in sorted(why.items()):
+        print(f'make_pack: RenderBox fetching states, {reason}: {count}')
+    return {
+        'quartzcore_hot': [line + '\n' for _tier, made in ca_groups['quartzcore_hot'] for line in made],
+        'quartzcore_manifest': [line + '\n' for _tier, made in ca_groups['quartzcore_manifest'] for line in made],
+        'quartzcore': [line + '\n' for _tier, made in ca_groups['quartzcore'] for line in made],
+        'other': other,
+        'renderbox_hot': rb_hot,
+        'renderbox': rb_cold,
+    }
 
 
 def renderbox_tagger(digest: str) -> tuple[Callable[[str], str], dict[str, int]]:
@@ -183,17 +256,69 @@ def renderbox_tagger(digest: str) -> tuple[Callable[[str], str], dict[str, int]]
     return made
 
 
-def renderbox_closure(digest: str, lines: list[str]) -> list[str]:
-    """Give the RenderBox states rb/rbclosure.py makes of the corpus's that the corpus lacks.
+def renderbox_closure(digest: str, lines: list[str], *, include_have: bool = False) -> list[str]:
+    """Give the RenderBox states rb/rbclosure.py makes of the corpus's (optionally keeping corpus closure states).
 
     For the IPSW whose QuartzCore library has SHA-256 `digest`; none where its rb/ table has no closure.
     """
     sys.path.insert(0, str(HERE / 'rb'))
     import rbclosure  # noqa: PLC0415 (rb/ is only on the path here)
 
-    made = rbclosure.made(HERE / 'rb', digest, lines, state_key)
+    made = rbclosure.made(HERE / 'rb', digest, lines, state_key, include_have=include_have)
     print(f'make_pack: RenderBox states, closure: {len(made)}')
     return made
+
+
+def renderbox_hot_closure_keys(digest: str, lines: list[str]) -> set[str]:
+    """Give the RenderBox closure state keys promoted into tier 0 for `digest`."""
+    sys.path.insert(0, str(HERE / 'rb'))
+    import rbclosure  # noqa: PLC0415 (rb/ is only on the path here)
+
+    hot = rbclosure.hot_made_keys(HERE / 'rb', digest, lines, state_key)
+    if hot:
+        print(f'make_pack: RenderBox states, closure tier 0: {len(hot)}')
+    return hot
+
+
+def _ca_harvested_and_named(tables: object, corpus: Path, names: list[str]) -> tuple[list[str], list[str]]:
+    import caset  # noqa: PLC0415
+    import caspec  # noqa: PLC0415
+
+    with open(corpus) as f:
+        drawn = [line.rstrip('\n') for line in f if line.startswith('R ok=1 ') and caspec.corpus_fields(line)[0]]
+    drawn = [line for line in drawn if drawn_here(line, tables.t['build'])]
+    foreign = {line for line in drawn if not caspec.made_of_name(tables, line)}
+    print(f"make_pack: Core Animation states harvested, another build's constants for their names: {len(foreign)}")
+    harvested = [line for line in drawn if line not in foreign]
+    named = caset.corpus_names(str(corpus), tables) + [n for n in names if caset.makes(tables, n)]
+    return harvested, named
+
+
+def _dedup_state_lines(lines: list[str], seen: set[str]) -> list[str]:
+    out = []
+    for line in lines:
+        key = state_key(line)
+        if key not in seen:
+            seen.add(key)
+            out.append(line)
+    return out
+
+
+def _tag_ca_tiers(
+    tables: object, tiers: list[tuple[str, list[str]]], why: dict[str, int]
+) -> list[tuple[str, list[str]]]:
+    import caset  # noqa: PLC0415
+
+    return [
+        (
+            tier,
+            [
+                (cold_line if cold_ca_line(tables, tier, line) else str)(caset.with_fetch_rung(tables, line, why))
+                for line in lines
+            ],
+        )
+        for tier, lines in tiers
+    ]
 
 
 def ca_states(
@@ -212,29 +337,56 @@ def ca_states(
     import caspec  # noqa: PLC0415
 
     tables = caspec.Tables(str(tables_path))
+    harvested, named = _ca_harvested_and_named(tables, corpus, names)
     keys: set[str] = set()
-
-    def fresh(line: str) -> bool:
-        key = state_key(line)
-        return not (key in keys or keys.add(key))
-
-    with open(corpus) as f:
-        drawn = [line.rstrip('\n') for line in f if line.startswith('R ok=1 ') and caspec.corpus_fields(line)[0]]
-    drawn = [line for line in drawn if drawn_here(line, tables.t['build'])]
-    foreign = {line for line in drawn if not caspec.made_of_name(tables, line)}
-    print(f"make_pack: Core Animation states harvested, another build's constants for their names: {len(foreign)}")
-    out = [('harvested', [line for line in drawn if line not in foreign and fresh(line)])]
-    named = caset.corpus_names(str(corpus), tables) + [n for n in names if caset.makes(tables, n)]
+    out = [('harvested', _dedup_state_lines(harvested, keys))]
     for tier, labels in caset.labels(tables, named, CA_TIERS, cif10).items():
-        out.append((tier, [line for line in (caspec.state_line(tables, n) for n in labels) if fresh(line)]))
+        out.append((tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], keys)))
     why: dict[str, int] = {}
-    tagged = [
-        (tier, [(cold_line if tier in COLD_TIERS else str)(caset.with_fetch_rung(tables, line, why)) for line in lines])
-        for tier, lines in out
-    ]
+    tagged = _tag_ca_tiers(tables, out, why)
     for reason, count in sorted(why.items()):
         print(f'make_pack: fetching states, {reason}: {count}')
     return tagged
+
+
+def ca_state_groups(
+    tables_path: Path, corpus: Path, names: list[str] = (), cif10: bool | None = None
+) -> dict[str, list[tuple[str, list[str]]]]:
+    """Give cache-isolated Core Animation state groups: quartzcore_hot, quartzcore_manifest, and quartzcore."""
+    sys.path.insert(0, str(HERE / 'ca'))
+    import caset  # noqa: PLC0415 (ca/ is only on the path here)
+    import caspec  # noqa: PLC0415
+
+    tables = caspec.Tables(str(tables_path))
+    harvested, named = _ca_harvested_and_named(tables, corpus, names)
+    grouped = caset.label_groups(tables, named, cif10)
+
+    manifest_keys: set[str] = set()
+    manifest_tiers = [
+        (tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], manifest_keys))
+        for tier, labels in grouped['quartzcore_manifest']
+    ]
+
+    hot_keys: set[str] = set()
+    hot_tiers = [('harvested', _dedup_state_lines(harvested, hot_keys))]
+    for tier, labels in grouped['quartzcore_hot']:
+        hot_tiers.append((tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], hot_keys)))
+
+    closure_keys = set(manifest_keys)
+    closure_tiers = [
+        (tier, _dedup_state_lines([caspec.state_line(tables, n) for n in labels], closure_keys))
+        for tier, labels in grouped['quartzcore']
+    ]
+
+    why: dict[str, int] = {}
+    result = {
+        'quartzcore_hot': _tag_ca_tiers(tables, hot_tiers, why),
+        'quartzcore_manifest': _tag_ca_tiers(tables, manifest_tiers, why),
+        'quartzcore': _tag_ca_tiers(tables, closure_tiers, why),
+    }
+    for reason, count in sorted(why.items()):
+        print(f'make_pack: fetching states, {reason}: {count}')
+    return result
 
 
 def drawn_here(line: str, build: str) -> bool:
@@ -425,37 +577,99 @@ def build(work: Path, links: Links, metal_abi: Path, context_header: Path) -> tu
 
 # The states are probed in buckets, each its own probe processes over a share of the states (fnv64 of the state's line,
 # so a state stays in its bucket whatever else changes), all at once: a bucket's outputs are a function of its states
-# and the tools alone (what a cache of probe runs can key by). Bucket 0 also draws the driver's own states
-# (PROBE_OWN_LIB). Our own apps' states (APP_LIBRARY) are one more bucket after these, the only one whose probe reads
-# the apps' libraries: an app's shader edit reruns that bucket alone.
-BUCKETS = 16
+# and the tools alone (what a cache of probe runs can key by). Our own apps' states (APP_LIBRARY) go to bucket<count>,
+# the driver's own states (PROBE_OWN_LIB + context.log) go to bucket<count+1>, and embedded data libraries go to
+# bucket<count+2> when requested.
+BUCKETS = 64
 APP_LIBRARY = re.compile(r' lib=/Applications/Switch\w*\.app/default\.metallib')
+DATA_LIBRARY = re.compile(r' lib=data:([0-9a-f]{64})(?= |$)')
 
 
-def split_buckets(corpus: Path, work: Path, count: int) -> list[Path]:
+def split_buckets(
+    corpus: Path,
+    work: Path,
+    count: int,
+    embedded_shas: frozenset[str] = frozenset(),
+    with_embedded: bool = False,
+) -> list[Path]:
     """Write each bucket's corpus (its Core Animation lines, in corpus order) into work/bucket<i>/corpus.log.
 
-    The count buckets share every state but our own apps', which bucket<count> holds.
+    Layout: 0..count-1 shared OS/framework states; count = apps; count+1 = driver own states (warm-up only);
+    count+2 (when `with_embedded`) = embedded data library states.
 
     Each bucket starts with the first downsample_4_frag state: the probe's warm-up draws it so its dummy sampler takes
     NVK's sampler index 0 (layouts.py reads a handle naming index 0 as no sampler). A bucket that also holds it probes
     it twice; mkpack.py keeps one.
     """
-    lines: list[list[str]] = [[] for _ in range(count + 1)]
+    extra = 3 if with_embedded else 2
+    lines: list[list[str]] = [[] for _ in range(count + extra)]
     warm = ''
     with open(corpus) as f:
         for line in f:
             if line.startswith('R ') and (' label=com.apple.coreanimation.' in line or FRAMEWORK.search(line)):
-                at = count if APP_LIBRARY.search(line) else packfile.fnv(line.split(' ', 3)[3].encode()) % count
+                if with_embedded and embedded_shas and any(s in embedded_shas for s in DATA_LIBRARY.findall(line)):
+                    at = count + 2
+                elif APP_LIBRARY.search(line):
+                    at = count
+                else:
+                    at = packfile.fnv(line.split(' ', 3)[3].encode()) % count
                 lines[at].append(line)
                 warm = warm or (line if 'f downsample_4_frag' in line else '')
             elif line.startswith('D ok=1 '):  # a compute dispatch shape (directpack.mm's kernels)
-                lines[packfile.fnv(line.encode()) % count].append(line)
+                if with_embedded and embedded_shas and any(s in embedded_shas for s in DATA_LIBRARY.findall(line)):
+                    at = count + 2
+                else:
+                    at = packfile.fnv(line.encode()) % count
+                lines[at].append(line)
     dirs = []
     for i, part in enumerate(lines):
         d = work / f'bucket{i}'
         d.mkdir(parents=True)
         (d / 'corpus.log').write_text(warm + ''.join(part))
+        dirs.append(d)
+    return dirs
+
+
+def _is_pack_state_line(line: str) -> bool:
+    return (
+        line.startswith('R ') and (' label=com.apple.coreanimation.' in line or FRAMEWORK.search(line))
+    ) or line.startswith('D ok=1 ')
+
+
+def split_units(
+    corpus: Path,
+    work: Path,
+    unit_names: list[str],
+    route: Callable[[str], str],
+) -> list[Path]:
+    """Write each semantic unit's corpus into work/<unit>/corpus.log using `route(line) -> unit_name`.
+
+    Empty units get an empty corpus.log so probe.py / directbucket.py fast-skip them without spawning directpack.
+    """
+    with open(corpus) as f:
+        return split_unit_groups({'all': f.readlines()}, work, unit_names, lambda _group, line: route(line))
+
+
+def split_unit_groups(
+    groups: dict[str, list[str]],
+    work: Path,
+    unit_names: list[str],
+    route: Callable[[str, str], str],
+) -> list[Path]:
+    """Write each semantic unit's corpus into work/<unit>/corpus.log using `route(group, line) -> unit_name`."""
+    lines: dict[str, list[str]] = {name: [] for name in unit_names}
+    for group, group_lines in groups.items():
+        for line in group_lines:
+            if _is_pack_state_line(line):
+                unit = route(group, line)
+                if unit not in lines:
+                    raise ValueError(f'router returned unknown unit {unit!r}')
+                lines[unit].append(line)
+    dirs = []
+    for name in unit_names:
+        d = work / name
+        d.mkdir(parents=True)
+        (d / 'corpus.log').write_text(''.join(lines[name]))
         dirs.append(d)
     return dirs
 
@@ -507,11 +721,11 @@ def state_key(line: str) -> str:
 
 
 def stamp(pack_bin: Path, stack: int) -> None:
-    """Write the stack key into pack.bin's header."""
-    pack = bytearray(pack_bin.read_bytes())
-    # PackHeader.stack, after the section table
-    struct.pack_into('<Q', pack, 8 + 16 + 8 * 2 * packfile.SECTIONS, stack)
-    pack_bin.write_bytes(pack)
+    """Write the stack key into pack.bin's header in place."""
+    with open(pack_bin, 'r+b') as f:
+        # PackHeader.stack, after the section table
+        f.seek(8 + 16 + 8 * 2 * packfile.SECTIONS)
+        f.write(struct.pack('<Q', stack))
 
 
 def link(out: Path, buckets: list[Path], stack: int, inventory: Path | None = None) -> None:
@@ -593,8 +807,9 @@ def main() -> None:
 
     env = probe_env()
     buckets = split_buckets(corpus, work, BUCKETS)
+    own_name = f'bucket{BUCKETS + 1}'
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
-        for line in pool.map(lambda b: bucket(work, b, qc, env), buckets):
+        for line in pool.map(lambda b: bucket(work, b, qc, env, is_own=(b.name == own_name)), buckets):
             print(line)
     link(out, buckets, stack)
     if '--clean' in sys.argv[1:]:

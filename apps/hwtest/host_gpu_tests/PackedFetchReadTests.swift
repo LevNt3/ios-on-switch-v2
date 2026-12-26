@@ -9,15 +9,7 @@ import XCTest
 /// half, a missing alpha 1; most are not the exact quotient, so the run tells the two apart.
 final class PackedFetchReadTests: XCTestCase {
     func testEveryTexelReadsTheNearestHalf() async throws {
-        let directory =
-            (ProcessInfo.processInfo.environment["TEST_SRCDIR"].map { $0 + "/_main/" } ?? "") + "apps/hwtest/shaders"
-        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
-        let source = try ["HWTest.metal", "PackedFetchRead.metal"]
-            .map { try String(contentsOfFile: directory + "/" + $0, encoding: .utf8) }.joined(separator: "\n")
-        let gpu = GPU(
-            device: device, queue: try XCTUnwrap(device.makeCommandQueue()),
-            library: try await device.makeLibrary(source: source, options: MTLCompileOptions())
-        )
+        let gpu = try HostFacts.makeGPU(shaders: ["HWTest.metal", "PackedFetchRead.metal"])
         for format in PackedFetchRead.formats {
             for half in [false, true] {
                 let r = try await PackedFetchRead.run(gpu, format, half: half)

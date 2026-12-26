@@ -303,4 +303,41 @@ TEST(PromiseWatch, RearmAdvancesGenerationPreventingStalePromiseClaimOrCheck)
 	EXPECT_EQ(switch_gpu_present_watch_claim(&watch, alwaysVisible, alwaysVisible),
 		  SWITCH_GPU_PRESENT_WATCH_HIDDEN);
 }
+
+TEST(PresentWatchAbort, ClaimsArmedDueAndPromisedOnceAndPreservesTokens)
+{
+	switch_gpu_present_watch watch = {};
+	const switch_gpu_backing_token job = {40, 3, SWITCH_GPU_ENGINE_GM20B, 17};
+	const switch_gpu_backing_token promise = {9, 0, SWITCH_GPU_ENGINE_PROMISE, 2052};
+	switch_gpu_backing_token snap[SWITCH_GPU_PRESENT_WATCH_MAX] = {};
+	uint32_t count = 0;
+
+	EXPECT_FALSE(switch_gpu_present_watch_abort(&watch));
+
+	switch_gpu_present_watch_arm(&watch, &job);
+	EXPECT_TRUE(switch_gpu_present_watch_abort(&watch));
+	EXPECT_EQ(switch_gpu_present_watch_state(&watch),
+		  uint32_t(SWITCH_GPU_PRESENT_WATCH_CLAIMED));
+	EXPECT_EQ(switch_gpu_present_watch_snapshot(&watch, snap, &count, nullptr),
+		  uint32_t(SWITCH_GPU_PRESENT_WATCH_CLAIMED));
+	ASSERT_EQ(count, 1u);
+	EXPECT_EQ(snap[0].queue, 17u);
+	EXPECT_FALSE(switch_gpu_present_watch_abort(&watch));
+	switch_gpu_present_watch_reset(&watch);
+
+	switch_gpu_present_watch_arm(&watch, &job);
+	ASSERT_TRUE(switch_gpu_present_watch_fenced(&watch, kUid, 40));
+	EXPECT_TRUE(switch_gpu_present_watch_abort(&watch));
+	EXPECT_FALSE(switch_gpu_present_watch_abort(&watch));
+	switch_gpu_present_watch_reset(&watch);
+
+	switch_gpu_present_watch_promise(&watch, &promise);
+	EXPECT_TRUE(switch_gpu_present_watch_abort(&watch));
+	EXPECT_EQ(switch_gpu_present_watch_snapshot(&watch, snap, &count, nullptr),
+		  uint32_t(SWITCH_GPU_PRESENT_WATCH_CLAIMED));
+	ASSERT_EQ(count, 1u);
+	EXPECT_EQ(snap[0].engine, SWITCH_GPU_ENGINE_PROMISE);
+	EXPECT_EQ(snap[0].queue, 2052u);
+	EXPECT_FALSE(switch_gpu_present_watch_abort(&watch));
+}
 }  // namespace

@@ -3,35 +3,9 @@
 #include "gpu_internal.h"
 #include "SwitchGpuWordWait.h"
 
-/* Whether nvif_chan_gpfifo_wait(gpfifo_nr, push_nr) would find its room now, counted as nvif counts it (the GET reports
- * on the semaphore page, its post size, a wrap of the push buffer that kicks one more entry). */
 static int chan_room(struct tgm_chan *chan, u32 gpfifo_nr, u32 push_nr)
 {
-	struct nvif_chan *c = &chan->chan;
-	struct nvif_push *push = &c->push;
-	u32 post = c->func->gpfifo.post ? c->func->gpfifo.post_size : 0;
-	s32 free = 0;
-
-	if (gpfifo_nr)
-		push_nr += post;
-	if (push_nr)
-		gpfifo_nr++;
-	if (push->cur + push_nr > push->end) {
-		u32 nr = push_nr + post;
-		u32 cur = push->cur - (u32 *)push->mem.object.map.ptr;
-		u32 get = c->func->push.read_get(c);
-
-		if (get <= cur ? push->hw.max - cur < nr && (!get || get - 1 < nr)
-			       : get - cur - 1 < nr)
-			return 0;
-		gpfifo_nr++;
-	}
-	if ((u32)c->gpfifo.free >= gpfifo_nr)
-		return 1;
-	free = (s32)c->func->gpfifo.read_get(c) - (s32)c->gpfifo.cur - 1;
-	if (free < 0)
-		free += c->gpfifo.max + 1;
-	return (u32)free >= gpfifo_nr;
+	return gm20b_ring_room(&chan->chan, gpfifo_nr, push_nr);
 }
 
 int tgm_chan_room(struct tgm_chan *chan, u32 gpfifo_nr, u32 push_nr)
@@ -238,8 +212,7 @@ static inline void chan_push_nopost(struct tgm_chan *chan)
 		const u32 put = (u32)(push->bgn - (u32 *)push->mem.object.map.ptr);
 		const u32 cnt = (u32)(push->cur - push->bgn);
 
-		chan->chan.func->gpfifo.push(&chan->chan, true, push->addr + ((u64)put << 2),
-					     cnt << 2, false);
+		gm20b_gpfifo_push(&chan->chan, true, push->addr + ((u64)put << 2), cnt << 2, false);
 		push->bgn = push->cur;
 	}
 }
@@ -289,7 +262,7 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 	}
 	/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
 	/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
-	if (stats_on()) {
+	if (chan_stamps_on(chan)) {
 		const u64 end_va = chan_stamps_va(chan, next) + offsetof(struct tgm_stamps, end);
 		PUSH_MTHD(push, NV906F, SEMAPHOREA,
 			  NVVAL(NV906F, SEMAPHOREA, OFFSET_UPPER, upper_32_bits(end_va)),
@@ -325,7 +298,7 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 				  NVDEF(NV906F, SEMAPHORED, RELEASE_SIZE, 4BYTE));
 	}
 	/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
-	nvif_chan_gpfifo_post(&chan->chan);
+	gm20b_gpfifo_post(&chan->chan);
 	if (announce) {
 		/* NOLINTNEXTLINE(bugprone-signed-bitwise): nouveau's PUSH_MTHD computes in int */
 		PUSH_MTHD(push, NV906F, NON_STALL_INTERRUPT, 0);
@@ -352,6 +325,7 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 			__atomic_fetch_add(&tgm_wstat.quiet, 1, __ATOMIC_RELAXED);
 	}
 	WRITE_ONCE(chan->submitted, next);
+	switch_gpu_live_dir_submitted(&tgm_live_dir, chan->chid, next);
 	/* The ownership order goes no earlier: a kill of the channel releases its fence word only up to chan->submitted
 	 * (tgm_chan_killed), so a reader that found the job's records before this store could acquire a seqno no kill
 	 * releases. */
@@ -359,6 +333,8 @@ static u32 chan_fence_job(struct tgm_chan *chan, int external, u32 first, u32 ne
 		switch_gpu_backing_finish(owned);
 	switch_gpu_busy_kick(&tgm_busy, chan->chid, next);
 	switch_emc_gpu_submit();
+	if (announce)
+		switch_idle_note_gpu_kick();
 	chan_push_nopost(chan);
 	chan->chan.defer_kick = false;
 	chan_doorbell(chan);
@@ -520,6 +496,28 @@ static int backing_dependency(struct tgm_chan *chan, const struct switch_gpu_bac
 			  lower_32_bits(va), SEMAPHOREC, (u32)token->value, SEMAPHORED,
 			  NVDEF(NV906F, SEMAPHORED, OPERATION, ACQ_GEQ) |
 				  NVDEF(NV906F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED));
+		if (chan->high) {
+			const u32 slot = (u32)(token->queue / TGM_FENCE_SLOT);
+			u32 word;
+
+			for (word = 0; word < SWITCH_GPU_LIVE_SLOTS / 64u; ++word) {
+				u64 bits = __atomic_load_n(&tgm_live_dir.live_mask[word],
+							   __ATOMIC_ACQUIRE);
+
+				while (bits) {
+					const u32 chid = word * 64u + (u32)__builtin_ctzll(bits);
+					struct switch_gpu_live_info source;
+
+					bits &= bits - 1u;
+					if (chid != chan->chid &&
+					    switch_gpu_live_dir_read_entry(&tgm_live_dir, chid,
+									   &source) &&
+					    source.fence_offset < TGM_FENCE_BYTES &&
+					    source.fence_offset / TGM_FENCE_SLOT == slot)
+						tgm_hold_need(tgm_gpu.device, source.chid);
+				}
+			}
+		}
 	} else if (token->engine == SWITCH_GPU_ENGINE_VIC ||
 		   token->engine == SWITCH_GPU_ENGINE_NVDEC ||
 		   token->engine == SWITCH_GPU_ENGINE_DISPLAY ||
@@ -566,10 +564,13 @@ static int backing_waits(struct tgm_chan *chan, const struct switch_gpu_backing_
 int tgm_backing_dependencies(struct tgm_chan *chan, const struct switch_gpu_backing_token *tokens,
 			     u32 count)
 {
-	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32] = {0};
+	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32];
 
+	if (!count)
+		return 0;
 	if (count > TegraGM20BMaxJobDependencies)
 		return -E2BIG;
+	memset(unsettled, 0, ((count + 31u) / 32u) * sizeof(unsettled[0]));
 	const u32 promises = backing_unsettled(tokens, count, unsettled);
 	const int ret = backing_waits(chan, tokens, count, unsettled);
 	if (!ret && promises)
@@ -581,7 +582,6 @@ int tgm_backing_dependencies(struct tgm_chan *chan, const struct switch_gpu_back
 struct chan_job {
 	struct tgm_chan *chan;
 	const struct tgm_push *pushes;
-	const struct tgm_prof *prof;
 	u32 first;        /* the GPFIFO entry the current batch starts at, for the hang log */
 	int unprefetched; /* the first push follows the L2 and TLB maintenance */
 };
@@ -592,20 +592,9 @@ static inline __attribute__((always_inline)) void chan_job_entry(void *context, 
 	struct chan_job *job = context;
 	struct tgm_chan *chan = job->chan;
 	const struct tgm_push *pushes = job->pushes;
-	const struct tgm_prof *prof = job->prof;
 
-	nvif_chan_gpfifo_push(&chan->chan, pushes[i].va, pushes[i].dwords << 2,
-			      pushes[i].no_prefetch || (job->unprefetched && !i));
-#if TGM_STATS && TGM_PROF
-	if (prof && chan->prof_cls[i] != TGM_PC_SKIP) {
-		push_stamp(&chan->chan.push,
-			   chan->ring_va + CHAN_PROF + i * sizeof(struct tgm_stamp),
-			   chan->submitted + 1);
-		PUSH_KICK(&chan->chan.push);
-	}
-#else
-	(void)prof;
-#endif
+	gm20b_gpfifo_push(&chan->chan, false, pushes[i].va, pushes[i].dwords << 2,
+			  pushes[i].no_prefetch || (job->unprefetched && !i));
 }
 
 /* A batch's end inside a job: the WFI release of its seqno, as an entry of the job's kick (deferred: no GP_PUT write; the
@@ -618,7 +607,7 @@ static void chan_job_fence(void *context, u32 seqno)
 	struct nvif_push *push = &chan->chan.push;
 
 	tgm_hang_log_submit(&chan->hang, seqno, job->first, chan->chan.gpfifo.cur);
-	if (stats_on())
+	if (stamps_on())
 		push_stamp(push, chan_stamps_va(chan, seqno) + offsetof(struct tgm_stamps, end),
 			   seqno);
 	/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
@@ -630,7 +619,7 @@ static void chan_job_fence(void *context, u32 seqno)
 			  NVDEF(NV906F, SEMAPHORED, RELEASE_WFI, EN) |
 			  NVDEF(NV906F, SEMAPHORED, RELEASE_SIZE, 4BYTE));
 	/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
-	PUSH_KICK(push);
+	gm20b_push_kick(&chan->chan);
 	job->first = chan->chan.gpfifo.cur;
 }
 
@@ -644,25 +633,11 @@ static void chan_submission_room(struct tgm_chan *chan, const struct tgm_push *p
 				 u32 dependency_count, u32 job_fences, const struct tgm_prof **prof,
 				 u32 *entries, u32 *words)
 {
-	u32 stamps = 0;
-#if TGM_STATS && TGM_PROF
-	u32 profiled = READ_ONCE(chan->prof_seqno);
-	u32 i;
-
-	if (profiled && (s32)(tgm_chan_completed(chan) - profiled) > CHAN_NSTAMPS)
-		profiled = 0;
-	if (*prof && (chan->kernel || count > TGM_PROF_MAX || profiled))
-		*prof = NULL;
-	for (i = 0; *prof && i < count; i++)
-		stamps += switch_gpu_prof_stamped(chan->critical, &pushes[i], i, count,
-						  (*prof)->cls[i]);
-#else
 	(void)chan;
 	(void)pushes;
 	*prof = NULL;
-#endif
-	*entries = count + 6 + stamps + job_fences + CHAN_WAKE_ENTRIES + 1;
-	*words = CHAN_FENCE_DWORDS + 64 + 5 * (dependency_count + 1) + 16 * stamps +
+	*entries = count + 6 + job_fences + CHAN_WAKE_ENTRIES + 1;
+	*words = CHAN_FENCE_DWORDS + 64 + 5 * (dependency_count + 1) +
 		 SWITCH_GPU_FENCE_POINT_DWORDS * job_fences + CHAN_WAKE_DWORDS + 16 +
 		 5 * SWITCH_GPU_MAX_RELEASES;
 }
@@ -680,8 +655,8 @@ chan_sibling_waits(struct tgm_chan *chan, const struct switch_gpu_sibling_wait *
 		/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
 		/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
 		PUSH_MTHD(&chan->chan.push, NV906F, SEMAPHOREA, upper_32_bits(fence_gpu),
-			  SEMAPHOREB, lower_32_bits(fence_gpu), SEMAPHOREC,
-			  siblings[i].seqno, SEMAPHORED,
+			  SEMAPHOREB, lower_32_bits(fence_gpu), SEMAPHOREC, siblings[i].seqno,
+			  SEMAPHORED,
 			  NVDEF(NV906F, SEMAPHORED, OPERATION, ACQ_GEQ) |
 				  NVDEF(NV906F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED));
 		/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
@@ -748,11 +723,12 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	int tlb = 0;
 	int l2_flush_inval = 0;
 	int l2_inval = 0;
-	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32] = {0};
+	u32 unsettled[(TegraGM20BMaxJobDependencies + 31) / 32];
 	u32 promises = 0;
 	u32 ring_cur;
 	int ring_free;
 	u32 *push_bgn, *push_cur, *push_end, *push_seg;
+	u32 *acquires_bgn = NULL;
 	u32 entries, words;
 	u32 bind_target = 0;
 	u64 bind_va = 0;
@@ -764,12 +740,12 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	int host_written = !(visibility & SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT) ||
 			   (visibility & SWITCH_GPU_SUBMIT_HOST_WRITTEN);
 	int external = !(visibility & SWITCH_GPU_SUBMIT_VISIBILITY_EXPLICIT) ||
-				       (visibility & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY) ||
-				       !chan->visible_cpu
+				       (visibility & SWITCH_GPU_SUBMIT_EXTERNAL_VISIBILITY)
 			       ? 1
 		       : (visibility & SWITCH_GPU_SUBMIT_VOLATILE_VISIBILITY)
 			       ? TGM_FENCE_VOLATILE_WRITES
-			       : 0;
+		       : !chan->visible_cpu ? 1
+					    : 0;
 	int quiet = (visibility & SWITCH_GPU_SUBMIT_QUIET) &&
 		    __atomic_load_n(&chan->wake, __ATOMIC_ACQUIRE);
 
@@ -782,8 +758,8 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 		fences = (u32)validated_fences;
 	} else {
 		for (i = 0; i < count; ++i)
-			if (pushes[i].reserved ||
-			    (pushes[i].incomplete && (i + 1 == count || !pushes[i + 1].no_prefetch)))
+			if (pushes[i].reserved || (pushes[i].incomplete &&
+						   (i + 1 == count || !pushes[i + 1].no_prefetch)))
 				return -EINVAL;
 		ret = switch_gpu_job_fences(pushes, count, &fences);
 		if (ret)
@@ -802,7 +778,7 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 		return -ENODEV;
 	if (may_wait) {
 		idle_wake();
-		tgm_chan_ramfc_due(chan);
+		tgm_chan_ramfc_kick(chan);
 	}
 	/* from its first submission: a channel made before its connection's GPU priority came (the compositor's, at boot)
 	 * is never held for the compositor's own frame */
@@ -810,27 +786,9 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 		WRITE_ONCE(chan->tracked, 1);
 		tgm_hold_track(tgm_gpu.device, chan->chid, 1);
 	}
-	/* a push profile (see "push profile"): only with the stats' stamps, one in flight per channel; one whose completion
-	 * the stats' interrupt pass no longer looks at (more than CHAN_NSTAMPS behind) is given up */
-#if TGM_STATS && TGM_PROF
-	{
-		u32 ps = READ_ONCE(chan->prof_seqno);
-		if (ps && (s32)(tgm_chan_completed(chan) - ps) > CHAN_NSTAMPS)
-			WRITE_ONCE(chan->prof_seqno, 0);
-	}
-#endif
 	chan_submission_room(chan, pushes, count,
 			     dependency_count + sibling_count + word_wait_count, fences, &prof,
 			     &entries, &words);
-	if (!may_wait && !chan_room(chan, entries, words))
-		return -EAGAIN;
-	ret = may_wait ? tgm_chan_wait_ready(chan, entries, words) : 0;
-	if (ret == -ETIMEDOUT && tgm_gpu.stage >= 3) {
-		tgm_chan_stalled(chan, "exec: GPFIFO still full after 1 s", chan->submitted,
-				 NSEC_PER_SEC);
-	}
-	if (ret)
-		return READ_ONCE(chan->error) ? -EIO : ret == -ETIMEDOUT ? -EBUSY : ret;
 	ring_cur = chan->chan.gpfifo.cur;
 	ring_free = chan->chan.gpfifo.free;
 	push_bgn = chan->chan.push.bgn;
@@ -838,95 +796,101 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 	push_end = chan->chan.push.end;
 	push_seg = chan->chan.push.seg;
 	chan->chan.defer_kick = true;
-	ret = nvif_chan_gpfifo_wait(&chan->chan, entries, words);
+	ret = gm20b_ring_reserve(&chan->chan, entries, words);
+	while (ret == -EAGAIN && may_wait) {
+		chan->chan.defer_kick = false;
+		ret = tgm_chan_wait_ready(chan, entries, words);
+		if (ret == -ETIMEDOUT && tgm_gpu.stage >= 3) {
+			tgm_chan_stalled(chan, "exec: GPFIFO still full after 1 s", chan->submitted,
+					 NSEC_PER_SEC);
+		}
+		if (ret)
+			return READ_ONCE(chan->error) ? -EIO : ret == -ETIMEDOUT ? -EBUSY : ret;
+		ring_cur = chan->chan.gpfifo.cur;
+		ring_free = chan->chan.gpfifo.free;
+		push_bgn = chan->chan.push.bgn;
+		push_cur = chan->chan.push.cur;
+		push_end = chan->chan.push.end;
+		push_seg = chan->chan.push.seg;
+		chan->chan.defer_kick = true;
+		ret = gm20b_ring_reserve(&chan->chan, entries, words);
+	}
 	if (ret)
 		goto rollback;
-	promises = backing_unsettled(dependencies, dependency_count, unsettled);
-	ret = backing_waits(chan, dependencies, dependency_count, unsettled);
-	if (ret)
-		goto rollback;
-	chan_sibling_waits(chan, siblings, sibling_count);
-	chan_word_waits(chan, word_waits, word_wait_count);
+	acquires_bgn = chan->chan.push.cur;
+	if (dependency_count) {
+		memset(unsettled, 0, ((dependency_count + 31u) / 32u) * sizeof(unsettled[0]));
+		promises = backing_unsettled(dependencies, dependency_count, unsettled);
+		ret = backing_waits(chan, dependencies, dependency_count, unsettled);
+		if (ret)
+			goto rollback;
+	}
+	if (sibling_count)
+		chan_sibling_waits(chan, siblings, sibling_count);
+	if (word_wait_count)
+		chan_word_waits(chan, word_waits, word_wait_count);
 	/* a VA rebound over work still queued: nothing after the bind runs before retirement switched its PTEs; the TLB
 	 * invalidate below runs after this acquire */
 	bind = !chan->kernel && bind_pending(chan->vm, &bind_target, &bind_va);
+	if (bind && chan->bind_capped && (s32)(bind_target - chan->bind_cap) > 0) {
+		const volatile u32 *cpu = __atomic_load_n(&chan->vm->bind_cpu, __ATOMIC_ACQUIRE);
+
+		bind_target = chan->bind_cap;
+		bind = cpu && (s32)(__atomic_load_n(cpu, __ATOMIC_ACQUIRE) - bind_target) < 0;
+	}
 	if (bind)
 		PUSH_MTHD(&chan->chan.push, NV906F, SEMAPHOREA, upper_32_bits(bind_va), SEMAPHOREB,
 			  lower_32_bits(bind_va), SEMAPHOREC, bind_target, SEMAPHORED,
 			  NVDEF(NV906F, SEMAPHORED, OPERATION, ACQ_GEQ) |
 				  NVDEF(NV906F, SEMAPHORED, ACQUIRE_SWITCH, ENABLED));
-	/* Release kernels stamp a high user channel with WFI only when a low channel is busy, so
-	 * hold.c measures true GR preemption latency while idle compositor and kernel kicks skip
-	 * the start stamp altogether. */
+	waits = chan->chan.push.cur != acquires_bgn;
 #if TGM_STATS
-	{
-		u32 next = chan->submitted + 1;
-
-		WRITE_ONCE(chan->stat_sub_ptimer[next % CHAN_NSTAMPS],
-			   nvkm_timer_read(tgm_gpu.device->timer));
+	WRITE_ONCE(chan->stat_sub_ptimer[(chan->submitted + 1) % CHAN_NSTAMPS],
+		   tgm_clock_ptimer_now());
+#endif
+	if (chan_stamps_on(chan)) {
 		push_stamp(&chan->chan.push,
-			   chan_stamps_va(chan, next) + offsetof(struct tgm_stamps, start), next);
-	}
-#else
-	if (chan->high && !chan->kernel && switch_gpu_busy_low(&tgm_busy)) {
-		const u32 next = chan->submitted + 1;
-
-		push_stamp(&chan->chan.push,
-			   chan_stamps_va(chan, next) + offsetof(struct tgm_stamps, start), next);
+			   chan_stamps_va(chan, chan->submitted + 1) +
+				   offsetof(struct tgm_stamps, start),
+			   chan->submitted + 1);
 	} else if (chan->high) {
 		waits = 1;
 	}
-#endif
-#if TGM_STATS && TGM_PROF
-	if (prof) {
-		u32 stamps = 0;
-
-		for (i = 0; i < count; ++i) {
-			const int stamped = switch_gpu_prof_stamped(chan->critical, &pushes[i], i,
-								    count, prof->cls[i]);
-
-			chan->prof_cls[i] = stamped ? prof->cls[i] : TGM_PC_SKIP;
-			stamps += stamped;
-		}
-		__atomic_fetch_add(&chan->prof_stamped, 1, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&chan->prof_stamps, stamps, __ATOMIC_RELAXED);
-		memcpy(chan->prof_draws, prof->draws, count * sizeof(prof->draws[0]));
-		memcpy(chan->prof_sdraws, prof->sampleDraws, count * sizeof(prof->sampleDraws[0]));
-		memcpy(chan->prof_kpx, prof->kpx, count * sizeof(prof->kpx[0]));
-		memcpy(chan->prof_ilk, prof->interlocks, count);
-		memcpy(chan->prof_twin, prof->twinDraws, count * sizeof(prof->twinDraws[0]));
-		WRITE_ONCE(chan->prof_count, count);
-		WRITE_ONCE(chan->prof_first, chan->submitted + 1);
-		WRITE_ONCE(chan->prof_seqno,
-			   chan->submitted + 1 + fences); /* before the fence that completes it */
-	}
-#endif
 	/* The L2 first: page-table lines a GPU-ordered map wrote around (TegraGM20BTlb.h) go before the TLB refetches. */
-	tlb = tgm_tlb_take(&chan->tlb, &chan->vm->tlb) || bind;
-	l2_flush_inval = (visibility & SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE) != 0;
-	l2_inval = (l2_on() && host_written) || tlb || l2_flush_inval;
-	if (l2_inval) {
-		tgm_stats_l2_inval(chan, l2_on() && host_written, tlb);
-		/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
-		/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
-		if (tlb) {
-			PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_WFI, 0);
-			PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_FB_FLUSH, 0);
-		}
-		if (tlb || l2_flush_inval) {
+	{
+		const int tlb_kind = tgm_tlb_take(&chan->tlb, &chan->vm->tlb);
+		const int tlb_all = (visibility & SWITCH_GPU_SUBMIT_TLB_INVAL_ALL) != 0;
+		const int tlb_full = tlb_kind == TGM_TLB_UNMAP || bind || tlb_all;
+
+		tlb = tlb_kind != TGM_TLB_NONE || bind || tlb_all;
+		l2_flush_inval = (visibility & SWITCH_GPU_SUBMIT_L2_FLUSH_INVALIDATE) != 0;
+		l2_inval = (l2_on() && host_written) || tlb || l2_flush_inval;
+		if (l2_inval) {
+			tgm_stats_l2_inval(chan, l2_on() && host_written, tlb);
+			/* nouveau's NVDEF/NVVAL/PUSH_* macros compute in int and repeat their branches. */
+			/* NOLINTBEGIN(bugprone-signed-bitwise,bugprone-branch-clone) */
+			if (tlb_full) {
+				PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_WFI, 0);
+				PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_FB_FLUSH, 0);
+			}
+			if (tlb_full || l2_flush_inval) {
+				PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_MEM_OP_C, 0,
+					  NVB06F_MEM_OP_D,
+					  NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY);
+			}
+			if (tlb_full)
+				PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_FB_FLUSH, 0);
 			PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
-				  NVB06F_MEM_OP_D_OPERATION_L2_FLUSH_DIRTY);
+				  NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
+			if (tlb_all)
+				chan_push_tlb_inval(&chan->chan.push, NULL);
+			else if (tlb)
+				chan_push_tlb_inval(&chan->chan.push, chan->vm);
+			/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
 		}
-		if (tlb)
-			PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_FB_FLUSH, 0);
-		PUSH_NVSQ(&chan->chan.push, NV906F, NVB06F_MEM_OP_C, 0, NVB06F_MEM_OP_D,
-			  NVB06F_MEM_OP_D_OPERATION_L2_SYSMEM_INVALIDATE);
-		if (tlb)
-			chan_push_tlb_inval(&chan->chan.push, chan->vm);
-		/* NOLINTEND(bugprone-signed-bitwise,bugprone-branch-clone) */
 	}
 	if (chan->chan.push.cur != chan->chan.push.bgn)
-		PUSH_KICK(&chan->chan.push);
+		gm20b_push_kick(&chan->chan);
 	if (promises)
 		switch_gpu_chan_park_promises_locked(chan, dependencies, dependency_count,
 						     unsettled);
@@ -938,7 +902,6 @@ chan_exec_body(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t co
 		switch_gpu_backing_publish(owned);
 	job.chan = chan;
 	job.pushes = pushes;
-	job.prof = prof;
 	job.first = chan->chan.gpfifo.cur;
 	job.unprefetched = l2_inval;
 #if TGM_STATS
@@ -991,17 +954,41 @@ int tgm_chan_exec(struct tgm_chan *chan, const struct tgm_push *pushes, uint32_t
 {
 	int ret = 0;
 
+	if (READ_ONCE(tgm_gpu.shutting_down))
+		return -ENODEV;
 	tgm_gate_enter();
 	ret = chan_exec(chan, pushes, count, seqno, prof, NULL, 0, 1, 0);
 	gate_leave();
 	return ret;
 }
 
+void switch_gpu_chan_bind_cap(struct tgm_chan *chan, uint32_t epoch)
+{
+	if (!chan)
+		return;
+	chan->bind_cap = epoch;
+	chan->bind_capped = 1;
+}
+
+static int chan_submit_enter(struct tgm_chan *chan, bool wait)
+{
+	if (wait)
+		tgm_gate_enter();
+	else if (!gate_try())
+		return -EBUSY;
+	idle_wake();
+	tgm_chan_ramfc_kick(chan);
+	return 0;
+}
+
 void switch_gpu_chan_submit_enter(struct tgm_chan *chan)
 {
-	tgm_gate_enter();
-	idle_wake();
-	tgm_chan_ramfc_due(chan);
+	(void)chan_submit_enter(chan, true);
+}
+
+int switch_gpu_chan_submit_try_enter(struct tgm_chan *chan)
+{
+	return chan_submit_enter(chan, false);
 }
 
 void switch_gpu_chan_submit_leave(void)

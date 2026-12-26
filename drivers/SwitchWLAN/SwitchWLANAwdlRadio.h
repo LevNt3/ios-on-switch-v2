@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The radio services the AWDL stack (SwitchWLANAwdl.cpp) uses: SwitchWLAN.cpp's for the firmware's own AWDL (§6), and
-// SwitchWLANAwdlSoft.cpp's for the soft backend (§2-§5).
+// The radio services the AWDL stack (SwitchWLANAwdl.cpp) uses.
 // Plain C types only. Every function: any thread, never blocks; completions come through the callbacks. The
 // exception waits for the firmware (swlan_awdl_var): the stack calls it only from its own threads, with its lock
 // dropped, never from a callback of this API. The registration calls
@@ -33,6 +32,8 @@ struct swlan_awdl_caps {
     uint8_t soft_trial;          // debug builds: the soft backend runs although it cannot carry data (switch-awdl-soft)
     uint8_t requires_radio_ready;
     uint8_t has_tsf_clock;
+    uint8_t has_fullmac_awdl;
+    uint8_t has_fullmac_data;
     uint8_t self_mac[6];
     uint16_t max_inject_len;
     // What the firmware's iovar table answered at bring-up (SwitchWLAN.cpp's probe, once a boot): the stack picks the
@@ -40,14 +41,10 @@ struct swlan_awdl_caps {
     const struct bcm_awdl_probe *probe;
 };
 
-// <0 (negative errno): AWDL unavailable; the stack says so to wifip2pd and does not retry. Sets the firmware up for
-// AWDL (event_msgs): the stack calls it only once wifip2pd enables AWDL on awdl0.
-int swlan_awdl_open(const struct swlan_awdl_caps **caps_out);
-// What swlan_awdl_open would answer, without touching the firmware (en0's CARD_CAPABILITIES asks this). -EAGAIN while
-// the radio has not got that far (capability list not read, bring-up probe not run yet: ask again later); another
+// What swlan_awdl_open_async would answer, without touching the firmware (en0's CARD_CAPABILITIES asks this). -EAGAIN
+// while the radio has not got that far (capability list not read, bring-up probe not run yet: ask again later); another
 // negative errno when it never will (no "awdl" in the capability list, no AWDL flow rings).
 int swlan_awdl_query(const struct swlan_awdl_caps **caps_out);
-void swlan_awdl_close(void);
 
 struct swlan_awdl_clock_sample {
     uint64_t tsf_us, host_ns;
@@ -123,6 +120,8 @@ struct swlan_chan_seq {
 
 int swlan_awdl_chanseq_set(const struct swlan_chan_seq *seq);
 int swlan_awdl_chanseq_clear(void);
+typedef void (*swlan_awdl_fm_evt_fn)(void *ctx, const void *event, size_t len);
+int swlan_awdl_fullmac_events(swlan_awdl_fm_evt_fn fn, void *ctx);
 
 enum swlan_awdl_evt {
     SWLAN_AWDL_TXDONE,
@@ -168,8 +167,22 @@ static inline int swlan_fwerr_code(int e)
     return e + SWLAN_FWERR_BASE;
 }
 
-int swlan_awdl_var(int set, uint8_t ifidx, const char *name, const void *in, size_t in_len, void *out, size_t out_len,
-                   size_t *returned);
+typedef void (*swlan_radio_work_fn)(void *ctx);
+typedef void (*swlan_awdl_open_done_fn)(int error, const struct swlan_awdl_caps *caps, void *ctx);
+typedef void (*swlan_awdl_var_done_fn)(int error, const void *reply, size_t returned, void *ctx);
+
+void swlan_radio_run(swlan_radio_work_fn fn, void *ctx);
+void swlan_awdl_register_radio_handlers(swlan_radio_work_fn work_fn, swlan_radio_work_fn timer_fn, void *ctx);
+void swlan_awdl_signal_radio(void);
+void swlan_awdl_arm_timer(uint64_t deadline_ns);
+void swlan_awdl_cancel_timer(void);
+void swlan_awdl_open_async(swlan_awdl_open_done_fn done, void *ctx);
+void swlan_awdl_var_async(int set, uint8_t ifidx, const char *name, const void *in, size_t in_len, size_t out_len,
+                          swlan_awdl_var_done_fn done, void *ctx);
+void swlan_awdl_fullmac_cfg_async(const void *cfg, size_t len, swlan_awdl_var_done_fn done, void *ctx);
+#if DEVELOPMENT || DEBUG
+void swlan_awdl_fullmac_status_async(swlan_awdl_var_done_fn done, void *ctx);
+#endif
 
 // The firmware events of an AWDL session (WLC_E_IF for the AWDL interface, WLC_E_ACTION_FRAME_RX (75) and
 // WLC_E 96-98, 111-120 while AWDL is open; awdl_bcm.h):
@@ -188,16 +201,27 @@ int swlan_awdl_fw_events(swlan_fw_event_fn fn, void *ctx);
 int swlan_awdl_eth_tx(const uint8_t *eth, size_t len);  // 0 queued
 typedef void (*swlan_eth_rx_fn)(void *ctx, const uint8_t *eth, size_t len);
 int swlan_awdl_eth_rx(swlan_eth_rx_fn fn, void *ctx);
+typedef void (*swlan_rx_release_fn)(void *context, uint32_t id);
+typedef size_t (*swlan_tx_copy_fn)(void *ctx, uint8_t *dst, size_t len);
+typedef size_t (*swlan_tx_batch_next_fn)(void *ctx, uint8_t *dst, size_t room);
+typedef void (*swlan_tx_ready_fn)(void *ctx);
+typedef bool (*swlan_rx_loan_fn)(void *ctx, uint8_t *base, uint32_t offset, size_t len, size_t buffer_size, uint32_t id,
+                                 swlan_rx_release_fn release, void *release_ctx);
+unsigned swlan_awdl_tx_eth_batch(swlan_tx_batch_next_fn next, void *ctx, unsigned max);
+int swlan_awdl_tx_ready(swlan_tx_ready_fn fn, void *ctx);
+int swlan_awdl_eth_rx_loan(swlan_eth_rx_fn copy_fn, swlan_rx_loan_fn loan_fn, void *ctx);
 // The access point's channel (MHz) while the station is associated, 0 otherwise. Lock-free; SwitchWLANAwdl.cpp gives
 // it to the stack, whose schedule puts the free slots on it (awdl_schedule: AWDL and the station share one radio).
 uint16_t swlan_awdl_infra_freq(void);
 int swlan_awdl_active(void);
+void swlan_awdl_set_active(int active);
 
 // ---- SwitchWLANAwdl.cpp (r12-awdl-stack) -> SwitchWLANNet.cpp ---------------------------------------------------
 // Whether en0 advertises AWDL (CARD_CAPABILITIES bit 32): the radio's bring-up probe found a way to make the
 // firmware's AWDL interface (interface_create v3 or awdl_if) and the stack's memory is there. Decided once, as soon as
 // the radio can answer (swlan_awdl_query); 0 before that; cheap after. Touches no firmware state.
 int switch_wlan_awdl_capable(void);
+void switch_wlan_awdl_bt_active(int active);
 // en0's VIRTUAL_IF_CREATE (94) / VIRTUAL_IF_DELETE (95), the payload already copied in; create may write the new
 // interface's name back into it (the caller copies it out). 0 or an errno.
 int switch_wlan_awdl_vif_create(void *payload, size_t length);

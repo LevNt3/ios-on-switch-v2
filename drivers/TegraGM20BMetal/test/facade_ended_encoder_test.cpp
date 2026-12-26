@@ -5,9 +5,12 @@
 // crashes the process, and a second endEncoding aborts it, which the driver turns into its command buffer failing
 // InvalidResource. Blits run on the copy engine's model (facade_blit_engines.h); draws are emitted, not run.
 #include "facade_blit_engines.h"
+#include "kernel_event_signals.h"
 #include "scale_frames.h"
+#include "bazel/testing/fresh_process.h"
 
 #include <gtest/gtest.h>
+#include <mutex>
 #include <string>
 
 namespace {
@@ -150,6 +153,16 @@ TEST(GM20BFacadeEndedEncoder, DrawsOnTheRenderEncoderThatEndedLastComplete)
     expectCompleted(cb);
 }
 
+TEST(GM20BFacadeEndedEncoder, RenderOnlyLateDrawAfterEndEncodingCompletes)
+{
+    ASSERT_TRUE(opened().device != nil && opened().state != nil);
+    id<MTLCommandBuffer> cb = [[opened().device newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> e = drawnPass(cb);
+    [e endEncoding];
+    quad(e);
+    expectCompleted(cb);
+}
+
 // endprobe p_a_sub, p_b_sub: a late draw on a parallel encoder's ended sub-encoder runs in that sub-encoder's part,
 // also after the next sub-encoder began
 TEST(GM20BFacadeEndedEncoder, ADrawOnAnEndedParallelSubEncoderCompletes)
@@ -258,6 +271,98 @@ TEST(GM20BFacadeEndedEncoder, EndEncodingTwiceFailsInvalidResource)
     [b endEncoding];
     [b endEncoding];
     expectInvalid(blit);
+}
+
+enum class Between {
+    ReachedWait,
+    Signal,
+    UnreachedWait
+};
+
+// A command recorded on an encoder that had ended, with an event between the end and the command, in a command buffer
+// long enough for the submit worker to encode it ahead of its commit (TegraGM20BMetalPipeline.mm). The worker goes on
+// across an event only where an encoder begins after it, so it stops ahead of this one whatever the event is, and the
+// commit fails the command buffer InvalidResource as it does with no worker. A wait for a value its event holds is
+// the one the worker would otherwise cross, into a command with no encoder open.
+void lateCommandAfter(Between between, bool copy)
+{
+    kernel_event_signals::on();
+    ASSERT_TRUE(opened().device != nil && opened().state != nil);
+    id<MTLCommandQueue> queue = [opened().device newCommandQueue];
+    const scale_frames::Shape shape{12, 48, 2};
+    const auto into = scale_frames::targets(opened().device, shape);
+    id<MTLSharedEvent> event = [opened().device newSharedEvent];
+    event.signaledValue = 3;
+    id<MTLBuffer> from = buffer(1), to = buffer(0);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int p = 0; p < 6; p++)
+        scale_frames::pass(cb, opened().state, into, shape, p, 0);
+    id<MTLRenderCommandEncoder> render = nil;
+    id<MTLBlitCommandEncoder> blit = nil;
+    if (copy) {
+        blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:from sourceOffset:0 toBuffer:to destinationOffset:0 size:64];
+        [blit endEncoding];
+    } else {
+        render = drawnPass(cb);
+        [render endEncoding];
+    }
+    if (between == Between::Signal)
+        [cb encodeSignalEvent:event value:4];
+    else
+        [cb encodeWaitForEvent:event value:between == Between::ReachedWait ? 3 : 9];
+    if (copy)
+        [blit copyFromBuffer:from sourceOffset:64 toBuffer:to destinationOffset:64 size:64];
+    else
+        quad(render);
+    for (int p = 6; p < shape.passes; p++)
+        scale_frames::pass(cb, opened().state, into, shape, p, 0);
+    (void)scale_frames::waitAhead(cb);
+    if (between == Between::UnreachedWait)
+        event.signaledValue = 9;
+    expectInvalid(cb);
+}
+
+TEST(GM20BFacadeEndedEncoder, ADrawAfterAReachedWaitFailsInvalidResource)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        lateCommandAfter(Between::ReachedWait, false);
+    });
+}
+
+TEST(GM20BFacadeEndedEncoder, ADrawAfterASignalFailsInvalidResource)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        lateCommandAfter(Between::Signal, false);
+    });
+}
+
+TEST(GM20BFacadeEndedEncoder, ADrawAfterAWaitNotYetReachedFailsInvalidResource)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        lateCommandAfter(Between::UnreachedWait, false);
+    });
+}
+
+TEST(GM20BFacadeEndedEncoder, ACopyAfterAReachedWaitFailsInvalidResource)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        lateCommandAfter(Between::ReachedWait, true);
+    });
+}
+
+TEST(GM20BFacadeEndedEncoder, ACopyAfterASignalAheadFailsInvalidResource)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        lateCommandAfter(Between::Signal, true);
+    });
+}
+
+TEST(GM20BFacadeEndedEncoder, ACopyAfterAWaitNotYetReachedFailsInvalidResource)
+{
+    switch_ios::test::ExpectPassesInFreshProcess([] {
+        lateCommandAfter(Between::UnreachedWait, true);
+    });
 }
 
 }  // namespace

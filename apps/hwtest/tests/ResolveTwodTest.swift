@@ -36,9 +36,7 @@ struct ResolveTwodTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard let facade = gpu.device as? NSObject, facade.responds(to: Self.drawSelector),
               facade.responds(to: Self.exactSelector)
         else {
@@ -78,7 +76,8 @@ struct ResolveTwodTest: HWTest {
             let beyondArms = [(tag, picked.bytes, beyond), (tag + "_exact", exact.bytes, exactBeyond)]
             for (key, bytes, count) in beyondArms {
                 Self.noteBeyond(
-                    key, BeyondOneTexels.bgra8(bytes, reference, width: Self.width, samples: samples), count, &metrics
+                    key, BeyondOneTexels.bgra8(bytes, reference, width: Self.width, samples: samples), count,
+                    &metrics
                 )
             }
             let keptDiffer = ByteCompare.diffCount(kept, pass.bytes)
@@ -108,7 +107,8 @@ struct ResolveTwodTest: HWTest {
                 if exactModel > 0 { wrong.append("2x_exact_model_differ") }
             }
             if keptDiffer > 0 { wrong.append("\(tag)_kept_differ") }
-            if [picked.path, exact.path, pass.path].contains(where: { $0 != "gm20b" }) { wrong.append("\(tag)_paths") }
+            if [picked.path, exact.path, pass.path]
+                .contains(where: { $0 != "gm20b" }) { wrong.append("\(tag)_paths") }
             if let compressed {
                 let compressedDiffer = ByteCompare.diffCount(compressed.bytes, picked.bytes)
                 let compressedRoute = compressed.twod > 0 ? "twod" : "pass"
@@ -138,20 +138,13 @@ struct ResolveTwodTest: HWTest {
 
     func pass(_ ms: MTLTexture, into: MTLTexture, load: MTLLoadAction, store: MTLStoreAction) -> MTLRenderPassDescriptor
     {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = ms
-        pass.colorAttachments[0].resolveTexture = into
-        pass.colorAttachments[0].loadAction = load
-        pass.colorAttachments[0].storeAction = store
+        let pass = GPU.pass(ms, load: load, store: store, resolve: into)
         return pass
     }
 
     func draw(_ commands: MTLCommandBuffer, _ pass: MTLRenderPassDescriptor, _ state: MTLRenderPipelineState) {
         let e = commands.makeRenderCommandEncoder(descriptor: pass)!
-        e.setRenderPipelineState(state)
-        var corners = GPU.fullScreen
-        e.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
-        e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        GPU.drawQuad(e, pipeline: state)
         e.endEncoding()
     }
 

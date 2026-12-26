@@ -9,7 +9,7 @@ namespace gm20b {
 
 class BufferWrites {
 public:
-    static constexpr uint32_t kRanges = 32;
+    static constexpr uint32_t kRanges = 128;
 
     void clear()
     {
@@ -20,16 +20,45 @@ public:
     // [va, va + bytes) written; a write of no known extent, or past the list, is a write of anything
     void note(uint64_t va, uint64_t bytes)
     {
-        if (!bytes)
+        if (!bytes || unknown_)
             return;
-        if (count_ && va_[count_ - 1] == va && bytes_[count_ - 1] == bytes)
-            return;
-        if (!va || count_ == kRanges) {
+        if (!va) {
             unknown_ = true;
             return;
         }
-        va_[count_] = va;
-        bytes_[count_++] = bytes;
+        uint64_t lo = va;
+        uint64_t hi = bytes > ~uint64_t(0) - va ? ~uint64_t(0) : va + bytes;
+        uint32_t merged = count_;
+        for (uint32_t i = 0; i < count_;) {
+            const uint64_t iLo = va_[i];
+            const uint64_t iHi = bytes_[i] > ~uint64_t(0) - iLo ? ~uint64_t(0) : iLo + bytes_[i];
+            if (lo <= iHi && iLo <= hi) {
+                if (iLo < lo)
+                    lo = iLo;
+                if (iHi > hi)
+                    hi = iHi;
+                if (merged == count_) {
+                    merged = i;
+                    ++i;
+                } else {
+                    va_[i] = va_[--count_];
+                    bytes_[i] = bytes_[count_];
+                }
+            } else {
+                ++i;
+            }
+        }
+        if (merged != count_) {
+            va_[merged] = lo;
+            bytes_[merged] = hi - lo;
+            return;
+        }
+        if (count_ == kRanges) {
+            unknown_ = true;
+            return;
+        }
+        va_[count_] = lo;
+        bytes_[count_++] = hi - lo;
     }
 
     // a write the encode does not bound (a dispatch, an indirect command buffer's)

@@ -344,6 +344,43 @@ Recording glassFrame1()
     return rec.r;
 }
 
+Recording glassFrame0Compute()
+{
+    Glass g;
+    Rec &rec = g.rec;
+    const uint32_t capture = rec.texture(80, 320, 128, ResourceFacts::Rendered);
+    const uint32_t capture1 =
+        rec.texture(115, 320, 128, ResourceFacts::Memoryless | ResourceFacts::Compressed, 1, 1, 100);
+    const uint32_t pyramid = rec.texture(80, 384, 128, ResourceFacts::Rendered, 3);
+    const uint32_t levelUniforms = rec.buffer(1 << 12);
+    rec.render(g.drawablePass());
+    g.contentDraws();
+    rec.end();
+    const uint32_t ds4 = rec.program(caState(0x7d54, {80, 115}));
+    rec.render(pass({colour(capture, Load::Clear, Store::Store), colour(capture1, Load::DontCare, Store::DontCare)},
+                    320, 124));
+    const uint32_t s = rec.state(ds4, {vertices(g.vb), constants(g.ub), texture(g.drawable, 1, 3)});
+    rec.draw(s, 48, 2, g.ib);
+    rec.draw(s, 18, 2, g.ib);
+    rec.end();
+    ProgramFacts copyBase, downsample;
+    copyBase.compute = downsample.compute = true;
+    copyBase.key = 0xc0b5;
+    downsample.key = 0xd0a2;
+    rec.compute();
+    rec.dispatch(rec.program(copyBase),
+                 {texture(capture, 2, 0), storage(pyramid, true, 2, 1), constants(levelUniforms, 2, 0)});
+    const uint32_t level = rec.program(downsample);
+    for (int i = 1; i < 3; ++i)
+        rec.dispatch(level, {texture(pyramid, 2, 0), storage(pyramid, true, 2, 1), constants(levelUniforms, 2, 0)});
+    rec.end();
+    rec.render(g.drawablePass());
+    g.glassDraws(pyramid);
+    rec.end();
+    rec.present(g.drawable);
+    return rec.r;
+}
+
 Recording scrollFrame(bool aliasedScratch)
 {
     Rec rec;

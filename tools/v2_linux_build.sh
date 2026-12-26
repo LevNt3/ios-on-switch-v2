@@ -107,7 +107,7 @@ if [ -d "$RELEASE_INPUTS/inputs/kernel" ]; then
     RELEASE_INPUTS="$RELEASE_INPUTS/inputs"
 fi
 
-for cmd in "$PYTHON_BIN" "$LZ4_BIN" "$CLANG_BIN" "$LD_LLD_BIN" "$LLVM_OBJCOPY_BIN" "$LLVM_READELF_BIN"; do
+for cmd in git tar "$PYTHON_BIN" "$LZ4_BIN" "$CLANG_BIN" "$LD_LLD_BIN" "$LLVM_OBJCOPY_BIN" "$LLVM_READELF_BIN"; do
     need_cmd "$cmd"
 done
 
@@ -126,7 +126,17 @@ need_file "$LAUNCHD_DIR/launchd.trustcache"
 need_file "$INSTALLD_BIN"
 
 mkdir -p "$WORK_DIR/gen" "$WORK_DIR/loader_obj" "$OUT_DIR/switchroot/ios"
-export PYTHONPATH="$REPO_ROOT:$REPO_ROOT/tools/package:$REPO_ROOT/tools/prelink"
+
+# The loader, its layout ABI and the overlay manifest must be those of the prebuilt kernel, not of the current tree.
+RELEASE_BASE="$(cat "$REPO_ROOT/tools/v2_release_base.txt")"
+BASE_ROOT="$WORK_DIR/release-base"
+git -C "$REPO_ROOT" cat-file -e "$RELEASE_BASE^{commit}" 2>/dev/null ||
+    die "commit $RELEASE_BASE is not in this clone; run: git fetch origin $RELEASE_BASE"
+rm -rf "$BASE_ROOT"
+mkdir -p "$BASE_ROOT"
+git -C "$REPO_ROOT" archive "$RELEASE_BASE" \
+    boot bazel/pinned drivers/NativeMobileDisplay/SwitchPortrait.h kits/SwitchABI overlay tools | tar -x -C "$BASE_ROOT"
+export PYTHONPATH="$BASE_ROOT:$BASE_ROOT/tools/package:$BASE_ROOT/tools/prelink"
 
 # Validate Iowa DTB magic (0xd00dfeed) and fit inside U-Boot's 224 KiB fdt_open_into / 256 KiB DTB_SLOT budget.
 "$PYTHON_BIN" - "$IOWA_DTB" <<'PY'
@@ -141,7 +151,7 @@ if len(dtb) >= 0x38000:
 PY
 
 echo "[1/8] Patching working copy of u-boot-script.txt (allow sku=1 Iowa and 224 KiB FDT buffer)..."
-"$PYTHON_BIN" - "$REPO_ROOT/boot/u-boot-script.txt" "$WORK_DIR/u-boot-script.txt" <<'PY'
+"$PYTHON_BIN" - "$BASE_ROOT/boot/u-boot-script.txt" "$WORK_DIR/u-boot-script.txt" <<'PY'
 import sys
 from pathlib import Path
 
@@ -178,7 +188,7 @@ echo "[2/8] Binary-patching kernel.macho (TegraPanel DCS + SwitchThermal shared 
     --output "$WORK_DIR/kernel-v2.macho"
 
 echo "[3/8] Prelinking 21H461 Apple kexts into patched kernel.macho..."
-"$PYTHON_BIN" - "$REPO_ROOT/bazel/pinned/prelink/dma-kernel.json.xz" "$WORK_DIR/dma-kernel.json" "$DMA_KERNEL_JSON_SHA256" <<'PY'
+"$PYTHON_BIN" - "$BASE_ROOT/bazel/pinned/prelink/dma-kernel.json.xz" "$WORK_DIR/dma-kernel.json" "$DMA_KERNEL_JSON_SHA256" <<'PY'
 import hashlib, lzma, sys
 from pathlib import Path
 
@@ -190,14 +200,14 @@ Path(sys.argv[2]).write_bytes(data)
 PY
 
 SITES_ARGS=()
-for site_json in "$REPO_ROOT/kits/SwitchABI/kinds/$KIND/sites/"*.json; do
+for site_json in "$BASE_ROOT/kits/SwitchABI/kinds/$KIND/sites/"*.json; do
     SITES_ARGS+=(--sites "$site_json")
 done
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/prelink/emit_prelink.py" plan \
+"$PYTHON_BIN" "$BASE_ROOT/tools/prelink/emit_prelink.py" plan \
     --prelinked "$IPSW_DIR/kernelcache.decompressed" \
     --inherit-original-report "$WORK_DIR/dma-kernel.json" \
-    --previous "$REPO_ROOT/bazel/pinned/prelink/dma-prelink.json" \
+    --previous "$BASE_ROOT/bazel/pinned/prelink/dma-prelink.json" \
     --options "$RELEASE_INPUTS/kernel/prelink.json" \
     --kind "$KIND" \
     "${SITES_ARGS[@]}" \
@@ -205,18 +215,18 @@ done
 
 # emit_prelink.py apply refuses to overwrite an existing file.
 rm -f "$WORK_DIR/prelinked-kernel.macho"
-"$PYTHON_BIN" "$REPO_ROOT/tools/prelink/emit_prelink.py" apply \
+"$PYTHON_BIN" "$BASE_ROOT/tools/prelink/emit_prelink.py" apply \
     --plan "$WORK_DIR/kernel.prelink-plan" \
     --kernel "$WORK_DIR/kernel-v2.macho" \
     --output "$WORK_DIR/prelinked-kernel.macho"
 
 echo "[4/8] Planning overlay, computing overlay trustcache, and generating ADT + trustcache bundle..."
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/boot_args.py" "$WORK_DIR/boot-args.txt" --smp --release
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/boot_args.py" "$WORK_DIR/boot-args.txt" --smp --release
 
 GIVEN_SOURCES=()
 while IFS= read -r src; do
     GIVEN_SOURCES+=(--given "$src")
-done < <("$PYTHON_BIN" - "$REPO_ROOT/overlay/manifest.json" "$KIND" <<'PY'
+done < <("$PYTHON_BIN" - "$BASE_ROOT/overlay/manifest.json" "$KIND" <<'PY'
 import json, sys
 from pathlib import Path
 
@@ -232,9 +242,9 @@ for s in sources:
 PY
 )
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/overlay.py" plan \
-    --manifest "$REPO_ROOT/overlay/manifest.json" \
-    --portrait-header "$REPO_ROOT/drivers/NativeMobileDisplay/SwitchPortrait.h" \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/overlay.py" plan \
+    --manifest "$BASE_ROOT/overlay/manifest.json" \
+    --portrait-header "$BASE_ROOT/drivers/NativeMobileDisplay/SwitchPortrait.h" \
     --kind "$KIND" \
     "${GIVEN_SOURCES[@]}" \
     --release \
@@ -260,7 +270,7 @@ do
     OVERLAY_FILES_ARGS+=(--file "$bin_path=$RELEASE_INPUTS/overlay/$bin_path")
 done
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/overlay.py" trust \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/overlay.py" trust \
     --plan "$WORK_DIR/overlay-plan.json" \
     "${OVERLAY_FILES_ARGS[@]}" \
     --out "$WORK_DIR/overlay.trustcache"
@@ -274,14 +284,14 @@ Path(sys.argv[3]).write_bytes(digest)
 PY
 
 # Keep "nintendo,aula" in the root compatible string so switch_idle_board() in the prebuilt XNU stays active.
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/adt.py" "$ADT_SEED_HEX" "$WORK_DIR/full-ram.adt"
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/adt.py" "$ADT_SEED_HEX" "$WORK_DIR/full-ram.adt"
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/adt_edit.py" \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/adt_edit.py" \
     --adt "$WORK_DIR/full-ram.adt" \
     --apple-adt "$IPSW_DIR/device_tree.adt" \
     --overlay-plan "$WORK_DIR/overlay-plan.json" \
-    --bt-patch "$REPO_ROOT/bazel/pinned/firmware/BCM4356A3.hcd" \
-    --portrait-header "$REPO_ROOT/drivers/NativeMobileDisplay/SwitchPortrait.h" \
+    --bt-patch "$BASE_ROOT/bazel/pinned/firmware/BCM4356A3.hcd" \
+    --portrait-header "$BASE_ROOT/drivers/NativeMobileDisplay/SwitchPortrait.h" \
     --root-volume-uuid "$ROOT_VOLUME_UUID" \
     --smp \
     --launchd-catalog-sha256 "$WORK_DIR/launchd.sha256" \
@@ -289,7 +299,7 @@ PY
     --cdhashes "app-cryptex=$IPSW_DIR/app_cryptex_trust.trustcache" \
     --out "$WORK_DIR/ios.adt"
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/trust.py" \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/trust.py" \
     --static "$IPSW_DIR/static_trust.trustcache" \
     --module "$IPSW_DIR/system_cryptex_trust.trustcache" \
     --module "$IPSW_DIR/app_cryptex_trust.trustcache" \
@@ -306,11 +316,11 @@ for i in $(seq 0 127); do
     mkdir -p "$WORK_DIR/window/blocks/$shard" "$WORK_DIR/window/lz4/$shard"
 done
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/build_native_loader.py" layout \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/build_native_loader.py" layout \
     --kernel "$WORK_DIR/prelinked-kernel.macho" \
     --adt "$WORK_DIR/ios.adt" \
     --trustcache "$WORK_DIR/trustcache.bundle" \
-    --data-seed "$REPO_ROOT/bazel/pinned/data-seed/data-v10.dbr" \
+    --data-seed "$BASE_ROOT/bazel/pinned/data-seed/data-v10.dbr" \
     --boot-args "$WORK_DIR/boot-args.txt" \
     --plan "$WORK_DIR/window/plan.json" \
     --blocks "$WORK_DIR/window/blocks" \
@@ -327,7 +337,7 @@ for block in "$WORK_DIR"/window/blocks/*/*; do
     "$LZ4_BIN" -d -c -q "$out_lz4" | cmp -s - "$block" || die "lz4 verify failed on $shard/$name"
 done
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/build_native_loader.py" join \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/build_native_loader.py" join \
     --plan "$WORK_DIR/window/plan.json" \
     --compressed "$WORK_DIR/window/lz4" \
     --layout-h "$WORK_DIR/gen/layout.h" \
@@ -352,22 +362,22 @@ LOADER_COPTS=(
     -DPROBE_QUIET=1
     -DSWITCH_VERBOSE_CONSOLE=0
     -I "$WORK_DIR/gen"
-    -I "$REPO_ROOT/boot/loader"
-    -I "$REPO_ROOT/boot/handoff"
-    -I "$REPO_ROOT/boot/storage"
+    -I "$BASE_ROOT/boot/loader"
+    -I "$BASE_ROOT/boot/handoff"
+    -I "$BASE_ROOT/boot/storage"
 )
 
 LOADER_SRCS=(
-    "$REPO_ROOT/boot/loader/entry.S"
-    "$REPO_ROOT/boot/loader/loader.c"
-    "$REPO_ROOT/boot/loader/memory.c"
-    "$REPO_ROOT/boot/handoff/probe.c"
-    "$REPO_ROOT/boot/loader/copy.c"
-    "$REPO_ROOT/boot/loader/copy.S"
-    "$REPO_ROOT/boot/loader/emc.c"
-    "$REPO_ROOT/boot/loader/seed.c"
-    "$REPO_ROOT/boot/loader/boot_args.c"
-    "$REPO_ROOT/boot/storage/sd_reference.c"
+    "$BASE_ROOT/boot/loader/entry.S"
+    "$BASE_ROOT/boot/loader/loader.c"
+    "$BASE_ROOT/boot/loader/memory.c"
+    "$BASE_ROOT/boot/handoff/probe.c"
+    "$BASE_ROOT/boot/loader/copy.c"
+    "$BASE_ROOT/boot/loader/copy.S"
+    "$BASE_ROOT/boot/loader/emc.c"
+    "$BASE_ROOT/boot/loader/seed.c"
+    "$BASE_ROOT/boot/loader/boot_args.c"
+    "$BASE_ROOT/boot/storage/sd_reference.c"
 )
 
 rm -f "$WORK_DIR/loader_obj/"part-*.o
@@ -378,34 +388,34 @@ for i in "${!LOADER_SRCS[@]}"; do
     LOADER_OBJS+=("$obj")
 done
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/loader_link.py" \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/loader_link.py" \
     --ld-lld "$LD_LLD_BIN" \
     --objcopy "$LLVM_OBJCOPY_BIN" \
     --readelf "$LLVM_READELF_BIN" \
-    --linker-script "$REPO_ROOT/boot/loader/link.ld" \
+    --linker-script "$BASE_ROOT/boot/loader/link.ld" \
     --constants "$WORK_DIR/gen/constants.json" \
     --out "$WORK_DIR/loader.uboot.bin" \
     "${LOADER_OBJS[@]}"
 
 echo "[7/8] Generating boot-script.img and staging final bl33.bin..."
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/boot_script.py" \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/boot_script.py" \
     --template "$WORK_DIR/u-boot-script.txt" \
     --constants "$WORK_DIR/gen/constants.json" \
     --dtb "$IOWA_DTB" \
     --text "$WORK_DIR/boot-script.txt" \
     --image "$WORK_DIR/boot-script.img"
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/bl33.py" patch \
-    "$REPO_ROOT/bazel/pinned/firmware/bl33.bin" \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/bl33.py" patch \
+    "$BASE_ROOT/bazel/pinned/firmware/bl33.bin" \
     "$WORK_DIR/u-boot-patched.bin"
 
-"$PYTHON_BIN" "$REPO_ROOT/tools/package/bl33.py" stage \
+"$PYTHON_BIN" "$BASE_ROOT/tools/package/bl33.py" stage \
     --u-boot "$WORK_DIR/u-boot-patched.bin" \
     --window "$WORK_DIR/kernel-window.bin" \
     --constants "$WORK_DIR/gen/constants.json" \
     --script "$WORK_DIR/boot-script.img" \
     --loader "$WORK_DIR/loader.uboot.bin" \
-    --exporter "$REPO_ROOT/bazel/pinned/firmware/exporter.uimg" \
+    --exporter "$BASE_ROOT/bazel/pinned/firmware/exporter.uimg" \
     --dtb "$IOWA_DTB" \
     --out "$OUT_DIR/switchroot/ios/bl33.bin"
 

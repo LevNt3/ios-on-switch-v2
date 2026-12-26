@@ -268,7 +268,7 @@ TEST_F(DeviceFullForm, ARuntimeVariantAddsItsOwnSetMemoryReads)
     EXPECT_EQ(aligned->memoryEntries, 3u);
 }
 
-TEST_F(DeviceFullForm, AStorageFormsFullFormGetsVariantsWithoutSplit)
+TEST_F(DeviceFullForm, AStorageFormsFullFormGetsVariantsAndSplit)
 {
     gm20b::RuntimeRecord r = placedRecord(kKey, 2);
     gm20b::entryAt(r.pipeline, r.far, 1) = {16, gm20b::EntryFetch, 2, 0, gm20b::SamplerNone, 0, 0};
@@ -282,5 +282,5 @@ TEST_F(DeviceFullForm, AStorageFormsFullFormGetsVariantsWithoutSplit)
     ASSERT_TRUE(dev.attachFullForm(fullOf(r), why)) << why;
     ASSERT_NE(pl->variantTable, nullptr);
     EXPECT_NE(dev.variant(*pl, gm20b::AssumeUniformAligned), pl);
-    EXPECT_EQ(pl->splitSource, nullptr);
+    EXPECT_NE(pl->splitSource, nullptr);
 }

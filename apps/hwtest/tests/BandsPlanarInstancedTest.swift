@@ -33,10 +33,7 @@ struct BandsPlanarInstancedTest: HWTest {
     }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        guard GM20BFacade.kind(of: gpu.device) == "gm20b" else {
-            return .skip("the default device is not the facade (\(GM20BFacade.kind(of: gpu.device)))")
-        }
+        let gpu = try FacadeRun.device()
         guard let production = DrawBandsTest.budget(gpu.device, 0) else {
             return .skip(GM20BFacade.missing("switchMetalBandBudget:", on: gpu.device))
         }
@@ -92,52 +89,22 @@ struct BandsPlanarInstancedTest: HWTest {
         return texture
     }
 
-    /// A two-plane '_RB4' surface of the widget snapshot's size, plane 1 at the next 4 KiB
-    static func surface() throws -> IOSurface {
-        let lumaBytes = width * height, chromaOffset = 4096 * ((lumaBytes + 4095) / 4096)
-        let plane = { (bytes: Int, offset: Int) -> [String: Any] in
-            [
-                IOSurfacePropertyKey.planeWidth.rawValue: width, IOSurfacePropertyKey.planeHeight.rawValue: height,
-                IOSurfacePropertyKey.planeBytesPerElement.rawValue: bytes,
-                IOSurfacePropertyKey.planeBytesPerRow.rawValue: width * bytes,
-                IOSurfacePropertyKey.planeOffset.rawValue: offset,
-                IOSurfacePropertyKey.planeSize.rawValue: width * height * bytes,
-            ]
-        }
-        let properties: [IOSurfacePropertyKey: Any] = [
-            .width: width, .height: height, .pixelFormat: OSType(0x5F52_4234),
-            .planeInfo: [plane(1, 0), plane(2, chromaOffset)], .allocSize: chromaOffset + 2 * width * height,
-        ]
-        guard let surface = IOSurface(properties: properties) else { throw TestFailure("no '_RB4' surface") }
-        return surface
-    }
-
     static func draw(_ gpu: GPU, _ pipeline: MTLRenderPipelineState, _ image: MTLTexture) async throws -> Drawn {
-        let surface = try surface()
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: width, height: height, mipmapped: false
+        let surface = try GPU.makeRB4Surface(width: width, height: height)
+        let descriptor = MTLTextureDescriptor.texture2D(
+            format, width, height, usage: [.renderTarget, .shaderRead], storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard
             let target = gpu.device.makeTexture(
                 descriptor: descriptor, iosurface: unsafeBitCast(surface, to: IOSurfaceRef.self), plane: 0
             )
         else { throw TestFailure("no 542 texture over the '_RB4' surface") }
-        let sampler = gpu.device.makeSamplerState(descriptor: {
-            let s = MTLSamplerDescriptor()
-            s.minFilter = .linear
-            s.magFilter = .linear
-            return s
-        }())
+        let sampler = try gpu.sampler(min: .linear, mag: .linear)
         let before = GM20BFacade.counters(of: gpu.device)
         let timing = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target, clear: MTLClearColor(red: 0.1, green: 0.2, blue: 0.3, alpha: 1)
+            ))!
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentTexture(image, index: 0)
             encoder.setFragmentSamplerState(sampler, index: 0)
@@ -145,14 +112,9 @@ struct BandsPlanarInstancedTest: HWTest {
             encoder.endEncoding()
         }
         let after = GM20BFacade.counters(of: gpu.device)
-        surface.lock(options: .readOnly, seed: nil)
-        defer { surface.unlock(options: .readOnly, seed: nil) }
-        let ref = unsafeBitCast(surface, to: IOSurfaceRef.self)
-        let luma = IOSurfaceGetBaseAddressOfPlane(ref, 0).assumingMemoryBound(to: UInt8.self)
-        let chroma = IOSurfaceGetBaseAddressOfPlane(ref, 1).assumingMemoryBound(to: UInt8.self)
+        let (luma, chroma) = GPU.readTwoPlanes(surface, width: width, height: height)
         return Drawn(
-            luma: Array(UnsafeBufferPointer(start: luma, count: width * height)),
-            chroma: Array(UnsafeBufferPointer(start: chroma, count: 2 * width * height)),
+            luma: luma, chroma: chroma,
             bands: (after["bands"] ?? 0) - (before["bands"] ?? 0),
             interlocked: (after["interlock_draws"] ?? 0) - (before["interlock_draws"] ?? 0), timing: timing
         )

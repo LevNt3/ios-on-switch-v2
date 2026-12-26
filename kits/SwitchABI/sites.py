@@ -17,17 +17,34 @@ class Site:
     bundle: str
     at: int
     original: int
-    replacement: int
+    replacement: int | None
     why: str
+    branch_to: str | None = None
+
+
+def encode_branch(pc: int, target: int) -> int:
+    """Encode an unconditional ARM64 B instruction from pc to target."""
+    diff = target - pc
+    if diff & 3 or not -(1 << 27) <= diff < (1 << 27):
+        raise SystemExit(f'branch from {pc:#x} to {target:#x} out of +/-128 MiB B range ({diff:#x})')
+    return 0x14000000 | ((diff >> 2) & 0x3FFFFFF)
 
 
 def load(path: str | Path, kind: str) -> list[Site]:
     table = json.loads(Path(path).read_text())
     if table['kind'] != kind:
         raise SystemExit(f'{path}: sites for {table["kind"]}, not {kind}')
-    return [
-        Site(table['bundle'], int(s['at'], 16), int(s['from'], 16), int(s['to'], 16), s['why']) for s in table['sites']
-    ]
+    out = []
+    for s in table['sites']:
+        has_to, has_branch = 'to' in s, 'branch_to' in s
+        if has_to == has_branch:
+            raise SystemExit(f'{path} {s["at"]}: site must set exactly one of "to" or "branch_to"')
+        replacement = int(s['to'], 16) if has_to else None
+        branch_to = s['branch_to'] if has_branch else None
+        if branch_to is not None and (not isinstance(branch_to, str) or not branch_to.startswith('_')):
+            raise SystemExit(f'{path} {s["at"]}: invalid branch_to symbol {branch_to!r}')
+        out.append(Site(table['bundle'], int(s['at'], 16), int(s['from'], 16), replacement, s['why'], branch_to))
+    return out
 
 
 def load_all(paths: Iterable[str | Path], kind: str) -> list[Site]:
@@ -43,6 +60,8 @@ def load_all(paths: Iterable[str | Path], kind: str) -> list[Site]:
 def apply(sites: list[Site], read: Callable[[int], int], write: Callable[[int, int], None]) -> None:
     """Check every site's original word, then write every replacement."""
     for site in sites:
+        if site.replacement is None:
+            raise SystemExit(f'{site.bundle} {site.at:#x}: branch_to site cannot be applied as a static word')
         found = read(site.at)
         if found != site.original:
             raise SystemExit(
@@ -54,13 +73,17 @@ def apply(sites: list[Site], read: Callable[[int], int], write: Callable[[int, i
 
 def record(sites: list[Site], slide: int) -> list[dict[str, str]]:
     """Describe the sites written, for the prelink report: Apple's address and the prelinked kernel's."""
-    return [
-        {
+    out = []
+    for site in sites:
+        row = {
             'bundle': site.bundle,
             'at': f'{site.at:#x}',
             'va': f'{(site.at + slide) & ((1 << 64) - 1):#x}',
             'from': f'{site.original:08x}',
-            'to': f'{site.replacement:08x}',
         }
-        for site in sites
-    ]
+        if site.branch_to is not None:
+            row['branch_to'] = site.branch_to
+        else:
+            row['to'] = f'{site.replacement:08x}'
+        out.append(row)
+    return out

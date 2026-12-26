@@ -31,37 +31,29 @@ struct ZetaResolvePartsTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)] = []
-        for c in Self.cases {
+        try await FacadeRun.judged(checkRaw: false, expecting: ["pass.ds": 2]) { gpu, metrics, checks in
+            for c in Self.cases {
+                do {
+                    var off = 0
+                    for check in try await c.run(gpu) { off += try await ZetaApartTest.off(gpu, check) }
+                    metrics.set(c.key + "_off", off)
+                    checks.append(("\(c.key): each resolve in its part, nothing else touched", off == 0))
+                } catch {
+                    checks.append(("\(c.key): \(GPU.describe(error))", false))
+                }
+            }
             do {
-                var off = 0
-                for check in try await c.run(gpu) { off += try await ZetaApartTest.off(gpu, check) }
-                metrics.set(c.key + "_off", off)
-                checks.append(("\(c.key): each resolve in its part, nothing else touched", off == 0))
+                let codes = try Self.memoryless(gpu)
+                let invalid = MTLCommandBufferError.invalidResource.rawValue
+                metrics.set("memoryless_status", codes.map(String.init).joined(separator: "/"))
+                checks.append((
+                    "memoryless: each command buffer fails InvalidResource",
+                    codes.allSatisfy { $0 == invalid }
+                ))
             } catch {
-                checks.append(("\(c.key): \(GPU.describe(error))", false))
+                checks.append(("memoryless: \(GPU.describe(error))", false))
             }
         }
-        do {
-            let codes = try Self.memoryless(gpu)
-            let invalid = MTLCommandBufferError.invalidResource.rawValue
-            metrics.set("memoryless_status", codes.map(String.init).joined(separator: "/"))
-            checks.append(("memoryless: each command buffer fails InvalidResource", codes.allSatisfy { $0 == invalid }))
-        } catch {
-            checks.append(("memoryless: \(GPU.describe(error))", false))
-        }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(
-            FailedCounts.judged(before: before, after: counted, expecting: ["pass.ds": 2], own: gpu.paths, &metrics)
-        )
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 
     static func multisampled(_ gpu: GPU, _ format: MTLPixelFormat) throws -> MTLTexture {

@@ -73,6 +73,7 @@
  */
 
 #include <switch/app_code.h>
+#include <switch/fsync_policy.h>
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/filedesc.h>
@@ -4006,6 +4007,9 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
 		proc_fdunlock(p);
 
 		if ((error = vnode_getwithref(vp)) == 0) {
+			if (cmd == F_FULLFSYNC) {
+				cmd = switch_fsync_effective_fcntl_cmd(cmd);
+			}
 			if ((cmd == F_BARRIERFSYNC) &&
 			    (vp->v_mount->mnt_supl_kern_flag & MNTK_SUPL_USE_FULLSYNC)) {
 				cmd = F_FULLFSYNC;
@@ -5407,10 +5411,14 @@ dropboth:
 				goto outdrop;
 			}
 
-			error = VNOP_IOCTL(vp, F_ASSERT_BG_ACCESS, (caddr_t)&args, 0, &context);
+			if (!switch_protection_bg_access(vp, &error)) {
+				error = VNOP_IOCTL(vp, F_ASSERT_BG_ACCESS, (caddr_t)&args, 0, &context);
+			}
 		} else {
 			// cmd == F_RELEASE_BG_ACCESS
-			error = VNOP_IOCTL(vp, F_RELEASE_BG_ACCESS, (caddr_t)NULL, 0, &context);
+			if (!switch_protection_bg_access(vp, &error)) {
+				error = VNOP_IOCTL(vp, F_RELEASE_BG_ACCESS, (caddr_t)NULL, 0, &context);
+			}
 		}
 
 		vnode_put(vp);

@@ -407,6 +407,24 @@ static inline int switch_gpu_present_watch_claim(struct switch_gpu_present_watch
 	return SWITCH_GPU_PRESENT_WATCH_PENDING;
 }
 
+static inline int switch_gpu_present_watch_abort(struct switch_gpu_present_watch *watch)
+{
+	uint64_t c = __atomic_load_n(&watch->ctrl, __ATOMIC_ACQUIRE);
+
+	for (;;) {
+		const uint32_t state = (uint32_t)(c & 0xfu);
+		if (state != SWITCH_GPU_PRESENT_WATCH_ARMED &&
+		    state != SWITCH_GPU_PRESENT_WATCH_DUE &&
+		    state != SWITCH_GPU_PRESENT_WATCH_PROMISED)
+			return 0;
+		const uint64_t next =
+			switch_gpu_present_watch_pack(c >> 8, 0u, SWITCH_GPU_PRESENT_WATCH_CLAIMED);
+		if (__atomic_compare_exchange_n(&watch->ctrl, &c, next, 0, __ATOMIC_ACQ_REL,
+						__ATOMIC_ACQUIRE))
+			return 1;
+	}
+}
+
 static inline void switch_gpu_present_watch_reset(struct switch_gpu_present_watch *watch)
 {
 	const uint64_t gen = __atomic_load_n(&watch->ctrl, __ATOMIC_RELAXED) >> 8;

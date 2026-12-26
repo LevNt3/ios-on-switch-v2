@@ -33,8 +33,8 @@ inline bool extraImageOf(const Layer &l, uint32_t width, uint32_t height, Image 
     image.size = y.size << 16 | x.size;
     image.prescaled = y.count << 16 | x.count * f->lumaBytes;
     image.dda = y.inc << 16 | x.inc;
-    image.hInitial = x.initial;
-    image.vInitial = y.initial;
+    image.hInitial = static_cast<uint16_t>(x.initial);
+    image.vInitial = static_cast<uint16_t>(y.initial);
     image.hOffset = x.first * f->lumaBytes;
     const bool scaledX = x.inc != 4096 || (x.initial != 0u);
     const bool scaledY = y.inc != 4096 || (y.initial != 0u);

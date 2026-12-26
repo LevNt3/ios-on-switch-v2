@@ -65,11 +65,11 @@ public enum BlendTwinScene {
         [strip[0], strip[1], strip[2], strip[2], strip[1], strip[3]].map(CAStateSweep.premultiply)
     }
 
-    static func pass(_ targets: [MTLTexture]) -> MTLRenderPassDescriptor {
+    static func pass(_ targets: [MTLTexture], load: MTLLoadAction = .clear) -> MTLRenderPassDescriptor {
         let pass = MTLRenderPassDescriptor()
         for (index, target) in targets.enumerated() {
             pass.colorAttachments[index].texture = target
-            pass.colorAttachments[index].loadAction = .clear
+            pass.colorAttachments[index].loadAction = load
             pass.colorAttachments[index].clearColor = CAStateSweep.premultipliedClear
             pass.colorAttachments[index].storeAction = .store
         }

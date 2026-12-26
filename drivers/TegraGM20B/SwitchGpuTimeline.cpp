@@ -129,9 +129,9 @@ int status_locked(const switch_gpu_timeline *timeline, uint32_t value, bool exte
 	return physical;
 }
 
-void put_locked(switch_gpu_timeline *timeline)
+void put_n_locked(switch_gpu_timeline *timeline, uint32_t count)
 {
-	if (--timeline->refs)
+	if (__atomic_sub_fetch(&timeline->refs, count, __ATOMIC_ACQ_REL))
 		return;
 	auto **at = &timelines;
 	while (*at && *at != timeline)
@@ -143,6 +143,11 @@ void put_locked(switch_gpu_timeline *timeline)
 	syncpt_return_locked(timeline);
 	switch_gpu_fence_put(timeline->allocation);
 	IODelete(timeline, switch_gpu_timeline, 1);
+}
+
+void put_locked(switch_gpu_timeline *timeline)
+{
+	put_n_locked(timeline, 1u);
 }
 }  // namespace switch_gpu_timelines
 
@@ -235,7 +240,7 @@ int retain(const switch_gpu_backing_token *token)
 	IOLockLock(lock);
 	auto *timeline = find(token);
 	if (timeline)
-		++timeline->refs;
+		__atomic_fetch_add(&timeline->refs, 1u, __ATOMIC_RELAXED);
 	IOLockUnlock(lock);
 	return timeline ? 0 : -19;
 }
@@ -289,7 +294,9 @@ extern "C" int switch_gpu_timeline_init(void)
 		return semantic_result;
 	const switch_gpu_backing_timeline_refs refs = {switch_gpu_timeline_retain_refs,
 						       switch_gpu_timeline_release_refs,
-						       switch_gpu_timeline_held_status};
+						       switch_gpu_timeline_held_status,
+						       switch_gpu_timeline_retain_handle,
+						       switch_gpu_timeline_release_handle};
 	const int refs_result =
 		switch_gpu_backing_register_timeline_refs(SWITCH_GPU_ENGINE_GM20B, &refs);
 	if (refs_result && refs_result != -16)
@@ -464,7 +471,7 @@ extern "C" int switch_gpu_timeline_semantic_reserve(const switch_gpu_backing_tok
 				 ? 0
 				 : -22;
 	} else if (!result) {
-		++timeline->refs;
+		__atomic_fetch_add(&timeline->refs, 1u, __ATOMIC_RELAXED);
 		switch_gpu_event_waits_retain(authority);
 		*node = {timeline->semantics, timeline, authority, uint32_t(token->value)};
 		__atomic_store_n(&timeline->semantics, node, __ATOMIC_RELEASE);

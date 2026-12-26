@@ -7,6 +7,7 @@
 #include "TegraGM20BMetalComplete.h"
 #include "TegraGM20BMetalCompileRequest.h"
 #include "compute_key.h"
+#include "glass_scale.h"
 #include "metallib.h"
 #include "pack.h"
 
@@ -85,20 +86,23 @@ static bool linkedFunctions(MTLComputePipelineDescriptor *d, std::vector<gm20b::
 // The creations under MTLPipelineOptionFailOnBinaryArchiveMiss lists (this device's, TegraGM20BMetalBinaryArchive.mm), as
 // Metal's answer: false (and Metal's error) where none holds the state and the pack holds no kernel of it, never compiled.
 // An archive names a state by its function and `constants` alone, never its linked functions.
-static bool archivesAnswer(SwitchMetalComputeState *s, SwitchMetalFunction *f, const std::string &constants,
+static bool archivesAnswer(SwitchMetalComputeState *s, SwitchMetalFunction *f, const std::string &stageIn,
                            MTLPipelineOption &options, NSError **error)
 {
-    NSString *name = s->_libraryName ?: f.name;
-    const std::string key =
-        gm20b::computeArchiveKey(name.UTF8String ?: "", constants, s->_maxThreads, s->_multipleOfWidth);
-    const gm20b::ArchiveAnswer answer =
-        gm20bArchiveAnswer(s->_direct.binaryArchives, options, gm20b::Pack::fnv(key.data(), key.size()));
+    gm20b::ArchiveAnswer answer = gm20b::ArchiveAnswer::NotAsked;
+    uint64_t keyHash = 0;
+    if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) && s->_direct.binaryArchives.count) {
+        NSString *name = s->_libraryName ?: f.name;
+        const std::string key = gm20b::computeArchiveKey(name.UTF8String ?: "", gm20bArchiveConstants(f) + stageIn,
+                                                         s->_maxThreads, s->_multipleOfWidth);
+        keyHash = gm20b::Pack::fnv(key.data(), key.size());
+        answer = gm20bArchiveAnswer(s->_direct.binaryArchives, options, keyHash);
+    }
     options &= ~MTLPipelineOptionFailOnBinaryArchiveMiss;
     s->_direct.binaryArchives = nil;
     if (answer != gm20b::ArchiveAnswer::Missed ||
         gm20bPackHoldsKernels(gm20b::computeStateKey(s->_air, s->_constants, s->_maxThreads, s->_multipleOfWidth)))
         return true;
-    const uint64_t keyHash = gm20b::Pack::fnv(key.data(), key.size());
     if (gm20bFirstNaming(keyHash, 1))
         os_log_error(gm20bLog(),
                      "SwitchMetal: %{public}s: no compute state %{public}s (%{public}s): the archives it lists miss "
@@ -171,11 +175,21 @@ id gm20bComputeState(id device, MTLComputePipelineDescriptor *descriptor, MTLPip
     const std::string stageIn = gm20b::stageInText(gm20b::stageInFieldsOf(descriptor.stageInputDescriptor));
     s->_stageIn = !stageIn.empty();
     s->_constants = gm20b::computeStateConstants(f->_constants, stageIn, linked);
+    const char *nameStr = libraryName ? libraryName.UTF8String : nullptr;
+    s->_backdropKind = gm20b::classifyBackdropShader(nameStr);
+    s->_backdropDownsample = SwitchBackdropDownsample::None;
+    if (s->_backdropKind == gm20b::BackdropPassKind::BackdropCapture &&
+        gm20b::isSimpleBackdropCaptureConstants(f->_constants)) {
+        s->_backdropDownsample = SwitchBackdropDownsample::Capture;
+    } else if (s->_backdropKind == gm20b::BackdropPassKind::BlurDownsample &&
+               gm20b::isBlurCopyDownsampleShader(nameStr)) {
+        s->_backdropDownsample = SwitchBackdropDownsample::BlurCopy;
+    }
     s->_maxThreads = uint32_t(descriptor.maxTotalThreadsPerThreadgroup);
     s->_multipleOfWidth = descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth;
     s->_direct = descriptor;
     s->_function = f;
-    if (!archivesAnswer(s, f, f->_constants + stageIn, options, error))
+    if (!archivesAnswer(s, f, stageIn, options, error))
         return nil;
     if (const gm20b::PackComputeFacts *facts = gm20bPackComputeFacts(
             gm20b::computeStateKey(s->_air, s->_constants, s->_maxThreads, s->_multipleOfWidth))) {

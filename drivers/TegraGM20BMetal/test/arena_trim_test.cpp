@@ -133,6 +133,103 @@ protected:
             }
         return true;
     }
+
+    void createTrimmedThreeQuarters(bool privateArena, uint32_t &arena, gm20b::Buffer &a, gm20b::Buffer &c,
+                                    uint8_t *&base, uint8_t fillA = 0, uint8_t fillC = 0)
+    {
+        ASSERT_TRUE(dev.createArena(4 * kQuarter, privateArena, arena));
+        gm20b::Buffer b;
+        ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, a));
+        ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
+        ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
+        base = a.cpu;
+        if (fillA)
+            memset(a.cpu, fillA, a.length);
+        if (fillC)
+            memset(c.cpu, fillC, c.length);
+        dev.arenaRelease(b);
+        std::atomic<uint32_t> committed{0};
+        dev.trimArenas(committed);
+    }
+
+    template <class Src>
+    bool copyAndSubmit(const Src &src, const gm20b::Buffer &dst, uint64_t bytes, uint32_t *completed = nullptr)
+    {
+        gm20b::CommandBuffer *cb = dev.begin();
+        EXPECT_NE(cb, nullptr);
+        if (!cb)
+            return false;
+        cb->use(src, false);
+        cb->use(dst, true);
+        gm20b::BlitEncoder *blit = cb->blit();
+        EXPECT_NE(blit, nullptr);
+        if (!blit) {
+            cb->abandon();
+            return false;
+        }
+        blit->copyBytes(src.va, dst.va, bytes);
+        blit->end();
+        return submitCopies(cb, completed);
+    }
+
+    void runCrossPartPlacement(bool privateArena, bool refuseImport)
+    {
+        kernel_model::model.unknownUsesRefused = true;
+        uint32_t arena = 0;
+        ASSERT_TRUE(dev.createArena(4 * kQuarter, privateArena, arena));
+        gm20b::Buffer a, gap, b, c, destination;
+        ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter / 2, a));
+        ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter / 2, gap));
+        ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
+        ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
+        uint8_t *const base = a.cpu;
+        memset(a.cpu, 0x3C, a.length);
+        memset(c.cpu, 0x5A, c.length);
+        dev.arenaRelease(b);
+        std::atomic<uint32_t> committed{0};
+        dev.trimArenas(committed);
+        ASSERT_EQ(importsIn(base, 4 * kQuarter),
+                  (std::vector<gm20b::ArenaRange>{{0, kQuarter}, {2 * kQuarter, kQuarter}}));
+        dev.arenaRelease(gap);
+        ASSERT_TRUE(dev.createBuffer(a.length + c.length, destination));
+        memset(destination.cpu, 0xA5, destination.length);
+        gm20b::CommandBuffer *cb = dev.begin();
+        ASSERT_NE(cb, nullptr);
+        cb->use(a, false);
+        cb->use(c, false);
+        cb->use(destination, true);
+        gm20b::BlitEncoder *blit = cb->blit();
+        ASSERT_NE(blit, nullptr);
+        blit->copyBytes(a.va, destination.va, a.length);
+        blit->copyBytes(c.va, destination.va + a.length, c.length);
+        blit->end();
+
+        gm20b::Buffer d;
+        if (refuseImport) {
+            kernel_model::model.refuseImports = 1;
+            EXPECT_FALSE(dev.arenaBuffer(arena, kQuarter, d));
+            EXPECT_EQ(kernel_model::model.refuseImports, 0u);
+        } else {
+            ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, d));
+            ASSERT_EQ(d.cpu, base + kQuarter / 2);
+            memset(d.cpu, 0xC3, d.length);
+        }
+        ASSERT_TRUE(submitCopies(cb)) << dev.kernel().error();
+        std::vector<uint8_t> expected(a.length, 0x3C);
+        expected.resize(a.length + c.length, 0x5A);
+        EXPECT_EQ(memcmp(destination.cpu, expected.data(), expected.size()), 0);
+        EXPECT_EQ(memcmp(a.cpu, expected.data(), a.length), 0);
+        EXPECT_EQ(memcmp(c.cpu, expected.data() + a.length, c.length), 0);
+        if (refuseImport) {
+            ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, d));
+            EXPECT_EQ(d.cpu, base + kQuarter / 2);
+        }
+        dev.destroyBuffer(destination);
+        dev.arenaRelease(d);
+        dev.arenaRelease(a);
+        dev.arenaRelease(c);
+        dev.destroyArena(arena);
+    }
 };
 
 class ArenaTrimParts : public ArenaTrim, public testing::WithParamInterface<bool> {};
@@ -168,15 +265,7 @@ TEST_P(ArenaTrimParts, AnEmptyTrimmedArenaRestoresWholeAndRetiresEveryImport)
     memcpy(wide.cpu, expected.data(), expected.size());
     ASSERT_TRUE(dev.createBuffer(expected.size(), destination));
     memset(destination.cpu, 0xA5, expected.size());
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    cb->use(wide, false);
-    cb->use(destination, true);
-    gm20b::BlitEncoder *blit = cb->blit();
-    ASSERT_NE(blit, nullptr);
-    blit->copyBytes(wide.va, destination.va, expected.size());
-    blit->end();
-    EXPECT_TRUE(submitCopies(cb)) << dev.kernel().error();
+    EXPECT_TRUE(copyAndSubmit(wide, destination, expected.size())) << dev.kernel().error();
     EXPECT_EQ(memcmp(destination.cpu, expected.data(), expected.size()), 0);
     dev.destroyBuffer(destination);
     dev.arenaRelease(wide);
@@ -242,17 +331,11 @@ TEST_P(ArenaTrimParts, ALogicalBufferCrossesRetainedAndRestoredParts)
     kernel_model::model.unknownUsesRefused = true;
     const bool privateArena = GetParam();
     uint32_t arena = 0;
-    ASSERT_TRUE(dev.createArena(4 * kQuarter, privateArena, arena));
-    gm20b::Buffer a, b, c;
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, a));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
-    uint8_t *const base = a.cpu;
+    gm20b::Buffer a, c;
+    uint8_t *base = nullptr;
+    ASSERT_NO_FATAL_FAILURE(createTrimmedThreeQuarters(privateArena, arena, a, c, base));
     const uint64_t firstVa = a.va;
     ASSERT_EQ(a.wc, !privateArena);
-    dev.arenaRelease(b);
-    std::atomic<uint32_t> committed{0};
-    dev.trimArenas(committed);
     ASSERT_EQ(importsIn(base, 4 * kQuarter), (std::vector<gm20b::ArenaRange>{{0, kQuarter}, {2 * kQuarter, kQuarter}}));
 
     dev.arenaRelease(a);
@@ -269,16 +352,8 @@ TEST_P(ArenaTrimParts, ALogicalBufferCrossesRetainedAndRestoredParts)
     memcpy(d.cpu, expected.data(), expected.size());
     ASSERT_TRUE(dev.createBuffer(expected.size(), destination));
     memset(destination.cpu, 0xA5, expected.size());
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    cb->use(d, false);
-    cb->use(destination, true);
-    gm20b::BlitEncoder *blit = cb->blit();
-    ASSERT_NE(blit, nullptr);
-    blit->copyBytes(d.va, destination.va, expected.size());
-    blit->end();
     uint32_t seqno = 0;
-    ASSERT_TRUE(submitCopies(cb, &seqno)) << dev.kernel().error();
+    ASSERT_TRUE(copyAndSubmit(d, destination, expected.size(), &seqno)) << dev.kernel().error();
     const gm20b::CpuCompletion completion = dev.captureCpuCompletion(seqno, dev.channelGeneration(), {&d});
     ASSERT_TRUE(completion.valid);
     uint64_t completedBytes = 0;
@@ -297,118 +372,22 @@ TEST_P(ArenaTrimParts, ALogicalBufferCrossesRetainedAndRestoredParts)
 
 TEST_P(ArenaTrimParts, ARecordedLiveBufferSurvivesACrossPartPlacement)
 {
-    kernel_model::model.unknownUsesRefused = true;
-    uint32_t arena = 0;
-    ASSERT_TRUE(dev.createArena(4 * kQuarter, GetParam(), arena));
-    gm20b::Buffer a, gap, b, c, destination;
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter / 2, a));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter / 2, gap));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
-    uint8_t *const base = a.cpu;
-    memset(a.cpu, 0x3C, a.length);
-    memset(c.cpu, 0x5A, c.length);
-    dev.arenaRelease(b);
-    std::atomic<uint32_t> committed{0};
-    dev.trimArenas(committed);
-    ASSERT_EQ(importsIn(base, 4 * kQuarter), (std::vector<gm20b::ArenaRange>{{0, kQuarter}, {2 * kQuarter, kQuarter}}));
-    dev.arenaRelease(gap);
-    ASSERT_TRUE(dev.createBuffer(a.length + c.length, destination));
-    memset(destination.cpu, 0xA5, destination.length);
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    cb->use(a, false);
-    cb->use(c, false);
-    cb->use(destination, true);
-    gm20b::BlitEncoder *blit = cb->blit();
-    ASSERT_NE(blit, nullptr);
-    blit->copyBytes(a.va, destination.va, a.length);
-    blit->copyBytes(c.va, destination.va + a.length, c.length);
-    blit->end();
-
-    gm20b::Buffer d;
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, d));
-    ASSERT_EQ(d.cpu, base + kQuarter / 2);
-    memset(d.cpu, 0xC3, d.length);
-    ASSERT_TRUE(submitCopies(cb)) << dev.kernel().error();
-    std::vector<uint8_t> expected(a.length, 0x3C);
-    expected.resize(a.length + c.length, 0x5A);
-    EXPECT_EQ(memcmp(destination.cpu, expected.data(), expected.size()), 0);
-    EXPECT_EQ(memcmp(a.cpu, expected.data(), a.length), 0);
-    EXPECT_EQ(memcmp(c.cpu, expected.data() + a.length, c.length), 0);
-    dev.destroyBuffer(destination);
-    dev.arenaRelease(d);
-    dev.arenaRelease(a);
-    dev.arenaRelease(c);
-    dev.destroyArena(arena);
+    runCrossPartPlacement(GetParam(), false);
 }
 
 TEST_P(ArenaTrimParts, AFailedCrossPartImportPreservesLiveBuffersAndTheirRecordedUse)
 {
-    kernel_model::model.unknownUsesRefused = true;
-    uint32_t arena = 0;
-    ASSERT_TRUE(dev.createArena(4 * kQuarter, GetParam(), arena));
-    gm20b::Buffer a, gap, b, c, destination;
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter / 2, a));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter / 2, gap));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
-    uint8_t *const base = a.cpu;
-    memset(a.cpu, 0x3C, a.length);
-    memset(c.cpu, 0x5A, c.length);
-    dev.arenaRelease(b);
-    std::atomic<uint32_t> committed{0};
-    dev.trimArenas(committed);
-    ASSERT_EQ(importsIn(base, 4 * kQuarter), (std::vector<gm20b::ArenaRange>{{0, kQuarter}, {2 * kQuarter, kQuarter}}));
-    dev.arenaRelease(gap);
-    ASSERT_TRUE(dev.createBuffer(a.length + c.length, destination));
-    memset(destination.cpu, 0xA5, destination.length);
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    cb->use(a, false);
-    cb->use(c, false);
-    cb->use(destination, true);
-    gm20b::BlitEncoder *blit = cb->blit();
-    ASSERT_NE(blit, nullptr);
-    blit->copyBytes(a.va, destination.va, a.length);
-    blit->copyBytes(c.va, destination.va + a.length, c.length);
-    blit->end();
-
-    gm20b::Buffer d;
-    kernel_model::model.refuseImports = 1;
-    EXPECT_FALSE(dev.arenaBuffer(arena, kQuarter, d));
-    EXPECT_EQ(kernel_model::model.refuseImports, 0u);
-    ASSERT_TRUE(submitCopies(cb)) << dev.kernel().error();
-    std::vector<uint8_t> expected(a.length, 0x3C);
-    expected.resize(a.length + c.length, 0x5A);
-    EXPECT_EQ(memcmp(destination.cpu, expected.data(), expected.size()), 0);
-    EXPECT_EQ(memcmp(a.cpu, expected.data(), a.length), 0);
-    EXPECT_EQ(memcmp(c.cpu, expected.data() + a.length, c.length), 0);
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, d));
-    EXPECT_EQ(d.cpu, base + kQuarter / 2);
-    dev.destroyBuffer(destination);
-    dev.arenaRelease(d);
-    dev.arenaRelease(a);
-    dev.arenaRelease(c);
-    dev.destroyArena(arena);
+    runCrossPartPlacement(GetParam(), true);
 }
 
 TEST_P(ArenaTrimParts, CpuConsumersFindALiveBufferInARetainedPart)
 {
     kernel_model::model.unknownUsesRefused = true;
     uint32_t arena = 0;
-    ASSERT_TRUE(dev.createArena(4 * kQuarter, GetParam(), arena));
-    gm20b::Buffer a, b, c, source;
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, a));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
+    gm20b::Buffer a, c, source;
+    uint8_t *base = nullptr;
+    ASSERT_NO_FATAL_FAILURE(createTrimmedThreeQuarters(GetParam(), arena, a, c, base, 0x3C, 0x5A));
     a.hostVisible = true;
-    uint8_t *const base = a.cpu;
-    memset(a.cpu, 0x3C, a.length);
-    memset(c.cpu, 0x5A, c.length);
-    dev.arenaRelease(b);
-    std::atomic<uint32_t> committed{0};
-    dev.trimArenas(committed);
     ASSERT_EQ(importsIn(base, 4 * kQuarter), (std::vector<gm20b::ArenaRange>{{0, kQuarter}, {2 * kQuarter, kQuarter}}));
 
     gm20b::HostAccess writeLease;
@@ -423,16 +402,8 @@ TEST_P(ArenaTrimParts, CpuConsumersFindALiveBufferInARetainedPart)
     }
     ASSERT_TRUE(dev.createBuffer(a.length, source));
     memset(source.cpu, 0xC3, source.length);
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    cb->use(source, false);
-    cb->use(a, true);
-    gm20b::BlitEncoder *blit = cb->blit();
-    ASSERT_NE(blit, nullptr);
-    blit->copyBytes(source.va, a.va, a.length);
-    blit->end();
     uint32_t seqno = 0;
-    ASSERT_TRUE(submitCopies(cb, &seqno)) << dev.kernel().error();
+    ASSERT_TRUE(copyAndSubmit(source, a, a.length, &seqno)) << dev.kernel().error();
     const gm20b::CpuCompletion completion = dev.captureCpuCompletion(seqno, dev.channelGeneration(), {&a});
     EXPECT_TRUE(completion.valid);
     if (a.wc) {
@@ -462,15 +433,10 @@ TEST_P(ArenaTrimParts, ATextureViewKeepsItsOwnersAcrossACpuRangeAndGpuCopy)
 {
     kernel_model::model.unknownUsesRefused = true;
     uint32_t arena = 0;
-    ASSERT_TRUE(dev.createArena(4 * kQuarter, GetParam(), arena));
-    gm20b::Buffer a, b, c, destination;
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, a));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
-    uint8_t *const base = a.cpu;
-    dev.arenaRelease(b);
+    gm20b::Buffer a, c, destination;
+    uint8_t *base = nullptr;
+    ASSERT_NO_FATAL_FAILURE(createTrimmedThreeQuarters(GetParam(), arena, a, c, base));
     std::atomic<uint32_t> committed{0};
-    dev.trimArenas(committed);
     dev.arenaRelease(a);
     gm20b::Texture texture, view;
     gm20b::TextureAsk ask;
@@ -501,15 +467,7 @@ TEST_P(ArenaTrimParts, ATextureViewKeepsItsOwnersAcrossACpuRangeAndGpuCopy)
     ASSERT_TRUE(read.finish());
     ASSERT_TRUE(dev.createBuffer(expected.size(), destination));
     memset(destination.cpu, 0xA5, destination.length);
-    gm20b::CommandBuffer *cb = dev.begin();
-    ASSERT_NE(cb, nullptr);
-    cb->use(view, false);
-    cb->use(destination, true);
-    gm20b::BlitEncoder *blit = cb->blit();
-    ASSERT_NE(blit, nullptr);
-    blit->copyBytes(view.va, destination.va, expected.size());
-    blit->end();
-    ASSERT_TRUE(submitCopies(cb)) << dev.kernel().error();
+    ASSERT_TRUE(copyAndSubmit(view, destination, expected.size())) << dev.kernel().error();
     EXPECT_EQ(memcmp(destination.cpu, expected.data(), expected.size()), 0);
     dev.destroyBuffer(destination);
     dev.destroyTexture(view);
@@ -521,15 +479,9 @@ TEST_P(ArenaTrimParts, AnImportRefusalPreservesEveryUnattemptedHole)
 {
     kernel_model::model.unknownUsesRefused = true;
     uint32_t arena = 0;
-    ASSERT_TRUE(dev.createArena(4 * kQuarter, GetParam(), arena));
-    gm20b::Buffer a, b, c;
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, a));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, b));
-    ASSERT_TRUE(dev.arenaBuffer(arena, kQuarter, c));
-    uint8_t *const base = a.cpu;
-    dev.arenaRelease(b);
-    std::atomic<uint32_t> committed{0};
-    dev.trimArenas(committed);
+    gm20b::Buffer a, c;
+    uint8_t *base = nullptr;
+    ASSERT_NO_FATAL_FAILURE(createTrimmedThreeQuarters(GetParam(), arena, a, c, base));
     dev.arenaRelease(a);
     dev.arenaRelease(c);
     gm20b::Buffer whole;
@@ -681,61 +633,7 @@ TEST_F(ArenaTrim, AVolatileHeapIsPurgedNotTrimmed)
     EXPECT_EQ(importsIn(a.cpu, 4 * kQuarter), (std::vector<gm20b::ArenaRange>{{0, 4 * kQuarter}}));
 }
 
-class ArenaIoctlGate {
-public:
-    explicit ArenaIoctlGate(uint32_t method) : method_(method)
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        active_ = this;
-        kernel_model::arriving.store(&arrive, std::memory_order_release);
-    }
-
-    ~ArenaIoctlGate()
-    {
-        release();
-        kernel_model::arriving.store(nullptr, std::memory_order_release);
-        std::lock_guard<std::mutex> l(mu_);
-        if (active_ == this)
-            active_ = nullptr;
-    }
-
-    bool waitHeld()
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        return cv_.wait_for(l, std::chrono::seconds(5), [&] {
-            return held_;
-        });
-    }
-
-    void release()
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        released_ = true;
-        cv_.notify_all();
-    }
-
-private:
-    static int arrive(uint32_t method, const void *)
-    {
-        std::unique_lock<std::mutex> l(mu_);
-        ArenaIoctlGate *g = active_;
-        if (!g || method != g->method_ || g->matched_)
-            return KERN_SUCCESS;
-        g->matched_ = true;
-        g->held_ = true;
-        g->cv_.notify_all();
-        g->cv_.wait(l, [&] {
-            return g->released_;
-        });
-        return KERN_SUCCESS;
-    }
-
-    uint32_t method_ = 0;
-    bool matched_ = false, held_ = false, released_ = false;
-    std::condition_variable cv_;
-    static inline std::mutex mu_;
-    static inline ArenaIoctlGate *active_ = nullptr;
-};
+using ArenaIoctlGate = kernel_model::IoctlGate;
 
 TEST_F(ArenaTrim, ArenaViewAndBackPlacementDropDeviceLockDuringKernelIoctls)
 {
@@ -743,10 +641,28 @@ TEST_F(ArenaTrim, ArenaViewAndBackPlacementDropDeviceLockDuringKernelIoctls)
     ASSERT_TRUE(dev.createBuffer(4096, warm));
     dev.destroyBuffer(warm);
 
+    const auto expectDropsLockDuring = [&](uint32_t method, auto &&op) {
+        ArenaIoctlGate gate(method);
+        bool made = false;
+        std::thread worker([&] {
+            made = op();
+        });
+        const bool held = gate.waitHeld();
+        EXPECT_TRUE(held);
+        if (held) {
+            EXPECT_TRUE(dev.lockFree());
+            gm20b::Buffer probe;
+            ASSERT_TRUE(dev.createBuffer(4096, probe));
+            dev.destroyBuffer(probe);
+        }
+        gate.release();
+        worker.join();
+        EXPECT_TRUE(made);
+    };
+
     {
         uint32_t blArena = 0;
         ASSERT_TRUE(dev.createArena(4 * kQuarter, true, blArena));
-        ArenaIoctlGate bindGate(TegraGM20BMethodVmBind);
         gm20b::TextureAsk ask;
         ask.kind = gm20b::TextureAsk::Zeta;
         ask.width = 64;
@@ -754,53 +670,21 @@ TEST_F(ArenaTrim, ArenaViewAndBackPlacementDropDeviceLockDuringKernelIoctls)
         ask.format = 252;
         ask.samples = 1;
         gm20b::Texture depth;
-        bool made = false;
-        std::thread worker([&] {
-            made = dev.arenaTexture({blArena, std::nullopt}, ask, depth);
+        expectDropsLockDuring(TegraGM20BMethodVmBind, [&] {
+            return dev.arenaTexture({blArena, std::nullopt}, ask, depth);
         });
-        const bool held = bindGate.waitHeld();
-        EXPECT_TRUE(held);
-        if (held) {
-            EXPECT_TRUE(dev.lockFree());
-            gm20b::Buffer probe;
-            ASSERT_TRUE(dev.createBuffer(4096, probe));
-            dev.destroyBuffer(probe);
-        }
-        bindGate.release();
-        worker.join();
-        ASSERT_TRUE(made);
         dev.destroyTexture(depth);
         dev.destroyArena(blArena);
     }
 
     {
         uint32_t sharedArena = 0;
-        ASSERT_TRUE(dev.createArena(4 * kQuarter, false, sharedArena));
-        gm20b::Buffer a, b, c;
-        ASSERT_TRUE(dev.arenaBuffer(sharedArena, kQuarter, a));
-        ASSERT_TRUE(dev.arenaBuffer(sharedArena, kQuarter, b));
-        ASSERT_TRUE(dev.arenaBuffer(sharedArena, kQuarter, c));
-        dev.arenaRelease(b);
-        std::atomic<uint32_t> committed{0};
-        dev.trimArenas(committed);
-
-        ArenaIoctlGate importGate(TegraGM20BMethodBoImport);
-        gm20b::Buffer d;
-        bool made = false;
-        std::thread worker([&] {
-            made = dev.arenaBuffer(sharedArena, kQuarter, d);
+        gm20b::Buffer a, c, d;
+        uint8_t *base = nullptr;
+        ASSERT_NO_FATAL_FAILURE(createTrimmedThreeQuarters(false, sharedArena, a, c, base));
+        expectDropsLockDuring(TegraGM20BMethodBoImport, [&] {
+            return dev.arenaBuffer(sharedArena, kQuarter, d);
         });
-        const bool held = importGate.waitHeld();
-        EXPECT_TRUE(held);
-        if (held) {
-            EXPECT_TRUE(dev.lockFree());
-            gm20b::Buffer probe;
-            ASSERT_TRUE(dev.createBuffer(4096, probe));
-            dev.destroyBuffer(probe);
-        }
-        importGate.release();
-        worker.join();
-        ASSERT_TRUE(made);
         dev.arenaRelease(d);
         dev.arenaRelease(c);
         dev.arenaRelease(a);

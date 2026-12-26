@@ -46,6 +46,9 @@
 #include <vm/pmap.h>
 
 #include <arm/misc_protos.h>
+#if defined(__arm64__)
+#include <arm64/proc_reg.h>
+#endif
 
 /*
  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
@@ -148,7 +151,38 @@ dcache_incoherent_io_flush64(
 	unsigned int remaining,
 	unsigned int *res)
 {
+	pmap_paddr_t paddr = CAST_DOWN(pmap_paddr_t, pa);
 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+
+	if (size == 0) {
+		return;
+	}
+
+	if (isphysmem(paddr)) {
+		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
+		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
+			vm_size_t first_chunk = PAGE_SIZE - (paddr & PAGE_MASK);
+			if (size <= first_chunk) {
+				return;
+			}
+			bool all_noncacheable = true;
+			pmap_paddr_t scan = paddr + first_chunk;
+			unsigned int rem = size - (unsigned int)first_chunk;
+			while (rem > 0) {
+				unsigned int w = pmap_cache_attributes((ppnum_t) (scan >> PAGE_SHIFT));
+				if ((w != VM_WIMG_IO) && (w != VM_WIMG_WCOMB) && (w != VM_WIMG_RT)) {
+					all_noncacheable = false;
+					break;
+				}
+				unsigned int step = (rem > PAGE_SIZE) ? PAGE_SIZE : rem;
+				scan += step;
+				rem -= step;
+			}
+			if (all_noncacheable) {
+				return;
+			}
+		}
+	}
 
 	if ((cache_info()->c_bulksize_op != 0) && (remaining >= (cache_info()->c_bulksize_op))) {
 		FlushPoC_Dcache();
@@ -158,7 +192,6 @@ dcache_incoherent_io_flush64(
 		*res = BWOpDone;
 	} else {
 		vm_offset_t     vaddr;
-		pmap_paddr_t    paddr = CAST_DOWN(pmap_paddr_t, pa);
 		vm_size_t       count;
 		unsigned int    wimg_bits, index;
 

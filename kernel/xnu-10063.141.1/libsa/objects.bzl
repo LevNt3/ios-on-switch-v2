@@ -4,9 +4,7 @@ includes (<object>_INCFLAGS, after the recipe's) and segments (the setsegname pa
 "gen:" sources are generated (MIG, iig, makesyscalls, newvers) in the component's object directory."""
 
 DEVELOPMENT = struct(
-    objects = [
-        "libsa/bootstrap.cpp",
-    ],
+    objects = ["libsa/bootstrap.cpp"],
     copts = {},
     includes = {},
     segments = {
@@ -14,13 +12,4 @@ DEVELOPMENT = struct(
     },
 )
 
-RELEASE = struct(
-    objects = [
-        "libsa/bootstrap.cpp",
-    ],
-    copts = {},
-    includes = {},
-    segments = {
-        "libsa/bootstrap.cpp": ["-s __TEXT -n __KLD", "-i __KLD -n __KLDDATA"],
-    },
-)
+RELEASE = DEVELOPMENT

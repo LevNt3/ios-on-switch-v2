@@ -79,22 +79,37 @@ class RenderBox27(unittest.TestCase):
         normal = with_word(with_word(MULTIPLY, 1, 0x00020000), 3, 0x39)  # normal, extended_color cleared
         self.assertEqual(self.classify(IMAGE, normal), (0, 'saturates a source alpha the float target does not clamp'))
 
-    def test_planar_542_renders_through_float_stand_in_for_iterated_and_non_saturating_fixed_modes(self):
+    def test_planar_542_renders_through_unorm8_stand_in_for_iterated_and_fixed_modes(self):
         # word 2 format=542 (0x21e), word 3 extended=0 float=0 (0x21)
         planar_mpy = with_word(with_word(MULTIPLY, 2, 0x0000FA1E), 3, 0x21)
         self.assertEqual(self.classify(IMAGE, planar_mpy, PLANAR), (3, 'mpy'))
         tag, why = rbfree.tag(self.t, line(IMAGE, planar_mpy, PLANAR))
         self.assertEqual((tag, why), (' rung=3 free=3:0:mpy;f/#0:36:47009004000019001efa000000000000', ''))
-        planar_screen = with_word(planar_mpy, 1, 0x000C0000)  # screen (not in saturated_unless_extended)
+        planar_screen = with_word(planar_mpy, 1, 0x000C0000)  # screen
         self.assertEqual(self.classify(IMAGE, planar_screen, PLANAR), (2, ''))
         tag, why = rbfree.tag(self.t, line(IMAGE, planar_screen, PLANAR))
         self.assertEqual(
             (tag, why),
             (' rung=2 free=2:0:;f/#0:36:4700900400000c001efa000000000000,c0=542:15:1:1:3:0:1:5:0', ''),
         )
-        planar_normal = with_word(planar_mpy, 1, 0x00020000)  # normal (saturates without extended)
+        planar_normal = with_word(planar_mpy, 1, 0x00020000)  # normal: RGBA8Unorm stand-in clamps source alpha
+        self.assertEqual(self.classify(IMAGE, planar_normal, PLANAR), (2, ''))
+
+    def test_luma_modes_take_dso_and_lso_on_unorm8_only(self):
+        eight_bit_mpy = '470411000000190050f8000021000000'
+        planar_mpy = with_word(with_word(MULTIPLY, 2, 0x0000FA1E), 3, 0x21)
+        for mode_word, prog in ((45 << 16, 'dso'), (46 << 16, 'lso')):
+            self.assertEqual(self.classify(IMAGE, with_word(eight_bit_mpy, 1, mode_word), EIGHT_BIT), (3, prog))
+            self.assertEqual(self.classify(IMAGE, with_word(planar_mpy, 1, mode_word), PLANAR), (3, prog))
+            self.assertEqual(self.classify(IMAGE, with_word(MULTIPLY, 1, mode_word), FLOAT)[0], 0)
+
+    def test_xr_targets_render_through_float_stand_in(self):
+        self.assertEqual(self.classify(IMAGE, '4704110000001a0026fa000025000000', XR), (3, 'ovl'))
+        xr_normal = with_word(MULTIPLY, 1, 0x00020000)
+        self.assertEqual(self.classify(IMAGE, xr_normal, XR), (2, ''))
+        xr_normal_clamped = with_word(xr_normal, 3, 0x39)
         self.assertEqual(
-            self.classify(IMAGE, planar_normal, PLANAR),
+            self.classify(IMAGE, xr_normal_clamped, XR),
             (0, 'saturates a source alpha the float target does not clamp'),
         )
 
@@ -111,12 +126,13 @@ class RenderBox27(unittest.TestCase):
 
     def test_targets_and_reads_the_rop_cannot_stand_in_for(self):
         own_coverage = FLOAT.replace('c1=105:0:', 'c1=105:4:')  # the coverage target written
+        unsupported = 'c0=20:15:0:1:0:0:1:0:0 c1=105:0:0:1:0:0:1:0:0 c2=20:0:0:1:0:0:1:0:0'
         for fragment, state, colours, why in (
             (
                 IMAGE,
                 '4704110000001a0026fa000025000000',
-                XR,
-                'blended colour 550 not RGBA8, BGRA8, RGBA16Float or RGB8_444_2P',
+                unsupported,
+                'blended colour 20 not RGBA8, BGRA8, RGB8_444_2P, RGBA16Float or XR',
             ),
             (IMAGE, '470010040080190073f800002d000000', SECOND, 'blended colour not the first'),
             (COLOR, '850000000040190073f800006d000000', own_coverage, 'reads the coverage target it writes'),
@@ -148,6 +164,7 @@ class RenderBox17(unittest.TestCase):
         )
         self.assertEqual(rbfree.classify(self.t, line(IMAGE, self.MULTIPLY, FLOAT, ds='0/0')), (3, 'mpy'))
         self.assertEqual(rbfree.classify(self.t, line(IMAGE, self.MULTIPLY, PLANAR_17, ds='0/0')), (3, 'mpy'))
+        self.assertEqual(rbfree.classify(self.t, line(IMAGE, self.MULTIPLY, XR_17, ds='0/0')), (3, 'mpy'))
 
 
 class Tagger(unittest.TestCase):

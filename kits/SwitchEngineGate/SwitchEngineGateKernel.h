@@ -15,10 +15,22 @@ public:
     {
         fire_ = fire;
         context_ = context;
+        ownedLock_ = (shared == nullptr);
         lock_ = shared ? shared : IOLockAlloc();
-        if (lock_)
-            timer_ = thread_call_allocate_with_options(expired, this, THREAD_CALL_PRIORITY_KERNEL, 0);
-        return timer_ != nullptr;
+        if (!lock_) {
+            ownedLock_ = false;
+            return false;
+        }
+        timer_ =
+            thread_call_allocate_with_options(expired, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        if (!timer_) {
+            if (ownedLock_)
+                IOLockFree(lock_);
+            lock_ = nullptr;
+            ownedLock_ = false;
+            return false;
+        }
+        return true;
     }
 
     void lock()
@@ -44,7 +56,37 @@ public:
     // A pending call is moved to the new deadline: the timer runs from the latest arm.
     void arm(uint32_t ms)
     {
-        thread_call_enter_delayed(timer_, mach_absolute_time() + switch_abs_from_ms(ms));
+        if (timer_)
+            thread_call_enter_delayed(timer_, mach_absolute_time() + switch_abs_from_ms(ms));
+    }
+
+    void cancel()
+    {
+        if (timer_)
+            thread_call_cancel(timer_);
+    }
+
+    void cancelWait()
+    {
+        if (timer_)
+            thread_call_cancel_wait(timer_);
+    }
+
+    void stop()
+    {
+        if (timer_) {
+            thread_call_cancel_wait(timer_);
+            thread_call_free(timer_);
+            timer_ = nullptr;
+        }
+        if (lock_) {
+            if (ownedLock_)
+                IOLockFree(lock_);
+            lock_ = nullptr;
+        }
+        ownedLock_ = false;
+        fire_ = nullptr;
+        context_ = nullptr;
     }
 
     uint64_t nowUs()
@@ -68,4 +110,5 @@ private:
     void *context_ = nullptr;
     IOLock *lock_ = nullptr;
     thread_call_t timer_ = nullptr;
+    bool ownedLock_ = false;
 };

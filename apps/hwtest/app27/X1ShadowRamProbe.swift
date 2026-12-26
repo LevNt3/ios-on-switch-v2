@@ -41,11 +41,13 @@ enum X1ShadowRamProbe {
             length: slots * rowBytes, options: [.storageModeShared, .cpuCacheModeWriteCombined]
         ) else { throw TestFailure("no write-combined buffer") }
         memset(buffer.contents(), 0, buffer.length)
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .r32Uint, width: rowBytes / 4, height: slots, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            .r32Uint,
+            rowBytes / 4,
+            slots,
+            usage: [.shaderWrite],
+            storage: .shared
         )
-        descriptor.storageMode = .shared
-        descriptor.usage = [.shaderWrite]
         guard let written = buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: rowBytes) else {
             throw TestFailure("no texture over the semaphore buffer")
         }

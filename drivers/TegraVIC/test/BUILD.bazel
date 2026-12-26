@@ -1,13 +1,4 @@
-# drivers/TegraVIC on the host: vic_host.c, the configuration packing against libdrm's vic40.h bitfields, the colour
-# matrices through the engine's arithmetic against the float BT.601/BT.709 conversions, the jobs for Screen Recording's
-# and AirPlay's clone requests and Core Animation's border clears, IOSurfaceAccelerator requests (0x1b0 bytes)
-# translated, and every refusal of the request translator and the checker (tegra_vic_test); the rows a placed picture
-# covers (tegra_vic_band_test); the copy-engine bounce's scratch geometry (tegra_vic_bounce_test); the vendored firmware is the file firmware/SOURCE names, with the falcon and FCE
-# headers TegraVIC.cpp parses (tegra_vic_firmware_test); a
-# TransformSurface destination's seed moves when its job is done, through a pinned binding (tegra_vic_seed_source_test);
-# transposed jobs on vic_model.h, the output layout model pinned to the unit's V4 diag lines and hekate's rotation, with
-# the probes that measured the unit's transform traits (TegraVICProbe.h) run on it (tegra_vic_transpose_test); 4:2:2
-# biplanar requests, configurations, bounce geometry and model output (tegra_vic_422_test).
+# drivers/TegraVIC on the host.
 #
 #   bazel test //drivers/TegraVIC/test:all
 load("//bazel/lint:defs.bzl", "lint_files")
@@ -25,146 +16,81 @@ exports_files([
     "vic_model_color.h",
 ])
 
-host_test(
-    name = "switch_vic_queue_test",
-    srcs = [
-        "switch_vic_queue_test.cpp",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-    ],
-)
+VIC_MODEL_HDRS = [
+    "vic_model.h",
+    "vic_model_color.h",
+]
 
-host_test(
-    name = "switch_vic_requests_test",
-    srcs = [
-        "switch_vic_requests_test.cpp",
-        "//drivers/TegraVIC:SwitchVICRequests.h",
-    ],
-)
+VIC_BASE_HDRS = [
+    "//drivers/TegraVIC:TegraVICColor.h",
+    "//drivers/TegraVIC:TegraVICConfig.h",
+    "//drivers/TegraVIC:TegraVICFormats.h",
+]
 
-host_test(
-    name = "switch_vic_pitch_probe_test",
-    srcs = [
-        "switch_vic_pitch_probe_test.cpp",
-        "//drivers/TegraVIC:SwitchVICPitchProbe.h",
-    ],
-)
+VIC_REQ_HDRS = VIC_BASE_HDRS + [
+    "//drivers/TegraVIC:SwitchSurfaceColor.h",
+    "//drivers/TegraVIC:TegraVICRequest.h",
+]
+
+VIC_JOB_HDRS = VIC_REQ_HDRS + [
+    "//drivers/TegraGM20B:SwitchGpuBacking.h",
+    "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
+    "//drivers/TegraVIC:SwitchVICEvents.h",
+    "//drivers/TegraVIC:SwitchVICJobs.h",
+    "//drivers/TegraVIC:SwitchVICMapping.h",
+    "//drivers/TegraVIC:SwitchVICPicture.h",
+    "//drivers/TegraVIC:SwitchVICQueue.h",
+    "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+    "//drivers/TegraVIC:SwitchVICSemantics.h",
+    "//drivers/TegraVIC:SwitchVICSlotPool.h",
+    "//drivers/TegraVIC:TegraVIC.h",
+    "//drivers/TegraVIC:TegraVICSurface.h",
+    "//kits/SwitchDMA:SwitchDcache.h",
+]
+
+VIC_NATIVE_HDRS = [
+    "//drivers/TegraVIC:SwitchNativePicture.h",
+    "//drivers/TegraVIC:SwitchNativeSurface.h",
+    "//drivers/TegraVIC:SwitchNativeVICImage.h",
+    "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
+]
+
+VIC_GPU_VIEW_HDRS = [
+    "//drivers/TegraGM20B:SwitchGpuBacking.h",
+    "//drivers/TegraGM20B:TegraGM20BGpu.h",
+    "//drivers/TegraGM20B:TegraGM20BLayout.h",
+    "//drivers/TegraGM20B:TegraGM20BTiled.h",
+    "//drivers/TegraGM20B:TegraGM20BViews.h",
+]
+
+VIC_PROBE_COMMON_HDR = ["//drivers/TegraVIC:SwitchVICProbeCommon.h"]
+
+VIC_PRESENT_HDRS = VIC_JOB_HDRS + [
+    "//drivers/TegraVIC:SwitchVICPicturePlan.h",
+    "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
+    "//drivers/TegraVIC:TegraVICBand.h",
+    "//drivers/TegraVIC:TegraVICPresent.h",
+    "//kits/SwitchRefusal:SwitchRefusal.h",
+]
+
+VIC_BOUNCE_HDRS = VIC_JOB_HDRS + VIC_NATIVE_HDRS + [
+    "//drivers/TegraGM20B:TegraGM20BCopy.h",
+    "//drivers/TegraVIC:SwitchVICBouncePool.h",
+    "//drivers/TegraVIC:SwitchVICTransform.h",
+    "//drivers/TegraVIC:TegraVICBounce.h",
+]
+
+VIC_SCANOUT_HDRS = VIC_JOB_HDRS + [
+    "//drivers/TegraVIC:SwitchNativeScanout.h",
+    "//drivers/TegraVIC:SwitchNativeSurface.h",
+    "//drivers/TegraVIC:SwitchVICPicturePlan.h",
+    "//drivers/TegraVIC:TegraVICBand.h",
+]
 
 host_library(
     name = "block_linear",
     srcs = ["//drivers/SwitchVideoDecoders:AVD/BlockLinear.c"],
     hdrs = ["//drivers/SwitchVideoDecoders:AVD/BlockLinear.h"],
-)
-
-host_test(
-    name = "switch_vic_layout_probe_test",
-    srcs = [
-        "switch_vic_layout_probe_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchVICLayoutProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-    deps = [":block_linear"],
-)
-
-host_test(
-    name = "switch_vic_fraction_probe_test",
-    srcs = [
-        "switch_vic_fraction_probe_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchVICFractionProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_packed_probe_test",
-    srcs = [
-        "switch_vic_packed_probe_test.cpp",
-        "//drivers/TegraVIC:SwitchVICPackedProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_compose_probe_test",
-    srcs = [
-        "switch_vic_compose_probe_test.cpp",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchVICComposeProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICCompose.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_transpose_probe_test",
-    srcs = [
-        "switch_vic_transpose_probe_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchVICTransposeProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_odd_probe_test",
-    srcs = [
-        "switch_vic_odd_probe_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchVICOddProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_mc_fault_probe_test",
-    srcs = [
-        "switch_vic_mc_fault_probe_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchVICMcFaultProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_large_probe_test",
-    srcs = [
-        "switch_vic_large_probe_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraVIC:SwitchVICLargeProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_stats_test",
-    srcs = [
-        "switch_vic_stats_test.cpp",
-        "//drivers/TegraVIC:SwitchVICStats.h",
-    ],
 )
 
 # vic_host.c's checks, its main() renamed so the test calls it.
@@ -173,578 +99,514 @@ host_library(
     srcs = [
         "libdrm/vic40.h",
         "vic_host.c",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
+    ] + VIC_REQ_HDRS,
     copts = ["-O1"],
     defines = ["main=vic_host_main"],
 )
 
-host_test(
-    name = "tegra_vic_color_test",
+host_library(
+    name = "vic_test_common",
+    hdrs = ["switch_vic_test_common.h"],
+)
+
+[host_shims(
+    name = name,
+    headers = headers,
+    stubs = stubs,
+    deps = deps,
+) for name, headers, stubs, deps in [
+    (
+        "backing_kernel",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOTypes.h",
+            "kern/task.h",
+            "libkern/c++/OSObject.h",
+        ],
+        "switch_vic_backing_stubs.h",
+        [":vic_test_common"],
+    ),
+    (
+        "native_surface_kernel",
+        [
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOTypes.h",
+            "Kernel/IOKitKernelInternal.h",
+            "kern/task.h",
+            "kern/thread.h",
+        ],
+        "switch_native_surface_stubs.h",
+        [
+            "//kernel/tests/memory_attachment:interface",
+            "//kits/SwitchEngineIO/test:mutex_lock_stubs",
+        ],
+    ),
+    (
+        "gate_kernel",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOTypes.h",
+            "IOKit/IOUserClient.h",
+            "kern/task.h",
+        ],
+        "switch_vic_gate_stubs.h",
+        [],
+    ),
+    (
+        "jobs_kernel",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "kern/thread.h",
+            "kern/thread_call.h",
+            "kern/clock.h",
+        ],
+        "switch_vic_jobs_stubs.h",
+        ["//kits/SwitchEngineIO/test:host_stubs"],
+    ),
+    (
+        "bounce_pool_kernel",
+        [
+            "IOKit/IOLib.h",
+            "IOKit/IOLocks.h",
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "kern/thread.h",
+        ],
+        "switch_vic_bounce_pool_stubs.h",
+        ["//kits/SwitchEngineIO/test:mutex_lock_stubs"],
+    ),
+    (
+        "user_submit_kernel",
+        [
+            "IOKit/IOBufferMemoryDescriptor.h",
+            "IOKit/IOLib.h",
+            "IOKit/IOMemoryDescriptor.h",
+            "IOKit/IOReturn.h",
+            "IOKit/IOTypes.h",
+            "kern/task.h",
+        ],
+        "switch_vic_user_submit_stubs.h",
+        [],
+    ),
+]]
+
+[host_test(
+    name = "switch_vic_" + stem + "_probe_test",
     srcs = [
-        "tegra_vic_color_test.cpp",
-        "vic_color_reference.h",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-    ],
-)
+        "switch_vic_" + stem + "_probe_test.cpp",
+        "//drivers/TegraVIC:" + header,
+    ] + extra_srcs,
+    deps = deps,
+) for stem, header, extra_srcs, deps in [
+    ("pitch", "SwitchVICPitchProbe.h", VIC_PROBE_COMMON_HDR, []),
+    (
+        "layout",
+        "SwitchVICLayoutProbe.h",
+        VIC_MODEL_HDRS + VIC_BASE_HDRS + VIC_PROBE_COMMON_HDR,
+        [":block_linear"],
+    ),
+    (
+        "fraction",
+        "SwitchVICFractionProbe.h",
+        VIC_MODEL_HDRS + VIC_BASE_HDRS + VIC_PROBE_COMMON_HDR,
+        [],
+    ),
+    (
+        "packed",
+        "SwitchVICPackedProbe.h",
+        VIC_BASE_HDRS + VIC_PROBE_COMMON_HDR,
+        [],
+    ),
+    (
+        "compose",
+        "SwitchVICComposeProbe.h",
+        VIC_BASE_HDRS + VIC_PROBE_COMMON_HDR + [
+            "//drivers/TegraGM20B:TegraGM20BLayout.h",
+            "//drivers/TegraVIC:TegraVICCompose.h",
+        ],
+        [],
+    ),
+    (
+        "transpose",
+        "SwitchVICTransposeProbe.h",
+        VIC_MODEL_HDRS + VIC_BASE_HDRS + VIC_PROBE_COMMON_HDR,
+        [],
+    ),
+    (
+        "odd",
+        "SwitchVICOddProbe.h",
+        VIC_MODEL_HDRS + VIC_BASE_HDRS + VIC_PROBE_COMMON_HDR,
+        [],
+    ),
+    (
+        "mc_fault",
+        "SwitchVICMcFaultProbe.h",
+        VIC_MODEL_HDRS + VIC_BASE_HDRS,
+        [],
+    ),
+    (
+        "large",
+        "SwitchVICLargeProbe.h",
+        VIC_MODEL_HDRS + VIC_BASE_HDRS + VIC_PROBE_COMMON_HDR + [
+            "//drivers/TegraGM20B:TegraGM20BLayout.h",
+        ],
+        [],
+    ),
+]]
 
-host_test(
-    name = "tegra_vic_test",
-    srcs = ["tegra_vic_test.cpp"],
-    deps = [":vic_host"],
-)
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + extra_srcs,
+    deps = deps,
+) for name, extra_srcs, deps in [
+    (
+        "switch_vic_queue_test",
+        [
+            "//drivers/TegraVIC:SwitchVICQueue.h",
+            "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+        ],
+        [],
+    ),
+    (
+        "switch_vic_requests_test",
+        ["//drivers/TegraVIC:SwitchVICRequests.h"],
+        [],
+    ),
+    (
+        "switch_vic_stats_test",
+        ["//drivers/TegraVIC:SwitchVICStats.h"],
+        [],
+    ),
+    (
+        "tegra_vic_color_test",
+        ["vic_color_reference.h"] + VIC_MODEL_HDRS + VIC_REQ_HDRS,
+        [],
+    ),
+    (
+        "tegra_vic_test",
+        [],
+        [":vic_host"],
+    ),
+    (
+        "tegra_vic_odd_test",
+        ["//drivers/TegraVIC:TegraVICBounce.h"] + VIC_MODEL_HDRS + VIC_REQ_HDRS,
+        [],
+    ),
+    (
+        "tegra_vic_compose_test",
+        [
+            "libdrm/vic40.h",
+            "//drivers/TegraVIC:TegraVICCompose.h",
+        ] + VIC_BASE_HDRS,
+        [],
+    ),
+    (
+        "tegra_vic_band_test",
+        ["//drivers/TegraVIC:TegraVICBand.h"],
+        [],
+    ),
+    (
+        "tegra_vic_bounce_test",
+        [
+            "//drivers/TegraHost1x:TegraHost1x.h",
+            "//drivers/TegraVIC:TegraVICBounce.h",
+        ] + VIC_REQ_HDRS,
+        [],
+    ),
+    (
+        "tegra_vic_formats_test",
+        VIC_MODEL_HDRS + VIC_REQ_HDRS,
+        [],
+    ),
+    (
+        "tegra_vic_422_test",
+        [
+            "TegraVICProbe.h",
+            "//drivers/TegraVIC:TegraVICBounce.h",
+        ] + VIC_MODEL_HDRS + VIC_REQ_HDRS,
+        [],
+    ),
+    (
+        "tegra_vic_transpose_test",
+        ["TegraVICProbe.h"] + VIC_MODEL_HDRS + VIC_BASE_HDRS,
+        [],
+    ),
+    (
+        "switch_vic_picture_test",
+        [
+            "//drivers/TegraVIC:SwitchVICPicture.h",
+            "//drivers/TegraVIC:SwitchVICPicturePlan.h",
+            "//drivers/TegraVIC:SwitchVICSurfaceRange.h",
+            "//drivers/TegraVIC:TegraVICBand.h",
+        ] + VIC_REQ_HDRS,
+        [],
+    ),
+    (
+        "switch_vic_color_test",
+        [
+            "//drivers/TegraVIC:SwitchVICPicture.h",
+            "//drivers/TegraVIC:SwitchVICPicturePlan.h",
+            "//drivers/TegraVIC:TegraVICBand.h",
+        ] + VIC_REQ_HDRS,
+        [],
+    ),
+    (
+        "switch_vic_subrect_test",
+        ["TegraVICProbe.h"] + VIC_MODEL_HDRS + VIC_BASE_HDRS,
+        [],
+    ),
+    (
+        "switch_vic_user_plan_test",
+        [
+            "//drivers/TegraVIC:SwitchVICUserABI.h",
+            "//drivers/TegraVIC:SwitchVICUserPlan.h",
+            "//drivers/TegraVIC:TegraVICCompose.h",
+        ] + VIC_MODEL_HDRS + VIC_REQ_HDRS,
+        [],
+    ),
+]]
 
-host_test(
-    name = "tegra_vic_odd_test",
-    srcs = [
-        "tegra_vic_odd_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-)
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"],
+    data = data,
+) for name, data in [
+    (
+        "tegra_vic_firmware_test",
+        [
+            "//drivers/TegraVIC:firmware/SOURCE",
+            "//drivers/TegraVIC:firmware/nvidia/tegra210/vic04_ucode.bin",
+        ],
+    ),
+    (
+        "switch_vic_probe_gate_source_test",
+        [
+            "//apps/hwtest:SwitchHWTest.entitlements",
+            "//apps/hwtest:SwitchHWTest27.entitlements",
+            "//drivers/TegraVIC:TegraVIC.h",
+            "//drivers/TegraVIC:TegraVICUserClient.cpp",
+        ],
+    ),
+    (
+        "switch_vic_ownership_source_test",
+        [
+            "//drivers/TegraGM20B:SwitchGpuCopyMappings.h",
+            "//drivers/TegraGM20B:TegraGM20BCopy.h",
+            "//drivers/TegraVIC:SwitchVICBounceSubmit.cpp",
+            "//drivers/TegraVIC:SwitchVICJobs.h",
+            "//drivers/TegraVIC:TegraVIC.cpp",
+            "//drivers/TegraVIC:TegraVIC.h",
+            "//drivers/TegraVIC:TegraVICColor.h",
+            "//drivers/TegraVIC:TegraVICUserClient.cpp",
+        ],
+    ),
+    (
+        "tegra_vic_seed_source_test",
+        [
+            "//drivers/TegraVIC:TegraVICSurface.cpp",
+            "//drivers/TegraVIC:TegraVICUserClient.cpp",
+            "//kits/SwitchABI:kinds/21H461/IOSurface.json",
+            "//kits/SwitchABI:kinds/24B119/IOSurface.json",
+        ],
+    ),
+    (
+        "switch_vic_capabilities_source_test",
+        ["//drivers/TegraVIC:TegraVICUserClient.cpp"],
+    ),
+    (
+        "switch_vic_first_failure_source_test",
+        ["//drivers/TegraVIC:TegraVICUserClient.cpp"],
+    ),
+    (
+        "switch_vic_reservation_source_test",
+        ["//drivers/TegraVIC:TegraVICUserClient.cpp"],
+    ),
+    (
+        "switch_vic_probe_gate_test",
+        [
+            "//drivers/TegraVIC:TegraVIC.h",
+            "//drivers/TegraVIC:TegraVICUserClient.cpp",
+            "//kits/SwitchEntitlement:SwitchEntitlement.h",
+        ],
+    ),
+    (
+        "tegra_vic_recover_source_test",
+        [
+            "//drivers/TegraVIC:SwitchVICJobs.cpp",
+            "//drivers/TegraVIC:TegraVIC.cpp",
+            "//drivers/TegraVIC:TegraVICCancel.cpp",
+            "//drivers/TegraVIC:TegraVICUserClient.cpp",
+            "//kits/SwitchEngineIO:SwitchEngineCancel.h",
+        ],
+    ),
+]]
 
-host_test(
-    name = "tegra_vic_compose_test",
-    srcs = [
-        "libdrm/vic40.h",
-        "tegra_vic_compose_test.cpp",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICCompose.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_band_test",
-    srcs = [
-        "tegra_vic_band_test.cpp",
-        "//drivers/TegraVIC:TegraVICBand.h",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_bounce_test",
-    srcs = [
-        "tegra_vic_bounce_test.cpp",
-        "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_firmware_test",
-    srcs = ["tegra_vic_firmware_test.cpp"],
-    data = [
-        "//drivers/TegraVIC:firmware/SOURCE",
-        "//drivers/TegraVIC:firmware/nvidia/tegra210/vic04_ucode.bin",
-    ],
-)
-
-host_test(
-    name = "switch_vic_probe_gate_source_test",
-    srcs = ["switch_vic_probe_gate_source_test.cpp"],
-    data = [
-        "//apps/hwtest:SwitchHWTest.entitlements",
-        "//apps/hwtest:SwitchHWTest27.entitlements",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICUserClient.cpp",
-    ],
-)
-
-host_test(
-    name = "switch_vic_ownership_source_test",
-    srcs = ["switch_vic_ownership_source_test.cpp"],
-    data = [
-        "//drivers/TegraGM20B:SwitchGpuCopyMappings.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraVIC:SwitchVICBounceSubmit.cpp",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:TegraVIC.cpp",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICUserClient.cpp",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_seed_source_test",
-    srcs = ["tegra_vic_seed_source_test.cpp"],
-    data = [
-        "//drivers/TegraVIC:TegraVICSurface.cpp",
-        "//drivers/TegraVIC:TegraVICUserClient.cpp",
-        "//kits/SwitchABI:kinds/21H461/IOSurface.json",
-        "//kits/SwitchABI:kinds/24B119/IOSurface.json",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_formats_test",
-    srcs = [
-        "tegra_vic_formats_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_422_test",
-    srcs = [
-        "TegraVICProbe.h",
-        "tegra_vic_422_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_transpose_test",
-    srcs = [
-        "tegra_vic_transpose_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "TegraVICProbe.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_picture_test",
-    srcs = [
-        "switch_vic_picture_test.cpp",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICPicturePlan.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceRange.h",
-        "//drivers/TegraVIC:TegraVICBand.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-    ],
-)
-
-host_shims(
-    name = "backing_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOTypes.h",
-        "kern/task.h",
-        "libkern/c++/OSObject.h",
-    ],
-    stubs = "switch_vic_backing_stubs.h",
-)
-
-host_test(
-    name = "switch_vic_backing_test",
-    srcs = [
-        "switch_vic_backing_test.cpp",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceRange.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICSurfaceBacking.cpp"],
+[host_test(
+    name = name,
+    srcs = [name + ".cpp"] + hdrs,
+    additional_compiler_inputs = inputs,
     deps = [":backing_kernel"],
-)
+) for name, hdrs, inputs in [
+    (
+        "switch_vic_backing_test",
+        [
+            "//drivers/TegraVIC:SwitchVICSurfaceRange.h",
+            "//drivers/TegraVIC:TegraVIC.h",
+            "//drivers/TegraVIC:TegraVICSurface.h",
+            "//kits/SwitchDMA:SwitchDcache.h",
+        ] + VIC_REQ_HDRS + VIC_GPU_VIEW_HDRS,
+        ["//drivers/TegraVIC:SwitchVICSurfaceBacking.cpp"],
+    ),
+    (
+        "switch_vic_present_test",
+        VIC_PRESENT_HDRS,
+        ["//drivers/TegraVIC:TegraVICPresent.cpp"],
+    ),
+    (
+        "switch_vic_present_identity_test",
+        ["//drivers/TegraGM20B:SwitchGpuBackingMaps.h"] + VIC_PRESENT_HDRS,
+        [
+            "//drivers/TegraVIC:TegraVICPresent.cpp",
+            "//drivers/TegraVIC:SwitchVICMapping.cpp",
+        ],
+    ),
+    (
+        "switch_vic_mapping_test",
+        [
+            "//drivers/TegraGM20B:SwitchGpuBacking.h",
+            "//drivers/TegraGM20B:SwitchGpuBackingMaps.h",
+            "//drivers/TegraVIC:SwitchVICMapping.h",
+        ],
+        ["//drivers/TegraVIC:SwitchVICMapping.cpp"],
+    ),
+    (
+        "switch_vic_transform_test",
+        [
+            "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
+            "//drivers/NativeMobileDisplay:SwitchLandscapeRunABI.h",
+            "//drivers/TegraGM20B:TegraGM20BLayout.h",
+            "//drivers/TegraVIC:SwitchVICOverwrite.h",
+            "//drivers/TegraVIC:SwitchVICTiledDst.h",
+            "//drivers/TegraVIC:SwitchVICTransform.h",
+            "//drivers/TegraVIC:SwitchVICTurn.h",
+            "//drivers/TegraVIC:TegraVICBounce.h",
+            "//kits/SwitchRefusal:SwitchRefusal.h",
+        ] + VIC_JOB_HDRS + VIC_NATIVE_HDRS,
+        [
+            "//drivers/TegraVIC:SwitchVICTransform.cpp",
+            "//drivers/TegraVIC:SwitchVICTurn.cpp",
+        ],
+    ),
+    (
+        "switch_vic_encode_input_test",
+        ["//drivers/TegraVIC:SwitchVICEncodeInput.h"] + VIC_BOUNCE_HDRS,
+        ["//drivers/TegraVIC:SwitchVICEncodeInput.cpp"],
+    ),
+    (
+        "switch_vic_decode_output_test",
+        ["//drivers/TegraVIC:SwitchVICDecodeOutput.h"] + VIC_MODEL_HDRS + VIC_BOUNCE_HDRS,
+        ["//drivers/TegraVIC:SwitchVICDecodeOutput.cpp"],
+    ),
+    (
+        "switch_vic_scanout_compose_test",
+        [
+            "//drivers/TegraVIC:SwitchVICScanoutCompose.h",
+            "//drivers/TegraVIC:TegraVICCompose.h",
+        ] + VIC_SCANOUT_HDRS,
+        ["//drivers/TegraVIC:SwitchVICScanoutCompose.cpp"],
+    ),
+    (
+        "switch_vic_scanout_convert_test",
+        ["//drivers/TegraVIC:SwitchVICScanoutConvert.h"] + VIC_SCANOUT_HDRS,
+        ["//drivers/TegraVIC:SwitchVICScanoutConvert.cpp"],
+    ),
+    (
+        "switch_vic_bounce_submit_test",
+        [
+            "//drivers/TegraGM20B:TegraGM20BLayout.h",
+            "//drivers/TegraVIC:SwitchVICBounceSubmit.h",
+            "//drivers/TegraVIC:SwitchVICOverwrite.h",
+            "//drivers/TegraVIC:SwitchVICTiledDst.h",
+        ] + VIC_BOUNCE_HDRS,
+        ["//drivers/TegraVIC:SwitchVICBounceSubmit.cpp"],
+    ),
+]]
 
-host_test(
-    name = "switch_vic_present_test",
-    srcs = [
-        "switch_vic_present_test.cpp",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICPresent.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICBand.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICPicturePlan.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:TegraVICPresent.cpp"],
-    deps = [":backing_kernel"],
-)
-
-host_test(
-    name = "switch_vic_present_identity_test",
-    srcs = [
-        "switch_vic_present_identity_test.cpp",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICPresent.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICBand.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICPicturePlan.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBackingMaps.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraVIC:TegraVICPresent.cpp",
-        "//drivers/TegraVIC:SwitchVICMapping.cpp",
-    ],
-    deps = [":backing_kernel"],
-)
-
-host_test(
-    name = "switch_vic_mapping_test",
-    srcs = [
-        "switch_vic_mapping_test.cpp",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBackingMaps.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICMapping.cpp"],
-    deps = [":backing_kernel"],
-)
-
-host_test(
-    name = "switch_vic_color_test",
-    srcs = [
-        "switch_vic_color_test.cpp",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICBand.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICPicturePlan.h",
-    ],
-)
-
-host_shims(
-    name = "native_surface_kernel",
-    headers = [
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOMemoryDescriptor.h",
-        "IOKit/IOTypes.h",
-        "Kernel/IOKitKernelInternal.h",
-        "kern/task.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_native_surface_stubs.h",
-    deps = ["//kernel/tests/memory_attachment:interface"],
-)
-
-host_test(
-    name = "switch_native_surface_test",
-    srcs = [
-        "switch_native_surface_test.cpp",
-        "switch_native_picture_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchNativeSurfaceObject.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICTurn.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:SwitchNativePicture.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICPicturePlan.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceRange.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICPresent.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICBand.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuAdmission.h",
-        "//drivers/TegraGM20B:SwitchGpuNativeSurface.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//kits/SwitchDMA:SwitchDMAPages.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraVIC:SwitchNativeSurface.cpp",
-        "//drivers/TegraVIC:SwitchNativeSurfacePool.cpp",
-        "//drivers/TegraVIC:SwitchNativeGpuView.cpp",
-        "//drivers/TegraVIC:SwitchNativeScanout.cpp",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.cpp",
-        "//kernel/switch:iokit/memory_attachment.cpp",
-    ],
+[host_test(
+    name = name,
+    srcs = srcs + VIC_REQ_HDRS + VIC_GPU_VIEW_HDRS,
+    additional_compiler_inputs = inputs + ["//kernel/switch:iokit/memory_attachment.cpp"],
     copts = [
         "-I",
         "kernel/switch/include",
     ],
     deps = [":native_surface_kernel"],
-)
+) for name, srcs, inputs in [
+    (
+        "switch_native_surface_test",
+        [
+            "switch_native_surface_test.cpp",
+            "switch_native_picture_test.cpp",
+            "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
+            "//drivers/TegraGM20B:SwitchGpuAdmission.h",
+            "//drivers/TegraGM20B:SwitchGpuNativeSurface.h",
+            "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
+            "//drivers/TegraVIC:SwitchNativeScanout.h",
+            "//drivers/TegraVIC:SwitchNativeSurfaceObject.h",
+            "//drivers/TegraVIC:SwitchVICEvents.h",
+            "//drivers/TegraVIC:SwitchVICPicture.h",
+            "//drivers/TegraVIC:SwitchVICPicturePlan.h",
+            "//drivers/TegraVIC:SwitchVICSurfaceRange.h",
+            "//drivers/TegraVIC:SwitchVICTurn.h",
+            "//drivers/TegraVIC:TegraVICBand.h",
+            "//drivers/TegraVIC:TegraVICPresent.h",
+            "//drivers/TegraVIC:TegraVICSurface.h",
+            "//kits/SwitchDMA:SwitchDMAPages.h",
+            "//kits/SwitchRefusal:SwitchRefusal.h",
+        ] + VIC_NATIVE_HDRS,
+        [
+            "//drivers/TegraVIC:SwitchNativeSurface.cpp",
+            "//drivers/TegraVIC:SwitchNativeSurfacePool.cpp",
+            "//drivers/TegraVIC:SwitchNativeGpuView.cpp",
+            "//drivers/TegraVIC:SwitchNativeScanout.cpp",
+            "//drivers/TegraVIC:SwitchVICSurfaceAccess.cpp",
+        ],
+    ),
+    (
+        "switch_vic_access_test",
+        [
+            "switch_vic_access_test.cpp",
+            "//drivers/TegraVIC:SwitchNativeSurface.h",
+            "//drivers/TegraVIC:SwitchVICPicture.h",
+            "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
+            "//drivers/TegraVIC:TegraVICSurface.h",
+            "//kits/SwitchDMA:SwitchDMAPages.h",
+        ],
+        ["//drivers/TegraVIC:SwitchVICSurfaceAccess.cpp"],
+    ),
+]]
 
-host_test(
-    name = "switch_vic_transform_test",
-    srcs = [
-        "switch_vic_transform_test.cpp",
-        "//drivers/NativeMobileDisplay:SwitchDisplayTraits.h",
-        "//drivers/NativeMobileDisplay:SwitchLandscapeRunABI.h",
-        "//drivers/TegraVIC:SwitchVICTransform.h",
-        "//drivers/TegraVIC:SwitchVICTurn.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:SwitchVICOverwrite.h",
-        "//drivers/TegraVIC:SwitchVICTiledDst.h",
-        "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchNativePicture.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-        "//kits/SwitchRefusal:SwitchRefusal.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraVIC:SwitchVICTransform.cpp",
-        "//drivers/TegraVIC:SwitchVICTurn.cpp",
-    ],
-    deps = [":backing_kernel"],
-)
-
-host_shims(
-    name = "gate_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOTypes.h",
-        "IOKit/IOUserClient.h",
-        "kern/task.h",
-    ],
-    stubs = "switch_vic_gate_stubs.h",
-)
-
-# display.media_completion_flip_gated's gate (SwitchVICGate.cpp): a whole copy queued behind a syncpoint only the CPU
-# moves, released by the arming connection or its close, one at a time, refused without a job when VIC cannot copy the
-# surfaces as they are.
 host_test(
     name = "switch_vic_gate_test",
     srcs = [
         "switch_vic_gate_test.cpp",
         "//drivers/TegraHost1x:TegraHost1x.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
         "//drivers/TegraVIC:SwitchVICGate.h",
         "//drivers/TegraVIC:SwitchVICGateABI.h",
         "//drivers/TegraVIC:SwitchVICTransform.h",
         "//drivers/TegraVIC:TegraVIC.h",
         "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
         "//drivers/TegraVIC:TegraVICSurface.h",
         "//kits/SwitchDMA:SwitchDcache.h",
-    ],
+    ] + VIC_REQ_HDRS,
     additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICGate.cpp"],
     defines = ["DEVELOPMENT=1"],
     deps = [":gate_kernel"],
-)
-
-# An encoder's input picture written by VIC (SwitchVICEncodeInput.cpp): block-linear output at the buffer's planes, the
-# region 1:1 at the origin, a checked read and a recorded write, after the encoder's last job; rows off VIC's grid
-# through the copy engine's bounce first.
-host_test(
-    name = "switch_vic_encode_input_test",
-    srcs = [
-        "switch_vic_encode_input_test.cpp",
-        "//drivers/TegraVIC:SwitchVICEncodeInput.h",
-        "//drivers/TegraVIC:SwitchVICBouncePool.h",
-        "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraVIC:SwitchVICTransform.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchNativePicture.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICEncodeInput.cpp"],
-    deps = [":backing_kernel"],
-)
-
-# NVJPG's planar 4:2:2 and 4:4:4 decodes re-packed into a client's '422f' or '444f' surface, after the decoder.
-host_test(
-    name = "switch_vic_decode_output_test",
-    srcs = [
-        "switch_vic_decode_output_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "//drivers/TegraVIC:SwitchVICDecodeOutput.h",
-        "//drivers/TegraVIC:SwitchVICBouncePool.h",
-        "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraVIC:SwitchVICTransform.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchNativePicture.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICDecodeOutput.cpp"],
-    deps = [":backing_kernel"],
-)
-
-host_test(
-    name = "switch_vic_access_test",
-    srcs = [
-        "switch_vic_access_test.cpp",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BGpu.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//drivers/TegraGM20B:TegraGM20BTiled.h",
-        "//drivers/TegraGM20B:TegraGM20BViews.h",
-        "//kits/SwitchDMA:SwitchDMAPages.h",
-    ],
-    additional_compiler_inputs = [
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.cpp",
-        "//kernel/switch:iokit/memory_attachment.cpp",
-    ],
-    copts = [
-        "-I",
-        "kernel/switch/include",
-    ],
-    deps = [":native_surface_kernel"],
-)
-
-host_shims(
-    name = "jobs_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "kern/thread.h",
-        "kern/thread_call.h",
-        "kern/clock.h",
-    ],
-    stubs = "switch_vic_jobs_stubs.h",
 )
 
 host_test(
@@ -752,96 +614,34 @@ host_test(
     srcs = [
         "//drivers/TegraHost1x:SwitchHost1xResults.cpp",
         "switch_vic_jobs_test.cpp",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICEngine.h",
-        "//kits/SwitchEngineGate:SwitchEngineGate.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraGM20B:SwitchGpuBridge.h",
         "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICDependencies.h",
         "//drivers/TegraHost1x:SwitchHost1xDependencies.h",
         "//drivers/TegraHost1x:SwitchHost1xFence.h",
         "//drivers/TegraHost1x:SwitchHost1xResults.h",
         "//drivers/TegraHost1x:SwitchHost1xStages.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:SwitchGpuBridge.h",
         "//drivers/TegraHost1x:TegraHost1x.h",
+        "//drivers/TegraVIC:SwitchVICEvents.h",
+        "//drivers/TegraVIC:SwitchVICJobs.h",
+        "//drivers/TegraVIC:SwitchVICQueue.h",
+        "//kits/SwitchEngineIO:SwitchEngineCancel.h",
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+        "//drivers/TegraVIC:SwitchVICSemantics.h",
+        "//drivers/TegraVIC:TegraVIC.h",
+        "//drivers/TegraVIC:TegraVICEngine.h",
         "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchEngineGate:SwitchEngineGate.h",
         "//kits/SwitchTime:SwitchTime.h",
-    ],
+    ] + VIC_REQ_HDRS,
     additional_compiler_inputs = [
         "//drivers/TegraVIC:SwitchVICJobs.cpp",
         "//drivers/TegraVIC:TegraVICCancel.cpp",
     ],
-    deps = [":jobs_kernel"],
-)
-
-host_test(
-    name = "switch_vic_scanout_compose_test",
-    srcs = [
-        "switch_vic_scanout_compose_test.cpp",
-        "//drivers/TegraVIC:SwitchVICScanoutCompose.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICCompose.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICPicturePlan.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICBand.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
+    deps = [
+        ":jobs_kernel",
+        "//kits/SwitchEngineIO/test:submit_model",
     ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICScanoutCompose.cpp"],
-    deps = [":backing_kernel"],
-)
-
-host_test(
-    name = "switch_vic_scanout_convert_test",
-    srcs = [
-        "switch_vic_scanout_convert_test.cpp",
-        "//drivers/TegraVIC:SwitchVICScanoutConvert.h",
-        "//drivers/TegraVIC:SwitchNativeScanout.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICPicturePlan.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraVIC:TegraVICBand.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICScanoutConvert.cpp"],
-    deps = [":backing_kernel"],
 )
 
 host_library(
@@ -855,14 +655,11 @@ host_library(
         "//drivers/TegraHost1x:SwitchHost1xSemantics.h",
         "//drivers/TegraHost1x:SwitchHost1xResults.h",
         "//drivers/TegraVIC:SwitchVICEvents.h",
+        "//drivers/TegraVIC:SwitchVICSlotPool.h",
         "//drivers/TegraVIC:SwitchVICSemantics.h",
         "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+    ] + VIC_REQ_HDRS,
     deps = [
         "//drivers/TegraGM20B/test:switch_gpu_event",
         "//drivers/TegraGM20B/test:event_kernel",
@@ -882,118 +679,39 @@ host_test(
 )
 
 host_test(
-    name = "switch_vic_bounce_submit_test",
-    srcs = [
-        "switch_vic_bounce_submit_test.cpp",
-        "//drivers/TegraVIC:SwitchVICBounceSubmit.h",
-        "//drivers/TegraVIC:SwitchVICBouncePool.h",
-        "//drivers/TegraVIC:SwitchVICOverwrite.h",
-        "//drivers/TegraVIC:SwitchVICTiledDst.h",
-        "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraGM20B:TegraGM20BCopy.h",
-        "//drivers/TegraVIC:SwitchVICSurfaceAccess.h",
-        "//drivers/TegraVIC:SwitchNativeSurface.h",
-        "//drivers/TegraVIC:SwitchNativePicture.h",
-        "//drivers/TegraVIC:SwitchNativeVICImage.h",
-        "//drivers/TegraVIC:SwitchVICPicture.h",
-        "//drivers/TegraVIC:SwitchVICJobs.h",
-        "//drivers/TegraVIC:SwitchVICEvents.h",
-        "//drivers/TegraVIC:SwitchVICSemantics.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraGM20B:SwitchGpuSharedEvent.h",
-        "//drivers/TegraVIC:SwitchVICQueue.h",
-        "//drivers/TegraVIC:SwitchVICMapping.h",
-        "//drivers/TegraVIC:TegraVIC.h",
-        "//drivers/TegraVIC:TegraVICSurface.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
-        "//drivers/TegraGM20B:TegraGM20BLayout.h",
-        "//kits/SwitchDMA:SwitchDcache.h",
-    ],
-    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICBounceSubmit.cpp"],
-    deps = [":backing_kernel"],
-)
-
-host_shims(
-    name = "bounce_pool_kernel",
-    headers = [
-        "IOKit/IOLib.h",
-        "IOKit/IOLocks.h",
-        "IOKit/IOBufferMemoryDescriptor.h",
-        "kern/thread.h",
-    ],
-    stubs = "switch_vic_bounce_pool_stubs.h",
-)
-
-host_test(
     name = "switch_vic_bounce_pool_test",
     srcs = [
         "switch_vic_bounce_pool_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
         "//drivers/TegraVIC:SwitchVICBouncePool.h",
         "//drivers/TegraVIC:SwitchVICMapping.h",
         "//drivers/TegraVIC:TegraVIC.h",
         "//drivers/TegraVIC:TegraVICBounce.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICRequest.h",
-        "//drivers/TegraVIC:SwitchSurfaceColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-        "//drivers/TegraGM20B:SwitchGpuBacking.h",
         "//kits/SwitchDMA:SwitchDMAPages.h",
         "//kits/SwitchDMA:SwitchDcache.h",
-    ],
+    ] + VIC_REQ_HDRS,
     additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICBouncePool.cpp"],
     deps = [":bounce_pool_kernel"],
 )
 
 host_test(
-    name = "switch_vic_subrect_test",
+    name = "switch_vic_user_submit_test",
     srcs = [
-        "switch_vic_subrect_test.cpp",
-        "vic_model.h",
-        "vic_model_color.h",
-        "TegraVICProbe.h",
-        "//drivers/TegraVIC:TegraVICColor.h",
-        "//drivers/TegraVIC:TegraVICConfig.h",
-        "//drivers/TegraVIC:TegraVICFormats.h",
-    ],
-)
-
-host_test(
-    name = "switch_vic_capabilities_source_test",
-    srcs = ["switch_vic_capabilities_source_test.cpp"],
-    data = ["//drivers/TegraVIC:TegraVICUserClient.cpp"],
-)
-
-host_test(
-    name = "switch_vic_probe_gate_test",
-    srcs = ["switch_vic_probe_gate_test.cpp"],
-    data = [
-        "//drivers/TegraVIC:TegraVICUserClient.cpp",
-        "//kits/SwitchEntitlement:SwitchEntitlement.h",
-    ],
-)
-
-host_test(
-    name = "tegra_vic_recover_source_test",
-    srcs = ["tegra_vic_recover_source_test.cpp"],
-    data = [
-        "//drivers/TegraVIC:SwitchVICJobs.cpp",
-        "//drivers/TegraVIC:TegraVIC.cpp",
-    ],
-)
-
-host_test(
-    name = "switch_vic_first_failure_source_test",
-    srcs = ["switch_vic_first_failure_source_test.cpp"],
-    data = ["//drivers/TegraVIC:TegraVICUserClient.cpp"],
-)
-
-host_test(
-    name = "switch_vic_reservation_source_test",
-    srcs = ["switch_vic_reservation_source_test.cpp"],
-    data = ["//drivers/TegraVIC:TegraVICUserClient.cpp"],
+        "switch_vic_user_submit_test.cpp",
+        "//drivers/TegraGM20B:SwitchGpuBacking.h",
+        "//drivers/TegraVIC:SwitchVICJobs.h",
+        "//drivers/TegraVIC:SwitchVICMapping.h",
+        "//drivers/TegraVIC:SwitchVICQueue.h",
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+        "//drivers/TegraVIC:SwitchVICUserABI.h",
+        "//drivers/TegraVIC:SwitchVICUserPlan.h",
+        "//drivers/TegraVIC:SwitchVICUserSubmit.h",
+        "//drivers/TegraVIC:TegraVIC.h",
+        "//drivers/TegraVIC:TegraVICCompose.h",
+        "//kits/SwitchDMA:SwitchDMAPages.h",
+        "//kits/SwitchDMA:SwitchDcache.h",
+        "//kits/SwitchDMA:SwitchHwPage.h",
+    ] + VIC_REQ_HDRS,
+    additional_compiler_inputs = ["//drivers/TegraVIC:SwitchVICUserSubmit.cpp"],
+    deps = [":user_submit_kernel"],
 )

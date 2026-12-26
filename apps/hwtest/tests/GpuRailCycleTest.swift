@@ -1,4 +1,3 @@
-import Darwin
 import HWTestCore
 import HWTestKit
 import HWTestShared
@@ -18,35 +17,30 @@ struct GpuRailCycleTest: HWTest {
     static let cycles: Int32 = 4
 
     func run(_ context: TestContext) async throws -> Outcome {
-        var cycles = Self.cycles
-        guard sysctlbyname(Self.sysctl, nil, nil, &cycles, MemoryLayout<Int32>.size) == 0 else {
-            let error = errno
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(error))
-            return .skip(KernelSysctl.unreadable(Self.sysctl, error), metrics)
+        KernelSysctl.triggered(Self.sysctl, value: Self.cycles) { line in
+            let fields = KernelLine.fields(line)
+            let metrics = KernelLine.metrics(
+                fields,
+                keys: [
+                    "cycles", "downs", "fences", "plls", "wakes_off_rate", "wake_coeff", "fence_us_max", "coeff", "cfg",
+                    "pl", "expect_pl", "khz", "why",
+                ]
+            )
+            let wanted = String(Self.cycles)
+            return .judged(
+                [
+                    ("every cycle rail-gated the GPU and brought it up (downs = cycles)", fields["downs"] == wanted),
+                    ("the first job after each rail-up completed (fences = cycles)", fields["fences"] == wanted),
+                    (
+                        "the GPCPLL was locked at the idle clock's PL after each (plls = cycles)",
+                        fields["plls"] == wanted
+                    ),
+                    (
+                        "no wake's relock left the GPCPLL off its rate before a repair (wakes_off_rate = 0)",
+                        fields["wakes_off_rate"] == "0"
+                    ),
+                ], metrics
+            )
         }
-        guard case .value(let line) = KernelSysctl.string(Self.sysctl) else {
-            return .skip(KernelSysctl.unreadable(Self.sysctl, errno), Metrics())
-        }
-        let fields = KernelLine.fields(line)
-        let metrics = KernelLine.metrics(
-            fields,
-            keys: [
-                "cycles", "downs", "fences", "plls", "wakes_off_rate", "wake_coeff", "fence_us_max", "coeff", "cfg",
-                "pl", "expect_pl", "khz", "why",
-            ]
-        )
-        let wanted = String(Self.cycles)
-        return .judged(
-            [
-                ("every cycle rail-gated the GPU and brought it up (downs = cycles)", fields["downs"] == wanted),
-                ("the first job after each rail-up completed (fences = cycles)", fields["fences"] == wanted),
-                ("the GPCPLL was locked at the idle clock's PL after each (plls = cycles)", fields["plls"] == wanted),
-                (
-                    "no wake's relock left the GPCPLL off its rate before a repair (wakes_off_rate = 0)",
-                    fields["wakes_off_rate"] == "0"
-                ),
-            ], metrics
-        )
     }
 }

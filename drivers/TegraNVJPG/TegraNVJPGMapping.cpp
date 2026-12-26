@@ -97,14 +97,38 @@ uint32_t switch_nvjpg_scan_pick(const SwitchNVJPGScan *scans, uint32_t freeSlots
     return pick;
 }
 
-int switch_nvjpg_scan_fit(SwitchNVJPGScan *scan, uint64_t bytes)
+void switch_nvjpg_scan_release(SwitchNVJPGScan *scan)
 {
-    if (scan->buffer.size >= bytes)
-        return 0;
+    if (!scan)
+        return;
     if (scan->address)
         tegra_nvjpg_pages_unmap(TEGRA_NVJPG_WINDOW_IN, scan->address, scan->buffer.count + 1);
     switch_dma_pages_free(&scan->buffer);
     scan->address = 0;
+    scan->lastUsed = 0;
+}
+
+uint32_t switch_nvjpg_scan_evict_pick(const SwitchNVJPGScan *scans, uint32_t count, uint32_t freeSlots,
+                                      uint64_t budgetBytes)
+{
+    uint64_t total = 0;
+    uint32_t victim = count;
+    for (uint32_t i = 0; i < count; ++i) {
+        total += scans[i].buffer.size;
+        if (!(freeSlots & (1u << i)) || !scans[i].buffer.size)
+            continue;
+        if (victim == count || scans[i].lastUsed < scans[victim].lastUsed ||
+            (scans[i].lastUsed == scans[victim].lastUsed && scans[i].buffer.size > scans[victim].buffer.size))
+            victim = i;
+    }
+    return total > budgetBytes ? victim : count;
+}
+
+int switch_nvjpg_scan_fit(SwitchNVJPGScan *scan, uint64_t bytes)
+{
+    if (scan->buffer.size >= bytes)
+        return 0;
+    switch_nvjpg_scan_release(scan);
     if (!switch_dma_pages_alloc(&scan->buffer, switch_align_up(bytes, TegraSMMUSpace::kGranule)))
         return -12;
     scan->address = tegra_nvjpg_pages_map(TEGRA_NVJPG_WINDOW_IN, scan->buffer.pages, scan->buffer.count, 1, false);

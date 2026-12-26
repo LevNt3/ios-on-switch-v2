@@ -33,6 +33,7 @@
 #include <subdev/mc.h>
 #include <subdev/pmu.h>
 
+#include "SwitchGpuZbcPolicy.h"
 #include "TegraGM20BGrFault.h"
 #include "TegraGM20BGrPreemptContext.h"
 #include "TegraGM20BTexTrap.h"
@@ -65,40 +66,159 @@ gf100_gr_zbc_clear_color(struct gf100_gr *gr, int zbc)
 	nvkm_wr32(device, 0x405824, 0x00000004); /* TRIGGER | WRITE | COLOR */
 }
 
-int
-gf100_gr_zbc_color_get(struct gf100_gr *gr, int format,
-		       const u32 ds[4], const u32 l2[4])
+static void
+gf100_gr_zbc_track_owner(bool *reserved, u8 *owner_nr, s32 owners[GF100_ZBC_MAX_OWNERS],
+			 bool critical, s32 owner_pid)
+{
+	u8 i;
+
+	if (critical) {
+		*reserved = true;
+		return;
+	}
+	if (*reserved || owner_pid <= 0)
+		return;
+	for (i = 0; i < *owner_nr; i++) {
+		if (owners[i] == owner_pid)
+			return;
+	}
+	if (*owner_nr < GF100_ZBC_MAX_OWNERS)
+		owners[(*owner_nr)++] = owner_pid;
+	else
+		*reserved = true;
+}
+
+static void
+gf100_gr_zbc_drop_owner(bool reserved, u8 *owner_nr, s32 owners[GF100_ZBC_MAX_OWNERS],
+			s32 owner_pid)
+{
+	u8 i;
+
+	if (reserved || owner_pid <= 0)
+		return;
+	for (i = 0; i < *owner_nr; i++) {
+		if (owners[i] == owner_pid) {
+			owners[i] = owners[--(*owner_nr)];
+			return;
+		}
+	}
+}
+
+void
+gf100_gr_zbc_release_owner(struct gf100_gr *gr, s32 owner_pid)
 {
 	struct nvkm_ltc *ltc = gr->base.engine.subdev.device->ltc;
-	int zbc = -ENOSPC, i;
+	int i;
 
+	if (owner_pid <= 0)
+		return;
 	for (i = ltc->zbc_color_min; i <= ltc->zbc_color_max; i++) {
-		if (gr->zbc_color[i].format) {
-			if (gr->zbc_color[i].format != format)
-				continue;
-			if (memcmp(gr->zbc_color[i].ds, ds, sizeof(
-				   gr->zbc_color[i].ds)))
-				continue;
-			if (memcmp(gr->zbc_color[i].l2, l2, sizeof(
-				   gr->zbc_color[i].l2))) {
-				WARN_ON(1);
-				return -EINVAL;
+		if (gr->zbc_color[i].format)
+			gf100_gr_zbc_drop_owner(gr->zbc_color[i].reserved,
+						&gr->zbc_color[i].owner_nr,
+						gr->zbc_color[i].owners, owner_pid);
+	}
+	for (i = ltc->zbc_depth_min; i <= ltc->zbc_depth_max; i++) {
+		if (gr->zbc_depth[i].format)
+			gf100_gr_zbc_drop_owner(gr->zbc_depth[i].reserved,
+						&gr->zbc_depth[i].owner_nr,
+						gr->zbc_depth[i].owners, owner_pid);
+	}
+}
+
+int
+gf100_gr_zbc_color_get_ex(struct gf100_gr *gr, int format,
+			  const u32 ds[4], const u32 l2[4],
+			  bool critical, s32 owner_pid)
+{
+	static const u32 zero4[4] = {};
+	struct nvkm_ltc *ltc = gr->base.engine.subdev.device->ltc;
+	int free_idx = -1, free_cnt = 0, reclaim = -1, zbc = -ENOSPC, evicting = 0, i;
+
+	/* Slot 1 (FMT_ZERO) matches all-zero clears for every format. */
+	if (!memcmp(ds, zero4, sizeof(zero4)) && !memcmp(l2, zero4, sizeof(zero4))) {
+		for (i = ltc->zbc_color_min; i <= ltc->zbc_color_max; i++) {
+			if (gr->zbc_color[i].format == 1) {
+				gr->zbc_color[i].lru_gen = ++gr->zbc_clock;
+				gf100_gr_zbc_track_owner(&gr->zbc_color[i].reserved,
+							 &gr->zbc_color[i].owner_nr,
+							 gr->zbc_color[i].owners,
+							 critical, owner_pid);
+				return i;
 			}
-			return i;
-		} else {
-			zbc = (zbc < 0) ? i : zbc;
 		}
 	}
 
+	for (i = ltc->zbc_color_min; i <= ltc->zbc_color_max; i++) {
+		if (!gr->zbc_color[i].format || gr->zbc_color[i].format != format)
+			continue;
+		if (memcmp(gr->zbc_color[i].ds, ds, sizeof(gr->zbc_color[i].ds)))
+			continue;
+		if (memcmp(gr->zbc_color[i].l2, l2, sizeof(gr->zbc_color[i].l2))) {
+			WARN_ON(1);
+			return -EINVAL;
+		}
+		gr->zbc_color[i].lru_gen = ++gr->zbc_clock;
+		gf100_gr_zbc_track_owner(&gr->zbc_color[i].reserved, &gr->zbc_color[i].owner_nr,
+					 gr->zbc_color[i].owners, critical, owner_pid);
+		return i;
+	}
+
+	for (i = ltc->zbc_color_min; i <= ltc->zbc_color_max; i++) {
+		if (gr->zbc_color[i].format) {
+			if (gr->zbc_color[i].format == format &&
+			    !memcmp(gr->zbc_color[i].l2, l2, sizeof(gr->zbc_color[i].l2))) {
+				gr->zbc_color[i].lru_gen = ++gr->zbc_clock;
+				gf100_gr_zbc_track_owner(&gr->zbc_color[i].reserved,
+							 &gr->zbc_color[i].owner_nr,
+							 gr->zbc_color[i].owners,
+							 critical, owner_pid);
+				return i;
+			}
+			if (!gr->zbc_color[i].reserved && gr->zbc_color[i].owner_nr == 0 &&
+			    (reclaim < 0 ||
+			     gr->zbc_color[i].lru_gen < gr->zbc_color[reclaim].lru_gen))
+				reclaim = i;
+		} else {
+			if (free_idx < 0)
+				free_idx = i;
+			free_cnt++;
+		}
+	}
+
+	zbc = switch_gpu_zbc_pick_slot(free_idx, free_cnt, reclaim, critical,
+				       GF100_ZBC_COMP_RESERVE, &evicting);
 	if (zbc < 0)
-		return zbc;
+		return -ENOSPC;
+
+	if (evicting) {
+		if (gf100_gr_wait_idle(gr)) {
+			if (free_idx < 0)
+				return -ENOSPC;
+			zbc = free_idx;
+		} else {
+			nvkm_ltc_invalidate(ltc);
+		}
+	}
 
 	memcpy(gr->zbc_color[zbc].ds, ds, sizeof(gr->zbc_color[zbc].ds));
 	memcpy(gr->zbc_color[zbc].l2, l2, sizeof(gr->zbc_color[zbc].l2));
 	gr->zbc_color[zbc].format = format;
+	gr->zbc_color[zbc].reserved = critical;
+	gr->zbc_color[zbc].owner_nr = 0;
+	gr->zbc_color[zbc].lru_gen = ++gr->zbc_clock;
+	gf100_gr_zbc_track_owner(&gr->zbc_color[zbc].reserved, &gr->zbc_color[zbc].owner_nr,
+				 gr->zbc_color[zbc].owners, critical, owner_pid);
 	nvkm_ltc_zbc_color_get(ltc, zbc, l2);
 	gr->func->zbc->clear_color(gr, zbc);
 	return zbc;
+}
+
+int
+gf100_gr_zbc_color_get(struct gf100_gr *gr, int format,
+		       const u32 ds[4], const u32 l2[4])
+{
+	return gf100_gr_zbc_color_get_ex(gr, format, ds, l2, true, 0);
 }
 
 static void
@@ -113,37 +233,82 @@ gf100_gr_zbc_clear_depth(struct gf100_gr *gr, int zbc)
 }
 
 int
-gf100_gr_zbc_depth_get(struct gf100_gr *gr, int format,
-		       const u32 ds, const u32 l2)
+gf100_gr_zbc_depth_get_ex(struct gf100_gr *gr, int format,
+			  const u32 ds, const u32 l2,
+			  bool critical, s32 owner_pid)
 {
 	struct nvkm_ltc *ltc = gr->base.engine.subdev.device->ltc;
-	int zbc = -ENOSPC, i;
+	int free_idx = -1, free_cnt = 0, reclaim = -1, zbc = -ENOSPC, evicting = 0, i;
+
+	for (i = ltc->zbc_depth_min; i <= ltc->zbc_depth_max; i++) {
+		if (!gr->zbc_depth[i].format || gr->zbc_depth[i].format != format)
+			continue;
+		if (gr->zbc_depth[i].ds != ds)
+			continue;
+		if (gr->zbc_depth[i].l2 != l2) {
+			WARN_ON(1);
+			return -EINVAL;
+		}
+		gr->zbc_depth[i].lru_gen = ++gr->zbc_clock;
+		gf100_gr_zbc_track_owner(&gr->zbc_depth[i].reserved, &gr->zbc_depth[i].owner_nr,
+					 gr->zbc_depth[i].owners, critical, owner_pid);
+		return i;
+	}
 
 	for (i = ltc->zbc_depth_min; i <= ltc->zbc_depth_max; i++) {
 		if (gr->zbc_depth[i].format) {
-			if (gr->zbc_depth[i].format != format)
-				continue;
-			if (gr->zbc_depth[i].ds != ds)
-				continue;
-			if (gr->zbc_depth[i].l2 != l2) {
-				WARN_ON(1);
-				return -EINVAL;
+			if (gr->zbc_depth[i].format == format && gr->zbc_depth[i].l2 == l2) {
+				gr->zbc_depth[i].lru_gen = ++gr->zbc_clock;
+				gf100_gr_zbc_track_owner(&gr->zbc_depth[i].reserved,
+							 &gr->zbc_depth[i].owner_nr,
+							 gr->zbc_depth[i].owners,
+							 critical, owner_pid);
+				return i;
 			}
-			return i;
+			if (!gr->zbc_depth[i].reserved && gr->zbc_depth[i].owner_nr == 0 &&
+			    (reclaim < 0 ||
+			     gr->zbc_depth[i].lru_gen < gr->zbc_depth[reclaim].lru_gen))
+				reclaim = i;
 		} else {
-			zbc = (zbc < 0) ? i : zbc;
+			if (free_idx < 0)
+				free_idx = i;
+			free_cnt++;
 		}
 	}
 
+	zbc = switch_gpu_zbc_pick_slot(free_idx, free_cnt, reclaim, critical,
+				       GF100_ZBC_COMP_RESERVE, &evicting);
 	if (zbc < 0)
-		return zbc;
+		return -ENOSPC;
+
+	if (evicting) {
+		if (gf100_gr_wait_idle(gr)) {
+			if (free_idx < 0)
+				return -ENOSPC;
+			zbc = free_idx;
+		} else {
+			nvkm_ltc_invalidate(ltc);
+		}
+	}
 
 	gr->zbc_depth[zbc].format = format;
 	gr->zbc_depth[zbc].ds = ds;
 	gr->zbc_depth[zbc].l2 = l2;
+	gr->zbc_depth[zbc].reserved = critical;
+	gr->zbc_depth[zbc].owner_nr = 0;
+	gr->zbc_depth[zbc].lru_gen = ++gr->zbc_clock;
+	gf100_gr_zbc_track_owner(&gr->zbc_depth[zbc].reserved, &gr->zbc_depth[zbc].owner_nr,
+				 gr->zbc_depth[zbc].owners, critical, owner_pid);
 	nvkm_ltc_zbc_depth_get(ltc, zbc, l2);
 	gr->func->zbc->clear_depth(gr, zbc);
 	return zbc;
+}
+
+int
+gf100_gr_zbc_depth_get(struct gf100_gr *gr, int format,
+		       const u32 ds, const u32 l2)
+{
+	return gf100_gr_zbc_depth_get_ex(gr, format, ds, l2, true, 0);
 }
 
 const struct gf100_gr_func_zbc
@@ -1021,23 +1186,24 @@ gf100_gr_zbc_init(struct gf100_gr *gr)
 			      0x00000000, 0x00000000, 0x00000000, 0x00000000 };
 	const u32   one[] = { 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
 			      0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff };
-	const u32 f32_0[] = { 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-			      0x00000000, 0x00000000, 0x00000000, 0x00000000 };
 	const u32 f32_1[] = { 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
 			      0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000 };
-	/* nvgpu's opaque black (gr_gk20a_load_zbc_default_table), Metal's default clear colour, for RGBA8 and BGRA8 */
+	/* nvgpu's opaque black (gr_gk20a_load_zbc_default_table), Metal's default clear colour, for RGBA8, BGRA8 and RGBA16F */
 	const u32 black[] = { 0x00000000, 0x00000000, 0x00000000, 0x3f800000,
 			      0xff000000, 0x00000000, 0x00000000, 0x00000000 };
+	const u32 black_f16[] = { 0x00000000, 0x00000000, 0x00000000, 0x3f800000,
+				  0x00000000, 0x3c000000, 0x00000000, 0x00000000 };
 	struct nvkm_ltc *ltc = gr->base.engine.subdev.device->ltc;
 	int index;
 
 	if (!gr->zbc_color[0].format) {
 		gf100_gr_zbc_color_get(gr, 1,  & zero[0],   &zero[4]);
 		gf100_gr_zbc_color_get(gr, 2,  &  one[0],    &one[4]);
-		gf100_gr_zbc_color_get(gr, 4,  &f32_0[0],  &f32_0[4]);
 		gf100_gr_zbc_color_get(gr, 4,  &f32_1[0],  &f32_1[4]);
 		gf100_gr_zbc_color_get(gr, FERMI_A_ZBC_COLOR_V0_FMT_A8B8G8R8, &black[0], &black[4]);
 		gf100_gr_zbc_color_get(gr, FERMI_A_ZBC_COLOR_V0_FMT_A8R8G8B8, &black[0], &black[4]);
+		gf100_gr_zbc_color_get(gr, FERMI_A_ZBC_COLOR_V0_FMT_RF16_GF16_BF16_AF16,
+				       &black_f16[0], &black_f16[4]);
 		gf100_gr_zbc_depth_get(gr, 1, 0x00000000, 0x00000000);
 		gf100_gr_zbc_depth_get(gr, 1, 0x3f800000, 0x3f800000);
 		if (gr->func->zbc->stencil_get) {

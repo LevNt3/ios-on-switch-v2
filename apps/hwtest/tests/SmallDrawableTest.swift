@@ -69,11 +69,7 @@ struct SmallDrawableTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         let (before, unread) = PlanesTest.totals()
         guard !before.isEmpty else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(
-                KernelSysctl.unreadable("kern.switch_planes_*", unread, flag: "--//bazel:stats_frame"), metrics
-            )
+            return KernelSysctl.skipOutcome("kern.switch_planes_*", unread, flag: "--//bazel:stats_frame")
         }
         let done = Waiter<Bool>()
         let (run, pixels, drawable) = await context.onStage(fullScreen: true) {

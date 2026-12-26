@@ -2,7 +2,7 @@
 // Selector 6 and the plumbing its probes share (SwitchVICKernelTest.h), debug kernels only.
 #include "SwitchVICKernelTest.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>

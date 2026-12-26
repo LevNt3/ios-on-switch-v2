@@ -8,9 +8,12 @@
 
 // The cancellation's thread call, at bring-up: false if it could not be allocated.
 bool switch_vic_cancel_start(uint32_t syncpt);
+void switch_vic_cancel_stop();
 
-// The idle gate's lock: power transitions against the cancellation.
+// The engine's hardware power lock and idle-gate hold: hold returns true with the gate held powered until release().
 IOLock *switch_vic_power_lock();
+bool switch_vic_power_hold();
+void switch_vic_power_release();
 // False once sleep has powered the engine off: its registers must not be read then.
 bool switch_vic_engine_powered();
 // The falcon (switch_falcon_stall) and the memory controller's error capture.

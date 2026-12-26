@@ -15,5 +15,9 @@ host_test(
 host_test(
     name = "tegra_spi_source_test",
     srcs = ["tegra_spi_source_test.cpp"],
-    data = ["//drivers/TegraSPI:TegraSPI.cpp"],
+    data = [
+        "//drivers/TegraSPI:TegraSPI.cpp",
+        "//drivers/TegraSPI:TegraSPI.h",
+        "//kits/SwitchLock:SwitchBusQueue.h",
+    ],
 )

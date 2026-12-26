@@ -93,11 +93,13 @@ enum CompressedShadowCases {
                 let label = "shadow_\(mixed ? "mixed" : "unaligned")_\(f.name)"
                 let rowBytes = width * f.bytes + (mixed ? 0 : 64)
                 let memory = try gpu.buffer(rowBytes * height)
-                let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                    pixelFormat: f.pixel, width: width, height: height, mipmapped: false
+                let descriptor = MTLTextureDescriptor.texture2D(
+                    f.pixel,
+                    width,
+                    height,
+                    usage: [.renderTarget, .shaderRead],
+                    storage: .shared
                 )
-                descriptor.usage = [.renderTarget, .shaderRead]
-                descriptor.storageMode = .shared
                 guard let target = memory.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: rowBytes) else {
                     wrong.append("\(label)_texture")
                     continue

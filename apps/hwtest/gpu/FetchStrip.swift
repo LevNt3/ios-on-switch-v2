@@ -86,12 +86,10 @@ public enum FetchStrip {
         let target = try gpu.texture(.bgra8Unorm, side, side, storage: storage)
         let before = GM20BFacade.counters(of: gpu.device)
         let path = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                target,
+                clear: MTLClearColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1)
+            ))!
             e.setRenderPipelineState(state)
             if culled {
                 e.setFrontFacing(.counterClockwise)

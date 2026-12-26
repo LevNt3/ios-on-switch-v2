@@ -1,0 +1,12 @@
+name switch_lift_rb_color_mul_assign_matrix
+dylib /System/Library/PrivateFrameworks/RenderBox.framework/RenderBox
+symbol __ZN2RBmLERNS_4Fill5ColorERKNS_11ColorMatrixE
+va 0x1b3b1fefc
+abi void ptr:x0 ptr:x1
+fp16 widen
+words
+fd400000 fc402001 6d400c22 fd401024 0f001044 0f011064 fc404000 6d410821
+0f001024 fc406000 0f001044 0e0e3c08 0e023c89 0e063c8a 0e0e3c8b 0e0a3c8c
+d3607d8c aa0bc18b 53103d4a aa0a016a b3403d2a f900000a b900081f 79001808
+d65f03c0
+end

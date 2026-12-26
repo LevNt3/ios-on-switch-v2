@@ -26,8 +26,8 @@ TEST_F(SwitchDMABuffer, AllocatesContiguousUnmappedBelowTheMask)
 {
     switch_dma_buffer buffer;
     ASSERT_TRUE(switch_dma_alloc(&buffer, 200));
-    EXPECT_EQ(gDma.options, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone);
-    EXPECT_EQ(gDma.mask, kSwitchDMABelow4G);
+    EXPECT_EQ(gDma.lastContigOptions, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone);
+    EXPECT_EQ(gDma.lastContigMask, kSwitchDMABelow4G);
     EXPECT_EQ(buffer.pa, 0x80000000u);
     EXPECT_EQ(buffer.size, 200u);
     EXPECT_EQ(gDma.prepared, 1);
@@ -49,8 +49,8 @@ TEST_F(SwitchDMABuffer, PassesExtraOptionsAndMask)
 {
     switch_dma_buffer buffer;
     ASSERT_TRUE(switch_dma_alloc(&buffer, 4096, 0xffff0000ull, kIOMapWriteCombineCache));
-    EXPECT_EQ(gDma.options & kIOMapWriteCombineCache, kIOMapWriteCombineCache);
-    EXPECT_EQ(gDma.mask, 0xffff0000ull);
+    EXPECT_EQ(gDma.lastContigOptions & kIOMapWriteCombineCache, kIOMapWriteCombineCache);
+    EXPECT_EQ(gDma.lastContigMask, 0xffff0000ull);
     const switch_dcache_event *events;
     const size_t count = switch_dcache_recorded(&events);
     ASSERT_EQ(count, 1u);
@@ -61,25 +61,25 @@ TEST_F(SwitchDMABuffer, PassesExtraOptionsAndMask)
 TEST_F(SwitchDMABuffer, RefusesWhatTheDeviceCannotReach)
 {
     switch_dma_buffer buffer;
-    gDma.pa = 0xfffff000;
+    gDma.nextContigPa = 0xfffff000;
     EXPECT_FALSE(switch_dma_alloc(&buffer, 0x2000));
     EXPECT_EQ(buffer.memory, nullptr);
 
-    gDma.pa = 0xffffe000;
+    gDma.nextContigPa = 0xffffe000;
     EXPECT_TRUE(switch_dma_alloc(&buffer, 0x2000));
     switch_dma_free(&buffer);
 
-    gDma.pa = 0x80000000;
-    gDma.contiguous = 0x1000;
+    gDma.nextContigPa = 0x80000000;
+    gDma.contiguousLength = 0x1000;
     EXPECT_FALSE(switch_dma_alloc(&buffer, 0x2000));
 }
 
 TEST_F(SwitchDMABuffer, FailuresLeakNothing)
 {
     switch_dma_buffer buffer;
-    gDma.failAllocation = true;
+    gDma.failContiguous = true;
     EXPECT_FALSE(switch_dma_alloc(&buffer, 64));
-    gDma.failAllocation = false;
+    gDma.failContiguous = false;
     gDma.failPrepare = true;
     EXPECT_FALSE(switch_dma_alloc(&buffer, 64));
     EXPECT_FALSE(switch_dma_alloc(&buffer, 0));

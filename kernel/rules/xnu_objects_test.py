@@ -26,13 +26,22 @@ def make_objects(makefile: Path) -> list[str]:
     return words
 
 
+LINK_COMPONENTS = ['osfmk', 'bsd', 'libkern', 'iokit', 'pexpert', 'libsa', 'security', 'san']
+
+
 def main() -> None:
-    """Compare every component's objects with its Makefile's."""
+    """Compare every component's objects and link order with its Makefile's."""
     ours: dict[str, list[str]] = {}
+    order: list[str] = []
     for line in Path(sys.argv[1]).read_text().splitlines():
         component, name = line.split(' ')
+        if component not in ours:
+            order.append(component)
         ours.setdefault(component, []).append(name)
     failed = False
+    if order != [c for c in LINK_COMPONENTS if c in ours]:
+        failed = True
+        print(f'component link order {order} != expected {[c for c in LINK_COMPONENTS if c in ours]}')
     for makefile in map(Path, sys.argv[2:]):
         component = makefile.parent.parent.name
         theirs = make_objects(makefile)

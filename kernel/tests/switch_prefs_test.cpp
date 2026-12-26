@@ -377,6 +377,98 @@ TEST(SwitchPrefsHolds, NothingToHoldOrNotAPlist)
     EXPECT_FALSE(Holds(truncated));
 }
 
+const char kDisabledPolicy[] = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                               "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                               "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>"
+                               "<key>com.apple.softwareupdateservicesd</key><true/>"
+                               "<key>com.apple.lskdd</key><true/>"
+                               "<key>com.apple.prngseedd</key><true/>"
+                               "</dict></plist>\n";
+
+const char *const kEnabledJobs[] = {
+    "com.apple.bluetoothd",
+    "com.brunostjohn.switch.joyconpaird",
+    "com.apple.audiomxd",
+    "com.apple.watchdogd",
+};
+
+CFMutableDictionaryRef LaunchdDisabledDict(bool includeBootpd, bool bluetoothDisabled)
+{
+    CFMutableDictionaryRef dict = NewDict();
+    Set(dict, "com.apple.softwareupdateservicesd", kCFBooleanTrue);
+    Set(dict, "com.apple.lskdd", kCFBooleanTrue);
+    Set(dict, "com.apple.prngseedd", kCFBooleanTrue);
+    if (includeBootpd) {
+        Set(dict, "com.apple.bootpd", kCFBooleanTrue);
+        Set(dict, "com.apple.dhcp6d", kCFBooleanTrue);
+    }
+    if (bluetoothDisabled) {
+        Set(dict, "com.apple.bluetoothd", kCFBooleanTrue);
+        Set(dict, "com.brunostjohn.switch.joyconpaird", kCFBooleanTrue);
+        Set(dict, "com.apple.audiomxd", kCFBooleanTrue);
+    }
+    return dict;
+}
+
+TEST(SwitchPrefsPolicy, ExtraLaunchdKeysHoldInXmlAndBinary)
+{
+    Owned<CFMutableDictionaryRef> dict(LaunchdDisabledDict(true, false));
+    for (const Bytes &encoded : {Binary(dict.ref), AsXml(dict.ref)}) {
+        EXPECT_TRUE(switch_prefs_policy_holds(encoded.data(), encoded.size(), kDisabledPolicy,
+                                              sizeof(kDisabledPolicy) - 1, kEnabledJobs, 4));
+    }
+    // An explicitly enabled override (<false/>) is also allowed.
+    Set(dict.ref, "com.apple.bluetoothd", kCFBooleanFalse);
+    for (const Bytes &encoded : {Binary(dict.ref), AsXml(dict.ref)}) {
+        EXPECT_TRUE(switch_prefs_policy_holds(encoded.data(), encoded.size(), kDisabledPolicy,
+                                              sizeof(kDisabledPolicy) - 1, kEnabledJobs, 4));
+    }
+}
+
+TEST(SwitchPrefsPolicy, TogglingSwitchNoBtOffDropsEnabledKeysAndPreservesLaunchdKeys)
+{
+    Owned<CFMutableDictionaryRef> before(LaunchdDisabledDict(true, true));
+    for (Bytes bytes : {Binary(before.ref), AsXml(before.ref)}) {
+        EXPECT_FALSE(switch_prefs_policy_holds(bytes.data(), bytes.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1,
+                                               kEnabledJobs, 4));
+        size_t len = bytes.size();
+        ASSERT_EQ(switch_prefs_drop_keys(bytes.data(), &len, kEnabledJobs, 4), SWITCH_PREFS_DROPPED);
+        bytes.resize(len);
+        EXPECT_TRUE(switch_prefs_policy_holds(bytes.data(), bytes.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1,
+                                              kEnabledJobs, 4));
+        Owned<CFPropertyListRef> parsed(Parse(bytes));
+        ASSERT_NE(parsed.ref, nullptr);
+        Owned<CFMutableDictionaryRef> expected(LaunchdDisabledDict(true, false));
+        EXPECT_TRUE(CFEqual(parsed.ref, expected.ref));
+    }
+}
+
+TEST(SwitchPrefsPolicy, MissingRequiredKeyOrBadValueOrUnreadableFails)
+{
+    Owned<CFMutableDictionaryRef> missing(LaunchdDisabledDict(true, false));
+    Owned<CFStringRef> key(Str("com.apple.prngseedd"));
+    CFDictionaryRemoveValue(missing.ref, key.ref);
+    for (const Bytes &encoded : {Binary(missing.ref), AsXml(missing.ref)}) {
+        EXPECT_FALSE(switch_prefs_policy_holds(encoded.data(), encoded.size(), kDisabledPolicy,
+                                               sizeof(kDisabledPolicy) - 1, kEnabledJobs, 4));
+    }
+
+    Owned<CFMutableDictionaryRef> badType(LaunchdDisabledDict(true, false));
+    const int one = 1;
+    Owned<CFNumberRef> num(CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &one));
+    Set(badType.ref, "com.apple.bluetoothd", num.ref);
+    for (const Bytes &encoded : {Binary(badType.ref), AsXml(badType.ref)}) {
+        EXPECT_FALSE(switch_prefs_policy_holds(encoded.data(), encoded.size(), kDisabledPolicy,
+                                               sizeof(kDisabledPolicy) - 1, kEnabledJobs, 4));
+    }
+
+    const Bytes junk = {'n', 'o', 't', 'a', 'p', 'l', 'i', 's', 't'};
+    EXPECT_FALSE(switch_prefs_policy_holds(junk.data(), junk.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1,
+                                           kEnabledJobs, 4));
+    EXPECT_FALSE(
+        switch_prefs_policy_holds(junk.data(), junk.size(), kDisabledPolicy, sizeof(kDisabledPolicy) - 1, nullptr, 1));
+}
+
 // The guard: SpringBoard's Auto-Lock is the user's (11-07). No boot-time setup writes SBDisableAutoDim or
 // SBDontDimOrLockOnAC, in either kernel or in the 12377 port record; the names appear only in the one function that
 // takes them out of a user plist earlier builds wrote, the same in both kernels and called from the setup.
@@ -553,6 +645,36 @@ TEST(SwitchPrefsGuard, DiskArbitrationEnablesInternalUserFSMountInBothKernels)
                   1u)
             << path;
         EXPECT_EQ(Count(setup, "<key>DAEnableUserFSMountInternal</key><true/>"), 1u) << path;
+    }
+}
+
+TEST(SwitchPrefsGuard, DisabledPlistPreservesLaunchdOverridesInBothKernels)
+{
+    using switch_ios::test::Body;
+    using switch_ios::test::Count;
+    using switch_ios::test::SourceText;
+    std::string first;
+    for (const char *path : kKernels) {
+        const std::string source = SourceText(path);
+        const std::string helper = Body(source, "\nnative_switch_disabled_plist(");
+        ASSERT_FALSE(helper.empty()) << path;
+        EXPECT_EQ(Count(helper, "switch_prefs_policy_holds("), 2u) << path;
+        EXPECT_EQ(Count(helper, "switch_prefs_drop_keys("), 1u) << path;
+        EXPECT_EQ(Count(helper, "SWITCH_BOOT_DURABLE"), 1u) << path;
+        if (first.empty())
+            first = helper;
+        EXPECT_EQ(helper, first) << path << ": the two kernels' disabled.plist helpers differ";
+
+        const std::string policy = Body(source, "\nnative_switch_watchdog_policy(");
+        EXPECT_EQ(Count(policy, "native_switch_disabled_plist(p, scratch, paths[0], policy, policy_size, enabled, "
+                                "enabled_count"),
+                  1u)
+            << path;
+        EXPECT_EQ(Count(policy, "\"com.apple.bluetoothd\""), 1u) << path;
+        EXPECT_EQ(Count(policy, "\"com.apple.audiomxd\""), 1u) << path;
+        EXPECT_EQ(Count(policy, "\"com.apple.watchdogd\""), 1u) << path;
+        const bool ios27 = std::string(path).find("12377") != std::string::npos;
+        EXPECT_EQ(Count(policy, "\"com.brunostjohn.switch.joyconpaird\""), ios27 ? 1u : 0u) << path;
     }
 }
 }  // namespace

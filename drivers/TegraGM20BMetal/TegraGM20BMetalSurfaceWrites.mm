@@ -19,23 +19,33 @@ static gm20b::UnfairMutex gLock;
 static std::unordered_map<uint32_t, SurfaceWriteCount *> gSurfaces;
 static std::atomic<uint32_t> gConverted{0};
 
-SurfaceWriteCount *holdSurfaceWrites(IOSurfaceRef s)
+SurfaceWriteCount *holdSurfaceWritesId(uint32_t surfaceId)
 {
     std::lock_guard<gm20b::UnfairMutex> l(gLock);
-    SurfaceWriteCount *&count = gSurfaces[IOSurfaceGetID(s)];
+    SurfaceWriteCount *&count = gSurfaces[surfaceId];
     if (!count)
         count = new SurfaceWriteCount;
     count->holders++;
     return count;
 }
 
-void releaseSurfaceWrites(IOSurfaceRef s, SurfaceWriteCount *count)
+SurfaceWriteCount *holdSurfaceWrites(IOSurfaceRef s)
+{
+    return holdSurfaceWritesId(IOSurfaceGetID(s));
+}
+
+void releaseSurfaceWritesId(uint32_t surfaceId, SurfaceWriteCount *count)
 {
     std::lock_guard<gm20b::UnfairMutex> l(gLock);
     if (--count->holders)
         return;
-    gSurfaces.erase(IOSurfaceGetID(s));
+    gSurfaces.erase(surfaceId);
     delete count;
+}
+
+void releaseSurfaceWrites(IOSurfaceRef s, SurfaceWriteCount *count)
+{
+    releaseSurfaceWritesId(IOSurfaceGetID(s), count);
 }
 
 void surfaceConverted(SurfaceWriteCount *count, bool made)
@@ -77,7 +87,7 @@ void noteSurfaceWrites(SwitchMetalCommandBuffer *cb, size_t from, size_t to)
     });
     if (!cached)
         plan.forEachWritten(from, to, [&](void *object) {
-            if (const SwitchMetalResourceFacts *facts = plan.factsOf(object))
+            if (const SwitchMetalResourceFacts *facts = plan.factsOf(object, gm20bStampSlot((__bridge id)object)))
                 noteWrite(static_cast<SurfaceWriteCount *>(facts->surfaceWrites));
         });
 }

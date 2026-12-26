@@ -32,7 +32,7 @@ void switch_native_surface_empty(SwitchNativeSurface *object)
 {
     object->delivered = 0;
     if (object->readLease)
-        switch_gpu_backing_cpu_release_owned(&object->readLease, 0);
+        switch_gpu_backing_snapshot_release(&object->readLease);
     if (object->native)
         switch_gpu_backing_release(object->native);
     object->native = nullptr;
@@ -115,10 +115,15 @@ void switch_native_surface_count(bool allocated, bool firstIntoSurface)
 #if DEVELOPMENT || DEBUG
 extern "C" void switch_native_surface_publications(uint64_t *published, uint64_t *allocated, uint64_t *surfaces)
 {
-    IOLockLock(switch_native_surface_prepare_lock());
+    IOLock *lock = switch_native_surface_prepare_lock();
+    if (!lock) {
+        *published = *allocated = *surfaces = 0;
+        return;
+    }
+    IOLockLock(lock);
     *published = gPublished;
     *allocated = gAllocated;
     *surfaces = gSurfaces;
-    IOLockUnlock(switch_native_surface_prepare_lock());
+    IOLockUnlock(lock);
 }
 #endif

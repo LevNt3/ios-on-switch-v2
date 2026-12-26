@@ -48,10 +48,13 @@ kernel_driver(
         "drivers/TegraGM20B",
         "drivers/TegraGPIO",
         "drivers/TegraI2C",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDT",
         "kits/SwitchMMIO",
         "kits/SwitchRefusal",
+        "kits/SwitchLock",
+        "kits/SwitchTime",
     ],
 )
 

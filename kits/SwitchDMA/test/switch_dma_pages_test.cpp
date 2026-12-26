@@ -10,14 +10,14 @@ class SwitchDMAPages : public ::testing::Test {
 protected:
     void SetUp() override
     {
-        gPages = {};
+        gDma = {};
         switch_dcache_forget();
     }
 
     void TearDown() override
     {
-        EXPECT_EQ(gPages.live, 0);
-        EXPECT_EQ(gPages.prepared, 0);
+        EXPECT_EQ(gDma.live, 0);
+        EXPECT_EQ(gDma.prepared, 0);
     }
 };
 
@@ -92,18 +92,18 @@ TEST_F(SwitchDMAPages, RefusesMisalignedSegmentsAndShortLists)
 
 TEST_F(SwitchDMAPages, AllocatesScatteredZeroedAndCleanBuffers)
 {
-    gPages.segments = {{0x100004000, 0x4000}, {0x80010000, 0xc000}};
+    gDma.scatteredSegments = {{0x100004000, 0x4000}, {0x80010000, 0xc000}};
     switch_dma_pages buffer;
     ASSERT_TRUE(switch_dma_pages_alloc(&buffer, 0xf001, kIOMemoryKernelUserShared));
-    EXPECT_EQ(gPages.options, kIODirectionInOut | kIOMemoryKernelUserShared);
-    EXPECT_EQ(gPages.alignment, PAGE_SIZE);
+    EXPECT_EQ(gDma.lastScatteredOptions, kIODirectionInOut | kIOMemoryKernelUserShared);
+    EXPECT_EQ(gDma.lastAlignment, PAGE_SIZE);
     EXPECT_EQ(buffer.size, 0x10000u);
     ASSERT_EQ(buffer.count, 16u);
     EXPECT_EQ(buffer.pages[0], 0x100004000u);
     EXPECT_EQ(buffer.pages[3], 0x100007000u);
     EXPECT_EQ(buffer.pages[4], 0x80010000u);
     EXPECT_EQ(buffer.pages[15], 0x8001b000u);
-    EXPECT_EQ(gPages.prepared, 1);
+    EXPECT_EQ(gDma.prepared, 1);
     for (size_t i = 0; i < buffer.size; ++i)
         ASSERT_EQ(buffer.va[i], 0) << i;
 
@@ -122,7 +122,7 @@ TEST_F(SwitchDMAPages, AllocatesScatteredZeroedAndCleanBuffers)
 
 TEST_F(SwitchDMAPages, WriteCombinedSkipsCacheMaintenanceAndPublishes)
 {
-    gPages.segments = {{0x80010000, 0x4000}};
+    gDma.scatteredSegments = {{0x80010000, 0x4000}};
     switch_dma_pages buffer;
     ASSERT_TRUE(switch_dma_pages_alloc(&buffer, 0x4000, kIOMapWriteCombineCache));
     const switch_dcache_event *events;
@@ -136,14 +136,48 @@ TEST_F(SwitchDMAPages, LeavesNothingBehindOnFailure)
 {
     switch_dma_pages buffer;
     EXPECT_FALSE(switch_dma_pages_alloc(&buffer, 0));
-    gPages.failAllocation = true;
+    gDma.failScattered = true;
     EXPECT_FALSE(switch_dma_pages_alloc(&buffer, 0x1000));
-    gPages.failAllocation = false;
-    gPages.failPrepare = true;
+    gDma.failScattered = false;
+    gDma.failPrepare = true;
     EXPECT_FALSE(switch_dma_pages_alloc(&buffer, 0x1000));
-    gPages.failPrepare = false;
-    gPages.segments = {{0x80000400, 0x4000}};
+    gDma.failPrepare = false;
+    gDma.scatteredSegments = {{0x80000400, 0x4000}};
     EXPECT_FALSE(switch_dma_pages_alloc(&buffer, 0x4000));
     EXPECT_EQ(buffer.memory, nullptr);
+    switch_dma_pages_free(&buffer);
+}
+
+TEST_F(SwitchDMAPages, RefusesMidPageSegmentSplitAndOverflow)
+{
+    uint64_t pages[4] = {};
+    uint32_t count = 7;
+    IOMemoryDescriptor splitSamePage = descriptor({{0x80000000, 0x1800}, {0x80005000, 0x800}});
+    EXPECT_FALSE(switch_dma_page_list(&splitSamePage, 0, 0x1c00, pages, 4, &count));
+    EXPECT_EQ(count, 0u);
+
+    IOMemoryDescriptor splitAlignedSecond = descriptor({{0x80000000, 0x1800}, {0x80005800, 0x2000}});
+    EXPECT_FALSE(switch_dma_page_list(&splitAlignedSecond, 0, 0x2800, pages, 4, &count));
+    EXPECT_EQ(count, 0u);
+
+    IOMemoryDescriptor normal = descriptor({{0x80000000, 0x4000}});
+    EXPECT_FALSE(switch_dma_page_list(&normal, UINT64_MAX - 0x800, 0x1000, pages, 4, &count));
+    EXPECT_EQ(count, 0u);
+}
+
+TEST_F(SwitchDMAPages, ZerosAndCleansFullDescriptorCapacity)
+{
+    switch_dma_pages buffer = {};
+    ASSERT_TRUE(switch_dma_pages_alloc(&buffer, 0x1000, kIOMemoryKernelUserShared));
+    EXPECT_EQ(buffer.size, 0x1000u);
+    ASSERT_EQ(buffer.memory->getCapacity(), PAGE_SIZE);
+    for (size_t i = 0; i < buffer.memory->getCapacity(); ++i)
+        ASSERT_EQ(buffer.va[i], 0) << i;
+
+    const switch_dcache_event *events = nullptr;
+    const size_t count = switch_dcache_recorded(&events);
+    ASSERT_EQ(count, PAGE_SIZE / 64 + 1);
+    EXPECT_STREQ(events[0].op, "civac");
+    EXPECT_STREQ(events[count - 1].op, "dsb");
     switch_dma_pages_free(&buffer);
 }

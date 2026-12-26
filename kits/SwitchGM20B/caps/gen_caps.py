@@ -108,14 +108,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument('--tables', required=True, help='the directory of the .tsv files')
     parser.add_argument('--root', help='the repository root: also check that cited files and lines exist')
-    parser.add_argument('--classes', required=True, help="Mesa's nvidia/classes directory")
-    parser.add_argument('--tegra', required=True, help='kits/SwitchGM20B/SwitchGM20BTegra.h')
-    parser.add_argument('--nil-csv', required=True)
-    parser.add_argument('--nil-gen', required=True, help="Mesa's nil_format_table_gen.py")
-    parser.add_argument('--u-format', required=True, help="Mesa's u_format.yaml")
+    parser.add_argument('--classes', help="Mesa's nvidia/classes directory")
+    parser.add_argument('--tegra', help='kits/SwitchGM20B/SwitchGM20BTegra.h')
+    parser.add_argument('--nil-csv')
+    parser.add_argument('--nil-gen', help="Mesa's nil_format_table_gen.py")
+    parser.add_argument('--u-format', help="Mesa's u_format.yaml")
     parser.add_argument('--hwtest-source', action='append', default=[])
+    parser.add_argument('--skip-hwtest-check', action='store_true')
+    parser.add_argument('--check-hwtest-only', action='store_true')
     parser.add_argument('--out-h')
     parser.add_argument('--out-json')
+    parser.add_argument('--out-stamp')
     return parser.parse_args(argv)
 
 
@@ -145,7 +148,8 @@ def runfiles_args(root: str | None = None) -> argparse.Namespace:
 
 def build(args: argparse.Namespace) -> tuple[caps.Caps, list[dict]]:
     headers = caps.Headers(args.classes, args.tegra)
-    table = caps.load(args.tables, args.root, headers, caps.hw_test_ids(args.hwtest_source))
+    hwtests = None if args.skip_hwtest_check else caps.hw_test_ids(args.hwtest_source)
+    table = caps.load(args.tables, args.root, headers, hwtests)
     rows = format_rows(table, args)
     return table, rows
 
@@ -153,6 +157,12 @@ def build(args: argparse.Namespace) -> tuple[caps.Caps, list[dict]]:
 def main() -> None:
     args = parse_args()
     try:
+        if args.check_hwtest_only:
+            caps.check_hwtests(args.tables, caps.hw_test_ids(args.hwtest_source))
+            if args.out_stamp:
+                with open(args.out_stamp, 'w', encoding='utf-8') as f:
+                    f.write('ok\n')
+            return
         table, rows = build(args)
     except caps.CapsError as e:
         caps.fail(e)

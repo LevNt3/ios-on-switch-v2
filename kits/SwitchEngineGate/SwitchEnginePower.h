@@ -15,6 +15,13 @@
 #pragma once
 #include <stdint.h>
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
+#include <stdio.h>
+#endif
 #include "../SwitchCAR/SwitchCAR.h"
 #include "../SwitchCAR/SwitchPMC.h"
 #include "../SwitchMMIO/SwitchMMIOKernel.h"
@@ -41,32 +48,19 @@ struct SwitchEngineProd {
 
 namespace switch_engine_power {
 constexpr uint32_t kStepUs = 10;
-constexpr uint32_t kLvl2ClockGateOverride = 0x554, kPmcClampStatus = 0x2c, kPmcRemoveClamping = 0x34;
-constexpr uint64_t kApbMiscPA = 0x70000000;
-constexpr uint32_t kHidrev = 0x804;
-
-// APB_MISC_GP_HIDREV: chip 0x21 is T210, major revision 2 and up its B01 (powergate-t21x.c's tegra210b01), whose
-// partitions need no MBIST workaround.
-inline bool b01()
-{
-    static int known = -1;
-    int value = __atomic_load_n(&known, __ATOMIC_ACQUIRE);
-    if (value < 0) {
-        const volatile uint8_t *apb = switch_mmio_map(kApbMiscPA, 0x1000);
-        const uint32_t hidrev = apb ? switch_mmio_read32(apb, kHidrev) : 0;
-        value = ((hidrev >> 8) & 0xff) == 0x21 && ((hidrev >> 4) & 0xf) >= 2;
-        __atomic_store_n(&known, value, __ATOMIC_RELEASE);
-    }
-    return value == 1;
-}
+constexpr uint32_t kLvl2ClockGateOverride = 0x554, kPmcClampStatus = 0x2c, kPmcPwrgateToggle = 0x30,
+                   kPmcRemoveClamping = 0x34, kPmcPwrgateStatus = 0x38;
 
 // mc.c tegra_mc_flush: the client's requests stop and those in flight drain; its STATUS bit then holds set. STATUS also
 // reads done for a client with no flush requested (TRM 18.11.1.114), so it counts only while the request bit reads set.
 inline bool flush(const SwitchEnginePower &p)
 {
+    constexpr uint32_t kFastSpins = 50;
+    constexpr uint32_t kSleepSliceUs = 50;
+    constexpr uint32_t kMaxSleeps = 200;
     p.hotReset(p.hotResetCtrl, p.hotResetBit, true);
     uint32_t settled = 0;
-    for (uint32_t i = 0; i < 1000 && settled < 5; i++) {
+    for (uint32_t i = 0; i < kFastSpins && settled < 5; i++) {
         if (!(p.mcRead(p.hotResetCtrl) & p.hotResetBit)) {
             IOLog("%s: MC hot reset request bit %#x of MC %#x reads clear while its flush was awaited: the client "
                   "was not flushed\n",
@@ -75,7 +69,23 @@ inline bool flush(const SwitchEnginePower &p)
         }
         settled = (p.mcRead(p.hotResetStatus) & p.hotResetBit) ? settled + 1 : 0;
         if (settled < 5)
-            IODelay(kStepUs);
+            IODelay(1);
+    }
+    if (settled >= 5)
+        return true;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(10000u, NSEC_PER_USEC, &deadline);
+    for (uint32_t i = 0; i < kMaxSleeps && settled < 5; i++) {
+        delay_for_interval(kSleepSliceUs, NSEC_PER_USEC);
+        if (!(p.mcRead(p.hotResetCtrl) & p.hotResetBit)) {
+            IOLog("%s: MC hot reset request bit %#x of MC %#x reads clear while its flush was awaited: the client "
+                  "was not flushed\n",
+                  p.name, p.hotResetBit, p.hotResetCtrl);
+            return false;
+        }
+        settled = (p.mcRead(p.hotResetStatus) & p.hotResetBit) ? settled + 1 : 0;
+        if (settled < 5 && mach_absolute_time() >= deadline)
+            break;
     }
     return settled >= 5;
 }
@@ -109,22 +119,9 @@ inline void ungatePulse(const SwitchEnginePower &p)
             switch_car_clock_disable(p.ungateClocks[i]);
 }
 
-// Only after a real ungate: a partition already on has no clamp left to remove, and what the command does then is
-// documented nowhere (TRM 12.2.7: software must not un-gate a unit already un-gated; L4T returns early for one).
-inline bool unclamp(const SwitchEnginePower &p)
-{
-    switch_pmc_remove_clamping(p.partition);
-    for (uint32_t i = 0; i < 100; i++) {
-        if (!(switch_pmc_read(kPmcRemoveClamping) & (1u << p.partition)))
-            return true;
-        IODelay(1);
-    }
-    return false;
-}
-
 inline void mbistWorkaround(const SwitchEnginePower &p)
 {
-    if (b01())
+    if (switch_car_soc_t210b01())
         return;
     if (p.mbist) {
         p.mbist();
@@ -189,7 +186,7 @@ inline bool switch_engine_power_up(const SwitchEnginePower &p, bool *wasOn)
     IODelay(kStepUs);
     if (!*wasOn) {
         ungatePulse(p);
-        if (!unclamp(p)) {
+        if (!switch_pmc_unclamp(p.partition)) {
             IOLog("%s: partition %u kept its clamps: REMOVE_CLAMPING_CMD %#x CLAMP_STATUS %#x after 100 us; powered "
                   "back off\n",
                   p.name, p.partition, switch_pmc_read(kPmcRemoveClamping), switch_pmc_read(kPmcClampStatus));
@@ -215,4 +212,58 @@ inline void switch_engine_prod(volatile uint8_t *engine, const SwitchEngineProd 
 {
     for (uint32_t i = 0; i < count; i++)
         switch_mmio_write32(engine, prod[i].offset, prod[i].value);
+}
+
+inline void switch_engine_power_fail_line(char *line, size_t size, const char *stage, unsigned partition,
+                                          uint32_t clkEnbReg, uint32_t rstReg, const char *bank,
+                                          bool includeToggle = true)
+{
+    if (includeToggle) {
+        snprintf(line, size,
+                 "%s FAIL partition %u did not come up (PWRGATE_TOGGLE %#x STATUS %#x REMOVE_CLAMPING_CMD %#x "
+                 "CLAMP_STATUS %#x CLK_OUT_ENB_%s %#x RST_DEVICES_%s %#x)",
+                 stage, partition, switch_pmc_read(switch_engine_power::kPmcPwrgateToggle),
+                 switch_pmc_read(switch_engine_power::kPmcPwrgateStatus),
+                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
+                 switch_pmc_read(switch_engine_power::kPmcClampStatus), bank, switch_car_read(clkEnbReg), bank,
+                 switch_car_read(rstReg));
+    } else {
+        snprintf(line, size,
+                 "%s FAIL partition %u did not come up (PWRGATE_STATUS %#x REMOVE_CLAMPING_CMD %#x "
+                 "CLAMP_STATUS %#x CLK_OUT_ENB_%s %#x RST_DEVICES_%s %#x)",
+                 stage, partition, switch_pmc_read(switch_engine_power::kPmcPwrgateStatus),
+                 switch_pmc_read(switch_engine_power::kPmcRemoveClamping),
+                 switch_pmc_read(switch_engine_power::kPmcClampStatus), bank, switch_car_read(clkEnbReg), bank,
+                 switch_car_read(rstReg));
+    }
+}
+
+inline bool switch_engine_power_up_stage(const SwitchEnginePower &p, bool *wasOn, uint32_t clkSrcReg,
+                                         uint32_t clkSrcVal, volatile uint8_t *engine, const SwitchEngineProd *prod,
+                                         uint32_t prodCount, const char *stage, uint32_t clkEnbReg, uint32_t rstReg,
+                                         const char *bank, char *line, size_t size, bool includeToggle = true)
+{
+    switch_car_write(clkSrcReg, clkSrcVal);
+    IODelay(2);
+    if (!switch_engine_power_up(p, wasOn)) {
+        switch_engine_power_fail_line(line, size, stage, p.partition, clkEnbReg, rstReg, bank, includeToggle);
+        return false;
+    }
+    if (prod && prodCount)
+        switch_engine_prod(engine, prod, prodCount);
+    return true;
+}
+
+template <class BringUpFn>
+inline int switch_engine_probe_start(volatile int *started, BringUpFn bringUp, const char *name)
+{
+    if (__atomic_exchange_n(started, 1, __ATOMIC_SEQ_CST))
+        return 0;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(bringUp, nullptr, &thread) != KERN_SUCCESS) {
+        IOLog("%s: could not start the bring-up thread\n", name);
+        return -1;
+    }
+    thread_deallocate(thread);
+    return 0;
 }

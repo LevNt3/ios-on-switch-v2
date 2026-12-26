@@ -3083,6 +3083,10 @@ exit:
 	return ret;
 }
 
+#if VM_PRESSURE_EVENTS
+extern boolean_t switch_memorystatus_warn_proc_limit_ref(const proc_t p);
+#endif
+
 int
 memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 {
@@ -3091,7 +3095,8 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 	boolean_t reschedule = FALSE;
 	boolean_t was_dirty = FALSE;
 	boolean_t now_dirty = FALSE;
-	boolean_t warn_inactive = FALSE, warn_fatal = FALSE;
+	enum switch_memstat_warn_kind warn_kind = SWITCH_MEMSTAT_WARN_NONE;
+	boolean_t warn_fatal = FALSE;
 
 	memorystatus_log_debug("memorystatus_dirty_set(): %d %d 0x%x 0x%x\n", self, proc_getpid(p), pcontrol, p->p_memstat_dirty);
 	KDBG(MEMSTAT_CODE(BSD_MEMSTAT_DIRTY_SET), proc_getpid(p), self, pcontrol);
@@ -3235,11 +3240,10 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 					    (p->p_memstat_dirty & P_DIRTY_AGING_IN_PROGRESS)) {
 						const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
 						const uint64_t footprint = get_task_phys_footprint(proc_task(p));
-						if (switch_memstat_inactive_warn(footprint, limit,
-						    &p->p_memstat_inactive_warned)) {
-							warn_inactive = TRUE;
-							warn_fatal = (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_INACTIVE_FATAL) != 0;
-						}
+						const bool is_fatal = (p->p_memstat_state & P_MEMSTAT_MEMLIMIT_INACTIVE_FATAL) != 0;
+						warn_kind = switch_memstat_inactive_warn_kind(footprint, limit, is_fatal,
+						    &p->p_memstat_inactive_warned);
+						warn_fatal = is_fatal;
 					}
 				} else {
 					CACHE_INACTIVE_LIMITS_LOCKED(p, is_fatal);
@@ -3303,10 +3307,16 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 
 exit:
 	proc_list_unlock();
-	if (warn_inactive && !kill) {
-		/* a warning even past the limit: the critical note panics for a fatal one, and the demotion is still to come */
-		(void)memorystatus_warn_process(p, FALSE, warn_fatal, FALSE);
+#if VM_PRESSURE_EVENTS
+	if (!kill) {
+		if (warn_kind == SWITCH_MEMSTAT_WARN_PRESSURE) {
+			/* a warning even past the limit: the critical note panics for a fatal one, and the demotion is still to come */
+			(void)memorystatus_warn_process(p, FALSE, warn_fatal, FALSE);
+		} else if (warn_kind == SWITCH_MEMSTAT_WARN_PROC_LIMIT) {
+			(void)switch_memorystatus_warn_proc_limit_ref(p);
+		}
 	}
+#endif
 
 	return ret;
 }

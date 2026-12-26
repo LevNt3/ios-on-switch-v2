@@ -1,38 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "switch_gpu_client_fixture.h"
 
-class ClientRetirement : public testing::Test
+class ClientRetirement : public ClientFixtureBase
 {
 protected:
-	AGXDeviceUserClient client;
-	tgm_chan chan;
-
-	void SetUp() override
-	{
-		bindWord = nullptr;
-		bindTarget = 0;
-		onBindPublished = {};
-		gpuMemory = {};
-		unmapped.clear();
-		onUnmap = {};
-		onChanDel = {};
-		onCallEnter = {};
-		installError = 0;
-		unmapFlushes = 0;
-		logs.clear();
-		client.chans_[0] = &chan;
-	}
-
-	void TearDown() override
-	{
-		onBindPublished = {};
-		onUnmap = {};
-		onChanDel = {};
-		onCallEnter = {};
-		client.onRelease = {};
-		client.drainResources();
-	}
-
 	void free(unsigned id)
 	{
 		IOLockLock(client.lock_);
@@ -93,8 +64,10 @@ TEST_F(ClientRetirement, MultipleBindingsKeepTheirBoUntilLastRetirement)
 {
 	auto *bo = client.add(4);
 	auto *record = new AGXDeviceUserClient::RetiredBinding{
-		nullptr, 0x20000, 4096, bo, new switch_gpu_mapping{5, 0x20000, 4096},
-		{},      0,       0,    0,  false};
+		nullptr, 0x20000, 4096,  bo,    new switch_gpu_mapping{5, 0x20000, 4096},
+		{},      0,       0,     0,     0,
+		0,       false,   false, false, 0,
+		0};
 	client.binds_[client.nbinds_++] = {0x20000, 4096, bo, 0, record};
 	++bo->bindings;
 	free(4);
@@ -727,7 +700,7 @@ TEST_F(ClientRetirement, RetirementNeverWaitsForASubmitLock)
 	EXPECT_EQ(client.releases, 1u);
 }
 
-TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbell)
+TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbellWithoutGating)
 {
 	constexpr uint64_t va = 0x40000;
 	auto bytes = bytesOf(0x6d);
@@ -738,45 +711,35 @@ TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbell)
 	IOLockUnlock(client.lock_);
 	ASSERT_TRUE(client.submitGate_.enterFast());
 	IOLockLock(client.submitLocks_[0]);
-	EXPECT_NE(client.bindTable_.find(va, bytes.size()), nullptr);
-	std::mutex progressLock;
-	std::condition_variable progress;
-	bool sleeping = false, finished = false;
-	client.storage.sleeping = [&] {
-		std::lock_guard held(progressLock);
-		sleeping = true;
-		progress.notify_all();
-	};
-	auto freeing = std::async(std::launch::async, [&] {
-		IOLockLock(client.lock_);
-		const TegraGM20BAbiBoFree request{70};
-		const IOReturn result = client.boFree(&request);
-		IOLockUnlock(client.lock_);
-		std::lock_guard held(progressLock);
-		finished = true;
-		progress.notify_all();
-		return result;
-	});
-	{
-		std::unique_lock held(progressLock);
-		EXPECT_TRUE(progress.wait_for(held, 2s, [&] {
-			return sleeping || finished;
-		}));
-	}
-	client.retireBatch();
-	EXPECT_EQ(gpuRead(va), 0x6d);
+	const auto *snap = client.bindTable_.snapshot();
+	ASSERT_NE(snap, nullptr);
+	__atomic_store_n(&client.submitActive_[0], (snap->gen << 1) | 1u, __ATOMIC_RELEASE);
+	EXPECT_NE(AGXDeviceUserClient::BindingTable::findIn(snap, va, bytes.size()), nullptr);
+
 	IOLockLock(client.lock_);
-	EXPECT_EQ(client.nbinds_, 1u);
+	const TegraGM20BAbiBoFree request{70};
+	EXPECT_EQ(client.boFree(&request), kIOReturnSuccess);
+	EXPECT_EQ(client.submitGate_.mutations, 0u) << "boFree must not stall on submitGate_";
+	EXPECT_EQ(client.nbinds_, 0u);
+	EXPECT_EQ(client.submitRetireWaitMask_, 1u)
+		<< "only slot 0 has an active pre-free submitter waiting for retirement";
 	IOLockUnlock(client.lock_);
+
+	client.retireBatch();
+	EXPECT_EQ(client.submitRetireWaitMask_, 1u);
+	EXPECT_EQ(gpuRead(va), 0x6d)
+		<< "PTEs must stay mapped while the pre-free submitter is still active";
 	const uint32_t submitted = ++chan.submitted;
+	__atomic_store_n(&client.submitActive_[0], 0u, __ATOMIC_RELEASE);
 	client.submitGate_.leaveFast(client.lock_);
 	IOLockUnlock(client.submitLocks_[0]);
-	EXPECT_EQ(freeing.get(), kIOReturnSuccess);
-	client.storage.sleeping = {};
-	EXPECT_NE(client.retired_, nullptr);
-	if (client.retired_)
-		EXPECT_EQ(client.retired_->snapshots[0].value, submitted);
+
 	client.retireBatch();
+	EXPECT_EQ(client.submitRetireWaitMask_, 0u)
+		<< "wait mask clears once slot 0's fence is snapshotted, even while GPU work is "
+		   "pending";
+	ASSERT_NE(client.retired_, nullptr);
+	EXPECT_EQ(client.retired_->snapshots[0].value, submitted);
 	EXPECT_EQ(gpuRead(va), 0x6d);
 	EXPECT_EQ(client.releases, 0u);
 	chan.completed = submitted;
@@ -786,7 +749,7 @@ TEST_F(ClientRetirement, BoundSharedBoFreeWaitsForTheResolvedJobsDoorbell)
 	EXPECT_EQ(client.releases, 1u);
 }
 
-TEST_F(ClientRetirement, FreeDrainsSubmissionsForBindingsOrSetMembership)
+TEST_F(ClientRetirement, FreeNeverClosesSubmitGate)
 {
 	auto *member = reinterpret_cast<switch_gpu_backing *>(uintptr_t(0x1000));
 	auto *other = reinterpret_cast<switch_gpu_backing *>(uintptr_t(0x2000));
@@ -800,11 +763,9 @@ TEST_F(ClientRetirement, FreeDrainsSubmissionsForBindingsOrSetMembership)
 	client.retireBatch();
 	ASSERT_EQ(unbound->bindings, 0u);
 	free(2);
-	EXPECT_EQ(client.submitGate_.mutations, 0u);
 	free(3);
-	EXPECT_EQ(client.submitGate_.mutations, 1u);
 	free(1);
-	EXPECT_EQ(client.submitGate_.mutations, 2u);
+	EXPECT_EQ(client.submitGate_.mutations, 0u);
 	EXPECT_FALSE(client.submitGate_.mutating());
 	setMembers.clear();
 }
@@ -876,4 +837,120 @@ TEST_F(ClientRetirement, PureUnmapDefersL2AndTlbTeardownToRetireBatch)
 	client.retireBatch();
 	EXPECT_EQ(unmapped.size(), 2u);
 	EXPECT_EQ(unmapFlushes, 1u);
+}
+
+TEST_F(ClientRetirement, TakeRetiredOverlapsDefersL2FlushToRetireBatchBeforeBoRelease)
+{
+	for (unsigned i = 0; i < 3; ++i) {
+		client.add(92 + i, 0x70000 + i * 4096);
+		if (i == 2)
+			client.binds_[client.nbinds_ - 1].retirement->mapping->compressed = true;
+		free(92 + i);
+	}
+	IOLockLock(client.lock_);
+	client.takeRetiredOverlaps(0x70000, 3 * 4096);
+	IOLockUnlock(client.lock_);
+	EXPECT_EQ(unmapped.size(), 3u);
+	EXPECT_EQ(unmapFlushes.load(), 0u);
+	EXPECT_EQ(client.releases.load(), 0u);
+
+	unsigned releasesAtFlush = 99u;
+	onLtcFlush = [&] {
+		releasesAtFlush = client.releases.load();
+	};
+	chan.completed = chan.submitted;
+	chan.visible = 0;
+	client.retireBatch();
+	EXPECT_EQ(unmapFlushes.load(), 1u);
+	EXPECT_EQ(releasesAtFlush, 0u);
+	EXPECT_EQ(client.releases.load(), 3u);
+}
+
+TEST_F(ClientRetirement, TakeRetiredOverlapsDefersL2FlushToReapBeforeBoRelease)
+{
+	for (unsigned i = 0; i < 2; ++i) {
+		client.add(96 + i, 0x80000 + i * 4096);
+		free(96 + i);
+	}
+	IOLockLock(client.lock_);
+	client.takeRetiredOverlaps(0x80000, 2 * 4096);
+	IOLockUnlock(client.lock_);
+	EXPECT_EQ(unmapped.size(), 2u);
+	EXPECT_EQ(unmapFlushes.load(), 0u);
+
+	unsigned releasesAtFlush = 99u;
+	onLtcFlush = [&] {
+		releasesAtFlush = client.releases.load();
+	};
+	client.reap(true);
+	EXPECT_EQ(unmapFlushes.load(), 1u);
+	EXPECT_EQ(releasesAtFlush, 0u);
+	EXPECT_EQ(client.releases.load(), 2u);
+}
+
+TEST_F(ClientRetirement, CutOverlapsReplaceDefersL2FlushToRetireBatchBeforeBoRelease)
+{
+	auto a = bytesOf(0xa1), b = bytesOf(0xb2), freshBytes = bytesOf(0xc3);
+	client.add(98, 0x90000, 0x4000, &a);
+	client.add(99, 0x94000, 0x4000, &b);
+	auto *fresh = client.add(100, 0x100000, 0x4000, &freshBytes);
+	chan.completed = chan.submitted;
+	chan.visible = 0;
+
+	ASSERT_EQ(client.bind(0x90000, 0x4000, fresh), kIOReturnSuccess);
+	ASSERT_EQ(client.bind(0x94000, 0x4000, fresh), kIOReturnSuccess);
+	EXPECT_EQ(unmapped.size(), 2u);
+	EXPECT_EQ(unmapFlushes.load(), 0u);
+
+	free(98);
+	free(99);
+	EXPECT_EQ(client.releases.load(), 0u);
+
+	unsigned releasesAtFlush = 99u;
+	onLtcFlush = [&] {
+		releasesAtFlush = client.releases.load();
+	};
+	client.retireBatch();
+	EXPECT_EQ(unmapFlushes.load(), 1u);
+	EXPECT_EQ(releasesAtFlush, 0u);
+	EXPECT_EQ(client.releases.load(), 2u);
+}
+
+TEST_F(ClientRetirement, TakeRetiredOverlapsSkipsUnmapLockForDisjointUnmapping)
+{
+	client.add(101, 0x110000, 0x4000);
+	free(101);
+	chan.completed = chan.submitted;
+
+	std::atomic<bool> inUnmap{false};
+	std::atomic<bool> releaseUnmap{false};
+	std::atomic<bool> disjointDone{false};
+	onUnmap = [&](switch_gpu_mapping *) {
+		inUnmap.store(true, std::memory_order_release);
+		while (!releaseUnmap.load(std::memory_order_acquire))
+			std::this_thread::yield();
+	};
+	std::thread retiring([&] {
+		client.retireBatch();
+	});
+	while (!inUnmap.load(std::memory_order_acquire))
+		std::this_thread::yield();
+
+	std::thread binder([&] {
+		IOLockLock(client.lock_);
+		client.takeRetiredOverlaps(0x200000, 0x4000);
+		IOLockUnlock(client.lock_);
+		disjointDone.store(true, std::memory_order_release);
+	});
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (!disjointDone.load(std::memory_order_acquire) &&
+	       std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	EXPECT_TRUE(disjointDone.load(std::memory_order_acquire))
+		<< "disjoint takeRetiredOverlaps blocked on unmapLock_ held by retireBatch";
+
+	releaseUnmap.store(true, std::memory_order_release);
+	binder.join();
+	retiring.join();
+	EXPECT_EQ(client.releases.load(), 1u);
 }

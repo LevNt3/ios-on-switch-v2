@@ -7,7 +7,6 @@
                cache once from ~/Library/Application Support/switch-ios/gpu-device-data/ (or
                $SWITCH_HOME/gpu-device-data/), where harvest.py --pack writes it; never from a checkout. Empty on a
                machine that has never harvested a console (CI, anyone else's Mac): the seed is made without it.
-@gpu_llvm_as   bin/llvm-as of the LLVM 23.1.4 release.
 """
 
 # @gpu_device_data: the tar harvest.py --pack wrote (<state dir>/gpu-device-data/<file>), by its sha256. Without the tar
@@ -16,11 +15,6 @@ DEVICE_DATA = {
     "file": "m2v-device-15a8018125e4fec3.tar",
     "sha256": "15a8018125e4fec3be68057d5d7bac1963f71a4849b0168f0094e566e6108aa3",
 }
-
-def _run(rctx, args):
-    result = rctx.execute(args, quiet = True)
-    if result.return_code:
-        fail("{} failed ({}):\n{}{}".format(" ".join([str(a) for a in args]), result.return_code, result.stdout, result.stderr))
 
 # --- Cargo.lock reading (third_party/mesa/bazel/repos.bzl vendors bindgen's and cbindgen's crates with it) ---------
 
@@ -38,34 +32,6 @@ def lock_packages(text):
             key, _, value = line.partition(" = ")
             current[key] = value.strip('"')
     return packages
-
-# --- @gpu_llvm_as --------------------------------------------------------------------------------------------------
-# llvm-as of LLVM 23.1.4, the version the bridge's AIR fixtures were assembled with (Homebrew's; the bitcode records
-# the writer's version, and the fixtures are compiled into the plugin). Only bin/llvm-as of the release archive is
-# extracted; the archive is the same download (and sha256) as toolchains_llvm's, so the repository cache holds it once.
-LLVM_RELEASE = {
-    "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.4/LLVM-23.1.4-macOS-ARM64.tar.xz",
-    "sha256": "5d3179db39adeca5b17a34d82708fe976bc60e055b05fe557878fb3fb64d39ef",
-    "prefix": "LLVM-23.1.4-macOS-ARM64",
-}
-
-def _llvm_tools_impl(rctx):
-    archive = "llvm.tar.xz"
-    rctx.download(url = LLVM_RELEASE["url"], output = archive, sha256 = LLVM_RELEASE["sha256"])
-    _run(rctx, ["/usr/bin/tar", "-xJf", archive, "--strip-components", "1"] +
-               [LLVM_RELEASE["prefix"] + "/bin/" + tool for tool in rctx.attr.tools])
-    rctx.delete(archive)
-    rctx.file("BUILD.bazel", 'package(default_visibility = ["//visibility:public"])\n\nexports_files({})\n'.format(
-        repr(["bin/" + tool for tool in rctx.attr.tools]),
-    ))
-
-    # Pinned downloads only: the repository contents cache shares this across output bases and worktrees.
-    return rctx.repo_metadata(reproducible = True)
-
-llvm_tools = repository_rule(
-    implementation = _llvm_tools_impl,
-    attrs = {"tools": attr.string_list(mandatory = True)},
-)
 
 # --- @gpu_device_data ----------------------------------------------------------------------------------------------
 
@@ -119,7 +85,6 @@ device_data = repository_rule(implementation = _device_data_impl)
 # --- The extension -------------------------------------------------------------------------------------------------
 
 def _gpu_impl(module_ctx):
-    llvm_tools(name = "gpu_llvm_as", tools = ["llvm-as"])
     device_data(name = "gpu_device_data")
     return module_ctx.extension_metadata(reproducible = True)
 

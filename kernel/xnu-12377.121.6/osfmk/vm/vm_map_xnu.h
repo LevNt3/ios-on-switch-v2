@@ -57,6 +57,10 @@ extern kern_return_t    vm_map_exec(
 #ifdef  MACH_KERNEL_PRIVATE
 
 #define current_map_fast()      (current_thread()->map)
+#include <switch/vm_lazy_cow_bounds.h>
+
+struct switch_vm_lazy_rw;
+
 #define current_map()           (current_map_fast())
 
 /*
@@ -719,6 +723,11 @@ struct _vm_map {
 	 * a map reference and access this value atomically.
 	 */
 	vm_map_async_fault_t async_fault;
+	struct switch_vm_lazy_rw *switch_lazy_rw;
+	struct switch_vm_lazy_rw_bounds switch_lazy_rw_bounds;
+#if CONFIG_A64X
+	struct a64x_jit_pool *a64x_jit_pool;
+#endif
 };
 
 #define VME_PREV(entry)                 ((entry)->vme_prev)
@@ -1437,6 +1446,20 @@ bool vm_map_is_map_size_valid(vm_map_t target_map, vm_size_t size, bool no_soft_
 
 /* Returns the map's ID or VM_MAP_SERIAL_NONE if the input map is NULL */
 vm_map_serial_t vm_map_maybe_serial_id(vm_map_t maybe_vm_map);
+
+#if CONFIG_A64X
+struct a64x_jit_pool;
+extern kern_return_t a64x_vm_map_alloc_jit_slab(vm_map_t map, vm_map_offset_t pc, vm_map_size_t size,
+    vm_map_offset_t *uva_out, vm_offset_t *kva_out);
+extern void a64x_vm_map_free_jit_slab_kva(vm_offset_t kva, vm_map_size_t size);
+extern struct a64x_jit_pool *a64x_vm_map_get_jit_pool(vm_map_t map);
+extern bool a64x_vm_map_install_jit_pool(vm_map_t map, struct a64x_jit_pool *pool,
+    struct a64x_jit_pool **existing_out);
+extern struct a64x_jit_pool *a64x_vm_map_take_jit_pool(vm_map_t map);
+extern void a64x_jit_pool_destroy(vm_map_t map);
+extern kern_return_t a64x_vm_map_enter_aot_text(vm_map_t map, vm_map_offset_t va, vm_map_size_t size,
+    memory_object_control_t control);
+#endif
 
 __END_DECLS
 

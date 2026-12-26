@@ -33,31 +33,36 @@ def _fail(rctx, result, what):
     if result.return_code:
         fail("{}: {} failed:\n{}{}".format(rctx.name, what, result.stdout[-4000:], result.stderr[-4000:]))
 
-def _image(rctx, python, role, pin):
-    """Fetch one member and make its content at images/<role>.dmg; return that path."""
+def _start_download(rctx, role, pin):
     stored = "images/{}.stored".format(role)
     content = "images/{}.dmg".format(role)
     plain = not pin["deflated"] and not pin.get("aea_key")
     first = pin["offset"]
     last = first + pin["stored_size"] - 1
     rctx.report_progress("{}: fetching {} ({} MB)".format(role, pin["member"], pin["stored_size"] >> 20))
-    rctx.download(
+    pending = rctx.download(
         url = rctx.attr.url,
         output = content if plain else stored,
         sha256 = pin["sha256"],
         headers = {"Range": ["bytes={}-{}".format(first, last)]},
+        block = False,
     )
-    if plain:
-        return content
+    return struct(role = role, pin = pin, stored = stored, content = content, plain = plain, pending = pending)
+
+def _finish_image(rctx, python, item):
+    item.pending.wait()
+    if item.plain:
+        return item.content
+    pin = item.pin
     if pin.get("aea_key"):
-        rctx.report_progress("{}: decrypting {}".format(role, pin["member"]))
-        command = [python, rctx.path(rctx.attr._aea_decrypt), stored, content, pin["aea_key"], pin["content_sha256"]]
+        rctx.report_progress("{}: decrypting {}".format(item.role, pin["member"]))
+        command = [python, rctx.path(rctx.attr._aea_decrypt), item.stored, item.content, pin["aea_key"], pin["content_sha256"]]
     else:
-        rctx.report_progress("{}: inflating {}".format(role, pin["member"]))
-        command = [python, rctx.path(rctx.attr._inflate), stored, content, pin["content_sha256"]]
-    _fail(rctx, rctx.execute(command, timeout = 3600, quiet = True), "making " + role)
-    rctx.delete(stored)
-    return content
+        rctx.report_progress("{}: inflating {}".format(item.role, pin["member"]))
+        command = [python, rctx.path(rctx.attr._inflate), item.stored, item.content, pin["content_sha256"]]
+    _fail(rctx, rctx.execute(command, timeout = 3600, quiet = True), "making " + item.role)
+    rctx.delete(item.stored)
+    return item.content
 
 def _shader_crawl_repository_impl(rctx):
     python = str(rctx.path(rctx.attr._python))
@@ -67,7 +72,10 @@ def _shader_crawl_repository_impl(rctx):
         # edit to the crawler never crawls again on a Mac that holds an entry.
         rctx.watch(source)
         rctx.symlink(rctx.path(source), "crawler/tools/gpu/shaders/" + source.name)
-    images = [_image(rctx, python, role, pins[role]) for role in ("os", "system_cryptex", "app_cryptex")]
+    rctx.watch(rctx.attr._inflate)
+    rctx.watch(rctx.attr._aea_decrypt)
+    pending = [_start_download(rctx, role, pins[role]) for role in ("os", "system_cryptex", "app_cryptex")]
+    images = [_finish_image(rctx, python, item) for item in pending]
     rctx.report_progress("crawling the images for Metal libraries")
     command = [python, "-m", "tools.gpu.shaders.crawl", "--out", "tree", "--inventory", "inventory.json"]
     for image in images:

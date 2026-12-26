@@ -92,7 +92,8 @@ std::shared_ptr<SwitchMetalKernelSet> gm20bCommandKernels(SwitchMetalComputeStat
                   gm20b::ComputeFailure::Invalid, PredCompute};
         return nullptr;
     }
-    shape = gm20b::computeDispatch(c.grid, c.threads, c.perThread, pipeline->_threadLimit);
+    const bool maskEdge = c.perThread && (pipeline->_facts.flags & gm20b::kComputeFactsMaskGrid) != 0;
+    shape = gm20b::computeDispatch(c.grid, c.threads, c.perThread, pipeline->_threadLimit, maskEdge);
     if (shape.reason != gm20b::ComputeDispatch::Ready) {
         unmade = {"an indirect dispatch command's threads per threadgroup past its state's limit or none on an axis, "
                   "or a grid past a thread's position",
@@ -106,8 +107,10 @@ std::shared_ptr<SwitchMetalKernelSet> gm20bCommandKernels(SwitchMetalComputeStat
     for (uint8_t region = 0; region < shape.count; ++region) {
         gm20b::ComputeSpecialization specialization;
         specialization.threads = shape.regions[region].local;
-        specialization.regionMode = shape.multi;
-        specialization.memory = c.memory;
+        specialization.regionMode = shape.masked  ? gm20b::kComputeRegionMasked
+                                    : shape.multi ? gm20b::kComputeRegionSplit
+                                                  : gm20b::kComputeRegionNone;
+        specialization.memory.assign(c.memory.begin(), c.memory.end());
         kernels->jobs[region] = requestKernel(pipeline, specialization);
         waitFor(*kernels->jobs[region]);
     }

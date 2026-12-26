@@ -26,6 +26,7 @@
 #include <set>
 #include <tuple>
 #include "comp.h"
+#include "comp_pool.h"
 #include "kernel.h"
 
 namespace gm20b {
@@ -41,8 +42,8 @@ struct PrivateTextureFacts {
     bool privateStorage = false;
     PrivateShape2D shape = PrivateShape2D::Other;
     uint32_t levels = 1, samples = 1;
-    // usage is RenderTarget, ShaderRead and/or ShaderWrite (the surface unit's stores go through the binding's kind, rule
-    // storage.compressed), nothing else (not Unknown)
+    // usage is Unknown or any subset of RenderTarget, ShaderRead, ShaderWrite (rule storage.compressed), and
+    // PixelFormatView (views preserve bpp and comptags); ShaderAtomic stays plain
     bool compressibleUsage = false;
     bool plainColour = false;  // a colour format the 3D engine renders, no extended-range or planar form
     uint32_t zeta = 0;         // a depth/stencil texture's Metal format (zeta.h), else 0
@@ -109,7 +110,14 @@ constexpr void sampleGrid(uint32_t samples, uint32_t &sxLog2, uint32_t &syLog2)
 
 struct PrivateComp {
     Bo bo;
-    uint32_t kind = 0;  // bo's: when the texture goes, bo joins the made buffers (CompQueue::ready) for its kind
+    CompSpan span;
+    uint32_t kind = 0;
+    bool aliased = false;
+
+    uint64_t va() const
+    {
+        return span.valid() ? span.va : bo.va;
+    }
 };
 
 }  // namespace gm20b

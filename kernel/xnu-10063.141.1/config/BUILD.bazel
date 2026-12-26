@@ -54,6 +54,7 @@ xnu_objects(
         "//kernel/xnu-10063.141.1/libsa:nonlto.c",
     ],
     component = "config",
+    emit_symbols = False,
     gen_hdrs = None,
     gen_relative = False,
     gen_srcs = ":version_c",

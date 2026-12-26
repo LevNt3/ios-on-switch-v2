@@ -49,3 +49,22 @@ TEST(XusbSleepwalk, PadTrimsMoveIntoThePmcFields)
     // USB2_OTG_PAD0_CTL1 RPD_CTRL (bits 26-30) into PAD_CFG0's bits 22-26, nothing else moved.
     EXPECT_EQ(xusb_sleepwalk_rpd(0x1u | 0x1fu << 22, 0x0bu << 26 | 0x3ffu), 0x1u | 0x0bu << 22);
 }
+
+TEST(XusbSleepwalk, UnpluggedPadDpdGateAndPadConstants)
+{
+    EXPECT_EQ(XUSB_USB_AO_VBUS_ID_PD, 0x0cu);
+    EXPECT_EQ(XUSB_DPD_USB0_PAD, 9u);
+    EXPECT_EQ(XUSB_DPD_USB1_PAD, 10u);
+    EXPECT_EQ(XUSB_DPD_USB2_PAD, 11u);
+    EXPECT_EQ(XUSB_DPD_USB_BIAS_PAD, 12u);
+    EXPECT_EQ(XUSB_DPD_USB3_PAD, 18u);
+
+    EXPECT_TRUE(xusb_can_dpd_pads(true, false, false, false, false, false, false));
+    EXPECT_FALSE(xusb_can_dpd_pads(false, false, false, false, false, false, false));
+    EXPECT_FALSE(xusb_can_dpd_pads(true, true, false, false, false, false, false));
+    EXPECT_FALSE(xusb_can_dpd_pads(true, false, true, false, false, false, false));
+    EXPECT_FALSE(xusb_can_dpd_pads(true, false, false, true, false, false, false));
+    EXPECT_FALSE(xusb_can_dpd_pads(true, false, false, false, true, false, false));
+    EXPECT_FALSE(xusb_can_dpd_pads(true, false, false, false, false, true, false));
+    EXPECT_FALSE(xusb_can_dpd_pads(true, false, false, false, false, false, true));
+}

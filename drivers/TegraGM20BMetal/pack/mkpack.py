@@ -357,7 +357,13 @@ def split_probes(probes: list[dict]) -> tuple[list[dict], list[tuple[dict, str]]
 # "vary" for every other state)
 def targets(key: str) -> int:
     """Give the color attachments a key names, bit j its c<j>."""
-    return sum(1 << int(t[1]) for t in key.split() if t[:1] == 'c' and t[1:2].isdigit() and '=' in t)
+    bar = key.find(' | ')
+    head = key[:bar] if bar >= 0 else key
+    mask = 0
+    for t in head.split():
+        if t[:1] == 'c' and t[1:2].isdigit() and '=' in t:
+            mask += 1 << int(t[1])
+    return mask
 
 
 def _target_of(m: int) -> int:
@@ -427,16 +433,24 @@ def split_registers(simple: list[dict], post: dict[int, dict[int, int]]) -> tupl
     return varying, baseline
 
 
-def place_programs(simple: list[dict], programs: dict[str, dict], laid: tuple) -> None:
+def place_programs(
+    simple: list[dict],
+    programs: dict[str, dict],
+    laid: tuple,
+    *,
+    prog_hashes: dict[int, int] | None = None,
+) -> None:
     """Append the states' programs to the heap image `laid` holds, in first-use order."""
     used: dict[str, None] = {}  # in first-use order; a list's membership test made this quadratic in states
     for p in simple:
-        for st in (1, 5):
-            pid = p['records'][0]['prog'][st][0] if st in p['records'][0]['prog'] else None
-            if pid is not None:
-                used.setdefault(pid)
+        prog = p['records'][0]['prog']
+        if 1 in prog:
+            used.setdefault(prog[1][0])
+        if 5 in prog:
+            used.setdefault(prog[5][0])
+    place = packfile.place_graphics
     for pid in used:
-        packfile.place_graphics(pid, programs, *laid)
+        place(pid, programs, *laid, prog_hashes=prog_hashes)
 
 
 def lay_out_programs(

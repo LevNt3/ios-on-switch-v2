@@ -2,10 +2,11 @@
 # files was made from the IPSW or the device's data (ipsw_free.bzl).
 #
 #   bazel build --config=release //release:assets
-load("@rules_pkg//pkg:mappings.bzl", "REMOVE_BASE_DIRECTORY", "pkg_attributes", "pkg_files")
+load("@rules_pkg//pkg:mappings.bzl", "REMOVE_BASE_DIRECTORY", "pkg_attributes", "pkg_filegroup", "pkg_files")
 load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("@rules_pkg//pkg:zip.bzl", "pkg_zip")
 load("//bazel/lint:defs.bzl", "lint_files")
+load("//boot:overlay.bzl", "OVERLAY_BINARIES")
 load(":ipsw_free.bzl", "ipsw_free")
 load(":ipsw_free_test.bzl", "ipsw_free_tests")
 
@@ -59,16 +60,60 @@ ipsw_free(
 
 # Tars, not zips: rules_pkg's zip writer gives a directory output a "/" entry and its files no file type. pkg_files would
 # make every file 0644; Bazel's outputs are all executable anyway.
+_EXEC = pkg_attributes(mode = "0755")
+
+pkg_files(
+    name = "image_inputs_kernel",
+    srcs = ["//install:kernel_inputs"],
+    attributes = _EXEC,
+    prefix = "kernel",
+)
+
+pkg_files(
+    name = "image_inputs_gpu",
+    srcs = ["//gpu:base"],
+    attributes = _EXEC,
+    prefix = "gpu",
+    renames = {"//gpu:base": REMOVE_BASE_DIRECTORY},
+)
+
+pkg_files(
+    name = "image_inputs_bootstrap_packages",
+    srcs = ["//bootstrap:packages"],
+    attributes = _EXEC,
+    prefix = "bootstrap/packages",
+)
+
 pkg_files(
     name = "image_inputs_files",
-    srcs = ["//install:release_inputs"],
-    attributes = pkg_attributes(mode = "0755"),
-    renames = {"//install:release_inputs": REMOVE_BASE_DIRECTORY},
+    srcs = [
+        "//boot:loader",
+        "//boot:loader_constants",
+        "//bootstrap:manifest",
+        "//bootstrap:payload",
+    ] + list(OVERLAY_BINARIES),
+    attributes = _EXEC,
+    renames = {
+        "//boot:loader": "loader/loader.uboot.bin",
+        "//boot:loader_constants": "loader/constants.json",
+        "//bootstrap:payload": "bootstrap/payload.tar",
+        "//bootstrap:manifest": "bootstrap/manifest.json",
+    } | {target: "overlay/" + source for target, source in OVERLAY_BINARIES.items()},
+)
+
+pkg_filegroup(
+    name = "image_inputs_group",
+    srcs = [
+        ":image_inputs_bootstrap_packages",
+        ":image_inputs_files",
+        ":image_inputs_gpu",
+        ":image_inputs_kernel",
+    ],
 )
 
 pkg_tar(
     name = "image_inputs_tar",
-    srcs = [":image_inputs_files"],
+    srcs = [":image_inputs_group"],
     out = "image-inputs.tar",
     tags = ["manual"],
 )
@@ -79,15 +124,37 @@ ipsw_free(
 )
 
 pkg_files(
-    name = "host_tools_files",
-    srcs = ["//install:host_tools"],
-    attributes = pkg_attributes(mode = "0755"),
-    renames = {"//install:host_tools": REMOVE_BASE_DIRECTORY},
+    name = "host_tools_shader",
+    srcs = ["//install:shader_tools"],
+    attributes = _EXEC,
+    prefix = "shader",
+    renames = {"//install:shader_tools": REMOVE_BASE_DIRECTORY},
+)
+
+pkg_files(
+    name = "host_tools_bins",
+    srcs = [
+        "//boot/installer:apfs_tool",
+        "//tools:lz4",
+    ],
+    attributes = _EXEC,
+    renames = {
+        "//boot/installer:apfs_tool": "apfs_tool",
+        "//tools:lz4": "lz4",
+    },
+)
+
+pkg_filegroup(
+    name = "host_tools_group",
+    srcs = [
+        ":host_tools_bins",
+        ":host_tools_shader",
+    ],
 )
 
 pkg_tar(
     name = "host_tools_tar",
-    srcs = [":host_tools_files"],
+    srcs = [":host_tools_group"],
     out = "host-tools-darwin-arm64.tar",
     tags = ["manual"],
 )

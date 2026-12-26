@@ -21,7 +21,7 @@
 #include <os/log.h>
 #include <pexpert/arm64/board_config.h>
 #include <arm/cpu_data_internal.h>
-#include <arm64/switch_smp.h>
+#include <switch/smp.h>
 #include <switch/idle.h>
 #include <switch/pmuv3.h>
 

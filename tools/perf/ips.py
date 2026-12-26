@@ -121,7 +121,7 @@ def frame_text(
     if source == 'S':
         return syms.dsc_addr(base + offset) if syms else f'dsc 0x{base + offset:x}'
     if source in {'U', 'K'}:
-        return syms.kernel_addr(base + offset) if syms else f'k 0x{base + offset:x}'
+        return syms.kernel_addr(base + offset, uuid) if syms else f'k 0x{base + offset:x}'
     if source == 'A':
         return f'0x{offset:x}'
     label = name or images.get(uuid.upper(), '').rsplit('/', 1)[-1] or uuid[:8]

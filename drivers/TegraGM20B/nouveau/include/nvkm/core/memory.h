@@ -8,6 +8,7 @@ struct nvkm_vmm;
 
 struct nvkm_tags {
 	struct nvkm_mm_node *mn;
+	struct nvkm_tags *next;
 	refcount_t refcount;
 };
 
@@ -28,6 +29,7 @@ struct nvkm_memory {
 	/* Switch: page directories and tables (nvkm_mmu_ptc_get), which the GPU only reads: no GPU L2 line of them is
 	 * ever dirty, so a CPU write needs no L2 flush first (gk20a instobj acquire). */
 	bool switch_page_table;
+	bool switch_wo;
 };
 
 struct nvkm_memory_func {
@@ -62,6 +64,8 @@ void nvkm_memory_tags_put(struct nvkm_memory *, struct nvkm_device *,
 			  struct nvkm_tags **);
 void nvkm_memory_tags_hold(struct nvkm_memory *, struct nvkm_device *,
 			   struct nvkm_tags **);
+void nvkm_memory_tags_drain(struct nvkm_device *,
+			    void (*clear)(struct nvkm_device *, u32, u32));
 
 #define nvkm_memory_target(p) (p)->func->target(p)
 #define nvkm_memory_page(p) (p)->func->page(p)

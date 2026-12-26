@@ -12,6 +12,7 @@
 #include <objc/message.h>
 #include <cstdio>
 #include <string>
+#include "gm20b_util.h"
 #include "pipeline_fields.h"
 
 @protocol SwitchMetalConstantValue  // MTLFunctionConstantValues' private entries (the frontend reads them the same way)
@@ -247,10 +248,7 @@ inline std::string pipelineKey(MTLRenderPipelineDescriptor *d, const StageKey *v
 // pack collides with odds at most (fast-key rows) / 2^64 per creation.
 inline uint64_t keyTextHash(const char *bytes, size_t length)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < length; i++)
-        h = (h ^ uint8_t(bytes[i])) * 0x100000001b3ull;
-    return h;
+    return fnv1a(bytes, length);
 }
 
 // A stage's part of the fast key (its function's: TegraGM20BMetalLibrary.mm makes it with the function)
@@ -363,6 +361,29 @@ inline PipelineFields keyFieldsOf(MTLRenderPipelineDescriptor *d, uint64_t patch
         }
     }
     return f;
+}
+
+inline MTLFunctionConstantValues *parseFunctionConstants(const std::vector<std::string> &items)
+{
+    MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+    for (const std::string &item : items) {
+        const size_t a = item.rfind(':'), b = a == std::string::npos ? a : item.rfind(':', a - 1);
+        if (a == std::string::npos || b == std::string::npos)
+            continue;
+        const std::string name = item.substr(0, b);
+        const std::string type = item.substr(b + 1, a - b - 1);
+        const std::string hex = item.substr(a + 1);
+        uint8_t bytes[64] = {};
+        for (size_t i = 0; i + 1 < hex.size() && i / 2 < sizeof bytes; i += 2)
+            bytes[i / 2] = static_cast<uint8_t>(strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
+        if (!name.empty() && name[0] == '#')
+            [v setConstantValue:bytes
+                           type:(MTLDataType)atoi(type.c_str())
+                        atIndex:strtoul(name.c_str() + 1, nullptr, 10)];
+        else
+            [v setConstantValue:bytes type:(MTLDataType)atoi(type.c_str()) withName:@(name.c_str())];
+    }
+    return v;
 }
 
 }  // namespace gm20b

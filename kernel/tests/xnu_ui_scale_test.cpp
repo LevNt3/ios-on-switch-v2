@@ -10,7 +10,7 @@
 #include <vector>
 
 extern "C" {
-#include "vm/switch_ui_scale.h"
+#include "switch/ui_scale.h"
 }
 
 namespace {

@@ -1,0 +1,67 @@
+load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//kernel/rules:kernel.bzl", "kernel_driver")
+
+package(default_visibility = ["//visibility:public"])
+
+lint_files()
+
+exports_files(["BUILD.bazel"] + glob(
+    ["**"],
+    exclude = ["BUILD.bazel"],
+))
+
+filegroup(
+    name = "all_files",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+)
+
+_LZFSE_HDRS = [
+    "lzfse.h",
+    "lzfse_encode_tables.h",
+    "lzfse_fse.h",
+    "lzfse_internal.h",
+    "lzfse_tunables.h",
+    "lzvn_decode_base.h",
+    "lzvn_encode_base.h",
+]
+
+[
+    copy_file(
+        name = "lzfse_hdr_" + h.replace(".", "_"),
+        src = "@lzfse//:src/" + h,
+        out = "lzfse_inc/" + h,
+    )
+    for h in _LZFSE_HDRS
+]
+
+kernel_driver(
+    name = "SwitchLzfse",
+    srcs = [
+        "SwitchLzfse.c",
+        "@lzfse//:src/lzfse_decode_base.c",
+        "@lzfse//:src/lzfse_fse.c",
+        "@lzfse//:src/lzvn_decode_base.c",
+    ],
+    hdrs = [
+        "shim/assert.h",
+        "shim/stdlib.h",
+    ] + ["lzfse_inc/" + h for h in _LZFSE_HDRS],
+    c_copts = [
+        "-mgeneral-regs-only",
+        "-fno-stack-protector",
+        "-std=gnu11",
+        "-DHAVE_LABELS_AS_VALUES=0",
+        "-DNDEBUG",
+        "-Wno-everything",
+        "-I",
+        "{tree}/kits/SwitchLzfse/shim",
+        "-I",
+        "$(BINDIR)/kits/SwitchLzfse/lzfse_inc",
+    ],
+    hdr_deps = [],
+    tags = ["no-lint"],
+)

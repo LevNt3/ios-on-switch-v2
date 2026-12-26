@@ -115,21 +115,13 @@ std::vector<Sample> conversionSamples(size_t first)
                        uint64_t(registers[NVB197_SET_ZT_A]) << 32 | registers[NVB197_SET_ZT_B]});
     };
     const auto &jobs = kernel_model::model.jobs;
-    for (size_t j = 0; j < jobs.size(); ++j) {
-        const auto &words = jobs[j].words;
-        for (size_t i = 0; i < words.size();) {
-            const uint32_t h = words[i++], op = h >> 29, count = h >> 16 & 0x1fff, subchannel = h >> 13 & 7,
-                           method = (h & 0xfff) << 2;
-            if (op == 4) {
-                write(subchannel, method, count, j);
-                continue;
-            }
-            if (op != 1 && op != 3 && op != 5)
-                continue;
-            for (uint32_t k = 0; k < count && i < words.size(); ++k, ++i)
-                write(subchannel, method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i], j);
-        }
-    }
+    for (size_t j = 0; j < jobs.size(); ++j)
+        kernel_model::forEachPushMethod(
+            jobs[j].words.data(), jobs[j].words.size(),
+            [&](uint32_t subc, uint32_t m, uint32_t v) {
+                write(subc, m, v, j);
+            },
+            true);
     return out;
 }
 

@@ -9,8 +9,25 @@ import unittest
 import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-from tools.perf import cpu, dumps, gpu, ips, pacing, perf, recfile, report, session, source, symbols, vm, windows, work
+from tools.perf import (
+    cpu,
+    dumps,
+    gpu,
+    ips,
+    pacing,
+    perf,
+    recfile,
+    report,
+    session,
+    shutdown,
+    source,
+    symbols,
+    vm,
+    windows,
+    work,
+)
 from tools.perf.source import TICK_HZ, Rec
 
 T0 = datetime(2026, 11, 23, 0, 13, 20, tzinfo=UTC)
@@ -200,12 +217,13 @@ class PacingTest(unittest.TestCase):
 
 
 # kernel/tests/xnu_recorder_test.cpp's TheHeaderIsTheLineToolsPerfReads writes this same line.
+KERNEL_UUID = '11111111-1111-1111-1111-111111111111'
 REC_HEADER = (
     'SwitchRecorder 2 boot=2693043C-01C2-4E03-9DA5-FDBCF1DD9490 kernel=724459E3-00EE-E993-E2A1-D165FC9289'
     '3A seq=3 ask=41 reason=hang tid=514 value=320 at=4340000000 shot_at=4340057600 frozen_at=4340096000 '
     'done_at=4340672000 shot_us=3000 ring_us=30000 tod=1795548000.250000 shot=19536 ring=23552 deflate=90'
     '00 ring_lost=0'
-    ' on_ms=20 blocked_ms=145 runnable_ms=98'
+    ' on_ms=20 blocked_ms=145 runnable_ms=98 cpu_khz=1785000 gpu_khz=768000 emc_khz=1600000 sfi=1'
 )
 TESTDATA = Path(__file__).resolve().parent / 'testdata'
 
@@ -440,6 +458,34 @@ class WorkTest(unittest.TestCase):
         )
         self.assertTrue(work.apple(costs[1]))
 
+    def test_compiler_side_splits_libraries_translation_stages_store_and_codegen(self):
+        split = rec(
+            'SwitchShaderCompiler: made in 420 ms, queued 3 ms (prepare 40 us, pool 2 ms; class 0x21) for pid 55: '
+            'libraries 12 ms, translation and record 300 ms (1 more translations kept), stage compiles 98 ms '
+            '(2 of 2 made), store 10 ms: key',
+            2.0,
+            'SwitchShaderCompiler',
+        )
+        codegen = rec(
+            'SwitchShaderCompiler: made in 3800 ms, queued 0 ms (prepare 10 us, pool 0 ms; class 0x21) for pid 55: '
+            'libraries 0 ms, translation and record 0 ms (0 more translations kept), stage compiles 0 ms '
+            '(0 of 0 made), store 4 ms: library',
+            3.0,
+            'SwitchShaderCompiler',
+        )
+        costs = work.compiles([split, codegen])
+        self.assertEqual(
+            [(c.what, round(c.ms)) for c in costs],
+            [
+                ('compiler side: libraries', 12),
+                ('compiler side: translation', 300),
+                ('compiler side: stage compiles', 98),
+                ('compiler side: store', 10),
+                ('compiler side: store', 4),
+                ('compiler side: codegen', 3796),
+            ],
+        )
+
 
 class CommitTest(unittest.TestCase):
     def test_a_launch_names_its_first_commit_of_either_category(self):
@@ -565,6 +611,64 @@ class PullTest(unittest.TestCase):
         self.assertEqual(cmds[1], ['idevicecrashreport', '-u', 'abc', '-k', '-e', '/s/crash'])
 
 
+class ShutdownTest(unittest.TestCase):
+    def run_it(self, asked: int, leaves: bool) -> tuple[int, list]:
+        events = []
+
+        class Stream:
+            def __init__(self, cmd: list[str], **_: object) -> None:
+                events.append(('stream opened', cmd))
+
+            def __enter__(self) -> 'Stream':
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                events.append(('stream closed',))
+
+            def wait(self, timeout: int) -> int:
+                events.append(('waited', timeout))
+                if not leaves:
+                    raise shutdown.subprocess.TimeoutExpired('idevicesyslog', timeout)
+                return 0
+
+            def kill(self) -> None:
+                events.append(('stream killed',))
+
+        def ask(cmd: list[str], **_: object) -> object:
+            events.append(('asked', cmd))
+            return mock.Mock(returncode=asked, stderr='no device', stdout='')
+
+        with (
+            mock.patch.object(shutdown.shutil, 'which', return_value='/usr/bin/true'),
+            mock.patch.object(shutdown.subprocess, 'Popen', Stream),
+            mock.patch.object(shutdown.subprocess, 'run', side_effect=ask),
+        ):
+            return shutdown.shut_down('abc'), events
+
+    def test_the_request_goes_through_the_diagnostics_relay_and_the_wait_ends_when_usb_does(self):
+        watch, ask = shutdown.commands('abc')
+        self.assertEqual(ask, ['idevicediagnostics', '-u', 'abc', 'shutdown'])
+        self.assertEqual(watch[:4], ['idevicesyslog', '-u', 'abc', '--exit'])
+        self.assertEqual(shutdown.commands(None)[1], ['idevicediagnostics', 'shutdown'])
+
+    def test_the_stream_is_open_before_the_request_and_a_device_that_leaves_is_success(self):
+        status, events = self.run_it(asked=0, leaves=True)
+        self.assertEqual(status, 0)
+        self.assertEqual([e[0] for e in events], ['stream opened', 'asked', 'waited', 'stream closed'])
+        self.assertEqual(events[2], ('waited', shutdown.WAIT_S))
+
+    def test_a_refused_request_or_a_device_that_stays_is_a_failure(self):
+        status, events = self.run_it(asked=255, leaves=True)
+        self.assertEqual(status, 255)
+        self.assertNotIn('waited', [e[0] for e in events])
+        status, events = self.run_it(asked=0, leaves=False)
+        self.assertEqual(status, 1)
+        self.assertIn('stream killed', [e[0] for e in events])
+
+    def test_a_pull_ends_with_the_shutdown_hint(self):
+        self.assertIn('bazel run //tools/perf -- shutdown', shutdown.HINT)
+
+
 class ArchiveRootTest(unittest.TestCase):
     def test_the_archive_is_found_at_the_top_or_one_folder_down(self):
         with tempfile.TemporaryDirectory() as d:
@@ -605,11 +709,40 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
             f.write('I\t192000000\t192300000\t/System/Library/Frameworks/QuartzCore\n')
             f.write('S\t180000000\tCoreFoundation\tCFRunLoopRun\n')
             f.write('S\t192000040\tQuartzCore\tCA::Render::Server::render\n')
-        with open(os.path.join(root, 'kernel.tsv'), 'w') as f:
+        os.mkdir(os.path.join(root, 'kernels'))
+        with open(os.path.join(root, 'kernels', f'{KERNEL_UUID}.tsv'), 'w') as f:
             f.write('fffffe0007001000 T _vm_map_clip_unnest\n')
+        with open(os.path.join(root, 'kernel.tsv'), 'w') as f:
+            f.write('fffffe0007001000 T _some_other_builds_function\n')
         with open(os.path.join(root, 'SpringBoard.tsv'), 'w') as f:
             f.write('S\t1000\tSBMainLoop\n')
-        return symbols.load(symbols_dir=root)
+        return symbols.load(symbols_dir=root, kernels=Path(root, 'kernels'))
+
+    def test_a_kernels_uuid_is_its_own_or_its_kernelcache_entrys(self):
+        raw = bytes.fromhex('03434E9ECA003964B1116FEB13199762')
+        uuid_cmd = struct.pack('<II', symbols.LC_UUID, 24) + raw
+        kernel = struct.pack('<IIIIIIII', symbols.MH_MAGIC_64, 0, 0, 2, 1, len(uuid_cmd), 0, 0) + uuid_cmd
+        name = b'com.apple.kernel\0\0\0\0'
+        entry = struct.pack('<IIQQII', symbols.LC_FILESET_ENTRY, 32 + len(name), 0, 4096, 32, 0) + name
+        other = struct.pack('<II', symbols.LC_UUID, 24) + bytes(16)
+        cmds = other + entry
+        top = struct.pack('<IIIIIIII', symbols.MH_MAGIC_64, 0, 0, symbols.MH_FILESET, 2, len(cmds), 0, 0) + cmds
+        with tempfile.TemporaryDirectory() as d:
+            plain, fileset = Path(d, 'kernel.development'), Path(d, 'kernel.macho')
+            plain.write_bytes(kernel)
+            fileset.write_bytes(top.ljust(4096, b'\0') + kernel)
+            self.assertEqual(symbols.macho_uuid(plain), '03434E9E-CA00-3964-B111-6FEB13199762')
+            self.assertEqual(symbols.macho_uuid(fileset), '03434E9E-CA00-3964-B111-6FEB13199762')
+        kernel_line = {
+            'eventType': 'logEvent',
+            'timestamp': '2026-12-02 15:00:00.000000+0000',
+            'processImagePath': '/kernel.development',
+            'processImageUUID': '03434e9e-ca00-3964-b111-6feb13199762',
+            'bootUUID': 'B',
+            'eventMessage': 'SwitchKprof: 10000 ms',
+        }
+        r = source.from_ndjson(kernel_line)
+        self.assertEqual(session.build('B', [r]).kernel, '03434E9E-CA00-3964-B111-6FEB13199762')
 
     def test_shared_cache_functions_resolve_through_their_index(self):
         with tempfile.TemporaryDirectory() as d:
@@ -628,6 +761,16 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
         row = '0x180405240:\t__TEXT.__text\t_customRR_retain\t/usr/lib/libobjc.A.dylib'
         self.assertEqual(symbols.ipsw_symbol(row), 'S\t180405240\tlibobjc.A.dylib\t_customRR_retain\n')
         self.assertIsNone(symbols.ipsw_symbol('0x180500000:\t__DATA.__data\t_x\t/usr/lib/libobjc.A.dylib'))
+        objc = [symbols.ImageRange(0x180404000, 0x180452000, 'libobjc.A.dylib')]
+        export = '0x18040526c:      (external|__TEXT.__text)              _objc_retain'
+        self.assertEqual(symbols.ipsw_symbol(export, objc), 'S\t18040526c\tlibobjc.A.dylib\t_objc_retain\n')
+        self.assertIsNone(symbols.ipsw_symbol(export))
+        self.assertIsNone(symbols.ipsw_symbol('0x18040526c:      (regular)                   _objc_retain', objc))
+        platform = [symbols.ImageRange(0x18C81C000, 0x18C825000, 'libsystem_platform.dylib')]
+        reexport = '0x18c81cfa0: (__platform_memmove re-exported from libsystem_platform.dylib)          _memmove'
+        self.assertEqual(symbols.ipsw_symbol(reexport, platform), 'S\t18c81cfa0\tlibsystem_platform.dylib\t_memmove\n')
+        self.assertIsNone(symbols.ipsw_symbol('0x000000000:      (external|undefined)        _swift_retain', objc))
+        self.assertIsNone(symbols.ipsw_symbol('0x1e1f81fd0:      (external|__TEXT.__text)    _elsewhere', objc))
         self.assertEqual(
             symbols._parse_ipsw_entry({'load_address': 0x180404000, 'name': '/usr/lib/libobjc.A.dylib'}),
             (0x180404000, 0, 'libobjc.A.dylib'),
@@ -643,12 +786,19 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
             )
             macho.write_bytes(header + seg)
             self.assertEqual(symbols.macho_text_base(macho), 0x100000000)
+            self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), 'k 0xfffffe0007001018', 'no kernel named yet')
+            with syms.kernel_of(KERNEL_UUID.lower()) as note:
+                self.assertEqual(note, f'kernel symbols: the table of kernel {KERNEL_UUID}')
+                self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), '_vm_map_clip_unnest+0x18')
+                self.assertEqual(syms.kernel_addr(0xFFFFFE0009000000), 'k 0xfffffe0009000000')
+            with syms.kernel_of('22222222-2222-2222-2222-222222222222') as note:
+                self.assertIn('none for kernel 22222222-2222-2222-2222-222222222222', note)
+                self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), 'k 0xfffffe0007001018')
+            self.assertTrue(syms.unkeyed_kernel.endswith('kernel.tsv'))
         self.assertEqual(syms.dsc_addr(0x180000040), 'CoreFoundation CFRunLoopRun+0x40')
         self.assertEqual(syms.dsc_addr(0x192000010), 'QuartzCore+0x10')
         self.assertEqual(syms.dsc_addr(0x250000010), 'dsc 0x250000010')
         self.assertEqual(syms.dsc_region(0x1920), 'QuartzCore (dsc 1920)')
-        self.assertEqual(syms.kernel_addr(0xFFFFFE0007001018), '_vm_map_clip_unnest+0x18')
-        self.assertEqual(syms.kernel_addr(0xFFFFFE0009000000), 'k 0xfffffe0009000000')
         self.assertEqual(syms.image_addr('SpringBoard', 0x1020), 'SpringBoard SBMainLoop+0x20')
         self.assertEqual(syms.image_addr('OtherApp', 0x20), 'OtherApp+0x20')
         self.assertEqual(symbols.Symbols().dsc_addr(0x180000040), 'dsc 0x180000040')
@@ -802,7 +952,7 @@ class Stage3DecodeAndSymbolTest(unittest.TestCase):
             'stackshot': {
                 'binaryImages': [
                     ['00000000-0000-0000-0000-000000000000', 0x180000000, 'S'],
-                    ['11111111-1111-1111-1111-111111111111', 0xFFFFFE0007000000, 'U'],
+                    [KERNEL_UUID, 0xFFFFFE0007000000, 'U'],
                 ],
                 'processByPid': {
                     '30': {

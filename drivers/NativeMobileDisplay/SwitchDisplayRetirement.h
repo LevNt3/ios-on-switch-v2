@@ -10,29 +10,70 @@ struct RetiredFrame {
 
 class Retirement {
 public:
+    static constexpr unsigned kMaxPending = 8;
+
     void observe(uint64_t sequence, uint64_t shownAt)
     {
         if (!sequence || sequence <= retired)
             return;
-        if (sequence > pending.sequence)
-            pending.sequence = sequence;
-        if (shownAt > pending.shownAt)
-            pending.shownAt = shownAt;
+        for (unsigned i = 0; i < count; ++i) {
+            if (entries[i].sequence == sequence) {
+                if (shownAt > entries[i].shownAt)
+                    entries[i].shownAt = shownAt;
+                return;
+            }
+        }
+        if (count == kMaxPending) {
+            if (sequence > entries[count - 1].sequence)
+                entries[count - 1].sequence = sequence;
+            if (shownAt > entries[count - 1].shownAt)
+                entries[count - 1].shownAt = shownAt;
+            return;
+        }
+        unsigned pos = count++;
+        while (pos > 0 && entries[pos - 1].sequence > sequence) {
+            entries[pos] = entries[pos - 1];
+            --pos;
+        }
+        entries[pos] = {sequence, shownAt};
+    }
+
+    unsigned takeAll(uint64_t oldestPending, RetiredFrame out[kMaxPending])
+    {
+        if (!count)
+            return 0;
+        unsigned ready = 0;
+        while (ready < count && (!oldestPending || entries[ready].sequence < oldestPending))
+            ++ready;
+        if (!ready)
+            return 0;
+        uint64_t stamp = lastShownAt;
+        for (unsigned i = 0; i < ready; ++i) {
+            if (entries[i].shownAt > stamp)
+                stamp = entries[i].shownAt;
+            out[i] = {entries[i].sequence, stamp};
+        }
+        retired = entries[ready - 1].sequence;
+        lastShownAt = stamp;
+        const unsigned remain = count - ready;
+        for (unsigned i = 0; i < remain; ++i)
+            entries[i] = entries[ready + i];
+        count = remain;
+        return ready;
     }
 
     RetiredFrame take(uint64_t oldestPending)
     {
-        if (!pending.sequence || (oldestPending && oldestPending <= pending.sequence))
-            return {};
-        const auto ready = pending;
-        retired = ready.sequence;
-        pending = {};
-        return ready;
+        RetiredFrame ready[kMaxPending];
+        const unsigned n = takeAll(oldestPending, ready);
+        return n ? ready[n - 1] : RetiredFrame{};
     }
 
 private:
-    RetiredFrame pending;
+    RetiredFrame entries[kMaxPending] = {};
+    unsigned count = 0;
     uint64_t retired = 0;
+    uint64_t lastShownAt = 0;
 };
 
 // The accepted swap (the family's swap id) the kick last left at the queue head, first deferred at frame end `since`.

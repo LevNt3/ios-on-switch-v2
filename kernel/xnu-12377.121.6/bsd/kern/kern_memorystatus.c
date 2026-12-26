@@ -2557,8 +2557,44 @@ _memstat_proc_has_importance_assertion(proc_t p)
 	return (p->p_memstat_state & P_MEMSTAT_TEST_IMP_ASSERTION) || task_has_assertions(proc_task(p));
 }
 
+#define SWITCH_IDLE_DEMOTION_WARN_MAX 16
+
+#if VM_PRESSURE_EVENTS
+extern boolean_t switch_memorystatus_warn_proc_limit_ref(const proc_t p);
+#endif
+
+struct switch_idle_demotion_warns {
+	proc_t procs[SWITCH_IDLE_DEMOTION_WARN_MAX];
+	enum switch_memstat_warn_kind kind[SWITCH_IDLE_DEMOTION_WARN_MAX];
+	boolean_t fatal[SWITCH_IDLE_DEMOTION_WARN_MAX];
+	unsigned int count;
+};
+
 static void
-_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
+_switch_memstat_queue_idle_warn_locked(proc_t p, struct switch_idle_demotion_warns *warns)
+{
+	if (warns == NULL || warns->count >= SWITCH_IDLE_DEMOTION_WARN_MAX || p->p_memstat_memlimit_inactive <= 0) {
+		return;
+	}
+	task_t t = proc_task(p);
+	if (t == TASK_NULL) {
+		return;
+	}
+	const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
+	const uint64_t footprint = get_task_phys_footprint(t);
+	const bool is_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
+	const enum switch_memstat_warn_kind kind =
+	    switch_memstat_inactive_warn_kind(footprint, limit, is_fatal, &p->p_memstat_inactive_warned);
+	if (kind != SWITCH_MEMSTAT_WARN_NONE && proc_ref(p, true) == p) {
+		warns->procs[warns->count] = p;
+		warns->kind[warns->count] = kind;
+		warns->fatal[warns->count] = is_fatal;
+		warns->count++;
+	}
+}
+
+static void
+_memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band, struct switch_idle_demotion_warns *warns)
 {
 	proc_t p;
 	uint64_t current_time = 0, idle_delay_time = 0;
@@ -2595,9 +2631,12 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
 						idle_delay_time = _memstat_sysprocs_aging_stuck_delay_time(p);
 						KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
 						    proc_pid(p), JETSAM_PRIORITY_AGING_BAND1_STUCK, p->p_memstat_idledeadline + idle_delay_time);
+						/* Warn before the stuck timeout demotes straight to IDLE with a fatal inactive limit. */
+						_switch_memstat_queue_idle_warn_locked(p, warns);
 					} else {
 						memorystatus_log("memorystatus_perform_idle_demotion() timed out stuck process %d [%s], moving to idle band\n",
 						    proc_getpid(p), proc_best_name(p));
+						_switch_memstat_queue_idle_warn_locked(p, warns);
 						memstat_update_priority_locked(p, JETSAM_PRIORITY_IDLE, MEMSTAT_PRIORITY_NO_AGING);
 						KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
 						    proc_pid(p), JETSAM_PRIORITY_IDLE, p->p_memstat_idledeadline);
@@ -2607,6 +2646,7 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
 
 				p->p_memstat_idledeadline += idle_delay_time;
 			} else {
+				_switch_memstat_queue_idle_warn_locked(p, warns);
 				memstat_update_priority_locked(p, JETSAM_PRIORITY_IDLE, MEMSTAT_PRIORITY_NO_AGING);
 				KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_NONE,
 				    proc_pid(p), JETSAM_PRIORITY_IDLE, p->p_memstat_idledeadline);
@@ -2622,6 +2662,8 @@ _memstat_perform_idle_demotion_for_band(unsigned int demote_prio_band)
 static void
 memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)
 {
+	struct switch_idle_demotion_warns warns = { .count = 0 };
+
 	memorystatus_log_debug("memorystatus_perform_idle_demotion()\n");
 
 	if (!system_procs_aging_band && !system_procs_aging_band_stuck && !applications_aging_band) {
@@ -2632,13 +2674,24 @@ memorystatus_perform_idle_demotion(__unused void *spare1, __unused void *spare2)
 
 	proc_list_lock();
 
-	_memstat_perform_idle_demotion_for_band(system_procs_aging_band);
-	_memstat_perform_idle_demotion_for_band(system_procs_aging_band_stuck);
-	_memstat_perform_idle_demotion_for_band(applications_aging_band);
+	_memstat_perform_idle_demotion_for_band(system_procs_aging_band, &warns);
+	_memstat_perform_idle_demotion_for_band(system_procs_aging_band_stuck, &warns);
+	_memstat_perform_idle_demotion_for_band(applications_aging_band, NULL);
 
 	_memstat_reschedule_idle_demotion_locked();
 
 	proc_list_unlock();
+
+	for (unsigned int i = 0; i < warns.count; i++) {
+#if VM_PRESSURE_EVENTS
+		if (warns.kind[i] == SWITCH_MEMSTAT_WARN_PRESSURE) {
+			(void)memorystatus_warn_process_ref(warns.procs[i], FALSE, warns.fatal[i], FALSE);
+		} else {
+			(void)switch_memorystatus_warn_proc_limit_ref(warns.procs[i]);
+		}
+#endif
+		proc_rele(warns.procs[i]);
+	}
 
 	KDBG(MEMSTAT_CODE(BSD_MEMSTAT_IDLE_DEMOTE) | DBG_FUNC_END);
 }
@@ -3637,7 +3690,7 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 	bool now_dirty = false;
 	int priority;
 	task_t t = proc_task(p);
-	bool warn_inactive = false;
+	enum switch_memstat_warn_kind warn_kind = SWITCH_MEMSTAT_WARN_NONE;
 	boolean_t warn_fatal = FALSE;
 
 	memorystatus_log_debug("memorystatus_dirty_set(): %d %d 0x%x 0x%x\n", self, proc_getpid(p), pcontrol, p->p_memstat_dirty);
@@ -3739,10 +3792,9 @@ memorystatus_dirty_set(proc_t p, boolean_t self, uint32_t pcontrol)
 	    memstat_proc_is_active_locked(p)) {
 		const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
 		const uint64_t footprint = get_task_phys_footprint(t);
-		if (switch_memstat_inactive_warn(footprint, limit, &p->p_memstat_inactive_warned)) {
-			warn_inactive = true;
-			warn_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
-		}
+		const bool is_fatal = _memstat_proc_inactive_memlimit_is_fatal(p);
+		warn_kind = switch_memstat_inactive_warn_kind(footprint, limit, is_fatal, &p->p_memstat_inactive_warned);
+		warn_fatal = is_fatal;
 	}
 
 exit:
@@ -3752,10 +3804,14 @@ exit:
 		proc_rele(p);
 	} else {
 		proc_list_unlock();
-		if (warn_inactive) {
+#if VM_PRESSURE_EVENTS
+		if (warn_kind == SWITCH_MEMSTAT_WARN_PRESSURE) {
 			/* a warning even past the limit: the critical note panics for a fatal one, and the demotion is still to come */
 			(void)memorystatus_warn_process(p, FALSE, warn_fatal, FALSE);
+		} else if (warn_kind == SWITCH_MEMSTAT_WARN_PROC_LIMIT) {
+			(void)switch_memorystatus_warn_proc_limit_ref(p);
 		}
+#endif
 	}
 
 	return ret;

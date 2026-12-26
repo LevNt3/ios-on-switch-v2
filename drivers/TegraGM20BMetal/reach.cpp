@@ -195,6 +195,7 @@ void RenderEncoder::takeReachTwin()
 
 void RenderEncoder::beginReach(uint32_t step, uint32_t width, uint32_t height)
 {
+    coldDirty_ |= kColdReach;
     reachStep_ = step;
     reachW_ = width;
     reachH_ = height;

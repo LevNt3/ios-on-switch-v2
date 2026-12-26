@@ -17,11 +17,15 @@ enum Tests27 {
         [
             GPUSceneTest(scene: Scenes.glass), GPUSceneTest(scene: Scenes.glassAxes), CAGlassSplitTest(),
             GPUSceneTest(scene: CAFetchRouteScene()),
+            VariableBlurRoutesTest(target: VariableBlurRoutesTest.bgra8),
+            VariableBlurRoutesTest(target: VariableBlurRoutesTest.extendedRange),
+            VariableBlurRoutesTest(target: VariableBlurRoutesTest.halfFloat),
             Metal4Test(), BinaryArchiveTest(), UIGlassABTest(), UIGlassTest(), UIGlassMotionTest(),
             UIGlassFirstFrameTest(), UIGlassLiveTest(), UIGlassSidebarTest(), UIGlassSettingsTest(),
             PocketStripTest(), PocketKeylineTest(),
             TrueToneDefaultTest(), GlassPacing.over,
             GlassPacing.under, NoCameraTest(), FocusReload27Test(), FocusReloadNavigation27Test(),
+            AMXOffloadTest(), VICOffloadTest(), Phase3CryptoCompressionTest(), Phase3JSCSmokeTest(),
             FrameProcessorTest(),
         ] + X1Probes.all + compilerCases
 }

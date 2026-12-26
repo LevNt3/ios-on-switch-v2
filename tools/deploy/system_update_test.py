@@ -12,7 +12,7 @@ from unittest import mock
 
 from tools.common import files
 from tools.deploy import system_update
-from tools.install import card as cards
+from tools.install import card as cards, host
 
 SYSTEM = '/private/preboot/Switch-Staging/141-10410-227.dmg'
 SPEC = {
@@ -22,16 +22,7 @@ SPEC = {
     ],
 }
 ROOM = 4 << 30
-
-
-class Log:
-    def __init__(self) -> None:
-        self.lines = []
-
-    def __call__(self, *parts: object) -> None:
-        self.lines.append(' '.join(map(str, parts)))
-
-    quiet = __call__
+Log = host.MemoryLog
 
 
 def tree(root: Path) -> dict[str, bytes]:

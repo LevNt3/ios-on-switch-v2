@@ -17,9 +17,11 @@ PENDING = 'migration.pending'
 RECEIPT = 'migration.state'
 GUARD = 'system-app-migration'
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+ETIMEDOUT = 60
 ECANCELED = 89
 MAX_ATTEMPTS = 3
 RETRYABLE_PHASES = frozenset({b'unscheduled', b'preparation', b'native-migration', b'registration', b'runtime'})
+TIMEOUT_RETRYABLE_PHASES = RETRYABLE_PHASES | {b'register-apps'}
 
 
 class _Receipt(NamedTuple):
@@ -96,11 +98,17 @@ def _parse_receipt(receipt: bytes | None) -> _Receipt | None:
 
 
 def _retryable(receipt: _Receipt | None, digest: bytes) -> bool:
-    if receipt is None or receipt.generation != digest or receipt.attempt >= MAX_ATTEMPTS:
+    if receipt is None or receipt.generation != digest:
         return False
-    if receipt.phase not in RETRYABLE_PHASES:
+    if receipt.status == b'failed' and receipt.error == ECANCELED and receipt.phase == b'unscheduled':
+        return True
+    if receipt.status == b'failed' and receipt.error == ETIMEDOUT and receipt.phase == b'register-apps':
+        return True
+    if receipt.attempt >= MAX_ATTEMPTS:
         return False
-    return receipt.status == b'working' or (receipt.status == b'failed' and receipt.error == ECANCELED)
+    if receipt.status == b'working' or (receipt.status == b'failed' and receipt.error == ECANCELED):
+        return receipt.phase in RETRYABLE_PHASES
+    return receipt.status == b'failed' and receipt.error == ETIMEDOUT and receipt.phase in TIMEOUT_RETRYABLE_PHASES
 
 
 def _read_pending(base: int, verify_owner: bool) -> bytes | None:

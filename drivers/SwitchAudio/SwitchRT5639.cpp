@@ -18,7 +18,7 @@ bool gLost;
 void markLost(const char *what, uint16_t reg, int error)
 {
     IOLog("SwitchAudio: codec off: RT5639 %s %#x failed: %d\n", what, reg, error);
-    gLost = true;
+    __atomic_store_n(&gLost, true, __ATOMIC_RELEASE);
 }
 
 enum : unsigned {
@@ -114,10 +114,30 @@ constexpr RegValue kMicEq[] = {
 constexpr RegValue kEqOff[] = {{0x0b1, 0x0000}, {0x0b0, 0x6000}, {0x0b4, 0x2206}};
 }  // namespace
 
+void SwitchRT5639::enablePower()
+{
+    if (tegra_i2c_init(kBus) != TEGRA_I2C_OK)
+        panic("SwitchAudio: I2C1 did not start");
+    if (tegra_gpio_output(kLdo1Enable, 1))
+        panic("SwitchAudio: cannot drive PZ4 (RT5639 LDO1_EN)");
+}
+
+void SwitchRT5639::disablePower()
+{
+    if (tegra_gpio_output(kLdo1Enable, 0))
+        IOLog("SwitchAudio: cannot drive PZ4 (RT5639 LDO1_EN) low; the codec loses power with the PMIC\n");
+}
+
+bool SwitchRT5639::answering()
+{
+    return !__atomic_load_n(&gLost, __ATOMIC_ACQUIRE);
+}
+
+#if DEVELOPMENT || DEBUG
 uint16_t SwitchRT5639::read(uint8_t reg)
 {
     uint8_t bytes[2] = {};
-    if (gLost)
+    if (__atomic_load_n(&gLost, __ATOMIC_ACQUIRE))
         return 0;
     int error = tegra_i2c_read(kBus, kAddr, reg, bytes, sizeof(bytes));
     if (error)
@@ -126,80 +146,244 @@ uint16_t SwitchRT5639::read(uint8_t reg)
         markLost("read", reg, error);
         return 0;
     }
-    return static_cast<uint16_t>(static_cast<unsigned>(bytes[0]) << 8U | bytes[1]);  // 16-bit registers, big endian
+    return static_cast<uint16_t>(static_cast<unsigned>(bytes[0]) << 8u | bytes[1]);
+}
+#endif
+
+bool SwitchRT5639::AsyncHost::submitRead(uint8_t reg) const
+{
+    return codec->submitI2cRead(reg);
 }
 
-// NOLINTNEXTLINE(misc-no-recursion): a private register is one PRIV_INDEX write deep
+bool SwitchRT5639::AsyncHost::submitWrite(uint8_t reg, uint16_t value) const
+{
+    return codec->submitI2cWrite(reg, value);
+}
+
+void SwitchRT5639::AsyncHost::driveLdo(bool on) const
+{
+    if (on) {
+        if (tegra_gpio_output(kLdo1Enable, 1))
+            panic("SwitchAudio: cannot drive PZ4 (RT5639 LDO1_EN)");
+    } else {
+        (void)tegra_gpio_output(kLdo1Enable, 0);
+    }
+}
+
+void SwitchRT5639::AsyncHost::armProbeTimer(uint32_t ms) const
+{
+    if (codec->callbacks.armProbeTimer)
+        codec->callbacks.armProbeTimer(codec->callbacks.ctx, ms);
+}
+
+void SwitchRT5639::AsyncHost::cancelProbeTimer() const
+{
+    if (codec->callbacks.cancelProbeTimer)
+        codec->callbacks.cancelProbeTimer(codec->callbacks.ctx);
+}
+
+void SwitchRT5639::AsyncHost::enqueueProbeRegs(bool capture) const
+{
+    codec->enqueueProbeRegs(capture);
+}
+
+void SwitchRT5639::AsyncHost::onReadComplete(uint16_t tag, uint16_t value, bool ok) const
+{
+    if (codec->callbacks.onReadDone)
+        codec->callbacks.onReadDone(codec->callbacks.ctx, tag, value, ok);
+}
+
+void SwitchRT5639::AsyncHost::onBarrier(uint16_t, bool) const
+{}
+
+void SwitchRT5639::AsyncHost::onProbeComplete(bool ok) const
+{
+    if (codec->callbacks.onProbeDone)
+        codec->callbacks.onProbeDone(codec->callbacks.ctx, ok);
+}
+
+void SwitchRT5639::AsyncHost::onProbeFailed(uint16_t vendorId, int error) const
+{
+    IOLog("SwitchAudio: codec off: no RT5639 on I2C1 0x1c (VENDOR_ID2 %04x, error %d)\n", vendorId, error);
+    __atomic_store_n(&gLost, true, __ATOMIC_RELEASE);
+}
+
+void SwitchRT5639::AsyncHost::onLost(const char *what, uint8_t reg, int error) const
+{
+    markLost(what, reg, error);
+}
+
+void SwitchRT5639::AsyncHost::onQueueDrained() const
+{
+    if (codec->callbacks.onQueueDrained)
+        codec->callbacks.onQueueDrained(codec->callbacks.ctx);
+}
+
+void SwitchRT5639::i2cComplete(void *ctx, int status)
+{
+    auto *const self = static_cast<SwitchRT5639 *>(ctx);
+    IOLockLock(self->i2cLock);
+    self->i2cStatus = status;
+    self->i2cPending = true;
+    if (self->i2cDoneEvent)
+        self->i2cDoneEvent->interruptOccurred(nullptr, nullptr, 0);
+    self->i2cInFlight = false;
+    IOLockWakeup(self->i2cLock, &self->i2cInFlight, false);
+    IOLockUnlock(self->i2cLock);
+}
+
+void SwitchRT5639::initAsync(const SwitchRT5639Callbacks &cb, IOInterruptEventSource *doneEvent)
+{
+    callbacks = cb;
+    i2cLock = IOLockAlloc();
+    if (!i2cLock)
+        panic("SwitchAudio: cannot allocate RT5639 I2C lock");
+    i2cDoneEvent = doneEvent;
+    i2cInFlight = false;
+    i2cPending = false;
+    i2cStatus = 0;
+    queue.init(AsyncHost{this});
+}
+
+void SwitchRT5639::teardownAsync()
+{
+    cancelPending();
+    if (!i2cLock)
+        return;
+    // Wait for any in-flight TegraI2C callback to exit before freeing the owner and i2cReq.
+    IOLockLock(i2cLock);
+    i2cDoneEvent = nullptr;
+    while (i2cInFlight)
+        IOLockSleep(i2cLock, &i2cInFlight, THREAD_UNINT);
+    i2cPending = false;
+    IOLockUnlock(i2cLock);
+    IOLockFree(i2cLock);
+    i2cLock = nullptr;
+    callbacks = {};
+}
+
+bool SwitchRT5639::submitI2cTransfer(size_t txlen, void *rx, size_t rxlen)
+{
+    if (!i2cLock)
+        return false;
+    i2cReq.addr = kAddr;
+    i2cReq.tx = i2cReq.reg_buf;
+    i2cReq.txlen = txlen;
+    i2cReq.rx = rx;
+    i2cReq.rxlen = rxlen;
+    i2cReq.complete = &SwitchRT5639::i2cComplete;
+    i2cReq.ctx = this;
+    IOLockLock(i2cLock);
+    i2cInFlight = true;
+    i2cPending = false;
+    IOLockUnlock(i2cLock);
+    if (tegra_i2c_submit_async(kBus, &i2cReq) != TEGRA_I2C_OK) {
+        IOLockLock(i2cLock);
+        i2cInFlight = false;
+        IOLockWakeup(i2cLock, &i2cInFlight, false);
+        IOLockUnlock(i2cLock);
+        return false;
+    }
+    return true;
+}
+
+bool SwitchRT5639::submitI2cRead(uint8_t reg)
+{
+    i2cRxBuf[0] = 0;
+    i2cRxBuf[1] = 0;
+    i2cReq.reg_buf[0] = reg;
+    return submitI2cTransfer(1, i2cRxBuf, sizeof(i2cRxBuf));
+}
+
+bool SwitchRT5639::submitI2cWrite(uint8_t reg, uint16_t value)
+{
+    i2cReq.reg_buf[0] = reg;
+    i2cReq.reg_buf[1] = static_cast<uint8_t>(value >> 8);
+    i2cReq.reg_buf[2] = static_cast<uint8_t>(value);
+    return submitI2cTransfer(3, nullptr, 0);
+}
+
+void SwitchRT5639::handleI2cEvent()
+{
+    if (!i2cLock)
+        return;
+    bool ready = false;
+    int status = 0;
+    uint16_t readValue = 0;
+    IOLockLock(i2cLock);
+    if (i2cPending) {
+        ready = true;
+        status = i2cStatus;
+        readValue = static_cast<uint16_t>(static_cast<unsigned>(i2cRxBuf[0]) << 8u | i2cRxBuf[1]);
+        i2cPending = false;
+    }
+    IOLockUnlock(i2cLock);
+    if (ready)
+        queue.onI2cComplete(status, readValue);
+}
+
+void SwitchRT5639::probeBegin(bool ldoOn, bool capture)
+{
+    if (__atomic_load_n(&gLost, __ATOMIC_ACQUIRE)) {
+        if (callbacks.onProbeDone)
+            callbacks.onProbeDone(callbacks.ctx, false);
+        return;
+    }
+    if (tegra_i2c_init(kBus) != TEGRA_I2C_OK)
+        panic("SwitchAudio: I2C1 did not start");
+    queue.beginProbe(ldoOn, capture);
+}
+
+void SwitchRT5639::probeTimerFired()
+{
+    queue.probeTimerFired();
+}
+
+bool SwitchRT5639::readAsync(uint8_t reg, uint16_t tag)
+{
+    if (__atomic_load_n(&gLost, __ATOMIC_ACQUIRE))
+        return false;
+    return queue.enqueueRead(reg, tag);
+}
+
+void SwitchRT5639::cancelPending()
+{
+    queue.cancelPending();
+}
+
+bool SwitchRT5639::busy() const
+{
+    return queue.busy();
+}
+
+bool SwitchRT5639::isProbing() const
+{
+    return queue.isProbing();
+}
+
+bool SwitchRT5639::probeTimerPending() const
+{
+    return queue.probeTimerPending();
+}
+
 void SwitchRT5639::write(uint16_t reg, uint16_t value)
 {
-    if (reg >= kPrivate) {
-        write(PRIV_INDEX, reg - kPrivate);
-        reg = PRIV_DATA;
-    }
-    if (gLost)
+    if (__atomic_load_n(&gLost, __ATOMIC_ACQUIRE))
         return;
-    const uint8_t bytes[2] = {static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
-    int error = tegra_i2c_write(kBus, kAddr, static_cast<uint8_t>(reg), bytes, sizeof(bytes));
-    if (error)
-        error = tegra_i2c_write(kBus, kAddr, static_cast<uint8_t>(reg), bytes, sizeof(bytes));
-    if (error)
-        markLost("write", reg, error);
+    if (!queue.enqueueWrite(reg, value))
+        markLost("write", reg, TEGRA_I2C_ENOMEM);
 }
 
 void SwitchRT5639::update(uint8_t reg, uint16_t mask, uint16_t value)
 {
-    const unsigned old = read(reg);
-    const unsigned now = (old & ~static_cast<unsigned>(mask)) | (static_cast<unsigned>(value) & mask);
-    if (now != old)
-        write(reg, static_cast<uint16_t>(now));
-}
-
-bool SwitchRT5639::present()
-{
-    if (tegra_i2c_init(kBus) != TEGRA_I2C_OK)
-        panic("SwitchAudio: I2C1 did not start");
-    if (tegra_gpio_output(kLdo1Enable, 1))
-        panic("SwitchAudio: cannot drive PZ4 (RT5639 LDO1_EN)");
-    IOSleep(400);
-    uint8_t id[2] = {};
-    const int error = tegra_i2c_read(kBus, kAddr, VENDOR_ID2, id, sizeof(id));
-    if (!error && id[0] == 0x62 && id[1] == 0x31)
-        return true;
-    IOLog("SwitchAudio: no RT5639 on I2C1 0x1c (VENDOR_ID2 %02x%02x, error %d): audio is the null backend\n", id[0],
-          id[1], error);
-    (void)tegra_gpio_output(kLdo1Enable, 0);
-    gLost = true;
-    return false;
-}
-
-bool SwitchRT5639::answering()
-{
-    return !gLost;
-}
-
-void SwitchRT5639::probe(bool ldoOn, bool capture, void (*waitMs)(void *, uint32_t), void *waitCtx)
-{
-    if (gLost)
+    if (__atomic_load_n(&gLost, __ATOMIC_ACQUIRE))
         return;
-    if (tegra_i2c_init(kBus) != TEGRA_I2C_OK)
-        panic("SwitchAudio: I2C1 did not start");
-    uint8_t id[2] = {};
-    const bool powered =
-        ldoOn && (tegra_i2c_read(kBus, kAddr, VENDOR_ID2, id, sizeof(id)) == 0) && id[0] == 0x62 && id[1] == 0x31;
-    if (!powered) {
-        if (tegra_gpio_output(kLdo1Enable, 1))
-            panic("SwitchAudio: cannot drive PZ4 (RT5639 LDO1_EN)");
-        if (waitMs)
-            waitMs(waitCtx, 400);
-        else
-            IOSleep(400);
-    }
-    const int error = tegra_i2c_read(kBus, kAddr, VENDOR_ID2, id, sizeof(id));
-    if (error || id[0] != 0x62 || id[1] != 0x31) {
-        IOLog("SwitchAudio: codec off: no RT5639 on I2C1 0x1c (VENDOR_ID2 %02x%02x, error %d)\n", id[0], id[1], error);
-        gLost = true;
-        return;
-    }
+    if (!queue.enqueueUpdate(reg, mask, value))
+        markLost("update", reg, TEGRA_I2C_ENOMEM);
+}
+
+void SwitchRT5639::enqueueProbeRegs(bool capture)
+{
     currentRoute = kRouteNone;
     outputMuted = true;
     write(RESET, 0);
@@ -281,8 +465,6 @@ void SwitchRT5639::powerOff()
     if (biasOn || currentRoute != kRouteNone)
         biasOff();
     write(RESET, 0);
-    if (tegra_gpio_output(kLdo1Enable, 0))
-        IOLog("SwitchAudio: cannot drive PZ4 (RT5639 LDO1_EN) low; the codec loses power with the PMIC\n");
 }
 
 void SwitchRT5639::powerDac()
@@ -478,9 +660,9 @@ void SwitchRT5639::detectHeadsetBegin()
     update(IRQ_CTRL2, 1u << 3, 0);
 }
 
-bool SwitchRT5639::detectHeadsetFinish()
+bool SwitchRT5639::detectHeadsetFinish(uint16_t irqCtrl2)
 {
-    const bool headset = ((read(IRQ_CTRL2) & (1u << 3)) == 0u);
+    const bool headset = ((irqCtrl2 & (1u << 3)) == 0u);
     if (!headset)
         micBias(false);
     return headset;

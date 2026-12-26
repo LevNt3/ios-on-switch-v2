@@ -66,11 +66,13 @@ struct TeardownFreePathTest: GPUPathTest {
     static func nowMs() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 }
 
     func exercise(_ gpu: GPU, _: TestContext, _ metrics: inout Metrics) async throws -> [String] {
-        let small = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: 16, height: 16, mipmapped: false
+        let small = MTLTextureDescriptor.texture2D(
+            .bgra8Unorm,
+            16,
+            16,
+            usage: [.shaderRead, .pixelFormatView],
+            storage: .private
         )
-        small.storageMode = .private
-        small.usage = [.shaderRead, .pixelFormatView]
         guard let keeper = gpu.device.makeTexture(descriptor: small) else {
             throw TestFailure("failed to make warm private texture")
         }

@@ -47,6 +47,7 @@ extern "C" void armcpu_gic_cpu_describe(char *buffer, size_t size);
 namespace {
 // Distributor registers, byte offsets (IHI 0048B table 4-1).
 enum : uint32_t {
+    GICD_CTLR = 0x000,
     GICD_TYPER = 0x004,
     GICD_ISENABLER = 0x100,
     GICD_ICENABLER = 0x180,
@@ -66,6 +67,7 @@ constexpr uint8_t kSpiPriority = 0xa0;  // below ArmCpu's timer PPI and IPI SGI 
 // from GICC_IAR; a tie goes to the lowest INTID.
 constexpr uint8_t kPmuPriority = 0x88;     // per-core PMUv3 overflow SPIs: above frames, below timers and IPIs
 constexpr uint8_t kFramePriority = 0x90;   // a late one is a late frame: above all other SPIs
+constexpr uint8_t kInputPriority = 0x94;   // touch GPIO and I2C3: below frames, above generic SPIs
 constexpr uint8_t kSerialPriority = 0xc0;  // high-rate UARTs behind hardware flow control: below all other SPIs
 constexpr uint32_t kPmuIntidFirst = 32 + 144, kPmuIntidLast = 32 + 147;
 // The SPIs a frame waits on: display controller A (frame end, vblank; NativeLegacyDisplay, TegraPanel), the GM20B
@@ -86,9 +88,16 @@ struct SteeredSpi {
 constexpr SteeredSpi kSteered[] = {
     {32 + 14, 1},  // SDMMC1, the SD card (NativeSwitchBlock)
     {131, 1},      // the PCIe controller's MSI, Wi-Fi (SwitchWLAN)
-    {32 + 44, 2},  // XUDC (SwitchXUDC)
+    {32 + 37, 2},  // UART-B, Joy-Con (R) rail (SwitchJoyCon)
+    {32 + 38, 2},  // I2C1, thermal/fuel gauge (TegraI2C)
     {32 + 39, 2},  // XUSB host (SwitchXHCI)
     {32 + 40, 2},  // XUSB mailbox (SwitchXHCI)
+    {32 + 44, 2},  // XUDC (SwitchXUDC)
+    {32 + 46, 2},  // UART-C, Joy-Con (L) rail (SwitchJoyCon)
+    {32 + 84, 2},  // I2C2, ALS (SwitchBrightness)
+    {32 + 87, 2},  // GPIO5, Touch/IMU/Vol (TegraGPIO)
+    {32 + 92, 2},  // I2C3, Touch (SwitchTouch)
+    {32 + 93, 2},  // SPI4, IMU (TegraSPI)
     // Per-core Cortex-A57 PMUv3 overflow SPIs (INT_CPU1..3_PMU_INTR); CPU0's INTID 176 stays on CPU0.
     {32 + 145, 1},
     {32 + 146, 2},
@@ -126,8 +135,12 @@ class ArmGIC : public IOInterruptController {
     uint8_t cpu0Target = 0;  // CPU interface mask of logical CPU 0
     bool steering = false;   // frame and kSteered SPIs go to their secondary core
     uint32_t anySteerPending = 0;
-    uint32_t steerPending[kMaxIntid / 32 + 1] = {};  // steered SPIs made before their core took SPIs
-    uint32_t edge[kMaxIntid / 32 + 1] = {};          // trigger of each INTID, fixed when its nub is made
+    uint32_t steerPending[kMaxIntid / 32 + 1] = {};  // steered SPIs awaiting target core or safe migration
+    uint8_t programmedTarget[kMaxIntid] =
+        {};                                  // GICD_ITARGETSR byte currently programmed per SPI (under controllerLock)
+    uint8_t desiredTarget[kMaxIntid] = {};   // desired GICD_ITARGETSR byte per SPI (under controllerLock)
+    uint32_t edge[kMaxIntid / 32 + 1] = {};  // trigger of each INTID, fixed when its nub is made
+    uint32_t licEnabled[kLicBanks] = {};     // LIC SPI gates enabled in initVector() (under controllerLock)
 #if DEVELOPMENT || DEBUG
     uint32_t *fired = nullptr;  // handled interrupts per INTID, for panic messages
 #endif
@@ -202,6 +215,11 @@ class ArmGIC : public IOInterruptController {
                intid == kGpuNonstallIntid || intid == kHost1xSyncptIntid;
     }
 
+    static bool isPerCoreSpi(uint32_t intid)
+    {
+        return (intid >= kPmuIntidFirst && intid <= kPmuIntidLast) || (intid >= 32 + 176 && intid <= 32 + 179);
+    }
+
     // GICv2 breaks a priority tie by lowest INTID, so with one priority for every SPI the GPU fence lines (189/190)
     // lose CPU0 to any lower-numbered SPI also pending: during A2DP pairing UART-D (122) kept the GPU fence pending
     // for over a second and backboardd's waitFence panicked.
@@ -212,6 +230,9 @@ class ArmGIC : public IOInterruptController {
         if (isFrame(intid))
             return kFramePriority;
         switch (intid) {
+        case 32 + 87:  // GPIO5, Touch/IMU/Vol (TegraGPIO)
+        case 32 + 92:  // I2C3, Touch (SwitchTouch)
+            return kInputPriority;
         case 32 + 37:  // UART-B, Joy-Con (R) rail (SwitchJoyCon)
         case 32 + 46:  // UART-C, Joy-Con (L) rail
         case 32 + 90:  // UART-D, Bluetooth (SwitchBluetooth, BCM4356A3)
@@ -258,20 +279,64 @@ class ArmGIC : public IOInterruptController {
         return cpu ? cpuTarget(cpu) : 0;
     }
 
-    // The frame lines and kSteered get a core of their own: there the frame lines never wait behind CPU0's storage,
-    // Wi-Fi, Bluetooth, Joy-Con, touch and USB handlers or behind code running on CPU0 with interrupts masked. A
-    // steered SPI made before its core is up starts on CPU0 and moves when that core comes up (cpuOnline) or at its
-    // next enable (steerPending).
+    bool isLiveLevelLocked(uint32_t intid) const
+    {
+        return !isEdge(intid) && (readBit(GICD_ISENABLER, intid) || readBit(GICD_ISACTIVER, intid));
+    }
+
+    void setSteerPendingLocked(uint32_t intid)
+    {
+        const uint32_t bit = 1U << (intid % 32);
+        if ((steerPending[intid / 32] & bit) == 0u) {
+            __atomic_store_n(&steerPending[intid / 32], steerPending[intid / 32] | bit, __ATOMIC_RELEASE);
+            __atomic_store_n(&anySteerPending, anySteerPending + 1U, __ATOMIC_RELEASE);
+        }
+    }
+
+    void clearSteerPendingLocked(uint32_t intid)
+    {
+        const uint32_t bit = 1U << (intid % 32);
+        if ((steerPending[intid / 32] & bit) != 0u) {
+            __atomic_store_n(&steerPending[intid / 32], steerPending[intid / 32] & ~bit, __ATOMIC_RELEASE);
+            __atomic_store_n(&anySteerPending, anySteerPending - 1U, __ATOMIC_RELEASE);
+        }
+    }
+
+    // Called under controllerLock.
     uint8_t targetFor(uint32_t intid)
     {
-        if (!steering || (!isFrame(intid) && !steeredCpu(intid)))
+        if (!steering || (!isFrame(intid) && !steeredCpu(intid))) {
+            desiredTarget[intid] = cpu0Target;
+            clearSteerPendingLocked(intid);
             return cpu0Target;
-        if (const uint8_t target = steerTarget(intid))
+        }
+        if (const uint8_t target = steerTarget(intid)) {
+            desiredTarget[intid] = target;
+            clearSteerPendingLocked(intid);
             return target;
-        const uint32_t bit = 1U << (intid % 32);
-        if ((__atomic_fetch_or(&steerPending[intid / 32], bit, __ATOMIC_RELAXED) & bit) == 0u)
-            __atomic_fetch_add(&anySteerPending, 1U, __ATOMIC_RELAXED);
+        }
+        desiredTarget[intid] = 0;
+        setSteerPendingLocked(intid);
         return cpu0Target;
+    }
+
+    bool applySteerLocked(uint32_t intid, uint8_t target)
+    {
+        if (!target || programmedTarget[intid] == 0)
+            return false;
+        desiredTarget[intid] = target;
+        if (programmedTarget[intid] == target) {
+            clearSteerPendingLocked(intid);
+            return false;
+        }
+        if (isLiveLevelLocked(intid)) {
+            setSteerPendingLocked(intid);
+            return false;
+        }
+        write8(GICD_ITARGETSR + intid, target);
+        programmedTarget[intid] = target;
+        clearSteerPendingLocked(intid);
+        return true;
     }
 
     bool mapDistributor(uint64_t *physical);
@@ -327,12 +392,17 @@ ArmGIC *ArmGIC::shared()
     for (;;) {
         uint32_t state = __atomic_load_n(&gGicState, __ATOMIC_ACQUIRE);
         if (state == 2)
-            return gGic;
+            return __atomic_load_n(&gGic, __ATOMIC_ACQUIRE);
         if (state == 1) {
-            IOSleep(1);
+            assert_wait(reinterpret_cast<event_t>(reinterpret_cast<uintptr_t>(&gGicState)), THREAD_UNINT);
+            if (__atomic_load_n(&gGicState, __ATOMIC_ACQUIRE) != 1) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+                continue;
+            }
+            thread_block(THREAD_CONTINUE_NULL);
             continue;
         }
-        if (armcpu_gic_version != 2 || !armcpu_gic_ready || !armcpu_gic_targets[0])
+        if (armcpu_gic_version != 2 || !armcpu_gic_ready || !__atomic_load_n(&armcpu_gic_targets[0], __ATOMIC_ACQUIRE))
             return nullptr;
         if (!__atomic_compare_exchange_n(&gGicState, &state, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             continue;
@@ -342,6 +412,7 @@ ArmGIC *ArmGIC::shared()
             panic("ArmGIC: controller setup failed: %s", failure);
         __atomic_store_n(&gGic, gic, __ATOMIC_RELEASE);
         __atomic_store_n(&gGicState, 2U, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(reinterpret_cast<uintptr_t>(&gGicState)));
         return gic;
     }
 }
@@ -427,8 +498,15 @@ void ArmGIC::free()
         }
         IODelete(vectors, IOInterruptVector, intids);
     }
-    if (nubs)
+    if (nubs) {
+        for (uint32_t intid = 0; intid < intids; ++intid) {
+            if (nubs[intid]) {
+                nubs[intid]->detach(this);
+                OSSafeReleaseNULL(nubs[intid]);
+            }
+        }
         IODelete(nubs, IOService *, intids);
+    }
 #if DEVELOPMENT || DEBUG
     if (fired)
         IODelete(fired, uint32_t, intids);
@@ -542,19 +620,22 @@ IOReturn ArmGIC::handleInterrupt(void *, IOService *, int source)
 void ArmGIC::initVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *)
 {
     const uint32_t intid = static_cast<uint32_t>(vectorNumber);
+    const uint32_t config = GICD_ICFGR + (intid / 16) * 4;
+    const uint32_t edgeBit = 2U << ((intid % 16) * 2);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(controllerLock);
     writeBit(GICD_ICENABLER, intid);  // ICFGR may only change while the SPI is disabled (IHI 0048B 4.3.13)
     writeBit(GICD_ICPENDR, intid);    // drop whatever latched while nobody owned it
     write8(GICD_IPRIORITYR + intid, priorityFor(intid));
     const uint8_t target = targetFor(intid);
     write8(GICD_ITARGETSR + intid, target);
-    const uint32_t config = GICD_ICFGR + (intid / 16) * 4;
-    const uint32_t edgeBit = 2U << ((intid % 16) * 2);
-    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(controllerLock);
+    programmedTarget[intid] = target;
     write32(config, isEdge(intid) ? (read32(config) | edgeBit) : (read32(config) & ~edgeBit));
     if (licCovers(intid)) {
         const uint32_t bank = licBank(intid);
-        licWrite(bank, ICTLR_CPU_IEP_CLASS,
-                 licRead(bank, ICTLR_CPU_IEP_CLASS) & ~(1U << (intid % 32)));  // IRQ, not FIQ
+        const uint32_t bit = 1U << (intid % 32);
+        licWrite(bank, ICTLR_CPU_IEP_CLASS, licRead(bank, ICTLR_CPU_IEP_CLASS) & ~bit);  // IRQ, not FIQ
+        licWrite(bank, ICTLR_CPU_IER_SET, bit);
+        licEnabled[bank] |= bit;
     }
     IOSimpleLockUnlockEnableInterrupt(controllerLock, state);
     OSSynchronizeIO();
@@ -568,8 +649,6 @@ int ArmGIC::getVectorType(IOInterruptVectorNumber vectorNumber, IOInterruptVecto
 void ArmGIC::maskLine(uint32_t intid)
 {
     writeBit(GICD_ICENABLER, intid);
-    if (licCovers(intid))
-        licWrite(licBank(intid), ICTLR_CPU_IER_CLR, 1U << (intid % 32));
 }
 
 void ArmGIC::disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterruptVector *)
@@ -582,20 +661,27 @@ void ArmGIC::disableVectorHard(IOInterruptVectorNumber vectorNumber, IOInterrupt
 void ArmGIC::enableVector(IOInterruptVectorNumber vectorNumber, IOInterruptVector *)
 {
     const uint32_t intid = static_cast<uint32_t>(vectorNumber);
-    // A steered SPI made before its core took interrupts: move it now, while it is still masked.
-    if (__improbable(__atomic_load_n(&anySteerPending, __ATOMIC_RELAXED) != 0u)) {
+    if (__improbable(__atomic_load_n(&anySteerPending, __ATOMIC_ACQUIRE) != 0u)) {
         const uint32_t bit = 1U << (intid % 32);
-        if (__improbable(__atomic_load_n(&steerPending[intid / 32], __ATOMIC_RELAXED) & bit)) {
-            if (const uint8_t target = steerTarget(intid)) {
-                write8(GICD_ITARGETSR + intid, target);
-                if ((__atomic_fetch_and(&steerPending[intid / 32], ~bit, __ATOMIC_RELAXED) & bit) != 0u)
-                    __atomic_fetch_sub(&anySteerPending, 1U, __ATOMIC_RELAXED);
+        if (__improbable((__atomic_load_n(&steerPending[intid / 32], __ATOMIC_ACQUIRE) & bit) != 0u)) {
+            const IOInterruptState state = IOSimpleLockLockDisableInterrupt(controllerLock);
+            if (const uint8_t target = steerTarget(intid))
+                desiredTarget[intid] = target;
+            if (desiredTarget[intid] && desiredTarget[intid] != programmedTarget[intid] && !isLiveLevelLocked(intid)) {
+                write8(GICD_ITARGETSR + intid, desiredTarget[intid]);
+                programmedTarget[intid] = desiredTarget[intid];
+                OSSynchronizeIO();
             }
+            if (desiredTarget[intid] && desiredTarget[intid] == programmedTarget[intid])
+                clearSteerPendingLocked(intid);
+            switchgic::unmask([this, intid] {
+                writeBit(GICD_ISENABLER, intid);
+            });
+            IOSimpleLockUnlockEnableInterrupt(controllerLock, state);
+            return;
         }
     }
     switchgic::unmask([this, intid] {
-        if (licCovers(intid))
-            licWrite(licBank(intid), ICTLR_CPU_IER_SET, 1U << (intid % 32));
         writeBit(GICD_ISENABLER, intid);
     });
 }
@@ -653,9 +739,16 @@ void ArmGIC::suspend()
         savedTarget[i] = read32(GICD_ITARGETSR + i * 4);
     }
     for (uint32_t bank = 0; lic != nullptr && bank < kLicBanks; ++bank) {
-        savedLicEnable[bank] = licRead(bank, ICTLR_CPU_IER);
         savedLicClass[bank] = licRead(bank, ICTLR_CPU_IEP_CLASS);
+        savedLicEnable[bank] = licRead(bank, ICTLR_CPU_IER) | licEnabled[bank];
+        licWrite(bank, ICTLR_CPU_IER_CLR, 0xffffffffu);
     }
+    for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i) {
+        write32(GICD_ICENABLER + i * 4, 0xffffffffu);
+        write32(GICD_ICPENDR + i * 4, 0xffffffffu);
+    }
+    write32(GICD_CTLR, read32(GICD_CTLR) & ~1u);
+    OSSynchronizeIO();
 }
 
 void ArmGIC::resume()
@@ -663,12 +756,31 @@ void ArmGIC::resume()
     for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i)
         write32(GICD_ICENABLER + i * 4, 0xffffffffu);
     for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i)
-        write32(GICD_ICPENDR + i * 4, 0xffffffffu);
+        write32(GICD_ICPENDR + i * 4, ~(savedEnable[i] & edge[i]));
     for (uint32_t i = kFirstSpi / 16; i < intids / 16; ++i)
         write32(GICD_ICFGR + i * 4, savedConfig[i]);
-    for (uint32_t i = kFirstSpi / 4; i < intids / 4; ++i) {
+    for (uint32_t i = kFirstSpi / 4; i < intids / 4; ++i)
         write32(GICD_IPRIORITYR + i * 4, savedPriority[i]);
-        write32(GICD_ITARGETSR + i * 4, savedTarget[i]);
+    // Secondaries are still offline here; route shared SPIs to CPU0 until arm_gic_cpu_online() re-steers them.
+    for (uint32_t intid = kFirstSpi; intid < intids; ++intid) {
+        const uint8_t saved = static_cast<uint8_t>((savedTarget[intid / 4] >> ((intid % 4) * 8)) & 0xffu);
+        if (isPerCoreSpi(intid)) {
+            write8(GICD_ITARGETSR + intid, saved);
+            if (programmedTarget[intid] != 0)
+                programmedTarget[intid] = saved;
+            continue;
+        }
+        write8(GICD_ITARGETSR + intid, cpu0Target);
+        if (programmedTarget[intid] == 0)
+            continue;
+        programmedTarget[intid] = cpu0Target;
+        if (steering && (isFrame(intid) || steeredCpu(intid))) {
+            desiredTarget[intid] = 0;
+            setSteerPendingLocked(intid);
+        } else {
+            desiredTarget[intid] = cpu0Target;
+            clearSteerPendingLocked(intid);
+        }
     }
     for (uint32_t bank = 0; lic != nullptr && bank < kLicBanks; ++bank) {
         licWrite(bank, ICTLR_CPU_IEP_CLASS, savedLicClass[bank]);
@@ -677,25 +789,35 @@ void ArmGIC::resume()
     }
     for (uint32_t i = kFirstSpi / 32; i < intids / 32; ++i)
         write32(GICD_ISENABLER + i * 4, savedEnable[i]);
+    write32(GICD_CTLR, read32(GICD_CTLR) | 1u);
     OSSynchronizeIO();
 }
 
-// ArmCpu, when logical CPU `cpu` first takes interrupts: the kSteered lines made before it was up move to it.
 void ArmGIC::cpuOnline(uint32_t cpu)
 {
-    const uint8_t target = cpuTarget(cpu);
-    if (!target)
+    if (!steering)
         return;
-    for (const SteeredSpi &spi : kSteered) {
-        const uint32_t bit = 1U << (spi.intid % 32);
-        if (spi.cpu != cpu || spi.intid >= intids ||
-            !(__atomic_load_n(&steerPending[spi.intid / 32], __ATOMIC_RELAXED) & bit))
-            continue;
-        write8(GICD_ITARGETSR + spi.intid, target);
-        if ((__atomic_fetch_and(&steerPending[spi.intid / 32], ~bit, __ATOMIC_RELAXED) & bit) != 0u)
-            __atomic_fetch_sub(&anySteerPending, 1U, __ATOMIC_RELAXED);
+    const IOInterruptState state = IOSimpleLockLockDisableInterrupt(controllerLock);
+    const uint8_t target = cpuTarget(cpu);
+    bool changed = false;
+    if (target) {
+        for (const SteeredSpi &spi : kSteered) {
+            if (spi.cpu == cpu && spi.intid < intids && applySteerLocked(spi.intid, target))
+                changed = true;
+        }
     }
-    OSSynchronizeIO();
+    if (const uint8_t fTarget = frameTarget()) {
+        static constexpr uint32_t kFrameIntids[] = {
+            kDisplayAIntid, kDisplayBIntid, kGpuStallIntid, kGpuNonstallIntid, kHost1xSyncptIntid,
+        };
+        for (const uint32_t intid : kFrameIntids) {
+            if (intid < intids && applySteerLocked(intid, fTarget))
+                changed = true;
+        }
+    }
+    if (changed)
+        OSSynchronizeIO();
+    IOSimpleLockUnlockEnableInterrupt(controllerLock, state);
 }
 
 extern "C" void arm_gic_cpu_online(uint32_t cpu)
@@ -721,7 +843,7 @@ extern "C" void arm_gic_resume(void)
 
 extern "C" bool switch_gic_dispatch(uint32_t intid)
 {
-    ArmGIC *gic = __atomic_load_n(&gGic, __ATOMIC_RELAXED);
+    ArmGIC *gic = __atomic_load_n(&gGic, __ATOMIC_ACQUIRE);
     return (gic != nullptr) && gic->dispatchSpi(intid);
 }
 
@@ -734,7 +856,7 @@ int switch_check_after_ms(IOTimerEventSource *timer, uint32_t ms)
 
 bool switch_interrupts_ready()
 {
-    return ArmGIC::shared() != nullptr;
+    return __atomic_load_n(&gGic, __ATOMIC_ACQUIRE) != nullptr;
 }
 
 // A driver may start before ArmCpu has CPU0's interface up: it sleeps until ArmCpu publishes CPU0's target

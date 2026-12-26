@@ -1,4 +1,3 @@
-import Darwin
 import HWTestCore
 import HWTestKit
 import HWTestShared
@@ -18,16 +17,8 @@ struct CPUDfllLandingTest: HWTest {
     func run(_ context: TestContext) async throws -> Outcome {
         var landings: [[String: String]] = []
         for _ in 0 ..< DfllLanding.landings {
-            var run: Int32 = 1
-            guard sysctlbyname(Self.sysctl, nil, nil, &run, MemoryLayout<Int32>.size) == 0 else {
-                let error = errno
-                var metrics = Metrics()
-                metrics.set("sysctl", KernelSysctl.code(error))
-                return .skip(KernelSysctl.unreadable(Self.sysctl, error), metrics)
-            }
-            guard case .value(let line) = KernelSysctl.string(Self.sysctl) else {
-                return .skip(KernelSysctl.unreadable(Self.sysctl, errno), Metrics())
-            }
+            let read = KernelSysctl.trigger(Self.sysctl)
+            guard case .value(let line) = read else { return KernelSysctl.skipOutcome(Self.sysctl, read.error) }
             landings.append(KernelLine.fields(line))
         }
         let (checks, metrics) = DfllLanding.judge(landings: landings)

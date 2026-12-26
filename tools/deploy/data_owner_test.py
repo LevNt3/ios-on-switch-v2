@@ -11,13 +11,7 @@ from tools.install import card as cards, host
 
 ROOT_OWNED = data_owner.Owner(0, 0, 0o40755)
 MOBILE_OWNED = data_owner.Owner(501, 20, 0o40755)
-
-
-class Log:
-    def __call__(self, *parts: object) -> None:
-        pass
-
-    quiet = __call__
+Log = host.MemoryLog
 
 
 class DataOwnerTest(unittest.TestCase):

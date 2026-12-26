@@ -1,4 +1,3 @@
-import Darwin
 import HWTestCore
 import HWTestKit
 import HWTestShared
@@ -20,13 +19,9 @@ struct SocThermThrottleTest: HWTest {
 
     func run(_ context: TestContext) async throws -> Outcome {
         let read = KernelSysctl.string(Self.sysctl)
-        guard case .value(let line) = read else {
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(read.error))
-            return .skip(KernelSysctl.unreadable(Self.sysctl, read.error), metrics)
-        }
+        guard case .value(let line) = read else { return KernelSysctl.skipOutcome(Self.sysctl, read.error) }
         guard line != "down" else { return .fail("SOC_THERM is not up (\(Self.sysctl) reads down)") }
-        let fields = Self.fields(line)
+        let fields = KernelLine.fields(line)
         var metrics = Metrics()
         for key in Self.reported { metrics.set(key, fields[key] ?? "-") }
         return .judged(
@@ -47,14 +42,5 @@ struct SocThermThrottleTest: HWTest {
                 ("SOC_THERM drives no GPU throttle now", fields["gpu_depth"] == "0"),
             ], metrics
         )
-    }
-
-    static func fields(_ line: String) -> [String: String] {
-        var fields: [String: String] = [:]
-        for token in line.split(separator: " ") {
-            let pair = token.split(separator: "=", maxSplits: 1)
-            if pair.count == 2 { fields[String(pair[0])] = String(pair[1]) }
-        }
-        return fields
     }
 }

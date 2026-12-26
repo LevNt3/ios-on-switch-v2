@@ -109,20 +109,16 @@ enum X1JobBoundaryProbe {
         )
         let observable = judged.cells.contains { !(judged.tallies[$0]?["entry_none"]?.clean ?? true) }
         finding.metrics.set("observable", observable ? 1 : 0)
-        let unguarded = judged.cells.compactMap { cell in
-            judged.tallies[cell]?["entry_none"].map { "\(cell):\($0.trials):\($0.mismatchedTrials)" }
-        }
-        finding.metrics.set("entry_none_cells", unguarded.joined(separator: ","))
+        finding.metrics.set("entry_none_cells", judged.cellSummary("entry_none"))
         if !observable {
             finding.note = "unobservable: entry_none never differed, so no entry form can be judged here"
         }
-        let injob = judged.cells.compactMap { judged.tallies[$0]?["injob_none"] }
-        finding.metrics.set("injob_none_mismatched_trials", injob.map(\.mismatchedTrials).reduce(0, +))
+        finding.metrics.set("injob_none_mismatched_trials", judged.totalMismatched("injob_none"))
         if judged.failed("rule", none: "entry_none") > 0 {
             finding.verdict = .fail
             finding.note = "production's entry read other texels than today's"
         }
-        let controlWrong = judged.cells.compactMap { judged.tallies[$0]?["control"]?.mismatchedTrials }.reduce(0, +)
+        let controlWrong = judged.totalMismatched("control")
         finding.metrics.set("control_mismatched_trials", controlWrong)
         if controlWrong > 0 {
             finding.verdict = .inconclusive

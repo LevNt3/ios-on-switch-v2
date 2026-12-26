@@ -39,6 +39,9 @@ int switch_battery_describe_otg(char *buffer, size_t size);
 // The fuel gauge's average current at its last reading, mA (positive = charging; INT32_MIN before a reading), and in
 // *external (may be NULL) whether external power was in. Any context.
 int switch_battery_avg_ma(bool *external);
+// External power comes in as of the last reading: not our boost's, its input not off (Hi-Z, powerd's DisableInflow).
+// A change calls switch_thermal_dock_changed. Any context.
+bool switch_battery_power_in(void);
 
 // The battery temperature (MAX17050 TEMP, the pack's thermistor) in m C and when it was read (mach absolute time), for
 // thermalmonitord's battery sensors (drivers/SwitchPower/SwitchSensors.cpp). Kept current by the gauge's temperature
@@ -51,6 +54,11 @@ int switch_battery_temperature(int *milli_c, unsigned long long *at);
 // charge-zone change; after the wake, a re-read restores the normal windows. Thread context, I2C up.
 void switch_battery_suspend(void);
 void switch_battery_resume(void);
+void switch_battery_shutdown(void);
+void switch_battery_flush_nvram(void);
+// After SC7, I2C up: the gauge's critical low-battery threshold raised this wake (its ALRT, PMC wake 27). Thread
+// context; false when the gauge does not answer (one line).
+bool switch_battery_wake_critical(void);
 
 // The gauge right before and right after SC7, for SwitchSuspend's drain line, and for the power stats line: QH (the
 // coulomb counter's upper word, SWITCH_BATTERY_QH_UAH per count), AvgCurrent and Current in mA (positive = charging),

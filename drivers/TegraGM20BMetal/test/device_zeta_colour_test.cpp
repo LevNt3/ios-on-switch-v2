@@ -18,26 +18,14 @@ using gm20b::StencilSample;
 
 constexpr uint32_t kD32S8 = 260, kS8 = 253, kSide = 64;
 
-struct Method {
-    uint32_t subchannel, method, value;
-};
+using Method = kernel_model::Method;
 
-// `words`' methods in order (INC, NON_INC, ONE_INC and IMMD headers)
 std::vector<Method> methods(const std::vector<uint32_t> &words)
 {
     std::vector<Method> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                       method = (h & 0xfff) << 2;
-        if (op == 4) {
-            out.push_back({subc, method, count});
-            continue;
-        }
-        if (op != 1 && op != 3 && op != 5)
-            continue;
-        for (uint32_t k = 0; k < count && i < words.size(); k++, i++)
-            out.push_back({subc, method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), words[i]});
-    }
+    kernel_model::forEachPushMethod(words.data(), words.size(), [&](uint32_t subc, uint32_t m, uint32_t v) {
+        out.push_back({subc, m, v});
+    });
     return out;
 }
 
@@ -64,10 +52,10 @@ struct Event {
 std::vector<Event> events(const std::vector<Method> &m)
 {
     std::vector<Event> out;
-    uint32_t hi[2] = {}, ctHi = 0;
+    uint32_t hi[2] = {}, ctHi = 0, length = 0;
     uint64_t in = 0, outVa = 0;
     for (const Method &x : m) {
-        if (x.subchannel == gm20b::SUBC_COPY) {
+        if (x.subc == gm20b::SUBC_COPY) {
             if (x.method == NVB0B5_OFFSET_IN_UPPER)
                 hi[0] = x.value;
             else if (x.method == NVB0B5_OFFSET_IN_LOWER)
@@ -76,11 +64,13 @@ std::vector<Event> events(const std::vector<Method> &m)
                 hi[1] = x.value;
             else if (x.method == NVB0B5_OFFSET_OUT_LOWER)
                 outVa = uint64_t(hi[1]) << 32 | x.value;
-            else if (x.method == NVB0B5_LAUNCH_DMA)
+            else if (x.method == NVB0B5_LINE_LENGTH_IN)
+                length = x.value;
+            else if (x.method == NVB0B5_LAUNCH_DMA && length)
                 out.push_back({Event::Copy, in, outVa});
             continue;
         }
-        if (x.subchannel != gm20b::SUBC_3D)
+        if (x.subc != gm20b::SUBC_3D)
             continue;
         if (x.method == NVB197_SET_COLOR_TARGET_A(0))
             ctHi = x.value;
@@ -104,13 +94,14 @@ protected:
         ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
         for (uint32_t format : {kD32S8, kS8})
             for (uint32_t samples : {1u, 4u})
-                ASSERT_NE(state(format, samples), nullptr) << format << " " << samples;
+                ASSERT_NE(state(format, samples, StencilSample::Zero), nullptr) << format << " " << samples;
+        ASSERT_NE(state(kD32S8, 4u, StencilSample::LeastDepth), nullptr);
     }
 
-    // The pack's state of the route into `format` from `samples` samples (sample 0), its write mask the pack line's
-    gm20b::Pipeline *state(uint32_t format, uint32_t samples)
+    // The pack's state of the route into `format` from `samples` samples, its write mask the pack line's
+    gm20b::Pipeline *state(uint32_t format, uint32_t samples, StencilSample pick)
     {
-        const char *name = gm20b::stencilColourState(format, samples, StencilSample::Zero);
+        const char *name = gm20b::stencilColourState(format, samples, pick);
         gm20b::RuntimeRecord r;
         r.keyString = std::string("samples=1 c0=") + std::to_string(gm20b::zetaColourFormat(format)) + " ds=0/0 ";
         for (gm20b::CapturedProgram &p : r.programs) {
@@ -162,11 +153,12 @@ protected:
             why);
     }
 
-    std::vector<Event> resolve(gm20b::Texture &into, gm20b::Texture &from, std::string *why)
+    std::vector<Event> resolve(gm20b::Texture &into, gm20b::Texture &from, std::string *why,
+                               StencilSample pick = StencilSample::Zero)
     {
         return plane(
             [&](gm20b::CommandBuffer &cb, const char **refused) {
-                return cb.stencilResolve(into, from, StencilSample::Zero, kSide, kSide, refused);
+                return cb.stencilResolve(into, from, pick, kSide, kSide, refused);
             },
             why);
     }
@@ -246,14 +238,47 @@ TEST_F(DeviceZetaColour, APreparedSourceKeepsTheOwnersTurnCopyCommandsAndHeader)
     }
 }
 
-TEST_F(DeviceZetaColour, AStencilResolveRendersThroughAPoolImageTheCopyEngineMoves)
+TEST_F(DeviceZetaColour, ADepthPickedStencilResolveRendersThroughAPoolImageEvenWhenCompressed)
 {
-    for (uint32_t format : {kD32S8, kS8}) {
-        gm20b::Texture from = zeta(format, 4), into = zeta(format, 1);
+    for (const bool compressed : {false, true}) {
+        gm20b::Texture from = zeta(kD32S8, 4), into = zeta(kD32S8, 1);
+        into.comptags = compressed;
         std::string why;
-        const std::vector<Event> ev = resolve(into, from, &why);
-        ASSERT_FALSE(ev.empty()) << format << ": " << why;
-        expectPoolImage(ev, into.va, format == kS8 ? "s8 resolve" : "d32s8 resolve");
+        const std::vector<Event> ev = resolve(into, from, &why, StencilSample::LeastDepth);
+        ASSERT_FALSE(ev.empty()) << compressed << ": " << why;
+        expectPoolImage(ev, into.va, compressed ? "compressed d32s8 min resolve" : "d32s8 min resolve");
+    }
+}
+
+TEST_F(DeviceZetaColour, AFixedSampleStencilResolveRunsOnTheCopyEngineWithZeroDraws)
+{
+    const struct {
+        uint32_t fromFormat, intoFormat, samples;
+        StencilSample pick;
+        size_t expectedCopies;
+    } cases[] = {
+        {kD32S8, kD32S8, 2, StencilSample::Zero, 1}, {kD32S8, kD32S8, 2, StencilSample::Last, 1},
+        {kS8, kS8, 2, StencilSample::Zero, 1},       {kS8, kS8, 2, StencilSample::Last, 1},
+        {kD32S8, kS8, 2, StencilSample::Zero, 2},    {kD32S8, kD32S8, 4, StencilSample::Zero, 2},
+        {kD32S8, kD32S8, 4, StencilSample::Last, 2}, {kS8, kS8, 4, StencilSample::Zero, 2},
+        {kD32S8, kS8, 4, StencilSample::Zero, 2},    {kD32S8, kS8, 4, StencilSample::Last, 2},
+    };
+
+    for (const auto &c : cases) {
+        gm20b::Texture from = zeta(c.fromFormat, c.samples), into = zeta(c.intoFormat, 1);
+        std::string why;
+        const std::vector<Event> ev = resolve(into, from, &why, c.pick);
+        ASSERT_FALSE(ev.empty()) << c.fromFormat << "->" << c.intoFormat << " " << c.samples << "x: " << why;
+        std::vector<Event> copies;
+        for (const Event &e : ev) {
+            EXPECT_NE(e.kind, Event::Draw) << "CE stencil resolve must emit zero 3D draws";
+            EXPECT_NE(e.kind, Event::Target) << "CE stencil resolve must bind zero 3D targets";
+            if (e.kind == Event::Copy)
+                copies.push_back(e);
+        }
+        ASSERT_EQ(copies.size(), c.expectedCopies) << c.fromFormat << "->" << c.intoFormat << " " << c.samples << "x";
+        EXPECT_EQ(copies.front().a, from.va);
+        EXPECT_EQ(copies.back().b, into.va);
     }
 }
 

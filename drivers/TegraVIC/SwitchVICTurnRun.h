@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "TegraVIC.h"
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 #include <IOKit/IOUserClient.h>
 #include "TegraVICRequest.h"
 #include "TegraVICSurface.h"
@@ -23,7 +23,8 @@ struct SwitchVICTurnCounters {
 
 void switch_vic_turn_request_seen(const TegraVICRequest &request, const TegraVICSurfaceDesc &source,
                                   const TegraVICSurfaceDesc &destination, int pid);
-// In the requesting process's context.
+bool switch_vic_is_backboardd();
+uint8_t switch_vic_turn_origin_cached(bool isBackboardd, int pid);
 uint8_t switch_vic_turn_origin(int pid);
 void switch_vic_turn_count(uint8_t origin, bool submitted, bool turned, bool eventTurn, uint64_t ticks);
 extern "C" void switch_vic_turn_counters(SwitchVICTurnCounters *out);

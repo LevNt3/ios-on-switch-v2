@@ -1,20 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "tx_timing.h"
+#include "test_support.h"
 
 volatile uint32_t switch_timing_test_results[27];
 static uint8_t switch_frame[112], switch_before[112];
 
-#define SWITCH_REQUIRE(condition) \
-    do {                          \
-        if (!(condition))         \
-            return __LINE__;      \
-    } while (0)
-
-static void switch_store32(uint8_t *bytes, uint32_t value)
-{
-    for (unsigned index = 0; index < 4; ++index)
-        bytes[index] = value >> (index * 8);
-}
+#define switch_store32 switch_a3_wr32
 
 struct switch_timing_case {
     unsigned build_tu, submit_us, expiry_us;
@@ -23,11 +14,8 @@ struct switch_timing_case {
 };
 
 static const struct switch_timing_case switch_delays[] = {
-    {4, 42000, 70000, 41, 23, 0, 0xfe, 1},
-    {4, 16384, 70000, 16, 48, 0, 0xfd, 1},
-    {63, 65300, 70000, 63, 1, 0, 0xff, 1},
-    {63, 65536, 70000, 0, 0, 0, 0, -1},
-    {4, 8192, 9000, 8, 56, 8, 0xfc, 1},
+    {4, 42000, 70000, 41, 23, 0, 0xfe, 1}, {4, 16384, 70000, 16, 48, 0, 0xfd, 1}, {63, 65300, 70000, 63, 1, 0, 0xff, 1},
+    {63, 65536, 70000, 0, 0, 0, 0, -1},    {4, 8192, 9000, 8, 56, 8, 0xfc, 1},
 };
 
 static uint32_t switch_test_timing(unsigned variant)

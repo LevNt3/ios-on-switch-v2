@@ -64,11 +64,12 @@ struct FramebufferFetchDepthScene: GPUScene {
         let before = GM20BFacade.counters(of: gpu.device)
         let timing = try await gpu.run { commands in
             func pass(clear: Bool) -> MTLRenderPassDescriptor {
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = clear ? .clear : .load
-                pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-                pass.colorAttachments[0].storeAction = samples == 1 ? .store : .storeAndMultisampleResolve
+                let pass = GPU.pass(
+                    target,
+                    load: clear ? .clear : .load,
+                    store: samples == 1 ? .store : .storeAndMultisampleResolve,
+                    clear: GPU.black
+                )
                 if samples > 1 { pass.colorAttachments[0].resolveTexture = resolved }
                 pass.depthAttachment.texture = depth
                 pass.depthAttachment.loadAction = clear ? .clear : .load

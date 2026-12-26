@@ -3,6 +3,7 @@
 // One cache per queue; nothing in it is shared, so it takes no lock.
 #pragma once
 #include "plan_lower.h"
+#include "plan_template.h"
 #include "plan_validate.h"
 #include <cstddef>
 #include <list>
@@ -14,6 +15,8 @@ struct Plan {
     Built built;
     Finding finding;
     std::vector<EmitOp> ops;  // lowered with no instruction-cache invalidate; the job adds it (JobContext)
+    uint32_t hitCount = 0;
+    CompiledTemplate compiled;
 };
 
 class PlanCache {
@@ -34,6 +37,11 @@ public:
         return plans_;
     }
 
+    uint64_t templateCompiles() const
+    {
+        return templateCompiles_;
+    }
+
     size_t size() const
     {
         return entries_.size();
@@ -45,7 +53,7 @@ private:
     size_t capacity_;
     std::list<Entry> lru_;
     std::unordered_map<uint64_t, std::list<Entry>::iterator> entries_;
-    uint64_t hits_ = 0, plans_ = 0;
+    uint64_t hits_ = 0, plans_ = 0, templateCompiles_ = 0;
 };
 
 }  // namespace gm20b::plan

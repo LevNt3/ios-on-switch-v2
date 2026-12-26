@@ -37,6 +37,10 @@ void switch_recorder_count_taken(void);
 uint64_t switch_recorder_expected(void);
 void switch_recorder_expect_done(uint64_t tid);
 
+/* sample.c */
+uint32_t switch_recorder_period_us_get(void);
+int switch_recorder_period_us_set(uint32_t period_us);
+
 /* capture.c */
 bool switch_recorder_capture_init(void);
 void switch_recorder_capture_call(void *p0, void *p1);

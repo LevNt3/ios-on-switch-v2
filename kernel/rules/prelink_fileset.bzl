@@ -11,10 +11,16 @@ The selected kind's declared sites (kits/SwitchABI/sites.py) are written into th
 checked first.
 """
 
-load("@xcode//:defs.bzl", "DEVELOPER_DIR")
+load("@xcode//:defs.bzl", "DEVELOPER_DIR", "XCODE_TOOLCHAIN")
 load("//ipsw:ipsw.bzl", "IpswInfo")
 load(":common.bzl", "XCODE_EXECUTION")
 load(":kernel.bzl", "KernelObjectsInfo")
+
+_BASE_ENV = {
+    "LC_ALL": "C",
+    "PATH": "/usr/bin:/bin",
+    "TZ": "UTC",
+}
 
 def _kernel_prelink_fileset_impl(ctx):
     stem = ctx.attr.out[:-len(".macho")]
@@ -23,35 +29,114 @@ def _kernel_prelink_fileset_impl(ctx):
     names = ctx.actions.declare_file(stem + ".names.json")
     lists = ctx.attr.kernel[KernelObjectsInfo]
     kernel = lists.objects[0]
-    args = ctx.actions.args()
-    args.add("--kernel", kernel)
-    args.add_all({r: True for r in ctx.attr.base_roots + lists.prelink}.keys(), before_each = "--root")
-    args.add_all(lists.cuts, before_each = "--cut")
-    args.add_all(lists.deferred, before_each = "--defer")
-    args.add("--kernelcache", ctx.file.kernelcache)
-    args.add("--kernelcache-17", ctx.file.kernelcache_17)
-    args.add("--arm64e", ctx.executable._arm64e)
-    args.add("--ipsw", ctx.executable._ipsw)
-    args.add("--symbolsets", ctx.file.symbolsets)
+    roots = {r: True for r in ctx.attr.base_roots + lists.prelink}.keys()
+    kind = ctx.attr._ipsw_kind[IpswInfo].kind
     xnu_signatures = [f for f in ctx.files.signatures if f.basename == "xnu.json"]
     if len(xnu_signatures) != 1:
         fail("signatures must hold exactly one xnu.json")
-    args.add("--signatures", xnu_signatures[0])
-    args.add("--slide=" + ctx.attr.slide)
-    args.add("--kind=" + ctx.attr._ipsw_kind[IpswInfo].kind)
-    args.add_all(ctx.files.sites, before_each = "--sites")
-    args.add("--out", out)
-    args.add("--report", report)
-    args.add("--names", names)
+
+    cpp26 = ctx.actions.declare_file(stem + ".index.cpp26.json")
+    symbols = ctx.actions.declare_file(stem + ".index.symbols.json")
+    kc17_index = ctx.actions.declare_file(stem + ".index.kc17.json")
+    kc26_index = ctx.actions.declare_file(stem + ".index.kc26.json")
+    index_args = ctx.actions.args()
+    index_args.add("index")
+    index_args.add("--kernelcache", ctx.file.kernelcache)
+    index_args.add("--kernelcache-17", ctx.file.kernelcache_17)
+    index_args.add("--ipsw", ctx.executable._ipsw)
+    index_args.add("--signatures", xnu_signatures[0])
+    index_args.add("--out-cpp", cpp26)
+    index_args.add("--out-symbols", symbols)
+    index_args.add("--out-kc17", kc17_index)
+    index_args.add("--out-kc26", kc26_index)
     ctx.actions.run(
         executable = ctx.executable._prelink,
-        arguments = [args],
-        inputs = [kernel, ctx.file.kernelcache, ctx.file.kernelcache_17, ctx.file.symbolsets] + ctx.files._signature_tree +
-                 ctx.files.sites,
-        tools = [ctx.executable._arm64e, ctx.executable._ipsw],
+        arguments = [index_args],
+        inputs = [ctx.file.kernelcache, ctx.file.kernelcache_17] + ctx.files._signature_tree,
+        tools = [ctx.executable._ipsw],
+        outputs = [cpp26, symbols, kc17_index, kc26_index],
+        env = _BASE_ENV,
+        mnemonic = "KernelPrelinkFilesetIndex",
+        progress_message = "Indexing fileset kernelcache for %{label}",
+        execution_requirements = {"requires-darwin": ""},
+    )
+
+    closure = ctx.actions.declare_file(stem + ".translate.closure.json")
+    translated_text = ctx.actions.declare_file(stem + ".translate.text.bin")
+    translated_stubs = ctx.actions.declare_file(stem + ".translate.stubs.bin")
+    translate_meta = ctx.actions.declare_file(stem + ".translate.meta.json")
+    translated_fixups = ctx.actions.declare_file(stem + ".translate.fixups.bin")
+    translate_args = ctx.actions.args()
+    translate_args.add("translate")
+    translate_args.add("--kernelcache", ctx.file.kernelcache)
+    translate_args.add("--arm64e", ctx.executable._arm64e)
+    translate_args.add("--kind=" + kind)
+    translate_args.add_all(ctx.files.sites, before_each = "--sites")
+    translate_args.add_all(roots, before_each = "--root")
+    translate_args.add_all(lists.cuts, before_each = "--cut")
+    translate_args.add("--out-closure", closure)
+    translate_args.add("--out-text", translated_text)
+    translate_args.add("--out-stubs", translated_stubs)
+    translate_args.add("--out-meta", translate_meta)
+    translate_args.add("--out-fixups", translated_fixups)
+    ctx.actions.run(
+        executable = ctx.executable._prelink,
+        arguments = [translate_args],
+        inputs = [ctx.file.kernelcache] + ctx.files.sites,
+        tools = [ctx.executable._arm64e],
+        outputs = [closure, translated_text, translated_stubs, translate_meta, translated_fixups],
+        env = _BASE_ENV,
+        mnemonic = "KernelPrelinkFilesetTranslate",
+        progress_message = "Translating fileset kernelcache kexts for %{label}",
+    )
+
+    apply_args = ctx.actions.args()
+    apply_args.add("apply")
+    apply_args.add("--kernel", kernel)
+    apply_args.add("--kernelcache", ctx.file.kernelcache)
+    apply_args.add("--arm64e", ctx.executable._arm64e)
+    apply_args.add("--symbolsets", ctx.file.symbolsets)
+    apply_args.add("--cpp", cpp26)
+    apply_args.add("--symbols", symbols)
+    apply_args.add("--kc17-index", kc17_index)
+    apply_args.add("--kc26-index", kc26_index)
+    apply_args.add("--closure", closure)
+    apply_args.add("--translated-text", translated_text)
+    apply_args.add("--translated-stubs", translated_stubs)
+    apply_args.add("--translate-meta", translate_meta)
+    apply_args.add("--translated-fixups", translated_fixups)
+    apply_args.add("--slide=" + ctx.attr.slide)
+    apply_args.add_all(roots, before_each = "--root")
+    apply_args.add_all(lists.cuts, before_each = "--cut")
+    apply_args.add_all(lists.deferred, before_each = "--defer")
+    apply_args.add("--kind=" + kind)
+    apply_args.add_all(ctx.files.sites, before_each = "--sites")
+    apply_args.add("--nm=" + XCODE_TOOLCHAIN + "/nm")
+    apply_args.add("--out", out)
+    apply_args.add("--report", report)
+    apply_args.add("--names", names)
+    ctx.actions.run(
+        executable = ctx.executable._prelink,
+        arguments = [apply_args],
+        inputs = [
+            kernel,
+            ctx.file.kernelcache,
+            ctx.file.symbolsets,
+            cpp26,
+            symbols,
+            kc17_index,
+            kc26_index,
+            closure,
+            translated_text,
+            translated_stubs,
+            translate_meta,
+            translated_fixups,
+            ctx.file._xcode_identity,
+        ] + ctx.files.sites,
+        tools = [ctx.executable._arm64e],
         outputs = [out, report, names],
-        env = {"DEVELOPER_DIR": DEVELOPER_DIR},
-        mnemonic = "KernelPrelinkFileset",
+        env = dict(_BASE_ENV, DEVELOPER_DIR = DEVELOPER_DIR),
+        mnemonic = "KernelPrelinkFilesetApply",
         progress_message = "Prelinking the fileset kernelcache's kexts into %{label}",
         execution_requirements = XCODE_EXECUTION,
     )
@@ -78,5 +163,6 @@ kernel_prelink_fileset = rule(
         # it names half the functions and the prelink refuses its GOT bindings. Only a remote worker, whose inputs are
         # the declared files, showed it: in the sandbox, xnu.json's link led into the whole repository.
         "_signature_tree": attr.label(default = "@symbolicator//:kernel", allow_files = True),
+        "_xcode_identity": attr.label(default = "@xcode//:identity", allow_single_file = True),
     },
 )

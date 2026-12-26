@@ -22,7 +22,10 @@
 #include <stdarg.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
+#include "../../diagnostics/switch/SwitchPowerTrail.h"
+#include "../../kits/SwitchBootArgs/SwitchBootArgs.h"
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "../../kits/SwitchTime/SwitchTime.h"
 #include "../SwitchSuspend/SwitchWake.h"
 #include "TegraGM20BGpu.h"
 #include "SwitchGpuPackImage.h"
@@ -34,8 +37,6 @@
 #include "shim/include/switch_tiled_cache.h"
 
 extern "C" {
-// NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
-boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
 // NOLINTNEXTLINE(readability-redundant-declaration): not every kernel configuration's headers declare it
 kern_return_t OSKextLoadKextWithIdentifier(const char *kextIdentifier);
 int nvxnu_trace_paced(void);  // shim/xnu_glue.cpp
@@ -293,8 +294,7 @@ void bringup(void *arg, wait_result_t)
 
 bool gpuDisabled()
 {
-	unsigned off = 0;
-	return (PE_parse_boot_argn("switch-no-gpu", &off, sizeof(off)) != 0) && (off != 0u);
+	return switch_boot_flag("switch-no-gpu");
 }
 }  // namespace
 
@@ -314,28 +314,22 @@ extern "C" int tegra_gm20b_bringup_busy(void)
 
 extern "C" int switch_tiled_cache_on(void)
 {
-	unsigned off = 0;
-	return static_cast<int>(
-		(PE_parse_boot_argn("switch-no-tiled-cache", &off, sizeof(off)) == 0) ||
-		(off == 0u));
+	return static_cast<int>(!switch_boot_flag("switch-no-tiled-cache"));
 }
 
 extern "C" uint32_t switch_nvn_golden_skipped(void)
 {
-	unsigned skipped = 0;
 #if DEVELOPMENT || DEBUG
-	if (!PE_parse_boot_argn("switch-no-nvn-golden", &skipped, sizeof(skipped)))
-		skipped = 0;
+	return switch_boot_u32("switch-no-nvn-golden", 0);
+#else
+	return 0;
 #endif
-	return skipped;
 }
 
 extern "C" int switch_gpu_compression_on(void)
 {
 	static bool logged = false;
-	unsigned off = 0;
-	const bool on = (PE_parse_boot_argn("switch-no-gpu-compression", &off, sizeof(off)) == 0) ||
-			(off == 0u);
+	const bool on = !switch_boot_flag("switch-no-gpu-compression");
 	if (!on && !__atomic_exchange_n(&logged, true, __ATOMIC_RELAXED))
 		IOLog("tegra-gm20b: compression off (switch-no-gpu-compression)\n");
 	return static_cast<int>(on);
@@ -352,11 +346,25 @@ extern "C" void tgm_journal_impl(const char *fmt, ...)
 	switch_power_journal("%s", line);
 }
 
+extern "C" void tgm_journal_flush_impl(void)
+{
+	switch_power_journal_flush(true);
+}
+
+extern "C" void tgm_trail_impl(const char *fmt, ...)
+{
+	char line[64];
+	va_list ap;  // NOLINT(cppcoreguidelines-init-variables): va_start initializes it
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	switch_power_trail("%s", line);
+}
 #endif
 
 extern "C" void tegra_gm20b_suspend(void)
 {
-	if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) || tgm_shutting_down())
 		return;
 	waitBringup();
 	IOLockLock(gRailLock);
@@ -365,13 +373,16 @@ extern "C" void tegra_gm20b_suspend(void)
 	if (!gRailSC7Held)
 		tgm_sleep();
 	IOLockUnlock(gRailLock);
+	thread_call_cancel_wait(gRailHoldCall);
+	thread_call_cancel_wait(gRailCall);
 }
 
 extern "C" void tegra_gm20b_resume(void)
 {
-	if (!__atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE))
+	if (!__atomic_load_n(&gSleeping, __ATOMIC_ACQUIRE) || tgm_shutting_down())
 		return;
 	IOLockLock(gRailLock);
+	tgm_trail("gpu wake: lock held=%d", gRailSC7Held);
 	if (gRailSC7Held) {
 		tgm_rail_sc7_release();
 	} else {
@@ -380,8 +391,24 @@ extern "C" void tegra_gm20b_resume(void)
 	gRailSC7Held = 0;
 	__atomic_store_n(&gSleeping, 0, __ATOMIC_RELEASE);
 	IOLockUnlock(gRailLock);
+	tgm_trail("gpu wake: thermal_gpu_ready");
 	switch_thermal_gpu_ready();
-	thread_call_enter(gRailCall);
+	if (!tgm_shutting_down())
+		thread_call_enter(gRailCall);
+	tgm_trail("gpu wake: done");
+}
+
+extern "C" int tgm_rail_shutdown_begin(void)
+{
+	if (!__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE))
+		return 0;
+	waitBringup();
+	IOLockLock(gRailLock);
+	__atomic_store_n(&gSleeping, 1, __ATOMIC_RELEASE);
+	IOLockUnlock(gRailLock);
+	thread_call_cancel_wait(gRailHoldCall);
+	thread_call_cancel_wait(gRailCall);
+	return 1;
 }
 
 namespace
@@ -391,16 +418,19 @@ namespace
 void railMove(thread_call_param_t, thread_call_param_t)
 {
 	IOLockLock(gRailLock);
+	if (tgm_shutting_down()) {
+		IOLockUnlock(gRailLock);
+		return;
+	}
 	const bool up = tgm_railed() == 0;
 	const bool expected = __atomic_exchange_n(&gRailExpected, 0, __ATOMIC_ACQ_REL) != 0;
 	const bool displayOn = __atomic_load_n(&gRailDisplayOn, __ATOMIC_ACQUIRE) != 0;
 	const bool idle = tgm_idle_now() != 0;
 	uint64_t heldUntil = 0;
 	const uint64_t hold = tgm_rail_hold_ns(__atomic_load_n(&gRailDemands, __ATOMIC_ACQUIRE));
-	if (hold) {
-		nanoseconds_to_absolutetime(hold, &heldUntil);
-		heldUntil += __atomic_load_n(&gRailDemandAt, __ATOMIC_ACQUIRE);
-	}
+	if (hold)
+		heldUntil = switch_abs_from_ns(hold) +
+			    __atomic_load_n(&gRailDemandAt, __ATOMIC_ACQUIRE);
 	const bool held = heldUntil > mach_absolute_time();
 	const enum tgm_rail_move move = tgm_rail_next(
 		static_cast<int>(up), static_cast<int>(displayOn || expected),
@@ -418,7 +448,7 @@ void railMove(thread_call_param_t, thread_call_param_t)
 	IOLockUnlock(gRailLock);
 	if (__atomic_exchange_n(&gRailMoved, 0, __ATOMIC_ACQ_REL))
 		switch_thermal_gpu_ready();
-	if (move == TGM_RAIL_STAY && up && !displayOn && idle && held)
+	if (move == TGM_RAIL_STAY && up && !displayOn && idle && held && !tgm_shutting_down())
 		thread_call_enter_delayed(gRailHoldCall, heldUntil);
 }
 }  // namespace
@@ -428,15 +458,20 @@ extern "C" void tegra_gm20b_display_power(bool on)
 	if (!on)
 		__atomic_store_n(&gRailDemands, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&gRailDisplayOn, on ? 1 : 0, __ATOMIC_RELEASE);
-	if (gRailCall)
+	if (gRailCall && !tgm_shutting_down())
 		thread_call_enter(gRailCall);
+}
+
+extern "C" int tgm_display_is_on(void)
+{
+	return __atomic_load_n(&gRailDisplayOn, __ATOMIC_RELAXED);
 }
 
 // SwitchWake: a wake source fired with the panel off (power key, Joy-Con Home, ...). The panel's half-second power-up
 // follows only if iOS decides to wake; a GPU brought up for nothing goes back down once idle.
 extern "C" void tegra_gm20b_display_expected(void)
 {
-	if (!gRailCall || __atomic_load_n(&gRailDisplayOn, __ATOMIC_ACQUIRE))
+	if (!gRailCall || tgm_shutting_down() || __atomic_load_n(&gRailDisplayOn, __ATOMIC_ACQUIRE))
 		return;
 	__atomic_store_n(&gRailExpected, 1, __ATOMIC_RELEASE);
 	thread_call_enter(gRailCall);
@@ -477,13 +512,14 @@ extern "C" void tgm_rail_moved(int demand)
 	}
 	__atomic_sub_fetch(&gRailMoving, 1, __ATOMIC_ACQ_REL);
 	__atomic_store_n(&gRailMoved, 1, __ATOMIC_RELEASE);
-	if (gRailCall)
+	if (gRailCall && !tgm_shutting_down())
 		thread_call_enter(gRailCall);
 }
 
 extern "C" void tgm_rail_idle(void)
 {
-	if (gRailCall && !__atomic_load_n(&gRailDisplayOn, __ATOMIC_ACQUIRE))
+	if (gRailCall && !tgm_shutting_down() &&
+	    !__atomic_load_n(&gRailDisplayOn, __ATOMIC_ACQUIRE))
 		thread_call_enter(gRailCall);
 }
 

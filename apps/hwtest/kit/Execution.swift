@@ -49,6 +49,8 @@ extension Suite {
         let outcome: Outcome
         do {
             outcome = try await withTimeout(test.timeout) { try await test.run(context) }
+        } catch let skip as TestSkip {
+            outcome = .skip(skip.description, skip.metrics)
         } catch let timeout as TimedOut {
             var metrics = Metrics()
             metrics.set(timedOutKey, true)

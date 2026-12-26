@@ -24,42 +24,20 @@ struct VertexOnlyStateTest: HWTest {
         return try gpu.device.makeRenderPipelineState(descriptor: descriptor)
     }
 
-    func depthState(_ device: MTLDevice) -> MTLDepthStencilState {
-        let descriptor = MTLDepthStencilDescriptor()
-        descriptor.depthCompareFunction = .less
-        descriptor.isDepthWriteEnabled = true
-        let face = MTLStencilDescriptor()
-        face.stencilCompareFunction = .always
-        face.depthStencilPassOperation = .replace
-        descriptor.frontFaceStencil = face
-        descriptor.backFaceStencil = face
-        return device.makeDepthStencilState(descriptor: descriptor)!
-    }
-
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let before = GM20BFacade.counters(of: gpu.device)
         let size = 64
         let color = try gpu.texture(.rgba8Unorm, size, size)
         let depth = try gpu.texture(.depth32Float_stencil8, size, size, usage: [.renderTarget])
         let drawn = try vertexOnly(gpu, rasterize: true)
         let unrasterized = try vertexOnly(gpu, rasterize: false)
-        let depthStencil = depthState(gpu.device)
+        let depthStencil = try gpu.stencilState(compare: .always, pass: .replace, depthCompare: .less, depthWrite: true)
         let path = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1)
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .store
-            pass.stencilAttachment.texture = depth
-            pass.stencilAttachment.loadAction = .clear
-            pass.stencilAttachment.clearStencil = 0
-            pass.stencilAttachment.storeAction = .store
+            let pass = GPU.pass(
+                color, clear: MTLClearColor(red: 0, green: 1, blue: 0, alpha: 1),
+                depth: depth, clearDepth: 1, stencil: depth, clearStencil: 0
+            )
             let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
             encoder.setDepthStencilState(depthStencil)
             encoder.setStencilReferenceValue(1)

@@ -17,9 +17,11 @@ struct HostFlightPlatform {
     std::atomic<uint32_t> syncptVal{100};
     std::atomic<bool> lockHeld{false};
     bool suspendedVal = false;
+    bool suspendingVal = false;
     bool wedgedVal = false;
     std::function<int(uint32_t)> onBoundedWait;
     std::function<int(uint32_t)> onStalled;
+    std::vector<std::pair<void *, void *>> retiredDirect;
 
     void lock() __attribute__((no_thread_safety_analysis))
     {
@@ -62,6 +64,11 @@ struct HostFlightPlatform {
         return suspendedVal;
     }
 
+    bool suspending() const
+    {
+        return suspendingVal;
+    }
+
     bool wedged() const
     {
         return wedgedVal;
@@ -80,6 +87,13 @@ struct HostFlightPlatform {
     int stalledLocked(uint32_t fence)
     {
         return onStalled ? onStalled(fence) : -5;
+    }
+
+    void retireDirect(void *map, void *bridge)
+    {
+        EXPECT_FALSE(lockHeld.load(std::memory_order_acquire))
+            << "direct picture cleanup must run outside the engine lock";
+        retiredDirect.push_back({map, bridge});
     }
 };
 
@@ -240,5 +254,62 @@ TEST(SwitchNVENCFlight, OverdueDrainAndWatchdogRetireCallbacksOutsideLock)
     EXPECT_EQ(seen[0].result, 0);
     EXPECT_EQ(seen[1].fence, 102u);
     EXPECT_EQ(seen[1].result, -5);
+}
+
+TEST(SwitchNVENCFlight, SuspendingReturnsRetryAndDirectStateRetiresOutsideLock)
+{
+    SwitchNVENCFlight<HostFlightPlatform> flight;
+    auto &p = flight.platform();
+
+    p.lock();
+    p.suspendingVal = true;
+    uint32_t job = 0;
+    EXPECT_EQ(flight.waitSlotLocked(&job), kSwitchNVENCRetrySuspend);
+    p.suspendingVal = false;
+
+    auto *s1 = flight.armLocked(1, 101, {});
+    s1->directMap = reinterpret_cast<void *>(0x11);
+    s1->directBridge = reinterpret_cast<void *>(0x22);
+    auto *s2 = flight.armLocked(2, 102, {});
+    s2->directMap = reinterpret_cast<void *>(0x33);
+    s2->directBridge = reinterpret_cast<void *>(0x44);
+    flight.markOverdueLocked(s2);
+    p.unlock();
+
+    EXPECT_FALSE(flight.retireSlot(s1, 0));
+    p.lock();
+    flight.drainOverdueAndWaitLocked(-5);
+    p.unlock();
+
+    ASSERT_EQ(p.retiredDirect.size(), 2u);
+    EXPECT_EQ(p.retiredDirect[0],
+              (std::pair<void *, void *>{reinterpret_cast<void *>(0x11), reinterpret_cast<void *>(0x22)}));
+    EXPECT_EQ(p.retiredDirect[1],
+              (std::pair<void *, void *>{reinterpret_cast<void *>(0x33), reinterpret_cast<void *>(0x44)}));
+}
+
+TEST(SwitchNVENCFlight, AbortActiveUnlinksAndAllowsDrainWithoutHanging)
+{
+    SwitchNVENCFlight<HostFlightPlatform> flight;
+    auto &p = flight.platform();
+
+    std::vector<std::pair<uint32_t, int>> seen;
+    auto cb = [](void *ctx, uint32_t fence, int result) {
+        static_cast<std::vector<std::pair<uint32_t, int>> *>(ctx)->emplace_back(fence, result);
+    };
+
+    p.lock();
+    flight.armLocked(1, 201, {cb, &seen});
+    flight.armLocked(2, 202, {cb, &seen});
+    flight.abortActiveLocked([](switch_host1x_fence *) {
+        return true;
+    });
+    flight.drainOverdueAndWaitLocked(-5);
+    EXPECT_EQ(flight.inFlight(), 0u);
+    p.unlock();
+
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_EQ(seen[0], (std::pair<uint32_t, int>{201u, -5}));
+    EXPECT_EQ(seen[1], (std::pair<uint32_t, int>{202u, -5}));
 }
 }  // namespace

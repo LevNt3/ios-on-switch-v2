@@ -778,7 +778,11 @@ extern pmap_cpu_data_t *pmap_get_remote_cpu_data(unsigned int cpu);
  * For most batched page operations, we pick a sane default page count
  * interval at which to check for pending preemption and exit the PPL if found.
  */
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+#define PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL 16
+#else
 #define PMAP_DEFAULT_PREEMPTION_CHECK_PAGE_INTERVAL 64
+#endif
 
 static inline bool
 _pmap_pending_preemption_real(void)

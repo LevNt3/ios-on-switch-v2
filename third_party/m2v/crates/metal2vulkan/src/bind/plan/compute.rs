@@ -752,6 +752,7 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
         }),
         tile: is_tile_function(p),
         tile_threadgroup: tile_threadgroup(p, shape)?,
+        mask_grid: p.dependencies.iter().any(|d| d.fact == RuntimeFact::MaskGrid),
     };
 
     // Uses: every bound buffer slot, with its proven access and window, and the used resources
@@ -784,10 +785,16 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
     variant.psb_slots = psb_variant(&p.dependencies, &buffers, device.profile());
     variant.storage_view_slots = storage_view_variant(&p.dependencies, &buffers, device.profile());
     variant.cross_class = cross_variant(&p.dependencies, &p.interface.slots, shape);
-    variant.srgb_textures = srgb_variant(&p.dependencies, shape, &variant.cross_class);
+    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
+    variant.srgb_textures = srgb_variant(
+        &p.dependencies,
+        shape,
+        &variant.cross_class,
+        !variant.cubic_samplers.is_empty(),
+        device.profile(),
+    );
     variant.ycbcr_textures = ycbcr_variant(&p.dependencies, shape, device.profile());
     variant.address_maps = address_map_variant(&p.dependencies, shape);
-    variant.cubic_samplers = cubic_variant(&p.dependencies, shape)?;
     variant.anisotropic_samplers = anisotropic_variant(&p.dependencies, shape);
     // A pipeline compiled for emulated simdgroups states its variant; a dispatch asks for it where
     // the flattened tiers cannot run its threadgroups (`dispatch_variant`).
@@ -805,6 +812,10 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
         .dependencies
         .iter()
         .any(|d| d.fact == RuntimeFact::FoldedGroups);
+    variant.mask_grid = p
+        .dependencies
+        .iter()
+        .any(|d| d.fact == RuntimeFact::MaskGrid);
     // A tile function's explicit imageblock standing alone in a pass that keeps fewer of its
     // cells' bytes: the variant that reads the others as zero and drops their writes.
     variant.kept_imageblock_bytes = kept_imageblock_bytes(p, shape);

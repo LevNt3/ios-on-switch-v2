@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The frame timeline, debug kernels only: every point a compositor frame passes on its way to the panel is a kdebug
-// tracepoint (KDBG_CODE(DBG_DRIVERS, DBG_DRVGRAPHICS, SWITCH_KDBG_*), free while tracing is off), and NativeLegacyDisplay
-// logs one "SwitchFrame" line for each present that came 1.5 refresh periods or more after the one before, with the
-// frame's points (tools/frames reads them from a pulled log archive). The GPU driver hands the display what it saw of
-// the compositor's submissions for the frame (tegra_gm20b_frame_take). C and C++.
+// tracepoint (KDBG_CODE(DBG_DRIVERS, DBG_DRVGRAPHICS, SWITCH_KDBG_*), free while tracing is off), and with
+// --//bazel:stats_frame (SWITCH_FRAME_LINES) NativeLegacyDisplay logs one "SwitchFrame" line for each present that came
+// 1.5 refresh periods or more after the one before, with the frame's points (tools/frames reads them from a pulled log
+// archive), and its stats lines. The flight recorder (--//kernel:recorder) needs the tracepoints alone, so it turns the
+// timeline on without the lines. The GPU driver hands the display what it saw of the compositor's submissions for the
+// frame (tegra_gm20b_frame_take). C and C++.
 #pragma once
 #include <stdint.h>
 
 #if ((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && defined(SWITCH_STATS_FRAME) && \
     SWITCH_STATS_FRAME
+#define SWITCH_FRAME_LINES 1
+#else
+#define SWITCH_FRAME_LINES 0
+#endif
+
+#if SWITCH_FRAME_LINES || (((defined(DEVELOPMENT) && DEVELOPMENT) || (defined(DEBUG) && DEBUG)) && \
+                           defined(SWITCH_RECORDER) && SWITCH_RECORDER)
 #define SWITCH_FRAME_TIMELINE 1
 #else
 #define SWITCH_FRAME_TIMELINE 0
@@ -24,6 +33,8 @@ enum {
     SWITCH_KDBG_FLIP,           // window A was asked to flip (surface)
     SWITCH_KDBG_LATCH,          // the flip latched at a frame end (surface, frames since the request)
     SWITCH_KDBG_FRAME_TICKET,   // latched display ticket, CA swap ID, take sequence, GPU present sequence
+    SWITCH_KDBG_RELBUF,         // release-buffer info sent for a latched swap (CA swap ID, time, IOReturn, ticks)
+    SWITCH_KDBG_SWAP_STAGE,     // START and END around a swap submit and our parts of it (SwitchSwapStage.h)
 };
 
 #define SWITCH_KDBG_CODE(code) ((6u << 24) | (18u << 16) | ((uint32_t)(code) << 2))

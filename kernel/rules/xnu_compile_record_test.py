@@ -97,6 +97,13 @@ if [ -s ltolink.filelist ]; then \
         with self.assertRaisesRegex(SystemExit, 'unfinished shell continuation'):
             self.parse('clang++ -filelist link.filelist ' + chr(92))
 
+    def test_xnu_kernel_link_order_puts_libkern_before_iokit(self):
+        text = (Path(__file__).resolve().parent / 'xnu_kernel.bzl').read_text()
+        self.assertIn(
+            '_LINK_COMPONENTS = ["osfmk", "bsd", "libkern", "iokit", "pexpert", "libsa", "security", "san"]',
+            text,
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

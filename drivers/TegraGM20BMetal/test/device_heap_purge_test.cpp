@@ -672,4 +672,69 @@ TEST(DeviceHeapPurgeBoPark, SharedHeapAboveMaxBoBytesFallsBackToHostImport)
     dev.destroyArena(arena);
 }
 
+TEST(DeviceHeapPurgeBoPark, PrivateHeapParksAndRestoresOffLockWithResidentAndReclaimedOutcomes)
+{
+    kernel_model::model = {};
+    kernel_model::model.infoFlags |= TegraGM20BInfoBoPark;
+    gm20b::Device dev;
+    std::string err;
+    ASSERT_TRUE(dev.open(harness::emptyPack().c_str(), 0, err, gm20b::Device::Role::Client)) << err;
+    gHeapCheckDev = &dev;
+    gHeapLockViolations.store(0, std::memory_order_relaxed);
+    gExpectAliveBeforeFixedMap = 0;
+    kernel_model::arriving.store(checkHeapCallsOffLock, std::memory_order_release);
+    kernel_model::HooksCleared clearHooks;
+
+    uint32_t arena = 0;
+    ASSERT_TRUE(dev.createArena(kArenaBytes, true, arena));
+    ASSERT_FALSE(gm20b::DeviceHarness::arenaWriteCombined(dev, arena));
+    gm20b::Texture tex;
+    ASSERT_TRUE(dev.arenaTexture(arena, 64, 64, kRGBA8, tex));
+    const uint64_t before = gm20b::DeviceHarness::arena(dev, arena).handle;
+    ASSERT_NE(before, 0u);
+    EXPECT_FALSE(kernel_model::model.bos.at(before).coherent);
+    EXPECT_FALSE(kernel_model::model.bos.at(before).system);
+    EXPECT_NE(kernel_model::model.bos.at(before).set, 0u);
+
+    std::atomic<uint32_t> committed{0};
+    EXPECT_EQ(dev.setArenaPurgeable(arena, gm20b::Device::PurgeState::Volatile, committed),
+              gm20b::Device::PurgeState::NonVolatile);
+    dev.purgeArena(arena, committed);
+    ASSERT_TRUE(dev.arenaPurged(arena));
+    EXPECT_EQ(kernel_model::model.parkCalls, 1u);
+    EXPECT_EQ(kernel_model::model.bos.at(before).parkState, kernel_model::ParkState::Parked);
+    EXPECT_TRUE(kernel_model::model.bos.at(before).parkedGuard);
+    EXPECT_EQ(kernel_model::model.bos.at(before).set, 0u);
+    EXPECT_EQ(dev.setArenaPurgeable(arena, gm20b::Device::PurgeState::KeepCurrent, committed),
+              gm20b::Device::PurgeState::Volatile);
+
+    EXPECT_EQ(dev.setArenaPurgeable(arena, gm20b::Device::PurgeState::NonVolatile, committed),
+              gm20b::Device::PurgeState::Volatile);
+    EXPECT_FALSE(dev.arenaPurged(arena));
+    EXPECT_EQ(kernel_model::model.unparkResident, 1u);
+    EXPECT_EQ(gm20b::DeviceHarness::arena(dev, arena).handle, before);
+    EXPECT_NE(kernel_model::model.bos.at(before).set, 0u);
+    EXPECT_EQ(resolveVa(tex.va), before);
+
+    EXPECT_EQ(dev.setArenaPurgeable(arena, gm20b::Device::PurgeState::Volatile, committed),
+              gm20b::Device::PurgeState::NonVolatile);
+    dev.purgeArena(arena, committed);
+    ASSERT_TRUE(dev.arenaPurged(arena));
+    ASSERT_TRUE(kernel_model::model.reclaimParked(before));
+    EXPECT_EQ(dev.setArenaPurgeable(arena, gm20b::Device::PurgeState::NonVolatile, committed),
+              gm20b::Device::PurgeState::Empty);
+    EXPECT_FALSE(dev.arenaPurged(arena));
+    EXPECT_EQ(kernel_model::model.unparkReclaimed, 1u);
+    const uint64_t after = gm20b::DeviceHarness::arena(dev, arena).handle;
+    ASSERT_NE(after, 0u);
+    EXPECT_NE(after, before);
+    EXPECT_NE(kernel_model::model.bos.at(after).set, 0u);
+    EXPECT_EQ(resolveVa(tex.va), after);
+    EXPECT_EQ(gHeapLockViolations.load(), 0);
+    EXPECT_EQ(kernel_model::model.badUnmaps, 0u);
+
+    dev.arenaRelease(tex);
+    dev.destroyArena(arena);
+}
+
 }  // namespace

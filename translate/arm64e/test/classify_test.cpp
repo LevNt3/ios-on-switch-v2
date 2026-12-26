@@ -33,7 +33,7 @@ const Case kCases[] = {
     {0xDAC11862, A64X_PAC_DP, true, kNop, "autda x2, x3"},
     {0xDAC123E0, A64X_PAC_DP, true, kNop, "paciza x0"},
     {0xDAC143FE, A64X_PAC_XPAC, true, kNop, "xpaci x30"},
-    {0x9AC23020, A64X_PAC_PACGA, true, 0xAA1F03E0, "pacga x0, x1, x2 -> mov x0, xzr"},
+    {0x9AC23020, A64X_PAC_PACGA, false, 0, "pacga x0, x1, x2: CRC32X stub"},
     {0xF8201420, A64X_PAC_LDRA, true, 0xF9400420, "ldraa x0, [x1, #8] -> ldr x0, [x1, #8]"},
     {0xF87C1C20, A64X_PAC_LDRA, false, 0, "ldraa x0, [x1, #-504]!: out of LDR pre-index range, a stub"},
     {0xF87FF420, A64X_PAC_LDRA, true, 0xF85F8020, "ldraa x0, [x1, #-8] -> ldur x0, [x1, #-8]"},
@@ -175,6 +175,98 @@ TEST(Liveness, TheWalkCoversTheWindowOrFindsNothingDead)
     EXPECT_EQ(0x30000u, a64x_dead_regs_flow(window, 2, 0, 0x7FFFFFFFu, 100, &fits));
     EXPECT_EQ(0u, a64x_dead_vregs_flow(window, 2, 0, 0xFFFFFFFFu, 100, false, &short_by_one));
     EXPECT_EQ(0u, a64x_dead_regs_flow_fn(window, 2, 0, 0x7FFFFFFFu, 100, &short_by_one));
+}
+
+TEST(Liveness, DecodesLseSimdBarriersAndExclusives)
+{
+    std::vector<uint8_t> buf(A64X_WALK_BYTES(16));
+    a64x_walk walk = a64x_walk_in(buf.data(), 16);
+    auto dead_after = [&](std::initializer_list<uint32_t> insns, uint32_t cand) {
+        std::vector<uint32_t> w(insns);
+        return a64x_dead_regs_flow(w.data(), static_cast<int>(w.size()), 0, cand, 100, &walk);
+    };
+    // Pure SIMD op (fadd v0.4s, v1.4s, v2.4s) + DMB ISH + STP Q0, Q1, [sp] + LD1 {v0.4s}, [x0]
+    // do not read x9, x10, x16, x17 before overwrite.
+    const uint32_t pure_simd_then_kill_x16[] = {
+        0xF8E20003u,  // site: ldaddal x2, x3, [x0]
+        0x4E22D420u,  // fadd v0.4s, v1.4s, v2.4s
+        0xD5033BBFu,  // dmb ish
+        0xAD0007E0u,  // stp q0, q1, [sp]
+        0x4C407000u,  // ld1 {v0.4s}, [x0]
+        0xD2800010u,  // mov x16, #0
+        0xD2800011u,  // mov x17, #0
+        kRet,
+    };
+    EXPECT_EQ(dead_after({pure_simd_then_kill_x16[0], pure_simd_then_kill_x16[1], pure_simd_then_kill_x16[2],
+                          pure_simd_then_kill_x16[3], pure_simd_then_kill_x16[4], pure_simd_then_kill_x16[5],
+                          pure_simd_then_kill_x16[6], pure_simd_then_kill_x16[7]},
+                         (1u << 16) | (1u << 17)),
+              (1u << 16) | (1u << 17));
+    // Downstream LSE LDADD writes Rt (x4) without reading it, and does NOT read x0 as fake bits[14:10].
+    const uint32_t lse_writes_rt = dead_after(
+        {
+            0xF8E20003u,  // site
+            0xF8210044u,  // ldadd x1, x4, [x2] -> reads x1, x2; writes x4
+            kRet,
+        },
+        (1u << 4) | (1u << 1) | (1u << 2));
+    EXPECT_EQ(lse_writes_rt, 1u << 4);
+    // Downstream LDAR writes Rt (x5) without reading it.
+    const uint32_t ldar_writes_rt = dead_after({0xF8E20003u, 0xC8DFFC45u, kRet}, (1u << 5) | (1u << 2));
+    EXPECT_EQ(ldar_writes_rt, 1u << 5);
+    // Downstream FMOV x6, d0 writes x6; FMOV d0, x7 reads x7.
+    const uint32_t fmov_gprs = dead_after({0xF8E20003u, 0x9E660006u, 0x9E6700E0u, kRet}, (1u << 6) | (1u << 7));
+    EXPECT_EQ(fmov_gprs, 1u << 6);
+    // Downstream UMOV w8, v0.s[0] writes x8; DUP v0.4s, w9 reads x9.
+    const uint32_t neon_gprs = dead_after({0xF8E20003u, 0x0E043C08u, 0x4E040D20u, kRet}, (1u << 8) | (1u << 9));
+    EXPECT_EQ(neon_gprs, 1u << 8);
+}
+
+TEST(DeadChecks, TerminatorHoistingRelocatesAndRejectsCalls)
+{
+    uint32_t h = 0;
+    EXPECT_TRUE(a64x_hoist_terminator(0xD50323FFu, kRet, 0x1010, 0x1000, &h));
+    EXPECT_EQ(h, kRet);
+    EXPECT_TRUE(a64x_hoist_terminator(0xDAC11230u, 0xD61F0200u, 0x1018, 0x1000, &h));
+    EXPECT_EQ(h, 0xD61F0200u);
+    // B +0x20 from 0x1010 targets 0x1030; hoisted to 0x1000 targets 0x1030 (+0x30 = +12 words).
+    EXPECT_TRUE(a64x_hoist_terminator(0xD50323FFu, 0x14000008u, 0x1010, 0x1000, &h));
+    EXPECT_EQ(h, 0x1400000Cu);
+    // Rejects BL, BLR, CBZ, ADD, and RET with non-x30 register.
+    EXPECT_FALSE(a64x_hoist_terminator(0xD50323FFu, 0x94000008u, 0x1010, 0x1000, &h));
+    EXPECT_FALSE(a64x_hoist_terminator(0xD50323FFu, 0xD63F0200u, 0x1010, 0x1000, &h));
+    EXPECT_FALSE(a64x_hoist_terminator(0xD50323FFu, 0xB4000040u, 0x1010, 0x1000, &h));
+    EXPECT_FALSE(a64x_hoist_terminator(0xD50323FFu, 0x8B020020u, 0x1010, 0x1000, &h));
+}
+
+TEST(DeadChecks, X16AndX17LrShapesEmitDeadCheckHoles)
+{
+    uint32_t in[12] = {
+        0xD50323FFu, 0xCA1E07D0u, 0xB6F00050u, 0xD4388E20u,  // autibsp + x16 check
+        0xD50323BFu, 0xCA1E07D1u, 0xB6F00051u, 0xD4388E00u,  // autiasp + x17 check
+        0xD50323FFu, 0xCA1E07D1u, 0xB6F00050u, 0xD4388E20u,  // mismatched x17/x16 must not match
+    };
+    uint32_t out[12];
+    memcpy(out, in, sizeof(in));
+
+    struct HoleRec {
+        uint32_t index;
+        uint32_t n;
+    };
+
+    std::vector<HoleRec> holes;
+    auto cb = [](void *ctx, uint32_t index, uint32_t n) {
+        static_cast<std::vector<HoleRec> *>(ctx)->push_back({index, n});
+    };
+    a64x_dead_checks(in, out, 12, 0x1000, nullptr, cb, &holes);
+    ASSERT_EQ(holes.size(), 2u);
+    EXPECT_EQ(holes[0].index, 1u);
+    EXPECT_EQ(holes[0].n, 3u);
+    EXPECT_EQ(holes[1].index, 5u);
+    EXPECT_EQ(holes[1].n, 3u);
+    EXPECT_EQ(out[0], 0x14000004u);
+    EXPECT_EQ(out[4], 0x14000004u);
+    EXPECT_EQ(out[8], in[8]);
 }
 
 // The words of a page found data by the island rule, as a mask over them.

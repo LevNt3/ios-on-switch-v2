@@ -14,7 +14,7 @@
 namespace
 {
 // Linux's errno values, as TegraDFLL returns them (macOS's EAGAIN is 35)
-constexpr int kEAGAIN = -11, kENOMEM = -12, kEBUSY = -16, kENODEV = -19, kEINVAL = -22;
+constexpr int kEPERM = -1, kEAGAIN = -11, kENOMEM = -12, kEBUSY = -16, kENODEV = -19, kEINVAL = -22;
 constexpr int kNack = -4;             // TEGRA_I2C_ENACK
 constexpr int kLostArbitration = -5;  // TEGRA_I2C_EARB
 
@@ -251,5 +251,22 @@ TEST(TegraDfllPrepare, AProbeTheTablesRefuseIsFinal)
 			},
 			"the L4T DFLL probe failed (-22)");
 		EXPECT_EQ(tegra_dfll_fake.probes, 1u);
+	});
+}
+
+// NVIDIA's speedo-0 maximum is the most enable and set_rate take; above it they refuse before touching anything.
+TEST(TegraDfllPrepare, NothingAboveNvidiasMaximumIsAsked)
+{
+	switch_ios::test::ExpectPassesInFreshProcess([] {
+		static_assert(TEGRA_DFLL_CPU_MAX_HZ == 1963500000UL,
+			      "L4T tegra210b01_cpu_max_freq_table[0]");
+		EXPECT_EQ(tegra_dfll_cpu_set_rate(TEGRA_DFLL_CPU_MAX_HZ), kEPERM)
+			<< "not enabled, past the guard";
+		EXPECT_EQ(tegra_dfll_cpu_set_rate(TEGRA_DFLL_CPU_MAX_HZ + 1), kEINVAL);
+		char why[160] = "";
+		EXPECT_EQ(tegra_dfll_cpu_enable(TEGRA_DFLL_CPU_MAX_HZ + 1, why, sizeof(why)),
+			  kEINVAL);
+		EXPECT_NE(std::string(why).find("above NVIDIA's 1963500 kHz"), std::string::npos)
+			<< why;
 	});
 }

@@ -24,9 +24,7 @@ struct DecodeFreshTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var off: [String] = [], unmade: [String] = []
         var reads = 0
         let at: [SIMD2<UInt32>] = [SIMD2(3, 5)]
@@ -83,9 +81,7 @@ struct DecodeReadbackTest: HWTest {
     nonisolated(unsafe) static var lined: Set<Int> = []
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         let start = Date()
         let uploaded = Array(DecodeVectors.set(209).bytes().prefix(1024))
         guard uploaded.count == 1024 else { return .fail("the 209 vectors hold fewer than 64 blocks") }

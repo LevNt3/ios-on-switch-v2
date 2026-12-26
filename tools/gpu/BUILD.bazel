@@ -10,11 +10,6 @@ package(default_visibility = ["//gpu:__subpackages__"])
 lint_files()
 
 py_binary(
-    name = "xcode_run",
-    srcs = ["xcode_run.py"],
-)
-
-py_binary(
     name = "bundle",
     srcs = ["bundle.py"],
     deps = [
@@ -38,28 +33,60 @@ py_test(
     ],
 )
 
-py_binary(
-    name = "seed",
-    srcs = ["seed.py"],
+py_library(
+    name = "clone",
+    srcs = ["clone.py"],
 )
 
-# Runs the pack generator (--generator: drivers/TegraGM20BMetal/pack/make_pack.py, by path). The generator's modules
-# are each step's own inputs, not this tool's runfiles: a module edit reruns only the steps that run it.
+py_library(
+    name = "compute_corpus",
+    srcs = ["compute_corpus.py"],
+    deps = ["//tools/gpu/shaders:metallib"],
+)
+
 py_binary(
     name = "make_pack",
     srcs = ["make_pack.py"],
+    deps = [":compute_corpus"],
 )
 
-# One bucket of the pack (--generator: drivers/TegraGM20BMetal/pack/directbucket.py): its own tool, so a bucket's
-# action is keyed on neither make_pack.py's other steps nor the generator's other modules.
+[py_binary(
+    name = "pack_split_" + kind,
+    srcs = ["pack_split.py"],
+    main = "pack_split.py",
+    deps = [
+        "//drivers/TegraGM20BMetal:pack_ca_" + kind,
+        "//drivers/TegraGM20BMetal:pack_core",
+        "//drivers/TegraGM20BMetal:pack_rb_" + kind,
+        "//tools/gpu/shaders:units",
+    ],
+) for kind in ("21H461", "24B119")]
+
+py_binary(
+    name = "pack_link",
+    srcs = ["pack_link.py"],
+    deps = ["//drivers/TegraGM20BMetal:pack_link"],
+)
+
+py_binary(
+    name = "pack_stamp",
+    srcs = ["pack_stamp.py"],
+    deps = [
+        ":clone",
+        "//drivers/TegraGM20BMetal:pack_core",
+    ],
+)
+
 py_binary(
     name = "probe",
     srcs = ["probe.py"],
+    deps = ["//drivers/TegraGM20BMetal:pack_bucket"],
 )
 
 py_library(
     name = "probe_steps",
     srcs = ["probe.py"],
+    deps = ["//drivers/TegraGM20BMetal:pack_bucket"],
 )
 
 py_test(
@@ -81,6 +108,7 @@ py_library(
     name = "make_pack_steps",
     srcs = ["make_pack.py"],
     visibility = ["//drivers/TegraGM20BMetal:__pkg__"],
+    deps = [":compute_corpus"],
 )
 
 py_test(
@@ -96,7 +124,11 @@ py_test(
         "RAWPACK_BUILDS": " ".join(IPSWS.keys()),
         "RAWPACK_CORPUS": "$(rootpath //drivers/TegraGM20BMetal:precompile/corpus.log)",
     },
-    deps = [":make_pack_steps"],
+    deps = [
+        ":compute_corpus",
+        ":make_pack_steps",
+        "//tools/gpu/shaders:metallib",
+    ],
 )
 
 # Adds the states a device made at run time to the precompile corpus, from a pulled logarchive (logharvest.py)
@@ -160,6 +192,7 @@ py_binary(
     name = "assemble",
     srcs = ["assemble.py"],
     deps = [
+        ":clone",
         ":stage_format",
         "//tools/common:hashing",
     ],
@@ -171,10 +204,10 @@ py_library(
     visibility = ["//tools/gpu/shaders:__pkg__"],
 )
 
-# The stage manifest's format. gpu/seed reads its PREFS (pack/ca/deepcolour.py), as the device runs with them.
 py_library(
     name = "stage_format",
     srcs = ["stage_format.py"],
+    data = ["//gpu:ca_prefs.json"],
     visibility = [
         "//boot:__pkg__",
         "//gpu:__subpackages__",
@@ -189,6 +222,7 @@ py_binary(
     name = "stage_manifest",
     srcs = ["stage_manifest.py"],
     deps = [
+        ":clone",
         ":seed_pack",
         ":stage_format",
         "//tools/common:hashing",
@@ -203,6 +237,7 @@ py_test(
     ],
     data = ["//drivers/TegraGM20BMetal:stage-tegra-gm20b-metal.py"],
     deps = [
+        ":clone",
         ":seed_pack",
         ":stage_format",
         "//tools/common:hashing",

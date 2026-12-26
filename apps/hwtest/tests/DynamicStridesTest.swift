@@ -13,21 +13,11 @@ struct DynamicStridesTest: HWTest {
     let subsystem = Subsystem.metal
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        let (wrong, path) = try await DynamicStrides.run(gpu)
-        var metrics = Metrics()
-        metrics.set("wrong", wrong)
-        metrics.set("path", String(path.prefix(80)))
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        return .judged(
-            [
-                ("every pixel at the buffers' colour", wrong == 0), ("on the driver", path == "gm20b"),
-                FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics),
-            ], metrics, proof: gpu.proof
-        )
+        try await FacadeRun.judged(catchErrors: false, checkRaw: false, pathsKey: nil) { gpu, metrics in
+            let (wrong, path) = try await DynamicStrides.run(gpu)
+            metrics.set("wrong", wrong)
+            metrics.set("path", String(path.prefix(80)))
+            return [("every pixel at the buffers' colour", wrong == 0), ("on the driver", path == "gm20b")]
+        }
     }
 }

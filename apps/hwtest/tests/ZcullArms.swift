@@ -107,16 +107,14 @@ extension ZcullTest {
             fragment: "exact_fragment", format: .bgra8Unorm, samples: 4, depth: .depth32Float
         )
         let ran = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].resolveTexture = c.target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .multisampleResolve
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .dontCare
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                store: .multisampleResolve,
+                resolve: c.target,
+                depth: depth,
+                depthStore: .dontCare,
+                clearDepth: 1
+            ))!
             e.setRenderPipelineState(pipeline)
             Self.quads(e, c, near: true)
             e.endEncoding()
@@ -127,13 +125,14 @@ extension ZcullTest {
     func layered(_ c: ArmContext) async throws -> (Int, String) {
         let gpu = c.gpu
         func array(_ format: MTLPixelFormat, _ usage: MTLTextureUsage) throws -> MTLTexture {
-            let d = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: format, width: c.width, height: c.height, mipmapped: false
+            let d = MTLTextureDescriptor.texture2D(
+                format,
+                c.width,
+                c.height,
+                usage: usage,
+                storage: .private,
+                arrayLength: 2
             )
-            d.textureType = .type2DArray
-            d.arrayLength = 2
-            d.usage = usage
-            d.storageMode = .private
             guard let t = gpu.device.makeTexture(descriptor: d) else { throw TestFailure("no 2-layer \(format)") }
             return t
         }
@@ -143,16 +142,13 @@ extension ZcullTest {
             vertex: "layered_vertex", fragment: "flat_color_fragment", format: .bgra8Unorm, depth: .depth32Float
         ) { $0.inputPrimitiveTopology = .triangle }
         let ran = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.renderTargetArrayLength = 2
-            pass.colorAttachments[0].texture = colour
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .dontCare
-            let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                colour,
+                depth: depth,
+                depthStore: .dontCare,
+                clearDepth: 1,
+                arrayLength: 2
+            ))!
             e.setRenderPipelineState(pipeline)
             Self.quads(e, c, near: true, instances: 2)
             e.endEncoding()
@@ -192,11 +188,7 @@ extension ZcullTest {
             commands.makeComputeCommandEncoder()!.endEncoding()
             Self.depthPass(commands, c, depth, pipeline, first: true)
             for _ in 0 ..< 10 {
-                let clear = MTLRenderPassDescriptor()
-                clear.colorAttachments[0].texture = filler
-                clear.colorAttachments[0].loadAction = .clear
-                clear.colorAttachments[0].storeAction = .store
-                commands.makeRenderCommandEncoder(descriptor: clear)!.endEncoding()
+                GPU.clear(commands, filler)
             }
             Self.depthPass(commands, c, depth, pipeline, first: false)
         }
@@ -209,15 +201,13 @@ extension ZcullTest {
         _ commands: MTLCommandBuffer, _ c: ArmContext, _ depth: MTLTexture, _ pipeline: MTLRenderPipelineState,
         first: Bool
     ) {
-        let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = c.target
-        pass.colorAttachments[0].loadAction = first ? .clear : .load
-        pass.colorAttachments[0].storeAction = .store
-        pass.depthAttachment.texture = depth
-        pass.depthAttachment.loadAction = first ? .clear : .load
-        pass.depthAttachment.clearDepth = 1
-        pass.depthAttachment.storeAction = .store
-        let e = commands.makeRenderCommandEncoder(descriptor: pass)!
+        let e = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+            c.target,
+            load: first ? .clear : .load,
+            depth: depth,
+            depthLoad: first ? .clear : .load,
+            clearDepth: 1
+        ))!
         e.setRenderPipelineState(pipeline)
         if first {
             let (w, h) = (c.width, c.height)

@@ -16,19 +16,27 @@ protected:
     std::vector<id<MTLTexture>> placed;
     uint64_t arena = 0;
 
+    static MTLTextureDescriptor *makeTexDesc(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, MTLStorageMode mode,
+                                             MTLTextureUsage usage = MTLTextureUsageShaderRead)
+    {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                     width:w
+                                                                                    height:h
+                                                                                 mipmapped:NO];
+        d.storageMode = mode;
+        d.usage = usage;
+        return d;
+    }
+
     void SetUp() override
     {
         heap = facade::heap(MTLStorageModeShared, 32u << 20);
         ASSERT_NE(heap, nil);
         ASSERT_NE(((SwitchMetalHeap *)heap)->_arena, 0u);
         arena = gm20b::DeviceHarness::arena(*gRM->raw, ((SwitchMetalHeap *)heap)->_arena - 1).handle;
-        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                     width:64
-                                                                                    height:64
-                                                                                 mipmapped:NO];
-        t.storageMode = MTLStorageModePrivate;
-        t.usage = MTLTextureUsageRenderTarget;
-        target = [facade::device() newTextureWithDescriptor:t];
+        target =
+            [facade::device() newTextureWithDescriptor:makeTexDesc(MTLPixelFormatBGRA8Unorm, 64, 64,
+                                                                   MTLStorageModePrivate, MTLTextureUsageRenderTarget)];
         ASSERT_NE(target, nil);
     }
 
@@ -42,13 +50,77 @@ protected:
         }
     }
 
-    id<MTLRenderCommandEncoder> pass(id<MTLCommandBuffer> cb)
+    id<MTLRenderCommandEncoder> pass(id<MTLCommandBuffer> cb, id<MTLTexture> color = nil)
     {
         MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-        d.colorAttachments[0].texture = target;
+        d.colorAttachments[0].texture = color ?: target;
         d.colorAttachments[0].loadAction = MTLLoadActionClear;
         d.colorAttachments[0].storeAction = MTLStoreActionStore;
         return [cb renderCommandEncoderWithDescriptor:d];
+    }
+
+    static void runPushesOnModel(size_t firstJob)
+    {
+        predication_model::Gpu gpu(0);
+        gpu.map = [](uint64_t va) {
+            return kernel_model::model.host(va);
+        };
+        for (size_t j = firstJob; j < kernel_model::model.jobs.size(); ++j)
+            for (const auto &push : kernel_model::model.jobs[j].pushes) {
+                const auto *words =
+                    reinterpret_cast<const uint32_t *>(kernel_model::model.host(push.va, uint64_t(push.dwords) * 4));
+                ASSERT_NE(words, nullptr);
+                gpu.run(words, push.dwords, true);
+            }
+    }
+
+    void expectMemorylessCtSelect(bool indirect, uint32_t expected)
+    {
+        @autoreleasepool {
+            id<MTLDevice> dev = facade::device();
+            id<MTLTexture> c1 =
+                [dev newTextureWithDescriptor:makeTexDesc(MTLPixelFormatRGBA16Float, 64, 64, MTLStorageModeMemoryless,
+                                                          MTLTextureUsageRenderTarget)];
+            id<MTLTexture> c2 =
+                [dev newTextureWithDescriptor:makeTexDesc(MTLPixelFormatR32Float, 64, 64, MTLStorageModeMemoryless,
+                                                          MTLTextureUsageRenderTarget)];
+            ASSERT_NE(c1, nil);
+            ASSERT_NE(c2, nil);
+            id<MTLIndirectCommandBuffer> icb = nil;
+            if (indirect) {
+                MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+                icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
+                icbDesc.inheritBuffers = YES;
+                icbDesc.inheritPipelineState = YES;
+                icb = [dev newIndirectCommandBufferWithDescriptor:icbDesc
+                                                  maxCommandCount:1
+                                                          options:MTLResourceStorageModeShared];
+                ASSERT_NE(icb, nil);
+            }
+            const size_t before = kernel_model::model.jobs.size();
+            id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = target;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            for (NSUInteger i = 1; i <= 2; ++i) {
+                rp.colorAttachments[i].texture = i == 1 ? c1 : c2;
+                rp.colorAttachments[i].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[i].storeAction = MTLStoreActionDontCare;
+            }
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            if (indirect)
+                [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+            ASSERT_GT(kernel_model::model.jobs.size(), before);
+            const auto ctSelects =
+                kernel_model::methodValues(kernel_model::model.jobs.back().words, NVB197_SET_CT_SELECT);
+            ASSERT_FALSE(ctSelects.empty());
+            EXPECT_EQ(ctSelects.back() & 0xfu, expected);
+        }
     }
 
     // The jobs `cb`'s commit submitted, each one's uses
@@ -241,17 +313,7 @@ TEST_F(FacadeHeapUse, ABlitReadsAHeapBufferAcrossRestoredMappings)
             [cb commit];
             [cb waitUntilCompleted];
             ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
-            predication_model::Gpu gpu(0);
-            gpu.map = [](uint64_t va) {
-                return kernel_model::model.host(va);
-            };
-            for (size_t j = firstJob; j < kernel_model::model.jobs.size(); ++j)
-                for (const auto &push : kernel_model::model.jobs[j].pushes) {
-                    const auto *words = reinterpret_cast<const uint32_t *>(
-                        kernel_model::model.host(push.va, uint64_t(push.dwords) * 4));
-                    ASSERT_NE(words, nullptr);
-                    gpu.run(words, push.dwords, true);
-                }
+            runPushesOnModel(firstJob);
             EXPECT_EQ(memcmp(destination.contents, expected.data(), bytes), 0);
         }
     }
@@ -289,17 +351,7 @@ TEST_F(FacadeHeapUse, ARecordedHeapUseOutlivesMakeAliasableAndIdleTrim)
             [cb commit];
             [cb waitUntilCompleted];
             ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted) << cb.error.description.UTF8String;
-            predication_model::Gpu gpu(0);
-            gpu.map = [](uint64_t va) {
-                return kernel_model::model.host(va);
-            };
-            for (size_t j = firstJob; j < kernel_model::model.jobs.size(); ++j)
-                for (const auto &push : kernel_model::model.jobs[j].pushes) {
-                    const auto *words = reinterpret_cast<const uint32_t *>(
-                        kernel_model::model.host(push.va, uint64_t(push.dwords) * 4));
-                    ASSERT_NE(words, nullptr);
-                    gpu.run(words, push.dwords, true);
-                }
+            runPushesOnModel(firstJob);
             const std::vector<uint8_t> expected(quarter, 0xA7);
             EXPECT_EQ(memcmp(bytes, expected.data(), quarter), 0);
             EXPECT_EQ(a.length + c.length, 2 * quarter);
@@ -315,12 +367,8 @@ TEST_F(FacadeHeapUse, ARecordedHeapViewKeepsItsAliasableOwnersMappings)
         SCOPED_TRACE(int(mode));
         @autoreleasepool {
             id<MTLHeap> h = facade::heap(mode, 4 * quarter);
-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                         width:256
-                                                                                        height:256
-                                                                                     mipmapped:NO];
-            d.storageMode = mode;
-            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+            MTLTextureDescriptor *d = makeTexDesc(MTLPixelFormatRGBA8Unorm, 256, 256, mode,
+                                                  MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
             id<MTLTexture> a = [h newTextureWithDescriptor:d];
             id<MTLTexture> b = [h newTextureWithDescriptor:d];
             id<MTLTexture> c = [h newTextureWithDescriptor:d];
@@ -330,11 +378,7 @@ TEST_F(FacadeHeapUse, ARecordedHeapViewKeepsItsAliasableOwnersMappings)
             id<MTLTexture> view = [b newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
             ASSERT_NE(view, nil);
             id<MTLCommandBuffer> cb = [[facade::device() newCommandQueue] commandBuffer];
-            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-            pass.colorAttachments[0].texture = view;
-            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-            [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+            [pass(cb, view) endEncoding];
             [b makeAliasable];
             b = nil;
             EXPECT_EQ(h.usedSize, 2 * quarter);
@@ -356,13 +400,10 @@ TEST_F(FacadeHeapUse, ACpuCopyOfAPrivateHeapsMemoryIsRefusedNeverLoaded)
         ASSERT_NE(h, nil);
         id<MTLBuffer> b = [h newBufferWithLength:0x10000 options:MTLResourceStorageModePrivate];
         ASSERT_NE(b, nil);
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                     width:16
-                                                                                    height:16
-                                                                                 mipmapped:NO];
-        d.storageMode = MTLStorageModePrivate;
-        d.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> t = [b newTextureWithDescriptor:d offset:0 bytesPerRow:256];
+        id<MTLTexture> t =
+            [b newTextureWithDescriptor:makeTexDesc(MTLPixelFormatRGBA8Unorm, 16, 16, MTLStorageModePrivate)
+                                 offset:0
+                            bytesPerRow:256];
         ASSERT_NE(t, nil);
         std::vector<uint8_t> bytes(16 * 16 * 4);
         bool raised = false;
@@ -387,13 +428,10 @@ TEST_F(FacadeHeapUse, ACommitBringsBackAPurgedHeapItReachesThroughViewsAndBuffer
             newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
         id<MTLBuffer> bytes = [heap newBufferWithLength:4096 options:MTLResourceStorageModeShared];
         ASSERT_NE(bytes, nil);
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                     width:16
-                                                                                    height:16
-                                                                                 mipmapped:NO];
-        d.storageMode = MTLStorageModeShared;
-        d.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> overBytes = [bytes newTextureWithDescriptor:d offset:0 bytesPerRow:64];
+        id<MTLTexture> overBytes =
+            [bytes newTextureWithDescriptor:makeTexDesc(MTLPixelFormatRGBA8Unorm, 16, 16, MTLStorageModeShared)
+                                     offset:0
+                                bytesPerRow:64];
         ASSERT_NE(overBytes, nil);
         id<MTLTexture> viewOverBytes = [overBytes newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
         const uint32_t index = ((SwitchMetalHeap *)heap)->_arena - 1;
@@ -427,13 +465,8 @@ TEST_F(FacadeHeapUse, ABlitFillAndCopyOfAPrivateHeapsBufferDoesNotCleanReservedP
         id<MTLBuffer> shared = [facade::device() newBufferWithLength:0x4000 options:MTLResourceStorageModeShared];
         ASSERT_NE(priv, nil);
         ASSERT_NE(shared, nil);
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                     width:16
-                                                                                    height:16
-                                                                                 mipmapped:NO];
-        d.storageMode = MTLStorageModePrivate;
-        d.usage = MTLTextureUsageShaderRead;
-        id<MTLTexture> tex = [h newTextureWithDescriptor:d];
+        id<MTLTexture> tex =
+            [h newTextureWithDescriptor:makeTexDesc(MTLPixelFormatRGBA8Unorm, 16, 16, MTLStorageModePrivate)];
         ASSERT_NE(tex, nil);
 
         id<MTLCommandBuffer> cb = [[facade::device() newCommandQueue] commandBuffer];
@@ -464,22 +497,14 @@ TEST_F(FacadeHeapUse, VolatileHeapWithAliasableResourcesPurgesOnGiveBackAndResto
             id<MTLHeap> h = facade::heap(mode, 4 * quarter);
             ASSERT_NE(h, nil);
             const uint32_t index = ((SwitchMetalHeap *)h)->_arena - 1;
-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                                                                         width:256
-                                                                                        height:256
-                                                                                     mipmapped:NO];
-            d.storageMode = mode;
-            d.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
-            id<MTLTexture> t = [h newTextureWithDescriptor:d];
+            id<MTLTexture> t =
+                [h newTextureWithDescriptor:makeTexDesc(MTLPixelFormatRGBA8Unorm, 256, 256, mode,
+                                                        MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView)];
             ASSERT_NE(t, nil);
             id<MTLTexture> view = [t newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
             ASSERT_NE(view, nil);
             id<MTLCommandBuffer> cb = [[facade::device() newCommandQueue] commandBuffer];
-            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-            rp.colorAttachments[0].texture = view;
-            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            [pass(cb, view) endEncoding];
             [t makeAliasable];
             EXPECT_EQ(h.usedSize, 0u);
             EXPECT_EQ([h setPurgeableState:MTLPurgeableStateVolatile], MTLPurgeableStateNonVolatile);
@@ -497,38 +522,14 @@ TEST_F(FacadeHeapUse, VolatileHeapWithAliasableResourcesPurgesOnGiveBackAndResto
 
 TEST_F(FacadeHeapUse, UseResourceWriteAndUseHeapFlushDataAndInvalidateNextPassConstants)
 {
-    const auto methodValues = [](const std::vector<uint32_t> &words, uint32_t targetMethod) {
-        std::vector<uint32_t> values;
-        for (size_t at = 0; at < words.size();) {
-            const uint32_t h = words[at++], form = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           method = (h & 0xfff) << 2;
-            if (!h)
-                continue;
-            if (form == 4) {
-                if (subc == 0 && method == targetMethod)
-                    values.push_back(count);
-                continue;
-            }
-            for (uint32_t i = 0; i < count && at < words.size(); i++, at++) {
-                const uint32_t m = form == 3 ? method : form == 5 && i ? method + 4 : method + 4 * (form == 1 ? i : 0);
-                if (subc == 0 && m == targetMethod)
-                    values.push_back(words[at]);
-            }
-        }
-        return values;
-    };
     const uint32_t flushAndData = uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES, FLUSH_DATA, TRUE) |
                                            NVDEF(NVB197, INVALIDATE_SHADER_CACHES, DATA, TRUE));
     const uint32_t dataAndConst = uint32_t(NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE) |
                                            NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, CONSTANT, TRUE));
 
-    MTLTextureDescriptor *t2d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                   width:64
-                                                                                  height:64
-                                                                               mipmapped:NO];
-    t2d.storageMode = MTLStorageModePrivate;
-    t2d.usage = MTLTextureUsageRenderTarget;
-    id<MTLTexture> secondTarget = [facade::device() newTextureWithDescriptor:t2d];
+    id<MTLTexture> secondTarget =
+        [facade::device() newTextureWithDescriptor:makeTexDesc(MTLPixelFormatBGRA8Unorm, 64, 64, MTLStorageModePrivate,
+                                                               MTLTextureUsageRenderTarget)];
     ASSERT_NE(secondTarget, nil);
     id<MTLBuffer> buf = [facade::device() newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     ASSERT_NE(buf, nil);
@@ -543,23 +544,53 @@ TEST_F(FacadeHeapUse, UseResourceWriteAndUseHeapFlushDataAndInvalidateNextPassCo
         else
             [a useResource:buf usage:MTLResourceUsageWrite];
         [a endEncoding];
-        MTLRenderPassDescriptor *d2 = [MTLRenderPassDescriptor renderPassDescriptor];
-        d2.colorAttachments[0].texture = secondTarget;
-        d2.colorAttachments[0].loadAction = MTLLoadActionClear;
-        d2.colorAttachments[0].storeAction = MTLStoreActionStore;
-        [[cb renderCommandEncoderWithDescriptor:d2] endEncoding];
+        [pass(cb, secondTarget) endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
         ASSERT_GT(kernel_model::model.jobs.size(), before);
         const std::vector<uint32_t> &words = kernel_model::model.jobs.back().words;
-        const auto flushes = methodValues(words, NVB197_INVALIDATE_SHADER_CACHES);
+        const auto flushes = kernel_model::methodValues(words, NVB197_INVALIDATE_SHADER_CACHES);
         ASSERT_GE(flushes.size(), 1u);
         EXPECT_EQ(flushes.front(), flushAndData);
-        const auto noWfi = methodValues(words, NVB197_INVALIDATE_SHADER_CACHES_NO_WFI);
+        const auto noWfi = kernel_model::methodValues(words, NVB197_INVALIDATE_SHADER_CACHES_NO_WFI);
         ASSERT_GE(noWfi.size(), 2u);
         EXPECT_EQ(noWfi.back(), dataAndConst);
     }
+}
+
+TEST_F(FacadeHeapUse, HeapTextureSizeAndAlignPreservesRefusalsAndSpecialLayouts)
+{
+    @autoreleasepool {
+        id<MTLDevice> dev = facade::device();
+        const MTLSizeAndAlign memSize = [dev
+            heapTextureSizeAndAlignWithDescriptor:makeTexDesc(MTLPixelFormatBGRA8Unorm, 64, 64,
+                                                              MTLStorageModeMemoryless, MTLTextureUsageShaderRead)];
+        EXPECT_EQ(memSize.size, 0u);
+        EXPECT_EQ(memSize.align, 0u);
+
+        const MTLSizeAndAlign badSize =
+            [dev heapTextureSizeAndAlignWithDescriptor:makeTexDesc(MTLPixelFormatBGRA8Unorm, 0, 64,
+                                                                   MTLStorageModePrivate, MTLTextureUsageShaderRead)];
+        EXPECT_EQ(badSize.size, 0u);
+        EXPECT_EQ(badSize.align, 128u);
+
+        const MTLSizeAndAlign x32Size =
+            [dev heapTextureSizeAndAlignWithDescriptor:makeTexDesc(MTLPixelFormatX32_Stencil8, 64, 64,
+                                                                   MTLStorageModePrivate, MTLTextureUsageShaderRead)];
+        EXPECT_GT(x32Size.size, 0u);
+        EXPECT_GT(x32Size.align, 0u);
+    }
+}
+
+TEST_F(FacadeHeapUse, UntouchedMemorylessColorAttachmentsElideCTBindingThroughFacade)
+{
+    expectMemorylessCtSelect(false, 1u);
+}
+
+TEST_F(FacadeHeapUse, IndirectExecuteCommandsKeepsMemorylessColorAttachmentsBound)
+{
+    expectMemorylessCtSelect(true, 3u);
 }
 
 }  // namespace

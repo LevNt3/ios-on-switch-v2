@@ -184,7 +184,7 @@ void TegraDisplayB::select(unsigned window)
 void TegraDisplayB::commit(uint32_t update)
 {
 #if defined(__aarch64__) && !defined(SWITCH_MMIO_HOST_MODEL)
-    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("dsb oshst" ::: "memory");
 #endif
     write(DC_CMD_STATE_CONTROL, update << 8);
     write(DC_CMD_STATE_CONTROL, update);
@@ -206,7 +206,7 @@ bool TegraDisplayB::powerUp(char *why, size_t size)
     switch_car_rmw(kLvl2ClockGateOverrideA, kOverrideDisb, 0);
     IODelay(1);
     tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDcb, false);
-    emcRefusedLogged = false;
+    __atomic_store_n(&emcRefusedLogged, false, __ATOMIC_RELEASE);
     for (const Reg &reg : kInit) {
         write(reg.index, reg.value);
     }
@@ -237,7 +237,7 @@ void TegraDisplayB::setMode(const struct switch_dp_mode &mode)
               0,
               {}};
     forgetWindows();
-    emcRefusedLogged = false;
+    __atomic_store_n(&emcRefusedLogged, false, __ATOMIC_RELEASE);
     for (unsigned w = 0; w < kWindows; ++w) {
         select(w);
         write(DC_WIN_WIN_OPTIONS, 0);
@@ -293,6 +293,62 @@ void TegraDisplayB::enableSor(bool on)
     write(DC_CMD_STATE_ACCESS, kStateAccessReadActive);
 }
 
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
+void TegraDisplayB::emcWorker(thread_call_param_t arg, thread_call_param_t)
+{
+    static_cast<TegraDisplayB *>(arg)->flushEmc();
+}
+
+void TegraDisplayB::flushEmc()
+{
+    for (;;) {
+        switch_display_memory_head req = {};
+        IOLockLock(emcLock);
+        if (emcStopping || !emcDirty) {
+            IOLockUnlock(emcLock);
+            return;
+        }
+        req = emcDesired;
+        emcDirty = false;
+        IOLockUnlock(emcLock);
+        if (const int err = switch_emc_display_memory_reserve(&req); err == 0) {
+            __atomic_store_n(&emcRefusedLogged, false, __ATOMIC_RELEASE);
+        } else if (!__atomic_exchange_n(&emcRefusedLogged, true, __ATOMIC_ACQ_REL)) {
+            IOLog("SwitchDisplayPort: DCB memory plan refused (%d); continuing without EMC reservation\n", err);
+        }
+    }
+}
+#endif
+
+void TegraDisplayB::shutdownAsync()
+{
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
+    bool releasePending = false;
+    switch_display_memory_head releaseReq = {};
+    if (emcLock) {
+        IOLockLock(emcLock);
+        releasePending = emcDirty && emcDesired.peak_bytes_per_second == 0;
+        if (releasePending)
+            releaseReq = emcDesired;
+        emcStopping = true;
+        emcDirty = false;
+        IOLockUnlock(emcLock);
+    }
+    if (emcCall) {
+        (void)thread_call_cancel_wait(emcCall);
+        thread_call_free(emcCall);
+        emcCall = nullptr;
+    }
+    if (emcLock) {
+        IOLockFree(emcLock);
+        emcLock = nullptr;
+    }
+    emcStopping = false;
+    if (releasePending)
+        (void)switch_emc_display_memory_reserve(&releaseReq);
+#endif
+}
+
 void TegraDisplayB::reserveMemory(const FrameMemory &next)
 {
     if (sameMemoryPlan(memory, next.windows, next.peakBytes))
@@ -300,10 +356,27 @@ void TegraDisplayB::reserveMemory(const FrameMemory &next)
     memory.peak_bytes_per_second = next.peakBytes;
     for (unsigned w = 0; w < kWindows; ++w)
         memory.windows[w] = next.windows[w];
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
+    if (!emcLock)
+        emcLock = IOLockAlloc();
+    if (!emcCall && emcLock) {
+        emcCall =
+            thread_call_allocate_with_options(emcWorker, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    }
+    if (emcLock && emcCall) {
+        IOLockLock(emcLock);
+        if (!emcStopping) {
+            emcDesired = memory;
+            emcDirty = true;
+        }
+        IOLockUnlock(emcLock);
+        (void)thread_call_enter(emcCall);
+        return;
+    }
+#endif
     if (const int err = switch_emc_display_memory_reserve(&memory); err == 0) {
-        emcRefusedLogged = false;
-    } else if (!emcRefusedLogged) {
-        emcRefusedLogged = true;
+        __atomic_store_n(&emcRefusedLogged, false, __ATOMIC_RELEASE);
+    } else if (!__atomic_exchange_n(&emcRefusedLogged, true, __ATOMIC_ACQ_REL)) {
         IOLog("SwitchDisplayPort: DCB memory plan refused (%d); continuing without EMC reservation\n", err);
     }
 }
@@ -466,6 +539,17 @@ void TegraDisplayB::frameInterrupt(bool enable)
     }
 }
 
+void TegraDisplayB::maskInterrupts()
+{
+    if (base == nullptr)
+        return;
+    frameInterruptEnabled = false;
+    write(DC_CMD_INT_ENABLE, 0);
+    write(DC_CMD_INT_MASK, 0);
+    write(DC_CMD_INT_STATUS, ~0u);
+    (void)read(DC_CMD_INT_STATUS);
+}
+
 uint32_t TegraDisplayB::takeInterrupt()
 {
     const uint32_t cause = read(DC_CMD_INT_STATUS);
@@ -474,15 +558,25 @@ uint32_t TegraDisplayB::takeInterrupt()
     return cause;
 }
 
-void TegraDisplayB::powerDown()
+void TegraDisplayB::finishPowerDown()
+{
+    mcFlushing = false;
+    switch_car_reset_assert(kClockDisp2);
+    releaseBandwidth();
+    switch_car_clock_disable(kClockDisp2);
+    (void)switch_pmc_partition_off(kPartitionDisb);
+}
+
+TegraDisplayB::PollStatus TegraDisplayB::powerDownBegin()
 {
     if (base == nullptr || !switch_car_clock_enabled(kClockDisp2)) {
-        return;
+        mcFlushing = false;
+        return PollStatus::Done;
     }
     write(DC_CMD_INT_ENABLE, 0);
     frameInterruptEnabled = false;
     forgetWindows();
-    emcRefusedLogged = false;
+    __atomic_store_n(&emcRefusedLogged, false, __ATOMIC_RELEASE);
     write(DC_CMD_INT_MASK, 0);
     write(DC_CMD_STATE_ACCESS, kStateAccessReadActive | kStateAccessWriteActive);
     write(DC_DISP_DISP_WIN_OPTIONS, 0);
@@ -494,20 +588,48 @@ void TegraDisplayB::powerDown()
           read(DC_WINBUF_AD_UFLOW_STATUS + 0x200u), read(DC_WINBUF_AD_UFLOW_STATUS + 0x400u));
 #endif
     tegra_mc_hot_reset(kMcHotResetControl, kMcHotResetDcb, true);
-    uint32_t settled = 0;
-    for (uint32_t i = 0; i < 1000 && settled < 5; ++i) {
+    mcFlushSettled = 0;
+    mcFlushPolls = 0;
+    mcFlushing = true;
+    return powerDownStep();
+}
+
+TegraDisplayB::PollStatus TegraDisplayB::powerDownStep()
+{
+    if (!mcFlushing)
+        return PollStatus::Done;
+    constexpr uint32_t kFastReads = 5;
+    constexpr uint32_t kMaxTicks = 10;
+    for (uint32_t i = 0; i < kFastReads && mcFlushSettled < 5; ++i) {
         if (!(tegra_smmu_read(kMcHotResetControl) & kMcHotResetDcb)) {
             IOLog("SwitchDisplayPort: DCB MC hot reset request cleared during flush\n");
-            break;
+            finishPowerDown();
+            return PollStatus::Done;
         }
-        settled = (tegra_smmu_read(kMcHotResetStatus) & kMcHotResetDcb) ? settled + 1 : 0;
-        if (settled < 5)
+        mcFlushSettled = (tegra_smmu_read(kMcHotResetStatus) & kMcHotResetDcb) ? mcFlushSettled + 1 : 0;
+        if (mcFlushSettled < 5)
             IODelay(10);
     }
-    if (settled < 5)
-        IOLog("SwitchDisplayPort: DCB MC hot reset flush timed out (STATUS %#x)\n", tegra_smmu_read(kMcHotResetStatus));
-    switch_car_reset_assert(kClockDisp2);
-    releaseBandwidth();
-    switch_car_clock_disable(kClockDisp2);
-    (void)switch_pmc_partition_off(kPartitionDisb);
+    if (mcFlushSettled >= 5) {
+        finishPowerDown();
+        return PollStatus::Done;
+    }
+    if (++mcFlushPolls < kMaxTicks)
+        return PollStatus::Pending;
+    IOLog("SwitchDisplayPort: DCB MC hot reset flush timed out (STATUS %#x)\n", tegra_smmu_read(kMcHotResetStatus));
+    finishPowerDown();
+    return PollStatus::Done;
+}
+
+void TegraDisplayB::powerDown()
+{
+    if (!mcFlushing && powerDownBegin() == PollStatus::Done)
+        return;
+    while (powerDownStep() == PollStatus::Pending) {
+#if defined(KERNEL) && !defined(SWITCH_MMIO_HOST_MODEL)
+        IOSleep(1);
+#else
+        IODelay(10);
+#endif
+    }
 }

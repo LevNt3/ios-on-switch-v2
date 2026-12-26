@@ -2,7 +2,7 @@
 # Translated from the compile, archive and generator commands of the meson builds that reproduce main's NVK dylibs.
 
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "mesa_args", "mesa_cc_library", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "mesa_args", "mesa_bindgen", "mesa_cc_library", "mesa_file")
 load("//third_party/mesa/bazel:rust.bzl", "NOUVEAU_RUST_ARGS", "RUST_GLOBAL_ARGS", "mesa_rust_library")
 
 package(default_visibility = ["//visibility:public"])
@@ -28,6 +28,7 @@ filegroup(
 
 mesa_cc_library(
     name = "compiler_bindings",
+    headers = "//third_party/mesa:headers_nir",
     c_args = mesa_args(
         "c",
         extra = {
@@ -277,6 +278,7 @@ mesa_cc_library(
 
 mesa_cc_library(
     name = "compiler_c_helpers",
+    headers = "//third_party/mesa:headers_nir",
     c_args = mesa_args(
         "c",
         extra = [
@@ -297,280 +299,140 @@ mesa_cc_library(
     ],
 )
 
-mesa_genrule(
+mesa_bindgen(
     name = "_gen_bindings_rs",
-    srcs = [
-        "bindings.h",
-        "//third_party/mesa:header_files",
+    bindgen_args = [
+        "--wrap-unsafe-ops",
+        "--raw-line",
+        "#![allow(clippy::all)]",
+        "--raw-line",
+        "#![allow(warnings)]",
+        "--raw-line",
+        "#![allow(unsafe_op_in_unsafe_fn)]",
+        "--allowlist-var",
+        "NIR_.*",
+        "--allowlist-var",
+        "nir_.*_infos",
+        "--allowlist-var",
+        "rust_.*",
+        "--allowlist-function",
+        "glsl_.*",
+        "--allowlist-function",
+        "_mesa_shader_stage_to_string",
+        "--allowlist-function",
+        "_mesa_.*half.*",
+        "--allowlist-function",
+        "_mesa_.*float16.*",
+        "--allowlist-function",
+        "nir_.*",
+        "--allowlist-function",
+        "compiler_rs.*",
+        "--allowlist-function",
+        "u_memstream.*",
+        "--allowlist-function",
+        "util_dynarray.*",
+        "--allowlist-type",
+        "u_memstream",
+        "--no-prepend-enum-name",
+        "--with-derive-default",
+        "--wrap-static-fns-suffix",
+        "_compiler_rs_extern",
+        "--allowlist-type",
+        "exec_list",
+        "--allowlist-type",
+        "exec_node",
+        "--allowlist-type",
+        "float_controls",
+        "--allowlist-type",
+        "gc_ctx",
+        "--allowlist-type",
+        "gl_access_qualifier",
+        "--allowlist-type",
+        "gl_frag_result",
+        "--allowlist-type",
+        "gl_interp_mode",
+        "--allowlist-type",
+        "mesa_shader_stage",
+        "--allowlist-type",
+        "gl_subgroup_size",
+        "--allowlist-type",
+        "gl_system_value",
+        "--allowlist-type",
+        "gl_tess_spacing",
+        "--allowlist-type",
+        "gl_varying_slot",
+        "--allowlist-type",
+        "gl_vert_attrib",
+        "--allowlist-type",
+        "glsl_sampler_dim",
+        "--allowlist-type",
+        "glsl_type",
+        "--allowlist-type",
+        "glsl_matrix_layout",
+        "--allowlist-type",
+        "nir_.*",
+        "--allowlist-type",
+        "mesa_scope",
+        "--allowlist-type",
+        "mesa_prim",
+        "--allowlist-type",
+        "mesa_shader_stage",
+        "--allowlist-type",
+        "shader_info",
+        "--allowlist-type",
+        "tess_primitive_mode",
+        "--allowlist-type",
+        "u_printf_info",
+        "--allowlist-type",
+        "util_dynarray",
     ],
-    outs = [
-        "_gen/bindings.rs",
-        "bindings.c",
+    extra_clang_args = [
+        "-DXXH_FORCE_ALIGN_CHECK=0",
+        "-DXXH_FORCE_MEMORY_ACCESS=0",
     ],
-    cmd = select({
-        "//third_party/mesa/bazel:ios": "LIBCLANG_PATH=\"$$PWD/$$(dirname $(execpath @nvk_libclang//:lib/libclang.dylib))\" PATH=\"$$PWD/$$(dirname $(execpath @nvk_rust//:bin/rustfmt)):$$PATH\" BINDGEN_EXTRA_CLANG_ARGS=\"$(BINDGEN_CLANG_ARGS)\" $(execpath //third_party/mesa/bazel:bindgen) $(execpath bindings.h) --output $(execpath _gen/bindings.rs) --wrap-unsafe-ops --raw-line '#![allow(clippy::all)]' --raw-line '#![allow(warnings)]' --raw-line '#![allow(unsafe_op_in_unsafe_fn)]' --allowlist-var 'NIR_.*' --allowlist-var 'nir_.*_infos' --allowlist-var 'rust_.*' --allowlist-function 'glsl_.*' --allowlist-function _mesa_shader_stage_to_string --allowlist-function '_mesa_.*half.*' --allowlist-function '_mesa_.*float16.*' --allowlist-function 'nir_.*' --allowlist-function 'compiler_rs.*' --allowlist-function 'u_memstream.*' --allowlist-function 'util_dynarray.*' --allowlist-type u_memstream --no-prepend-enum-name --with-derive-default --wrap-static-fns-suffix _compiler_rs_extern --allowlist-type exec_list --allowlist-type exec_node --allowlist-type float_controls --allowlist-type gc_ctx --allowlist-type gl_access_qualifier --allowlist-type gl_frag_result --allowlist-type gl_interp_mode --allowlist-type mesa_shader_stage --allowlist-type gl_subgroup_size --allowlist-type gl_system_value --allowlist-type gl_tess_spacing --allowlist-type gl_varying_slot --allowlist-type gl_vert_attrib --allowlist-type glsl_sampler_dim --allowlist-type glsl_type --allowlist-type glsl_matrix_layout --allowlist-type 'nir_.*' --allowlist-type mesa_scope --allowlist-type mesa_prim --allowlist-type mesa_shader_stage --allowlist-type shader_info --allowlist-type tess_primitive_mode --allowlist-type u_printf_info --allowlist-type util_dynarray --experimental --wrap-static-fns --wrap-static-fns-path $(execpath bindings.c) --rust-target 1.96.1 --rust-edition 2021 -- -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS '-DPACKAGE_VERSION=\"27.0.0-devel\"' -DHAVE_OPENGL=0 -DHAVE_OPENGL_ES_1=0 -DHAVE_OPENGL_ES_2=0 -DMESA_SYSTEM_HAS_KMS_DRM=0 -DHAVE_NVK -DBUILDING_MESA -DVK_ENABLE_BETA_EXTENSIONS -DVIDEO_CODEC_VC1DEC=0 -DVIDEO_CODEC_H264DEC=0 -DVIDEO_CODEC_H264ENC=0 -DVIDEO_CODEC_H265DEC=0 -DVIDEO_CODEC_H265ENC=0 -DVIDEO_CODEC_AV1DEC=1 -DVIDEO_CODEC_AV1ENC=1 -DVIDEO_CODEC_VP9DEC=1 -DVIDEO_CODEC_MPEG12DEC=1 -DVIDEO_CODEC_JPEGDEC=1 -DUSE_LIBGLVND=0 -DHAVE_GFX_COMPUTE -DGLAPI_EXPORT_PROTO_ENTRY_POINTS=1 -DALLOW_KCMP -DMESA_DEBUG=0 -DHAVE___BUILTIN_BSWAP32 -DHAVE___BUILTIN_BSWAP64 -DHAVE___BUILTIN_CLZ -DHAVE___BUILTIN_CLZLL -DHAVE___BUILTIN_CTZ -DHAVE___BUILTIN_EXPECT -DHAVE___BUILTIN_FFS -DHAVE___BUILTIN_FFSLL -DHAVE___BUILTIN_POPCOUNT -DHAVE___BUILTIN_POPCOUNTLL -DHAVE___BUILTIN_UNREACHABLE -DHAVE___BUILTIN_TYPES_COMPATIBLE_P -DHAVE___BUILTIN_ADD_OVERFLOW -DHAVE_FUNC_ATTRIBUTE_CONST -DHAVE_FUNC_ATTRIBUTE_FLATTEN -DHAVE_FUNC_ATTRIBUTE_MALLOC -DHAVE_FUNC_ATTRIBUTE_PURE -DHAVE_FUNC_ATTRIBUTE_UNUSED -DHAVE_FUNC_ATTRIBUTE_WARN_UNUSED_RESULT -DHAVE_FUNC_ATTRIBUTE_WEAK -DHAVE_FUNC_ATTRIBUTE_FORMAT -DHAVE_FUNC_ATTRIBUTE_PACKED -DHAVE_FUNC_ATTRIBUTE_RETURNS_NONNULL -DHAVE_FUNC_ATTRIBUTE_NORETURN -DHAVE_FUNC_ATTRIBUTE_COLD -DHAVE_FUNC_ATTRIBUTE_VISIBILITY -DHAVE_UINT128 -DHAVE_FMEMOPEN -DUSE_GCC_ATOMIC_BUILTINS -DHAS_SCHED_H -DHAVE_SYS_SYSCTL_H -DHAVE_XLOCALE_H -DHAVE_DLFCN_H -DHAVE_SYS_SHM_H -DHAVE_CET_H -DHAVE_POLL_H -DHAVE_FENV_H -DHAVE_STRTOF -DHAVE_MKOSTEMP -DHAVE_FLOCK -DHAVE_STRTOK_R -DHAVE_SYSCONF -DHAVE_SC_PHYS_PAGES -DHAVE_BSD_QSORT_R -DHAVE_STRUCT_TIMESPEC -DHAVE_POSIX_MEMALIGN -DHAVE_DIRENT_D_TYPE -DHAVE_STRTOD_L -DHAVE_DLADDR -DHAVE_PTHREAD -DDRAW_LLVM_AVAILABLE=0 -DAMD_LLVM_AVAILABLE=0 -DGALLIVM_USE_ORCJIT=0 -DTHREAD_SANITIZER=0 -DHAVE_DRI2 -DHAVE_RENDERDOC_INTEGRATION=0 --target=aarch64-apple-ios -DNDEBUG -Ithird_party/mesa/src/compiler/nir/. -I$(GENDIR)/third_party/mesa/src/compiler/nir/. -Ithird_party/mesa/src/compiler/. -I$(GENDIR)/third_party/mesa/src/compiler/. -Ithird_party/mesa/src/. -I$(GENDIR)/third_party/mesa/src/. -Ithird_party/mesa/include/. -I$(GENDIR)/third_party/mesa/include/. -Ithird_party/mesa/include/. -I$(GENDIR)/third_party/mesa/include/. -Ithird_party/mesa/src/util/.. -I$(GENDIR)/third_party/mesa/src/util/.. -DXXH_FORCE_ALIGN_CHECK=0 -DXXH_FORCE_MEMORY_ACCESS=0 -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS '-DPACKAGE_VERSION=\"27.0.0-devel\"' -DHAVE_OPENGL=0 -DHAVE_OPENGL_ES_1=0 -DHAVE_OPENGL_ES_2=0 -DMESA_SYSTEM_HAS_KMS_DRM=0 -DHAVE_NVK -DBUILDING_MESA -DVK_ENABLE_BETA_EXTENSIONS -DVIDEO_CODEC_VC1DEC=0 -DVIDEO_CODEC_H264DEC=0 -DVIDEO_CODEC_H264ENC=0 -DVIDEO_CODEC_H265DEC=0 -DVIDEO_CODEC_H265ENC=0 -DVIDEO_CODEC_AV1DEC=1 -DVIDEO_CODEC_AV1ENC=1 -DVIDEO_CODEC_VP9DEC=1 -DVIDEO_CODEC_MPEG12DEC=1 -DVIDEO_CODEC_JPEGDEC=1 -DUSE_LIBGLVND=0 -DHAVE_GFX_COMPUTE -DGLAPI_EXPORT_PROTO_ENTRY_POINTS=1 -DALLOW_KCMP -DMESA_DEBUG=0 -DHAVE___BUILTIN_BSWAP32 -DHAVE___BUILTIN_BSWAP64 -DHAVE___BUILTIN_CLZ -DHAVE___BUILTIN_CLZLL -DHAVE___BUILTIN_CTZ -DHAVE___BUILTIN_EXPECT -DHAVE___BUILTIN_FFS -DHAVE___BUILTIN_FFSLL -DHAVE___BUILTIN_POPCOUNT -DHAVE___BUILTIN_POPCOUNTLL -DHAVE___BUILTIN_UNREACHABLE -DHAVE___BUILTIN_TYPES_COMPATIBLE_P -DHAVE___BUILTIN_ADD_OVERFLOW -DHAVE_FUNC_ATTRIBUTE_CONST -DHAVE_FUNC_ATTRIBUTE_FLATTEN -DHAVE_FUNC_ATTRIBUTE_MALLOC -DHAVE_FUNC_ATTRIBUTE_PURE -DHAVE_FUNC_ATTRIBUTE_UNUSED -DHAVE_FUNC_ATTRIBUTE_WARN_UNUSED_RESULT -DHAVE_FUNC_ATTRIBUTE_WEAK -DHAVE_FUNC_ATTRIBUTE_FORMAT -DHAVE_FUNC_ATTRIBUTE_PACKED -DHAVE_FUNC_ATTRIBUTE_RETURNS_NONNULL -DHAVE_FUNC_ATTRIBUTE_NORETURN -DHAVE_FUNC_ATTRIBUTE_COLD -DHAVE_FUNC_ATTRIBUTE_VISIBILITY -DHAVE_UINT128 -DHAVE_FMEMOPEN -DUSE_GCC_ATOMIC_BUILTINS -DHAS_SCHED_H -DHAVE_SYS_SYSCTL_H -DHAVE_XLOCALE_H -DHAVE_DLFCN_H -DHAVE_SYS_SHM_H -DHAVE_CET_H -DHAVE_POLL_H -DHAVE_FENV_H -DHAVE_STRTOF -DHAVE_MKOSTEMP -DHAVE_FLOCK -DHAVE_STRTOK_R -DHAVE_SYSCONF -DHAVE_SC_PHYS_PAGES -DHAVE_BSD_QSORT_R -DHAVE_STRUCT_TIMESPEC -DHAVE_POSIX_MEMALIGN -DHAVE_DIRENT_D_TYPE -DHAVE_STRTOD_L -DHAVE_DLADDR -DHAVE_PTHREAD -DDRAW_LLVM_AVAILABLE=0 -DAMD_LLVM_AVAILABLE=0 -DGALLIVM_USE_ORCJIT=0 -DTHREAD_SANITIZER=0 -DHAVE_DRI2 -DHAVE_RENDERDOC_INTEGRATION=0 -std=c11",
-        "//conditions:default": "LIBCLANG_PATH=\"$$PWD/$$(dirname $(execpath @nvk_libclang//:lib/libclang.dylib))\" PATH=\"$$PWD/$$(dirname $(execpath @nvk_rust//:bin/rustfmt)):$$PATH\" BINDGEN_EXTRA_CLANG_ARGS=\"$(BINDGEN_CLANG_ARGS)\" $(execpath //third_party/mesa/bazel:bindgen) $(execpath bindings.h) --output $(execpath _gen/bindings.rs) --wrap-unsafe-ops --raw-line '#![allow(clippy::all)]' --raw-line '#![allow(warnings)]' --raw-line '#![allow(unsafe_op_in_unsafe_fn)]' --allowlist-var 'NIR_.*' --allowlist-var 'nir_.*_infos' --allowlist-var 'rust_.*' --allowlist-function 'glsl_.*' --allowlist-function _mesa_shader_stage_to_string --allowlist-function '_mesa_.*half.*' --allowlist-function '_mesa_.*float16.*' --allowlist-function 'nir_.*' --allowlist-function 'compiler_rs.*' --allowlist-function 'u_memstream.*' --allowlist-function 'util_dynarray.*' --allowlist-type u_memstream --no-prepend-enum-name --with-derive-default --wrap-static-fns-suffix _compiler_rs_extern --allowlist-type exec_list --allowlist-type exec_node --allowlist-type float_controls --allowlist-type gc_ctx --allowlist-type gl_access_qualifier --allowlist-type gl_frag_result --allowlist-type gl_interp_mode --allowlist-type mesa_shader_stage --allowlist-type gl_subgroup_size --allowlist-type gl_system_value --allowlist-type gl_tess_spacing --allowlist-type gl_varying_slot --allowlist-type gl_vert_attrib --allowlist-type glsl_sampler_dim --allowlist-type glsl_type --allowlist-type glsl_matrix_layout --allowlist-type 'nir_.*' --allowlist-type mesa_scope --allowlist-type mesa_prim --allowlist-type mesa_shader_stage --allowlist-type shader_info --allowlist-type tess_primitive_mode --allowlist-type u_printf_info --allowlist-type util_dynarray --experimental --wrap-static-fns --wrap-static-fns-path $(execpath bindings.c) --rust-target 1.96.1 --rust-edition 2021 -- -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS '-DPACKAGE_VERSION=\"27.0.0-devel\"' -DHAVE_OPENGL=0 -DHAVE_OPENGL_ES_1=0 -DHAVE_OPENGL_ES_2=0 -DMESA_SYSTEM_HAS_KMS_DRM=0 -DHAVE_NVK -DBUILDING_MESA -DVK_ENABLE_BETA_EXTENSIONS -DVIDEO_CODEC_VC1DEC=0 -DVIDEO_CODEC_H264DEC=0 -DVIDEO_CODEC_H264ENC=0 -DVIDEO_CODEC_H265DEC=0 -DVIDEO_CODEC_H265ENC=0 -DVIDEO_CODEC_AV1DEC=1 -DVIDEO_CODEC_AV1ENC=1 -DVIDEO_CODEC_VP9DEC=1 -DVIDEO_CODEC_MPEG12DEC=1 -DVIDEO_CODEC_JPEGDEC=1 -DUSE_LIBGLVND=0 -DHAVE_GFX_COMPUTE -DGLAPI_EXPORT_PROTO_ENTRY_POINTS=1 -DALLOW_KCMP -DMESA_DEBUG=0 -DHAVE___BUILTIN_BSWAP32 -DHAVE___BUILTIN_BSWAP64 -DHAVE___BUILTIN_CLZ -DHAVE___BUILTIN_CLZLL -DHAVE___BUILTIN_CTZ -DHAVE___BUILTIN_EXPECT -DHAVE___BUILTIN_FFS -DHAVE___BUILTIN_FFSLL -DHAVE___BUILTIN_POPCOUNT -DHAVE___BUILTIN_POPCOUNTLL -DHAVE___BUILTIN_UNREACHABLE -DHAVE___BUILTIN_TYPES_COMPATIBLE_P -DHAVE___BUILTIN_ADD_OVERFLOW -DHAVE_FUNC_ATTRIBUTE_CONST -DHAVE_FUNC_ATTRIBUTE_FLATTEN -DHAVE_FUNC_ATTRIBUTE_MALLOC -DHAVE_FUNC_ATTRIBUTE_PURE -DHAVE_FUNC_ATTRIBUTE_UNUSED -DHAVE_FUNC_ATTRIBUTE_WARN_UNUSED_RESULT -DHAVE_FUNC_ATTRIBUTE_WEAK -DHAVE_FUNC_ATTRIBUTE_FORMAT -DHAVE_FUNC_ATTRIBUTE_PACKED -DHAVE_FUNC_ATTRIBUTE_RETURNS_NONNULL -DHAVE_FUNC_ATTRIBUTE_NORETURN -DHAVE_FUNC_ATTRIBUTE_COLD -DHAVE_FUNC_ATTRIBUTE_VISIBILITY -DHAVE_UINT128 -DHAVE_FMEMOPEN -DUSE_GCC_ATOMIC_BUILTINS -DHAS_SCHED_H -DHAVE_SYS_SYSCTL_H -DHAVE_XLOCALE_H -DHAVE_DLFCN_H -DHAVE_SYS_SHM_H -DHAVE_CET_H -DHAVE_POLL_H -DHAVE_FENV_H -DHAVE_STRTOF -DHAVE_MKOSTEMP -DHAVE_FLOCK -DHAVE_STRTOK_R -DHAVE_SYSCONF -DHAVE_SC_PHYS_PAGES -DHAVE_BSD_QSORT_R -DHAVE_STRUCT_TIMESPEC -DHAVE_POSIX_MEMALIGN -DHAVE_DIRENT_D_TYPE -DHAVE_STRTOD_L -DHAVE_DLADDR -DHAVE_PTHREAD -DDRAW_LLVM_AVAILABLE=0 -DAMD_LLVM_AVAILABLE=0 -DGALLIVM_USE_ORCJIT=0 -DTHREAD_SANITIZER=0 -DHAVE_DRI2 -DHAVE_RENDERDOC_INTEGRATION=0 -DNDEBUG -Ithird_party/mesa/src/compiler/nir/. -I$(GENDIR)/third_party/mesa/src/compiler/nir/. -Ithird_party/mesa/src/compiler/. -I$(GENDIR)/third_party/mesa/src/compiler/. -Ithird_party/mesa/src/. -I$(GENDIR)/third_party/mesa/src/. -Ithird_party/mesa/include/. -I$(GENDIR)/third_party/mesa/include/. -Ithird_party/mesa/include/. -I$(GENDIR)/third_party/mesa/include/. -Ithird_party/mesa/src/util/.. -I$(GENDIR)/third_party/mesa/src/util/.. -DXXH_FORCE_ALIGN_CHECK=0 -DXXH_FORCE_MEMORY_ACCESS=0 -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS '-DPACKAGE_VERSION=\"27.0.0-devel\"' -DHAVE_OPENGL=0 -DHAVE_OPENGL_ES_1=0 -DHAVE_OPENGL_ES_2=0 -DMESA_SYSTEM_HAS_KMS_DRM=0 -DHAVE_NVK -DBUILDING_MESA -DVK_ENABLE_BETA_EXTENSIONS -DVIDEO_CODEC_VC1DEC=0 -DVIDEO_CODEC_H264DEC=0 -DVIDEO_CODEC_H264ENC=0 -DVIDEO_CODEC_H265DEC=0 -DVIDEO_CODEC_H265ENC=0 -DVIDEO_CODEC_AV1DEC=1 -DVIDEO_CODEC_AV1ENC=1 -DVIDEO_CODEC_VP9DEC=1 -DVIDEO_CODEC_MPEG12DEC=1 -DVIDEO_CODEC_JPEGDEC=1 -DUSE_LIBGLVND=0 -DHAVE_GFX_COMPUTE -DGLAPI_EXPORT_PROTO_ENTRY_POINTS=1 -DALLOW_KCMP -DMESA_DEBUG=0 -DHAVE___BUILTIN_BSWAP32 -DHAVE___BUILTIN_BSWAP64 -DHAVE___BUILTIN_CLZ -DHAVE___BUILTIN_CLZLL -DHAVE___BUILTIN_CTZ -DHAVE___BUILTIN_EXPECT -DHAVE___BUILTIN_FFS -DHAVE___BUILTIN_FFSLL -DHAVE___BUILTIN_POPCOUNT -DHAVE___BUILTIN_POPCOUNTLL -DHAVE___BUILTIN_UNREACHABLE -DHAVE___BUILTIN_TYPES_COMPATIBLE_P -DHAVE___BUILTIN_ADD_OVERFLOW -DHAVE_FUNC_ATTRIBUTE_CONST -DHAVE_FUNC_ATTRIBUTE_FLATTEN -DHAVE_FUNC_ATTRIBUTE_MALLOC -DHAVE_FUNC_ATTRIBUTE_PURE -DHAVE_FUNC_ATTRIBUTE_UNUSED -DHAVE_FUNC_ATTRIBUTE_WARN_UNUSED_RESULT -DHAVE_FUNC_ATTRIBUTE_WEAK -DHAVE_FUNC_ATTRIBUTE_FORMAT -DHAVE_FUNC_ATTRIBUTE_PACKED -DHAVE_FUNC_ATTRIBUTE_RETURNS_NONNULL -DHAVE_FUNC_ATTRIBUTE_NORETURN -DHAVE_FUNC_ATTRIBUTE_COLD -DHAVE_FUNC_ATTRIBUTE_VISIBILITY -DHAVE_UINT128 -DHAVE_FMEMOPEN -DUSE_GCC_ATOMIC_BUILTINS -DHAS_SCHED_H -DHAVE_SYS_SYSCTL_H -DHAVE_XLOCALE_H -DHAVE_DLFCN_H -DHAVE_SYS_SHM_H -DHAVE_CET_H -DHAVE_POLL_H -DHAVE_FENV_H -DHAVE_STRTOF -DHAVE_MKOSTEMP -DHAVE_FLOCK -DHAVE_STRTOK_R -DHAVE_SYSCONF -DHAVE_SC_PHYS_PAGES -DHAVE_BSD_QSORT_R -DHAVE_STRUCT_TIMESPEC -DHAVE_POSIX_MEMALIGN -DHAVE_DIRENT_D_TYPE -DHAVE_STRTOD_L -DHAVE_DLADDR -DHAVE_PTHREAD -DDRAW_LLVM_AVAILABLE=0 -DAMD_LLVM_AVAILABLE=0 -DGALLIVM_USE_ORCJIT=0 -DTHREAD_SANITIZER=0 -DHAVE_DRI2 -DHAVE_RENDERDOC_INTEGRATION=0 -std=c11",
-    }),
-    toolchains = ["//third_party/mesa/bazel:bindgen_vars"],
-    tools = [
-        "//third_party/mesa/bazel:bindgen",
-        "//third_party/mesa/bazel:libclang",
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_libclang//:lib/libclang.dylib",
-        "@nvk_rust//:bin/rustfmt",
+    hdrs = ["//third_party/mesa:header_files_nir"],
+    header = "bindings.h",
+    include_dirs = [
+        "src/compiler/nir/.",
+        "gen:src/compiler/nir/.",
+        "src/compiler/.",
+        "gen:src/compiler/.",
+        "src/.",
+        "gen:src/.",
+        "include/.",
+        "gen:include/.",
+        "src/util/..",
+        "gen:src/util/..",
     ],
+    out_c = "bindings.c",
+    out_rs = "_gen/bindings.rs",
 )
 
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_as_slice_rs",
-    srcs = [
-        "as_slice.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/as_slice.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
+_STRUCTURED_RS = [
+    ("as_slice.rs", "as_slice.rs"),
+    ("bindings.c", "bindings.c"),
+    ("_gen/bindings.rs", "bindings.rs"),
+    ("bitset.rs", "bitset.rs"),
+    ("cfg.rs", "cfg.rs"),
+    ("dataflow.rs", "dataflow.rs"),
+    ("depth_first_search.rs", "depth_first_search.rs"),
+    ("enum_as_u8.rs", "enum_as_u8.rs"),
+    ("float16.rs", "float16.rs"),
+    ("lib.rs", "lib.rs"),
+    ("lower_bounded.rs", "lower_bounded.rs"),
+    ("memstream.rs", "memstream.rs"),
+    ("nir.rs", "nir.rs"),
+    ("nir_instr_printer.rs", "nir_instr_printer.rs"),
+    ("smallvec.rs", "smallvec.rs"),
+    ("union_find.rs", "union_find.rs"),
+    ("vec_pair.rs", "vec_pair.rs"),
+]
 
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_bindings_c",
-    srcs = [
-        "bindings.c",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/bindings.c",
-    ],
-    cmd = "cp $< $@",
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_bindings_rs",
-    srcs = [
-        "_gen/bindings.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/bindings.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_bitset_rs",
-    srcs = [
-        "bitset.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/bitset.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_cfg_rs",
-    srcs = [
-        "cfg.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/cfg.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_dataflow_rs",
-    srcs = [
-        "dataflow.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/dataflow.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_depth_first_search_rs",
-    srcs = [
-        "depth_first_search.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/depth_first_search.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_enum_as_u8_rs",
-    srcs = [
-        "enum_as_u8.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/enum_as_u8.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_float16_rs",
-    srcs = [
-        "float16.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/float16.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_lib_rs",
-    srcs = [
-        "lib.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/lib.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_lower_bounded_rs",
-    srcs = [
-        "lower_bounded.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/lower_bounded.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_memstream_rs",
-    srcs = [
-        "memstream.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/memstream.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_nir_rs",
-    srcs = [
-        "nir.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/nir.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_nir_instr_printer_rs",
-    srcs = [
-        "nir_instr_printer.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/nir_instr_printer.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_smallvec_rs",
-    srcs = [
-        "smallvec.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/smallvec.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_union_find_rs",
-    srcs = [
-        "union_find.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/union_find.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
-
-mesa_genrule(
-    name = "libcompiler_rlib_p_structured_vec_pair_rs",
-    srcs = [
-        "vec_pair.rs",
-    ],
-    outs = [
-        "libcompiler.rlib.p/structured/vec_pair.rs",
-    ],
-    cmd = "cp $< $@",
-    tools = [
-        "//third_party/mesa/bazel:rustfmt",
-        "@nvk_rust//:bin/rustfmt",
-    ],
-)
+[mesa_file(
+    name = "libcompiler_rlib_p_structured_" + out.replace(".", "_"),
+    out = "libcompiler.rlib.p/structured/" + out,
+    src = src,
+) for src, out in _STRUCTURED_RS]
 
 # --- Rust ------------------------------------------------------------------------------------------------------------
 # The compiler crate is compiled from meson's structured_sources copy (libcompiler.rlib.p/structured): its panic

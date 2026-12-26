@@ -13,34 +13,10 @@ namespace {
 std::map<uint32_t, uint32_t> twodMethods(size_t first)
 {
     std::map<uint32_t, uint32_t> out;
-    const auto &jobs = kernel_model::model.jobs;
-    for (size_t j = first; j < jobs.size(); j++) {
-        uint32_t op = 0, subc = 0, m = 0, left = 0;
-        const auto method = [&](uint32_t v) {
-            if (subc == gm20b::SUBC_2D)
-                out[m] = v;
-        };
-        for (const uint32_t w : jobs[j].words) {
-            if (left) {
-                method(w);
-                left--;
-                if (op == 1 || op == 5)
-                    m += 4;
-                if (op == 5)
-                    op = 3;
-                continue;
-            }
-            if (!w)
-                continue;
-            op = w >> 29;
-            subc = w >> 13 & 7;
-            m = (w & 0xfff) << 2;
-            if (op == 4)
-                method(w >> 16 & 0x1fff);
-            else
-                left = w >> 16 & 0x1fff;
-        }
-    }
+    kernel_model::forEachJobMethod(first, [&](uint32_t subc, uint32_t m, uint32_t v) {
+        if (subc == gm20b::SUBC_2D)
+            out[m] = v;
+    });
     return out;
 }
 
@@ -71,6 +47,43 @@ TEST_F(DeviceResolveTwod, AResolveIntoAMultisampledTextureFillsEverySample)
               uint32_t(NV902D_SET_PIXELS_FROM_MEMORY_SAMPLE_MODE_FILTER_POINT));
     EXPECT_EQ(uint64_t(m.at(NV902D_SET_DST_OFFSET_UPPER)) << 32 | m.at(NV902D_SET_DST_OFFSET_LOWER), ms.va);
     EXPECT_EQ(uint64_t(m.at(NV902D_SET_SRC_OFFSET_UPPER)) << 32 | m.at(NV902D_SET_SRC_OFFSET_LOWER), one.va);
+}
+
+TEST_F(DeviceResolveTwod, APartialResolveScalesOnlyTheResolvedArea)
+{
+    gm20b::Texture ms, one;
+    ASSERT_TRUE(dev.createStoredMultisample(32, 24, 70, 4, ms));
+    ASSERT_TRUE(dev.createTexture(24, 16, 70, one, false, true));
+    gm20b::CommandBuffer *cb = dev.begin();
+    ASSERT_NE(cb, nullptr);
+    const size_t first = kernel_model::model.jobs.size();
+    ASSERT_TRUE(cb->resolveTwod(ms, one, false, false, 12, 8));
+    EXPECT_FALSE(cb->resolveTwod(ms, one, false, false, 0, 8));
+    EXPECT_FALSE(cb->resolveTwod(ms, one, false, false, 12, 0));
+    uint32_t seq = 0;
+    ASSERT_TRUE(cb->commit(seq));
+    const auto m = twodMethods(first);
+    EXPECT_EQ(m.at(NV902D_SET_DST_WIDTH), 24u);
+    EXPECT_EQ(m.at(NV902D_SET_DST_HEIGHT), 16u);
+    EXPECT_EQ(m.at(NV902D_SET_SRC_WIDTH), 64u);
+    EXPECT_EQ(m.at(NV902D_SET_SRC_HEIGHT), 48u);
+    EXPECT_EQ(m.at(NV902D_SET_PIXELS_FROM_MEMORY_DST_WIDTH), 12u);
+    EXPECT_EQ(m.at(NV902D_SET_PIXELS_FROM_MEMORY_DST_HEIGHT), 8u);
+    EXPECT_EQ(m.at(NV902D_SET_PIXELS_FROM_MEMORY_DU_DX_INT), 2u);
+    EXPECT_EQ(m.at(NV902D_SET_PIXELS_FROM_MEMORY_DV_DY_INT), 2u);
+    EXPECT_EQ(m.at(NV902D_SET_PIXELS_FROM_MEMORY_SRC_X0_INT), 1u);
+    EXPECT_EQ(m.at(NV902D_PIXELS_FROM_MEMORY_SRC_Y0_INT), 1u);
+    EXPECT_EQ(uint64_t(m.at(NV902D_SET_DST_OFFSET_UPPER)) << 32 | m.at(NV902D_SET_DST_OFFSET_LOWER), one.va);
+    EXPECT_EQ(uint64_t(m.at(NV902D_SET_SRC_OFFSET_UPPER)) << 32 | m.at(NV902D_SET_SRC_OFFSET_LOWER), ms.va);
+
+    gm20b::CommandBuffer *cb2 = dev.begin();
+    ASSERT_NE(cb2, nullptr);
+    const size_t second = kernel_model::model.jobs.size();
+    ASSERT_TRUE(cb2->resolveTwod(ms, one, true, true, 12, 8));
+    ASSERT_TRUE(cb2->commit(seq));
+    const auto m2 = twodMethods(second);
+    EXPECT_EQ(m2.at(NV902D_RENDER_SOLID_PRIM_POINT_SET_X(1)), 24u);
+    EXPECT_EQ(m2.at(NV902D_RENDER_SOLID_PRIM_POINT_Y(1)), 16u);
 }
 
 // A one-sample image of another format, or a multisampled texture of none the engine holds, is not spread

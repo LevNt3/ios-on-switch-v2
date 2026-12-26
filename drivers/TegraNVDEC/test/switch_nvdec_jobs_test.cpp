@@ -15,13 +15,14 @@ TEST(SwitchNVDECQueue, ConfigurationsStayOwnedUntilTheirCompletion)
     EXPECT_FALSE(queue.retire(40));
     EXPECT_FALSE(queue.rebase(100));
     ASSERT_TRUE(queue.retire(41));
-    ASSERT_TRUE(queue.publish(8));
-    EXPECT_EQ(queue.jobs[0].sequence, 49u);
+    ASSERT_TRUE(queue.publish(queue.kSlots));
+    EXPECT_EQ(queue.jobs[0].sequence, 41u + queue.kSlots);
     while (queue.count)
         ASSERT_TRUE(queue.retire(static_cast<uint32_t>(queue.jobs[queue.head].sequence)));
-    EXPECT_TRUE(queue.rebase(51));
-    EXPECT_EQ(queue.completed, 51u);
-    EXPECT_FALSE(queue.rebase(50));
+    const uint32_t afterAll = 43u + queue.kSlots;
+    EXPECT_TRUE(queue.rebase(afterAll));
+    EXPECT_EQ(queue.completed, afterAll);
+    EXPECT_FALSE(queue.rebase(afterAll - 1u));
 }
 
 TEST(SwitchNVDECQueue, LongLivedTokensRemainCompletedAcrossHardwareWrap)

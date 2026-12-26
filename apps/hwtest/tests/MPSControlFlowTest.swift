@@ -25,9 +25,7 @@ struct MPSControlFlowTest: HWTest {
     static let threeDeepCount: Int32 = 20
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         guard MPSSupportsMTLDevice(gpu.device) else { return .fail("MPSSupportsMTLDevice is false") }
         let jump = (gpu.device as AnyObject).value(forKey: "supportsCommandBufferJump") as? Bool ?? false
         guard jump else {

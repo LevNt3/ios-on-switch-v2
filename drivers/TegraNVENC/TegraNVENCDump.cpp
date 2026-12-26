@@ -50,31 +50,48 @@ uint32_t dmem(volatile uint8_t *nvenc, uint32_t address)
 extern "C" const char *tegra_nvenc_falcon_dump(volatile uint8_t *nvenc)
 {
     static char text[512];
+    size_t at = 0;
+    const auto advance = [&](int wrote) -> bool {
+        if (wrote < 0)
+            return false;
+        const size_t rem = sizeof(text) - at;
+        if (static_cast<size_t>(wrote) >= rem) {
+            at = sizeof(text) - 1;
+            return false;
+        }
+        at += static_cast<size_t>(wrote);
+        return true;
+    };
     const uint32_t cpuctl = switch_mmio_read32(nvenc, SWITCH_FALCON_CPUCTL);
-    int n = snprintf(
-        text, sizeof(text),
-        "falcon CPUCTL %#x (%s) IDLESTATE %#x IRQSTAT %#x MAILBOX %#x %#x EXCI %#x OS %#x DEBUGINFO %#x "
-        "DMATRFCMD %#x EXTERR %#x@%#x THI_INT %#x",
-        cpuctl, falconRunState(cpuctl), switch_mmio_read32(nvenc, SWITCH_FALCON_IDLESTATE),
-        switch_mmio_read32(nvenc, SWITCH_FALCON_IRQSTAT), switch_mmio_read32(nvenc, SWITCH_FALCON_MAILBOX0),
-        switch_mmio_read32(nvenc, SWITCH_FALCON_MAILBOX1), switch_mmio_read32(nvenc, SWITCH_FALCON_EXCI),
-        switch_mmio_read32(nvenc, SWITCH_FALCON_OS), switch_mmio_read32(nvenc, SWITCH_FALCON_DEBUGINFO),
-        switch_mmio_read32(nvenc, SWITCH_FALCON_DMATRFCMD), switch_mmio_read32(nvenc, SWITCH_FALCON_EXTERRSTAT),
-        switch_mmio_read32(nvenc, SWITCH_FALCON_EXTERRADDR), switch_mmio_read32(nvenc, THI_INT_STATUS));
+    if (!advance(snprintf(
+            text, sizeof(text),
+            "falcon CPUCTL %#x (%s) IDLESTATE %#x IRQSTAT %#x MAILBOX %#x %#x EXCI %#x OS %#x DEBUGINFO %#x "
+            "DMATRFCMD %#x EXTERR %#x@%#x THI_INT %#x",
+            cpuctl, falconRunState(cpuctl), switch_mmio_read32(nvenc, SWITCH_FALCON_IDLESTATE),
+            switch_mmio_read32(nvenc, SWITCH_FALCON_IRQSTAT), switch_mmio_read32(nvenc, SWITCH_FALCON_MAILBOX0),
+            switch_mmio_read32(nvenc, SWITCH_FALCON_MAILBOX1), switch_mmio_read32(nvenc, SWITCH_FALCON_EXCI),
+            switch_mmio_read32(nvenc, SWITCH_FALCON_OS), switch_mmio_read32(nvenc, SWITCH_FALCON_DEBUGINFO),
+            switch_mmio_read32(nvenc, SWITCH_FALCON_DMATRFCMD), switch_mmio_read32(nvenc, SWITCH_FALCON_EXTERRSTAT),
+            switch_mmio_read32(nvenc, SWITCH_FALCON_EXTERRADDR), switch_mmio_read32(nvenc, THI_INT_STATUS))))
+        return text;
     const uint32_t traced = (switch_mmio_read32(nvenc, SWITCH_FALCON_TRACEIDX) >> 16) & 0xff;
-    n += snprintf(text + n, sizeof(text) - static_cast<size_t>(n), " trace(%u)", traced);
+    if (!advance(snprintf(text + at, sizeof(text) - at, " trace(%u)", traced)))
+        return text;
     for (uint32_t i = 0; i < traced && i < 6; i++) {
         switch_mmio_write32(nvenc, SWITCH_FALCON_TRACEIDX, i);
-        n += snprintf(text + n, sizeof(text) - static_cast<size_t>(n), " %#x",
-                      switch_mmio_read32(nvenc, SWITCH_FALCON_TRACEPC) & 0xffffff);
+        if (!advance(snprintf(text + at, sizeof(text) - at, " %#x",
+                              switch_mmio_read32(nvenc, SWITCH_FALCON_TRACEPC) & 0xffffff)))
+            return text;
     }
-    n += snprintf(text + n, sizeof(text) - static_cast<size_t>(n), " PC/SP");
+    if (!advance(snprintf(text + at, sizeof(text) - at, " PC/SP")))
+        return text;
     for (int i = 0; i < 3; i++) {
         switch_mmio_write32(nvenc, SWITCH_FALCON_ICD_CMD, ICD_RREG | 21u << 8);
         const uint32_t pc = switch_mmio_read32(nvenc, SWITCH_FALCON_ICD_RDATA);
         switch_mmio_write32(nvenc, SWITCH_FALCON_ICD_CMD, ICD_RREG | 20u << 8);
-        n += snprintf(text + n, sizeof(text) - static_cast<size_t>(n), " %#x/%#x", pc,
-                      switch_mmio_read32(nvenc, SWITCH_FALCON_ICD_RDATA));
+        if (!advance(snprintf(text + at, sizeof(text) - at, " %#x/%#x", pc,
+                              switch_mmio_read32(nvenc, SWITCH_FALCON_ICD_RDATA))))
+            return text;
     }
     return text;
 }

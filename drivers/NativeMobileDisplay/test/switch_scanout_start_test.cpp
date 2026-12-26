@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../../TegraDisplayFlip/TegraScanoutRing.h"
+#include "../SwitchDisplayCde.h"
 
 namespace {
 
@@ -36,6 +37,7 @@ struct Display {
     static constexpr uint32_t kGeneralUpdate = 1 << 8, kWinAUpdate = 1 << 9, kWinBUpdate = 1 << 10;
     static constexpr uint32_t kGeneralActReq = 1, kWinAActReq = 2, kWinBActReq = 4;
     static constexpr uint32_t kWinAUnderflowInt = 1 << 8, kWinBUnderflowInt = 1 << 9;
+    static constexpr uint32_t kWinbufMemfetchReset = 1u;
     static constexpr unsigned kLatchFrames = 6, kDirectUnderflowFrames = 3, kUnderflowFrames = 12;
 
     enum Reg {
@@ -47,6 +49,14 @@ struct Display {
         kWinbufHOffset,
         kWinOptions,
         kWinbufStartAddr,
+        kWinbufMemfetchControl,
+        kWinbufCdeControl,
+        kWinbufCdeComptagBaseLo,
+        kWinbufCdeComptagBaseHi,
+        kWinbufCdeZbcColor,
+        kWinbufCdeSurfaceOffset,
+        kWinbufCdeCtbEntry,
+        kWinbufCdeCgSwOvr,
         kDcIntStatus,
         kDcIntEnable,
         kDcStateControl,
@@ -89,6 +99,7 @@ struct Display {
     };
 
     std::array<Layout, TegraScanoutRing::kMaxEntries> layouts{};
+    std::array<native_planes::CdeState, TegraScanoutRing::kMaxEntries> cdes{};
 
     struct Plane {
         uint64_t seq = 0;
@@ -103,7 +114,7 @@ struct Display {
     } probe;
 
     TegraScanoutRing ring;
-    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, marks{};
+    std::array<uint64_t, TegraScanoutRing::kMaxEntries> entrySeq{}, entryPendingSeq{}, entryShownAt{}, marks{};
     std::array<bool, TegraScanoutRing::kMaxEntries> entryPlaneSet{};
     std::array<Plane, TegraScanoutRing::kMaxEntries> entryPlane{};
     Plane planeNext{}, planeTarget{}, stagedPlane{};
@@ -116,7 +127,7 @@ struct Display {
     unsigned underflowRun = 0, pitchChecks = 0, hooks = 0, barriers = 0, deadlineArms = 0;
     unsigned marksWritten = 0, tapeStops = 0, presents = 0, latched = 0, planeStages = 0;
     uint32_t notedUnderflow = 0, underflowCounts[3] = {};
-    unsigned memoryPlans = 0;
+    unsigned memoryPlans = 0, windowUnderflowClears = 0;
 
     Display()
     {
@@ -157,10 +168,32 @@ struct Display {
         offset = layout.hOffset;
     }
 
+    native_planes::CdeState cdeOf(int i) const
+    {
+        return cdes.at(i);
+    }
+
+    void writeUiCde(int i)
+    {
+        const native_planes::CdeState cde = cdeOf(i);
+        uiWord(kWinbufCdeCgSwOvr) = switch_display_cde::kCgEnable;
+        if (!cde.enabled()) {
+            uiWord(kWinbufCdeControl) = 0u;
+            return;
+        }
+        uiWord(kWinbufCdeComptagBaseLo) = cde.comptagBaseLo;
+        uiWord(kWinbufCdeComptagBaseHi) = cde.comptagBaseHi;
+        uiWord(kWinbufCdeZbcColor) = cde.zbcColor;
+        uiWord(kWinbufCdeSurfaceOffset) = cde.surfaceOffset;
+        uiWord(kWinbufCdeCtbEntry) = cde.ctbEntry;
+        uiWord(kWinbufCdeControl) = cde.control;
+    }
+
     bool sameLayout(int a, int b) const
     {
         const auto &x = layouts.at(a), &y = layouts.at(b);
-        return x.kind == y.kind && x.stride == y.stride && x.hOffset == y.hOffset;
+        return x.kind == y.kind && x.stride == y.stride && x.hOffset == y.hOffset &&
+               switch_display_cde::sameCdeGeometry(cdes.at(a), cdes.at(b));
     }
 
     uint64_t seqOf(uint64_t request) const
@@ -274,9 +307,31 @@ struct Display {
     void releaseIdleDirectReads()
     {}
 
+    void publishDirectSlotPins()
+    {}
+
+    void observeLatchedSeq(uint64_t, uint64_t)
+    {}
+
+    bool blockUiReplace = false;
+
+    bool planeBlocksUiReplace() const
+    {
+        return blockUiReplace;
+    }
+
     void noteLatchedUnderflow(uint32_t latched)
     {
         notedUnderflow |= latched;
+    }
+
+    void clearWindowUnderflow(unsigned w)
+    {
+        if (w < 3) {
+            dc.values[kWinbufUnderflow] = 0;
+            underflowCounts[w] = 0;
+            ++windowUnderflowClears;
+        }
     }
 
     void applyUiMemoryPlan()
@@ -322,6 +377,7 @@ TEST(ScanoutStart, FirstPitchDirectInitializesThenRetiresAtFrameEnd)
     EXPECT_FALSE(d.rotationLatched);
     EXPECT_EQ(d.ring.pending, Display::kSlot0);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], 0x10000000u);
+    EXPECT_EQ(d.dc.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.dc.values[Display::kWinbufSurfaceKind], 0u);
     EXPECT_EQ(d.dc.values[Display::kWinLineStride], 2944u);
     EXPECT_EQ(d.dc.values[Display::kDcRegActControl], 0x40u);
@@ -335,9 +391,14 @@ TEST(ScanoutStart, FirstPitchDirectInitializesThenRetiresAtFrameEnd)
     EXPECT_EQ(d.marksWritten, 1u);
     EXPECT_EQ(d.retired, 0u);
     EXPECT_EQ(d.tapeStops, 0u);
+    d.dc.values[Display::kWinbufUnderflow] = 0x8u;
+    d.underflowCounts[0] = 0x8u;
     d.flipRequest = 999;
     d.frameEnd(true);
     EXPECT_TRUE(d.rotationLatched);
+    EXPECT_EQ(d.windowUnderflowClears, 1u);
+    EXPECT_EQ(d.dc.values[Display::kWinbufUnderflow], 0u);
+    EXPECT_EQ(d.underflowCounts[0], 0u);
     EXPECT_EQ(d.ring.front, Display::kSlot0);
     EXPECT_EQ(d.ring.pending, Display::kNoBuffer);
     EXPECT_EQ(d.retired, 41u);
@@ -382,11 +443,13 @@ TEST(ScanoutStart, CopyAfterDirectUsesNormalFlipWithoutRecheckingBootWindow)
     d.frameEnd(true);
     const int copied = d.ring.target();
     ASSERT_NE(copied, Display::kNoBuffer);
+    d.dc.values[Display::kWinbufMemfetchControl] = 0u;
     d.flipRequest = 42;
     d.presentEntry(copied);
     EXPECT_EQ(d.pitchChecks, 1u);
     EXPECT_EQ(d.hooks, 1u);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], d.surfaceAddress(copied));
+    EXPECT_EQ(d.dc.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.dc.values[Display::kWinbufSurfaceKind], Display::kBlockSurfaceKind);
     EXPECT_EQ(d.dc.values[Display::kWinLineStride], Display::kBlockLineStride);
     d.frameEnd(true);
@@ -485,6 +548,7 @@ TEST(ScanoutStart, LandscapeFlipsWriteWindowBAndLeaveWindowAToTheVideo)
     ASSERT_TRUE(d.rotationLatched);
     d.uiOnB = true;
     d.windowB.values = d.dc.values;
+    d.windowB.values[Display::kWinbufMemfetchControl] = 0u;
     d.activeB = d.active;
     const auto windowA = d.dc.values;
     const int copied = d.ring.target();
@@ -493,6 +557,7 @@ TEST(ScanoutStart, LandscapeFlipsWriteWindowBAndLeaveWindowAToTheVideo)
     d.flipRequest = 43;
     d.presentEntry(copied);
     EXPECT_EQ(d.windowB.values[Display::kWinbufStartAddr], d.surfaceAddress(copied));
+    EXPECT_EQ(d.windowB.values[Display::kWinbufMemfetchControl], Display::kWinbufMemfetchReset);
     EXPECT_EQ(d.windowB.values[Display::kWinbufSurfaceKind], Display::kBlockSurfaceKind);
     EXPECT_EQ(d.windowB.values[Display::kWinLineStride], Display::kBlockLineStride);
     EXPECT_EQ(d.dc.values[Display::kWinbufStartAddr], windowA[Display::kWinbufStartAddr]);
@@ -538,17 +603,18 @@ TEST(ScanoutStart, WindowAsMemoryPlanAtEachFirstLatch)
 {
     Display d;
     d.presentEntry(Display::kSlot0);
-    EXPECT_EQ(d.memoryPlans, 0u);
+    // startRotation() programs the UI memory plan before switching the scanout surface to block-linear.
+    EXPECT_EQ(d.memoryPlans, 1u);
     d.frameEnd(true);
-    EXPECT_EQ(d.memoryPlans, 1u);
+    EXPECT_EQ(d.memoryPlans, 2u);
     d.frameEnd(false);
     d.frameEnd(false);
-    EXPECT_EQ(d.memoryPlans, 1u);
+    EXPECT_EQ(d.memoryPlans, 2u);
     // SC7's resume (SwitchDisplayResume.h): window A latches the restored state again.
     d.rotationLatched = false;
     d.rotationRequested = d.frameEnds;
     d.frameEnd(true);
-    EXPECT_EQ(d.memoryPlans, 2u);
+    EXPECT_EQ(d.memoryPlans, 3u);
 }
 
 TEST(ScanoutStart, LatchedUnderflowAfterTheRotationIsNotedForTheFrame)
@@ -580,6 +646,41 @@ TEST(ScanoutStart, AnUnderflowRunFromASlotIsOneLineAndHoldsNothing)
     d.frameEnd(false);
     EXPECT_EQ(d.underflowRun, 0u);
     EXPECT_TRUE(d.directScanChosen());
+}
+
+TEST(ScanoutStart, MergedPendingSwapHoldsNextFlipInsteadOfSuperseding)
+{
+    Display d;
+    d.layouts[Display::kSlot0 + 1] = d.layouts[Display::kSlot0];
+    d.presentEntry(Display::kSlot0);
+    d.frameEnd(true);
+    d.flipRequest = 50;
+    d.presentEntry(Display::kSlot0 + 1);
+    ASSERT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.entryPendingSeq[Display::kSlot0 + 1], 50u);
+    d.entrySeq[Display::kSlot0 + 1] = 51;
+    d.flipRequest = 52;
+    d.presentEntry(Display::kSlot0);
+    EXPECT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.ring.superseded, Display::kNoBuffer);
+    EXPECT_EQ(d.ring.held, Display::kSlot0);
+    EXPECT_EQ(d.entrySeq[Display::kSlot0], 52u);
+}
+
+TEST(ScanoutStart, PlaneBlocksUiReplaceHoldsNextFlipInsteadOfDualSupersede)
+{
+    Display d;
+    d.layouts[Display::kSlot0 + 1] = d.layouts[Display::kSlot0];
+    d.presentEntry(Display::kSlot0);
+    d.frameEnd(true);
+    d.flipRequest = 60;
+    d.presentEntry(Display::kSlot0 + 1);
+    d.blockUiReplace = true;
+    d.flipRequest = 61;
+    d.presentEntry(Display::kSlot0);
+    EXPECT_EQ(d.ring.pending, Display::kSlot0 + 1);
+    EXPECT_EQ(d.ring.superseded, Display::kNoBuffer);
+    EXPECT_EQ(d.ring.held, Display::kSlot0);
 }
 
 }  // namespace

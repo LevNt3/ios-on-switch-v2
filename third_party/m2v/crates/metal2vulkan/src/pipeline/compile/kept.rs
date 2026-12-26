@@ -15,6 +15,7 @@ use crate::budget::{Charged, Meter};
 use crate::error::Error;
 use crate::library::{FunctionArtifact, FunctionCompileKey};
 use crate::pipeline::native::NativeFunction;
+use crate::reflection::StageReflection;
 
 /// The bytes each kind of kept stage may hold (0: none kept).
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
@@ -61,22 +62,24 @@ impl<T> Kept<T> {
 /// held across a compile or a wait, and no thread holds two slots.
 static ARTIFACTS: Mutex<Option<Kept<Arc<FunctionArtifact>>>> = Mutex::new(None);
 static NATIVE: Mutex<Option<Kept<NativeFunction>>> = Mutex::new(None);
+static REFLECTIONS: Mutex<Option<Kept<Arc<StageReflection>>>> = Mutex::new(None);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Keep up to `bytes` of compiled portable stages and as many of native ones; 0 keeps none and
+/// Keep up to `bytes` of compiled portable stages, native stages, and stage reflections; 0 keeps none and
 /// lets go of what was kept.
 pub fn keep_compiled_stages(bytes: usize) {
     LIMIT.store(bytes, Ordering::Relaxed);
     if bytes == 0 {
         *lock(&ARTIFACTS) = None;
         *lock(&NATIVE) = None;
+        *lock(&REFLECTIONS) = None;
     }
 }
 
-/// The stages kept, of both kinds, and their bytes.
+/// The stages kept, across all kinds, and their bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeptStages {
     pub entries: u64,
@@ -88,6 +91,7 @@ pub fn kept_compiled_stages() -> KeptStages {
     for (entries, bytes) in [
         lock(&ARTIFACTS).as_ref().map(|k| (k.order.len(), k.bytes)),
         lock(&NATIVE).as_ref().map(|k| (k.order.len(), k.bytes)),
+        lock(&REFLECTIONS).as_ref().map(|k| (k.order.len(), k.bytes)),
     ]
     .into_iter()
     .flatten()
@@ -119,6 +123,16 @@ pub(crate) fn native(
     kept(&NATIVE, (key, scope), m, make, |_, charged| {
         usize::try_from(charged.kept.max(0)).unwrap_or(usize::MAX)
     })
+}
+
+/// The reflection of `key`, kept or made by `make`: its bytes are the kept `StageReflection`'s heap footprint.
+pub(crate) fn reflection(
+    key: FunctionCompileKey,
+    scope: u64,
+    m: &mut Meter,
+    make: impl FnOnce(&mut Meter) -> Result<Arc<StageReflection>, Error>,
+) -> Result<Arc<StageReflection>, Error> {
+    kept(&REFLECTIONS, (key, scope), m, make, |r, _| r.footprint())
 }
 
 /// `size`: the bytes a made stage holds
@@ -226,6 +240,9 @@ fn forget<T>(store: &Mutex<Option<Kept<T>>>, key: Scoped, slot: &Slot<T>) {
 }
 
 #[cfg(test)]
+mod reflection_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::budget::Budget;
@@ -244,17 +261,27 @@ mod tests {
         kept(store, key, m, make, |_, charged| usize::try_from(charged.kept.max(0)).unwrap_or(0))
     }
     /// The tests share LIMIT and the store: one at a time
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(super) static SERIAL: Mutex<()> = Mutex::new(());
+
+    pub(super) struct Guard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            keep_compiled_stages(0);
+            *lock(&NUMBERS) = None;
+        }
+    }
 
     fn key(n: u8) -> Scoped {
         (FunctionCompileKey::new([n; 32]), 0)
     }
 
-    fn fresh(limit: usize) -> MutexGuard<'static, ()> {
+    pub(super) fn fresh(limit: usize) -> Guard {
         let serial = lock(&SERIAL);
+        keep_compiled_stages(0);
         LIMIT.store(limit, Ordering::Relaxed);
         *lock(&NUMBERS) = None;
-        serial
+        Guard(serial)
     }
 
     /// A compile of `value` that counts itself, works 30 units and keeps 100 of 600 bytes

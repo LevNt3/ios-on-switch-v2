@@ -3,6 +3,7 @@
 #ifndef SWITCH_TIME_H
 #define SWITCH_TIME_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <kern/clock.h>
 
@@ -69,12 +70,9 @@ static inline uint64_t switch_time_apply(uint64_t x, switch_time_ratio r)
 static inline switch_time_scale switch_time_scale_init(uint64_t freq)
 {
     const switch_time_scale s = {
-        switch_time_ratio_make(UINT64_C(1000000000), freq),
-        switch_time_ratio_make(UINT64_C(1000000), freq),
-        switch_time_ratio_make(UINT64_C(1000), freq),
-        switch_time_ratio_make(freq, UINT64_C(1000000000)),
-        switch_time_ratio_make(freq, UINT64_C(1000000)),
-        switch_time_ratio_make(freq, UINT64_C(1000)),
+        switch_time_ratio_make(UINT64_C(1000000000), freq), switch_time_ratio_make(UINT64_C(1000000), freq),
+        switch_time_ratio_make(UINT64_C(1000), freq),       switch_time_ratio_make(freq, UINT64_C(1000000000)),
+        switch_time_ratio_make(freq, UINT64_C(1000000)),    switch_time_ratio_make(freq, UINT64_C(1000)),
     };
     return s;
 }
@@ -109,31 +107,37 @@ static inline uint64_t switch_time_ms_to_ticks(const switch_time_scale *s, uint6
     return switch_time_apply(ms, s->ms_to_ticks);
 }
 
+static inline switch_time_scale switch_time_scale_cached(switch_time_scale *cached, uint32_t *state, uint64_t freq)
+{
+    if (__builtin_expect(__atomic_load_n(state, __ATOMIC_ACQUIRE) == 2u, 1))
+        return *cached;
+    const switch_time_scale computed = switch_time_scale_init(freq ? freq : UINT64_C(19200000));
+    uint32_t expected = 0;  // NOLINT(misc-const-correctness): __atomic_compare_exchange_n writes it
+    if (__atomic_compare_exchange_n(state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        *cached = computed;
+        __atomic_store_n(state, 2u, __ATOMIC_RELEASE);
+    }
+    return computed;
+}
+
 #if defined(__aarch64__) && defined(KERNEL)
-static inline const switch_time_scale *switch_time_kernel_scale(void)  // NOLINT(modernize-redundant-void-arg): a C header
+static inline switch_time_scale switch_time_kernel_scale(void)  // NOLINT(modernize-redundant-void-arg): a C header
 {
     static switch_time_scale cached;
     static uint32_t state;
     if (__builtin_expect(__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 2u, 1))
-        return &cached;
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        uint64_t freq = 0;
-        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        cached = switch_time_scale_init(freq ? freq : UINT64_C(19200000));
-        __atomic_store_n(&state, 2u, __ATOMIC_RELEASE);
-        return &cached;
-    }
-    while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2u)
-        __asm__ volatile("yield");
-    return &cached;
+        return cached;
+    uint64_t freq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return switch_time_scale_cached(&cached, &state, freq);
 }
 #endif
 
 static inline uint64_t switch_abs_from_ns(uint64_t ns)
 {
 #if defined(__aarch64__) && defined(KERNEL)
-    return switch_time_ns_to_ticks(switch_time_kernel_scale(), ns);
+    const switch_time_scale scale = switch_time_kernel_scale();
+    return switch_time_ns_to_ticks(&scale, ns);
 #else
     uint64_t abs = 0;
     nanoseconds_to_absolutetime(ns, &abs);
@@ -144,7 +148,8 @@ static inline uint64_t switch_abs_from_ns(uint64_t ns)
 static inline uint64_t switch_abs_from_us(uint64_t us)
 {
 #if defined(__aarch64__) && defined(KERNEL)
-    return switch_time_us_to_ticks(switch_time_kernel_scale(), us);
+    const switch_time_scale scale = switch_time_kernel_scale();
+    return switch_time_us_to_ticks(&scale, us);
 #else
     return switch_abs_from_ns(us * NSEC_PER_USEC);
 #endif
@@ -153,7 +158,8 @@ static inline uint64_t switch_abs_from_us(uint64_t us)
 static inline uint64_t switch_abs_from_ms(uint64_t ms)
 {
 #if defined(__aarch64__) && defined(KERNEL)
-    return switch_time_ms_to_ticks(switch_time_kernel_scale(), ms);
+    const switch_time_scale scale = switch_time_kernel_scale();
+    return switch_time_ms_to_ticks(&scale, ms);
 #else
     return switch_abs_from_ns(ms * NSEC_PER_MSEC);
 #endif
@@ -162,7 +168,8 @@ static inline uint64_t switch_abs_from_ms(uint64_t ms)
 static inline uint64_t switch_abs_to_ns(uint64_t abs)
 {
 #if defined(__aarch64__) && defined(KERNEL)
-    return switch_time_ticks_to_ns(switch_time_kernel_scale(), abs);
+    const switch_time_scale scale = switch_time_kernel_scale();
+    return switch_time_ticks_to_ns(&scale, abs);
 #else
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(abs, &ns);
@@ -173,7 +180,8 @@ static inline uint64_t switch_abs_to_ns(uint64_t abs)
 static inline uint64_t switch_abs_to_us(uint64_t abs)
 {
 #if defined(__aarch64__) && defined(KERNEL)
-    return switch_time_ticks_to_us(switch_time_kernel_scale(), abs);
+    const switch_time_scale scale = switch_time_kernel_scale();
+    return switch_time_ticks_to_us(&scale, abs);
 #else
     return switch_abs_to_ns(abs) / NSEC_PER_USEC;
 #endif
@@ -182,7 +190,8 @@ static inline uint64_t switch_abs_to_us(uint64_t abs)
 static inline uint64_t switch_abs_to_ms(uint64_t abs)
 {
 #if defined(__aarch64__) && defined(KERNEL)
-    return switch_time_ticks_to_ms(switch_time_kernel_scale(), abs);
+    const switch_time_scale scale = switch_time_kernel_scale();
+    return switch_time_ticks_to_ms(&scale, abs);
 #else
     return switch_abs_to_ns(abs) / NSEC_PER_MSEC;
 #endif
@@ -238,6 +247,24 @@ static inline uint64_t switch_deadline_ms(uint32_t ms)
     clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
     return deadline;
 #endif
+}
+
+typedef struct switch_burst_window {
+    uint64_t start;
+    uint32_t count;
+} switch_burst_window;
+
+static inline bool switch_burst_window_hit(switch_burst_window *window, uint64_t now, uint64_t window_ns,
+                                           uint32_t limit, uint64_t *elapsed_ns_out)
+{
+    const uint64_t elapsed_ns = switch_abs_to_ns(now - window->start);
+    if (elapsed_ns > window_ns) {
+        window->start = now;
+        window->count = 0;
+    }
+    if (elapsed_ns_out)
+        *elapsed_ns_out = elapsed_ns;
+    return ++window->count > limit;
 }
 
 #ifdef __cplusplus

@@ -36,24 +36,13 @@ protected:
     static std::vector<std::pair<uint32_t, uint32_t>> submitted(size_t first = 0)
     {
         std::vector<std::pair<uint32_t, uint32_t>> out;
-        for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-            const auto &job = kernel_model::model.jobs[j];
-            const std::vector<uint32_t> &w = job.words;
-            for (size_t i = 0; i < w.size();) {
-                const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                               method = (h & 0xfff) << 2;
-                if (op == 4) {
-                    if (subc == 0)
-                        out.emplace_back(method, count);
-                    continue;
-                }
-                if (op != 1 && op != 3 && op != 5)
-                    continue;
-                for (uint32_t k = 0; k < count && i < w.size(); k++, i++)
-                    if (subc == 0)
-                        out.emplace_back(method + 4 * (op == 1 ? k : op == 5 && k ? 1 : 0), w[i]);
-            }
-        }
+        kernel_model::forEachJobMethod(
+            first,
+            [&](uint32_t subc, uint32_t m, uint32_t v) {
+                if (subc == 0)
+                    out.emplace_back(m, v);
+            },
+            true);
         return out;
     }
 

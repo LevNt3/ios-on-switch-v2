@@ -48,6 +48,7 @@
 #include <os/log.h>
 #include <string.h>
 #include "TegraVIC.h"
+#include "../../kits/SwitchEngineIO/SwitchEngineErrno.h"
 #include "../../kits/SwitchEntitlement/SwitchEntitlement.h"
 #include "../../kits/SwitchRefusal/SwitchRefusal.h"
 #include "../../kits/SwitchTime/SwitchTime.h"
@@ -57,10 +58,12 @@
 #include "TegraVICSurface.h"
 #include "SwitchVICSurfaceAccess.h"
 #include "SwitchVICTransform.h"
+#include "SwitchVICUserSubmit.h"
 #include "SwitchVICMapping.h"
 #include "SwitchVICJobs.h"
 #include "SwitchVICEvents.h"
 #include "SwitchVICRequests.h"
+#include "SwitchVICSlotPool.h"
 #include "../NativeMobileDisplay/DisplayWindowProbeABI.h"
 #include "SwitchVICStats.h"
 #include "SwitchVICTurn.h"
@@ -81,6 +84,7 @@ ios_new_user_client(IOService *, task_t, void *, UInt32, OSDictionary *,
                     IOUserClient **) __asm__("__ZN9IOService13newUserClientEP4taskPvjP12OSDictionaryPP12IOUserClient");
 bool ios_start(IOService *, IOService *) __asm__("__ZN9IOService5startEPS_");
 void ios_stop(IOService *, IOService *) __asm__("__ZN9IOService4stopEPS_");
+void ios_free(IOService *) __asm__("__ZN9IOService4freeEv");
 IOService *ios_probe(IOService *, IOService *, SInt32 *) __asm__("__ZN9IOService5probeEPS_Pi");
 IOReturn ios_set_power_state(IOService *, unsigned long, IOService *) __asm__("__ZN9IOService13setPowerStateEmPS_");
 IOReturn ire_set_properties(IORegistryEntry *, OSObject *) __asm__("__ZN15IORegistryEntry13setPropertiesEP8OSObject");
@@ -108,6 +112,7 @@ void iouc_release_port(mach_port_t) __asm__("__ZN12IOUserClient23releaseNotifica
 namespace {
 constexpr uint32_t kMaxConnections = 64;
 constexpr uint32_t kVtableSlots = 200;  // both classes have under 192; copying a little more reads only data
+constexpr uint32_t kCloseDrainMs = 35000;
 
 // One connection's state, beside Apple's IOSurfaceAcceleratorClient object it belongs to.
 struct Conn {
@@ -119,6 +124,9 @@ struct Conn {
     uint32_t pending;  // jobs queued or running
     uint32_t waiting;  // queued jobs whose events have not fired, under gQueueLock
     bool closing;
+#if TEGRA_VIC_PROBES
+    bool isBackboardd;
+#endif
 };
 
 Conn gConns[kMaxConnections];
@@ -156,32 +164,17 @@ int slotOf(const uintptr_t *vtable, const void *function)
 
 IOReturn ioreturn(int err)
 {
-    switch (err) {
-    case 0:
-        return kIOReturnSuccess;
-    case -12:
-        return kIOReturnNoMemory;
-    case -22:
-        return kIOReturnBadArgument;
-    case -60:
-        return kIOReturnTimeout;
-    case -19:
-        return kIOReturnNotReady;
-    case -125:
-    case SWITCH_GPU_BACKING_WRITER_GONE:
-    case SWITCH_GPU_BACKING_WRITER_FAILED:
-    case SWITCH_GPU_BACKING_WRITE_REFUSED:
+    if (err == SWITCH_GPU_BACKING_WRITER_GONE || err == SWITCH_GPU_BACKING_WRITER_FAILED ||
+        err == SWITCH_GPU_BACKING_WRITE_REFUSED)
         return kIOReturnAborted;
-    case -95:
-        return kIOReturnUnsupported;
-    default:
-        return kIOReturnIOError;
-    }
+    return switch_errno_to_ioreturn(err, kIOReturnIOError);
 }
 
 struct Job;
 IOLock *gQueueLock;
 SwitchVICRequests<Job> gRequests;
+bool gEngineStop;
+thread_t gEngineThread;
 
 #if TEGRA_VIC_STATS
 // `pitch`: refusals for a row pitch VIC cannot address, which CoreVideo's buffers sized by the display pipe's stride
@@ -268,9 +261,13 @@ struct Job {
 #if TEGRA_VIC_STATS
     uint64_t submittedUs;
     int pid;  // the transform caller's (the job runs on the engine thread)
+#endif
+#if TEGRA_VIC_PROBES
     uint8_t origin;
 #endif
 };
+
+SwitchVICSlotPool<Job, 32> gJobPool;
 
 // How VIC will see a surface: as it is, or (rows or planes it cannot address) as its bounce scratch.
 const char *staged(const TegraVICSurfaceDesc *d, bool source, TegraVICSurfaceDesc *stage,
@@ -322,6 +319,7 @@ bool runJob(Job *job, IOReturn *status)
         *status = ioreturn(prepared);
         return true;
     }
+
     // Move to the stack before submission: finishJob may free `job` before the submit call returns.
     struct WriteReservationGuard {
         SwitchVICWriteReservation reservation;
@@ -336,7 +334,7 @@ bool runJob(Job *job, IOReturn *status)
     job->dstReserve = {};
     if (job->reserveWhenRun)
         switch_vic_surface_reserve_write(&job->dst, &dstReserve.reservation);
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
     const uint64_t entered = mach_absolute_time();
     const bool eventTurn = job->events && job->plan.count == 1 && (job->plan.op[0].transform & TEGRA_VIC_ROT90);
     const uint8_t origin = job->origin;
@@ -346,8 +344,8 @@ bool runJob(Job *job, IOReturn *status)
     traits.columnScanYuv = traits.columnScanYuv && switch_display_landscape_ready();
     if (!job->bounceDst && switch_vic_turn_defer(&job->src, &job->dst, &job->plan, job->chromaSite, &job->events,
                                                  traits, &dstReserve.reservation)) {
-#if TEGRA_VIC_STATS
-        switch_vic_turn_count(job->origin, false, true, eventTurn, mach_absolute_time() - entered);
+#if TEGRA_VIC_PROBES
+        switch_vic_turn_count(origin, false, true, eventTurn, mach_absolute_time() - entered);
 #endif
         *status = kIOReturnSuccess;
         return true;
@@ -381,6 +379,8 @@ bool runJob(Job *job, IOReturn *status)
     }
 #if TEGRA_VIC_STATS
     gStats.submission(operations, bounced, switch_now_us() - began, addressed);
+#endif
+#if TEGRA_VIC_PROBES
     switch_vic_turn_count(origin, true, false, eventTurn, mach_absolute_time() - entered);
 #endif
     return false;
@@ -424,8 +424,12 @@ void engineThread(void *, wait_result_t)
     for (;;) {
         IOLockLock(gQueueLock);
         Job *job = nullptr;
-        while (!(job = gRequests.pop()))
+        while (!gEngineStop && !(job = gRequests.pop()))
             IOLockSleep(gQueueLock, &gRequests, THREAD_UNINT);
+        if (!job) {
+            IOLockUnlock(gQueueLock);
+            return;
+        }
         IOLockWakeup(gQueueLock, &gRequests, false);
         IOLockUnlock(gQueueLock);
         IOReturn status = kIOReturnSuccess;
@@ -463,7 +467,7 @@ void finishJob(Job *job, IOReturn status)
             io_user_reference_t argument = job->info;
             iouc_send_async_result64(job->ref, status, &argument, 1);
         }
-        IODelete(job, Job, 1);
+        gJobPool.release(job);
         IOLockLock(conn->lock);
         const bool wakeClose = --conn->pending == 0 && __atomic_load_n(&conn->closing, __ATOMIC_ACQUIRE);
         if (wakeClose)
@@ -480,7 +484,7 @@ void finishJob(Job *job, IOReturn status)
             IOLockWakeup(conn->lock, &conn->pending, false);
         IOLockUnlock(conn->lock);
         if (detached)
-            IODelete(job, Job, 1);
+            gJobPool.release(job);
     }
     client->release();
 }
@@ -531,7 +535,7 @@ void abandonUnqueued(Job *job)
     IOLockWakeup(job->conn->lock, &job->conn->pending, false);
     IOLockUnlock(job->conn->lock);
     job->client->release();
-    IODelete(job, Job, 1);
+    gJobPool.release(job);
 }
 
 IOReturn awaitJob(Conn *conn, Job *job)
@@ -556,13 +560,13 @@ IOReturn awaitJob(Conn *conn, Job *job)
             return kIOReturnAborted;
     }
     const IOReturn status = job->status;
-    IODelete(job, Job, 1);
+    gJobPool.release(job);
     return status;
 }
 
 IOReturn transform(Conn *conn, const void *in, uint32_t size)
 {
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
     struct Charge {
         uint64_t at = mach_absolute_time();
 
@@ -586,13 +590,15 @@ IOReturn transform(Conn *conn, const void *in, uint32_t size)
         return kIOReturnNotReady;
     TegraVICRequest r;
     memcpy(&r, in, sizeof(r));
-    Job *job = IONewZero(Job, 1);
+    Job *job = gJobPool.acquire();
     if (!job)
         return kIOReturnNoMemory;
     job->caller = proc_selfpid();
 #if TEGRA_VIC_STATS
     job->pid = proc_selfpid();
-    job->origin = switch_vic_turn_origin(job->pid);
+#endif
+#if TEGRA_VIC_PROBES
+    job->origin = switch_vic_turn_origin_cached(conn->isBackboardd, job->caller);
 #endif
     // Surfaces in the caller's task, as Apple's driver looks them up (not the task that opened the connection).
     IOReturn ret = tegra_vic_surface_lookup(r.dst_id, current_task(), &job->dst);
@@ -605,9 +611,9 @@ IOReturn transform(Conn *conn, const void *in, uint32_t size)
         why = tegra_vic_plan(&r, &job->src.desc, &job->dst.desc, &job->plan, &kind);
         if (why)
             ret = kind == TEGRA_VIC_PLAN_UNSUPPORTED ? kIOReturnUnsupported : kIOReturnBadArgument;
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
         else
-            switch_vic_turn_request_seen(r, job->src.desc, job->dst.desc, job->pid);
+            switch_vic_turn_request_seen(r, job->src.desc, job->dst.desc, job->caller);
 #endif
     }
     // Every job checked now, against the surfaces as they will be mapped (window addresses are page-aligned, like the
@@ -650,7 +656,7 @@ IOReturn transform(Conn *conn, const void *in, uint32_t size)
         refused(ret, why ? why : "surface lookup", job->src.desc, job->dst.desc);
         tegra_vic_surface_release(&job->src);
         tegra_vic_surface_release(&job->dst);
-        IODelete(job, Job, 1);
+        gJobPool.release(job);
         return ret;
     }
     job->chromaSite = TEGRA_VIC_REQ_CHROMA_SITE(r.flags);
@@ -668,7 +674,7 @@ IOReturn transform(Conn *conn, const void *in, uint32_t size)
         tegra_vic_surface_release(&job->src);
         tegra_vic_surface_release(&job->dst);
         job->client->release();
-        IODelete(job, Job, 1);
+        gJobPool.release(job);
         return kIOReturnAborted;
     }
     conn->pending++;
@@ -688,13 +694,13 @@ IOReturn transform(Conn *conn, const void *in, uint32_t size)
         abandonUnqueued(job);
         return kIOReturnAborted;
     }
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
     charge.stop();
 #endif
     return async ? kIOReturnSuccess : awaitJob(conn, job);
 }
 
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
 // The display's window probes come through here too: the app's sandbox admits this client, not the display's.
 extern "C" IOReturn switch_display_window_probe_call(const IOExternalMethodArguments *) __attribute__((weak));
 
@@ -718,32 +724,104 @@ static IOReturn kernelTest(const Conn *conn, const IOExternalMethodArguments *a)
 }
 #endif
 
+struct PendingGuard {
+    Conn *conn = nullptr;
+    bool active = false;
+
+    explicit PendingGuard(Conn *c) : conn(c)
+    {
+        IOLockLock(conn->lock);
+        if (!__atomic_load_n(&conn->closing, __ATOMIC_ACQUIRE)) {
+            ++conn->pending;
+            active = true;
+        }
+        IOLockUnlock(conn->lock);
+    }
+
+    PendingGuard(const PendingGuard &) = delete;
+    PendingGuard &operator=(const PendingGuard &) = delete;
+
+    ~PendingGuard()
+    {
+        if (!active)
+            return;
+        IOLockLock(conn->lock);
+        if (--conn->pending == 0 && __atomic_load_n(&conn->closing, __ATOMIC_ACQUIRE))
+            IOLockWakeup(conn->lock, &conn->pending, false);
+        IOLockUnlock(conn->lock);
+    }
+};
+
+IOReturn userTransform(Conn *conn, const void *in, uint32_t size)
+{
+    if (size != sizeof(SwitchVICUserTransformRequest))
+        return kIOReturnBadArgument;
+    PendingGuard guard(conn);
+    if (!guard.active)
+        return kIOReturnAborted;
+    SwitchVICUserTransformRequest req;
+    memcpy(&req, in, sizeof(req));
+    return switch_vic_user_transform(&req, current_task());
+}
+
+IOReturn userCompose(Conn *conn, const void *in, uint32_t size)
+{
+    if (size != sizeof(SwitchVICUserComposeRequest))
+        return kIOReturnBadArgument;
+    PendingGuard guard(conn);
+    if (!guard.active)
+        return kIOReturnAborted;
+    auto *req = IONew(SwitchVICUserComposeRequest, 1);
+    if (!req)
+        return kIOReturnNoMemory;
+    memcpy(req, in, sizeof(*req));
+    const IOReturn ret = switch_vic_user_compose(req, current_task());
+    IODelete(req, SwitchVICUserComposeRequest, 1);
+    return ret;
+}
+
 // --- The client's vtable slots ------------------------------------------------------------------------------------
 IOReturn tegra_vic_external_method(const IOUserClient *self, uint32_t selector, const IOExternalMethodArguments *a,
                                    const IOExternalMethodDispatch *dispatch, const OSObject *target,
                                    const void *reference)
 {
     (void)dispatch, (void)target, (void)reference;
+    if (!self || self->isInactive())
+        return kIOReturnNotAttached;
     Conn *conn = connOf(self);
-    if (!conn || !a || a->structureInputDescriptor || a->structureOutputDescriptor)
+    if (!conn)
+        return kIOReturnNotAttached;
+    if (!a || a->structureInputDescriptor || a->structureOutputDescriptor)
         return kIOReturnBadArgument;
+    IOLockLock(conn->lock);
+    const bool closing = conn->closing;
+    IOLockUnlock(conn->lock);
+    if (closing)
+        return kIOReturnAborted;
     switch (selector) {
     case 1:  // transform
-        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize)
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize || !a->structureInput)
             return kIOReturnBadArgument;
         return transform(conn, a->structureInput, a->structureInputSize);
     case 5:  // GetID
-        if (a->scalarInputCount || a->scalarOutputCount != 1 || a->structureInputSize)
+        if (a->scalarInputCount || a->scalarOutputCount != 1 || !a->scalarOutput || a->structureInputSize ||
+            a->structureOutputSize)
             return kIOReturnBadArgument;
         a->scalarOutput[0] = 0x5d;  // host1x class of VIC; constant, as Apple's is per driver
         return kIOReturnSuccess;
     case 10:  // client properties {s32 PriorityBand; s64 DutyCycleDuration; s64 HistogramDuration}: kept by Apple's
               // driver for its power management, nothing to do on VIC
-        return a->structureInputSize == 0x18 ? kIOReturnSuccess : kIOReturnBadArgument;
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize || !a->structureInput ||
+            a->structureInputSize != 0x18)
+            return kIOReturnBadArgument;
+        return kIOReturnSuccess;
     case 4:  // custom filter coefficients: accepted, VIC uses its own filter
-        return a->structureInputSize == 0x20 ? kIOReturnSuccess : kIOReturnBadArgument;
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize || !a->structureInput ||
+            a->structureInputSize != 0x20)
+            return kIOReturnBadArgument;
+        return kIOReturnSuccess;
     case 6:  // kernel tests (Apple's: release kernels refuse)
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
         return kernelTest(conn, a);
 #else
         return kIOReturnNotPermitted;
@@ -755,6 +833,14 @@ IOReturn tegra_vic_external_method(const IOUserClient *self, uint32_t selector, 
     case 8:  // diagnostics
     case 9:  // transform estimation
         return kIOReturnUnsupported;
+    case SWITCH_VIC_SEL_USER_TRANSFORM:
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize || !a->structureInput)
+            return kIOReturnBadArgument;
+        return userTransform(conn, a->structureInput, a->structureInputSize);
+    case SWITCH_VIC_SEL_USER_COMPOSE:
+        if (a->scalarInputCount || a->scalarOutputCount || a->structureOutputSize || !a->structureInput)
+            return kIOReturnBadArgument;
+        return userCompose(conn, a->structureInput, a->structureInputSize);
     default:
         return kIOReturnBadArgument;
     }
@@ -763,10 +849,16 @@ IOReturn tegra_vic_external_method(const IOUserClient *self, uint32_t selector, 
 IOReturn tegra_vic_register_port(const IOUserClient *self, mach_port_t port, UInt32 type, UInt32 refCon)
 {
     (void)type, (void)refCon;  // Apple's driver keeps any type
+    if (!self || self->isInactive())
+        return kIOReturnNotAttached;
     Conn *conn = connOf(self);
     if (!conn)
-        return kIOReturnBadArgument;
+        return kIOReturnNotAttached;
     IOLockLock(conn->lock);
+    if (conn->closing) {
+        IOLockUnlock(conn->lock);
+        return kIOReturnAborted;
+    }
     const mach_port_t old = conn->port;
     const bool busy = old != MACH_PORT_NULL && old != port && conn->pending;
     if (!busy)
@@ -781,25 +873,34 @@ IOReturn tegra_vic_register_port(const IOUserClient *self, mach_port_t port, UIn
     return kIOReturnSuccess;
 }
 
-// Queued jobs hold the connection; closing waits for them (each is bounded by the engine), so no job outlives the
-// task's lookup rights or the port it answers on.
+// Queued jobs hold the connection; closing waits for them (bounded), so no job outlives the task's lookup rights or
+// the port it answers on, while avoiding an unbounded THREAD_UNINT hang if hardware stays wedged.
 IOReturn tegra_vic_client_close(IOUserClient *self)
 {
     if (Conn *conn = connOf(self)) {
-#if TEGRA_VIC_STATS
+#if TEGRA_VIC_PROBES
         switch_display_traits_release(conn);
         switch_vic_landscape_release(conn);
         switch_vic_gate_close(conn);
 #endif
+        IOLockLock(conn->lock);
         __atomic_store_n(&conn->closing, true, __ATOMIC_RELEASE);
+        IOLockUnlock(conn->lock);
         IOLockLock(gQueueLock);
         gRequests.cancel(conn, -125);
         IOLockWakeup(gQueueLock, &gRequests, false);
         IOLockUnlock(gQueueLock);
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(kCloseDrainMs, kMillisecondScale, &deadline);
         IOLockLock(conn->lock);
-        while (conn->pending)
-            IOLockSleep(conn->lock, &conn->pending, THREAD_UNINT);
+        while (conn->pending) {
+            if (IOLockSleepDeadline(conn->lock, &conn->pending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+                break;
+        }
+        const uint32_t remaining = conn->pending;
         IOLockUnlock(conn->lock);
+        if (remaining)
+            IOLog("TegraVIC: clientClose timed out after %u ms with %u pending job(s)\n", kCloseDrainMs, remaining);
     }
     self->terminate();
     return kIOReturnSuccess;
@@ -825,7 +926,7 @@ void tegra_vic_client_free(IOUserClient *self)
 IOReturn tegra_vic_new_user_client(IOService *self, task_t task, void *securityID, UInt32 type,
                                    OSDictionary *properties, IOUserClient **handler)
 {
-    if (!tegra_vic_ready())
+    if (!tegra_vic_ready() || !gConnLock || !gQueueLock || __atomic_load_n(&gEngineStop, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
     const OSObject *object = OSMetaClass::allocClassWithName("IOSurfaceAcceleratorClient");
     IOUserClient *client = OSDynamicCast(IOUserClient, object);
@@ -861,9 +962,15 @@ IOReturn tegra_vic_new_user_client(IOService *self, task_t task, void *securityI
     }
     *reinterpret_cast<const uintptr_t **>(client) =
         &gClientVtable[2];  // Apple's client, our slots (see the top of this file)
+#if TEGRA_VIC_PROBES
+    const bool isBackboardd = switch_vic_is_backboardd();
+#endif
     IOLockLock(gConnLock);
     conn->port = MACH_PORT_NULL;
     conn->pending = 0;
+#if TEGRA_VIC_PROBES
+    conn->isBackboardd = isBackboardd;
+#endif
     __atomic_store_n(&conn->client, client, __ATOMIC_RELEASE);
     IOLockUnlock(gConnLock);
     if (!client->initWithTask(task, securityID, type, properties) || !client->attach(self)) {
@@ -877,6 +984,30 @@ IOReturn tegra_vic_new_user_client(IOService *self, task_t task, void *securityI
     }
     *handler = client;
     return kIOReturnSuccess;
+}
+
+void stopEngineThread()
+{
+    if (gQueueLock) {
+        IOLockLock(gQueueLock);
+        __atomic_store_n(&gEngineStop, true, __ATOMIC_RELEASE);
+        IOLockWakeup(gQueueLock, &gRequests, false);
+        IOLockUnlock(gQueueLock);
+    }
+    if (thread_t thread = __atomic_exchange_n(&gEngineThread, static_cast<thread_t>(nullptr), __ATOMIC_ACQ_REL))
+        thread_deallocate(thread);
+}
+
+void tegra_vic_service_stop(IOService *self, IOService *provider)
+{
+    stopEngineThread();
+    ios_stop(self, provider);
+}
+
+void tegra_vic_service_free(IOService *self)
+{
+    stopEngineThread();
+    ios_free(self);
 }
 
 IOReturn tegra_vic_set_properties(const IORegistryEntry *self, const OSObject *properties)
@@ -1010,7 +1141,8 @@ extern "C" int tegra_vic_publish(void)
     const void *const serviceFns[][2] = {
         {(const void *)ios_new_user_client, (const void *)tegra_vic_new_user_client},
         {(const void *)ios_start, (const void *)ios_start},
-        {(const void *)ios_stop, (const void *)ios_stop},
+        {(const void *)ios_stop, (const void *)tegra_vic_service_stop},
+        {(const void *)ios_free, (const void *)tegra_vic_service_free},
         {(const void *)ios_probe, (const void *)ios_probe},
         {(const void *)ios_set_power_state, (const void *)ios_set_power_state},
         {(const void *)ire_set_properties, (const void *)tegra_vic_set_properties},
@@ -1024,29 +1156,40 @@ extern "C" int tegra_vic_publish(void)
         {(const void *)iouc_target_and_method, (const void *)iouc_target_and_method},
     };
     const int s0 = slotOf(tegra_vic_ioservice_vtable, (const void *)ios_new_user_client);
-    if (!swizzle(service, tegra_vic_ioservice_vtable, gServiceVtable, serviceFns, 6, line, sizeof(line)) ||
-        !swizzle(probe, tegra_vic_iouserclient_vtable, gClientVtable, clientFns, 6, line, sizeof(line))) {
+    if (!swizzle(service, tegra_vic_ioservice_vtable, gServiceVtable, serviceFns,
+                 static_cast<uint32_t>(sizeof(serviceFns) / sizeof(serviceFns[0])), line, sizeof(line)) ||
+        !swizzle(probe, tegra_vic_iouserclient_vtable, gClientVtable, clientFns,
+                 static_cast<uint32_t>(sizeof(clientFns) / sizeof(clientFns[0])), line, sizeof(line))) {
         IOLog("TegraVIC: %s\n", line);
         return -22;  // the two unused objects stay allocated: neither Apple free runs on what its start never made
     }
     *(const uintptr_t **)service = &gServiceVtable[2];
     *(const uintptr_t **)probe = &gClientVtable[2];
-    gConnLock = IOLockAlloc();
     probe->release();  // through the copy's free (IOUserClient's): Apple's would release state its start never made
+    gConnLock = IOLockAlloc();
     gQueueLock = IOLockAlloc();
     OSDictionary *caps = capabilities(tegra_vic_traits());
+    const auto cleanupPublish = [&](IOService *attachedTo, bool started) {
+        if (started && attachedTo)
+            service->stop(attachedTo);
+        if (attachedTo)
+            service->detach(attachedTo);
+        service->release();
+        if (gQueueLock) {
+            IOLockFree(gQueueLock);
+            gQueueLock = nullptr;
+        }
+        if (gConnLock) {
+            IOLockFree(gConnLock);
+            gConnLock = nullptr;
+        }
+    };
     if (!gConnLock || !gQueueLock || !caps || !service->init()) {
         OSSafeReleaseNULL(caps);
+        cleanupPublish(nullptr, false);
         IOLog("TegraVIC: V3 FAIL no memory for the service\n");
         return -12;
     }
-    thread_t thread = nullptr;
-    if (kernel_thread_start(engineThread, nullptr, &thread) != KERN_SUCCESS) {
-        caps->release();
-        IOLog("TegraVIC: V3 FAIL could not start the engine thread\n");
-        return -12;
-    }
-    thread_deallocate(thread);
     service->setProperty("IOSurfaceAcceleratorCapabilitiesDict", caps);
     caps->release();
     service->setProperty("IOUserClientClass", "IOSurfaceAcceleratorClient");
@@ -1058,14 +1201,23 @@ extern "C" int tegra_vic_publish(void)
                          (unsigned long long)tegra_vic_traits()->destinationPitchAlign, 32);
     IOService *resources = IOService::getResourceService();
     if (!resources || !service->attach(resources)) {
+        cleanupPublish(nullptr, false);
         IOLog("TegraVIC: V3 FAIL could not attach the service\n");
         return -12;
     }
     if (!service->start(resources)) {  // IOService::start (the copy's slot)
-        service->detach(resources);
+        cleanupPublish(resources, false);
         IOLog("TegraVIC: V3 FAIL could not start the service\n");
         return -12;
     }
+    gEngineStop = false;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(engineThread, nullptr, &thread) != KERN_SUCCESS) {
+        cleanupPublish(resources, true);
+        IOLog("TegraVIC: V3 FAIL could not start the engine thread\n");
+        return -12;
+    }
+    __atomic_store_n(&gEngineThread, thread, __ATOMIC_RELEASE);
     service->registerService();
     tegra_vic_present_start();
     const char *present = "off (no 4:2:0 pass-through: NVDEC's pictures are copied by the CPU)";

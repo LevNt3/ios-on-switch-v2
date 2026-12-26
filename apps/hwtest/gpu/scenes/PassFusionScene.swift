@@ -31,11 +31,13 @@ struct PassFusionScene: GPUScene {
                 if linear {
                     let alignment = max(256, gpu.device.minimumLinearTextureAlignment(for: .rgba8Unorm))
                     let row = (side * 4 + alignment - 1) / alignment * alignment
-                    let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                        pixelFormat: .rgba8Unorm, width: side, height: side, mipmapped: false
+                    let descriptor = MTLTextureDescriptor.texture2D(
+                        .rgba8Unorm,
+                        side,
+                        side,
+                        usage: [.renderTarget, .shaderRead],
+                        storage: .shared
                     )
-                    descriptor.storageMode = .shared
-                    descriptor.usage = [.renderTarget, .shaderRead]
                     guard let buffer = gpu.device.makeBuffer(length: row * side, options: .storageModeShared),
                           let image = buffer.makeTexture(descriptor: descriptor, offset: 0, bytesPerRow: row)
                     else {

@@ -21,6 +21,7 @@ void switch_linux_log_line(const char *line);
 
 // Kernel heap whose blocks know their size, as kfree and ksize need. NULL for a request over 1 GiB.
 void *switch_linux_malloc(uint64_t size, int zero);
+void *switch_linux_malloc_flags(uint64_t size, int zero, int nowait);
 void switch_linux_free(const void *block);
 uint64_t switch_linux_malloc_size(const void *block);
 
@@ -54,11 +55,13 @@ void switch_linux_wakeup_one(const void *event);
 void *switch_linux_mutex_alloc(void);
 void switch_linux_mutex_free(void *mutex);
 void *switch_linux_mutex_of(void **slot);
+
 static inline void *switch_linux_mutex_fast(void **slot)
 {
-    void *mutex = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    void *mutex = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     return __builtin_expect(mutex != (void *)0, 1) ? mutex : (switch_linux_mutex_of)(slot);
 }
+
 void switch_linux_mutex_lock(void *mutex);
 void switch_linux_mutex_unlock(void *mutex);
 bool switch_linux_mutex_trylock(void *mutex);
@@ -68,9 +71,10 @@ bool switch_linux_mutex_sleep(void *mutex, const void *event, uint64_t deadline_
 void *switch_linux_rwsem_alloc(void);
 void switch_linux_rwsem_free(void *rwsem);
 void *switch_linux_rwsem_of(void **slot);
+
 static inline void *switch_linux_rwsem_fast(void **slot)
 {
-    void *rwsem = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    void *rwsem = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     return __builtin_expect(rwsem != (void *)0, 1) ? rwsem : (switch_linux_rwsem_of)(slot);
 }
 #if defined(KERNEL) && !defined(SWITCH_LINUX_IMPL)
@@ -86,9 +90,10 @@ void switch_linux_up_write(void *rwsem);
 // item or timer never does: entered while it runs, it runs again once that run returns (an XNU thread call would start
 // a second run on another worker). Entering a pending call moves it (mod_timer, hrtimer_start); enter and cancel are safe
 // with interrupts off and return true if the call was pending. cancel_wait cancels a pending run and waits for one under
-// way (cancel_work_sync, del_timer_sync, hrtimer_cancel); flush waits the same way but makes a pending run itself,
-// fn(arg) on the caller's thread (flush_work). Both are thread context, never from the call; both return true if a run
-// was pending. alloc is thread context; free takes a call that is neither pending nor running.
+// way (cancel_work_sync, del_timer_sync, hrtimer_cancel); flush waits for any pending or in-flight single-flight run to
+// complete on the worker (flush_work). Both are thread context, never from the call; cancel_wait returns true if a
+// pending run was cancelled, flush returns true if a run was pending or in flight. alloc is thread context; free takes a
+// call that is neither pending nor running.
 void *switch_linux_call_alloc(void (*fn)(void *arg), void *arg);
 void *switch_linux_call_alloc_deferrable(void (*fn)(void *arg), void *arg);
 void *switch_linux_call_alloc_low(void (*fn)(void *arg), void *arg);

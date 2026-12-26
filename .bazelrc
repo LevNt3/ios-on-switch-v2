@@ -10,9 +10,8 @@ common --repository_cache=~/Library/Caches/switch-ios-bazel/repository
 # Hardlink a cached archive into the repository that extracts it instead of copying it. Only download_and_extract
 # (http_archive) hardlinks: a repository rule's download() always copies, which APFS makes a clone (ipsw/ipsw.bzl).
 common --experimental_repository_cache_hardlinks
-# Repository contents cache entries nobody used for a day are deleted (default 14 days): every change to a repository
-# rule's definition leaves its previous extraction behind (0.6-0.7 GB for Rust/LLVM-sized repositories).
-common --repo_contents_cache_gc_max_age=1d
+# Keep valid extracted repositories cached across iOS 17 / iOS 27 switches (1d evicted crawls/toolchains daily).
+common --repo_contents_cache_gc_max_age=14d
 # Action results by action key: a fresh output base, a new worktree or `bazel clean` reuses them. With a disk cache
 # Bazel builds without the bytes: only top-level outputs land in the output base (one is ~1 GB, not 5), each an APFS
 # clone of its cache entry: du counts them again, the disk does not.
@@ -43,12 +42,14 @@ build --strategy=Pretranslate=remote,local
 build --strategy=TranslatedCryptex=remote,local
 build --strategy=ImagePack=remote,local
 # And rules_apple's actool (the HW Test apps' asset catalog), which asks CoreSimulator's services for its compile and is
-# marked no-sandbox.
+# marked no-sandbox, and BootstrapSources (SwiftPM runs manifests in its own macOS sandbox).
 build --strategy=AssetCatalogCompile=remote,local
+build --strategy=BootstrapSources=remote,local
 # No network inside actions (repository rules fetch; actions never do).
 build --sandbox_default_allow_network=false
 # Reuse sandbox directory trees between actions: faster sandbox setup, the same isolation.
 build --reuse_sandbox_directories
+build --experimental_sandbox_async_tree_delete_idle_threads=auto
 # External repositories appear in runfiles once (under their own name), not also under _main/external.
 build --nolegacy_external_runfiles
 # A moved or tampered download fails instead of being used (MODULE.bazel.lock is checked, never rewritten).
@@ -136,8 +137,9 @@ build:reproducible-check --remote_download_toplevel
 # remote: a shared remote cache (bazel-remote, BuildBuddy, ...): the URL is per-user, so
 # put `build:remote --remote_cache=grpcs://host:port` (and credentials: --remote_header=... or --credential_helper=...) in user.bazelrc, then use --config=remote.
 build:remote --remote_upload_local_results=true
-build:remote --remote_timeout=600s
+build:remote --remote_timeout=3600s
 build:remote --remote_cache_compression
+build:remote --experimental_remote_cache_compression_threshold=1024
 build:remote --experimental_remote_cache_eviction_retries=5
 # What this disk cache evicts the remote cache still holds: a hit there, and without the bytes only top-level outputs
 # come back. Every remote hit and local result is otherwise stored here a second time.
@@ -147,11 +149,25 @@ build:remote --config=rbe
 # The per-user file names the executor (`build:rbe --remote_executor=grpc://host:port`); without one the remote
 # strategy is skipped and actions build here.
 build:rbe --spawn_strategy=remote,sandboxed
+build:rbe --jobs=64
 build:rbe --strategy=AssetCatalogCompile=remote
+build:rbe --strategy=BootstrapSources=remote
 build:rbe --strategy=ImagePack=remote
+build:rbe --strategy=Pretranslate=remote
+build:rbe --strategy=TranslatedCryptex=remote
 # A failed remote action must not silently fall back to local execution.
 build:rbe --noremote_local_fallback
-build:rbe --remote_download_outputs=toplevel
+build:rbe --remote_download_outputs=minimal
+build:rbe "--remote_download_regex=.*/(gpu/(raw_stack|stack_key)\\.txt|testlogs/.+/test\\.(log|xml))$"
+# Local builds without the remote host still share the cross-worktree disk cache.
+build:noremote --remote_cache=
+build:noremote --remote_executor=
+build:noremote --spawn_strategy=sandboxed
+build:noremote --disk_cache=~/Library/Caches/switch-ios-bazel/disk
+build:noremote --remote_download_outputs=all
+# Make Swift debug info and Xcode SDK paths identical across worktrees and machines.
+build --features=swift.debug_prefix_map
+build --features=swift.remap_xcode_path
 
 # The default preset.
 build --config=debug

@@ -447,19 +447,31 @@ def _video(video: list[int] | None, window: _Window) -> tuple[list[int], dict | 
     return video, {'name': 'framebuffer', 'start': base, 'size': row * height, 'end': end}
 
 
-def _sidecars(request: LayoutRequest, adt: Adt, sources: dict) -> dict[str, bytes]:
+def _sidecars_from_bytes(
+    request: LayoutRequest,
+    adt: Adt,
+    sources: dict,
+    provided: dict[str, tuple[Path, bytes]] | None = None,
+) -> dict[str, bytes]:
     sidecars = {}
     for key, given, limit in (
         ('RAMDisk', request.ramdisk_path, 256 << 20),
         ('TrustCache', request.trustcache_path, 16 << 20),
         ('NativeDataSeed', request.data_seed_path, 16 << 20),
     ):
+        override = provided.get(key) if provided is not None else None
+        present = override is not None or given is not None
         placeholder = ('/chosen/memory-map', key) in adt.properties
-        if (given is not None) != placeholder:
+        if present != placeholder:
             raise LayoutError(f'{key} input and ADT placeholder must both be present or absent')
-        if given is not None:
-            path = Path(given)
-            data = read_input(path, limit)
+        if present:
+            if override is not None:
+                path, data = override
+                if not 0 < len(data) <= limit:
+                    raise LayoutError(f'input must be a nonempty regular file <= {limit} bytes: {path}')
+            else:
+                path = Path(given)
+                data = read_input(path, limit)
             if key == 'RAMDisk' and data[:8] == b'DBRDISK1':
                 raise LayoutError('packed ramdisk input is unsupported')
             if key == 'TrustCache':
@@ -597,24 +609,27 @@ def _publish(output_dir: Path, payload: bytes, manifest: dict) -> None:
         raise LayoutError(f'could not publish layout: {exc}') from exc
 
 
-def build_layout(kernel_path: Path, adt_path: Path, output_dir: Path, request: LayoutRequest) -> dict:
-    """Validate everything, then create only kernel-window.bin and manifest.json."""
-    kernel_path, adt_path, output_dir = map(Path, (kernel_path, adt_path, output_dir))
-    if output_dir.exists() or output_dir.is_symlink():
-        raise LayoutError('output already exists; choose a new directory')
+def compose_layout(
+    kernel_path: Path,
+    image: bytes,
+    adt_path: Path,
+    tree_bytes: bytes,
+    request: LayoutRequest,
+    *,
+    sidecar_bytes: dict[str, tuple[Path, bytes]] | None = None,
+) -> tuple[dict, bytearray]:
+    """Validate everything and return (manifest, payload) in memory without touching disk."""
     if type(request.full_ram) is not bool:
         raise LayoutError('full_ram must be boolean')
     physical_base, window_size = request.physical_base, request.window_size
     window = _window(request)
     reservations = _reservations(request.reserved_ranges, window)
-    image = read_input(kernel_path, 128 << 20)
-    tree_bytes = read_input(adt_path, 16 << 20)
     kernel, adt = parse_kernel(image), parse_adt(tree_bytes)
     _check_bases(request, kernel, adt)
     command = _command(request.command_line)
     video, video_range = _video(request.video, window)
     sources = {'kernel': source_record(kernel_path, image), 'adt': source_record(adt_path, tree_bytes)}
-    sidecars = _sidecars(request, adt, sources)
+    sidecars = _sidecars_from_bytes(request, adt, sources, sidecar_bytes)
     at = _addresses(request, kernel, len(tree_bytes), sidecars)
     used = at.used_end - physical_base
     tree = _patched_tree(tree_bytes, adt, at, sidecars)
@@ -679,7 +694,22 @@ def build_layout(kernel_path: Path, adt_path: Path, output_dir: Path, request: L
             'sha256': hashlib.sha256(payload.data).hexdigest(),
         },
     }
-    _publish(output_dir, payload.data, manifest)
+    return manifest, payload.data
+
+
+def build_layout(kernel_path: Path, adt_path: Path, output_dir: Path, request: LayoutRequest) -> dict:
+    """Validate everything, then create only kernel-window.bin and manifest.json."""
+    kernel_path, adt_path, output_dir = map(Path, (kernel_path, adt_path, output_dir))
+    if output_dir.exists() or output_dir.is_symlink():
+        raise LayoutError('output already exists; choose a new directory')
+    if type(request.full_ram) is not bool:
+        raise LayoutError('full_ram must be boolean')
+    # Validate window and reservations before reading the kernel so invalid envelopes fail fast.
+    _reservations(request.reserved_ranges, _window(request))
+    image = read_input(kernel_path, 128 << 20)
+    tree_bytes = read_input(adt_path, 16 << 20)
+    manifest, payload = compose_layout(kernel_path, image, adt_path, tree_bytes, request)
+    _publish(output_dir, payload, manifest)
     return manifest
 
 

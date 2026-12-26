@@ -52,6 +52,7 @@ kernel_driver(
         "drivers/TegraGPIO",
         "drivers/TegraI2C",
         "drivers/TegraSMMU",
+        "kits/SwitchBootArgs",
         "kits/SwitchCAR",
         "kits/SwitchDMA",
         "kits/SwitchEngineGate",

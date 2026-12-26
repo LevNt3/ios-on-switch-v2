@@ -1,56 +1,85 @@
+// SwitchBluetoothLeFilter.h against the bytes 24B119's controller and bluetoothd sent on the 22 Nov 2026 boot.
 #include <gtest/gtest.h>
+
+#include <vector>
 
 #include "switch_bluetooth_le_filter_harness.h"
 
 namespace {
 
-TEST(SwitchBluetoothHostFilter, CapableControllerUsesHostForScanFiltering)
+using Bytes = std::vector<uint8_t>;
+
+// A 0x32 rule as logged: empty blob and mask, then its last two bytes.
+Bytes logged(uint8_t byte52, uint8_t byte53)
 {
-    const uint8_t caps[] = {0, 4, 1, 0, 0x10, 0x20, 1, 16, 1};
-    switch_le_filter filter{};
-    filter.apcf = h_le_capabilities(caps, sizeof(caps));
-    ASSERT_FALSE(filter.apcf);
-
-    uint8_t typeFive[54] = {0x32, 2};
-    typeFive[52] = 5;
-    typeFive[53] = static_cast<uint8_t>(-90);
-    uint8_t sub = 0;
-    EXPECT_TRUE(h_le_host_command(SWITCH_LE_OP_META, typeFive, sizeof(typeFive)));
-    EXPECT_FALSE(h_le_take(&filter, SWITCH_LE_OP_META, typeFive, sizeof(typeFive), &sub));
-    EXPECT_EQ(filter.ruleCount, 0u);
-
-    const uint8_t meta[] = {0x01, 0x05, 0x07, 0x50, 0x61, 0x33, 0x1e, 0x35};
-    for (uint8_t op : meta)
-        EXPECT_TRUE(h_le_host_command(SWITCH_LE_OP_META, &op, 1)) << +op;
-    const uint8_t enable[] = {0, 1};
-    EXPECT_TRUE(h_le_host_command(SWITCH_LE_OP_APCF, enable, sizeof(enable)));
-    const uint8_t other = 0x20;
-    EXPECT_FALSE(h_le_host_command(SWITCH_LE_OP_META, &other, 1));
-    EXPECT_FALSE(h_le_host_command(0xfd4d, enable, sizeof(enable)));
-    EXPECT_FALSE(h_le_host_command(SWITCH_LE_OP_SCAN_ENABLE, enable, sizeof(enable)));
+    Bytes p(54, 0);
+    p[0] = 0x32;
+    p[1] = 0x02;
+    p[52] = byte52;
+    p[53] = byte53;
+    return p;
 }
 
-TEST(SwitchBluetoothHostFilter, DuplicateBypassFollowsTheClientAcrossScanRequests)
+bool take(switch_le_filter &f, const Bytes &p, uint8_t *sub)
 {
-    switch_le_filter filter{};
-    uint8_t scan[] = {1, 1};
-    uint8_t bypass[] = {0x1e, 0, 0, 0, 0, 0, 0x40, 0};
+    return h_le_take(&f, SWITCH_LE_OP_META, p.data(), static_cast<uint8_t>(p.size()), sub);
+}
+
+Bytes appleSelection(const switch_le_filter &f)
+{
+    switch_le_command out[SWITCH_LE_MAX_COMMANDS];
+    const unsigned n = h_le_program(&f, out, SWITCH_LE_MAX_COMMANDS);
+    EXPECT_EQ(n, 7u);  // no UUIDs or addresses: the Apple filter's selection is the sixth
+    return Bytes(out[5].params, out[5].params + out[5].length);
+}
+
+TEST(SwitchBluetoothLeFilter24B119, ControllerCapabilities)
+{
+    const uint8_t caps[] = {0x00, 0x11, 0x01, 0x00, 0x04, 0x80, 0x01, 0x10, 0x01, 0x60, 0x00, 0x14, 0x00, 0x01, 0x01};
+    EXPECT_TRUE(h_le_capabilities(caps, sizeof(caps)));
+}
+
+TEST(SwitchBluetoothLeFilter24B119, RulesCarryTheRssiFloorThenTheType)
+{
+    switch_le_filter f{};
+    f.apcf = true;
     uint8_t sub = 0;
+    ASSERT_TRUE(take(f, logged(0xba, 0x0f), &sub));  // bluetoothd: type 15, RSSI -70
+    EXPECT_EQ(sub, 0x32);
+    ASSERT_TRUE(take(f, logged(0xa6, 0x05), &sub));  // AirDrop at -90
+    ASSERT_TRUE(take(f, logged(0xc4, 0x10), &sub));
+    ASSERT_TRUE(take(f, logged(0xc4, 0x07), &sub));
+    ASSERT_EQ(f.ruleCount, 4u) << "types 16 and 7 at the same floor stay two rules";
+    const uint8_t types[] = {15, 5, 16, 7};
+    const int8_t floors[] = {-70, -90, -60, -60};
+    for (unsigned i = 0; i < 4; ++i) {
+        EXPECT_EQ(f.rules[i].type, types[i]);
+        EXPECT_EQ(f.rules[i].rssi, floors[i]);
+    }
+    EXPECT_EQ(appleSelection(f), (Bytes{0x01, 0x00, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00, 0xa6, 0x00}));
 
-    EXPECT_FALSE(h_le_scan_enable(&filter, scan, sizeof(scan)));
-    EXPECT_EQ(scan[1], 1u);
-    EXPECT_FALSE(h_le_host_command(SWITCH_LE_OP_OLYMPIC, bypass, sizeof(bypass)));
-    ASSERT_TRUE(h_le_take(&filter, SWITCH_LE_OP_OLYMPIC, bypass, sizeof(bypass), &sub));
-    EXPECT_EQ(sub, 0x1eu);
-    EXPECT_TRUE(h_le_scan_enable(&filter, scan, sizeof(scan)));
-    EXPECT_EQ(scan[0], 1u);
-    EXPECT_EQ(scan[1], 0u);
+    ASSERT_TRUE(take(f, {0x1e}, &sub));
+    ASSERT_TRUE(take(f, logged(0xba, 0x0f), &sub));
+    ASSERT_TRUE(take(f, logged(0xb0, 0x0f), &sub));  // type 15 again, at -80
+    ASSERT_EQ(f.ruleCount, 1u);
+    EXPECT_EQ(appleSelection(f), (Bytes{0x01, 0x00, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00, 0xb0, 0x00}));
+}
 
-    bypass[6] = 0;
-    ASSERT_TRUE(h_le_take(&filter, SWITCH_LE_OP_OLYMPIC, bypass, sizeof(bypass), &sub));
-    scan[1] = 1;
-    EXPECT_FALSE(h_le_scan_enable(&filter, scan, sizeof(scan)));
-    EXPECT_EQ(scan[1], 1u);
+TEST(SwitchBluetoothLeFilter24B119, TheOtherFilterCommandsAreTaken)
+{
+    switch_le_filter f{};
+    f.apcf = true;
+    uint8_t sub = 0;
+    ASSERT_TRUE(take(f, {0x01, 0x27, 0x10, 0x05, 0x00}, &sub));
+    EXPECT_EQ(sub, 0x01);
+    EXPECT_EQ(f.features, 0x00051027u);
+    ASSERT_TRUE(take(f, {0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00}, &sub));
+    EXPECT_EQ(sub, 0x05);
+    EXPECT_TRUE(f.uuidFiltering);
+    ASSERT_TRUE(take(f, {0x35, 0x02}, &sub));
+    EXPECT_EQ(sub, 0x35);
+    ASSERT_TRUE(take(f, {0x1e}, &sub));
+    EXPECT_EQ(sub, 0x1e);
 }
 
 }  // namespace

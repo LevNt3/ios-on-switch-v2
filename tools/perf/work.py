@@ -19,6 +19,11 @@ MADE = re.compile(
 )
 COMPILER = re.compile(
     r'^SwitchShaderCompiler: made in (?P<ms>\d+) ms, queued (?P<q>\d+) ms .*?for pid (?P<pid>\d+): '
+    r'libraries (?P<lib>\d+) ms, translation and record (?P<tr_ms>\d+) ms \([^)]*\), '
+    r'stage compiles (?P<stg>\d+) ms \([^)]*\), store (?P<sto>\d+) ms'
+)
+COMPILER_FALLBACK = re.compile(
+    r'^SwitchShaderCompiler: made in (?P<ms>\d+) ms, queued (?P<q>\d+) ms .*?for pid (?P<pid>\d+): '
     r'(?P<kind>\w+)'
 )
 IMPORT = re.compile(r'^tegra-gm20b: slow import (?P<proc>\S+) (?P<kib>\d+) KiB surface \d+: (?P<us>\d+) us')
@@ -60,6 +65,24 @@ def compiles(recs: list[Rec]) -> list[Cost]:
         elif m := MADE.search(r.msg):
             out.append(Cost(r.time, r.proc, r.pid, r.tid, m['what'][2:], float(m['ms'])))
         elif m := COMPILER.match(r.msg):
+            total = float(m['ms'])
+            parts = [
+                ('libraries', float(m['lib'])),
+                ('translation', float(m['tr_ms'])),
+                ('stage compiles', float(m['stg'])),
+                ('store', float(m['sto'])),
+            ]
+            accounted = sum(v for _, v in parts)
+            if total > accounted and parts[0][1] == 0 and parts[1][1] == 0 and parts[2][1] == 0:
+                parts.append(('codegen', total - accounted))
+            emitted = False
+            for phase, ms in parts:
+                if ms > 0:
+                    out.append(Cost(r.time, r.proc, int(m['pid']), r.tid, f'compiler side: {phase}', ms))
+                    emitted = True
+            if not emitted:
+                out.append(Cost(r.time, r.proc, int(m['pid']), r.tid, 'compiler side: total', total))
+        elif m := COMPILER_FALLBACK.match(r.msg):
             out.append(Cost(r.time, r.proc, int(m['pid']), r.tid, f'compiler side: {m["kind"]}', float(m['ms'])))
         elif m := IMPORT.match(r.msg):
             out.append(Cost(r.time, m['proc'], 0, 0, f'slow import ({m["kib"]} KiB)', int(m['us']) / 1000))

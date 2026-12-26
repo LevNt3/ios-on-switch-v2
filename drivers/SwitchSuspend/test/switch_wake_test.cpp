@@ -354,6 +354,22 @@ TEST_F(Wake, RingRenderCapacity)
     EXPECT_EQ(render(), (std::pair<std::string, size_t>("", 0)));
 }
 
+TEST_F(Wake, ExternalDisplayResumesOncePerLitWake)
+{
+    external_reset();
+    EXPECT_EQ(external_wake(0, 1), 1u);
+    EXPECT_EQ(external_lighting(), 0);
+    EXPECT_EQ(external_wake(1, 0), 0u);
+    EXPECT_EQ(external_wake(1, 0), 0u);
+    EXPECT_EQ(external_lighting(), 1);
+    EXPECT_EQ(external_lighting(), 0);
+    EXPECT_EQ(external_wake(1, 1), 1u);
+    EXPECT_EQ(external_lighting(), 0);
+    EXPECT_EQ(external_wake(1, 0), 0u);
+    EXPECT_EQ(external_wake(0, 1), 1u);
+    EXPECT_EQ(external_lighting(), 0);
+}
+
 // --- PMC wake events -------------------------------------------------------------------------------------------------
 
 TEST_F(Wake, PmcArmedEvents)
@@ -414,6 +430,104 @@ TEST_F(Wake, PmcUsbDeviceWakeEvent)
     EXPECT_EQ(registers(1ull << 39), (std::vector<uint32_t>{0, 1u << 7, 0, 1u << 7, 0, 0}));
     EXPECT_STREQ(pmc_reason(0, 1u << 7, pmc_armed_usb_device(1, 1)), "usb");
     EXPECT_STREQ(pmc_reason(0, 1u << 7, pmc_armed_usb_device(1, 0)), "unknown");  // not armed
+}
+
+TEST_F(Wake, PmcJoyConRailWakeAndDarkWakeClassification)
+{
+    EXPECT_EQ(pmc_armed_joycon(1, 0), pmc_armed(1, 0));
+    EXPECT_EQ(pmc_armed_joycon(1, 1), pmc_armed(1, 0) | (1ull << 6));
+    EXPECT_EQ(registers(1ull << 6), (std::vector<uint32_t>{1u << 6, 0, 0, 0, 1u << 6, 0}));
+    EXPECT_STREQ(pmc_reason(1u << 6, 0, pmc_armed_joycon(1, 1)), "joycon-rail");
+
+    EXPECT_EQ(wake_is_dark("pwrbtn", 0), 0);
+    EXPECT_EQ(wake_is_dark("usb-c", 0), 0);
+    EXPECT_EQ(wake_is_dark("usb", 0), 0);
+    EXPECT_EQ(wake_is_dark("joycon-rail", 0), 0);
+    EXPECT_EQ(wake_is_dark("rtc", 1), 0);
+    EXPECT_EQ(wake_is_dark("rtc", 2), 1);
+    EXPECT_EQ(wake_is_dark("rtc", 3), 1);
+    EXPECT_EQ(wake_is_dark("battery", 0), 1);
+    EXPECT_EQ(wake_is_dark("wifi", 0), 1);
+    EXPECT_EQ(wake_is_dark("bt", 0), 1);
+
+    EXPECT_STREQ(wake_type("pwrbtn", 0, 0), "User");
+    EXPECT_STREQ(wake_type("usb-c", 0, 0), "User");
+    EXPECT_STREQ(wake_type("joycon-rail", 0, 0), "HID Activity");
+    EXPECT_STREQ(wake_type("bt", 0, 0), "HID Activity");
+    EXPECT_STREQ(wake_type("wifi", 0, 0), "Network");
+    EXPECT_STREQ(wake_type("battery", 0, 0), "Maintenance");
+    EXPECT_STREQ(wake_type("battery", 0, 1), "LowBattery");
+    EXPECT_STREQ(wake_type("rtc", 1, 0), "Alarm");
+    EXPECT_STREQ(wake_type("rtc", 2, 0), "Maintenance");
+    EXPECT_STREQ(wake_type("rtc", 3, 0), "SleepService");
+}
+
+TEST_F(Wake, PmcUsbSuperSpeedWakeEvent)
+{
+    EXPECT_EQ(pmc_armed_usb_ss(1, 0), pmc_armed(1, 0));
+    EXPECT_EQ(pmc_armed_usb_ss(1, 1), pmc_armed(1, 0) | (1ull << 44));
+    EXPECT_EQ(registers(1ull << 44), (std::vector<uint32_t>{0, 1u << 12, 0, 1u << 12, 0, 0}));
+    EXPECT_STREQ(pmc_reason(0, 1u << 12, pmc_armed_usb_ss(1, 1)), "usb-ss");
+    EXPECT_STREQ(pmc_reason(0, 1u << 12, pmc_armed_usb_ss(1, 0)), "unknown");
+    EXPECT_STREQ(pmc_reason(0, 1u << 7 | 1u << 12, pmc_armed_all()), "usb");
+    EXPECT_EQ(wake_is_dark("usb-ss", 0), 0);
+    EXPECT_STREQ(wake_type("usb-ss", 0, 0), "HID Activity");
+}
+
+TEST_F(Wake, DisplayHotplugPinIsNotArmed)
+{
+    EXPECT_EQ(pmc_armed_all() & (1ull << 53), 0u);
+}
+
+TEST_F(Wake, UsbCWakeReasons)
+{
+    EXPECT_EQ(wake_is_dark("usb-c", 0), 0);
+    EXPECT_EQ(wake_is_dark("usb-c-display", 0), 0);
+    EXPECT_EQ(wake_is_dark("usb-c-event", 0), 1);
+    EXPECT_STREQ(wake_type("usb-c-display", 0, 0), "User");
+    EXPECT_STREQ(wake_type("usb-c-event", 0, 0), "Maintenance");
+    std::vector<std::string> full;
+    for (const char *reason : {"pwrbtn", "usb-c", "usb-c-display", "usb-c-event", "usb", "usb-ss", "joycon-rail", "bt",
+                               "wifi", "battery", "rtc", "soc-rtc", "unknown"}) {
+        if (wake_full_in_lpw(reason, 0))
+            full.emplace_back(reason);
+    }
+    EXPECT_EQ(full, (std::vector<std::string>{"pwrbtn", "usb-c", "usb-c-display", "usb", "usb-ss", "joycon-rail"}));
+    EXPECT_EQ(wake_full_in_lpw("rtc", 1), 1);
+    EXPECT_EQ(wake_full_in_lpw("soc-rtc", 1), 1);
+    EXPECT_EQ(wake_full_in_lpw("rtc", 2), 0);
+    EXPECT_EQ(wake_full_in_lpw("soc-rtc", 2), 0);
+    EXPECT_EQ(wake_full_in_lpw("rtc", 3), 0);
+    for (const char *reason : {"pwrbtn", "soc-rtc", "unknown"})
+        EXPECT_EQ(wake_rtc_overrides(reason, 0), 1) << reason;
+    EXPECT_EQ(wake_rtc_overrides("pwrbtn", 1), 0);
+    EXPECT_EQ(wake_rtc_overrides("soc-rtc", 1), 1);
+    for (const char *reason : {"usb-c", "usb", "usb-ss", "joycon-rail", "bt", "wifi", "battery", "sd-cd"})
+        EXPECT_EQ(wake_rtc_overrides(reason, 0), 0) << reason;
+}
+
+TEST_F(Wake, PdWakeReasonFromTheControllersState)
+{
+    constexpr uint16_t kEmpty = 0, kCharger = 0x4580, kKeyboard = 0x96f0, kDock = 0x4680, kRdOnly = 0x1280;
+    constexpr uint16_t kDpOff = 0, kDpOn = 0x8000, kDpSignal = 0x8080;
+    EXPECT_STREQ(pd_wake_reason(kEmpty, kDpOff, kCharger, kDpOff), "usb-c");
+    EXPECT_STREQ(pd_wake_reason(kKeyboard, kDpOff, kCharger, kDpOff), "usb-c");
+    EXPECT_STREQ(pd_wake_reason(kCharger, kDpOff, kCharger, kDpOff), "usb-c-event");
+    EXPECT_STREQ(pd_wake_reason(kCharger, kDpOff, kEmpty, kDpOff), "usb-c-event");
+    EXPECT_STREQ(pd_wake_reason(kKeyboard, kDpOff, kEmpty, kDpOff), "usb-c-event");
+    EXPECT_STREQ(pd_wake_reason(kEmpty, kDpOff, kRdOnly, kDpOff), "usb-c-event");
+    EXPECT_STREQ(pd_wake_reason(kDock, kDpOn, kDock, kDpSignal), "usb-c-display");
+    EXPECT_STREQ(pd_wake_reason(kDock, kDpSignal, kDock, kDpOn), "usb-c-event");
+    EXPECT_STREQ(pd_wake_reason(kDock, kDpOff, kDock, kDpSignal), "usb-c-event");
+}
+
+TEST_F(Wake, HomeClickAfterTheWake)
+{
+    EXPECT_EQ(wake_clicks_home("joycon-rail"), 1);
+    EXPECT_EQ(wake_clicks_home("usb"), 1);
+    EXPECT_EQ(wake_clicks_home("usb-ss"), 1);
+    EXPECT_EQ(wake_clicks_home("pwrbtn"), 0);
+    EXPECT_EQ(wake_clicks_home("usb-c"), 0);
 }
 
 TEST_F(Wake, BluetoothSleepModeParameters)

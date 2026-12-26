@@ -13,21 +13,11 @@ struct ScanoutRoutesTest: HWTest {
     static let counters = ["vic", "cpu", "unshown", "vic_up"]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        var values: [String: Int] = [:]
-        var unread: Int32 = 0
-        for name in Self.counters {
-            switch KernelSysctl.integer("kern.switch_scanout_" + name, as: Int32.self) {
-            case .value(let value): values[name] = Int(value)
-            case .failed(let error): if unread == 0 { unread = error }
-            }
+        let (values, unread) = KernelSysctl.totals(Self.counters) { "kern.switch_scanout_" + $0 }
+        guard unread == 0 else {
+            return KernelSysctl.skipOutcome("kern.switch_scanout_*", unread, flag: "--//bazel:stats_frame")
         }
         var metrics = Metrics()
-        guard unread == 0 else {
-            metrics.set("sysctl", KernelSysctl.code(unread))
-            return .skip(
-                KernelSysctl.unreadable("kern.switch_scanout_*", unread, flag: "--//bazel:stats_frame"), metrics
-            )
-        }
         for name in Self.counters { metrics.set(name, values[name] ?? -1) }
         guard values["vic_up"] == 1 else {
             return .skip("VIC is not up: the CPU copies scanout frames by design", metrics)

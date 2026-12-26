@@ -256,6 +256,8 @@ private:
 
     void signal()
     {
+        if (wakeState_.load(std::memory_order_seq_cst) == 1)
+            return;
         if (wakeState_.exchange(1, std::memory_order_seq_cst) == 2)
             __ulock_wake(kCompareAndWait | kWakeAll | kNoErrno, &wakeState_, 0);
     }

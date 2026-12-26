@@ -200,22 +200,6 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
     gModel.write32(static_cast<uint32_t>(address - AhubModel::kBase), value);
 }
 
-uint16_t switch_mmio_model_read16(uintptr_t)
-{
-    return 0;
-}
-
-void switch_mmio_model_write16(uintptr_t, uint16_t)
-{}
-
-uint8_t switch_mmio_model_read8(uintptr_t)
-{
-    return 0;
-}
-
-void switch_mmio_model_write8(uintptr_t, uint8_t)
-{}
-
 }  // extern "C"
 
 namespace {

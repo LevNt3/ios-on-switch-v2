@@ -225,6 +225,16 @@ SWITCH_AUDIO_FN int switch_audio_is_44k_family(uint32_t rate)
     return rate == 11025u || rate == 22050u || rate == 44100u || rate == 88200u || rate == 176400u;
 }
 
+SWITCH_AUDIO_FN uint32_t switch_audio_scale_frames(uint32_t frames_at_48k, uint32_t rate)
+{
+    if (!frames_at_48k)
+        return 0u;
+    if (!rate || rate == 48000u)
+        return frames_at_48k;
+    const uint64_t scaled = ((uint64_t)frames_at_48k * (uint64_t)rate + 24000u) / 48000u;
+    return scaled ? (uint32_t)scaled : 1u;
+}
+
 /* Tegra210 MVC LINEAR_RAMP volume register word: signed S24.8 dB in [-120.0 dB, +40.0 dB] (1/256 dB steps). */
 SWITCH_AUDIO_FN int32_t switch_audio_mvc_linear_db_q8(int32_t millidb)
 {

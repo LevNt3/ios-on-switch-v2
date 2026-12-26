@@ -85,11 +85,6 @@ filegroup(
     output_group = "os_updates",
 )
 
-py_binary(
-    name = "derived",
-    srcs = ["derived.py"],
-)
-
 # `bazel run //ipsw:pin -- --kind=<build> <ipsw url> <product> <device class>`: pins one IPSW kind's members in
 # ipsw/pins.bzl (the others and every kind's derived pins are kept).
 py_binary(

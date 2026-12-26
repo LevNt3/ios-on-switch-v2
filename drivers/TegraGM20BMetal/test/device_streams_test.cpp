@@ -15,19 +15,12 @@ constexpr uint32_t kFormat1 = 0x1c10, kLocation0 = 0x1c04, kLocation1 = 0x1c14, 
 constexpr uint32_t kStreamEnable = 1u << 12;
 constexpr uint32_t kCtWrite0 = 0x1a00, kLoadOffset = 0x238c, kLoad = 0x2390;
 
-// (method, value) of every method a pushed word stream writes (push.h's encodings)
 std::multimap<uint32_t, uint32_t> methods(const std::vector<uint32_t> &words)
 {
     std::multimap<uint32_t, uint32_t> out;
-    for (size_t i = 0; i < words.size();) {
-        const uint32_t h = words[i++], op = h >> 29, count = (h >> 16) & 0x1fff, method = (h & 0x1fff) << 2;
-        if (op == 4) {
-            out.emplace(method, count);
-            continue;
-        }
-        for (uint32_t k = 0; k < count && i < words.size(); k++)
-            out.emplace(op == 1 ? method + 4 * k : method, words[i++]);
-    }
+    kernel_model::forEachPushMethod(words.data(), words.size(), [&](uint32_t, uint32_t m, uint32_t v) {
+        out.emplace(m, v);
+    });
     return out;
 }
 

@@ -182,7 +182,7 @@ TEST(SemanticPlan, ASnapshotNotNextAfterTheAppliedOneComparesEverySlot)
     const uint32_t first = plan.renderStates[plan.draw(1).state].buffers[0],
                    third = plan.renderStates[plan.draw(3).state].buffers[0];
     EXPECT_EQ(plan.buffers[0].changedFrom(first, first + 1), 1u << 2);
-    EXPECT_EQ(plan.buffers[0].changedFrom(first, third), ~0u);
+    EXPECT_EQ(plan.buffers[0].changedFrom(first, third), gm20b::BufferSnapshots::kAllSlots);
     CallLog masked, every;
     gm20b::StateCursor cursor;
     uint32_t applied = gm20b::kNoSnapshot;
@@ -271,4 +271,72 @@ TEST(SemanticPlan, AnIndexedDrawOfAFinalStateNamesItsIndexBufferThoughItsCallerR
     EXPECT_EQ(uses,
               (std::map<void *, uint8_t>{{object(43), uint8_t(gm20b::ResourceUse::Read | gm20b::ResourceUse::Sample)},
                                          {object(21), gm20b::ResourceUse::Read}}));
+}
+
+TEST(SemanticPlan, SlotSnapshotsOneArgUpdateKeepsAllMasksWithinN)
+{
+    using Snapshots31 = gm20b::SlotSnapshots<gm20b::BufferBinding, 31>;
+    Snapshots31 snapshots;
+    static_assert(Snapshots31::kAllSlots == 0x7fffffffu);
+    ASSERT_TRUE(snapshots.update([](auto &bindings) {
+        bindings[30].source = gm20b::BufferBinding::Source::ClockAnchors;
+        bindings[30].offset = 4096;
+        bindings[30].length = 64;
+        return true;
+    }));
+    const uint32_t first = snapshots.capture();
+    EXPECT_EQ(snapshots[first][30].source, gm20b::BufferBinding::Source::ClockAnchors);
+    snapshots.resetCurrent();
+    const uint32_t second = snapshots.capture();
+    EXPECT_EQ(snapshots[second][30].source, gm20b::BufferBinding::Source::Unset);
+    EXPECT_EQ(snapshots.changedFrom(first, second), Snapshots31::kAllSlots);
+    snapshots.clear();
+    EXPECT_EQ(snapshots.size(), 0u);
+    EXPECT_EQ(snapshots.generation(), 0u);
+    EXPECT_FALSE(snapshots.hasEdits());
+}
+
+TEST(SemanticPlan, KernelClockAnchorsEndThenBlitDoesNotCorruptSnapshotBookkeeping)
+{
+    SwitchMetalCommandPlan plan;
+    plan.record(cmd(OpCompute), {});
+    Cmd anchors = cmd(OpKernelClockAnchors, 3, 5);
+    anchors.b = 32;
+    anchors.c = 128;
+    plan.record(anchors, {});
+    Cmd dispatch = cmd(OpDispatch, 3, 0);
+    dispatch.c = 1 | uint64_t(1) << 16 | uint64_t(1) << 32;
+    plan.record(dispatch, words({1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0}));
+    plan.record(cmd(OpEnd), {});
+    plan.record(cmd(OpBlit), {});
+    plan.record(cmd(OpEnd), {});
+
+    const uint32_t kState = plan.dispatch(1).state;
+    const auto &snap = plan.buffers[2][plan.kernelStates[kState].buffers];
+    EXPECT_EQ(snap[5].source, gm20b::BufferBinding::Source::ClockAnchors);
+    EXPECT_EQ(snap[5].offset, 128u);
+    EXPECT_EQ(snap[5].length, 32u);
+    plan.clear();
+    EXPECT_EQ(plan.size(), 0u);
+}
+
+TEST(SemanticPlan, RasterClearedDetectsOmittedFieldsWhenPreviousSetThem)
+{
+    using R = gm20b::RasterState;
+    R previous;
+    previous.set = R::Pipeline | R::Scissor | R::DepthStencil | R::Viewport | R::Cull | R::Winding | R::Fill |
+                   R::DepthClip | R::Blend | R::Stencil | R::DepthBias | R::Amplification;
+    previous.cull = 2;
+    previous.depthClip = 1;
+    previous.stencil = {7, 9};
+
+    R next;
+    next.set = R::Pipeline | R::Scissor;
+    for (R::Field field : {R::DepthStencil, R::Viewport, R::Cull, R::Winding, R::Fill, R::DepthClip, R::Blend,
+                           R::Stencil, R::DepthBias, R::Amplification}) {
+        EXPECT_TRUE(gm20b::rasterCleared(next, &previous, field));
+        EXPECT_FALSE(gm20b::rasterCleared(next, nullptr, field));
+    }
+    EXPECT_FALSE(gm20b::rasterCleared(next, &previous, R::Pipeline));
+    EXPECT_FALSE(gm20b::rasterCleared(next, &previous, R::Scissor));
 }

@@ -42,7 +42,7 @@ uint64_t gm20bArchiveKey(const std::string &key)
 
 static std::string computeKey(MTLComputePipelineDescriptor *d, SwitchMetalFunction *f)
 {
-    return gm20b::computeArchiveKey(libraryName(f), f->_constants, uint32_t(d.maxTotalThreadsPerThreadgroup),
+    return gm20b::computeArchiveKey(libraryName(f), gm20bArchiveConstants(f), uint32_t(d.maxTotalThreadsPerThreadgroup),
                                     d.threadGroupSizeIsMultipleOfThreadExecutionWidth);
 }
 
@@ -51,7 +51,7 @@ static std::string tileKey(MTLTileRenderPipelineDescriptor *d, SwitchMetalFuncti
     std::vector<uint32_t> formats;
     for (NSUInteger i = 0; i < 8; i++)
         formats.push_back(uint32_t(d.colorAttachments[i].pixelFormat));
-    return gm20b::archiveTileKey(libraryName(f), f->_constants, formats, uint32_t(d.rasterSampleCount),
+    return gm20b::archiveTileKey(libraryName(f), gm20bArchiveConstants(f), formats, uint32_t(d.rasterSampleCount),
                                  d.threadgroupSizeMatchesTileSize);
 }
 
@@ -82,7 +82,7 @@ static SwitchMetalFunction *own(id<MTLFunction> function)
         return failed(error, MTLBinaryArchiveErrorUnexpectedElement, @"a function of another device");
     if (const char *why = gm20bUnsupportedRenderState(d))
         return failed(error, MTLBinaryArchiveErrorCompilationFailure, @(why));
-    return [self add:gm20bArchiveKey(metal_pipeline_key(d).UTF8String)];
+    return [self add:gm20bArchiveKey(gm20bArchivePipelineKey(d))];
 }
 
 - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error
@@ -105,8 +105,10 @@ static SwitchMetalFunction *own(id<MTLFunction> function)
 {
     if (![(id)library isKindOfClass:[SwitchMetalLibrary class]])
         return failed(error, MTLBinaryArchiveErrorUnexpectedElement, @"a library of another device");
-    const std::string key = std::string("f ") + (((SwitchMetalLibrary *)library)->_framework) + " " +
-                            (d.name.UTF8String ?: "") + " " + gm20b::constantsText(d.constantValues);
+    SwitchMetalLibrary *lib = (SwitchMetalLibrary *)library;
+    const std::string name = d.name.UTF8String ?: "";
+    const std::string constants = [lib archiveConstants:gm20b::constantsText(d.constantValues) forFunction:name];
+    const std::string key = std::string("f ") + lib->_framework + " " + name + " " + constants;
     return [self add:gm20bArchiveKey(key)];
 }
 

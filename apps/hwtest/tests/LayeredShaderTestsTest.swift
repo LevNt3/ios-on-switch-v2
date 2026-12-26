@@ -4,6 +4,68 @@ import HWTestGPU
 import HWTestKit
 import Metal
 
+enum LayeredShaderRun {
+    static let size = 8
+
+    static func run(
+        source: String,
+        vertex: String,
+        fragment: String,
+        depthFormat: MTLPixelFormat = .invalid,
+        stencilFormat: MTLPixelFormat = .invalid,
+        expected: [[UInt8]],
+        draw: (GPU, MTLRenderCommandEncoder, MTLRenderPipelineState) throws -> Void
+    ) async throws -> Outcome {
+        let gpu = try FacadeRun.device()
+        let library = try await gpu.device.makeLibrary(source: source, options: nil)
+        let state = try gpu.render(
+            library: library, vertex: vertex, fragment: fragment, format: .rgba8Unorm,
+            depth: depthFormat, stencil: stencilFormat
+        ) { $0.inputPrimitiveTopology = .triangle }
+        let color = try gpu.texture(.rgba8Unorm, size, size, arrayLength: 2)
+        let depth = depthFormat != .invalid
+            ? try gpu.texture(depthFormat, size, size, usage: [.renderTarget], arrayLength: 2) : nil
+        let stencil = stencilFormat != .invalid
+            ? try gpu.texture(stencilFormat, size, size, usage: [.renderTarget], arrayLength: 2) : nil
+        let timing = try await gpu.run(tolerateError: true) { commands in
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                color,
+                clear: GPU.black,
+                depth: depth,
+                depthStore: .dontCare,
+                clearDepth: depth != nil ? 1 : nil,
+                stencil: stencil,
+                stencilStore: .dontCare,
+                clearStencil: stencil != nil ? 0 : nil,
+                arrayLength: 2
+            ))!
+            encoder.setRenderPipelineState(state)
+            try draw(gpu, encoder, state)
+            encoder.endEncoding()
+        }
+        var metrics = Metrics()
+        metrics.set("path", String(timing.path.prefix(160)))
+        var wrong = 0
+        if timing.path.hasPrefix("error:") {
+            wrong = -1
+        } else {
+            for layer in 0 ..< 2 {
+                let bytes = try await gpu.read(color, bytesPerPixel: 4, slice: layer)
+                metrics.set(
+                    "layer\(layer)", bytes.pixel(3, 3, width: size).map { String($0) }.joined(separator: "/")
+                )
+                wrong += (0 ..< size * size).filter {
+                    Array(bytes.pixel($0 % size, $0 / size, width: size)) != expected[layer]
+                }.count
+            }
+        }
+        metrics.set("wrong_pixels", wrong)
+        return timing.path == "gm20b" && wrong == 0
+            ? .pass(metrics, proof: gpu.proof)
+            : .fail("path \(timing.path.prefix(80)), \(wrong) pixels wrong", metrics)
+    }
+}
+
 /// A slice-choosing state whose fetching fragment function may discard, depth-tested with writes, in a layered pass of two
 /// layers: the driver runs the depth test in its program against a stand-in of the pass's layers (a 2D array, each
 /// fragment at its layer). Three draws: z 0.5 into both layers, z 0.75 into both (fails the test), z 0.25 into layer 1.
@@ -35,60 +97,17 @@ struct LayeredShaderTestsTest: HWTest {
     }
     """
 
-    static let size = 8
     static let expected: [[UInt8]] = [[128, 0, 0, 255], [64, 0, 128, 255]]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let device = gpu.device
-        let library = try await device.makeLibrary(source: Self.source, options: nil)
-        let descriptor = MTLRenderPipelineDescriptor()
-        descriptor.vertexFunction = library.makeFunction(name: "layered_tests_vertex")
-        descriptor.fragmentFunction = library.makeFunction(name: "layered_tests_fragment")
-        descriptor.colorAttachments[0].pixelFormat = .rgba8Unorm
-        descriptor.depthAttachmentPixelFormat = .depth32Float
-        descriptor.inputPrimitiveTopology = .triangle
-        let state = try await device.makeRenderPipelineState(descriptor: descriptor)
-        let tests = MTLDepthStencilDescriptor()
-        tests.depthCompareFunction = .less
-        tests.isDepthWriteEnabled = true
-        guard let depthState = device.makeDepthStencilState(descriptor: tests) else {
-            throw TestFailure("no depth state")
-        }
-        let colors = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: Self.size, height: Self.size, mipmapped: false
-        )
-        colors.textureType = .type2DArray
-        colors.arrayLength = 2
-        colors.usage = [.renderTarget, .shaderRead]
-        colors.storageMode = .private
-        let depths = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .depth32Float, width: Self.size, height: Self.size, mipmapped: false
-        )
-        depths.textureType = .type2DArray
-        depths.arrayLength = 2
-        depths.usage = [.renderTarget]
-        depths.storageMode = .private
-        guard let color = device.makeTexture(descriptor: colors), let depth = device.makeTexture(descriptor: depths)
-        else { throw TestFailure("no layered targets") }
-        let timing = try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = color
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-            pass.colorAttachments[0].storeAction = .store
-            pass.depthAttachment.texture = depth
-            pass.depthAttachment.loadAction = .clear
-            pass.depthAttachment.clearDepth = 1
-            pass.depthAttachment.storeAction = .dontCare
-            pass.renderTargetArrayLength = 2
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
-            encoder.setRenderPipelineState(state)
-            encoder.setDepthStencilState(depthState)
+        try await LayeredShaderRun.run(
+            source: Self.source, vertex: "layered_tests_vertex", fragment: "layered_tests_fragment",
+            depthFormat: .depth32Float, expected: Self.expected
+        ) { gpu, encoder, _ in
+            encoder.setDepthStencilState(try gpu.depthStencil(.less, write: true))
             let draws: [(Float, SIMD4<Float>, Int, Int)] = [
-                (0.5, SIMD4(0.5, 0, 0, 0), 2, 0), (0.75, SIMD4(0, 0.5, 0, 0), 2, 0), (0.25, SIMD4(0, 0, 0.5, 0), 1, 1),
+                (0.5, SIMD4(0.5, 0, 0, 0), 2, 0), (0.75, SIMD4(0, 0.5, 0, 0), 2, 0),
+                (0.25, SIMD4(0, 0, 0.5, 0), 1, 1),
             ]
             for (z, c, instances, base) in draws {
                 var z = z
@@ -99,27 +118,6 @@ struct LayeredShaderTestsTest: HWTest {
                     type: .triangle, vertexStart: 0, vertexCount: 3, instanceCount: instances, baseInstance: base
                 )
             }
-            encoder.endEncoding()
         }
-        var metrics = Metrics()
-        metrics.set("path", String(timing.path.prefix(160)))
-        var wrong = 0
-        if timing.path.hasPrefix("error:") {
-            wrong = -1
-        } else {
-            for layer in 0 ..< 2 {
-                let bytes = try await gpu.read(color, bytesPerPixel: 4, slice: layer)
-                metrics.set(
-                    "layer\(layer)", bytes.pixel(3, 3, width: Self.size).map { String($0) }.joined(separator: "/")
-                )
-                wrong +=
-                    (0 ..< Self.size * Self.size).filter {
-                        Array(bytes.pixel($0 % Self.size, $0 / Self.size, width: Self.size)) != Self.expected[layer]
-                    }.count
-            }
-        }
-        metrics.set("wrong_pixels", wrong)
-        return timing.path == "gm20b" && wrong == 0
-            ? .pass(metrics, proof: gpu.proof) : .fail("path \(timing.path.prefix(80)), \(wrong) pixels wrong", metrics)
     }
 }

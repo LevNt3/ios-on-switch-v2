@@ -238,6 +238,13 @@ RandomULong(void)
 	return buf;
 }
 
+u_int32_t arc4random(void);
+u_int32_t
+arc4random(void)
+{
+	return RandomULong();
+}
+
 
 int
 getentropy(__unused struct proc * p, struct getentropy_args *gap, __unused int * ret)

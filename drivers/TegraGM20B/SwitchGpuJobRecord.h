@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "TegraGM20BCdeABI.h"
 #include "TegraGM20BJobABI.h"
 #include "TegraGM20BSchedABI.h"
 #include "TegraGM20BVolatileABI.h"
@@ -16,18 +17,22 @@ struct SwitchGpuJobRecord {
 	const TegraGM20BAbiSignalRelease *releases;
 	uint64_t admission;                        // the admission cookie, 0: none
 	const TegraGM20BAbiJobPromises *promises;  // the writer promises it keeps, or null
+	const TegraGM20BAbiJobZbcHeader *zbc;      // optional per-surface ZBC trailer, or null
 
 	static constexpr uint32_t kFlags =
 		TegraGM20BJobExternal | TegraGM20BJobHostWritten | TegraGM20BJobHasEvents |
 		TegraGM20BJobQuiet | TegraGM20BJobAdmission | TegraGM20BJobFulfills |
-		TegraGM20BJobVolatileWrites | TegraGM20BJobSameUses | TegraGM20BJobEventReleases;
+		TegraGM20BJobVolatileWrites | TegraGM20BJobSameUses | TegraGM20BJobEventReleases |
+		TegraGM20BJobHasZbc;
 	static constexpr size_t kMaxBytes =
 		sizeof(TegraGM20BAbiJob) + TegraGM20BMaxJobPushes * sizeof(TegraGM20BAbiPush) +
 		TegraGM20BMaxJobUses * sizeof(TegraGM20BAbiSurfaceUse) +
 		sizeof(TegraGM20BAbiSubmitAdmission) + sizeof(TegraGM20BAbiJobPromises) +
 		sizeof(TegraGM20BAbiSubmitEvents) +
 		TegraGM20BMaxJobEvents *
-			(sizeof(TegraGM20BAbiEventUse) + sizeof(TegraGM20BAbiSignalRelease));
+			(sizeof(TegraGM20BAbiEventUse) + sizeof(TegraGM20BAbiSignalRelease)) +
+		sizeof(TegraGM20BAbiJobZbcHeader) +
+		TegraGM20BMaxJobZbc * sizeof(TegraGM20BAbiJobZbcEntry);
 
 	static SwitchGpuJobRecord parse(void *bytes, size_t size)
 	{
@@ -102,14 +107,36 @@ struct SwitchGpuJobRecord {
 				expected +=
 					events->signal_count * sizeof(TegraGM20BAbiSignalRelease);
 			}
-			for (uint32_t i = 0;
-			     size == expected && i < events->wait_count + events->signal_count; ++i)
+			if (size < expected)
+				return record;
+			for (uint32_t i = 0; i < events->wait_count + events->signal_count; ++i)
 				if (!records[i].handle)
 					return record;
+			after = static_cast<const uint8_t *>(bytes) + expected;
+		}
+		const TegraGM20BAbiJobZbcHeader *zbc = nullptr;
+		if (job->flags & TegraGM20BJobHasZbc) {
+			if (size < expected + sizeof(TegraGM20BAbiJobZbcHeader))
+				return record;
+			zbc = reinterpret_cast<const TegraGM20BAbiJobZbcHeader *>(after);
+			if (zbc->reserved || zbc->count > TegraGM20BMaxJobZbc)
+				return record;
+			expected += sizeof(*zbc) + zbc->count * sizeof(TegraGM20BAbiJobZbcEntry);
+			if (size < expected)
+				return record;
+			const auto *entries =
+				reinterpret_cast<const TegraGM20BAbiJobZbcEntry *>(zbc + 1);
+			for (uint32_t i = 0; i < zbc->count; ++i) {
+				if (!entries[i].handle ||
+				    entries[i].state > TegraGM20BZbcStateMulti ||
+				    (entries[i].flags & ~uint8_t(TegraGM20BZbcEntryReset)) ||
+				    entries[i].reserved[0] || entries[i].reserved[1])
+					return record;
+			}
 		}
 		if (size != expected)
 			return record;
-		return {job, pushes, uses, events, releases, cookie, promises};
+		return {job, pushes, uses, events, releases, cookie, promises, zbc};
 	}
 
 	bool valid() const
@@ -129,6 +156,15 @@ struct alignas(uint64_t) SwitchGpuJobBuffer {
 		memcpy(bytes, &header, sizeof(header));
 		const size_t tail = size - sizeof(header);
 		if (tail && !copyTail(bytes + sizeof(header), tail))
+			return {};
+		return SwitchGpuJobRecord::parse(bytes, size);
+	}
+
+	template <typename CopyAll> SwitchGpuJobRecord stageFull(size_t size, CopyAll &&copyAll)
+	{
+		if (size < sizeof(TegraGM20BAbiJob) || size > sizeof(bytes))
+			return {};
+		if (!copyAll(bytes, size))
 			return {};
 		return SwitchGpuJobRecord::parse(bytes, size);
 	}

@@ -7,6 +7,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <map>
 #include <sstream>
 #include <string>
@@ -15,12 +16,19 @@
 #import "../TegraGM20BMetalPipelineKey.h"
 #import "../TegraGM20BMetalRenderKey.h"
 
+#ifndef GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+#define GM20B_SEALED_LIBRARY_DEVICE_PROTOCOL
+@protocol GM20BSealedLibraryDevice <NSObject>
+- (id<MTLLibrary>)newSealedLibraryWithURL:(NSURL *)url error:(NSError **)error;
+@end
+#endif
+
 namespace probe {
 
 struct Shape {
     uint32_t threads[3] = {};
     uint32_t edge[3] = {};
-    bool regionMode = false;
+    uint8_t regionMode = gm20b::kComputeRegionNone;
     bool factsOnly = false;  // tg=0,0,0: populate PackComputeFacts without emitting a PackKernel
     std::string form;        // "f" or "d"
     uint64_t options = 0;
@@ -29,6 +37,7 @@ struct Shape {
     std::string function, library, constants;
     bool specialized = false;
     std::string threadgroupMemory;  // "<index>:<length>,..." (compute_key.h)
+    uint32_t imageblock[2] = {};    // ib=<width>,<height>: the encoder's imageblock size
     std::vector<gm20b::BoundTexture> textures;
     std::vector<gm20b::BoundSampler> samplers;
     // its state's stage input: the line's " | in ..." segment (NativeMetal StageInText.h), as the runtime keys it; "" for
@@ -109,6 +118,9 @@ inline id<MTLSamplerState> sampler(id<MTLDevice> dev, const gm20b::BoundSampler 
     return [dev newSamplerStateWithDescriptor:samplerDescriptor(b)];
 }
 
+// The most levels a texture's chain holds (fx::kMaxLevels), each a level view a kernel record names
+constexpr uint32_t kChainLevels = 15;
+
 // tex=<slot>:<pixelFormat>:<textureType>:<levels>:<arrayLength>:<swizzle>[:xr2p],... (compute_key.h computeTextures)
 inline bool parseTextures(const std::string &text, std::vector<gm20b::BoundTexture> &out, std::string &why)
 {
@@ -120,8 +132,14 @@ inline bool parseTextures(const std::string &text, std::vector<gm20b::BoundTextu
             why = "a tex= field it cannot read";
             return false;
         }
-        if (t.textureType != MTLTextureType2D || t.levels != 1 || t.arrayLength != 1) {
-            why = "a texture of another type than a one-level 2D one";
+        const bool ok2D = t.textureType == MTLTextureType2D && t.arrayLength == 1;
+        const bool ok2DArray = t.textureType == MTLTextureType2DArray && t.arrayLength >= 1 && t.arrayLength <= 2048;
+        if (!ok2D && !ok2DArray) {
+            why = "a texture of another type than a 2D or 2D array one";
+            return false;
+        }
+        if (t.levels < 1 || t.levels > kChainLevels) {
+            why = "a texture of more levels than a chain holds";
             return false;
         }
         out.push_back(t);
@@ -192,11 +210,20 @@ inline bool parse(const std::string &line, Shape &s, std::string &why)
                 why = "an invalid local size or edge";
                 return false;
             }
-            s.regionMode |= s.edge[i] != 0;
+            if (s.edge[i] != 0)
+                s.regionMode = gm20b::kComputeRegionSplit;
         }
     }
     std::string text;
     field(line, "tgmem", s.threadgroupMemory);
+    if (field(line, "ib", text)) {
+        int used = 0;
+        if (sscanf(text.c_str(), "%u,%u%n", &s.imageblock[0], &s.imageblock[1], &used) != 2 ||
+            size_t(used) != text.size() || !s.imageblock[0] || !s.imageblock[1] || s.factsOnly) {
+            why = "an ib= field it cannot read";
+            return false;
+        }
+    }
     if ((field(line, "tex", text) && !parseTextures(text, s.textures, why)) ||
         (field(line, "smp", text) && !parseSamplers(text, s.samplers, why)))
         return false;
@@ -284,7 +311,10 @@ inline id<MTLLibrary> library(id<MTLDevice> dev, const std::string &name)
             path = std::string(root ? root : "") + name;
         }
         NSError *e = nil;
-        if (id<MTLLibrary> l = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&e])
+        NSURL *url = [NSURL fileURLWithPath:@(path.c_str())];
+        if (id<MTLLibrary> l = [dev respondsToSelector:@selector(newSealedLibraryWithURL:error:)]
+                                   ? [(id<GM20BSealedLibraryDevice>)dev newSealedLibraryWithURL:url error:&e]
+                                   : [dev newLibraryWithURL:url error:&e])
             loaded[key] = l;
     }
     return loaded[key];
@@ -342,16 +372,20 @@ inline id<MTLComputePipelineState> state(id<MTLDevice> dev, const Shape &s, id<M
     return made;
 }
 
-// The shape's textures, each of its tag size, (16 + slot) x (8 + slot): read and written, but read only where swizzled
-// (Metal makes no swizzled texture shaders write)
+// The shape's textures, each of its tag size, (16 + slot) x (8 + slot), or as much wider as its levels need: read and
+// written, but read only where swizzled (Metal makes no swizzled texture shaders write)
 inline NSArray<MTLTextureDescriptor *> *textures(const std::vector<gm20b::BoundTexture> &bound)
 {
     NSMutableArray<MTLTextureDescriptor *> *out = [NSMutableArray array];
     for (const gm20b::BoundTexture &b : bound) {
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(b.pixelFormat)
-                                                                                     width:16 + b.slot
-                                                                                    height:8 + b.slot
-                                                                                 mipmapped:NO];
+        MTLTextureDescriptor *d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(b.pixelFormat)
+                                                               width:std::max(16 + b.slot, 1u << (b.levels - 1))
+                                                              height:8 + b.slot
+                                                           mipmapped:b.levels > 1];
+        d.textureType = MTLTextureType(b.textureType);
+        d.mipmapLevelCount = b.levels;
+        d.arrayLength = b.arrayLength;
         d.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzle(b.swizzle[0]), MTLTextureSwizzle(b.swizzle[1]),
                                                   MTLTextureSwizzle(b.swizzle[2]), MTLTextureSwizzle(b.swizzle[3]));
         const bool swizzled = b.swizzle[0] != MTLTextureSwizzleRed || b.swizzle[1] != MTLTextureSwizzleGreen ||
@@ -377,7 +411,8 @@ inline std::string key(const Shape &s, const gm20b::AirHash &air)
     return gm20b::computeKey(air, gm20b::constantsText(constantValues(s.constants)) + s.stageIn, s.maxThreads,
                              s.multipleOfWidth, s.threads, s.threadgroupMemory,
                              gm20b::computeTextures(s.textures.data(), s.textures.size()),
-                             gm20b::computeSamplers(s.samplers.data(), s.samplers.size()), s.regionMode);
+                             gm20b::computeSamplers(s.samplers.data(), s.samplers.size()), s.regionMode,
+                             gm20b::computeImageblock(s.imageblock));
 }
 
 }  // namespace probe

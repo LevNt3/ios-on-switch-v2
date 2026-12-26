@@ -898,3 +898,334 @@ done:
     }
     assert_eq!(words, want);
 }
+
+fn assemble_ll(name: &str, text: &str) -> Option<Vec<u8>> {
+    let dir = std::env::temp_dir().join(format!(
+        "m2v-mask-grid-{}-{name}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let ll = dir.join("k.ll");
+    std::fs::write(&ll, text).expect("write");
+    let res = llvm_assemble(&ll);
+    let _ = std::fs::remove_dir_all(&dir);
+    match res {
+        Ok(b) => Some(b),
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            None
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
+    }
+}
+
+fn run_masked_2d(
+    plan: &Plan,
+    m: &TypedModule,
+    grid: [u32; 3],
+    local: [u32; 3],
+    buffers: Vec<Buffer>,
+) -> Vec<Vec<u8>> {
+    let groups = [
+        grid[0].div_ceil(local[0]),
+        grid[1].div_ceil(local[1]),
+        grid[2].div_ceil(local[2]),
+    ];
+    let mut spec = BTreeMap::new();
+    for (a, v) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip(local) {
+        spec.insert(SpecKey::LocalSize(a), u64::from(v));
+    }
+    let n: u32 = local.iter().product();
+    spec.insert(SpecKey::FlatLocalSize, u64::from(n));
+    spec.insert(SpecKey::MultiRegion, 1);
+    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+    for f in &plan.push.fields {
+        let PushLoc::Push { offset } = f.loc else {
+            panic!("a field in the argument table");
+        };
+        let o = offset as usize;
+        match f.field {
+            PushField::DispatchRegion => {
+                let b = region_bytes([0, 0, 0], grid, local).expect("pack");
+                push[o..o + 32].copy_from_slice(&b);
+            }
+            PushField::SlotBindOffset(_) => {}
+            other => panic!("unexpected push field {other:?}"),
+        }
+    }
+    let res = Resources {
+        buffers,
+        push,
+        spec,
+    };
+    let cfg = Config {
+        workgroups: groups,
+        subgroup: SubgroupSize::W32,
+        ..Config::default()
+    };
+    run(m, &cfg, res).expect("run").buffers
+}
+
+#[test]
+fn mask_grid_early_return_guards_oob_loads_and_stores() {
+    let ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @k(ptr addrspace(1) %src, ptr addrspace(1) %dst, <2 x i32> %gid) {
+entry:
+  %x = extractelement <2 x i32> %gid, i64 0
+  %y = extractelement <2 x i32> %gid, i64 1
+  %row = mul i32 %y, 5
+  %idx = add i32 %row, %x
+  %i64 = zext i32 %idx to i64
+  %sp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i64
+  %v = load i32, ptr addrspace(1) %sp, align 4
+  %w = add i32 %v, 100
+  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %i64
+  store i32 %w, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!20}
+!air.language_version = !{!21}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"src"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"dst"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}
+!20 = !{i32 2, i32 8, i32 0}
+!21 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let Some(bc) = assemble_ll("early-return", ll) else {
+        return;
+    };
+    let p = profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let mut inputs = crate::pipeline::LoweringInputs::new();
+    inputs.mask_grid = true;
+    let (plan, m) =
+        crate::pipeline::testing::typed_module_with(&bc, "k", &p, &inputs).expect("compile");
+    let dp = plan.dispatch.as_ref().expect("dispatch plan");
+    assert!(dp.mask_grid);
+    assert!(dp.mask_early_return);
+    assert!(dp.masked_guards.is_empty());
+    assert!(plan.facts.contains(&RuntimeFact::MaskGrid));
+    crate::spirv::testing::assert_valid(m.clone(), &p);
+
+    // Input is tightly sized to 15 elements (5 x 3): any unmasked out-of-grid load traps.
+    let mut src_bytes = Vec::new();
+    for i in 0..15u32 {
+        src_bytes.extend_from_slice(&(i + 1).to_le_bytes());
+    }
+    let sentinel: u32 = 0xdead_beef;
+    let mut dst_bytes = Vec::new();
+    for _ in 0..32 {
+        dst_bytes.extend_from_slice(&sentinel.to_le_bytes());
+    }
+    let out = run_masked_2d(
+        &plan,
+        &m,
+        [5, 3, 1],
+        [4, 4, 1],
+        vec![
+            Buffer {
+                slot: Some(ResourceSlot {
+                    stage: Stage::Kernel,
+                    kind: ResourceKind::Buffer,
+                    index: 0,
+                }),
+                address: None,
+                bytes: src_bytes,
+            },
+            Buffer {
+                slot: Some(ResourceSlot {
+                    stage: Stage::Kernel,
+                    kind: ResourceKind::Buffer,
+                    index: 1,
+                }),
+                address: None,
+                bytes: dst_bytes,
+            },
+        ],
+    );
+    let words: Vec<u32> = out[1]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    for i in 0..15usize {
+        assert_eq!(words[i], (i as u32) + 101, "in-grid element {i}");
+    }
+    for i in 15..32usize {
+        assert_eq!(words[i], sentinel, "out-of-grid sentinel {i}");
+    }
+}
+
+#[test]
+fn mask_grid_with_barrier_keeps_uniform_loads_and_guards_divergent_loads_and_stores() {
+    let ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+@shared = internal addrspace(3) global [16 x i32] undef, align 4
+
+define void @k(ptr addrspace(1) %params, ptr addrspace(1) %src, ptr addrspace(1) %dst, <2 x i32> %tid, <2 x i32> %tgPos) {
+entry:
+  %iters = load i32, ptr addrspace(1) %params, align 4
+  %tx = extractelement <2 x i32> %tid, i64 0
+  %ty = extractelement <2 x i32> %tid, i64 1
+  %gx0 = extractelement <2 x i32> %tgPos, i64 0
+  %gy0 = extractelement <2 x i32> %tgPos, i64 1
+  %bx = mul i32 %gx0, 4
+  %by = mul i32 %gy0, 4
+  %px = add i32 %bx, %tx
+  %py = add i32 %by, %ty
+  %row = mul i32 %py, 5
+  %idx = add i32 %row, %px
+  %i64 = zext i32 %idx to i64
+  %sp = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %i64
+  %v = load i32, ptr addrspace(1) %sp, align 4
+  %ty4 = mul i32 %ty, 4
+  %slot = add i32 %ty4, %tx
+  %s64 = zext i32 %slot to i64
+  %tgp = getelementptr inbounds [16 x i32], ptr addrspace(3) @shared, i64 0, i64 %s64
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %cur = add i32 %v, %i
+  store i32 %cur, ptr addrspace(3) %tgp, align 4
+  call void @air.wg.barrier(i32 2, i32 1)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %iters
+  br i1 %more, label %loop, label %done
+
+done:
+  %val = load i32, ptr addrspace(3) %tgp, align 4
+  %dp = getelementptr inbounds i32, ptr addrspace(1) %dst, i64 %i64
+  store i32 %val, ptr addrspace(1) %dp, align 4
+  ret void
+}
+
+declare void @air.wg.barrier(i32, i32)
+
+!air.kernel = !{!0}
+!air.version = !{!20}
+!air.language_version = !{!21}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6, !7}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"params"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"src"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"dst"}
+!6 = !{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint2", !"air.arg_name", !"tid"}
+!7 = !{i32 4, !"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"tgPos"}
+!20 = !{i32 2, i32 8, i32 0}
+!21 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let Some(bc) = assemble_ll("barrier-masked", ll) else {
+        return;
+    };
+    let p = profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let mut inputs = crate::pipeline::LoweringInputs::new();
+    inputs.mask_grid = true;
+    let (plan, m) =
+        crate::pipeline::testing::typed_module_with(&bc, "k", &p, &inputs).expect("compile");
+    let dp = plan.dispatch.as_ref().expect("dispatch plan");
+    assert!(dp.mask_grid);
+    assert!(!dp.mask_early_return);
+    assert!(!dp.masked_guards.is_empty());
+    crate::spirv::testing::assert_valid(m.clone(), &p);
+
+    let params_bytes = 3u32.to_le_bytes().to_vec();
+    let mut src_bytes = Vec::new();
+    for i in 0..15u32 {
+        src_bytes.extend_from_slice(&((i + 1) * 10).to_le_bytes());
+    }
+    let sentinel: u32 = 0xcafe_babe;
+    let mut dst_bytes = Vec::new();
+    for _ in 0..32 {
+        dst_bytes.extend_from_slice(&sentinel.to_le_bytes());
+    }
+    let out = run_masked_2d(
+        &plan,
+        &m,
+        [5, 3, 1],
+        [4, 4, 1],
+        vec![
+            Buffer {
+                slot: Some(ResourceSlot {
+                    stage: Stage::Kernel,
+                    kind: ResourceKind::Buffer,
+                    index: 0,
+                }),
+                address: None,
+                bytes: params_bytes,
+            },
+            Buffer {
+                slot: Some(ResourceSlot {
+                    stage: Stage::Kernel,
+                    kind: ResourceKind::Buffer,
+                    index: 1,
+                }),
+                address: None,
+                bytes: src_bytes,
+            },
+            Buffer {
+                slot: Some(ResourceSlot {
+                    stage: Stage::Kernel,
+                    kind: ResourceKind::Buffer,
+                    index: 2,
+                }),
+                address: None,
+                bytes: dst_bytes,
+            },
+        ],
+    );
+    let words: Vec<u32> = out[2]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    for i in 0..15usize {
+        assert_eq!(words[i], (i as u32 + 1) * 10 + 2, "in-grid element {i}");
+    }
+    for i in 15..32usize {
+        assert_eq!(words[i], sentinel, "out-of-grid sentinel {i}");
+    }
+}
+
+#[test]
+fn mask_grid_refuses_kernel_reading_threads_per_threadgroup() {
+    let ll = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define void @k(ptr addrspace(1) %out, i32 %tptg) {
+entry:
+  store i32 %tptg, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!air.version = !{!20}
+!air.language_version = !{!21}
+!0 = !{ptr @k, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"tptg"}
+!20 = !{i32 2, i32 8, i32 0}
+!21 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+    let Some(bc) = assemble_ll("refuse-tptg", ll) else {
+        return;
+    };
+    let p = profile("lavapipe", DevicePolicy::default()).expect("profile");
+    let plain = compile(&bc, "k", &p).expect("plain compile");
+    assert!(!plain.kernel.edge_maskable);
+    let mut inputs = crate::pipeline::LoweringInputs::new();
+    inputs.mask_grid = true;
+    assert!(matches!(
+        crate::pipeline::testing::compile_with(&bc, "k", &p, &inputs),
+        Err(Error::Unsupported(_))
+    ));
+}

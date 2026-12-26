@@ -11,6 +11,7 @@ linear time and is far below the quadratic one.
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import time
@@ -438,6 +439,206 @@ class Tier0Segments(unittest.TestCase):
         self.assertTrue(reselect_seen)
         self.assertTrue(kept_seen)
         self.assertTrue(not_kept_seen)
+
+
+class PackFastParity(unittest.TestCase):
+    def test_native_helper_loaded_and_fnv_matches_python(self):
+        self.assertIsNotNone(packfile._PACK_FAST, 'libpack_fast shared library did not load in runfiles')
+        self.assertIsNotNone(directlink._REG_SCAN_C)
+        self.assertIsNotNone(directlink._REG_LOOKUP_C)
+        samples = [
+            b'',
+            b'\x00',
+            b'\x00abc\x00def\x00',
+            bytes(range(256)) * 37,
+            bytearray(b'\x00\x01\xff' * 100),
+            memoryview(b'0123456789abcdef')[2:11],
+            memoryview(bytearray(b'hello\x00world'))[1:-1],
+        ]
+        for seed in (0xCBF29CE484222325, 0, 0x123456789ABCDEF0, 0xFFFFFFFFFFFFFFFF):
+            for s in samples:
+                self.assertEqual(packfile.fnv(s, seed), packfile._fnv_py(bytes(s), seed))
+
+        prog = {
+            'image': bytes(80) + b'\x00\x11\x22\x33' * 64,
+            'data': b'\x00\xff' * 32,
+            'cbufs': [1, 2, 3, 5],
+            'identity': b'\x00id\x00',
+            'far_ubos': [0, 32, 48],
+        }
+        c_hash = packfile.program_hash(prog)
+        c_pid = directlink.program_id(prog)
+        saved = (packfile._FNV_C, packfile._FNV2_C, packfile._FNV5_C)
+        try:
+            packfile._FNV_C = packfile._FNV2_C = packfile._FNV5_C = None
+            packfile._PROGRAM_HASHES.clear()
+            directlink.PROGRAM_IDS.clear()
+            self.assertEqual(c_hash, packfile.program_hash(prog))
+            self.assertEqual(c_pid, directlink.program_id(prog))
+        finally:
+            packfile._FNV_C, packfile._FNV2_C, packfile._FNV5_C = saved
+
+    def test_direct_register_scan_matches_mkpack_split_registers(self):
+        post = {0: {0x0400: 1, 0x0404: 2, 0x0408: 3, 0x040C: 4, 0x1A00: 0x1111, 0x1E20: 7, 0x1C00: 0x0030}}
+        context = {0x0400: 1, 0x0404: 9, 0x040C: 4, 0x1A00: 0x1111, 0x1E20: 7, 0x1C00: 0x0030}
+        norm_ctx = {m: (0 if mkpack.disabled_stream(m, v) else v) for m, v in context.items()}
+        vs0 = {'image': bytes(80) + b'vs0', 'data': b'', 'cbufs': [1]}
+        fs0 = {'image': bytes(80) + b'fs0', 'data': b'', 'cbufs': [1]}
+        fs1 = {'image': bytes(80) + b'fs1', 'data': b'', 'cbufs': [1]}
+        empty_fs = {'image': b'', 'data': b'', 'cbufs': []}
+
+        def make_state(key: str, pairs: list[tuple[int, int]], progs: list[dict]) -> dict:
+            raw = b''.join(struct.pack('<II', m, v) for m, v in pairs)
+            return {
+                'key': key,
+                'form': '',
+                'targets': mkpack.targets(key),
+                'regs_bin': raw,
+                'regs': dict(pairs),
+                'programs': progs,
+            }
+
+        states = [
+            make_state(
+                'samples=1 c0=80:15:0:1:0:0:1:0:0 | v a | f b0',
+                [(0x0400, 10), (0x0400, 1), (0x0404, 2), (0x0410, 5), (0x1E20, 99), (0x1C00, 0x1030), (0x0100, 77)],
+                [vs0, fs0],
+            ),
+            make_state(
+                'samples=1 c0=80:15:0:1:0:0:1:0:0 c1=80:15:0:1:0:0:1:0:0 | v a | f b1',
+                [(0x0404, 2), (0x0410, 6), (0x1E20, 42), (0x1C00, 0x0040)],
+                [vs0, fs1],
+            ),
+            make_state(
+                'samples=1 | v a | f b2',
+                [(0x0404, 2), (0x0410, 5), (0x1A00, 0x2222)],
+                [vs0, empty_fs],
+            ),
+        ]
+        probes = [directlink.probe_of(rec, i, context) for i, rec in enumerate(states)]
+        want = mkpack.split_registers(probes, post)
+        got_c = directlink._split_direct_registers(states, norm_ctx, post, {}, {})
+        got_py = directlink._split_direct_registers_py(states, norm_ctx, post, {}, {})
+        self.assertEqual(got_c, want)
+        self.assertEqual(got_py, want)
+
+        # Out-of-range method triggers graceful fallback to Python and still matches mkpack.
+        states_wide = list(states) + [
+            make_state('samples=1 c0=80:15:0:1:0:0:1:0:0 | v a | f b3', [(0x4100, 123), (0x0404, 2)], [vs0, fs0])
+        ]
+        want_wide = mkpack.split_registers([directlink.probe_of(rec, i, context) for i, rec in enumerate(states_wide)], post)
+        self.assertEqual(directlink._split_direct_registers(states_wide, norm_ctx, post, {}, {}), want_wide)
+
+    def test_link_buckets_c_and_python_fallback_are_byte_for_byte_identical(self):
+        def w_blob(out: bytearray, data: bytes) -> None:
+            out += struct.pack('<I', len(data)) + data
+
+        def w_words(out: bytearray, words: list[int]) -> None:
+            w_blob(out, struct.pack(f'<{len(words)}I', *words) if words else b'')
+
+        def w_prog(out: bytearray, body: bytes, data: bytes = b'', cbufs: bytes = b'\x01\x03') -> None:
+            w_blob(out, (bytes(80) + body) if body else b'')
+            w_blob(out, data)
+            w_blob(out, cbufs)
+            w_blob(out, b'')
+            out += struct.pack('<I', 16 | (1 << 8))
+
+        with tempfile.TemporaryDirectory() as td:
+            b0 = os.path.join(td, 'b0')
+            os.makedirs(b0)
+            with open(os.path.join(b0, 'context.log'), 'w') as f:
+                f.write('I 0 0400 00000001 0\nI 0 0404 00000002 0\n')
+                f.write('S regs 0 0400=00000001 0404=00000002 1a00=00001111 1c00=00001030\n')
+                f.write('S regs 1 0400=00000001\n')
+            buf = bytearray()
+            keys = [
+                'samples=1 c0=80:15:0:1:0:0:1:0:0 a0=30:0:0:48:1:1 | v v0 | f f0',
+                'samples=1 c0=80:15:0:1:0:0:1:0:0 | v v0 | f f1 | tests=1',
+                'samples=1 | v v0 | f f2',
+            ]
+            for i, key in enumerate(keys):
+                base = key.split(' | tests=', 1)[0]
+                sh = packfile.fnv(base.encode())
+                buf += b'DFKY'
+                w_blob(buf, struct.pack('<QQQ', sh ^ 0x55, sh, i % 2))
+                buf += b'DRFL' + struct.pack('<I', 0)
+                w_blob(buf, base.encode())
+                w_blob(buf, f'RFL_{i}'.encode())
+                entries = [
+                    {'off': 16 * k, 'kind': 'ubo', 'stage': 'f', 'slot': k % 8, 'ssbo': False, 'window': 256}
+                    for k in range(34 if i == 0 else 2)
+                ]
+                rec = {
+                    'key': key,
+                    'vs': 0,
+                    'fs': 0,
+                    'blob': [],
+                    'set_size': 16 * len(entries),
+                    'entries': entries,
+                    'push': [(0x704, i + 1)],
+                    'vbs': [{'stream': 0, 'slot': 0, 'stride': 48}] if i == 0 else [],
+                    'fetch': False,
+                    'form': '',
+                    'storage_mask': 1 if i == 1 else 0,
+                    'raster_ordered': i == 1,
+                    'bound_entries': (1 << len(entries)) - 1,
+                    'memory_entries': (1 << len(entries)) - 1,
+                }
+                pipe_raw = packfile.pipeline_bytes(rec, 0, 0, far_at=0)
+                far_w = packfile.far_words(rec)
+                buf += b'DREC' + struct.pack('<I', 0)
+                w_blob(buf, key.encode())
+                w_blob(buf, b'')
+                w_blob(buf, pipe_raw)
+                w_blob(buf, key.split(' | ', 1)[0].encode())
+                reg_pairs = [(0x0400, i + 10), (0x0400, i + 20), (0x1C00, 0x1030 if i == 0 else 0x0040)]
+                w_words(buf, [w for pair in reg_pairs for w in pair])
+                w_prog(buf, b'vs_code')
+                w_prog(buf, b'' if i == 2 else f'fs_{i}'.encode(), b'\xaa\xbb' if i == 0 else b'')
+                w_blob(buf, b'')  # samplers
+                buf += struct.pack('<II', 0, 0)  # split, variants
+                w_blob(buf, b'')  # iterated
+                w_words(buf, [])  # spill
+                buf += struct.pack('<I', 0)  # bound mask
+                w_words(buf, [])
+                w_words(buf, [])
+                w_words(buf, [])
+                buf += struct.pack('<I', 0)  # tess
+                w_words(buf, [0x1200, i + 1] if i == 0 else [])  # extras
+                w_words(buf, [0x0404, 2] if i == 1 else [])  # restore
+                w_words(buf, far_w)
+            with open(os.path.join(b0, 'records.bin'), 'wb') as f:
+                f.write(buf)
+
+            out_c = os.path.join(td, 'out_c')
+            out_py = os.path.join(td, 'out_py')
+            directlink.link_buckets(out_c, [b0])
+            saved = (
+                packfile._FNV_C,
+                packfile._FNV2_C,
+                packfile._FNV5_C,
+                packfile._JSON_C_ENCODER,
+                directlink._REG_SCAN_C,
+                directlink._REG_LOOKUP_C,
+            )
+            try:
+                packfile._FNV_C = packfile._FNV2_C = packfile._FNV5_C = None
+                packfile._JSON_C_ENCODER = None
+                directlink._REG_SCAN_C = directlink._REG_LOOKUP_C = None
+                directlink.link_buckets(out_py, [b0])
+            finally:
+                (
+                    packfile._FNV_C,
+                    packfile._FNV2_C,
+                    packfile._FNV5_C,
+                    packfile._JSON_C_ENCODER,
+                    directlink._REG_SCAN_C,
+                    directlink._REG_LOOKUP_C,
+                ) = saved
+
+            for name in ('pack.bin', 'pack.json', 'layouts.txt', 'programs.bin', 'report.txt'):
+                with open(os.path.join(out_c, name), 'rb') as fc, open(os.path.join(out_py, name), 'rb') as fp:
+                    self.assertEqual(fc.read(), fp.read(), f'{name} differed between C fast path and Python fallback')
 
 
 if __name__ == '__main__':

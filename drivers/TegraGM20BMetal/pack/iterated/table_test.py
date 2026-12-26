@@ -25,7 +25,11 @@ class Programs(unittest.TestCase):
             with self.subTest(name):
                 params, tol = options[name].get('params'), options[name].get('tol', 1e-6)
                 ok, exact, _fp16, worst = emu.check(
-                    prog, lambda src, dst, name=name, params=params: apple(name, src, dst, params), count=300, tol=tol
+                    prog,
+                    lambda src, dst, name=name, params=params: apple(name, src, dst, params),
+                    count=300,
+                    unorm=options[name].get('unorm', True),
+                    tol=tol,
                 )
                 self.assertTrue(ok, f'{name}: {exact} off at {worst}')
 
@@ -45,6 +49,12 @@ class Names(unittest.TestCase):
         self.assertIsNone(table.program_name('mpy', True, False))
         self.assertIsNone(table.program_name('vcm', False, False))
         self.assertIsNone(table.program_name('cdg', True, True))
+        self.assertEqual(table.program_name('adc', False, True, float_target=True), 'adc.f16')
+        self.assertEqual(table.program_name('adc', True, False, float_target=True), 'adc.f16')
+        self.assertEqual(table.program_name('pld', False, True, float_target=True), 'pld.f16')
+        self.assertEqual(table.program_name('mpy', False, True, float_target=True), 'mpy')
+        self.assertEqual(table.program_name('dso', True, False, float_target=True), 'dso')
+        self.assertIsNone(table.program_name('dlc', True, False, float_target=True))
 
 
 class Proven(unittest.TestCase):

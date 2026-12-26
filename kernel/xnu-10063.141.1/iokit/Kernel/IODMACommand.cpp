@@ -598,7 +598,7 @@ IODMACommand::segmentOp(
 
 					if (kWalkSyncIn & op) { // cppvNoModSnk
 						copypv(remapAddr, cpuAddr, (unsigned int) chunk,
-						    cppvPsnk | cppvFsnk | cppvPsrc | cppvNoRefSrc );
+						    cppvPsnk | cppvPsrc | cppvNoRefSrc );
 					} else {
 						copypv(cpuAddr, remapAddr, (unsigned int) chunk,
 						    cppvPsnk | cppvFsnk | cppvPsrc | cppvNoRefSrc );
@@ -724,6 +724,9 @@ IODMACommand::walkAll(uint32_t op)
 						bytes = poMD->readBytes(state->fPreparedOffset,
 						    state->fCopyMD->getBytesNoCopy(),
 						    state->fPreparedLength);
+						if (bytes) {
+							state->fCopyMD->performOperation(kIOMemoryIncoherentIOStore, 0, bytes);
+						}
 					}
 					DEBG("fCopyMD %s %lx bytes\n", (kWalkSyncIn & op) ? "wrote" : "read", bytes);
 					ret = (bytes == state->fPreparedLength) ? kIOReturnSuccess : kIOReturnUnderrun;
@@ -1212,11 +1215,11 @@ IODMACommand::transferSegment(void   *reference,
 		switch (context->op) {
 		case kIODMACommandTransferOpReadBytes:
 			copypv(cpuAddr, context->bufferOffset + (addr64_t) context->buffer, (unsigned int) copyLen,
-			    cppvPsrc | cppvNoRefSrc | cppvFsnk | cppvKmap);
+			    cppvPsrc | cppvNoRefSrc | cppvKmap);
 			break;
 		case kIODMACommandTransferOpWriteBytes:
 			copypv(context->bufferOffset + (addr64_t) context->buffer, cpuAddr, (unsigned int) copyLen,
-			    cppvPsnk | cppvFsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
+			    cppvPsnk | cppvNoRefSrc | cppvNoModSnk | cppvKmap);
 			break;
 		}
 		length                -= copyLen;

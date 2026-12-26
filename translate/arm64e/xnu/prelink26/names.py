@@ -4,7 +4,7 @@
 The kernelcache is fully stripped. Sources, strongest first:
   1. vtables: Apple kernel class C, slot i (ipsw kernel cpp) <-> our kernel's __ZTV<C> slot i (same 12377 KPI).
      Checked with the arm64e vtable PAC: the slot's discriminator is the SipHash of the mangled name of the method
-     that introduced the slot (prelink26/ptrauth_disc.py computes it with clang).
+     that introduced the slot (prelink26/ptrauth_disc.py computes it via SipHash-2-4).
   2. vnode operation descriptors (their own name string) and vectors (vnodeops.py).
   3. GOT order: a kext's __auth_got / __got entries are sorted by imported symbol name (98.3% of adjacent pairs in
      the symbolized iOS 17 cache; the rest are aliases). Between two named neighbours, the unknown entries take the
@@ -42,10 +42,91 @@ def mangle_class(c):
     return "N" + "".join("%d%s" % (len(p), p) for p in parts) + "E"
 
 
-def load_ours():
-    k = Fileset(OURS)
+def _function_starts(d, cmds, text_vm):
+    out = []
+    for cmd, p, size in cmds:
+        if cmd == 0x26:
+            off, sz = struct.unpack_from("<II", d, p + 8); q = off; a0 = text_vm
+            while q < off + sz:
+                v = 0; sh = 0
+                while True:
+                    byte = d[q]; q += 1; v |= (byte & 0x7F) << sh; sh += 7
+                    if not byte & 0x80: break
+                if not v: break
+                a0 += v; out.append(a0)
+    return out
+
+
+def _vnodeop_desc_candidates(kc, fix, in_kernel):
+    descs = {}
+    for a in sorted({t for t in fix.values() if in_kernel(t)}):
+        target = fix.get(a + 8)
+        if target is None:
+            continue
+        at = kc.va2off(target)
+        end = kc.d.find(b"\0", at, at + 64) if at is not None else -1
+        if end < 0:
+            continue
+        op = kc.d[at:end].decode(errors="replace")
+        n = "_vnop_default_desc" if op == "default" else "_%s_desc" % op if op.startswith("vnop_") else None
+        if n:
+            descs[a] = n
+    return descs
+
+
+def extract_kc26_index(kc):
+    """Pure-Apple-kernelcache structures used by names.run(), cached in KernelPrelinkFilesetIndex."""
+    _, kfo = kc.entry["com.apple.kernel"]
+    kernel_ext = [(s["va"], s["va"] + s["size"]) for s in kc.entry_segs(kfo) if s["size"]]
+    def in_kernel(a): return any(lo <= a < hi for lo, hi in kernel_ext)
+    fix = kc.fixup_targets()
+    ktext_vm = kc.entry_segs(kfo)[0]["va"]
+    fstarts = sorted(_function_starts(kc.d, kc.entry_cmds(kfo), ktext_vm))
+    fset = set(fstarts)
+    vnodeop_descs = _vnodeop_desc_candidates(kc, fix, in_kernel)
+    desc_addrs = set(vnodeop_descs)
+    kernel_pairs, kext_pairs = [], []
+    for site, target in fix.items():
+        if target in desc_addrs and site + 8 in fix:
+            fn = fix[site + 8]
+            if fn in fset:
+                (kernel_pairs if in_kernel(site) else kext_pairs).append([site, target, fn])
+    sysctl_names = sysctls.name(kc, fix, in_kernel, fset.__contains__)
+    secs_k_list = []
+    occ_addrs = set()
+    for bid, vm, fo in kc.entries[1:]:
+        for sg in kc.entry_segs(fo):
+            for sec in sg["sections"]:
+                if sec["name"] in ("__auth_got", "__got") and sec["size"]:
+                    va = sec["va"]
+                    ks = [a for i in range(sec["size"] // 8)
+                          if (a := fix.get(va + 8 * i)) is not None and in_kernel(a)]
+                    secs_k_list.append([bid, sec["name"], ks])
+                    occ_addrs.update(ks)
+    per_fn = {f: funcnames.strings(kc, fstarts, f) for f in fstarts if in_kernel(f)}
+    users = collections.Counter(t for ss in per_fn.values() for t in ss)
+    unique_funcnames = {}
+    for a in sorted(occ_addrs):
+        ss = per_fn.get(a)
+        if ss:
+            uniq = sorted(t for t in ss if users[t] == 1)
+            if uniq:
+                unique_funcnames[str(a)] = uniq
+    return {
+        "fstarts": fstarts,
+        "vnodeop_descs": {str(a): n for a, n in sorted(vnodeop_descs.items())},
+        "vnodeop_pairs": {"kernel": kernel_pairs, "kext": kext_pairs},
+        "sysctl_names": {str(a): n for a, n in sysctl_names.items()},
+        "secs_k": secs_k_list,
+        "unique_funcnames": unique_funcnames,
+    }
+
+
+def load_ours(ours_path=None, ours_nm_path=None, *, ours_obj=None, ours_nm_lines=None):
+    k = ours_obj if ours_obj is not None else Fileset(ours_path or paths.OURS)
     by_name, by_addr, ordered = {}, collections.defaultdict(set), []
-    for l in open(paths.work("ours.nm")):
+    lines = ours_nm_lines if ours_nm_lines is not None else open(ours_nm_path or paths.work("ours.nm"))
+    for l in lines:
         a, t, n = l.split()
         a = int(a, 16)
         by_name.setdefault(n, a); by_addr[a].add(n); ordered.append((a, n))
@@ -54,14 +135,38 @@ def load_ours():
     return k, by_name, by_addr, sorted(set(ordered)), is_func
 
 
-def main():
-    kc = KC(KCPATH)
-    ours, oname, oaddr, osorted, ofunc = load_ours()
-    kernel_ext = [(s["va"], s["va"] + s["size"]) for s in kc.entry_segs(kc.entry["com.apple.kernel"][1]) if s["size"]]
+def run(
+    kc=None,
+    *,
+    kc_path=None,
+    ours_path=None,
+    ours_nm_path=None,
+    ours_obj=None,
+    ours_nm_lines=None,
+    cpp_path=None,
+    symbols_path=None,
+    symbolsets_path=None,
+    closure_path=None,
+    kc17_index_path=None,
+    kc26_index_path=None,
+    kc17_path=None,
+    out_path=None,
+    disc_cache_path=None,
+    clang=None,
+    macosx_sdk=None,
+    quiet=False,
+):
+    kc_file = kc_path or paths.KERNELCACHE
+    if kc is None:
+        kc = KC(kc_file)
+    ours, oname, oaddr, osorted, ofunc = load_ours(
+        ours_path, ours_nm_path, ours_obj=ours_obj, ours_nm_lines=ours_nm_lines,
+    )
+    _, kfo = kc.entry["com.apple.kernel"]
+    kernel_ext = [(s["va"], s["va"] + s["size"]) for s in kc.entry_segs(kfo) if s["size"]]
     def in_kernel(a): return any(lo <= a < hi for lo, hi in kernel_ext)
-    fix = {}
-    for site, raw, fmt in kc.fixups_all():
-        f = decode8(raw); fix[site] = (kc.base + f["target"], f)
+    kc26_idx = json.load(open(kc26_index_path)) if kc26_index_path else None
+    fix = None if kc26_idx is not None else kc.fixup_targets()
     names = {}            # apple kernel address -> name
     source = {}
     conflicts = []
@@ -79,7 +184,7 @@ def main():
 
     # 1. vtables, each slot checked against its arm64e PAC discriminator
     from ptrauth_disc import discriminators
-    cpp = json.load(open(paths.work("cpp26.json")))
+    cpp = json.load(open(cpp_path or paths.work("cpp26.json")))
     kcls = {c["class"]: c for c in cpp if c["bundle"] == "com.apple.kernel"}
     meta_of = {}                       # our gMetaClass address -> class
     for c in kcls:
@@ -151,7 +256,12 @@ def main():
             r = our_slot(c["class"], j)
             ours_slots.append((j, r, root_name(c["class"], j)))
         per_class[c["class"]] = (c, ours_slots)
-    disc = discriminators([x[2] for c, sl in per_class.values() for x in sl if x[2]])
+    disc = discriminators(
+        [x[2] for c, sl in per_class.values() for x in sl if x[2]],
+        cache_path=disc_cache_path,
+        clang=clang,
+        macosx_sdk=macosx_sdk,
+    )
     for cls, (c, sl) in per_class.items():
         by_disc = collections.defaultdict(list)
         for j, r, root in sl:
@@ -180,7 +290,7 @@ def main():
     # 3. ipsw: the C++ classes' metaclass and vtable symbols it finds, and its signature names (strings, callers) of
     # this Darwin version's functions. A signature can land on the wrong function (vfs_addtrigger on lck_rw_free,
     # cpu_boot_thread on ml_processor_register), so its names wait for the GOT order to check them.
-    sym = json.load(open(paths.work("sym/kernelcache.decompressed.symbols.json")))
+    sym = json.load(open(symbols_path or paths.work("sym/kernelcache.decompressed.symbols.json")))
     signatures = {}
     for a, n in ((int(a), n) for a, n in sym.items()):
         if not in_kernel(a): continue
@@ -198,68 +308,94 @@ def main():
             if mn in oname: signatures[a] = mn
     # vnode operation descriptors (struct vnodeop_desc, vnode_internal.h) carry their own name at +8: "vnop_<op>" for
     # vnop_<op>_desc, "default" for vnop_default_desc. File systems point their operation vectors at them.
-    for a in sorted(set(t for t, f in fix.values() if in_kernel(t) and t not in names)):
-        target = fix.get(a + 8)
-        if not target: continue
-        at = kc.va2off(target[0])
-        end = kc.d.find(b"\0", at, at + 64) if at is not None else -1
-        if end < 0: continue
-        op = kc.d[at:end].decode(errors="replace")
-        n = "_vnop_default_desc" if op == "default" else "_%s_desc" % op if op.startswith("vnop_") else None
-        if n and n in oname and not ofunc(oname[n]):
+    if kc26_idx is not None:
+        vnodeop_descs = {int(a): n for a, n in kc26_idx["vnodeop_descs"].items()}
+        fstarts = kc26_idx["fstarts"]
+        sysctl_names = {int(a): n for a, n in kc26_idx["sysctl_names"].items()}
+        secs_k = {(bid, secname): ks for bid, secname, ks in kc26_idx["secs_k"]}
+        precomputed_pairs = (kc26_idx["vnodeop_pairs"]["kernel"], kc26_idx["vnodeop_pairs"]["kext"])
+        indexed_desc_addrs = set(vnodeop_descs)
+        unique_funcnames = {int(a): v for a, v in kc26_idx["unique_funcnames"].items()}
+    else:
+        vnodeop_descs = _vnodeop_desc_candidates(kc, fix, in_kernel)
+        ktext_vm = kc.entry_segs(kfo)[0]["va"]
+        fstarts = sorted(_function_starts(kc.d, kc.entry_cmds(kfo), ktext_vm))
+        sysctl_names = sysctls.name(kc, fix, in_kernel, set(fstarts).__contains__)
+        secs_k = {}
+        for bid, vm, fo in kc.entries[1:]:
+            for sg in kc.entry_segs(fo):
+                for sec in sg["sections"]:
+                    if sec["name"] in ("__auth_got", "__got") and sec["size"]:
+                        va = sec["va"]
+                        ks = [a for i in range(sec["size"] // 8)
+                              if (a := fix.get(va + 8 * i)) is not None and in_kernel(a)]
+                        secs_k[(bid, sec["name"])] = ks
+        precomputed_pairs = None
+        indexed_desc_addrs = None
+        unique_funcnames = None
+
+    for a, n in sorted(vnodeop_descs.items()):
+        if a not in names and n in oname and not ofunc(oname[n]):
             assign(a, n, "vnodeop_desc")
-    kvm, kfo = kc.entry["com.apple.kernel"]
-    ktext_vm = kc.entry_segs(kfo)[0]["va"]
-    def function_starts(d, cmds, text_vm):
-        out = []
-        for cmd, p, size in cmds:
-            if cmd == 0x26:
-                off, sz = struct.unpack_from("<II", d, p + 8); q = off; a0 = text_vm
-                while q < off + sz:
-                    v = 0; sh = 0
-                    while True:
-                        byte = d[q]; q += 1; v |= (byte & 0x7F) << sh; sh += 7
-                        if not byte & 0x80: break
-                    if not v: break
-                    a0 += v; out.append(a0)
-        return out
-    fstarts = sorted(function_starts(kc.d, kc.entry_cmds(kfo), ktext_vm))
     fset = set(fstarts)
     ours_text_vm = next(s["va"] for s in ours.segs if s["name"] == "__TEXT")
-    our_starts = sorted({x for x, n in osorted if ofunc(x)} | set(function_starts(ours.d, ours.entry_cmds(0), ours_text_vm)))
-    for a, n in vnodeops.name(kc, fix, in_kernel, fstarts, names, ours, oname, oaddr, our_starts).items():
+    our_starts = sorted({x for x, n in osorted if ofunc(x)} | set(_function_starts(ours.d, ours.entry_cmds(0), ours_text_vm)))
+    ours_vectors = vnodeops.our_vectors(ours, oname, our_starts)
+    vnode_body_cache = ({}, {})
+
+    def _run_vnodeops():
+        nonlocal fix
+        pairs = precomputed_pairs
+        if pairs is not None:
+            for a, n in names.items():
+                if n.startswith("_vnop_") and n.endswith("_desc") and a not in indexed_desc_addrs:
+                    pairs = None
+                    break
+        if pairs is None and fix is None:
+            fix = kc.fixup_targets()
+        return vnodeops.name(
+            kc, fix, in_kernel, fstarts, names, ours, oname, oaddr, our_starts,
+            ours_vectors=ours_vectors, precomputed_pairs=pairs, body_cache=vnode_body_cache,
+        )
+
+    for a, n in _run_vnodeops().items():
         assign(a, n, "vnodeop vector")
-    sysctl_names = sysctls.name(kc, fix, in_kernel, fset.__contains__)
     for a, n in sysctl_names.items():
         if n.endswith("_children") and n in oname and not ofunc(oname[n]): assign(a, n, "sysctl tree")
         elif n.startswith("_sysctl_handle_") and n in oname and a in fset: assign(a, n, "sysctl handler")
     # 2. GOT order
-    d17, kn17, names17, kexts17, gots17 = kc17.load()
-    universe = set(l.strip() for l in open(paths.work("symbolsets26.txt")))
-    gots26 = {}
-    for bid, vm, fo in kc.entries[1:]:
-        secs = []
-        for sg in kc.entry_segs(fo):
-            for sec in sg["sections"]:
-                if sec["name"] in ("__auth_got", "__got") and sec["size"]:
-                    secs.append((sec["name"], [fix.get(sec["va"] + 8 * i, (None, None))[0] for i in range(sec["size"] // 8)]))
-        gots26[bid] = secs
-    imports17 = {bid: sorted(set(n for t, ns in seq for n in ns)) for bid, seq in gots17.items()}
+    if kc17_index_path:
+        kc17_idx = json.load(open(kc17_index_path))
+        imports17 = kc17_idx["imports17"]
+        alias17 = {n: set(v) for n, v in kc17_idx["alias17"].items()}
+    else:
+        d17, kn17, names17, kexts17, gots17 = kc17.load(kc17_path)
+        imports17 = {bid: sorted(set(n for t, ns in seq for n in ns)) for bid, seq in gots17.items()}
+        alias17 = {}
+        for a17, ns in kn17.items():
+            for n in ns: alias17.setdefault(n, set()).update(ns)
+    universe = set(l.strip() for l in open(symbolsets_path or paths.work("symbolsets26.txt")))
     # every kernel entry of every GOT section: address -> [(section key, position)]
-    secs_k = {}
     occ = collections.defaultdict(list)
-    for bid, secs in gots26.items():
-        for secname, seq in secs:
-            ks = [a for a in seq if a is not None and in_kernel(a)]
-            key = (bid, secname); secs_k[key] = ks
-            for j, a in enumerate(ks): occ[a].append((key, j))
-    alias17 = {}
-    for a17, ns in kn17.items():
-        for n in ns: alias17.setdefault(n, set()).update(ns)
+    for key, ks in secs_k.items():
+        for j, a in enumerate(ks): occ[a].append((key, j))
+    alias_cache = {}
+    alias_minmax = {}
     def aliases(n):
-        out = {n} | alias17.get(n, set())
-        if n in oname: out |= oaddr[oname[n]]
-        return out
+        cached = alias_cache.get(n)
+        if cached is None:
+            out = {n} | alias17.get(n, set())
+            if n in oname: out |= oaddr[oname[n]]
+            cached = frozenset(out)
+            alias_cache[n] = cached
+            alias_minmax[n] = (min(cached), max(cached))
+        return cached
+    def alias_bounds(n):
+        cached = alias_minmax.get(n)
+        if cached is None:
+            aliases(n)
+            cached = alias_minmax[n]
+        return cached
     def bounds(lo, hi):
         """The gap (lo, hi) between two named GOT entries, as the aliases that keep them ascending: lo's highest alias
         below hi's highest, hi's lowest above that. 24B119's kexts import IOLockLock as lck_mtx_lock (one function,
@@ -280,9 +416,17 @@ def main():
         na = aliases(n)
         for key, j in occ[a]:
             ks = secs_k[key]
-            lo = next((aliases(names[ks[i]]) for i in range(j - 1, -1, -1) if ks[i] in names), {""})
-            hi = next((aliases(names[ks[i]]) for i in range(j + 1, len(ks)) if ks[i] in names), {"\x7f"})
-            if not any(min(lo) < x < max(hi) for x in na): return False
+            lo_min = ""
+            for i in range(j - 1, -1, -1):
+                if ks[i] in names:
+                    lo_min = alias_bounds(names[ks[i]])[0]
+                    break
+            hi_max = "\x7f"
+            for i in range(j + 1, len(ks)):
+                if ks[i] in names:
+                    hi_max = alias_bounds(names[ks[i]])[1]
+                    break
+            if not any(lo_min < x < hi_max for x in na): return False
         return True
     stats = collections.Counter()
     def apple_size(a):
@@ -377,42 +521,78 @@ def main():
     # call graph: a named Apple function and ours of the same name call the same functions in the same order,
     # apart from what DEVELOPMENT adds (asserts) and inlining; equal-length runs between agreeing calls pair up
     import difflib
-    def calls(data_of, lo, hi):
+    def _calls_bulk(data, va2off, lo, hi):
+        count = (hi - lo) // 4
+        if count <= 0:
+            return ()
+        off = va2off(lo)
+        if off is None:
+            return ()
+        end_off = va2off(hi - 4)
         out = []
-        for pc in range(lo, hi, 4):
-            w = data_of(pc)
-            if w is None: break
-            if w & 0xFC000000 == 0x94000000 or (w & 0xFC000000 == 0x14000000):
-                imm = w & 0x3FFFFFF
-                if imm & (1 << 25): imm -= 1 << 26
-                t = pc + 4 * imm
-                if w & 0xFC000000 == 0x14000000 and lo <= t < hi: continue      # branch inside the function
-                out.append(t)
-        return out
-    def apple_word(pc):
-        o = kc.va2off(pc); return struct.unpack_from("<I", kc.d, o)[0] if o is not None else None
-    def our_word(pc):
-        o = ours.va2off(pc); return struct.unpack_from("<I", ours.d, o)[0] if o is not None else None
+        if end_off == off + 4 * (count - 1):
+            words = struct.unpack_from("<%dI" % count, data, off)
+            for idx, w in enumerate(words):
+                if w & 0x7C000000 == 0x14000000:
+                    imm = w & 0x3FFFFFF
+                    if imm & (1 << 25): imm -= 1 << 26
+                    t = lo + 4 * idx + 4 * imm
+                    if w & 0xFC000000 == 0x14000000 and lo <= t < hi: continue
+                    out.append(t)
+        else:
+            for pc in range(lo, hi, 4):
+                o = va2off(pc)
+                if o is None: break
+                w = struct.unpack_from("<I", data, o)[0]
+                if w & 0x7C000000 == 0x14000000:
+                    imm = w & 0x3FFFFFF
+                    if imm & (1 << 25): imm -= 1 << 26
+                    t = pc + 4 * imm
+                    if w & 0xFC000000 == 0x14000000 and lo <= t < hi: continue
+                    out.append(t)
+        return tuple(out)
+    apple_calls_cache = {}
+    our_calls_cache = {}
+    cg_match_cache = {}
     def callgraph_pass():
         votes = collections.defaultdict(collections.Counter)
         single = set()
         for a0, n in list(names.items()):
-            if n not in oname or not ofunc(oname[n]): continue
-            i = bisect.bisect_left(fstarts, a0)
-            if i >= len(fstarts) or fstarts[i] != a0: continue
-            ahi = fstarts[i + 1] if i + 1 < len(fstarts) else a0 + 4
-            o0 = oname[n]; j = bisect.bisect_right(our_starts, o0)
-            ohi = our_starts[j] if j < len(our_starts) else o0 + 4
-            if ahi - a0 > 0x20000 or ohi - o0 > 0x40000: continue
-            ta = [("K", oname[names[t]]) if t in names and names[t] in oname else ("U", t) for t in calls(apple_word, a0, ahi)]
-            to = [("K", t) for t in calls(our_word, o0, ohi)]
-            sm = difflib.SequenceMatcher(None, ta, to, autojunk=False)
-            for tag, i1, i2, j1, j2 in sm.get_opcodes():
-                if tag != "replace" or i2 - i1 != j2 - j1: continue
-                for x, y in zip(ta[i1:i2], to[j1:j2]):
-                    if x[0] == "U" and ofunc(y[1]) and oaddr.get(y[1]):
-                        votes[x[1]][y[1]] += 1
-                        if i2 - i1 == 1: single.add((x[1], y[1]))
+            o0 = oname.get(n)
+            if o0 is None or not ofunc(o0): continue
+            if a0 not in fset: continue
+            ac = apple_calls_cache.get(a0)
+            if ac is None:
+                i = bisect.bisect_left(fstarts, a0)
+                ahi = fstarts[i + 1] if i + 1 < len(fstarts) else a0 + 4
+                ac = None if ahi - a0 > 0x20000 else _calls_bulk(kc.d, kc.va2off, a0, ahi)
+                apple_calls_cache[a0] = ac
+            if ac is None: continue
+            oc = our_calls_cache.get(o0)
+            if oc is None:
+                j = bisect.bisect_right(our_starts, o0)
+                ohi = our_starts[j] if j < len(our_starts) else o0 + 4
+                oc = None if ohi - o0 > 0x40000 else tuple(("K", t) for t in _calls_bulk(ours.d, ours.va2off, o0, ohi))
+                our_calls_cache[o0] = oc
+            if oc is None: continue
+            ta = tuple(("K", oname[names[t]]) if t in names and names[t] in oname else ("U", t) for t in ac)
+            key = (a0, o0)
+            cached = cg_match_cache.get(key)
+            if cached is not None and cached[0] == ta:
+                matches = cached[1]
+            else:
+                matches = []
+                sm = difflib.SequenceMatcher(None, ta, oc, autojunk=False)
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    if tag != "replace" or i2 - i1 != j2 - j1: continue
+                    is_single = (i2 - i1 == 1)
+                    for x, y in zip(ta[i1:i2], oc[j1:j2]):
+                        if x[0] == "U" and ofunc(y[1]) and oaddr.get(y[1]):
+                            matches.append((x[1], y[1], is_single))
+                cg_match_cache[key] = (ta, matches)
+            for ax, oy, is_single in matches:
+                votes[ax][oy] += 1
+                if is_single: single.add((ax, oy))
         added = 0
         used = set(oname[n] for n in names.values() if n in oname)
         for apple, c in votes.items():
@@ -435,23 +615,29 @@ def main():
             c = callgraph_pass()
             stats["callgraph named"] += c
             # spec and fifo vectors share their descs: the names derived so far tell them apart
-            v = sum(assign(a, n, "vnodeop vector") for a, n in
-                    vnodeops.name(kc, fix, in_kernel, fstarts, names, ours, oname, oaddr, our_starts).items())
+            v = sum(assign(a, n, "vnodeop vector") for a, n in _run_vnodeops().items())
             if not g and not c and not v: return
     derive()
     # A string that is one function's name, referenced by that function alone (its own __func__; an inlined
     # callee's __func__ turns up in every caller too)
     bound = {oname[n] for n in names.values() if n in oname}
-    users = collections.Counter(t for f in fstarts if in_kernel(f) for t in funcnames.strings(kc, fstarts, f))
-    for a in sorted(set(occ) - set(names)):
-        if a not in fset: continue
-        own = [m for m in ("_" + t for t in funcnames.strings(kc, fstarts, a) if users[t] == 1)
-               if m in oname and ofunc(oname[m]) and oname[m] not in bound and fits(a, m)]
-        if len(own) == 1: assign(a, own[0], "function name string")
+    if unique_funcnames is not None:
+        for a in sorted(set(occ) - set(names)):
+            if a not in fset: continue
+            own = [m for m in ("_" + t for t in unique_funcnames.get(a, ()))
+                   if m in oname and ofunc(oname[m]) and oname[m] not in bound and fits(a, m)]
+            if len(own) == 1: assign(a, own[0], "function name string")
+    else:
+        users = collections.Counter(t for f in fstarts if in_kernel(f) for t in funcnames.strings(kc, fstarts, f))
+        for a in sorted(set(occ) - set(names)):
+            if a not in fset: continue
+            own = [m for m in ("_" + t for t in funcnames.strings(kc, fstarts, a) if users[t] == 1)
+                   if m in oname and ofunc(oname[m]) and oname[m] not in bound and fits(a, m)]
+            if len(own) == 1: assign(a, own[0], "function name string")
     # a signature name or a pin stands only where the GOT order of every section holding the address allows it, and
     # never against a derived name
-    needed = json.load(open(paths.work("closure.json")))
-    needed = set(needed["kernel_targets"]) | set(needed["kernel_branch_targets"])
+    cl = json.load(open(closure_path or paths.work("closure.json")))
+    needed = set(cl["kernel_targets"]) | set(cl["kernel_branch_targets"])
     for a, n in sysctl_names.items():
         if n.endswith("_children") or n.startswith("_sysctl_handle_"): continue
         if a in needed and a not in names and n in oname and not ofunc(oname[n]) and (a not in occ or fits(a, n)):
@@ -465,7 +651,7 @@ def main():
         else:
             assign(a, n, "signature")
     pins_redundant, pin_conflicts = [], []
-    for a, n in pinned_names.names_for(KCPATH).items():
+    for a, n in pinned_names.names_for(kc_file).items():
         if n not in oname:
             pin_conflicts.append((hex(a), n, "not in our kernel", ""))
         elif a in names:
@@ -485,13 +671,11 @@ def main():
             retracted.append((hex(a), names.pop(a), source.pop(a)))
         derive()
     rejected = stats["rejected"]; rounds = stats["got rounds"]
-    print("call graph named", stats["callgraph named"])
-    cl = json.load(open(paths.work("closure.json")))
     need = sorted(set(cl["kernel_targets"]) | set(cl["kernel_branch_targets"]))
     order_violations = [(hex(a), names[a], source[a]) for a in need if a in names and a in occ and not fits(a, names[a])]
     # after the GOT-order audit: a shim's name is ours, not the one the kexts imported
     shim_conflicts = []
-    for a, (n, why) in shims.shims_for(KCPATH).items():
+    for a, (n, why) in shims.shims_for(kc_file).items():
         if a in names or n not in oname:
             shim_conflicts.append((hex(a), n, names.get(a, "not in our kernel"), source.get(a, "")))
         else:
@@ -504,28 +688,36 @@ def main():
     for key, ks in secs_k.items():
         kn = [names[a] for a in ks if a in names]
         viol += sum(1 for x, y in zip(kn, kn[1:]) if not min(aliases(x)) < max(aliases(y)))
-    print("GOT gap fills rejected by another section's order:", rejected, "order violations after:", viol)
     got = [a for a in need if a in names]
-    print("vtables:", dict(vt_stats), "slots", len(vt_slots))
-    print("GOT rounds", rounds, "names total", len(names), collections.Counter(source.values()))
-    print("conflicts", len(conflicts)); [print("  ", c) for c in conflicts[:10]]
-    print("signatures rejected", len(rejected_signatures), "pins redundant", len(pins_redundant),
-          "pin conflicts", len(pin_conflicts), "needed names out of GOT order", len(order_violations),
-          "retracted", len(retracted), "shim conflicts", len(shim_conflicts), "shapes checked", len(checked),
-          "shape mismatches", len(shape_mismatches))
-    print("kept kexts need", len(need), "named", len(got), "by source", collections.Counter(source[a] for a in got))
+    if not quiet:
+        print("call graph named", stats["callgraph named"])
+        print("GOT gap fills rejected by another section's order:", rejected, "order violations after:", viol)
+        print("vtables:", dict(vt_stats), "slots", len(vt_slots))
+        print("GOT rounds", rounds, "names total", len(names), collections.Counter(source.values()))
+        print("conflicts", len(conflicts)); [print("  ", c) for c in conflicts[:10]]
+        print("signatures rejected", len(rejected_signatures), "pins redundant", len(pins_redundant),
+              "pin conflicts", len(pin_conflicts), "needed names out of GOT order", len(order_violations),
+              "retracted", len(retracted), "shim conflicts", len(shim_conflicts), "shapes checked", len(checked),
+              "shape mismatches", len(shape_mismatches))
+        print("kept kexts need", len(need), "named", len(got), "by source", collections.Counter(source[a] for a in got))
     missing = [a for a in need if a not in names]
-    json.dump({"names": {hex(a): n for a, n in names.items()}, "source": {hex(a): s for a, s in source.items()},
-               "missing": [hex(a) for a in missing], "conflicts": conflicts, "vt_slots": vt_slots,
-               "rejected_signatures": rejected_signatures, "pins_redundant": pins_redundant,
-               "pin_conflicts": pin_conflicts, "order_violations": order_violations, "retracted": retracted,
-               "shim_conflicts": shim_conflicts, "shapes_checked": [hex(a) for a in sorted(checked)],
-               "shape_mismatches": shape_mismatches},
-              open(paths.work("kernel-names.json"), "w"), indent=0)
+    result = {"names": {hex(a): n for a, n in names.items()}, "source": {hex(a): s for a, s in source.items()},
+              "missing": [hex(a) for a in missing], "conflicts": conflicts, "vt_slots": vt_slots,
+              "rejected_signatures": rejected_signatures, "pins_redundant": pins_redundant,
+              "pin_conflicts": pin_conflicts, "order_violations": order_violations, "retracted": retracted,
+              "shim_conflicts": shim_conflicts, "shapes_checked": [hex(a) for a in sorted(checked)],
+              "shape_mismatches": shape_mismatches}
+    with open(out_path or paths.work("kernel-names.json"), "w") as f:
+        json.dump(result, f, indent=0)
     if pin_conflicts or order_violations or shim_conflicts or shape_mismatches:
         raise SystemExit("names.py: a pin or shim against what the kernelcache shows, a name out of GOT order, or a "
                          "binding whose instructions are not our function's:\n" +
                          "\n".join(map(str, pin_conflicts + order_violations + shim_conflicts + shape_mismatches)))
+    return result
+
+
+def main():
+    run()
 
 if __name__ == "__main__":
     main()

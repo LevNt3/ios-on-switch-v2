@@ -16,7 +16,7 @@ struct SM53LayoutTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let r = try await CompilerShapes.observeLayout(gpu)
             metrics.set("wrong_pixels", r.wrong)
             metrics.set("first_wrong", r.first)
@@ -38,7 +38,7 @@ struct FloatTestsTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let (bits, timing) = try await CompilerShapes.floatBits(gpu)
             guard let bits else { return [("float_classes failed: \(timing.facadePath)", false)] }
             let wrong = CompilerShapes.floatValues.indices
@@ -69,7 +69,7 @@ struct PowrSpecialsTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let (answers, timing) = try await CompilerShapes.powrAnswers(gpu)
             guard let answers else { return [("powr_specials failed: \(timing.facadePath)", false)] }
             let pairs = CompilerShapes.powrPairs
@@ -101,7 +101,7 @@ struct HalfMinMaxTest: HWTest {
     var timeout: TimeInterval { 30 }
 
     func run(_ context: TestContext) async throws -> Outcome {
-        try await CompilerShapeRun.judged { gpu, metrics in
+        try await FacadeRun.judged { gpu, metrics in
             let (answers, timing) = try await CompilerShapes.minMaxAnswers(gpu)
             guard let answers else { return [("half_min_max failed: \(timing.facadePath)", false)] }
             let pairs = CompilerShapes.powrPairs
@@ -121,30 +121,5 @@ struct HalfMinMaxTest: HWTest {
             }
             return [("wrong=\(wrong.count) of \(pairs.count)", wrong.isEmpty)]
         }
-    }
-}
-
-enum CompilerShapeRun {
-    /// `body`'s checks on the facade's device, with its failures, skips and paths judged
-    static func judged(
-        _ body: (GPU, inout Metrics) async throws -> [(String, Bool)]
-    ) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var checks: [(String, Bool)]
-        do {
-            checks = try await body(gpu, &metrics)
-        } catch {
-            checks = [("\(GPU.describe(error))", false)]
-        }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        checks.append(FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics))
-        checks.append(("every command buffer on the driver", gpu.paths.offRaw.isEmpty))
-        return .judged(checks, metrics, proof: gpu.proof)
     }
 }

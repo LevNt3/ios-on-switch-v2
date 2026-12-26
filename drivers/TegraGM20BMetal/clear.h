@@ -3,6 +3,7 @@
 // the formats the driver renders: what NVK's clear writes, as Metal's conversion stores it.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -143,11 +144,21 @@ inline constexpr ClearFormat kClearFormats[] = {
     {124, {kSint, kSint, kSint, kSint}, {32, 32, 32, 32}},                 // RGBA32Sint
 };
 
+inline constexpr auto kClearFormatIndex = [] {
+    std::array<int8_t, 128> idx{};
+    for (int8_t &v : idx)
+        v = -1;
+    for (size_t i = 0; i < sizeof(kClearFormats) / sizeof(kClearFormats[0]); ++i)
+        idx[kClearFormats[i].mtl] = int8_t(i);
+    return idx;
+}();
+
 inline const ClearFormat *clearFormat(uint32_t mtl)
 {
-    for (const ClearFormat &f : kClearFormats)
-        if (f.mtl == mtl)
-            return &f;
+    if (mtl < kClearFormatIndex.size()) {
+        const int8_t i = kClearFormatIndex[mtl];
+        return i >= 0 ? &kClearFormats[i] : nullptr;
+    }
     return nullptr;
 }
 
@@ -160,6 +171,10 @@ inline bool clearValue(uint32_t format, const float in[4], uint32_t out[4])
     const ClearFormat *f = clearFormat(format);
     if (!f)
         return false;
+    if ((bitsOf(in[0]) | bitsOf(in[1]) | bitsOf(in[2]) | bitsOf(in[3])) == 0) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        return true;
+    }
     for (int i = 0; i < 4; i++) {
         const float x = in[i];
         switch (f->kind[i]) {

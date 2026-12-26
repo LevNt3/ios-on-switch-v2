@@ -18,6 +18,7 @@ struct Simulation {
     std::vector<uint32_t> arguments;
     size_t consumed = 0;
     std::vector<Method> methods;
+    uint64_t rootVa = 0;
 
     static uint32_t load(void *opaque)
     {
@@ -26,8 +27,15 @@ struct Simulation {
         return s.consumed < s.arguments.size() ? s.arguments[s.consumed++] : 0;
     }
 
-    static uint32_t state(void *, uint16_t)
+    static uint32_t state(void *opaque, uint16_t method)
     {
+        auto &s = *static_cast<Simulation *>(opaque);
+        if (s.rootVa) {
+            if (method == NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_ROOT_HI))
+                return uint32_t(s.rootVa >> 32);
+            if (method == NVB197_SET_MME_SHADOW_SCRATCH(SWITCH_GM20B_SCRATCH_ROOT_HI + 1))
+                return uint32_t(s.rootVa);
+        }
         ADD_FAILURE() << "native draw macro must not read mutable shadow scratch or root state";
         return 0;
     }
@@ -395,5 +403,94 @@ TEST(GM20BMme, BandDrawCallSyncsParamsAndEmitsClassWfiBetweenBands)
     EXPECT_EQ(wfis, 3u);
     ASSERT_FALSE(sim.methods.empty());
     EXPECT_EQ(sim.methods.back(), Method(NVB197_SET_SCISSOR_VERTICAL(0), 720u << 16));
+}
+
+TEST(GM20BMme, BindSet0AndBindCbufFoldDescriptorStreamsBitExactly)
+{
+    constexpr uint64_t kRoot = 0x0000123456780000ull;
+    constexpr uint64_t kSet = 0x0000234567891000ull;
+    constexpr uint64_t kUbo0 = 0x00003456789a2000ull;
+    constexpr uint64_t kUbo1 = 0x0000456789ab3000ull;
+    constexpr uint32_t kGroups[4] = {0, 4, 1, 2};
+
+    auto expand = [&](const std::vector<uint32_t> &words) {
+        std::vector<Method> out;
+        for (size_t i = 0; i < words.size();) {
+            const uint32_t hdr = words[i++], op = hdr >> 29, count = (hdr >> 16) & 0x1fff;
+            const uint16_t method = uint16_t((hdr & 0xfff) << 2);
+            if (op == 4) {
+                out.emplace_back(method, count);
+                continue;
+            }
+            if (method >= 0x3800 && method < 0x3c00) {
+                const uint32_t slot = (method - 0x3800) / 8;
+                const gm20b::mme::Program &prog =
+                    slot == SWITCH_GM20B_MACRO_BIND_SET0 ? gm20b::mme::kBindSet0Program : gm20b::mme::kBindCbufProgram;
+                Simulation sim;
+                sim.rootVa = kRoot;
+                sim.runEncoded(prog.words, prog.size, std::vector<uint32_t>(&words[i], &words[i] + count));
+                for (auto [m, v] : sim.methods)
+                    out.emplace_back(m >= 0x2390 && m < 0x23d0 ? uint16_t(0x2390) : m, v);
+                i += count;
+                continue;
+            }
+            for (uint32_t k = 0; k < count; ++k)
+                out.emplace_back(op == 1 ? uint16_t(method + 4 * k) : method, words[i++]);
+        }
+        return out;
+    };
+
+    {
+        std::vector<uint32_t> direct(64), folded(64);
+        gm20b::Push dp{direct.data(), direct.data() + direct.size()};
+        gm20b::Push fp{folded.data(), folded.data() + folded.size()};
+        const uint8_t slots[4] = {1, 1, 0, 0};
+        const uint32_t s[4] = {uint32_t(kSet), uint32_t(kSet >> 32), 256u, 0u};
+        dp.m(NVB197_LOAD_CONSTANT_BUFFER_OFFSET, 0x38);
+        dp.nonInc(NVB197_LOAD_CONSTANT_BUFFER(0), s, 4);
+        dp.inc(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, {256u, uint32_t(kSet >> 32), uint32_t(kSet)});
+        for (uint32_t k = 0; k < 4; ++k)
+            if (slots[k])
+                dp.m(NVB197_BIND_GROUP_CONSTANT_BUFFER(kGroups[k]), 1u | (uint32_t(slots[k]) << 4));
+        dp.inc(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A,
+               {SWITCH_GM20B_ICB_ROOT_BYTES, uint32_t(kRoot >> 32), uint32_t(kRoot)});
+        gm20b::mme::bindSet0(fp, kSet, 256u, slots, true);
+        direct.resize(size_t(dp.at - direct.data()));
+        folded.resize(size_t(fp.at - folded.data()));
+        EXPECT_EQ(direct.size(), 16u);
+        EXPECT_EQ(folded.size(), gm20b::mme::kBindSet0CallWords);
+        EXPECT_TRUE(switch_gm20b_test::expectPushMethods(folded.data(), folded.size()));
+        EXPECT_EQ(expand(folded), expand(direct));
+    }
+
+    {
+        std::vector<uint32_t> direct(64), folded(64);
+        gm20b::Push dp{direct.data(), direct.data() + direct.size()};
+        gm20b::Push fp{folded.data(), folded.data() + folded.size()};
+        const uint8_t slots[4] = {1, 1, 0, 0};
+        const uint32_t s[4] = {uint32_t(kSet), uint32_t(kSet >> 32), 512u, 0u};
+        dp.m(NVB197_LOAD_CONSTANT_BUFFER_OFFSET, 0x38);
+        dp.nonInc(NVB197_LOAD_CONSTANT_BUFFER(0), s, 4);
+        dp.inc(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, {512u, uint32_t(kSet >> 32), uint32_t(kSet)});
+        dp.m(NVB197_BIND_GROUP_CONSTANT_BUFFER(0), 1u | (1u << 4));
+        dp.m(NVB197_BIND_GROUP_CONSTANT_BUFFER(4), 1u | (1u << 4));
+        dp.inc(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, {256u, uint32_t(kUbo0 >> 32), uint32_t(kUbo0)});
+        dp.m(NVB197_BIND_GROUP_CONSTANT_BUFFER(0), 1u | (2u << 4));
+        dp.inc(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A, {1024u, uint32_t(kUbo1 >> 32), uint32_t(kUbo1)});
+        dp.m(NVB197_BIND_GROUP_CONSTANT_BUFFER(4), 1u | (3u << 4));
+        dp.inc(NVB197_SET_CONSTANT_BUFFER_SELECTOR_A,
+               {SWITCH_GM20B_ICB_ROOT_BYTES, uint32_t(kRoot >> 32), uint32_t(kRoot)});
+
+        gm20b::mme::bindSet0(fp, kSet, 512u, slots, false);
+        gm20b::mme::bindCbuf(fp, uint32_t(kUbo0), uint32_t(kUbo0 >> 32), 256u, 0u, 2u, false);
+        gm20b::mme::bindCbuf(fp, uint32_t(kUbo1), uint32_t(kUbo1 >> 32), 1024u, 4u, 3u, true);
+
+        direct.resize(size_t(dp.at - direct.data()));
+        folded.resize(size_t(fp.at - folded.data()));
+        EXPECT_EQ(direct.size(), 26u);
+        EXPECT_EQ(folded.size(), 12u);
+        EXPECT_TRUE(switch_gm20b_test::expectPushMethods(folded.data(), folded.size()));
+        EXPECT_EQ(expand(folded), expand(direct));
+    }
 }
 }  // namespace

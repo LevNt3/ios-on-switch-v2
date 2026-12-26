@@ -56,19 +56,7 @@ Pushed pushed(size_t first)
         else if (m == NVB0B5_LAUNCH_DMA)
             out.copies.push_back(at);
     };
-    for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-        const std::vector<uint32_t> &w = kernel_model::model.jobs[j].words;
-        for (size_t i = 0; i < w.size();) {
-            const uint32_t h = w[i++], op = h >> 29, count = (h >> 16) & 0x1fff, subc = (h >> 13) & 7,
-                           m = (h & 0xfff) << 2;
-            if (op == 4) {
-                method(subc, m, count);
-                continue;
-            }
-            for (uint32_t k = 0; k < count && i < w.size(); ++k, ++i)
-                method(subc, op == 1 ? m + 4 * k : op == 5 && k ? m + 4 : m, w[i]);
-        }
-    }
+    kernel_model::forEachJobMethod(first, method);
     return out;
 }
 

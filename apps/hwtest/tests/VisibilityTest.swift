@@ -66,9 +66,7 @@ struct VisibilityTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
+        let gpu = try FacadeRun.device()
         var metrics = Metrics()
         var wrong: [String] = []
         let results = try gpu.buffer(32)
@@ -113,10 +111,7 @@ struct VisibilityTest: HWTest {
                     return gpu.device.makeDepthStencilState(descriptor: d)
                 }() : nil
         let path = try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = arm.samples > 1 ? .dontCare : .store
+            let pass = GPU.pass(target, store: arm.samples > 1 ? .dontCare : .store)
             if let depth {
                 pass.depthAttachment.texture = depth
                 pass.depthAttachment.loadAction = .clear
@@ -145,10 +140,7 @@ struct VisibilityTest: HWTest {
         let state = try gpu.render(fragment: "solid_fragment", format: .bgra8Unorm)
         func pass(_ mode: MTLVisibilityResultMode) -> (MTLCommandBuffer) -> Void {
             { commands in
-                let pass = MTLRenderPassDescriptor()
-                pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .clear
-                pass.colorAttachments[0].storeAction = .store
+                let pass = GPU.pass(target)
                 pass.visibilityResultBuffer = results
                 let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
                 encoder.setRenderPipelineState(state)

@@ -1,0 +1,67 @@
+# Host unit tests for kits/SwitchEngineIO.
+#
+#   bazel test //kits/SwitchEngineIO/test:all
+load("//bazel/lint:defs.bzl", "lint_files")
+load("//bazel/testing:defs.bzl", "host_library", "host_shims", "host_test")
+
+lint_files()
+
+host_library(
+    name = "host_stubs",
+    hdrs = ["switch_engine_host_stubs.h"],
+    visibility = ["//visibility:public"],
+)
+
+host_library(
+    name = "mutex_lock_stubs",
+    hdrs = ["switch_engine_mutex_lock_stubs.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+host_library(
+    name = "completion_stubs",
+    hdrs = ["switch_engine_completion_stubs.h"],
+    visibility = ["//visibility:public"],
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+host_library(
+    name = "submit_model",
+    hdrs = ["switch_engine_submit_model.h"],
+    visibility = ["//visibility:public"],
+)
+
+host_library(
+    name = "gpu_noop_stubs",
+    hdrs = ["switch_engine_gpu_noop_stubs.h"],
+    visibility = ["//visibility:public"],
+)
+
+host_shims(
+    name = "engine_io_kernel",
+    headers = [
+        "IOKit/IOLib.h",
+        "IOKit/IOLocks.h",
+        "IOKit/IOReturn.h",
+        "IOKit/IOService.h",
+        "IOKit/IOUserClient.h",
+        "kern/thread_call.h",
+    ],
+    stubs = "switch_engine_io_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
+)
+
+host_test(
+    name = "switch_engine_io_test",
+    srcs = [
+        "switch_engine_io_test.cpp",
+        "//kits/SwitchEngineIO:SwitchEngineBufferPool.h",
+        "//kits/SwitchEngineIO:SwitchEngineBufferTable.h",
+        "//kits/SwitchEngineIO:SwitchEngineCompletions.h",
+        "//kits/SwitchEngineIO:SwitchEngineErrno.h",
+        "//kits/SwitchEngineIO:SwitchEngineQueueBase.h",
+        "//kits/SwitchEngineIO:SwitchEngineUserClient.h",
+    ],
+    deps = [":engine_io_kernel"],
+)

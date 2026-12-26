@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <cerrno>
-#include <fstream>
 #include <map>
-#include <sstream>
 #include <string>
 
+#include "bazel/testing/source_text.h"
 #include "gm20b_zcull_context_fixture.h"
 extern "C" {
 #include "drivers/TegraGM20B/TegraGM20BGrPreemptContext.h"
@@ -40,24 +39,6 @@ Context goldenContext()
 		{kPreemptWord, TGM_GR_CTX_PREEMPT_WFI},
 	};
 	return ctx;
-}
-
-std::string readText(const char *path)
-{
-	std::ifstream file(path, std::ios::binary);
-	std::stringstream text;
-	text << file.rdbuf();
-	return text.str();
-}
-
-std::string extractBody(const std::string &source, const std::string &head,
-			const char *close = "\n}\n")
-{
-	const size_t at = source.find(head);
-	if (at == std::string::npos)
-		return "";
-	const size_t end = source.find(close, at);
-	return end == std::string::npos ? source.substr(at) : source.substr(at, end - at);
 }
 
 struct ProbeState {
@@ -170,18 +151,22 @@ TEST(Gm20bGrPreemptContext, ProbeP1TogglesCleanlyFromBoundCtaContext)
 
 TEST(Gm20bGrPreemptContext, Gm20bGrctxAndChanBindWireCtaPreemption)
 {
-	const std::string ctxgm20b = readText(CTXGM20B_C);
-	const std::string grctx = extractBody(ctxgm20b, "gm20b_grctx = {", "\n};");
+	using switch_ios::test::Between;
+	using switch_ios::test::Body;
+	using switch_ios::test::SourceText;
+
+	const std::string grctx = Between(SourceText("../nouveau/nvkm/engine/gr/ctxgm20b.c"),
+					  "gm20b_grctx = {", "\n};");
 	ASSERT_FALSE(grctx.empty());
 	EXPECT_NE(grctx.find(".preempt_options = TGM_GR_CTX_PREEMPT_CTA,"), std::string::npos);
 
-	const std::string ctxgf100 = readText(CTXGF100_H);
-	const std::string func = extractBody(ctxgf100, "struct gf100_grctx_func {", "\n};");
+	const std::string func = Between(SourceText("../nouveau/nvkm/engine/gr/ctxgf100.h"),
+					 "struct gf100_grctx_func {", "\n};");
 	ASSERT_FALSE(func.empty());
 	EXPECT_NE(func.find("u32 preempt_options;"), std::string::npos);
 
-	const std::string gf100 = readText(GF100_C);
-	const std::string bind = extractBody(gf100, "gf100_gr_chan_bind(");
+	const std::string bind =
+		Body(SourceText("../nouveau/nvkm/engine/gr/gf100.c"), "gf100_gr_chan_bind(");
 	ASSERT_FALSE(bind.empty());
 	const size_t fw = bind.find("if (!gr->firmware)");
 	const size_t zcull = bind.find("tgm_zcull_image_bind(*pgpuobj, chan->zcull_vma);");

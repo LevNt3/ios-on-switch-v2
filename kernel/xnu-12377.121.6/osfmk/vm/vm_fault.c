@@ -119,8 +119,14 @@
 #include <vm/vm_memtag.h>
 #endif /* HAS_MTE */
 #include <switch/prefetch_vm.h>
+#if (DEVELOPMENT || DEBUG) && CONFIG_PHANTOM_CACHE
+#include <vm/vm_phantom_cache_internal.h>
+#endif
 #include <switch/tiled_fault.h>
 #include <switch/vm_lazy_cow.h>
+#include <switch/pmap_hint.h>
+
+extern const struct memory_object_pager_ops vnode_pager_ops;
 
 #include <sys/codesign.h>
 #include <sys/code_signing.h>
@@ -1945,6 +1951,12 @@ vm_fault_page(
 				return VM_FAULT_MEMORY_ERROR;
 			}
 
+#if SWITCH_RESIDENT_COUNTS && CONFIG_PHANTOM_CACHE
+			if (pager->mo_pager_ops == &vnode_pager_ops && switch_vm_resident_thread()) {
+				switch_vm_resident_count_pagein(switch_vm_phantom_evicted(object, vm_object_trunc_page(offset)));
+			}
+#endif
+
 			/*
 			 * We have an absent page in place for the faulting offset,
 			 * so we can release the object lock.
@@ -1964,6 +1976,41 @@ vm_fault_page(
 				 */
 				drop_floor = true;
 			}
+
+			vm_object_offset_t req_offset = vm_object_trunc_page(offset) + object->paging_offset;
+			memory_object_cluster_size_t req_length = PAGE_SIZE;
+			bool contig64_active = false;
+			bool contig64_boost_cluster = false;
+			vm_size_t contig64_orig_cluster_size = 0;
+#if !__ARM_16K_PG__ && defined(SWITCH_VM_16K_PAGES) && SWITCH_VM_16K_PAGES
+			if (PAGE_SHIFT == 14 && object->vo_contig_eligible && !data_already_requested && object->paging_offset == 0) {
+				contig64_active = true;
+				uint64_t block_off = 0;
+				if (switch_vm_contig_block_start(vm_object_trunc_page(offset), object->vo_contig_phase,
+				    PAGE_SHIFT, &block_off) &&
+				    block_off >= fault_info->lo_offset &&
+				    block_off + SWITCH_PMAP_HINT_SIZE <= fault_info->hi_offset &&
+				    block_off + SWITCH_PMAP_HINT_SIZE <= object->vo_size) {
+					if (pager->mo_pager_ops != &vnode_pager_ops) {
+						bool all_absent = true;
+						for (uint64_t off_k = 0; off_k < SWITCH_PMAP_HINT_SIZE; off_k += PAGE_SIZE) {
+							if (vm_page_lookup(object, block_off + off_k) != VM_PAGE_NULL) {
+								all_absent = false;
+								break;
+							}
+						}
+						if (all_absent) {
+							req_offset = block_off;
+							req_length = (memory_object_cluster_size_t)SWITCH_PMAP_HINT_SIZE;
+						}
+					} else if (fault_info->cluster_size < SWITCH_PMAP_HINT_SIZE) {
+						contig64_orig_cluster_size = fault_info->cluster_size;
+						fault_info->cluster_size = SWITCH_PMAP_HINT_SIZE;
+						contig64_boost_cluster = true;
+					}
+				}
+			}
+#endif
 
 			vm_object_unlock(object);
 
@@ -2023,15 +2070,26 @@ vm_fault_page(
 				fault_info->behavior = VM_BEHAVIOR_RANDOM;
 				fault_info->cluster_size = PAGE_SIZE;
 			}
+			switch_vm_contig64_saved_t contig64_saved = {};
+			if (contig64_active) {
+				switch_vm_contig64_ctx_enter(&contig64_saved, object);
+			}
 			/*
 			 * Call the memory manager to retrieve the data.
 			 */
 			rc = memory_object_data_request(
 				pager,
-				vm_object_trunc_page(offset) + object->paging_offset,
-				PAGE_SIZE,
+				req_offset,
+				req_length,
 				access_required | wants_copy_flag,
 				(memory_object_fault_info_t)fault_info);
+
+			if (contig64_active) {
+				switch_vm_contig64_ctx_leave(&contig64_saved);
+			}
+			if (contig64_boost_cluster) {
+				fault_info->cluster_size = contig64_orig_cluster_size;
+			}
 
 			if (data_already_requested == TRUE) {
 				fault_info->behavior = orig_behavior;
@@ -3564,6 +3622,7 @@ MACRO_END
 			}
 		}
 	}
+	SWITCH_VM_PAGE_HOT_FAULT(m, page_queues_locked);
 	/* we're done with the page queues lock, if we ever took it */
 	__VM_PAGE_UNLOCK_QUEUES_IF_NEEDED();
 }
@@ -4247,9 +4306,14 @@ vm_fault_enter(
 		}
 
 
-		kr = vm_fault_pmap_enter_with_object_lock(object, pmap, vaddr,
-		    fault_page_size, fault_phys_offset, m,
-		    &prot, caller_prot, fault_type, wired, pmap_options, need_retry, object_lock_type);
+		if (__improbable(fault_info->fi_change_wiring && pmap != PMAP_NULL && pmap != kernel_pmap &&
+		    switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m)))) {
+			*need_retry = false;
+		} else {
+			kr = vm_fault_pmap_enter_with_object_lock(object, pmap, vaddr,
+			    fault_page_size, fault_phys_offset, m,
+			    &prot, caller_prot, fault_type, wired, pmap_options, need_retry, object_lock_type);
+		}
 	}
 
 	return kr;
@@ -4610,7 +4674,8 @@ vm_map_lookup_object_and_lock_entry(
 
 	if (__improbable(vml_ctx_for_vaddr == NULL && !try_lock_entry &&
 	    (fault_type & VM_PROT_WRITE) &&
-	    os_atomic_load(&switch_vm_lazy_rw_global_active, relaxed) != 0u)) {
+	    os_atomic_load(&original_map->switch_lazy_rw, relaxed) != NULL &&
+	    switch_vm_lazy_rw_bounds_may_contain(&original_map->switch_lazy_rw_bounds, vaddr))) {
 		switch_vm_lazy_rw_fault(original_map, vaddr);
 	}
 
@@ -5714,7 +5779,7 @@ FastPmapEnter:
 				}
 				assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p object=%p", m, m_object, object);
 				assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
-				if (__improbable(!caller_pmap && !wired && !fault_info->fi_change_wiring &&
+				if (__improbable(!caller_pmap && !fault_info->fi_change_wiring &&
 				    wire_tag == VM_KERN_MEMORY_NONE && physpage_p == NULL &&
 				    vml_ctx_for_vaddr == NULL && map != kernel_map && original_map != kernel_map &&
 				    m->vmp_hashed && !m->vmp_busy &&
@@ -6889,7 +6954,8 @@ handle_copy_delay:
 		if (__improbable(kr == KERN_PROTECTION_FAILURE &&
 		    vml_ctx_for_vaddr == NULL &&
 		    (fault_type & VM_PROT_WRITE) &&
-		    os_atomic_load(&switch_vm_lazy_rw_global_active, relaxed) != 0u &&
+		    os_atomic_load(&original_map->switch_lazy_rw, relaxed) != NULL &&
+		    switch_vm_lazy_rw_bounds_may_contain(&original_map->switch_lazy_rw_bounds, vaddr) &&
 		    switch_vm_lazy_rw_page_active(original_map, vaddr))) {
 			goto RetryFault;
 		}
@@ -7065,7 +7131,7 @@ handle_copy_delay:
 		}
 		assertf(VM_PAGE_OBJECT(m) == m_object, "m=%p m_object=%p", m, m_object);
 		assert(VM_PAGE_OBJECT(m) != VM_OBJECT_NULL);
-		if (__improbable(!caller_pmap && !wired && !fault_info->fi_change_wiring &&
+		if (__improbable(!caller_pmap && !fault_info->fi_change_wiring &&
 		    wire_tag == VM_KERN_MEMORY_NONE && physpage_p == NULL &&
 		    vml_ctx_for_vaddr == NULL && map != kernel_map && original_map != kernel_map &&
 		    VM_PAGE_GET_PHYS_PAGE(m) != switch_tiled_checked_pn &&
@@ -8169,6 +8235,11 @@ vm_fault_wire_fast(
 		 */
 		kr = KERN_SUCCESS;
 		goto done;
+	}
+	if (__improbable(pmap != PMAP_NULL && pmap != kernel_pmap &&
+	    switch_vm_tiled_page_maybe(VM_PAGE_GET_PHYS_PAGE(m)))) {
+		kr = KERN_FAILURE;
+		goto unlock_and_deallocate;
 	}
 
 	/*
@@ -9699,6 +9770,7 @@ vmtc_revalidate_lookup(
 	vm_prot_t              prot;
 	vm_object_t            shadow;
 	vm_map_entry_t          entry;
+	unsigned int           restarts = 0;
 
 	vmlp_api_start(VMTC_REVALIDATE_LOOKUP);
 
@@ -9738,6 +9810,10 @@ restart:
 		if (page != NULL) {
 			/* restart the lookup */
 			if (page->vmp_restart) {
+				if (++restarts > 32) {
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				vm_object_unlock(object);
 				goto restart;
 			}
@@ -9746,7 +9822,13 @@ restart:
 			 * If this page is busy, we need to wait for it.
 			 */
 			if (page->vmp_busy) {
-				vm_page_sleep(object, page, THREAD_INTERRUPTIBLE, LCK_SLEEP_UNLOCK);
+				/* Aborted threads (e.g. SIGKILL in proc_prepareexit) return THREAD_INTERRUPTED without sleeping. */
+				wait_result_t wait_result = vm_page_sleep(object, page, THREAD_INTERRUPTIBLE, LCK_SLEEP_UNLOCK);
+				if (wait_result != THREAD_AWAKENED || ++restarts > 32) {
+					object = VM_OBJECT_NULL;
+					kr = KERN_FAILURE;
+					goto done;
+				}
 				goto restart;
 			}
 			break;

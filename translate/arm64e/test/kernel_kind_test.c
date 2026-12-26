@@ -8,7 +8,7 @@
 struct vnode;
 #define XNU_KERNEL_PRIVATE 1
 #define CONFIG_A64X        1
-#include "../xnu/bsd/sys/a64x_xnu.h"
+#include "kernel/switch/include/switch/a64x.h"
 
 #include "../macho/macho.h"
 #include "bazel/testing/c_check.h"

@@ -6,57 +6,35 @@
 #include <map>
 #include <stdexcept>
 #include <utility>
-#include "switch_gpu_cached_zero_stubs.h"
+#define SWITCH_KQUEUE_CUSTOM_CACHE 1
+#include "switch_gpu_kqueue_fixture.h"
 #include "drivers/TegraGM20B/SwitchGpuCachedZero.h"
-#include "drivers/TegraGM20B/TegraGM20BGpu.h"
 #include "drivers/TegraGM20B/TegraGM20BRelayout.h"
 #include "gm20b_ce_model.h"
 
-struct tgm_vm {};
-
-struct tgm_mem {
-	const uint64_t *pages;
-	uint32_t count;
-};
-
-struct switch_gpu_mapping {
-	uint64_t address, bytes;
-};
-
-struct tgm_chan {
-	uint32_t submitted = 0, completed = 0;
-	bool failed = false;
-};
-
-std::vector<thread_call_t> switch_zero_calls;
-std::atomic<unsigned> switch_zero_sleepers{0};
-uint64_t switch_zero_now = 1000000000;
-
 namespace
 {
+using switch_kqueue_fixture::fenceCallback;
+using switch_kqueue_fixture::fenceContext;
+using switch_kqueue_fixture::gpu;
+using switch_kqueue_fixture::nextCheckNs;
+using switch_kqueue_fixture::progressChecks;
+using switch_kqueue_fixture::pump;
+
 std::array<uint32_t, 1024> words;
 volatile uint32_t fence;
-tgm_vm space;
-tgm_chan gpu;
 std::map<uint64_t, std::vector<uint8_t> *> buffers;
 Memory memory;
 std::map<uint32_t, std::pair<uint64_t, uint32_t>> pending;  // seqno -> push GPU address, dwords
-unsigned maps, unmaps, cacheOps, execs, nextError, progressChecks;
+unsigned maps, unmaps, cacheOps, execs, nextError;
 int mapError;
 bool early;
 // tgm_chan_killed landing at the fence read: the error first, then the fence over the abandoned scrub.
 bool killAtFenceRead;
 bool pushReadOnly, pushVolatile, destinationReadOnly, destinationVolatile;
+std::atomic<bool> blockUnmap{false};
+std::atomic<bool> unmapBlocked{false};
 switch_gpu_mapping pushWindow;
-void (*fenceCallback)(void *);
-void *fenceContext;
-
-void pump()
-{
-	for (auto call : switch_zero_calls)
-		if (call->pending.exchange(false))
-			call->fn(call->arg, nullptr);
-}
 
 void finish(bool failed = false, bool emulate = true)
 {
@@ -118,6 +96,17 @@ class CachedZero : public testing::Test
 		mapError = 0;
 		early = false;
 		killAtFenceRead = false;
+		blockUnmap.store(false);
+		unmapBlocked.store(false);
+		nextCheckNs = 2000000000;
+		switch_kqueue_fixture::onBeforeCompleted = [](tgm_chan *chan) {
+			if (killAtFenceRead) {
+				killAtFenceRead = false;
+				chan->failed = true;
+				pending.clear();
+				chan->completed = chan->submitted;
+			}
+		};
 	}
 
 	void TearDown() override
@@ -131,11 +120,6 @@ class CachedZero : public testing::Test
 void switch_zero_cache(const char *, uintptr_t)
 {
 	++cacheOps;
-}
-
-[[noreturn]] void panic(const char *, ...)
-{
-	throw std::runtime_error("panic");
 }
 
 extern "C" void *tgm_pool_alloc(uint64_t bytes, uint64_t, uint64_t *pa)
@@ -155,37 +139,6 @@ extern "C" int tgm_fence_kernel(unsigned kind, volatile uint32_t **cpu, uint64_t
 	return 0;
 }
 
-extern "C" int tgm_vm_new(tgm_vm **out)
-{
-	*out = &space;
-	return 0;
-}
-
-extern "C" void tgm_vm_del(tgm_vm **out)
-{
-	*out = nullptr;
-}
-
-extern "C" void tgm_pool_free(void *, uint64_t, uint64_t)
-{
-}
-
-extern "C" void tgm_vm_claim(tgm_vm *, const void *)
-{
-}
-
-extern "C" int tgm_mem_new(tgm_vm *, const uint64_t *pages, uint32_t count, tgm_mem **out)
-{
-	*out = new tgm_mem{pages, count};
-	return 0;
-}
-
-extern "C" void tgm_mem_del(tgm_mem **value)
-{
-	delete *value;
-	*value = nullptr;
-}
-
 extern "C" int tgm_vm_map_ordered(tgm_vm *, uint64_t va, uint64_t bytes, tgm_mem *mem,
 				  uint64_t offset, uint8_t, int readOnly, uint8_t *)
 {
@@ -194,12 +147,6 @@ extern "C" int tgm_vm_map_ordered(tgm_vm *, uint64_t va, uint64_t bytes, tgm_mem
 	EXPECT_EQ(bytes, sizeof(words));
 	pushReadOnly = readOnly;
 	memory.map(va, reinterpret_cast<uint8_t *>(words.data()), bytes, readOnly != 0);
-	return 0;
-}
-
-extern "C" int tgm_vm_kmap(tgm_vm *, tgm_mem *, uint64_t, uint64_t *va)
-{
-	*va = 0x800000;
 	return 0;
 }
 
@@ -229,11 +176,9 @@ extern "C" int switch_gpu_vm_map_volatile(tgm_vm *, uint64_t va, uint64_t bytes,
 	return 0;
 }
 
-extern "C" int switch_gpu_vm_map(tgm_vm *vm, uint64_t va, uint64_t bytes, tgm_mem *mem,
-				 uint64_t offset, uint8_t kind, int readOnly,
-				 switch_gpu_mapping **out)
+extern "C" void tgm_cpu_inval_pages(const uint64_t *, uint32_t)
 {
-	return switch_gpu_vm_map_volatile(vm, va, bytes, mem, offset, kind, readOnly, 0, out);
+	++cacheOps;
 }
 
 extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
@@ -243,61 +188,17 @@ extern "C" void switch_gpu_vm_unmap(tgm_vm *, switch_gpu_mapping **mapping)
 		*mapping = nullptr;
 	}
 	if (*mapping) {
+		if (blockUnmap.load()) {
+			unmapBlocked.store(true);
+			unmapBlocked.notify_all();
+			while (blockUnmap.load())
+				blockUnmap.wait(true);
+		}
 		++unmaps;
 		memory.unmap((*mapping)->address, (*mapping)->bytes);
 		delete *mapping;
 		*mapping = nullptr;
 	}
-}
-
-extern "C" int tgm_chan_new_copy(tgm_vm *, const void *, volatile uint32_t *, uint64_t,
-				 const char *, int, tgm_chan **out)
-{
-	gpu = {};
-	*out = &gpu;
-	return 0;
-}
-
-extern "C" void tgm_chan_del(tgm_chan **chan)
-{
-	*chan = nullptr;
-}
-
-extern "C" void tgm_chan_on_fence(tgm_chan *, void (*fn)(void *), void *arg)
-{
-	fenceCallback = fn;
-	fenceContext = arg;
-}
-
-extern "C" uint32_t tgm_chan_error(tgm_chan *chan)
-{
-	return chan->failed ? 1 : 0;
-}
-
-extern "C" uint32_t tgm_chan_completed(tgm_chan *chan)
-{
-	if (killAtFenceRead) {
-		killAtFenceRead = false;
-		chan->failed = true;
-		pending.clear();
-		chan->completed = chan->submitted;
-	}
-	return chan->completed;
-}
-
-extern "C" uint32_t tgm_chan_settled(tgm_chan *chan, int *failed)
-{
-	const uint32_t done = tgm_chan_completed(chan);
-	*failed = chan->failed;
-	return done;
-}
-
-uint64_t nextCheckNs = 2000000000;
-
-extern "C" uint64_t tgm_chan_check_progress(tgm_chan *, const char *, uint32_t)
-{
-	++progressChecks;
-	return nextCheckNs;
 }
 
 extern "C" int tgm_chan_exec(tgm_chan *, const tgm_push *push, uint32_t count, uint32_t *seq,
@@ -542,7 +443,7 @@ TEST_F(CachedZero, ChangedAllocationCannotReuseAnOldPageMapping)
 
 TEST_F(CachedZero, MappedByteBudgetIsBoundedAndReleasedMappingsRestoreCapacity)
 {
-	Allocation a(16384), b(16384), c(1);
+	Allocation a(32768), b(32768), c(1);
 	ASSERT_EQ(a.submit(), 0);
 	ASSERT_EQ(b.submit(), 0);
 	EXPECT_EQ(c.submit(), -28);
@@ -594,5 +495,24 @@ TEST_F(CachedZero, ZeroWaitsBehindCopyOnlyFaultedChannelInsteadOfReturningBusy)
 	finish();
 	EXPECT_EQ(spare.callbacks, 1u);
 	EXPECT_EQ(spare.result, 0);
+}
+
+TEST_F(CachedZero, SuspendDoesNotDeadlockWhileUnmapBlocksOnClosedGate)
+{
+	Allocation src(4), dst(4);
+	auto copy = std::async(std::launch::async, [&] {
+		return switch_gpu_cached_copy(src.pages.data(), dst.pages.data(),
+					      uint32_t(src.pages.size()));
+	});
+	while (switch_zero_sleepers.load() == 0)
+		switch_zero_sleepers.wait(0);
+	blockUnmap.store(true);
+	finish();
+	while (!unmapBlocked.load())
+		unmapBlocked.wait(false);
+	switch_gpu_cached_zero_suspend();
+	blockUnmap.store(false);
+	blockUnmap.notify_all();
+	ASSERT_EQ(copy.get(), 0);
 }
 }  // namespace

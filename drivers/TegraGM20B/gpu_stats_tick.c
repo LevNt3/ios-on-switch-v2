@@ -33,21 +33,8 @@ static void stats_exec_owners(char *line, unsigned int len, u64 rate)
 		u64 sum, max;
 		u32 n;
 		struct switch_gpu_job_window jobs;
-#if TGM_PROF
-		u32 subs, stamped, stamps, spans;
-		u64 span;
-		u64 prof_ns[TGM_PC_COUNT];
-		u32 prof_n[TGM_PC_COUNT];
-		u64 prof_dn[TGM_PC_COUNT], prof_sdn[TGM_PC_COUNT];
-		struct switch_gpu_prof_seq seq;
-#endif
 	} o[EXEC_OWNERS];
 	struct switch_gpu_job_window taken;
-#if TGM_PROF
-	static struct switch_gpu_prof_seq seq; /* one caller at a time, as o */
-	unsigned int c = 0;
-	char name[32];
-#endif
 	struct tgm_chan *chan = NULL;
 	unsigned int used = 0;
 	unsigned int i = 0;
@@ -60,16 +47,8 @@ static void stats_exec_owners(char *line, unsigned int len, u64 rate)
 		u32 n = __atomic_exchange_n(&chan->stat_exec_n, 0, __ATOMIC_RELAXED);
 		u64 sum = __atomic_exchange_n(&chan->stat_exec, 0, __ATOMIC_RELAXED);
 		u64 max = __atomic_exchange_n(&chan->stat_exec_max, 0, __ATOMIC_RELAXED);
-#if TGM_PROF
-		u32 subs = __atomic_exchange_n(&chan->prof_subs, 0, __ATOMIC_RELAXED);
-		u32 stamped = __atomic_exchange_n(&chan->prof_stamped, 0, __ATOMIC_RELAXED);
-
-		if ((!n && !subs && !stamped) || chan->kernel)
-			continue;
-#else
 		if (!n || chan->kernel)
 			continue;
-#endif
 		for (i = 0; i < used && strncmp(o[i].name, chan->owner, sizeof(o[i].name)); i++)
 			;
 		if (i == used && used < EXEC_OWNERS - 1) {
@@ -84,26 +63,6 @@ static void stats_exec_owners(char *line, unsigned int len, u64 rate)
 			o[i].max = max;
 		switch_gpu_job_take(&chan->stat_jobs, &taken);
 		switch_gpu_job_merge(&o[i].jobs, &taken);
-#if TGM_PROF
-		o[i].subs += subs;
-		o[i].stamped += stamped;
-		o[i].stamps += __atomic_exchange_n(&chan->prof_stamps, 0, __ATOMIC_RELAXED);
-		o[i].spans += __atomic_exchange_n(&chan->prof_spans, 0, __ATOMIC_RELAXED);
-		o[i].span += __atomic_exchange_n(&chan->prof_span, 0, __ATOMIC_RELAXED);
-		switch_gpu_prof_seq_take(&chan->prof_slow, &seq);
-		if (seq.n && seq.ns > o[i].seq.ns)
-			o[i].seq = seq;
-		for (c = 0; c < TGM_PC_COUNT; c++) {
-			o[i].prof_ns[c] +=
-				__atomic_exchange_n(&chan->prof_ns[c], 0, __ATOMIC_RELAXED);
-			o[i].prof_n[c] +=
-				__atomic_exchange_n(&chan->prof_n[c], 0, __ATOMIC_RELAXED);
-			o[i].prof_dn[c] +=
-				__atomic_exchange_n(&chan->prof_dn[c], 0, __ATOMIC_RELAXED);
-			o[i].prof_sdn[c] +=
-				__atomic_exchange_n(&chan->prof_sdn[c], 0, __ATOMIC_RELAXED);
-		}
-#endif
 	}
 	mutex_unlock(&tgm_live_lock);
 	line[0] = 0;
@@ -121,60 +80,6 @@ static void stats_exec_owners(char *line, unsigned int len, u64 rate)
 		if (o[i].jobs.batches > o[i].jobs.jobs &&
 		    switch_gpu_job_format(line, len, o[i].name, &o[i].jobs))
 			nvxnu_stats("tegra-gm20b: jobs %s", line);
-#if TGM_PROF
-	/* each process's profiled submissions: their GPU time by push class, the largest first, per submission */
-	for (i = 0; i < EXEC_OWNERS; i++) {
-		u64 total = 0;
-		u64 left = 0;
-		u32 shown = 0;
-		if (!o[i].subs)
-			continue;
-		for (c = 0; c < TGM_PC_COUNT; c++)
-			total += o[i].prof_ns[c];
-		at = scnprintf(line, len,
-			       "%s: %u profiled submits, %llu us of GPU each:", o[i].name,
-			       o[i].subs, ((total / o[i].subs) * rate >> 16) / 1000);
-		left = total;
-		while (shown < 10 && left) {
-			unsigned int best = 0;
-			for (c = 1; c < TGM_PC_COUNT; c++) {
-				if (o[i].prof_ns[c] > o[i].prof_ns[best])
-					best = c;
-			}
-			if (!o[i].prof_ns[best])
-				break;
-			at += scnprintf(
-				line + at, len - at, "%s %s %u x %llu us (%llu us/submit",
-				shown ? ";" : "", tgm_prof_name(best, name, sizeof(name)),
-				o[i].prof_n[best],
-				((o[i].prof_ns[best] / max_t(u32, o[i].prof_n[best], 1)) * rate >>
-				 16) / 1000,
-				((o[i].prof_ns[best] / o[i].subs) * rate >> 16) / 1000);
-			if (o[i].prof_dn[best]) {
-				at += scnprintf(
-					line + at, len - at, ", %llu draws/push, %llu per-sample",
-					o[i].prof_dn[best] / max_t(u32, o[i].prof_n[best], 1),
-					o[i].prof_sdn[best] / max_t(u32, o[i].prof_n[best], 1));
-			}
-			at += scnprintf(line + at, len - at, ")");
-			left -= o[i].prof_ns[best];
-			o[i].prof_ns[best] = 0;
-			shown++;
-		}
-		nvxnu_stats("tegra-gm20b: gpuprof %s", line);
-		if (switch_gpu_prof_seq_format(line, len, o[i].name, &o[i].seq))
-			nvxnu_stats("tegra-gm20b: gpuprof sequence %s", line);
-	}
-	/* what the profile's stamps cost each owner, so a pacing change between kernels with and without them is told apart */
-	for (i = 0; i < EXEC_OWNERS; i++) {
-		const struct switch_gpu_prof_cost cost = {
-			o[i].stamped,           o[i].stamps,          o[i].spans, o[i].n,
-			o[i].span * rate >> 16, o[i].sum * rate >> 16};
-
-		if (switch_gpu_prof_cost_format(line, len, &cost))
-			nvxnu_stats("tegra-gm20b: gpuprof cost %s:%s", o[i].name, line);
-	}
-#endif
 }
 
 static void deadline_print(const char *line)

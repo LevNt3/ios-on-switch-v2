@@ -80,7 +80,11 @@ TEST(NVENCInputsWiring, UserClientDropsLockAcrossSubmitAndBufferFreeAndSupportsC
     EXPECT_THAT(Body(client, "IOReturn AppleAVE2UserClient::registerNotificationPort("),
                 HasSubstr("SWITCH_NVENC_COMPLETION_PORT"));
     const std::string freeBody = Body(client, "IOReturn AppleAVE2UserClient::bufferFreeMethod(");
-    EXPECT_LT(freeBody.find("IOLockUnlock(lock_);"), freeBody.find("quiesceFence("));
+    EXPECT_THAT(freeBody, HasSubstr("switch_engine_buffer_free_method<"));
+    EXPECT_THAT(freeBody, HasSubstr("quiesceFence"));
+    const std::string sharedFree =
+        Body(SourceText("../../../kits/SwitchEngineIO/SwitchEngineUserClient.h"), "switch_engine_buffer_free_method(");
+    EXPECT_LT(sharedFree.find("IOLockUnlock(lock);"), sharedFree.find("quiesceFence("));
     const std::string submitBody = Body(client, "IOReturn AppleAVE2UserClient::submitMethod(");
     EXPECT_LT(submitBody.find("IOLockUnlock(lock_);"), submitBody.find("submitPrepared("));
 }

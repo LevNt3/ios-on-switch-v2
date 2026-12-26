@@ -11,44 +11,45 @@
 // (registers in hex).
 
 #include "../../kits/SwitchSysctl/SwitchSysctl.h"
+#include "SwitchThermalDfllLandingMath.h"
+#include "../../kits/SwitchLock/SwitchLazyLock.h"
 
-// The cluster's clock, measured where it runs: a chain of dependent adds (one per cycle on the A57) timed by the
-// generic timer with interrupts masked, as XNU's kprof_clock_probe (switch_kprof.c) does, 4x longer (131072
-// adds: about 73 us at 1785 MHz, 0.07 % timer resolution). kprof's probe read 995-997 MHz at 998.4, 1664-1668 at
-// 1670.4 and 1782-1787 at 1785 on this console: within 0.3 % low, against DFLL steps 1.4 % apart. In kHz.
+// The cluster's clock, measured where it runs: chains of dependent adds (one per cycle on the A57) timed by the
+// generic timer with interrupts masked per burst (SwitchThermalDfllLandingMath.h). In kHz.
 static uint32_t probeCpuKhz()
 {
-    constexpr uint64_t kLoops = 16384;
-    constexpr uint64_t kAdds = kLoops * 8;
-    uint64_t n = 0;
-    // NOLINTNEXTLINE(misc-const-correctness): the probe's adds write it ("+r")
-    uint64_t x = 0;
-    uint64_t t0 = 0;
-    uint64_t t1 = 0;
-    const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
-    for (int pass = 0; pass < 2; pass++) {  // the first pass warms the branch predictor and the I-cache
-        n = pass ? kLoops : 64;
-        t0 = mach_absolute_time();
-        __asm__ volatile("1:\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "add %1, %1, #1\n"
-                         "subs %0, %0, #1\n"
-                         "b.ne 1b\n"
-                         : "+r"(n), "+r"(x)
-                         :
-                         : "cc");
-        t1 = mach_absolute_time();
-    }
-    ml_set_interrupts_enabled(enabled);
-    uint64_t ns = 0;
-    absolutetime_to_nanoseconds(t1 - t0, &ns);
-    return ns ? static_cast<uint32_t>(kAdds * 1000000 / ns) : 0;
+    return switch_dfll_landing::measureProbeKhz(
+        [](uint32_t) -> uint64_t {
+            uint64_t t0 = 0;
+            uint64_t t1 = 0;
+            // NOLINTNEXTLINE(misc-const-correctness): the probe's adds write it ("+r")
+            uint64_t x = 0;
+            const boolean_t enabled = ml_set_interrupts_enabled(FALSE);
+            for (int pass = 0; pass < 2; ++pass) {
+                uint64_t n = pass ? switch_dfll_landing::kProbeBurstLoops : switch_dfll_landing::kProbeWarmupLoops;
+                t0 = mach_absolute_time();
+                __asm__ volatile("1:\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "add %1, %1, #1\n"
+                                 "subs %0, %0, #1\n"
+                                 "b.ne 1b\n"
+                                 : "+r"(n), "+r"(x)
+                                 :
+                                 : "cc");
+                t1 = mach_absolute_time();
+            }
+            ml_set_interrupts_enabled(enabled);
+            return t1 > t0 ? t1 - t0 : 0;
+        },
+        [](uint64_t ticks) -> uint64_t {
+            return switch_abs_to_ns(ticks);
+        });
 }
 
 namespace {
@@ -65,8 +66,14 @@ constexpr DfllLandingCase kDfllLandingCases[] = {
 constexpr uint32_t kDfllLandingAfterMs[] = {2, 10, 50, 200};
 constexpr uint32_t kDfllLandingFromMs = 200;  // the first rate settles: five of clk-dfll.c's 40 ms calibration periods
 char gDfllLandingLine[2048] = "dfll=not_run";
+IOLock *volatile gDfllLandingLock;
 struct sysctl_oid gDfllLandingOid;
 bool gDfllLandingBusy;
+
+IOLock *dfllLandingLock()
+{
+    return switch_lazy_lock(gDfllLandingLock);
+}
 
 enum class DfllLandingStepKind {
     Begin,
@@ -88,16 +95,27 @@ struct DfllLandingRun {
 
 DfllLandingRun gDfllLandingRun;
 
-void dfllLandingAppend(size_t &n, const char *format, ...) __printflike(2, 3);
+void dfllLandingAppend(char *buf, size_t cap, size_t &n, const char *format, ...) __printflike(4, 5);
 
-void dfllLandingAppend(size_t &n, const char *format, ...)
+void dfllLandingAppend(char *buf, size_t cap, size_t &n, const char *format, ...)
 {
-    if (n >= sizeof(gDfllLandingLine))
+    if (n >= cap)
         return;
     va_list args;
     va_start(args, format);
-    n += static_cast<size_t>(vsnprintf(gDfllLandingLine + n, sizeof(gDfllLandingLine) - n, format, args));
+    const int wrote = vsnprintf(buf + n, cap - n, format, args);
     va_end(args);
+    if (wrote > 0)
+        n = n + static_cast<size_t>(wrote) < cap ? n + static_cast<size_t>(wrote) : cap - 1;
+}
+
+void dfllLandingStoreLine(const char *buf)
+{
+    if (IOLock *lock = dfllLandingLock()) {
+        IOLockLock(lock);
+        strlcpy(gDfllLandingLine, buf, sizeof(gDfllLandingLine));
+        IOLockUnlock(lock);
+    }
 }
 }  // namespace
 
@@ -109,7 +127,7 @@ void SwitchThermal::dfllLandingStep()
         run.raise = perfRaises;
         run.restore = static_cast<unsigned long>(switch_perf_cpu_khz()) * 1000;
     }
-    run.on = perfRaised && dfllMode && perfRaises == run.raise;
+    run.on = __atomic_load_n(&perfRaised, __ATOMIC_ACQUIRE) && dfllMode && perfRaises == run.raise;
     switch (run.step) {
     case DfllLandingStepKind::Begin:
         __atomic_store_n(&dfllLandingRuns, run.on, __ATOMIC_RELEASE);
@@ -132,8 +150,8 @@ void SwitchThermal::dfllLandingStep()
             run.err = run.restore ? tegra_dfll_cpu_set_rate(run.restore) : -EINVAL;
         }
         __atomic_store_n(&dfllLandingRuns, false, __ATOMIC_RELEASE);
-        if (__atomic_exchange_n(&governorPending, false, __ATOMIC_ACQ_REL) && switchperf::running() && governor[0])
-            governor[0]->interruptOccurred(nullptr, nullptr, 0);
+        if (__atomic_exchange_n(&governorPending, false, __ATOMIC_ACQ_REL) && switchperf::running())
+            signalGovernorHere();
         break;
     }
     }
@@ -153,20 +171,22 @@ void SwitchThermal::dfllLanding()
             this);
         return run.on;
     };
+    char buf[sizeof(gDfllLandingLine)] = "";
     size_t n = 0;
     if (!step(DfllLandingStepKind::Begin)) {
-        dfllLandingAppend(n, "dfll=not_run reason=not_on_dfll");
+        dfllLandingAppend(buf, sizeof(buf), n, "dfll=not_run reason=not_on_dfll");
+        dfllLandingStoreLine(buf);
         return;
     }
-    dfllLandingAppend(n, "dfll=ran");
+    dfllLandingAppend(buf, sizeof(buf), n, "dfll=ran");
     int cpuMillic = 0;
     int pllxMillic = 0;
     if (!switch_soctherm_read(SWITCH_SOCTHERM_CPU, &cpuMillic) &&
         !switch_soctherm_read(SWITCH_SOCTHERM_PLLX, &pllxMillic))
-        dfllLandingAppend(n, " soc_mc=%d,%d", cpuMillic, pllxMillic);
+        dfllLandingAppend(buf, sizeof(buf), n, " soc_mc=%d,%d", cpuMillic, pllxMillic);
     for (unsigned c = 0; c < sizeof(kDfllLandingCases) / sizeof(kDfllLandingCases[0]) && run.on; ++c) {
         const DfllLandingCase &k = kDfllLandingCases[c];
-        dfllLandingAppend(n, " %u=%lu>%lu", c, k.from / 1000000, k.to / 1000000);
+        dfllLandingAppend(buf, sizeof(buf), n, " %u=%lu>%lu", c, k.from / 1000000, k.to / 1000000);
         run.hz = k.from;
         if (step(DfllLandingStepKind::Ask) && !run.err) {
             IOSleep(kDfllLandingFromMs);
@@ -176,7 +196,7 @@ void SwitchThermal::dfllLanding()
         if (!run.on)
             break;
         if (run.err) {
-            dfllLandingAppend(n, " %u.err=%d", c, run.err);
+            dfllLandingAppend(buf, sizeof(buf), n, " %u.err=%d", c, run.err);
             continue;
         }
         uint32_t slept = 0;
@@ -185,15 +205,16 @@ void SwitchThermal::dfllLanding()
             slept = ms;
             if (!step(DfllLandingStepKind::Read))
                 break;
-            dfllLandingAppend(n, " %u.%u=%u,%x,%x,%x,%x,%x", c, ms, run.khz, run.regs.freq_req, run.regs.tune1,
-                              run.regs.output_cfg, run.regs.monitor, run.regs.i2c_sts);
+            dfllLandingAppend(buf, sizeof(buf), n, " %u.%u=%u,%x,%x,%x,%x,%x", c, ms, run.khz, run.regs.freq_req,
+                              run.regs.tune1, run.regs.output_cfg, run.regs.monitor, run.regs.i2c_sts);
         }
     }
     if (!run.on)
-        dfllLandingAppend(n, " reason=not_on_dfll");
+        dfllLandingAppend(buf, sizeof(buf), n, " reason=not_on_dfll");
     (void)step(DfllLandingStepKind::End);
-    dfllLandingAppend(n, " restore=%lu,%d", run.restore / 1000000, run.err);
-    IOLog("SwitchPerf: DFLL landing: %s\n", gDfllLandingLine);
+    dfllLandingAppend(buf, sizeof(buf), n, " restore=%lu,%d", run.restore / 1000000, run.err);
+    dfllLandingStoreLine(buf);
+    IOLog("SwitchPerf: DFLL landing: %s\n", buf);
 }
 
 int SwitchThermal::dfllLandingSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -202,7 +223,7 @@ int SwitchThermal::dfllLandingSysctl(struct sysctl_oid *, void *, int, struct sy
         int value = 0;
         if (const int error = SYSCTL_IN(req, &value, sizeof(value)))
             return error;
-        SwitchThermal *self = gThermal;
+        SwitchThermal *self = __atomic_load_n(&gThermal, __ATOMIC_ACQUIRE);
         if (!self || !self->loop)
             return ENODEV;
         if (__atomic_exchange_n(&gDfllLandingBusy, true, __ATOMIC_ACQUIRE))
@@ -210,16 +231,22 @@ int SwitchThermal::dfllLandingSysctl(struct sysctl_oid *, void *, int, struct sy
         self->dfllLanding();
         __atomic_store_n(&gDfllLandingBusy, false, __ATOMIC_RELEASE);
     }
-    return SYSCTL_OUT(req, gDfllLandingLine, strlen(gDfllLandingLine) + 1);
+    char snap[sizeof(gDfllLandingLine)] = "dfll=not_run";
+    if (IOLock *lock = dfllLandingLock()) {
+        IOLockLock(lock);
+        strlcpy(snap, gDfllLandingLine, sizeof(snap));
+        IOLockUnlock(lock);
+    }
+    return SYSCTL_OUT(req, snap, strlen(snap) + 1);
 }
 
 void SwitchThermal::dfllLandingRegister()
 {
     if (gDfllLandingOid.oid_name)
         return;
+    (void)dfllLandingLock();
     switch_sysctl_oid(&gDfllLandingOid, &sysctl__debug_children, "switch_perf_dfll_landing",
-                      static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED),
-                      &SwitchThermal::dfllLandingSysctl, "A",
-                      "write: ask DFLL rows from above and below and measure them; read: the readings");
+                      static_cast<int>(CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED), &SwitchThermal::dfllLandingSysctl,
+                      "A", "write: ask DFLL rows from above and below and measure them; read: the readings");
     sysctl_register_oid(&gDfllLandingOid);
 }

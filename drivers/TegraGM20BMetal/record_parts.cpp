@@ -166,6 +166,8 @@ bool handleEntry(const LayoutEntry &e, RuntimeRecord &rec, PackEntry &p, std::st
     }
     if (e.texArrayView)
         p.pad |= kEntryArrayView;
+    if (e.texRawUnorm)
+        p.pad |= kEntryRawUnorm;
     return true;
 }
 
@@ -448,6 +450,7 @@ bool assembleRecord(const RecordParts &parts, const std::string &key, const Pack
     p.flags |= parts.pushMetadata ? PipelinePushMetadata : 0;
     p.halfBlendColorWord = parts.halfBlendColorWord;
     p.flags |= parts.storageMask ? PipelineStorageMetadata : 0;
+    p.flags |= parts.amplificationInstanced ? PipelineAmplificationInstanced : 0;
     p.flags |= parts.rasterOrdered ? PipelineRasterOrdered : 0;
     p.storageMask = parts.storageMask;
     p.storageWriteMask = parts.storageWriteMask;
@@ -509,10 +512,9 @@ std::vector<uint32_t> recordSetReads(const RuntimeRecord &rec)
     };
     for (const RuntimeRecord::Variant &v : rec.variants)
         add(v.program);
-    if (rec.split) {
+    // Split prologues bind CbufSplitParams (not CbufRoot) at slot 0 and never bind set 0.
+    if (rec.split)
         add(rec.splitPrograms[0]);
-        add(rec.splitPrograms[1]);
-    }
     return reads;
 }
 

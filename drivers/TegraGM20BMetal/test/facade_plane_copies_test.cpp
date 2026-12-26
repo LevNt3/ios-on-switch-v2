@@ -130,27 +130,9 @@ id<MTLTexture> plainOver(id<MTLBuffer> rows, MTLPixelFormat format, NSUInteger b
     return t;
 }
 
-// `size` texels from `from` of one texture to `to` of another in a command buffer of its own; whether the copy was
-// recorded, its command buffer then committed on the driver and its engines' work run
 bool copied(id<MTLTexture> a, MTLOrigin from, MTLSize size, id<MTLTexture> b, MTLOrigin to)
 {
-    id<MTLCommandBuffer> cb = [[gDevice newCommandQueue] commandBuffer];
-    id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
-    const size_t recorded = ((SwitchMetalCommandBuffer *)cb)->_plan.size();
-    [e copyFromTexture:a
-              sourceSlice:0
-              sourceLevel:0
-             sourceOrigin:from
-               sourceSize:size
-                toTexture:b
-         destinationSlice:0
-         destinationLevel:0
-        destinationOrigin:to];
-    const bool taken = ((SwitchMetalCommandBuffer *)cb)->_plan.size() != recorded;
-    [e endEncoding];
-    EngineRun run;
-    commitOnRaw(cb, run);
-    return taken;
+    return blitCopyTextureRecorded(gDevice, a, from, size, b, to);
 }
 
 // Each plain byte against plane 0 read as one run from (x0, y0) in the plain texture's texel of `bytes`:

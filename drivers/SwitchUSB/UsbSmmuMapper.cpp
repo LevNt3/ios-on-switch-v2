@@ -51,16 +51,23 @@ bool switch_usb_smmu_start(uint64_t firmwarePa, uint64_t firmwareBytes, uint64_t
         return false;
     if ((firmwareBytes && gSpace.fixedIova(firmwarePa, firmwareBytes) != firmwarePa) ||
         (poolBytes && gSpace.fixedIova(poolPa, poolBytes) != poolPa)) {
+        gSpace.destroy();
         snprintf(why, whySize, "the firmware image or the bounce pool is not at its own IOVA");
         return false;
     }
-    gSlots = IONewZero(Slot, gSpace.windowPages());
+    const uint32_t slotCount = gSpace.windowPages();
+    gSlots = IONewZero(Slot, slotCount);
     if (!gSlots) {
+        gSpace.destroy();
         snprintf(why, whySize, "no memory for the window's slots");
         return false;
     }
-    if (!gSpace.attach(TEGRA_SMMU_XUSB_HOST_ASID, TEGRA_SMMU_TRANSLATION_ENABLE_2, kTranslationBits, why, whySize))
+    if (!gSpace.attach(TEGRA_SMMU_XUSB_HOST_ASID, TEGRA_SMMU_TRANSLATION_ENABLE_2, kTranslationBits, why, whySize)) {
+        IODelete(gSlots, Slot, slotCount);
+        gSlots = nullptr;
+        gSpace.destroy();
         return false;
+    }
 #if DEVELOPMENT || DEBUG
     IOLog("SwitchUSB: host DMA through the SMMU, RAM below 4 GiB at its own address, a %u-page window\n",
           gSpace.windowPages());
@@ -82,10 +89,13 @@ bool switch_usb_smmu_map(IOMemoryDescriptor *memory, uint64_t offset, uint64_t l
     const uint32_t alignPages =
         alignment > UsbIovaWindow::kPage ? static_cast<uint32_t>(alignment / UsbIovaWindow::kPage) : 1;
     gSpace.lock();
-    const int64_t index = gSpace.mapUnlocked(pages, alignPages, [memory, offset, length, pages](auto mapPage) {
-        uint32_t mapped = 0;
-        return usb_iova_map_pages(segments(memory, offset), length, pages, mapPage, &mapped);
-    });
+    const int64_t index = gSpace.mapUnlocked(
+        pages, alignPages,
+        [memory, offset, length, pages](auto mapPage) {
+            uint32_t mapped = 0;
+            return usb_iova_map_pages(segments(memory, offset), length, pages, mapPage, &mapped);
+        },
+        writable);
     if (index >= 0)
         gSlots[index] = {memory, offset, static_cast<uint32_t>(length), pages, writable};
     gSpace.unlock();

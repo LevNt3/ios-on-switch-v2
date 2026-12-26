@@ -26,27 +26,31 @@ def _cstring(kc, va):
     return text.decode()
 
 
+def _target(entry):
+    return entry[0] if isinstance(entry, tuple) else entry
+
+
 def name(kc, fix, in_kernel, is_function):
     """{Apple kernel address: name}: lists ('_sysctl__<path>_children'); the kernel variables behind leaf nodes (a
     kext's or the kernel's), which XNU mostly names as the leaf (audio_active's int) unless more than one variable
     answers to the leaf name; the generic handlers (sysctl_handle_quad: every node using it declares "Q")"""
     nodes, variables, formats = {}, {}, {}
-    for name_site in fix:
+    for name_site, entry in fix.items():
         site = name_site - OID_NAME
-        label = _cstring(kc, fix[name_site][0])
+        label = _cstring(kc, _target(entry))
         if label is None:
             continue
         kind = int.from_bytes(kc.d[kc.va2off(site + OID_KIND):kc.va2off(site + OID_KIND) + 4], "little")
-        arg1 = fix[site + OID_ARG1][0] if site + OID_ARG1 in fix else None
-        handler = fix[site + OID_HANDLER][0] if site + OID_HANDLER in fix else None
-        fmt = _cstring(kc, fix[site + OID_FMT][0]) if site + OID_FMT in fix else None
+        arg1 = _target(fix[site + OID_ARG1]) if site + OID_ARG1 in fix else None
+        handler = _target(fix[site + OID_HANDLER]) if site + OID_HANDLER in fix else None
+        fmt = _cstring(kc, _target(fix[site + OID_FMT])) if site + OID_FMT in fix else None
         if handler is not None and is_function(handler):
             formats.setdefault(handler, collections.Counter())[fmt] += 1
         # a leaf's variable; the oid may get its parent only when registered (no oid_parent pointer here)
         if (kind & 0xF != CTLTYPE_NODE and handler is not None and is_function(handler) and arg1 is not None
                 and in_kernel(arg1) and not is_function(arg1)):
             variables.setdefault(arg1, set()).add("_" + label)
-        parent = fix[site][0] if site in fix else None
+        parent = _target(fix[site]) if site in fix else None
         if not in_kernel(site) or parent is None or not in_kernel(parent) or is_function(parent):
             continue
         nodes[site] = (parent, label, arg1 if kind & 0xF == CTLTYPE_NODE else None)

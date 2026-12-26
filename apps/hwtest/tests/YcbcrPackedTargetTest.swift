@@ -30,10 +30,7 @@ public struct YcbcrPackedTargetTest: HWTest {
             self.twin = YcbcrTargetTest.Target(format: twin, fourcc: twinFourcc)
         }
 
-        public var label: String {
-            let code = String(bytes: withUnsafeBytes(of: fourcc.bigEndian) { Array($0) }, encoding: .ascii) ?? "?"
-            return "\(format) over '\(code)'"
-        }
+        public var label: String { YcbcrTargetTest.fourccLabel(format, fourcc) }
     }
 
     public static let p420: OSType = 0x7034_3230, p422: OSType = 0x7034_3232, p444: OSType = 0x7034_3434
@@ -101,12 +98,10 @@ public struct YcbcrPackedTargetTest: HWTest {
         let twinFloats = try gpu.render(fragment: "texel_values", format: twinFormat)
         let reader = try gpu.render(fragment: "texel_read", format: .rgba32Float)
         let values = YcbcrTargetTest.values(w * h)
-        let halved = values.map { SIMD4<Float>(Float(Float16($0.x)), Float(Float16($0.y)), Float(Float16($0.z)), 1) }
-        let k = YcbcrTargetTest.clear
-        let clear = SIMD4<Float>(Float(k.red), Float(k.green), Float(k.blue), 1)
+        let clear = YcbcrTargetTest.clearFloat4
         let passes: [(MTLRenderPipelineState?, [SIMD4<Float>], YcbcrStore.Source)] = [
             (nil, Array(repeating: clear, count: w * h), .clear), (floats, values, .drawnFloat),
-            (halves, halved, .drawnHalf),
+            (halves, YcbcrTargetTest.halved(values), .drawnHalf),
         ]
         var found = Found()
         for (index, (state, texels, source)) in passes.enumerated() {
@@ -127,24 +122,8 @@ public struct YcbcrPackedTargetTest: HWTest {
 
     public static func surface(
         _ gpu: GPU, _ fourcc: OSType, _ format: UInt, _ w: Int, _ h: Int
-    )
-        -> (CVPixelBuffer, MTLTexture)?
-    {
-        var made: CVPixelBuffer?
-        let attributes =
-            [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
-        guard CVPixelBufferCreate(nil, w, h, fourcc, attributes, &made) == kCVReturnSuccess, let buffer = made,
-              let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue(),
-              let pixelFormat = MTLPixelFormat(rawValue: format)
-        else { return nil }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pixelFormat, width: w, height: h, mipmapped: false
-        )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
-            return nil
-        }
-        return (buffer, texture)
+    ) -> (CVPixelBuffer, MTLTexture)? {
+        YcbcrTargetTest.surfaceTexture(gpu, fourcc: fourcc, format: format, width: w, height: h)
     }
 
     /// A clear (no state) or a draw of `data` into `texture`.
@@ -155,19 +134,16 @@ public struct YcbcrPackedTargetTest: HWTest {
     {
         var width = UInt32(w)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = texture
-            pass.colorAttachments[0].loadAction = state == nil ? .clear : .dontCare
-            pass.colorAttachments[0].clearColor = YcbcrTargetTest.clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(
+                texture,
+                load: state == nil ? .clear : .dontCare,
+                clear: YcbcrTargetTest.clear
+            ))!
             if let state {
                 encoder.setRenderPipelineState(state)
-                var corners = GPU.fullScreen
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentBuffer(data, offset: 0, index: 0)
                 encoder.setFragmentBytes(&width, length: 4, index: 1)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(encoder)
             }
             encoder.endEncoding()
         }
@@ -179,16 +155,10 @@ public struct YcbcrPackedTargetTest: HWTest {
     ) async throws -> [SIMD4<Float>] {
         let image = try gpu.texture(.rgba32Float, texture.width, texture.height, storage: .shared)
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = image
-            pass.colorAttachments[0].loadAction = .dontCare
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(image, load: .dontCare))!
             encoder.setRenderPipelineState(reader)
-            var corners = GPU.fullScreen
-            encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
             encoder.setFragmentTexture(texture, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            GPU.drawQuad(encoder)
             encoder.endEncoding()
         }
         var texels = [SIMD4<Float>](repeating: .zero, count: texture.width * texture.height)
@@ -199,6 +169,31 @@ public struct YcbcrPackedTargetTest: HWTest {
         return texels
     }
 
+    public static func packedPlaneMismatches(
+        _ buffer: CVPixelBuffer, plane: Int, codes: [UInt16], rows: Int, prefix: String = ""
+    ) -> (wrong: Int, first: [String]) {
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { return (codes.count, []) }
+        let pitch = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+        let perRow = codes.count / rows
+        var wrong = 0
+        var first: [String] = []
+        for y in 0 ..< rows {
+            let line = base.advanced(by: y * pitch)
+            for x in 0 ..< ((perRow + 2) / 3) {
+                var want: UInt32 = 0
+                for i in 0 ..< 3 where 3 * x + i < perRow {
+                    want |= UInt32(codes[y * perRow + 3 * x + i]) << (10 * i)
+                }
+                let stored = line.loadUnaligned(fromByteOffset: 4 * x, as: UInt32.self)
+                wrong += stored == want ? 0 : 1
+                if y == 0 && x < 3 {
+                    first.append((x == 0 ? prefix : "") + String(stored, radix: 16))
+                }
+            }
+        }
+        return (wrong, first)
+    }
+
     /// Each plane's words that differ from `planes` (codes a row, three to a word); the first words of each plane into
     /// `words`.
     public static func mismatches(_ buffer: CVPixelBuffer, _ planes: [[UInt16]], _ words: inout String) -> [Int] {
@@ -207,27 +202,12 @@ public struct YcbcrPackedTargetTest: HWTest {
         var wrong = [0, 0]
         var first: [String] = []
         for (plane, codes) in planes.enumerated() {
-            guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else {
-                wrong[plane] = codes.count
-                continue
-            }
-            let row = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
             let rows = CVPixelBufferGetHeightOfPlane(buffer, plane)
-            let perRow = codes.count / rows
-            for y in 0 ..< rows {
-                let line = base.advanced(by: y * row)
-                for x in 0 ..< ((perRow + 2) / 3) {
-                    var want: UInt32 = 0
-                    for i in 0 ..< 3 where 3 * x + i < perRow {
-                        want |= UInt32(codes[y * perRow + 3 * x + i]) << (10 * i)
-                    }
-                    let stored = line.loadUnaligned(fromByteOffset: 4 * x, as: UInt32.self)
-                    wrong[plane] += stored == want ? 0 : 1
-                    if y == 0 && x < 3 {
-                        first.append((x == 0 ? (plane == 0 ? "y:" : "c:") : "") + String(stored, radix: 16))
-                    }
-                }
-            }
+            let result = packedPlaneMismatches(
+                buffer, plane: plane, codes: codes, rows: rows, prefix: plane == 0 ? "y:" : "c:"
+            )
+            wrong[plane] = result.wrong
+            first += result.first
         }
         words = first.joined(separator: ",")
         return wrong

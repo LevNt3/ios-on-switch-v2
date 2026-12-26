@@ -524,6 +524,9 @@ struct task {
 	 */
 	coalition_t     coalition[COALITION_NUM_TYPES];
 	queue_chain_t   task_coalition[COALITION_NUM_TYPES];
+#if CONFIG_THREAD_GROUPS
+	struct thread_group *switch_thread_group;
+#endif /* CONFIG_THREAD_GROUPS */
 	uint64_t        dispatchqueue_offset;
 
 #if DEVELOPMENT || DEBUG

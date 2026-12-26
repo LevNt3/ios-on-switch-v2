@@ -11,9 +11,13 @@
 @class SwitchMetalPipeline;
 @class SwitchMetalFunction;
 
+struct SwitchMetalRenderPipelinePod;
+
 // What `d`, whose functions `vertex` and `fragment` (nil: none) are this device's, keeps in `p`; its fast key
 uint64_t gm20bKeepKey(SwitchMetalPipeline *p, MTLRenderPipelineDescriptor *d, SwitchMetalFunction *vertex,
                       SwitchMetalFunction *fragment);
+uint64_t gm20bKeepKeyPod(SwitchMetalPipeline *p, const SwitchMetalRenderPipelinePod &pod, SwitchMetalFunction *vertex,
+                         SwitchMetalFunction *fragment);
 // The linked functions' segments of a state's key (gm20b::linkedSegment), " | <tag> - " for a function not this device's
 std::string gm20bLinkedText(NSArray *vertex, NSArray *vertexPrivate, NSArray *fragment, NSArray *fragmentPrivate);
 // A completable state's pack key text, "" for another

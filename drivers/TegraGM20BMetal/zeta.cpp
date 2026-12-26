@@ -189,9 +189,10 @@ void RenderEncoder::copySeparateZeta(Push &p, uint8_t aspects, bool toAttachment
         tiledCacheDrain(p, dev_->k_.info());
         cb_->tiledCacheDirty_ = false;
     }
-    p.m(WAIT_FOR_IDLE, 0);
     if (toAttachment)
         p.m(INVALIDATE_SHADER_CACHES, kFlushData | kInvalidateData);
+    else
+        p.m(WAIT_FOR_IDLE, 0);
     const auto copies = separateTransfers(aspects, shape.packedStencil, toAttachment,
                                           separate_.depth && separate_.depth->format == kZetaFormat,
                                           separate_.stencil->format == kZetaFormat);
@@ -205,7 +206,7 @@ void RenderEncoder::copySeparateZeta(Push &p, uint8_t aspects, bool toAttachment
     SWITCH_METAL_DIAGNOSTIC(dev_->stats.compZetaCopies += zeta.comptags);
     p.inc(CE_LINE_LENGTH_IN, {0, 0}, SUBC_COPY);
     p.m(CE_LAUNCH_DMA, (kLaunchPitch & ~3u) | 2u | (1u << 10), SUBC_COPY);
-    p.m(INVALIDATE_SHADER_CACHES, kInvalidateData);
+    p.m(INVALIDATE_SHADER_CACHES_NO_WFI, NVDEF(NVB197, INVALIDATE_SHADER_CACHES_NO_WFI, GLOBAL_DATA, TRUE));
     p.m(INVALIDATE_TEXTURE_DATA_CACHE_NO_WFI, 0);
 }
 

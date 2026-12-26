@@ -40,7 +40,9 @@ void unpark(SwitchNVDECPark *park, uint32_t index)
 
 bool switch_nvdec_park_take(SwitchNVDECPark *park, SwitchNVDECBuffer *buffer, SwitchNVDECReusable reusable)
 {
+#if SWITCH_NVDEC_PROBES
     ++park->recycled;
+#endif
     for (uint32_t i = 0; i < park->count;) {
         SwitchNVDECParked &entry = park->parked[i];
         const bool sameSize = entry.block.size == buffer->block.size;
@@ -51,7 +53,9 @@ bool switch_nvdec_park_take(SwitchNVDECPark *park, SwitchNVDECBuffer *buffer, Sw
             entry = {buffer->block, buffer->map};
             buffer->block = spare.block;
             buffer->map = spare.map;
+#if SWITCH_NVDEC_PROBES
             ++park->taken;
+#endif
             return true;
         }
         if (writable && idle && !sameSize) {
@@ -66,7 +70,9 @@ bool switch_nvdec_park_take(SwitchNVDECPark *park, SwitchNVDECBuffer *buffer, Sw
 
 void switch_nvdec_park_put(SwitchNVDECPark *park, const TegraNVDECBlock &block, IOMemoryMap *map)
 {
+#if SWITCH_NVDEC_PROBES
     ++park->allocated;
+#endif
     if (park->count == park->capacity && !grow(park)) {
         IOLog("TegraNVDEC: no memory to park more than %u buffers: an exported picture's buffer goes back\n",
               park->count);
@@ -76,8 +82,10 @@ void switch_nvdec_park_put(SwitchNVDECPark *park, const TegraNVDECBlock &block, 
         return;
     }
     park->parked[park->count++] = {block, map};
+#if SWITCH_NVDEC_PROBES
     if (park->count > park->most)
         park->most = park->count;
+#endif
 }
 
 void switch_nvdec_park_drop(SwitchNVDECPark *park, bool returnMemory)

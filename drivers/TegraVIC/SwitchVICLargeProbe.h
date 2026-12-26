@@ -11,6 +11,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "SwitchVICProbeCommon.h"
 #include "TegraVICConfig.h"
 #include "../TegraGM20B/TegraGM20BLayout.h"
 
@@ -237,13 +238,7 @@ inline uint32_t rgbOf(uint32_t bx, uint32_t by)
 
 inline uint32_t distance(uint32_t a, uint32_t b)
 {
-    uint32_t most = 0;
-    for (uint32_t shift = 0; shift < 32; shift += 8) {
-        const uint32_t p = (a >> shift) & 0xff, q = (b >> shift) & 0xff;
-        const uint32_t d = p > q ? p - q : q - p;
-        most = d > most ? d : most;
-    }
-    return most;
+    return switch_vic_probe_pixel_distance(a, b);
 }
 
 inline void compare(const uint8_t *bytes, const Case &c, SwitchVICLargeResult *r)
@@ -306,12 +301,7 @@ inline bool clean(const SwitchVICLargeResult &r)
 
 inline void summarise(SwitchVICLargeProbeReply *reply)
 {
-    reply->cleanCases = 0;
-    for (uint32_t i = 0; i < reply->count; i++) {
-        if (clean(reply->results[i]))
-            reply->cleanCases |= 1u << i;
-    }
-    reply->controlsClean = reply->cleanCases & 1u;
+    switch_vic_probe_summarise(reply, 1u, clean);
 }
 
 }  // namespace switch_vic_large_probe

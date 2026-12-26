@@ -111,14 +111,12 @@ impl ShaderModel for ShaderModel50 {
         false
     }
 
-    // nv50_ir's GM107 scheduler (SchedDataCalculatorGM107::setDelay) and
-    // UAM's, which compiles for GM20B, stall 13 after a branch-class op and 15
-    // after EXIT, BAR and MEMBAR, with no NOP behind either. CCTL and OUT keep
-    // the 15 they had as 13 and a NOP of 2.
+    // Maxwell BRA resolves its target in 5 cycles; SSY/SYNC/BRK/PBK/CONT/PCNT/KILL
+    // stall 13 and EXIT/BAR/MEMBAR/CCTL/OUT stall 15, with no trailing NOP.
     fn exec_latency(&self, op: &Op) -> u32 {
         match op {
-            Op::Bra(_)
-            | Op::SSy(_)
+            Op::Bra(_) => 5,
+            Op::SSy(_)
             | Op::Sync(_)
             | Op::Brk(_)
             | Op::PBk(_)
@@ -606,6 +604,28 @@ impl SM50Op for OpFFma {
 
         match &self.srcs[2].src_ref {
             SrcRef::Zero | SrcRef::Reg(_) => {
+                if let SrcRef::Imm32(mut imm32) = self.srcs[1].src_ref {
+                    if (imm32 & 0xfff) != 0 {
+                        assert!(
+                            self.dst.as_reg() == self.srcs[2].src_ref.as_reg()
+                        );
+                        assert!(self.rnd_mode == FRndMode::NearestEven);
+                        if self.srcs[1].src_mod.has_fneg() {
+                            imm32 ^= 0x8000_0000;
+                        }
+                        e.set_opcode(0x0c00);
+                        e.set_dst(&self.dst);
+                        e.set_reg_src_ref(8..16, &self.srcs[0].src_ref);
+                        e.set_src_imm32(20..52, imm32);
+                        e.set_bit(52, false);
+                        e.set_bit(53, self.ftz);
+                        e.set_bit(54, self.dnz);
+                        e.set_bit(55, self.saturate);
+                        e.set_bit(56, self.srcs[0].src_mod.has_fneg());
+                        e.set_bit(57, fneg_src2);
+                        return;
+                    }
+                }
                 match &self.srcs[1].src_ref {
                     SrcRef::Zero | SrcRef::Reg(_) => {
                         e.set_opcode(0x5980);
@@ -613,10 +633,6 @@ impl SM50Op for OpFFma {
                     }
                     SrcRef::Imm32(imm32) => {
                         e.set_opcode(0x3280);
-
-                        // Technically, ffma also supports a 32-bit immediate,
-                        // but only in the case where the destination is the
-                        // same as src2.  We don't support that right now.
                         e.set_src_imm_f20(20..39, 56, *imm32);
                     }
                     SrcRef::CBuf(cb) => {
@@ -754,16 +770,49 @@ impl SM50Op for OpFMul {
     }
 }
 
-// ios-on-switch-lmao: SM53's (GM20B's) packed half ALU in its register form, the fields as the Switch emulators decode
-// shipped GM20B code: Ryujinx (MIT, Ryujinx.Graphics.Shader/Decoders InstTable.cs and InstDecoders.cs: Hadd2R, Hmul2R,
-// Hfma2R) and Eden's shader_recompiler (maxwell.inc, translate/impl/half_floating_point_*.cpp) agree on every bit used
-// here. Every source is a register: the cbuf forms read their operand as one f32, and the immediate forms carry only the
-// top ten bits of each half.
+// SM53's packed half ALU (register and 10-bit half2 immediate forms; cbuf
+// forms on SM53 hardwire Swizzle::F32 and cannot read packed f16x2).
 fn sm53_half_swizzle(src: &Src) -> u8 {
     match src.src_swizzle {
         SrcSwizzle::None => 0, // H1_H0
         SrcSwizzle::Xx => 2,   // H0_H0
         SrcSwizzle::Yy => 3,   // H1_H1
+    }
+}
+
+pub(crate) fn sm53_half_imm10(src: &Src) -> Option<(u16, u16)> {
+    let SrcRef::Imm32(v) = src.src_ref else {
+        return None;
+    };
+    let (mut lo, mut hi) = match src.src_swizzle {
+        SrcSwizzle::None => ((v & 0xffff) as u16, (v >> 16) as u16),
+        SrcSwizzle::Xx => {
+            let h = (v & 0xffff) as u16;
+            (h, h)
+        }
+        SrcSwizzle::Yy => {
+            let h = (v >> 16) as u16;
+            (h, h)
+        }
+    };
+    if src.src_mod.has_fabs() {
+        lo &= 0x7fff;
+        hi &= 0x7fff;
+    }
+    if src.src_mod.has_fneg() {
+        lo ^= 0x8000;
+        hi ^= 0x8000;
+    }
+    ((lo & 0x003f) == 0 && (hi & 0x003f) == 0).then_some((lo, hi))
+}
+
+impl SM50Encoder<'_> {
+    fn set_sm53_half_imm10(&mut self, lo: u16, hi: u16) {
+        assert!((lo & 0x003f) == 0 && (hi & 0x003f) == 0);
+        self.set_field(20..29, (lo >> 6) & 0x1ff);
+        self.set_bit(29, (lo >> 15) != 0);
+        self.set_field(30..39, (hi >> 6) & 0x1ff);
+        self.set_bit(56, (hi >> 15) != 0);
     }
 }
 
@@ -777,23 +826,58 @@ fn sm53_half_fmz(ftz: bool, dnz: bool) -> u8 {
     }
 }
 
-fn sm53_half_legalize(b: &mut LegalizeBuilder, srcs: &mut [Src], abs: bool) {
-    for src in srcs.iter_mut() {
-        if !abs {
+fn sm53_half_legalize(
+    b: &mut LegalizeBuilder,
+    srcs: &mut [Src],
+    abs: bool,
+    allow_commute_imm10: bool,
+) {
+    if !abs {
+        for src in srcs.iter_mut() {
             b.copy_alu_src_if_fabs(src, RegFile::GPR, SrcType::F16v2);
         }
+    }
+    if allow_commute_imm10
+        && sm53_half_imm10(&srcs[0]).is_some()
+        && sm53_half_imm10(&srcs[1]).is_none()
+    {
+        srcs.swap(0, 1);
+    }
+    b.copy_alu_src_if_not_reg(&mut srcs[0], RegFile::GPR, SrcType::F16v2);
+    if sm53_half_imm10(&srcs[1]).is_none() {
+        b.copy_alu_src_if_not_reg(&mut srcs[1], RegFile::GPR, SrcType::F16v2);
+    }
+    for src in srcs[2..].iter_mut() {
         b.copy_alu_src_if_not_reg(src, RegFile::GPR, SrcType::F16v2);
     }
 }
 
 impl SM50Op for OpHAdd2 {
     fn legalize(&mut self, b: &mut LegalizeBuilder) {
-        sm53_half_legalize(b, &mut self.srcs, true);
+        sm53_half_legalize(b, &mut self.srcs, true, !self.a_f32);
     }
 
     fn encode(&self, e: &mut SM50Encoder<'_>) {
         assert!(e.sm.sm() >= 53);
         let [a, b] = &self.srcs;
+        if let Some((lo, hi)) = sm53_half_imm10(b) {
+            e.set_opcode(0x7a00);
+            e.set_dst(&self.dst);
+            e.set_reg_src_ref(8..16, &a.src_ref);
+            e.set_sm53_half_imm10(lo, hi);
+            e.set_bit(39, self.ftz);
+            e.set_bit(43, a.src_mod.has_fneg());
+            e.set_bit(44, a.src_mod.has_fabs());
+            if self.a_f32 {
+                assert!(a.src_swizzle.is_none());
+                e.set_field(47..49, 1_u8);
+            } else {
+                e.set_field(47..49, sm53_half_swizzle(a));
+            }
+            e.set_field(49..51, u8::from(self.f32));
+            e.set_bit(52, self.saturate);
+            return;
+        }
         e.set_opcode(0x5d10);
         e.set_dst(&self.dst);
         e.set_reg_src_ref(8..16, &a.src_ref);
@@ -817,12 +901,28 @@ impl SM50Op for OpHAdd2 {
 
 impl SM50Op for OpHMul2 {
     fn legalize(&mut self, b: &mut LegalizeBuilder) {
-        sm53_half_legalize(b, &mut self.srcs, true);
+        sm53_half_legalize(b, &mut self.srcs, true, true);
     }
 
     fn encode(&self, e: &mut SM50Encoder<'_>) {
         assert!(e.sm.sm() >= 53);
         let [a, b] = &self.srcs;
+        if let Some((mut lo, mut hi)) = sm53_half_imm10(b) {
+            if a.src_mod.has_fneg() {
+                lo ^= 0x8000;
+                hi ^= 0x8000;
+            }
+            e.set_opcode(0x7800);
+            e.set_dst(&self.dst);
+            e.set_reg_src_ref(8..16, &a.src_ref);
+            e.set_sm53_half_imm10(lo, hi);
+            e.set_field(39..41, sm53_half_fmz(self.ftz, self.dnz));
+            e.set_bit(44, a.src_mod.has_fabs());
+            e.set_field(47..49, sm53_half_swizzle(a));
+            e.set_field(49..51, 0_u8);
+            e.set_bit(52, self.saturate);
+            return;
+        }
         e.set_opcode(0x5d08);
         e.set_dst(&self.dst);
         e.set_reg_src_ref(8..16, &a.src_ref);
@@ -841,13 +941,31 @@ impl SM50Op for OpHMul2 {
 
 impl SM50Op for OpHFma2 {
     fn legalize(&mut self, b: &mut LegalizeBuilder) {
-        sm53_half_legalize(b, &mut self.srcs, false);
+        sm53_half_legalize(b, &mut self.srcs, false, true);
     }
 
     fn encode(&self, e: &mut SM50Encoder<'_>) {
         assert!(e.sm.sm() >= 53);
         let [a, b, c] = &self.srcs;
         assert!(!a.src_mod.has_fabs() && !b.src_mod.has_fabs() && !c.src_mod.has_fabs());
+        if let Some((mut lo, mut hi)) = sm53_half_imm10(b) {
+            if a.src_mod.has_fneg() {
+                lo ^= 0x8000;
+                hi ^= 0x8000;
+            }
+            e.set_opcode(0x7000);
+            e.set_dst(&self.dst);
+            e.set_reg_src_ref(8..16, &a.src_ref);
+            e.set_sm53_half_imm10(lo, hi);
+            e.set_reg_src_ref(39..47, &c.src_ref);
+            e.set_field(47..49, sm53_half_swizzle(a));
+            e.set_field(49..51, u8::from(self.f32));
+            e.set_bit(51, c.src_mod.has_fneg());
+            e.set_bit(52, self.saturate);
+            e.set_field(53..55, sm53_half_swizzle(c));
+            e.set_field(57..59, sm53_half_fmz(self.ftz, self.dnz));
+            return;
+        }
         e.set_opcode(0x5d00);
         e.set_dst(&self.dst);
         e.set_reg_src_ref(8..16, &a.src_ref);
@@ -3506,6 +3624,7 @@ macro_rules! sm50_op_match {
             Op::IMul($x) => $y,
             Op::Xmad($x) => $y,
             Op::Lop3($x) => $y,
+            Op::HSet2($x) => $y,
             Op::HSetP2($x) => $y,
             Op::IAdd3($x) => $y,
             Op::Lea($x) => $y,
@@ -3553,6 +3672,312 @@ impl SM50Op for Op {
     }
     fn encode(&self, e: &mut SM50Encoder<'_>) {
         sm50_op_match!(self, |op| op.encode(e));
+    }
+}
+
+fn gpr_set_insert(bits: &mut [u64; 4], reg: RegRef) {
+    if reg.file() != RegFile::GPR {
+        return;
+    }
+    for c in 0..u32::from(reg.comps()) {
+        let idx = reg.base_idx() + c;
+        if idx < 255 {
+            bits[(idx / 64) as usize] |= 1_u64 << (idx % 64);
+        }
+    }
+}
+
+fn gpr_set_remove(bits: &mut [u64; 4], reg: RegRef) {
+    if reg.file() != RegFile::GPR {
+        return;
+    }
+    for c in 0..u32::from(reg.comps()) {
+        let idx = reg.base_idx() + c;
+        if idx < 255 {
+            bits[(idx / 64) as usize] &= !(1_u64 << (idx % 64));
+        }
+    }
+}
+
+fn gpr_set_contains(bits: &[u64; 4], idx: u32) -> bool {
+    idx < 255 && ((bits[(idx / 64) as usize] >> (idx % 64)) & 1) != 0
+}
+
+fn gpr_reg_touches(reg: RegRef, idx: u32) -> bool {
+    reg.file() == RegFile::GPR
+        && idx >= reg.base_idx()
+        && idx < reg.base_idx() + u32::from(reg.comps())
+}
+
+fn exit_live_gprs(info: &ShaderInfo) -> [u64; 4] {
+    let mut live = [0_u64; 4];
+    match &info.io {
+        ShaderIoInfo::Fragment(fs) => {
+            let mut n_outs: u32 = 0;
+            for i in 0..8 {
+                if fs.writes_color & (0xf << (i * 4)) != 0 {
+                    n_outs += 4;
+                }
+            }
+            if fs.writes_sample_mask || fs.writes_depth {
+                n_outs += 2;
+            }
+            for r in 0..n_outs {
+                live[(r / 64) as usize] |= 1_u64 << (r % 64);
+            }
+        }
+        ShaderIoInfo::None => {}
+        _ => {
+            if matches!(info.stage, ShaderStageInfo::Geometry(_)) {
+                live[0] |= 1;
+            }
+        }
+    }
+    live
+}
+
+fn block_ends_with_exit(b: &BasicBlock) -> bool {
+    b.instrs
+        .last()
+        .is_some_and(|i| i.pred.is_true() && matches!(i.op, Op::Exit(_)))
+}
+
+fn compute_gpr_live_out(f: &Function, exit_live: [u64; 4]) -> Vec<[u64; 4]> {
+    let n = f.blocks.len();
+    let mut use_set = vec![[0_u64; 4]; n];
+    let mut def_set = vec![[0_u64; 4]; n];
+
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut live = [0_u64; 4];
+        for instr in b.instrs.iter().rev() {
+            if instr.pred.is_true() {
+                for dst in instr.dsts() {
+                    if let Dst::Reg(r) = dst {
+                        gpr_set_remove(&mut live, *r);
+                        gpr_set_insert(&mut def_set[bi], *r);
+                    }
+                }
+            }
+            if matches!(instr.op, Op::Exit(_)) {
+                if instr.pred.is_true() {
+                    live = exit_live;
+                    def_set[bi] = [u64::MAX; 4];
+                } else {
+                    for w in 0..4 {
+                        live[w] |= exit_live[w];
+                    }
+                }
+            } else {
+                for src in instr.srcs() {
+                    if let SrcRef::Reg(r) = src.src_ref {
+                        gpr_set_insert(&mut live, r);
+                    }
+                }
+            }
+        }
+        use_set[bi] = live;
+    }
+
+    let mut live_in = vec![[0_u64; 4]; n];
+    let mut live_out = vec![[0_u64; 4]; n];
+    for bi in 0..n {
+        if f.blocks.succ_indices(bi).is_empty()
+            && !block_ends_with_exit(&f.blocks[bi])
+        {
+            live_out[bi] = [u64::MAX; 4];
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n).rev() {
+            let mut out = if f.blocks.succ_indices(bi).is_empty()
+                && !block_ends_with_exit(&f.blocks[bi])
+            {
+                [u64::MAX; 4]
+            } else {
+                [0_u64; 4]
+            };
+            for &succ in f.blocks.succ_indices(bi) {
+                for w in 0..4 {
+                    out[w] |= live_in[succ][w];
+                }
+            }
+            let mut inp = [0_u64; 4];
+            for w in 0..4 {
+                inp[w] = use_set[bi][w] | (out[w] & !def_set[bi][w]);
+            }
+            if out != live_out[bi] || inp != live_in[bi] {
+                live_out[bi] = out;
+                live_in[bi] = inp;
+                changed = true;
+            }
+        }
+    }
+    live_out
+}
+
+impl Shader<'_> {
+    /// Post-RA SM50/SM53 peephole: folds dead `MOV32I rTmp, imm32` feeding
+    /// tied-accumulator `FFMA rD, rA, rTmp, rD` into `FFMA32I rD, rA, imm32`.
+    pub fn opt_sm50_ffma32i(&mut self) -> usize {
+        if self.sm.sm() >= 70 {
+            return 0;
+        }
+        let exit_live = exit_live_gprs(&self.info);
+        let mut folded = 0;
+        for f in &mut self.functions {
+            let live_out = compute_gpr_live_out(f, exit_live);
+            for (bi, b) in f.blocks.iter_mut().enumerate() {
+                let len = b.instrs.len();
+                let mut dead = vec![false; len];
+
+                for mov_ip in 0..len {
+                    if dead[mov_ip] || !b.instrs[mov_ip].pred.is_true() {
+                        continue;
+                    }
+                    let Op::Mov(mov) = &b.instrs[mov_ip].op else {
+                        continue;
+                    };
+                    if mov.quad_lanes != 0xf || !mov.src.is_unmodified() {
+                        continue;
+                    }
+                    let (Dst::Reg(tmp_reg), SrcRef::Imm32(imm)) =
+                        (&mov.dst, &mov.src.src_ref)
+                    else {
+                        continue;
+                    };
+                    let imm = *imm;
+                    if tmp_reg.file() != RegFile::GPR
+                        || tmp_reg.comps() != 1
+                        || tmp_reg.base_idx() >= 255
+                    {
+                        continue;
+                    }
+                    let tmp_idx = tmp_reg.base_idx();
+
+                    let mut targets: Vec<(usize, bool)> = Vec::new();
+                    let mut redefined = false;
+                    let mut can_fold = true;
+
+                    for j in (mov_ip + 1)..len {
+                        if dead[j] {
+                            continue;
+                        }
+                        let instr = &b.instrs[j];
+                        if matches!(instr.op, Op::Exit(_)) {
+                            if gpr_set_contains(&exit_live, tmp_idx) {
+                                can_fold = false;
+                                break;
+                            }
+                            if instr.pred.is_true() {
+                                redefined = true;
+                                break;
+                            }
+                            continue;
+                        }
+
+                        let mut reads_tmp = false;
+                        for src in instr.srcs() {
+                            if let SrcRef::Reg(r) = src.src_ref {
+                                if gpr_reg_touches(r, tmp_idx) {
+                                    reads_tmp = true;
+                                }
+                            }
+                        }
+
+                        if reads_tmp {
+                            let Op::FFma(ffma) = &instr.op else {
+                                can_fold = false;
+                                break;
+                            };
+                            let Dst::Reg(dst_reg) = ffma.dst else {
+                                can_fold = false;
+                                break;
+                            };
+                            if ffma.rnd_mode != FRndMode::NearestEven
+                                || ffma.srcs[0].src_mod.has_fabs()
+                                || ffma.srcs[1].src_mod.has_fabs()
+                                || ffma.srcs[2].src_mod.has_fabs()
+                                || dst_reg.file() != RegFile::GPR
+                                || dst_reg.comps() != 1
+                                || dst_reg.base_idx() >= 255
+                                || dst_reg.base_idx() == tmp_idx
+                                || ffma.srcs[2].src_ref != SrcRef::Reg(dst_reg)
+                            {
+                                can_fold = false;
+                                break;
+                            }
+                            let is_src0 = ffma.srcs[0].src_ref
+                                == SrcRef::Reg(*tmp_reg);
+                            let is_src1 = ffma.srcs[1].src_ref
+                                == SrcRef::Reg(*tmp_reg);
+                            if is_src0 == is_src1 {
+                                can_fold = false;
+                                break;
+                            }
+                            let other = if is_src0 {
+                                &ffma.srcs[1].src_ref
+                            } else {
+                                &ffma.srcs[0].src_ref
+                            };
+                            if !matches!(other, SrcRef::Reg(_) | SrcRef::Zero) {
+                                can_fold = false;
+                                break;
+                            }
+                            targets.push((j, is_src0));
+                        }
+
+                        let mut writes_tmp = false;
+                        for dst in instr.dsts() {
+                            if let Dst::Reg(r) = dst {
+                                if gpr_reg_touches(*r, tmp_idx) {
+                                    writes_tmp = true;
+                                }
+                            }
+                        }
+                        if writes_tmp {
+                            if instr.pred.is_true() {
+                                redefined = true;
+                                break;
+                            } else {
+                                can_fold = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !can_fold || targets.is_empty() {
+                        continue;
+                    }
+                    if !redefined && gpr_set_contains(&live_out[bi], tmp_idx) {
+                        continue;
+                    }
+
+                    for (j, swap_mul) in targets {
+                        if let Op::FFma(ffma) = &mut b.instrs[j].op {
+                            if swap_mul {
+                                ffma.srcs.swap(0, 1);
+                            }
+                            ffma.srcs[1].src_ref = SrcRef::Imm32(imm);
+                            folded += 1;
+                        }
+                    }
+                    dead[mov_ip] = true;
+                }
+
+                if dead.iter().any(|&d| d) {
+                    let mut idx = 0;
+                    b.instrs.retain(|_| {
+                        let keep = !dead[idx];
+                        idx += 1;
+                        keep
+                    });
+                }
+            }
+        }
+        folded
     }
 }
 

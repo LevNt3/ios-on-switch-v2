@@ -3,7 +3,7 @@
 
 load("@rules_python//python:py_binary.bzl", "py_binary")
 load("//bazel/lint:defs.bzl", "lint_files")
-load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_genrule")
+load("//third_party/mesa/bazel:defs.bzl", "MESA_LINT_EXCLUDE", "MESA_PY_DEPS", "mesa_args", "mesa_cc_library", "mesa_codegen")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -31,6 +31,7 @@ filegroup(
 
 mesa_cc_library(
     name = "vtn",
+    headers = "//third_party/mesa:headers_nir",
     c_args = mesa_args(
         "c",
         extra = [
@@ -88,47 +89,44 @@ mesa_cc_library(
     ],
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "spirv_info_h",
-    srcs = [
-        "spirv.core.grammar.json",
+    srcs = ["spirv.core.grammar.json"],
+    args = [
+        "--json",
+        "{in:spirv.core.grammar.json}",
+        "--out-h",
+        "{out:spirv_info.h}",
+        "--out-c",
+        "{out:spirv_info.c}",
     ],
     outs = [
         "spirv_info.c",
         "spirv_info.h",
     ],
-    cmd = "$(execpath :spirv_info_gen) --json $(execpath spirv.core.grammar.json) --out-h $(execpath spirv_info.h) --out-c $(execpath spirv_info.c)",
-    tools = [
-        ":spirv_info_gen",
-    ],
+    tool = ":spirv_info_gen",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vtn_gather_types_c_gen",
-    srcs = [
-        "spirv.core.grammar.json",
+    srcs = ["spirv.core.grammar.json"],
+    args = [
+        "{in:spirv.core.grammar.json}",
+        "{out:vtn_gather_types.c}",
     ],
-    outs = [
-        "vtn_gather_types.c",
-    ],
-    cmd = "$(execpath :vtn_gather_types_c) $(execpath spirv.core.grammar.json) $(execpath vtn_gather_types.c)",
-    tools = [
-        ":vtn_gather_types_c",
-    ],
+    outs = ["vtn_gather_types.c"],
+    tool = ":vtn_gather_types_c",
 )
 
-mesa_genrule(
+mesa_codegen(
     name = "vtn_generator_ids_h_gen",
-    srcs = [
-        "spir-v.xml",
+    srcs = ["spir-v.xml"],
+    args = [
+        "{in:spir-v.xml}",
+        "{out:vtn_generator_ids.h}",
     ],
-    outs = [
-        "vtn_generator_ids.h",
-    ],
-    cmd = "$(execpath :vtn_generator_ids_h) $(execpath spir-v.xml) $(execpath vtn_generator_ids.h)",
-    tools = [
-        ":vtn_generator_ids_h",
-    ],
+    outs = ["vtn_generator_ids.h"],
+    tool = ":vtn_generator_ids_h",
 )
 
 py_binary(

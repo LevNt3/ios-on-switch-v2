@@ -328,7 +328,7 @@ int switch_pack_test_sleep(IOLock *lock, void *, int interruptible)
 			++gModel.unintSleepers;
 		gModel.cv.notify_all();
 	}
-	lock->cv.wait(held);
+	lock->changed.wait(held);
 	{
 		std::lock_guard<std::mutex> g(gModel.mu);
 		--gModel.sleepers;

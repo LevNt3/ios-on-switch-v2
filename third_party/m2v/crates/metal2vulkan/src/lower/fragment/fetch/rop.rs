@@ -19,9 +19,11 @@ pub(super) const WORDS: u64 = 400;
 
 /// The device's blend `view` computes in the shader, where it does.
 pub(super) fn rop_of(view: &StorageView) -> Option<RopBlend> {
-    view.blend
-        .filter(|_| view.rop)
-        .and_then(|eq| RopBlend::of(&eq, view.format).ok())
+    view.blend.filter(|_| view.rop).and_then(|eq| {
+        RopBlend::of(&eq, view.format)
+            .ok()
+            .map(|b| b.with_native_target(view.native_target))
+    })
 }
 
 fn vec4_f32() -> Form {

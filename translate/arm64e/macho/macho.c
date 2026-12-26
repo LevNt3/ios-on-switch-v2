@@ -5,6 +5,7 @@
  * segment's file offset and address share their 4 KB phase, so the words are the same).
  */
 #include "macho.h"
+#include "macho_util.h"
 #include "stub_split.h"
 
 #include <stdarg.h>
@@ -12,40 +13,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint16_t rd16(const uint8_t *p)
-{
-    uint16_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
+#define rd16 a64x_rd16
+#define rd32 a64x_rd32
+#define rd64 a64x_rd64
+#define be32 a64x_be32
+#define be64 a64x_be64
+#define fail a64x_fail
 
-static uint32_t rd32(const uint8_t *p)
-{
-    uint32_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint64_t rd64(const uint8_t *p)
-{
-    uint64_t v;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static uint32_t be32(const uint8_t *p)
-{
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | (uint32_t)p[3];
-}
-
-static uint64_t be64(const uint8_t *p)
-{
-    return (uint64_t)be32(p) << 32 | be32(p + 4);
-}
-
-static int fail(char *err, size_t errlen, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
-
-static int fail(char *err, size_t errlen, const char *fmt, ...)
+int a64x_fail(char *err, size_t errlen, const char *fmt, ...)
 {
     if (err && errlen) {
         va_list ap;
@@ -54,6 +29,109 @@ static int fail(char *err, size_t errlen, const char *fmt, ...)
         va_end(ap);
     }
     return -1;
+}
+
+uint64_t a64x_read_dwarf_enc(const uint8_t **pp, const uint8_t *end, uint8_t enc, bool *ok)
+{
+    const uint8_t *p = *pp;
+    uint64_t v = 0;
+    int sh = 0;
+    switch (enc & 0x0F) {
+    case 0x01:
+    case 0x09:
+        for (;;) {
+            if (p >= end || sh >= 64) {
+                *ok = false;
+                return 0;
+            }
+            uint8_t b = *p++;
+            if (sh == 63 && (b & 0x7E)) {
+                *ok = false;
+                return 0;
+            }
+            v |= (uint64_t)(b & 0x7Fu) << sh;
+            sh += 7;
+            if (!(b & 0x80u)) {
+                if ((enc & 0x0F) == 0x09 && sh < 64 && (b & 0x40u))
+                    v |= ~0ull << sh;
+                break;
+            }
+        }
+        break;
+    case 0x02:
+    case 0x0A:
+        if (end - p < 2) {
+            *ok = false;
+            return 0;
+        }
+        v = rd16(p);
+        if (enc & 8)
+            v = (uint64_t)(int64_t)(int16_t)v;
+        p += 2;
+        break;
+    case 0x03:
+    case 0x0B:
+        if (end - p < 4) {
+            *ok = false;
+            return 0;
+        }
+        v = rd32(p);
+        if (enc & 8)
+            v = (uint64_t)(int64_t)(int32_t)v;
+        p += 4;
+        break;
+    case 0x04:
+    case 0x0C:
+        if (end - p < 8) {
+            *ok = false;
+            return 0;
+        }
+        v = rd64(p);
+        p += 8;
+        break;
+    default:
+        *ok = false;
+        return 0;
+    }
+    *pp = p;
+    return v;
+}
+
+bool a64x_lsda_walk_lpads(const uint8_t *lsda_base, const uint8_t *end, uint64_t fstart, uint64_t lsda_va,
+                          void (*on_lpad)(void *ctx, uint64_t va), void *ctx)
+{
+    if (!lsda_base || end - lsda_base < 4)
+        return false;
+    const uint8_t *p = lsda_base;
+    bool ok = true;
+    uint8_t lpenc = *p++;
+    uint64_t lpstart = fstart;
+    if (lpenc != 0xFF) {
+        uint64_t field_va = lsda_va + (uint64_t)(p - lsda_base);
+        uint64_t val = a64x_read_dwarf_enc(&p, end, lpenc, &ok);
+        lpstart = (lpenc & 0x70) == 0x10 ? field_va + val : val;
+    }
+    if (!ok || p >= end)
+        return false;
+    uint8_t ttenc = *p++;
+    if (ttenc != 0xFF)
+        (void)a64x_read_dwarf_enc(&p, end, 0x01, &ok);
+    if (!ok || p >= end)
+        return false;
+    uint8_t csenc = *p++;
+    uint64_t cslen = a64x_read_dwarf_enc(&p, end, 0x01, &ok);
+    if (!ok || cslen > (uint64_t)(end - p))
+        return false;
+    const uint8_t *cs_end = p + cslen;
+    while (ok && p < cs_end) {
+        (void)a64x_read_dwarf_enc(&p, cs_end, csenc, &ok);
+        (void)a64x_read_dwarf_enc(&p, cs_end, csenc, &ok);
+        uint64_t lp = a64x_read_dwarf_enc(&p, cs_end, csenc, &ok);
+        (void)a64x_read_dwarf_enc(&p, cs_end, 0x01, &ok);
+        if (ok && lp)
+            on_lpad(ctx, lpstart + lp);
+    }
+    return ok;
 }
 
 static int name16(const uint8_t *p, const char *name)
@@ -216,22 +294,7 @@ int a64x_macho_parse(const uint8_t *base, size_t size, struct a64x_macho *m, cha
             uint64_t addr = m->text_vmaddr;
             for (uint32_t q = 0; q < m->fs_size;) {
                 uint64_t v = 0;
-                int sh = 0;
-                bool ok = false;
-                while (q < m->fs_size) {
-                    uint8_t b = buf[q++];
-                    if (sh == 63 && b > 1u)
-                        break;
-                    v |= (uint64_t)(b & 0x7Fu) << sh;
-                    if (!(b & 0x80u)) {
-                        ok = true;
-                        break;
-                    }
-                    if (sh >= 63)
-                        break;
-                    sh += 7;
-                }
-                if (!ok || !v || v > UINT64_MAX - addr)
+                if (!a64x_read_uleb128(buf, m->fs_size, &q, &v) || !v || v > UINT64_MAX - addr)
                     break;
                 addr += v;
                 if ((addr & 3u) == 0u) {
@@ -366,22 +429,7 @@ static int find_islands(const struct a64x_macho *m, struct a64x_image_xlate *x, 
         uint64_t addr = m->text_vmaddr;
         for (uint32_t q = 0; q < m->fs_size;) {
             uint64_t v = 0;
-            int sh = 0;
-            bool ok = false;
-            while (q < m->fs_size) {
-                uint8_t b = buf[q++];
-                if (sh == 63 && b > 1u)
-                    break;
-                v |= (uint64_t)(b & 0x7Fu) << sh;
-                if (!(b & 0x80u)) {
-                    ok = true;
-                    break;
-                }
-                if (sh >= 63)
-                    break;
-                sh += 7;
-            }
-            if (!ok || !v || v > UINT64_MAX - addr)
+            if (!a64x_read_uleb128(buf, m->fs_size, &q, &v) || !v || v > UINT64_MAX - addr)
                 break;
             addr += v;
             if (addr >= m->exec_vmaddr) {

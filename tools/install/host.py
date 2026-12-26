@@ -6,11 +6,14 @@ hdiutil, ditto, fsck_apfs, sw_vers, sync. Each run checks they exist and logs `s
 
 import concurrent.futures
 import datetime
+import errno
+import fcntl
 import os
 import plistlib
 import pty
 import re
 import selectors
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -55,6 +58,16 @@ class Log:
             '{} {}\n'.format(datetime.datetime.now().isoformat(timespec='seconds'), ' '.join(str(p) for p in parts))
         )
         self.file.flush()
+
+
+class MemoryLog:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def __call__(self, *parts: object) -> None:
+        self.lines.append(' '.join(map(str, parts)))
+
+    quiet = __call__
 
 
 def check_tools(log: Log) -> str:
@@ -302,6 +315,23 @@ def python() -> str:
 
 
 CHUNK = 8 << 20
+F_PREALLOCATE, F_ALLOCATECONTIG, F_ALLOCATEALL, F_PEOFPOSMODE = 42, 0x2, 0x4, 3
+FSTORE_STRUCT = struct.Struct('<Iiqqq')
+
+
+def _preallocate_contiguous(fd: int, size: int) -> None:
+    if sys.platform != 'darwin' or size <= 0:
+        return
+    aligned = ((size + 4095) // 4096) * 4096
+    for flags in (F_ALLOCATECONTIG | F_ALLOCATEALL, F_ALLOCATEALL):
+        try:
+            fcntl.fcntl(fd, F_PREALLOCATE, FSTORE_STRUCT.pack(flags, F_PEOFPOSMODE, 0, aligned, 0))
+        except OSError as error:
+            if error.errno in (errno.ENOSPC, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                continue
+            return
+        else:
+            return
 
 
 def copy_parallel(src: int, src_offset: int, dst: int, dst_offset: int, size: int) -> None:
@@ -335,6 +365,7 @@ def copy_file_parallel(source: str | os.PathLike, target: str | os.PathLike) -> 
     try:
         dst = os.open(target, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
+            _preallocate_contiguous(dst, size)
             os.ftruncate(dst, size)
             copy_parallel(src, 0, dst, 0, size)
             os.fsync(dst)

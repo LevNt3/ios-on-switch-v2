@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <mutex>
@@ -115,15 +116,20 @@ TEST_F(SwitchCAR, PowerUpReleasesTheMemoryClientLast)
                         }));
 }
 
-// Clamp removal is done when REMOVE_CLAMPING_CMD's own bit reads 0 (Tegra X1 TRM 12.6.14); one that never clears runs
-// the power-up to its end and fails.
-TEST_F(SwitchCAR, PowerUpWithClampsStuckRunsToItsEndAndFails)
+TEST_F(SwitchCAR, PowerUpWithClampsStuckAbortsAndPowersDown)
 {
     gModel.clampsStuck = true;
-    EXPECT_FALSE(switch_pmc_power_up(20, 156, 156, nullptr));
+    const switch_pmc_mc_client client = {0x200, 1u << 19, [](uint32_t, uint32_t, bool) {
+                                             ADD_FAILURE() << "hot_reset must not run when unclamping failed";
+                                         }};
+    EXPECT_FALSE(switch_pmc_power_up(20, 156, 156, &client));
+    EXPECT_FALSE(switch_pmc_partition_is_on(20));
     const auto done = writes();
     ASSERT_FALSE(done.empty());
-    EXPECT_EQ(done.back(), (std::pair<uintptr_t, uint32_t>{kCar + 0x43c, 1u << 28}));
+    for (const auto &[address, value] : done) {
+        (void)value;
+        EXPECT_NE(address, kCar + 0x43c);
+    }
 }
 
 // PCX is partition 3 but REMOVE_CLAMPING_CMD bit 4 (Tegra X1 TRM 12.6.14, p.467), for the write and the wait alike.
@@ -176,6 +182,39 @@ TEST_F(SwitchCAR, ConcurrentTogglesNeverCollide)
     for (auto &thread : threads)
         thread.join();
     EXPECT_EQ(gModel.collisions, 0);
+}
+
+TEST_F(SwitchCAR, ConcurrentSamePartitionPowerOnTogglesOnce)
+{
+    for (int round = 0; round < 100; ++round) {
+        reset();
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> threads;
+        threads.reserve(4);
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                EXPECT_TRUE(switch_pmc_partition_on(5));
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto &thread : threads)
+            thread.join();
+        EXPECT_EQ(gModel.collisions, 0);
+        EXPECT_TRUE(switch_pmc_partition_is_on(5));
+        int toggleWrites = 0;
+        for (const auto &[address, value] : writes()) {
+            (void)value;
+            if (address == kPmc + kToggle)
+                ++toggleWrites;
+        }
+        EXPECT_EQ(toggleWrites, 1) << round;
+    }
 }
 
 // Each IO deep power-down request is preceded by DPD_SAMPLE (Tegra X1 TRM 12.6.111) and the sample released after it.

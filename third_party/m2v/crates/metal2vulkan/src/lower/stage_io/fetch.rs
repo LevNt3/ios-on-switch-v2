@@ -310,6 +310,9 @@ pub enum Step {
         rate: u32,
         base: Option<Base>,
     },
+    /// Per-instance step under `AmplificationDraws::instanced`: divides the real instance id
+    /// (`base + (InstanceIndex - base) / amp_count`) by `rate`.
+    InstancedPerInstance { rate: u32 },
     /// The attribute's offset alone.
     Constant,
     /// A kernel stage-in step by thread position in the grid on `axis` (0 `x`, 1 `y`): the stage-in
@@ -415,6 +418,7 @@ impl PulledRead {
             | Step::PerInstance { .. }
             | Step::Constant
             | Step::CapturedVertex => 0,
+            Step::InstancedPerInstance { .. } => 48,
         };
         self.encoding.leaf().cost() + 4 * lane + 160 + element
     }
@@ -471,12 +475,11 @@ pub(super) fn select(
     if let (VertexStepFunction::PerVertex, Some(ty)) = (step_function, captured) {
         super::plan::captured_index(cx, ty)?;
     }
-    let sp = &mut cx.families.stage_io;
     let step = match step_function {
         VertexStepFunction::PerVertex if captured.is_some() => Step::CapturedVertex,
         VertexStepFunction::PerVertex => Step::PerVertex {
             index: builtin(
-                sp,
+                &mut cx.families.stage_io,
                 crate::spv::BuiltIn::VertexIndex,
                 IoDir::Input,
                 Shape::U32,
@@ -489,30 +492,36 @@ pub(super) fn select(
                     step_rate,
                 }));
             }
-            let index = builtin(
-                sp,
-                crate::spv::BuiltIn::InstanceIndex,
-                IoDir::Input,
-                Shape::U32,
-                StageBuiltin::InstanceIndex,
-            );
-            let base = match (step_rate, draw_parameters) {
-                (1, _) => None,
-                (_, true) => Some(Base::Builtin {
-                    index: builtin(
-                        sp,
-                        crate::spv::BuiltIn::BaseInstance,
-                        IoDir::Input,
-                        Shape::U32,
-                        StageBuiltin::BaseInstance,
-                    ),
-                }),
-                (_, false) => Some(Base::Push),
-            };
-            Step::PerInstance {
-                index,
-                rate: step_rate,
-                base,
+            if cx.inputs.amplification_draws.is_some_and(|d| d.instanced) {
+                super::plan::ensure_instanced_amp(cx);
+                Step::InstancedPerInstance { rate: step_rate }
+            } else {
+                let sp = &mut cx.families.stage_io;
+                let index = builtin(
+                    sp,
+                    crate::spv::BuiltIn::InstanceIndex,
+                    IoDir::Input,
+                    Shape::U32,
+                    StageBuiltin::InstanceIndex,
+                );
+                let base = match (step_rate, draw_parameters) {
+                    (1, _) => None,
+                    (_, true) => Some(Base::Builtin {
+                        index: builtin(
+                            sp,
+                            crate::spv::BuiltIn::BaseInstance,
+                            IoDir::Input,
+                            Shape::U32,
+                            StageBuiltin::BaseInstance,
+                        ),
+                    }),
+                    (_, false) => Some(Base::Push),
+                };
+                Step::PerInstance {
+                    index,
+                    rate: step_rate,
+                    base,
+                }
             }
         }
         VertexStepFunction::Constant => Step::Constant,
@@ -903,6 +912,15 @@ pub(super) fn emit(
                 }
             };
             Some(divided(fb, instance, base, rate)?)
+        }
+        Step::InstancedPerInstance { rate } => {
+            let real_instance = super::instanced_instance_id(cx, fb)?;
+            if rate == 1 {
+                Some(real_instance)
+            } else {
+                let base = super::instanced_base_instance(cx, fb)?;
+                Some(divided(fb, real_instance, base, rate)?)
+            }
         }
         Step::Constant => None,
         Step::CapturedVertex => Some(super::captured_vertex(cx, fb)?),

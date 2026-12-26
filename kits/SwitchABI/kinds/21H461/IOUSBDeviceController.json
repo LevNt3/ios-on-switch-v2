@@ -33,6 +33,7 @@
     "199": "forceReEnumeration",
     "202": "doRemoteWakeGated",
     "204": "handleUSBCableConnect",
+    "205": "handleUSBCableDisconnect",
     "215": "handleControlRequestStateChange",
     "227": "ioGated",
     "233": "getBufferOptions"
@@ -70,7 +71,7 @@
     "opaque200": "0xfffffff00617e294",
     "opaque201": "0xfffffff006187fdc",
     "opaque203": "0xfffffff006188818",
-    "opaque205": "0xfffffff006181f14",
+    "handleUSBCableDisconnect": "0xfffffff006181f14",
     "opaque206": "0xfffffff006181e4c",
     "opaque207": "0xfffffff00617de78",
     "opaque208": "0xfffffff00617de80",

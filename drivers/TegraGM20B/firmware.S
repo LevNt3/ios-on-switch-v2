@@ -19,6 +19,7 @@ Lfw11_name: .asciz "nvidia/gm20b/gr/sw_nonctx.bin"
 Lfw12_name: .asciz "nvidia/gm20b/pmu/desc.bin"
 Lfw13_name: .asciz "nvidia/gm20b/pmu/image.bin"
 Lfw14_name: .asciz "nvidia/gm20b/pmu/sig.bin"
+Lfw15_name: .asciz "nvidia/gm20b/gpu2cde.bin"
     .p2align 8
 Lfw0_start: .incbin "nvidia/gm20b/acr/bl.bin"
 Lfw0_end:
@@ -64,6 +65,9 @@ Lfw13_end:
     .p2align 8
 Lfw14_start: .incbin "nvidia/gm20b/pmu/sig.bin"
 Lfw14_end:
+    .p2align 8
+Lfw15_start: .incbin "nvidia/gm20b/gpu2cde.bin"
+Lfw15_end:
     .p2align 3
     .globl _tegra_gm20b_firmware
 _tegra_gm20b_firmware:
@@ -82,4 +86,5 @@ _tegra_gm20b_firmware:
     .quad Lfw12_name, Lfw12_start, Lfw12_end
     .quad Lfw13_name, Lfw13_start, Lfw13_end
     .quad Lfw14_name, Lfw14_start, Lfw14_end
+    .quad Lfw15_name, Lfw15_start, Lfw15_end
     .quad 0, 0, 0

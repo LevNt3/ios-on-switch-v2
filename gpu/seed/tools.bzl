@@ -5,27 +5,38 @@ The seed's steps take only the tools' files they run (seed_tool_files): a raw pa
 raw/ and MANIFEST.json, which no shader compile reads.
 """
 
-_XCODE = {
-    "_xcode_env": attr.label(default = "@xcode//:xcode.env", allow_single_file = True),
-    "_xcode_identity": attr.label(default = "@xcode//:identity", allow_single_file = True),
-}
+load("@rules_pkg//pkg:mappings.bzl", "pkg_attributes", "pkg_files", "strip_prefix")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 
 _DARWIN = {"requires-darwin": ""}
 
-# The raw sources' Python that the raw build step reads: make_pack.py imports packfile.py at start. Python finds a module
-# beside a script through the script's real path, so an undeclared one still imported in the local sandbox (its inputs
-# are links into the source tree) and failed on a remote worker.
-_METAL_BUILD_MODULES = ["packfile.py"]
+def _ipsw_kind_transition_impl(_settings, attr):
+    return {"//ipsw:kind": attr.kind}
 
-# What make_pack.py build makes (its PACK_TOOLS), each its own output: a step's action reads only the tools it runs
-# (raw_tool_files), so a tool it does not run reruns none of it.
-_PACK_TOOLS = ["directpack", "native-seed", "libmock_iokit.dylib", "own.metallib", "context.log"]
+_ipsw_kind_transition = transition(
+    implementation = _ipsw_kind_transition_impl,
+    inputs = [],
+    outputs = ["//ipsw:kind"],
+)
+
+def _ipsw_tool_impl(ctx):
+    return [DefaultInfo(files = depset([ctx.files.tool[0]]))]
+
+# Re-applies //ipsw:kind after cfg = "exec" clears target-scoped flags, so directpack and native-seed keep canonical
+# exec-rooted output paths across debug/release while still compiling for the selected IPSW kind.
+ipsw_tool = rule(
+    implementation = _ipsw_tool_impl,
+    attrs = {
+        "kind": attr.string(mandatory = True),
+        "tool": attr.label(mandatory = True, allow_single_file = True, cfg = _ipsw_kind_transition),
+    },
+)
 
 SeedToolsInfo = provider(
     doc = "The shader tools' files, each on its own: what a seed step runs, without the rest of the tools.",
     fields = {
         "manifest": "MANIFEST.json (the stack key)",
-        "raw": "the pack's tools, one file each (_PACK_TOOLS)",
+        "raw": "the pack's tools, one file each",
         "raw_dir": "the directory holding them",
     },
 )
@@ -63,57 +74,87 @@ def raw_tool_files(tools, names):
         fail("the raw tools have no " + ", ".join(missing))
     return [found[n] for n in names]
 
-def _pack_build(ctx, name):
-    """The pack generator's tools (pack/make_pack.py build), one file each."""
-    tree = ctx.file.gm20b_generator.dirname.partition("drivers/TegraGM20BMetal/")[0].rstrip("/") or "."
-    raw = [ctx.actions.declare_file(name + "/" + tool) for tool in _PACK_TOOLS]
-    raw_dir = raw[0].dirname
-    args = ctx.actions.args()
-    args.add("build")
-    args.add("--xcode-env", ctx.file._xcode_env)
-    args.add("--translate", ctx.file.translate)
-    args.add("--compile", ctx.file.compile)
-    args.add("--metal-abi", ctx.file.metal_abi)
-    args.add("--context-header", ctx.file.context_header)
-    args.add("--generator", ctx.file.gm20b_generator)
-    args.add("--tree", tree)
-    args.add("--out", raw_dir)
-    sources = [f for f in ctx.files.gm20b_srcs if f.extension != "py" or f.basename in _METAL_BUILD_MODULES]
-    ctx.actions.run(
-        executable = ctx.executable._make_pack,
-        arguments = [args],
-        inputs = depset(
-            [ctx.file.translate, ctx.file.compile, ctx.file.metal_abi, ctx.file.context_header, ctx.file.gm20b_generator] +
-            [ctx.file._xcode_env, ctx.file._xcode_identity] + sources,
-        ),
-        outputs = raw,
-        mnemonic = "SeedToolsRaw",
-        progress_message = "Building the pack's tools and mock GM20B",
+def _seed_tools_impl(ctx):
+    directpack = ctx.files.directpack[0]
+    native_seed = ctx.files.native_seed[0]
+    mock_iokit = ctx.files.mock_iokit[0]
+    context_state = ctx.files.context_state[0]
+
+    context_log = ctx.actions.declare_file(ctx.attr.name + "_context/context.log")
+    ctx.actions.run_shell(
+        command = 'DYLD_LIBRARY_PATH="$(dirname "$2")" "$1" > "$3"',
+        arguments = [context_state.path, mock_iokit.path, context_log.path],
+        inputs = [context_state, mock_iokit],
+        outputs = [context_log],
+        mnemonic = "SeedToolsContext",
+        progress_message = "Running GM20B context init through nvdec",
         execution_requirements = _DARWIN,
     )
-    return raw, raw_dir
 
-def _seed_tools_impl(ctx):
-    raw, raw_dir = _pack_build(ctx, ctx.attr.name + "_raw")
-    out = ctx.actions.declare_directory(ctx.attr.name)
+    raw_items = [
+        ("directpack", directpack, True),
+        ("native-seed", native_seed, True),
+        ("libmock_iokit.dylib", mock_iokit, True),
+        ("own.metallib", ctx.file.own_metallib, False),
+        ("context.log", context_log, False),
+    ]
+    raw = []
+    raw_exec = []
+    raw_data = []
+    for filename, src, is_exec in raw_items:
+        link = ctx.actions.declare_file(ctx.attr.name + "_raw/" + filename)
+        ctx.actions.symlink(output = link, target_file = src, is_executable = is_exec)
+        raw.append(link)
+        if filename.endswith((".metallib", ".json")):
+            raw_data.append(link)
+        else:
+            raw_exec.append(link)
+    raw_dir = raw[0].dirname
+
     manifest = ctx.actions.declare_file(ctx.attr.name + "_manifest/MANIFEST.json")
-    args = ctx.actions.args()
-    args.add("layout")
-    args.add("--raw", raw_dir)
-    args.add("--stack", ctx.file.stack)
-    args.add("--out", out.path)
-    args.add("--manifest", manifest)
-    ctx.actions.run(
-        executable = ctx.executable._tool,
-        arguments = [args],
-        inputs = [ctx.file.stack] + raw,
-        outputs = [out, manifest],
+    ctx.actions.run_shell(
+        command = 'printf \'{\\n "format": 1,\\n "stack": "%s"\\n}\\n\' "$(/usr/bin/tr -d \'[:space:]\' < "$1")" > "$2"',
+        arguments = [ctx.file.stack.path, manifest.path],
+        inputs = [ctx.file.stack],
+        outputs = [manifest],
+        mnemonic = "SeedToolsManifest",
+        progress_message = "Writing shader tools MANIFEST.json",
+    )
+
+    out = ctx.actions.declare_directory(ctx.attr.name)
+    ctx.actions.run_shell(
+        command = """\
+set -euo pipefail
+out=$1
+manifest=$2
+shift 2
+mkdir -p "$out/raw"
+cp "$manifest" "$out/MANIFEST.json"
+chmod 0644 "$out/MANIFEST.json"
+for src in "$@"; do
+  name=$(basename "$src")
+  dst="$out/raw/$name"
+  cp -c "$src" "$dst" 2>/dev/null || cp "$src" "$dst"
+  case "$name" in
+    *.metallib|*.json) chmod 0644 "$dst" ;;
+    *) chmod 0755 "$dst" ;;
+  esac
+done
+""",
+        arguments = [out.path, manifest.path] + [f.path for f in raw],
+        inputs = [manifest] + raw,
+        outputs = [out],
         mnemonic = "SeedToolsLayout",
         progress_message = "Laying out the shader tools",
     )
     return [
         DefaultInfo(files = depset([out])),
         SeedToolsInfo(manifest = manifest, raw = raw, raw_dir = raw_dir),
+        OutputGroupInfo(
+            manifest = depset([manifest]),
+            raw_exec = depset(raw_exec),
+            raw_data = depset(raw_data),
+        ),
     ]
 
 seed_tools = rule(
@@ -121,36 +162,62 @@ seed_tools = rule(
     doc = """The host tools the seed runs (directpack and native-seed over the translation and the stage compile, the mock
     GM20B, own.metallib, the context init) and MANIFEST.json (the stack key), as one directory: the release ships it
     prebuilt.""",
-    attrs = _XCODE | {
-        "compile": attr.label(mandatory = True, allow_single_file = True, doc = "the stage compile's macOS object"),
-        "context_header": attr.label(mandatory = True, allow_single_file = True, doc = "the channel's context init"),
-        "metal_abi": attr.label(mandatory = True, allow_single_file = True, doc = "the selected IPSW kind's MetalABI.h"),
-        "gm20b_generator": attr.label(mandatory = True, allow_single_file = True, doc = "pack/make_pack.py"),
-        "gm20b_srcs": attr.label_list(allow_files = True),
-        "stack": attr.label(mandatory = True, allow_single_file = True, doc = "the driver's stack key"),
-        "translate": attr.label(mandatory = True, allow_single_file = True, doc = "the translation alone"),
-        "_tool": attr.label(default = "//tools/gpu:seed", executable = True, cfg = "exec"),
-        "_make_pack": attr.label(default = "//tools/gpu:make_pack", executable = True, cfg = "exec"),
-    },
-)
-
-def _tools_archive_impl(ctx):
-    out = ctx.actions.declare_file(ctx.attr.name + ".tar")
-    ctx.actions.run(
-        executable = ctx.executable._tool,
-        arguments = ["archive", "--tools", root_of(ctx.files.tools, "MANIFEST.json"), "--out", out.path],
-        inputs = ctx.files.tools,
-        outputs = [out],
-        mnemonic = "SeedToolsArchive",
-        progress_message = "Archiving the shader tools",
-    )
-    return [DefaultInfo(files = depset([out]))]
-
-tools_archive = rule(
-    implementation = _tools_archive_impl,
-    doc = "The tools directory as a tar (sorted, no times or owners): the release asset.",
     attrs = {
-        "tools": attr.label(mandatory = True),
-        "_tool": attr.label(default = "//tools/gpu:seed", executable = True, cfg = "exec"),
+        "directpack": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "native_seed": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "mock_iokit": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "own_metallib": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "context_state": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "stack": attr.label(mandatory = True, allow_single_file = True, doc = "the driver's stack key"),
     },
 )
+
+def tools_archive(name, tools, **kwargs):
+    """The tools directory as a deterministic tar (mtime 0, owner 0:0): the release asset."""
+    native.filegroup(
+        name = name + "_manifest_fg",
+        srcs = [tools],
+        output_group = "manifest",
+    )
+    native.filegroup(
+        name = name + "_raw_exec_fg",
+        srcs = [tools],
+        output_group = "raw_exec",
+    )
+    native.filegroup(
+        name = name + "_raw_data_fg",
+        srcs = [tools],
+        output_group = "raw_data",
+    )
+    pkg_files(
+        name = name + "_manifest_files",
+        srcs = [":" + name + "_manifest_fg"],
+        attributes = pkg_attributes(mode = "0644"),
+        strip_prefix = strip_prefix.files_only(),
+    )
+    pkg_files(
+        name = name + "_raw_exec_files",
+        srcs = [":" + name + "_raw_exec_fg"],
+        attributes = pkg_attributes(mode = "0755"),
+        prefix = "raw",
+        strip_prefix = strip_prefix.files_only(),
+    )
+    pkg_files(
+        name = name + "_raw_data_files",
+        srcs = [":" + name + "_raw_data_fg"],
+        attributes = pkg_attributes(mode = "0644"),
+        prefix = "raw",
+        strip_prefix = strip_prefix.files_only(),
+    )
+    pkg_tar(
+        name = name,
+        srcs = [
+            ":" + name + "_manifest_files",
+            ":" + name + "_raw_exec_files",
+            ":" + name + "_raw_data_files",
+        ],
+        mtime = 0,
+        owner = "0.0",
+        portable_mtime = False,
+        **kwargs
+    )

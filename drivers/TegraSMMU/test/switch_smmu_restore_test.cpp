@@ -66,7 +66,7 @@ TEST_F(SmmuRestore, RestoresRetainedDirectoryAndEveryClientAfterFirmwareStateCha
         if (offset == switch_smmu::kPtcFlush)
             EXPECT_EQ(value, 1u << 3) << "flush all, PTC_NO_WAIT_IDLE_FLUSH left at its reset 1";
     }
-    EXPECT_EQ(flushes, 2u);
+    EXPECT_EQ(flushes, 1u);
 }
 
 TEST_F(SmmuRestore, StaleOrUnownedIdentityCannotReplaceLiveAttachment)
@@ -196,7 +196,7 @@ TEST_F(SmmuRestore, ASplitAttachmentNamesAnAsidPerFieldAndProgramsEachDirectoryO
             flushed.push_back(value >> 24 & 0x7f);
     }
     EXPECT_EQ(directories, (std::vector<uint32_t>{0x80001001, 0x80001002, 0x80001003, 0x80001004}));
-    EXPECT_EQ(flushed, (std::vector<uint32_t>{115, 114, 117, 116, 115, 114, 117, 116}));
+    EXPECT_EQ(flushed, (std::vector<uint32_t>{115, 114, 117, 116}));
 }
 
 TEST_F(SmmuRestore, AWideAttachmentProgramsItsOneDirectoryOnce)
@@ -233,5 +233,21 @@ TEST_F(SmmuRestore, PartialSwgroupReadbackRollsBackToPreviousValue)
     io.writeMask = 0x8000007fu;
     EXPECT_LT(switch_smmu::program(io, sd, line, sizeof(line)), 0);
     EXPECT_EQ(io.words[0xa94 / 4], 0u) << "must roll back to bypass rather than leaving translation on";
+}
+
+TEST_F(SmmuRestore, ProgramPtbAndParkAlwaysTranslatedValidateReadback)
+{
+    const auto ptbOk = switch_smmu::programPtbRaw(io, 116, 0x80004000u);
+    EXPECT_EQ(ptbOk.status, switch_smmu::ProgramStatus::kOk);
+    EXPECT_EQ(io.words[switch_smmu::kPtbData / 4], 0x80004000u);
+
+    const auto parkOk = switch_smmu::parkAlwaysTranslatedRaw(io, 0xaac, 116);
+    EXPECT_EQ(parkOk.status, switch_smmu::ProgramStatus::kOk);
+    EXPECT_EQ(io.words[0xaac / 4], 0xf4747474u);
+
+    io.refused = 0xaac;
+    io.words[0xaac / 4] = 0x80000000u;
+    const auto parkFail = switch_smmu::parkAlwaysTranslatedRaw(io, 0xaac, 116);
+    EXPECT_EQ(parkFail.status, switch_smmu::ProgramStatus::kSwgroupRejected);
 }
 }

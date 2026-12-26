@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "SwitchNVENCCompletions.h"
-#include <IOKit/IOLib.h>
-#include <IOKit/IOLocks.h>
 #include <string.h>
 #include "nvidia/clc5b7.h"
 #pragma clang diagnostic push
@@ -13,63 +11,79 @@
 #include "../../kits/SwitchDMA/SwitchDcache.h"
 
 namespace {
+constexpr uint32_t kCleanupRing = 64;
+
 struct Record {
     SwitchNVENCCompletions *owner;
+    Record *next;
     switch_gpu_backing *statusBacking;  // null: free
     switch_gpu_backing *bitsBacking;
     const volatile uint8_t *status;
     const volatile uint8_t *bits;
     uint32_t bitsStartPos;
     uint32_t bitsLimit;
+    uint32_t fence;
+    int jobResult;
 };
 }  // namespace
 
-struct SwitchNVENCCompletions {
-    IOLock *lock;
-    SwitchNVENCCompletionPort ops;
-    uint32_t references;
-    mach_port_t port;
-    OSAsyncReference64 reference;
-    Record records[kSwitchNVENCCompletionRecords];
-};
+struct SwitchNVENCCompletions
+    : SwitchEngineCompletionSet<SwitchNVENCCompletions, Record, kSwitchNVENCCompletionRecords,
+                                SWITCH_NVENC_COMPLETION_ARGS> {};
 
 namespace {
-void destroy(SwitchNVENCCompletions *completions)
-{
-    IOLockFree(completions->lock);
-    IODelete(completions, SwitchNVENCCompletions, 1);
-}
+SwitchEngineCompletionWorker<Record, kCleanupRing> gWorker;
 
-void finish(Record *record, io_user_reference_t *arguments, IOReturn result)
+void deliver(Record *record)
 {
     auto *completions = record->owner;
     auto *statusBacking = record->statusBacking;
     auto *bitsBacking = record->bitsBacking;
-    IOLockLock(completions->lock);
-    record->statusBacking = nullptr;
-    record->bitsBacking = nullptr;
-    if (arguments && completions->port)
-        completions->ops.send(completions->reference, result, arguments, SWITCH_NVENC_COMPLETION_ARGS);
-    const bool last = !--completions->references;
-    IOLockUnlock(completions->lock);
+    SwitchNVENCOutputStatus stat = {};
+    if (!record->jobResult)
+        switch_nvenc_invalidate_output(record->status, record->bits, record->bitsStartPos, record->bitsLimit, false,
+                                       &stat);
+    io_user_reference_t arguments[SWITCH_NVENC_COMPLETION_ARGS] = {record->fence, stat.errorStatus,
+                                                                   stat.ucodeErrorStatus, stat.totalBitCount};
+    const IOReturn ioResult = record->jobResult ? kIOReturnIOError : kIOReturnSuccess;
+
+    completions->sendUnlocked(ioResult, arguments, [&] {
+        record->statusBacking = nullptr;
+        record->bitsBacking = nullptr;
+    });
     switch_gpu_backing_release(statusBacking);
     switch_gpu_backing_release(bitsBacking);
-    if (last)
-        destroy(completions);
+    completions->drop();
 }
 
 void completed(void *context, uint32_t fence, int result)
 {
     auto *record = static_cast<Record *>(context);
-    SwitchNVENCOutputStatus stat = {};
-    if (!result)
-        switch_nvenc_invalidate_output(record->status, record->bits, record->bitsStartPos, record->bitsLimit, false,
-                                       &stat);
-    io_user_reference_t arguments[SWITCH_NVENC_COMPLETION_ARGS] = {fence, stat.errorStatus, stat.ucodeErrorStatus,
-                                                                   stat.totalBitCount};
-    finish(record, arguments, result ? kIOReturnIOError : kIOReturnSuccess);
+    record->fence = fence;
+    record->jobResult = result;
+    gWorker.submit(record);
 }
 }  // namespace
+
+bool switch_nvenc_completions_start()
+{
+    return gWorker.start(deliver);
+}
+
+void switch_nvenc_completions_drain()
+{
+    gWorker.drain();
+}
+
+void switch_nvenc_completions_stop()
+{
+    gWorker.stop();
+}
+
+void switch_nvenc_completions_enqueue_cleanup(void (*fn)(void *, void *), void *a, void *b)
+{
+    gWorker.enqueueCleanup(fn, a, b);
+}
 
 bool switch_nvenc_output_spec(const TegraNVENCSubmit *submit, SwitchNVENCOutputSpec *out)
 {
@@ -160,103 +174,73 @@ bool switch_nvenc_invalidate_spec(const SwitchNVENCOutputSpec *spec, TegraNVENCR
 
 SwitchNVENCCompletions *switch_nvenc_completions_create(const SwitchNVENCCompletionPort &ops)
 {
-    auto *completions = IONewZero(SwitchNVENCCompletions, 1);
-    if (!completions)
-        return nullptr;
-    completions->lock = IOLockAlloc();
-    if (!completions->lock) {
-        IODelete(completions, SwitchNVENCCompletions, 1);
-        return nullptr;
-    }
-    completions->ops = ops;
-    completions->references = 1;
-    for (auto &record : completions->records)
-        record.owner = completions;
-    return completions;
+    return SwitchNVENCCompletions::create(ops);
 }
 
 void switch_nvenc_completions_release(SwitchNVENCCompletions *completions)
 {
-    if (!completions)
-        return;
-    IOLockLock(completions->lock);
-    const mach_port_t old = completions->port;
-    completions->port = MACH_PORT_NULL;
-    memset(completions->reference, 0, sizeof(completions->reference));
-    const bool last = !--completions->references;
-    IOLockUnlock(completions->lock);
-    if (old != MACH_PORT_NULL)
-        IOUserClient::releaseNotificationPort(old);
-    if (last)
-        destroy(completions);
+    if (completions)
+        completions->release();
 }
 
 IOReturn switch_nvenc_completions_listen(SwitchNVENCCompletions *completions, mach_port_t port, task_t task)
 {
-    if (!completions || port == MACH_PORT_NULL)
-        return kIOReturnBadArgument;
-    IOLockLock(completions->lock);
-    const mach_port_t old = completions->port;
-    completions->port = port;
-    completions->ops.refer(completions->reference, port, task);
-    IOLockUnlock(completions->lock);
-    if (old != MACH_PORT_NULL)
-        IOUserClient::releaseNotificationPort(old);
-    return kIOReturnSuccess;
+    return completions ? completions->listen(port, task) : kIOReturnBadArgument;
 }
 
 void switch_nvenc_completions_close(SwitchNVENCCompletions *completions)
 {
-    if (!completions)
-        return;
-    IOLockLock(completions->lock);
-    const mach_port_t old = completions->port;
-    completions->port = MACH_PORT_NULL;
-    memset(completions->reference, 0, sizeof(completions->reference));
-    IOLockUnlock(completions->lock);
-    if (old != MACH_PORT_NULL)
-        IOUserClient::releaseNotificationPort(old);
+    if (completions)
+        completions->close();
 }
 
 int switch_nvenc_completions_arm(SwitchNVENCCompletions *completions, const TegraNVENCSubmit *submit,
                                  TegraNVENCResolve resolve, void *context, SwitchNVENCCompletion *out)
 {
     *out = {};
+    if (!completions || !completions->listeningFast())
+        return 0;
     SwitchNVENCOutputSpec spec = {};
     TegraNVENCBlock statusBlock = {};
     TegraNVENCBlock bitsBlock = {};
-    if (!completions || !resolve || !switch_nvenc_output_spec(submit, &spec) ||
-        !resolve(context, spec.statusHandle, &statusBlock) || !statusBlock.backing ||
-        statusBlock.size < sizeof(nvenc_pic_stat_s) ||
+    if (!resolve || !switch_nvenc_output_spec(submit, &spec) || !resolve(context, spec.statusHandle, &statusBlock) ||
+        !statusBlock.backing || statusBlock.size < sizeof(nvenc_pic_stat_s) ||
         spec.statusOffset > statusBlock.size - sizeof(nvenc_pic_stat_s) ||
         !resolve(context, spec.bitsHandle, &bitsBlock) || !bitsBlock.backing || bitsBlock.size < spec.bitsLimit ||
         spec.bitsOffset > bitsBlock.size - spec.bitsLimit)
         return 0;
-    IOLockLock(completions->lock);
     Record *record = nullptr;
-    for (uint32_t i = 0; completions->port != MACH_PORT_NULL && !record && i < kSwitchNVENCCompletionRecords; ++i)
-        if (!completions->records[i].statusBacking)
-            record = &completions->records[i];
-    const bool listening = completions->port != MACH_PORT_NULL;
-    if (record) {
-        record->statusBacking = statusBlock.backing;
-        record->bitsBacking = bitsBlock.backing;
-        record->status = statusBlock.va + spec.statusOffset;
-        record->bits = bitsBlock.va + spec.bitsOffset;
-        record->bitsStartPos = spec.bitsStartPos;
-        record->bitsLimit = spec.bitsLimit;
-        switch_gpu_backing_retain(statusBlock.backing);
-        switch_gpu_backing_retain(bitsBlock.backing);
-        ++completions->references;
-    }
-    IOLockUnlock(completions->lock);
+    const int err = completions->arm(
+        [](const Record &r) {
+            return !r.statusBacking;
+        },
+        [&](Record &r) {
+            r.statusBacking = statusBlock.backing;
+            r.bitsBacking = bitsBlock.backing;
+            r.status = statusBlock.va + spec.statusOffset;
+            r.bits = bitsBlock.va + spec.bitsOffset;
+            r.bitsStartPos = spec.bitsStartPos;
+            r.bitsLimit = spec.bitsLimit;
+            switch_gpu_backing_retain(statusBlock.backing);
+            switch_gpu_backing_retain(bitsBlock.backing);
+        },
+        &record);
     if (record)
         *out = {completed, record};
-    return listening && !record ? -12 : 0;
+    return err;
 }
 
 void switch_nvenc_completions_disarm(const SwitchNVENCCompletion *armed)
 {
-    if (armed && armed->done == completed)
-        finish(static_cast<Record *>(armed->context), nullptr, kIOReturnSuccess);
+    if (!armed || armed->done != completed)
+        return;
+    auto *record = static_cast<Record *>(armed->context);
+    auto *statusBacking = record->statusBacking;
+    auto *bitsBacking = record->bitsBacking;
+    record->owner->disarm([&] {
+        record->statusBacking = nullptr;
+        record->bitsBacking = nullptr;
+    });
+    switch_gpu_backing_release(statusBacking);
+    switch_gpu_backing_release(bitsBacking);
 }

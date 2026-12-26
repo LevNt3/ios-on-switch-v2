@@ -27,18 +27,34 @@ bool UsbSmmuSpace::init(uint32_t asid, const UsbStaticMap &layout, char *why, si
     }
     const uint32_t tablePages = 1 + layout.tables();
     const auto windowPages = static_cast<uint32_t>(layout.windowBytes / UsbIovaWindow::kPage);
+    const uint32_t usedCount = windowPages ? windowPages : 1;
     lock_ = IOLockAlloc();
-    uint8_t *used = IONewZero(uint8_t, windowPages ? windowPages : 1);
+    uint8_t *used = IONewZero(uint8_t, usedCount);
     if (!lock_ || !used || !tables_.allocate(tablePages * static_cast<uint32_t>(TegraSMMUDomain::kPage)) ||
         !domain_.init(tables_.va, tables_.pa, tablePages)) {
+        if (used)
+            IODeleteData(used, uint8_t, usedCount);
+        tables_.release();
+        if (lock_) {
+            IOLockFree(lock_);
+            lock_ = nullptr;
+        }
+        domain_ = {};
         snprintf(why, whySize, "no memory for the SMMU tables");
         return false;
     }
     asid_ = asid;
     if (!layout.install(domain_)) {
+        IODeleteData(used, uint8_t, usedCount);
+        tables_.release();
+        IOLockFree(lock_);
+        lock_ = nullptr;
+        domain_ = {};
+        asid_ = 0;
         snprintf(why, whySize, "the SMMU tables cannot hold RAM's map");
         return false;
     }
+    usedCount_ = usedCount;
     window_.init(used, windowPages, layout.windowBase);
     map_ = layout;
     return true;
@@ -53,15 +69,40 @@ bool UsbSmmuSpace::attach(uint32_t asidReg, uint32_t translationReg, uint32_t tr
     (void)domain_.takeDirty(&low, &high);
     if (tegra_smmu_attach_wide(asid_, domain_.ptb(), asidReg, translationReg, translationBits, why, whySize))
         return false;
+    asidReg_ = asidReg;
     attached_ = true;
     return true;
 }
 
+void UsbSmmuSpace::destroy()
+{
+    if (attached_) {
+        tegra_smmu_detach(asid_, asidReg_);
+        attached_ = false;
+    }
+    if (window_.used) {
+        IODeleteData(window_.used, uint8_t, usedCount_);
+        window_.used = nullptr;
+    }
+    window_ = {};
+    usedCount_ = 0;
+    domain_ = {};
+    tables_.release();
+    if (lock_) {
+        IOLockFree(lock_);
+        lock_ = nullptr;
+    }
+    map_ = {};
+    asid_ = 0;
+    asidReg_ = 0;
+}
+
 void UsbSmmuSpace::unmapUnlocked(uint32_t index, uint32_t pages)
 {
+    const uint32_t reserved = (pages + kGranulePages - 1) & ~(kGranulePages - 1);
     domain_.unmap(window_.iova(index), pages);
-    publish();
-    window_.give(index, pages);
+    publishUnmap();
+    window_.give(index, reserved);
 }
 
 void UsbSmmuSpace::unmap(uint32_t index, uint32_t pages)
@@ -81,12 +122,24 @@ uint64_t UsbSmmuSpace::translate(uint64_t address)
     return pa;
 }
 
-void UsbSmmuSpace::publish()
+void UsbSmmuSpace::publishFresh()
 {
 #if SWITCH_STATS_IO
     const uint64_t entered = mach_absolute_time();
 #endif
-    switch_smmu_publish(domain_, asid_, SWITCH_DCACHE_CLEAN_INVALIDATE);
+    switch_smmu_publish_fresh(domain_, asid_, SWITCH_DCACHE_CLEAN);
+#if SWITCH_STATS_IO
+    ++cost_.flushes;
+    cost_.flushTicks += mach_absolute_time() - entered;
+#endif
+}
+
+void UsbSmmuSpace::publishUnmap()
+{
+#if SWITCH_STATS_IO
+    const uint64_t entered = mach_absolute_time();
+#endif
+    switch_smmu_publish_granules(domain_, asid_, SWITCH_DCACHE_CLEAN);
 #if SWITCH_STATS_IO
     ++cost_.flushes;
     cost_.flushTicks += mach_absolute_time() - entered;

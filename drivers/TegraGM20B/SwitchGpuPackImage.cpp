@@ -239,13 +239,11 @@ void buildThread(void *, wait_result_t)
 	}
 	IOLockWakeup(lock, &gPack.state, false);
 	IOLockUnlock(lock);
-	if (!streamed) {
-		if (!shuttingDown)
-			IOLog("tegra-gm20b: pack image: its stream stopped after %u of %u chunks "
-			      "(%s, err %d): the work "
-			      "waiting on it fails\n",
-			      *frontier, gPack.chunks, why ? why : "stream failed", err);
-		// While buildActive holds shutdown's wait, so no channel is recovered after the GPU's power-off began
+	if (!streamed && !shuttingDown) {
+		IOLog("tegra-gm20b: pack image: its stream stopped after %u of %u chunks "
+		      "(%s, err %d): the work "
+		      "waiting on it fails\n",
+		      *frontier, gPack.chunks, why ? why : "stream failed", err);
 		tgm_acquire_recover_failed("the pack image's stream stopped");
 	}
 	IOLockLock(lock);

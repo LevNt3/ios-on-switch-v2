@@ -224,16 +224,19 @@ pub(crate) fn probe_state(
     addressed: &[SlotRef],
     patches: bool,
     amplification: u32,
+    instanced_amp: bool,
     layers: u32,
 ) -> BindState {
     let mut state = BindState::default();
     state.render_target_array_length = layers;
-    // One draw per amplification, which the driver draws in order, under mappings that offset the viewport (with `layers`
-    // 2, a layered pass): its vertex program writes each amplification's layer and viewport from its offset words
+    // One draw per amplification (or one instanced draw when eligible for count <= 2), under mappings that offset the
+    // viewport (with `layers` 2, a layered pass): its vertex program writes each amplification's layer and viewport
+    // from its offset words
     if amplification > 1 {
         let mappings = (0..amplification).map(|a| ViewMapping::new(1, a)).collect();
         state.vertex_amplification = VertexAmplification::new(amplification, mappings);
         state.vertex_amplification.one_at_a_time = true;
+        state.vertex_amplification.instanced = instanced_amp;
     }
     if patches {
         crate::direct_tess::bind_factors(&mut state);
@@ -377,6 +380,7 @@ mod tests {
             view_type: 0,
             format: 0,
             compare: 0,
+            raw_unorm: 0,
         };
         assert_eq!(probed_format(&state, &write(3)), 550);
         assert_eq!(probed_format(&state, &write(4)), 550);

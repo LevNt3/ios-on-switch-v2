@@ -33,7 +33,9 @@ public:
 private:
     const std::string root_;
     std::mutex lock_;
+    std::map<std::string, std::string> resolved_;
     std::map<std::string, std::map<std::string, gm20b::AirHash>> read_;
+    std::map<std::pair<std::string, std::string>, std::string> facts_;
 };
 
 struct Prepared {

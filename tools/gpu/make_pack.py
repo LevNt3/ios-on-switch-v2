@@ -38,22 +38,31 @@ No step but build runs a compiler, so the image builder runs them with the relea
 """
 
 import argparse
-import json
-import os
 import re
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
+from tools.gpu.compute_corpus import (
+    amx_compute_dispatch_lines,
+    archive_compute_facts_lines,
+    quartzcore_compute_dispatch_lines,
+    ui_compute_facts_lines,
+)
+
 PROBE_LABEL = ' label=com.apple.coreanimation.'
 LIBRARY = re.compile(r' lib=\S+')
+DATA_LIBRARY = re.compile(r' lib=data:([0-9a-f]{64})(?= |$)')
+INSTALLED_APP = re.compile(r'/private/var/containers/Bundle/Application/[0-9A-Fa-f-]+/([^/\s]+\.app/)')
 # A function a state links (" | <vl|vp|fl|fp> <function> lib=<library> ..."), which any library may hold
 LINKED_LIBRARY = re.compile(r'( \| [vf][lp] \S+) lib=\S+')
 FRAMEWORK_LIBRARY = re.compile(r' lib=/System/Library/(?:Private)?Frameworks/(\w+)\.framework/default\.metallib')
 # A bundle's library or a framework's resource library (VideoProcessors' *.bundle, AppleCVAPhoto's Resources/): the
 # runtime keys its states by their functions' AIR
 OS_LIBRARY = re.compile(r' lib=/System/Library/\S+?\.(?:bundle|framework/Resources)/\S+\.metallib')
+EXTENSION_LIBRARY = re.compile(
+    r' lib=(?:/System/Library/ExtensionKit/Extensions/[^/\s]+\.appex/default'
+    r'|/private/var/staged_system_apps/[^/\s]+\.app/Extensions/[^/\s]+\.appex/default)\.metallib'
+)
 QUARTZCORE = '/QuartzCore.framework/'
 STAGE_LIBRARY = re.compile(r' \| [vf] \S+( lib=\S+)')
 # A state of no fragment function (TegraGM20BMetalStates.mm packs it from its vertex function's library alone)
@@ -70,17 +79,19 @@ COLOR_FIELDS = re.compile(r' c(\d)=(\d+):(\d+(?::\d+){7})(?= |$)')
 # (ycbcrRenderedFormat: two-plane YCbCr, and R10Unorm_PACKED and RG10Unorm_PACKED), and those of them it renders into
 # the RGBA32Float stand-in (ycbcrTargetRefusal, kYcbcrTargetStandIn)
 YCBCR_TARGETS = frozenset(range(500, 549)) - {542} | {588, 589}
+YCBCR_TEN_BIT = frozenset(range(504, 511)) | frozenset(range(524, 531)) | frozenset(range(543, 549))
 YCBCR_RENDERED = frozenset(
     {500, 502, 503, 505, 506, 507, 508, 509, 510, 520, 522, 523, 525, 526, 527, 528, 529, 530}
     | {540, 541, 543, 544, 545, 546, 547, 548, 588, 589}
 )
 YCBCR_STAND_IN = 125
+YCBCR_TEN_BIT_STAND_IN = 115
 # ycbcrStandInFormat: the packed planes' R32Float and RG32Float, of their fragments' one or two components
 STAND_INS = {588: 55, 589: 105}
 # format_standin.h formatStandIn: the formats the GM20B renders none of that a stand-in of another
 # format renders, and those of them that hold alpha (formatHoldsAlpha); not the extended-range ones (550 to 555), whose
 # states are the descriptor's own, which the translator lowers onto their stand-in
-FORMAT_STAND_INS = {11: 71, 31: 71, 41: 125, 42: 125, 44: 125, 84: 70, 85: 71, 93: 125}
+FORMAT_STAND_INS = {11: 71, 31: 71, 41: 125, 42: 125, 44: 125, 84: 70, 85: 71, 93: 115}
 HOLDS_ALPHA = frozenset({41, 42, 44, 84, 85})
 # standin_blend.h alphaOneFactor: MTLBlendFactorDestinationAlpha, OneMinusDestinationAlpha and
 # SourceAlphaSaturated where the destination alpha is 1, of a colour blend and of an alpha blend
@@ -119,18 +130,59 @@ def app_line(line: str) -> bool:
     )
 
 
+def relocate_library(line: str) -> str:
+    """Map an installed system app container UUID path to its crawled staged_system_apps path."""
+    return INSTALLED_APP.sub(r'/private/var/staged_system_apps/\1', line)
+
+
+def extension_line(line: str) -> bool:
+    """Whether an R line's functions are one system appex's default.metallib, linking nothing."""
+    stages = STAGE_LIBRARY.findall(line)
+    return (
+        len(stages) == (1 if NO_FRAGMENT.search(line) else 2)
+        and len(set(stages)) == 1
+        and bool(EXTENSION_LIBRARY.fullmatch(stages[0]))
+        and not LINKED_LIBRARY.search(line)
+    )
+
+
+def filter_staged_data(
+    lines: list[str], data_dirs: list[str] | str | None, data_files: list[str]
+) -> tuple[list[str], int]:
+    """Drop lines referencing lib=data:<sha> when no <sha>.metallib is staged in data_dirs or data_files."""
+    available = {Path(p).stem for p in data_files if p.endswith('.metallib')}
+    dirs = [data_dirs] if isinstance(data_dirs, str) else list(data_dirs or ())
+    for data_dir in dirs:
+        directory = Path(data_dir)
+        if directory.is_dir():
+            available.update(p.stem for p in directory.glob('*.metallib'))
+    kept, dropped = [], 0
+    for line in lines:
+        shas = DATA_LIBRARY.findall(line)
+        if shas and not all(sha in available for sha in shas):
+            dropped += 1
+            continue
+        kept.append(line)
+    return kept, dropped
+
+
 def probe_lines(corpus: str) -> list[str]:
     """Return the corpus lines directpack.mm makes, as it reads them (a D line keeps its libraries).
 
     Not a dispatch shape of our own apps' kernels: their tests ask for kernels no pack holds (gpu.gm20b.archive_miss,
     gpu.gm20b.kernel_direct), and the probe's root holds their library.
     """
-    return [
-        line if framework_line(line) or line.startswith('D ') else LIBRARY.sub('', line)
-        for line in corpus.split('\n')
-        if (line.startswith('R ') and ' ok=1 ' in line and (PROBE_LABEL in line or framework_line(line)))
-        or (line.startswith('D ok=1 ') and not APP_LIBRARY.search(line))
-    ]
+    out = []
+    for raw in corpus.split('\n'):
+        line = relocate_library(raw)
+        if line.startswith('R ') and ' ok=1 ' in line:
+            if framework_line(line) or extension_line(line):
+                out.append(line)
+            elif PROBE_LABEL in line:
+                out.append(LIBRARY.sub('', line))
+        elif line.startswith('D ok=1 ') and not APP_LIBRARY.search(line):
+            out.append(line)
+    return out
 
 
 def alpha_one(fields: str) -> str:
@@ -164,7 +216,8 @@ def stand_in(line: str) -> str:
         if fmt in FORMAT_STAND_INS:
             fields = FORMAT_STAND_INS[fmt], m[3] if fmt in HOLDS_ALPHA else alpha_one(m[3])
         else:
-            fields = STAND_INS.get(fmt, YCBCR_STAND_IN), alpha_one(m[3])
+            default_stand_in = YCBCR_TEN_BIT_STAND_IN if fmt in YCBCR_TEN_BIT else YCBCR_STAND_IN
+            fields = STAND_INS.get(fmt, default_stand_in), alpha_one(m[3])
         head = head[: m.start(2)] + f'{fields[0]}:{fields[1]}' + head[m.end(3) :]
     return head + bar + tail
 
@@ -245,87 +298,147 @@ def archive_lines(inventory: str) -> list[str]:
     return out
 
 
-def generate(generator: list[str], arguments: list[str | Path], env: dict[str, str], what: str) -> str:
-    """Run the generator; exit with its output's tail if it fails."""
-    result = subprocess.run([*generator, *map(str, arguments)], env=env, capture_output=True, text=True, check=False)
-    if result.returncode:
-        sys.exit(f'{what} failed:\n{(result.stdout + result.stderr)[-6000:]}')
-    return result.stdout
-
-
-def fresh(path: Path) -> Path:
-    """Return `path` as an empty directory."""
-    shutil.rmtree(path, ignore_errors=True)
-    path.mkdir(parents=True)
-    return path
-
-
-def build(args: argparse.Namespace, generator: list[str], env: dict[str, str], root: Path) -> None:
-    xcode = dict(line.split('=', 1) for line in Path(args.xcode_env).read_text().splitlines() if '=' in line)
-    env['DEVELOPER_DIR'] = xcode['DEVELOPER_DIR']
-    arguments = ['--build-only', '--translate', root / args.translate, '--compile', root / args.compile]
-    arguments += ['--metal-abi', root / args.metal_abi]
-    arguments += ['--context-header', root / args.context_header]
-    arguments += ['--out', root / args.out]
-    generate(generator, arguments, env, "the pack generator's tools")
-
-
-def split(args: argparse.Namespace, generator: list[str], env: dict[str, str], work: Path) -> None:
-    arguments = ['--split', '--qc', Path(args.qc).resolve(), '--corpus', Path(args.corpus).resolve(), '--out', work]
-    arguments += ['--ca-names', Path(args.ca_names).resolve()] if args.ca_names else []
-    arguments += ['--ca-preferences', Path(args.ca_preferences).resolve()] if args.ca_preferences else []
-    print(generate(generator, arguments, env, 'the split into buckets').rstrip())
-    made = sorted((work / 'work').glob('bucket*'), key=lambda d: int(d.name.removeprefix('bucket')))
-    if len(made) != len(args.out):
-        sys.exit(f'the generator made {len(made)} buckets, the build declares {len(args.out)}')
-    for bucket, out in zip(made, args.out, strict=True):
-        shutil.copyfile(bucket / 'corpus.log', out)
-
-
-def link(args: argparse.Namespace, generator: list[str], env: dict[str, str], work: Path) -> None:
-    linked = fresh(work / 'linked')
-    inventory = ['--archives', Path(args.archives).resolve()] if args.archives else []
-    arguments = ['--link', '--out', linked, *inventory, *[Path(b).resolve() for b in args.buckets]]
-    report = generate(generator, arguments, env, 'link')
-    if args.corpus_report:
-        corpus = Path(args.corpus_report).read_text()
-        report += corpus
-        with open(linked / 'report.txt', 'a') as f:
-            f.write(corpus)
-    # Every state left out has its own line, megabytes of them: Bazel shows none of an action's output past 1 MiB, so
-    # the summary comes here and the lines stay in report.txt (the link's output group).
-    skipped = [line for line in report.splitlines() if line.startswith('  skipped')]
-    print('\n'.join(line for line in report.splitlines() if not line.startswith('  skipped')))
-    print(f'{len(skipped)} states left out, each named in report.txt')
-    out = fresh(Path(args.out))
-    # pack.json, layouts.txt and programs.bin name the pack's programs and set-0 layouts for nvdec (test/eq)
-    for name in ('pack.bin', 'report.txt', 'pack.json', 'layouts.txt', 'programs.bin'):
-        shutil.copyfile(linked / name, out / name)
-
-
-def stamp(args: argparse.Namespace, generator: list[str], env: dict[str, str], _work: Path) -> None:
-    stack = json.loads(Path(args.manifest).read_text())['stack']
-    out = fresh(Path(args.out))
-    shutil.copyfile(args.pack, out / 'pack.bin')
-    generate(generator, ['--stamp', out / 'pack.bin', '--stack', stack], env, 'the stamp')
-    print(f'raw pack: stack {stack}')
-
-
-STEPS = {
-    'build': (
-        'xcode-env',
-        'translate',
-        'compile',
-        'metal-abi',
-        'context-header',
-        'generator',
-        'tree',
-        'out',
+BACKDROP_CAPTURE_KERNEL = ' | k backdrop_capture_compute_tile_lph '
+BACKDROP_CAPTURE_LINEAR_SAMPLER = ' smp=0:1:1:0:0:0:0:0:7f7fffff:1:0:0:1:0'
+BACKDROP_CAPTURE_REGIONS = ('edge=0,0,0 threads=0', 'edge=1,1,0 threads=1')
+BACKDROP_CAPTURE_TEX = {
+    'sdr': (
+        ('80:2:1:1:02030405', '80:2:1:1:02030405'),
+        ('81:2:1:1:02030405', '81:2:1:1:02030405'),
+        ('80:2:1:1:02030405', '115:2:1:1:02030405'),
     ),
-    'split': ('generator', 'qc', 'corpus'),
-    'link': ('generator', 'out'),
-    'stamp': ('generator', 'pack', 'manifest', 'out'),
+    'xr': (
+        ('550:2:1:1:02030405:xr2p', '550:2:1:1:02030405:xr2p'),
+        ('550:2:1:1:02030405:xr2p', '115:2:1:1:02030405'),
+        ('115:2:1:1:02030405', '550:2:1:1:02030405:xr2p'),
+        ('115:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
+    'unbounded': (
+        ('115:2:1:1:02030405', '115:2:1:1:02030405'),
+        ('550:2:1:1:02030405:xr2p', '115:2:1:1:02030405'),
+        ('80:2:1:1:02030405', '115:2:1:1:02030405'),
+    ),
 }
+
+
+BACKDROP_CAPTURE_FLAGS = (
+    'fc_backdrop_downsample',
+    'fc_backdrop_edge_clear',
+    'fc_single_quad_backdrop',
+)
+
+
+def _sdr_backdrop_state(state: str) -> str:
+    for flag in ('fc_extended_range', 'fc_unbounded_range', 'fc_has_edr_factor', 'fc_has_gamma_luts'):
+        state = state.replace(f'{flag}:53:01', f'{flag}:53:00')
+    return state
+
+
+def _backdrop_flag_closure(state: str) -> list[str]:
+    expanded = [state]
+    for flag in BACKDROP_CAPTURE_FLAGS:
+        if f'{flag}:53:00' not in state and f'{flag}:53:01' not in state:
+            continue
+        expanded = [
+            variant.replace(f'{flag}:53:00', f'{flag}:53:{bit}').replace(f'{flag}:53:01', f'{flag}:53:{bit}')
+            for variant in expanded
+            for bit in ('00', '01')
+        ]
+    return expanded
+
+
+def _backdrop_capture_states(inventory: str) -> list[str]:
+    states: list[str] = []
+    seen: set[str] = set()
+    for row in inventory.splitlines():
+        kind, _owner, _source, family, line = row.split('\t')
+        if kind != 'compute' or family != 'device' or BACKDROP_CAPTURE_KERNEL not in line:
+            continue
+        _, found, tail = line.partition(' form=')
+        if not found:
+            continue
+        state = 'form=' + tail.rstrip()
+        if state not in seen:
+            seen.add(state)
+            states.append(state)
+    # 24B119's archive covers P3/XR/unbounded backdrop states and omits SDR states (notably blend=03 Bsov, where
+    # Kbd_TimgBsovA2Xh_Isrc causes a 330 ms runtime compile stall). Fill the SDR (downsample, edge_clear, single_quad)
+    # closure for every archived backdrop blend mode on non-XR displays.
+    for state in list(states):
+        for sdr in _backdrop_flag_closure(_sdr_backdrop_state(state)):
+            if sdr not in seen:
+                seen.add(sdr)
+                states.append(sdr)
+    return states
+
+
+def _backdrop_capture_pairs(state: str) -> tuple[tuple[str, str], ...]:
+    if 'fc_extended_range:53:01' in state:
+        return BACKDROP_CAPTURE_TEX['xr']
+    if 'fc_unbounded_range:53:01' in state:
+        return BACKDROP_CAPTURE_TEX['unbounded']
+    return BACKDROP_CAPTURE_TEX['sdr']
+
+
+def archive_backdrop_capture_lines(inventory: str) -> list[str]:
+    """Return QuartzCore's archive backdrop-capture compute states as D lines over their matched surface formats."""
+    return [
+        f'D ok=1 tg=32,32,1 {region} ib=32,32 tex=0:{src},1:{dst}{smp} | {state}'
+        for state in _backdrop_capture_states(inventory)
+        for src, dst in _backdrop_capture_pairs(state)
+        for smp in (('',) if 'fc_backdrop_downsample:53:01' in state else ('', BACKDROP_CAPTURE_LINEAR_SAMPLER))
+        for region in BACKDROP_CAPTURE_REGIONS
+    ]
+
+
+def _append_unique(lines: list[str], seen: set[str], extra: list[str], report: list[str], label: str) -> None:
+    added = [line for line in extra if line not in seen]
+    lines += added
+    seen.update(added)
+    if added:
+        report.append(f'{label}: {len(added)} lines')
+
+
+def run_corpus(args: argparse.Namespace) -> None:
+    lines, report = own_build(probe_lines(Path(args.corpus).read_text()), args.build)
+    all_data_dirs = [*args.data_dir, *args.embedded_data_dir]
+    if all_data_dirs or args.data:
+        lines, unstaged = filter_staged_data(lines, all_data_dirs, args.data)
+        if unstaged:
+            report.append(f'device-data lines without a staged library left out: {unstaged}')
+    archive_text = Path(args.archives).read_text() if args.archives else ''
+    if archive_text:
+        harvested = set(lines)
+        # no device named them: states of tier 1 (pack/make_pack.py cold_line), unless a harvested line is theirs
+        lines += [
+            line.replace(' samples=', ' tier=1 samples=', 1)
+            for line in archive_lines(archive_text)
+            if line not in harvested
+        ]
+        _append_unique(
+            lines, harvested, archive_backdrop_capture_lines(archive_text), report, 'archive backdrop capture kernels'
+        )
+    seen = set(lines)
+    if archive_text and args.root:
+        _append_unique(
+            lines, seen, archive_compute_facts_lines(archive_text, Path(args.root)), report, 'archive compute facts'
+        )
+    if args.root:
+        _append_unique(lines, seen, ui_compute_facts_lines(Path(args.root)), report, 'ui/mps compute facts')
+    if args.build == '24B119':
+        _append_unique(lines, seen, quartzcore_compute_dispatch_lines(), report, 'quartzcore compute dispatches')
+        for data_dir in args.embedded_data_dir or args.data_dir:
+            _append_unique(
+                lines, seen, amx_compute_dispatch_lines(Path(data_dir)), report, 'amx compute dispatches'
+            )
+    lines = stand_in_lines(lines)
+    if args.app_states:
+        own = app_states(Path(args.app_states).read_text())
+        lines += own
+        report.append(f"our own apps' states: {len(own)} lines ({Path(args.app_states).name})")
+    Path(args.out).write_text(''.join(line + '\n' for line in lines))
+    Path(args.report).write_text(''.join(line + '\n' for line in report))
+    print('\n'.join(report))
 
 
 def main() -> None:
@@ -336,53 +449,14 @@ def main() -> None:
         corpus.add_argument('--' + name, required=True)
     corpus.add_argument('--archives')
     corpus.add_argument('--app-states')
+    corpus.add_argument('--root')
+    corpus.add_argument('--data-dir', action='append', default=[])
+    corpus.add_argument('--embedded-data-dir', action='append', default=[])
+    corpus.add_argument('--data', action='append', default=[])
     corpus.add_argument('--build', required=True)
     corpus.add_argument('--report', required=True)
-    for step, names in STEPS.items():
-        p = steps.add_parser(step)
-        for name in names:
-            p.add_argument('--' + name, required=True)
-    steps.choices['split'].add_argument('--out', nargs='+', required=True)
-    steps.choices['split'].add_argument('--ca-names')
-    steps.choices['split'].add_argument('--ca-preferences')
-    steps.choices['link'].add_argument('buckets', nargs='+')
-    steps.choices['link'].add_argument('--corpus-report')
-    steps.choices['link'].add_argument('--archives')
     args = parser.parse_args()
-    if args.step == 'corpus':
-        lines, report = own_build(probe_lines(Path(args.corpus).read_text()), args.build)
-        if args.archives:
-            harvested = set(lines)
-            # no device named them: states of tier 1 (pack/make_pack.py cold_line), unless a harvested line is theirs
-            lines += [
-                line.replace(' samples=', ' tier=1 samples=', 1)
-                for line in archive_lines(Path(args.archives).read_text())
-                if line not in harvested
-            ]
-        lines = stand_in_lines(lines)
-        if args.app_states:
-            own = app_states(Path(args.app_states).read_text())
-            lines += own
-            report.append(f"our own apps' states: {len(own)} lines ({Path(args.app_states).name})")
-        Path(args.out).write_text(''.join(line + '\n' for line in lines))
-        Path(args.report).write_text(''.join(line + '\n' for line in report))
-        print('\n'.join(report))
-        return
-    root = Path.cwd()
-    work = fresh(root / f'_make_pack_{args.step}_{os.getpid()}')
-    (work / 'home').mkdir()
-    env = {
-        'PATH': '/usr/bin:/bin',
-        'ZERO_AR_DATE': '1',
-        'HOME': str(work / 'home'),
-        'TMPDIR': os.environ.get('TMPDIR', str(work)),
-        'PACK_TREE': str(root / getattr(args, 'tree', '.')),
-    }
-    generator = [sys.executable, str(root / args.generator)]
-    {'build': build, 'split': split, 'link': link, 'stamp': stamp}[args.step](
-        args, generator, env, root if args.step == 'build' else work
-    )
-    shutil.rmtree(work)
+    run_corpus(args)
 
 
 if __name__ == '__main__':

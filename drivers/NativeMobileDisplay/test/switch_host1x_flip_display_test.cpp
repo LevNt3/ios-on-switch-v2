@@ -82,7 +82,7 @@ TEST(Host1xFlipDisplay, NothingElseWritesWindowAOrARequestWhileItRuns)
     EXPECT_TRUE(tick.has("!columnScanBusy() && !windowProbeHolds() && !host1xFlipBusy();"));
     EXPECT_TRUE(
         Block(display, "void kickOnce()").has("if (columnScanBusy() || windowProbeHolds() || host1xFlipBusy()) {"));
-    for (const char *stop : {"void stopRotation()", "bool setScanout(bool on)", "void quiesceForSuspend()"})
+    for (const char *stop : {"void stopRotation()", "bool setScanout(bool on)", "bool beginQuiesceForSuspend("})
         EXPECT_TRUE(Block(display, stop).has("host1xFlipAbort(\"")) << stop;
 
     EXPECT_TRUE(

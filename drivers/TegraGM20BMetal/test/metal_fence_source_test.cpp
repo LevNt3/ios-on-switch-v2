@@ -29,7 +29,8 @@ TEST(GM20BMetalFenceSource, EveryRawEncoderOpensWithADrainOrAnEngineChange)
     // the compute encoder drains through the waiting INVALIDATE_SHADER_CACHES (compute_opening_test pins its methods)
     const std::string compute = SourceText("../compute.cpp");
     EXPECT_THAT(Body(compute, "ComputeEncoder::ComputeEncoder(CommandBuffer &cb, Device &dev)"),
-                HasSubstr("computeEncoderOpening("));
+                HasSubstr("openStream();"));
+    EXPECT_THAT(Body(compute, "void ComputeEncoder::openStream()"), HasSubstr("computeEncoderOpening("));
     EXPECT_THAT(Body(SourceText("../compute_opening.h"), "inline void computeOpening(Push &p)"),
                 HasSubstr("p.m(NVB1C0_INVALIDATE_SHADER_CACHES, "));
     const std::string forms = SourceText("../barrier_forms.h");
@@ -39,7 +40,7 @@ TEST(GM20BMetalFenceSource, EveryRawEncoderOpensWithADrainOrAnEngineChange)
     EXPECT_THAT(Body(SourceText("../pass_hazard.h"),
                      "constexpr DrainCause drainCause(const PassChain &chain, const PassUses &next)"),
                 HasSubstr("if (!next.known)\n        return DrainCause::Unknown;"));
-    EXPECT_THAT(SourceText("../TegraGM20BMetalPassUses.h"), HasSubstr("op == OpWaitFence"));
+    EXPECT_THAT(SourceText("../TegraGM20BMetalPassUses.h"), HasSubstr("header.hasWaitFence"));
     // a job's first encoder opens with nothing behind the job before's end, which waits for idle as it releases
     EXPECT_THAT(Body(SourceText("../event_release.h"),
                      "inline void emitEventRelease(Push &p, uint64_t va, uint32_t payload, bool publish)"),

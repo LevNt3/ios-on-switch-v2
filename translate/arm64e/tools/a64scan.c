@@ -10,14 +10,12 @@
  * -A: also scan plain arm64 slices (e.g. our own A57 kernel: everything flagged there is a build mistake)
  */
 #include "../a64x/a64x.h"
-#include <fcntl.h>
+#include "../macho/macho_util.h"
+#include "tool_util.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #define S_ATTR_PURE_INSTRUCTIONS 0x80000000u
 #define S_ATTR_SOME_INSTRUCTIONS 0x00000400u
@@ -97,8 +95,8 @@ static void pg_flush(void)
 
 static bool needs_stub(enum a64x_class c)
 {
-    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_FP16 ||
-           c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
+    return c == A64X_LSE_CAS || c == A64X_LSE_CASP || c == A64X_LSE_LDOP || c == A64X_LSE_SWP || c == A64X_PAC_PACGA ||
+           c == A64X_FP16 || c == A64X_FCMA || c == A64X_JSCVT || c == A64X_RDM;
 }
 
 static void scan_words(const uint8_t *p, uint64_t size, uint64_t *img)
@@ -160,37 +158,16 @@ static const uint8_t *fbase[512];
 static uint64_t fsize[512];
 static int nfiles;
 
-static const uint8_t *mapfile(const char *path, uint64_t *sz)
+#define mapfile a64x_mapfile
+
+static inline uint32_t u32(const uint8_t *p, uint64_t o)
 {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        perror(path);
-        exit(1);
-    }
-    struct stat st;
-    fstat(fd, &st);
-    void *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (p == MAP_FAILED) {
-        perror("mmap");
-        exit(1);
-    }
-    *sz = st.st_size;
-    return p;
+    return a64x_rd32(p + o);
 }
 
-static uint32_t u32(const uint8_t *p, uint64_t o)
+static inline uint64_t u64(const uint8_t *p, uint64_t o)
 {
-    uint32_t v;
-    memcpy(&v, p + o, 4);
-    return v;
-}
-
-static uint64_t u64(const uint8_t *p, uint64_t o)
-{
-    uint64_t v;
-    memcpy(&v, p + o, 8);
-    return v;
+    return a64x_rd64(p + o);
 }
 
 static const uint8_t *vm2ptr(uint64_t addr, uint64_t len)
@@ -221,6 +198,39 @@ static void add_cache_file(const char *path)
     }
 }
 
+static void scan_macho_header(const char *name, const uint8_t *mh, uint64_t len, bool use_vm)
+{
+    uint32_t ncmds = u32(mh, 16);
+    const uint8_t *lc = mh + 32;
+    uint64_t img[A64X_NCLASSES] = {0};
+    for (uint32_t c = 0; c < ncmds; c++) {
+        uint32_t cmd = u32(lc, 0), csz = u32(lc, 4);
+        if (cmd == LC_SEGMENT_64) {
+            uint32_t nsects = u32(lc, 64);
+            for (uint32_t s = 0; s < nsects; s++) {
+                const uint8_t *sp = lc + 72 + 80 * s;
+                uint64_t saddr = u64(sp, 32), ssize = u64(sp, 40);
+                uint32_t soff = u32(sp, 48), flags = u32(sp, 64);
+                if (!(flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) || !ssize)
+                    continue;
+                if (use_vm) {
+                    const uint8_t *p = vm2ptr(saddr, ssize);
+                    if (!p) {
+                        fprintf(stderr, "%s: section not mapped\n", name);
+                        continue;
+                    }
+                    scan_words(p, ssize, img);
+                } else if (soff && soff + ssize <= len) {
+                    scan_words(mh + soff, ssize, img);
+                }
+            }
+        }
+        lc += csz;
+    }
+    if (opt_images)
+        print_image(name, img);
+}
+
 static void scan_dsc(const char *mainpath)
 {
     add_cache_file(mainpath);
@@ -228,8 +238,7 @@ static void scan_dsc(const char *mainpath)
     uint32_t sub_off = u32(m, 0x188), sub_cnt = u32(m, 0x18C);
     char path[4096];
     for (uint32_t i = 0; i < sub_cnt; i++) {
-        const char *suffix = (const char *)(m + sub_off + 56 * i + 24);
-        snprintf(path, sizeof(path), "%s%.32s", mainpath, suffix);
+        a64x_dsc_subcache_path(path, sizeof(path), mainpath, m, sub_off, i + 1);
         add_cache_file(path);
     }
     /* TEXT_STUBS mappings (iOS 26: cross-image stubs) from mappingWithSlide */
@@ -261,31 +270,7 @@ static void scan_dsc(const char *mainpath)
             fprintf(stderr, "bad image %s\n", name);
             continue;
         }
-        uint32_t ncmds = u32(mh, 16);
-        const uint8_t *lc = mh + 32;
-        uint64_t img[A64X_NCLASSES] = {0};
-        for (uint32_t c = 0; c < ncmds; c++) {
-            uint32_t cmd = u32(lc, 0), csz = u32(lc, 4);
-            if (cmd == LC_SEGMENT_64) {
-                uint32_t nsects = u32(lc, 64);
-                for (uint32_t s = 0; s < nsects; s++) {
-                    const uint8_t *sp = lc + 72 + 80 * s;
-                    uint64_t saddr = u64(sp, 32), ssize = u64(sp, 40);
-                    uint32_t flags = u32(sp, 64);
-                    if ((flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) && ssize) {
-                        const uint8_t *p = vm2ptr(saddr, ssize);
-                        if (!p) {
-                            fprintf(stderr, "%s: section not mapped\n", name);
-                            continue;
-                        }
-                        scan_words(p, ssize, img);
-                    }
-                }
-            }
-            lc += csz;
-        }
-        if (opt_images)
-            print_image(name, img);
+        scan_macho_header(name, mh, 0, true);
     }
 }
 
@@ -293,27 +278,7 @@ static void scan_macho_slice(const char *name, const uint8_t *mh, uint64_t len)
 {
     if (len < 32 || u32(mh, 0) != 0xFEEDFACF)
         return;
-    uint32_t ncmds = u32(mh, 16);
-    const uint8_t *lc = mh + 32;
-    uint64_t img[A64X_NCLASSES] = {0};
-    for (uint32_t c = 0; c < ncmds; c++) {
-        uint32_t cmd = u32(lc, 0), csz = u32(lc, 4);
-        if (cmd == LC_SEGMENT_64) {
-            uint32_t nsects = u32(lc, 64);
-            for (uint32_t s = 0; s < nsects; s++) {
-                const uint8_t *sp = lc + 72 + 80 * s;
-                uint64_t ssize = u64(sp, 40);
-                uint32_t soff = u32(sp, 48), flags = u32(sp, 64);
-                if ((flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) && ssize && soff &&
-                    soff + ssize <= len) {
-                    scan_words(mh + soff, ssize, img);
-                }
-            }
-        }
-        lc += csz;
-    }
-    if (opt_images)
-        print_image(name, img);
+    scan_macho_header(name, mh, len, false);
 }
 
 static int opt_any_arm64;

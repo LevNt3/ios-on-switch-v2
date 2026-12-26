@@ -32,7 +32,9 @@ kernel_driver(
     hdr_deps = [
         "drivers/ArmGIC",
         "drivers/TegraAPBDMA",
+        "kits/SwitchBootArgs",
         "kits/SwitchDMA",
         "kits/SwitchMMIO",
+        "kits/SwitchLock",
     ],
 )

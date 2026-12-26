@@ -11,6 +11,7 @@ struct FusionAttachment {
     uint64_t level = 0;
     bool native = false, loads = false, stores = false, resolves = false;
     uint64_t slice = 0;  // its slice (a 3D texture: its depth plane)
+    bool clears = false;
 };
 
 struct FusionPass {
@@ -18,6 +19,7 @@ struct FusionPass {
     uint64_t width = 0, height = 0;
     uint32_t layers = 1;
     bool bodySafe = false;
+    bool clearOnly = false;
 };
 
 inline bool canFusePasses(const FusionPass &first, const FusionPass &next)
@@ -25,6 +27,7 @@ inline bool canFusePasses(const FusionPass &first, const FusionPass &next)
     if (!first.bodySafe || !next.bodySafe || first.width != next.width || first.height != next.height ||
         first.layers != next.layers)
         return false;
+    const bool coalesceClears = first.clearOnly && next.clearOnly;
     bool target = false;
     for (std::size_t i = 0; i < first.attachments.size(); ++i) {
         const auto &a = first.attachments[i], &b = next.attachments[i];
@@ -33,7 +36,10 @@ inline bool canFusePasses(const FusionPass &first, const FusionPass &next)
         if (!a.identity)
             continue;
         target = true;
-        if (!a.native || !b.native || !a.stores || !b.loads || a.resolves || b.resolves)
+        if (!a.native || !b.native || a.resolves || b.resolves)
+            return false;
+        const bool carries = a.stores && b.loads;
+        if (!carries && !(coalesceClears && b.clears))
             return false;
     }
     return target;

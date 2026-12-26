@@ -40,11 +40,7 @@ struct BlendGrid {
             }
         }
         try await gpu.run { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target
-            pass.colorAttachments[0].loadAction = .load
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target, load: .load))!
             encoder.setBlendColor(red: constant[0], green: constant[1], blue: constant[2], alpha: constant[3])
             for (index, pipeline) in pipelines.enumerated() {
                 guard let pipeline else { continue }
@@ -54,10 +50,11 @@ struct BlendGrid {
                     SIMD4(source[0], source[1], source[2], source[3]),
                     SIMD4(source1[0], source1[1], source1[2], source1[3]),
                 ]
-                var corners = GPU.pixelQuad(x, y, x + Self.cell, y + Self.cell, width: width, height: height)
-                encoder.setVertexBytes(&corners, length: MemoryLayout<SIMD4<Float>>.stride * 4, index: 0)
                 encoder.setFragmentBytes(&colors, length: MemoryLayout<SIMD4<Float>>.stride * 2, index: 0)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                GPU.drawQuad(
+                    encoder,
+                    corners: GPU.pixelQuad(x, y, x + Self.cell, y + Self.cell, width: width, height: height)
+                )
             }
             encoder.endEncoding()
         }

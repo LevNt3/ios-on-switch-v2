@@ -58,11 +58,6 @@ static const struct switch_awdl_label_run awdl_dictionary[] = {
                                 "arpa"),
 };
 
-static uint16_t le16(const uint8_t *p)
-{
-    return (uint16_t)(p[0] | p[1] << 8);
-}
-
 static void log_once(struct awdl_core *c, uint8_t set[32], uint8_t value, const char *what)
 {
     const uint8_t bit = (uint8_t)(1u << (value & 7));
@@ -188,7 +183,7 @@ static int write_data(struct awdl_core *c, struct awdl_writer *w, uint8_t type, 
 // key, value length, fragment offset, value. Either key is the name, the big-endian record type and version 1.
 int switch_awdl_service_stage(struct awdl_core *c, const uint8_t *tlv, size_t length)
 {
-    if (length < 3 || le16(tlv + 1) != length - 3)
+    if (length < 3 || switch_le16(tlv + 1) != length - 3)
         return EINVAL;
     const int response = tlv[0] == AWDL_TLV_SERVICE_RESPONSE;
     if (!response && tlv[0] != AWDL_TLV_SERVICE_REQUEST)
@@ -196,17 +191,17 @@ int switch_awdl_service_stage(struct awdl_core *c, const uint8_t *tlv, size_t le
     const size_t key_at = response ? 5u : 7u;
     if (length < key_at + 3)
         return EINVAL;
-    const size_t key_bytes = response ? le16(tlv + 3) : length - key_at;
+    const size_t key_bytes = response ? switch_le16(tlv + 3) : length - key_at;
     const uint8_t *key = tlv + key_at, *value = NULL;
     size_t value_bytes = 0;
     if (response) {
         if (key_at + key_bytes + 4 > length)
             return EINVAL;
         value = key + key_bytes + 4;
-        value_bytes = le16(key + key_bytes);
+        value_bytes = switch_le16(key + key_bytes);
         if (key_at + key_bytes + 4 + value_bytes != length || !value_bytes)
             return EINVAL;
-        if (le16(key + key_bytes + 2))
+        if (switch_le16(key + key_bytes + 2))
             return EOPNOTSUPP;  // a fragment of a record
     }
     if (key_bytes < 3)
@@ -254,7 +249,7 @@ int switch_awdl_service_stage(struct awdl_core *c, const uint8_t *tlv, size_t le
 
 static size_t entry_bytes(const uint8_t *entry)
 {
-    return SWITCH_AWDL_ENTRY_HEAD + 3u + le16(entry + SWITCH_AWDL_ENTRY_HEAD + 1);
+    return SWITCH_AWDL_ENTRY_HEAD + 3u + switch_le16(entry + SWITCH_AWDL_ENTRY_HEAD + 1);
 }
 
 static int staged_is(const struct awdl_core *c, const uint8_t *entry)
@@ -341,8 +336,8 @@ void switch_awdl_write_service_bloom(struct awdl_core *c, struct awdl_writer *w)
 
 static const uint8_t *record_data(const uint8_t *tlv, size_t *bytes)
 {
-    const size_t key = le16(tlv + 3) - 1u;
-    *bytes = le16(tlv + 6 + key);
+    const size_t key = switch_le16(tlv + 3) - 1u;
+    *bytes = switch_le16(tlv + 6 + key);
     return tlv + 10 + key;
 }
 
@@ -371,9 +366,51 @@ void switch_awdl_write_service_responses(struct awdl_core *c, struct awdl_writer
         for (size_t at = 0; at < c->switch_service_bytes; at += entry_bytes(c->switch_services + at)) {
             const uint8_t *entry = c->switch_services + at;
             const uint8_t *tlv = entry + SWITCH_AWDL_ENTRY_HEAD;
-            if (tlv[0] == AWDL_TLV_SERVICE_RESPONSE && !entry[1] && tlv[4 + le16(tlv + 3)] == order[pass])
+            if (tlv[0] == AWDL_TLV_SERVICE_RESPONSE && !entry[1] && tlv[4 + switch_le16(tlv + 3)] == order[pass])
                 awdl_w_bytes(w, tlv, entry_bytes(entry) - SWITCH_AWDL_ENTRY_HEAD);
         }
     }
+}
+
+static unsigned service_priority(const uint8_t *tlv)
+{
+    const size_t key_len = switch_le16(tlv + 3);
+    if (key_len <= 1u)
+        return 2u;
+    const uint8_t *name = tlv + 5;
+    const size_t name_len = key_len - 1u;
+    for (size_t i = 0; i + 1u < name_len; ++i) {
+        if (name[i] == 0xc0u && (name[i + 1u] == 0x07u || name[i + 1u] == 0x08u || name[i + 1u] == 0x09u))
+            return 0u;
+    }
+    static const char asquic[] = "\x07_asquic";
+    for (size_t i = 0; i + (sizeof asquic - 1u) <= name_len; ++i) {
+        if (!memcmp(name + i, asquic, sizeof asquic - 1u))
+            return 1u;
+    }
+    return 2u;
+}
+
+size_t switch_awdl_pack_service_responses(struct awdl_core *c, uint8_t *out, size_t cap)
+{
+    static const uint8_t order[] = {DNS_PTR, DNS_SRV, DNS_TXT};
+    size_t used = 0;
+    for (unsigned tier = 0; tier < 3u; ++tier) {
+        for (unsigned pass = 0; pass < sizeof order; ++pass) {
+            for (size_t at = 0; at < c->switch_service_bytes; at += entry_bytes(c->switch_services + at)) {
+                const uint8_t *entry = c->switch_services + at;
+                const uint8_t *tlv = entry + SWITCH_AWDL_ENTRY_HEAD;
+                if (tlv[0] != AWDL_TLV_SERVICE_RESPONSE || entry[1] || tlv[4 + switch_le16(tlv + 3)] != order[pass] ||
+                    service_priority(tlv) != tier)
+                    continue;
+                const size_t len = entry_bytes(entry) - SWITCH_AWDL_ENTRY_HEAD;
+                if (len <= cap - used) {
+                    memcpy(out + used, tlv, len);
+                    used += len;
+                }
+            }
+        }
+    }
+    return used;
 }
 #endif

@@ -207,6 +207,7 @@ public enum IconServicesCache {
     typealias InitSizeScale = @convention(c) (AnyObject, Selector, CGSize, CGFloat) -> AnyObject
     typealias SetBool = @convention(c) (AnyObject, Selector, Bool) -> Void
     typealias ImageFor = @convention(c) (AnyObject, Selector, AnyObject) -> Unmanaged<CGImage>?
+    typealias ImageCG = @convention(c) (AnyObject, Selector) -> Unmanaged<CGImage>?
 
     /// `source`'s icon as iconservicesagent draws it at `points` and `scale`, nil where IconServices lacks what this asks
     public static func icon(_ source: IconSource, points: CGFloat, scale: CGFloat, ignoreCache: Bool) -> Image? {
@@ -216,6 +217,7 @@ public enum IconServicesCache {
         let initSize = NSSelectorFromString("initWithSize:scale:"), ignore = NSSelectorFromString("setIgnoreCache:")
         let prepare = NSSelectorFromString("prepareImageForDescriptor:")
         let cgImage = NSSelectorFromString("CGImageForDescriptor:")
+        let cgProp = NSSelectorFromString("CGImage")
         let (initIcon, identifier) =
             switch source {
             case .bundle(let id): ("initWithBundleIdentifier:", id)
@@ -232,13 +234,26 @@ public enum IconServicesCache {
             alloc, initSize, CGSize(width: points, height: points), scale
         )
         unsafeBitCast(descriptorType.instanceMethod(for: ignore), to: SetBool.self)(descriptor, ignore, ignoreCache)
-        _ = icon.perform(prepare, with: descriptor)
-        guard
-            let image = unsafeBitCast(iconType.instanceMethod(for: cgImage), to: ImageFor.self)(
+        let prepared = icon.perform(prepare, with: descriptor)?.takeUnretainedValue() as? NSObject
+        var resolved: CGImage?
+        if let prepared, prepared.responds(to: cgProp),
+           let cls: AnyClass = object_getClass(prepared)
+        {
+            let imp = class_getMethodImplementation(cls, cgProp)
+            if let imp {
+                resolved = unsafeBitCast(imp, to: ImageCG.self)(prepared, cgProp)?.takeUnretainedValue()
+            }
+        }
+        if resolved == nil {
+            if ignoreCache {
+                unsafeBitCast(descriptorType.instanceMethod(for: ignore), to: SetBool.self)(descriptor, ignore, false)
+            }
+            resolved = unsafeBitCast(iconType.instanceMethod(for: cgImage), to: ImageFor.self)(
                 icon, cgImage, descriptor
             )?
-                .takeUnretainedValue(), image.width == image.height
-        else { return nil }
+                .takeUnretainedValue()
+        }
+        guard let image = resolved, image.width == image.height else { return nil }
         return Image(rgba: rgba(of: image), side: image.width)
     }
 

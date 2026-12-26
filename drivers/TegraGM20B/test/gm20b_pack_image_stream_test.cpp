@@ -147,12 +147,11 @@ TEST_F(PackImageTest, AShutdownDuringTheTableReadsStopsAtTheNextRead)
 	EXPECT_EQ(gModel.heapPageins, 0u);
 }
 
-// A stream that shutdown stops recovers its parked channels inside shutdown's wait, never after it returned
-TEST_F(PackImageTest, AShutdownMidStreamRecoversItsWaitersBeforeShutdownReturns)
+// A stream stopped by shutdown skips GPU acquire recovery because the GPU may already be rail-gated.
+TEST_F(PackImageTest, AShutdownMidStreamSkipsGpuRecovery)
 {
 	gModel.fileBytes = makePackFile(kChunks * kSwitchGpuPackTransferBytes, 0);
 	gModel.pauseHeapPagein = 2;
-	gModel.holdRecovery = true;
 	SwitchGpuPackImageView view = {};
 	ASSERT_EQ(switch_gpu_pack_image_acquire("backboardd", &view, nullptr), kIOReturnSuccess);
 	ASSERT_TRUE(view.ready);
@@ -179,10 +178,25 @@ TEST_F(PackImageTest, AShutdownMidStreamRecoversItsWaitersBeforeShutdownReturns)
 		gModel.cv.notify_all();
 	}
 	gModel.joinThreads();
-	ASSERT_EQ(gModel.recovered.size(), 1u);
-	EXPECT_FALSE(gModel.recoveredAfterShutdown)
-		<< "channels recovered after shutdown's wait returned";
+	EXPECT_TRUE(gModel.recovered.empty())
+		<< "shutdown must not touch BAR0 via tgm_acquire_recover_failed";
+	EXPECT_FALSE(gModel.recoveredAfterShutdown);
 	EXPECT_LT(frontier(), kChunks) << "the stream went on after the shutdown flag";
+}
+
+// While the GPU sleep gate is closing, tier-0 pack streaming falls back to CPU copies so parked jobs advance
+// without blocking on tgm_sc7_gate.
+TEST_F(PackImageTest, SleepFallsBackToCpuCopyAndAdvancesFrontier)
+{
+	gModel.fileBytes = makePackFile(kChunks * kSwitchGpuPackTransferBytes, 0);
+	switch_gpu_pack_sleep_begin();
+	SwitchGpuPackImageView view = {};
+	ASSERT_EQ(switch_gpu_pack_image_acquire("backboardd", &view, nullptr), kIOReturnSuccess);
+	ASSERT_TRUE(view.ready);
+	gModel.joinThreads();
+	switch_gpu_pack_sleep_end();
+	EXPECT_EQ(frontier(), kChunks);
+	EXPECT_EQ(gModel.copyCalls, 0u);
 }
 
 TEST_F(PackImageTest, JobsOfAMappedConnectionWaitAndTheHangRuleFailsAStoppedWord)

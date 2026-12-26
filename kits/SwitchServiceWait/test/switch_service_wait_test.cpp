@@ -33,4 +33,37 @@ TEST(SwitchServiceWait, NeitherWaitsOutTheBound)
     EXPECT_GE(msSince(start), 290.0);
     EXPECT_LT(msSince(start), 3000.0);
 }
+
+TEST(SwitchServiceWait, InvalidResourceReturnsNullInsteadOfUnfilteredResources)
+{
+    EXPECT_EQ(switch_service_wait_resource(nullptr), nullptr);
+    EXPECT_EQ(switch_service_wait_resource("\xff"), nullptr);
+}
+
+TEST(SwitchServiceWait, ArmWithMissingMatchingReleasesRemainingDictionary)
+{
+    SwitchServiceWait w = {};
+    w.armed = true;
+    w.matching[0] = IOServiceMatching("IOResources");
+    ASSERT_NE(w.matching[0], nullptr);
+    w.matching[1] = nullptr;
+    switch_service_wait_arm(&w);
+    EXPECT_FALSE(w.armed);
+    EXPECT_EQ(w.matching[0], nullptr);
+    EXPECT_EQ(w.matching[1], nullptr);
+    EXPECT_EQ(w.matches[0], 0u);
+    EXPECT_EQ(w.matches[1], 0u);
+
+    w = {};
+    w.armed = true;
+    w.matching[0] = nullptr;
+    w.matching[1] = switch_service_wait_resource("IOKit");
+    ASSERT_NE(w.matching[1], nullptr);
+    switch_service_wait_arm(&w);
+    EXPECT_FALSE(w.armed);
+    EXPECT_EQ(w.matching[0], nullptr);
+    EXPECT_EQ(w.matching[1], nullptr);
+    EXPECT_EQ(w.matches[0], 0u);
+    EXPECT_EQ(w.matches[1], 0u);
+}
 }  // namespace

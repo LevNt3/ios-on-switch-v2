@@ -84,53 +84,45 @@ struct XrBlendRoutesTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var ran = 0
-        for route in Self.routes {
-            var worst = 0
-            var micros = 0.0
-            for format in Self.formats {
-                let cell = "\(format.name)_\(route.name)"
-                do {
-                    let (texels, failed) = try await Self.golden(gpu, format, route)
-                    guard let texels else {
-                        metrics.set(cell + "_failed", failed)
-                        continue
+        try await FacadeRun.judged(
+            catchErrors: false, fitLogLimit: 720,
+            fitLogKeeping: ["paths", "failed_cbs", "xr_stand_in_worst_code", "us_stand_in"]
+        ) { gpu, metrics in
+            var ran = 0
+            for route in Self.routes {
+                var worst = 0
+                var micros = 0.0
+                for format in Self.formats {
+                    let cell = "\(format.name)_\(route.name)"
+                    do {
+                        let (texels, failed) = try await Self.golden(gpu, format, route)
+                        guard let texels else {
+                            metrics.set(cell + "_failed", failed)
+                            continue
+                        }
+                        let apart = Self.apart(texels, format)
+                        worst = max(worst, apart.worst)
+                        metrics.set(cell + "_worst_code", apart.worst)
+                        metrics.set(cell + "_off", apart.off)
+                        for (b, bandWorst) in apart.bands
+                            .enumerated() { metrics.set(cell + "_band\(b)_worst", bandWorst) }
+                        ran += 1
+                        let timing = try await Self.timed(gpu, format, route)
+                        guard !timing.path.hasPrefix("error:") else {
+                            metrics.set(cell + "_failed", timing.path)
+                            continue
+                        }
+                        micros += timing.gpuMilliseconds * 1000
+                        metrics.set(cell + "_us", timing.gpuMilliseconds * 1000, digits: 0)
+                    } catch {
+                        metrics.set(cell + "_failed", GPU.describe(error))
                     }
-                    let apart = Self.apart(texels, format)
-                    worst = max(worst, apart.worst)
-                    metrics.set(cell + "_worst_code", apart.worst)
-                    metrics.set(cell + "_off", apart.off)
-                    for (b, bandWorst) in apart.bands.enumerated() { metrics.set(cell + "_band\(b)_worst", bandWorst) }
-                    ran += 1
-                    let timing = try await Self.timed(gpu, format, route)
-                    guard !timing.path.hasPrefix("error:") else {
-                        metrics.set(cell + "_failed", timing.path)
-                        continue
-                    }
-                    micros += timing.gpuMilliseconds * 1000
-                    metrics.set(cell + "_us", timing.gpuMilliseconds * 1000, digits: 0)
-                } catch {
-                    metrics.set(cell + "_failed", GPU.describe(error))
                 }
+                metrics.set("xr_\(route.name)_worst_code", worst)
+                metrics.set("us_\(route.name)", micros, digits: 0)
             }
-            metrics.set("xr_\(route.name)_worst_code", worst)
-            metrics.set("us_\(route.name)", micros, digits: 0)
+            return [("a route drew a format", ran > 0)]
         }
-        metrics.set("paths", gpu.paths.isEmpty ? "-" : gpu.paths.text)
-        let counted = GM20BFacade.counters(of: gpu.device)
-        metrics.merge(PathTally.counterMetrics(before: before, after: counted))
-        metrics.fitLog(within: 720, keeping: ["paths", "failed_cbs", "xr_stand_in_worst_code", "us_stand_in"])
-        return .judged(
-            [
-                ("a route drew a format", ran > 0), ("every command buffer on the driver", gpu.paths.offRaw.isEmpty),
-                FailedCounts.judged(before: before, after: counted, own: gpu.paths, &metrics),
-            ], metrics, proof: gpu.proof
-        )
     }
 
     static func region(_ x: Int, _ y: Int) -> Int { (y / band) * quads + x / band }
@@ -160,11 +152,13 @@ struct XrBlendRoutesTest: HWTest {
             == kCVReturnSuccess, let buffer = made,
             let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
         else { throw TestFailure("no \(format.name) pixel buffer") }
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format.pixel, width: width, height: height, mipmapped: false
+        let descriptor = MTLTextureDescriptor.texture2D(
+            format.pixel,
+            width,
+            height,
+            usage: [.renderTarget, .shaderRead],
+            storage: .shared
         )
-        descriptor.usage = [.renderTarget, .shaderRead]
-        descriptor.storageMode = .shared
         guard let texture = gpu.device.makeTexture(descriptor: descriptor, iosurface: surface, plane: 0) else {
             throw TestFailure("no \(format.name) texture over its surface")
         }
@@ -194,12 +188,7 @@ struct XrBlendRoutesTest: HWTest {
         }
         let step = width / quads, rows = height / bands
         return try await gpu.run(tolerateError: true) { commands in
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = target.texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].clearColor = clear
-            pass.colorAttachments[0].storeAction = .store
-            let encoder = commands.makeRenderCommandEncoder(descriptor: pass)!
+            let encoder = commands.makeRenderCommandEncoder(descriptor: GPU.pass(target.texture, clear: clear))!
             encoder.setRenderPipelineState(state)
             for b in 0 ..< bands {
                 for k in 0 ..< quads {

@@ -28,7 +28,7 @@ load("@xcode//:defs.bzl", "IPHONEOS_SDK", "XCODE_TOOLCHAIN")
 load("//bazel/platforms:transitions.bzl", "kernel_transition")
 load("//ipsw:ipsw.bzl", "IpswInfo")
 load("//kits/SwitchABI:defs.bzl", "ABI_INCLUDE", "ABI_PACKAGE")
-load(":common.bzl", "KERNEL_TOOL_ATTRS", "PY_TOOLCHAIN", "XCODE_EXECUTION", "run_tool")
+load(":common.bzl", "XCODE_EXECUTION", "run_tool")
 load(":layout.bzl", "KERNEL_PACKAGE", "TREE_ROOT")
 
 KernelObjectsInfo = provider(
@@ -43,6 +43,24 @@ _C_RECIPES = ["osfmk_c", "bsd_c", "mockfs_c", "freestanding_c"]
 # Vendored code below a driver's directory: its own cc_library, which clang-tidy skips.
 FOREIGN_DIRS = ["linux/", "nouveau/"]
 
+# Libraries whose .o files are parsed as Mach-O by switch_abi_bindings (must stay non-LTO).
+_ABI_BINDINGS_LIBS = {
+    "NativeAES_cc": True,
+    "NativeLegacyDisplay_cc": True,
+    "NativeSwitchBlock_cc": True,
+    "NativeSwitchWatchdog_cc": True,
+    "ShengPlatformPower_cc": True,
+    "SwitchAccelStub_cc": True,
+    "SwitchBrightness_cc": True,
+    "SwitchDisplayPort_cc": True,
+    "SwitchJoyCon_cc": True,
+    "SwitchTouch_cc": True,
+    "SwitchUSB_cc": True,
+    "SwitchWLAN_cc": True,
+    "TegraGM20B_cc": True,
+    "TegraVIC_cc": True,
+}
+
 # Generated headers a driver's flags name ({build}/<dir>) -> the target in the tree package that brings them.
 GENERATED_HEADERS = {
     "storage-abi": "//{}:gen_storage_abi".format(KERNEL_PACKAGE),
@@ -55,14 +73,8 @@ KERNEL_SDK = "//kernel:sdk"
 # Headers every driver may include besides its own (the GPU package's OriginalAcceleratorABI.h).
 EXTRA_HEADERS = "//{}:hdrs_extra".format(KERNEL_PACKAGE)
 
-def _one_package():
-    """The layout before the move: every driver in the kernel tree's one package (kernel/rules/layout.bzl)."""
-    return native.package_name() == TREE_ROOT
-
 def _headers_label(directory):
     """The header library of a directory below the kernel tree (drivers/X, kits/X, diagnostics/switch)."""
-    if _one_package():
-        return ":hdrs_" + directory.replace("/", "_")
     return "//{}:hdrs".format(directory)
 
 _HEADER_GLOBS = ["**/*.h", "**/*.hpp", "**/*.inc"]
@@ -76,25 +88,72 @@ _DIAGNOSTICS_OFF_FLAGS = {
     "//conditions:default": [],
 }
 
-# --//kernel:recorder: the drivers' flight recorder hooks (kernel/switch/include/switch/recorder.h).
-_RECORDER_FLAGS = {
-    "//kernel:recorder_debug": ["-DSWITCH_RECORDER=1"],
-    "//conditions:default": [],
+_TELEMETRY_FLAGS = {
+    "recorder": ("//kernel:recorder_debug", "-DSWITCH_RECORDER=1"),
+    "sched": ("//bazel:stats_sched_on", "-DSWITCH_STATS_SCHED=1"),
+    "power": ("//bazel:stats_power_on", "-DSWITCH_STATS_POWER=1"),
+    "frame": ("//bazel:stats_frame_on", "-DSWITCH_STATS_FRAME=1"),
+    "gpu": ("//bazel:stats_gpu_on", "-DSWITCH_STATS_GPU=1"),
+    "io": ("//bazel:stats_io_on", "-DSWITCH_STATS_IO=1"),
 }
 
-_STATS_FLAGS = [
-    ("//bazel:stats_sched_on", "-DSWITCH_STATS_SCHED=1"),
-    ("//bazel:stats_power_on", "-DSWITCH_STATS_POWER=1"),
-    ("//bazel:stats_frame_on", "-DSWITCH_STATS_FRAME=1"),
-    ("//bazel:stats_gpu_on", "-DSWITCH_STATS_GPU=1"),
-    ("//bazel:prof_gpu_on", "-DSWITCH_PROF_GPU=1"),
-    ("//bazel:stats_io_on", "-DSWITCH_STATS_IO=1"),
-]
+_TELEMETRY_ORDER = ("recorder", "sched", "power", "frame", "gpu", "io")
 
-def _stats_selects():
+# Packages whose own sources or headers test SWITCH_STATS_* / SWITCH_RECORDER (drivers not naming a category keep
+# their compile cache across --config=measure and --//kernel:recorder).
+_PACKAGE_TELEMETRY = {
+    "drivers/NativeMobileDisplay": ("frame", "recorder"),
+    "drivers/NativeSwitchBlock": ("io", "sched", "recorder"),
+    "drivers/SwitchAudio": ("io",),
+    "drivers/SwitchBattery": ("power",),
+    "drivers/SwitchBluetooth": ("io",),
+    "drivers/SwitchBrightness": ("power",),
+    "drivers/SwitchButtons": ("recorder",),
+    "drivers/SwitchJoyCon": ("io", "recorder"),
+    "drivers/SwitchMotion": ("io",),
+    "drivers/SwitchPower": ("power", "recorder"),
+    "drivers/SwitchTouch": ("frame", "io", "recorder"),
+    "drivers/SwitchUSB": ("io",),
+    "drivers/SwitchWLAN": ("io",),
+    "drivers/TegraDisplayFlip": ("frame", "recorder"),
+    "drivers/TegraGM20B": ("gpu", "sched", "frame", "recorder"),
+    "drivers/TegraHost1x": ("io",),
+    "drivers/TegraNVDEC": ("io",),
+    "drivers/TegraNVJPG": ("io",),
+    "drivers/TegraSE": ("io",),
+    "drivers/TegraSPI": ("io",),
+    "drivers/TegraVIC": ("io",),
+    "kits/SwitchEngineGate": ("io",),
+}
+
+# Packages whose public headers test SWITCH_STATS_* / SWITCH_RECORDER (propagated to drivers via hdr_deps).
+_HEADER_TELEMETRY = {
+    "drivers/NativeMobileDisplay": ("frame",),
+    "drivers/NativeSwitchBlock": ("io",),
+    "drivers/SwitchAudio": ("io",),
+    "drivers/SwitchBluetooth": ("io",),
+    "drivers/SwitchPower": ("power",),
+    "drivers/SwitchUSB": ("io",),
+    "drivers/SwitchWLAN": ("io",),
+    "drivers/TegraDisplayFlip": ("frame", "recorder"),
+    "drivers/TegraGM20B": ("gpu", "recorder"),
+    "drivers/TegraNVJPG": ("io",),
+    "drivers/TegraVIC": ("io",),
+    "kits/SwitchEngineGate": ("io",),
+}
+
+def _telemetry_selects(own, hdr_deps):
+    cats = {}
+    for cat in _PACKAGE_TELEMETRY.get(own, ()):
+        cats[cat] = True
+    for dep in hdr_deps or []:
+        for cat in _HEADER_TELEMETRY.get(dep, ()):
+            cats[cat] = True
     out = []
-    for setting, flag in _STATS_FLAGS:
-        out = out + select({setting: [flag], "//conditions:default": []})
+    for cat in _TELEMETRY_ORDER:
+        if cat in cats:
+            setting, flag = _TELEMETRY_FLAGS[cat]
+            out = out + select({setting: [flag], "//conditions:default": []})
     return out
 
 def _recipe_name(label, valid):
@@ -128,31 +187,6 @@ def _src_path(src):
     """The package-relative path (or label) of a source, and its basename."""
     path = src[1:] if src.startswith(":") else src
     return path, path.rpartition("/")[2].rpartition(":")[2]
-
-def kernel_header_libraries(dirs, extra = []):
-    """hdrs_<dir> for each directory (its headers, any depth) and all_kernel_headers (every one, plus extra)."""
-    names = []
-    for d in dirs:
-        name = "hdrs_" + d.replace("/", "_")
-        cc_library(
-            name = name,
-            hdrs = native.glob([d + "/" + g for g in _HEADER_GLOBS], allow_empty = True),
-            target_compatible_with = _KERNEL_ONLY,
-            tags = ["kernel"],
-        )
-        names.append(":" + name)
-    cc_library(
-        name = "hdrs_extra",
-        hdrs = extra,
-        target_compatible_with = _KERNEL_ONLY,
-        tags = ["kernel"],
-    )
-    cc_library(
-        name = "all_kernel_headers",
-        deps = names + [":hdrs_extra"],
-        target_compatible_with = _KERNEL_ONLY,
-        tags = ["kernel"],
-    )
 
 def kernel_headers(name = "hdrs", extra = []):
     """A package's headers (any depth, as hdr_deps name them) as a kernel cc_library, and :headers, the same files."""
@@ -193,19 +227,20 @@ def kernel_driver(
         prelink = [],
         prelink_cuts = [],
         prelink_deferred = [],
+        release_lto = None,
         xnu = None,  # @unused: the kernel SDK replaced the XNU build as a compile input
         visibility = None,
         tags = []):
     """A kernel driver: cc_library targets for the kernel platform, and <name>, its objects in link order.
 
-    dir defaults to drivers/<name>; srcs to its .cpp files (sorted) followed by its firmware.S, if it has one. Names in
+    dir defaults to ""; srcs to its .cpp files (sorted) followed by its firmware.S, if it has one. Names in
     srcs are relative to dir; anything else is a label ("//bazel/pinned:...", "//kernel/xnu-10063.141.1:..."). hdr_deps: header
-    directories (e.g. "drivers/ArmGIC") the driver includes besides its own; None means every one. The compile
-    sandbox holds only those: "fatal error: '../X/Y.h' file not found" means drivers/X belongs in hdr_deps."""
+    directories (e.g. "drivers/ArmGIC") the driver includes besides its own. The compile sandbox holds only those:
+    "fatal error: '../X/Y.h' file not found" means drivers/X belongs in hdr_deps."""
     package = native.package_name()
     if dir == None:
-        dir = ("drivers/" + name) if _one_package() else ""
-    if not _one_package() and not native.existing_rule("hdrs"):
+        dir = ""
+    if not native.existing_rule("hdrs"):
         kernel_headers()
     prefix = (dir + "/") if dir else ""
     if srcs == None:
@@ -224,26 +259,14 @@ def kernel_driver(
         features.append("-kernel_warnings")
 
     cxx_flags = (["-I", "{xnu}/osfmk"] if include_osfmk else []) + (["-I", ABI_INCLUDE] if abi else []) + copts
-    if hdr_deps == None and _one_package():
-        header_deps = [KERNEL_SDK, ":all_kernel_headers"]
-    else:
-        # Its own directory's headers (or, below drivers/X, X's), the ones it names, and the extra ones (hdrs_extra).
-        # (Since the layout move, a driver without hdr_deps sees only its own package's headers.)
-        if _one_package():
-            own = "/".join(dir.split("/")[:2]) if dir.startswith("drivers/") or dir.startswith("kits/") else dir
-        else:
-            own = package[len(TREE_ROOT) + 1:] if TREE_ROOT else package
-        header_deps = [KERNEL_SDK]
-        if not _one_package() or native.existing_rule("hdrs_" + own.replace("/", "_")):
-            header_deps.append(_headers_label(own))
-        for d in hdr_deps or []:
-            if d == own:
-                continue
-            if _one_package() and not native.existing_rule("hdrs_" + d.replace("/", "_")):
-                fail("{}: hdr_deps names {}, which has no headers (kernel_header_libraries)".format(name, d))
-            header_deps.append(_headers_label(d))
-        header_deps.append(EXTRA_HEADERS)
-    header_deps = header_deps + ["{}:{}".format(ABI_PACKAGE, cls) for cls in abi]
+    own = package[len(TREE_ROOT) + 1:] if TREE_ROOT else package
+    non_sdk_header_deps = [_headers_label(own)]
+    for d in hdr_deps or []:
+        if d != own:
+            non_sdk_header_deps.append(_headers_label(d))
+    non_sdk_header_deps.append(EXTRA_HEADERS)
+    non_sdk_header_deps = non_sdk_header_deps + ["{}:{}".format(ABI_PACKAGE, cls) for cls in abi]
+    header_deps = [KERNEL_SDK] + non_sdk_header_deps
 
     # Sources by the cc_library that compiles them; parts[i] is the index of source i's library.
     groups, order, parts = {}, [], []
@@ -266,6 +289,9 @@ def kernel_driver(
         groups[key].append(src)
         parts.append(order.index(key))
 
+    late_basenames = {b: True for b in late}
+    check_basenames = {spec.split(" ")[1]: True for spec in abi_checks.values()}
+    telemetry_opts = _telemetry_selects(own, hdr_deps)
     cc_deps = []
     for key in order:
         group = groups[key]
@@ -279,27 +305,36 @@ def kernel_driver(
                 fw_dir = (_src_path(firmware[0])[0].rpartition("/")[0] + "/firmware").lstrip("/")
                 asm_flags += ["-I", (package + "/" + fw_dir) if package else fw_dir]
                 additional = native.glob([fw_dir + "/**"], allow_empty = True)
+            asm_kwargs = {"toolchains": [KERNEL_SDK]} if asm_copts else {}
             cc_library(
                 name = lib,
                 srcs = group,
                 copts = _expand(asm_flags),
                 additional_compiler_inputs = additional,
-                deps = header_deps,
-                toolchains = [KERNEL_SDK],
+                deps = header_deps if asm_copts else non_sdk_header_deps,
                 target_compatible_with = _KERNEL_ONLY,
                 tags = ["kernel", "no-lint"] + tags,
+                **asm_kwargs
             )
         else:
             lib = name + ("_foreign_cc" if key == "foreign" else ("_cc" if key == "own" else "_" + key.rpartition(".")[0] + "_cc"))
             flags = cxx_flags + c_copts + extra
-            stats_opts = _stats_selects()
+            group_telemetry = [] if key == "foreign" else telemetry_opts
+            group_basenames = [_src_path(s)[1] for s in group]
+            needs_macho = (
+                lib in _ABI_BINDINGS_LIBS or
+                any([b in late_basenames for b in group_basenames]) or
+                any([b in check_basenames for b in group_basenames])
+            )
+            use_lto = (not needs_macho and (key == "foreign" or not abi)) if release_lto == None else bool(release_lto)
+            lib_features = features + (["-kernel_nolto"] if use_lto else [])
             cc_library(
                 name = lib,
                 srcs = group,
                 hdrs = hdrs,
-                cxxopts = _expand(cxx_flags + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + select(_RECORDER_FLAGS) + stats_opts,
-                conlyopts = _expand(c_copts + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + select(_RECORDER_FLAGS) + stats_opts,
-                features = features,
+                cxxopts = _expand(cxx_flags + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + group_telemetry,
+                conlyopts = _expand(c_copts + extra) + select(_DIAGNOSTICS_OFF_FLAGS) + group_telemetry,
+                features = lib_features,
                 deps = header_deps + _generated(flags),
                 toolchains = [KERNEL_SDK],
                 target_compatible_with = _KERNEL_ONLY,
@@ -323,6 +358,9 @@ def kernel_driver(
         prelink = prelink,
         prelink_cuts = prelink_cuts,
         prelink_deferred = prelink_deferred,
+        objcopy = "@llvm//:bin/llvm-objcopy" if late else None,
+        subclass = (ABI_PACKAGE + ":subclass") if late else None,
+        kernelcache = "//ipsw:kernelcache" if abi_checks else None,
         visibility = visibility,
         tags = tags,
     )
@@ -394,7 +432,7 @@ def _kernel_driver_objects_impl(ctx):
             # cmake/XnuRecipes.cmake switch_late_object.
             late_obj = ctx.actions.declare_file(out_dir + "/" + stem + ".late.o")
             ctx.actions.run(
-                executable = ctx.executable._objcopy,
+                executable = ctx.executable.objcopy,
                 arguments = [
                     "--remove-section=__DATA,__mod_init_func",
                     "--globalize-symbol=__GLOBAL__sub_I_" + src.basename,
@@ -409,7 +447,7 @@ def _kernel_driver_objects_impl(ctx):
             final = late_obj
             late_ok = ctx.actions.declare_file(out_dir + "/" + stem + ".late-ok")
             ctx.actions.run(
-                executable = ctx.executable._subclass,
+                executable = ctx.executable.subclass,
                 arguments = ["late", "--object", obj.path, "--late", late_obj.path, "--out", late_ok.path],
                 inputs = [obj, late_obj],
                 outputs = [late_ok],
@@ -427,7 +465,7 @@ def _kernel_driver_objects_impl(ctx):
                     "--class",
                     check.cls,
                     "--kernelcache",
-                    ctx.file._kernelcache.path,
+                    ctx.file.kernelcache.path,
                     "--object",
                     obj.path,
                     "--late",
@@ -437,10 +475,11 @@ def _kernel_driver_objects_impl(ctx):
                     "--output",
                     checked.path,
                 ],
-                depset([obj, final, check.bindings, ctx.file._kernelcache]),
+                depset([obj, final, check.bindings, ctx.file.kernelcache]),
                 [checked],
                 "KernelAbiCheck",
                 "Checking {} against the original kernelcache ({})".format(src.basename, check.cls),
+                xcode = False,
             )
             validations.append(checked)
         objects.append(final)
@@ -466,7 +505,7 @@ _kernel_driver_objects = rule(
     implementation = _kernel_driver_objects_impl,
     doc = "A driver's objects (from its kernel cc_library targets) in source order, named as the archives expect; " +
           "late objects and ABI checks.",
-    attrs = dict(KERNEL_TOOL_ATTRS, **{
+    attrs = {
         "srcs": attr.label_list(allow_files = [".cpp", ".cc", ".mm", ".c", ".S", ".s"], mandatory = True),
         "parts": attr.int_list(mandatory = True, doc = "for each source, the index of the cc_deps entry compiling it"),
         "cc_deps": attr.label_list(providers = [CcInfo], cfg = kernel_transition, mandatory = True),
@@ -481,12 +520,11 @@ _kernel_driver_objects = rule(
         "prelink": attr.string_list(),
         "prelink_cuts": attr.string_list(),
         "prelink_deferred": attr.string_list(),
-        "_objcopy": attr.label(default = "@llvm//:bin/llvm-objcopy", executable = True, allow_single_file = True, cfg = "exec"),
-        "_subclass": attr.label(default = ABI_PACKAGE + ":subclass", executable = True, cfg = "exec"),
-        "_kernelcache": attr.label(default = "//ipsw:kernelcache", allow_single_file = True),
+        "objcopy": attr.label(executable = True, allow_single_file = True, cfg = "exec"),
+        "subclass": attr.label(executable = True, cfg = "exec"),
+        "kernelcache": attr.label(allow_single_file = True),
         "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
-    }),
-    toolchains = [PY_TOOLCHAIN],
+    },
 )
 
 def _kernel_archive_impl(ctx):
@@ -508,7 +546,7 @@ def _kernel_archive_impl(ctx):
     ctx.actions.run(
         executable = XCODE_TOOLCHAIN + "/ar",
         arguments = [args],
-        inputs = depset(members + [ctx.file._xcode_env, ctx.file._xcode_identity]),
+        inputs = depset(members + [ctx.file._xcode_identity]),
         outputs = [out],
         env = {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
@@ -536,54 +574,12 @@ def _kernel_archive_impl(ctx):
 kernel_archive = rule(
     implementation = _kernel_archive_impl,
     doc = "A static archive of drivers' objects, members in the given order (with -force_load, the link order).",
-    attrs = dict(KERNEL_TOOL_ATTRS, **{
+    attrs = {
         "out": attr.string(mandatory = True),
         "members": attr.label_list(allow_files = [".o"]),
         "_diagnostics": attr.label(default = "//bazel:diagnostics"),
-    }),
-)
-
-def _kernel_objects_digest_impl(ctx):
-    out = ctx.actions.declare_file(ctx.attr.name + ".txt")
-    objects = []
-    for m in ctx.attr.members:
-        objects += m[KernelObjectsInfo].objects if KernelObjectsInfo in m else m.files.to_list()
-    args = ctx.actions.args()
-    args.add(out)
-    args.add_all(objects)
-    ctx.actions.run_shell(
-        arguments = [args],
-        command = 'out="$1"; shift; /usr/bin/shasum -a 256 "$@" | /usr/bin/cut -d" " -f1 | /usr/bin/shasum -a 256 | ' +
-                  '/usr/bin/cut -d" " -f1 > "$out"',
-        inputs = objects,
-        outputs = [out],
-        env = {"LC_ALL": "C"},
-        mnemonic = "KernelObjectsDigest",
-        progress_message = "Naming " + str(ctx.label) + "'s objects",
-    )
-    return [DefaultInfo(files = depset([out]))]
-
-kernel_objects_digest = rule(
-    implementation = _kernel_objects_digest_impl,
-    doc = "One sha256 over the objects the kernel links for `members`, in order: a driver's build identity, made on " +
-          "the build host from the same configured objects the kernel archives.",
-    attrs = {"members": attr.label_list(mandatory = True, allow_files = [".o"])},
-)
-
-def _stage_files_impl(ctx):
-    outs = []
-    for target, path in ctx.attr.files.items():
-        src = target.files.to_list()[0]
-        out = ctx.actions.declare_file(path)
-        ctx.actions.symlink(output = out, target_file = src)
-        outs.append(out)
-    return [DefaultInfo(files = depset(outs))]
-
-stage_files = rule(
-    implementation = _stage_files_impl,
-    doc = "Places files at paths below this package's output directory (e.g. pinned headers at build/<dir>/, where " +
-          "the CMake flow's -I flags expected them).",
-    attrs = {"files": attr.label_keyed_string_dict(allow_files = True)},
+        "_xcode_identity": attr.label(default = "@xcode//:identity", allow_single_file = True),
+    },
 )
 
 def _kernel_prelink_impl(ctx):
@@ -627,6 +623,7 @@ def _kernel_prelink_impl(ctx):
         [plan],
         "KernelPrelinkPlan",
         "Planning the prelink of the original kexts",
+        xcode = False,
     )
     run_tool(
         ctx,
@@ -636,6 +633,7 @@ def _kernel_prelink_impl(ctx):
         [out],
         "KernelPrelink",
         "Prelinking the original kexts into " + ctx.attr.out,
+        xcode = False,
     )
 
     # The report (--output_groups=report) prelinks again in one process and refuses unless it makes the same bytes.
@@ -647,6 +645,7 @@ def _kernel_prelink_impl(ctx):
         [report],
         "KernelPrelinkReport",
         "Reporting the prelink of " + ctx.attr.out,
+        xcode = False,
     )
     return [DefaultInfo(files = depset([out])), OutputGroupInfo(report = depset([report]))]
 
@@ -656,7 +655,7 @@ kernel_prelink = rule(
           "prelinked into the linked kernel: a plan from the original kernelcache alone (rerun only when it or the " +
           "lists change), applied to the native kernel; the report in the report output group. The selected kind's " +
           "declared sites (kits/SwitchABI/sites.py) are the one change to Apple's code, each original word checked first.",
-    attrs = dict(KERNEL_TOOL_ATTRS, **{
+    attrs = {
         "out": attr.string(default = "kernel.macho"),
         "kernel": attr.label(mandatory = True, providers = [KernelObjectsInfo]),
         "kernelcache": attr.label(default = "//ipsw:kernelcache", allow_single_file = True),
@@ -668,6 +667,5 @@ kernel_prelink = rule(
         "sites": attr.label(default = "//kits/SwitchABI:sites", allow_files = [".json"], doc = "the selected kind's declared sites in Apple's kexts (kits/SwitchABI/sites.py)"),
         "_emit_prelink": attr.label(default = "//tools/prelink:emit_prelink", executable = True, cfg = "exec"),
         "_ipsw_kind": attr.label(default = "//ipsw:current", providers = [IpswInfo]),
-    }),
-    toolchains = [PY_TOOLCHAIN],
+    },
 )

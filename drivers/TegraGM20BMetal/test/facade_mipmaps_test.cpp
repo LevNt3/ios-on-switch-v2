@@ -2,8 +2,11 @@
 // generateMipmapsForTexture: on the facade: Metal's leaves and stops, each format's engine (the 2D engine, the pack's
 // mip states, the word mip states of formats the GM20B cannot filter), views' levels and layers.
 #include "facade_blit_engines.h"
+#include "bazel/testing/fresh_process.h"
+#include "kits/SwitchGM20B/SwitchGM20B.h"
 #include "kits/SwitchGM20B/SwitchGM20B3D.h"
 #include "../device_answers.h"
+#include "../mip.h"
 
 namespace {
 
@@ -24,19 +27,7 @@ protected:
 
     static id<MTLTexture> texture(MTLPixelFormat format = MTLPixelFormatRGBA8Unorm, bool array = false)
     {
-        auto *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:32 height:32 mipmapped:YES];
-        d.storageMode = MTLStorageModePrivate;
-        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
-        if (array) {
-            d.textureType = MTLTextureType2DArray;
-            d.arrayLength = 2;
-        }
-        return [device newTextureWithDescriptor:d];
-    }
-
-    static id<MTLTexture> view(id<MTLTexture> parent)
-    {
-        return [parent newTextureViewWithPixelFormat:parent.pixelFormat];
+        return harness::makeBlitTexture(device, format, 32, 32, true, array);
     }
 
     static id<MTLBuffer> buffer()
@@ -48,41 +39,19 @@ protected:
                        NSUInteger slice = 0, NSUInteger offset = 0)
     {
         const NSUInteger w = 32 >> level;
-        [e copyFromBuffer:b
-                   sourceOffset:offset
-              sourceBytesPerRow:w * 4
-            sourceBytesPerImage:w * w * 4
-                     sourceSize:MTLSizeMake(w, w, 1)
-                      toTexture:t
-               destinationSlice:slice
-               destinationLevel:level
-              destinationOrigin:MTLOriginMake(0, 0, 0)];
+        harness::blitUploadRect(e, b, t, w, w, 4, level, slice, offset);
     }
 
     static void read(id<MTLBlitCommandEncoder> e, id<MTLTexture> t, id<MTLBuffer> b, NSUInteger level = 1,
                      NSUInteger slice = 0, NSUInteger offset = 0)
     {
         const NSUInteger w = 32 >> level;
-        [e copyFromTexture:t
-                         sourceSlice:slice
-                         sourceLevel:level
-                        sourceOrigin:MTLOriginMake(0, 0, 0)
-                          sourceSize:MTLSizeMake(w, w, 1)
-                            toBuffer:b
-                   destinationOffset:offset
-              destinationBytesPerRow:w * 4
-            destinationBytesPerImage:w * w * 4];
+        harness::blitReadRect(e, t, b, w, w, 4, level, slice, offset);
     }
 
     static void execute(id<MTLCommandBuffer> cb, uint32_t mipSteps = 0, bool empty = false)
     {
-        harness::EngineRun run;
-        ASSERT_NO_FATAL_FAILURE(harness::commitOnRaw(cb, run));
-        if (empty)
-            EXPECT_EQ(run.copies, 0u);
-        else
-            EXPECT_GT(run.copies, 0u);
-        EXPECT_EQ(run.twod, mipSteps);
+        harness::executeBlit(cb, mipSteps, empty);
     }
 
     // The colour targets (address, format) the 3D engine's passes from job `first` on bound
@@ -90,22 +59,16 @@ protected:
     {
         std::vector<std::pair<uint64_t, uint32_t>> out;
         uint64_t address = 0;
-        for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-            const auto &words = kernel_model::model.jobs[j].words;
-            std::vector<switch_gm20b_method> methods(words.size());
-            const long count = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
-            for (long k = 0; k < count; ++k) {
-                const auto &m = methods[k];
-                if (m.subchannel != gm20b::SUBC_3D)
-                    continue;
-                if (m.method == NVB197_SET_COLOR_TARGET_A(0))
-                    address = uint64_t(m.value) << 32;
-                else if (m.method == NVB197_SET_COLOR_TARGET_B(0))
-                    address |= m.value;
-                else if (m.method == NVB197_SET_COLOR_TARGET_FORMAT(0) && m.value)
-                    out.emplace_back(address, m.value);
-            }
-        }
+        harness::forEachDecodedMethod(first, kernel_model::model.jobs.size(), [&](const switch_gm20b_method &m) {
+            if (m.subchannel != gm20b::SUBC_3D)
+                return;
+            if (m.method == NVB197_SET_COLOR_TARGET_A(0))
+                address = uint64_t(m.value) << 32;
+            else if (m.method == NVB197_SET_COLOR_TARGET_B(0))
+                address |= m.value;
+            else if (m.method == NVB197_SET_COLOR_TARGET_FORMAT(0) && m.value)
+                out.emplace_back(address, m.value);
+        });
         return out;
     }
 };
@@ -334,27 +297,11 @@ TEST_F(FacadeMipmaps, GenerateMipmapsOfAnIntegerFormatTakesTheOddTexelOfTheLevel
                 }
         };
         each([&](uint32_t layer, uint32_t level, uint32_t w, uint32_t h, uint64_t offset) {
-            [e copyFromBuffer:in
-                       sourceOffset:offset
-                  sourceBytesPerRow:w * c.bpp
-                sourceBytesPerImage:w * h * c.bpp
-                         sourceSize:MTLSizeMake(w, h, 1)
-                          toTexture:t
-                   destinationSlice:layer
-                   destinationLevel:level
-                  destinationOrigin:MTLOriginMake(0, 0, 0)];
+            harness::blitUploadRect(e, in, t, w, h, c.bpp, level, layer, offset);
         });
         [e generateMipmapsForTexture:t];
         each([&](uint32_t layer, uint32_t level, uint32_t w, uint32_t h, uint64_t offset) {
-            [e copyFromTexture:t
-                             sourceSlice:layer
-                             sourceLevel:level
-                            sourceOrigin:MTLOriginMake(0, 0, 0)
-                              sourceSize:MTLSizeMake(w, h, 1)
-                                toBuffer:out
-                       destinationOffset:offset
-                  destinationBytesPerRow:w * c.bpp
-                destinationBytesPerImage:w * h * c.bpp];
+            harness::blitReadRect(e, t, out, w, h, c.bpp, level, layer, offset);
         });
         [e endEncoding];
         EXPECT_EQ(((SwitchMetalCommandBuffer *)cb)->_pred0, 0u);
@@ -561,32 +508,86 @@ TEST_F(FacadeMipmaps, GenerateMipmapsUsesTheViewFormatAndParentRangeForArraysCub
         std::vector<uint64_t> addresses;
         std::vector<uint32_t> gotWidths, gotHeights, formats;
         uint64_t address = 0;
-        for (size_t j = first; j < kernel_model::model.jobs.size(); ++j) {
-            const auto &words = kernel_model::model.jobs[j].words;
-            std::vector<switch_gm20b_method> methods(words.size());
-            const long count = switch_gm20b_push_decode(words.data(), words.size(), methods.data(), methods.size());
-            ASSERT_GE(count, 0);
-            for (long k = 0; k < count; ++k) {
-                const auto &m = methods[k];
-                if (m.subchannel != gm20b::SUBC_3D)
-                    continue;
-                if (m.method == NVB197_SET_COLOR_TARGET_A(0))
-                    address = uint64_t(m.value) << 32;
-                else if (m.method == NVB197_SET_COLOR_TARGET_B(0))
-                    addresses.push_back(address | m.value);
-                else if (m.method == NVB197_SET_COLOR_TARGET_WIDTH(0))
-                    gotWidths.push_back(m.value);
-                else if (m.method == NVB197_SET_COLOR_TARGET_HEIGHT(0))
-                    gotHeights.push_back(m.value);
-                else if (m.method == NVB197_SET_COLOR_TARGET_FORMAT(0) && m.value)
-                    formats.push_back(m.value);
-            }
-        }
+        harness::forEachDecodedMethod(first, kernel_model::model.jobs.size(), [&](const switch_gm20b_method &m) {
+            if (m.subchannel != gm20b::SUBC_3D)
+                return;
+            if (m.method == NVB197_SET_COLOR_TARGET_A(0))
+                address = uint64_t(m.value) << 32;
+            else if (m.method == NVB197_SET_COLOR_TARGET_B(0))
+                addresses.push_back(address | m.value);
+            else if (m.method == NVB197_SET_COLOR_TARGET_WIDTH(0))
+                gotWidths.push_back(m.value);
+            else if (m.method == NVB197_SET_COLOR_TARGET_HEIGHT(0))
+                gotHeights.push_back(m.value);
+            else if (m.method == NVB197_SET_COLOR_TARGET_FORMAT(0) && m.value)
+                formats.push_back(m.value);
+        });
         EXPECT_EQ(addresses, want);
         EXPECT_EQ(gotWidths, widths);
         EXPECT_EQ(gotHeights, heights);
         EXPECT_EQ(formats, std::vector<uint32_t>(want.size(), 0xd6));
     }
+}
+
+void spdComputeMipmapsBatchFiveLevelsIntoOneDispatch()
+{
+    const char *spdName = gm20b::mipSpdKernel(MTLPixelFormatRGBA8Unorm_sRGB);
+    ASSERT_NE(spdName, nullptr);
+    gm20b::PackKernel spd = {};
+    spd.keyHash = gm20b::Pack::fnv(spdName, strlen(spdName));
+    spd.regionWord = -1;
+    spd.setBytes = 128;
+    spd.entries = 7;
+    spd.entry[0] = {0, uint8_t(gm20b::KernelTexture), 0, 0};
+    for (uint8_t slot = 1; slot <= 5; ++slot)
+        spd.entry[slot] = {uint16_t(slot * 16), uint8_t(gm20b::KernelTexture), slot, 0};
+    spd.entry[6] = {96, uint8_t(gm20b::KernelBuffer), 0, 0};
+    spd.readOnlyEntries = (1ull << 0) | (1ull << 6);
+
+    id<MTLDevice> dev =
+        harness::open(harness::writePack(harness::packKey(MTLPixelFormatBGRA8Unorm), {spd}, {}, true, "",
+                                         {{"raw.mip.mip_rgba8_srgb_frag", MTLPixelFormatRGBA8Unorm_sRGB}}));
+    ASSERT_NE(dev, nil);
+    id<MTLBuffer> srcBuf = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+    ASSERT_NE(srcBuf, nil);
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+
+    const auto runSpdCase = [&](NSUInteger side, uint32_t wantCompute, uint32_t want3D, const char *note) {
+        id<MTLTexture> tex = harness::makeBlitTexture(dev, MTLPixelFormatRGBA8Unorm_sRGB, side, side, true, false,
+                                                      MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        ASSERT_NE(tex, nil);
+        id<MTLCommandBuffer> init = [q commandBuffer];
+        id<MTLBlitCommandEncoder> b = [init blitCommandEncoder];
+        harness::blitUploadRect(b, srcBuf, tex, side, side);
+        [b endEncoding];
+        [init commit];
+        [init waitUntilCompleted];
+        const size_t first = kernel_model::model.jobs.size();
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        [e generateMipmapsForTexture:tex];
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        ASSERT_EQ(cb.status, MTLCommandBufferStatusCompleted);
+        uint32_t comp = 0, draws = 0;
+        harness::forEachDecodedMethod(first, kernel_model::model.jobs.size(), [&](const switch_gm20b_method &m) {
+            if (m.subchannel == gm20b::SUBC_COMPUTE && m.method == NVB1C0_SEND_PCAS_A)
+                comp++;
+            if (m.subchannel == gm20b::SUBC_3D && m.method == NVB197_SET_COLOR_TARGET_FORMAT(0) && m.value)
+                draws++;
+        });
+        EXPECT_EQ(comp, wantCompute) << note;
+        EXPECT_EQ(draws, want3D);
+    };
+
+    runSpdCase(32, 1u, 0u, "32x32 sRGB mip chain should batch all 5 levels into 1 SPD compute dispatch");
+    runSpdCase(64, 1u, 1u, "64x64 sRGB mip chain should use 1 SPD dispatch + 1 3D pass");
+}
+
+TEST(FacadeMipmapsSpd, SpdComputeMipmapsBatchFiveLevelsIntoOneDispatch)
+{
+    switch_ios::test::ExpectPassesInFreshProcess(spdComputeMipmapsBatchFiveLevelsIntoOneDispatch);
 }
 
 }  // namespace

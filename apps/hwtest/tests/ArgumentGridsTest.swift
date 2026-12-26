@@ -26,30 +26,14 @@ struct ArgumentGridsTest: HWTest {
     ]
 
     func run(_ context: TestContext) async throws -> Outcome {
-        let gpu = try GPU.make()
-        let kind = GM20BFacade.kind(of: gpu.device)
-        guard kind == "gm20b" else { return .skip("the default device is not the facade (\(kind))") }
-        let before = GM20BFacade.counters(of: gpu.device)
-        var metrics = Metrics()
-        var wrong: [String] = []
-        do {
-            try await exercise(gpu, &metrics, &wrong)
-        } catch {
-            metrics.set("draw", "threw: \(String(describing: error).prefix(200))")
-            wrong.append("threw")
+        try await FacadeRun.checked { gpu, metrics, wrong in
+            do {
+                try await exercise(gpu, &metrics, &wrong)
+            } catch {
+                metrics.set("draw", "threw: \(String(describing: error).prefix(200))")
+                wrong.append("threw")
+            }
         }
-        let failed = FailedCounts.judged(
-            before: before, after: GM20BFacade.counters(of: gpu.device), own: gpu.paths, &metrics
-        )
-        if !failed.1 { wrong.append(failed.0) }
-        return wrong.isEmpty ? .pass(metrics) : .fail(wrong.joined(separator: ","), metrics)
-    }
-
-    func texel(_ gpu: GPU, _ rgba: [UInt8]) throws -> MTLTexture {
-        let texture = try gpu.texture(.rgba8Unorm, 2, 2, usage: [.shaderRead], storage: .shared)
-        let pixels = Array([[UInt8]](repeating: rgba, count: 4).joined())
-        texture.replace(region: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0, withBytes: pixels, bytesPerRow: 8)
-        return texture
     }
 
     func exercise(_ gpu: GPU, _ metrics: inout Metrics, _ wrong: inout [String]) async throws {
@@ -70,8 +54,10 @@ struct ArgumentGridsTest: HWTest {
         guard let sampler = gpu.device.makeSamplerState(descriptor: MTLSamplerDescriptor()) else {
             throw TestFailure("no sampler")
         }
-        let red = try texel(gpu, [255, 0, 0, 255]), green = try texel(gpu, [0, 255, 0, 255])
-        let blue = try texel(gpu, [0, 0, 255, 255]), yellow = try texel(gpu, [255, 255, 0, 255])
+        let red = try FunctionArgumentEncoderTest.texel(gpu, [255, 0, 0, 255])
+        let green = try FunctionArgumentEncoderTest.texel(gpu, [0, 255, 0, 255])
+        let blue = try FunctionArgumentEncoderTest.texel(gpu, [0, 0, 255, 255])
+        let yellow = try FunctionArgumentEncoderTest.texel(gpu, [255, 255, 0, 255])
         let miss = try gpu.buffer([SIMD4<Float>(1, 0, 0, 1)]), hit = try gpu.buffer([SIMD4<Float>(0.2, 0.4, 0.6, 1)])
         let cyan = try gpu.buffer([SIMD4<Float>(0, 1, 1, 1)])
         var used: [MTLResource] = [red, green, blue, yellow, miss, hit, cyan]
@@ -103,20 +89,8 @@ struct ArgumentGridsTest: HWTest {
             metrics.set("nested", nested.joined(separator: ","))
         }
 
-        let pipeline = try gpu.render(fragment: "grid_fragment", format: .rgba8Unorm)
-        let target = try gpu.texture(.rgba8Unorm, 6, 1)
-        let timing = try await gpu.run { commands in
-            let render = commands.makeRenderCommandEncoder(descriptor: NativeArgumentEncoderTest.pass(target))!
-            render.useResources(used, usage: .read, stages: .fragment)
-            NativeArgumentEncoderTest.cover(render, pipeline, arguments)
-        }
-        let pixels = try await gpu.read(target, bytesPerPixel: 4)
-        let got = (0 ..< 6).map { Array(pixels.pixel($0, 0, width: 6)) }
-        metrics.set("draw", "\(timing.path)/\(got == Self.drawn ? "exact" : "wrong")")
-        if got != Self.drawn {
-            metrics.set("pixels", got.map { $0.map(String.init).joined(separator: ",") }.joined(separator: " "))
-            wrong.append("draw")
-        }
-        if timing.path != "gm20b" { wrong.append("draw_path") }
+        try await FunctionArgumentEncoderTest.drawAndCheck(
+            gpu, fragment: "grid_fragment", arguments: arguments, used: used, expected: Self.drawn, &metrics, &wrong
+        )
     }
 }

@@ -32,6 +32,9 @@ class OSObject;
 /* IOSurfaceRoot::lookupSurface(id, task): the surface, retained for the caller, or null */
 OSObject *tgm_surface_lookup(uint32_t id, void *task);
 OSObject *switch_gpu_surface_hold(uint32_t id, void *task, const uint64_t *pages, uint32_t count);
+OSObject *switch_gpu_surface_hold_existing(OSObject *surface, uint32_t id, const uint64_t *pages,
+					   uint32_t count, int prepared);
+int switch_gpu_surface_geometry_held(OSObject *surface, struct SwitchGpuSurfaceGeometry *geometry);
 const volatile uint64_t *switch_gpu_surface_generation(OSObject *surface);
 int switch_gpu_surface_client_memory(const OSObject *surface);
 #endif
@@ -81,6 +84,7 @@ int tgm_views_trap(void *client, uint32_t index, uint32_t id, uint32_t options);
 void tgm_views_gpu_writes(struct tgm_coh *c);
 /* tgm_views_gpu_writes for each surface a job writes: every GPU submission path (Submit, SubmitJob) calls it once its
  * uses are resolved and before its job is kicked, since the kept rows are read behind the surface's earlier writers. */
+int tgm_views_job_writes_needed(struct tgm_coh *const *written, uint32_t count);
 void tgm_views_job_writes(struct tgm_coh *const *written, uint32_t count);
 
 #ifdef __cplusplus

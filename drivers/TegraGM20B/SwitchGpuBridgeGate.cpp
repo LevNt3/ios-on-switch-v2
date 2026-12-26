@@ -35,7 +35,7 @@ void writeGate(volatile uint32_t *word, uint32_t value)
 {
 	__atomic_store_n(word, value, __ATOMIC_RELEASE);
 #if defined(__aarch64__) || defined(__arm64__)
-	__asm__ volatile("dsb sy" ::: "memory");
+	__asm__ volatile("dsb oshst" ::: "memory");
 #endif
 }
 

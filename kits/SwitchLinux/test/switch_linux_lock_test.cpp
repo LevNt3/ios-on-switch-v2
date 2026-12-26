@@ -184,6 +184,36 @@ TEST_F(SwitchLinuxLock, WriterWaitsForReadersToLeave)
     EXPECT_TRUE(written.load());
 }
 
+TEST_F(SwitchLinuxLock, WaitingWriterBlocksNewReaders)
+{
+    switch_linux_rwlock rw = SWITCH_LINUX_RWLOCK_INIT;
+    std::atomic<int> order{0};
+    std::atomic<int> writerOrder{0};
+    std::atomic<int> readerOrder{0};
+    switch_linux_read_lock(&rw);
+    std::thread writer([&] {
+        switch_linux_write_lock(&rw);
+        writerOrder.store(order.fetch_add(1, std::memory_order_acq_rel) + 1, std::memory_order_release);
+        switch_linux_write_unlock(&rw);
+    });
+    while ((__atomic_load_n(&rw.state, __ATOMIC_ACQUIRE) & SWITCH_LINUX_RW_WRITER_WAITING) == 0u)
+        std::this_thread::yield();
+    std::thread lateReader([&] {
+        switch_linux_read_lock(&rw);
+        readerOrder.store(order.fetch_add(1, std::memory_order_acq_rel) + 1, std::memory_order_release);
+        switch_linux_read_unlock(&rw);
+    });
+    for (int i = 0; i < 1000; ++i)
+        std::this_thread::yield();
+    EXPECT_EQ(writerOrder.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(readerOrder.load(std::memory_order_acquire), 0);
+    switch_linux_read_unlock(&rw);
+    writer.join();
+    lateReader.join();
+    EXPECT_EQ(writerOrder.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(readerOrder.load(std::memory_order_acquire), 2);
+}
+
 TEST_F(SwitchLinuxLock, RwlockExcludesWritersFromEveryone)
 {
     switch_linux_rwlock rw = SWITCH_LINUX_RWLOCK_INIT;

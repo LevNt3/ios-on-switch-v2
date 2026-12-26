@@ -98,7 +98,8 @@ TEST_F(McErrors, NoDramAtTheAddressPanicsInTheFilterAfterTheCaptureIsTaken)
     ASSERT_EQ(gWrites.size(), 1u);
     EXPECT_EQ(gWrites[0], std::make_pair(0x0u, 1u << 6))
         << "only the error bit is cleared, ARBITRATION_EMEM is not ours";
-    EXPECT_EQ(gReads, (std::vector<uint32_t>{0x0, 0x8, 0xc})) << "ERR_STATUS and ERR_ADR before the clear";
+    EXPECT_EQ(gReads, (std::vector<uint32_t>{0x0, 0x8, 0xc, 0x0}))
+        << "ERR_STATUS and ERR_ADR before the clear, then INTSTATUS readback";
     EXPECT_TRUE(switch_test_lines.empty());
 }
 
@@ -172,6 +173,10 @@ TEST(McErrorsStart, ReturnsBeforeTheGicAndItsThreadTakesWhatLatched)
     EXPECT_TRUE(started()->enabled);
     ASSERT_EQ(gLatchedLines.size(), 1u);
     EXPECT_NE(gLatchedLines[0].find("INVALID_APB_ASID_UPDATE"), std::string::npos);
+
+    const size_t threadsBefore = switch_test_threads.size();
+    EXPECT_EQ(tegra_mc_errors_start(), 0);
+    EXPECT_EQ(switch_test_threads.size(), threadsBefore);
 }
 
 // A storm of dropped swgroup writes: the first four in full, then one count line at SC7.
@@ -272,7 +277,7 @@ TEST_F(McErrors, ASecCarveoutViolationPanicsWithItsOwnCapture)
     EXPECT_EQ(panicked(),
               "TegraSMMU: MC error SECERR_SEC: SECERR_SEC: a read by csr_host1xdmar (host1x) (client 0x16) at "
               "0x80123000; INTSTATUS 0x2000 ERR_SEC_STATUS 0x96 ERR_SEC_ADR 0x80123000");
-    EXPECT_EQ(gReads, (std::vector<uint32_t>{0x0, 0x8, 0xc, 0x67c, 0x680}));
+    EXPECT_EQ(gReads, (std::vector<uint32_t>{0x0, 0x8, 0xc, 0x67c, 0x680, 0x0}));
     ASSERT_EQ(gWrites.size(), 1u);
     EXPECT_EQ(gWrites[0], std::make_pair(0x0u, 1u << 13)) << "cleared after every capture was read";
 }
@@ -479,26 +484,6 @@ void switch_mmio_model_write32(uintptr_t address, uint32_t value)
     if (address == kMc + 0x4)
         value &= ~gIntmaskDrops;
     gRegisters[address] = address == kMc ? gRegisters[address] & ~value : value;
-}
-
-uint16_t switch_mmio_model_read16(uintptr_t address)
-{
-    return static_cast<uint16_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write16(uintptr_t address, uint16_t value)
-{
-    switch_mmio_model_write32(address, value);
-}
-
-uint8_t switch_mmio_model_read8(uintptr_t address)
-{
-    return static_cast<uint8_t>(switch_mmio_model_read32(address));
-}
-
-void switch_mmio_model_write8(uintptr_t address, uint8_t value)
-{
-    switch_mmio_model_write32(address, value);
 }
 
 uintptr_t ml_io_map(uintptr_t phys_addr, uintptr_t)

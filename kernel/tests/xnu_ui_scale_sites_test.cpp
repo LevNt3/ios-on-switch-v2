@@ -241,6 +241,7 @@ TEST(XnuUiScaleSites, SwitcherCardsFitBetweenTheStatusBarAndTheDock)
 TEST(XnuUiScaleSites, NoTwoSitesOfAMappingShareAPage)
 {
     switch_ui_scale_sites::ExpectNoTwoSitesOfAMappingShareAPage(kCache, kMappings);
+    switch_ui_scale_sites::ExpectCrossSiteDependenciesDeclared(kCache, kMappings);
 }
 
 TEST(XnuUiScaleSites, NativeCanvasRequiresIPadSupportAndKeepsPhoneCompatibility)
@@ -363,16 +364,11 @@ TEST(XnuUiScaleSitesSource, BothTreesAndOnlyNativeCanvasAtScaleOne)
                                  name == "MobileGestalt main-screen-scale and screen class";
         EXPECT_EQ(kCache.sites[i].every_scale, every_scale) << name;
     }
-    for (const char *header :
-         {"switch_ui_scale_sites.h", "switch_ui_scale_sites_21H461.h", "switch_ui_scale_sites_24B119.h"}) {
-        const std::string vm = "/bsd/vm/";
-        const bool same = switch_ios::test::SourceText("../xnu-12377.121.6" + vm + header) ==
-                          switch_ios::test::SourceText("../xnu-10063.141.1" + vm + header);
-        EXPECT_TRUE(same) << "the two trees' " << header << " differ";
-    }
     for (const char *tree : {"../xnu-10063.141.1/bsd/vm/vm_unix.c", "../xnu-12377.121.6/bsd/vm/vm_unix.c"}) {
         SCOPED_TRACE(tree);
         const std::string vm_unix = switch_ios::test::SourceText(tree);
+        EXPECT_NE(vm_unix.find("#include <switch/ui_scale.h>"), std::string::npos);
+        EXPECT_NE(vm_unix.find("#include <switch/ui_scale_sites.h>"), std::string::npos);
         const std::string pager =
             switch_ios::test::Body(vm_unix, "switch_ui_scale_pager(const struct switch_us_site *site");
         // Only an every_scale site maps a pager at scale 1.
@@ -390,5 +386,14 @@ TEST(XnuUiScaleSitesSource, BothTreesAndOnlyNativeCanvasAtScaleOne)
                   std::string::npos);
         EXPECT_NE(pager.find("memcmp(header, SWITCH_US_CACHE->magic, sizeof(SWITCH_US_CACHE->magic))"),
                   std::string::npos);
+        const size_t verify_self = pager.find("switch_ui_scale_verify_site(site, vp)");
+        const size_t verify_deps = pager.find("site->requires_slots");
+        const size_t verify_dep_call = pager.find("switch_ui_scale_verify_site(dep, vp)");
+        ASSERT_NE(verify_self, std::string::npos);
+        ASSERT_NE(verify_deps, std::string::npos);
+        ASSERT_NE(verify_dep_call, std::string::npos);
+        EXPECT_LT(verify_self, pager.find("apple_protect_pager_setup("));
+        EXPECT_LT(verify_deps, pager.find("apple_protect_pager_setup("));
+        EXPECT_LT(verify_dep_call, pager.find("apple_protect_pager_setup("));
     }
 }

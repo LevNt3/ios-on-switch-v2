@@ -16,6 +16,7 @@
 #include <cstring>
 #include "../../kits/SwitchGM20B/SwitchGM20B.h"
 #include "../TegraGM20B/TegraGM20BSchedPolicy.h"
+#include "band_rates.h"
 #include "bounds.h"
 #include "kit.h"
 #include "push.h"
@@ -41,6 +42,8 @@ constexpr uint32_t kMaxStaticInstructions = 4096;
 constexpr uint64_t kBandWfiNs = 80'000;
 constexpr uint32_t kMinBandRows = 16;
 constexpr uint32_t kMinBandCols = 16;
+constexpr uint64_t kReleaseLearnMaxNs = 2'000'000'000ull;
+constexpr uint64_t kReleaseLearnIntervalNs = 100'000'000ull;
 // A band's scissor, draw words and progress release, plus the scissor put back after the last
 constexpr uint32_t kBandWords = 24;
 constexpr uint32_t kProgressReleaseWords = 5;
@@ -50,7 +53,8 @@ constexpr uint64_t kWorkMax = UINT64_MAX / 1000;
 // a x b lane instructions, at most kWorkMax (BatchWork's own product stops at a batch's limit)
 inline uint64_t laneWork(uint64_t a, uint64_t b)
 {
-    return b && a > kWorkMax / b ? kWorkMax : a * b;
+    const __uint128_t p = __uint128_t(a) * __uint128_t(b);
+    return p >= kWorkMax ? kWorkMax : uint64_t(p);
 }
 
 inline uint64_t workNs(uint64_t laneInstructions)
@@ -91,6 +95,38 @@ struct BandDraw {
     uint32_t rows = 0, cols = 0;
     bool unmeasured = false;
 };
+
+inline uint64_t releaseMemoryFloorNs(uint64_t units, bool writesMemory, bool storageOrRead, uint8_t samples)
+{
+    const uint64_t memPsPerUnit = writesMemory ? 2000u : (storageOrRead || samples > 1) ? 1500u : 250u;
+    return units > UINT64_MAX / memPsPerUnit ? kWorkMax : (units * memPsPerUnit) / 1000u;
+}
+
+inline BandDraw buildBandDraw(const BandRate &rate, uint64_t units, uint32_t fragmentInstructions, uint32_t vertices,
+                              uint32_t instances, uint32_t vertexInstructions, uint32_t rows, uint32_t cols,
+                              bool writesMemory, bool storageOrRead, uint8_t samples, bool releaseMode)
+{
+    const uint32_t staticInstructions = std::min(fragmentInstructions, kMaxStaticInstructions);
+    uint64_t staticFragmentNs = workNs(laneWork(units, staticInstructions));
+    if (releaseMode)
+        staticFragmentNs =
+            std::max(staticFragmentNs, releaseMemoryFloorNs(units, writesMemory, storageOrRead, samples));
+    BandDraw d;
+    d.fragmentNs = estimatedNs(rate, units, staticFragmentNs);
+    d.vertexNs = std::max<uint64_t>(workNs(laneWork(laneWork(vertices, instances), vertexInstructions)),
+                                    rate.nsPerBand.load(std::memory_order_relaxed));
+    d.rows = rows;
+    d.cols = cols;
+    d.unmeasured = units >= kMeasureUnits && !measuredOnce(rate);
+    return d;
+}
+
+inline bool shouldLearnReleaseSample(bool alreadyMeasured, uint64_t elapsedNs, uint64_t nowNs, uint64_t lastCheckNs)
+{
+    if (!elapsedNs || elapsedNs > kReleaseLearnMaxNs)
+        return false;
+    return !alreadyMeasured || nowNs - lastCheckNs >= kReleaseLearnIntervalNs;
+}
 
 struct BandGrid {
     uint32_t rows = 1, cols = 1;
@@ -140,7 +176,10 @@ inline BandGrid bandGrid(const BandDraw &d, uint64_t budgetNs, uint32_t left, ui
     uint64_t cap = std::min<uint64_t>({maxGeom, maxBands, left});
     const uint64_t perBandNs = std::max(d.vertexNs, std::min<uint64_t>(kBandWfiNs, budgetNs / 10));
     if (perBandNs) {
-        const uint64_t overheadCap = (ns / 8) / perBandNs + 1;
+        uint64_t overheadCap = (ns / 8) / perBandNs + 1;
+        // Once measured, allow 2 bands whenever splitting cuts single-band hold time meaningfully (perBandNs <= ns/2).
+        if (!d.unmeasured && overheadCap < 2 && perBandNs * 2 <= ns)
+            overheadCap = 2;
         cap = std::min(cap, overheadCap);
     }
     if (cap <= 1)

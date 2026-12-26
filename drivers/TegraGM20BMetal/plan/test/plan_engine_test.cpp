@@ -43,6 +43,13 @@ TEST(Engine, ProductionRoutesSelectableProbedRoutesWait)
     }
 }
 
+TEST(Engine, AllRulesSelectableUnderProvenOnChip)
+{
+    const Caps caps = chipCaps(kProvenOnChip);
+    for (size_t i = 0; i < size_t(Rule::Count); ++i)
+        EXPECT_TRUE(caps.selectable(Rule(i))) << kRuleNames[i];
+}
+
 TEST(Engine, CopiesOnTheCopyEngine)
 {
     const Caps caps = chipCaps();
@@ -63,6 +70,15 @@ TEST(Engine, CompressedCopyWaitsForItsProbe)
     const Choice twod = copyEngine(compressed, tex(80), chipCaps(probe(Probe::TwodScale)));
     EXPECT_EQ(twod.rule, Rule::CopyTwoD) << "through the texture unit, which reads compressed memory";
     EXPECT_EQ(twod.engine, Engine::TwoD);
+
+    const Caps proven = chipCaps(kProvenOnChip);
+    EXPECT_EQ(copyEngine(compressed, tex(80), proven).rule, Rule::CopyEngineCompressed);
+    EXPECT_EQ(copyEngine(tex(115, ResourceFacts::Compressed), tex(115), proven).rule, Rule::CopyEngineCompressed);
+    const Choice c128 = copyEngine(tex(125, ResourceFacts::Compressed), tex(125), proven);
+    EXPECT_EQ(c128.rule, Rule::CopyTwoD) << "C128 compressed falls through to 2D engine";
+    EXPECT_EQ(c128.engine, Engine::TwoD);
+    EXPECT_FALSE(copyEngine(tex(80, ResourceFacts::Compressed, 4), tex(80, 0, 4), proven).valid())
+        << "multisample compressed textures are excluded from both fast copy rules";
 }
 
 TEST(Engine, FillsOnTheCopyEngine)
@@ -77,6 +93,15 @@ TEST(Engine, ClearsOnThe3DEngineUntilTheTwoDFillIsProbed)
     EXPECT_EQ(clearEngine(pitch, chipCaps()).rule, Rule::ClearThreeD);
     EXPECT_EQ(clearEngine(pitch, chipCaps(probe(Probe::TwodFill))).rule, Rule::ClearTwoD);
     EXPECT_EQ(clearEngine(tex(80), chipCaps(probe(Probe::TwodFill))).rule, Rule::ClearThreeD) << "block-linear";
+
+    const Caps proven = chipCaps(kProvenOnChip);
+    for (uint16_t f : {10, 20, 30, 40, 60, 70, 71, 80, 81, 90, 94})
+        EXPECT_EQ(clearEngine(tex(f, 0, 1, Layout::Pitch), proven).rule, Rule::ClearTwoD) << f;
+    EXPECT_EQ(clearEngine(tex(115, 0, 1, Layout::Pitch), proven).rule, Rule::ClearThreeD) << "float colour";
+    EXPECT_EQ(clearEngine(tex(125, 0, 1, Layout::Pitch), proven).rule, Rule::ClearThreeD) << "128-bit float colour";
+    EXPECT_EQ(clearEngine(tex(80, ResourceFacts::Compressed, 1, Layout::Pitch), proven).rule, Rule::ClearThreeD)
+        << "compressed";
+    EXPECT_EQ(clearEngine(tex(80, 0, 4, Layout::Pitch), proven).rule, Rule::ClearThreeD) << "multisample";
 }
 
 // Today: the pack's resolve state for every resolved format (TegraGM20BMetalEncode.mm resolvePasses)
@@ -85,6 +110,26 @@ TEST(Engine, ResolvesAsToday)
     EXPECT_EQ(resolveEngine(tex(80, 0, 4), tex(80), chipCaps()).rule, Rule::ResolveDraw);
     EXPECT_EQ(resolveEngine(tex(80, 0, 4), tex(80), chipCaps(probe(Probe::TwodResolve))).rule, Rule::ResolveTwoD);
     EXPECT_FALSE(resolveEngine(tex(252, 0, 4), tex(252), chipCaps()).valid()) << "depth: no resolve state";
+
+    const Caps proven = chipCaps(kProvenOnChip);
+    for (uint16_t f : {22, 62, 70, 80, 90, 92, 112, 115}) {
+        EXPECT_EQ(resolveEngine(tex(f, 0, 2), tex(f), proven).rule, Rule::ResolveTwoD) << f << " 2x";
+        EXPECT_EQ(resolveEngine(tex(f, 0, 4), tex(f), proven).rule, Rule::ResolveTwoD) << f << " 4x";
+    }
+    EXPECT_EQ(resolveEngine(tex(81, 0, 2), tex(81), proven).rule, Rule::ResolveTwoD) << "2x sRGB";
+    EXPECT_EQ(resolveEngine(tex(81, 0, 4), tex(81), proven).rule, Rule::ResolveDraw) << "4x sRGB drifts";
+    EXPECT_EQ(resolveEngine(tex(115, 0, 2), tex(115, ResourceFacts::HostVisible), proven).rule, Rule::ResolveTwoD)
+        << "2x RGBA16Float is exact";
+    EXPECT_EQ(resolveEngine(tex(115, 0, 4), tex(115, ResourceFacts::HostVisible), proven).rule, Rule::ResolveDraw)
+        << "4x RGBA16Float is near, not exact";
+    EXPECT_EQ(resolveEngine(tex(112, 0, 4), tex(112, ResourceFacts::HostVisible), proven).rule, Rule::ResolveTwoD)
+        << "4x RGBA16Snorm is exact";
+    EXPECT_EQ(resolveEngine(tex(80, 0, 4), tex(80, ResourceFacts::HostVisible), proven).rule, Rule::ResolveDraw)
+        << "HostVisible UNORM falls back to draw";
+    EXPECT_EQ(resolveEngine(tex(80, 0, 4), tex(80, ResourceFacts::RotatedPlane), proven).rule, Rule::ResolveDraw)
+        << "rotated plane falls back to draw";
+    EXPECT_EQ(resolveEngine(tex(80, 0, 8), tex(80), proven).rule, Rule::ResolveDraw) << "8x MSAA falls back to draw";
+    EXPECT_EQ(resolveEngine(tex(73, 0, 4), tex(73), proven).rule, Rule::ResolveDraw) << "integer format";
 }
 
 // Today: the 2D engine for fx::twodFormat's five formats, the pack's mip state for the rest (SwitchMetalBlitEncoder generateMipmapsForTexture:)
@@ -113,7 +158,12 @@ TEST(Engine, FetchLadderTakesTheRecordsRung)
     EXPECT_EQ(fetchRung(candidates, chipCaps(probe(Probe::BlendExact) | probe(Probe::IteratedBlend)), rule),
               Rung::Blend)
         << "fixed-function blend before the iterated blend";
-    EXPECT_EQ(fetchRung(candidates, chipCaps(kProvenOnChip), rule), Rung::Iterated) << "gpu.x1.iterated_blend passed";
+    EXPECT_EQ(fetchRung(candidates, chipCaps(kProvenOnChip), rule), Rung::Blend) << "gpu.x1.blend_exact enabled";
+    EXPECT_EQ(rule, Rule::FetchBlend);
+    const uint8_t iteratedOnly = uint8_t(Rung::Interlock) | 0x20;
+    EXPECT_EQ(fetchRung(iteratedOnly, chipCaps(kProvenOnChip), rule), Rung::Iterated)
+        << "gpu.x1.iterated_blend enabled";
+    EXPECT_EQ(rule, Rule::FetchIterated);
 }
 
 }  // namespace

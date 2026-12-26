@@ -38,13 +38,13 @@ protected:
 int presentSnapshot(switch_gpu_backing *allocation, switch_gpu_backing_token &producer)
 {
 	switch_gpu_backing_token promises[4] = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	const int result = switch_gpu_backing_snapshot_read_promises(allocation, &producer, &lease,
 								     promises, 4);
 	if (result >= 0)
-		EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+		EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	else
-		EXPECT_EQ(lease, nullptr);
+		EXPECT_FALSE(lease);
 	return result;
 }
 
@@ -300,7 +300,7 @@ TEST_F(Unshown, APresentWhoseWriterFailsAfterItsSnapshotEndsWithWhy)
 {
 	auto *allocation = backing();
 	switch_gpu_backing_token producer = {}, promises[4] = {};
-	switch_gpu_cpu_lease *lease = nullptr;
+	switch_gpu_snapshot_lease lease = {};
 	switch_gpu_present_tokens held = {};
 	const auto first = token(45);
 	ASSERT_EQ(publish(allocation, kWrite, first), 0);
@@ -311,7 +311,7 @@ TEST_F(Unshown, APresentWhoseWriterFailsAfterItsSnapshotEndsWithWhy)
 	EXPECT_EQ(switch_gpu_present_tokens_prepare(&held, &producer, 1),
 		  SWITCH_GPU_BACKING_WRITER_FAILED);
 	EXPECT_EQ(held.count, 0u);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	const auto second = token(46);
 	ASSERT_EQ(publish(allocation, kWrite, second), 0);
 	ASSERT_EQ(switch_gpu_backing_snapshot_read_promises(allocation, &producer, &lease, promises,
@@ -322,7 +322,7 @@ TEST_F(Unshown, APresentWhoseWriterFailsAfterItsSnapshotEndsWithWhy)
 	kill_channel(second);
 	EXPECT_EQ(switch_gpu_present_tokens_finish_visible(&held, 0, nullptr),
 		  SWITCH_GPU_BACKING_WRITER_GONE);
-	EXPECT_EQ(switch_gpu_backing_cpu_release_owned(&lease, 0), 0);
+	EXPECT_EQ(switch_gpu_backing_snapshot_release(&lease), 0);
 	switch_gpu_backing_release(allocation);
 }
 

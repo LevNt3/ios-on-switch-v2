@@ -29,6 +29,9 @@ MACH_SCHED = code(1, 0x40, 0)
 MACH_STACK_HANDOFF = code(1, 0x40, 2)  # a context switch that hands the kernel stack over: thread_invoke's fast path
 SWITCHES = {MACH_SCHED, MACH_STACK_HANDOFF}
 MACH_MAKE_RUNNABLE = code(1, 0x40, 6)
+MACH_IDLE = code(1, 0x40, 9)  # START and END around a core's idle period
+INTERRUPT = code(1, 0x05, 0)  # START and END around an interrupt's handling
+MACH_MSG2 = code(1, 0x0C, 47)  # mach_msg2_trap: a MIG call, an IOKit method among them
 VM_PMAP_UNNEST = code(1, 0x30, 0x161)
 SHARED_CACHE_LAYOUT = code(1, 0xA8, 0)
 VFS_LOOKUP = code(3, 1, 36)
@@ -59,21 +62,48 @@ FAULT_KINDS = {
     10: 'swap-in',
 }
 PERF_TI_DATA = code(37, 1, 1)
+# SAMPLER_TH_INSCYC: the thread's instructions and cycles, then the same on recount's performance CPU kind (on the
+# Tegra X1 every core is that kind, so the pairs are equal)
+PERF_TI_INSCYC = code(37, 1, 17)
 PERF_CS_KDATA, PERF_CS_UDATA = code(37, 2, 3), code(37, 2, 4)
 PERF_CS_KHDR, PERF_CS_UHDR = code(37, 2, 5), code(37, 2, 6)
 TRIGGER, DUMP, GPU_JOB, GPU_WAIT = code(6, 18, 0x3E0), code(6, 18, 0x3E1), code(6, 18, 0x3E8), code(6, 18, 0x3E9)
 SD_PICK = code(6, 18, 0x3D8)  # NativeSwitchBlock's queue picks
+SD_SERVED = code(6, 18, 0x3D9)  # a chain's command ended: LBA, sectors, write and what its pick owes, card time (us)
+SD_FLUSH = code(6, 18, 0x3DA)  # START / END around a cache flush; END: pending after CMD49's busy, reads meanwhile
 GPU_ROOM, GPU_ROOM_DONE = code(6, 18, 0x3EA), code(6, 18, 0x3EB)  # a submission waiting for room in its channel
 SD_CLASSES = ('high', 'default', 'low', 'background')
 ENGINES = {1: 'GM20B', 2: 'copy engine', 3: 'VIC', 4: 'NVDEC', 5: 'display', 6: 'NVENC', 7: 'promise', 8: 'NVJPG'}
-SUBMIT = code(6, 18, 0x3F1)
+CLOCK = code(6, 18, 0x3E2)  # kernel/switch/include/switch/recorder_clock.h: clock, value, the value before
+CLOCKS = ('CPU', 'GPU', 'memory', 'SFI')
+SFI_DEFER = code(
+    1, 0xA2, 4
+)  # osfmk/kern/sfi.c sfi_ast: the thread, on itself, parked to its class's on-timer; its class
+# osfmk/mach/sfi_class.h, by the name kernel/switch/include/switch/sfi_overlay.h's holds give each
+SFI_CLASSES = {
+    0x01: 'background',
+    0x02: 'App Nap',
+    0x04: 'managed',
+    0x06: 'default',
+    0x09: 'utility',
+    0x0B: 'default',
+    0x10: 'maintenance',
+    0x11: 'runaway',
+}
+# kernel/switch/idle/idle.c: a core's power-down ended. How (0 an interrupt, 1 its wake timer, 2 the firmware returned
+# at once), the idle period so far, the timer's lead, and its cost (1: back this long after the timer; 2: the request)
+IDLE_EXIT = code(6, 18, 0x3E3)
+VSYNC, SUBMIT, GPU_DONE, SWAP = code(6, 18, 0x3F0), code(6, 18, 0x3F1), code(6, 18, 0x3F2), code(6, 18, 0x3F3)
+PRESENT, PRESENT_DONE, FLIP, LATCH = code(6, 18, 0x3F4), code(6, 18, 0x3F5), code(6, 18, 0x3F6), code(6, 18, 0x3F7)
+FRAME_TICKET = code(6, 18, 0x3F8)
+RELBUF = code(6, 18, 0x3F9)  # release-buffer info sent for a latched swap: CA swap ID, its time, IOReturn
 FRAME_POINTS = {
     code(6, 18, 0x3F0 + i): name
     for i, name in enumerate(
         ('vsync', 'submit', 'gpu done', 'swap', 'present', 'present done', 'flip', 'latch', 'frame ticket')
     )
 }
-REASONS = ('none', 'late frame', 'hang', 'slow work', 'mark')
+REASONS = ('none', 'late frame', 'hang', 'slow work', 'mark', 'slow pacing')
 # The GPU's stamps are PTIMER units: its 19.2 MHz source with a 32 ns step meant for 31.25 MHz runs at 0.6144 times real
 # time (drivers/TegraGM20B/gpu_stats_tick.c).
 PTIMER_PER_NS = 0.6144
@@ -148,6 +178,7 @@ class Submission:
     tid: int  # the thread that kicked it
     compositor: bool
     bounded: bool = False  # its start stamp was stale: it runs from its channel's previous end, an upper bound
+    kicked: int = 0  # mach time of its last seqno's SWITCH_KDBG_SUBMIT
 
     @property
     def ms(self) -> float:
@@ -336,7 +367,7 @@ def submissions(events: list[Event]) -> list[Submission]:
     A submission of several batches has several seqnos: the first batch's job carries the start stamp, and the last
     seqno, the one its SWITCH_KDBG_SUBMIT names, carries the end. A job between them carries neither.
     """
-    kicked = {(e.args[0], e.args[1]): e.tid for e in events if e.id == SUBMIT}
+    kicked = {(e.args[0], e.args[1]): (e.tid, e.ts) for e in events if e.id == SUBMIT}
     started: dict[int, Job] = {}
     ended: dict[int, int] = {}  # channel: its last submission's end
     out = []
@@ -348,11 +379,13 @@ def submissions(events: list[Event]) -> list[Submission]:
         first = started.pop(j.channel, None)
         before = ended.get(j.channel, 0)
         if first and j.end_ns >= first.start_ns:
-            tid = kicked[(j.channel, j.seqno)]
+            tid, at = kicked[(j.channel, j.seqno)]
             # A channel's jobs run in order, each after the one before it ended: a start before that is a stale stamp.
             stale = before and first.start_ns < before <= j.end_ns
             start = before if stale else first.start_ns
-            out.append(Submission(j.channel, first.seqno, j.seqno, start, j.end_ns, j.ts, tid, j.compositor, stale))
+            out.append(
+                Submission(j.channel, first.seqno, j.seqno, start, j.end_ns, j.ts, tid, j.compositor, bool(stale), at)
+            )
         if j.end_ns:
             ended[j.channel] = j.end_ns
     return out
@@ -369,6 +402,47 @@ class SdPick:
     write: bool
     queued: int
     head_waited_us: int
+    in_flush: bool = False  # picked while a cache flush was pending
+
+
+@dataclass(frozen=True)
+class SdServed:
+    ts: int
+    lba: int
+    sectors: int
+    write: bool
+    owes: int  # the pick went ahead of a better read, which is owed card time (SwitchSdPick.h kSwitchSdOwe*)
+    wire_us: int
+
+
+@dataclass(frozen=True)
+class SdFlush:
+    start: int
+    end: int
+    pending: bool  # the card reported the flush unfinished after CMD49's busy
+    reads: int  # reads picked while it was pending
+
+
+def sd_served(events: list[Event]) -> list[SdServed]:
+    return [
+        SdServed(e.ts, e.args[0], e.args[1], bool(e.args[2] & 0x200), (e.args[2] >> 16) & 0xFF, e.args[3])
+        for e in events
+        if e.id == SD_SERVED
+    ]
+
+
+def sd_flushes(events: list[Event]) -> list[SdFlush]:
+    out = []
+    began = None
+    for e in events:
+        if e.id != SD_FLUSH:
+            continue
+        if e.func == FUNC_START:
+            began = e.ts
+        elif e.func == FUNC_END and began is not None:
+            out.append(SdFlush(began, e.ts, bool(e.args[0]), e.args[1]))
+            began = None
+    return out
 
 
 def sd_picks(events: list[Event]) -> list[SdPick]:
@@ -387,6 +461,7 @@ def sd_picks(events: list[Event]) -> list[SdPick]:
                     bool(a3 & 0x200),
                     a3 >> 16,
                     e.args[3],
+                    bool(a3 & 0x400),
                 )
             )
     return out

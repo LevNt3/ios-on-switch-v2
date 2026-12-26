@@ -30,9 +30,20 @@ void SwitchMetalRangeEncode::shadowCopies(const std::vector<const void *> &back,
     copy->end();
 }
 
+void SwitchMetalRangeEncode::clearKernelShadows()
+{
+    kernelShadows_.reset();
+    dispatchUses_.clear();
+    encoderUses_.clear();
+    encoderShadows_ = false;
+    encoderTracked_ = false;
+}
+
 void SwitchMetalRangeEncode::beginKernelShadows(size_t encoderAt)
 {
-    encoderUses_.clear();
+    clearKernelShadows();
+    if (__builtin_expect(!cb_->_plan.begin(encoderAt).hasSurfaceSlots, 1))
+        return;
     for (size_t at = encoderAt; at < cb_->_plan.encoderEnd(encoderAt); ++at) {
         if (cb_->_plan.operation(at).op != OpDispatch || !cb_->_plan.dispatch(at).surfaceSlots)
             continue;
@@ -41,8 +52,10 @@ void SwitchMetalRangeEncode::beginKernelShadows(size_t encoderAt)
         encoderUses_.insert(encoderUses_.end(), dispatchUses_.begin(), dispatchUses_.end());
     }
     dispatchUses_.clear();  // a dispatch of an encoder no use is tracked in brings none of these to the planner
+    if (__builtin_expect(encoderUses_.empty(), 1))
+        return;
     kernelShadows_.begin(encoderUses_.data(), encoderUses_.size());
-    encoderShadows_ = !encoderUses_.empty();
+    encoderShadows_ = true;
     encoderTracked_ = std::any_of(encoderUses_.begin(), encoderUses_.end(),
                                   [](const gm20b::KernelUse &u) {
                                       return u.shadowed;
@@ -52,8 +65,56 @@ void SwitchMetalRangeEncode::beginKernelShadows(size_t encoderAt)
     for (const gm20b::KernelUse &u : encoderUses_)
         if (u.shadowed && std::find(fill.begin(), fill.end(), u.object) == fill.end())
             fill.push_back(u.object);
+    encoderUses_.clear();
     if (!fill.empty())
         shadowCopies({}, fill);
+}
+
+bool SwitchMetalRangeEncode::beforeKernelDispatch(size_t at, const SwitchMetalPlanDispatch &dispatch)
+{
+    if (__builtin_expect(dispatch.surfaceSlots != 0 && !encoderShadows_, 0)) {
+        ce_.end();
+        ceActive_ = false;
+        beginKernelShadows(dispatch.encoderBegin);
+        ce_.open(*rc_, *d_);
+        ceActive_ = true;
+        ce_.setSerial(serialCompute_);
+        stateCursor_.reset();
+    }
+    if (__builtin_expect(!encoderTracked_, 1))
+        return true;
+    dispatchUses_.clear();
+    kernelUses(cb_, at, dispatchUses_);
+    localShadows(dispatchUses_);
+    if (const auto &steps = kernelShadows_.before(dispatchUses_.data(), dispatchUses_.size()); !steps.empty()) {
+        ce_.end();
+        ceActive_ = false;
+        shadowCopies(steps.copyBack, steps.fill);
+        if (!steps.redraw.empty()) {
+            std::vector<__unsafe_unretained SwitchMetalTexture *> redrawn;
+            for (const void *o : steps.redraw) {
+                __unsafe_unretained SwitchMetalTexture *holder = gm20bStandInHolder((__bridge SwitchMetalTexture *)o);
+                standInFresh_.erase(holder);
+                if (std::find(redrawn.begin(), redrawn.end(), holder) == redrawn.end())
+                    redrawn.push_back(holder);
+            }
+            if (!drawStandIns(redrawn))
+                return false;
+        }
+        ce_.open(*rc_, *d_);
+        ceActive_ = true;
+        ce_.setSerial(serialCompute_);
+        stateCursor_.reset();
+    }
+    return true;
+}
+
+void SwitchMetalRangeEncode::afterKernelDispatch()
+{
+    if (__builtin_expect(!encoderTracked_, 1))
+        return;
+    kernelShadows_.after(dispatchUses_.data(), dispatchUses_.size());
+    dispatchUses_.clear();
 }
 
 // the images written back, and every pool image of a texture a draw samples refreshed again before that draw: a
@@ -64,7 +125,7 @@ void SwitchMetalRangeEncode::endKernelShadows()
     if (!back.empty())
         shadowCopies(back, {});
     fresh_.clear();
-    encoderShadows_ = encoderTracked_ = false;
+    clearKernelShadows();
 }
 
 // Whether a dispatch of the encoder at `encoderAt` writes texels a stand-in it reads is drawn from: only then does a dispatch

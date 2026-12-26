@@ -17,6 +17,7 @@ host_shims(
         "mach/mach_types.h",
     ],
     stubs = "switch_scratch_stubs.h",
+    deps = ["//kits/SwitchTestStubs"],
 )
 
 host_library(
@@ -24,6 +25,7 @@ host_library(
     srcs = [
         "//kits/SwitchScratch:SwitchScratch.cpp",
         "//kits/SwitchTime:SwitchTime.h",
+        "//kits/SwitchLock:SwitchLazyLock.h",
     ],
     hdrs = ["//kits/SwitchScratch:SwitchScratch.h"],
     deps = [":kernel"],

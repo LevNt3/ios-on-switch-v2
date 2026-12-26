@@ -101,7 +101,7 @@ void tgm_gate_enter(void)
 	enum tgm_gate_entry entry = TGM_GATE_IN;
 
 	while ((entry = gate_try_enter()) != TGM_GATE_IN) {
-		if (READ_ONCE(tgm_gpu.railed)) {
+		if (READ_ONCE(tgm_gpu.railed) && !READ_ONCE(tgm_gpu.shutting_down)) {
 			if (entry == TGM_GATE_SHUT_WAKE)
 				gate_wake_closer();
 			tgm_gpu_lock();
@@ -111,7 +111,8 @@ void tgm_gate_enter(void)
 		mutex_lock(&tgm_gate_lock);
 		if (entry == TGM_GATE_SHUT_WAKE)
 			nvxnu_wakeup(TGM_GATE_DRAINED);
-		while (tgm_gate_is_shut(&tgm_sc7_gate) && !READ_ONCE(tgm_gpu.railed))
+		while (tgm_gate_is_shut(&tgm_sc7_gate) &&
+		       (!READ_ONCE(tgm_gpu.railed) || READ_ONCE(tgm_gpu.shutting_down)))
 			nvxnu_mutex_sleep(tgm_gate_lock.lck, &tgm_sc7_gate.shut, ~0ULL);
 		mutex_unlock(&tgm_gate_lock);
 	}
@@ -261,15 +262,18 @@ int tgm_m2_device_init(struct nvkm_device *device, const char **at)
 	int ret = 0;
 
 	/* nvkm_device_preinit(); Tegra has no device preinit and GM20B no devinit (nvkm_devinit_post takes NULL) */
+	tgm_sc7_trail("gpu wake: intr_unarm");
 	nvkm_intr_unarm(device);
 	list_for_each_entry(subdev, &device->subdev, head)
 	{
 		*at = subdev->name;
+		tgm_sc7_trail("gpu wake: preinit %s", subdev->name);
 		ret = nvkm_subdev_preinit(subdev);
 		if (ret)
 			return ret;
 	}
 	*at = "preinit";
+	tgm_sc7_trail("gpu wake: post/top/unlock");
 	ret = nvkm_devinit_post(device->devinit);
 	if (!ret)
 		ret = nvkm_top_parse(device);
@@ -279,6 +283,7 @@ int tgm_m2_device_init(struct nvkm_device *device, const char **at)
 		return ret;
 	m2_step(device, "preinit done, privring/timer/clk still up from M1", "");
 
+	tgm_sc7_trail("gpu wake: intr_rearm");
 	nvkm_intr_rearm(device);
 	list_for_each_entry(subdev, &device->subdev, head)
 	{
@@ -296,12 +301,22 @@ int tgm_m2_device_init(struct nvkm_device *device, const char **at)
 				   elpg, nvkm_rd32(device, 0x00020c));
 		}
 		m2_step(device, "init ", subdev->name);
+		tgm_sc7_trail("gpu wake: init %s", subdev->name);
+#if TGM_DEBUG_PROBES
+		if (__atomic_load_n(&tgm_sc7_waking, __ATOMIC_ACQUIRE)) {
+			if (device->acr && subdev == &device->acr->subdev)
+				switch_sleep_mark(SWITCH_STEP_GPU_WAKE_ACR);
+			else if (device->gr && subdev == &device->gr->engine.subdev)
+				switch_sleep_mark(SWITCH_STEP_GPU_WAKE_GR);
+		}
+#endif
 		ret = nvkm_subdev_init(subdev);
 		if (ret)
 			return ret;
 	}
 	/* nvkm_acpi_init() and nvkm_therm_clkgate_enable() have nothing to do here: no ACPI, no therm subdev on GM20B */
 	m2_step(device, "subdevs up, next GR (FECS/GPCCS booted by the PMU)", "");
+	tgm_sc7_trail("gpu wake: m2_device_init ok");
 	return 0;
 }
 
@@ -372,6 +387,9 @@ static int m2(char *line, unsigned int len)
 	tgm_zcull_init(device);
 
 	mutex_init(&tgm_gpu.lock);
+	mutex_init(&tgm_gpu.mem_lock);
+	mutex_init(&tgm_gpu.vm_lock);
+	mutex_init(&tgm_gpu.chan_lock);
 	at = "nvif_driver_init";
 	ret = nvif_driver_init(NULL, "", "error", "tegra-gm20b", device->handle, &tgm_gpu.client);
 	if (!ret) {
@@ -415,9 +433,8 @@ void tgm_get_info(struct tgm_info *info)
 	info->comptag_lines = tgm_gpu.device->ltc->num_tags;
 }
 
-/* Global, first fit, never removed, as nvgpu's ZBC_SET_TABLE and nvkm's FERMI_A_ZBC_* keep entries; GR and LTC init write
- * them all again after power-off. */
-int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4])
+int tgm_zbc_add_ex(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4],
+		   int critical, int32_t owner_pid)
 {
 	/* gf100_fermi_mthd_zbc_color's formats */
 	static const u8 color_formats[] = {0x01, 0x02, 0x04, 0x08, 0x0c, 0x10, 0x14,
@@ -432,13 +449,29 @@ int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t
 	gr = gf100_gr(tgm_gpu.device->gr);
 	tgm_gpu_lock();
 	if (depth && format == FERMI_A_ZBC_DEPTH_V0_FMT_FP32)
-		ret = gf100_gr_zbc_depth_get(gr, format, ds[0], l2[0]);
+		ret = gf100_gr_zbc_depth_get_ex(gr, format, ds[0], l2[0], critical != 0, owner_pid);
 	for (i = 0; !depth && i < ARRAY_SIZE(color_formats); i++) {
 		if (format == color_formats[i])
-			ret = gf100_gr_zbc_color_get(gr, format, ds, l2);
+			ret = gf100_gr_zbc_color_get_ex(gr, format, ds, l2, critical != 0,
+							owner_pid);
 	}
 	mutex_unlock(&tgm_gpu.lock);
 	return ret;
+}
+
+int tgm_zbc_add(int depth, uint32_t format, const uint32_t ds[4], const uint32_t l2[4])
+{
+	return tgm_zbc_add_ex(depth, format, ds, l2, 0, 0);
+}
+
+void tgm_zbc_release_owner(int32_t owner_pid)
+{
+	if (owner_pid <= 0 || tgm_gpu.stage < 2 || !tgm_gpu.device || !tgm_gpu.device->gr ||
+	    !tgm_gpu.device->ltc || !tgm_gpu.device->ltc->num_tags)
+		return;
+	mutex_lock(&tgm_gpu.lock);
+	gf100_gr_zbc_release_owner(gf100_gr(tgm_gpu.device->gr), owner_pid);
+	mutex_unlock(&tgm_gpu.lock);
 }
 
 #if TGM_DEBUG_PROBES

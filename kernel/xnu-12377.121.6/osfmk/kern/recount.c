@@ -623,7 +623,7 @@ recount_current_thread_usage_cpu_kinds(
 	struct recount_usage *usage_perf,
 	struct recount_usage *usage_mp)
 {
-	struct recount_usage usage_levels[RECOUNT_CPU_KIND_COUNT];
+	struct recount_usage usage_levels[RECOUNT_CPU_KIND_COUNT] = { 0 };
 
 	recount_current_thread_perf_level_usage(usage_levels);
 	recount_sum_usage(&recount_thread_plan, usage_levels, usage_all);

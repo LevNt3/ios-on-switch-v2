@@ -51,12 +51,9 @@ struct Host1xFlipTest: HWTest {
     )
 
     func run(_ context: TestContext) async throws -> Outcome {
-        guard case .value(let before) = KernelSysctl.integer(Self.counter, as: Int32.self) else {
-            let error = KernelSysctl.integer(Self.counter, as: Int32.self).error
-            var metrics = Metrics()
-            metrics.set("sysctl", KernelSysctl.code(error))
-            return .skip(KernelSysctl.unreadable(Self.counter, error), metrics)
-        }
+        let beforeRead = KernelSysctl.integer(Self.counter, as: Int32.self)
+        guard case .value(let before) = beforeRead
+        else { return KernelSysctl.skipOutcome(Self.counter, beforeRead.error) }
         var request = Int32(flips) | (forced ? Self.forcedFailure : 0) | modes
         let started = sysctlbyname(Self.sysctl, nil, nil, &request, MemoryLayout<Int32>.size) == 0 ? 0 : errno
         var line = ""

@@ -65,12 +65,20 @@ void Device::freeNow(Retired &r)
 {
     if (r.bo.handle)
         k_.free(r.bo);
-    if (r.va)
+    if (r.va && r.vaBytes) {
         k_.releaseVa(r.va, r.vaBytes);
-    if (r.host)
+        r.va = 0;
+        r.vaBytes = 0;
+    }
+    if (r.host && r.hostBytes) {
         vm_deallocate(mach_task_self(), vm_address_t(r.host), r.hostBytes);
-    if (r.owner)
+        r.host = nullptr;
+        r.hostBytes = 0;
+    }
+    if (r.owner) {
         CFRelease(r.owner);
+        r.owner = nullptr;
+    }
     switch (r.kind) {
     case RetireKind::None:
         break;
@@ -263,7 +271,11 @@ bool Device::hostAccess(const Buffer &buffer, const void *cpu, uint64_t bytes, b
             waitArena(lock, buffer.span.chunk);
         bo = bufferBoLocked(buffer);
     }
-    return access.acquire(k_, bo, cpu, bytes, write);
+    if (!access.acquire(k_, bo, cpu, bytes, write))
+        return false;
+    if (write && bo.handle)
+        set_.noteHostWrite(bo.handle);
+    return true;
 }
 
 bool Device::hostAccess(const Texture &texture, bool write, HostAccess &access)
@@ -311,7 +323,11 @@ bool Device::hostAccess(const Texture &texture, const void *cpu, uint64_t reques
     }
     if (requestedBytes && !hostRangeContains(texture.cpu, bytes, cpu, requestedBytes))
         return false;
-    return access.acquire(k_, bo, cpu, requestedBytes ? requestedBytes : bytes, write);
+    if (!access.acquire(k_, bo, cpu, requestedBytes ? requestedBytes : bytes, write))
+        return false;
+    if (write && bo.handle)
+        set_.noteHostWrite(bo.handle);
+    return true;
 }
 
 struct Lease {
@@ -352,6 +368,35 @@ void Device::makeArenaAliasable(Texture &t)
     for (Texture *placed : {&t, t.standIn})
         if (placed && placed->arena)
             makeArenaAliasable(placed->span, placed->lease);
+    if (t.arena || t.view || !t.comptags)
+        return;
+    std::lock_guard<gm20b::Mutex> l(lock_);
+    PrivateComp &comp = t.privateComp.comp;
+    if (!comp.kind || comp.aliased)
+        return;
+    uint32_t releasedKind = 0;
+    if (comp.span.valid()) {
+        if (!compPool_.releaseAliased(comp.span))
+            return;
+        releasedKind = comp.kind;
+        comp.span.offset = 0;
+        comp.span.bytes = 0;
+        comp.aliased = true;
+    } else if (comp.bo.handle && comp.kind) {
+        const uint32_t chunk = compPool_.addAliasedChunk(comp.bo, comp.kind, commits(), compClock());
+        const uint64_t va = comp.bo.va;
+        releasedKind = comp.kind;
+        comp.bo = {};
+        comp.span = {chunk, 0, 0, va, releasedKind};
+        comp.aliased = true;
+    } else {
+        return;
+    }
+    for (const auto &[texture, w] : privateWants_)
+        if (w.kind == releasedKind && compPool_.fits(releasedKind, w.bytes)) {
+            privateMoveDue_.store(true, std::memory_order_relaxed);
+            break;
+        }
 }
 
 void Device::dropLocked(std::unique_lock<gm20b::Mutex> &l, Lease *lease, DeferredFrees &deferred)
@@ -380,7 +425,7 @@ void Device::dropLocked(std::unique_lock<gm20b::Mutex> &l, Lease *lease, Deferre
         if (lease->placed)
             arenaFree(l, lease->span, deferred);
         else {
-            delete lease->span.storage;
+            recycleArenaStorage(lease->span.storage);
             if (arenas_[lease->span.chunk].dying && !arenas_[lease->span.chunk].leases &&
                 !arenas_[lease->span.chunk].aliasLeases)
                 freeArena(arenas_[lease->span.chunk], deferred);

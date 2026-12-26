@@ -11,8 +11,8 @@ int switch_gpu_timeline_retain_refs(const switch_gpu_backing_token *token, uint3
 {
 	IOLockLock(lock);
 	auto *timeline = find(token);
-	if (timeline)
-		timeline->refs += count;
+	if (timeline && count)
+		__atomic_fetch_add(&timeline->refs, count, __ATOMIC_RELAXED);
 	IOLockUnlock(lock);
 	if (!timeline)
 		return -19;
@@ -25,10 +25,35 @@ void switch_gpu_timeline_release_refs(const switch_gpu_backing_token *token, uin
 	if (!count)
 		return;
 	IOLockLock(lock);
-	if (auto *timeline = find(token)) {
-		timeline->refs -= count - 1;
-		put_locked(timeline);
+	if (auto *timeline = find(token))
+		put_n_locked(timeline, count);
+	IOLockUnlock(lock);
+}
+
+void switch_gpu_timeline_retain_handle(const void *handle, uint32_t count)
+{
+	if (!handle || !count)
+		return;
+	auto *timeline = const_cast<switch_gpu_timeline *>(
+		static_cast<const switch_gpu_timeline *>(handle));
+	__atomic_fetch_add(&timeline->refs, count, __ATOMIC_RELAXED);
+}
+
+// Decrements lock-free while another reference remains; the final 1->0 transition runs under lock so find() never observes a dying timeline.
+void switch_gpu_timeline_release_handle(const void *handle, uint32_t count)
+{
+	if (!handle || !count)
+		return;
+	auto *timeline = const_cast<switch_gpu_timeline *>(
+		static_cast<const switch_gpu_timeline *>(handle));
+	uint32_t cur = __atomic_load_n(&timeline->refs, __ATOMIC_RELAXED);
+	while (cur > count) {
+		if (__atomic_compare_exchange_n(&timeline->refs, &cur, cur - count, true,
+						__ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			return;
 	}
+	IOLockLock(lock);
+	put_n_locked(timeline, count);
 	IOLockUnlock(lock);
 }
 
